@@ -119,23 +119,29 @@ pub fn SimState.step_staged<M: GameplayModule, P: PluginSet>(
     max_steps: u64, project: Option<Project>,
 ) -> Result<SimStep, str> {
     if !(s.result is .None) { return .Err("match_finished") }
-    let kept = s.play.before_tick()
-    match s.step_in_place(commands, mut module, mut plugins, mut walk, max_steps, project) {
-        .Ok(step) => .Ok(move step)
-        .Err(why) => {
-            s.play = move kept
-            .Err(move why)
+    let next_tick = s.tick + 1u32
+    let staged: Result<(Vec<SimEvent>, Vec<Receipt>, Option<StreamStepDelta>, Option<MatchEnd>), str> = {
+        let kept = s.play.before_tick()
+        match s.step_core(next_tick, commands, mut module, mut plugins, mut walk, max_steps, project) {
+            .Ok(done) => .Ok(move done)
+            .Err(why) => {
+                s.play = move kept
+                .Err(move why)
+            }
         }
     }
+    // `kept` is now dropped before `finish_tick` runs infallible `record_emitters(next_tick)`,
+    // keeping `EmitterBook.lines` and `TrailSamples.row` unique on non-checkpoint ticks.
+    let (events, receipts, delta, finish) = (move staged)?
+    let progress = s.finish_tick(next_tick, commands.len().to_u32(), project, move delta, move finish)
+    .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
 }
 
-/// Steps one tick and leaves a world that is only partly stepped after an error. For whoever keeps a
-/// copy to go back to, or drops the state then.
-fn SimState.step_in_place<M: GameplayModule, P: PluginSet>(
-    mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
+/// Runs the fallible phase of one tick without committing `finish_tick`.
+priv fn SimState.step_core<M: GameplayModule, P: PluginSet>(
+    mut s: SimState, next_tick: u32, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
     max_steps: u64, project: Option<Project>,
-) -> Result<SimStep, str> {
-    let next_tick = s.tick + 1u32
+) -> Result<(Vec<SimEvent>, Vec<Receipt>, Option<StreamStepDelta>, Option<MatchEnd>), str> {
     if !s.play.runtime.spots.is_empty() && project is .Some(proj) { s.play.resolve_static_spots(proj) }
     PluginSet.swap_walk(mut plugins, mut walk)
     let events = Vec.new<SimEvent>()
@@ -152,6 +158,17 @@ fn SimState.step_in_place<M: GameplayModule, P: PluginSet>(
     }
     PluginSet.swap_walk(mut plugins, mut walk)
     let finish = (move ended)?
+    .Ok((move events, move receipts, move delta, move finish))
+}
+
+/// Steps one tick and leaves a world that is only partly stepped after an error. For whoever keeps a
+/// copy to go back to, or drops the state then.
+fn SimState.step_in_place<M: GameplayModule, P: PluginSet>(
+    mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
+    max_steps: u64, project: Option<Project>,
+) -> Result<SimStep, str> {
+    let next_tick = s.tick + 1u32
+    let (events, receipts, delta, finish) = s.step_core(next_tick, commands, mut module, mut plugins, mut walk, max_steps, project)?
     let progress = s.finish_tick(next_tick, commands.len().to_u32(), project, move delta, move finish)
     .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
 }

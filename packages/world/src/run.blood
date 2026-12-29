@@ -712,71 +712,80 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
         }
     }
 
-    let kept = r.state.play.before_tick()
-    let kept_plugins = PluginSet.duplicate(r.plugins)
-    r.state.play.metrics = move observation
-    PluginSet.swap_walk(mut r.plugins, mut r.walk)
+    let staged: Result<(Vec<SimEvent>, Vec<Receipt>, Option<StreamStepDelta>, Option<MatchEnd>), str> = {
+        let kept = r.state.play.before_tick()
+        let kept_plugins = PluginSet.duplicate(r.plugins)
+        r.state.play.metrics = move observation
+        PluginSet.swap_walk(mut r.plugins, mut r.walk)
 
-    let events = Vec.new<SimEvent>()
-    let receipts = Vec.new<Receipt>()
-    let finish_out: Option<MatchEnd> = .None
-    let delta: Option<StreamStepDelta> = .None
-    let ended: Result<(), str> = match r.state.play.step_pre_scripts_compiled(
-        next_tick, r.state.player, cmds.view_of(), mut events, mut receipts,
-    ) {
-        .Err(why) => .Err(move why)
-        .Ok(cutscene_cam) => {
-            r.state.play.metrics.stamp(1u64)
-            let scripted: Result<(), str> = if r.state.play.sense_people(mut r.plugins, next_tick, r.state.seed) is .Err(why) {
-                .Err(move why)
-            } else if r.state.play.runtime.frozen("scripts") {
-                .Ok(())
-            } else {
-                r.module.step_with_plugins<S, P>(
-                    mut r.state.play, mut r.plugins, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
-                )
-            }
-            match scripted {
-                .Err(why) => .Err(move why)
-                .Ok(_) => {
-                    r.state.play.metrics.stamp(2u64)
-                    let rest: Result<Option<StreamStepDelta>, str> = match r.state.play.step_post_scripts(
-                        mut r.plugins, next_tick, r.state.seed, cutscene_cam, true, mut events,
-                    ) {
-                        .Ok(_) => r.state.play.stream_project(r.template, mut r.plugins, next_tick, mut events)
-                        .Err(why) => .Err(move why)
-                    }
-                    match move rest {
-                        .Ok(change) => {
-                            delta = move change
-                            r.module.commit_compiled_program()
-                            .Ok(())
+        let events = Vec.new<SimEvent>()
+        let receipts = Vec.new<Receipt>()
+        let finish_out: Option<MatchEnd> = .None
+        let delta: Option<StreamStepDelta> = .None
+        let ended: Result<(), str> = match r.state.play.step_pre_scripts_compiled(
+            next_tick, r.state.player, cmds.view_of(), mut events, mut receipts,
+        ) {
+            .Err(why) => .Err(move why)
+            .Ok(cutscene_cam) => {
+                r.state.play.metrics.stamp(1u64)
+                let scripted: Result<(), str> = if r.state.play.sense_people(mut r.plugins, next_tick, r.state.seed) is .Err(why) {
+                    .Err(move why)
+                } else if r.state.play.runtime.frozen("scripts") {
+                    .Ok(())
+                } else {
+                    r.module.step_with_plugins<S, P>(
+                        mut r.state.play, mut r.plugins, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
+                    )
+                }
+                match scripted {
+                    .Err(why) => .Err(move why)
+                    .Ok(_) => {
+                        r.state.play.metrics.stamp(2u64)
+                        let rest: Result<Option<StreamStepDelta>, str> = match r.state.play.step_post_scripts(
+                            mut r.plugins, next_tick, r.state.seed, cutscene_cam, true, mut events,
+                        ) {
+                            .Ok(_) => r.state.play.stream_project(r.template, mut r.plugins, next_tick, mut events)
+                            .Err(why) => .Err(move why)
                         }
-                        .Err(why) => {
-                            r.module.rollback_compiled_program()
-                            .Err(move why)
+                        match move rest {
+                            .Ok(change) => {
+                                delta = move change
+                                r.module.commit_compiled_program()
+                                .Ok(())
+                            }
+                            .Err(why) => {
+                                r.module.rollback_compiled_program()
+                                .Err(move why)
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    PluginSet.swap_walk(mut r.plugins, mut r.walk)
-    if ended is .Err(why) {
-        r.state.play = move kept
-        r.plugins = move kept_plugins
-        if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
-            r.state = move saved_state
-            r.walk = move saved_walk
-            r.plugins = move saved_plugins
+        PluginSet.swap_walk(mut r.plugins, mut r.walk)
+        match move ended {
+            .Err(why) => {
+                r.state.play = move kept
+                r.plugins = move kept_plugins
+                if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
+                    r.state = move saved_state
+                    r.walk = move saved_walk
+                    r.plugins = move saved_plugins
+                }
+                .Err(r.stop_before_commit(why))
+            }
+            .Ok(_) => {
+                if level_rollback is .Some((old_state, _, old_plugins)) {
+                    r.retire_state(move old_state)
+                    r.retire_plugins(move old_plugins)
+                }
+                r.retire_plugins(move kept_plugins)
+                .Ok((move events, move receipts, move delta, move finish_out))
+            }
         }
-        return .Err(r.stop_before_commit(why))
     }
-    if level_rollback is .Some((old_state, _, old_plugins)) {
-        r.retire_state(move old_state)
-        r.retire_plugins(move old_plugins)
-    }
-    r.retire_plugins(move kept_plugins)
+    // `kept` is dropped before `finish_tick` runs infallible `record_emitters(next_tick)`.
+    let (events, receipts, delta, finish_out) = (move staged)?
     let progress = r.state.finish_tick(next_tick, cmds.len().to_u32(), r.template, move delta, move finish_out)
     if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
     r.paused_error = .None

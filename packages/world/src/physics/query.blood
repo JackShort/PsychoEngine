@@ -130,15 +130,18 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
 /// already tested exact current bounds for all non-kinematic bodies.
 priv fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
-    if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { return .None }
+    let eb: view Body = e.body.view()
+    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) { return .None }
+    let ebt: view Built = e.built.view()
+    let abt: view Built = a.built.view()
     let (at, facing) = e.stand(a.led, a.led_rate)
-    if !indexed || a.led || (e.body.view().kind is .Kinematic) {
-        if !a.space.intersects(shape_bounds_in(e.body.view().shape, e.built.view(), at, facing, a.plane)) { return .None }
+    if !indexed || a.led || (eb.kind is .Kinematic) {
+        if !a.space.intersects(shape_bounds_in(eb.shape, ebt, at, facing, a.plane)) { return .None }
     }
     let cast = if a.length == 0.0 {
-        overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, e.body.view().shape, e.built.view(), at, facing, a.keep, a.plane)
+        overlap_shape_at_in(a.shape, abt, a.p, a.q, eb.shape, ebt, at, facing, a.keep, a.plane)
     } else {
-        cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, e.body.view().shape, e.built.view(), at, facing, a.keep, false, a.plane)
+        cast_shape_at_in(a.shape, abt, a.p, a.q, a.travel, eb.shape, ebt, at, facing, a.keep, false, a.plane)
     }
     match cast { .Some(c) => .Some(Found.new(place, c, a.length)), .None => .None }
 }
@@ -146,16 +149,19 @@ priv fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -
 /// Whether the solid meets a body, without saying where.
 priv fn Asked.touches_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> bool {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return false }
-    if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { return false }
-    if !indexed || (e.body.view().kind is .Kinematic) {
+    let eb: view Body = e.body.view()
+    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) { return false }
+    if !indexed || (eb.kind is .Kinematic) {
         if !a.space.intersects(e.bounds_in(a.plane)) { return false }
     }
-    e.cast_in(a.shape, a.built.view(), a.p, a.q, a.travel, false, .Any, true, a.plane) is .Some(_)
+    let abt: view Built = a.built.view()
+    e.cast_in(a.shape, abt, a.p, a.q, a.travel, false, .Any, true, a.plane) is .Some(_)
 }
 
 fn Asked.meets_ground(a: Asked, w: Physics, terrain: Terrain) -> Option<Found> {
     if !(a.plane is .None) || !a.ground || a.layer == 0u32 || (a.mask & w.config.terrain_layer) == 0u32 { return .None }
-    match surface_cast_linear(a.shape, a.built.view(), a.p, a.q, a.travel, terrain, a.keep) {
+    let abt: view Built = a.built.view()
+    match surface_cast_linear(a.shape, abt, a.p, a.q, a.travel, terrain, a.keep) {
         .Some(c) => .Some(Found.new(GROUND_PLACE, c, a.length))
         .None => .None
     }
@@ -784,7 +790,9 @@ priv fn Physics.tree_of(w: Physics, no_static: bool, include: |BodyEntry| -> boo
 }
 
 fn BodyEntry.bounds_in(e: BodyEntry, plane: Option<Plane>) -> Bounds {
-    shape_bounds_in(e.body.view().shape, e.built.view(), vec3_d(e.pose.translation), quat_d(e.pose.rotation), plane)
+    let eb: view Body = e.body.view()
+    let ebt: view Built = e.built.view()
+    shape_bounds_in(eb.shape, ebt, vec3_d(e.pose.translation), quat_d(e.pose.rotation), plane)
 }
 
 fn BodyEntry.bounds(e: BodyEntry) -> Bounds {
@@ -1025,11 +1033,14 @@ priv fn QueryIndex.query_core(
                 e.prev_pose
             }
             let (bp, bq) = e.stand_interpolated(alpha, prev)
-            if !a.space.intersects(shape_bounds_in(e.body.view().shape, e.built.view(), bp, bq, a.plane)) { continue }
+            let eb: view Body = e.body.view()
+            let ebt: view Built = e.built.view()
+            let abt: view Built = a.built.view()
+            if !a.space.intersects(shape_bounds_in(eb.shape, ebt, bp, bq, a.plane)) { continue }
             let cast = if a.length == 0.0 {
-                overlap_shape_at_in(a.shape, a.built.view(), a.p, a.q, e.body.view().shape, e.built.view(), bp, bq, a.keep, a.plane)
+                overlap_shape_at_in(a.shape, abt, a.p, a.q, eb.shape, ebt, bp, bq, a.keep, a.plane)
             } else {
-                cast_shape_at_in(a.shape, a.built.view(), a.p, a.q, a.travel, e.body.view().shape, e.built.view(), bp, bq, a.keep, false, a.plane)
+                cast_shape_at_in(a.shape, abt, a.p, a.q, a.travel, eb.shape, ebt, bp, bq, a.keep, false, a.plane)
             }
             if cast is .Some(c) {
                 hits.push(Found.new(i, c, a.length).hit_at(entries, terrain, w.config.terrain_surface, bp, bq))
@@ -1269,8 +1280,10 @@ priv fn BodyEntry.faces_on(e: BodyEntry, line: Bounds, entry: u64, mut out: Vec<
         if set.parts { set.tops_on(p, q, line, entry, mut out) }
         return
     }
-    let .Mesh { vertices, triangles } = e.body.view().shape else { return }
-    let .Tree { tree } = e.built.view() else { return }
+    let body: view Body = e.body.view()
+    let .Mesh { vertices, triangles } = body.shape else { return }
+    let built: view Built = e.built.view()
+    let .Tree { tree } = built else { return }
     let into = q.conjugate()
     let found = Vec.new<u64>()
     tree.collect_overlapping(line.transform(into, into.mul_vec3(p).neg()).grow(CAST_EPS), mut found)
@@ -1320,8 +1333,10 @@ priv fn BodyEntry.mesh_columns(
     lines: [[f32; 2]],
     visit: |u64, [f32; 3], [f32; 3]| -> (),
 ) {
-    let .Mesh { vertices, triangles } = e.body.view().shape else { return }
-    let .Tree { tree } = e.built.view() else { return }
+    let body: view Body = e.body.view()
+    let .Mesh { vertices, triangles } = body.shape else { return }
+    let built: view Built = e.built.view()
+    let .Tree { tree } = built else { return }
     let p = vec3_d(e.pose.translation)
     let q = quat_d(e.pose.rotation)
     let inv = q.conjugate()

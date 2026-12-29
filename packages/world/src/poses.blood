@@ -316,7 +316,11 @@ pub fn Poses.seconds_at(p: Poses, place: u64) -> f32 {
 
 /// Whether this is still the pose of the tick before, but for its clock
 @inline
-priv fn Poses.stands(p: Poses, place: u64) -> bool { std.Cow.shares(p.now.view()[place], p.before.view()[place]) }
+priv fn Poses.stands(p: Poses, place: u64) -> bool {
+    let now: view Vec<std.Cow<ActorPose>> = p.now.view()
+    let before: view Vec<std.Cow<ActorPose>> = p.before.view()
+    std.Cow.shares(now[place], before[place])
+}
 
 /// How the actor was shown a tick before. What its clock said then is `seconds_before`.
 pub fn Poses.before_at(p: Poses, place: u64) -> Option<view ActorPose> {
@@ -396,7 +400,13 @@ priv fn Poses.mark_write(mut p: Poses, place: u64) { p.mark(place, if p.moved_on
 /// The pose at a place, to write to. Everybody else who has this row keeps it as it is.
 priv fn Poses.own(mut p: Poses, place: u64) -> [ActorPose] from { p } {
     p.mark_write(place)
-    if !p.now.is_unique() || !p.now.view()[place].is_unique() { p.copies += 1u64 }
+    let needs_copy = if !p.now.is_unique() {
+        true
+    } else {
+        let cur: view Vec<std.Cow<ActorPose>> = p.now.view()
+        !cur[place].is_unique()
+    }
+    if needs_copy { p.copies += 1u64 }
     let rows = p.now.edit()
     rows[0u64][place].edit()
 }
@@ -592,8 +602,9 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
     p.moved_on = true
     if animation_locked { return }
     let picks = locks is .Some(l) && !l.actors.is_empty()
-    let clocks = Vec.with_capacity<f32>(p.len())
-    for place in 0u64..p.len() {
+    let n = p.len()
+    let clocks = Vec.with_capacity<f32>(n)
+    for place in 0u64..n {
         let was = p.clocks.view()[place]
         let pace = p.pace.view()[place]
         if picks && locks is .Some(l) && p.key_at(place) is .Some(id) && l.actor(id) {
@@ -644,12 +655,14 @@ priv fn Poses.differs(p: Poses, place: u64) -> bool {
 /// copy.
 fn Poses.follow(mut p: Poses, physics: Physics) {
     if !p.knows_bodies(physics) { p.find_bodies(physics) }
-    for i in 0u64..physics.entries.len() {
+    let n = physics.entries.len()
+    for i in 0u64..n {
         let row = p.body_places.view()[i]
         if row == NOWHERE { continue }
         let place = row.to_u64()
-        p.switch_off(place, !physics.entries[i].view().pose.enabled)
-        p.place_at(place, physics.entries[i].view().pose.translation, physics.entries[i].view().pose.rotation)
+        let entry: view BodyEntry = physics.entries[i].view()
+        p.switch_off(place, !entry.pose.enabled)
+        p.place_at(place, entry.pose.translation, entry.pose.rotation)
     }
 }
 
@@ -686,7 +699,8 @@ priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
     let place = 0u64
     let has_body = Vec.filled<bool>(p.len(), false)
     for i in 0u64..physics.entries.len() {
-        let id = physics.entries[i].view().id
+        let entry: view BodyEntry = physics.entries[i].view()
+        let id: view str = entry.id
         let found = NOWHERE
         while p.key_at(place) is .Some(name) {
             let order = pe_codec.cmp_str_bytes(name, id)
@@ -698,7 +712,7 @@ priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
             }
             place += 1u64
         }
-        if physics.ref_at(physics.entries[i].view().index.to_u64()) is .Some(body) { bodies.push(body) }
+        if physics.ref_at(entry.index.to_u64()) is .Some(body) { bodies.push(body) }
         places.push(found)
     }
     p.bodies = std.Cow.new(move bodies)

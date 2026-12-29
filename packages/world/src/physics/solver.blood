@@ -474,7 +474,9 @@ fn rigid_bounds(entries: [std.Cow<BodyEntry>], r: view Rigid) -> Bounds {
         shape_bounds_in(r.shape, Built.None, r.origin(), r.q, r.plane)
     } else {
         let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
-        shape_bounds_in(e.body.view().shape, e.built.view(), r.origin(), r.q, r.plane)
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        shape_bounds_in(b.shape, bt, r.origin(), r.q, r.plane)
     }
 }
 
@@ -485,7 +487,9 @@ fn rigid_swept_bounds(entries: [std.Cow<BodyEntry>], r: view Rigid, d: pe_math.D
         shape_swept_bounds_in(r.shape, Built.None, r.origin(), r.q, d, wdt, r.com, r.plane)
     } else {
         let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
-        shape_swept_bounds_in(e.body.view().shape, e.built.view(), r.origin(), r.q, d, wdt, r.com, r.plane)
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        shape_swept_bounds_in(b.shape, bt, r.origin(), r.q, d, wdt, r.com, r.plane)
     }
 }
 
@@ -496,7 +500,9 @@ priv fn rigid_surface_immersion(entries: [std.Cow<BodyEntry>], r: view Rigid, or
         surface_immersion(r.shape, Built.None, orig, q, terrain, water_y)
     } else {
         let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
-        surface_immersion(e.body.view().shape, e.built.view(), orig, q, terrain, water_y)
+        let b: view Body = e.body.view()
+        let bt: view Built = e.built.view()
+        surface_immersion(b.shape, bt, orig, q, terrain, water_y)
     }
 }
 
@@ -507,11 +513,15 @@ priv fn rigid_reach(entries: [std.Cow<BodyEntry>], r: view Rigid) -> f64 {
         r.reach()
     } else {
         let e: view BodyEntry = entries[r.entry_idx.to_u64()].view()
-        match e.body.view().shape {
+        let b: view Body = e.body.view()
+        match b.shape {
             .Sphere { radius } => radius.to_f64()
             .Capsule { radius, half_height } => (half_height + radius).to_f64()
             .Box { .. } => r.reach()
-            _ => shape_angular_radius(e.body.view().shape, e.built.view())
+            _ => {
+                let bt: view Built = e.built.view()
+                shape_angular_radius(b.shape, bt)
+            }
         }
     }
 }
@@ -637,12 +647,16 @@ priv fn patch_at_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain: T
     let end = bodies.len() - 1u64
     let a: view Rigid = bodies[i]
     let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+    let ab: view Body = ae.body.view()
+    let abt: view Built = ae.built.view()
     if j == end {
-        surface_contacts(ae.body.view().shape, ae.built.view(), a.origin(), a.q, terrain, margin)
+        surface_contacts(ab.shape, abt, a.origin(), a.q, terrain, margin)
     } else {
         let b: view Rigid = bodies[j]
         let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
-        pair_contacts_in(ae.body.view().shape, ae.built.view(), a.origin(), a.q, be.body.view().shape, be.built.view(), b.origin(), b.q, margin, a.plane)
+        let bb: view Body = be.body.view()
+        let bbt: view Built = be.built.view()
+        pair_contacts_in(ab.shape, abt, a.origin(), a.q, bb.shape, bbt, b.origin(), b.q, margin, a.plane)
     }
 }
 
@@ -668,9 +682,14 @@ priv fn patch_tick_pair(entries: [std.Cow<BodyEntry>], bodies: [Rigid], terrain:
     if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
     let end = bodies.len() - 1u64
     let is_terrain = j == end
-    if !is_terrain && (!allows_extended_margin(entries[a.entry_idx.to_u64()].view().body.view().shape)
-        || !allows_extended_margin(entries[b.entry_idx.to_u64()].view().body.view().shape)) {
-        return patch
+    if !is_terrain {
+        let ae: view BodyEntry = entries[a.entry_idx.to_u64()].view()
+        let ab: view Body = ae.body.view()
+        let be: view BodyEntry = entries[b.entry_idx.to_u64()].view()
+        let bb: view Body = be.body.view()
+        if !allows_extended_margin(ab.shape) || !allows_extended_margin(bb.shape) {
+            return patch
+        }
     }
     let va = a.v.add(estimated_accel(bodies, a, gravity).scale(tick_dt))
     let vb = b.v.add(estimated_accel(bodies, b, gravity).scale(tick_dt))
@@ -2809,11 +2828,13 @@ fn examine_pairs(
     for k in 0u64..nc {
         let p = candidates[k]
         patches.push(WitnessedPatch { pair: p, patch: Patch.empty() })
-        let sa = entries[bodies[p.a].entry_idx.to_u64()].view().body.view().shape
-        let a_round = (sa is .Sphere { .. }) || (sa is .Capsule { .. })
+        let ea: view BodyEntry = entries[bodies[p.a].entry_idx.to_u64()].view()
+        let ba: view Body = ea.body.view()
+        let a_round = (ba.shape is .Sphere { .. }) || (ba.shape is .Capsule { .. })
         let b_round = p.b == end || {
-            let sb = entries[bodies[p.b].entry_idx.to_u64()].view().body.view().shape
-            (sb is .Sphere { .. }) || (sb is .Capsule { .. })
+            let eb: view BodyEntry = entries[bodies[p.b].entry_idx.to_u64()].view()
+            let bb: view Body = eb.body.view()
+            (bb.shape is .Sphere { .. }) || (bb.shape is .Capsule { .. })
         }
         np_load += if a_round && b_round { 1u64 } else { 16u64 }
     }
@@ -3876,17 +3897,18 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             .None => .None
         }
         let pl = w.config.plane
-        let is_dyn = e.body.view().kind is .Dynamic
-        let moments = if is_dyn && !e.body.view().lock_rotation {
-            match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(e.body.view())), .None => e.moments }
+        let b_def: view Body = e.body.view()
+        let is_dyn = b_def.kind is .Dynamic
+        let moments = if is_dyn && !b_def.lock_rotation {
+            match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(b_def)), .None => e.moments }
         } else {
             pe_math.DVec3.zero()
         }
         let inv_i = rigid_inv_inertia(q, moments, e.principal, pl)
-        let com = vec3_d(e.body.view().center_of_mass)
+        let com = vec3_d(b_def.center_of_mass)
         let p_eff = match pl { .Some(axis) => axis.project(p), .None => p }
         let v_eff = match pl { .Some(axis) => axis.project(v), .None => v }
-        let light_shape: Shape = match e.body.view().shape {
+        let light_shape: Shape = match b_def.shape {
             .Sphere { radius } => .Sphere { radius }
             .Box { half_extents } => .Box { half_extents }
             .Capsule { radius, half_height } => .Capsule { radius, half_height }
@@ -3895,25 +3917,25 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         bodies.push(Rigid {
             id: ""
             entry_idx: gi_u32
-            kind: e.body.view().kind
+            kind: b_def.kind
             shape: move light_shape
-            sensor: e.body.view().sensor
-            layer: e.body.view().layer, mask: e.body.view().mask, group: e.body.view().group
-            terrain_on: e.body.view().terrain
-            friction: e.body.view().friction, restitution: e.body.view().restitution
-            gravity_scale: e.body.view().gravity_scale
-            linear_damping: e.body.view().linear_damping, angular_damping: e.body.view().angular_damping
-            lock_rotation: e.body.view().lock_rotation, can_sleep: e.body.view().can_sleep, buoyancy: e.body.view().buoyancy
+            sensor: b_def.sensor
+            layer: b_def.layer, mask: b_def.mask, group: b_def.group
+            terrain_on: b_def.terrain
+            friction: b_def.friction, restitution: b_def.restitution
+            gravity_scale: b_def.gravity_scale
+            linear_damping: b_def.linear_damping, angular_damping: b_def.angular_damping
+            lock_rotation: b_def.lock_rotation, can_sleep: b_def.can_sleep, buoyancy: b_def.buoyancy
             com: com, inertia_orientation: e.principal
             surface: .None
             p: p_eff.add(q.mul_vec3(com)), q: q, v: v_eff, w: av
             force: vec3_d(e.force), torque: vec3_d(e.torque)
-            mass_inv: if is_dyn { 1.0 / e.body.view().mass.to_f64() } else { 0.0 }
+            mass_inv: if is_dyn { 1.0 / b_def.mass.to_f64() } else { 0.0 }
             moments: moments, inverse: inv_i
             enabled: e.pose.enabled, quiet: e.quiet, sleeping: e.pose.sleeping
             lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0
             supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
-            plane: pl, ccd: e.body.view().ccd
+            plane: pl, ccd: b_def.ccd
         })
     }
     bodies.push(Rigid {
@@ -4325,9 +4347,10 @@ priv fn step_subset<W: pe_plugin.WaterField>(
     let new_event_owners = Vec.new<u32>()
     for oi in 0u64..n_ord {
         let obs: view ObsRec = seen[order[oi]]
-        let a_id = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].view().id
+        let a_entry: view BodyEntry = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].view()
+        let a_id: view str = a_entry.id
         let b_is_ground = bodies[obs.pair.b].entry_idx == NONE_U32
-        let b_id = if b_is_ground { GROUND_ID } else { ev_events[bodies[obs.pair.b].entry_idx.to_u64()].view().id }
+        let b_id: view str = if b_is_ground { GROUND_ID } else { ev_events[bodies[obs.pair.b].entry_idx.to_u64()].view().id }
         while p_cur < prev_active_idx.len() {
             let pe = w.events[prev_active_idx[p_cur]]
             if !(cmp_pair_str(pe.a, pe.b, a_id, b_id) is .Less) { break }
@@ -4377,7 +4400,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             ev_events[bodies[obs.pair.b].entry_idx.to_u64()].view().body.view().resolve_surface(tri_b, part_b)
         }
         let ev = ContactEvent {
-            a: a_id.clone(), b: b_id.clone()
+            a: a_id.to_owned(), b: b_id.to_owned()
             phase: if is_stay { .Stay } else { .Begin }
             sensor: obs.sensor
             point: vector_snap(obs.contact.p)
