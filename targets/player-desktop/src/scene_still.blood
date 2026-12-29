@@ -55,16 +55,33 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     }
     let _ = settle_tiles(ctx, mut keeper, mut s, a, 1.0f32, mut files, maps, tiles)?
     let warm = StillWarmup {}
+    let has_cuts = !s.painter.scene.is_empty() && !s.painter.scene[0u64].cuts.is_empty()
     while warm.more(still.warmup) {
         s.draw(mut keeper, a, 1.0f32)?
-        let _ = sent_and_heard(ctx, mut keeper, mut s)?
+        if has_cuts {
+            let _ = sent_and_heard(ctx, mut keeper, mut s)?
+        } else {
+            let _ = sent_and_poll(ctx, mut keeper, mut s)?
+        }
         warm.heard(s.painter.detail_settling())
     }
     s.options.read = true
     s.draw(mut keeper, a, 1.0f32)?
-    let report = send_and_wait(ctx, mut keeper)?
+    let report = sent_and_heard(ctx, mut keeper, mut s)?
     let rgba = picture_rows(ctx, size)?
     .Ok(SceneView { width: size[0u64], height: size[1u64], rgba: move rgba, adapter: b.gpu_adapter.clone(), draws: report.draw_calls, card_bytes: keeper.total() })
+}
+
+/// Sends the picture and drains any already-completed readbacks without stalling the GPU pipeline.
+fn sent_and_poll(ctx: u64, mut k: pe_render.Keeper, mut s: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in s.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 { continue }
+        if got == size.to_i64() { s.hear(request, bytes) } else { s.hear(request, []) }
+    }
+    .Ok(report)
 }
 
 /// Sends the picture and waits for what the card has counted in it, so that every still of a scene

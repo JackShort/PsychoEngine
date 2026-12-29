@@ -323,13 +323,27 @@ fn pwe_render_warm_stage(
 
         pwe_cut_afresh(mut stage.rs)
 
+        let static_ok = pwe_static_still_ok(stage.rs, stage.arcade)
+        let sampled_view = false
         if still.warmup >= LIGHT_WARMUP {
             for shown in 1u32..LIGHT_PICTURES + 1u32 {
                 // Match a cold RunningScene where `s.lit == false` causes `cut == true` on the first settle frame only.
                 stage.arcade.camera.cut = shown == 1u32
                 stage.arcade.previous_camera.cut = shown == 1u32
-                let _ = stage.rs.settle(mut stage.keeper, stage.arcade)?
-                let _ = pwe_sent_and_heard(ctx, mut stage.keeper, mut stage.rs)?
+                if static_ok && sampled_view {
+                    stage.rs.painter.extras.lamps.sampled_this_frame = true
+                    let _ = stage.rs.painter.next(mut stage.keeper, stage.rs.picture, pe_render.Onset {
+                        cut: false
+                        jitter: stage.rs.options.jitter
+                        read: false
+                        unseen: true
+                        draws_overlay: false
+                    })?
+                } else {
+                    let _ = stage.rs.settle(mut stage.keeper, stage.arcade)?
+                    sampled_view = true
+                }
+                let _ = pwe_sent_and_poll(ctx, mut stage.keeper, mut stage.rs)?
                 if !stage.rs.painter.light_settling() { break }
             }
             stage.arcade.camera.cut = false
@@ -337,15 +351,43 @@ fn pwe_render_warm_stage(
         }
 
         let warm = StillWarmup {}
+        let has_cuts = pwe_has_cuts(stage.rs)
         while warm.more(still.warmup) {
-            let _ = stage.rs.draw(mut stage.keeper, stage.arcade, stage.alpha)?
-            let _ = pwe_sent_and_heard(ctx, mut stage.keeper, mut stage.rs)?
+            if static_ok && sampled_view {
+                stage.rs.painter.extras.lamps.sampled_this_frame = true
+                let _ = stage.rs.painter.next(mut stage.keeper, stage.rs.picture, pe_render.Onset {
+                    cut: warm.count == 0u32
+                    jitter: stage.rs.options.jitter
+                    read: false
+                    unseen: false
+                    draws_overlay: true
+                })?
+            } else {
+                let _ = stage.rs.draw(mut stage.keeper, stage.arcade, stage.alpha)?
+                sampled_view = true
+            }
+            if has_cuts {
+                let _ = pwe_sent_and_heard(ctx, mut stage.keeper, mut stage.rs)?
+            } else {
+                let _ = pwe_sent_and_poll(ctx, mut stage.keeper, mut stage.rs)?
+            }
             warm.heard(stage.rs.painter.detail_settling())
         }
-        stage.rs.options.read = true
-        let _ = stage.rs.draw(mut stage.keeper, stage.arcade, stage.alpha)?
+        if static_ok && sampled_view {
+            stage.rs.painter.extras.lamps.sampled_this_frame = true
+            let _ = stage.rs.painter.next(mut stage.keeper, stage.rs.picture, pe_render.Onset {
+                cut: still.warmup == 0u32
+                jitter: stage.rs.options.jitter
+                read: true
+                unseen: false
+                draws_overlay: true
+            })?
+        } else {
+            stage.rs.options.read = true
+            let _ = stage.rs.draw(mut stage.keeper, stage.arcade, stage.alpha)?
+            stage.rs.options.read = false
+        }
         let report = pwe_sent_and_heard(ctx, mut stage.keeper, mut stage.rs)?
-        stage.rs.options.read = false
         let rgba = picture_rows(ctx, stage.size)?
         total_draws += report.draw_calls
         view_images.push(move rgba)

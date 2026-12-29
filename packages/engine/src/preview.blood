@@ -650,11 +650,12 @@ pub struct PreviewResponse {
     pub error: Option<str>
 }
 
-/// Computes the deterministic BLAKE3 stage cook key for preview caching (`preview.rs::cook_key`).
-pub fn compute_preview_cook_key(p: Project, width: u32, height: u32) -> str {
+/// Computes `(stage_key, project_fingerprint)` in a single pass so callers don't hash the project twice.
+priv fn compute_preview_cook_key_with_fp(p: Project, width: u32, height: u32) -> (str, str) {
+    let fp = p.fingerprint()
     let h = pe_codec.Blake3Hasher.new()
     h.update_str(ENGINE_VERSION)
-    h.update_str(p.fingerprint())
+    h.update_str(fp)
     // A draft may already have exchanged emitters while its saved files
     // still name the previous revision. Couple each binding to the bytes
     // it selects, even when the set of volumes stays the same.
@@ -673,7 +674,13 @@ pub fn compute_preview_cook_key(p: Project, width: u32, height: u32) -> str {
     }
     h.update_u32_le(width)
     h.update_u32_le(height)
-    "stg_${short_digest(h.finish_hex(), 20u64)}"
+    ("stg_${short_digest(h.finish_hex(), 20u64)}", fp)
+}
+
+/// Computes the deterministic BLAKE3 stage cook key for preview caching (`preview.rs::cook_key`).
+pub fn compute_preview_cook_key(p: Project, width: u32, height: u32) -> str {
+    let (key, _) = compute_preview_cook_key_with_fp(p, width, height)
+    key
 }
 
 /// Builds the exact argv slice consumed by `targets/player-desktop/src/preview_worker.blood::parse_cli`:
@@ -1937,7 +1944,7 @@ priv fn retain_evidence_to_disk(
         if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
             let dig_path = "${ev_dir}/${ev.digest}"
             if !(std.sys.Fs.exists(dig_path) catch { _ => false }) {
-                let _ = try std.sys.Fs.write(dig_path, copy_vec.clone())
+                let _ = try std.sys.Fs.write(dig_path, copy_vec)
             }
             out_path = dig_path
         }
@@ -1953,7 +1960,7 @@ priv fn retain_evidence_to_disk(
     } else {
         let _ = try std.sys.Fs.make_dir_all(work_base)
         let dig_path = "${work_base}/${ev.digest}"
-        let _ = try std.sys.Fs.write(dig_path, copy_vec.clone())
+        let _ = try std.sys.Fs.write(dig_path, copy_vec)
         out_path = dig_path
         if preview_ext is .Some(ext) {
             let dest = "${work_base}/${ev.id}.${ext}"
@@ -1978,7 +1985,7 @@ fn write_manifest_bundle_to_disk(
     if svc.folder is .Some(folder) {
         let ev_dir = "${folder.root}/.engine/evidence"
         if (try std.sys.Fs.make_dir_all(ev_dir)).is_ok() {
-            let _ = try std.sys.Fs.write("${ev_dir}/${ev.digest}", raw.clone())
+            let _ = try std.sys.Fs.write("${ev_dir}/${ev.digest}", raw)
             let mpath = "${ev_dir}/${ev.id}.json"
             if (try std.sys.Fs.write(mpath, raw)).is_ok() {
                 file_path = mpath
@@ -2591,10 +2598,12 @@ pub fn execute_render_capture(
     execute_render_capture_impl(
         mut svc,
         discover_native_player_bin(repo_root),
-        discover_browser_preview_runtime(repo_root),
+        .None,
         std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND"),
         std.sys.Env.var("ENGINE_FFMPEG"),
         args_json,
+        false,
+        .Some(repo_root.clone()),
     )
 }
 
@@ -2605,17 +2614,18 @@ pub fn execute_render_capture_with_player(
     env_backend: Option<str>,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    execute_render_capture_impl(mut svc, local_player_bin, .None, env_backend, .None, args_json, true)
+    execute_render_capture_impl(mut svc, local_player_bin, .None, env_backend, .None, args_json, true, .None)
 }
 
 priv fn execute_render_capture_impl(
     mut svc: EngineService,
     local_player_bin: Option<str>,
-    browser_rt_opt: Option<BrowserPreviewRuntime>,
+    move browser_rt_opt: Option<BrowserPreviewRuntime>,
     env_backend: Option<str>,
     ffmpeg_env: Option<str>,
     args_json: str,
     shipping_hint: bool = false,
+    lazy_browser_repo_root: Option<str> = .None,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = parse_json_obj(args_json)?
     let sid = j_req_str(args, "session")?
@@ -2645,8 +2655,15 @@ priv fn execute_render_capture_impl(
     }
     let settings = RenderCaptureSettings.parse("render.capture", args, env_backend)?
     if !settings.has_path_trace && settings.source == "replay" && is_preview_frame_capture("render.capture", args) {
+        let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
+            .Some(rt) => .Some(move rt)
+            .None => match lazy_browser_repo_root {
+                .Some(rr) => discover_browser_preview_runtime(rr)
+                .None => .None
+            }
+        }
         let req = replay_frame_request(args, settings, selected_rev, rhash)?
-        let raw = execute_view_diagnose_with_hosts(mut svc, local_player_bin, browser_rt_opt, env_backend, std.json.encode<std.json.Value>(req))?
+        let raw = execute_view_diagnose_with_hosts(mut svc, local_player_bin, eff_browser_rt, env_backend, std.json.encode<std.json.Value>(req))?
         let answer = replay_frame_bundle(mut svc, req, settings, raw)?
         if req_key_opt is .Some(key) {
             return svc.store.commit_receipt(svc.actor, "render.capture", key, rhash, answer)
@@ -2663,7 +2680,14 @@ priv fn execute_render_capture_impl(
     }
 
     if resolved.backend is .Browser {
-        let .Some(brt) = browser_rt_opt else {
+        let eff_browser_rt: Option<BrowserPreviewRuntime> = match browser_rt_opt {
+            .Some(rt) => .Some(move rt)
+            .None => match lazy_browser_repo_root {
+                .Some(rr) => discover_browser_preview_runtime(rr)
+                .None => .None
+            }
+        }
+        let .Some(brt) = eff_browser_rt else {
             if resolved.fallback_reason is .Some(_) {
                 return .Err(EngineFault.new("missing_player", MISSING_NATIVE_PLAYER_MSG))
             }
@@ -2935,27 +2959,36 @@ priv fn execute_render_capture_impl(
     }
 
     let cap_id = svc.store.mint_token("cap")
-    let stage_key = compute_preview_cook_key(proj, settings.width, settings.height)
+    let (stage_key, proj_fp) = compute_preview_cook_key_with_fp(proj, settings.width, settings.height)
     let build_id = j_opt_str(args, "build") ?? stage_key.clone()
     let work_base = match svc.folder {
         .Some(folder) => "${folder.root}/.engine/work/preview-${cap_id}"
         .None => "/tmp/pe-preview-${std.sys.Process.pid()}-${cap_id}"
     }
-    let stage_dir = "${work_base}/project"
+    let cacheable_stage = (svc.folder is .Some(_)) && proj.assets.is_empty() && (settings.interface_mode is .None)
+    let stage_dir = match svc.folder {
+        .Some(folder) if cacheable_stage => "${folder.root}/.engine/work/stage-${stage_key}"
+        _ => "${work_base}/project"
+    }
     let passes_dir = "${work_base}/passes"
     let frames_dir = "${work_base}/png"
     let req_path = "${work_base}/preview_request.json"
     let out_png = "${work_base}/image.png"
     let audio_out = "${work_base}/mix.wav"
 
-    let _ = try std.sys.Fs.remove_tree(work_base)
     if (try std.sys.Fs.make_dir_all(work_base)).is_err() {
         return .Err(EngineFault.new("io_error", "failed creating preview work directory '${work_base}'"))
     }
-    let _ = write_project_dir(stage_dir, proj)?
-    if svc.folder is .Some(folder) {
-        stage_project_blobs_if_present(folder.root, stage_dir)
-        stage_exchange_models(folder.root, stage_dir, proj, svc.plugins.model_reader)?
+    let stage_ready_path = "${stage_dir}/.stage_ready"
+    if !cacheable_stage || !is_regular_file(stage_ready_path) {
+        let _ = write_project_dir(stage_dir, proj)?
+        if svc.folder is .Some(folder) {
+            stage_project_blobs_if_present(folder.root, stage_dir)
+            stage_exchange_models(folder.root, stage_dir, proj, svc.plugins.model_reader)?
+        }
+        if cacheable_stage {
+            let _ = try std.sys.Fs.write(stage_ready_path, std.bytes.of_str("1\n"))
+        }
     }
 
     // Build complete authoring `--preview-worker` request JSON
@@ -3071,7 +3104,7 @@ priv fn execute_render_capture_impl(
     )?
 
     let png_bytes = Vec.new<u8>()
-    let sim_digest = proj.fingerprint()
+    let sim_digest = proj_fp
     let mode_str = "preview-worker"
     let frame_json_path_opt: Option<str> = .None
     let path_trace_raw_opt: Option<str> = .None
@@ -3166,7 +3199,6 @@ priv fn execute_render_capture_impl(
     }
 
     let png_sha256 = pe_codec.sha256(png_bytes.view_of())
-    let png_blake3 = pe_codec.digest(png_bytes.view_of())
     let frame_stamp = build_frame_stamp_val(settings.tick, sim_digest, settings.width, settings.height)
 
     // Retain beauty image in EvidenceStore + `.engine/evidence/<digest>` + `.engine/previews/<ev_id>.png`
@@ -3195,6 +3227,7 @@ priv fn execute_render_capture_impl(
         work_base,
         .Some("png"),
     )?
+    let png_blake3 = ev_desc.digest.clone()
 
     // Build captures, buffers, paths, previews, and manifest `files` table
     let captures_obj = empty_object()
