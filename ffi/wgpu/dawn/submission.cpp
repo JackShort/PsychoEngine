@@ -5,10 +5,6 @@ thread_local std::unique_ptr<Job> pe::current;
 thread_local Q pe::ticket = 0;
 namespace {
 std::atomic<Q> allocate{1};
-void progress(Context &c) {
-    c.instance.ProcessEvents();
-    std::this_thread::sleep_for(100us);
-}
 bool pull(Context &c, const Read &read) {
     auto signals = c.signals;
     auto done = std::make_shared<std::atomic<bool>>(false);
@@ -16,28 +12,35 @@ bool pull(Context &c, const Read &read) {
         Lock guard(signals->lock);
         signals->answers.erase(read.request);
     }
-    read.src.MapAsync(MapMode::Read, read.offset, read.size, CallbackMode::AllowProcessEvents,
-                      [read, signals, done](MapAsyncStatus status, StringView msg) {
-                          Response response{};
-                          if (status == MapAsyncStatus::Success) {
-                              auto p = static_cast<uint8_t const *>(
-                                  read.src.GetConstMappedRange(read.offset, read.size));
-                              if (p) {
-                                  response.data.assign(p, p + read.size);
-                                  response.ok = true;
-                              }
-                              read.src.Unmap();
-                          } else
-                              signals->fail("buffer readback: " + string(msg));
-                          Lock guard(signals->lock);
-                          signals->answers.insert_or_assign(read.request, std::move(response));
-                          *done = true;
-                      });
+    const auto mapped = read.src.MapAsync(
+        MapMode::Read, read.offset, read.size, CallbackMode::AllowProcessEvents,
+        [read, signals, done](MapAsyncStatus status, StringView msg) {
+            Response response{};
+            if (status == MapAsyncStatus::Success) {
+                auto p =
+                    static_cast<uint8_t const *>(read.src.GetConstMappedRange(read.offset, read.size));
+                if (p) {
+                    response.data.assign(p, p + read.size);
+                    response.ok = true;
+                }
+                read.src.Unmap();
+            } else
+                signals->fail("buffer readback: " + string(msg));
+            Lock guard(signals->lock);
+            signals->answers.insert_or_assign(read.request, std::move(response));
+            *done = true;
+        });
     if (read.later)
         return true;
     auto limit = std::chrono::steady_clock::now() + 60s;
-    while (!*done && !signals->lost && std::chrono::steady_clock::now() < limit)
-        progress(c);
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (*done || signals->lost || now >= limit)
+            break;
+        c.instance.ProcessEvents();
+        if (!*done)
+            c.rest(&mapped, limit - now);
+    }
     Lock guard(signals->lock);
     auto it = signals->answers.find(read.request);
     return it != signals->answers.end() && it->second.ok;
@@ -140,12 +143,15 @@ Q Job::send() {
     batch.clear();
     Q seq = ++signals->sent;
     c.handoff.submitted = seq;
-    c.queue.OnSubmittedWorkDone(CallbackMode::AllowProcessEvents,
-                                [signals, seq](QueueWorkDoneStatus status, StringView msg) {
-                                    if (status != QueueWorkDoneStatus::Success)
-                                        signals->fail("queue completion: " + string(msg));
-                                    signals->finish(seq);
-                                });
+    while (!c.works.empty() && c.works.front().first <= signals->done)
+        c.works.pop_front();
+    const auto work = c.queue.OnSubmittedWorkDone(
+        CallbackMode::AllowProcessEvents, [signals, seq](QueueWorkDoneStatus status, StringView msg) {
+            if (status != QueueWorkDoneStatus::Success)
+                signals->fail("queue completion: " + string(msg));
+            signals->finish(seq);
+        });
+    c.works.emplace_back(seq, work);
     return seq;
 }
 extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_pending_window(Q handle) {

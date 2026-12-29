@@ -206,3 +206,34 @@ test "Metal timestamps span both submissions when the scene precedes window acqu
         assert at == n.to_u64()
     }
 }
+
+/// Asleep for a fixed time, a thread on Windows wakes only with the clock tick, up to 15.6 ms later.
+/// The card needs far less for one of these frames, so half of them have to be heard within 4 ms.
+test "a finished frame is heard when the card reports it, not at the next clock tick" {
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(0u32) else { return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        let pipe = c.compute("@group(0) @binding(0) var<storage, read_write> x: array<u32>;\n@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) at: vec3<u32>) { for (var i = 0u; i < 256u; i++) { x[at.x % 4u] += i; } }", "main")?
+        let start: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        let numbers = c.buffer(start, STORED)?
+        let group = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(0u32, numbers)])?
+        c.run()
+        assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+        let none: [u32; 0] = []
+        let late = 0u32
+        for _ in 0u32..40u32 {
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("work")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+            e.dispatch_workgroups(64u32, 1u32, 1u32)
+            e.end_compute_pass()
+            let _ = c.d.submit_hidden(e)?
+            c.run()
+            let from = std.perf.now_ns()
+            assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+            if std.perf.now_ns() - from > 4_000_000u64 { late += 1u32 }
+        }
+        std.test.assert_eq("of 40 frames, more than 20 were heard late: ${late}", late <= 20u32, true)
+    }
+}

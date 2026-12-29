@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -141,6 +142,8 @@ struct Context {
     std::mutex shaderCacheLock;
     std::unordered_map<std::string, ShaderModule> shaderCache;
     std::unordered_map<Q, CommandBuffer> lists;
+    // The submissions that the card has not finished yet, the oldest first.
+    std::deque<std::pair<Q, Future>> works;
     QuerySet clock;
     ComputePipeline boundary;
     U nextFrame = 0;
@@ -152,6 +155,7 @@ struct Context {
     int acquire();
     bool check(Q submission, U milliseconds);
     WaitStatus waitFuture(Future f) const;
+    void rest(const Future *next, std::chrono::nanoseconds most) const;
     void clearShaderCache() {
         Lock g(shaderCacheLock);
         shaderCache.clear();

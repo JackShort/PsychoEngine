@@ -553,6 +553,20 @@ WaitStatus Context::waitFuture(Future f) const {
     return instance.WaitAny(f, UINT64_MAX);
 }
 
+// Lets the card work for a moment before the next look. Windows rounds a short sleep up to its
+// clock tick, by default 15.6 ms, which is longer than most pictures take. There the thread sleeps
+// until the card reports. It wakes now and then all the same, to notice a device that was lost.
+void Context::rest([[maybe_unused]] const Future *next,
+                   [[maybe_unused]] std::chrono::nanoseconds most) const {
+#if defined(_WIN32)
+    if (next) {
+        instance.WaitAny(*next, uint64_t(std::clamp<int64_t>(most.count(), 0, 100'000'000)));
+        return;
+    }
+#endif
+    std::this_thread::sleep_for(100us);
+}
+
 bool Context::check(Q target, U millis) {
     if (!target || target > signals->sent)
         target = signals->sent;
@@ -563,9 +577,14 @@ bool Context::check(Q target, U millis) {
             return false;
         if (signals->done >= target)
             return true;
-        if (std::chrono::steady_clock::now() >= end)
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= end)
             return false;
-        std::this_thread::sleep_for(100us);
+        const Future *next = nullptr;
+        for (const auto &[seq, work] : works)
+            if (seq == target)
+                next = &work;
+        rest(next, end - now);
     }
 }
 

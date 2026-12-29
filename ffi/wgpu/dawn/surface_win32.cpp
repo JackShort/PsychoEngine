@@ -4,7 +4,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <dawn/native/D3D12Backend.h>
-#include <fstream>
+#include <functional>
 
 namespace pe::platform {
 
@@ -142,49 +142,67 @@ std::vector<std::filesystem::path> candidateDxcDirs(const uint8_t *dxcPath, size
     return out;
 }
 
-bool dirHasDxc(const std::filesystem::path &dir) {
+// The version in the resources of a mapped file (resource 1 of the type 16, a version). Reads one
+// page or two of it.
+bool dxcNewEnough(HMODULE file) {
+    static constexpr uint8_t kVsFixedInfo[8] = {
+        0xbd, 0x04, 0xef, 0xfe, 0x00, 0x00, 0x01, 0x00,
+    };
+    const auto found = FindResourceW(file, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));
+    const auto loaded = found ? LoadResource(file, found) : nullptr;
+    const auto *raw = loaded ? static_cast<const uint8_t *>(LockResource(loaded)) : nullptr;
+    if (!raw)
+        return false;
+    const auto *end = raw + SizeofResource(file, found);
+    const auto *info = std::search(raw, end, std::begin(kVsFixedInfo), std::end(kVsFixedInfo));
+    if (end - info < 16)
+        return false;
+    uint32_t high = 0;
+    std::memcpy(&high, info + 8, sizeof(high));
+    const uint32_t major = high >> 16;
+    const uint32_t minor = high & 0xffffu;
+    return (major == 1 && minor >= 7) || (major >= 2 && major < 10);
+}
+
+bool inspectDxc(const std::filesystem::path &compiler) {
     // Dawn requires IDxcCompiler3 AND DXC >= 1.7 (DXC 1.5 from SDK 10.0.19041 lacks
     // IDxcCompiler3; DXC 1.6 from SDK 10.0.22621 fails CompileShaderDXC with E_FAIL).
     static constexpr uint8_t kIidDxcCompiler3[16] = {
         0x87, 0x46, 0x8b, 0x22, 0x6a, 0x5a, 0x30, 0x47,
         0x90, 0x0c, 0x97, 0x02, 0xb2, 0x20, 0x3f, 0x54,
     };
-    static constexpr uint8_t kVsFixedInfo[8] = {
-        0xbd, 0x04, 0xef, 0xfe, 0x00, 0x00, 0x01, 0x00,
-    };
     std::error_code ec;
+    const auto size = std::filesystem::file_size(compiler, ec);
+    if (ec || size < 0x1000 || size > 128 * 1024 * 1024)
+        return false;
+    // As data: nothing of it runs, and only the pages that are looked at are read.
+    const auto file = LoadLibraryExW(compiler.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+    if (!file)
+        return false;
+    bool good = dxcNewEnough(file);
+    if (good) {
+        // The low bits of the handle say that it is data. The file starts at the address without them.
+        const auto *raw = reinterpret_cast<const uint8_t *>(uintptr_t(file) & ~uintptr_t(3));
+        const std::boyer_moore_horspool_searcher id(std::begin(kIidDxcCompiler3), std::end(kIidDxcCompiler3));
+        good = std::search(raw, raw + size, id) != raw + size;
+    }
+    FreeLibrary(file);
+    return good;
+}
+
+// Each start of a device asks for the same few folders twice.
+bool dirHasDxc(const std::filesystem::path &dir) {
+    static std::mutex lock;
+    static std::unordered_map<std::wstring, bool> known;
     const auto compiler = dir / L"dxcompiler.dll";
+    std::error_code ec;
     if (!std::filesystem::is_regular_file(compiler, ec))
         return false;
-    std::ifstream in(compiler, std::ios::binary | std::ios::ate);
-    if (!in)
-        return false;
-    const auto size = in.tellg();
-    if (size < 0x1000 || size > 128 * 1024 * 1024)
-        return false;
-    const auto byteLen = static_cast<size_t>(size);
-    std::vector<uint8_t> raw(byteLen);
-    in.seekg(0, std::ios::beg);
-    in.read(reinterpret_cast<char *>(raw.data()), size);
-    if (!in)
-        return false;
-    if (std::search(raw.begin(), raw.end(), std::begin(kIidDxcCompiler3), std::end(kIidDxcCompiler3)) == raw.end())
-        return false;
-    // Parse the last VS_FIXEDFILEINFO block (same method as scripts/shader_compiler.py)
-    // to reject legacy DXC 1.6 (e.g. 1.6.2112.16) and Win10 SDK 10.0.19041 builds.
-    auto it = std::find_end(raw.begin(), raw.end(), std::begin(kVsFixedInfo), std::end(kVsFixedInfo));
-    if (it == raw.end() || size_t(raw.end() - it) < 16)
-        return false;
-    const size_t off = size_t(it - raw.begin()) + 8;
-    const uint32_t high = uint32_t(raw[off]) | (uint32_t(raw[off + 1]) << 8) |
-                          (uint32_t(raw[off + 2]) << 16) | (uint32_t(raw[off + 3]) << 24);
-    const uint32_t major = high >> 16;
-    const uint32_t minor = high & 0xffffu;
-    if (major == 1 && minor >= 7)
-        return true;
-    if (major >= 2 && major < 10)
-        return true;
-    return false;
+    Lock guard(lock);
+    const auto [entry, fresh] = known.try_emplace(compiler.wstring(), false);
+    if (fresh)
+        entry->second = inspectDxc(compiler);
+    return entry->second;
 }
 
 ComPtr<IDXGIAdapter3> findDxgiAdapter(const Context &c) {

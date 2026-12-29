@@ -234,6 +234,87 @@ class DawnBuildLocalPathScrubbing(unittest.TestCase):
         self.assertFalse(expected.exists())
 
 
+DXC_SEARCH = r"""
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+namespace pe::platform {
+std::vector<std::string> runtimeSearchPaths(const uint8_t *dxcPath, size_t dxcLen);
+bool prepareD3D12Compiler(uint32_t dx12Compiler, const uint8_t *dxcPath, size_t dxcLen);
+}
+static unsigned long long readBytes() {
+    IO_COUNTERS io{};
+    GetProcessIoCounters(GetCurrentProcess(), &io);
+    return io.ReadTransferCount;
+}
+int main(int count, char **values) {
+    const std::string dir = count > 1 ? values[1] : "";
+    const auto *text = reinterpret_cast<const uint8_t *>(dir.data());
+    const auto before = readBytes();
+    const auto dirs = pe::platform::runtimeSearchPaths(text, dir.size());
+    pe::platform::prepareD3D12Compiler(2, text, dir.size());
+    std::printf("read %llu\n", readBytes() - before);
+    for (const auto &one : dirs)
+        std::printf("dir %s\n", one.c_str());
+}
+"""
+
+
+@unittest.skipUnless(os.name == "nt", "DXC is a part of Direct3D 12")
+class DxcSearch(unittest.TestCase):
+    """Every start of a device looks for DXC, so also every picture of the preview."""
+
+    @classmethod
+    def setUpClass(cls):
+        library = ROOT / "ffi/wgpu/lib/pe_wgpu.lib"
+        cls.dxc = ROOT / "target/native/dxcompiler.dll"
+        if not library.is_file() or not cls.dxc.is_file():
+            raise unittest.SkipTest("Build the Dawn library and DXC first")
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        work = Path(cls.temp.name)
+        (work / "search.cpp").write_text(DXC_SEARCH, encoding="utf-8")
+        cl, _, env = dawn_build.discover_msvc()
+        subprocess.run(
+            [cl, "/nologo", "/std:c++20", "/O2", "/MD", "/EHsc", "search.cpp", "/link", str(library),
+             "d3d12.lib", "dxgi.lib", "dxguid.lib", "onecore_apiset.lib", "ole32.lib", "user32.lib", "advapi32.lib"],
+            check=True, cwd=work, env=env, stdout=subprocess.DEVNULL,
+        )
+        cls.program = work / "search.exe"
+
+    def search(self, folder):
+        env = {k: v for k, v in os.environ.items() if k not in ("PSYCHOENGINE_DXC_DIR", "ENGINE_HOME")}
+        lines = subprocess.run([self.program, str(folder)], check=True, capture_output=True, text=True,
+                               encoding="utf-8", env=env).stdout.splitlines()
+        return int(lines[0].split()[1]), [Path(line[4:]) for line in lines[1:]]
+
+    def folder(self, change=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        data = self.dxc.read_bytes()
+        (Path(temp.name) / "dxcompiler.dll").write_bytes(change(data) if change else data)
+        return Path(temp.name)
+
+    def test_finds_dxc_without_reading_the_whole_file(self):
+        folder = self.folder()
+        read, dirs = self.search(folder)
+        self.assertEqual(dirs[0], folder)
+        # The file has 22 MB, and it used to be read twice, together with those of every Windows SDK.
+        self.assertLess(read, 1 << 20)
+
+    def test_refuses_an_old_a_strange_and_a_broken_file(self):
+        def older(data):
+            at = data.rindex(b"\xbd\x04\xef\xfe\x00\x00\x01\x00") + 8
+            return data[:at] + (6).to_bytes(2, "little") + (1).to_bytes(2, "little") + data[at + 4:]
+
+        interface = bytes.fromhex("87468b226a5a3047900c9702b2203f54")
+        for change in (older, lambda data: data.replace(interface, bytes(16)), lambda data: b"MZ" + bytes(1 << 16)):
+            folder = self.folder(change)
+            self.assertNotIn(folder, self.search(folder)[1])
+
+
 class Player(unittest.TestCase):
     def test_a_player_with_the_home_folder_is_refused_with_either_slash(self):
         with tempfile.TemporaryDirectory() as folder:
