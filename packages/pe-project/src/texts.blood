@@ -201,6 +201,8 @@ priv fn check_interface(paths: [str], files: pe_codec.SortedMap<ProjectFile>, mu
 }
 
 /// `game.lock` is left out: nothing reads its fields.
+/// Validates valid JSON objects in a single zero-DOM streaming pass, falling back to `Value.parse`
+/// only on errors to preserve exact `e.format_in(text)` diagnostics.
 priv fn check_json(path: str, text: str, mut faults: Vec<Fault>) {
     if !path.ends_with(".json") { return }
     let b: [u8] = text
@@ -208,10 +210,23 @@ priv fn check_json(path: str, text: str, mut faults: Vec<Fault>) {
         faults.push(Fault.new("byte_order_mark", path, "begins with a byte order mark. Save it as UTF-8 without one"))
         return
     }
-    match (try std.json.Value.parse(text)) {
-        .Ok(.Object { .. }) => {}
-        .Ok(_) => faults.push(Fault.new("bad_json", path, "needs an object"))
-        .Err(e) => faults.push(Fault.new("bad_json", path, e.format_in(text)))
+    let valid_obj: Result<bool, std.json.Bad> = try {
+        let p = std.json.Pull.new(b)
+        let is_obj = p.peek_kind()? is .Object
+        p.skip_value()?
+        if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "end of input", found: std.json.Token.Other } }
+        is_obj
+    }
+    match valid_obj {
+        .Ok(true) => {}
+        .Ok(false) => faults.push(Fault.new("bad_json", path, "needs an object"))
+        .Err(_) => {
+            match (try std.json.Value.parse(text)) {
+                .Ok(.Object { .. }) => {}
+                .Ok(_) => faults.push(Fault.new("bad_json", path, "needs an object"))
+                .Err(e) => faults.push(Fault.new("bad_json", path, e.format_in(text)))
+            }
+        }
     }
 }
 

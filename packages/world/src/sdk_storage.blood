@@ -37,6 +37,14 @@ priv fn sdk_address(actor: str, binding: str) -> str {
     "${actor}/${binding}"
 }
 
+@cold
+priv fn member_order_sorted(s: SdkStore) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(s.actors.len())
+    for i in 0u64..s.actors.len() { order.push(i) }
+    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(s.actors[x].id, s.actors[y].id) })
+    move order
+}
+
 /// Use the pose directory for authored and streamed actors. A level change
 /// or a manually constructed store can have a different set of names.
 priv fn SdkStore.member_order(s: SdkStore, poses: Poses) -> Vec<u64> {
@@ -51,10 +59,7 @@ priv fn SdkStore.member_order(s: SdkStore, poses: Poses) -> Vec<u64> {
         }
         if same { return [] }
     }
-    let order = Vec.with_capacity<u64>(s.actors.len())
-    for i in 0u64..s.actors.len() { order.push(i) }
-    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(s.actors[x].id, s.actors[y].id) })
-    move order
+    member_order_sorted(s)
 }
 
 @inline
@@ -62,20 +67,38 @@ priv fn member_at(order: Vec<u64>, poses: Poses, row: u64) -> u64 {
     if order.is_empty() { poses.names.val(row).to_u64() } else { order[row] }
 }
 
+@cold
+priv fn binding_order_sorted(actor: SdkActor) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(actor.bindings.len())
+    for j in 0u64..actor.bindings.len() { order.push(j) }
+    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(actor.bindings[x].name, actor.bindings[y].name) })
+    move order
+}
+
 priv fn SdkActor.binding_order(actor: SdkActor) -> Vec<u64> {
     for i in 1u64..actor.bindings.len() {
         if pe_codec.cmp_str_bytes(actor.bindings[i - 1u64].name, actor.bindings[i].name) is .Greater {
-            let order = Vec.with_capacity<u64>(actor.bindings.len())
-            for j in 0u64..actor.bindings.len() { order.push(j) }
-            order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(actor.bindings[x].name, actor.bindings[y].name) })
-            return move order
+            return binding_order_sorted(actor)
         }
     }
     []
 }
 
+@cold
+priv fn seen_actor_bindings(actor: SdkActor, mut h: pe_codec.Blake3Hasher) {
+    let bindings = actor.binding_order()
+    for i in 0u64..actor.bindings.len() {
+        let b = actor.bindings[if bindings.is_empty() { i } else { bindings[i] }]
+        seen_part(mut h, b.name)
+        let enabled: [u8; 1] = [if b.enabled { 1u8 } else { 0u8 }]
+        h.update(enabled)
+        seen_part(mut h, b.state_json)
+    }
+}
+
 /// The save compatibility check covers active SDK membership, each
 /// binding's name, enabled bit and state. Timers and streams are private.
+@inline(never)
 fn Arcade.seen_members(a: Arcade, mut h: pe_codec.Blake3Hasher) {
     if !a.sdk_on { return }
     let order = a.sdk.member_order(a.poses)
@@ -84,27 +107,12 @@ fn Arcade.seen_members(a: Arcade, mut h: pe_codec.Blake3Hasher) {
         if !actor.active { continue }
         seen_part(mut h, actor.id)
         h.update_u64_le(actor.bindings.len())
-        let bindings = actor.binding_order()
-        for i in 0u64..actor.bindings.len() {
-            let b = actor.bindings[if bindings.is_empty() { i } else { bindings[i] }]
-            seen_part(mut h, b.name)
-            let enabled: [u8; 1] = [if b.enabled { 1u8 } else { 0u8 }]
-            h.update(enabled)
-            seen_part(mut h, b.state_json)
-        }
+        if !actor.bindings.is_empty() { seen_actor_bindings(actor, mut h) }
     }
 }
 
-priv fn write_member(mut out: JsonBuf, game: str, actor: SdkActor) {
-    out.push_raw("{\"handle\":")
-    sdk_handle(mut out, game, actor.id, actor.generation)
-    out.push_raw(",\"components\":{")
-    for i in 0u64..actor.components.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        out.push_key(actor.components.key_at(i) ?? "")
-        out.push_raw(actor.components.val_at_view(i) ?? "null")
-    }
-    out.push_raw("},\"bindings\":{")
+@cold
+priv fn write_member_bindings(mut out: JsonBuf, actor: SdkActor) {
     let order = actor.binding_order()
     for i in 0u64..actor.bindings.len() {
         let b = actor.bindings[if order.is_empty() { i } else { order[i] }]
@@ -124,32 +132,24 @@ priv fn write_member(mut out: JsonBuf, game: str, actor: SdkActor) {
         out.push_bool(b.active)
         out.push_raw(",\"reload\":null}")
     }
+}
+
+priv fn write_member(mut out: JsonBuf, game: str, actor: SdkActor) {
+    out.push_raw("{\"handle\":")
+    sdk_handle(mut out, game, actor.id, actor.generation)
+    out.push_raw(",\"components\":{")
+    for i in 0u64..actor.components.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_key(actor.components.key_at(i) ?? "")
+        out.push_raw(actor.components.val_at_view(i) ?? "null")
+    }
+    out.push_raw("},\"bindings\":{")
+    if !actor.bindings.is_empty() { write_member_bindings(mut out, actor) }
     out.push_raw("}}")
 }
 
-fn SdkStore.write_storage(s: SdkStore, poses: Poses, mut out: JsonBuf) {
-    out.push_raw("{\"version\":")
-    out.push_u32(s.version)
-    out.push_raw(",\"members\":{")
-    let order = s.member_order(poses)
-    let emitted = false
-    for row in 0u64..s.actors.len() {
-        let i = member_at(order, poses, row)
-        if !s.actors[i].active { continue }
-        if emitted { out.push_byte(44u8) }
-        emitted = true
-        out.push_key(s.actors[i].id)
-        write_member(mut out, s.world_id, s.actors[i])
-    }
-    // Inactive pool slots retain the last generation and no member.
-    out.push_raw("},\"generations\":{")
-    for i in 0u64..s.actors.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        let actor = s.actors[member_at(order, poses, i)]
-        out.push_key(actor.id)
-        out.push_u32(actor.generation)
-    }
-    out.push_raw("},\"timers\":{")
+@cold
+priv fn write_sdk_timers(s: SdkStore, mut out: JsonBuf) {
     let timers = pe_codec.SortedMap.with_capacity<u64>(s.timers.len())
     for i in 0u64..s.timers.len() {
         let timer = s.timers[i]
@@ -173,7 +173,10 @@ fn SdkStore.write_storage(s: SdkStore, poses: Poses, mut out: JsonBuf) {
         out.push_raw(timer.data_json)
         out.push_byte(125u8)
     }
-    out.push_raw("},\"queue\":[")
+}
+
+@cold
+priv fn write_sdk_inbox(s: SdkStore, mut out: JsonBuf) {
     for i in 0u64..s.inbox.len() {
         if i > 0u64 { out.push_byte(44u8) }
         let msg = s.inbox[i]
@@ -194,6 +197,35 @@ fn SdkStore.write_storage(s: SdkStore, poses: Poses, mut out: JsonBuf) {
         out.push_raw(msg.data_json)
         out.push_byte(125u8)
     }
+}
+
+@inline(never)
+fn SdkStore.write_storage(s: SdkStore, poses: Poses, mut out: JsonBuf) {
+    out.push_raw("{\"version\":")
+    out.push_u32(s.version)
+    out.push_raw(",\"members\":{")
+    let order = s.member_order(poses)
+    let emitted = false
+    for row in 0u64..s.actors.len() {
+        let i = member_at(order, poses, row)
+        if !s.actors[i].active { continue }
+        if emitted { out.push_byte(44u8) }
+        emitted = true
+        out.push_key(s.actors[i].id)
+        write_member(mut out, s.world_id, s.actors[i])
+    }
+    // Inactive pool slots retain the last generation and no member.
+    out.push_raw("},\"generations\":{")
+    for i in 0u64..s.actors.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let actor = s.actors[member_at(order, poses, i)]
+        out.push_key(actor.id)
+        out.push_u32(actor.generation)
+    }
+    out.push_raw("},\"timers\":{")
+    if !s.timers.is_empty() { write_sdk_timers(s, mut out) }
+    out.push_raw("},\"queue\":[")
+    if !s.inbox.is_empty() { write_sdk_inbox(s, mut out) }
     out.push_raw("],\"streams\":{},\"results\":{},\"serial\":")
     out.push_u32(s.serial)
     out.push_raw(",\"reload\":null}")

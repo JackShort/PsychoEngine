@@ -38,10 +38,7 @@ pub fn push_command(mut out: JsonBuf, c: Command) {
     out.push_u8(c.seat)
     if !c.input_json.is_empty() && c.input_json != "null" {
         out.push_raw(",\"input\":")
-        match compact_json(c.input_json) {
-            .Some(text) => out.push_raw(text)
-            .None => out.push_raw(c.input_json)
-        }
+        push_compact_json_into(mut out, c.input_json)
     }
     out.push_raw(",\"id\":")
     out.push_str(c.id)
@@ -90,17 +87,20 @@ priv fn pose_mode_name(mode: PoseMode) -> str {
     }
 }
 
+@cold
+priv fn push_recording_epochs(epochs: [RecordingEpoch], mut out: JsonBuf) {
+    out.push_raw("\"epochs\":[")
+    for i in 0u64..epochs.len() {
+        if i > 0u64 { out.push_raw(",") }
+        push_epoch(mut out, epochs[i])
+    }
+    out.push_raw("],")
+}
+
 /// Everything up to the first input.
 priv fn SavedRecording.push_head(r: SavedRecording, mut out: JsonBuf) {
     out.push_raw("{")
-    if !r.epochs.is_empty() {
-        out.push_raw("\"epochs\":[")
-        for i in 0u64..r.epochs.len() {
-            if i > 0u64 { out.push_raw(",") }
-            push_epoch(mut out, r.epochs[i])
-        }
-        out.push_raw("],")
-    }
+    if !r.epochs.is_empty() { push_recording_epochs(r.epochs.view_of(), mut out) }
     out.push_raw("\"version\":")
     out.push_u32(r.version)
     out.push_raw(",\"simulation\":")
@@ -485,35 +485,54 @@ priv fn WrittenInputs.append(mut w: WrittenInputs, commands: [Command], end: u64
     w.count = end
 }
 
-/// The header may have changed at a live program revision. Reuse the
-/// command text in either case, but reuse its checksum only under the
-/// original header. Pending commands belong in the save too.
-fn SavedRecording.tape_text(r: SavedRecording, t: Tape) -> str {
+@cold
+priv fn push_pending_commands(commands: [Command], from: u64, mut out: JsonBuf) {
+    for i in from..commands.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        push_command(mut out, commands[i])
+    }
+}
+
+/// Writes the exact recording JSON UTF-8 bytes directly into a reusable `Bytes` buffer,
+/// avoiding fresh allocation and UTF-8 re-validation on every save.
+fn SavedRecording.tape_bytes_into(r: SavedRecording, t: Tape, mut buf: std.bytes.Bytes) {
     let written = if t.written.is_empty() { 0u64 } else { t.written[0u64].count }
     let bytes = if written == 0u64 { 0u64 } else { t.written[0u64].body.bytes.len() }
-    let out = JsonBuf.with_capacity(512u64 + bytes + (t.commands.len() - written) * 128u64)
+    let need = 512u64 + bytes + (t.commands.len() - written) * 128u64
+    buf.clear()
+    buf.reserve(need)
+    let out = JsonBuf { bytes: std.mem.replace(mut buf, std.bytes.Bytes.new()) }
     r.push_head(mut out)
     let hash = pe_codec.Blake3Hasher.new()
     let hashed = 0u64
     if written != 0u64 {
         let cache = t.written[0u64]
-        let same = cache.head == out.into_str()
+        let hb: [u8] = cache.head
+        let same = std.bytes.eq(hb, out.bytes.view_of())
         out.bytes.push_bytes(cache.body.bytes.view_of())
         if same {
             hash = cache.hash.clone()
             hashed = out.bytes.len()
         }
     }
-    for i in written..t.commands.len() {
-        if i != 0u64 { out.push_byte(44u8) }
-        push_command(mut out, t.commands[i])
+    if written < t.commands.len() {
+        push_pending_commands(t.commands.view_of(), written, mut out)
     }
     r.push_tail(mut out)
     hash.update(out.bytes.view_of()[hashed..])
     hash.update_str("\"\"}")
     out.push_str(hash.finish_hex())
     out.push_byte(125u8)
-    out.bytes.into_str_lossy()
+    buf = move out.bytes
+}
+
+/// The header may have changed at a live program revision. Reuse the
+/// command text in either case, but reuse its checksum only under the
+/// original header. Pending commands belong in the save too.
+fn SavedRecording.tape_text(r: SavedRecording, t: Tape) -> str {
+    let buf = std.bytes.Bytes.new()
+    r.tape_bytes_into(t, mut buf)
+    buf.into_str_lossy()
 }
 
 /// Identifies this run up to its current tick regardless of future inputs.
@@ -523,7 +542,8 @@ pub fn Run.played<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
     r.recording_frame("", "").push_head(mut out)
     if !r.inputs.written.is_empty() {
         let cache = r.inputs.written[0u64]
-        if cache.count == end && cache.head == out.into_str() { return cache.hash.finish_hex() }
+        let hb: [u8] = cache.head
+        if cache.count == end && std.bytes.eq(hb, out.bytes.view_of()) { return cache.hash.finish_hex() }
     }
     for i in 0u64..end {
         if i != 0u64 { out.push_byte(44u8) }

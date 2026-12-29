@@ -2176,6 +2176,32 @@ priv fn push_cached_manifold_json(mut jb: JsonBuf, m: CachedManifold) {
     jb.push_raw("]}")
 }
 
+@cold
+priv fn push_physics_config_links(mut jb: JsonBuf, config: PhysicsConfig) {
+    for i in 0u64..config.joints.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_joint_json(mut jb, config.joints[i])
+    }
+    jb.push_byte(93u8)
+    if !config.ragdolls.is_empty() {
+        jb.push_raw(",\"ragdolls\":[")
+        for i in 0u64..config.ragdolls.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_ragdoll_link_json(mut jb, config.ragdolls[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !config.hit_regions.is_empty() {
+        jb.push_raw(",\"hitRegions\":[")
+        for i in 0u64..config.hit_regions.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_hit_region_link_json(mut jb, config.hit_regions[i])
+        }
+        jb.push_byte(93u8)
+    }
+}
+
+@inline(never)
 fn push_physics_config_json(mut jb: JsonBuf, config: PhysicsConfig) {
     jb.push_byte(123u8)
     if config.plane is .Some(pl) {
@@ -2216,25 +2242,9 @@ fn push_physics_config_json(mut jb: JsonBuf, config: PhysicsConfig) {
         jb.push_f32(config.speculative_distance)
     }
     jb.push_raw(",\"joints\":[")
-    for i in 0u64..config.joints.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        push_joint_json(mut jb, config.joints[i])
-    }
-    jb.push_byte(93u8)
-    if !config.ragdolls.is_empty() {
-        jb.push_raw(",\"ragdolls\":[")
-        for i in 0u64..config.ragdolls.len() {
-            if i > 0u64 { jb.push_byte(44u8) }
-            push_ragdoll_link_json(mut jb, config.ragdolls[i])
-        }
-        jb.push_byte(93u8)
-    }
-    if !config.hit_regions.is_empty() {
-        jb.push_raw(",\"hitRegions\":[")
-        for i in 0u64..config.hit_regions.len() {
-            if i > 0u64 { jb.push_byte(44u8) }
-            push_hit_region_link_json(mut jb, config.hit_regions[i])
-        }
+    if !config.joints.is_empty() || !config.ragdolls.is_empty() || !config.hit_regions.is_empty() {
+        push_physics_config_links(mut jb, config)
+    } else {
         jb.push_byte(93u8)
     }
     jb.push_byte(125u8)
@@ -2247,18 +2257,8 @@ pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
     jb
 }
 
-/// A world snapshot already owns a JSON buffer. Append the physics object
-/// directly so that the body table is encoded once in either entry point.
-fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
-    jb.push_raw("{\"config\":")
-    push_physics_config_json(mut jb, w.config)
-
-    if w.water_tick is .Some(wt) {
-        jb.push_raw(",\"waterTick\":")
-        jb.push_u32(wt)
-    }
-
-    jb.push_raw(",\"bodies\":{")
+@cold
+priv fn append_physics_bodies_snapshot(w: Physics, mut jb: JsonBuf) {
     for i in 0u64..w.entries.len() {
         if i > 0u64 { jb.push_byte(44u8) }
         let e = w.entries[i]
@@ -2332,6 +2332,10 @@ fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
         }
     }
     if !first { jb.push_byte(125u8) }
+}
+
+@cold
+priv fn append_physics_tail_snapshot(w: Physics, mut jb: JsonBuf) {
     for i in 0u64..w.shape_versions.len() {
         jb.push_raw(if i == 0u64 { ",\"shapeVersions\":{" } else { "," })
         if w.shape_versions.key_at(i) is .Some(id) { jb.push_str(id) }
@@ -2352,7 +2356,6 @@ fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
         push_contact_event_json(mut jb, w.events[i])
     }
     jb.push_byte(93u8)
-
     if !w.broken_joints.is_empty() {
         jb.push_raw(",\"brokenJoints\":[")
         for i in 0u64..w.broken_joints.len() {
@@ -2378,7 +2381,6 @@ fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
         }
         jb.push_byte(93u8)
     }
-
     if !w.joint_impulses.is_empty() {
         jb.push_raw(",\"jointImpulses\":[")
         for i in 0u64..w.joint_impulses.len() {
@@ -2387,7 +2389,6 @@ fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
         }
         jb.push_byte(93u8)
     }
-
     if !w.contact_impulses.is_empty() {
         jb.push_raw(",\"contactImpulses\":[")
         for i in 0u64..w.contact_impulses.len() {
@@ -2395,6 +2396,34 @@ fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
             push_cached_manifold_json(mut jb, w.contact_impulses[i])
         }
         jb.push_byte(93u8)
+    }
+}
+
+/// A world snapshot already owns a JSON buffer. Append the physics object
+/// directly so that the body table is encoded once in either entry point.
+@inline(never)
+fn Physics.append_snapshot_json(w: Physics, mut jb: JsonBuf) {
+    jb.push_raw("{\"config\":")
+    push_physics_config_json(mut jb, w.config)
+
+    if w.water_tick is .Some(wt) {
+        jb.push_raw(",\"waterTick\":")
+        jb.push_u32(wt)
+    }
+
+    jb.push_raw(",\"bodies\":{")
+    if !w.entries.is_empty() {
+        append_physics_bodies_snapshot(w, mut jb)
+    } else {
+        jb.push_byte(125u8)
+    }
+
+    if !w.shape_versions.is_empty() || !w.shape_changes.is_empty() || !w.events.is_empty()
+        || !w.broken_joints.is_empty() || !w.joint_impulses.is_empty() || !w.contact_impulses.is_empty()
+    {
+        append_physics_tail_snapshot(w, mut jb)
+    } else {
+        jb.push_raw(",\"events\":[]")
     }
 
     if w.callbacks_consumed {

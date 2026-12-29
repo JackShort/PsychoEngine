@@ -228,11 +228,9 @@ priv fn ControlsState.sync(mut c: ControlsState) {
     c.released_record = c.released("record")
 }
 
-/// The part of the state's text: `"controls"` and, if a moment is told in this tick, `"subtick"`.
-fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
-    jb.push_raw("\"controls\":")
-    push_thousandths(mut jb, c.held)
-    c.append_seats(mut jb, false)
+@cold
+priv fn ControlsState.push_state_extra(c: ControlsState, mut jb: JsonBuf) {
+    if !c.seat_axes.is_empty() { c.append_seats(mut jb, false) }
     if c.timed.len() > 0u64 {
         jb.push_raw(",\"subtick\":")
         push_thousandths(mut jb, c.timed)
@@ -243,13 +241,23 @@ fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
     }
 }
 
+/// The part of the state's text: `"controls"` and, if a moment is told in this tick, `"subtick"`.
+@inline(never)
+fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
+    jb.push_raw("\"controls\":")
+    push_thousandths(mut jb, c.held)
+    if !c.seat_axes.is_empty() || c.timed.len() > 0u64 || c.xr is .Some(_) {
+        c.push_state_extra(mut jb)
+    }
+}
+
 priv fn push_thousandths(mut jb: JsonBuf, m: pe_codec.SortedMap<i64>) {
     jb.push_byte(123u8)
     for i in 0u64..m.len() {
         let .Some(name) = m.key_at(i) else { continue }
         if i > 0u64 { jb.push_byte(44u8) }
         jb.push_key(name)
-        jb.push_i64(m.get_cloned(name) ?? 0i64)
+        jb.push_i64(m.val_at_view(i) ?? 0i64)
     }
     jb.push_byte(125u8)
 }

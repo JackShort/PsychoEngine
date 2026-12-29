@@ -1,0 +1,1311 @@
+/// Zero-DOM single-pass streaming JSON deserialization for PsychoEngine scenes, entities,
+/// and world bundles using `std.json.Pull`.
+///
+/// Decodes common valid entities directly in-place into pre-sized `Vec<Entity>` slots from raw
+/// UTF-8 `[u8]` with ZERO intermediate `std.json.Value` AST, ZERO `Fields` tables, ZERO
+/// per-entity `std.Set` hash maps, and ZERO per-field `Result<_, Bad>` stack wrappers.
+/// Any entity with duplicate keys, unknown fields, validation issues, or rare components
+/// falls back for just that single entity to `Fields` / `read_entity_mode`, preserving 100%
+/// bit-exact validation, issue ordering, and error text.
+namespace world
+
+@cold
+priv fn pull_fallback() -> std.json.Bad {
+    std.json.Bad { at: 0u64, expected: "", found: std.json.Token.Other }
+}
+
+@inline
+priv fn bare_entity() -> Entity {
+    Entity {
+        id: ""
+        name: ""
+        parent: .None
+        tags: Vec.new<str>()
+        transform: Transform.default()
+        body: .None
+        visual: .None
+        light: .None
+        camera: .None
+        has_prop: false
+        has_clearing: false
+        has_render_target: false
+        has_emitter: false
+        emitter: .None
+        has_decal: false
+        has_bend_volume: false
+        plugin_data: pe_codec.SortedMap.new<str>()
+        custom_json: pe_codec.SortedMap.new<str>()
+    }
+}
+
+/// Exact element count of a JSON array starting at `start` (positioned just inside `[`),
+/// used to pre-size `Vec<Entity>` in a single allocation without doubling spikes or slack.
+priv fn count_array_elems_from(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth: u32 = 0u32
+    let count: u64 = 0u64
+    let has_elem = false
+    while i < n {
+        let c = src[i]
+        if c == 34u8 { // '"'
+            if depth == 0u32 { has_elem = true }
+            i += 1u64
+            while i < n {
+                let s = src[i]
+                if s == 34u8 { i += 1u64; break }
+                if s == 92u8 { i += 2u64 } else { i += 1u64 }
+            }
+            continue
+        }
+        if c == 123u8 || c == 91u8 { // '{' or '['
+            if depth == 0u32 { has_elem = true }
+            depth += 1u32
+        } else if c == 125u8 { // '}'
+            if depth == 0u32 { return count }
+            depth -= 1u32
+        } else if c == 93u8 { // ']'
+            if depth == 0u32 {
+                if has_elem { count += 1u64 }
+                return count
+            }
+            depth -= 1u32
+        } else if c == 44u8 { // ','
+            if depth == 0u32 {
+                count += 1u64
+                has_elem = false
+            }
+        } else if c > 32u8 {
+            if depth == 0u32 { has_elem = true }
+        }
+        i += 1u64
+    }
+    count
+}
+
+@inline
+priv fn pull_f32(mut p: std.json.Pull) -> f32 fails { std.json.Bad } {
+    let y = p.read_f64()?.to_f32()
+    if !std.f32.is_finite(y) { fail pull_fallback() }
+    y
+}
+
+@inline
+priv fn pull_f32_2(mut p: std.json.Pull) -> [f32; 2] fails { std.json.Bad } {
+    p.enter_array()?
+    let out = [0.0f32; 2]
+    for i in 0u64..2u64 {
+        if !(p.next_elem_kind()? is .Some(.Number)) { fail pull_fallback() }
+        let y = p.read_f64()?.to_f32()
+        if !std.f32.is_finite(y) { fail pull_fallback() }
+        out[i] = y
+    }
+    if p.next_elem_kind()? is .Some(_) { fail pull_fallback() }
+    out
+}
+
+@inline
+priv fn pull_f32_3(mut p: std.json.Pull) -> [f32; 3] fails { std.json.Bad } {
+    p.enter_array()?
+    let out = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        if !(p.next_elem_kind()? is .Some(.Number)) { fail pull_fallback() }
+        let y = p.read_f64()?.to_f32()
+        if !std.f32.is_finite(y) { fail pull_fallback() }
+        out[i] = y
+    }
+    if p.next_elem_kind()? is .Some(_) { fail pull_fallback() }
+    out
+}
+
+@inline
+priv fn pull_f32_4(mut p: std.json.Pull) -> [f32; 4] fails { std.json.Bad } {
+    p.enter_array()?
+    let out = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        if !(p.next_elem_kind()? is .Some(.Number)) { fail pull_fallback() }
+        let y = p.read_f64()?.to_f32()
+        if !std.f32.is_finite(y) { fail pull_fallback() }
+        out[i] = y
+    }
+    if p.next_elem_kind()? is .Some(_) { fail pull_fallback() }
+    out
+}
+
+priv fn pull_transform(mut p: std.json.Pull, mut tr: Transform) fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Null { p.read_null()?; return }
+    if !(k is .Object) { fail pull_fallback() }
+    p.enter_object()?
+    let seen: u8 = 0u8
+    loop {
+        let ktag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "translation") { 1u8 }
+                else if std.json.key_eq(key, "rotation") { 2u8 }
+                else if std.json.key_eq(key, "scale") { 3u8 }
+                else { fail pull_fallback() }
+            }
+        }
+        if ktag == 1u8 {
+            if (seen & 1u8) != 0u8 { fail pull_fallback() }
+            seen |= 1u8
+            tr.translation = pull_f32_3(mut p)?
+        } else if ktag == 2u8 {
+            if (seen & 2u8) != 0u8 { fail pull_fallback() }
+            seen |= 2u8
+            let q = pull_f32_4(mut p)?
+            let sum = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+            if !(std.f32.abs(sum - 1.0f32) <= 0.001f32) { fail pull_fallback() }
+            tr.rotation = q
+        } else {
+            if (seen & 4u8) != 0u8 { fail pull_fallback() }
+            seen |= 4u8
+            let s = pull_f32_3(mut p)?
+            if !(s[0u64] > 0.0f32 && s[1u64] > 0.0f32 && s[2u64] > 0.0f32) { fail pull_fallback() }
+            tr.scale = s
+        }
+    }
+}
+
+priv fn match_visual_kind(raw: [u8]) -> Option<str> {
+    if std.bytes.eq(raw, b"box") { return .Some("box") }
+    if std.bytes.eq(raw, b"plane") { return .Some("plane") }
+    if std.bytes.eq(raw, b"sphere") { return .Some("sphere") }
+    if std.bytes.eq(raw, b"cylinder") { return .Some("cylinder") }
+    if std.bytes.eq(raw, b"cone") { return .Some("cone") }
+    if std.bytes.eq(raw, b"capsule") { return .Some("capsule") }
+    if std.bytes.eq(raw, b"tube") { return .Some("tube") }
+    if std.bytes.eq(raw, b"torus") { return .Some("torus") }
+    if std.bytes.eq(raw, b"model") { return .Some("model") }
+    .None
+}
+
+@cold
+priv fn pull_visual_rare_field(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mut v: VisualSpec,
+    mut seen: u64,
+    mut has_tube: bool,
+    tag: u8,
+) fails { std.json.Bad } {
+    if tag == 4u8 { // tint
+        if (seen & 2u64) != 0u64 { fail pull_fallback() }
+        seen |= 2u64
+        let col = p.read_str()?
+        if color_of(col) is .None { fail pull_fallback() }
+        v.color = move col
+    } else if tag == 5u8 { // asset
+        if (seen & 8u64) != 0u64 { fail pull_fallback() }
+        seen |= 8u64
+        if p.peek_kind()? is .Null { p.read_null()? } else { v.asset = .Some(p.read_str()?) }
+    } else if tag == 6u8 { // translation
+        if (seen & 16u64) != 0u64 { fail pull_fallback() }
+        seen |= 16u64
+        let tr = pull_f32_3(mut p)?
+        if !within_reach(tr, 2000.0f32) { fail pull_fallback() }
+        v.translation = tr
+    } else if tag == 7u8 { // rotation
+        if (seen & 32u64) != 0u64 { fail pull_fallback() }
+        seen |= 32u64
+        let q = pull_f32_4(mut p)?
+        let sum = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+        if !(std.f32.abs(sum - 1.0f32) <= 0.001f32) { fail pull_fallback() }
+        v.rotation = q
+    } else if tag == 8u8 { // scale
+        if (seen & 64u64) != 0u64 { fail pull_fallback() }
+        seen |= 64u64
+        let sc = pull_f32_3(mut p)?
+        if !(sc[0u64] >= 0.00001f32 && sc[0u64] <= 4096.0f32
+            && sc[1u64] >= 0.00001f32 && sc[1u64] <= 4096.0f32
+            && sc[2u64] >= 0.00001f32 && sc[2u64] <= 4096.0f32) { fail pull_fallback() }
+        v.scale = sc
+    } else if tag == 9u8 { // material
+        if (seen & 128u64) != 0u64 { fail pull_fallback() }
+        seen |= 128u64
+        if p.peek_kind()? is .Null { p.read_null()? } else { v.material = .Some(p.read_str()?) }
+    } else if tag == 10u8 { // renderTarget
+        if (seen & 256u64) != 0u64 { fail pull_fallback() }
+        seen |= 256u64
+        if p.peek_kind()? is .Null { p.read_null()? } else { v.render_target = .Some(p.read_str()?) }
+    } else if tag == 11u8 { // roughness
+        if (seen & 512u64) != 0u64 { fail pull_fallback() }
+        seen |= 512u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.0f32 && x <= 1.0f32) { fail pull_fallback() }
+        v.roughness = x
+    } else if tag == 12u8 { // metallic
+        if (seen & 1024u64) != 0u64 { fail pull_fallback() }
+        seen |= 1024u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.0f32 && x <= 1.0f32) { fail pull_fallback() }
+        v.metallic = x
+    } else if tag == 13u8 { // wetness
+        if (seen & 2048u64) != 0u64 { fail pull_fallback() }
+        seen |= 2048u64
+        if p.peek_kind()? is .Null { p.read_null()? } else {
+            let x = pull_f32(mut p)?
+            if !(x >= 0.0f32 && x <= 1.0f32) { fail pull_fallback() }
+            v.wetness = .Some(x)
+        }
+    } else if tag == 14u8 { // emission
+        if (seen & 4096u64) != 0u64 { fail pull_fallback() }
+        seen |= 4096u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.0f32 && x <= 128.0f32) { fail pull_fallback() }
+        v.emission = x
+    } else if tag == 15u8 { // opacity
+        if (seen & 8192u64) != 0u64 { fail pull_fallback() }
+        seen |= 8192u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.0f32 && x <= 1.0f32) { fail pull_fallback() }
+        v.opacity = x
+    } else if tag == 16u8 { // castsShadow
+        if (seen & 16384u64) != 0u64 { fail pull_fallback() }
+        seen |= 16384u64
+        v.casts_shadow = p.read_bool()?
+    } else if tag == 17u8 { // shadowOnly
+        if (seen & 32768u64) != 0u64 { fail pull_fallback() }
+        seen |= 32768u64
+        v.shadow_only = p.read_bool()?
+    } else if tag == 18u8 { // viewmodel
+        if (seen & 65536u64) != 0u64 { fail pull_fallback() }
+        seen |= 65536u64
+        v.viewmodel = p.read_bool()?
+    } else if tag == 19u8 { // viewmodelShadow
+        if (seen & 131072u64) != 0u64 { fail pull_fallback() }
+        seen |= 131072u64
+        v.viewmodel_shadow = p.read_bool()?
+    } else if tag == 20u8 { // sortOffset
+        if (seen & 262144u64) != 0u64 { fail pull_fallback() }
+        seen |= 262144u64
+        let x = pull_f32(mut p)?
+        if !(x >= -MAX_SORT_OFFSET && x <= MAX_SORT_OFFSET) { fail pull_fallback() }
+        v.sort_offset = x
+    } else if tag == 21u8 { // sectionMask
+        if (seen & 524288u64) != 0u64 { fail pull_fallback() }
+        seen |= 524288u64
+        let n = p.read_i64()?
+        if !(n >= 0i64 && n <= 4294967295i64) { fail pull_fallback() }
+        v.section_mask = n.to_u32()
+    } else if tag == 22u8 { // form
+        if (seen & 1048576u64) != 0u64 { fail pull_fallback() }
+        seen |= 1048576u64
+        if p.peek_kind()? is .Null { p.read_null()? } else {
+            let fb = p.read_str_bytes(mut scratch)?
+            if std.bytes.eq(fb, b"whole") { v.form = .Some(.Whole) }
+            else if std.bytes.eq(fb, b"broken") { v.form = .Some(.Broken) }
+            else { fail pull_fallback() }
+        }
+    } else if tag == 23u8 { // receivesDecals
+        if (seen & 2097152u64) != 0u64 { fail pull_fallback() }
+        seen |= 2097152u64
+        v.receives_decals = p.read_bool()?
+    } else if tag == 24u8 { // gi
+        if (seen & 4194304u64) != 0u64 { fail pull_fallback() }
+        seen |= 4194304u64
+        v.gi = p.read_bool()?
+    } else if tag == 25u8 { // visible
+        if (seen & 8388608u64) != 0u64 { fail pull_fallback() }
+        seen |= 8388608u64
+        v.visible = p.read_bool()?
+    } else if tag == 26u8 { // segments
+        if (seen & 16777216u64) != 0u64 { fail pull_fallback() }
+        seen |= 16777216u64
+        let n = p.read_i64()?
+        if !(n >= 3i64 && n <= 128i64) { fail pull_fallback() }
+        v.segments = n.to_u32()
+    } else if tag == 27u8 { // tube
+        if (seen & 33554432u64) != 0u64 { fail pull_fallback() }
+        seen |= 33554432u64
+        v.tube = pull_f32(mut p)?
+        has_tube = true
+    } else if tag == 28u8 { // bevel
+        if (seen & 67108864u64) != 0u64 { fail pull_fallback() }
+        seen |= 67108864u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.0f32 && x <= 2048.0f32) { fail pull_fallback() }
+        v.bevel = x
+    } else if tag == 29u8 { // repeat
+        if (seen & 134217728u64) != 0u64 { fail pull_fallback() }
+        seen |= 134217728u64
+        let x = pull_f32(mut p)?
+        if !(x >= 0.001f32 && x <= 1024.0f32) { fail pull_fallback() }
+        v.repeat = x
+    } else if tag == 30u8 { // uvMeters
+        if (seen & 268435456u64) != 0u64 { fail pull_fallback() }
+        seen |= 268435456u64
+        if p.peek_kind()? is .Null { p.read_null()? } else { v.uv_meters = .Some(pull_f32_2(mut p)?) }
+    } else if tag == 31u8 { // clip
+        if (seen & 536870912u64) != 0u64 { fail pull_fallback() }
+        seen |= 536870912u64
+        if p.peek_kind()? is .Null { p.read_null()? } else {
+            let c = p.read_str()?
+            if c.is_empty() || c.len() > VISUAL_MAX_CLIP_NAME { fail pull_fallback() }
+            v.clip = .Some(move c)
+        }
+    } else if tag == 32u8 { // speed
+        if (seen & 1073741824u64) != 0u64 { fail pull_fallback() }
+        seen |= 1073741824u64
+        let x = pull_f32(mut p)?
+        if !(x >= -32.0f32 && x <= 32.0f32) { fail pull_fallback() }
+        v.speed = x
+    } else if tag == 33u8 { // looping
+        if (seen & 2147483648u64) != 0u64 { fail pull_fallback() }
+        seen |= 2147483648u64
+        v.looping = p.read_bool()?
+    } else if tag == 34u8 { // parts (empty only)
+        if (seen & 4294967296u64) != 0u64 { fail pull_fallback() }
+        seen |= 4294967296u64
+        p.enter_array()?
+        if p.next_elem_kind()? is .Some(_) { fail pull_fallback() }
+    } else {
+        fail pull_fallback()
+    }
+}
+
+priv fn classify_visual_rare_key(key: [u8]) -> u8 {
+    if std.json.key_eq(key, "tint") { 4u8 }
+    else if std.json.key_eq(key, "asset") { 5u8 }
+    else if std.json.key_eq(key, "translation") { 6u8 }
+    else if std.json.key_eq(key, "rotation") { 7u8 }
+    else if std.json.key_eq(key, "scale") { 8u8 }
+    else if std.json.key_eq(key, "material") { 9u8 }
+    else if std.json.key_eq(key, "renderTarget") { 10u8 }
+    else if std.json.key_eq(key, "roughness") { 11u8 }
+    else if std.json.key_eq(key, "metallic") { 12u8 }
+    else if std.json.key_eq(key, "wetness") { 13u8 }
+    else if std.json.key_eq(key, "emission") { 14u8 }
+    else if std.json.key_eq(key, "opacity") { 15u8 }
+    else if std.json.key_eq(key, "castsShadow") { 16u8 }
+    else if std.json.key_eq(key, "shadowOnly") { 17u8 }
+    else if std.json.key_eq(key, "viewmodel") { 18u8 }
+    else if std.json.key_eq(key, "viewmodelShadow") { 19u8 }
+    else if std.json.key_eq(key, "sortOffset") { 20u8 }
+    else if std.json.key_eq(key, "sectionMask") { 21u8 }
+    else if std.json.key_eq(key, "form") { 22u8 }
+    else if std.json.key_eq(key, "receivesDecals") { 23u8 }
+    else if std.json.key_eq(key, "gi") { 24u8 }
+    else if std.json.key_eq(key, "visible") { 25u8 }
+    else if std.json.key_eq(key, "segments") { 26u8 }
+    else if std.json.key_eq(key, "tube") { 27u8 }
+    else if std.json.key_eq(key, "bevel") { 28u8 }
+    else if std.json.key_eq(key, "repeat") { 29u8 }
+    else if std.json.key_eq(key, "uvMeters") { 30u8 }
+    else if std.json.key_eq(key, "clip") { 31u8 }
+    else if std.json.key_eq(key, "speed") { 32u8 }
+    else if std.json.key_eq(key, "looping") { 33u8 }
+    else if std.json.key_eq(key, "parts") { 34u8 }
+    else { 0u8 }
+}
+
+priv fn pull_visual_into(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut e: Entity) fails { std.json.Bad } {
+    p.enter_object()?
+    let v = VisualSpec.default()
+    let seen: u64 = 0u64
+    let has_tube = false
+    loop {
+        let tag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "kind") { 1u8 }
+                else if std.json.key_eq(key, "color") { 2u8 }
+                else if std.json.key_eq(key, "size") { 3u8 }
+                else { classify_visual_rare_key(key) }
+            }
+        }
+        if tag == 1u8 {
+            if (seen & 1u64) != 0u64 { fail pull_fallback() }
+            seen |= 1u64
+            let kb = p.read_str_bytes(mut scratch)?
+            let .Some(kind_lit) = match_visual_kind(kb) else { fail pull_fallback() }
+            v.kind = kind_lit
+        } else if tag == 2u8 {
+            if (seen & 2u64) != 0u64 { fail pull_fallback() }
+            seen |= 2u64
+            let col = p.read_str()?
+            if color_of(col) is .None { fail pull_fallback() }
+            v.color = move col
+        } else if tag == 3u8 {
+            if (seen & 4u64) != 0u64 { fail pull_fallback() }
+            seen |= 4u64
+            let sz = pull_f32_3(mut p)?
+            if !(sz[0u64] >= 0.00001f32 && sz[0u64] <= 4096.0f32
+                && sz[1u64] >= 0.00001f32 && sz[1u64] <= 4096.0f32
+                && sz[2u64] >= 0.00001f32 && sz[2u64] <= 4096.0f32) { fail pull_fallback() }
+            v.size = sz
+        } else if tag != 0u8 {
+            pull_visual_rare_field(mut p, mut scratch, mut v, mut seen, mut has_tube, tag)?
+        } else {
+            fail pull_fallback()
+        }
+    }
+    // Cross-field checks matching `read_visual` 1:1.
+    if v.kind == "group" { fail pull_fallback() }
+    if seen > 7u64 {
+        if v.shadow_only && !v.casts_shadow { fail pull_fallback() }
+        if v.shadow_only && v.viewmodel { fail pull_fallback() }
+        if v.viewmodel_shadow && !v.viewmodel { fail pull_fallback() }
+        if has_tube {
+            let hi = if v.kind == "torus" { 0.24999f32 } else { 0.49999f32 }
+            if !(v.tube >= 0.001f32 && v.tube <= hi) { fail pull_fallback() }
+        }
+        if v.uv_meters is .Some(m) {
+            let shaped = v.kind == "box" || v.kind == "plane" || v.kind == "cylinder" || v.kind == "tube" || v.kind == "cone"
+            if !shaped || !(m[0u64] >= 0.001f32 && m[0u64] <= 4096.0f32 && m[1u64] >= 0.001f32 && m[1u64] <= 4096.0f32) {
+                fail pull_fallback()
+            }
+        }
+        if v.form == .Some(.Broken) && v.kind != "model" { fail pull_fallback() }
+        if v.kind != "model" && (v.asset is .Some(_) || v.clip is .Some(_)) { fail pull_fallback() }
+    }
+    if v.kind == "model" && v.asset is .None { fail pull_fallback() }
+    e.visual = .Some(move v)
+}
+
+@inline(never)
+priv fn pull_camera(mut p: std.json.Pull) -> CameraSpec fails { std.json.Bad } {
+    p.enter_object()?
+    let c = CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 49.0f32, near_meters: .None, far_meters: .None }
+    let seen: u32 = 0u32
+    loop {
+        let tag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "target") { 1u8 }
+                else if std.json.key_eq(key, "fov") { 2u8 }
+                else if std.json.key_eq(key, "nearMeters") { 3u8 }
+                else if std.json.key_eq(key, "farMeters") { 4u8 }
+                else if std.json.key_eq(key, "viewmodelFov") { 5u8 }
+                else if std.json.key_eq(key, "viewmodelNearMeters") { 6u8 }
+                else if std.json.key_eq(key, "viewmodel") { 7u8 }
+                else { fail pull_fallback() }
+            }
+        }
+        if tag == 1u8 {
+            if (seen & 1u32) != 0u32 { fail pull_fallback() }
+            seen |= 1u32
+            c.target = pull_f32_3(mut p)?
+        } else if tag == 2u8 {
+            if (seen & 2u32) != 0u32 { fail pull_fallback() }
+            seen |= 2u32
+            let x = pull_f32(mut p)?
+            if !(x >= 1.0f32 && x <= 175.0f32) { fail pull_fallback() }
+            c.fov = x
+        } else if tag == 3u8 {
+            if (seen & 4u32) != 0u32 { fail pull_fallback() }
+            seen |= 4u32
+            if p.peek_kind()? is .Null { p.read_null()? } else {
+                let x = pull_f32(mut p)?
+                if !(x >= 0.01f32 && x <= 10000000.0f32) { fail pull_fallback() }
+                c.near_meters = .Some(x)
+            }
+        } else if tag == 4u8 {
+            if (seen & 8u32) != 0u32 { fail pull_fallback() }
+            seen |= 8u32
+            if p.peek_kind()? is .Null { p.read_null()? } else {
+                let x = pull_f32(mut p)?
+                if !(x >= 0.01f32 && x <= 10000000.0f32) { fail pull_fallback() }
+                c.far_meters = .Some(x)
+            }
+        } else if tag == 5u8 {
+            if (seen & 16u32) != 0u32 { fail pull_fallback() }
+            seen |= 16u32
+            if p.peek_kind()? is .Null { p.read_null()? } else {
+                let x = pull_f32(mut p)?
+                if !(x >= 10.0f32 && x <= 120.0f32) { fail pull_fallback() }
+                c.viewmodel_fov = .Some(x)
+            }
+        } else if tag == 6u8 {
+            if (seen & 32u32) != 0u32 { fail pull_fallback() }
+            seen |= 32u32
+            if p.peek_kind()? is .Null { p.read_null()? } else {
+                let x = pull_f32(mut p)?
+                if !(x >= 0.002f32 && x <= 1.0f32) { fail pull_fallback() }
+                c.viewmodel_near_meters = .Some(x)
+            }
+        } else {
+            if (seen & 64u32) != 0u32 { fail pull_fallback() }
+            seen |= 64u32
+            if p.peek_kind()? is .Null { p.read_null()? } else { c.viewmodel = .Some(p.read_bool()?) }
+        }
+    }
+    if (seen & 3u32) != 3u32 { fail pull_fallback() }
+    let near = c.near_meters ?? 0.07f32
+    let far = c.far_meters ?? 490.0f32
+    if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { fail pull_fallback() }
+    c
+}
+
+@inline(never)
+priv fn pull_driver(mut p: std.json.Pull) -> Driver fails { std.json.Bad } {
+    p.enter_object()?
+    let d = Driver { data: "", hidden: false, receive: .None }
+    let seen: u8 = 0u8
+    loop {
+        let tag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "hidden") { 1u8 }
+                else if std.json.key_eq(key, "receive") { 2u8 }
+                else { fail pull_fallback() }
+            }
+        }
+        if tag == 1u8 {
+            if (seen & 1u8) != 0u8 { fail pull_fallback() }
+            seen |= 1u8
+            d.hidden = p.read_bool()?
+        } else {
+            if (seen & 2u8) != 0u8 { fail pull_fallback() }
+            seen |= 2u8
+            if p.peek_kind()? is .Null { p.read_null()? } else { d.receive = .Some(p.read_bool()?) }
+        }
+    }
+    move d
+}
+
+priv fn pull_components(mut p: std.json.Pull, mut e: Entity, mut scratch: std.bytes.Bytes) fails { std.json.Bad } {
+    p.enter_object()?
+    let seen: u32 = 0u32
+    loop {
+        let tag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "Transform") { 1u8 }
+                else if std.json.key_eq(key, "Visual") { 2u8 }
+                else if std.json.key_eq(key, "Camera") { 3u8 }
+                else if std.json.key_eq(key, "Driver") { 4u8 }
+                else { fail pull_fallback() }
+            }
+        }
+        if tag == 1u8 {
+            if (seen & 1u32) != 0u32 { fail pull_fallback() }
+            seen |= 1u32
+            pull_transform(mut p, mut e.transform)?
+        } else if tag == 2u8 {
+            if (seen & 2u32) != 0u32 { fail pull_fallback() }
+            seen |= 2u32
+            if p.peek_kind()? is .Null { p.read_null()? } else { pull_visual_into(mut p, mut scratch, mut e)? }
+        } else if tag == 3u8 {
+            if (seen & 4u32) != 0u32 { fail pull_fallback() }
+            seen |= 4u32
+            if p.peek_kind()? is .Null { p.read_null()? } else { e.camera = .Some(pull_camera(mut p)?) }
+        } else {
+            if (seen & 8u32) != 0u32 { fail pull_fallback() }
+            seen |= 8u32
+            if p.peek_kind()? is .Null { p.read_null()? } else { e.driver = .Some(pull_driver(mut p)?) }
+        }
+    }
+}
+
+/// Fast single-pass zero-DOM in-place entity reader. Fails on any duplicate key, unknown field,
+/// invalid value, or rare component so the caller pops the slot and delegates to `fallback_entity`.
+priv fn pull_entity_into(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut e: Entity) fails { std.json.Bad } {
+    p.enter_object()?
+    let seen: u8 = 0u8
+    loop {
+        let tag: u8 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => {
+                if std.json.key_eq(key, "id") { 1u8 }
+                else if std.json.key_eq(key, "name") { 2u8 }
+                else if std.json.key_eq(key, "tags") { 3u8 }
+                else if std.json.key_eq(key, "components") { 4u8 }
+                else if std.json.key_eq(key, "parent") { 5u8 }
+                else { fail pull_fallback() }
+            }
+        }
+        if tag == 1u8 {
+            if (seen & 1u8) != 0u8 { fail pull_fallback() }
+            seen |= 1u8
+            let id = p.read_str()?
+            if !valid_id(id) { fail pull_fallback() }
+            e.id = move id
+        } else if tag == 2u8 {
+            if (seen & 2u8) != 0u8 { fail pull_fallback() }
+            seen |= 2u8
+            e.name = p.read_str()?
+        } else if tag == 3u8 {
+            if (seen & 8u8) != 0u8 { fail pull_fallback() }
+            seen |= 8u8
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(kind) {
+                if !(kind is .Str) { fail pull_fallback() }
+                e.tags.push(p.read_str()?)
+            }
+        } else if tag == 4u8 {
+            if (seen & 4u8) != 0u8 { fail pull_fallback() }
+            seen |= 4u8
+            if p.peek_kind()? is .Null { p.read_null()? } else { pull_components(mut p, mut e, mut scratch)? }
+        } else {
+            if (seen & 16u8) != 0u8 { fail pull_fallback() }
+            seen |= 16u8
+            if p.peek_kind()? is .Null { p.read_null()? } else { e.parent = .Some(p.read_str()?) }
+        }
+    }
+    if (seen & 7u8) != 7u8 { fail pull_fallback() }
+}
+
+@cold
+priv fn fallback_entity(
+    src: [u8],
+    mut pos: u64,
+    list: str,
+    index: u64,
+    legacy_advisories: bool,
+    mut entities: Vec<Entity>,
+    mut found: Vec<Issue>,
+) fails { std.json.Bad } {
+    let end = pos
+    std.json.skip_value_at(src, mut end, 1u64)?
+    let value = std.json.Value.parse_bytes(src[pos..end])?
+    if Fields.of(move value, "${list}[${index}]", mut found) is .Some(f) {
+        entities.push(read_entity_mode(move f, list, legacy_advisories, mut found))
+    }
+    pos = end
+}
+
+@cold
+priv fn finish_scene_fields(
+    move keys: Vec<str>,
+    move values: Vec<std.json.Value>,
+    path: str,
+    legacy_advisories: bool,
+    mut issues: Vec<Issue>,
+    move entities: Vec<Entity>,
+    move found: Vec<Issue>,
+) -> SceneData {
+    let value = std.json.Value.Object { keys: move keys.items, values: move values.items }
+    let .Some(f) = Fields.of(move value, path, mut issues) else { return SceneData.new("") }
+    read_scene_mode(move f, legacy_advisories, mut issues, move entities, move found)
+}
+
+/// Scans a JSON string token starting at `src[pos] == '"'`, returning the raw slice inside the
+/// quotes and advancing `pos` past the closing `'"'`. Fails with `std.json.Bad` on malformed input.
+@inline
+priv fn scan_json_key_raw(src: [u8], mut pos: u64) -> [u8] fails { std.json.Bad } {
+    let n = src.len()
+    if pos >= n || src[pos] != 34u8 {
+        fail std.json.Bad { at: pos, expected: "string key", found: std.json.Token.Other }
+    }
+    let start = pos + 1u64
+    let i = start
+    while i < n {
+        let c = src[i]
+        if c == 34u8 {
+            pos = i + 1u64
+            return src[start..i]
+        }
+        if c == 92u8 {
+            if i + 1u64 >= n { fail std.json.Bad { at: i, expected: "escape", found: std.json.Token.Other } }
+            i += 2u64
+        } else if c < 32u8 {
+            fail std.json.Bad { at: i, expected: "string char", found: std.json.Token.Other }
+        } else {
+            i += 1u64
+        }
+    }
+    fail std.json.Bad { at: pos, expected: "closing quote", found: std.json.Token.Other }
+}
+
+@inline
+priv fn expect_byte(src: [u8], mut pos: u64, want: u8, what: str) fails { std.json.Bad } {
+    pos = std.json.skip_ws(src, pos)
+    if pos >= src.len() || src[pos] != want {
+        fail std.json.Bad { at: pos, expected: what.clone(), found: std.json.Token.Other }
+    }
+    pos += 1u64
+}
+
+/// Streams a scene JSON object starting at `src[pos]` (positioned at `{`), advancing `pos` past
+/// the matching `}`. Decodes entities one at a time in-place into pre-sized `Vec<Entity>` with
+/// exact per-entity `Fields` fallback and zero intermediate `std.json.Value` DOM for valid entities.
+fn read_scene_span(
+    src: [u8],
+    mut pos: u64,
+    path: str,
+    legacy_advisories: bool,
+    mut issues: Vec<Issue>,
+) -> SceneData fails { std.json.Bad } {
+    expect_byte(src, mut pos, 123u8, "'{'")?
+    let keys = Vec.new<str>()
+    let values = Vec.new<std.json.Value>()
+    let entities = Vec.new<Entity>()
+    let found = Vec.new<Issue>()
+    let list = "${path}: entities"
+    let first_entities = true
+    let has_schema = false
+    let schema_val: u32 = ENGINE_API
+    let has_scene = false
+    let scene_name = ""
+    let has_extras = false
+    let seen_top: u8 = 0u8
+    let scratch = std.bytes.Bytes.with_capacity(64u64)
+
+    pos = std.json.skip_ws(src, pos)
+    if pos < src.len() && src[pos] == 125u8 {
+        pos += 1u64
+    } else {
+        loop {
+            pos = std.json.skip_ws(src, pos)
+            let (ktag, other_name) = {
+                let key_raw = scan_json_key_raw(src, mut pos)?
+                if std.json.key_eq(key_raw, "entities") { (1u8, "") }
+                else if std.json.key_eq(key_raw, "schema") { (2u8, "") }
+                else if std.json.key_eq(key_raw, "scene") { (3u8, "") }
+                else { (4u8, std.json.key_str(key_raw)?) }
+            }
+            expect_byte(src, mut pos, 58u8, "':'")?
+            pos = std.json.skip_ws(src, pos)
+
+            let is_entities = ktag == 1u8
+            let is_schema = ktag == 2u8
+            let is_scene = ktag == 3u8
+
+            if is_entities && first_entities && pos < src.len() && src[pos] == 91u8 {
+                first_entities = false
+                seen_top |= 4u8
+                pos += 1u64 // past '['
+                pos = std.json.skip_ws(src, pos)
+                if pos < src.len() && src[pos] == 93u8 {
+                    pos += 1u64
+                } else {
+                    let rem = src.len() - pos
+                    let cap = if rem > 4096u64 { count_array_elems_from(src, pos) } else { 0u64 }
+                    if cap > 0u64 { entities = Vec.with_capacity<Entity>(cap) }
+                    let index = 0u64
+                    loop {
+                        pos = std.json.skip_ws(src, pos)
+                        let handled = false
+                        if pos < src.len() && src[pos] == 123u8 {
+                            let idx = entities.len()
+                            entities.push(bare_entity())
+                            let ep = std.json.Pull.new(src[pos..])
+                            if (try pull_entity_into(mut ep, mut scratch, mut entities[idx])) is .Ok(_) {
+                                pos += ep.offset()
+                                handled = true
+                            } else {
+                                entities.truncate(idx)
+                            }
+                        }
+                        if !handled {
+                            fallback_entity(src, mut pos, list, index, legacy_advisories, mut entities, mut found)?
+                        }
+                        index += 1u64
+                        pos = std.json.skip_ws(src, pos)
+                        if pos < src.len() && src[pos] == 44u8 {
+                            pos += 1u64
+                            continue
+                        }
+                        if pos < src.len() && src[pos] == 93u8 {
+                            pos += 1u64
+                            break
+                        }
+                        fail std.json.Bad { at: pos, expected: "',' or ']'", found: std.json.Token.Other }
+                    }
+                }
+                if has_extras {
+                    keys.push("entities")
+                    values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
+                }
+            } else {
+                let fast_done = false
+                if !has_extras {
+                    if is_schema && (seen_top & 1u8) == 0u8 {
+                        let sp = std.json.Pull.new(src[pos..])
+                        if (try sp.read_i64()) is .Ok(n) && n == ENGINE_API.to_i64() {
+                            seen_top |= 1u8
+                            has_schema = true
+                            schema_val = ENGINE_API
+                            pos += sp.offset()
+                            fast_done = true
+                        }
+                    } else if is_scene && (seen_top & 2u8) == 0u8 {
+                        let sp = std.json.Pull.new(src[pos..])
+                        if (try sp.read_str()) is .Ok(s) {
+                            seen_top |= 2u8
+                            has_scene = true
+                            scene_name = move s
+                            pos += sp.offset()
+                            fast_done = true
+                        }
+                    }
+                }
+                if !fast_done {
+                    if !has_extras {
+                        has_extras = true
+                        if has_schema {
+                            keys.push("schema")
+                            values.push(std.json.Value.from_i64(schema_val.to_i64()))
+                        }
+                        if has_scene {
+                            keys.push("scene")
+                            values.push(std.json.Value.Str { value: scene_name.clone() })
+                        }
+                        if !first_entities {
+                            keys.push("entities")
+                            values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
+                        }
+                    }
+                    let kname = if is_entities { "entities" } else if is_schema { "schema" } else if is_scene { "scene" } else { move other_name }
+                    let end = pos
+                    std.json.skip_value_at(src, mut end, 1u64)?
+                    values.push(std.json.Value.parse_bytes(src[pos..end])?)
+                    keys.push(move kname)
+                    pos = end
+                }
+            }
+
+            pos = std.json.skip_ws(src, pos)
+            if pos < src.len() && src[pos] == 44u8 {
+                pos += 1u64
+                continue
+            }
+            if pos < src.len() && src[pos] == 125u8 {
+                pos += 1u64
+                break
+            }
+            fail std.json.Bad { at: pos, expected: "',' or '}'", found: std.json.Token.Other }
+        }
+    }
+
+    if !has_extras && seen_top == 7u8 {
+        let s = SceneData.new(scene_name)
+        s.schema = schema_val
+        s.entities = move entities
+        for issue in move found { issues.push(move issue) }
+        check_parents(s, list, mut issues)
+        return move s
+    }
+
+    if !has_extras {
+        if has_schema {
+            keys.push("schema")
+            values.push(std.json.Value.from_i64(schema_val.to_i64()))
+        }
+        if has_scene {
+            keys.push("scene")
+            values.push(std.json.Value.Str { value: scene_name.clone() })
+        }
+        if !first_entities {
+            keys.push("entities")
+            values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
+        }
+    }
+    finish_scene_fields(move keys, move values, path, legacy_advisories, mut issues, move entities, move found)
+}
+
+/// Decodes a scene file directly from UTF-8 bytes without constructing a DOM of the scene.
+pub fn read_scene_bytes(src: [u8], path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
+    let parsed = try {
+        let pos: u64 = 0u64
+        let s = read_scene_span(src, mut pos, path, legacy_advisories, mut issues)?
+        pos = std.json.skip_ws(src, pos)
+        if pos != src.len() {
+            fail std.json.Bad { at: pos, expected: "end of scene", found: std.json.Token.Open }
+        }
+        move s
+    }
+    match move parsed {
+        .Ok(s) => move s
+        .Err(_) => match move Fields.of_bytes(src, path, mut issues) {
+            .Some(f) => read_scene_mode(move f, legacy_advisories, mut issues)
+            .None => SceneData.new(scene)
+        }
+    }
+}
+
+/// Pulls a web-bundle map of strings (unwrapping `.Str` or JSON-encoding non-strings).
+/// Returns `.None` on duplicate keys or non-object input so callers can fall back.
+@inline(never)
+priv fn pull_web_text_map(src: [u8], mut pos: u64) -> Option<pe_codec.SortedMap<str>> {
+    let p = std.json.Pull.new(src[pos..])
+    let .Ok(k) = (try p.peek_kind()) else { return .None }
+    if !(k is .Object) { return .None }
+    if (try p.enter_object()) is .Err(_) { return .None }
+    let out = pe_codec.SortedMap.new<str>()
+    loop {
+        let .Ok(opt_key) = (try p.next_field_key()) else { return .None }
+        let .Some(key_raw) = opt_key else { break }
+        let .Ok(name) = (try std.json.key_str(key_raw)) else { return .None }
+        let .Ok(vk) = (try p.peek_kind()) else { return .None }
+        let val = if vk is .Str {
+            let .Ok(s) = (try p.read_str()) else { return .None }
+            move s
+        } else {
+            let .Ok(raw) = (try p.read_raw()) else { return .None }
+            let .Ok(v) = (try std.json.Value.parse_bytes(raw)) else { return .None }
+            std.json.Value.encode(v)
+        }
+        if out.insert(move name, move val) is .Some(_) { return .None }
+    }
+    pos += p.offset()
+    .Some(move out)
+}
+
+/// Pulls an object whose members are all strings (`Fields.named_texts`) or raw JSON texts (`Fields.raw_texts`).
+@inline(never)
+priv fn pull_strict_map(src: [u8], mut pos: u64, raw_json: bool) -> Option<pe_codec.SortedMap<str>> {
+    let p = std.json.Pull.new(src[pos..])
+    let .Ok(k) = (try p.peek_kind()) else { return .None }
+    if k is .Null {
+        if (try p.read_null()) is .Err(_) { return .None }
+        pos += p.offset()
+        return .Some(pe_codec.SortedMap.new<str>())
+    }
+    if !(k is .Object) { return .None }
+    if (try p.enter_object()) is .Err(_) { return .None }
+    let out = pe_codec.SortedMap.new<str>()
+    loop {
+        let .Ok(opt_key) = (try p.next_field_key()) else { return .None }
+        let .Some(key_raw) = opt_key else { break }
+        let .Ok(name) = (try std.json.key_str(key_raw)) else { return .None }
+        let val = if raw_json {
+            let .Ok(raw) = (try p.read_raw()) else { return .None }
+            let .Ok(v) = (try std.json.Value.parse_bytes(raw)) else { return .None }
+            std.json.Value.encode(v)
+        } else {
+            let .Ok(s) = (try p.read_str()) else { return .None }
+            move s
+        }
+        if out.insert(move name, move val) is .Some(_) { return .None }
+    }
+    pos += p.offset()
+    .Some(move out)
+}
+
+@cold
+priv fn load_materials_and_assets(
+    assets: pe_codec.SortedMap<str>,
+    exported: bool,
+    mat_fns: pe_codec.SortedMap<str>,
+    mats: pe_codec.SortedMap<str>,
+    mat_insts: pe_codec.SortedMap<str>,
+    mut project: Project,
+    mut issues: Vec<Issue>,
+) -> MaterialLibrary {
+    if !assets.is_empty() { read_assets(assets, exported, mut project.assets, mut issues) }
+    let library = if mat_fns.is_empty() && mats.is_empty() && mat_insts.is_empty() {
+        MaterialLibrary {}
+    } else {
+        MaterialLibrary.from_texts(mat_fns, mats, mat_insts, mut issues)
+    }
+    project.material_schema = MaterialSchema.of(library, project.assets)
+    move library
+}
+
+/// Zero-DOM single-pass reader for `{"game": {...}, "scene": {...}, ...}` web worlds.
+/// Avoids parsing the whole world into `std.json.Value`, re-encoding `scene`, or copying
+/// the multi-megabyte scene text. Returns `.None` for bundles (`files`/`scenes`), malformed
+/// inputs, or non-object `game`/`scene` so callers can fall back seamlessly.
+pub fn read_web_world_fast(world_text: str) -> Option<Reading> {
+    let src: [u8] = world_text
+    let pos: u64 = 0u64
+    if (try expect_byte(src, mut pos, 123u8, "'{'")) is .Err(_) { return .None }
+
+    let has_game = false
+    let game_issues = Vec.new<Issue>()
+    let game = Game.default("", "")
+    let declares_rules = false
+
+    let has_scene_parsed = false
+    let scene = SceneData.new("")
+    let scene_issues = Vec.new<Issue>()
+    let has_scene_span = false
+    let scene_from: u64 = 0u64
+    let scene_to: u64 = 0u64
+
+    let seen_maps: u32 = 0u32
+    let scripts = pe_codec.SortedMap.new<str>()
+    let assets = pe_codec.SortedMap.new<str>()
+    let mat_fns = pe_codec.SortedMap.new<str>()
+    let mats = pe_codec.SortedMap.new<str>()
+    let mat_insts = pe_codec.SortedMap.new<str>()
+    let ui_text = ""
+
+    pos = std.json.skip_ws(src, pos)
+    if pos < src.len() && src[pos] == 125u8 {
+        return .None
+    }
+
+    loop {
+        pos = std.json.skip_ws(src, pos)
+        let ktag: u8 = {
+            let .Ok(key_raw) = (try scan_json_key_raw(src, mut pos)) else { return .None }
+            if std.json.key_eq(key_raw, "files") || std.json.key_eq(key_raw, "scenes") { 1u8 }
+            else if std.json.key_eq(key_raw, "game") { 2u8 }
+            else if std.json.key_eq(key_raw, "scene") { 3u8 }
+            else if std.json.key_eq(key_raw, "scripts") { 4u8 }
+            else if std.json.key_eq(key_raw, "assets") { 5u8 }
+            else if std.json.key_eq(key_raw, "materialFunctions") { 6u8 }
+            else if std.json.key_eq(key_raw, "materials") { 7u8 }
+            else if std.json.key_eq(key_raw, "materialInstances") { 8u8 }
+            else if std.json.key_eq(key_raw, "ui") { 9u8 }
+            else { 10u8 }
+        }
+        if ktag == 1u8 { return .None }
+        if (try expect_byte(src, mut pos, 58u8, "':'")) is .Err(_) { return .None }
+        pos = std.json.skip_ws(src, pos)
+
+        if ktag == 2u8 {
+            if has_game || pos >= src.len() || src[pos] != 123u8 { return .None }
+            let end = pos
+            if (try std.json.skip_value_at(src, mut end, 1u64)) is .Err(_) { return .None }
+            has_game = true
+            let .Some(f) = Fields.of_bytes(src[pos..end], "game", mut game_issues) else { return .None }
+            declares_rules = f.has("rules")
+            game = read_game_mode(move f, false, mut game_issues)
+            pos = end
+        } else if ktag == 3u8 {
+            if has_scene_parsed || has_scene_span || pos >= src.len() || src[pos] != 123u8 { return .None }
+            if has_game {
+                let path = "scenes/${game.scene}"
+                let .Ok(sc) = (try read_scene_span(src, mut pos, path, false, mut scene_issues)) else { return .None }
+                scene = move sc
+                has_scene_parsed = true
+            } else {
+                scene_from = pos
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+                scene_to = pos
+                has_scene_span = true
+            }
+        } else if ktag == 4u8 {
+            if (seen_maps & 1u32) != 0u32 { return .None }
+            seen_maps |= 1u32
+            if pos < src.len() && src[pos] == 123u8 {
+                let .Some(m) = pull_web_text_map(src, mut pos) else { return .None }
+                scripts = move m
+            } else {
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+            }
+        } else if ktag == 5u8 {
+            if (seen_maps & 2u32) != 0u32 { return .None }
+            seen_maps |= 2u32
+            if pos < src.len() && src[pos] == 123u8 {
+                let .Some(m) = pull_web_text_map(src, mut pos) else { return .None }
+                assets = move m
+            } else {
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+            }
+        } else if ktag == 6u8 {
+            if (seen_maps & 4u32) != 0u32 { return .None }
+            seen_maps |= 4u32
+            if pos < src.len() && src[pos] == 123u8 {
+                let .Some(m) = pull_web_text_map(src, mut pos) else { return .None }
+                mat_fns = move m
+            } else {
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+            }
+        } else if ktag == 7u8 {
+            if (seen_maps & 8u32) != 0u32 { return .None }
+            seen_maps |= 8u32
+            if pos < src.len() && src[pos] == 123u8 {
+                let .Some(m) = pull_web_text_map(src, mut pos) else { return .None }
+                mats = move m
+            } else {
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+            }
+        } else if ktag == 8u8 {
+            if (seen_maps & 16u32) != 0u32 { return .None }
+            seen_maps |= 16u32
+            if pos < src.len() && src[pos] == 123u8 {
+                let .Some(m) = pull_web_text_map(src, mut pos) else { return .None }
+                mat_insts = move m
+            } else {
+                if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+            }
+        } else if ktag == 9u8 {
+            if (seen_maps & 32u32) != 0u32 { return .None }
+            seen_maps |= 32u32
+            if pos < src.len() && src[pos] == 34u8 {
+                let sp = std.json.Pull.new(src[pos..])
+                let .Ok(s) = (try sp.read_str()) else { return .None }
+                ui_text = move s
+                pos += sp.offset()
+            } else {
+                let end = pos
+                if (try std.json.skip_value_at(src, mut end, 1u64)) is .Err(_) { return .None }
+                let .Ok(v) = (try std.json.Value.parse_bytes(src[pos..end])) else { return .None }
+                ui_text = std.json.Value.encode(v)
+                pos = end
+            }
+        } else {
+            if (try std.json.skip_value_at(src, mut pos, 1u64)) is .Err(_) { return .None }
+        }
+
+        pos = std.json.skip_ws(src, pos)
+        if pos < src.len() && src[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < src.len() && src[pos] == 125u8 {
+            pos += 1u64
+            break
+        }
+        return .None
+    }
+
+    pos = std.json.skip_ws(src, pos)
+    if pos != src.len() || !has_game || (!has_scene_parsed && !has_scene_span) {
+        return .None
+    }
+
+    if has_scene_span {
+        let path = "scenes/${game.scene}"
+        scene = read_scene_bytes(src[scene_from..scene_to], path, game.scene, false, mut scene_issues)
+    }
+
+    let issues = move game_issues
+    if !scene.scene.is_empty() && scene.scene != game.scene {
+        // Matches `read_web_project` inserting under `scene.scene`, leaving `game.scene` missing.
+        issues.push(Issue { path: "game.scene", message: "there is no scene '${game.scene}'" })
+        scene = SceneData.new(game.scene)
+    } else {
+        for issue in move scene_issues { issues.push(move issue) }
+        if game.scene != scene.scene {
+            issues.push(Issue { path: "game.scene", message: "names '${game.scene}', but that file holds the scene '${scene.scene}'" })
+        }
+    }
+    if declares_rules && rules_issue(game.rules, game.play is .Some(_), scripts) is .Some(problem) {
+        issues.push(move problem)
+    }
+    let project = Project.new(move game, move scene)
+    project.scripts = move scripts
+    project.ui = move ui_text
+    let library = if assets.is_empty() && mat_fns.is_empty() && mats.is_empty() && mat_insts.is_empty() {
+        MaterialLibrary {}
+    } else {
+        load_materials_and_assets(assets, false, mat_fns, mats, mat_insts, mut project, mut issues)
+    }
+    project.checked(library, mut issues)
+    .Some(Reading { project: move project, issues: move issues, library: move library })
+}
+
+/// Zero-DOM single-pass reader for `world.read_world` (`{"game": ..., "scene": ..., ...}` exports).
+/// Preserves exact `world` path prefixes, `exported: true` asset semantics, and unknown-field checks.
+fn read_world_fast(world_text: str) -> Option<Reading> {
+    let src: [u8] = world_text
+    let pos: u64 = 0u64
+    if (try expect_byte(src, mut pos, 123u8, "'{'")) is .Err(_) { return .None }
+
+    let seen: u32 = 0u32
+    let game_issues = Vec.new<Issue>()
+    let game = Game.default("", "")
+    let scene_issues = Vec.new<Issue>()
+    let scene = SceneData.new("")
+    let scripts = pe_codec.SortedMap.new<str>()
+    let assets = pe_codec.SortedMap.new<str>()
+    let mat_fns = pe_codec.SortedMap.new<str>()
+    let mats = pe_codec.SortedMap.new<str>()
+    let mat_insts = pe_codec.SortedMap.new<str>()
+
+    pos = std.json.skip_ws(src, pos)
+    if pos < src.len() && src[pos] == 125u8 { return .None }
+
+    loop {
+        pos = std.json.skip_ws(src, pos)
+        let ktag: u8 = {
+            let .Ok(key_raw) = (try scan_json_key_raw(src, mut pos)) else { return .None }
+            if std.json.key_eq(key_raw, "game") { 1u8 }
+            else if std.json.key_eq(key_raw, "scene") { 2u8 }
+            else if std.json.key_eq(key_raw, "scripts") { 3u8 }
+            else if std.json.key_eq(key_raw, "assets") { 4u8 }
+            else if std.json.key_eq(key_raw, "materialFunctions") { 5u8 }
+            else if std.json.key_eq(key_raw, "materials") { 6u8 }
+            else if std.json.key_eq(key_raw, "materialInstances") { 7u8 }
+            else if std.json.key_eq(key_raw, "routes") { 8u8 }
+            else if std.json.key_eq(key_raw, "kits") { 9u8 }
+            else if std.json.key_eq(key_raw, "ui") { 10u8 }
+            else { 0u8 }
+        }
+        if ktag == 0u8 { return .None }
+        if (try expect_byte(src, mut pos, 58u8, "':'")) is .Err(_) { return .None }
+        pos = std.json.skip_ws(src, pos)
+
+        if ktag == 1u8 {
+            if (seen & 1u32) != 0u32 || pos >= src.len() || src[pos] != 123u8 { return .None }
+            seen |= 1u32
+            let end = pos
+            if (try std.json.skip_value_at(src, mut end, 1u64)) is .Err(_) { return .None }
+            let .Some(f) = Fields.of_bytes(src[pos..end], "world.game", mut game_issues) else { return .None }
+            game = read_game_mode(move f, false, mut game_issues)
+            pos = end
+        } else if ktag == 2u8 {
+            if (seen & 2u32) != 0u32 || pos >= src.len() || src[pos] != 123u8 { return .None }
+            seen |= 2u32
+            let .Ok(sc) = (try read_scene_span(src, mut pos, "world.scene", false, mut scene_issues)) else { return .None }
+            scene = move sc
+        } else if ktag == 3u8 {
+            if (seen & 4u32) != 0u32 { return .None }
+            seen |= 4u32
+            let .Some(m) = pull_strict_map(src, mut pos, false) else { return .None }
+            scripts = move m
+        } else if ktag == 4u8 {
+            if (seen & 8u32) != 0u32 { return .None }
+            seen |= 8u32
+            let .Some(m) = pull_strict_map(src, mut pos, true) else { return .None }
+            assets = move m
+        } else if ktag == 5u8 {
+            if (seen & 16u32) != 0u32 { return .None }
+            seen |= 16u32
+            let .Some(m) = pull_strict_map(src, mut pos, true) else { return .None }
+            mat_fns = move m
+        } else if ktag == 6u8 {
+            if (seen & 32u32) != 0u32 { return .None }
+            seen |= 32u32
+            let .Some(m) = pull_strict_map(src, mut pos, true) else { return .None }
+            mats = move m
+        } else if ktag == 7u8 {
+            if (seen & 64u32) != 0u32 { return .None }
+            seen |= 64u32
+            let .Some(m) = pull_strict_map(src, mut pos, true) else { return .None }
+            mat_insts = move m
+        } else {
+            let bit = 1u32 << (ktag.to_u32() - 1u32)
+            if (seen & bit) != 0u32 { return .None }
+            seen |= bit
+            // Only empty `later` fields (`null`, `[]`, `{}`) produce zero issues.
+            let p = std.json.Pull.new(src[pos..])
+            let .Ok(k) = (try p.peek_kind()) else { return .None }
+            if k is .Null {
+                if (try p.read_null()) is .Err(_) { return .None }
+            } else if k is .Object {
+                if (try p.enter_object()) is .Err(_) { return .None }
+                if !((try p.next_field_key()) is .Ok(.None)) { return .None }
+            } else if k is .Array {
+                if (try p.enter_array()) is .Err(_) { return .None }
+                if !((try p.next_elem_kind()) is .Ok(.None)) { return .None }
+            } else {
+                return .None
+            }
+            pos += p.offset()
+        }
+
+        pos = std.json.skip_ws(src, pos)
+        if pos < src.len() && src[pos] == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if pos < src.len() && src[pos] == 125u8 {
+            pos += 1u64
+            break
+        }
+        return .None
+    }
+
+    pos = std.json.skip_ws(src, pos)
+    if pos != src.len() || (seen & 3u32) != 3u32 { return .None }
+    let issues = move game_issues
+    for issue in move scene_issues { issues.push(move issue) }
+    let project = Project.new(move game, move scene)
+    project.scripts = move scripts
+    let library = if assets.is_empty() && mat_fns.is_empty() && mats.is_empty() && mat_insts.is_empty() {
+        MaterialLibrary {}
+    } else {
+        load_materials_and_assets(assets, true, mat_fns, mats, mat_insts, mut project, mut issues)
+    }
+    project.checked(library, mut issues)
+    .Some(Reading { project: move project, issues: move issues, library: move library })
+}

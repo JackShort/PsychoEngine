@@ -60,14 +60,24 @@ fn web_game_value(text: str) -> std.json.Value fails { std.json.Bad } {
     std.json.Value.parse(text)?
 }
 
+/// Checks whether `text` is empty or `"{}"` ignoring ASCII whitespace without allocating a copy.
+priv fn is_empty_or_empty_object(text: str) -> bool {
+    let b: [u8] = text
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi -= 1u64 }
+    if lo == hi { return true }
+    hi - lo == 2u64 && b[lo] == 123u8 && b[lo + 1u64] == 125u8
+}
+
 /// Reads either an exported `world.json` OR a multi-file `ProjectTexts` JSON bundle
 /// (`{game, scenes, scripts, assets, materialFunctions, materials, materialInstances, ui}`)
 /// via `world.read_project_playable` so `game.play.{npc,sdk,levels,ui,params,triggers,animation}`,
 /// `Policy`/`Spot`, CCD, cylinders/cones/plane/ragdolls/wheels, and `audio.{soundEvents,parameters,continuous}`
 /// all load cleanly in the web player!
 pub fn read_web_project(world_text: str) -> world.Reading {
-    let trimmed = world_text.trim()
-    if trimmed.is_empty() || trimmed == "{}" {
+    if is_empty_or_empty_object(world_text) {
         let g = world.Game.default("default", "Default")
         let s = world.SceneData.new("main")
         return world.Reading {
@@ -76,7 +86,9 @@ pub fn read_web_project(world_text: str) -> world.Reading {
             library: world.MaterialLibrary {}
         }
     }
-    if world.read_played_bundle(trimmed) is .Some(bundle) { return move bundle }
+    if world.read_web_world_fast(world_text) is .Some(fast) { return move fast }
+    if world.read_played_bundle(world_text) is .Some(bundle) { return move bundle }
+    let trimmed = world_text.trim()
     if (try std.json.Value.parse(trimmed)) is .Ok(root) {
         if root.get_view("scenes") is .Some(scenes_v) {
             let game_text = match root.get_view("game") {
@@ -256,6 +268,19 @@ priv fn build_run_for_project(
     .Ok((move run, project.game.play is .Some(_)))
 }
 
+@inline(never)
+priv fn build_run_for_project_owned(
+    move project: world.Project,
+    script_source: str,
+    seed: u32,
+) -> Result<(world.Run<WebGameplayModule, WebPluginSet>, bool), str> {
+    let started = project.game.play is .Some(_)
+    let rules_id = project.game.rules.clone()
+    let module = WebGameplayModule.for_script(script_source, rules_id)
+    let run = world.Run.preview_owned(move project, script_source, move module, WebPluginSet.new(), seed)?
+    .Ok((move run, started))
+}
+
 pub fn interpolate_lens(prev: world.Lens, cur: world.Lens, alpha_in: f32) -> world.Lens {
     cur.interpolated(prev, pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32))
 }
@@ -331,6 +356,8 @@ pub struct WebGameSession {
     applied_changes: u64 = 0u64
     pub instrumented: bool
     pub last_out: str
+    pub last_save_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub last_out_is_save: bool = false
     pub last_terrain: Vec<f32>
     pub last_pcm: Vec<f32>
     pub last_err: str
@@ -377,6 +404,10 @@ fn check_web_rules(reading: world.Reading) -> Result<(), str> {
 }
 
 pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameSession, str> {
+    WebGameSession.open_owned(world_text.clone(), code_bytes)
+}
+
+pub fn WebGameSession.open_owned(move world_text: str, code_bytes: [u8]) -> Result<WebGameSession, str> {
     let reading = read_web_project(world_text)
     check_web_rules(reading)?
     let project = move reading.project
@@ -389,14 +420,22 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
     }
 
     let seed = project.game.seed
-    let (run, started_as_game) = build_run_for_project(project, script_src, seed)?
-    let linked = linked_for_play(project, script_src, started_as_game, mut run)?
     let audio_json = match project.game.play {
         .Some(pl) => pl.audio_json.clone()
         .None => "{}"
     }
-    let bank = WebSoundBank.new(audio_json)
     let audio_limits = project.budgets().assets
+    let (run, started_as_game) = build_run_for_project_owned(move project, script_src, seed)?
+    let tpl = std.mem.take(mut run.template)
+    let linked = match move tpl {
+        .Some(authored) => {
+            let res = linked_for_play(authored, script_src, started_as_game, mut run)
+            run.template = .Some(move authored)
+            res?
+        }
+        .None => Vec.new<world.CompiledProgramModule<pe_linked.Program>>()
+    }
+    let bank = WebSoundBank.new(audio_json)
     if bank.bank.sample_ids().len() > audio_limits.max_audio_files {
         return .Err("graph samples exceed game.budgets.assets.maxAudioFiles")
     }
@@ -412,7 +451,7 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
 
     .Ok(WebGameSession {
         linked: move linked
-        world_text: world_text.clone()
+        world_text: move world_text
         script_source: move script_src
         read_issues: move issues
         material_library: move reading.library
@@ -435,8 +474,8 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
 }
 
 @inline(never)
-priv fn open_game_res_boxed(world_text: str, code_bytes: [u8]) -> std.Box<Result<WebGameSession, str>> {
-    std.Box.new(WebGameSession.open(world_text, code_bytes))
+priv fn open_game_res_boxed(move world_text: str, code_bytes: [u8]) -> std.Box<Result<WebGameSession, str>> {
+    std.Box.new(WebGameSession.open_owned(move world_text, code_bytes))
 }
 
 @inline(never)
@@ -450,7 +489,12 @@ priv fn unwrap_game_box(move res_box: std.Box<Result<WebGameSession, str>>) -> R
 /// Boxed constructor keeping `WebGameSession` off Wasm export stack frames.
 @inline(never)
 pub fn WebGameSession.open_boxed(world_text: str, code_bytes: [u8]) -> Result<std.Box<WebGameSession>, str> {
-    let res_box = open_game_res_boxed(world_text, code_bytes)
+    WebGameSession.open_boxed_owned(world_text.clone(), code_bytes)
+}
+
+@inline(never)
+pub fn WebGameSession.open_boxed_owned(move world_text: str, code_bytes: [u8]) -> Result<std.Box<WebGameSession>, str> {
+    let res_box = open_game_res_boxed(move world_text, code_bytes)
     unwrap_game_box(move res_box)
 }
 

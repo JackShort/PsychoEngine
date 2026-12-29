@@ -1079,12 +1079,8 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     .Ok(move a)
 }
 
-/// The world's part of the state's text. Its digest is that of `main` as long as the order of the
-/// parts, their names and their numbers are those of `main` (`crates/world/src/arcade.rs::Arcade`).
-/// `rules` is the state of the module and `plugins` are those of the plugins, which only a snapshot,
-/// the digest and going back ask for.
-pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.PluginStateStore, mut jb: JsonBuf, compiled_tick: Option<u32> = .None) {
-    jb.push_byte(123u8)
+@cold
+priv fn append_arcade_head_optional(a: Arcade, plugins: pe_plugin.PluginStateStore, mut jb: JsonBuf) {
     if !a.named_sounds.is_empty() {
         jb.push_raw("\"sounds\":")
         a.named_sounds.push_state(mut jb)
@@ -1105,13 +1101,48 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
         jb.push_raw(a.external_native_states_json)
         jb.push_byte(44u8)
     }
-    a.runtime.append_locks(mut jb)
-    a.runtime.append_weather(a.weather, mut jb)
-    if a.runtime.post_grade is .Some(grade) {
-        jb.push_raw("\"post\":")
-        push_lens_grade(mut jb, grade)
-        jb.push_byte(44u8)
+}
+
+@cold
+priv fn append_arcade_post_grade(grade: Grade, mut jb: JsonBuf) {
+    jb.push_raw("\"post\":")
+    push_lens_grade(mut jb, grade)
+    jb.push_byte(44u8)
+}
+
+@cold
+priv fn append_arcade_sdk_snapshot(a: Arcade, mut jb: JsonBuf) {
+    jb.push_raw(",\"sdk\":")
+    if a.sdk.version != 0u32 { a.sdk.write_storage(a.poses, mut jb) }
+    else { a.sdk.append_snapshot_json(mut jb) }
+}
+
+@cold
+priv fn append_arcade_locals_snapshot(a: Arcade, mut jb: JsonBuf) { a.write_locals(mut jb) }
+
+@cold
+priv fn append_arcade_trails_snapshot(history: EmitterHistory, mut jb: JsonBuf) { history.write_trails(mut jb) }
+
+@cold
+priv fn append_arcade_plugin_answers_snapshot(a: Arcade, checkpoint: str, clock_cp: str, mut jb: JsonBuf) {
+    push_plugin_answers(mut jb, a.plugin_answers, checkpoint, clock_cp)
+}
+
+/// The world's part of the state's text. Its digest is that of `main` as long as the order of the
+/// parts, their names and their numbers are those of `main` (`crates/world/src/arcade.rs::Arcade`).
+/// `rules` is the state of the module and `plugins` are those of the plugins, which only a snapshot,
+/// the digest and going back ask for.
+@inline(never)
+pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.PluginStateStore, mut jb: JsonBuf, compiled_tick: Option<u32> = .None) {
+    jb.push_byte(123u8)
+    if !a.named_sounds.is_empty() || a.navigation is .Some(_) || a.runtime.levels is .Some(_)
+        || !plugins.is_empty() || !a.external_native_states_json.is_empty()
+    {
+        append_arcade_head_optional(a, plugins, mut jb)
     }
+    if a.runtime.locks is .Some(_) { a.runtime.append_locks(mut jb) }
+    if a.runtime.weather_set || a.runtime.weather_tx is .Some(_) { a.runtime.append_weather(a.weather, mut jb) }
+    if a.runtime.post_grade is .Some(grade) { append_arcade_post_grade(grade, mut jb) }
     jb.push_raw("\"state\":")
     // ScriptRun.save stores world state plus every owner, timer and RNG
     // stream. The hosted engine and WebAssembly expose world state here and
@@ -1131,7 +1162,9 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     push_lens_json(mut jb, a.camera)
     jb.push_raw(",\"previousCamera\":")
     push_lens_json(mut jb, a.previous_camera)
-    a.runtime.write_cameras(mut jb)
+    if !a.runtime.cameras.now.is_empty() || !a.runtime.cameras.before.is_empty() || !a.runtime.cameras.targets.is_empty() {
+        a.runtime.write_cameras(mut jb)
+    }
     jb.push_byte(44u8)
     a.controls.push_state(mut jb)
     jb.push_raw(",\"physics\":")
@@ -1140,19 +1173,20 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     push_poses_json(mut jb, a.poses)
     jb.push_raw(",\"previous\":")
     push_poses_before_json(mut jb, a.poses)
-    if !a.locals.is_empty() { a.write_locals(mut jb) }
-    a.runtime.append_flights(mut jb)
+    if !a.locals.is_empty() { append_arcade_locals_snapshot(a, mut jb) }
+    if !a.runtime.flights.is_empty() { a.runtime.append_flights(mut jb) }
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
-    a.params.append_state(mut jb)
-    if a.sdk_on {
-        jb.push_raw(",\"sdk\":")
-        if a.sdk.version != 0u32 { a.sdk.write_storage(a.poses, mut jb) }
-        else { a.sdk.append_snapshot_json(mut jb) }
+    if !a.params.specs.is_empty() || !a.params.triggers.is_empty() || !a.params.retired.is_empty() {
+        a.params.append_state(mut jb)
     }
-    if a.history is .Some(history) { history.write_trails(mut jb) }
-    a.runtime.append_decals(mut jb)
-    push_plugin_answers(mut jb, a.plugin_answers, checkpoint, a.runtime.sound_rt.clock_checkpoint())
+    if a.sdk_on { append_arcade_sdk_snapshot(a, mut jb) }
+    if a.history is .Some(history) { append_arcade_trails_snapshot(history, mut jb) }
+    if !a.runtime.decals.is_empty() || a.runtime.decal_serial != 0u32 { a.runtime.append_decals(mut jb) }
+    let clock_cp = if a.runtime.sound_rt.scheduled is .Some(_) { a.runtime.sound_rt.clock_checkpoint() } else { "" }
+    if !a.plugin_answers.is_empty() || !checkpoint.is_empty() || !clock_cp.is_empty() {
+        append_arcade_plugin_answers_snapshot(a, checkpoint, clock_cp, mut jb)
+    }
     jb.push_byte(125u8)
 }
 
@@ -2803,6 +2837,7 @@ pub fn echo_build_arcade() -> Result<Arcade, str> {
 }
 
 /// Active level summary for `Run.seen()` (`null` or `[id, entered]`).
+@cold
 pub fn Arcade.seen_level_json(a: Arcade) -> str {
     match a.runtime.levels {
         .Some(lv) => lv.seen_json()

@@ -439,6 +439,44 @@ pub fn Run.start_with<M: GameplayModule + std.Storable, P: PluginSet + std.Stora
     }
 }
 
+/// Like `Run.preview_with`, taking ownership of `project` so `r.template` moves it directly
+/// without deep-cloning all scene entities on large-world startup.
+pub fn Run.preview_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .Some(_) {
+        return match Run.start_with_owned(move project, script_source, move module, like, seed) {
+            .Ok(r) => .Ok(move r)
+            .Err(issues) => .Err(all_reasons(issues))
+        }
+    }
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, plugins)) => run_of_owned(move project, script_source, move module, move plugins, move arc, seed)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Like `Run.start_with`, moving `project` directly into `r.template` without cloning.
+pub fn Run.start_with_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, Vec<Issue>> {
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, set)) => match start_of_owned(move project, script_source, move module, move set, move arc, seed) {
+            .Ok(run) => .Ok(move run)
+            .Err(why) => .Err([Issue { path: "game", message: why }])
+        }
+        .Err(issues) => .Err(move issues)
+    }
+}
+
 /// A static editor scene can be viewed before a game is authored. Keep
 /// plugin validation and startup identical in both paths. A playable project
 /// must use its actual script and simulation, including failures.
@@ -889,6 +927,50 @@ pub fn Run.close_fork<S: pe.Program + ProgramFork, P: PluginSet>(
 ) {
     r.module.drop_fork()
     r.initial_module.drop_fork()
+}
+
+priv fn start_of_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .None { return .Err("project requires game.play") }
+    let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
+    if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
+    if module.restore_state_json(project.initial_state_json()?) is .Err(e) { return .Err(e.message()) }
+    let run = run_of_owned(move project, script_source, move module, move plugins, move arc, seed)?
+    run.is_game = true
+    .Ok(move run)
+}
+
+priv fn run_of_owned<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move project: Project,
+    script_source: str,
+    move module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    module.bind_project(project, script_source)
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.opening_walk(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
+    let sim_id = project.simulation_identity()
+    let r = Run.with_plugins(move sim, move module, move plugins, sim_id)?
+    r.walk = move walk
+    r.template = .Some(move project)
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
 }
 
 priv fn start_of<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
@@ -1394,10 +1476,24 @@ pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move ne
 /// Changes with what a player notices (tick, seed, seat, outcome, active level, module state,
 /// visible poses) and stays stable across internal engine fields so saves replay across versions.
 pub fn Run.seen<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    let level_json = if r.state.play.runtime.levels is .Some(_) { r.state.play.seen_level_json() } else { "null" }
     let h = seen_start(r.state.tick, r.state.seed, r.state.player, r.state.result,
-        r.state.play.seen_level_json(), r.module.visible_state_json())
-    r.state.play.seen_members(mut h)
+        level_json, r.module.visible_state_json())
+    if r.state.play.sdk_on { r.state.play.seen_members(mut h) }
     r.state.play.finish_seen(mut h)
+}
+
+@cold
+priv fn seen_match_end_json(res: MatchEnd) -> str {
+    let out_jb = JsonBuf.with_capacity(64u64)
+    out_jb.push_raw("[")
+    out_jb.push_u32(res.tick)
+    out_jb.push_raw(",")
+    match res.winner { .Some(w) => out_jb.push_u64(w.to_u64()), .None => out_jb.push_raw("null") }
+    out_jb.push_raw(",")
+    out_jb.push_str(res.reason)
+    out_jb.push_raw("]")
+    out_jb.into_str()
 }
 
 fn seen_start(tick: u32, seed: u32, player: u8, result: Option<MatchEnd>, level: str, state: str) -> pe_codec.Blake3Hasher {
@@ -1406,20 +1502,10 @@ fn seen_start(tick: u32, seed: u32, player: u8, result: Option<MatchEnd>, level:
     h.update_u32_le(tick)
     h.update_u32_le(seed)
     h.update_u32_le(player.to_u32())
-    let out_jb = JsonBuf.with_capacity(64u64)
     match result {
-        .Some(res) => {
-            out_jb.push_raw("[")
-            out_jb.push_u32(res.tick)
-            out_jb.push_raw(",")
-            match res.winner { .Some(w) => out_jb.push_u64(w.to_u64()), .None => out_jb.push_raw("null") }
-            out_jb.push_raw(",")
-            out_jb.push_str(res.reason)
-            out_jb.push_raw("]")
-        }
-        .None => out_jb.push_raw("null")
+        .Some(res) => seen_part(mut h, seen_match_end_json(res))
+        .None => seen_part(mut h, "null")
     }
-    seen_part(mut h, out_jb.into_str())
     seen_part(mut h, level)
     seen_part(mut h, state)
     move h
@@ -1677,6 +1763,11 @@ fn Run.recording_frame<M, P>(r: Run<M, P>, move digest: str, move seen: str) -> 
 /// Byte-for-byte `origin/main` JSON text of the current run's recording.
 pub fn Run.recording_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
     r.recording_frame(r.digest(), r.seen()).tape_text(r.inputs)
+}
+
+/// Writes the exact recording JSON UTF-8 bytes directly into a reusable `Bytes` buffer.
+pub fn Run.recording_bytes_into<M: GameplayModule, P: PluginSet>(r: Run<M, P>, mut out: std.bytes.Bytes) {
+    r.recording_frame(r.digest(), r.seen()).tape_bytes_into(r.inputs, mut out)
 }
 
 /// Recording of ticks strictly after `after` up to `r.state.tick` alone (for a journal written

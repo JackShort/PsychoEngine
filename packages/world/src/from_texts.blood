@@ -160,21 +160,30 @@ pub fn read_world_files(files_obj: std.json.Value, primary: str = "") -> Reading
 /// of scene data. Original multi-file exports have the scene in `files` already.
 pub fn read_played_bundle(text: str) -> Option<Reading> {
     let bytes: [u8] = text
-    let cur = std.json.Cursor.new(bytes)
-    let primary = ""
+    let p = std.json.Pull.new(bytes)
     let files = std.json.Value.Null
+    let has_primary = false
+    let primary_from: u64 = 0u64
+    let primary_to: u64 = 0u64
     let ok = try {
-        while cur.next_field()? is .Some(field) {
-            let key = member_name(field)?
-            if key == "files" && field.value.kind()? is .Object {
-                files = std.json.Value.parse(std.text.from_utf8_lossy(field.value.raw()?))?
-            } else if key == "scene" && field.value.kind()? is .Object {
-                primary = std.text.from_utf8_lossy(field.value.raw()?)
+        if !(p.peek_kind()? is .Object) { return .None }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key_raw) {
+            if std.json.key_eq(key_raw, "files") && (p.peek_kind()? is .Object) {
+                files = std.json.Value.parse_bytes(p.read_raw()?)?
+            } else if std.json.key_eq(key_raw, "scene") && (p.peek_kind()? is .Object) {
+                primary_from = p.offset()
+                p.skip_value()?
+                primary_to = p.offset()
+                has_primary = true
+            } else {
+                p.skip_value()?
             }
         }
-        cur.at_end()
+        p.at_end()
     } catch { _ => false }
     if !ok || !files.is_object() { return .None }
+    let primary = if has_primary { std.text.from_utf8_lossy(bytes[primary_from..primary_to]) } else { "" }
     .Some(read_world_files(files, primary))
 }
 
@@ -183,6 +192,7 @@ pub fn read_played_bundle(text: str) -> Option<Reading> {
 /// Accepts both `{"files": {"game.json": ..., "scenes/...": ...}}` (`Project.played_json()`) and
 /// `{"game": ..., "scene": ...}` exports, reading `game.play.sdk` and other playable blocks cleanly.
 pub fn read_world(text: str) -> Reading {
+    if read_world_fast(text) is .Some(fast) { return move fast }
     if read_played_bundle(text) is .Some(bundle) { return move bundle }
     let issues = Vec.new<Issue>()
     let project = Project.new(Game.default("", ""), SceneData.new(""))
@@ -203,7 +213,7 @@ pub fn read_world(text: str) -> Reading {
 }
 
 /// What concerns the scene as a whole, and what it takes from elsewhere.
-priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: Vec<Issue>) {
+fn Project.checked(project: Project, library: MaterialLibrary, mut issues: Vec<Issue>) {
     if project.game.play is .Some(play) && play.levels is .Some(plan) {
         if project.validate_level_activity(plan) is .Err(why) {
             issues.push(Issue { path: "game.play.levels", message: why })
@@ -228,9 +238,11 @@ priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: 
             }
         }
         if e.visual is .Some(v) {
-            let path = "${list}.${e.id}.components.Visual"
-            check_materials(v, project.assets, library, path, mut issues)
-            project.check_screens(v, path, mut issues)
+            if v.material is .Some(_) || !v.materials.is_empty() || v.render_target is .Some(_) || !v.parts.is_empty() {
+                let path = "${list}.${e.id}.components.Visual"
+                check_materials(v, project.assets, library, path, mut issues)
+                project.check_screens(v, path, mut issues)
+            }
         }
     }
     if project.game.terrain is .Some(t) { if t.surfaces is .Some(s) { check_ground(s, project.assets, library, mut issues) } }
@@ -241,7 +253,7 @@ priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: 
 }
 
 /// An export tells the slots of its surfaces in `scenery.json`, so there they may be missing.
-priv fn read_assets(texts: pe_codec.SortedMap<str>, exported: bool, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
+fn read_assets(texts: pe_codec.SortedMap<str>, exported: bool, mut assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) {
     let slots = std.Map.new<u32, str>()
     for i in 0u64..texts.len() {
         let id = texts.keys_view()[i]
@@ -280,19 +292,25 @@ priv fn Fields.of_settings(mut f: Fields, text: str) -> Option<SurfaceSlot> {
 
 /// Whether what the lights name is there, and no torch glows for two of them.
 priv fn check_lights(p: Project, list: str, mut issues: Vec<Issue>) {
+    let has_emissive = false
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(light) = e.light else { continue }
+        if light.emissive is .Some(_) { has_emissive = true }
+        if light.profile is .Some(profile) {
+            let there = match p.assets.get_view(profile.asset) { .Some(a) => a.format == "profile", .None => false }
+            if !there { issues.push(Issue { path: "${list}.${e.id}.components.Light.profile.asset", message: "there is no profile '${profile.asset}'" }) }
+        }
+    }
+    if !has_emissive { return }
     let driven = std.Set.new<str>()
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
         let .Some(light) = e.light else { continue }
-        let path = "${list}.${e.id}.components.Light"
         if light.emissive is .Some(id) {
             let torch = match p.find_entity(id) { .Some(at) => p.scene.entities[at].has_torch, .None => false }
             let first = driven.insert(id.clone())
-            if !first || !torch { issues.push(Issue { path: "${path}.emissive", message: "needs an entity with a torch that no other light drives" }) }
-        }
-        if light.profile is .Some(profile) {
-            let there = match p.assets.get_view(profile.asset) { .Some(a) => a.format == "profile", .None => false }
-            if !there { issues.push(Issue { path: "${path}.profile.asset", message: "there is no profile '${profile.asset}'" }) }
+            if !first || !torch { issues.push(Issue { path: "${list}.${e.id}.components.Light.emissive", message: "needs an entity with a torch that no other light drives" }) }
         }
     }
 }
@@ -341,7 +359,7 @@ priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
     read_game_mode(move f, true, mut issues)
 }
 
-priv fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
+fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
     f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "environment"])
     if f.member_is_object("play") { f.needs(["rules"]) }
     let g = Game.default(f.text("id", ""), f.text("name", ""))
@@ -589,53 +607,11 @@ priv fn read_scene(move f: Fields, mut issues: Vec<Issue>) -> SceneData {
 }
 
 priv fn read_scene_file(text: str, path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
-    read_scene_text(text, path, legacy_advisories, mut issues) catch {
-        _ => match move Fields.of_text(text, path, mut issues) {
-            .Some(f) => read_scene_mode(move f, legacy_advisories, mut issues)
-            .None => SceneData.new(scene)
-        }
-    }
-}
-
-/// Consume one entity at a time. Keep field order, duplicate-field errors, entity
-/// indices, and all checks that need the complete set of parents, bodies and prefabs.
-priv fn read_scene_text(text: str, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData fails { std.json.Bad } {
     let bytes: [u8] = text
-    let cur = std.json.Cursor.new(bytes)
-    let keys = Vec.new<str>()
-    let values = Vec.new<std.json.Value>()
-    let entities = Vec.new<Entity>()
-    let found = Vec.new<Issue>()
-    let list = "${path}: entities"
-    let first = true
-    while cur.next_field()? is .Some(field) {
-        let key = member_name(field)?
-        if key == "entities" && first && field.value.kind()? is .Array {
-            let items = field.value
-            let index = 0u64
-            while items.next_elem()? is .Some(item) {
-                let value = std.json.Value.parse(std.text.from_utf8_lossy(item.raw()?))?
-                if Fields.of(move value, "${list}[${index}]", mut found) is .Some(f) {
-                    entities.push(read_entity_mode(move f, list, legacy_advisories, mut found))
-                }
-                index += 1u64
-            }
-            values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
-        } else {
-            values.push(std.json.Value.parse(std.text.from_utf8_lossy(field.value.raw()?))?)
-        }
-        if key == "entities" { first = false }
-        keys.push(move key)
-    }
-    if !cur.at_end() {
-        fail std.json.Bad { at: cur.offset(), expected: "end of scene", found: std.json.Token.Open }
-    }
-    let value = std.json.Value.Object { keys: move keys.items, values: move values.items }
-    let .Some(f) = Fields.of(move value, path, mut issues) else { return SceneData.new("") }
-    read_scene_mode(move f, legacy_advisories, mut issues, move entities, move found)
+    read_scene_bytes(bytes, path, scene, legacy_advisories, mut issues)
 }
 
-priv fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
+fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
     f.needs(["schema", "scene", "entities"])
     let s = SceneData.new(f.text("scene", ""))
     s.schema = f.count("schema", ENGINE_API)
@@ -661,7 +637,7 @@ priv fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec
     s
 }
 
-priv fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> Entity {
+fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> Entity {
     f.needs(["id", "name", "components"])
     let named = f.has("id")
     let id = f.text("id", "")
@@ -1106,9 +1082,30 @@ priv fn check_bodies(s: SceneData, path: str, mut issues: Vec<Issue>) {
 }
 
 /// Every ID once, every parent there and of unit scale, and no way up that comes back to itself.
-priv fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
-    let places = std.Map.new<str, u64>()
-    for i in 0u64..s.entities.len() {
+fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let n = s.entities.len()
+    let has_parent = false
+    for i in 0u64..n {
+        if s.entities[i].parent is .Some(_) { has_parent = true; break }
+    }
+    if !has_parent {
+        let seen = std.Set.with_capacity<str>(n)
+        for i in 0u64..n {
+            let id = s.entities[i].id
+            if !seen.insert(id.clone()) {
+                issues.push(Issue { path: "${path}.${id}", message: "is there twice" })
+            }
+        }
+        return
+    }
+    check_parents_hierarchy(s, path, mut issues)
+}
+
+@cold
+priv fn check_parents_hierarchy(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let n = s.entities.len()
+    let places = std.Map.with_capacity<str, u64>(n)
+    for i in 0u64..n {
         let id = s.entities[i].id
         if places.contains(id) {
             issues.push(Issue { path: "${path}.${id}", message: "is there twice" })
@@ -1117,9 +1114,12 @@ priv fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
         }
     }
     // 0 is not looked at yet, 1 is on the way up that we follow, 2 is done
-    let state = Vec.filled<u8>(s.entities.len(), 0u8)
-    for first in 0u64..s.entities.len() {
-        let way = Vec.new<u64>()
+    let state = Vec.filled<u8>(n, 0u8)
+    let way = Vec.new<u64>()
+    for first in 0u64..n {
+        if state[first] != 0u8 { continue }
+        if s.entities[first].parent is .None { state[first] = 2u8; continue }
+        way.clear()
         let at = first
         while state[at] == 0u8 {
             state[at] = 1u8

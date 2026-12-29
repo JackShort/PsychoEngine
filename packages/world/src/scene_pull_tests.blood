@@ -1,0 +1,133 @@
+/// Unit tests verifying zero-DOM streaming scene deserialization (`scene_pull.blood`),
+/// fast compact JSON writing (`push_compact_json_into`), and reusable-buffer save encoding
+/// (`Run.recording_bytes_into`) maintain 100% parity with DOM/fallback paths.
+namespace world
+
+priv fn read_scene_dom_reference(src: str, path: str, legacy_advisories: bool) -> (SceneData, Vec<Issue>) {
+    let issues = Vec.new<Issue>()
+    let b: [u8] = src
+    let .Some(f) = Fields.of_bytes(b, path, mut issues) else {
+        return (SceneData.new(""), move issues)
+    }
+    let s = read_scene_mode(move f, legacy_advisories, mut issues)
+    (move s, move issues)
+}
+
+priv fn assert_issues_eq(label: str, got: [Issue], want: [Issue]) needs { std.test.Asserts } {
+    std.test.assert_eq("${label}.len", "${got.len()}", "${want.len()}")
+    for i in 0u64..got.len() {
+        std.test.assert_eq("${label}[${i}].path", got[i].path, want[i].path)
+        std.test.assert_eq("${label}[${i}].message", got[i].message, want[i].message)
+    }
+}
+
+test "scene_pull fast path matches DOM reader across components and variants" {
+    let e0 = "{\"id\":\"cam\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,8,16],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":55,\"nearMeters\":0.2,\"farMeters\":500}}}"
+    let e1 = "{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[\"player\",\"active\"],\"parent\":null,\"components\":{\"Transform\":{\"translation\":[1.5,2.0,-3.25],\"rotation\":[0,0.70710677,0,0.70710677],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,2.5,1.5],\"color\":\"#44aa88\",\"metallic\":0.25,\"roughness\":0.6,\"opacity\":0.9,\"castsShadow\":true,\"receivesDecals\":false,\"visible\":true},\"Driver\":{}}}"
+    let e2 = "{\"id\":\"pillar\",\"name\":\"Pillar\",\"tags\":[\"city\"],\"parent\":\"hero\",\"components\":{\"Transform\":{\"translation\":[3,0.5,6],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"cylinder\",\"size\":[1,4,1],\"color\":\"#778899\"}}}"
+    let e3 = "{\"id\":\"orb\",\"name\":\"Orb\",\"tags\":[\"city\",\"landmark\"],\"components\":{\"Transform\":{\"translation\":[6,1,9],\"rotation\":[0,0,0,1],\"scale\":[2,2,2]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1,1,1],\"color\":\"#ff0088\"}}}"
+    let text = "{\"schema\":1,\"scene\":\"main\",\"entities\":[${e0},${e1},${e2},${e3}]}"
+    let b: [u8] = text
+    let fast_issues = Vec.new<Issue>()
+    let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", false, mut fast_issues)
+    let (dom_scene, dom_issues) = read_scene_dom_reference(text, "scenes/main.json", false)
+    assert_issues_eq("valid_issues", fast_issues.view_of(), dom_issues.view_of())
+    if !fast_issues.is_empty() {
+        std.test.assert_eq("${fast_issues[0u64].path}: ${fast_issues[0u64].message}", "non-empty", "empty")
+    }
+    assert fast_scene.entities.len() == dom_scene.entities.len()
+    assert fast_scene.entities.len() == 4u64
+    for i in 0u64..4u64 {
+        std.test.assert_eq("id[${i}]", fast_scene.entities[i].id, dom_scene.entities[i].id)
+        std.test.assert_eq("name[${i}]", fast_scene.entities[i].name, dom_scene.entities[i].name)
+        assert fast_scene.entities[i].tags.len() == dom_scene.entities[i].tags.len()
+        assert fast_scene.entities[i].transform == dom_scene.entities[i].transform
+        assert fast_scene.entities[i].has_prop == dom_scene.entities[i].has_prop
+        assert fast_scene.entities[i].custom_json.len() == dom_scene.entities[i].custom_json.len()
+        assert (fast_scene.entities[i].camera is .Some(_)) == (dom_scene.entities[i].camera is .Some(_))
+        assert (fast_scene.entities[i].visual is .Some(_)) == (dom_scene.entities[i].visual is .Some(_))
+    }
+}
+
+test "scene_pull fallback preserves exact issues on malformed and invalid entities" {
+    let cases: [str; 6] = [
+        // 1. Unknown component field
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1],\"extra\":1}}}]}",
+        // 2. Duplicate entity key
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"id\":\"b\",\"name\":\"A\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}}]}",
+        // 3. Invalid color string
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"not-a-color\"}}}]}",
+        // 4. Non-unit quaternion and non-positive scale
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[2,0,0,0],\"scale\":[0,1,1]}}}]}",
+        // 5. Missing required fields + non-object entity entry
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[42,{\"id\":\"ok\",\"name\":\"Ok\",\"tags\":[],\"components\":{}}]}",
+        // 6. Parent cycle + duplicate entity id
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"parent\":\"b\",\"tags\":[],\"components\":{}},{\"id\":\"b\",\"name\":\"B\",\"parent\":\"a\",\"tags\":[],\"components\":{}},{\"id\":\"a\",\"name\":\"A2\",\"tags\":[],\"components\":{}}]}"
+    ]
+    for ci in 0u64..6u64 {
+        let b: [u8] = cases[ci]
+        let fast_issues = Vec.new<Issue>()
+        let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", false, mut fast_issues)
+        let (dom_scene, dom_issues) = read_scene_dom_reference(cases[ci], "scenes/main.json", false)
+        assert_issues_eq("case_${ci}", fast_issues.view_of(), dom_issues.view_of())
+        assert fast_scene.entities.len() == dom_scene.entities.len()
+    }
+}
+
+test "read_web_world_fast handles scene-before-game order and rejects malformed bundles cleanly" {
+    let world_scene_first = "{\"scene\":{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,4,8],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"b0\",\"name\":\"B0\",\"tags\":[\"city\"],\"components\":{\"Transform\":{\"translation\":[1,2,3],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#336699\"}}}]},\"game\":{\"schema\":1,\"id\":\"w_fast\",\"name\":\"W Fast\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":100,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\",\"elevation\":0,\"water\":\"dry\"},\"environment\":{},\"play\":{\"state\":{},\"controls\":{\"move\":true,\"actions\":[]}}},\"assets\":{},\"scripts\":{\"game\":\"\"}}"
+    let .Some(fast_r) = read_web_world_fast(world_scene_first) else {
+        assert false
+        return
+    }
+    assert fast_r.issues.is_empty()
+    assert fast_r.project.scene.entities.len() == 2u64
+    std.test.assert_eq("game.id", fast_r.project.game.id, "w_fast")
+    std.test.assert_eq("entity[1].id", fast_r.project.scene.entities[1u64].id, "b0")
+
+    // Duplicate top-level key or non-object returns None so caller falls back cleanly.
+    assert read_web_world_fast("[]") is .None
+    assert read_web_world_fast("{\"game\":{},\"game\":{}}") is .None
+    assert read_web_world_fast("{broken") is .None
+}
+
+test "push_compact_json_into matches compact_json across fast and fallback cases" {
+    let inputs: [str; 10] = [
+        "{\"moveX\":1}",
+        "{\"moveX\":-1}",
+        "{\"a\":0,\"b\":-42,\"c\":123456}",
+        "{\"x\":-0}",
+        "{\"x\":1.0,\"y\":0.5}",
+        "{\"moveX\": 1, \"moveY\": -1}",
+        "{\"msg\":\"hello \\\"world\\\"\\n\"}",
+        "{\"nested\":{\"a\":[1,2],\"b\":true,\"c\":null}}",
+        "{}",
+        "not-valid-json"
+    ]
+    for i in 0u64..10u64 {
+        let jb = JsonBuf.with_capacity(64u64)
+        push_compact_json_into(mut jb, inputs[i])
+        let want = match compact_json(inputs[i]) {
+            .Some(t) => move t
+            .None => inputs[i].clone()
+        }
+        std.test.assert_eq("compact[${i}]", jb.into_str(), want)
+    }
+}
+
+test "Run.recording_bytes_into matches Run.recording_text byte-for-byte with buffer reuse" {
+    let r = recording(PLAYED)
+    let tape = Tape.new()
+    for i in 0u64..r.inputs.len() {
+        tape.commands.push(r.inputs[i].clone_cmd())
+    }
+    let buf = std.bytes.Bytes.new()
+    r.tape_bytes_into(tape, mut buf)
+    let want_text = r.tape_text(tape)
+    std.test.assert_eq("first_save_len", "${buf.view_of().len()}", "${want_text.len()}")
+    std.test.assert_eq("first_text", std.text.from_utf8_lossy(buf.view_of()), want_text)
+    // Reuse the same buffer for a smaller recording and verify clean clear + exact bytes.
+    let small = recording(NO_INPUT)
+    small.tape_bytes_into(Tape.new(), mut buf)
+    std.test.assert_eq("second_text", std.text.from_utf8_lossy(buf.view_of()), small.tape_text(Tape.new()))
+}

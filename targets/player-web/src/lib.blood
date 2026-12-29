@@ -16,13 +16,17 @@ priv fn hex64(v: u64) -> str {
     out.into_str_lossy()
 }
 
-priv fn write_str_out(s: str, mut out: [u8]) -> u32 {
-    let b: [u8] = s
+priv fn write_bytes_out(b: [u8], mut out: [u8]) -> u32 {
     let n = b.len()
     if out.len() >= n && n > 0u64 {
         let _ = std.slice.copy_bytes(mut out[0u64..n], b)
     }
     n.to_u32()
+}
+
+priv fn write_str_out(s: str, mut out: [u8]) -> u32 {
+    let b: [u8] = s
+    write_bytes_out(b, mut out)
 }
 
 priv fn write_f32_out(src: [f32], mut out: [f32]) -> u32 {
@@ -2405,7 +2409,7 @@ struct GameOpening {
 
 priv fn begin_game(world_json: [u8], code_bytes: [u8]) -> GameOpening {
     let text = std.text.from_utf8_lossy(world_json)
-    match move WebGameSession.open_boxed(text, code_bytes) {
+    match move WebGameSession.open_boxed_owned(move text, code_bytes) {
         .Ok(gb) => GameOpening { game: std.hot.box_new<std.Box<WebGameSession>>(move gb), reason: "" }
         .Err(why) => GameOpening { game: 0u64, reason: move why }
     }
@@ -2466,7 +2470,11 @@ pub fn pe_game_close(handle: u64) -> bool {
 pub fn pe_game_read_out(handle: u64, mut out: [u8]) -> u32 {
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
-    write_str_out(gb.view_of()[0u64].last_out, mut out)
+    let gl = gb.view_of()
+    if gl[0u64].last_out.is_empty() && gl[0u64].last_out_is_save {
+        return write_bytes_out(gl[0u64].last_save_bytes.view_of(), mut out)
+    }
+    write_str_out(gl[0u64].last_out, mut out)
 }
 
 @export("pe_game_last_error")
@@ -3026,7 +3034,13 @@ pub fn pe_game_save(handle: u64, mut out: [u8]) -> u32 {
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
     let gl = gb.view_of_mut()
-    write_str_out(gl[0u64].save_json(), mut out)
+    let save_buf = std.mem.replace(mut gl[0u64].last_save_bytes, std.bytes.Bytes.new())
+    gl[0u64].run.recording_bytes_into(mut save_buf)
+    let written = write_bytes_out(save_buf.view_of(), mut out)
+    gl[0u64].last_save_bytes = move save_buf
+    gl[0u64].last_out = ""
+    gl[0u64].last_out_is_save = true
+    written
 }
 
 @export("pe_game_restore")

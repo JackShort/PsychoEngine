@@ -18,6 +18,61 @@ pub fn portable_json(text: str) -> Option<str> { respelled(text, .Portable) }
 /// The text without spaces. Nothing if it is no JSON.
 pub fn compact_json(text: str) -> Option<str> { respelled(text, .AsRead) }
 
+/// Fast check for a simple already-compact JSON object with integer values (e.g. `{"moveX":1}`),
+/// avoiding Cursor scanning and temporary JsonBuf allocation on every recorded control tick.
+priv fn is_already_compact_int_obj(b: [u8]) -> bool {
+    let n = b.len()
+    if n < 2u64 || b[0u64] != 123u8 || b[n - 1u64] != 125u8 { return false }
+    if n == 2u64 { return true }
+    let i: u64 = 1u64
+    loop {
+        if i >= n - 1u64 || b[i] != 34u8 { return false }
+        i += 1u64
+        while i < n - 1u64 && b[i] != 34u8 {
+            let c = b[i]
+            if c < 32u8 || c == 92u8 || c >= 127u8 { return false }
+            i += 1u64
+        }
+        if i + 2u64 >= n || b[i] != 34u8 || b[i + 1u64] != 58u8 { return false }
+        i += 2u64
+        let neg = false
+        if i < n - 1u64 && b[i] == 45u8 { neg = true; i += 1u64 }
+        let d0 = i
+        if i >= n - 1u64 || b[i] < 48u8 || b[i] > 57u8 { return false }
+        if b[i] == 48u8 {
+            if neg { return false } // `-0` normalizes to `-0.0`
+            i += 1u64
+        } else {
+            while i < n - 1u64 && b[i] >= 48u8 && b[i] <= 57u8 { i += 1u64 }
+            if i - d0 > 18u64 { return false }
+        }
+        if i == n - 1u64 { return true }
+        if b[i] != 44u8 { return false }
+        i += 1u64
+    }
+}
+
+/// Appends compact RFC 8259 JSON for `text` directly into `out` without allocating an intermediate
+/// `JsonBuf` or `str`. Falls back to raw `text` if `text` is not valid JSON (matching `compact_json`).
+pub fn push_compact_json_into(mut out: JsonBuf, text: str) {
+    let all: [u8] = text
+    if is_already_compact_int_obj(all) {
+        out.bytes.push_bytes(all)
+        return
+    }
+    let mark = out.bytes.len()
+    let ok = try {
+        let c = std.json.Cursor.new(all)
+        push_respelled(mut out, c, .AsRead)?
+        c.skip_value()?
+        c.at_end()
+    } catch { _ => false }
+    if !ok {
+        out.bytes.truncate(mark)
+        out.bytes.push_bytes(all)
+    }
+}
+
 priv fn respelled(text: str, how: NumberSpelling) -> Option<str> {
     let read = respell_whole(text, how) catch { _ => return .None }
     read

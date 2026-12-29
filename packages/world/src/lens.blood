@@ -171,7 +171,15 @@ fn Lens.read(text: str, base: Option<Lens>, request: bool, presentation: bool) -
 /// What a script hears of a camera that no picture can be drawn with
 const BAD_LENS: str = "camera requires distinct eye and target, FOV 5\u{2013}155 degrees and finite roll/focus"
 
+@cold
+priv fn push_lens_tail_optional(mut jb: JsonBuf, l: Lens) {
+    if l.grade is .Some(g) { jb.push_raw(",\"grade\":"); push_lens_grade(mut jb, g) }
+    if l.optics is .Some(o) { jb.push_raw(",\"optics\":"); push_lens_optics(mut jb, o) }
+    if l.arm is .Some(arm) { jb.push_raw(",\"arm\":"); arm.write(mut jb) }
+}
+
 /// As `main` writes it into the state.
+@inline(never)
 pub fn push_lens_json(mut jb: JsonBuf, l: Lens) {
     jb.push_raw("{\"eye\":")
     jb.push_f32_3(l.eye)
@@ -195,9 +203,9 @@ pub fn push_lens_json(mut jb: JsonBuf, l: Lens) {
     if l.viewmodel_fov is .Some(n) { jb.push_raw(",\"viewmodelFov\":"); jb.push_f32(n) }
     if l.viewmodel_near_meters is .Some(n) { jb.push_raw(",\"viewmodelNearMeters\":"); jb.push_f32(n) }
     if l.viewmodel is .Some(v) { jb.push_raw(",\"viewmodel\":"); jb.push_bool(v) }
-    if l.grade is .Some(g) { jb.push_raw(",\"grade\":"); push_lens_grade(mut jb, g) }
-    if l.optics is .Some(o) { jb.push_raw(",\"optics\":"); push_lens_optics(mut jb, o) }
-    if l.arm is .Some(arm) { jb.push_raw(",\"arm\":"); arm.write(mut jb) }
+    if l.grade is .Some(_) || l.optics is .Some(_) || l.arm is .Some(_) {
+        push_lens_tail_optional(mut jb, l)
+    }
     jb.push_byte(125u8)
 }
 
@@ -389,9 +397,8 @@ priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
     }
 }
 
-/// `seconds` stands beside the pose, since that of the tick before has its clock elsewhere (`Poses`).
-fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
-    jb.push_byte(123u8)
+@cold
+priv fn push_actor_pose_head_optional(mut jb: JsonBuf, p: ActorPose) {
     if p.light is .Some(l) {
         jb.push_raw("\"light\":")
         push_light_json(mut jb, l)
@@ -411,6 +418,21 @@ fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
         jb.push_raw("\"staged\":")
         push_staged_json(mut jb, s)
         jb.push_byte(44u8)
+    }
+}
+
+@cold
+priv fn push_actor_pose_billboard(mut jb: JsonBuf, b: Billboard) {
+    jb.push_raw(",\"billboard\":")
+    push_billboard_json(mut jb, b)
+}
+
+/// `seconds` stands beside the pose, since that of the tick before has its clock elsewhere (`Poses`).
+@inline(never)
+fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
+    jb.push_byte(123u8)
+    if p.light is .Some(_) || p.emitter is .Some(_) || p.animation is .Some(_) || p.staged is .Some(_) {
+        push_actor_pose_head_optional(mut jb, p)
     }
     jb.push_raw("\"translation\":")
     jb.push_f32_3(p.at.translation)
@@ -438,10 +460,7 @@ fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
         jb.push_raw(",\"sortOffset\":")
         jb.push_f32(p.sort_offset)
     }
-    if p.billboard is .Some(b) {
-        jb.push_raw(",\"billboard\":")
-        push_billboard_json(mut jb, b)
-    }
+    if p.billboard is .Some(b) { push_actor_pose_billboard(mut jb, b) }
     push_set(mut jb, ",\"roughness\":", p.roughness)
     push_set(mut jb, ",\"metallic\":", p.metallic)
     push_set(mut jb, ",\"wetness\":", p.wetness)
