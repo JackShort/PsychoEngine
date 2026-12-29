@@ -156,6 +156,7 @@ export class PendingTick {
     this.game = null
     this.tick = 0
     this.blocked = null
+    this.unretired = 0
   }
 
   // Dispatch a single-owner batch only after the submitted picture has
@@ -202,20 +203,23 @@ export class PendingTick {
     return this.e.pe_tick_commands(g._handle, g.tick() + 1) !== -1n
   }
 
-  _valid(g) {
+  _valid(g, curTick = g.tick()) {
     const first = this.outstanding[0]
-    if (!this.job || this.game !== g || this.tick !== g.tick()) return false
+    if (!this.job || this.game !== g || this.tick !== curTick) return false
     const commands = this.e.pe_tick_commands(g._handle, this.tick + 1)
     return first ? first.commands === commands : this.epoch === (commands >> 32n)
   }
 
   _begun(g) {
-    return this._valid(g) ? this.tick + this.outstanding.length : g.tick()
+    const curTick = g.tick()
+    return this._valid(g, curTick) ? this.tick + this.outstanding.length : curTick
   }
 
   start(g, count) {
     pe_retire(g)
-    if (g.ended() || !pe_cpu_async() || !this._valid(g)) this.stop()
+    this.unretired = 0
+    const curTick = g.tick()
+    if (g.ended() || !pe_cpu_async() || !this._valid(g, curTick)) this.stop()
     if (g.ended() || !pe_cpu_async()) return false
     if (!this.job) {
       // Fork the same phase clock as advance_profiled. The detached
@@ -228,7 +232,7 @@ export class PendingTick {
       }
       if (!this.job) return false
       this.game = g
-      this.tick = g.tick()
+      this.tick = curTick
       this.epoch = this.e.pe_tick_commands(g._handle, this.tick + 1) >> 32n
     }
     const rows = this.outstanding
@@ -282,6 +286,7 @@ export class PendingTick {
     rows.length = 0
     this.game = null
     this.blocked = null
+    this.unretired = 0
   }
 
   free() { this.stop() }
@@ -309,14 +314,15 @@ export class PendingTick {
     let left = Math.min(30, Math.max(0, n | 0))
     let deadline = null
     const target = Math.min(4, Math.max(1, lookahead | 0))
-    while (left && !g.ended() && this._valid(g)) {
+    let curTick = g.tick()
+    while (left && this._valid(g, curTick)) {
       if (!this.outstanding.length && !(live && this.start(g, Math.min(4, Math.max(target, left))))) break
       const record = this.outstanding[0]
       if (Atomics.load(this.cpu, record.slot) !== PE_READY) {
         const now = performance.now()
         if (live) {
           this.blocked ??= now
-          if (now - this.blocked < 100 && pe_cpu_async()) return g.tick()
+          if (now - this.blocked < 100 && pe_cpu_async()) return curTick
           break
         }
         // Bound the total wait for a catch-up batch. Cannot block the UI.
@@ -335,12 +341,17 @@ export class PendingTick {
         throw new Error(readSessionError(this.e, 'pe_game_last_error', g._handle, 'speculative step failed'))
       }
       if (!result) break
-      pe_retire(g)
-      this.tick = g.tick()
+      curTick++
+      this.tick = curTick
       this.blocked = null
+      this.unretired++
+      if (this.unretired >= 4 || !this.outstanding.length) {
+        pe_retire(g)
+        this.unretired = 0
+      }
       left--
     }
-    if (!left || g.ended()) return g.tick()
+    if (!left || g.ended()) return curTick
     this.stop()
     return g.advance_profiled(left)
   }
@@ -454,12 +465,20 @@ function pe_retire_handle(owner) {
   if (!owner) return
   const e = requireWasm().exports
   const cpu = pe_control(e)
+  let pushed = 0
   for (;;) {
     const ready = Atomics.load(cpu, PE_DISCARD.ready)
     const slot = pe_queue_slot(PE_DISCARD, Atomics.load(cpu, PE_DISCARD.write))
     const batch = e.pe_discard_take(owner, ready, Atomics.load(cpu, slot) === PE_FREE)
-    if (!batch) return
-    pe_offer(cpu, PE_DISCARD, slot, batch)
+    if (!batch) break
+    pe_store_handle(cpu, slot + 1, batch)
+    Atomics.store(cpu, slot, PE_QUEUED)
+    Atomics.add(cpu, PE_DISCARD.write, 1)
+    pushed++
+  }
+  if (pushed > 0) {
+    Atomics.add(cpu, PE_DISCARD.pulse, 1)
+    Atomics.notify(cpu, PE_DISCARD.pulse)
   }
 }
 
