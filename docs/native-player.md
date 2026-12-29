@@ -93,7 +93,7 @@ In a checkout, `warnings` also says when the player's source has changed since i
 - **Icon and details.** The export writes the game's icon, name, version, company and copyright into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
 - **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
-- **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
+- **Nothing to install.** The export brings every library that Windows does not have. A player built on Windows needs up to four files of Microsoft's C++ runtime, such as `vcruntime140.dll`. `scripts/native.sh` puts them beside the player from Visual Studio's redistributable folder, or from the folder in `PSYCHOENGINE_VC_REDIST_DIR`, and `export.native` copies them and refuses a player that lacks one. Keep them beside the game: a PC without the Visual C++ package cannot start it otherwise.
 - **Memory.** The manifest in the program, `crates/desktop/player.manifest`, asks Windows for its segment heap, which many threads share faster than the older one. The export adds it to a player that was built on a Mac, and the engine's own program has it too. Windows 10 before version 2004 ignores the entry. A game with its own plugins gets it from `./pe build --custom`.
 - **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export. [Ship it](#ship-it-sign-then-zip) shows where.
 
@@ -111,6 +111,8 @@ In a checkout, `warnings` also says when the player's source has changed since i
 dist/native/
   lantern-road                  the player, renamed
   THIRD-PARTY-NOTICES.txt       notices for the player's libraries
+  SDL3.dll                      on Windows, the library for windows and input
+  msvcp140.dll  vcruntime140.dll  ...   on Windows, Microsoft's C++ runtime
   dxcompiler.dll                on Windows, the Direct3D 12 shader compiler
   content/
     manifest.json               kind local-native, build ID, sizes and SHA-256 of every file
