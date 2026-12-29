@@ -533,14 +533,14 @@ pub fn EngineState.enqueue(mut s: EngineState, ev: Pending) {
             s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
             return
         }
-        s.pending0.push(ev)
+        s.pending0.push(ev.clone())
         s.count = s.pending0.len().to_u32()
     } else {
         if s.pending1.len() >= ENGINE_MAX_EVENT_GROUPS {
             s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
             return
         }
-        s.pending1.push(ev)
+        s.pending1.push(ev.clone())
         s.count = s.pending1.len().to_u32()
     }
     s.emitters[ti].queued = sat_add_u32(s.emitters[ti].queued, ev.count)
@@ -694,7 +694,7 @@ priv fn EngineState.spawn_births(
                 birth_sample(plan, ei, v_cur, seed, event, t, teleport)
             }
         }
-        let particle = template
+        let particle = template.clone()
         particle.body.position = pos
         particle.body.previous = pos
         particle.body.velocity = vel
@@ -708,7 +708,7 @@ priv fn EngineState.spawn_births(
         }
         if stages.birth != 0u32 {
             let del_opt: Option<(Pending, u32)> = match event {
-                .Some(ep) => .Some((ep, k))
+                .Some(ep) => .Some((ep.clone(), k))
                 .None => .None
             }
             if !initialize_birth(plan, e, v_cur, mut particle, stages, seed, del_opt, s.frame, false, mut empty_trace) {
@@ -751,17 +751,18 @@ priv fn EngineState.spawn_births(
             }
             particle.id = if (raw & 0x3f80_0000u32) == 0u32 { raw | 0x0080_0000u32 } else { raw }
         }
-        s.particles[dst] = particle
+        let p_pos = particle.body.position
+        s.particles[dst] = move particle
         s.emitters[ei].live += 1u32
         s.emitters[ei].admitted = sat_add_u32(s.emitters[ei].admitted, 1u32)
         if event is .Some(parent) {
             s.emitters[ei].child_births = sat_add_u32(s.emitters[ei].child_births, 1u32)
             s.emitters[ei].last_child_tick = s.tick
-            s.emitters[ei].last_child = particle.body.position
+            s.emitters[ei].last_child = p_pos
             s.emitters[ei].last_parent = parent.parent
         }
         if e.event_count > 0u32 {
-            s.emit_signal(e, ei, particle, 3u32, [0.0f32; 3])
+            s.emit_signal(e, ei, s.particles[dst], 3u32, [0.0f32; 3])
         }
     }
     if lost && !replace { s.instances[ix].schedule[ei].trail_break = 1u32 }
@@ -771,7 +772,7 @@ priv fn EngineState.deliver(mut s: EngineState, p: Plan, ev: Pending, mut credit
     let ei = ev.target.to_u64()
     s.emitters[ei].delivered = sat_add_u32(s.emitters[ei].delivered, ev.count)
     s.emitters[ei].last_delivery_tick = s.tick
-    s.spawn_births(p, ei, handle_index(ev.handle), ev.count, 1.0f32, 0.0f32, .Some(ev), mut credits)
+    s.spawn_births(p, ei, handle_index(ev.handle), ev.count, 1.0f32, 0.0f32, .Some(ev.clone()), mut credits)
 }
 
 priv fn EngineState.schedule_emitter(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, ix: u64, mut credits: u32) {
@@ -1395,28 +1396,33 @@ priv fn EngineState.advance<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan
             // Scalar fallback for the 4 lanes when any lane hits expiry, plane contact, pause, or special flags
             for lane in 0u32..4u32 {
                 let src = ring_slot(e, head, j + lane)
-                let a = s.particles[src]
-                let ix = handle_index(a.handle)
+                let ix = handle_index(s.particles[src].handle)
                 if s.instances[ix].paused == 0u32 {
-                    if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
+                    if (s.particles[src].flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
                         if !s.step_standard(p, ei, e, src, stages, mut env, ctx) { continue }
                     } else {
-                        a.ticks = sat_add_u32(a.ticks, 1u32)
-                        a.body.age = a.ticks.to_f32() * VFX_DT
-                        a.body.previous = a.body.position
-                        a.body.velocity = v3_add(a.body.velocity, k.dv)
-                        a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
-                        let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+                        let ticks = sat_add_u32(s.particles[src].ticks, 1u32)
+                        let age = ticks.to_f32() * VFX_DT
+                        let prev = s.particles[src].body.position
+                        let vel = v3_add(s.particles[src].body.velocity, k.dv)
+                        let pos = v3_add(prev, v3_scale(vel, VFX_DT))
+                        let life = s.particles[src].body.life
+                        let t = pe_math.f32_clamp(age / life, 0.0f32, 1.0f32)
                         let alpha = if t == 1.0f32 { k.end } else { k.alpha + k.slope * t }
-                        a.tint[3u64] = pe_math.f32_clamp(a.body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
-                        s.particles[src] = a
-                        if !finite3(a.body.position) || !finite3(a.body.velocity) {
+                        let tint3 = pe_math.f32_clamp(s.particles[src].body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
+                        s.particles[src].ticks = ticks
+                        s.particles[src].body.age = age
+                        s.particles[src].body.previous = prev
+                        s.particles[src].body.velocity = vel
+                        s.particles[src].body.position = pos
+                        s.particles[src].tint[3u64] = tint3
+                        if !finite3(pos) || !finite3(vel) {
                             s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
                             s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
                             continue
                         }
-                        if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
-                            let a2 = s.particles[src]
+                        if age >= life || pos[1u64] <= k.plane {
+                            let a2 = s.particles[src].clone()
                             if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env, ctx))
                                 || a2.body.age >= a2.body.life
                             {
@@ -1424,7 +1430,7 @@ priv fn EngineState.advance<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan
                                 if e.event_count != 0u32 { s.emit_signal(e, ei, a2, 2u32, [0.0f32; 3]) }
                                 continue
                             }
-                            s.particles[src] = a2
+                            s.particles[src] = move a2
                         }
                     }
                 }
@@ -1435,29 +1441,34 @@ priv fn EngineState.advance<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan
         }
         while j < live {
             let src = ring_slot(e, head, j)
-            let a = s.particles[src]
-            let ix = handle_index(a.handle)
+            let ix = handle_index(s.particles[src].handle)
             if s.instances[ix].paused == 0u32 {
-                if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
+                if (s.particles[src].flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
                     if !s.step_standard(p, ei, e, src, stages, mut env, ctx) { j += 1u32; continue }
                 } else {
-                    a.ticks = sat_add_u32(a.ticks, 1u32)
-                    a.body.age = a.ticks.to_f32() * VFX_DT
-                    a.body.previous = a.body.position
-                    a.body.velocity = v3_add(a.body.velocity, k.dv)
-                    a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
-                    let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+                    let ticks = sat_add_u32(s.particles[src].ticks, 1u32)
+                    let age = ticks.to_f32() * VFX_DT
+                    let prev = s.particles[src].body.position
+                    let vel = v3_add(s.particles[src].body.velocity, k.dv)
+                    let pos = v3_add(prev, v3_scale(vel, VFX_DT))
+                    let life = s.particles[src].body.life
+                    let t = pe_math.f32_clamp(age / life, 0.0f32, 1.0f32)
                     let alpha = if t == 1.0f32 { k.end } else { k.alpha + k.slope * t }
-                    a.tint[3u64] = pe_math.f32_clamp(a.body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
-                    s.particles[src] = a
-                    if !finite3(a.body.position) || !finite3(a.body.velocity) {
+                    let tint3 = pe_math.f32_clamp(s.particles[src].body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
+                    s.particles[src].ticks = ticks
+                    s.particles[src].body.age = age
+                    s.particles[src].body.previous = prev
+                    s.particles[src].body.velocity = vel
+                    s.particles[src].body.position = pos
+                    s.particles[src].tint[3u64] = tint3
+                    if !finite3(pos) || !finite3(vel) {
                         s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
                         s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
                         j += 1u32
                         continue
                     }
-                    if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
-                        let a2 = s.particles[src]
+                    if age >= life || pos[1u64] <= k.plane {
+                        let a2 = s.particles[src].clone()
                         if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env, ctx))
                             || a2.body.age >= a2.body.life
                         {
@@ -1466,7 +1477,7 @@ priv fn EngineState.advance<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan
                             j += 1u32
                             continue
                         }
-                        s.particles[src] = a2
+                        s.particles[src] = move a2
                     }
                 }
             }
@@ -1851,15 +1862,16 @@ priv fn EngineState.prepare_instances<C, E: VfxEnvironment<C>>(mut s: EngineStat
 
 priv fn EngineState.finish_step(mut s: EngineState, p: Plan) {
     for j in 0u64..s.instances.len() {
-        let v = s.instances[j]
-        if !v.active() || v.paused != 0u32 { continue }
-        if v.attachment_status == 0u32 { v.ticks = sat_add_u32(v.ticks, 1u32) }
-        if v.phase == PHASE_FADING {
-            v.fade_left = sat_sub_u32(v.fade_left, 1u32)
-            s.instances[j] = v
-            if v.fade_left == 0u32 { s.clear_instance(p, v.handle) }
-        } else {
-            s.instances[j] = v
+        if !s.instances[j].active() || s.instances[j].paused != 0u32 { continue }
+        if s.instances[j].attachment_status == 0u32 {
+            s.instances[j].ticks = sat_add_u32(s.instances[j].ticks, 1u32)
+        }
+        if s.instances[j].phase == PHASE_FADING {
+            s.instances[j].fade_left = sat_sub_u32(s.instances[j].fade_left, 1u32)
+            if s.instances[j].fade_left == 0u32 {
+                let h = s.instances[j].handle
+                s.clear_instance(p, h)
+            }
         }
     }
     let ec = p.emitter_count.to_u64()
@@ -2119,7 +2131,7 @@ pub fn EngineState.step<E: VfxEnvironment<()>>(mut s: EngineState, plan: Plan, t
 // GPU Packing (with SimPool Parallel Support), Veils, Display, Lamps & Shift
 // ============================================================================
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct RankedLamp {
     pub rank: u64
     pub particle: Particle

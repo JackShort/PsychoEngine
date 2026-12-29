@@ -24,12 +24,14 @@
 ;   [%hdr + 4] = live magic (1110589772 when live; 0 when cached in bin or freed)
 %PeBin = type { i32, ptr, i32, [52 x i8] }
 @pe_heap_gate = private global i32 0, align 128
+@pe_bin_total = private global i32 0, align 128
 @pe_bins = private global [897 x %PeBin] zeroinitializer, align 128
 @pe_cpu = private global [192 x i32] zeroinitializer, align 128
 @pe_lane = private thread_local global i32 0, align 4
 @pe_inside = private thread_local global i32 0, align 4
 @pe_owned = private thread_local global ptr null, align 4
 @pe_claimed = private thread_local global ptr null, align 4
+@pe_helper_warm = private thread_local global i32 0, align 4
 ; Work beside the caller's own, see @pe_thread_post. One lane for drawing at 0 and
 ; one for the simulation at 16, each like those in @pe_cpu.
 @pe_side = private global [32 x i32] zeroinitializer, align 128
@@ -132,9 +134,16 @@ none:
 define private ptr @pe_slot_take(i32 %slot, i32 %blk_sz) nounwind alwaysinline {
 entry:
   %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  br label %try_lock
+try_lock:
+  %try = phi i32 [ 0, %entry ], [ %ntry, %retry ]
   %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
   %busy = icmp ne i32 %was, 0
-  br i1 %busy, label %miss, label %locked
+  br i1 %busy, label %retry, label %locked
+retry:
+  %ntry = add nuw i32 %try, 1
+  %again = icmp ult i32 %ntry, 4
+  br i1 %again, label %try_lock, label %miss
 locked:
   %head_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 1
   %p = load ptr, ptr %head_p, align 4
@@ -148,6 +157,7 @@ pop:
   %rem = sub i32 %cur, %blk_sz
   store i32 %rem, ptr %bytes_p, align 4
   store atomic i32 0, ptr %bin release, align 4
+  %tprev = atomicrmw sub ptr @pe_bin_total, i32 %blk_sz monotonic, align 4
   %mag_p = getelementptr i8, ptr %p, i32 -4
   store i32 1110589772, ptr %mag_p, align 4
   ret ptr %p
@@ -160,10 +170,21 @@ miss:
 
 define private i1 @pe_slot_put(i32 %slot, i32 %blk_sz, i32 %limit, ptr %p) nounwind alwaysinline {
 entry:
+  %tot = load atomic i32, ptr @pe_bin_total monotonic, align 4
+  %tot_over = icmp uge i32 %tot, 12582912
+  br i1 %tot_over, label %fallback, label %lock_init
+lock_init:
   %bin = getelementptr inbounds [897 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  br label %try_lock
+try_lock:
+  %try = phi i32 [ 0, %lock_init ], [ %ntry, %retry ]
   %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
   %busy = icmp ne i32 %was, 0
-  br i1 %busy, label %fallback, label %locked
+  br i1 %busy, label %retry, label %locked
+retry:
+  %ntry = add nuw i32 %try, 1
+  %again = icmp ult i32 %ntry, 4
+  br i1 %again, label %try_lock, label %fallback
 locked:
   %bytes_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 2
   %cur = load i32, ptr %bytes_p, align 4
@@ -178,6 +199,7 @@ push:
   store ptr %old, ptr %p, align 4
   store ptr %p, ptr %head_p, align 4
   store i32 %next_bytes, ptr %bytes_p, align 4
+  %tprev = atomicrmw add ptr @pe_bin_total, i32 %blk_sz monotonic, align 4
   store atomic i32 0, ptr %bin release, align 4
   ret i1 true
 unlock_fallback:
@@ -239,7 +261,7 @@ entry:
   %s1 = and i32 %s1p, 3
   %s1_off = shl nuw i32 %s1, 7
   %slot1 = or i32 %s1_off, %k
-  %ok1 = call i1 @pe_slot_put(i32 %slot1, i32 %blk_sz, i32 16384, ptr %p)
+  %ok1 = call i1 @pe_slot_put(i32 %slot1, i32 %blk_sz, i32 131072, ptr %p)
   ret i1 %ok1
 }
 
@@ -279,14 +301,14 @@ hot_home:
   %s0 = and i32 %lane, 3
   %s0_off = shl nuw i32 %s0, 7
   %slot0 = or i32 %s0_off, %k
-  %ok0 = call i1 @pe_slot_put(i32 %slot0, i32 %blk_sz, i32 16384, ptr %p)
+  %ok0 = call i1 @pe_slot_put(i32 %slot0, i32 %blk_sz, i32 131072, ptr %p)
   br i1 %ok0, label %yes, label %hot_spill
 hot_spill:
   %ok1 = tail call i1 @pe_bin_spill(i32 %k, i32 %s0, i32 %blk_sz, ptr %p)
   ret i1 %ok1
 med:
   %mslot = add nuw i32 %k, 384
-  %okm = call i1 @pe_slot_put(i32 %mslot, i32 %blk_sz, i32 16416, ptr %p)
+  %okm = call i1 @pe_slot_put(i32 %mslot, i32 %blk_sz, i32 524288, ptr %p)
   ret i1 %okm
 yes:
   ret i1 true
@@ -678,7 +700,7 @@ join:
   %released = icmp eq i32 %remaining, 0
   br i1 %released, label %joined, label %check_spin
 check_spin:
-  %keep_spinning = icmp ult i32 %spins, 256
+  %keep_spinning = icmp ult i32 %spins, 4096
   br i1 %keep_spinning, label %spin, label %wait
 spin:
   %next_spins = add i32 %spins, 1
@@ -841,6 +863,8 @@ retry:
 
 define i32 @pe_prepare_help() "wasm-export-name"="pe_prepare_help" {
 entry:
+  br label %try_lanes
+try_lanes:
   %beside = call i32 @pe_side_join(ptr @pe_side)
   %none = icmp eq i32 %beside, 0
   br i1 %none, label %lanes, label %yes
@@ -854,9 +878,40 @@ spare:
   br i1 %unasked, label %last, label %yes
 last:
   %tick = call i32 @pe_join(ptr getelementptr (i32, ptr @pe_cpu, i32 32))
-  ret i32 %tick
+  %did_tick = icmp ne i32 %tick, 0
+  br i1 %did_tick, label %yes, label %check_warm
+check_warm:
+  %warm = load i32, ptr @pe_helper_warm, align 4
+  %is_warm = icmp ne i32 %warm, 0
+  br i1 %is_warm, label %warm_start, label %sleep
+warm_start:
+  store i32 0, ptr @pe_helper_warm, align 4
+  br label %warm_poll
+warm_poll:
+  %iter = phi i32 [ 0, %warm_start ], [ %niter, %warm_next ]
+  %stop = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 2) monotonic, align 4
+  %stopping = icmp ne i32 %stop, 0
+  br i1 %stopping, label %sleep, label %warm_check
+warm_check:
+  %w0 = load atomic i32, ptr @pe_side monotonic, align 4
+  %w1 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 16) monotonic, align 4
+  %w2 = load atomic i32, ptr getelementptr (i32, ptr @pe_side, i32 16) monotonic, align 4
+  %w3 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 32) monotonic, align 4
+  %o01 = or i32 %w0, %w1
+  %o23 = or i32 %w2, %w3
+  %oall = or i32 %o01, %o23
+  %any_open = and i32 %oall, 1
+  %has_work = icmp ne i32 %any_open, 0
+  br i1 %has_work, label %try_lanes, label %warm_next
+warm_next:
+  %niter = add nuw i32 %iter, 1
+  %keep = icmp ult i32 %niter, 32768
+  br i1 %keep, label %warm_poll, label %sleep
 yes:
+  store i32 1, ptr @pe_helper_warm, align 4
   ret i32 1
+sleep:
+  ret i32 0
 }
 
 ; Takes a lane back from the helpers after its owner failed.

@@ -263,13 +263,14 @@ pub fn EmitterPlace.tick(p: EmitterPlace, mount: EmitterMount, trail: EmitterTra
     }
 }
 
+priv const LINE_CHUNK: u64 = 16u64
+
 /// Births that the renderer has to know beyond the state of the game.
 priv struct BirthLine {
     /// Of an emitter in the world. Part of the game's state, and stops while its actor is hidden.
     trail: EmitterTrail
     /// Births of an emitter that carries its particles, once its rate has changed
-    logged: bool
-    rates: RateLog
+    rates: Option<std.Cow<RateLog>>
     /// What `trail` would be without hiding, once that differs
     shown: Option<std.Cow<EmitterTrail>>
     /// How often the actor was destroyed. Particles do not outlive it.
@@ -278,27 +279,34 @@ priv struct BirthLine {
 }
 
 /// The births of all emitters of a running game. All but `game_trail` is there for the picture alone:
-/// it follows from the ticks and belongs into no digest. A copy shares everything but the lines,
-/// and of those the samples.
+/// it follows from the ticks and belongs into no digest. Lines are stored in 64-emitter CoW chunks so
+/// copies share unchanged chunks and worker threads clone & update active chunks in parallel.
 pub struct EmitterBook {
     pub places: std.Cow<Vec<EmitterPlace>>
     /// Actor order stays intact. Only the index follows bytewise emitter IDs.
     priv by_name: std.Cow<Vec<u64>>
-    priv lines: std.Cow<Vec<BirthLine>>
+    priv chunks: Vec<std.Cow<Vec<BirthLine>>>
     /// The last tick recorded, `.None` for a state that was just decoded
     priv seen: Option<u32>
 }
 
 pub fn EmitterBook.new(move places: Vec<EmitterPlace>) -> EmitterBook {
-    // They all share one empty trail.
-    let blank = BirthLine { trail: EmitterTrail {}, logged: false, rates: RateLog {}, shown: .None, life: 0u32, gone: false }
-    let lines = Vec.filled<BirthLine>(places.len(), move blank)
-    let by_name = [i for i in 0u64..places.len()]
+    let n = places.len()
+    let n_chunks = if n == 0u64 { 0u64 } else { (n + LINE_CHUNK - 1u64) / LINE_CHUNK }
+    let chunks = Vec.with_capacity<std.Cow<Vec<BirthLine>>>(n_chunks)
+    let rem = n
+    while rem > 0u64 {
+        let len = std.num.min(rem, LINE_CHUNK)
+        let blank = BirthLine { trail: EmitterTrail {}, rates: .None, shown: .None, life: 0u32, gone: false }
+        chunks.push(std.Cow.new(Vec.filled<BirthLine>(len, move blank)))
+        rem -= len
+    }
+    let by_name = [i for i in 0u64..n]
     by_name.sort_unstable_by(|a: u64, b: u64| {
         let order = pe_codec.cmp_str_bytes(places[a].id, places[b].id)
         if order == .Equal { a.cmp(b) } else { order }
     })
-    EmitterBook { places: std.Cow.new(move places), by_name: std.Cow.new(move by_name), lines: std.Cow.new(move lines), seen: .None }
+    EmitterBook { places: std.Cow.new(move places), by_name: std.Cow.new(move by_name), chunks: move chunks, seen: .None }
 }
 
 @inline
@@ -312,8 +320,9 @@ pub fn EmitterBook.place(b: EmitterBook, at: u64) -> view EmitterPlace from { b 
 
 @inline
 priv fn EmitterBook.line(b: EmitterBook, at: u64) -> view BirthLine from { b } {
-    let all: view Vec<BirthLine> = b.lines.view()
-    all[at]
+    let chunk: view std.Cow<Vec<BirthLine>> = b.chunks[at / LINE_CHUNK]
+    let all: view Vec<BirthLine> = chunk.view()
+    all[at % LINE_CHUNK]
 }
 
 /// Goes on with the emitters of another scene. Those with the same ID keep their births.
@@ -321,10 +330,15 @@ pub fn EmitterBook.change(mut b: EmitterBook, move places: Vec<EmitterPlace>) {
     let fresh = EmitterBook.new(move places)
     {
         let fresh_places = fresh.places.view()
-        let old_lines = b.lines.view()
-        let lines = fresh.lines.edit()
-        for i in 0u64..lines[0u64].len() {
-            if b.find(fresh_places[i].id) is .Some(at) { lines[0u64][i] = old_lines[at].clone() }
+        let n = fresh_places.len()
+        for ci in 0u64..fresh.chunks.len() {
+            let own = fresh.chunks[ci].edit()
+            let base = ci * LINE_CHUNK
+            for i in 0u64..own[0u64].len() {
+                if base + i < n && b.find(fresh_places[base + i].id) is .Some(at) {
+                    own[0u64][i] = b.line(at).to_owned()
+                }
+            }
         }
     }
     fresh.seen = b.seen
@@ -356,7 +370,14 @@ pub fn EmitterBook.game_trail(b: EmitterBook, at: u64) -> view EmitterTrail {
 
 pub fn EmitterBook.rates(b: EmitterBook, at: u64) -> Option<view RateLog> {
     let line: view BirthLine = b.line(at)
-    if line.logged { .Some(line.rates) } else { .None }
+    match line.rates {
+        .Some(r) => {
+            let kept: view std.Cow<RateLog> = r
+            let log: view RateLog = kept.view()
+            .Some(log)
+        }
+        .None => .None
+    }
 }
 
 pub fn EmitterBook.life(b: EmitterBook, at: u64) -> u32 { b.line(at).life }
@@ -391,13 +412,15 @@ pub fn EmitterBook.find_next(b: EmitterBook, id: str, mut cursor: u64) -> Option
 /// The origin of a streamed world has moved, and all places in it by `by`.
 pub fn EmitterBook.move_by(mut b: EmitterBook, by: [f32; 3]) {
     let shift = |mut s: TrailSample| -> () { for c in 0u64..3u64 { s.position[c] += by[c] } }
-    let lines = b.lines.edit()
-    for line in mut lines[0u64] {
-        line.trail.samples.each(shift)
-        if line.shown is .Some(shown) {
-            let own = shown.get()
-            own.samples.each(shift)
-            line.shown = .Some(std.Cow.new(move own))
+    for ci in 0u64..b.chunks.len() {
+        let lines = b.chunks[ci].edit()
+        for line in mut lines[0u64] {
+            line.trail.samples.each(shift)
+            if line.shown is .Some(shown) {
+                let own = shown.get()
+                own.samples.each(shift)
+                line.shown = .Some(std.Cow.new(move own))
+            }
         }
     }
 }
@@ -408,15 +431,143 @@ pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount])
     assert mounts.len() == n
     if n > 0u64 {
         let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places.view(), b.seen)
-        let all = b.lines.edit()
-        let width = if std.os.target() is .Wasm && (n < 512u64 || !pe_codec.PreparePool.tick_workers()) { n } else { 64u64 }
-        pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut all[0u64].slice_mut(0u64, n), width, |part: u64, mut lines: [BirthLine]| {
-            for i in 0u64..lines.len() {
-                let at = part * width + i
-                if places[at].config.space == .Local {
-                    lines[i].follow_rate(places[at], seen, tick, mounts[at])
-                } else {
-                    lines[i].follow_trail(places[at], tick, mounts[at])
+        let n_chunks = b.chunks.len()
+        let width = if std.os.target() is .Wasm && (n < 512u64 || !pe_codec.PreparePool.tick_workers()) {
+            n_chunks
+        } else if n_chunks >= 16u64 {
+            4u64
+        } else {
+            1u64
+        }
+        pe_codec.PreparePool.par_chunks_mut<std.Cow<Vec<BirthLine>>>(mut b.chunks.slice_mut(0u64, n_chunks), width, |part: u64, mut slots: [std.Cow<Vec<BirthLine>>]| {
+            for s in 0u64..slots.len() {
+                let base = (part * width + s) * LINE_CHUNK
+                let own = slots[s].edit()
+                let lines = own[0u64].view_of_mut()
+                for i in 0u64..lines.len() {
+                    let at = base + i
+                    if places[at].config.space == .Local {
+                        lines[i].follow_rate(places[at], seen, tick, mounts[at])
+                    } else {
+                        lines[i].follow_trail(places[at], tick, mounts[at])
+                    }
+                }
+            }
+        })
+    }
+    b.seen = .Some(tick)
+}
+
+/// Fused parallel pose-read + trail/rate recording directly from `Poses` and cached slot indices,
+/// eliminating the serial `follow_emitters` pass, 184 B/emitter `mounts` staging buffer, and
+/// intermediate `EmitterPose`/`EmitterMount` stack copies on direct world emitters.
+priv fn EmitterBook.record_from_poses(mut b: EmitterBook, tick: u32, poses: Poses, cached_slots: [Option<u64>]) {
+    let n = b.len()
+    if n > 0u64 {
+        let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places.view(), b.seen)
+        let p_now: view Vec<std.Cow<ActorPose>> = poses.now.view()
+        let p_before: view Vec<std.Cow<ActorPose>> = poses.before.view()
+        let p_off: view Vec<bool> = poses.off.view()
+        let p_rows: view Vec<u32> = poses.rows.view()
+        let p_len = p_now.len()
+        let n_chunks = b.chunks.len()
+        let width = if std.os.target() is .Wasm && (n < 512u64 || !pe_codec.PreparePool.tick_workers()) {
+            n_chunks
+        } else if n_chunks >= 16u64 {
+            4u64
+        } else {
+            1u64
+        }
+        pe_codec.PreparePool.par_chunks_mut<std.Cow<Vec<BirthLine>>>(mut b.chunks.slice_mut(0u64, n_chunks), width, |part: u64, mut slots: [std.Cow<Vec<BirthLine>>]| {
+            let last_color = LastEmitterColor {}
+            let last_before = LastEmitterColor {}
+            for s in 0u64..slots.len() {
+                let base = (part * width + s) * LINE_CHUNK
+                let own = slots[s].edit()
+                let lines = own[0u64].view_of_mut()
+                for i in 0u64..lines.len() {
+                    let at = base + i
+                    let place_info: view EmitterPlace = places[at]
+                    if place_info.actor is .Some(id) && place_info.direct && place_info.config.space == .World {
+                        let p_slot: Option<u64> = if at < cached_slots.len() && cached_slots[at] is .Some(slot) && slot < p_len && poses.names.key_at(p_rows[slot].to_u64()) is .Some(name) && name == id {
+                            .Some(slot)
+                        } else if poses.ref_of(id) is .Some(who) {
+                            poses.place_of(who)
+                        } else {
+                            .None
+                        }
+                        if p_slot is .Some(place) && place < p_len {
+                            let now: view ActorPose = p_now[place].view()
+                            let (rate, scale, base_c) = if now.emitter is .Some(eb) {
+                                let e = eb.view()
+                                (e.rate, BirthScale { size: e.size, speed: e.speed }, last_color.resolve(e.color))
+                            } else {
+                                (place_info.rate, BirthScale {}, place_info.color)
+                            }
+                            let (before_pos, before_rot) = if std.Cow.shares(p_now[place], p_before[place]) {
+                                (now.at.translation, now.at.rotation)
+                            } else {
+                                let old: view ActorPose = p_before[place].view()
+                                (old.at.translation, old.at.rotation)
+                            }
+                            let now_tick = EmitterTick {
+                                position: now.at.translation, rotation: now.at.rotation
+                                before: before_pos, before_rotation: before_rot
+                                rate, scale
+                                color: [
+                                    base_c[0u64] * now.tint[0u64] * now.emission,
+                                    base_c[1u64] * now.tint[1u64] * now.emission,
+                                    base_c[2u64] * now.tint[2u64] * now.emission,
+                                ]
+                                opacity: std.num.clamp(place_info.config.opacity * now.opacity, 0.0f32, 1.0f32)
+                                visible: now.visible && !p_off[place]
+                            }
+                            lines[i].follow_trail_tick(place_info, tick, now_tick, true)
+                            continue
+                        }
+                    }
+                    let mount = match place_info.actor {
+                        .None => EmitterMount {}
+                        .Some(id) => {
+                            let p_slot: Option<u64> = if at < cached_slots.len() && cached_slots[at] is .Some(slot) && slot < p_len && poses.names.key_at(p_rows[slot].to_u64()) is .Some(name) && name == id {
+                                .Some(slot)
+                            } else if poses.ref_of(id) is .Some(who) {
+                                poses.place_of(who)
+                            } else {
+                                .None
+                            }
+                            if p_slot is .Some(place) && place < p_len {
+                                let now: view ActorPose = p_now[place].view()
+                                let now_pose = emitter_pose_cached(now, false, mut last_color)
+                                let old_pose = if std.Cow.shares(p_now[place], p_before[place]) {
+                                    now_pose
+                                } else {
+                                    let old: view ActorPose = p_before[place].view()
+                                    if old.emitter is .Some(oe_b) && last_color.hit(oe_b.view().color) is .Some(rgb) {
+                                        let oe = oe_b.view()
+                                        EmitterPose {
+                                            translation: old.at.translation, rotation: old.at.rotation, scale: old.at.scale
+                                            visible: old.visible, tint: old.tint, emission: old.emission, opacity: old.opacity
+                                            setting: .Some(EmitterSetting { rate: oe.rate, color: rgb, scale: BirthScale { size: oe.size, speed: oe.speed } })
+                                        }
+                                    } else {
+                                        emitter_pose_cached(old, false, mut last_before)
+                                    }
+                                }
+                                EmitterMount {
+                                    pose: .Some(now_pose), before: .Some(old_pose)
+                                    enabled: !p_off[place]
+                                }
+                            } else {
+                                EmitterMount { member: false }
+                            }
+                        }
+                    }
+                    if place_info.config.space == .Local {
+                        lines[i].follow_rate(place_info, seen, tick, mount)
+                    } else {
+                        lines[i].follow_trail(place_info, tick, mount)
+                    }
                 }
             }
         })
@@ -426,10 +577,14 @@ pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount])
 
 priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mount: EmitterMount) {
     let now = p.tick(mount, l.trail)
+    l.follow_trail_tick(p, tick, now, mount.member)
+}
+
+priv fn BirthLine.follow_trail_tick(mut l: BirthLine, p: EmitterPlace, tick: u32, now: EmitterTick, member: bool) {
     // The game's trail stops while its actor is hidden. A hidden emitter keeps emitting, and a
     // destroyed one takes its particles along, so the picture follows a copy from the first tick
     // that differs.
-    let differs = if mount.member {
+    let differs = if member {
         !now.visible && now.rate > 0.0f32
     } else {
         !l.trail.samples.is_empty() && l.trail.samples.at(0u64).births < l.trail.total_births
@@ -440,7 +595,7 @@ priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mou
     }
     l.trail.record(tick, now, p.config)
     if l.shown is .None { return }
-    if mount.member {
+    if member {
         if l.shown.take() is .Some(shown) {
             let own = shown.edit()
             own[0u64].record(tick, EmitterTick { visible: true, ..now }, p.config)
@@ -467,9 +622,9 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
     }
     // A tick that does not follow the last one is a new level's first.
     if c.burst > 0u32 && seen is .Some(last) && tick > plus(last, 1u32) {
-        l.logged = false
+        l.rates = .None
     }
-    if !l.logged {
+    if l.rates is .None {
         if mount.member && rate == p.rate && scale.is_authored() && c.burst == 0u32 { return }
         // An actor waiting in its pool has not started. An emitter that enters later starts a pulse.
         // A decoded state does not say when the pulse began, and its burst is over.
@@ -477,18 +632,21 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
             else if seen is .Some(_) && tick > 0u32 && c.burst > 0u32 { 0.0f32 }
             else if mount.member && seen is .None && tick > 0u32 && c.burst > 0u32 { rate }
             else { p.rate }
-        l.logged = true
-        l.rates = RateLog.steady(before, tick, c)
+        l.rates = .Some(std.Cow.new(RateLog.steady(before, tick, c)))
         l.life = 0u32
         l.gone = tick == 0u32 && !mount.member
     }
-    if mount.member {
-        l.rates.record(tick, rate, scale, c)
-        l.gone = false
-    } else if !l.gone {
-        l.rates.retire(tick)
-        l.gone = true
-        l.life += 1u32
+    if l.rates.take() is .Some(rates) {
+        let own = rates.edit()
+        if mount.member {
+            own[0u64].record(tick, rate, scale, c)
+            l.gone = false
+        } else if !l.gone {
+            own[0u64].retire(tick)
+            l.gone = true
+            l.life += 1u32
+        }
+        l.rates = .Some(move rates)
     }
 }
 
@@ -613,16 +771,46 @@ pub struct EmitterHistory {
     mounts: Vec<EmitterMount> = []
 }
 
+priv fn resolve_emitter_slots(p: Poses, places: [EmitterPlace], mut slots: std.Cow<Vec<Option<u64>>>) {
+    let next = Vec.with_capacity<Option<u64>>(places.len())
+    let old: view Vec<Option<u64>> = slots.view()
+    let same_len = old.len() == places.len()
+    let changed = !same_len
+    for i in 0u64..places.len() {
+        let .Some(id) = places[i].actor else {
+            next.push(.None)
+            if same_len && old[i] is .Some(_) { changed = true }
+            continue
+        }
+        let at: Option<u64> = if i > 0u64 && places[i - 1u64].actor == places[i].actor {
+            next[i - 1u64]
+        } else if same_len && old[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
+            .Some(slot)
+        } else if p.ref_of(id) is .Some(who) {
+            p.place_of(who)
+        } else {
+            .None
+        }
+        if same_len && old[i] != at { changed = true }
+        next.push(at)
+    }
+    if changed { slots.set(move next) }
+}
+
 /// Display-only birth history does not participate in the gameplay digest.
 fn EmitterHistory.fits(h: EmitterHistory, tick: u32) -> bool {
     if h.book.seen is .Some(seen) && seen > tick { return false }
-    if h.book.lines.view().len() != h.book.len() { return false }
-    for line in h.book.lines.view() {
-        if line.life > tick || !line.trail.fits(tick) { return false }
-        if line.shown is .Some(shown) && !shown.view().fits(tick) { return false }
-        if line.logged && !line.rates.fits(tick) { return false }
+    let total = 0u64
+    for ci in 0u64..h.book.chunks.len() {
+        let lines: view Vec<BirthLine> = h.book.chunks[ci].view()
+        total += lines.len()
+        for line in lines {
+            if line.life > tick || !line.trail.fits(tick) { return false }
+            if line.shown is .Some(shown) && !shown.view().fits(tick) { return false }
+            if line.rates is .Some(r) && !r.view().fits(tick) { return false }
+        }
     }
-    true
+    total == h.book.len()
 }
 
 pub fn EmitterBook.same_sources(b: EmitterBook, other: EmitterBook) -> bool {
@@ -655,9 +843,11 @@ fn Arcade.record_emitters(mut a: Arcade, tick: u32) {
         h.effect_origin = a.runtime.effect_origin
     }
     let places: view Vec<EmitterPlace> = h.book.places.view()
-    follow_emitters(a.poses, places.view_of(), mut h.slots, mut h.mounts)
-    h.book.record(tick, h.mounts)
-    h.mounts.clear()
+    if h.slots.view().len() != places.len() || a.poses.reordered() {
+        resolve_emitter_slots(a.poses, places.view_of(), mut h.slots)
+    }
+    let slots: view Vec<Option<u64>> = h.slots.view()
+    h.book.record_from_poses(tick, a.poses, slots.view_of())
     a.history = .Some(move h)
 }
 

@@ -91,12 +91,14 @@ test "SimState.step_staged drops rollback copy before finish_tick so EmitterBook
     }
     let copies_unique = std.perf.buffer_copies() - copies_before
 
-    // Contrast with holding an external snapshot across one tick (forces CoW clone of lines + 64 rows):
+    // Contrast with holding an external snapshot across one tick (forces CoW clone of the chunk):
     let held = state.clone()
     let copies_shared_before = std.perf.buffer_copies()
     assert state.step_staged([], mut module, mut plugins, mut walk, 1000u64, .None) is .Ok(_)
     let copies_shared = std.perf.buffer_copies() - copies_shared_before
     assert held.tick == 7u32 && state.tick == 8u32
-    // Unique stepping over 5 ticks must copy far fewer buffers than even 1 shared-snapshot tick!
-    assert copies_unique < copies_shared
+    // Unique stepping avoids the per-tick EmitterBook chunk CoW clone (per-tick unique < shared),
+    // and inline trail tails avoid 64 per-emitter heap row clones even when shared.
+    assert copies_unique < copies_shared * 5u64
+    assert copies_shared < 16u64
 }

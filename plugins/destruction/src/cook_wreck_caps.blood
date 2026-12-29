@@ -140,32 +140,60 @@ fn wr_close(cells: WCells, move cuts: WCuts, solids: [WSolid], inside: WInside, 
         let edges_s = cuts.edges.view_of()
         let shells_s = shells.view_of()
         let chunk_sz = if nkeys >= threads * 8u64 { 4u64 } else { 1u64 }
-        let n_chunks = 1u64 + (nkeys - 1u64) / chunk_sz
-        let results = Vec.with_capacity<Vec<WTriangle>>(n_chunks)
-        for _ in 0u64..n_chunks { results.push(Vec.new<WTriangle>()) }
-        let res_m = results.items.slice_mut(0u64, n_chunks)
-        std.sync.SimPool.par_chunks_mut<Vec<WTriangle>>(mut res_m, 1u64, |ci: u64, mut slot: [Vec<WTriangle>]| {
-            let lo = ci * chunk_sz
-            let hi = if lo + chunk_sz < nkeys { lo + chunk_sz } else { nkeys }
-            let local = Vec.new<WTriangle>()
-            let known = Map.new<WBits,f32>()
-            let last_solid: u64 = 0xffff_ffff_ffff_ffffu64
-            for ji in lo..hi {
-                let job = jobs_s[ji]
-                let i = job.key.solid.to_u64()
-                if i != last_solid { known.clear(); last_solid = i }
-                let outlines = wr_outlines_ro(
-                    cells, faces_s[job.face_id], edges_s[job.slot_id].view_of(), solids[i],
-                    job.is_inner, shells_s[i].surface.view_of(), shells_s[i].closed, mut known, step,
-                )
-                let (faces, n) = wr_cap_faces(cells, mut outlines, job.key, step)
-                wr_double_face(mut local, job.key, solids[i], inside, faces.view_of(), n)
+        // Process cap jobs in bounded parallel waves so intermediate per-chunk staging
+        // never holds all cut faces alive simultaneously while `out` reallocates.
+        let wave_chunks = std.num.max(threads * 2u64, 8u64)
+        let wave_jobs = wave_chunks * chunk_sz
+        let out_cap = 0u64
+        let wave_start = 0u64
+        while wave_start < nkeys {
+            let wave_end = std.num.min(wave_start + wave_jobs, nkeys)
+            let wave_n = wave_end - wave_start
+            let n_chunks = 1u64 + (wave_n - 1u64) / chunk_sz
+            let results = Vec.with_capacity<Vec<WTriangle>>(n_chunks)
+            for _ in 0u64..n_chunks { results.push(Vec.new<WTriangle>()) }
+            let res_m = results.items.slice_mut(0u64, n_chunks)
+            std.sync.SimPool.par_chunks_mut<Vec<WTriangle>>(mut res_m, 1u64, |ci: u64, mut slot: [Vec<WTriangle>]| {
+                let lo = wave_start + ci * chunk_sz
+                let hi = std.num.min(lo + chunk_sz, wave_end)
+                let local = Vec.new<WTriangle>()
+                let known = Map.new<WBits,f32>()
+                let last_solid: u64 = 0xffff_ffff_ffff_ffffu64
+                for ji in lo..hi {
+                    let job = jobs_s[ji]
+                    let i = job.key.solid.to_u64()
+                    if i != last_solid { known.clear(); last_solid = i }
+                    let outlines = wr_outlines_ro(
+                        cells, faces_s[job.face_id], edges_s[job.slot_id].view_of(), solids[i],
+                        job.is_inner, shells_s[i].surface.view_of(), shells_s[i].closed, mut known, step,
+                    )
+                    let (faces, n) = wr_cap_faces(cells, mut outlines, job.key, step)
+                    wr_double_face(mut local, job.key, solids[i], inside, faces.view_of(), n)
+                }
+                slot[0u64] = move local
+            })
+            let added = 0u64
+            for ci in 0u64..n_chunks { added += results[ci].len() }
+            if added > 0u64 {
+                let need = out.len() + added
+                if need > out_cap {
+                    let target = if wave_end >= nkeys {
+                        need
+                    } else {
+                        let rem = nkeys - wave_start
+                        let est = out.len() + (added * rem + wave_n - 1u64) / wave_n
+                        let padded = est + est / 12u64
+                        if padded > need { padded } else { need }
+                    }
+                    let prev = std.mem.replace(mut out, Vec.with_capacity<WTriangle>(target))
+                    for k in 0u64..prev.len() { out.push(prev[k]) }
+                    out_cap = target
+                }
+                for part in move results {
+                    for k in 0u64..part.len() { out.push(part[k]) }
+                }
             }
-            slot[0u64] = move local
-        })
-        for ci in 0u64..n_chunks {
-            let part = results[ci].view_of()
-            for k in 0u64..part.len() { out.push(part[k]) }
+            wave_start = wave_end
         }
     } else {
         for ji in 0u64..nkeys {

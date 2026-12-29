@@ -407,11 +407,17 @@ priv fn Lane.settle<J, A>(mut l: Lane<J, A>, id: u64) -> bool {
     false
 }
 
-fn Lane.take<J, A: PackNumbered>(mut l: Lane<J, A>, most: u64, mut out: Vec<A>) -> u64 {
+fn Lane.take<J, A: PackNumbered + std.Storable>(mut l: Lane<J, A>, most: u64, mut out: Vec<A>) -> u64 {
     let n = 0u64
-    while n < most && !l.refused.is_empty() {
-        let a = try { l.refused.remove(0u64)? } catch { std.NotFound { .. } => break }
-        if l.settle(PackNumbered.number(a)) { out.push(move a); n += 1u64 }
+    if n < most && !l.refused.is_empty() {
+        let pending = std.mem.replace(mut l.refused, Vec.new<A>())
+        for a in move pending {
+            if n < most {
+                if l.settle(PackNumbered.number(a)) { out.push(move a); n += 1u64 }
+            } else {
+                l.refused.push(move a)
+            }
+        }
     }
     while n < most {
         match l.done.try_recv() {
@@ -422,7 +428,7 @@ fn Lane.take<J, A: PackNumbered>(mut l: Lane<J, A>, most: u64, mut out: Vec<A>) 
     n
 }
 
-fn Lane.wait<J, A: PackNumbered>(mut l: Lane<J, A>, most: u64, nanoseconds: u64, mut out: Vec<A>) -> u64 {
+fn Lane.wait<J, A: PackNumbered + std.Storable>(mut l: Lane<J, A>, most: u64, nanoseconds: u64, mut out: Vec<A>) -> u64 {
     let begun = std.perf.now_ns()
     loop {
         let n = l.take(most, mut out)

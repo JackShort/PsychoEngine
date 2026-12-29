@@ -1696,13 +1696,8 @@ pub fn BakeAgain.new(
     layers: u64,
 ) -> BakeAgain {
     let out = BakeAgain { left: [], open: [], changes: move changes, asked: 0u64, changed: [], kept: 0u64 }
-    let prev = Vec.new<BakePart>()
-    while !parts.is_empty() {
-        let item = try { parts.remove(0u64)? } catch { std.NotFound { .. } => break }
-        prev.push(move item)
-    }
-    while !prev.is_empty() {
-        let part = try { prev.remove(0u64)? } catch { std.NotFound { .. } => break }
+    let prev = std.mem.replace(mut parts, Vec.new<BakePart>())
+    for part in move prev {
         let fits = match known.get_view(part.place) {
             .Some(f) => f.size == part.size && f.texels.len() == part.area() * layers
             .None => false
@@ -1718,6 +1713,11 @@ pub fn BakeAgain.new(
         }
     }
     out.asked = out.left.len()
+    // Store `left` in reverse so `BakeAgain.fill` pops from the back in O(1) FIFO order.
+    let nleft = out.left.len()
+    for i in 0u64..(nleft / 2u64) {
+        out.left.swap(i, nleft - 1u64 - i)
+    }
     out
 }
 
@@ -1768,8 +1768,7 @@ pub fn BakeAgain.fill(mut a: BakeAgain) -> Vec<(u64, u32, [f32; 28])> {
             a.open[last_i].sent == a.open[last_i].texels.len()
         }
         if need_open {
-            if a.left.is_empty() { break }
-            let (part, words) = try { a.left.remove(0u64)? } catch { std.NotFound { .. } => break }
+            let (part, words) = try { a.left.pop()? } catch { std.NotFound { .. } => break }
             let cover = bake_cover(part.faces.view_of(), part.size)
             let near = a.near(part, cover.texels.view_of())
             let few = cover.texels.len() < 256u64
@@ -1840,22 +1839,33 @@ pub fn BakeAgain.take(mut a: BakeAgain, place: u64, texel: u32, sums: [f32], sam
 /// Decides which completed comparison parts keep their light vs re-trace (`again.rs::Again::settle`).
 pub fn BakeAgain.settle(mut a: BakeAgain, layers: u64) -> Vec<BakeFinished> {
     let out: Vec<BakeFinished> = []
-    while !a.open.is_empty() && a.open[0u64].back == a.open[0u64].texels.len() {
-        let look = try { a.open.remove(0u64)? } catch { std.NotFound { .. } => break }
-        let other = bake_changed(look.found.view_of(), look.part.size)
-        let any_other = false
-        for i in 0u64..other.len() {
-            if look.near[i] { other[i] = true }
-            if other[i] { any_other = true }
-        }
-        if any_other {
-            look.part.stays = .Some(BakeStays.new(other.view_of(), look.part.size, move look.words))
-            a.changed.push(move look.part)
+    let done = 0u64
+    while done < a.open.len() && a.open[done].back == a.open[done].texels.len() {
+        done += 1u64
+    }
+    if done == 0u64 { return out }
+    let prev_open = std.mem.replace(mut a.open, Vec.with_capacity<BakeLook>(a.open.len() - done))
+    let idx = 0u64
+    for look in move prev_open {
+        if idx < done {
+            let other = bake_changed(look.found.view_of(), look.part.size)
+            let any_other = false
+            for i in 0u64..other.len() {
+                if look.near[i] { other[i] = true }
+                if other[i] { any_other = true }
+            }
+            if any_other {
+                look.part.stays = .Some(BakeStays.new(other.view_of(), look.part.size, move look.words))
+                a.changed.push(move look.part)
+            } else {
+                a.kept += 1u64
+                let _ = layers
+                out.push(BakeFinished { place: look.part.place, size: look.part.size, texels: move look.words })
+            }
         } else {
-            a.kept += 1u64
-            let _ = layers
-            out.push(BakeFinished { place: look.part.place, size: look.part.size, texels: move look.words })
+            a.open.push(move look)
         }
+        idx += 1u64
     }
     out
 }
@@ -2138,9 +2148,9 @@ pub fn BakeState.fill(mut st: BakeState) -> Option<(BakeBatch, Vec<[f32; 28]>)> 
         }
         return .Some((BakeBatch { look: true, texels: move texels, samples: 0u32, first: 0u32 }, move words))
     }
-    while !st.again.changed.is_empty() {
-        let p = try { st.again.changed.remove(0u64)? } catch { std.NotFound { .. } => break }
-        st.parts.push(move p)
+    if !st.again.changed.is_empty() {
+        let moved = std.mem.replace(mut st.again.changed, Vec.new<BakePart>())
+        for p in move moved { st.parts.push(move p) }
     }
     let texels: Vec<(u64, u32)> = []
     let words: Vec<[f32; 28]> = []
@@ -2191,8 +2201,7 @@ pub fn BakeState.absorb(mut st: BakeState, batch: BakeBatch, rows: [[f32; 28]]) 
             st.again.take(place, texel, row[12u64..28u64], batch.samples)
         }
         let kept = st.again.settle(layers)
-        while !kept.is_empty() {
-            let k = try { kept.remove(0u64)? } catch { std.NotFound { .. } => break }
+        for k in move kept {
             st.done_area += k.size[0u64].to_u64() * k.size[1u64].to_u64()
             st.ready.push(move k)
         }
@@ -2226,40 +2235,52 @@ pub fn BakeState.absorb(mut st: BakeState, batch: BakeBatch, rows: [[f32; 28]]) 
         st.noise[0u64] += std.f32.sqrt(err).to_f64()
         st.noise[1u64] += bright.to_f64()
     }
-    while !st.open.is_empty() && st.open[0u64].back == st.open[0u64].cover.texels.len() {
-        let open = try { st.open.remove(0u64)? } catch { std.NotFound { .. } => break }
-        let part_idx = open.part
-        let smooth_r = st.options.smooth
-        let shared = st.options.shared
-        let dropped = if smooth_r > 0u32 { open.field.calm() } else { 0.0 }
-        st.noise[2u64] += dropped
-        open.field.smooth(smooth_r.to_u64())
-        let filled = open.field.fill()
-        open.field.close(open.cover.seams.view_of())
-        st.filled += filled
-        let area = st.parts[part_idx].area()
-        st.done_area += area
-        let words = Vec.filled<u32>(area * layers, 0u32)
-        for i in 0u64..open.field.value.len() {
-            let (packed, n) = bake_field_pack(open.field.value[i], shared)
-            for k in 0u64..n { words[k * area + i] = packed[k] }
+    let done = 0u64
+    while done < st.open.len() && st.open[done].back == st.open[done].cover.texels.len() {
+        done += 1u64
+    }
+    if done > 0u64 {
+        let prev_open = std.mem.replace(mut st.open, Vec.with_capacity<BakeOpen>(st.open.len() - done))
+        let idx = 0u64
+        for open in move prev_open {
+            if idx < done {
+                let part_idx = open.part
+                let smooth_r = st.options.smooth
+                let shared = st.options.shared
+                let dropped = if smooth_r > 0u32 { open.field.calm() } else { 0.0 }
+                st.noise[2u64] += dropped
+                open.field.smooth(smooth_r.to_u64())
+                let filled = open.field.fill()
+                open.field.close(open.cover.seams.view_of())
+                st.filled += filled
+                let area = st.parts[part_idx].area()
+                st.done_area += area
+                let words = Vec.filled<u32>(area * layers, 0u32)
+                for i in 0u64..open.field.value.len() {
+                    let (packed, n) = bake_field_pack(open.field.value[i], shared)
+                    for k in 0u64..n { words[k * area + i] = packed[k] }
+                }
+                if st.parts[part_idx].stays is .Some(stays) {
+                    stays.close(mut words.items.slice_mut(0u64, words.len()), st.parts[part_idx].size)
+                }
+                st.ready.push(BakeFinished { place: st.parts[part_idx].place, size: st.parts[part_idx].size, texels: move words })
+                let tcount = open.cover.texels.len()
+                let bsum = 0.0
+                for i in 0u64..open.field.chart.len() {
+                    if open.field.chart[i] != 0u32 { bsum += open.field.bright[i].to_f64() }
+                }
+                st.blocks.push(BakeBlockSummary {
+                    place: st.parts[part_idx].place
+                    size: st.parts[part_idx].size
+                    texels: tcount
+                    inside: open.lost
+                    brightness: bsum / std.num.max(tcount, 1u64).to_f64()
+                })
+            } else {
+                st.open.push(move open)
+            }
+            idx += 1u64
         }
-        if st.parts[part_idx].stays is .Some(stays) {
-            stays.close(mut words.items.slice_mut(0u64, words.len()), st.parts[part_idx].size)
-        }
-        st.ready.push(BakeFinished { place: st.parts[part_idx].place, size: st.parts[part_idx].size, texels: move words })
-        let tcount = open.cover.texels.len()
-        let bsum = 0.0
-        for i in 0u64..open.field.chart.len() {
-            if open.field.chart[i] != 0u32 { bsum += open.field.bright[i].to_f64() }
-        }
-        st.blocks.push(BakeBlockSummary {
-            place: st.parts[part_idx].place
-            size: st.parts[part_idx].size
-            texels: tcount
-            inside: open.lost
-            brightness: bsum / std.num.max(tcount, 1u64).to_f64()
-        })
     }
 }
 

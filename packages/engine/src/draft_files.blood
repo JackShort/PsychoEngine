@@ -11,22 +11,41 @@ pub fn draft_place(root: str, build_id: str) -> str {
 /// request that made a draft has failed if this fails: then the draft is gone here too.
 pub fn SqliteProjectStore.save_drafts(db: SqliteProjectStore, mut ds: DraftStore, now: u64) -> Result<(), EngineFault>
 needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
-    while !ds.unsaved.is_empty() {
-        let id = ds.unsaved[0u64].clone()
-        if db.save_draft(ds, id, now) is .Err(f) {
-            let _ = ds.rollback_draft(id)
-            return .Err(f)
+    if !ds.unsaved.is_empty() {
+        let pending = std.mem.replace(mut ds.unsaved, Vec.new<str>())
+        let failed: Option<EngineFault> = .None
+        for id in move pending {
+            if failed is .Some(_) {
+                ds.unsaved.push(move id)
+                continue
+            }
+            if db.save_draft(ds, id, now) is .Err(f) {
+                let _ = ds.rollback_draft(id)
+                ds.unsaved.push(move id)
+                failed = .Some(move f)
+            }
         }
-        let _ = ds.unsaved.remove(0u64) catch { _ => return .Ok(()) }
+        if move failed is .Some(f) { return .Err(f) }
     }
-    while !ds.dropped.is_empty() {
-        let id = ds.dropped[0u64].clone()
-        if !ds.drafts.contains(id) {
-            // Without its row nobody finds a draft. Files that something holds open stay behind.
-            let _ = run_sql(db.handle, "DELETE FROM development_drafts WHERE id=${sql_text(id)};\n")?
-            let _ = try std.sys.Fs.remove_tree(draft_place(db.root, id))
+    if !ds.dropped.is_empty() {
+        let pending = std.mem.replace(mut ds.dropped, Vec.new<str>())
+        let failed: Option<EngineFault> = .None
+        for id in move pending {
+            if failed is .Some(_) {
+                ds.dropped.push(move id)
+                continue
+            }
+            if !ds.drafts.contains(id) {
+                // Without its row nobody finds a draft. Files that something holds open stay behind.
+                if run_sql(db.handle, "DELETE FROM development_drafts WHERE id=${sql_text(id)};\n") is .Err(f) {
+                    ds.dropped.push(move id)
+                    failed = .Some(move f)
+                    continue
+                }
+                let _ = try std.sys.Fs.remove_tree(draft_place(db.root, id))
+            }
         }
-        let _ = ds.dropped.remove(0u64) catch { _ => return .Ok(()) }
+        if move failed is .Some(f) { return .Err(f) }
     }
     .Ok(())
 }
