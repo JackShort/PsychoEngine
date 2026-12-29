@@ -94,6 +94,7 @@ priv struct PaintEasel {
     samples: Vec<(u32, Vec<u8>)> = []
     painter: Painter
     range: BoundsRange
+    film_samples: u32
     pictures_rgba: Vec<Option<PaintPicture>>
     pictures_f16: Vec<Option<Vec<u8>>>
     tops: Vec<f32>
@@ -107,6 +108,7 @@ priv fn PaintEasel.paint_frame(mut e: PaintEasel, doc: Doc, shots: [Shot], frame
     }
     let lit_lamps = Vec.new<PaintLamps>()
     let lit_scenes = Vec.new<PaintScene>()
+    let prep_opt: Option<PaintVolumePrep> = .None
     for i in 0u64..shots.len() {
         let sh = shots[i]
         if sh.frame != frame { continue }
@@ -123,7 +125,14 @@ priv fn PaintEasel.paint_frame(mut e: PaintEasel, doc: Doc, shots: [Shot], frame
         let idx = match sc_idx {
             .Some(k) => k
             .None => {
-                let sc = match e.painter.scene(doc, vol, e.range, lamps) {
+                if prep_opt is .None {
+                    match e.painter.prep_volume(doc, vol, e.range) {
+                        .Ok(pr) => prep_opt = .Some(move pr)
+                        .Err(err) => return .Err(err)
+                    }
+                }
+                let .Some(prep) = prep_opt else { return .Err("missing volume prep") }
+                let sc = match e.painter.scene_from_prep(doc, vol, prep, e.range, lamps) {
                     .Ok(s) => s
                     .Err(err) => return .Err(err)
                 }
@@ -134,7 +143,7 @@ priv fn PaintEasel.paint_frame(mut e: PaintEasel, doc: Doc, shots: [Shot], frame
             }
         }
         if sh.channel.is_film() {
-            let nums = e.painter.numbers(lit_scenes[idx], sh.camera, sh.channel)
+            let nums = e.painter.numbers_with_samples(lit_scenes[idx], sh.camera, sh.channel, e.film_samples)
             e.pictures_f16[i] = .Some(encode_f16_quads(nums.view_of()))
         } else {
             let pic = e.painter.draw(lit_scenes[idx], sh.camera, sh.channel)
@@ -259,6 +268,7 @@ pub fn execute_order(
     order: Order,
     cached_run: Option<SimRun>,
     cached_vols: [(u32, Volume)],
+    film_samples: u32 = PAINT_FILM_SAMPLES,
 ) -> Result<SimWorkResult, str> {
     let frames = order.frames()
     let use_cached = match cached_run {
@@ -324,6 +334,7 @@ pub fn execute_order(
         lattice:order.lattice.clone()
         painter: Painter.new()
         range
+        film_samples
         pictures_rgba: move pics_rgba
         pictures_f16: move pics_f16
         tops: Vec.filled<f32>(shot_n, 0.0f32)

@@ -798,6 +798,7 @@ priv struct TestAuthorHost {
     plugin_configs: pe_codec.SortedMap<str>
     last_kept: Vec<pe_plugin.KeptFile>
     gpu_cache: Vec<TestCachedRun>
+    film_cache: pe_codec.SortedMap<Vec<u8>>
     rev_num: u64
 }
 
@@ -809,6 +810,7 @@ priv fn TestAuthorHost.new() -> TestAuthorHost {
         plugin_configs: pe_codec.SortedMap.new<str>()
         last_kept: Vec.new<pe_plugin.KeptFile>()
         gpu_cache: Vec.new<TestCachedRun>()
+        film_cache: pe_codec.SortedMap.new<Vec<u8>>()
         rev_num: 0u64
     }
 }
@@ -821,15 +823,59 @@ priv fn TestAuthorHost.answer_fluid_gpu(mut h: TestAuthorHost, env_json: str) ->
     if attach_doc_model_blobs(mut env.order.doc, env.models.view_of()) is .Err(why) {
         return pe_plugin.Answer.Text { text: encode_fluid_gpu_error_reply("bad_model", why) }
     }
+    let film_cache_key_opt: Option<str> = .None
+    if env.film is .Some(plan) && !env.order.shots.is_empty() {
+        let c = env.order.shots[0u64].camera
+        let wish = BakeCacheWish { azimuth: c.azimuth, elevation: c.elevation, hide: c.hide, right: c.right }
+        let fkey = "${env.sim_key}:${film_cache_key(env.order.doc, plan, wish)}"
+        if h.film_cache.get_cloned(fkey) is .Some(cached_bytes) {
+            return pe_plugin.Answer.Bytes { bytes: move cached_bytes }
+        }
+        film_cache_key_opt = .Some(move fkey)
+        // Verify production `exec_fluid_bake` requested full 2x-supersampled `BAKE_EDGES[0]`
+        // dimensions (1:1 Rust `origin/main:author/bake.rs::draw`), then scale down ONLY the
+        // in-memory CPU mock's `Light`/`Glow` shot dims by 16x (`256 / sqrt(count)`) so CPU
+        // unit tests finish fast even with `detail()` while `FilmDraw.finish` still emits a
+        // full 2048px `KeptFilm`, and retain simulated frame volumes across rebakes of the same `sim_key`.
+        let count = plan.frames.len()
+        let prod_edge = BAKE_EDGES[0u64].to_f32() * 2.0f32 / std.f32.sqrt(count.to_f32())
+        let round8 = |x: f32| -> u32 {
+            let u = pe_math.f32_max(x, 8.0f32).to_u32()
+            let rem = u % 8u32
+            if rem == 0u32 { u } else { u + (8u32 - rem) }
+        }
+        let exp_w = round8(prod_edge / std.f32.sqrt(plan.lens.aspect))
+        let exp_h = round8(prod_edge * std.f32.sqrt(plan.lens.aspect))
+        assert c.width == exp_w && c.height == exp_h
+        let mock_w = round8(exp_w.to_f32() / 16.0f32)
+        let mock_h = round8(exp_h.to_f32() / 16.0f32)
+        for si in 0u64..env.order.shots.len() {
+            if env.order.shots[si].channel != .Ground {
+                env.order.shots[si].camera.width = mock_w
+                env.order.shots[si].camera.height = mock_h
+            }
+        }
+        for fi in 0u64..count {
+            env.order.keep.push(plan.frames[fi])
+        }
+    }
     let cached_idx: Option<u64> = .None
     for i in 0u64..h.gpu_cache.len() {
         if h.gpu_cache[i].sim_key == env.sim_key { cached_idx = .Some(i); break }
     }
+    if cached_idx is .None && env.order.keep.is_empty() && env.order.doc.frames() <= 64u32 {
+        // Retain all simulated frames on the initial simulation run of a `sim_key` so subsequent
+        // `OP_FLUID_INSPECT` and `OP_FLUID_BAKE` calls reuse the exact volumes without re-simulating.
+        for f in 0u32..=env.order.doc.frames() {
+            env.order.keep.push(f)
+        }
+    }
+    let mock_samples = if env.film is .Some(_) { 4u32 } else { PAINT_FILM_SAMPLES }
     let res = match cached_idx {
-        .Some(ci) => execute_order(env.order, .Some(h.gpu_cache[ci].run.clone_run()), h.gpu_cache[ci].volumes.view_of())
+        .Some(ci) => execute_order(env.order, .Some(h.gpu_cache[ci].run.clone_run()), h.gpu_cache[ci].volumes.view_of(), mock_samples)
         .None => {
             let empty_vols: [(u32, Volume); 0] = []
-            execute_order(env.order, .None, empty_vols)
+            execute_order(env.order, .None, empty_vols, mock_samples)
         }
     }
     match res {
@@ -869,7 +915,12 @@ priv fn TestAuthorHost.answer_fluid_gpu(mut h: TestAuthorHost, env_json: str) ->
                     } else if draw.add(light.view_of(), empty, empty).is_err() { return .Nothing }
                 }
                 return match draw.finish(plan) {
-                    .Ok(bytes) => pe_plugin.Answer.Bytes { bytes: move bytes }
+                    .Ok(bytes) => {
+                        if film_cache_key_opt is .Some(fkey) {
+                            let _ = h.film_cache.insert(move fkey, bytes.clone())
+                        }
+                        pe_plugin.Answer.Bytes { bytes: move bytes }
+                    }
                     .Err(message) => pe_plugin.Answer.Refused { code: "nothing_to_see", message, details: "{}" }
                 }
             }

@@ -99,9 +99,13 @@ priv fn MotionMap.from_plane(p: Plane) -> MotionMap {
 priv fn MotionMap.through(m: MotionMap, by: f32, foot: f32) -> MotionMap {
     let n = m.w * m.h
     let at = Vec.with_capacity<[f32; 4]>(n)
-    for i in 0u64..n {
-        let tp = motion_turned([(i % m.w).to_f32() + 0.5f32, (i / m.w).to_f32() + 0.5f32], m.w, m.h, by, foot)
-        at.push(sample4(m.w, m.h, m.at.view_of(), tp[0u64] - 0.5f32, tp[1u64] - 0.5f32))
+    let m_at = m.at.view_of()
+    for y in 0u64..m.h {
+        let yf = y.to_f32() + 0.5f32
+        for x in 0u64..m.w {
+            let tp = motion_turned([x.to_f32() + 0.5f32, yf], m.w, m.h, by, foot)
+            at.push(sample4(m.w, m.h, m_at, tp[0u64] - 0.5f32, tp[1u64] - 0.5f32))
+        }
     }
     MotionMap { w: m.w, h: m.h, at: move at }
 }
@@ -110,22 +114,25 @@ priv fn MotionMap.through(m: MotionMap, by: f32, foot: f32) -> MotionMap {
 priv fn smooth_axis(w: u64, h: u64, at: [[f32; 4]], dx: u64, dy: u64) -> Vec<[f32; 4]> {
     let n = w * h
     let out = Vec.with_capacity<[f32; 4]>(n)
-    for i in 0u64..n {
-        let x = i % w
-        let y = i / w
-        let xm = if x >= dx { x - dx } else { 0u64 }
+    for y in 0u64..h {
         let ym = if y >= dy { y - dy } else { 0u64 }
-        let xp = if x + dx < w { x + dx } else { w - 1u64 }
         let yp = if y + dy < h { y + dy } else { h - 1u64 }
-        let a = at[ym * w + xm]
-        let b = at[yp * w + xp]
-        let c = at[i]
-        out.push([
-            0.25f32 * (a[0u64] + b[0u64]) + 0.5f32 * c[0u64],
-            0.25f32 * (a[1u64] + b[1u64]) + 0.5f32 * c[1u64],
-            0.25f32 * (a[2u64] + b[2u64]) + 0.5f32 * c[2u64],
-            0.25f32 * (a[3u64] + b[3u64]) + 0.5f32 * c[3u64],
-        ])
+        let row = y * w
+        let row_m = ym * w
+        let row_p = yp * w
+        for x in 0u64..w {
+            let xm = if x >= dx { x - dx } else { 0u64 }
+            let xp = if x + dx < w { x + dx } else { w - 1u64 }
+            let a = at[row_m + xm]
+            let b = at[row_p + xp]
+            let c = at[row + x]
+            out.push([
+                0.25f32 * (a[0u64] + b[0u64]) + 0.5f32 * c[0u64],
+                0.25f32 * (a[1u64] + b[1u64]) + 0.5f32 * c[1u64],
+                0.25f32 * (a[2u64] + b[2u64]) + 0.5f32 * c[2u64],
+                0.25f32 * (a[3u64] + b[3u64]) + 0.5f32 * c[3u64],
+            ])
+        }
     }
     out
 }
@@ -198,54 +205,72 @@ priv fn motion_follow(move a: MotionMap, move b: MotionMap) -> MotionField {
         }
 
         let m = MOTION_ALIKE * MOTION_ALIKE
+        let ma_at = ma.at.view_of()
+        let mb_at = mb.at.view_of()
         for _iter in 0u64..MOTION_TIMES {
             let from = Vec.with_capacity<[f32; 4]>(n)
             let to = Vec.with_capacity<[f32; 4]>(n)
-            for i in 0u64..n {
-                let ix = (i % w).to_f32()
-                let iy = (i / w).to_f32()
-                from.push(sample4(w, h, ma.at.view_of(), ix - 0.5f32 * v[i][0u64], iy - 0.5f32 * v[i][1u64]))
-                to.push(sample4(w, h, mb.at.view_of(), ix + 0.5f32 * v[i][0u64], iy + 0.5f32 * v[i][1u64]))
+            for y in 0u64..h {
+                let row = y * w
+                let iy = y.to_f32()
+                for x in 0u64..w {
+                    let i = row + x
+                    let ix = x.to_f32()
+                    let vi = v[i]
+                    from.push(sample4(w, h, ma_at, ix - 0.5f32 * vi[0u64], iy - 0.5f32 * vi[1u64]))
+                    to.push(sample4(w, h, mb_at, ix + 0.5f32 * vi[0u64], iy + 0.5f32 * vi[1u64]))
+                }
             }
             let slopes = Vec.with_capacity<[f32; 5]>(n)
-            for i in 0u64..n {
-                let x = i % w
-                let y = i / w
-                let l = y * w + (if x > 0u64 { x - 1u64 } else { 0u64 })
-                let r = y * w + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
-                let t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w + x
-                let d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w + x
-                let o: [f32; 5] = [0.0f32; 5]
-                for k in 0u64..4u64 {
-                    let gx = 0.25f32 * (from[r][k] - from[l][k] + to[r][k] - to[l][k])
-                    let gy = 0.25f32 * (from[d][k] - from[t][k] + to[d][k] - to[t][k])
-                    let rest = to[i][k] - from[i][k] - gx * v[i][0u64] - gy * v[i][1u64]
-                    o[0u64] += gx * gx
-                    o[1u64] += gx * gy
-                    o[2u64] += gy * gy
-                    o[3u64] += gx * rest
-                    o[4u64] += gy * rest
+            for y in 0u64..h {
+                let row = y * w
+                let row_t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w
+                let row_d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w
+                for x in 0u64..w {
+                    let i = row + x
+                    let l = row + (if x > 0u64 { x - 1u64 } else { 0u64 })
+                    let r = row + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
+                    let t = row_t + x
+                    let d = row_d + x
+                    let o: [f32; 5] = [0.0f32; 5]
+                    let fr = from[r]; let fl = from[l]; let fd = from[d]; let ft = from[t]; let fi = from[i]
+                    let tr = to[r]; let tl = to[l]; let td = to[d]; let tt = to[t]; let ti = to[i]
+                    let vi = v[i]
+                    for k in 0u64..4u64 {
+                        let gx = 0.25f32 * (fr[k] - fl[k] + tr[k] - tl[k])
+                        let gy = 0.25f32 * (fd[k] - ft[k] + td[k] - tt[k])
+                        let rest = ti[k] - fi[k] - gx * vi[0u64] - gy * vi[1u64]
+                        o[0u64] += gx * gx
+                        o[1u64] += gx * gy
+                        o[2u64] += gy * gy
+                        o[3u64] += gx * rest
+                        o[4u64] += gy * rest
+                    }
+                    slopes.push(o)
                 }
-                slopes.push(o)
             }
             for _round in 0u64..MOTION_ROUNDS {
-                for i in 0u64..n {
-                    let x = i % w
-                    let y = i / w
-                    let l = y * w + (if x > 0u64 { x - 1u64 } else { 0u64 })
-                    let r = y * w + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
-                    let t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w + x
-                    let d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w + x
-                    let mean0 = (v[l][0u64] + v[r][0u64] + v[t][0u64] + v[d][0u64]) * 0.25f32
-                    let mean1 = (v[l][1u64] + v[r][1u64] + v[t][1u64] + v[d][1u64]) * 0.25f32
-                    let sl = slopes[i]
-                    let p = m * mean0 - sl[3u64]
-                    let q = m * mean1 - sl[4u64]
-                    let all_d = (sl[0u64] + m) * (sl[2u64] + m) - sl[1u64] * sl[1u64]
-                    let to0 = ((sl[2u64] + m) * p - sl[1u64] * q) / all_d
-                    let to1 = ((sl[0u64] + m) * q - sl[1u64] * p) / all_d
-                    v[i][0u64] += 1.6f32 * (to0 - v[i][0u64])
-                    v[i][1u64] += 1.6f32 * (to1 - v[i][1u64])
+                for y in 0u64..h {
+                    let row = y * w
+                    let row_t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w
+                    let row_d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w
+                    for x in 0u64..w {
+                        let i = row + x
+                        let l = row + (if x > 0u64 { x - 1u64 } else { 0u64 })
+                        let r = row + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
+                        let t = row_t + x
+                        let d = row_d + x
+                        let mean0 = (v[l][0u64] + v[r][0u64] + v[t][0u64] + v[d][0u64]) * 0.25f32
+                        let mean1 = (v[l][1u64] + v[r][1u64] + v[t][1u64] + v[d][1u64]) * 0.25f32
+                        let sl = slopes[i]
+                        let p = m * mean0 - sl[3u64]
+                        let q = m * mean1 - sl[4u64]
+                        let all_d = (sl[0u64] + m) * (sl[2u64] + m) - sl[1u64] * sl[1u64]
+                        let to0 = ((sl[2u64] + m) * p - sl[1u64] * q) / all_d
+                        let to1 = ((sl[0u64] + m) * q - sl[1u64] * p) / all_d
+                        v[i][0u64] += 1.6f32 * (to0 - v[i][0u64])
+                        v[i][1u64] += 1.6f32 * (to1 - v[i][1u64])
+                    }
                 }
             }
         }
@@ -260,19 +285,41 @@ priv fn motion_follow(move a: MotionMap, move b: MotionMap) -> MotionField {
 }
 
 /// Computes optical flow fields for every frame pair `(a, b)` using per-frame zoom `shares`.
+/// Parallelized across planes and pairs via `SimPool` (1:1 bit-exact with `author/motion.rs::between`).
 @deterministic
 pub fn motion_between(planes: [Plane], pairs: [[u64; 2]], foot: f32, shares: [f32]) -> Vec<MotionField> {
-    let maps = Vec.with_capacity<MotionMap>(planes.len())
-    for i in 0u64..planes.len() {
-        maps.push(MotionMap.from_plane(planes[i]).half())
+    let n_planes = planes.len()
+    let maps = Vec.with_capacity<MotionMap>(n_planes)
+    if n_planes >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        for _ in 0u64..n_planes { maps.push(MotionMap { w: 0u64, h: 0u64, at: Vec.new<[f32; 4]>() }) }
+        std.sync.SimPool.par_chunks_mut<MotionMap>(mut maps.slice_mut(0u64, n_planes), 1u64, |i: u64, mut slot: [MotionMap]| {
+            slot[0u64] = MotionMap.from_plane(planes[i]).half()
+        })
+    } else {
+        for i in 0u64..n_planes {
+            maps.push(MotionMap.from_plane(planes[i]).half())
+        }
     }
-    let out = Vec.with_capacity<MotionField>(pairs.len())
-    for i in 0u64..pairs.len() {
-        let a = pairs[i][0u64]
-        let b = pairs[i][1u64]
-        let ma = maps[a].through(1.0f32, foot)
-        let mb = maps[b].through(shares[a] / shares[b], foot)
-        out.push(motion_follow(move ma, move mb))
+    let n_pairs = pairs.len()
+    let out = Vec.with_capacity<MotionField>(n_pairs)
+    if n_pairs >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let maps_v = maps.view_of()
+        for _ in 0u64..n_pairs { out.push(MotionField.empty()) }
+        std.sync.SimPool.par_chunks_mut<MotionField>(mut out.slice_mut(0u64, n_pairs), 1u64, |i: u64, mut slot: [MotionField]| {
+            let a = pairs[i][0u64]
+            let b = pairs[i][1u64]
+            let ma = maps_v[a].through(1.0f32, foot)
+            let mb = maps_v[b].through(shares[a] / shares[b], foot)
+            slot[0u64] = motion_follow(move ma, move mb)
+        })
+    } else {
+        for i in 0u64..n_pairs {
+            let a = pairs[i][0u64]
+            let b = pairs[i][1u64]
+            let ma = maps[a].through(1.0f32, foot)
+            let mb = maps[b].through(shares[a] / shares[b], foot)
+            out.push(motion_follow(move ma, move mb))
+        }
     }
     out
 }
@@ -402,6 +449,45 @@ priv fn sample_sheet_cell(
     [sum[0u64] * sum[0u64], sum[1u64] * sum[1u64], sum[2u64], sum[3u64], sum[4u64]]
 }
 
+@deterministic
+priv fn blend_pair_error(
+    sheet: FilmSheet,
+    grid: [u32; 2],
+    fire: Fire,
+    smoke: [f32; 3],
+    foot: f32,
+    pair: [u64; 2],
+    field: MotionField,
+    frames: [u32],
+    shares: [f32],
+    pair_count: u64,
+) -> [f32; 2] {
+    let a = pair[0u64]
+    let b = pair[1u64]
+    let mid = a + 1u64
+    let first_f = frames[a].to_f32()
+    let mid_f = frames[mid].to_f32()
+    let last_f = frames[b].to_f32()
+    let part = if last_f > first_f { (mid_f - first_f) / (last_f - first_f) } else { 0.5f32 }
+    let drawn = blend_under_way(sheet, grid, fire, smoke, foot, [mid, mid], 0.0f32, [shares[mid], shares[mid], shares[mid]], .None)
+    let seen0 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .None)
+    let fcp = field.clone_f()
+    let seen1 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .Some(move fcp))
+    let diff0: u64 = 0u64
+    let diff1: u64 = 0u64
+    for k in 0u64..drawn.len() {
+        for c in 0u64..3u64 {
+            let d = drawn[k][c].to_i32()
+            let s0 = seen0[k][c].to_i32()
+            let s1 = seen1[k][c].to_i32()
+            diff0 += (if d > s0 { d - s0 } else { s0 - d }).to_u64()
+            diff1 += (if d > s1 { d - s1 } else { s1 - d }).to_u64()
+        }
+    }
+    let denom = (3u64 * drawn.len() * pair_count).to_f32()
+    [diff0.to_f32() / denom, diff1.to_f32() / denom]
+}
+
 /// Measures average RGB error (in 0..255 screen steps) of plain cross-fade vs motion-warped blending.
 @deterministic
 pub fn blend_errors(
@@ -424,35 +510,27 @@ pub fn blend_errors(
         pairs.push([idx - 1u64, next])
         idx += 2u64
     }
-    if pairs.len() == 0u64 { return [0.0f32, 0.0f32] }
+    let np = pairs.len()
+    if np == 0u64 { return [0.0f32, 0.0f32] }
     let fields = motion_between(planes, pairs.view_of(), foot, shares)
     let out: [f32; 2] = [0.0f32, 0.0f32]
-    for pi in 0u64..pairs.len() {
-        let a = pairs[pi][0u64]
-        let b = pairs[pi][1u64]
-        let mid = a + 1u64
-        let first_f = frames[a].to_f32()
-        let mid_f = frames[mid].to_f32()
-        let last_f = frames[b].to_f32()
-        let part = if last_f > first_f { (mid_f - first_f) / (last_f - first_f) } else { 0.5f32 }
-        let drawn = blend_under_way(sheet, grid, fire, smoke, foot, [mid, mid], 0.0f32, [shares[mid], shares[mid], shares[mid]], .None)
-        let seen0 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .None)
-        let fcp = fields[pi].clone_f()
-        let seen1 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .Some(move fcp))
-        let diff0: u64 = 0u64
-        let diff1: u64 = 0u64
-        for k in 0u64..drawn.len() {
-            for c in 0u64..3u64 {
-                let d = drawn[k][c].to_i32()
-                let s0 = seen0[k][c].to_i32()
-                let s1 = seen1[k][c].to_i32()
-                diff0 += (if d > s0 { d - s0 } else { s0 - d }).to_u64()
-                diff1 += (if d > s1 { d - s1 } else { s1 - d }).to_u64()
-            }
+    if np >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let pairs_v = pairs.view_of()
+        let fields_v = fields.view_of()
+        let parts = Vec.filled<[f32; 2]>(np, [0.0f32; 2])
+        std.sync.SimPool.par_chunks_mut<[f32; 2]>(mut parts.slice_mut(0u64, np), 1u64, |pi: u64, mut slot: [[f32; 2]]| {
+            slot[0u64] = blend_pair_error(sheet, grid, fire, smoke, foot, pairs_v[pi], fields_v[pi], frames, shares, np)
+        })
+        for pi in 0u64..np {
+            out[0u64] += parts[pi][0u64]
+            out[1u64] += parts[pi][1u64]
         }
-        let denom = (3u64 * drawn.len() * pairs.len()).to_f32()
-        out[0u64] += diff0.to_f32() / denom
-        out[1u64] += diff1.to_f32() / denom
+    } else {
+        for pi in 0u64..np {
+            let e = blend_pair_error(sheet, grid, fire, smoke, foot, pairs[pi], fields[pi], frames, shares, np)
+            out[0u64] += e[0u64]
+            out[1u64] += e[1u64]
+        }
     }
     out
 }

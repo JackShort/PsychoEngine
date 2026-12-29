@@ -319,6 +319,95 @@ priv fn sort_lum_samples(mut arr: Vec<LumSample>) {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv struct FitSample {
+    pub lum: f32
+    pub color: [f32; 3]
+    pub shows: [f32; 3]
+    pub tone: [f32; 3]
+}
+
+@deterministic
+priv fn FitSample.from_rgb(light: [f32; 3]) -> FitSample {
+    let all_lum = rgb_lum(light)
+    let color = if all_lum > 0.0f32 {
+        [
+            std.f32.sqrt(pe_math.f32_max(light[0u64] / all_lum, 0.0f32)),
+            std.f32.sqrt(pe_math.f32_max(light[1u64] / all_lum, 0.0f32)),
+            std.f32.sqrt(pe_math.f32_max(light[2u64] / all_lum, 0.0f32)),
+        ]
+    } else {
+        [0.0f32; 3]
+    }
+    let t0 = film_tonemap(light[0u64])
+    let t1 = film_tonemap(light[1u64])
+    let t2 = film_tonemap(light[2u64])
+    let shows = [
+        (film_tonemap(light[0u64] * 1.1f32) - t0) / pe_math.f32_max(color[0u64], 1.0e-3f32),
+        (film_tonemap(light[1u64] * 1.1f32) - t1) / pe_math.f32_max(color[1u64], 1.0e-3f32),
+        (film_tonemap(light[2u64] * 1.1f32) - t2) / pe_math.f32_max(color[2u64], 1.0e-3f32),
+    ]
+    FitSample { lum: all_lum, color, shows, tone: [t0, t1, t2] }
+}
+
+@deterministic
+priv fn Hues.of_sample(hues: Hues, s: FitSample) -> (u8, u8) {
+    if hues.all.len() == 0u64 || s.lum <= 0.0f32 {
+        return (0u8, 0u8)
+    }
+    let best_idx: u64 = 0u64
+    let best_err: f32 = 1.0e30f32
+    let found = false
+    for i in 0u64..hues.all.len() {
+        let e = hues.all[i]
+        if e.lum < s.lum { break }
+        let d0 = (e.sqrt_norm[0u64] - s.color[0u64]) * s.shows[0u64]
+        let d1 = (e.sqrt_norm[1u64] - s.color[1u64]) * s.shows[1u64]
+        let d2 = (e.sqrt_norm[2u64] - s.color[2u64]) * s.shows[2u64]
+        let err = d0 * d0 + d1 * d1 + d2 * d2
+        if !found || err < best_err {
+            best_err = err
+            best_idx = i
+            found = true
+        }
+    }
+    let near = hues.all[best_idx]
+    (near.heat, film_bright_byte(s.lum / near.lum))
+}
+
+@deterministic
+priv fn fit_glow_green_band(g: u32, top: f32, some: [FitSample]) -> (f32, Fire) {
+    let rooms: [f32; 5] = [1.0f32, 1.3f32, 1.7f32, 2.3f32, 3.2f32]
+    let best_err: f32 = 1.0e30f32
+    let best_fire = Fire.none()
+    let b: u32 = 0u32
+    while b <= g {
+        let color = [255u8, g.to_u8(), b.to_u8()]
+        let one = Fire { strength: 1.0f32, color }
+        let one_lum = rgb_lum(one.glow(1.0f32))
+        for ri in 0u64..5u64 {
+            let fire = Fire { strength: rooms[ri] * top / one_lum, color }
+            let hues = Hues.new(fire, 8u32)
+            let err: f32 = 0.0f32
+            for si in 0u64..some.len() {
+                let s = some[si]
+                let (heat, br) = hues.of_sample(s)
+                let sh = fire.shown(heat, br)
+                let d0 = s.tone[0u64] - film_tonemap(sh[0u64])
+                let d1 = s.tone[1u64] - film_tonemap(sh[1u64])
+                let d2 = s.tone[2u64] - film_tonemap(sh[2u64])
+                err += d0 * d0 + d1 * d1 + d2 * d2
+            }
+            if err < best_err {
+                best_err = err
+                best_fire = fire
+            }
+        }
+        b += 10u32
+    }
+    (best_err, best_fire)
+}
+
 /// Fits the closest `(strength, color)` fire palette to a sequence of rendered planes.
 @deterministic
 pub fn Fire.fit(planes: [Plane]) -> Fire {
@@ -352,44 +441,38 @@ pub fn Fire.fit_glow(planes: [Plane], glow: f32) -> Fire {
 
     let stride = lights.len() / 1000u64
     let step = if stride < 1u64 { 1u64 } else { stride }
-    let some = Vec.new<[f32; 3]>()
+    let some = Vec.new<FitSample>()
     let idx: u64 = 0u64
     while idx < lights.len() {
-        some.push(lights[idx].rgb)
+        some.push(FitSample.from_rgb(lights[idx].rgb))
         idx += step
     }
 
-    let rooms: [f32; 5] = [1.0f32, 1.3f32, 1.7f32, 2.3f32, 3.2f32]
+    let some_v = some.view_of()
+    // g = 30, 38, ..., 230 -> 26 bands
+    let n_bands: u64 = 26u64
     let best_err: f32 = 1.0e30f32
     let best_fire = Fire.none()
-    let g: u32 = 30u32
-    while g <= 230u32 {
-        let b: u32 = 0u32
-        while b <= g {
-            let color = [255u8, g.to_u8(), b.to_u8()]
-            let one = Fire { strength: 1.0f32, color }
-            let one_lum = rgb_lum(one.glow(1.0f32))
-            for ri in 0u64..5u64 {
-                let fire = Fire { strength: rooms[ri] * top / one_lum, color }
-                let hues = Hues.new(fire, 8u32)
-                let err: f32 = 0.0f32
-                for si in 0u64..some.len() {
-                    let c = some[si]
-                    let (heat, br) = hues.of(c)
-                    let sh = fire.shown(heat, br)
-                    let d0 = film_tonemap(c[0u64]) - film_tonemap(sh[0u64])
-                    let d1 = film_tonemap(c[1u64]) - film_tonemap(sh[1u64])
-                    let d2 = film_tonemap(c[2u64]) - film_tonemap(sh[2u64])
-                    err += d0 * d0 + d1 * d1 + d2 * d2
-                }
-                if err < best_err {
-                    best_err = err
-                    best_fire = fire
-                }
+    if std.sync.SimPool.configured_threads() > 1u64 {
+        let results = Vec.filled<(f32, Fire)>(n_bands, (1.0e30f32, Fire.none()))
+        std.sync.SimPool.par_chunks_mut<(f32, Fire)>(mut results.slice_mut(0u64, n_bands), 1u64, |gi: u64, mut slot: [(f32, Fire)]| {
+            slot[0u64] = fit_glow_green_band(30u32 + gi.to_u32() * 8u32, top, some_v)
+        })
+        for gi in 0u64..n_bands {
+            let (err, fire) = results[gi]
+            if err < best_err {
+                best_err = err
+                best_fire = fire
             }
-            b += 10u32
         }
-        g += 8u32
+    } else {
+        for gi in 0u64..n_bands {
+            let (err, fire) = fit_glow_green_band(30u32 + gi.to_u32() * 8u32, top, some_v)
+            if err < best_err {
+                best_err = err
+                best_fire = fire
+            }
+        }
     }
     Fire { strength: std.f32.round(best_fire.strength * glow * 100.0f32) / 100.0f32, color: best_fire.color }
 }
@@ -480,26 +563,29 @@ pub fn Plane.reach(p: Plane, foot: f32) -> Option<[f32; 3]> {
     let r: [f32; 3] = [0.0f32; 3]
     let wf = p.width.to_f32()
     let hf = p.height.to_f32()
-    for i in 0u64..p.texels.len() {
-        let t = p.texels[i]
-        if t[2u64] < FILM_FAINT && rgb_lum([t[3u64], t[4u64], t[5u64]]) < FILM_FAINT {
-            continue
-        }
-        let iu = i.to_u32()
-        let x = iu % p.width
-        let y = iu / p.width
-        let s0 = std.f32.abs(x.to_f32() / wf - 0.5f32)
-        let s1 = std.f32.abs((x + 1u32).to_f32() / wf - 0.5f32)
-        let side = pe_math.f32_max(s0, s1)
+    let pw = p.width.to_u64()
+    for y in 0u32..p.height {
+        let row = y.to_u64() * pw
         let low = 1.0f32 - (y + 1u32).to_f32() / hf
         let high = 1.0f32 - y.to_f32() / hf
-        if !has {
-            r = [side, pe_math.f32_max(0.0f32, foot - low), pe_math.f32_max(0.0f32, high - foot)]
-            has = true
-        } else {
-            r[0u64] = pe_math.f32_max(r[0u64], side)
-            r[1u64] = pe_math.f32_max(r[1u64], foot - low)
-            r[2u64] = pe_math.f32_max(r[2u64], high - foot)
+        let down = foot - low
+        let up = high - foot
+        for x in 0u32..p.width {
+            let t = p.texels[row + x.to_u64()]
+            if t[2u64] < FILM_FAINT && rgb_lum([t[3u64], t[4u64], t[5u64]]) < FILM_FAINT {
+                continue
+            }
+            let s0 = std.f32.abs(x.to_f32() / wf - 0.5f32)
+            let s1 = std.f32.abs((x + 1u32).to_f32() / wf - 0.5f32)
+            let side = pe_math.f32_max(s0, s1)
+            if !has {
+                r = [side, pe_math.f32_max(0.0f32, down), pe_math.f32_max(0.0f32, up)]
+                has = true
+            } else {
+                r[0u64] = pe_math.f32_max(r[0u64], side)
+                r[1u64] = pe_math.f32_max(r[1u64], down)
+                r[2u64] = pe_math.f32_max(r[2u64], up)
+            }
         }
     }
     if has { .Some(r) } else { .None }
@@ -568,15 +654,20 @@ pub fn Plane.cut(p: Plane, rect: [f32; 4], out_w: u32, out_h: u32) -> Plane {
 pub fn Plane.fade(mut p: Plane, stands: bool) {
     let wf = p.width.to_f32()
     let hf = p.height.to_f32()
-    for i in 0u64..p.texels.len() {
-        let iu = i.to_u32()
-        let x = (iu % p.width).to_f32() + 0.5f32
-        let y = (iu / p.width).to_f32() + 0.5f32
-        let low = if stands { 1.0f32 } else { 1.0f32 - y / hf }
-        let edge_d = pe_math.f32_min(pe_math.f32_min(x / wf, 1.0f32 - x / wf), pe_math.f32_min(y / hf, low))
-        let part = film_step(0.0f32, FILM_FADE, edge_d)
-        let t = p.texels[i]
-        p.texels[i] = [t[0u64] * part, t[1u64] * part, t[2u64] * part, t[3u64] * part, t[4u64] * part, t[5u64] * part]
+    let pw = p.width.to_u64()
+    for y in 0u32..p.height {
+        let row = y.to_u64() * pw
+        let yf = y.to_f32() + 0.5f32
+        let low = if stands { 1.0f32 } else { 1.0f32 - yf / hf }
+        let edge_y = pe_math.f32_min(yf / hf, low)
+        for x in 0u32..p.width {
+            let xf = x.to_f32() + 0.5f32
+            let edge_d = pe_math.f32_min(pe_math.f32_min(xf / wf, 1.0f32 - xf / wf), edge_y)
+            let part = film_step(0.0f32, FILM_FADE, edge_d)
+            let i = row + x.to_u64()
+            let t = p.texels[i]
+            p.texels[i] = [t[0u64] * part, t[1u64] * part, t[2u64] * part, t[3u64] * part, t[4u64] * part, t[5u64] * part]
+        }
     }
 }
 
@@ -680,6 +771,24 @@ priv fn spread_heats(hot: [[u8; 2]], width: u64) -> Vec<u8> {
     out
 }
 
+@deterministic
+priv fn eval_plane_heats(hues: Hues, plane: Plane) -> (Vec<[u8; 2]>, Vec<u8>) {
+    let hot = Vec.with_capacity<[u8; 2]>(plane.texels.len())
+    for ti in 0u64..plane.texels.len() {
+        let t = plane.texels[ti]
+        let l = [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY]
+        let ml = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+        if film_tonemap(ml) > FILM_DARK {
+            let (h, b) = hues.of(l)
+            hot.push([h, b])
+        } else {
+            hot.push([0u8, 0u8])
+        }
+    }
+    let heats = spread_heats(hot.view_of(), plane.width.to_u64())
+    (move hot, move heats)
+}
+
 /// Packs rendered planes into a square `FilmSheet` atlas (`author/film.rs::Sheet::new`).
 @deterministic
 pub fn FilmSheet.new(planes: [Plane], columns: u32, fire: Fire) -> FilmSheet {
@@ -689,39 +798,51 @@ pub fn FilmSheet.new(planes: [Plane], columns: u32, fire: Fire) -> FilmSheet {
     let heat = Vec.filled<u8>(n, 0u8)
     let bright = Vec.filled<u8>(n, 0u8)
     let hues = Hues.new(fire, 1u32)
+    let np = planes.len()
 
-    for pi in 0u64..planes.len() {
+    let baked_planes = Vec.with_capacity<Option<(Vec<[u8; 2]>, Vec<u8>)>>(np)
+    for _ in 0u64..np { baked_planes.push(.None) }
+    if np >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<(Vec<[u8; 2]>, Vec<u8>)>>(
+            mut baked_planes.slice_mut(0u64, np),
+            1u64,
+            |pi: u64, mut slot: [Option<(Vec<[u8; 2]>, Vec<u8>)>]| {
+                slot[0u64] = .Some(eval_plane_heats(hues, planes[pi]))
+            },
+        )
+    } else {
+        for pi in 0u64..np {
+            baked_planes[pi] = .Some(eval_plane_heats(hues, planes[pi]))
+        }
+    }
+
+    let edge_u64 = edge.to_u64()
+    for pi in 0u64..np {
+        let .Some((hot, heats)) = baked_planes[pi] else { continue }
         let plane = planes[pi]
         let pu = pi.to_u32()
-        let x0 = (pu % columns) * plane.width
-        let y0 = (pu / columns) * plane.height
-        let hot = Vec.with_capacity<[u8; 2]>(plane.texels.len())
-        for ti in 0u64..plane.texels.len() {
-            let t = plane.texels[ti]
-            let l = [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY]
-            let ml = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
-            if film_tonemap(ml) > FILM_DARK {
-                let (h, b) = hues.of(l)
-                hot.push([h, b])
-            } else {
-                hot.push([0u8, 0u8])
+        let x0 = ((pu % columns) * plane.width).to_u64()
+        let y0 = ((pu / columns) * plane.height).to_u64()
+        let pw = plane.width.to_u64()
+        let ph = plane.height.to_u64()
+        for py in 0u64..ph {
+            let src_row = py * pw
+            let dst_row = (y0 + py) * edge_u64 + x0
+            for px in 0u64..pw {
+                let ti = src_row + px
+                let t = plane.texels[ti]
+                let at = dst_row + px
+                let cover = std.f32.round(pe_math.f32_clamp(t[2u64], 0.0f32, 1.0f32) * 255.0f32).to_u8()
+                let by = 1.0f32 / pe_math.f32_max(t[2u64], 1.0e-4f32)
+                let sun = film_curve(t[0u64] * by)
+                let sky = film_curve(t[1u64] * by)
+                rgba[4u64 * at] = sun
+                rgba[4u64 * at + 1u64] = ((sun.to_u16() + sky.to_u16()) / 2u16).to_u8()
+                rgba[4u64 * at + 2u64] = sky
+                rgba[4u64 * at + 3u64] = cover
+                heat[at] = heats[ti]
+                bright[at] = hot[ti][1u64]
             }
-        }
-        let heats = spread_heats(hot.view_of(), plane.width.to_u64())
-        for ti in 0u64..plane.texels.len() {
-            let t = plane.texels[ti]
-            let iu = ti.to_u32()
-            let at = ((y0 + iu / plane.width) * edge + x0 + iu % plane.width).to_u64()
-            let cover = std.f32.round(pe_math.f32_clamp(t[2u64], 0.0f32, 1.0f32) * 255.0f32).to_u8()
-            let by = 1.0f32 / pe_math.f32_max(t[2u64], 1.0e-4f32)
-            let sun = film_curve(t[0u64] * by)
-            let sky = film_curve(t[1u64] * by)
-            rgba[4u64 * at] = sun
-            rgba[4u64 * at + 1u64] = ((sun.to_u16() + sky.to_u16()) / 2u16).to_u8()
-            rgba[4u64 * at + 2u64] = sky
-            rgba[4u64 * at + 3u64] = cover
-            heat[at] = heats[ti]
-            bright[at] = hot[ti][1u64]
         }
     }
 
@@ -735,32 +856,35 @@ pub fn FilmSheet.new(planes: [Plane], columns: u32, fire: Fire) -> FilmSheet {
 fn FilmSheet.close_transparent_borders(mut s: FilmSheet) {
     let e = s.edge.to_u64()
     if e == 0u64 { return }
-    for at in 0u64..(e * e) {
-        if s.rgba[4u64 * at + 3u64] > 0u8 { continue }
-        let x = at % e
-        let y = at / e
+    for y in 0u64..e {
         let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
         let y1 = if y + 1u64 < e { y + 1u64 } else { e - 1u64 }
-        let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
-        let x1 = if x + 1u64 < e { x + 1u64 } else { e - 1u64 }
-        let best_b: u8 = 0u8
-        let best_n: u64 = 0u64
-        for j in y0..=y1 {
-            for i in x0..=x1 {
-                let n = j * e + i
-                // max_by_key keeps the final equally bright neighbour.
-                // The tie is visible on transparent edges after compression.
-                if s.bright[n] >= best_b {
-                    best_b = s.bright[n]
-                    best_n = n
+        let row = y * e
+        for x in 0u64..e {
+            let at = row + x
+            if s.rgba[4u64 * at + 3u64] > 0u8 { continue }
+            let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let x1 = if x + 1u64 < e { x + 1u64 } else { e - 1u64 }
+            let best_b: u8 = 0u8
+            let best_n: u64 = 0u64
+            for j in y0..=y1 {
+                let jrow = j * e
+                for i in x0..=x1 {
+                    let n = jrow + i
+                    // max_by_key keeps the final equally bright neighbour.
+                    // The tie is visible on transparent edges after compression.
+                    if s.bright[n] >= best_b {
+                        best_b = s.bright[n]
+                        best_n = n
+                    }
                 }
             }
-        }
-        if best_b > 0u8 {
-            s.rgba[4u64 * at] = s.rgba[4u64 * best_n]
-            s.rgba[4u64 * at + 1u64] = s.rgba[4u64 * best_n + 1u64]
-            s.rgba[4u64 * at + 2u64] = s.rgba[4u64 * best_n + 2u64]
-            s.rgba[4u64 * at + 3u64] = 1u8
+            if best_b > 0u8 {
+                s.rgba[4u64 * at] = s.rgba[4u64 * best_n]
+                s.rgba[4u64 * at + 1u64] = s.rgba[4u64 * best_n + 1u64]
+                s.rgba[4u64 * at + 2u64] = s.rgba[4u64 * best_n + 2u64]
+                s.rgba[4u64 * at + 3u64] = 1u8
+            }
         }
     }
 }

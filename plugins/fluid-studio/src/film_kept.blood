@@ -69,16 +69,32 @@ pub fn FilmDraw.finish(draw: FilmDraw, plan: Plan) -> Result<Vec<u8>, str> {
     let width = BAKE_EDGES[0] / film.columns
     let height = BAKE_EDGES[0] / film.rows
     let head = "[${std.json.encode(film)},${std.json.encode(draw.ground)}]\n"
-    let out = Vec.with_capacity<u8>(head.len() + count * width.to_u64() * height.to_u64() * 12u64)
-    for b in std.bytes.of_str(head) { out.push(b) }
-    for i in 0u64..count {
+    let head_bytes = std.bytes.of_str(head)
+    let stride = width.to_u64() * height.to_u64() * 12u64
+    let out = Vec.filled<u8>(head_bytes.len() + count * stride, 0u8)
+    for i in 0u64..head_bytes.len() { out[i] = head_bytes[i] }
+    let stands = film.lens.foot < 0.01f32
+    let wide_v = draw.wide.view_of()
+    let head_len = head_bytes.len()
+    let cut_frame = |i: u64, mut dst: [u8]| {
         let from = plan.lens.size(i, count)
         let to = film.lens.size(i, count)
         let half = to[0] / from[0] * 0.5f32
         let top = 1.0f32 - plan.lens.foot - (1.0f32 - film.lens.foot) * to[1] / from[1]
-        let plane = draw.wide[i].cut([0.5f32 - half, top, 0.5f32 + half, top + to[1] / from[1]], width, height)
-        plane.fade(film.lens.foot < 0.01f32)
-        for b in plane.to_bytes() { out.push(b) }
+        let plane = wide_v[i].cut([0.5f32 - half, top, 0.5f32 + half, top + to[1] / from[1]], width, height)
+        plane.fade(stands)
+        let enc = plane.to_bytes()
+        for k in 0u64..enc.len() { dst[k] = enc[k] }
+    }
+    if count >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<u8>(mut out.slice_mut(head_len, head_len + count * stride), stride, |i: u64, mut dst: [u8]| {
+            cut_frame(i, mut dst)
+        })
+    } else {
+        for i in 0u64..count {
+            let base = head_len + i * stride
+            cut_frame(i, mut out.slice_mut(base, base + stride))
+        }
     }
     .Ok(move out)
 }
@@ -102,13 +118,27 @@ pub fn KeptFilm.read(bytes: [u8]) -> Result<KeptFilm, str> {
     let height = BAKE_EDGES[0] / film.rows
     let stride = width.to_u64() * height.to_u64() * 12u64
     if bytes.len() != head + 1u64 + stride * n { return .Err(bad) }
-    let planes = Vec.with_capacity<Plane>(n)
     for i in 0u64..n {
         if ground.moments[i].len() != 0u64 && ground.moments[i].len() != 5u64 { return .Err(bad) }
-        let base = head + 1u64 + stride * i
-        let plane = Plane.from_bytes(width, height, bytes[base..base + stride])
-        if !plane.sound() { return .Err(bad) }
-        planes.push(move plane)
+    }
+    let planes = Vec.with_capacity<Plane>(n)
+    if n >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        for _ in 0u64..n { planes.push(Plane { width: 0u32, height: 0u32, texels: Vec.new<[f32; 6]>() }) }
+        let start = head + 1u64
+        std.sync.SimPool.par_chunks_mut<Plane>(mut planes.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [Plane]| {
+            let base = start + stride * i
+            slot[0u64] = Plane.from_bytes(width, height, bytes[base..base + stride])
+        })
+        for i in 0u64..n {
+            if !planes[i].sound() { return .Err(bad) }
+        }
+    } else {
+        for i in 0u64..n {
+            let base = head + 1u64 + stride * i
+            let plane = Plane.from_bytes(width, height, bytes[base..base + stride])
+            if !plane.sound() { return .Err(bad) }
+            planes.push(move plane)
+        }
     }
     .Ok(KeptFilm { film: move film, ground: move ground, planes: move planes })
 }
