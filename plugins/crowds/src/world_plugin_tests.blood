@@ -275,14 +275,14 @@ test "unified_3_plugin_coexecution_navigation_npc_crowds_with_snapshot_seek_and_
     assert run.state.play.wish_plugin("world", "cmd_move", "crowds", "move", "{\"group\":1,\"destination\":[0,0.9,3.0]}") is .Ok(_)
     assert run.state.play.wish_plugin("world", "cmd_surf", "crowds", "surface", "{\"index\":0,\"baked\":true}") is .Ok(_)
 
-    // Step 20 ticks
-    assert run.step_n(20u32) is .Ok(_)
-    let snap20 = run.save_snapshot()
+    // Step 40 ticks so walkers clear their tick-0 nav overlay footprints (1:1 Rust WalkabilityGrid::from_mesh)
+    assert run.step_n(40u32) is .Ok(_)
+    let snap40 = run.save_snapshot()
 
     // Verify all 3 plugins ran real physics/nav/AI/crowd logic!
     let .Some(npc_st) = run.plugins.npc else { assert false; return }
     assert npc_st.npc.nav_available
-    assert npc_st.npc.ticks_processed == 20u64
+    assert npc_st.npc.ticks_processed == 40u64
     assert npc_st.npc.hint("walker1") is .Some(wh) && wh.walkable
     assert npc_st.npc.hint("blocked_npc") is .Some(bh) && !bh.walkable
 
@@ -308,13 +308,13 @@ test "unified_3_plugin_coexecution_navigation_npc_crowds_with_snapshot_seek_and_
     assert inst.passes_encoded == 4u64 // tiers + district + shadows + figures!
 
     // Step across SNAP_INTERVAL (120) so seek & fork exercise cached keyframes with live commands,
-    // AND verify restore_snapshot(snap20) bit-exact replay!
-    assert run.step_n(105u32) is .Ok(_)
+    // AND verify restore_snapshot(snap40) bit-exact replay!
+    assert run.step_n(85u32) is .Ok(_)
     let d125 = run.digest()
     assert run.step_n(15u32) is .Ok(_)
     let d140 = run.digest()
-    assert run.restore_snapshot(snap20) is .Ok(_)
-    assert run.step_n(105u32) is .Ok(_)
+    assert run.restore_snapshot(snap40) is .Ok(_)
+    assert run.step_n(85u32) is .Ok(_)
     assert run.digest() == d125
     assert run.step_n(15u32) is .Ok(_)
     assert run.digest() == d140
@@ -429,4 +429,108 @@ test "crowds_author_ctx_real_project_storage_configure_inspect_clear" {
     let .Ok(clr_out) = run_crowds_auth_files(ap, mut ctx3, files, "crowds.clear", "{}") else { assert false; return }
     assert clr_out.contains("\"cleared\":true")
     assert ctx3.changed.len() == 1u64 && ctx3.changed[0u64].path == "game.json"
+}
+
+// ============================================================================
+// 4. W7-F3 Regression Tests: O(1) `without_tables`, `floor==None` safety, live query
+// ============================================================================
+
+priv fn build_crowds_scaling_state(n_agents: u64) -> Option<(SimState, world.Physics, world.Poses, world.Terrain)> {
+    let crowds_cfg = "{\"active\":true,\"groups\":[{\"group\":1,\"style\":1,\"limits\":[3.0,10.0,8.0,0.1]}],\"streams\":[{\"stream\":1,\"count\":40,\"columns\":4,\"origin\":[-6,0,-4],\"direction\":[1,0,0],\"distance\":16}],\"audience\":{\"count\":32,\"columns\":8,\"origin\":[-6,0,6],\"step\":[1.0,0,1.0]}}"
+    let buf = std.bytes.Bytes.with_capacity(n_agents * 180u64 + 256u64)
+    buf.push_str(",{\"id\":\"obs0\",\"name\":\"obs0\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.5,1.0,0.5]}},\"PluginData\":{\"crowds.Obstacle\":{\"margin\":0.3,\"weight\":1.0}}}}")
+    for i in 0u64..n_agents {
+        let id = i + 1u64
+        let col = (i % 10u64).to_f32() * 1.1f32 - 5.0f32
+        let row = (i / 10u64).to_f32() * 1.1f32 - 5.0f32
+        buf.push_str(",{\"id\":\"a_${id}\",\"name\":\"a_${id}\",\"components\":{\"Transform\":{\"translation\":[${col},0.5,${row}]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.35},\"mass\":1.0},\"PluginData\":{\"crowds.Member\":{\"id\":${id},\"group\":1,\"slot\":${id}}}}}")
+    }
+    let ents = buf.into_str_lossy()
+    let p = build_trio_project("{\"crowds\":${crowds_cfg}}", "", "{\"form\":\"flat\"}", ents)
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 13u32) else { return .None }
+    if !(run.step_n(2u32) is .Ok(_)) { return .None }
+    let .Some(st) = run.plugins.crowds.take() else { return .None }
+    .Some((move st, run.state.play.physics.clone_physics(), run.state.play.poses.clone_poses(), run.state.play.terrain.clone_terrain()))
+}
+
+test "crowds_without_tables_o1_scaling_zero_pecr_and_rollback_fork_parity" {
+    let fwd_allocs = Vec.new<u64>()
+    let rb_allocs = Vec.new<u64>()
+    for n in [8u64, 120u64] {
+        let .Some((st, _phys, _poses, _terr)) = build_crowds_scaling_state(n) else { assert false; return }
+        assert st.crowds.members.len() > n
+        assert !st.crowds.grid.agents.is_empty()
+        let b0 = std.perf.heap_allocs()
+        let .Some(step) = world.PluginServices.without_tables(st) else { assert false; return }
+        world.PluginServices.take_tables(mut step, mut st)
+        fwd_allocs.push(std.perf.heap_allocs() - b0)
+        assert !step.crowds.grid_omitted
+        assert step.crowds.grid.agents.len() == step.crowds.members.len()
+
+        let b1 = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut st, mut step)
+        rb_allocs.push(std.perf.heap_allocs() - b1)
+        assert !st.crowds.grid_omitted
+        assert st.crowds.grid.agents.len() == st.crowds.members.len()
+    }
+    // Exact O(1) allocation scaling invariant: zero PECR serialize/JSON/restore, zero grid/GPU clones!
+    std.test.assert_eq("crowds forward without_tables+take_tables O(1) allocs", fwd_allocs[0u64], fwd_allocs[1u64])
+    std.test.assert_eq("crowds rollback take_tables O(1) allocs", rb_allocs[0u64], rb_allocs[1u64])
+
+    // Verify rollback after stepping restores exact PECR snapshot bytes!
+    let .Some((st, phys, poses, terr)) = build_crowds_scaling_state(24u64) else { assert false; return }
+    let snap_before = pe_plugin.PluginState.snapshot(st)
+    let .Some(staged) = world.PluginServices.without_tables(st) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut st)
+    let plugin: Sim<TrioOthers> = Sim {}
+    let at3 = world.PluginTick.at(3u32, 13u32, -10.0f32)
+    assert (try world.WorldPlugin.pre_physics(plugin, mut staged, at3, terr, TrioOthers { nav: .None }, mut phys, mut poses)).is_ok()
+    assert (try world.WorldPlugin.post_physics(plugin, mut staged, at3, terr, TrioOthers { nav: .None }, mut phys, mut poses)).is_ok()
+    assert pe_plugin.PluginState.snapshot(staged) != snap_before
+    // Roll back aborted step into `st`
+    world.PluginServices.take_tables(mut st, mut staged)
+    assert pe_plugin.PluginState.snapshot(st) == snap_before
+}
+
+priv struct NavFloorNoneServices {}
+
+impl world.PluginServices for NavFloorNoneServices {
+    fn walkable(_s: NavFloorNoneServices, _point: pe_math.Vec3) -> Option<bool> { .Some(true) }
+    fn floor(_s: NavFloorNoneServices, _from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> { .None }
+}
+
+test "crowds_world_probe_is_safe_returns_false_on_none_floor_and_live_query_parity" {
+    // 1. world_probe_is_safe MUST return false immediately when floor() returns .None (1:1 Rust steer.rs:448-451)
+    let flat_t = world.Terrain.flat(0.0f32)
+    let safe = world_probe_is_safe(
+        [0.0f32, 0.9f32, 0.0f32], 0.0f32, [0.0f32, 0.0f32, 1.0f32], 1.0f32,
+        false, true, false, true, false, NavFloorNoneServices {}, flat_t, 0.0f32, 0.3f32,
+    )
+    assert !safe
+
+    // 2. Live `__live_query` returns active, tick, members, logical, ambient, group, population, crossing, surface
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let crowds_cfg = "{\"active\":true,\"groups\":[{\"group\":1,\"style\":1,\"limits\":[2.5,8.0,6.0,0.1]}],\"streams\":[{\"stream\":1,\"count\":12,\"columns\":2,\"origin\":[-5,0,-3],\"direction\":[1,0,0],\"distance\":10}],\"audience\":{\"count\":8,\"columns\":4,\"origin\":[-4,0,5],\"step\":[1.0,0,1.0]}}"
+    let e_m1 = ",{\"id\":\"m1\",\"name\":\"m1\",\"components\":{\"Transform\":{\"translation\":[-1,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":1}}}}"
+    let p = build_trio_project("{\"navigation\":true,\"crowds\":${crowds_cfg}}", nav_cfg, "{\"form\":\"flat\"}", e_m1)
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 5u32) else {
+        assert false; return
+    }
+    assert run.state.play.wish_plugin("world", "surf", "crowds", "surface", "{\"index\":0,\"baked\":true}") is .Ok(_)
+    assert run.step_n(4u32) is .Ok(_)
+    let at4 = world.PluginTick.at(4u32, 5u32, -10.0f32)
+    let .Ok(live_q) = world.PluginSet.query(
+        run.plugins, "crowds", "__live_query",
+        "{\"group\":1,\"stream\":1,\"surface\":0,\"sample\":[0,0,0]}",
+        at4, flat_t, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert live_q.contains("\"active\":true")
+    assert live_q.contains("\"tick\":4")
+    assert live_q.contains("\"members\":1")
+    assert live_q.contains("\"logical\":12")
+    assert live_q.contains("\"ambient\":8")
+    assert live_q.contains("\"group\":{")
+    assert live_q.contains("\"population\":{")
+    assert live_q.contains("\"crossing\":{")
+    assert live_q.contains("\"surface\":{")
 }

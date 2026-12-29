@@ -192,3 +192,95 @@ test "DynamicMenuHost dispatches view and handle in pure Venom while enforcing e
     let mixed = UiScriptRuntime.from_package_with_menu(pkg, .Some("venom:demo-menu"))
     assert !mixed.active && mixed.error.contains("cannot also contain")
 }
+
+test "c_style_for_while_break_continue_and_jsx_list_building" {
+    let pkg = interface.Package.empty()
+    let code = interface.jsx_transform(r###"
+function view(u) {
+    const rows = []
+    for (let i = 0; i < 6; i++) {
+        if (i === 2) continue
+        if (i === 5) break
+        rows.push(<button id={"row-" + i}>Item {i}</button>)
+    }
+    let acc = 0
+    let n = 4
+    while (n > 0) {
+        acc += n
+        n--
+    }
+    return <screen id="root">{rows}<text id="sum">sum={acc}</text></screen>
+}
+"###) catch { _ => { assert false; return } }
+    pkg.code = std.bytes.of_str(code)
+    let rt = UiScriptRuntime.from_package(pkg)
+    assert rt.active && rt.error.is_empty()
+    let (roots, cmds) = rt.eval_view(interface.j_empty_obj())
+    assert rt.error.is_empty() && cmds.is_empty() && roots.len() == 1u64
+    // Expect 4 buttons (0, 1, 3, 4 — skipping 2 via continue and stopping at 5 via break) + 1 text node!
+    let kids = roots[0u64].children
+    std.test.assert_eq("for-loop child count", kids.len(), 5u64)
+    assert interface.j_get_str(kids[0u64].props, "id") == .Some("row-0") && kids[0u64].text == "Item 0"
+    assert interface.j_get_str(kids[1u64].props, "id") == .Some("row-1") && kids[1u64].text == "Item 1"
+    assert interface.j_get_str(kids[2u64].props, "id") == .Some("row-3") && kids[2u64].text == "Item 3"
+    assert interface.j_get_str(kids[3u64].props, "id") == .Some("row-4") && kids[3u64].text == "Item 4"
+    assert interface.j_get_str(kids[4u64].props, "id") == .Some("sum") && kids[4u64].text == "sum=10"
+}
+
+test "dense_reactive_map_and_global_index_parity" {
+    let pkg = interface.Package.empty()
+    pkg.config.initial = std.json.Value.parse(r#"{"tab":"gear","step":0,"offset":0,"selected":0}"#) catch { _ => interface.j_empty_obj() }
+    let code = interface.jsx_transform(r###"
+const ITEMS = ["Blade","Shield","Lantern","Compass","Rations","Rope"]
+function view(u) {
+    const s = u.state
+    const tab = s.tab
+    const cards = ITEMS.map((_, i) => {
+        const idx = (i + s.offset) % 6
+        const qty = idx * 3 + s.step + (tab === "craft" ? 5 : 1)
+        const cls = (i === s.selected) ? "card sel" : "card"
+        return (
+            <button id={"item-" + i} class={cls} onPress={"pick:" + i}>
+                <text>{ITEMS[idx]} #{qty}</text>
+                <box class="fill" style={{width: (qty * 5) + "%"}} />
+            </button>
+        )
+    })
+    return <screen id="hud"><box class="grid">{cards}</box></screen>
+}
+function handle(e, s, u) {
+    if (!e.action) return
+    s.step++
+    if (e.action === "shift") { s.offset = (s.offset + 1) % 6; s.tab = "craft" }
+    else if (e.action.startsWith("pick:")) {
+        s.selected = Number(e.action.slice(5))
+        command("select", {index: s.selected, step: s.step})
+    }
+}
+"###) catch { _ => { assert false; return } }
+    pkg.code = std.bytes.of_str(code)
+    let rt = UiScriptRuntime.from_package(pkg)
+    assert rt.active && rt.error.is_empty()
+
+    let (r0, _) = rt.eval_view(interface.j_empty_obj())
+    assert rt.error.is_empty() && r0.len() == 1u64
+    let g0 = r0[0u64].children[0u64].children
+    std.test.assert_eq("card count", g0.len(), 6u64)
+    assert interface.j_get_str(g0[0u64].props, "class") == .Some("card sel")
+    assert g0[0u64].children[0u64].text == "Blade #1"
+    assert interface.j_get_str(interface.j_get(g0[0u64].children[1u64].props, "style"), "width") == .Some("5%")
+
+    let ev_shift = std.json.Value.parse(r#"{"action":"shift"}"#) catch { _ => interface.j_empty_obj() }
+    let _ = rt.eval_handle(ev_shift, interface.j_empty_obj())
+    let ev_pick = std.json.Value.parse(r#"{"action":"pick:2"}"#) catch { _ => interface.j_empty_obj() }
+    let cmds = rt.eval_handle(ev_pick, interface.j_empty_obj())
+    assert rt.error.is_empty() && cmds.len() == 1u64
+    assert interface.j_get_u64(interface.j_get(cmds[0u64], "data"), "index") == .Some(2u64)
+
+    let (r1, _) = rt.eval_view(interface.j_empty_obj())
+    assert rt.error.is_empty() && r1.len() == 1u64
+    let g1 = r1[0u64].children[0u64].children
+    assert interface.j_get_str(g1[0u64].props, "class") == .Some("card")
+    assert interface.j_get_str(g1[2u64].props, "class") == .Some("card sel")
+    assert g1[0u64].children[0u64].text == "Shield #10"
+}

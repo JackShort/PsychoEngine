@@ -712,50 +712,56 @@ pub fn push_json_trace(mut out: std.bytes.Bytes, t: Trace) {
 
 @deterministic
 pub fn NpcStorage.prune(mut st: NpcStorage, s: Scope, tick: u32) {
-    let keys = st.agents.keys_cloned()
-    for i in 0u64..keys.len() {
-        let id = keys[i]
-        let .Some(agent) = st.agents.remove(id) else { continue }
-        let kept_facts = pe_codec.SortedMap.new<Fact>()
-        let fkeys = agent.view.facts.keys_cloned()
-        for fi in 0u64..fkeys.len() {
-            let fk = fkeys[fi]
-            let .Some(f) = agent.view.facts.remove(fk) else { continue }
-            let is_expired = match f.expires { .Some(t) => t <= tick, .None => false }
-            if is_expired {
-                st.stats.expired += 1u64
-                continue
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    for i in 0u64..avals.len() {
+        if !avals[i].view.facts.is_empty() {
+            let (fkeys, fvals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut avals[i].view.facts, pe_codec.SortedMap.new<Fact>()))
+            let kf_keys = Vec.with_capacity<str>(fkeys.len())
+            let kf_vals = Vec.with_capacity<Fact>(fvals.len())
+            let fi: u64 = 0u64
+            for f in move fvals {
+                let fk = fkeys[fi]
+                fi += 1u64
+                let is_expired = match f.expires { .Some(t) => t <= tick, .None => false }
+                if is_expired {
+                    st.stats.expired += 1u64
+                    continue
+                }
+                let bad_ref = match f.reference { .Some(h) => !s.live(h), .None => false }
+                let bad_sub = match f.subject { .Some(h) => !s.live(h), .None => false }
+                if bad_ref || bad_sub {
+                    st.stats.invalidated += 1u64
+                    continue
+                }
+                kf_keys.push(fk.clone())
+                kf_vals.push(move f)
             }
-            let bad_ref = match f.reference { .Some(h) => !s.live(h), .None => false }
-            let bad_sub = match f.subject { .Some(h) => !s.live(h), .None => false }
-            if bad_ref || bad_sub {
-                st.stats.invalidated += 1u64
-                continue
-            }
-            let _ = kept_facts.insert(fk.clone(), move f)
+            avals[i].view.facts = pe_codec.SortedMap.from_sorted<Fact>(move kf_keys, move kf_vals)
         }
-        agent.view.facts = move kept_facts
 
-        let kept_vis = Vec.new<Visible>()
-        for vi in 0u64..agent.view.visible.len() {
-            let v = agent.view.visible[vi]
-            if s.generation(v.id) == .Some(v.generation) {
-                kept_vis.push(v.clone_visible())
+        if !avals[i].view.visible.is_empty() {
+            let old_vis = std.mem.replace(mut avals[i].view.visible, Vec.new<Visible>())
+            let kept_vis = Vec.with_capacity<Visible>(old_vis.len())
+            for v in move old_vis {
+                if s.generation(v.id) == .Some(v.generation) {
+                    kept_vis.push(move v)
+                }
             }
+            avals[i].view.visible = move kept_vis
         }
-        agent.view.visible = move kept_vis
 
-        let kept_prox = Vec.new<Near>()
-        for pi in 0u64..agent.view.proximity.len() {
-            let n = agent.view.proximity[pi]
-            if s.generation(n.id) == .Some(n.generation) {
-                kept_prox.push(n.clone_near())
+        if !avals[i].view.proximity.is_empty() {
+            let old_prox = std.mem.replace(mut avals[i].view.proximity, Vec.new<Near>())
+            let kept_prox = Vec.with_capacity<Near>(old_prox.len())
+            for n in move old_prox {
+                if s.generation(n.id) == .Some(n.generation) {
+                    kept_prox.push(move n)
+                }
             }
+            avals[i].view.proximity = move kept_prox
         }
-        agent.view.proximity = move kept_prox
-
-        let _ = st.agents.insert(id.clone(), move agent)
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
 }
 
 priv fn slot_key(agent: str, key: str) -> str {
@@ -930,19 +936,16 @@ pub fn NpcStorage.record(mut st: NpcStorage, plan: NpcPlan, decisions: [Decision
         push_agent_trace(mut state, tick, depth, move d.clone_decision())
         let _ = st.agents.insert(d.agent.clone(), move state)
     }
-    // Automatically emit trace evidence for declarative policies unless explicit decision supplied
-    let akeys = st.agents.keys_cloned()
-    for i in 0u64..akeys.len() {
-        let id = akeys[i]
-        let .Some(state) = st.agents.remove(id) else { continue }
-        let auto_opt = state.pending_decision
-        state.pending_decision = .None
+    // Automatically emit trace evidence for declarative policies unless explicit decision supplied (in-place O(N)!)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    for i in 0u64..avals.len() {
+        let auto_opt = std.mem.take(mut avals[i].pending_decision)
         if auto_opt is .Some(auto_dec) {
-            if !seen.contains(id) {
+            if !seen.contains(akeys[i]) {
                 st.stats.decisions += 1u64
-                push_agent_trace(mut state, tick, depth, move auto_dec)
+                push_agent_trace(mut avals[i], tick, depth, move auto_dec)
             }
         }
-        let _ = st.agents.insert(id.clone(), move state)
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
 }

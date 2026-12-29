@@ -109,6 +109,22 @@ pub fn FlowField.new(node_count: u64) -> FlowField {
 
 pub fn FlowField.empty() -> FlowField { FlowField.new(0u64) }
 
+pub fn FlowField.clone_field(f: FlowField) -> FlowField {
+    let dist = Vec.with_capacity<f32>(f.dist.len()); dist.append_copy(f.dist)
+    let link = Vec.with_capacity<u32>(f.link.len()); link.append_copy(f.link)
+    let done = Vec.with_capacity<u8>(f.done.len()); done.append_copy(f.done)
+    let density = Vec.with_capacity<f32>(f.density.len()); density.append_copy(f.density)
+    let prior = Vec.with_capacity<u32>(f.prior.len()); prior.append_copy(f.prior)
+    FlowField {
+        goal: f.goal, profile: f.profile, region_id: f.region_id, policy: f.policy, allow: f.allow
+        radius: f.radius, budget: f.budget, interval: f.interval, smoothing: f.smoothing
+        penalty: f.penalty, threshold: f.threshold, start: f.start, status: f.status
+        revision: f.revision, hits: f.hits, invalidations: f.invalidations, expansions: f.expansions
+        work: f.work, visits: f.visits
+        dist: move dist, link: move link, done: move done, density: move density, prior: move prior
+    }
+}
+
 pub fn FlowField.ensure_nodes(mut f: FlowField, node_count: u64) {
     let len = node_count + 1u64
     while f.dist.len() < len {
@@ -230,6 +246,21 @@ pub fn Planner.with_capacities(
 
 pub fn Planner.default() -> Planner {
     Planner.with_capacities(DEFAULT_MAX_NODES, DEFAULT_MAX_EDGES, DEFAULT_MAX_FIELDS, 24u32)
+}
+
+pub fn Planner.clone_planner(pl: Planner) -> Planner {
+    let nodes = Vec.with_capacity<NavNode>(pl.nodes.len()); nodes.append_copy(pl.nodes)
+    let edges = Vec.with_capacity<NavEdge>(pl.edges.len()); edges.append_copy(pl.edges)
+    let alias = Vec.with_capacity<u32>(pl.alias.len()); alias.append_copy(pl.alias)
+    let fields = Vec.with_capacity<FlowField>(pl.fields.len())
+    for i in 0u64..pl.fields.len() { fields.push(pl.fields[i].clone_field()) }
+    Planner {
+        max_nodes: pl.max_nodes, max_edges: pl.max_edges, max_fields: pl.max_fields
+        expansions_per_tick: pl.expansions_per_tick
+        n: pl.n, e: pl.e, revision: pl.revision, cursor: pl.cursor
+        nav: pl.nav, available: pl.available, blocked: pl.blocked, accepted: pl.accepted
+        nodes: move nodes, edges: move edges, fields: move fields, alias: move alias
+    }
 }
 
 @deterministic
@@ -722,6 +753,72 @@ pub fn Planner.advance(mut pl: Planner, tick: u32, members: [Member], ids: [u32]
             pending -= 1u64
         }
     }
+}
+
+@deterministic
+pub fn Planner.route_at(pl: Planner, mut members: [Member], id: u64, g: Group, dest: [f32; 3]) -> ([f32; 3], u32) {
+    let field_slot = if g.field.to_u64() < pl.alias.len() { pl.alias[g.field.to_u64()].to_u64() } else { 0u64 }
+    members[id].field = g.field
+    if field_slot == 0u64 || field_slot >= pl.fields.len() {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    let p = pl.fields[field_slot]
+    if p.status == STATUS_INVALIDATED || p.goal == 0u32 {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    if p.radius < members[id].radius - 0.0001f32 || p.profile != g.profile {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_OVERSIZE)
+    }
+    if p.goal.to_u64() >= pl.nodes.len()
+        || pl.nodes[p.goal.to_u64()].valid == 0u32
+        || (members[id].cell != 0u32 && (members[id].cell.to_u64() >= pl.nodes.len() || pl.nodes[members[id].cell.to_u64()].valid == 0u32))
+    {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_UNREACHABLE)
+    }
+    if members[id].cell == 0u32 {
+        let best: f32 = INF
+        let mpos = members[id].pos
+        for j in 1u64..(pl.n.to_u64() + 1u64) {
+            if pl.nodes[j].valid == 0u32 { continue }
+            let d = v_sub(pl.nodes[j].pos, mpos)
+            let score = v_dot(d, d)
+            if score < best {
+                members[id].cell = j.to_u32()
+                best = score
+            }
+        }
+    }
+    if members[id].next != 0u32 {
+        let d = v_sub(pl.nodes[members[id].next.to_u64()].pos, members[id].pos)
+        let tol = pe_math.f32_max(g.limits[3u64], 0.12f32)
+        if v_length(if g.volume != 0u32 { d } else { flat(d) }) <= tol {
+            members[id].cell = members[id].next
+            members[id].next = 0u32
+        }
+    }
+    let j = members[id].cell.to_u64()
+    if j == 0u64 || j >= p.done.len() || p.done[j] == 0u8 {
+        members[id].next = 0u32
+        return (members[id].pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    if members[id].cell == p.goal {
+        members[id].next = 0u32
+        return (dest, STATUS_MOVING)
+    }
+    let edge = pl.edges[p.link[j].to_u64()]
+    if edge.open == 0u32 || edge.from != members[id].cell {
+        members[id].next = 0u32
+        return (members[id].pos, STATUS_INVALIDATED)
+    }
+    members[id].next = edge.to
+    let pos = pl.nodes[edge.to.to_u64()].pos
+    let delta = v_sub(pos, members[id].pos)
+    members[id].remaining = v_length(if g.volume != 0u32 { delta } else { flat(delta) }) + p.dist[edge.to.to_u64()]
+    (pos, STATUS_MOVING)
 }
 
 @deterministic

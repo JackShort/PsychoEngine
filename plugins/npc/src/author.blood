@@ -477,31 +477,33 @@ priv fn resolve_scene_name_from_game(game_val: std.json.Value, level_opt: Option
     }
 }
 
-/// Builds a real `world.Physics` + `world.Terrain` from parsed authored JSON to bake `NpcWalkMesh`.
-priv fn bake_authored_walk_mesh(
+/// Builds real `world.Terrain`, `world.Physics`, and optional `pe_walk.MeshKeeper` from authored JSON
+/// so offline `npc.spots` runs through `score_world_spots` / `pe_walk.NavProbe` with 1:1 parity with Rust & live!
+priv fn build_authored_world_for_spots(
     game_val: std.json.Value,
     entities: [NpcEntity],
+    world_terrain: world.Terrain,
     npc_terrain: NpcTerrain,
-) -> Option<NpcWalkMesh> {
-    let nav_val_opt: Option<std.json.Value> = match json_get_field(game_val, "play") {
-        .Some(pv) => match json_get_field(pv, "navigation") {
-            .Some(nv) if !(nv is .Null) => .Some(nv)
-            _ => .None
+) -> Option<(world.Physics, Option<pe_walk.MeshKeeper>)> {
+    let pcfg = world.PhysicsConfig.default()
+    if json_get_field(game_val, "play") is .Some(pv) {
+        if json_get_field(pv, "physics") is .Some(phv) {
+            if json_get_field(phv, "plane") is .Some(.Str { value: pl }) {
+                if pl == "xy" { pcfg.plane = .Some(.Xy) }
+                else if pl == "xz" { pcfg.plane = .Some(.Xz) }
+            }
+            if json_get_field(phv, "terrainLayer") is .Some(tl) {
+                pcfg.terrain_layer = json_as_u32(tl, "terrainLayer") catch { _ => 1u32 }
+            }
         }
-        .None => .None
     }
-    let .Some(nav_val) = nav_val_opt else { return .None }
-    let wcfg = pe_walk.WalkConfig.from_json_value(nav_val) catch { _ => return .None }
-    let terrain = world.Terrain.flat(0.0f32)
-    if npc_terrain.form is .Void { terrain.form = .Void } else { terrain.elevation = npc_terrain.elevation }
-    let water_y = match json_get_field(game_val, "environment") {
-        .Some(ev) => match json_get_field(ev, "waterY") {
-            .Some(wv) => (json_as_f32(wv, "waterY") catch { _ => -10.0f32 })
-            _ => -10.0f32
+    let phys = match world.Physics.new(pcfg) {
+        .Ok(p) => move p
+        .Err(_) => match world.Physics.new(world.PhysicsConfig.default()) {
+            .Ok(p) => move p
+            .Err(_) => return .None
         }
-        _ => -10.0f32
     }
-    let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { return .None }
     for i in 0u64..entities.len() {
         let e = entities[i]
         let .Some(nb) = e.body else { continue }
@@ -518,8 +520,33 @@ priv fn bake_authored_walk_mesh(
         wb.mask = nb.mask
         let _ = phys.insert(e.id, wb, wp.translation, wp.rotation)
     }
-    let mesh = pe_walk.NavMesh.bake(wcfg, terrain, water_y, phys) catch { _ => return .None }
-    walk_mesh_from_pe_walk(mesh)
+    let nav_val_opt: Option<std.json.Value> = match json_get_field(game_val, "play") {
+        .Some(pv) => match json_get_field(pv, "navigation") {
+            .Some(nv) if !(nv is .Null) => .Some(nv)
+            _ => .None
+        }
+        .None => .None
+    }
+    let keeper_opt: Option<pe_walk.MeshKeeper> = match nav_val_opt {
+        .Some(nav_val) => {
+            let water_y = match json_get_field(game_val, "environment") {
+                .Some(ev) => match json_get_field(ev, "waterY") {
+                    .Some(wv) => (json_as_f32(wv, "waterY") catch { _ => -10.0f32 })
+                    _ => -10.0f32
+                }
+                _ => -10.0f32
+            }
+            match try pe_walk.WalkConfig.from_json_value(nav_val) {
+                .Ok(wcfg) => match try pe_walk.NavMesh.bake(wcfg, world_terrain, water_y, phys) {
+                    .Ok(mesh) => .Some(pe_walk.MeshKeeper.new(move mesh))
+                    .Err(_) => .None
+                }
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+    .Some((move phys, move keeper_opt))
 }
 
 /// Serializes an `NpcConfig`'s stored policies back into `ctx.plugin_configs["npc.policies"]` JSON.
@@ -729,17 +756,31 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
             let scene = NpcScene.new("author")
             let plan_opt: Option<NpcPlan> = .None
             let resolved_scene = "main"
+            let world_terrain = world.Terrain.flat(0.0f32)
+            let world_phys_opt: Option<world.Physics> = .None
+            let world_keeper_opt: Option<pe_walk.MeshKeeper> = .None
             if game_text_opt is .Some(game_text) {
                 let game_val = parse_json_str(game_text) catch {
                     NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
                 }
                 let world_id = match json_get_field(game_val, "id") { .Some(.Str { value }) => value, _ => "author" }
                 scene.world_id = world_id.clone()
-                if json_get_field(game_val, "terrain") is .Some(tv) {
-                    if json_get_field(tv, "form") is .Some(.Str { value: "void" }) {
-                        scene.terrain = NpcTerrain.void()
-                    } else if json_get_field(tv, "elevation") is .Some(ev) {
-                        scene.terrain.elevation = json_as_f32(ev, "elevation") catch { _ => 0.0f32 }
+                if json_get_field(game_val, "terrain") is .Some(tv) && !(tv is .Null) {
+                    match world.Terrain.from_text(std.json.Value.encode(tv)) {
+                        .Ok(wt) => {
+                            world_terrain = move wt
+                            scene.terrain = world_terrain_to_npc(world_terrain)
+                        }
+                        .Err(_) => {
+                            if json_get_field(tv, "form") is .Some(.Str { value: "void" }) {
+                                world_terrain.form = .Void
+                                scene.terrain = NpcTerrain.void()
+                            } else if json_get_field(tv, "elevation") is .Some(ev) {
+                                let el = json_as_f32(ev, "elevation") catch { _ => 0.0f32 }
+                                world_terrain.elevation = el
+                                scene.terrain.elevation = el
+                            }
+                        }
                     }
                 }
                 let scene_name = resolve_scene_name_from_game(game_val, level_opt)
@@ -749,17 +790,25 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
                     .Some(st) => parse_scene_entities(st)
                     .None => Vec.new<NpcEntity>()
                 }
-                scene.walk_mesh = bake_authored_walk_mesh(game_val, entities.view_of(), scene.terrain)
+                if build_authored_world_for_spots(
+                    game_val, entities.view_of(), world_terrain, scene.terrain,
+                ) is .Some((wphys, wkeeper)) {
+                    scene.physics.plane = match wphys.config.plane {
+                        .Some(.Xy) => .Some(.Xy)
+                        .Some(.Xz) => .Some(.Xz)
+                        .None => .None
+                    }
+                    scene.physics.terrain_layer = wphys.config.terrain_layer
+                    world_phys_opt = .Some(move wphys)
+                    world_keeper_opt = move wkeeper
+                }
                 for i in 0u64..entities.len() {
                     let e = entities[i]
                     let wp = compute_authored_world_pose(entities.view_of(), i, scene.terrain)
                     if !e.tags.is_empty() {
                         let _ = scene.actor_tags.insert(e.id.clone(), clone_str_vec(e.tags.view_of()))
                     }
-                    if e.body is .Some(b) {
-                        scene.physics.insert(e.id, b, wp.translation, wp.rotation)
-                    }
-                    if e.is_actor() {
+                    if e.is_actor() || e.has_plugin_data {
                         let _ = scene.poses.insert(e.id.clone(), wp)
                         let _ = scene.generations.insert(e.id.clone(), 1u32)
                     }
@@ -769,8 +818,18 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
                 }
                 plan_opt = NpcPlan.compile(world_id, cfg_opt, entities.view_of(), .None, scene.weather)
             }
-            let report = run_spots_query(scene, plan_opt, .None, query) catch {
-                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            let report = if world_phys_opt is .Some(wphys) {
+                let walk_view: Option<world.WalkView> = match world_keeper_opt {
+                    .Some(k) => .Some(world.WalkView { keeper: k })
+                    .None => .None
+                }
+                score_world_spots(scene, plan_opt, .None, query, move walk_view, world_terrain, wphys) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+            } else {
+                run_spots_query(scene, plan_opt, .None, query) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
             }
             let src = if is_live { "live" } else { "authored" }
             let rep_json = report.to_json_str()

@@ -256,9 +256,70 @@ pub fn ray_blocker_indexed(
 }
 
 @deterministic
-priv fn ray_first_indexed(index: NpcQueryIndex, terrain: NpcTerrain, line: LineSpec) -> Option<str> {
+priv fn world_ray_blocker(
+    queries: world.QueryIndex,
+    physics: world.Physics,
+    terrain: world.Terrain,
+    plane: Option<Plane>,
+    from_in: pe_math.DVec3,
+    to_in: pe_math.DVec3,
+    ignore_a: Option<str>,
+    ignore_b: Option<str>,
+    layer: u32,
+    mask: u32,
+    use_terrain: bool,
+) -> Option<str> {
+    let from = from_in
+    let to = to_in
+    if plane is .Some(pl) {
+        from = project_plane(pl, from)
+        to = project_plane(pl, to)
+    } else if use_terrain {
+        if terrain.ground(from.x.to_f32(), from.z.to_f32()) is .Some(h) {
+            if std.f64.abs(from.y - h.to_f64()) <= 0.002 { from.y = h.to_f64() + 0.003 }
+        }
+        if terrain.ground(to.x.to_f32(), to.z.to_f32()) is .Some(h) {
+            if std.f64.abs(to.y - h.to_f64()) <= 0.002 { to.y = h.to_f64() + 0.003 }
+        }
+    }
+    let disp = to.sub(from)
+    let distance = disp.length()
+    if distance < 0.002 { return .None }
+    let filter = world.QueryFilter {
+        limit: if ignore_b is .Some(_) { 2u64 } else { 1u64 }
+        ignore: match ignore_a { .Some(s) => .Some(s.clone()), .None => .None }
+        layer, mask, sensors: false, terrain: use_terrain
+    }
+    let q = world.PhysicsQuery.Ray {
+        origin: position_f3(from), direction: position_f3(disp.scale(1.0 / distance)),
+        distance: (distance - 0.001).to_f32(), filter: move filter
+    }
+    let .Ok(hits) = queries.query(physics, terrain, q) else { return .None }
+    for hit in hits {
+        let is_other = match ignore_b { .Some(ob) => hit.id == ob, .None => false }
+        if !is_other { return .Some(hit.id.clone()) }
+    }
+    .None
+}
+
+@deterministic
+priv fn ray_first_scope(
+    scope: Scope,
+    index: NpcQueryIndex,
+    world_idx: Option<world.QueryIndex>,
+    line: LineSpec,
+) -> Option<str> {
+    if world_idx is .Some(wi) {
+        if scope.world_physics is .Some(wp) && scope.world_terrain is .Some(wt) {
+            return world_ray_blocker(
+                wi, wp, wt, scope.scene.physics.plane,
+                line.from, line.to, .Some(line.owner.clone()), line.other,
+                line.layer, line.mask, line.terrain,
+            )
+        }
+    }
     ray_blocker_indexed(
-        index, terrain, line.from, line.to,
+        index, scope.scene.terrain, line.from, line.to,
         .Some(line.owner.clone()), line.other, line.layer, line.mask, line.terrain,
     )
 }
@@ -284,6 +345,43 @@ pub fn point_exposure(
     mut rays_used: u64,
     ray_limit: u64,
 ) -> (f32, bool) fails { NpcError } {
+    point_exposure_impl(config_opt, moved, scene, index, ignore_owner, sample, mut rays_used, ray_limit, .None, .None, .None)?
+}
+
+@deterministic
+pub fn point_exposure_world(
+    config_opt: Option<NpcConfig>,
+    moved: [f32; 3],
+    scene: NpcScene,
+    index: NpcQueryIndex,
+    ignore_owner: Option<str>,
+    sample: pe_math.DVec3,
+    mut rays_used: u64,
+    ray_limit: u64,
+    w_index: Option<world.QueryIndex>,
+    w_physics: world.Physics,
+    w_terrain: world.Terrain,
+) -> (f32, bool) fails { NpcError } {
+    point_exposure_impl(
+        config_opt, moved, scene, index, ignore_owner, sample, mut rays_used, ray_limit,
+        w_index, .Some(w_physics), .Some(w_terrain),
+    )?
+}
+
+@deterministic
+priv fn point_exposure_impl(
+    config_opt: Option<NpcConfig>,
+    moved: [f32; 3],
+    scene: NpcScene,
+    index: NpcQueryIndex,
+    ignore_owner: Option<str>,
+    sample: pe_math.DVec3,
+    mut rays_used: u64,
+    ray_limit: u64,
+    w_index: Option<world.QueryIndex>,
+    w_physics: Option<view world.Physics>,
+    w_terrain: Option<view world.Terrain>,
+) -> (f32, bool) fails { NpcError } {
     let .Some(config) = config_opt else { return (1.0f32, false) }
     let plane = scene.physics.plane
     let light = config.ambient.to_f64()
@@ -294,10 +392,14 @@ pub fn point_exposure(
         } else {
             let end = sample.add(vector_d3(sun.direction).normalize().scale(sun.distance.to_f64()))
             rays_used += 1u64
-            let hit = ray_blocker_indexed(
-                index, scene.terrain, sample, end,
-                ignore_owner, .None, 0xffff_ffffu32, sun.mask, true,
-            )
+            let hit = if w_index is .Some(wi) && w_physics is .Some(wp) && w_terrain is .Some(wt) {
+                world_ray_blocker(wi, wp, wt, plane, sample, end, ignore_owner, .None, 0xffff_ffffu32, sun.mask, true)
+            } else {
+                ray_blocker_indexed(
+                    index, scene.terrain, sample, end,
+                    ignore_owner, .None, 0xffff_ffffu32, sun.mask, true,
+                )
+            }
             if hit is .None { light += sun.intensity.to_f64() }
         }
     }
@@ -324,10 +426,14 @@ pub fn point_exposure(
                 continue
             }
             rays_used += 1u64
-            let hit = ray_blocker_indexed(
-                index, scene.terrain, sample, to,
-                ignore_owner, l.source, 0xffff_ffffu32, l.mask, true,
-            )
+            let hit = if w_index is .Some(wi) && w_physics is .Some(wp) && w_terrain is .Some(wt) {
+                world_ray_blocker(wi, wp, wt, plane, sample, to, ignore_owner, l.source, 0xffff_ffffu32, l.mask, true)
+            } else {
+                ray_blocker_indexed(
+                    index, scene.terrain, sample, to,
+                    ignore_owner, l.source, 0xffff_ffffu32, l.mask, true,
+                )
+            }
             if hit is .Some(_) { continue }
         }
         light += contribution
@@ -339,6 +445,7 @@ pub fn point_exposure(
 priv fn exposure_with(
     s: Scope,
     index: NpcQueryIndex,
+    world_idx: Option<world.QueryIndex>,
     id: str,
     sample: pe_math.DVec3,
 ) -> (f32, u64) fails { NpcError } {
@@ -349,7 +456,7 @@ priv fn exposure_with(
     if config.sun is .Some(sun) {
         let end = sample.add(vector_d3(sun.direction).normalize().scale(sun.distance.to_f64()))
         light_rays += 1u64
-        let hit = ray_first_indexed(index, s.scene.terrain, LineSpec {
+        let hit = ray_first_scope(s, index, world_idx, LineSpec {
             from: sample, to: end, owner: id.clone(), other: .None,
             layer: 0xffff_ffffu32, mask: sun.mask, terrain: true,
         })
@@ -375,7 +482,7 @@ priv fn exposure_with(
         if l.shadows {
             light_rays += 1u64
             let other_src: Option<str> = match l.source { .Some(x) => .Some(x.clone()), .None => .None }
-            let hit = ray_first_indexed(index, s.scene.terrain, LineSpec {
+            let hit = ray_first_scope(s, index, world_idx, LineSpec {
                 from: sample, to, owner: id.clone(), other: move other_src,
                 layer: 0xffff_ffffu32, mask: l.mask, terrain: true,
             })
@@ -704,6 +811,7 @@ pub fn sense_agent(
     a: Assignment,
     owner: Presentation,
     mut lights_cache: pe_codec.SortedMap<(f32, u64)>,
+    world_idx: Option<world.QueryIndex> = .None,
 ) -> AgentPercept fails { NpcError } {
     let plane = scope.scene.physics.plane
     let proximity = Vec.new<Near>()
@@ -802,7 +910,7 @@ pub fn sense_agent(
         }
         if p.occlusion {
             sight_rays += 1u64
-            let hit = ray_first_indexed(index, scope.scene.terrain, LineSpec {
+            let hit = ray_first_scope(scope, index, world_idx, LineSpec {
                 from: eye, to: c.sample, owner: a.id.clone(), other: .Some(c.id.clone()),
                 layer: p.layer, mask: p.mask, terrain: p.terrain,
             })
@@ -816,7 +924,7 @@ pub fn sense_agent(
         let (base_light, rays) = match lights_cache.get_view(c.id) {
             .Some(cached) => (cached.0, cached.1)
             .None => {
-                let res = exposure_with(scope, index, c.id, c.sample)?
+                let res = exposure_with(scope, index, world_idx, c.id, c.sample)?
                 let _ = lights_cache.insert(c.id.clone(), res)
                 res
             }
@@ -904,7 +1012,15 @@ pub fn NpcStorage.observe(mut st: NpcStorage, scope: Scope) fails { NpcError } {
             }
         }
         let marks = Marks.build(scope, far.to_f64())?
-        let shared_index = scope.scene.physics.query_index()
+        let world_idx: Option<world.QueryIndex> = match scope.world_physics {
+            .Some(wp) => .Some(wp.query_index())
+            .None => .None
+        }
+        let shared_index = if world_idx is .Some(_) {
+            NpcQueryIndex.empty(scope.scene.physics.plane, scope.scene.physics.terrain_layer)
+        } else {
+            scope.scene.physics.query_index()
+        }
 
         if n_due >= NPC_PARALLEL_THRESHOLD {
             let chunk_size: u64 = 2u64
@@ -917,7 +1033,7 @@ pub fn NpcStorage.observe(mut st: NpcStorage, scope: Scope) fails { NpcError } {
                     for li in 0u64..chunk.len() {
                         let job = due_jobs[base + li]
                         if scope.plan.config.profiles.get_view(job.profile_name) is .Some(pr) {
-                            let res = try sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights)
+                            let res = try sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights, world_idx)
                             match res {
                                 .Ok(per) => { chunk[li] = move per }
                                 .Err(e) => {
@@ -935,56 +1051,68 @@ pub fn NpcStorage.observe(mut st: NpcStorage, scope: Scope) fails { NpcError } {
             for i in 0u64..n_due {
                 let job = due_jobs[i]
                 if scope.plan.config.profiles.get_view(job.profile_name) is .Some(pr) {
-                    percepts[i] = sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights)?
+                    percepts[i] = sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights, world_idx)?
                 }
             }
         }
     }
 
-    // Commit percepts in exact plan order with global light_rays deduplication
+    // Commit percepts in exact plan order with global light_rays deduplication (in-place O(N), zero remove+insert!)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
     let p_cursor: u64 = 0u64
     let seen_lights = pe_codec.SortedMap.new<bool>()
+    let fail_msg: Option<str> = .None
     for ti in 0u64..tasks.len() {
         let task = tasks[ti]
         let .Some(profile) = scope.plan.config.profiles.get_view(task.profile_name) else { continue }
-        let .Some(state) = st.agents.remove(task.assignment.id) else { continue }
-        if state.view.decide { state.view.heard.clear() }
+        // Binary search agent index in sorted `akeys`
+        let lo: u64 = 0u64
+        let hi: u64 = akeys.len()
+        let found_idx: Option<u64> = .None
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            match pe_codec.cmp_str_bytes(akeys[mid], task.assignment.id) {
+                .Less => { lo = mid + 1u64 }
+                .Greater => { hi = mid }
+                .Equal => { found_idx = .Some(mid); break }
+            }
+        }
+        let .Some(ai) = found_idx else { continue }
+        if avals[ai].view.decide { avals[ai].view.heard.clear() }
         if task.owner is .None {
-            state.view.sense = false
-            state.view.decide = false
-            state.view.sense_tick = .None
-            state.view.visible.clear()
-            state.view.proximity.clear()
-            state.view.heard.clear()
-            state.probes.clear()
-            state.pending.clear()
-            let _ = st.agents.insert(task.assignment.id.clone(), move state)
+            avals[ai].view.sense = false
+            avals[ai].view.decide = false
+            avals[ai].view.sense_tick = .None
+            avals[ai].view.visible.clear()
+            avals[ai].view.proximity.clear()
+            avals[ai].view.heard.clear()
+            avals[ai].probes.clear()
+            avals[ai].pending.clear()
             continue
         }
         let sense_due = (tick - 1u32) % profile.sense_every == task.assignment.phase % profile.sense_every
         let decide_due = (tick - 1u32) % profile.decide_every == task.assignment.phase % profile.decide_every
-        state.view.sense = sense_due
-        state.view.decide = decide_due
+        avals[ai].view.sense = sense_due
+        avals[ai].view.decide = decide_due
         if decide_due { st.stats.scheduled += 1u64 }
-        if !sense_due {
-            let _ = st.agents.insert(task.assignment.id.clone(), move state)
-            continue
-        }
-        let per = percepts[p_cursor]
+        if !sense_due { continue }
+        let per = std.mem.replace(mut percepts[p_cursor], AgentPercept.empty())
         p_cursor += 1u64
         if per.failed is .Some(msg) {
-            let _ = st.agents.insert(task.assignment.id.clone(), move state)
-            fail npc_err(msg)
+            fail_msg = .Some(msg)
+            break
         }
         st.stats.sensed += 1u64
-        state.view.sense_tick = .Some(tick)
-        st.stats.delivered += state.pending.len()
-        for hi in 0u64..state.pending.len() { state.view.heard.push(state.pending[hi].clone_heard()) }
-        state.pending.clear()
-        trim_sounds(mut state.view.heard, profile.max_signals, mut state.dropped_sounds)
-        state.view.proximity = per.proximity.clone()
-        state.view.visible = per.visible.clone()
-        state.probes = per.probes.clone()
+        avals[ai].view.sense_tick = .Some(tick)
+        st.stats.delivered += avals[ai].pending.len()
+        if !avals[ai].pending.is_empty() {
+            let pend = std.mem.replace(mut avals[ai].pending, Vec.new<Heard>())
+            for h in move pend { avals[ai].view.heard.push(move h) }
+        }
+        trim_sounds(mut avals[ai].view.heard, profile.max_signals, mut avals[ai].dropped_sounds)
+        avals[ai].view.proximity = move per.proximity
+        avals[ai].view.visible = move per.visible
+        avals[ai].probes = move per.probes
         st.stats.targets += per.targets
         st.stats.sight_rays += per.sight_rays
         for li in 0u64..per.light_queries.len() {
@@ -994,8 +1122,9 @@ pub fn NpcStorage.observe(mut st: NpcStorage, scope: Scope) fails { NpcError } {
                 st.stats.light_rays += rays
             }
         }
-        let _ = st.agents.insert(task.assignment.id.clone(), move state)
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
+    if fail_msg is .Some(msg) { fail npc_err(msg) }
 }
 
 priv struct ResolvedSound {
@@ -1021,6 +1150,7 @@ priv fn eval_sound_listener(
     profile_name: str,
     scope: Scope,
     shared_index: NpcQueryIndex,
+    world_idx: Option<world.QueryIndex>,
     resolved: [ResolvedSound],
     tick: u32,
     plane: Option<Plane>,
@@ -1050,7 +1180,7 @@ priv fn eval_sound_listener(
         if p.occlusion {
             sound_rays += 1u64
             let other_src: Option<str> = match rs.event.source { .Some(x) => .Some(x.clone()), .None => .None }
-            blocker = ray_first_indexed(shared_index, scope.scene.terrain, LineSpec {
+            blocker = ray_first_scope(scope, shared_index, world_idx, LineSpec {
                 from, to: rs.to, owner: id.clone(), other: move other_src,
                 layer: p.layer, mask: p.mask, terrain: p.terrain,
             })
@@ -1122,7 +1252,15 @@ pub fn NpcStorage.emit(mut st: NpcStorage, scope: Scope, sounds: [Sound]) fails 
         }
     }
 
-    let shared_index = scope.scene.physics.query_index()
+    let world_idx: Option<world.QueryIndex> = match scope.world_physics {
+        .Some(wp) => .Some(wp.query_index())
+        .None => .None
+    }
+    let shared_index = if world_idx is .Some(_) {
+        NpcQueryIndex.empty(scope.scene.physics.plane, scope.scene.physics.terrain_layer)
+    } else {
+        scope.scene.physics.query_index()
+    }
     let tick = st.tick
     let plane = scope.scene.physics.plane
     let outputs = Vec.with_capacity<ListenerOutput>(n_listeners)
@@ -1137,29 +1275,32 @@ pub fn NpcStorage.emit(mut st: NpcStorage, scope: Scope, sounds: [Sound]) fails 
                 let base = chunk_idx * chunk_size
                 for li in 0u64..chunk.len() {
                     let idx = base + li
-                    chunk[li] = eval_sound_listener(listener_ids[idx], listener_profiles[idx], scope, shared_index, resolved.view_of(), tick, plane)
+                    chunk[li] = eval_sound_listener(listener_ids[idx], listener_profiles[idx], scope, shared_index, world_idx, resolved.view_of(), tick, plane)
                 }
             },
         )
     } else {
         for i in 0u64..n_listeners {
-            outputs[i] = eval_sound_listener(listener_ids[i], listener_profiles[i], scope, shared_index, resolved.view_of(), tick, plane)
+            outputs[i] = eval_sound_listener(listener_ids[i], listener_profiles[i], scope, shared_index, world_idx, resolved.view_of(), tick, plane)
         }
     }
 
-    // Commit pending sounds and ray counts in deterministic sorted agent order
-    for i in 0u64..n_listeners {
-        let id = listener_ids[i]
-        let out = outputs[i]
+    // Commit pending sounds and ray counts in deterministic sorted agent order (in-place O(N)!)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    let oi: u64 = 0u64
+    for out in move outputs {
         st.stats.sound_rays += out.sound_rays
-        let .Some(p) = scope.plan.config.profiles.get_view(listener_profiles[i]) else { continue }
-        let .Some(state) = st.agents.remove(id) else { continue }
-        for hi in 0u64..out.heard.len() {
-            state.pending.push(out.heard[hi].clone_heard())
-            if state.pending.len() > p.max_signals {
-                trim_sounds(mut state.pending, p.max_signals, mut state.dropped_sounds)
+        if oi < avals.len() {
+            if scope.plan.config.profiles.get_view(listener_profiles[oi]) is .Some(p) {
+                for h in move out.heard {
+                    avals[oi].pending.push(move h)
+                    if avals[oi].pending.len() > p.max_signals {
+                        trim_sounds(mut avals[oi].pending, p.max_signals, mut avals[oi].dropped_sounds)
+                    }
+                }
             }
         }
-        let _ = st.agents.insert(id.clone(), move state)
+        oi += 1u64
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
 }

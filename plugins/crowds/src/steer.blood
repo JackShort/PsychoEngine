@@ -78,6 +78,30 @@ pub fn SpatialGrid.with_capacity(max_members: u64) -> SpatialGrid {
 
 pub fn SpatialGrid.default() -> SpatialGrid { SpatialGrid.with_capacity(256u64) }
 
+pub fn SpatialGrid.empty() -> SpatialGrid {
+    SpatialGrid {
+        scale: 1.0f32
+        observers_only: false
+        planar: true
+        mask: 0u64
+        head: Vec.new<u32>()
+        next: Vec.new<u32>()
+        agents: Vec.new<AgentSnap>()
+        walls: Vec.new<WallSnap>()
+    }
+}
+
+pub fn SpatialGrid.clone_grid(g: SpatialGrid) -> SpatialGrid {
+    let head = Vec.with_capacity<u32>(g.head.len()); head.append_copy(g.head)
+    let next = Vec.with_capacity<u32>(g.next.len()); next.append_copy(g.next)
+    let agents = Vec.with_capacity<AgentSnap>(g.agents.len()); agents.append_copy(g.agents)
+    let walls = Vec.with_capacity<WallSnap>(g.walls.len()); walls.append_copy(g.walls)
+    SpatialGrid {
+        scale: g.scale, observers_only: g.observers_only, planar: g.planar, mask: g.mask
+        head: move head, next: move next, agents: move agents, walls: move walls
+    }
+}
+
 pub fn SpatialGrid.clear_bins(mut g: SpatialGrid) {
     for i in 0u64..g.head.len() { g.head[i] = 0u32 }
     for i in 0u64..g.next.len() { g.next[i] = 0u32 }
@@ -588,9 +612,7 @@ priv fn steer_dispatch(mut state: CrowdsState, id: u64) -> ([f32; 3], u32) {
     if state.members[id].booking.point != 0u32 {
         let (goal, status) = service_aim(state, id)
         if status == STATUS_ASSIGNED && g.field != 0u32 && g.active != 0u32 {
-            let m_copy = state.members[id].duplicate()
-            let (next_pt, phase) = state.planner.route(mut m_copy, g, goal)
-            state.members[id] = move m_copy
+            let (next_pt, phase) = state.planner.route_at(mut state.members.items.slice_mut(0u64, state.members.len()), id, g, goal)
             if phase != STATUS_MOVING { return (next_pt, phase) }
             if state.members[id].next != 0u32 { return (next_pt, STATUS_MOVING) }
         }
@@ -605,10 +627,7 @@ priv fn steer_dispatch(mut state: CrowdsState, id: u64) -> ([f32; 3], u32) {
     state.members[id].error = err
     state.members[id].remaining = err
     if g.field != 0u32 && state.members[id].personal == 0u32 {
-        let m_copy = state.members[id].duplicate()
-        let res = state.planner.route(mut m_copy, g, dest)
-        state.members[id] = move m_copy
-        return res
+        return state.planner.route_at(mut state.members.items.slice_mut(0u64, state.members.len()), id, g, dest)
     }
     if g.gate.id != 0u32 {
         return formation_aim(mut state, id, dest)
@@ -841,10 +860,7 @@ priv fn world_probe_is_safe<O: world.PluginServices>(
         let to = pe_math.Vec3.new(p[0u64], ground_y, p[2u64])
         match world.PluginServices.floor(others, from, to) {
             .Some(y) => { ground_y = y }
-            .None => match world.PluginServices.walkable(others, to) {
-                .Some(false) => { return false }
-                _ => {}
-            }
+            .None => { return false }
         }
     }
     if water_on && has_water {
@@ -1624,4 +1640,92 @@ pub fn steer_rebuild_derived(mut state: CrowdsState) {
     state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
     state.rebuild_gpu_district()
     state.gpu_generation = state.gpu_generation + 1u64
+}
+
+/// Rebuilds `state.grid` cleanly from `state.members` (used only on rollback/seek when `grid` was dirty/mismatched).
+@deterministic
+pub fn steer_rebuild_grid_only(mut state: CrowdsState) {
+    let needed = if state.members.len() > 1u64 { state.members.len() - 1u64 } else { 1u64 }
+    if state.grid.agents.len() < state.members.len() || state.grid.head.is_empty() {
+        state.grid = SpatialGrid.with_capacity(needed)
+    } else {
+        state.grid.clear_bins()
+        state.grid.walls.clear()
+    }
+    state.grid.scale = 1.0f32
+    let any_vol: bool = false
+    for gi in 0u64..state.groups.len() {
+        let g = state.groups[gi]
+        if g.count != 0u32 {
+            if g.volume != 0u32 { any_vol = true }
+            state.grid.scale = pe_math.f32_max(
+                pe_math.f32_max(state.grid.scale, g.radii[1u64]),
+                2.0f32 * g.largest,
+            )
+        }
+    }
+    state.grid.planar = !any_vol
+
+    let y_scale = state.grid.scale
+    let any_ground: bool = false
+    for gi in 0u64..state.groups.len() {
+        if state.groups[gi].count != 0u32 && state.groups[gi].volume == 0u32 { any_ground = true; break }
+    }
+    if !state.grid.planar && any_ground {
+        let tallest: f32 = 0.0f32
+        for idx in 0u64..state.ids.len() {
+            let m = state.members[state.ids[idx].to_u64()]
+            if m.enabled != 0u32 { tallest = pe_math.f32_max(tallest, m.half) }
+        }
+        y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest)
+    }
+
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let i = id.to_u64()
+        let m = state.members[i]
+        if m.enabled == 0u32 { continue }
+        let g = state.groups[m.group.to_u64()]
+        let cell: [i32; 3] = [
+            floor_i32(m.pos[0u64] / state.grid.scale),
+            if state.grid.planar { 0i32 } else { floor_i32(m.pos[1u64] / y_scale) },
+            floor_i32(m.pos[2u64] / state.grid.scale),
+        ]
+        let k = state.grid.slot(cell)
+        let fixed: u32 = if m.owner == 2u32
+            || m.group == 0u32
+            || g.paused != 0u32
+            || (g.active == 0u32 && m.personal == 0u32 && m.booking.point == 0u32)
+            || m.booking.occupied != 0u32
+        {
+            1u32
+        } else {
+            0u32
+        }
+        state.grid.agents[i] = AgentSnap {
+            pos: m.pos, vel: m.velocity, radius: m.radius, half: m.half
+            priority: m.priority, cell, fixed
+        }
+        state.grid.next[i] = state.grid.head[k]
+        state.grid.head[k] = id
+    }
+}
+
+/// Rebuilds `state.gpu_figures` and `state.gpu_district` without modifying `gpu_generation`
+/// (used only on rollback/seek when `gpu_generation` mismatched).
+@deterministic
+pub fn steer_rebuild_gpu_only(mut state: CrowdsState) {
+    let vis_ids = Vec.with_capacity<u32>(state.ids.len())
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let i = id.to_u64()
+        let m = state.members[i]
+        if m.enabled == 0u32 { continue }
+        let g = state.groups[m.group.to_u64()]
+        if g.style != 0u32 && m.owner != 2u32 {
+            vis_ids.push(id)
+        }
+    }
+    state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
+    state.rebuild_gpu_district()
 }

@@ -97,6 +97,8 @@ pub struct SimState {
     pub crowds: CrowdsState
     pub cache: WorldCrowdsCache
     pub tables: CrowdsWorldTables
+    pub cache_omitted: bool = false
+    pub cache_dirty: bool = false
 }
 
 @derive(Copy)
@@ -325,6 +327,7 @@ pub fn world_steer_step<O: world.PluginServices>(
     mut physics: world.Physics,
 ) {
     state.tick = at.tick
+    state.grid_dirty = true
     let seconds = at.tick.to_f32() * at.dt
 
     state.grid.scale = 1.0f32
@@ -428,7 +431,6 @@ pub fn world_steer_step<O: world.PluginServices>(
     state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
 
     if state.grid.observers_only {
-        state.rebuild_gpu_district()
         return
     }
 
@@ -496,7 +498,6 @@ pub fn world_steer_step<O: world.PluginServices>(
     if !walk_rows.is_empty() {
         let _ = physics.walk_rows_each(walk_rows.view_of())
     }
-    state.rebuild_gpu_district()
 }
 
 /// Zero-copy `post_physics`: collects real kinematic movement/contact reports from
@@ -710,7 +711,11 @@ pub fn world_steer_commit(
     }
 
     state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
-    state.rebuild_gpu_district()
+    if state.district.n != 0u32 || state.district.ambient != 0u32 || state.district.had_gpu_data {
+        state.rebuild_gpu_district()
+    }
+    state.gpu_omitted = false
+    state.grid_dirty = false
     state.gpu_generation = state.gpu_generation + 1u64
 }
 
@@ -988,20 +993,35 @@ impl pe_plugin.PluginState for SimState {
     fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
         pe_plugin.PluginState.restore(mut s.crowds, bytes)?
         s.cache = WorldCrowdsCache.empty()
+        s.cache_omitted = false
+        s.cache_dirty = false
     }
 }
 
 impl world.PluginServices for SimState {
     fn without_tables(s: SimState) -> Option<SimState> {
         .Some(SimState {
-            crowds: s.crowds.clone_state()
-            cache: s.cache.clone_cache()
+            crowds: s.crowds.copy_for_step()
+            cache: WorldCrowdsCache.empty()
             tables: CrowdsWorldTables.empty()
+            cache_omitted: true
+            cache_dirty: false
         })
     }
 
     fn take_tables(mut s: SimState, mut from: SimState) {
         std.mem.swap(mut s.tables, mut from.tables)
+        s.crowds.receive_tables(mut from.crowds)
+        if s.cache_omitted && !from.cache_omitted {
+            if !from.cache_dirty {
+                std.mem.swap(mut s.cache, mut from.cache)
+                s.cache_omitted = false
+                from.cache_omitted = true
+            } else {
+                s.cache = WorldCrowdsCache.empty()
+                s.cache_omitted = false
+            }
+        }
     }
 }
 
@@ -1089,6 +1109,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
+        state.cache_omitted = false
+        state.cache_dirty = false
         if state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
             state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
         }
@@ -1097,9 +1119,18 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
 
     fn pre_physics(
         _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
-        mut physics: world.Physics, mut _poses: world.Poses,
+        mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         if !state.crowds.config.active { return }
+        if state.crowds.grid_omitted {
+            steer_rebuild_grid_only(mut state.crowds)
+            state.crowds.grid_omitted = false
+        }
+        if state.cache_omitted {
+            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
+            state.cache_omitted = false
+            state.cache_dirty = false
+        }
         world_steer_step(mut state.crowds, state.cache, at, terrain, others, mut physics)
     }
 
@@ -1108,6 +1139,15 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics, mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         if !state.crowds.config.active { return }
+        if state.crowds.grid_omitted {
+            steer_rebuild_grid_only(mut state.crowds)
+            state.crowds.grid_omitted = false
+        }
+        if state.cache_omitted {
+            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
+            state.cache_omitted = false
+            state.cache_dirty = false
+        }
         world_steer_commit(mut state.crowds, state.cache, physics, poses, at.tick)
     }
 
@@ -1116,11 +1156,14 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     }
 
     fn query(
-        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _p: Sim<O>, state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain,
         _others: O, _physics: world.Physics, _poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
             e => fail crowds_bad_cmd(e)
+        }
+        if method == "__live_query" {
+            return jencode_sorted(state.crowds.query_live_json(args, at.tick))
         }
         let val = state.crowds.execute_query(method, args) catch { e => fail crowds_bad_cmd(e) }
         jencode_sorted(val)
@@ -1155,6 +1198,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             method, args, at.tick, focused, state.tables.surfaces.view_of(),
         ) catch { e => fail crowds_bad_cmd(e) }
         if method == "interactionPoint" || method == "replace" {
+            state.cache_dirty = true
             state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
         }
         jencode_sorted(res)

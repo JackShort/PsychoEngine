@@ -651,17 +651,17 @@ pub fn NpcStorage.prune_claims(mut st: NpcStorage, s: Scope, tick: u32) {
 
 @deterministic
 pub fn NpcStorage.refresh_agent_claims(mut st: NpcStorage, s: Scope) {
-    let akeys = st.agents.keys_cloned()
-    if s.plan.spots.is_empty() {
-        for i in 0u64..akeys.len() {
-            if st.agents.remove(akeys[i]) is .Some(agent) {
-                agent.view.claims.clear()
-                let _ = st.agents.insert(akeys[i].clone(), move agent)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    if s.plan.spots.is_empty() || st.claims.is_empty() {
+        for i in 0u64..avals.len() {
+            if !avals[i].view.claims.is_empty() {
+                avals[i].view.claims.clear()
             }
         }
+        st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
         return
     }
-    let resolved = st.resolve_spots(s.plan, s.scene)
+    let resolved = st.resolve_spots(s.plan, s.scene, s.world_walk)
     let by_agent = pe_codec.SortedMap.new<Vec<ClaimedSpot>>()
     for i in 0u64..st.claims.len() {
         let .Some(sid_v) = st.claims.key_at(i) else { continue }
@@ -689,15 +689,13 @@ pub fn NpcStorage.refresh_agent_claims(mut st: NpcStorage, s: Scope) {
             let _ = by_agent.insert(c.holder.id.clone(), move list)
         }
     }
-    for i in 0u64..akeys.len() {
-        let id = akeys[i]
-        let .Some(agent) = st.agents.remove(id) else { continue }
-        agent.view.claims = match by_agent.remove(id) {
+    for i in 0u64..avals.len() {
+        avals[i].view.claims = match by_agent.remove(akeys[i]) {
             .Some(list) => list
             .None => Vec.new<ClaimedSpot>()
         }
-        let _ = st.agents.insert(id.clone(), move agent)
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
 }
 
 priv struct ValidatedClaim {

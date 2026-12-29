@@ -494,20 +494,28 @@ pub fn EngineService.hydrate_run_with_hooks(mut svc: EngineService, sid: str, ru
     .Ok(())
 }
 
-/// Evaluates live plugin run queries (currently `npc.spots` when `args` carries a non-null `"run"`).
-/// Returns `.Some(Result<str, EngineFault>)` when handled as a live run query, or `.None` to fall
-/// through to normal offline `AuthorPlugin` dispatch.
+/// Evaluates live plugin run queries (`npc.spots`, `water.query`, `crowds.query`, `vegetation.query`)
+/// when `args` targets a live run. Returns `.Some(Result<str, EngineFault>)` when handled as a live
+/// run query, or `.None` to fall through to normal offline `AuthorPlugin` dispatch.
 pub fn EngineService.try_live_plugin_op(
     mut svc: EngineService,
     op: str,
     args_json: str,
 ) -> Option<Result<str, EngineFault>> {
-    if op != "npc.spots" && op != "water.query" { return .None }
+    if op != "npc.spots" && op != "water.query" && op != "crowds.query" && op != "vegetation.query" { return .None }
     let args = match parse_json_obj(args_json) {
         .Ok(v) => move v
         .Err(f) => return .Some(.Err(f))
     }
     if op == "water.query" { return .Some(svc.live_water_query(args, args_json)) }
+    if op == "crowds.query" {
+        if j_opt_str(args, "run") is .None { return .None }
+        return .Some(svc.live_crowds_query(args, args_json))
+    }
+    if op == "vegetation.query" {
+        if j_opt_str(args, "run") is .None { return .None }
+        return .Some(svc.live_vegetation_query(args))
+    }
     let .Some(run_id) = j_opt_str(args, "run") else { return .None }
     let .Some(hooks) = svc.plugins.world_hooks else { return .None }
 
@@ -609,6 +617,124 @@ priv fn EngineService.live_water_query(mut svc: EngineService, args: std.json.Va
             "{\"capability\":\"execute\",\"command\":\"water.query\"}"))
     }
     svc.query_live_plugin(sid, id, "ocean", "water_points", raw)
+}
+
+priv fn EngineService.live_crowds_query(mut svc: EngineService, args: std.json.Value, raw: str) -> Result<str, EngineFault> {
+    let sid = j_req_str(args, "session")?
+    let run_id = j_req_str(args, "run")?
+    let session = svc.store.get_session(svc.actor, sid)?
+    if !session.active { return .Err(EngineFault.new("session_closed", "Session is already closed")) }
+    let grants = pe_plugin.GrantSet { bits: session.grants.bits & svc.allowed_grants.bits }
+    if !grants.has(.Execute) {
+        return .Err(EngineFault.with_detail("capability_denied", "Session does not hold required grant 'execute' for 'crowds.query'",
+            "{\"capability\":\"execute\",\"command\":\"crowds.query\"}"))
+    }
+    svc.hydrate_run_with_hooks(sid, run_id)?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let tick = mr.run.state.tick
+    match svc.query_live_plugin(sid, run_id, "crowds", "__live_query", raw) {
+        .Ok(out) => .Ok(out)
+        .Err(f) => {
+            if f.message.starts_with("inactive plugin ") {
+                .Ok("{\"active\":false,\"ambient\":0,\"logical\":0,\"members\":0,\"tick\":${tick}}")
+            } else {
+                .Err(f)
+            }
+        }
+    }
+}
+
+priv fn push_f32_json(mut jb: JsonOut, v: f32) {
+    let val = if v == 0.0f32 || !std.f32.is_finite(v) { 0.0f32 } else { v }
+    jb.push_raw(pe_codec.fmt_f32_shortest(val))
+}
+
+priv fn EngineService.live_vegetation_query(mut svc: EngineService, args: std.json.Value) -> Result<str, EngineFault> {
+    let sid = j_req_str(args, "session")?
+    let run_id = j_req_str(args, "run")?
+    let session = svc.store.get_session(svc.actor, sid)?
+    if !session.active { return .Err(EngineFault.new("session_closed", "Session is already closed")) }
+    let grants = pe_plugin.GrantSet { bits: session.grants.bits & svc.allowed_grants.bits }
+    if !grants.has(.Execute) {
+        return .Err(EngineFault.with_detail("capability_denied", "Session does not hold required grant 'execute' for 'vegetation.query'",
+            "{\"capability\":\"execute\",\"command\":\"vegetation.query\"}"))
+    }
+    svc.hydrate_run_with_hooks(sid, run_id)?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let tick = mr.run.state.tick
+    let seed = mr.run.state.seed
+    let .Some(proj) = mr.run.template() else {
+        return .Err(EngineFault.new("invalid_command", "live vegetation query requires a scripted run"))
+    }
+    let states_json = if mr.plugin_handle != 0u64 {
+        match svc.plugins.world_hooks {
+            .Some(hooks) => match hooks.call_session_meta(mr.plugin_handle, "states_json") {
+                .Ok(s) => move s
+                .Err(why) => return .Err(EngineFault.new("validation_failed", why))
+            }
+            .None => get_play_world_plugins_json(mr.run.state.play)
+        }
+    } else {
+        get_play_world_plugins_json(mr.run.state.play)
+    }
+    let trimmed = states_json.trim()
+    let has_veg = false
+    if !trimmed.is_empty() && trimmed != "{}" {
+        if (try pe_plugin.PluginStateStore.from_base64_json(trimmed)) is .Ok(store) {
+            has_veg = store.get_bytes("vegetation") is .Some(_)
+        }
+    }
+    if !has_veg {
+        return .Ok("{\"active\":false,\"flow\":null,\"progress\":null,\"status\":null,\"tick\":${tick}}")
+    }
+    let set = match world.PluginSet.start(pe_stock.DesktopPluginSet.new(), proj, seed, mr.run.state.play.terrain) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(EngineFault.new("validation_failed", "vegetation query start failed"))
+    }
+    let raw_bytes: [u8] = trimmed
+    if set.restore_bytes(raw_bytes) is .Err(why) {
+        return .Err(EngineFault.new("validation_failed", why))
+    }
+    if world.PluginSet.refresh(mut set, mr.run.state.play.terrain, mr.run.state.play.physics, mr.run.state.play.poses) is .Err(why) {
+        return .Err(EngineFault.new("validation_failed", why))
+    }
+    if set.slots.is_empty() {
+        return .Ok("{\"active\":false,\"flow\":null,\"progress\":null,\"status\":null,\"tick\":${tick}}")
+    }
+    let .Some(vsim) = set.slots[0u64].vegetation else {
+        return .Ok("{\"active\":false,\"flow\":null,\"progress\":null,\"status\":null,\"tick\":${tick}}")
+    }
+    let vs = vsim.vegetation
+    let at = world.PluginTick.at(tick, seed, mr.run.state.play.water_y)
+    at.weather = mr.run.state.play.weather
+    let status_json = match world.PluginSet.query(set, "vegetation", "status", "{}", at, mr.run.state.play.terrain, mr.run.state.play.physics, mr.run.state.play.poses) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("validation_failed", why))
+    }
+    let progress_json = match world.PluginSet.query(set, "vegetation", "progress", "{}", at, mr.run.state.play.terrain, mr.run.state.play.physics, mr.run.state.play.poses) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("validation_failed", why))
+    }
+    let flow_json = match world.PluginSet.query(set, "vegetation", "flow", "{}", at, mr.run.state.play.terrain, mr.run.state.play.physics, mr.run.state.play.poses) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("validation_failed", why))
+    }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"active\":"); jb.push_bool(vs.config.active)
+    jb.push_raw(",\"bendContacts\":"); jb.push_u64(vs.contacts.len())
+    jb.push_raw(",\"flow\":"); jb.push_raw(flow_json)
+    jb.push_raw(",\"gpuInstances\":"); jb.push_u64(vs.gpu_instances.len())
+    jb.push_raw(",\"progress\":"); jb.push_raw(progress_json)
+    jb.push_raw(",\"resolvedSnow\":"); push_f32_json(mut jb, vs.resolved_snow)
+    jb.push_raw(",\"resolvedWetness\":"); push_f32_json(mut jb, vs.resolved_wetness)
+    jb.push_raw(",\"resolvedWind\":[")
+    push_f32_json(mut jb, vs.resolved_wind[0u64]); jb.push_byte(44u8)
+    push_f32_json(mut jb, vs.resolved_wind[1u64]); jb.push_byte(44u8)
+    push_f32_json(mut jb, vs.resolved_wind[2u64]); jb.push_byte(93u8)
+    jb.push_raw(",\"status\":"); jb.push_raw(status_json)
+    jb.push_raw(",\"tick\":"); jb.push_u64(tick.to_u64())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
 }
 
 /// Dispatches a read-only runtime plugin query (`WorldPlugin.query`) against a live headless run.
@@ -765,4 +891,100 @@ test "play.actors emits full animation.locomotion payload and clip after runtime
     for fi in 0u64..feet.len() {
         assert feet[fi].get_view("support") is .Some(.Str { value: s }) && s == "deck"
     }
+}
+
+priv fn mock_hook_crowds_ask(
+    _bits: u64, _p: world.Project, _states: str, plugin_id: str, method: str,
+    _args: str, tick: u32, _seed: u32, _play: world.Arcade,
+) -> Result<str, str> {
+    if plugin_id == "crowds" && method == "__live_query" {
+        return .Ok("{\"active\":true,\"ambient\":4,\"logical\":12,\"members\":2,\"tick\":${tick}}")
+    }
+    .Err("inactive plugin ${plugin_id}")
+}
+
+priv fn mock_hook_inactive_ask(
+    _bits: u64, _p: world.Project, _states: str, plugin_id: str, _method: str,
+    _args: str, _tick: u32, _seed: u32, _play: world.Arcade,
+) -> Result<str, str> {
+    .Err("inactive plugin ${plugin_id}")
+}
+
+test "run_reads live crowds.query and vegetation.query dispatch, inactive fallback, and grant enforcement" {
+    let game_json = r##"{"schema":1,"id":"lq-test","name":"LqTest","scene":"main","seed":3,"tickLimit":100,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{}},"pluginConfigs":{"vegetation":{"groundcover":{"enabled":true,"density":1.0},"calendar":{"day":120,"interval":1,"days":3}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+    let proj = Project.blank("lq-test", "LqTest")
+    assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+
+    // 1. Active live crowds.query routes through WorldPluginHooks and returns committed tick/members
+    let svc = EngineService.local("lq-test", proj.clone_project())
+    let hooks = WorldPluginHooks.noop()
+    hooks.ask_query = mock_hook_crowds_ask
+    svc.plugins.set_world_hooks(hooks)
+    svc.sync_world_hooks()
+
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"o1\"}") else { assert false; return }
+    let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+    let sid = j_opt_str(open_v, "session") ?? ""
+    let rev = j_opt_str(open_v, "revision") ?? ""
+    let .Ok(st_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"s1\"}") else { assert false; return }
+    let .Ok(st_v) = parse_json_obj(st_j) else { assert false; return }
+    let run_id = j_opt_str(st_v, "run") ?? ""
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":3,\"requestKey\":\"st1\"}") is .Ok(_)
+
+    let .Some(.Ok(cq_ok)) = svc.try_live_plugin_op("crowds.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert cq_ok.contains("\"active\":true") && cq_ok.contains("\"tick\":3") && cq_ok.contains("\"members\":2")
+
+    // Without `run`, try_live_plugin_op returns None (falls through to offline author command)
+    assert svc.try_live_plugin_op("crowds.query", "{\"session\":\"${sid}\"}") is .None
+    assert svc.try_live_plugin_op("vegetation.query", "{\"session\":\"${sid}\"}") is .None
+
+    // 2. Inactive crowds plugin returns canonical inactive payload with live tick
+    let hooks_off = WorldPluginHooks.noop()
+    hooks_off.ask_query = mock_hook_inactive_ask
+    svc.plugins.set_world_hooks(hooks_off)
+    let .Some(.Ok(cq_off)) = svc.try_live_plugin_op("crowds.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert cq_off == "{\"active\":false,\"ambient\":0,\"logical\":0,\"members\":0,\"tick\":3}"
+
+    // 3. Live vegetation.query: inactive when no vegetation snapshot stored, active with real DesktopPluginSet snapshot!
+    let .Some(.Ok(vq_off)) = svc.try_live_plugin_op("vegetation.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert vq_off == "{\"active\":false,\"flow\":null,\"progress\":null,\"status\":null,\"tick\":3}"
+
+    // Seed real pe_vegetation snapshot into live run's world_plugins_json and query live vegetation state!
+    let .Some(mr) = svc.runner.runs.remove(run_id) else { assert false; return }
+    let .Some(wproj) = mr.run.template() else { assert false; return }
+    let .Ok(vset) = world.PluginSet.start(pe_stock.DesktopPluginSet.new(), wproj, mr.run.state.seed, mr.run.state.play.terrain) else {
+        assert false; return
+    }
+    let vjson = world.PluginSet.states(vset).to_base64_json()
+    mr.run.state.play.external_native_states_json = vjson
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+    let .Some(.Ok(vq_on)) = svc.try_live_plugin_op("vegetation.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert vq_on.contains("\"active\":true") && vq_on.contains("\"tick\":3")
+    assert vq_on.contains("\"gpuInstances\":") && vq_on.contains("\"status\":{")
+    assert vq_on.contains("\"progress\":{") && vq_on.contains("\"flow\":{")
+
+    // 4. Grant enforcement: session without `.Execute` is rejected with `capability_denied`!
+    let prev_grants = svc.allowed_grants
+    svc.allowed_grants = pe_plugin.GrantSet.empty().with(.Read)
+    let .Some(.Err(cf)) = svc.try_live_plugin_op("crowds.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert cf.code == "capability_denied"
+    let .Some(.Err(vf)) = svc.try_live_plugin_op("vegetation.query", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else {
+        assert false; return
+    }
+    assert vf.code == "capability_denied"
+    svc.allowed_grants = prev_grants
 }

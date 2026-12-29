@@ -487,7 +487,7 @@ test "world_run_executes_npc_after_navigation_deterministically" {
 
 test "real pe_navigation.Sim + pe_npc.Sim co-execution with wall blocker and snapshot/seek" {
     let nav_cfg = "{\"cell\":0.5,\"bounds\":[-8,-8,8,8],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
-    let ents = ",{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1,5]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[3,1,0.5]}}}},{\"id\":\"guard\",\"name\":\"guard\",\"components\":{\"Transform\":{\"translation\":[0,0.9,1]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"raider\",\"name\":\"raider\",\"components\":{\"Transform\":{\"translation\":[0,0.9,5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let ents = ",{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1,5]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[3,1,0.5]}}}},{\"id\":\"guard\",\"name\":\"guard\",\"components\":{\"Transform\":{\"translation\":[0,0.9,1]},\"Body\":{\"kind\":\"kinematic\",\"sensor\":true,\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"raider\",\"name\":\"raider\",\"components\":{\"Transform\":{\"translation\":[0,0.9,5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
     let p = build_world_project("{\"navigation\":true,\"npc\":{\"probeEvery\":1}}", nav_cfg, ents)
 
     let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), RealNavNpcSet.new(), 42u32) else {
@@ -900,4 +900,202 @@ test "spots without an NPC plan use the live mesh, ray index and shared expansio
     assert run.digest() == before
     assert live_ring(run, 32768u64, checks) == closed
     assert live_ring(run, 32768u64, sight) == hidden
+}
+
+// ============================================================================
+// 6. W7-F3 Regression Tests: BVH Raycast, Real Hills Terrain, Offline NavProbe, O(1) Traces
+// ============================================================================
+
+test "npc_query_index_bvh_matches_bruteforce_with_tiebreak_and_limits" {
+    let phys = NpcPhysics.new()
+    // Two identical boxes at exact same distance on +X to test (distance total_cmp, id asc) tie-breaking!
+    phys.insert("box_b", NpcBody.static_box([1.0f32, 1.0f32, 1.0f32]), [4.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    phys.insert("box_a", NpcBody.static_box([1.0f32, 1.0f32, 1.0f32]), [4.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    for i in 0u32..36u32 {
+        let x = ((i % 6u32).to_f32() - 2.5f32) * 3.0f32
+        let z = ((i / 6u32).to_f32() - 2.5f32) * 3.0f32
+        let kind = i % 3u32
+        let body = if kind == 0u32 {
+            NpcBody.static_box([0.6f32, 1.2f32, 0.6f32])
+        } else if kind == 1u32 {
+            NpcBody.kinematic_sphere(0.75f32)
+        } else {
+            NpcBody.kinematic_capsule(0.4f32, 0.8f32)
+        }
+        phys.insert("body_${i}", body, [x, 1.0f32, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    let idx = phys.query_index()
+    assert !idx.bvh_nodes.is_empty()
+    let flat_t = NpcTerrain.flat()
+
+    // Verify exact tie-break ("box_a" before "box_b") at limit=1 and limit=2
+    let f1 = RayFilter { limit: 1u64, ignore: .None, sensors: false, terrain: false, layer: 1u32, mask: 0xffff_ffffu32 }
+    let tie1 = idx.ray(flat_t, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], 20.0f32, f1)
+    assert tie1.len() == 1u64 && tie1[0u64].id == "box_a"
+    let f2 = RayFilter { limit: 2u64, ignore: .None, sensors: false, terrain: false, layer: 1u32, mask: 0xffff_ffffu32 }
+    let tie2 = idx.ray(flat_t, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], 20.0f32, f2)
+    assert tie2.len() == 2u64 && tie2[0u64].id == "box_a" && tie2[1u64].id == "box_b"
+    assert tie2[0u64].distance == tie2[1u64].distance
+
+    // Exhaustive BVH vs brute-force linear check across 16 rays and limits 1, 2, 4
+    for r in 0u32..16u32 {
+        let ang = r.to_f32() * 0.3926991f32
+        let dir = [std.f32.cos(ang), 0.0f32, std.f32.sin(ang)]
+        let orig = [-8.0f32 * dir[0u64], 1.0f32, -8.0f32 * dir[2u64]]
+        // Independent brute-force scan across all bodies
+        let bf = Vec.new<RayHit>()
+        for bi in 0u64..idx.bodies.len() {
+            if ray_vs_indexed_body(idx.bodies[bi], idx.body_pos[bi], idx.body_qinv[bi], orig, dir, 30.0f32) is .Some(d) {
+                bf.push(RayHit { id: idx.bodies[bi].id.clone(), distance: d })
+            }
+        }
+        for i in 1u64..bf.len() {
+            let j = i
+            while j > 0u64 {
+                let a_d = bf[j - 1u64].distance
+                let b_d = bf[j].distance
+                let swap = a_d > b_d || (a_d == b_d && bf[j - 1u64].id > bf[j].id)
+                if swap {
+                    let tmp = RayHit { id: bf[j].id.clone(), distance: bf[j].distance }
+                    bf[j] = RayHit { id: bf[j - 1u64].id.clone(), distance: bf[j - 1u64].distance }
+                    bf[j - 1u64] = move tmp
+                    j -= 1u64
+                } else { break }
+            }
+        }
+        for lim in [1u64, 2u64, 4u64] {
+            let fl = RayFilter { limit: lim, ignore: .None, sensors: false, terrain: false, layer: 1u32, mask: 0xffff_ffffu32 }
+            let got = idx.ray(flat_t, orig, dir, 30.0f32, fl)
+            let want_n = if bf.len() < lim { bf.len() } else { lim }
+            std.test.assert_eq("bvh len r=${r} lim=${lim}", got.len(), want_n)
+            for k in 0u64..want_n {
+                std.test.assert_eq("bvh id r=${r} k=${k}", got[k].id, bf[k].id)
+                std.test.assert_eq("bvh dist r=${r} k=${k}", std.f32.to_bits(got[k].distance), std.f32.to_bits(bf[k].distance))
+            }
+        }
+    }
+}
+
+test "npc_world_terrain_hills_occlude_perception_and_spots_not_flattened" {
+    // Tall brushed hill ridge at [0, 0] (+6m) between watcher [-6, y, 0] and enemy [6, y, 0], ZERO box walls!
+    let ai_cfg = "{\"ambient\":0.5,\"profiles\":{\"sentry\":{\"range\":24,\"fov\":180,\"eye\":[0,1.2,0],\"forward\":[1,0,0],\"senseEvery\":1,\"decideEvery\":1}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"]}},\"targets\":{\"enemy\":{\"offset\":[0,1.0,0]}},\"spots\":{\"behind_hill\":{\"position\":[6,0,0],\"tags\":[\"test\"]},\"same_side\":{\"position\":[-4,0,0],\"tags\":[\"test\"]}}}"
+    let game_json = "{\"schema\":1,\"id\":\"hills-npc\",\"name\":\"HillsNpc\",\"scene\":\"main\",\"seed\":11,\"tickLimit\":120,\"rules\":\"game\",\"terrain\":{\"form\":\"hills\",\"elevation\":0.0,\"relief\":0.2,\"wavelength\":24,\"brushes\":[{\"center\":[0,0],\"radius\":4.0,\"core\":0.5,\"add\":6.0}]},\"environment\":{\"waterY\":-10},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"npc\":{\"probeEvery\":1,\"ai\":${ai_cfg}}}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,8,14]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[-6,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"enemy\",\"name\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[6,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    let proj = r.project.clone_project()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), RealNavNpcSet.new(), 11u32) else {
+        assert false; return
+    }
+    assert run.state.play.terrain.height(0.0f32, 0.0f32) > 4.0f32
+    assert run.step() is .Ok(_)
+
+    // Watcher MUST NOT see enemy through the 6m terrain ridge!
+    let at1 = world.PluginTick.at(1u32, 11u32, -10.0f32)
+    let .Ok(ag_j) = world.PluginSet.query(
+        run.plugins, "npc", "agent", "{\"id\":\"watcher\"}", at1, run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert ag_j.contains("\"visible\":[]")
+
+    // Live npc.spots lineOfSight from watcher sees same_side but is occluded from behind_hill by the terrain ridge!
+    let q_los = "{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"test\"]},\"criteria\":[{\"kind\":\"lineOfSight\",\"to\":\"watcher\",\"filter\":true}]}"
+    let .Ok(sp_j) = world.PluginSet.query(
+        run.plugins, "npc", "spots", q_los, at1, run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert sp_j.contains("\"returned\":1") && sp_j.contains("\"id\":\"same_side\"")
+}
+
+test "npc_offline_spots_uses_pe_walk_navprobe_matching_live_bit_for_bit" {
+    let author = NpcAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(author, mut creg)).is_ok()
+
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-8,-8,8,8],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let game_json = "{\"schema\":1,\"id\":\"nav-parity\",\"name\":\"NavParity\",\"scene\":\"main\",\"seed\":7,\"tickLimit\":120,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\"},\"environment\":{\"waterY\":-10},\"play\":{\"state\":{},\"controls\":{\"move\":false},\"navigation\":${nav_cfg},\"npc\":{\"ambient\":0.1,\"profiles\":{\"sentry\":{\"range\":20}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"]}},\"targets\":{\"enemy\":{\"offset\":[0,1,0]}}}},\"pluginConfigs\":{\"navigation\":true,\"npc\":true}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,8,14]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"pillar\",\"name\":\"pillar\",\"components\":{\"Transform\":{\"translation\":[0,1.5,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.2,1.5,1.2]}}}},{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[-4,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"enemy\",\"name\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[4,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"s1\",\"name\":\"s1\",\"components\":{\"Transform\":{\"translation\":[-2,0,3]},\"Spot\":{\"tags\":[\"tactical\"],\"snapToNav\":true}}},{\"id\":\"s2\",\"name\":\"s2\",\"components\":{\"Transform\":{\"translation\":[2,0,-3]},\"Spot\":{\"tags\":[\"tactical\"],\"snapToNav\":true}}}]}"
+
+    let files = pe_codec.SortedMap.new<str>()
+    let _ = files.insert("game.json", game_json.clone())
+    let _ = files.insert("scenes/main.scene.json", scene_json.clone())
+
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let rp = world.read_project(texts)
+    assert rp.issues.is_empty()
+    let .Ok(run) = world.Run.start_with(rp.project.clone_project(), "", world.StillModule.new(), RealNavNpcSet.new(), 7u32) else {
+        assert false; return
+    }
+    let at0 = world.PluginTick.at(0u32, 7u32, -10.0f32)
+
+    // Compare offline npc.spots vs live WorldPlugin.query("spots") on BOTH navRing and navGrid with tight navBudget=64!
+    let queries: [str; 2] = [
+        "{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"navRing\",\"center\":[0,0,0],\"minRadius\":2.0,\"maxRadius\":4.0,\"rings\":2,\"spokes\":8},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"pathCost\",\"max\":20,\"weight\":1.0},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"weight\":1.5}],\"navBudget\":64}",
+        "{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"navGrid\",\"center\":[0,0,0],\"halfExtent\":3.0,\"spacing\":1.5},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"pathCost\",\"max\":20,\"weight\":1.0}],\"navBudget\":64}",
+    ]
+    for qi in 0u64..2u64 {
+        let q = queries[qi]
+        let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+        let .Ok(off_raw) = run_author_with_files(author, creg, mut ctx, files, "npc.spots", "{\"query\":${q}}") else {
+            assert false; return
+        }
+        let .Ok(live_raw) = world.PluginSet.query(
+            run.plugins, "npc", "spots", q, at0, run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+        ) else { assert false; return }
+        let .Ok(ov) = try std.json.Value.parse(off_raw) else { assert false; return }
+        let .Ok(lv) = try std.json.Value.parse(live_raw) else { assert false; return }
+        std.test.assert_eq("offline vs live navExpansions qi=${qi}", ov.get_view("navExpansions"), lv.get_view("navExpansions"))
+        std.test.assert_eq("offline vs live budgetExhausted qi=${qi}", ov.get_view("budgetExhausted"), lv.get_view("budgetExhausted"))
+        std.test.assert_eq("offline vs live candidates qi=${qi}", ov.get_view("candidates"), lv.get_view("candidates"))
+    }
+}
+
+test "npc_without_tables_o1_trace_log_scaling_rollback_and_fork_parity" {
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let ai_cfg = "{\"ambient\":0.2,\"traceDepth\":32,\"profiles\":{\"sentry\":{\"range\":20,\"fov\":120,\"eye\":[0,1.2,0],\"forward\":[0,0,-1],\"senseEvery\":1,\"decideEvery\":1}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"],\"policy\":\"guard_ai\"}},\"targets\":{\"enemy\":{\"offset\":[0,1.0,0]}},\"policies\":{\"guard_ai\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"engage\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"engage\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"}]}}}"
+    let ents = ",{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[0,0.9,2]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"enemy\",\"name\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-6]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let p = build_world_project("{\"navigation\":true,\"npc\":{\"probeEvery\":1,\"ai\":${ai_cfg}}}", nav_cfg, ents)
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), RealNavNpcSet.new(), 21u32) else {
+        assert false; return
+    }
+
+    // Measure without_tables + take_tables at 2 ticks vs 20 ticks of accumulated trace history!
+    assert run.step_n(2u32) is .Ok(_)
+    let .Some(st2) = run.plugins.npc.take() else { assert false; return }
+    let b2 = std.perf.heap_allocs()
+    let .Some(copy2) = world.PluginServices.without_tables(st2) else { assert false; return }
+    world.PluginServices.take_tables(mut copy2, mut st2)
+    let alloc2 = std.perf.heap_allocs() - b2
+    world.PluginServices.take_tables(mut st2, mut copy2)
+    run.plugins.npc = .Some(move st2)
+
+    let snap2 = run.save_snapshot()
+    assert run.step_n(18u32) is .Ok(_)
+    let d20 = run.digest()
+    let .Some(st20) = run.plugins.npc.take() else { assert false; return }
+    let b20 = std.perf.heap_allocs()
+    let .Some(copy20) = world.PluginServices.without_tables(st20) else { assert false; return }
+    world.PluginServices.take_tables(mut copy20, mut st20)
+    let alloc20 = std.perf.heap_allocs() - b20
+    world.PluginServices.take_tables(mut st20, mut copy20)
+    run.plugins.npc = .Some(move st20)
+
+    // Trace log lives in NpcWorldTables (swapped O(1)), so heap allocs do NOT grow with trace history!
+    std.test.assert_eq("npc without_tables+take_tables O(1) across trace history", alloc2, alloc20)
+
+    // Backward restore & fork keep exact trace counts and bit-exact digests!
+    assert run.restore_snapshot(snap2) is .Ok(_)
+    let at2 = world.PluginTick.at(2u32, 21u32, -10.0f32)
+    let .Ok(tr2) = world.PluginSet.query(run.plugins, "npc", "traces", "{\"id\":\"watcher\"}", at2, run.state.play.terrain, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    let .Ok(.List { items: tr2_items }) = try std.json.Value.parse(tr2) else { assert false; return }
+    std.test.assert_eq("traces after rollback to tick 2", tr2_items.len(), 2u64)
+
+    let .Ok(branch) = run.fork(2u32) else { assert false; return }
+    assert branch.step_n(18u32) is .Ok(_)
+    std.test.assert_eq("fork bit-exact digest at tick 20", branch.digest(), d20)
 }

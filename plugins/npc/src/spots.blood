@@ -867,7 +867,7 @@ fn score_world_spots(
                 bodies.push(w.keeper.mesh().live_bodies(terrain, physics, []))
             }
         }
-        if criterion is .CoverFrom { .. } || criterion is .LineOfSight { .. } {
+        if criterion is .CoverFrom { .. } || criterion is .LineOfSight { .. } || criterion is .Exposure { .. } {
             if index is .None { index = .Some(physics.query_index()) }
         }
     }
@@ -1194,8 +1194,12 @@ priv fn score_spots(
         }
     }
 
-    // 2. Pre-resolve criteria targets & build shared QueryIndex
-    let shared_index = scene.physics.query_index()
+    // 2. Pre-resolve criteria targets & build shared QueryIndex (skip when live `ScoringWorld` already provides BVH!)
+    let shared_index = if live is .Some(_) {
+        NpcQueryIndex.empty(scene.physics.plane, scene.physics.terrain_layer)
+    } else {
+        scene.physics.query_index()
+    }
     let nav_expansions: u64 = 0u64
     let rays_used: u64 = 0u64
     let budget_exhausted = false
@@ -1480,9 +1484,15 @@ priv fn score_spots(
                 }
                 .Exposure { name, min, max, prefer, offset, filter, weight } => {
                     let sample = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
-                    let (exp, hit_lim) = point_exposure(
-                        cfg_opt, moved, scene, shared_index, actor_id, sample, mut rays_used, MAX_RAYS,
-                    )?
+                    let (exp, hit_lim) = match live {
+                        .Some(w) => point_exposure_world(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut rays_used, MAX_RAYS,
+                            w.index, w.physics, w.terrain,
+                        )?
+                        .None => point_exposure(
+                            cfg_opt, moved, scene, shared_index, actor_id, sample, mut rays_used, MAX_RAYS,
+                        )?
+                    }
                     if hit_lim { budget_exhausted = true }
                     let ok_lo = match min { .Some(lo) => exp >= lo, .None => true }
                     let ok_hi = match max { .Some(hi) => exp <= hi, .None => true }

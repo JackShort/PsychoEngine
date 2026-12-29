@@ -315,24 +315,40 @@ pub enum NpcLandform {
     Slope
 }
 
-@derive(Copy, Eq, Show)
 pub struct NpcTerrain {
     pub form: NpcLandform
     pub elevation: f32
     pub slope_x: f32
     pub slope_z: f32
+    pub world_terrain: Option<world.Terrain> = .None
 }
 
 pub fn NpcTerrain.flat() -> NpcTerrain {
-    NpcTerrain { form: .Flat, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+    NpcTerrain { form: .Flat, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32, world_terrain: .None }
 }
 
 pub fn NpcTerrain.void() -> NpcTerrain {
-    NpcTerrain { form: .Void, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+    NpcTerrain { form: .Void, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32, world_terrain: .None }
+}
+
+pub fn NpcTerrain.clone_terrain(t: NpcTerrain) -> NpcTerrain {
+    NpcTerrain {
+        form: t.form
+        elevation: t.elevation
+        slope_x: t.slope_x
+        slope_z: t.slope_z
+        world_terrain: match t.world_terrain {
+            .Some(wt) => .Some(wt.clone_terrain())
+            .None => .None
+        }
+    }
 }
 
 @deterministic
 pub fn NpcTerrain.height(t: NpcTerrain, x: f32, z: f32) -> f32 {
+    if t.world_terrain is .Some(wt) {
+        return wt.height(x, z)
+    }
     match t.form {
         .Void => 0.0f32
         .Flat => t.elevation
@@ -341,8 +357,56 @@ pub fn NpcTerrain.height(t: NpcTerrain, x: f32, z: f32) -> f32 {
 }
 
 @deterministic
+priv fn ray_vs_world_terrain(wt: world.Terrain, orig: pe_math.Vec3, dir: pe_math.Vec3, max_dist: f32) -> Option<f32> {
+    if wt.form is .Void || max_dist < 0.0f32 { return .None }
+    let ox = orig.x.to_f64(); let oy = orig.y.to_f64(); let oz = orig.z.to_f64()
+    let dx = dir.x.to_f64() * max_dist.to_f64()
+    let dy = dir.y.to_f64() * max_dist.to_f64()
+    let dz = dir.z.to_f64() * max_dist.to_f64()
+    let min_y = if oy < oy + dy { oy } else { oy + dy }
+    if min_y > wt.max_height_bound() + 1.0e-5 { return .None }
+    if wt.is_flat_plane() {
+        let elev = wt.elevation.to_f64()
+        let gap0 = oy - elev
+        if gap0 <= 1.0e-5 { return .Some(0.0f32) }
+        if dy >= 0.0 || gap0 + dy > 1.0e-5 { return .None }
+        let frac = pe_math.f64_min(gap0 / (-dy), 1.0)
+        return .Some(zero_f32((frac * max_dist.to_f64()).to_f32()))
+    }
+    let gap0 = oy - wt.height(orig.x, orig.z).to_f64()
+    if gap0 <= 1.0e-5 { return .Some(0.0f32) }
+    let level = std.f64.sqrt(dx * dx + dz * dz)
+    let raw_steps = std.f64.ceil(level / 0.10)
+    let steps: u64 = if raw_steps < 1.0 { 1u64 } else if raw_steps > 16384.0 { 16384u64 } else { raw_steps.to_u64() }
+    let lo = 0.0
+    for i in 1u64..(steps + 1u64) {
+        let hi = i.to_f64() / steps.to_f64()
+        let px = ox + dx * hi
+        let py = oy + dy * hi
+        let pz = oz + dz * hi
+        if py - wt.height(px.to_f32(), pz.to_f32()).to_f64() <= 1.0e-5 {
+            let a = lo
+            let b = hi
+            for _ in 0u64..28u64 {
+                let mid = (a + b) * 0.5
+                let mx = ox + dx * mid
+                let my = oy + dy * mid
+                let mz = oz + dz * mid
+                if my - wt.height(mx.to_f32(), mz.to_f32()).to_f64() <= 1.0e-5 { b = mid } else { a = mid }
+            }
+            return .Some(zero_f32((b * max_dist.to_f64()).to_f32()))
+        }
+        lo = hi
+    }
+    .None
+}
+
+@deterministic
 priv fn ray_vs_terrain(t: NpcTerrain, orig: pe_math.Vec3, dir: pe_math.Vec3, max_dist: f32) -> Option<f32> {
     if t.form is .Void { return .None }
+    if t.world_terrain is .Some(wt) {
+        return ray_vs_world_terrain(wt, orig, dir, max_dist)
+    }
     match t.form {
         .Flat => {
             // Plane y = elevation
@@ -563,22 +627,159 @@ pub struct RayFilter {
     pub mask: u32
 }
 
+@derive(Copy)
+priv struct NpcBvhNode {
+    min: [f32; 3]
+    max: [f32; 3]
+    left: u32
+    right: u32
+    count: u32
+}
+
 pub struct NpcQueryIndex {
     pub plane: Option<Plane>
     pub terrain_layer: u32
     pub bodies: Vec<NpcBodyEntry>
+    bvh_nodes: Vec<NpcBvhNode>
+    bvh_items: Vec<u32>
+    body_min: Vec<[f32; 3]>
+    body_max: Vec<[f32; 3]>
+    body_pos: Vec<[f32; 3]>
+    body_qinv: Vec<[f32; 4]>
+}
+
+pub fn NpcQueryIndex.empty(plane: Option<Plane> = .None, terrain_layer: u32 = 1u32) -> NpcQueryIndex {
+    NpcQueryIndex {
+        plane, terrain_layer
+        bodies: Vec.new<NpcBodyEntry>()
+        bvh_nodes: Vec.new<NpcBvhNode>()
+        bvh_items: Vec.new<u32>()
+        body_min: Vec.new<[f32; 3]>()
+        body_max: Vec.new<[f32; 3]>()
+        body_pos: Vec.new<[f32; 3]>()
+        body_qinv: Vec.new<[f32; 4]>()
+    }
+}
+
+@deterministic
+priv fn aabb_union(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    (
+        [
+            if a_min[0u64] < b_min[0u64] { a_min[0u64] } else { b_min[0u64] },
+            if a_min[1u64] < b_min[1u64] { a_min[1u64] } else { b_min[1u64] },
+            if a_min[2u64] < b_min[2u64] { a_min[2u64] } else { b_min[2u64] },
+        ],
+        [
+            if a_max[0u64] > b_max[0u64] { a_max[0u64] } else { b_max[0u64] },
+            if a_max[1u64] > b_max[1u64] { a_max[1u64] } else { b_max[1u64] },
+            if a_max[2u64] > b_max[2u64] { a_max[2u64] } else { b_max[2u64] },
+        ],
+    )
+}
+
+@deterministic
+priv fn build_npc_bvh(
+    mut nodes: Vec<NpcBvhNode>,
+    mut items: Vec<u32>,
+    bmin: [[f32; 3]],
+    bmax: [[f32; 3]],
+    start: u64,
+    end: u64,
+    depth: u32,
+) -> u32 {
+    let idx = nodes.len().to_u32()
+    let count = end - start
+    let nmin = bmin[items[start].to_u64()]
+    let nmax = bmax[items[start].to_u64()]
+    let cmin = [
+        (nmin[0u64] + nmax[0u64]) * 0.5f32,
+        (nmin[1u64] + nmax[1u64]) * 0.5f32,
+        (nmin[2u64] + nmax[2u64]) * 0.5f32,
+    ]
+    let cmax = cmin
+    for k in (start + 1u64)..end {
+        let bi = items[k].to_u64()
+        let lo = bmin[bi]
+        let hi = bmax[bi]
+        let u = aabb_union(nmin, nmax, lo, hi)
+        nmin = u.0; nmax = u.1
+        for ax in 0u64..3u64 {
+            let c = (lo[ax] + hi[ax]) * 0.5f32
+            if c < cmin[ax] { cmin[ax] = c }
+            if c > cmax[ax] { cmax[ax] = c }
+        }
+    }
+    if count <= 4u64 || depth >= 40u32 {
+        nodes.push(NpcBvhNode { min: nmin, max: nmax, left: start.to_u32(), right: 0u32, count: count.to_u32() })
+        return idx
+    }
+    let ext0 = cmax[0u64] - cmin[0u64]
+    let ext1 = cmax[1u64] - cmin[1u64]
+    let ext2 = cmax[2u64] - cmin[2u64]
+    let axis: u64 = if ext0 >= ext1 && ext0 >= ext2 { 0u64 } else if ext1 >= ext2 { 1u64 } else { 2u64 }
+    let split = (cmin[axis] + cmax[axis]) * 0.5f32
+    let mid = start
+    for k in start..end {
+        let bi = items[k].to_u64()
+        let c = (bmin[bi][axis] + bmax[bi][axis]) * 0.5f32
+        if c < split {
+            if k != mid { items.swap(k, mid) }
+            mid += 1u64
+        }
+    }
+    if mid == start || mid == end {
+        mid = start + count / 2u64
+    }
+    nodes.push(NpcBvhNode { min: nmin, max: nmax, left: 0u32, right: 0u32, count: 0u32 })
+    let lc = build_npc_bvh(mut nodes, mut items, bmin, bmax, start, mid, depth + 1u32)
+    let rc = build_npc_bvh(mut nodes, mut items, bmin, bmax, mid, end, depth + 1u32)
+    nodes[idx.to_u64()].left = lc
+    nodes[idx.to_u64()].right = rc
+    idx
 }
 
 pub fn NpcPhysics.query_index(p: NpcPhysics) -> NpcQueryIndex {
-    let bodies = Vec.with_capacity<NpcBodyEntry>(p.entries.len())
-    for i in 0u64..p.entries.len() {
+    let n = p.entries.len()
+    let bodies = Vec.with_capacity<NpcBodyEntry>(n)
+    let body_min = Vec.with_capacity<[f32; 3]>(n)
+    let body_max = Vec.with_capacity<[f32; 3]>(n)
+    let body_pos = Vec.with_capacity<[f32; 3]>(n)
+    let body_qinv = Vec.with_capacity<[f32; 4]>(n)
+    let bvh_items = Vec.with_capacity<u32>(n)
+    let eps = 1.0e-4f32
+    for i in 0u64..n {
         if p.entries.val_at_view(i) is .Some(e) {
             if e.enabled {
+                let bi = bodies.len().to_u32()
+                let pos = match p.plane {
+                    .Some(pl) => project_plane_f32(pl, e.translation)
+                    .None => e.translation
+                }
+                let qinv = safe_quat_f32(e.rotation).conjugate()
+                let (lo, hi) = shape_world_bounds(e.body.shape, pos, e.rotation)
+                body_min.push([lo[0u64] - eps, lo[1u64] - eps, lo[2u64] - eps])
+                body_max.push([hi[0u64] + eps, hi[1u64] + eps, hi[2u64] + eps])
+                body_pos.push(pos)
+                body_qinv.push([qinv.x, qinv.y, qinv.z, qinv.w])
+                bvh_items.push(bi)
                 bodies.push(e.clone_entry())
             }
         }
     }
-    NpcQueryIndex { plane: p.plane, terrain_layer: p.terrain_layer, bodies: move bodies }
+    let bvh_nodes = Vec.new<NpcBvhNode>()
+    if !bvh_items.is_empty() {
+        bvh_nodes = Vec.with_capacity<NpcBvhNode>(bvh_items.len() * 2u64)
+        let _ = build_npc_bvh(
+            mut bvh_nodes, mut bvh_items, body_min.view_of(), body_max.view_of(),
+            0u64, bvh_items.len(), 0u32,
+        )
+    }
+    NpcQueryIndex {
+        plane: p.plane, terrain_layer: p.terrain_layer, bodies: move bodies,
+        bvh_nodes: move bvh_nodes, bvh_items: move bvh_items,
+        body_min: move body_min, body_max: move body_max,
+        body_pos: move body_pos, body_qinv: move body_qinv,
+    }
 }
 
 @deterministic
@@ -653,19 +854,47 @@ priv fn ray_local_capsule(orig: pe_math.Vec3, dir: pe_math.Vec3, r: f32, hh: f32
 }
 
 @deterministic
-priv fn ray_vs_entry(
+@inline
+priv fn ray_aabb_tnear(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    inv_dir: [f32; 3],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    max_dist: f32,
+) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = max_dist
+    for ax in 0u64..3u64 {
+        let d = dir[ax]
+        let o = origin[ax]
+        if std.f32.abs(d) < 1.0e-8f32 {
+            if o < bmin[ax] || o > bmax[ax] { return .None }
+        } else {
+            let inv = inv_dir[ax]
+            let t1 = (bmin[ax] - o) * inv
+            let t2 = (bmax[ax] - o) * inv
+            let lo = if t1 <= t2 { t1 } else { t2 }
+            let hi = if t1 <= t2 { t2 } else { t1 }
+            if lo > tmin { tmin = lo }
+            if hi < tmax { tmax = hi }
+            if tmin > tmax { return .None }
+        }
+    }
+    .Some(tmin)
+}
+
+@deterministic
+@inline
+priv fn ray_vs_indexed_body(
     e: NpcBodyEntry,
-    plane: Option<Plane>,
+    body_pos: [f32; 3],
+    qinv_arr: [f32; 4],
     origin: [f32; 3],
     direction: [f32; 3],
     max_dist: f32,
 ) -> Option<f32> {
-    let body_pos = match plane {
-        .Some(pl) => project_plane_f32(pl, e.translation)
-        .None => e.translation
-    }
-    let q = safe_quat_f32(e.rotation)
-    let qinv = q.conjugate()
+    let qinv = pe_math.Quat.from_array(qinv_arr)
     let tv = pe_math.Vec3.from_array(body_pos)
     let lo = qinv.mul_vec3(pe_math.Vec3.from_array(origin).sub(tv))
     let ld = qinv.mul_vec3(pe_math.Vec3.from_array(direction))
@@ -673,6 +902,16 @@ priv fn ray_vs_entry(
         .Box { half_extents } => ray_local_box(lo, ld, half_extents, max_dist)
         .Sphere { radius } => ray_local_sphere(lo, ld, radius, max_dist)
         .Capsule { radius, half_height } => ray_local_capsule(lo, ld, radius, half_height, max_dist)
+    }
+}
+
+@deterministic
+@inline
+priv fn hit_before(d_a: f32, id_a: str, d_b: f32, id_b: str) -> bool {
+    match total_cmp_f32(d_a, d_b) {
+        .Less => true
+        .Greater => false
+        .Equal => pe_codec.cmp_str_bytes(id_a, id_b) is .Less
     }
 }
 
@@ -685,43 +924,108 @@ pub fn NpcQueryIndex.ray(
     distance: f32,
     filter: RayFilter,
 ) -> Vec<RayHit> {
-    let hits = Vec.new<RayHit>()
+    if filter.limit == 0u64 { return Vec.new<RayHit>() }
+    let cur_max = distance
+    let hits = Vec.with_capacity<RayHit>(if filter.limit <= 4u64 { filter.limit } else { 8u64 })
     if filter.terrain && !(terrain.form is .Void) && (idx.terrain_layer & filter.mask) != 0u32 && (idx.plane is .None) {
-        if ray_vs_terrain(terrain, pe_math.Vec3.from_array(origin), pe_math.Vec3.from_array(direction), distance) is .Some(t) {
+        if ray_vs_terrain(terrain, pe_math.Vec3.from_array(origin), pe_math.Vec3.from_array(direction), cur_max) is .Some(t) {
             hits.push(RayHit { id: GROUND_ID, distance: t })
+            if filter.limit == 1u64 { cur_max = t }
         }
     }
-    for i in 0u64..idx.bodies.len() {
-        let e = idx.bodies[i]
-        if !e.enabled { continue }
-        if !filter.sensors && e.body.sensor { continue }
-        if (e.body.layer & filter.mask) == 0u32 || (e.body.mask & filter.layer) == 0u32 { continue }
-        if filter.ignore is .Some(ig) {
-            if e.id == ig { continue }
-        }
-        if ray_vs_entry(e, idx.plane, origin, direction, distance) is .Some(t) {
-            hits.push(RayHit { id: e.id.clone(), distance: t })
-        }
+    if idx.bvh_nodes.is_empty() {
+        return hits
     }
-    // Sort by (distance total_cmp, id asc)
-    let n = hits.len()
-    let i: u64 = 1u64
-    while i < n {
-        let j = i
-        while j > 0u64 {
-            let dc = total_cmp_f32(hits[j - 1u64].distance, hits[j].distance)
-            let swap_needed = match dc {
-                .Greater => true
-                .Equal => pe_codec.cmp_str_bytes(hits[j - 1u64].id, hits[j].id) is .Greater
-                .Less => false
+    let inv_dir: [f32; 3] = [
+        if std.f32.abs(direction[0u64]) >= 1.0e-8f32 { 1.0f32 / direction[0u64] } else { 0.0f32 },
+        if std.f32.abs(direction[1u64]) >= 1.0e-8f32 { 1.0f32 / direction[1u64] } else { 0.0f32 },
+        if std.f32.abs(direction[2u64]) >= 1.0e-8f32 { 1.0f32 / direction[2u64] } else { 0.0f32 },
+    ]
+    if ray_aabb_tnear(origin, direction, inv_dir, idx.bvh_nodes[0u64].min, idx.bvh_nodes[0u64].max, cur_max) is .None {
+        return hits
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    let fast_cap = filter.limit <= 2u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = idx.bvh_nodes[stack[sp].to_u64()]
+        if ray_aabb_tnear(origin, direction, inv_dir, node.min, node.max, cur_max) is .None { continue }
+        if node.count > 0u32 {
+            let start = node.left.to_u64()
+            let end = start + node.count.to_u64()
+            for ii in start..end {
+                let bi = idx.bvh_items[ii].to_u64()
+                let e = idx.bodies[bi]
+                if !e.enabled { continue }
+                if !filter.sensors && e.body.sensor { continue }
+                if (e.body.layer & filter.mask) == 0u32 || (e.body.mask & filter.layer) == 0u32 { continue }
+                if filter.ignore is .Some(ig) {
+                    if e.id == ig { continue }
+                }
+                if ray_aabb_tnear(origin, direction, inv_dir, idx.body_min[bi], idx.body_max[bi], cur_max) is .None { continue }
+                if ray_vs_indexed_body(e, idx.body_pos[bi], idx.body_qinv[bi], origin, direction, cur_max) is .Some(t) {
+                    if fast_cap {
+                        if hits.len() < filter.limit {
+                            hits.push(RayHit { id: e.id.clone(), distance: t })
+                            if hits.len() == 2u64 && hit_before(hits[1u64].distance, hits[1u64].id, hits[0u64].distance, hits[0u64].id) {
+                                hits.swap(0u64, 1u64)
+                            }
+                            if hits.len() == filter.limit {
+                                cur_max = hits[filter.limit - 1u64].distance
+                            }
+                        } else {
+                            let last = filter.limit - 1u64
+                            if hit_before(t, e.id, hits[last].distance, hits[last].id) {
+                                hits[last] = RayHit { id: e.id.clone(), distance: t }
+                                if last == 1u64 && hit_before(hits[1u64].distance, hits[1u64].id, hits[0u64].distance, hits[0u64].id) {
+                                    hits.swap(0u64, 1u64)
+                                }
+                                cur_max = hits[last].distance
+                            }
+                        }
+                    } else {
+                        hits.push(RayHit { id: e.id.clone(), distance: t })
+                    }
+                }
             }
-            if !swap_needed { break }
-            hits.swap(j - 1u64, j)
-            j -= 1u64
+        } else {
+            let l_idx = node.left
+            let r_idx = node.right
+            let lt = ray_aabb_tnear(origin, direction, inv_dir, idx.bvh_nodes[l_idx.to_u64()].min, idx.bvh_nodes[l_idx.to_u64()].max, cur_max)
+            let rt = ray_aabb_tnear(origin, direction, inv_dir, idx.bvh_nodes[r_idx.to_u64()].min, idx.bvh_nodes[r_idx.to_u64()].max, cur_max)
+            match (lt, rt) {
+                (.Some(ld), .Some(rd)) => {
+                    // Push farther child first so nearer child pops first and tightens `cur_max` sooner.
+                    if ld <= rd {
+                        if sp < 64u64 { stack[sp] = r_idx; sp += 1u64 }
+                        if sp < 64u64 { stack[sp] = l_idx; sp += 1u64 }
+                    } else {
+                        if sp < 64u64 { stack[sp] = l_idx; sp += 1u64 }
+                        if sp < 64u64 { stack[sp] = r_idx; sp += 1u64 }
+                    }
+                }
+                (.Some(_), .None) => { if sp < 64u64 { stack[sp] = l_idx; sp += 1u64 } }
+                (.None, .Some(_)) => { if sp < 64u64 { stack[sp] = r_idx; sp += 1u64 } }
+                (.None, .None) => {}
+            }
         }
-        i += 1u64
     }
-    if hits.len() > filter.limit { hits.truncate(filter.limit) }
+    if !fast_cap {
+        // Sort by (distance total_cmp, id asc)
+        let n = hits.len()
+        let i: u64 = 1u64
+        while i < n {
+            let j = i
+            while j > 0u64 {
+                if !hit_before(hits[j].distance, hits[j].id, hits[j - 1u64].distance, hits[j - 1u64].id) { break }
+                hits.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        if hits.len() > filter.limit { hits.truncate(filter.limit) }
+    }
     hits
 }
 
@@ -1283,7 +1587,7 @@ pub fn NpcScene.clone_scene(s: NpcScene) -> NpcScene {
     let atmo: Option<NpcAtmosphere> = match s.atmosphere { .Some(a) => .Some(a.clone_atmo()), .None => .None }
     let wm: Option<NpcWalkMesh> = match s.walk_mesh { .Some(m) => .Some(m.clone_mesh()), .None => .None }
     NpcScene {
-        world_id: s.world_id.clone(), terrain: s.terrain, physics: s.physics.clone_physics(),
+        world_id: s.world_id.clone(), terrain: s.terrain.clone_terrain(), physics: s.physics.clone_physics(),
         poses: move poses, generations: move gens, actor_tags: move tags,
         weather: s.weather, atmosphere: move atmo, walk_mesh: move wm, has_levels: s.has_levels,
     }

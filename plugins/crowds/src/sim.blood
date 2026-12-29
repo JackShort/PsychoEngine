@@ -282,6 +282,10 @@ pub struct ObstacleReg {
     pub weight: f32
 }
 
+pub fn ObstacleReg.duplicate(o: ObstacleReg) -> ObstacleReg {
+    ObstacleReg { entity_id: o.entity_id.clone(), actor_key: o.actor_key, margin: o.margin, weight: o.weight }
+}
+
 /// Complete deterministic runtime state for `pe-crowds`.
 pub struct CrowdsState {
     // --- Authoritative state (serialized in canonical PECR v1 snapshot) ---
@@ -313,6 +317,12 @@ pub struct CrowdsState {
     pub gpu_district: Vec<[f32; 4]>
     pub gpu_draw_rows: Vec<u32>
     pub gpu_generation: u64
+
+    // --- O(1) per-tick table handoff flags (`copy_for_step` / `receive_tables`) ---
+    pub tables_omitted: bool = false
+    pub gpu_omitted: bool = false
+    pub grid_omitted: bool = false
+    pub grid_dirty: bool = false
 }
 
 pub fn CrowdsState.ensure_group(mut s: CrowdsState, gi: u64) {
@@ -1350,30 +1360,198 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     s.district = move district
     s.events = move events
     s.grid = SpatialGrid.with_capacity(if members_len > 1u64 { members_len - 1u64 } else { 1u64 })
+    s.tables_omitted = false
+    s.gpu_omitted = false
+    s.grid_omitted = false
+    s.grid_dirty = false
     steer_rebuild_derived(mut s)
 }
 
+/// Direct structural clone of `CrowdsState` (zero PECR snapshot/restore, zero JSON encode/parse).
 pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
-    let bytes = crowds_snapshot_bytes(s)
-    let out = CrowdsState.from_project(CrowdProjectView.empty(), CrowdsConfig.default(), s.world_seed) catch {
-        _ => return CrowdsState {
-            tick: s.tick, world_seed: s.world_seed, config: s.config.duplicate(),
-            max_members: s.max_members, max_groups: s.max_groups, max_points: s.max_points,
-            sequence: s.sequence, token: s.token, ids: Vec.new<u32>(),
-            reports: Vec.new<ContactReport>(), members: Vec.new<Member>(),
-            groups: Vec.new<Group>(), offsets: Vec.new<Offset>(),
-            points: Vec.new<InteractionPoint>(), obstacles: Vec.new<ObstacleReg>(),
-            planner: Planner.with_capacities(1u64, 1u64, 1u64, 1u32),
-            district: District.with_capacities(1u64, 1u64, 1u64, 1u32),
-            events: Vec.new<CrowdEvent>(), anchor: CrowdsWorldAnchor.zero(),
-            grid: SpatialGrid.default(), gpu_figures: Vec.new<[f32; 4]>(),
-            gpu_district: Vec.new<[f32; 4]>(), gpu_draw_rows: Vec.new<u32>(),
-            gpu_generation: s.gpu_generation,
+    let ids = if s.tables_omitted || s.ids.is_empty() {
+        Vec.new<u32>()
+    } else {
+        let v = Vec.with_capacity<u32>(s.ids.len()); v.append_copy(s.ids); v
+    }
+    let reports = Vec.with_capacity<ContactReport>(s.reports.len()); reports.append_copy(s.reports)
+    let members = Vec.with_capacity<Member>(s.members.len())
+    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
+    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
+    let offsets = Vec.with_capacity<Offset>(s.offsets.len()); offsets.append_copy(s.offsets)
+    let points = Vec.with_capacity<InteractionPoint>(s.points.len())
+    for i in 0u64..s.points.len() { points.push(s.points[i].duplicate()) }
+    let obstacles = if s.tables_omitted || s.obstacles.is_empty() {
+        Vec.new<ObstacleReg>()
+    } else {
+        let obs = Vec.with_capacity<ObstacleReg>(s.obstacles.len())
+        for i in 0u64..s.obstacles.len() { obs.push(s.obstacles[i].duplicate()) }
+        obs
+    }
+    let events = Vec.with_capacity<CrowdEvent>(s.events.len()); events.append_copy(s.events)
+    let gpu_figures = if s.gpu_omitted || s.gpu_figures.is_empty() {
+        Vec.new<[f32; 4]>()
+    } else {
+        let v = Vec.with_capacity<[f32; 4]>(s.gpu_figures.len()); v.append_copy(s.gpu_figures); v
+    }
+    let gpu_district = if s.gpu_omitted || s.gpu_district.is_empty() {
+        Vec.new<[f32; 4]>()
+    } else {
+        let v = Vec.with_capacity<[f32; 4]>(s.gpu_district.len()); v.append_copy(s.gpu_district); v
+    }
+    let gpu_draw_rows = if s.gpu_omitted || s.gpu_draw_rows.is_empty() {
+        Vec.new<u32>()
+    } else {
+        let v = Vec.with_capacity<u32>(s.gpu_draw_rows.len()); v.append_copy(s.gpu_draw_rows); v
+    }
+    CrowdsState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config: if s.tables_omitted { CrowdsConfig.default() } else { s.config.duplicate() }
+        max_members: s.max_members
+        max_groups: s.max_groups
+        max_points: s.max_points
+        sequence: s.sequence
+        token: s.token
+        ids: move ids
+        reports: move reports
+        members: move members
+        groups: move groups
+        offsets: move offsets
+        points: move points
+        obstacles: move obstacles
+        planner: s.planner.clone_planner()
+        district: s.district.clone_district()
+        events: move events
+        anchor: CrowdsWorldAnchor.zero()
+        grid: if s.grid_omitted { SpatialGrid.empty() } else { s.grid.clone_grid() }
+        gpu_figures: move gpu_figures
+        gpu_district: move gpu_district
+        gpu_draw_rows: move gpu_draw_rows
+        gpu_generation: s.gpu_generation
+        tables_omitted: s.tables_omitted
+        gpu_omitted: s.gpu_omitted
+        grid_omitted: s.grid_omitted
+        grid_dirty: s.grid_dirty
+    }
+}
+
+/// Lightweight per-tick copy omitting derived `anchor`/GPU buffers and spatial `grid` so
+/// `receive_tables` transfers them in O(1) via `std.mem.swap` (while keeping `config`/`ids`/`obstacles`
+/// self-contained so `Run.fork` / `PluginSet.duplicate` works cleanly even without `take_tables`).
+pub fn CrowdsState.copy_for_step(s: CrowdsState) -> CrowdsState {
+    let ids = Vec.with_capacity<u32>(s.ids.len()); ids.append_copy(s.ids)
+    let reports = Vec.with_capacity<ContactReport>(s.reports.len()); reports.append_copy(s.reports)
+    let members = Vec.with_capacity<Member>(s.members.len())
+    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
+    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
+    let offsets = Vec.with_capacity<Offset>(s.offsets.len()); offsets.append_copy(s.offsets)
+    let points = Vec.with_capacity<InteractionPoint>(s.points.len())
+    for i in 0u64..s.points.len() { points.push(s.points[i].duplicate()) }
+    let obstacles = Vec.with_capacity<ObstacleReg>(s.obstacles.len())
+    for i in 0u64..s.obstacles.len() { obstacles.push(s.obstacles[i].duplicate()) }
+    let events = Vec.with_capacity<CrowdEvent>(s.events.len()); events.append_copy(s.events)
+    CrowdsState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config: s.config.duplicate()
+        max_members: s.max_members
+        max_groups: s.max_groups
+        max_points: s.max_points
+        sequence: s.sequence
+        token: s.token
+        ids: move ids
+        reports: move reports
+        members: move members
+        groups: move groups
+        offsets: move offsets
+        points: move points
+        obstacles: move obstacles
+        planner: s.planner.clone_planner()
+        district: s.district.clone_district()
+        events: move events
+        anchor: CrowdsWorldAnchor.zero()
+        grid: SpatialGrid.empty()
+        gpu_figures: Vec.new<[f32; 4]>()
+        gpu_district: Vec.new<[f32; 4]>()
+        gpu_draw_rows: Vec.new<u32>()
+        gpu_generation: s.gpu_generation
+        tables_omitted: false
+        gpu_omitted: true
+        grid_omitted: true
+        grid_dirty: false
+    }
+}
+
+/// Transfers immutable `config`/`ids`/`obstacles`, `grid`, and GPU buffers in O(1) via swap.
+/// On rollback or checkpoint rewind (tick/dirty/generation mismatch), rebuilds `grid` and/or GPU
+/// buffers cleanly without any snapshot/restore or JSON work.
+pub fn CrowdsState.receive_tables(mut dst: CrowdsState, mut src: CrowdsState) {
+    if dst.tables_omitted && !src.tables_omitted {
+        std.mem.swap(mut dst.config, mut src.config)
+        std.mem.swap(mut dst.ids, mut src.ids)
+        std.mem.swap(mut dst.obstacles, mut src.obstacles)
+        dst.tables_omitted = false
+        src.tables_omitted = true
+    }
+    if dst.grid_omitted && !src.grid_omitted {
+        std.mem.swap(mut dst.grid, mut src.grid)
+        dst.grid_omitted = false
+        src.grid_omitted = true
+        if dst.tick != src.tick || src.grid_dirty {
+            steer_rebuild_grid_only(mut dst)
+        }
+        dst.grid_dirty = false
+    }
+    if dst.gpu_omitted && !src.gpu_omitted {
+        std.mem.swap(mut dst.gpu_figures, mut src.gpu_figures)
+        std.mem.swap(mut dst.gpu_district, mut src.gpu_district)
+        std.mem.swap(mut dst.gpu_draw_rows, mut src.gpu_draw_rows)
+        dst.gpu_omitted = false
+        src.gpu_omitted = true
+        if dst.gpu_generation != src.gpu_generation {
+            steer_rebuild_gpu_only(mut dst)
         }
     }
-    let _ = try crowds_restore_bytes(mut out, bytes.view_of())
-    out.gpu_generation = s.gpu_generation
-    out
+}
+
+/// Live committed `crowds.query` report matching `origin/main:plugins/crowds/src/author.rs::query_live` 1:1.
+pub fn CrowdsState.query_live_json(s: CrowdsState, args: std.json.Value, tick: u32) -> std.json.Value {
+    let group_report = match jget(args, "group") {
+        .Some(gv) => match j_as_f64(gv) {
+            .Some(f) => if f >= 0.0 && std.f64.floor(f) == f { inspect_group(s, f.to_u64()) } else { jnull() }
+            .None => jnull()
+        }
+        .None => jnull()
+    }
+    let stream_opt: Option<u64> = match jget(args, "stream") {
+        .Some(sv) => match j_as_f64(sv) {
+            .Some(f) => if f >= 0.0 && std.f64.floor(f) == f { .Some(f.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let pop_report = match stream_opt {
+        .Some(sid) => s.district.query_population(sid, tick)
+        .None => jnull()
+    }
+    let cross_report = match stream_opt {
+        .Some(sid) => s.district.query_crossing(sid, tick)
+        .None => jnull()
+    }
+    let o = JObj.new()
+    o.put("tick", ju32(tick))
+    o.put("active", jbool(s.config.active))
+    o.put("members", ju64(s.ids.len()))
+    o.put("figures", ju32(s.figure_count()))
+    o.put("logical", ju32(s.district.n))
+    o.put("ambient", ju32(s.district.ambient))
+    o.put("events", ju32(s.sequence))
+    o.put("group", group_report)
+    o.put("population", pop_report)
+    o.put("crossing", cross_report)
+    o.put("surface", s.planner.query_surface_info())
+    o.build()
 }
 
 impl pe_plugin.PluginState for CrowdsState {

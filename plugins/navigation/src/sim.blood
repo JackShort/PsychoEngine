@@ -39,42 +39,72 @@ pub fn WalkabilityGrid.clone_grid(g: WalkabilityGrid) -> WalkabilityGrid {
 }
 
 @deterministic
-pub fn WalkabilityGrid.from_mesh<G: pe_walk.Ground, X, B: pe_walk.WalkBodies + pe_walk.WalkQuestions<G, X>>(mesh: pe_walk.NavMesh, _terrain: G, _physics: B, profile: str) -> WalkabilityGrid fails { pe_walk.NavError } {
-    let layer = mesh.layer_view(profile)?
-    let g = layer.grid
-    let w = g.width
-    let h = g.height
+pub fn WalkabilityGrid.from_mesh<G: pe_walk.Ground, X, B: pe_walk.WalkBodies + pe_walk.WalkQuestions<G, X>>(mesh: pe_walk.NavMesh, terrain: G, physics: B, profile: str) -> WalkabilityGrid fails { pe_walk.NavError } {
+    let preview = pe_walk.Preview {
+        profile: profile.clone()
+        actor: .None
+        from: .None
+        to: .None
+        budget: .None
+        ceiling: .None
+        every_point: true
+        max_lines: 0u64
+    }
+    let report = mesh.overlay<G, X, B>(terrain, physics, preview)?
+    let w = report.width.to_u64()
+    let h = report.height.to_u64()
     let count = w * h
     let cells = Vec.filled<u8>(count, 0u8)
-    let height_offsets = Vec.with_capacity<u32>(count + 1u64)
-    let heights_mm = Vec.with_capacity<i32>(layer.spans.len())
-    height_offsets.push(0u32)
-    let col_mm = Vec.new<i32>()
-    for idx in 0u64..count {
-        col_mm.clear()
-        if idx < layer.columns.len() {
-            let cvec = layer.columns[idx]
-            for ci in 0u64..cvec.len() {
-                let sp = layer.spans[cvec[ci].to_u64()]
-                if sp.dead() { continue }
-                col_mm.push(pe_walk.round_f32_ties_away(sp.at[1u64] * 1000.0f32).to_i32())
-            }
+    let row_limit = if report.walkable_rows.len() < h { report.walkable_rows.len() } else { h }
+    for r in 0u64..row_limit {
+        let rb: [u8] = report.walkable_rows[r]
+        let col_limit = if rb.len() < w { rb.len() } else { w }
+        for c in 0u64..col_limit {
+            if rb[c] == 49u8 { cells[r * w + c] = 1u8 }
         }
-        if !col_mm.is_empty() {
-            cells[idx] = 1u8
-            for a in 1u64..col_mm.len() {
+    }
+    let has_heights = report.walkable == report.clear_points.len()
+    let height_offsets = Vec.new<u32>()
+    let heights_mm = Vec.new<i32>()
+    if has_heights && count > 0u64 {
+        let per_col = Vec.with_capacity<Vec<i32>>(count)
+        for _ in 0u64..count { per_col.push(Vec.new<i32>()) }
+        let min_x = report.bounds[0u64]
+        let min_z = report.bounds[1u64]
+        let max_x = report.bounds[2u64]
+        let max_z = report.bounds[3u64]
+        for i in 0u64..report.clear_points.len() {
+            let at = report.clear_points[i]
+            if at[0u64] < min_x || at[0u64] > max_x || at[2u64] < min_z || at[2u64] > max_z { continue }
+            let c_raw = ((at[0u64] - min_x) / report.spacing[0u64]).to_u64()
+            let r_raw = ((at[2u64] - min_z) / report.spacing[1u64]).to_u64()
+            let col = if c_raw >= w { w - 1u64 } else { c_raw }
+            let row = if r_raw >= h { h - 1u64 } else { r_raw }
+            per_col[row * w + col].push(pe_walk.round_f32_ties_away(at[1u64] * 1000.0f32).to_i32())
+        }
+        height_offsets = Vec.with_capacity<u32>(count + 1u64)
+        heights_mm = Vec.with_capacity<i32>(report.clear_points.len())
+        height_offsets.push(0u32)
+        for idx in 0u64..count {
+            let n = per_col[idx].len()
+            for a in 1u64..n {
                 let j = a
-                while j > 0u64 && col_mm[j] < col_mm[j - 1u64] { col_mm.swap(j, j - 1u64); j -= 1u64 }
+                while j > 0u64 && per_col[idx][j] < per_col[idx][j - 1u64] {
+                    per_col[idx].swap(j, j - 1u64)
+                    j -= 1u64
+                }
             }
-            for a in 0u64..col_mm.len() {
-                if a == 0u64 || col_mm[a] != col_mm[a - 1u64] { heights_mm.push(col_mm[a]) }
+            for a in 0u64..n {
+                if a == 0u64 || per_col[idx][a] != per_col[idx][a - 1u64] {
+                    heights_mm.push(per_col[idx][a])
+                }
             }
+            height_offsets.push(heights_mm.len().to_u32())
         }
-        height_offsets.push(heights_mm.len().to_u32())
     }
     WalkabilityGrid {
-        width: w.to_u32(), height: h.to_u32(), bounds: g.bounds, spacing: g.spacing,
-        cells: move cells, has_heights: true, height_offsets: move height_offsets, heights_mm: move heights_mm,
+        width: report.width, height: report.height, bounds: report.bounds, spacing: report.spacing,
+        cells: move cells, has_heights, height_offsets: move height_offsets, heights_mm: move heights_mm,
     }
 }
 

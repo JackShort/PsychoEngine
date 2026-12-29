@@ -293,3 +293,53 @@ test "ui_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     let status_after = world.WorldPlugin.query(plugin, state, "status", "{}", t1, terrain, OneUi.new(), phys, poses) catch { _ => "" }
     assert status_after == status_orig
 }
+
+test "ui_idle_post_physics_skips_recompute_when_static_and_runs_when_animated" {
+    // 1. Static CSS: idle ticks increment ui.tick/update_count in O(1) without bumping tree_stamp!
+    let static_ui = "{\"jsx\":\"function view(u){return <screen id='menu'><button id='go' onPress='start'>Go</button></screen>}\",\"css\":\"screen { display:flex; width:100%; height:100%; background:#12161c } button { width:160px; height:40px; background:#3b6ea5 }\"}"
+    let proj_static = make_ui_world_project("{\"ui\":{\"enabled\":true,\"initialScreen\":\"menu\"}}", static_ui, false)
+    let .Ok(run_s) = world.Run.start_with(proj_static, "", world.StillModule.new(), OneUi.new(), 5u32) else { assert false; return }
+    let stamp0 = match run_s.plugins.ui { .Some(st) => match st.session { .Some(sess) => sess.tree_stamp, .None => 0u64 }, .None => 0u64 }
+    assert stamp0 > 0u64
+    assert run_s.step_n(10u32) is .Ok(_)
+    let .Some(st_s) = run_s.plugins.ui else { assert false; return }
+    std.test.assert_eq("static ui tick", st_s.ui.tick, 10u32)
+    std.test.assert_eq("static ui update_count", st_s.ui.update_count, 10u64)
+    let .Some(sess_s) = st_s.session else { assert false; return }
+    assert !sess_s.has_animated_css
+    std.test.assert_eq("static ui skips layout/atlas on idle ticks", sess_s.tree_stamp, stamp0)
+
+    // 2. Animated CSS (@keyframes): post_physics DOES advance tree_stamp!
+    let anim_ui = "{\"jsx\":\"function view(u){return <screen id='menu'><box id='pulse'>Hi</box></screen>}\",\"css\":\"@keyframes fade { from { opacity: 0.2 } to { opacity: 1.0 } } screen { display:flex; width:100%; height:100% } #pulse { width:100px; height:40px; background:#3b6ea5; animation: fade 1s linear infinite }\"}"
+    let proj_anim = make_ui_world_project("{\"ui\":{\"enabled\":true,\"initialScreen\":\"menu\"}}", anim_ui, false)
+    let .Ok(run_a) = world.Run.start_with(proj_anim, "", world.StillModule.new(), OneUi.new(), 5u32) else { assert false; return }
+    let astamp0 = match run_a.plugins.ui { .Some(st) => match st.session { .Some(sess) => sess.tree_stamp, .None => 0u64 }, .None => 0u64 }
+    assert run_a.step_n(3u32) is .Ok(_)
+    let .Some(st_a) = run_a.plugins.ui else { assert false; return }
+    let .Some(sess_a) = st_a.session else { assert false; return }
+    assert sess_a.has_animated_css
+    assert sess_a.tree_stamp > astamp0
+}
+
+test "ui_replay_session_viewport_accepts_both_size_array_and_width_height" {
+    let st = build_ui_scaling_state(2u64)
+    let .Some(sess) = st.session.take() else { assert false; return }
+
+    // 1. Nested viewport.size array + scale + safeArea (matching pe_menu/src/trial.blood)
+    let ev1 = std.json.Value.parse("{\"type\":\"viewport\",\"viewport\":{\"size\":[800,600],\"scale\":2.0,\"safeArea\":[4,8,6,10]}}") catch { _ => { assert false; return } }
+    assert (try sess.dispatch_event(ev1, 0u64)).is_ok()
+    assert sess.viewport.size[0u64] == 800.0f32 && sess.viewport.size[1u64] == 600.0f32
+    assert sess.viewport.scale == 2.0f32
+    assert sess.viewport.safe_area[0u64] == 4.0f32 && sess.viewport.safe_area[1u64] == 8.0f32
+        && sess.viewport.safe_area[2u64] == 6.0f32 && sess.viewport.safe_area[3u64] == 10.0f32
+
+    // 2. Top-level size array
+    let ev2 = std.json.Value.parse("{\"type\":\"viewport\",\"size\":[640,480]}") catch { _ => { assert false; return } }
+    assert (try sess.dispatch_event(ev2, 1u64)).is_ok()
+    assert sess.viewport.size[0u64] == 640.0f32 && sess.viewport.size[1u64] == 480.0f32
+
+    // 3. Legacy {width, height} object
+    let ev3 = std.json.Value.parse("{\"type\":\"viewport\",\"viewport\":{\"width\":1024,\"height\":768}}") catch { _ => { assert false; return } }
+    assert (try sess.dispatch_event(ev3, 2u64)).is_ok()
+    assert sess.viewport.size[0u64] == 1024.0f32 && sess.viewport.size[1u64] == 768.0f32
+}

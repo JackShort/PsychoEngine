@@ -1764,15 +1764,21 @@ pub fn NpcStorage.evaluate_policies(mut st: NpcStorage, s: Scope) {
         }
     }
 
-    // Commit in canonical sorted agent ID order
+    // Commit in canonical sorted agent ID order (in-place O(N), zero remove+insert!)
+    let (akeys, avals) = pe_codec.SortedMap.into_parts(std.mem.replace(mut st.agents, pe_codec.SortedMap.new<AgentState>()))
+    let ai: u64 = 0u64
     let i: u64 = 0u64
     for res in move results {
         let id = active_ids[i]
         i += 1u64
-        let .Some(agent) = st.agents.remove(id) else { continue }
-        agent.cooldown_until = move res.cooldown_until
-        agent.view.policy = .Some(move res.cursor)
-        agent.pending_decision = move res.decision
-        let _ = st.agents.insert(id.clone(), move agent)
+        while ai < akeys.len() && (pe_codec.cmp_str_bytes(akeys[ai], id) is .Less) {
+            ai += 1u64
+        }
+        if ai < akeys.len() && akeys[ai] == id {
+            avals[ai].cooldown_until = move res.cooldown_until
+            avals[ai].view.policy = .Some(move res.cursor)
+            avals[ai].pending_decision = move res.decision
+        }
     }
+    st.agents = pe_codec.SortedMap.from_sorted<AgentState>(move akeys, move avals)
 }
