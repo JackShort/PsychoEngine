@@ -263,8 +263,6 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     }
     let .Some(new) = poses.val_at_view(place.to_u64()) else { return }
     let to = PoseLook.of(new)
-    // Without a saved pose, before_at is exactly new. The only
-    // remaining change can be the physics visibility mask.
     let hidden = poses.is_off(place.to_u64()) && to.visible
     if hidden { to.visible = false }
     let changed = hidden
@@ -276,9 +274,18 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
         moves = changed && from.visible && to.visible
         if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) }
     }
-    if changed || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
+    if !moves {
+        // A snap replaces both interpolation endpoints. The last picture
+        // can still be different, so wake any parts retaining that placement.
+        let next = to.state()
+        next.pieces = s.rows[k].pieces
+        if next != s.rows[k] {
+            s.rows[k] = next
+            changed = true
+        }
+    }
+    if changed || s.moves[k] { s.stir(k) }
     s.moves[k] = moves
-    if !moves { to.write_state(mut s.rows[k]) }
 }
 
 /// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
