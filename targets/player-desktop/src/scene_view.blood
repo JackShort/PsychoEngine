@@ -186,3 +186,213 @@ fn picture_rows(ctx: u64, size: [u32; 2]) -> Result<Vec<u8>, str> needs { pe.ffi
     }
     .Ok(move rgba)
 }
+
+// ---------------------------------------------------------------------------
+// Real-GPU Hardware `profile.gpu --dissect` (`WgpuRaw` Timestamps + Spine)
+// ---------------------------------------------------------------------------
+
+priv fn sv_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn sv_u64_le(b: [u8], at: u64) -> u64 {
+    sv_u32_le(b, at).to_u64() | (sv_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn sv_median(mut vals: Vec<f64>) -> f64 {
+    if vals.is_empty() { return 0.0f64 }
+    let n = vals.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if vals[j] < vals[i] {
+                let tmp = vals[i]
+                vals[i] = vals[j]
+                vals[j] = tmp
+            }
+        }
+    }
+    vals[n / 2u64]
+}
+
+priv fn sv_drain_hw_timings(ctx: u64) -> (f64, f64, bool) needs { pe.ffi.wgpu.WgpuRaw } {
+    let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    // Prefer `REQ_STAGE_INTERVALS` (`0xffffff05`), with fallback to `REQ_FRAME_SAMPLES` (`0xffffff01`).
+    let stage_frames = pe.ffi.wgpu.take_stage_intervals(ctx)
+    if !stage_frames.is_empty() {
+        let last = stage_frames[stage_frames.len() - 1u64]
+        let whole_ms = last.frame_span_ns.to_f64() * 1.0e-6f64
+        let fwd_ms = 0.0f64
+        for i in 0u64..last.passes.len() {
+            if last.passes[i].label == "sky and forward" {
+                fwd_ms += last.passes[i].duration_ns.to_f64() * 1.0e-6f64
+            }
+        }
+        if whole_ms > 0.0f64 {
+            return (whole_ms, if fwd_ms > 0.0f64 { fwd_ms } else { whole_ms }, true)
+        }
+    }
+    let scratch = Vec.filled<u8>(65536u64, 0u8)
+    let got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, pe.ffi.wgpu.REQ_FRAME_SAMPLES, mut scratch.items.slice_mut(0u64, 65536u64))
+    if got <= 0i64 { return (0.0f64, 0.0f64, false) }
+    let total = got.to_u64()
+    let off = 0u64
+    let best_whole = 0.0f64
+    let best_fwd = 0.0f64
+    while off + 16u64 <= total {
+        let valid = sv_u32_le(scratch.view_of(), off + 4u64)
+        let count = sv_u32_le(scratch.view_of(), off + 8u64)
+        let extra = sv_u32_le(scratch.view_of(), off + 12u64)
+        off += 16u64
+        let whole_ms = 0.0f64
+        if valid != 0u32 && extra == 16u32 && off + 16u64 <= total {
+            let s = sv_u64_le(scratch.view_of(), off)
+            let e = sv_u64_le(scratch.view_of(), off + 8u64)
+            if e >= s { whole_ms = (e - s).to_f64() * 1.0e-6f64 }
+        }
+        off += extra.to_u64()
+        let fwd_ms = 0.0f64
+        for _ in 0u32..count {
+            if off + 28u64 > total { break }
+            let start = sv_u64_le(scratch.view_of(), off + 8u64)
+            let end = sv_u64_le(scratch.view_of(), off + 16u64)
+            let sz = sv_u32_le(scratch.view_of(), off + 24u64).to_u64()
+            off += 28u64
+            if off + sz > total { break }
+            let label = std.text.from_utf8_lossy(scratch.view_of()[off..off + sz])
+            off += sz
+            if label == "sky and forward" && end >= start {
+                fwd_ms += (end - start).to_f64() * 1.0e-6f64
+            }
+        }
+        if whole_ms > 0.0f64 {
+            best_whole = whole_ms
+            best_fwd = if fwd_ms > 0.0f64 { fwd_ms } else { whole_ms }
+        }
+    }
+    (best_whole, best_fwd, best_whole > 0.0f64)
+}
+
+/// Runs real-GPU hardware timestamp dissection (`pe profile.gpu --dissect --gpu`) across either
+/// the canonical 8 `RenderToggles` ablations or a single custom toggle set, using `b.wgpu_ctx`
+/// hardware timestamps, `set_serialize_passes`, `Painter.set_render_toggles`, and `Painter.frame_spine_json()`.
+pub fn NativeGpuBackend.profile_gpu_dissect(
+    mut b: NativeGpuBackend,
+    picture: pe_render.Picture,
+    dissect: bool,
+    base_toggles: pe_render.RenderToggles,
+    frames_per_case: u32,
+) -> Result<str, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 {
+        return .Err("profile.gpu --gpu requires an active native WebGPU hardware backend")
+    }
+    let ctx = b.wgpu_ctx
+    let (w, h) = (picture.lens.width, picture.lens.height)
+    let frames = std.num.clamp(frames_per_case, 1u32, 32u32)
+    let _ = pe.ffi.wgpu.WgpuRaw.context_measure_gpu(ctx, 1u32)
+    defer {
+        let _ = pe.ffi.wgpu.set_serialize_passes(ctx, false)
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+
+    let cases: Vec<(str, pe_render.RenderToggles)> = if dissect {
+        pe_render.RenderToggles.dissect_cases_from(base_toggles)
+    } else {
+        [("custom", base_toggles)]
+    }
+    let samples = Vec.with_capacity<pe_render.GpuDissectSample>(cases.len())
+    let any_hw = false
+    for ci in 0u64..cases.len() {
+        let (case_name, toggles) = cases[ci]
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        let _ = pe.ffi.wgpu.set_serialize_passes(ctx, toggles.serialize_passes)
+        let _ = sv_drain_hw_timings(ctx)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(2u64 << 30u64))
+        let painter = match pe_render.Painter.open(mut k, picture, pe_render.PainterOptions { toggles }) {
+            .Ok(one) => move one
+            .Err(why) => return .Err("profile.gpu open (${case_name}): ${why}")
+        }
+        // Verify live `set_render_toggles` round-trip without leaking GPU leases
+        painter.set_render_toggles(mut k, toggles) catch {
+            _ => {
+                painter.leave(mut k)
+                return .Err("profile.gpu set_render_toggles (${case_name}) failed")
+            }
+        }
+
+        let w_vals = Vec.with_capacity<f64>(frames.to_u64())
+        let f_vals = Vec.with_capacity<f64>(frames.to_u64())
+        let last_disp = 0u64
+        let last_draws = 0u64
+        let spine_json = "{}"
+        let warmup: u32 = 2u32
+        let total_runs = frames + warmup
+        for fi in 0u32..total_runs {
+            let d0 = k.dev.stream.compute_dispatches
+            let r0 = k.dev.stream.draw_calls
+            let sent = match painter.next(mut k, picture, pe_render.Onset { cut: fi == 0u32, jitter: false }) {
+                .Ok(f) => f
+                .Err(why) => {
+                    painter.leave(mut k)
+                    return .Err("profile.gpu draw (${case_name}): ${why}")
+                }
+            }
+            let frame_disp = std.u32.saturating_sub(k.dev.stream.compute_dispatches, d0).to_u64()
+            let frame_draws = std.u32.saturating_sub(k.dev.stream.draw_calls, r0).to_u64()
+            let rep = send_and_wait(ctx, mut k)?
+            let _ = k.dev.complete_fence(sent)
+            let (wm, fm, hw_ok) = sv_drain_hw_timings(ctx)
+            if hw_ok { any_hw = true }
+            if fi >= warmup {
+                w_vals.push(wm)
+                f_vals.push(fm)
+                last_disp = if rep.compute_dispatches > 0u32 { rep.compute_dispatches.to_u64() } else { frame_disp }
+                last_draws = if rep.draw_calls > 0u32 { rep.draw_calls.to_u64() } else { frame_draws }
+            }
+            if fi + 1u32 == total_runs {
+                spine_json = painter.frame_spine_json()
+            }
+        }
+        painter.leave(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new()) catch {
+            e => return .Err("profile.gpu teardown (${case_name}): ${e}")
+        }
+        let _ = send_and_wait(ctx, mut k)?
+        let _ = k.dev.complete_fence(f_done)
+        let leaked = k.dev.leases.live_count()
+        samples.push(pe_render.GpuDissectSample {
+            case_name: case_name.clone()
+            toggles
+            ms: sv_median(mut w_vals)
+            forward_ms: sv_median(mut f_vals)
+            dispatches: last_disp
+            draw_calls: last_draws
+            leaked_leases: leaked
+            spine_json: move spine_json
+        })
+    }
+
+    let mode = if dissect { "dissect" } else { "single" }
+    let base_json = pe_render.format_gpu_dissect_json([w, h], frames, mode, base_toggles, samples.view_of())
+    let raw_bytes: [u8] = base_json
+    if raw_bytes.len() >= 2u64 && raw_bytes[raw_bytes.len() - 1u64] == 125u8 {
+        let prefix = std.text.from_utf8_lossy(raw_bytes[0u64..(raw_bytes.len() - 1u64)])
+        let tail = std.json.Writer.new()
+        tail.begin_object()
+        tail.field_bool("ok", true)
+        tail.field_bool("gpuMeasured", any_hw)
+        tail.field_str("backend", b.gpu_backend)
+        tail.field_str("adapter", b.gpu_adapter)
+        tail.end_object()
+        let extra = tail.finish()
+        let eb: [u8] = extra
+        if eb.len() >= 2u64 {
+            let inner = std.text.from_utf8_lossy(eb[1u64..eb.len()])
+            return .Ok("${prefix},${inner}")
+        }
+    }
+    .Ok(base_json)
+}

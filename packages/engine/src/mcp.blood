@@ -147,6 +147,20 @@ priv fn is_direct_plugin_command(srv: McpServer, svc: EngineService, pdef: pe_pl
     false
 }
 
+priv fn all_mcp_builtin_commands() -> Vec<CommandSpec> {
+    let cmds = all_core_commands()
+    cmds.push(profile_gpu_command_spec())
+    move cmds
+}
+
+priv fn mcp_dispatch_profile_gpu_fallback(args_json: str) -> Result<str, EngineFault> {
+    let (opts, project_dir, _) = parse_profile_gpu_args_json(args_json)?
+    if project_dir is .Some(_) {
+        return .Err(EngineFault.new("invalid_request", "profile.gpu with 'project' requires a native host (run via `pe mcp` or `pe profile.gpu --project <dir>`)"))
+    }
+    run_profile_gpu_json(opts)
+}
+
 /// A dynamically loaded tool belongs to the session whose schema was
 /// advertised. Fixed tools remain available on any explicitly named session.
 pub fn McpServer.direct_arguments(
@@ -154,6 +168,7 @@ pub fn McpServer.direct_arguments(
 ) -> Result<str, EngineFault> {
     if srv.filter_plugin_tools && !is_main_tool(name) && j_opt_str(args, "session") != srv.active_session {
         let domain = if plugins.commands.get_view(name) is .Some(def) { def.domain.clone() }
+        else if name == "profile.gpu" { "profile" }
         else if find_core_command(name) is .Some(c) { c.domain.clone() }
         else { "" }
         let fixed = false
@@ -161,6 +176,10 @@ pub fn McpServer.direct_arguments(
             if matches_domain_entry(item, name, domain) { fixed = true; break }
         }
         if !fixed { return .Err(EngineFault.new("invalid_request", "schema loaded for a different session. Attach or call by registry name")) }
+    }
+    if name == "profile.gpu" {
+        let _ = parse_profile_gpu_args_json(text)?
+        return .Ok(text.clone())
     }
     plugins.prepare_arguments(name, text)
 }
@@ -170,7 +189,7 @@ pub fn McpServer.is_direct_op(srv: McpServer, svc: EngineService, op_name: str) 
     if svc.plugins.commands.get_view(op_name) is .Some(def) {
         return is_direct_plugin_command(srv, svc, def)
     }
-    let cmds = all_core_commands()
+    let cmds = all_mcp_builtin_commands()
     for i in 0u64..cmds.len() {
         if cmds[i].name == op_name { return is_direct_command(srv, svc, cmds[i]) }
     }
@@ -229,7 +248,7 @@ priv fn McpServer.sync_after_call(mut srv: McpServer, svc: EngineService, op_nam
 /// Builds the full MCP `tools/list` array merging direct built-in tools, registered
 /// `AuthorPlugin` commands (from `svc.plugins.commands`), and the generic `call` tool!
 pub fn McpServer.list_tools_json(srv: McpServer, svc: EngineService) -> str {
-    let cmds = all_core_commands()
+    let cmds = all_mcp_builtin_commands()
     let jb = JsonOut.with_capacity(2048u64)
     jb.push_byte(91u8)
     let count: u64 = 0u64
@@ -545,6 +564,24 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
 
         // Route `call` generic dotted dispatcher
         if tool_name == "call" {
+            if j_opt_str(args_val, "name") == .Some("profile.gpu") {
+                let inner_args: str = match args_val.get_view("args") {
+                    .Some(av) if av.is_object() => std.json.encode<std.json.Value>(av)
+                    .None => "{}"
+                    _ => return .Some(rpc_ok(id_json, mcp_tool_result(EngineFault.new("invalid_request", "pass args as an object").to_envelope_json(tool_name), true)))
+                }
+                if parse_profile_gpu_args_json(inner_args) is .Err(f) {
+                    return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+                let outcome: Result<str, EngineFault> = match host(mut svc, "profile.gpu", inner_args, srv.active_session) {
+                    .Some(handled) => handled
+                    .None => mcp_dispatch_profile_gpu_fallback(inner_args)
+                }
+                return match outcome {
+                    .Ok(val) => .Some(rpc_ok(id_json, mcp_tool_result(val, false)))
+                    .Err(f) => .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
+                }
+            }
             let (op_name, final_args) = match svc.plugins.prepare_mcp_call(args_val) {
                 .Ok(pair) => move pair
                 .Err(f) => return .Some(rpc_ok(id_json, mcp_tool_result(f.to_envelope_json(tool_name), true)))
@@ -600,7 +637,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
         }
 
         // Check direct built-in commands
-        let builtins = all_core_commands()
+        let builtins = all_mcp_builtin_commands()
         for i in 0u64..builtins.len() {
             let c = builtins[i]
             if c.mcp_name() == tool_name && is_direct_command(srv, svc, c) {
@@ -610,7 +647,7 @@ priv fn McpServer.handle_one_hosted<P: pe_plugin.AuthorPlugin>(
                 }
                 let outcome = match host(mut svc, c.name, checked, srv.active_session) {
                     .Some(handled) => handled
-                    .None => svc.run(c.name, checked)
+                    .None => if c.name == "profile.gpu" { mcp_dispatch_profile_gpu_fallback(checked) } else { svc.run(c.name, checked) }
                 }
                 match outcome {
                     .Ok(val) => {

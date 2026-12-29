@@ -80,6 +80,22 @@ export class VideoSurfaceManager {
     return this._entries.has(id)
   }
 
+  ids() {
+    return Array.from(this._entries.keys())
+  }
+
+  /**
+   * Synchronizes every registered video surface to the deterministic cutscene tick.
+   */
+  syncAllToTick(tick, tickRateHz = 60, paused = false, skipped = false) {
+    const results = []
+    for (const id of this._entries.keys()) {
+      const r = this.syncToTick(id, tick, tickRateHz, paused, skipped)
+      if (r) results.push({ id, ...r })
+    }
+    return results
+  }
+
   /**
    * Registers an HTMLVideoElement source (URL string or pre-created video element)
    * usable for zero-copy `device.importExternalTexture({ source })` or 2D texture copies.
@@ -143,6 +159,7 @@ export class VideoSurfaceManager {
       widgetId: options.widgetId ?? '',
       entityId: options.entityId ?? '',
       materialSlot: options.materialSlot ?? 0,
+      targetTextureId: options.targetTextureId ?? 0,
       loop: Boolean(options.loop),
       startTick: Math.max(0, Math.trunc(Number(options.startTick) || 0)),
       driftToleranceSec: options.driftToleranceSec ?? this._defaultDriftToleranceSec,
@@ -203,6 +220,7 @@ export class VideoSurfaceManager {
       widgetId: options.widgetId ?? '',
       entityId: options.entityId ?? '',
       materialSlot: options.materialSlot ?? 0,
+      targetTextureId: options.targetTextureId ?? 0,
       loop: Boolean(options.loop),
       startTick: Math.max(0, Math.trunc(Number(options.startTick) || 0)),
       driftToleranceSec: this._defaultDriftToleranceSec,
@@ -507,6 +525,7 @@ export class VideoSurfaceManager {
       widgetId: entry.widgetId,
       entityId: entry.entityId,
       materialSlot: entry.materialSlot,
+      targetTextureId: entry.targetTextureId ?? 0,
       width,
       height,
       lastTick: entry.lastTick,

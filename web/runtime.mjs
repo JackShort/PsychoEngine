@@ -1,6 +1,11 @@
 // One local player per worker. No socket or authoring transport.
+import { VideoSurfaceManager } from './video.mjs'
 let Renderer, PlanarRenderer, pipelineBatch, compileLater, completing=null
 let fixedProducts=true
+const videoSurfaces = new VideoSurfaceManager()
+let videoPaused = false
+let videoSkipped = false
+let videoTickRateHz = 60
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
@@ -1307,6 +1312,11 @@ async function render(data) {
     send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=pictureTick
+  if(videoSurfaces.size>0){
+    const tickRate=Number(data.videoTickRateHz)||videoTickRateHz
+    videoSurfaces.syncAllToTick(pictureTick,tickRate,Boolean(data.videoPaused??videoPaused),Boolean(data.videoSkipped??videoSkipped))
+    renderer.presentVideoSurfaces?.(videoSurfaces,pictureTick)
+  }
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -1447,6 +1457,7 @@ async function handle(data) {
       return
     }
     case 'reset':
+      videoSurfaces.dispose()
       saveOpening.leave() // Or its run would take the place of the new one.
       try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
@@ -1477,6 +1488,38 @@ async function handle(data) {
       suspended=false
       send('recovered',{id,quality,tick:g.tick()})
       return
+    case 'video': {
+      const action=data.action||'sync'
+      try{
+        if(action==='open'&&data.trackId){
+          videoSurfaces.openVideoElement(data.trackId,data.source??data.url,data.options||{})
+          if(typeof data.tickRateHz==='number'&&data.tickRateHz>0)videoTickRateHz=data.tickRateHz
+          send('video',{id,action,trackId:data.trackId,stats:videoSurfaces.getStats(data.trackId)})
+        }else if(action==='openWebCodecs'&&data.trackId){
+          videoSurfaces.openWebCodecs(data.trackId,data.config||{},data.options||{})
+          send('video',{id,action,trackId:data.trackId,stats:videoSurfaces.getStats(data.trackId)})
+        }else if(action==='decodeChunk'&&data.trackId&&data.chunk){
+          const ok=videoSurfaces.decodeChunk(data.trackId,data.chunk)
+          send('video',{id,action,trackId:data.trackId,ok})
+        }else if(action==='pause'){
+          videoPaused=Boolean(data.paused)
+          send('video',{id,action,paused:videoPaused})
+        }else if(action==='skip'){
+          videoSkipped=Boolean(data.skipped)
+          send('video',{id,action,skipped:videoSkipped})
+        }else if(action==='close'&&data.trackId){
+          const closed=videoSurfaces.close(data.trackId)
+          send('video',{id,action,trackId:data.trackId,closed})
+        }else if(action==='dispose'){
+          videoSurfaces.dispose()
+          send('video',{id,action,disposed:true})
+        }else if(action==='stats'){
+          const all=videoSurfaces.ids().map(tid=>videoSurfaces.getStats(tid))
+          send('video',{id,action,tracks:all})
+        }
+      }catch(e){send('invalid',{id,reason:message(e)})}
+      return
+    }
   }
 }
 // A page whose graphics crashed twice is refused an adapter until it reloads,
@@ -1521,6 +1564,7 @@ async function recover(e,request){
 }
 function fatal(reason){
    suspended=true
+   videoSurfaces.dispose()
    saveOpening.leave()
    if (g) {try {checkpoint('recovery')}catch{}}
    send('error',{reason,tick:g?.tick()??0})

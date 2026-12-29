@@ -6,10 +6,96 @@
 // Zero external dependencies, zero `wasm-bindgen`, and strictly 0 host imports
 // required by the freestanding Venom `wasm32-unknown-unknown` binary.
 
+import { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds } from './video.mjs'
+export { VideoSurfaceManager, computeLetterboxRect, tickToPtsNs, tickToPtsSeconds }
+
 export const ABI_VERSION = 2
 export const HEADER_WORDS = 12
 export const OPCODE_COUNT = 36
 export const COMPILED_PLUGIN_COUNT = 15
+
+const WEB_UPSCALER_WGSL = /* wgsl */ `
+struct UpscaleParams {
+  in_size: vec2<u32>,
+  out_size: vec2<u32>,
+  jitter: vec2<f32>,
+  sharpness: f32,
+  flags: u32,
+};
+@group(0) @binding(0) var<uniform> params: UpscaleParams;
+@group(0) @binding(1) var color_tex: texture_2d<f32>;
+@group(0) @binding(2) var history_tex: texture_2d<f32>;
+@group(0) @binding(3) var motion_tex: texture_2d<f32>;
+@group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
+
+fn sample_bilinear_clamped(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<u32>) -> vec4<f32> {
+  let fdim = vec2<f32>(dims);
+  let p = clamp(uv * fdim - vec2<f32>(0.5), vec2<f32>(0.0), max(fdim - vec2<f32>(1.0), vec2<f32>(0.0)));
+  let i0 = vec2<i32>(floor(p));
+  let i1 = min(i0 + vec2<i32>(1), vec2<i32>(dims) - vec2<i32>(1));
+  let f = fract(p);
+  let c00 = textureLoad(tex, i0, 0);
+  let c10 = textureLoad(tex, vec2<i32>(i1.x, i0.y), 0);
+  let c01 = textureLoad(tex, vec2<i32>(i0.x, i1.y), 0);
+  let c11 = textureLoad(tex, i1, 0);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= params.out_size.x || gid.y >= params.out_size.y) { return; }
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(params.out_size);
+  let in_uv = clamp(uv - params.jitter / max(vec2<f32>(params.in_size), vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+  let cur = sample_bilinear_clamped(color_tex, in_uv, params.in_size);
+  let base_i = clamp(vec2<i32>(in_uv * vec2<f32>(params.in_size)), vec2<i32>(0), max(vec2<i32>(params.in_size) - vec2<i32>(1), vec2<i32>(0)));
+  let n0 = textureLoad(color_tex, clamp(base_i + vec2<i32>(-1, 0), vec2<i32>(0), vec2<i32>(params.in_size) - vec2<i32>(1)), 0).rgb;
+  let n1 = textureLoad(color_tex, clamp(base_i + vec2<i32>( 1, 0), vec2<i32>(0), vec2<i32>(params.in_size) - vec2<i32>(1)), 0).rgb;
+  let n2 = textureLoad(color_tex, clamp(base_i + vec2<i32>( 0,-1), vec2<i32>(0), vec2<i32>(params.in_size) - vec2<i32>(1)), 0).rgb;
+  let n3 = textureLoad(color_tex, clamp(base_i + vec2<i32>( 0, 1), vec2<i32>(0), vec2<i32>(params.in_size) - vec2<i32>(1)), 0).rgb;
+  let cmin = min(cur.rgb, min(min(n0, n1), min(n2, n3)));
+  let cmax = max(cur.rgb, max(max(n0, n1), max(n2, n3)));
+  var rgb = cur.rgb;
+  let temporal = (params.flags & 1u) != 0u;
+  let reset = (params.flags & 2u) != 0u;
+  if (temporal && !reset) {
+    let mv = textureLoad(motion_tex, base_i, 0).xy;
+    let prev_uv = uv - mv;
+    if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+      let hist = clamp(sample_bilinear_clamped(history_tex, prev_uv, params.out_size).rgb, cmin, cmax);
+      rgb = mix(hist, cur.rgb, 0.14);
+    }
+  }
+  let sharp = clamp(params.sharpness, 0.0, 1.0);
+  if (sharp > 0.001) {
+    let avg = (n0 + n1 + n2 + n3) * 0.25;
+    rgb = clamp(rgb + (rgb - avg) * (sharp * 0.45), vec3<f32>(0.0), vec3<f32>(65504.0));
+  }
+  textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(rgb, cur.a));
+}
+`
+
+const WEB_EXTERNAL_VIDEO_WGSL = /* wgsl */ `
+struct ExtVideoParams {
+  viewport_rect: vec4<f32>,
+  border_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> params: ExtVideoParams;
+@group(0) @binding(1) var video_tex: texture_external;
+@group(0) @binding(2) var video_samp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  let p = pts[i];
+  return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let r = params.viewport_rect;
+  let u = (in.uv.x - r.x) / max(r.z, 1e-5);
+  let v = (in.uv.y - r.y) / max(r.w, 1e-5);
+  if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return params.border_color; }
+  return textureSampleBaseClampToEdge(video_tex, video_samp, vec2<f32>(u, v));
+}
+`
 
 export const OP = Object.freeze({
   // Resource creation & lifecycle (1..=12)
@@ -75,6 +161,9 @@ export const OP = Object.freeze({
   SUBMIT_UNSEEN: 63,
   READBACK_LATER: 65,
   SCENE_READY: 68,
+  CREATE_UPSCALER: 69,
+  DISPATCH_UPSCALER: 70,
+  DESTROY_UPSCALER: 71,
 })
 
 export const FORMATS = Object.freeze([
@@ -1178,6 +1267,211 @@ function createGpuExecutor(device, options = {}) {
     readbacksByToken.set(token, entry)
   }
 
+  // Portable WebGPU temporal/spatial compute upscaler fallback for OP_CREATE/DISPATCH/DESTROY_UPSCALER (69..71)
+  const upscalers = new Map()
+  let upscalerPipe = null
+  let upscalerDummyMotion = null
+  let upscalerDummyMotionView = null
+
+  function ensureWebUpscalerPipe() {
+    if (upscalerPipe) return upscalerPipe
+    const mod = device.createShaderModule({ label: 'pe_web_upscaler', code: WEB_UPSCALER_WGSL })
+    upscalerPipe = device.createComputePipeline({
+      label: 'pe_web_upscaler_pipe',
+      layout: 'auto',
+      compute: { module: mod, entryPoint: 'main' },
+    })
+    upscalerDummyMotion = device.createTexture({
+      label: 'pe_web_upscaler_dummy_motion',
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    })
+    upscalerDummyMotionView = upscalerDummyMotion.createView()
+    return upscalerPipe
+  }
+
+  function destroyWebUpscaler(id) {
+    const inst = upscalers.get(id)
+    if (!inst) return
+    upscalers.delete(id)
+    try { inst.historyTex?.destroy() } catch {}
+    try { inst.stagingOut?.destroy() } catch {}
+    try { inst.paramsBuf?.destroy() } catch {}
+  }
+
+  function createWebUpscaler(id, cfg) {
+    destroyWebUpscaler(id)
+    const pipe = ensureWebUpscalerPipe()
+    const historyTex = device.createTexture({
+      label: `pe_upscaler_hist_${id}`,
+      size: { width: cfg.outW, height: cfg.outH, depthOrArrayLayers: 1 },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+    })
+    const stagingOut = device.createTexture({
+      label: `pe_upscaler_out_${id}`,
+      size: { width: cfg.outW, height: cfg.outH, depthOrArrayLayers: 1 },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    const paramsBuf = device.createBuffer({
+      label: `pe_upscaler_params_${id}`,
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    })
+    upscalers.set(id, {
+      ...cfg,
+      pipe,
+      historyTex,
+      historyView: historyTex.createView(),
+      stagingOut,
+      stagingOutView: stagingOut.createView(),
+      paramsBuf,
+      hasHistory: false,
+    })
+  }
+
+  function resolveTexView(resId, fallbackView = null) {
+    if (!resId) return fallbackView
+    const obj = resources.get(resId)
+    if (!obj) return fallbackView
+    if (typeof obj.createView === 'function') return obj.createView()
+    return obj
+  }
+
+  function dispatchWebUpscaler(id, args, passes) {
+    const inst = upscalers.get(id)
+    if (!inst) return
+    const colorObj = resources.get(args.colorTex)
+    const outObj = resources.get(args.outputTex)
+    if (!colorObj || !outObj) return
+    const colorView = typeof colorObj.createView === 'function' ? colorObj.createView() : colorObj
+    const motionView = resolveTexView(args.motionTex, upscalerDummyMotionView)
+    const isTemporal = inst.kind !== 1 && Boolean(args.motionTex)
+    const flags = (isTemporal ? 1 : 0) | ((args.reset || !inst.hasHistory) ? 2 : 0)
+    const u32 = new Uint32Array(8)
+    const f32v = new Float32Array(u32.buffer)
+    u32[0] = inst.inW >>> 0
+    u32[1] = inst.inH >>> 0
+    u32[2] = inst.outW >>> 0
+    u32[3] = inst.outH >>> 0
+    f32v[4] = Number.isFinite(args.jitterX) ? args.jitterX : 0
+    f32v[5] = Number.isFinite(args.jitterY) ? args.jitterY : 0
+    f32v[6] = Number.isFinite(args.sharpness) ? args.sharpness : 0.2
+    u32[7] = flags >>> 0
+    device.queue.writeBuffer(inst.paramsBuf, 0, u32)
+
+    const outCanStore = typeof outObj.createView === 'function' && (outObj.usage & GPUTextureUsage.STORAGE_BINDING) !== 0 && outObj.format === 'rgba16float'
+    const writeView = outCanStore ? outObj.createView() : inst.stagingOutView
+    const bg = device.createBindGroup({
+      layout: inst.pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: inst.paramsBuf } },
+        { binding: 1, resource: colorView },
+        { binding: 2, resource: inst.historyView },
+        { binding: 3, resource: motionView },
+        { binding: 4, resource: writeView },
+      ],
+    })
+    const enc = passes.encoder()
+    const cp = enc.beginComputePass({ label: 'pe_web_upscaler' })
+    cp.setPipeline(inst.pipe)
+    cp.setBindGroup(0, bg)
+    cp.dispatchWorkgroups(Math.ceil(inst.outW / 8), Math.ceil(inst.outH / 8), 1)
+    cp.end()
+    const srcTex = outCanStore ? outObj : inst.stagingOut
+    if (!outCanStore && typeof outObj.createView === 'function' && outObj.format === 'rgba16float') {
+      enc.copyTextureToTexture(
+        { texture: inst.stagingOut },
+        { texture: outObj },
+        { width: Math.min(inst.outW, outObj.width >>> 0), height: Math.min(inst.outH, outObj.height >>> 0), depthOrArrayLayers: 1 },
+      )
+    }
+    enc.copyTextureToTexture(
+      { texture: srcTex },
+      { texture: inst.historyTex },
+      { width: inst.outW, height: inst.outH, depthOrArrayLayers: 1 },
+    )
+    inst.hasHistory = true
+  }
+
+  // Browser <video>/WebCodecs external-texture presenter (`web/video.mjs`)
+  const videoManager = new VideoSurfaceManager()
+  const extVideoPipes = new Map()
+  let extVideoMod = null
+  let extVideoSampler = null
+  let extVideoParamsBuf = null
+
+  function ensureExtVideoPipe(targetFormat) {
+    const fmt = targetFormat || 'bgra8unorm'
+    let pipe = extVideoPipes.get(fmt)
+    if (pipe) return pipe
+    extVideoMod ??= device.createShaderModule({ label: 'pe_ext_video', code: WEB_EXTERNAL_VIDEO_WGSL })
+    extVideoSampler ??= device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    extVideoParamsBuf ??= device.createBuffer({
+      label: 'pe_ext_video_params',
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    })
+    pipe = device.createRenderPipeline({
+      label: `pe_ext_video_${fmt}`,
+      layout: 'auto',
+      vertex: { module: extVideoMod, entryPoint: 'vs' },
+      fragment: { module: extVideoMod, entryPoint: 'fs', targets: [{ format: fmt }] },
+      primitive: { topology: 'triangle-list' },
+    })
+    extVideoPipes.set(fmt, pipe)
+    return pipe
+  }
+
+  function presentExternalVideo(manager, id, targetOpts = {}) {
+    const mgr = manager ?? videoManager
+    const ext = mgr.acquireExternalTexture(id, device)
+    if (!ext) return false
+    const stats = mgr.getStats(id)
+    const dstView = targetOpts.view ?? getSwapchainView()
+    if (!dstView) return false
+    const dstW = Math.max(1, Number(targetOpts.width) || Number(options.context?.canvas?.width) || 1)
+    const dstH = Math.max(1, Number(targetOpts.height) || Number(options.context?.canvas?.height) || 1)
+    const fmt = targetOpts.format ?? options.presentationFormat ?? 'bgra8unorm'
+    const pipe = ensureExtVideoPipe(fmt)
+    const rect = targetOpts.rect ?? computeLetterboxRect(stats?.width || dstW, stats?.height || dstH, dstW, dstH)
+    const uniformData = new Float32Array([rect[0], rect[1], rect[2], rect[3], 0, 0, 0, 1])
+    device.queue.writeBuffer(extVideoParamsBuf, 0, uniformData)
+    const bg = device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: extVideoParamsBuf } },
+        { binding: 1, resource: ext },
+        { binding: 2, resource: extVideoSampler },
+      ],
+    })
+    const enc = device.createCommandEncoder({ label: 'pe_ext_video_present' })
+    const rp = enc.beginRenderPass({
+      label: 'pe_ext_video_pass',
+      colorAttachments: [{
+        view: dstView,
+        loadOp: targetOpts.clear === false ? 'load' : 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+      }],
+    })
+    rp.setPipeline(pipe)
+    rp.setBindGroup(0, bg)
+    rp.draw(3, 1, 0, 0)
+    rp.end()
+    device.queue.submit([enc.finish()])
+    return true
+  }
+
+  function copyVideoToTextureId(manager, id, textureResId, copyOpts = {}) {
+    const mgr = manager ?? videoManager
+    const tex = resources.get(textureResId)
+    if (!tex) return false
+    return mgr.copyToTexture2D(id, device, tex, copyOpts)
+  }
+
   function wide(op, at, end, cmds, f32, buf, payBase, uploadU8, passes) {
     const r = makeWideReaders(op, at, end, cmds, f32, buf, payBase, uploadU8)
     const { u, f, text, name, format } = r
@@ -1298,6 +1592,23 @@ function createGpuExecutor(device, options = {}) {
       }
       case OP.SCENE_READY:
         return
+      case OP.CREATE_UPSCALER: {
+        const id = u(), kind = u(), inW = Math.max(1, u()), inH = Math.max(1, u())
+        const outW = Math.max(1, u()), outH = Math.max(1, u())
+        const colorFmt = u(), depthFmt = u(), motionFmt = u(), mode = u()
+        createWebUpscaler(id, { kind, inW, inH, outW, outH, colorFmt, depthFmt, motionFmt, mode })
+        return
+      }
+      case OP.DISPATCH_UPSCALER: {
+        const id = u(), colorTex = u(), depthTex = u(), motionTex = u(), exposureTex = u(), outputTex = u()
+        const jitterX = f(), jitterY = f(), reset = u(), sharpness = f()
+        dispatchWebUpscaler(id, { colorTex, depthTex, motionTex, exposureTex, outputTex, jitterX, jitterY, reset, sharpness }, passes)
+        return
+      }
+      case OP.DESTROY_UPSCALER: {
+        destroyWebUpscaler(u())
+        return
+      }
       case OP.SUBMIT_UNSEEN:
         passes.submit()
         return
@@ -2021,6 +2332,15 @@ function createGpuExecutor(device, options = {}) {
     if (closed) return
     closed = true
     clearPresentedCapture()
+    for (const uid of Array.from(upscalers.keys())) destroyWebUpscaler(uid)
+    try { upscalerDummyMotion?.destroy() } catch {}
+    upscalerDummyMotion = null
+    upscalerDummyMotionView = null
+    upscalerPipe = null
+    videoManager.dispose()
+    try { extVideoParamsBuf?.destroy() } catch {}
+    extVideoParamsBuf = null
+    extVideoPipes.clear()
     if (tsSlots) {
       for (const slot of tsSlots) releaseQuerySlot(slot)
       tsSlots = null
@@ -2053,6 +2373,9 @@ function createGpuExecutor(device, options = {}) {
       sizePresentationCanvas(options.context?.canvas, w, h)
     },
     clearPresentedCapture,
+    videoManager,
+    presentExternalVideo,
+    copyVideoToTextureId,
     readPresentedPixels,
     resetTimings(tracesOnly, nextTimingGen, nextTraceGen) {
       if (!tracesOnly) timingGeneration = nextTimingGen ?? (timingGeneration + 1)
@@ -2458,6 +2781,9 @@ export function createGpuDriver(device, options = {}) {
     pipelineProgress: () => executor.pipelineProgress(),
     getSeenOpcodes: () => executor.getSeenOpcodes(),
     resourceCount: () => executor.resourceCount(),
+    videoManager: executor.videoManager,
+    presentExternalVideo: (mgr, id, opts) => executor.presentExternalVideo(mgr, id, opts),
+    copyVideoToTextureId: (mgr, id, texId, opts) => executor.copyVideoToTextureId(mgr, id, texId, opts),
     close,
   }
 }
@@ -6124,6 +6450,21 @@ export class Renderer {
   waitSubmitReady() { return this._driver?.waitSubmitReady?.() ?? null }
   flushSubmit() { return this._driver?.flushSubmit?.() ?? Promise.resolve() }
   submitPoolStats() { return this._driver?.poolStats?.() ?? null }
+  presentVideoSurfaces(manager, _tick = 0) {
+    const exec = this._driver?.executor ?? this._driver
+    if (!exec || !manager || manager.size === 0) return 0
+    let presented = 0
+    for (const id of manager.ids()) {
+      const st = manager.getStats(id)
+      if (!st || st.skipped) continue
+      if (st.targetMode === 'fullscreen') {
+        if (exec.presentExternalVideo?.(manager, id, { clear: true })) presented++
+      } else if (st.targetTextureId) {
+        if (exec.copyVideoToTextureId?.(manager, id, st.targetTextureId)) presented++
+      }
+    }
+    return presented
+  }
 
   free() {
     const handle = this._sessionHandle

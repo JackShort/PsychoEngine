@@ -2362,8 +2362,271 @@ priv fn pwe_solve_framing(
     (eye.add(shift), target.add(shift))
 }
 
+/// Deterministic C2 quintic gradient value noise for `CameraRig` `trauma` shake.
+priv fn pwe_rig_hash(n: i64, seed: u32) -> f32 {
+    let x = (n.to_u64() ^ (seed.to_u64() * 0x9e37_79b9_7f4a_7c15u64))
+    x = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    x = x ^ (x >> 31u64)
+    ((x & 0x00ff_ffffu64).to_f64() / 8388608.0 - 1.0).to_f32()
+}
+
+priv fn pwe_rig_perlin1d(t: f32, seed: u32) -> f32 {
+    let i0 = std.f32.floor(t).to_i64()
+    let f = t - i0.to_f32()
+    let u = f * f * f * (f * (f * 6.0f32 - 15.0f32) + 10.0f32)
+    let g0 = pwe_rig_hash(i0, seed) * f
+    let g1 = pwe_rig_hash(i0 + 1i64, seed) * (f - 1.0f32)
+    (g0 + (g1 - g0) * u) * 2.0f32
+}
+
+priv fn pwe_rig_catmull(p0: pe_math.Vec3, p1: pe_math.Vec3, p2: pe_math.Vec3, p3: pe_math.Vec3, t_in: f32) -> pe_math.Vec3 {
+    let t = pe_math.f32_clamp(t_in, 0.0f32, 1.0f32)
+    let d01 = pe_math.f32_max(p1.sub(p0).length(), 1.0e-4f32)
+    let d12 = pe_math.f32_max(p2.sub(p1).length(), 1.0e-4f32)
+    let d23 = pe_math.f32_max(p3.sub(p2).length(), 1.0e-4f32)
+    let t0 = 0.0f32
+    let t1 = t0 + std.f32.sqrt(d01)
+    let t2 = t1 + std.f32.sqrt(d12)
+    let t3 = t2 + std.f32.sqrt(d23)
+    let u = t1 + (t2 - t1) * t
+    let a1 = p0.scale((t1 - u) / (t1 - t0)).add(p1.scale((u - t0) / (t1 - t0)))
+    let a2 = p1.scale((t2 - u) / (t2 - t1)).add(p2.scale((u - t1) / (t2 - t1)))
+    let a3 = p2.scale((t3 - u) / (t3 - t2)).add(p3.scale((u - t2) / (t3 - t2)))
+    let b1 = a1.scale((t2 - u) / (t2 - t0)).add(a2.scale((u - t0) / (t2 - t0)))
+    let b2 = a2.scale((t3 - u) / (t3 - t1)).add(a3.scale((u - t1) / (t3 - t1)))
+    b1.scale((t2 - u) / (t2 - t1)).add(b2.scale((u - t1) / (t2 - t1)))
+}
+
+priv fn pwe_rig_vec3(v: std.json.Value, key: str, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    match pwe_j_get(v, key) {
+        .Some(.List { items }) if items.len() >= 3u64 => pe_math.Vec3.new(
+            (items[0u64].as_f64() ?? fallback.x.to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? fallback.y.to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? fallback.z.to_f64()).to_f32(),
+        )
+        _ => fallback
+    }
+}
+
+priv fn pwe_rig_dolly_fetch(pts: [pe_math.Vec3], closed: bool, idx: i64) -> pe_math.Vec3 {
+    let n_i64 = pts.len().to_i64()
+    if closed {
+        let m = ((idx % n_i64) + n_i64) % n_i64
+        return pts[m.to_u64()]
+    }
+    if idx < 0i64 { return pts[0u64].scale(2.0f32).sub(pts[1u64]) }
+    if idx >= n_i64 { return pts[(n_i64 - 1i64).to_u64()].scale(2.0f32).sub(pts[(n_i64 - 2i64).to_u64()]) }
+    pts[idx.to_u64()]
+}
+
+priv fn pwe_rig_dolly_eval_at(pts: [pe_math.Vec3], closed: bool, segs: u64, un: f32) -> pe_math.Vec3 {
+    let uc = pe_math.f32_clamp(un, 0.0f32, 1.0f32)
+    let sc = uc * segs.to_f32()
+    let si = std.f32.floor(sc).to_u64()
+    if si >= segs { si = segs - 1u64 }
+    let lt = pe_math.f32_clamp(sc - si.to_f32(), 0.0f32, 1.0f32)
+    let s64 = si.to_i64()
+    pwe_rig_catmull(
+        pwe_rig_dolly_fetch(pts, closed, s64 - 1i64),
+        pwe_rig_dolly_fetch(pts, closed, s64),
+        pwe_rig_dolly_fetch(pts, closed, s64 + 1i64),
+        pwe_rig_dolly_fetch(pts, closed, s64 + 2i64),
+        lt,
+    )
+}
+
+priv fn pwe_rig_eval_dolly(dolly: std.json.Value, u_in: f32) -> Option<(pe_math.Vec3, pe_math.Vec3, f32)> {
+    let .Some(.List { items: wps }) = pwe_j_get(dolly, "waypoints") else { return .None }
+    if wps.len() < 2u64 { return .None }
+    let pts = Vec.with_capacity<pe_math.Vec3>(wps.len())
+    let banks = Vec.with_capacity<f32>(wps.len())
+    for i in 0u64..wps.len() {
+        let w = wps[i]
+        let p = match w {
+            .List { items } if items.len() >= 3u64 => pe_math.Vec3.new(
+                (items[0u64].as_f64() ?? 0.0).to_f32(),
+                (items[1u64].as_f64() ?? 0.0).to_f32(),
+                (items[2u64].as_f64() ?? 0.0).to_f32(),
+            )
+            _ => pwe_rig_vec3(w, "position", pe_math.Vec3.zero())
+        }
+        pts.push(p)
+        banks.push(pwe_j_f32(w, "bankRad", pwe_j_f32(w, "bank", 0.0f32)))
+    }
+    let closed = pwe_j_bool(dolly, "closed", false)
+    let curve = pwe_j_str(dolly, "speedCurve") ?? "smootherStep"
+    let u0 = pe_math.f32_clamp(u_in, 0.0f32, 1.0f32)
+    let u = if curve == "linear" { u0 }
+        else if curve == "smoothStep" { u0 * u0 * (3.0f32 - 2.0f32 * u0) }
+        else { u0 * u0 * u0 * (u0 * (u0 * 6.0f32 - 15.0f32) + 10.0f32) }
+    let segs = if closed { pts.len() } else { pts.len() - 1u64 }
+    let pv = pts.view_of()
+    let pos = pwe_rig_dolly_eval_at(pv, closed, segs, u)
+    let eps = 0.002f32
+    let p_prev = pwe_rig_dolly_eval_at(pv, closed, segs, pe_math.f32_max(u - eps, 0.0f32))
+    let p_next = pwe_rig_dolly_eval_at(pv, closed, segs, pe_math.f32_min(u + eps, 1.0f32))
+    let tang = p_next.sub(p_prev).normalize_or_zero()
+    let sc = u * segs.to_f32()
+    let bi = std.f32.floor(sc).to_u64()
+    if bi >= segs { bi = segs - 1u64 }
+    let blt = pe_math.f32_clamp(sc - bi.to_f32(), 0.0f32, 1.0f32)
+    let b0 = banks[bi % pts.len()]
+    let b1 = banks[(bi + 1u64) % pts.len()]
+    let authored_bank = b0 + (b1 - b0) * blt
+    let auto_bank = pwe_j_f32(dolly, "autoBankFactor", 0.35f32)
+    let acc = p_next.sub(pos.scale(2.0f32)).add(p_prev).scale(1.0f32 / (eps * eps))
+    let up = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let lat = tang.cross(up).normalize_or_zero()
+    let curv_bank = pe_math.f32_clamp(acc.dot(lat) * 0.02f32 * auto_bank, -0.55f32, 0.55f32)
+    .Some((pos, tang, authored_bank + curv_bank))
+}
+
+/// Evaluates declarative `shot.rig` (`CameraRig`: `dolly`, `crane`, `focusPuller`, `trauma`) cleanly
+/// on top of base shot pose `(eye, target, fov, roll_rad)` and returns updated
+/// `(eye, target, fov, roll_rad, rig_focus_opt, rig_aperture_opt)`.
+priv fn pwe_apply_camera_rig(
+    proj: world.Project,
+    sh: std.json.Value,
+    eval_frame: f32,
+    shot_r0: f32,
+    shot_r1: f32,
+    eye_in: pe_math.Vec3,
+    target_in: pe_math.Vec3,
+    fov_in: f32,
+    roll_in: f32,
+) -> (pe_math.Vec3, pe_math.Vec3, f32, f32, Option<f32>, Option<f32>) {
+    let .Some(rig) = pwe_j_get(sh, "rig") else {
+        return (eye_in, target_in, fov_in, roll_in, .None, .None)
+    }
+    let eye = eye_in
+    let target = target_in
+    let fov = fov_in
+    let roll_rad = roll_in
+    let span = pe_math.f32_max(shot_r1 - shot_r0, 1.0f32)
+    let u = pe_math.f32_clamp((eval_frame - shot_r0) / span, 0.0f32, 1.0f32)
+    let rig_time_s = (eval_frame - shot_r0) / 60.0f32
+
+    // 1. Dolly Rail (`rig.dolly`)
+    if pwe_j_get(rig, "dolly") is .Some(dolly) && dolly.is_object() {
+        let du = match pwe_j_get(dolly, "progress") {
+            .Some(pv) => pwe_eval_track_f32(pv, eval_frame, u)
+            .None => u
+        }
+        if pwe_rig_eval_dolly(dolly, du) is .Some((dpos, dtang, dbank)) {
+            eye = dpos
+            roll_rad += dbank
+            if pwe_j_bool(dolly, "lookAlongRail", false) && dtang.length() > 1.0e-4f32 {
+                let look_ahead = pe_math.f32_max(pwe_j_f32(dolly, "lookAheadMeters", 6.0f32), 0.5f32)
+                target = eye.add(dtang.scale(look_ahead))
+            }
+        }
+    }
+
+    // 2. Jib / Crane Arm (`rig.crane`): pedestal + turret yaw + boom pitch + telescoping arm FK
+    if pwe_j_get(rig, "crane") is .Some(crane) && crane.is_object() {
+        let base = if pwe_j_get(rig, "dolly") is .Some(_) { eye } else { pwe_rig_vec3(crane, "base", eye) }
+        let ped_h = match pwe_j_get(crane, "pedestalHeight") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 1.5f32)
+            .None => pwe_j_f32(crane, "pedestal", 1.5f32)
+        }
+        let yaw_deg = match pwe_j_get(crane, "yawDeg") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 0.0f32)
+            .None => pwe_j_f32(crane, "yaw", 0.0f32)
+        }
+        let pitch_deg = match pwe_j_get(crane, "pitchDeg") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 15.0f32)
+            .None => pwe_j_f32(crane, "pitch", 15.0f32)
+        }
+        let arm_len = match pwe_j_get(crane, "armLength") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 4.0f32)
+            .None => pwe_j_f32(crane, "length", 4.0f32)
+        }
+        let d2r = std.f32.PI / 180.0f32
+        let yaw = yaw_deg * d2r
+        let pitch = pitch_deg * d2r
+        let pivot = base.add(pe_math.Vec3.new(0.0f32, ped_h, 0.0f32))
+        let cp = std.f32.cos(pitch)
+        let tip = pe_math.Vec3.new(std.f32.sin(yaw) * cp, std.f32.sin(pitch), std.f32.cos(yaw) * cp).scale(arm_len)
+        eye = pivot.add(tip)
+        let dutch_deg = match pwe_j_get(crane, "headRollDeg") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 0.0f32)
+            .None => pwe_j_f32(crane, "dutchDeg", 0.0f32)
+        }
+        if pwe_j_bool(crane, "stabilizeHead", true) {
+            roll_rad = dutch_deg * d2r
+        } else {
+            roll_rad += dutch_deg * d2r
+        }
+    }
+
+    // Optional rig aim target (`rig.aimAt` entity id)
+    if pwe_j_str(rig, "aimAt") is .Some(aid) {
+        if pwe_find_entity_pos(proj, aid) is .Some(ap) { target = ap }
+    }
+
+    // 3. Auto Focus-Puller (`rig.focusPuller`) with spring-lag & lens breathing
+    let rig_focus_opt: Option<f32> = .None
+    let rig_ap_opt: Option<f32> = .None
+    if pwe_j_get(rig, "focusPuller") is .Some(fp) && fp.is_object() {
+        let target_dist = pe_math.f32_max(eye.distance(target), 0.15f32)
+        if pwe_j_str(fp, "targetEntity") is .Some(feid) {
+            if pwe_find_entity_pos(proj, feid) is .Some(ep) {
+                target_dist = pe_math.f32_max(eye.distance(ep), 0.15f32)
+            }
+        }
+        let init_focus = pwe_j_f32(fp, "initialFocusMeters", target_dist)
+        let omega = pe_math.f32_max(pwe_j_f32(fp, "stiffness", 8.0f32), 0.5f32)
+        let decay = std.f32.exp(-omega * pe_math.f32_max(rig_time_s, 0.0f32))
+        let focus_m = target_dist + (init_focus - target_dist) * (1.0f32 + omega * rig_time_s) * decay
+        rig_focus_opt = .Some(pe_math.f32_clamp(focus_m, 0.1f32, 10000.0f32))
+        if pwe_j_get(fp, "aperture") is .Some(_) {
+            rig_ap_opt = .Some(pe_math.f32_clamp(pwe_j_f32(fp, "aperture", 2.8f32), 0.7f32, 64.0f32))
+        }
+        let breath = pwe_j_f32(fp, "breathingFactor", 0.0f32)
+        if breath > 0.0f32 {
+            fov = pe_math.f32_clamp(fov * (1.0f32 + breath * (1.0f32 / pe_math.f32_max(focus_m, 0.5f32))), 5.0f32, 155.0f32)
+        }
+    }
+
+    // 4. Deterministic Perlin-Trauma Camera Shake (`rig.trauma`)
+    if pwe_j_get(rig, "trauma") is .Some(tr) && tr.is_object() {
+        let base_trauma = match pwe_j_get(tr, "level") {
+            .Some(v) => pwe_eval_track_f32(v, eval_frame, 0.0f32)
+            .None => pwe_j_f32(tr, "trauma", 0.0f32)
+        }
+        let decay_rate = pe_math.f32_max(pwe_j_f32(tr, "decayPerSec", 0.0f32), 0.0f32)
+        let eff_t = pe_math.f32_clamp(base_trauma - decay_rate * pe_math.f32_max(rig_time_s, 0.0f32), 0.0f32, 1.0f32)
+        let shake = eff_t * eff_t
+        if shake > 1.0e-5f32 {
+            let freq = pe_math.f32_max(pwe_j_f32(tr, "frequencyHz", 9.0f32), 0.5f32)
+            let seed = pwe_j_u32(tr, "seed", 1337u32)
+            let st = rig_time_s * freq
+            let max_pos = pwe_j_f32(tr, "maxOffsetMeters", 0.12f32) * shake
+            let max_roll = pwe_j_f32(tr, "maxRollDeg", 2.5f32) * (std.f32.PI / 180.0f32) * shake
+            let max_ang = pwe_j_f32(tr, "maxPitchYawDeg", 1.8f32) * (std.f32.PI / 180.0f32) * shake
+            let fwd = target.sub(eye).normalize_or_zero()
+            let dist = pe_math.f32_max(eye.distance(target), 0.25f32)
+            let (side, up) = pwe_cam_axes(fwd, roll_rad)
+            let dx = pwe_rig_perlin1d(st, seed + 11u32) * max_pos
+            let dy = pwe_rig_perlin1d(st, seed + 29u32) * max_pos
+            let dz = pwe_rig_perlin1d(st, seed + 47u32) * max_pos * 0.5f32
+            let yaw_j = pwe_rig_perlin1d(st, seed + 71u32) * max_ang
+            let pitch_j = pwe_rig_perlin1d(st, seed + 97u32) * max_ang
+            let roll_j = pwe_rig_perlin1d(st, seed + 131u32) * max_roll
+            let offset = side.scale(dx).add(up.scale(dy)).add(fwd.scale(dz))
+            eye = eye.add(offset)
+            let aim_dir = fwd.add(side.scale(yaw_j)).add(up.scale(pitch_j)).normalize_or_zero()
+            target = eye.add(aim_dir.scale(dist))
+            roll_rad += roll_j
+        }
+    }
+
+    (eye, target, fov, roll_rad, rig_focus_opt, rig_ap_opt)
+}
+
 /// Evaluates `version: 1` authored cutscene sequences (`range`, `tracks`, `actors`, `lights`,
-/// `follow`/`lookAt`/`focusOn`, `stabilization: transport`, `framing`, `blendIn`/`blendOut`).
+/// `follow`/`lookAt`/`focusOn`, `rig`, `stabilization: transport`, `framing`, `blendIn`/`blendOut`).
 /// Returns `(roll_rad, applied)`.
 priv fn pwe_apply_v1_cutscene(
     mut proj: world.Project,
@@ -2404,6 +2667,7 @@ priv fn pwe_apply_v1_cutscene(
     // Find active shot (`r0 <= eval_frame < r1`, or last shot for `blendOut`)
     let active_idx: Option<u64> = .None
     let shot_r0: f32 = 0.0f32
+    let shot_r1: f32 = duration
     for si in 0u64..shots.len() {
         if pwe_j_get(shots[si], "range") is .Some(.List { items: rg }) && rg.len() >= 2u64 {
             let r0 = (rg[0u64].as_f64() ?? 0.0).to_f32()
@@ -2411,6 +2675,7 @@ priv fn pwe_apply_v1_cutscene(
             if (!in_blend_out && eval_frame >= r0 && eval_frame < r1) || (in_blend_out && r1 >= duration - 0.5f32) {
                 active_idx = .Some(si)
                 shot_r0 = r0
+                shot_r1 = r1
                 break
             }
         }
@@ -2444,8 +2709,16 @@ priv fn pwe_apply_v1_cutscene(
     // 2. Evaluate base camera pose (entity camera / tracks / follow / lookAt)
     let (eye, target, fov) = pwe_eval_v1_shot_pose(proj, sh, eval_frame, game_eye, game_tgt, game_fov)
 
+    // 2b. Declarative CameraRig evaluation (`shot.rig`: dolly rail, crane jib, focus puller, trauma shake)
+    let (rig_eye, rig_tgt, rig_fov, rig_roll, rig_focus_opt, rig_ap_opt) = pwe_apply_camera_rig(
+        proj, sh, eval_frame, shot_r0, shot_r1, eye, target, fov, 0.0f32,
+    )
+    eye = rig_eye
+    target = rig_tgt
+    fov = rig_fov
+
     // 3. Stabilization (`stabilization: { mode: "transport" }` parallel-transport horizon without pole flip)
-    let roll_rad = 0.0f32
+    let roll_rad = rig_roll
     if pwe_j_get(sh, "tracks") is .Some(tr) {
         if pwe_j_get(tr, "roll") is .Some(rv) {
             roll_rad = pwe_eval_track_f32(rv, eval_frame, 0.0f32) * (std.f32.PI / 180.0f32)
@@ -2513,15 +2786,16 @@ priv fn pwe_apply_v1_cutscene(
         roll_rad = roll_rad * (1.0f32 - s)
     }
 
-    // 6. Camera optics (`aperture`, `focusMeters`, `focusOn`, `shutter`)
+    // 6. Camera optics (`aperture`, `focusMeters`, `focusOn`, `shutter`, plus `CameraRig.focusPuller`)
     let optics_opt: Option<world.CameraOptics> = .None
+    let has_rig_focus = !(rig_focus_opt is .None) || !(rig_ap_opt is .None)
     if pwe_j_get(sh, "tracks") is .Some(tr) {
         let has_ap = !(pwe_j_get(tr, "aperture") is .None)
         let has_fm = !(pwe_j_get(tr, "focusMeters") is .None)
         let has_focus_on = pwe_j_str(sh, "focusOn") is .Some(_)
-        if has_ap || has_fm || has_focus_on {
-            let ap = match pwe_j_get(tr, "aperture") { .Some(v) => pwe_eval_track_f32(v, eval_frame, 5.6f32), .None => 5.6f32 }
-            let fm = match pwe_j_get(tr, "focusMeters") { .Some(v) => pwe_eval_track_f32(v, eval_frame, 10.0f32), .None => 10.0f32 }
+        if has_ap || has_fm || has_focus_on || has_rig_focus {
+            let ap = match pwe_j_get(tr, "aperture") { .Some(v) => pwe_eval_track_f32(v, eval_frame, rig_ap_opt ?? 5.6f32), .None => rig_ap_opt ?? 5.6f32 }
+            let fm = match pwe_j_get(tr, "focusMeters") { .Some(v) => pwe_eval_track_f32(v, eval_frame, rig_focus_opt ?? 10.0f32), .None => rig_focus_opt ?? 10.0f32 }
             if pwe_j_str(sh, "focusOn") is .Some(foid) {
                 if pwe_find_entity_pos(proj, foid) is .Some(fp) {
                     fm = pe_math.f32_max(eye.distance(fp), 0.1f32)
@@ -2539,6 +2813,18 @@ priv fn pwe_apply_v1_cutscene(
             if opt.compile(pe_math.f32_clamp(fov, 5.0f32, 155.0f32), 1.0f32) is .Ok(_) {
                 optics_opt = .Some(opt)
             }
+        }
+    } else if has_rig_focus {
+        let opt = world.CameraOptics {
+            focus_meters: pe_math.f32_clamp(rig_focus_opt ?? 10.0f32, 0.05f32, 10000.0f32)
+            aperture: pe_math.f32_clamp(rig_ap_opt ?? 2.8f32, 0.5f32, 128.0f32)
+            sensor_height_mm: 24.0f32
+            max_radius_px: 10.0f32
+            blades: 0u32
+            shutter_angle: 0.0f32
+        }
+        if opt.compile(pe_math.f32_clamp(fov, 5.0f32, 155.0f32), 1.0f32) is .Ok(_) {
+            optics_opt = .Some(opt)
         }
     }
 
@@ -6359,6 +6645,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     }
     if op == "sweep" { s.clear_warm_stage(); return (pwe_handle_sweep(mut s, val), false) }
     if op == "diagnose" { s.clear_warm_stage(); return (handle_gpu_view_diagnose(mut s, val), false) }
+    if op == "profile.gpu" || op == "profileGpu" { s.clear_warm_stage(); return (handle_gpu_profile_dissect(mut s, val), false) }
     if op == "capture" || op == "frame" || op == "debug-draw" {
         defer { s.fluid_lead.close() }
         return (pwe_handle_capture(mut s, val, op), false)

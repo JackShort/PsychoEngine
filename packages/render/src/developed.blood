@@ -379,6 +379,9 @@ pub struct Finish {
     lut_config: Option<world.ColorLutConfig> = .None
     lut_uploaded: bool = false
     use_lut: bool = false
+    /// When true, `Hdr10DisplayStage.encode_to_swapchain` owns swapchain view `0` directly,
+    /// so `Finish.transfer` will not overwrite swapchain view `0` with SDR `present`.
+    pub hdr10_direct: bool = false
 }
 
 pub fn Finish.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Finish fails { KeepError, pe_gpu_abi.AbiError } {
@@ -498,6 +501,31 @@ pub fn Finish.has_lut_pipeline(t: Finish) -> bool { t.present_lut is .Some(_) &&
 /// Whether the last `develop` selected the `present_lut` path (`lut_strength > 0.0`).
 pub fn Finish.uses_lut(t: Finish) -> bool { t.use_lut }
 
+/// Returns the active 32^3 3D grading LUT view when LUT grading is enabled (`lut_strength > 0.0`),
+/// allowing `Hdr10DisplayStage.encode_to_swapchain` to composite the exact 3D LUT before PQ/HLG encode.
+pub fn Finish.lut_view_opt(t: Finish) -> Option<pe_gpu_abi.ImageView> {
+    if t.use_lut { t.lut_view } else { .None }
+}
+
+/// Configures whether `Hdr10DisplayStage.encode_to_swapchain` owns swapchain view `0` directly.
+pub fn Finish.set_hdr10_direct(mut t: Finish, active: bool) { t.hdr10_direct = active }
+
+/// Encodes HDR10/EDR/HLG presentation directly into `swapchain_view` (targeting view `0`) with
+/// optional SDR UI overlay and active 32^3 3D grading LUT.
+pub fn Finish.transfer_hdr10(
+    t: Finish,
+    mut k: Keeper,
+    mut e: pe_gpu_abi.CommandEncoder,
+    mut stage: Hdr10DisplayStage,
+    src_hdr: pe_gpu_abi.ImageView,
+    ui_overlay_opt: Option<pe_gpu_abi.ImageView>,
+    swapchain_view: pe_gpu_abi.ImageView,
+    width: u32,
+    height: u32,
+) fails { pe_gpu_abi.AbiError } {
+    stage.encode_to_swapchain(mut k, mut e, src_hdr, ui_overlay_opt, t.lut_view_opt(), swapchain_view, width, height)?
+}
+
 /// Updates the 32^3 3D color grading LUT look (`build_graded_lut_32` / `build_identity_lut_32`).
 /// No-op when `cfg` matches the already-uploaded LUT; uploads lazily when `lut_strength > 0.0`
 /// or immediately if `pe_color_lut_32` has already been allocated.
@@ -587,6 +615,7 @@ pub fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEnc
 
 pub fn Finish.transfer(t: Finish, mut e: pe_gpu_abi.CommandEncoder, shown: pe_gpu_abi.ImageView,
                    from: u64, port: Option<[u32; 4]>, keep: bool) {
+    if t.hdr10_direct && shown.id == 0u32 { return }
     let use_lut_pass = t.use_lut && t.present_lut is .Some(_) && from < t.lut_ends.len()
     let (pipe, group, pass_label) = match (use_lut_pass, t.present_lut) {
         (true, .Some(lp)) => (lp, t.lut_ends[from], "present_lut")

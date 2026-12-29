@@ -158,6 +158,8 @@ pub struct TextureStore {
     pub tiles: VirtualTiles
     /// Fixed base-array + table bytes counted outside the streaming pool
     pub base_bytes: u64
+    /// Live in-world PBR material slot -> video `ImageView` ID overrides (`CutsceneVideoTarget.WorldSurface`).
+    pub video_overrides: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
 }
 
 /// The arrays of a level, still empty. `compact` is for small devices, which have no finer maps.
@@ -742,6 +744,63 @@ pub fn TextureStore.inherit(mut s: TextureStore, mut k: Keeper, from: TextureSto
     }
     send_copies(mut k, e)?
     s.publish(mut k)?
+}
+
+/// Looks up an active in-world video texture `ImageView` ID overriding `(entity_id, material_slot)`.
+pub fn TextureStore.video_override_view(
+    s: TextureStore,
+    reg: VideoSurfaceRegistry,
+    entity_id: str,
+    material_slot: u32,
+) -> Option<u32> {
+    if reg.world_material_override(entity_id, material_slot) is .Some(vid) {
+        return .Some(vid)
+    }
+    for i in 0u64..s.video_overrides.len() {
+        if s.video_overrides[i].0 == material_slot {
+            return .Some(s.video_overrides[i].1)
+        }
+    }
+    .None
+}
+
+/// Synchronizes all active `CutsceneVideoTarget.WorldSurface` video tracks from `reg` into
+/// `TextureStore` material slot overrides (copying live RGBA8 video frames into `s.maps[0]`
+/// layer `material_slot` so in-world PBR surfaces display the decoded video directly on GPU).
+pub fn TextureStore.sync_video_overrides(
+    mut s: TextureStore,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    reg: VideoSurfaceRegistry,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    s.video_overrides.clear()
+    let tracks = reg.world_surface_tracks()
+    let applied = 0u32
+    let touched_table = false
+    for i in 0u64..tracks.len() {
+        let entity_id = tracks[i].1
+        let slot = tracks[i].2
+        let .Some((vid_tex, vid_view_id, vid_w, vid_h)) = reg.world_material_surface(entity_id, slot) else { continue }
+        s.video_overrides.push((slot, vid_view_id))
+        if slot < s.count && !s.format.compressed() && vid_w > 0u32 && vid_h > 0u32 {
+            let copy_w = std.num.min(vid_w, s.edge)
+            let copy_h = std.num.min(vid_h, s.edge)
+            enc.copy_image(
+                pe_gpu_abi.CopySide.Image { image: vid_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                pe_gpu_abi.CopySide.Image { image: s.maps[0u64].id, mip: 0u32, origin: [0u32, 0u32, slot] },
+                [copy_w, copy_h, 1u32],
+            )
+            if s.base_row(slot)[0u64] <= 0.0f32 {
+                s.set_base_row(slot, [s.edge.to_f32(), 0.0f32, 0.0f32, s.edge.to_f32()])
+                touched_table = true
+            }
+        }
+        applied += 1u32
+    }
+    if touched_table {
+        s.publish(mut k)?
+    }
+    applied
 }
 
 /// Makes the groups again that name arrays of textures, if one of these is another.

@@ -49,8 +49,16 @@ pub const MEM_SRC_METAL_WORKING_SET: u32 = 4u32
 pub const MEM_SRC_PRETENDED: u32         = 5u32
 
 pub const CS_SRGB: u32                 = 0u32
+pub const CS_DISPLAY_P3: u32           = 1u32
 pub const CS_EXTENDED_SRGB: u32        = 1u32
 pub const CS_EXTENDED_SRGB_LINEAR: u32 = 2u32
+pub const CS_HDR10_PQ_REC2020: u32     = 3u32
+pub const CS_HLG_REC2020: u32          = 4u32
+
+pub const VIDEO_FLAG_LOOP: u32      = 1u32
+pub const VIDEO_FLAG_HW_ACTIVE: u32 = 2u32
+pub const VIDEO_FLAG_ZERO_COPY: u32 = 4u32
+pub const VIDEO_FLAG_EOF: u32       = 8u32
 
 pub const MEMORY_HINT_PERFORMANCE: u32  = 0u32
 pub const MEMORY_HINT_MEMORY_USAGE: u32 = 1u32
@@ -249,6 +257,33 @@ pub struct PeWgpuLayoutReport {
     pub tlas_inst_align: u32
 }
 
+/// 64-byte C-ABI video stream telemetry matching `ffi/wgpu/dawn/video.cpp::PeWgpuVideoInfo`.
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeWgpuVideoStats {
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub duration_ns: u64
+    pub current_pts_ns: u64
+    pub backend: u32
+    pub flags: u32
+    pub frames_decoded: u32
+    pub zero_copy_frames: u32
+    pub target_tex_id: u32
+    pub pixel_format: u32
+    pub reserved: u64
+}
+
+pub fn PeWgpuVideoStats.zero() -> PeWgpuVideoStats {
+    PeWgpuVideoStats {
+        width: 0u32, height: 0u32, fps_num: 0u32, fps_den: 0u32
+        duration_ns: 0u64, current_pts_ns: 0u64
+        backend: 0u32, flags: 0u32, frames_decoded: 0u32, zero_copy_frames: 0u32
+        target_tex_id: 0u32, pixel_format: 0u32, reserved: 0u64
+    }
+}
+
 @derive(abi.C)
 /// Any thread may call these: the library keeps its state behind locks.
 pub shareable extern service WgpuRaw {
@@ -279,6 +314,9 @@ pub shareable extern service WgpuRaw {
     fn context_last_error(ctx_id: u64, mut out: [u8]) -> u64 = "pe_wgpu_context_last_error"
     fn context_surface_info(ctx_id: u64, hdr: u32, mut out: PeWgpuSurfaceInfo) -> i32 = "pe_wgpu_context_surface_info"
     fn context_configure_surface(ctx_id: u64, cfg: PeWgpuSurfaceConfig) -> i32 = "pe_wgpu_context_configure_surface"
+    fn surface_configure_hdr(ctx_id: u64, cfg: PeWgpuSurfaceConfig) -> i32 = "pe_wgpu_surface_configure_hdr"
+    fn surface_query_hdr(ctx_id: u64, mut out: PeWgpuSurfaceInfo) -> i32 = "pe_wgpu_surface_query_hdr"
+    fn surface_set_hdr10_metadata(ctx_id: u64, min_nits: f32, max_nits: f32, max_cll: f32, max_fall: f32, paper_white_nits: f32) -> i32 = "pe_wgpu_surface_set_hdr10_metadata"
     /// Whether the next frame has an image of the window to draw into, as `IMAGE_…`, and takes it.
     /// Without this call a frame takes the image itself, and one that gets none is an error.
     fn context_window_image(ctx_id: u64) -> i32 = "pe_wgpu_context_window_image"
@@ -339,6 +377,31 @@ pub shareable extern service WgpuRaw {
     fn dawn_dispatch_upscaler(handle: u64, a_id: u32, a_color: u32, a_depth: u32, a_motion: u32, a_exposure: u32, a_output: u32, a_jx: f32, a_jy: f32, a_reset: u32, a_sharp: f32) -> i32 = "pe_wgpu_dawn_dispatch_upscaler"
     fn dawn_destroy_upscaler(handle: u64, a_id: u32) -> i32 = "pe_wgpu_dawn_destroy_upscaler"
     fn dawn_upscaler_stats(ctx_id: u64, a_id: u32, mut a_provider: u32, mut a_last_gpu_ns: u64, mut a_dispatches: u32) -> i32 = "pe_wgpu_dawn_upscaler_stats"
+    fn dawn_upscaler_vendor_features(ctx_id: u64) -> u32 = "pe_wgpu_dawn_upscaler_vendor_features"
+
+    fn video_open(ctx_id: u64, path: [u8], target_tex_id: u32, flags: u32) -> u64 = "pe_wgpu_video_open"
+    fn video_open_mem(ctx_id: u64, data: [u8], target_tex_id: u32, flags: u32) -> u64 = "pe_wgpu_video_open_mem"
+    fn video_seek_time(video_id: u64, pts_ns: u64) -> i32 = "pe_wgpu_video_seek_time"
+    fn video_decode_frame(
+        video_id: u64,
+        target_pts_ns: u64,
+        mut out_pts_ns: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_eof: u32,
+    ) -> i32 = "pe_wgpu_video_decode_frame"
+    fn video_decode_tick(
+        video_id: u64,
+        tick: u32,
+        tick_rate_hz: u32,
+        mut out_pts_ns: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_eof: u32,
+    ) -> i32 = "pe_wgpu_video_decode_tick"
+    fn video_info(video_id: u64, mut out_info: PeWgpuVideoStats) -> i32 = "pe_wgpu_video_info"
+    fn video_close(video_id: u64) -> i32 = "pe_wgpu_video_close"
+    fn video_write_test_mp4(path: [u8], width: u32, height: u32, frame_count: u32, fps: u32) -> i32 = "pe_wgpu_video_write_test_mp4"
     fn dawn_blas_part(handle: u64, a_fmt: u32, a_verts: u32, a_indices: u32, a_opaque: u32) -> i32 = "pe_wgpu_dawn_blas_part"
     fn dawn_create_blas(handle: u64, a_id: u32, a_flags: u32) -> i32 = "pe_wgpu_dawn_create_blas"
     fn dawn_create_tlas(handle: u64, a_id: u32, a_flags: u32, a_max: u32) -> i32 = "pe_wgpu_dawn_create_tlas"

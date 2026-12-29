@@ -544,6 +544,74 @@ pub fn encode_ui_atlas_overlay(
     )?
 }
 
+/// Resolves the live GPU video `ImageView` ID routed to UI widget `widget_id` via `VideoSurfaceRegistry.ui_panel_view`.
+pub fn resolve_ui_video_panel_view(reg: VideoSurfaceRegistry, widget_id: str) -> Option<u32> {
+    reg.ui_panel_view(widget_id)
+}
+
+/// Composites all active `CutsceneVideoTarget.UiPanel` video surfaces from `reg` onto the UI render
+/// target using `reg.ui_panel_view(widget_id)` lookup and normalized `[x, y, w, h]` widget rects.
+pub fn encode_ui_video_panels(
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    view: UiOverlayView,
+    widget_rects: [(str, [f32; 4])],
+    target_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let drawn = 0u32
+    let panels = reg.ui_panel_tracks()
+    for i in 0u64..panels.len() {
+        let track_id = panels[i].0
+        let widget_id = panels[i].1
+        if resolve_ui_video_panel_view(reg, widget_id) is .None { continue }
+        let rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+        let has_rect = false
+        for ri in 0u64..widget_rects.len() {
+            if widget_rects[ri].0 == widget_id {
+                rect = widget_rects[ri].1
+                has_rect = true
+                break
+            }
+        }
+        let presented = reg.encode_present(mut k, mut enc, track_id, VideoPresentOptions {
+            dst_view_id: target_view_id
+            dst_width: std.num.max(view.port[2u64], 1u32)
+            dst_height: std.num.max(view.port[3u64], 1u32)
+            dst_format: target_format
+            clear_target: false
+            letterbox: !has_rect
+            use_custom_rect: has_rect
+            discard_outside: has_rect
+            custom_rect: rect
+        })?
+        if presented { drawn += 1u32 }
+    }
+    drawn
+}
+
+/// Full atlas-backed UI overlay pass plus live `UiPanel` video surface compositing.
+pub fn encode_ui_atlas_with_videos(
+    mut ui: UiOverlayPipelines,
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    view: UiOverlayView,
+    mut atlas: interface.Atlas,
+    widget_rects: [(str, [f32; 4])],
+    planar: bool,
+    clear_target: bool,
+    target_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM,
+) -> (u32, u32) fails { pe_gpu_abi.AbiError } {
+    let quads = encode_ui_atlas_overlay(
+        mut ui, mut k.dev, mut enc, target_view_id, view, mut atlas, planar, clear_target,
+    )?
+    let videos = encode_ui_video_panels(mut reg, mut k, mut enc, target_view_id, view, widget_rects, target_format)?
+    (quads, videos)
+}
+
 test "ui_pass: glyph page growth and depth rebind leak zero flights or leases" {
     let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
     let ui = UiOverlayPipelines.create(mut dev, 64u32, 64u32, 1u32, 16u64)?
