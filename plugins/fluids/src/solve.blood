@@ -74,7 +74,6 @@ pub struct Work {
     pub curl: Vec<[f32; 3]>
     pub mass: Vec<f32>
     pub prior: Vec<[f32; 3]>
-    pub stencil: Vec<GasStencil>
     pub p_cur: Vec<f32>
     pub solid_ok: Vec<f32>
     pub live_f: Vec<f32>
@@ -82,6 +81,22 @@ pub struct Work {
     pub prev_vy: Vec<f32>
     pub prev_vz: Vec<f32>
     pub prev_sol: Vec<f32>
+    // Persistent SoA gas projection stencil arrays (zero per-substep Vec allocations!)
+    pub gas_cx: Vec<f32>
+    pub gas_cy: Vec<f32>
+    pub gas_cz: Vec<f32>
+    pub gas_presc: Vec<f32>
+    pub gas_scale: Vec<f32>
+    pub gas_w0l: Vec<f32>
+    pub gas_w0h: Vec<f32>
+    pub gas_w1l: Vec<f32>
+    pub gas_w1h: Vec<f32>
+    pub gas_w2l: Vec<f32>
+    pub gas_w2h: Vec<f32>
+    // Persistent FLIP active-row scratch (zero per-substep Vec allocations!)
+    pub flip_row_z: Vec<u64>
+    pub flip_row_y: Vec<u64>
+    pub flip_row_off: Vec<u64>
 }
 
 pub fn Work.default() -> Work {
@@ -94,7 +109,6 @@ pub fn Work.default() -> Work {
         curl: Vec.new<[f32; 3]>()
         mass: Vec.new<f32>()
         prior: Vec.new<[f32; 3]>()
-        stencil: Vec.new<GasStencil>()
         p_cur: Vec.new<f32>()
         solid_ok: Vec.new<f32>()
         live_f: Vec.new<f32>()
@@ -102,26 +116,60 @@ pub fn Work.default() -> Work {
         prev_vy: Vec.new<f32>()
         prev_vz: Vec.new<f32>()
         prev_sol: Vec.new<f32>()
+        gas_cx: Vec.new<f32>()
+        gas_cy: Vec.new<f32>()
+        gas_cz: Vec.new<f32>()
+        gas_presc: Vec.new<f32>()
+        gas_scale: Vec.new<f32>()
+        gas_w0l: Vec.new<f32>()
+        gas_w0h: Vec.new<f32>()
+        gas_w1l: Vec.new<f32>()
+        gas_w1h: Vec.new<f32>()
+        gas_w2l: Vec.new<f32>()
+        gas_w2h: Vec.new<f32>()
+        flip_row_z: Vec.new<u64>()
+        flip_row_y: Vec.new<u64>()
+        flip_row_off: Vec.new<u64>()
+    }
+}
+
+priv fn ensure_f32_vec(mut v: Vec<f32>, n: u64) {
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0.0f32) }
     }
 }
 
 pub fn Work.ensure_len(mut w: Work, n: u64) {
     if w.prev.len() < n { w.prev.reserve(n - w.prev.len()); while w.prev.len() < n { w.prev.push(Cell.default()) } }
-    if w.delta.len() < n { w.delta.reserve(n - w.delta.len()); while w.delta.len() < n { w.delta.push(0.0f32) } }
-    if w.pressure.len() < n { w.pressure.reserve(n - w.pressure.len()); while w.pressure.len() < n { w.pressure.push(0.0f32) } }
-    if w.div.len() < n { w.div.reserve(n - w.div.len()); while w.div.len() < n { w.div.push(0.0f32) } }
+    ensure_f32_vec(mut w.delta, n)
+    ensure_f32_vec(mut w.pressure, n)
+    ensure_f32_vec(mut w.div, n)
     if w.wall.len() < n { w.wall.reserve(n - w.wall.len()); while w.wall.len() < n { w.wall.push(ZERO) } }
     if w.curl.len() < n { w.curl.reserve(n - w.curl.len()); while w.curl.len() < n { w.curl.push(ZERO) } }
-    if w.mass.len() < n { w.mass.reserve(n - w.mass.len()); while w.mass.len() < n { w.mass.push(0.0f32) } }
+    ensure_f32_vec(mut w.mass, n)
     if w.prior.len() < n { w.prior.reserve(n - w.prior.len()); while w.prior.len() < n { w.prior.push(ZERO) } }
-    if w.stencil.len() < n { w.stencil.reserve(n - w.stencil.len()); while w.stencil.len() < n { w.stencil.push(GasStencil.default()) } }
-    if w.p_cur.len() < n { w.p_cur.reserve(n - w.p_cur.len()); while w.p_cur.len() < n { w.p_cur.push(0.0f32) } }
-    if w.solid_ok.len() < n { w.solid_ok.reserve(n - w.solid_ok.len()); while w.solid_ok.len() < n { w.solid_ok.push(0.0f32) } }
-    if w.live_f.len() < n { w.live_f.reserve(n - w.live_f.len()); while w.live_f.len() < n { w.live_f.push(0.0f32) } }
-    if w.prev_vx.len() < n { w.prev_vx.reserve(n - w.prev_vx.len()); while w.prev_vx.len() < n { w.prev_vx.push(0.0f32) } }
-    if w.prev_vy.len() < n { w.prev_vy.reserve(n - w.prev_vy.len()); while w.prev_vy.len() < n { w.prev_vy.push(0.0f32) } }
-    if w.prev_vz.len() < n { w.prev_vz.reserve(n - w.prev_vz.len()); while w.prev_vz.len() < n { w.prev_vz.push(0.0f32) } }
-    if w.prev_sol.len() < n { w.prev_sol.reserve(n - w.prev_sol.len()); while w.prev_sol.len() < n { w.prev_sol.push(0.0f32) } }
+    ensure_f32_vec(mut w.p_cur, n)
+    ensure_f32_vec(mut w.solid_ok, n)
+    ensure_f32_vec(mut w.live_f, n)
+    ensure_f32_vec(mut w.prev_vx, n)
+    ensure_f32_vec(mut w.prev_vy, n)
+    ensure_f32_vec(mut w.prev_vz, n)
+    ensure_f32_vec(mut w.prev_sol, n)
+}
+
+pub fn Work.ensure_gas_len(mut w: Work, n: u64) {
+    ensure_f32_vec(mut w.gas_cx, n)
+    ensure_f32_vec(mut w.gas_cy, n)
+    ensure_f32_vec(mut w.gas_cz, n)
+    ensure_f32_vec(mut w.gas_presc, n)
+    ensure_f32_vec(mut w.gas_scale, n)
+    ensure_f32_vec(mut w.gas_w0l, n)
+    ensure_f32_vec(mut w.gas_w0h, n)
+    ensure_f32_vec(mut w.gas_w1l, n)
+    ensure_f32_vec(mut w.gas_w1h, n)
+    ensure_f32_vec(mut w.gas_w2l, n)
+    ensure_f32_vec(mut w.gas_w2h, n)
 }
 
 @derive(Copy, Eq, Show)

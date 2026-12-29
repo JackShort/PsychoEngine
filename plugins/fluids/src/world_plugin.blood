@@ -108,16 +108,29 @@ priv fn take_world_target(
     }
 }
 
+priv fn fluids_needs_terrain(state: FluidsState) -> bool {
+    for ri in 0u64..state.regions.len() {
+        let r = state.regions[ri]
+        if r.domain.terrain { return true }
+        if r.detail.on() && r.detail.ground == 1u32 && r.domain.solver == SOLVER_SHALLOW { return true }
+    }
+    false
+}
+
 /// Builds a live `WorldAccess` from `terrain`, `physics`, and `poses` covering every target
 /// referenced by active regions (plus an optional extra target for incoming script commands).
-pub fn build_world_access(
+/// Skips cloning `world.Terrain` when `include_terrain` is false (e.g. `pre_physics` or scenes
+/// without terrain-coupled shallow/detail regions).
+priv fn build_world_access_with_terrain(
     state: FluidsState,
     terrain: world.Terrain,
     physics: world.Physics,
     poses: world.Poses,
     extra_target: Option<str>,
+    include_terrain: bool,
 ) -> WorldAccess {
-    let w = WorldAccess.from_terrain(TerrainView.of_world(terrain))
+    let tv = if include_terrain { TerrainView.of_world(terrain) } else { TerrainView.void_dry() }
+    let w = WorldAccess.from_terrain(tv)
     if extra_target is .Some(tid) {
         take_world_target(mut w, tid, physics, poses)
     }
@@ -137,6 +150,18 @@ pub fn build_world_access(
         }
     }
     w
+}
+
+/// Builds a live `WorldAccess` from `terrain`, `physics`, and `poses` covering every target
+/// referenced by active regions (plus an optional extra target for incoming script commands).
+pub fn build_world_access(
+    state: FluidsState,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    extra_target: Option<str>,
+) -> WorldAccess {
+    build_world_access_with_terrain(state, terrain, physics, poses, extra_target, true)
 }
 
 /// Validates a live `world.Project` for `pe-fluids` (`WorldPlugin.validate_project`).
@@ -602,7 +627,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        let w = build_world_access_with_terrain(state.fluids, terrain, physics, poses, .None, false)
         state.fluids.step_pre_physics(.Some(move w))
     }
 
@@ -615,7 +640,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        let need_terrain = fluids_needs_terrain(state.fluids)
+        let w = build_world_access_with_terrain(state.fluids, terrain, physics, poses, .None, need_terrain)
         state.fluids.step_post_physics_with(
             at.tick,
             .Some(move w),
@@ -639,7 +665,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         physics: world.Physics,
         poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        let need_terrain = fluids_needs_terrain(state.fluids)
+        let w = build_world_access_with_terrain(state.fluids, terrain, physics, poses, .None, need_terrain)
         state.fluids.refresh_gpu_caches(.Some(move w))
         state.fluids.sync_world_anchor()
     }
@@ -684,7 +711,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             .Some(tv) => match tv.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
             .None => .None
         }
-        let w = build_world_access(state.fluids, terrain, physics, poses, extra_target)
+        let need_terrain = method == "create" || method == "detail" || fluids_needs_terrain(state.fluids)
+        let w = build_world_access_with_terrain(state.fluids, terrain, physics, poses, extra_target, need_terrain)
         let tick = max_u32(state.fluids.tick, at.tick)
         let res = state.fluids.execute_command(method, args, tick, .Some(move w))
         jencode_canonical(ack_json(res))

@@ -38,20 +38,19 @@ priv fn read_world_entity_component_raw(e: world.Entity, kind: str) -> Option<st
     .None
 }
 
-priv fn world_atmosphere_config_wanted(project: world.Project) -> bool {
-    let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return false }
-    let parsed = std.json.Value.parse(raw) catch { _ => return true }
-    match parsed {
-        .Bool { value } => value
-        .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
-        _ => true
-    }
-}
-
 /// Whether `project` activates `pe-atmosphere` via `game.pluginConfigs.atmosphere` or any
 /// `atmosphere.*` entity component (`origin/main:schema.rs::AtmosphereConfig::is_project_active`).
+/// An explicit `game.pluginConfigs.atmosphere = false` (or `{"enabled": false}`) overrides
+/// entity components and keeps the plugin dormant.
 pub fn world_project_uses_atmosphere(project: world.Project) -> bool {
-    if world_atmosphere_config_wanted(project) { return true }
+    if project.game.plugin_configs.get_view(PLUGIN_ID) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch { _ => return true }
+        return match parsed {
+            .Bool { value } => value
+            .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
+            _ => true
+        }
+    }
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         if read_world_entity_component_raw(e, "WeatherRegion") is .Some(_)
@@ -98,8 +97,8 @@ priv fn take_world_pose(
     poses: world.Poses,
 ) {
     if tbl.poses.contains(id) { return }
-    if physics.pose(id) is .Some(p) {
-        tbl.set(id, ActorPose { translation: p.translation, rotation: p.rotation, enabled: p.enabled })
+    if physics.pose(id) is .Some(p) && p.enabled {
+        tbl.set(id, ActorPose { translation: p.translation, rotation: p.rotation, enabled: true })
         return
     }
     if poses.get_view(id) is .Some(ap) {
@@ -532,13 +531,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         // Refresh baseline weather from the world tick before sibling plugins (ocean, fluids,
-        // vegetation, cloth, vfx) sample `PluginServices.air`.
+        // vegetation, cloth, vfx) sample `PluginServices.air`. Do NOT overwrite `p[4]` here so
+        // `post_physics` (`step_tick`) detects `weather_changed` (`w != before`) and rebuilds the
+        // static climate grid (matches `origin/main:plugins/atmosphere/src/sim.rs:794-802`).
         state.atmosphere.baseline_weather = at.weather.current()
-        state.atmosphere.p[4u64] = state.atmosphere.weather_row()
-        if state.atmosphere.initialized {
-            let ptbl = build_pose_table(state.atmosphere, physics, poses, .None)
-            state.atmosphere.update_anchors(ptbl)
-        }
     }
 
     fn post_physics(
@@ -580,12 +576,15 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         state: SimState,
         method: str,
         args_json: str,
-        _at: world.PluginTick,
+        at: world.PluginTick,
         _terrain: world.Terrain,
         _others: O,
         _physics: world.Physics,
         _poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
+        if method == "atmosphere_query" {
+            return query_live_atmosphere_state(state.atmosphere, at.tick, args_json)?
+        }
         if !is_atmosphere_query(method) {
             fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
         }

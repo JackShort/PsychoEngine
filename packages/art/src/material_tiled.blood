@@ -545,11 +545,16 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
         push_slice(mut copy, src)
         return copy
     }
-    // Horizontal pass: sw x sh -> dw x sh (in f32 to avoid intermediate quantization drift)
+    // Horizontal pass: sw x sh -> dw x sh (in f32 to avoid intermediate quantization drift).
+    // Precompute per-dx spans & weights once, then loop y outer (cache-friendly + SimPool parallel, 0-ULP bit-exact).
     let tmp = Vec.filled<f32>(dw * sh * 4u64, 0.0f32)
     let ratio_x = sw.to_f32() / dw.to_f32()
     let scale_x = pe_math.f32_max(ratio_x, 1.0f32)
     let support_x = scale_x
+    let x_left = Vec.with_capacity<i32>(dw)
+    let x_right = Vec.with_capacity<i32>(dw)
+    let x_center = Vec.with_capacity<f32>(dw)
+    let x_inv_w = Vec.with_capacity<f32>(dw)
     for dx in 0u64..dw {
         let center = (dx.to_f32() + 0.5f32) * ratio_x - 0.5f32
         let left_i = max_i32(std.f32.floor(center - support_x).to_i32(), 0i32)
@@ -561,15 +566,30 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
             if d < 1.0f32 { wsum += 1.0f32 - d }
             x0 += 1i32
         }
-        let inv_w = if wsum > 0.0f32 { 1.0f32 / wsum } else { 1.0f32 }
-        for y in 0u64..sh {
+        x_left.push(left_i)
+        x_right.push(right_i)
+        x_center.push(center)
+        x_inv_w.push(if wsum > 0.0f32 { 1.0f32 / wsum } else { 1.0f32 })
+    }
+    let xl_v = x_left.view_of()
+    let xr_v = x_right.view_of()
+    let xc_v = x_center.view_of()
+    let xiw_v = x_inv_w.view_of()
+    let h_row_len = dw * 4u64
+    let run_h_row = |y: u64, mut row_out: [f32]| {
+        let src_row = y * sw
+        for dx in 0u64..dw {
+            let left_i = xl_v[dx]
+            let right_i = xr_v[dx]
+            let center = xc_v[dx]
+            let inv_w = xiw_v[dx]
             let acc: [f32; 4] = [0.0f32; 4]
             let xi = left_i
             while xi <= right_i {
                 let d = std.f32.abs((xi.to_f32() - center) / scale_x)
                 if d < 1.0f32 {
                     let wt = (1.0f32 - d) * inv_w
-                    let off = (y * sw + xi.to_u64()) * 4u64
+                    let off = (src_row + xi.to_u64()) * 4u64
                     acc[0u64] += src[off].to_f32() * wt
                     acc[1u64] += src[off + 1u64].to_f32() * wt
                     acc[2u64] += src[off + 2u64].to_f32() * wt
@@ -577,19 +597,24 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
                 }
                 xi += 1i32
             }
-            let dst_off = (y * dw + dx) * 4u64
-            tmp[dst_off] = acc[0u64]
-            tmp[dst_off + 1u64] = acc[1u64]
-            tmp[dst_off + 2u64] = acc[2u64]
-            tmp[dst_off + 3u64] = acc[3u64]
+            let dst_off = dx * 4u64
+            row_out[dst_off] = acc[0u64]
+            row_out[dst_off + 1u64] = acc[1u64]
+            row_out[dst_off + 2u64] = acc[2u64]
+            row_out[dst_off + 3u64] = acc[3u64]
         }
+    }
+    for y in 0u64..sh {
+        run_h_row(y, mut tmp.items.slice_mut(y * h_row_len, (y + 1u64) * h_row_len))
     }
     // Vertical pass: dw x sh -> dw x dh
     let out = Vec.filled<u8>(dw * dh * 4u64, 0u8)
     let ratio_y = sh.to_f32() / dh.to_f32()
     let scale_y = pe_math.f32_max(ratio_y, 1.0f32)
     let support_y = scale_y
-    for dy in 0u64..dh {
+    let tmp_v = tmp.view_of()
+    let v_row_len = dw * 4u64
+    let run_v_row = |dy: u64, mut row_out: [u8]| {
         let center = (dy.to_f32() + 0.5f32) * ratio_y - 0.5f32
         let top_i = max_i32(std.f32.floor(center - support_y).to_i32(), 0i32)
         let bot_i = min_i32(std.f32.ceil(center + support_y).to_i32(), (sh - 1u64).to_i32())
@@ -609,25 +634,29 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
                 if d < 1.0f32 {
                     let wt = (1.0f32 - d) * inv_w
                     let off = (yi.to_u64() * dw + dx) * 4u64
-                    acc[0u64] += tmp[off] * wt
-                    acc[1u64] += tmp[off + 1u64] * wt
-                    acc[2u64] += tmp[off + 2u64] * wt
-                    acc[3u64] += tmp[off + 3u64] * wt
+                    acc[0u64] += tmp_v[off] * wt
+                    acc[1u64] += tmp_v[off + 1u64] * wt
+                    acc[2u64] += tmp_v[off + 2u64] * wt
+                    acc[3u64] += tmp_v[off + 3u64] * wt
                 }
                 yi += 1i32
             }
-            let out_off = (dy * dw + dx) * 4u64
-            out[out_off] = pe_math.f32_clamp(std.f32.round(acc[0u64]), 0.0f32, 255.0f32).to_u8()
-            out[out_off + 1u64] = pe_math.f32_clamp(std.f32.round(acc[1u64]), 0.0f32, 255.0f32).to_u8()
-            out[out_off + 2u64] = pe_math.f32_clamp(std.f32.round(acc[2u64]), 0.0f32, 255.0f32).to_u8()
-            out[out_off + 3u64] = pe_math.f32_clamp(std.f32.round(acc[3u64]), 0.0f32, 255.0f32).to_u8()
+            let out_off = dx * 4u64
+            row_out[out_off] = pe_math.f32_clamp(std.f32.round(acc[0u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 1u64] = pe_math.f32_clamp(std.f32.round(acc[1u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 2u64] = pe_math.f32_clamp(std.f32.round(acc[2u64]), 0.0f32, 255.0f32).to_u8()
+            row_out[out_off + 3u64] = pe_math.f32_clamp(std.f32.round(acc[3u64]), 0.0f32, 255.0f32).to_u8()
         }
+    }
+    for dy in 0u64..dh {
+        run_v_row(dy, mut out.items.slice_mut(dy * v_row_len, (dy + 1u64) * v_row_len))
     }
     out
 }
 
 /// Encodes one square RGBA8 `(color, response)` pair into a portable `MAT1` packet
 /// (JPEG color q=89, JPEG response q=88, raw deflate alpha+metal level 5), matching `surfaces.rs::encode`.
+/// Serial variant for `pub layer` call paths that disallow `SimPool`.
 @overflow(wrap)
 pub fn encode_mat1_from_rgba(
     slot: u32,
@@ -659,6 +688,42 @@ pub fn encode_mat1_from_rgba(
     }
     let base_jpg = jpeg_encode_baseline_serial(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
     let resp_jpg = jpeg_encode_baseline_serial(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
+    let extra_def = pe_codec.asset_deflate(extra.view_of(), 5u8)
+    write_mat1_packet(slot, edge, flags, base_jpg.view_of(), resp_jpg.view_of(), extra_def.view_of())
+}
+
+/// Bit-exact `SimPool`-parallel variant of `encode_mat1_from_rgba` for non-layer callers (e.g. `fluid-studio`).
+@overflow(wrap)
+pub fn encode_mat1_from_rgba_parallel(
+    slot: u32,
+    edge: u32,
+    flags: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    let n = (edge * edge).to_u64()
+    if color_rgba.len() != 4u64 * n || response_rgba.len() != 4u64 * n {
+        fail .InvalidDimensions("MAT1 source buffer length mismatch")
+    }
+    let rgb = Vec.filled<u8>(3u64 * n, 0u8)
+    let resp = Vec.filled<u8>(3u64 * n, 0u8)
+    let extra = Vec.filled<u8>(2u64 * n, 0u8)
+    let rgb_m = rgb.items.slice_mut(0u64, 3u64 * n)
+    let resp_m = resp.items.slice_mut(0u64, 3u64 * n)
+    let extra_m = extra.items.slice_mut(0u64, 2u64 * n)
+    let o = 0u64
+    let r = 0u64
+    let e = 0u64
+    for _ in 0u64..n {
+        rgb_m[r] = color_rgba[o]; rgb_m[r + 1u64] = color_rgba[o + 1u64]; rgb_m[r + 2u64] = color_rgba[o + 2u64]
+        resp_m[r] = response_rgba[o]; resp_m[r + 1u64] = response_rgba[o + 1u64]; resp_m[r + 2u64] = response_rgba[o + 2u64]
+        extra_m[e] = color_rgba[o + 3u64]; extra_m[e + 1u64] = response_rgba[o + 3u64]
+        o += 4u64
+        r += 3u64
+        e += 2u64
+    }
+    let base_jpg = jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
+    let resp_jpg = jpeg_encode_baseline(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
     let extra_def = pe_codec.asset_deflate(extra.view_of(), 5u8)
     write_mat1_packet(slot, edge, flags, base_jpg.view_of(), resp_jpg.view_of(), extra_def.view_of())
 }
@@ -890,6 +955,64 @@ pub fn vt_encode_surface_stream(
             pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), d_edge.to_u64())
         }
         let pkt = encode_mat1_from_rgba(spec.slot, d_edge, spec.flags, col.view_of(), resp.view_of())?
+        push_slice(mut out, pkt.view_of())
+    }
+    out
+}
+
+/// Bit-exact `SimPool`-parallel variant of `vt_encode_surface_stream` for non-layer callers (e.g. `fluid-studio`).
+pub fn vt_encode_surface_stream_parallel(
+    spec: SurfaceEncodeSpec,
+    src_w: u32,
+    src_h: u32,
+    color_rgba: [u8],
+    response_rgba: [u8],
+) -> Vec<u8> fails { ArtError } {
+    if spec.slot.to_u64() >= MAX_LAYERS { fail .LimitExceeded("material slot out of range") }
+    if !valid_material_flags(spec.flags) { fail .InvalidData("invalid material flags") }
+    let cap = match vt_check_texture_edge(spec.texture_edge) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let out = Vec.new<u8>()
+    // 1. Base MAT1 pyramid [64, 256, 512]
+    if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+        let top = EDGES[2u64]
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, top, top)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, top, top)
+        pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), top.to_u64())
+        let mips = tile_build_levels(MaterialTile { slot: spec.slot, edge: top, flags: spec.flags, color: move col, response: move resp })
+        for ei in 0u64..3u64 {
+            let want = EDGES[ei]
+            for mi in 0u64..mips.len() {
+                if mips[mi].edge == want {
+                    let pkt = encode_mat1_from_rgba_parallel(spec.slot, want, spec.flags, mips[mi].color.view_of(), mips[mi].response.view_of())?
+                    push_slice(mut out, pkt.view_of())
+                    break
+                }
+            }
+        }
+    } else {
+        for ei in 0u64..3u64 {
+            let n = EDGES[ei]
+            let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, n, n)
+            let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, n, n)
+            let pkt = encode_mat1_from_rgba_parallel(spec.slot, n, spec.flags, col.view_of(), resp.view_of())?
+            push_slice(mut out, pkt.view_of())
+        }
+    }
+    // 2. Finer tier: either MVP1 virtual pages or a single detail MAT1 packet (1024 / 2048)
+    let limit = min_u32(max_u32(src_w, src_h), cap)
+    if vt_route_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(v_edge) {
+        let vpages = vt_encode_virtual_pages(v_edge, spec.flags, spec.relief, src_w, src_h, color_rgba, response_rgba)?
+        push_slice(mut out, vpages.view_of())
+    } else if vt_detail_edge(cap, limit, spec.force_virtual, spec.flags) is .Some(d_edge) {
+        let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, d_edge, d_edge)
+        let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, d_edge, d_edge)
+        if (spec.flags & MAT_FLAG_ALPHA) != 0u32 {
+            pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), d_edge.to_u64())
+        }
+        let pkt = encode_mat1_from_rgba_parallel(spec.slot, d_edge, spec.flags, col.view_of(), resp.view_of())?
         push_slice(mut out, pkt.view_of())
     }
     out

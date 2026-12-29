@@ -258,15 +258,26 @@ pub fn sample_terrain_bed(mut bed: [f32], terrain: TerrainSurface, middle: [f32;
     })
 }
 
+priv fn upload_vec4_rows(
+    mut d: pe_gpu_abi.GpuDevice,
+    buf: pe_gpu_abi.Buffer,
+    rows: [[f32; 4]],
+) fails { pe_plugin.PluginError } {
+    let pods = Vec.with_capacity<GpuVec4f>(rows.len())
+    for i in 0u64..rows.len() {
+        pods.push(GpuVec4f { v: std.simd.f32x4.from_array(rows[i]) })
+    }
+    d.queue_write_buffer(buf, 0u32, std.pod.vec_as_bytes<GpuVec4f>(pods)) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
 fn pack_vec4_bytes(rows: [[f32; 4]]) -> Vec<u8> {
     let pods = Vec.with_capacity<GpuVec4f>(rows.len())
     for i in 0u64..rows.len() {
         pods.push(GpuVec4f { v: std.simd.f32x4.from_array(rows[i]) })
     }
-    let raw = std.pod.vec_as_bytes<GpuVec4f>(pods)
-    let out = Vec.with_capacity<u8>(raw.len())
-    for i in 0u64..raw.len() { out.push(raw[i]) }
-    out
+    std.pod.slice_to_bytes<GpuVec4f>(pods.view_of())
 }
 
 priv fn pack_f32_bytes(xs: [f32]) -> Vec<u8> {
@@ -960,11 +971,21 @@ priv fn SpectralGpu.scroll_history(sp: SpectralGpu, mut enc: pe_gpu_abi.CommandE
     let h = COAST_N - ay
     let sx: u32 = if by[0u64] > 0i32 { by[0u64].to_u32() } else { 0u32 }
     let sy: u32 = k * COAST_N + (if by[1u64] > 0i32 { by[1u64].to_u32() } else { 0u32 })
+    let dx: u32 = if by[0u64] < 0i32 { (-by[0u64]).to_u32() } else { 0u32 }
+    let dy: u32 = k * COAST_N + (if by[1u64] < 0i32 { (-by[1u64]).to_u32() } else { 0u32 })
     let kept: [pe_gpu_abi.Texture; 3] = [sp.coast, sp.coast_wave_b, sp.coast_surf_a]
     for i in 0u64..3u64 {
         let tex = kept[i]
-        enc.copy_texture_to_texture(tex, 0u32, sp.coast_surf_b, 0u32, sx, sy, w, h)
-        enc.copy_texture_to_texture(sp.coast_surf_b, 0u32, tex, 0u32, 0u32, k * COAST_N, w, h)
+        enc.copy_image(
+            .Image { image: tex.id, mip: 0u32, origin: [sx, sy, 0u32] },
+            .Image { image: sp.coast_surf_b.id, mip: 0u32, origin: [dx, dy, 0u32] },
+            [w, h, 1u32],
+        )
+        enc.copy_image(
+            .Image { image: sp.coast_surf_b.id, mip: 0u32, origin: [dx, dy, 0u32] },
+            .Image { image: tex.id, mip: 0u32, origin: [dx, dy, 0u32] },
+            [w, h, 1u32],
+        )
     }
 }
 
@@ -1383,9 +1404,9 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         // 1. Bounded hydrology record upload
         if sim.compiled_hydrology.configured {
             let packed = sim.compiled_hydrology.pack_gpu(sim.terrain_snapshot, frame.time_seconds, frame.eye.to_array())
-            let bytes = pack_vec4_bytes(packed.view_of())
-            if bytes.len() > inst.hydro_records_bytes {
-                let p2 = next_pow2_u64(bytes.len())
+            let byte_len = packed.len() * 16u64
+            if byte_len > inst.hydro_records_bytes {
+                let p2 = next_pow2_u64(byte_len)
                 let new_sz = if p2 > HYDRO_GPU_BYTES { p2 } else { HYDRO_GPU_BYTES }
                 let _ = device.retire_resource(inst.hydro_records.lease)
                 inst.hydro_records = device.create_buffer("pe-ocean.hydro_records", gpu.BufferDesc {
@@ -1393,11 +1414,8 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
                     usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
                 }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
                 inst.hydro_records_bytes = new_sz
-
             }
-            device.queue_write_buffer(inst.hydro_records, 0u32, bytes.view_of()) catch {
-                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-            }
+            upload_vec4_rows(mut device, inst.hydro_records, packed.view_of())?
             inst.bounded_active = true
         } else {
             if inst.bounded_active {
@@ -1492,14 +1510,8 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         sp.next_grids = grids
         sp.next_origin = sim.frame
 
-        let sea_bytes = pack_vec4_bytes(sim.sea_packet.view_of())
-        device.queue_write_buffer(sp.sea, 0u32, sea_bytes.view_of()) catch {
-            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-        }
-        let modes_bytes = pack_vec4_bytes(sim.modes_packet.view_of())
-        device.queue_write_buffer(sp.modes, 0u32, modes_bytes.view_of()) catch {
-            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-        }
+        upload_vec4_rows(mut device, sp.sea, sim.sea_packet.view_of())?
+        upload_vec4_rows(mut device, sp.modes, sim.modes_packet.view_of())?
 
         let same_ground = sp.bed_digest == sim.terrain_digest
         let grid_elems: u64 = (COAST_N * COAST_N).to_u64()

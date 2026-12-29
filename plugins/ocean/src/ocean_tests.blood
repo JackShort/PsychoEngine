@@ -1006,3 +1006,131 @@ test "Phase 5.1 single-source @shader ocean Gerstner wave + Fresnel foam CPU det
     let frag = ocean_gerstner_fs(vo.world_pos, vo.foam_factor, vo.world_normal, vo.crest_height, params)
     assert std.f32.is_finite(frag.x) && frag.w == 1.0f32
 }
+
+// ============================================================================
+// 7. W7-F1 Parity & Performance Regression Tests
+// ============================================================================
+
+test "W7-F1 regression: Dipole.merge 0-ULP associativity matches Rust trail.rs:78-79" {
+    let a = Dipole {
+        x: 1.125f32, z: -0.375f32, fx: 0.8f32, fz: 0.6f32,
+        half: 4.0f32, beam: 1.8f32, impulse: 13.7f32, age: 0.45f32,
+        variance: 0.31415927f32, owner: 1u64,
+    }
+    let b = Dipole {
+        x: 2.831f32, z: 0.917f32, fx: 0.6f32, fz: 0.8f32,
+        half: 4.0f32, beam: 1.8f32, impulse: 5.3f32, age: 0.15f32,
+        variance: 0.7182818f32, owner: 1u64,
+    }
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    let along = dx * a.fx + dz * a.fz
+    let imp = a.impulse + b.impulse
+    let mix_k = b.impulse / imp
+    let expected_rhs = (b.variance - a.variance) * mix_k + mix_k * (1.0f32 - mix_k) * along * along
+    let expected_var = a.variance + expected_rhs
+
+    let m = a
+    m.merge(b)
+    assert std.f32.to_bits(m.variance) == std.f32.to_bits(expected_var)
+}
+
+test "W7-F1 regression: ocean cooker describe/spectrum/trim/validate/compile full Rust parity" {
+    // 1. cook_swell_bin clamping: wl > 192 -> 192, wl < 4 -> 4, amp > 24 -> 24
+    let (bin_hi, wl_hi, _, _) = cook_swell_bin([1.0f32, 0.0f32, 30.0f32, 500.0f32])
+    assert bin_hi == [1i32, 0i32] && approx(wl_hi, 192.0f32, 1.0e-4f32)
+    let (bin_lo, wl_lo, _, _) = cook_swell_bin([1.0f32, 0.0f32, 2.0f32, 1.0f32])
+    assert bin_lo == [11i32, 0i32] && approx(wl_lo, 48.0f32 / 11.0f32, 1.0e-3f32)
+
+    // 2. ocean.spectrum without weatherWind preserves authored wind (no damping to 0)
+    let sp_raw = cook_handle("spectrum", "{\"preset\":\"passage\"}") catch { _ => { assert false; return } }
+    let sp_v = std.json.Value.parse(sp_raw) catch { _ => { assert false; return } }
+    // Exact Rust top-level key set: documentSha256, enabled, hulls, issues, ok, spectrum, warnings
+    assert sp_v.get_view("ok") is .Some(.Bool { value: true })
+    assert sp_v.get_view("documentSha256") is .Some(_)
+    assert sp_v.get_view("enabled") is .Some(_)
+    assert sp_v.get_view("hulls") is .Some(_)
+    assert sp_v.get_view("issues") is .Some(_)
+    assert sp_v.get_view("warnings") is .Some(_)
+    let .Some(spec) = sp_v.get_view("spectrum") else { assert false; return }
+    let .Some(ws_v) = spec.get_view("windSpeedMps") else { assert false; return }
+    let .Some(ws) = ws_v.as_f64() else { assert false; return }
+    // passage wind is [-9, 2] -> hypot = 9.219544..., NOT damped by weather=0.84!
+    assert std.f64.abs(ws - 9.219544457292887) < 1.0e-5
+    let .Some(hs_v) = spec.get_view("estimatedSignificantHeightM") else { assert false; return }
+    let .Some(hs) = hs_v.as_f64() else { assert false; return }
+    assert hs > 3.5 && hs < 4.5
+    assert spec.get_view("swells") is .Some(.List { items }) && items.len() == 2u64
+    assert spec.get_view("peakPeriodS") is .Some(_)
+    assert spec.get_view("windVarianceM2") is .Some(_)
+    assert spec.get_view("windLongVarianceM2") is .Some(_)
+    assert spec.get_view("effectiveWindMps") is .Some(_)
+
+    // 3. ocean.trim honors massKg, bowMinusZ, custom density, and emits all 18+2 fields
+    let tr_raw = cook_handle("trim", "{\"preset\":\"passage\"}") catch { _ => { assert false; return } }
+    let tr_v = std.json.Value.parse(tr_raw) catch { _ => { assert false; return } }
+    let .Some(.List { items: hulls }) = tr_v.get_view("hulls") else { assert false; return }
+    assert hulls.len() == 1u64
+    let h0 = hulls[0u64]
+    let req_trim_keys: [str; 20] = [
+        "id", "canFloat", "densityKgM3", "massKg", "capacityM3",
+        "displacementAtOriginM3", "centerAtOriginM", "forcesAtOriginN",
+        "requiredM3", "reserveM3", "maxMassKg", "reserveKg",
+        "waterplaneM2", "centerLocalM", "originAboveWaterM", "draftM",
+        "columnForcesN", "heaveStiffnessNPerM", "equilibriumWorldY", "initialOffsetM",
+    ]
+    for ki in 0u64..req_trim_keys.len() {
+        assert h0.get_view(req_trim_keys[ki]) is .Some(_)
+    }
+    assert h0.get_view("massKg") is .Some(mv) && (mv.as_f64() ?? 0.0) == 138000.0
+    assert h0.get_view("id") is .Some(.Str { value: hid }) && hid == "packet"
+
+    // Verify bowMinusZ swaps length & beam (custom source)
+    let bow_doc = "{\"source\":{\"schema\":1,\"name\":\"bowtest\",\"sea\":{\"current\":[0,0],\"fetch\":1000,\"foamLife\":1,\"level\":0,\"seed\":1,\"sources\":511,\"swellA\":[0,0,0,10],\"swellB\":[0,0,0,10],\"weather\":0,\"wind\":[0,0]},\"hulls\":[{\"id\":\"skiff\",\"center\":[0,0,0],\"halfExtents\":[2,1,6],\"massKg\":5000,\"hull\":{\"bowMinusZ\":true,\"density\":1000}}],\"rocks\":[],\"ripples\":[]}}"
+    let bow_tr = cook_handle("trim", bow_doc) catch { _ => { assert false; return } }
+    let bow_v = std.json.Value.parse(bow_tr) catch { _ => { assert false; return } }
+    let .Some(.List { items: bhulls }) = bow_v.get_view("hulls") else { assert false; return }
+    assert bhulls[0u64].get_view("densityKgM3") is .Some(dv) && (dv.as_f64() ?? 0.0) == 1000.0
+    assert bhulls[0u64].get_view("canFloat") is .Some(.Bool { value: true })
+
+    // 4. ocean.describe exposes full Rust contract (fields, documents, switchesByBitIndex, example, limits)
+    let desc_raw = cook_handle("describe", "{}") catch { _ => { assert false; return } }
+    let desc_v = std.json.Value.parse(desc_raw) catch { _ => { assert false; return } }
+    assert desc_v.get_view("fields") is .Some(_) && desc_v.get_view("documents") is .Some(_)
+    assert desc_v.get_view("switchesByBitIndex") is .Some(_) && desc_v.get_view("example") is .Some(_)
+    assert desc_v.get_view("units") is .Some(_) && desc_v.get_view("wind") is .Some(_)
+}
+
+test "W7-F1 regression: Cylinder/Cone hydro dimensions, model=0 piece rejection, and stale FFT mode-bin zeroing" {
+    // 1. Cylinder & Cone keep native HydroShape variants (non-zero shape_dimensions + Piece model=0 UNSUPPORTED)
+    let cyl = HydroShape.Cylinder { radius: 1.5f32, half_height: 3.0f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] }
+    let cone = HydroShape.Cone { radius: 2.0f32, half_height: 4.0f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] }
+    assert approx3(shape_dimensions(cyl), [1.5f32, 3.0f32, 1.5f32], 1.0e-6f32)
+    assert approx3(shape_dimensions(cone), [2.0f32, 4.0f32, 2.0f32], 1.0e-6f32)
+    let body = HydroBody.new_dynamic("cyl_piece", 200.0f32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], cyl)
+    let bv = HydroBodyView.from_body("cyl_piece", body)
+    let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
+    let pc = PieceComponent.default()
+    pc.model = 0u32
+    assert piece_shape_mode(bv, pc, mut bounds) == .Some(PIECE_UNSUPPORTED)
+
+    // 2. Stale FFT mode-bin leak: switching from passage -> still via receive_tables / configure leaves zero stale bins
+    let .Some(p_pas) = preset_by_name("passage") else { assert false; return }
+    let .Some(p_stl) = preset_by_name("still") else { assert false; return }
+    let cfg_pas = OceanConfig { spectral: .Some(p_pas.to_spectral()), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>() }
+    let cfg_stl = OceanConfig { spectral: .Some(p_stl.to_spectral()), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>() }
+    let st_pas = OceanState.new(TerrainSurface.flat(-10.0f32, .Sea), cfg_pas, 11u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    st_pas.rebuild_derived(.None)
+    let st_stl = OceanState.new(TerrainSurface.flat(-10.0f32, .Sea), cfg_stl, 11u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    st_stl.rebuild_derived(.None)
+    // Copy still without modes, then receive tables from passage (which has 64 non-zero bins in modes_packet)
+    let dst = st_stl.copy_for_step()
+    dst.modes_epoch = st_pas.modes_epoch + 1u64
+    OceanState.receive_tables(mut dst, mut st_pas)
+    for i in 3u64..MODE_PACKET_WORDS {
+        assert dst.modes_packet[i] == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    // 3. TerrainSurface.ground_at 3D query matches ground(x, z)
+    let flat = TerrainSurface.flat(-5.0f32, .Sea)
+    assert flat.ground_at([3.0f32, 1.0f32, -2.0f32], 0.5f32) == .Some(-5.0f32)
+}

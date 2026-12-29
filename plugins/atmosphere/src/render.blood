@@ -343,6 +343,10 @@ pub struct AtmosphereRenderInst {
     // Planet-scale volumetric cloud system
     pub clouds: CloudRenderState
 
+    // Cached physical sky solver (avoids rebuilding LUT/SH caches every frame)
+    pub sky_solver: SkySolver
+    pub sky_lut_updates: u32
+
     // Runtime flags & diagnostics
     pub active: bool
     pub noise_ready: bool
@@ -447,7 +451,7 @@ priv fn AtmosphereRenderInst.rebuild_storm_bind_groups(
     inst.survey_bg = mk_explicit_bg(mut device, inst.survey_bgl, [
         bg_buf(0u32, inst.storm), bg_tex(1u32, inst.light_3d_view), bg_sam(2u32, inst.linear_clamp),
         bg_tex(3u32, inst.scene_copy_view), bg_tex(4u32, inst.depth_standin_view),
-        bg_tex(5u32, inst.plan_view), bg_tex(6u32, inst.layers_view), bg_tex(7u32, inst.mask_view),
+        bg_tex(5u32, inst.plan_view), bg_tex(6u32, inst.mask_view), bg_tex(7u32, inst.layers_view),
     ])?
     inst.integrate_bg = mk_explicit_bg(mut device, inst.integrate_bgl, [
         bg_buf(0u32, inst.storm), bg_tex(1u32, inst.plan_view), bg_tex(2u32, inst.layers_view),
@@ -455,18 +459,18 @@ priv fn AtmosphereRenderInst.rebuild_storm_bind_groups(
         bg_tex(6u32, inst.metrics_view), bg_tex(7u32, inst.radiance_view),
     ])?
     inst.motion_bg = mk_explicit_bg(mut device, inst.motion_bgl, [
-        bg_buf(0u32, inst.storm), bg_buf(1u32, inst.storm_travel), bg_tex(2u32, inst.mask_view),
-        bg_tex(3u32, inst.depth_standin_view), bg_buf(4u32, inst.storm_sprites), bg_buf(5u32, inst.storm_stats),
+        bg_buf(0u32, inst.storm), bg_buf(1u32, inst.storm_travel), bg_tex(2u32, inst.scene_copy_view),
+        bg_tex(3u32, inst.depth_standin_view), bg_buf(4u32, inst.storm_stats), bg_buf(5u32, inst.storm_sprites),
     ])?
     inst.resolve_bg = mk_explicit_bg(mut device, inst.resolve_bgl, [
-        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.radiance_view), bg_tex(2u32, inst.metrics_view),
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.metrics_view), bg_tex(2u32, inst.radiance_view),
         bg_tex(3u32, inst.scene_copy_view), bg_tex(4u32, inst.depth_standin_view),
-        bg_tex(5u32, inst.noise_3d_view), bg_tex(6u32, inst.mask_view), bg_sam(7u32, inst.linear_clamp),
+        bg_tex(5u32, inst.mask_view), bg_tex(6u32, inst.noise_3d_view), bg_sam(7u32, inst.linear_clamp),
         bg_tex(8u32, inst.dome_view), bg_sam(9u32, inst.tile_repeat),
     ])?
     inst.draw_bg = mk_explicit_bg(mut device, inst.draw_bgl, [
-        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.metrics_view), bg_tex(2u32, inst.mask_view),
-        bg_buf(3u32, inst.storm_sprites), bg_tex(4u32, inst.dome_view), bg_sam(5u32, inst.linear_clamp),
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.metrics_view), bg_tex(2u32, inst.layers_view),
+        bg_buf(3u32, inst.storm_sprites), bg_tex(4u32, inst.noise_3d_view), bg_sam(5u32, inst.tile_repeat),
     ])?
     inst.storm_compute_bg = inst.shape_bg
     inst.storm_render_bg = inst.resolve_bg
@@ -497,6 +501,7 @@ pub fn AtmosphereRenderInst.ensure_dynamic_resources(
         let _ = device.retire_resource(inst.storm_travel.lease)
         inst.storm_travel = mk_storage_buf(mut device, "pe-atmosphere.stormTravel", next_bytes)?
         inst.travel_bytes = next_bytes
+        rebuilt = true
     }
 
     let cloud_n = if state.n[CLOUD] > DEFAULT_CLOUD_SLOTS { state.n[CLOUD] } else { DEFAULT_CLOUD_SLOTS }
@@ -732,16 +737,29 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
         let draw_mod = device.create_shader_module("pe-atmosphere.stormDraw", wgsl_storm_draw()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let draw_pipe = device.create_render_pipeline(draw_pl.id, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .Some(.Depth32Float)
-            vertex_stride: 0u32
-            cull: .None
-            depth_write: false
-            depth_compare: .GreaterEqual
-            alpha_blend: true
-            samples: 1u32
-        }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let draw_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "pe-atmosphere.stormDraw"
+            layout: draw_pl.id
+            vertex: draw_mod
+            vertex_entry: "vs_main"
+            fragment: .Some(draw_mod)
+            fragment_entry: "fs_main"
+            targets: [
+                pe_gpu_abi.Target {
+                    format: pe_gpu_abi.FMT_RGBA16FLOAT
+                    write: pe_gpu_abi.WRITE_COLOR
+                    blend: .Some(pe_gpu_abi.Blend {
+                        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+                        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+                    })
+                },
+                pe_gpu_abi.Target {
+                    format: pe_gpu_abi.FMT_RGBA16FLOAT
+                    write: 0u32
+                },
+            ]
+            depth: .Some(pe_gpu_abi.DepthState { write: false })
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
         let shape_bg = mk_explicit_bg(mut device, shape_bgl, [
             bg_buf(0u32, storm), bg_buf(1u32, storm_cache),
@@ -761,7 +779,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
         let survey_bg = mk_explicit_bg(mut device, survey_bgl, [
             bg_buf(0u32, storm), bg_tex(1u32, light_3d_view), bg_sam(2u32, linear_clamp),
             bg_tex(3u32, scene_copy_view), bg_tex(4u32, depth_standin_view),
-            bg_tex(5u32, plan_view), bg_tex(6u32, layers_view), bg_tex(7u32, mask_view),
+            bg_tex(5u32, plan_view), bg_tex(6u32, mask_view), bg_tex(7u32, layers_view),
         ])?
         let integrate_bg = mk_explicit_bg(mut device, integrate_bgl, [
             bg_buf(0u32, storm), bg_tex(1u32, plan_view), bg_tex(2u32, layers_view),
@@ -769,18 +787,18 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             bg_tex(6u32, metrics_view), bg_tex(7u32, radiance_view),
         ])?
         let motion_bg = mk_explicit_bg(mut device, motion_bgl, [
-            bg_buf(0u32, storm), bg_buf(1u32, storm_travel), bg_tex(2u32, mask_view),
-            bg_tex(3u32, depth_standin_view), bg_buf(4u32, storm_sprites), bg_buf(5u32, storm_stats),
+            bg_buf(0u32, storm), bg_buf(1u32, storm_travel), bg_tex(2u32, scene_copy_view),
+            bg_tex(3u32, depth_standin_view), bg_buf(4u32, storm_stats), bg_buf(5u32, storm_sprites),
         ])?
         let resolve_bg = mk_explicit_bg(mut device, resolve_bgl, [
-            bg_buf(0u32, storm), bg_tex(1u32, radiance_view), bg_tex(2u32, metrics_view),
+            bg_buf(0u32, storm), bg_tex(1u32, metrics_view), bg_tex(2u32, radiance_view),
             bg_tex(3u32, scene_copy_view), bg_tex(4u32, depth_standin_view),
-            bg_tex(5u32, noise_3d_view), bg_tex(6u32, mask_view), bg_sam(7u32, linear_clamp),
+            bg_tex(5u32, mask_view), bg_tex(6u32, noise_3d_view), bg_sam(7u32, linear_clamp),
             bg_tex(8u32, dome_view), bg_sam(9u32, tile_repeat),
         ])?
         let draw_bg = mk_explicit_bg(mut device, draw_bgl, [
-            bg_buf(0u32, storm), bg_tex(1u32, metrics_view), bg_tex(2u32, mask_view),
-            bg_buf(3u32, storm_sprites), bg_tex(4u32, dome_view), bg_sam(5u32, linear_clamp),
+            bg_buf(0u32, storm), bg_tex(1u32, metrics_view), bg_tex(2u32, layers_view),
+            bg_buf(3u32, storm_sprites), bg_tex(4u32, noise_3d_view), bg_sam(5u32, tile_repeat),
         ])?
         let clouds = CloudRenderState.create(mut device, false)?
 
@@ -805,6 +823,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             noise_bg, shape_bg, light_bg, sky_bg, census_bg,
             survey_bg, integrate_bg, motion_bg, resolve_bg, draw_bg,
             storm_compute_bg: shape_bg, storm_render_bg: resolve_bg, clouds,
+            sky_solver: SkySolver.new(.Standard), sky_lut_updates: 0u32,
             active: false, noise_ready: false, needs_reset: true, last_tick: .None,
             passes_encoded: 0u64, last_sky_updates: 0u32,
         }
@@ -852,8 +871,12 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             optics: sim.optics
             clouds: sim.sky_clouds
         }
-        let solver = SkySolver.new(if frame.compact_profile { .Compact } else { .Standard })
-        let ill = solver.illuminate(env, sim.baseline_weather, frame.eye, frame.time_seconds, frame.offline)
+        let want_quality = if frame.compact_profile { SkyQuality.Compact } else { SkyQuality.Standard }
+        if inst.sky_solver.quality != want_quality {
+            inst.sky_solver = SkySolver.new(want_quality)
+            inst.sky_lut_updates = 0u32
+        }
+        let ill = inst.sky_solver.illuminate(env, sim.baseline_weather, frame.eye, frame.time_seconds, frame.offline)
         let sh_ubo = pack_sky_diffuse_gpu(ill.sky_diffuse)
         let sh_bytes = std.pod.to_bytes<SkyDiffuseShGpu>(sh_ubo)
         device.queue_write_buffer(inst.sky_sh_buf, 0u32, sh_bytes.view_of()) catch {
@@ -864,12 +887,15 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
         device.queue_write_buffer(inst.sky_ill_buf, 0u32, ill_bytes.view_of()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        if solver.lookup is .Some(lk) {
-            let lut_bytes = lk.encode_rgba16f_bytes()
-            device.queue_write_texture(inst.sky_lut_tex, 0u32, 0u32, 0u32, lk.size[0u64], lk.size[1u64], lut_bytes.view_of()) catch {
-                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        if inst.sky_solver.updates != inst.sky_lut_updates {
+            if inst.sky_solver.lookup is .Some(lk) {
+                let lut_bytes = lk.encode_rgba16f_bytes()
+                device.queue_write_texture(inst.sky_lut_tex, 0u32, 0u32, 0u32, lk.size[0u64], lk.size[1u64], lut_bytes.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+                inst.sky_lut_updates = inst.sky_solver.updates
+                inst.last_sky_updates += 1u32
             }
-            inst.last_sky_updates += 1u32
         }
         inst.clouds.prepare(mut device, env, sim.baseline_weather, frame)?
     }
@@ -969,14 +995,10 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 enc.dispatch_workgroups((inst.sprite_count + 63u32) / 64u32, 1u32, 1u32)
                 enc.end_compute_pass()
 
-                enc.begin_render_pass("pe-atmosphere.stormDraw", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id
-                    color_load: .Load
-                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                    depth_view: ctx.depth_view_id
-                    depth_load: .Load
-                    depth_clear: 0.0f32
-                })
+                let hdr = pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP }
+                let motion_target = pe_gpu_abi.PassColor { view: inst.scene_copy_view.id, load: pe_gpu_abi.LOAD_KEEP }
+                let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
+                enc.begin_wide_pass("pe-atmosphere.stormDraw", [hdr, motion_target], .Some(depth), pe_gpu_abi.PassExtra {})
                 enc.set_render_pipeline(inst.draw_pipe)
                 enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.draw_bg, no_dyn)
                 enc.draw(6u32, inst.sprite_count, 0u32, 0u32)

@@ -20,6 +20,7 @@ pub fn bc7_encoded_bytes(width: u32, height: u32) -> u64 {
 }
 
 /// Encode an RGBA8 image (or 4-row-aligned strip) directly into `dst` (at least `bc7_encoded_bytes(width, height)` bytes).
+/// Uses `std.sync.SimPool` across block rows when `bx * by >= 64` and multiple threads are configured (0-ULP bit-exact!).
 @overflow(wrap)
 @deterministic
 pub fn bc7_encode_rgba_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) {
@@ -27,6 +28,20 @@ pub fn bc7_encode_rgba_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) 
     let h = height.to_u64()
     let bx = div_ceil_u64(w, 4u64)
     let by = div_ceil_u64(h, 4u64)
+    let row_bytes = bx * 16u64
+    if bx * by >= 64u64 && by >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let total = by * row_bytes
+        std.sync.SimPool.par_chunks_mut<u8>(mut dst[0u64..total], row_bytes, |ty: u64, mut row_dst: [u8]| {
+            let off: u64 = 0u64
+            for tx in 0u64..bx {
+                let block = extract_block_4x4(rgba, w, h, tx, ty)
+                let packed = bc7_encode_block(block)
+                write_block_16(mut row_dst, off, packed)
+                off += 16u64
+            }
+        })
+        return
+    }
     let off: u64 = 0u64
     for ty in 0u64..by {
         for tx in 0u64..bx {
@@ -698,4 +713,22 @@ pub fn bc7_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
         }
     }
     out
+}
+
+test "W7-F1 regression: bc7_encode_rgba SimPool 1T equals 4T bit-exact" {
+    let w = 64u32
+    let h = 64u32
+    let rgba = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            rgba.push(((x * 4u32 + y * 3u32) & 255u32).to_u8())
+            rgba.push(((x * 7u32 ^ y * 5u32) & 255u32).to_u8())
+            rgba.push(((255u32 - y * 3u32) & 255u32).to_u8())
+            rgba.push(if ((x + y) & 3u32) == 0u32 { 128u8 } else { 255u8 })
+        }
+    }
+    let a = std.sync.SimPool.with_threads<Vec<u8>>(1u64, || -> Vec<u8> { bc7_encode_rgba(rgba.view_of(), w, h) })
+    let b = std.sync.SimPool.with_threads<Vec<u8>>(4u64, || -> Vec<u8> { bc7_encode_rgba(rgba.view_of(), w, h) })
+    assert a.len() == bc7_encoded_bytes(w, h)
+    assert pe_codec.digest(a.view_of()) == pe_codec.digest(b.view_of())
 }

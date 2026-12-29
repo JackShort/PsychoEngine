@@ -1196,24 +1196,51 @@ priv fn Solver.grow_pool(mut s: Solver, need: u64) {
         s.pressure.red.push(0.0f32)
         s.pressure.black.push(0.0f32)
     }
-    for sl in old_room..new_room { s.free_slots.push(sl.to_u32()) }
+    for sl in old_room..new_room { push_min_free(mut s.free_slots, sl.to_u32()) }
     s.room = new_room
 }
 
-priv fn pop_min_free(mut free: Vec<u32>) -> Option<u32> {
-    if free.is_empty() { return .None }
-    let best_i: u64 = 0u64
-    let best_v = free[0u64]
-    for i in 1u64..free.len() {
-        if free[i] < best_v {
-            best_v = free[i]
-            best_i = i
+/// Inserts a free brick slot into the binary min-heap in `O(log B)` time.
+@deterministic
+fn push_min_free(mut free: Vec<u32>, slot: u32) {
+    let idx = free.len()
+    free.push(slot)
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if free[parent] <= free[idx] { break }
+        let tmp = free[parent]
+        free[parent] = free[idx]
+        free[idx] = tmp
+        idx = parent
+    }
+}
+
+/// Pops the minimum free brick slot from the binary min-heap in `O(log B)` time
+/// (exact same slot selection order as the legacy `O(B)` linear scan).
+@deterministic
+fn pop_min_free(mut free: Vec<u32>) -> Option<u32> {
+    let n = free.len()
+    if n == 0u64 { return .None }
+    let min_v = free[0u64]
+    let last_v = free[n - 1u64]
+    let _ = try free.pop()
+    let rem = free.len()
+    if rem > 0u64 {
+        free[0u64] = last_v
+        let idx: u64 = 0u64
+        loop {
+            let left = idx * 2u64 + 1u64
+            if left >= rem { break }
+            let right = left + 1u64
+            let best = if right < rem && free[right] < free[left] { right } else { left }
+            if free[idx] <= free[best] { break }
+            let tmp = free[idx]
+            free[idx] = free[best]
+            free[best] = tmp
+            idx = best
         }
     }
-    let last = free.len() - 1u64
-    if best_i != last { free[best_i] = free[last] }
-    let _ = try free.pop()
-    .Some(best_v)
+    .Some(min_v)
 }
 
 priv fn filter_floor(move list: Vec<[i32; 3]>, floor: bool) -> Vec<[i32; 3]> {
@@ -1332,7 +1359,7 @@ priv fn Solver.lay_out(mut s: Solver, things: [SimThing], dt: f32) -> Result<(),
                 s.tally.dropped += s.measures[i].sums[0u64].to_f64() * h3
             }
             s.tally.freed += 1u64
-            s.free_slots.push(bs.slot)
+            push_min_free(mut s.free_slots, bs.slot)
         }
     }
     if all.len() + 2u64 > s.room {

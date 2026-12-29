@@ -1841,3 +1841,115 @@ test "fluid_arithmetic_path_velocity_uses_direct_division" {
     assert v.y.to_bits() == 0x417a703fu32
     assert v.z.to_bits() == 0x40800896u32
 }
+
+// ============================================================================
+// W7-F1 Parity & Performance Regression Tests
+// ============================================================================
+
+test "W7-F1 regression: volume bake single revision key, Model ground_light occlusion, Paeth PNG & min-heap free slots" {
+    // 1. Volume bake emits valid JSON with a SINGLE "revision" key (no duplicate key after lean merge!)
+    let host = TestAuthorHost.new()
+    let grants = pe_plugin.GrantSet.all()
+    let build = r#"{"id":"vreg","source":"fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\nsource(\"fire\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })","quality":"draft","moments":[0.25,0.5]}"#
+    assert host.run(grants, OP_FLUID_BUILD, build) is .Ok(_)
+    let .Ok(vol_out) = host.run(grants, OP_FLUID_BAKE, r#"{"id":"vreg","frames":4,"volumeEdge":24}"#) else { assert false; return }
+    let rev_hits: u64 = 0u64
+    let needle = "\"revision\":"
+    let needle_b: [u8] = needle
+    let out_b: [u8] = vol_out
+    if out_b.len() >= needle_b.len() {
+        for i in 0u64..(out_b.len() - needle_b.len() + 1u64) {
+            let matched = true
+            for j in 0u64..needle_b.len() {
+                if out_b[i + j] != needle_b[j] { matched = false; break }
+            }
+            if matched { rev_hits += 1u64 }
+        }
+    }
+    assert rev_hits == 1u64
+
+    // 2. ground_light honors Shape.Model colliders (closed box room around fire occludes all 16 directions)
+    //    AND SimPool 1T == 4T bit-exact determinism!
+    let v = Volume.default()
+    v.cell = 0.05f32
+    v.turns = [1.0f32, 0.0f32]
+    for n in 0i32..64i32 {
+        let px = n % 4i32 - 2i32
+        let py = (n / 4i32) % 4i32 - 1i32
+        let pz = n / 16i32 - 2i32
+        v.places.push([px, py, pz])
+        let hot = px >= -1i32 && px < 1i32 && py >= 0i32 && py < 2i32 && pz >= -1i32 && pz < 1i32
+        let cell_h: [pe_math.Half; 4] = if hot {
+            [pe_math.HALF_ZERO, pe_math.Half.from_f32(1500.0f32), pe_math.HALF_ZERO, pe_math.Half.from_f32(1.0e-3f32)]
+        } else {
+            [pe_math.HALF_ZERO; 4]
+        }
+        for _ in 0u64..BRICK_CELLS { v.gas.push(cell_h) }
+    }
+    v.bound()
+    let d_open = Doc.default()
+    d_open.cell = 0.05f32
+    d_open.ground = .Some(0.0f32)
+    d_open.look.density = 40.0f32
+    let d_model = d_open.clone_doc()
+    let room_solid = SolidMesh.new(test_mesh_room(0.25f32, 0.0f32), false)
+    let mspec = ModelSpec.default("room")
+    mspec.low = [-1.5f32, -1.5f32, -1.5f32]
+    mspec.high = [1.5f32, 1.5f32, 1.5f32]
+    mspec.solid = .Some(move room_solid)
+    let mbody = Body.new(.Model(move mspec))
+    mbody.at = [0.0f32, 0.4f32, 0.0f32]
+    d_model.colliders.push(Collider { name: "room", body: move mbody })
+    let test_rings: [f32; 2] = [8.0f32, 16.0f32]
+    let glow_fn = |g: [f32; 4]| -> pe_math.Vec3 { pe_math.Vec3.new(g[3u64] * 40.0f32, 0.0f32, 0.0f32) }
+    let open_res = std.sync.SimPool.with_threads<FoundGround>(1u64, || -> FoundGround {
+        ground_light(d_open, v, pe_math.Vec3.zero(), test_rings, glow_fn)
+    })
+    let open_res_4t = std.sync.SimPool.with_threads<FoundGround>(4u64, || -> FoundGround {
+        ground_light(d_open, v, pe_math.Vec3.zero(), test_rings, glow_fn)
+    })
+    assert open_res.rings[0u64].1 == 1.0f32 && open_res.rings[1u64].1 == 1.0f32
+    assert open_res.rings[0u64].0.x.to_bits() == open_res_4t.rings[0u64].0.x.to_bits()
+    assert open_res.sides.x.to_bits() == open_res_4t.sides.x.to_bits()
+
+    let shut_res = ground_light(d_model, v, pe_math.Vec3.zero(), test_rings, glow_fn)
+    assert shut_res.rings[0u64].1 == 0.0f32 && shut_res.rings[1u64].1 == 0.0f32
+
+    // 3. encode_png_rgba Sub+Paeth + std.hash.crc32 lossless roundtrip and strong compression
+    let w = 64u32
+    let h = 48u32
+    let px = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            px.push(((x * 3u32 + y * 2u32) & 255u32).to_u8())
+            px.push(((x * 5u32 + y * 4u32) & 255u32).to_u8())
+            px.push(((255u32 - y * 3u32) & 255u32).to_u8())
+            px.push(if x < 16u32 { 0u8 } else { 255u8 })
+        }
+    }
+    let orig_px = px.clone()
+    let png = encode_png_rgba(StudioImage.from_rgba(w, h, move px))
+    assert png.len() < orig_px.len() / 2u64
+    let dec = try { art.png_decode_rgba(png.view_of())? } catch { _ => { assert false; return } }
+    assert dec.width == w && dec.height == h && dec.rgba.len() == orig_px.len()
+    for i in 0u64..orig_px.len() {
+        assert dec.rgba[i] == orig_px[i]
+    }
+
+    // 4. Binary min-heap push_min_free / pop_min_free returns strictly ascending slots
+    let heap = Vec.new<u32>()
+    let inputs: [u32; 12] = [42u32, 7u32, 19u32, 3u32, 99u32, 11u32, 2u32, 55u32, 18u32, 5u32, 71u32, 13u32]
+    for i in 0u64..12u64 { push_min_free(mut heap, inputs[i]) }
+    assert pop_min_free(mut heap) == .Some(2u32)
+    assert pop_min_free(mut heap) == .Some(3u32)
+    push_min_free(mut heap, 1u32)
+    push_min_free(mut heap, 8u32)
+    let prev: u32 = 0u32
+    let popped: u64 = 0u64
+    while pop_min_free(mut heap) is .Some(val) {
+        assert val > prev
+        prev = val
+        popped += 1u64
+    }
+    assert popped == 12u64
+}

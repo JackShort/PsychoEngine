@@ -883,7 +883,27 @@ priv fn AtmosphereState.transition_cmd(mut s: AtmosphereState, args: std.json.Va
 
 @deterministic
 pub fn AtmosphereState.advance(mut s: AtmosphereState, tick: u32) {
+    let has_active_transition = for j in 0u64..s.transitions.len() {
+        if s.transitions[j].field != 0u32 { break true }
+    } else { false }
     let cloud_n = s.n[CLOUD].to_u64()
+    if !has_active_transition {
+        if cloud_n == 0u64 { return }
+        for j in 0u64..cloud_n {
+            let b = packet_at(s.p.view_of(), CLOUD, j)
+            let drift = xyz(s.p[b + 4u64])
+            let zero_drift = drift[0u64] == 0.0f32 && drift[1u64] == 0.0f32 && drift[2u64] == 0.0f32
+            if s.controlled(CLOUD, s.p[b][0u64].to_u32()) == 0u32
+                && !zero_drift
+                && tick.to_f32() != s.p[b + 5u64][3u64]
+            {
+                let x = v3_add(xyz(s.p[b + 1u64]), v3_scale(drift, 1.0f32 / 60.0f32))
+                s.p[b + 1u64] = row(x, s.p[b + 1u64][3u64])
+                s.dirty = true
+            }
+        }
+        return
+    }
     let anchored = Vec.filled<bool>(cloud_n, false)
     let rfields = region_fields()
     let cfields = cloud_fields()

@@ -29,31 +29,76 @@ priv fn fluid_parent_dir(path: str) -> str {
 }
 
 /// Discovers the authoring-capable `psychoengine-player` binary (`--fluid-worker` / `wgpu`).
+/// Prefers explicit `PSYCHOENGINE_PLAYER_BIN`, then authoring binaries (`.../authoring/psychoengine-player`),
+/// before falling back to generic `discover_native_player_bin` or a bare sibling binary.
 pub fn discover_fluid_authoring_player(repo_root: str, project_root: str) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !repo_root.is_empty() {
-        if engine.discover_native_player_bin(repo_root) is .Some(bin) { return .Some(bin) }
+    if std.sys.Env.var("PSYCHOENGINE_PLAYER_BIN") is .Some(env_bin) && !env_bin.is_empty() && fluid_host_exists(env_bin) {
+        return .Some(env_bin)
     }
-    if engine.discover_native_player_bin("") is .Some(bin) { return .Some(bin) }
+    let bin = engine.DesktopTarget.host().player_filename()
+    if !repo_root.is_empty() {
+        let repo_auth = "${repo_root}/target/native/authoring/${bin}"
+        if fluid_host_exists(repo_auth) { return .Some(repo_auth) }
+    }
     if !project_root.is_empty() {
-        if engine.discover_native_player_bin(project_root) is .Some(bin) { return .Some(bin) }
+        let proj_auth = "${project_root}/target/native/authoring/${bin}"
+        if fluid_host_exists(proj_auth) { return .Some(proj_auth) }
     }
     if (try std.sys.Process.self_path()) is .Ok(self_p) && !self_p.is_empty() {
         let exe_dir = fluid_parent_dir(self_p)
         if !exe_dir.is_empty() {
             let parent_dir = fluid_parent_dir(exe_dir)
-            let cands: [str; 4] = [
-                "${exe_dir}/authoring/psychoengine-player",
-                "${parent_dir}/native/authoring/psychoengine-player",
-                "${parent_dir}/authoring/psychoengine-player",
-                "${exe_dir}/psychoengine-player",
+            let auth_cands: [str; 3] = [
+                "${exe_dir}/authoring/${bin}",
+                "${parent_dir}/native/authoring/${bin}",
+                "${parent_dir}/authoring/${bin}",
             ]
-            for i in 0u64..4u64 {
-                if fluid_host_exists(cands[i]) { return .Some(cands[i].clone()) }
+            for i in 0u64..3u64 {
+                if fluid_host_exists(auth_cands[i]) { return .Some(auth_cands[i].clone()) }
             }
         }
     }
+    if !repo_root.is_empty() {
+        if engine.discover_native_player_bin(repo_root) is .Some(found) { return .Some(found) }
+    }
+    if engine.discover_native_player_bin("") is .Some(found) { return .Some(found) }
+    if !project_root.is_empty() {
+        if engine.discover_native_player_bin(project_root) is .Some(found) { return .Some(found) }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(self_p) && !self_p.is_empty() {
+        let exe_dir = fluid_parent_dir(self_p)
+        if !exe_dir.is_empty() {
+            let sibling = "${exe_dir}/${bin}"
+            if fluid_host_exists(sibling) { return .Some(sibling) }
+        }
+    }
     .None
+}
+
+/// Caches the SHA-256 of the ~36 MiB `psychoengine-player` binary keyed by `(path, size, mtime_ns)`
+/// under `<project>/.engine/fluid/.player-sha` so repeated film bakes avoid re-hashing the executable.
+priv fn cached_player_sha256(project_root: str, player_bin: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs } {
+    let stamp = match try std.sys.Fs.stat(player_bin) {
+        .Ok(st) => "${player_bin}|${st.len}|${st.modified.ns}"
+        .Err(_) => ""
+    }
+    let cache_path = "${project_root}/.engine/fluid/.player-sha"
+    if !stamp.is_empty() && !project_root.is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+        if raw_opt is .Some(raw) {
+            let lines = raw.split("\n")
+            if lines.len() >= 2u64 && lines[0u64] == stamp && lines[1u64].len() == 64u64 {
+                return .Ok(lines[1u64].clone())
+            }
+        }
+    }
+    let sha = file_sha256(player_bin)?
+    if !stamp.is_empty() && !project_root.is_empty() {
+        let _ = write_file_atomic(cache_path, std.bytes.of_str("${stamp}\n${sha}\n"))
+    }
+    .Ok(move sha)
 }
 
 /// Older native bundles used the private "word" tag. Keep those readable
@@ -210,6 +255,27 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot create fluid run dir `${run_dir}`: ${kind.message()}"))
     }
 
+    // Fast path matching Rust `tool.rs:73-77`: if the order only asks for simulation telemetry
+    // (`keep`, `shots`, `lattice`, `film` all empty/None) and `<run_dir>/gpu-run.json` already exists,
+    // return the cached `SimRun` directly without spawning `psychoengine-player` or initializing wgpu.
+    if order.keep.is_empty() && order.shots.is_empty() && order.lattice is .None && film is .None {
+        let run_path = "${run_dir}/${pe_fluid_studio.FLUID_GPU_RUN_FILE}"
+        if fluid_host_exists(run_path) {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(run_path)
+            if txt_opt is .Some(txt) {
+                if pe_fluid_studio.decode_sim_run_json(txt) is .Ok(cached_run) {
+                    let reply_json = pe_fluid_studio.encode_fluid_gpu_reply(pe_fluid_studio.FluidGpuOrderReply {
+                        run: move cached_run
+                        volume: Vec.new<u8>()
+                        shots: Vec.new<Option<pe_fluid_studio.FluidGpuShotOutput>>()
+                        tops: Vec.new<f32>()
+                    })
+                    return .Ok(pe_plugin.Answer.Text { text: move reply_json })
+                }
+            }
+        }
+    }
+
     // The displayed lighting is absent from the simulation key. A kept film
     // additionally depends on the camera, frame selection, lighting, detail
     // and authoring player that produced the raw images. The sources of the
@@ -221,7 +287,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let wish = pe_fluid_studio.BakeCacheWish {
             azimuth: c.azimuth, elevation: c.elevation, hide: c.hide, right: c.right
         }
-        if has_proj && file_sha256(player_bin) is .Ok(player) {
+        if has_proj && cached_player_sha256(project_root, player_bin) is .Ok(player) {
             let look = pe_fluid_studio.film_cache_key(order.doc, plan, wish)
             let hash = pe_codec.digest_str("${player}${world.player_sources()}${look}")
             film_path = "${run_dir}/${hash[0u64..16u64]}.film"
@@ -381,6 +447,40 @@ test "fluid worker progress accepts both native tool revisions and leaves driver
     assert engine.j_opt_u64(msg, "frame", 0u64) is .Ok(7u64)
     let .Some(drawing) = fluid_progress(pe_fluid_studio.encode_worker_word_drawing(3u64, 4u64)) else { assert false; return }
     assert drawing.contains("\"say\":\"drawing\"") && drawing.contains("\"of\":4")
+}
+
+test "W7-F1 regression: fluid authoring player discovery and cached_player_sha256" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = "/tmp/pe-w7f1-fluid-host-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let bin = engine.DesktopTarget.host().player_filename()
+        let auth_dir = "${base}/repo/target/native/authoring"
+        let ship_dir = "${base}/repo/target/native"
+        let proj = "${base}/proj"
+        for d in [auth_dir.clone(), ship_dir.clone(), proj.clone()] {
+            std.sys.Fs.make_dir_all(d) catch { _ => { assert false; return } }
+        }
+        let auth_bin = "${auth_dir}/${bin}"
+        let ship_bin = "${ship_dir}/${bin}"
+        std.sys.Fs.write(ship_bin, std.bytes.of_str("shipping-binary-v1")) catch { _ => { assert false; return } }
+        std.sys.Fs.write(auth_bin, std.bytes.of_str("authoring-binary-v1")) catch { _ => { assert false; return } }
+
+        // 1. Authoring player under repo_root is preferred over shipping binary
+        let found = discover_fluid_authoring_player("${base}/repo", proj)
+        if std.sys.Env.var("PSYCHOENGINE_PLAYER_BIN") is .None {
+            assert found == .Some(auth_bin.clone())
+        }
+
+        // 2. cached_player_sha256 caches digest and invalidates when file contents change
+        let .Ok(s1) = cached_player_sha256(proj, auth_bin) else { assert false; return }
+        let .Ok(s2) = cached_player_sha256(proj, auth_bin) else { assert false; return }
+        assert s1 == s2 && s1.len() == 64u64
+        assert fluid_host_exists("${proj}/.engine/fluid/.player-sha")
+        std.sys.Fs.write(auth_bin, std.bytes.of_str("authoring-binary-v2-longer")) catch { _ => { assert false; return } }
+        let .Ok(s3) = cached_player_sha256(proj, auth_bin) else { assert false; return }
+        assert s3 != s1 && s3.len() == 64u64
+    }
 }
 
 /// Consume worker outputs a moment at a time. This avoids copying hundreds

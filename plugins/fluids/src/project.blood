@@ -250,53 +250,51 @@ pub fn FluidRegion.project_gas(mut reg: FluidRegion, mut w: Work) {
         return
     }
     w.ensure_len(n)
+    w.ensure_gas_len(n)
     let nd: u64 = if a.planar() { 2u64 } else { 3u64 }
     let sx = a.shape[0u64]; let sy = a.shape[1u64]; let sz = a.shape[2u64]
     let st_y = a.stride[1u64]; let st_z = a.stride[2u64]
 
-    // Unpack L1-resident SoA velocity / pressure / solid arrays once
-    let vx = Vec.with_capacity<f32>(n)
-    let vy = Vec.with_capacity<f32>(n)
-    let vz = Vec.with_capacity<f32>(n)
-    let p_arr = Vec.filled<f32>(n, 0.0f32)
-    let sol = Vec.with_capacity<f32>(n)
+    // Reuse persistent L1-resident SoA velocity / pressure / solid / stencil arrays from `Work`
+    // (ZERO per-substep heap allocations!)
+    let vx_m = w.prev_vx.items.slice_mut(0u64, n)
+    let vy_m = w.prev_vy.items.slice_mut(0u64, n)
+    let vz_m = w.prev_vz.items.slice_mut(0u64, n)
+    let p_m = w.p_cur.items.slice_mut(0u64, n)
+    let sol_m = w.prev_sol.items.slice_mut(0u64, n)
+    let cx_m = w.gas_cx.items.slice_mut(0u64, n)
+    let cy_m = w.gas_cy.items.slice_mut(0u64, n)
+    let cz_m = w.gas_cz.items.slice_mut(0u64, n)
+    let presc_m = w.gas_presc.items.slice_mut(0u64, n)
+    let scale_m = w.gas_scale.items.slice_mut(0u64, n)
+    let w0l_m = w.gas_w0l.items.slice_mut(0u64, n)
+    let w0h_m = w.gas_w0h.items.slice_mut(0u64, n)
+    let w1l_m = w.gas_w1l.items.slice_mut(0u64, n)
+    let w1h_m = w.gas_w1h.items.slice_mut(0u64, n)
+    let w2l_m = w.gas_w2l.items.slice_mut(0u64, n)
+    let w2h_m = w.gas_w2h.items.slice_mut(0u64, n)
+
     let cells_ro = reg.cells.view_of()
     for i in 0u64..n {
-        vx.push(cells_ro[i].v[0u64])
-        vy.push(cells_ro[i].v[1u64])
-        vz.push(cells_ro[i].v[2u64])
-        sol.push(cells_ro[i].solid)
+        let c = cells_ro[i]
+        vx_m[i] = c.v[0u64]
+        vy_m[i] = c.v[1u64]
+        vz_m[i] = c.v[2u64]
+        p_m[i] = 0.0f32
+        sol_m[i] = c.solid
+        cx_m[i] = 0.0f32
+        cy_m[i] = 0.0f32
+        cz_m[i] = 0.0f32
+        presc_m[i] = 0.0f32
+        scale_m[i] = 0.0f32
+        w0l_m[i] = 0.0f32
+        w0h_m[i] = 0.0f32
+        w1l_m[i] = 0.0f32
+        w1h_m[i] = 0.0f32
+        w2l_m[i] = 0.0f32
+        w2h_m[i] = 0.0f32
     }
-
-    // Assemble contiguous SoA stencil weights (zero integer divides, zero 116B struct copies!)
-    let cx = Vec.filled<f32>(n, 0.0f32)
-    let cy = Vec.filled<f32>(n, 0.0f32)
-    let cz = Vec.filled<f32>(n, 0.0f32)
-    let presc = Vec.filled<f32>(n, 0.0f32)
-    let scale = Vec.filled<f32>(n, 0.0f32)
-    let w0l = Vec.filled<f32>(n, 0.0f32)
-    let w0h = Vec.filled<f32>(n, 0.0f32)
-    let w1l = Vec.filled<f32>(n, 0.0f32)
-    let w1h = Vec.filled<f32>(n, 0.0f32)
-    let w2l = Vec.filled<f32>(n, 0.0f32)
-    let w2h = Vec.filled<f32>(n, 0.0f32)
-
-    let vx_m = vx.slice_mut(0u64, n)
-    let vy_m = vy.slice_mut(0u64, n)
-    let vz_m = vz.slice_mut(0u64, n)
-    let p_m = p_arr.slice_mut(0u64, n)
-    let sol_v = sol.view_of()
-    let cx_m = cx.slice_mut(0u64, n)
-    let cy_m = cy.slice_mut(0u64, n)
-    let cz_m = cz.slice_mut(0u64, n)
-    let presc_m = presc.slice_mut(0u64, n)
-    let scale_m = scale.slice_mut(0u64, n)
-    let w0l_m = w0l.slice_mut(0u64, n)
-    let w0h_m = w0h.slice_mut(0u64, n)
-    let w1l_m = w1l.slice_mut(0u64, n)
-    let w1h_m = w1h.slice_mut(0u64, n)
-    let w2l_m = w2l.slice_mut(0u64, n)
-    let w2h_m = w2h.slice_mut(0u64, n)
+    let sol_v = w.prev_sol.view_of()
 
     let h0 = 1.0f32 / a.dx[0u64]; let hh0 = 0.5f32 * h0
     let h1 = 1.0f32 / a.dx[1u64]; let hh1 = 0.5f32 * h1

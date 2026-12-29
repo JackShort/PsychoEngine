@@ -121,33 +121,116 @@ priv struct SideRowEntry {
     clear: [f32; 64]
 }
 
-priv fn find_or_insert_side_row(mut rows: Vec<SideRowEntry>, k0: i32, k1: i32) -> u64 {
-    for i in 0u64..rows.len() {
-        if rows[i].key0 == k0 && rows[i].key1 == k1 {
-            return i
-        }
-    }
-    let idx = rows.len()
-    rows.push(SideRowEntry { key0: k0, key1: k1, clear: [1.0f32; 64] })
-    idx
+priv struct SideRowTable {
+    rows: Vec<SideRowEntry>
+    buckets: Vec<u32>
+    mask: u64
 }
 
+@overflow(wrap)
+@inline
+priv fn side_row_hash(k0: i32, k1: i32) -> u64 {
+    let h = (k0.to_u64() * 0x9e37_79b9_7f4a_7c15u64) ^ (k1.to_u64() * 0xbf58_476d_1ce4_e5b9u64)
+    h ^ (h >> 30u64)
+}
+
+priv fn SideRowTable.with_hint(n_hint: u64) -> SideRowTable {
+    let cap: u64 = 64u64
+    let target = n_hint * 2u64
+    while cap < target { cap = cap * 2u64 }
+    SideRowTable {
+        rows: Vec.with_capacity<SideRowEntry>(n_hint)
+        buckets: Vec.filled<u32>(cap, std.u32.MAX)
+        mask: cap - 1u64
+    }
+}
+
+priv fn SideRowTable.grow(mut t: SideRowTable) {
+    let new_cap = t.buckets.len() * 2u64
+    let new_mask = new_cap - 1u64
+    let new_b = Vec.filled<u32>(new_cap, std.u32.MAX)
+    for i in 0u64..t.rows.len() {
+        let slot = side_row_hash(t.rows[i].key0, t.rows[i].key1) & new_mask
+        while new_b[slot] != std.u32.MAX {
+            slot = (slot + 1u64) & new_mask
+        }
+        new_b[slot] = i.to_u32()
+    }
+    t.buckets = move new_b
+    t.mask = new_mask
+}
+
+/// `O(1)` open-addressed hash lookup/insert replacing the legacy `O(R)` linear scan.
+priv fn SideRowTable.find_or_insert(mut t: SideRowTable, k0: i32, k1: i32) -> u64 {
+    if (t.rows.len() + 1u64) * 10u64 >= t.buckets.len() * 7u64 {
+        t.grow()
+    }
+    let slot = side_row_hash(k0, k1) & t.mask
+    loop {
+        let cur = t.buckets[slot]
+        if cur == std.u32.MAX {
+            let idx = t.rows.len()
+            t.rows.push(SideRowEntry { key0: k0, key1: k1, clear: [1.0f32; 64] })
+            t.buckets[slot] = idx.to_u32()
+            return idx
+        }
+        let ui = cur.to_u64()
+        if t.rows[ui].key0 == k0 && t.rows[ui].key1 == k1 {
+            return ui
+        }
+        slot = (slot + 1u64) & t.mask
+    }
+}
+
+@inline
+priv fn brick_axis_lt(places: [[i32; 3]], a: u64, b: u64, axis: u64, far: bool) -> bool {
+    let pa = places[a]
+    let pb = places[b]
+    let ka = if far { -pa[axis] } else { pa[axis] }
+    let kb = if far { -pb[axis] } else { pb[axis] }
+    if ka != kb { return ka < kb }
+    if pa[0u64] != pb[0u64] { return pa[0u64] < pb[0u64] }
+    if pa[1u64] != pb[1u64] { return pa[1u64] < pb[1u64] }
+    pa[2u64] < pb[2u64]
+}
+
+priv fn sift_down_brick_axis(mut order: Vec<u64>, places: [[i32; 3]], axis: u64, far: bool, start: u64, end: u64) {
+    let root = start
+    loop {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap_i = root
+        if brick_axis_lt(places, order[swap_i], order[child], axis, far) {
+            swap_i = child
+        }
+        let right = child + 1u64
+        if right < end && brick_axis_lt(places, order[swap_i], order[right], axis, far) {
+            swap_i = right
+        }
+        if swap_i == root { break }
+        let tmp = order[root]
+        order[root] = order[swap_i]
+        order[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// Deterministic `O(N log N)` in-place heapsort replacing the legacy `O(N²)` insertion sort.
 priv fn sort_brick_indices_by_axis(mut order: Vec<u64>, places: [[i32; 3]], axis: u64, far: bool) {
     let n = order.len()
-    let i: u64 = 1u64
-    while i < n {
-        let key = order[i]
-        let kv = if far { -places[key][axis] } else { places[key][axis] }
-        let j = i
-        while j > 0u64 {
-            let prev = order[j - 1u64]
-            let pv = if far { -places[prev][axis] } else { places[prev][axis] }
-            if pv <= kv { break }
-            order[j] = prev
-            j -= 1u64
-        }
-        order[j] = key
-        i += 1u64
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_brick_axis(mut order, places, axis, far, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        sift_down_brick_axis(mut order, places, axis, far, 0u64, end)
     }
 }
 
@@ -179,12 +262,12 @@ pub fn volume_light_sent(
         let across = (axis + 1u64) % 3u64
         let along = (axis + 2u64) % 3u64
         sort_brick_indices_by_axis(mut order, v.places.view_of(), axis, far)
-        let left = Vec.new<SideRowEntry>()
+        let left = SideRowTable.with_hint(order.len())
         for oi in 0u64..order.len() {
             let b = order[oi]
-            let ri = find_or_insert_side_row(mut left, v.places[b][across], v.places[b][along])
+            let ri = left.find_or_insert(v.places[b][across], v.places[b][along])
             for row in 0u64..64u64 {
-                let clear = left[ri].clear[row]
+                let clear = left.rows[ri].clear[row]
                 let first = b * BRICK_CELLS + (row % 8u64) * steps[across] + (row / 8u64) * steps[along]
                 for n in 0u64..8u64 {
                     let step_n = if far { 7u64 - n } else { n }
@@ -199,7 +282,7 @@ pub fn volume_light_sent(
                         clear = clear * passes
                     }
                 }
-                left[ri].clear[row] = clear
+                left.rows[ri].clear[row] = clear
             }
         }
     }
@@ -312,44 +395,60 @@ pub fn scale_lamps_as_bright_as_drawn(mut lamps: Vec<LampGpu>, drawn_rgb: pe_mat
 // 3. Physical Fire Light on the Ground Around It (`f2c7c1923`, `gpu/ground.rs`)
 // ============================================================================
 
+priv enum GroundWhat {
+    Primitive(Shape)
+    /// Voxelized model SDF with thickness offset in cells (`gpu/ground.rs::What::Model`).
+    ModelField { field: MeshField, from: f32 }
+}
+
 priv struct GroundSolid {
     at: pe_math.Vec3
     back: pe_math.Quat
     reach: f32
-    shape: Shape
+    what: GroundWhat
 }
 
 @deterministic
-priv fn GroundSolid.holds(s: GroundSolid, p: pe_math.Vec3) -> bool {
+priv fn GroundSolid.holds(s: GroundSolid, p: pe_math.Vec3, origin: pe_math.Vec3, cell_size: f32) -> bool {
     let d = p.sub(s.at)
     if d.length_squared() > s.reach * s.reach {
         return false
     }
-    let q = s.back.mul_vec3(d)
-    let out = std.f32.sqrt(q.x * q.x + q.z * q.z)
-    match s.shape {
-        .Sphere { .. } => true
-        .Box { size } => {
-            let ex = std.f32.abs(q.x) - size[0u64] * 0.5f32
-            let ey = std.f32.abs(q.y) - size[1u64] * 0.5f32
-            let ez = std.f32.abs(q.z) - size[2u64] * 0.5f32
-            pe_math.f32_max(pe_math.f32_max(ex, ey), ez) < 0.0f32
+    match s.what {
+        .ModelField { field, from } => {
+            let cx = std.f32.floor((p.x - origin.x) / cell_size).to_i32()
+            let cy = std.f32.floor((p.y - origin.y) / cell_size).to_i32()
+            let cz = std.f32.floor((p.z - origin.z) / cell_size).to_i32()
+            field.get([cx, cy, cz]) < from
         }
-        .Capsule { radius, height } => {
-            let cy = pe_math.f32_clamp(q.y, -height * 0.5f32, height * 0.5f32)
-            let dx = q.x
-            let dy = q.y - cy
-            let dz = q.z
-            std.f32.sqrt(dx * dx + dy * dy + dz * dz) < radius
+        .Primitive(shape) => {
+            let q = s.back.mul_vec3(d)
+            let out = std.f32.sqrt(q.x * q.x + q.z * q.z)
+            match shape {
+                .Sphere { .. } => true
+                .Box { size } => {
+                    let ex = std.f32.abs(q.x) - size[0u64] * 0.5f32
+                    let ey = std.f32.abs(q.y) - size[1u64] * 0.5f32
+                    let ez = std.f32.abs(q.z) - size[2u64] * 0.5f32
+                    pe_math.f32_max(pe_math.f32_max(ex, ey), ez) < 0.0f32
+                }
+                .Capsule { radius, height } => {
+                    let cy = pe_math.f32_clamp(q.y, -height * 0.5f32, height * 0.5f32)
+                    let dx = q.x
+                    let dy = q.y - cy
+                    let dz = q.z
+                    std.f32.sqrt(dx * dx + dy * dy + dz * dz) < radius
+                }
+                .Ring { radius, thick } => {
+                    let dr = out - radius
+                    std.f32.sqrt(dr * dr + q.y * q.y) < thick
+                }
+                .Cone { radius, top, height } => {
+                    std.f32.abs(q.y) < height * 0.5f32 && out < radius + (top - radius) * (q.y / height + 0.5f32)
+                }
+                .Model(_) => false
+            }
         }
-        .Ring { radius, thick } => {
-            let dr = out - radius
-            std.f32.sqrt(dr * dr + q.y * q.y) < thick
-        }
-        .Cone { radius, top, height } => {
-            std.f32.abs(q.y) < height * 0.5f32 && out < radius + (top - radius) * (q.y / height + 0.5f32)
-        }
-        .Model(_) => false
     }
 }
 
@@ -442,6 +541,132 @@ priv struct EmittingCell {
     idx: u32
 }
 
+@deterministic
+priv fn ground_ray_way(
+    v: Volume,
+    table: BrickTable,
+    origin: pe_math.Vec3,
+    low: pe_math.Vec3,
+    high: pe_math.Vec3,
+    density: f32,
+    solids: [GroundSolid],
+    from: pe_math.Vec3,
+    to: pe_math.Vec3,
+) -> (f32, bool) {
+    let diff = to.sub(from)
+    let dist = diff.length()
+    if dist <= 1.0e-7f32 { return (1.0f32, true) }
+    let ahead = diff.scale(1.0f32 / dist)
+    let ends = dist
+    let ax_a = [ahead.x, ahead.y, ahead.z]
+    let from_a = [from.x, from.y, from.z]
+    let low_a = [low.x, low.y, low.z]
+    let high_a = [high.x, high.y, high.z]
+    for k in 0u64..3u64 {
+        if std.f32.abs(ax_a[k]) >= 1.0e-6f32 {
+            let bound = if ax_a[k] > 0.0f32 { high_a[k] } else { low_a[k] }
+            let t = (bound - from_a[k]) / ax_a[k]
+            if t < ends { ends = t }
+        }
+    }
+    if ends <= 0.0f32 { return (1.0f32, true) }
+    let steps_f = pe_math.f32_max(std.f32.ceil(ends / (v.cell * GROUND_STEP)), 1.0f32)
+    let steps_n = steps_f.to_u64()
+    let thick: f32 = 0.0f32
+    let open = true
+    for n in 0u64..steps_n {
+        let p = from.add(ahead.scale(ends * (n.to_f32() + 0.5f32) / steps_f))
+        let g = sample_gas_trilinear(v, table, origin, p)
+        thick += g[0u64] + g[3u64]
+        if open {
+            for si in 0u64..solids.len() {
+                if solids[si].holds(p, origin, v.cell) {
+                    open = false
+                    break
+                }
+            }
+        }
+    }
+    (std.f32.exp(-thick * density * ends / steps_f), open)
+}
+
+@deterministic
+priv fn ground_eval_ring(
+    v: Volume,
+    table: BrickTable,
+    origin: pe_math.Vec3,
+    low: pe_math.Vec3,
+    high: pe_math.Vec3,
+    density: f32,
+    solids: [GroundSolid],
+    sources: [(pe_math.Vec3, pe_math.Vec3)],
+    at: pe_math.Vec3,
+    floor: f32,
+    far: f32,
+) -> (pe_math.Vec3, f32) {
+    let s_gas: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+    let s_past: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+    for n in 0u64..GROUND_RAYS {
+        let (from, light) = sources[n]
+        let up = from.y - floor
+        if up <= 0.0f32 || (light.x == 0.0f32 && light.y == 0.0f32 && light.z == 0.0f32) {
+            continue
+        }
+        let turn = roberts_spread(n, 0.5385972572236101)
+        let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
+        let to = pe_math.Vec3.new(at.x + cx * far, floor, at.z + sz * far)
+        let sq = from.sub(to).length_squared()
+        let (clear, open) = ground_ray_way(v, table, origin, low, high, density, solids, from, to)
+        let gets = light.scale(clear * up / (sq * std.f32.sqrt(sq)))
+        let bin = (turn * GROUND_SIDES.to_f32()).to_u64() % GROUND_SIDES
+        s_gas[bin] = s_gas[bin].add(gets)
+        if open {
+            s_past[bin] = s_past[bin].add(gets)
+        }
+    }
+    let open_cnt: u64 = 0u64
+    let open_sum = pe_math.Vec3.zero()
+    let gas_sum = pe_math.Vec3.zero()
+    for b in 0u64..GROUND_SIDES {
+        gas_sum = gas_sum.add(s_gas[b])
+        let gp = s_past[b].x + s_past[b].y + s_past[b].z
+        let gg = s_gas[b].x + s_gas[b].y + s_gas[b].z
+        if gp > GROUND_OPEN * gg {
+            open_cnt += 1u64
+            open_sum = open_sum.add(s_past[b])
+        }
+    }
+    if open_cnt == 0u64 {
+        (gas_sum, 0.0f32)
+    } else {
+        let share = open_cnt.to_f32() / GROUND_SIDES.to_f32()
+        (open_sum.scale(1.0f32 / share), share)
+    }
+}
+
+@deterministic
+priv fn ground_eval_sides(
+    v: Volume,
+    table: BrickTable,
+    origin: pe_math.Vec3,
+    low: pe_math.Vec3,
+    high: pe_math.Vec3,
+    density: f32,
+    solids: [GroundSolid],
+    sources: [(pe_math.Vec3, pe_math.Vec3)],
+) -> pe_math.Vec3 {
+    let sides_sum = pe_math.Vec3.zero()
+    for n in 0u64..GROUND_RAYS {
+        let (from, light) = sources[n]
+        let turn = roberts_spread(n, 0.5385972572236101)
+        let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
+        let dir = pe_math.Vec3.new(cx, 0.0f32, sz)
+        let (clear, _) = ground_ray_way(v, table, origin, low, high, density, solids, from, from.add(dir.scale(1.0e4f32)))
+        sides_sum = sides_sum.add(light.scale(clear))
+    }
+    sides_sum
+}
+
 /// Computes the physical light a fire delivers to horizontal ground rings around `at` past
 /// its own soot, smoke, and colliders (`plugins/fluid-studio/src/gpu/ground.rs::light`, `f2c7c1923`).
 @deterministic
@@ -513,13 +738,38 @@ pub fn ground_light(
     let solids = Vec.with_capacity<GroundSolid>(doc.colliders.len())
     for ci in 0u64..doc.colliders.len() {
         let col = doc.colliders[ci]
-        let (pos, _vel) = col.body.place(v.time)
+        let (pos, vel) = col.body.place(v.time)
         let turn = col.body.rotation()
+        let what: GroundWhat = match col.body.shape {
+            .Model(m) => match m.solid {
+                .Some(solid) => {
+                    let stand = MeshStand {
+                        solid: solid.clone_sm()
+                        time: v.time * m.pace
+                        pace: m.pace
+                        scale: pe_math.Vec3.from_array(m.scale)
+                        turn
+                        at: pos.sub(origin)
+                        speed: vel
+                        cell: v.cell
+                    }
+                    match MeshField.new(stand, 3.0f32, false) {
+                        .Ok(field) => .ModelField {
+                            field: move field
+                            from: if m.thick() < 2.0f32 * v.cell { 0.75f32 } else { 0.0f32 }
+                        }
+                        .Err(_) => .Primitive(col.body.shape.clone_s())
+                    }
+                }
+                .None => .Primitive(col.body.shape.clone_s())
+            }
+            _ => .Primitive(col.body.shape.clone_s())
+        }
         solids.push(GroundSolid {
             at: pos
             back: turn.conjugate()
             reach: col.body.shape.reach() + v.cell
-            shape: col.body.shape.clone_s()
+            what: move what
         })
     }
 
@@ -538,46 +788,10 @@ pub fn ground_light(
         high = high.max(s.at.add(sr))
     }
 
-    let ray_way = |from: pe_math.Vec3, to: pe_math.Vec3| -> (f32, bool) {
-        let diff = to.sub(from)
-        let dist = diff.length()
-        if dist <= 1.0e-7f32 { return (1.0f32, true) }
-        let ahead = diff.scale(1.0f32 / dist)
-        let ends = dist
-        let ax_a = [ahead.x, ahead.y, ahead.z]
-        let from_a = [from.x, from.y, from.z]
-        let low_a = [low.x, low.y, low.z]
-        let high_a = [high.x, high.y, high.z]
-        for k in 0u64..3u64 {
-            if std.f32.abs(ax_a[k]) >= 1.0e-6f32 {
-                let bound = if ax_a[k] > 0.0f32 { high_a[k] } else { low_a[k] }
-                let t = (bound - from_a[k]) / ax_a[k]
-                if t < ends { ends = t }
-            }
-        }
-        if ends <= 0.0f32 { return (1.0f32, true) }
-        let steps_f = pe_math.f32_max(std.f32.ceil(ends / (v.cell * GROUND_STEP)), 1.0f32)
-        let steps_n = steps_f.to_u64()
-        let thick: f32 = 0.0f32
-        let open = true
-        for n in 0u64..steps_n {
-            let p = from.add(ahead.scale(ends * (n.to_f32() + 0.5f32) / steps_f))
-            let g = sample_gas_trilinear(v, table, origin, p)
-            thick += g[0u64] + g[3u64]
-            if open {
-                for si in 0u64..solids.len() {
-                    if solids[si].holds(p) {
-                        open = false
-                        break
-                    }
-                }
-            }
-        }
-        (std.f32.exp(-thick * doc.look.density * ends / steps_f), open)
-    }
-
+    // Precompute the 2048 ray sources once (independent of ring distance / side direction; 0-ULP bit-exact!).
     let cell3 = v.cell * v.cell * v.cell
-    let sample_source = |n: u64| -> (pe_math.Vec3, pe_math.Vec3) {
+    let sources = Vec.with_capacity<(pe_math.Vec3, pe_math.Vec3)>(GROUND_RAYS)
+    for n in 0u64..GROUND_RAYS {
         let pick = (n.to_f64() + 0.5) / GROUND_RAYS.to_f64() * all_cdf
         let lo: u64 = 0u64
         let hi: u64 = cells.len()
@@ -594,62 +808,40 @@ pub fn ground_light(
         let cc = cell_corner(v, cells[k].idx.to_u64())
         let from = origin.add(pe_math.Vec3.new(cc[0u64].to_f32() + wx, cc[1u64].to_f32() + wy, cc[2u64].to_f32() + wz).scale(v.cell))
         let light = glow(sample_gas_trilinear(v, table, origin, from)).scale(cell3 / (share * GROUND_RAYS.to_f64()).to_f32())
-        (from, light)
+        sources.push((from, light))
     }
 
-    // Evaluate all rings and side exitance
-    let ring_out = Vec.with_capacity<(pe_math.Vec3, f32)>(rings.len())
-    for ri in 0u64..rings.len() {
-        let far = rings[ri]
-        let s_gas: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
-        let s_past: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
-        for n in 0u64..GROUND_RAYS {
-            let (from, light) = sample_source(n)
-            let up = from.y - floor
-            if up <= 0.0f32 || (light.x == 0.0f32 && light.y == 0.0f32 && light.z == 0.0f32) {
-                continue
-            }
-            let turn = roberts_spread(n, 0.5385972572236101)
-            let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
-            let to = pe_math.Vec3.new(at.x + cx * far, floor, at.z + sz * far)
-            let sq = from.sub(to).length_squared()
-            let (clear, open) = ray_way(from, to)
-            let gets = light.scale(clear * up / (sq * std.f32.sqrt(sq)))
-            let bin = (turn * GROUND_SIDES.to_f32()).to_u64() % GROUND_SIDES
-            s_gas[bin] = s_gas[bin].add(gets)
-            if open {
-                s_past[bin] = s_past[bin].add(gets)
-            }
+    // Evaluate all rings and side exitance in parallel via `SimPool` (0-ULP bit-exact with Rust `ground.rs:219-224`).
+    let solids_v = solids.view_of()
+    let sources_v = sources.view_of()
+    let density = doc.look.density
+    let n_rings = rings.len()
+    let total_tasks = n_rings + 1u64
+    let task_out = Vec.filled<(pe_math.Vec3, f32)>(total_tasks, (pe_math.Vec3.zero(), 0.0f32))
+    if total_tasks >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<(pe_math.Vec3, f32)>(
+            mut task_out.items.slice_mut(0u64, total_tasks),
+            1u64,
+            |ti: u64, mut slot: [(pe_math.Vec3, f32)]| {
+                if ti < n_rings {
+                    slot[0u64] = ground_eval_ring(v, table, origin, low, high, density, solids_v, sources_v, at, floor, rings[ti])
+                } else {
+                    slot[0u64] = (ground_eval_sides(v, table, origin, low, high, density, solids_v, sources_v), 0.0f32)
+                }
+            },
+        )
+    } else {
+        for ri in 0u64..n_rings {
+            task_out[ri] = ground_eval_ring(v, table, origin, low, high, density, solids_v, sources_v, at, floor, rings[ri])
         }
-        let open_cnt: u64 = 0u64
-        let open_sum = pe_math.Vec3.zero()
-        let gas_sum = pe_math.Vec3.zero()
-        for b in 0u64..GROUND_SIDES {
-            gas_sum = gas_sum.add(s_gas[b])
-            let gp = s_past[b].x + s_past[b].y + s_past[b].z
-            let gg = s_gas[b].x + s_gas[b].y + s_gas[b].z
-            if gp > GROUND_OPEN * gg {
-                open_cnt += 1u64
-                open_sum = open_sum.add(s_past[b])
-            }
-        }
-        if open_cnt == 0u64 {
-            ring_out.push((gas_sum, 0.0f32))
-        } else {
-            let share = open_cnt.to_f32() / GROUND_SIDES.to_f32()
-            ring_out.push((open_sum.scale(1.0f32 / share), share))
-        }
+        task_out[n_rings] = (ground_eval_sides(v, table, origin, low, high, density, solids_v, sources_v), 0.0f32)
     }
 
-    let sides_sum = pe_math.Vec3.zero()
-    for n in 0u64..GROUND_RAYS {
-        let (from, light) = sample_source(n)
-        let turn = roberts_spread(n, 0.5385972572236101)
-        let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
-        let dir = pe_math.Vec3.new(cx, 0.0f32, sz)
-        let (clear, _) = ray_way(from, from.add(dir.scale(1.0e4f32)))
-        sides_sum = sides_sum.add(light.scale(clear))
+    let ring_out = Vec.with_capacity<(pe_math.Vec3, f32)>(n_rings)
+    for ri in 0u64..n_rings {
+        ring_out.push(task_out[ri])
     }
+    let sides_sum = task_out[n_rings].0
 
     FoundGround { rings: move ring_out, sides: sides_sum }
 }

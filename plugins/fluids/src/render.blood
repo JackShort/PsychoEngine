@@ -451,27 +451,60 @@ priv fn mk_cs_linked_pipe(
     d.create_compute_pipeline(pl.id, sh, "cs_main", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
-priv fn mk_rp_pipe(
+priv const RP_BLEND_NONE: u32 = 0u32
+priv const RP_BLEND_ALPHA: u32 = 1u32
+priv const RP_BLEND_ADDITIVE: u32 = 2u32
+
+priv fn mk_rp_pipe_mrt(
     mut d: pe_gpu_abi.GpuDevice,
     label: str,
     frame_bgl: pe_gpu_abi.BindGroupLayout,
     bgl: pe_gpu_abi.BindGroupLayout,
     wgsl: str,
-    alpha_blend: bool,
+    blend_mode: u32,
     depth_test: bool,
+    two_mrt: bool,
+    write_motion: bool,
 ) -> pe_gpu_abi.RenderPipeline fails { pe_plugin.PluginError } {
     let pl = d.create_pipeline_layout([frame_bgl, bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let sh = d.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    d.create_render_pipeline(pl.id, sh, "vs_main", "fs_main", gpu.RenderPipelineDesc {
-        color_format: .Rgba16Float
-        depth_format: if depth_test { .Some(.Depth32Float) } else { .None }
-        vertex_stride: 0u32
-        cull: .None
-        depth_write: false
-        depth_compare: if depth_test { .GreaterEqual } else { .Always }
-        alpha_blend
-        samples: 1u32
-    }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let fmt = pe_gpu_abi.FMT_RGBA16FLOAT
+    let color = pe_gpu_abi.Target { format: fmt }
+    if blend_mode == RP_BLEND_ALPHA {
+        color.write = pe_gpu_abi.WRITE_COLOR
+        color.blend = .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+        })
+    } else if blend_mode == RP_BLEND_ADDITIVE {
+        color.write = pe_gpu_abi.WRITE_COLOR
+        color.blend = .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+        })
+    }
+    let targets: Vec<pe_gpu_abi.Target> = [color]
+    if two_mrt {
+        targets.push(pe_gpu_abi.Target {
+            format: fmt
+            write: if write_motion { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+        })
+    }
+    let depth: Option<pe_gpu_abi.DepthState> = if depth_test {
+        .Some(pe_gpu_abi.DepthState { write: false })
+    } else {
+        .None
+    }
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone()
+        layout: pl.id
+        vertex: sh
+        vertex_entry: "vs_main"
+        fragment: .Some(sh)
+        fragment_entry: "fs_main"
+        targets: move targets
+        depth
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
 // ============================================================================
@@ -614,8 +647,8 @@ pub fn CoarseGpu.new(
         bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
         bgl_tex2d(4u32, fr), bgl_sam(5u32, fr), bgl_tex2d(6u32, fr), bgl_tex2d(7u32, fr),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let resolve_pipe = mk_rp_pipe(mut d, "pe-fluids.resolve", frame_bgl, resolve_bgl, wgsl_resolve(), false, false)?
-    let glints_pipe = mk_rp_pipe(mut d, "pe-fluids.glints", frame_bgl, resolve_bgl, wgsl_glints(), true, false)?
+    let resolve_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.resolve", frame_bgl, resolve_bgl, wgsl_resolve(), RP_BLEND_NONE, false, false, false)?
+    let glints_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.glints", frame_bgl, resolve_bgl, wgsl_glints(), RP_BLEND_ADDITIVE, false, true, false)?
     let resolve_bg = d.create_bind_group(resolve_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_uniform(0u32, uniform), bg_buf(1u32, flow), bg_tex(2u32, radiance_view), bg_tex(3u32, ranges_view),
         bg_tex(4u32, scattering_view), bg_sam(5u32, clamp_sampler), bg_tex(6u32, scene_copy_view), bg_tex(7u32, lit_view),
@@ -625,7 +658,7 @@ pub fn CoarseGpu.new(
     let spray_bgl = d.create_layout([
         bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let spray_pipe = mk_rp_pipe(mut d, "pe-fluids.spray", frame_bgl, spray_bgl, wgsl_spray(), true, true)?
+    let spray_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.spray", frame_bgl, spray_bgl, wgsl_spray(), RP_BLEND_ALPHA, true, true, false)?
     let spray_bg = d.create_bind_group(spray_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_uniform(0u32, uniform), bg_buf(1u32, flow),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -1096,7 +1129,7 @@ pub fn DetailGpu.new(
     let dim_bgl = d.create_layout([
         bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let dim_pipe = mk_rp_pipe(mut d, "pe-fluids.detail.dim", frame_bgl, dim_bgl, wgsl_d_dim(), true, false)?
+    let dim_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.dim", frame_bgl, dim_bgl, wgsl_d_dim(), RP_BLEND_ALPHA, false, true, false)?
     let dim_bg = d.create_bind_group(dim_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_uniform(0u32, coarse.uniform), bg_buf(1u32, spec), bg_tex(2u32, sunmap_view), bg_tex(3u32, scene_copy_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -1106,7 +1139,7 @@ pub fn DetailGpu.new(
         bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
         bgl_tex2d(4u32, fr), bgl_tex2d(5u32, fr), bgl_tex2d(6u32, fr), bgl_sam(7u32, fr), bgl_tex2d(8u32, fr),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let detail_pipe = mk_rp_pipe(mut d, "pe-fluids.detail.detail", frame_bgl, detail_bgl, wgsl_d_detail(), false, false)?
+    let detail_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.detail", frame_bgl, detail_bgl, wgsl_d_detail(), RP_BLEND_NONE, false, true, true)?
     let detail_bg = d.create_bind_group(detail_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_uniform(0u32, coarse.uniform), bg_buf(1u32, spec),
         bg_tex(2u32, coarse.radiance_view), bg_tex(3u32, coarse.ranges_view), bg_tex(4u32, coarse.scattering_view),
@@ -1118,7 +1151,7 @@ pub fn DetailGpu.new(
         bgl_uniform_dyn(0u32, vf), bgl_storage_ro(1u32, vf), bgl_storage_ro(2u32, vs),
         bgl_tex2d(3u32, vs), bgl_sam(4u32, vs),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let drops_pipe = mk_rp_pipe(mut d, "pe-fluids.detail.drops", frame_bgl, drops_bgl, wgsl_d_drops(), true, true)?
+    let drops_pipe = mk_rp_pipe_mrt(mut d, "pe-fluids.detail.drops", frame_bgl, drops_bgl, wgsl_d_drops(), RP_BLEND_ALPHA, true, true, false)?
     let drops_bg = d.create_bind_group(drops_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_uniform(0u32, coarse.uniform), bg_buf(1u32, spec), bg_buf(2u32, bodies),
         bg_tex(3u32, sheet_view), bg_sam(4u32, coarse.clamp_sampler),
@@ -1214,6 +1247,28 @@ priv fn DetailGpu.retire_all(det: DetailGpu, mut d: pe_gpu_abi.GpuDevice) {
     let _ = d.retire_resource(det.draft_view.lease); let _ = d.retire_resource(det.draft.lease)
     let _ = d.retire_resource(det.glow_view.lease); let _ = d.retire_resource(det.glow.lease)
     let _ = d.retire_resource(det.sunmap_view.lease); let _ = d.retire_resource(det.sunmap.lease)
+    // Retire all detail bind groups, pipelines, and layouts so reallocation/teardown leaks 0 resources
+    let _ = d.retire_resource(det.setup_bg.lease); let _ = d.retire_resource(det.setup_pipe.lease); let _ = d.retire_resource(det.setup_bgl.lease)
+    let _ = d.retire_resource(det.gas_advect_bg.lease); let _ = d.retire_resource(det.gas_advect_pipe.lease); let _ = d.retire_resource(det.gas_advect_bgl.lease)
+    let _ = d.retire_resource(det.gas_force_bg.lease); let _ = d.retire_resource(det.gas_force_pipe.lease)
+    let _ = d.retire_resource(det.scatter_bg.lease); let _ = d.retire_resource(det.scatter_pipe.lease)
+    let _ = d.retire_resource(det.prepare_bg.lease); let _ = d.retire_resource(det.prepare_pipe.lease)
+    let _ = d.retire_resource(det.viscous_bg.lease); let _ = d.retire_resource(det.viscous_pipe.lease)
+    let _ = d.retire_resource(det.divergence_bg.lease); let _ = d.retire_resource(det.divergence_pipe.lease)
+    let _ = d.retire_resource(det.relax_bg.lease); let _ = d.retire_resource(det.relax_pipe.lease)
+    let _ = d.retire_resource(det.restrict_bg.lease); let _ = d.retire_resource(det.restrict_pipe.lease)
+    let _ = d.retire_resource(det.lift_bg.lease); let _ = d.retire_resource(det.lift_pipe.lease)
+    let _ = d.retire_resource(det.project_bg.lease); let _ = d.retire_resource(det.project_pipe.lease)
+    let _ = d.retire_resource(det.move_bg.lease); let _ = d.retire_resource(det.move_pipe.lease); let _ = d.retire_resource(det.move_bgl.lease)
+    let _ = d.retire_resource(det.spread_bg.lease); let _ = d.retire_resource(det.spread_pipe.lease)
+    let _ = d.retire_resource(det.skin_a_bg.lease); let _ = d.retire_resource(det.skin_b_bg.lease); let _ = d.retire_resource(det.skin_pipe.lease)
+    let _ = d.retire_resource(det.reduce_bg.lease); let _ = d.retire_resource(det.reduce_pipe.lease); let _ = d.retire_resource(det.reduce_bgl.lease)
+    let _ = d.retire_resource(det.glow_bg.lease); let _ = d.retire_resource(det.glow_pipe.lease)
+    let _ = d.retire_resource(det.shade_bg.lease); let _ = d.retire_resource(det.shade_pipe.lease)
+    let _ = d.retire_resource(det.march_bg.lease); let _ = d.retire_resource(det.march_pipe.lease); let _ = d.retire_resource(det.march_bgl.lease)
+    let _ = d.retire_resource(det.dim_bg.lease); let _ = d.retire_resource(det.dim_pipe.lease); let _ = d.retire_resource(det.dim_bgl.lease)
+    let _ = d.retire_resource(det.detail_bg.lease); let _ = d.retire_resource(det.detail_pipe.lease); let _ = d.retire_resource(det.detail_bgl.lease)
+    let _ = d.retire_resource(det.drops_bg.lease); let _ = d.retire_resource(det.drops_pipe.lease)
 }
 
 // ============================================================================
@@ -1413,11 +1468,15 @@ priv fn pack_f32_slice_bytes(xs: [f32]) -> Vec<u8> {
 /// and fluids `@group(1)` bind groups, matching `render.rs::encode` 1:1).
 priv fn FluidsRenderInst.copy_scene(inst: FluidsRenderInst, mut enc: pe_gpu_abi.CommandEncoder, source: Option<u32>, ctx: pe_plugin.RenderPassCtx) {
     if source is .Some(id) {
-        enc.copy_image(
-            .Image { image: id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            .Image { image: inst.scene_copy.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            [ctx.width, ctx.height, 1u32],
-        )
+        let w = if ctx.width < inst.extent[0u64] { ctx.width } else { inst.extent[0u64] }
+        let h = if ctx.height < inst.extent[1u64] { ctx.height } else { inst.extent[1u64] }
+        if w > 0u32 && h > 0u32 {
+            enc.copy_image(
+                .Image { image: id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                .Image { image: inst.scene_copy.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                [w, h, 1u32],
+            )
+        }
     }
 }
 
@@ -1428,6 +1487,7 @@ pub fn FluidsRenderInst.encode_with_frame(
     ctx: pe_plugin.RenderPassCtx,
     frame_bg: Option<pe_gpu_abi.BindGroup>,
     color_image: Option<u32> = .None,
+    motion_view: u32 = 0u32,
 ) fails { pe_plugin.PluginError } {
     if !inst.has_coarse_visible && !inst.has_detail_active {
         return
@@ -1582,7 +1642,10 @@ pub fn FluidsRenderInst.encode_with_frame(
         }
 
         .Translucent => {
-            let clear_zero = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+            let hdr = pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP }
+            let mot_id = if motion_view != 0u32 { motion_view } else { inst.scene_copy_view.id }
+            let velocity = pe_gpu_abi.PassColor { view: mot_id, load: pe_gpu_abi.LOAD_KEEP }
+            let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
 
             // 1. Coarse fluid translucent rendering (1 compute + 3 render passes; @group(0) frame, @group(1) fluids)
             if inst.has_coarse_visible {
@@ -1596,30 +1659,21 @@ pub fn FluidsRenderInst.encode_with_frame(
                 enc.dispatch_workgroups(gx, gy, slots)
                 enc.end_compute_pass()
 
-                enc.begin_render_pass("pe-fluids.resolve", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                    depth_view: 0u32, depth_load: .Load, depth_clear: 0.0f32,
-                })
+                enc.begin_wide_pass("pe-fluids.resolve", [hdr], .None, pe_gpu_abi.PassExtra {})
                 enc.set_render_pipeline(inst.coarse.resolve_pipe)
                 if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                 enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.resolve_bg, [off0])
                 enc.draw(3u32, 1u32, 0u32, 0u32)
                 enc.end_render_pass()
 
-                enc.begin_render_pass("pe-fluids.glints", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                    depth_view: 0u32, depth_load: .Load, depth_clear: 0.0f32,
-                })
+                enc.begin_wide_pass("pe-fluids.glints", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
                 enc.set_render_pipeline(inst.coarse.glints_pipe)
                 if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                 enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.resolve_bg, [off0])
                 enc.draw(3u32, 2u32 * slots, 0u32, 0u32)
                 enc.end_render_pass()
 
-                enc.begin_render_pass("pe-fluids.spray", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                    depth_view: ctx.depth_view_id, depth_load: .Load, depth_clear: 0.0f32,
-                })
+                enc.begin_wide_pass("pe-fluids.spray", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
                 enc.set_render_pipeline(inst.coarse.spray_pipe)
                 if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                 enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.coarse.spray_bg, [off0])
@@ -1641,10 +1695,7 @@ pub fn FluidsRenderInst.encode_with_frame(
                     enc.dispatch_workgroups(gx, gy, det.slots)
                     enc.end_compute_pass()
 
-                    enc.begin_render_pass("pe-fluids.detail.dim", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                        depth_view: 0u32, depth_load: .Load, depth_clear: 0.0f32,
-                    })
+                    enc.begin_wide_pass("pe-fluids.detail.dim", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
                     enc.set_render_pipeline(det.dim_pipe)
                     if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.dim_bg, [off0])
@@ -1652,20 +1703,14 @@ pub fn FluidsRenderInst.encode_with_frame(
                     enc.end_render_pass()
 
                     inst.copy_scene(mut enc, color_image, ctx)
-                    enc.begin_render_pass("pe-fluids.detail.detail", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                        depth_view: 0u32, depth_load: .Load, depth_clear: 0.0f32,
-                    })
+                    enc.begin_wide_pass("pe-fluids.detail.detail", [hdr, velocity], .None, pe_gpu_abi.PassExtra {})
                     enc.set_render_pipeline(det.detail_pipe)
                     if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.detail_bg, [off0])
                     enc.draw(6u32, 1u32, 0u32, 0u32)
                     enc.end_render_pass()
 
-                    enc.begin_render_pass("pe-fluids.detail.drops", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id, color_load: .Load, clear_color: clear_zero,
-                        depth_view: ctx.depth_view_id, depth_load: .Load, depth_clear: 0.0f32,
-                    })
+                    enc.begin_wide_pass("pe-fluids.detail.drops", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
                     enc.set_render_pipeline(det.drops_pipe)
                     if frame_bg is .Some(fbg) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fbg, []) }
                     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, det.drops_bg, [off0])

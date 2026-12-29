@@ -1312,3 +1312,92 @@ test "cooker_interruption_switch_timing_and_48khz_thunder_delay" {
     // Cooker rejects unrecognized fields cleanly
     assert (try cook_handle("validate", std.json.Value.parse("{\"preset\":\"harbour\",\"bogus\":123}")?)).is_err()
 }
+
+// ============================================================================
+// 11. W7-F1 Parity & Performance Regression Tests
+// ============================================================================
+
+test "W7-F1 regression: pre_physics preserves weather_changed grid rebuild, SkySolver cache, storm_travel rebind, live query & PEAT v2 order" {
+    // 1. pre_physics must NOT overwrite p[4] before post_physics step_tick detects weather_changed!
+    let proj = make_atmo_world_project(
+        r#"{"schema":1,"id":"atmo_reg","name":"AtmoReg","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{}}}"#,
+        EMPTY_ATMO_SCENE,
+    )
+    let sim_p: Sim<world.NoPlugins> = Sim {}
+    let st = world.WorldPlugin.start(sim_p, proj, "{}", 7u32, world.Terrain.default())?
+    let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    let w1 = world.Weather.default()
+    w1.rain = 0.0f32
+    let at1 = world.PluginTick { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 7u32, water_y: -10.0f32, weather: world.TickWeather.from_weather(w1) }
+    world.WorldPlugin.pre_physics(sim_p, mut st, at1, world.Terrain.default(), world.NoPlugins {}, mut phys, mut poses)?
+    world.WorldPlugin.post_physics(sim_p, mut st, at1, world.Terrain.default(), world.NoPlugins {}, mut phys, mut poses)?
+    let epoch_before = st.atmosphere.grid_epoch
+    let w2 = world.Weather.default()
+    w2.rain = 0.85f32
+    let at2 = world.PluginTick { tick: 2u32, dt: 1.0f32 / 60.0f32, seed: 7u32, water_y: -10.0f32, weather: world.TickWeather.from_weather(w2) }
+    world.WorldPlugin.pre_physics(sim_p, mut st, at2, world.Terrain.default(), world.NoPlugins {}, mut phys, mut poses)?
+    // Before post_physics, p[4] still holds previous weather so step_tick detects weather_changed!
+    assert st.atmosphere.p[4u64][1u64] == 0.0f32
+    world.WorldPlugin.post_physics(sim_p, mut st, at2, world.Terrain.default(), world.NoPlugins {}, mut phys, mut poses)?
+    assert st.atmosphere.grid_epoch > epoch_before && st.atmosphere.published == 2u32
+    assert st.atmosphere.p[4u64][1u64] == 0.85f32
+
+    // 2. is_active override: pluginConfigs.atmosphere == false overrides entity components!
+    let dis_proj = make_atmo_world_project(
+        DISABLED_ATMO_GAME,
+        r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"reg_override","name":"reg_override","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"atmosphere.WeatherRegion":{"id":1}}}}]}"#,
+    )
+    assert !world_project_uses_atmosphere(dis_proj)
+
+    // 3. LightningAnchorComponent.validate rejects out-of-range offset
+    let bad_bolt = LightningAnchorComponent.default()
+    bad_bolt.offset = [200_000.0f32, 0.0f32, 0.0f32]
+    assert (try bad_bolt.validate()).is_err()
+
+    // 4. PEAT v2 snapshot encodes optics & sky_clouds in Rust struct declaration order (not sorted) and includes moonDirection
+    let snap_st = AtmosphereState.from_project(AtmosphereProjectView.default(), AtmosphereConfig.default())?
+    snap_st.optics = .Some(world.AtmosphereOptics.default())
+    snap_st.sky_clouds = .Some(world.Clouds.default())
+    let snap_bytes = pe_plugin.PluginState.snapshot(snap_st)
+    let snap_text = std.text.from_utf8_lossy(snap_bytes.view_of())
+    let exp_optics = optics_to_json(world.AtmosphereOptics.default()).encode()
+    let exp_clouds = clouds_to_json(world.Clouds.default()).encode()
+    assert exp_optics.starts_with("{\"planetRadiusM\":")
+    assert exp_optics.contains("\"moonDirection\":null")
+    assert exp_clouds.starts_with("{\"baseAltitude\":")
+    assert snap_text.contains(exp_optics)
+    assert snap_text.contains(exp_clouds)
+    let restored = AtmosphereState.default()
+    pe_plugin.PluginState.restore(mut restored, snap_bytes.view_of())?
+    assert restored.optics is .Some(_) && restored.sky_clouds is .Some(_)
+
+    // 5. SkySolver is cached across steady frames (only 1 LUT upload across 2 identical frames) + storm_travel growth rebuilds motion_bg
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let rp = AtmosphereRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let fv = pe_plugin.FrameView.default()
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
+    assert inst.last_sky_updates == 1u32
+    let _ = dev.finish_frame()
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
+    assert inst.last_sky_updates == 1u32
+    let _ = dev.finish_frame()
+    // 6. query_live_atmosphere returns live tick & weather, and inactive fallback when None
+    let live_json = query_live_atmosphere_state(st.atmosphere, 2u32, "{\"points\":[[0,2,0]]}")?
+    assert live_json.contains("\"tick\":2") && live_json.contains("\"active\":true")
+    let live_via_sim = world.WorldPlugin.query(sim_p, st, "atmosphere_query", "{\"points\":[[0,2,0]]}", at2, world.Terrain.default(), world.NoPlugins {}, phys, poses)?
+    assert live_via_sim == live_json
+    let none_json = query_live_atmosphere(.None, 15u32, "{\"points\":[[0,2,0]]}")?
+    assert none_json.contains("\"tick\":15") && none_json.contains("\"active\":false") && none_json.contains("\"lights\":[]")
+
+    // Growing storm_travel forces bind-group rebuild (updates motion_bg id)
+    let old_motion_bg = inst.motion_bg.id
+    for _ in 0u64..16_000u64 { st.atmosphere.travel.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st.atmosphere, fv)?
+    assert inst.motion_bg.id != old_motion_bg
+    let _ = dev.finish_frame()
+}

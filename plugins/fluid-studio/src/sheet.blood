@@ -325,56 +325,70 @@ priv fn png_push_u32_be(mut out: Vec<u8>, v: u32) {
     out.push((v & 0xffu32).to_u8())
 }
 
+@inline
 @deterministic
-priv fn png_crc32(tag: [u8; 4], data: [u8]) -> u32 {
-    let crc: u32 = 0xffff_ffffu32
-    for i in 0u64..4u64 {
-        crc = crc ^ tag[i].to_u32()
-        for _bit in 0u32..8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb8_8320u32
-            } else {
-                crc = crc >> 1u32
-            }
-        }
-    }
-    for i in 0u64..data.len() {
-        crc = crc ^ data[i].to_u32()
-        for _bit in 0u32..8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb8_8320u32
-            } else {
-                crc = crc >> 1u32
-            }
-        }
-    }
-    crc ^ 0xffff_ffffu32
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ia = a.to_i32()
+    let ib = b.to_i32()
+    let ic = c.to_i32()
+    let p = ia + ib - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
 priv fn png_write_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
     png_push_u32_be(mut out, data.len().to_u32())
-    for i in 0u64..4u64 { out.push(tag[i]) }
-    for i in 0u64..data.len() { out.push(data[i]) }
-    png_push_u32_be(mut out, png_crc32(tag, data))
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    png_push_u32_be(mut out, crc)
 }
 
-/// Pure-Blood deterministic RGBA8 PNG encoder using `std.compress.deflate.deflate_zlib_level`.
+/// Pure-Blood deterministic RGBA8 PNG encoder with Sub/Paeth scanline filtering,
+/// fast zlib DEFLATE level 1 via `std.compress.deflate`, and `std.hash.crc32`
+/// (matching `targets/player-desktop/src/png_encode.blood`).
+@overflow(wrap)
 @deterministic
 pub fn encode_png_rgba(img: StudioImage) -> Vec<u8> {
-    let row_bytes = img.width.to_u64() * 4u64
-    let raw = Vec.with_capacity<u8>(img.height.to_u64() * (1u64 + row_bytes))
-    for y in 0u64..img.height.to_u64() {
-        raw.push(0u8) // Filter type 0 (None)
-        let base = y * row_bytes
-        for x in 0u64..row_bytes {
-            raw.push(img.pixels[base + x])
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let row_bytes = w * 4u64
+    let raw = Vec.with_capacity<u8>(h * (1u64 + row_bytes))
+    let px = img.pixels.view_of()
+    if h > 0u64 && row_bytes > 0u64 {
+        // Row 0: Filter 1 (Sub, bpp = 4)
+        raw.push(1u8)
+        let first_n = if row_bytes < 4u64 { row_bytes } else { 4u64 }
+        for x in 0u64..first_n {
+            raw.push(px[x])
+        }
+        for x in 4u64..row_bytes {
+            raw.push(px[x] - px[x - 4u64])
+        }
+        // Rows 1..h: Filter 4 (Paeth, bpp = 4)
+        for y in 1u64..h {
+            raw.push(4u8)
+            let base = y * row_bytes
+            let prev = base - row_bytes
+            for x in 0u64..first_n {
+                raw.push(px[base + x] - px[prev + x])
+            }
+            for x in 4u64..row_bytes {
+                let pred = png_paeth(px[base + x - 4u64], px[prev + x], px[prev + x - 4u64])
+                raw.push(px[base + x] - pred)
+            }
         }
     }
-    let zdata = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6u8)
+    let zdata = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
 
     let out = Vec.with_capacity<u8>(64u64 + zdata.len())
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
-    for i in 0u64..8u64 { out.push(sig[i]) }
+    out.push_bytes(sig)
 
     let ihdr = Vec.with_capacity<u8>(13u64)
     png_push_u32_be(mut ihdr, img.width)
@@ -461,7 +475,7 @@ pub fn encode_film_mat1_stream(
         force_virtual: false
         relief: false
     }
-    let out = art.vt_encode_surface_stream(spec, edge, edge, tile.color.view_of(), tile.response.view_of()) catch {
+    let out = art.vt_encode_surface_stream_parallel(spec, edge, edge, tile.color.view_of(), tile.response.view_of()) catch {
         e => return .Err("${e}")
     }
     let gfx_bytes = if edge > 512u32 {

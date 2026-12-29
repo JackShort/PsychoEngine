@@ -160,16 +160,42 @@ pub fn materialize_plugin_kept_files(
     } else if op == "fluid.export" {
         if parsed_out is .Ok(ov) {
             if ov.get_view("files") is .Some(.List { items }) {
+                // Pass 1: validate every target path before writing any file (matching Rust `author/bake.rs:810-816`).
+                let pending = Vec.with_capacity<(str, str, bool, Vec<u8>)>(items.len())
                 for i in 0u64..items.len() {
                     let it = items[i]
                     if engine.j_opt_str(it, "path") is .Some(fpath) {
                         if engine.j_opt_str(it, "digest") is .Some(dig) {
                             if find_kept_bytes(kept, dig) is .Some(bytes) {
                                 let full = safe_join_under(root, fpath)?
-                                write_file_atomic(full, bytes)?
-                                written.push(fpath)
+                                let present = std.sys.Fs.exists(full) catch {
+                                    _ => return .Err(engine.EngineFault.new("io_error", "Could not check '${full}' before export."))
+                                }
+                                let same = false
+                                if present {
+                                    let previous = std.sys.Fs.read(full) catch {
+                                        _ => return .Err(engine.EngineFault.new("io_error", "Could not read the previous file '${full}'."))
+                                    }
+                                    same = pe_codec.digest(previous) == dig
+                                    if !same && !replace_export {
+                                        return .Err(engine.EngineFault.with_detail(
+                                            "export_exists",
+                                            "${fpath} holds another file.",
+                                            "{\"fix\":\"Choose another path, or add replace: true.\"}",
+                                        ))
+                                    }
+                                }
+                                pending.push((fpath, full, same, move bytes))
                             }
                         }
+                    }
+                }
+                // Pass 2: publish all non-identical files atomically.
+                for i in 0u64..pending.len() {
+                    let (fpath, full, same, bytes) = pending[i]
+                    if !same {
+                        write_file_atomic(full, bytes.clone())?
+                        written.push(fpath.clone())
                     }
                 }
             }
@@ -465,10 +491,34 @@ fn commit_plugin_changes(
     }
     let jb = engine.JsonOut.with_capacity(details.len() + 512u64)
     if lean {
+        let gone_s = gone.into_str()
+        // Guard against duplicate keys (`revision`, `dryRun`, `stageId`, `unchanged`) when merging lean plugin output.
+        if (details.contains("\"revision\":") || details.contains("\"dryRun\":")
+            || details.contains("\"stageId\":") || details.contains("\"unchanged\":"))
+            && engine.parse_json_obj(details) is .Ok(dv)
+            && engine.parse_json_obj("{${gone_s}}") is .Ok(gv)
+        {
+            let merged = std.json.object()
+            if dv is .Object { keys: dk, values: dv_vals } {
+                for i in 0u64..dk.len() {
+                    if gv.get_view(dk[i]) is .None {
+                        merged.push(dk[i].clone(), dv_vals[i].clone())
+                    }
+                }
+            }
+            if gv is .Object { keys: gk, values: gv_vals } {
+                for i in 0u64..gk.len() {
+                    merged.push(gk[i].clone(), gv_vals[i].clone())
+                }
+            }
+            let out_m = merged.finish().encode()
+            if !dry && publish_receipt { out_m = svc.store.commit_receipt(svc.actor, op, key, engine.request_hash(args_json), out_m)? }
+            return .Ok(out_m)
+        }
         let own: [u8] = details.trim()
         jb.push_raw(std.text.from_utf8_lossy(own[0u64..(own.len() - 1u64)]))
         if own.len() > 2u64 { jb.push_byte(44u8) }
-        jb.push_raw(gone.into_str())
+        jb.push_raw(gone_s)
     } else {
         jb.push_byte(123u8)
         jb.push_raw(gone.into_str())
@@ -3410,4 +3460,37 @@ priv fn run_plugin_op(
 fn network_game_op(op: str) -> bool {
     op == "network.open" || op == "network.advance" || op == "network.query" ||
         op == "network.inspect" || op == "network.actors" || op == "network.recording"
+}
+
+test "W7-F1 regression: fluid.export honors replace=false atomically on differing files" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-w7f1-fluid-export-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("${root}/dist") catch { _ => { assert false; return } }
+
+        let b_png = std.bytes.of_str("NEW_PNG_BYTES")
+        let b_json = std.bytes.of_str("{\"edge\":512}")
+        let d_png = pe_codec.digest(b_png.view_of())
+        let d_json = pe_codec.digest(b_json.view_of())
+        let kept = Vec.new<pe_plugin.KeptFile>()
+        kept.push(pe_plugin.KeptFile { format: "png", digest: d_png.clone(), bytes: b_png.clone() })
+        kept.push(pe_plugin.KeptFile { format: "json", digest: d_json.clone(), bytes: b_json.clone() })
+        let out_json = "{\"asset\":\"fire\",\"files\":[{\"path\":\"dist/fire.png\",\"digest\":\"${d_png}\"},{\"path\":\"dist/fire.json\",\"digest\":\"${d_json}\"}]}"
+
+        // Pre-existing differing second file must refuse the entire multi-file export when replace=false
+        std.sys.Fs.write("${root}/dist/fire.json", std.bytes.of_str("PREEXISTING_OTHER")) catch { _ => { assert false; return } }
+        let res_conflict = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false)
+        assert res_conflict is .Err(engine.EngineFault { code: "export_exists", .. })
+        // First file must NOT have been partially written!
+        assert !(std.sys.Fs.exists("${root}/dist/fire.png") catch { _ => true })
+
+        // With replace=true, both files publish cleanly
+        let .Ok(w1) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), true) else { assert false; return }
+        assert w1.len() == 2u64
+
+        // Re-exporting identical bytes with replace=false succeeds idempotently (0 rewrites)
+        let .Ok(w2) = materialize_plugin_kept_files(root, "fluid.export", out_json, [], kept.view_of(), false) else { assert false; return }
+        assert w2.is_empty()
+    }
 }

@@ -1292,7 +1292,12 @@ pub impl pe_plugin.AuthorPlugin for AtmosphereAuthorPlugin {
         }
         if cmd == "atmosphere.sample" || cmd == "atmosphere.query" {
             if cmd == "atmosphere.sample" { ctx.require_grant(.Read, cmd)? }
-            else { ctx.require_grant(.Execute, cmd)? }
+            else {
+                ctx.require_grant(.Execute, cmd)?
+                if jget(args, "run") is .Some(rv) && !(rv.is_null()) {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "atmosphere.query with run requires live run dispatch" }
+                }
+            }
             let .Some(game_txt) = ctx.record("game.json")? else {
                 fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
             }
@@ -1717,4 +1722,115 @@ pub fn sample_atmosphere_records(
         out.put("budget", state.budget_query())
     }
     out.build()
+}
+
+priv fn parse_live_query_points(args_json: str) -> Vec<[f32; 3]> fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed atmosphere.query JSON" }
+    }
+    let pts_v = jget(args, "points") ?? jnull()
+    let pts = Vec.new<[f32; 3]>()
+    match pts_v {
+        .List { items } => {
+            if items.len() == 0u64 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "points expects at least 1 entry" }
+            }
+            for i in 0u64..items.len() {
+                let p = check_xyz(items[i], "points", -100_000.0, 100_000.0) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                pts.push([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "points must be an array" }
+    }
+    pts
+}
+
+/// Evaluates `atmosphere.query` directly against a borrowed live `AtmosphereState` + `tick`
+/// without copying state (1:1 port of `origin/main:plugins/atmosphere/src/author.rs::query_live`).
+pub fn query_live_atmosphere_state(
+    state: AtmosphereState,
+    tick: u32,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let pts = parse_live_query_points(args_json)?
+    let secs = tick.to_f32() / 60.0f32
+    let samples = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        samples.push(sample_point_json(state, pts[i], secs))
+    }
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    let lrows = Vec.with_capacity<std.json.Value>(lights.len())
+    for i in 0u64..lights.len() {
+        let l = lights[i]
+        let lm = JObj.new()
+        lm.put("id", ju32(l.id))
+        lm.put("priority", ju32(l.priority))
+        lm.put("position", jvec3(l.position.to_array()))
+        lm.put("radius", jf32(l.radius))
+        lm.put("color", jvec3(l.color.to_array()))
+        lm.put("lumens", jf32(l.lumens))
+        lm.put("previousLumens", jf32(l.previous_lumens))
+        lm.put("scattering", jf32(l.scattering))
+        lrows.push(lm.build())
+    }
+    let out = JObj.new()
+    out.put("tick", ju32(tick))
+    out.put("active", jbool(state.active))
+    out.put("samples", jlist(move samples))
+    out.put("lights", jlist(move lrows))
+    out.put("status", state.status_query())
+    out.put("budget", state.budget_query())
+    jencode_canonical(out.build())
+}
+
+/// Evaluates `atmosphere.query` when the atmosphere plugin is dormant/inactive on a live run.
+pub fn query_live_atmosphere_inactive(tick: u32, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let pts = parse_live_query_points(args_json)?
+    let samples = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let row = JObj.new()
+        row.put("point", jvec3(pts[i]))
+        row.put("active", jbool(false))
+        samples.push(row.build())
+    }
+    let out = JObj.new()
+    out.put("tick", ju32(tick))
+    out.put("active", jbool(false))
+    out.put("samples", jlist(move samples))
+    out.put("lights", jlist(Vec.new<std.json.Value>()))
+    out.put("status", jnull())
+    out.put("budget", jnull())
+    jencode_canonical(out.build())
+}
+
+/// Evaluates `atmosphere.query` directly against a committed live `Option<AtmosphereState>` + `tick`.
+pub fn query_live_atmosphere(
+    state_opt: Option<AtmosphereState>,
+    tick: u32,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    match state_opt {
+        .Some(state) => query_live_atmosphere_state(state, tick, args_json)?
+        .None => query_live_atmosphere_inactive(tick, args_json)?
+    }
+}
+
+/// Live `world.PluginTick` adapter matching `pe_ocean.query_water` for `targets/pe/src/world_plugins.blood`
+/// and `packages/engine/src/run_reads.blood`.
+pub fn query_atmosphere_sim(
+    state_opt: Option<SimState>,
+    args_json: str,
+    at: world.PluginTick,
+) -> Result<str, str> {
+    let res = match state_opt {
+        .Some(st) => try query_live_atmosphere_state(st.atmosphere, at.tick, args_json)
+        .None => try query_live_atmosphere_inactive(at.tick, args_json)
+    }
+    match res {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err("${e}")
+    }
 }
