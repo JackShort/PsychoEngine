@@ -1,7 +1,9 @@
 //! Admission for optional static depth backups. Live depth is never evicted.
-//! The live maps and the backups share the shadow pool. What textures, models
-//! or the frame's own buffers hold does not matter here. Only phones, and a
-//! draw that names an overall budget, also count everything else.
+//! The live maps and the backups share the shadow pool, which every tier sets
+//! aside for them. What textures, models or the frame's own buffers hold does
+//! not matter here: a game that needs more than its tier allows gets no smaller
+//! by drawing the whole city into every map again. Only a draw that names an
+//! overall budget also counts everything else.
 use crate::cascades::{Action, CASCADES};
 use serde_json::{Value, json};
 
@@ -21,33 +23,19 @@ pub struct Budget {
     slack: usize,
 }
 impl Budget {
-    /// What the pool leaves beside its live maps. `total` adds the overall
-    /// budget in MiB and everything counted against it.
-    pub fn pooled(
-        requested: Option<u32>,
-        pool: usize,
-        live: usize,
-        total: Option<(u32, usize)>,
-        side: u32,
-    ) -> Self {
-        let own = Self {
-            requested: None,
+    /// What the pool leaves beside its live maps.
+    pub fn pooled(requested: Option<u32>, pool: usize, live: usize, side: u32) -> Self {
+        Self {
+            requested,
             target: pool,
             base: live,
             layer: (side as usize).pow(2) * 4,
-            limit: pool.saturating_sub(live),
+            limit: match requested {
+                Some(v) => (v as usize).saturating_mul(MIB),
+                None => pool.saturating_sub(live),
+            },
             slack: 0,
-        };
-        let tight = total.map(|(mib, base)| Self::new(None, Some(mib), false, base, side));
-        let mut out = match tight {
-            Some(t) if t.limit < own.limit => t,
-            _ => own,
-        };
-        if let Some(v) = requested {
-            out.requested = requested;
-            out.limit = (v as usize).saturating_mul(MIB);
         }
-        out
     }
     pub fn new(
         requested: Option<u32>,
@@ -239,21 +227,16 @@ mod tests {
             // The atlas at its largest, with its own static copy.
             let full = 5 * layer + 2 * atlas;
             let mut p = Policy::default();
-            let budget = Budget::pooled(None, tier.shadow_pool(), full, None, side);
+            let budget = Budget::pooled(None, tier.shadow_pool(), full, side);
             assert_eq!(p.assign(budget, ALL, ALL), ALL, "{tier:?}");
             assert_eq!(p.report(5 * layer)["memoryBudgetBytes"], tier.shadow_pool());
         }
         // A pool cut to the live maps keeps none and draws them whole.
         let mut p = Policy::default();
-        assert_eq!(p.assign(Budget::pooled(None, 80 * MIB, 90 * MIB, None, 2048), ALL, ALL), [false; CASCADES]);
-        assert_eq!(p.assign(Budget::pooled(None, 122 * MIB, 90 * MIB, None, 2048), ALL, ALL), [true, true, false, false, false]);
-        // A phone gives way when everything together nears its total.
-        let phone = |base| Budget::pooled(None, 72 * MIB, 24 * MIB, Some((192, base)), 1024);
-        assert_eq!(p.assign(phone(100 * MIB), ALL, ALL), ALL);
-        assert_eq!(p.assign(phone(185 * MIB), ALL, ALL), [true, false, false, false, false]);
-        assert_eq!(p.assign(phone(300 * MIB), ALL, ALL), [false; CASCADES]);
-        // A fixed cap wins over both.
-        assert_eq!(p.assign(Budget::pooled(Some(80), 0, 0, Some((1, 0)), 2048), ALL, ALL), ALL);
+        assert_eq!(p.assign(Budget::pooled(None, 80 * MIB, 90 * MIB, 2048), ALL, ALL), [false; CASCADES]);
+        assert_eq!(p.assign(Budget::pooled(None, 122 * MIB, 90 * MIB, 2048), ALL, ALL), [true, true, false, false, false]);
+        // A fixed cap wins over the pool.
+        assert_eq!(p.assign(Budget::pooled(Some(80), 0, 0, 2048), ALL, ALL), ALL);
         assert_eq!(p.report(80 * MIB)["mode"], "fixed");
     }
 

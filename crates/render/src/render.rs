@@ -2770,8 +2770,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let side=self.steady.distant.image.width;
       let shadow_budget=match camera.gpu_budget_mib{
           Some(total)=>crate::shadow_cache::Budget::new(camera.shadow_cache_mib,Some(total),self.compact,self.non_cache_bytes(None),side),
-          None=>crate::shadow_cache::Budget::pooled(camera.shadow_cache_mib,self.render_budgets.shadow_pool,self.live_shadow_bytes(),
-              self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
+          None=>crate::shadow_cache::Budget::pooled(camera.shadow_cache_mib,self.render_budgets.shadow_pool,self.live_shadow_bytes(),side),
       };
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,look,&shadow_state,
