@@ -1,5 +1,32 @@
 namespace pe_player_desktop
 
+test "capture passes group screen buffers without charging a second sight image" {
+    let .Ok(step) = try std.json.Value.parse(r#"{"passes":["ao","ssao","contact","cloud","cloudTransmittance","linear","history"]}"#) else { assert false; return }
+    let .Ok(names) = capture_pass_names(step) else { assert false; return }
+    let (surface, screen) = capture_pass_groups(names.view_of())
+    assert surface.len() == 1u64 && surface[0] == "ao"
+    assert screen.len() == 4u64
+    assert screen[0] == "screenVisibility" && screen[1] == "cloudHistory"
+    assert screen[2] == "linear" && screen[3] == "history"
+    let (none, cloud) = capture_pass_groups(["cloud", "cloudTransmittance"])
+    assert none.is_empty() && cloud.len() == 1u64
+    assert capture_pass_path("leg.png", names[4]) == "leg.cloudTransmittance.png"
+}
+
+test "capture passes distinguish visibility from material AO and preserve fully opaque cloud light" {
+    let rgba = [0u8, 52u8, 0u8, 58u8, 0u8, 56u8, 0u8, 60u8]
+    for (key, expected) in [("ssao", 64u8), ("contact", 191u8), ("ao", 128u8), ("cloudTransmittance", 255u8)] {
+        let p = pe_render.diag_render_preview_rgba(key, rgba, 8u64, 1u32, 1.0f32, 0.1f32, 100.0f32, .None)
+        assert p[0] == expected && p[1] == expected && p[2] == expected && p[3] == 255u8
+    }
+    let opaque = [0u8, 60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for key in ["cloudHistory", "history", "linear", "cloudTransmittance"] {
+        let p = pe_render.diag_render_preview_rgba(key, opaque, 8u64, 1u32, 1.0f32, 0.1f32, 100.0f32, .None)
+        assert p[3] == 255u8 && p[1] == 0u8
+        assert (p[0] == 0u8) == (key == "cloudTransmittance")
+    }
+}
+
 test "capture passes keep the requested filenames and share diagnostic attachments" {
     let .Ok(step) = try std.json.Value.parse(r#"{"capture":"leg/03.png","passes":["lit","direct","indirect","normal","albedo","ao","metallic","roughness","depth","ids"]}"#) else { assert false; return }
     let .Ok(names) = capture_pass_names(step) else { assert false; return }

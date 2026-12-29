@@ -646,7 +646,16 @@ Use one capture step for each output frame. This example records two successive 
 
 The plain PNG includes the sky, post-processing and interface at display size. Sibling files show diagnostic shading on scene surfaces at the internal render size. Empty pixels can be black. `lit` is the shaded color before compositing, `unlit` is albedo, `normal` shows surface normals and `ao` shows material ambient occlusion. Other choices include `roughness`, `metallic`, `depth`, `shadow`, `velocity`, `bounce` and `specular`.
 
-The player renders the selected views using the committed camera, transforms and light data without advancing simulation or temporal history between them. Additional draws, readbacks and PNG encoding increase the time to record a frame. Use `fixedStep` for consecutive ticks and a separate uncaptured run for timing. The player rejects invalid names and requests exceeding 128 MiB of aligned readback per frame. Reduce the window size or request fewer passes to fit that budget.
+You can include screen effects in the same list. Use these views with one gameplay camera.
+
+| Pass | Image |
+| --- | --- |
+| `ssao`, `contact` | Screen-space ambient visibility and contact shadow visibility. White means unoccluded. |
+| `cloud`, `cloudTransmittance` | Filtered cloud radiance and transmittance. Clear air gives black radiance and white transmittance. |
+| `linear` | Preview of the painted scene before temporal resolve, at internal resolution. |
+| `history` | Preview of the resolved history before particle overlays, at the history resolution. This can be larger than the other views when upscaling. |
+
+The PNGs for color buffers are exposure-adjusted previews. The player uses the committed camera, transforms and light data without advancing simulation or temporal history between views. Additional draws, readbacks and PNG encoding increase the time to record a frame. Use `fixedStep` for consecutive ticks and a separate uncaptured run for timing. Surface and screen views use two successive readback batches. Each batch allows up to 128 MiB including row padding. Reduce the window size or request fewer passes if either exceeds that limit.
 
 ## How it is built
 

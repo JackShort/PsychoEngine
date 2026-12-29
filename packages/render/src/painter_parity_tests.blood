@@ -18,6 +18,7 @@ priv struct StreamSummary {
     image_copies: u32
     buf_copies: u32
     tex_to_buf: u32
+    read_images: Vec<u32>
     readbacks: Vec<u32>
 }
 
@@ -40,6 +41,7 @@ priv fn inspect_stream(d: pe_gpu_abi.GpuDevice) -> StreamSummary {
         image_copies: 0u32
         buf_copies: 0u32
         tex_to_buf: 0u32
+        read_images: []
         readbacks: []
     }
     let at = 0u64
@@ -66,6 +68,7 @@ priv fn inspect_stream(d: pe_gpu_abi.GpuDevice) -> StreamSummary {
             out.buf_copies += 1u32
         } else if op == pe_gpu_abi.OP_COPY_TEXTURE_TO_BUFFER || op == pe_gpu_abi.OP_IMAGE_TO_BUFFER {
             out.tex_to_buf += 1u32
+            if op == pe_gpu_abi.OP_IMAGE_TO_BUFFER { out.read_images.push(d.stream.cmds[at + 1u64]) }
         } else if op == pe_gpu_abi.OP_MAP_ASYNC {
             // Word 1 is request_id
             if at + 1u64 < d.stream.cmds.len() { out.readbacks.push(d.stream.cmds[at + 1u64]) }
@@ -1369,6 +1372,52 @@ test "painter parity: resize preserves DDGI probes, TracedScene, swapchain prese
 // ---------------------------------------------------------------------------
 // 15. `Picture.debug`, `compact`, `ShadingOverrides`, and HDR Debug Readback
 // ---------------------------------------------------------------------------
+
+test "capture passes observe the committed contact and cloud history without advancing the painter" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    p.air.clouds = .Some(PlanetClouds {
+        active: true, shadow_active: false, cirrus_active: false, sky_coupled: false
+        sea_level: 0.0f32, planet_radius: 6371000.0f32, base_altitude: 900.0f32, thickness: 1200.0f32
+        coverage: 0.92f32, cloud_type: 0.35f32, density: 1.4f32, detail: 0.5f32, erosion: 0.4f32
+        curl: 0.3f32, anvil: 0.0f32, cirrus: 0.0f32, cirrus_altitude: 8500.0f32, multi_scatter: 1.0f32
+        silver_lining: 0.4f32, wind: [0.0f32, 0.0f32], evolution: 0.0f32, seed: 7u32
+        shadow_strength: 0.0f32, shadow_reach: 1000.0f32
+    })
+    let k = Keeper.new(80u32, 40u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions { shown: .Some([80u32, 40u32]) })?
+    assert t.encode_screen_capture(mut k, ["history"]) is .Err(_)
+    k.sent(1u64)
+    let _ = t.draw(mut k, p, Onset { cut: true })?
+    assert t.journal.has(.Clouds)
+    assert !has_str(inspect_stream(k.dev).shader_labels.view_of(), "diagnostic screen")
+    k.sent(2u64)
+    let before = t.diag_state_fingerprint()
+    assert t.encode_screen_capture(mut k, ["bogus"]) is .Err(_)
+    let .Ok(batch) = t.encode_screen_capture(mut k, ["screenVisibility", "cloudHistory", "linear", "history"]) else { assert false; return }
+    let s = inspect_stream(k.dev)
+    assert s.draws == 2u32 && s.indexed_draws == 0u32 && s.dispatches == 0u32
+    assert has_str(s.render_passes.view_of(), "diag_visibility")
+    assert has_str(s.render_passes.view_of(), "diag_cloud_history")
+    assert s.tex_to_buf == 4u32 && batch.slots.len() == 4u64
+    assert s.read_images[2] == t.canvas.painted.id
+    assert s.read_images[3] == t.canvas.history_images[1].id
+    assert batch.slots[0].tight_row == 64u32 * 8u32 && batch.slots[0].height == 32u32
+    assert batch.slots[3].tight_row == 80u32 * 8u32 && batch.slots[3].height == 40u32
+    assert batch.slots[3].row_bytes == 768u32
+    assert t.diag_state_fingerprint() == before
+    k.sent(3u64)
+    batch.release(mut k)
+    p.air.clouds = .None
+    let _ = t.draw(mut k, p, Onset {})?
+    assert !t.journal.has(.Clouds)
+    k.sent(4u64)
+    let .Ok(clear) = t.encode_screen_capture(mut k, ["cloudHistory", "history"]) else { assert false; return }
+    let last = inspect_stream(k.dev)
+    assert has_str(last.render_passes.view_of(), "no clouds") && last.draws == 0u32
+    assert last.tex_to_buf == 2u32 && last.shader_labels.is_empty()
+    assert last.read_images[1] == t.canvas.history_images[0].id
+    clear.release(mut k)
+}
 
 test "painter parity: Picture.debug, compact settings, and full ShadingOverrides propagate to FrameBlock and reports" {
     let p = parity_picture(64u32, 32u32, Models.none())
