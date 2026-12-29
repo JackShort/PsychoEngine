@@ -930,10 +930,22 @@ pub fn GpuDevice.queue_write_words_late(mut d: GpuDevice, buf: Buffer, dst_off: 
     if dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN != 0u64 { fail AbiError.Gpu { inner: .Unaligned } }
     let size = words.len() * 4u64
     if dst_off.to_u64() + size > buf.size || size > std.u32.MAX.to_u64() { fail AbiError.Gpu { inner: .OutOfBounds } }
+    d.stream.payload_room(size)
     let start = d.stream.payload_start()
     d.stream.payload.reserve(size)
     for word in words { d.stream.payload.push_u32_le(word) }
     d.write_op(buf, dst_off, start, size.to_u32(), true)
+}
+
+/// Writes `size` bytes that `fill` makes where they are sent from, so that they are in memory
+/// only once. `fill` finds zeros there.
+pub fn GpuDevice.queue_write_made(mut d: GpuDevice, buf: Buffer, dst_off: u32, size: u64, fill: |mut [u8]|) fails { AbiError } {
+    if dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN != 0u64 || size % gpu.WEBGPU_COPY_ALIGN != 0u64 { fail AbiError.Gpu { inner: .Unaligned } }
+    if dst_off.to_u64() + size > buf.size || size > std.u32.MAX.to_u64() { fail AbiError.Gpu { inner: .OutOfBounds } }
+    d.stream.payload_room(size)
+    let start = d.stream.payload_start()
+    let _ = d.stream.payload.write_zeroed_u8(size, |mut to: [u8]| -> u64 { fill(mut to); size })
+    d.write_op(buf, dst_off, start, size.to_u32(), false)
 }
 
 priv fn GpuDevice.write_op(mut d: GpuDevice, buf: Buffer, dst_off: u32, pay_off: u32, pay_len: u32, late: bool) {
@@ -964,6 +976,7 @@ pub fn GpuDevice.queue_write_texture(
     let total = layout.total_bytes()
     if total > std.u32.MAX.to_u64() { fail .InvalidLayout }
     let prev_len = d.stream.payload.len()
+    d.stream.payload_room(total)
     let pay_off = d.stream.payload_start()
     let copied = false
     let wrote = d.stream.payload.write_zeroed_u8(total, |mut dst| -> u64 {

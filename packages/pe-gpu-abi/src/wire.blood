@@ -308,6 +308,21 @@ pub fn CommandStream.push_cmd5(mut s: CommandStream, op: u32, w0: u32, w1: u32, 
     s.cmd_count += 1u32
 }
 
+/// From this size on the payload grows by a quarter and not to twice its size
+pub const PAYLOAD_LARGE: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Room for `more` bytes behind the payload. The old and the new bytes lie in memory together
+/// while it grows, and memory of WebAssembly never shrinks, so a large one grows in small steps.
+pub fn CommandStream.payload_room(mut s: CommandStream, more: u64) {
+    // Up to 15 bytes come in front, see `payload_start`.
+    let want = s.payload.len() + more + 16u64
+    let had = s.payload.cap()
+    if want <= had || want < PAYLOAD_LARGE { return }
+    let next = Vec.with_capacity<u8>(std.num.max(want, had + had / 4u64))
+    next.push_bytes(s.payload.view_of())
+    s.payload = move next
+}
+
 /// Both byte and word uploads share the same 16-byte packet alignment.
 fn CommandStream.payload_start(mut s: CommandStream) -> u32 {
     while (s.payload.len() & 15u64) != 0u64 { s.payload.push(0u8) }
@@ -315,6 +330,7 @@ fn CommandStream.payload_start(mut s: CommandStream) -> u32 {
 }
 
 pub fn CommandStream.push_payload_bytes(mut s: CommandStream, data: [u8]) -> (u32, u32) {
+    s.payload_room(data.len())
     let off = s.payload_start()
     s.payload.push_bytes(data)
     (off, data.len().to_u32())

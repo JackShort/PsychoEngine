@@ -29,6 +29,10 @@ pub struct ModelPagesSetup {
     pub indices: u64
     /// Bytes that a shader reads in one binding on this card, no more than one buffer may have
     pub binding: u64
+    /// Whether the vertices of `base` are still wanted once they are on the card
+    pub keep: bool = true
+    /// Bytes that the scene sends after the models, as far as they are known
+    pub later: u64 = 0u64
 }
 
 pub struct PagesRefused { pub why: str }
@@ -123,7 +127,7 @@ pub fn check_model_budget(fixed: [u64; 2], largest: [u64; 2], limit: [u64; 2]) f
 
 /// `base` is the geometry that is always there, packed. It goes to the card here. `cuts` was made
 /// from the trees of the same catalogue.
-pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, base: art.VisualStream, mut cuts: Option<Cuts>, setup: ModelPagesSetup) -> ModelPages fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, mut base: art.VisualStream, mut cuts: Option<Cuts>, setup: ModelPagesSetup) -> ModelPages fails { PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
     let wants = ModelWants.new(c.models)
     let count = if c.scene.pages.is_empty() { 1u64 } else { c.scene.pages[c.scene.pages.len() - 1u64].id.to_u64() + 1u64 }
     let sizes: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(c.scene.pages.len())
@@ -178,13 +182,18 @@ pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, base: art.VisualStream, m
     let largest_page = [largest[0u64].to_u32(), largest[1u64].to_u32()]
     let mover: Option<PageMover> = if wants.is_empty() { .None } else { .Some(PageMover.new(mut k, largest_page, true)?) }
     let buffers = ModelBuffers.new(mut k, fixed, whole)?
-    let (blocks, words) = foundation_words(base)
-    buffers.write(mut k, [0u64, 0u64], blocks, words)?
     if std.mem.take(mut cuts) is .Some(own) {
         let cut = move own
         defer { cuts = .Some(move cut) }
         cut.found_clumps(mut k, base.vertices, base.indices)?
     }
+    let placed = [base.blocks(), base.indices.len(), base.vertices.len(), base.deltas.len()]
+    // Nothing takes as much memory as the vertices and what is sent. They need not meet.
+    if !setup.keep { base.vertices = [] }
+    // Room for all of the opening at once, with a fifth for what nobody counted.
+    let sent = (base.groups.len() + base.indices.len()) * 4u64 + setup.later
+    k.dev.stream.payload_room(sent + sent / 5u64)
+    write_foundation(mut k, buffers, base)?
     let finer_of = Vec.filled<u32>(count, 0u32)
     let deltas = base.deltas.len()
     let first: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(c.models.len())
@@ -209,7 +218,7 @@ pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, base: art.VisualStream, m
             std.num.min(setup.binding / 4u64 - fixed[1u64], std.u32.MAX.to_u64()).to_u32()
         ]
         contents: art.ClusterContents.new(c.groups), starts: empty, finer_of, finer: Vec.filled<Option<u32>>(c.models.len(), .None), first
-        placed: [base.blocks(), base.indices.len(), base.vertices.len(), base.deltas.len()], deltas
+        placed, deltas
         resident, held: Vec.filled<bool>(count, false), failed: Vec.filled<bool>(count, false), is_ahead: Vec.filled<bool>(count, false)
         order: PageOrder.new()
     }
@@ -218,25 +227,24 @@ pub fn ModelPages.new(mut k: Keeper, c: art.Catalogue, base: art.VisualStream, m
 @inline
 priv fn holds_page(cuts: Option<Cuts>, page: u32) -> bool { if cuts is .Some(c) { c.has_page(page) } else { false } }
 
-/// The words of the geometry that is always there, made on all threads.
-priv fn foundation_words(base: art.VisualStream) -> (Vec<art.CardWord>, Vec<art.CardWord>) {
+/// Sends the geometry that is always there. It is the largest upload of a scene, so its words are
+/// made on all threads where they are sent from.
+priv fn write_foundation(mut k: Keeper, b: ModelBuffers, base: art.VisualStream) fails { pe_gpu_abi.AbiError } {
+    let (blocks, words) = (base.groups.view_of(), base.indices.view_of())
     let starts = art.pack_starts(base.groups)
-    let blocks = Vec.filled<art.CardWord>(base.groups.len(), art.CardWord { of: 0u32 })
-    let words = Vec.filled<art.CardWord>(base.indices.len(), art.CardWord { of: 0u32 })
-    let step = 1u64 << 18u64
     if blocks.len() > 0u64 {
-        std.sync.SimPool.par_chunks_mut<art.CardWord>(mut blocks.items.slice_mut(0u64, base.groups.len()), step, |i: u64, mut slot: [art.CardWord]| {
-            let from = base.groups.view_of()[i * step..i * step + slot.len()]
-            for j in 0u64..slot.len() { slot[j].of = from[j] }
-        })
+        k.dev.queue_write_made(b.vertices, 0u32, blocks.len() * 4u64, |mut to: [u8]| write_words(mut to, |i: u64| blocks[i]))?
     }
     if words.len() > 0u64 {
-        std.sync.SimPool.par_chunks_mut<art.CardWord>(mut words.items.slice_mut(0u64, base.indices.len()), step, |i: u64, mut slot: [art.CardWord]| {
-            let from = base.indices.view_of()[i * step..i * step + slot.len()]
-            for j in 0u64..slot.len() { slot[j].of = art.card_index(starts, from[j], 0u32) }
-        })
+        k.dev.queue_write_made(b.indices, 0u32, words.len() * 4u64, |mut to: [u8]| write_words(mut to, |i: u64| art.card_index(starts, words[i], 0u32)))?
     }
-    (blocks, words)
+}
+
+priv fn write_words(mut to: [u8], word: |u64| -> u32) {
+    let step = 1u64 << 18u64
+    std.sync.SimPool.par_chunks_mut<u8>(mut to, step * 4u64, |c: u64, mut slot: [u8]| {
+        for j in 0u64..slot.len() / 4u64 { art.write_u32_le(mut slot, j * 4u64, word(c * step + j)) }
+    })
 }
 
 pub fn ModelPages.give_back(p: ModelPages, mut k: Keeper) {

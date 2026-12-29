@@ -203,6 +203,9 @@ function freeBytes(e, ptr, cap) {
   if (ptr && cap > 0) e.blood_free(ptr, cap)
 }
 
+/** Room for uploads that stays between two pictures */
+const PAYLOAD_KEPT = 32 * 1024 * 1024
+
 function growScratch(e, slot, needBytes) {
   if (needBytes <= slot.cap) return
   if (slot.ptr) e.blood_free(slot.ptr, slot.cap)
@@ -1673,6 +1676,11 @@ export function createGpuDriver(device, options = {}) {
     const uploadU8 = nonSharedUploadView(payloadU8)
 
     const replay = replayStream(cmds, f32, uploadU8, buf, payPtr, started)
+    // Opening a scene uploads all of it. No picture needs that much room again.
+    if (payScratch.cap > PAYLOAD_KEPT) {
+      freeBytes(e, payScratch.ptr, payScratch.cap)
+      payScratch.ptr = payScratch.cap = activePayPtr = activePayCap = 0
+    }
     if (started) return started
     return { ok: true, header, replay, seenOpcodes: seenOpcodes.size }
   }
@@ -2103,6 +2111,27 @@ function withU8(e, data, fn) {
   }
 }
 
+// Hands the foundation of a scene over in parts. Lent whole, it would lie in
+// the memory of the module twice while the scene opens, and that memory never
+// shrinks again. False if the module only takes it lent.
+function giveBase(e, game, bytes) {
+  if (typeof e.pe_game_give_base !== 'function' || !bytes?.byteLength) return false
+  const total = bytes.byteLength
+  const step = Math.min(total, 4 << 20)
+  const slot = allocBytes(e, step, 16)
+  try {
+    for (let at = 0; at < total; at += step) {
+      const part = bytes.subarray(at, Math.min(at + step, total))
+      new Uint8Array(e.memory.buffer, slot.ptr, part.byteLength).set(part)
+      const here = guardWasmCall(() => e.pe_game_give_base(game, total, at === 0 ? 1 : 0, slot.ptr, part.byteLength) >>> 0)
+      if (here !== at + part.byteLength) return false
+    }
+    return true
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
+  }
+}
+
 function readCachedString(e, readFnName, handle, len) {
   if (len <= 0) return ''
   const slot = allocBytes(e, len, 16)
@@ -2420,8 +2449,9 @@ export class Renderer {
         throw new Error('Could not open the orthographic display')
       }
     } else if (attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
+      const given = giveBase(e, attachedGame._handle, baseBytes)
       handle = withU8(e, sceneryText, (sPtr, sLen) =>
-        withU8(e, baseBytes ?? new Uint8Array(0), (bPtr, bLen) =>
+        withU8(e, given ? null : baseBytes, (bPtr, bLen) =>
           withU8(e, optsJson, (oPtr, oLen) =>
             guardWasmCall(() => e.pe_gpu_open_scene(
               attachedGame._handle,
@@ -3948,8 +3978,9 @@ export class Renderer {
       const skyU8 = skyBytes ? toU8(skyBytes) : new Uint8Array(0)
 
       probeHeaderSlot = allocBytes(e, HEADER_WORDS * 4, 16)
+      const given = giveBase(e, probeGameHandle, probeBase)
       probeGpu = withU8(e, probeManifestText, (sPtr, sLen) =>
-        withU8(e, probeBase, (bPtr, bLen) =>
+        withU8(e, given ? null : probeBase, (bPtr, bLen) =>
           withU8(e, coarseU8, (cPtr, cLen) =>
             withU8(e, skyU8, (kPtr, kLen) =>
               withU8(e, optsJson, (oPtr, oLen) =>

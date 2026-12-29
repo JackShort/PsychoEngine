@@ -290,6 +290,40 @@ test "late word writes match aligned byte payloads and reject invalid offsets be
     assert a.stream.payload == b.stream.payload
 }
 
+test "bytes made where they are sent from match a plain write" {
+    let a = GpuDevice.new(32u32, 32u32, 1u64)
+    let b = GpuDevice.new(32u32, 32u32, 1u64)
+    let desc = gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }
+    let x = a.create_buffer("cells", desc)?
+    let y = b.create_buffer("cells", desc)?
+    assert (try a.queue_write_made(x, 2u32, 4u64, |mut _to: [u8]| {})) is .Err(_)
+    assert (try a.queue_write_made(x, 0u32, 6u64, |mut _to: [u8]| {})) is .Err(_)
+    assert (try a.queue_write_made(x, 12u32, 8u64, |mut _to: [u8]| {})) is .Err(_)
+    a.queue_write_made(x, 8u32, 8u64, |mut to: [u8]| { for i in 0u64..6u64 { to[i] = i.to_u8() + 1u8 } })?
+    b.queue_write_buffer(y, 8u32, b"\x01\x02\x03\x04\x05\x06\x00\x00")?
+    assert a.stream.cmds == b.stream.cmds
+    assert a.stream.payload == b.stream.payload
+}
+
+test "a large payload keeps its bytes and never takes twice its room" {
+    let s = CommandStream.new()
+    let part = Vec.filled<u8>(3u64 << 20u64, 7u8)
+    let (first, _) = s.push_payload_bytes(b"\x2a")
+    let size = 16u64
+    for i in 0u64..12u64 {
+        part[0u64] = i.to_u8()
+        let (at, len) = s.push_payload_bytes(part.view_of())
+        assert at.to_u64() == size && len.to_u64() == part.len()
+        size += part.len()
+        if size > PAYLOAD_LARGE { assert s.payload.cap() <= size + size / 4u64 + 4096u64 }
+    }
+    assert s.payload.len() == size && s.payload[first.to_u64()] == 42u8
+    for i in 0u64..12u64 {
+        let at = 16u64 + i * part.len()
+        assert s.payload[at] == i.to_u8() && s.payload[at + part.len() - 1u64] == 7u8
+    }
+}
+
 test "o1_flush_reclaimed_bulk_teardown_and_slot_reuse" {
     let dev = GpuDevice.new(64u32, 64u32, 42u64)
     let desc = gpu.BufferDesc { size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }

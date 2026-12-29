@@ -560,31 +560,38 @@ pub fn build_web_scene_pack(
 priv fn web_scene_geometry(
     move project: world.Project,
     library: world.MaterialLibrary,
-    scenery_json: str,
+    scenery_json: [u8],
     foundation_bytes: [u8],
     coarse_bytes: [u8],
     sky_bytes: [u8],
     format: art.BlockFormat,
+    move given: Vec<u8> = [],
 ) -> Result<pe_stage.ScenePack, str> {
     // Match the cooker's geometry profile for explicit Web, Native and Any targets.
     // The adapter's storage binding and texture limits still apply to each allocation.
     let native = project.budgets().target != .Web
-    let trimmed_scenery = scenery_json.trim()
-    if !trimmed_scenery.is_empty() || !foundation_bytes.is_empty() {
+    // A view of the text and not a copy: that of a large scene takes many megabytes.
+    let (from, to) = (std.json.skip_ws(scenery_json, 0u64), scenery_json.len())
+    while to > from && scenery_json[to - 1u64] <= 32u8 { to -= 1u64 }
+    let has_base = !foundation_bytes.is_empty() || !given.is_empty()
+    if to > from || has_base {
         // An export needs its entire foundation, including split parts. Recooking
         // without sources here can silently replace a broken model with a triangle.
-        if trimmed_scenery.is_empty() { return .Err("missing scenery.json for foundation.mesh") }
-        if foundation_bytes.is_empty() { return .Err("missing foundation.mesh for scenery.json") }
-        let sc_bytes: [u8] = trimmed_scenery
-        let catalogue = art.Catalogue.read(sc_bytes) catch {
+        if to == from { return .Err("missing scenery.json for foundation.mesh") }
+        if !has_base { return .Err("missing foundation.mesh for scenery.json") }
+        let catalogue = art.Catalogue.read(scenery_json[from..to]) catch {
             e => return .Err("failed to read scenery.json: ${e}")
         }
         catalogue.scene.check_pages(native) catch {
             e => return .Err("invalid scenery.json page list: ${e}")
         }
-        // The Wasm caller retains the whole packed span for this call. Decode
-        // it directly instead of allocating another copy of every model part.
-        let base = art.Geometry.decode_for(catalogue.scene.pages[0u64], foundation_bytes, native) catch {
+        // A foundation that was given goes before its vertices are unpacked. One that the caller
+        // lends stays in memory until the scene is open.
+        let page = catalogue.scene.pages[0u64]
+        let base = {
+            if given.is_empty() { art.Geometry.decode_for(page, foundation_bytes, native)? }
+            else { art.Geometry.decode_for_owned(page, move given, native)? }
+        } catch {
             e => return .Err("failed to decode foundation.mesh and its parts: ${e}")
         }
         catalogue.check_foundation(base, native) catch {
@@ -1135,11 +1142,12 @@ priv fn capture_catalogue_meta(cat: art.Catalogue) -> (Vec<(u32, str)>, Vec<art.
 @inline(never)
 priv fn prepare_web_scene_pack_meta(
     game: WebGameSession,
-    scenery_json: str,
+    scenery_json: [u8],
     foundation_bytes: [u8],
     coarse_bytes: [u8],
     sky_bytes: [u8],
     format: art.BlockFormat,
+    move given: Vec<u8> = [],
 ) -> Result<(
     std.Box<pe_stage.ScenePack>,
     u64,
@@ -1155,7 +1163,7 @@ priv fn prepare_web_scene_pack_meta(
 ), str> {
     let scoped_proj = scoped_project_for_active_level(game)?
     let pack = web_scene_geometry(
-        move scoped_proj, game.material_library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
+        move scoped_proj, game.material_library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format, move given,
     )?
     let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     let (labels, material_layers, pages_meta, groups_meta, models_meta, proxies_count, proxies_digest, conventional_json) =
@@ -1436,10 +1444,11 @@ priv fn finish_web_scene_painter_boxed(
 
 /// Boxed `WebScenePainter.open` keeping `Keeper`, JSON options, and `WebScenePainter` off
 /// the stack while `open_running_scene_boxed -> RunningScene.open -> Painter.open` executes.
+/// `given` is the foundation if it is handed over and not lent in `foundation_bytes`.
 @inline(never)
 pub fn WebScenePainter.open_boxed(
     game: WebGameSession,
-    scenery_json: str,
+    scenery_json: [u8],
     foundation_bytes: [u8],
     coarse_bytes: [u8],
     sky_bytes: [u8],
@@ -1452,6 +1461,7 @@ pub fn WebScenePainter.open_boxed(
     binding_limit_in: u64,
     has_surface: bool,
     options_json: str,
+    move given: Vec<u8> = [],
 ) -> Result<(std.Box<WebScenePainter>, pe_gpu_abi.FrameHeader), str> {
     let .Some(authored) = game.run.template else { return .Err("web session has no authored project") }
     let opts = parse_web_scene_open_opts(
@@ -1464,7 +1474,7 @@ pub fn WebScenePainter.open_boxed(
         pack_box, active_cloth, active_grooms,
         labels, material_layers, pages_meta, groups_meta, models_meta,
         proxies_count, proxies_digest, conventional_json,
-    ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format)?
+    ) = prepare_web_scene_pack_meta(game, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, opts.format, move given)?
 
     let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, authored, options_json)
     let running = {
@@ -1520,7 +1530,7 @@ pub fn WebScenePainter.open_boxed(
 /// returning `(WebScenePainter, setup_frame_header)` ready for immediate GPU command replay!
 pub fn WebScenePainter.open(
     game: WebGameSession,
-    scenery_json: str,
+    scenery_json: [u8],
     foundation_bytes: [u8],
     coarse_bytes: [u8],
     sky_bytes: [u8],

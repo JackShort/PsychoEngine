@@ -613,6 +613,23 @@ pub fn pe_gpu_open(width: u32, height: u32) -> u64 {
     open_session_impl(width, height, true)
 }
 
+/// Takes the next part of a foundation of `total` bytes for the scene that opens next, which then
+/// gets no base bytes. Bytes that the page lends would stay in memory during the whole opening.
+/// Gives how many bytes are here, or 0 if there is no such game or too much came.
+@export("pe_game_give_base")
+pub fn pe_game_give_base(game_handle: u64, total: u32, first: u32, part: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let games = gb.view_of_mut()
+    if first != 0u32 { games[0u64].given_base = Vec.with_capacity<u8>(total.to_u64()) }
+    if games[0u64].given_base.len() + part.len() > total.to_u64() {
+        games[0u64].given_base = []
+        return 0u32
+    }
+    games[0u64].given_base.push_bytes(part)
+    games[0u64].given_base.len().to_u32()
+}
+
 @export("pe_gpu_open_scene")
 pub fn pe_gpu_open_scene(
     game_handle: u64,
@@ -633,11 +650,13 @@ pub fn pe_gpu_open_scene(
 ) -> u64 {
     if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u64 }
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u64 }
+    let games = gb.view_of_mut()
+    let given = std.mem.take(mut games[0u64].given_base)
     let opened = {
         let gv = gb.view_of()
         WebScenePainter.open_boxed(
             gv[0u64],
-            std.text.from_utf8_lossy(scenery_json),
+            scenery_json,
             base_bytes,
             coarse_bytes,
             sky_bytes,
@@ -650,6 +669,7 @@ pub fn pe_gpu_open_scene(
             binding_limit,
             has_surface != 0u32,
             std.text.from_utf8_lossy(options_json),
+            move given,
         )
     }
     match move opened {

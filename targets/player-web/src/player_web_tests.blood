@@ -2635,7 +2635,7 @@ test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" 
         }
         if cut_res == .Some(true) {
             let cuts_vec = std.mem.take(mut rsl[0u64].painter.scene[0u64].cuts)
-            let spg_opt: Option<pe_render.ScenePages> = try pe_render.ScenePages.new(mut sp.keeper, move cat, "", base, mut cuts_vec, pe_render.ModelPagesSetup {
+            let spg_opt: Option<pe_render.ScenePages> = try pe_render.ScenePages.new(mut sp.keeper, move cat, "", mut base, mut cuts_vec, pe_render.ModelPagesSetup {
                 native: false, budget: 1u64 << 20u64, vertices: 1u64 << 20u64, indices: 1u64 << 20u64, binding: 1u64 << 24u64
             })
             if spg_opt is .Some(spg) {
@@ -2954,6 +2954,50 @@ test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
     assert sp.replace_scene(g, -1i64, manifest, short, [], []) is .Err(_)
     let ui = WebUiSession.new(160u32, 90u32)
     assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+}
+
+test "a foundation that is given in parts opens the scene that a lent one opens" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Some(authored) = g.run.template else { assert false; return }
+    let .Ok(cooked) = try art.cook_scene(authored, empty_sources) else { assert false; return }
+    let .Some(sc) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let bytes = f.view_of()
+    let total = bytes.len().to_u32()
+    let game = hot_box_game_session(move g)
+    // More than was said is refused, and leaves nothing behind.
+    assert pe_game_give_base(game, 3u32, 1u32, bytes) == 0u32
+    let payloads: Vec<Vec<u8>> = []
+    let orders: Vec<Vec<u32>> = []
+    for given in [false, true] {
+        if given {
+            let half = bytes.len() / 2u64
+            assert pe_game_give_base(game, total, 1u32, bytes[0u64..half]) == half.to_u32()
+            assert pe_game_give_base(game, total, 0u32, bytes[half..bytes.len()]) == total
+        }
+        let lent = if given { bytes[0u64..0u64] } else { bytes }
+        let header = [0u32; 12]
+        let h = pe_gpu_open_scene(game, sc.view_of(), lent, [], [], 160u32, 90u32, 160u32, 90u32,
+            1u32, 0u32, 134_217_728u64, 0u32, b"{}", mut header)
+        assert h != 0u64
+        let payload = std.Vec.zeroed_u8(header[2u64].to_u64())
+        let words = Vec.filled<u32>(header[1u64].to_u64(), 0u32)
+        assert pe_gpu_read_payload(h, mut payload.items.slice_mut(0u64, payload.len())).to_u64() == payload.len()
+        assert pe_gpu_read_cmds(h, mut words.items.slice_mut(0u64, words.len())).to_u64() == words.len()
+        payloads.push(move payload)
+        orders.push(move words)
+        assert pe_gpu_close(h)
+    }
+    assert !payloads[0u64].is_empty() && payloads[0u64] == payloads[1u64] && orders[0u64] == orders[1u64]
+    // It is used up, and a damaged one opens nothing.
+    let header = [0u32; 12]
+    assert pe_gpu_open_scene(game, sc.view_of(), [], [], [], 160u32, 90u32, 160u32, 90u32,
+        1u32, 0u32, 134_217_728u64, 0u32, b"{}", mut header) == 0u64
+    assert pe_game_give_base(game, total, 1u32, bytes[0u64..bytes.len() - 1u64]) == total - 1u32
+    assert pe_gpu_open_scene(game, sc.view_of(), [], [], [], 160u32, 90u32, 160u32, 90u32,
+        1u32, 0u32, 134_217_728u64, 0u32, b"{}", mut header) == 0u64
+    assert pe_game_close(game)
 }
 
 test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds" {
