@@ -3262,8 +3262,8 @@ fn execute_plugin_job_observed(
 
         // Rewrite relative `.engine/previews/...` paths in `"previews"` to absolute paths under `root`
         // so callers running from any CWD can open them directly (matching `origin/main`).
-        let out_resolved = if has_disk_project_root(root) && out.contains("\".engine/previews/") {
-            out.replace("\".engine/previews/", "\"${root}/.engine/previews/")
+        let out_resolved = if has_disk_project_root(root) {
+            resolve_preview_paths_json(move out, root)
         } else {
             out
         }
@@ -3460,6 +3460,32 @@ priv fn run_plugin_op(
 fn network_game_op(op: str) -> bool {
     op == "network.open" || op == "network.advance" || op == "network.query" ||
         op == "network.inspect" || op == "network.actors" || op == "network.recording"
+}
+
+/// Rewrites JSON string values starting with `".engine/previews/` to absolute paths under `root`,
+/// properly JSON-escaping `root` (essential on Windows where `root` contains backslashes).
+fn resolve_preview_paths_json(move out: str, root: str) -> str {
+    if !out.contains("\".engine/previews/") { return out }
+    let encoded = std.json.encode("${root}/.engine/previews/")
+    let b: [u8] = encoded
+    if b.len() < 2u64 { return out }
+    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+    out.replace("\".engine/previews/", prefix)
+}
+
+test "resolve_preview_paths_json escapes Windows backslash roots as valid JSON" {
+    let sample = "{\"previews\":[\".engine/previews/a.png\",\".engine/previews/b.png\"],\"ok\":true}"
+    let win_out = resolve_preview_paths_json(sample.clone(), "C:\\Users\\alice\\temp\\proj")
+    let .Ok(win_v) = engine.parse_json_obj(win_out) else { assert false; return }
+    let .Some(.List { items: w_items }) = win_v.get_view("previews") else { assert false; return }
+    assert w_items.len() == 2u64
+    assert w_items[0u64].as_str() == .Some("C:\\Users\\alice\\temp\\proj/.engine/previews/a.png")
+    assert w_items[1u64].as_str() == .Some("C:\\Users\\alice\\temp\\proj/.engine/previews/b.png")
+
+    let posix_out = resolve_preview_paths_json(sample.clone(), "/tmp/proj")
+    let .Ok(posix_v) = engine.parse_json_obj(posix_out) else { assert false; return }
+    let .Some(.List { items: p_items }) = posix_v.get_view("previews") else { assert false; return }
+    assert p_items[0u64].as_str() == .Some("/tmp/proj/.engine/previews/a.png")
 }
 
 test "W7-F1 regression: fluid.export honors replace=false atomically on differing files" {
