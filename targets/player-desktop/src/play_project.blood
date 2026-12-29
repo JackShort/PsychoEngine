@@ -3387,18 +3387,15 @@ priv fn LiveWindowPicture.show(
     draw?
     session.arm_listener = if g.scene.menu { .None } else { g.scene.arm.listener }
     let sample: Option<view interface.PlaneBatch> = match session.ui.plane { .Some(p)=>.Some(p), .None=>.None }
-    let will_draw_ui = g.scene.draw_ui(mut g.keeper,mut session.ui.surface,mut session.ui.atlas,size,sample)? > 0u32
+    let _ = g.scene.draw_ui(mut g.keeper,mut session.ui.surface,mut session.ui.atlas,size,sample)?
 
     clock.mark(CPU_ENCODE, std.perf.now_ns())
     if g.scene.swapchain_present {
-        // A spatial picture submits its scene first and then the overlay.
-        // The planar renderer draws both sprites and UI in a single submit.
-        b.defer_present(will_draw_ui && !g.scene.planar)
         if capture_now { b.arm_window_capture() }
         g.send(b)?
         clock.mark(CPU_SUBMIT, std.perf.now_ns())
     } else {
-        g.send(b)?
+        g.send(b, false)?
         clock.mark(CPU_SUBMIT, std.perf.now_ns())
         let .Some(copy)=g.copy else { return .Err("missing offscreen window pass") }
         let _ = copy.record(mut g.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
@@ -3411,11 +3408,15 @@ priv fn LiveWindowPicture.show(
     .Ok(true)
 }
 
-priv fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+priv fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend, display: bool = true) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let ctx = b.wgpu_ctx
     // `send_stream` overlaps queued pipeline creations ahead of auto-layout bind groups
     // across startup (`open_window_graphics`), frame 0, captures, and level transitions.
-    let (status, report) = send_stream(ctx, mut g.keeper)
+    // Target retirement, page moves and split views may all submit before the
+    // finished picture. Submit serials start at one, so zero keeps an offscreen
+    // batch off the surface until its separate window copy.
+    let last = if display { g.keeper.dev.submit_serial } else { 0u32 }
+    let (status, report) = send_stream(ctx, mut g.keeper, .Some(last))
     if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
     if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }
     .Err("the graphics card refused the picture (status ${status}, ${report.validation_errors} errors): ${last_words(ctx)}")

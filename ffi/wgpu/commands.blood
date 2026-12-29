@@ -201,7 +201,7 @@ priv fn targets_window(op: u32, w: [u32]) -> bool fails { PacketError } {
     false
 }
 
-priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
+priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut report: PeWgpuExecReport, present_at: Option<u32> = .None) needs { WgpuRaw } fails { PacketError } {
     let counts = if recording { PassCounts {} } else { pass_counts(h) }
     let pending = false
     let missed = false
@@ -263,7 +263,7 @@ priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut repo
                 }
             }
         } else {
-            queue(h, op, w, payload, mut report)?
+            queue(h, op, w, payload, mut report, present_at)?
             if op == pe_gpu_abi.OP_SUBMIT || op == pe_gpu_abi.OP_SUBMIT_HIDDEN || op == pe_gpu_abi.OP_SUBMIT_LISTS {
                 counts = pass_counts(h)
             }
@@ -280,11 +280,13 @@ priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut repo
     }
 }
 
-pub fn execute_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecReport) -> i32 needs { WgpuRaw } {
+/// A window can submit several jobs before its scene and overlay are complete.
+/// When specified, only this OP_SUBMIT serial may present or consume a capture.
+pub fn execute_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecReport, present_at: Option<u32> = .None) -> i32 needs { WgpuRaw } {
     out = PeWgpuExecReport.zero()
     let h = WgpuRaw.dawn_begin(ctx, 0u32)
     if h == 0u64 { return -1i32 }
-    let result = try run_stream(h, cmds, payload, false, mut out)
+    let result = try run_stream(h, cmds, payload, false, mut out, present_at)
     let valid = if result is .Ok(_) { 1u32 } else { 0u32 }
     let _ = WgpuRaw.dawn_finish(h, valid, mut out.validation_errors)
     if valid == 1u32 { 0i32 } else { -2i32 }
@@ -299,7 +301,7 @@ pub fn record_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecRe
     WgpuRaw.dawn_finish(h, valid, mut out.validation_errors)
 }
 
-priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
+priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecReport, present_at: Option<u32>) needs { WgpuRaw } fails { PacketError } {
     let pos = 0u64
     if op == pe_gpu_abi.OP_DESTROY_RESOURCE {
         let a = take_words(w, mut pos, 2u64)?
@@ -331,7 +333,11 @@ priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecRepo
         return
     }
     if op == pe_gpu_abi.OP_SUBMIT || op == pe_gpu_abi.OP_SUBMIT_HIDDEN || op == pe_gpu_abi.OP_SUBMIT_LISTS {
-        if op == pe_gpu_abi.OP_SUBMIT { let _ = take_words(w, mut pos, 1u64)? }
+        let present = 0u32
+        if op == pe_gpu_abi.OP_SUBMIT {
+            let serial = take_words(w, mut pos, 1u64)?
+            if present_at is .None || present_at == .Some(serial[0]) { present = 1u32 }
+        }
         if op == pe_gpu_abi.OP_SUBMIT_LISTS {
             let n = take_words(w, mut pos, 1u64)?
             for _ in 0u32..n[0] {
@@ -341,7 +347,6 @@ priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecRepo
         }
         let completed = 0u32
         let displayed = 0u32
-        let present = if op == pe_gpu_abi.OP_SUBMIT { 1u32 } else { 0u32 }
         if WgpuRaw.dawn_submit(h, present, mut completed, mut displayed) == 1i32 {
             report.submits += 1u32
         }
