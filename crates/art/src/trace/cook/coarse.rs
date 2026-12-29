@@ -8,7 +8,7 @@ use super::{Coarse, Found, INSTANCE_ROWS, MODEL_TRIANGLES, corners, piece_indice
 use crate::trace::{Bounds, closed};
 use crate::visual::{Catalog, Model, Stream};
 use crate::work::{Reader, Shelf, Writer, spread};
-use meshopt::{SimplifyOptions as Options, VertexDataAdapter};
+use crate::simplify::{OPT_ERROR_ABSOLUTE, OPT_LOCK_BORDER, OPT_PERMISSIVE, simplify_positions};
 use std::collections::BTreeMap;
 
 /// How far the surface may stray, in metres. A ray that leaves a drawn
@@ -130,9 +130,8 @@ fn simplify(indices: &[u32], stream: &Stream, error: f32) -> Option<(Vec<u32>, f
             })
         })
         .collect();
-    let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
     let mut lost = 0.;
-    let out = meshopt::simplify(&local, &adapter, 0, error, Options::LockBorder | Options::ErrorAbsolute | Options::Permissive, Some(&mut lost));
+    let out = simplify_positions(&local, &points, 0, error, OPT_LOCK_BORDER | OPT_ERROR_ABSOLUTE | OPT_PERMISSIVE, Some(&mut lost));
     (!out.is_empty() && out.len() < indices.len() && lost.is_finite()).then(|| (out.into_iter().map(|i| original[i as usize]).collect(), lost))
 }
 

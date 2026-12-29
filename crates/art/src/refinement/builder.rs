@@ -2,7 +2,10 @@
 //! error is monotone, the original vertex attributes survive, and the edge
 //! shared by independently refined siblings is identical at every cut.
 use super::*;
-use meshopt::{SimplifyOptions as S, VertexDataAdapter, ffi};
+use crate::simplify::{
+    OPT_ERROR_ABSOLUTE, OPT_LOCK_BORDER, OPT_PERMISSIVE, OPT_REGULARIZE, OPT_SPARSE, VERTEX_LOCK,
+    VERTEX_PROTECT, simplify_with_attributes_and_locks,
+};
 use std::collections::VecDeque;
 
 pub(super) trait Vertex: Point + bytemuck::Pod + Sync {
@@ -381,56 +384,44 @@ fn closest(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
     a + ab * (vb / sum) + ac * (vc / sum)
 }
 
-/// One run of the edge collapser. The binding's locks are booleans, which
-/// cannot say that a seam is protected, so this calls the library directly.
+/// One run of the deterministic pure-Rust edge collapser.
 #[allow(clippy::too_many_arguments)]
-fn reduce(indices: &[u32], points: &VertexDataAdapter, attributes: &[f32], locks: &[u8], target: usize, limit: f32, open: bool, whole: bool, error: &mut f32) -> Vec<u32> {
+fn reduce(indices: &[u32], points: &[[f32; 3]], attributes: &[f32], locks: &[u8], target: usize, limit: f32, open: bool, whole: bool, error: &mut f32) -> Vec<u32> {
     // Across a hard edge the shading of a whole face is at stake.
     // Crossing a hard edge turns the shading of what is left and spreads one
     // side's paint, so both count toward the error.
     let (shade, paint) = if open { (0.03, 0.1) } else { (0.012, 0.) };
     let weights = [shade, shade, shade, 0.037, 0.037, paint, paint, paint];
-    let mut options = S::LockBorder | S::Regularize | S::ErrorAbsolute;
+    let mut options = OPT_LOCK_BORDER | OPT_REGULARIZE | OPT_ERROR_ABSOLUTE;
     if open {
-        options |= S::Permissive
+        options |= OPT_PERMISSIVE;
     }
     if whole {
-        options.remove(S::LockBorder);
+        options &= !OPT_LOCK_BORDER;
         // A few triangles out of a large mesh.
-        if indices.len() * 4 < points.vertex_count {
-            options |= S::Sparse
+        if indices.len() * 4 < points.len() {
+            options |= OPT_SPARSE;
         }
     }
-    let mut out = vec![0u32; indices.len()];
-    assert!(attributes.len() == points.vertex_count * weights.len() && locks.len() == points.vertex_count);
-    // SAFETY: the library writes at most `indices.len()` indices and reads
-    // `vertex_count` positions, locks and attribute rows, checked above.
-    let count = unsafe {
-        ffi::meshopt_simplifyWithAttributes(
-            out.as_mut_ptr(),
-            indices.as_ptr(),
-            indices.len(),
-            points.pos_ptr(),
-            points.vertex_count,
-            points.vertex_stride,
-            attributes.as_ptr(),
-            weights.len() * 4,
-            weights.as_ptr(),
-            weights.len(),
-            locks.as_ptr(),
-            target,
-            limit,
-            options.bits(),
-            error,
-        )
-    };
-    out.truncate(count);
-    out
+    assert!(attributes.len() == points.len() * weights.len() && locks.len() == points.len());
+    simplify_with_attributes_and_locks(
+        indices,
+        bytemuck::cast_slice(points),
+        points.len(),
+        12,
+        attributes,
+        &weights,
+        locks,
+        target,
+        limit,
+        options,
+        Some(error),
+    )
 }
 
-/// `meshopt_SimplifyVertex_Lock` and `_Protect`, which the binding leaves out.
-const LOCK: u8 = 1;
-const PROTECT: u8 = 2;
+/// Vertex lock and seam-protection flags matching `meshoptimizer.h`.
+const LOCK: u8 = VERTEX_LOCK;
+const PROTECT: u8 = VERTEX_PROTECT;
 
 /// Triangles of a whole level below which a coarser one is not worth its place.
 const FEW: usize = 64;
@@ -757,13 +748,12 @@ impl<V: Vertex> Builder<'_, V> {
         if locks.iter().all(|v| v & LOCK != 0) {
             return None;
         }
-        let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
         let mut error = 0.;
         let mut target = target.min((local.len() / 6) * 3);
         let mut open = whole && creases;
         let source = self.cutout.then(|| self.area(&original, &local));
         let mut reduced = loop {
-            let reduced = reduce(&local, &adapter, &attrs, &locks, target, limit, open, whole, &mut error);
+            let reduced = reduce(&local, &points, &attrs, &locks, target, limit, open, whole, &mut error);
             // Hard edges hold until nothing else is left to collapse.
             if creases && !open && source.is_none() && reduced.len() > target {
                 open = true;
@@ -799,7 +789,7 @@ impl<V: Vertex> Builder<'_, V> {
             }
             for ids in gone.into_values() {
                 let mut off = 0.;
-                let few = reduce(&ids, &adapter, &attrs, &locks, ids.len().min(12), limit, open, whole, &mut off);
+                let few = reduce(&ids, &points, &attrs, &locks, ids.len().min(12), limit, open, whole, &mut off);
                 error = error.max(off);
                 reduced.extend(if few.is_empty() { ids } else { few });
             }

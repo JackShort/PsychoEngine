@@ -116,8 +116,19 @@ fn simplify(m:&Mesh,triangles:usize)->Result<Mesh>{
     }
     let target=(triangles.max(1)*3).min(m.indices.len());
     let mut idx=if target==m.indices.len(){m.indices.clone()}else{
-        meshopt::simplify_with_attributes_and_locks(&m.indices,&adapter,&attr,&[0.005,0.005,0.005,0.058,0.058],20,&vec![false;m.verts.len()],
-            target,1.0,S::Permissive|S::Regularize|S::Prune,None)
+        art::simplify::simplify_with_attributes_and_locks(
+            &m.indices,
+            bytemuck::cast_slice(&m.verts),
+            m.verts.len(),
+            VERTEX_BYTES,
+            &attr,
+            &[0.005,0.005,0.005,0.058,0.058],
+            &[],
+            target,
+            1.0,
+            (S::Permissive|S::Regularize|S::Prune).bits(),
+            None,
+        )
     };
     if idx.len()>target.saturating_mul(3)||idx.is_empty(){
         idx=meshopt::simplify_sloppy(&m.indices,&adapter,target,1.,None);

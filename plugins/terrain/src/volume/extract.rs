@@ -31,7 +31,9 @@ use crate::schema::{
 use anyhow::{Result, bail, ensure};
 use art::visual::{Imported, Model, ModelVertex, Piece, Stream, tangent};
 use glam::{Vec2, Vec3};
-use meshopt::{SimplifyOptions, VertexDataAdapter};
+use art::simplify::{
+    OPT_ERROR_ABSOLUTE, OPT_LOCK_BORDER, OPT_NONE, simplify_with_bool_locks,
+};
 use std::collections::BTreeMap;
 
 /// Horizontal voxel cell count budget per volumetric partition axis.
@@ -601,15 +603,14 @@ pub fn extract_volumetric_partition(
     );
 
     let pos_bytes = positions_to_bytes(&raw_local_pos);
-    let pos_adapter = VertexDataAdapter::new(&pos_bytes, 12, 0)
-        .map_err(|e| anyhow::anyhow!("meshopt position adapter failed: {e}"))?;
 
     let locked_border_count = is_border.iter().filter(|&&b| b).count();
 
     // 7. Curvature-adaptive border-locked QEM simplification + cache/fetch optimization.
     let mut visual_indices = simplify_volumetric_visual(
         &raw_indices,
-        &pos_adapter,
+        &pos_bytes,
+        raw_local_pos.len(),
         &raw_attrs,
         &is_border,
         locked_border_count,
@@ -686,7 +687,7 @@ pub fn extract_volumetric_partition(
             &vertex_normals,
             &raw_indices,
             &visual_indices,
-            &pos_adapter,
+            &pos_bytes,
             &is_border,
         )?
     } else {
@@ -1693,7 +1694,8 @@ fn positions_to_bytes(positions: &[[f32; 3]]) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 fn simplify_volumetric_visual(
     raw_indices: &[u32],
-    pos_adapter: &VertexDataAdapter<'_>,
+    pos_bytes: &[u8],
+    vertex_count: usize,
     attrs: &[f32],
     locks: &[bool],
     locked_border_count: usize,
@@ -1723,16 +1725,17 @@ fn simplify_volumetric_visual(
     let normal_w = 0.25 + 0.40 * cw;
     let attr_weights = [normal_w, normal_w, normal_w, 0.25, 0.25, 0.25, 0.25];
 
-    let simplified = meshopt::simplify_with_attributes_and_locks(
+    let simplified = simplify_with_bool_locks(
         raw_indices,
-        pos_adapter,
+        pos_bytes,
+        vertex_count,
+        12,
         attrs,
         &attr_weights,
-        attr_weights.len() * 4,
         locks,
         target_indices,
         target_error,
-        SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
+        OPT_LOCK_BORDER | OPT_ERROR_ABSOLUTE,
         None,
     );
 
@@ -1755,7 +1758,7 @@ fn build_volumetric_collision_mesh(
     vertex_normals: &[Vec3],
     raw_indices: &[u32],
     visual_indices: &[u32],
-    pos_adapter: &VertexDataAdapter<'_>,
+    pos_bytes: &[u8],
     locks: &[bool],
 ) -> Result<(Vec<[f32; 3]>, Vec<[u16; 3]>, Vec<String>, Vec<u16>)> {
     let target_indices = (MAX_COLLISION_TRIANGLES_PER_PARTITION * 3).min(raw_indices.len());
@@ -1776,16 +1779,17 @@ fn build_volumetric_collision_mesh(
         };
 
         for err in [0.15f32, 0.35, 0.75, 1.5, 3.0] {
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 raw_indices,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
                 locks,
                 target_indices,
                 err,
-                SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
+                OPT_LOCK_BORDER | OPT_ERROR_ABSOLUTE,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -1797,16 +1801,17 @@ fn build_volumetric_collision_mesh(
         }
 
         if best.len() > target_indices {
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 raw_indices,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
                 locks,
                 target_indices,
                 1.0,
-                SimplifyOptions::LockBorder,
+                OPT_LOCK_BORDER,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -1815,17 +1820,17 @@ fn build_volumetric_collision_mesh(
         }
 
         if best.len() > target_indices {
-            let no_locks = vec![false; raw_local_pos.len()];
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 &best,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
-                &no_locks,
+                &[],
                 target_indices,
                 1.0,
-                SimplifyOptions::None,
+                OPT_NONE,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -1854,17 +1859,17 @@ fn build_volumetric_collision_mesh(
     let mut compacted_pn = meshopt::optimize_vertex_fetch(&mut col_indices, &raw_pn);
     if compacted_pn.len() > world::physics::MAX_MESH_VERTICES {
         let safe_target = ((world::physics::MAX_MESH_VERTICES / 2) * 3).min(col_indices.len());
-        let no_locks = vec![false; raw_local_pos.len()];
-        let candidate = meshopt::simplify_with_attributes_and_locks(
+        let candidate = simplify_with_bool_locks(
             raw_indices,
-            pos_adapter,
+            pos_bytes,
+            raw_local_pos.len(),
+            12,
             &empty_attrs,
             &empty_weights,
-            0,
-            &no_locks,
+            &[],
             safe_target,
             1.0,
-            SimplifyOptions::None,
+            OPT_NONE,
             None,
         );
         if !candidate.is_empty() && candidate.len() % 3 == 0 {

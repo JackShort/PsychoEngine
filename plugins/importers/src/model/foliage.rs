@@ -498,17 +498,14 @@ fn branch(piece: &RawPiece, limit: usize) -> Result<RawPiece> {
             (at + normal(p) * swell * length).to_array()
         });
         let stout = stout.collect::<Vec<_>>();
-        let adapter = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&stout), size_of::<[f32; 3]>(), 0)?;
-        let indices = meshopt::simplify_with_attributes_and_locks(
+        let indices = art::simplify::simplify_positions_with_attributes(
             &piece.indices,
-            &adapter,
+            &stout,
             &attributes,
             &[0.008, 0.008, 0.008, 0.05, 0.05],
-            5 * size_of::<f32>(),
-            &vec![false; v.len()],
             limit * 3,
             1.,
-            meshopt::SimplifyOptions::Regularize,
+            art::simplify::OPT_REGULARIZE,
             None,
         );
         if indices.is_empty() || indices.len() > limit * 3 {

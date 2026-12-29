@@ -45,12 +45,8 @@ fn simple(triangles: &[Triangle], mixed: bool, error: f32) -> Vec<Triangle> {
     // How many metres a change of one is worth in each.
     const WORTH: [f32; 9] = [0.03, 0.03, 0.03, 0.1, 0.1, 0.1, 0.1, 0.05, 0.05];
     let looks: Vec<f32> = corners.iter().flat_map(|c| [c.n.x, c.n.y, c.n.z, c.paint[0], c.paint[1], c.paint[2], c.paint[3], c.uv[0], c.uv[1]]).collect();
-    let adapter = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&places), 12, 0).expect("three numbers to a place");
-    let mut options = meshopt::SimplifyOptions::ErrorAbsolute;
-    options.set(meshopt::SimplifyOptions::LockBorder, mixed);
-    let left = meshopt::simplify_with_attributes_and_locks(
-        &ids, &adapter, &looks, &WORTH, 36, &vec![false; corners.len()], 0, error, options, None,
-    );
+    let options = art::simplify::OPT_ERROR_ABSOLUTE | if mixed { art::simplify::OPT_LOCK_BORDER } else { 0 };
+    let left = art::simplify::simplify_positions_with_attributes(&ids, &places, &looks, &WORTH, 0, error, options, None);
     let first = triangles[0];
     left.chunks_exact(3).map(|t| Triangle { corners: [t[0], t[1], t[2]].map(|i| corners[i as usize]), ..first }).collect()
 }
