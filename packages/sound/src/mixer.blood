@@ -37,7 +37,7 @@ pub struct Mixer {
     duck: Param
     /// How much of the effects and of the music goes into the player's own room.
     wet: [f32; 2]
-    room: Room
+    room: Vec<Room>
     zone_send: Param
     /// The room of the zone, if there is one.
     zones: Vec<Room>
@@ -87,8 +87,16 @@ priv fn Sides.clear(mut s: Sides) {
 fn Mixer.clear_output(mut m: Mixer) {
     m.taken = PART
     m.limiter = Limiter.new(m.rate.to_f32())
-    m.room.clear_history()
+    if !m.room.is_empty() { m.room[0u64].clear_history() }
     for i in 0u64..m.zones.len() { m.zones[i].clear_history() }
+}
+
+priv fn Mixer.ensure_room(mut m: Mixer) {
+    if !m.room.is_empty() { return }
+    m.noise = mixer_noise(m.rate)
+    let impulse = room_impulse(m.noise.view_of(), m.rate)
+    let scale = room_scale(impulse.view_of(), 2u64, m.rate.to_f32())
+    m.room.push(Room.new(impulse.view_of(), 2u64, scale))
 }
 
 /// `reverb` is how much of the sound goes into the player's own room, from 0 to 1.
@@ -98,14 +106,33 @@ pub fn Mixer.new(rate: f64, reverb: f32) -> Mixer {
     let levels = Vec.with_capacity<Param>(BUSES)
     for _ in 0u64..BUSES { levels.push(Param.new(1.0f32)) }
     let scale = room_scale(impulse.view_of(), 2u64, rate.to_f32())
+    let rooms = Vec.with_capacity<Room>(1u64)
+    rooms.push(Room.new(impulse.view_of(), 2u64, scale))
     Mixer {
         rate, frame: 0u64, clips: Vec.new<Clip>(), voices: Vec.new<Voice>(), levels: move levels
         master: Param.new(0.0f32), duck: Param.new(1.0f32), wet: [reverb, reverb * 0.7f32]
-        room: Room.new(impulse.view_of(), 2u64, scale), zone_send: Param.new(0.0f32), zones: Vec.new<Room>()
+        room: move rooms, zone_send: Param.new(0.0f32), zones: Vec.new<Room>()
         limiter: Limiter.new(rate.to_f32()), exact: false, noise: move noise
         ready: Vec.filled<f32>(2u64 * PART, 0.0f32), taken: PART
         lanes: Sides.new(BUSES * PART), placed: Sides.new(BUSES * PART), stream: ContinuousStream.new(), adpcm_streams: Vec.new<StreamInfo>()
         to_room: Sides.new(PART), to_zone: Sides.new(PART), mix: Sides.new(PART), own: Sides.new(PART)
+        peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
+    }
+}
+
+/// Dormant placeholder mixer that allocates neither noise nor room impulse until activated
+/// via `Mixer.new(...)`. Used by standalone `WebSoundBank` instances that only render `BankStream`.
+pub fn Mixer.dormant(rate: f64) -> Mixer {
+    let levels = Vec.with_capacity<Param>(BUSES)
+    for _ in 0u64..BUSES { levels.push(Param.new(1.0f32)) }
+    Mixer {
+        rate, frame: 0u64, clips: Vec.new<Clip>(), voices: Vec.new<Voice>(), levels: move levels
+        master: Param.new(0.0f32), duck: Param.new(1.0f32), wet: [0.0f32, 0.0f32]
+        room: Vec.new<Room>(), zone_send: Param.new(0.0f32), zones: Vec.new<Room>()
+        limiter: Limiter.new(rate.to_f32()), exact: false, noise: Vec.new<f32>()
+        ready: Vec.new<f32>(), taken: PART
+        lanes: Sides.new(0u64), placed: Sides.new(0u64), stream: ContinuousStream.new(), adpcm_streams: Vec.new<StreamInfo>()
+        to_room: Sides.new(0u64), to_zone: Sides.new(0u64), mix: Sides.new(0u64), own: Sides.new(0u64)
         peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
     }
 }
@@ -230,6 +257,7 @@ pub fn Mixer.take_ended(mut m: Mixer) -> Vec<u64> {
 }
 
 priv fn Mixer.play_voices(mut m: Mixer) {
+    m.ensure_room()
     m.lanes.clear()
     m.placed.clear()
     for v in 0u64..m.voices.len() {
@@ -315,7 +343,7 @@ priv fn Mixer.next_part(mut m: Mixer, mut guest: [Mixer]) {
             m.mix.right[i] = m.mix.right[i] + r + pr
         }
     }
-    m.room.run(mut m.to_room.left.items.slice_mut(0u64, PART), mut m.to_room.right.items.slice_mut(0u64, PART))
+    m.room[0u64].run(mut m.to_room.left.items.slice_mut(0u64, PART), mut m.to_room.right.items.slice_mut(0u64, PART))
     let in_zone = !m.zones.is_empty()
     if in_zone { m.zones[0u64].run(mut m.to_zone.left.items.slice_mut(0u64, PART), mut m.to_zone.right.items.slice_mut(0u64, PART)) }
     m.peak = 0.0f32
