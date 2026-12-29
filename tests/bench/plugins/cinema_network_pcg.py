@@ -39,6 +39,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(BENCH_DIR))
 
 from common import (  # noqa: E402
+    DEFAULT_RUST_HOME,
+    ROOT,
     BenchContext,
     EngineClient,
     EngineConfig,
@@ -2036,27 +2038,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Rust (origin/main) vs Venom (origin/venom) differential parity & performance audit for cinema, network, and pcg plugins."
     )
-    parser.add_argument("--rust-home", type=Path, default=Path("/tmp/pe-rust-bench"), help="Rust baseline home directory")
+    parser.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME, help="Rust baseline home directory")
     parser.add_argument("--rust-engine", type=Path, default=None, help="Explicit Rust engine binary path")
     parser.add_argument("--rust-client", type=Path, default=None, help="Explicit Rust Wasm client dir")
-    parser.add_argument("--venom-home", type=Path, default=Path("/Users/aster/Documents/PsychoEngine"), help="Venom home directory")
+    parser.add_argument("--venom-home", type=Path, default=ROOT, help="Venom home directory")
     parser.add_argument(
         "--venom-engine",
         type=Path,
-        default=Path("/Users/aster/Documents/PsychoEngine/target/release/engine"),
+        default=None,
         help="Explicit Venom engine binary path",
     )
     parser.add_argument(
         "--venom-client",
         type=Path,
-        default=Path("/Users/aster/Documents/PsychoEngine/target/client"),
+        default=None,
         help="Explicit Venom Wasm client dir",
     )
     parser.add_argument("--repeats", type=int, default=2, help="ABBA repeats per engine (default: 2)")
     parser.add_argument("--quick", action="store_true", help="Reduced workload sizes for fast smoke runs")
     parser.add_argument("--only", type=str, default=None, help="Comma-separated filter (plugin name or workload key)")
     parser.add_argument("--dry-run", action="store_true", help="Check prerequisites without running workloads")
-    parser.add_argument("--out", type=Path, default=Path("/tmp/bench-plugins-p4"), help="Output directory for report.json & report.md")
+    parser.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "bench-plugins-p4", help="Output directory for report.json & report.md")
     args = parser.parse_args(argv)
 
     engines = make_default_engines(
