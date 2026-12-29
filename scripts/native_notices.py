@@ -182,6 +182,13 @@ def render(book, root=ROOT, runtime=()):
             "  Direct3D 12 shader compiler (dxcompiler.dll): optional Microsoft redistributable",
             "  tracked in licenses/shader-compiler.json and staged via scripts/shader_compiler.py.",
         ]
+        if target.endswith("-windows-msvc") and "ffi/msvc-redist.txt" in book.files:
+            lines += [
+                "  Microsoft Visual C++ Redistributable Runtime (msvcp140.dll,",
+                "  msvcp140_atomic_wait.dll, vcruntime140.dll, vcruntime140_1.dll):",
+                "  unmodified Microsoft redistributable DLLs staged app-locally via scripts/vc_runtime.py.",
+                f"  [{ref('ffi/msvc-redist.txt')}] licenses/ffi/msvc-redist.txt",
+            ]
 
     lines += [
         "",

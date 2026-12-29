@@ -19,9 +19,10 @@ import zipfile
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
+sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e"), str(HERE.parent / "scripts")]
 from desktop_player import PLAYER as HOST, author, icon_png
 from engine_fixture import ROOT, bell_yard, fixture, link_folder
+import vc_runtime
 if sys.platform == "win32":
     import win32
 
@@ -100,10 +101,47 @@ class Program:
         return out
 
 
+def expected_runtime_dlls(player_dir=CROSS):
+    """Return the exact non-shader-compiler DLLs expected beside an exported Windows game."""
+    player_exe = player_dir / "psychoengine-player.exe"
+    receipt = json.loads((player_dir / RECEIPT).read_text(encoding="utf-8"))
+    assert receipt["triple"] == TRIPLE, (receipt["triple"], TRIPLE)
+    imports = vc_runtime.pe_imports(player_exe)
+    expected = {}
+    if "sdl3.dll" in imports or (player_dir / "SDL3.dll").is_file() or (ROOT / "ffi/sdl3/vendor/windows-x64/lib/SDL3.dll").is_file():
+        src = player_dir / "SDL3.dll"
+        if not src.is_file():
+            src = ROOT / "ffi/sdl3/vendor/windows-x64/lib/SDL3.dll"
+        assert src.is_file(), "SDL3.dll must be staged beside the Windows player or in ffi/sdl3/vendor"
+        expected["SDL3.dll"] = sha(src.read_bytes())
+    vc_needed = sorted(dll for dll in imports if dll in vc_runtime.ALLOWED_DLLS)
+    receipt_vc = receipt.get("runtimeDlls") or {}
+    if not MAC:
+        assert set(vc_needed) <= set(receipt_vc), (vc_needed, receipt_vc)
+    for dll in sorted(set(vc_needed) | set(receipt_vc)):
+        src = player_dir / dll
+        assert src.is_file(), f"Missing VC++ runtime DLL beside player: {src}"
+        digest = sha(src.read_bytes())
+        if dll in receipt_vc:
+            assert receipt_vc[dll] == digest, (dll, receipt_vc[dll], digest)
+        expected[dll] = digest
+    return expected
+
+
 def check_program(path, name):
     """The exported program against the player it was made from."""
     raw, player = path.read_bytes(), Program((CROSS / "psychoengine-player.exe").read_bytes())
     linkage = checks.inspect_binary(checks.WIN, path)
+    # Every non-Windows-builtin imported DLL (direct, delay-load, and transitive) must sit beside the .exe.
+    present = {f.name.lower(): f for f in path.parent.iterdir() if f.is_file()}
+    checked, queue = set(), list(vc_runtime.pe_imports(path))
+    while queue:
+        dll = queue.pop(0)
+        if dll in checked or vc_runtime.is_windows_builtin(dll):
+            continue
+        checked.add(dll)
+        assert dll in present, f"Exported Windows executable imports '{dll}', which is missing beside {path.name}"
+        queue.extend(vc_runtime.pe_imports(present[dll]))
     program = Program(raw)
     assert program.u16(program.optional + 68) == 2, "a windowed program, so no console opens"
     stack, = struct.unpack_from("<Q", raw, program.optional + 72)
@@ -178,6 +216,13 @@ def session(p):
     refuse("is from PsychoEngine 0.0.1", target="windows-x64")
     (home / RECEIPT).unlink()
     refuse("has no build receipt", target="windows-x64")
+    runtime_dlls = expected_runtime_dlls(CROSS)
+    vc_dlls = sorted(n for n in runtime_dlls if n != "SDL3.dll")
+    if vc_dlls:
+        shutil.rmtree(home)
+        shutil.copytree(CROSS, home)
+        (home / vc_dlls[0]).unlink()
+        refuse("Visual C++ runtime library", target="windows-x64")
     shutil.rmtree(home)
     link_folder(home, CROSS)
     refuse("application bundle is for macOS", target="windows-x64", app=True)
@@ -192,9 +237,16 @@ def session(p):
     exe = Path(win["executable"])
     assert exe.parent == win_dir and exe.suffix == ".exe" and exe.stem == Path(mac["executable"]).name.removesuffix(".exe")
     assert win["playerSha256"] == sha(exe.read_bytes())
-    files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt", *win.get("shaderCompiler", {})})
-    notice = (win_dir / "THIRD-PARTY-NOTICES.txt").read_text()
+    assert set(win.get("shaderCompiler", {})).isdisjoint(runtime_dlls), (win.get("shaderCompiler"), runtime_dlls)
+    files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt", *win.get("shaderCompiler", {}), *runtime_dlls})
+    for dll_name, dll_sha in runtime_dlls.items():
+        assert sha((win_dir / dll_name).read_bytes()) == dll_sha, dll_name
+    notice = (win_dir / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
     assert notice.startswith("PsychoEngine desktop player for " + TRIPLE) and ("MinGW-w64" in notice) == MAC
+    if vc_dlls:
+        assert vc_runtime.HEADING in notice, "missing VC++ runtime notice section"
+        for dll_name in vc_dlls:
+            assert dll_name in notice, dll_name
     if MAC:
         assert (mac_dir / "THIRD-PARTY-NOTICES.txt").read_text() != notice
         # The same content for another platform is still a different export.
@@ -228,8 +280,11 @@ def session(p):
     assert dxc["shaderCompiler"] == {"dxcompiler.dll": sha((release / "dxcompiler.dll").read_bytes())}, dxc
     assert any("not cleared for giving to others" in w for w in dxc["warnings"]), dxc["warnings"]
     folder = Path(dxc["path"])
-    check_folder(folder, dxc, {exe.name, "THIRD-PARTY-NOTICES.txt", "dxcompiler.dll"})
-    assert "made-up terms" in (folder / "THIRD-PARTY-NOTICES.txt").read_text()
+    check_folder(folder, dxc, {exe.name, "THIRD-PARTY-NOTICES.txt", "dxcompiler.dll", *runtime_dlls})
+    dxc_notice = (folder / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+    assert "made-up terms" in dxc_notice
+    if vc_dlls:
+        assert vc_runtime.HEADING in dxc_notice, "re-running shader_compiler.py dropped the VC++ notice section"
     shutil.rmtree(home)
     link_folder(home, CROSS)
     return dict(files=files, warnings=win.get("warnings", []), program=program)
@@ -254,7 +309,8 @@ def example(p):
     out = json.loads(proc.stdout)
     folder, exe = Path(out["path"]), Path(out["executable"])
     assert out["target"] == "windows-x64" and exe == folder / "bell-yard.exe", out
-    files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
+    runtime_dlls = expected_runtime_dlls(CROSS)
+    files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {}), *runtime_dlls})
     program = check_program(exe, "Bell Yard")
     assert (out["version"], out["icon"]) == ("2.7.1-beta.3", "game"), out
     if not MAC:
@@ -298,7 +354,7 @@ def zipped(command, folder, temp, warned):
     data = orders.read_bytes()
     orders.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     proc = command(folder)
-    assert proc.returncode and f"{orders_name} differs from the exported game" in proc.stdout + proc.stderr, proc
+    assert proc.returncode and f"content/{orders_name}' differs from the exported game" in proc.stdout + proc.stderr, proc
     orders.write_bytes(data)
     assert path.read_bytes() == raw and [f.name for f in folder.parent.iterdir() if f.is_file()] == [path.name]
     return dict(bytes=len(raw), of=sum(map(len, want.values())))

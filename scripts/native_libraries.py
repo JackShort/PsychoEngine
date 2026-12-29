@@ -185,7 +185,7 @@ def c_compiler():
 def meshoptimizer(name, check):
     source = ROOT / "ffi/codecs/vendor/meshoptimizer/src"
     target = ROOT / "ffi/codecs/vendor" / name
-    wanted = "sources " + hashlib.sha256(b"".join(p.name.encode() + p.read_bytes() for p in sorted(source.iterdir()))).hexdigest()
+    wanted = "sources-ndebug " + hashlib.sha256(b"".join(p.name.encode() + p.read_bytes() for p in sorted(source.iterdir()))).hexdigest()
     if current(target, wanted):
         return True
     if check:
@@ -196,9 +196,9 @@ def meshoptimizer(name, check):
     if not archiver:
         raise ValueError("no archiver beside " + cxx)
     windows, visual = name.startswith("windows"), Path(cxx).stem.lower() == "cl"
-    flags = ["-c", "-std=c++11", "-O2", "-fno-exceptions", "-fno-rtti"]
+    flags = ["-c", "-std=c++11", "-O2", "-DNDEBUG", "-fno-exceptions", "-fno-rtti", "-ffile-compilation-dir=."]
     if visual:
-        flags = ["/nologo", "/c", "/O2", "/MD", "/GR-", "/Zl"]
+        flags = ["/nologo", "/c", "/O2", "/DNDEBUG", "/MD", "/GR-", "/Zl"]
     elif windows:
         flags += ["--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=dll"]
     elif name.startswith("macos"):
@@ -210,7 +210,7 @@ def meshoptimizer(name, check):
         work, objects = Path(folder), []
         for path in sorted(source.glob("*.cpp")):
             made = work / (path.stem + (".obj" if windows else ".o"))
-            subprocess.run([cxx, *flags, str(path), *(["/Fo" + str(made)] if visual else ["-o", str(made)])], check=True,
+            subprocess.run([cxx, *flags, path.name, *(["/Fo" + str(made)] if visual else ["-o", str(made)])], cwd=source, check=True,
                            stdout=subprocess.DEVNULL if visual else None)
             objects.append(str(made))
         made = work / library

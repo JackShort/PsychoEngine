@@ -36,6 +36,8 @@ ENTRY = "pe_player_desktop.main"
 AUTHORING_ENTRY = "pe_player_authoring.main"
 
 # Locked shipping platform matrix (Intel Mac & Linux musl dropped).
+# Native Windows builds use `x86_64-pc-windows-msvc` (see `target_triple()`);
+# macOS/Linux cross-builds to Windows use `x86_64-pc-windows-gnu`.
 TARGETS = {
     "macos-arm64": "aarch64-apple-darwin",
     "linux-x64": "x86_64-unknown-linux-gnu",
@@ -43,6 +45,13 @@ TARGETS = {
     "windows-x64": "x86_64-pc-windows-gnu",
     "wasm32": "wasm32-unknown-unknown",
 }
+
+
+def target_triple(target, here=None):
+    here = host() if here is None else here
+    if target == "windows-x64" and here == "windows-x64":
+        return "x86_64-pc-windows-msvc"
+    return TARGETS[target]
 
 # Venom source roots compiled into `targets/player-desktop`.
 SOURCES = (
@@ -321,7 +330,7 @@ def build(target, jobs=None, self_test=False, game_only=False):
         return build_wasm()
 
     here = host()
-    triple = TARGETS[target]
+    triple = target_triple(target, here)
     out = folder(target)
     out.mkdir(parents=True, exist_ok=True)
     binary = out / (NAME + (".exe" if target.startswith("windows-") else ""))
@@ -340,13 +349,37 @@ def build(target, jobs=None, self_test=False, game_only=False):
     release_env.for_game(binary)
     write_notices(triple, out / NOTICES)
 
+    runtime_dlls = {}
     if target.startswith("windows-"):
+        arch = target.split("-")[1]
         sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
         if sdl_dll.is_file():
             dst_sdl = out / "SDL3.dll"
             if os.name == "nt":
                 shader_compiler.make_way(dst_sdl)
             shutil.copy2(sdl_dll, dst_sdl)
+        vc_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "scripts/vc_runtime.py"),
+                "--binary",
+                str(binary),
+                "--output",
+                str(out),
+                "--arch",
+                arch,
+                "--notices",
+                str(out / NOTICES),
+            ],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        vc_out = vc_proc.stdout if isinstance(getattr(vc_proc, "stdout", None), str) else ""
+        if vc_out.strip():
+            runtime_dlls = json.loads(vc_out).get("runtimeDlls") or {}
         subprocess.run(
             [
                 sys.executable,
@@ -355,7 +388,7 @@ def build(target, jobs=None, self_test=False, game_only=False):
                 "--output",
                 str(out),
                 "--arch",
-                target.split("-")[1],
+                arch,
                 "--notices",
                 str(out / NOTICES),
             ],
@@ -378,6 +411,23 @@ def build(target, jobs=None, self_test=False, game_only=False):
         authoring_binary = authoring_dir / (NAME + (".exe" if target.startswith("windows-") else ""))
         native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
         release_env.verify(authoring_binary)
+        if target.startswith("windows-"):
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "scripts/vc_runtime.py"),
+                    "--binary",
+                    str(authoring_binary),
+                    "--output",
+                    str(authoring_dir),
+                    "--arch",
+                    target.split("-")[1],
+                ],
+                cwd=ROOT,
+                check=True,
+                stdout=sys.stderr,
+            )
 
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
@@ -386,6 +436,8 @@ def build(target, jobs=None, self_test=False, game_only=False):
         record["linkedGame"] = link.digest
     if libraries:
         record["dylibs"] = libraries
+    if runtime_dlls:
+        record["runtimeDlls"] = runtime_dlls
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())
 
     result = dict(record, player=str(binary))

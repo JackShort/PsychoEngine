@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import native_notices as notices
 import native_player as player
 import release_licenses as licenses
+import vc_runtime
 
 
 class NativePlayer(unittest.TestCase):
@@ -158,13 +160,16 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             self.ran.append([Path(a).name for a in command])
             if "--output" in command and any(str(a).endswith("native_notices.py") for a in command):
                 Path(command[command.index("--output") + 1]).write_bytes(b"notices")
-                return mock.Mock(returncode=0, stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if any(str(a).endswith("vc_runtime.py") for a in command):
+                dlls = changes.get("runtime_dlls", {})
+                return mock.Mock(returncode=0, stdout=json.dumps({"found": True, "runtimeDlls": dlls}), stderr="")
             if target == "wasm32" and command[:1] == ["sh"]:
                 wasm = self.root / "target/client/player_bg.wasm"
                 wasm.parent.mkdir(parents=True, exist_ok=True)
                 wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
                 (self.root / "target/client/player.js").write_bytes(b"export {};\n")
-            return mock.Mock(returncode=0, stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
 
         patches = [
             mock.patch.object(player, "ROOT", self.root),
@@ -198,9 +203,41 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.assertEqual(record["sha256"], hashlib.sha256(b"player for windows-x64").hexdigest())
         self.assertNotIn(str(self.root), json.dumps(record))
         self.assertEqual(
+            self.ran[-2][2:],
+            [
+                "vc_runtime.py",
+                "--binary",
+                "psychoengine-player.exe",
+                "--output",
+                "windows-x64",
+                "--arch",
+                "x64",
+                "--notices",
+                "NATIVE-THIRD-PARTY-NOTICES.txt",
+            ],
+        )
+        self.assertEqual(
             self.ran[-1][2:],
             ["shader_compiler.py", "--output", "windows-x64", "--arch", "x64", "--notices", "NATIVE-THIRD-PARTY-NOTICES.txt"],
         )
+
+    def test_native_windows_host_uses_msvc_triple_and_records_runtime_dlls(self):
+        self.write("scripts/native_notices.py", "")
+        pin = {"msvcp140.dll": "a" * 64, "vcruntime140.dll": "b" * 64}
+        out = self.build("windows-x64", "windows-x64", runtime_dlls=pin)
+        folder = self.root / "target/native"
+        record = json.loads((folder / "psychoengine-player.json").read_text())
+        self.assertEqual(record["triple"], "x86_64-pc-windows-msvc")
+        self.assertEqual(record["runtimeDlls"], pin)
+        self.assertEqual(out["triple"], "x86_64-pc-windows-msvc")
+        self.assertEqual(out["runtimeDlls"], pin)
+        # native_notices.py received x86_64-pc-windows-msvc, not windows-gnu.
+        notice_cmd = next(cmd for cmd in self.ran if "native_notices.py" in cmd)
+        self.assertIn("x86_64-pc-windows-msvc", notice_cmd)
+        # vc_runtime.py ran before shader_compiler.py so DXC updates preserve the VC++ notice section.
+        vc_idx = next(i for i, cmd in enumerate(self.ran) if "vc_runtime.py" in cmd)
+        dxc_idx = next(i for i, cmd in enumerate(self.ran) if "shader_compiler.py" in cmd)
+        self.assertLess(vc_idx, dxc_idx)
 
     def test_native_host_build_produces_receipt_and_optional_self_test(self):
         out = self.build("macos-arm64", "macos-arm64", self_test=True)
@@ -293,6 +330,125 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.assertEqual(open_review, [])
         for expected in (b"SDL3", b"Dawn and Tint", b"OpenSSL", b"Brotli", b"pkg/brotli"):
             self.assertIn(expected, body)
+
+        # Windows MSVC notices include the Microsoft VC++ Redistributable attribution.
+        win_book = licenses.Collection("x86_64-pc-windows-msvc")
+        win_book.data.update({k: v for k, v in book.data.items() if k not in ("target", "targetLabel", "targetFormat", "platform", "systemLibraries", "ffiLibraries", "vendoredPackages")})
+        win_book.data["vendoredPackages"] = [dict(r, manifestSha256="b" * 64, activeForTarget="windows" in r["platforms"]) for r in catalog["vendoredPackages"]]
+        win_book.data["ffiLibraries"] = [dict(r, activeForTarget="windows" in r["platforms"]) for r in catalog["ffiLibraries"]]
+        win_book.data["systemLibraries"] = {"platform": "windows", "libs": sorted(catalog["systemLibraries"]["windows"]), "frameworks": []}
+        for rel, raw in catalog_files.items():
+            win_book.put(rel, raw)
+        win_body, win_review = notices.render(win_book, ROOT)
+        self.assertEqual(win_review, [])
+        self.assertTrue(win_body.startswith(b"PsychoEngine desktop player for x86_64-pc-windows-msvc\n"))
+        self.assertIn(b"Microsoft Visual C++ Redistributable Runtime", win_body)
+        self.assertIn(b"licenses/ffi/msvc-redist.txt", win_body)
+
+
+def _synth_pe(is_dll, imports=(), *, machine=0x8664, signed=True, version=(14, 44, 35211, 0)):
+    raw = bytearray(0x600)
+    raw[:2] = b"MZ"
+    struct.pack_into("<I", raw, 0x3C, 0x80)
+    raw[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<H", raw, 0x84, machine)
+    struct.pack_into("<H", raw, 0x86, 1)  # 1 section
+    struct.pack_into("<H", raw, 0x94, 240)
+    struct.pack_into("<H", raw, 0x96, 0x2022 if is_dll else 0x0022)
+    opt = 0x98
+    struct.pack_into("<H", raw, opt, 0x20B)
+    struct.pack_into("<I", raw, opt + 108, 16)
+    sec = opt + 240
+    raw[sec:sec + 6] = b".rdata"
+    struct.pack_into("<4I", raw, sec + 8, 0x400, 0x1000, 0x400, 0x200)
+    if imports:
+        dir_sz = (len(imports) + 1) * 20
+        struct.pack_into("<II", raw, opt + 112 + 8, 0x1000, dir_sz)
+        str_off = 0x200 + dir_sz + 16
+        for i, name in enumerate(imports):
+            desc = 0x200 + i * 20
+            struct.pack_into("<I", raw, desc + 12, 0x1000 + (str_off - 0x200))
+            enc = name.encode("ascii") + b"\0"
+            raw[str_off:str_off + len(enc)] = enc
+            str_off += len(enc)
+    if version is not None:
+        fixed = struct.pack("<IIII", 0xFEEF04BD, 0x10000, version[0] << 16 | version[1], version[2] << 16 | version[3])
+        raw[0x500:0x500 + len(fixed)] = fixed
+    if signed:
+        cert = b"PKCS7\0Microsoft Corporation\0"
+        cert_off = len(raw)
+        raw.extend(cert)
+        struct.pack_into("<II", raw, opt + 112 + 4 * 8, cert_off, len(cert))
+    return bytes(raw)
+
+
+class VcRuntime(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.redist = self.root / "VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT"
+        self.redist.mkdir(parents=True)
+        self.out = self.root / "player"
+        self.out.mkdir()
+
+    def test_stages_transitive_closure_and_updates_notices_before_dxc(self):
+        exe = self.out / "psychoengine-player.exe"
+        exe.write_bytes(_synth_pe(False, ["KERNEL32.dll", "MSVCP140.dll", "MSVCP140_ATOMIC_WAIT.dll"]))
+        (self.redist / "msvcp140.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"]))
+        (self.redist / "msvcp140_atomic_wait.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll", "MSVCP140.dll", "VCRUNTIME140.dll"]))
+        (self.redist / "vcruntime140.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"]))
+        (self.redist / "vcruntime140_1.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll", "VCRUNTIME140.dll"]))
+
+        notice_path = self.out / "NATIVE-THIRD-PARTY-NOTICES.txt"
+        notice_path.write_text(
+            "PsychoEngine desktop player for x86_64-pc-windows-msvc\n\n"
+            "Direct3D 12 shader compiler\n===========================\ndxcompiler.dll 1.10.2611.19\n",
+            encoding="utf-8",
+        )
+        res = vc_runtime.stage(exe, self.out, "x64", source=self.redist, notices=notice_path, verify_signature=False)
+        self.assertEqual(
+            res["required"],
+            ["msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll"],
+        )
+        self.assertEqual(set(res["runtimeDlls"]), set(res["required"]))
+        for name in res["required"]:
+            self.assertTrue((self.out / name).is_file(), name)
+        text = notice_path.read_text(encoding="utf-8")
+        # VC++ section appears BEFORE DXC section so DXC re-staging preserves it.
+        self.assertLess(text.index(vc_runtime.HEADING), text.index(vc_runtime.DXC_HEADING))
+        # Idempotent on repeated runs.
+        vc_runtime.stage(exe, self.out, "x64", source=self.redist, notices=notice_path, verify_signature=False)
+        self.assertEqual(notice_path.read_text(encoding="utf-8").count(vc_runtime.HEADING), 1)
+
+    def test_refuses_debug_unsigned_wrong_arch_and_system32(self):
+        exe = self.out / "psychoengine-player.exe"
+        exe.write_bytes(_synth_pe(False, ["KERNEL32.dll", "MSVCP140D.dll"]))
+        with self.assertRaisesRegex(vc_runtime.Refused, "unsupported or debug"):
+            vc_runtime.stage(exe, self.out, "x64", source=self.redist, verify_signature=False)
+
+        exe.write_bytes(_synth_pe(False, ["KERNEL32.dll", "VCRUNTIME140.dll"]))
+        (self.redist / "vcruntime140.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll"], signed=False))
+        with self.assertRaisesRegex(vc_runtime.Refused, "no Microsoft signature"):
+            vc_runtime.stage(exe, self.out, "x64", source=self.redist, verify_signature=False)
+
+        (self.redist / "vcruntime140.dll").write_bytes(_synth_pe(True, ["KERNEL32.dll"], machine=0xAA64))
+        with self.assertRaisesRegex(vc_runtime.Refused, "not a DLL for x64"):
+            vc_runtime.stage(exe, self.out, "x64", source=self.redist, verify_signature=False)
+
+        sys_fake = self.root / "System32"
+        sys_fake.mkdir()
+        with self.assertRaisesRegex(vc_runtime.Refused, "system directories"):
+            vc_runtime.locate(sys_fake, "x64")
+
+    def test_mingw_player_without_vc_imports_stages_nothing_and_clears_stale(self):
+        exe = self.out / "psychoengine-player.exe"
+        exe.write_bytes(_synth_pe(False, ["KERNEL32.dll", "USER32.dll"]))
+        (self.out / "msvcp140.dll").write_bytes(b"stale")
+        res = vc_runtime.stage(exe, self.out, "x64", verify_signature=False)
+        self.assertEqual(res["required"], [])
+        self.assertEqual(res["runtimeDlls"], {})
+        self.assertFalse((self.out / "msvcp140.dll").exists())
 
 
 digest = player.source_digest
