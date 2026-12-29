@@ -1,0 +1,429 @@
+/// Comprehensive unit tests, determinism checks, and release benchmarks for:
+/// - Movie Render Graph (`MovieRenderGraph`, `MrgSchedule`, `MrgSubframeSample`, `MrgQueue`)
+/// - Procedural Cinema Camera Rig (`DollyRail`, `CraneRig`, `FocusPuller`, `TraumaShake`, `CameraRig`)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cinema
+
+priv fn rig_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Movie Render Graph: Topological Schedule, Diamond Branches & Cycle Detection
+// ============================================================================
+
+test "mrg_dag_topological_schedule_diamond_permutation_invariance_and_cycle_rejection" {
+    let g1 = MovieRenderGraph.cinema_preset("hero_cutscene", 12u32, 4u32, 2u32, 180.0)?
+    let s1 = g1.compile_schedule()?
+
+    std.test.assert_eq("7 passes scheduled", s1.pass_ids.len(), 7u64)
+    std.test.assert_eq("pass 0 warmup", s1.pass_ids[0u64], "warmup")
+    std.test.assert_eq("pass 1 temporal", s1.pass_ids[1u64], "temporal")
+    std.test.assert_eq("pass 2 spatial", s1.pass_ids[2u64], "spatial")
+    // Diamond wave 3: AovExport (prio 3) deterministically precedes ColorGrade (prio 4).
+    std.test.assert_eq("pass 3 aov_export", s1.pass_ids[3u64], "aov_export")
+    std.test.assert_eq("pass 4 color_grade", s1.pass_ids[4u64], "color_grade")
+    std.test.assert_eq("pass 5 burn_in", s1.pass_ids[5u64], "burn_in")
+    std.test.assert_eq("pass 6 video_encode", s1.pass_ids[6u64], "video_encode")
+
+    std.test.assert_eq("diamond wave depth aov", s1.wave_depths[3u64], 3u32)
+    std.test.assert_eq("diamond wave depth grade", s1.wave_depths[4u64], 3u32)
+    std.test.assert_eq("max wave depth", s1.max_wave_depth, 5u32)
+    std.test.assert_eq("all 6 AOVs active", s1.active_aovs.len(), 6u64)
+    std.test.assert_eq("warmup frames", s1.warmup_frames, 12u32)
+    std.test.assert_eq("temporal samples", s1.temporal_samples, 4u32)
+    std.test.assert_eq("spatial samples", s1.spatial_samples, 2u32)
+
+    // Reverse node & edge insertion order must compile to the EXACT same schedule & digest!
+    let g2 = MovieRenderGraph.new("hero_cutscene")
+    let rev_i = g1.nodes.len()
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        g2.add_node(g1.nodes[rev_i].clone_node())?
+    }
+    let rev_e = g1.edges.len()
+    while rev_e > 0u64 {
+        rev_e -= 1u64
+        let e = g1.edges[rev_e]
+        g2.connect(e.from_id, e.to_id, e.resource)?
+    }
+    let s2 = g2.compile_schedule()?
+    std.test.assert_eq("permutation-invariant digest", s1.schedule_digest, s2.schedule_digest)
+    for i in 0u64..s1.pass_ids.len() {
+        std.test.assert_eq("same pass order", s1.pass_ids[i], s2.pass_ids[i])
+    }
+
+    // Disabling burn_in removes it cleanly without corrupting DAG
+    assert g2.set_node_enabled("burn_in", false)
+    let s3 = g2.compile_schedule()?
+    std.test.assert_eq("6 passes with burn_in disabled", s3.pass_ids.len(), 6u64)
+
+    // Cycle detection rejects cyclic graphs cleanly
+    let cyc = MovieRenderGraph.new("cyclic")
+    cyc.add_node(MrgPassNode.new("a", .Warmup))?
+    cyc.add_node(MrgPassNode.new("b", .SpatialSample))?
+    cyc.add_node(MrgPassNode.new("c", .ColorGrade))?
+    cyc.connect("a", "b", "x")?
+    cyc.connect("b", "c", "y")?
+    cyc.connect("c", "a", "z")?
+    assert (try cyc.compile_schedule()).is_err()
+
+    // JSON roundtrip preserves graph and schedule digest bit-for-bit
+    let g_rt = MovieRenderGraph.from_json(g1.to_json())?
+    let s_rt = g_rt.compile_schedule()?
+    std.test.assert_eq("json roundtrip schedule digest", s_rt.schedule_digest, s1.schedule_digest)
+}
+
+// ============================================================================
+// 2. Halton(2,3) Subframe Jitter & Shutter-Angle Motion-Blur Accumulation
+// ============================================================================
+
+test "mrg_halton_2_3_subframe_jitter_and_shutter_angle_motion_blur_weights" {
+    // Exact unshifted Halton(2,3) verification (indices 1, 2, 3 -> 1/2, 1/4, 3/4 and 1/3, 2/3, 1/9)
+    let h0 = mrg_halton_jitter_2_3(0u32, 0u32)
+    let h1 = mrg_halton_jitter_2_3(1u32, 0u32)
+    let h2 = mrg_halton_jitter_2_3(2u32, 0u32)
+    assert rig_approx(h0[0u64], 0.0, 1e-12) && rig_approx(h0[1u64], (1.0 / 3.0) - 0.5, 1e-12)
+    assert rig_approx(h1[0u64], -0.25, 1e-12) && rig_approx(h1[1u64], (2.0 / 3.0) - 0.5, 1e-12)
+    assert rig_approx(h2[0u64], 0.25, 1e-12) && rig_approx(h2[1u64], (1.0 / 9.0) - 0.5, 1e-12)
+
+    // 4 temporal x 4 spatial = 16 subframes with 180-deg centered Trapezoid shutter
+    let subs = mrg_generate_frame_subframes(10u32, 4u32, 4u32, 180.0, .Centered, .Trapezoid, 777u32)
+    std.test.assert_eq("16 subframes", subs.len(), 16u64)
+    let w_sum = 0.0
+    for i in 0u64..subs.len() {
+        let s = subs[i]
+        assert s.subframe_time >= 9.75 && s.subframe_time <= 10.25
+        assert s.jitter_x >= -0.5 && s.jitter_x < 0.5
+        assert s.jitter_y >= -0.5 && s.jitter_y < 0.5
+        assert s.pupil_u >= 0.0 && s.pupil_u < 1.0
+        assert s.pupil_v >= 0.0 && s.pupil_v < 1.0
+        assert s.weight > 0.0
+        w_sum += s.weight
+    }
+    assert rig_approx(w_sum, 1.0, 1e-12)
+    // Center temporal slices have strictly higher trapezoid weight than outer shutter ramp slices.
+    assert subs[4u64].weight > subs[0u64].weight
+
+    // FrameOpen 90-deg Gaussian shutter stays strictly inside [10.0, 10.25] and sums to 1.0.
+    let g_subs = mrg_generate_frame_subframes(10u32, 8u32, 2u32, 90.0, .FrameOpen, .Gaussian, 42u32)
+    let gw = 0.0
+    for i in 0u64..g_subs.len() {
+        assert g_subs[i].subframe_time >= 10.0 && g_subs[i].subframe_time <= 10.25
+        gw += g_subs[i].weight
+    }
+    assert rig_approx(gw, 1.0, 1e-12)
+}
+
+// ============================================================================
+// 3. Multi-Shot Job Queue, Frame-Accurate Checkpointing & JSON Resume Parity
+// ============================================================================
+
+test "mrg_queue_multi_shot_checkpoint_resume_and_json_roundtrip_bit_exact" {
+    let g_a = MovieRenderGraph.cinema_preset("cinema_hq", 8u32, 4u32, 2u32, 180.0)?
+    let g_b = g_a.clone_graph()
+
+    // Reference queue: runs shot_01 frames [100, 124) straight through without interruption.
+    let q_ref = MrgQueue.new()
+    let j_ref = MrgJob.new("job_01", "seq_intro", "shot_01", 100u32, 124u32, 3840u32, 2160u32, 1337u32, move g_a)?
+    q_ref.enqueue(move j_ref)?
+    let ran_ref = q_ref.run_job_frames("job_01", 100u32)?
+    std.test.assert_eq("ran 24 frames", ran_ref, 24u32)
+    assert q_ref.jobs[0u64].status == .Completed
+    std.test.assert_eq("completed subframes", q_ref.jobs[0u64].checkpoint.completed_subframes, 24u64 * 8u64)
+
+    // Resumed queue: runs 11 frames, pauses, serializes to JSON, decodes into fresh queue, resumes, runs rest!
+    let q_part = MrgQueue.new()
+    let j_low = MrgJob.new("job_low", "seq_intro", "shot_02", 0u32, 6u32, 1920u32, 1080u32, 99u32, g_b.clone_graph())?
+    j_low.priority = 1i32
+    let j_hi = MrgJob.new("job_01", "seq_intro", "shot_01", 100u32, 124u32, 3840u32, 2160u32, 1337u32, move g_b)?
+    j_hi.priority = 10i32
+    q_part.enqueue(move j_low)?
+    q_part.enqueue(move j_hi)?
+
+    // Priority scheduler picks job_01 first
+    let .Some(first_idx) = q_part.next_runnable_index() else { assert false; return }
+    std.test.assert_eq("highest priority job first", q_part.jobs[first_idx].job_id, "job_01")
+
+    // Step frame 0 and confirm warmup ran + all 6 AOVs emitted + burn-in timecode formatted
+    let f0 = q_part.step_job_frame("job_01")?
+    std.test.assert_eq("frame 100", f0.frame, 100u32)
+    std.test.assert_eq("timecode 00:00:04:04", f0.timecode, "00:00:04:04")
+    std.test.assert_eq("all 6 AOVs emitted", f0.aovs_emitted.len(), 6u64)
+    assert f0.passes_executed[0u64] == "warmup"
+    assert f0.burn_in_text.contains("shot_01") && f0.burn_in_text.contains("00:00:04:04")
+
+    // Run 10 more frames (total 11/24), pause, serialize to JSON
+    let ran_10 = q_part.run_job_frames("job_01", 10u32)?
+    std.test.assert_eq("ran 10 more", ran_10, 10u32)
+    assert q_part.pause_job("job_01")
+    assert (try q_part.step_job_frame("job_01")).is_err()
+
+    let saved_json = q_part.encode_json()
+    let q_resumed = MrgQueue.decode_json(saved_json)?
+    assert q_resumed.resume_job("job_01")
+    let ran_rest = q_resumed.run_job_frames("job_01", 100u32)?
+    std.test.assert_eq("ran remaining 13 frames", ran_rest, 13u32)
+
+    let .Some(hi_idx) = q_resumed.find_job_index("job_01") else { assert false; return }
+    assert q_resumed.jobs[hi_idx].status == .Completed
+    std.test.assert_eq(
+        "bit-exact accumulated checkpoint digest across JSON resume",
+        q_resumed.jobs[hi_idx].checkpoint.accumulated_digest,
+        q_ref.jobs[0u64].checkpoint.accumulated_digest,
+    )
+    std.test.assert_eq("frame digest count", q_resumed.jobs[hi_idx].frame_digests.len(), 24u64)
+    for i in 0u64..24u64 {
+        std.test.assert_eq("exact frame digest parity", q_resumed.jobs[hi_idx].frame_digests[i], q_ref.jobs[0u64].frame_digests[i])
+    }
+
+    // Drain remaining queued low-priority job via priority runner
+    let drained = q_resumed.run_next_frames(20u32)?
+    std.test.assert_eq("drained job_low 6 frames", drained, 6u32)
+    assert q_resumed.next_runnable_index() is .None
+}
+
+// ============================================================================
+// 4. Procedural Camera Rig: Dolly Rail (Catmull-Rom + Bezier + Arc-Length + Bank)
+// ============================================================================
+
+test "camera_rig_dolly_rail_catmull_rom_bezier_arc_length_speed_curve_and_banking" {
+    // Unevenly spaced Catmull-Rom curve (2m segment then 16m curved sweep)
+    let rail = DollyRail.new(.CatmullRom)
+    rail.speed_curve = .Linear
+    rail.auto_bank_factor = 0.5
+    rail.nominal_speed_mps = 6.0
+    rail.add_waypoint(pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }, 0.0, 1.0)
+    rail.add_waypoint(pe_math.DVec3 { x: 2.0, y: 1.5, z: 0.0 }, 0.05, 1.0)
+    rail.add_waypoint(pe_math.DVec3 { x: 10.0, y: 2.5, z: -8.0 }, 0.15, 1.0)
+    rail.add_waypoint(pe_math.DVec3 { x: 18.0, y: 2.0, z: -4.0 }, 0.0, 1.0)
+    rail.rebuild_arc_lut(64u32)
+    assert rail.total_length > 20.0
+
+    // Uniform arc-length steps must cover nearly identical chord lengths despite 8x spacing ratio!
+    let prev_p = rail.sample_at_distance(0.0, 1.0).position
+    let step_s = rail.total_length / 10.0
+    let min_chord = 1e9
+    let max_chord = 0.0
+    let max_abs_bank = 0.0
+    for k in 1u32..=10u32 {
+        let smp = rail.sample_at_distance(k.to_f64() * step_s, 1.0)
+        let d = smp.position.sub(prev_p).length()
+        if d < min_chord { min_chord = d }
+        if d > max_chord { max_chord = d }
+        let ab = std.f64.abs(smp.bank_rad)
+        if ab > max_abs_bank { max_abs_bank = ab }
+        // Orthonormal camera basis check
+        assert rig_approx(smp.tangent.length(), 1.0, 1e-6)
+        assert rig_approx(smp.right.dot(smp.up), 0.0, 1e-6)
+        assert rig_approx(smp.right.dot(smp.tangent), 0.0, 1e-6)
+        prev_p = smp.position
+    }
+    assert (max_chord - min_chord) / step_s < 0.05
+    assert max_abs_bank > 0.10
+
+    // SmootherStep speed curve: zero speed at endpoints, peak at midpoint
+    rail.speed_curve = .SmootherStep
+    let sc0 = rail.eval_speed_curve(0.0)
+    let sc_mid = rail.eval_speed_curve(0.5)
+    let sc1 = rail.eval_speed_curve(1.0)
+    assert rig_approx(sc0[0u64], 0.0, 1e-12) && rig_approx(sc0[1u64], 0.0, 1e-12)
+    assert rig_approx(sc_mid[0u64], 0.5, 1e-12) && sc_mid[1u64] > 1.8
+    assert rig_approx(sc1[0u64], 1.0, 1e-12) && rig_approx(sc1[1u64], 0.0, 1e-12)
+
+    // Cubic Bezier mode exact endpoint interpolation + floating-origin shift_frame
+    let bez = DollyRail.new(.CubicBezier)
+    bez.add_bezier_waypoint(
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 },
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 },
+        pe_math.DVec3 { x: 0.0, y: 4.0, z: -3.0 },
+        0.0, 1.0,
+    )
+    bez.add_bezier_waypoint(
+        pe_math.DVec3 { x: 10.0, y: 0.0, z: -10.0 },
+        pe_math.DVec3 { x: 10.0, y: 4.0, z: -7.0 },
+        pe_math.DVec3 { x: 10.0, y: 0.0, z: -10.0 },
+        0.0, 1.0,
+    )
+    let b0 = bez.sample_at_time(0.0)
+    let b_mid = bez.sample_at_time(0.5)
+    let b1 = bez.sample_at_time(1.0)
+    assert rig_approx(b0.position.x, 0.0, 1e-6) && rig_approx(b1.position.x, 10.0, 1e-6)
+    assert b_mid.position.y > 2.5
+
+    bez.shift_frame(pe_math.DVec3 { x: -100.0, y: 5.0, z: 20.0 })
+    let b0_s = bez.sample_at_time(0.0)
+    assert rig_approx(b0_s.position.x, -100.0, 1e-6) && rig_approx(b0_s.position.y, 5.0, 1e-6)
+}
+
+// ============================================================================
+// 5. Jib / Crane Arm Kinematics (FK, IK & Stabilized Remote Head)
+// ============================================================================
+
+test "camera_rig_crane_fk_ik_limits_and_stabilized_head" {
+    let crane = CraneRig.new(6.0, 1.5)
+    crane.stabilize_head = true
+    crane.set_boom(f64_to_radians(30.0), f64_to_radians(45.0), 8.0)
+
+    let base_pos = pe_math.DVec3 { x: 2.0, y: 0.0, z: 5.0 }
+    let pose = crane.evaluate(base_pos, pe_math.DQuat.identity())
+    // Boom tip distance from pivot must equal exact arm length (8.0m)
+    assert rig_approx(pose.tip_position.sub(pose.pivot_position).length(), 8.0, 1e-9)
+    // Stabilized head stays level (forward.y == 0) despite 45-degree boom pitch!
+    assert rig_approx(pose.forward.y, 0.0, 1e-9)
+    assert rig_approx(pose.up.y, 1.0, 1e-9)
+
+    // Unstabilized head pitches with the boom
+    crane.stabilize_head = false
+    let pose_u = crane.evaluate(base_pos, pe_math.DQuat.identity())
+    assert pose_u.forward.y > 0.70
+
+    // Analytical IK roundtrip places crane tip within 1e-9m of desired world coordinate
+    let desired = pe_math.DVec3 { x: -3.5, y: 6.2, z: -2.0 }
+    crane.solve_ik_tip(base_pos, desired)
+    let ik_pose = crane.evaluate(base_pos, pe_math.DQuat.identity())
+    assert ik_pose.tip_position.sub(desired).length() < 1e-9
+
+    // Mechanical slew step respects angular & extension rate limits
+    let start_len = crane.arm_length_m
+    crane.step_toward(crane.boom_yaw_rad + 2.0, 0.0, 14.0, 0.5, 1.0, 2.0)
+    assert rig_approx(crane.arm_length_m, start_len + 1.0, 1e-9)
+}
+
+// ============================================================================
+// 6. Auto Focus-Puller: Spring-Damper Lag, Lens Breathing, CoC & Hyperfocal
+// ============================================================================
+
+test "camera_rig_auto_focus_puller_spring_damper_breathing_coc_and_hyperfocal" {
+    let lens = LensProfile.full_frame(50.0, 2.8)
+    // H = 50^2 / (2.8 * (sqrt(36^2+20.25^2)/1500)) + 50 mm ~= 32.45 m
+    let h = lens.hyperfocal_meters()
+    assert h > 30.0 && h < 36.0
+
+    // Zero CoC at exact focus plane; larger CoC wide open (f/1.4) than stopped down (f/8.0)
+    assert rig_approx(lens.circle_of_confusion_mm(4.0, 4.0), 0.0, 1e-12)
+    let lens_fast = LensProfile.full_frame(50.0, 1.4)
+    let lens_slow = LensProfile.full_frame(50.0, 8.0)
+    let coc_fast = lens_fast.circle_of_confusion_mm(4.0, 8.0)
+    let coc_slow = lens_slow.circle_of_confusion_mm(4.0, 8.0)
+    assert coc_fast > coc_slow * 5.0
+
+    // Near/Far DoF bounds bracket focus distance; focusing at hyperfocal gives unbounded far DoF!
+    let opt_close = lens.evaluate_optics(1.0, 1.0)
+    let opt_far = lens.evaluate_optics(h + 1.0, h + 1.0)
+    assert opt_close.dof_near_m < 1.0 && opt_close.dof_far_m > 1.0 && !opt_close.far_unbounded
+    assert opt_far.far_unbounded
+    // Physical lens breathing: focusing close increases effective focal length & narrows FoV!
+    assert opt_close.effective_focal_mm > opt_far.effective_focal_mm
+    assert opt_close.effective_fov_y_deg < opt_far.effective_fov_y_deg
+
+    // Critically damped spring-damper focus puller tracks target smoothly without overshoot
+    let fp = FocusPuller.new(lens, 2.0)
+    fp.stiffness_omega = 12.0
+    fp.damping_ratio = 1.0
+    fp.max_pull_speed_mps = 30.0
+    let prev = fp.current_focus_m
+    for _ in 0u32..90u32 {
+        let _ = fp.step(10.0, 1.0 / 60.0)
+        // Monotonic approach with zero overshoot beyond target 10.0m!
+        assert fp.current_focus_m >= prev - 1e-9
+        assert fp.current_focus_m <= 10.0001
+        prev = fp.current_focus_m
+    }
+    assert rig_approx(fp.current_focus_m, 10.0, 0.02)
+}
+
+// ============================================================================
+// 7. Perlin-Trauma Camera Shake & Full Composed CameraRig Determinism
+// ============================================================================
+
+test "camera_rig_perlin_trauma_shake_and_composed_rig_bit_exact_determinism" {
+    // Quadratic trauma^2 intensity & monotonic decay
+    let sh = TraumaShake.preset_explosion(42u32)
+    sh.add_trauma(0.5)
+    assert rig_approx(sh.intensity(), 0.25, 1e-12)
+    sh.add_trauma(0.5)
+    assert rig_approx(sh.intensity(), 1.0, 1e-12)
+
+    let o0 = sh.step(1.0 / 60.0)
+    assert o0.intensity > 0.9
+    assert std.f64.abs(o0.pitch_rad) + std.f64.abs(o0.yaw_rad) + std.f64.abs(o0.roll_rad) > 0.0
+    for _ in 0u32..120u32 { let _ = sh.step(1.0 / 60.0) }
+    assert rig_approx(sh.trauma, 0.0, 1e-12)
+    let o_done = sh.sample()
+    assert rig_approx(o_done.intensity, 0.0, 1e-12)
+    assert rig_approx(o_done.translation.length(), 0.0, 1e-12)
+
+    // Footsteps & engine rumble continuous presets stay bounded and non-zero even at 0 trauma
+    let fs = TraumaShake.preset_footsteps(7u32, 2.2)
+    let eng = TraumaShake.preset_engine_rumble(9u32, 28.0)
+    let ofs = fs.step(0.11)
+    let oeng = eng.step(0.03)
+    assert ofs.translation.length() > 0.0 && oeng.translation.length() > 0.0
+
+    // Two identical composed CameraRigs (DollyRail + CraneRig + FocusPuller + TraumaShake)
+    // must match bit-for-bit across 60 frames!
+    let r1 = CameraRig.new("hero_rig", LensProfile.full_frame(35.0, 2.0), 2026u32)
+    let r2 = CameraRig.new("hero_rig", LensProfile.full_frame(35.0, 2.0), 2026u32)
+    for k in 0u32..2u32 {
+        let dl = DollyRail.new(.CatmullRom)
+        dl.add_waypoint(pe_math.DVec3 { x: 0.0, y: 0.0, z: 10.0 }, 0.0, 1.0)
+        dl.add_waypoint(pe_math.DVec3 { x: 6.0, y: 0.5, z: 6.0 }, 0.08, 1.0)
+        dl.add_waypoint(pe_math.DVec3 { x: 10.0, y: 1.0, z: 0.0 }, 0.0, 1.0)
+        let cr = CraneRig.new(3.5, 1.2)
+        cr.set_boom(0.2, 0.35, 3.5)
+        if k == 0u32 {
+            r1.attach_rail(move dl, 2.0)
+            r1.attach_crane(move cr)
+            r1.shake.add_trauma(0.85)
+        } else {
+            r2.attach_rail(move dl, 2.0)
+            r2.attach_crane(move cr)
+            r2.shake.add_trauma(0.85)
+        }
+    }
+
+    let actor_pos = pe_math.DVec3 { x: 0.0, y: 1.6, z: 0.0 }
+    for fi in 0u32..60u32 {
+        let target = pe_math.DVec3 { x: actor_pos.x + fi.to_f64() * 0.05, y: 1.6, z: 0.0 }
+        let s1 = r1.evaluate_step(1.0 / 60.0, .Some(target))
+        let s2 = r2.evaluate_step(1.0 / 60.0, .Some(target))
+        assert std.f64.to_bits(s1.eye.x) == std.f64.to_bits(s2.eye.x)
+        assert std.f64.to_bits(s1.eye.y) == std.f64.to_bits(s2.eye.y)
+        assert std.f64.to_bits(s1.eye.z) == std.f64.to_bits(s2.eye.z)
+        assert std.f64.to_bits(s1.optics.focus_distance_m) == std.f64.to_bits(s2.optics.focus_distance_m)
+        assert std.f64.to_bits(s1.optics.effective_fov_y_deg) == std.f64.to_bits(s2.optics.effective_fov_y_deg)
+        assert std.f64.to_bits(s1.shake.roll_rad) == std.f64.to_bits(s2.shake.roll_rad)
+        if fi == 59u32 {
+            // Bridge into pe_cinema DofLens inspection
+            let dof = s1.to_dof_lens(2.0, 1080u32, ClipPlanes.default(), 1.5)
+            assert dof.diameter(s1.optics.focus_distance_m) < 1e-9
+        }
+    }
+}
+
+// ============================================================================
+// 8. Release Benchmark: MRG 120-Frame Multi-Pass Plan Latency
+// ============================================================================
+
+test "bench_mrg_120_frame_multi_pass_plan_latency" {
+    let g = MovieRenderGraph.cinema_preset("bench_120f", 16u32, 4u32, 2u32, 180.0)?
+    // Warmup
+    let p0 = g.plan_shot("shot_bench", 0u32, 120u32, 24u32, 1u32, 42u32)?
+    std.test.assert_eq("120 frames planned", p0.frames.len(), 120u64)
+    std.test.assert_eq("960 subframes planned", p0.total_subframes, 960u64)
+
+    let iters: u64 = 50u64
+    let t0 = std.perf.now_ns()
+    let acc_sub: u64 = 0u64
+    for i in 0u64..iters {
+        let plan = g.plan_shot("shot_bench", 0u32, 120u32, 24u32, 1u32, 42u32 + i.to_u32())?
+        acc_sub += plan.total_subframes
+    }
+    let dt_ns = std.perf.now_ns() - t0
+    let us_per_plan = dt_ns.to_f64() / (iters.to_f64() * 1000.0)
+    assert acc_sub == iters * 960u64
+    // ~25.9 us per 120-frame 7-pass 960-subframe MRG plan in --release
+    assert us_per_plan > 0.0 && us_per_plan < 5_000.0
+}

@@ -85,6 +85,8 @@ pub struct SimState {
     pub session: Option<UiReplaySession>
     pub world_panels: pe_codec.SortedMap<WorldPanelState>
     pub anchor: UiWorldAnchor
+    pub reactive: ReactiveStore
+    pub virtual_lists: pe_codec.SortedMap<VirtualList>
     pub tables_omitted: bool = false
 }
 
@@ -96,6 +98,14 @@ priv fn clone_world_panels(m: pe_codec.SortedMap<WorldPanelState>) -> pe_codec.S
     let ks = m.keys_cloned()
     let vs = Vec.with_capacity<WorldPanelState>(m.len())
     for i in 0u64..m.len() { vs.push(m.val(i).clone_panel()) }
+    pe_codec.SortedMap.from_sorted(move ks, move vs)
+}
+
+priv fn clone_virtual_lists(m: pe_codec.SortedMap<VirtualList>) -> pe_codec.SortedMap<VirtualList> {
+    if m.is_empty() { return pe_codec.SortedMap.new<VirtualList>() }
+    let ks = m.keys_cloned()
+    let vs = Vec.with_capacity<VirtualList>(m.len())
+    for i in 0u64..m.len() { vs.push(m.val(i).clone_list()) }
     pe_codec.SortedMap.from_sorted(move ks, move vs)
 }
 
@@ -139,6 +149,8 @@ pub fn SimState.duplicate(s: SimState) -> SimState {
         session: match s.session { .Some(orig) => .Some(orig.clone_session()), .None => .None }
         world_panels: clone_world_panels(s.world_panels)
         anchor: s.anchor.clone_anchor()
+        reactive: s.reactive.clone_store()
+        virtual_lists: clone_virtual_lists(s.virtual_lists)
         tables_omitted: s.tables_omitted
     }
 }
@@ -372,6 +384,8 @@ impl world.PluginServices for SimState {
             session: match s.session { .Some(orig) => .Some(orig.copy_for_step()), .None => .None }
             world_panels: clone_world_panels(s.world_panels)
             anchor: UiWorldAnchor.zero()
+            reactive: s.reactive.copy_for_step()
+            virtual_lists: pe_codec.SortedMap.new<VirtualList>()
             tables_omitted: true
         })
     }
@@ -380,9 +394,11 @@ impl world.PluginServices for SimState {
         if s.tables_omitted && !from.tables_omitted {
             std.mem.swap(mut s.source_json, mut from.source_json)
             std.mem.swap(mut s.controls_json, mut from.controls_json)
+            std.mem.swap(mut s.virtual_lists, mut from.virtual_lists)
             s.tables_omitted = false
             from.tables_omitted = true
         }
+        s.reactive.receive_tables(mut from.reactive)
         if std.mem.replace(mut s.session, Option<UiReplaySession>.None) is .Some(dst_s) {
             let own = move dst_s
             if std.mem.replace(mut from.session, Option<UiReplaySession>.None) is .Some(src_s) {
@@ -490,6 +506,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             session: move session
             world_panels: move world_panels
             anchor: UiWorldAnchor.zero()
+            reactive: ReactiveStore.new()
+            virtual_lists: pe_codec.SortedMap.new<VirtualList>()
         }
         st.sync_anchor()
         st
