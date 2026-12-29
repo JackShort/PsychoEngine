@@ -1,13 +1,22 @@
-/// Visibility rendering for the live scene. The cut places only opaque,
-/// eligible subpixel clusters in the software queue. All other geometry
+/// Visibility rendering for the live scene (Nanite 2.0 1-transform cached compute SW rasterizer +
+/// area-preserving 4x4x4 micro-voxel foliage bricks + native `MultiDrawIndirect` resolve).
+/// The cut places only opaque, eligible subpixel clusters in the software queue. All other geometry
 /// remains in the hardware command lists for the same picture.
 namespace pe_render
+
+struct VoxelVisibilityBindings {
+    depth: pe_gpu_abi.BindGroup
+    payload: pe_gpu_abi.BindGroup
+    unpack: pe_gpu_abi.BindGroup
+    buf_id: u32
+}
 
 struct VisibilityBindings {
     depth: pe_gpu_abi.BindGroup
     payload: pe_gpu_abi.BindGroup
     unpack: pe_gpu_abi.BindGroup
     resolve: pe_gpu_abi.BindGroup
+    voxels: Option<VoxelVisibilityBindings>
     sources: Vec<pe_gpu_abi.BindGroupEntry>
     lighting: Vec<pe_gpu_abi.BindGroupEntry>
 }
@@ -17,18 +26,26 @@ struct ModelVisibility {
     depth: pe_gpu_abi.Buffer
     payload: pe_gpu_abi.Buffer
     args: pe_gpu_abi.Buffer
+    sw_cfg: pe_gpu_abi.Buffer
+    sw_packets: pe_gpu_abi.Buffer
+    sw_height_alpha: pe_gpu_abi.Buffer
     gbuf0: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
     gbuf1: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
-    raster_depth: pe_gpu_abi.ComputePipeline
-    raster_payload: pe_gpu_abi.ComputePipeline
-    unpack: pe_gpu_abi.ComputePipeline
+    raster_depth_cached: pe_gpu_abi.ComputePipeline
+    raster_payload_cached: pe_gpu_abi.ComputePipeline
+    unpack_displaced: pe_gpu_abi.ComputePipeline
+    raster_foliage_voxels: pe_gpu_abi.ComputePipeline
+    raster_foliage_voxels_payload: pe_gpu_abi.ComputePipeline
+    unpack_voxels: pe_gpu_abi.ComputePipeline
     resolve: pe_gpu_abi.RenderPipeline
     module: pe_gpu_abi.ShaderModule
     absent: u32
+    has_mdi: bool
+    subgroups: bool
     groups: Vec<VisibilityBindings> = []
 }
 
-priv fn ModelVisibility.new(
+fn ModelVisibility.new(
     mut k: Keeper, size: [u32; 2], signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32,
 ) -> ModelVisibility fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     let texels = size[0u64].to_u64() * size[1u64].to_u64()
@@ -36,23 +53,35 @@ priv fn ModelVisibility.new(
         width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA32UINT
         usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
     }
-    let raster = k.dev.create_shader_module("visibility buffer rasterizer", vis_raster_shader_wgsl()?)?
+    let subgroups = k.dev.has_subgroups()
+    let has_mdi = k.dev.has_multi_draw_indirect()
+    let raster = k.dev.create_shader_module("visibility buffer rasterizer", vis_raster_shader_wgsl_for(subgroups)?)?
     // Three vertices for the fullscreen triangle. The payload pass writes
     // the instance count and the unpack dispatch dimensions at word four.
     let words: Vec<VisibilityArgs> = [VisibilityArgs { draw: [3u32, 0u32, 0u32, 0u32], unpack: [0u32; 3] }]
     let args = k.filled(.Rest, "visbuffer resolve arguments", gpu.BUF_STORAGE | gpu.BUF_INDIRECT, std.pod.vec_as_bytes<VisibilityArgs>(words))?
+    let cfg_rows: Vec<SwMicroDispConfigGpu> = [SwMicroDispConfigGpu.disabled()]
+    let sw_cfg = k.filled(.Rest, "visbuffer sw micro-disp cfg", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, std.pod.vec_as_bytes<SwMicroDispConfigGpu>(cfg_rows))?
+    // 16B header + compacted single-pixel (16B) and multi-pixel (64B) packet arena.
+    let max_pkts = std.num.clamp(texels / 4u64, 4096u64, 65536u64)
+    let sw_packets = k.buffer(.Rest, "visbuffer sw packets", 16u64 + max_pkts * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+    let dummy_ha: [u8; 16] = [0u8; 16]
+    let sw_height_alpha = k.filled(.Rest, "visbuffer sw height alpha", gpu.BUF_STORAGE, dummy_ha)?
     let made = ModelVisibility {
         size
         depth: k.buffer(.Rest, "visbuffer depth u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
         payload: k.buffer(.Rest, "visbuffer payload u32", texels * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
         gbuf0: k.seen(.Rest, "visbuffer gbuf0", desc, pe_gpu_abi.VIEW_2D)?
         gbuf1: k.seen(.Rest, "visbuffer gbuf1", desc, pe_gpu_abi.VIEW_2D)?
-        args
-        raster_depth: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_depth", false)?
-        raster_payload: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_payload", false)?
-        unpack: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack", false)?
+        args, sw_cfg, sw_packets, sw_height_alpha
+        raster_depth_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_depth_cached", false)?
+        raster_payload_cached: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_payload_cached", false)?
+        unpack_displaced: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack_displaced", false)?
+        raster_foliage_voxels: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_foliage_voxels", false)?
+        raster_foliage_voxels_payload: k.dev.create_compute_pipeline(0u32, raster, "vis_raster_foliage_voxels_payload", false)?
+        unpack_voxels: k.dev.create_compute_pipeline(0u32, raster, "vis_unpack_voxels", false)?
         resolve: forward_pipeline(mut k.dev, signals, module, "fullscreen", "vis_resolve", .Visibility, absent, [])?
-        module, absent
+        module, absent, has_mdi, subgroups
     }
     k.let_go([raster.lease])
     move made
@@ -62,6 +91,9 @@ priv fn ModelVisibility.unbind(mut v: ModelVisibility, mut k: Keeper) {
     if v.groups.is_empty() { return }
     let g: view VisibilityBindings = v.groups[0u64]
     k.let_go([g.depth.lease, g.payload.lease, g.unpack.lease, g.resolve.lease])
+    if g.voxels is .Some(vb) {
+        k.let_go([vb.depth.lease, vb.payload.lease, vb.unpack.lease])
+    }
     v.groups.clear()
 }
 
@@ -73,7 +105,15 @@ fn Painter.release_visibility(mut t: Painter, mut k: Keeper) {
     k.release_buffer(.Rest, v.depth)
     k.release_buffer(.Rest, v.payload)
     k.release_buffer(.Rest, v.args)
-    k.let_go([v.gbuf0.1.lease, v.gbuf1.1.lease, v.raster_depth.lease, v.raster_payload.lease, v.unpack.lease, v.resolve.lease])
+    k.release_buffer(.Rest, v.sw_cfg)
+    k.release_buffer(.Rest, v.sw_packets)
+    k.release_buffer(.Rest, v.sw_height_alpha)
+    k.let_go([
+        v.gbuf0.1.lease, v.gbuf1.1.lease,
+        v.raster_depth_cached.lease, v.raster_payload_cached.lease, v.unpack_displaced.lease,
+        v.raster_foliage_voxels.lease, v.raster_foliage_voxels_payload.lease, v.unpack_voxels.lease,
+        v.resolve.lease,
+    ])
     k.release(.Rest, v.gbuf0.0)
     k.release(.Rest, v.gbuf1.0)
     t.visibility.clear()
@@ -90,32 +130,63 @@ priv fn ModelVisibility.bind(
     scene: SceneModels, reads: [pe_gpu_abi.BindGroupEntry],
 ) fails { pe_gpu_abi.AbiError } {
     let instances = scene.rows.rows.buffer
+    let cut: view Cuts = scene.cuts[0u64].cut
+    let vox_buf_opt = cut.foliage_voxels
+    let vox_id: u32 = match vox_buf_opt { .Some(b) => b.id, .None => 0u32 }
     let source = [
-        whole(0u32, frame), whole(1u32, scene.cuts[0u64].cut.sw_queue),
+        whole(0u32, frame), whole(1u32, cut.sw_queue),
         whole(60u32, scene.geometry.vertices), whole(3u32, scene.geometry.indices),
         whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth),
     ]
     if !v.groups.is_empty() {
-        if same_visibility_entries(v.groups[0u64].sources, source) && same_visibility_entries(v.groups[0u64].lighting, reads) { return }
+        let cur_vox_id: u32 = match v.groups[0u64].voxels { .Some(vb) => vb.buf_id, .None => 0u32 }
+        if cur_vox_id == vox_id
+            && same_visibility_entries(v.groups[0u64].sources, source)
+            && same_visibility_entries(v.groups[0u64].lighting, reads) { return }
         v.unbind(mut k)
     }
-    let entries = [one for one in source]
-    let depth = k.dev.create_bind_group(v.raster_depth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
-    entries.push(whole(7u32, v.payload))
-    entries.push(whole(16u32, v.args))
-    let payload = k.dev.create_bind_group(v.raster_payload.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
-    entries.truncate(entries.len() - 1u64)
-    entries.push(view(8u32, v.gbuf0.1))
-    entries.push(view(9u32, v.gbuf1.1))
-    let unpack = k.dev.create_bind_group(v.unpack.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
+    let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let depth = k.dev.create_bind_group(v.raster_depth_cached.id, cs, 0u32, [
+        whole(0u32, frame), whole(1u32, cut.sw_queue), whole(3u32, scene.geometry.indices),
+        whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth),
+        whole(17u32, v.sw_cfg), whole(18u32, v.sw_packets), whole(19u32, v.sw_height_alpha),
+        whole(60u32, scene.geometry.vertices),
+    ])?
+    let payload = k.dev.create_bind_group(v.raster_payload_cached.id, cs, 0u32, [
+        whole(0u32, frame), whole(6u32, v.depth), whole(7u32, v.payload),
+        whole(16u32, v.args), whole(17u32, v.sw_cfg), whole(18u32, v.sw_packets), whole(19u32, v.sw_height_alpha),
+    ])?
+    let unpack = k.dev.create_bind_group(v.unpack_displaced.id, cs, 0u32, [
+        whole(0u32, frame), whole(1u32, cut.sw_queue), whole(3u32, scene.geometry.indices),
+        whole(4u32, instances), whole(5u32, scene.geometry.joints), whole(6u32, v.depth),
+        whole(7u32, v.payload), view(8u32, v.gbuf0.1), view(9u32, v.gbuf1.1),
+        whole(17u32, v.sw_cfg), whole(19u32, v.sw_height_alpha), whole(60u32, scene.geometry.vertices),
+    ])?
+    let voxels: Option<VoxelVisibilityBindings> = .None
+    if vox_buf_opt is .Some(vox_buf) {
+        let vd = k.dev.create_bind_group(v.raster_foliage_voxels.id, cs, 0u32, [
+            whole(0u32, frame), whole(4u32, instances), whole(6u32, v.depth),
+            whole(17u32, v.sw_cfg), whole(20u32, vox_buf),
+        ])?
+        let vp = k.dev.create_bind_group(v.raster_foliage_voxels_payload.id, cs, 0u32, [
+            whole(0u32, frame), whole(4u32, instances), whole(6u32, v.depth),
+            whole(7u32, v.payload), whole(16u32, v.args), whole(17u32, v.sw_cfg), whole(20u32, vox_buf),
+        ])?
+        let vu = k.dev.create_bind_group(v.unpack_voxels.id, cs, 0u32, [
+            whole(0u32, frame), whole(4u32, instances), whole(6u32, v.depth),
+            whole(7u32, v.payload), view(8u32, v.gbuf0.1), view(9u32, v.gbuf1.1),
+            whole(17u32, v.sw_cfg), whole(20u32, vox_buf),
+        ])?
+        voxels = .Some(VoxelVisibilityBindings { depth: vd, payload: vp, unpack: vu, buf_id: vox_buf.id })
+    }
     let light = [one for one in reads]
     light.push(whole(15u32, instances))
     light.push(view(50u32, v.gbuf0.1))
     light.push(view(51u32, v.gbuf1.1))
     let resolve = drawing(mut k.dev, v.resolve, 0u32, light.view_of())?
     light.truncate(reads.len())
-    entries.truncate(source.len())
-    v.groups.push(VisibilityBindings { depth, payload, unpack, resolve, sources: move entries, lighting: move light })
+    let entries = [one for one in source]
+    v.groups.push(VisibilityBindings { depth, payload, unpack, resolve, voxels, sources: move entries, lighting: move light })
 }
 
 fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
@@ -129,25 +200,55 @@ fn Painter.record_visibility(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.Co
         t.visibility.push(ModelVisibility.new(mut k, t.drawn, t.signals, t.module, absent)?)
     }
     t.visibility[0u64].bind(mut k, t.frame, t.scene[0u64], t.reads.view_of())?
-    let n = t.scene[0u64].cuts[0u64].cut.places().to_u32()
+    let cut: view Cuts = t.scene[0u64].cuts[0u64].cut
+    let n = cut.places().to_u32()
     let groups = std.num.max(1u32, std.num.min(n, VIS_RASTER_WORKGROUPS))
+    let voxel_count = cut.foliage_voxel_count
     let v: view ModelVisibility = t.visibility[0u64]
-    // Different passes provide the cross-workgroup storage barriers required
-    // by Metal, Vulkan and DX12. An empty queue leaves the resolve draw empty.
-    run_over(mut e, "visbuffer raster depth", v.raster_depth, v.groups[0u64].depth, groups, 1u32)
-    run_over(mut e, "visbuffer raster payload", v.raster_payload, v.groups[0u64].payload, groups, 1u32)
-    e.begin_compute_pass("visbuffer unpack")
-    e.set_compute_pipeline(v.unpack)
+    let ux = (v.size[0u64] + 7u32) / 8u32
+    let uy = (v.size[1u64] + 7u32) / 8u32
+    // Clear the 16-byte `SwPacketBuffer` header (single_count, multi_count, dispatch_z, reserved)
+    // before the 1-transform cached SW rasterizer writes compacted survivor packets.
+    e.clear_buffer(v.sw_packets, 0u32, 16u32)
+    if voxel_count > 0u32 {
+        e.clear_buffer(v.depth, 0u32, v.depth.size.to_u32())
+        e.clear_buffer(v.payload, 0u32, v.payload.size.to_u32())
+    }
+    // Nanite 2.0 1-transform cached SW depth raster + optional micro-voxel foliage depth raster.
+    run_over(mut e, "visbuffer raster depth cached", v.raster_depth_cached, v.groups[0u64].depth, groups, 1u32)
+    if voxel_count > 0u32 {
+        if v.groups[0u64].voxels is .Some(vb) {
+            let vox_wg = std.num.min(voxel_count, VIS_RASTER_WORKGROUPS)
+            run_over(mut e, "visbuffer raster foliage voxels", v.raster_foliage_voxels, vb.depth, vox_wg, 1u32)
+        }
+    }
+    // Cached payload pass always dispatches `VIS_RASTER_WORKGROUPS` (256) so `tid += 256 * 64`
+    // visits every compacted single-pixel and multi-pixel packet.
+    run_over(mut e, "visbuffer raster payload cached", v.raster_payload_cached, v.groups[0u64].payload, VIS_RASTER_WORKGROUPS, 1u32)
+    if voxel_count > 0u32 {
+        if v.groups[0u64].voxels is .Some(vb) {
+            let vox_wg = std.num.min(voxel_count, VIS_RASTER_WORKGROUPS)
+            // Runs after `payload_cached` so `vis_resolve_args[1] = 1u` stays set even when `sw_queue.count == 0`.
+            run_over(mut e, "visbuffer raster foliage voxels payload", v.raster_foliage_voxels_payload, vb.payload, vox_wg, 1u32)
+        }
+    }
+    e.begin_compute_pass("visbuffer unpack displaced")
+    e.set_compute_pipeline(v.unpack_displaced)
     e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, v.groups[0u64].unpack, [])
-    if t.scene[0u64].cuts[0u64].cut.native {
+    if cut.native {
         e.dispatch_indirect(v.args, 16u32)
     } else {
         // As in dispatch_walk, Chromium's Dawn can reject an indirect dispatch
         // on Metal. A direct dispatch covers the same extent and the shader
         // returns immediately when the software queue is empty.
-        e.dispatch_workgroups((v.size[0u64] + 7u32) / 8u32, (v.size[1u64] + 7u32) / 8u32, 1u32)
+        e.dispatch_workgroups(ux, uy, 1u32)
     }
     e.end_compute_pass()
+    if voxel_count > 0u32 {
+        if v.groups[0u64].voxels is .Some(vb) {
+            run_over(mut e, "visbuffer unpack voxels", v.unpack_voxels, vb.unpack, ux, uy)
+        }
+    }
     t.visibility_drawn = true
     t.extras.last_passes.push("visBufferRaster")
 }
@@ -157,7 +258,11 @@ fn Painter.resolve_visibility(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     let v: view ModelVisibility = t.visibility[0u64]
     e.set_render_pipeline(v.resolve)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, v.groups[0u64].resolve, [])
-    e.draw_indirect(v.args, 0u32)
+    if v.has_mdi {
+        e.multi_draw_indirect(v.args, 0u32, 1u32)
+    } else {
+        e.draw_indirect(v.args, 0u32)
+    }
 }
 
 /// Local-space decals need the original model-space position of a fragment,
@@ -184,6 +289,7 @@ priv fn collect_local_decals(marks: [GameDecal], bearers: [DecalBearer], mut tag
 pub fn Painter.write_visibility_report(t: Painter, mut w: std.json.Writer, enabled: bool) {
     let supported = !t.scene.is_empty() && !t.scene[0u64].cuts.is_empty()
     let counts: Option<CutCounts> = if supported { t.scene[0u64].cuts[0u64].cut.report().latest } else { .None }
+    let voxel_bricks: u64 = if supported { t.scene[0u64].cuts[0u64].cut.foliage_voxel_count.to_u64() } else { 0u64 }
     let sw = 0u32
     let indices = 0u32
     let hw = 0u32
@@ -196,7 +302,7 @@ pub fn Painter.write_visibility_report(t: Painter, mut w: std.json.Writer, enabl
     }
     w.begin_object()
     w.field_bool("enabled", enabled)
-    w.field_str("method", "lock-free reverse-z compute visibility buffer")
+    w.field_str("method", "nanite 2.0 1-transform cached reverse-z compute visibility buffer")
     w.field_bool("supported", supported)
     if !supported { w.field_str("reason", if t.scene.is_empty() { "the scene has no models" } else { "no model of the scene has clusters" }) }
     w.field_bool("drawn", t.visibility_drawn)
@@ -204,17 +310,21 @@ pub fn Painter.write_visibility_report(t: Painter, mut w: std.json.Writer, enabl
     w.field_u64("swTriangles", indices.to_u64() / 3u64)
     w.field_u64("hwClusters", hw.to_u64())
     w.field_u64("foliageDenseClusters", foliage.to_u64())
+    w.field_u64("foliageVoxelBricks", voxel_bricks)
     if t.visibility.is_empty() {
         w.field_u64("bufferBytes", 0u64)
     } else {
         let v: view ModelVisibility = t.visibility[0u64]
         let bytes = v.size[0u64].to_u64() * v.size[1u64].to_u64() * 40u64
+        w.field_bool("multiDrawIndirect", v.has_mdi)
+        w.field_bool("subgroups", v.subgroups)
         w.field_u64("bufferBytes", bytes)
         w.key("targets"); w.begin_object()
         w.key("extent"); w.begin_array(); w.u64(v.size[0u64].to_u64()); w.u64(v.size[1u64].to_u64()); w.end_array()
         w.field_u64("bufferBytes", bytes)
         w.field_u64("depthBytes", v.depth.size)
         w.field_u64("payloadBytes", v.payload.size)
+        w.field_u64("packetBytes", v.sw_packets.size)
         w.field_u64("gbufBytes", bytes - v.depth.size - v.payload.size)
         w.end_object()
     }

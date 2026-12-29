@@ -773,10 +773,10 @@ pub fn VisBufferPipelines.create(
     })?
     // Default model & lighting buffers matching `vis_raster.wgsl` and `main.wgsl::vis_resolve`
     let vertices_buf = device.create_buffer("visbuffer_model_words", gpu.BufferDesc {
-        size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        size: 4096u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
     let indices_buf = device.create_buffer("visbuffer_indices", gpu.BufferDesc {
-        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
     let instances_buf = device.create_buffer("visbuffer_instances", gpu.BufferDesc {
         size: std.Pod.pod_size<ModelInstanceGpu>(), usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
@@ -809,12 +809,12 @@ pub fn VisBufferPipelines.create(
     // Exact `Rgba32Uint` storage textures matching `vis_raster.wgsl::vis_gbuf0/1` & `main.wgsl`
     let gbuf0_img = device.create_image("visbuffer_gbuf0", pe_gpu_abi.ImageDesc {
         width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT
-        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
     })?
     let gbuf0_view = device.create_image_view(gbuf0_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
     let gbuf1_img = device.create_image("visbuffer_gbuf1", pe_gpu_abi.ImageDesc {
         width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT
-        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
     })?
     let gbuf1_view = device.create_image_view(gbuf1_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
     let motion_img = device.create_image("visbuffer_motion", pe_gpu_abi.ImageDesc {
@@ -844,9 +844,9 @@ pub fn VisBufferPipelines.create(
     })?
     let local_cube_view = device.create_image_view(local_cube_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_CUBE_ARRAY })?
     let shadow_atlas_img = device.create_image("visbuffer_shadow_atlas", pe_gpu_abi.ImageDesc {
-        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+        width: 1u32, height: 1u32, layers: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
     })?
-    let shadow_atlas_view = device.create_image_view(shadow_atlas_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let shadow_atlas_view = device.create_image_view(shadow_atlas_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
     let sun_wide_img = device.create_image("visbuffer_sun_wide", pe_gpu_abi.ImageDesc {
         width: 1u32, height: 1u32, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
     })?
@@ -1074,5 +1074,35 @@ pub fn encode_visbuffer_resolve(
     enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, vis.resolve_bg, no_dyn)
     enc.set_viewport(0.0f32, 0.0f32, vis.width.to_f32(), vis.height.to_f32(), 0.0f32, 1.0f32)
     enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
+/// Encodes the fullscreen material resolve pass (`main.wgsl::vis_resolve`) indirectly from
+/// `vis.resolve_args_buf`, emitting native `OP_MULTI_DRAW_INDIRECT` when `has_mdi` is true.
+pub fn encode_visbuffer_resolve_indirect(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+    has_mdi: bool,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_wide_pass(
+        "visbuffer_resolve",
+        [
+            pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP },
+            pe_gpu_abi.PassColor { view: vis.motion_view.id, load: pe_gpu_abi.LOAD_KEEP },
+        ],
+        .Some(pe_gpu_abi.PassDepth { view: depth_view_id, load: pe_gpu_abi.LOAD_KEEP }),
+        pe_gpu_abi.PassExtra {},
+    )
+    enc.set_render_pipeline(vis.resolve_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, vis.resolve_bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, vis.width.to_f32(), vis.height.to_f32(), 0.0f32, 1.0f32)
+    if has_mdi {
+        enc.multi_draw_indirect(vis.resolve_args_buf, 0u32, 1u32)
+    } else {
+        enc.draw_indirect(vis.resolve_args_buf, 0u32)
+    }
     enc.end_render_pass()
 }

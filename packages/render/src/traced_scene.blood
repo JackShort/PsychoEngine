@@ -64,18 +64,85 @@ priv fn finish_of(look: Look) -> art.RayFinish {
 /// The glow of a look as a multiple of its colour.
 priv fn glow_of(look: Look) -> f32 { art.ray_emission(look.glow.mul(look.glow_mean), look.color) }
 
+/// Whether a look carries HDR chromatic emission that scalar `albedo * emission` cannot represent
+/// accurately (e.g. a colored neon sign or dark-albedo emitter) and should use `RICH_HIT_FLAG_EMISSIVE_RGB`.
+priv fn is_chromatic_glow(look: Look) -> bool {
+    let g = look.glow.mul(look.glow_mean)
+    let peak = g.max_element()
+    if peak <= 1e-6f32 { return false }
+    let approx = look.color.scale(art.ray_emission(g, look.color))
+    g.sub(approx).abs().max_element() > 1e-3f32 * pe_math.f32_max(peak, 1.0f32)
+}
+
+/// Extracts the RGBA8 albedo mip span `(side, byte_start, byte_end)` directly from a prepared
+/// material texture packet (matching `SurfaceAlbedoCache.ingest_prepared`).
+priv fn prepared_albedo_span(packet: [u8]) -> Option<(u32, u64, u64)> {
+    let head = art.prepared_material_header(packet, packet.len()) catch { _ => return .None }
+    let side = std.num.min(head.edge, art.ALBEDO_EDGE)
+    if side == 0u32 { return .None }
+    let bytes = 4u64 * side.to_u64() * side.to_u64()
+    let at = head.end
+    if !head.format.compressed() {
+        at = head.start
+        let n = head.edge.to_u64()
+        while n > side.to_u64() {
+            at += 4u64 * n * n
+            n /= 2u64
+        }
+    }
+    if at + bytes > packet.len() { return .None }
+    .Some((side, at, at + bytes))
+}
+
+/// Returns true if any triangle in `first_idx..first_idx + count_idx` carries smooth (non-flat)
+/// vertex normals, varying per-vertex colors, or a per-vertex emissive alpha mask.
+/// Plain flat-shaded untextured boxes return false so they stay at zero extra rows.
+priv fn primitive_has_rich_attrs(mesh: art.PrimitiveMesh, first_idx: u32, count_idx: u32) -> bool {
+    let tri_count = count_idx.to_u64() / 3u64
+    let base = first_idx.to_u64()
+    for ti in 0u64..tri_count {
+        let i0 = mesh.indices[base + ti * 3u64].to_u64()
+        let i1 = mesh.indices[base + ti * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[base + ti * 3u64 + 2u64].to_u64()
+        let v0 = mesh.vertices[i0]
+        let v1 = mesh.vertices[i1]
+        let v2 = mesh.vertices[i2]
+        if v0.color != v1.color || v0.color != v2.color || v0.color[3u64] != 255u8 {
+            return true
+        }
+        let n0 = pe_math.vec3(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero()
+        let n1 = pe_math.vec3(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero()
+        let n2 = pe_math.vec3(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero()
+        if n0.length_squared() > 0.5f32 && n1.length_squared() > 0.5f32 && n2.length_squared() > 0.5f32 {
+            if n0.dot(n1) < 0.9999f32 || n0.dot(n2) < 0.9999f32 { return true }
+            let p0 = pe_math.Vec3.from_array(v0.pos)
+            let p1 = pe_math.Vec3.from_array(v1.pos)
+            let p2 = pe_math.Vec3.from_array(v2.pos)
+            let geo = p1.sub(p0).cross(p2.sub(p0))
+            if geo.length_squared() > 1e-12f32 {
+                let gn = geo.normalize_or_zero()
+                if std.f32.abs(n0.dot(gn)) < 0.9995f32 { return true }
+            }
+        }
+    }
+    false
+}
+
 /// `slot` is the place of its triangles among the sources.
 priv fn traced_part(p: Placed, slot: u64) -> TracePart {
     let f = finish_of(p.look)
     TracePart {
         slot, imported: false, local: pe_math.Mat4.identity(), gi: p.bounces && p.joints == 0u32 && !f.wind, section_mask: 0xffff_ffffu32
-        finish: f, emission: glow_of(p.look), override_layer: if p.look.texture == NO_TEXTURE { .None } else { .Some(p.look.texture) }
+        finish: f, emission: if is_chromatic_glow(p.look) { 0.0f32 } else { glow_of(p.look) }
+        override_layer: if p.look.texture == NO_TEXTURE { .None } else { .Some(p.look.texture) }
         covers: [.None], broken: false
     }
 }
 
-/// The triangles of the ground's scenery and of `models`.
-pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
+/// Builds the live traced scene, automatically cooking & attaching GI-1.0 `RichHitRow` shading
+/// payloads (smooth normals, per-vertex albedo, HDR emissive RGB, and 2x2 UV-baked micro-cards)
+/// for every model shape that carries them while keeping flat untextured meshes at zero overhead.
+priv fn build_traced_scene(scenery: art.Geometry, models: Models, tex_list: [Texture]) -> TracedScene {
     let (stream, sources) = (art.VisualStream.new(), Vec.new<art.RaySource>())
     let firsts = Vec.with_capacity<u32>(models.meshes.len())
     for i in 0u64..models.meshes.len() {
@@ -87,17 +154,27 @@ pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
     }
     let known = pe_codec.SortedMap.new<u64>()
     let roots = Vec.with_capacity<TraceRoot>(models.placed.len())
+    let placed_slots = Vec.with_capacity<u64>(models.placed.len())
+    let placed_runs = Vec.with_capacity<[u32; 2]>(models.placed.len())
     for i in 0u64..models.placed.len() {
         let p = models.placed[i]
-        // Things that show the same part of a mesh share its triangles.
+        // Things that show the same part of a mesh share its triangles; chromatic emissive
+        // surfaces keep their own shape so HDR RGB glow never bleeds onto unlit instances.
         let mesh = models.meshes[p.mesh.to_u64()]
         let run = p.part ?? [0u32, mesh.indices.len().to_u32()]
-        let key = "${p.mesh} ${run[0u64]} ${run[1u64]}"
+        let key = if is_chromatic_glow(p.look) {
+            let g = p.look.glow.mul(p.look.glow_mean)
+            "${p.mesh} ${run[0u64]} ${run[1u64]} e${std.f32.to_bits(g.x)}_${std.f32.to_bits(g.y)}_${std.f32.to_bits(g.z)}"
+        } else {
+            "${p.mesh} ${run[0u64]} ${run[1u64]}"
+        }
         let slot = known.get_cloned(key) ?? sources.len()
         if slot == sources.len() {
             sources.push(source_of(mesh, firsts[p.mesh.to_u64()], run))
             let _ = known.insert(key, slot)
         }
+        placed_slots.push(slot)
+        placed_runs.push(run)
         roots.push(TraceRoot { tag: p.tag, visible: true, movable: true, breaks: false, controlled: false, direct: false, place: p.place, parts: [traced_part(p, slot)] })
     }
     let cooked = art.RayCooked.none()
@@ -106,7 +183,86 @@ pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
     let mesh = assemble_trace([fixed, visuals], BOX_ROWS.to_u32())
     let parts = Vec.with_capacity<TracedPart>(found.len())
     for i in 0u64..found.len() { if (try found[i].pop()) is .Ok(one) { parts.push(move one) } }
-    TracedScene { rows: mesh.rows.len(), capacity: mesh.rows.len(), mesh: move mesh, parts: move parts, told: [models.placed[i] for i in 0u64..models.placed.len()] }
+    let ts = TracedScene {
+        rows: mesh.rows.len(), capacity: mesh.rows.len(), mesh: move mesh, parts: move parts
+        told: [models.placed[i] for i in 0u64..models.placed.len()]
+    }
+    if tex_list.len() > 0u64 {
+        for ti in 0u64..tex_list.len() {
+            if !tex_list[ti].pending {
+                let _ = ts.maps.ingest_prepared(tex_list[ti].packet, .Some(tex_list[ti].layer.slot))
+            }
+        }
+        let _ = ts.mesh.apply_albedo_cache(ts.maps)
+    }
+
+    // Index available texture packets by slot for O(1) micro-card lookup.
+    let tex_by_slot: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    for ti in 0u64..tex_list.len() {
+        if !tex_list[ti].pending {
+            let _ = tex_by_slot.put(tex_list[ti].layer.slot, ti)
+        }
+    }
+
+    // Automatically cook & attach rich hit rows once per unique shape carrying smooth normals,
+    // varying vertex colors, chromatic emissive RGB, or mapped textures.
+    let attached = Vec.filled<bool>(ts.mesh.shapes.len(), false)
+    let empty_bytes: [u8; 0] = []
+    for i in 0u64..models.placed.len() {
+        if !ts.covers(i) || ts.parts[i].trees.is_empty() { continue }
+        let placed_at = ts.mesh.visual_offset + ts.parts[i].trees[0u64].slot.to_u64()
+        if placed_at >= ts.mesh.placed.len() { continue }
+        let shape_idx = ts.mesh.placed[placed_at].model.to_u64()
+        if shape_idx >= attached.len() || attached[shape_idx] { continue }
+        attached[shape_idx] = true
+
+        let p = models.placed[i]
+        let mesh_src = models.meshes[p.mesh.to_u64()]
+        let run = placed_runs[i]
+        let has_emit = is_chromatic_glow(p.look)
+        let tex_info: Option<(u64, u32, u64, u64)> = .None
+        if p.look.texture != NO_TEXTURE && tex_list.len() > 0u64 {
+            if tex_by_slot.get_cloned(p.look.texture) is .Some(ti) {
+                if prepared_albedo_span(tex_list[ti].packet.view_of()) is .Some((side, lo, hi)) {
+                    tex_info = .Some((ti, side, lo, hi))
+                }
+            }
+        }
+        let has_tex = !(tex_info is .None)
+        let has_mesh_rich = primitive_has_rich_attrs(mesh_src, run[0u64], run[1u64])
+        if !has_tex && !has_emit && !has_mesh_rich { continue }
+
+        let emit_rgb = if has_emit { p.look.glow.mul(p.look.glow_mean) } else { pe_math.Vec3.zero() }
+        let src_tris = art.model_rays(sources[placed_slots[i]], stream, [true], false, .None)
+        let src_rich = if tex_info is .Some((ti, side, lo, hi)) {
+            cook_primitive_rich_rows_range(
+                mesh_src, run[0u64], run[1u64], emit_rgb,
+                tex_list[ti].packet.view_of()[lo..hi], side, side,
+                p.look.repeat, p.look.uv,
+            )
+        } else {
+            cook_primitive_rich_rows_range(
+                mesh_src, run[0u64], run[1u64], emit_rgb,
+                empty_bytes, 0u32, 0u32, p.look.repeat, p.look.uv,
+            )
+        }
+        let ordered = reorder_rich_rows_for_mesh(ts.mesh, shape_idx, src_tris.view_of(), src_rich.view_of())
+        let _ = ts.attach_rich_rows(shape_idx, ordered.view_of())
+    }
+    ts.dirty = false
+    ts
+}
+
+/// The triangles of the ground's scenery and of `models`.
+pub fn TracedScene.new(scenery: art.Geometry, models: Models) -> TracedScene {
+    let none: [Texture; 0] = []
+    build_traced_scene(scenery, models, none)
+}
+
+/// The triangles of the ground's scenery and of `models`, baking 2x2 textured micro-cards from
+/// `textures` alongside smooth vertex normals and HDR emissive RGB for live GI-1.0 rich hits.
+pub fn TracedScene.new_with_textures(scenery: art.Geometry, models: Models, textures: Textures) -> TracedScene {
+    build_traced_scene(scenery, models, textures.all.view_of())
 }
 
 /// The triangles of the ground's scenery and of actors, whose parts `trace_parts` has placed in `models`.
@@ -201,6 +357,70 @@ priv fn same_glow(a: Look, b: Look) -> bool {
 /// The volume of the unit cube at a place.
 priv fn determinant_of(m: pe_math.Mat4) -> f32 { m.x_axis.truncate().dot(m.y_axis.truncate().cross(m.z_axis.truncate())) }
 
+/// Cooks per-triangle 48-byte `art.RichHitRow` shading attributes for an index range of a
+/// `PrimitiveMesh`, preserving exact `art.model_rays` `.facing(normal)` vertex winding and UV
+/// repeat/scale/offset transforms so barycentric `(u, v)` coordinates align bit-exact on GPU hits.
+pub fn cook_primitive_rich_rows_range(
+    mesh: art.PrimitiveMesh,
+    first_idx: u32,
+    count_idx: u32,
+    emissive_rgb: pe_math.Vec3,
+    tex_rgba: [u8],
+    tex_w: u32,
+    tex_h: u32,
+    uv_repeat: f32,
+    uv_xform: pe_math.Vec4,
+) -> Vec<art.RichHitRow> {
+    let tri_count = count_idx.to_u64() / 3u64
+    let base = first_idx.to_u64()
+    let out = Vec.with_capacity<art.RichHitRow>(tri_count)
+    let has_tex = tex_w > 0u32 && tex_h > 0u32 && tex_rgba.len() >= tex_w.to_u64() * tex_h.to_u64() * 4u64
+    let has_emit = emissive_rgb.max_element() > 1e-6f32
+    let base_flags = art.RICH_HIT_FLAG_SMOOTH_NORMALS
+        | art.RICH_HIT_FLAG_VERTEX_ALBEDO
+        | (if has_tex { art.RICH_HIT_FLAG_MICRO_CARD } else { 0u32 })
+        | (if has_emit { art.RICH_HIT_FLAG_EMISSIVE_RGB } else { 0u32 })
+    let white: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let xform_uv = |uv: [f32; 2]| -> [f32; 2] {
+        [uv[0u64] * uv_repeat * uv_xform.x + uv_xform.z, uv[1u64] * uv_repeat * uv_xform.y + uv_xform.w]
+    }
+    for ti in 0u64..tri_count {
+        let i0 = mesh.indices[base + ti * 3u64].to_u64()
+        let i1 = mesh.indices[base + ti * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[base + ti * 3u64 + 2u64].to_u64()
+        let v0 = mesh.vertices[i0]
+        let v1 = mesh.vertices[i1]
+        let v2 = mesh.vertices[i2]
+        let p0 = pe_math.Vec3.from_array(v0.pos)
+        let p1 = pe_math.Vec3.from_array(v1.pos)
+        let p2 = pe_math.Vec3.from_array(v2.pos)
+        let n0 = pe_math.vec3(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero()
+        let n1 = pe_math.vec3(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero()
+        let n2 = pe_math.vec3(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero()
+        // Match `art.RayTriangle.facing(n0 + n1 + n2)` winding flip so (u, v) match BVH leaf edges.
+        if p1.sub(p0).cross(p2.sub(p0)).dot(n0.add(n1).add(n2)) < 0.0f32 {
+            let tmp_v = v1; v1 = v2; v2 = tmp_v
+            let tmp_n = n1; n1 = n2; n2 = tmp_n
+        }
+        let c0 = art.ray_vertex_color(v0.color)
+        let c1 = art.ray_vertex_color(v1.color)
+        let c2 = art.ray_vertex_color(v2.color)
+        let e0 = v0.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let e1 = v1.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let e2 = v2.color[3u64].to_f32() * (1.0f32 / 255.0f32)
+        let card = if has_tex {
+            art.bake_micro_card_2x2(tex_rgba, tex_w, tex_h, xform_uv(v0.uv), xform_uv(v1.uv), xform_uv(v2.uv))
+        } else {
+            [white, white, white, white]
+        }
+        out.push(art.pack_rich_hit_row(
+            n0, n1, n2, c0, c1, c2, e0, e1, e2, emissive_rgb,
+            card[0u64], card[1u64], card[2u64], card[3u64], base_flags,
+        ))
+    }
+    out
+}
+
 /// Cooks per-triangle 48-byte `art.RichHitRow` shading attributes (smooth barycentric vertex
 /// normals, per-vertex linear albedo, HDR emissive RGB, and optional 2x2 UV-baked micro-card
 /// texture modulation) for all triangles of a `PrimitiveMesh`.
@@ -211,42 +431,10 @@ pub fn cook_primitive_rich_rows(
     tex_w: u32,
     tex_h: u32,
 ) -> Vec<art.RichHitRow> {
-    let tri_count = mesh.indices.len() / 3u64
-    let out = Vec.with_capacity<art.RichHitRow>(tri_count)
-    let has_tex = tex_w > 0u32 && tex_h > 0u32 && tex_rgba.len() >= tex_w.to_u64() * tex_h.to_u64() * 4u64
-    let has_emit = emissive_rgb.max_element() > 1e-6f32
-    let base_flags = art.RICH_HIT_FLAG_SMOOTH_NORMALS
-        | art.RICH_HIT_FLAG_VERTEX_ALBEDO
-        | (if has_tex { art.RICH_HIT_FLAG_MICRO_CARD } else { 0u32 })
-        | (if has_emit { art.RICH_HIT_FLAG_EMISSIVE_RGB } else { 0u32 })
-    let white: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
-    for ti in 0u64..tri_count {
-        let i0 = mesh.indices[ti * 3u64].to_u64()
-        let i1 = mesh.indices[ti * 3u64 + 1u64].to_u64()
-        let i2 = mesh.indices[ti * 3u64 + 2u64].to_u64()
-        let v0 = mesh.vertices[i0]
-        let v1 = mesh.vertices[i1]
-        let v2 = mesh.vertices[i2]
-        let n0 = pe_math.vec3(v0.normal[0u64].to_f32(), v0.normal[1u64].to_f32(), v0.normal[2u64].to_f32()).normalize_or_zero()
-        let n1 = pe_math.vec3(v1.normal[0u64].to_f32(), v1.normal[1u64].to_f32(), v1.normal[2u64].to_f32()).normalize_or_zero()
-        let n2 = pe_math.vec3(v2.normal[0u64].to_f32(), v2.normal[1u64].to_f32(), v2.normal[2u64].to_f32()).normalize_or_zero()
-        let c0 = art.ray_vertex_color(v0.color)
-        let c1 = art.ray_vertex_color(v1.color)
-        let c2 = art.ray_vertex_color(v2.color)
-        let e0 = v0.color[3u64].to_f32() * (1.0f32 / 255.0f32)
-        let e1 = v1.color[3u64].to_f32() * (1.0f32 / 255.0f32)
-        let e2 = v2.color[3u64].to_f32() * (1.0f32 / 255.0f32)
-        let card = if has_tex {
-            art.bake_micro_card_2x2(tex_rgba, tex_w, tex_h, v0.uv, v1.uv, v2.uv)
-        } else {
-            [white, white, white, white]
-        }
-        out.push(art.pack_rich_hit_row(
-            n0, n1, n2, c0, c1, c2, e0, e1, e2, emissive_rgb,
-            card[0u64], card[1u64], card[2u64], card[3u64], base_flags,
-        ))
-    }
-    out
+    cook_primitive_rich_rows_range(
+        mesh, 0u32, mesh.indices.len().to_u32(), emissive_rgb,
+        tex_rgba, tex_w, tex_h, 1.0f32, pe_math.Vec4.new(1.0f32, 1.0f32, 0.0f32, 0.0f32),
+    )
 }
 
 /// Attaches per-triangle `RichHitRow` shading rows (one per BVH leaf triangle in exact leaf

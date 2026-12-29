@@ -73,8 +73,10 @@ pub struct Glossy {
     apply: [pe_gpu_abi.BindGroup; 3]
 }
 
-/// `scene` lists what the trace lights its hits with, the frame included.
-pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry]) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
+priv fn glossy_create(
+    mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry],
+    shared_rc: Option<(pe_gpu_abi.Buffer, u32)>,
+) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
     let size = [std.num.max((width + 1u32) / 2u32, 1u32), std.num.max((height + 1u32) / 2u32, 1u32)]
     let half = pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE }
     let (hits_img, hits) = k.seen(.Rest, "glossy hits", half, pe_gpu_abi.VIEW_2D)?
@@ -83,9 +85,14 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     // What this picture and the last one put on the surfaces
     let (a_img, a) = k.seen(.Rest, "glossy reflections A", half, pe_gpu_abi.VIEW_2D)?
     let (b_img, b) = k.seen(.Rest, "glossy reflections B", half, pe_gpu_abi.VIEW_2D)?
-    let rc_cfg = RadianceCacheConfig.standard()
-    let rc_buf = rc_alloc_buffer(mut k, "glossy radiance cache", rc_cfg)?
-    let rc_cells = rc_cfg.cell_count()
+    let (rc_buf, rc_owned, rc_cells) = match shared_rc {
+        .Some((buf, cells)) => (buf, false, cells)
+        .None => {
+            let rc_cfg = RadianceCacheConfig.standard()
+            let buf = rc_alloc_buffer(mut k, "glossy radiance cache", rc_cfg)?
+            (buf, true, rc_cfg.cell_count())
+        }
+    }
     let settled = [a, b]
     let (cs, rs) = (pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)
     let turns = Vec.new<pe_gpu_abi.BindGroup>()
@@ -100,7 +107,7 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
         size
         images: [hits_img, rays_img, shared_img, a_img, b_img]
         views: [hits, rays, shared, a, b]
-        rc_buf, rc_owned: true, rc_cells
+        rc_buf, rc_owned, rc_cells
         rc_resolve: [
             k.dev.create_bind_group(p.rc_resolve.id, cs, 0u32, [whole(0u32, of.frame)])?
             k.dev.create_bind_group(p.rc_resolve.id, cs, 1u32, [whole(BIND_GLOSSY_RADIANCE_CACHE, rc_buf)])?
@@ -119,8 +126,46 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     }
 }
 
+/// `scene` lists what the trace lights its hits with, the frame included.
+pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry]) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
+    glossy_create(mut k, p, width, height, of, scene, .None)?
+}
+
+/// Creates a `Glossy` pass sharing an external world-space `RadianceCache` buffer (e.g.
+/// `BounceCard.radiance_cache`) with zero extra radiance-cache GPU allocation.
+pub fn Glossy.new_with_cache(
+    mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry],
+    shared_rc: pe_gpu_abi.Buffer, cells: u32,
+) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
+    glossy_create(mut k, p, width, height, of, scene, .Some((shared_rc, cells)))?
+}
+
+/// Rebinds an existing `Glossy` pass in place to share an external world-space `RadianceCache`
+/// buffer (e.g. `BounceCard.radiance_cache`), releasing any previously owned cache buffer.
+pub fn Glossy.rebind_radiance_cache(
+    mut g: Glossy, mut k: Keeper, p: GlossyPrograms, of: GlossyInputs, shared_rc: pe_gpu_abi.Buffer, cells: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if !g.rc_owned && g.rc_buf.id == shared_rc.id && g.rc_cells == cells { return }
+    if g.rc_owned { k.release_buffer(.Rest, g.rc_buf) }
+    k.let_go([g.trace.lease, g.rc_resolve[1u64].lease])
+    let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    g.trace = k.dev.create_bind_group(p.trace.id, cs, 1u32, [
+        view(0u32, of.depth), view(1u32, of.color), view(2u32, of.notes), view(3u32, g.views[0u64]), view(4u32, g.views[1u64]), view(7u32, of.separated),
+        whole(BIND_GLOSSY_RADIANCE_CACHE, shared_rc),
+    ])?
+    g.rc_resolve[1u64] = k.dev.create_bind_group(p.rc_resolve.id, cs, 1u32, [whole(BIND_GLOSSY_RADIANCE_CACHE, shared_rc)])?
+    g.rc_buf = shared_rc
+    g.rc_owned = false
+    g.rc_cells = cells
+}
+
+/// Whether this `Glossy` pass shares an external `RadianceCache` buffer (zero duplicate allocation).
+@inline
+pub fn Glossy.shares_radiance_cache(g: Glossy) -> bool { !g.rc_owned }
+
 /// Rebinds glossy trace to share an external world-space `RadianceCache` buffer (e.g. from `BouncedLight`).
 pub fn Glossy.with_radiance_cache(g: Glossy, mut k: Keeper, p: GlossyPrograms, of: GlossyInputs, shared_rc: pe_gpu_abi.Buffer, cells: u32) -> Glossy fails { pe_gpu_abi.AbiError } {
+    if !g.rc_owned && g.rc_buf.id == shared_rc.id && g.rc_cells == cells { return Glossy { ..g } }
     if g.rc_owned { k.release_buffer(.Rest, g.rc_buf) }
     k.let_go([g.trace.lease, g.rc_resolve[1u64].lease])
     let cs = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
