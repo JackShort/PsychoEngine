@@ -1,0 +1,1326 @@
+/// Dynamic Runtime Impact-Plane Fracture Slicer (`slice_mesh_by_plane`, `fracture_runtime_impact`).
+///
+/// Splits any closed mesh (box, masonry pillar, or pre-fractured chunk) right at the live
+/// impact point `(hit_pos, impact_dir, impulse)` into `2..8` watertight capped child chunks
+/// in `< 1 ms` at runtime, computing exact interior cut-plane cap faces with interior cut-material
+/// UVs, exact signed-tetrahedral volumes, centers of mass, and principal inertia tensors.
+///
+/// Enforces deterministic bounded recursion depth (`max_depth`) and piece caps (`<= 8`) so
+/// secondary fracturing can never explode frame budgets and remains `1T == 4T` bit-exact.
+/// Zero `std.Unsafe`, zero FFI, `caps: []`, all `@derive(Copy)` structs `< 104 B`.
+namespace pe_destruction
+
+pub const RUNTIME_SLICE_MAX_PIECES: u32 = 8u32
+pub const RUNTIME_SLICE_MIN_PIECES: u32 = 2u32
+pub const RUNTIME_SLICE_DEFAULT_DEPTH: u8 = 3u8
+
+// ============================================================================
+// Compact Runtime Mesh & Mass-Property Types (All @derive(Copy) < 104 B)
+// ============================================================================
+
+/// 32-byte runtime mesh vertex.
+@derive(Copy, Eq, Show)
+pub struct RuntimeVertex {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+}
+
+/// 16-byte runtime indexed triangle with per-face material slot (`0` = exterior, `1` = cut interior).
+@derive(Copy, Eq, Show)
+pub struct RuntimeTri {
+    pub v: [u32; 3]
+    pub material: u32
+}
+
+/// 24-byte runtime slicing plane `(point, unit_normal)`.
+@derive(Copy, Show)
+pub struct RuntimeSlicePlane {
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+/// 24-byte deterministic recursion & piece-budget guardrails for runtime secondary fracturing.
+@derive(Copy, Show)
+pub struct RuntimeFractureLimits {
+    pub max_pieces: u32 = 8u32
+    pub max_depth: u8 = 3u8
+    pub min_piece_volume: f32 = 1.0e-4f32
+    pub min_impulse: f32 = 1.0f32
+    pub cut_material_id: u32 = 1u32
+    pub cut_uv_scale: f32 = 1.0f32
+}
+
+pub fn RuntimeFractureLimits.default() -> RuntimeFractureLimits {
+    RuntimeFractureLimits {}
+}
+
+/// 80-byte exact physical mass properties of a closed runtime chunk.
+@derive(Copy, Show)
+pub struct RuntimeChunkMassProps {
+    pub volume: f32
+    pub mass: f32
+    pub center_of_mass: [f32; 3]
+    pub principal_inertia: [f32; 3]
+    pub inertia_orientation: [f32; 4]
+    pub aabb_min: [f32; 3]
+    pub aabb_max: [f32; 3]
+    pub open_edges: u32
+    pub surface_area: f32
+}
+
+/// Closed runtime triangle mesh with density & bounded recursion depth counter.
+pub struct RuntimeMesh {
+    pub vertices: Vec<RuntimeVertex>
+    pub triangles: Vec<RuntimeTri>
+    pub material_density: f32
+    pub fracture_depth: u8
+}
+
+pub fn RuntimeMesh.new(density: f32) -> RuntimeMesh {
+    RuntimeMesh {
+        vertices: Vec.new<RuntimeVertex>()
+        triangles: Vec.new<RuntimeTri>()
+        material_density: if density > 0.0f32 { density } else { 2400.0f32 }
+        fracture_depth: 0u8
+    }
+}
+
+pub fn RuntimeMesh.duplicate(m: RuntimeMesh) -> RuntimeMesh {
+    let verts = Vec.with_capacity<RuntimeVertex>(m.vertices.len())
+    for i in 0u64..m.vertices.len() { verts.push(m.vertices[i]) }
+    let tris = Vec.with_capacity<RuntimeTri>(m.triangles.len())
+    for i in 0u64..m.triangles.len() { tris.push(m.triangles[i]) }
+    RuntimeMesh {
+        vertices: move verts
+        triangles: move tris
+        material_density: m.material_density
+        fracture_depth: m.fracture_depth
+    }
+}
+
+/// Constructs a watertight 12-triangle closed box `[lo, hi]` with outward normals & planar UVs.
+pub fn RuntimeMesh.box(lo: [f32; 3], hi: [f32; 3], density: f32) -> RuntimeMesh {
+    let corners: [[f32; 3]; 8] = [
+        [lo[0u64], lo[1u64], lo[2u64]],
+        [hi[0u64], lo[1u64], lo[2u64]],
+        [lo[0u64], hi[1u64], lo[2u64]],
+        [hi[0u64], hi[1u64], lo[2u64]],
+        [lo[0u64], lo[1u64], hi[2u64]],
+        [hi[0u64], lo[1u64], hi[2u64]],
+        [lo[0u64], hi[1u64], hi[2u64]],
+        [hi[0u64], hi[1u64], hi[2u64]],
+    ]
+    // Outward CCW quads matching `wr_test_block`
+    let faces: [[u64; 4]; 6] = [
+        [0u64, 4u64, 6u64, 2u64], // -X
+        [1u64, 3u64, 7u64, 5u64], // +X
+        [0u64, 1u64, 5u64, 4u64], // -Y
+        [2u64, 6u64, 7u64, 3u64], // +Y
+        [0u64, 2u64, 3u64, 1u64], // -Z
+        [4u64, 5u64, 7u64, 6u64], // +Z
+    ]
+    let normals: [[f32; 3]; 6] = [
+        [-1.0f32, 0.0f32, 0.0f32],
+        [ 1.0f32, 0.0f32, 0.0f32],
+        [ 0.0f32, -1.0f32, 0.0f32],
+        [ 0.0f32,  1.0f32, 0.0f32],
+        [ 0.0f32, 0.0f32, -1.0f32],
+        [ 0.0f32, 0.0f32,  1.0f32],
+    ]
+    let uvs: [[f32; 2]; 4] = [
+        [0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32],
+    ]
+    let verts = Vec.with_capacity<RuntimeVertex>(24u64)
+    let tris = Vec.with_capacity<RuntimeTri>(12u64)
+    for fi in 0u64..6u64 {
+        let base = verts.len().to_u32()
+        let f = faces[fi]
+        let n = normals[fi]
+        for k in 0u64..4u64 {
+            verts.push(RuntimeVertex { pos: corners[f[k]], normal: n, uv: uvs[k] })
+        }
+        tris.push(RuntimeTri { v: [base, base + 1u32, base + 2u32], material: 0u32 })
+        tris.push(RuntimeTri { v: [base, base + 2u32, base + 3u32], material: 0u32 })
+    }
+    RuntimeMesh {
+        vertices: move verts
+        triangles: move tris
+        material_density: if density > 0.0f32 { density } else { 2400.0f32 }
+        fracture_depth: 0u8
+    }
+}
+
+/// Converts a raw indexed triangle mesh `(positions, indices)` into a `RuntimeMesh`.
+pub fn RuntimeMesh.from_indexed(positions: [[f32; 3]], indices: [u32], density: f32) -> RuntimeMesh {
+    let ntris = indices.len() / 3u64
+    let verts = Vec.with_capacity<RuntimeVertex>(ntris * 3u64)
+    let tris = Vec.with_capacity<RuntimeTri>(ntris)
+    for ti in 0u64..ntris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
+        let p0 = positions[i0]; let p1 = positions[i1]; let p2 = positions[i2]
+        let n = rt_face_normal(p0, p1, p2)
+        let (u, v) = rt_ortho_basis(n)
+        let base = verts.len().to_u32()
+        verts.push(RuntimeVertex { pos: p0, normal: n, uv: [rt_dot3(p0, u), rt_dot3(p0, v)] })
+        verts.push(RuntimeVertex { pos: p1, normal: n, uv: [rt_dot3(p1, u), rt_dot3(p1, v)] })
+        verts.push(RuntimeVertex { pos: p2, normal: n, uv: [rt_dot3(p2, u), rt_dot3(p2, v)] })
+        tris.push(RuntimeTri { v: [base, base + 1u32, base + 2u32], material: 0u32 })
+    }
+    RuntimeMesh {
+        vertices: move verts
+        triangles: move tris
+        material_density: if density > 0.0f32 { density } else { 2400.0f32 }
+        fracture_depth: 0u8
+    }
+}
+
+/// Converts an `art.ModelFile` (e.g. a pre-fractured chunk or authored asset) into a `RuntimeMesh`.
+pub fn RuntimeMesh.from_model_file(data: art.ModelFile, density: f32) -> RuntimeMesh fails { DestructionError } {
+    let src = wr_source(data)?
+    let verts = Vec.with_capacity<RuntimeVertex>(src.len() * 3u64)
+    let tris = Vec.with_capacity<RuntimeTri>(src.len())
+    for i in 0u64..src.len() {
+        let t = src[i]
+        let base = verts.len().to_u32()
+        for k in 0u64..3u64 {
+            let c = t.corners[k]
+            verts.push(RuntimeVertex { pos: c.p.to_array(), normal: c.n.to_array(), uv: c.uv })
+        }
+        tris.push(RuntimeTri { v: [base, base + 1u32, base + 2u32], material: t.piece })
+    }
+    RuntimeMesh {
+        vertices: move verts
+        triangles: move tris
+        material_density: if density > 0.0f32 { density } else { 2400.0f32 }
+        fracture_depth: 0u8
+    }
+}
+
+pub enum RuntimeSliceOutcome {
+    Split { back: RuntimeMesh, front: RuntimeMesh, cut_face_tris: u32 }
+    AllBack { mesh: RuntimeMesh }
+    AllFront { mesh: RuntimeMesh }
+}
+
+pub struct RuntimeChunk {
+    pub mesh: RuntimeMesh
+    pub props: RuntimeChunkMassProps
+    pub impulse_vel: [f32; 3]
+    pub impulse_ang_vel: [f32; 3]
+    pub child_id: u32
+}
+
+pub struct RuntimeFractureResult {
+    pub chunks: Vec<RuntimeChunk>
+    pub planes_used: Vec<RuntimeSlicePlane>
+    pub parent_volume: f32
+    pub total_child_volume: f32
+    pub capped_by_depth: bool
+}
+
+pub struct RuntimeFractureRequest {
+    pub mesh: RuntimeMesh
+    pub hit_pos: [f32; 3]
+    pub impact_dir: [f32; 3]
+    pub impulse: f32
+    pub target_pieces: u32
+    pub seed: u32
+    pub limits: RuntimeFractureLimits
+}
+
+// ============================================================================
+// Canonical Bit-Exact Position Keys & Vector Helpers
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct RtPosKey {
+    bits: [u32; 3]
+}
+
+@inline
+@deterministic
+priv fn rt_pos_key(p: [f32; 3]) -> RtPosKey {
+    RtPosKey {
+        bits: [
+            std.f32.to_bits(canon_f32(p[0u64])),
+            std.f32.to_bits(canon_f32(p[1u64])),
+            std.f32.to_bits(canon_f32(p[2u64])),
+        ]
+    }
+}
+
+@inline
+@deterministic
+priv fn rt_key_pos(k: RtPosKey) -> [f32; 3] {
+    [
+        std.f32.from_bits(k.bits[0u64]),
+        std.f32.from_bits(k.bits[1u64]),
+        std.f32.from_bits(k.bits[2u64]),
+    ]
+}
+
+@inline
+@deterministic
+priv fn rt_key_cmp(a: RtPosKey, b: RtPosKey) -> Ordering {
+    for i in 0u64..3u64 {
+        if a.bits[i] != b.bits[i] { return a.bits[i].cmp(b.bits[i]) }
+    }
+    .Equal
+}
+
+@inline
+@deterministic
+priv fn rt_key_gt(a: RtPosKey, b: RtPosKey) -> bool {
+    rt_key_cmp(a, b) is .Greater
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rt_edge_hash(a: RtPosKey, b: RtPosKey) -> u64 {
+    let h = (a.bits[0u64].to_u64() * 0x9e3779b185ebca87u64)
+        ^ (a.bits[1u64].to_u64() * 0xc2b2ae3d27d4eb4fu64)
+        ^ (a.bits[2u64].to_u64() * 0x165667b19e3779f9u64)
+        ^ (b.bits[0u64].to_u64() * 0x85ebca77c2b2ae63u64)
+        ^ (b.bits[1u64].to_u64() * 0x27d4eb2f165667c5u64)
+        ^ (b.bits[2u64].to_u64() * 0x94d049bb133111ebu64)
+    h ^ (h >> 32u64)
+}
+
+@inline @deterministic priv fn rt_dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0u64]*b[0u64] + a[1u64]*b[1u64] + a[2u64]*b[2u64] }
+@inline @deterministic priv fn rt_sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64]-b[0u64], a[1u64]-b[1u64], a[2u64]-b[2u64]] }
+@inline @deterministic priv fn rt_add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64]+b[0u64], a[1u64]+b[1u64], a[2u64]+b[2u64]] }
+@inline @deterministic priv fn rt_scale3(a: [f32; 3], s: f32) -> [f32; 3] { [a[0u64]*s, a[1u64]*s, a[2u64]*s] }
+@inline @deterministic priv fn rt_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1u64]*b[2u64] - a[2u64]*b[1u64], a[2u64]*b[0u64] - a[0u64]*b[2u64], a[0u64]*b[1u64] - a[1u64]*b[0u64]]
+}
+
+@inline
+@deterministic
+priv fn rt_norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = rt_dot3(v, v)
+    if l2 <= 1.0e-14f32 { return fallback }
+    rt_scale3(v, 1.0f32 / std.f32.sqrt(l2))
+}
+
+@inline
+@deterministic
+priv fn rt_face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    rt_norm3(rt_cross3(rt_sub3(b, a), rt_sub3(c, a)), [0.0f32, 1.0f32, 0.0f32])
+}
+
+/// Right-handed orthonormal tangent basis `(u, v)` for unit normal `n` such that `cross(u, v) == +n`.
+@inline
+@deterministic
+priv fn rt_ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let seed = if std.f32.abs(n[0u64]) < 0.83f32 { [1.0f32, 0.0f32, 0.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+    let u = rt_norm3(rt_cross3(seed, n), [1.0f32, 0.0f32, 0.0f32])
+    let v = rt_cross3(n, u)
+    (u, v)
+}
+
+@inline
+@deterministic
+priv fn rt_interp_vertex(a: RuntimeVertex, b: RuntimeVertex, t: f64) -> RuntimeVertex {
+    let om = 1.0f64 - t
+    let p: [f32; 3] = [
+        canon_f32((a.pos[0u64].to_f64() * om + b.pos[0u64].to_f64() * t).to_f32()),
+        canon_f32((a.pos[1u64].to_f64() * om + b.pos[1u64].to_f64() * t).to_f32()),
+        canon_f32((a.pos[2u64].to_f64() * om + b.pos[2u64].to_f64() * t).to_f32()),
+    ]
+    let n = rt_norm3([
+        (a.normal[0u64].to_f64() * om + b.normal[0u64].to_f64() * t).to_f32(),
+        (a.normal[1u64].to_f64() * om + b.normal[1u64].to_f64() * t).to_f32(),
+        (a.normal[2u64].to_f64() * om + b.normal[2u64].to_f64() * t).to_f32(),
+    ], a.normal)
+    let uv: [f32; 2] = [
+        (a.uv[0u64].to_f64() * om + b.uv[0u64].to_f64() * t).to_f32(),
+        (a.uv[1u64].to_f64() * om + b.uv[1u64].to_f64() * t).to_f32(),
+    ]
+    RuntimeVertex { pos: p, normal: n, uv }
+}
+
+// ============================================================================
+// Exact Watertight Boundary Edge Extractor (Zero String Allocations!)
+// ============================================================================
+
+@derive(Copy)
+priv struct RtDirEdge {
+    a: RtPosKey
+    b: RtPosKey
+    count: i32
+}
+
+priv fn rt_dir_edge_order(x: RtDirEdge, y: RtDirEdge) -> Ordering {
+    let ca = rt_key_cmp(x.a, y.a)
+    if !(ca is .Equal) { return ca }
+    rt_key_cmp(x.b, y.b)
+}
+
+/// Extracts all uncanceled directed boundary edges (reversed so they form the cap loops
+/// that close `mesh`). When `on_plane_only` is true, inspects only edges where both endpoints
+/// have `on_plane[vi] != 0u8`.
+@overflow(wrap)
+priv fn rt_extract_open_edges(
+    verts: [RuntimeVertex],
+    tris: [RuntimeTri],
+    on_plane: [u8],
+    on_plane_only: bool,
+) -> Vec<RtDirEdge> {
+    let ntris = tris.len()
+    if ntris == 0u64 { return Vec.new<RtDirEdge>() }
+    let cap: u64 = 16u64
+    let need = ntris * 6u64 + 1u64
+    while cap < need { cap = cap << 1u64 }
+    let mask = cap - 1u64
+    let zero_k = RtPosKey { bits: [0u32; 3] }
+    let used = Vec.filled<u8>(cap, 0u8)
+    let ka = Vec.filled<RtPosKey>(cap, zero_k)
+    let kb = Vec.filled<RtPosKey>(cap, zero_k)
+    let cnt = Vec.filled<i32>(cap, 0i32)
+    let used_m = used.items.slice_mut(0u64, cap)
+    let ka_m = ka.items.slice_mut(0u64, cap)
+    let kb_m = kb.items.slice_mut(0u64, cap)
+    let cnt_m = cnt.items.slice_mut(0u64, cap)
+
+    for ti in 0u64..ntris {
+        let tv = tris[ti].v
+        let i0 = tv[0u64].to_u64()
+        let i1 = tv[1u64].to_u64()
+        let i2 = tv[2u64].to_u64()
+        let op0 = !on_plane_only || on_plane[i0] != 0u8
+        let op1 = !on_plane_only || on_plane[i1] != 0u8
+        let op2 = !on_plane_only || on_plane[i2] != 0u8
+        if !op0 && !op1 && !op2 { continue }
+        let k0 = rt_pos_key(verts[i0].pos)
+        let k1 = rt_pos_key(verts[i1].pos)
+        let k2 = rt_pos_key(verts[i2].pos)
+        let pairs: [(bool, RtPosKey, RtPosKey); 3] = [
+            (op0 && op1, k0, k1),
+            (op1 && op2, k1, k2),
+            (op2 && op0, k2, k0),
+        ]
+        for k in 0u64..3u64 {
+            let (ok, x, y) = pairs[k]
+            if !ok || x == y { continue }
+            let lo = x; let hi = y; let delta = 1i32
+            if !(rt_key_cmp(x, y) is .Less) { lo = y; hi = x; delta = -1i32 }
+            let slot = rt_edge_hash(lo, hi) & mask
+            while true {
+                if used_m[slot] == 0u8 {
+                    used_m[slot] = 1u8
+                    ka_m[slot] = lo
+                    kb_m[slot] = hi
+                    cnt_m[slot] = delta
+                    break
+                }
+                if ka_m[slot] == lo && kb_m[slot] == hi {
+                    cnt_m[slot] += delta
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+
+    let out = Vec.new<RtDirEdge>()
+    for s in 0u64..cap {
+        if used_m[s] != 0u8 {
+            let c = cnt_m[s]
+            if c > 0i32 {
+                // Mesh has `lo -> hi`, so closing cap edge must run `hi -> lo`.
+                out.push(RtDirEdge { a: kb_m[s], b: ka_m[s], count: c })
+            } else if c < 0i32 {
+                // Mesh has `hi -> lo`, so closing cap edge must run `lo -> hi`.
+                out.push(RtDirEdge { a: ka_m[s], b: kb_m[s], count: -c })
+            }
+        }
+    }
+    out.sort_by(rt_dir_edge_order)
+    out
+}
+
+/// Counts all uncanceled directed boundary edges on a `RuntimeMesh`.
+/// Returns `0u32` iff every geometric edge is paired with an exact opposite edge (watertight manifold!).
+@deterministic
+pub fn count_open_boundary_edges(mesh: RuntimeMesh) -> u32 {
+    let empty_flags: [u8; 0] = []
+    let open = rt_extract_open_edges(mesh.vertices.view_of(), mesh.triangles.view_of(), empty_flags, false)
+    let total: u32 = 0u32
+    for i in 0u64..open.len() {
+        total += open[i].count.to_u32()
+    }
+    total
+}
+
+/// Stitches sorted directed boundary edges into deterministic closed polygon loops.
+priv fn rt_stitch_loops(edges: [RtDirEdge]) -> Vec<Vec<RtPosKey>> {
+    let loops = Vec.new<Vec<RtPosKey>>()
+    if edges.is_empty() { return loops }
+    let slots = Map.new<RtPosKey, u64>()
+    let keys = Vec.new<RtPosKey>()
+    let rows = Vec.new<Vec<RtPosKey>>()
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if keys.is_empty() || keys[keys.len() - 1u64] != e.a {
+            slots.insert(e.a, keys.len())
+            keys.push(e.a)
+            rows.push(Vec.new<RtPosKey>())
+        }
+        let ridx = rows.len() - 1u64
+        for _ in 0i32..e.count { rows[ridx].push(e.b) }
+    }
+    for i in 0u64..keys.len() {
+        while !rows[i].is_empty() {
+            let path = Vec.new<RtPosKey>()
+            path.push(keys[i])
+            while !path.is_empty() {
+                let at = path[path.len() - 1u64]
+                let .Some(slot) = slots.get_cloned(at) else { break }
+                if rows[slot].is_empty() { break }
+                let to = rows[slot].pop() catch { std.NotFound => break }
+                for k in 0u64..path.len() {
+                    if path[k] == to {
+                        if path.len() - k >= 3u64 {
+                            let ring = Vec.with_capacity<RtPosKey>(path.len() - k)
+                            for j in k..path.len() { ring.push(path[j]) }
+                            loops.push(move ring)
+                        }
+                        path.truncate(k)
+                        break
+                    }
+                }
+                path.push(to)
+            }
+        }
+    }
+    loops
+}
+
+priv fn rt_point_in_poly_2d(poly: [[f32; 2]], pt: [f32; 2]) -> bool {
+    let inside = false
+    let n = poly.len()
+    for i in 0u64..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        if (a[1u64] > pt[1u64]) != (b[1u64] > pt[1u64])
+            && pt[0u64] < (b[0u64] - a[0u64]) * (pt[1u64] - a[1u64]) / (b[1u64] - a[1u64]) + a[0u64]
+        {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+priv fn rt_loop_signed_area_2d(poly: [[f32; 2]]) -> f64 {
+    let n = poly.len()
+    if n < 3u64 { return 0.0f64 }
+    let a = 0.0f64
+    for i in 0u64..n {
+        let p = poly[i]
+        let q = poly[(i + 1u64) % n]
+        a += p[0u64].to_f64() * q[1u64].to_f64() - q[0u64].to_f64() * p[1u64].to_f64()
+    }
+    a * 0.5f64
+}
+
+priv fn rt_loop_is_convex_ccw(poly: [[f32; 2]]) -> bool {
+    let n = poly.len()
+    if n < 3u64 { return false }
+    for i in 0u64..n {
+        let p0 = poly[i]
+        let p1 = poly[(i + 1u64) % n]
+        let p2 = poly[(i + 2u64) % n]
+        let ax = (p1[0u64] - p0[0u64]).to_f64()
+        let ay = (p1[1u64] - p0[1u64]).to_f64()
+        let bx = (p2[0u64] - p1[0u64]).to_f64()
+        let by = (p2[1u64] - p1[1u64]).to_f64()
+        if ax * by - ay * bx < -1.0e-6f64 { return false }
+    }
+    true
+}
+
+priv struct RtCapSheet {
+    outer: Vec<RtPosKey>
+    outer_2d: Vec<[f32; 2]>
+    area: f64
+    holes: Vec<Vec<RtPosKey>>
+}
+
+/// Triangulates cut-plane boundary loops (convex fan fast path + general concave/hole earcut)
+/// and appends matching outward-facing cap triangles to BOTH `back` (`+n`) and `front` (`-n`).
+priv fn rt_emit_cap_faces(
+    edges: [RtDirEdge],
+    plane_pt: [f32; 3],
+    plane_n: [f32; 3],
+    cut_material_id: u32,
+    cut_uv_scale: f32,
+    mut back: RuntimeMesh,
+    mut front: RuntimeMesh,
+) -> u32 {
+    let loops = rt_stitch_loops(edges)
+    if loops.is_empty() { return 0u32 }
+    let (u, v) = rt_ortho_basis(plane_n)
+    let neg_n = [-plane_n[0u64], -plane_n[1u64], -plane_n[2u64]]
+
+    let sheets = Vec.new<RtCapSheet>()
+    let hole_rings = Vec.new<Vec<RtPosKey>>()
+    let hole_pts = Vec.new<[f32; 2]>()
+
+    for li in 0u64..loops.len() {
+        let ring = std.mem.replace(mut loops[li], Vec.new<RtPosKey>())
+        let p2 = Vec.with_capacity<[f32; 2]>(ring.len())
+        for k in 0u64..ring.len() {
+            let d = rt_sub3(rt_key_pos(ring[k]), plane_pt)
+            p2.push([rt_dot3(d, u), rt_dot3(d, v)])
+        }
+        let area = rt_loop_signed_area_2d(p2.view_of())
+        if area >= 0.0f64 {
+            sheets.push(RtCapSheet { outer: move ring, outer_2d: move p2, area, holes: Vec.new<Vec<RtPosKey>>() })
+        } else {
+            let probe = p2[0u64]
+            hole_rings.push(move ring)
+            hole_pts.push(probe)
+        }
+    }
+
+    // Attach inner hole loops to the smallest enclosing outer sheet.
+    for hi in 0u64..hole_rings.len() {
+        let hring = std.mem.replace(mut hole_rings[hi], Vec.new<RtPosKey>())
+        let hpt = hole_pts[hi]
+        let best: Option<u64> = .None
+        let best_area = 1.0e300f64
+        for si in 0u64..sheets.len() {
+            if sheets[si].area < best_area && rt_point_in_poly_2d(sheets[si].outer_2d.view_of(), hpt) {
+                best = .Some(si)
+                best_area = sheets[si].area
+            }
+        }
+        if best is .Some(si) {
+            sheets[si].holes.push(move hring)
+        } else {
+            // Standalone loop with flipped orientation: reverse so it closes cleanly.
+            let rev = Vec.with_capacity<RtPosKey>(hring.len())
+            let m = hring.len()
+            for k in 0u64..m { rev.push(hring[m - 1u64 - k]) }
+            let p2 = Vec.with_capacity<[f32; 2]>(rev.len())
+            for k in 0u64..rev.len() {
+                let d = rt_sub3(rt_key_pos(rev[k]), plane_pt)
+                p2.push([rt_dot3(d, u), rt_dot3(d, v)])
+            }
+            sheets.push(RtCapSheet { outer: move rev, outer_2d: move p2, area: 0.0f64, holes: Vec.new<Vec<RtPosKey>>() })
+        }
+    }
+
+    let added_tris: u32 = 0u32
+    for si in 0u64..sheets.len() {
+        let sh = sheets[si]
+        let n_out = sh.outer.len()
+        if n_out < 3u64 { continue }
+
+        // Fast O(k) convex fan path when single convex loop with zero holes.
+        if sh.holes.is_empty() && rt_loop_is_convex_ccw(sh.outer_2d.view_of()) {
+            let b_base = back.vertices.len().to_u32()
+            let f_base = front.vertices.len().to_u32()
+            for k in 0u64..n_out {
+                let p = rt_key_pos(sh.outer[k])
+                let d = rt_sub3(p, plane_pt)
+                let uv: [f32; 2] = [rt_dot3(d, u) * cut_uv_scale, rt_dot3(d, v) * cut_uv_scale]
+                back.vertices.push(RuntimeVertex { pos: p, normal: plane_n, uv })
+                front.vertices.push(RuntimeVertex { pos: p, normal: neg_n, uv })
+            }
+            for k in 1u64..(n_out - 1u64) {
+                let k0 = sh.outer[0u64]
+                let k1 = sh.outer[k]
+                let k2 = sh.outer[k + 1u64]
+                if k0 == k1 || k1 == k2 || k2 == k0 { continue }
+                let ku = k.to_u32()
+                back.triangles.push(RuntimeTri { v: [b_base, b_base + ku, b_base + ku + 1u32], material: cut_material_id })
+                front.triangles.push(RuntimeTri { v: [f_base, f_base + ku + 1u32, f_base + ku], material: cut_material_id })
+                added_tris += 1u32
+            }
+            continue
+        }
+
+        // General concave / hole-bearing loop triangulation via `pe_math.triangulate_2d_f32`.
+        let all_keys = Vec.with_capacity<RtPosKey>(n_out)
+        let xy = Vec.with_capacity<f32>(n_out * 2u64)
+        let hole_starts = Vec.with_capacity<u64>(sh.holes.len())
+        for k in 0u64..n_out {
+            all_keys.push(sh.outer[k])
+            xy.push(sh.outer_2d[k][0u64])
+            xy.push(sh.outer_2d[k][1u64])
+        }
+        for hi in 0u64..sh.holes.len() {
+            hole_starts.push(all_keys.len())
+            let hr = sh.holes[hi]
+            for k in 0u64..hr.len() {
+                all_keys.push(hr[k])
+                let d = rt_sub3(rt_key_pos(hr[k]), plane_pt)
+                xy.push(rt_dot3(d, u))
+                xy.push(rt_dot3(d, v))
+            }
+        }
+        let ids = pe_math.triangulate_2d_f32(xy.view_of(), hole_starts.view_of()) catch {
+            pe_math.TriangulationError { .. } => Vec.new<u64>()
+        }
+        let b_base = back.vertices.len().to_u32()
+        let f_base = front.vertices.len().to_u32()
+        for k in 0u64..all_keys.len() {
+            let p = rt_key_pos(all_keys[k])
+            let d = rt_sub3(p, plane_pt)
+            let uv: [f32; 2] = [rt_dot3(d, u) * cut_uv_scale, rt_dot3(d, v) * cut_uv_scale]
+            back.vertices.push(RuntimeVertex { pos: p, normal: plane_n, uv })
+            front.vertices.push(RuntimeVertex { pos: p, normal: neg_n, uv })
+        }
+        let expected_tris = all_keys.len() + 2u64 * sh.holes.len() - 2u64
+        if ids.len() / 3u64 == expected_tris && !ids.is_empty() {
+            for ti in 0u64..(ids.len() / 3u64) {
+                let i0 = ids[ti * 3u64]
+                let i1 = ids[ti * 3u64 + 1u64]
+                let i2 = ids[ti * 3u64 + 2u64]
+                if all_keys[i0] == all_keys[i1] || all_keys[i1] == all_keys[i2] || all_keys[i2] == all_keys[i0] { continue }
+                let p0 = rt_key_pos(all_keys[i0])
+                let p1 = rt_key_pos(all_keys[i1])
+                let p2 = rt_key_pos(all_keys[i2])
+                let flip = rt_dot3(rt_cross3(rt_sub3(p1, p0), rt_sub3(p2, p0)), plane_n) < 0.0f32
+                let b1 = if flip { i2 } else { i1 }
+                let b2 = if flip { i1 } else { i2 }
+                back.triangles.push(RuntimeTri {
+                    v: [b_base + i0.to_u32(), b_base + b1.to_u32(), b_base + b2.to_u32()]
+                    material: cut_material_id
+                })
+                front.triangles.push(RuntimeTri {
+                    v: [f_base + i0.to_u32(), f_base + b2.to_u32(), f_base + b1.to_u32()]
+                    material: cut_material_id
+                })
+                added_tris += 1u32
+            }
+        } else {
+            // Degenerate ring fallback: fan outer loop so all boundary edges are consumed.
+            for k in 1u64..(n_out - 1u64) {
+                let ku = k.to_u32()
+                back.triangles.push(RuntimeTri { v: [b_base, b_base + ku, b_base + ku + 1u32], material: cut_material_id })
+                front.triangles.push(RuntimeTri { v: [f_base, f_base + ku + 1u32, f_base + ku], material: cut_material_id })
+                added_tris += 1u32
+            }
+        }
+    }
+    added_tris
+}
+
+// ============================================================================
+// Core Plane Slicer (`slice_mesh_by_plane`)
+// ============================================================================
+
+priv fn rt_push_poly_fan(
+    mut mesh: RuntimeMesh,
+    mut on_plane_flags: Vec<u8>,
+    poly: [RuntimeVertex],
+    poly_on_plane: [u8],
+    material: u32,
+) {
+    let n = poly.len()
+    if n < 3u64 { return }
+    let base = mesh.vertices.len().to_u32()
+    for i in 0u64..n {
+        mesh.vertices.push(poly[i])
+        on_plane_flags.push(poly_on_plane[i])
+    }
+    let k0 = rt_pos_key(poly[0u64].pos)
+    for j in 1u64..(n - 1u64) {
+        let k1 = rt_pos_key(poly[j].pos)
+        let k2 = rt_pos_key(poly[j + 1u64].pos)
+        if k0 == k1 || k1 == k2 || k2 == k0 { continue }
+        let ju = j.to_u32()
+        mesh.triangles.push(RuntimeTri { v: [base, base + ju, base + ju + 1u32], material })
+    }
+}
+
+/// Slices a closed `RuntimeMesh` by an arbitrary 3D plane, capping both halves cleanly
+/// with watertight triangulated interior faces and interior cut-material UVs.
+@deterministic
+pub fn slice_mesh_by_plane(
+    mesh: RuntimeMesh,
+    plane: RuntimeSlicePlane,
+    cut_material_id: u32,
+    cut_uv_scale: f32,
+) -> RuntimeSliceOutcome {
+    let nverts = mesh.vertices.len()
+    let ntris = mesh.triangles.len()
+    if nverts < 3u64 || ntris == 0u64 {
+        return .AllBack { mesh: mesh.duplicate() }
+    }
+
+    let n3 = rt_norm3(plane.normal, [0.0f32, 1.0f32, 0.0f32])
+    let nx = n3[0u64].to_f64(); let ny = n3[1u64].to_f64(); let nz = n3[2u64].to_f64()
+    let px = plane.point[0u64].to_f64(); let py = plane.point[1u64].to_f64(); let pz = plane.point[2u64].to_f64()
+    let eps = 1.0e-5f64
+
+    let dists = Vec.with_capacity<f64>(nverts)
+    let sides = Vec.with_capacity<i8>(nverts)
+    let has_back = false
+    let has_front = false
+    for vi in 0u64..nverts {
+        let p = mesh.vertices[vi].pos
+        let d = (p[0u64].to_f64() - px) * nx + (p[1u64].to_f64() - py) * ny + (p[2u64].to_f64() - pz) * nz
+        dists.push(d)
+        if d > eps {
+            sides.push(1i8)
+            has_front = true
+        } else if d < -eps {
+            sides.push(-1i8)
+            has_back = true
+        } else {
+            sides.push(0i8)
+        }
+    }
+
+    if !has_front {
+        return .AllBack { mesh: mesh.duplicate() }
+    }
+    if !has_back {
+        return .AllFront { mesh: mesh.duplicate() }
+    }
+
+    let back = RuntimeMesh {
+        vertices: Vec.with_capacity<RuntimeVertex>(nverts)
+        triangles: Vec.with_capacity<RuntimeTri>(ntris)
+        material_density: mesh.material_density
+        fracture_depth: mesh.fracture_depth + 1u8
+    }
+    let front = RuntimeMesh {
+        vertices: Vec.with_capacity<RuntimeVertex>(nverts)
+        triangles: Vec.with_capacity<RuntimeTri>(ntris)
+        material_density: mesh.material_density
+        fracture_depth: mesh.fracture_depth + 1u8
+    }
+    let back_on = Vec.with_capacity<u8>(nverts)
+    let front_on = Vec.with_capacity<u8>(nverts)
+
+    for ti in 0u64..ntris {
+        let tri = mesh.triangles[ti]
+        let i0 = tri.v[0u64].to_u64()
+        let i1 = tri.v[1u64].to_u64()
+        let i2 = tri.v[2u64].to_u64()
+        let s0 = sides[i0]; let s1 = sides[i1]; let s2 = sides[i2]
+        let v0 = mesh.vertices[i0]; let v1 = mesh.vertices[i1]; let v2 = mesh.vertices[i2]
+
+        if s0 == 0i8 && s1 == 0i8 && s2 == 0i8 {
+            let fn_v = rt_face_normal(v0.pos, v1.pos, v2.pos)
+            let poly: [RuntimeVertex; 3] = [v0, v1, v2]
+            let op: [u8; 3] = [1u8, 1u8, 1u8]
+            if rt_dot3(fn_v, n3) >= 0.0f32 {
+                rt_push_poly_fan(mut back, mut back_on, poly, op, tri.material)
+            } else {
+                rt_push_poly_fan(mut front, mut front_on, poly, op, tri.material)
+            }
+            continue
+        }
+        if s0 <= 0i8 && s1 <= 0i8 && s2 <= 0i8 {
+            let poly: [RuntimeVertex; 3] = [v0, v1, v2]
+            let op: [u8; 3] = [
+                if s0 == 0i8 { 1u8 } else { 0u8 },
+                if s1 == 0i8 { 1u8 } else { 0u8 },
+                if s2 == 0i8 { 1u8 } else { 0u8 },
+            ]
+            rt_push_poly_fan(mut back, mut back_on, poly, op, tri.material)
+            continue
+        }
+        if s0 >= 0i8 && s1 >= 0i8 && s2 >= 0i8 {
+            let poly: [RuntimeVertex; 3] = [v0, v1, v2]
+            let op: [u8; 3] = [
+                if s0 == 0i8 { 1u8 } else { 0u8 },
+                if s1 == 0i8 { 1u8 } else { 0u8 },
+                if s2 == 0i8 { 1u8 } else { 0u8 },
+            ]
+            rt_push_poly_fan(mut front, mut front_on, poly, op, tri.material)
+            continue
+        }
+
+        // Triangle straddles plane: clip into back (<= 0) and front (>= 0) with canonical edge order.
+        let vs: [RuntimeVertex; 3] = [v0, v1, v2]
+        let ss: [i8; 3] = [s0, s1, s2]
+        let ds: [f64; 3] = [dists[i0], dists[i1], dists[i2]]
+
+        let b_poly: [RuntimeVertex; 4] = [v0; 4]
+        let b_op: [u8; 4] = [0u8; 4]
+        let nb: u64 = 0u64
+
+        let f_poly: [RuntimeVertex; 4] = [v0; 4]
+        let f_op: [u8; 4] = [0u8; 4]
+        let nf: u64 = 0u64
+
+        for k in 0u64..3u64 {
+            let nxt = (k + 1u64) % 3u64
+            let va = vs[k]; let vb = vs[nxt]
+            let sa = ss[k]; let sb = ss[nxt]
+            let da = ds[k]; let db = ds[nxt]
+            let a_on = if sa == 0i8 { 1u8 } else { 0u8 }
+            if sa <= 0i8 {
+                b_poly[nb] = va; b_op[nb] = a_on; nb += 1u64
+            }
+            if sa >= 0i8 {
+                f_poly[nf] = va; f_op[nf] = a_on; nf += 1u64
+            }
+            if (sa < 0i8 && sb > 0i8) || (sa > 0i8 && sb < 0i8) {
+                let ka = rt_pos_key(va.pos)
+                let kb = rt_pos_key(vb.pos)
+                let mid = if rt_key_gt(ka, kb) {
+                    let t = std.f64.clamp(db / (db - da), 0.0f64, 1.0f64)
+                    rt_interp_vertex(vb, va, t)
+                } else {
+                    let t = std.f64.clamp(da / (da - db), 0.0f64, 1.0f64)
+                    rt_interp_vertex(va, vb, t)
+                }
+                b_poly[nb] = mid; b_op[nb] = 1u8; nb += 1u64
+                f_poly[nf] = mid; f_op[nf] = 1u8; nf += 1u64
+            }
+        }
+        rt_push_poly_fan(mut back, mut back_on, b_poly[0u64..nb], b_op[0u64..nb], tri.material)
+        rt_push_poly_fan(mut front, mut front_on, f_poly[0u64..nf], f_op[0u64..nf], tri.material)
+    }
+
+    // Extract exact cut-plane open edges on `back` and emit watertight opposing cap faces.
+    let cut_edges = rt_extract_open_edges(back.vertices.view_of(), back.triangles.view_of(), back_on.view_of(), true)
+    let cap_tris = rt_emit_cap_faces(
+        cut_edges.view_of(), plane.point, n3, cut_material_id, cut_uv_scale, mut back, mut front,
+    )
+    .Split { back: move back, front: move front, cut_face_tris: cap_tris }
+}
+
+// ============================================================================
+// Exact Tetrahedral Volume, Center of Mass, and Principal Inertia Tensor
+// ============================================================================
+
+/// Computes exact signed-tetrahedral volume, mass, center of mass, diagonalized principal
+/// inertia tensor & orientation quaternion, AABB, surface area, and open boundary edge count.
+@deterministic
+pub fn compute_chunk_mass_props(mesh: RuntimeMesh) -> RuntimeChunkMassProps {
+    let ntris = mesh.triangles.len()
+    let nverts = mesh.vertices.len()
+    if ntris == 0u64 || nverts == 0u64 {
+        return RuntimeChunkMassProps {
+            volume: 0.0f32, mass: 0.0f32, center_of_mass: [0.0f32; 3],
+            principal_inertia: [0.0f32; 3], inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            aabb_min: [0.0f32; 3], aabb_max: [0.0f32; 3], open_edges: 0u32, surface_area: 0.0f32,
+        }
+    }
+
+    let p0 = mesh.vertices[0u64].pos
+    let ox = p0[0u64].to_f64(); let oy = p0[1u64].to_f64(); let oz = p0[2u64].to_f64()
+    let lo: [f32; 3] = p0
+    let hi: [f32; 3] = p0
+    for vi in 1u64..nverts {
+        let p = mesh.vertices[vi].pos
+        for c in 0u64..3u64 {
+            if p[c] < lo[c] { lo[c] = p[c] }
+            if p[c] > hi[c] { hi[c] = p[c] }
+        }
+    }
+
+    let volume = 0.0f64
+    let surface_area = 0.0f64
+    let first: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let second: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+
+    for ti in 0u64..ntris {
+        let tv = mesh.triangles[ti].v
+        let pa = mesh.vertices[tv[0u64].to_u64()].pos
+        let pb = mesh.vertices[tv[1u64].to_u64()].pos
+        let pc = mesh.vertices[tv[2u64].to_u64()].pos
+        let a: [f64; 3] = [pa[0u64].to_f64() - ox, pa[1u64].to_f64() - oy, pa[2u64].to_f64() - oz]
+        let b: [f64; 3] = [pb[0u64].to_f64() - ox, pb[1u64].to_f64() - oy, pb[2u64].to_f64() - oz]
+        let c: [f64; 3] = [pc[0u64].to_f64() - ox, pc[1u64].to_f64() - oy, pc[2u64].to_f64() - oz]
+
+        let ab = v64_sub(b, a)
+        let ac = v64_sub(c, a)
+        surface_area += 0.5f64 * v64_norm(v64_cross(ab, ac))
+
+        let w = v64_dot(a, v64_cross(b, c)) / 6.0f64
+        let s = v64_add(a, v64_add(b, c))
+        volume += w
+        first = v64_add(first, v64_scale(s, w / 4.0f64))
+        for i in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                second[i][j] = second[i][j] + w * (s[i] * s[j] + a[i] * a[j] + b[i] * b[j] + c[i] * c[j]) / 20.0f64
+            }
+        }
+    }
+
+    let abs_vol = if volume > 0.0f64 { volume } else { 0.0f64 }
+    let density = mesh.material_density.to_f64()
+    let mass = abs_vol * density
+    let open_edges = count_open_boundary_edges(mesh)
+
+    if abs_vol <= 1.0e-12f64 || !std.f64.is_finite(abs_vol) {
+        let mid: [f32; 3] = [
+            0.5f32 * (lo[0u64] + hi[0u64]),
+            0.5f32 * (lo[1u64] + hi[1u64]),
+            0.5f32 * (lo[2u64] + hi[2u64]),
+        ]
+        return RuntimeChunkMassProps {
+            volume: 0.0f32, mass: 0.0f32, center_of_mass: mid,
+            principal_inertia: [0.0f32; 3], inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            aabb_min: lo, aabb_max: hi, open_edges, surface_area: surface_area.to_f32(),
+        }
+    }
+
+    let g = v64_scale(first, 1.0f64 / abs_vol)
+    let com: [f32; 3] = [(ox + g[0u64]).to_f32(), (oy + g[1u64]).to_f32(), (oz + g[2u64]).to_f32()]
+
+    // Shift second-moment tensor to center of mass and convert to solid inertia tensor.
+    let trace = 0.0f64
+    let inertia: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            inertia[i][j] = mass * (g[i] * g[j] - second[i][j] / abs_vol)
+        }
+        trace -= inertia[i][i]
+    }
+    for i in 0u64..3u64 {
+        inertia[i][i] = inertia[i][i] + trace
+    }
+    let (q64, diag64) = jacobi_diagonalize(inertia)
+    RuntimeChunkMassProps {
+        volume: abs_vol.to_f32()
+        mass: mass.to_f32()
+        center_of_mass: com
+        principal_inertia: [
+            if diag64[0u64] > 0.0f64 { diag64[0u64].to_f32() } else { 0.0f32 },
+            if diag64[1u64] > 0.0f64 { diag64[1u64].to_f32() } else { 0.0f32 },
+            if diag64[2u64] > 0.0f64 { diag64[2u64].to_f32() } else { 0.0f32 },
+        ]
+        inertia_orientation: [q64[0u64].to_f32(), q64[1u64].to_f32(), q64[2u64].to_f32(), q64[3u64].to_f32()]
+        aabb_min: lo
+        aabb_max: hi
+        open_edges
+        surface_area: surface_area.to_f32()
+    }
+}
+
+/// Fast volume-only helper used during candidate split pruning.
+@deterministic
+priv fn rt_mesh_volume_and_center(mesh: RuntimeMesh) -> (f64, [f32; 3], [f32; 3], [f32; 3]) {
+    let ntris = mesh.triangles.len()
+    let nverts = mesh.vertices.len()
+    if ntris == 0u64 || nverts == 0u64 {
+        return (0.0f64, [0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+    }
+    let p0 = mesh.vertices[0u64].pos
+    let ox = p0[0u64].to_f64(); let oy = p0[1u64].to_f64(); let oz = p0[2u64].to_f64()
+    let lo = p0; let hi = p0
+    for vi in 1u64..nverts {
+        let p = mesh.vertices[vi].pos
+        for c in 0u64..3u64 {
+            if p[c] < lo[c] { lo[c] = p[c] }
+            if p[c] > hi[c] { hi[c] = p[c] }
+        }
+    }
+    let vol = 0.0f64
+    let first: [f64; 3] = [0.0f64; 3]
+    for ti in 0u64..ntris {
+        let tv = mesh.triangles[ti].v
+        let pa = mesh.vertices[tv[0u64].to_u64()].pos
+        let pb = mesh.vertices[tv[1u64].to_u64()].pos
+        let pc = mesh.vertices[tv[2u64].to_u64()].pos
+        let a: [f64; 3] = [pa[0u64].to_f64() - ox, pa[1u64].to_f64() - oy, pa[2u64].to_f64() - oz]
+        let b: [f64; 3] = [pb[0u64].to_f64() - ox, pb[1u64].to_f64() - oy, pb[2u64].to_f64() - oz]
+        let c: [f64; 3] = [pc[0u64].to_f64() - ox, pc[1u64].to_f64() - oy, pc[2u64].to_f64() - oz]
+        let w = v64_dot(a, v64_cross(b, c)) / 6.0f64
+        vol += w
+        first = v64_add(first, v64_scale(v64_add(a, v64_add(b, c)), w / 4.0f64))
+    }
+    let center = if vol > 1.0e-12f64 {
+        [(ox + first[0u64] / vol).to_f32(), (oy + first[1u64] / vol).to_f32(), (oz + first[2u64] / vol).to_f32()]
+    } else {
+        [0.5f32 * (lo[0u64] + hi[0u64]), 0.5f32 * (lo[1u64] + hi[1u64]), 0.5f32 * (lo[2u64] + hi[2u64])]
+    }
+    (if vol > 0.0f64 { vol } else { 0.0f64 }, center, lo, hi)
+}
+
+// ============================================================================
+// Dynamic Impact-Plane Multi-Chunk Runtime Fracture (`fracture_runtime_impact`)
+// ============================================================================
+
+/// Splits an arbitrary closed mesh right at the live impact point `(hit_pos, impact_dir, impulse)`
+/// into `2..8` watertight capped child chunks with exact mass properties and separation impulses.
+/// Enforces deterministic bounded recursion depth & piece caps (`1T == 4T` bit-exact).
+@deterministic
+@overflow(wrap)
+pub fn fracture_runtime_impact(
+    parent: RuntimeMesh,
+    hit_pos: [f32; 3],
+    impact_dir: [f32; 3],
+    impulse: f32,
+    target_pieces: u32,
+    seed: u32,
+    limits: RuntimeFractureLimits,
+) -> RuntimeFractureResult {
+    let (parent_vol64, parent_com, lo, hi) = rt_mesh_volume_and_center(parent)
+    let parent_vol = parent_vol64.to_f32()
+    let max_cap = if limits.max_pieces > RUNTIME_SLICE_MAX_PIECES {
+        RUNTIME_SLICE_MAX_PIECES
+    } else if limits.max_pieces < RUNTIME_SLICE_MIN_PIECES {
+        RUNTIME_SLICE_MIN_PIECES
+    } else {
+        limits.max_pieces
+    }
+    let desired = if target_pieces < RUNTIME_SLICE_MIN_PIECES {
+        RUNTIME_SLICE_MIN_PIECES
+    } else if target_pieces > max_cap {
+        max_cap
+    } else {
+        target_pieces
+    }
+
+    // Enforce bounded recursion depth & impulse threshold so secondary fractures stay bounded.
+    if parent.fracture_depth >= limits.max_depth
+        || impulse < limits.min_impulse
+        || parent_vol64 <= limits.min_piece_volume.to_f64() * 2.0f64
+        || parent.triangles.len() < 4u64
+    {
+        return RuntimeFractureResult {
+            chunks: Vec.new<RuntimeChunk>()
+            planes_used: Vec.new<RuntimeSlicePlane>()
+            parent_volume: parent_vol
+            total_child_volume: 0.0f32
+            capped_by_depth: parent.fracture_depth >= limits.max_depth
+        }
+    }
+
+    let dir = rt_norm3(impact_dir, [0.0f32, 0.0f32, -1.0f32])
+    let (t1, t2) = rt_ortho_basis(dir)
+
+    // Clamp impact anchor gently into the parent bounds interior so even surface/grazing hits
+    // pass cleanly through the mesh volume right at the hit locus.
+    let span = rt_sub3(hi, lo)
+    let margin = [span[0u64] * 0.08f32, span[1u64] * 0.08f32, span[2u64] * 0.08f32]
+    let anchor: [f32; 3] = [
+        pe_math.f32_clamp(hit_pos[0u64], lo[0u64] + margin[0u64], hi[0u64] - margin[0u64]),
+        pe_math.f32_clamp(hit_pos[1u64], lo[1u64] + margin[1u64], hi[1u64] - margin[1u64]),
+        pe_math.f32_clamp(hit_pos[2u64], lo[2u64] + margin[2u64], hi[2u64] - margin[2u64]),
+    ]
+
+    let child_depth = parent.fracture_depth + 1u8
+    let pieces = Vec.with_capacity<RuntimeMesh>(desired.to_u64())
+    let vols = Vec.with_capacity<f64>(desired.to_u64())
+    let coms = Vec.with_capacity<[f32; 3]>(desired.to_u64())
+    pieces.push(parent.duplicate())
+    vols.push(parent_vol64)
+    coms.push(parent_com)
+
+    let planes_used = Vec.with_capacity<RuntimeSlicePlane>(6u64)
+    let min_vol64 = limits.min_piece_volume.to_f64()
+
+    // Phase 1: Two primary impact-anchored radial cleavage planes intersecting right at `anchor`,
+    // plus an optional depth spall plane when `desired > 4`.
+    let base_angle = chip_random(seed, 1u32) * 3.14159265f32
+    let tilt0 = (chip_random(seed, 2u32) * 2.0f32 - 1.0f32) * 0.22f32
+    let tilt1 = (chip_random(seed, 3u32) * 2.0f32 - 1.0f32) * 0.22f32
+    let a1 = base_angle + 1.57079633f32 + (chip_random(seed, 4u32) * 2.0f32 - 1.0f32) * 0.25f32
+
+    let n0 = rt_norm3(
+        rt_add3(
+            rt_add3(rt_scale3(t1, std.f32.cos(base_angle)), rt_scale3(t2, std.f32.sin(base_angle))),
+            rt_scale3(dir, tilt0),
+        ),
+        t1,
+    )
+    let n1 = rt_norm3(
+        rt_add3(
+            rt_add3(rt_scale3(t1, std.f32.cos(a1)), rt_scale3(t2, std.f32.sin(a1))),
+            rt_scale3(dir, tilt1),
+        ),
+        t2,
+    )
+    let spall_n = rt_norm3(
+        rt_add3(
+            dir,
+            rt_add3(
+                rt_scale3(t1, (chip_random(seed, 5u32) * 2.0f32 - 1.0f32) * 0.28f32),
+                rt_scale3(t2, (chip_random(seed, 6u32) * 2.0f32 - 1.0f32) * 0.28f32),
+            ),
+        ),
+        dir,
+    )
+    let spall_pt = rt_add3(rt_scale3(anchor, 0.55f32), rt_scale3(parent_com, 0.45f32))
+
+    let initial_planes: [RuntimeSlicePlane; 3] = [
+        RuntimeSlicePlane { point: anchor, normal: n0 },
+        RuntimeSlicePlane { point: anchor, normal: n1 },
+        RuntimeSlicePlane { point: spall_pt, normal: spall_n },
+    ]
+    let n_initial: u64 = if desired <= 2u32 { 1u64 } else if desired <= 4u32 { 2u64 } else { 3u64 }
+
+    for pi in 0u64..n_initial {
+        if pieces.len().to_u32() >= desired { break }
+        let pl = initial_planes[pi]
+        let cur_n = pieces.len()
+        let did_split = false
+        let next_pieces = Vec.with_capacity<RuntimeMesh>(desired.to_u64())
+        let next_vols = Vec.with_capacity<f64>(desired.to_u64())
+        let next_coms = Vec.with_capacity<[f32; 3]>(desired.to_u64())
+        for i in 0u64..cur_n {
+            let m = std.mem.replace(mut pieces[i], RuntimeMesh.new(parent.material_density))
+            let v_old = vols[i]
+            let c_old = coms[i]
+            let projected_total = next_pieces.len().to_u32() + (cur_n - i).to_u32()
+            if projected_total >= desired {
+                next_pieces.push(move m)
+                next_vols.push(v_old)
+                next_coms.push(c_old)
+                continue
+            }
+            match slice_mesh_by_plane(m, pl, limits.cut_material_id, limits.cut_uv_scale) {
+                .Split { back, front, cut_face_tris: _ } => {
+                    let (vb, cb, _, _) = rt_mesh_volume_and_center(back)
+                    let (vf, cf, _, _) = rt_mesh_volume_and_center(front)
+                    if vb >= min_vol64 && vf >= min_vol64 {
+                        back.fracture_depth = child_depth
+                        front.fracture_depth = child_depth
+                        next_pieces.push(move back)
+                        next_vols.push(vb)
+                        next_coms.push(cb)
+                        next_pieces.push(move front)
+                        next_vols.push(vf)
+                        next_coms.push(cf)
+                        did_split = true
+                    } else {
+                        next_pieces.push(move m)
+                        next_vols.push(v_old)
+                        next_coms.push(c_old)
+                    }
+                }
+                .AllBack { mesh: _ } => {
+                    next_pieces.push(move m); next_vols.push(v_old); next_coms.push(c_old)
+                }
+                .AllFront { mesh: _ } => {
+                    next_pieces.push(move m); next_vols.push(v_old); next_coms.push(c_old)
+                }
+            }
+        }
+        pieces = move next_pieces
+        vols = move next_vols
+        coms = move next_coms
+        if did_split { planes_used.push(pl) }
+    }
+
+    // Phase 2: If an oblique/corner impact yielded fewer than `desired` pieces, split the
+    // largest piece through its COM along deterministic oblique fracture planes until
+    // `desired` is met or bounded attempts exhaust.
+    let attempt: u32 = 0u32
+    while pieces.len().to_u32() < desired && attempt < 12u32 {
+        let best_idx: u64 = 0u64
+        let best_vol = -1.0f64
+        for i in 0u64..pieces.len() {
+            if vols[i] > best_vol { best_vol = vols[i]; best_idx = i }
+        }
+        if best_vol <= min_vol64 * 2.0f64 { break }
+        let s = seed + 37u32 + attempt * 131u32
+        let theta = chip_random(s, 1u32) * 6.2831853f32
+        let phi = (chip_random(s, 2u32) * 2.0f32 - 1.0f32) * 0.7f32
+        let n_try = rt_norm3(
+            rt_add3(
+                rt_add3(rt_scale3(t1, std.f32.cos(theta)), rt_scale3(t2, std.f32.sin(theta))),
+                rt_scale3(dir, phi),
+            ),
+            t1,
+        )
+        let pl = RuntimeSlicePlane { point: coms[best_idx], normal: n_try }
+        attempt += 1u32
+        match slice_mesh_by_plane(pieces[best_idx], pl, limits.cut_material_id, limits.cut_uv_scale) {
+            .Split { back, front, cut_face_tris: _ } => {
+                let (vb, cb, _, _) = rt_mesh_volume_and_center(back)
+                let (vf, cf, _, _) = rt_mesh_volume_and_center(front)
+                if vb >= min_vol64 && vf >= min_vol64 {
+                    back.fracture_depth = child_depth
+                    front.fracture_depth = child_depth
+                    pieces[best_idx] = move back
+                    vols[best_idx] = vb
+                    coms[best_idx] = cb
+                    pieces.push(move front)
+                    vols.push(vf)
+                    coms.push(cf)
+                    planes_used.push(pl)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Phase 3: Compute exact mass/inertia properties and realistic impact separation impulses.
+    let out_chunks = Vec.with_capacity<RuntimeChunk>(pieces.len())
+    let total_child_vol = 0.0f64
+    let n_final = pieces.len()
+    for i in 0u64..n_final {
+        let m = std.mem.replace(mut pieces[i], RuntimeMesh.new(parent.material_density))
+        m.fracture_depth = child_depth
+        let props = compute_chunk_mass_props(m)
+        total_child_vol += props.volume.to_f64()
+
+        let from_hit = rt_sub3(props.center_of_mass, hit_pos)
+        let radial = rt_norm3(from_hit, dir)
+        let eff_mass = pe_math.f32_max(props.mass, 0.25f32)
+        let dv = pe_math.f32_min((impulse / eff_mass) / n_final.to_f32(), 32.0f32)
+        let vel = rt_add3(rt_scale3(dir, dv * 0.7f32), rt_scale3(radial, dv * 0.55f32))
+        let lever = rt_sub3(hit_pos, props.center_of_mass)
+        let torque_dir = rt_cross3(lever, dir)
+        let ang_vel = rt_scale3(torque_dir, pe_math.f32_min(dv * 0.45f32, 12.0f32))
+
+        out_chunks.push(RuntimeChunk {
+            mesh: move m
+            props
+            impulse_vel: vel
+            impulse_ang_vel: ang_vel
+            child_id: i.to_u32()
+        })
+    }
+
+    RuntimeFractureResult {
+        chunks: move out_chunks
+        planes_used: move planes_used
+        parent_volume: parent_vol
+        total_child_volume: total_child_vol.to_f32()
+        capped_by_depth: false
+    }
+}
+
+/// Deterministic batch runtime fracture across multiple live impact events.
+/// Uses `SimPool.par_chunks_mut` when `requests.len() >= 2 && threads > 1` with guaranteed
+/// `1T == 2T == 4T == 8T` bit-exact output!
+@deterministic
+pub fn fracture_runtime_batch(requests: [RuntimeFractureRequest]) -> Vec<RuntimeFractureResult> {
+    let n = requests.len()
+    if n == 0u64 { return Vec.new<RuntimeFractureResult>() }
+    let results = Vec.with_capacity<RuntimeFractureResult>(n)
+    for _ in 0u64..n {
+        results.push(RuntimeFractureResult {
+            chunks: Vec.new<RuntimeChunk>()
+            planes_used: Vec.new<RuntimeSlicePlane>()
+            parent_volume: 0.0f32
+            total_child_volume: 0.0f32
+            capped_by_depth: false
+        })
+    }
+    if n >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let res_m = results.items.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<RuntimeFractureResult>(mut res_m, 1u64, |idx: u64, mut slot: [RuntimeFractureResult]| {
+            let req = requests[idx]
+            slot[0u64] = fracture_runtime_impact(
+                req.mesh, req.hit_pos, req.impact_dir, req.impulse, req.target_pieces, req.seed, req.limits,
+            )
+        })
+    } else {
+        for i in 0u64..n {
+            let req = requests[i]
+            results[i] = fracture_runtime_impact(
+                req.mesh, req.hit_pos, req.impact_dir, req.impulse, req.target_pieces, req.seed, req.limits,
+            )
+        }
+    }
+    results
+}

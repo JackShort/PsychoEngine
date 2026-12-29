@@ -1,0 +1,274 @@
+/// Comprehensive unit, watertight topology, volume/mass/COM/inertia conservation,
+/// concave-mesh capping, bounded recursion cap, `1T == 4T` determinism, and `< 1 ms`
+/// runtime latency benchmark tests for `plugins/destruction/src/runtime_slice.blood`.
+namespace pe_destruction
+
+priv fn rs_approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+/// Builds a closed non-convex L-shaped extruded masonry pillar (10-vertex cross-section,
+/// 20-vertex watertight shell) for concave cut-cap ear-clipping verification.
+priv fn make_concave_l_pillar(height: f32, density: f32) -> RuntimeMesh {
+    // 2D L-shape CCW in XZ plane: (0,0)->(2,0)->(2,1)->(1,1)->(1,2)->(0,2) -> area = 3.0 m^2
+    let ring: [[f32; 2]; 6] = [
+        [0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32],
+    ]
+    let pos = Vec.with_capacity<[f32; 3]>(12u64)
+    for k in 0u64..6u64 { pos.push([ring[k][0u64], 0.0f32, ring[k][1u64]]) }
+    for k in 0u64..6u64 { pos.push([ring[k][0u64], height, ring[k][1u64]]) }
+
+    let idx = Vec.new<u32>()
+    // Bottom face (y = 0, outward normal -Y -> clockwise from +Y, which is (0,1,2) in XZ since +X x +Z = -Y!)
+    let btris: [[u32; 3]; 4] = [
+        [0u32, 1u32, 2u32], [0u32, 2u32, 3u32], [0u32, 3u32, 4u32], [0u32, 4u32, 5u32],
+    ]
+    for t in btris { idx.push(t[0u64]); idx.push(t[1u64]); idx.push(t[2u64]) }
+    // Top face (y = height, outward normal +Y -> reverse winding)
+    for t in btris { idx.push(6u32 + t[0u64]); idx.push(6u32 + t[2u64]); idx.push(6u32 + t[1u64]) }
+    // 6 side quads (outward normals)
+    for k in 0u32..6u32 {
+        let nxt = (k + 1u32) % 6u32
+        let b0 = k; let b1 = nxt
+        let t0 = 6u32 + k; let t1 = 6u32 + nxt
+        // Check outward normal for edge (0,0)->(2,0) on -Z side:
+        // (b0->t0) x (b0->b1) = (0,h,0) x (2,0,0) = (0,0,-2h) = -Z outward!
+        idx.push(b0); idx.push(t0); idx.push(t1)
+        idx.push(b0); idx.push(t1); idx.push(b1)
+    }
+    RuntimeMesh.from_indexed(pos.view_of(), idx.view_of(), density)
+}
+
+// ============================================================================
+// 1. Single Oblique Plane Slice: 0 Open Edges, Interior Cut Material & Exact Conservation
+// ============================================================================
+
+test "runtime_slice_single_oblique_plane_watertight_and_conservation" {
+    let pillar = RuntimeMesh.box([-0.6f32, 0.0f32, -0.6f32], [0.6f32, 4.0f32, 0.6f32], 2400.0f32)
+    let p_props = compute_chunk_mass_props(pillar)
+    assert p_props.open_edges == 0u32
+    assert rs_approx(p_props.volume, 5.76f32, 1.0e-4f32)
+    assert rs_approx(p_props.mass, 5.76f32 * 2400.0f32, 1.0e-1f32)
+
+    let plane = RuntimeSlicePlane {
+        point: [0.15f32, 2.30f32, -0.10f32]
+        normal: [0.48f32, 0.72f32, -0.50f32]
+    }
+    let .Split { back, front, cut_face_tris } = slice_mesh_by_plane(pillar, plane, 1u32, 0.5f32) else {
+        assert false
+        return
+    }
+    assert cut_face_tris >= 1u32
+    let bp = compute_chunk_mass_props(back)
+    let fp = compute_chunk_mass_props(front)
+
+    // 0 open boundary edges on BOTH children!
+    assert bp.open_edges == 0u32
+    assert fp.open_edges == 0u32
+    assert count_open_boundary_edges(back) == 0u32
+    assert count_open_boundary_edges(front) == 0u32
+
+    // Interior cut material assigned on cap faces of both halves.
+    let back_cut = 0u32
+    for t in back.triangles { if t.material == 1u32 { back_cut += 1u32 } }
+    let front_cut = 0u32
+    for t in front.triangles { if t.material == 1u32 { front_cut += 1u32 } }
+    assert back_cut == cut_face_tris && front_cut == cut_face_tris
+
+    // Exact volume, mass, center-of-mass conservation & positive principal inertia!
+    let sum_vol = bp.volume + fp.volume
+    let rel_vol_err = std.f32.abs(sum_vol - p_props.volume) / p_props.volume
+    assert rel_vol_err < 1.0e-4f32
+
+    let sum_mass = bp.mass + fp.mass
+    assert std.f32.abs(sum_mass - p_props.mass) / p_props.mass < 1.0e-4f32
+
+    let combined_com: [f32; 3] = [
+        (bp.mass * bp.center_of_mass[0u64] + fp.mass * fp.center_of_mass[0u64]) / sum_mass,
+        (bp.mass * bp.center_of_mass[1u64] + fp.mass * fp.center_of_mass[1u64]) / sum_mass,
+        (bp.mass * bp.center_of_mass[2u64] + fp.mass * fp.center_of_mass[2u64]) / sum_mass,
+    ]
+    assert rs_approx(combined_com[0u64], p_props.center_of_mass[0u64], 1.0e-3f32)
+    assert rs_approx(combined_com[1u64], p_props.center_of_mass[1u64], 1.0e-3f32)
+    assert rs_approx(combined_com[2u64], p_props.center_of_mass[2u64], 1.0e-3f32)
+
+    assert bp.principal_inertia[0u64] > 0.0f32 && bp.principal_inertia[1u64] > 0.0f32 && bp.principal_inertia[2u64] > 0.0f32
+    assert fp.principal_inertia[0u64] > 0.0f32 && fp.principal_inertia[1u64] > 0.0f32 && fp.principal_inertia[2u64] > 0.0f32
+}
+
+// ============================================================================
+// 2. Oblique Impact 4-Way Pillar Fracture: Watertight, Conservation & < 1 ms Latency
+// ============================================================================
+
+test "runtime_slice_impact_4_chunks_pillar_watertight_conservation_and_sub_1ms" {
+    let pillar = RuntimeMesh.box([-0.5f32, 0.0f32, -0.5f32], [0.5f32, 3.5f32, 0.5f32], 2400.0f32)
+    let parent_props = compute_chunk_mass_props(pillar)
+    assert parent_props.open_edges == 0u32
+    assert rs_approx(parent_props.volume, 3.5f32, 1.0e-4f32)
+
+    let hit_pos: [f32; 3] = [0.22f32, 1.85f32, 0.45f32]
+    let impact_dir: [f32; 3] = [-0.35f32, -0.20f32, -0.915f32]
+    let limits = RuntimeFractureLimits.default()
+
+    let res = fracture_runtime_impact(pillar, hit_pos, impact_dir, 450.0f32, 4u32, 42u32, limits)
+    assert !res.capped_by_depth
+    assert res.chunks.len() == 4u64
+
+    let sum_vol = 0.0f64
+    let sum_mass = 0.0f64
+    let com_x = 0.0f64
+    let com_y = 0.0f64
+    let com_z = 0.0f64
+
+    for i in 0u64..res.chunks.len() {
+        let ch = res.chunks[i]
+        // Every child chunk must be a closed watertight manifold (0 open boundary edges)!
+        assert ch.props.open_edges == 0u32
+        assert count_open_boundary_edges(ch.mesh) == 0u32
+        assert ch.props.volume > 0.01f32
+        assert ch.props.mass > 1.0f32
+        assert ch.mesh.fracture_depth == 1u8
+        // Every child must have positive principal inertia & finite separation velocity.
+        assert ch.props.principal_inertia[0u64] > 0.0f32
+        assert ch.props.principal_inertia[1u64] > 0.0f32
+        assert ch.props.principal_inertia[2u64] > 0.0f32
+        let v2 = ch.impulse_vel[0u64]*ch.impulse_vel[0u64] + ch.impulse_vel[1u64]*ch.impulse_vel[1u64] + ch.impulse_vel[2u64]*ch.impulse_vel[2u64]
+        assert v2 > 0.0f32
+
+        let m = ch.props.mass.to_f64()
+        sum_vol += ch.props.volume.to_f64()
+        sum_mass += m
+        com_x += m * ch.props.center_of_mass[0u64].to_f64()
+        com_y += m * ch.props.center_of_mass[1u64].to_f64()
+        com_z += m * ch.props.center_of_mass[2u64].to_f64()
+    }
+
+    // Conservation of total volume within < 0.1% (actually < 0.01%!).
+    let rel_vol = std.f64.abs(sum_vol - parent_props.volume.to_f64()) / parent_props.volume.to_f64()
+    assert rel_vol < 0.001f64
+
+    // Conservation of total mass & center of mass.
+    let rel_mass = std.f64.abs(sum_mass - parent_props.mass.to_f64()) / parent_props.mass.to_f64()
+    assert rel_mass < 0.001f64
+    assert rs_approx((com_x / sum_mass).to_f32(), parent_props.center_of_mass[0u64], 1.0e-3f32)
+    assert rs_approx((com_y / sum_mass).to_f32(), parent_props.center_of_mass[1u64], 1.0e-3f32)
+    assert rs_approx((com_z / sum_mass).to_f32(), parent_props.center_of_mass[2u64], 1.0e-3f32)
+
+    // Benchmark runtime latency over 20 oblique 4-chunk impact fractures -> strictly < 1 ms each!
+    let iters: u64 = 20u64
+    let t0 = std.perf.now_ns()
+    for it in 0u64..iters {
+        let r = fracture_runtime_impact(pillar, hit_pos, impact_dir, 450.0f32, 4u32, 100u32 + it.to_u32(), limits)
+        assert r.chunks.len() == 4u64
+    }
+    let avg_ns = (std.perf.now_ns() - t0) / iters
+    assert avg_ns < 1_000_000u64 // < 1.0 ms per live impact fracture!
+}
+
+// ============================================================================
+// 3. 8-Chunk Fracture, Concave L-Pillar Ear-Clipping Cap, & Bounded Recursion Cap
+// ============================================================================
+
+test "runtime_slice_8_chunks_concave_l_pillar_and_bounded_recursion" {
+    let block = RuntimeMesh.box([-1.0f32, 0.0f32, -1.0f32], [1.0f32, 2.0f32, 1.0f32], 2400.0f32)
+    let limits = RuntimeFractureLimits { max_pieces: 8u32, max_depth: 2u8, min_piece_volume: 1.0e-4f32, min_impulse: 5.0f32, cut_material_id: 1u32, cut_uv_scale: 1.0f32 }
+
+    // Requesting 999 pieces must clamp strictly to <= 8 pieces!
+    let res8 = fracture_runtime_impact(block, [0.1f32, 1.0f32, 0.2f32], [-0.4f32, -0.3f32, -0.86f32], 900.0f32, 999u32, 7u32, limits)
+    assert res8.chunks.len() == 8u64
+    let v8 = 0.0f64
+    for i in 0u64..res8.chunks.len() {
+        assert res8.chunks[i].props.open_edges == 0u32
+        assert res8.chunks[i].mesh.fracture_depth == 1u8
+        v8 += res8.chunks[i].props.volume.to_f64()
+    }
+    assert std.f64.abs(v8 - 8.0f64) / 8.0f64 < 0.001f64
+
+    // Secondary fracture on chunk 0 (depth 1 -> depth 2), then tertiary refused (capped_by_depth == true).
+    let sub = fracture_runtime_impact(res8.chunks[0u64].mesh, res8.chunks[0u64].props.center_of_mass, [1.0f32, 0.2f32, -0.5f32], 300.0f32, 4u32, 19u32, limits)
+    assert !sub.capped_by_depth
+    assert sub.chunks.len() >= 2u64 && sub.chunks.len() <= 4u64
+    for i in 0u64..sub.chunks.len() {
+        assert sub.chunks[i].props.open_edges == 0u32
+        assert sub.chunks[i].mesh.fracture_depth == 2u8
+    }
+    let blocked = fracture_runtime_impact(sub.chunks[0u64].mesh, sub.chunks[0u64].props.center_of_mass, [0.0f32, -1.0f32, 0.0f32], 500.0f32, 4u32, 31u32, limits)
+    assert blocked.capped_by_depth
+    assert blocked.chunks.is_empty()
+
+    // Non-convex L-shaped masonry pillar (area 3 m^2 x height 4 m = 12 m^3) sliced obliquely!
+    let l_pillar = make_concave_l_pillar(4.0f32, 2400.0f32)
+    let lp_props = compute_chunk_mass_props(l_pillar)
+    assert lp_props.open_edges == 0u32
+    assert rs_approx(lp_props.volume, 12.0f32, 1.0e-3f32)
+
+    let l_res = fracture_runtime_impact(l_pillar, [0.6f32, 2.0f32, 0.6f32], [-0.2f32, -0.8f32, -0.56f32], 600.0f32, 4u32, 55u32, limits)
+    assert l_res.chunks.len() == 4u64
+    let l_vol = 0.0f64
+    for i in 0u64..l_res.chunks.len() {
+        assert l_res.chunks[i].props.open_edges == 0u32
+        assert count_open_boundary_edges(l_res.chunks[i].mesh) == 0u32
+        l_vol += l_res.chunks[i].props.volume.to_f64()
+    }
+    assert std.f64.abs(l_vol - 12.0f64) / 12.0f64 < 0.001f64
+}
+
+// ============================================================================
+// 4. `1T == 4T` Bit-Exact Parallel Determinism & `art.ModelFile` Bridge
+// ============================================================================
+
+test "runtime_slice_1t_4t_bit_exact_determinism_and_model_file_bridge" {
+    // Convert engine `art.ModelFile` directly into `RuntimeMesh` and impact-fracture it!
+    let mf = wr_test_model([[pe_math.Vec3.new(-1.0f32, 0.0f32, -0.5f32), pe_math.Vec3.new(1.0f32, 3.0f32, 0.5f32)]])
+    let rm = RuntimeMesh.from_model_file(mf, 2400.0f32)?
+    let rm_props = compute_chunk_mass_props(rm)
+    assert rm_props.open_edges == 0u32
+    assert rs_approx(rm_props.volume, 6.0f32, 1.0e-4f32)
+
+    let limits = RuntimeFractureLimits.default()
+    let build_reqs = || -> Vec<RuntimeFractureRequest> {
+        let reqs = Vec.with_capacity<RuntimeFractureRequest>(8u64)
+        for i in 0u64..8u64 {
+            let off = i.to_f32() * 0.08f32
+            reqs.push(RuntimeFractureRequest {
+                mesh: rm.duplicate()
+                hit_pos: [-0.3f32 + off, 0.8f32 + off * 2.0f32, 0.1f32 - off * 0.5f32]
+                impact_dir: [0.3f32 - off, -0.4f32, -0.85f32]
+                impulse: 350.0f32 + off * 100.0f32
+                target_pieces: 4u32 + (i % 5u64).to_u32()
+                seed: 2026u32 + i.to_u32() * 17u32
+                limits
+            })
+        }
+        reqs
+    }
+
+    let r1 = std.sync.SimPool.with_threads<Vec<RuntimeFractureResult>>(1u64, || {
+        let reqs = build_reqs()
+        fracture_runtime_batch(reqs.view_of())
+    })
+    let r4 = std.sync.SimPool.with_threads<Vec<RuntimeFractureResult>>(4u64, || {
+        let reqs = build_reqs()
+        fracture_runtime_batch(reqs.view_of())
+    })
+    assert r1.len() == 8u64 && r4.len() == 8u64
+    for i in 0u64..8u64 {
+        assert r1[i].chunks.len() == r4[i].chunks.len()
+        assert std.f32.to_bits(r1[i].total_child_volume) == std.f32.to_bits(r4[i].total_child_volume)
+        let rel = std.f32.abs(r1[i].total_child_volume - 6.0f32) / 6.0f32
+        assert rel < 0.001f32
+        for c in 0u64..r1[i].chunks.len() {
+            let a = r1[i].chunks[c]; let b = r4[i].chunks[c]
+            assert a.props.open_edges == 0u32 && b.props.open_edges == 0u32
+            assert a.mesh.vertices.len() == b.mesh.vertices.len()
+            assert a.mesh.triangles.len() == b.mesh.triangles.len()
+            assert std.f32.to_bits(a.props.volume) == std.f32.to_bits(b.props.volume)
+            for k in 0u64..3u64 {
+                assert std.f32.to_bits(a.props.center_of_mass[k]) == std.f32.to_bits(b.props.center_of_mass[k])
+                assert std.f32.to_bits(a.props.principal_inertia[k]) == std.f32.to_bits(b.props.principal_inertia[k])
+                assert std.f32.to_bits(a.impulse_vel[k]) == std.f32.to_bits(b.impulse_vel[k])
+            }
+        }
+    }
+}
