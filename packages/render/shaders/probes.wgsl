@@ -273,11 +273,16 @@ fn box_albedo(node:OESceneNode)->vec3f{
 // Whether a box stands for the ground, or a branch of the tree has such a box:
 // see `flatten` in boxes.rs.
 fn box_ground(node:OESceneNode)->bool{return select(node.hi.w>1.&&fract(node.hi.w)>.25,node.reflectance.x>0.,node.hi.w==0.);}
+// A diffuse probe keeps visibility out to 1.5 cells on each axis. Fade in
+// rig envelopes beyond that support, capped on the large grids so distant
+// shadows still count. The same footprint protects placement and tracing.
+fn rig_footprint(step_size:f32)->f32{return min(2.5*step_size,3.5);}
 // Objects count within `range`. The ground counts within `ground`, also where
 // boxes stand for it, so a ray from a high floor meets the street and one along
 // a valley meets the far hill rather than the sky.
 // `model` is the rigged model whose box holds the origin, or zero.
-fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
+// Reflections pass zero and see every hit, including the nearest envelope.
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32,footprint:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false,false,vec3f(0.));
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission.
@@ -305,6 +310,14 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
            // From within, the box around a rigged surface is not in the way,
            // and its own plates hide the lights that the model carries.
            if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){i++;continue;}
+           // A bone envelope right beside a probe can occupy half its sky,
+           // projecting a moving patch of its own colour back onto the rig.
+           // Give close, non-luminous envelopes a soft footprint like cutouts.
+           // Key this by direction and rig so overlapping bones fade together.
+           if node.reflectance.x<0.&&entry<footprint&&max(node.reflectance.w,-1.-node.reflectance.w)<=.02{
+               let coverage=smoothstep(.6*footprint,footprint,entry);
+               if hash2(d.xy*145.1+d.z*631.7+box_model(node))>=coverage{i++;continue;}
+           }
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
@@ -502,13 +515,14 @@ fn relocate(p:vec3f,step_size:f32,husk:Husk)->vec4f{
     }
     // The way out of one box of a mountain can end in the next. Such a probe is black,
     // and past the grid nobody asks what it sees.
-    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.).d<.005{valid=0.;}
+    let footprint=rig_footprint(step_size);
+    if valid>0.&&step_size>15.&&any(q!=p)&&cast_ray(q,vec3f(0.,1.,0.),.01,.01,0.,footprint).d<.005{valid=0.;}
     let stands=valid>0.&&dot(away,away)>0.;
     // The box of a turned or round thing can end short of its surface.
-    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.).d;}
+    if stands&&gap>0.{gap=cast_ray(q,-away,apart,apart,0.,footprint).d;}
     let room=min(apart-gap,.52*step_size-length(q-p));
     if stands&&room>0.{
-       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.).d);
+       q+=away*min(room,.5*cast_ray(q,away,2.*room,2.*room,0.,footprint).d);
     }
     return vec4f(q,valid);
 }
@@ -690,6 +704,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // that asks for them, and that is most of this program.
     let texel=gid.x-lanes;
     let single=!probe_thread&&texel<f.reflection_counts.z;
+    let footprint=select(rig_footprint(step_size.x),0.,single);
     var own:TexelRay;
     if single{own=texel_ray(texel);}
     let last=select(total,1u,single);
@@ -702,7 +717,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
           begin=pos+ray*skip;
           objects=OBJECT_REACH;ground=GROUND_REACH;inside=model;
        }
-       let hit=cast_ray(begin,ray,objects,ground,inside);
+       let hit=cast_ray(begin,ray,objects,ground,inside,footprint);
        let seen=!single||(hit.d<own.reach&&hit.d>.004);
        var c=vec3f(0.);
        if seen{c=ray_color(begin,ray,hit,ground);}

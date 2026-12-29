@@ -15,6 +15,44 @@ priv fn grey_box(lo: f32, tag: u32, power: f32) -> art.BoxProxy {
     art.BoxProxy.bounds(pe_math.Vec3.splat(lo), pe_math.Vec3.splat(lo + 1.0f32), pe_math.Vec3.splat(0.5f32), tag, power)
 }
 
+test "a probe filters close rig envelopes without losing lamps or reflections" {
+    // A moving bone and a rigid surface occupy the same space. Only the
+    // non-luminous envelope may lose coverage. Exercise the actual BVH packing,
+    // including a lamp whose mesh was covered for a traced scene.
+    let boxes = [
+        grey_box(0.125f32, 5u32, 0.0f32),
+        grey_box(0.125f32, 7u32, 0.0f32).envelope(7u32),
+        grey_box(0.125f32, 8u32, 3.0f32).envelope(8u32),
+        grey_box(0.125f32, 9u32, 2.0f32).envelope(9u32),
+        grey_box(4.0f32, 7u32, 0.0f32).envelope(7u32),
+    ]
+    cover_boxes(mut boxes[..], [9u32])
+    let nodes: Vec<art.BoxProxy> = []
+    art.flatten_boxes(mut nodes, boxes, 0u64)
+    let level = ProbeGrids.new(false).levels[1]
+    let footprint = pe_math.f32_min(2.5f32 * level.step.x, 3.5f32)
+    assert std.f32.abs(0.6f32 * footprint - 1.5f32 * level.step.x) < 1e-5f32
+    let leaves = 0u32
+    let filtered = 0u32
+    for node in nodes {
+        if node.max[3] == 0.0f32 { continue }
+        leaves += 1u32
+        let w = node.albedo[3]
+        let glow = pe_math.f32_max(w, -1.0f32 - w)
+        if node.albedo[0] < 0.0f32 && node.min[0] < footprint && glow <= 0.02f32 {
+            assert node.albedo[0] == -8.5f32 && node.min[0] == 0.125f32
+            filtered += 1u32
+        }
+    }
+    assert leaves == 5u32 && filtered == 1u32
+    assert WGSL_PROBES.contains("rig_footprint(step_size:f32)->f32{return min(2.5*step_size,3.5);}")
+    assert WGSL_PROBES.contains("let footprint=select(rig_footprint(step_size.x),0.,single);")
+    assert WGSL_PROBES.contains("cast_ray(q,-away,apart,apart,0.,footprint)")
+    assert WGSL_PROBES.contains("cast_ray(begin,ray,objects,ground,inside,footprint)")
+    assert WGSL_PROBES.contains("node.reflectance.x<0.&&entry<footprint&&max(node.reflectance.w,-1.-node.reflectance.w)<=.02")
+    assert WGSL_PROBES.contains("smoothstep(.6*footprint,footprint,entry)")
+}
+
 test "covered proxies stay occluders and keep their glow" {
     // Traced probe rays skip a leaf whose glow is negative and decode the
     // glow as max(w,-1-w). Lamp visibility reads the bounds alone.
