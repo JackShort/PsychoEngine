@@ -1,0 +1,60 @@
+/// Pin and travel indices refer to controls in this panel, never to a
+/// model-wide vertex. Verify connectivity in packed rest space.
+namespace pe_modeler
+
+priv fn anchor_limits(obj:std.json.Value,mut panel:AnchorPanel,stream:art.VisualStream,start:u64,reach:f32,path:str) fails {pe_plugin.PluginError} {
+    let count=panel.vertices.len()
+    if count<3 || panel.triangles.is_empty() || panel.visual_ranges.is_empty() {
+        fail anchor_bad(path,"Include a visible panel and at least one physical triangle.")
+    }
+    let .Some(.List{items:pins})=obj.get_view("pins") else {fail anchor_bad("$path.pins","List the pinned control indices.")}
+    panel.max_travel=Vec.filled<f32>(count,-1.0f32)
+    for i in 0..pins.len() {
+        let index=level_integer(pins[i]) ?? count
+        if index>=count {fail anchor_bad("$path.pins[$i]","Use a control index from 0 to ${count-1}.")}
+        if panel.max_travel[index]==0.0f32 {fail anchor_bad("$path.pins[$i]","Control $index is already pinned.")}
+        panel.max_travel[index]=0.0f32
+        panel.pins.push(index.to_u32())
+    }
+    if pins.len()==count {fail anchor_bad("$path.pins","Leave at least one control free to move.")}
+    if obj.get_view("maxTravel") is .Some(limits) {
+        let .List{items}=limits else {fail anchor_bad("$path.maxTravel","Give one distance per control.")}
+        if items.len()!=count {fail anchor_bad("$path.maxTravel","Expected $count distances in metres.")}
+        for i in 0..count {
+            let x=items[i].as_f64() ?? std.f64.INFINITY
+            if panel.max_travel[i]==0.0f32 {
+                if x!=0.0 {fail anchor_bad("$path.maxTravel[$i]","A pin must have zero travel.")}
+            } else if x!=-1.0 && (!std.f32.is_finite(x.to_f32()) || x.to_f32()<=0.0f32) {
+                fail anchor_bad("$path.maxTravel[$i]","Use a positive finite distance in metres or -1 for unlimited movement. Declare pins explicitly.")
+            }
+            panel.max_travel[i]=x.to_f32()
+        }
+    }
+    let parent=[i.to_u32() for i in 0..count]
+    let controls=[stream.vertices[start+v.to_u64()] for v in panel.vertices]
+    art.pack_snap_to(mut controls,reach)
+    for i in 0..panel.triangles.len() {
+        let t=panel.triangles[i]
+        let a=pe_math.Vec3.from_array(controls[t[0].to_u64()].pos)
+        let b=pe_math.Vec3.from_array(controls[t[1].to_u64()].pos)
+        let c=pe_math.Vec3.from_array(controls[t[2].to_u64()].pos)
+        let area=b.sub(a).cross(c.sub(a)).length_squared()
+        if !std.f32.is_finite(area) || area<1.0e-20f32 {
+            fail anchor_bad(path,"Physical triangle $i of panel ${panel.id} has no usable area at packed precision.")
+        }
+        level_union(mut parent,t[0],t[1])
+        level_union(mut parent,t[0],t[2])
+    }
+    let first=Vec.filled<u32>(count,std.u32.MAX)
+    let stable=Vec.filled<bool>(count,false)
+    for pin in panel.pins {
+        let root=level_top(mut parent,pin).to_u64()
+        if first[root]==std.u32.MAX {first[root]=pin}
+        else if controls[first[root].to_u64()].pos!=controls[pin.to_u64()].pos {stable[root]=true}
+    }
+    for i in 0..count {
+        if parent[i]==i.to_u32() && !stable[i] {
+            fail anchor_bad("$path.pins","Pin at least two distinct positions on each connected sheet. Check the component containing control $i.")
+        }
+    }
+}

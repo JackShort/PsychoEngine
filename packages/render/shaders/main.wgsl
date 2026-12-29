@@ -619,7 +619,7 @@ fn metal_and_glow(y:f32)->u32{
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
     o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     o.pos=f.clip*vec4f(o.p,1.);
-    let old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+    var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
     o.old=f.previous*vec4f(old_p,1.);
     o.n=transform_normal(m,shape.normal);
     if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
@@ -723,6 +723,7 @@ fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,sl
     if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,v.norm.xyz);}
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_SHADOW_ANCHOR*/
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/

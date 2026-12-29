@@ -3,6 +3,22 @@
 namespace pe_cloth
 
 struct FabricMotion {
+    /// Shared control layout and display wrap, distinct dynamic state per placement.
+    anchored: bool = false
+    anchored_wrap: Option<u64> = .None
+    controls: Vec<ClothVec4fGpu> = []
+    fit_revision: u64 = 0u64
+    pose_revision: u64 = 0u64
+    fit_weights: Vec<f32> = []
+    fit_radius: f32 = 0.0f32
+    invalid_fit: bool = false
+    pivot: pe_math.Vec3 = pe_math.Vec3.zero()
+    prepared: Vec<pe_math.Vec3> = []
+    invalid_anchor: bool = false
+    replacements: u64 = 0u64
+    proxy_failure: bool = false
+    reset_contacts: bool = false
+    pending_cut: bool = false
     accelerated: bool = false
     computed: bool = false
     gpu_time: f32 = 0.0f32
@@ -45,6 +61,8 @@ pub struct LiveSurfaces {
     device: ClothDevice = ClothDevice {}
     pub bindings: Vec<pe_render.VertexMotion> = []
     fabric: Vec<FabricMotion> = []
+    anchors: Vec<AnchorPattern> = []
+    pub anchor_issues: Vec<str> = []
     /// One immutable fitting per loaded model piece. Each wearer has its own pose.
     wraps: Vec<ClothWrap> = []
     wrap_keys: Vec<(u64,u64)> = []
@@ -65,7 +83,7 @@ pub fn LiveSurfaces.cloth_count(m: LiveSurfaces) -> u64 { m.fabric.len() }
 pub fn LiveSurfaces.hair_count(m: LiveSurfaces) -> u64 { m.grooms.len() }
 pub fn LiveSurfaces.active(m: LiveSurfaces) -> bool { !m.bindings.is_empty() }
 
-priv fn LiveSurfaces.register(mut m: LiveSurfaces, key: pe_render.VertexMotion) -> Option<u64> {
+fn LiveSurfaces.register(mut m: LiveSurfaces, key: pe_render.VertexMotion) -> Option<u64> {
     let size = 32u64 + key.count.to_u64()*64u64
     if key.count == 0u32 || key.count.to_u64() > LIVE_VERTEX_SPAN || size > m.budget-m.allocated {
         m.skipped += 1u64
@@ -128,11 +146,16 @@ priv fn LiveSurfaces.add_groom(mut m: LiveSurfaces, key: pe_render.VertexMotion,
     m.grooms.push(GroomMotion { sim: move sim,index,model: slot,ties: ti,wind: cfg.hair.wind })
 }
 
-priv fn live_asset(p: world.Project, m: art.Model) -> LiveAsset {
+priv fn live_asset(p: world.Project, m: art.Model, slot: u64, stream: art.VisualStream,
+    clusters: std.Map<(u64,u64),bool>, mut live: LiveSurfaces) -> LiveAsset {
     let .Some(asset) = p.assets.get_view(m.source) else { return LiveAsset {} }
     if asset.settings.is_empty() { return LiveAsset {} }
     let value = jparse(asset.settings) catch { _ => return LiveAsset {} }
-    LiveAsset.read(value)
+    let config = LiveAsset.read(value)
+    if !config.cloth_disabled && value.get_view("anchoredCloth") is .Some(request) {
+        config.load_surfaces(request,asset.digest,m,slot,stream,clusters,mut live)
+    }
+    move config
 }
 
 /// Account for all non-simulation addresses in binding 26 before reserving
@@ -143,7 +166,10 @@ pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, 
     if cat.models.is_empty() || cast.actors.is_empty() { return move out }
     let clusters = std.Map.new<(u64,u64),bool>()
     for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(),group.piece.to_u64()),true) }
-    let config = [live_asset(project,m) for m in cat.models]
+    let config = Vec.with_capacity<LiveAsset>(cat.models.len())
+    for slot in 0u64..cat.models.len() {
+        config.push(live_asset(project,cat.models[slot],slot,stream,clusters,mut out))
+    }
     let tied = std.Map.new<(u64,u64),u64>()
     for actor in 0u64..cast.actors.len() {
         let root: view pe_render.SceneActor = cast.actors[actor]
@@ -172,6 +198,10 @@ pub fn LiveSurfaces.discover(project: world.Project, cast: pe_render.SceneCast, 
                     }
                     let .Some(ti) = tied.lookup((slot,piece)) else { continue }
                     out.add_groom(key,slot,ti,cfg,p.skin)
+                    continue
+                }
+                if piece < cfg.surfaces.len() && cfg.surfaces[piece] is .Some(pattern) {
+                    out.place_surface(project,cast.shown[actor].id,slot,key,pattern)
                     continue
                 }
                 if !is_worn_cloth(p,cfg,material,false) { continue }

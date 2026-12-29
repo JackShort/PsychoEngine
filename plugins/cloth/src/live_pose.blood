@@ -1,0 +1,172 @@
+/// Physical material is measured in bind space after identity morphs.
+/// Every exposed control is then posed with *all* current weights and
+/// inverse-bind joint matrices, exactly as for the detailed visual mesh.
+namespace pe_cloth
+
+@budget(max_heap_allocs: 0)
+priv fn unit_placement(root: view pe_math.Mat4) -> bool {
+    let x = root.x_axis.truncate()
+    let y = root.y_axis.truncate()
+    let z = root.z_axis.truncate()
+    let eps = 0.003f32
+    root.w_axis.truncate().is_finite()
+        && std.f32.abs(x.length_squared()-1.0f32) < eps
+        && std.f32.abs(y.length_squared()-1.0f32) < eps
+        && std.f32.abs(z.length_squared()-1.0f32) < eps
+        && std.f32.abs(x.dot(y)) < eps && std.f32.abs(y.dot(z)) < eps
+        && std.f32.abs(z.dot(x)) < eps && x.cross(y).dot(z) > 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn XpbdClothSim.fit_material(mut s: XpbdClothSim, pat: AnchorPattern, weights: [f32]) -> bool {
+    let n = pat.points.len()
+    for i in 0u64..n {
+        let point: view AnchorPoint = pat.points[i]
+        let p = point.bind
+        for k in point.first..point.end {
+            let d = pat.deltas[k]
+            if d.fit { p = p.add(d.shift.scale(weights[d.target])) }
+        }
+        if !p.is_finite() { return false }
+        s.rest_positions[i] = p
+        s.inv_masses[i] = 0.0f32
+    }
+    for t in s.triangles {
+        if wrap_flat([s.rest_positions[t[0u64].to_u64()],s.rest_positions[t[1u64].to_u64()],
+            s.rest_positions[t[2u64].to_u64()]]) { return false }
+    }
+    accumulate_cloth_masses(s.rest_positions,s.triangles,mut s.inv_masses.slice_mut(0u64,n))
+    for i in 0u64..n {
+        if !std.f32.is_finite(s.inv_masses[i]) { return false }
+        s.inv_masses[i] = if s.max_travel[i] == 0.0f32 { 0.0f32 }
+            else { 1.0f32 / pe_math.f32_max(s.inv_masses[i],1.0e-3f32) }
+    }
+    for i in 0u64..s.distance_constraints.len() {
+        let d = s.distance_constraints[i]
+        let length = vec_len(s.rest_positions[d.a.to_u64()].sub(s.rest_positions[d.b.to_u64()]))
+        if !std.f32.is_finite(length) || length <= 1.0e-6f32 { return false }
+        s.distance_constraints[i].rest_length = length
+    }
+    for i in 0u64..s.bend_constraints.len() {
+        let b = s.bend_constraints[i]
+        let angle = dihedral_angle(s.rest_positions[b.p0.to_u64()],s.rest_positions[b.p1.to_u64()],
+            s.rest_positions[b.p2.to_u64()],s.rest_positions[b.p3.to_u64()])
+        if !std.f32.is_finite(angle) { return false }
+        s.bend_constraints[i].rest_angle = angle
+    }
+    true
+}
+
+/// Refit in place. Topology and constraint coloring are fixed. Geodesic
+/// tethers only need rebuilding on a different material cut.
+fn FabricMotion.fit_pattern(mut e: FabricMotion, pat: AnchorPattern, weights: [f32]) -> bool {
+    if weights.len() != pat.weight_count { return false }
+    let changed = e.invalid_fit
+    for i in 0u64..weights.len() {
+        if !std.f32.is_finite(weights[i]) { return false }
+        if pat.fit[i] && weights[i] != e.fit_weights[i] { changed = true }
+    }
+    if changed {
+        e.invalid_fit = true
+        if !e.surface.sim.fit_material(pat,weights) { return false }
+        e.invalid_fit = false
+        if e.surface.sim.params.lra_tethers {
+            e.surface.sim.tethers.clear()
+            e.surface.sim.ensure_lra_tethers()
+        }
+        for i in 0u64..weights.len() {
+            if pat.fit[i] { e.fit_weights[i] = weights[i] }
+        }
+        e.stand_in = StandIn.new(e.surface.sim.rest_positions,e.surface.sim.triangles,e.surface.sim.inv_masses)
+        e.restart = true
+    }
+    if changed || e.fit_revision == 0u64 {
+        let rest = Reach.new(e.surface.sim.rest_positions,e.surface.sim.inv_masses)
+        let room = 0.0f32
+        for d in pat.limits { room = pe_math.f32_max(room,d) }
+        e.fit_radius = rest.radius+room+pat.params.thickness
+        e.fit_revision += 1u64
+    }
+    true
+}
+
+/// The renderer and the solver consume the same rig sample. Keep a world
+/// reference even for unrestricted points so detailed vertices can subtract
+/// their posed motion and retain the animated lining and surface relief.
+@budget(max_heap_allocs: 0)
+priv fn FabricMotion.sample_anchors(mut e: FabricMotion, pat: AnchorPattern, pose: world.RigPose,
+    weights: [f32], root: view pe_math.Mat4, paused: bool) -> bool {
+    if pat.skin >= pose.starts.len() { return false }
+    let base = pose.starts[pat.skin]
+    if base > pose.joints.len() || pat.joint_count > pose.joints.len()-base { return false }
+    let moved = false
+    for i in 0u64..pat.points.len() {
+        let point: view AnchorPoint = pat.points[i]
+        let p = point.bind
+        for k in point.first..point.end {
+            let d = pat.deltas[k]
+            p = p.add(d.shift.scale(weights[d.target]))
+        }
+        let skin = pe_math.Vec3.zero()
+        for j in 0u64..4u64 {
+            let w = point.weights[j]
+            if w == 0.0f32 { continue }
+            let index = base+point.joints[j].to_u64()
+            skin = skin.add(pose.joints[index].transform_point3(p).scale(w))
+        }
+        let target = root.transform_point3(skin)
+        if !target.is_finite() { return false }
+        if target != e.surface.sim.pin_targets[i] { moved = true }
+        e.surface.sim.pin_targets[i] = target
+        e.controls[i] = ClothVec4fGpu { v:cloth_four(target,pat.limits[i]) }
+    }
+    let reach = Reach.new(e.surface.sim.pin_targets,e.surface.sim.inv_masses)
+    // The ground cache keys its cell spacing by radius. Do not shrink the
+    // material envelope with a folded hem or invalidate every cell per breath.
+    reach.radius = std.f32.ceil(pe_math.f32_max(reach.radius,e.fit_radius)*16.0f32)/16.0f32
+    if e.active && reach.pins.distance_squared(e.reach.pins) > 2.25f32 { e.restart = true }
+    if moved && paused { e.restart = true }
+    if moved || e.pose_revision == 0u64 { e.pose_revision += 1u64 }
+    e.reach = reach
+    e.pivot = root.w_axis.truncate()
+    true
+}
+
+fn FabricMotion.dress(mut e: FabricMotion, pat: AnchorPattern, pose: world.RigPose,
+    root: view pe_math.Mat4, paused: bool) -> bool {
+    if !unit_placement(root) { return false }
+    if pat.weights is .Some(id) {
+        if id >= pose.weights.len() { return false }
+        let weights = pose.weights[id].view_of()
+        e.fit_pattern(pat,weights) && e.sample_anchors(pat,pose,weights,root,paused)
+    } else {
+        e.fit_pattern(pat,[]) && e.sample_anchors(pat,pose,[],root,paused)
+    }
+}
+
+/// The skinned pins need not coincide with any one bone. Use the whole
+/// current cage for conservative bounds without allocating sorted corners
+/// or dragging a copy of the unposed pins into the box.
+@budget(max_heap_allocs: 0)
+fn StandIn.follow_cage(mut s: StandIn, root: view pe_math.Mat4, points: [pe_math.Vec3]) {
+    let turn = pe_math.Mat3.from_cols(root.x_axis.truncate(),root.y_axis.truncate(),root.z_axis.truncate())
+    let inverse = turn.transpose()
+    let lo = inverse.mul_vec3(points[0u64])
+    let hi = lo
+    for p in points {
+        let q = inverse.mul_vec3(p)
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    s.show_box(root,SheetBox { turn,lo,hi,area:s.area })
+}
+
+fn XpbdClothSim.reset_anchors(mut s: XpbdClothSim) {
+    for i in 0u64..s.positions.len() {
+        s.positions[i] = s.pin_targets[i]
+        s.prev_positions[i] = s.pin_targets[i]
+        s.velocities[i] = pe_math.Vec3.zero()
+    }
+    s.time = 0.0f32
+    s.recompute_normals()
+}

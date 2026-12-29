@@ -13,12 +13,16 @@ pub struct VertexMotion {
     pub travel: f32
     pub fine: bool = false
     pub bone: Option<(u64,u64)> = .None
+    /// Apply a rotation and translation about the unskinned part origin after
+    /// morphs and joints. Each vertex supplies [T.xyz,valid], then Q.xyzw.
+    pub anchored: bool = false
 }
 
 @derive(Copy)
 struct MotionRow {
     binding: VertexMotion
     piece: u64
+    sections: u32
     slab: u32
     descriptor: u32
     start: u32
@@ -26,6 +30,30 @@ struct MotionRow {
     submitted: u32 = 0u32
     sent: bool = false
     parity: u32 = 0u32
+}
+
+@pod
+@repr(C,nopad)
+@derive(Copy)
+struct MotionHeader { words: [u32;8] }
+
+/// Keep the immediate headers followed by one contiguous span for all
+/// anchors. The vertex banks themselves stay in registration order.
+@inline
+fn PiecePoses.anchor_start(p: PiecePoses) -> u64 { p.room - 2u64*p.anchors.len() }
+
+/// One request covers all copies of an object, including tinted casters.
+/// Restore the actual previous bank on each view. A secondary view may
+/// have its own visibility history without advancing the simulation.
+fn PiecePoses.resolve_anchor(mut p: PiecePoses, refs: u32, inner: u32, fresh: bool) {
+    let row = ((refs >> 8u32) & 0x7fffffu32).to_u64() - 1u64
+    if row < p.anchor_start() { return }
+    let at = (row - p.anchor_start()) / 2u64
+    let words = p.anchors[at].words
+    words[2u64] = if fresh { words[1u64] } else { words[6u64] }
+    words[3u64] = inner
+    p.anchors[at].words = words
+    p.anchors_used = true
 }
 
 /// A rigid model can still carry a cloth. Give it the same placement and
@@ -65,14 +93,18 @@ fn stream_actors(c: SceneCast, keys: [VertexMotion]) -> Vec<Option<u64>> {
 fn stream_rows(c: SceneCast, posed: PiecePoses, roots: [Option<u64>], keys: [VertexMotion], headers: u64, start: u64) -> Vec<MotionRow> {
     let rows = Vec.with_capacity<MotionRow>(keys.len())
     let next = start
+    let direct = headers
+    let anchored = posed.anchor_start()
     for i in 0u64..keys.len() {
         let key = keys[i]
         let actor: view SceneActor = c.actors[key.actor]
         let piece = posed.parts[(roots[key.actor] ?? 0u64)+key.part].first.to_u64() + key.piece
         let slab = actor.parts[key.part].paints[key.piece].slab
         let bank = key.count * 32u32
+        let descriptor = if key.anchored { anchored } else { direct }
+        if key.anchored { anchored += 2u64 } else { direct += 2u64 }
         rows.push(MotionRow {
-            binding: key, piece, slab, descriptor: (headers+2u64*i).to_u32()
+            binding: key, piece, sections: actor.parts[key.part].sections, slab, descriptor: descriptor.to_u32()
             start: next.to_u32(), bank
         })
         next += 2u64*bank.to_u64()
@@ -88,10 +120,32 @@ pub fn motion_bytes(keys: [VertexMotion]) -> u64 {
     total
 }
 
+/// Borrow the exact pose sampled for this draw. PosedPart.look withdraws
+/// hidden, unloaded and fully transparent actors before list preparation.
+/// A controller overrides the part's initial section mask while it is known.
+pub fn LivingModels.motion_pose(l: LivingModels, index: u64) -> Option<view world.RigPose> {
+    if index >= l.motion.len() { return .None }
+    let row: view MotionRow = l.motion[index]
+    let id = l.posed.pieces[row.piece].part
+    if id == 0u32 { return .None }
+    let part = id.to_u64()-1u64
+    let sections = row.sections
+    if l.posed.parts[part].state is .Some(k) {
+        let state: view ActorState = l.states.rows[k.to_u64()]
+        if state.known {
+            if !state.visible || state.opacity <= 0.0f32 { return .None }
+            sections = state.sections
+        }
+    }
+    let piece = row.binding.piece
+    if piece < 32u64 && sections & (1u32 << piece.to_u32()) == 0u32 { return .None }
+    l.posed.pose_of(part)
+}
+
 pub fn LivingModels.motion_root(l: LivingModels, index: u64) -> Option<pe_math.Mat4> {
     if index >= l.motion.len() { return .None }
-    let row = l.motion[index]
-    let one = l.posed.pieces[row.piece]
+    let row: view MotionRow = l.motion[index]
+    let one: view PosedPiece = l.posed.pieces[row.piece]
     if one.part == 0u32 { return .None }
     let .Some(pose) = l.posed.pose_of(one.part.to_u64()-1u64) else { return .None }
     if row.binding.bone is .Some((skin,joint)) && skin < pose.starts.len() {
@@ -107,7 +161,7 @@ pub fn LivingModels.motion_attachment(l: LivingModels, root: u64, part: u64, ski
     if start+part >= l.posed.parts.len() { return .None }
     let first = l.posed.parts[start+part].first.to_u64()
     if first >= l.posed.pieces.len() { return .None }
-    let one = l.posed.pieces[first]
+    let one: view PosedPiece = l.posed.pieces[first]
     if one.part == 0u32 { return .None }
     let .Some(pose) = l.posed.pose_of(one.part.to_u64()-1u64) else { return .None }
     if skin >= pose.starts.len() { return .None }
@@ -120,13 +174,30 @@ pub fn LivingModels.motion_count(l: LivingModels) -> u64 { l.motion.len() }
 
 pub fn LivingModels.retire_motion(mut l: LivingModels, index: u64) {
     if index >= l.motion.len() { return }
-    let row = l.motion[index]
+    let piece = l.motion[index].piece
+    let fine = l.motion[index].binding.fine
     l.motion[index].sent = false
-    let one = l.posed.pieces[row.piece]
-    if row.binding.fine { one.detail_morph = 0u32 } else { one.morph = 0u32 }
-    one.simulated = (one.detail_morph | one.morph) & 0x80000000u32 != 0u32
+    l.posed.pieces[piece].remove_stream(fine)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PosedPiece.remove_stream(mut one: PosedPiece, fine: bool) {
+    if !one.simulated { return }
+    if fine { one.detail_morph &= SHAPES_ACTIVITY } else { one.morph &= SHAPES_ACTIVITY }
+    one.simulated = (one.detail_morph | one.morph) & MOTION_STREAM != 0u32
     if !one.simulated { one.travel = 0.0f32 }
-    l.posed.pieces[row.piece] = one
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PosedPiece.put_stream(mut one: PosedPiece, fine: bool, key: u32, travel: f32, epoch: u32) {
+    one.travel = pe_math.f32_max(one.travel,travel)
+    if fine {
+        one.detail_morph = (one.detail_morph & SHAPES_ACTIVITY) | key
+    } else {
+        one.morph = (one.morph & SHAPES_ACTIVITY) | key
+    }
+    one.simulated = true
+    one.motion_epoch = epoch
 }
 
 @pod
@@ -152,7 +223,7 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     let current = epoch & 1u32
     let now = row.start + row.bank*current
     let prior = row.start + row.bank*(1u32-current)
-    let old = if cut || (!row.sent && previous.is_empty()) { now } else { prior }
+    let old = if cut || (!row.sent && (row.binding.anchored || previous.is_empty())) { now } else { prior }
     if !previous.is_empty() && old != now {
         if previous.len() != samples.len() { return .Err("unequal vertex motion banks") }
         write_bank(mut l,mut k,old,previous) catch {
@@ -162,7 +233,7 @@ pub fn LivingModels.send_motion(mut l: LivingModels, mut k: Keeper, index: u64, 
     write_bank(mut l,mut k,now,samples) catch {
         _ => return .Err("failed to upload current surface")
     }
-    l.publish_motion(mut k, index, epoch, first, now, old)
+    l.publish_motion(mut k, index, epoch, first, (samples.len()/2u64).to_u32(), now, old)
 }
 
 /// Storage used by a compute pass to write the same displacement banks
@@ -181,26 +252,37 @@ pub fn LivingModels.gpu_motion(mut l: LivingModels, mut k: Keeper, index: u64, e
     let current = epoch & 1u32
     let now = row.start + row.bank*current
     let old = if cut || !row.sent { now } else { row.start + row.bank*(1u32-current) }
-    l.publish_motion(mut k, index, epoch, first, now, old)?
+    l.publish_motion(mut k, index, epoch, first, count, now, old)?
     .Ok(now/4u32)
 }
 
 priv fn LivingModels.publish_motion(mut l: LivingModels, mut k: Keeper, index: u64, epoch: u32,
-    first: u32, now: u32, old: u32) -> Result<(),str> {
+    first: u32, count: u32, now: u32, old: u32) -> Result<(),str> {
     let row = l.motion[index]
-    let words = [first,now/4u32,old/4u32,row.slab,1u32,0x3f800000u32,0x3f800000u32,std.f32.to_bits(row.binding.travel)]
-    let header = Vec.with_capacity<u8>(32u64)
-    for w in words { push_word(mut header,w) }
-    k.dev.queue_write_buffer(l.table.buffer,row.descriptor*16u32,header.view_of()) catch {
-        _ => return .Err("failed to upload surface descriptor")
+    let key = MOTION_STREAM | ((row.descriptor+1u32)<<8u32)
+    let travel = std.f32.to_bits(row.binding.travel)
+    if row.binding.anchored {
+        let at = (row.descriptor.to_u64()-l.posed.anchor_start())/2u64
+        let last = l.posed.anchors[at].words
+        let prior = old/4u32
+        // A moved page or missing exposure invalidates the correspondence.
+        if epoch.wrapping_sub(row.submitted) > 1u32 || last[0u64] != first || last[5u64] != count {
+            prior = now/4u32
+        } else if row.sent && epoch == row.submitted && old != now {
+            prior = last[6u64]
+        }
+        // Words 5 and 6 are interpolation weights only for dual samples.
+        // A single anchored sample records its visual range and old bank.
+        l.posed.anchors[at].words = [first,now/4u32,prior,0u32,4u32,count,prior,travel]
+        key |= MOTION_ANCHORED
+        if prior == now/4u32 { key |= MOTION_FRESH }
+    } else {
+        l.motion_header[0u64].words = [first,now/4u32,old/4u32,row.slab,1u32,0x3f800000u32,0x3f800000u32,travel]
+        k.dev.queue_write_buffer(l.table.buffer,row.descriptor*16u32,std.pod.vec_as_bytes<MotionHeader>(l.motion_header)) catch {
+            _ => return .Err("failed to upload surface descriptor")
+        }
     }
-    let key = 0x80000000u32 | ((row.descriptor+1u32)<<8u32)
-    let one = l.posed.pieces[row.piece]
-    one.travel = row.binding.travel
-    if row.binding.fine { one.detail_morph = key } else { one.morph = key }
-    one.simulated = true
-    one.pose = 0x8000000000000000u64 | epoch.to_u64()
-    l.posed.pieces[row.piece] = one
+    l.posed.pieces[row.piece].put_stream(row.binding.fine, key, row.binding.travel, epoch)
     l.motion[index].sent = true
     l.motion[index].parity = epoch & 1u32
     l.motion[index].submitted = epoch

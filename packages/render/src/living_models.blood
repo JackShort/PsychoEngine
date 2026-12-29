@@ -49,6 +49,7 @@ pub struct LivingModels {
     lamp_rows: Vec<art.RadianceLight> = []
     motion: Vec<MotionRow> = []
     motion_words: Vec<MotionWord> = []
+    motion_header: Vec<MotionHeader> = []
     motion_roots: Vec<Option<u64>> = []
 }
 
@@ -86,6 +87,9 @@ pub fn LivingModels.of(
         fail KeepError.Full { label: "model deformation streams", wanted: total, left: binding }
     }
     let motion_roots = stream_actors(cast,streams)
+    let anchors = 0u64
+    for key in streams { if key.anchored { anchors += 1u64 } }
+    if anchors != 0u64 { posed.anchors = Vec.filled<MotionHeader>(anchors, MotionHeader { words: [0u32; 8] }) }
     let motion = stream_rows(cast,posed,motion_roots,streams,descriptors,base_size+32u64*streams.len())
     let front = posed.room * TABLE_ROW
     let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(total,TABLE_ROW), gpu.BUF_STORAGE)?
@@ -96,6 +100,7 @@ pub fn LivingModels.of(
         piece_rows: move piece_rows, pieces: move pieces, motion_roots: move motion_roots, motion: move motion
         joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
     }
+    if streams.len() > anchors { l.motion_header.push(MotionHeader { words: [0u32; 8] }) }
     (move l, move actors)
 }
 
@@ -237,6 +242,10 @@ fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepErr
         l.sent_table_init = true
         l.sent_slab_gen = l.slabs.generation
         l.sent_shapes_empty = shapes_empty
+    }
+    if l.posed.anchors_used {
+        let offset = l.posed.anchor_start()*TABLE_ROW
+        k.dev.queue_write_buffer(l.table.buffer, offset.to_u32(), std.pod.vec_as_bytes<MotionHeader>(l.posed.anchors))?
     }
     if l.posed.homes == 0u64 && l.posed.joints.is_empty() { return false }
     let grown = l.joints.send_behind(mut k, l.posed.homes * JOINT_BYTES, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?

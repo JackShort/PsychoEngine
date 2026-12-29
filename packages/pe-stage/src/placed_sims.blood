@@ -1,0 +1,60 @@
+/// The two players count authored placements in the same way. Actual
+/// simulated surfaces can differ each frame. See StageMotion.counts.
+namespace pe_stage
+
+// Inspect only the outer keys. A fitted pattern can have many thousands
+// of control indices, weights and travel limits. Construct its tree once
+// during surface discovery, never for this count.
+priv fn placed_cloth(settings: str) -> bool fails { std.json.Bad } {
+    let bytes: [u8] = settings
+    let c = std.json.Cursor.new(bytes)
+    let enabled = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("liveCloth") || f.key_eq("cloth") {
+            let kind = f.value.kind()?
+            if kind is .Bool {
+                if !f.value.as_bool()? { return false }
+                enabled = true
+            } else if kind is .Object { enabled = true }
+        } else if f.key_eq("anchoredCloth") && f.value.kind()? is .Object {
+            enabled = true
+        }
+    }
+    enabled
+}
+
+pub fn placed_sims(project: view world.Project, cat: view art.Catalogue) -> (u64, u64) {
+    if cat.slots.is_empty() || cat.models.is_empty() { return (0u64,0u64) }
+    let cloth_assets = std.Map.new<str, bool>()
+    let akeys = project.assets.keys_view()
+    for i in 0u64..akeys.len() {
+        let k = akeys[i]
+        let .Some(a) = project.assets.get_view(k) else { continue }
+        if a.settings.is_empty() { continue }
+        if (try placed_cloth(a.settings)) is .Ok(true) {
+            let _ = cloth_assets.insert(k.clone(), true)
+            if !a.source.is_empty() { let _ = cloth_assets.insert(a.source.clone(), true) }
+        }
+    }
+    let model_has_cloth = Vec.filled<bool>(cat.models.len(), false)
+    let model_has_groom = Vec.filled<bool>(cat.models.len(), false)
+    for mi in 0u64..cat.models.len() {
+        let m: view art.Model = cat.models[mi]
+        if cloth_assets.lookup(m.source) is .Some(true) { model_has_cloth[mi] = true }
+        for pi in 0u64..m.pieces.len() {
+            if m.pieces[pi].tress == .Some(art.Tress.Strands) {
+                model_has_groom[mi] = true
+            }
+        }
+    }
+    let active_cloth: u64 = 0u64
+    let active_grooms: u64 = 0u64
+    for si in 0u64..cat.slots.len() {
+        let slot = cat.slots[si].to_u64()
+        if slot < cat.models.len() {
+            if model_has_cloth[slot] { active_cloth += 1u64 }
+            if model_has_groom[slot] { active_grooms += 1u64 }
+        }
+    }
+    (active_cloth, active_grooms)
+}

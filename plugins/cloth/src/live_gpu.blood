@@ -7,6 +7,7 @@ struct ClothDevice {
     programs: Option<ClothPrograms> = .None
     crews: Vec<ClothCrew> = []
     rows: Vec<ColliderGpu> = []
+    refit: ClothRefit = ClothRefit {}
     dispatches: u64 = 0u64
     active: u64 = 0u64
     bytes: u64 = 0u64
@@ -25,7 +26,8 @@ fn ClothStorage.commit(move r: ClothStorage, mut living: pe_render.LivingModels)
 }
 
 fn ClothDevice.build(mut d: ClothDevice, mut r: ClothStorage, mut k: pe_render.Keeper,
-    rows: [FabricMotion], deltas: pe_gpu_abi.Buffer) fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    rows: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap] = []) fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    r.patterns = Vec.filled<Option<ClothPatternGpu>>(wraps.len(),.None)
     let tables = ClothTables {}
     for i in 0u64..rows.len() {
         let sim: view XpbdClothSim = rows[i].surface.sim
@@ -34,16 +36,19 @@ fn ClothDevice.build(mut d: ClothDevice, mut r: ClothStorage, mut k: pe_render.K
         // storage binding limit, including meshes with split vertices.
         if sim.positions.len() > 3u64*GPU_CLOTH_TRIANGLES || sim.positions.is_empty() { continue }
         if d.programs is .None { d.programs = .Some(r.programs(mut k)?) }
-        tables.append(i,sim,rows[i].local.len()+rows[i].limbs.len())
+        if rows[i].anchored { d.refit.reserve(sim) }
+        let local = rows[i].local.len()+rows[i].limbs.len()
+        d.rows.reserve(local+WORLD_ROWS)
+        tables.append(i,sim,local,rows[i].anchored)
         if tables.seats.len() == GPU_CLOTH_BATCH && d.programs is .Some(pipes) {
             tables.finalize(rows)
-            d.crews.push(r.attach(mut k,pipes,tables,rows,deltas)?)
+            d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps)?)
             tables = ClothTables {}
         }
     }
     if !tables.seats.is_empty() && d.programs is .Some(pipes) {
         tables.finalize(rows)
-        d.crews.push(r.attach(mut k,pipes,tables,rows,deltas)?)
+        d.crews.push(r.attach(mut k,pipes,tables,rows,deltas,wraps)?)
     }
 }
 
@@ -53,7 +58,7 @@ pub fn LiveSurfaces.attach_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
     if m.fabric.is_empty() || m.device.programs is .Some(_) || m.device.failed { return }
     let r = ClothStorage {}
     let d = ClothDevice {}
-    d.build(mut r,mut k,m.fabric,living.motion_buffer()) catch {
+    d.build(mut r,mut k,m.fabric,living.motion_buffer(),m.wraps) catch {
         _ => {
             r.leave(mut k)
             m.device.failed = true
@@ -136,16 +141,18 @@ fn LiveSurfaces.install_fittings(mut m: LiveSurfaces, mut living: pe_render.Livi
     .Ok(())
 }
 
-priv fn GpuFitting.write(f: GpuFitting, g: GpuFabric, mut k: pe_render.Keeper,
-    root: pe_math.Mat4, offset: u32) fails { pe_gpu_abi.AbiError } {
+priv fn GpuFitting.write(f: GpuFitting, g: view GpuFabric, mut k: pe_render.Keeper,
+    root: pe_math.Mat4, offset: u32, pivot: pe_math.Vec3) fails { pe_gpu_abi.AbiError } {
+    // Triangle offsets fit below bit 31 even at the storage binding limit.
+    let triangles = g.first_triangle | (if g.seat.anchored { CLOTH_WRAP_ANCHORED } else { 0u32 })
     let params = ClothWrapParamsGpu {
-        counts: std.simd.u32x4.from_array([g.seat.count,f.count,offset,g.first_triangle])
-        scale: std.simd.f32x4.from_array([cloth_wrap_scale(root),0.0f32,0.0f32,0.0f32])
+        counts: std.simd.u32x4.from_array([g.seat.count,f.count,offset,triangles])
+        scale: std.simd.f32x4.from_array([cloth_wrap_scale(root),pivot.x,pivot.y,pivot.z])
     }
     k.dev.queue_write_buffer(f.params,0u32,std.pod.to_bytes<ClothWrapParamsGpu>(params).view_of())?
 }
 
-priv fn GpuFabric.prepare(g: GpuFabric, e: FabricMotion, mut k: pe_render.Keeper, mut scratch: Vec<ColliderGpu>,
+priv fn GpuFabric.prepare(g: view GpuFabric, e: FabricMotion, mut k: pe_render.Keeper, mut scratch: Vec<ColliderGpu>,
     contacts: pe_gpu_abi.Buffer, shift: pe_math.Vec3, dt: f32, pixels: f32) -> SmallClothGpu fails { pe_gpu_abi.AbiError } {
     let p = cloth_pose(e.prior,shift,g.seat,e.restart)
     k.dev.queue_write_buffer(g.transform,0u32,std.pod.to_bytes<PoseSyncParamsGpu>(p).view_of())?
@@ -154,8 +161,8 @@ priv fn GpuFabric.prepare(g: GpuFabric, e: FabricMotion, mut k: pe_render.Keeper
     if !scratch.is_empty() {
         k.dev.queue_write_buffer(contacts,g.seat.collider*64u32,std.pod.vec_as_bytes<ColliderGpu>(scratch))?
     }
-    g.coarse.write(g,mut k,e.prior,e.coarse_word)?
-    if e.detail_slot is .Some(_) && g.fine is .Some(f) { f.write(g,mut k,e.prior,e.detail_word)? }
+    g.coarse.write(g,mut k,e.prior,e.coarse_word,e.pivot)?
+    if e.detail_slot is .Some(_) && g.fine is .Some(f) { f.write(g,mut k,e.prior,e.detail_word,e.pivot)? }
     let step = if e.restart { 0.0f32 } else { dt }
     cloth_dispatch(e.surface.sim.params,e.gpu_time,step,g.seat,scratch.len().to_u32(),pixels)
 }
@@ -175,14 +182,17 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
     m.device.pending = false
     let .Some(programs) = m.device.programs else { return false }
     let start = living.vertex_jobs.len()
+    let crews = std.mem.take(mut m.device.crews)
+    defer { m.device.crews = move crews }
     let scratch = std.mem.take(mut m.device.rows)
     defer { m.device.rows = move scratch }
-    for ci in 0u64..m.device.crews.len() {
-        let params = std.mem.take(mut m.device.crews[ci].params)
+    for ci in 0u64..crews.len() {
+        let params = std.mem.take(mut crews[ci].params)
         params.clear()
         let any = false
         let moving = false
-        for g in m.device.crews[ci].garments {
+        for gi in 0u64..crews[ci].garments.len() {
+            let g: view GpuFabric = crews[ci].garments[gi]
             let i = g.seat.fabric
             let index = m.fabric[i].index
             let visible: Option<f32> = if projected { living.motion_pixels(index) } else { .Some(80.0f32) }
@@ -193,12 +203,23 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
                 living.retire_motion(index)
                 if m.fabric[i].fine is .Some(fine) { living.retire_motion(fine) }
             }
+            let rev = crews[ci].revisions[gi]
+            if crews[ci].layer_pass is .Some(lp) {
+                // A fresh fit must stay exactly on its pose while other garments advance.
+                let enabled = m.fabric[i].active && !(g.seat.anchored && m.fabric[i].restart)
+                rev.layer(mut k,crews[ci].shared,lp.garment_table,gi.to_u32(),
+                    m.fabric[i].surface.sim.params,enabled,g.seat.anchored) catch { _ => return false }
+            }
             if !m.fabric[i].active {
                 // The invocation for an inactive garment takes no steps.
                 params.push(cloth_dispatch(m.fabric[i].surface.sim.params,0.0f32,0.0f32,g.seat,0u32,0.0f32))
+                crews[ci].revisions[gi] = rev
                 continue
             }
-            let row = g.prepare(m.fabric[i],mut k,mut scratch,m.device.crews[ci].contacts,
+            if g.seat.anchored {
+                rev.update(mut k,mut m.device.refit,crews[ci].shared,gi.to_u32(),g,m.fabric[i]) catch { _ => return false }
+            }
+            let row = g.prepare(m.fabric[i],mut k,mut scratch,crews[ci].contacts,
                 m.device.shift,m.device.dt,visible ?? 0.0f32) catch { _ => return false }
             params.push(row)
             any = true
@@ -207,18 +228,19 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
             living.vertex_jobs.push(pe_render.VertexJob {
                 pipe:programs.sync, data:g.sync, pose:.Some(g.pose), groups:(g.seat.count+63u32)/64u32
             })
+            crews[ci].revisions[gi] = rev
         }
         if moving {
-            k.dev.queue_write_buffer(m.device.crews[ci].entries,0u32,std.pod.vec_as_bytes<SmallClothGpu>(params)) catch { _ => return false }
+            k.dev.queue_write_buffer(crews[ci].entries,0u32,std.pod.vec_as_bytes<SmallClothGpu>(params)) catch { _ => return false }
             living.vertex_jobs.push(pe_render.VertexJob {
-                pipe:programs.solve,data:m.device.crews[ci].solve,groups:params.len().to_u32()
+                pipe:programs.solve,data:crews[ci].solve,groups:params.len().to_u32()
             })
-            if m.device.crews[ci].layer_pass is .Some(lp) {
+            if crews[ci].layer_pass is .Some(lp) {
                 let layer_params = XpbdParamsGpu {
                     gravity_dt: std.simd.f32x4.from_array([0.0f32,0.0f32,0.0f32,m.device.dt])
                     wind_drag: std.simd.f32x4.from_array([lp.min_thickness,lp.stiffness,lp.min_thickness,0.0f32])
                     damping_fric: std.simd.f32x4.from_array([0.0f32,0.25f32,0.0f32,0.0f32])
-                    counts: std.simd.u32x4.from_array([lp.node_count,lp.garment_table,lp.buckets,lp.slots])
+                    counts: std.simd.u32x4.from_array([lp.node_count,lp.garment_table,lp.buckets,0u32])
                     strand_cfg: std.simd.u32x4.from_array([0u32,std.f32.to_bits(lp.min_thickness*0.5f32),0u32,CLOTH_GPU_FLAG_SELF_COLLISION | CLOTH_GPU_FLAG_MULTI_LAYER])
                 }
                 k.dev.queue_write_buffer(lp.params_buf,0u32,std.pod.to_bytes<XpbdParamsGpu>(layer_params).view_of()) catch { _ => return false }
@@ -232,15 +254,15 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
                 }
             }
         }
-        m.device.crews[ci].params = move params
+        crews[ci].params = move params
         if !any { continue }
-        for g in m.device.crews[ci].garments {
+        for g in crews[ci].garments {
             if !m.fabric[g.seat.fabric].active { continue }
             living.vertex_jobs.push(pe_render.VertexJob {
                 pipe:programs.normals,data:g.prepare,groups:(g.seat.count+63u32)/64u32
             })
         }
-        for g in m.device.crews[ci].garments {
+        for g in crews[ci].garments {
             let i = g.seat.fabric
             if !m.fabric[i].active { continue }
             g.coarse.wrap(mut living,programs)

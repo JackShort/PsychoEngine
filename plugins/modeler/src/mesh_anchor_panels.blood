@@ -1,0 +1,167 @@
+/// Map named panels through material splits and UV or normal seams. Work in
+/// source space only until the piece assignment and vertex span are known.
+namespace pe_modeler
+
+priv const ANCHOR_TRIANGLES:u64 = 8192u64
+priv const ANCHOR_CONTROLS:u64 = 3u64*ANCHOR_TRIANGLES
+
+priv fn anchor_ranges(v:std.json.Value,id:u32,mut owner:Vec<u32>,path:str) fails {pe_plugin.PluginError} {
+    let .Some(.List{items})=v.get_view("visualRanges") else {fail anchor_bad(path,"Give [first,count] spans of source positions.")}
+    if items.len()==0u64 {fail anchor_bad(path,"Include the visual vertices of this panel.")}
+    for i in 0..items.len() {
+        let .List{items:span}=items[i] else {fail anchor_bad("$path[$i]","Expected [first,count].")}
+        if span.len()!=2 {fail anchor_bad("$path[$i]","Expected [first,count].")}
+        let first=level_integer(span[0]) ?? owner.len()
+        let count=level_integer(span[1]) ?? 0u64
+        if count==0 || first+count>owner.len() {
+            fail anchor_bad("$path[$i]","Use a nonempty span inside the ${owner.len()} source positions.")
+        }
+        for j in first..(first+count) {
+            if owner[j]!=std.u32.MAX {fail anchor_bad("$path[$i]","Source position $j already belongs to panel ${owner[j]}.")}
+            owner[j]=id
+        }
+    }
+}
+
+/// An artist can split a corner for shading without splitting the cloth.
+/// Never silently weld two distinct authored positions by proximity.
+priv fn anchor_seams(row:AnchorSource,p:MeshPiece,file:art.ModelFile,start:u64,path:str,
+                     owner:[u32],mut panels:Vec<AnchorPanel>)->Vec<u32> fails {pe_plugin.PluginError} {
+    let first=Vec.filled<u32>(row.points,std.u32.MAX)
+    let previous=std.u32.MAX
+    let begin=0u64
+    for j in 0..row.source.len() {
+        let src=row.source[j].to_u64()
+        let id=owner[src]
+        if id==std.u32.MAX {fail anchor_bad(path,"Source position $src is visible on this material and belongs to no panel.")}
+        if id!=previous {
+            if j>0 {panels[previous.to_u64()].visual_ranges.push([begin.to_u32(),(j-begin).to_u32()])}
+            begin=j
+            previous=id
+        }
+        let v=file.stream.vertices[start+j]
+        if v.pos!=kernel.single.of(p.positions[j]).to_array() || v.joints!=p.joints[j] || v.weights!=p.weights[j] {
+            fail anchor_bad(path,"The cook changed the position or packed skin of source vertex $src.")
+        }
+        if first[src]==std.u32.MAX {first[src]=j.to_u32();continue}
+        let other=start+first[src].to_u64()
+        let base=file.stream.vertices[other]
+        if v.pos!=base.pos || v.joints!=base.joints || v.weights!=base.weights {
+            fail anchor_bad(path,"The two sides of source seam $src have different skin influences.")
+        }
+        if file.model.pieces[row.draw].morph is .Some(span) {
+            for t in 0..span.scales.len() {
+                let a=span.delta_at(file.stream,t,other.to_u32())
+                let b=span.delta_at(file.stream,t,(start+j).to_u32())
+                if a.position!=b.position {fail anchor_bad(path,"Morph $t separates the two sides of seam $src.")}
+            }
+        }
+    }
+    panels[previous.to_u64()].visual_ranges.push([begin.to_u32(),(row.source.len()-begin).to_u32()])
+    move first
+}
+
+priv fn anchor_grid(grid:std.json.Value,id:u64,owner:[u32],first:[u32],mut control:Vec<u32>,mut panel:AnchorPanel,
+                    mut total:u64,mut faces:u64,path:str) fails {pe_plugin.PluginError} {
+    anchor_fields(grid,path,["columns","vertices","reverse"])?
+    let .Some(cols)=grid.get_view("columns") else {fail anchor_bad("$path.columns","Give the number of controls per row.")}
+    let width=level_integer(cols) ?? 0u64
+    let .Some(.List{items})=grid.get_view("vertices") else {fail anchor_bad("$path.vertices","Give source indices in row-major order.")}
+    if width<2 || items.len()<2*width || items.len()%width!=0 {
+        fail anchor_bad(path,"Give at least two columns and two full rows of controls.")
+    }
+    let height=items.len()/width
+    total+=items.len()
+    faces+=2*(width-1)*(height-1)
+    if total>ANCHOR_CONTROLS || faces>ANCHOR_TRIANGLES {
+        fail anchor_bad(path,"The combined grids and direct panels exceed the piece limit of $ANCHOR_CONTROLS controls or $ANCHOR_TRIANGLES physical triangles.")
+    }
+    if grid.get_view("reverse") is .Some(b) && !(b is .Bool{..}) {
+        fail anchor_bad("$path.reverse","Expected true or false.")
+    }
+    let reverse=bool_arg(grid,"reverse",false)
+    for i in 0..items.len() {
+        let src=level_integer(items[i]) ?? owner.len()
+        if src>=owner.len() || owner[src]!=id.to_u32() {
+            fail anchor_bad("$path.vertices[$i]","Use a source position from this panel's visualRanges.")
+        }
+        if first[src]==std.u32.MAX {fail anchor_bad("$path.vertices[$i]","Source vertex $src was removed or belongs to another material.")}
+        if control[src]!=std.u32.MAX {fail anchor_bad("$path.vertices[$i]","Repeated control for source vertex $src.")}
+        control[src]=i.to_u32()
+        panel.vertices.push(first[src])
+    }
+    // a--b  The diagonal is always a to c. Flipping the winding
+    // d--c  never renumbers the pins or connects opposite edges.
+    for y in 0..(height-1) {
+        for x in 0..(width-1) {
+            let a=(y*width+x).to_u32()
+            let b=a+1u32
+            let d=a+width.to_u32()
+            let c=d+1u32
+            if reverse {
+                panel.triangles.push([a,d,c])
+                panel.triangles.push([a,c,b])
+            } else {
+                panel.triangles.push([a,b,c])
+                panel.triangles.push([a,c,d])
+            }
+        }
+    }
+}
+
+priv fn anchor_panels(v:std.json.Value,row:AnchorSource,p:MeshPiece,file:art.ModelFile,start:u64,reach:f32,path:str)->Vec<AnchorPanel> fails {pe_plugin.PluginError} {
+    let .Some(.List{items})=v.get_view("panels") else {fail anchor_bad(path,"Give the panels as a list.")}
+    if items.len()==0u64 || items.len()>ANCHOR_TRIANGLES {fail anchor_bad(path,"Each piece needs at least one panel and at most $ANCHOR_TRIANGLES physical triangles.")}
+    let owner=Vec.filled<u32>(row.points,std.u32.MAX)
+    let names=std.Set.with_capacity<str>(items.len())
+    let panels=Vec.with_capacity<AnchorPanel>(items.len())
+    let direct=Vec.with_capacity<bool>(items.len())
+    for i in 0..items.len() {
+        anchor_fields(items[i],"$path[$i]",["id","visualRanges","grid","pins","maxTravel"])?
+        let id=text_arg(items[i],"id") ?? ""
+        if id.trim().is_empty() || !names.insert(id.clone()) {fail anchor_bad("$path[$i].id","Give each panel a distinct name.")}
+        anchor_ranges(items[i],i.to_u32(),mut owner,"$path[$i].visualRanges")?
+        panels.push(AnchorPanel{id:move id})
+        direct.push(items[i].get_view("grid") is .None)
+    }
+    let first=anchor_seams(row,p,file,start,path,owner,mut panels)?
+    let control=Vec.filled<u32>(row.points,std.u32.MAX)
+    let total=0u64
+    let faces=0u64
+    // A direct panel follows ascending source id regardless of triangle,
+    // material or range order. Missing ids would silently renumber its pins.
+    for src in 0..row.points {
+        if owner[src]==std.u32.MAX {continue}
+        let id=owner[src].to_u64()
+        if !direct[id] {continue}
+        if first[src]==std.u32.MAX {fail anchor_bad("$path[$id]","Direct control $src was removed or belongs to another material.")}
+        total+=1
+        if total>ANCHOR_CONTROLS {fail anchor_bad("$path[$id]","A piece can have at most $ANCHOR_CONTROLS controls. Use a smaller grid.")}
+        control[src]=panels[id].vertices.len().to_u32()
+        panels[id].vertices.push(first[src])
+    }
+    for i in 0..items.len() {
+        if items[i].get_view("grid") is .Some(grid) {
+            anchor_grid(grid,i,owner,first,mut control,mut panels[i],mut total,mut faces,"$path[$i].grid")?
+        }
+    }
+    for i in 0..p.triangles.len() {
+        let tri=p.triangles[i]
+        let a=row.source[tri[0].to_u64()].to_u64()
+        let b=row.source[tri[1].to_u64()].to_u64()
+        let c=row.source[tri[2].to_u64()].to_u64()
+        if owner[a]!=owner[b] || owner[a]!=owner[c] {
+            fail anchor_bad(path,"Visual triangle $i crosses panel boundaries at source positions $a, $b and $c.")
+        }
+        let id=owner[a].to_u64()
+        if direct[id] {
+            faces+=1
+            if faces>ANCHOR_TRIANGLES {fail anchor_bad("$path[$id]","A piece can have at most $ANCHOR_TRIANGLES physical triangles. Use a smaller grid.")}
+            panels[id].triangles.push([control[a],control[b],control[c]])
+        }
+    }
+    for i in 0..items.len() {
+        anchor_limits(items[i],mut panels[i],file.stream,start,reach,"$path[$i]")?
+    }
+    move panels
+}

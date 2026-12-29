@@ -1,0 +1,89 @@
+/// One reusable staging area per device. Fit changes affect only the selected
+/// garment's physical rows. Its topology, constraint colours and bindings stay put.
+namespace pe_cloth
+
+struct ClothRefit {
+    nodes: Vec<SimNodeGpu> = []
+    edges: Vec<DistanceConstraintGpu> = []
+    bends: Vec<BendConstraintGpu> = []
+    words: Vec<ClothIndex> = []
+}
+
+fn ClothRefit.reserve(mut r: ClothRefit, s: XpbdClothSim) {
+    r.nodes.reserve(s.positions.len())
+    r.edges.reserve(s.distance_constraints.len())
+    r.bends.reserve(s.bend_constraints.len())
+    if s.params.self_collision { r.words.reserve(s.positions.len()*3u64) }
+    else if s.params.lra_tethers { r.words.reserve(s.positions.len()*2u64) }
+}
+
+fn ClothRefit.upload(mut r: ClothRefit, mut k: pe_render.Keeper, s: XpbdClothSim,
+    seat: view ClothSeat, shared: view ClothBuffers, gid: u32) fails { pe_gpu_abi.AbiError } {
+    let n = seat.count.to_u64()
+    let tethered = seat.tether_start != 0xffff_ffffu32
+    let material = seat.material_start != 0xffff_ffffu32
+    if s.positions.len() != n || s.prev_positions.len() != n || s.velocities.len() != n ||
+        s.pin_targets.len() != n || s.inv_masses.len() != n ||
+        s.distance_constraints.len() != seat.edge_count.to_u64() ||
+        s.bend_constraints.len() != seat.bend_count.to_u64() ||
+        s.params.self_collision != material || (material && s.rest_positions.len() != n) ||
+        s.params.lra_tethers != tethered || (tethered && s.tethers.len() != n) {
+        fail pe_gpu_abi.AbiError.InvalidLayout
+    }
+    let meta = ((gid << 8u32) | (s.params.layer & 255u32)).to_f32()
+    r.nodes.clear()
+    for i in 0u64..n { r.nodes.push(cloth_gpu_node(s,i,meta)) }
+    k.dev.queue_write_buffer(shared.nodes,seat.first*64u32,std.pod.vec_as_bytes<SimNodeGpu>(r.nodes))?
+    if seat.edge_count > 0u32 {
+        r.edges.clear()
+        for c in s.distance_constraints { r.edges.push(cloth_gpu_edge(c,seat.first)) }
+        k.dev.queue_write_buffer(shared.edges,seat.edge_start*32u32,std.pod.vec_as_bytes<DistanceConstraintGpu>(r.edges))?
+    }
+    if seat.bend_count > 0u32 {
+        r.bends.clear()
+        for c in s.bend_constraints { r.bends.push(cloth_gpu_bend(c,seat.first)) }
+        k.dev.queue_write_buffer(shared.bends,seat.bend_start*32u32,std.pod.vec_as_bytes<BendConstraintGpu>(r.bends))?
+    }
+    if material {
+        r.words.clear()
+        for p in s.rest_positions {
+            r.words.push(ClothIndex {word:std.f32.to_bits(p.x)})
+            r.words.push(ClothIndex {word:std.f32.to_bits(p.y)})
+            r.words.push(ClothIndex {word:std.f32.to_bits(p.z)})
+        }
+        k.dev.queue_write_buffer(shared.fans,seat.material_start*4u32,std.pod.vec_as_bytes<ClothIndex>(r.words))?
+    }
+    if tethered {
+        r.words.clear()
+        for th in s.tethers {
+            r.words.push(ClothIndex {word:cloth_gpu_anchor(th,seat.first)})
+            r.words.push(ClothIndex {word:std.f32.to_bits(th.max_distance)})
+        }
+        k.dev.queue_write_buffer(shared.fans,seat.tether_start*4u32,std.pod.vec_as_bytes<ClothIndex>(r.words))?
+    }
+}
+
+/// Every garment owns a fixed slot in the hash table even while it is hidden.
+/// Flip just its enabled word before the first hash pass of a visibility change.
+fn ClothRevision.layer(mut rev: ClothRevision, mut k: pe_render.Keeper, shared: view ClothBuffers,
+    table: u32, gid: u32, p: view ClothParams, enabled: bool, anchored: bool) fails { pe_gpu_abi.AbiError } {
+    if rev.enabled == enabled { return }
+    let flags = ClothIndex { word:cloth_layer_flags(p,enabled,anchored) }
+    let word = table + 1u32 + gid*4u32 + 3u32
+    k.dev.queue_write_buffer(shared.fans,word*4u32,std.pod.to_bytes<ClothIndex>(flags).view_of())?
+    rev.enabled = enabled
+}
+
+fn ClothRevision.update(mut rev: ClothRevision, mut k: pe_render.Keeper, mut refit: ClothRefit,
+    shared: view ClothBuffers, gid: u32, g: view GpuFabric, e: FabricMotion) fails { pe_gpu_abi.AbiError } {
+    if e.controls.len() != g.seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
+    let changed = rev.fit != e.fit_revision
+    if changed {
+        refit.upload(mut k,e.surface.sim,g.seat,shared,gid)?
+    }
+    if changed || rev.pose != e.pose_revision || e.restart {
+        k.dev.queue_write_buffer(g.rest,0u32,std.pod.vec_as_bytes<ClothVec4fGpu>(e.controls))?
+    }
+    rev.fit = e.fit_revision
+    rev.pose = e.pose_revision
+}

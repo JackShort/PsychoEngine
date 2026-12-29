@@ -54,7 +54,8 @@ priv fn mesh_empty_piece(name:str,node:u64,materials:kernel.Model,slot:u32,weigh
 }
 
 priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bones:u64,materials:kernel.Model,
-                   mut pieces:Vec<MeshPiece>,mut notices:Vec<str>,mut rig:world.Rig,mut allocated:u64) fails {pe_plugin.PluginError} {
+                   mut pieces:Vec<MeshPiece>,mut notices:Vec<str>,mut rig:world.Rig,mut allocated:u64,
+                   anchor:Option<str>,mut cloth:Vec<AnchorSource>) fails {pe_plugin.PluginError} {
     let known=["positions","triangles","normals","tangents","uvs","colors","joints","weights","materials","hard","crease","indices","uv","name","morphs"]
     let .Object{keys,..}=obj else {fail mesh_bad("A mesh is an object with lists.")}
     for k in 0..keys.len() {
@@ -98,6 +99,9 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
         .None=>[]
         _=>fail mesh_bad("morphs must be a list of named shapes.")
     }
+    // A seam may yield several render vertices for one material point.
+    // Preserve the source identity even on a cloth mesh without shapes.
+    let track=!targets.is_empty() || anchor is .Some(_)
     let original=Vec.new<Vec<u32>>()
     let assigned=mesh_indices(obj,"materials",0)?
     if !assigned.is_empty() && assigned.len()!=count/3 {
@@ -140,10 +144,11 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
             slots.insert(slot,seen.len())
             seen.push(Map.new<RawCorner,u32>())
             pieces.push(mesh_empty_piece(name,node,materials,slot,!skin.is_empty()))
-            if !targets.is_empty() {original.push([])}
+            if track {original.push([])}
         }
         let s=slots.get_cloned(slot) ?? 0u64
         let at=start+s
+        let indexed=!targets.is_empty() || (anchor is .Some(mat) && mat==pieces[at].material_name)
         let tri=[0u32;3]
         for i in 0..3 {
             let c=3*t+i
@@ -161,9 +166,9 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
                 for k in 0..3 {tangent[k]=kernel.round(kernel.clamp(mesh_value(tangents,c,v,k),-1.0,1.0)*127.0).to_i8()}
                 tangent[3]=if mesh_value(tangents,c,v,3)<0.0 {-127i8} else {127i8}
             }
-            // Coincident source points can separate under a morph. Winding
-            // and normal generation still use their shared rest position.
-            let point=if targets.is_empty() {points[v]} else {indices[c]}
+            // Shapes and independent panels may separate coincident source
+            // points. Winding and normals still use the shared rest pose.
+            let point=if indexed {indices[c]} else {points[v]}
             let corner=RawCorner{
                 point,normal:[mesh_bits(normal.x),mesh_bits(normal.y),mesh_bits(normal.z)],group,
                 color,uv:[coord[0].to_bits(),coord[1].to_bits()],tangent,joints:row.joints,weights:row.weights
@@ -172,7 +177,7 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
             tri[i]=pieces[at].positions.len().to_u32()
             seen[s].insert(corner,tri[i])
             pieces[at].positions.push(positions[v])
-            if !targets.is_empty() {original[s].push(indices[c])}
+            if indexed {original[s].push(indices[c])}
             pieces[at].normals.push(normal)
             if colors.width>0 {pieces[at].colors.push(color)}
             if uv.width>0 {pieces[at].uvs.push(coord)}
@@ -182,9 +187,22 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
         pieces[at].triangles.push(tri)
     }
     mesh_morphs(targets,n,node,start,original,mut rig,mut pieces,mut allocated)?
+    if anchor is .Some(material) {
+        let at=pieces.len()
+        for k in start..pieces.len() {
+            if pieces[k].material_name!=material {continue}
+            if at!=pieces.len() {fail anchor_bad("pieces[$node].anchoredCloth.material","Multiple draws of $name use $material.")}
+            at=k
+        }
+        if at==pieces.len() {fail anchor_bad("pieces[$node].anchoredCloth.material","No surviving triangles of $name use $material.")}
+        cloth.push(AnchorSource{node,draw:at,points:n,source:std.mem.take(mut original[at-start])})
+    }
 }
 
-priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(MeshSet,Vec<str>) fails {pe_plugin.PluginError} {
+priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>,mut cloth:Vec<AnchorSource>)->(MeshSet,Vec<str>) fails {pe_plugin.PluginError} {
+    if args.get_view("anchoredCloth") is .Some(_) {
+        fail anchor_bad("anchoredCloth","Put this field beside mesh on a named entry of pieces.")
+    }
     let winds=Vec.new<Option<MeshWind>>()
     let source=mesh_materials(args,mut winds)?
     let uv=text_arg(args,"uv")
@@ -194,14 +212,23 @@ priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(Mes
     let allocated=0u64
     match (args.get_view("mesh"),args.get_view("pieces")) {
         (.Some(v),.None)=>{
-            mesh_piece("mesh",v,uv,0,bones,source,mut pieces,mut notices,mut rig,mut allocated)?
+            mesh_piece("mesh",v,uv,0,bones,source,mut pieces,mut notices,mut rig,mut allocated,.None,mut cloth)?
             rig.nodes.push(world.RigNode{name:"mesh",parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
         }
         (.None,.Some(.List{items}))=>{
             for i in 0..items.len() {
                 let name=text_arg(items[i],"name") ?? "piece_${i+1}"
                 let .Some(v)=items[i].get_view("mesh") else {fail mesh_bad("pieces[$i] needs a mesh.")}
-                mesh_piece(name,v,uv,i,bones,source,mut pieces,mut notices,mut rig,mut allocated)?
+                let anchor:Option<str> = if items[i].get_view("anchoredCloth") is .Some(a) {
+                    if (text_arg(items[i],"name") ?? "").trim().is_empty() {
+                        fail anchor_bad("pieces[$i].name","Give the skinned garment an explicit node name.")
+                    }
+                    anchor_fields(a,"pieces[$i].anchoredCloth",["material","fitTargets","panels","params"])?
+                    let material=text_arg(a,"material") ?? ""
+                    if material.trim().is_empty() {fail anchor_bad("pieces[$i].anchoredCloth.material","Select a material by name.")}
+                    .Some(move material)
+                } else {.None}
+                mesh_piece(name,v,uv,i,bones,source,mut pieces,mut notices,mut rig,mut allocated,anchor,mut cloth)?
                 rig.nodes.push(world.RigNode{name,parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
             }
         }
