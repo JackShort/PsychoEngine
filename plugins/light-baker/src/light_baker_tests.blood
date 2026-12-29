@@ -1459,3 +1459,71 @@ test "w7_d1_cover_seams_neg_zero_and_degenerate_edge_and_worst_ties" {
     // Air probe multiplier matches Rust `air.rs::MORE = 4`.
     assert AIR_MORE_SAMPLES == 4u32
 }
+
+test "w7_polish_a_tight_part_texels_1867_and_exact_gbs1_stool_corners_probes_inside" {
+    let g = r#"{"schema":1,"id":"blight","name":"blight","scene":"main","seed":1,"tickLimit":3600,"rules":"game","environment":{"sun":[0.4,0.7,0.6],"sunStrength":4,"reflectionProbes":[{"id":"refl_0","center":[-1.2,1.5,0],"halfExtents":[1,1.3,1],"capture":[-1.2,1.5,0],"fade":0.1},{"id":"refl_1","center":[0,1.5,0],"halfExtents":[1,1.3,1],"capture":[0,1.5,0],"fade":0.1},{"id":"refl_2","center":[1.2,1.5,0],"halfExtents":[1,1.3,1],"capture":[1.2,1.5,0],"fade":0.1}]},"terrain":{"form":"flat","elevation":0,"water":"dry"}}"#
+    let ents = r##"{"id":"floor","name":"floor","components":{"Transform":{"translation":[0,-0.1,0]},"Visual":{"kind":"box","size":[6,0.2,6],"color":"#b8b0a4","roughness":0.85}}},{"id":"ceiling","name":"ceiling","components":{"Transform":{"translation":[0,3.1,0]},"Visual":{"kind":"box","size":[6,0.2,6],"color":"#d8d4cc","roughness":0.88}}},{"id":"wall_n","name":"wall_n","components":{"Transform":{"translation":[0,1.5,-3]},"Visual":{"kind":"box","size":[6,3,0.2],"color":"#c85a44","roughness":0.82}}},{"id":"wall_w","name":"wall_w","components":{"Transform":{"translation":[-3,1.5,0]},"Visual":{"kind":"box","size":[0.2,3,6],"color":"#4472a8","roughness":0.82}}},{"id":"stool","name":"stool","components":{"Transform":{"translation":[-0.8,0.3,0.5]},"Visual":{"kind":"box","size":[0.8,0.6,0.8],"color":"#907250","roughness":0.75}}},{"id":"lamp","name":"lamp","components":{"Transform":{"translation":[0,2.5,0]},"Light":{"color":"#ffe4b8","lumens":1200,"radius":5}}}"##
+    let s = make_scene_json(ents)
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 2u32, triangles: 65_536u32, edge: 4096u32 }
+    let sc = parse_scene_from_texts(g, s, ask)
+
+    // 1. Exact Rust tight part sizes & texel sum (`1867`) while keeping padded atlas `[28, 88]`.
+    assert sc.parts.len() == 5u64
+    std.test.assert_eq("atlas width", sc.light.size[0u64], 28u32)
+    std.test.assert_eq("atlas height", sc.light.size[1u64], 88u32)
+    let sum_texels: u64 = 0u64
+    for i in 0u64..sc.parts.len() {
+        let sz = sc.parts[i].block.size
+        sum_texels += sz[0u64].to_u64() * sz[1u64].to_u64()
+    }
+    std.test.assert_eq("tight total texels matches Rust", sum_texels, 1867u64)
+    std.test.assert_eq("stool tight size W", sc.parts[4u64].block.size[0u64], 13u32)
+    std.test.assert_eq("stool tight size H", sc.parts[4u64].block.size[1u64], 7u32)
+
+    // 2. `BakeScene.corners` preserves bit-exact stool corners (zero 1-ULP `v0 + (p1 - p0)` split)
+    //    and `GBS2` `encode_bake_scene_bin` roundtrips all 5 lit parts & 60 faces cleanly.
+    let bin = encode_bake_scene_bin(sc)
+    let .Ok(pkt) = decode_bake_scene_bin(bin.view_of()) else { assert false; return }
+    std.test.assert_eq("GBS2 parts len", pkt.parts.len(), 5u64)
+    std.test.assert_eq("GBS2 faces len", pkt.faces.len(), 60u64)
+    let stool_edges = std.Map.new<((u64, u32), (u64, u32)), i32>()
+    let stool_keys = Vec.new<((u64, u32), (u64, u32))>()
+    let stool_tris: u64 = 0u64
+    let vkey = |p: pe_math.Vec3| -> (u64, u32) {
+        let x = std.f32.to_bits(p.x + 0.0f32).to_u64()
+        let y = std.f32.to_bits(p.y + 0.0f32).to_u64()
+        let z = std.f32.to_bits(p.z + 0.0f32)
+        (x | (y << 32u64), z)
+    }
+    for i in 0u64..sc.tris.len() {
+        let tr = sc.tris[i]
+        if tr.part_idx != 4u32 { continue }
+        stool_tris += 1u64
+        let cs = sc.corners[i]
+        let ks: [(u64, u32); 3] = [vkey(cs[0u64]), vkey(cs[1u64]), vkey(cs[2u64])]
+        for k in 0u64..3u64 {
+            let a = ks[k]; let b = ks[(k + 1u64) % 3u64]
+            let fwd = if a.0 != b.0 { a.0 < b.0 } else { a.1 < b.1 }
+            let ek = if fwd { (a, b) } else { (b, a) }
+            let d = if fwd { 1i32 } else { -1i32 }
+            match stool_edges.get_cloned(ek) {
+                .Some(prev) => { let _ = stool_edges.insert(ek, prev + d) }
+                .None => { let _ = stool_edges.insert(ek, d); stool_keys.push(ek) }
+            }
+        }
+    }
+    std.test.assert_eq("stool triangle count", stool_tris, 12u64)
+    let open_edges: i32 = 0i32
+    for i in 0u64..stool_keys.len() {
+        let n = stool_edges.get_cloned(stool_keys[i]) ?? 0i32
+        open_edges += if n < 0i32 { -n } else { n }
+    }
+    std.test.assert_eq("stool exact corners open edges must be 0", open_edges, 0i32)
+
+    // 3. Air probe grid matches Rust (`2548` probes) and detects `probes.inside == 1` on moved stool!
+    let .Some(air) = plan_air_grid(sc.lit_bounds, 0.5f32) else { assert false; return }
+    std.test.assert_eq("air probe count", air.count(), 2548u64)
+    let tr = TraceOptions { samples: 4u32, bounces: 1u32, clamp: .None, seed: 0u32, smooth: 0u32, shared: false, probe_spacing: 0.5f32, reflection_edge: 0u32 }
+    let ar = bake_air_probes(sc, air, tr)
+    std.test.assert_eq("moved stool probes.inside matches Rust", ar.inside, 1u64)
+}

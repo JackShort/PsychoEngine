@@ -441,6 +441,9 @@ pub struct BakeBvh {
 
 pub struct BakeScene {
     pub tris: Vec<BakeTri>
+    /// Exact bit-preserved world-space corners `[p0, p1, p2]` parallel to `tris`,
+    /// preventing 1-ULP `v0 + (p1 - p0)` rounding drift in `path_scene_mark_bodies`.
+    pub corners: Vec<[pe_math.Vec3; 3]> = Vec.new<[pe_math.Vec3; 3]>()
     pub mats: Vec<BakeMat>
     pub bvh: BakeBvh
     pub compare_bvh: BakeBvh
@@ -747,6 +750,7 @@ pub fn extract_bake_scene(
 
     // Build all scene triangles (both lit parts and unlit static/moving parts) + CoverFaces
     let tris = Vec.new<BakeTri>()
+    let corners = Vec.new<[pe_math.Vec3; 3]>()
     let mats = Vec.new<BakeMat>()
     let parts = Vec.with_capacity<BakePart>(blocks.len())
     let scene_lo = pe_math.Vec3.splat(std.f32.MAX)
@@ -765,6 +769,8 @@ pub fn extract_bake_scene(
         let n_mat = normal_matrix(fit_m)
         let part_lo = pe_math.Vec3.splat(std.f32.MAX)
         let part_hi = pe_math.Vec3.splat(-std.f32.MAX)
+        let end_u: f32 = 0.0f32
+        let end_v: f32 = 0.0f32
         let faces = Vec.new<CoverFace>()
 
         let model_ref_opt: Option<view art.ModelFile> = match v.asset {
@@ -816,7 +822,10 @@ pub fn extract_bake_scene(
                     uv0, uv1, uv2
                     mat_idx, part_idx: bi.to_u32(), seat: [piece_i.to_u32(), ti.to_u32()], moving: false
                 })
+                corners.push([p0, p1, p2])
                 if c0 != NOWHERE && c1 != NOWHERE && c2 != NOWHERE {
+                    end_u = pe_math.f32_max(end_u, pe_math.f32_max(uv0[0u64], pe_math.f32_max(uv1[0u64], uv2[0u64])))
+                    end_v = pe_math.f32_max(end_v, pe_math.f32_max(uv0[1u64], pe_math.f32_max(uv1[1u64], uv2[1u64])))
                     faces.push(CoverFace { tri_id, uv: [uv0, uv1, uv2], corners: [p0, p1, p2] })
                 }
                 part_lo = part_lo.min(p0).min(p1).min(p2)
@@ -825,13 +834,26 @@ pub fn extract_bake_scene(
         }
         scene_lo = scene_lo.min(part_lo); scene_hi = scene_hi.max(part_hi)
         lit_lo = lit_lo.min(part_lo); lit_hi = lit_hi.max(part_hi)
+        // Match Rust `crates/render/src/path_tracer/bake.rs::parts`: store the tight UV
+        // extent `[ceil(max_u), ceil(max_v)]` (without trailing atlas margin) in `Part.size`
+        // while keeping `light.size` from `arrange_atlas` for padded page packing.
+        let tight_size: [u32; 2] = if !faces.is_empty() {
+            let wu = std.f32.ceil(end_u).to_u32()
+            let hv = std.f32.ceil(end_v).to_u32()
+            [
+                if wu > blocks[bi].size[0u64] { blocks[bi].size[0u64] } else { wu },
+                if hv > blocks[bi].size[1u64] { blocks[bi].size[1u64] } else { hv },
+            ]
+        } else {
+            blocks[bi].size
+        }
         parts.push(BakePart {
             block: Block {
                 entity: blocks[bi].entity.clone()
                 part: blocks[bi].part
                 slot: blocks[bi].slot
                 place: blocks[bi].place
-                size: blocks[bi].size
+                size: tight_size
                 charts: blocks[bi].charts
                 texels_per_meter: blocks[bi].texels_per_meter
                 digest: blocks[bi].digest.clone()
@@ -889,6 +911,7 @@ pub fn extract_bake_scene(
                 uv0: [0.0f32, 0.0f32], uv1: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32]
                 mat_idx, part_idx: unwrap.NONE_U32, moving: !pl.is_static
             })
+            corners.push([p0, p1, p2])
             if pl.is_static {
                 scene_lo = scene_lo.min(p0).min(p1).min(p2)
                 scene_hi = scene_hi.max(p0).max(p1).max(p2)
@@ -923,7 +946,7 @@ pub fn extract_bake_scene(
                 let p10 = pe_math.Vec3.new(x1, terrain.height(x1, z0), z0)
                 let p01 = pe_math.Vec3.new(x0, terrain.height(x0, z1), z1)
                 let p11 = pe_math.Vec3.new(x1, terrain.height(x1, z1), z1)
-                let emit_tri = |mut tris_ref: Vec<BakeTri>, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3| {
+                let emit_tri = |mut tris_ref: Vec<BakeTri>, mut corners_ref: Vec<[pe_math.Vec3; 3]>, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3| {
                     let e1 = b.sub(a); let e2 = c.sub(a)
                     let gn = e1.cross(e2).normalize_or_zero()
                     if gn.length_squared() > 0.01f32 {
@@ -932,10 +955,11 @@ pub fn extract_bake_scene(
                             uv0: [0.0f32, 0.0f32], uv1: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32]
                             mat_idx: t_mat, part_idx: unwrap.NONE_U32, moving: false
                         })
+                        corners_ref.push([a, b, c])
                     }
                 }
-                emit_tri(mut tris, p00, p01, p11)
-                emit_tri(mut tris, p00, p11, p10)
+                emit_tri(mut tris, mut corners, p00, p01, p11)
+                emit_tri(mut tris, mut corners, p00, p11, p10)
             }
         }
     }
@@ -1023,6 +1047,7 @@ pub fn extract_bake_scene(
 
     .Ok(BakeScene {
         tris: move tris
+        corners: move corners
         mats: move mats
         bvh: move bvh
         compare_bvh: move compare_bvh

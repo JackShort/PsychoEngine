@@ -175,3 +175,31 @@ test "Realtime subtitles share Cinema validation and return the original localiz
     let _ = p.present(end)?
     assert p.status().contains("\"subtitle\":null")
 }
+
+test "w7_polish_a_realtime_follow_actor_override_matches_rust_f32_presentation_bits" {
+    // Regression test for `s3_follow_actors_f32` parity with Rust `world/src/sequence.rs:834-849`
+    // + `aim.rs:251-269`: realtime `follow`/`lookAt` applies `shot.actors` overrides through
+    // `f32` `Presentation` -> `Mat4` before adding the `f64` shot track offset (`eye: [0, 0.8, 4.5]`).
+    let game = parse_json_str(r#"{"scene":"main","play":{"params":{},"triggers":{}}}"#)?
+    let authored = parse_json_str(r#"{"id":"main","entities":[{"id":"hero","components":{"Transform":{"translation":[0,1,0]}}}]}"#)?
+    let scene = CinemaScene.from_project_json(game, authored)?
+    let seq_text = r#"{
+        "version":1,"fps":[24,1],"title":"WasmSeqBench",
+        "shots":[
+            {
+                "id":"s3","range":[0,60],"startTick":450,"speed":1,
+                "follow":"hero","lookAt":"hero",
+                "tracks":{"eye":[0,0.8,4.5],"focalMm":60,"aperture":1.8},
+                "actors":{"hero":{"tracks":{"translation":{"interpolation":"cubic","keys":[{"frame":0,"value":[-2,1,-1.5]},{"frame":60,"value":[4,1,2]}]}}}}
+            }
+        ]
+    }"#
+    let p = SequencePlayer.load(move scene, game, seq_text)?
+    let f = p.seek(1.0)?
+    let _ = p.present(f)?
+    let cam = parse_json_str(p.camera)?
+    let eye = jread_vec3_f64(cam, "eye", [0.0, 0.0, 0.0], "camera")?
+    let ez_bits = std.f32.to_bits(eye[2u64].to_f32())
+    // Exact Rust IEEE-754 bits `0x40402f42` (3.0028844f32), NOT `0x40402f41` from unquantized f64 add.
+    std.test.assert_eq("s3[0].camera.eye[2] f32 bits match Rust", ez_bits, 0x4040_2f42u32)
+}

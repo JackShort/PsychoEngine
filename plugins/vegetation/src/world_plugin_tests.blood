@@ -877,3 +877,24 @@ test "vegetation_strict_activation_book_dirty_and_zero_clone_tick_parity" {
     }
     std.test.assert_eq("vegetation per-tick allocs O(1) in terrain brushes (zero clone_terrain)", tick_allocs[0u64], tick_allocs[1u64])
 }
+
+test "w7_polish_a_hills_plot_authored_pos_uses_project_position_matching_rust" {
+    // Match Rust `plugins/vegetation/src/sim.rs:137,145,155`: entity authored_pos uses
+    // `project.position(e)` (NOT `position_on_ground(e, terrain)`). On hilly terrain where
+    // `terrain.height(2, -3) != 0`, `authored_pos[1]` must remain `0.0` so PEVG snapshots
+    // and world digests match Rust bit-for-bit.
+    let game_json = r#"{"schema":1,"id":"vhill","name":"vhill","scene":"main","seed":7,"tickLimit":100,"rules":"game","environment":{},"terrain":{"form":"hills","elevation":0,"relief":4,"water":"dry"},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"calendar":{"day":145,"interval":15,"days":7}}}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,10,22]},"Camera":{"target":[0,1.5,0],"fov":52}}},{"id":"p1","name":"p1","components":{"Transform":{"translation":[2,0,-3]},"PluginData":{"vegetation.Plot":{"stable":11,"guild":1,"initial":0.5}}}}]}"#
+    let proj = make_veg_world_project(game_json, scene_json)
+    let terrain = proj.game.terrain_or_default()
+    let ground_y = terrain.height(2.0f32, -3.0f32)
+    assert std.f32.abs(ground_y) > 0.01f32
+
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVegetation.new(), 7u32) else {
+        assert false; return
+    }
+    let .Some(vst) = run.plugins.veg else { assert false; return }
+    let .Some(reg) = vst.vegetation.roster.get_view("p1") else { assert false; return }
+    std.test.assert_eq("plot authored_pos.y equals authored translation.y (not +terrain.height)", reg.authored_pos[1u64], 0.0f32)
+    assert run.step_n(5u32) is .Ok(_)
+}

@@ -1319,3 +1319,28 @@ test "gpu_limits_clamp_slots_and_wgsl_particles_synced" {
     assert lim256 == 2_097_152u32
     assert lim256 < PLAN_MAX_SLOTS
 }
+
+test "w7_polish_a_vfx_sheet_profile_and_serde_f32_as_f64_parity" {
+    let sh_res = cook_handle("sheet", parse_json_str("{\"preset\":\"campfire\"}")?)?
+    let rep = jget_or_null(sh_res, "report")
+    let prev = jget_or_null(rep, "preview")
+    // 1. Default profile is always emitted as "standard" matching Rust `cook/sheet.rs:88-93`
+    std.test.assert_eq("campfire sheet default profile", jget_or_null(prev, "profile").as_str().unwrap_or(""), "standard")
+    // 2. "compact" accepted; non-standard/compact tiers rejected with exact Rust error
+    let sh_cmp = cook_handle("sheet", parse_json_str("{\"preset\":\"campfire\",\"profile\":\"compact\"}")?)?
+    std.test.assert_eq("campfire sheet compact profile", jget_or_null(jget_or_null(jget_or_null(sh_cmp, "report"), "preview"), "profile").as_str().unwrap_or(""), "compact")
+    match try cook_handle("sheet", parse_json_str("{\"preset\":\"campfire\",\"profile\":\"ultra\"}")?) {
+        .Err(VfxError { message }) => std.test.assert_eq("invalid sheet profile error", message, "expected standard or compact")
+        .Ok(_) => assert false
+    }
+    // 3. Report f32 values serialize via `f32 as f64` (`fmt_serde_f64`) matching Rust `serde_json::json!`
+    let p0 = jarr_at(jget_or_null(rep, "parameters"), 0u64)
+    let def0 = jarr_at(jget_or_null(p0, "default"), 0u64)
+    std.test.assert_eq("campfire param0 default[0] serde f64 text", jencode(def0), "0.949999988079071")
+    // 4. Full canonical report SHA-256 matches Rust `/tmp/pe-rust-bench` byte-for-byte!
+    std.test.assert_eq(
+        "campfire vfx.sheet canonical report SHA-256 matches Rust",
+        doc_digest(rep),
+        "4287d320b03e5034f4c42a0755f558cbe7d3e31b4ec83d32d2bc330f6928adc9",
+    )
+}

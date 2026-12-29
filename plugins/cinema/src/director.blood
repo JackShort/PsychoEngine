@@ -803,7 +803,7 @@ priv fn blend_cinema_actor_pose(
 }
 
 @deterministic
-pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64) -> Pose fails { CinemaError } {
+pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64, live: bool = false) -> Pose fails { CinemaError } {
     if t.rig_targets.get_view(id) is .Some(rt) {
         let .Some(am) = t.catalog.actors.get_view(rt.entity) else {
             fail cin_err("binding ${id} has no bound actor model for ${rt.entity}")
@@ -896,6 +896,16 @@ pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64) -> Pose f
         return anchor
     }
     let (shape, pose) = t.subject(id, raw, shot, frame)?
+    if live {
+        // Realtime `SequencePlayer` (`world/src/sequence.rs::evaluate` + `aim.rs::spot`)
+        // applies `shot.actors` overrides onto `f32` `Presentation` -> `Mat4` before
+        // transforming the binding offset back to `DVec3`.
+        let q32 = pe_math.Quat.from_array([pose.q.x.to_f32(), pose.q.y.to_f32(), pose.q.z.to_f32(), pose.q.w.to_f32()]).normalize()
+        let m = pe_math.Mat4.from_scale_rotation_translation(pose.scale.as_vec3(), q32, pose.at.as_vec3())
+        let anchor = Pose.from_mat4(m)
+        anchor.at = m.transform_point3(shape.anchor.as_vec3()).as_dvec3()
+        return anchor
+    }
     pose.at = pose.transform(shape.anchor)
     pose
 }
@@ -1144,9 +1154,10 @@ priv fn Director.resolve_position(
     bind_id: Option<str>,
     track_name: str,
     base: pe_math.DVec3,
+    live: bool = false,
 ) -> pe_math.DVec3 fails { CinemaError } {
     if bind_id is .Some(id) {
-        let binding = d.take.anchor(id, raw, shot, frame)?
+        let binding = d.take.anchor(id, raw, shot, frame, live)?
         let v = shot.vector(track_name, frame, pe_math.DVec3.zero())
         let at = binding.at.add(if shot.local { binding.q.mul_vec3(v) } else { v })
         let sum: f64 = 1.0
@@ -1168,7 +1179,7 @@ priv fn Director.resolve_position(
                 let t = shot.time(d.seq, f + 0.5)
                 let t_tick = std.f64.ceil(t).to_u32()
                 if !d.take.continuous(tick, t_tick) { continue }
-                let p = d.take.anchor(id, t, shot, f)?
+                let p = d.take.anchor(id, t, shot, f, live)?
                 let pt = p.at.add(if shot.local { p.q.mul_vec3(v) } else { v }).add(d.take.moved(t_tick, tick))
                 at = at.add(pt.scale(weight))
                 sum = sum + weight
@@ -1238,8 +1249,8 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64, live:
         opening_fov = fov_f32.to_f64()
         focal = 0.5 * sensor_height / ((seq.crop[3u64] - seq.crop[1u64]) * std.f64.tan(0.5 * f64_to_radians(fov_f32.to_f64())))
     }
-    eye = d.resolve_position(shot, frame, raw, tick, shot.follow, "eye", eye)?
-    target = d.resolve_position(shot, frame, raw, tick, shot.look_at, "target", target)?
+    eye = d.resolve_position(shot, frame, raw, tick, shot.follow, "eye", eye, live)?
+    target = d.resolve_position(shot, frame, raw, tick, shot.look_at, "target", target, live)?
     let env = match d.take.rows[tick.to_u64()].weather {
         .Some(w) => w
         .None => d.scene.weather
