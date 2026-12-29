@@ -15,6 +15,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import cross_build as cross
+import vc_runtime
 import wasm_stage
 
 MAC_ARM, LINUX_X64, LINUX_ARM64, WIN, WASM = cross.TARGETS
@@ -150,6 +151,12 @@ class CrossBuild(unittest.TestCase):
             self.assertEqual(wasm_plan["package"], "web")
             self.assertEqual(wasm_plan["entry"], "player-web")
             self.assertEqual(wasm_plan["tools"]["wasmLd"], "/opt/homebrew/bin/tool")
+        with mock.patch.object(cross.release_env, "tool_environment", return_value=self.tool_env()), \
+             mock.patch.object(cross, "host_target", return_value=WIN), \
+             mock.patch.object(cross, "read", return_value="blood 0.0.26"):
+            native_win = cross.plan(self.options(WIN, "--package", "desktop"))
+            self.assertEqual(native_win["triple"], "x86_64-pc-windows-msvc")
+            self.assertNotIn("--target", native_win["command"])
         with self.assertRaises(SystemExit):
             cross.parse(["--target", LINUX_X64, "--output", "x", "--check", "--dry-run"])
 
@@ -228,6 +235,26 @@ class CrossBuild(unittest.TestCase):
         path.write_bytes(body)
         with self.assertRaisesRegex(ValueError, "compiler runtime"):
             inspect_binary(WIN, path)
+        # Approved VC++ CRT DLL is refused when missing beside the binary, allowed when bundled beside it.
+        struct.pack_into("<H", body, 88 + 70, 0x160)
+        body[512:544] = b"VCRUNTIME140.dll\0" + bytes(15)
+        # Also include KERNEL32.dll so system import check passes.
+        struct.pack_into("<II", body, 88 + 120, 0x1000, 60)
+        struct.pack_into("<I", body, 384 + 20 + 12, 0x10a0)
+        body[544:557] = b"KERNEL32.dll\0"
+        path.write_bytes(body)
+        with self.assertRaisesRegex(ValueError, "Unsatisfied compiler runtime DLL: vcruntime140.dll"):
+            inspect_binary(WIN, path)
+        write_pe(self.root / "vcruntime140.dll", dll=True)
+        info = inspect_binary(WIN, path)
+        self.assertEqual(info["libraries"], ["kernel32.dll", "vcruntime140.dll"])
+        self.assertEqual(info["bundledRuntime"], ["vcruntime140.dll"])
+        # Debug VC++ CRT DLLs are ALWAYS refused even if present beside the binary.
+        body[512:544] = b"VCRUNTIME140D.dll\0" + bytes(14)
+        path.write_bytes(body)
+        write_pe(self.root / "vcruntime140d.dll", dll=True)
+        with self.assertRaisesRegex(ValueError, "Unsatisfied compiler runtime DLL: vcruntime140d.dll"):
+            inspect_binary(WIN, path)
 
     @unittest.skipIf(os.name == "nt", "fcntl flock lock test requires POSIX")
     def test_lock_excludes_the_second_writer(self):
@@ -266,6 +293,31 @@ class CrossBuild(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"old application")
 
 
+def _find_bundled_dll(folder, lower_name):
+    direct = folder / lower_name
+    if direct.is_file():
+        return direct
+    for entry in folder.iterdir():
+        if entry.is_file() and entry.name.lower() == lower_name:
+            return entry
+    return None
+
+
+def _is_valid_x64_dll(path):
+    raw = path.read_bytes()
+    if len(raw) < 64 or raw[:2] != b"MZ":
+        return False
+    pe = struct.unpack_from("<I", raw, 60)[0]
+    if pe + 26 > len(raw):
+        return False
+    hdr = raw[pe:pe + 26]
+    return (
+        hdr[:6] == b"PE\x00\x00\x64\x86"
+        and hdr[24:] == b"\x0b\x02"
+        and (struct.unpack_from("<H", hdr, 22)[0] & 0x2002) == 0x2002
+    )
+
+
 def windows_linkage(binary):
     """Inspect compiler runtime imports and linker flags in our PE32+ builds."""
     data = binary.read_bytes()
@@ -285,21 +337,58 @@ def windows_linkage(binary):
     base = offset(directory)
     cross.require(0 < length <= 65536 and base + length <= len(data), "Bad PE imports")
     dlls = set()
+    bundled_runtime = []
     for pos in range(base, base + length - 19, 20):
         name = struct.unpack_from("<I", data, pos + 12)[0]
         if not name:
             break
         start = offset(name)
         lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
-        cross.require(
-            not lib.startswith(("libgcc", "libstdc++", "libwinpthread", "libc++", "vcruntime", "msvcp")),
-            "Unsatisfied compiler runtime DLL: " + lib,
-        )
         dlls.add(lib)
+
+    # Also read delay-load imports (data directory 13, e.g. SDL3.dll) when present.
+    num_dirs = struct.unpack_from("<I", data, header + 108)[0]
+    if num_dirs > 13 and header + 112 + 14 * 8 <= len(data):
+        ddir, dlen = struct.unpack_from("<II", data, header + 112 + 13 * 8)
+        if ddir and dlen:
+            dbase = offset(ddir)
+            dlimit = min(len(data), dbase + max(dlen, 32))
+            pos = dbase
+            while pos + 32 <= dlimit:
+                attrs, name_rva = struct.unpack_from("<II", data, pos)
+                if not name_rva:
+                    break
+                if attrs & 1:
+                    start = offset(name_rva)
+                    lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
+                    dlls.add(lib)
+                pos += 32
+
+    for lib in sorted(dlls):
+        if lib.startswith(("libgcc", "libstdc++", "libwinpthread", "libc++")):
+            raise ValueError("Unsatisfied compiler runtime DLL: " + lib)
+        if vc_runtime.is_vc_family(lib):
+            cross.require(lib in vc_runtime.ALLOWED_DLLS, "Unsatisfied compiler runtime DLL: " + lib)
+            beside = _find_bundled_dll(binary.parent, lib)
+            cross.require(
+                beside is not None and _is_valid_x64_dll(beside),
+                "Unsatisfied compiler runtime DLL: " + lib,
+            )
+            bundled_runtime.append(lib)
+        elif not vc_runtime.is_windows_builtin(lib):
+            beside = _find_bundled_dll(binary.parent, lib)
+            cross.require(
+                beside is not None and _is_valid_x64_dll(beside),
+                "Missing bundled runtime DLL beside executable: " + lib,
+            )
+
     cross.require("kernel32.dll" in dlls, "Missing system imports")
     flags = struct.unpack_from("<H", data, header + 70)[0]
     cross.require(flags & 0x160 == 0x160, "Expected high-entropy ASLR, dynamic base and NX")
-    return dict(libraries=sorted(dlls), highEntropy=True, dynamicBase=True, nx=True)
+    result = dict(libraries=sorted(dlls), highEntropy=True, dynamicBase=True, nx=True)
+    if bundled_runtime:
+        result["bundledRuntime"] = bundled_runtime
+    return result
 
 
 def inspect_binary(name, path):

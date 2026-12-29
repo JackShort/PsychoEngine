@@ -163,6 +163,8 @@ def plan(args):
         bin_name += ".exe"
 
     host = host_target()
+    if args.target == "windows-x64" and host == "windows-x64":
+        triple = "x86_64-pc-windows-msvc"
     tools = {
         "venom": read([venom, "--version"], env=env),
         "venomBin": venom,

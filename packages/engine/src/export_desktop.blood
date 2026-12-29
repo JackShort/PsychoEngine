@@ -419,8 +419,10 @@ priv const PE_RT_GROUP_ICON: u32 = 14u32
 priv const PE_RT_VERSION: u32 = 16u32
 priv const PE_RT_MANIFEST: u32 = 24u32
 priv const PE_LANG_ENGLISH: u32 = 0x0409u32
+priv const PE_DIR_IMPORTS: u64 = 1u64
 priv const PE_DIR_RESOURCES: u64 = 2u64
 priv const PE_DIR_CERTIFICATES: u64 = 4u64
+priv const PE_DIR_DELAY_IMPORTS: u64 = 13u64
 
 priv fn pe_u16(b: [u8], at: u64) -> Option<u16> {
     if at + 2u64 > b.len() { return .None }
@@ -553,6 +555,101 @@ priv fn pe_mapped_slice(hdr: PeHeader, data: [u8], rva: u32) -> Option<(u64, u64
         }
     }
     .None
+}
+
+priv fn pe_read_cstr_lower(hdr: PeHeader, data: [u8], rva: u32) -> Option<str> {
+    let (off, end) = pe_mapped_slice(hdr, data, rva)?
+    let limit = if off + 260u64 < end { off + 260u64 } else { end }
+    let pos = off
+    while pos < limit && data[pos] != 0u8 { pos += 1u64 }
+    if pos == off || pos >= limit { return .None }
+    .Some(ascii_lower(std.text.from_utf8_lossy(data[off..pos])))
+}
+
+/// Reads standard and delay-load PE32+ imported DLL names (lowercase, sorted, deduplicated).
+/// Minimal header-only synthetic binaries with zero sections return an empty list.
+priv fn pe_imported_dlls(data: [u8]) -> Result<Vec<str>, EngineFault> {
+    let hdr = match read_pe_header(data) {
+        .Ok(h) => h
+        .Err(f) => {
+            if data.len() >= 64u64 {
+                if pe_u32(data, 60u64) is .Some(pe32) {
+                    if pe_u16(data, pe32.to_u64() + 6u64) == .Some(0u16) {
+                        return .Ok(Vec.new<str>())
+                    }
+                }
+            }
+            return .Err(f)
+        }
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    let (imp_rva, imp_sz) = pe_directory(hdr, data, PE_DIR_IMPORTS)
+    if imp_rva != 0u32 && imp_sz != 0u32 {
+        let .Some((base, end)) = pe_mapped_slice(hdr, data, imp_rva) else {
+            return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped import table"))
+        }
+        let max_end = base + imp_sz.to_u64()
+        let limit = if max_end > base && max_end < end { max_end } else { end }
+        let pos = base
+        while pos + 20u64 <= limit {
+            let w0 = pe_u32(data, pos) ?? 0u32
+            let w1 = pe_u32(data, pos + 4u64) ?? 0u32
+            let w2 = pe_u32(data, pos + 8u64) ?? 0u32
+            let name_rva = pe_u32(data, pos + 12u64) ?? 0u32
+            let w4 = pe_u32(data, pos + 16u64) ?? 0u32
+            if w0 == 0u32 && w1 == 0u32 && w2 == 0u32 && name_rva == 0u32 && w4 == 0u32 { break }
+            if name_rva != 0u32 {
+                let .Some(dll) = pe_read_cstr_lower(hdr, data, name_rva) else {
+                    return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped import name"))
+                }
+                let _ = seen.insert(dll, true)
+            }
+            pos += 20u64
+        }
+    }
+    let (dimp_rva, dimp_sz) = pe_directory(hdr, data, PE_DIR_DELAY_IMPORTS)
+    if dimp_rva != 0u32 && dimp_sz != 0u32 {
+        let .Some((base, end)) = pe_mapped_slice(hdr, data, dimp_rva) else {
+            return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped delay-import table"))
+        }
+        let max_end = base + dimp_sz.to_u64()
+        let limit = if max_end > base && max_end < end { max_end } else { end }
+        let pos = base
+        while pos + 32u64 <= limit {
+            let attrs = pe_u32(data, pos) ?? 0u32
+            let name_rva = pe_u32(data, pos + 4u64) ?? 0u32
+            if name_rva == 0u32 { break }
+            if (attrs & 1u32) != 0u32 {
+                let .Some(dll) = pe_read_cstr_lower(hdr, data, name_rva) else {
+                    return .Err(EngineFault.new("invalid_player", "the Windows binary has an unmapped delay-import name"))
+                }
+                let _ = seen.insert(dll, true)
+            }
+            pos += 32u64
+        }
+    }
+    .Ok(seen.keys_cloned())
+}
+
+/// Official Microsoft Visual C++ 14.x non-debug redistributable CRT DLLs eligible for app-local staging.
+priv fn is_approved_vc_runtime_dll(lower: str) -> bool {
+    lower == "concrt140.dll"
+        || lower == "msvcp140.dll"
+        || lower == "msvcp140_1.dll"
+        || lower == "msvcp140_2.dll"
+        || lower == "msvcp140_atomic_wait.dll"
+        || lower == "msvcp140_codecvt_ids.dll"
+        || lower == "vcruntime140.dll"
+        || lower == "vcruntime140_1.dll"
+        || lower == "vcruntime140_threads.dll"
+}
+
+priv fn is_vc_runtime_family(lower: str) -> bool {
+    lower.starts_with("msvcp")
+        || lower.starts_with("vcruntime")
+        || lower.starts_with("concrt")
+        || lower.starts_with("vccorlib")
+        || lower.starts_with("ucrtbased")
 }
 
 /// Resource ID: either a UTF-16 string name (sorts before numeric IDs) or a 32-bit integer ID.
@@ -998,6 +1095,24 @@ priv fn build_win_version_info(brand: WindowsBrand) -> Vec<u8> {
     pe_ver_block("VS_VERSION_INFO", fixed.view_of(), false, top_children)
 }
 
+priv fn ensure_segment_heap_manifest(raw: [u8]) -> Vec<u8> {
+    if bytes_contains_ascii(raw, ">SegmentHeap<") {
+        let out = Vec.with_capacity<u8>(raw.len())
+        out.push_bytes(raw)
+        return move out
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let heap_tag = "<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>"
+    if text.contains("</windowsSettings>") {
+        return std.bytes.of_str(text.replace("</windowsSettings>", "  ${heap_tag}\n    </windowsSettings>"))
+    }
+    if text.contains("</assembly>") {
+        let block = "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      ${heap_tag}\n    </windowsSettings>\n  </application>\n</assembly>"
+        return std.bytes.of_str(text.replace("</assembly>", block))
+    }
+    std.bytes.of_str(WINDOWS_PLAYER_MANIFEST_XML)
+}
+
 /// Appends a branded PE32+ `.rsrc` section containing 9 `RT_ICON`s (16..256px, 256 as PNG),
 /// `RT_GROUP_ICON`, UTF-16LE `VS_VERSION_INFO`, and `SegmentHeap` `RT_MANIFEST`, renaming any
 /// pre-existing `.rsrc` to `.oldrsrc` without touching code or data (`desktop/windows.rs::branded` 1:1).
@@ -1015,9 +1130,15 @@ pub fn brand_windows_pe(player: [u8], brand: WindowsBrand) -> Result<Vec<u8>, En
         if !lf.kind.is_name && (lf.kind.number == PE_RT_ICON || lf.kind.number == PE_RT_GROUP_ICON || lf.kind.number == PE_RT_VERSION) {
             continue
         }
-        if !lf.kind.is_name && lf.kind.number == PE_RT_MANIFEST { has_manifest = true }
-        let dcopy = Vec.with_capacity<u8>(lf.data.len())
-        dcopy.push_bytes(lf.data.view_of())
+        let is_manifest = !lf.kind.is_name && lf.kind.number == PE_RT_MANIFEST
+        if is_manifest { has_manifest = true }
+        let dcopy = if is_manifest {
+            ensure_segment_heap_manifest(lf.data.view_of())
+        } else {
+            let c = Vec.with_capacity<u8>(lf.data.len())
+            c.push_bytes(lf.data.view_of())
+            move c
+        }
         leaves.push(PeResLeaf {
             kind: lf.kind.clone_id()
             name: lf.name.clone_id()
@@ -1302,6 +1423,43 @@ priv fn open_verified_player(
         }
         // Stage SDL3.dll beside exported Windows games: prefer the copy staged next to the player
         // binary, falling back to `ffi/sdl3/vendor/<target>/lib/SDL3.dll` in `engine_home`.
+        let player_imports = pe_imported_dlls(bytes.view_of())?
+        let imports_sdl3 = false
+        let vc_queue = Vec.new<str>()
+        let vc_seen = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..player_imports.len() {
+            let imp = player_imports[i]
+            if imp == "sdl3.dll" { imports_sdl3 = true }
+            if is_approved_vc_runtime_dll(imp) {
+                if !vc_seen.contains(imp) {
+                    let _ = vc_seen.insert(imp.clone(), true)
+                    vc_queue.push(imp.clone())
+                }
+            } else if is_vc_runtime_family(imp) {
+                return .Err(EngineFault.new("invalid_player", "'${path}' imports unsupported Visual C++ runtime library '${imp}'"))
+            }
+        }
+        let receipt_vc_shas = pe_codec.SortedMap.new<str>()
+        if receipt.get_view("runtimeDlls") is .Some(rdeps) {
+            let .Object { keys, values } = rdeps else {
+                return .Err(EngineFault.new("invalid_player", "invalid Windows runtime library list"))
+            }
+            for i in 0u64..keys.len() {
+                let k = ascii_lower(keys[i])
+                if !is_approved_vc_runtime_dll(k) {
+                    return .Err(EngineFault.new("invalid_player", "unapproved Windows runtime library '${keys[i]}'"))
+                }
+                let .Some(s) = values[i].as_str() else {
+                    return .Err(EngineFault.new("invalid_player", "invalid hash for Windows runtime library '${keys[i]}'"))
+                }
+                let _ = receipt_vc_shas.insert(k.clone(), s.clone())
+                if !vc_seen.contains(k) {
+                    let _ = vc_seen.insert(k.clone(), true)
+                    vc_queue.push(k)
+                }
+            }
+        }
+
         let sdl_name = "SDL3.dll"
         let sdl_beside = "${folder}/${sdl_name}"
         let sdl_vendor = "${engine_home}/ffi/sdl3/vendor/${target.label()}/lib/${sdl_name}"
@@ -1322,6 +1480,54 @@ priv fn open_verified_player(
                 _ => return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
             }
             extras.push((sdl_name.clone(), move sdata))
+        } else if imports_sdl3 {
+            return .Err(EngineFault.new("invalid_player", "'${path}' requires 'SDL3.dll', which is missing beside the player"))
+        }
+
+        // Stage required Microsoft Visual C++ Redistributable runtime DLLs (transitive closure),
+        // validating PE32+ DLL headers and failing loudly if any imported CRT DLL is missing.
+        let staged_vc = pe_codec.SortedMap.new<Vec<u8>>()
+        let qi: u64 = 0u64
+        while qi < vc_queue.len() {
+            let rname = vc_queue[qi].clone()
+            qi += 1u64
+            let rpath = "${folder}/${rname}"
+            let rdata = std.sys.Fs.read(rpath) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "'${path}' requires the Visual C++ runtime library '${rname}', which is missing beside the player. Rebuild with scripts/native.sh"))
+            }
+            match identify_binary(rdata.view_of()) {
+                .Some((dt, true)) => {
+                    if dt != target {
+                        return .Err(EngineFault.new("invalid_player", "'${rpath}' is not a ${target.label()} library"))
+                    }
+                }
+                _ => return .Err(EngineFault.new("invalid_player", "'${rpath}' is not a ${target.label()} library"))
+            }
+            if receipt_vc_shas.get_view(rname) is .Some(expected_sha) {
+                if pe_codec.sha256(rdata.view_of()) != expected_sha.to_owned() {
+                    return .Err(EngineFault.new("invalid_player", "'${rname}' differs from the player build receipt"))
+                }
+            }
+            let r_imports = pe_imported_dlls(rdata.view_of())?
+            for ri in 0u64..r_imports.len() {
+                let rimp = r_imports[ri]
+                if is_approved_vc_runtime_dll(rimp) {
+                    if !vc_seen.contains(rimp) {
+                        let _ = vc_seen.insert(rimp.clone(), true)
+                        vc_queue.push(rimp.clone())
+                    }
+                } else if is_vc_runtime_family(rimp) {
+                    return .Err(EngineFault.new("invalid_player", "'${rname}' imports unsupported Visual C++ runtime library '${rimp}'"))
+                }
+            }
+            let _ = staged_vc.insert(rname.clone(), move rdata)
+        }
+        for vi in 0u64..staged_vc.len() {
+            if staged_vc.key_at(vi) is .Some(vk) && staged_vc.val_at_view(vi) is .Some(vv) {
+                let copy = Vec.with_capacity<u8>(vv.len())
+                copy.push_bytes(vv.view_of())
+                extras.push((vk.to_owned(), move copy))
+            }
         }
     }
 
@@ -1538,6 +1744,13 @@ priv fn load_and_validate_native_icon(
     }
 }
 
+priv fn check_host_can_export_target(target: DesktopTarget) -> Result<(), EngineFault> {
+    if std.os.target_os() == 2u8 && target.os != .Windows {
+        return .Err(EngineFault.new("invalid_request", "a ${target.label()} export needs file permissions that Windows does not keep. Export it on a ${target.label()} machine (macOS or Linux)"))
+    }
+    .Ok(())
+}
+
 priv fn export_native_from_web_dir_into(
     web_dir: str,
     write_dir: str,
@@ -1571,9 +1784,7 @@ priv fn export_native_from_web_dir_into(
     if app_bundle && target.os != .Macos {
         return .Err(EngineFault.new("invalid_request", "an application bundle is for macOS. Export ${target.label()} without app"))
     }
-    if std.os.target_os() == 2u8 && target.os != .Windows {
-        return .Err(EngineFault.new("invalid_request", "a ${target.label()} export needs file permissions that Windows does not keep. Export it on macOS or Linux"))
-    }
+    check_host_can_export_target(target)?
 
     let world_item: Option<std.json.Value> = match sealed_files.get_view("world.json") {
         .Some(v) => .Some(v.to_owned())
@@ -1786,7 +1997,7 @@ priv fn export_native_from_web_dir_into(
         std.sys.Fs.write("${programs_dir}/${ename}", ebuf) catch {
             _ => return .Err(EngineFault.new("io_error", "cannot write extra '${ename}'"))
         }
-        if ename != "SDL3.dll" {
+        if ename == "dxcompiler.dll" || ename == "dxil.dll" {
             let _ = sc_map.insert(ename.clone(), pe_codec.sha256(edata.view_of()))
         }
     }
@@ -1959,6 +2170,7 @@ pub fn export_native_project(
     let pre_release = parse_and_validate_release(rel_v)?
     let _ = load_and_validate_native_icon(opts.project_dir, opts.icon_rel, pre_release)?
 
+    if opts.target is .Some(t) { check_host_can_export_target(t)? }
     let home = discover_engine_home(opts.engine_home)
     let player = find_verified_desktop_player(home.clone(), opts.target, opts.player_override)?
     if opts.app_bundle && player.target.os != .Macos {
@@ -2376,6 +2588,7 @@ pub fn handle_export_native_op(
     let icon_rel = j_opt_str(args, "icon")
     let app_bundle = j_opt_bool(args, "app", false)
 
+    if target_opt is .Some(t) { check_host_can_export_target(t)? }
     if j_opt_str(args, "build") is .Some(build_id) && !build_id.is_empty() {
         if !is_valid_build_id(build_id) {
             return .Err(EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
@@ -2543,5 +2756,119 @@ test "Windows verified player stages SDL3.dll beside player or from vendor fallb
         let bad_sdl = test_minimal_pe32plus(true, true)
         assert (try std.sys.Fs.write("${player_dir}/SDL3.dll", bad_sdl)).is_ok()
         assert find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) is .Err(_)
+    }
+}
+
+priv fn test_pe32plus_with_imports(is_dll: bool, arm64: bool, dll_names: [str]) -> Vec<u8> {
+    let out = Vec.filled<u8>(0x600u64, 0u8)
+    out[0u64] = 77u8; out[1u64] = 90u8
+    pe_set_u32(mut out, 60u64, 0x80u32)
+    out[0x80u64] = 80u8; out[0x81u64] = 69u8; out[0x82u64] = 0u8; out[0x83u64] = 0u8
+    pe_set_u16(mut out, 0x84u64, if arm64 { 0xaa64u16 } else { 0x8664u16 })
+    pe_set_u16(mut out, 0x86u64, 1u16) // 1 section
+    pe_set_u16(mut out, 0x94u64, 240u16)
+    pe_set_u16(mut out, 0x96u64, if is_dll { 0x2022u16 } else { 0x0022u16 })
+    let opt = 0x98u64
+    pe_set_u16(mut out, opt, 0x020bu16)
+    pe_set_u32(mut out, opt + 32u64, 0x1000u32)
+    pe_set_u32(mut out, opt + 36u64, 0x200u32)
+    pe_set_u16(mut out, opt + 68u64, WINDOWS_SUBSYSTEM_GUI)
+    pe_set_u32(mut out, opt + 108u64, 16u32)
+    // Section 0 (.rdata): VA 0x1000, RawPtr 0x200, Size 0x400
+    let sec = opt + 240u64
+    let sname: [u8] = ".rdata"
+    for k in 0u64..sname.len() { out[sec + k] = sname[k] }
+    pe_set_u32(mut out, sec + 8u64, 0x400u32)
+    pe_set_u32(mut out, sec + 12u64, 0x1000u32)
+    pe_set_u32(mut out, sec + 16u64, 0x400u32)
+    pe_set_u32(mut out, sec + 20u64, 0x200u32)
+    if !dll_names.is_empty() {
+        let dir_sz = (dll_names.len() + 1u64) * 20u64
+        pe_set_u32(mut out, opt + 112u64 + 8u64, 0x1000u32)
+        pe_set_u32(mut out, opt + 112u64 + 12u64, dir_sz.to_u32())
+        let str_off = 0x200u64 + dir_sz + 16u64
+        for i in 0u64..dll_names.len() {
+            let desc = 0x200u64 + i * 20u64
+            let name_rva = (0x1000u64 + (str_off - 0x200u64)).to_u32()
+            pe_set_u32(mut out, desc + 12u64, name_rva)
+            let nb: [u8] = dll_names[i]
+            for k in 0u64..nb.len() { out[str_off + k] = nb[k] }
+            out[str_off + nb.len()] = 0u8
+            str_off += nb.len() + 1u64
+        }
+    }
+    out
+}
+
+test "Windows verified player stages imported VC++ runtime DLLs transitively and fails loudly when missing or debug" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base_tmp = match std.sys.Env.var("TEMP") {
+            .Some(v) => v.replace("\\", "/")
+            .None => match std.sys.Env.var("TMPDIR") {
+                .Some(v) => v.replace("\\", "/")
+                .None => "/tmp"
+            }
+        }
+        let root = "${base_tmp}/pe-win-vcrt-stage-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let target = DesktopTarget { os: .Windows, arm64: false }
+        let player_dir = "${root}/target/native/windows-x64"
+        assert (try std.sys.Fs.make_dir_all(player_dir)).is_ok()
+
+        let exe_bytes = test_pe32plus_with_imports(false, false, ["KERNEL32.dll", "MSVCP140.dll", "VCRUNTIME140.dll"])
+        let notices_bytes = std.bytes.of_str("PsychoEngine desktop player for x86_64-pc-windows-msvc\n")
+        let receipt = "{\"schema\":1,\"target\":\"windows-x64\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${pe_codec.sha256(exe_bytes.view_of())}\",\"noticesSha256\":\"${pe_codec.sha256(notices_bytes.view_of())}\"}\n"
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.exe", exe_bytes)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/${NATIVE_NOTICES_FILENAME}", notices_bytes)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.json", std.bytes.of_str(receipt))).is_ok()
+
+        // 1. Missing VC++ runtime DLLs beside player fails loudly
+        let miss = find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe"))
+        assert miss is .Err(_)
+
+        // 2. Stage direct + transitive VC++ runtime DLLs (msvcp140.dll -> vcruntime140_1.dll)
+        let msvcp = test_pe32plus_with_imports(true, false, ["KERNEL32.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"])
+        let vc140 = test_pe32plus_with_imports(true, false, ["KERNEL32.dll"])
+        let vc140_1 = test_pe32plus_with_imports(true, false, ["KERNEL32.dll", "VCRUNTIME140.dll"])
+        assert (try std.sys.Fs.write("${player_dir}/msvcp140.dll", msvcp)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/vcruntime140.dll", vc140)).is_ok()
+        // Still missing transitive vcruntime140_1.dll -> must fail!
+        assert find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) is .Err(_)
+        assert (try std.sys.Fs.write("${player_dir}/vcruntime140_1.dll", vc140_1)).is_ok()
+
+        let verified = match find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) {
+            .Ok(vp) => move vp
+            .Err(f) => { std.test.assert_eq(f.message, "", "VC++ runtime staging failed"); return }
+        }
+        let names = Vec.new<str>()
+        for i in 0u64..verified.extras.len() {
+            let (n, _) = verified.extras[i]
+            names.push(n.clone())
+        }
+        assert names.len() == 3u64
+        assert names[0u64] == "msvcp140.dll"
+        assert names[1u64] == "vcruntime140.dll"
+        assert names[2u64] == "vcruntime140_1.dll"
+
+        // 3. Receipt runtimeDlls tamper check rejects modified CRT DLL
+        let msvcp_sha = pe_codec.sha256(msvcp.view_of())
+        let vc140_sha = pe_codec.sha256(vc140.view_of())
+        let rec_pin = "{\"schema\":1,\"target\":\"windows-x64\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${pe_codec.sha256(exe_bytes.view_of())}\",\"noticesSha256\":\"${pe_codec.sha256(notices_bytes.view_of())}\",\"runtimeDlls\":{\"msvcp140.dll\":\"${msvcp_sha}\",\"vcruntime140.dll\":\"${vc140_sha}\",\"vcruntime140_1.dll\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}\n"
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.json", std.bytes.of_str(rec_pin))).is_ok()
+        assert find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) is .Err(_)
+
+        // 4. Debug VC++ runtime import (msvcp140d.dll) is refused loudly
+        let dbg_exe = test_pe32plus_with_imports(false, false, ["KERNEL32.dll", "MSVCP140D.dll"])
+        let dbg_rec = "{\"schema\":1,\"target\":\"windows-x64\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${pe_codec.sha256(dbg_exe.view_of())}\",\"noticesSha256\":\"${pe_codec.sha256(notices_bytes.view_of())}\"}\n"
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.exe", dbg_exe)).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.json", std.bytes.of_str(dbg_rec))).is_ok()
+        assert find_verified_desktop_player(root.clone(), .Some(target), .Some("${player_dir}/psychoengine-player.exe")) is .Err(_)
+
+        // 5. Existing Windows manifest gets SegmentHeap injected while keeping UTF-8 & longPathAware
+        let base_xml = "<assembly><application><windowsSettings>\n      <longPathAware>true</longPathAware>\n    </windowsSettings></application></assembly>"
+        let merged = std.text.from_utf8_lossy(ensure_segment_heap_manifest(std.bytes.of_str(base_xml).view_of()).view_of())
+        assert merged.contains(">SegmentHeap<")
+        assert merged.contains("<longPathAware>true</longPathAware>")
     }
 }
