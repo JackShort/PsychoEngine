@@ -62,6 +62,13 @@ fn wr_simplify(triangles: [WTriangle], order: [WThinOrder], mixed: bool, error: 
     }
 }
 
+@derive(Copy)
+priv struct WThinJob {
+    start: u64
+    end: u64
+    mixed: bool
+}
+
 fn wr_thin(mut triangles: Vec<WTriangle>, whole: [Option<u32>], error: f32) fails { DestructionError } {
     let order = Vec.with_capacity<WThinOrder>(triangles.len())
     let out = Vec.new<WTriangle>()
@@ -71,6 +78,7 @@ fn wr_thin(mut triangles: Vec<WTriangle>, whole: [Option<u32>], error: f32) fail
         else { order.push(WThinOrder { solid: t.solid, cell: t.cell, piece: t.piece, index: i }) }
     }
     order.sort_by(wr_thin_order)
+    let jobs = Vec.new<WThinJob>()
     let start = 0u64
     while start < order.len() {
         let end = start+1u64
@@ -79,8 +87,38 @@ fn wr_thin(mut triangles: Vec<WTriangle>, whole: [Option<u32>], error: f32) fail
         while start < end {
             let next = start+1u64
             while next < end && order[next].piece == order[start].piece { next += 1u64 }
-            wr_simplify(triangles.view_of(),order.view_of()[start..next],mixed,error,mut out)?
+            jobs.push(WThinJob { start, end: next, mixed })
             start = next
+        }
+    }
+    let njobs = jobs.len()
+    let tris_s = triangles.view_of()
+    let order_s = order.view_of()
+    let jobs_s = jobs.view_of()
+    if njobs >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let results = Vec.with_capacity<Result<Vec<WTriangle>, DestructionError>>(njobs)
+        for _ in 0u64..njobs { results.push(.Ok(Vec.new<WTriangle>())) }
+        let res_m = results.items.slice_mut(0u64, njobs)
+        std.sync.SimPool.par_chunks_mut<Result<Vec<WTriangle>, DestructionError>>(mut res_m, 1u64, |ji: u64, mut slot: [Result<Vec<WTriangle>, DestructionError>]| {
+            let job = jobs_s[ji]
+            let local = Vec.new<WTriangle>()
+            slot[0u64] = match try wr_simplify(tris_s, order_s[job.start..job.end], job.mixed, error, mut local) {
+                .Ok(_) => .Ok(move local)
+                .Err(e) => .Err(move e)
+            }
+        })
+        for res in move results {
+            match move res {
+                .Ok(part) => {
+                    for k in 0u64..part.len() { out.push(part[k]) }
+                }
+                .Err(e) => fail e
+            }
+        }
+    } else {
+        for ji in 0u64..njobs {
+            let job = jobs_s[ji]
+            wr_simplify(tris_s, order_s[job.start..job.end], job.mixed, error, mut out)?
         }
     }
     triangles = move out

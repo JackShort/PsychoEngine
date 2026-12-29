@@ -112,18 +112,69 @@ fn wr_patch_holes(mut out: Vec<WTriangle>, shells: [WShell], solids: [WSolid], i
     out.len()-already
 }
 
+@derive(Copy)
+priv struct WCloseJob {
+    key: WCutKey
+    face_id: u64
+    slot_id: u64
+    is_inner: bool
+}
+
 fn wr_close(cells: WCells, move cuts: WCuts, solids: [WSolid], inside: WInside, step: f32, mut out: Vec<WTriangle>) -> u64 {
     let cache = WFaceCache { keys: Map.new<u64,u64>(), faces: [] }
     let shells = wr_shells(solids,cuts,out.view_of())
     let inner = wr_deep(cells,solids,shells.view_of(),mut cache,mut cuts)
     cuts.keys.sort_by(wr_cut_order)
-    for key in cuts.keys {
-        let i = key.solid.to_u64()
+    let nkeys = cuts.keys.len()
+    let jobs = Vec.with_capacity<WCloseJob>(nkeys)
+    for k in 0u64..nkeys {
+        let key = cuts.keys[k]
         let f = cache.entry(cells,key.a,key.b)
-        let index = cuts.slots.get_cloned(key) ?? 0u64
-        let outlines = wr_outlines(cells,cache.faces[f],cuts.edges[index].view_of(),solids[i],inner.contains(key),mut shells[i],step)
-        let (faces,n) = wr_cap_faces(cells,mut outlines,key,step)
-        wr_double_face(mut out,key,solids[i],inside,faces.view_of(),n)
+        let slot = cuts.slots.get_cloned(key) ?? 0u64
+        jobs.push(WCloseJob { key, face_id: f, slot_id: slot, is_inner: inner.contains(key) })
+    }
+    let threads = std.sync.SimPool.configured_threads()
+    if nkeys >= 4u64 && threads > 1u64 {
+        let jobs_s = jobs.view_of()
+        let faces_s = cache.faces.view_of()
+        let edges_s = cuts.edges.view_of()
+        let shells_s = shells.view_of()
+        let chunk_sz = if nkeys >= threads * 8u64 { 4u64 } else { 1u64 }
+        let n_chunks = 1u64 + (nkeys - 1u64) / chunk_sz
+        let results = Vec.with_capacity<Vec<WTriangle>>(n_chunks)
+        for _ in 0u64..n_chunks { results.push(Vec.new<WTriangle>()) }
+        let res_m = results.items.slice_mut(0u64, n_chunks)
+        std.sync.SimPool.par_chunks_mut<Vec<WTriangle>>(mut res_m, 1u64, |ci: u64, mut slot: [Vec<WTriangle>]| {
+            let lo = ci * chunk_sz
+            let hi = if lo + chunk_sz < nkeys { lo + chunk_sz } else { nkeys }
+            let local = Vec.new<WTriangle>()
+            let known = Map.new<WBits,f32>()
+            let last_solid: u64 = 0xffff_ffff_ffff_ffffu64
+            for ji in lo..hi {
+                let job = jobs_s[ji]
+                let i = job.key.solid.to_u64()
+                if i != last_solid { known.clear(); last_solid = i }
+                let outlines = wr_outlines_ro(
+                    cells, faces_s[job.face_id], edges_s[job.slot_id].view_of(), solids[i],
+                    job.is_inner, shells_s[i].surface.view_of(), shells_s[i].closed, mut known, step,
+                )
+                let (faces, n) = wr_cap_faces(cells, mut outlines, job.key, step)
+                wr_double_face(mut local, job.key, solids[i], inside, faces.view_of(), n)
+            }
+            slot[0u64] = move local
+        })
+        for ci in 0u64..n_chunks {
+            let part = results[ci].view_of()
+            for k in 0u64..part.len() { out.push(part[k]) }
+        }
+    } else {
+        for ji in 0u64..nkeys {
+            let job = jobs[ji]
+            let i = job.key.solid.to_u64()
+            let outlines = wr_outlines(cells,cache.faces[job.face_id],cuts.edges[job.slot_id].view_of(),solids[i],job.is_inner,mut shells[i],step)
+            let (faces,n) = wr_cap_faces(cells,mut outlines,job.key,step)
+            wr_double_face(mut out,job.key,solids[i],inside,faces.view_of(),n)
+        }
     }
     wr_patch_holes(mut out,shells.view_of(),solids,inside)
 }

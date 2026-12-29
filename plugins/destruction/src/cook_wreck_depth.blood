@@ -15,18 +15,25 @@ fn WFaceCache.entry(mut cache: WFaceCache, cells: WCells, a: u32, b: u32) -> u64
     index
 }
 
+@overflow(wrap)
 fn wr_within(triangles: [[pe_math.Vec3;3]], p: pe_math.Vec3) -> bool {
     let ray = pe_math.Vec3.new(0.5773f32,0.6123f32,0.5401f32)
+    let px = p.x; let py = p.y; let pz = p.z
     let inside = false
-    for t in triangles {
-        let u = t[1].sub(t[0])
-        let v = t[2].sub(t[0])
-        let o = p.sub(t[0])
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        let t0 = t[0u64]; let t1 = t[1u64]; let t2 = t[2u64]
+        if (t0.x < px && t1.x < px && t2.x < px)
+            || (t0.y < py && t1.y < py && t2.y < py)
+            || (t0.z < pz && t1.z < pz && t2.z < pz) { continue }
+        let u = t1.sub(t0)
+        let v = t2.sub(t0)
+        let o = p.sub(t0)
         let h = ray.cross(v)
         let d = u.dot(h)
         if std.f32.abs(d) < 1.0e-12f32 { continue }
         let x = o.dot(h) / d
-        if x < 0.0f32 { continue }
+        if x < 0.0f32 || x >= 1.0f32 { continue }
         let k = o.cross(u)
         let y = ray.dot(k) / d
         if y >= 0.0f32 && x+y < 1.0f32 && v.dot(k)/d > 0.0f32 { inside = !inside }
@@ -34,6 +41,7 @@ fn wr_within(triangles: [[pe_math.Vec3;3]], p: pe_math.Vec3) -> bool {
     inside
 }
 
+@overflow(wrap)
 fn wr_apart(t: [pe_math.Vec3;3], p: pe_math.Vec3) -> f32 {
     let n = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalize_or_zero()
     let over = n != pe_math.Vec3.zero()
@@ -54,21 +62,28 @@ struct WShell {
     closed: bool
 }
 
-fn WShell.outside(mut shell: WShell, body: WSolid, p: pe_math.Vec3, step: f32) -> f32 {
+fn wr_shell_outside(
+    surface: [[pe_math.Vec3;3]], closed: bool, mut known: Map<WBits,f32>,
+    body: WSolid, p: pe_math.Vec3, step: f32,
+) -> f32 {
     let margin = pe_math.Vec3.splat(step*1.3f32)
     if p.sub(body.lo.sub(margin)).min_element() < 0.0f32 || p.sub(body.hi.add(margin)).max_element() > 0.0f32 {
         return 3.4028234663852886e38f32
     }
     let key = wr_bits(p)
-    if shell.known.get_cloned(key) is .Some(value) { return value }
+    if known.get_cloned(key) is .Some(value) { return value }
     let value = 0.0f32
-    if shell.closed && !wr_within(shell.surface.view_of(),p) {
+    if closed && !wr_within(surface,p) {
         let best = 3.4028234663852886e38f32
-        for t in shell.surface { best = std.f32.min(best,wr_apart(t,p)) }
+        for i in 0u64..surface.len() { best = std.f32.min(best,wr_apart(surface[i],p)) }
         value = best / step
     }
-    shell.known.insert(key,value)
+    known.insert(key,value)
     value
+}
+
+fn WShell.outside(mut shell: WShell, body: WSolid, p: pe_math.Vec3, step: f32) -> f32 {
+    wr_shell_outside(shell.surface.view_of(), shell.closed, mut shell.known, body, p, step)
 }
 
 fn wr_shells(solids: [WSolid], cuts: WCuts, tris: [WTriangle]) -> Vec<WShell> {

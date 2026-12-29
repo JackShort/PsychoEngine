@@ -112,7 +112,8 @@ fn wr_stop(cells: WCells, face: Option<WFace>, p: pe_math.Vec3, third: u32) -> O
     .None
 }
 
-fn wr_walk(cells: WCells, face: Option<WFace>, body: WSolid, mut shell: WShell, step: f32,
+fn wr_walk_ro(cells: WCells, face: Option<WFace>, body: WSolid,
+    surface: [[pe_math.Vec3;3]], closed: bool, mut known: Map<WBits,f32>, step: f32,
     points: [WStep], origin: Option<(u64,f32)>, p: pe_math.Vec3, third: u32, own: bool) -> Option<(u64,f32)> {
     let .Some((k,t)) = origin else { return .None }
     let .Some((m,u)) = wr_stop(cells,face,p,third) else { return .None }
@@ -133,7 +134,7 @@ fn wr_walk(cells: WCells, face: Option<WFace>, body: WSolid, mut shell: WShell, 
     let sides = if m == k && round { n } else { (m+n-k)%n }
     let outside = 0u64
     for s in 0u64..sides {
-        let distance = shell.outside(body,f.corners[(k+s)%n],step)
+        let distance = wr_shell_outside(surface,closed,mut known,body,f.corners[(k+s)%n],step)
         if distance > 1.2f32 { return .None }
         if distance > 0.4f32 { outside += 1u64 }
     }
@@ -141,8 +142,8 @@ fn wr_walk(cells: WCells, face: Option<WFace>, body: WSolid, mut shell: WShell, 
     .Some((sides,u))
 }
 
-fn wr_outlines(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSolid,
-    inner: bool, mut shell: WShell, step: f32) -> WOutlines {
+fn wr_outlines_ro(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSolid,
+    inner: bool, surface: [[pe_math.Vec3;3]], closed: bool, mut known: Map<WBits,f32>, step: f32) -> WOutlines {
     let out = WOutlines { rings: [], next: [] }
     let runs = wr_runs(edges,mut out)
     if inner {
@@ -158,13 +159,13 @@ fn wr_outlines(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSol
             let last = points.len()-1u64
             let end = points[last].p
             let origin = wr_stop(cells,face,end,third)
-            let best = wr_walk(cells,face,body,mut shell,step,points.view_of(),origin,points[0].p,begin,true)
+            let best = wr_walk_ro(cells,face,body,surface,closed,mut known,step,points.view_of(),origin,points[0].p,begin,true)
             let nearest = points[0].p.distance_squared(end)
             let next: Option<u64> = .None
             for i in 0u64..runs.len() {
                 let r = runs[i]
                 let p = r.points[0]
-                let way = wr_walk(cells,face,body,mut shell,step,points.view_of(),origin,p,r.third[0],false)
+                let way = wr_walk_ro(cells,face,body,surface,closed,mut known,step,points.view_of(),origin,p,r.third[0],false)
                 let better = match way {
                     .Some((count,at)) => match best {
                         .Some((old,d)) => count < old || (count == old && at < d)
@@ -198,4 +199,9 @@ fn wr_outlines(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSol
         }
     }
     out
+}
+
+fn wr_outlines(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSolid,
+    inner: bool, mut shell: WShell, step: f32) -> WOutlines {
+    wr_outlines_ro(cells, face, edges, body, inner, shell.surface.view_of(), shell.closed, mut shell.known, step)
 }
