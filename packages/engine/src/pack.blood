@@ -1725,10 +1725,13 @@ priv struct InputFileHash {
     sha256: str
 }
 
-priv struct FreshGzipSlot {
+/// One compression of a fresh file. A large file has two, and they run beside each other.
+priv struct FreshSlot {
     input_idx: u64
-    gz: Vec<u8>
-    gz_sha: str
+    brotli: bool
+    /// Left out where Brotli failed. Whoever needs the stream then tries again and says why.
+    stream: Option<Vec<u8>> = .None
+    gz_sha: str = ""
 }
 
 priv fn move_map_into_if_absent(mut src: pe_codec.SortedMap<Vec<u8>>, mut dst: pe_codec.SortedMap<Vec<u8>>) {
@@ -1762,6 +1765,7 @@ priv fn emit_fresh_to_disk(
     sha: str,
     b3: str,
     move pre_gz: Option<(Vec<u8>, str)>,
+    move pre_br: Option<Vec<u8>>,
     startup: bool,
     opts: ExportOptions,
     player: PlayerTransfer,
@@ -1773,7 +1777,10 @@ priv fn emit_fresh_to_disk(
     let can_only = !is_disc && is_standalone_brotli(lpath, raw_len)
 
     if opts.compressed_only && opts.enable_brotli && can_only {
-        let stream = player.compress(lpath, raw, sha)?
+        let stream = match std.mem.take(mut pre_br) {
+            .Some(made) => move made
+            .None => player.compress(lpath, raw, sha)?
+        }
         if stream.len() < raw_len {
             let br_path = "${dpath}.br"
             check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
@@ -1835,7 +1842,10 @@ priv fn emit_fresh_to_disk(
         .None => false
     }
     if !opts.compressed_only && opts.enable_brotli && can_only && over_limit {
-        let stream = player.compress(lpath, raw, sha)?
+        let stream = match std.mem.take(mut pre_br) {
+            .Some(made) => move made
+            .None => player.compress(lpath, raw, sha)?
+        }
         if stream.len() < raw_len {
             let br_path = "${dpath}.br"
             check_file_size_limit(br_path, stream.len(), opts.max_file_bytes)?
@@ -1874,7 +1884,11 @@ priv fn emit_fresh_to_disk(
     let br_sha: Option<str> = .None
     let br_direct = false
     if opts.enable_brotli && startup && raw_len >= 32768u64 && !is_disc {
-        if player.compress(lpath, raw, sha) is .Ok(br) {
+        let made: Option<Vec<u8>> = match std.mem.take(mut pre_br) {
+            .Some(made) => .Some(move made)
+            .None => match player.compress(lpath, raw, sha) { .Ok(br) => .Some(move br), .Err(_) => .None }
+        }
+        if move made is .Some(br) {
             if br.len() < gz_len {
                 check_file_size_limit("${dpath}.br", br.len(), opts.max_file_bytes)?
                 br_direct = is_direct_brotli(lpath, raw_len, gz_len, br.len())
@@ -2161,6 +2175,8 @@ pub fn export_web_project(
     let fresh_indices = Vec.new<u64>()
     let fresh_gz_large = Vec.new<u64>()
     let fresh_gz_small = Vec.new<u64>()
+    let fresh_br_large = Vec.new<u64>()
+    let fresh_br_small = Vec.new<u64>()
 
     for i in 0u64..n_inputs {
         let .Some(logical) = inputs.key_at(i) else { continue }
@@ -2198,50 +2214,38 @@ pub fn export_web_project(
         let can_only = !is_disc && is_standalone_brotli(lpath, data.len())
         let needs_gz = !(opts.originals_only && !is_disc) && !(opts.compressed_only && opts.enable_brotli && can_only)
         if needs_gz {
-            if data.len() >= 524288u64 {
-                fresh_gz_large.push(i)
-            } else {
-                fresh_gz_small.push(i)
-            }
+            if data.len() >= 524288u64 { fresh_gz_large.push(i) } else { fresh_gz_small.push(i) }
+        }
+        let needs_br = !is_disc && opts.enable_brotli && !opts.originals_only
+            && (if opts.compressed_only { can_only } else { startup && data.len() >= 32768u64 })
+        if needs_br {
+            if data.len() >= 524288u64 { fresh_br_large.push(i) } else { fresh_br_small.push(i) }
         }
     }
 
-    // Schedule large fresh files FIRST so `player_bg.wasm` Gzip overlaps all smaller files!
-    let n_gz = fresh_gz_large.len() + fresh_gz_small.len()
-    let fresh_gz_slots = Vec.with_capacity<FreshGzipSlot>(n_gz)
-    let gz_slot_for_input = Vec.filled<u64>(n_inputs, n_gz)
-    for li in 0u64..fresh_gz_large.len() {
-        let idx = fresh_gz_large[li]
-        gz_slot_for_input[idx] = fresh_gz_slots.len()
-        fresh_gz_slots.push(FreshGzipSlot { input_idx: idx, gz: Vec.new<u8>(), gz_sha: "" })
-    }
-    for si in 0u64..fresh_gz_small.len() {
-        let idx = fresh_gz_small[si]
-        gz_slot_for_input[idx] = fresh_gz_slots.len()
-        fresh_gz_slots.push(FreshGzipSlot { input_idx: idx, gz: Vec.new<u8>(), gz_sha: "" })
-    }
-
-    // Parallel pure-Venom Gzip compression + gzip SHA-256 across all fresh files!
-    if n_gz >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
-        std.sync.SimPool.par_chunks_mut<FreshGzipSlot>(mut fresh_gz_slots.items.slice_mut(0u64, n_gz), 1u64, |_: u64, mut slot: [FreshGzipSlot]| {
+    // The slowest first: Brotli of large files, Gzip of large files, then everything small. One
+    // core working through the Brotli streams used to take longer than the rest of an export.
+    let slots = Vec.with_capacity<FreshSlot>(fresh_br_large.len() + fresh_gz_large.len() + fresh_gz_small.len() + fresh_br_small.len())
+    let none = std.u64.MAX
+    let gz_slot_for_input = Vec.filled<u64>(n_inputs, none)
+    let br_slot_for_input = Vec.filled<u64>(n_inputs, none)
+    for idx in fresh_br_large { br_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: true }) }
+    for idx in fresh_gz_large { gz_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: false }) }
+    for idx in fresh_br_small { br_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: true }) }
+    for idx in fresh_gz_small { gz_slot_for_input[idx] = slots.len(); slots.push(FreshSlot { input_idx: idx, brotli: false }) }
+    let n_slots = slots.len()
+    if n_slots > 0u64 {
+        std.sync.SimPool.par_chunks_mut<FreshSlot>(mut slots.items.slice_mut(0u64, n_slots), 1u64, |_: u64, mut slot: [FreshSlot]| {
             let idx = slot[0u64].input_idx
-            if inputs.val_at_view(idx) is .Some(v) {
+            let (.Some(name), .Some(v)) = (inputs.key_at(idx), inputs.val_at_view(idx)) else { return }
+            if slot[0u64].brotli {
+                if transfer.compress(name.to_owned(), v.view_of(), hashes[idx].sha256) is .Ok(br) { slot[0u64].stream = .Some(move br) }
+            } else {
                 let g = gzip_compress_bytes(v.view_of())
-                let s = pe_codec.sha256(g.view_of())
-                slot[0u64].gz = move g
-                slot[0u64].gz_sha = move s
+                slot[0u64].gz_sha = pe_codec.sha256(g.view_of())
+                slot[0u64].stream = .Some(move g)
             }
         })
-    } else {
-        for gi in 0u64..n_gz {
-            let idx = fresh_gz_slots[gi].input_idx
-            if inputs.val_at_view(idx) is .Some(v) {
-                let g = gzip_compress_bytes(v.view_of())
-                let s = pe_codec.sha256(g.view_of())
-                fresh_gz_slots[gi].gz = move g
-                fresh_gz_slots[gi].gz_sha = move s
-            }
-        }
     }
 
     for fi in 0u64..fresh_indices.len() {
@@ -2252,16 +2256,15 @@ pub fn export_web_project(
         let dpath = "${app_dir}/${lpath}"
         let startup = is_startup_bundle_file(lpath, is_planar)
         let sidx = gz_slot_for_input[i]
-        let pre_gz: Option<(Vec<u8>, str)> = if sidx < n_gz {
-            let g = std.mem.take(mut fresh_gz_slots[sidx].gz)
-            let s = fresh_gz_slots[sidx].gz_sha.clone()
-            .Some((move g, move s))
-        } else {
-            .None
+        let pre_gz: Option<(Vec<u8>, str)> = .None
+        if sidx != none {
+            if std.mem.take(mut slots[sidx].stream) is .Some(g) { pre_gz = .Some((move g, slots[sidx].gz_sha.clone())) }
         }
+        let bidx = br_slot_for_input[i]
+        let pre_br: Option<Vec<u8>> = if bidx != none { std.mem.take(mut slots[bidx].stream) } else { .None }
         let entry = emit_fresh_to_disk(
             req.output_dir, lpath, dpath, data.view_of(),
-            hashes[i].sha256.clone(), hashes[i].b3_hex.clone(), move pre_gz,
+            hashes[i].sha256.clone(), hashes[i].b3_hex.clone(), move pre_gz, move pre_br,
             startup, opts, transfer, dest_fresh_empty, mut made_dirs,
         )?
         entries_opt[i] = .Some(move entry)
