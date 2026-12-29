@@ -367,10 +367,10 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 
 *Owner of all four: Claude (Windows), since 28 December. Found by the runs in `HANDOFF_WINDOWS_WAVE2.md` on the branch `windows-parity-wave2`, on an RTX 4090 Laptop.*
 
-- **A collapse ends differently from Rust.** `tests/bench/run.py --subsystems destruction` cooks the same 96 pieces in both engines, but at tick 90 Rust has 78 pieces seen and 60 moving, and Venom 79 and 58. Each engine repeats its own result. Find the first tick that differs and its cause in `plugins/destruction` or `packages/world`. Fixed once the digests agree. *Medium.*
+- **A collapse ends differently from Rust.** `tests/bench/run.py --subsystems destruction` cooks the same 96 pieces in both engines, but at tick 90 Rust has reported 78 breaks and has 60 chunks moving, and Venom 79 and 58. Each engine repeats its own result. Find the first tick that differs and its cause in `plugins/destruction` or `packages/world`. Fixed once the digests agree. *Medium.*
 - **Web builds do not run on Windows.** `scripts/wasm_stage.py` and `scripts/wasm_threads.py` use `fcntl`, `SIGHUP`, `killpg` and `exec`, which Windows lacks. The player is also linked as a console program, and `export.native` refuses it for that. *Small each.*
 - **The sound mixer in the browser is slower than Rust's,** 126 against 86 ms in the benchmark's `wasm_spatial_mix_p50_ms`. *Medium.*
-- **Pictures with a warm shader cache take longer than Rust's,** 1,008 against 650 ms for rendering and 1,928 against 1,390 ms for lighting, start of the program included. *Medium.*
+- **Pictures with a warm shader cache take longer than Rust's,** 1,008 against 650 ms for rendering and 1,928 against 1,390 ms for lighting. That is the whole `render.capture` call as its caller sees it. *Medium.*
 
 Left for others: `ffi/codecs` has no native Brotli on Windows, which four tests of `packages/engine` need, and seven `OP_FLUID_BAKE` tests of `plugins/fluid-studio` run into their time limit.
 
