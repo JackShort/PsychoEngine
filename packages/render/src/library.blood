@@ -28,10 +28,8 @@ pub fn Sight.sees(s: Sight, e: BoxSpan, pad: f32) -> bool {
 
 /// What each piece of a model needs to know of its triangles.
 priv struct Bulk {
-    /// Around those that hang on no skin, over all levels
-    rest: BoxSpan
-    /// Around those that each joint of its skin moves
-    joints: Vec<BoxSpan>
+    /// Share the live renderer's signed morph ranges and skin bounds.
+    shape: PoseShape
     /// Whether some of them do not show at all
     holes: bool
 }
@@ -78,11 +76,16 @@ pub fn Library.add(mut l: Library, name: str, bytes: [u8], mut textures: Texture
     let bulks = Vec.with_capacity<Bulk>(file.model.pieces.len())
     for i in 0u64..file.model.pieces.len() {
         let p = file.model.pieces[i]
-        let bulk = Bulk { rest: BoxSpan { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }, joints: [], holes: false }
-        if p.skin is .Some(s) { bulk.joints = Vec.filled<BoxSpan>(file.model.rig.skins[s].joints.len(), BoxSpan.nothing()) }
-        bulk.measure(file.stream, file.model.range(.Base, i))
+        // A standalone model owns its base triangles, including files
+        // that also carry a page number from a previous scene.
+        let bulk = Bulk { shape: PoseShape.of(p, file.model, file.stream, true), holes: false }
+        bulk.check_holes(file.stream, file.model.range(.Base, i))
         if !(file.model.detail is .None) {
-            for step in 0u64..(file.model.steps.len() + 1u64) { bulk.measure(file.detail, file.model.range(.Fine { step }, i)) }
+            for step in 0u64..(file.model.steps.len() + 1u64) {
+                let range = file.model.range(.Fine { step }, i)
+                bulk.check_holes(file.detail, range)
+                bulk.shape.install(p, file.model, file.detail, range, 0u32, 0u32)
+            }
         }
         bulks.push(move bulk)
     }
@@ -91,37 +94,30 @@ pub fn Library.add(mut l: Library, name: str, bytes: [u8], mut textures: Texture
     all
 }
 
-priv fn Bulk.measure(mut b: Bulk, s: art.VisualStream, range: [u32; 2]) {
+priv fn Bulk.check_holes(mut b: Bulk, s: art.VisualStream, range: [u32; 2]) {
+    if b.holes { return }
     let first = range[0u64].to_u64()
     for i in first..(first + range[1u64].to_u64()) {
-        let v = s.vertices[s.indices[i].to_u64()]
-        if v.color[3u64] < 2u8 { b.holes = true }
-        if b.joints.is_empty() { continue }
-        let at = pe_math.Vec3.from_array(v.pos)
-        for k in 0u64..4u64 {
-            if v.weights[k] == 0u8 { continue }
-            let j = v.joints[k].to_u64()
-            b.joints[j] = b.joints[j].with(at)
-        }
+        if s.vertices[s.indices[i].to_u64()].color[3u64] < 2u8 { b.holes = true; return }
     }
 }
 
-/// The box around a whole model, from where each of its pieces stands.
+/// LOD is chosen before Casting.posed_mesh runs. Include the signed
+/// displacements of both levels in local space, then move each bone.
 fn LibraryModel.extent(m: LibraryModel, place: pe_math.Mat4, pose: world.RigPose) -> BoxSpan {
     let all = BoxSpan.nothing()
     for i in 0u64..m.bulks.len() {
-        let p = m.file.model.pieces[i]
-        let own = BoxSpan.nothing()
-        if p.skin is .Some(s) {
-            for j in 0u64..m.bulks[i].joints.len() {
-                let b = m.bulks[i].joints[j]
-                if b.lo.x <= b.hi.x { own = own.joined(b.moved(place.mul_mat4(pose.joints[pose.starts[s] + j]))) }
-            }
-            if own.lo.x > own.hi.x { own = BoxSpan { lo: place.w_axis.truncate(), hi: place.w_axis.truncate() } }
-        } else {
-            own = m.bulks[i].rest.moved(match p.node { .Some(n) => place.mul_mat4(pose.nodes[n]), .None => place })
-        }
-        all = all.joined(own)
+        let shape: view PoseShape = m.bulks[i].shape
+        let offset = PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
+        if shape.weights is .Some(w) { offset = shape.offset(pose.weights[w]) }
+        let (start, end) = (0u64, 0u64)
+        let matrix = place
+        if shape.skin is .Some(s) {
+            start = pose.starts[s]
+            end = if s + 1u64 < pose.starts.len() { pose.starts[s + 1u64] } else { pose.joints.len() }
+        } else if shape.node is .Some(n) { matrix = place.mul_mat4(pose.nodes[n]) }
+        let b = shape.bounds(matrix, pose.joints[start..end], offset)
+        all = all.joined(BoxSpan { lo: b.lo, hi: b.hi })
     }
     all
 }

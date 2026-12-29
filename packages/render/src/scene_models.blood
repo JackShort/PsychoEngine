@@ -170,7 +170,7 @@ pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails {
         let stand = t.crowd.stands[i]
         let (first, count, row) = (stand[0u64], stand[1u64], stand[2u64])
         if count == 0u32 { continue }
-        let rest = one.box_of(m.meshes[one.mesh.to_u64()])
+        let (rest, bounds) = one.boxes_of(m.meshes[one.mesh.to_u64()], m.joints)
         let apart = one.joints != 0u32 || row != 0u32
         let piece = ModelPiece { first, count, rest, skinned: one.joints != 0u32, posed: apart, low_alpha: one.look.holes && one.look.cutoff == 0.0f32 }
         let glass = Vec.new<GlassPart>()
@@ -192,9 +192,7 @@ pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails {
         actor.state = .Some(i.to_u32())
         if apart {
             actor.posed = .Some(posed.len().to_u32())
-            // How far joints take the corners is not known here, so there is room for as much again.
-            let bounds = rest.moved(one.place)
-            posed.push(PosedPiece { place: one.place, bounds: if one.joints != 0u32 { bounds.grown(bounds.radius()) } else { bounds }, joints: one.joints, morph: row << 8u32 })
+            posed.push(PosedPiece { place: one.place, bounds, joints: one.joints, morph: row << 8u32 })
         }
         actors.push(move actor)
     }
@@ -205,15 +203,54 @@ pub fn Painter.let_models_move(mut t: Painter, mut k: Keeper, m: Models) fails {
     t.scene[0u64].states = [ActorState { known: false } for _ in 0u64..m.placed.len()]
 }
 
-/// The box around the part of the mesh that stands there, at rest.
-fn Placed.box_of(p: Placed, mesh: art.PrimitiveMesh) -> PieceBounds {
-    let out = PieceBounds {}
+/// Staged pictures already have their morphs in the mesh and the skin
+/// palette in Models.joints. Collect the local material box and the
+/// actual world box together, before camera, light and texture selection.
+/// A small part can travel several times its own radius on a single bone.
+fn Placed.boxes_of(p: Placed, mesh: view art.PrimitiveMesh, joints: [pe_math.Mat4]) -> (PieceBounds, PieceBounds) {
+    let (rest, posed) = (PieceBounds {}, PieceBounds {})
+    let hidden = 0u32
     let part = p.part ?? [0u32, mesh.indices.len().to_u32()]
     for i in part[0u64]..(part[0u64] + part[1u64]) {
-        let at = pe_math.Vec3.from_array(mesh.vertices[mesh.indices[i.to_u64()].to_u64()].pos)
-        out.join(PieceBounds { lo: at, hi: at })
+        let v: view art.ModelVertex = mesh.vertices[mesh.indices[i.to_u64()].to_u64()]
+        let point = pe_math.Vec3.from_array(v.pos)
+        rest.join(PieceBounds { lo: point, hi: point })
+        if p.joints == 0u32 { continue }
+        let local = point.extend(1.0f32)
+        let skin = pe_math.Vec4.zero()
+        for k in 0u64..4u64 {
+            let w = v.weights[k]
+            if w == 0u8 { continue }
+            let j = p.joints.to_u64() - 1u64 + v.joints[k].to_u64()
+            if j >= joints.len() { continue }
+            let q = joints[j].mul_vec4(local)
+            if w == 255u8 { skin = q; break }
+            skin = skin.add(q.scale(w.to_f32() / 255.0f32))
+        }
+        // A zero matrix hides its bone. Preserve the homogeneous weight
+        // on blended vertices until the placement has also been applied.
+        if skin.w == 0.0f32 {
+            hidden += 1u32
+        } else {
+            let at = p.place.mul_vec4(skin).truncate()
+            posed.join(PieceBounds { lo: at, hi: at })
+        }
+        // WGSL projects the world XYZ with a fresh w of 1. A hidden
+        // corner on a mixed triangle therefore reaches world zero.
+        // Three hidden corners collapse together and draw no area.
+        if (i - part[0u64]) % 3u32 == 2u32 {
+            if hidden > 0u32 && hidden < 3u32 {
+                posed.join(PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() })
+            }
+            hidden = 0u32
+        }
     }
-    out
+    if p.joints == 0u32 { return (rest, rest.moved(p.place)) }
+    if posed.lo.x > posed.hi.x {
+        let at = p.place.w_axis.truncate()
+        posed = PieceBounds { lo: at, hi: at }
+    }
+    (rest, posed)
 }
 
 /// Lets go of everything that binds a buffer or an image, to be made anew for the next picture.
