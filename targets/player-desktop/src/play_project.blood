@@ -17,6 +17,15 @@ namespace pe_player_desktop
 /// How many ticks a second the simulation runs at (matches `origin/main` and `LiveGame`).
 priv const PLAY_TICKS_PER_SEC: u64 = 60u64
 priv const PLAY_SECOND_NS: u64 = 1_000_000_000u64
+
+/// Writing a PNG synchronously can cost several tick intervals. With
+/// fixedStep, charge just one 60 Hz interval per picture to simulation.
+/// The previous fractional tick is retained when the mode switches.
+fn capture_step_ns(fixed: bool, elapsed: u64, carry: i64) -> u64 {
+    if !fixed { return elapsed }
+    let phase = std.num.max(0i64, carry).to_u64() % PLAY_TICKS_PER_SEC
+    (PLAY_SECOND_NS + PLAY_TICKS_PER_SEC - 1u64 - phase) / PLAY_TICKS_PER_SEC
+}
 priv const PLAY_MOST_PASSED_NS: u64 = 240_000_000u64
 priv const PLAYER_BUILD_ID: str = "venom-desktop-1"
 
@@ -750,6 +759,20 @@ fn PlayerUi.rollback_scripted(mut ui: PlayerUi, why: str) -> Result<bool,str> {
     ui.presentation = desktop_ui_presentation(ui.surface.package)
     ui.notice = "Restored previous UI: ${why}"
     .Ok(true)
+}
+
+/// SDL's display scale includes desktop content scaling. At 125% on
+/// Windows a window unit can still be exactly one drawable pixel. Rasterize
+/// and snap glyphs at the backing density so exact glyph loads stay 1:1.
+/// The interface applies the user's own layout and text scales separately.
+fn desktop_ui_pixel_ratio(seen: pe.ffi.sdl3.PeSdlWindowState) -> f32 {
+    if seen.logical_w > 0u32 && seen.pixel_w > 0u32 {
+        return seen.pixel_w.to_f32() / seen.logical_w.to_f32()
+    }
+    if seen.logical_h > 0u32 && seen.pixel_h > 0u32 {
+        return seen.pixel_h.to_f32() / seen.logical_h.to_f32()
+    }
+    1.0f32
 }
 
 /// Evaluates the packaged `interface.pui` `view(u)` in logical points and returns commands emitted by `view(u)`.
@@ -3611,7 +3634,7 @@ priv fn LiveWindowPicture.show(
                 session.name, ui_json, session.settings, devices,
                 if seen.logical_w > 0u32 { seen.logical_w } else { size[0u64] },
                 if seen.logical_h > 0u32 { seen.logical_h } else { size[1u64] },
-                seen.scale, elapsed_ms,
+                desktop_ui_pixel_ratio(seen), elapsed_ms,
             )
         }
     }
@@ -4347,7 +4370,9 @@ needs {
         }
 
         // 9. Simulation ticks (paused/menu do not advance carry!).
-        let dt_ns = if now >= last { now - last } else { 0u64 }
+        let wall_ns = if now >= last { now - last } else { 0u64 }
+        let fixed = script_opt is .Some(sc) && sc.fixed_step
+        let dt_ns = capture_step_ns(fixed, wall_ns, session.carry)
         // Only the ticks below can change this run before we compare its
         // destination. A load, retry or editor swap may name the same cells
         // in a different world and must take the full open_project path.
@@ -4462,8 +4487,9 @@ needs {
             let ui_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
             let log_w = if window.seen.logical_w > 0u32 { window.seen.logical_w } else { window.seen.pixel_w }
             let log_h = if window.seen.logical_h > 0u32 { window.seen.logical_h } else { window.seen.pixel_h }
-            let updated = match session.prepare_plane(log_w,log_h,window.seen.scale) {
-                .Ok(_) => session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, window.seen.scale, elapsed_ms)
+            let density = desktop_ui_pixel_ratio(window.seen)
+            let updated = match session.prepare_plane(log_w,log_h,density) {
+                .Ok(_) => session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, density, elapsed_ms)
                 .Err(e) => Result<Vec<std.json.Value>,str>.Err(e)
             }
             match updated {
@@ -4562,7 +4588,7 @@ needs {
             if backend.launch.first is .None { backend.launch.presented(std.perf.now_ns()) }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
             shown.scene.screen_timings(backend)
-            session.settings.video.feedback(pictures, dt_ns, window.seen.refresh_hz, gpu_rows, (backend.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32, shown)
+            session.settings.video.feedback(pictures, wall_ns, window.seen.refresh_hz, gpu_rows, (backend.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32, shown)
             // Fulfill pending `--script` `{"capture": "..."}` PNG screenshot.
             if script_opt.take() is .Some(sc) {
                 sc.frames += 1u64

@@ -622,6 +622,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"fixedStep": true}` | Advance the simulation clock by one 60 Hz interval per frame, so writing a sequence of PNGs cannot skip gameplay ticks at normal playback speed. Save times, script deadlines and performance counters still follow wall time. Set it to `false` to resume real-time simulation. |
 | `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
 | `{"kill": true}` | End the program at once with code 9. Nothing is saved, as after a crash. |
