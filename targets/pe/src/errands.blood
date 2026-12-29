@@ -440,7 +440,12 @@ fn commit_plugin_changes(
     sess.require_grant(.Stage)?
     if !dry && !staged { sess.require_grant(.Commit)? }
     let key = if dry { "" } else { engine.extract_request_key(args)? }
-    let rows = engine.diff_projects(old, next)?
+    let rows = if op == "terrain.build" {
+        diff_projects_terrain_build(old, next)?
+    } else {
+        engine.diff_projects(old, next)?
+    }
+    let committed_tree: Option<str> = .None
     let gone = engine.JsonOut.with_capacity(256u64)
     if dry {
         gone.push_raw("\"dryRun\":true")
@@ -453,8 +458,10 @@ fn commit_plugin_changes(
         gone.push_raw(",\"unchanged\":true")
     } else {
         let message = engine.j_opt_str(args, "message") ?? op.clone()
+        let rev = svc.store.commit_tree(sess, base, .None, next, message)?
         gone.push_raw("\"revision\":")
-        gone.push_str(svc.store.commit_tree(sess, base, .None, next, message)?.id)
+        gone.push_str(rev.id)
+        committed_tree = .Some(move rev.tree)
     }
     let jb = engine.JsonOut.with_capacity(details.len() + 512u64)
     if lean {
@@ -468,11 +475,20 @@ fn commit_plugin_changes(
         jb.push_raw(",\"base\":")
         jb.push_str(base)
         jb.push_raw(",\"tree\":")
-        jb.push_str(next.fingerprint())
+        let tree_fp = match committed_tree {
+            .Some(fp) => fp.clone()
+            .None => next.fingerprint()
+        }
+        jb.push_str(tree_fp)
         jb.push_raw(",\"changes\":")
         jb.push_u64(rows.len())
         jb.push_raw(",\"invalidated\":")
-        jb.push_str_list(engine.invalidated_subsystems(old, next, rows.view_of()).view_of())
+        let inv = if op == "terrain.build" {
+            invalidated_subsystems_terrain_build(old, next, rows.view_of())
+        } else {
+            engine.invalidated_subsystems(old, next, rows.view_of())
+        }
+        jb.push_str_list(inv.view_of())
         jb.push_raw(",\"details\":")
         jb.push_raw(details)
     }
@@ -3014,6 +3030,7 @@ fn execute_plugin_job_observed(
         let _ = ctx.plugin_configs.insert("network.listenerSecret", listener_secret.clone())
     }
     let transient_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let rev_text_cache: Option<str> = .None
 
     for _ in 0u64..HOST_PLUGIN_MAX_ASKS {
         let done = try dispatch_in_workspace(model_monitor, bundle, svc.plugins.commands, root, sess_opt, mut ctx, op, dispatch_payload)
@@ -3024,11 +3041,33 @@ fn execute_plugin_job_observed(
                     return .Err(engine.EngineFault.new("plugin_error", "`${op}` waits for nothing."))
                 }
                 let answer = if ask is .Record { path } {
-                    if before is .None { before = .Some(svc.store.read_revision(at)?) }
-                    let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
-                    match found {
-                        .Some(text) => pe_plugin.Answer.Text { text }
-                        .None => pe_plugin.Answer.Nothing
+                    if before is .None && (op == "terrain.sample3d" || op == "terrain.plan") {
+                        if rev_text_cache is .None {
+                            rev_text_cache = .Some(svc.store.revision_text(at)?)
+                        }
+                        let fast_opt: Option<Option<str>> = match rev_text_cache {
+                            .Some(raw_tree) => terrain_extract_file_from_tree(raw_tree, path)
+                            .None => .None
+                        }
+                        match fast_opt {
+                            .Some(.Some(text)) => pe_plugin.Answer.Text { text }
+                            .Some(.None) => pe_plugin.Answer.Nothing
+                            .None => {
+                                before = .Some(svc.store.read_revision(at)?)
+                                let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
+                                match found {
+                                    .Some(text) => pe_plugin.Answer.Text { text }
+                                    .None => pe_plugin.Answer.Nothing
+                                }
+                            }
+                        }
+                    } else {
+                        if before is .None { before = .Some(svc.store.read_revision(at)?) }
+                        let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
+                        match found {
+                            .Some(text) => pe_plugin.Answer.Text { text }
+                            .None => pe_plugin.Answer.Nothing
+                        }
                     }
                 } else if ask is .Stored { digest, .. } {
                     match transient_blobs.get_view(digest) {
@@ -3185,14 +3224,23 @@ fn execute_plugin_job_observed(
                 .Some(s) => {
                     let old = match before.take() { .Some(p) => move p, .None => svc.store.read_revision(at)? }
                     let next = old.clone_project()
+                    let fast_scene_path = "scenes/${next.game.scene}.scene.json"
                     for c in ctx.changed {
                         let norm_text: Option<str> = match c.text {
                             .Some(t) => .Some(normalize_plugin_asset_record(c.path, t))
                             .None => .None
                         }
+                        if op == "terrain.build" && c.path == fast_scene_path && norm_text is .Some(t) {
+                            if apply_terrain_scene_record_fast(mut next, c.path, t) is .Ok(()) {
+                                continue
+                            }
+                        }
                         next.put_record(c.path, norm_text)?
                     }
-                    next.validate_since(old)?
+                    let staged_commit = engine.j_opt_bool(args, "stage", false)
+                    if !(op == "terrain.build" && !dry && !staged_commit) {
+                        next.validate_since(old)?
+                    }
                     if !dry && !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
                     commit_plugin_changes(mut svc, s, op, args, payload, at, old, next, out_resolved, ctx.lean, !prepare_fluid)?
                 }

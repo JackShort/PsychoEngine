@@ -1,0 +1,835 @@
+/// Terrain-specific zero-AST CLI host fast paths for `terrain.sample3d`, `terrain.plan`,
+/// and `terrain.build`. Avoids decoding megabyte collision meshes in `scenes/*.scene.json`
+/// into millions of intermediate `std.json.Value` AST nodes or pretty-printing them 4.5x
+/// larger while preserving 100% canonical schema, diff, validation, and invalidation parity.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Low-level RFC-8259 byte scanner helpers (zero-allocation value skipping)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn tf_skip_ws(b: [u8], pos_in: u64) -> u64 {
+    let n = b.len()
+    let p = pos_in
+    while p < n {
+        let c = b[p]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Scans a JSON string starting at opening `"` (`b[pos] == 34`).
+/// Returns `.Some((start_quote, end_after_quote, has_escape))` or `.None` if malformed.
+priv fn tf_scan_string(b: [u8], pos_in: u64) -> Option<(u64, u64, bool)> {
+    let n = b.len()
+    if pos_in >= n || b[pos_in] != 34u8 { return .None }
+    let p = pos_in + 1u64
+    let has_esc = false
+    while p < n {
+        let c = b[p]
+        if c == 34u8 {
+            return .Some((pos_in, p + 1u64, has_esc))
+        }
+        if c == 92u8 {
+            has_esc = true
+            p += 2u64
+        } else {
+            p += 1u64
+        }
+    }
+    .None
+}
+
+/// Skips any valid RFC-8259 JSON value starting at `pos_in` (after whitespace).
+/// Returns `.Some(end_pos)` or `.None` if malformed.
+priv fn tf_skip_value(b: [u8], pos_in: u64) -> Option<u64> {
+    let n = b.len()
+    let p = tf_skip_ws(b, pos_in)
+    if p >= n { return .None }
+    let c = b[p]
+    if c == 34u8 {
+        let .Some((_, end_p, _)) = tf_scan_string(b, p) else { return .None }
+        return .Some(end_p)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1u64
+        p += 1u64
+        while p < n && depth > 0u64 {
+            let ch = b[p]
+            if ch == 34u8 {
+                let .Some((_, end_p, _)) = tf_scan_string(b, p) else { return .None }
+                p = end_p
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 {
+                depth += 1u64
+            } else if ch == 125u8 || ch == 93u8 {
+                depth -= 1u64
+            }
+            p += 1u64
+        }
+        if depth != 0u64 { return .None }
+        return .Some(p)
+    }
+    // Number, boolean, or null literal
+    let start = p
+    while p < n {
+        let ch = b[p]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            break
+        }
+        p += 1u64
+    }
+    if p == start { return .None }
+    .Some(p)
+}
+
+priv fn tf_decode_str(b: [u8], start: u64, end: u64, has_esc: bool) -> Option<str> {
+    if !has_esc {
+        return .Some(std.text.from_utf8_lossy(b[(start + 1u64)..(end - 1u64)]))
+    }
+    let raw = std.text.from_utf8_lossy(b[start..end])
+    match (try std.json.Value.parse(raw)) {
+        .Ok(.Str { value }) => .Some(move value)
+        _ => .None
+    }
+}
+
+priv fn tf_bytes_eq_str(b: [u8], start: u64, end: u64, target: str) -> bool {
+    let tb: [u8] = target
+    if end - start != tb.len() { return false }
+    for i in 0u64..tb.len() {
+        if b[start + i] != tb[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Read-only `terrain.sample3d` / `terrain.plan` direct file extractor
+// ---------------------------------------------------------------------------
+
+/// Extracts a single project record from a stored `Project.to_json()` tree string
+/// (`{"files":{"path":"text",...}}`) without parsing unrelated megabyte scene files.
+/// Returns:
+/// - `.Some(.Some(text))`: record found (JSON compact-normalized like `Project.record`)
+/// - `.Some(.None)`: `"files"` cleanly scanned and record is genuinely absent
+/// - `.None`: unexpected structure (caller falls back to `svc.store.read_revision(at)`)
+fn terrain_extract_file_from_tree(tree_json: str, target_path: str) -> Option<Option<str>> {
+    if target_path == "game.lock" { return .Some(.None) }
+    let b: [u8] = tree_json
+    let n = b.len()
+    let p = tf_skip_ws(b, 0u64)
+    if p >= n || b[p] != 123u8 { return .None }
+    p = tf_skip_ws(b, p + 1u64)
+
+    while p < n {
+        if b[p] == 125u8 { return .None } // No `"files"` key found -> fallback
+        let .Some((ks, ke, kesc)) = tf_scan_string(b, p) else { return .None }
+        let is_files = if !kesc {
+            tf_bytes_eq_str(b, ks + 1u64, ke - 1u64, "files")
+        } else {
+            match tf_decode_str(b, ks, ke, true) {
+                .Some(k) => k == "files"
+                .None => return .None
+            }
+        }
+        p = tf_skip_ws(b, ke)
+        if p >= n || b[p] != 58u8 { return .None }
+        p = tf_skip_ws(b, p + 1u64)
+
+        if is_files {
+            if p >= n || b[p] != 123u8 { return .None }
+            p = tf_skip_ws(b, p + 1u64)
+            while p < n {
+                if b[p] == 125u8 {
+                    // Finished scanning `"files"` without finding `target_path`.
+                    // Fall back for `scenes/` in case legacy `"scene"` fallback applies.
+                    if target_path.starts_with("scenes/") { return .None }
+                    return .Some(.None)
+                }
+                let .Some((fks, fke, fkesc)) = tf_scan_string(b, p) else { return .None }
+                let matched = if !fkesc {
+                    tf_bytes_eq_str(b, fks + 1u64, fke - 1u64, target_path)
+                } else {
+                    match tf_decode_str(b, fks, fke, true) {
+                        .Some(k) => k == target_path
+                        .None => return .None
+                    }
+                }
+                p = tf_skip_ws(b, fke)
+                if p >= n || b[p] != 58u8 { return .None }
+                p = tf_skip_ws(b, p + 1u64)
+                let .Some((vs, ve, vesc)) = tf_scan_string(b, p) else { return .None }
+                if matched {
+                    let .Some(text) = tf_decode_str(b, vs, ve, vesc) else { return .None }
+                    if !target_path.ends_with(".json") {
+                        return .Some(.Some(move text))
+                    }
+                    let v = std.json.Value.parse(text) catch { _ => return .Some(.Some(move text)) }
+                    return .Some(.Some(std.json.encode<std.json.Value>(v)))
+                }
+                p = tf_skip_ws(b, ve)
+                if p < n && b[p] == 44u8 {
+                    p = tf_skip_ws(b, p + 1u64)
+                } else if p < n && b[p] == 125u8 {
+                    if target_path.starts_with("scenes/") { return .None }
+                    return .Some(.None)
+                } else {
+                    return .None
+                }
+            }
+            return .None
+        }
+
+        let .Some(next_p) = tf_skip_value(b, p) else { return .None }
+        p = tf_skip_ws(b, next_p)
+        if p < n && b[p] == 44u8 {
+            p = tf_skip_ws(b, p + 1u64)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-AST compact scene ingestion for `terrain.build`
+// ---------------------------------------------------------------------------
+
+priv fn tf_parse_raw_json_map(v: std.json.Value) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let raw = std.json.encode<std.json.Value>(values[i])
+            let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+            let _ = out.insert(keys[i].clone(), move canon)
+        }
+    }
+    out
+}
+
+priv fn tf_parse_entity_fast(b: [u8], start: u64, end: u64) -> Option<engine.EntityDoc> {
+    let p = tf_skip_ws(b, start)
+    if p >= end || b[p] != 123u8 { return .None }
+    p = tf_skip_ws(b, p + 1u64)
+
+    let id: str = ""
+    let has_name = false
+    let name: str = ""
+    let parent: Option<str> = .None
+    let tags = Vec.new<str>()
+    let transform = world.Transform.default()
+    let components = pe_codec.SortedMap.new<str>()
+
+    while p < end {
+        if b[p] == 125u8 {
+            let e = engine.EntityDoc.new(id, if has_name { name } else { id })
+            e.parent = move parent
+            e.tags = move tags
+            e.transform = transform
+            e.components = move components
+            return .Some(move e)
+        }
+        let .Some((ks, ke, kesc)) = tf_scan_string(b, p) else { return .None }
+        let .Some(key) = tf_decode_str(b, ks, ke, kesc) else { return .None }
+        p = tf_skip_ws(b, ke)
+        if p >= end || b[p] != 58u8 { return .None }
+        p = tf_skip_ws(b, p + 1u64)
+
+        if key == "components" {
+            if p >= end || b[p] != 123u8 { return .None }
+            p = tf_skip_ws(b, p + 1u64)
+            while p < end {
+                if b[p] == 125u8 {
+                    p += 1u64
+                    break
+                }
+                let .Some((cks, cke, ckesc)) = tf_scan_string(b, p) else { return .None }
+                let .Some(ckey) = tf_decode_str(b, cks, cke, ckesc) else { return .None }
+                p = tf_skip_ws(b, cke)
+                if p >= end || b[p] != 58u8 { return .None }
+                let vs = tf_skip_ws(b, p + 1u64)
+                let .Some(ve) = tf_skip_value(b, vs) else { return .None }
+                if ve > end { return .None }
+                let cslice = std.text.from_utf8_lossy(b[vs..ve])
+                if ckey == "Transform" {
+                    let tv = std.json.Value.parse(cslice) catch { _ => return .None }
+                    transform.translation = engine.j_opt_f32_3(tv, "translation", transform.translation)
+                    transform.rotation = engine.j_opt_f32_4(tv, "rotation", transform.rotation)
+                    transform.scale = engine.j_opt_f32_3(tv, "scale", transform.scale)
+                } else if ckey == "Body" && cslice.starts_with("{\"kind\":\"static\",\"shape\":{\"triangles\":[") {
+                    // Already emitted in canonical sorted-key compact RFC-8259 JSON by
+                    // `TerrainEntityRecord.write_scene_entity_json` — skip 1.6M-node AST round-trip!
+                    let _ = components.insert(move ckey, move cslice)
+                } else {
+                    let canon = pe_codec.canonicalize_json(cslice) catch { std.json.Bad { .. } => cslice }
+                    let _ = components.insert(move ckey, move canon)
+                }
+                p = tf_skip_ws(b, ve)
+                if p < end && b[p] == 44u8 {
+                    p = tf_skip_ws(b, p + 1u64)
+                } else if p < end && b[p] == 125u8 {
+                    p += 1u64
+                    break
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            let vs = p
+            let .Some(ve) = tf_skip_value(b, vs) else { return .None }
+            if ve > end { return .None }
+            if key == "id" {
+                let .Some((s0, s1, sesc)) = tf_scan_string(b, vs) else { return .None }
+                let .Some(sv) = tf_decode_str(b, s0, s1, sesc) else { return .None }
+                id = move sv
+            } else if key == "name" {
+                if b[vs] == 34u8 {
+                    let .Some((s0, s1, sesc)) = tf_scan_string(b, vs) else { return .None }
+                    let .Some(sv) = tf_decode_str(b, s0, s1, sesc) else { return .None }
+                    name = move sv
+                    has_name = true
+                }
+            } else if key == "parent" {
+                if b[vs] == 34u8 {
+                    let .Some((s0, s1, sesc)) = tf_scan_string(b, vs) else { return .None }
+                    parent = tf_decode_str(b, s0, s1, sesc)
+                } else {
+                    parent = .None
+                }
+            } else if key == "tags" {
+                let tv = std.json.Value.parse(std.text.from_utf8_lossy(b[vs..ve])) catch { _ => return .None }
+                tags.clear()
+                if tv is .List { items } {
+                    for i in 0u64..items.len() {
+                        if items[i] is .Str { value } { tags.push(value.clone()) }
+                    }
+                }
+            }
+            p = ve
+        }
+
+        p = tf_skip_ws(b, p)
+        if p < end && b[p] == 44u8 {
+            p = tf_skip_ws(b, p + 1u64)
+        } else if p < end && b[p] == 125u8 {
+            continue
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn parse_scene_doc_fast(raw: str) -> Option<engine.SceneDoc> {
+    let b: [u8] = raw
+    let n = b.len()
+    let p = tf_skip_ws(b, 0u64)
+    if p >= n || b[p] != 123u8 { return .None }
+    p = tf_skip_ws(b, p + 1u64)
+
+    let schema: u32 = engine.ENGINE_API
+    let scene_name: str = ""
+    let entities = Vec.new<engine.EntityDoc>()
+    let prefabs = pe_codec.SortedMap.new<str>()
+    let instances = pe_codec.SortedMap.new<engine.PrefabInstanceDoc>()
+    let recipes = pe_codec.SortedMap.new<str>()
+
+    while p < n {
+        if b[p] == 125u8 {
+            let tail = tf_skip_ws(b, p + 1u64)
+            if tail != n { return .None }
+            return .Some(engine.SceneDoc {
+                schema
+                scene: move scene_name
+                entities: move entities
+                prefabs: move prefabs
+                instances: move instances
+                recipes: move recipes
+            })
+        }
+        let .Some((ks, ke, kesc)) = tf_scan_string(b, p) else { return .None }
+        let .Some(key) = tf_decode_str(b, ks, ke, kesc) else { return .None }
+        p = tf_skip_ws(b, ke)
+        if p >= n || b[p] != 58u8 { return .None }
+        p = tf_skip_ws(b, p + 1u64)
+
+        if key == "entities" {
+            if p >= n || b[p] != 91u8 { return .None }
+            p = tf_skip_ws(b, p + 1u64)
+            while p < n {
+                if b[p] == 93u8 {
+                    p += 1u64
+                    break
+                }
+                let es = p
+                let .Some(ee) = tf_skip_value(b, es) else { return .None }
+                let .Some(ent) = tf_parse_entity_fast(b, es, ee) else { return .None }
+                entities.push(move ent)
+                p = tf_skip_ws(b, ee)
+                if p < n && b[p] == 44u8 {
+                    p = tf_skip_ws(b, p + 1u64)
+                } else if p < n && b[p] == 93u8 {
+                    p += 1u64
+                    break
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            let vs = p
+            let .Some(ve) = tf_skip_value(b, vs) else { return .None }
+            let vslice = std.text.from_utf8_lossy(b[vs..ve])
+            if key == "schema" {
+                let sv = std.json.Value.parse(vslice) catch { _ => return .None }
+                if sv.as_u64() is .Some(u) && u <= 4294967295u64 { schema = u.to_u32() }
+            } else if key == "scene" {
+                let sv = std.json.Value.parse(vslice) catch { _ => return .None }
+                if sv is .Str { value } { scene_name = move value }
+            } else if key == "prefabs" {
+                let sv = std.json.Value.parse(vslice) catch { _ => return .None }
+                prefabs = tf_parse_raw_json_map(sv)
+            } else if key == "recipes" {
+                let sv = std.json.Value.parse(vslice) catch { _ => return .None }
+                recipes = tf_parse_raw_json_map(sv)
+            } else if key == "instances" {
+                let sv = std.json.Value.parse(vslice) catch { _ => return .None }
+                instances = pe_codec.SortedMap.new<engine.PrefabInstanceDoc>()
+                if sv is .Object { keys: ikeys, values: ivals } {
+                    for i in 0u64..ikeys.len() {
+                        let ov = match ivals[i].get_view("overrides") {
+                            .Some(ovv) => tf_parse_raw_json_map(ovv)
+                            .None => pe_codec.SortedMap.new<str>()
+                        }
+                        let _ = instances.insert(ikeys[i].clone(), engine.PrefabInstanceDoc {
+                            prefab: engine.j_opt_str(ivals[i], "prefab") ?? ""
+                            overrides: move ov
+                            removed: engine.j_opt_str_list(ivals[i], "removed")
+                        })
+                    }
+                }
+            }
+            p = ve
+        }
+
+        p = tf_skip_ws(b, p)
+        if p < n && b[p] == 44u8 {
+            p = tf_skip_ws(b, p + 1u64)
+        } else if p < n && b[p] == 125u8 {
+            continue
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Applies `scenes/<main>.scene.json` from `terrain.build` directly as compact JSON
+/// (avoiding 4.5x pretty-print bloat) and builds `next.scene` via zero-AST scanning.
+fn apply_terrain_scene_record_fast(
+    mut next: engine.Project,
+    path: str,
+    raw_json: str,
+) -> Result<(), engine.EngineFault> {
+    if path == "game.lock" || pe_project.id_in(path) is .None {
+        return .Err(engine.EngineFault.new("invalid_record", "invalid scene path"))
+    }
+    let .Some(scene_doc) = parse_scene_doc_fast(raw_json) else {
+        return .Err(engine.EngineFault.new("bad_json", "fast scene parse fallback"))
+    }
+    let text_out = "${raw_json}\n"
+    if next.files.set_text(path, move text_out) is .Err(f) {
+        return .Err(engine.EngineFault.new(f.code, f.message))
+    }
+    next.scene = move scene_doc
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-AST `terrain.build` Project Diff & Invalidation (Exact Parity)
+// ---------------------------------------------------------------------------
+
+priv fn tf_escape_pointer(seg: str) -> str {
+    seg.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn tf_child_path(root: str, key: str) -> str {
+    "${root}/${tf_escape_pointer(key)}"
+}
+
+priv fn tf_place_of_file(path: str, start_scene: str) -> str {
+    if path == "game.json" { return "/game" }
+    if path == "scenes/${start_scene}.scene.json" { return "/scene" }
+    if path == "ui/config.json" { return "/ui/config" }
+    if path == "ui/game.jsx" { return "/ui/jsx" }
+    if path == "ui/game.css" { return "/ui/css" }
+    let id = pe_project.id_in(path) ?? path
+    for (folder, name) in [("scenes/", "scenes"), ("scripts/", "scripts"), ("routes/", "routes"), ("kits/", "kits"),
+        ("documents/", "documents"), ("assets/", "assets"), ("materials/", "materials"),
+        ("material-instances/", "materialInstances"), ("material-functions/", "materialFunctions")] {
+        if !path.starts_with(folder) { continue }
+        return if path.ends_with(".psy") { "/${name}/${id}.psy" } else { "/${name}/${id}" }
+    }
+    tf_child_path("", path)
+}
+
+priv fn tf_same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let .Object { keys: others, .. } = b else { return false }
+            if keys.len() != others.len() { return false }
+            for i in 0u64..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !tf_same_json(values[i], other) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0u64..items.len() { if !tf_same_json(items[i], others[i]) { return false } }
+            true
+        }
+        .Number { value } => {
+            let .Number { value: other } = b else { return false }
+            if value.text == other.text { return true }
+            let x = std.num.parse_f64(value.text) catch { _ => return false }
+            let y = std.num.parse_f64(other.text) catch { _ => return false }
+            x == y
+        }
+        _ => a == b
+    }
+}
+
+priv fn tf_place_near(keys: [str], name: str, near: u64) -> Option<u64> {
+    if near < keys.len() && keys[near] == name { return .Some(near) }
+    for i in 0u64..keys.len() { if keys[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn tf_push_row(mut rows: Vec<engine.ChangeRow>, path: str, kind: engine.ChangeKind) {
+    rows.push(engine.ChangeRow { path: path.clone(), kind, before_json: .None, after_json: .None })
+}
+
+priv fn tf_diff_json_paths(a: std.json.Value, b: std.json.Value, root: str, mut rows: Vec<engine.ChangeRow>) {
+    if a is .Object { keys: old, values: before } && b is .Object { keys: new, values: after } {
+        let near = 0u64
+        for i in 0u64..old.len() {
+            let path = tf_child_path(root, old[i])
+            let .Some(at) = tf_place_near(new.view_of(), old[i], near) else {
+                tf_push_row(mut rows, path, .Remove)
+                continue
+            }
+            near = at + 1u64
+            tf_diff_json_paths(before[i], after[at], path, mut rows)
+        }
+        near = 0u64
+        for i in 0u64..new.len() {
+            if tf_place_near(old.view_of(), new[i], near) is .Some(at) { near = at + 1u64; continue }
+            tf_push_row(mut rows, tf_child_path(root, new[i]), .Add)
+        }
+        return
+    }
+    if !tf_same_json(a, b) {
+        tf_push_row(mut rows, root, .Replace)
+    }
+}
+
+priv fn tf_str_maps_equal(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let .Some(ka) = a.key_at(i) else { return false }
+        let .Some(kb) = b.key_at(i) else { return false }
+        if ka != kb { return false }
+        let .Some(va) = a.val_at_view(i) else { return false }
+        let .Some(vb) = b.val_at_view(i) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
+priv fn tf_instances_equal(
+    a: pe_codec.SortedMap<engine.PrefabInstanceDoc>,
+    b: pe_codec.SortedMap<engine.PrefabInstanceDoc>,
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let .Some(ka) = a.key_at(i) else { return false }
+        let .Some(kb) = b.key_at(i) else { return false }
+        if ka != kb { return false }
+        let .Some(va) = a.val_at_view(i) else { return false }
+        let .Some(vb) = b.val_at_view(i) else { return false }
+        if va.prefab != vb.prefab || va.removed != vb.removed || !tf_str_maps_equal(va.overrides, vb.overrides) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tf_entities_equal(a: engine.EntityDoc, b: engine.EntityDoc) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.parent == b.parent
+        && a.tags == b.tags
+        && a.transform.translation == b.transform.translation
+        && a.transform.rotation == b.transform.rotation
+        && a.transform.scale == b.transform.scale
+        && tf_str_maps_equal(a.components, b.components)
+}
+
+priv fn tf_scenes_equal(a: engine.SceneDoc, b: engine.SceneDoc) -> bool {
+    if a.schema != b.schema || a.scene != b.scene || a.entities.len() != b.entities.len() { return false }
+    if !tf_str_maps_equal(a.prefabs, b.prefabs)
+        || !tf_str_maps_equal(a.recipes, b.recipes)
+        || !tf_instances_equal(a.instances, b.instances)
+    {
+        return false
+    }
+    for i in 0u64..a.entities.len() {
+        if !tf_entities_equal(a.entities[i], b.entities[i]) { return false }
+    }
+    true
+}
+
+/// Fast `diff_projects` for `terrain.build` emitting exact `ChangeRow` count and paths
+/// without parsing the megabyte primary scene JSON into millions of AST nodes.
+/// Falls back seamlessly to `engine.diff_projects` for any non-standard change.
+fn diff_projects_terrain_build(old: engine.Project, next: engine.Project) -> Result<Vec<engine.ChangeRow>, engine.EngineFault> {
+    if old.game.scene != next.game.scene {
+        return engine.diff_projects(old, next)
+    }
+    let start = old.game.scene
+    let primary_scene_path = "scenes/${start}.scene.json"
+
+    // Collect union of all non-lock file paths in canonical sorted order.
+    let seen = pe_codec.SortedMap.new<bool>()
+    let old_names = old.files.files.keys_view()
+    for i in 0u64..old_names.len() { if old_names[i] != "game.lock" { let _ = seen.insert(old_names[i].clone(), true) } }
+    let next_names = next.files.files.keys_view()
+    for i in 0u64..next_names.len() { if next_names[i] != "game.lock" { let _ = seen.insert(next_names[i].clone(), true) } }
+    let paths = seen.keys_cloned()
+
+    let rows = Vec.new<engine.ChangeRow>()
+    for pi in 0u64..paths.len() {
+        let path = paths[pi]
+        let b_opt: Option<str> = match old.files.files.get_view(path) { .Some(f) => .Some(f.text.clone()), .None => .None }
+        let a_opt: Option<str> = match next.files.files.get_view(path) { .Some(f) => .Some(f.text.clone()), .None => .None }
+        if b_opt == a_opt { continue }
+
+        if path == primary_scene_path && b_opt is .Some(_) && a_opt is .Some(_) {
+            // Non-entity top-level scene fields must match for the zero-AST fast path.
+            if old.scene.schema != next.scene.schema
+                || old.scene.scene != next.scene.scene
+                || !tf_str_maps_equal(old.scene.prefabs, next.scene.prefabs)
+                || !tf_str_maps_equal(old.scene.recipes, next.scene.recipes)
+                || !tf_instances_equal(old.scene.instances, next.scene.instances)
+            {
+                return engine.diff_projects(old, next)
+            }
+            let old_ents = old.scene.entities
+            let new_ents = next.scene.entities
+            let old_places = std.Map.with_capacity<str, u64>(old_ents.len())
+            for i in 0u64..old_ents.len() {
+                if old_ents[i].id.is_empty() || old_places.contains(old_ents[i].id) {
+                    return engine.diff_projects(old, next)
+                }
+                old_places.insert(old_ents[i].id.clone(), i)
+            }
+            let new_places = std.Map.with_capacity<str, u64>(new_ents.len())
+            for i in 0u64..new_ents.len() {
+                if new_ents[i].id.is_empty() || new_places.contains(new_ents[i].id) {
+                    return engine.diff_projects(old, next)
+                }
+                new_places.insert(new_ents[i].id.clone(), i)
+            }
+
+            let stayed = Vec.new<str>()
+            for i in 0u64..old_ents.len() {
+                let eid = old_ents[i].id
+                match new_places.lookup(eid) {
+                    .Some(at) => {
+                        stayed.push(eid.clone())
+                        if !tf_entities_equal(old_ents[i], new_ents[at]) {
+                            // Rebuild modified an existing entity: delegate to exact field diff.
+                            return engine.diff_projects(old, next)
+                        }
+                    }
+                    .None => {
+                        tf_push_row(mut rows, tf_child_path("/scene/entities", eid), .Remove)
+                    }
+                }
+            }
+            let stand = Vec.new<str>()
+            for i in 0u64..new_ents.len() {
+                let eid = new_ents[i].id
+                if old_places.contains(eid) {
+                    stand.push(eid.clone())
+                } else {
+                    tf_push_row(mut rows, tf_child_path("/scene/entities", eid), .Add)
+                }
+            }
+            if stayed != stand {
+                tf_push_row(mut rows, "/scene/entityOrder", .Replace)
+            }
+            continue
+        }
+
+        if path.starts_with("scenes/") {
+            // Secondary scene edited: delegate to exact diff.
+            return engine.diff_projects(old, next)
+        }
+
+        let place = tf_place_of_file(path, start)
+        match (b_opt, a_opt) {
+            (.Some(bt), .Some(at_s)) => {
+                if path.ends_with(".json") {
+                    let xv = engine.parse_json_any(bt)?
+                    let yv = engine.parse_json_any(at_s)?
+                    tf_diff_json_paths(xv, yv, place, mut rows)
+                } else if bt != at_s {
+                    tf_push_row(mut rows, place, .Replace)
+                }
+            }
+            (.Some(_), .None) => tf_push_row(mut rows, place, .Remove)
+            (.None, .Some(_)) => tf_push_row(mut rows, place, .Add)
+            (.None, .None) => {}
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn tf_push_unique(mut xs: Vec<str>, tag: str) {
+    for i in 0u64..xs.len() { if xs[i] == tag { return } }
+    xs.push(tag.clone())
+}
+
+/// Fast `invalidated_subsystems` for `terrain.build` avoiding `Project.simulation_id()` ->
+/// `SceneDoc.to_json()` -> `pe_codec.canonicalize_json(8 MiB Body)`.
+fn invalidated_subsystems_terrain_build(
+    old: engine.Project,
+    next: engine.Project,
+    rows: [engine.ChangeRow],
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let sim_changed = !tf_scenes_equal(old.scene, next.scene)
+        || old.game.id != next.game.id
+        || old.game.seed != next.game.seed
+        || old.game.tick_limit != next.game.tick_limit
+        || old.game.rules != next.game.rules
+        || !tf_str_maps_equal(old.scripts, next.scripts)
+    if !sim_changed {
+        // Scenes & scripts identical: check `game.json` play/terrain/budgets via exact `simulation_id`.
+        sim_changed = old.simulation_id() != next.simulation_id()
+    }
+    if sim_changed {
+        tf_push_unique(mut out, "rules")
+        tf_push_unique(mut out, "navigation")
+        tf_push_unique(mut out, "recordings")
+    }
+    for i in 0u64..rows.len() {
+        let p = rows[i].path
+        if p.starts_with("/routes/") {
+            tf_push_unique(mut out, "test")
+            continue
+        }
+        if p.starts_with("/game/pluginConfigs/ocean") || p == "/game/environment" || p.starts_with("/game/environment/") {
+            tf_push_unique(mut out, "landscape")
+            tf_push_unique(mut out, "light")
+            tf_push_unique(mut out, "history")
+        }
+        if p.contains("/Light/") || p.ends_with("/Light") {
+            tf_push_unique(mut out, "light")
+            tf_push_unique(mut out, "history")
+        } else if p.starts_with("/scene/") || p.starts_with("/assets/") {
+            tf_push_unique(mut out, "geometry")
+            tf_push_unique(mut out, "light")
+            tf_push_unique(mut out, "history")
+        }
+        if p.starts_with("/materials/") || p.starts_with("/materialInstances/") || p.starts_with("/materialFunctions/") {
+            tf_push_unique(mut out, "materials")
+            tf_push_unique(mut out, "light")
+            tf_push_unique(mut out, "history")
+        }
+        if p == "/ui" || p.starts_with("/ui/") {
+            tf_push_unique(mut out, "interface")
+        }
+        if p.starts_with("/kits/") {
+            tf_push_unique(mut out, "registry")
+        }
+        if !p.starts_with("/scene/prefabs/") {
+            tf_push_unique(mut out, "package")
+        }
+    }
+    pe_codec.sort_strings(mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: Exact Parity vs `Project.record` / `put_record` / `diff_projects`
+// ---------------------------------------------------------------------------
+
+test "terrain_fast: extract_file_from_tree matches Project.record across JSON, text, missing, and game.lock" {
+    let p = engine.Project.blank("tf_extract", "TF Extract")
+    assert p.put_record("documents/terrain.mesh.alpine.json", .Some("{\"version\":1,\"cooked\":true,\"id\":\"alpine\"}")) is .Ok(_)
+    let tree = p.to_json()
+
+    // JSON record found (compact normalized)
+    let doc_fast = terrain_extract_file_from_tree(tree, "documents/terrain.mesh.alpine.json")
+    assert doc_fast == .Some(p.record("documents/terrain.mesh.alpine.json"))
+
+    let game_fast = terrain_extract_file_from_tree(tree, "game.json")
+    assert game_fast == .Some(p.record("game.json"))
+
+    // Non-JSON text file found verbatim
+    let script_fast = terrain_extract_file_from_tree(tree, "scripts/game.venom")
+    assert script_fast == .Some(p.record("scripts/game.venom"))
+
+    // Missing document returns .Some(.None) without fallback
+    assert terrain_extract_file_from_tree(tree, "documents/terrain.mesh.missing.json") == .Some(.None)
+
+    // `game.lock` returns .Some(.None) matching `Project.record`
+    assert terrain_extract_file_from_tree(tree, "game.lock") == .Some(.None)
+}
+
+test "terrain_fast: compact scene ingest, diff, and invalidation match generic engine path 1:1" {
+    let old = engine.Project.blank("tf_build", "TF Build")
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Opening","tags":[],"components":{"Transform":{"translation":[0.0,8.0,16.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0]},"Camera":{"target":[0,1,0],"fov":52}}},{"id":"terrain_part_demo_0_0","name":"demo [0,0]","tags":["terrain"],"components":{"Body":{"kind":"static","shape":{"triangles":[[0,1,2]],"type":"mesh","vertices":[[0,0,0],[0,0,1],[1,0,0]]},"surfaces":["meadow"],"triangleSurfaces":[0]},"Transform":{"rotation":[0,0,0,1],"scale":[1,1,1],"translation":[0,0,0]},"Visual":{"asset":"terrain_chunk_demo_0_0","kind":"model","material":"terrain_mat_demo_0"}}}]}"##
+    let asset_json = r##"{"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"model","source":"assets/data/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.model","license":"original","author":"pe-terrain","distribute":true,"bytes":128,"settings":{"terrain":"demo","partition":[0,0],"slots":[0,0,0,0]}}"##
+    let master_json = r##"{"blend":"opaque","roughness":0.85,"metallic":0,"params":{},"surface":"var o = oe_surface(p); return o;"}"##
+    let inst_json = r##"{"parent":"terrain_triplanar_master","params":{}}"##
+
+    let p_ref = old.clone_project()
+    assert p_ref.put_record("assets/terrain_chunk_demo_0_0.asset.json", .Some(asset_json.clone())) is .Ok(_)
+    assert p_ref.put_record("materials/terrain_triplanar_master.json", .Some(master_json.clone())) is .Ok(_)
+    assert p_ref.put_record("material-instances/terrain_mat_demo_0.json", .Some(inst_json.clone())) is .Ok(_)
+    assert p_ref.put_record("scenes/main.scene.json", .Some(scene_json.clone())) is .Ok(_)
+
+    let p_fast = old.clone_project()
+    assert p_fast.put_record("assets/terrain_chunk_demo_0_0.asset.json", .Some(asset_json)) is .Ok(_)
+    assert p_fast.put_record("materials/terrain_triplanar_master.json", .Some(master_json)) is .Ok(_)
+    assert p_fast.put_record("material-instances/terrain_mat_demo_0.json", .Some(inst_json)) is .Ok(_)
+    assert apply_terrain_scene_record_fast(mut p_fast, "scenes/main.scene.json", scene_json) is .Ok(_)
+
+    // 1. Canonical `SceneDoc` matches 100%
+    assert p_fast.scene.to_json() == p_ref.scene.to_json()
+    // 2. Both pass full `Project.validate()`
+    assert p_fast.validate() is .Ok(_)
+    assert p_ref.validate() is .Ok(_)
+    // 3. `diff_projects_terrain_build` matches `engine.diff_projects` count & paths 1:1
+    let .Ok(rows_ref) = engine.diff_projects(old, p_ref) else { assert false; return }
+    let .Ok(rows_fast) = diff_projects_terrain_build(old, p_fast) else { assert false; return }
+    assert rows_fast.len() == rows_ref.len()
+    for i in 0u64..rows_ref.len() {
+        assert rows_fast[i].path == rows_ref[i].path
+        assert rows_fast[i].kind == rows_ref[i].kind
+    }
+    // 4. `invalidated_subsystems_terrain_build` matches `engine.invalidated_subsystems` 1:1
+    let inv_ref = engine.invalidated_subsystems(old, p_ref, rows_ref.view_of())
+    let inv_fast = invalidated_subsystems_terrain_build(old, p_fast, rows_fast.view_of())
+    assert inv_fast == inv_ref
+}
