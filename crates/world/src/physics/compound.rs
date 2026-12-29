@@ -102,9 +102,15 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
     patch
 }
 
-pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+pub(super) fn cast(
+    a: Motion,
+    b: Motion,
+    solved: Option<Feature>,
+    accept: &impl Fn(Cast) -> bool,
+) -> Option<Cast> {
     let mut best = None;
     let point_ray = matches!(a.collider.shape, Shape::Sphere { radius: 0. });
+    let source_compound = matches!(a.collider.shape, Shape::Compound { .. });
     let target_compound = matches!(b.collider.shape, Shape::Compound { .. });
     let interior = Cell::new(None);
     let exposed_start = Cell::new(false);
@@ -123,6 +129,9 @@ pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Opti
             let tag = |mut hit: Cast| {
                 if target_compound {
                     hit.feature = hit.feature.with_part(j);
+                }
+                if source_compound {
+                    hit.feature = hit.feature.with_part_a(i);
                 }
                 hit
             };
@@ -147,8 +156,12 @@ pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Opti
                 }
                 false
             };
+            let same = solved.is_some_and(|f| {
+                (!source_compound || f.part_a() == Some(i as u32))
+                    && (!target_compound || f.part() == Some(j as u32))
+            });
             if bounds.intersects(bb)
-                && let Some(hit) = super::cast_one(x, y, &keep).map(tag)
+                && let Some(hit) = super::cast_one(x, y, same, &keep).map(tag)
                 && best.is_none_or(|old: Cast| {
                     hit.fraction < old.fraction
                         || hit.fraction == old.fraction && hit.contact.gap < old.contact.gap

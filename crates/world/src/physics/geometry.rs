@@ -1,6 +1,7 @@
 //! Shared narrow phase for dynamics, sensors and agent queries. A contact's
 //! signed gap is positive when separated. Its normal points from b to a, its
 //! point is halfway between the two witness points.
+use super::solver_types::SLOP;
 use super::*;
 
 #[path = "planar/geometry.rs"]
@@ -1310,11 +1311,12 @@ fn entry_face(a: Motion, b: Motion, n: V) -> V {
 
 /// Conservative advancement on the separating axis, including a bound for
 /// angular travel. No fixed number of discrete samples is used for convex casts.
-fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast> {
+fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>, solved: bool) -> Option<Cast> {
     let relative = a.travel - b.travel;
     let spin_a = a.angular_bound();
     let spin_b = b.angular_bound();
     let mut fraction = 0.;
+    let mut allowance = 0.;
     let faceted = |c: Collider| c.hull.is_some_and(|h| h.curve().is_none());
     let rotating_solid = (spin_a > 0. || spin_b > 0.)
         && (faceted(a.collider) || faceted(b.collider))
@@ -1326,7 +1328,17 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
         let pa = a.at(fraction).primitive();
         let pb = triangle.unwrap_or_else(|| b.at(fraction).primitive());
         let mut c = separation(pa, pb);
-        if c.gap <= CAST_EPS {
+        // After a grazing impact the free rotation of an asymmetric body
+        // can leave a small positive gap even though the constant-spin
+        // cast ended at contact. A recast of the same solved piece with
+        // sub-slop normal travel is still a continuous contact. Sweep to
+        // the solver's penetration tolerance in this case, so rotation
+        // into a deeper hit on the same piece still stops the island.
+        if iteration == 0 && solved && c.gap > CAST_EPS && c.gap <= SLOP {
+            allowance = SLOP;
+        }
+        let remaining = c.gap + allowance;
+        if remaining <= CAST_EPS {
             // A zero-radius ray can land exactly in the triangle plane. At
             // that point the winding alone cannot identify the incident side.
             if triangle.is_some() && fraction > 0. && c.n.dot(relative) > 0. {
@@ -1351,9 +1363,9 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
         if approach < EPS {
             return None;
         }
-        let mut step = c.gap / approach;
+        let mut step = remaining / approach;
         if rotating_solid && iteration >= 2 && step < 1. - fraction {
-            step = solid::advance(a, b, fraction, c, step, [spin_a,spin_b]);
+            step = solid::advance(a, b, fraction, c, step, [spin_a, spin_b]);
         }
         let next = fraction + step;
         if next > 1. + EPS {
@@ -1566,7 +1578,7 @@ fn walk_fixed_mesh(a: Motion, b: Motion, flip: bool, any: bool, accept: &impl Fn
         }
         #[cfg(test)]
         TESTED.with(|n| n.set(n.get() + 1));
-        if let Some(mut hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p)))) {
+        if let Some(mut hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p))), false) {
             if flip {
                 hit.contact = hit.contact.flipped();
             } else {
@@ -1601,7 +1613,7 @@ thread_local! {
 pub(super) fn cast_full_scan(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
     let mut best: Option<Cast> = None;
     b.collider.triangles_indexed(a.bounds().grow(CAST_EPS), |index, triangle| {
-        if let Some(mut hit) = cast_convex(a, b, Some(triangle)) {
+        if let Some(mut hit) = cast_convex(a, b, Some(triangle), false) {
             hit.feature = hit.feature.with_triangle(index);
             if accept(hit) && better(hit, best) {
                 best = Some(hit);
@@ -1617,29 +1629,45 @@ pub(super) fn cast_in(
     a: Motion,
     b: Motion,
     plane: Option<Plane>,
+    solved: Option<Feature>,
     accept: impl Fn(Cast) -> bool,
 ) -> Option<Cast> {
     match plane {
         Some(p) => flat::cast(a, b, p).filter(|h| accept(*h)),
-        None => cast(a, b, accept),
+        None => cast_solved(a, b, solved, accept),
     }
 }
 pub(super) fn cast(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
-    if matches!(a.collider.shape, Shape::Compound { .. }) || matches!(b.collider.shape, Shape::Compound { .. }) {
-        return compound::cast(a,b,&accept);
-    }
-    cast_one(a,b,&accept)
+    cast_solved(a, b, None, accept)
 }
-fn cast_one(a:Motion,b:Motion,accept:&impl Fn(Cast)->bool)->Option<Cast> {
+fn cast_solved(
+    a: Motion,
+    b: Motion,
+    solved: Option<Feature>,
+    accept: impl Fn(Cast) -> bool,
+) -> Option<Cast> {
+    if matches!(a.collider.shape, Shape::Compound { .. })
+        || matches!(b.collider.shape, Shape::Compound { .. })
+    {
+        return compound::cast(a, b, solved, &accept);
+    }
+    cast_one(a, b, solved.is_some(), &accept)
+}
+fn cast_one(
+    a: Motion,
+    b: Motion,
+    solved: bool,
+    accept: &impl Fn(Cast) -> bool,
+) -> Option<Cast> {
     match (a.collider.shape, b.collider.shape) {
         (Shape::Sphere { radius: 0. }, Shape::Convex { .. })
-            if a.spin == V::ZERO && b.spin == V::ZERO => solid::ray(a,b).filter(|h| accept(*h)),
+            if a.spin == V::ZERO && b.spin == V::ZERO => solid::ray(a, b).filter(|h| accept(*h)),
         (Shape::Sphere { radius: 0. }, Shape::Cylinder { .. } | Shape::Cone { .. })
-            if a.spin == V::ZERO && b.spin == V::ZERO => ray_curved(a,b).filter(|h| accept(*h)),
+            if a.spin == V::ZERO && b.spin == V::ZERO => ray_curved(a, b).filter(|h| accept(*h)),
         (Shape::Mesh { .. }, Shape::Mesh { .. }) => None,
         (Shape::Mesh { .. }, _) => cast_mesh(b, a, true, accept),
         (_, Shape::Mesh { .. }) => cast_mesh(a, b, false, accept),
-        _ => cast_convex(a, b, None).filter(|h| accept(*h)),
+        _ => cast_convex(a, b, None, solved).filter(|h| accept(*h)),
     }
 }
 
@@ -2166,5 +2194,85 @@ mod tests {
             "concave corner must yield exact +Y floor and -X wall contacts: {:?}",
             patch.contacts()
         );
+    }
+
+    #[test]
+    fn solved_grazing_cast_sweeps_to_slop_and_respects_compound_parts() {
+        let (box_shape, box_hull) = convex_box([0.5; 3]);
+        let floor = Motion::still(hull_collider(&box_shape, &box_hull, dvec3(0.0, -0.5, 0.0), Q::IDENTITY));
+
+        // 1. Sub-SLOP grazing dip (starts at gap = 1e-5 <= SLOP, dips by 2e-5 < SLOP):
+        //    unsolved cast stops at CAST_EPS; solved cast ignores the sub-SLOP graze.
+        let shallow = Motion {
+            collider: hull_collider(&box_shape, &box_hull, dvec3(0.0, 0.5 + 1.0e-5, 0.0), Q::IDENTITY),
+            travel: dvec3(0.1, -2.0e-5, 0.0),
+            spin: V::ZERO,
+            center: V::ZERO,
+        };
+        assert!(cast_in(shallow, floor, None, None, |h| h.fraction > 1e-10).is_some());
+        assert!(cast_in(shallow, floor, None, Some(Feature::NONE), |h| h.fraction > 1e-10).is_none());
+
+        // 2. Deeper motion past SLOP (starts at gap = 1e-5, travels -1e-4 down -> gap = -9e-5 < -SLOP):
+        //    solved cast still stops once penetration reaches SLOP.
+        let deeper = Motion {
+            travel: dvec3(0.1, -1.0e-4, 0.0),
+            ..shallow
+        };
+        let hit = cast_in(deeper, floor, None, Some(Feature::NONE), |h| h.fraction > 1e-10)
+            .expect("solved cast must still stop when penetration reaches SLOP");
+        assert!(
+            (hit.fraction - (1.0e-5 + SLOP - CAST_EPS) / 1.0e-4).abs() < 0.02,
+            "unexpected solved hit fraction: {hit:?}"
+        );
+
+        // 3. Compound-vs-compound part_a/part matching and tagging:
+        let make_part = |min: [f32; 3], max: [f32; 3]| Shape::Convex {
+            vertices: vec![
+                [min[0], min[1], min[2]], [max[0], min[1], min[2]],
+                [max[0], max[1], min[2]], [min[0], max[1], min[2]],
+                [min[0], min[1], max[2]], [max[0], min[1], max[2]],
+                [max[0], max[1], max[2]], [min[0], max[1], max[2]],
+            ],
+            triangles: vec![
+                [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+                [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+            ],
+        };
+        let comp_a = Shape::Compound {
+            parts: vec![
+                make_part([-0.5, 0.0, -0.5], [0.5, 0.5, 0.5]),
+                make_part([-0.5, -0.5, -0.5], [0.5, 0.0, 0.5]),
+            ],
+        };
+        let hull_a = convex::prepare(&comp_a).unwrap().unwrap();
+        let comp_b = Shape::Compound {
+            parts: vec![
+                make_part([-2.0, -1.0, -2.0], [2.0, -0.5, 2.0]),
+                make_part([-2.0, -0.5, -2.0], [2.0, 0.0, 2.0]),
+            ],
+        };
+        let hull_b = convex::prepare(&comp_b).unwrap().unwrap();
+        let ma = Motion {
+            collider: hull_collider(&comp_a, &hull_a, dvec3(0.0, 0.5 + 1.0e-5, 0.0), Q::IDENTITY),
+            travel: dvec3(0.1, -2.0e-5, 0.0),
+            spin: V::ZERO,
+            center: V::ZERO,
+        };
+        let mb = Motion::still(hull_collider(&comp_b, &hull_b, V::ZERO, Q::IDENTITY));
+
+        // Unsolved cast hits part_a = 1 against part = 1 and tags both fields.
+        let raw = cast_in(ma, mb, None, None, |h| h.fraction > 1e-10).unwrap();
+        assert_eq!(raw.feature.part_a(), Some(1));
+        assert_eq!(raw.feature.part(), Some(1));
+
+        // Solved with matching (part_a = 1, part = 1) applies the SLOP allowance.
+        assert!(cast_in(ma, mb, None, Some(raw.feature), |h| h.fraction > 1e-10).is_none());
+
+        // Solved with a different part_a (0) or different part (0) does NOT suppress (1, 1).
+        let wrong_a = Feature::NONE.with_part_a(0).with_part(1);
+        let wrong_b = Feature::NONE.with_part_a(1).with_part(0);
+        assert!(cast_in(ma, mb, None, Some(wrong_a), |h| h.fraction > 1e-10).is_some());
+        assert!(cast_in(ma, mb, None, Some(wrong_b), |h| h.fraction > 1e-10).is_some());
     }
 }

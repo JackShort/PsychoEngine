@@ -1616,7 +1616,7 @@ impl<'a> Scene<'a> {
         if j == bodies.len() - 1 {
             surface::cast(a, self.terrain, |h| h.fraction > 1e-10)
         } else {
-            geometry::cast_in(a, bodies[j].motion(dt), self.config.plane, |h| {
+            geometry::cast_in(a, bodies[j].motion(dt), self.config.plane, None, |h| {
                 h.fraction > 1e-10
             })
         }

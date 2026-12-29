@@ -342,6 +342,143 @@ fn two_fast_dynamic_bodies_exchange_momentum() {
 }
 
 #[test]
+fn ccd_grazing_asymmetric_rotation_does_not_exhaust_impact_budget() {
+    let terrain = void();
+    let convex_aabb = |min: [f32; 3], max: [f32; 3]| Shape::Convex {
+        vertices: vec![
+            [min[0], min[1], min[2]],
+            [max[0], min[1], min[2]],
+            [max[0], max[1], min[2]],
+            [min[0], max[1], min[2]],
+            [min[0], min[1], max[2]],
+            [max[0], min[1], max[2]],
+            [max[0], max[1], max[2]],
+            [min[0], max[1], max[2]],
+        ],
+        triangles: vec![
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+            [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+        ],
+    };
+
+    let q_raw = (Q::from_rotation_x(-0.1) * Q::from_rotation_z(-0.1))
+        .to_array()
+        .map(|v| v as f32);
+    let q = quat(q_raw);
+    let h = dvec3(0.5, 0.25, 0.05);
+    let r = q * dvec3(h.x, -h.y, -h.z);
+
+    // 1. Single asymmetric convex hull: torque-free Euler precession leaves a
+    //    sub-SLOP positive gap (> CAST_EPS) right after the grazing impact
+    //    solve. Before the recast allowance fix, this exhausted
+    //    MAX_ISLAND_IMPACTS ("Physics CCD impact budget exceeded") on tick 1.
+    for (wb, gap0) in [
+        (dvec3(20.0, -50.0, 0.0), 5.0e-7_f64),
+        (dvec3(40.0, -74.0, 0.0), 1.0e-6_f64),
+    ] {
+        let mut w = Physics::new(PhysicsConfig {
+            gravity: [0.0, 0.0, 0.0],
+            ..Default::default()
+        })
+        .unwrap();
+        put(&mut w, "floor", solid(cube(50., 0.5, 50.)), [0., -0.5, 0.]);
+        let w_world = q * wb;
+        let v_corner_y = w_world.cross(r).y;
+        let y0 = (-r.y + gap0) as f32;
+        let shard = Body {
+            ccd: true,
+            restitution: 0.0,
+            friction: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            terrain: false,
+            velocity: [20.0, (-v_corner_y - 0.002) as f32, 0.0],
+            angular_velocity: w_world.to_array().map(|v| v as f32),
+            ..body(convex_aabb([-0.5, -0.25, -0.05], [0.5, 0.25, 0.05]))
+        };
+        w.insert("shard", &shard, [0., y0, 0.], q_raw).unwrap();
+        for tick in 1..=10u32 {
+            w.step_at(&terrain, 0.0, tick)
+                .unwrap_or_else(|e| panic!("convex wb={wb:?} gap0={gap0} tick {tick} failed: {e}"));
+        }
+        let pose = w.pose("shard").unwrap();
+        assert!(
+            pose.translation[0] > 3.0 && pose.translation[1] > 0.0,
+            "grazing convex shard stalled or tunneled: {pose:?}"
+        );
+    }
+
+    // 2. Compound-vs-compound grazing recast + non-grazing genuine impact:
+    //    Partition the same asymmetric box into two convex parts (part_a 0 and
+    //    part_a 1) grazing part 0 of a compound floor+wall obstacle, then
+    //    striking the vertical wall (part 1 at x = 1.5). The grazing floor
+    //    recast must match (part_a = 0, part = 0) without exhausting the CCD
+    //    impact budget, while the genuine hit against part 1 must still stop
+    //    and reflect the body without tunneling.
+    let compound_shard = Shape::Compound {
+        parts: vec![
+            convex_aabb([0.0, -0.25, -0.05], [0.5, 0.25, 0.05]),
+            convex_aabb([-0.5, -0.25, -0.05], [0.0, 0.25, 0.05]),
+        ],
+    };
+    let floor_and_wall = Shape::Compound {
+        parts: vec![
+            convex_aabb([-10.0, -1.0, -10.0], [10.0, 0.0, 10.0]),
+            convex_aabb([1.5, 0.0, -10.0], [2.5, 4.0, 10.0]),
+        ],
+    };
+    let mut w = Physics::new(PhysicsConfig {
+        gravity: [0.0, 0.0, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    put(
+        &mut w,
+        "arena",
+        Body {
+            restitution: 0.8,
+            friction: 0.0,
+            ..solid(floor_and_wall)
+        },
+        [0., 0., 0.],
+    );
+    let wb = dvec3(20.0, -50.0, 0.0);
+    let w_world = q * wb;
+    let v_corner_y = w_world.cross(r).y;
+    let y0 = (-r.y + 5.0e-7) as f32;
+    let shard = Body {
+        ccd: true,
+        restitution: 0.8,
+        friction: 0.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        terrain: false,
+        velocity: [20.0, (-v_corner_y - 0.002) as f32, 0.0],
+        angular_velocity: w_world.to_array().map(|v| v as f32),
+        ..body(compound_shard)
+    };
+    w.insert("shard", &shard, [0., y0, 0.], q_raw).unwrap();
+    let mut rebounded = false;
+    for tick in 1..=15u32 {
+        w.step_at(&terrain, 0.0, tick)
+            .unwrap_or_else(|e| panic!("compound-vs-compound tick {tick} failed: {e}"));
+        let pose = w.pose("shard").unwrap();
+        assert!(
+            pose.translation[0] < 1.5 && pose.translation[1] > 0.0,
+            "compound shard tunneled past wall or floor at tick {tick}: {pose:?}"
+        );
+        if pose.velocity[0] < 0.0 {
+            rebounded = true;
+        }
+    }
+    assert!(
+        rebounded,
+        "compound shard failed to resolve genuine non-grazing wall impact"
+    );
+}
+
+#[test]
 fn masks_disabled_and_sensor_contacts() {
     let mut w = free();
     put(

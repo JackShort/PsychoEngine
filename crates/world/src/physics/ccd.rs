@@ -11,7 +11,7 @@
 //!   local sensor occlusion (`hit.fraction <= local_fraction + 1e-10`), and
 //!   joint-coupled local rigid impact resolution.
 use super::contact_solver::ContactConstraint;
-use super::geometry::{self, Bounds, Cast, Patch, surface};
+use super::geometry::{self, Bounds, Cast, Feature, Patch, surface};
 use super::joint_solver::{JointState, JointWorkspace};
 use super::solver_types::{SLOP, SolverBody};
 use super::*;
@@ -49,11 +49,18 @@ fn patch_pair(scene: &Scene, a: &Rigid, b: &Rigid, is_terrain: bool, margin: f64
 }
 
 #[inline]
-fn cast_pair(scene: &Scene, a: &Rigid, b: &Rigid, is_terrain: bool, dt: f64) -> Option<Cast> {
+fn cast_pair(
+    scene: &Scene,
+    a: &Rigid,
+    b: &Rigid,
+    is_terrain: bool,
+    dt: f64,
+    solved: Option<Feature>,
+) -> Option<Cast> {
     if is_terrain {
         surface::cast(a.motion(dt), scene.terrain, |h| h.fraction > 1e-10)
     } else {
-        geometry::cast_in(a.motion(dt), b.motion(dt), scene.config.plane, |h| {
+        geometry::cast_in(a.motion(dt), b.motion(dt), scene.config.plane, solved, |h| {
             h.fraction > 1e-10
         })
     }
@@ -764,6 +771,7 @@ fn advance_island(
         .collect();
     let mut member_swept: Vec<Option<Bounds>> = vec![None; island.members.len()];
     let mut local_observations: Vec<(Pair, Observation)> = Vec::new();
+    let mut last_solve = 0usize;
     let mut local_supports: Vec<(usize, usize, f64)> = Vec::new();
 
     let mut t_elapsed = 0.0;
@@ -885,7 +893,22 @@ fn advance_island(
                     {
                         continue;
                     }
-                    let Some(hit) = cast_pair(scene, a, b, is_terrain, left) else {
+                    let mut solved = None;
+                    for (obs_pair, obs) in &local_observations[last_solve..] {
+                        if *obs_pair == pair && !obs.sensor {
+                            // Use the actual manifold point. A separation
+                            // query outside CAST_EPS may only have an axis
+                            // and a gap, with a placeholder point at zero.
+                            let witness = obs.contact;
+                            let va = a.v + a.w.cross(witness.p - a.p);
+                            let vb = b.v + b.w.cross(witness.p - b.p);
+                            if (va - vb).dot(witness.n).abs() * left <= SLOP {
+                                solved = Some(obs.feature);
+                            }
+                            break;
+                        }
+                    }
+                    let Some(hit) = cast_pair(scene, a, b, is_terrain, left, solved) else {
                         continue;
                     };
                     if hit.fraction <= 1e-10 {
@@ -991,6 +1014,7 @@ fn advance_island(
         }
 
         left *= 1.0 - local_fraction;
+        last_solve = local_observations.len();
         if let Some(esc_pair) = solve_local_impact(
             scene,
             base_bodies,

@@ -582,7 +582,7 @@ impl Physics {
                         feature,
                     })
             } else {
-                geometry::cast_in(motion, Motion::still(other), plane, |h| {
+                geometry::cast_in(motion, Motion::still(other), plane, None, |h| {
                     keep(&as_body_hit(id, &e.body, other, h))
                 })
             };
@@ -633,7 +633,7 @@ impl Physics {
                                 feature,
                             })
                     } else {
-                        geometry::cast_in(motion, Motion::still(other), plane, |h| {
+                        geometry::cast_in(motion, Motion::still(other), plane, None, |h| {
                             keep(&as_region_hit(&actor_regions.actor, reg, h))
                         })
                     };
