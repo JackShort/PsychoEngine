@@ -1,0 +1,850 @@
+/// Comprehensive deterministic tests for Mover 2.0 Locomotion Modes (`locomotion_modes.blood` +
+/// `locomotion.blood` root-motion hooks) running against real `world.Physics` and `world.Terrain`.
+namespace world
+
+priv const MOVER_TEST_DT: f32 = 1.0f32 / 60.0f32
+priv const MOVER_ID_QUAT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+priv fn make_static_box(hx: f32, hy: f32, hz: f32, surface: Option<str> = .None) -> Body {
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = .Box { half_extents: [hx, hy, hz] }
+    b.surface = surface.clone()
+    b
+}
+
+priv fn make_mover_capsule_body(cfg: MoverConfig) -> Body {
+    let b = Body.default()
+    b.kind = .Kinematic
+    b.shape = .Capsule { radius: cfg.capsule_radius, half_height: cfg.standing_half_height }
+    b
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Crouch: Dynamic Capsule Resize + Headroom Check under 1.2 m Ceiling
+// ============================================================================
+
+test "mover_crouch_shrinks_capsule_blocks_uncrouch_under_1_2m_ceiling_and_stands_past_edge" {
+    let cfg = MoverConfig.default()
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // Build a real 1.2 m overhead ceiling slab spanning z in [1.0, 4.0], bottom face at y = 1.20 m.
+    // Standing height = 1.80 m (> 1.20 m); crouch height = 1.10 m (< 1.20 m).
+    let ceiling = make_static_box(3.0f32, 0.25f32, 1.5f32)
+    assert physics.insert("low_ceiling", ceiling, [0.0f32, 1.45f32, 2.5f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let body = make_mover_capsule_body(cfg)
+    assert physics.insert("player", body, state.position, MOVER_ID_QUAT) is .Ok(_)
+
+    // Phase A: Hold crouch in open space -> capsule smoothly shrinks, feet stay anchored at y = 0.0!
+    for _ in 0u32..12u32 {
+        let inp = MoverInput.default()
+        inp.crouch_held = true
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Crouching
+        assert approx_eq(out.feet_position[1u64], 0.0f32, 0.002f32)
+    }
+    assert approx_eq(state.capsule_half_height, cfg.crouch_half_height, 0.001f32)
+    assert approx_eq(state.active_height(), 1.10f32, 0.002f32)
+    // Verify real Physics body capsule resized to crouched half_height
+    if physics.body("player") is .Some(pb) {
+        assert pb.shape == .Capsule { radius: cfg.capsule_radius, half_height: cfg.crouch_half_height }
+    } else {
+        assert false
+    }
+
+    // Phase B: Crouch-walk under the 1.2 m ceiling (verify speed <= walk_speed * crouch_speed_scale)
+    let max_crouch_speed = cfg.walk_speed * cfg.crouch_speed_scale
+    for _ in 0u32..60u32 {
+        let inp = MoverInput.default()
+        inp.crouch_held = true
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Crouching
+        assert out.desired_linear_vel[2u64] <= max_crouch_speed + 0.01f32
+        assert approx_eq(out.feet_position[1u64], 0.0f32, 0.002f32)
+    }
+    // Now well underneath the ceiling (z ~ 2.4 in [1.0, 4.0])
+    assert state.position[2u64] > 1.8f32 && state.position[2u64] < 3.2f32
+
+    // Also verify 6-arg MoverWorldProbe.from_physics directly detects the 1.2 m clearance!
+    let direct_probe = MoverWorldProbe.from_physics(
+        physics, terrain, MOVER_NO_WATER, [1.5f32, 0.55f32, 2.5f32], [0.0f32, 0.0f32, 1.0f32], cfg,
+    )
+    assert direct_probe.ground.headroom_blocked
+    assert approx_eq(direct_probe.ground.headroom_clearance, 1.20f32, 0.04f32)
+    // And verify state-bound probe (ignoring player body) sees exact 1.2 m clearance at player position!
+    let player_probe = MoverWorldProbe.from_physics_for_state(
+        physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], state, [0.0f32, 0.0f32, 0.1f32], .Some("player"),
+    )
+    assert player_probe.ground.headroom_blocked
+    assert approx_eq(player_probe.ground.headroom_clearance, 1.20f32, 0.04f32)
+
+    // Phase C: Release crouch under the 1.2 m ceiling -> MUST remain Crouching with headroom_blocked!
+    for _ in 0u32..20u32 {
+        let inp = MoverInput.default()
+        inp.crouch_held = false
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Crouching
+        assert out.headroom_blocked
+        assert approx_eq(out.target_capsule_half_height, cfg.crouch_half_height, 0.001f32)
+        assert approx_eq(out.feet_position[1u64], 0.0f32, 0.002f32)
+    }
+
+    // Phase D: Continue moving forward past the ceiling edge (z > 4.0 + radius) with crouch released ->
+    // standing up succeeds immediately once past the overhang!
+    let stood_tick: u32 = 0u32
+    for tick in 1u32..=90u32 {
+        let inp = MoverInput.default()
+        inp.crouch_held = false
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert approx_eq(out.feet_position[1u64], 0.0f32, 0.002f32)
+        if out.mode == .Walking && stood_tick == 0u32 {
+            stood_tick = tick
+            assert !out.headroom_blocked
+            assert state.position[2u64] > 4.0f32
+        }
+    }
+    assert stood_tick > 0u32
+    assert state.mode == .Walking
+    assert !state.headroom_blocked
+    assert approx_eq(state.capsule_half_height, cfg.standing_half_height, 0.001f32)
+    assert approx_eq(state.feet_position()[1u64], 0.0f32, 0.002f32)
+    if physics.body("player") is .Some(pb2) {
+        assert pb2.shape == .Capsule { radius: cfg.capsule_radius, half_height: cfg.standing_half_height }
+    } else {
+        assert false
+    }
+}
+
+// ============================================================================
+// 2. Mantle onto 1.4 m Crate & Vault over 0.4 m-Thick Wall in Real Physics
+// ============================================================================
+
+test "mover_mantle_onto_1_4m_crate_follows_hermite_trajectory_and_lands_on_top" {
+    let cfg = MoverConfig.default()
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // Solid 1.4 m tall, 1.4 m deep crate: front face at z = 0.0, back face at z = 1.4, top at y = 1.4 m.
+    let crate = make_static_box(1.0f32, 0.70f32, 0.70f32)
+    assert physics.insert("crate", crate, [0.0f32, 0.70f32, 0.70f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, -0.55f32], 0.0f32)
+    let body = make_mover_capsule_body(cfg)
+    assert physics.insert("player", body, state.position, MOVER_ID_QUAT) is .Ok(_)
+
+    // Verify real Physics probe detects a mantleable (non-vaultable) 1.4 m ledge
+    let probe0 = MoverWorldProbe.from_physics_for_state(
+        physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], state, [0.0f32, 0.0f32, 0.1f32], .Some("player"),
+    )
+    assert probe0.ledge.detected
+    assert !probe0.ledge.vaultable
+    assert probe0.ledge.top_headroom_ok
+    assert approx_eq(probe0.ledge.ledge_height, 1.40f32, 0.03f32)
+
+    // Trigger Mantle
+    let trigger = MoverInput.default()
+    trigger.jump_pressed = true
+    trigger.move_dir = [0.0f32, 0.0f32, 1.0f32]
+    let .Ok(out1) = state.step_in_physics(
+        mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+        trigger, RootMotionDelta.none(), MOVER_TEST_DT,
+    ) else { assert false; return }
+    assert out1.mode == .Mantling
+    assert out1.mode_changed
+    assert out1.trajectory_phase > 0.0f32
+
+    let saw_vertical_lift_before_crossing = false
+    let max_y = 0.0f32
+    let completed = false
+    for _ in 1u32..cfg.mantle_ticks {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        if out.feet_position[1u64] > max_y { max_y = out.feet_position[1u64] }
+        // Vertical lift must clear the 1.4 m lip BEFORE feet cross inside the crate front wall (z = 0.0)!
+        if out.feet_position[2u64] < 0.0f32 && out.feet_position[1u64] >= 1.38f32 {
+            saw_vertical_lift_before_crossing = true
+        }
+        if out.mode == .Walking {
+            completed = true
+        }
+    }
+    assert saw_vertical_lift_before_crossing
+    assert max_y >= 1.40f32
+    assert completed
+    assert state.mode == .Walking
+    assert state.grounded
+    let end_feet = state.feet_position()
+    assert approx_eq(end_feet[1u64], 1.40f32, 0.02f32)
+    assert end_feet[2u64] > 0.35f32 && end_feet[2u64] < 0.80f32
+}
+
+test "mover_vault_over_0_4m_wall_clears_lip_and_lands_behind_obstacle" {
+    let cfg = MoverConfig.default()
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // Thin 0.4 m-thick, 1.0 m-tall barrier: front face z = 0.0, back face z = 0.40, top y = 1.0 m.
+    let wall = make_static_box(2.0f32, 0.50f32, 0.20f32)
+    assert physics.insert("thin_wall", wall, [0.0f32, 0.50f32, 0.20f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, -0.55f32], 0.0f32)
+    let body = make_mover_capsule_body(cfg)
+    assert physics.insert("player", body, state.position, MOVER_ID_QUAT) is .Ok(_)
+
+    // Probe detects thin 0.4 m vaultable obstacle with clear far-side landing!
+    let probe0 = MoverWorldProbe.from_physics_for_state(
+        physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], state, [0.0f32, 0.0f32, 0.1f32], .Some("player"),
+    )
+    assert probe0.ledge.detected
+    assert probe0.ledge.vaultable
+    assert probe0.ledge.landing_clear
+    assert approx_eq(probe0.ledge.obstacle_depth, 0.40f32, 0.03f32)
+    assert approx_eq(probe0.ledge.ledge_height, 1.00f32, 0.03f32)
+
+    let trigger = MoverInput.default()
+    trigger.jump_pressed = true
+    trigger.move_dir = [0.0f32, 0.0f32, 1.0f32]
+    let .Ok(out1) = state.step_in_physics(
+        mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+        trigger, RootMotionDelta.none(), MOVER_TEST_DT,
+    ) else { assert false; return }
+    assert out1.mode == .Vaulting
+
+    let peak_y = 0.0f32
+    let mid_over_wall_cleared = false
+    for _ in 1u32..cfg.vault_ticks {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        if out.feet_position[1u64] > peak_y { peak_y = out.feet_position[1u64] }
+        // Whenever horizontally over the wall [0.0, 0.4], feet MUST remain strictly above y = 1.0 m!
+        if out.feet_position[2u64] >= 0.0f32 && out.feet_position[2u64] <= 0.40f32 {
+            assert out.feet_position[1u64] >= 0.99f32
+            mid_over_wall_cleared = true
+        }
+    }
+    assert mid_over_wall_cleared
+    assert peak_y >= 1.15f32
+    assert state.mode == .Walking
+    assert state.grounded
+    let end_feet = state.feet_position()
+    // Landed cleanly past the 0.4 m wall back face on ground y = 0.0
+    assert end_feet[2u64] >= 0.85f32
+    assert approx_eq(end_feet[1u64], 0.0f32, 0.02f32)
+    assert state.velocity[2u64] > 2.0f32
+}
+
+// ============================================================================
+// 3. Water-Coupled Swim: Entry/Exit Hysteresis, Buoyancy, Current, Dive/Surface, Wade-Out
+// ============================================================================
+
+/// Sloped shore profile: dry bank (`z <= 2`) at `y = 1.2`, gentle ramp down to deep basin (`z >= 10`) at `y = -2.5`.
+@deterministic
+priv fn sloped_shore_ground_y(z: f32) -> f32 {
+    if z <= 2.0f32 { return 1.2f32 }
+    if z >= 10.0f32 { return -2.5f32 }
+    let t = (z - 2.0f32) / 8.0f32
+    1.2f32 + (-2.5f32 - 1.2f32) * t
+}
+
+@deterministic
+priv fn shore_probe(state: MoverState, water_y: f32, current: [f32; 3]) -> MoverWorldProbe {
+    let feet = state.feet_position()
+    let gy = sloped_shore_ground_y(feet[2u64])
+    let gap = feet[1u64] - gy
+    let grounded = gap <= state.config.view().ground_snap_distance && gap >= -0.30f32
+    let sub = pe_math.f32_max(water_y - feet[1u64], 0.0f32)
+    MoverWorldProbe {
+        ground: MoverGroundProbe {
+            grounded
+            walkable: true
+            headroom_blocked: false
+            wall_hit: false
+            ground_y: gy
+            ground_distance: gap
+            ground_normal: [0.0f32, 0.91f32, -0.41f32]
+            headroom_clearance: 100.0f32
+            wall_normal: [0.0f32, 0.0f32, 0.0f32]
+            wall_distance: MOVER_FAR_DIST
+        }
+        ledge: MoverLedgeProbe.none()
+        water: MoverWaterProbe {
+            in_water: sub > 0.0f32
+            surface_y: water_y
+            submersion_depth: sub
+            current_vel: current
+            density: 1.0f32
+            drag_scale: 1.0f32
+        }
+        climb: MoverClimbProbe.none()
+    }
+}
+
+test "mover_water_coupled_swim_buoyancy_current_dive_surface_hysteresis_and_wade_out" {
+    let cfg = MoverConfig.default()
+    let water_y = 0.50f32
+    let zero_cur = [0.0f32, 0.0f32, 0.0f32]
+
+    // Start on dry land (z = 1.0, ground = 1.2 > water_y = 0.5)
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 1.2f32, 1.0f32], 0.0f32)
+
+    // 1. Walk down the sloped shore into water -> enters Swimming once submersion >= swim_entry_depth (1.15 m)
+    let entered_swim = false
+    for _ in 0u32..160u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let p = shore_probe(state, water_y, zero_cur)
+        let out = state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+        if out.mode == .Swimming {
+            entered_swim = true
+            assert p.water.submersion_depth >= cfg.swim_entry_depth - 0.05f32
+            break
+        }
+    }
+    assert entered_swim
+
+    // 2. Hysteresis check: wave drops submersion to 0.98 m (between exit 0.85 and entry 1.15) -> NO chatter!
+    let wave_probe = shore_probe(state, water_y, zero_cur)
+    wave_probe.water.submersion_depth = 0.98f32
+    wave_probe.water.surface_y = state.feet_position()[1u64] + 0.98f32
+    let wave_out = state.step(MoverInput.default(), wave_probe, RootMotionDelta.none(), MOVER_TEST_DT)
+    assert wave_out.mode == .Swimming
+
+    // 3. Move to deep water (z = 14.0, feet at -1.8 -> fully submerged!) and float passively ->
+    // Archimedes buoyancy lifts swimmer to equilibrium near sub_frac = g / buoyancy_accel = 0.80!
+    state.position = [0.0f32, -1.80f32 + cfg.standing_half_height + cfg.capsule_radius, 14.0f32]
+    state.velocity = [0.0f32, 0.0f32, 0.0f32]
+    for _ in 0u32..240u32 {
+        let p = shore_probe(state, water_y, zero_cur)
+        let out = state.step(MoverInput.default(), p, RootMotionDelta.none(), MOVER_TEST_DT)
+        assert out.mode == .Swimming
+    }
+    let eq_expected = cfg.swim_gravity / cfg.buoyancy_accel // 0.80
+    assert approx_eq(state.submersion_fraction, eq_expected, 0.03f32)
+    assert std.f32.abs(state.velocity[1u64]) < 0.08f32
+
+    // 4. Water current coupling: steady river current [2.0, 0.0, 0.0] with zero input -> drifts at ~2.0 m/s!
+    let x_before_drift = state.position[0u64]
+    let current = [2.0f32, 0.0f32, 0.0f32]
+    for _ in 0u32..180u32 {
+        let p = shore_probe(state, water_y, current)
+        let _ = state.step(MoverInput.default(), p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert state.position[0u64] > x_before_drift + 4.0f32
+    assert approx_eq(state.velocity[0u64], 2.0f32, 0.12f32)
+
+    // 5. Pitch-controlled 3D dive and jump-to-surface!
+    let feet_y_before_dive = state.feet_position()[1u64]
+    for _ in 0u32..45u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        inp.look_pitch = -0.95f32
+        inp.crouch_held = true
+        let p = shore_probe(state, water_y, zero_cur)
+        let _ = state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    let feet_y_after_dive = state.feet_position()[1u64]
+    assert feet_y_after_dive < feet_y_before_dive - 0.65f32
+
+    for _ in 0u32..60u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        inp.look_pitch = 0.85f32
+        inp.jump_held = true
+        let p = shore_probe(state, water_y, zero_cur)
+        let _ = state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert state.feet_position()[1u64] > feet_y_after_dive + 0.60f32
+
+    // 6. Swim back up the sloped shore (toward -Z) -> clean wade-out transition to Walking!
+    let waded_out = false
+    for _ in 0u32..360u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.0f32, 0.0f32, -1.0f32]
+        let p = shore_probe(state, water_y, zero_cur)
+        let out = state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+        if out.mode == .Walking {
+            waded_out = true
+            break
+        }
+    }
+    assert waded_out
+    assert state.mode == .Walking
+    assert state.grounded
+
+    // 7. Breach out of water (`jump_pressed` near waterline) -> clean transition to Falling!
+    let breach_state = MoverState.from_feet(cfg.clone(), [0.0f32, -0.55f32, 14.0f32], 0.0f32)
+    breach_state.mode = .Swimming
+    breach_state.grounded = false
+    let breached = false
+    for i in 0u32..30u32 {
+        let inp = MoverInput.default()
+        inp.jump_pressed = i == 0u32
+        inp.jump_held = i < 10u32
+        let p = shore_probe(breach_state, water_y, zero_cur)
+        let out = breach_state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+        if out.mode == .Falling {
+            breached = true
+            assert out.desired_linear_vel[1u64] > 0.0f32
+            break
+        }
+    }
+    assert breached
+
+    // 8. Verify live Physics + Terrain water probe via `MoverWorldProbe.from_physics`
+    let live_phys = Physics.default()
+    let basin_terrain = Terrain.flat(-2.0f32)
+    let live_wp = MoverWorldProbe.from_physics(
+        live_phys, basin_terrain, 0.50f32, [0.0f32, -1.10f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], cfg,
+    )
+    assert live_wp.water.in_water
+    assert approx_eq(live_wp.water.surface_y, 0.50f32, 0.001f32)
+    assert approx_eq(live_wp.water.submersion_depth, 2.50f32, 0.02f32)
+}
+
+// ============================================================================
+// 4. Climb: Vertical Wall Tangent, Zero Slip, Curved Wall, Top-Out Auto-Mantle & Wall-Jump
+// ============================================================================
+
+test "mover_climb_tangent_traversal_zero_slip_top_out_auto_mantle_and_wall_jump" {
+    let cfg = MoverConfig.default()
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // 4.0 m tall climbable tower wall: front face at z = 0.0, back at z = 2.0, roof at y = 4.0 m.
+    let wall = make_static_box(3.0f32, 2.0f32, 1.0f32, .Some("climbable"))
+    assert physics.insert("climb_wall", wall, [0.0f32, 2.0f32, 1.0f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, -0.40f32], 0.0f32)
+    let body = make_mover_capsule_body(cfg)
+    assert physics.insert("player", body, state.position, MOVER_ID_QUAT) is .Ok(_)
+
+    // 1. Attach to climbable wall
+    let grab = MoverInput.default()
+    grab.climb_grab = true
+    let .Ok(out0) = state.step_in_physics(
+        mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+        grab, RootMotionDelta.none(), MOVER_TEST_DT,
+    ) else { assert false; return }
+    assert out0.mode == .Climbing
+
+    // 2. Climb up to mid-wall (y ~ 1.3 m), then hold neutral stick for 30 ticks -> ZERO gravity slip!
+    for _ in 0u32..30u32 {
+        let up = MoverInput.default()
+        up.climb_grab = true
+        up.stick_xy = [0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            up, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Climbing
+    }
+    let held_feet = state.feet_position()
+    assert held_feet[1u64] > 1.10f32
+
+    for _ in 0u32..30u32 {
+        let hold = MoverInput.default()
+        hold.climb_grab = true
+        hold.stick_xy = [0.0f32, 0.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            hold, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Climbing
+        assert approx_eq(out.feet_position[1u64], held_feet[1u64], 0.001f32)
+    }
+
+    // 3. Traverse right (+stick_x) and left (-stick_x) along wall tangent `(wall_right, wall_up)`
+    // Wall normal is (0, 0, -1), so right-handed wall_right = cross(up, n) = (-1, 0, 0).
+    let x_start = state.position[0u64]
+    for _ in 0u32..20u32 {
+        let right = MoverInput.default()
+        right.climb_grab = true
+        right.stick_xy = [1.0f32, 0.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            right, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Climbing
+        assert approx_eq(out.feet_position[1u64], held_feet[1u64], 0.005f32)
+        // Standoff distance from wall front z = 0.0 stays constant at -(radius + climb_standoff)
+        assert approx_eq(out.target_position[2u64], -(cfg.capsule_radius + cfg.climb_standoff), 0.01f32)
+    }
+    let x_after_right = state.position[0u64]
+    assert x_after_right < x_start - 0.70f32
+
+    for _ in 0u32..20u32 {
+        let left = MoverInput.default()
+        left.climb_grab = true
+        left.stick_xy = [-1.0f32, 0.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            left, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .Climbing
+    }
+    assert approx_eq(state.position[0u64], x_start, 0.05f32)
+
+    // 4. Snapshot mid-climb to ALSO test wall-jump detach before climbing to top-out!
+    let wall_jump_state = state.clone()
+    let wj_probe = MoverWorldProbe.from_physics_for_state(
+        physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], wall_jump_state, [0.0f32, 0.0f32, 0.0f32], .Some("player"),
+    )
+    let wj_inp = MoverInput.default()
+    wj_inp.jump_pressed = true
+    let wj_out = wall_jump_state.step(wj_inp, wj_probe, RootMotionDelta.none(), MOVER_TEST_DT)
+    assert wj_out.mode == .Falling
+    assert wj_out.desired_linear_vel[1u64] >= cfg.wall_jump_up_speed - 0.01f32
+    assert wj_out.desired_linear_vel[2u64] <= -cfg.wall_jump_push_speed + 0.01f32
+    assert wall_jump_state.climb_cooldown_ticks > 0u32
+
+    // 4b. Also test explicit climb drop-off (`climb_drop = true`) detaching cleanly into Falling!
+    let drop_state = state.clone()
+    let drop_inp = MoverInput.default()
+    drop_inp.climb_drop = true
+    let drop_out = drop_state.step(drop_inp, wj_probe, RootMotionDelta.none(), MOVER_TEST_DT)
+    assert drop_out.mode == .Falling
+    assert drop_state.climb_cooldown_ticks > 0u32
+
+    // 5. Climb up to the roof crest (y = 4.0 m) -> triggers automatic top-out Mantle onto roof!
+    let entered_top_mantle = false
+    let landed_on_roof = false
+    for _ in 0u32..160u32 {
+        let up = MoverInput.default()
+        up.climb_grab = true
+        up.stick_xy = [0.0f32, 1.0f32]
+        let .Ok(out) = state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            up, RootMotionDelta.none(), MOVER_TEST_DT,
+        ) else { assert false; return }
+        if out.mode == .Mantling { entered_top_mantle = true }
+        if entered_top_mantle && out.mode == .Walking {
+            landed_on_roof = true
+            break
+        }
+    }
+    assert entered_top_mantle
+    assert landed_on_roof
+    assert state.mode == .Walking
+    assert state.grounded
+    let roof_feet = state.feet_position()
+    assert approx_eq(roof_feet[1u64], 4.0f32, 0.03f32)
+    assert roof_feet[2u64] > 0.30f32
+}
+
+test "mover_climb_reprojects_onto_angled_curved_surface" {
+    let cfg = MoverConfig.default()
+    let state = MoverState.from_feet(cfg.clone(), [0.0f32, 1.0f32, -0.34f32], 0.0f32)
+    state.mode = .Climbing
+    state.grounded = false
+    state.climb_normal = [0.0f32, 0.0f32, -1.0f32]
+
+    // Simulate climbing across an angled/curved cylindrical surface whose normal rotates smoothly by 45 deg
+    let inv_s2 = 0.70710678f32
+    let angled_n = [inv_s2, 0.0f32, -inv_s2]
+    let p = MoverWorldProbe.empty()
+    p.climb = MoverClimbProbe {
+        detected: true
+        at_top_crest: false
+        wall_point: [0.0f32, state.position[1u64], 0.0f32]
+        wall_normal: angled_n
+        wall_distance: 0.34f32
+        crest_top_point: [0.0f32, 0.0f32, 0.0f32]
+        grip_min_y: 0.0f32
+        grip_max_y: 10.0f32
+    }
+    let inp = MoverInput.default()
+    inp.climb_grab = true
+    inp.stick_xy = [0.0f32, 0.5f32]
+    let out = state.step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    assert out.mode == .Climbing
+    assert approx_eq(state.climb_normal[0u64], inv_s2, 0.01f32)
+    assert approx_eq(state.climb_normal[2u64], -inv_s2, 0.01f32)
+    // Distance from surface plane after re-projection equals exact standoff `radius + climb_standoff`
+    let dist_from_plane = out.target_position[0u64] * angled_n[0u64] + out.target_position[2u64] * angled_n[2u64]
+    assert approx_eq(dist_from_plane, cfg.capsule_radius + cfg.climb_standoff, 0.02f32)
+}
+
+// ============================================================================
+// 5. Root-Motion-to-Physics Sync: Timelines/MotionIndex Extraction + Wall-Slide Clamping
+// ============================================================================
+
+test "mover_root_motion_sync_extracts_timelines_curves_matches_open_space_and_clamps_against_wall" {
+    let cfg = MoverConfig.default()
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+
+    // Author a 1.0 s diagonal attack lunge clip in `Timelines`: moves (+3.0 m X, 0.0 m Y, +6.0 m Z) over 1.0 s
+    // -> exact velocity (3.0, 0.0, 6.0) m/s!
+    let lunge_clip = MotionClip {
+        seconds: 1.0f32
+        markers: []
+        root: [
+            [0.0f32, 0.0f32, 0.0f32],
+            [1.5f32, 0.0f32, 3.0f32],
+            [3.0f32, 0.0f32, 6.0f32],
+        ]
+        locomotion: .None
+    }
+    let asset_clips = pe_codec.SortedMap.new<MotionClip>()
+    let _ = asset_clips.insert("lunge", move lunge_clip)
+    let timelines = Timelines.empty()
+    let _ = timelines.clips.insert("hero_rig", move asset_clips)
+
+    // Verify exact per-tick root-motion curve extraction from `Timelines`
+    let d0 = timelines.sample_clip_root_delta("hero_rig", "lunge", 0.0f32, MOVER_TEST_DT, false)
+    assert d0.valid
+    assert approx_eq(d0.translation[0u64] / MOVER_TEST_DT, 3.0f32, 0.005f32)
+    assert approx_eq(d0.translation[2u64] / MOVER_TEST_DT, 6.0f32, 0.005f32)
+
+    // Also verify `MotionIndex.sample_root_delta` extracts stride velocity from indexed locomotion DB!
+    let db = test_motion_db()
+    let .Ok(idx) = MotionIndex.new(db) else { assert false; return }
+    let .Some(run_rm) = idx.sample_root_delta("run", 0.0f32, MOVER_TEST_DT) else { assert false; return }
+    assert run_rm.valid
+    assert approx_eq(run_rm.translation[2u64] / MOVER_TEST_DT, 4.2f32, 0.02f32)
+
+    // Part A: Open-space FullRootMotion -> exact velocity match `delta_pos / dt`!
+    let open_state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let inp_rm = MoverInput.default()
+    inp_rm.sync_mode = .FullRootMotion
+    let open_out = open_state.step(inp_rm, MoverWorldProbe {
+        ground: MoverGroundProbe.flat(0.0f32)
+        ledge: MoverLedgeProbe.none()
+        water: MoverWaterProbe.dry()
+        climb: MoverClimbProbe.none()
+    }, d0, MOVER_TEST_DT)
+    assert open_out.mode == .RootMotionLocked
+    assert !open_out.wall_clamped
+    assert approx_eq(open_out.desired_linear_vel[0u64], 3.0f32, 0.01f32)
+    assert approx_eq(open_out.desired_linear_vel[2u64], 6.0f32, 0.01f32)
+
+    // Verify `Locomotion.sync_from_mover` cleanly bridges MoverStepOutput -> LocomotionRequest!
+    let loco = Locomotion.default()
+    loco.sync_from_mover(open_out)
+    assert loco.request.grounded
+    assert approx_eq(loco.request.plant, 1.0f32, 0.001f32)
+    assert loco.velocity == open_out.desired_linear_vel
+
+    // Part B: Drive FullRootMotion lunge directly into a solid Physics wall at z = 1.0 (front face z = 0.80)!
+    let solid_wall = make_static_box(6.0f32, 2.0f32, 0.20f32)
+    assert physics.insert("solid_wall", solid_wall, [0.0f32, 2.0f32, 1.0f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let wall_state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    let body = make_mover_capsule_body(cfg)
+    assert physics.insert("player", body, wall_state.position, MOVER_ID_QUAT) is .Ok(_)
+
+    let clamped_any = false
+    for step_i in 0u32..30u32 {
+        let t0 = step_i.to_f32() * MOVER_TEST_DT
+        let t1 = (step_i + 1u32).to_f32() * MOVER_TEST_DT
+        let rm = timelines.sample_clip_root_delta("hero_rig", "lunge", t0, t1, false)
+        let .Ok(out) = wall_state.step_in_physics(
+            mut physics, terrain, .Some("player"), MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32],
+            inp_rm, rm, MOVER_TEST_DT,
+        ) else { assert false; return }
+        assert out.mode == .RootMotionLocked
+        if out.wall_clamped { clamped_any = true }
+        // CRITICAL: Capsule front (`center.z + radius`) MUST NEVER clip past wall front (`z = 0.80`)!
+        assert out.target_position[2u64] + cfg.capsule_radius <= 0.805f32
+    }
+    assert clamped_any
+    // Tangential X wall-slide motion continued cleanly (+3.0 m/s * 0.5 s = +1.5 m)!
+    assert wall_state.position[0u64] > 1.35f32
+    assert wall_state.position[2u64] + cfg.capsule_radius <= 0.805f32
+
+    // Part C: BlendedRootMotion { weight: 0.5 } blends authored clip motion (3, 0, 6) with physics steering!
+    let blend_state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    blend_state.velocity = [0.0f32, 0.0f32, 0.0f32]
+    let inp_blend = MoverInput.default()
+    inp_blend.sync_mode = .BlendedRootMotion { weight: 0.5f32 }
+    let blend_out = blend_state.step(inp_blend, MoverWorldProbe {
+        ground: MoverGroundProbe.flat(0.0f32)
+        ledge: MoverLedgeProbe.none()
+        water: MoverWaterProbe.dry()
+        climb: MoverClimbProbe.none()
+    }, d0, MOVER_TEST_DT)
+    assert blend_out.mode == .Walking
+    assert approx_eq(blend_out.desired_linear_vel[0u64], 1.5f32, 0.02f32)
+    assert approx_eq(blend_out.desired_linear_vel[2u64], 3.0f32, 0.02f32)
+
+    // Part D: PhysicsDriven ignores clip root delta and preserves existing momentum!
+    let phys_state = MoverState.from_feet(cfg.clone(), [0.0f32, 1.5f32, 0.0f32], 0.0f32)
+    phys_state.mode = .Falling
+    phys_state.grounded = false
+    phys_state.velocity = [4.0f32, 0.0f32, 0.0f32]
+    let inp_pd = MoverInput.default()
+    inp_pd.sync_mode = .PhysicsDriven
+    let pd_out = phys_state.step(inp_pd, MoverWorldProbe.empty(), d0, MOVER_TEST_DT)
+    assert pd_out.mode == .Falling
+    assert approx_eq(pd_out.desired_linear_vel[0u64], 4.0f32, 0.01f32)
+    assert approx_eq(pd_out.desired_linear_vel[2u64], 0.0f32, 0.01f32)
+
+    // Part E: `Timelines.sample_actor_root_delta` respects actor scale, playback speed & rotation!
+    let _ = timelines.actors.insert("hero_actor", ActorMotionBinding {
+        asset: "hero_rig"
+        offset: [0.0f32, 0.0f32, 0.0f32]
+        scale: [2.0f32, 2.0f32, 2.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        speed: 1.0f32
+        looping: false
+    })
+    let actor_rm = timelines.sample_actor_root_delta("hero_actor", "lunge", 0.0f32, MOVER_TEST_DT, false)
+    assert actor_rm.valid
+    assert approx_eq(actor_rm.translation[0u64] / MOVER_TEST_DT, 6.0f32, 0.01f32)
+    assert approx_eq(actor_rm.translation[2u64] / MOVER_TEST_DT, 12.0f32, 0.01f32)
+}
+
+// ============================================================================
+// 6. Rollback Determinism (`std.Cow<MoverState>`): Mid-Mantle & Mid-Swim Replay
+// ============================================================================
+
+test "mover_cow_rollback_determinism_mid_mantle_and_mid_swim_30_ticks_bit_exact" {
+    let cfg = MoverConfig.default()
+
+    // --- Scenario A: Rollback mid-Mantle -> advance 30 ticks -> restore -> replay 30 ticks ---
+    let terrain = Terrain.flat(0.0f32)
+    let physics = Physics.default()
+    let crate = make_static_box(1.0f32, 0.70f32, 0.70f32)
+    assert physics.insert("crate", crate, [0.0f32, 0.70f32, 0.70f32], MOVER_ID_QUAT) is .Ok(_)
+
+    let m_state = MoverState.from_feet(cfg.clone(), [0.0f32, 0.0f32, -0.55f32], 0.0f32)
+    let cow_m = m_state.into_cow()
+
+    // Trigger mantle and advance 8 ticks into the middle of the cubic Hermite curve
+    for i in 0u32..8u32 {
+        let inp = MoverInput.default()
+        inp.jump_pressed = i == 0u32
+        inp.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        let p = MoverWorldProbe.from_physics_for_state(
+            physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], cow_m.view(), [0.0f32, 0.0f32, 0.1f32], .None,
+        )
+        let own = cow_m.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert cow_m.view().mode == .Mantling
+
+    // O(1) std.Cow snapshot clone mid-mantle (shares underlying state until edited!)
+    let snap_m = cow_m.clone()
+    assert snap_m.shares(cow_m)
+    let snap_m_digest = snap_m.view().digest_u64()
+
+    // Advance original 30 ticks (completes mantle, lands on crate, crouches then walks)
+    for i in 0u32..30u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.2f32, 0.0f32, 0.8f32]
+        inp.crouch_held = i >= 20u32 && i < 25u32
+        let p = MoverWorldProbe.from_physics_for_state(
+            physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], cow_m.view(), [0.02f32, 0.0f32, 0.08f32], .None,
+        )
+        let own = cow_m.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    // Snapshot remained completely untouched by CoW edit!
+    assert snap_m.view().digest_u64() == snap_m_digest
+    let expected_m_pos = cow_m.view().position
+    let expected_m_vel = cow_m.view().velocity
+    let expected_m_hh = cow_m.view().capsule_half_height
+    let expected_m_mode = cow_m.view().mode
+    let expected_m_digest = cow_m.view().digest_u64()
+
+    // Restore clone & replay exact same 30 ticks -> BIT-EXACT match!
+    let replay_m = snap_m.clone()
+    for i in 0u32..30u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.2f32, 0.0f32, 0.8f32]
+        inp.crouch_held = i >= 20u32 && i < 25u32
+        let p = MoverWorldProbe.from_physics_for_state(
+            physics, terrain, MOVER_NO_WATER, [0.0f32, 0.0f32, 0.0f32], replay_m.view(), [0.02f32, 0.0f32, 0.08f32], .None,
+        )
+        let own = replay_m.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert replay_m.view().position == expected_m_pos
+    assert replay_m.view().velocity == expected_m_vel
+    assert replay_m.view().capsule_half_height == expected_m_hh
+    assert replay_m.view().mode == expected_m_mode
+    assert replay_m.view().digest_u64() == expected_m_digest
+    assert replay_m.view() == cow_m.view()
+
+    // --- Scenario B: Rollback mid-Swim -> advance 30 ticks -> restore -> replay 30 ticks ---
+    let water_y = 0.50f32
+    let current = [1.4f32, 0.0f32, -0.6f32]
+    let s_state = MoverState.from_feet(cfg.clone(), [0.0f32, -1.20f32, 14.0f32], 0.3f32)
+    let cow_s = s_state.into_cow()
+
+    for _ in 0u32..10u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [0.6f32, 0.0f32, 0.8f32]
+        inp.look_pitch = -0.4f32
+        let p = shore_probe(cow_s.view(), water_y, current)
+        let own = cow_s.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert cow_s.view().mode == .Swimming
+
+    let snap_s = cow_s.clone()
+    assert snap_s.shares(cow_s)
+    let snap_s_digest = snap_s.view().digest_u64()
+
+    for i in 0u32..30u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [-0.3f32, 0.0f32, 0.9f32]
+        inp.look_pitch = if i < 15u32 { -0.7f32 } else { 0.6f32 }
+        inp.jump_held = i >= 15u32
+        let p = shore_probe(cow_s.view(), water_y, current)
+        let own = cow_s.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert snap_s.view().digest_u64() == snap_s_digest
+    let expected_s_pos = cow_s.view().position
+    let expected_s_vel = cow_s.view().velocity
+    let expected_s_hh = cow_s.view().capsule_half_height
+    let expected_s_mode = cow_s.view().mode
+    let expected_s_digest = cow_s.view().digest_u64()
+
+    let replay_s = snap_s.clone()
+    for i in 0u32..30u32 {
+        let inp = MoverInput.default()
+        inp.move_dir = [-0.3f32, 0.0f32, 0.9f32]
+        inp.look_pitch = if i < 15u32 { -0.7f32 } else { 0.6f32 }
+        inp.jump_held = i >= 15u32
+        let p = shore_probe(replay_s.view(), water_y, current)
+        let own = replay_s.edit()
+        let _ = own[0u64].step(inp, p, RootMotionDelta.none(), MOVER_TEST_DT)
+    }
+    assert replay_s.view().position == expected_s_pos
+    assert replay_s.view().velocity == expected_s_vel
+    assert replay_s.view().capsule_half_height == expected_s_hh
+    assert replay_s.view().mode == expected_s_mode
+    assert replay_s.view().digest_u64() == expected_s_digest
+    assert replay_s.view() == cow_s.view()
+}
