@@ -606,20 +606,71 @@ priv fn svg_parse_color(raw: str, opacity: f32) -> Option<[f32; 4]> {
     .Some([c[0u64], c[1u64], c[2u64], f32_clamp(c[3u64] * opacity, 0.0f32, 1.0f32)])
 }
 
-priv fn svg_add_ellipse(mut pen: Pen, cx: f32, cy: f32, rx: f32, ry: f32) {
+/// Font outlines use a glyph-scale area heuristic. An SVG can have a very
+/// different viewBox from its raster size, and the midpoint of an S-curve
+/// can lie on the chord. Bound the deviation in output pixels instead.
+priv struct SvgCurves {
+    sx: f32
+    sy: f32
+    remaining: u64 = 1_048_576u64
+}
+
+priv fn SvgCurves.bend(c: SvgCurves, a: [f32; 2], b: [f32; 2], d: [f32; 2]) -> f32 {
+    let x = ((a[0] - b[0]) + (d[0] - b[0])) * c.sx
+    let y = ((a[1] - b[1]) + (d[1] - b[1])) * c.sy
+    f32_max(std.f32.abs(x), std.f32.abs(y))
+}
+
+/// With n equal intervals the interpolation error along each axis is at
+/// most max|P''| / (8 n²). Target 1/8 pixel and cap expansion per document.
+priv fn SvgCurves.segments(mut c: SvgCurves, acceleration: f32) -> u64 fails { UiError } {
+    let count = std.f32.ceil(std.f32.sqrt(acceleration))
+    if !std.f32.is_finite(count) || c.remaining == 0u64 || count > c.remaining.to_f32() {
+        fail UiError.LimitExceeded("SVG curve segment budget exceeded")
+    }
+    let n = u64_max(1u64, count.to_u64())
+    c.remaining -= n
+    n
+}
+
+priv fn SvgCurves.quad(mut c: SvgCurves, mut pen: Pen, bx: f32, by: f32, x: f32, y: f32) fails { UiError } {
+    let a = pen.at
+    let n = c.segments(2.0f32 * c.bend(a, [bx, by], [x, y]))?
+    for i in 1u64..n {
+        let p = eval_quad(a[0], a[1], bx, by, x, y, i.to_f32() / n.to_f32())
+        pen.line_to(p[0], p[1])
+    }
+    pen.line_to(x, y)
+}
+
+priv fn SvgCurves.cubic(
+    mut c: SvgCurves, mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32, x: f32, y: f32,
+) fails { UiError } {
+    let a = pen.at
+    let start = c.bend(a, [bx, by], [cx, cy])
+    let end = c.bend([bx, by], [cx, cy], [x, y])
+    let n = c.segments(6.0f32 * f32_max(start, end))?
+    for i in 1u64..n {
+        let p = eval_cubic(a[0], a[1], bx, by, cx, cy, x, y, i.to_f32() / n.to_f32())
+        pen.line_to(p[0], p[1])
+    }
+    pen.line_to(x, y)
+}
+
+priv fn svg_add_ellipse(mut pen: Pen, mut curves: SvgCurves, cx: f32, cy: f32, rx: f32, ry: f32) fails { UiError } {
     if rx <= 0.0f32 || ry <= 0.0f32 { return }
     let k = 0.55228475f32
     let kx = rx * k
     let ky = ry * k
     pen.move_to(cx + rx, cy)
-    pen.curve_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
-    pen.curve_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
-    pen.curve_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
-    pen.curve_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    curves.cubic(mut pen, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)?
+    curves.cubic(mut pen, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)?
+    curves.cubic(mut pen, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)?
+    curves.cubic(mut pen, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)?
     pen.close()
 }
 
-priv fn svg_add_path(mut pen: Pen, d: str) {
+priv fn svg_add_path(mut pen: Pen, mut curves: SvgCurves, d: str) fails { UiError } {
     let b: [u8] = d
     let n = b.len()
     let i: u64 = 0u64
@@ -699,7 +750,7 @@ priv fn svg_add_path(mut pen: Pen, d: str) {
                 let y1 = if rel { cy + nums[k + 1u64] } else { nums[k + 1u64] }
                 let nx = if rel { cx + nums[k + 2u64] } else { nums[k + 2u64] }
                 let ny = if rel { cy + nums[k + 3u64] } else { nums[k + 3u64] }
-                pen.quad_to(x1, y1, nx, ny)
+                curves.quad(mut pen, x1, y1, nx, ny)?
                 last_ctrl_x = x1; last_ctrl_y = y1
                 cx = nx; cy = ny
                 k += 4u64
@@ -710,7 +761,7 @@ priv fn svg_add_path(mut pen: Pen, d: str) {
                 let y1 = if last_cmd == 81u8 || last_cmd == 113u8 || last_cmd == 84u8 || last_cmd == 116u8 { 2.0f32 * cy - last_ctrl_y } else { cy }
                 let nx = if rel { cx + nums[k] } else { nums[k] }
                 let ny = if rel { cy + nums[k + 1u64] } else { nums[k + 1u64] }
-                pen.quad_to(x1, y1, nx, ny)
+                curves.quad(mut pen, x1, y1, nx, ny)?
                 last_ctrl_x = x1; last_ctrl_y = y1
                 cx = nx; cy = ny
                 last_cmd = cmd
@@ -724,7 +775,7 @@ priv fn svg_add_path(mut pen: Pen, d: str) {
                 let y2 = if rel { cy + nums[k + 3u64] } else { nums[k + 3u64] }
                 let nx = if rel { cx + nums[k + 4u64] } else { nums[k + 4u64] }
                 let ny = if rel { cy + nums[k + 5u64] } else { nums[k + 5u64] }
-                pen.curve_to(x1, y1, x2, y2, nx, ny)
+                curves.cubic(mut pen, x1, y1, x2, y2, nx, ny)?
                 last_ctrl_x = x2; last_ctrl_y = y2
                 cx = nx; cy = ny
                 k += 6u64
@@ -737,7 +788,7 @@ priv fn svg_add_path(mut pen: Pen, d: str) {
                 let y2 = if rel { cy + nums[k + 1u64] } else { nums[k + 1u64] }
                 let nx = if rel { cx + nums[k + 2u64] } else { nums[k + 2u64] }
                 let ny = if rel { cy + nums[k + 3u64] } else { nums[k + 3u64] }
-                pen.curve_to(x1, y1, x2, y2, nx, ny)
+                curves.cubic(mut pen, x1, y1, x2, y2, nx, ny)?
                 last_ctrl_x = x2; last_ctrl_y = y2
                 cx = nx; cy = ny
                 last_cmd = cmd
@@ -815,6 +866,7 @@ pub fn svg_decode_rgba(bytes: [u8]) -> ([u32; 2], Vec<u8>) fails { UiError } {
     let out_h = f32_clamp(std.f32.ceil(doc_h * scale), 1.0f32, edge).to_u32()
     let sx = out_w.to_f32() / f32_max(vb_w, 0.0001f32)
     let sy = out_h.to_f32() / f32_max(vb_h, 0.0001f32)
+    let curves = SvgCurves { sx, sy }
 
     let premul = Vec.filled<f32>(out_w.to_u64() * out_h.to_u64() * 4u64, 0.0f32)
     let fill_stack = Vec.new<str>()
@@ -881,13 +933,13 @@ pub fn svg_decode_rgba(bytes: [u8]) -> ([u32; 2], Vec<u8>) fails { UiError } {
             let ccx = match svg_read_attr(attrs, "cx") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
             let ccy = match svg_read_attr(attrs, "cy") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
             let cr = match svg_read_attr(attrs, "r") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
-            svg_add_ellipse(mut pen, ccx, ccy, cr, cr)
+            svg_add_ellipse(mut pen, mut curves, ccx, ccy, cr, cr)?
         } else if tname == "ellipse" {
             let ccx = match svg_read_attr(attrs, "cx") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
             let ccy = match svg_read_attr(attrs, "cy") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
             let erx = match svg_read_attr(attrs, "rx") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
             let ery = match svg_read_attr(attrs, "ry") { .Some(v) => svg_parse_f32(v) ?? 0.0f32, .None => 0.0f32 }
-            svg_add_ellipse(mut pen, ccx, ccy, erx, ery)
+            svg_add_ellipse(mut pen, mut curves, ccx, ccy, erx, ery)?
         } else if tname == "polygon" || tname == "polyline" {
             if svg_read_attr(attrs, "points") is .Some(pts_s) {
                 let pts = svg_parse_nums(pts_s)
@@ -903,7 +955,7 @@ pub fn svg_decode_rgba(bytes: [u8]) -> ([u32; 2], Vec<u8>) fails { UiError } {
             }
         } else if tname == "path" {
             if svg_read_attr(attrs, "d") is .Some(d_str) {
-                svg_add_path(mut pen, d_str)
+                svg_add_path(mut pen, mut curves, d_str)?
             }
         } else {
             continue
