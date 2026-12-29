@@ -101,6 +101,9 @@ void pe_sdl_win_attach_console(void) {
             SetStdHandle(std_ids[i], NULL);
         }
     }
+    /* With both outputs given there is nothing to find. A worker started that way outlives the
+     * terminal: attached to it, it would end with the terminal or keep its window open. */
+    if (saved[1] != NULL && saved[2] != NULL) return;
     AttachConsole(ATTACH_PARENT_PROCESS);
     for (int i = 0; i < 3; i++) {
         if (saved[i] != NULL) SetStdHandle(std_ids[i], saved[i]);

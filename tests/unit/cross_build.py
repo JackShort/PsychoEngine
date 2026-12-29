@@ -20,12 +20,13 @@ import wasm_stage
 MAC_ARM, LINUX_X64, LINUX_ARM64, WIN, WASM = cross.TARGETS
 
 
-def write_pe(path, dll=False, stack=8 << 20):
+def write_pe(path, dll=False, stack=8 << 20, subsystem=2):
     body = bytearray(192)
     body[:2] = b"MZ"
     body[64:70] = b"PE\0\0\x64\x86"
     struct.pack_into("<I", body, 60, 64)
     struct.pack_into("<HH", body, 86, 0x2002 if dll else 2, 0x20b)
+    struct.pack_into("<H", body, 88 + 68, subsystem)
     struct.pack_into("<Q", body, 88 + 72, stack)
     path.write_bytes(body)
 
@@ -57,6 +58,15 @@ class WindowsStack(unittest.TestCase):
             path.write_bytes(path.read_bytes()[:90])
             with self.assertRaisesRegex(ValueError, "PE32"):
                 cross.release_env.windows_stack(path)
+
+    def test_a_player_with_a_console_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "pe.exe"
+            write_pe(path)
+            cross.release_env.windowed(path)
+            write_pe(path, subsystem=3)
+            with self.assertRaisesRegex(ValueError, "not as a windowed program"):
+                cross.release_env.windowed(path)
 
 
 class CrossBuild(unittest.TestCase):

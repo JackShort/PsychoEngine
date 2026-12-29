@@ -245,6 +245,7 @@ def native(binary, jobs=None, entry=ENTRY):
 
     if built.suffix == ".exe":
         release_env.windows_stack(built)
+        release_env.windowed(built)
     if os.name == "nt":
         shader_compiler.make_way(binary)
 

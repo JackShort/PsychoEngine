@@ -114,6 +114,16 @@ def windows_stack(path):
     return reserve
 
 
+def windowed(path):
+    """Refuse a player that Windows opens a console for. `export.native` refuses it as well."""
+    with Path(path).open("rb") as f:
+        head = f.read(64)
+        f.seek(struct.unpack_from("<I", head, 60)[0])
+        subsystem = struct.unpack_from("<H", f.read(24 + 70), 24 + 68)[0]
+    if subsystem != 2:
+        raise ValueError(f"{Path(path).name} is linked for subsystem {subsystem}, not as a windowed program (2).")
+
+
 def verify(path):
     """Fail packaging if a local host path still occurs inside a compiled binary."""
     data = Path(path).read_bytes()
