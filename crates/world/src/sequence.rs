@@ -831,7 +831,23 @@ impl SequencePlayer {
         }
         let mounts = aim::Mounts::new(project, &self.sequence, &|id| run.state.presentation(id, alpha).is_some());
         let see = aim::Sight {
-            pose: &|id| run.state.presentation(id, alpha).map(|p| aim::matrix(p.scale, p.rotation, p.translation)),
+            pose: &|id| {
+                let mut p = run.state.presentation(id, alpha)?;
+                if let Some(layer) = shot.actors.get(id) {
+                    if let Some(tr) = layer.tracks.get("scale") {
+                        let v = tr.value(t);
+                        p.scale = [v.x as f32, v.y as f32, v.z as f32];
+                    }
+                    if let Some(tr) = layer.tracks.get("translation") {
+                        let v = tr.value(t);
+                        p.translation = [v.x as f32, v.y as f32, v.z as f32];
+                    }
+                    if let Some(tr) = layer.tracks.get("rotation") {
+                        p.rotation = quat(tr.value(t)).as_quat().to_array();
+                    }
+                }
+                Some(aim::matrix(p.scale, p.rotation, p.translation))
+            },
             bone: &|id, node| run.state.play.as_ref()?.bone(run.nav.stage.as_ref()?, run.state.tick, id, node),
             shift,
             ground: Some(project.game.terrain()),
@@ -1160,5 +1176,47 @@ mod tests {
         }
         assert_eq!(total_cues, 2);
         assert_eq!(total_triggers, 2);
+    }
+
+    #[test]
+    fn sequence_follow_and_look_at_honor_shot_actor_overrides() {
+        let (project, mut run) = test_world();
+        let seq: Sequence = serde_json::from_value(json!({
+            "version": 1,
+            "fps": [24, 1],
+            "shots": [{
+                "id": "track_mover",
+                "range": [0, 24],
+                "camera": "camera",
+                "take": { "mode": "hold", "at": 0 },
+                "follow": "mover",
+                "lookAt": "mover",
+                "tracks": {
+                    "eye": {
+                        "keys": [
+                            { "frame": 0, "value": [0.0, 2.0, 6.0] }
+                        ]
+                    }
+                },
+                "actors": {
+                    "mover": {
+                        "tracks": {
+                            "translation": {
+                                "keys": [
+                                    { "frame": 0, "value": [0.0, 1.0, 0.0] },
+                                    { "frame": 24, "value": [12.0, 1.0, 0.0] }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+
+        let mut player = SequencePlayer::load(&project, seq).unwrap();
+        let mid = player.seek_frame(&project, &mut run, 12.0).unwrap();
+        assert!((mid.camera.target[0] - 6.0).abs() < 1e-3, "expected target.x near 6.0, got {:?}", mid.camera.target);
+        assert!((mid.camera.eye[0] - 6.0).abs() < 1e-3, "expected eye.x near 6.0, got {:?}", mid.camera.eye);
     }
 }
