@@ -61,17 +61,18 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     var result:Incident;
     if light.color_watts.w<=0.{return result;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
+    let r2=sq(light.pos_radius.w);
+    if dd>=r2||dd<.000001{return result;}
     let shape=(mode&3u);
     let plain=shape==0u;
     let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
-    if dd>=sq(light.pos_radius.w)||dd<.000001{return result;}
     var wi=vec3f(0.);
     var flux=vec3f(0.);
     if kind==1u||kind==2u{
         let area=area_light(lamp_area(light),p,n,plain);
         if area.w<=0.{return result;}
         wi=area.xyz;
-        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/sq(light.pos_radius.w)))*area.w);
+        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*area.w);
     }else{
         if plain&&dot(d,n)<=0.{return result;}
         wi=d*inverseSqrt(dd);
@@ -108,34 +109,71 @@ fn ris_pcg(v:u32)->u32{
     let w=((s>>((s>>28u)+4u))^s)*277803737u;
     return (w>>22u)^w;
 }
-// Spatio-temporal blue-noise-seeded uniform random pair in [0, 1) for RIS.
-fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
-    let q=vec2u(max(vec2f(0.),floor(px)));
-    let ign=fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
-    let h0=ris_pcg((q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u)^(salt*668265263u));
+// Spatio-temporal hardware-simdgroup-aligned blue-noise RIS helpers.
+// On steady temporal frames (`f.settings.y == 0u`), aligns to 8x4 pixel tiles
+// matching 32-lane GPU fragment simdgroups so all 32 lanes trace the exact same
+// proxy lamp BVH rays in lockstep, while advancing the per-tile seed every frame
+// so TSR stays 100% unbiased. On cuts/stills (`f.settings.y != 0u`), stays 1x1.
+fn ris_coord(px:vec2f)->vec2u{
+    let raw=vec2u(max(vec2f(0.),floor(px)));
+    return select(raw,raw>>vec2u(3u,2u),f.settings.y==0u);
+}
+fn ris_base_seed(q:vec2u,frame:u32)->u32{
+    return (q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u);
+}
+fn ris_base_ign(q:vec2u,frame:u32)->f32{
+    return fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
+}
+fn ris_step(seed:u32,ign:f32,salt:u32)->vec2f{
+    let h0=ris_pcg(seed^(salt*668265263u));
     let h1=ris_pcg(h0^0x9e3779b9u);
     return vec2f(fract(ign+f32(h0&0x00ffffffu)*(1./16777216.)),fract(ign+.5+f32(h1&0x00ffffffu)*(1./16777216.)));
 }
-// Unshadowed target weight (proportional to power * attenuation * NdotL)
-// matching lamp_sample_at's cutoff so RIS selects active visible-side lights.
+fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
+    let q=ris_coord(px);
+    return ris_step(ris_base_seed(q,frame),ris_base_ign(q,frame),salt);
+}
+// Unshadowed RIS proposal weight (proportional to power * attenuation * NdotL)
+// with full conservative support for every visible-side point, spot, rect, tube,
+// and sphere light. Uses closed-form solid-angle / line irradiance instead of
+// duplicating `area_poly` (4x atan2) and `lamp_profile` inside the RIS candidate
+// loop while keeping exact area/profile shading in `lamp_sample_at` for the
+// selected reservoirs (100% unbiased).
 fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
     let light=lights[index];
     if light.color_watts.w<=0.{return 0.;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    if dd>=sq(light.pos_radius.w)||dd<.000001{return 0.;}
+    let r2=sq(light.pos_radius.w);
+    if dd>=r2||dd<.000001{return 0.;}
     let kind=select(0u,lamp_kind(light),oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u);
-    var wi=vec3f(0.);
-    var flux=vec3f(0.);
-    if kind==1u||kind==2u{
-        let area=area_light(lamp_area(light),p,n,true);
-        if area.w<=0.{return 0.;}
-        wi=area.xyz;
-        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/sq(light.pos_radius.w)))*area.w);
-    }else{
-        if dot(d,n)<=0.{return 0.;}
-        wi=d*inverseSqrt(dd);
-        flux=source_power(light,wi,dd);
+    let inv_d=inverseSqrt(dd);
+    if kind==1u{
+        let cos_l=-dot(d,light.direction.xyz)*inv_d;
+        if cos_l<=0.{return 0.;}
+        let hx=light.direction.w;let hy=light.cone.w;
+        let reach=hx+hy;
+        let dn=dot(d,n);
+        if dn<=-reach{return 0.;}
+        let vis=sat((dn+reach)/max(2.*reach,1e-4));
+        let eff_ndl=max(dn*inv_d,vis*.5*reach*inv_d);
+        let m=min(4.*cos_l*inv_d*inverseSqrt(dd+hx*hx+hy*hy),2.*PI/max(hx*hy,1e-4));
+        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
+        let peak=max(flux.x,max(flux.y,flux.z))*eff_ndl;
+        if peak<=1e-4{return 0.;}
+        return max(1e-4,luma(flux)*eff_ndl);
     }
+    if kind==2u{
+        let span=tube_span(d,light.direction.xyz*light.direction.w,n,true);
+        if span.fraction<=0.{return 0.;}
+        let m=span.fraction*area_line(span.e0,span.e1,n,light.cone.w);
+        let flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/r2))*m);
+        let peak=max(flux.x,max(flux.y,flux.z));
+        if peak<=1e-4{return 0.;}
+        return max(1e-4,luma(flux));
+    }
+    if dot(d,n)<=0.{return 0.;}
+    let wi=d*inv_d;
+    let flux=oe_source_power(light,wi,dd);
     let ndl=sat(dot(wi,n));
     let peak=max(flux.x,max(flux.y,flux.z))*ndl;
     if peak<=1e-4{return 0.;}
@@ -213,24 +251,27 @@ fn sun_four(i:u32,uv:vec2f,z:f32)->f32{
 // `n` is the normal of that plane. The relief of a texture would tilt the
 // disk of every pixel its own way and break the soft edge into streaks.
 fn sun_soft(i:u32,p:vec3f,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
-   let clip=sun_clip(i);
-   let metres=sun_pitch(i);
-   let texel=1./sun_side(i);
-   let span=sun_span(i);
-   let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
-   let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
-   let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
-   let cx=cross(ay,n);let cy=cross(n,ax);
-   let det=dot(ax,cx);
    var slope=vec2f(0.);
-   if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+   {
+      let clip=sun_clip(i);
+      let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
+      let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
+      let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
+      let cx=cross(ay,n);let cy=cross(n,ax);
+      let det=dot(ax,cx);
+      if abs(det)>1e-9{slope=vec2f(dot(az,cx),dot(az,cy))/det*vec2f(2.,-2.);}
+   }
+   let metres=sun_pitch(i);
+   let side=sun_side(i);
+   let texel=1./side;
+   let span=sun_span(i);
    let limit=1.5/span;
    // The pattern turns with the temporal jitter and is fixed without it.
    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
    // The detail cascade searches as far in metres as the near one, and a larger map
    // as one of 2048, so a wide penumbra keeps its width across borders and on any card.
-   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL)*max(1.,sun_side(i)/2048.);
+   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL)*max(1.,side*(1./2048.));
    let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
    let bias=(.5*metres+.02)/span;
    let start=vec2f(cos(spin),sin(spin));
@@ -474,6 +515,7 @@ fn tap_weight(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->f32{
 }
 fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
     let weight=tap_weight(biased,n,probe,spatial);
+    if weight<=0.{return vec4f(0.);}
     return vec4f(grid_dir(probe,n)*weight,weight);
 }
 // The share of the last gather's probes that hold light at all. One that has just
@@ -494,28 +536,82 @@ fn grid_corners(p:vec3f,v:GridView)->GridCorners{
    let low=vec3u(floor(b));
    return GridCorners(grid_wrap(low,v.shift,v.dims),grid_wrap(low+1u,v.shift,v.dims),fract(b));
 }
+fn field_tap_weight(idx:u32,pos_u:vec4u,biased:vec3f,n:vec3f,spatial:f32,sh1_zw:vec2u)->f32{
+   let d=biased-vec3f(bitcast<f32>(pos_u.x),bitcast<f32>(pos_u.y),bitcast<f32>(pos_u.z));
+   let dd=dot(d,d);
+   let inv=inverseSqrt(max(1e-8,dd));
+   let direction=d*inv;
+   let facing=sq(max(.0,.5-.5*dot(direction,n)))+.0005;
+   let p_xy=unpack2x16float(sh1_zw.x);
+   let pm=unpack2x16float(sh1_zw.y);
+   let m_yz=unpack2x16float(field[idx].vis.x);
+   let ahead=direction>=vec3f(0.);
+   let mean=select(vec3f(pm.y,m_yz),vec3f(p_xy,pm.x),ahead);
+   let past=max(vec3f(0.),abs(direction)*(dd*inv)-mean-.046);
+   var vis=1.;
+   if any(past>vec3f(0.)){
+      let p2_xy=unpack2x16float(field[idx].vis.y);
+      let pm2=unpack2x16float(field[idx].vis.z);
+      let m2_yz=unpack2x16float(field[idx].vis.w);
+      let second=select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),ahead);
+      let variance=max(vec3f(0.),second-mean*mean)+.012;
+      let bound=variance/(variance+past*past);
+      let weight=min(bound.x,min(bound.y,bound.z));
+      vis=max(.00032,weight*weight*weight);
+   }
+   return spatial*facing*vis;
+}
+fn field_dir_one(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,bal_n:f32)->vec3f{
+   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
+   let pb=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.);
+   return max(vec3f(0.),vec3f(r0,r1.x)*(1.+pb*bal_n)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
+}
+// Unpacks a probe's FP16 SH irradiance once to evaluate both diffuse (`n`) and glossy (`r`) directions.
+fn field_dir_pair(pos_w:u32,sh0:vec4u,sh1_xy:vec2u,n:vec3f,bal_n:f32,r:vec3f,bal_r:f32)->LightEdge{
+   let r0=unpack2x16float(sh0.x);let r1=unpack2x16float(sh0.y);
+   let x0=unpack2x16float(sh0.z);let x1=unpack2x16float(sh0.w);
+   let y0=unpack2x16float(sh1_xy.x);let y1=unpack2x16float(sh1_xy.y);
+   let c0=vec3f(r0,r1.x);let cx=vec3f(x0,x1.x);let cy=vec3f(y0,y1.x);let cz=vec3f(r1.y,x1.y,y1.y);
+   let pb=f32(bitcast<i32>(pos_w)>>20u)*(1./2047.);
+   return LightEdge(
+      max(vec3f(0.),c0*(1.+pb*bal_n)+n.x*cx+n.y*cy+n.z*cz),
+      max(vec3f(0.),c0*(1.+pb*bal_r)+r.x*cx+r.y*cy+r.z*cz),
+   );
+}
+fn grid_dir_pair(p:Probe,n:vec3f,bal_n:f32,r:vec3f,bal_r:f32)->LightEdge{
+   return field_dir_pair(p.pos.w,p.sh0,p.sh1.xy,n,bal_n,r,bal_r);
+}
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
-   let v=grid_view(level);
-   // An unavailable grid holds nothing. A previous ray in this same
-   // invocation may have gathered a different, still resident level.
-   grid_held=0.;
-   if !v.ready{return vec4f(0.);}
-   let biased=p+n*min(.179,.118*v.spacing.x);
-   let c=grid_corners(biased,v);
+   var c:GridCorners;
+   var biased:vec3f;
+   var first=0u;var dx=0u;var dz=0u;
+   {
+      let v=grid_view(level);
+      // An unavailable grid holds nothing. A previous ray in this same
+      // invocation may have gathered a different, still resident level.
+      grid_held=0.;
+      if !v.ready{return vec4f(0.);}
+      biased=p+n*min(.179,.118*v.spacing.x);
+      c=grid_corners(biased,v);
+      first=v.first;dx=v.dims.x;dz=v.dims.z;
+   }
+   let bal_n=balance_share(n);
    var total=vec4f(0.);
-   // Each X pair shares row and plane weights. Read each probe at its
-   // tap so both records need not stay live at the same time.
-   for(var j=0u;j<4u;j++){
-      let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-      let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
-      let t=select(1.-c.w.yz,c.w.yz,k);
-      let spatial=t.x*t.y;
-      let a=field[grid_at(v,vec3u(c.lo.x,slot))];
-      total+=irradiance_tap(biased,n,a,spatial*(1.-c.w.x));
-      grid_held+=spatial*(1.-c.w.x)*probe_valid(a);
-      let b=field[grid_at(v,vec3u(c.hi.x,slot))];
-      total+=irradiance_tap(biased,n,b,spatial*c.w.x);
-      grid_held+=spatial*c.w.x*probe_valid(b);
+   for(var j=0u;j<8u;j++){
+      let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+      let t=select(1.-c.w,c.w,k);
+      let sp=t.x*t.y*t.z;
+      if sp<=0.{continue;}
+      let slot=select(c.lo,c.hi,k);
+      let idx=first+slot.x+dx*(slot.z+slot.y*dz);
+      let pos_u=field[idx].pos;
+      if (pos_u.w&1u)==0u{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{total+=vec4f(field_dir_one(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n)*w,w);}
    }
    return vec4f(total.xyz/max(.0001,total.w),total.w);
 }
@@ -525,28 +621,38 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 // radiance, irradiance over pi.
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
-   let v=grid_view(level);
-   grid_held=0.;
-   if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
-   let biased=p+n*min(.179,.118*v.spacing.x);
-   let c=grid_corners(biased,v);
+   var c:GridCorners;
+   var biased:vec3f;
+   var first=0u;var dx=0u;var dz=0u;
+   {
+      let v=grid_view(level);
+      grid_held=0.;
+      if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
+      biased=p+n*min(.179,.118*v.spacing.x);
+      c=grid_corners(biased,v);
+      first=v.first;dx=v.dims.x;dz=v.dims.z;
+   }
+   let bal_n=balance_share(n);
+   let bal_r=balance_share(r);
    var along_n=vec4f(0.);
    var along_r=vec3f(0.);
-   for(var j=0u;j<4u;j++){
-      let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-      let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
-      let t=select(1.-c.w.yz,c.w.yz,k);
-      let spatial=t.x*t.y;
-      let a=field[grid_at(v,vec3u(c.lo.x,slot))];
-      let wa=tap_weight(biased,n,a,spatial*(1.-c.w.x));
-      along_n+=vec4f(grid_dir(a,n)*wa,wa);
-      along_r+=grid_dir(a,r)*wa;
-      grid_held+=spatial*(1.-c.w.x)*probe_valid(a);
-      let b=field[grid_at(v,vec3u(c.hi.x,slot))];
-      let wb=tap_weight(biased,n,b,spatial*c.w.x);
-      along_n+=vec4f(grid_dir(b,n)*wb,wb);
-      along_r+=grid_dir(b,r)*wb;
-      grid_held+=spatial*c.w.x*probe_valid(b);
+   for(var j=0u;j<8u;j++){
+      let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+      let t=select(1.-c.w,c.w,k);
+      let sp=t.x*t.y*t.z;
+      if sp<=0.{continue;}
+      let slot=select(c.lo,c.hi,k);
+      let idx=first+slot.x+dx*(slot.z+slot.y*dz);
+      let pos_u=field[idx].pos;
+      if (pos_u.w&1u)==0u{continue;}
+      grid_held+=sp;
+      let sh1=field[idx].sh1;
+      let w=field_tap_weight(idx,pos_u,biased,n,sp,sh1.zw);
+      if w>0.{
+         let gp=field_dir_pair(pos_u.w,field[idx].sh0,sh1.xy,n,bal_n,r,bal_r);
+         along_n+=vec4f(gp.n*w,w);
+         along_r+=gp.r*w;
+      }
    }
    let inv=1./max(.0001,along_n.w);
    return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
@@ -564,6 +670,9 @@ fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
       let out=p-centre;
       let fit=half/max(abs(out),vec3f(.001));
       let step=min(1.,min(fit.x,min(fit.y,fit.z)))-v.spacing.x/max(.001,length(out));
+      let bal_n=balance_share(n);
+      let bal_r=balance_share(r);
+      let first=v.first;let dx=v.dims.x;let dz=v.dims.z;
       for(var i=0u;i<2u;i++){
          let c=grid_corners(centre+select(clamp(out,-half,half),out*max(0.,step),i>0u),v);
          var along_n=vec4f(0.);
@@ -571,10 +680,15 @@ fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
          for(var j=0u;j<8u;j++){
             let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
             let t=select(1.-c.w,c.w,k);
-            let probe=field[grid_at(v,select(c.lo,c.hi,k))];
-            let w=t.x*t.y*t.z*probe_valid(probe);
-            along_n+=vec4f(grid_dir(probe,n)*w,w);
-            along_r+=grid_dir(probe,r)*w;
+            let sp=t.x*t.y*t.z;
+            if sp<=0.{continue;}
+            let slot=select(c.lo,c.hi,k);
+            let idx=first+slot.x+dx*(slot.z+slot.y*dz);
+            let pos_w=field[idx].pos.w;
+            if (pos_w&1u)==0u{continue;}
+            let gp=field_dir_pair(pos_w,field[idx].sh0,field[idx].sh1.xy,n,bal_n,r,bal_r);
+            along_n+=vec4f(gp.n*sp,sp);
+            along_r+=gp.r*sp;
          }
          if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
       }
