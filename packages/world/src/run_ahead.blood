@@ -21,6 +21,7 @@ priv struct AheadCommit<M, P> {
     probe_fixed_rows: u64 = 0u64
     pose_tables: bool = false
     pose_bodies_len: u64 = 0u64
+    inherited_decals: u64 = 0u64
     actors: Option<ActorDelta>
     materials: Option<ActorMaterialStep>
     module: Option<M>
@@ -53,13 +54,14 @@ priv struct ParkedTables {
     pose_bodies: Vec<BodyRef> = []
     pose_body_places: Vec<u32> = []
     history: Option<EmitterHistory> = .None
+    decals: Vec<RuntimeDecal> = []
 }
 
 priv fn Arcade.park_immutable(
     mut a: Arcade, level_tables: bool, body_tables: bool, park_probe: bool,
-    pose_tables: bool, park_pose_bodies: bool, park_history: bool,
+    pose_tables: bool, park_pose_bodies: bool, park_history: bool, decal_base: Option<u64>,
 ) -> ParkedTables {
-    let parked = ParkedTables {}
+    let parked = ParkedTables { decals: a.runtime.park_decals(decal_base) }
     if level_tables {
         parked.terrain = .Some(std.mem.replace(mut a.terrain, Terrain.default()))
         parked.sound_sources = .Some(std.mem.replace(mut a.sound_sources, SoundSources.none()))
@@ -96,6 +98,7 @@ priv fn Arcade.park_immutable(
 }
 
 priv fn Arcade.restore_immutable(mut a: Arcade, move parked: ParkedTables) {
+    if !parked.decals.is_empty() { a.runtime.decals = move parked.decals }
     if move parked.terrain is .Some(t) { a.terrain = move t }
     if move parked.sound_sources is .Some(s) { a.sound_sources = move s }
     if !parked.hierarchy.is_empty() { a.hierarchy = move parked.hierarchy }
@@ -425,22 +428,25 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     // Linked hosts can apply only the changed world state JSON on the owner,
     // avoiding per-tick deep cloning and synchronous drop of script metadata.
     keep_module: bool = false,
+    // Both the callback and its plugins must route all writes through the decal API.
+    tracked_decals: bool = false,
 ) {
     if !a.follows(row) { return }
     a.until = row.tick
     a.through = row.through
     a.start_clock()
+    let decal_base: Option<u64> = if tracked_decals && !row.staged { .Some(a.shadow_state.play.runtime.decal_revision) } else { .None }
     let (commands, result) = step(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins,
         mut a.shadow_walk, std.mem.take(mut row.commands))
     if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
         a.shadow_state.play.water_records = PluginSet.surface_records(a.shadow_plugins)
     }
-    row.outcome = a.finished(move commands, move result, tracked, tracked_materials && !row.staged, keep_module && !row.staged)
+    row.outcome = a.finished(move commands, move result, tracked, tracked_materials && !row.staged, keep_module && !row.staged, decal_base)
 }
 
 priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
     mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>, tracked: bool,
-    tracked_materials: bool = false, keep_module: bool = false,
+    tracked_materials: bool = false, keep_module: bool = false, decal_base: Option<u64> = .None,
 ) -> AheadDone<M, P> {
     match move result {
         .Ok(st) => {
@@ -501,14 +507,16 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
             }
             let parked = ahead.shadow_state.play.park_immutable(
                 level_tables, body_tables, probe_fixed_gen != 0u64, pose_tables, pose_bodies_len != 0u64,
-                emitter_step is .Some(_),
+                emitter_step is .Some(_), if consecutive { decal_base } else { .None },
             )
+            let inherited_decals = parked.decals.len()
             let state = ahead.shadow_state.checkpoint_copy(actors is .Some(_), false, reuse)
             ahead.shadow_state.play.restore_immutable(move parked)
             let next_module: Option<M> = if keep_module { .None } else { .Some(ahead.shadow_module.clone_module()) }
             let commit = AheadCommit {
                 state: move state
                 materials: move materials
+                inherited_decals
                 previous_bodies: previous
                 motion_tables
                 level_tables
@@ -601,6 +609,7 @@ priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     // Validate every predecessor before withdrawing any owned live rows.
     if !PluginSet.shadow_tables_fit(commit.plugins, r.plugins) { return false }
     if !commit.walk.fits(r.walk) { return false }
+    if !commit.state.play.runtime.decals_fit(r.state.play.runtime, commit.inherited_decals) { return false }
     if commit.materials is .Some(edits) && !edits.fits(commit.state.play.runtime, r.state.play.runtime) { return false }
     if commit.actors is .Some(changes) && !changes.fits(commit.state.play.sdk, r.state.play.sdk) { return false }
     if r.state.play.physics.body_revision != commit.previous_bodies { return false }
@@ -654,6 +663,9 @@ priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     }
     if commit.motion_tables { commit.state.play.swap_motion_tables(mut r.state.play) }
     if commit.level_tables { commit.state.play.swap_level_tables(mut r.state.play) }
+    if commit.inherited_decals != 0u64 {
+        std.mem.swap(mut commit.state.play.runtime.decals, mut r.state.play.runtime.decals)
+    }
     if move commit.materials is .Some(edits) {
         commit.state.play.runtime.receive_material_step(mut r.state.play.runtime, move edits)
     }

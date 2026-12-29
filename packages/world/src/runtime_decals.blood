@@ -79,9 +79,27 @@ pub fn ArcadeRuntime.append_decals(rt: ArcadeRuntime, mut jb: JsonBuf) {
     jb.push_byte(125u8)
 }
 
+/// Only an uninterrupted worker tick may leave the original table with
+/// its owner. Independent forks and any tick that wrote still copy all rows.
+@budget(max_heap_allocs: 0)
+fn ArcadeRuntime.park_decals(mut rt: ArcadeRuntime, base: Option<u64>) -> Vec<RuntimeDecal> {
+    if base is .Some(before) && rt.decal_revision == before && !rt.decals.is_empty() {
+        return std.mem.take(mut rt.decals)
+    }
+    Vec.new<RuntimeDecal>()
+}
+
+@budget(max_heap_allocs: 0)
+fn ArcadeRuntime.decals_fit(rt: ArcadeRuntime, previous: ArcadeRuntime, count: u64) -> bool {
+    count == 0u64 || (previous.decals.len() == count && rt.decals.is_empty() &&
+        previous.decal_revision == rt.decal_revision && previous.decal_serial == rt.decal_serial)
+}
+
 /// This also retains the earlier Frame.put list form with a countdown.
+@budget(max_heap_allocs: 0)
 pub fn ArcadeRuntime.expire_decals(mut rt: ArcadeRuntime, tick: u32) {
     let kept = 0u64
+    let countdown = false
     for i in 0u64..rt.decals.len() {
         if rt.decals[i].ttl_ticks is .Some(ttl) {
             let stop = std.num.min(rt.decals[i].born_tick.to_u64() + ttl.to_u64(), 4294967295u64)
@@ -89,20 +107,25 @@ pub fn ArcadeRuntime.expire_decals(mut rt: ArcadeRuntime, tick: u32) {
         } else {
             let rem = rt.decals[i].remaining_ticks
             if rem == 1u32 { continue }
-            if rem > 1u32 { rt.decals[i].remaining_ticks -= 1u32 }
+            if rem > 1u32 { rt.decals[i].remaining_ticks -= 1u32; countdown = true }
         }
         if kept != i { rt.decals.swap(kept, i) }
         kept += 1u64
     }
+    if kept != rt.decals.len() || countdown { rt.decal_revision += 1u64 }
     if kept != rt.decals.len() { rt.decals.truncate(kept) }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn ArcadeRuntime.shift_decals(mut rt: ArcadeRuntime, delta: [f32; 3]) {
+    let shifted = false
     for i in 0u64..rt.decals.len() {
         if rt.decals[i].attach is .None {
+            shifted = true
             for k in 0u64..3u64 { rt.decals[i].position[k] += delta[k] }
         }
     }
+    if shifted { rt.decal_revision += 1u64 }
 }
 
 fn valid_decal_id(s: str) -> bool {
@@ -366,6 +389,7 @@ pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u3
         }
         return .Err(e)
     }
+    if edits.cleared is .Some(_) || !edits.undo.is_empty() { rt.decal_revision += 1u64 }
     .Ok(())
 }
 
