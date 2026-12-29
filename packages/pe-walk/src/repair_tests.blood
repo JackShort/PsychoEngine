@@ -359,3 +359,210 @@ test "linked navigator notices changed lookup hints and keeps partial mesh repai
     let fresh = MeshKeeper.new(k.mesh.clone_mesh())
     assert !fresh.unchanged_since_step()
 }
+
+/// Builds a canonical sorted `nx x nz` grid of tile coordinates at `ty = 0`.
+fn tile_grid_cells(nx: i32, nz: i32) -> Vec<[i32; 3]> {
+    let out = Vec.with_capacity<[i32; 3]>((nx * nz).to_u64())
+    for tx in 0i32..nx {
+        for tz in 0i32..nz {
+            out.push([tx, 0i32, tz])
+        }
+    }
+    out
+}
+
+/// Bakes & assembles a world-space multi-tile NavMesh with live `physics`.
+fn bake_tiled_world(
+    cfg: WalkConfig, size: u32, cells: [[i32; 3]], t: NavTerrain, p: NavPhysics,
+) -> NavMesh fails { NavError } {
+    let placed = bake_tiles_world_parallel(cfg, size, [0i32, 0i32, 0i32], t, -2.0f32, still(t), p, cells)?
+    let mesh = assemble_tiles_in(cfg, size, [0i32, 0i32, 0i32], [0i32, 0i32, 0i32], -2.0f32, placed.view_of(), cells)?
+    mesh.seed_static_bodies(p)
+    mesh
+}
+
+test "tiled 4x4 navmesh dynamically rebakes breached wall across seam within rebakePerTick budget" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    // 4x4 tiles of 8m x 8m (x in [-4, 28], z in [-4, 28]):
+    // Tile (1,0,1) covers x in [4, 12], z in [4, 12]; Tile (2,0,1) covers x in [12, 20], z in [4, 12].
+    // Wall sits right across the seam x = 12.0, z in [5.5, 10.5] (well clear of z=4 and z=12 seams!).
+    p.insert("seam_wall", NavBody.default_static_box([0.4f32, 1.0f32, 2.5f32]), [12.0f32, 1.0f32, 8.0f32], UNIT_QUAT)?
+    p.insert("seam_walker", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [9.75f32, 0.9f32, 8.25f32], UNIT_QUAT)?
+    p.insert("far_walker", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-2.25f32, 0.9f32, -2.25f32], UNIT_QUAT)?
+
+    let cfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    cfg.rebake_per_tick = 1u64
+    let cells = tile_grid_cells(4i32, 4i32)
+    let mesh = bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?
+    assert mesh.is_tiled
+    let init_rev = mesh.revision.clone()
+
+    let k = MeshKeeper.new(move mesh)
+    let across = RouteRequest.from_actor("walk", "seam_walker", [14.25f32, 0.0f32, 8.25f32])
+    let r_blocked = k.mesh.route(t, p, across, 40000u64)?
+    assert r_blocked.reachable == .Some(true)
+    let .Some(detour_cost) = r_blocked.cost_m else { assert false; return }
+    assert detour_cost > 7.0f32 // Must detour diagonally around the 5m wall across the seam!
+
+    // Start two agents: one crossing the seam wall, one far away in untouched tiles (0,0,0)..(0,0,3)
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let _ = goals.insert("far_walker", Goal.to_point([-2.25f32, 0.0f32, 22.25f32]))
+    let _ = goals.insert("seam_walker", Goal.to_point([14.25f32, 0.0f32, 8.25f32]))
+    let tick = 1u32
+    k.step(t, p, still(t), tick)?
+    assert k.repair.epoch == 0u32 && k.repair.tiles_rebuilt == 0u64 && !k.repair.busy()
+    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+    assert agents.followers.get_view("far_walker") is .Some(fa0) && fa0.track.plans == 1u32
+    assert agents.followers.get_view("seam_walker") is .Some(sa0) && sa0.track.plans == 1u32
+
+    // Breach/remove the wall across the seam!
+    p.apply("seam_wall", .Enabled { enabled: false })?
+    // Tick 2: budget = 1 tile/tick -> EXACTLY 1 tile rebakes, 1 tile remains pending!
+    tick += 1u32
+    k.step(t, p, still(t), tick)?
+    assert k.repair.tiles_rebuilt == 1u64
+    assert k.repair.busy() && k.repair.pending() == 1u64
+    assert k.repair.epoch == 1u32 && k.mesh.version == 1u64 && k.mesh.revision != init_rev
+    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+
+    // Tick 3: 2nd dirty tile rebakes -> repair finishes with ONLY 2 of 16 tiles rebuilt!
+    tick += 1u32
+    k.step(t, p, still(t), tick)?
+    assert !k.repair.busy() && k.repair.pending() == 0u64
+    assert k.repair.tiles_rebuilt == 2u64
+    assert k.repair.epoch == 2u32 && k.mesh.version == 2u64 && k.repair.jobs == 1u32
+    let _ = agents.travel(k.mesh, t, p, tick, goals, LevelFrame.empty(), still(t))?
+
+    // Route now cuts straight through the breached cross-tile seam!
+    let r_direct = k.mesh.route(t, p, across, 40000u64)?
+    assert r_direct.reachable == .Some(true)
+    let .Some(direct_cost) = r_direct.cost_m else { assert false; return }
+    assert direct_cost < 4.6f32 && direct_cost + 2.5f32 < detour_cost
+
+    // Untouched far_walker kept its route with ZERO invalidations, while seam_walker invalidated & replanned!
+    assert agents.followers.get_view("far_walker") is .Some(fa1) && fa1.track.plans == 1u32 && fa1.track.invalidations == 0u32
+    assert agents.followers.get_view("seam_walker") is .Some(sa1) && sa1.track.plans >= 2u32 && sa1.track.invalidations >= 1u32
+
+    // Repaired 4x4 tiled mesh matches a full fresh 16-tile world bake bit-for-bit!
+    let fresh = bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?
+    assert differs(k.mesh, fresh) == ""
+}
+
+test "tiled 3x3 navmesh seals seam on newly placed static obstacle and reopens on partial breach and removal" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    let cfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    cfg.rebake_per_tick = 2u64
+    let cells = tile_grid_cells(3i32, 3i32)
+
+    // Assemble WITHOUT calling seed_static_bodies to also exercise automatic tick-1 seeding!
+    let placed = bake_tiles_world_parallel(cfg, 8u32, [0i32, 0i32, 0i32], t, -2.0f32, still(t), p, cells.view_of())?
+    let stitched = assemble_tiles_in(cfg, 8u32, [0i32, 0i32, 0i32], [0i32, 0i32, 0i32], -2.0f32, placed.view_of(), cells.view_of())?
+    let k = MeshKeeper.new(move stitched)
+    let tick = 1u32
+    k.step(t, p, still(t), tick)?
+    assert k.repair.epoch == 0u32 && k.repair.tiles_rebuilt == 0u64
+
+    let across = RouteRequest.from_point("walk", [1.75f32, 0.0f32, 8.25f32], [6.25f32, 0.0f32, 8.25f32])
+    let r0 = k.mesh.route(t, p, across, 40000u64)?
+    assert r0.reachable == .Some(true)
+    let .Some(c0) = r0.cost_m else { assert false; return }
+    assert c0 < 4.6f32
+    assert k.mesh.tiled_info is .Some(ti0) && ti0.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+
+    // 1. Place a BRAND-NEW static wall sealing the entire x=4.0 seam between tile (0,0,1) and tile (1,0,1)!
+    p.insert("new_barrier", NavBody.default_static_box([0.4f32, 1.0f32, 4.0f32]), [4.0f32, 1.0f32, 8.0f32], UNIT_QUAT)?
+    let _ = settle(mut k, t, p, mut tick)?
+    assert k.repair.tiles_rebuilt > 0u64 && k.repair.tiles_rebuilt <= 6u64 // Strictly fewer than all 9 tiles!
+    assert k.mesh.tiled_info is .Some(ti1) && !ti1.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+    let r_sealed = k.mesh.route(t, p, across, 40000u64)?
+    assert r_sealed.reachable == .Some(true) && r_sealed.cost_m is .Some(c1) && c1 > c0 + 5.0f32
+    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+
+    // 2. Also test placing an obstacle INSIDE tile (0,0,1) near the seam (within agent radius+padding overlap of tile (1,0,1)):
+    // Remove barrier first, then place near-seam obstacle at x = 3.7 (inside tile 0, 0.3m from x=4.0 seam)
+    let before_tiles = k.repair.tiles_rebuilt
+    p.apply("new_barrier", .Teleport { translation: [3.65f32, 1.0f32, 8.0f32], rotation: UNIT_QUAT })?
+    let _ = settle(mut k, t, p, mut tick)?
+    assert k.repair.tiles_rebuilt - before_tiles >= 2u64
+    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+
+    // 3. Breach the middle of the barrier via partial reshape -> cross-tile seam reopens!
+    let breached_wall = stones([17u32, 18u32]) // stone i covers z in [i-10, i-9]; shifted to world z=0 -> gap at z in [7, 9]!
+    p.apply("new_barrier", .Teleport { translation: [4.0f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })?
+    p.replace_shape("new_barrier", breached_wall)?
+    let _ = settle(mut k, t, p, mut tick)?
+    assert k.mesh.tiled_info is .Some(ti2) && ti2.leads([0i32, 0i32, 1i32], [1i32, 0i32, 1i32])
+    let r_gap = k.mesh.route(t, p, across, 40000u64)?
+    assert r_gap.reachable == .Some(true) && r_gap.cost_m is .Some(cg) && cg < 5.0f32
+    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+
+    // 4. Remove barrier completely -> full open mesh restored, free-block reuse keeps spans bounded!
+    p.apply("new_barrier", .Enabled { enabled: false })?
+    let _ = settle(mut k, t, p, mut tick)?
+    let r_open = k.mesh.route(t, p, across, 40000u64)?
+    assert r_open.reachable == .Some(true) && r_open.cost_m is .Some(co) && co < 4.6f32
+    assert differs(k.mesh, bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?) == ""
+}
+
+test "tiled dynamic rebake is 1T == 4T bit-exact under SimPool" {
+    let run_once = |threads: u64| -> (str, u64, u64, Vec<str>) {
+        std.sync.SimPool.with_threads<(str, u64, u64, Vec<str>)>(threads, || {
+            let t = NavTerrain.flat_dry()
+            let p = NavPhysics.new()
+            let _ = try p.insert("wall", NavBody.default_static_box([0.4f32, 1.0f32, 2.0f32]), [4.0f32, 1.0f32, 8.0f32], UNIT_QUAT)
+            let cfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+            cfg.rebake_per_tick = 1u64
+            let cells = tile_grid_cells(3i32, 3i32)
+            let m = bake_tiled_world(cfg, 8u32, cells.view_of(), t, p) catch { NavError { .. } => return ("err", 0u64, 0u64, []) }
+            let k = MeshKeeper.new(move m)
+            let tick = 1u32
+            let _ = try k.step(t, p, still(t), tick)
+            let _ = try p.apply("wall", .Enabled { enabled: false })
+            let _ = try settle(mut k, t, p, mut tick)
+            let _ = try p.insert("rubble", NavBody.default_static_box([0.5f32, 1.0f32, 0.5f32]), [12.0f32, 1.0f32, 8.0f32], UNIT_QUAT)
+            let _ = try settle(mut k, t, p, mut tick)
+            (k.mesh.revision.clone(), k.repair.tiles_rebuilt, k.mesh.version, told(k.mesh))
+        })
+    }
+    let (rev1, tiles1, ver1, rows1) = run_once(1u64)
+    let (rev4, tiles4, ver4, rows4) = run_once(4u64)
+    assert rev1 != "err" && rev1 == rev4
+    assert tiles1 == tiles4 && tiles1 == 4u64
+    assert ver1 == ver4
+    assert rows1 == rows4
+}
+
+test "tiled 4x4 dynamic breach benchmark ms per tile" {
+    let t = NavTerrain.flat_dry()
+    let p = NavPhysics.new()
+    p.insert("seam_wall", NavBody.default_static_box([0.4f32, 1.0f32, 2.5f32]), [12.0f32, 1.0f32, 8.0f32], UNIT_QUAT)?
+    let cfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    cfg.rebake_per_tick = 2u64
+    let cells = tile_grid_cells(4i32, 4i32)
+
+    let t0 = std.perf.now_ns()
+    let mesh = bake_tiled_world(cfg, 8u32, cells.view_of(), t, p)?
+    let full_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+
+    let k = MeshKeeper.new(move mesh)
+    let tick = 1u32
+    k.step(t, p, still(t), tick)?
+
+    let cycles = 5u32
+    let t1 = std.perf.now_ns()
+    for c in 0u32..cycles {
+        let enabled = (c % 2u32) == 1u32
+        p.apply("seam_wall", .Enabled { enabled })?
+        tick += 1u32
+        k.step(t, p, still(t), tick)?
+        assert !k.repair.busy()
+    }
+    let inc_total_ms = (std.perf.now_ns() - t1).to_f64() / 1.0e6
+    let inc_ms_per_breach = inc_total_ms / cycles.to_f64()
+    let ms_per_tile = inc_total_ms / k.repair.tiles_rebuilt.to_f64()
+    assert k.repair.tiles_rebuilt == (cycles.to_u64() * 2u64)
+    assert full_ms > 0.0 && inc_ms_per_breach < full_ms && ms_per_tile < 50.0
+}

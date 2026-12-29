@@ -1146,3 +1146,305 @@ test "rust_f51dca77f_differential_parity_5_scenarios_and_10_presets" {
         assert std.text.from_utf8_lossy(hex_buf) == expected_presets[idx.to_u64()]
     }
 }
+
+// ============================================================================
+// 19. Hierarchical Two-Level HPA* Flow Fields (2,048-4,096+ Cells + Dynamic Barriers)
+// ============================================================================
+
+priv fn build_grid_planner(w: u32, h: u32, exp_per_tick: u32) -> (Planner, Vec<u64>) {
+    let n = (w * h).to_u64()
+    let max_e = n * 4u64
+    let pl = Planner.hierarchical(n, max_e, 8u64, exp_per_tick)
+    let pts = Vec.with_capacity<[f32; 3]>(n)
+    let floors = Vec.filled<u32>(n, 0u32)
+    for z in 0u32..h {
+        for x in 0u32..w {
+            pts.push([x.to_f32(), 0.0f32, z.to_f32()])
+        }
+    }
+    let ack_n = pl.set_nodes(1u64, n, pts.view_of(), floors.view_of(), 0u32)
+    assert ack_n.is_ok()
+    let rows = Vec.with_capacity<[f32; 4]>(max_e)
+    let masks = Vec.new<u32>()
+    // Track east-crossing edges at x=16, z in 0..24 for dynamic barrier test
+    let barrier_edges = Vec.new<u64>()
+    let dirs: [[i32; 2]; 4] = [[1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32]]
+    for z in 0u32..h {
+        for x in 0u32..w {
+            let u = (z * w + x + 1u32).to_f32()
+            for di in 0u64..4u64 {
+                let nx = x.to_i32() + dirs[di][0u64]
+                let nz = z.to_i32() + dirs[di][1u64]
+                if nx < 0i32 || nx >= w.to_i32() || nz < 0i32 || nz >= h.to_i32() { continue }
+                let v = (nz.to_u32() * w + nx.to_u32() + 1u32).to_f32()
+                rows.push([u, v, 1.0f32, 2.0f32])
+                masks.push(0u32)
+                let eid = rows.len()
+                if x == 16u32 && z < 24u32 && di == 0u64 {
+                    barrier_edges.push(eid)
+                }
+            }
+        }
+    }
+    let ack_e = pl.set_links(1u64, rows.len(), rows.view_of(), masks.view_of(), 0u32)
+    assert ack_e.is_ok()
+    (move pl, move barrier_edges)
+}
+
+test "hierarchical_hpa_4096_cell_city_flow_field_scale_and_dynamic_barriers" {
+    // 1. Verify default planner ceiling is lifted to >= 4,096 cells
+    let def_pl = Planner.default()
+    assert def_pl.max_nodes >= 4096u64 && def_pl.max_edges >= 32768u64 && def_pl.expansions_per_tick >= 256u32
+
+    // 2. Build 64x64 = 4,096-cell city grid (16,128 directed edges)
+    // Goal at (63, 10) so closing x=16 for z in 0..24 forces a real detour south around z=24!
+    let w = 64u32
+    let h = 64u32
+    let n = (w * h).to_u64()
+    let goal_x = 63u32
+    let goal_z = 10u32
+    let goal_id = (goal_z * w + goal_x + 1u32).to_u64()
+    let (pl, barrier_edges) = build_grid_planner(w, h, 512u32)
+    assert pl.n == 4096u32 && pl.e == 16128u32 && barrier_edges.len() == 24u64
+
+    // Configure two handles targeting the same goal -> must share single FlowField (hits == 1)
+    let a1 = pl.configure_flow_field(1u64, goal_id, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 512u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 1u32)
+    let a2 = pl.configure_flow_field(2u64, goal_id, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 512u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 1u32)
+    assert a1 is .Ok { detail: d1 } && a2 is .Ok { detail: d2 } && d1 == d2 && pl.fields[d1.to_u64()].hits == 1u32
+
+    // Place 1,024 crowd agents spread across all 64 macro tiles!
+    let members = Vec.filled<Member>(1025u64, Member.default())
+    let ids = Vec.with_capacity<u32>(1024u64)
+    for i in 0u32..1024u32 {
+        let mid = i + 1u32
+        let gx = (i % 32u32) * 2u32
+        let gz = (i / 32u32) * 2u32
+        members[mid.to_u64()] = Member.default()
+        members[mid.to_u64()].enabled = 1u32
+        members[mid.to_u64()].field = 1u32
+        members[mid.to_u64()].radius = 0.27f32
+        members[mid.to_u64()].pos = [gx.to_f32(), 0.0f32, gz.to_f32()]
+        ids.push(mid)
+    }
+    let grp = Group.init()
+    grp.active = 1u32
+    grp.profile = 1u32
+    grp.field = 1u32
+    let dest: [f32; 3] = [goal_x.to_f32(), 0.0f32, goal_z.to_f32()]
+
+    // 3. Tick 1: Level-1 HPA* macro graph + Level-2 shared local tiled flow fields enable
+    // IMMEDIATE routing across all 64 tiles on Tick 1 even before global convergence finishes!
+    pl.advance(1u32, members.view_of(), ids.view_of())
+    let (tiles, regions, macro_exps, _, local_solved) = pl.hierarchy_stats(1u64)
+    assert tiles == 64u32 && regions >= 64u32 && macro_exps == 64u32 && local_solved >= 60u32
+    let moving_tick1: u64 = 0u64
+    let m_slice = members.items.slice_mut(0u64, members.len())
+    for i in 0u64..1024u64 {
+        let (_, st) = pl.route_at(mut m_slice, i + 1u64, grp, dest)
+        if st == STATUS_MOVING { moving_tick1 += 1u64 }
+    }
+    assert moving_tick1 == 1024u64 // ZERO stall across all 1,024 agents on a 4,096-cell map!
+
+    // 4. Advance to full exact global convergence (<= 10 ticks!) and verify EVERY cell's exact Manhattan distance!
+    let tick = 1u32
+    while pl.fields[1u64].status == STATUS_PLANNING && tick < 20u32 {
+        tick += 1u32
+        pl.advance(tick, members.view_of(), ids.view_of())
+    }
+    assert pl.fields[1u64].status == STATUS_MOVING && tick <= 12u32
+    for z in 0u32..h {
+        for x in 0u32..w {
+            let cid = (z * w + x + 1u32).to_u64()
+            assert pl.fields[1u64].done[cid] == 1u8
+            let dx = if goal_x >= x { goal_x - x } else { x - goal_x }
+            let dz = if goal_z >= z { goal_z - z } else { z - goal_z }
+            let expected = (dx + dz).to_f32()
+            assert approx(pl.fields[1u64].dist[cid], expected, 1.0e-4f32)
+        }
+    }
+
+    // Route 2,048 queries across the 4,096-cell grid and verify exact monotonic progress toward goal
+    for q in 0u64..2048u64 {
+        let cid = ((q * 2u64) % n) + 1u64
+        if cid == goal_id { continue }
+        let probe = Member.default()
+        probe.enabled = 1u32; probe.radius = 0.27f32; probe.field = 1u32; probe.cell = cid.to_u32()
+        probe.pos = pl.nodes[cid].pos
+        let (_, st) = pl.route(mut probe, grp, dest)
+        assert st == STATUS_MOVING && probe.next != 0u32
+        assert pl.fields[1u64].dist[probe.next.to_u64()] + 0.5f32 <= pl.fields[1u64].dist[cid]
+    }
+
+    // 5. Dynamic barrier closure: close 24 east-crossing edges at x=16, z in 0..24 on the SAME tick!
+    // Must incrementally invalidate ONLY the affected upstream tiles/subtree and match full-map replan bit-for-bit!
+    tick += 1u32
+    let exp_before_close = pl.fields[1u64].expansions
+    let (_, _, _, dirty_before, _) = pl.hierarchy_stats(1u64)
+    for bi in 0u64..barrier_edges.len() {
+        let ack_cl = pl.set_link_open(barrier_edges[bi], false, tick)
+        assert ack_cl.is_ok()
+    }
+    let (_, _, _, dirty_after_close, _) = pl.hierarchy_stats(1u64)
+    assert dirty_after_close > dirty_before && (dirty_after_close - dirty_before) < 64u32
+    let settle_ticks: u32 = 0u32
+    while pl.fields[1u64].status != STATUS_MOVING && settle_ticks < 20u32 {
+        tick += 1u32
+        settle_ticks += 1u32
+        pl.advance(tick, members.view_of(), ids.view_of())
+    }
+    assert pl.fields[1u64].status == STATUS_MOVING
+    let inc_close_exp = pl.fields[1u64].expansions - exp_before_close
+    assert inc_close_exp > 0u32 && inc_close_exp < 1500u32 // Far fewer than full 4,096-cell replan!
+
+    // Compare ALL 4,096 cells against a brand-new full-map scratch replan!
+    let (ref_pl, ref_barrier) = build_grid_planner(w, h, 4096u32)
+    for bi in 0u64..ref_barrier.len() { let _ = ref_pl.set_link_open(ref_barrier[bi], false, 0u32) }
+    let _ = ref_pl.configure_flow_field(1u64, goal_id, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 4096u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 1u32)
+    ref_pl.solve_field_complete(1u64, 2u32)
+    assert ref_pl.fields[1u64].status == STATUS_MOVING
+    for cid in 1u64..(n + 1u64) {
+        assert pl.fields[1u64].done[cid] == ref_pl.fields[1u64].done[cid]
+        assert std.f32.to_bits(pl.fields[1u64].dist[cid]) == std.f32.to_bits(ref_pl.fields[1u64].dist[cid])
+        assert pl.fields[1u64].link[cid] == ref_pl.fields[1u64].link[cid]
+    }
+    // Cell (16, 10) directly behind the barrier must detour south to z=24 and back north: 47 + 2*14 = 75!
+    let behind_cell = (10u32 * w + 16u32 + 1u32).to_u64()
+    assert approx(pl.fields[1u64].dist[behind_cell], 75.0f32, 1.0e-4f32)
+
+    // 6. Dynamic barrier reopening: reopen the 24 edges -> exact delta-relaxation restores Manhattan dists!
+    tick += 1u32
+    let exp_before_open = pl.fields[1u64].expansions
+    for bi in 0u64..barrier_edges.len() {
+        let ack_op = pl.set_link_open(barrier_edges[bi], true, tick)
+        assert ack_op.is_ok()
+    }
+    settle_ticks = 0u32
+    while pl.fields[1u64].status != STATUS_MOVING && settle_ticks < 20u32 {
+        tick += 1u32
+        settle_ticks += 1u32
+        pl.advance(tick, members.view_of(), ids.view_of())
+    }
+    assert pl.fields[1u64].status == STATUS_MOVING
+    let inc_open_exp = pl.fields[1u64].expansions - exp_before_open
+    assert inc_open_exp > 0u32 && inc_open_exp < 1500u32
+    for z in 0u32..h {
+        for x in 0u32..w {
+            let cid = (z * w + x + 1u32).to_u64()
+            let dx = if goal_x >= x { goal_x - x } else { x - goal_x }
+            let dz = if goal_z >= z { goal_z - z } else { z - goal_z }
+            let expected = (dx + dz).to_f32()
+            assert approx(pl.fields[1u64].dist[cid], expected, 1.0e-4f32)
+        }
+    }
+
+    // 7. Closing an unused edge (pointing AWAY from goal) triggers ZERO expansions!
+    let unused_edge: u64 = 0u64
+    for ei in 1u64..(pl.e.to_u64() + 1u64) {
+        let ed = pl.edges[ei]
+        if ed.from == 200u32 && ed.to == 199u32 && pl.fields[1u64].link[200u64] != ei.to_u32() {
+            unused_edge = ei
+            break
+        }
+    }
+    assert unused_edge > 0u64
+    let exp_before_noop = pl.fields[1u64].expansions
+    let _ = pl.set_link_open(unused_edge, false, tick + 1u32)
+    assert pl.fields[1u64].status == STATUS_MOVING && pl.fields[1u64].expansions == exp_before_noop
+}
+
+test "hierarchical_flow_field_2048_cell_pecr_snapshot_restore_and_shift_frame" {
+    let p = CrowdProjectView.with_config("{\"active\":true,\"budgets\":{\"maxNodes\":2048,\"maxEdges\":16384}}")
+    add_walker_ent(mut p, "w0", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
+    let st = init_test_state(p, 73u32)?
+    let w = 64u32
+    let h = 32u32
+    let n = (w * h).to_u64()
+    let (pl, _) = build_grid_planner(w, h, 256u32)
+    st.planner = move pl
+    let _ = st.planner.configure_flow_field(1u64, n, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 256u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 1u32)
+    st.planner.advance(1u32, st.members.view_of(), st.ids.view_of())
+
+    // Mid-plan PECR snapshot & restore must deterministically rebuild binary heap + HPA* hierarchy!
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let st_restored = init_test_state(CrowdProjectView.with_config("{}"), 0u32)?
+    pe_plugin.PluginState.restore(mut st_restored, snap.view_of())?
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st_restored)
+
+    // Continue both to completion -> bit-exact identical distances & links across all 2,048 cells!
+    for t in 2u32..12u32 {
+        st.planner.advance(t, st.members.view_of(), st.ids.view_of())
+        st_restored.planner.advance(t, st_restored.members.view_of(), st_restored.ids.view_of())
+    }
+    assert st.planner.fields[1u64].status == STATUS_MOVING && st_restored.planner.fields[1u64].status == STATUS_MOVING
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st_restored)
+
+    // Floating-origin shift_frame(delta) preserves O(1) spatial nearest-node lookup!
+    let delta = pe_math.Vec3.new(-256.0f32, 0.0f32, 128.0f32)
+    let sim = CrowdsSimPlugin {}
+    pe_plugin.SimPlugin.shift_frame(sim, mut st_restored, delta)?
+    let g = Group.init(); g.active = 1u32; g.profile = 1u32; g.field = 1u32
+    let m = Member.default(); m.enabled = 1u32; m.radius = 0.27f32; m.field = 1u32; m.cell = 0u32
+    m.pos = [10.0f32 + delta.x, 0.0f32, 5.0f32 + delta.z]
+    let (_, rstat) = st_restored.planner.route(mut m, g, [63.0f32 + delta.x, 0.0f32, 31.0f32 + delta.z])
+    assert rstat == STATUS_MOVING && m.cell == (5u32 * 64u32 + 10u32 + 1u32)
+}
+
+test "hierarchical_flow_field_4096_cell_benchmark_ms_per_plan" {
+    let w = 64u32
+    let h = 64u32
+    let goal_id = (10u32 * w + 63u32 + 1u32).to_u64()
+    let (pl, barrier_edges) = build_grid_planner(w, h, 4096u32)
+    let members = Vec.filled<Member>(1025u64, Member.default())
+    let ids = Vec.with_capacity<u32>(1024u64)
+    for i in 0u32..1024u32 {
+        let mid = i + 1u32
+        members[mid.to_u64()] = Member.default()
+        members[mid.to_u64()].enabled = 1u32
+        members[mid.to_u64()].field = 1u32
+        members[mid.to_u64()].radius = 0.27f32
+        members[mid.to_u64()].pos = [((i % 32u32) * 2u32).to_f32(), 0.0f32, ((i / 32u32) * 2u32).to_f32()]
+        ids.push(mid)
+    }
+    let grp = Group.init(); grp.active = 1u32; grp.profile = 1u32; grp.field = 1u32
+    let dest: [f32; 3] = [63.0f32, 0.0f32, 10.0f32]
+
+    // 1. Full 4,096-cell hierarchical solve (10 repeated full plans)
+    let plan_iters = 10u32
+    let t0 = std.perf.now_ns()
+    for it in 0u32..plan_iters {
+        let gid = ((10u32 + it) * w + 63u32 + 1u32).to_u64()
+        let _ = pl.configure_flow_field(1u64, gid, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 4096u32, 0u32, 0.4f32, 0.0f32, 0.12f32, it * 2u32 + 1u32)
+        pl.solve_field_complete(1u64, it * 2u32 + 2u32)
+        assert pl.fields[1u64].status == STATUS_MOVING
+    }
+    let ms_per_full_plan = (std.perf.now_ns() - t0).to_f64() / (1.0e6 * plan_iters.to_f64())
+
+    // 2. Dynamic 24-edge barrier incremental close + reopen cycles (10 repairs)
+    let _ = pl.configure_flow_field(1u64, goal_id, 1u32, 0.3f32, 0u32, 0u32, U32_MAX, 4096u32, 0u32, 0.4f32, 0.0f32, 0.12f32, 100u32)
+    pl.solve_field_complete(1u64, 101u32)
+    let tick = 102u32
+    let repair_iters = 10u32
+    let t1 = std.perf.now_ns()
+    for it in 0u32..repair_iters {
+        let open = (it % 2u32) == 1u32
+        tick += 1u32
+        for bi in 0u64..barrier_edges.len() { let _ = pl.set_link_open(barrier_edges[bi], open, tick) }
+        tick += 1u32
+        pl.advance(tick, members.view_of(), ids.view_of())
+        assert pl.fields[1u64].status == STATUS_MOVING
+    }
+    let ms_per_inc_repair = (std.perf.now_ns() - t1).to_f64() / (1.0e6 * repair_iters.to_f64())
+
+    // 3. 2,048 crowd route queries across 4,096 cells (including O(1) spatial nearest-node lookup)
+    let t2 = std.perf.now_ns()
+    let m_slice = members.items.slice_mut(0u64, members.len())
+    for _ in 0u32..2u32 {
+        for i in 0u64..1024u64 {
+            m_slice[i + 1u64].cell = 0u32
+            let (_, st) = pl.route_at(mut m_slice, i + 1u64, grp, dest)
+            assert st == STATUS_MOVING
+        }
+    }
+    let ms_2048_queries = (std.perf.now_ns() - t2).to_f64() / 1.0e6
+    assert ms_per_full_plan < 25.0 && ms_per_inc_repair < 25.0 && ms_2048_queries < 25.0
+}

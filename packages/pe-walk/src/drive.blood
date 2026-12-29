@@ -624,7 +624,16 @@ priv fn NavAgent.invalidate_with(mut a: NavAgent, block: Block) {
 /// The mesh was repaired. A route or a search through an untouched part of it goes on, any other begins anew.
 @deterministic
 fn NavAgent.remesh(mut a: NavAgent, revision: str, version: u64, cells: [u32], marks: NumberSet) {
-    if a.search is .Some(s) && s.touches(cells, marks) { a.search = .None }
+    if a.search is .Some(s) {
+        if s.touches(cells, marks) {
+            a.search = .None
+        } else if s.tiled_revision is .Some(_) {
+            if std.mem.take(mut a.search) is .Some(kept_s) {
+                kept_s.tiled_revision = .Some(revision.clone())
+                a.search = .Some(move kept_s)
+            }
+        }
+    }
     if a.on_mesh.wrapping_add(1u64) != version { return }
     let hit = false
     if a.route is .Some(r) { for c in r.cells { if marks.has(c.to_u64()) { hit = true; break } } } else { return }
@@ -1312,10 +1321,25 @@ fn NavAgent.shift(mut a: NavAgent, d: [f32; 3]) {
 /// a large one keeps it in a `MeshKeeper`.
 @deterministic
 fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut a: NavAgents, base: NavMesh, terrain: G, physics: B, water: W) fails { NavError } {
-    if base.kept || base.config.rebake_per_tick == 0u64 || base.is_tiled { return }
+    if base.kept || base.config.rebake_per_tick == 0u64 { return }
     if a.rebake.of != base.revision {
         a.rebake = MeshRepair.new(base)
         a.live = .None
+    }
+    if base.is_tiled {
+        if !a.rebake.seeded {
+            let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+            a.rebake.seed_from_physics(mut mesh, physics)
+            a.live = .Some(move mesh)
+            if !a.rebake.busy() { return }
+        }
+        let moved = a.rebake.look_tiled(physics, base.config)
+        if moved.is_empty() && !(a.rebake.worked != a.tick && a.rebake.busy()) { return }
+        let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+        let done = try a.rebake.step_tiled_with(mut mesh, terrain, physics, water, a.tick, moved)
+        a.live = .Some(move mesh)
+        done?
+        return
     }
     let moved = a.rebake.look(physics)
     if moved.is_empty() && !(a.rebake.worked != a.tick && a.rebake.busy()) { return }

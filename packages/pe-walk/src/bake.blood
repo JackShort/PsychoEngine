@@ -995,6 +995,108 @@ pub fn NavMesh.bake_for_tile<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), false)?
 }
 
+/// Bakes a single tile region directly in world space against live `physics` and `water`,
+/// indexing only static non-live bodies whose XZ footprint overlaps the tile's expanded query rect.
+@deterministic
+pub fn NavMesh.bake_for_tile_world<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    local: WalkConfig,
+    live_ids: pe_codec.SortedMap<bool>,
+    terrain: G,
+    water_y: f32,
+    physics: B,
+    water: W,
+) -> NavMesh fails { NavError } {
+    local.validate()?
+    if physics.is_planar() {
+        fail nav_err("play.navigation requires a 3D physics world")
+    }
+    if terrain.fault() is .Some(why) { fail nav_err(why) }
+    if !std.f32.is_finite(water_y) {
+        fail nav_err("invalid navigation water level")
+    }
+    let extra = 0.0f32
+    for i in 0u64..local.profiles.len() {
+        if local.profiles.val_at_view(i) is .Some(p) {
+            extra = pe_math.f32_max(extra, 3.0f32 * p.radius + p.padding)
+        }
+    }
+    extra = extra + 2.0f32 * local.cell + 1.0f32
+    let query_rect: [f32; 4] = [
+        local.bounds[0u64] - extra,
+        local.bounds[1u64] - extra,
+        local.bounds[2u64] + extra,
+        local.bounds[3u64] + extra,
+    ]
+    let places: Vec<u32> = []
+    let plain: Vec<u32> = []
+    let boxes: Vec<NearBox> = []
+    for i in 0u64..physics.len() {
+        let b = physics.look(i)
+        if !(b.kind is .Static) || b.sensor || !b.enabled || live_ids.contains(physics.name(i)) { continue }
+        let nb = physics.bounds(i)
+        if nb.lo[0u64] > query_rect[2u64] || nb.hi[0u64] < query_rect[0u64]
+            || nb.lo[2u64] > query_rect[3u64] || nb.hi[2u64] < query_rect[1u64]
+        {
+            continue
+        }
+        places.push(i.to_u32())
+        if !b.soup { plain.push(i.to_u32()) }
+        boxes.push(nb)
+    }
+    let index = physics.index(places)
+    let soup = plain.len() < places.len()
+    if !soup { plain.clear() }
+    let plain_index = physics.index(plain)
+    let vertical = vertical_range(boxes)
+    let all: Among<G, X, B> = Among { ground: terrain, bodies: physics, index }
+    let without: Among<G, X, B> = Among { ground: terrain, bodies: physics, index: plain_index }
+    let layers = pe_codec.SortedMap.new<NavLayer>()
+    let count: u64 = 0u64
+    let prof_keys = local.profiles.keys_cloned()
+    for pi in 0u64..prof_keys.len() {
+        let name = prof_keys[pi]
+        let .Some(profile) = local.profiles.get_view(name) else { continue }
+        let grid = NavGrid.of(local, profile)
+        let layer = NavLayer.empty(grid, profile)
+        let ctx: BakeContext<G, X, B, W> = BakeContext {
+            terrain
+            all
+            soup
+            plain: without
+            water
+            empty: places.is_empty()
+            ground: (profile.mask & physics.ground_layer()) != 0u32
+            vertical
+        }
+        ctx.bake_floors(mut layer, MAX_CELLS - count)?
+        count += layer.spans.len()
+        if profile.medium.is_walk() {
+            layer.connect_all(ctx, local)
+        } else {
+            let touched = Vec.new<u32>()
+            for ci in 0u64..layer.spans.len() {
+                layer.connect_lattice_cell(ctx, ci.to_u32(), mut touched)
+                touched.clear()
+            }
+            layer.sort_edges()
+        }
+        let _ = layers.insert(name.clone(), move layer)
+    }
+    NavMesh {
+        config: local.clone_config()
+        revision: ""
+        version: 0u64
+        changes: Vec.new<MeshChange>()
+        kept: false
+        water_y
+        layers: move layers
+        fixed: pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+        fixed_bounds: pe_codec.SortedMap.new<[f32; 4]>()
+        is_tiled: false
+        tiled_info: .None
+    }
+}
+
 @deterministic
 priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     config: WalkConfig,

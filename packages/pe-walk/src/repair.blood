@@ -58,6 +58,8 @@ pub struct MeshRepair {
     pub epoch: u32
     pub jobs: u32
     pub columns_rebuilt: u64
+    /// Number of dirty tiles rebuilt in tiled open-world mode
+    pub tiles_rebuilt: u64 = 0u64
     /// The revision of the bake
     of: str
     bodies: Vec<BakedBody>
@@ -65,16 +67,21 @@ pub struct MeshRepair {
     dirty: Vec<NumberSet>
     /// The columns whose spans offer their generated links again, by layer
     sources: Vec<NumberSet>
+    /// Dirty tile indices (into `TiledInfo.cells`, canonical lowest-index first) awaiting rebake
+    dirty_tiles: NumberSet = NumberSet.new()
+    /// Whether `bodies` has been seeded from `physics` (always true for single meshes; true for tiled meshes once seeded)
+    seeded: bool = true
     relink: bool
-    /// The last tick that rebuilt columns
+    /// The last tick that rebuilt columns or tiles
     worked: u32
 }
 
 @deterministic
 pub fn MeshRepair.none() -> MeshRepair {
     MeshRepair {
-        epoch: 0u32, jobs: 0u32, columns_rebuilt: 0u64, of: "", bodies: Vec.new<BakedBody>()
-        dirty: Vec.new<NumberSet>(), sources: Vec.new<NumberSet>(), relink: false, worked: 0u32
+        epoch: 0u32, jobs: 0u32, columns_rebuilt: 0u64, tiles_rebuilt: 0u64, of: "", bodies: Vec.new<BakedBody>()
+        dirty: Vec.new<NumberSet>(), sources: Vec.new<NumberSet>(), dirty_tiles: NumberSet.new()
+        seeded: true, relink: false, worked: 0u32
     }
 }
 
@@ -98,15 +105,16 @@ fn MeshRepair.new(bake: NavMesh) -> MeshRepair {
         r.dirty.push(NumberSet.new())
         r.sources.push(NumberSet.new())
     }
+    r.seeded = !bake.is_tiled || !bake.fixed.is_empty()
     r
 }
 
 @deterministic
-pub fn MeshRepair.busy(r: MeshRepair) -> bool { r.relink || waiting(r.dirty) + waiting(r.sources) > 0u64 }
+pub fn MeshRepair.busy(r: MeshRepair) -> bool { r.relink || waiting(r.dirty) + waiting(r.sources) + r.dirty_tiles.len() > 0u64 }
 
-/// How many columns still wait
+/// How many columns or dirty tiles still wait
 @deterministic
-pub fn MeshRepair.pending(r: MeshRepair) -> u64 { waiting(r.dirty) + waiting(r.sources) }
+pub fn MeshRepair.pending(r: MeshRepair) -> u64 { waiting(r.dirty) + waiting(r.sources) + r.dirty_tiles.len() }
 
 @deterministic
 fn waiting(sets: [NumberSet]) -> u64 {
@@ -152,12 +160,305 @@ pub fn MeshKeeper.begin_shadow_step(mut k: MeshKeeper) {
 @deterministic
 pub fn MeshKeeper.unchanged_since_step(k: MeshKeeper) -> bool { k.repair.predecessor }
 
+/// Explicitly marks all tiles intersecting world AABB `[lo, hi]` (expanded by agent/seam margin) as dirty.
+@deterministic
+pub fn MeshKeeper.mark_dirty_aabb(mut k: MeshKeeper, lo: [f32; 3], hi: [f32; 3]) {
+    if !k.mesh.is_tiled { return }
+    let rect: [f32; 4] = [lo[0u64], lo[2u64], hi[0u64], hi[2u64]]
+    k.repair.queue_dirty_tile_rects(k.mesh, [rect])
+    k.repair.predecessor = false
+}
+
 @deterministic
 pub fn MeshKeeper.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut k: MeshKeeper, terrain: G, physics: B, water: W, tick: u32) fails { NavError } {
-    if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
+    if k.mesh.config.rebake_per_tick == 0u64 { return }
+    if k.mesh.is_tiled {
+        if !k.repair.seeded {
+            k.repair.seed_from_physics(mut k.mesh, physics)
+            if !k.repair.busy() { return }
+        }
+        let moved = k.repair.look_tiled(physics, k.mesh.config)
+        if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
+        k.repair.step_tiled_with(mut k.mesh, terrain, physics, water, tick, moved)?
+        return
+    }
     let moved = k.repair.look(physics)
     if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
     k.repair.step(mut k.mesh, terrain, physics, water, tick, moved)?
+}
+
+/// Seeds static bake-time body tracking from `physics` when a tiled mesh was assembled without `physics`.
+@deterministic
+fn MeshRepair.seed_from_physics<B: WalkBodies>(mut r: MeshRepair, mut mesh: NavMesh, physics: B) {
+    r.predecessor = false
+    mesh.seed_static_bodies(physics)
+    r.bodies.clear()
+    let at = 0u64
+    let n = physics.len()
+    for i in 0u64..mesh.fixed.len() {
+        let .Some(id) = mesh.fixed.key_at(i) else { continue }
+        let .Some(pose) = mesh.fixed.val_at_view(i) else { continue }
+        while at < n && pe_codec.cmp_str_bytes(physics.name(at), id) is .Less { at += 1u64 }
+        let known = at < n && physics.name(at) == id
+        let shape = if known { physics.look(at).shape_version } else { 0u64 }
+        let baked: ([f32; 3], [f32; 4]) = (pose.0, pose.1)
+        let bounds: [f32; 4] = match mesh.fixed_bounds.get_view(id) { .Some(b) => [b[0u64], b[1u64], b[2u64], b[3u64]], .None => NOTHING_COVERED }
+        r.bodies.push(BakedBody {
+            id: id.to_owned(), baked, bounds, now: .Some(baked), shape, place: at, known
+            measured: false, reach: NearBox { lo: pose.0, hi: pose.0 }, soup: false
+        })
+    }
+    r.seeded = true
+}
+
+/// Sorted O(N + M) scan for tiled meshes: detects moved, rotated, disabled, re-enabled, removed,
+/// reshaped, AND newly inserted static bodies (excluding `config.blockers` and `config.links[].body`).
+@deterministic
+fn MeshRepair.look_tiled<B: WalkBodies>(mut r: MeshRepair, physics: B, config: WalkConfig) -> Vec<MovedBody> {
+    let live_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..config.blockers.len() {
+        let _ = live_ids.insert(config.blockers[i].clone(), true)
+    }
+    for i in 0u64..config.links.len() {
+        if config.links[i].body is .Some(bid) {
+            let _ = live_ids.insert(bid.clone(), true)
+        }
+    }
+    let moved: Vec<MovedBody> = []
+    let n = physics.len()
+    let nb = r.bodies.len()
+    let merged = Vec.with_capacity<BakedBody>(nb)
+    let has_new = false
+    let bi = 0u64
+    let pi = 0u64
+    while bi < nb || pi < n {
+        let take_phys = if bi >= nb {
+            true
+        } else if pi >= n {
+            false
+        } else {
+            pe_codec.cmp_str_bytes(physics.name(pi), r.bodies[bi].id) is .Less
+        }
+        if take_phys {
+            let b = physics.look(pi)
+            let id = physics.name(pi)
+            if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(id) {
+                r.predecessor = false
+                has_new = true
+                let rect = NOTHING_COVERED
+                physics.cover(pi, b.at, b.turn, mut rect)
+                let pose: ([f32; 3], [f32; 4]) = (b.at, b.turn)
+                let new_idx = merged.len()
+                merged.push(BakedBody {
+                    id: id.to_owned(), baked: pose, bounds: rect, now: .Some(pose)
+                    shape: b.shape_version, place: pi, known: true
+                    measured: false, reach: NearBox { lo: b.at, hi: b.at }, soup: b.soup
+                })
+                moved.push(MovedBody { body: new_idx, was: .None, parts: .None })
+            }
+            pi += 1u64
+            continue
+        }
+        let known = pi < n && physics.name(pi) == r.bodies[bi].id
+        let place = pi
+        if r.bodies[bi].place != place || r.bodies[bi].known != known { r.predecessor = false }
+        let entry = r.bodies[bi]
+        entry.place = place
+        entry.known = known
+        let now: Option<([f32; 3], [f32; 4])> = .None
+        let shape = 0u64
+        if known {
+            let b = physics.look(place)
+            shape = b.shape_version
+            if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(entry.id) {
+                now = .Some((b.at, b.turn))
+            }
+            pi += 1u64
+        }
+        let was = entry.now
+        let idx = merged.len()
+        if now != was || shape != entry.shape {
+            r.predecessor = false
+            let parts: Option<Vec<[[f32; 3]; 2]>> = .None
+            if now == was && now is .Some(_) && known {
+                parts = physics.reshaped(place, entry.shape)
+            }
+            moved.push(MovedBody { body: idx, was, parts })
+            entry.now = now
+            entry.shape = shape
+            entry.measured = false
+        }
+        merged.push(BakedBody {
+            id: entry.id.clone(), baked: entry.baked, bounds: entry.bounds, now: entry.now
+            shape: entry.shape, place: entry.place, known: entry.known
+            measured: entry.measured, reach: entry.reach, soup: entry.soup
+        })
+        bi += 1u64
+    }
+    let _ = has_new
+    r.bodies = move merged
+    moved
+}
+
+/// Computes the world-space XZ overlap margin needed around a changed obstacle so adjacent tiles
+/// whose border spans or border seams can interact with the obstacle are also queued.
+@deterministic
+priv fn tiled_dirty_overlap(mesh: NavMesh) -> f32 {
+    let max_r = 0.0f32
+    for i in 0u64..mesh.config.profiles.len() {
+        if mesh.config.profiles.val_at_view(i) is .Some(p) {
+            max_r = pe_math.f32_max(max_r, p.radius + p.padding)
+        }
+    }
+    let diag = std.f32.sqrt(2.0f32) * mesh.config.cell
+    max_r + diag + 0.05f32
+}
+
+/// Routes dirty world-space XZ rectangles into overlapping tile indices in `r.dirty_tiles`.
+@deterministic
+fn MeshRepair.queue_dirty_tile_rects(mut r: MeshRepair, mesh: NavMesh, rects: [[f32; 4]]) {
+    let .Some(info) = mesh.tiled_info else { return }
+    if rects.is_empty() || info.cells.is_empty() { return }
+    let was_busy = r.busy()
+    let overlap = tiled_dirty_overlap(mesh)
+    let half = info.size.to_f32() * 0.5f32
+    let queued_any = false
+    for ri in 0u64..rects.len() {
+        let rect = rects[ri]
+        if rect[0u64] > rect[2u64] || rect[1u64] > rect[3u64] { continue }
+        let rx0 = rect[0u64] - overlap
+        let rz0 = rect[1u64] - overlap
+        let rx1 = rect[2u64] + overlap
+        let rz1 = rect[3u64] + overlap
+        for ti in 0u64..info.cells.len() {
+            let off = info.offset(info.cells[ti])
+            let tx0 = off[0u64] - half
+            let tz0 = off[2u64] - half
+            let tx1 = off[0u64] + half
+            let tz1 = off[2u64] + half
+            if tx0 <= rx1 && tx1 >= rx0 && tz0 <= rz1 && tz1 >= rz0 {
+                r.dirty_tiles.put(ti)
+                queued_any = true
+            }
+        }
+    }
+    if queued_any {
+        if !was_busy { r.jobs += 1u32 }
+        if !mesh.config.links.is_empty() { r.relink = true }
+    }
+}
+
+/// Converts `MovedBody` deltas into dirty tile coordinates and updates `mesh.fixed` / `mesh.fixed_bounds`.
+@deterministic
+fn MeshRepair.queue_dirty_tiles<B: WalkBodies>(mut r: MeshRepair, mut mesh: NavMesh, physics: B, moved: [MovedBody]) {
+    let rects: Vec<[f32; 4]> = []
+    for m in moved {
+        if m.parts is .Some(parts) {
+            for box in parts { rects.push([box[0u64][0u64], box[0u64][2u64], box[1u64][0u64], box[1u64][2u64]]) }
+            continue
+        }
+        let rect = r.bodies[m.body].bounds
+        let known = r.bodies[m.body].known
+        let place = r.bodies[m.body].place
+        let now = r.bodies[m.body].now
+        let new_bounds = NOTHING_COVERED
+        if known {
+            if m.was is .Some(pose) { physics.cover(place, pose.0, pose.1, mut rect) }
+            if now is .Some(pose) {
+                physics.cover(place, pose.0, pose.1, mut rect)
+                physics.cover(place, pose.0, pose.1, mut new_bounds)
+            }
+        }
+        if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
+        if new_bounds[0u64] <= new_bounds[2u64] && new_bounds[1u64] <= new_bounds[3u64] {
+            let bid = r.bodies[m.body].id.clone()
+            r.bodies[m.body].bounds = new_bounds
+            let _ = mesh.fixed_bounds.insert(move bid, new_bounds)
+        }
+    }
+    r.set_fixed(mut mesh, moved)
+    r.queue_dirty_tile_rects(mesh, rects.view_of())
+}
+
+/// One budgeted tick of DetourTileCache-style incremental dirty-tile NavMesh repair.
+@deterministic
+fn MeshRepair.step_tiled_with<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    mut r: MeshRepair,
+    mut mesh: NavMesh,
+    terrain: G,
+    physics: B,
+    water: W,
+    tick: u32,
+    moved: [MovedBody],
+) fails { NavError } {
+    r.predecessor = false
+    if !moved.is_empty() { r.queue_dirty_tiles(mut mesh, physics, moved) }
+    if !(r.worked != tick && r.busy()) { return }
+    r.worked = tick
+    let .Some(info) = mesh.tiled_info.take() else { return }
+    let (names, layers) = std.mem.replace(mut mesh.layers, pe_codec.SortedMap.new<NavLayer>()).into_parts()
+    let touched: Vec<Vec<u32>> = []
+    for _ in 0u64..layers.len() { touched.push(Vec.new<u32>()) }
+    let trouble: Option<str> = .None
+    let left = mesh.config.rebake_per_tick
+    let half = info.size.to_f32() * 0.5f32
+    let cols_per_tile = info.side.to_u64() * info.side.to_u64()
+    while left > 0u64 {
+        let .Some(ti) = r.dirty_tiles.pop() else { break }
+        if ti >= info.cells.len() { continue }
+        left -= 1u64
+        let c = info.cells[ti]
+        let off = info.offset(c)
+        let has_below = c[1u64] > -2147483648i32 && info.live([c[0u64], c[1u64] - 1i32, c[2u64]])
+        let has_above = c[1u64] < 2147483647i32 && info.live([c[0u64], c[1u64] + 1i32, c[2u64]])
+        let yb: [f32; 2] = [if has_below { -half } else { -1.0e30f32 }, if has_above { half } else { 1.0e30f32 }]
+        match try tile_bake_world_in(mesh.config, info.size, off, terrain, mesh.water_y, water, physics, yb) {
+            .Ok(fresh_tile) => {
+                match try replace_tile_in_mesh(ti, move fresh_tile, mut info, names.view_of(), mut layers, mut touched, mesh.config, r.dirty_tiles, mut r.relink) {
+                    .Ok(_) => {
+                        r.tiles_rebuilt += 1u64
+                        r.columns_rebuilt += cols_per_tile * layers.len()
+                    }
+                    .Err(e) => {
+                        trouble = .Some(e.message.clone())
+                        break
+                    }
+                }
+            }
+            .Err(e) => {
+                trouble = .Some(e.message.clone())
+                break
+            }
+        }
+    }
+    if r.dirty_tiles.is_empty() && r.relink {
+        r.relink = false
+        relink_tiled_layers(mut layers, mut info, mesh.config, mut touched)
+    }
+    let changed = false
+    for p in 0u64..layers.len() {
+        if touched[p].is_empty() { continue }
+        changed = true
+        touched[p].sort_unstable()
+        touched[p].dedup()
+        for k in 0u64..touched[p].len() {
+            let sid = touched[p][k].to_u64()
+            if sid < layers[p].spans.len() && !layers[p].spans[sid].dead() {
+                layers[p].spans[sid].sort_edges()
+            }
+        }
+        layers[p].unmerge()
+    }
+    mesh.tiled_info = .Some(move info)
+    mesh.layers = pe_codec.SortedMap.from_sorted<NavLayer>(move names, move layers)
+    if changed {
+        r.epoch += 1u32
+        mesh.version += 1u64
+        if mesh.changes.len() == MESH_CHANGES { let _ = mesh.changes.try_remove(0u64) }
+        let before = std.mem.replace(mut mesh.revision, pe_codec.digest_str("[\"${r.of}\",${r.epoch}]"))
+        mesh.changes.push(MeshChange { version: mesh.version, before, cells: move touched })
+    }
+    if trouble is .Some(why) { fail nav_err(why) }
 }
 
 /// Finds the baked bodies that moved, broke, came or went since the last look
