@@ -9,7 +9,7 @@
 namespace pe_script
 
 /// Bump when generated `pe_game_entry` or `pe_menu_entry` dev wrappers change.
-priv const DEV_GAME_WRAPPER_VERSION: u64 = 1u64
+priv const DEV_GAME_WRAPPER_VERSION: u64 = 2u64
 priv const DEV_MENU_WRAPPER_VERSION: u64 = 1u64
 priv const DEV_MENU_FUEL_LIMIT: u64 = 64_000_000u64
 
@@ -46,6 +46,22 @@ pub struct DevLink {
     /// SHA-256 digest over menu metadata + transitive dependency closure of `menu.package` (empty if no menu).
     pub menu_digest: str
     pub directive: str
+    /// How this `DevLink` was discovered (explicit override, project `link.json`, convention packages, or `scripts/`).
+    pub origin: DevOrigin = .Explicit
+    /// State management mode (`Json` in-place hot-reload vs `Recorded` atomic replay hot-reload).
+    pub state_mode: DevStateMode = .Recorded
+    pub use_enter_recorded: bool = false
+    pub enter_recorded_raw: bool = false
+    pub init_takes_level: bool = false
+    pub step_takes_level: bool = false
+    pub report_takes_level: bool = false
+    pub has_start: bool = true
+    pub has_report: bool = true
+    pub has_state_struct: bool = true
+    pub world_hooks: Vec<str> = []
+    pub behaviors: Vec<DevBehaviorSpec> = []
+    pub watched_paths: Vec<str> = []
+    pub project_dir: str = ""
 }
 
 pub fn DevLink.menu_entry(link: DevLink) -> Option<str> {
@@ -55,12 +71,46 @@ pub fn DevLink.menu_entry(link: DevLink) -> Option<str> {
     }
 }
 
-pub fn DevLink.script(link: DevLink) -> str {
+priv fn dev_link_script_with_header(link: DevLink, header: str) -> str {
     let ns = link.ns
-    if link.level {
-        return "${link.directive}\npub struct Session { priv level: Vec<${ns}.Level>, priv state: ${ns}.State }\npub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${ns}.start(level)\n    Session { level: [move level], state: move state }\n}\npub fn step(mut s: Session, mut frame: pe.Frame) { ${ns}.step(s.level[0], mut s.state, mut frame) }\npub fn report(s: Session) -> str { ${ns}.report(s.level[0], s.state) }\n"
+    let state_ty = if link.has_state_struct { "${ns}.State" } else { "pe.Plain" }
+    if link.state_mode == .Json {
+        let start_expr = if link.has_start { "${ns}.start()" } else { "${state_ty} {}" }
+        return "${header}\npub fn start() -> ${state_ty} { ${start_expr} }\npub fn step(mut s: ${state_ty}, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\n"
     }
-    "${link.directive}\npub fn start() -> ${ns}.State { ${ns}.start() }\npub fn step(mut s: ${ns}.State, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\npub fn report(s: ${ns}.State) -> str { ${ns}.report(s) }\n"
+    if link.level {
+        let init_call = if link.use_enter_recorded {
+            if link.init_takes_level { "${ns}.enter_recorded(level)" } else { "${ns}.enter_recorded()" }
+        } else if link.has_start {
+            if link.init_takes_level { "${ns}.start(level)" } else { "${ns}.start()" }
+        } else {
+            "${state_ty} {}"
+        }
+        let step_call = if link.step_takes_level { "${ns}.step(s.level[0], mut s.state, mut frame)" } else { "${ns}.step(mut s.state, mut frame)" }
+        let report_call = if link.has_report {
+            if link.report_takes_level { "${ns}.report(s.level[0], s.state)" } else { "${ns}.report(s.state)" }
+        } else { "\"{}\"" }
+        return "${header}\npub struct Session { priv level: Vec<${ns}.Level>, priv state: ${state_ty} }\npub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${init_call}\n    Session { level: [move level], state: move state }\n}\npub fn step(mut s: Session, mut frame: pe.Frame) { ${step_call} }\npub fn report(s: Session) -> str { ${report_call} }\n"
+    }
+    let init_call = if link.use_enter_recorded {
+        "${ns}.enter_recorded()"
+    } else if link.has_start {
+        "${ns}.start()"
+    } else {
+        "${state_ty} {}"
+    }
+    let report_call = if link.has_report { "${ns}.report(s)" } else { "\"{}\"" }
+    "${header}\npub fn start() -> ${state_ty} { ${init_call} }\npub fn step(mut s: ${state_ty}, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\npub fn report(s: ${state_ty}) -> str { ${report_call} }\n"
+}
+
+pub fn DevLink.script(link: DevLink) -> str {
+    dev_link_script_with_header(link, link.directive)
+}
+
+/// Game-scoped binding stub whose header hashes only the gameplay package closure (`game_digest`),
+/// so menu-only edits do not alter synthesized `scripts/<rules>` or force a gameplay reload.
+pub fn DevLink.game_script(link: DevLink) -> str {
+    dev_link_script_with_header(link, "// @linked ${link.package} ${link.game_digest}")
 }
 
 // ---------------------------------------------------------------------------
@@ -455,13 +505,17 @@ priv fn checked_str_field(v: std.json.Value, key: str) -> Result<str, str> {
 
 /// Parses and validates a `PE_DEV_GAME` / `PE_LINK_GAME` JSON manifest (1:1 schema with
 /// `scripts/link_game.py`), verifying every package is pure Venom and computing deterministic
-/// whole-manifest, game-closure, and menu-closure SHA-256 digests.
+/// whole-manifest, game-closure, and menu-closure SHA-256 digests. Also accepts a directory
+/// containing `link.json`, `scripts/link.json`, `package.blood`, or `game.json`.
 pub fn DevLink.load(path: str) -> Result<DevLink, str> needs { std.sys.Fs } {
     if path.trim().is_empty() {
         return .Err("PE_DEV_GAME manifest path is empty")
     }
     let resolved = std.sys.Fs.resolve(path) catch {
         _ => return .Err("Cannot resolve linked game manifest '${path}'")
+    }
+    if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && (st.kind is std.sys.FileKind.Dir) {
+        return DevLink.load_override(resolved)
     }
     let raw = std.sys.Fs.read_text(resolved) catch {
         _ => return .Err("Cannot read linked game manifest '${resolved}'")
@@ -499,6 +553,19 @@ pub fn DevLink.load(path: str) -> Result<DevLink, str> needs { std.sys.Fs } {
         .None => false
         .Some(.Bool { value }) => value
         .Some(_) => return .Err("Linked level must be a boolean")
+    }
+
+    let explicit_state: Option<DevStateMode> = match config.get_view("state") {
+        .None => .None
+        .Some(.Str { value }) => {
+            if value == "json" { .Some(.Json) }
+            else if value == "recorded" { .Some(.Recorded) }
+            else { return .Err("Invalid state mode '${value}' in linked game manifest (expected \"json\" or \"recorded\")") }
+        }
+        .Some(_) => return .Err("Linked state must be \"json\" or \"recorded\"")
+    }
+    if level && explicit_state == .Some(.Json) {
+        return .Err("Linked manifest cannot combine \"level\": true with \"state\": \"json\"")
     }
 
     let .Some(.Object { keys: pkg_keys, values: pkg_vals }) = config.get_view("packages") else {
@@ -548,50 +615,27 @@ pub fn DevLink.load(path: str) -> Result<DevLink, str> needs { std.sys.Fs } {
     }
     packages.sort_by({ a: DevPackage, b: DevPackage => a.name.cmp(b.name) })
 
-    // Compute exact `scripts/link_game.py`-compatible whole-manifest SHA-256 digest.
-    let all_idx: Vec<u64> = [i for i in 0u64..packages.len()]
-    let whole_head = std.bytes.Bytes.new()
-    whole_head.push_str(python_json_str_list([game.clone(), rules.clone(), pkg_name.clone(), ns.clone()]))
-    if menu_opt is .Some(m) {
-        whole_head.push_str(python_json_str_list([m.package.clone(), m.ns.clone()]))
+    let summary = match find_dev_package(packages.view_of(), pkg_name) {
+        .Some(gi) => summarize_dev_package(packages[gi], ns)
+        .None => SourceSummary.empty()
     }
-    if level {
-        whole_head.push_str("level-v1")
-    }
-    let digest = hash_package_subset(whole_head.into_str_lossy(), packages.view_of(), all_idx.view_of())
-
-    // Compute selective game-only and menu-only digests for independent hot-reload.
-    let game_idx = dev_package_closure(packages.view_of(), pkg_name)
-    let game_head = "${python_json_str_list([game.clone(), rules.clone(), pkg_name.clone(), ns.clone()])}${if level { "level-v1" } else { "" }}"
-    let game_digest = hash_package_subset(game_head, packages.view_of(), game_idx.view_of())
-
-    let menu_digest = match menu_opt {
-        .Some(m) => {
-            let menu_idx = dev_package_closure(packages.view_of(), m.package)
-            hash_package_subset(python_json_str_list([m.package.clone(), m.ns.clone()]), packages.view_of(), menu_idx.view_of())
-        }
-        .None => ""
-    }
-
-    let directive = match menu_opt {
-        .Some(m) => "// @linked ${pkg_name} ${digest}\n// @menu venom:${m.package}"
-        .None => "// @linked ${pkg_name} ${digest}"
-    }
-
-    .Ok(DevLink {
-        manifest_path: move resolved
-        game: move game
-        rules: move rules
-        package: move pkg_name
-        ns: move ns
-        level
-        menu: move menu_opt
-        packages: move packages
-        digest: move digest
-        game_digest: move game_digest
-        menu_digest: move menu_digest
-        directive: move directive
-    })
+    let link = build_dev_link(
+        .Explicit,
+        resolved,
+        manifest_dir,
+        game,
+        rules,
+        pkg_name,
+        ns,
+        move menu_opt,
+        move packages,
+        summary,
+        explicit_state,
+        .Some(level),
+        move [],
+        [],
+    )
+    .Ok(move link)
 }
 
 /// Computes the current `(game_digest, menu_digest)` of a `PE_DEV_GAME` manifest for lightweight
@@ -765,14 +809,111 @@ pub fn pe_game_drop(which: u64) {
 
 priv fn generate_dev_game_entry(link: DevLink) -> str {
     let ns = link.ns
+    let state_ty = if link.has_state_struct { "${ns}.State" } else { "pe.Plain" }
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("// Generated from PE_DEV_GAME manifest.\n")
+    out.push_str("// Generated by unified Venom game compiler.\n")
     out.push_str("namespace pe_game_entry\n\n")
-    if link.level {
-        out.push_str("pub struct Session {\n    priv level: Vec<${ns}.Level>\n    priv state: ${ns}.State\n}\n")
-        out.push_str("pub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${ns}.start(level)\n    Session { level: [move level], state: move state }\n}\n")
-        out.push_str("pub fn step(mut s: Session, mut frame: pe.Frame) { ${ns}.step(s.level[0], mut s.state, mut frame) }\n")
-        out.push_str("pub fn report(s: Session) -> str { ${ns}.report(s.level[0], s.state) }\n\n")
+    if link.state_mode == .Json {
+        let start_expr = if link.has_start { "${ns}.start()" } else { "${state_ty} {}" }
+        out.push_str("fn root_hooks() -> pe.WorldHooks<${state_ty}> {\n")
+        out.push_str("    let h = pe.WorldHooks.of<${state_ty}>(\n")
+        out.push_str("        { => ${start_expr} },\n")
+        out.push_str("        { mut s: ${state_ty}, mut f: pe.Frame => ${ns}.step(mut s, mut f) })\n")
+        for x in world_forms() {
+            if !listed(x.name, link.world_hooks) { continue }
+            let (params, args) = if x.event.len() > 0u64 { (", move e: pe.${x.event}", ", e") } else { ("", "") }
+            out.push_str("    h.${x.name} = .Some({ mut s: ${state_ty}, mut f: pe.Frame${params} => ${ns}.${x.name}(mut s, mut f${args}) })\n")
+        }
+        if listed("migrate", link.world_hooks) {
+            out.push_str("    h.migrate = .Some({ move old: std.json.Value, from: u32 => ${ns}.migrate(old, from) })\n")
+        }
+        out.push_str("    h\n}\n")
+        for i in 0u64..link.behaviors.len() {
+            let b = link.behaviors[i]
+            let s = if b.has_state { "${b.ns}.State" } else { "pe.Plain" }
+            let p = if b.has_params { "${b.ns}.Params" } else { "pe.Plain" }
+            out.push_str("fn hooks_${i}() -> pe.Hooks<${s}, ${p}> {\n")
+            out.push_str("    let h = pe.Hooks.none<${s}, ${p}>()\n")
+            for x in forms() {
+                if !listed(x.name, b.funcs) { continue }
+                let (first, params, args) = if x.event == "all" {
+                    ("Vec<pe.Own<${s}, ${p}>>", "", "")
+                } else if x.event.len() > 0u64 {
+                    ("pe.Own<${s}, ${p}>", ", move e: pe.${x.event}", ", e")
+                } else {
+                    ("pe.Own<${s}, ${p}>", "", "")
+                }
+                out.push_str("    h.${x.name} = .Some({ mut o: ${first}, mut f: pe.Frame${params} => ${b.ns}.${x.name}(mut o, mut f${args}) })\n")
+            }
+            if listed("migrate", b.funcs) {
+                out.push_str("    h.migrate = .Some({ move old: std.json.Value, from: u32 => ${b.ns}.migrate(old, from) })\n")
+            }
+            out.push_str("    h\n}\n")
+        }
+        out.push_str("struct Scripts {\n    root: pe.World<${state_ty}>\n")
+        for i in 0u64..link.behaviors.len() {
+            let b = link.behaviors[i]
+            let s = if b.has_state { "${b.ns}.State" } else { "pe.Plain" }
+            let p = if b.has_params { "${b.ns}.Params" } else { "pe.Plain" }
+            out.push_str("    cast_${i}: pe.Cast<${s}, ${p}>\n")
+        }
+        out.push_str("}\n")
+        out.push_str("fn scripts_new() -> Scripts {\n    Scripts {\n        root: pe.World.new<${state_ty}>()\n")
+        for i in 0u64..link.behaviors.len() {
+            let b = link.behaviors[i]
+            let s = if b.has_state { "${b.ns}.State" } else { "pe.Plain" }
+            let p = if b.has_params { "${b.ns}.Params" } else { "pe.Plain" }
+            out.push_str("        cast_${i}: pe.Cast.new<${s}, ${p}>()\n")
+        }
+        out.push_str("    }\n}\n")
+        out.push_str("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {\n")
+        out.push_str("    let m = l.call.module\n")
+        out.push_str("    if l.call.mode == pe.MODE_ABOUT {\n")
+        out.push_str("        let list: Vec<str> = []\n")
+        for i in 0u64..link.behaviors.len() {
+            out.push_str("        list.push(hooks_${i}().about(${std.json.encode(link.behaviors[i].name)}))\n")
+        }
+        out.push_str("        return pe.tell_about(l, list)\n    }\n")
+        out.push_str("    if m == 0u32 { return g.root.enter(move l, root_hooks()) }\n")
+        for i in 0u64..link.behaviors.len() {
+            out.push_str("    if m == ${i + 1u64}u32 { return g.cast_${i}.enter(move l, hooks_${i}()) }\n")
+        }
+        out.push_str("    -1i64\n}\n")
+        out.push_str("@export(\"pe_game_shape\")\npub fn pe_game_shape() -> u64 { pe.shape() }\n")
+        out.push_str("@export(\"pe_game_recording_only\")\npub fn pe_game_recording_only() -> u32 { 0u32 }\n")
+        out.push_str("@export(\"pe_game_make\")\npub fn pe_game_make() -> u64 { std.hot.box_new<Scripts>(scripts_new()) }\n")
+        out.push_str(DEV_ENTRY_COMMON)
+        out.push_str("@export(\"pe_game_copy\")\n")
+        out.push_str("pub fn pe_game_copy(from: u64) -> u64 {\n")
+        out.push_str("    let taken = std.hot.try_box_take<Scripts>(from)\n")
+        out.push_str("    let .Some(g) = move taken else { return 0u64 }\n")
+        out.push_str("    let copy = g.clone()\n")
+        out.push_str("    let _ = std.hot.try_box_put<Scripts>(from, move g)\n")
+        out.push_str("    std.hot.box_new<Scripts>(move copy)\n}\n")
+        return out.into_str_lossy()
+    }
+
+    if link.enter_recorded_raw {
+        out.push_str("struct Scripts { root: pe.World<${state_ty}> }\n")
+        out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<${state_ty}>() } }\n")
+        out.push_str("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {\n")
+        out.push_str("    ${ns}.enter_recorded(mut g.root, move l)\n}\n")
+    } else if link.level {
+        let init_call = if link.use_enter_recorded {
+            if link.init_takes_level { "${ns}.enter_recorded(level)" } else { "${ns}.enter_recorded()" }
+        } else if link.has_start {
+            if link.init_takes_level { "${ns}.start(level)" } else { "${ns}.start()" }
+        } else {
+            "${state_ty} {}"
+        }
+        let step_call = if link.step_takes_level { "${ns}.step(s.level[0], mut s.state, mut frame)" } else { "${ns}.step(mut s.state, mut frame)" }
+        let report_call = if link.has_report {
+            if link.report_takes_level { "${ns}.report(s.level[0], s.state)" } else { "${ns}.report(s.state)" }
+        } else { "\"{}\"" }
+        out.push_str("pub struct Session {\n    priv level: Vec<${ns}.Level>\n    priv state: ${state_ty}\n}\n")
+        out.push_str("pub fn start() -> Session {\n    let level = ${ns}.level()\n    let state = ${init_call}\n    Session { level: [move level], state: move state }\n}\n")
+        out.push_str("pub fn step(mut s: Session, mut frame: pe.Frame) { ${step_call} }\n")
+        out.push_str("pub fn report(s: Session) -> str { ${report_call} }\n\n")
         out.push_str("struct Scripts { root: pe.World<Session> }\n")
         out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<Session>() } }\n")
         out.push_str("fn take_level(mut g: Scripts) -> Vec<${ns}.Level> {\n")
@@ -794,11 +935,19 @@ priv fn generate_dev_game_entry(link: DevLink) -> str {
         out.push_str("        ensure_level(mut g)\n    }\n")
         out.push_str("    g.root.enter_recorded(move l, start, step, report)\n}\n")
     } else {
-        out.push_str("pub fn start() -> ${ns}.State { ${ns}.start() }\n")
-        out.push_str("pub fn step(mut s: ${ns}.State, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\n")
-        out.push_str("pub fn report(s: ${ns}.State) -> str { ${ns}.report(s) }\n\n")
-        out.push_str("struct Scripts { root: pe.World<${ns}.State> }\n")
-        out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<${ns}.State>() } }\n")
+        let init_call = if link.use_enter_recorded {
+            "${ns}.enter_recorded()"
+        } else if link.has_start {
+            "${ns}.start()"
+        } else {
+            "${state_ty} {}"
+        }
+        let report_call = if link.has_report { "${ns}.report(s)" } else { "\"{}\"" }
+        out.push_str("pub fn start() -> ${state_ty} { ${init_call} }\n")
+        out.push_str("pub fn step(mut s: ${state_ty}, mut frame: pe.Frame) { ${ns}.step(mut s, mut frame) }\n")
+        out.push_str("pub fn report(s: ${state_ty}) -> str { ${report_call} }\n\n")
+        out.push_str("struct Scripts { root: pe.World<${state_ty}> }\n")
+        out.push_str("fn scripts_new() -> Scripts { Scripts { root: pe.World.new<${state_ty}>() } }\n")
         out.push_str("fn enter(mut g: Scripts, move l: pe.Lent) -> i64 {\n")
         out.push_str("    g.root.enter_recorded(move l, start, step, report)\n}\n")
     }
@@ -806,7 +955,7 @@ priv fn generate_dev_game_entry(link: DevLink) -> str {
     out.push_str("@export(\"pe_game_recording_only\")\npub fn pe_game_recording_only() -> u32 { 1u32 }\n")
     out.push_str("@export(\"pe_game_make\")\npub fn pe_game_make() -> u64 { std.hot.box_new<Scripts>(scripts_new()) }\n")
     out.push_str(DEV_ENTRY_COMMON)
-    if link.level {
+    if link.level && !link.enter_recorded_raw {
         out.push_str("@export(\"pe_game_copy\")\n")
         out.push_str("pub fn pe_game_copy(from: u64) -> u64 {\n")
         out.push_str("    let taken = std.hot.try_box_take<Scripts>(from)\n")
@@ -855,7 +1004,7 @@ priv fn dev_game_cache_key(
 ) -> str {
     let all = std.bytes.Bytes.new()
     all.push_str("${opts.venom_version}\ndev-game:${DEV_GAME_WRAPPER_VERSION}\n${opts.effective_target()}\n")
-    all.push_str("${link.game}\n${link.rules}\n${link.package}\n${link.ns}\n${link.level}\n${link.game_digest}\n")
+    all.push_str("${link.game}\n${link.rules}\n${link.package}\n${link.ns}\n${link.level}\n${link.state_mode.label()}\n${link.game_digest}\n")
     for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
     for ep in engine_deps {
         all.push_str("eng:${ep.member_dir}\n")
@@ -936,7 +1085,16 @@ pub fn compile_dev_game(
     if std.sys.Fs.exists(path) ?? false {
         return .Ok(CompiledGame { path, cache_key: key, cache_hit: true })
     }
-    let id = "dev_game_${script_namespace(link.package)}"
+    let id = if link.origin == .ScriptsAuto {
+        let scope = if !link.project_dir.is_empty() {
+            short_hex(pe_codec.digest_str(link.project_dir), 8u64)
+        } else {
+            script_namespace(link.game)
+        }
+        "dev_scripts_${scope}_${script_namespace(link.package)}"
+    } else {
+        "dev_game_${script_namespace(link.package)}"
+    }
     let root = "${opts.cache_dir}/dev-games/${id}"
     let db = "${opts.cache_dir}/db/${id}"
     if (try std.sys.Fs.make_dir_all(root)).is_err() || (try std.sys.Fs.make_dir_all(db)).is_err() {

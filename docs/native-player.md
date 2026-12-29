@@ -438,8 +438,8 @@ psychoengine-player [content] [options]
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --live-stdin         Read JSON commands on stdin during interactive play.
-  --dev-game FILE      Development manifest (`link.json`, same as `PE_DEV_GAME`)
-                       for dynamic multi-package Venom game & menu hot-reload.
+  --dev-game PATH      Optional override manifest (`link.json`) or directory
+                       (same as `PE_DEV_GAME`); ordinary projects auto-discover.
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
@@ -482,23 +482,32 @@ The player checks requests between frames after loading. It can swap spatial mat
 - Each request can use up to 16 KiB including the newline. Use only the fields shown above. A malformed or oversized line gets one error reply and the next line is read normally.
 - Only one request runs at a time. A separate thread waits for input and writes replies, though loading and applying a build can delay a frame. Closing the pipe leaves the game playable.
 
-### Multi-package Venom games (`PE_DEV_GAME` vs `PE_LINK_GAME`)
+### Unified Venom scripting (dev auto-discovery vs production linking)
 
-Multi-package pure-Venom games (separate pure-Venom gameplay packages with private non-JSON `State`, optional `"level": true` immutable `Level` data, and optional compiled `venom:<pkg>` menus) use the **exact same `link.json` manifest and project files** across two workflows:
+Single `.venom` files, multi-file `scripts/` trees, multi-package `package.blood` games, and compiled `venom:<pkg>` menus share ONE unified auto-discovery, confinement, hot-reload, and static-linking pipeline with three independent choices:
+
+- **Source organization (zero manifest required):** Start with `scripts/game.venom`, split into sibling `scripts/*.venom` / `scripts/*.blood` files with zero API changes, or grow into convention local `package.blood` directories (`game/package.blood`, `packages/core/package.blood`, `menu/package.blood` matching `ui/config.json` `"entry": "venom:<pkg>"`). Precedence order: (1) optional `--dev-game` / `PE_DEV_GAME` explicit override (file or directory), (2) `<project>/link.json` or `<project>/scripts/link.json`, (3) convention local `package.blood` packages (depth ≤ 3), (4) single-file / multi-file `scripts/` auto-package.
+- **State management (orthogonal to source layout):** Choose **JSON state** (`@derive(std.Json)` `State` + `step` -> in-place live hot-reload with `migrate` / `on_reload`) OR **recorded / private state** (`enter_recorded` / `report` / non-JSON `State` + optional zero-copy `level()` -> atomic input-tape replay hot-reload) in any source layout; auto-detected from source signatures unless explicitly overridden in `link.json` (`"state": "json" | "recorded"`).
 
 | Workflow | Activation | Player binary | Hot-reload |
 | --- | --- | --- | --- |
-| **Development** | `PE_DEV_GAME=/path/to/link.json` or `--dev-game /path/to/link.json` | Stock unlinked `psychoengine-player` (zero player rebuilds) | Automatic live hot-reload of game & menu `.blood` edits into BLAKE3-cached incremental `cdylib`s; replays recorded inputs `0..tick` atomically on game reload and preserves UI state on menu reload |
-| **Production** | `PE_LINK_GAME=/path/to/link.json` when running `scripts/native.sh` / `scripts/wasm.sh` | Statically linked desktop & Wasm32 players (peak LTO performance) | Disabled (`restart_required`); rebuild player and regenerate `// @linked` binding |
+| **Development** | `pe play ./my-game --edit` or `psychoengine-player ./my-game` (optional override: `--dev-game PATH` / `PE_DEV_GAME=PATH`) | Stock unlinked `psychoengine-player` (zero player rebuilds) | Automatic 250 ms polling of all discovered `.venom`, `.blood`, `package.blood`, and `link.json` files into BLAKE3-cached incremental `cdylib`s; in-place state preservation for JSON state, atomic `0..tick` replay for recorded state, and state-preserving swaps for compiled `venom:<pkg>` menus |
+| **Production** | `PE_LINK_GAME=./my-game` (project dir, `game.json`, or explicit `link.json`) when running `scripts/native.sh` / `scripts/wasm.sh` | Statically linked desktop & Wasm32 players (peak LTO performance) | Disabled (`restart_required`); rebuild player and regenerate `// @linked` binding |
 
 ```sh
-# Development iteration on the stock unlinked desktop player (no player rebuilds):
+# Development iteration (auto-discovers single file, multi-file scripts/, convention package.blood, or project link.json):
+pe play ./my-game --edit
+target/native/psychoengine-player ./my-game
+
+# Optional explicit override when packages live outside the project folder:
 PE_DEV_GAME=/abs/path/to/link.json target/native/psychoengine-player ./my-game
-# Or via explicit CLI flag (also works with --route and --live-stdin):
 target/native/psychoengine-player ./my-game --dev-game /abs/path/to/link.json
+
+# Production static linking from the exact same project directory (or explicit link.json):
+PE_LINK_GAME=/abs/path/to/my-game ./scripts/native.sh
 ```
 
-**Security & confinement boundary:** Only the developer-controlled `PE_DEV_GAME` environment variable or `--dev-game` CLI flag may name a local manifest; project files (`world.json`, `scripts/*`) can never specify local package paths or load arbitrary libraries. Shipped stamped native exports and statically linked `PE_LINK_GAME` builds always take priority and never consult `PE_DEV_GAME`. Every package referenced by `link.json` is validated as pure Venom (`caps: []`, no `ffi:` or `allow_ffi:`).
+**Security & confinement boundary:** Unsealed project directories auto-discover only pure-Venom sources inside the project (`caps: []`, no `ffi:`/`allow_ffi:`, confined script APIs). Sealed exports (`manifest.json`), shipped stamped native exports, and statically linked `PE_LINK_GAME` builds never auto-discover local files — statically linked and stamped players always take priority and never consult `PE_DEV_GAME`, while sealed exports accept only an explicit developer-controlled `--dev-game` / `PE_DEV_GAME` override.
 
 ### Moving the window and switching modes
 

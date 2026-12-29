@@ -1,0 +1,1563 @@
+/// Unified 4-tier auto-discovery, pure-Venom confinement, and source signature analysis
+/// for single `.venom` files, multi-file `scripts/` trees, convention `package.blood`
+/// layouts, project-local `link.json`, and explicit `--dev-game` / `PE_DEV_GAME` overrides.
+namespace pe_script
+
+/// How a `DevLink` project was discovered.
+@derive(Copy, Eq)
+pub enum DevOrigin {
+    /// Explicit `--dev-game <path>` CLI flag or `PE_DEV_GAME=<path>` environment override.
+    Explicit
+    /// Project-local `<project>/link.json` or `<project>/scripts/link.json`.
+    ProjectManifest
+    /// Convention-discovered local `package.blood` packages under `<project>`.
+    ConventionPackages
+    /// Auto-packaged single-file or multi-file `scripts/` directory (`*.venom` / `*.blood`).
+    ScriptsAuto
+}
+
+pub fn DevOrigin.label(o: DevOrigin) -> str {
+    match o {
+        .Explicit => "explicit"
+        .ProjectManifest => "project-manifest"
+        .ConventionPackages => "convention-packages"
+        .ScriptsAuto => "scripts-auto"
+    }
+}
+
+/// Independent gameplay state management mode (orthogonal to source layout).
+@derive(Copy, Eq)
+pub enum DevStateMode {
+    /// Serializable JSON state (`pe.World.enter`, in-place hot-reload with `migrate` / `on_reload`).
+    Json
+    /// Private / recorded state (`pe.World.enter_recorded`, optional zero-copy `Level`, atomic replay hot-reload).
+    Recorded
+}
+
+pub fn DevStateMode.label(m: DevStateMode) -> str {
+    match m {
+        .Json => "json"
+        .Recorded => "recorded"
+    }
+}
+
+/// Behavior script metadata for JSON-state projects declaring `play.sdk.behaviors`.
+pub struct DevBehaviorSpec {
+    pub name: str
+    pub script: str
+    pub ns: str
+    pub has_state: bool
+    pub has_params: bool
+    pub funcs: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Venom Source Signature Analysis (Comments & Strings Safe)
+// ---------------------------------------------------------------------------
+
+priv struct SourceSummary {
+    declared_ns: Option<str>
+    pub_symbols: Vec<str>
+    has_state_struct: bool
+    state_is_json: bool
+    has_level_struct: bool
+    has_params_struct: bool
+    has_level_fn: bool
+    has_start: bool
+    start_params: u32
+    has_enter_recorded: bool
+    enter_recorded_params: u32
+    enter_recorded_raw: bool
+    has_step: bool
+    step_params: u32
+    step_has_frame: bool
+    has_report: bool
+    report_params: u32
+    has_menu_view: bool
+    has_menu_handle: bool
+    world_hooks: Vec<str>
+    behavior_funcs: Vec<str>
+}
+
+fn SourceSummary.empty() -> SourceSummary {
+    SourceSummary {
+        declared_ns: .None
+        pub_symbols: Vec.new<str>()
+        has_state_struct: false
+        state_is_json: false
+        has_level_struct: false
+        has_params_struct: false
+        has_level_fn: false
+        has_start: false
+        start_params: 0u32
+        has_enter_recorded: false
+        enter_recorded_params: 0u32
+        enter_recorded_raw: false
+        has_step: false
+        step_params: 0u32
+        step_has_frame: false
+        has_report: false
+        report_params: 0u32
+        has_menu_view: false
+        has_menu_handle: false
+        world_hooks: Vec.new<str>()
+        behavior_funcs: Vec.new<str>()
+    }
+}
+
+priv fn SourceSummary.merge(mut dst: SourceSummary, src: SourceSummary) {
+    if dst.declared_ns is .None && src.declared_ns is .Some(ns) {
+        dst.declared_ns = .Some(ns.clone())
+    }
+    for sym in src.pub_symbols {
+        if !listed(sym, dst.pub_symbols) { dst.pub_symbols.push(sym.clone()) }
+    }
+    if src.has_state_struct { dst.has_state_struct = true }
+    if src.state_is_json { dst.state_is_json = true }
+    if src.has_level_struct { dst.has_level_struct = true }
+    if src.has_params_struct { dst.has_params_struct = true }
+    if src.has_level_fn { dst.has_level_fn = true }
+    if src.has_start { dst.has_start = true; dst.start_params = src.start_params }
+    if src.has_enter_recorded {
+        dst.has_enter_recorded = true
+        dst.enter_recorded_params = src.enter_recorded_params
+        dst.enter_recorded_raw = src.enter_recorded_raw
+    }
+    if src.has_step {
+        dst.has_step = true
+        dst.step_params = src.step_params
+        if src.step_has_frame { dst.step_has_frame = true }
+    }
+    if src.has_report { dst.has_report = true; dst.report_params = src.report_params }
+    if src.has_menu_view { dst.has_menu_view = true }
+    if src.has_menu_handle { dst.has_menu_handle = true }
+    for h in src.world_hooks {
+        if !listed(h, dst.world_hooks) { dst.world_hooks.push(h.clone()) }
+    }
+    for b in src.behavior_funcs {
+        if !listed(b, dst.behavior_funcs) { dst.behavior_funcs.push(b.clone()) }
+    }
+}
+
+/// Strips `/* ... */` block comments outside strings/line-comments before feeding `tokens(...)`,
+/// replacing characters inside block comments with spaces/newlines so line numbers stay exact.
+priv fn strip_block_comments_preserving_lines(src: str) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    let has_bc = false
+    for i in 0u64..n {
+        if b[i] == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            has_bc = true
+            break
+        }
+    }
+    if !has_bc { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        // Line comment
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2u64
+            while i < n {
+                if b[i] == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    i += 2u64
+                    break
+                }
+                out.push_byte(if b[i] == 10u8 { 10u8 } else { 32u8 })
+                i += 1u64
+            }
+            continue
+        }
+        // Raw string `r#"..."#` / `r"..."`
+        if c == 114u8 && i + 1u64 < n && (b[i + 1u64] == 35u8 || b[i + 1u64] == 34u8) {
+            let j = i + 1u64
+            while j < n && b[j] == 35u8 { j += 1u64 }
+            if j < n && b[j] == 34u8 {
+                let marks = j - (i + 1u64)
+                for p in i..(j + 1u64) { out.push_byte(b[p]) }
+                i = j + 1u64
+                while i < n {
+                    out.push_byte(b[i])
+                    if b[i] == 34u8 {
+                        let k = 0u64
+                        while k < marks && i + 1u64 + k < n && b[i + 1u64 + k] == 35u8 { k += 1u64 }
+                        if k == marks {
+                            for m in 0u64..marks { out.push_byte(b[i + 1u64 + m]) }
+                            i += 1u64 + marks
+                            break
+                        }
+                    }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        // Regular string `"..."` (skip escapes)
+        if c == 34u8 {
+            out.push_byte(c)
+            i += 1u64
+            while i < n {
+                out.push_byte(b[i])
+                if b[i] == 92u8 && i + 1u64 < n {
+                    i += 1u64
+                    out.push_byte(b[i])
+                    i += 1u64
+                    continue
+                }
+                if b[i] == 34u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Counts comma-separated parameters inside `toks[open_paren..]` and checks for key type tokens.
+priv fn inspect_fn_params(toks: [Token], open_paren: u64) -> (u32, bool, bool) {
+    let n = toks.len()
+    if open_paren >= n || toks[open_paren].text != "(" { return (0u32, false, false) }
+    let depth = 0u32
+    let angle = 0u32
+    let bracket = 0u32
+    let count = 0u32
+    let saw_token = false
+    let has_frame = false
+    let has_lent = false
+    let i = open_paren + 1u64
+    while i < n {
+        let t = toks[i].text
+        if t == "(" { depth += 1u32 }
+        else if t == ")" {
+            if depth == 0u32 { break }
+            depth -= 1u32
+        } else if t == "<" { angle += 1u32 }
+        else if t == ">" { if angle > 0u32 { angle -= 1u32 } }
+        else if t == "[" { bracket += 1u32 }
+        else if t == "]" { if bracket > 0u32 { bracket -= 1u32 } }
+        else if t == "," && depth == 0u32 && angle == 0u32 && bracket == 0u32 {
+            if saw_token { count += 1u32; saw_token = false }
+            i += 1u64
+            continue
+        } else {
+            saw_token = true
+            if toks[i].word {
+                if t == "Frame" { has_frame = true }
+                if t == "Lent" { has_lent = true }
+            }
+        }
+        i += 1u64
+    }
+    if saw_token { count += 1u32 }
+    (count, has_frame, has_lent)
+}
+
+/// Checks whether a preceding `@derive(...)` attribute immediately before index `decl_idx`
+/// includes `Json` (e.g. `@derive(std.Json)` or `@derive(Copy, std.Json)`).
+priv fn has_json_derive_before(toks: [Token], decl_idx: u64) -> bool {
+    let i = decl_idx
+    while i > 0u64 {
+        let prev = toks[i - 1u64].text
+        if prev == "pub" || prev == "priv" {
+            i -= 1u64
+            continue
+        }
+        if prev == ")" {
+            let depth = 1u32
+            let k = i - 1u64
+            let saw_json = false
+            while k > 0u64 && depth > 0u32 {
+                k -= 1u64
+                let tk = toks[k].text
+                if tk == ")" { depth += 1u32 }
+                else if tk == "(" { depth -= 1u32 }
+                else if toks[k].word && tk == "Json" { saw_json = true }
+            }
+            if k >= 2u64 && toks[k - 1u64].text == "derive" && toks[k - 2u64].text == "@" {
+                if saw_json { return true }
+                i = k - 2u64
+                continue
+            }
+            if k >= 2u64 && toks[k - 2u64].text == "@" {
+                i = k - 2u64
+                continue
+            }
+            break
+        }
+        if i >= 2u64 && toks[i - 2u64].text == "@" {
+            i -= 2u64
+            continue
+        }
+        break
+    }
+    false
+}
+
+priv fn is_world_hook_name(name: str) -> bool {
+    name == "on_timer" || name == "on_message" || name == "on_sequence" || name == "on_reload" || name == "migrate"
+}
+
+priv fn is_behavior_hook_name(name: str) -> bool {
+    name == "on_spawn" || name == "on_start" || name == "on_enable" || name == "on_disable"
+        || name == "on_destroy" || name == "on_tick" || name == "on_batch"
+        || name == "on_message" || name == "on_timer" || name == "on_contact" || name == "on_trigger"
+        || name == "on_marker" || name == "on_sequence" || name == "on_decide" || name == "on_decide_batch"
+        || name == "on_reload" || name == "migrate"
+}
+
+/// Inspects a `.venom` or `.blood` source file's top-level declarations, hooks, state mode hints,
+/// and exported symbols without executing any compiler pass.
+priv fn inspect_venom_source(text: str) -> SourceSummary {
+    let clean = strip_block_comments_preserving_lines(text)
+    let toks = tokens(clean)
+    let n = toks.len()
+    let out = SourceSummary.empty()
+    let depth = 0u32
+    let i = 0u64
+    while i < n {
+        let t = toks[i]
+        if t.text == "{" { depth += 1u32; i += 1u64; continue }
+        if t.text == "}" { if depth > 0u32 { depth -= 1u32 }; i += 1u64; continue }
+        if depth != 0u32 || !t.word { i += 1u64; continue }
+        let dotted = i > 0u64 && toks[i - 1u64].text == "."
+        if dotted { i += 1u64; continue }
+
+        if t.text == "namespace" && i + 1u64 < n && toks[i + 1u64].word {
+            if out.declared_ns is .None {
+                out.declared_ns = .Some(toks[i + 1u64].text.clone())
+            }
+            i += 2u64
+            continue
+        }
+        // `impl std.Json for State` / `impl Json for State`
+        if t.text == "impl" {
+            let k = i + 1u64
+            let saw_json = false
+            while k < n && toks[k].text != "{" && toks[k].text != ";" {
+                if toks[k].word && toks[k].text == "Json" { saw_json = true }
+                if saw_json && toks[k].word && toks[k].text == "for"
+                    && k + 1u64 < n && toks[k + 1u64].text == "State"
+                {
+                    out.state_is_json = true
+                    break
+                }
+                k += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        let is_pub = i > 0u64 && toks[i - 1u64].text == "pub"
+        if (t.text == "struct" || t.text == "enum") && i + 1u64 < n && toks[i + 1u64].word {
+            let name = toks[i + 1u64].text
+            if is_pub {
+                if !listed(name, out.pub_symbols) { out.pub_symbols.push(name.clone()) }
+                if name == "State" {
+                    out.has_state_struct = true
+                    if has_json_derive_before(toks.view_of(), i) { out.state_is_json = true }
+                } else if name == "Level" {
+                    out.has_level_struct = true
+                } else if name == "Params" {
+                    out.has_params_struct = true
+                }
+            }
+            i += 2u64
+            continue
+        }
+        if (t.text == "const" || t.text == "type") && i + 1u64 < n && toks[i + 1u64].word {
+            let name = toks[i + 1u64].text
+            if is_pub && !listed(name, out.pub_symbols) { out.pub_symbols.push(name.clone()) }
+            i += 2u64
+            continue
+        }
+        if t.text == "fn" && i + 2u64 < n && toks[i + 1u64].word && toks[i + 2u64].text != "." {
+            let name = toks[i + 1u64].text
+            if is_pub {
+                if !listed(name, out.pub_symbols) { out.pub_symbols.push(name.clone()) }
+                let paren_idx = i + 2u64
+                if paren_idx < n && toks[paren_idx].text == "<" {
+                    let ad = 1u32
+                    paren_idx += 1u64
+                    while paren_idx < n && ad > 0u32 {
+                        if toks[paren_idx].text == "<" { ad += 1u32 }
+                        else if toks[paren_idx].text == ">" { ad -= 1u32 }
+                        paren_idx += 1u64
+                    }
+                }
+                let (pcount, pframe, plent) = inspect_fn_params(toks.view_of(), paren_idx)
+                if name == "level" { out.has_level_fn = true }
+                else if name == "start" { out.has_start = true; out.start_params = pcount }
+                else if name == "enter_recorded" {
+                    out.has_enter_recorded = true
+                    out.enter_recorded_params = pcount
+                    out.enter_recorded_raw = plent
+                } else if name == "step" {
+                    out.has_step = true
+                    out.step_params = pcount
+                    if pframe { out.step_has_frame = true }
+                } else if name == "report" {
+                    out.has_report = true
+                    out.report_params = pcount
+                } else if name == "view" && pcount == 3u32 {
+                    out.has_menu_view = true
+                } else if name == "handle" && pcount == 4u32 {
+                    out.has_menu_handle = true
+                }
+                if is_world_hook_name(name) && !listed(name, out.world_hooks) {
+                    out.world_hooks.push(name.clone())
+                }
+                if is_behavior_hook_name(name) && !listed(name, out.behavior_funcs) {
+                    out.behavior_funcs.push(name.clone())
+                }
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_reserved_script_namespace(ns: str) -> bool {
+    listed(ns, ["std", "pe", "pe_game_entry", "pe_menu_entry", "pe_linked", "blood", "world"])
+}
+
+/// Validates pure-Venom confinement of a `.venom` / `.blood` file in `scripts/`, allowing an
+/// explicit non-reserved top-level `namespace <ident>` while enforcing every confinement guard
+/// of `game_confinement.blood`.
+priv fn confine_script_source(label: str, text: str) -> Result<(), str> {
+    let clean = strip_block_comments_preserving_lines(text)
+    let toks = tokens(clean)
+    let filtered = Vec.with_capacity<Token>(toks.len())
+    let depth = 0u32
+    let i = 0u64
+    while i < toks.len() {
+        let t = toks[i]
+        if t.text == "{" { depth += 1u32 }
+        else if t.text == "}" && depth > 0u32 { depth -= 1u32 }
+        let dotted = i > 0u64 && toks[i - 1u64].text == "."
+        if depth == 0u32 && t.word && !dotted && t.text == "namespace" && i + 1u64 < toks.len() && toks[i + 1u64].word {
+            let ns = toks[i + 1u64].text
+            if !valid_namespace_name(ns) || is_reserved_script_namespace(ns) {
+                return .Err("${label}:${t.line}: a script may not declare reserved namespace `${ns}`")
+            }
+            i += 2u64
+            continue
+        }
+        filtered.push(Token { text: t.text.clone(), line: t.line, word: t.word })
+        i += 1u64
+    }
+    if refused_in(filtered) is .Some(r) {
+        return .Err("${label}:${r.line}: ${r.why}")
+    }
+    .Ok(())
+}
+
+/// Returns whether `other_text` references `<ns>.<sym>` for any `sym` in `pub_symbols`.
+priv fn text_references_qualified(other_text: str, ns: str, pub_symbols: [str]) -> bool {
+    if pub_symbols.is_empty() || !other_text.contains(ns) { return false }
+    let toks = tokens(strip_block_comments_preserving_lines(other_text))
+    let n = toks.len()
+    for i in 0u64..n {
+        if i + 2u64 >= n { break }
+        if toks[i].word && toks[i].text == ns && toks[i + 1u64].text == "." && toks[i + 2u64].word {
+            if i > 0u64 && toks[i - 1u64].text == "." { continue }
+            if listed(toks[i + 2u64].text, pub_symbols) { return true }
+        }
+    }
+    false
+}
+
+/// Summarizes all `.blood` files belonging to `target_ns` inside a `DevPackage` (or all `src/` files
+/// if `target_ns` is empty).
+priv fn summarize_dev_package(pkg: DevPackage, target_ns: str) -> SourceSummary {
+    let acc = SourceSummary.empty()
+    for f in pkg.files {
+        if !f.rel_path.starts_with("src/") || !f.rel_path.ends_with(".blood") { continue }
+        let s = inspect_venom_source(f.content)
+        if !target_ns.is_empty() {
+            if s.declared_ns is .Some(dns) && dns != target_ns { continue }
+        }
+        acc.merge(s)
+    }
+    acc
+}
+
+/// Applies detected `SourceSummary` fields onto a `DevLink` (respecting explicit manifest overrides).
+priv fn apply_summary_to_dev_link(
+    mut link: DevLink,
+    summary: SourceSummary,
+    explicit_state: Option<DevStateMode>,
+    explicit_level: Option<bool>,
+) {
+    let detected_level = match explicit_level {
+        .Some(lv) => lv
+        .None => summary.has_level_fn
+    }
+    let detected_state = match explicit_state {
+        .Some(sm) => sm
+        .None => {
+            if detected_level || summary.has_enter_recorded || summary.has_report
+                || (summary.has_state_struct && !summary.state_is_json)
+            {
+                DevStateMode.Recorded
+            } else {
+                DevStateMode.Json
+            }
+        }
+    }
+    link.level = detected_level
+    link.state_mode = detected_state
+    link.use_enter_recorded = summary.has_enter_recorded
+    link.enter_recorded_raw = summary.enter_recorded_raw
+    link.has_start = summary.has_start
+    link.has_report = summary.has_report
+    link.has_state_struct = summary.has_state_struct
+    if detected_level {
+        link.init_takes_level = if summary.has_enter_recorded {
+            summary.enter_recorded_params >= 1u32
+        } else if summary.has_start {
+            summary.start_params >= 1u32
+        } else {
+            false
+        }
+        link.step_takes_level = summary.step_params >= 3u32 || !summary.has_step
+        link.report_takes_level = summary.report_params >= 2u32 || !summary.has_report
+    } else {
+        link.init_takes_level = false
+        link.step_takes_level = false
+        link.report_takes_level = false
+    }
+    link.world_hooks = summary.world_hooks.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Package Manifest Parser (Unknown Package Name)
+// ---------------------------------------------------------------------------
+
+priv fn parse_pure_package_manifest_name(manifest_path: str, declaration: str) -> Result<(str, Vec<str>), str> {
+    let toks = manifest_tokens(declaration)
+    let n = toks.len()
+    let pkg_start: Option<u64> = .None
+    for i in 0u64..n {
+        if toks[i].kind == MT_WORD && toks[i].text == "Package"
+            && i + 1u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == "{"
+        {
+            pkg_start = .Some(i + 2u64)
+            break
+        }
+    }
+    let .Some(start) = pkg_start else {
+        return .Err("${manifest_path} does not declare a Package")
+    }
+    let declared_name = ""
+    let depth = 1u32
+    let i = start
+    while i < n && depth > 0u32 {
+        let t = toks[i]
+        if t.kind == MT_PUNCT && t.text == "{" { depth += 1u32; i += 1u64; continue }
+        if t.kind == MT_PUNCT && t.text == "}" { depth -= 1u32; i += 1u64; continue }
+        if depth == 1u32 && t.kind == MT_WORD && t.text == "name"
+            && i + 2u64 < n && toks[i + 1u64].kind == MT_PUNCT && toks[i + 1u64].text == ":"
+            && toks[i + 2u64].kind == MT_STR
+        {
+            declared_name = toks[i + 2u64].text.clone()
+            break
+        }
+        i += 1u64
+    }
+    if !valid_package_name(declared_name) {
+        return .Err("${manifest_path} has invalid or missing Package name")
+    }
+    let deps = validate_pure_package_manifest(manifest_path, declaration, declared_name)?
+    .Ok((move declared_name, move deps))
+}
+
+// ---------------------------------------------------------------------------
+// Convention `package.blood` Discovery (Bounded Depth <= 3)
+// ---------------------------------------------------------------------------
+
+priv struct DiscoveredLocalPkg {
+    pkg: DevPackage
+    rel_dir: str
+    summary: SourceSummary
+    primary_ns: str
+    menu_ns: str
+    is_gameplay: bool
+    is_menu: bool
+}
+
+priv fn should_skip_scan_dir(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "node_modules"
+        || name == "dist" || name == "build" || name == "tests"
+}
+
+priv fn scan_convention_packages_rec(
+    project_root: str,
+    rel_dir: str,
+    depth: u32,
+    mut out: Vec<DiscoveredLocalPkg>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 3u32 { return .Ok(()) }
+    let dir = if rel_dir.is_empty() { project_root.clone() } else { "${project_root}/${rel_dir}" }
+    let manifest_path = "${dir}/package.blood"
+    let has_manifest = std.sys.Fs.exists(manifest_path) catch { _ => false }
+    let has_src = std.sys.Fs.exists("${dir}/src") catch { _ => false }
+    if depth >= 1u32 && has_manifest && has_src {
+        let decl = std.sys.Fs.read_text(manifest_path) catch {
+            _ => return .Err("Cannot read '${manifest_path}'")
+        }
+        let (pkg_name, deps) = parse_pure_package_manifest_name(manifest_path, decl)?
+        let files = Vec.new<DevFile>()
+        collect_blood_recursive(dir, "src", mut files)?
+        if !files.is_empty() {
+            files.push(DevFile { rel_path: "package.blood", content: move decl })
+            files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+            let summary = SourceSummary.empty()
+            let primary_ns = ""
+            let menu_ns = ""
+            let first_ns = ""
+            for f in files {
+                if !f.rel_path.starts_with("src/") || !f.rel_path.ends_with(".blood") { continue }
+                let s = inspect_venom_source(f.content)
+                if s.declared_ns is .Some(dns) {
+                    if first_ns.is_empty() { first_ns = dns.clone() }
+                    if (s.has_step || s.has_enter_recorded) && primary_ns.is_empty() {
+                        primary_ns = dns.clone()
+                    }
+                    if (s.has_menu_view || s.has_menu_handle) && menu_ns.is_empty() {
+                        menu_ns = dns.clone()
+                    }
+                }
+                summary.merge(s)
+            }
+            if primary_ns.is_empty() { primary_ns = first_ns.clone() }
+            if menu_ns.is_empty() { menu_ns = first_ns.clone() }
+            let is_gameplay = (summary.has_step || summary.has_enter_recorded) && !primary_ns.is_empty()
+            let is_menu = summary.has_menu_view && summary.has_menu_handle && !menu_ns.is_empty()
+            let resolved_root = std.sys.Fs.resolve(dir) catch { _ => dir.clone() }
+            out.push(DiscoveredLocalPkg {
+                pkg: DevPackage { name: move pkg_name, root: move resolved_root, deps: move deps, files: move files }
+                rel_dir: rel_dir.clone()
+                summary: move summary
+                primary_ns: move primary_ns
+                menu_ns: move menu_ns
+                is_gameplay
+                is_menu
+            })
+        }
+        // Do not descend inside a discovered package's subdirectories.
+        return .Ok(())
+    }
+    if depth == 3u32 { return .Ok(()) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(()) }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort_by({ a: str, b: str => a.cmp(b) })
+    for name in names {
+        if should_skip_scan_dir(name) { continue }
+        let child_rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        let full = "${project_root}/${child_rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            scan_convention_packages_rec(project_root, child_rel, depth + 1u32, mut out)?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Project Metadata Helpers (`game.json`, `ui/config.json`, `// @linked`)
+// ---------------------------------------------------------------------------
+
+priv struct ProjectDiscoveryMeta {
+    game_id: str
+    rules: str
+    play_script: Option<str>
+    play_package: Option<str>
+    sdk_json: str
+    menu_entry_pkg: Option<str>
+}
+
+priv fn read_project_discovery_meta(project_root: str) -> ProjectDiscoveryMeta needs { std.sys.Fs } {
+    let meta = ProjectDiscoveryMeta {
+        game_id: "game"
+        rules: "game"
+        play_script: .None
+        play_package: .None
+        sdk_json: "{}"
+        menu_entry_pkg: .None
+    }
+    let raw = std.sys.Fs.read_text("${project_root}/game.json") catch { _ => "" }
+    if !raw.is_empty() {
+        if (try std.json.Value.parse(raw)) is .Ok(gv) {
+            if gv.get_view("id") is .Some(.Str { value }) && !value.is_empty() {
+                meta.game_id = value.clone()
+            }
+            if gv.get_view("rules") is .Some(.Str { value }) && !value.is_empty() {
+                meta.rules = value.clone()
+            }
+            if gv.get_view("play") is .Some(pv) {
+                if pv.get_view("script") is .Some(.Str { value }) && !value.trim().is_empty() {
+                    meta.play_script = .Some(value.trim().clone())
+                }
+                if pv.get_view("package") is .Some(.Str { value }) && !value.trim().is_empty() {
+                    meta.play_package = .Some(value.trim().clone())
+                }
+                if pv.get_view("sdk") is .Some(sv) && sv.is_object() {
+                    meta.sdk_json = sv.to_owned().encode()
+                }
+            }
+        }
+    }
+    let ui_raw = std.sys.Fs.read_text("${project_root}/ui/config.json") catch { _ => "" }
+    if !ui_raw.is_empty() {
+        if (try std.json.Value.parse(ui_raw)) is .Ok(uv) {
+            if uv.get_view("entry") is .Some(.Str { value }) && value.starts_with("venom:") {
+                let b: [u8] = value
+                let mpkg = std.text.from_utf8_lossy(b[6u64..b.len()])
+                if valid_package_name(mpkg) {
+                    meta.menu_entry_pkg = .Some(move mpkg)
+                }
+            }
+        }
+    }
+    meta
+}
+
+priv fn extract_linked_pkg_hint(script_text: str) -> Option<str> {
+    for line in std.text.lines(script_text) {
+        let trimmed = line.trim()
+        if trimmed.starts_with("// @linked ") {
+            let b: [u8] = trimmed
+            let rest = std.text.from_utf8_lossy(b[11u64..b.len()]).trim()
+            let parts = rest.split(" ")
+            if !parts.is_empty() && valid_package_name(parts[0u64]) {
+                return .Some(parts[0u64].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a `DevLink` with deterministic digests, directive, and watched paths from assembled pieces.
+fn build_dev_link(
+    origin: DevOrigin,
+    manifest_path: str,
+    project_dir: str,
+    game: str,
+    rules: str,
+    pkg_name: str,
+    ns: str,
+    move menu_opt: Option<DevMenuSpec>,
+    move packages: Vec<DevPackage>,
+    summary: SourceSummary,
+    explicit_state: Option<DevStateMode>,
+    explicit_level: Option<bool>,
+    move behaviors: Vec<DevBehaviorSpec>,
+    extra_watched: [str],
+) -> DevLink {
+    packages.sort_by({ a: DevPackage, b: DevPackage => a.name.cmp(b.name) })
+
+    let link = DevLink {
+        manifest_path: manifest_path.clone()
+        game: game.clone()
+        rules: rules.clone()
+        package: pkg_name.clone()
+        ns: ns.clone()
+        level: false
+        menu: move menu_opt
+        packages: move packages
+        digest: ""
+        game_digest: ""
+        menu_digest: ""
+        directive: ""
+        origin
+        state_mode: .Recorded
+        use_enter_recorded: false
+        enter_recorded_raw: false
+        init_takes_level: false
+        step_takes_level: false
+        report_takes_level: false
+        has_start: true
+        has_report: true
+        has_state_struct: true
+        world_hooks: Vec.new<str>()
+        behaviors: move behaviors
+        watched_paths: Vec.new<str>()
+        project_dir: project_dir.clone()
+    }
+    apply_summary_to_dev_link(mut link, summary, explicit_state, explicit_level)
+
+    // Compute exact `scripts/link_game.py`-compatible whole-manifest SHA-256 digest.
+    let all_idx: Vec<u64> = [i for i in 0u64..link.packages.len()]
+    let whole_head = std.bytes.Bytes.new()
+    whole_head.push_str(python_json_str_list([link.game.clone(), link.rules.clone(), link.package.clone(), link.ns.clone()]))
+    if link.menu is .Some(m) {
+        whole_head.push_str(python_json_str_list([m.package.clone(), m.ns.clone()]))
+    }
+    if link.level {
+        whole_head.push_str("level-v1")
+    }
+    if link.state_mode == .Json {
+        whole_head.push_str("state-json-v1")
+    }
+    link.digest = hash_package_subset(whole_head.into_str_lossy(), link.packages.view_of(), all_idx.view_of())
+
+    // Compute selective game-only digest.
+    let game_idx = dev_package_closure(link.packages.view_of(), link.package)
+    let beh_tag = std.bytes.Bytes.new()
+    for b in link.behaviors {
+        beh_tag.push_str("|b:${b.name}:${b.script}:${b.ns}")
+    }
+    let game_head = "${python_json_str_list([link.game.clone(), link.rules.clone(), link.package.clone(), link.ns.clone()])}${if link.level { "level-v1" } else { "" }}${if link.state_mode == .Json { ":json" } else { ":recorded" }}${beh_tag.into_str_lossy()}"
+    link.game_digest = hash_package_subset(game_head, link.packages.view_of(), game_idx.view_of())
+
+    // Compute selective menu-only digest.
+    link.menu_digest = match link.menu {
+        .Some(m) => {
+            let menu_idx = dev_package_closure(link.packages.view_of(), m.package)
+            hash_package_subset(python_json_str_list([m.package.clone(), m.ns.clone()]), link.packages.view_of(), menu_idx.view_of())
+        }
+        .None => ""
+    }
+
+    link.directive = match link.menu {
+        .Some(m) => "// @linked ${link.package} ${link.digest}\n// @menu venom:${m.package}"
+        .None => "// @linked ${link.package} ${link.digest}"
+    }
+
+    let watched = Vec.new<str>()
+    if !link.manifest_path.is_empty() { watched.push(link.manifest_path.clone()) }
+    for w in extra_watched {
+        if !w.is_empty() && !listed(w, watched) { watched.push(w.clone()) }
+    }
+    for p in link.packages {
+        if p.root.is_empty() { continue }
+        for f in p.files {
+            let full = "${p.root}/${f.rel_path}"
+            if !listed(full, watched) { watched.push(move full) }
+        }
+    }
+    watched.sort_by({ a: str, b: str => a.cmp(b) })
+    link.watched_paths = move watched
+    link
+}
+
+// ---------------------------------------------------------------------------
+// Tier 4: Multi-File & Single-File `scripts/` Auto-Package Discovery
+// ---------------------------------------------------------------------------
+
+priv struct RawScriptFile {
+    /// Relative path inside `scripts/` (e.g. `"game.venom"`, `"combat.blood"`, `"sub/math.venom"`).
+    rel_path: str
+    /// Absolute disk path.
+    abs_path: str
+    /// Script stem id (e.g. `"game"`, `"combat"`, `"sub_math"`).
+    stem: str
+    content: str
+    summary: SourceSummary
+}
+
+priv fn strip_script_ext(rel_path: str) -> str {
+    let b: [u8] = rel_path
+    let base = if rel_path.ends_with(".venom") {
+        std.text.from_utf8_lossy(b[0u64..(b.len() - 6u64)])
+    } else if rel_path.ends_with(".blood") {
+        std.text.from_utf8_lossy(b[0u64..(b.len() - 6u64)])
+    } else {
+        rel_path.clone()
+    }
+    // Flatten subdirectory separators to underscores for clean script IDs.
+    let bb: [u8] = base
+    let out = std.bytes.Bytes.with_capacity(bb.len())
+    for c in bb { out.push_byte(if c == 47u8 || c == 92u8 { 95u8 } else { c }) }
+    out.into_str_lossy()
+}
+
+priv fn collect_scripts_recursive(
+    scripts_root: str,
+    rel_dir: str,
+    depth: u32,
+    mut out: Vec<RawScriptFile>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 4u32 { return .Ok(()) }
+    let dir = if rel_dir.is_empty() { scripts_root.clone() } else { "${scripts_root}/${rel_dir}" }
+    // Subdirectories declaring `package.blood` belong to Tier 3 (convention packages), not Tier 4.
+    if depth >= 1u32 && (std.sys.Fs.exists("${dir}/package.blood") catch { _ => false }) {
+        return .Ok(())
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(()) }
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort_by({ a: str, b: str => a.cmp(b) })
+    for name in names {
+        if should_skip_scan_dir(name) { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        let full = "${scripts_root}/${rel}"
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            collect_scripts_recursive(scripts_root, rel, depth + 1u32, mut out)?
+        } else if st.kind is std.sys.FileKind.File {
+            let is_venom = name.ends_with(".venom") && !name.ends_with("_tests.venom")
+            let is_blood = name.ends_with(".blood") && !name.ends_with("_tests.blood") && name != "package.blood"
+            if !is_venom && !is_blood { continue }
+            let text = std.sys.Fs.read_text(full) catch {
+                _ => return .Err("Cannot read script '${full}'")
+            }
+            let summary = inspect_venom_source(text)
+            let abs = std.sys.Fs.resolve(full) catch { _ => full.clone() }
+            out.push(RawScriptFile {
+                rel_path: rel.clone()
+                abs_path: move abs
+                stem: strip_script_ext(rel)
+                content: move text
+                summary: move summary
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn resolve_main_script_index(
+    files: [RawScriptFile],
+    rules: str,
+    play_script: Option<str>,
+) -> Option<u64> {
+    // 1. Check `play.script` if explicitly configured in `game.json`.
+    if play_script is .Some(ps) {
+        let clean = normalize_slashes(ps)
+        let trimmed = if clean.starts_with("scripts/") {
+            let b: [u8] = clean
+            std.text.from_utf8_lossy(b[8u64..b.len()])
+        } else {
+            clean.clone()
+        }
+        for i in 0u64..files.len() {
+            if files[i].rel_path == trimmed || files[i].stem == trimmed {
+                return .Some(i)
+            }
+        }
+    }
+    // 2. Match `<rules>.venom` then `<rules>.blood`, then stem `== rules`.
+    let want_venom = "${rules}.venom"
+    for i in 0u64..files.len() {
+        if files[i].rel_path == want_venom { return .Some(i) }
+    }
+    let want_blood = "${rules}.blood"
+    for i in 0u64..files.len() {
+        if files[i].rel_path == want_blood { return .Some(i) }
+    }
+    for i in 0u64..files.len() {
+        if files[i].stem == rules { return .Some(i) }
+    }
+    .None
+}
+
+priv fn discover_scripts_auto_package(
+    project_root: str,
+    meta: ProjectDiscoveryMeta,
+    move menu_opt: Option<DevMenuSpec>,
+    move menu_pkgs: Vec<DevPackage>,
+    move extra_watched: Vec<str>,
+    origin: DevOrigin,
+) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    let scripts_dir = "${project_root}/scripts"
+    let raw_files = Vec.new<RawScriptFile>()
+    if std.sys.Fs.exists(scripts_dir) catch { _ => false } {
+        collect_scripts_recursive(scripts_dir, "", 0u32, mut raw_files)?
+    }
+    // Also support `play.script` pointing directly at a project-relative `.venom`/`.blood` file outside `scripts/`.
+    if meta.play_script is .Some(ps) && resolve_main_script_index(raw_files.view_of(), meta.rules, meta.play_script) is .None {
+        let candidate = join_rel(project_root, ps)
+        if std.sys.Fs.exists(candidate) catch { _ => false } {
+            let text = std.sys.Fs.read_text(candidate) catch {
+                _ => return .Err("Cannot read play.script '${candidate}'")
+            }
+            let summary = inspect_venom_source(text)
+            let abs = std.sys.Fs.resolve(candidate) catch { _ => candidate.clone() }
+            let clean = normalize_slashes(ps)
+            raw_files.push(RawScriptFile {
+                rel_path: clean.clone()
+                abs_path: move abs
+                stem: strip_script_ext(clean)
+                content: move text
+                summary: move summary
+            })
+        }
+    }
+    let .Some(main_idx) = resolve_main_script_index(raw_files.view_of(), meta.rules, meta.play_script) else {
+        return .Ok(.None)
+    }
+    let main_text = raw_files[main_idx].content
+    // Never auto-wrap an unmatched `// @linked` stub; keep strict `pe_linked.accepts` enforcement.
+    if main_text.contains("// @linked ") {
+        return .Ok(.None)
+    }
+
+    // Parse optional `play.sdk` behavior bindings.
+    let sdk_cfg = match world.ScriptConfig.parse(meta.sdk_json) {
+        .Ok(c) => move c
+        .Err(_) => world.ScriptConfig.empty()
+    }
+    let behavior_scripts = Vec.new<str>()
+    for m in sdk_cfg.modules {
+        if !listed(m.script, behavior_scripts) { behavior_scripts.push(m.script.clone()) }
+    }
+
+    // Detect legacy JSON-string script (`pub fn step(state: str, input: str) -> Result<str, str>`).
+    let main_sum = raw_files[main_idx].summary
+    let main_has_recorded = main_sum.has_enter_recorded || main_sum.has_level_fn || main_sum.has_report
+        || (main_sum.has_state_struct && !main_sum.state_is_json)
+    if world.has_json_entry(main_text) && !main_has_recorded {
+        let any_typed_behavior = false
+        for bs in behavior_scripts {
+            for rf in raw_files {
+                if rf.stem == bs && is_typed_pe_game_script(rf.content) {
+                    any_typed_behavior = true
+                    break
+                }
+            }
+        }
+        if !any_typed_behavior {
+            return .Ok(.None)
+        }
+    }
+
+    // Confine every discovered script file.
+    for rf in raw_files {
+        confine_script_source("scripts/${rf.rel_path}", rf.content)?
+    }
+
+    // Determine entry namespace and per-file namespaces:
+    // - Explicit `namespace <id>` in a file is preserved.
+    // - Main rules file defaults to `script_namespace(meta.rules)`.
+    // - Registered behavior scripts default to `script_namespace(stem)`.
+    // - Sibling helpers use `script_namespace(stem)` when another script qualifies `<ns>.<pub_sym>`
+    //   or when the helper defines its own `State`/`Params` colliding with main; otherwise they join
+    //   `main_ns` so splitting functions/types out of `scripts/game.venom` needs ZERO call-site edits!
+    let main_ns = match raw_files[main_idx].summary.declared_ns {
+        .Some(dns) => dns.clone()
+        .None => script_namespace(meta.rules)
+    }
+    let file_ns = Vec.with_capacity<str>(raw_files.len())
+    for i in 0u64..raw_files.len() {
+        let rf = raw_files[i]
+        if rf.summary.declared_ns is .Some(dns) {
+            file_ns.push(dns.clone())
+        } else if i == main_idx {
+            file_ns.push(main_ns.clone())
+        } else if listed(rf.stem, behavior_scripts) {
+            file_ns.push(script_namespace(rf.stem))
+        } else {
+            let own_ns = script_namespace(rf.stem)
+            let qualified = false
+            for j in 0u64..raw_files.len() {
+                if j == i { continue }
+                if text_references_qualified(raw_files[j].content, own_ns, rf.summary.pub_symbols.view_of()) {
+                    qualified = true
+                    break
+                }
+            }
+            let collides_state = (rf.summary.has_state_struct && raw_files[main_idx].summary.has_state_struct)
+                || rf.summary.has_params_struct
+            if qualified || collides_state {
+                file_ns.push(move own_ns)
+            } else {
+                file_ns.push(main_ns.clone())
+            }
+        }
+    }
+
+    // Aggregate `SourceSummary` across all files belonging to `main_ns` (handles splitting `State`,
+    // `level()`, `enter_recorded()`, `report()`, or hooks across multiple sibling files seamlessly!).
+    let combined_main = SourceSummary.empty()
+    for i in 0u64..raw_files.len() {
+        if file_ns[i] == main_ns {
+            combined_main.merge(inspect_venom_source(raw_files[i].content))
+        }
+    }
+    if !combined_main.has_step && !combined_main.has_enter_recorded {
+        return .Err("scripts/${raw_files[main_idx].rel_path}: the script of the world needs `pub fn step(...)` or `pub fn enter_recorded(...)`")
+    }
+
+    // Collect behavior specs for JSON-state games with `play.sdk.behaviors`.
+    let behaviors = Vec.new<DevBehaviorSpec>()
+    for m in sdk_cfg.modules {
+        let found_b: Option<u64> = .None
+        for i in 0u64..raw_files.len() {
+            if raw_files[i].stem == m.script { found_b = .Some(i); break }
+        }
+        let .Some(bi) = found_b else {
+            return .Err("behavior ${m.name}: missing script ${m.script}")
+        }
+        if bi == main_idx {
+            return .Err("behavior ${m.name}: ${m.script} is the script of the world")
+        }
+        let bsum = raw_files[bi].summary
+        behaviors.push(DevBehaviorSpec {
+            name: m.name.clone()
+            script: m.script.clone()
+            ns: file_ns[bi].clone()
+            has_state: bsum.has_state_struct
+            has_params: bsum.has_params_struct
+            funcs: bsum.behavior_funcs.clone()
+        })
+    }
+
+    // Stage all discovered files into one synthetic pure-Venom package `"scripts"`.
+    let staged_files = Vec.with_capacity<DevFile>(raw_files.len() + 1u64)
+    let watched = extra_watched
+    for i in 0u64..raw_files.len() {
+        let rf = raw_files[i]
+        watched.push(rf.abs_path.clone())
+        let staged_content = if rf.summary.declared_ns is .Some(_) {
+            rf.content.clone()
+        } else {
+            "namespace ${file_ns[i]}; ${plain_head(rf.content)}\n"
+        }
+        let staged_name = if rf.rel_path.ends_with(".blood") {
+            "src/${rf.rel_path}"
+        } else {
+            "src/${rf.rel_path}.blood"
+        }
+        staged_files.push(DevFile { rel_path: move staged_name, content: move staged_content })
+    }
+    let pkg_decl = "Package { name: \"scripts\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n"
+    staged_files.push(DevFile { rel_path: "package.blood", content: move pkg_decl })
+    staged_files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+
+    let pkgs = menu_pkgs
+    pkgs.push(DevPackage {
+        name: "scripts"
+        root: ""
+        deps: ["pe-play"]
+        files: move staged_files
+    })
+
+    let link = build_dev_link(
+        origin,
+        "",
+        project_root,
+        meta.game_id,
+        meta.rules,
+        "scripts",
+        main_ns,
+        move menu_opt,
+        move pkgs,
+        combined_main,
+        .None,
+        .None,
+        move behaviors,
+        watched.view_of(),
+    )
+    .Ok(.Some(move link))
+}
+
+// ---------------------------------------------------------------------------
+// Public 4-Tier Auto-Discovery Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Loads an explicit `--dev-game` / `PE_DEV_GAME` override path, accepting either a `link.json`
+/// file OR a directory containing `link.json`, `scripts/link.json`, `package.blood`, or `game.json`.
+pub fn DevLink.load_override(path: str, game_id: str = "", rules: str = "") -> Result<DevLink, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Err("PE_DEV_GAME path is empty")
+    }
+    let resolved = std.sys.Fs.resolve(path) catch {
+        _ => return .Err("Cannot resolve PE_DEV_GAME path '${path}'")
+    }
+    let st = std.sys.Fs.lstat(resolved) catch {
+        _ => return .Err("Cannot stat PE_DEV_GAME path '${resolved}'")
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        let link = DevLink.load(resolved)?
+        link.origin = .Explicit
+        return .Ok(move link)
+    }
+    // Directory override: check `link.json`, `scripts/link.json`, standalone `package.blood`, then `game.json`.
+    if std.sys.Fs.exists("${resolved}/link.json") catch { _ => false } {
+        let link = DevLink.load("${resolved}/link.json")?
+        link.origin = .Explicit
+        return .Ok(move link)
+    }
+    if std.sys.Fs.exists("${resolved}/scripts/link.json") catch { _ => false } {
+        let link = DevLink.load("${resolved}/scripts/link.json")?
+        link.origin = .Explicit
+        return .Ok(move link)
+    }
+    if (std.sys.Fs.exists("${resolved}/package.blood") catch { _ => false })
+        && (std.sys.Fs.exists("${resolved}/src") catch { _ => false })
+    {
+        let decl = std.sys.Fs.read_text("${resolved}/package.blood") catch {
+            _ => return .Err("Cannot read '${resolved}/package.blood'")
+        }
+        let (pkg_name, deps) = parse_pure_package_manifest_name("${resolved}/package.blood", decl)?
+        let files = Vec.new<DevFile>()
+        collect_blood_recursive(resolved, "src", mut files)?
+        if files.is_empty() { return .Err("No sources for ${pkg_name}") }
+        files.push(DevFile { rel_path: "package.blood", content: move decl })
+        files.sort_by({ a: DevFile, b: DevFile => a.rel_path.cmp(b.rel_path) })
+        let summary = SourceSummary.empty()
+        let primary_ns = ""
+        let first_ns = ""
+        for f in files {
+            if !f.rel_path.starts_with("src/") || !f.rel_path.ends_with(".blood") { continue }
+            let s = inspect_venom_source(f.content)
+            if s.declared_ns is .Some(dns) {
+                if first_ns.is_empty() { first_ns = dns.clone() }
+                if (s.has_step || s.has_enter_recorded) && primary_ns.is_empty() { primary_ns = dns.clone() }
+            }
+            summary.merge(s)
+        }
+        if primary_ns.is_empty() { primary_ns = first_ns }
+        if !valid_namespace_name(primary_ns) {
+            return .Err("Package ${pkg_name} at '${resolved}' declares no valid namespace")
+        }
+        let gid = if !game_id.is_empty() { game_id.clone() } else { pkg_name.clone() }
+        let rid = if !rules.is_empty() { rules.clone() } else { "game" }
+        let pkg = DevPackage { name: pkg_name.clone(), root: resolved.clone(), deps: move deps, files: move files }
+        return .Ok(build_dev_link(
+            .Explicit, "", resolved, gid, rid, pkg_name, primary_ns, .None,
+            move [move pkg], summary, .None, .None, move [], [],
+        ))
+    }
+    if std.sys.Fs.exists("${resolved}/game.json") catch { _ => false } {
+        let .Some(found) = discover_local_project(resolved, .Explicit)? else {
+            return .Err("PE_DEV_GAME directory '${resolved}' contains no discoverable Venom game scripts or packages")
+        }
+        return .Ok(move found)
+    }
+    .Err("PE_DEV_GAME directory '${resolved}' contains no link.json, package.blood, or game.json")
+}
+
+/// Runs Tiers 2 -> 3 -> 4 auto-discovery inside an unsealed project directory.
+priv fn discover_local_project(project_dir: str, force_origin: DevOrigin) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(project_dir) catch {
+        _ => return .Ok(.None)
+    }
+    let meta = read_project_discovery_meta(resolved)
+
+    // Tier 2: Project-local `<project>/link.json` or `<project>/scripts/link.json`.
+    for candidate in ["${resolved}/link.json", "${resolved}/scripts/link.json"] {
+        if std.sys.Fs.exists(candidate) catch { _ => false } {
+            let link = DevLink.load(candidate)?
+            link.origin = if force_origin == .Explicit { .Explicit } else { .ProjectManifest }
+            link.project_dir = resolved.clone()
+            if !listed(candidate, link.watched_paths) {
+                link.watched_paths.push(candidate.clone())
+                link.watched_paths.sort_by({ a: str, b: str => a.cmp(b) })
+            }
+            return .Ok(.Some(move link))
+        }
+    }
+
+    // Tier 3: Convention `package.blood` discovery under `<project>` (depth 1..=3).
+    let local_pkgs = Vec.new<DiscoveredLocalPkg>()
+    scan_convention_packages_rec(resolved, "", 0u32, mut local_pkgs)?
+
+    // Match optional compiled `venom:<pkg>` menu from `ui/config.json`.
+    let menu_opt: Option<DevMenuSpec> = .None
+    let menu_pkg_idx: Option<u64> = .None
+    let extra_watched = Vec.new<str>()
+    let ui_cfg_path = "${resolved}/ui/config.json"
+    if std.sys.Fs.exists(ui_cfg_path) catch { _ => false } {
+        extra_watched.push(ui_cfg_path)
+    }
+    if meta.menu_entry_pkg is .Some(mpkg) {
+        for i in 0u64..local_pkgs.len() {
+            if local_pkgs[i].pkg.name == mpkg {
+                if !valid_namespace_name(local_pkgs[i].menu_ns) {
+                    return .Err("Menu package '${mpkg}' declares no valid namespace")
+                }
+                menu_opt = .Some(DevMenuSpec { package: mpkg.clone(), ns: local_pkgs[i].menu_ns.clone() })
+                menu_pkg_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    // Match gameplay package among discovered local packages.
+    let rules_text = std.sys.Fs.read_text("${resolved}/scripts/${meta.rules}.venom") catch {
+        _ => std.sys.Fs.read_text("${resolved}/scripts/${meta.rules}.blood") catch { _ => "" }
+    }
+    let linked_hint = extract_linked_pkg_hint(rules_text)
+    let chosen_game_idx: Option<u64> = .None
+
+    if !local_pkgs.is_empty() {
+        // Priority 3a: explicit `// @linked <pkg>` hint in `scripts/<rules>.venom`.
+        if linked_hint is .Some(hint) {
+            for i in 0u64..local_pkgs.len() {
+                if local_pkgs[i].pkg.name == hint {
+                    chosen_game_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        // Priority 3b: `play.package` or `play.script` naming a discovered package.
+        if chosen_game_idx is .None {
+            let hints = Vec.new<str>()
+            if meta.play_package is .Some(pp) { hints.push(pp.clone()) }
+            if meta.play_script is .Some(ps) { hints.push(ps.clone()) }
+            for nh in hints {
+                for i in 0u64..local_pkgs.len() {
+                    if menu_pkg_idx == .Some(i) { continue }
+                    if local_pkgs[i].pkg.name == nh {
+                        chosen_game_idx = .Some(i)
+                        break
+                    }
+                }
+                if chosen_game_idx is .Some(_) { break }
+            }
+        }
+        // Priority 3c: local gameplay package(s) exporting `step` or `enter_recorded`.
+        if chosen_game_idx is .None {
+            let candidates = Vec.new<u64>()
+            for i in 0u64..local_pkgs.len() {
+                if menu_pkg_idx == .Some(i) { continue }
+                if local_pkgs[i].is_gameplay { candidates.push(i) }
+            }
+            if candidates.len() == 1u64 {
+                chosen_game_idx = .Some(candidates[0u64])
+            } else if candidates.len() > 1u64 {
+                let preferred = Vec.new<u64>()
+                for ci in candidates {
+                    let lp = local_pkgs[ci]
+                    if lp.pkg.name == "game" || lp.pkg.name == meta.game_id
+                        || lp.pkg.name == "${meta.game_id}-game"
+                        || lp.rel_dir == "game" || lp.rel_dir == "packages/game"
+                    {
+                        preferred.push(ci)
+                    }
+                }
+                if preferred.len() == 1u64 {
+                    chosen_game_idx = .Some(preferred[0u64])
+                } else {
+                    let names = [local_pkgs[ci].pkg.name.clone() for ci in candidates]
+                    return .Err("Ambiguous gameplay packages in '${resolved}': ${rowed(names)} (add link.json or `// @linked <pkg>` to disambiguate)")
+                }
+            }
+        }
+    }
+
+    if chosen_game_idx is .Some(gi) {
+        let all_pkgs = Vec.with_capacity<DevPackage>(local_pkgs.len())
+        for i in 0u64..local_pkgs.len() {
+            let lp = local_pkgs[i]
+            all_pkgs.push(DevPackage {
+                name: lp.pkg.name.clone()
+                root: lp.pkg.root.clone()
+                deps: lp.pkg.deps.clone()
+                files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in lp.pkg.files]
+            })
+        }
+        let game_pkg_name = local_pkgs[gi].pkg.name.clone()
+        let game_ns = local_pkgs[gi].primary_ns.clone()
+        let game_sum = summarize_dev_package(all_pkgs[gi], game_ns)
+
+        // Retain only the transitive closure of game (+ optional menu) packages.
+        let keep_idx = dev_package_closure(all_pkgs.view_of(), game_pkg_name)
+        if menu_opt is .Some(m) {
+            for mi in dev_package_closure(all_pkgs.view_of(), m.package) {
+                let already = for k in keep_idx { if k == mi { break true } } else { false }
+                if !already { keep_idx.push(mi) }
+            }
+        }
+        let selected = Vec.with_capacity<DevPackage>(keep_idx.len())
+        for ki in keep_idx {
+            let p = all_pkgs[ki]
+            selected.push(DevPackage {
+                name: p.name.clone()
+                root: p.root.clone()
+                deps: p.deps.clone()
+                files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in p.files]
+            })
+        }
+        let orig: DevOrigin = if force_origin == .Explicit { .Explicit } else { .ConventionPackages }
+        let link = build_dev_link(
+            orig, "", resolved, meta.game_id, meta.rules, game_pkg_name, game_ns,
+            move menu_opt, move selected, game_sum, .None, .None, move [], extra_watched.view_of(),
+        )
+        return .Ok(.Some(move link))
+    }
+
+    // Collect menu package closure (if a convention menu exists alongside `scripts/`).
+    let menu_pkgs = Vec.new<DevPackage>()
+    if menu_opt is .Some(m) {
+        let all_pkgs = Vec.with_capacity<DevPackage>(local_pkgs.len())
+        for lp in local_pkgs {
+            all_pkgs.push(DevPackage {
+                name: lp.pkg.name.clone()
+                root: lp.pkg.root.clone()
+                deps: lp.pkg.deps.clone()
+                files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in lp.pkg.files]
+            })
+        }
+        for mi in dev_package_closure(all_pkgs.view_of(), m.package) {
+            let p = all_pkgs[mi]
+            menu_pkgs.push(DevPackage {
+                name: p.name.clone()
+                root: p.root.clone()
+                deps: p.deps.clone()
+                files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in p.files]
+            })
+        }
+    }
+
+    // Tier 4: Single-file / multi-file `scripts/` auto-package.
+    let orig: DevOrigin = if force_origin == .Explicit { .Explicit } else { .ScriptsAuto }
+    discover_scripts_auto_package(resolved, meta, move menu_opt, move menu_pkgs, move extra_watched, orig)
+}
+
+/// Discovers a project's Venom gameplay and/or compiled `venom:<pkg>` menu using the 4-tier precedence:
+/// 1. Explicit override (`--dev-game <path>` / `PE_DEV_GAME=<path>`),
+/// 2. Project-local `<project>/link.json` or `<project>/scripts/link.json`,
+/// 3. Convention `package.blood` discovery under `<project>` (depth <= 3),
+/// 4. Single-file / multi-file `scripts/` auto-package (`*.venom` / `*.blood`, excluding `*_tests.*`).
+pub fn DevLink.discover(
+    project_dir: str,
+    explicit_override: Option<str> = .None,
+) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    if explicit_override is .Some(ov) && !ov.trim().is_empty() {
+        let meta = if !project_dir.is_empty() {
+            read_project_discovery_meta(project_dir)
+        } else {
+            ProjectDiscoveryMeta { game_id: "", rules: "", play_script: .None, play_package: .None, sdk_json: "{}", menu_entry_pkg: .None }
+        }
+        let link = DevLink.load_override(ov, meta.game_id, meta.rules)?
+        return .Ok(.Some(move link))
+    }
+    if project_dir.trim().is_empty() { return .Ok(.None) }
+    discover_local_project(project_dir, .ProjectManifest)
+}
+
+/// Project-aware discovery used by `player-desktop`: honors strict sealed-export boundaries
+/// (`allow_local_discovery == false` consults ONLY Tier 1 explicit overrides and requires an exact
+/// `(game, rules)` match; unsealed project directories run all 4 tiers).
+pub fn DevLink.discover_for_project(
+    project_dir: str,
+    proj: world.Project,
+    explicit_override: Option<str> = .None,
+    allow_local_discovery: bool = true,
+) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    if explicit_override is .Some(ov) && !ov.trim().is_empty() {
+        let link = DevLink.load_override(ov, proj.game.id, proj.game.rules)?
+        if link.game == proj.game.id && link.rules == proj.game.rules {
+            return .Ok(.Some(move link))
+        }
+        return .Ok(.None)
+    }
+    if !allow_local_discovery || project_dir.trim().is_empty() {
+        return .Ok(.None)
+    }
+    let found = discover_local_project(project_dir, .ProjectManifest)?
+    match move found {
+        .Some(link) => {
+            if link.origin == .ProjectManifest && (link.game != proj.game.id || link.rules != proj.game.rules) {
+                return .Ok(.None)
+            }
+            .Ok(.Some(move link))
+        }
+        .None => .Ok(.None)
+    }
+}
+
+/// Discovers a convention-based compiled `venom:<pkg>` menu package even when gameplay uses a
+/// legacy JSON-string script (or no gameplay script).
+pub fn DevLink.discover_menu(
+    project_dir: str,
+    explicit_override: Option<str> = .None,
+    allow_local_discovery: bool = true,
+) -> Result<Option<DevLink>, str> needs { std.sys.Fs } {
+    if DevLink.discover(project_dir, explicit_override)? is .Some(link) {
+        if link.menu is .Some(_) { return .Ok(.Some(move link)) }
+    }
+    if !allow_local_discovery || project_dir.trim().is_empty() { return .Ok(.None) }
+    let resolved = std.sys.Fs.resolve(project_dir) catch { _ => return .Ok(.None) }
+    let meta = read_project_discovery_meta(resolved)
+    let .Some(mpkg) = meta.menu_entry_pkg else { return .Ok(.None) }
+    let local_pkgs = Vec.new<DiscoveredLocalPkg>()
+    scan_convention_packages_rec(resolved, "", 0u32, mut local_pkgs)?
+    let m_idx: Option<u64> = .None
+    for i in 0u64..local_pkgs.len() {
+        if local_pkgs[i].pkg.name == mpkg { m_idx = .Some(i); break }
+    }
+    let .Some(mi) = m_idx else { return .Ok(.None) }
+    if !valid_namespace_name(local_pkgs[mi].menu_ns) {
+        return .Err("Menu package '${mpkg}' declares no valid namespace")
+    }
+    let all_pkgs = Vec.with_capacity<DevPackage>(local_pkgs.len())
+    for lp in local_pkgs {
+        all_pkgs.push(DevPackage {
+            name: lp.pkg.name.clone()
+            root: lp.pkg.root.clone()
+            deps: lp.pkg.deps.clone()
+            files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in lp.pkg.files]
+        })
+    }
+    let keep = dev_package_closure(all_pkgs.view_of(), mpkg)
+    let selected = Vec.with_capacity<DevPackage>(keep.len())
+    for ki in keep {
+        let p = all_pkgs[ki]
+        selected.push(DevPackage {
+            name: p.name.clone()
+            root: p.root.clone()
+            deps: p.deps.clone()
+            files: [DevFile { rel_path: f.rel_path.clone(), content: f.content.clone() } for f in p.files]
+        })
+    }
+    let mspec = DevMenuSpec { package: mpkg.clone(), ns: local_pkgs[mi].menu_ns.clone() }
+    let link = build_dev_link(
+        .ConventionPackages, "", resolved, meta.game_id, meta.rules, mpkg, local_pkgs[mi].menu_ns,
+        .Some(move mspec), move selected, SourceSummary.empty(), .Some(.Json), .Some(false), move [], [],
+    )
+    .Ok(.Some(move link))
+}
+
+/// Lightweight poll of the discovered `(game_digest, menu_digest)` for a project directory
+/// (re-scanning `scripts/`, `package.blood`, and `link.json` so added/removed/edited files are
+/// detected automatically without compiling).
+pub fn dev_project_digests(
+    project_dir: str,
+    explicit_override: Option<str> = .None,
+    allow_local_discovery: bool = true,
+) -> Result<Option<(str, str)>, str> needs { std.sys.Fs } {
+    if explicit_override is .Some(ov) && !ov.trim().is_empty() {
+        let meta = if !project_dir.is_empty() {
+            read_project_discovery_meta(project_dir)
+        } else {
+            ProjectDiscoveryMeta { game_id: "", rules: "", play_script: .None, play_package: .None, sdk_json: "{}", menu_entry_pkg: .None }
+        }
+        let link = DevLink.load_override(ov, meta.game_id, meta.rules)?
+        return .Ok(.Some((link.game_digest, link.menu_digest)))
+    }
+    if !allow_local_discovery || project_dir.trim().is_empty() {
+        return .Ok(.None)
+    }
+    match discover_local_project(project_dir, .ProjectManifest)? {
+        .Some(link) => .Ok(.Some((link.game_digest, link.menu_digest)))
+        .None => {
+            match DevLink.discover_menu(project_dir, .None, true)? {
+                .Some(ml) => .Ok(.Some(("", ml.menu_digest)))
+                .None => .Ok(.None)
+            }
+        }
+    }
+}

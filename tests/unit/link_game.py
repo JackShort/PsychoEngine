@@ -1,0 +1,262 @@
+"""Unit tests for unified auto-discovery and static linking in scripts/link_game.py."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts import link_game
+
+
+class LinkGameAutoDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return path
+
+    def stage_stub(self, stage_rel="stage"):
+        stage = self.root / stage_rel
+        self.write(f"{stage_rel}/packages/pe-linked/package.blood",
+                   'Package { name: "pe-linked", caps: [], deps: [] }\n')
+        self.write(f"{stage_rel}/packages/pe-linked/src/source.blood", "")
+        self.write(f"{stage_rel}/packages/pe-menu/package.blood",
+                   'Package { name: "pe-menu", caps: [], deps: [] }\n')
+        self.write(f"{stage_rel}/packages/pe-menu/src/linked.blood", "")
+        return stage
+
+    def test_single_venom_json_state_auto_discovery(self):
+        self.write("proj/game.json", json.dumps({
+            "schema": 1, "id": "solo-json", "name": "Solo JSON",
+            "scene": "main", "rules": "game",
+        }))
+        self.write("proj/scripts/game.venom", """@derive(std.Json)
+pub struct State { pub score: i64 = 0i64 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.score += f.tick.to_i64()
+}
+pub fn on_reload(mut s: State, mut _f: pe.Frame) {
+    s.score += 100i64
+}
+""")
+        by_dir = link_game.Link(self.root / "proj")
+        by_game_json = link_game.Link(self.root / "proj/game.json")
+        self.assertEqual(by_dir.digest, by_game_json.digest)
+        self.assertEqual(by_dir.origin, "scripts-auto")
+        self.assertEqual(by_dir.state_mode, "json")
+        self.assertFalse(by_dir.level)
+        self.assertEqual(by_dir.game, "solo-json")
+        self.assertEqual(by_dir.package, "scripts")
+        self.assertEqual(by_dir.namespace, "game")
+        self.assertIn("on_reload", by_dir.world_hooks)
+        self.assertIn("scripts/src/game.venom.blood", by_dir.files)
+
+        stage = self.stage_stub("stage-json")
+        by_dir.install(stage)
+        src = stage / "packages/pe-linked/src/source.blood"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("s.root.enter(move l, root_hooks())", text)
+        self.assertIn("h.on_reload = .Some", text)
+        self.assertFalse((stage / "packages/pe-linked/src/checkpoint.blood").exists())
+        by_dir.verify_player(src)
+
+    def test_single_venom_recorded_and_level_auto_discovery(self):
+        self.write("proj/game.json", json.dumps({
+            "schema": 1, "id": "solo-rec", "name": "Solo Rec",
+            "scene": "main", "rules": "game",
+        }))
+        self.write("proj/scripts/game.venom", """pub struct Level { pub weights: Vec<i64> }
+pub struct State { pub total: i64, pub tick: u32 }
+pub fn level() -> Level { Level { weights: [3i64, 5i64] } }
+pub fn enter_recorded(lv: Level) -> State { State { total: lv.weights[0u64], tick: 0u32 } }
+pub fn step(lv: Level, mut s: State, mut f: pe.Frame) {
+    s.tick = f.tick
+    s.total += lv.weights[(f.tick.to_u64()) % lv.weights.len()]
+}
+pub fn report(_lv: Level, s: State) -> str { "{\\"total\\":${s.total}}" }
+""")
+        link = link_game.Link(self.root / "proj")
+        self.assertEqual(link.origin, "scripts-auto")
+        self.assertEqual(link.state_mode, "recorded")
+        self.assertTrue(link.level)
+        self.assertTrue(link.use_enter_recorded)
+        self.assertTrue(link.init_takes_level)
+        self.assertTrue(link.step_takes_level)
+        self.assertTrue(link.report_takes_level)
+
+        stage = self.stage_stub("stage-rec")
+        link.install(stage)
+        src = stage / "packages/pe-linked/src/source.blood"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("game.enter_recorded(level)", text)
+        self.assertIn("game.step(s.level[0], mut s.state, mut frame)", text)
+        self.assertIn("s.root.enter_recorded(move l, start, step, report)", text)
+        self.assertTrue((stage / "packages/pe-linked/src/checkpoint.blood").is_file())
+        link.verify_player(src)
+
+    def test_multifile_scripts_auto_discovery_same_and_qualified_namespaces(self):
+        self.write("proj/game.json", json.dumps({
+            "schema": 1, "id": "multi-scripts", "name": "Multi Scripts",
+            "scene": "main", "rules": "game",
+        }))
+        self.write("proj/scripts/game.venom", """@derive(std.Json)
+pub struct State { pub score: i64 = 0i64 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.score += strike_damage(f.tick) + math_util.bias()
+}
+""")
+        # Unqualified sibling helper -> automatically staged in entry namespace `game`!
+        self.write("proj/scripts/combat.venom", """pub fn strike_damage(tick: u32) -> i64 { tick.to_i64() * 10i64 }
+""")
+        # Qualified sibling `.blood` helper -> automatically staged in `namespace math_util;`!
+        self.write("proj/scripts/math_util.blood", """pub fn bias() -> i64 { 7i64 }
+""")
+        # Unit test file MUST be ignored.
+        self.write("proj/scripts/combat_tests.blood", 'test "ignored" { assert true }\n')
+
+        link1 = link_game.Link(self.root / "proj")
+        self.assertEqual(link1.origin, "scripts-auto")
+        self.assertEqual(link1.state_mode, "json")
+        self.assertIn("scripts/src/game.venom.blood", link1.files)
+        self.assertIn("scripts/src/combat.venom.blood", link1.files)
+        self.assertIn("scripts/src/math_util.blood", link1.files)
+        self.assertNotIn("scripts/src/combat_tests.blood", link1.files)
+        self.assertTrue(
+            link1.files["scripts/src/combat.venom.blood"].decode("utf-8").startswith("namespace game; ")
+        )
+        self.assertTrue(
+            link1.files["scripts/src/math_util.blood"].decode("utf-8").startswith("namespace math_util; ")
+        )
+
+        # Editing sibling helper changes digest cleanly; editing test file does NOT.
+        self.write("proj/scripts/combat_tests.blood", 'test "still ignored" { assert 1 == 1 }\n')
+        self.assertEqual(link1.digest, link_game.Link(self.root / "proj").digest)
+        self.write("proj/scripts/combat.venom", """pub fn strike_damage(tick: u32) -> i64 { tick.to_i64() * 25i64 }
+""")
+        self.assertNotEqual(link1.digest, link_game.Link(self.root / "proj").digest)
+
+    def test_scripts_auto_rejects_unconfined_apis(self):
+        self.write("proj/game.json", json.dumps({"schema": 1, "id": "bad", "rules": "game"}))
+        self.write("proj/scripts/game.venom", """@derive(std.Json)
+pub struct State { pub t: u64 = 0u64 }
+pub fn step(mut s: State, mut _f: pe.Frame) { s.t = std.time.now_ns() }
+""")
+        with self.assertRaisesRegex(ValueError, "std\\.time"):
+            link_game.Link(self.root / "proj")
+
+    def test_convention_packages_game_core_and_compiled_menu_zero_manifest(self):
+        self.write("proj/game.json", json.dumps({
+            "schema": 1, "id": "conv-bout", "name": "Conv Bout",
+            "scene": "main", "rules": "game",
+        }))
+        self.write("proj/ui/config.json", json.dumps({
+            "version": 1, "entry": "venom:conv-menu", "initial": {"clicks": 0},
+        }))
+        self.write("proj/packages/core/package.blood",
+                   'Package { name: "conv-core", caps: [], deps: [] }\n')
+        self.write("proj/packages/core/src/core.blood",
+                   "namespace conv_core\npub struct Arena { pub bias: i64 }\n")
+        self.write("proj/game/package.blood",
+                   'Package {\n    name: "conv-game"\n    caps: []\n    deps: [Dep { name: "pe-play", caps: [] }, Dep { name: "conv-core", caps: [] }]\n}\n')
+        self.write("proj/game/src/game.blood", """namespace conv_game
+pub struct Level { pub arena: conv_core.Arena }
+pub struct State { pub score: i64 }
+pub fn level() -> Level { Level { arena: conv_core.Arena { bias: 4i64 } } }
+pub fn start(lv: Level) -> State { State { score: lv.arena.bias } }
+pub fn step(lv: Level, mut s: State, mut _f: pe.Frame) { s.score += lv.arena.bias }
+pub fn report(_lv: Level, s: State) -> str { std.json.encode(s.score) }
+""")
+        self.write("proj/menu/package.blood",
+                   'Package { name: "conv-menu", caps: [], deps: [Dep { name: "interface", caps: [] }] }\n')
+        self.write("proj/menu/src/menu.blood", """namespace conv_menu
+pub fn view(_g: std.json.Value, _f: std.json.Value, _s: std.json.Value) -> Vec<interface.Piece> { [] }
+pub fn handle(_e: std.json.Value, _g: std.json.Value, _f: std.json.Value, mut _s: std.json.Value) -> Vec<std.json.Value> { [] }
+""")
+        link = link_game.Link(self.root / "proj")
+        self.assertEqual(link.origin, "convention-packages")
+        self.assertEqual(link.package, "conv-game")
+        self.assertEqual(link.namespace, "conv_game")
+        self.assertTrue(link.level)
+        self.assertEqual(link.state_mode, "recorded")
+        self.assertEqual(link.menu, "conv-menu")
+        self.assertEqual(link.menu_namespace, "conv_menu")
+        self.assertIn("conv-core/package.blood", link.files)
+        self.assertIn("conv-game/src/game.blood", link.files)
+        self.assertIn("conv-menu/src/menu.blood", link.files)
+        self.assertIn("// @menu venom:conv-menu", link.directive)
+
+        stage = self.stage_stub("stage-conv")
+        link.install(stage)
+        linked_menu = (stage / "packages/pe-menu/src/linked.blood").read_text(encoding="utf-8")
+        self.assertIn('ENTRY: str = "venom:conv-menu"', linked_menu)
+        self.assertIn("conv_menu.view(game, frame, state)", linked_menu)
+        self.assertTrue((stage / "packages/pe-linked/src/checkpoint.blood").is_file())
+        link.verify_player(stage / "packages/pe-linked/src/source.blood")
+
+        # Impure capability in a convention package MUST be rejected.
+        self.write("proj/packages/core/package.blood",
+                   'Package { name: "conv-core", caps: [.Fs], deps: [] }\n')
+        with self.assertRaisesRegex(ValueError, "pure Venom"):
+            link_game.Link(self.root / "proj")
+
+    def test_project_local_link_json_precedence_and_explicit_state_mode(self):
+        self.write("proj/game.json", json.dumps({"schema": 1, "id": "manifest-win", "rules": "game"}))
+        self.write("proj/pkg-json/package.blood",
+                   'Package { name: "pkg-json", caps: [], deps: [Dep { name: "pe-play", caps: [] }] }\n')
+        self.write("proj/pkg-json/src/game.blood", """namespace pkg_json
+@derive(std.Json)
+pub struct State { pub n: i64 = 0i64 }
+pub fn step(mut s: State, mut _f: pe.Frame) { s.n += 1i64 }
+""")
+        self.write("proj/scripts/game.venom", """@derive(std.Json)
+pub struct State { pub x: i64 = 0i64 }
+pub fn step(mut s: State, mut _f: pe.Frame) { s.x += 1i64 }
+""")
+        self.write("proj/link.json", json.dumps({
+            "game": "manifest-win",
+            "rules": "game",
+            "package": "pkg-json",
+            "namespace": "pkg_json",
+            "state": "json",
+            "packages": {"pkg-json": "pkg-json"},
+        }))
+
+        # Passing the project directory via PE_LINK_GAME picks up `<project>/link.json` automatically!
+        with mock.patch.dict(os.environ, {"PE_LINK_GAME": str(self.root / "proj")}):
+            link = link_game.configured()
+        self.assertIsNotNone(link)
+        self.assertEqual(link.origin, "project-manifest")
+        self.assertEqual(link.package, "pkg-json")
+        self.assertEqual(link.state_mode, "json")
+        self.assertFalse(link.level)
+
+        # Invalid `"state"` or `"level": true` + `"state": "json"` are rejected cleanly.
+        self.write("proj/link.json", json.dumps({
+            "game": "manifest-win", "rules": "game", "package": "pkg-json",
+            "namespace": "pkg_json", "state": "bogus", "packages": {"pkg-json": "pkg-json"},
+        }))
+        with self.assertRaisesRegex(ValueError, "state"):
+            link_game.Link(self.root / "proj/link.json")
+
+        self.write("proj/link.json", json.dumps({
+            "game": "manifest-win", "rules": "game", "package": "pkg-json",
+            "namespace": "pkg_json", "level": True, "state": "json",
+            "packages": {"pkg-json": "pkg-json"},
+        }))
+        with self.assertRaisesRegex(ValueError, "level"):
+            link_game.Link(self.root / "proj/link.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

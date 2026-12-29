@@ -3,17 +3,52 @@
 namespace pe_player_desktop
 
 /// The texts of a project's folder, and what could not be read.
-priv fn read_folder(root: str) -> world.Reading needs { std.sys.Fs } {
-    world.read_project_playable(world.ProjectTexts {
-        game: text_or("${root}/game.json", "")
+/// Synthesizes an in-memory binding for `rules` when `scripts/<rules>.venom` is absent on disk
+/// but unified auto-discovery finds a project manifest, convention `package.blood`, or `.blood` entry.
+priv fn read_folder_with_dev(root: str, dev_game: Option<str> = .None) -> world.Reading needs { std.sys.Fs } {
+    let game_text = text_or("${root}/game.json", "")
+    let scripts = texts_in("${root}/scripts", ".venom")
+    let rules_id = ""
+    if !game_text.is_empty() {
+        if (try std.json.Value.parse(game_text)) is .Ok(gv) {
+            if gv.get_view("rules") is .Some(.Str { value }) && !value.is_empty() {
+                rules_id = value.clone()
+            }
+        }
+    }
+    let synthesized_directive = ""
+    let synthesized_game_script = ""
+    if !rules_id.is_empty() && !scripts.contains(rules_id) {
+        if pe_script.DevLink.discover(root, dev_game) is .Ok(.Some(link)) {
+            synthesized_directive = link.directive.clone()
+            synthesized_game_script = link.game_script()
+            let _ = scripts.insert(rules_id.clone(), synthesized_game_script.clone())
+        }
+    }
+    let reading = world.read_project_playable(world.ProjectTexts {
+        game: move game_text
         scenes: texts_in("${root}/scenes", ".scene.json")
-        scripts: texts_in("${root}/scripts", ".venom")
+        scripts: move scripts
         assets: texts_in("${root}/assets", ".asset.json")
         material_functions: texts_in("${root}/material-functions", ".json")
         materials: texts_in("${root}/materials", ".json")
         material_instances: texts_in("${root}/material-instances", ".json")
         ui: text_or("${root}/ui/config.json", "")
     })
+    if !synthesized_directive.is_empty() {
+        // When running a statically linked (`PE_LINK_GAME`) player binary against a zero-stub
+        // project folder, adopt the full manifest directive so `pe_linked.accepts` matches.
+        let _ = reading.project.scripts.insert(rules_id.clone(), synthesized_directive.clone())
+        if !(pe_linked.accepts(reading.project, synthesized_directive) is .Ok(true)) {
+            let _ = reading.project.scripts.insert(rules_id, synthesized_game_script)
+        }
+    }
+    reading
+}
+
+/// The texts of a project's folder, and what could not be read.
+priv fn read_folder(root: str) -> world.Reading needs { std.sys.Fs } {
+    read_folder_with_dev(root, .None)
 }
 
 priv fn text_or(path: str, without: str) -> str needs { std.sys.Fs } {

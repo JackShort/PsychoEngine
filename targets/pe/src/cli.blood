@@ -2863,8 +2863,209 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
     }
 }
 
-/// Implements `pe play [project] [--edit] [--headless] [--width W] [--height H] [--profile P]`
-/// matching `origin/main:crates/pe/src/lib.rs:234-298` 1:1.
+priv struct PePlayPlan {
+    use_desktop: bool
+    root: str
+    editable: bool
+    visible: bool
+    player_bin: Option<str>
+    player_args: Vec<str>
+    explicit_dev_game: Option<str>
+    origin: str
+    state_mode: str
+    level: bool
+    game_package: str
+    game_ns: str
+    menu_entry: Option<str>
+    game_digest: str
+    menu_digest: str
+    watched_count: u64
+}
+
+priv fn pe_play_strip_extra_flags(args: [str]) -> (Vec<str>, Option<str>, bool, bool) {
+    let filtered = Vec.with_capacity<str>(args.len())
+    let dev_game: Option<str> = .None
+    let force_desktop = false
+    let force_browser = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--desktop" {
+            force_desktop = true
+            i += 1u64
+            continue
+        }
+        if a == "--browser" {
+            force_browser = true
+            i += 1u64
+            continue
+        }
+        if a == "--dev-game" && i + 1u64 < args.len() {
+            dev_game = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--dev-game=") {
+            let b: [u8] = a
+            let val = std.text.from_utf8_lossy(b[11u64..b.len()])
+            if !val.trim().is_empty() { dev_game = .Some(move val) }
+            i += 1u64
+            continue
+        }
+        filtered.push(a.clone())
+        i += 1u64
+    }
+    (move filtered, move dev_game, force_desktop, force_browser)
+}
+
+priv fn pe_play_discover_player_bin(home: str, root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if engine.discover_native_player_bin(home) is .Some(found) { return .Some(found) }
+    if engine.discover_native_player_bin("") is .Some(found) { return .Some(found) }
+    engine.discover_native_player_bin(root)
+}
+
+/// Plans `pe play [project] [--edit]` execution using unified 4-tier Venom auto-discovery
+/// (explicit `--dev-game`/`PE_DEV_GAME` -> project `link.json` -> convention `package.blood`
+/// -> single/multi-file `scripts/`), requiring zero env vars or manifests for ordinary projects.
+priv fn pe_play_discover_plan(
+    root: str,
+    home: str,
+    explicit_flag: Option<str>,
+    editable: bool,
+    visible: bool,
+    width: Option<u64>,
+    height: Option<u64>,
+    profile: Option<str>,
+    force_desktop: bool,
+    force_browser: bool,
+) -> Result<PePlayPlan, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let env_dev: Option<str> = match std.sys.Env.var("PE_DEV_GAME") {
+        .Some(v) if !v.trim().is_empty() => .Some(v)
+        _ => .None
+    }
+    let explicit_dev: Option<str> = match explicit_flag {
+        .Some(v) if !v.trim().is_empty() => .Some(v.clone())
+        _ => env_dev
+    }
+    let discovered = match pe_script.DevLink.discover(root, explicit_dev) {
+        .Ok(.Some(link)) => Option<pe_script.DevLink>.Some(move link)
+        .Ok(.None) => match pe_script.DevLink.discover_menu(root, explicit_dev, true) {
+            .Ok(ml) => move ml
+            .Err(why) => return .Err(engine.EngineFault.new("invalid_script", why))
+        }
+        .Err(why) => return .Err(engine.EngineFault.new("invalid_script", why))
+    }
+    let player_bin = pe_play_discover_player_bin(home, root)
+    let use_desktop = if force_browser {
+        false
+    } else if force_desktop {
+        true
+    } else if visible {
+        match discovered {
+            .Some(link) => {
+                if player_bin is .Some(_) { true }
+                else {
+                    link.origin != .ScriptsAuto || link.state_mode == .Recorded || (link.menu is .Some(_))
+                }
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    let player_args = Vec.new<str>()
+    player_args.push(root.clone())
+    if width is .Some(w) && height is .Some(h) {
+        player_args.push("--size")
+        player_args.push("${w}x${h}")
+    }
+    if profile is .Some(pr) && !pr.is_empty() {
+        player_args.push("--profile")
+        player_args.push(pr.clone())
+    }
+    // Only pass `--dev-game` when the caller supplied an explicit override; auto-discovered
+    // projects (single file, multi-file scripts/, convention packages, project link.json)
+    // pass zero `--dev-game` flags and require zero `PE_DEV_GAME` env vars!
+    if explicit_flag is .Some(ov) && !ov.trim().is_empty() {
+        player_args.push("--dev-game")
+        player_args.push(ov.clone())
+    }
+
+    let origin = ""
+    let state_mode = ""
+    let level = false
+    let game_package = ""
+    let game_ns = ""
+    let menu_entry: Option<str> = .None
+    let game_digest = ""
+    let menu_digest = ""
+    let watched_count = 0u64
+    if discovered is .Some(link) {
+        origin = link.origin.label()
+        state_mode = link.state_mode.label()
+        level = link.level
+        game_package = link.package.clone()
+        game_ns = link.ns.clone()
+        menu_entry = link.menu_entry()
+        game_digest = link.game_digest.clone()
+        menu_digest = link.menu_digest.clone()
+        watched_count = link.watched_paths.len()
+    }
+    .Ok(PePlayPlan {
+        use_desktop
+        root: root.clone()
+        editable
+        visible
+        player_bin: move player_bin
+        player_args: move player_args
+        explicit_dev_game: move explicit_dev
+        origin: move origin
+        state_mode: move state_mode
+        level
+        game_package: move game_package
+        game_ns: move game_ns
+        menu_entry: move menu_entry
+        game_digest: move game_digest
+        menu_digest: move menu_digest
+        watched_count
+    })
+}
+
+priv fn pe_play_plan_json(plan: PePlayPlan, pid: u64) -> str {
+    let out = cli_empty_obj()
+    cli_set_member(mut out, "runner", cli_text(if plan.use_desktop { "desktop" } else { "browser" }))
+    cli_set_member(mut out, "project", cli_text(plan.root))
+    cli_set_member(mut out, "editable", std.json.Value.Bool { value: plan.editable })
+    cli_set_member(mut out, "visible", std.json.Value.Bool { value: plan.visible })
+    if plan.player_bin is .Some(bin) {
+        cli_set_member(mut out, "player", cli_text(bin))
+    }
+    if pid > 0u64 {
+        cli_set_member(mut out, "pid", interface.j_u64(pid))
+    }
+    if !plan.origin.is_empty() {
+        let disc = cli_empty_obj()
+        cli_set_member(mut disc, "origin", cli_text(plan.origin))
+        cli_set_member(mut disc, "stateMode", cli_text(plan.state_mode))
+        cli_set_member(mut disc, "level", std.json.Value.Bool { value: plan.level })
+        cli_set_member(mut disc, "package", cli_text(plan.game_package))
+        cli_set_member(mut disc, "namespace", cli_text(plan.game_ns))
+        if plan.menu_entry is .Some(me) {
+            cli_set_member(mut disc, "menuEntry", cli_text(me))
+        }
+        cli_set_member(mut disc, "watchedFiles", interface.j_u64(plan.watched_count))
+        cli_set_member(mut disc, "gameDigest", cli_text(plan.game_digest))
+        if !plan.menu_digest.is_empty() {
+            cli_set_member(mut disc, "menuDigest", cli_text(plan.menu_digest))
+        }
+        cli_set_member(mut out, "discovery", move disc)
+    }
+    std.json.encode<std.json.Value>(out)
+}
+
+/// Implements `pe play [project] [--edit] [--headless] [--width W] [--height H] [--profile P] [--dev-game PATH] [--desktop|--browser]`
+/// with unified 4-tier Venom auto-discovery for zero-manifest live hot-reload.
 priv fn execute_pe_play_cli(
     mut svc: engine.EngineService,
     home: str,
@@ -2877,7 +3078,8 @@ needs {
     if !svc.allowed_grants.has(.Execute) {
         return .Err(engine.EngineFault.new("capability_denied", "playing a project needs execute"))
     }
-    let parsed_json = build_direct_args_json_io(svc.plugins, "play", args)?
+    let (filtered_args, explicit_dev_flag, force_desktop, force_browser) = pe_play_strip_extra_flags(args)
+    let parsed_json = build_direct_args_json_io(svc.plugins, "play", filtered_args.view_of())?
     let pv = engine.parse_json_obj(parsed_json)?
     let raw_proj = engine.j_opt_str(pv, "project") ?? "."
     let root = match engine.Errands.whole_path(raw_proj) { .Ok(p) => p, .Err(_) => raw_proj }
@@ -2887,6 +3089,40 @@ needs {
     }
     let editable = engine.j_opt_bool(pv, "edit", false) || has_flag(args, "--edit")
     let visible = !(engine.j_opt_bool(pv, "headless", false) || has_flag(args, "--headless"))
+    let width_opt: Option<u64> = match pv.get_view("width") { .Some(v) => v.as_u64(), .None => .None }
+    let height_opt: Option<u64> = match pv.get_view("height") { .Some(v) => v.as_u64(), .None => .None }
+    let profile_opt = engine.j_opt_str(pv, "profile")
+
+    let plan = pe_play_discover_plan(
+        root,
+        home,
+        explicit_dev_flag,
+        editable,
+        visible,
+        width_opt,
+        height_opt,
+        profile_opt,
+        force_desktop,
+        force_browser,
+    )?
+    if plan.use_desktop {
+        let .Some(player_bin) = plan.player_bin else {
+            return .Err(engine.EngineFault.new(
+                "player_unavailable",
+                "Cannot locate psychoengine-player for Venom project '${root}'. Build it with ./scripts/native.sh or set PSYCHOENGINE_PLAYER_BIN.",
+            ))
+        }
+        let cmd = std.sys.command(player_bin)
+        for a in plan.player_args { std.sys.arg(mut cmd, a) }
+        let out = std.sys.Process.run_status(cmd) catch {
+            _ => return .Err(engine.EngineFault.new("play_failed", "failed to start desktop player '${player_bin}'"))
+        }
+        if !(out.status is .Code { code } && code == 0) {
+            let err_txt = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+            return .Err(engine.EngineFault.new("play_failed", "desktop player exited with error: ${err_txt}"))
+        }
+        return .Ok(pe_play_plan_json(plan, 0u64))
+    }
 
     let db = open_project_database(root, mut svc)?
     let db_opt: Option<engine.SqliteProjectStore> = .Some(move db)

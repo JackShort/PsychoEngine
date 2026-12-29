@@ -424,7 +424,7 @@ priv fn run_route_dev_game(
     content_dir: str,
     target: LoadedLiveTarget,
     dev_game: Option<str>,
-    dev_game_digest: str,
+    dev_link: pe_script.DevLink,
 ) -> Result<(), str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_script.GameDlRaw, std.Unsafe } {
     let .Some(route_path) = cli.route else { return .Err("missing --route path") }
@@ -469,8 +469,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     if !tiles.is_empty() { let _ = run.install_navigation(tiles.view_of()) }
     run.state.player = seat
     run.initial.player = seat
-    run.simulation = desktop_simulation_identity(proj, dev_game_digest)
-    let cb = DesktopCompiledBridge.open(proj, seed, run.plugins, run.state.play, dev_game)?
+    run.simulation = desktop_simulation_identity_of(proj, dev_link)
+    let cb = DesktopCompiledBridge.open(proj, seed, run.plugins, run.state.play, dev_game, content_dir, target.snap.sealed)?
     defer { cb.close() }
     pe_linked.publish_opening(mut run, cb.module)?
 
@@ -565,11 +565,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     let dev_game = desktop_dev_game_path(cli.dev_game)
     let target = read_live_target(content_dir, std.sys.Env.var("ENGINE_HOME"), dev_game)?
     let proj = target.reading.project.clone_project()
-    if desktop_uses_dev_game(proj, dev_game)? is .Some(dev_link) {
-        return run_route_dev_game(cli, content_dir, target, dev_game, dev_link.game_digest)
+    let sealed = target.snap.sealed
+    let route_dev_link = desktop_uses_dev_game(content_dir, proj, dev_game, sealed)?
+    if route_dev_link is .Some(dev_link) && dev_link.state_mode == .Recorded {
+        return run_route_dev_game(cli, content_dir, target, dev_game, dev_link)
     }
     let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
-    if pe_linked.requested(source) || !desktop_project_uses_compiled_pe_frame(proj) {
+    if (route_dev_link is .None) && (pe_linked.requested(source) || !desktop_project_uses_compiled_pe_frame(proj)) {
         return run_route(cli)
     }
     let game_id = if proj.game.id.is_empty() { "game" } else { proj.game.id.clone() }
@@ -606,7 +608,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
         _ => proj.game.tick_limit.to_u64()
     }
     let tiles = desktop_navigation(content_dir, proj)?
-    let srun = start_desktop_compiled_game(proj.clone_project(), seed)?
+    let srun = start_desktop_compiled_game(proj.clone_project(), seed, dev_game, content_dir, sealed)?
     if !tiles.is_empty() { let _ = srun.install_navigation(tiles.view_of()) }
     srun.state.player = seat
     srun.initial.player = seat
@@ -680,7 +682,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_scri
     let checkpoints_json = cp_jb.into_str()
     srun.close_compiled()
 
-    let restored = match start_desktop_compiled_game(proj.clone_project(), seed) {
+    let restored = match start_desktop_compiled_game(proj.clone_project(), seed, dev_game, content_dir, sealed) {
         .Ok(rep) => {
             if !tiles.is_empty() { let _ = rep.install_navigation(tiles.view_of()) }
             let ok = desktop_restore_compiled(mut rep,saved).is_ok() && rep.digest() == digest

@@ -416,3 +416,178 @@ pub fn handle(event: std.json.Value, _game: std.json.Value, _frame: std.json.Val
         lib_v2.close()
     }
 }
+
+
+test "DevLink.discover compiles single .venom JSON state and seamless multi-file scripts/ split" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-dev-discover-json-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let p1 = "${tmp}/p1-json"
+        assert dev_test_write("${p1}/game.json", "{\"schema\":1,\"id\":\"p1\",\"rules\":\"game\"}")
+        let p1_v1 = r#"@derive(std.Json)
+pub struct State { pub score: i64 = 0i64 }
+pub fn step(mut s: State, mut f: pe.Frame) { s.score += 5i64 + f.tick.to_i64() }
+pub fn on_reload(mut s: State, mut _f: pe.Frame) { s.score += 100i64 }
+"#
+        assert dev_test_write("${p1}/scripts/game.venom", p1_v1)
+        let .Ok(.Some(l1)) = DevLink.discover(p1) else { assert false; return }
+        assert l1.origin == .ScriptsAuto && l1.state_mode == .Json && !l1.level
+        assert l1.package == "scripts" && l1.ns == "game" && l1.watched_paths.len() == 1u64
+        let b1 = match compile_dev_game(dev_test_options(cache, "p1"), l1) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile p1 failed", e, ""); return }
+        }
+        let lib1 = match GameLibrary.load(b1.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("load p1 failed", e, ""); return }
+        }
+        assert !lib1.recording_only()
+        let pl1 = match plan("{\"version\":1}", [world.ScriptActor.of("a")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan p1 failed", e, ""); return }
+        }
+        let st1 = match world.ScriptStage.start<GameLibrary>(move pl1, move lib1, 7u32) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("stage p1 failed", e, ""); return }
+        }
+        fine(st1.advance(2u32))
+        // tick 1: +6, tick 2: +7 => 13
+        std.test.assert_eq("p1 v1", state_text(mut st1, "world"), "{\"score\":13}")
+
+        // Split `p1` into multi-file `scripts/game.venom` + `scripts/combat.venom` (unqualified!) + `scripts/math_util.blood` (qualified!) with ZERO manifest!
+        assert dev_test_write("${p1}/scripts/game.venom", r#"@derive(std.Json)
+pub struct State { pub score: i64 = 0i64 }
+pub fn step(mut s: State, mut f: pe.Frame) { s.score += strike_bonus(f.tick) + math_util.bias() }
+pub fn on_reload(mut s: State, mut _f: pe.Frame) { s.score += 100i64 }
+"#)
+        assert dev_test_write("${p1}/scripts/combat.venom", "pub fn strike_bonus(tick: u32) -> i64 { tick.to_i64() * 10i64 }\n")
+        assert dev_test_write("${p1}/scripts/math_util.blood", "pub fn bias() -> i64 { 2i64 }\n")
+        assert dev_test_write("${p1}/scripts/combat_tests.blood", "test \"ignored\" { assert true }\n")
+        let .Ok(.Some(l1_split)) = DevLink.discover(p1) else { assert false; return }
+        assert l1_split.origin == .ScriptsAuto && l1_split.state_mode == .Json
+        assert l1_split.watched_paths.len() == 3u64 && l1_split.game_digest != l1.game_digest
+        let b1_v2 = match compile_dev_game(dev_test_options(cache, "p1"), l1_split) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile p1 split failed", e, ""); return }
+        }
+        let lib1_v2 = match GameLibrary.load(b1_v2.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("load p1 split failed", e, ""); return }
+        }
+        let pl1_v2 = match plan("{\"version\":1}", [world.ScriptActor.of("a")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan p1 v2 failed", e, ""); return }
+        }
+        // In-place JSON state hot-reload preserves live score 13, runs on_reload (+100 -> 113)!
+        fine(st1.reload(move pl1_v2, move lib1_v2))
+        std.test.assert_eq("p1 reloaded in place", state_text(mut st1, "world"), "{\"score\":113}")
+        fine(st1.step())
+        // tick 3: +3*10 + 2 = +32 => 145
+        std.test.assert_eq("p1 v2 tick 3", state_text(mut st1, "world"), "{\"score\":145}")
+        st1.run.close()
+    }
+}
+
+test "DevLink.discover compiles single .venom with enter_recorded + level() and zero manifest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-dev-discover-rec-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let p2 = "${tmp}/p2-rec"
+        assert dev_test_write("${p2}/game.json", "{\"schema\":1,\"id\":\"p2\",\"rules\":\"game\"}")
+        assert dev_test_write("${p2}/scripts/game.venom", r#"pub struct Level { pub scale: Vec<i64> }
+pub struct State { pub hits: Vec<i64>, pub total: i64 }
+pub fn level() -> Level { Level { scale: [4i64, 9i64] } }
+pub fn enter_recorded(lv: Level) -> State { State { hits: [lv.scale[0u64]], total: lv.scale[0u64] } }
+pub fn step(lv: Level, mut s: State, mut f: pe.Frame) {
+    let add = lv.scale[(f.tick.to_u64()) % lv.scale.len()]
+    s.hits.push(add)
+    s.total += add
+}
+pub fn report(_lv: Level, s: State) -> str { "{\"total\":${s.total},\"count\":${s.hits.len()}}" }
+"#)
+        let .Ok(.Some(l2)) = DevLink.discover(p2) else { assert false; return }
+        assert l2.origin == .ScriptsAuto && l2.state_mode == .Recorded && l2.level && l2.use_enter_recorded
+        let b2 = match compile_dev_game(dev_test_options(cache, "p2"), l2) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile p2 failed", e, ""); return }
+        }
+        let lib2 = match GameLibrary.load(b2.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("load p2 failed", e, ""); return }
+        }
+        assert lib2.recording_only()
+        let pl2 = match plan("{\"version\":1}", [world.ScriptActor.of("a")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan p2 failed", e, ""); return }
+        }
+        let st2 = match world.ScriptStage.start<GameLibrary>(move pl2, move lib2, 7u32) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("stage p2 failed", e, ""); return }
+        }
+        // start=4, tick1=+9 (13), tick2=+4 (17)
+        fine(st2.advance(2u32))
+        std.test.assert_eq("p2 recorded+level", state_text(mut st2, "world"), "{\"total\":17,\"count\":3}")
+        st2.run.close()
+    }
+}
+
+test "DevLink.discover handles convention packages (JSON state + venom menu), project link.json precedence, and script confinement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let tmp = "${temp_dir()}/pe-dev-discover-conv-${std.sys.Process.pid()}"
+        let cache = "${tmp}/cache"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let p3 = "${tmp}/p3-conv"
+        assert dev_test_write("${p3}/game.json", "{\"schema\":1,\"id\":\"p3\",\"rules\":\"game\"}")
+        assert dev_test_write("${p3}/ui/config.json", "{\"version\":1,\"entry\":\"venom:p3-menu\",\"initial\":{\"n\":0}}")
+        assert dev_test_write("${p3}/game/package.blood", "Package { name: \"p3-game\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+        assert dev_test_write("${p3}/game/src/game.blood", "namespace p3_game\n@derive(std.Json)\npub struct State { pub ticks: u32 = 0u32 }\npub fn step(mut s: State, mut f: pe.Frame) { s.ticks = f.tick * 2u32 }\n")
+        assert dev_test_write("${p3}/menu/package.blood", "Package { name: \"p3-menu\", caps: [], deps: [Dep { name: \"interface\", caps: [] }] }\n")
+        assert dev_test_write("${p3}/menu/src/menu.blood", "namespace p3_menu\npub fn view(_g: std.json.Value, _f: std.json.Value, _s: std.json.Value) -> Vec<interface.Piece> { [] }\npub fn handle(_e: std.json.Value, _g: std.json.Value, _f: std.json.Value, mut _s: std.json.Value) -> Vec<std.json.Value> { [] }\n")
+
+        let .Ok(.Some(l3)) = DevLink.discover(p3) else { assert false; return }
+        assert l3.origin == .ConventionPackages && l3.state_mode == .Json && !l3.level
+        assert l3.package == "p3-game" && l3.ns == "p3_game" && l3.menu_entry() == .Some("venom:p3-menu")
+        let b3 = match compile_dev_game(dev_test_options(cache, "p3"), l3) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile p3 game failed", e, ""); return }
+        }
+        let lib3 = match GameLibrary.load(b3.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("load p3 game failed", e, ""); return }
+        }
+        assert !lib3.recording_only()
+        let pl3 = match plan("{\"version\":1}", [world.ScriptActor.of("a")]) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("plan p3 failed", e, ""); return }
+        }
+        let st3 = match world.ScriptStage.start<GameLibrary>(move pl3, move lib3, 7u32) {
+            .Ok(s) => move s
+            .Err(e) => { std.test.assert_eq("stage p3 failed", e, ""); return }
+        }
+        fine(st3.advance(3u32))
+        std.test.assert_eq("p3 package json state", state_text(mut st3, "world"), "{\"ticks\":6}")
+        st3.run.close()
+
+        // Adding `<p3>/link.json` takes precedence over convention discovery (Tier 2 > Tier 3).
+        assert dev_test_write("${p3}/link.json", r#"{"game":"p3","rules":"game","package":"p3-game","namespace":"p3_game","state":"json","packages":{"p3-game":"game","p3-menu":"menu"},"menu":{"package":"p3-menu","namespace":"p3_menu"}}"#)
+        let .Ok(.Some(l3_mf)) = DevLink.discover(p3) else { assert false; return }
+        assert l3_mf.origin == .ProjectManifest && l3_mf.state_mode == .Json
+        // Directory override `DevLink.load(p3)` also loads `<p3>/link.json`.
+        let .Ok(l3_dir) = DevLink.load(p3) else { assert false; return }
+        assert l3_dir.origin == .Explicit && l3_dir.package == "p3-game"
+
+        // Confinement rejects forbidden APIs inside auto-discovered `scripts/`.
+        let p_bad = "${tmp}/p-bad"
+        assert dev_test_write("${p_bad}/game.json", "{\"schema\":1,\"id\":\"pbad\",\"rules\":\"game\"}")
+        assert dev_test_write("${p_bad}/scripts/game.venom", "@derive(std.Json)\npub struct State { pub t: u64 = 0u64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.t = std.time.now_ns() }\n")
+        assert DevLink.discover(p_bad).is_err()
+    }
+}

@@ -1,0 +1,97 @@
+/// CLI wiring tests for `pe play [project] --edit` unified 4-tier Venom auto-discovery
+/// verifying zero-env-var pass-through across single `.venom`, multi-file `scripts/`,
+/// convention `package.blood` + `venom:<pkg>` menus, project-local `link.json`,
+/// explicit `--dev-game` override, blank-project browser fallback, and confinement guards.
+namespace pe
+
+priv fn play_test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.len() > 1u64 {
+        let _ = try parts.pop()
+        let dir = std.text.join(parts, "/")
+        if !dir.is_empty() && (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+test "pe play --edit CLI auto-discovers single-file, multi-file, convention packages, and project link.json with zero env vars" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "${pe_script.temp_dir()}/pe-play-autodiscover-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // 0. Flag stripping helper preserves standard play flags while extracting --dev-game/--desktop/--browser.
+        let (stripped, dev_flag, force_desk, force_br) = pe_play_strip_extra_flags([
+            "play", "/tmp/proj", "--edit", "--width", "1280", "--height", "720", "--dev-game", "/tmp/link.json", "--desktop",
+        ])
+        assert dev_flag == .Some("/tmp/link.json") && force_desk && !force_br
+        assert stripped.len() == 7u64 && !stripped.contains("--dev-game") && !stripped.contains("--desktop")
+
+        // 1. Blank/legacy project with `--edit --headless` stays on browser live studio runtime.
+        let p_blank = "${tmp}/blank"
+        assert play_test_write("${p_blank}/game.json", "{\"schema\":1,\"id\":\"blank\",\"rules\":\"game\"}")
+        assert play_test_write("${p_blank}/scripts/game.venom", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }\n")
+        let .Ok(plan_blank) = pe_play_discover_plan(p_blank, tmp, .None, true, false, .Some(640u64), .Some(360u64), .None, false, false) else {
+            assert false; return
+        }
+        assert !plan_blank.use_desktop && plan_blank.origin.is_empty()
+
+        // 2. Single-file `.venom` (`enter_recorded` + `level()`): ZERO manifest, ZERO env var, ZERO `--dev-game` passed to player!
+        let p_single = "${tmp}/single-rec"
+        assert play_test_write("${p_single}/game.json", "{\"schema\":1,\"id\":\"single-rec\",\"rules\":\"game\"}")
+        assert play_test_write("${p_single}/scripts/game.venom", "pub struct Level { pub n: i64 }\npub struct State { pub s: i64 }\npub fn level() -> Level { Level { n: 2i64 } }\npub fn enter_recorded(lv: Level) -> State { State { s: lv.n } }\npub fn step(lv: Level, mut s: State, mut _f: pe.Frame) { s.s += lv.n }\n")
+        let .Ok(plan_single) = pe_play_discover_plan(p_single, tmp, .None, true, true, .Some(1280u64), .Some(720u64), .Some("high"), false, false) else {
+            assert false; return
+        }
+        assert plan_single.use_desktop && plan_single.origin == "scripts-auto"
+        assert plan_single.state_mode == "recorded" && plan_single.level
+        assert !plan_single.player_args.contains("--dev-game")
+        assert plan_single.player_args.contains("--size") && plan_single.player_args.contains("1280x720")
+        assert plan_single.player_args.contains("--profile") && plan_single.player_args.contains("high")
+
+        // 3. Multi-file `scripts/` (`scripts/game.venom` + `scripts/combat.venom`, JSON state): watches both files!
+        let p_multi = "${tmp}/multi-scripts"
+        assert play_test_write("${p_multi}/game.json", "{\"schema\":1,\"id\":\"multi\",\"rules\":\"game\"}")
+        assert play_test_write("${p_multi}/scripts/game.venom", "@derive(std.Json)\npub struct State { pub n: i64 = 0i64 }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += bonus() }\n")
+        assert play_test_write("${p_multi}/scripts/combat.venom", "pub fn bonus() -> i64 { 5i64 }\n")
+        let .Ok(plan_multi) = pe_play_discover_plan(p_multi, tmp, .None, true, true, .None, .None, .None, true, false) else {
+            assert false; return
+        }
+        assert plan_multi.use_desktop && plan_multi.origin == "scripts-auto" && plan_multi.state_mode == "json"
+        assert plan_multi.watched_count == 2u64 && !plan_multi.player_args.contains("--dev-game")
+
+        // 4. Convention multi-package (`game/package.blood` + `menu/package.blood` + `ui/config.json` `"entry": "venom:conv-hud"`):
+        //    ZERO `link.json`, ZERO `PE_DEV_GAME`, ZERO `--dev-game` flag!
+        let p_conv = "${tmp}/conv"
+        assert play_test_write("${p_conv}/game.json", "{\"schema\":1,\"id\":\"conv\",\"rules\":\"game\"}")
+        assert play_test_write("${p_conv}/ui/config.json", "{\"version\":1,\"entry\":\"venom:conv-hud\",\"initial\":{}}")
+        assert play_test_write("${p_conv}/game/package.blood", "Package { name: \"conv-game\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+        assert play_test_write("${p_conv}/game/src/game.blood", "namespace conv_game\npub struct State { pub n: i64 }\npub fn start() -> State { State { n: 0i64 } }\npub fn step(mut s: State, mut _f: pe.Frame) { s.n += 1i64 }\npub fn report(s: State) -> str { std.json.encode(s.n) }\n")
+        assert play_test_write("${p_conv}/menu/package.blood", "Package { name: \"conv-hud\", caps: [], deps: [Dep { name: \"interface\", caps: [] }] }\n")
+        assert play_test_write("${p_conv}/menu/src/menu.blood", "namespace conv_hud\npub fn view(_g: std.json.Value, _f: std.json.Value, _s: std.json.Value) -> Vec<interface.Piece> { [] }\npub fn handle(_e: std.json.Value, _g: std.json.Value, _f: std.json.Value, mut _s: std.json.Value) -> Vec<std.json.Value> { [] }\n")
+        let .Ok(plan_conv) = pe_play_discover_plan(p_conv, tmp, .None, true, true, .None, .None, .None, false, false) else {
+            assert false; return
+        }
+        assert plan_conv.use_desktop && plan_conv.origin == "convention-packages"
+        assert plan_conv.game_package == "conv-game" && plan_conv.menu_entry == .Some("venom:conv-hud")
+        assert !plan_conv.game_digest.is_empty() && !plan_conv.menu_digest.is_empty()
+        assert !plan_conv.player_args.contains("--dev-game")
+        let j = pe_play_plan_json(plan_conv, 0u64)
+        assert j.contains("\"runner\":\"desktop\"") && j.contains("\"origin\":\"convention-packages\"") && j.contains("\"menuEntry\":\"venom:conv-hud\"")
+
+        // 5. Project-local `link.json` takes precedence with zero env var; explicit `--dev-game` passes through cleanly.
+        assert play_test_write("${p_conv}/link.json", "{\"game\":\"conv\",\"rules\":\"game\",\"package\":\"conv-game\",\"namespace\":\"conv_game\",\"menu\":{\"package\":\"conv-hud\",\"namespace\":\"conv_hud\"},\"packages\":{\"conv-game\":\"game\",\"conv-hud\":\"menu\"}}")
+        let .Ok(plan_mf) = pe_play_discover_plan(p_conv, tmp, .None, true, true, .None, .None, .None, false, false) else {
+            assert false; return
+        }
+        assert plan_mf.origin == "project-manifest" && !plan_mf.player_args.contains("--dev-game")
+        let .Ok(plan_ov) = pe_play_discover_plan(p_conv, tmp, .Some("${p_conv}/link.json"), true, true, .None, .None, .None, false, false) else {
+            assert false; return
+        }
+        assert plan_ov.origin == "explicit" && plan_ov.player_args.contains("--dev-game")
+
+        // 6. Impure package (`caps: [.Fs]`) is rejected by `pe play` discovery before launching.
+        assert play_test_write("${p_conv}/game/package.blood", "Package { name: \"conv-game\", caps: [.Fs], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+        assert pe_play_discover_plan(p_conv, tmp, .None, true, true, .None, .None, .None, false, false).is_err()
+    }
+}
