@@ -1,0 +1,345 @@
+/// Wave W12-WIRE-5 End-to-End Compiled Venom `pe.Frame` + `pe-kits` Script Integration Tests:
+/// Compiles and executes a REAL `.venom` gameplay script importing `pe_kits` (`GameplayTag`,
+/// `TagContainer`, `TagQuery`, `AttributeSet`, `GameplayEffect`, `AbilityDef`, `AbilitySystem`)
+/// AND calling live `pe.Frame` APIs (`action_triggered`, `action_value`, `push_input_context`,
+/// `pop_input_context`, `mover_input`, `mover_mode`, `play_video`, `vote_skip_video`,
+/// `video_active`, `softbody_impulse`, `softbody_vertex_impulse`, `ecs_spawn_bound`, `ecs_count`)
+/// inside `world.Run.start_compiled`, plus rollback parity and `sdk.invoke` on synced `kits/actions`.
+namespace pe_script
+
+const W12_LIVE_KITS_VENOM: str = r#"@derive(std.Json)
+pub struct State {
+    pub initialized: bool = false
+    pub abilities: pe_kits.AbilitySystem = pe_kits.AbilitySystem.new()
+    pub casts: u32 = 0u32
+    pub tag_check_ok: bool = false
+    pub attr_set_ok: bool = false
+    pub saw_crouch_mode: bool = false
+    pub saw_video_active: bool = false
+    pub saw_video_done: bool = false
+    pub saw_ecs_count: u64 = 0u64
+    pub saw_boost_ctx: bool = false
+    pub last_power: f64 = 0.0
+    pub last_mana: f64 = 0.0
+    pub last_move_x: f32 = 0.0f32
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if !s.initialized {
+        s.initialized = true
+
+        // 1. Verify standalone `GameplayTag`, `TagContainer`, `TagQuery`, and `AttributeSet`.
+        let gt = pe_kits.GameplayTag.new("state.debuff.stunned")
+        let parent = pe_kits.GameplayTag.new("state.debuff")
+        let tc = pe_kits.TagContainer.new()
+        let _ = tc.add_tag(gt.path)
+        let q = pe_kits.TagQuery.empty()
+        q.require("state.debuff")
+        q.forbid("state.dead")
+        s.tag_check_ok = gt.is_valid() && gt.matches(parent) && q.matches(tc)
+
+        let attrs = pe_kits.AttributeSet.new()
+        attrs.define_simple("power", 10.0)
+        let _ = attrs.recalculate([pe_kits.AttributeModifier.add_flat("power", 5.0)])
+        s.attr_set_ok = attrs.get_current_or("power", 0.0) == 15.0
+
+        // 2. Configure live `AbilitySystem` stored directly in `State` (O(1) Cow + std.Json!).
+        s.abilities.define_simple_attribute("max_health", 100.0)
+        s.abilities.define_vital_attribute("health", 100.0, "max_health")
+        s.abilities.define_simple_attribute("mana", 50.0)
+        s.abilities.define_simple_attribute("power", 10.0)
+
+        let ignite = pe_kits.GameplayEffect.timed("buff.ignite", 4u32, pe_kits.StackPolicy.RefreshDuration)
+            .with_modifier(pe_kits.AttributeModifier.add_flat("power", 5.0))
+            .with_grant_tag("status.burning")
+
+        let fireball = pe_kits.AbilityDef.new("fireball")
+            .with_effect(ignite)
+        fireball.cost_attribute = .Some("mana")
+        fireball.cost_amount = 15.0
+        fireball.cooldown_ticks = 3u32
+        fireball.activation_query.forbid("state.debuff.stunned")
+        s.abilities.register_ability(move fireball)
+    }
+
+    // Read Enhanced Input (`action_value` + `action_triggered`).
+    let mv = f.action_value("move")
+    s.last_move_x = mv[0u64]
+    if f.action_triggered("cast") {
+        if s.abilities.activate_ability("fireball", f.tick) is .Ok(_) {
+            s.casts += 1u32
+            f.softbody_impulse("jelly", [150.0f32, 450.0f32, 0.0f32])
+            f.softbody_vertex_impulse("jelly", 0u32, [40.0f32, 0.0f32, 0.0f32])
+            f.push_input_context("boost_ctx", 10i32)
+        }
+    }
+    if f.action_triggered("turbo") {
+        s.saw_boost_ctx = true
+        f.pop_input_context("boost_ctx")
+    }
+
+    // Drive Mover 2.0 & read back `mover_mode`.
+    if f.tick >= 2u32 && f.tick <= 5u32 {
+        f.mover_input("hero", [0.0f32, 0.0f32, 1.0f32], 0.0f32, false, true, false)
+    }
+    if f.mover_mode("hero") == pe.MOVER_MODE_CROUCHING {
+        s.saw_crouch_mode = true
+    }
+
+    // Cutscene Video control via `play_video`, `video_active`, and `vote_skip_video`.
+    if f.tick == 6u32 {
+        f.play_video("cutscene_1")
+    }
+    if f.tick == 7u32 {
+        if f.video_active("cutscene_1") {
+            s.saw_video_active = true
+        }
+        f.vote_skip_video("cutscene_1")
+    }
+    if f.tick == 8u32 && !f.video_active("cutscene_1") {
+        s.saw_video_done = true
+    }
+
+    // Spawn an ArchetypeEcs mover bound to "drone" and observe `ecs_count`.
+    if f.tick == 2u32 {
+        f.ecs_spawn_bound("drone", [-2.0f32, 1.5f32, 0.0f32], [6.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    let cnt = f.ecs_count()
+    if cnt > s.saw_ecs_count {
+        s.saw_ecs_count = cnt
+    }
+
+    // Advance `AbilitySystem` timers / durations every tick.
+    let _ = s.abilities.step_tick(f.tick)
+    s.last_power = s.abilities.get_current_or("power", 0.0)
+    s.last_mana = s.abilities.get_current_or("mana", 0.0)
+}
+"#
+
+priv fn make_w12_kits_project() -> world.Project {
+    let game = r##"{
+        "schema": 1,
+        "id": "w12-kits-e2e",
+        "name": "W12 Kits E2E",
+        "scene": "main",
+        "seed": 77,
+        "tickLimit": 300,
+        "rules": "game",
+        "environment": {
+            "renderToggles": { "vsm": true, "megaLights": true }
+        },
+        "terrain": { "form": "flat" },
+        "videos": [
+            {
+                "id": "cutscene_1",
+                "source": "videos/cutscene_1.pev0",
+                "mode": "fullscreen",
+                "durationTicks": 90,
+                "holdInput": true,
+                "skippable": true,
+                "skipBy": "one",
+                "autoPlay": false
+            }
+        ],
+        "inputContexts": [
+            {
+                "id": "combat",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "move", "valueKind": "axis2d" },
+                    { "name": "cast", "valueKind": "digital", "triggers": ["pressed"] }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "moveX", "sourceY": "moveY" },
+                    { "action": "cast", "source": "cast" }
+                ]
+            },
+            {
+                "id": "boost_ctx",
+                "priority": 10,
+                "autoEnable": false,
+                "actions": [
+                    { "name": "turbo", "valueKind": "digital", "triggers": ["pressed"] }
+                ],
+                "mappings": [
+                    { "action": "turbo", "source": "turbo" }
+                ]
+            }
+        ],
+        "play": {
+            "physics": { "gravity": [0, -9.81, 0] },
+            "sdk": { "version": 1 }
+        }
+    }"##
+    let scene = r##"{
+        "schema": 1,
+        "scene": "main",
+        "archetypeEcs": true,
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 4, 10] },
+                    "Camera": { "target": [0, 1, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "components": {
+                    "Transform": { "translation": [0, 0.9, 0] },
+                    "Visual": { "kind": "capsule" },
+                    "Body": {
+                        "kind": "kinematic",
+                        "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
+                        "terrain": false
+                    },
+                    "Mover": { "standingHeight": 1.8, "crouchHeight": 1.1 }
+                }
+            },
+            {
+                "id": "jelly",
+                "name": "Jelly",
+                "components": {
+                    "Transform": { "translation": [3, 1.5, 0] },
+                    "SoftBody": { "preset": "rubber", "grid": [2, 2, 2], "size": [0.5, 0.5, 0.5], "substeps": 4, "iterations": 2 }
+                }
+            },
+            {
+                "id": "drone",
+                "name": "Drone",
+                "components": {
+                    "Transform": { "translation": [-2, 1.5, 0] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {}
+                }
+            }
+        ]
+    }"##
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", W12_LIVE_KITS_VENOM.clone())
+    let world.Reading { project, issues } = world.read_project_playable(texts)
+    assert issues.is_empty()
+    project
+}
+
+test "w12_real_compiled_pe_frame_script_imports_pe_kits_and_drives_all_live_systems" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        let proj = make_w12_kits_project()
+        let plan = match world.ScriptPlan.from_project_full(proj) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("from_project_full", e, ""); return }
+        }
+        let scripts = GameScripts.of(plan.config, [
+            GameFile { name: "game", text: W12_LIVE_KITS_VENOM }
+        ])
+        let built = match compile_game(options("w12-kits-e2e"), scripts) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_game", e, ""); return }
+        }
+        let lib = match GameLibrary.load(built.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load", e, ""); return }
+        }
+        let run = match world.Run.start_compiled<GameLibrary>(proj, W12_LIVE_KITS_VENOM, move lib, 77u32) {
+            .Ok(r) => move r
+            .Err(e) => { std.test.assert_eq("Run.start_compiled", e, ""); return }
+        }
+
+        let jelly_c0 = match run.softbody_centroid("jelly") { .Some(c) => c, .None => { assert false; return } }
+
+        // Tick 1: trigger Enhanced Input "cast" + "moveX" -> activates fireball in `pe_kits.AbilitySystem`,
+        // impulses softbody "jelly", and pushes "boost_ctx"!
+        assert run.input(world.Command.input("cast-1", 1u32, 0u8, "{\"cast\":1,\"moveX\":0.75}")) is .Ok(_)
+        // Tick 2: trigger "turbo" in newly pushed "boost_ctx" -> pops "boost_ctx"; mover crouches; ecs spawns bound drone!
+        assert run.input(world.Command.input("turbo-2", 2u32, 0u8, "{\"turbo\":1}")) is .Ok(_)
+        assert run.step_compiled_n(3u32) is .Ok(3u32)
+
+        let st3 = run.module.snapshot_state_json()
+        assert st3.contains("\"tag_check_ok\":true")
+        assert st3.contains("\"attr_set_ok\":true")
+        assert st3.contains("\"casts\":1")
+        assert st3.contains("\"saw_boost_ctx\":true")
+        assert st3.contains("\"last_mana\":35")
+        assert st3.contains("\"last_power\":15")
+        assert st3.contains("status.burning")
+
+        // Verify SoftBody moved upward & laterally from script impulses & ECS spawned & synced "drone"!
+        let jelly_c3 = match run.softbody_centroid("jelly") { .Some(c) => c, .None => { assert false; return } }
+        assert jelly_c3[0u64] > jelly_c0[0u64] + 0.02f32
+        assert jelly_c3[1u64] > jelly_c0[1u64] + 0.02f32
+        assert run.ecs_count() == 1u64
+
+        // Save snapshot at tick 3, step through tick 10 (covering mover crouch, video play/skip, buff expiry, ECS motion).
+        let snap3 = run.save_snapshot()
+        let d3 = run.digest()
+        assert run.step_compiled_n(7u32) is .Ok(10u32)
+
+        let st10 = run.module.snapshot_state_json()
+        assert st10.contains("\"saw_crouch_mode\":true")
+        assert st10.contains("\"saw_video_active\":true")
+        assert st10.contains("\"saw_video_done\":true")
+        assert st10.contains("\"saw_ecs_count\":1")
+        assert st10.contains("\"last_power\":10") // buff.ignite expired cleanly back to base power 10!
+
+        let .Some(drone_pose) = run.state.play.poses.get_view("drone") else { assert false; return }
+        assert drone_pose.at.translation[0u64] > -1.5f32
+        let .Some(hero_st) = run.mover_state("hero") else { assert false; return }
+        assert hero_st.view().position[2u64] > 0.05f32
+
+        // Rollback via `restore_snapshot` and re-step to tick 10 -> 100% bit-exact digest!
+        let d10 = run.digest()
+        let .Ok(rest_d3) = run.restore_snapshot(snap3) else { assert false; return }
+        std.test.assert_eq("restored digest at tick 3", rest_d3, d3)
+        assert run.step_compiled_n(7u32) is .Ok(10u32)
+        std.test.assert_eq("re-stepped compiled digest at tick 10", run.digest(), d10)
+
+        run.close_compiled()
+    }
+}
+
+test "w12_sdk_invoke_actions_rules_exposes_pe_kits_ability_and_tag_helpers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw } {
+        let cache = "${temp_dir()}/pe-w12-sdk-invoke-cache"
+        let actions_src = read_kit_file("kits/actions/rules.venom")
+        let bundle_json = read_kit_file("kits/actions/1.0.0.json")
+        assert bundle_json.contains("ability_system_new")
+        assert bundle_json.contains("pe_kits.AbilitySystem")
+
+        let libs: Vec<SdkLibraryFile> = [SdkLibraryFile { id: "actions.rules", script_id: "actions.rules", source: actions_src }]
+        let r_valid = match invoke_sdk_library(cache, libs, "actions.rules", "tag_valid", "[\"state.debuff.stunned\"]", 100_000u64) {
+            .Ok(r) => move r
+            .Err(.CompileFailed { message }) => { std.test.assert_eq("sdk.invoke compile", message, ""); return }
+            .Err(.RuntimeFailed { message }) => { std.test.assert_eq("sdk.invoke runtime", message, ""); return }
+            .Err(.Confined { message }) => { std.test.assert_eq("sdk.invoke confined", message, ""); return }
+            .Err(.NotFound { message }) => { std.test.assert_eq("sdk.invoke not_found", message, ""); return }
+            .Err(.InvalidArgs { message }) => { std.test.assert_eq("sdk.invoke args", message, ""); return }
+            .Err(.Host { message }) => { std.test.assert_eq("sdk.invoke host", message, ""); return }
+            .Err(.StepExceeded { .. }) => { std.test.assert_eq("sdk.invoke fuel", "exceeded", ""); return }
+        }
+        std.test.assert_eq("tag_valid", r_valid.result_json, "true")
+
+        let .Ok(r_match) = invoke_sdk_library(cache, libs, "actions.rules", "tag_matches", "[\"state.debuff.stunned\",\"state.debuff\"]", 100_000u64) else {
+            assert false; return
+        }
+        std.test.assert_eq("tag_matches hierarchical", r_match.result_json, "true")
+
+        let .Ok(r_no_match) = invoke_sdk_library(cache, libs, "actions.rules", "tag_matches", "[\"state.debuffed\",\"state.debuff\"]", 100_000u64) else {
+            assert false; return
+        }
+        std.test.assert_eq("tag_matches strict dot boundary", r_no_match.result_json, "false")
+
+        let .Ok(r_sys) = invoke_sdk_library(cache, libs, "actions.rules", "ability_system_new", "[]", 100_000u64) else {
+            assert false; return
+        }
+        assert r_sys.result_json.contains("\"current_tick\":0")
+
+        let .Ok(r_dig) = invoke_sdk_library(cache, libs, "actions.rules", "ability_digest", "[${r_sys.result_json}]", 100_000u64) else {
+            assert false; return
+        }
+        assert r_dig.result_json.len() == 66u64 // 64 hex chars + 2 JSON quotes
+    }
+}

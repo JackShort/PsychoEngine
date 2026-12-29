@@ -111,6 +111,10 @@ pub struct WebInputRules {
     pub menu: world.MenuQueue
     pub last_out: str
     pub last_err: str
+    /// Optional W11-3 Enhanced Input multi-seat runtime synced from browser input samples (`.None` when unused -> 0 allocs).
+    pub enhanced: Option<world.EnhancedInputSeats> = .None
+    /// Monotonic local Enhanced Input step counter advanced when `enhanced` is bound.
+    pub enhanced_tick: u32 = 0u32
 }
 
 pub fn WebInputRules.new() -> WebInputRules {
@@ -220,6 +224,10 @@ fn append_input_levels(mut jb: world.JsonBuf, levels: pe_codec.SortedMap<f64>) {
 pub fn WebInputRules.sample_json(mut r: WebInputRules, playing: bool, menu: bool, focused: bool, locked: bool, captured: bool) -> str {
     let offer = r.input.offer_captured(world.InputMoment { playing, menu, focused, locked }, captured)
     let in_play = playing && !menu && focused
+    if in_play && r.enhanced is .Some(_) {
+        let next_tick = r.enhanced_tick + 1u32
+        let _ = r.step_enhanced_from_offer(offer, next_tick, true)
+    }
     let voters = in_play && r.input.hub.seat_count() > 1u32
     let stamps = if in_play { r.input.queue.subticks() } else { pe_codec.SortedMap.new<f64>() }
     let include_ui = playing && r.menu.pending()
@@ -279,4 +287,94 @@ pub fn WebInputRules.reset(mut r: WebInputRules) {
     r.input.reset()
     r.capture = world.Modifiers.none()
     r.menu.reset()
+}
+
+/// Binds authored `game.json` `"inputContexts"` onto the browser input session (`0` allocs when empty).
+pub fn WebInputRules.bind_enhanced_contexts(mut r: WebInputRules, specs: [world.InputContextSpec]) {
+    if specs.is_empty() {
+        r.enhanced = .None
+        r.enhanced_tick = 0u32
+        return
+    }
+    let seats_n = std.num.clamp(r.input.plan.players, 1u32, world.LOCAL_SEATS)
+    r.enhanced = .Some(world.input_contexts_to_seats(specs, seats_n))
+    r.enhanced_tick = 0u32
+}
+
+/// Parses a `game.json` `"inputContexts"` JSON array/object and binds it onto the browser input session.
+pub fn WebInputRules.bind_enhanced_json(mut r: WebInputRules, contexts_json: str) -> bool {
+    let parsed = std.json.Value.parse(contexts_json) catch { _ => return false }
+    let issues = Vec.new<world.Issue>()
+    let specs = world.read_input_contexts(parsed, "inputContexts", mut issues)
+    if !issues.is_empty() {
+        r.last_err = issues[0u64].message.clone()
+        return false
+    }
+    r.bind_enhanced_contexts(specs.view_of())
+    true
+}
+
+/// Feeds a physical `world.InputOffer` through `world.ControlsState.step_enhanced_seats`.
+/// No-op returning `false` when `r.enhanced` is `.None`.
+pub fn WebInputRules.step_enhanced_from_offer(mut r: WebInputRules, offer: world.InputOffer, tick: u32, first: bool = true) -> bool {
+    let .Some(seats) = r.enhanced.take() else { return false }
+    let controls = world.ControlsState.default()
+    let _ = controls.apply_full(offer.text(first))
+    let eff_tick = if tick > 0u32 { tick } else { r.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    r.enhanced_tick = eff_tick
+    r.enhanced = .Some(move seats)
+    true
+}
+
+/// Feeds an explicit control JSON frame through `world.ControlsState.step_enhanced_seats`.
+pub fn WebInputRules.step_enhanced_json(mut r: WebInputRules, input_json: str, tick: u32) -> Result<bool, str> {
+    let .Some(seats) = r.enhanced.take() else { return .Ok(false) }
+    let controls = world.ControlsState.default()
+    let res = controls.apply_full(input_json)
+    if res is .Err(why) {
+        r.enhanced = .Some(move seats)
+        return .Err(why)
+    }
+    let eff_tick = if tick > 0u32 { tick } else { r.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    r.enhanced_tick = eff_tick
+    r.enhanced = .Some(move seats)
+    .Ok(true)
+}
+
+/// Queries the latest Enhanced Input action value for `seat` on the browser input pump.
+pub fn WebInputRules.action_value(r: WebInputRules, seat: u32, action_name: str) -> world.InputValue {
+    let .Some(seats) = r.enhanced else { return .Digital(false) }
+    match seats.get(seat) {
+        .Some(st) => st.value(action_name)
+        .None => .Digital(false)
+    }
+}
+
+/// Returns true iff Enhanced Input `action_name` fired `.Triggered` on the latest browser tick.
+pub fn WebInputRules.action_triggered(r: WebInputRules, seat: u32, action_name: str) -> bool {
+    let .Some(seats) = r.enhanced else { return false }
+    match seats.get(seat) {
+        .Some(st) => st.triggered(action_name)
+        .None => false
+    }
+}
+
+test "w12_web_input_rules_pumps_enhanced_input_seats" {
+    let rules = WebInputRules.new()
+    assert rules.bind_json(r#"{"move":false,"look":false,"bindings":[{"id":"dash","label":"Dash","action":true,"keys":["KeyE"]}]}"#)
+    assert rules.enhanced is .None
+    assert rules.bind_enhanced_json(r#"[{"id":"play","priority":0,"autoEnable":true,"actions":[{"name":"dash","valueKind":"digital","triggers":["pressed"]}],"mappings":[{"action":"dash","source":"dash"}]}]"#)
+    assert rules.enhanced is .Some(_)
+
+    assert rules.key("KeyE", true, 0u32)
+    let out1 = rules.sample_json(true, false, true, false, false)
+    assert out1.contains("\"dash\"")
+    assert rules.action_triggered(0u32, "dash")
+    assert rules.action_value(0u32, "dash").as_bool()
+
+    // Holding KeyE on the next tick does NOT re-trigger `.Pressed`!
+    let _ = rules.sample_json(true, false, true, false, false)
+    assert !rules.action_triggered(0u32, "dash")
 }

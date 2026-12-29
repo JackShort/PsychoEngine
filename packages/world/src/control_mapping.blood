@@ -81,3 +81,382 @@ pub fn ControlPlan.mapping_json(plan: ControlPlan) -> str {
     jb.push_raw("]}")
     jb.into_str()
 }
+
+// ============================================================================
+// Enhanced Input `inputContexts` JSON Parsing & `EnhancedInputSeats` Builder
+// ============================================================================
+
+priv fn parse_value_kind(raw: str, path: str, mut issues: Vec<Issue>) -> InputValueKind {
+    match raw {
+        "digital" | "Digital" | "bool" => .Digital
+        "axis1d" | "axis1D" | "Axis1D" | "1d" => .Axis1D
+        "axis2d" | "axis2D" | "Axis2D" | "2d" => .Axis2D
+        "axis3d" | "axis3D" | "Axis3D" | "3d" => .Axis3D
+        _ => {
+            issues.push(Issue { path: path.clone(), message: "expected valueKind digital, axis1d, axis2d, or axis3d" })
+            .Digital
+        }
+    }
+}
+
+priv fn parse_swizzle_order(raw: str, path: str, mut issues: Vec<Issue>) -> SwizzleOrder {
+    match raw {
+        "XYZ" | "xyz" => .XYZ
+        "XZY" | "xzy" => .XZY
+        "YXZ" | "yxz" => .YXZ
+        "YZX" | "yzx" => .YZX
+        "ZXY" | "zxy" => .ZXY
+        "ZYX" | "zyx" => .ZYX
+        _ => {
+            issues.push(Issue { path: path.clone(), message: "expected swizzle order XYZ, XZY, YXZ, YZX, ZXY, or ZYX" })
+            .XYZ
+        }
+    }
+}
+
+priv fn read_input_modifier(v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<InputModifier> {
+    if v is .Str { value } {
+        return match value {
+            "negate" | "Negate" => .Some(.Negate { x: true, y: true, z: true })
+            "negateX" => .Some(.Negate { x: true, y: false, z: false })
+            "negateY" => .Some(.Negate { x: false, y: true, z: false })
+            "negateZ" => .Some(.Negate { x: false, y: false, z: true })
+            "swizzleYXZ" | "YXZ" => .Some(.Swizzle { order: .YXZ })
+            "swizzleXZY" | "XZY" => .Some(.Swizzle { order: .XZY })
+            "swizzleYZX" | "YZX" => .Some(.Swizzle { order: .YZX })
+            "swizzleZXY" | "ZXY" => .Some(.Swizzle { order: .ZXY })
+            "swizzleZYX" | "ZYX" => .Some(.Swizzle { order: .ZYX })
+            "deadZone" | "deadzone" => .Some(.DeadZone { lower: 0.15f32, upper: 1.0f32, radial: true })
+            _ => {
+                issues.push(Issue { path: path.clone(), message: "unknown input modifier '${value}'" })
+                .None
+            }
+        }
+    }
+    let .Some(f) = Fields.of(v.clone(), path, mut issues) else { return .None }
+    let kind = if f.has("type") { f.text("type", "") } else { f.text("kind", "") }
+    let out: Option<InputModifier> = match kind {
+        "deadZone" | "deadzone" | "DeadZone" => {
+            let lower = f.within("lower", 0.15f32, 0.0f32, 1.0f32)
+            let upper = f.within("upper", 1.0f32, 0.0f32, 1.0f32)
+            let radial = f.flag("radial", true)
+            .Some(.DeadZone { lower, upper, radial })
+        }
+        "negate" | "Negate" => {
+            let x = f.flag("x", true)
+            let y = f.flag("y", true)
+            let z = f.flag("z", true)
+            .Some(.Negate { x, y, z })
+        }
+        "swizzle" | "Swizzle" => {
+            let order = parse_swizzle_order(f.text("order", "YXZ"), "${path}.order", mut f.found)
+            .Some(.Swizzle { order })
+        }
+        "scale" | "Scale" => {
+            let factor = f.triple("factor", [1.0f32, 1.0f32, 1.0f32])
+            .Some(.Scale { factor })
+        }
+        "scalar" | "Scalar" => {
+            let gain = f.number("gain", 1.0f32)
+            .Some(.Scalar { gain })
+        }
+        "responseCurve" | "ResponseCurve" | "curve" => {
+            let exponent = f.within("exponent", 1.0f32, 0.05f32, 16.0f32)
+            .Some(.ResponseCurve { exponent })
+        }
+        "clamp" | "Clamp" => {
+            let min = f.number("min", -1.0f32)
+            let max = f.number("max", 1.0f32)
+            .Some(.Clamp { min, max })
+        }
+        "smooth" | "Smooth" => {
+            let alpha = f.within("alpha", 0.25f32, 0.0f32, 1.0f32)
+            .Some(.Smooth { alpha })
+        }
+        _ => {
+            f.issue("type", "unknown input modifier '${kind}'")
+            .None
+        }
+    }
+    f.end([], mut issues)
+    out
+}
+
+priv fn read_input_modifiers(items: [std.json.Value], path: str, mut issues: Vec<Issue>) -> Vec<InputModifier> {
+    let out = Vec.with_capacity<InputModifier>(items.len())
+    for i in 0u64..items.len() {
+        if read_input_modifier(items[i], "${path}[${i}]", mut issues) is .Some(m) {
+            out.push(m)
+        }
+    }
+    out
+}
+
+priv fn read_input_trigger(v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Option<InputTrigger> {
+    if v is .Str { value } {
+        return match value {
+            "pressed" | "Pressed" => .Some(.Pressed)
+            "released" | "Released" => .Some(.Released)
+            "down" | "Down" => .Some(.Down)
+            "tap" | "Tap" => .Some(.Tap { max_ticks: 12u32 })
+            "doubleTap" | "DoubleTap" => .Some(.DoubleTap { max_tap_ticks: 12u32, max_gap_ticks: 18u32 })
+            "hold" | "Hold" => .Some(.Hold { hold_ticks: 30u32, one_shot: true })
+            "holdAndRelease" | "HoldAndRelease" => .Some(.HoldAndRelease { hold_ticks: 30u32 })
+            "pulse" | "Pulse" => .Some(.Pulse { interval_ticks: 10u32, trigger_on_start: true, max_pulses: 0u32 })
+            _ => {
+                issues.push(Issue { path: path.clone(), message: "unknown input trigger '${value}'" })
+                .None
+            }
+        }
+    }
+    let .Some(f) = Fields.of(v.clone(), path, mut issues) else { return .None }
+    let kind = if f.has("type") { f.text("type", "") } else { f.text("kind", "") }
+    let out: Option<InputTrigger> = match kind {
+        "pressed" | "Pressed" => .Some(.Pressed)
+        "released" | "Released" => .Some(.Released)
+        "down" | "Down" => .Some(.Down)
+        "hold" | "Hold" => {
+            let hold_ticks = if f.has("holdTicks") {
+                f.count("holdTicks", 30u32)
+            } else if f.has("seconds") {
+                enhanced_seconds_to_ticks(f.within("seconds", 0.5f32, 0.0f32, 60.0f32))
+            } else {
+                30u32
+            }
+            let one_shot = f.flag("oneShot", true)
+            .Some(.Hold { hold_ticks, one_shot })
+        }
+        "holdAndRelease" | "HoldAndRelease" => {
+            let hold_ticks = if f.has("holdTicks") {
+                f.count("holdTicks", 30u32)
+            } else if f.has("seconds") {
+                enhanced_seconds_to_ticks(f.within("seconds", 0.5f32, 0.0f32, 60.0f32))
+            } else {
+                30u32
+            }
+            .Some(.HoldAndRelease { hold_ticks })
+        }
+        "tap" | "Tap" => {
+            let max_ticks = if f.has("maxTicks") {
+                f.count("maxTicks", 12u32)
+            } else if f.has("maxSeconds") {
+                enhanced_seconds_to_ticks(f.within("maxSeconds", 0.2f32, 0.0f32, 10.0f32))
+            } else {
+                12u32
+            }
+            .Some(.Tap { max_ticks })
+        }
+        "doubleTap" | "DoubleTap" => {
+            let max_tap_ticks = f.count("maxTapTicks", 12u32)
+            let max_gap_ticks = f.count("maxGapTicks", 18u32)
+            .Some(.DoubleTap { max_tap_ticks, max_gap_ticks })
+        }
+        "pulse" | "Pulse" => {
+            let interval_ticks = f.count("intervalTicks", 10u32)
+            let trigger_on_start = f.flag("triggerOnStart", true)
+            let max_pulses = f.count("maxPulses", 0u32)
+            .Some(.Pulse { interval_ticks, trigger_on_start, max_pulses })
+        }
+        "chord" | "Chord" => {
+            let req = if f.has("requiredAction") { f.text("requiredAction", "") } else { f.text("action", "") }
+            if req.is_empty() {
+                f.issue("requiredAction", "chord trigger requires an action name")
+                .None
+            } else {
+                .Some(.Chord { required_action: move req })
+            }
+        }
+        _ => {
+            f.issue("type", "unknown input trigger '${kind}'")
+            .None
+        }
+    }
+    f.end([], mut issues)
+    move out
+}
+
+priv fn read_input_triggers(items: [std.json.Value], path: str, mut issues: Vec<Issue>) -> Vec<InputTrigger> {
+    let out = Vec.with_capacity<InputTrigger>(items.len())
+    for i in 0u64..items.len() {
+        if read_input_trigger(items[i], "${path}[${i}]", mut issues) is .Some(t) {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn read_input_action(move f: Fields, default_name: str, mut issues: Vec<Issue>) -> Option<InputAction> {
+    let name = if f.has("name") { f.text("name", default_name) } else if f.has("id") { f.text("id", default_name) } else { default_name.clone() }
+    if !valid_id(name) {
+        f.issue("name", "needs a valid action identifier")
+        f.leave(mut issues)
+        return .None
+    }
+    let kind_str = if f.has("valueKind") { f.text("valueKind", "digital") } else if f.has("kind") { f.text("kind", "digital") } else { "digital" }
+    let value_kind = parse_value_kind(kind_str, "${f.path}.valueKind", mut f.found)
+    let threshold = if f.has("actuationThreshold") {
+        f.within("actuationThreshold", ENHANCED_INPUT_DEFAULT_ACTUATION, 0.0f32, 1.0f32)
+    } else if f.has("threshold") {
+        f.within("threshold", ENHANCED_INPUT_DEFAULT_ACTUATION, 0.0f32, 1.0f32)
+    } else {
+        ENHANCED_INPUT_DEFAULT_ACTUATION
+    }
+    let consume_input = f.flag("consumeInput", true)
+    let mod_items = f.list("modifiers")
+    let modifiers = read_input_modifiers(mod_items.view_of(), "${f.path}.modifiers", mut f.found)
+    let trig_items = f.list("triggers")
+    let triggers = read_input_triggers(trig_items.view_of(), "${f.path}.triggers", mut f.found)
+    f.end([], mut issues)
+    .Some(InputAction {
+        name: move name
+        value_kind
+        actuation_threshold: threshold
+        consume_input
+        modifiers: move modifiers
+        triggers: move triggers
+    })
+}
+
+priv fn read_input_mapping(move f: Fields, mut issues: Vec<Issue>) -> Option<InputMapping> {
+    let action = f.text("action", "")
+    let source = if f.has("source") { f.text("source", "") } else if f.has("key") { f.text("key", "") } else { f.text("control", "") }
+    if !valid_id(action) { f.issue("action", "needs a valid action identifier") }
+    if source.is_empty() { f.issue("source", "needs a physical control or key source") }
+    let source_y = f.maybe_text("sourceY")
+    let source_z = f.maybe_text("sourceZ")
+    let consume_input = f.flag("consumeInput", true)
+    let mod_items = f.list("modifiers")
+    let modifiers = read_input_modifiers(mod_items.view_of(), "${f.path}.modifiers", mut f.found)
+    let trig_items = f.list("triggers")
+    let triggers = read_input_triggers(trig_items.view_of(), "${f.path}.triggers", mut f.found)
+    f.end([], mut issues)
+    if action.is_empty() || source.is_empty() { return .None }
+    .Some(InputMapping {
+        action: move action
+        source: move source
+        source_y: move source_y
+        source_z: move source_z
+        consume_input
+        modifiers: move modifiers
+        triggers: move triggers
+    })
+}
+
+priv fn read_one_input_context(move f: Fields, default_id: str, mut issues: Vec<Issue>) -> Option<InputContextSpec> {
+    let id = if f.has("id") { f.text("id", default_id) } else { default_id.clone() }
+    if !valid_id(id) {
+        f.issue("id", "needs a valid context identifier")
+        f.leave(mut issues)
+        return .None
+    }
+    let priority = f.whole("priority", 0i64, -1_000_000i64, 1_000_000i64).to_i32()
+    let consume_input = f.flag("consumeInput", true)
+    let block_lower = f.flag("blockLowerContexts", false)
+    let auto_enable = if f.has("autoEnable") { f.flag("autoEnable", true) } else { f.flag("enabled", true) }
+    let seat = f.maybe_count_u32("seat")
+
+    let ctx = InputMappingContext {
+        id: move id
+        consume_input
+        block_lower_contexts: block_lower
+        actions: Vec.new<InputAction>()
+        mappings: Vec.new<InputMapping>()
+    }
+
+    if f.maybe("actions") is .Some(av) {
+        match move av {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if Fields.of(items[i].clone(), "${f.path}.actions[${i}]", mut f.found) is .Some(af) {
+                        if read_input_action(move af, "", mut f.found) is .Some(act) {
+                            ctx.add_action(move act)
+                        }
+                    }
+                }
+            }
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if Fields.of(values[i].clone(), "${f.path}.actions.${keys[i]}", mut f.found) is .Some(af) {
+                        if read_input_action(move af, keys[i], mut f.found) is .Some(act) {
+                            ctx.add_action(move act)
+                        }
+                    }
+                }
+            }
+            _ => f.issue("actions", "needs a list or map of input actions")
+        }
+    }
+
+    for mf in move f.objects("mappings") {
+        if read_input_mapping(move mf, mut f.found) is .Some(mp) {
+            ctx.add_mapping(move mp)
+        }
+    }
+
+    f.end([], mut issues)
+    .Some(InputContextSpec {
+        context: move ctx
+        priority
+        auto_enable
+        seat
+    })
+}
+
+/// Parses `game.json`'s `"inputContexts"` (array or keyed map of `InputMappingContext` specs).
+pub fn read_input_contexts(v: std.json.Value, path: str, mut issues: Vec<Issue>) -> Vec<InputContextSpec> {
+    let out = Vec.new<InputContextSpec>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if Fields.of(items[i].clone(), "${path}[${i}]", mut issues) is .Some(cf) {
+                    if read_one_input_context(move cf, "", mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if Fields.of(values[i].clone(), "${path}.${keys[i]}", mut issues) is .Some(cf) {
+                    if read_one_input_context(move cf, keys[i], mut issues) is .Some(spec) {
+                        out.push(move spec)
+                    }
+                }
+            }
+        }
+        _ => issues.push(Issue { path: path.clone(), message: "needs a list or map of input contexts" })
+    }
+    out
+}
+
+/// Builds a live multi-seat `EnhancedInputSeats` plus an immutable `std.Cow<InputMappingContext>`
+/// catalog from authored `InputContextSpec` entries (`game.inputContexts`).
+pub fn build_enhanced_input_seats(
+    specs: [InputContextSpec],
+    seat_count: u32,
+) -> (EnhancedInputSeats, pe_codec.SortedMap<std.Cow<InputMappingContext>>) {
+    let seats = EnhancedInputSeats.new()
+    let catalog = pe_codec.SortedMap.new<std.Cow<InputMappingContext>>()
+    let total_seats = if seat_count == 0u32 { 1u32 } else { seat_count }
+    for i in 0u64..specs.len() {
+        let spec = specs[i]
+        let shared = std.Cow.new(spec.context.clone())
+        let _ = catalog.insert(spec.context.id.clone(), shared.clone())
+        if !spec.auto_enable { continue }
+        match spec.seat {
+            .Some(s) => seats.push_shared_context(s, shared, spec.priority)
+            .None => {
+                for s in 0u32..total_seats {
+                    seats.push_shared_context(s, shared.clone(), spec.priority)
+                }
+            }
+        }
+    }
+    (move seats, move catalog)
+}
+
+/// Convenience helper mapping `InputContextSpec` entries straight into `EnhancedInputSeats`.
+pub fn input_contexts_to_seats(specs: [InputContextSpec], seat_count: u32 = 1u32) -> EnhancedInputSeats {
+    let (seats, _) = build_enhanced_input_seats(specs, seat_count)
+    move seats
+}

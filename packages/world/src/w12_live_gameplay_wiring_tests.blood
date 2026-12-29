@@ -1,0 +1,374 @@
+/// Wave W12-WIRE-5 Live World Sim End-to-End Integration Tests:
+/// Proves that `game.json` / `scene.json` containing `videos`, `inputContexts`, `Mover`,
+/// `archetypeEcs`, `SoftBody`, and `environment.renderToggles` loads cleanly into `world.Run`,
+/// steps all 5 live systems deterministically with `Locomotion.sync_from_mover`, blocking cutscene
+/// video input-hold & skip voting, auto-synced `ArchetypeEcs`, O(1) `std.Cow` snapshots,
+/// `RunSnapshot` save/restore & `Run.seek` bit-exact parity, and zero legacy overhead!
+namespace world
+
+@derive(Copy)
+priv struct W12NoopModule {}
+
+impl GameplayModule for W12NoopModule {
+    fn abi_tag(_m: W12NoopModule) -> ScriptAbiTag {
+        ScriptAbiTag.new("w12.live.wiring", "1", SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: W12NoopModule) -> str { "w12.live.wiring" }
+    fn clone_module(_m: W12NoopModule) -> W12NoopModule { W12NoopModule {} }
+    fn snapshot_state_json(_m: W12NoopModule) -> str { "{}" }
+    fn restore_state_json(mut _m: W12NoopModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut _m: W12NoopModule, mut _ctx: HookCtx) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: W12NoopModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: W12NoopModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _hit: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: W12NoopModule, _module_name: str, mut _ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn w12_full_game_json() -> str {
+    r##"{
+        "schema": 1,
+        "id": "w12-live-wiring",
+        "name": "W12 Live Wiring",
+        "scene": "main",
+        "seed": 42,
+        "tickLimit": 600,
+        "rules": "game",
+        "environment": {
+            "renderToggles": {
+                "vsm": true,
+                "megaLights": true,
+                "hwrtTlas": true,
+                "visBinned": true,
+                "hairGroom": true,
+                "rtTranslucency": true,
+                "restirGiPt": true,
+                "hdr10Display": true,
+                "crossVendorUpscale": true
+            }
+        },
+        "terrain": { "form": "flat" },
+        "videos": [
+            {
+                "id": "intro",
+                "source": "videos/intro.pev0",
+                "mode": "fullscreen",
+                "durationTicks": 120,
+                "holdInput": true,
+                "skippable": true,
+                "skipBy": "majority",
+                "autoPlay": true
+            },
+            {
+                "id": "tv_screen",
+                "source": "videos/news.pev0",
+                "target": { "mode": "world", "entity": "tv", "materialSlot": 1 },
+                "durationTicks": 90,
+                "looping": true,
+                "holdInput": false,
+                "autoPlay": false
+            }
+        ],
+        "inputContexts": [
+            {
+                "id": "gameplay",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    {
+                        "name": "move",
+                        "valueKind": "axis2d",
+                        "modifiers": [{ "type": "deadzone", "lower": 0.1, "upper": 1.0 }]
+                    },
+                    {
+                        "name": "fire",
+                        "valueKind": "digital",
+                        "triggers": ["pressed"]
+                    }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "moveX", "sourceY": "moveY" },
+                    { "action": "fire", "source": "fire" }
+                ]
+            },
+            {
+                "id": "vehicle",
+                "priority": 10,
+                "autoEnable": false,
+                "blockLowerContexts": true,
+                "actions": [
+                    { "name": "boost", "valueKind": "digital", "triggers": ["down"] }
+                ],
+                "mappings": [
+                    { "action": "boost", "source": "boost" }
+                ]
+            }
+        ],
+        "play": {
+            "physics": { "gravity": [0, -9.81, 0] }
+        }
+    }"##
+}
+
+priv fn w12_full_scene_json() -> str {
+    r##"{
+        "schema": 1,
+        "scene": "main",
+        "archetypeEcs": true,
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "components": {
+                    "Transform": { "translation": [0, 4, 10] },
+                    "Camera": { "target": [0, 1, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "components": {
+                    "Transform": { "translation": [0, 0.9, 0] },
+                    "Visual": { "kind": "capsule" },
+                    "Body": {
+                        "kind": "kinematic",
+                        "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
+                        "terrain": false
+                    },
+                    "Mover": {
+                        "standingHeight": 1.8,
+                        "crouchHeight": 1.1,
+                        "mantleHeight": 2.0,
+                        "waterSwim": true,
+                        "climb": true,
+                        "rootMotionSync": "blended"
+                    }
+                }
+            },
+            {
+                "id": "jelly",
+                "name": "Jelly",
+                "components": {
+                    "Transform": { "translation": [3, 1.5, 0] },
+                    "SoftBody": {
+                        "preset": "rubber",
+                        "grid": [2, 2, 2],
+                        "size": [0.5, 0.5, 0.5],
+                        "substeps": 4,
+                        "iterations": 2
+                    }
+                }
+            },
+            {
+                "id": "drone",
+                "name": "Drone",
+                "components": {
+                    "Transform": { "translation": [-3, 2, 0] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {}
+                }
+            }
+        ]
+    }"##
+}
+
+test "w12_game_json_loads_all_five_systems_and_render_toggles_into_live_run_with_exact_rollback" {
+    let texts = ProjectTexts.new(w12_full_game_json())
+    let _ = texts.scenes.insert("main", w12_full_scene_json())
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    let Reading { project, issues } = read_project_playable(texts)
+    if !issues.is_empty() {
+        std.test.assert_eq("unexpected project issues", "${issues[0u64].path}: ${issues[0u64].message}", "")
+        return
+    }
+
+    // 1. Verify `environment.renderToggles` hydrated + synced shadow_mode & mega_lights
+    let .Some(rt) = project.game.environment.render_toggles else { assert false; return }
+    assert rt.vsm == .Some(true) && rt.mega_lights == .Some(true) && rt.hwrt_tlas == .Some(true)
+    assert rt.vis_binned == .Some(true) && rt.hair_groom == .Some(true) && rt.rt_translucency == .Some(true)
+    assert rt.restir_gi_pt == .Some(true) && rt.hdr10_display == .Some(true) && rt.cross_vendor_upscale == .Some(true)
+    assert project.game.environment.shadow_mode == .Vsm && project.game.environment.mega_lights
+    assert project.game.videos.len() == 2u64
+    assert project.game.input_contexts.len() == 2u64
+    assert project.scene.archetype_ecs
+
+    let .Ok(run) = Run.from_project(project, "", W12NoopModule {}) else { assert false; return }
+    assert run.state.play.render_toggles == .Some(rt)
+    assert run.softbody_count() == 1u64
+    assert run.mover_count() == 1u64
+    assert run.mover_mode("hero") == .Some(.Walking)
+    assert run.video_active("intro")
+    assert run.video_is_holding_input()
+    assert run.state.play.archetype_ecs is .Some(_) && run.state.play.ecs_auto_step
+
+    // Spawn one ECS mover and bind it to "drone" for automatic per-tick `ecs_sync_to_entities`.
+    let .Ok(ecs_ents) = run.ecs_spawn_movers(
+        [EcsVec4.new(-3.0f32, 2.0f32, 0.0f32, 1.0f32)],
+        [EcsVec4.new(6.0f32, 0.0f32, 0.0f32, 0.0f32)],
+        [EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)],
+    ) else { assert false; return }
+    run.ecs_bind_entity(ecs_ents[0u64], "drone")
+
+    // 2. While blocking fullscreen cutscene video "intro" plays, gameplay input is held!
+    assert run.input(Command.input("blocked-fire", 1u32, 0u8, "{\"fire\":1,\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.video_active("intro")
+    assert run.video_is_holding_input()
+    assert !run.action_triggered(0u32, "fire")
+
+    // 3. Multi-seat majority skip voting across 2 seats: 1 vote keeps playing, 2nd skips!
+    assert !run.vote_skip_video("intro", 0u32, 2u32)
+    assert run.video_active("intro")
+    assert run.input(Command.input("skip-p2", 2u32, 0u8, "{\"videoSkipP2\":1,\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert !run.video_active("intro")
+    assert !run.video_is_holding_input()
+    assert run.count_events("video.skipped") >= 1u64
+
+    // 4. Now gameplay input is live! Enhanced Input fires "fire" (Pressed) and "move" (Axis2D).
+    assert run.input(Command.input("live-fire", 3u32, 0u8, "{\"fire\":1,\"moveX\":0.8,\"moveY\":0.4}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.action_triggered(0u32, "fire")
+    let mv = run.action_value(0u32, "move").as_vec3()
+    assert mv.x > 0.5f32 && mv.y > 0.2f32
+
+    // 5. Mover 2.0 crouches & walks forward; SoftBody receives impulse; ECS auto-syncs "drone"!
+    let jelly_c0 = match run.softbody_centroid("jelly") { .Some(c) => c, .None => { assert false; return } }
+    assert run.apply_softbody_impulse("jelly", [150.0f32, 450.0f32, 0.0f32]) is .Ok(_)
+    for _ in 0u32..5u32 {
+        let mi = MoverInput.default()
+        mi.crouch_held = true
+        mi.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        run.set_mover_input("hero", mi)
+        assert run.step() is .Ok(_)
+    }
+    assert run.mover_mode("hero") == .Some(.Crouching)
+    let .Some(hero_st) = run.mover_state("hero") else { assert false; return }
+    assert hero_st.view().position[2u64] > 0.05f32
+    let jelly_c1 = match run.softbody_centroid("jelly") { .Some(c) => c, .None => { assert false; return } }
+    assert jelly_c1[0u64] > jelly_c0[0u64] + 0.05f32
+    assert jelly_c1[1u64] > jelly_c0[1u64] + 0.05f32
+    let .Some(drone_pose) = run.state.play.poses.get_view("drone") else { assert false; return }
+    assert drone_pose.at.translation[0u64] > -2.5f32
+
+    // 6. Save snapshot -> verify O(1) `std.Cow` sharing -> advance -> restore -> bit-exact parity!
+    let snap8 = run.save_snapshot()
+    let d8 = run.digest()
+    match (run.state.play.cutscene_video, snap8.state.play.cutscene_video) {
+        (.Some(a), .Some(b)) => assert a.shares(b)
+        _ => assert false
+    }
+    match (run.state.play.enhanced_input, snap8.state.play.enhanced_input) {
+        (.Some(a), .Some(b)) => assert a.shares(b)
+        _ => assert false
+    }
+    match (run.state.play.archetype_ecs, snap8.state.play.archetype_ecs) {
+        (.Some(a), .Some(b)) => assert a.shares(b)
+        _ => assert false
+    }
+
+    // Push blocking "vehicle" context & start world-surface video "tv_screen" on ticks 9..14.
+    assert run.push_input_context_by_id(0u32, "vehicle", .Some(10i32)) is .Ok(_)
+    assert run.play_video_by_id("tv_screen") is .Ok(_)
+    assert run.input(Command.input("veh-boost", 9u32, 0u8, "{\"fire\":1,\"boost\":1}")) is .Ok(_)
+    for _ in 0u32..6u32 {
+        let mi = MoverInput.default()
+        mi.move_dir = [1.0f32, 0.0f32, 0.0f32]
+        run.set_mover_input("hero", mi)
+        assert run.step() is .Ok(_)
+    }
+    assert run.video_active("tv_screen")
+    assert !run.video_is_holding_input() // WorldSurface video does NOT hold gameplay input!
+    assert run.action_triggered(0u32, "boost")
+    assert !run.action_triggered(0u32, "fire") // Blocked by higher-priority "vehicle" context!
+
+    let d14 = run.digest()
+    assert d14 != d8
+
+    // Restore snapshot at tick 8 and replay the exact same operations -> bit-exact digest!
+    let .Ok(rest_d8) = run.restore_snapshot(snap8) else { assert false; return }
+    std.test.assert_eq("restored digest at tick 8", rest_d8, d8)
+    assert run.push_input_context_by_id(0u32, "vehicle", .Some(10i32)) is .Ok(_)
+    assert run.play_video_by_id("tv_screen") is .Ok(_)
+    for _ in 0u32..6u32 {
+        let mi = MoverInput.default()
+        mi.move_dir = [1.0f32, 0.0f32, 0.0f32]
+        run.set_mover_input("hero", mi)
+        assert run.step() is .Ok(_)
+    }
+    std.test.assert_eq("replayed digest at tick 14 matches bit-for-bit", run.digest(), d14)
+
+    // Verify `Run.seek(0)` -> `Run.seek(4)` deterministic replay from tick 0!
+    let .Ok(d4_a) = run.seek(4u32) else { assert false; return }
+    let .Ok(d0) = run.seek(0u32) else { assert false; return }
+    assert d0 != d4_a
+    let .Ok(d4_b) = run.seek(4u32) else { assert false; return }
+    std.test.assert_eq("seek replay bit-exact", d4_b, d4_a)
+}
+
+test "w12_legacy_scene_has_zero_overhead_and_shift_origin_moves_movers" {
+    let legacy_game = r##"{"schema":1,"id":"legacy-zero","name":"Legacy","scene":"main","seed":1,"tickLimit":60,"rules":"","environment":{},"terrain":{"form":"flat"}}"##
+    let legacy_scene = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+    let texts = ProjectTexts.new(legacy_game)
+    let _ = texts.scenes.insert("main", legacy_scene)
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+    let .Ok(run) = Run.from_project(project, "", W12NoopModule {}) else { assert false; return }
+    assert run.state.play.cutscene_video is .None
+    assert run.state.play.enhanced_input is .None
+    assert run.state.play.movers is .None
+    assert run.state.play.archetype_ecs is .None
+    assert run.state.play.render_toggles is .None
+    let snap_txt = run.snapshot_json()
+    assert !snap_txt.contains("\"cutsceneVideo\"")
+    assert !snap_txt.contains("\"enhancedInput\"")
+    assert !snap_txt.contains("\"movers\"")
+    assert !snap_txt.contains("\"archetypeEcs\"")
+
+    // Also prove `shift_origin` shifts Mover 2.0 coordinates accurately.
+    let texts2 = ProjectTexts.new(w12_full_game_json())
+    let _ = texts2.scenes.insert("main", w12_full_scene_json())
+    let _ = texts2.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    let Reading { project: p2, .. } = read_project_playable(texts2)
+    let .Ok(run2) = Run.from_project(p2, "", W12NoopModule {}) else { assert false; return }
+    let .Some(h0) = run2.mover_state("hero") else { assert false; return }
+    let x0 = h0.view().position[0u64]
+    assert run2.shift_origin([100.0f32, 0.0f32, -50.0f32]) is .Ok(_)
+    let .Some(h1) = run2.mover_state("hero") else { assert false; return }
+    assert std.f32.abs((h1.view().position[0u64] - x0) - 100.0f32) < 0.001f32
+    assert std.f32.abs(h1.view().position[2u64] - (-50.0f32)) < 0.001f32
+}
+
+test "w12_mover_syncs_locomotion_during_live_run_step" {
+    let texts = ProjectTexts.new(w12_full_game_json())
+    let _ = texts.scenes.insert("main", w12_full_scene_json())
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    let Reading { project, issues } = read_project_playable(texts)
+    assert issues.is_empty()
+
+    let .Ok(run) = Run.from_project(project, "", W12NoopModule {}) else { assert false; return }
+    // Attach a `Locomotion` component onto "hero" and step with animation frozen so `locomote_unlocked`
+    // doesn't require an external GLB skeleton while `step_movers` runs live `Locomotion.sync_from_mover`.
+    run.state.play.runtime.locks = .Some(ExperimentLocks { systems: ["animation"] })
+    if run.state.play.poses.ref_of("hero") is .Some(who) {
+        let _ = run.state.play.poses.edit(who, |mut pose: ActorPose| -> () {
+            pose.set_animation(.Some(Animation { locomotion: .Some(Locomotion.default()) }))
+        })
+    }
+    let mi = MoverInput.default()
+    mi.move_dir = [0.0f32, 0.0f32, 1.0f32]
+    mi.sprint_held = true
+    run.set_mover_input("hero", mi)
+    assert run.step() is .Ok(_)
+    let .Some(pose) = run.state.play.poses.get_view("hero") else { assert false; return }
+    let .Some(anim_c) = pose.animation else { assert false; return }
+    let anim: view Animation = anim_c.view()
+    let .Some(loco) = anim.locomotion else { assert false; return }
+    assert loco.velocity[2u64] > 0.1f32
+    assert loco.request.grounded
+    assert loco.request.plant == 1.0f32
+}

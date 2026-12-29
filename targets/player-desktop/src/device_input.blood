@@ -178,6 +178,10 @@ pub struct DeviceInput {
     pub scripted_rumble: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
     /// True when pads are currently supplied by `--script` rather than physical SDL3 devices.
     pub pads_scripted: bool = false
+    /// Optional W11-3 Enhanced Input multi-seat runtime synced from physical input offers (`.None` when unused -> 0 allocs).
+    pub enhanced: Option<world.EnhancedInputSeats> = .None
+    /// Monotonic local Enhanced Input step counter advanced when `enhanced` is bound.
+    pub enhanced_tick: u32 = 0u32
 }
 
 /// `focused` is whether the window has the keyboard already.
@@ -528,8 +532,105 @@ pub fn DeviceInput.offer(mut d: DeviceInput, playing: bool, menu: bool, locked: 
             }
         }
         d.last_levels = move snap
+        if d.enhanced is .Some(_) {
+            let next_tick = d.enhanced_tick + 1u32
+            let _ = d.step_enhanced_from_offer(offer, next_tick, true)
+        }
     }
     offer
+}
+
+/// Binds authored `game.json` `"inputContexts"` onto this desktop input pump (`0` allocs when empty).
+pub fn DeviceInput.bind_enhanced_contexts(mut d: DeviceInput, specs: [world.InputContextSpec]) {
+    if specs.is_empty() {
+        d.enhanced = .None
+        d.enhanced_tick = 0u32
+        return
+    }
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    d.enhanced = .Some(world.input_contexts_to_seats(specs, seats_n))
+    d.enhanced_tick = 0u32
+}
+
+/// Replaces the desktop Enhanced Input multi-seat runtime directly.
+pub fn DeviceInput.set_enhanced_seats(mut d: DeviceInput, move seats: world.EnhancedInputSeats) {
+    d.enhanced = .Some(move seats)
+    d.enhanced_tick = 0u32
+}
+
+/// Feeds a physical `world.InputOffer` through `world.ControlsState.step_enhanced_seats`.
+/// No-op returning `false` when `d.enhanced` is `.None`.
+pub fn DeviceInput.step_enhanced_from_offer(mut d: DeviceInput, offer: world.InputOffer, tick: u32, first: bool = true) -> bool {
+    let .Some(seats) = d.enhanced.take() else { return false }
+    let controls = world.ControlsState.default()
+    let _ = controls.apply_full(offer.text(first))
+    let eff_tick = if tick > 0u32 { tick } else { d.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    d.enhanced_tick = eff_tick
+    d.enhanced = .Some(move seats)
+    true
+}
+
+/// Feeds an explicit control JSON frame (e.g. from scripted tests or replays) into `d.enhanced`.
+pub fn DeviceInput.step_enhanced_json(mut d: DeviceInput, input_json: str, tick: u32) -> Result<bool, str> {
+    let .Some(seats) = d.enhanced.take() else { return .Ok(false) }
+    let controls = world.ControlsState.default()
+    let res = controls.apply_full(input_json)
+    if res is .Err(why) {
+        d.enhanced = .Some(move seats)
+        return .Err(why)
+    }
+    let eff_tick = if tick > 0u32 { tick } else { d.enhanced_tick + 1u32 }
+    controls.step_enhanced_seats(mut seats, eff_tick)
+    d.enhanced_tick = eff_tick
+    d.enhanced = .Some(move seats)
+    .Ok(true)
+}
+
+/// Queries the latest Enhanced Input action value for `seat` on the desktop input pump.
+pub fn DeviceInput.action_value(d: DeviceInput, seat: u32, action_name: str) -> world.InputValue {
+    let .Some(seats) = d.enhanced else { return .Digital(false) }
+    match seats.get(seat) {
+        .Some(st) => st.value(action_name)
+        .None => .Digital(false)
+    }
+}
+
+/// Returns true iff Enhanced Input `action_name` fired `.Triggered` on the latest desktop tick.
+pub fn DeviceInput.action_triggered(d: DeviceInput, seat: u32, action_name: str) -> bool {
+    let .Some(seats) = d.enhanced else { return false }
+    match seats.get(seat) {
+        .Some(st) => st.triggered(action_name)
+        .None => false
+    }
+}
+
+test "w12_desktop_device_input_pumps_enhanced_input_seats" {
+    let ctx_json = r#"[{"id":"play","priority":0,"autoEnable":true,"actions":[{"name":"jump","valueKind":"digital","triggers":["pressed"]}],"mappings":[{"action":"jump","source":"jump"}]}]"#
+    let parsed = std.json.Value.parse(ctx_json) catch { _ => { assert false; return } }
+    let issues = Vec.new<world.Issue>()
+    let specs = world.read_input_contexts(parsed, "inputContexts", mut issues)
+    assert issues.is_empty() && specs.len() == 1u64
+
+    let plan = world.ControlPlan.none()
+    let chord = match world.Chord.parse("Space") { .Some(c) => move c, .None => { assert false; return } }
+    plan.bindings.push(world.Binding {
+        id: "jump", backwards: false, supplied_sign: .None, supplied_ref: .None,
+        label: "Jump", is_action: true, touch: false, keys: [move chord], mouse: .None, button: .None, stick: .None,
+    })
+    let dev = DeviceInput.new(move plan, true)
+    assert dev.enhanced is .None
+    dev.bind_enhanced_contexts(specs.view_of())
+    assert dev.enhanced is .Some(_)
+
+    dev.input.key_down("Space", world.Modifiers.none())
+    let _ = dev.offer(true, false, false)
+    assert dev.action_triggered(0u32, "jump")
+    assert dev.action_value(0u32, "jump").as_bool()
+
+    // Holding Space on the next tick does NOT re-trigger `.Pressed`!
+    let _ = dev.offer(true, false, false)
+    assert !dev.action_triggered(0u32, "jump")
 }
 
 /// Delivers one freshly emitted game rumble cue to matching local seat controllers, updating
