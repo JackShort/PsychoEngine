@@ -310,6 +310,8 @@ async function openSave(data,replay){
   finally{if(mine)replay.free()}
 }
 let mustRefresh = true, suspended = false
+// Whether the page answers `canvas` with a new one.
+let renews = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
@@ -504,12 +506,26 @@ async function navigate(mutate,beforeCommit){
 // when. Null until there is a device.
 let GpuPolicy
 let graphics=null
+// Why the worker that owned WebGPU is gone, until another canvas is in place.
+let gpuEnded=null
 // Whether this page has been offered an adapter.
 let adapterSeen=false
 // The engine decides whether a loss is recoverable, when a delayed device
 // has failed and how long the last complete image should remain on screen.
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 let hold=null,restored=null
+// WebGPU ignores calls on a lost device, so no picture would ever tell of it.
+// The loss itself starts the next connection. One that is under way sees it on
+// its own. A picture can have failed first, and then another device or the end
+// has already followed.
+function deviceLost(state,reason){
+  if(!state||state.lost)return
+  state.lost=reason
+  state.since=now()
+  work=work.then(()=>{
+    if(renderer&&graphics===state&&!suspended)throw Error('device_lost: '+state.lost)
+  }).catch(error=>recover(error,{op:'frame'}))
+}
 // Chrome throws from createBuffer when the GPU process has died and the buffer
 // should start out mapped. The renderer cannot catch that, and it would stop
 // the game's wasm instance for good. Give it memory of its own and a buffer on
@@ -520,7 +536,7 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
   adapter.requestDevice=async function(...args){
     adapterSeen=true
     const made=await request.apply(this,args),state={device:made,lost:null,since:0,failed:false}
-    made.lost.then(info=>{state.lost=`${info.reason} ${info.message}`;state.since=now()})
+    made.lost.then(info=>deviceLost(state,`${info.reason} ${info.message}`))
     return (graphics=state).device
   }
   device.createBuffer=function(desc){
@@ -581,7 +597,7 @@ async function createRenderer(){
     if(said)send('load',{amount:.66,caption:'Preparing lighting',slow:false})
   }
 }
-async function connect() {
+async function connect(lost=!!graphics?.lost) {
   const generation = nextGeneration()
   held.clear()
   failed.clear()
@@ -590,6 +606,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
+  if(lost&&renews||gpuEnded)await renewCanvas()
   const next = await createRenderer()
   if (generation !== loadGeneration) { next.free(); return }
   // The display preference survives device loss and output/profile reconnects.
@@ -666,6 +683,7 @@ async function start(data) {
   watchDevices()
   const start = now()
   output = data.canvas
+  renews = !!data.renews
   width = data.width
   height = data.height
   resolveWidth = data.resolveWidth
@@ -1449,7 +1467,8 @@ async function handle(data) {
 // told to look at its settings. `device_lost` leads to the advice to reload.
 const secondFailure=e=>(GpuPolicy.second(!!e?.unavailable,adapterSeen)?'device_lost: ':'')+message(e)
 async function recover(e,request){
-   const reason = message(e)
+   // What fails on a lost device can give any reason.
+   const reason = renderer&&graphics?.lost?'device_lost: '+graphics.lost:message(e)
    const at=performance.now()
    const action=g?GpuPolicy.recover(reason,!!e?.final,!!e?.unavailable,opened,recoveryCount,at-lastLoss):0
    if(action===1){
@@ -1464,7 +1483,7 @@ async function recover(e,request){
            // After one crash the browser offers an adapter again. Look now,
            // because a second crash would hide it.
            adapterSeen||=!!await self.navigator.gpu.requestAdapter().catch(()=>null)
-           await connect()
+           await connect(true)
            return true
        }catch(second){return fatal(secondFailure(second))}
    }
@@ -1475,7 +1494,7 @@ async function recover(e,request){
        checkpoint('recovery')
        send('recovering',{reason,tick:g.tick()})
        try{
-           await connect()
+           await connect(true)
            suspended=false
            send('recovered',{id:request.op==='quality'?request.id:undefined,quality,tick:g.tick()})
            return true
@@ -1510,10 +1529,14 @@ try{
   readWorker=search===readerURL.search
   gpuWorkerMode=search==='?gpu'
 }catch{}
-let gpuWorker=null,gpuHost=null
+// The worker that owns WebGPU, if one does, and whether another one is worth a
+// try after it failed.
+let gpuWorker=null,gpuHost=null,gpuBindings=null,gpuStarts=true
+let takeCanvas
 const gpuInbox=[]
 function startGpuWorker(bindings){
-  if(gpuWorker||typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||
+  gpuBindings=bindings
+  if(gpuWorker||!gpuStarts||typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||
      !(output instanceof OffscreenCanvas)||rendererOptions?.submitThread===false||
      typeof bindings.attachGpuSubmitWorker!=='function')return
   let worker
@@ -1525,14 +1548,31 @@ function startGpuWorker(bindings){
         adapterSeen=true
         graphics={device:{lost},lost:null,since:0,failed:false}
       },
-      onDeviceLost(reason){
-        if(graphics&&!graphics.lost){graphics.lost=reason;graphics.since=now()}
+      onDeviceLost(reason){if(worker===gpuWorker)deviceLost(graphics,reason)},
+      onWorkerLost(reason,started){
+        if(worker!==gpuWorker)return
+        console.warn(reason)
+        gpuWorker=null
+        gpuEnded=reason
+        gpuStarts=started
+        graphics??={device:{lost:Promise.resolve()},lost:null,since:0,failed:false}
+        deviceLost(graphics,reason)
       },
     })
     gpuWorker=worker
   }catch{
     worker?.terminate()
   }
+}
+// The canvas is lost with a graphics worker that had to be ended. Chrome never
+// shows one again either that was drawn on from a worker when its graphics
+// process died. Only the page can put another one in place.
+async function renewCanvas(){
+  if(!renews)throw Object.assign(Error('device_lost: The graphics worker had to be stopped, and this page has no other canvas for it.'),{final:true})
+  gpuWorker?.terminate()
+  gpuWorker=gpuEnded=null
+  output=await new Promise(resolve=>{takeCanvas=resolve;send('canvas')})
+  startGpuWorker(gpuBindings)
 }
 async function runGpuWorker(boot){
   const bindings=await import('./player.js')
@@ -1636,5 +1676,7 @@ self.onmessage=e=>{
     runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
     return
   }
+  // A recovery waits for it, and with it all other messages.
+  if(e.data.op==='canvas')return takeCanvas(e.data.canvas)
   work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))
 }

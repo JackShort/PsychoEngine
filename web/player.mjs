@@ -640,6 +640,7 @@ export class GpuPolicy {
   }
   static second(unavailable, seen) { return !!requireWasm().exports.pe_gpu_second(unavailable, seen) }
   static later(frame) { return !!requireWasm().exports.pe_gpu_later(frame) }
+  static stuck(idle) { return !!requireWasm().exports.pe_gpu_worker_stuck(idle) }
   static hold(known, found, elapsed, prior) { return requireWasm().exports.pe_gpu_hold(known,found,elapsed,prior) }
 }
 
@@ -650,11 +651,14 @@ const SHARED_UPLOAD_STEADY_CAP = 2 * 1024 * 1024
 const GPU_SYNC_SUBMITTED_SEQ = 0
 const GPU_SYNC_SUBMITTED_DRAW = 1
 const GPU_SYNC_FAILED = 2
+// Grows with every message and every part of a long picture that the worker finishes.
+const GPU_SYNC_STEPS = 3
 const GPU_POOL_SLOTS = 2
 const GPU_POOL_INIT_CMDS = 16 * 1024
 const GPU_POOL_INIT_PAY = 64 * 1024
 const GPU_BACKPRESSURE_WAIT_SLICE_MS = 50
-const GPU_BACKPRESSURE_MAX_MS = 10000
+// How often this side looks whether a worker with work comes further.
+const GPU_LOOK_MS = 1000
 
 const GPU_CAP_LIMIT_KEYS = [
   'maxTextureDimension1D',
@@ -1474,7 +1478,7 @@ function createGpuExecutor(device, options = {}) {
       const op = cmds[ip] & 0xffff
       const words = cmds[ip] >>> 16
       if (!started) seenOpcodes.add(op)
-      decoded++
+      if ((++decoded & 63) === 0) options.onStep?.()
 
       switch (op) {
         case OP.CREATE_BUFFER: {
@@ -2478,6 +2482,10 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
     else port.postMessage(msg)
   }
 
+  function step() {
+    if (sync) Atomics.add(sync, GPU_SYNC_STEPS, 1)
+  }
+
   function replyOk(rpcId, value, transfer = []) {
     post({ type: 'rpcResult', rpcId, value }, transfer)
   }
@@ -2650,6 +2658,7 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         preferredFormat: surfaceFormat,
         useAsyncPipelines: Boolean(useAsyncPipelines),
         queryLayout,
+        onStep: step,
         onCustomCompile: (ev) => {
           if (!session.closed) post({ type: 'compileEvent', sessionId, ...ev })
         },
@@ -2754,7 +2763,11 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
 
   function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return
+    step()
     switch (msg.type) {
+      case 'ping':
+        post({ type: 'pong' })
+        return
       case 'openAdapter':
         handleOpenAdapter(msg)
         return
@@ -2992,8 +3005,12 @@ const canvasGpuHosts = new WeakMap()
 
 /**
  * Attaches a persistent GPU Submit Worker to an `OffscreenCanvas` (or test port)
- * so reconnects (`quality`, `output`, `device_lost`) reuse the same worker that
- * holds the transferred `OffscreenCanvas` without neutering it.
+ * so reconnects (`quality`, `output`) reuse the same worker that holds the
+ * transferred `OffscreenCanvas` without neutering it.
+ *
+ * A worker that fails or stops responding is ended, and the canvas is gone with
+ * it. `hooks.onWorkerLost(reason, started)` tells so. Only another worker with
+ * another canvas can follow.
  */
 export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
   const existing = canvas && typeof canvas === 'object' ? canvasGpuHosts.get(canvas) : null
@@ -3009,6 +3026,10 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
   let nextRpcId = 1
   let nextSessionId = 1
   let workerDeadError = null
+  // `idle` is the time without a step while there was a session or a question,
+  // counted only while this side was awake. A computer that slept or a page
+  // that was frozen does not make the worker look stuck.
+  let watch, looked = 0, steps = 0, heard = 0, idle = 0
 
   // 2-slot ping-pong transferable ArrayBuffer pool shared across frames on this worker.
   const pool = [
@@ -3062,6 +3083,41 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
     for (const s of sessions.values()) s.onFatal(err)
   }
 
+  function end(reason) {
+    if (workerDeadError) return
+    clearInterval(watch)
+    failAll(new Error('device_lost: ' + reason))
+    worker.terminate?.()
+    host.hooks.onWorkerLost?.(reason, heard > 0)
+  }
+
+  function look() {
+    if (workerDeadError) return
+    const at = performance.now()
+    const now = heard + (sync ? Atomics.load(sync, GPU_SYNC_STEPS) : 0)
+    idle = now === steps ? idle + Math.min(at - looked, GPU_LOOK_MS) : 0
+    looked = at
+    steps = now
+    if (GpuPolicy.stuck(idle)) end('The graphics worker stopped responding.')
+  }
+
+  // A worker that only waits for the browser still answers.
+  function attend() {
+    if (watch !== undefined) return
+    looked = performance.now()
+    idle = 0
+    watch = setInterval(() => {
+      if (!sessions.size && !pendingRpcs.size) {
+        clearInterval(watch)
+        watch = undefined
+        return
+      }
+      look()
+      if (!workerDeadError) worker.postMessage({ type: 'ping' })
+    }, GPU_LOOK_MS)
+    watch.unref?.()
+  }
+
   const host = {
     worker,
     syncSab,
@@ -3071,10 +3127,12 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
     poolMetrics,
     acquireBuffers,
     recycleBuffers,
+    look,
     allocSessionId: () => nextSessionId++,
     registerSession(sessionId, handlers) {
       sessions.set(sessionId, handlers)
       host.activeSessionId = sessionId
+      attend()
     },
     unregisterSession(sessionId) {
       sessions.delete(sessionId)
@@ -3086,6 +3144,7 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
     },
     rpc(msg, transfer = []) {
       if (workerDeadError) return Promise.reject(workerDeadError)
+      attend()
       const rpcId = nextRpcId++
       return new Promise((resolve, reject) => {
         pendingRpcs.set(rpcId, { resolve, reject, sessionId: msg.sessionId ?? 0 })
@@ -3110,6 +3169,7 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
 
   bindMessagePort(worker, (msg) => {
     if (!msg || typeof msg !== 'object') return
+    heard++
     switch (msg.type) {
       case 'frameDone': {
         recycleBuffers(msg.cmdsBuf, msg.payBuf)
@@ -3181,7 +3241,7 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
       }
     }
   }, (err) => {
-    failAll(err instanceof Error ? err : new Error(String(err)))
+    end(`The graphics worker failed. ${err?.message ?? err}`)
   })
 
   // Bootstrap the worker once with the transferred OffscreenCanvas and sync SAB.
@@ -3327,15 +3387,18 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     const idx = isDraw ? GPU_SYNC_SUBMITTED_DRAW : GPU_SYNC_SUBMITTED_SEQ
     const target = isDraw ? sentDrawSeq : Math.max(0, sentSeq - 3)
     if (target <= 0) return
-    const start = typeof performance !== 'undefined' ? performance.now() : 0
+    // No message arrives meanwhile, so this also looks for progress itself.
+    let next = performance.now() + GPU_LOOK_MS
     for (;;) {
       const cur = Atomics.load(sync, idx)
       if (cur >= target) return
-      if (Atomics.load(sync, GPU_SYNC_FAILED)) {
-        if (lostError) throw lostError
-        return
+      if (lostError) throw lostError
+      if (Atomics.load(sync, GPU_SYNC_FAILED)) return
+      if (performance.now() >= next) {
+        host.look()
+        next = performance.now() + GPU_LOOK_MS
+        continue
       }
-      if (typeof performance !== 'undefined' && performance.now() - start >= GPU_BACKPRESSURE_MAX_MS) return
       Atomics.wait(sync, idx, cur, GPU_BACKPRESSURE_WAIT_SLICE_MS)
     }
   }

@@ -22,7 +22,7 @@ function player(config,initial={ready:0,total:2}){
     playerBindings,rules:new InputRules(),presentation:{startup:config},game:{},ready:false,playable:false,phase:'menu',hud:{},
     events:[],feedback:{},loads:{now:null},startup:{hidden:false},document:{body:{dataset:{phase:'loading'}}},
     commands:[],command:c=>ctx.commands.push(c),now:()=>ctx.time,firstMenuAt:undefined,replayUntil:0,
-    audio:null,mark(){},cursorSync(){},accessibility(){},settleStereo(){},surface:{focus(){}},
+    audio:null,mark(){},cursorSync(){},accessibility(){},settleStereo(){},surface:{focus(){}},shown:{show(){}},
     sample(){},presented:[],timings:[],busyCallbacks:0,stereo:null,resolution:{present(){}},cadence:{refresh:8.33}
   }
   const block=(a,b)=>host.slice(host.indexOf(a),host.indexOf(b,host.indexOf(a)))

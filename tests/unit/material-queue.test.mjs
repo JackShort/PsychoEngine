@@ -228,9 +228,10 @@ test('a renderer that loses its device ends its own attempt before another start
       GpuPolicy,self:{},pipelineBatch:()=>undefined,quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
       send:(type,data)=>sent.push({type,...data}),console:{warn:text=>warned.push(text)},message:e=>String(e?.message||e),
       setTimeout,setInterval:f=>{tick=f;return 1},clearInterval(){stopped++},Renderer:{connect},
-      base:0,width:1,height:1,scale:1,fixedProducts:true,resolveWidth:0,resolveHeight:0,reduced:()=>false,connectOptions:()=>undefined
+      base:0,width:1,height:1,scale:1,fixedProducts:true,resolveWidth:0,resolveHeight:0,reduced:()=>false,connectOptions:()=>undefined,
+      renderer:null,suspended:false,work:Promise.resolve()
     }
-    return vm.runInNewContext(runtime.slice(begin,runtime.indexOf('async function connect()'))+';({watchDevices,createRenderer})',context)
+    return vm.runInNewContext(runtime.slice(begin,runtime.indexOf('async function connect('))+';({watchDevices,createRenderer})',context)
   }
   let lose
   const lost=new Promise(resolve=>{lose=resolve})
@@ -280,6 +281,31 @@ test('a renderer that loses its device ends its own attempt before another start
   await waiting
   assert.deepEqual(sent.map(m=>m.slow),[true,false])
 })
+test('the loss of a device starts one recovery, and none for a device that was given up',async()=>{
+  const begin=runtime.indexOf('let graphics=null'),recovered=[]
+  const context={renderer:{},suspended:false,work:Promise.resolve(),now:()=>0,recover:(e,{op})=>recovered.push([e.message,op])}
+  const {open,lose}=vm.runInNewContext(runtime.slice(begin,runtime.indexOf('// Chrome throws from createBuffer',begin))+
+    ';({open:()=>graphics={lost:null,since:0},lose:deviceLost})',context)
+  const first=open()
+  lose(first,'unknown crashed')
+  lose(first,'unknown again')
+  await context.work
+  assert.deepEqual(recovered.splice(0),[['device_lost: unknown crashed','frame']])
+  // A change of quality has opened another device before the old one ends.
+  const second=open(),third=open()
+  lose(second,'destroyed')
+  await context.work
+  // It opens before the queue comes to the loss.
+  lose(third,'unknown')
+  const fourth=open()
+  await context.work
+  assert.deepEqual(recovered,[])
+  // A connection under way sees the loss itself, and after the end none follows.
+  context.suspended=true
+  lose(fourth,'unknown')
+  await context.work
+  assert.deepEqual(recovered,[])
+})
 test('two failed starts blame the graphics settings only where no adapter was offered',async()=>{
   const none=()=>Object.assign(Error('No suitable graphics adapter found; '),{unavailable:true})
   // What the player reports when it starts, or starts again, with `errors`.
@@ -289,7 +315,7 @@ test('two failed starts blame the graphics settings only where no adapter was of
     const context={
       streamPolicy,
       self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
-      GpuPolicy,performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',pause:async()=>{},
+      GpuPolicy,performance,g:{tick:()=>0},opened,renderer:null,graphics:null,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',pause:async()=>{},
       message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},saveOpening:{leave(){}},
       send:(type,data)=>{if(type==='error')reason=data.reason},connect:async()=>{throw errors[1]}
     }

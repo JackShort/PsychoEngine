@@ -2,7 +2,7 @@
 // web/support.mjs, with stand-ins for the browser globals.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {phone,webgpuIssue,explainFailure,failureText,watchViewport,outputOptions,storeOutput,watchRange} from '../../web/support.mjs'
+import {phone,webgpuIssue,explainFailure,failureText,watchViewport,outputOptions,storeOutput,watchRange,ShownCanvas} from '../../web/support.mjs'
 
 const media=matches=>()=>({matches})
 const canvas={transferControlToOffscreen(){}}
@@ -124,4 +124,46 @@ test('the output choice defaults to auto, keeps a stored mode and sends the disp
   assert.doesNotThrow(()=>watchRange(()=>{},{}))
   const blocked={get localStorage(){throw Error('denied')},matchMedia:media(false)}
   assert.deepEqual(outputOptions(blocked),{output:'auto',displayRange:'standard'},'storage refused')
+})
+
+test('another canvas takes the place of the element, which keeps its focus and pointer', t=>{
+  const page=[]
+  const node=name=>({name,style:{opacity:''},offsetLeft:4,offsetTop:8,offsetWidth:640,offsetHeight:360,
+    setAttribute(){},transferControlToOffscreen(){return name},
+    before(other){page.splice(page.indexOf(this),0,other)},remove(){page.splice(page.indexOf(this),1)}})
+  let made=0,sizes
+  const element=node('own')
+  element.ownerDocument={createElement:()=>node('canvas '+ ++made)}
+  page.push(element)
+  const globals={
+    getComputedStyle:()=>({zIndex:'3',objectFit:'contain',objectPosition:'50% 50%',borderRadius:'0px'}),
+    ResizeObserver:class{constructor(changed){sizes=this;this.changed=changed}observe(){}disconnect(){this.closed=true}},
+  }
+  for(const [name,value] of Object.entries(globals)){
+    globalThis[name]=value
+    t.after(()=>delete globalThis[name])
+  }
+  const names=()=>page.map(n=>n.name)
+  const shown=new ShownCanvas(element)
+  shown.show()
+  assert.deepEqual(names(),['own'],'nothing to show yet')
+  assert.equal(shown.renew(),'canvas 1')
+  assert.deepEqual(page.map(n=>n.style.opacity),['0',''],'the last picture stays until the new one is there')
+  shown.show()
+  assert.deepEqual(page.map(n=>n.style.opacity),['','0'])
+  assert.deepEqual({...page[0].style},{opacity:'',position:'absolute',margin:'0',pointerEvents:'none',zIndex:'3',objectFit:'contain',
+    objectPosition:'50% 50%',borderRadius:'0px',left:'4px',top:'8px',width:'640px',height:'360px'})
+  element.offsetWidth=800
+  sizes.changed()
+  assert.equal(page[0].style.width,'800px')
+  // One that never came to be shown is replaced as well.
+  shown.renew()
+  assert.equal(shown.renew(),'canvas 3')
+  assert.deepEqual(names(),['canvas 1','canvas 3','own'])
+  shown.show()
+  assert.deepEqual(names(),['canvas 3','own'])
+  shown.remove()
+  assert.deepEqual(names(),['own'])
+  assert.equal(element.style.opacity,'')
+  assert.ok(sizes.closed)
 })

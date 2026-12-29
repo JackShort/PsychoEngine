@@ -118,6 +118,7 @@ export function mount(container, options = {}) {
   const abort = new AbortController()
   const pending = new Map()
   let worker, observer, info, build, busy = false, recovering = false, active = true
+  let shown, support
   let size, manual, previous, raf, sequence = 0, nextRequest = 0, cut = true
   let resolveReady, rejectReady, closed
   const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
@@ -136,6 +137,7 @@ export function mount(container, options = {}) {
     observer?.disconnect()
     if (raf !== undefined) cancelAnimationFrame(raf)
     worker?.terminate()
+    shown?.remove()
     if (!options.canvas) canvas.remove()
     rejectReady(error)
     for (const {reject} of pending.values()) reject(error)
@@ -185,6 +187,9 @@ export function mount(container, options = {}) {
       cut = false
     } catch (e) { fail(e) }
   }
+  // Asked for before a recovery and answered after it. The newest request is
+  // still under way then.
+  const stale = data => data.sequence !== undefined && data.sequence !== sequence
   async function request(op, data) {
     // Keep frame callback writes ahead of that frame's draw in the worker queue.
     if (resolveReady) await ready
@@ -201,15 +206,19 @@ export function mount(container, options = {}) {
     if (resolveReady && options.timeout === undefined && (data.type === 'load' || data.type === 'ready'))
       allow(data.slow ? compiling : waiting)
     switch (data.type) {
+      case 'canvas':
+        renew().catch(fail)
+        return
       case 'ready':
+        shown?.show()
         if (waitDetail && data.embed !== 1) return fail('Runtime cannot report detail readiness')
         info = data
         break
       case 'skip':
-        busy = false
+        busy = busy && stale(data)
         break
       case 'frame':
-        busy = false
+        busy = busy && stale(data)
         if (resolveReady && (!waitDetail || data.detail)) {
           const failedDetail = Array.isArray(data.failedDetail) ? data.failedDetail : []
           if (waitDetail && strictDetail && failedDetail.length > 0) {
@@ -230,6 +239,7 @@ export function mount(container, options = {}) {
         options.onDeviceLost?.(data)
         break
       case 'recovered':
+        shown?.show()
         recovering = false
         quality = data.quality
         resize(manual?.width, manual?.height)
@@ -248,11 +258,21 @@ export function mount(container, options = {}) {
     schedule()
     options.onEvent?.(data)
   }
+  // The canvas is lost with its device. This module can be served from another
+  // place than the player, so what replaces it comes from there.
+  async function renew() {
+    const {ShownCanvas} = await import(support)
+    if (closed) return
+    shown ??= new ShownCanvas(canvas)
+    const surface = shown.renew()
+    worker.postMessage({op: 'canvas', canvas: surface}, [surface])
+  }
   async function start() {
     if (!canvas.transferControlToOffscreen) throw new Error('OffscreenCanvas unavailable')
     const location = await playerLocation(options.url, abort.signal)
     if (closed) return
     build = location.build
+    support = new URL('support.mjs', location.worker).href
     worker = new Worker(location.worker, {type: 'module', name: 'Psycho Engine'})
     worker.onmessage = receive
     worker.onerror = e => fail(e.message || 'Game worker failed')
@@ -265,7 +285,7 @@ export function mount(container, options = {}) {
     observer = new ResizeObserver(() => { if (!closed && !manual) resize() })
     observer.observe(container)
     const surface = canvas.transferControlToOffscreen()
-    worker.postMessage({op: 'init', build, canvas: surface, quality, ...size, scale, keep: options.keep}, [surface])
+    worker.postMessage({op: 'init', build, canvas: surface, renews: true, quality, ...size, scale, keep: options.keep}, [surface])
   }
 
   start().catch(fail)

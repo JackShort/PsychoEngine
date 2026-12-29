@@ -32,6 +32,8 @@ Use the pinned Venom compiler from `scripts/get-venom.sh`, Python 3, Node.js, Cl
 
 After the stock threaded build, run `scripts/with-env node tests/e2e/threaded-player.mjs` to compare worker results with serial simulation. On a WebGPU browser, run `scripts/with-env node tests/e2e/threaded-webgpu.mjs` to exercise drawing and simulation together. Both tests accept an optional player directory for a custom build.
 
+`tests/e2e/graphics-loss.mjs EXPORT` ends Chrome's graphics process under an exported game, ordinary or threaded, and expects the picture back after one recovery. It also lets the graphics worker fail and hang.
+
 Periodic large-scene telemetry samples up to 32 lights and 32 particle sources. See `omittedLights` and `effects.simulation.modeled.omittedSources` for the counts excluded from a sample. In large page sets the periodic geometry report marks `summary: true`. Ask for a fresh display or renderer inspection to get the full lists.
 
 ## Follow an instance

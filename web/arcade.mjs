@@ -5,10 +5,10 @@ import {afterRules,pageRules,keyFlags} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
+import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions} from './support.mjs'
 
 const $=id=>document.getElementById(id)
-const canvas=$('world'),panel=$('panel')
+const canvas=$('world'),shown=new ShownCanvas(canvas),panel=$('panel')
 const build=document.querySelector('meta[name=build]').content
 const gui=element=>element?.closest?.('input,select,button,textarea,a,dialog,[contenteditable]')
 const now=()=>performance.now()
@@ -660,6 +660,7 @@ function receive({data:d}){
       break
     case 'world':configure(d);break
     case 'ready':
+      shown.show()
       transition('ready');metrics.ready=now();metrics.load=d.metrics
       $('load').value=.92;announce('progress','Drawing the first frame');break
     case 'frame':receivedFrame(d);break
@@ -671,7 +672,8 @@ function receive({data:d}){
     case 'snapshot':store(d);break
     case 'statistics':metrics.graphics={frame:d.frame,internal:d.internal,bytes:d.bytes,gi:d.gi,profile:d.profile};break
     case 'recovering':transition('suspend');break
-    case 'recovered':transition('recover');break
+    case 'recovered':shown.show();transition('recover');break
+    case 'canvas':{const surface=shown.renew();post('canvas',{canvas:surface},[surface]);break}
     case 'skip':frameJob=null;metrics.skips++;break
     case 'level':bounded(metrics.levels,d,48);break
     case 'notice':notice(d.text);break
@@ -736,6 +738,6 @@ try{
   worker.onmessage=afterRules(e=>{try{receive(e)}catch(error){fail(error.message)}},fail)
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
-  post('init',{canvas:surface,build,arcade:startup,renderer:outputOptions()},[surface])
+  post('init',{canvas:surface,renews:true,build,arcade:startup,renderer:outputOptions()},[surface])
   requestAnimationFrame(frame)
 }catch(e){fail(e)}

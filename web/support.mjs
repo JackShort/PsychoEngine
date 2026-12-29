@@ -35,6 +35,49 @@ export function webgpuIssue(canvas,env=globalThis){
   return null
 }
 
+// Shows the game in the place of `element` beyond the life of its canvas. An
+// element gives out one canvas. That one is lost with the worker that draws on
+// it, and Chrome never shows it again after its graphics process has died.
+// The element itself stays, as the focus, the pointer, its label and all
+// listeners belong to it. It only turns invisible.
+export class ShownCanvas{
+  #element;#shown;#next;#opacity;#sizes
+  constructor(element){this.#element=element;this.#opacity=element.style.opacity}
+  // Another canvas for the worker. The last picture stays until `show`.
+  renew(){
+    this.#next?.remove()
+    const next=this.#next=this.#element.ownerDocument.createElement('canvas')
+    next.setAttribute('aria-hidden','true')
+    next.style.opacity='0'
+    this.#place(next)
+    this.#element.before(next)
+    return next.transferControlToOffscreen()
+  }
+  show(){
+    if(!this.#next)return
+    this.#shown?.remove()
+    this.#shown=this.#next
+    this.#next=null
+    this.#shown.style.opacity=this.#opacity
+    this.#element.style.opacity='0'
+    if(this.#sizes)return
+    this.#sizes=new ResizeObserver(()=>this.#place(this.#shown))
+    this.#sizes.observe(this.#element)
+    if(this.#element.parentElement)this.#sizes.observe(this.#element.parentElement)
+  }
+  remove(){
+    this.#sizes?.disconnect()
+    this.#next?.remove()
+    this.#shown?.remove()
+    this.#element.style.opacity=this.#opacity
+  }
+  #place(canvas){
+    const e=this.#element,{zIndex,objectFit,objectPosition,borderRadius}=getComputedStyle(e)
+    Object.assign(canvas.style,{position:'absolute',margin:'0',pointerEvents:'none',zIndex,objectFit,objectPosition,borderRadius,
+      left:e.offsetLeft+'px',top:e.offsetTop+'px',width:e.offsetWidth+'px',height:e.offsetHeight+'px'})
+  }
+}
+
 // Display output for Renderer.connect: the player's stored choice (auto,
 // the default, presents HDR where the display has it; sdr or hdr force a
 // mode) and whether the display has a high range, which the worker drawing

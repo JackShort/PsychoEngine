@@ -398,6 +398,14 @@ test('rendered readiness, bounded frame queue, quality, resize, device recovery 
   assert.deepEqual(lost,[7])
   assert.equal(b.callbacks.size,0)
   b.send('recovered',{quality:'compact'})
+  // A picture asked for before the loss is answered after it. That does not
+  // make room for another one.
+  const {sequence}=b.draw()
+  b.send('frame',{sequence:sequence-1})
+  b.send('skip',{sequence:sequence-1})
+  assert.equal(b.callbacks.size,0)
+  b.send('frame',{sequence})
+  assert.equal(b.callbacks.size,1)
   player.resize()
   b.host.clientWidth=350
   b.observer.notify()

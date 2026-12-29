@@ -5,10 +5,10 @@ import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
 import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,displayPreferences,ANTI_ALIASING_MODES} from './resolution.mjs'
-import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
+import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
-const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
+const surface=byId('world'),shown=new ShownCanvas(surface),startup=byId('startup'),mirror=byId('semantics')
 const loadingText=startup.textContent
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
 const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
@@ -915,12 +915,14 @@ function receive({data:d}){
    }
    case 'bindingError':bindingState={...bindingState,error:d.reason};break
    case 'ready':
+      shown.show()
       renderFeatures=d.renderFeatures||{}
       startupGate=materialGate(presentation.startup,d.earlyMaterials)
       if(startupGate?.waiting)phase='loading'
       ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed})
       if(document.hidden)loadUnseen();break
    case 'recovered':
+      shown.show()
       if(recovering)sample(recoveries,{event:'recovered',tick:d.tick,frame:sequence,quality:d.quality},8)
       resetPresentation(0);recovering=false;ready=true;busy=false;cut=true;previous=0;break
    case 'recovering':
@@ -928,6 +930,7 @@ function receive({data:d}){
       // The lost frame's tick may have committed and delivered its records.
       if(d.tick>tick)rules.clearMenu()
       cursor.release();resetInput();ready=false;busy=false;break
+   case 'canvas':{const canvas=shown.renew();send('canvas',{canvas},[canvas]);break}
    case 'error':fatal(d.reason);break
    case 'level':sample(levelMetrics,d,48);break
    case 'levelCameras':{
@@ -1007,7 +1010,9 @@ function receive({data:d}){
    // simulation carries no sequence and leaves the sampled input pending.
    case 'skip':
    case 'frame':{
-      busy=false
+      // An older picture can still be answered after a reconnect. If that made
+      // the page free, every answer from then on would be the one before.
+      if(d.sequence===undefined||d.sequence===frame?.sequence)busy=false
       settleStereo(d.sequence??stereoWait?.sequence,d.stereo)
       if(!frame||d.sequence!==frame.sequence)break
       const arrival=now()
@@ -1327,7 +1332,7 @@ try{
  }))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,build,displayInputs,renderer:outputOptions()},[canvas])
+ send('init',{canvas,renews:true,build,displayInputs,renderer:outputOptions()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

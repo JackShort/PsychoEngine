@@ -6,6 +6,7 @@
 //   4. Bounded backpressure (`inFlight <= 1`) AND real CPU-prepare / GPU-submit overlap on OS threads
 //   5. Strict FIFO ordering for resize, readbacks, capturePresented, timestamps, errorScopes, free()
 //   6. Clean `device.lost` propagation (zero hanging promises) and persistent-worker reconnect
+//   7. A worker that fails or stops responding is ended and tells why, and a slow one is left alone
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -960,5 +961,110 @@ test('painter readbacks (pumpPainterReadbacks/waitPainterReadbacks) and collectS
     workerHost.dispose()
     ch.port1.close()
     ch.port2.close()
+  }
+})
+
+// A worker whose calls take as long as `orders` says: [0] each submission in
+// ms, [1] each command in ms, [2] whether the next message throws.
+const ordersWorker = `
+  import { parentPort, workerData } from 'node:worker_threads'
+  const { createGpuSubmitWorkerHost } = await import(workerData.playerUrl)
+  const { orders } = workerData
+  const sleep = ms => { if (ms) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
+  const answer = name => {
+    if (name === 'submit') return () => sleep(Atomics.load(orders, 0))
+    if (name === 'mapAsync' || name === 'popErrorScope') return async () => null
+    if (name === 'getMappedRange') return () => new ArrayBuffer(64)
+    return () => { sleep(Atomics.load(orders, 1)); return thing }
+  }
+  const thing = new Proxy({}, { get: (_, name) => name === 'then' ? undefined : name === 'width' ? 320 : name === 'height' ? 180 : answer(name) })
+  const limits = {
+    maxTextureDimension2D: 8192, maxTextureArrayLayers: 256,
+    maxStorageBuffersPerShaderStage: 8, maxSampledTexturesPerShaderStage: 16,
+    maxColorAttachments: 8, maxBindGroups: 4, maxComputeWorkgroupStorageSize: 16384,
+    maxBufferSize: 268435456, maxStorageBufferBindingSize: 134217728,
+  }
+  const device = new Proxy({}, { get: (_, name) =>
+    name === 'then' ? undefined : name === 'features' ? new Set() : name === 'limits' ? limits :
+    name === 'lost' ? new Promise(() => {}) : name === 'queue' ? thing : answer(name) })
+  const context = { canvas: { width: 320, height: 180 }, configure() {}, unconfigure() {}, getCurrentTexture: () => thing }
+  parentPort.on('message', msg => {
+    if (Atomics.exchange(orders, 2, 0)) throw new Error('planned')
+    if (msg?.op === 'gpu-worker') createGpuSubmitWorkerHost(parentPort, { device, context, syncSab: msg.syncSab })
+  })
+`
+
+test('a submit worker that fails or stops is ended and tells why, and a slow one goes on', async () => {
+  const wasm = initSync({ module: wasmModule })
+  const native = wasm.exports
+  // The real limit is a minute.
+  let patience = 1500
+  wasm.exports = { ...native, pe_gpu_worker_stuck: idle => idle >= patience }
+  const workers = []
+  const hire = async () => {
+    const orders = new Int32Array(new SharedArrayBuffer(12)), told = []
+    const worker = new NodeWorker(ordersWorker, { eval: true, workerData: { playerUrl, orders } })
+    workers.push(worker)
+    const canvas = { width: 320, height: 180 }
+    attachGpuSubmitWorker(canvas, worker, { onWorkerLost: (...news) => told.push(news) })
+    const renderer = await Renderer.connect(canvas, 320, 180, { preferredFormat: 'bgra8unorm' })
+    renderer.draw(1 / 60)
+    await renderer.flushSubmit()
+    return { orders, told, canvas, renderer, worker }
+  }
+  const stopped = { message: 'device_lost: The graphics worker stopped responding.' }
+  try {
+    // Slow is not stuck. This picture takes longer than the patience, but its
+    // commands go on between two looks.
+    const slow = await hire()
+    const before = performance.now()
+    Atomics.store(slow.orders, 1, 12)
+    slow.renderer.draw(1 / 60)
+    slow.renderer.draw(1 / 60)
+    await slow.renderer.flushSubmit()
+    const took = performance.now() - before
+    assert.ok(took > 2 * patience, `the slow pictures took only ${Math.round(took)} ms`)
+    assert.deepEqual(slow.told, [])
+    Atomics.store(slow.orders, 1, 0)
+
+    // Stuck in a submission. The picture that waits for it throws, open
+    // questions are refused, and everything after that fails at once.
+    Atomics.store(slow.orders, 0, 1e9)
+    slow.renderer.draw(1 / 60)
+    const late = assert.rejects(slow.renderer.flushSubmit(), stopped)
+    assert.throws(() => slow.renderer.draw(1 / 60), stopped)
+    await late
+    assert.deepEqual(slow.told, [['The graphics worker stopped responding.', true]])
+    assert.throws(() => slow.renderer.draw(1 / 60), stopped)
+    await assert.rejects(Renderer.connect(slow.canvas, 320, 180, { preferredFormat: 'bgra8unorm' }), stopped)
+    slow.renderer.free()
+
+    // Nobody waits here, so only the timer can see it.
+    const idle = await hire()
+    Atomics.store(idle.orders, 0, 1e9)
+    idle.renderer.draw(1 / 60)
+    await new Promise(resolve => setTimeout(resolve, patience + 2500))
+    assert.deepEqual(idle.told, [['The graphics worker stopped responding.', true]])
+    idle.renderer.free()
+
+    // An uncaught error ends it as well.
+    patience = 60000
+    const failing = await hire()
+    Atomics.store(failing.orders, 2, 1)
+    failing.renderer.draw(1 / 60)
+    for (let i = 0; !failing.told.length && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(failing.told, [['The graphics worker failed. planned', true]])
+    assert.throws(() => failing.renderer.draw(1 / 60), { message: 'device_lost: The graphics worker failed. planned' })
+    failing.renderer.free()
+
+    // Another worker with another canvas goes on.
+    const next = await hire()
+    next.renderer.draw(1 / 60)
+    await next.renderer.flushSubmit()
+    assert.deepEqual(next.told, [])
+    next.renderer.free()
+  } finally {
+    wasm.exports = native
+    await Promise.all(workers.map(worker => worker.terminate()))
   }
 })
