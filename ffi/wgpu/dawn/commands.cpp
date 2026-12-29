@@ -263,6 +263,32 @@ DRIVER(draw_indirect, U indexed, U id, U offset) {
         j.render.DrawIndirect(*b, offset);
     return 0;
 }
+DRIVER(multi_draw_indirect, U indexed, U id, U offset, U count) {
+    RENDER;
+    if (!count)
+        return 0;
+    auto *b = c.getRef<Buffer>(id);
+    if (!b)
+        return 1;
+    const Q stride = indexed ? 20u : 16u;
+    if (count > 1048576u || Q(offset) + stride * Q(count) > b->GetSize())
+        return j.fail("multi-draw indirect range exceeds buffer size");
+    if ((c.info.features & 256u) && count > 1u) {
+        if (indexed)
+            j.render.MultiDrawIndexedIndirect(*b, offset, count);
+        else
+            j.render.MultiDrawIndirect(*b, offset, count);
+        return 0;
+    }
+    for (U i = 0; i < count; ++i) {
+        const Q at = Q(offset) + stride * Q(i);
+        if (indexed)
+            j.render.DrawIndexedIndirect(*b, at);
+        else
+            j.render.DrawIndirect(*b, at);
+    }
+    return 0;
+}
 DRIVER(dispatch, U x, U y, U z) {
     COMPUTE;
     j.compute.DispatchWorkgroups(x, y, z);

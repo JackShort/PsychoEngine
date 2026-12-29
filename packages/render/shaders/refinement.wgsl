@@ -392,6 +392,25 @@ fn assess_casters(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_inde
   choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
 }
 
+// O(1) 4-texel (2x2) quad occlusion test against the full log2 Reverse-Z min-depth pyramid.
+fn hiz_occluded(tex:texture_2d<f32>,a:vec2i,b:vec2i,limit:f32)->bool{
+  let au=vec2u(a);
+  let bu=vec2u(b);
+  let span=max(bu.x-au.x,bu.y-au.y);
+  var m=0u;
+  if span>1u{
+    m=32u-countLeadingZeros(span-1u);
+    let prev=m-1u;
+    if ((bu.x>>prev)-(au.x>>prev)<=1u)&&((bu.y>>prev)-(au.y>>prev)<=1u){m=prev;}
+  }
+  m=min(m,textureNumLevels(tex)-1u);
+  let mip_last=vec2u(textureDimensions(tex,i32(m)))-vec2u(1u);
+  let lo=vec2i(min(au>>vec2u(m),mip_last));
+  let hi=vec2i(min(bu>>vec2u(m),mip_last));
+  let z0=min(textureLoad(tex,lo,i32(m)).x,textureLoad(tex,vec2i(hi.x,lo.y),i32(m)).x);
+  let z1=min(textureLoad(tex,vec2i(lo.x,hi.y),i32(m)).x,textureLoad(tex,hi,i32(m)).x);
+  return min(z0,z1)>limit;
+}
 // Test against the minimum (farthest) Reverse-Z depth of ALL 8x8 tiles touched
 // by the current frame's prepass, including the candidate itself. Strict
 // comparison and an expanded footprint prevent culling an object by itself.
@@ -413,6 +432,9 @@ fn hidden(box:Box,clip:mat4x4f)->bool{
   let last=vec2i(textureDimensions(depth_tiles))-1;
   let a=clamp(vec2i(floor((low*f.screen.xy-1.)*.125)),vec2i(0),last);
   let b=clamp(vec2i(floor((high*f.screen.xy+1.)*.125)),vec2i(0),last);
+  if textureNumLevels(depth_tiles)>1u{
+    return hiz_occluded(depth_tiles,a,b,limit);
+  }
   if any(b-a>vec2i(16)){
     let l=a/8;
     let h=b/8;
@@ -468,9 +490,44 @@ fn classification(i:u32,flags:u32)->u32{
 // ones before it do. The software's has a mark at nodes that wait for their
 // children, and so has the sum of a block with such a node.
 var<workgroup> sizes:array<vec2u,64>;
+var<workgroup> judge_tiles:array<vec2u,8>;
 const WAITS:u32=0x80000000u;
+/*OE_SG_REF_JUDGE*/
+fn ref_judge_scan(lane:u32,size:vec2u,waits:u32)->vec3u{
+  sizes[lane]=vec2u(size.x,size.y|waits);
+  workgroupBarrier();
+  if lane<8u{
+    let base=lane*8u;
+    var sx=0u;var sy=0u;var sw=0u;
+    for(var k=0u;k<8u;k++){
+      let v=sizes[base+k];
+      sizes[base+k].x=sx;
+      sx+=v.x;
+      sy+=v.y&~WAITS;
+      sw|=v.y&WAITS;
+    }
+    judge_tiles[lane]=vec2u(sx,sy|sw);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var sx=0u;var sy=0u;var sw=0u;
+    for(var k=0u;k<8u;k++){
+      let v=judge_tiles[k];
+      judge_tiles[k].x=sx;
+      sx+=v.x;
+      sy+=v.y&~WAITS;
+      sw|=v.y&WAITS;
+    }
+    judge_tiles[0u]=vec2u(sx,sy|sw);
+  }
+  workgroupBarrier();
+  let totals=judge_tiles[0u];
+  let tile_off=select(judge_tiles[lane>>3u].x,0u,(lane>>3u)==0u);
+  return vec3u(sizes[lane].x+tile_off,totals.x,totals.y);
+}
+/*OE_SG_REF_JUDGE_END*/
 @compute @workgroup_size(64)
-fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
   let i=visited(wg,lane);
   let there=i<arrayLength(&nodes)&&nodes[min(i,arrayLength(&nodes)-1u)].mesh.z!=0u;
   var size=vec2u(0u);
@@ -486,24 +543,13 @@ fn judge(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u
       else{size.x=count+select(0u,nodes[i].tree.w>>8u,reason==2u);}
     }
   }
-  sizes[lane]=vec2u(size.x,size.y|waits);
-  workgroupBarrier();
-  if lane==0u{
-    var sum=vec2u(0u);
-    for(var j=0u;j<64u;j++){
-      let next=sizes[j];
-      sizes[j]=sum;
-      sum+=vec2u(next.x,next.y&~WAITS);
-      waits|=next.y&WAITS;
-    }
-    if i<arrayLength(&nodes){
-      let at=state_of(i);
-      choices[at].projected=sum.x;
-      choices[at].reason=sum.y|waits;
-    }
+  let scanned=ref_judge_scan(lane,size,waits/*OE_SG_ARGS*/);
+  if lane==0u&&i<arrayLength(&nodes){
+    let at=state_of(i);
+    choices[at].projected=scanned.y;
+    choices[at].reason=scanned.z;
   }
-  workgroupBarrier();
-  if there{choices[i].destination=select(sizes[lane].x,0u,size.y>0u);}
+  if there{choices[i].destination=select(scanned.x,0u,size.y>0u);}
 }
 // A segmented exclusive scan produces a stable order. Atomic allocation
 // would change triangle order on every frame, affecting derivatives when
@@ -534,12 +580,45 @@ fn mark(page:u32){
 fn request(page:u32,priority:u32){
   if page!=0u&&pages[page].y==0u{atomicMax(&feedback[FIELDS+page],priority);}
 }
+/*OE_SG_REF_RANK*/
+fn ref_rank_scan(lane:u32,local:u32,sw_local:u32)->vec3u{
+  offsets[lane]=local;
+  sw_offsets[lane]=sw_local;
+  workgroupBarrier();
+  if lane<8u{
+    let base=lane*8u;
+    var sl=0u;var ss=0u;
+    for(var k=0u;k<8u;k++){
+      let v=offsets[base+k];
+      offsets[base+k]=sl;
+      sl+=v;
+      ss+=sw_offsets[base+k];
+    }
+    judge_tiles[lane]=vec2u(sl,ss);
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var sl=0u;var ss=0u;
+    for(var k=0u;k<8u;k++){
+      let v=judge_tiles[k];
+      judge_tiles[k].x=sl;
+      sl+=v.x;
+      ss+=v.y;
+    }
+    judge_tiles[0u]=vec2u(sl,ss);
+  }
+  workgroupBarrier();
+  let totals=judge_tiles[0u];
+  let tile_off=select(judge_tiles[lane>>3u].x,0u,(lane>>3u)==0u);
+  return vec3u(offsets[lane]+tile_off,totals.x,totals.y);
+}
+/*OE_SG_REF_RANK_END*/
 @compute @workgroup_size(64)
-fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,false);}
+fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){rank(id.x,lane,false/*OE_SG_ARGS*/);}
 // The same once the depth of the first run has shown what is hidden. The colours
 // are drawn against that depth, so a placement keeps the detail it was drawn at.
 @compute @workgroup_size(64)
-fn rank_again(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,true);}
+fn rank_again(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){rank(id.x,lane,true/*OE_SG_ARGS*/);}
 // How far a level is off the surface, in pixels.
 fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
   let error=floors[draw].error[k/4][k%4];
@@ -580,7 +659,7 @@ fn foresee(@builtin(global_invocation_id) id:vec3u){
   }
   grants[draw].mode=mode;
 }
-fn rank(draw:u32,lane:u32,again:bool){
+fn rank(draw:u32,lane:u32,again:bool/*OE_SG_FN_PARAMS*/){
   let place=placements[draw];
   // What a placement that takes no part once chose does not count.
   if (place.control.y&PLACE_ACTIVE)==0u{
@@ -609,18 +688,10 @@ fn rank(draw:u32,lane:u32,again:bool){
       if (choices[k].reason&WAITS)!=0u{atomicStore(&unfinished,1u);}
     }
   }
-  offsets[lane]=local;
-  sw_offsets[lane]=sw_local;
-  workgroupBarrier();
+  let scanned=ref_rank_scan(lane,local,sw_local/*OE_SG_ARGS*/);
   if lane==0u{
-    var size=0u;
-    var sw_size=0u;
-    for(var j=0u;j<64u;j++){
-      let length=offsets[j];
-      offsets[j]=size;
-      size+=length;
-      sw_size+=sw_offsets[j];
-    }
+    var size=scanned.y;
+    var sw_size=scanned.z;
     if size+sw_size>place.span.z{size=0u;sw_size=0u;}
     let total=size+sw_size;
     // Destinations stay relative to the placement until allocate grants
@@ -721,8 +792,7 @@ fn rank(draw:u32,lane:u32,again:bool){
       if due{mark(page);}
     }
   }
-  workgroupBarrier();
-  var at=offsets[lane];
+  var at=scanned.x;
   for(var k=a;k<b;k++){
     choices[k].destination=at;
     if choices[k].flags!=0u{at+=choices[k].projected;}
@@ -740,21 +810,33 @@ var<workgroup> idle_by:atomic<u32>;
 var<workgroup> lanes:array<u32,256>;
 var<workgroup> edge:vec2u;
 fn bucket_of(g:Grant)->u32{return (g.mode>>8u)&31u;}
+var<workgroup> lane_tiles:array<u32,16>;
+/*OE_SG_SCAN256*/
 fn scan_lanes(lane:u32){
   workgroupBarrier();
-  if lane==0u{
-    var sum=0u;
-    for(var j=0u;j<256u;j++){let n=lanes[j];lanes[j]=sum;sum+=n;}
+  if lane<16u{
+    let base=lane*16u;
+    var s=0u;
+    for(var k=0u;k<16u;k++){let v=lanes[base+k];lanes[base+k]=s;s+=v;}
+    lane_tiles[lane]=s;
   }
   workgroupBarrier();
+  if lane==0u{
+    var s=0u;
+    for(var k=0u;k<16u;k++){let v=lane_tiles[k];lane_tiles[k]=s;s+=v;}
+  }
+  workgroupBarrier();
+  lanes[lane]+=lane_tiles[lane>>4u];
+  workgroupBarrier();
 }
+/*OE_SG_SCAN256_END*/
 @compute @workgroup_size(256)
-fn allocate(@builtin(local_invocation_index) lane:u32){share_out(lane,false);}
+fn allocate(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){share_out(lane,false/*OE_SG_ARGS*/);}
 // No placement asks for more than the first run gave it, so all of them fit. The
 // demand and the edge that the CPU reads stay those of the first run.
 @compute @workgroup_size(256)
-fn allocate_again(@builtin(local_invocation_index) lane:u32){share_out(lane,true);}
-fn share_out(lane:u32,again:bool){
+fn allocate_again(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){share_out(lane,true/*OE_SG_ARGS*/);}
+fn share_out(lane:u32,again:bool/*OE_SG_FN_PARAMS*/){
   let n=arrayLength(&grants);
   let block=(n+255u)/256u;
   let a=min(lane*block,n);
@@ -800,7 +882,7 @@ fn share_out(lane:u32,again:bool){
     if bucket_of(g)==cut&&(g.mode&IDLE)==0u{more+=g.wanted-g.least;}
   }
   lanes[lane]=more;
-  scan_lanes(lane);
+  scan_lanes(lane/*OE_SG_ARGS*/);
   var before=lanes[lane];
   var total=0u;
   for(var e=a;e<b;e++){
@@ -825,7 +907,7 @@ fn share_out(lane:u32,again:bool){
   }
   workgroupBarrier();
   lanes[lane]=total;
-  scan_lanes(lane);
+  scan_lanes(lane/*OE_SG_ARGS*/);
   var first=lanes[lane];
   if lane==255u{
     copies[0]=(first+total+COPIED-1u)/COPIED;

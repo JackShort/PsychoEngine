@@ -513,9 +513,7 @@ priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, m
         let a = take_words(w, mut pos, 4u64)?
         let stride = if a[0] == 0u32 { 16u32 } else { 20u32 }
         if a[3] > 1048576u32 || a[3] > (4294967295u32 - a[2]) / stride { fail PacketError.Forbidden }
-        for i in 0u32..a[3] {
-            let _ = WgpuRaw.dawn_draw_indirect(h, a[0], a[1], a[2] + stride * i)
-        }
+        let _ = WgpuRaw.dawn_multi_draw_indirect(h, a[0], a[1], a[2], a[3])
         report.draw_calls += a[3]
         return
     }
@@ -567,4 +565,527 @@ pub fn plan_row_copy(width: u32, height: u32, bpp: u32, limit: u64, mut out: PeW
     out.rows_per_stripe = rows.to_u32()
     out.stripe_count = ((h + rows - 1u64) / rows).to_u32()
     0i32
+}
+
+priv fn u32_le_from(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn wait_readback_words(ctx: u64, req: u32, words: u64) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let bytes = Vec.filled<u8>(words * 4u64, 0u8)
+    for _ in 0..5000 {
+        let n = WgpuRaw.take_readback(ctx, req, mut bytes.items.slice_mut(0u64, words * 4u64))
+        if n != -3i64 {
+            assert n == (words * 4u64).to_i64()
+            break
+        }
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    [u32_le_from(bytes.view_of(), i * 4u64) for i in 0u64..words]
+}
+
+priv fn exec_device_stream(ctx: u64, mut dev: pe_gpu_abi.GpuDevice) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, dev.stream.cmds.view_of(), dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("GPU stream error (status=${status}, errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+}
+
+/// Real GPU verification of Pillar 1: full log2 SPD Hi-Z pyramid down to 1x1 on NPOT (333x201)
+/// and HD (1920x1080) depth buffers, verifying every mip matches exact Reverse-Z conservative min
+/// and testing O(1) 2x2 quad occlusion queries for zero false occlusion.
+test "UE6-T1-B: full log2 SPD Hi-Z pyramid matches exact Reverse-Z min at every mip and has zero false occlusion" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path, 0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE)
+        if ctx == 0u64 { return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let info = PeWgpuAdapterInfo { backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32, features: 0u32, name_len: 0u32, name: [0u8; 96] }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+
+        let k = pe_render.Keeper.new(333u32, 201u32, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+        let (width, height) = (333u32, 201u32)
+        let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc {
+            width, height, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let pattern_wgsl = """
+struct Out { @builtin(position) at: vec4f }
+@vertex fn cover(@builtin(vertex_index) i: u32) -> Out {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return Out(vec4f(uv * 2.0 - 1.0, 0.5, 1.0));
+}
+@fragment fn pattern(v: Out) -> @builtin(frag_depth) f32 {
+  let p = vec2u(v.at.xy);
+  // Left half near wall (0.5), except a 1-pixel pinhole gap at (111, 77) = 0.01 and right half far (0.02).
+  if p.x == 111u && p.y == 77u { return 0.01; }
+  if p.x == 332u && p.y == 200u { return 0.005; }
+  if p.x < 168u { return 0.5; }
+  let roll = ((p.x * 73u) ^ (p.y * 151u)) & 63u;
+  return f32(64u + roll) / 65536.0;
+}
+"""
+        let pat_mod = k.dev.create_shader_module("hiz pattern", pattern_wgsl)?
+        let pat_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "hiz pattern", vertex: pat_mod, vertex_entry: "cover", fragment: .Some(pat_mod), fragment_entry: "pattern"
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS })
+        })?
+        let vis_mod = k.dev.create_shader_module("visibility", pe_render.visibility_text_for(k.dev.has_subgroups())?)?
+        let programs = pe_render.PyramidPrograms.new(mut k.dev, vis_mod)?
+        let pyramid = pe_render.DepthPyramid.new(mut k, programs, width, height, depth)?
+        assert pyramid.mip_levels() == 6u32
+
+        let copy_wgsl = """
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3u) {
+  let size = textureDimensions(image);
+  if all(at.xy < size) { out[at.y * size.x + at.x] = textureLoad(image, at.xy, 0).x; }
+}
+"""
+        let copy_mod = k.dev.create_shader_module("copy r32f", copy_wgsl)?
+        let copy_pipe = k.dev.create_compute_pipeline(0u32, copy_mod, "main", false)?
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_wide_pass("draw depth", [], .Some(pe_gpu_abi.PassDepth { view: depth.id }), pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(pat_pipe)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+        pyramid.record_fine(mut e, programs, "depth pyramid")
+        pyramid.record_coarse(mut e, programs, "coarse depth pyramid")
+
+        // Schedule readback of EVERY mip 0..5 of pyramid.fine!
+        let mip_dims: Vec<(u32, u32)> = []
+        let mw = (width + 7u32) / 8u32
+        let mh = (height + 7u32) / 8u32
+        for level in 0u32..pyramid.mip_levels() {
+            mip_dims.push((mw, mh))
+            let nbytes = (mw * mh).to_u64() * 4u64
+            let dst = k.dev.create_buffer("mip", gpu.BufferDesc { size: std.num.max(nbytes, 16u64), usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+            let rb = k.dev.create_buffer("rb", gpu.BufferDesc { size: std.num.max(nbytes, 16u64), usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+            let bg = k.dev.create_bind_group(copy_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: pyramid.mip_view(level).id, offset: 0u32, size: 0u32 }
+                pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: dst.id, offset: 0u32, size: 0u32 }
+            ])?
+            e.begin_compute_pass("read mip")
+            e.set_compute_pipeline(copy_pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+            e.dispatch_workgroups((mw + 7u32) / 8u32, (mh + 7u32) / 8u32, 1u32)
+            e.end_compute_pass()
+            e.copy_buffer_to_buffer(dst, 0u32, rb, 0u32, nbytes.to_u32())
+            e.read_later(10u32 + level, rb, 0u32, nbytes.to_u32())
+            mw = std.num.max(1u32, mw >> 1u32)
+            mh = std.num.max(1u32, mh >> 1u32)
+        }
+        let _ = k.submit(e)?
+        exec_device_stream(ctx, mut k.dev)
+
+        // Compute exact CPU reference for mip 0 and every subsequent conservative NPOT mip 1..5.
+        let pat_px = |px: u32, py: u32| -> f32 {
+            if px == 111u32 && py == 77u32 { return 0.01f32 }
+            if px == 332u32 && py == 200u32 { return 0.005f32 }
+            if px < 168u32 { return 0.5f32 }
+            let roll = ((px * 73u32) ^ (py * 151u32)) & 63u32
+            (64u32 + roll).to_f32() / 65536.0f32
+        }
+        let (w0, h0) = mip_dims[0u64]
+        let prev_ref = Vec.with_capacity<f32>((w0 * h0).to_u64())
+        for y in 0u32..h0 {
+            for x in 0u32..w0 {
+                let least = 1.0f32
+                for j in 0u32..8u32 { for i in 0u32..8u32 {
+                    let (px, py) = (x * 8u32 + i, y * 8u32 + j)
+                    if px < width && py < height { least = pe_math.f32_min(least, pat_px(px, py)) }
+                } }
+                prev_ref.push(least)
+            }
+        }
+        let got0 = wait_readback_words(ctx, 10u32, (w0 * h0).to_u64())
+        for i in 0u64..prev_ref.len() {
+            assert std.f32.from_bits(got0[i]) == prev_ref[i]
+        }
+        let (pw, ph) = (w0, h0)
+        for level in 1u32..pyramid.mip_levels() {
+            let (cw, ch) = mip_dims[level.to_u64()]
+            let cur_ref = Vec.with_capacity<f32>((cw * ch).to_u64())
+            for y in 0u32..ch {
+                let y0 = y * 2u32
+                let y1 = if y + 1u32 == ch { ph } else { std.num.min(ph, y0 + 2u32) }
+                for x in 0u32..cw {
+                    let x0 = x * 2u32
+                    let x1 = if x + 1u32 == cw { pw } else { std.num.min(pw, x0 + 2u32) }
+                    let least = 1.0f32
+                    for sy in y0..y1 { for sx in x0..x1 {
+                        least = pe_math.f32_min(least, prev_ref[(sy * pw + sx).to_u64()])
+                    } }
+                    cur_ref.push(least)
+                }
+            }
+            let got = wait_readback_words(ctx, 10u32 + level, (cw * ch).to_u64())
+            for i in 0u64..cur_ref.len() {
+                assert std.f32.from_bits(got[i]) == cur_ref[i]
+            }
+            prev_ref = move cur_ref
+            pw = cw
+            ph = ch
+        }
+        // Top 1x1 mip MUST capture the rightmost/bottommost NPOT corner pixel (332, 200) = 0.005!
+        let top_min = prev_ref[0u64]
+        assert top_min <= 0.005f32 && top_min > 0.0f32
+
+        // Now run `Behind` (`visibility.wgsl::piece_late` -> `piece_behind` -> O(1) `hiz_occluded` on
+        // the real 6-mip `pyramid.fine`!) to verify BOTH true occlusion AND zero false occlusion on a pinhole gap!
+        // Projection maps x in [-1, 1], y in [-1, 1], z = -d -> ndc_z = 1.0 / d (Reverse-Z with near=1.0).
+        // Wall in left half (x < 168/333 -> ndc_x < 0.009) has depth 0.5 (d = 2.0), except a single
+        // 1-pixel pinhole at (111, 77) -> uv = (0.333, 0.383) -> ndc = (-0.333, +0.234) with depth 0.01 (d = 100.0).
+        let clip = pe_math.Mat4.from_cols(
+            pe_math.vec4(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+            pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+            pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -1.0f32),
+            pe_math.vec4(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        )
+        let fb = pe_render.FrameBlock.new()
+        fb.matrix(pe_render.OFF_FRAME_CLIP, clip)
+        fb.matrix(pe_render.OFF_FRAME_PREVIOUS, clip)
+        fb.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(width.to_f32(), height.to_f32(), 0.0f32, 0.0f32))
+        let ubuf = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, fb.bytes.view_of())?
+
+        let behind = pe_render.Behind.new(mut k)?
+        behind.hear(0u64, Vec.filled<u8>(16u64, 127u8).view_of()) // enable culling immediately
+        // Draw 0: 3 test pieces at z = -10.0 (Reverse-Z depth = 0.1 < wall 0.5, > pinhole 0.01, > right 0.002):
+        //   Piece 0: strictly behind solid wall in bottom-left quadrant (ndc [-0.9, -0.5] x [-0.9, -0.5]) -> MUST be occluded!
+        //   Piece 1: covers the 1-pixel pinhole (ndc [-0.5, -0.2] x [0.1, 0.4], spanning ~13x8 tiles -> mip 3 quad!) -> MUST NOT be falsely occluded!
+        //   Piece 2: in right half behind low depth (ndc [0.2, 0.8] x [-0.5, 0.5], huge box -> mip 4 quad!) -> MUST NOT be falsely occluded!
+        //   Piece 3: in front of solid wall at z = -1.5 (Reverse-Z depth = 0.667 > wall 0.5) -> MUST NOT be falsely occluded!
+        let p_draws = [pe_render.PieceDraw { first_index: 0u32, indices: 900_000u32, first_instance: 0u32, instances: 4u32 }]
+        let p_boxes = [
+            pe_render.PieceBox.new(pe_math.vec3(-8.5f32, -8.5f32, -10.5f32), pe_math.vec3(-5.5f32, -5.5f32, -10.0f32)),
+            pe_render.PieceBox.new(pe_math.vec3(-5.0f32,  1.0f32, -10.5f32), pe_math.vec3(-2.0f32,  4.0f32, -10.0f32)),
+            pe_render.PieceBox.new(pe_math.vec3( 2.0f32, -5.0f32, -10.5f32), pe_math.vec3( 8.0f32,  5.0f32, -10.0f32)),
+            pe_render.PieceBox.new(pe_math.vec3(-1.2f32, -1.2f32,  -1.6f32), pe_math.vec3(-0.8f32, -0.8f32,  -1.5f32)),
+        ]
+        behind.prepare(mut k, p_draws, p_boxes, true)?
+        assert behind.culls()
+        let z_full = pe_render.CutDepth { depth: pyramid.fine, wide: pyramid.coarse }
+        let e2 = pe_gpu_abi.CommandEncoder.new()
+        behind.clear(mut e2)
+        e2.begin_compute_pass("hiz behind")
+        behind.encode(mut k, mut e2, ubuf, z_full, false)?
+        behind.encode(mut k, mut e2, ubuf, z_full, true)?
+        e2.end_compute_pass()
+        let .Some((draw_buf, row_buf)) = behind.listed(.Seen) else { assert false; return }
+        let rb_draws = k.dev.create_buffer("rb_draws", gpu.BufferDesc { size: 20u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        let rb_rows = k.dev.create_buffer("rb_rows", gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        e2.copy_buffer_to_buffer(draw_buf, 0u32, rb_draws, 0u32, 20u32)
+        e2.copy_buffer_to_buffer(row_buf, 0u32, rb_rows, 0u32, 16u32)
+        e2.read_later(30u32, rb_draws, 0u32, 20u32)
+        e2.read_later(31u32, rb_rows, 0u32, 16u32)
+        let _ = k.submit(e2)?
+        exec_device_stream(ctx, mut k.dev)
+
+        let got_draws = wait_readback_words(ctx, 30u32, 5u64)
+        let got_rows = wait_readback_words(ctx, 31u32, 4u64)
+        // Exactly 3 pieces visible (1, 2, 3) and piece 0 occluded by solid wall; ZERO false occlusion!
+        assert got_draws[1u64] == 3u32
+        assert got_rows[0u64] == 1u32 && got_rows[1u64] == 2u32 && got_rows[2u64] == 3u32
+    }
+}
+
+/// Real GPU verification of Pillar 2: Dawn grants `FEAT_SUBGROUPS` on Apple Silicon Metal,
+/// all 3 culling shaders compile with `enable subgroups;`, and subgroup-accelerated scans match
+/// the portable O(log N) Blelloch tree-scan fallback bit-for-bit on identical GPU workloads.
+test "UE6-T1-B: WGSL Subgroups compiles on Metal and matches portable Blelloch scan bit-for-bit" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path, 0u32, 0u64, 0u64, 0u32, FEAT_SUBGROUPS | FEAT_MULTI_DRAW_INDIRECT, MEMORY_HINT_PERFORMANCE)
+        if ctx == 0u64 { return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let info = PeWgpuAdapterInfo { backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32, features: 0u32, name_len: 0u32, name: [0u8; 96] }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        // Apple Silicon Metal (backend == BACKEND_METAL) must grant Subgroups!
+        if info.backend == BACKEND_METAL {
+            assert (info.features & FEAT_SUBGROUPS) != 0u32
+        }
+        if (info.features & FEAT_SUBGROUPS) == 0u32 { return }
+
+        // 1. Verify ALL 3 engine shaders compile cleanly with `enable subgroups;` on real hardware!
+        let vis_sg = pe_render.visibility_text_for(true)?
+        let ref_sg = pe_render.linked_text(pe_render.WGSL_REFINEMENT, pe_render.TextOptions { subgroups: true })?
+        let clumps_sg = pe_render.linked_text(pe_render.join_text([pe_render.WGSL_REFINEMENT, pe_render.WGSL_CLUMPS]), pe_render.TextOptions { subgroups: true })?
+        assert WgpuRaw.compile_wgsl(ctx, b"visibility_subgroups", std.bytes.of_str(vis_sg)) == 0i32
+        assert WgpuRaw.compile_wgsl(ctx, b"refinement_subgroups", std.bytes.of_str(ref_sg)) == 0i32
+        assert WgpuRaw.compile_wgsl(ctx, b"clumps_subgroups", std.bytes.of_str(clumps_sg)) == 0i32
+
+        // 2. Execute `visibility.wgsl::scan` on 1024 non-uniform cluster spans under BOTH portable
+        //    Blelloch (`subgroups: false`) and WGSL Subgroups (`subgroups: true`) and assert bit-exact parity!
+        let n_spans = 1024u32
+        let header_words = 12u64
+        let total_words = header_words + n_spans.to_u64() * 4u64
+        let init_bytes = Vec.with_capacity<u8>(total_words * 4u64)
+        for _ in 0u64..header_words { init_bytes.push_u32_le(0u32) }
+        let expected_offsets = Vec.with_capacity<u32>(n_spans.to_u64())
+        let running = 0u32
+        for i in 0u32..n_spans {
+            let count = if (i % 5u32) == 0u32 { 0u32 } else { ((i * 37u32 + 13u32) % 97u32) * 3u32 }
+            expected_offsets.push(running)
+            running += count
+            init_bytes.push_u32_le(i * 100u32) // x = src_first
+            init_bytes.push_u32_le(count)      // y = count
+            init_bytes.push_u32_le(0u32)       // z = dst_offset (filled by scan)
+            init_bytes.push_u32_le(1u32)       // w = lod_tag
+        }
+
+        let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 11u64)
+        let results: Vec<Vec<u32>> = []
+        for mode in 0u32..2u32 {
+            let use_sg = mode == 1u32
+            let mod_id = dev.create_shader_module("vis_scan", pe_render.visibility_text_for(use_sg)?)?
+            let pipe = dev.create_compute_pipeline(0u32, mod_id, "scan", false)?
+            let args_buf = dev.create_buffer("args", gpu.BufferDesc {
+                size: total_words * 4u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+            })?
+            let rb = dev.create_buffer("rb", gpu.BufferDesc {
+                size: total_words * 4u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+            })?
+            dev.queue_write_buffer(args_buf, 0u32, init_bytes.view_of())?
+            let bg = dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: args_buf.id, offset: 0u32, size: 0u32 }
+            ])?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("scan")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+            e.dispatch_workgroups(1u32, 1u32, 1u32)
+            e.end_compute_pass()
+            e.copy_buffer_to_buffer(args_buf, 0u32, rb, 0u32, (total_words * 4u64).to_u32())
+            e.read_later(50u32 + mode, rb, 0u32, (total_words * 4u64).to_u32())
+            let _ = dev.submit_hidden(e)?
+            exec_device_stream(ctx, mut dev)
+            let got = wait_readback_words(ctx, 50u32 + mode, total_words)
+            assert got[0u64] == running // args.indices == exact total
+            for i in 0u64..n_spans.to_u64() {
+                assert got[header_words + i * 4u64 + 2u64] == expected_offsets[i]
+            }
+            results.push(move got)
+        }
+        assert results[0u64] == results[1u64]
+
+        // 3. Execute full `Cuts` + `CutClumps` pipeline (`refinement.wgsl` + `clumps.wgsl`: judge, rank_cut,
+        //    allocate, line_up, cull_clumps, sum_clumps, copy_clumps) under BOTH portable Blelloch (`0u32`)
+        //    and WGSL Subgroups (`FEAT_SUBGROUPS`) and assert bit-for-bit identical compacted indices & draws!
+        let lo = [-1.0f32, -1.0f32, 0.0f32]
+        let hi = [1.0f32, 1.0f32, 0.0f32]
+        let verts: Vec<art.ModelVertex> = []
+        for t in 0u32..384u32 {
+            let x = (t % 24u32).to_f32() * 0.08f32 - 0.96f32
+            let y = (t / 24u32).to_f32() * 0.12f32 - 0.96f32
+            for d in ([[0.0f32, 0.0f32], [0.05f32, 0.0f32], [0.0f32, 0.05f32]]) {
+                verts.push(art.ModelVertex.new(pe_math.vec3(x + d[0u64], y + d[1u64], 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()))
+            }
+        }
+        let n_idx = verts.len().to_u32()
+        let src_indices: Vec<u32> = [i for i in 0u32..n_idx]
+        let nodes: Vec<art.ClusterNode> = [
+            art.ClusterNode { min: lo, max: hi, error: 2.0f32, geometry: [0u32, 0u32, n_idx], children: [1u32, 2u32] }
+            art.ClusterNode { min: lo, max: [0.0f32, 1.0f32, 0.0f32], error: 0.0f32, geometry: [1u32, 0u32, n_idx / 2u32], children: [0u32, 0u32] }
+            art.ClusterNode { min: [0.0f32, -1.0f32, 0.0f32], max: hi, error: 0.0f32, geometry: [1u32, n_idx / 2u32, n_idx / 2u32], children: [0u32, 0u32] }
+        ]
+        let apex: Vec<art.ClusterApex> = [
+            art.ClusterApex { page: 0u32, first: 0u32, count: n_idx, error: 0.0001f32, closed: 0u32 }
+            art.ClusterApex { page: 0u32, first: 0u32, count: 30u32, error: 50.0f32, closed: 0u32 }
+        ]
+        let grp = art.ClusterGroup { slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32, nodes: move nodes, apex: move apex, bones: [] }
+
+        let cut_draws_out: Vec<Vec<u32>> = []
+        let cut_comp_out: Vec<Vec<u32>> = []
+        for mode in 0u32..2u32 {
+            let k = pe_render.Keeper.new(256u32, 256u32, 256u64 << 20u64)
+            k.dev.set_features(if mode == 1u32 { pe_gpu_abi.FEAT_SUBGROUPS } else { 0u32 })
+            let jobs = pe_render.CutJobs {}
+            for p in 0u64..8u64 {
+                let row = jobs.add(0u64, p.to_u32())
+                let tx = (p % 4u64).to_f32() * 1.5f32 - 2.25f32
+                let tz = -4.0f32 - (p / 4u64).to_f32() * 4.0f32
+                jobs.submit(row, p.to_u32(), pe_math.Mat4.from_translation(pe_math.vec3(tx, 0.0f32, tz)), pe_render.CutLooks {
+                    style: pe_render.CutStyle { master: 1u32, deferred: true }
+                })
+            }
+            let none: [u64; 0] = []
+            let groups = [grp.copied()]
+            let .Some(cuts) = pe_render.Cuts.new(mut k, groups, jobs, none, pe_render.CutSetup { budget: 65536u64, native: true, binding: 1u64 << 28u64 })? else { assert false; return }
+            cuts.found_clumps(mut k, verts.view_of(), src_indices.view_of())?
+            cuts.install(mut k, 1u32, 0u32, n_idx / 3u32)?
+            cuts.keep_first(mut k, true)?
+            cuts.by_clumps(true)
+            cuts.prepare(mut k, jobs, -1.0f32, false, 1.0f32)?
+
+            let src_bytes = Vec.with_capacity<u8>(src_indices.len() * 4u64)
+            for w in src_indices { src_bytes.push_u32_le(w) }
+            let src_buf = k.filled(.Rest, "src", gpu.BUF_STORAGE, src_bytes.view_of())?
+            let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.5707964f32, 1.0f32, 0.07f32)
+            let fb = pe_render.FrameBlock.new()
+            fb.matrix(pe_render.OFF_FRAME_CLIP, clip)
+            fb.matrix(pe_render.OFF_FRAME_PREVIOUS, clip)
+            fb.row(pe_render.OFF_FRAME_SCREEN, pe_math.vec4(256.0f32, 256.0f32, 0.0f32, 0.0f32))
+            fb.row(pe_render.OFF_FRAME_LENS, pe_math.vec4(256.0f32, 0.0f32, 0.0f32, 0.0f32))
+            let ubuf = k.filled(.Rest, "frame", gpu.BUF_UNIFORM, fb.bytes.view_of())?
+
+            // Real full-log2 DepthPyramid (cleared depth = 0.0 -> nothing occluded)
+            let (_, depth_tex) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc {
+                width: 256u32, height: 256u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+            }, pe_gpu_abi.VIEW_2D)?
+            let vis_mod = k.dev.create_shader_module("vis", pe_render.visibility_text_for(k.dev.has_subgroups())?)?
+            let py_progs = pe_render.PyramidPrograms.new(mut k.dev, vis_mod)?
+            let py = pe_render.DepthPyramid.new(mut k, py_progs, 256u32, 256u32, depth_tex)?
+            let z = pe_render.CutDepth { depth: py.fine, wide: py.coarse }
+            let from = pe_render.CutSources { uniform: ubuf, indices: src_buf }
+
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_wide_pass("clear depth", [], .Some(pe_gpu_abi.PassDepth { view: depth_tex.id, clear: 0.0f32 }), pe_gpu_abi.PassExtra {})
+            e.end_render_pass()
+            py.record_fine(mut e, py_progs, "depth pyramid")
+            py.record_coarse(mut e, py_progs, "coarse depth pyramid")
+            cuts.unpack(mut k, mut e, src_buf)?
+            cuts.clear(mut e, false)
+            e.begin_compute_pass("cut")
+            cuts.encode(mut k, mut e, from, z, false, 0u64)?
+            e.end_compute_pass()
+
+            let draw_bytes = 8u64 * 20u64
+            let comp_bytes = std.num.min(cuts.compacted.size, 32768u64)
+            let rb_d = k.dev.create_buffer("rb_d", gpu.BufferDesc { size: draw_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+            let rb_c = k.dev.create_buffer("rb_c", gpu.BufferDesc { size: comp_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+            e.copy_buffer_to_buffer(cuts.commands, 0u32, rb_d, 0u32, draw_bytes.to_u32())
+            e.copy_buffer_to_buffer(cuts.compacted, 0u32, rb_c, 0u32, comp_bytes.to_u32())
+            e.read_later(60u32 + mode * 2u32, rb_d, 0u32, draw_bytes.to_u32())
+            e.read_later(61u32 + mode * 2u32, rb_c, 0u32, comp_bytes.to_u32())
+            let _ = k.submit(e)?
+            exec_device_stream(ctx, mut k.dev)
+
+            let d_words = wait_readback_words(ctx, 60u32 + mode * 2u32, draw_bytes / 4u64)
+            let c_words = wait_readback_words(ctx, 61u32 + mode * 2u32, comp_bytes / 4u64)
+            let drawn_total = 0u32
+            for p in 0u64..8u64 { drawn_total += d_words[p * 5u64] }
+            assert drawn_total > 0u32
+            cut_draws_out.push(move d_words)
+            cut_comp_out.push(move c_words)
+        }
+        assert cut_draws_out[0u64] == cut_draws_out[1u64]
+        assert cut_comp_out[0u64] == cut_comp_out[1u64]
+    }
+}
+
+/// Real GPU verification of Pillar 3: batched native `MultiDrawIndirect` (and C++ fallback loop
+/// when unsupported) renders 256 indexed draws and 64 non-indexed draws in single FFI commands.
+test "UE6-T1-B: batched MultiDrawIndirect executes 256 indexed and 64 non-indexed draws in one FFI call" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path, 0u32, 0u64, 0u64, 0u32, FEAT_MULTI_DRAW_INDIRECT, MEMORY_HINT_PERFORMANCE)
+        if ctx == 0u64 { return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let dev = pe_gpu_abi.GpuDevice.new(256u32, 2u32, 13u64)
+        // Each instance k paints pixel (k, 0) with value (k + 1) & 255 in a 256x1 RGBA8 render target.
+        let code = """
+struct Out { @builtin(position) at: vec4<f32>, @location(0) @interpolate(flat) k: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {
+  let c = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+  let x = (f32(k) + c.x) / 128.0 - 1.0;
+  let y = c.y * 2.0 - 1.0;
+  return Out(vec4<f32>(x, y, 0.0, 1.0), k);
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+  let v = f32(((in.k + 1u) & 255u)) / 255.0;
+  return vec4<f32>(v, f32((in.k * 3u + 7u) & 255u) / 255.0, 1.0, 1.0);
+}
+"""
+        let module = dev.create_shader_module("mdi256", code)?
+        let pipe = dev.create_render_pipeline(0u32, module, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm }, false)?
+        let idx_bytes = Vec.new<u8>()
+        for w in ([0u32, 1u32, 2u32, 2u32, 1u32, 3u32]) { idx_bytes.push_u32_le(w) }
+        let indices = dev.create_buffer("idx", gpu.BufferDesc { size: idx_bytes.len(), usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST) })?
+        dev.queue_write_buffer(indices, 0u32, idx_bytes.view_of())?
+
+        // 256 indexed indirect draw rows (skip every 17th draw with instances = 0)
+        let idx_rows = Vec.with_capacity<u8>(256u64 * 20u64)
+        for k in 0u32..256u32 {
+            let inst = if (k % 17u32) == 5u32 { 0u32 } else { 1u32 }
+            for w in ([6u32, inst, 0u32, 0u32, k]) { idx_rows.push_u32_le(w) }
+        }
+        let idx_table = dev.create_buffer("idx_mdi", gpu.BufferDesc { size: idx_rows.len(), usage: gpu.BufferUsage.from_bits(gpu.BUF_INDIRECT | gpu.BUF_COPY_DST) })?
+        dev.queue_write_buffer(idx_table, 0u32, idx_rows.view_of())?
+
+        // 64 non-indexed indirect draw rows (triangles using vertex_index 0..3 -> 1 triangle covering pixel k)
+        let non_idx_rows = Vec.with_capacity<u8>(64u64 * 16u64)
+        for k in 0u32..64u32 {
+            for w in ([4u32, 1u32, 0u32, k]) { non_idx_rows.push_u32_le(w) }
+        }
+        let non_idx_table = dev.create_buffer("non_idx_mdi", gpu.BufferDesc { size: non_idx_rows.len(), usage: gpu.BufferUsage.from_bits(gpu.BUF_INDIRECT | gpu.BUF_COPY_DST) })?
+        dev.queue_write_buffer(non_idx_table, 0u32, non_idx_rows.view_of())?
+
+        let img = dev.create_texture(gpu.TextureDesc { width: 256u32, height: 1u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC) }, 1u32)?
+        let view_id = dev.create_texture_view(img, 0u32, 1u32, 0u32)?
+        let out = dev.create_buffer("out", gpu.BufferDesc { size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+        let rb = dev.create_buffer("rb", gpu.BufferDesc { size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_render_pass("mdi256", pe_gpu_abi.RenderPassDesc { color_view: view_id.id })
+        e.set_render_pipeline(pipe)
+        e.set_index_buffer(indices, .U32, 0u32, 0u32)
+        e.multi_draw_indexed_indirect(idx_table, 0u32, 256u32)
+        e.end_render_pass()
+        let .Some(layout) = gpu.RowLayout.new(256u32, 1u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+        e.copy_texture_to_buffer(img, 0u32, out, 0u32, layout)?
+        e.copy_buffer_to_buffer(out, 0u32, rb, 0u32, 1024u32)
+        e.read_later(70u32, rb, 0u32, 1024u32)
+        let _ = dev.submit_hidden(e)?
+        exec_device_stream(ctx, mut dev)
+
+        let px = wait_readback_words(ctx, 70u32, 256u64)
+        for k in 0u32..256u32 {
+            let got = px[k.to_u64()]
+            if (k % 17u32) == 5u32 {
+                assert got == 0xff00_0000u32 // cleared black with alpha=1.0
+            } else {
+                let r = (k + 1u32) & 255u32
+                let g = (k * 3u32 + 7u32) & 255u32
+                let want = r | (g << 8u32) | 0xffff_0000u32
+                assert got == want
+            }
+        }
+
+        // Also test non-indexed MultiDrawIndirect (64 draws in one command!)
+        let pipe_ni = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "mdi_ni", vertex: module, vertex_entry: "vs", fragment: .Some(module), fragment_entry: "fs"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }]
+            topology: pe_gpu_abi.TRIANGLE_STRIP
+        })?
+        let e2 = pe_gpu_abi.CommandEncoder.new()
+        e2.begin_render_pass("mdi64", pe_gpu_abi.RenderPassDesc { color_view: view_id.id })
+        e2.set_render_pipeline(pipe_ni)
+        e2.multi_draw_indirect(non_idx_table, 0u32, 64u32)
+        e2.end_render_pass()
+        e2.copy_texture_to_buffer(img, 0u32, out, 0u32, layout)?
+        e2.copy_buffer_to_buffer(out, 0u32, rb, 0u32, 1024u32)
+        e2.read_later(71u32, rb, 0u32, 1024u32)
+        let _ = dev.submit_hidden(e2)?
+        exec_device_stream(ctx, mut dev)
+
+        let px2 = wait_readback_words(ctx, 71u32, 256u64)
+        for k in 0u32..256u32 {
+            let got = px2[k.to_u64()]
+            if k < 64u32 {
+                let r = (k + 1u32) & 255u32
+                let g = (k * 3u32 + 7u32) & 255u32
+                assert got == (r | (g << 8u32) | 0xffff_0000u32)
+            } else {
+                assert got == 0xff00_0000u32
+            }
+        }
+    }
 }

@@ -1,71 +1,217 @@
-/// The farthest depth of every 8 by 8 pixels of a picture, and of every 64 by 64. What lies
-/// behind it is hidden, so models, lamps and the air ask it before they work anything out.
+/// The farthest depth of every 8 by 8 pixels of a picture, its full log2 Reverse-Z Hi-Z mip
+/// pyramid down to 1 by 1 (built via AMD FidelityFX SPD-style multi-mip compute passes), and
+/// the 64 by 64 tile view consumed by volumetric air culling.
 ///
 /// Port of the images `hiz` and `wide` in `crates/render/src/render.rs` and of the passes that
-/// fill them.
+/// fill them, upgraded to a full log2 Hi-Z chain for O(1) 2x2 quad occlusion queries.
 namespace pe_render
 
-/// The shader of what is left out of a picture: `depth_mip` and `depth_wide` are in it.
+/// The shader of what is left out of a picture: `depth_mip`, `depth_spd4`, `depth_spd1`, and
+/// `depth_wide` are in it.
 pub fn visibility_text() -> str fails { ShaderError } { linked_text(WGSL_VISIBILITY, TextOptions {})? }
 
+/// Visibility shader with optional WGSL subgroup scan acceleration (`enable subgroups;`).
+pub fn visibility_text_for(subgroups: bool) -> str fails { ShaderError } {
+    linked_text(WGSL_VISIBILITY, TextOptions { subgroups })?
+}
+
+/// Number of mip levels in a full log2 2D pyramid down to 1x1.
+pub fn pyramid_mip_count(width: u32, height: u32) -> u32 {
+    let side = std.num.max(std.num.max(width, height), 1u32)
+    let mips = 1u32
+    while side > 1u32 {
+        side >>= 1u32
+        mips += 1u32
+    }
+    mips
+}
+
 /// What the passes are made of. It does not hang on the size of the picture.
-@derive(Copy)
 pub struct PyramidPrograms {
     fine: pe_gpu_abi.ComputePipeline
     coarse: pe_gpu_abi.ComputePipeline
+    spd4: pe_gpu_abi.ComputePipeline
+    spd1: pe_gpu_abi.ComputePipeline
 }
 
-/// `visibility` is made of `visibility_text`.
+/// `visibility` is made of `visibility_text` or `visibility_text_for`.
 pub fn PyramidPrograms.new(mut d: pe_gpu_abi.GpuDevice, visibility: pe_gpu_abi.ShaderModule) -> PyramidPrograms fails { pe_gpu_abi.AbiError } {
     PyramidPrograms {
         fine: d.create_compute_pipeline(0u32, visibility, "depth_mip", false)?
         coarse: d.create_compute_pipeline(0u32, visibility, "depth_wide", false)?
+        spd4: d.create_compute_pipeline(0u32, visibility, "depth_spd4", false)?
+        spd1: d.create_compute_pipeline(0u32, visibility, "depth_spd1", false)?
     }
+}
+
+priv struct PyramidSpdStep {
+    four_mips: bool
+    group: pe_gpu_abi.BindGroup
+    groups_x: u32
+    groups_y: u32
 }
 
 /// Both images hold what was recorded last, in the frames after it too.
 pub struct DepthPyramid {
-    /// One texel for 8 by 8 pixels
+    /// Full log2 Reverse-Z Hi-Z mip pyramid starting at 8 by 8 pixel tiles (mip 0) down to 1 by 1
     pub fine: pe_gpu_abi.ImageView
-    /// One texel for 64 by 64 pixels
+    /// One texel for 64 by 64 pixels (consumed by volumetric air culling)
     pub coarse: pe_gpu_abi.ImageView
     fine_image: pe_gpu_abi.Image
     coarse_image: pe_gpu_abi.Image
     fine_group: pe_gpu_abi.BindGroup
     coarse_group: pe_gpu_abi.BindGroup
+    mip_views: Vec<pe_gpu_abi.ImageView>
+    spd_steps: Vec<PyramidSpdStep>
 }
 
 /// `depth` has `width` by `height` pixels, and may be the only thing that a pass writes.
 pub fn DepthPyramid.new(mut k: Keeper, p: PyramidPrograms, width: u32, height: u32, depth: pe_gpu_abi.ImageView) -> DepthPyramid fails { KeepError, pe_gpu_abi.AbiError } {
-    let of = |tile: u32| -> pe_gpu_abi.ImageDesc {
-        pe_gpu_abi.ImageDesc {
-            width: (width + tile - 1u32) / tile, height: (height + tile - 1u32) / tile
-            format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    let fine_w = (width + 7u32) / 8u32
+    let fine_h = (height + 7u32) / 8u32
+    let mips = pyramid_mip_count(fine_w, fine_h)
+    let fine_desc = pe_gpu_abi.ImageDesc {
+        width: fine_w, height: fine_h, mips
+        format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    }
+    let coarse_desc = pe_gpu_abi.ImageDesc {
+        width: (width + 63u32) / 64u32, height: (height + 63u32) / 64u32
+        format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    }
+    let (fine_image, fine) = k.seen(.Rest, "visibility depth", fine_desc, pe_gpu_abi.VIEW_2D)?
+    let (coarse_image, coarse) = k.seen(.Rest, "coarse visibility depth", coarse_desc, pe_gpu_abi.VIEW_2D)?
+    let mip_views = Vec.with_capacity<pe_gpu_abi.ImageView>(mips.to_u64())
+    for level in 0u32..mips {
+        mip_views.push(k.dev.create_image_view(fine_image, pe_gpu_abi.ViewDesc {
+            dimension: pe_gpu_abi.VIEW_2D, mip: level, mips: 1u32
+        })?)
+    }
+    let spd_steps: Vec<PyramidSpdStep> = []
+    let src_mip = 0u32
+    while src_mip + 1u32 < mips {
+        let rem = mips - 1u32 - src_mip
+        let next_w = std.num.max(1u32, fine_w >> (src_mip + 1u32))
+        let next_h = std.num.max(1u32, fine_h >> (src_mip + 1u32))
+        let groups_x = (next_w + 7u32) / 8u32
+        let groups_y = (next_h + 7u32) / 8u32
+        if rem >= 4u32 {
+            let group = k.dev.create_bind_group(p.spd4.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                view(5u32, mip_views[src_mip.to_u64()])
+                view(7u32, mip_views[(src_mip + 1u32).to_u64()])
+                view(15u32, mip_views[(src_mip + 2u32).to_u64()])
+                view(16u32, mip_views[(src_mip + 3u32).to_u64()])
+                view(17u32, mip_views[(src_mip + 4u32).to_u64()])
+            ])?
+            spd_steps.push(PyramidSpdStep { four_mips: true, group, groups_x, groups_y })
+            src_mip += 4u32
+        } else {
+            let group = k.dev.create_bind_group(p.spd1.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+                view(5u32, mip_views[src_mip.to_u64()])
+                view(7u32, mip_views[(src_mip + 1u32).to_u64()])
+            ])?
+            spd_steps.push(PyramidSpdStep { four_mips: false, group, groups_x, groups_y })
+            src_mip += 1u32
         }
     }
-    let (fine_image, fine) = k.seen(.Rest, "visibility depth", of(8u32), pe_gpu_abi.VIEW_2D)?
-    let (coarse_image, coarse) = k.seen(.Rest, "coarse visibility depth", of(64u32), pe_gpu_abi.VIEW_2D)?
+    let mip0 = mip_views[0u64]
     DepthPyramid {
         fine, coarse, fine_image, coarse_image
-        fine_group: k.dev.create_bind_group(p.fine.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(6u32, depth), view(7u32, fine)])?
-        coarse_group: k.dev.create_bind_group(p.coarse.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(5u32, fine), view(7u32, coarse)])?
+        fine_group: k.dev.create_bind_group(p.fine.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(6u32, depth), view(7u32, mip0)])?
+        coarse_group: k.dev.create_bind_group(p.coarse.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(5u32, mip0), view(7u32, coarse)])?
+        mip_views: move mip_views
+        spd_steps: move spd_steps
     }
 }
 
-/// Releases both pyramid images, their views, and bind groups.
+/// Number of mip levels in the full log2 Reverse-Z Hi-Z pyramid (`fine`).
+@inline
+pub fn DepthPyramid.mip_levels(d: DepthPyramid) -> u32 { d.fine_image.mips }
+
+/// Single-mip view of `fine` at `level` (`0 .. mip_levels() - 1`), for inspection and tests.
+@inline
+pub fn DepthPyramid.mip_view(d: DepthPyramid, level: u32) -> pe_gpu_abi.ImageView {
+    d.mip_views[level.to_u64()]
+}
+
+/// Releases both pyramid images, all per-mip views, and all bind groups.
 pub fn DepthPyramid.leave(d: DepthPyramid, mut k: Keeper) {
     k.release(.Rest, d.fine_image)
     k.release(.Rest, d.coarse_image)
-    k.let_go([d.fine.lease, d.coarse.lease, d.fine_group.lease, d.coarse_group.lease])
+    let leases = Vec.with_capacity<gpu.ResourceId>(4u64 + d.mip_views.len() + d.spd_steps.len())
+    leases.push(d.fine.lease)
+    leases.push(d.coarse.lease)
+    leases.push(d.fine_group.lease)
+    leases.push(d.coarse_group.lease)
+    for i in 0u64..d.mip_views.len() { leases.push(d.mip_views[i].lease) }
+    for i in 0u64..d.spd_steps.len() { leases.push(d.spd_steps[i].group.lease) }
+    k.let_go(leases.view_of())
 }
 
-/// From the depth of a picture. A frame that draws its depth first calls it `"depth pyramid"` and
-/// goes on with `record_coarse`. Any other calls it `"occlusion history"` at the end, for the next.
+/// From the depth of a picture: populates mip 0 (8x8 pixel tiles) and reduces the full log2
+/// Reverse-Z Hi-Z mip chain down to 1x1 via SPD-style multi-mip compute dispatches in one pass.
 pub fn DepthPyramid.record_fine(d: DepthPyramid, mut e: pe_gpu_abi.CommandEncoder, p: PyramidPrograms, name: str) {
-    run_over(mut e, name, p.fine, d.fine_group, (d.fine_image.width + 7u32) / 8u32, (d.fine_image.height + 7u32) / 8u32)
+    e.begin_wide_compute(name, .None)
+    run_program(mut e, p.fine, d.fine_group)
+    e.dispatch_workgroups((d.fine_image.width + 7u32) / 8u32, (d.fine_image.height + 7u32) / 8u32, 1u32)
+    for i in 0u64..d.spd_steps.len() {
+        let step: view PyramidSpdStep = d.spd_steps[i]
+        run_program(mut e, if step.four_mips { p.spd4 } else { p.spd1 }, step.group)
+        e.dispatch_workgroups(step.groups_x, step.groups_y, 1u32)
+    }
+    e.end_compute_pass()
 }
 
 /// From what `record_fine` left, in this frame or in the one before.
 pub fn DepthPyramid.record_coarse(d: DepthPyramid, mut e: pe_gpu_abi.CommandEncoder, p: PyramidPrograms, name: str) {
     run_over(mut e, name, p.coarse, d.coarse_group, (d.coarse_image.width + 7u32) / 8u32, (d.coarse_image.height + 7u32) / 8u32)
+}
+
+test "full log2 SPD depth pyramid mip counts, resource cleanup, and subgroup shader variants" {
+    assert pyramid_mip_count(1u32, 1u32) == 1u32
+    assert pyramid_mip_count(2u32, 1u32) == 2u32
+    assert pyramid_mip_count(42u32, 26u32) == 6u32
+    assert pyramid_mip_count(240u32, 135u32) == 8u32
+    assert pyramid_mip_count(480u32, 270u32) == 9u32
+
+    // Portable vs subgroup shader generation across visibility, refinement, and clumps.
+    let vis_portable = visibility_text_for(false)?
+    assert !vis_portable.contains("enable subgroups;")
+    assert vis_portable.contains("fn depth_spd4") && vis_portable.contains("fn depth_spd1")
+    assert vis_portable.contains("fn hiz_occluded")
+    let vis_sg = visibility_text_for(true)?
+    assert vis_sg.contains("enable subgroups;")
+    assert vis_sg.contains("subgroupExclusiveAdd") && vis_sg.contains("subgroupAdd")
+    assert !vis_sg.contains("/*OE_SG_")
+
+    let ref_sg = linked_text(WGSL_REFINEMENT, TextOptions { subgroups: true })?
+    assert ref_sg.contains("enable subgroups;")
+    assert ref_sg.contains("subgroupExclusiveAdd") && ref_sg.contains("subgroupOr")
+    assert ref_sg.contains("fn hiz_occluded")
+    assert !ref_sg.contains("/*OE_SG_")
+
+    let clumps_sg = linked_text(join_text([WGSL_REFINEMENT, WGSL_CLUMPS]), TextOptions { subgroups: true })?
+    assert clumps_sg.contains("enable subgroups;")
+    assert clumps_sg.contains("subgroupExclusiveAdd") && clumps_sg.contains("subgroupAdd")
+    assert !clumps_sg.contains("/*OE_SG_")
+
+    // DepthPyramid builds full log2 mip chain and retires every mip view and SPD bind group cleanly.
+    let k = Keeper.new(3840u32, 2160u32, 256u64 << 20u64)
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc {
+        width: 3840u32, height: 2160u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    }, pe_gpu_abi.VIEW_2D)?
+    let module = k.dev.create_shader_module("visibility", vis_portable)?
+    let programs = PyramidPrograms.new(mut k.dev, module)?
+    let live_before = k.dev.leases.live_count()
+    let pyramid = DepthPyramid.new(mut k, programs, 3840u32, 2160u32, depth)?
+    assert pyramid.mip_levels() == 9u32
+    assert pyramid.spd_steps.len() == 2u64 // 4K full 9-mip chain built in 2 SPD dispatches (0->1..4, 4->5..8)!
+    let e = pe_gpu_abi.CommandEncoder.new()
+    pyramid.record_fine(mut e, programs, "depth pyramid")
+    assert e.stream.compute_dispatches == 3u32 // depth_mip + 2x depth_spd4
+    let f0 = k.submit(e)?
+    assert k.dev.complete_fence(f0)
+    pyramid.leave(mut k)
+    let f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f1)
+    assert k.dev.leases.live_count() == live_before
 }

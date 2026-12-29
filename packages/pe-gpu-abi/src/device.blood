@@ -4,6 +4,10 @@
 /// `web/player.mjs` or a native `wgpu` library in `ffi/wgpu`).
 namespace pe_gpu_abi
 
+/// Optional GPU adapter/device capability bits shared across native Dawn and browser WebGPU.
+pub const FEAT_SUBGROUPS: u32           = 128u32
+pub const FEAT_MULTI_DRAW_INDIRECT: u32 = 256u32
+
 /// Normal rendering samples the zero-based submission at the start of
 /// each group of five. Detailed captures can opt into every picture.
 @inline
@@ -487,6 +491,8 @@ pub struct GpuDevice {
     pub frame_num: u32
     pub next_id: u32
     pub submit_serial: u32
+    /// Granted adapter/device feature mask (e.g. `FEAT_SUBGROUPS`, `FEAT_MULTI_DRAW_INDIRECT`).
+    pub features: u32 = 0u32
     pub free_ids: Vec<u32>
     pub leases: gpu.LeaseTracker
     pub upload_ring: gpu.FrameRing
@@ -570,6 +576,24 @@ fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fa
 /// Begins a new frame by clearing the per-frame command stream and payload arena.
 pub fn GpuDevice.begin_frame(mut d: GpuDevice) {
     d.stream.clear()
+}
+
+/// Records the granted adapter/device capability bitmask (matching `FEAT_*`).
+@inline
+pub fn GpuDevice.set_features(mut d: GpuDevice, features: u32) {
+    d.features = features
+}
+
+/// Whether the active GPU device granted WGSL subgroup arithmetic (`enable subgroups;`).
+@inline
+pub fn GpuDevice.has_subgroups(d: GpuDevice) -> bool {
+    (d.features & FEAT_SUBGROUPS) != 0u32
+}
+
+/// Whether the active GPU device granted native `MultiDrawIndirect`.
+@inline
+pub fn GpuDevice.has_multi_draw_indirect(d: GpuDevice) -> bool {
+    (d.features & FEAT_MULTI_DRAW_INDIRECT) != 0u32
 }
 
 /// Sub-allocates `size` bytes from the active `pkg/gpu` `FrameRing` upload slot (4-byte aligned minimum).
@@ -1240,4 +1264,17 @@ pub fn Queue.write_texture(
 @inline
 pub fn Queue.submit(_q: Queue, mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
     d.queue_submit(enc)?
+}
+
+test "device capability bits default to portable and track FEAT_SUBGROUPS and FEAT_MULTI_DRAW_INDIRECT" {
+    let dev = GpuDevice.new(1280u32, 720u32, 1u64)
+    assert dev.features == 0u32
+    assert !dev.has_subgroups()
+    assert !dev.has_multi_draw_indirect()
+    dev.set_features(FEAT_SUBGROUPS)
+    assert dev.has_subgroups()
+    assert !dev.has_multi_draw_indirect()
+    dev.set_features(FEAT_SUBGROUPS | FEAT_MULTI_DRAW_INDIRECT)
+    assert dev.has_subgroups()
+    assert dev.has_multi_draw_indirect()
 }

@@ -29,6 +29,8 @@ pub struct TextOptions {
     pub half_floats: bool = false
     /// Materials that a game writes may sample inside branches
     pub any_uniformity: bool = false
+    /// The active device granted WGSL subgroup operations (`enable subgroups;`).
+    pub subgroups: bool = false
 }
 
 priv const ALIASES: str = "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;"
@@ -76,14 +78,51 @@ pub fn put_code(text: str, mark: str, code: str, times: u64) -> str fails { Shad
 pub fn native_local() -> str { join_text([WGSL_WORLD_LOCAL, WGSL_SOURCES, WGSL_TRACE_WALK]) }
 pub fn native_sun() -> str { join_text([WGSL_WORLD_SUN, WGSL_LIGHT, WGSL_AREA]) }
 
+priv fn replace_block(text: str, begin: str, end: str, code: str) -> str fails { ShaderError } {
+    let .Some(start) = place(text, begin) else { return text.clone() }
+    let after_begin = start + begin.len
+    let .Some(rel_end) = place(text[after_begin..text.len], end) else {
+        fail .Mark { mark: end.clone(), found: 0u64 }
+    }
+    let finish = after_begin + rel_end + end.len
+    let out = std.bytes.Bytes.with_capacity(start + code.len + (text.len - finish))
+    out.push_str(text[0u64..start])
+    out.push_str(code)
+    out.push_str(text[finish..text.len])
+    out.into_str_lossy()
+}
+
+priv fn apply_subgroups(source: str) -> str fails { ShaderError } {
+    let text = replace_block(source, "/*OE_SG_VIS_SCAN*/", "/*OE_SG_VIS_SCAN_END*/", SG_VIS_SCAN)?
+    text = replace_block(text, "/*OE_SG_REF_JUDGE*/", "/*OE_SG_REF_JUDGE_END*/", SG_REF_JUDGE)?
+    text = replace_block(text, "/*OE_SG_REF_RANK*/", "/*OE_SG_REF_RANK_END*/", SG_REF_RANK)?
+    text = replace_block(text, "/*OE_SG_SCAN256*/", "/*OE_SG_SCAN256_END*/", SG_SCAN256)?
+    text = replace_block(text, "/*OE_SG_CLUMP_SUM*/", "/*OE_SG_CLUMP_SUM_END*/", SG_CLUMP_SUM)?
+    text = replace_block(text, "/*OE_SG_CLUMP_SCAN*/", "/*OE_SG_CLUMP_SCAN_END*/", SG_CLUMP_SCAN)?
+    let n_params = count_marks(text, "/*OE_SG_PARAMS*/")
+    if n_params > 0u64 {
+        text = put_code(text, "/*OE_SG_PARAMS*/", ",@builtin(subgroup_invocation_id) sg_lane:u32,@builtin(subgroup_size) sg_size:u32", n_params)?
+    }
+    let n_fn = count_marks(text, "/*OE_SG_FN_PARAMS*/")
+    if n_fn > 0u64 {
+        text = put_code(text, "/*OE_SG_FN_PARAMS*/", ",sg_lane:u32,sg_size:u32", n_fn)?
+    }
+    let n_args = count_marks(text, "/*OE_SG_ARGS*/")
+    if n_args > 0u64 {
+        text = put_code(text, "/*OE_SG_ARGS*/", ",sg_lane,sg_size", n_args)?
+    }
+    text
+}
+
 /// A shader with everything that it may read: the frame, and the scene's light if it asks for it.
 pub fn linked_text(source: str, options: TextOptions) -> str fails { ShaderError } {
-    let head = "${if options.half_floats { "enable f16;\n" } else { "" }}${if options.any_uniformity { UNIFORMITY } else { "" }}${if options.half_floats { HALF_ALIASES } else { ALIASES }}"
+    let body = if options.subgroups { apply_subgroups(source)? } else { source.clone() }
+    let head = "${if options.half_floats { "enable f16;\n" } else { "" }}${if options.subgroups { "enable subgroups;\n" } else { "" }}${if options.any_uniformity { UNIFORMITY } else { "" }}${if options.half_floats { HALF_ALIASES } else { ALIASES }}"
     // The parts without light stay as empty lines, so that line numbers agree with the Rust build.
     let whole = if options.lighting {
-        join_text([head, WGSL_GLOBAL, native_local(), native_sun(), WGSL_TRACE, source.clone()])
+        join_text([head, WGSL_GLOBAL, native_local(), native_sun(), WGSL_TRACE, body])
     } else {
-        join_text([head, WGSL_GLOBAL, "", "", "", source.clone()])
+        join_text([head, WGSL_GLOBAL, "", "", "", body])
     }
     if !options.lighting || place(source, "fn baked_air(") is .None { return whole }
     // Probes that a bake left through the air come before the live ones.
@@ -213,3 +252,166 @@ priv const STREAM_CASTER: str = r#"
 fn unlit_text(parts: [str]) -> str {
     join_text([ALIASES, WGSL_GLOBAL, join_text(parts)])
 }
+
+priv const SG_VIS_SCAN: str = r#"var<workgroup> sg_tot:u32;
+fn vis_scan64(lane:u32,val:u32,sg_lane:u32,sg_size:u32)->vec2u{
+  let sg_excl=subgroupExclusiveAdd(val);
+  let sg_sum=subgroupAdd(val);
+  let num_sg=(64u+sg_size-1u)/sg_size;
+  if num_sg<=1u{return vec2u(sg_excl,sg_sum);}
+  let sg_id=lane/sg_size;
+  if sg_lane==0u{sizes[sg_id]=sg_sum;}
+  workgroupBarrier();
+  if num_sg<=sg_size{
+    var t_in=0u;
+    if lane<num_sg{t_in=sizes[lane];}
+    let t_excl=subgroupExclusiveAdd(t_in);
+    let t_tot=subgroupAdd(t_in);
+    if lane<num_sg{sizes[lane]=t_excl;}
+    if lane==0u{sg_tot=t_tot;}
+  }else{
+    if lane==0u{
+      var tot=0u;
+      for(var k=0u;k<num_sg;k++){let v=sizes[k];sizes[k]=tot;tot+=v;}
+      sg_tot=tot;
+    }
+  }
+  workgroupBarrier();
+  return vec2u(sg_excl+sizes[sg_id],sg_tot);
+}"#
+
+priv const SG_REF_JUDGE: str = r#"var<workgroup> sg_judge_tot:vec2u;
+fn ref_judge_scan(lane:u32,size:vec2u,waits:u32,sg_lane:u32,sg_size:u32)->vec3u{
+  let sg_excl=subgroupExclusiveAdd(size.x);
+  let sg_sum_x=subgroupAdd(size.x);
+  let sg_sum_y=subgroupAdd(size.y);
+  let sg_waits=subgroupOr(waits);
+  let num_sg=(64u+sg_size-1u)/sg_size;
+  if num_sg<=1u{return vec3u(sg_excl,sg_sum_x,sg_sum_y|sg_waits);}
+  let sg_id=lane/sg_size;
+  if sg_lane==0u{sizes[sg_id]=vec2u(sg_sum_x,sg_sum_y|sg_waits);}
+  workgroupBarrier();
+  if num_sg<=sg_size{
+    var tx=0u;var ty=0u;var tw=0u;
+    if lane<num_sg{let v=sizes[lane];tx=v.x;ty=v.y&~WAITS;tw=v.y&WAITS;}
+    let ex=subgroupExclusiveAdd(tx);
+    let sx=subgroupAdd(tx);
+    let sy=subgroupAdd(ty);
+    let sw=subgroupOr(tw);
+    if lane<num_sg{sizes[lane].x=ex;}
+    if lane==0u{sg_judge_tot=vec2u(sx,sy|sw);}
+  }else{
+    if lane==0u{
+      var sx=0u;var sy=0u;var sw=0u;
+      for(var k=0u;k<num_sg;k++){let v=sizes[k];sizes[k].x=sx;sx+=v.x;sy+=v.y&~WAITS;sw|=v.y&WAITS;}
+      sg_judge_tot=vec2u(sx,sy|sw);
+    }
+  }
+  workgroupBarrier();
+  return vec3u(sg_excl+sizes[sg_id].x,sg_judge_tot.x,sg_judge_tot.y);
+}"#
+
+priv const SG_REF_RANK: str = r#"var<workgroup> sg_rank_tot:vec2u;
+fn ref_rank_scan(lane:u32,local:u32,sw_local:u32,sg_lane:u32,sg_size:u32)->vec3u{
+  let sg_excl=subgroupExclusiveAdd(local);
+  let sg_sum=subgroupAdd(local);
+  let sg_sw=subgroupAdd(sw_local);
+  let num_sg=(64u+sg_size-1u)/sg_size;
+  if num_sg<=1u{return vec3u(sg_excl,sg_sum,sg_sw);}
+  let sg_id=lane/sg_size;
+  if sg_lane==0u{offsets[sg_id]=sg_sum;sw_offsets[sg_id]=sg_sw;}
+  workgroupBarrier();
+  if num_sg<=sg_size{
+    var tl=0u;var ts=0u;
+    if lane<num_sg{tl=offsets[lane];ts=sw_offsets[lane];}
+    let ex=subgroupExclusiveAdd(tl);
+    let sl=subgroupAdd(tl);
+    let ss=subgroupAdd(ts);
+    if lane<num_sg{offsets[lane]=ex;}
+    if lane==0u{sg_rank_tot=vec2u(sl,ss);}
+  }else{
+    if lane==0u{
+      var sl=0u;var ss=0u;
+      for(var k=0u;k<num_sg;k++){let v=offsets[k];offsets[k]=sl;sl+=v;ss+=sw_offsets[k];}
+      sg_rank_tot=vec2u(sl,ss);
+    }
+  }
+  workgroupBarrier();
+  return vec3u(sg_excl+offsets[sg_id],sg_rank_tot.x,sg_rank_tot.y);
+}"#
+
+priv const SG_SCAN256: str = r#"var<workgroup> sg_lanes:array<u32,64>;
+fn scan_lanes(lane:u32,sg_lane:u32,sg_size:u32){
+  let v=lanes[lane];
+  let sg_excl=subgroupExclusiveAdd(v);
+  let sg_sum=subgroupAdd(v);
+  let num_sg=(256u+sg_size-1u)/sg_size;
+  if num_sg<=1u{lanes[lane]=sg_excl;workgroupBarrier();return;}
+  let sg_id=lane/sg_size;
+  if sg_lane==0u{sg_lanes[sg_id]=sg_sum;}
+  workgroupBarrier();
+  if num_sg<=sg_size{
+    var t_in=0u;
+    if lane<num_sg{t_in=sg_lanes[lane];}
+    let t_excl=subgroupExclusiveAdd(t_in);
+    if lane<num_sg{sg_lanes[lane]=t_excl;}
+  }else{
+    if lane==0u{
+      var tot=0u;
+      for(var k=0u;k<num_sg;k++){let s=sg_lanes[k];sg_lanes[k]=tot;tot+=s;}
+    }
+  }
+  workgroupBarrier();
+  lanes[lane]=sg_excl+sg_lanes[sg_id];
+  workgroupBarrier();
+}"#
+
+priv const SG_CLUMP_SUM: str = r#"fn clump_sum64(lane:u32,size:vec2u,sg_lane:u32,sg_size:u32)->vec2u{
+  let sg_sum=subgroupAdd(size);
+  let num_sg=(64u+sg_size-1u)/sg_size;
+  if num_sg<=1u{return sg_sum;}
+  let sg_id=lane/sg_size;
+  if sg_lane==0u{sizes[sg_id]=sg_sum;}
+  workgroupBarrier();
+  if num_sg<=sg_size{
+    var t_in=vec2u(0u);
+    if lane<num_sg{t_in=sizes[lane];}
+    let tot=subgroupAdd(t_in);
+    if lane==0u{sizes[0u]=tot;}
+  }else{
+    if lane==0u{
+      var tot=vec2u(0u);
+      for(var k=0u;k<num_sg;k++){tot+=sizes[k];}
+      sizes[0u]=tot;
+    }
+  }
+  workgroupBarrier();
+  return sizes[0u];
+}"#
+
+priv const SG_CLUMP_SCAN: str = r#"fn clump_scan64(lane:u32,size:u32,base:u32,sg_lane:u32,sg_size:u32){
+  let sg_excl=subgroupExclusiveAdd(size);
+  let sg_sum=subgroupAdd(size);
+  let num_sg=(64u+sg_size-1u)/sg_size;
+  var excl=sg_excl;
+  if num_sg>1u{
+    let sg_id=lane/sg_size;
+    if sg_lane==0u{offsets[sg_id]=sg_sum;}
+    workgroupBarrier();
+    if num_sg<=sg_size{
+      var t_in=0u;
+      if lane<num_sg{t_in=offsets[lane];}
+      let t_excl=subgroupExclusiveAdd(t_in);
+      if lane<num_sg{offsets[lane]=t_excl;}
+    }else{
+      if lane==0u{
+        var tot=0u;
+        for(var k=0u;k<num_sg;k++){let v=offsets[k];offsets[k]=tot;tot+=v;}
+      }
+    }
+    workgroupBarrier();
+    excl=sg_excl+offsets[sg_id];
+  }
+  sizes[lane]=vec2u(size,base+excl);
+  workgroupBarrier();
+}"#

@@ -478,6 +478,14 @@ void createContextBody(void *raw) {
         add(F::TextureCompressionETC2, 16);
         if (allowDxc)
             add(F::PrimitiveIndex, 64);
+        if (allowDxc && c->adapter.HasFeature(F::Subgroups)) {
+            features.push_back(F::Subgroups);
+            c->info.features |= 128u;
+        }
+        if (c->adapter.HasFeature(F::MultiDrawIndirect)) {
+            features.push_back(F::MultiDrawIndirect);
+            c->info.features |= 256u;
+        }
         add(F::DepthClipControl);
         add(F::Float32Filterable);
         add(F::Float32Blendable);

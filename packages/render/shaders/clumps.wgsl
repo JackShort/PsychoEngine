@@ -45,7 +45,7 @@ fn block_room()->u32{return arrayLength(&verdicts)/BLOCK_WORDS-1u;}
 fn clump_size(c:Clump)->u32{return ((c.run&255u)+1u)*3u;}
 
 @compute @workgroup_size(256)
-fn line_up(@builtin(local_invocation_index) lane:u32){
+fn line_up(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
   let n=line_rows();
   let share=(n+255u)/256u;
   let a=min(lane*share,n);
@@ -68,7 +68,7 @@ fn line_up(@builtin(local_invocation_index) lane:u32){
     sum+=line.x;
   }
   lanes[lane]=sum;
-  scan_lanes(lane);
+  scan_lanes(lane/*OE_SG_ARGS*/);
   var at=lanes[lane];
   let most=block_room();
   for(var e=a;e<b;e++){
@@ -149,14 +149,31 @@ fn clump_box(c:Clump,e:u32,place:Placement)->Placed{
   if straight&&turned_away(c,eye){return Placed(Box(mid,reach),true,false);}
   return Placed(world_box(PatchNode(vec4f(mid-reach,0.),vec4f(mid+reach,0.),vec4u(0u),vec4u(0u)),place),true,true);
 }
-// Settle one clump of a block, and count its indices with the others. The first
-// run counts those that it holds back as well, for the late one.
-fn sum_block(block:u32,lane:u32,size:vec2u,late:bool){
+/*OE_SG_CLUMP_SUM*/
+fn clump_sum64(lane:u32,size:vec2u)->vec2u{
   sizes[lane]=size;
   workgroupBarrier();
+  if lane<8u{
+    let base=lane*8u;
+    var s=vec2u(0u);
+    for(var k=0u;k<8u;k++){s+=sizes[base+k];}
+    judge_tiles[lane]=s;
+  }
+  workgroupBarrier();
   if lane==0u{
-    var sum=vec2u(0u);
-    for(var j=0u;j<64u;j++){sum+=sizes[j];}
+    var s=vec2u(0u);
+    for(var k=0u;k<8u;k++){s+=judge_tiles[k];}
+    judge_tiles[0u]=s;
+  }
+  workgroupBarrier();
+  return judge_tiles[0u];
+}
+/*OE_SG_CLUMP_SUM_END*/
+// Settle one clump of a block, and count its indices with the others. The first
+// run counts those that it holds back as well, for the late one.
+fn sum_block(block:u32,lane:u32,size:vec2u,late:bool/*OE_SG_FN_PARAMS*/){
+  let sum=clump_sum64(lane,size/*OE_SG_ARGS*/);
+  if lane==0u{
     let own=block*BLOCK_WORDS;
     if late{verdicts[own+1u]=sum.x;}else{verdicts[own]=sum.x;verdicts[own+1u]=sum.y;}
   }
@@ -169,7 +186,7 @@ fn waits(lane:u32,start:u32,end:u32)->bool{
   return workgroupUniformLoad(&waiting)!=0u;
 }
 @compute @workgroup_size(64)
-fn cull_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+fn cull_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
   let block=id.x;
   let e=lined_for(block,lane);
   let line=lines[e];
@@ -189,11 +206,11 @@ fn cull_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) 
     size=select(0u,clump_size(c),verdict==SHOWN);
   }
   verdicts[block*BLOCK_WORDS+2u+lane]=verdict;
-  sum_block(block,lane,vec2u(size,u32(verdict==HELD)),false);
+  sum_block(block,lane,vec2u(size,u32(verdict==HELD)),false/*OE_SG_ARGS*/);
 }
 // The held ones once more, against the depth of what this frame drew.
 @compute @workgroup_size(64)
-fn cull_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+fn cull_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
   let block=id.x;
   let own=block*BLOCK_WORDS+2u+lane;
   if !waits(lane,0u,verdicts[block*BLOCK_WORDS+1u]){return;}
@@ -211,10 +228,10 @@ fn cull_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) la
       }
     }
   }
-  sum_block(block,lane,vec2u(size,0u),true);
+  sum_block(block,lane,vec2u(size,0u),true/*OE_SG_ARGS*/);
 }
 // Turn the sizes of the blocks into where each starts.
-fn scan_blocks(lane:u32,at:u32,start:u32)->u32{
+fn scan_blocks(lane:u32,at:u32,start:u32/*OE_SG_FN_PARAMS*/)->u32{
   let total=lines[line_rows()].x;
   let share=(total+255u)/256u;
   let a=min(lane*share,total);
@@ -222,7 +239,7 @@ fn scan_blocks(lane:u32,at:u32,start:u32)->u32{
   var sum=0u;
   for(var k=a;k<b;k++){sum+=verdicts[k*BLOCK_WORDS+at];}
   lanes[lane]=sum;
-  scan_lanes(lane);
+  scan_lanes(lane/*OE_SG_ARGS*/);
   var next=start+lanes[lane];
   for(var k=a;k<b;k++){
     let own=k*BLOCK_WORDS+at;
@@ -234,12 +251,12 @@ fn scan_blocks(lane:u32,at:u32,start:u32)->u32{
   return next;
 }
 @compute @workgroup_size(256)
-fn sum_clumps(@builtin(local_invocation_index) lane:u32){_=scan_blocks(lane,0u,0u);}
+fn sum_clumps(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){_=scan_blocks(lane,0u,0u/*OE_SG_ARGS*/);}
 @compute @workgroup_size(256)
-fn sum_late(@builtin(local_invocation_index) lane:u32){
+fn sum_late(@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){
   let n=line_rows();
   let first=lines[n+1u];
-  let end=scan_blocks(lane,1u,first.x);
+  let end=scan_blocks(lane,1u,first.x/*OE_SG_ARGS*/);
   if lane==255u{
     atomicStore(&feedback[24],first.y+end-first.x);
     atomicStore(&feedback[25],end);
@@ -305,7 +322,27 @@ fn draw_late(@builtin(global_invocation_id) id:vec3u){
   let range=min(clump_range(e,1u),vec2u(lines[n+2u].w));
   draw_range(n+e,range);
 }
-fn copy_block(block:u32,lane:u32,verdict:u32,at:u32){
+/*OE_SG_CLUMP_SCAN*/
+fn clump_scan64(lane:u32,size:u32,base:u32){
+  offsets[lane]=size;
+  workgroupBarrier();
+  if lane<8u{
+    let b=lane*8u;
+    var s=0u;
+    for(var k=0u;k<8u;k++){let v=offsets[b+k];offsets[b+k]=s;s+=v;}
+    lane_tiles[lane]=s;
+  }
+  workgroupBarrier();
+  if lane==0u{
+    var s=0u;
+    for(var k=0u;k<8u;k++){let v=lane_tiles[k];lane_tiles[k]=s;s+=v;}
+  }
+  workgroupBarrier();
+  sizes[lane]=vec2u(size,base+offsets[lane]+lane_tiles[lane>>3u]);
+  workgroupBarrier();
+}
+/*OE_SG_CLUMP_SCAN_END*/
+fn copy_block(block:u32,lane:u32,verdict:u32,at:u32/*OE_SG_FN_PARAMS*/){
   let first=block*BLOCK_WORDS;
   if !waits(lane,verdicts[first+at],verdicts[first+BLOCK_WORDS+at]){return;}
   let line=lines[lined_for(block,lane)];
@@ -314,13 +351,7 @@ fn copy_block(block:u32,lane:u32,verdict:u32,at:u32){
   let k=(block-line.x)*64u+lane;
   var size=0u;
   if k<line.z&&verdicts[first+2u+lane]==verdict{size=clump_size(clumps[line.y+k]);}
-  sizes[lane]=vec2u(size,0u);
-  workgroupBarrier();
-  if lane==0u{
-    var sum=verdicts[first+at];
-    for(var j=0u;j<64u;j++){let next=sizes[j].x;sizes[j].y=sum;sum+=next;}
-  }
-  workgroupBarrier();
+  clump_scan64(lane,size,verdicts[first+at]/*OE_SG_ARGS*/);
   let told=lines[line_rows()+2u];
   for(var j=0u;j<64u;j++){
     var size=sizes[j];
@@ -334,6 +365,6 @@ fn copy_block(block:u32,lane:u32,verdict:u32,at:u32){
   }
 }
 @compute @workgroup_size(64)
-fn copy_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){copy_block(id.x,lane,SHOWN,0u);}
+fn copy_clumps(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){copy_block(id.x,lane,SHOWN,0u/*OE_SG_ARGS*/);}
 @compute @workgroup_size(64)
-fn copy_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){copy_block(id.x,lane,LATE,1u);}
+fn copy_late(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32/*OE_SG_PARAMS*/){copy_block(id.x,lane,LATE,1u/*OE_SG_ARGS*/);}
