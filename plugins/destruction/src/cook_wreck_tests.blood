@@ -265,3 +265,49 @@ test "wr_product SimPool parallel close, patch_holes and thin are 1T == 2T == 4T
         assert mn == m1
     }
 }
+
+test "breakable 16x24x16 masonry office cook keeps canonical cross-platform counts and volume" {
+    // Matches `tests/bench/suites/destruction.py` (`_office_obj` + `size:[4,4,4], rubble:0.5,
+    // pattern:{type:"masonry"}`). Locks the canonical ARM64/x86_64/Wasm32 PureQemMeshopt
+    // simplification result (69,230 tris / 68,688 verts / 6143.922 m^3), which drives the
+    // exact tick-90 (79 breaks, 58 moving) and tick-240 (120 breaks, 43 moving) collapse.
+    let model = art.Model.none()
+    let stream = art.VisualStream.new()
+    model.source = "office"
+    let lo = pe_math.Vec3.new(-8.0f32, 0.0f32, -8.0f32)
+    let hi = pe_math.Vec3.new(8.0f32, 24.0f32, 8.0f32)
+    let p = [pe_math.Vec3.zero(); 8]
+    for i in 0u64..8u64 {
+        p[i] = pe_math.Vec3.new(
+            if (i & 1u64) == 0u64 { lo.x } else { hi.x },
+            if (i & 2u64) == 0u64 { lo.y } else { hi.y },
+            if (i & 4u64) == 0u64 { lo.z } else { hi.z },
+        )
+    }
+    let faces: [[u64; 4]; 6] = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]]
+    for f in faces {
+        let first = stream.vertices.len().to_u32()
+        let n = p[f[1]].sub(p[f[0]]).cross(p[f[2]].sub(p[f[0]])).normalize()
+        for j in f {
+            let v = art.ModelVertex.new(p[j], n, pe_math.Vec2.zero())
+            v.color = [255u8, 255u8, 255u8, 255u8]
+            stream.vertices.push(v)
+        }
+        for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { stream.indices.push(first + k) }
+    }
+    model.pieces.push(art.Piece { first: 0u32, count: stream.indices.len().to_u32(), min: lo.to_array(), max: hi.to_array() })
+    let file = art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }
+    let r = WRecipe.read(parse_json_str(r#"{"size":[4,4,4],"rubble":0.5,"pattern":{"type":"masonry"}}"#)?)?
+    let product = wr_product(move file, r)?
+    std.test.assert_eq("pieces", 96u32, jget_u32(product.report, "pieces") ?? 0u32)
+    std.test.assert_eq("joins", 482u32, jget_u32(product.report, "joins") ?? 0u32)
+    std.test.assert_eq("standing", 16u32, jget_u32(product.report, "standing") ?? 0u32)
+    std.test.assert_eq("heaps", 16u32, jget_u32(product.report, "heaps") ?? 0u32)
+    std.test.assert_eq("patches", 8u32, jget_u32(product.report, "patches") ?? 0u32)
+    std.test.assert_eq("cutTriangles", 389318u32, jget_u32(product.report, "cutTriangles") ?? 0u32)
+    std.test.assert_eq("breakFaces", 351438u32, jget_u32(product.report, "breakFaces") ?? 0u32)
+    std.test.assert_eq("triangles", 69230u32, jget_u32(product.report, "triangles") ?? 0u32)
+    std.test.assert_eq("vertices", 68688u32, jget_u32(product.report, "vertices") ?? 0u32)
+    let vol = jget_f32(product.report, "volume") ?? 0.0f32
+    std.test.assert_eq("volume", 6143.922f32, vol)
+}
