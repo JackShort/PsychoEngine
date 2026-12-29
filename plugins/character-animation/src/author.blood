@@ -160,16 +160,19 @@ priv fn anim_json_obj_remove(obj: std.json.Value, key: str) -> (std.json.Value, 
 
 priv fn anim_check_level_in_game(game: std.json.Value, level_opt: Option<str>) -> Option<str> fails { pe_plugin.PluginError } {
     let .Some(level_id) = level_opt else { return .None }
-    let play_v = json_get(game, "play")
-    let levels_v: Option<std.json.Value> = match play_v { .Some(pv) => json_get(pv, "levels"), .None => .None }
-    let scenes_v: Option<std.json.Value> = match levels_v { .Some(lv) => json_get(lv, "scenes"), .None => .None }
-    let .Some(scenes) = scenes_v else {
+    let .Some(pv) = game.get_view("play") else {
         fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
     }
-    let .Some(lv_entry) = json_get(scenes, level_id) else {
+    let .Some(lv) = pv.get_view("levels") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(scenes) = lv.get_view("scenes") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(lv_entry) = scenes.get_view(level_id) else {
         fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
     }
-    if json_get(lv_entry, "scene") is .Some(.Str { value: sn }) {
+    if lv_entry.get_view("scene") is .Some(.Str { value: sn }) {
         return .Some(sn.clone())
     }
     .Some(level_id.clone())
@@ -196,14 +199,14 @@ pub fn run_cook_command(method: str, args_json: str) -> str fails { AnimError } 
                     for j in 0u64..fk.len() {
                         let fstr = match fv[j] {
                             .Str { value } => value.clone()
-                            _ => cook_canonical_json(fv[j])?
+                            _ => std.json.encode<std.json.Value>(fv[j])
                         }
                         let _ = files.insert(fk[j].clone(), move fstr)
                     }
                 } else if cook_is_motion_input(k) {
                     let fstr = match v {
                         .Str { value } => value.clone()
-                        _ => cook_canonical_json(v)?
+                        _ => std.json.encode<std.json.Value>(v)
                     }
                     let _ = files.insert(k.clone(), move fstr)
                 } else {
@@ -215,7 +218,7 @@ pub fn run_cook_command(method: str, args_json: str) -> str fails { AnimError } 
         .Null => {}
         _ => fail anim_err("animation.${method} expects a JSON object of arguments")
     }
-    let clean_json = cook_canonical_json(std.json.Value.Object { keys: move clean_keys, values: move clean_vals })?
+    let clean_json = std.json.encode<std.json.Value>(std.json.Value.Object { keys: move clean_keys, values: move clean_vals })
     let reply = cook_handle(method, clean_json, files)?
     if method == "describe" { return reply.report_json }
 
@@ -290,18 +293,14 @@ priv fn run_cook_command_ctx(
                             }
                             move rtxt
                         } else {
-                            cook_canonical_json(entry) catch {
-                                AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                            }
+                            std.json.encode<std.json.Value>(entry)
                         }
                         let _ = files.insert(fk[j].clone(), move fstr)
                     }
                 } else if cook_is_motion_input(k) {
                     let fstr: str = match v {
                         .Str { value } => value.clone()
-                        _ => cook_canonical_json(v) catch {
-                            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                        }
+                        _ => std.json.encode<std.json.Value>(v)
                     }
                     let _ = files.insert(k.clone(), move fstr)
                 } else {
@@ -313,9 +312,7 @@ priv fn run_cook_command_ctx(
         .Null => {}
         _ => fail pe_plugin.PluginError.ValidationFailed { reason: "animation.${method} expects a JSON object of arguments" }
     }
-    let clean_json = cook_canonical_json(std.json.Value.Object { keys: move clean_keys, values: move clean_vals }) catch {
-        AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-    }
+    let clean_json = std.json.encode<std.json.Value>(std.json.Value.Object { keys: move clean_keys, values: move clean_vals })
     let reply = cook_handle(method, clean_json, files) catch {
         AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
     }
@@ -342,21 +339,13 @@ priv fn run_cook_command_ctx(
 
 priv fn count_scene_anim_components(scene_v: std.json.Value) -> str {
     let counts = Vec.filled<u64>(25u64, 0u64)
-    if json_get(scene_v, "entities") is .Some(.List { items }) {
+    if scene_v.get_view("entities") is .Some(.List { items }) {
         for i in 0u64..items.len() {
-            let ent = items[i]
-            let .Some(comps) = json_get(ent, "components") else { continue }
-            let pd = json_get(comps, "PluginData")
-            let ext_anim: Option<std.json.Value> = match json_get(comps, "Extensions") {
-                .Some(ext) => json_get(ext, "character-animation")
-                .None => .None
-            }
+            let .Some(comps) = items[i].get_view("components") else { continue }
+            let .Some(pd) = comps.get_view("PluginData") else { continue }
             for ci in 0u64..25u64 {
-                let short = ALL_COMPONENT_NAMES[ci]
-                let full = "character-animation.${short}"
-                let has_pd = match pd { .Some(p) => json_get(p, full).is_some(), .None => false }
-                let has_ext = match ext_anim { .Some(ea) => json_get(ea, short).is_some(), .None => false }
-                if has_pd || has_ext {
+                let full = "character-animation.${ALL_COMPONENT_NAMES[ci]}"
+                if pd.get_view(full).is_some() {
                     counts[ci] += 1u64
                 }
             }
@@ -407,31 +396,10 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
     }
 
     fn register_schemas(_p: AnimationAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
-        register_schema_entry(mut reg, "character-animation.MotionBank", "Shared looping motion bank storing trajectory and limb landmarks.", std.Component.component_schema_json<MotionBankMeta>())?
-        register_schema_entry(mut reg, "character-animation.Performer", "Motion-matched character performer with reach targets, face expression, and speech.", std.Component.component_schema_json<PerformerMeta>())?
-        register_schema_entry(mut reg, "character-animation.Rig", "Fitted character solve skeleton with 2-link IK chains, limits, digits, springs, and colliders.", std.Component.component_schema_json<RigMeta>())?
-        register_schema_entry(mut reg, "character-animation.Posture", "Per-character full-body IK, foot contact planting, digit curl, and secondary spring posture.", std.Component.component_schema_json<PostureMeta>())?
-        register_schema_entry(mut reg, "character-animation.ContactIndex", "Per-page common contact mask lower bound for coarse motion-matching page shortlisting.", std.Component.component_schema_json<ContactIndexMeta>())?
-        register_schema_entry(mut reg, "character-animation.MotionPage", "Page of fitted trajectory and landmark pose features.", std.Component.component_schema_json<MotionPageMeta>())?
-        register_schema_entry(mut reg, "character-animation.Library", "Shared motion-matching directory indexing MotionPage entities.", std.Component.component_schema_json<LibraryMeta>())?
-        register_schema_entry(mut reg, "character-animation.Mover", "Motion-matching actor binding a Library, search intent, cost weights, and active clip clock.", std.Component.component_schema_json<MoverMeta>())?
-        register_schema_entry(mut reg, "character-animation.MotionDetails", "C1 landmark inertialization history, offsets, alternatives, and cost diagnostics for a Mover.", std.Component.component_schema_json<MotionDetailsMeta>())?
-        register_schema_entry(mut reg, "character-animation.Warp", "Bounded displacement and heading warp over an explicit tick window without teleporting.", std.Component.component_schema_json<WarpMeta>())?
-        register_schema_entry(mut reg, "character-animation.AttentionPlan", "Spatial attention budget scheduler with hysteresis, radius, reserved slots, and linked pairs.", std.Component.component_schema_json<AttentionPlanMeta>())?
-        register_schema_entry(mut reg, "character-animation.Attention", "Individual damped yaw/pitch gaze layer with angular limits, cadence, and marker capture.", std.Component.component_schema_json<AttentionMeta>())?
-        register_schema_entry(mut reg, "character-animation.AttentionStyle", "Shared gaze joint placement, limits, response, and target referenced by AttentionMembers.", std.Component.component_schema_json<AttentionStyleMeta>())?
-        register_schema_entry(mut reg, "character-animation.AttentionMember", "Shared-style gaze participant referencing an AttentionStyle with per-actor cadence.", std.Component.component_schema_json<AttentionMemberMeta>())?
-        register_schema_entry(mut reg, "character-animation.Follower", "Lightweight crowd avatar sharing a leader Mover trajectory with phase offset.", std.Component.component_schema_json<FollowerMeta>())?
-        register_schema_entry(mut reg, "character-animation.Ensemble", "Synchronized multi-participant choreography timeline with locks, offsets, and markers.", std.Component.component_schema_json<EnsembleMeta>())?
-        register_schema_entry(mut reg, "character-animation.Role", "Synchronized ensemble participant storing anchor goal, lock weight, markers, and contacts.", std.Component.component_schema_json<RoleMeta>())?
-        register_schema_entry(mut reg, "character-animation.Puppet", "Active ragdoll/physical-reaction controller coordinating dynamic Drive bodies and get-up recovery.", std.Component.component_schema_json<PuppetMeta>())?
-        register_schema_entry(mut reg, "character-animation.Drive", "Dynamic rigid-body PD drive, velocity handoff, and angular cone reaction for a Puppet.", std.Component.component_schema_json<DriveMeta>())?
-        register_schema_entry(mut reg, "character-animation.SpeechPage", "Page of mouth visemes, cues, confidence, and brow/head gestures.", std.Component.component_schema_json<SpeechPageMeta>())?
-        register_schema_entry(mut reg, "character-animation.Utterance", "Paged speech track directory indexing SpeechPage entities.", std.Component.component_schema_json<UtteranceMeta>())?
-        register_schema_entry(mut reg, "character-animation.Dialogue", "Source-time speech playback, gaze, blinks, expression, and 4-channel direct facial overrides.", std.Component.component_schema_json<DialogueMeta>())?
-        register_schema_entry(mut reg, "character-animation.PoseInput", "Pinned bone pose sampling, Posture base feed, joint control weights, and post-solve capture.", std.Component.component_schema_json<PoseInputMeta>())?
-        register_schema_entry(mut reg, "character-animation.Attachments", "Moving socket bone propagation into Posture effector sockets or Role mount anchors.", std.Component.component_schema_json<AttachmentsMeta>())?
-        register_schema_entry(mut reg, "character-animation.Adaptation", "Bounded stride, heading, and slope adaptation mapping Mover landmarks to Posture effectors.", std.Component.component_schema_json<AdaptationMeta>())?
+        let comps = script_components()
+        for i in 0u64..comps.len() {
+            register_schema_entry(mut reg, comps[i].name, comps[i].about, comps[i].schema_json)?
+        }
     }
 
     fn execute_command(
@@ -464,6 +432,9 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
             let cfg = AnimationConfig.from_json_value(val) catch {
                 AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
+            cfg.validate() catch {
+                AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
             let serialized = cfg.to_json_str()
             let cfg_val = std.json.Value.parse(serialized) catch {
                 std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "failed to encode AnimationConfig" }
@@ -481,13 +452,12 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
                 }
                 let pcfgs2 = anim_json_obj_set(pcfgs, PLUGIN_ID, move cfg_val)
                 let game2 = anim_json_obj_set(game, "pluginConfigs", move pcfgs2)
-                let out_game = cook_canonical_json(game2) catch {
-                    AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                }
+                let out_game = std.json.encode<std.json.Value>(game2)
                 ctx.write("game.json", out_game)
             }
             let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), move serialized)
-            return "{\"op\":\"animation.configure\",\"revision\":\"${ctx.revision}\",\"level\":${level_json},\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"publishPoses\":${if cfg.publish_poses { "true" } else { "false" }},\"writePresentation\":${if cfg.write_presentation { "true" } else { "false" }},\"maxActors\":${cfg.max_actors},\"sampleRateHz\":${cfg.sample_rate_hz}}"
+            let rev_field = if !ctx.changed.is_empty() { "" } else { "\"revision\":\"${ctx.revision}\"," }
+            return "{\"op\":\"animation.configure\",${rev_field}\"level\":${level_json},\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"publishPoses\":${if cfg.publish_poses { "true" } else { "false" }},\"writePresentation\":${if cfg.write_presentation { "true" } else { "false" }},\"maxActors\":${cfg.max_actors},\"sampleRateHz\":${cfg.sample_rate_hz}}"
         }
         if cmd == "animation.clear" {
             ctx.require_grant(.Stage, cmd)?
@@ -505,9 +475,7 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
                     fail pe_plugin.PluginError.ValidationFailed { reason: "no configured character-animation plugin to clear" }
                 }
                 let game2 = anim_json_obj_set(game, "pluginConfigs", move pcfgs2)
-                let out_game = cook_canonical_json(game2) catch {
-                    AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                }
+                let out_game = std.json.encode<std.json.Value>(game2)
                 ctx.write("game.json", out_game)
                 let _ = ctx.plugin_configs.remove(PLUGIN_ID)
             } else {
@@ -515,28 +483,26 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
                     fail pe_plugin.PluginError.ValidationFailed { reason: "no configured character-animation plugin to clear" }
                 }
             }
-            return "{\"op\":\"animation.clear\",\"revision\":\"${ctx.revision}\",\"level\":${level_json},\"cleared\":true}"
+            let rev_field = if !ctx.changed.is_empty() { "" } else { "\"revision\":\"${ctx.revision}\"," }
+            return "{\"op\":\"animation.clear\",${rev_field}\"level\":${level_json},\"cleared\":true}"
         }
         if cmd == "animation.config" {
             ctx.require_grant(.Read, cmd)?
-            let cfg_opt: Option<str> = .None
+            let cfg_raw_opt: Option<std.json.Value> = .None
             let comps_json: str = "{}"
             if ctx.record("game.json")? is .Some(game_txt) {
                 let game = std.json.Value.parse(game_txt) catch {
                     std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json" }
                 }
                 let scene_override = anim_check_level_in_game(game, clone_opt_str(level_opt))?
-                if json_get(game, "pluginConfigs") is .Some(pcfgs) {
-                    if json_get(pcfgs, PLUGIN_ID) is .Some(cv) {
-                        let s = cook_canonical_json(cv) catch {
-                            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                        }
-                        cfg_opt = .Some(move s)
+                if game.get_view("pluginConfigs") is .Some(pcfgs) {
+                    if pcfgs.get_view(PLUGIN_ID) is .Some(cv) {
+                        cfg_raw_opt = .Some(cv.to_owned())
                     }
                 }
                 let scene_name = match scene_override {
                     .Some(sn) => move sn
-                    .None => match json_get(game, "scene") { .Some(.Str { value }) => value.clone(), _ => "main" }
+                    .None => match game.get_view("scene") { .Some(.Str { value }) => value.clone(), _ => "main" }
                 }
                 if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_txt) {
                     if (try std.json.Value.parse(scene_txt)) is .Ok(sv) {
@@ -545,12 +511,25 @@ impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
                 }
             } else {
                 if ctx.plugin_configs.get_view(PLUGIN_ID) is .Some(s) {
-                    cfg_opt = .Some(s.to_owned())
+                    let parsed_c = std.json.Value.parse(s) catch {
+                        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid character-animation plugin config JSON" }
+                    }
+                    cfg_raw_opt = .Some(move parsed_c)
                 }
             }
-            let configured = cfg_opt.is_some()
-            let active = anim_is_active_json(clone_opt_str(cfg_opt))
-            let cfg_json = match cfg_opt { .Some(s) => s, .None => "null" }
+            let configured = cfg_raw_opt.is_some()
+            let active = false
+            let cfg_json = "null"
+            if cfg_raw_opt is .Some(raw_v) {
+                let cfg = AnimationConfig.from_json_value(raw_v) catch {
+                    AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                cfg.validate() catch {
+                    AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                active = cfg.enabled
+                cfg_json = if cfg.enabled { cfg.to_json_str() } else { "null" }
+            }
             return "{\"revision\":\"${ctx.revision}\",\"plugin\":\"${PLUGIN_ID}\",\"configured\":${if configured { "true" } else { "false" }},\"active\":${if active { "true" } else { "false" }},\"config\":${cfg_json},\"components\":${comps_json},\"limits\":{\"rigJoints\":${MAX_RIG_JOINTS},\"rigChains\":${MAX_RIG_CHAINS},\"libraryPages\":${MAX_LIBRARY_PAGES},\"utteranceFrames\":${MAX_UTTERANCE_FRAMES},\"attentionSlots\":${MAX_ATTENTION_SLOTS},\"ensembleParticipants\":${MAX_ENSEMBLE_PARTICIPANTS},\"puppetBodies\":${MAX_PUPPET_BODIES},\"motionBankSamples\":${MAX_BANK_SAMPLES},\"cookDocumentBytes\":${COOK_MAX_DOC},\"cookSamplesBytes\":${COOK_MAX_SAMPLES}},\"clockHz\":${HZ}}"
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }

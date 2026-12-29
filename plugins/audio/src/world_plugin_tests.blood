@@ -362,3 +362,91 @@ test "audio_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     let .Some(p0) = state.audio.portals.get_view("portal_0") else { assert false; return }
     assert !p0.open
 }
+
+@derive(Copy)
+struct SpatialMockEnv {
+    pub has_water_service: bool
+}
+
+impl world.PluginServices for SpatialMockEnv {
+    fn has_water(s: SpatialMockEnv) -> bool { s.has_water_service }
+
+    fn air(_s: SpatialMockEnv, point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        let a = pe_plugin.AtmosphereSample.default()
+        // High wind ONLY at x > 5 to test updated listener.at sampling in command("step")!
+        a.wind = if point.x > 5.0f32 { pe_math.Vec3.new(20.0f32, 0.0f32, 0.0f32) } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+        .Some(a)
+    }
+
+    fn water(_s: SpatialMockEnv, point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        // Return Some(water) at x > 5 (must gate waterfall & water_bank OFF!), None at x <= 5
+        if point.x > 5.0f32 {
+            let ws = pe_plugin.WaterSurfaceSample.default()
+            ws.height = 4.0f32
+            ws.velocity = pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+            .Some(ws)
+        } else {
+            .None
+        }
+    }
+
+    fn water_bank(_s: SpatialMockEnv, _x: f32, _z: f32) -> f32 { 2.0f32 }
+
+    fn waterfall(_s: SpatialMockEnv, _point: pe_math.Vec3, _only: str, _decks: [Option<pe_plugin.DeckPlace>]) -> Option<pe_plugin.WaterSurfaceSample> {
+        let wf = pe_plugin.WaterSurfaceSample.default()
+        wf.height = 8.0f32
+        wf.velocity = pe_math.Vec3.new(0.0f32, -6.0f32, 0.0f32)
+        wf.foam = 0.9f32
+        .Some(wf)
+    }
+}
+
+test "audio_world_plugin_parity_start_false_step_listener_env_water_gating_and_acoustics_rollback" {
+    let terrain = world.Terrain.flat(0.0f32)
+    let proj = make_audio_world_project("{\"audio\":{\"revision\":\"v1\"}}", "")
+    let plugin: Sim<SpatialMockEnv> = Sim {}
+
+    // 1. Sim.start fails with ValidationFailed when config_json == "false"
+    let start_false = try world.WorldPlugin.start(plugin, proj, "false", 17u32, terrain)
+    assert start_false is .Err(.ValidationFailed { .. })
+
+    // 2. Sim.command("step") samples sibling env at UPDATED listener.at AND gates waterfall when water is Some!
+    let .Ok(state) = try world.WorldPlugin.start(plugin, proj, "{\"environment\":{\"enabled\":true}}", 17u32, terrain) else { assert false; return }
+    let phys = world.Physics.default()
+    let poses = world.Poses.new()
+    let mock = SpatialMockEnv { has_water_service: true }
+    let t1 = world.PluginTick.at(1u32, 17u32, -10.0f32)
+
+    // Listener starts at x=0 (where water is None -> waterfall is sampled, wind=1 m/s)
+    let _ = world.WorldPlugin.command(plugin, mut state, "step", "{\"listener\":{\"at\":[0,1.5,0]}}", t1, terrain, mock, mut phys, mut poses) catch { _ => { assert false; return } }
+    assert state.audio.environment.wind_speed < 2.0f32
+    assert state.audio.environment.waterfall_proximity > 0.0f32
+
+    // Move listener to x=10 inside step command: MUST sample at x=10 (wind=20 m/s, water=Some -> submerged=true, waterfall gated OFF!)
+    let t2 = world.PluginTick.at(2u32, 17u32, -10.0f32)
+    let _ = world.WorldPlugin.command(plugin, mut state, "step", "{\"listener\":{\"at\":[10,1.5,0]}}", t2, terrain, mock, mut phys, mut poses) catch { _ => { assert false; return } }
+    assert state.audio.environment.wind_speed > 19.0f32
+    assert state.audio.environment.submerged
+    assert state.audio.environment.waterfall_proximity == 0.0f32
+
+    // 3. receive_tables / copy_for_step None -> Some(400) -> rollback to None -> re-switch to Some(400) integrity!
+    let s0 = SimState { audio: AudioState.from_project(AudioProject.blank(), AudioPluginConfig.default(), 1u32) catch { _ => AudioState.default() } }
+    assert s0.audio.config.acoustics is .None
+    let snap0 = pe_plugin.PluginState.snapshot(s0)
+
+    let .Some(s1) = world.PluginServices.without_tables(s0) else { assert false; return }
+    world.PluginServices.take_tables(mut s1, mut s0)
+    let _ = world.WorldPlugin.command(plugin, mut s1, "configure", "{\"speedMps\":410.0}", t1, terrain, mock, mut phys, mut poses) catch { _ => { assert false; return } }
+    assert match s1.audio.config.acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
+    let snap1 = pe_plugin.PluginState.snapshot(s1)
+
+    // Roll back to s0 (None): acoustics becomes None on s0 (stashed, NOT dropped!)
+    world.PluginServices.take_tables(mut s0, mut s1)
+    assert s0.audio.config.acoustics is .None
+    assert pe_plugin.PluginState.snapshot(s0) == snap0
+
+    // Re-switch back to s1 (Some(410)): acoustics MUST be restored with speed_mps=410 and matching snapshot!
+    world.PluginServices.take_tables(mut s1, mut s0)
+    assert match s1.audio.config.acoustics { .Some(a) => std.f32.abs(a.speed_mps - 410.0f32) < 1.0e-4f32, .None => false }
+    assert pe_plugin.PluginState.snapshot(s1) == snap1
+}

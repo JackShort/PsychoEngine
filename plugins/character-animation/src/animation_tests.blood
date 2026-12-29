@@ -43,7 +43,7 @@ test "dormant activation and AnimationConfig validation" {
     assert anim_is_active(AnimActivation { has_plugin_config: true, explicitly_disabled: false })
 
     assert !anim_is_active_json(.None)
-    assert !anim_is_active_json(.Some("null"))
+    assert anim_is_active_json(.Some("null"))
     assert !anim_is_active_json(.Some("false"))
     assert !anim_is_active_json(.Some("{\"enabled\":false}"))
     assert anim_is_active_json(.Some("true"))
@@ -465,7 +465,7 @@ test "physical puppet ragdoll, cone projection, floor recovery and lifted 32-bod
         let drv = DriveComponent.default(); drv.puppet = .Some("ragdoll32"); drv.joint = i.to_u32()
         let _ = st.drives.insert(bid.clone(), move drv)
         let pos: [f32; 3] = [0.0f32, 0.5f32 + i.to_f32() * 0.05f32, 0.0f32]
-        phys.insert(bid.clone(), dyn_b, pos, IDENTITY)
+        phys.insert(bid, dyn_b, pos, IDENTITY)
         let _ = poses.insert(bid, AnimPresentation.at(pos))
     }
     assert (try pup.validate()).is_ok()
@@ -900,25 +900,21 @@ test "AuthorPlugin registers 9 commands, 25 @component schemas, enforces Grants 
     let ctx4 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev4")
     assert (try run_anim_author_cmd(ap, mut ctx4, "animation.clear", "{}", mut records, proj_files)).is_err()
 
-    // Cooker parity vs Rust golden.json: all 5 presets create/validate/compile/probe + exact canonical sorted-key SHA-256
+    // Cooker parity vs live Rust engine: all 5 presets create/validate/compile/probe + exact IndexMap SHA-256
     let empty_f = pe_codec.SortedMap.new<str>()
     let pnames: [str; 5] = ["guide", "limb", "dialogue", "cycles", "attention"]
     let expected_shas: [str; 5] = [
-        "ded6579e102519f7f1913306654fff58300c90709c2f87b1bdba7d7d6d511b2e",
-        "67983bfd42cdb6acc741886f1c88b962b94a5053b2c3a4964c21db080af203ff",
-        "c7052abee4dc1f37497f9a95bd3a37ab23bfd6aacd9c3107364636ea34b20483",
-        "932b12ccc77815b0f1e30055c5412a044c98fc814a1612a3085a12333b8d3bd1",
-        "f92f2898a8477bcd8028288ec1f00bca7cef9d85ca9680488f0f185bf97717d4",
+        "8411a63fdb544e4160abafcfc9cbb86a726d381a81f046aba7477f35422978e0",
+        "7430609823cd9fc369f09f6101e398d4c23c8c819dfd41d1707ea5237baaa56c",
+        "d29a52e6d0ef5507ed2157406337607d81bcc4dbe1a33fe071243fd5980cc155",
+        "8902a79c8fcaff1dc00959d4cf603cd2c801f358d089aef116b5b821cf47f1a5",
+        "db304f61ee48d6e59e2999aec9e386d3b8564fd73eb807cb9a60ee93fc84cc72",
     ]
     for i in 0u64..5u64 {
         let cr = cook_handle("create", "{\"preset\":\"${pnames[i]}\"}", empty_f) catch { AnimError { .. } => { assert false; return } }
         let cr_rep = parse_json_ok(cr.report_json)
         let cr_sha = match json_get(cr_rep, "sourceSha256") { .Some(.Str { value }) => value.clone(), _ => "" }
-        if i != 3u64 {
-            assert "${pnames[i]}:${cr_sha}" == "${pnames[i]}:${expected_shas[i]}"
-        } else {
-            assert !cr_sha.is_empty()
-        }
+        assert "${pnames[i]}:${cr_sha}" == "${pnames[i]}:${expected_shas[i]}"
         let src = cr.products[0u64].data
         let vr = cook_handle("validate", "{\"source\":${src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
         assert vr.products.is_empty()
@@ -1145,5 +1141,534 @@ test "cooker pairs validation, cyclic rig rejection and script members query" {
     let poses = pe_codec.SortedMap.new<AnimPresentation>()
     let mq = st.script_query("members", "{\"component\":\"Rig\"}", 0u32, phys, poses)?
     assert mq == "[\"rig_a\",\"rig_b\"]"
+}
+
+// ============================================================================
+// 16. Deep Cooker, Schema & Author RPC Parity Regression Tests
+// ============================================================================
+
+test "cooker describe, 25 real schemas, rig/speech/attention parity, external motion samples and author RPC" {
+    let ap = AnimationAuthorPlugin {}
+    let empty_f = pe_codec.SortedMap.new<str>()
+
+    // 1. `animation.describe` FULL Rust parity
+    let desc = cook_handle("describe", "{}", empty_f)?
+    let dv = parse_json_ok(desc.report_json)
+    assert json_get(dv, "ok") is .Some(.Bool { value: true })
+    assert json_num(dv, "version") == 1.0
+    assert json_get(dv, "id") is .Some(.Str { value: "character-animation" })
+    if json_get(dv, "methods") is .Some(ms) {
+        assert json_get(ms, "describe") is .Some(_)
+        assert json_get(ms, "create") is .Some(_)
+        assert json_get(ms, "edit") is .Some(_)
+        assert json_get(ms, "validate") is .Some(_)
+        assert json_get(ms, "compile") is .Some(_)
+        assert json_get(ms, "probe") is .Some(_)
+        if json_get(ms, "compile") is .Some(cm) {
+            assert json_get(cm, "description") is .Some(.Str { .. })
+            assert json_get(cm, "example") is .Some(.Object { .. })
+        } else { assert false }
+    } else { assert false }
+    if json_get(dv, "documents") is .Some(docs) {
+        assert json_get(docs, "common") is .Some(_)
+        assert json_get(docs, "rig") is .Some(_)
+        assert json_get(docs, "speech") is .Some(_)
+        assert json_get(docs, "motion") is .Some(_)
+        assert json_get(docs, "attention") is .Some(_)
+    } else { assert false }
+    if json_get(dv, "source") is .Some(src_d) {
+        assert json_num(src_d, "limitBytes") == 16777216.0
+        assert json_get(src_d, "input") is .Some(.Str { .. })
+        assert json_get(src_d, "editing") is .Some(.Str { .. })
+        assert json_get(src_d, "outputs") is .Some(.Str { .. })
+    } else { assert false }
+    if json_get(dv, "preview") is .Some(prev_d) {
+        assert json_get(prev_d, "case") is .Some(.Str { .. })
+        assert json_get(prev_d, "request") is .Some(.Str { .. })
+        assert json_get(prev_d, "binding") is .Some(.Str { .. })
+    } else { assert false }
+
+    // 2. `register_schemas` registers real 25 Rust-parity schemas (no Meta stubs)
+    let reg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut reg)?
+    assert reg.len() == 25u64
+    if reg.get_view("character-animation.Dialogue") is .Some(ds) {
+        let dsv = parse_json_ok(ds.schema_json)
+        if json_get(dsv, "properties") is .Some(props) {
+            assert json_has(props, "loop")
+            assert !json_has(props, "looping")
+        } else { assert false }
+    } else { assert false }
+    if reg.get_view("character-animation.ContactIndex") is .Some(cs) {
+        let csv = parse_json_ok(cs.schema_json)
+        if json_get(csv, "properties") is .Some(props) {
+            assert json_has(props, "common")
+            assert !json_has(props, "page_count")
+        } else { assert false }
+    } else { assert false }
+    if reg.get_view("character-animation.MotionPage") is .Some(ms) {
+        let msv = parse_json_ok(ms.schema_json)
+        if json_get(msv, "properties") is .Some(props) {
+            assert json_has(props, "samples")
+            assert !json_has(props, "sample_rows")
+        } else { assert false }
+    } else { assert false }
+    if reg.get_view("character-animation.SpeechPage") is .Some(ss) {
+        let ssv = parse_json_ok(ss.schema_json)
+        if json_get(ssv, "properties") is .Some(props) {
+            assert json_has(props, "frames")
+            assert !json_has(props, "frame_rows")
+        } else { assert false }
+    } else { assert false }
+
+    // 3. Guide rig: `report.reachMetres`, `profile.{grips,sockets,morphs}`, exact Rust `profile.digest`
+    let g_src = cook_preset_json("guide")?
+    let g_comp = cook_handle("compile", "{\"source\":${g_src}}", empty_f)?
+    let g_rep = parse_json_ok(g_comp.report_json)
+    if json_get(g_rep, "reachMetres") is .Some(.Object { keys: rm_k, values: rm_v }) {
+        assert rm_k.len() >= 2u64
+        if rm_v[0u64] is .List { items: rbounds } {
+            assert rbounds.len() == 2u64
+            let rmax = json_parse_f32(rbounds[1u64], "reachMetres.max")?
+            assert rmax > 0.1f32
+        } else { assert false }
+    } else { assert false }
+    let prof_json = for pi in 0u64..g_comp.products.len() {
+        if g_comp.products[pi].id == "profile" { break g_comp.products[pi].data.clone() }
+    } else { "" }
+    let prof_v = parse_json_ok(prof_json)
+    assert json_get(prof_v, "grips") is .Some(.Object { .. })
+    assert json_get(prof_v, "sockets") is .Some(.Object { .. })
+    assert json_get(prof_v, "morphs") is .Some(.Object { .. })
+    assert json_get(prof_v, "digest") is .Some(.Str { value: "ca4e33098a0d1abb990c66f156dddb13f770d5f03842d10364cec91380a62172" })
+
+    // Rig morphs & keymap validation + C1 control char + non-object source rejection
+    assert (try cook_handle("validate", "{\"source\":123}", empty_f)).is_err()
+    assert (try cook_handle("validate", "{\"source\":{\"version\":1,\"kind\":\"rig\",\"id\":\"bad\\u0085id\"}}", empty_f)).is_err()
+    let bad_morph_src = try cook_handle("edit", "{\"source\":${g_src},\"patch\":{\"morphs\":{\"jaw\":123}}}", empty_f)
+    assert bad_morph_src.is_err()
+    let bad_role_src = try cook_handle("edit", "{\"source\":${g_src},\"patch\":{\"roles\":{\"\": \"hips\"}}}", empty_f)
+    assert bad_role_src.is_err()
+    // Reject files.samples on non-motion doc
+    let bogus_f = pe_codec.SortedMap.new<str>()
+    let _ = bogus_f.insert("samples", "{}")
+    assert (try cook_handle("validate", "{\"source\":${g_src}}", bogus_f)).is_err()
+
+    // 4. Speech preset: exact Rust Utterance.track == 3533329126 and report.labels
+    let d_src = cook_preset_json("dialogue")?
+    let d_comp = cook_handle("compile", "{\"source\":${d_src}}", empty_f)?
+    let d_rep = parse_json_ok(d_comp.report_json)
+    if json_get(d_rep, "labels") is .Some(lbls) {
+        assert json_num(lbls, "AA") == 1.0
+        assert json_num(lbls, "EE") == 1.0
+        assert json_num(lbls, "MBP") == 2.0
+        assert json_num(lbls, "OO") == 1.0
+        assert json_num(lbls, "TL") == 1.0
+    } else { assert false }
+    let d_ent_json = for pi in 0u64..d_comp.products.len() {
+        if d_comp.products[pi].id == "entities" { break d_comp.products[pi].data.clone() }
+    } else { "" }
+    let d_ents = parse_json_ok(d_ent_json)
+    if d_ents is .List { items } && items.len() > 0u64 {
+        if json_get(items[0u64], "components") is .Some(cs) && json_get(cs, "Utterance") is .Some(uv) {
+            assert json_num(uv, "track") == 3533329126.0
+        } else { assert false }
+    } else { assert false }
+
+    // 5. Motion preset: analysis, required/missingActions, clip.contacts, clip.distance, probe path & mandatory cap, row checks
+    let c_src = cook_preset_json("cycles")?
+    let c_comp = cook_handle("compile", "{\"source\":${c_src}}", empty_f)?
+    let c_rep = parse_json_ok(c_comp.report_json)
+    if json_get(c_rep, "analysis") is .Some(an) {
+        if json_get(an, "wait") is .Some(ia) {
+            assert json_get(ia, "loop") is .Some(.Bool { value: true })
+            assert json_num(ia, "samples") >= 2.0
+            assert json_num(ia, "duration") > 0.0
+            assert json_num(ia, "segments") >= 1.0
+            assert json_get(ia, "sections") is .Some(.List { .. })
+        } else { assert false }
+        assert json_get(an, "walk") is .Some(.Object { .. })
+    } else { assert false }
+
+    // required & missingActions
+    let c_req_ed = cook_handle("edit", "{\"source\":${c_src},\"patch\":{\"required\":[1,2,99]}}", empty_f)?
+    let c_req_rep = parse_json_ok(c_req_ed.report_json)
+    if json_get(c_req_rep, "missingActions") is .Some(.List { items }) {
+        assert items.len() == 1u64
+        assert (json_parse_u32(items[0u64], "ma")?) == 99u32
+    } else { assert false }
+
+    // clip.contacts override & clip.distance curve validation/evaluation
+    let c_ov_ok = try cook_handle("edit", "{\"source\":${c_src},\"replace\":[{\"path\":[\"clips\",0],\"value\":{\"name\":\"wait\",\"action\":1,\"contacts\":{\"left\":[[0,0.5]]}}}]}", empty_f)
+    assert c_ov_ok.is_ok()
+    let c_dist_bad = try cook_handle("edit", "{\"source\":${c_src},\"replace\":[{\"path\":[\"clips\",0],\"value\":{\"name\":\"wait\",\"action\":1,\"distance\":[[0,0],[9.9,2.0]]}}]}", empty_f)
+    assert c_dist_bad.is_err()
+    let c_dist_ok = cook_handle("edit", "{\"source\":${c_src},\"replace\":[{\"path\":[\"clips\",0],\"value\":{\"name\":\"wait\",\"action\":1,\"distance\":[[0,0],[1.0,2.5]]}}]}", empty_f)?
+    let c_prb_path = cook_handle("probe", "{\"source\":${c_dist_ok.products[0u64].data},\"velocity\":[0,1.5],\"facing\":[0,1],\"path\":[[0,0.3],[0,0.6],[0,1.05]],\"distance\":1.0,\"mandatory\":1}", empty_f)?
+    let case_json = for pi in 0u64..c_prb_path.products.len() {
+        if c_prb_path.products[pi].id == "case" { break c_prb_path.products[pi].data.clone() }
+    } else { "" }
+    assert case_json.contains("[0.0,0.3,0.0,0.6]") && case_json.contains("[0.0,1.05,1,1]")
+    // mandatory exceeding contacts.len() bitmask must be rejected
+    assert (try cook_handle("probe", "{\"source\":${c_src},\"mandatory\":4}", empty_f)).is_err()
+
+    // Motion row validation: wrong clip name, wrong frame, non-array contacts, >10000 sample
+    let bad_row_clip = "{\"version\":1,\"kind\":\"motion\",\"id\":\"m\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"a\",\"clips\":[{\"name\":\"a\"}],\"rows\":{\"a\":[{\"clip\":\"other\",\"frame\":0,\"seconds\":0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"clip\":\"a\",\"frame\":1,\"seconds\":0.5,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"clip\":\"a\",\"frame\":2,\"seconds\":1.0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]}]}}"
+    assert (try cook_handle("validate", "{\"source\":${bad_row_clip}}", empty_f)).is_err()
+    let bad_row_frame = "{\"version\":1,\"kind\":\"motion\",\"id\":\"m\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"a\",\"clips\":[{\"name\":\"a\"}],\"rows\":{\"a\":[{\"frame\":5,\"seconds\":0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"frame\":1,\"seconds\":0.5,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"frame\":2,\"seconds\":1.0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]}]}}"
+    assert (try cook_handle("validate", "{\"source\":${bad_row_frame}}", empty_f)).is_err()
+    let bad_row_cts = "{\"version\":1,\"kind\":\"motion\",\"id\":\"m\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"a\",\"clips\":[{\"name\":\"a\"}],\"rows\":{\"a\":[{\"seconds\":0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":\"bad\"},{\"seconds\":0.5,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"seconds\":1.0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]}]}}"
+    assert (try cook_handle("validate", "{\"source\":${bad_row_cts}}", empty_f)).is_err()
+    let bad_row_huge = "{\"version\":1,\"kind\":\"motion\",\"id\":\"m\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"a\",\"clips\":[{\"name\":\"a\"}],\"rows\":{\"a\":[{\"seconds\":0,\"looping\":true,\"path\":[20000,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"seconds\":0.5,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]},{\"seconds\":1.0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0,0,0]},\"contacts\":[]}]}}"
+    assert (try cook_handle("validate", "{\"source\":${bad_row_huge}}", empty_f)).is_err()
+
+    // 6. Motion external sample files (`files.samples` + `files.samples2` full v1 doc)
+    let ext_dig = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let ext_src = "{\"version\":1,\"kind\":\"motion\",\"id\":\"ext_loco\",\"asset\":\"hero.glb\",\"digest\":\"${ext_dig}\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"a\",\"clips\":[{\"name\":\"a\",\"action\":1},{\"name\":\"b\",\"action\":2}]}"
+    let sample_rows_a = "[{\"seconds\":0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0.1,0,0]},\"contacts\":[\"l\"]},{\"seconds\":0.5,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0.1,0,0]},\"contacts\":[\"l\"]},{\"seconds\":1.0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0.1,0,0]},\"contacts\":[\"l\"]}]"
+    let sample_rows_b = "[{\"seconds\":0,\"looping\":true,\"path\":[0,0,0],\"points\":{\"l\":[0.1,0.1,0]},\"contacts\":[]},{\"seconds\":0.5,\"looping\":true,\"path\":[0,0.5,0],\"points\":{\"l\":[0.1,0,0.2]},\"contacts\":[\"l\"]},{\"seconds\":1.0,\"looping\":true,\"path\":[0,1.0,0],\"points\":{\"l\":[0.1,0.1,0]},\"contacts\":[]}]"
+    let ext_files = pe_codec.SortedMap.new<str>()
+    let _ = ext_files.insert("samples", "{\"asset\":\"hero.glb\",\"digest\":\"${ext_dig}\",\"rows\":{\"a\":${sample_rows_a}}}")
+    let _ = ext_files.insert("samples2", "{\"version\":1,\"kind\":\"motion\",\"id\":\"s2\",\"asset\":\"hero.glb\",\"digest\":\"${ext_dig}\",\"features\":[\"l\"],\"contacts\":[\"l\"],\"fallback\":\"b\",\"clips\":[{\"name\":\"b\"}],\"rows\":{\"b\":${sample_rows_b}}}")
+    let ext_comp = cook_handle("compile", "{\"source\":${ext_src}}", ext_files)?
+    let ext_rep = parse_json_ok(ext_comp.report_json)
+    assert json_get(ext_rep, "asset") is .Some(.Str { value: "hero.glb" })
+    assert json_get(ext_rep, "digest") is .Some(.Str { value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" })
+    if json_get(ext_rep, "sampleInputs") is .Some(.Object { keys: si_k, .. }) {
+        assert si_k.len() == 2u64
+    } else { assert false }
+    // Reject mismatched digest in external sample file
+    let bad_ext_files = pe_codec.SortedMap.new<str>()
+    let _ = bad_ext_files.insert("samples", "{\"asset\":\"hero.glb\",\"digest\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"rows\":{\"a\":${sample_rows_a},\"b\":${sample_rows_b}}}")
+    assert (try cook_handle("validate", "{\"source\":${ext_src}}", bad_ext_files)).is_err()
+
+    // 7. Attention preset: cadences validation & report.cadences, part validation, 80-byte ID limit, request key order
+    let att_src = cook_preset_json("attention")?
+    let att_comp = cook_handle("compile", "{\"source\":${att_src}}", empty_f)?
+    let att_rep = parse_json_ok(att_comp.report_json)
+    if json_get(att_rep, "cadences") is .Some(.List { items: cad_items }) {
+        assert cad_items.len() == 3u64
+        assert (json_parse_u32(cad_items[0u64], "cad0")?) == 1u32
+        assert (json_parse_u32(cad_items[1u64], "cad1")?) == 2u32
+        assert (json_parse_u32(cad_items[2u64], "cad2")?) == 5u32
+    } else { assert false }
+    let req_data = for pi in 0u64..att_comp.products.len() {
+        if att_comp.products[pi].id == "request" { break att_comp.products[pi].data.clone() }
+    } else { "" }
+    let req_v = parse_json_ok(req_data)
+    if req_v is .Object { keys, .. } {
+        assert keys.len() == 6u64
+        assert keys[0u64] == "cadences" && keys[1u64] == "profiles" && keys[2u64] == "plan"
+            && keys[3u64] == "part" && keys[4u64] == "actors" && keys[5u64] == "apply"
+    } else { assert false }
+    // Invalid cadence (0 or >12), invalid part (-1 or empty), oversized >80B actor ID
+    assert (try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"cadences\":[0]}}", empty_f)).is_err()
+    assert (try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"cadences\":[13]}}", empty_f)).is_err()
+    assert (try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"part\":-1}}", empty_f)).is_err()
+    assert (try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"part\":\"\"}}", empty_f)).is_err()
+    let long81 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert (try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"actors\":[\"${long81}\"]}}", empty_f)).is_err()
+
+    // 8. Author RPC: `animation.configure` validates, preserves deep (>20) unrelated game.json, omits stale revision; `animation.config` normalizes
+    let records = pe_codec.SortedMap.new<str>()
+    let deep = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}"
+    let _ = records.insert("game.json", "{\"title\":\"Deep\",\"scene\":\"main\",\"unrelatedDeep\":${deep},\"pluginConfigs\":{\"character-animation\":null}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"entities\":[]}")
+    let proj_files = pe_codec.SortedMap.new<str>()
+
+    // `null` plugin config -> active: true, normalized config defaults
+    let ctx_null = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev0")
+    let cfg_null_out = run_anim_author_cmd(ap, mut ctx_null, "animation.config", "{}", mut records, proj_files)?
+    let cfg_null_v = parse_json_ok(cfg_null_out)
+    assert json_get(cfg_null_v, "configured") is .Some(.Bool { value: true })
+    assert json_get(cfg_null_v, "active") is .Some(.Bool { value: true })
+    assert json_get(cfg_null_v, "config") is .Some(.Object { .. })
+
+    // Invalid config rejected in animation.configure
+    let ctx_bad = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
+    assert (try run_anim_author_cmd(ap, mut ctx_bad, "animation.configure", "{\"value\":{\"sampleRateHz\":5}}", mut records, proj_files)).is_err()
+
+    // Valid animation.configure preserves deep unrelated game.json AND omits stale `"revision"` when `!ctx.changed.is_empty()`
+    let ctx_ok = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
+    let conf_out = run_anim_author_cmd(ap, mut ctx_ok, "animation.configure", "{\"value\":{\"enabled\":false,\"maxActors\":64}}", mut records, proj_files)?
+    let conf_v = parse_json_ok(conf_out)
+    assert !json_has(conf_v, "revision")
+    assert !ctx_ok.changed.is_empty()
+    // Deep unrelated key survived intact
+    let .Some(saved_game) = records.get_view("game.json") else { assert false; return }
+    assert json_has(parse_json_ok(saved_game), "unrelatedDeep")
+
+    // `enabled: false` -> `animation.config` returns configured: true, active: false, config: null
+    let ctx_dis = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev2")
+    let dis_out = run_anim_author_cmd(ap, mut ctx_dis, "animation.config", "{}", mut records, proj_files)?
+    let dis_v = parse_json_ok(dis_out)
+    assert json_get(dis_v, "configured") is .Some(.Bool { value: true })
+    assert json_get(dis_v, "active") is .Some(.Bool { value: false })
+    assert json_get(dis_v, "config") is .Some(.Null)
+
+    // `animation.clear` also omits stale `"revision"` when `!ctx.changed.is_empty()` and preserves deep key
+    let ctx_clr = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev3")
+    let clr_out = run_anim_author_cmd(ap, mut ctx_clr, "animation.clear", "{}", mut records, proj_files)?
+    assert !json_has(parse_json_ok(clr_out), "revision")
+    let .Some(saved_game2) = records.get_view("game.json") else { assert false; return }
+    assert json_has(parse_json_ok(saved_game2), "unrelatedDeep")
+}
+
+// ============================================================================
+// 17. Component JSON Parity, Exact u64 Bitmasks, Unknown Field Rejection & Math
+// ============================================================================
+
+test "component JSON parity: Dialogue loop, exact u64 bitmasks, unknown fields, omit empty words, math/body NaN" {
+    // 1. DialogueComponent uses `"loop"` (NOT `"looping"`) and rejects unknown `"looping"`
+    let dlg = DialogueComponent.default()
+    dlg.looping = true
+    let dj = dlg.to_json_str()
+    let dv = parse_json_ok(dj)
+    assert json_get(dv, "loop") is .Some(.Bool { value: true })
+    assert !json_has(dv, "looping")
+    let dlg_rt = DialogueComponent.from_json_value(dv)?
+    assert dlg_rt.looping
+    assert (try DialogueComponent.from_json_value(parse_json_ok("{\"looping\":true}"))).is_err()
+
+    // 2. Exact 64-bit u64 parsing (bits 53..63 and u64::MAX) + omitting empty word arrays
+    let hi_bits: u64 = (1u64 << 63u64) | (1u64 << 55u64) | 1u64
+    let max_u64: u64 = 18446744073709551615u64
+    let pup_empty = PuppetComponent.default()
+    let pup_empty_v = parse_json_ok(pup_empty.to_json_str())
+    assert !json_has(pup_empty_v, "maskWords")
+    assert !json_has(pup_empty_v, "priorWords")
+    let pup_hi = PuppetComponent.from_json_value(parse_json_ok("{\"maskWords\":[${max_u64},${hi_bits}],\"priorWords\":[${hi_bits}]}"))?
+    assert pup_hi.mask_words.len() == 2u64
+    assert pup_hi.mask_words[0u64] == max_u64
+    assert pup_hi.mask_words[1u64] == hi_bits
+    assert pup_hi.prior_words.len() == 1u64 && pup_hi.prior_words[0u64] == hi_bits
+
+    let ens_empty = EnsembleComponent.default()
+    assert !json_has(parse_json_ok(ens_empty.to_json_str()), "seenWords")
+    let ens_hi = EnsembleComponent.from_json_value(parse_json_ok("{\"seenWords\":[${max_u64},${hi_bits}]}"))?
+    assert ens_hi.seen_words.len() == 2u64
+    assert ens_hi.seen_words[0u64] == max_u64
+    assert ens_hi.seen_words[1u64] == hi_bits
+
+    // 3. Unknown JSON fields rejected across component decoders
+    let bad_obj = parse_json_ok("{\"bogusField\":1}")
+    assert (try RigComponent.from_json_value(bad_obj)).is_err()
+    assert (try MotionBankComponent.from_json_value(bad_obj)).is_err()
+    assert (try PerformerComponent.from_json_value(bad_obj)).is_err()
+    assert (try PostureComponent.from_json_value(bad_obj)).is_err()
+    assert (try ContactIndexComponent.from_json_value(bad_obj)).is_err()
+    assert (try MotionPageComponent.from_json_value(bad_obj)).is_err()
+    assert (try LibraryComponent.from_json_value(bad_obj)).is_err()
+    assert (try MoverComponent.from_json_value(bad_obj)).is_err()
+    assert (try MotionDetailsComponent.from_json_value(bad_obj)).is_err()
+    assert (try WarpComponent.from_json_value(bad_obj)).is_err()
+    assert (try FollowerComponent.from_json_value(bad_obj)).is_err()
+    assert (try AttentionPlanComponent.from_json_value(bad_obj)).is_err()
+    assert (try AttentionComponent.from_json_value(bad_obj)).is_err()
+    assert (try AttentionStyleComponent.from_json_value(bad_obj)).is_err()
+    assert (try AttentionMemberComponent.from_json_value(bad_obj)).is_err()
+    assert (try EnsembleComponent.from_json_value(bad_obj)).is_err()
+    assert (try RoleComponent.from_json_value(bad_obj)).is_err()
+    assert (try PuppetComponent.from_json_value(bad_obj)).is_err()
+    assert (try DriveComponent.from_json_value(bad_obj)).is_err()
+    assert (try SpeechPageComponent.from_json_value(bad_obj)).is_err()
+    assert (try UtteranceComponent.from_json_value(bad_obj)).is_err()
+    assert (try DialogueComponent.from_json_value(bad_obj)).is_err()
+    assert (try PoseInputComponent.from_json_value(bad_obj)).is_err()
+    assert (try AttachmentsComponent.from_json_value(bad_obj)).is_err()
+    assert (try AdaptationComponent.from_json_value(bad_obj)).is_err()
+
+    // 4. `quat_from_mat4` handles tiny scale (0.0005) without collapsing to identity
+    let rot_y = pe_math.Quat.from_rotation_y(1.2f32)
+    let tiny_m = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.new(0.0005f32, 0.0005f32, 0.0005f32),
+        rot_y,
+        pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    )
+    let recovered = quat_from_mat4(tiny_m)
+    let dot_q = std.f32.abs(
+        recovered[0u64] * rot_y.x + recovered[1u64] * rot_y.y
+            + recovered[2u64] * rot_y.z + recovered[3u64] * rot_y.w
+    )
+    assert dot_q > 0.999f32
+
+    // 5. `body.blood` rejects NaN in `bind[j][3]`
+    let nan_rig = make_canonical_rig()
+    nan_rig.bind[1u64][3u64] = 0.0f32 / 0.0f32
+    let st_nan = AnimationState.default()
+    let _ = st_nan.rigs.insert("nanRig", move nan_rig)
+    let p_nan = PostureComponent.default(); p_nan.rig = .Some("nanRig")
+    let _ = st_nan.postures.insert("hero", move p_nan)
+    let poses_nan = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_nan.insert("hero", AnimPresentation.at(ZERO_V3))
+    let phys_nan = AnimPhysics.new()
+    assert (try st_nan.animation_world(1u32, DT_60HZ, 1u32, phys_nan, AnimTerrain.flat(0.0f32), mut poses_nan)).is_err()
+}
+
+// ============================================================================
+// 18. Command Error State Preservation & Explicit `null` Optional Args
+// ============================================================================
+
+test "malformed commands preserve actor state and explicit null optional args use defaults" {
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default())?
+    let _ = st.motion_banks.insert("bank", make_canonical_motion_bank())
+    let _ = st.rigs.insert("rig", make_canonical_rig())
+    let perf = PerformerComponent.default()
+    perf.bank = .Some("bank")
+    perf.velocity = [1.5f32, 2.0f32]
+    let _ = st.performers.insert("hero", move perf)
+
+    let post = PostureComponent.default()
+    post.rig = .Some("rig")
+    let _ = st.postures.insert("hero", move post)
+
+    // Dialogue + Utterance + SpeechPage
+    let sp = SpeechPageComponent.default()
+    for _ in 0u64..8u64 { sp.frames.push([0.4f32, 0.1f32, 0.1f32, 0.0f32]) }
+    let _ = st.speech_pages.insert("sp0", move sp)
+    let utt = UtteranceComponent.default()
+    utt.pages.push(.Some("sp0")); utt.size = 2u32; utt.fps = 30u32; utt.quality = 7u32
+    let _ = st.utterances.insert("u0", move utt)
+    let dlg = DialogueComponent.default()
+    dlg.requested = 2u32; dlg.allowed = 7u32; dlg.channels = 65535u32; dlg.line = .Some("u0")
+    dlg.aim = [0.2f32, 0.3f32, 0.9f32]
+    let _ = st.dialogues.insert("hero", move dlg)
+
+    // Ensemble + 2 Roles
+    let ens = EnsembleComponent.default()
+    ens.count = 2u32; ens.duration = 60u32; ens.status = 1u32; ens.epoch = 1u32; ens.cursor = 5.0f32; ens.speed = 1.0f32
+    ens.people.push(.Some("hero")); ens.people.push(.Some("ally"))
+    ens.anchors.push(.Some("hero")); ens.anchors.push(.Some("hero"))
+    ens.clips.push(1u32); ens.clips.push(1u32)
+    ens.seconds.push(1.0f32); ens.seconds.push(1.0f32)
+    ens.windows.push([0.0f32, 60.0f32, 0.0f32, 0.0f32]); ens.windows.push([0.0f32, 60.0f32, 0.0f32, 0.0f32])
+    ens.offsets.push(ZERO_V4); ens.offsets.push(ZERO_V4)
+    ens.rotations.push(IDENTITY); ens.rotations.push(IDENTITY)
+    let _ = st.ensembles.insert("grp", move ens)
+    let r1 = RoleComponent.default(); r1.group = .Some("grp")
+    let r2 = RoleComponent.default(); r2.group = .Some("grp")
+    let _ = st.roles.insert("hero", move r1)
+    let _ = st.roles.insert("ally", move r2)
+
+    // Puppet + 1 Drive + dynamic physics body
+    let pup = PuppetComponent.default()
+    pup.count = 1u32; pup.root = 0u32; pup.bodies.push(.Some("b0")); pup.owner = 1u32; pup.mode = 2u32
+    let _ = st.puppets.insert("hero", move pup)
+    let drv = DriveComponent.default(); drv.puppet = .Some("hero"); drv.joint = 0u32
+    let _ = st.drives.insert("b0", move drv)
+
+    let phys = AnimPhysics.new()
+    let dyn_b = AnimBody { kind: .Dynamic, shape: .Sphere { radius: 0.2f32 }, mass: 5.0f32, layer: 2u32, sensor: false }
+    phys.insert("b0", dyn_b, [0.0f32, 1.0f32, 0.0f32], IDENTITY)
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("hero", AnimPresentation.at(ZERO_V3))
+    let _ = poses.insert("ally", AnimPresentation.at(ZERO_V3))
+    let _ = poses.insert("b0", AnimPresentation.at([0.0f32, 1.0f32, 0.0f32]))
+
+    // Seed valid IK reach constraint first
+    let r_ok = st.script_command("reach", "{\"actor\":\"hero\",\"id\":7,\"slot\":0,\"point\":[0.2,0.5,0.3]}", 1u32, phys, poses)?
+    assert json_get(parse_json_ok(r_ok), "accepted") is .Some(.Bool { value: true })
+
+    // Malformed commands MUST error and NEVER delete component / runtime state!
+    assert (try st.script_command("steer", "{\"actor\":\"hero\",\"velocity\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("speak", "{\"actor\":\"hero\",\"speech\":123}", 2u32, phys, poses)).is_err()
+    if st.performers.get_view("hero") is .Some(pv) {
+        assert pv.velocity[0u64] == 1.5f32 && pv.velocity[1u64] == 2.0f32
+    } else { assert false }
+
+    assert (try st.script_command("reach", "{\"actor\":\"hero\",\"id\":8,\"slot\":1,\"point\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("grip", "{\"actor\":\"hero\",\"id\":7,\"fingers\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("release", "{\"actor\":\"hero\",\"id\":7,\"fadeTicks\":9999}", 2u32, phys, poses)).is_err()
+    assert st.body_room.actors.contains("hero")
+    let cq = st.script_query("constraint", "{\"actor\":\"hero\",\"slot\":0}", 2u32, phys, poses)?
+    assert json_num(parse_json_ok(cq), "id") == 7.0
+
+    assert (try st.script_command("physical", "{\"actor\":\"hero\",\"linear\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("recover", "{\"actor\":\"hero\",\"ticks\":1}", 2u32, phys, poses)).is_err()
+    assert st.puppets.contains("hero")
+
+    assert (try st.script_command("retime", "{\"group\":\"grp\",\"occurrence\":1,\"speed\":\"bad\"}", 2u32, phys, poses)).is_err()
+    if st.ensembles.get_view("grp") is .Some(ev) { assert ev.cursor == 5.0f32 } else { assert false }
+
+    assert (try st.script_command("gaze", "{\"actor\":\"hero\",\"aim\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("expression", "{\"actor\":\"hero\",\"mood\":\"bad\"}", 2u32, phys, poses)).is_err()
+    assert (try st.script_command("direct", "{\"actor\":\"hero\",\"value\":\"bad\"}", 2u32, phys, poses)).is_err()
+    if st.dialogues.get_view("hero") is .Some(dv) { assert dv.aim[0u64] == 0.2f32 } else { assert false }
+
+    // Explicit `null` optional arguments fall back to defaults cleanly
+    assert (try st.script_command("steer", "{\"actor\":\"hero\",\"style\":null,\"holdFeet\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("speak", "{\"actor\":\"hero\",\"speechRate\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("reach", "{\"actor\":\"hero\",\"id\":7,\"slot\":null,\"space\":null,\"weight\":null,\"priority\":null,\"tolerance\":null,\"fadeTicks\":null,\"releaseTicks\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("grip", "{\"actor\":\"hero\",\"id\":7,\"thumb\":null,\"name\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("release", "{\"actor\":\"hero\",\"id\":7,\"fadeTicks\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("retime", "{\"group\":\"grp\",\"occurrence\":1,\"tick\":null,\"speed\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("physical", "{\"actor\":\"hero\",\"mask\":1,\"ticks\":null,\"strength\":null,\"bodies\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("recover", "{\"actor\":\"hero\",\"ticks\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("line", "{\"actor\":\"hero\",\"line\":\"u0\",\"quality\":null,\"allowed\":null,\"source\":null,\"speed\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("transport", "{\"actor\":\"hero\",\"source\":null,\"speed\":null,\"pause\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("gaze", "{\"actor\":\"hero\",\"headWeight\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("expression", "{\"actor\":\"hero\",\"blink\":null}", 3u32, phys, poses)).is_ok()
+    assert (try st.script_command("direct", "{\"actor\":\"hero\",\"channel\":null,\"mask\":null,\"ticks\":null,\"fadeTicks\":null}", 3u32, phys, poses)).is_ok()
+    let art = st.script_query("articulate", "{\"seconds\":null}", 3u32, phys, poses)?
+    assert json_get(parse_json_ok(art), "valid") is .Some(.Bool { value: true })
+}
+
+test "GROUND_ID matches world.GROUND_ID (@terrain) so terrain foot-planting stays in world space" {
+    std.test.assert_eq("animation GROUND_ID == world.GROUND_ID", GROUND_ID, world.GROUND_ID)
+    std.test.assert_eq("GROUND_ID literal", GROUND_ID, "@terrain")
+
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default())?
+    let _ = st.rigs.insert("rig", make_canonical_rig())
+    let post = PostureComponent.default()
+    post.rig = .Some("rig")
+    post.plant_mask = 3u32
+    let _ = st.postures.insert("hero", move post)
+
+    let phys = AnimPhysics.new()
+    phys.world_physics = .Some(world.Physics.default())
+    let terr = AnimTerrain.flat(0.0f32)
+    terr.world_terrain = .Some(world.Terrain.flat(0.0f32))
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("hero", AnimPresentation.at([0.0f32, 0.0f32, 0.0f32]))
+    st.animation_world(1u32, DT_60HZ, 1u32, phys, terr, mut poses)?
+    st.animation_world(2u32, DT_60HZ, 1u32, phys, terr, mut poses)?
+
+    // Real world.Physics terrain raycast returns "@terrain"; matching GROUND_ID yields world-space foot goals
+    // (owner == None, space == 0, posture.status & 4 == 0, amount > 0) instead of failing with missing owner "@terrain"!
+    let .Some(post_after) = st.postures.get_view("hero") else { assert false; return }
+    assert (post_after.status & 4u32) == 0u32
+    let .Some(actor_rec) = st.body_room.actors.get_view("hero") else { assert false; return }
+    assert actor_rec.goals.len() >= 2u64
+    let saw_planted = false
+    for i in 0u64..actor_rec.goals.len() {
+        let g = actor_rec.goals[i]
+        if g.id == 16777000u32 + i.to_u32() {
+            assert g.owner is .None
+            assert g.space == 0u32
+            assert g.amount > 0.0f32
+            saw_planted = true
+        }
+    }
+    assert saw_planted
+
+    // `signed_angle_2d` uses `pe_math.libm_atan2_f32` (exact Rust `libm::atan2f` bit parity, e.g. atan2f(1.6, 5.0))
+    std.test.assert_eq(
+        "signed_angle_2d matches libm::atan2f bit-for-bit",
+        std.f32.to_bits(signed_angle_2d([0.0f32, 1.0f32], [1.6f32, 5.0f32])),
+        std.f32.to_bits(pe_math.libm_atan2_f32(1.6f32, 5.0f32)),
+    )
+
+    // `qmix` matches Rust `qa.lerp(qb, saturate(t)).normalize()` bit-for-bit
+    let qa = norm_quat(IDENTITY)
+    let qb = norm_quat([0.0f32, 0.1f32, 0.0f32, 1.0f32])
+    let s = smooth(1.0f32 / 3.0f32)
+    let wa = 1.0f32 - s
+    let exp_q = pe_math.Quat.from_xyzw(
+        qa.x * wa + qb.x * s, qa.y * wa + qb.y * s, qa.z * wa + qb.z * s, qa.w * wa + qb.w * s,
+    ).normalize().normalize().to_array()
+    let got_q = qmix(IDENTITY, [0.0f32, 0.1f32, 0.0f32, 1.0f32], s)
+    for k in 0u64..4u64 {
+        std.test.assert_eq("qmix bit parity", std.f32.to_bits(got_q[k]), std.f32.to_bits(exp_q[k]))
+    }
 }
 

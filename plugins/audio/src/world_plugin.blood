@@ -285,9 +285,23 @@ priv fn sample_sibling_env<O: world.PluginServices>(
         return (atmo, .Some(sample), .None, .None)
     }
     let water = world.PluginServices.water(others, p, seconds)
+    if water is .Some(_) {
+        return (atmo, water, .None, .None)
+    }
     let waterfall = world.PluginServices.waterfall(others, p, "", [])
     let bank: Option<f32> = .Some(world.PluginServices.water_bank(others, p.x, p.z))
-    (atmo, water, bank, waterfall)
+    (atmo, .None, bank, waterfall)
+}
+
+priv fn step_listener_sample_at(args: std.json.Value, fallback: [f32; 3]) -> [f32; 3] {
+    if jget(args, "listener") is .Some(l) && l.is_object() {
+        if jget(l, "at") is .Some(av) && !av.is_null() {
+            if (try jparse_vec3(av, "audio.step.listener.at")) is .Ok(at) && valid_point3(at) {
+                return at
+            }
+        }
+    }
+    fallback
 }
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
@@ -325,7 +339,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         terrain: world.Terrain,
     ) -> SimState fails { pe_plugin.PluginError } {
         let trimmed = config_json.trim()
-        let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "false" {
+        let cfg = if trimmed.is_empty() || trimmed == "null" {
             AudioPluginConfig.default()
         } else {
             let v = jparse_str(trimmed) catch { e => fail audio_refused(e) }
@@ -357,11 +371,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
-        // Refresh poses first so sibling Atmosphere/Water sampling uses the updated listener ear position
-        state.audio.refresh_entity_poses(scene)
+        // Refresh tracked entity poses ONCE so sibling Atmosphere/Water sampling uses the updated listener ear position
+        state.audio.refresh_entity_poses_world(poses, physics)
         let (atmo, water, bank, waterfall) = sample_sibling_env(others, state.audio.listener.at, at, terrain)
-        state.audio.post_physics_tick(at.tick, scene, atmo, water, bank, waterfall) catch {
+        state.audio.post_physics_world(at.tick, terrain, physics, world_stage_weather(at, terrain), atmo, water, bank, waterfall) catch {
             e => fail audio_refused(e)
         }
     }
@@ -373,13 +386,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn refresh(
         _p: Sim<O>,
         mut state: SimState,
-        terrain: world.Terrain,
+        _terrain: world.Terrain,
         physics: world.Physics,
         poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         state.audio.rebuild_derived()
-        let scene = AudioScene.from_world(terrain, physics, poses, AudioStageWeather.dry_void())
-        state.audio.refresh_entity_poses(scene)
+        state.audio.refresh_entity_poses_world(poses, physics)
         state.audio.sync_anchor()
     }
 
@@ -392,7 +404,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         terrain: world.Terrain,
         _others: O,
         physics: world.Physics,
-        poses: world.Poses,
+        _poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = if args_json.trim().is_empty() {
             jobj_empty()
@@ -401,8 +413,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 AudioError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
             }
         }
-        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
-        let val = state.audio.script_query(method, args, at.tick, scene) catch {
+        let val = state.audio.script_query_world(method, args, at.tick, terrain, physics) catch {
             AudioError { message } => {
                 if message.contains("unknown audio query") {
                     fail pe_plugin.PluginError.UnknownMethod { plugin: AUDIO_PLUGIN_ID.clone(), method: method.clone() }
@@ -422,7 +433,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         terrain: world.Terrain,
         others: O,
         mut physics: world.Physics,
-        mut poses: world.Poses,
+        mut _poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = if args_json.trim().is_empty() {
             jobj_empty()
@@ -431,9 +442,16 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 AudioError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
             }
         }
-        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
-        let (atmo, water, bank, waterfall) = sample_sibling_env(others, state.audio.listener.at, at, terrain)
-        let val = state.audio.script_command(method, args, at.tick, scene, atmo, water, bank, waterfall) catch {
+        let (atmo, water, bank, waterfall): (Option<pe_plugin.AtmosphereSample>, Option<pe_plugin.WaterSurfaceSample>, Option<f32>, Option<pe_plugin.WaterSurfaceSample>) = if method == "step" {
+            let sample_at = step_listener_sample_at(args, state.audio.listener.at)
+            sample_sibling_env(others, sample_at, at, terrain)
+        } else {
+            (.None, .None, .None, .None)
+        }
+        let val = state.audio.script_command_world(
+            method, args, at.tick, terrain, physics, world_stage_weather(at, terrain),
+            atmo, water, bank, waterfall,
+        ) catch {
             AudioError { message } => {
                 if message.contains("unknown audio command") {
                     fail pe_plugin.PluginError.UnknownMethod { plugin: AUDIO_PLUGIN_ID.clone(), method: method.clone() }

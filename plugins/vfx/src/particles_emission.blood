@@ -9,7 +9,7 @@
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_vfx
 
-pub const EMISSION_PAUSE_SLIP: f64 = 0.05
+pub const EMISSION_PAUSE_SLIP: f64 = (1.01f32 / 60.0f32).to_f64()
 pub const FRAME_REPORT_SOURCE_LIMIT: u64 = 32u64
 
 pub const SIM_FLAG_ENABLED: u32 = 1u32
@@ -228,7 +228,12 @@ pub fn SiteBirths.default() -> SiteBirths {
 }
 
 pub fn SiteBirths.consumed(mut b: SiteBirths, reset: bool) {
-    let _ = reset
+    if reset {
+        b.dropped = 0u32
+        if b.pending_count < b.admitted {
+            b.admitted = b.pending_count
+        }
+    }
     b.pending_count = 0u32
     b.clear = false
 }
@@ -356,7 +361,7 @@ pub struct StatefulEmissionSite {
 pub fn StatefulEmissionSite.new(move site: EmissionSite) -> StatefulEmissionSite {
     let ribbon_segments: u32 = match site.source.simulation {
         .Some(c) => match c.ribbon {
-            .Some(r) if r.enabled => r.segments
+            .Some(r) if r.enabled => if r.segments < 1u32 { 1u32 } else if r.segments > 256u32 { 256u32 } else { r.segments }
             _ => 0u32
         }
         .None => 0u32
@@ -1041,6 +1046,7 @@ pub struct EmissionSimulation {
     pub recorded: Option<bool>
     pub reset_pending: bool
     pub sheet_count: u64
+    pub limits: world.ResolvedParticleBudgets
     pub adapter_clamped: bool
     pub descriptor_bytes: u64
 }
@@ -1059,21 +1065,30 @@ pub fn EmissionSimulation.from_sites(
     let primary_slots: u32 = 0u32
     let total_trail_history: u32 = 0u32
     let stateful_sprites: u32 = 0u32
-    let packed_stateful = Vec.with_capacity<SimEmitterGpu>(stateful_sites.len())
     for i in 0u64..stateful_sites.len() {
         let cap: u32 = match stateful_sites[i].site.source.simulation { .Some(c) => c.capacity, .None => 0u32 }
-        let segs = stateful_sites[i].ribbon_segments
+        let raw_segs = stateful_sites[i].ribbon_segments
+        let segs = if raw_segs == 0u32 { 0u32 } else if raw_segs > 256u32 { 256u32 } else { raw_segs }
         // find_emitter_for_primary searches these starts in stateful_sites order.
         let first_primary = primary_slots
         primary_slots = primary_slots.saturating_add(cap)
         let first_trail_slot = total_trail_history
-        let trail_len = if segs > 1u32 { cap.saturating_mul(segs) } else { 0u32 }
+        let trail_len = if segs >= 2u32 { cap.saturating_mul(segs.saturating_add(1u32)) } else { 0u32 }
         total_trail_history = total_trail_history.saturating_add(trail_len)
         let sprite_slots = cap.saturating_mul(if segs > 0u32 { segs } else { 1u32 })
         stateful_sprites = stateful_sprites.saturating_add(sprite_slots)
+        stateful_sites[i].ribbon_segments = segs
         stateful_sites[i].first_primary = first_primary
         stateful_sites[i].first_trail_slot = first_trail_slot
         stateful_sites[i].sprite_slots = sprite_slots
+    }
+    let sub_offset = primary_slots
+    let ribbon_history_offset = sub_offset.saturating_add(sub_capacity)
+    let packed_stateful = Vec.with_capacity<SimEmitterGpu>(stateful_sites.len())
+    for i in 0u64..stateful_sites.len() {
+        if stateful_sites[i].ribbon_segments >= 2u32 {
+            stateful_sites[i].first_trail_slot = stateful_sites[i].first_trail_slot.saturating_add(ribbon_history_offset)
+        }
         packed_stateful.push(sim_emitter_configured(stateful_sites[i]))
     }
     let order = read_order(sites.view_of(), stateful_sites.view_of())
@@ -1100,6 +1115,7 @@ pub fn EmissionSimulation.from_sites(
         recorded: .None
         reset_pending: false
         sheet_count: 0u64
+        limits: world.ResolvedBudgets.default().particles
         adapter_clamped: false
         descriptor_bytes: 0u64
     }
@@ -1197,6 +1213,11 @@ pub fn EmissionSimulation.report_limited(sim: EmissionSimulation, limit: u64) ->
     timing.put("gpuMs", jnull())
     timing.put("reason", jstr("No current dispatch, below resolution or no completed timestamp query"))
 
+    let lim = JObj.new()
+    lim.put("emitters", ju64(sim.limits.emitters))
+    lim.put("slots", ju32(sim.limits.slots))
+    lim.put("perEmitter", ju32(sim.limits.per_emitter))
+
     let out = JObj.new()
     out.put("enabled", jbool(true))
     out.put("seconds", jf32(sim.seconds))
@@ -1205,6 +1226,7 @@ pub fn EmissionSimulation.report_limited(sim: EmissionSimulation, limit: u64) ->
     out.put("statefulEmitters", ju64(sim.stateful_sites.len()))
     out.put("subPoolCapacity", ju32(sim.sub_capacity))
     out.put("sheets", ju64(sim.sheet_count))
+    out.put("limits", lim.build())
     out.put("adapterClamped", jbool(sim.adapter_clamped))
     out.put("descriptorBytes", ju64(sim.descriptor_bytes))
     out.put("modeled", modeled.build())

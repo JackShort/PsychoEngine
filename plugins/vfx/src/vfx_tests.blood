@@ -379,9 +379,18 @@ test "pevx_v2_snapshot_restore_rewind_seek_and_corrupt_rejection" {
     }
     assert pe_plugin.PluginState.digest(rew) == full_digest
 
+    // Without `"vfx"` in carried extensions, `SimPlugin.carry` must be a no-op (matching Rust `sim.rs:856`).
+    let uncarried = VfxState.from_preset_seeded("cooling-sparks", 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    let uncarried_initial = pe_plugin.PluginState.digest(uncarried)
+    pe_plugin.SimPlugin.carry(sim, full, mut uncarried, pe_plugin.CarryInfo {
+        from_level: "a", to_level: "b", carried_entities: Vec.new<str>()
+    })?
+    assert pe_plugin.PluginState.digest(uncarried) == uncarried_initial
+
+    // With `"vfx"` in carried extensions, state carries across matching config hash.
     let carried = VfxState.from_preset_seeded("cooling-sparks", 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
     pe_plugin.SimPlugin.carry(sim, full, mut carried, pe_plugin.CarryInfo {
-        from_level: "a", to_level: "b", carried_entities: Vec.new<str>()
+        from_level: "a", to_level: "b", carried_entities: ["vfx"]
     })?
     assert pe_plugin.PluginState.digest(carried) == full_digest
 
@@ -1036,4 +1045,277 @@ test "wasm_session_native_smoke_and_digest_consistency" {
     assert vfx_session_read_payload(handle, mut payload.slice_mut(0u64, plen)) == hdr[2u64]
     assert vfx_session_state_digest(handle, mut hex_buf) == 64u32
     assert vfx_session_close(handle)
+}
+
+// ============================================================================
+// 13. W7 Deep Rust Parity & Perf Regression Suite
+// ============================================================================
+
+test "all_8_presets_create_source_and_config_sha256_match_rust_byte_for_byte" {
+    let expected: [(str, str, u64, str, u64, str); 8] = [
+        ("portal", "60dc2c28914b0854fdb6cfd522adf9dc9a8a37dc2c46cfd98bea30a5fef171e5", 4797u64, "7ff22f270f3d39f71b5308ccf412f5b3abb52014fd2224eecc10526332b34e24", 201440u64, "b11f23fb4d56a0df406a278205162654a1b21da817e4ea4763b81a8b06f81ef1"),
+        ("waterfall", "a666f5d1d3903e77cb9715975d9f09d45f217fda30a300e8ec49bfdafe7fb69d", 899u64, "491575e3fee4d2ab84fc9967adee9f2e471609155fe951650a1c59e4235d00be", 201440u64, "2a7d2c77c2b1291957fbed05cb3123b4ebf8ec501a301bb09f1b9ba7ca8e36ec"),
+        ("campfire", "29cc8f1476bb9fe73d8ec4e202734b285b8b0c769b5fe18b1915e7f0e0654d3e", 2824u64, "3f806e1a80d38cf91e334b5591ca2fa9e9db31c9631f2f3dc02cbd0a5bbe02a9", 201440u64, "c242dd8235510c72c41d46a8051b36f9c32b8d20054d83c8af33505dff4e0026"),
+        ("cooling-sparks", "fbe8d82ef0dd52ac7c7c6207ce75a8a4d25cd5d06922da35861269cc51bf6a0f", 1738u64, "8ca56b3a21f28a115680842fc8d748ac9006f9e0c4a67bc48ce9922648aab961", 206304u64, "c0976e23ab0a8f5e1bfe7693ec50441908cb2bec462b922619018ddc0b9578f9"),
+        ("prism-fan", "d6aba07fc9d57bfde8b25613c8457cff6c7f5e198ac04e72a206e7235b9f1ebb", 1740u64, "d8646e374472f7da1b95d2d052fc0ed4446dcaee2d9665436ac10da8e7360b69", 209180u64, "473b8ae5aa3d37242f27ee718123e8ce186fd4235441620c570d884f3d79ebd1"),
+        ("leaves", "c058826a6a930632f5507db14080f613d798f91c4efdfb32720630abdd73a099", 953u64, "57b148d3a2e8a4ceb0259f74ded3b79794b88eefa004d52c6278693097d5c954", 201440u64, "1e8bcc827244e1b2f1beb7e2de63017b469e5b4b2b5b1fa9239d7f1ae3822403"),
+        ("trail", "8863e15f11d7295a6f7258f86b4f9ce6cf0cfc1b6fb852a4cb9b817443430ac9", 680u64, "255437005daaebf808cc4558d2bc65d2e0fa4a6a60431c45c48079485fae27d0", 201440u64, "a315bf16d9da812068bf693b64ac751f4035260040e849c8988fa45050160761"),
+        ("wheel-spray", "56adee6abc729f45e44993b79d730ff08ca59a30353731b40d51eaa912da0eb7", 1275u64, "08db55512cc5c1d860be3808069ba385bcb739c98ef61f806acc897cfb73b078", 201440u64, "7d7c38da8046a341525e5b793f39b2d48906e449cf634ff3ab819e9ba3a450c3"),
+    ]
+    for i in 0u64..8u64 {
+        let (preset, exp_dig, exp_src_len, exp_src_sha, exp_cfg_len, exp_cfg_sha) = expected[i]
+        let res = cook_handle("create", parse_json_str("{\"preset\":\"${preset}\"}")?)?
+        let rep = jget_or_null(res, "report")
+        let prods = jget_or_null(res, "products")
+        let p0 = jarr_at(prods, 0u64)
+        let p1 = jarr_at(prods, 1u64)
+        std.test.assert_eq("${preset} digest", jget_or_null(rep, "digest").as_str().unwrap_or(""), exp_dig)
+        std.test.assert_eq("${preset} source bytes", jget_or_null(p0, "bytes").as_u64().unwrap_or(0u64), exp_src_len)
+        std.test.assert_eq("${preset} source sha256", jget_or_null(p0, "sha256").as_str().unwrap_or(""), exp_src_sha)
+        std.test.assert_eq("${preset} config bytes", jget_or_null(p1, "bytes").as_u64().unwrap_or(0u64), exp_cfg_len)
+        std.test.assert_eq("${preset} config sha256", jget_or_null(p1, "sha256").as_str().unwrap_or(""), exp_cfg_sha)
+        assert jget_or_null(rep, "slotLimit").as_u64().unwrap_or(0u64) == 2147483647u64
+        let budget = jget_or_null(rep, "budget")
+        assert jget_or_null(budget, "events").as_u64().unwrap_or(0u64) == 2147483647u64
+        let graph = jget_or_null(budget, "graph")
+        assert jhas(graph, "passes") && jhas(graph, "productVariant") && jhas(graph, "resources") && jhas(graph, "sharedScene")
+        assert jarr_count(jget_or_null(graph, "passes")) == 17u64
+    }
+}
+
+test "vfx_list_describe_report_sheet_sample_preview_birth_and_vir_parity" {
+    // 1. vfx.list parity: version 0.2.2, MAX_SLOTS 2147483647, and all 4 previously missing top-level fields
+    let list_res = cook_handle("list", jobj_empty())?
+    let list_rep = jget_or_null(list_res, "report")
+    std.test.assert_eq("list version", jget_or_null(list_rep, "version").as_str().unwrap_or(""), "0.2.2")
+    assert jget_or_null(jget_or_null(list_rep, "limits"), "slots").as_u64().unwrap_or(0u64) == 2147483647u64
+    assert jhas(list_rep, "resources") && jhas(list_rep, "link") && jhas(list_rep, "example") && jhas(list_rep, "patch")
+    assert jget_or_null(jget_or_null(list_rep, "resources"), "pointLimitPerEmitter").as_u64().unwrap_or(0u64) == 32u64
+    std.test.assert_eq("link method", jget_or_null(jget_or_null(list_rep, "link"), "method").as_str().unwrap_or(""), "compose")
+
+    // 2. vfx.describe parity: emitters slots, quality limits, modules limit, quickstart operation
+    let em_res = cook_handle("describe", parse_json_str("{\"topic\":\"emitters\"}")?)?
+    let em_slots = jget_or_null(jget_or_null(jget_or_null(em_res, "report"), "details"), "slots")
+    assert jget_or_null(em_slots, "max").as_u64().unwrap_or(0u64) == 2147483647u64
+    assert jget_or_null(em_slots, "default").as_u64().unwrap_or(0u64) == 2048u64
+    assert jget_or_null(em_slots, "instances").as_u64().unwrap_or(0u64) == 256u64
+
+    let q_res = cook_handle("describe", parse_json_str("{\"topic\":\"quality\"}")?)?
+    let q_lim = jget_or_null(jget_or_null(jget_or_null(q_res, "report"), "details"), "limits")
+    assert jget_or_null(q_lim, "births").as_u64().unwrap_or(0u64) == 2048u64
+    assert jget_or_null(q_lim, "groups").as_u64().unwrap_or(0u64) == 2147483647u64
+    assert jget_or_null(q_lim, "config").as_u64().unwrap_or(0u64) == 258212u64
+
+    let qs_res = cook_handle("describe", parse_json_str("{\"topic\":\"quickstart\"}")?)?
+    let qs_det = jget_or_null(jget_or_null(qs_res, "report"), "details")
+    std.test.assert_eq("quickstart op", jget_or_null(qs_det, "operation").as_str().unwrap_or(""), "script.run")
+
+    let mod_res = cook_handle("describe", parse_json_str("{\"topic\":\"modules\"}")?)?
+    let mod_det = jget_or_null(jget_or_null(mod_res, "report"), "details")
+    assert jget_or_null(mod_det, "limit").as_u64().unwrap_or(0u64) == 32u64
+
+    // 3. vfx.report measurement.conditions.plugin == "0.2.2"
+    let r_res = cook_handle("report", parse_json_str("{\"preset\":\"waterfall\",\"seconds\":0.1}")?)?
+    let cond = jget_or_null(jget_or_null(jget_or_null(r_res, "report"), "measurement"), "conditions")
+    std.test.assert_eq("report plugin version", jget_or_null(cond, "plugin").as_str().unwrap_or(""), "0.2.2")
+
+    // 4. vfx.sheet labels match Rust `{controls}    {t:.2} s    {metres} m`
+    let sh_res = cook_handle("sheet", parse_json_str("{\"preset\":\"waterfall\"}")?)?
+    let samples = jget_or_null(jarr_at(jget_or_null(jget_or_null(jget_or_null(sh_res, "report"), "preview"), "series"), 0u64), "samples")
+    std.test.assert_eq("sheet label 0", jget_or_null(jarr_at(samples, 0u64), "label").as_str().unwrap_or(""), "    0.25 s    3 m")
+    std.test.assert_eq("sheet label 3", jget_or_null(jarr_at(samples, 3u64), "label").as_str().unwrap_or(""), "    1.00 s    3 m")
+    std.test.assert_eq("sheet label 8", jget_or_null(jarr_at(samples, 8u64), "label").as_str().unwrap_or(""), "    3.00 s    40 m")
+
+    // 5. vfx.sample error uses double quotes matching Rust
+    let bad_samp = try cook_handle("sample", parse_json_str("{\"preset\":\"waterfall\",\"emitter\":\"nope\",\"ages\":[0]}")?)
+    match bad_samp {
+        .Err(VfxError { message }) => std.test.assert_eq("sample error quotes", message, "unknown child emitter \"nope\"")
+        .Ok(_) => assert false
+    }
+
+    // 6. previewBirth eventData is a 6x4 nested 2D array matching Rust `cook/birth.rs:138`
+    let impact_eff = r#"{"schema":1,"id":"impact_ed","seed":7,"modules":[{"id":"react","version":1,"stage":"particleEvent","source":"function react(p,inputs,dt){return {position:p.eventPosition,velocity:p.eventVelocity}}","writes":["position","velocity"]}],"emitters":[{"id":"drop","capacity":8,"spawn":{"bursts":[{"time":0,"count":1}]},"shape":{"type":"point","at":[0,1,0]},"init":{"life":1,"width":0.1,"velocity":[0,-5,0]},"update":[{"id":"hit","type":"collide","planeY":0,"response":"expire"}],"events":[{"on":"firstContact","emit":"splash","count":2}],"render":[{"type":"sprite"}]},{"id":"splash","capacity":16,"spawn":{"eventOnly":true,"modules":[{"id":"r0","module":"react"}]},"init":{"life":0.5,"width":0.05},"render":[{"type":"sprite"}]}]}"#
+    let imp_rep_res = cook_handle("report", parse_json_str("{\"effect\":${impact_eff},\"seconds\":0.5}")?)?
+    let imp_rep = jget_or_null(imp_rep_res, "report")
+    let imp_dig = jget_or_null(imp_rep, "digest").as_str().unwrap_or("")
+    let ev_samp = jarr_at(jget_or_null(jget_or_null(jget_or_null(imp_rep, "measurement"), "events"), "samples"), 0u64)
+    let pb_args = JObj.new()
+    pb_args.put("effect", parse_json_str(impact_eff)?)
+    pb_args.put("expected", jstr(imp_dig))
+    pb_args.put("emitter", jstr("splash"))
+    pb_args.put("event", move ev_samp)
+    pb_args.put("eventIndex", ju32(0u32))
+    pb_args.put("ordinal", ju32(0u32))
+    pb_args.put("seed", ju32(1u32))
+    let pb_res = cook_handle("previewBirth", pb_args.build())?
+    let ed = jget_or_null(jget_or_null(jget_or_null(pb_res, "report"), "birthSample"), "eventData")
+    assert jarr_count(ed) == 6u64
+    for r in 0u64..6u64 {
+        assert jarr_count(jarr_at(ed, r)) == 4u64
+    }
+
+    // 7. parse_vfx_config rejects bare booleans `true`/`false` matching Rust `schema.rs:344`
+    assert (try parse_vfx_config(jbool(true))).is_err()
+    assert (try parse_vfx_config(jbool(false))).is_err()
+
+    // 8. vir_compile_module error prefix includes `"module <id>: "` matching Rust `modules/compiler.rs:338-341`
+    let bad_mod = parse_json_str("{\"id\":\"badMod\",\"version\":2,\"source\":\"function f(p,i,dt){return {}}\"}")?
+    match try vir_compile_module(bad_mod) {
+        .Err(VfxError { message }) => assert message.starts_with("module badMod: ")
+        .Ok(_) => assert false
+    }
+    let anon_mod = parse_json_str("{\"version\":2,\"source\":\"function f(p,i,dt){return {}}\"}")?
+    match try vir_compile_module(anon_mod) {
+        .Err(VfxError { message }) => assert message.starts_with("module anonymous: ")
+        .Ok(_) => assert false
+    }
+}
+
+priv fn push_test_png_chunk(mut out: Vec<u8>, ctype: u32, payload: [u8]) {
+    push_u32_be(mut out, payload.len().to_u32())
+    let crc_start = out.len()
+    push_u32_be(mut out, ctype)
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    // Compute IEEE CRC-32 inline over ctype + payload
+    let crc: u32 = 0xffff_ffffu32
+    for i in crc_start..out.len() {
+        crc = crc ^ out[i].to_u32()
+        for _bit in 0u32..8u32 {
+            crc = if (crc & 1u32) != 0u32 { (crc >> 1u32) ^ 0xedb8_8320u32 } else { crc >> 1u32 }
+        }
+    }
+    push_u32_be(mut out, crc ^ 0xffff_ffffu32)
+}
+
+test "decode_png_rgba_validates_ihdr_chunk_order_trailing_bytes_and_critical_chunks" {
+    let rgba = Vec.filled<u8>(16u64, 255u8)
+    let valid_png = encode_png_rgba(rgba.view_of(), 2u32, 2u32)?
+    assert decode_png_rgba(valid_png.view_of(), 2u32, 2u32, true)?.len() == 16u64
+
+    // 1. Trailing bytes after IEND must fail
+    let with_tail = valid_png.clone()
+    with_tail.push(0u8)
+    assert (try decode_png_rgba(with_tail.view_of(), 2u32, 2u32, true)).is_err()
+
+    // 2. Non-zero IHDR compression method (byte index 8+8+10 = 26) with valid recomputed CRC must fail
+    let bad_comp = Vec.new<u8>()
+    for i in 0u64..8u64 { bad_comp.push(valid_png[i]) }
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    for i in 16u64..29u64 { ihdr.push(valid_png[i]) }
+    ihdr[10u64] = 1u8 // invalid compression method
+    push_test_png_chunk(mut bad_comp, 0x4948_4452u32, ihdr.view_of())
+    for i in 33u64..valid_png.len() { bad_comp.push(valid_png[i]) }
+    assert (try decode_png_rgba(bad_comp.view_of(), 2u32, 2u32, true)).is_err()
+
+    // 3. Non-zero IHDR filter method must fail
+    let bad_filt = Vec.new<u8>()
+    for i in 0u64..8u64 { bad_filt.push(valid_png[i]) }
+    ihdr[10u64] = 0u8
+    ihdr[11u64] = 1u8 // invalid filter method
+    push_test_png_chunk(mut bad_filt, 0x4948_4452u32, ihdr.view_of())
+    for i in 33u64..valid_png.len() { bad_filt.push(valid_png[i]) }
+    assert (try decode_png_rgba(bad_filt.view_of(), 2u32, 2u32, true)).is_err()
+
+    // 4. Chunk before IHDR must fail
+    let before_ihdr = Vec.new<u8>()
+    for i in 0u64..8u64 { before_ihdr.push(valid_png[i]) }
+    let empty_payload: [u8; 0] = []
+    push_test_png_chunk(mut before_ihdr, 0x7445_5874u32, empty_payload) // tEXt before IHDR
+    for i in 8u64..valid_png.len() { before_ihdr.push(valid_png[i]) }
+    assert (try decode_png_rgba(before_ihdr.view_of(), 2u32, 2u32, true)).is_err()
+
+    // 5. Unknown critical chunk (`FAKE` = 0x46414B45, bit 5 of 'F' is 0 -> critical) must fail
+    let bad_crit = Vec.new<u8>()
+    for i in 0u64..33u64 { bad_crit.push(valid_png[i]) } // sig + IHDR
+    push_test_png_chunk(mut bad_crit, 0x4641_4b45u32, empty_payload)
+    for i in 33u64..valid_png.len() { bad_crit.push(valid_png[i]) }
+    assert (try decode_png_rgba(bad_crit.view_of(), 2u32, 2u32, true)).is_err()
+}
+
+test "plan_encoded_len_o1_equals_encode_bytes_across_all_versions" {
+    let p_v2 = compile_preset("campfire")?.plan
+    std.test.assert_eq("v2 encoded_len", p_v2.encoded_len(), p_v2.encode_bytes().len())
+    assert p_v2.encoded_len() == 201440u64
+
+    let p_v3 = Plan.default()
+    p_v3.magic = PLAN_LIGHT_MAGIC
+    std.test.assert_eq("v3 encoded_len", p_v3.encoded_len(), p_v3.encode_bytes().len())
+    assert p_v3.encoded_len() == 201696u64
+
+    let p_v4 = compile_preset("cooling-sparks")?.plan
+    std.test.assert_eq("v4 encoded_len", p_v4.encoded_len(), p_v4.encode_bytes().len())
+    assert p_v4.encoded_len() == 206304u64
+
+    let p_v5 = compile_preset("prism-fan")?.plan
+    std.test.assert_eq("v5 encoded_len", p_v5.encoded_len(), p_v5.encode_bytes().len())
+    assert p_v5.encoded_len() == 209180u64
+
+    let p_def = Plan.default()
+    std.test.assert_eq("default encoded_len", p_def.encoded_len(), p_def.encode_bytes().len())
+    assert p_def.encoded_len() == 258212u64
+
+    // O(1) zero-allocation check
+    let before = std.perf.heap_allocs()
+    let len_check = p_v5.encoded_len()
+    assert std.perf.heap_allocs() == before
+    assert len_check == 209180u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CountingWindEnv {
+    pub calls: u32
+}
+
+impl VfxEnvironment<()> for CountingWindEnv {
+    fn wind(mut e: CountingWindEnv, _ctx: (), _pos: [f32; 3]) -> Option<[f32; 3]> {
+        e.calls += 1u32
+        .Some([3.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+test "simd4_op_wind_never_double_calls_wind_on_expiring_or_invalid_lanes" {
+    // 8 particles born on tick 1 with life = 2 ticks (1/30 s) and OP_WIND (eligible for SIMD4)
+    let eff = parse_json_str(r#"{"schema":1,"id":"wind_once","seed":5,"emitters":[{"id":"w","capacity":16,"spawn":{"rate":0,"bursts":[{"time":0,"count":8}]},"shape":{"type":"point","at":[0,1,0]},"init":{"life":0.033333335,"width":0.1,"velocity":[0,0,0]},"update":[{"id":"gust","type":"wind","coupling":1.0,"fallback":[1,0,0]}],"render":[{"type":"sprite"}]}]}"#)?
+    let compiled = compile_doc(eff, cook_files_new())?
+    let st = EngineState.empty()
+    st.ensure_slots(16u64)
+    let _ = st.start(compiled.plan, 0u32, 1u32, 1u32, [0.0f32; 3], 0u32)
+
+    let env = CountingWindEnv { calls: 0u32 }
+    // Tick 1: 8 particles born, none updated yet
+    st.step(compiled.plan, 1u32, mut env)
+    assert st.stats(0u64).live == 8u32
+    assert env.calls == 0u32
+
+    // Tick 2: all 8 alive in SIMD4 -> exactly 8 wind calls
+    st.step(compiled.plan, 2u32, mut env)
+    assert st.stats(0u64).live == 8u32
+    std.test.assert_eq("tick 2 wind calls", env.calls, 8u32)
+
+    // Make lane 0 expire on tick 3 (age = 2 * DT >= 1.5 * DT) while lanes 1..7 are still alive; lane 5 gets NaN velocity
+    st.particles[0u64].body.life = VFX_DT * 1.5f32
+    for k in 1u64..8u64 { st.particles[k].body.life = 10.0f32 }
+    st.particles[5u64].body.velocity = [0.0f32 / 0.0f32, 0.0f32, 0.0f32] // NaN in second SIMD4 group
+
+    env.calls = 0u32
+    st.step(compiled.plan, 3u32, mut env)
+    // Group 0 (slots 0..3): lane 0 expires -> scalar fallback called once per lane (4 calls, NOT 8!).
+    // Group 1 (slots 4..7): all alive -> SIMD4 handles invalid lane 5 inline (4 calls, NOT 8!).
+    std.test.assert_eq("tick 3 wind calls no double-call", env.calls, 8u32)
+    assert st.stats(0u64).live == 6u32
+    assert st.stats(0u64).invalid_particles == 1u32
+}
+
+test "gpu_limits_clamp_slots_and_wgsl_particles_synced" {
+    assert WGSL_PARTICLES.contains("fn extinguish_cloud(b:Billboard)->Billboard")
+    assert WGSL_PARTICLES.contains("if a.pos.w<=0.||a.color.w<=0.||out.rgba.w<=0.{return out;}")
+    assert WGSL_PARTICLES.contains("return extinguish_cloud(sheet_card(a,t,out));")
+    assert WGSL_PARTICLES.contains("return extinguish_cloud(out);")
+
+    // Device limit clamping: 128 MiB storage limit -> 2097152 particle slots max
+    let lim16 = vfx_max_gpu_slots(16u32)
+    let lim256 = vfx_max_gpu_slots(256u32)
+    assert lim16 == 2_097_152u32
+    assert lim256 == 2_097_152u32
+    assert lim256 < PLAN_MAX_SLOTS
 }

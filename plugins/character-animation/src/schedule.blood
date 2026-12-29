@@ -72,6 +72,21 @@ priv fn str_vec_contains(xs: [str], needle: str) -> bool {
     false
 }
 
+/// Binary search in lexicographically sorted `actors` slice (from `SortedMap.keys_view()`).
+priv fn sorted_str_contains(xs: [str], needle: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(xs[mid], needle) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return true
+        }
+    }
+    false
+}
+
 @deterministic
 priv fn build_pair_map(
     actors: [str],
@@ -85,7 +100,7 @@ priv fn build_pair_map(
         match (a, b) {
             (.None, .None) => {}
             (.Some(x), .Some(y)) => {
-                if x == y || !str_vec_contains(actors, x) || !str_vec_contains(actors, y)
+                if x == y || !sorted_str_contains(actors, x) || !sorted_str_contains(actors, y)
                     || out.contains(x) || out.contains(y)
                 {
                     return .Err(78i32)
@@ -320,15 +335,15 @@ pub fn HeadingHistory.bearing(h: HeadingHistory, actor: str, tick: u32, point: [
 }
 
 @deterministic
-pub fn schedule_select(
+pub fn schedule_select_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     owner_id: str,
     mut plan: AttentionPlanComponent,
     tick: u32,
     actors: [str],
     committed: bool,
     mut history: HeadingHistory,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> Result<ScheduleWindow, i32> {
     let prior = ScheduleWindow.load(plan)
     if committed { return .Ok(move prior) }
@@ -340,7 +355,7 @@ pub fn schedule_select(
     let focus = match opt_str_nonempty(plan.anchor) {
         .None => plan.point
         .Some(anchor) => {
-            let .Some(p) = actor_pose(anchor, physics, poses) else { return .Err(75i32) }
+            let .Some(p) = actor_pose_api<T, P, S>(anchor, physics, poses) else { return .Err(75i32) }
             p.world_point(plan.point)
         }
     }
@@ -385,11 +400,11 @@ pub fn schedule_select(
             matched += (if actor_kept { 1u64 } else { 0u64 }) + (if mate_kept { 1u64 } else { 0u64 })
             -1.0f32
         } else {
-            let .Some(pose_a) = actor_pose(actor, physics, poses) else { return .Err(75i32) }
+            let .Some(pose_a) = actor_pose_api<T, P, S>(actor, physics, poses) else { return .Err(75i32) }
             history.observe(actor, pose_a)
             let d = len_sq3(sub3(pose_a.translation.to_array(), focus))
             if mate is .Some(m) {
-                let .Some(pose_m) = actor_pose(m, physics, poses) else { return .Err(75i32) }
+                let .Some(pose_m) = actor_pose_api<T, P, S>(m, physics, poses) else { return .Err(75i32) }
                 history.observe(m, pose_m)
                 let dm = len_sq3(sub3(pose_m.translation.to_array(), focus))
                 if dm < d { d = dm }
@@ -446,4 +461,20 @@ pub fn schedule_select(
     plan.focus = focus
     plan.population = actors.len().to_u32()
     .Ok(move next)
+}
+
+@deterministic
+pub fn schedule_select(
+    owner_id: str,
+    mut plan: AttentionPlanComponent,
+    tick: u32,
+    actors: [str],
+    committed: bool,
+    mut history: HeadingHistory,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Result<ScheduleWindow, i32> {
+    schedule_select_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        owner_id, mut plan, tick, actors, committed, mut history, physics, poses,
+    )
 }

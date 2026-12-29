@@ -438,3 +438,209 @@ test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
     let .Some(st0_after) = state.anim.attention_styles.get_view("style_0") else { assert false; return }
     assert st0_after.point[0u64] == 0.0f32
 }
+
+test "anim_world_plugin_write_presentation_preserves_other_actors_and_dialogue_look" {
+    let empty_f = pe_codec.SortedMap.new<str>()
+    let g_src = cook_preset_json("guide")?
+    let g_comp = cook_handle("compile", "{\"source\":${g_src}}", empty_f)?
+    let ent_data = for pi in 0u64..g_comp.products.len() {
+        if g_comp.products[pi].id == "entities" { break g_comp.products[pi].data.clone() }
+    } else { "" }
+    let rig_json = match parse_json_ok(ent_data) {
+        .List { items } => if items.len() > 0u64 {
+            match json_get(items[0u64], "components") {
+                .Some(cs) => match json_get(cs, "Rig") { .Some(rv) => std.json.encode<std.json.Value>(rv), .None => "{}" }
+                .None => "{}"
+            }
+        } else { "{}" }
+        _ => "{}"
+    }
+
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}}"
+    let sp_j = "{\"frames\":[[0.3,0,0,0],[0.3,0,0,0],[0.5,0.5,1,0],[0,0,0,0],[0.3,0,0,0],[0.3,0,0,0],[0.5,0.5,1,0],[0,0,0,0]]}"
+    let utt_j = "{\"pages\":[\"sp0\"],\"size\":2,\"fps\":30,\"quality\":7,\"track\":1}"
+    let dlg_j = "{\"line\":\"u0\",\"requested\":2,\"allowed\":7,\"channels\":65535,\"headWeight\":0.75}"
+    let ents = ",{\"id\":\"guideRig\",\"name\":\"guideRig\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_json}}}},{\"id\":\"sp0\",\"name\":\"sp0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.SpeechPage\":${sp_j}}}},{\"id\":\"u0\",\"name\":\"u0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Utterance\":${utt_j}}}},{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"guideRig\",\"plantMask\":3,\"groundMask\":1}}}},{\"id\":\"speakerKeep\",\"name\":\"speakerKeep\",\"components\":{\"Transform\":{\"translation\":[2,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Dialogue\":${dlg_j}}}},{\"id\":\"speakerAuto\",\"name\":\"speakerAuto\",\"components\":{\"Transform\":{\"translation\":[4,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Dialogue\":${dlg_j}}}},{\"id\":\"bystander\",\"name\":\"bystander\",\"components\":{\"Transform\":{\"translation\":[6,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.25,0.9,0.25]}}}}"
+    let proj = make_anim_world_project(flat, cfg, ents)
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    // Pre-populate custom IK/look on bystander, custom look on hero & speakerKeep
+    if run.state.play.poses.ref_of("bystander") is .Some(who) {
+        let _ = run.state.play.poses.edit(who, { mut pose: world.ActorPose =>
+            let a = world.Animation {}
+            a.ik.push(world.LimbTarget { root: "custom_r", joint: "custom_j", end: "custom_e", target: [1.0f32, 2.0f32, 3.0f32], pole: .None, weight: 0.9f32 })
+            a.look.push(world.LookTarget { node: "custom_eye", axis: [0.0f32, 0.0f32, 1.0f32], target: [9.0f32, 1.0f32, 2.0f32], weight: 0.8f32, limit: 1.0f32 })
+            pose.set_animation(.Some(move a))
+        })
+    } else { assert false }
+    if run.state.play.poses.ref_of("hero") is .Some(who) {
+        let _ = run.state.play.poses.edit(who, { mut pose: world.ActorPose =>
+            let a = world.Animation {}
+            a.look.push(world.LookTarget { node: "hero_eye", axis: [0.0f32, 0.0f32, 1.0f32], target: [5.0f32, 1.5f32, 0.0f32], weight: 0.6f32, limit: 1.0f32 })
+            pose.set_animation(.Some(move a))
+        })
+    } else { assert false }
+    if run.state.play.poses.ref_of("speakerKeep") is .Some(who) {
+        let _ = run.state.play.poses.edit(who, { mut pose: world.ActorPose =>
+            let a = world.Animation {}
+            a.look.push(world.LookTarget { node: "existing_look", axis: [0.0f32, 0.0f32, 1.0f32], target: [7.0f32, 2.0f32, 1.0f32], weight: 0.5f32, limit: 0.9f32 })
+            pose.set_animation(.Some(move a))
+        })
+    } else { assert false }
+
+    let t0 = world.PluginTick.at(0u32, 1978u32, -10.0f32)
+    let .Ok(reach_res) = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "reach",
+        "{\"actor\":\"hero\",\"id\":9,\"slot\":2,\"space\":1,\"point\":[0.35,1.25,0.35],\"orientation\":[0,0,0,1],\"weight\":1.0,\"tolerance\":0.03,\"fadeTicks\":1,\"releaseTicks\":3}",
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(reach_res), "accepted") is .Some(.Bool { value: true })
+
+    assert run.step_n(3u32) is .Ok(_)
+
+    // 1. Non-plugin actor `bystander` is completely untouched!
+    if run.state.play.poses.get_view("bystander") is .Some(ap) && ap.animation is .Some(ab) {
+        let av = ab.view()
+        assert av.ik.len() == 1u64 && av.ik[0u64].root == "custom_r"
+        assert av.look.len() == 1u64 && av.look[0u64].node == "custom_eye"
+    } else { assert false }
+
+    // 2. Posture actor `hero` got IK targets AND kept its existing look target!
+    if run.state.play.poses.get_view("hero") is .Some(ap) && ap.animation is .Some(ab) {
+        let av = ab.view()
+        assert !av.ik.is_empty()
+        assert av.look.len() == 1u64 && av.look[0u64].node == "hero_eye"
+    } else { assert false }
+
+    // 3. Dialogue actor `speakerKeep` kept its existing look target (NOT overwritten)!
+    if run.state.play.poses.get_view("speakerKeep") is .Some(ap) && ap.animation is .Some(ab) {
+        let av = ab.view()
+        assert av.look.len() == 1u64 && av.look[0u64].node == "existing_look"
+    } else { assert false }
+
+    // 4. Dialogue actor `speakerAuto` with empty look received synthesized `"head"` look target!
+    if run.state.play.poses.get_view("speakerAuto") is .Some(ap) && ap.animation is .Some(ab) {
+        let av = ab.view()
+        assert av.look.len() == 1u64 && av.look[0u64].node == "head"
+    } else { assert false }
+}
+
+test "anim_world_plugin_attention_style_rollback_errors_and_malformed_plugin_data" {
+    // 1. Interleaved AttentionStyle writeComponent + shift_frame rollback in BOTH orders
+    let base = build_anim_scaling_state(8u64)
+    let snap_orig = pe_plugin.PluginState.snapshot(base)
+    let empty_phys = AnimPhysics.new()
+    let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+
+    // Order A: writeComponent (edit existing + add new) -> shift -> rollback
+    let .Some(staged_a) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged_a, mut base)
+    assert (try staged_a.anim.script_command("writeComponent", "{\"entity\":\"style_0\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[5,6,7]}}", 1u32, empty_phys, empty_poses)).is_ok()
+    assert (try staged_a.anim.script_command("writeComponent", "{\"entity\":\"style_new\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[1,2,3]}}", 1u32, empty_phys, empty_poses)).is_ok()
+    staged_a.anim.shift([100.0f32, -10.0f32, 50.0f32])
+    world.PluginServices.take_tables(mut base, mut staged_a)
+    assert pe_plugin.PluginState.snapshot(base) == snap_orig
+    assert !base.anim.attention_styles.contains("style_new")
+
+    // Order B: shift(d1) -> writeComponent -> shift(d2) -> rollback
+    let .Some(staged_b) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged_b, mut base)
+    staged_b.anim.shift([10.0f32, 0.0f32, -20.0f32])
+    assert (try staged_b.anim.script_command("writeComponent", "{\"entity\":\"style_1\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[33,44,55]}}", 2u32, empty_phys, empty_poses)).is_ok()
+    staged_b.anim.shift([5.0f32, 2.0f32, 8.0f32])
+    world.PluginServices.take_tables(mut base, mut staged_b)
+    assert pe_plugin.PluginState.snapshot(base) == snap_orig
+    if base.anim.attention_styles.get_view("style_1") is .Some(st1) {
+        assert st1.point[0u64] == 1.0f32 && st1.point[1u64] == 1.5f32 && st1.point[2u64] == 0.0f32
+    } else { assert false }
+
+    // 2. Proper `PluginError.UnknownMethod` vs `PluginError.InvalidCommand` in `WorldPlugin`
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true}}"
+    let proj = make_anim_world_project(flat, cfg, "")
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    let t0 = world.PluginTick.at(0u32, 1978u32, -10.0f32)
+    let plugin: Sim<AnimWithObserver> = Sim {}
+    if run.plugins.anim is .Some(st) {
+        let q_unk = try world.WorldPlugin.query(plugin, st, "noSuchQuery", "{}", t0, terrain, AnimWithObserver.new(), run.state.play.physics, run.state.play.poses)
+        assert q_unk is .Err(.UnknownMethod { .. })
+        let q_bad = try world.WorldPlugin.query(plugin, st, "members", "{invalid_json", t0, terrain, AnimWithObserver.new(), run.state.play.physics, run.state.play.poses)
+        assert q_bad is .Err(.InvalidCommand { .. })
+        let st_mut = st.duplicate()
+        let c_unk = try world.WorldPlugin.command(plugin, mut st_mut, "noSuchCmd", "{}", t0, terrain, AnimWithObserver.new(), mut run.state.play.physics, mut run.state.play.poses)
+        assert c_unk is .Err(.UnknownMethod { .. })
+        let c_bad = try world.WorldPlugin.command(plugin, mut st_mut, "steer", "{invalid_json", t0, terrain, AnimWithObserver.new(), mut run.state.play.physics, mut run.state.play.poses)
+        assert c_bad is .Err(.InvalidCommand { .. })
+    } else { assert false }
+
+    // 3. Malformed PluginData JSON surfaces errors in validate_project & entity-contextual error in start
+    let bad_proj = make_anim_world_project(flat, cfg, ",{\"id\":\"eBad\",\"name\":\"eBad\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Dialogue\":{\"looping\":true}}}}")
+    let issues = validate_world_anim_project(bad_proj)
+    assert !issues.is_empty()
+    let start_res = try AnimationState.from_world_project(bad_proj, AnimationConfig.default(), 1u32, bad_proj.game.terrain_or_default())
+    match start_res {
+        .Err(AnimError { message }) => { assert message.contains("entity eBad character-animation.Dialogue:") }
+        .Ok(_) => { assert false }
+    }
+}
+
+priv fn make_anim_crowd_scaling_project(static_count: u64) -> world.Project {
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}}"
+    let rig_j = "{\"joints\":2,\"count\":0,\"spine\":0,\"bind\":[[0,0.9,0,0],[0,1.4,0,0]],\"frame\":[[0,0,0,1],[0,0,0,1]],\"limits\":[[0,0,-1,0.6],[0,0,-1,0.6]],\"axis\":[[0,1,0,0.02],[0,1,0,0.02]],\"mirror\":[0,1]}"
+    let b = std.bytes.Bytes.with_capacity(static_count * 160u64 + 512u64)
+    b.push_str(",{\"id\":\"rig0\",\"name\":\"rig0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_j}}}}")
+    b.push_str(",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"rig0\",\"plantMask\":0}}}}")
+    for i in 0u64..static_count {
+        b.push_str(",{\"id\":\"prop_${i}\",\"name\":\"prop_${i}\",\"components\":{\"Transform\":{\"translation\":[${i.to_f32() * 2.0f32},0,5]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]}}}}")
+    }
+    make_anim_world_project(flat, cfg, std.text.from_utf8_lossy(b.view_of()))
+}
+
+test "anim_world_plugin_custom_inertia_and_zero_clone_scene_scaling" {
+    // 1. Custom `Body.inertia` is honored by Puppet/Drive torque scaling in real `world.Physics`
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true}}"
+    let rig_j = "{\"joints\":1,\"count\":0,\"spine\":0,\"bind\":[[0,1,0,0]],\"frame\":[[0,0,0,1]],\"limits\":[[0,0,-1,0.6]],\"axis\":[[0,1,0,0.02]],\"mirror\":[0]}"
+    let make_inertia_proj = |inertia_field: str| -> world.Project {
+        let ents = ",{\"id\":\"r0\",\"name\":\"r0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_j}}}},{\"id\":\"rag\",\"name\":\"rag\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"r0\",\"plantMask\":0},\"character-animation.Puppet\":{\"count\":1,\"root\":0,\"bodies\":[\"b0\"],\"axis\":[0,0,1],\"clearance\":[0.2,0.4,0.9],\"worldMask\":1,\"recoveryClips\":[11,12]}}}},{\"id\":\"b0\",\"name\":\"b0\",\"components\":{\"Transform\":{\"translation\":[0,1,0],\"rotation\":[0,0,0,1]},\"Body\":{\"kind\":\"dynamic\",\"mass\":4.0,\"layer\":2,\"shape\":{\"type\":\"sphere\",\"radius\":0.15}${inertia_field}},\"PluginData\":{\"character-animation.Drive\":{\"puppet\":\"rag\",\"joint\":0,\"point\":[0,1,0],\"orientation\":[0,0.70710678,0,0.70710678],\"stiffness\":[0,0,80,0],\"clamp\":[1000,1000,50,50]}}}}"
+        make_anim_world_project(flat, cfg, ents)
+    }
+    let proj_lo = make_inertia_proj(",\"inertia\":[0.1,0.1,0.1]")
+    let proj_hi = make_inertia_proj(",\"inertia\":[5.0,5.0,5.0]")
+    let .Ok(run_lo) = world.Run.start_with(proj_lo, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    let .Ok(run_hi) = world.Run.start_with(proj_hi, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run_lo.step() is .Ok(_)
+    assert run_hi.step() is .Ok(_)
+    if run_lo.plugins.anim is .Some(slo) && run_hi.plugins.anim is .Some(shi) {
+        let .Some(dlo) = slo.anim.drives.get_view("b0") else { assert false; return }
+        let .Some(dhi) = shi.anim.drives.get_view("b0") else { assert false; return }
+        // Higher principal inertia produces proportionally higher computed drive torque (`body_inertia_world`)!
+        assert std.f32.abs(dhi.torque[1u64]) > std.f32.abs(dlo.torque[1u64]) * 10.0f32
+    } else { assert false }
+
+    // 2. Zero-clone per-tick scaling: adding 145 unrelated static scene actors/bodies adds ZERO allocations
+    //    to `WorldPlugin.{pre_physics, animation, post_physics}`!
+    let tick_allocs = Vec.new<u64>()
+    let plugin: Sim<AnimWithObserver> = Sim {}
+    for n_static in [5u64, 150u64] {
+        let proj = make_anim_crowd_scaling_project(n_static)
+        let terrain = proj.game.terrain_or_default()
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+        assert run.step() is .Ok(_)
+        let at = world.PluginTick.at(2u32, 1978u32, -10.0f32)
+        if run.plugins.anim is .Some(st0) {
+            let st = st0.duplicate()
+            let others = AnimWithObserver.new()
+            let before = std.perf.heap_allocs()
+            assert (try world.WorldPlugin.pre_physics(plugin, mut st, at, terrain, others, mut run.state.play.physics, mut run.state.play.poses)).is_ok()
+            assert (try world.WorldPlugin.animation(plugin, mut st, at, terrain, others, mut run.state.play.physics, mut run.state.play.poses)).is_ok()
+            assert (try world.WorldPlugin.post_physics(plugin, mut st, at, terrain, others, mut run.state.play.physics, mut run.state.play.poses)).is_ok()
+            tick_allocs.push(std.perf.heap_allocs() - before)
+        } else { assert false }
+    }
+    assert tick_allocs[0u64] == tick_allocs[1u64]
+}

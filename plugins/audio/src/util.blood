@@ -932,7 +932,7 @@ pub fn BinWriter.push_opt_f64(mut w: BinWriter, opt: Option<f64>) {
 
 pub fn BinWriter.push_json_blob(mut w: BinWriter, v: std.json.Value) {
     let norm = jnormalize_floats(v)
-    let text = jencode_canonical(norm)
+    let text = jencode_ordered(norm)
     let b: [u8] = text
     w.push_u32_le(b.len().to_u32())
     w.push_bytes(b)
@@ -1045,6 +1045,36 @@ pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
 pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
 pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
 pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn fmt_rust_f64(v: f64) -> str {
+    let t = pe_codec.fmt_f64_json(v)
+    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+        return "${t}.0"
+    }
+    t
+}
+
+pub fn jrust_f64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    std.json.Value.Number { value: std.json.Number { text: fmt_rust_f64(v) } }
+}
+
+pub fn jrust_f32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    jrust_f64(v.to_f64())
+}
+
+pub fn jrust_vec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jrust_f32(v[0u64])); items.push(jrust_f32(v[1u64])); items.push(jrust_f32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jrust_vec3_f64(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jrust_f64(v[0u64])); items.push(jrust_f64(v[1u64])); items.push(jrust_f64(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
 
 pub fn jf32(v: f32) -> std.json.Value {
     if !std.f32.is_finite(v) { return std.json.Value.Null }
@@ -1265,6 +1295,49 @@ priv fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
     }
 }
 
+priv fn push_json_ordered(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => push_json_str_escaped(mut out, value)
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_ordered(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            out.push_byte(123u8)
+            for k in 0u64..n {
+                if k > 0u64 { out.push_byte(44u8) }
+                push_json_str_escaped(mut out, keys[k])
+                out.push_byte(58u8)
+                push_json_ordered(mut out, values[k])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn jencode_ordered(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_ordered(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn jencode_ordered_bytes(v: std.json.Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_ordered(mut out, v)
+    let raw = out.view_of()
+    let vec = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { vec.push(raw[i]) }
+    vec
+}
+
 pub fn jencode_canonical(v: std.json.Value) -> str {
     let out = std.bytes.Bytes.with_capacity(128u64)
     push_json_canonical(mut out, v)
@@ -1403,6 +1476,12 @@ pub fn jopt_u64_field(obj: std.json.Value, key: str, def: u64, label: str) -> u6
     x
 }
 
+pub fn jopt_u32_field(obj: std.json.Value, key: str, def: u32, label: str) -> u32 fails { AudioError } {
+    let x = jopt_u64_field(obj, key, def.to_u64(), label)?
+    if x > 0xffff_ffffu64 { fail audio_err("${label}.${key} out of u32 range") }
+    x.to_u32()
+}
+
 pub fn jopt_bool_field(obj: std.json.Value, key: str, def: bool, label: str) -> bool fails { AudioError } {
     let .Some(v) = jget(obj, key) else { return def }
     if v.is_null() { return def }
@@ -1481,18 +1560,30 @@ pub fn jpointer(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
     .Some(move cur)
 }
 
-/// Format an `f64` with `decimals` decimal digits (e.g., 1, 2, or 3) matching Rust `{n:.1}` / `{n:.2}` / `{n:.3}`.
+/// Format an `f64` with `decimals` decimal digits (e.g., 1, 2, or 3) using IEEE
+/// round-half-to-even (banker's rounding) and preserving negative sign on `-0.0`,
+/// matching Rust `{n:.1}` / `{n:.2}` / `{n:.3}`.
 @deterministic
 pub fn fmt_fixed_f64(val: f64, decimals: u32) -> str {
     if !std.f64.is_finite(val) { return "--" }
-    let neg = val < 0.0
+    let neg = (std.f64.to_bits(val) >> 63u64) == 1u64
     let a = if neg { -val } else { val }
     let scale: u64 = if decimals == 1u32 { 10u64 } else if decimals == 2u32 { 100u64 } else { 1000u64 }
-    let rounded = std.f64.round(a * scale.to_f64()).to_u64()
+    let scaled_v = a * scale.to_f64()
+    let fl = std.f64.floor(scaled_v)
+    let rem = scaled_v - fl
+    let fl_u = fl.to_u64()
+    let rounded: u64 = if rem > 0.5 {
+        fl_u + 1u64
+    } else if rem < 0.5 {
+        fl_u
+    } else {
+        if (fl_u & 1u64) == 1u64 { fl_u + 1u64 } else { fl_u }
+    }
     let whole = rounded / scale
     let frac = rounded % scale
     let out = std.bytes.Bytes.with_capacity(16u64)
-    if neg && rounded > 0u64 { out.push_byte(45u8) }
+    if neg { out.push_byte(45u8) }
     out.push_u64(whole)
     out.push_byte(46u8)
     if decimals == 3u32 {

@@ -70,9 +70,7 @@ pub fn ActorJointCache.previous_matrix(c: ActorJointCache, joint: u32) -> Option
 @deterministic
 pub fn ActorJointCache.publish(mut c: ActorJointCache, tick: u32, move matrices: Vec<pe_math.Mat4>) {
     if c.tick != tick && !c.current.is_empty() {
-        let prev = Vec.with_capacity<pe_math.Mat4>(c.current.len())
-        for i in 0u64..c.current.len() { prev.push(c.current[i]) }
-        c.previous = move prev
+        c.previous = std.mem.take(mut c.current)
         c.previous_tick = c.tick
     } else if c.previous.is_empty() {
         let prev = Vec.with_capacity<pe_math.Mat4>(matrices.len())
@@ -118,15 +116,12 @@ pub fn ActorJointCache.ensure_slot(mut c: ActorJointCache, index: u64, tick: u32
 }
 
 @deterministic
-priv fn build_actor_matrices(
-    actor_id: str,
+priv fn build_actor_matrices_with_root(
+    root: ActorPose,
     posture: PostureComponent,
     rig: RigComponent,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
 ) -> Vec<pe_math.Mat4> {
     let n = if rig.joints.to_u64() < MAX_RIG_JOINTS { rig.joints.to_u64() } else { MAX_RIG_JOINTS }
-    let root = match actor_pose(actor_id, physics, poses) { .Some(p) => p, .None => ActorPose.identity() }
     let mats = Vec.with_capacity<pe_math.Mat4>(n)
     for j in 0u64..n {
         let lp = if j < posture.achieved.len() {
@@ -152,17 +147,30 @@ priv fn build_actor_matrices(
 /// Uses `std.sync.SimPool.par_chunks_mut` automatically when multiple actors are active so
 /// multi-character skeletal matrix generation scales deterministically (1T == 4T bit-exact).
 @deterministic
-pub fn publish_posture_poses(
+pub fn publish_posture_poses_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     tick: u32,
     rigs: pe_codec.SortedMap<RigComponent>,
     postures: pe_codec.SortedMap<PostureComponent>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
     mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
 ) {
-    let keys = postures.keys_cloned()
-    let n_actors = keys.len()
+    let n_actors = postures.len()
     if n_actors == 0u64 { return }
+
+    // Pre-resolve root poses only for active Posture actors (zero full-scene cloning).
+    let roots = Vec.with_capacity<ActorPose>(n_actors)
+    for i in 0u64..n_actors {
+        let root = if postures.key_at(i) is .Some(actor_id) {
+            match actor_pose_api<T, P, S>(actor_id, physics, poses) {
+                .Some(p) => p
+                .None => ActorPose.identity()
+            }
+        } else {
+            ActorPose.identity()
+        }
+        roots.push(root)
+    }
 
     // Preallocate deterministic per-actor output slots for zero-contention SimPool fan-out.
     let results = Vec.with_capacity<Vec<pe_math.Mat4>>(n_actors)
@@ -171,26 +179,22 @@ pub fn publish_posture_poses(
     if n_actors >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
         let chunk_sz: u64 = 1u64
         std.sync.SimPool.par_chunks_mut<Vec<pe_math.Mat4>>(mut results.items.slice_mut(0u64, n_actors), chunk_sz, |chunk_idx, mut slice| {
-            let actor_id = keys[chunk_idx]
-            if postures.get_view(actor_id) is .Some(posture) {
-                if opt_str_nonempty(posture.rig) is .Some(rig_id) {
-                    if rigs.get_view(rig_id) is .Some(rig) {
-                        if rig.joints > 0u32 {
-                            slice[0u64] = build_actor_matrices(actor_id, posture, rig, physics, poses)
-                        }
+            let posture = postures.val(chunk_idx)
+            if posture.rig is .Some(rig_id) && !rig_id.is_empty() {
+                if rigs.get_view(rig_id) is .Some(rig) {
+                    if rig.joints > 0u32 {
+                        slice[0u64] = build_actor_matrices_with_root(roots[chunk_idx], posture, rig)
                     }
                 }
             }
         })
     } else {
         for i in 0u64..n_actors {
-            let actor_id = keys[i]
-            if postures.get_view(actor_id) is .Some(posture) {
-                if opt_str_nonempty(posture.rig) is .Some(rig_id) {
-                    if rigs.get_view(rig_id) is .Some(rig) {
-                        if rig.joints > 0u32 {
-                            results[i] = build_actor_matrices(actor_id, posture, rig, physics, poses)
-                        }
+            let posture = postures.val(i)
+            if posture.rig is .Some(rig_id) && !rig_id.is_empty() {
+                if rigs.get_view(rig_id) is .Some(rig) {
+                    if rig.joints > 0u32 {
+                        results[i] = build_actor_matrices_with_root(roots[i], posture, rig)
                     }
                 }
             }
@@ -198,17 +202,33 @@ pub fn publish_posture_poses(
     }
 
     for i in 0u64..n_actors {
-        let actor_id = keys[i]
         if results[i].is_empty() { continue }
-        let mats = Vec.with_capacity<pe_math.Mat4>(results[i].len())
-        for j in 0u64..results[i].len() { mats.push(results[i][j]) }
-        let cache = match pose_cache.remove(actor_id) {
-            .Some(c) => c
-            .None => ActorJointCache.default()
+        let .Some(actor_id) = postures.key_at(i) else { continue }
+        let mats = std.mem.take(mut results[i])
+        if pose_cache.index_of(actor_id) is .Some(cidx) {
+            pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                cache.publish(tick, move m)
+            })
+        } else {
+            let cache = ActorJointCache.default()
+            cache.publish(tick, move mats)
+            let _ = pose_cache.insert(actor_id.to_owned(), move cache)
         }
-        cache.publish(tick, move mats)
-        let _ = pose_cache.insert(actor_id.clone(), move cache)
     }
+}
+
+@deterministic
+pub fn publish_posture_poses(
+    tick: u32,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    publish_posture_poses_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, rigs, postures, physics, poses, mut pose_cache,
+    )
 }
 
 /// Parallel `SimPool` batch GPU skinning palette builder (`std430` `SkinningJointGpu`) across
@@ -240,14 +260,14 @@ pub fn build_all_skinning_palettes(
 
 /// Resolve a world-space joint `(position, rotation)` for driving a physical `Drive` body.
 @deterministic
-pub fn driving_pose(
+pub fn driving_pose_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     actor_id: str,
     joint: u64,
     rigs: pe_codec.SortedMap<RigComponent>,
     postures: pe_codec.SortedMap<PostureComponent>,
     pose_cache: pe_codec.SortedMap<ActorJointCache>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> Option<([f32; 3], [f32; 4])> {
     if pose_cache.get_view(actor_id) is .Some(cache) {
         if joint < cache.current.len() {
@@ -256,10 +276,11 @@ pub fn driving_pose(
         }
     }
     let .Some(posture) = postures.get_view(actor_id) else { return .None }
-    let .Some(rig_id) = opt_str_nonempty(posture.rig) else { return .None }
+    let .Some(rig_id) = posture.rig else { return .None }
+    if rig_id.is_empty() { return .None }
     let .Some(rig) = rigs.get_view(rig_id) else { return .None }
     if joint >= rig.joints.to_u64() { return .None }
-    let .Some(root) = actor_pose(actor_id, physics, poses) else { return .None }
+    let .Some(root) = actor_pose_api<T, P, S>(actor_id, physics, poses) else { return .None }
     let local_p = if posture.manual_base {
         if joint < posture.base.len() { xyz(posture.base[joint]) } else { return .None }
     } else {
@@ -273,6 +294,21 @@ pub fn driving_pose(
     let world_p = root.world_point(local_p)
     let world_q = root.rotation.mul_quat(norm_quat(local_q)).normalize().to_array()
     .Some((world_p, world_q))
+}
+
+@deterministic
+pub fn driving_pose(
+    actor_id: str,
+    joint: u64,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Option<([f32; 3], [f32; 4])> {
+    driving_pose_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        actor_id, joint, rigs, postures, pose_cache, physics, poses,
+    )
 }
 
 @deterministic
@@ -297,7 +333,7 @@ priv fn resolve_joint_matrix(
 
 /// Pre-solve `PoseInput` sampling and `Attachments` socket propagation during `Animation`.
 @deterministic
-pub fn bindings_update_inputs(
+pub fn bindings_update_inputs_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     tick: u32,
     rigs: pe_codec.SortedMap<RigComponent>,
     mut postures: pe_codec.SortedMap<PostureComponent>,
@@ -305,45 +341,48 @@ pub fn bindings_update_inputs(
     mut pose_inputs: pe_codec.SortedMap<PoseInputComponent>,
     mut attachments: pe_codec.SortedMap<AttachmentsComponent>,
     pose_cache: pe_codec.SortedMap<ActorJointCache>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) fails { AnimError } {
-    let pi_keys = pose_inputs.keys_cloned()
-    for ki in 0u64..pi_keys.len() {
-        let id = pi_keys[ki]
-        let .Some(pi) = pose_inputs.remove(id) else { continue }
-        let src_opt = opt_str_nonempty(pi.source)
+    for ki in 0u64..pose_inputs.len() {
+        let .Some(id_v) = pose_inputs.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let src_opt = opt_str_nonempty(pose_inputs.val(ki).source)
         let .Some(src_id) = src_opt else {
-            pi.status = BONE_MISSING
-            let strict = pi.strict
-            let _ = pose_inputs.insert(id.clone(), move pi)
+            let strict = pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| -> bool {
+                pi.status = BONE_MISSING
+                pi.strict
+            })
             if strict { fail anim_err("PoseInput ${id}: missing source entity") }
             continue
         }
-        let .Some(root) = actor_pose(src_id, physics, poses) else {
-            pi.status = BONE_MISSING
-            let strict = pi.strict
-            let _ = pose_inputs.insert(id.clone(), move pi)
+        let .Some(root) = actor_pose_api<T, P, S>(src_id, physics, poses) else {
+            let strict = pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| -> bool {
+                pi.status = BONE_MISSING
+                pi.strict
+            })
             if strict { fail anim_err("PoseInput ${id}: missing pose for source ${src_id}") }
             continue
         }
         let rig_joints: u64 = if postures.get_view(id) is .Some(p) {
-            if opt_str_nonempty(p.rig) is .Some(r_id) {
+            if p.rig is .Some(r_id) && !r_id.is_empty() {
                 if rigs.get_view(r_id) is .Some(r) { r.joints.to_u64() } else { 0u64 }
             } else { 0u64 }
         } else { 0u64 }
         if rig_joints == 0u64 {
-            pi.status = 9u32
-            let strict = pi.strict
-            let _ = pose_inputs.insert(id.clone(), move pi)
+            let strict = pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| -> bool {
+                pi.status = 9u32
+                pi.strict
+            })
             if strict { fail anim_err("PoseInput ${id}: missing Rig/Posture") }
             continue
         }
         let .Some(cache) = pose_cache.get_view(src_id) else {
-            pi.status = BONE_READY
-            pi.observed = tick
-            pi.previous_tick = sat_sub_u32(tick, 1u32)
-            let _ = pose_inputs.insert(id.clone(), move pi)
+            pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| {
+                pi.status = BONE_READY
+                pi.observed = tick
+                pi.previous_tick = sat_sub_u32(tick, 1u32)
+            })
             continue
         }
         let current = Vec.with_capacity<[f32; 4]>(rig_joints)
@@ -352,8 +391,9 @@ pub fn bindings_update_inputs(
         let local = Vec.with_capacity<[f32; 4]>(rig_joints)
         let basis = Vec.with_capacity<[f32; 4]>(rig_joints)
         let ok = true
+        let nodes_v = pose_inputs.val(ki).nodes.view_of()
         for j in 0u64..rig_joints {
-            let node = if j < pi.nodes.len() { pi.nodes[j] } else { j.to_u32() }
+            let node = if j < nodes_v.len() { nodes_v[j] } else { j.to_u32() }
             let .Some((cur_m, prev_m, flag)) = resolve_joint_matrix(cache, node, j) else {
                 ok = false
                 break
@@ -368,60 +408,75 @@ pub fn bindings_update_inputs(
             basis.push(qmul(qinv(root.rotation.to_array()), cur_q))
         }
         if !ok {
-            pi.status = BONE_MISSING
-            let strict = pi.strict
-            let _ = pose_inputs.insert(id.clone(), move pi)
+            let strict = pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| -> bool {
+                pi.status = BONE_MISSING
+                pi.strict
+            })
             if strict { fail anim_err("PoseInput ${id}: missing joint matrices on ${src_id}") }
             continue
         }
-        pi.status = BONE_READY
-        pi.observed = cache.tick
-        pi.previous_tick = cache.previous_tick
-        pi.current = move current
-        pi.prior = move prior
-        pi.rotations = move rotations
-        let do_feed = pi.feed
-        let _ = pose_inputs.insert(id.clone(), move pi)
+        let cache_tick = cache.tick
+        let cache_prev = cache.previous_tick
+        let do_feed = pose_inputs.with_val_mut_arg(
+            ki,
+            (move current, move prior, move rotations),
+            |mut pi: PoseInputComponent, move triple: (Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>)| -> bool {
+                let (cur_v, pri_v, rot_v) = triple
+                pi.status = BONE_READY
+                pi.observed = cache_tick
+                pi.previous_tick = cache_prev
+                pi.current = move cur_v
+                pi.prior = move pri_v
+                pi.rotations = move rot_v
+                pi.feed
+            },
+        )
         if do_feed {
-            if postures.remove(id) is .Some(posture) {
-                posture.manual_base = true
-                posture.base = move local
-                posture.basis = move basis
-                let _ = postures.insert(id.clone(), move posture)
+            if postures.index_of(id) is .Some(pidx) {
+                postures.with_val_mut_arg(
+                    pidx,
+                    (move local, move basis),
+                    |mut posture: PostureComponent, move pair: (Vec<[f32; 4]>, Vec<[f32; 4]>)| {
+                        let (loc_v, bas_v) = pair
+                        posture.manual_base = true
+                        posture.base = move loc_v
+                        posture.basis = move bas_v
+                    },
+                )
             }
         }
     }
 
-    let att_keys = attachments.keys_cloned()
-    for ki in 0u64..att_keys.len() {
-        let id = att_keys[ki]
-        let .Some(att) = attachments.remove(id) else { continue }
-        let .Some(src_id) = opt_str_nonempty(att.source) else {
-            att.status = BONE_MISSING
-            let _ = attachments.insert(id.clone(), move att)
+    for ki in 0u64..attachments.len() {
+        let .Some(id_v) = attachments.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let src_opt = opt_str_nonempty(attachments.val(ki).source)
+        let .Some(src_id) = src_opt else {
+            attachments.with_val_mut(ki, |mut att: AttachmentsComponent| { att.status = BONE_MISSING })
             fail anim_err("Attachments ${id}: missing source entity")
         }
-        let .Some(root) = actor_pose(src_id, physics, poses) else {
-            att.status = BONE_MISSING
-            let _ = attachments.insert(id.clone(), move att)
+        let .Some(root) = actor_pose_api<T, P, S>(src_id, physics, poses) else {
+            attachments.with_val_mut(ki, |mut att: AttachmentsComponent| { att.status = BONE_MISSING })
             fail anim_err("Attachments ${id}: missing source pose ${src_id}")
         }
         let .Some(cache) = pose_cache.get_view(src_id) else {
-            att.status = BONE_MISSING
-            let _ = attachments.insert(id.clone(), move att)
+            attachments.with_val_mut(ki, |mut att: AttachmentsComponent| { att.status = BONE_MISSING })
             fail anim_err("Attachments ${id}: missing joint cache on ${src_id}")
         }
-        let n_nodes = if att.nodes.len() < MAX_RIG_CHAINS { att.nodes.len() } else { MAX_RIG_CHAINS }
+        let att_v = attachments.val(ki)
+        let n_nodes = if att_v.nodes.len() < MAX_RIG_CHAINS { att_v.nodes.len() } else { MAX_RIG_CHAINS }
+        let att_mask = att_v.mask
+        let att_role = att_v.role
         let offsets = Vec.filled<[f32; 4]>(n_nodes, ZERO_V4)
         let rotations = Vec.filled<[f32; 4]>(n_nodes, IDENTITY)
         let observed = cache.tick
+        let missing_node: Option<u32> = .None
         for j in 0u64..n_nodes {
-            let node = att.nodes[j]
-            if j >= 32u64 || (att.mask & (1u32 << j.to_u32())) == 0u32 { continue }
+            let node = att_v.nodes[j]
+            if j >= 32u64 || (att_mask & (1u32 << j.to_u32())) == 0u32 { continue }
             let .Some((cur_m, _, _)) = resolve_joint_matrix(cache, node, j) else {
-                att.status = BONE_MISSING
-                let _ = attachments.insert(id.clone(), move att)
-                fail anim_err("Attachments ${id}: missing socket node ${node} on ${src_id}")
+                missing_node = .Some(node)
+                break
             }
             let world_p: [f32; 3] = [cur_m.w_axis.x, cur_m.w_axis.y, cur_m.w_axis.z]
             let world_q = quat_from_mat4(cur_m)
@@ -429,25 +484,61 @@ pub fn bindings_update_inputs(
             rotations[j] = qmul(qinv(root.rotation.to_array()), world_q)
             observed = cache.tick
         }
-        if att.role {
-            if att.mask != 1u32 {
-                att.status = 10u32
-                let _ = attachments.insert(id.clone(), move att)
+        if missing_node is .Some(node) {
+            attachments.with_val_mut(ki, |mut att: AttachmentsComponent| { att.status = BONE_MISSING })
+            fail anim_err("Attachments ${id}: missing socket node ${node} on ${src_id}")
+        }
+        if att_role {
+            if att_mask != 1u32 {
+                attachments.with_val_mut(ki, |mut att: AttachmentsComponent| { att.status = 10u32 })
                 fail anim_err("Attachments ${id}: role attachment requires mask == 1")
             }
-            let role = match roles.remove(id) { .Some(r) => r, .None => RoleComponent.default() }
-            role.socket = if !offsets.is_empty() { xyz(offsets[0u64]) } else { ZERO_V3 }
-            role.socket_orientation = if !rotations.is_empty() { rotations[0u64] } else { IDENTITY }
-            let _ = roles.insert(id.clone(), move role)
-        } else if postures.remove(id) is .Some(posture) {
-            posture.socket = move offsets
-            posture.socket_rotation = move rotations
-            let _ = postures.insert(id.clone(), move posture)
+            let sock_p = if !offsets.is_empty() { xyz(offsets[0u64]) } else { ZERO_V3 }
+            let sock_q = if !rotations.is_empty() { rotations[0u64] } else { IDENTITY }
+            if roles.index_of(id) is .Some(ridx) {
+                roles.with_val_mut(ridx, |mut role: RoleComponent| {
+                    role.socket = sock_p
+                    role.socket_orientation = sock_q
+                })
+            } else {
+                let role = RoleComponent.default()
+                role.socket = sock_p
+                role.socket_orientation = sock_q
+                let _ = roles.insert(id.clone(), move role)
+            }
+        } else if postures.index_of(id) is .Some(pidx) {
+            postures.with_val_mut_arg(
+                pidx,
+                (move offsets, move rotations),
+                |mut posture: PostureComponent, move pair: (Vec<[f32; 4]>, Vec<[f32; 4]>)| {
+                    let (off_v, rot_v) = pair
+                    posture.socket = move off_v
+                    posture.socket_rotation = move rot_v
+                },
+            )
         }
-        att.status = BONE_READY
-        att.observed = observed
-        let _ = attachments.insert(id.clone(), move att)
+        attachments.with_val_mut(ki, |mut att: AttachmentsComponent| {
+            att.status = BONE_READY
+            att.observed = observed
+        })
     }
+}
+
+@deterministic
+pub fn bindings_update_inputs(
+    tick: u32,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    mut postures: pe_codec.SortedMap<PostureComponent>,
+    mut roles: pe_codec.SortedMap<RoleComponent>,
+    mut pose_inputs: pe_codec.SortedMap<PoseInputComponent>,
+    mut attachments: pe_codec.SortedMap<AttachmentsComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    bindings_update_inputs_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, rigs, mut postures, mut roles, mut pose_inputs, mut attachments, pose_cache, physics, poses,
+    )?
 }
 
 /// Apply `PoseInput` joint write counters after solve.
@@ -458,43 +549,94 @@ pub fn bindings_apply_outputs(
     mut pose_inputs: pe_codec.SortedMap<PoseInputComponent>,
     driven_counts: pe_codec.SortedMap<u32>,
 ) fails { AnimError } {
-    let keys = pose_inputs.keys_cloned()
-    for ki in 0u64..keys.len() {
-        let id = keys[ki]
-        let .Some(pi) = pose_inputs.remove(id) else { continue }
-        if pi.stage == 0u32 {
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            continue
+    for ki in 0u64..pose_inputs.len() {
+        let .Some(id_v) = pose_inputs.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let pi_v = pose_inputs.val(ki)
+        if pi_v.stage == 0u32 { continue }
+        if pi_v.status != BONE_READY {
+            fail anim_err("PoseInput ${id}: status ${pi_v.status} not ready")
         }
-        if pi.status != BONE_READY {
-            let st = pi.status
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            fail anim_err("PoseInput ${id}: status ${st} not ready")
-        }
-        let self_src = match pi.source { .Some(s) => s == id, .None => false }
-        if !self_src || !pi.feed {
-            let _ = pose_inputs.insert(id.clone(), move pi)
+        let self_src = match pi_v.source { .Some(s) => s == id, .None => false }
+        if !self_src || !pi_v.feed {
             fail anim_err("PoseInput ${id}: joint writes require source == self and feed == true")
         }
         let count: u64 = if postures.get_view(id) is .Some(p) {
-            if opt_str_nonempty(p.rig) is .Some(r_id) {
+            if p.rig is .Some(r_id) && !r_id.is_empty() {
                 if rigs.get_view(r_id) is .Some(r) { r.joints.to_u64() } else { 0u64 }
             } else { 0u64 }
         } else { 0u64 }
-        let lim = if pi.weights.len() < count { pi.weights.len() } else { count }
+        let lim = if pi_v.weights.len() < count { pi_v.weights.len() } else { count }
         let written: u32 = 0u32
         for j in 0u64..lim {
-            if pi.weights[j] > 0.0f32 { written += 1u32 }
+            if pi_v.weights[j] > 0.0f32 { written += 1u32 }
         }
-        pi.written = written
         let ctrl: u32 = 0u32
         if driven_counts.get_view(id) is .Some(v) { ctrl = v + 0u32 }
-        pi.controlled = ctrl
-        let _ = pose_inputs.insert(id.clone(), move pi)
+        pose_inputs.with_val_mut(ki, |mut pi: PoseInputComponent| {
+            pi.written = written
+            pi.controlled = ctrl
+        })
     }
 }
 
 /// Optional per-tick capture of final solved joint poses during `PostPhysics`.
+@deterministic
+pub fn bindings_capture_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    mut pose_inputs: pe_codec.SortedMap<PoseInputComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    physics: P,
+    poses: S,
+) fails { AnimError } {
+    for ki in 0u64..pose_inputs.len() {
+        let .Some(id_v) = pose_inputs.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let pi_v = pose_inputs.val(ki)
+        if !pi_v.capture { continue }
+        let .Some(src_id) = opt_str_nonempty(pi_v.source) else {
+            fail anim_err("PoseInput ${id}: capture requires source entity")
+        }
+        let .Some(root) = actor_pose_api<T, P, S>(src_id, physics, poses) else {
+            fail anim_err("PoseInput ${id}: capture missing source pose")
+        }
+        let .Some(cache) = pose_cache.get_view(src_id) else {
+            fail anim_err("PoseInput ${id}: capture missing joint cache")
+        }
+        let count: u64 = if postures.get_view(id) is .Some(p) {
+            if p.rig is .Some(r_id) && !r_id.is_empty() {
+                if rigs.get_view(r_id) is .Some(r) { r.joints.to_u64() }
+                else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
+            } else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
+        } else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
+
+        let final_pose = Vec.with_capacity<[f32; 4]>(count)
+        let final_ori = Vec.with_capacity<[f32; 4]>(count)
+        for j in 0u64..count {
+            let node = if j < pi_v.nodes.len() { pi_v.nodes[j] } else { j.to_u32() }
+            let .Some((cur_m, _, flag)) = resolve_joint_matrix(cache, node, j) else {
+                fail anim_err("PoseInput ${id}: capture missing joint ${node} on ${src_id}")
+            }
+            let world_p: [f32; 3] = [cur_m.w_axis.x, cur_m.w_axis.y, cur_m.w_axis.z]
+            let world_q = quat_from_mat4(cur_m)
+            final_pose.push(row(root.local_point(world_p), flag.to_f32()))
+            final_ori.push(qmul(qinv(root.rotation.to_array()), world_q))
+        }
+        let cache_tick = cache.tick
+        pose_inputs.with_val_mut_arg(
+            ki,
+            (move final_pose, move final_ori),
+            |mut pi: PoseInputComponent, move pair: (Vec<[f32; 4]>, Vec<[f32; 4]>)| {
+                let (fp, fo) = pair
+                pi.final_pose = move fp
+                pi.final_orientation = move fo
+                pi.final_tick = cache_tick
+            },
+        )
+    }
+}
+
 @deterministic
 pub fn bindings_capture(
     rigs: pe_codec.SortedMap<RigComponent>,
@@ -504,62 +646,20 @@ pub fn bindings_capture(
     physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
-    let keys = pose_inputs.keys_cloned()
-    for ki in 0u64..keys.len() {
-        let id = keys[ki]
-        let .Some(pi) = pose_inputs.remove(id) else { continue }
-        if !pi.capture {
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            continue
-        }
-        let .Some(src_id) = opt_str_nonempty(pi.source) else {
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            fail anim_err("PoseInput ${id}: capture requires source entity")
-        }
-        let .Some(root) = actor_pose(src_id, physics, poses) else {
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            fail anim_err("PoseInput ${id}: capture missing source pose")
-        }
-        let .Some(cache) = pose_cache.get_view(src_id) else {
-            let _ = pose_inputs.insert(id.clone(), move pi)
-            fail anim_err("PoseInput ${id}: capture missing joint cache")
-        }
-        let count: u64 = if postures.get_view(id) is .Some(p) {
-            if opt_str_nonempty(p.rig) is .Some(r_id) {
-                if rigs.get_view(r_id) is .Some(r) { r.joints.to_u64() }
-                else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
-            } else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
-        } else if cache.current.len() < MAX_RIG_JOINTS { cache.current.len() } else { MAX_RIG_JOINTS }
-
-        let final_pose = Vec.with_capacity<[f32; 4]>(count)
-        let final_ori = Vec.with_capacity<[f32; 4]>(count)
-        for j in 0u64..count {
-            let node = if j < pi.nodes.len() { pi.nodes[j] } else { j.to_u32() }
-            let .Some((cur_m, _, flag)) = resolve_joint_matrix(cache, node, j) else {
-                let _ = pose_inputs.insert(id.clone(), move pi)
-                fail anim_err("PoseInput ${id}: capture missing joint ${node} on ${src_id}")
-            }
-            let world_p: [f32; 3] = [cur_m.w_axis.x, cur_m.w_axis.y, cur_m.w_axis.z]
-            let world_q = quat_from_mat4(cur_m)
-            final_pose.push(row(root.local_point(world_p), flag.to_f32()))
-            final_ori.push(qmul(qinv(root.rotation.to_array()), world_q))
-        }
-        pi.final_pose = move final_pose
-        pi.final_orientation = move final_ori
-        pi.final_tick = cache.tick
-        let _ = pose_inputs.insert(id.clone(), move pi)
-    }
+    bindings_capture_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        rigs, postures, mut pose_inputs, pose_cache, physics, poses,
+    )?
 }
 
 /// Handle Psychoscript `sampleBone` query.
-pub fn query_sample_bone(
+pub fn query_sample_bone_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     args: std.json.Value,
     pose_cache: pe_codec.SortedMap<ActorJointCache>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> str {
     let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
-    let node: u32 = match json_get(args, "node") {
+    let node: u32 = match json_get_some(args, "node") {
         .Some(v) => json_parse_u32(v, "node") catch { AnimError { .. } => 0u32 }
         .None => 0u32
     }
@@ -571,7 +671,7 @@ pub fn query_sample_bone(
         }
     }
     if node == 0u32 {
-        if actor_pose(actor, physics, poses) is .Some(root) {
+        if actor_pose_api<T, P, S>(actor, physics, poses) is .Some(root) {
             let m = pe_math.Mat4.from_scale_rotation_translation(root.scale, root.rotation, root.translation)
             let ms = json_fmt_mat4(m)
             return "{\"found\":true,\"status\":${BONE_READY},\"tick\":0,\"previousTick\":0,\"current\":${ms},\"previous\":${ms},\"flags\":0}"
@@ -579,6 +679,17 @@ pub fn query_sample_bone(
     }
     let zm = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]"
     "{\"found\":false,\"status\":${BONE_MISSING},\"tick\":0,\"previousTick\":0,\"current\":${zm},\"previous\":${zm},\"flags\":0}"
+}
+
+pub fn query_sample_bone(
+    args: std.json.Value,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str {
+    query_sample_bone_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        args, pose_cache, physics, poses,
+    )
 }
 
 /// Handle compact Psychoscript `presentation` query.
@@ -590,22 +701,22 @@ pub fn query_presentation(
     dialogues: pe_codec.SortedMap<DialogueComponent>,
 ) -> str {
     let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
-    let solved_tick = match postures.get_view(actor) { .Some(p) => p.solved_tick, .None => 0u32 }
-    let active = match postures.get_view(actor) { .Some(p) => p.active, .None => 0u32 }
-    let status = match pose_inputs.get_view(actor) { .Some(pi) => pi.status, .None => 0u32 }
-    let stage = match pose_inputs.get_view(actor) { .Some(pi) => pi.stage, .None => 0u32 }
-    let feed = match pose_inputs.get_view(actor) { .Some(pi) => pi.feed, .None => false }
-    let written = match pose_inputs.get_view(actor) { .Some(pi) => pi.written, .None => 0u32 }
-    let source_tick = match movers.get_view(actor) { .Some(m) => m.source_tick, .None => 0u32 }
-    let state = match movers.get_view(actor) { .Some(m) => m.state, .None => [ZERO_V4; 6] }
-    let controls = match movers.get_view(actor) { .Some(m) => m.input, .None => [ZERO_V4; 6] }
-    let voice_tick = match dialogues.get_view(actor) { .Some(d) => d.source_tick, .None => 0u32 }
-    let speaking = match dialogues.get_view(actor) { .Some(d) => d.active, .None => false }
-    let mouth = match dialogues.get_view(actor) { .Some(d) => d.mouth, .None => ZERO_V4 }
-    let expr = match dialogues.get_view(actor) { .Some(d) => d.expression, .None => ZERO_V4 }
-    let eyes = match dialogues.get_view(actor) { .Some(d) => d.eyes, .None => ZERO_V4 }
-    let gesture = match dialogues.get_view(actor) { .Some(d) => d.gesture, .None => ZERO_V4 }
-    let focus = match dialogues.get_view(actor) { .Some(d) => d.focus, .None => ZERO_V3 }
+    let (solved_tick, active) = match postures.get_view(actor) {
+        .Some(p) => (p.solved_tick, p.active)
+        .None => (0u32, 0u32)
+    }
+    let (status, stage, feed, written) = match pose_inputs.get_view(actor) {
+        .Some(pi) => (pi.status, pi.stage, pi.feed, pi.written)
+        .None => (0u32, 0u32, false, 0u32)
+    }
+    let (source_tick, state, controls) = match movers.get_view(actor) {
+        .Some(m) => (m.source_tick, m.state, m.input)
+        .None => (0u32, [ZERO_V4; 6], [ZERO_V4; 6])
+    }
+    let (voice_tick, speaking, mouth, expr, eyes, gesture, focus) = match dialogues.get_view(actor) {
+        .Some(d) => (d.source_tick, d.active, d.mouth, d.expression, d.eyes, d.gesture, d.focus)
+        .None => (0u32, false, ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V3)
+    }
     let cut = controls[4u64][3u64] > 0.0f32
     "{\"sourceTick\":${source_tick},\"solvedTick\":${solved_tick},\"status\":${status},\"active\":${active},\"stage\":${stage},\"feed\":${if feed { "true" } else { "false" }},\"written\":${written},\"clock\":${json_fmt_v4(state[0u64])},\"motion\":${json_fmt_v4(state[3u64])},\"rate\":${json_fmt_f32(state[2u64][3u64])},\"fade\":${json_fmt_f32(controls[4u64][2u64])},\"cut\":${if cut { "true" } else { "false" }},\"voiceTick\":${voice_tick},\"speaking\":${if speaking { "true" } else { "false" }},\"mouth\":${json_fmt_v4(mouth)},\"expression\":${json_fmt_v4(expr)},\"eyes\":${json_fmt_v4(eyes)},\"gesture\":${json_fmt_v4(gesture)},\"focus\":${json_fmt_v3(focus)}}"
 }
@@ -618,83 +729,172 @@ pub fn bindings_sync_presentation(
     dialogues: pe_codec.SortedMap<DialogueComponent>,
     mut poses: pe_codec.SortedMap<AnimPresentation>,
 ) {
-    let p_keys = postures.keys_cloned()
-    for ki in 0u64..p_keys.len() {
-        let actor_id = p_keys[ki]
-        let .Some(posture) = postures.get_view(actor_id) else { continue }
+    for ki in 0u64..postures.len() {
+        let .Some(actor_id) = postures.key_at(ki) else { continue }
+        let posture = postures.val(ki)
         if posture.solved_tick == 0u32 { continue }
-        let .Some(rig_id) = opt_str_nonempty(posture.rig) else { continue }
+        let .Some(rig_id) = posture.rig else { continue }
+        if rig_id.is_empty() { continue }
         let .Some(rig) = rigs.get_view(rig_id) else { continue }
-        let .Some(pres) = poses.remove(actor_id) else { continue }
-        let root = ActorPose.from_arrays(pres.translation, pres.rotation, pres.scale)
+        let .Some(pidx) = poses.index_of(actor_id) else { continue }
         let chains = rig.chains_vec()
         let poles = rig.poles_vec()
-        pres.ik.clear()
-        for j in 0u64..chains.len() {
-            let target = if j < posture.targets.len() { posture.targets[j] } else { ZERO_V4 }
-            if target[3u64] <= 0.0f32 { continue }
-            let c = chains[j]
-            let a = c[0u64].to_u64()
-            let b = c[1u64].to_u64()
-            let e = c[2u64].to_u64()
-            let origin = if a < posture.achieved.len() { xyz(posture.achieved[a]) } else { ZERO_V3 }
-            let pole_local: [f32; 3] = [
-                origin[0u64] + poles[j][0u64],
-                origin[1u64] + poles[j][1u64],
-                origin[2u64] + poles[j][2u64],
-            ]
-            pres.ik.push(AnimVisualIk {
-                root: "joint_${a}",
-                joint: "joint_${b}",
-                end: "joint_${e}",
-                target: root.world_point(xyz(target)),
-                pole: .Some(root.world_point(pole_local)),
-                weight: saturate(target[3u64]),
-            })
-        }
-        let _ = poses.insert(actor_id.clone(), move pres)
+        poses.with_val_mut(pidx, |mut pres: AnimPresentation| {
+            let root = ActorPose.from_arrays(pres.translation, pres.rotation, pres.scale)
+            pres.ik.clear()
+            for j in 0u64..chains.len() {
+                let target = if j < posture.targets.len() { posture.targets[j] } else { ZERO_V4 }
+                if target[3u64] <= 0.0f32 { continue }
+                let c = chains[j]
+                let a = c[0u64].to_u64()
+                let b = c[1u64].to_u64()
+                let e = c[2u64].to_u64()
+                let origin = if a < posture.achieved.len() { xyz(posture.achieved[a]) } else { ZERO_V3 }
+                let pole_local: [f32; 3] = [
+                    origin[0u64] + poles[j][0u64],
+                    origin[1u64] + poles[j][1u64],
+                    origin[2u64] + poles[j][2u64],
+                ]
+                pres.ik.push(AnimVisualIk {
+                    root: "joint_${a}",
+                    joint: "joint_${b}",
+                    end: "joint_${e}",
+                    target: root.world_point(xyz(target)),
+                    pole: .Some(root.world_point(pole_local)),
+                    weight: saturate(target[3u64]),
+                })
+            }
+        })
     }
 
-    let d_keys = dialogues.keys_cloned()
-    for ki in 0u64..d_keys.len() {
-        let actor_id = d_keys[ki]
-        let .Some(dlg) = dialogues.get_view(actor_id) else { continue }
+    for ki in 0u64..dialogues.len() {
+        let .Some(actor_id) = dialogues.key_at(ki) else { continue }
+        let dlg = dialogues.val(ki)
         if dlg.source_tick == 0u32 { continue }
-        let .Some(pres) = poses.remove(actor_id) else { continue }
-        if pres.look.is_empty() {
-            let root = ActorPose.from_arrays(pres.translation, pres.rotation, pres.scale)
-            let target_local: [f32; 3] = [
-                dlg.focus[0u64] + dlg.gesture[2u64],
-                1.6f32 + dlg.focus[1u64] + dlg.gesture[3u64],
-                dlg.focus[2u64],
-            ]
-            pres.look.push(AnimVisualLook {
-                node: "head",
-                axis: FORWARD,
-                target: root.world_point(target_local),
-                weight: saturate(dlg.head_weight),
-                limit: 1.2f32,
-            })
+        let .Some(pidx) = poses.index_of(actor_id) else { continue }
+        poses.with_val_mut(pidx, |mut pres: AnimPresentation| {
+            if pres.look.is_empty() {
+                let root = ActorPose.from_arrays(pres.translation, pres.rotation, pres.scale)
+                let target_local: [f32; 3] = [
+                    dlg.focus[0u64] + dlg.gesture[2u64],
+                    1.6f32 + dlg.focus[1u64] + dlg.gesture[3u64],
+                    dlg.focus[2u64],
+                ]
+                pres.look.push(AnimVisualLook {
+                    node: "head",
+                    axis: FORWARD,
+                    target: root.world_point(target_local),
+                    weight: saturate(dlg.head_weight),
+                    limit: 1.2f32,
+                })
+            }
+        })
+    }
+}
+
+/// Zero-clone presentation write-back directly onto `world.Poses` matching Rust `bindings.rs:515-578`:
+/// - Never touches non-plugin actors.
+/// - Updates ONLY `anim.ik` for solved `Posture` actors (preserving existing `anim.look`).
+/// - Pushes a head `LookTarget` for solved `Dialogue` actors ONLY when `anim.look` is empty.
+@deterministic
+pub fn bindings_sync_presentation_world(
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    dialogues: pe_codec.SortedMap<DialogueComponent>,
+    mut poses: world.Poses,
+) {
+    for ki in 0u64..postures.len() {
+        let .Some(actor_id) = postures.key_at(ki) else { continue }
+        let posture = postures.val(ki)
+        if posture.solved_tick == 0u32 { continue }
+        let .Some(rig_id) = posture.rig else { continue }
+        if rig_id.is_empty() { continue }
+        let .Some(rig) = rigs.get_view(rig_id) else { continue }
+        let .Some(who) = poses.ref_of(actor_id) else { continue }
+        let .Some(ap) = poses.at(who) else { continue }
+        let root = ActorPose.from_arrays(ap.at.translation, ap.at.rotation, ap.at.scale)
+        let chains = rig.chains_vec()
+        let poles = rig.poles_vec()
+        let _ = poses.edit(who, { mut pose: world.ActorPose =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.get()
+                .None => world.Animation {}
+            }
+            anim.ik.clear()
+            for j in 0u64..chains.len() {
+                let target = if j < posture.targets.len() { posture.targets[j] } else { ZERO_V4 }
+                if target[3u64] <= 0.0f32 { continue }
+                let c = chains[j]
+                let a = c[0u64].to_u64()
+                let b = c[1u64].to_u64()
+                let e = c[2u64].to_u64()
+                let origin = if a < posture.achieved.len() { xyz(posture.achieved[a]) } else { ZERO_V3 }
+                let pole_local: [f32; 3] = [
+                    origin[0u64] + poles[j][0u64],
+                    origin[1u64] + poles[j][1u64],
+                    origin[2u64] + poles[j][2u64],
+                ]
+                anim.ik.push(world.LimbTarget {
+                    root: "joint_${a}"
+                    joint: "joint_${b}"
+                    end: "joint_${e}"
+                    target: root.world_point(xyz(target))
+                    pole: .Some(root.world_point(pole_local))
+                    weight: saturate(target[3u64])
+                })
+            }
+            pose.set_animation(.Some(move anim))
+        })
+    }
+
+    for ki in 0u64..dialogues.len() {
+        let .Some(actor_id) = dialogues.key_at(ki) else { continue }
+        let dlg = dialogues.val(ki)
+        if dlg.source_tick == 0u32 { continue }
+        let .Some(who) = poses.ref_of(actor_id) else { continue }
+        let .Some(ap) = poses.at(who) else { continue }
+        let has_look = match ap.animation {
+            .Some(ab) => !ab.view().look.is_empty()
+            .None => false
         }
-        let _ = poses.insert(actor_id.clone(), move pres)
+        if has_look { continue }
+        let root = ActorPose.from_arrays(ap.at.translation, ap.at.rotation, ap.at.scale)
+        let target_local: [f32; 3] = [
+            dlg.focus[0u64] + dlg.gesture[2u64],
+            1.6f32 + dlg.focus[1u64] + dlg.gesture[3u64],
+            dlg.focus[2u64],
+        ]
+        let look_target = root.world_point(target_local)
+        let look_weight = saturate(dlg.head_weight)
+        let _ = poses.edit(who, { mut pose: world.ActorPose =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.get()
+                .None => world.Animation {}
+            }
+            if anim.look.is_empty() {
+                anim.look.push(world.LookTarget {
+                    node: "head"
+                    axis: FORWARD
+                    target: look_target
+                    weight: look_weight
+                    limit: 1.2f32
+                })
+            }
+            pose.set_animation(.Some(move anim))
+        })
     }
 }
 
 /// Apply a gaze rotation onto a single joint in `pose_cache` (and optional marker descendant).
 @deterministic
-pub fn apply_attention_to_cache(
-    actor_id: str,
+priv fn apply_attention_to_cache_entry(
+    mut cache: ActorJointCache,
     node: u32,
     tip: u32,
     tick: u32,
     new_world_rot: pe_math.Quat,
-    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
     fallback_root: ActorPose,
 ) {
-    let cache = match pose_cache.remove(actor_id) {
-        .Some(c) => c
-        .None => ActorJointCache.default()
-    }
     let max_node = if node > tip { node.to_u64() } else { tip.to_u64() }
     let max_idx = if max_node < MAX_RIG_JOINTS - 1u64 { max_node } else { MAX_RIG_JOINTS - 1u64 }
     let root_mat = pe_math.Mat4.from_scale_rotation_translation(
@@ -740,5 +940,25 @@ pub fn apply_attention_to_cache(
             }
         }
     }
-    let _ = pose_cache.insert(actor_id.clone(), move cache)
+}
+
+@deterministic
+pub fn apply_attention_to_cache(
+    actor_id: str,
+    node: u32,
+    tip: u32,
+    tick: u32,
+    new_world_rot: pe_math.Quat,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    fallback_root: ActorPose,
+) {
+    if pose_cache.index_of(actor_id) is .Some(cidx) {
+        pose_cache.with_val_mut(cidx, |mut cache: ActorJointCache| {
+            apply_attention_to_cache_entry(mut cache, node, tip, tick, new_world_rot, fallback_root)
+        })
+    } else {
+        let cache = ActorJointCache.default()
+        apply_attention_to_cache_entry(mut cache, node, tip, tick, new_world_rot, fallback_root)
+        let _ = pose_cache.insert(actor_id.clone(), move cache)
+    }
 }

@@ -539,7 +539,7 @@ test "world_plugin_multi_plugin_water_air_and_joint_coupling" {
     // 2. Live PluginServices.air wind [12, 0, 0] pushes wind-coupled particles in post_physics!
     // 3. Live PluginServices.joint("hero", 3) anchors a socket-attached instance at [4, 2, -1]!
     let eff = "{\"schema\":1,\"id\":\"coupled\",\"seed\":9,\"emitters\":[{\"id\":\"rain\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,2.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,-6.0,0.0]},\"update\":[{\"id\":\"w\",\"type\":\"collide\",\"surface\":\"water\",\"response\":\"bounce\",\"restitution\":1.0}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"leaf\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,3.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,0.0,0.0]},\"update\":[{\"id\":\"breeze\",\"type\":\"wind\",\"coupling\":1.0}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"spark\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,0.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,0.0,0.0]},\"render\":[{\"type\":\"sprite\"}]}]}"
-    let hero = ",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0]}}}"
+    let hero = ",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.5}}}}"
     let proj = make_world_project(
         base_game("{\"form\":\"flat\",\"water\":\"dry\",\"elevation\":-10}", "{\"waterY\":-10,\"wind\":0.0}", "{\"enabled\":true,\"effect\":${eff},\"instances\":[{\"position\":[0,0,0],\"seed\":7}]}"),
         base_scene(hero),
@@ -629,12 +629,13 @@ test "author_ctx_real_project_io_configure_clear_file_stored_and_asset_keep" {
     let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"pluginConfigs\":{}}")
     let _ = records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"decal1\",\"components\":{\"PluginData\":{\"vfx.Decal\":{\"size\":[1,0.2,1],\"filterMode\":\"allow\",\"materialIds\":[3]}}}}]}")
 
-    // 1. Configure empty `{}` against scene with `vfx.Decal` entity -> reads scenes/main.scene.json & emits surfaces!
+    // 1. Configure empty `{}` against scene with `vfx.Decal` entity -> reads scenes/main.scene.json & compiles decal!
     let ctx0 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev0")
     let r0 = test_drive_author(ap, mut ctx0, "vfx.configure", "{\"value\":{}}", records, files)?
     let j0 = parse_json_str(r0)?
     assert jget_or_null(j0, "configured").as_bool().unwrap_or(false)
-    assert jget_or_null(j0, "hasSurfaces").as_bool().unwrap_or(false)
+    assert !jhas(j0, "hasSurfaces")
+    assert jarr_count(jget_or_null(j0, "emitters")) == 1u64
     assert ctx0.changed.len() == 1u64
 
     // 2. Put an effect JSON file into project files and configure via `value.effectFile` (`ctx.file`)
@@ -948,4 +949,217 @@ test "vfx without_tables and take_tables scale O(1) in static tables with exact 
     assert run_a.step_n(6u32) is .Ok(_)
     assert run_b.step_n(10u32) is .Ok(_)
     std.test.assert_eq("vfx seek+replay digest", run_a.digest(), run_b.digest())
+}
+
+// ============================================================================
+// 8. W7 Deep World-Plugin Parity & Zero-Clone Performance Regressions
+// ============================================================================
+
+test "world_plugin_real_air_volume_fallback_and_project_view_scripts_and_prefabs" {
+    // 1. Real world.AirVolume.sample fallback matches world.AirVolume.sample 1:1 (not bogus parabola!)
+    let vol = world.AirVolume {
+        id: "gust_zone"
+        center: [0.0f32, 1.0f32, 0.0f32]
+        radii: [5.0f32, 5.0f32, 5.0f32]
+        density: 0.9f32
+        scale: 3.0f32
+        erosion: 0.4f32
+        seed: 77u32
+        velocity: [4.0f32, 1.5f32, -2.0f32]
+        mist: true
+    }
+    let pt = pe_math.Vec3.new(1.2f32, 1.4f32, -0.8f32)
+    let d_expected = vol.sample(pt, 0.5f32, 1.2f32)
+    assert d_expected > 0.0f32
+    let vols: [world.AirVolume; 1] = [vol]
+    let got_wind = fallback_wind_at(vols, pt, 0.5f32, 1.2f32)
+    // IEEE-754 exact `drift / sum` parity with Rust `sim.rs::WorldEnv::fallback_wind` (no 1-ULP reciprocal drift!)
+    let exp_dx = (4.0f32 * d_expected) / d_expected
+    let exp_dy = (1.5f32 * d_expected) / d_expected
+    let exp_dz = (-2.0f32 * d_expected) / d_expected
+    std.test.assert_eq("fallback_wind x bits", std.f32.to_bits(got_wind.x), std.f32.to_bits(1.2f32 * 5.0f32 + exp_dx))
+    std.test.assert_eq("fallback_wind y bits", std.f32.to_bits(got_wind.y), std.f32.to_bits(exp_dy))
+    std.test.assert_eq("fallback_wind z bits", std.f32.to_bits(got_wind.z), std.f32.to_bits(exp_dz))
+
+    // 2. vfx_project_view_of populates `script_mentions_particles` and `prefab_has_core_emitter`
+    let base_proj = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", "null"), base_scene(""))
+    assert !uses_engine_particles(vfx_project_view_of(base_proj, .None))
+
+    let script_proj = base_proj.clone_project()
+    let _ = script_proj.scripts.insert("rain_ctrl", "fn step() { set_weather(0.5) }")
+    let sv = vfx_project_view_of(script_proj, .None)
+    assert sv.script_mentions_particles
+    assert uses_engine_particles(sv)
+
+    let prefab_proj = base_proj.clone_project()
+    let pf_root = world.Entity.new("torch_pf", "torch_pf")
+    pf_root.has_emitter = true
+    let _ = prefab_proj.scene.prefabs.insert("torch_pf", world.Prefab {
+        root: move pf_root, tree: false, node: world.PrefabNode {}
+    })
+    let pv = vfx_project_view_of(prefab_proj, .None)
+    assert pv.prefab_has_core_emitter
+    assert uses_engine_particles(pv)
+}
+
+test "world_plugin_despawned_entity_returns_missing_no_stale_transform_leak" {
+    let eff = r#"{"schema":1,"id":"owner_track","seed":3,"emitters":[{"id":"p","capacity":8,"spawn":{"rate":12},"shape":{"type":"point","at":[0,0,0]},"init":{"life":1.0,"width":0.1},"render":[{"type":"sprite"}]}]}"#
+    let drone = ",{\"id\":\"drone\",\"name\":\"drone\",\"components\":{\"Transform\":{\"translation\":[3,1,2]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.4}}}}"
+    let proj = make_world_project(
+        base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{\"waterY\":-10}", "{\"enabled\":true,\"effect\":${eff}}"),
+        base_scene(drone),
+    )
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    let drone_key = vfx_key("drone")
+
+    // While drone is alive in physics, start with owner=drone succeeds
+    let at1 = world.PluginTick.at(1u32, 7u32, -10.0f32)
+    let ok_ans = world.PluginSet.command(
+        mut run.plugins, "vfx", "play",
+        "{\"request\":1,\"seed\":1,\"position\":[0,0,0],\"owner\":${drone_key}}",
+        at1, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert ok_ans is .Ok(_)
+    if ok_ans is .Ok(txt) {
+        assert jget_or_null(parse_json_str(txt)?, "status").as_u64().unwrap_or(0u64) == STATUS_ACCEPTED.to_u64()
+    }
+
+    // Despawn drone from live physics and poses: MUST NOT fall back to startup `entity_transforms`!
+    let _ = run.state.play.physics.remove("drone")
+    let _ = run.state.play.poses.remove("drone")
+    let at2 = world.PluginTick.at(2u32, 7u32, -10.0f32)
+    let miss_ans = world.PluginSet.command(
+        mut run.plugins, "vfx", "play",
+        "{\"request\":2,\"seed\":2,\"position\":[0,0,0],\"owner\":${drone_key}}",
+        at2, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert miss_ans is .Ok(_)
+    if miss_ans is .Ok(txt) {
+        assert jget_or_null(parse_json_str(txt)?, "status").as_u64().unwrap_or(0u64) == STATUS_MISSING.to_u64()
+    }
+}
+
+test "world_plugin_added_entity_keys_rollback_works_on_tick_1_tick_2_and_tick_10" {
+    let .Ok(committed) = try vfx_state_with_tables(4u64) else { assert false; return }
+    let plugin: Sim<OneVfx> = Sim {}
+    let terrain = world.Terrain.flat(0.0f32)
+    let physics = world.Physics.default()
+    let poses = world.Poses.new()
+
+    // Test rollback on tick 1 (before any commit), tick 2 (after 1 commit), and tick 10 (after 9 commits)!
+    for tick in 1u32..=10u32 {
+        let .Some(staged) = world.PluginServices.without_tables(committed) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut committed)
+
+        let id_tmp = "ephemeral_tick_${tick}"
+        let k_tmp = "${vfx_key(id_tmp)}"
+        poses.set(id_tmp, world.ActorPose.new(world.Presentation.default()))
+        world.WorldPlugin.refresh(plugin, mut staged, terrain, physics, poses)?
+        assert staged.vfx.entity_keys.contains(k_tmp)
+
+        if tick == 1u32 || tick == 2u32 || tick == 10u32 {
+            // Simulate rollback on tick 1, 2, AND 10!
+            world.PluginServices.take_tables(mut committed, mut staged)
+            let _ = poses.remove(id_tmp)
+            assert !committed.vfx.entity_keys.contains(k_tmp)
+            assert lookup_entity_key_u32(committed.vfx.entity_key_u32.view_of(), vfx_key(id_tmp)) is .None
+
+            // Now commit a real entity for this tick so subsequent ticks run after committed ticks
+            let .Some(staged_ok) = world.PluginServices.without_tables(committed) else { assert false; return }
+            world.PluginServices.take_tables(mut staged_ok, mut committed)
+            let id_keep = "kept_tick_${tick}"
+            let k_keep = "${vfx_key(id_keep)}"
+            poses.set(id_keep, world.ActorPose.new(world.Presentation.default()))
+            world.WorldPlugin.refresh(plugin, mut staged_ok, terrain, physics, poses)?
+            assert staged_ok.vfx.entity_keys.contains(k_keep)
+            committed = move staged_ok
+        } else {
+            // Normal forward commit
+            committed = move staged
+        }
+    }
+    // All kept entities from ticks 1, 2, 10 remain; rolled-back ephemeral ones are absent!
+    assert committed.vfx.entity_keys.contains("${vfx_key("kept_tick_1")}")
+    assert committed.vfx.entity_keys.contains("${vfx_key("kept_tick_2")}")
+    assert committed.vfx.entity_keys.contains("${vfx_key("kept_tick_10")}")
+    assert !committed.vfx.entity_keys.contains("${vfx_key("ephemeral_tick_1")}")
+    assert !committed.vfx.entity_keys.contains("${vfx_key("ephemeral_tick_2")}")
+    assert !committed.vfx.entity_keys.contains("${vfx_key("ephemeral_tick_10")}")
+}
+
+test "world_plugin_zero_clone_post_physics_and_dry_pre_physics_scale_o1_in_scene_size" {
+    // Verify per-tick `pre_physics` (dry terrain) + `post_physics` heap allocations do NOT grow
+    // with 200 scene entities, 200 physics bodies, 200 air volumes, and large terrain!
+    let tick_allocs = Vec.new<u64>()
+    let cmd_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let .Ok(st) = try vfx_state_with_tables(n) else { assert false; return }
+        let terrain = world.Terrain.flat(0.0f32)
+        let physics = world.Physics.default()
+        let poses = world.Poses.new()
+        for i in 0u64..n {
+            let id = "vfx_authored_scene_entity_emitter_target_${i}"
+            let _ = physics.insert(id, world.Body.default(), [i.to_f32(), 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            poses.set(id, world.ActorPose.new(world.Presentation.default()))
+        }
+        let plugin: Sim<OneVfx> = Sim {}
+        let others = OneVfx.new()
+        // Warmup sync on tick 1
+        let at1 = world.PluginTick.at(1u32, 7u32, -10.0f32)
+        world.WorldPlugin.pre_physics(plugin, mut st, at1, terrain, others, mut physics, mut poses)?
+        world.WorldPlugin.post_physics(plugin, mut st, at1, terrain, others, mut physics, mut poses)?
+
+        // Dry `pre_physics` must perform ZERO allocations!
+        let at2 = world.PluginTick.at(2u32, 7u32, -10.0f32)
+        let pre_before = std.perf.heap_allocs()
+        world.WorldPlugin.pre_physics(plugin, mut st, at2, terrain, others, mut physics, mut poses)?
+        assert std.perf.heap_allocs() == pre_before
+
+        // Steady-state `post_physics` allocations must be invariant between n=4 and n=200 (zero clones!)
+        let post_before = std.perf.heap_allocs()
+        world.WorldPlugin.post_physics(plugin, mut st, at2, terrain, others, mut physics, mut poses)?
+        tick_allocs.push(std.perf.heap_allocs() - post_before)
+
+        // Non-env `Sim.command` (e.g., `comfort`) skips live world env and scales O(1) in scene size!
+        let cmd_before = std.perf.heap_allocs()
+        let _ = world.WorldPlugin.command(plugin, mut st, "comfort", "{\"density\":0.5}", at2, terrain, others, mut physics, mut poses)?
+        cmd_allocs.push(std.perf.heap_allocs() - cmd_before)
+    }
+    std.test.assert_eq("zero-clone post_physics O(1) allocs across scene size", tick_allocs[0u64], tick_allocs[1u64])
+    std.test.assert_eq("non-env Sim.command O(1) allocs across scene size", cmd_allocs[0u64], cmd_allocs[1u64])
+}
+
+test "author_vfx_level_validation_empty_plugin_configs_cleanup_and_create_autoload" {
+    let ap = VfxAuthorPlugin {}
+    let records = pe_codec.SortedMap.new<str>()
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = records.insert("game.json", r#"{"schema":1,"id":"lv","name":"Lv","scene":"main","seed":1,"tickLimit":600,"rules":"game","play":{"levels":{"version":1,"initial":"dock","scenes":{"dock":{"scene":"dock_scene"}}}},"pluginConfigs":{}}"#)
+    let _ = records.insert("scenes/dock_scene.scene.json", r#"{"schema":1,"scene":"dock_scene","entities":[]}"#)
+
+    // 1. Unknown level is rejected against game.play.levels.scenes
+    let ctx_bad = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r0")
+    assert test_drive_author(ap, mut ctx_bad, "vfx.configure", "{\"level\":\"missing\",\"value\":{\"preset\":\"waterfall\"}}", records, files).is_err()
+
+    // 2. Valid level succeeds and omits `hasSurfaces`
+    let ctx_ok = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let r_ok = test_drive_author(ap, mut ctx_ok, "vfx.configure", "{\"level\":\"dock\",\"value\":{\"preset\":\"waterfall\"}}", records, files)?
+    let j_ok = parse_json_str(r_ok)?
+    assert jget_or_null(j_ok, "configured").as_bool().unwrap_or(false)
+    assert !jhas(j_ok, "hasSurfaces")
+    let .Some(g_after_cfg) = ctx_ok.changed[0u64].text else { assert false; return }
+    let _ = records.insert("game.json", g_after_cfg.clone())
+
+    // 3. `vfx.create` with empty `{}` auto-loads configured preset from `game.json` (`method_takes_effect_input`)
+    let ctx_cr = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r2")
+    let r_cr = test_drive_author(ap, mut ctx_cr, "vfx.create", "{}", records, files)?
+    let j_cr = parse_json_str(r_cr)?
+    assert jget_or_null(j_cr, "ok").as_bool().unwrap_or(false)
+    std.test.assert_eq("create autoload id", jget_or_null(jget_or_null(j_cr, "report"), "id").as_str().unwrap_or(""), "falls")
+
+    // 4. `vfx.clear` cleans up empty `pluginConfigs` key from `game.json`
+    let ctx_cl = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r3")
+    let _ = test_drive_author(ap, mut ctx_cl, "vfx.clear", "{\"level\":\"dock\"}", records, files)?
+    let .Some(g_after_clr) = ctx_cl.changed[0u64].text else { assert false; return }
+    let g_clr_doc = parse_json_str(g_after_clr)?
+    assert !jhas(g_clr_doc, "pluginConfigs")
 }

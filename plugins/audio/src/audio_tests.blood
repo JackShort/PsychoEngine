@@ -1423,3 +1423,368 @@ test "grid_loop_phase_bridge_eliminates_anti_phase_dip" {
     let hdr = WavInput.read(decoded_wav.view_of(), .None) catch { AudioError { .. } => { assert false; return } }
     assert hdr.rate == 48_000u64 && hdr.total_frames == 48_000u64 && hdr.channels == 2u64
 }
+
+test "Rust bit-exact parity: chord edit/validate/analyze PCM+JSON+PNG and hall/flyby arrange" {
+    // 1. audio.validate(chord) exact recipeSha256
+    let chord = jparse_str(EXAMPLE_CHORD_JSON) catch { AudioError { .. } => jobj_empty() }
+    let (v_rep, _) = cook_handler("validate", jclone(chord), pe_codec.SortedMap.new<Vec<u8>>()) catch { AudioError { .. } => { assert false; return } }
+    let v_sha = match jget(v_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    assert v_sha == "0271987a605d6658f90e68494ebcecbf8f25b334a95db4e75d80a13eba33b808"
+
+    // 2. audio.edit(chord) exact source bytes/sha, result WAV sha (0 LSB diff!), waveform PNG sha, spectrogram PNG sha
+    let (e_rep, e_prods) = cook_handler("edit", chord, pe_codec.SortedMap.new<Vec<u8>>()) catch { AudioError { .. } => { assert false; return } }
+    let e_sha = match jget(e_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    assert e_sha == "0271987a605d6658f90e68494ebcecbf8f25b334a95db4e75d80a13eba33b808"
+    let wav_bytes = Vec.new<u8>()
+    let src_sha = ""; let src_len = 0u64; let wav_sha = ""; let wf_sha = ""; let sp_sha = ""
+    for i in 0u64..e_prods.len() {
+        let h = pe_codec.sha256(e_prods[i].data.view_of())
+        if e_prods[i].id == "source" { src_sha = move h; src_len = e_prods[i].data.len() }
+        else if e_prods[i].id == "result" {
+            wav_sha = move h
+            for bi in 0u64..e_prods[i].data.len() { wav_bytes.push(e_prods[i].data[bi]) }
+        }
+        else if e_prods[i].id == "waveform" { wf_sha = move h }
+        else if e_prods[i].id == "spectrogram" { sp_sha = move h }
+    }
+    assert src_len == 1572u64
+    assert src_sha == "0271987a605d6658f90e68494ebcecbf8f25b334a95db4e75d80a13eba33b808"
+    assert wav_sha == "8c199d8467e65cafcdf96f83394e2771c1e83ebb9039aaa196a7966733c91731"
+    assert wf_sha == "22d628fe9263e4e31ca26ceea7eeb094dcbbfd70a74cf1bcaa6ea829466fcb95"
+    assert sp_sha == "87565b49e35e76e2a0d4f8cf48bcb5e6d71110b48bc7bf0010c07fe90958affe"
+
+    // 3. audio.analyze(chord_wav) exact recipeSha256
+    let an_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = an_files.insert("a", move wav_bytes)
+    let an_args = jparse_str("{\"images\":false}") catch { AudioError { .. } => jobj_empty() }
+    let (an_rep, _) = cook_handler("analyze", an_args, an_files) catch { AudioError { .. } => { assert false; return } }
+    let an_sha = match jget(an_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    assert an_sha == "a0a2b3200cc23fdd6456989132cabf558cd58e74500c8c838c0b6c5e0f9a53d7"
+
+    // 4. audio.arrange(hall) & audio.arrange(flyby) exact recipeSha256, source bytes, and install.source
+    let hall = jparse_str(EXAMPLE_HALL_JSON) catch { AudioError { .. } => jobj_empty() }
+    let (h_rep, h_prods) = cook_handler("arrange", hall, pe_codec.SortedMap.new<Vec<u8>>()) catch { AudioError { .. } => { assert false; return } }
+    let h_sha = match jget(h_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    assert h_sha == "69f264cbd05ad815d95298c04c4747847ed951bce333c87928e9c3a2c7ad58d1"
+    assert h_prods[0u64].data.len() == 1240u64
+    let h_code = match jpointer(h_rep, "/install/source") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    let h_code_bytes: [u8] = h_code
+    let h_code_sha = pe_codec.sha256(h_code_bytes)
+    assert h_code_sha == "d713d273b66e6ec7de3e8d40c4a2bdbfa830c233dc446d562babe5717bacca10"
+
+    let flyby = jparse_str(EXAMPLE_FLYBY_JSON) catch { AudioError { .. } => jobj_empty() }
+    let (f_rep, f_prods) = cook_handler("arrange", flyby, pe_codec.SortedMap.new<Vec<u8>>()) catch { AudioError { .. } => { assert false; return } }
+    let f_sha = match jget(f_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    assert f_sha == "47fac1708aeb3e3296a5e6f935b2929f7659adc435e847e7da722857fa477fba"
+    assert f_prods[0u64].data.len() == 1082u64
+    let f_code = match jpointer(f_rep, "/install/source") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    let f_code_bytes: [u8] = f_code
+    let f_code_sha = pe_codec.sha256(f_code_bytes)
+    assert f_code_sha == "21ef870c2c5767989a98ab02761b11a78cfb97c3fc218797a4f3a1cf263e80f8"
+
+    // 5. fmt_fixed_f64 banker's rounding and negative zero sign
+    assert fmt_fixed_f64(0.125, 2u32) == "0.12"
+    assert fmt_fixed_f64(0.375, 2u32) == "0.38"
+    assert fmt_fixed_f64(0.625, 2u32) == "0.62"
+    assert fmt_fixed_f64(0.875, 2u32) == "0.88"
+    assert fmt_fixed_f64(-0.04, 1u32) == "-0.0"
+    assert fmt_fixed_f64(-0.0, 1u32) == "-0.0"
+}
+
+test "author parity: full camelCase register_schemas, configure/clear level+revision, cook revision stripping, probe order+levels+budgets" {
+    let ap = AudioAuthorPlugin {}
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmd_reg)).is_ok()
+    let schema_reg = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(ap, mut schema_reg)).is_ok()
+    assert schema_reg.len() == 5u64
+
+    // 1. Verify full camelCase schemas (string fields, halfExtents, required, no snake_case Audio*Meta)
+    let em_schema = match schema_reg.get_view(COMP_AUDIO_EMITTER) { .Some(d) => d.schema_json.clone(), .None => "" }
+    assert em_schema.contains("\"cue\"") && em_schema.contains("\"pulseFrames\"") && em_schema.contains("\"ignoreSelf\"")
+    assert !em_schema.contains("pulse_frames") && !em_schema.contains("ignore_self")
+    let zn_schema = match schema_reg.get_view(COMP_AUDIO_ZONE) { .Some(d) => d.schema_json.clone(), .None => "" }
+    assert zn_schema.contains("\"halfExtents\"") && zn_schema.contains("\"roomId\"") && zn_schema.contains("\"soundscape\"")
+    assert !zn_schema.contains("half_extent_x")
+    let pt_schema = match schema_reg.get_view(COMP_AUDIO_PORTAL) { .Some(d) => d.schema_json.clone(), .None => "" }
+    assert pt_schema.contains("\"from\"") && pt_schema.contains("\"to\"") && pt_schema.contains("\"lossDb\"") && pt_schema.contains("\"cutoffHz\"")
+    let br_schema = match schema_reg.get_view(COMP_AUDIO_BARRIER) { .Some(d) => d.schema_json.clone(), .None => "" }
+    assert br_schema.contains("\"lossDb\"") && br_schema.contains("\"cutoffHz\"")
+    let ls_schema = match schema_reg.get_view(COMP_AUDIO_LISTENER) { .Some(d) => d.schema_json.clone(), .None => "" }
+    assert ls_schema.contains("\"room\"") && ls_schema.contains("\"offset\"") && ls_schema.contains("\"ignoreSelf\"")
+
+    // 2. audio.configure & audio.clear response shape (level field, no stale revision when ctx.changed non-empty, revision when standalone)
+    let records = pe_codec.SortedMap.new<str>()
+    let files = pe_codec.SortedMap.new<str>()
+    let stored = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = records.insert(
+        "game.json",
+        "{\"schema\":1,\"id\":\"lvl\",\"name\":\"Lvl\",\"scene\":\"main\",\"seed\":7,\"budgets\":{\"profile\":\"tactical\"},\"play\":{\"audio\":{\"graphs\":{}},\"levels\":{\"version\":1,\"initial\":\"shore\",\"shared\":[\"hero\"],\"scenes\":{\"shore\":{},\"vault\":{\"tags\":[\"vault\"],\"terrain\":{\"form\":\"flat\",\"elevation\":5.0}}}}},\"pluginConfigs\":{}}",
+    )
+    let _ = records.insert(
+        "scenes/main.scene.json",
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"PluginData\":{\"audio.Listener\":{\"offset\":[0,1.6,0],\"ignoreSelf\":true,\"active\":true}}}},{\"id\":\"shore_bell\",\"components\":{\"Transform\":{\"translation\":[1,1,0]},\"PluginData\":{\"audio.Emitter\":{\"cue\":\"bell\",\"bus\":\"effects\"}}}},{\"id\":\"vault_hum\",\"tags\":[\"vault\"],\"components\":{\"Transform\":{\"translation\":[2,1,0]},\"PluginData\":{\"audio.Emitter\":{\"cue\":\"hum\",\"bus\":\"ambient\"}}}},{\"id\":\"vault_child\",\"parent\":\"vault_hum\",\"components\":{\"Transform\":{\"translation\":[3,1,0]},\"PluginData\":{\"audio.Emitter\":{\"cue\":\"drip\",\"bus\":\"ambient\"}}}}]}",
+    )
+
+    // Unknown level rejected
+    let ctx_bad = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r0")
+    assert run_audio_author_cmd(ap, cmd_reg, mut ctx_bad, "audio.configure", "{\"level\":\"missing\",\"value\":{\"revision\":\"r1\"}}", mut records, files, mut stored).is_err()
+
+    // Valid level with game.json: returns level:"vault" and NO stale top-level revision (ctx.changed non-empty)
+    let ctx_cfg = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let .Ok(cfg_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_cfg, "audio.configure", "{\"level\":\"vault\",\"value\":{\"revision\":\"r1\"}}", mut records, files, mut stored) else { assert false; return }
+    let cfg_v = jparse_str(cfg_txt) catch { AudioError { .. } => jobj_empty() }
+    assert jget(cfg_v, "level") == .Some(jstr("vault"))
+    assert jget(cfg_v, "revision") is .None
+    assert !ctx_cfg.changed.is_empty()
+
+    // audio.probe: dspNodes insertion order, level entity filtering, and web_constrained for profile:"tactical"
+    let ctx_p_shore = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r1")
+    let .Ok(p_shore_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_p_shore, "audio.probe", "{\"level\":\"shore\"}", mut records, files, mut stored) else { assert false; return }
+    let p_shore = jparse_str(p_shore_txt) catch { AudioError { .. } => jobj_empty() }
+    assert (match jget(p_shore, "emitters") { .Some(v) => jas_u64(v) ?? 99u64, .None => 99u64 }) == 1u64
+    // dspNodes preserves dsp.json insertion order: ["reed","glass","air","echo","bloom","tremolo"]
+    let .Some(.List { items: dsp_items }) = jget(p_shore, "dspNodes") else { assert false; return }
+    assert dsp_items.len() == 6u64
+    assert jas_str(dsp_items[0u64]) == .Some("reed")
+    assert jas_str(dsp_items[1u64]) == .Some("glass")
+    assert jas_str(dsp_items[2u64]) == .Some("air")
+    assert jas_str(dsp_items[3u64]) == .Some("echo")
+    assert jas_str(dsp_items[4u64]) == .Some("bloom")
+    assert jas_str(dsp_items[5u64]) == .Some("tremolo")
+    // web_constrained true for profile:"tactical" (graphs present -> 131072 limit)
+    let lim_v = match jpointer(p_shore, "/playAudioSize/limit") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+    assert lim_v == 131_072u64
+
+    // Probing vault level sees vault_hum + vault_child = 2 emitters (NOT shore_bell!)
+    let ctx_p_vault = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r1")
+    let .Ok(p_vault_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_p_vault, "audio.probe", "{\"level\":\"vault\"}", mut records, files, mut stored) else { assert false; return }
+    let p_vault = jparse_str(p_vault_txt) catch { AudioError { .. } => jobj_empty() }
+    assert (match jget(p_vault, "emitters") { .Some(v) => jas_u64(v) ?? 99u64, .None => 99u64 }) == 2u64
+
+    // audio.clear with game.json: returns level:null and NO stale revision
+    let ctx_clr = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r2")
+    let .Ok(clr_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_clr, "audio.clear", "{}", mut records, files, mut stored) else { assert false; return }
+    let clr_v = jparse_str(clr_txt) catch { AudioError { .. } => jobj_empty() }
+    assert jget(clr_v, "level") == .Some(jnull())
+    assert jget(clr_v, "revision") is .None
+    assert jget(clr_v, "cleared") == .Some(jbool(true))
+
+    // Standalone audio.configure/clear (no game.json -> ctx.changed empty -> includes revision & level)
+    let empty_recs = pe_codec.SortedMap.new<str>()
+    let ctx_sa = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_sa")
+    let .Ok(sa_cfg_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_sa, "audio.configure", "{\"value\":{\"revision\":\"r1\"}}", mut empty_recs, files, mut stored) else { assert false; return }
+    let sa_cfg = jparse_str(sa_cfg_txt) catch { AudioError { .. } => jobj_empty() }
+    assert jget(sa_cfg, "revision") == .Some(jstr("rev_sa"))
+    assert jget(sa_cfg, "level") == .Some(jnull())
+
+    // target:"web" and explicit simulation.receivingActors trigger web_constrained; no levels fails when level given
+    let web_recs = pe_codec.SortedMap.new<str>()
+    let _ = web_recs.insert("game.json", "{\"schema\":1,\"id\":\"w\",\"name\":\"W\",\"scene\":\"main\",\"budgets\":{\"target\":\"web\"},\"play\":{\"audio\":{}}}")
+    let ctx_w = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rw")
+    let .Ok(pw_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_w, "audio.probe", "{}", mut web_recs, files, mut stored) else { assert false; return }
+    let pw = jparse_str(pw_txt) catch { AudioError { .. } => jobj_empty() }
+    assert (match jpointer(pw, "/playAudioSize/limit") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }) == 32_768u64
+    let ctx_nolvl = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rw")
+    assert run_audio_author_cmd(ap, cmd_reg, mut ctx_nolvl, "audio.probe", "{\"level\":\"shore\"}", mut web_recs, files, mut stored).is_err()
+
+    // 3. dispatch_cook_cmd_ctx revision stripping with {asset:...} vs without
+    let tone_clip = synth_render(4800u64, 1u32, [SynthVoice {
+        wave: .Sine, at: 0u64, frames: .None, hz: .Some(SynthParam.fixed(440.0f32)),
+        phase: 0.0, fm: .None, gain: SynthParam.fixed(0.5f32), pan: SynthParam.fixed(0.0f32),
+        fade_in: 0u64, fade_out: 0u64, seed: .None,
+    }])
+    let tone_wav = wav_encode(tone_clip)
+    let tone_dig = pe_codec.digest(tone_wav.view_of())
+    let _ = stored.insert("${tone_dig}.wav", move tone_wav)
+    let _ = records.insert("assets/tone.asset.json", "{\"digest\":\"${tone_dig}\",\"format\":\"wav\"}")
+    // With asset ref + top-level session revision "r1" (not valid for analyze args): revision is stripped -> succeeds!
+    let ctx_rev_strip = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let .Ok(strip_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_rev_strip, "audio.analyze", "{\"revision\":\"r1\",\"images\":false,\"files\":[{\"id\":\"t\",\"asset\":\"tone\"}]}", mut records, files, mut stored) else { assert false; return }
+    assert strip_txt.contains("\"dominantHz\"")
+    // Without asset ref: top-level revision is preserved for recipe validation!
+    let ctx_rev_keep = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let .Ok(keep_txt) = run_audio_author_cmd(ap, cmd_reg, mut ctx_rev_keep, "audio.validate", "{\"version\":1,\"revision\":\"kept-v1\",\"steps\":[{\"id\":\"s\",\"op\":\"synth\",\"frames\":480,\"voices\":[{\"wave\":\"sine\",\"hz\":440}]}]}", mut records, files, mut stored) else { assert false; return }
+    assert keep_txt.contains("\"recipeSha256\"")
+}
+
+test "DSP graph validation and u64->u32 overflow guards" {
+    let lib = dsp_library()
+
+    // 1. Cyclic graph rejected
+    let cyc = jparse_str("{\"graphs\":{\"loop\":{\"continuous\":true,\"nodes\":[{\"id\":\"a\",\"type\":\"gain\",\"input\":\"b\"},{\"id\":\"b\",\"type\":\"gain\",\"input\":\"a\"}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(cyc, lib)).is_err()
+
+    // 2. Unknown node type rejected
+    let unk = jparse_str("{\"graphs\":{\"g\":{\"duration\":0.5,\"nodes\":[{\"id\":\"x\",\"type\":\"quantumFlanger\"}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(unk, lib)).is_err()
+
+    // 3. Dangling input wire rejected
+    let dang = jparse_str("{\"graphs\":{\"g\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":440},{\"id\":\"b\",\"type\":\"gain\",\"input\":\"ghost\"}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(dang, lib)).is_err()
+
+    // 4. Duplicate node ID rejected
+    let dup = jparse_str("{\"graphs\":{\"g\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":440},{\"id\":\"a\",\"type\":\"gain\",\"input\":\"a\"}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(dup, lib)).is_err()
+
+    // 5. Invalid parameter spec (min > default) rejected
+    let badp = jparse_str("{\"parameters\":{\"p\":{\"min\":10,\"default\":5,\"max\":20}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(badp, lib)).is_err()
+
+    // 6. Out-of-range control value rejected
+    let badc = jparse_str("{\"graphs\":{\"g\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":99999}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(badc, lib)).is_err()
+
+    // 7. Parameter lane on non-continuous graph rejected
+    let noncont = jparse_str("{\"parameters\":{\"freq\":{\"min\":100,\"default\":440,\"max\":880}},\"graphs\":{\"g\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":{\"parameter\":\"freq\"}}]}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(noncont, lib)).is_err()
+
+    // 8. Cue shadowing a different graph rejected
+    let shadow = jparse_str("{\"graphs\":{\"g1\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":440}]},\"g2\":{\"duration\":0.5,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":220}]}},\"cues\":{\"g1\":{\"graph\":\"g2\"}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(shadow, lib)).is_err()
+
+    // 9. Valid continuous graph with parameter lane & cue alias passes
+    let ok_g = jparse_str("{\"parameters\":{\"freq\":{\"min\":100,\"default\":440,\"max\":880}},\"graphs\":{\"pad\":{\"continuous\":true,\"nodes\":[{\"id\":\"a\",\"type\":\"oscillator\",\"hz\":{\"parameter\":\"freq\"}},{\"id\":\"out\",\"type\":\"gain\",\"input\":\"a\",\"gain\":0.5}]}},\"cues\":{\"pad_soft\":{\"graph\":\"pad\",\"gain\":0.5}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try dsp_link_and_validate(ok_g, lib)).is_ok()
+
+    // 10. Silent u64 -> u32 truncation rejected across MixRules, MusicConfig, AcousticsConfig, EmitterComponent, sim commands
+    let ov_mix = jparse_str("{\"maxVoices\":4294967297}") catch { AudioError { .. } => jobj_empty() }
+    assert (try MixRules.parse(ov_mix)).is_err()
+    let ov_ac = jparse_str("{\"rays\":4294967297}") catch { AudioError { .. } => jobj_empty() }
+    assert (try AcousticsConfig.parse(ov_ac)).is_err()
+    let ov_em = jparse_str("{\"cue\":\"bell\",\"pulseFrames\":4294967297}") catch { AudioError { .. } => jobj_empty() }
+    assert (try EmitterComponent.parse(ov_em)).is_err()
+    let ov_mus = jparse_str("{\"bpm\":120,\"beatsPerBar\":4294967297,\"initial\":\"a\",\"stems\":{\"s\":{}},\"sections\":{\"a\":{\"s\":1}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try MusicConfig.parse(ov_mus)).is_err()
+
+    // Sim boundary / setSection / step overflow check (4294967297 must NOT wrap to 1!)
+    let cfg_v = jparse_str("{\"music\":{\"bpm\":120,\"beatsPerBar\":4,\"quantizeBeats\":1,\"initial\":\"a\",\"stems\":{\"s\":{}},\"sections\":{\"a\":{\"s\":1},\"b\":{\"s\":0.5}}},\"acoustics\":{\"rooms\":{\"r\":{\"size\":0.5,\"send\":0.3}},\"emitters\":{\"e\":{\"at\":[1,0,0],\"room\":\"r\"}}}}") catch { AudioError { .. } => jobj_empty() }
+    let cfg = AudioPluginConfig.from_value(cfg_v) catch { AudioError { .. } => { assert false; return } }
+    let st = AudioState.from_project(AudioProject.blank(), move cfg, 1u32) catch { AudioError { .. } => { assert false; return } }
+    let sc = AudioScene.empty()
+    let ov_bnd = jparse_str("{\"quantizeBeats\":4294967297}") catch { AudioError { .. } => jobj_empty() }
+    assert (try st.script_query("boundary", ov_bnd, 0u32, sc)).is_err()
+    let ov_sec = jparse_str("{\"section\":\"b\",\"quantizeBeats\":4294967297}") catch { AudioError { .. } => jobj_empty() }
+    assert (try st.script_command("setSection", ov_sec, 0u32, sc, .None, .None, .None, .None)).is_err()
+    let ov_step = jparse_str("{\"sources\":{\"e\":{\"offsetSamples\":4294967297}}}") catch { AudioError { .. } => jobj_empty() }
+    assert (try st.script_command("step", ov_step, 1u32, sc, .None, .None, .None, .None)).is_err()
+}
+
+test "PEAU restore JSON type guards, carry_with_extensions gating, and AudioMixer fixes" {
+    // 1. PEAU restore rejects corrupted JSON blob types (rooms as list, zones as object, last_commands as object)
+    let w = BinWriter.with_capacity(256u64)
+    w.push_u8(80u8); w.push_u8(69u8); w.push_u8(65u8); w.push_u8(85u8)
+    w.push_u32_le(SNAPSHOT_VERSION)
+    w.push_u32_le(0u32); w.push_u32_le(0u32); w.push_u64_le(1u64)
+    w.push_u32_le(0u32); w.push_u64_le(0u64); w.push_u64_le(0u64); w.push_bool(false)
+    w.push_json_blob(AudioPluginConfig.default().to_json())
+    // Corrupt rooms blob: JSON List instead of Object!
+    w.push_json_blob(jlist(Vec.new<std.json.Value>()))
+    let dst_st = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut dst_st, w.data.view_of())).is_err()
+
+    // 2. carry_with_extensions gates score & parameters on "audio" in extensions
+    let cfg_json = "{\"music\":{\"bpm\":120,\"beatsPerBar\":4,\"quantizeBeats\":1,\"initial\":\"a\",\"stems\":{\"s\":{}},\"sections\":{\"a\":{\"s\":1},\"b\":{\"s\":0.5}}},\"acoustics\":{\"rooms\":{\"r\":{\"size\":0.5,\"send\":0.3}},\"emitters\":{\"hero_em\":{\"at\":[1,0,0],\"room\":\"r\"}}}}"
+    let c1 = AudioPluginConfig.from_value(jparse_str(cfg_json) catch { AudioError { .. } => jobj_empty() }) catch { AudioError { .. } => { assert false; return } }
+    let prev = AudioState.from_project(AudioProject.blank(), move c1, 1u32) catch { AudioError { .. } => { assert false; return } }
+    let sc = AudioScene.empty()
+    let _ = prev.script_command("setParameter", jparse_str("{\"id\":\"mood\",\"value\":0.75}") catch { AudioError { .. } => jobj_empty() }, 1u32, sc, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = prev.script_command("setSection", jparse_str("{\"section\":\"b\"}") catch { AudioError { .. } => jobj_empty() }, 1u32, sc, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    prev.next_start_id = 42u64
+
+    let c2 = AudioPluginConfig.from_value(jparse_str(cfg_json) catch { AudioError { .. } => jobj_empty() }) catch { AudioError { .. } => { assert false; return } }
+    let next_no_ext = AudioState.from_project(AudioProject.blank(), move c2, 1u32) catch { AudioError { .. } => { assert false; return } }
+    AudioState.carry_with_extensions(prev, mut next_no_ext, ["hero_em"], [])
+    assert next_no_ext.next_start_id == 42u64
+    assert next_no_ext.parameters.get_view("mood") is .None
+    assert match next_no_ext.score { .Some(s) => s.current == "a" && s.pending is .None, .None => false }
+
+    let c3 = AudioPluginConfig.from_value(jparse_str(cfg_json) catch { AudioError { .. } => jobj_empty() }) catch { AudioError { .. } => { assert false; return } }
+    let next_with_ext = AudioState.from_project(AudioProject.blank(), move c3, 1u32) catch { AudioError { .. } => { assert false; return } }
+    AudioState.carry_with_extensions(prev, mut next_with_ext, ["hero_em"], ["audio"])
+    assert next_with_ext.next_start_id == 42u64
+    assert next_with_ext.parameters.get_view("mood") == .Some(0.75f32)
+    assert match next_with_ext.score { .Some(s) => s.pending is .Some(_) || s.current == "b", .None => false }
+
+    // 3. AudioMixer: real Paul Kellet pink noise (strong positive lag-1 autocorrelation > 0.5!)
+    let pm = AudioMixer.new(MixRules.default())
+    pm.reverb_return_gain = 0.0f32
+    let pv = MixerVoice.new_osc("pink", 1u64, .Effects, .PinkNoise, 440.0f32, 0.5f32, 0.0f32)
+    pm.add_voice(move pv)
+    let pbuf = pm.render_interleaved_f32(4096u64, false)
+    let dot: f64 = 0.0
+    let energy: f64 = 0.0
+    for i in 200u64..4095u64 {
+        let a = pbuf[i * 2u64].to_f64()
+        let b = pbuf[(i + 1u64) * 2u64].to_f64()
+        dot = dot + a * b
+        energy = energy + a * a
+    }
+    assert energy > 1.0 && (dot / energy) > 0.5
+
+    // 4. AudioMixer: offset_samples on StopSound & SoundParameter, separate tight/wide, and serial == parallel parity!
+    let m_ser = AudioMixer.new(MixRules.default())
+    m_ser.reverb_return_gain = 0.0f32
+    let v1 = MixerVoice.new_osc("lead", 1u64, .Effects, .Sine, 440.0f32, 0.1f32, 0.0f32)
+    let v2 = MixerVoice.new_osc("pad", 2u64, .Music, .PinkNoise, 220.0f32, 0.3f32, 0.0f32)
+    m_ser.add_voice(move v1); m_ser.add_voice(move v2)
+
+    let m_par = AudioMixer.new(MixRules.default())
+    m_par.reverb_return_gain = 0.0f32
+    let pv1 = MixerVoice.new_osc("lead", 1u64, .Effects, .Sine, 440.0f32, 0.1f32, 0.0f32)
+    let pv2 = MixerVoice.new_osc("pad", 2u64, .Music, .PinkNoise, 220.0f32, 0.3f32, 0.0f32)
+    m_par.add_voice(move pv1); m_par.add_voice(move pv2)
+
+    let cmds = [
+        AudioCommand.SoundParameter { id: "lead_amp", value: 1.0f32, offset_samples: 400u32 },
+        AudioCommand.SoundParameter { id: "lead_tight", value: 0.3f32, offset_samples: 0u32 },
+        AudioCommand.SoundParameter { id: "lead_wide", value: 0.4f32, offset_samples: 0u32 },
+        AudioCommand.StopSound { instance: "pad", offset_samples: 400u32 },
+    ]
+    m_ser.ingest_commands(cmds)
+    m_par.ingest_commands(cmds)
+    // Separate tight and wide sends preserved without overwriting each other!
+    assert std.f32.abs(m_ser.voices[0u64].reverb_tight - 0.3f32) < 1.0e-6f32
+    assert std.f32.abs(m_ser.voices[0u64].reverb_wide - 0.4f32) < 1.0e-6f32
+    // Offset param has NOT fired yet at tick start (gain still 0.1); StopSound has NOT released yet!
+    assert std.f32.abs(m_ser.voices[0u64].gain - 0.1f32) < 1.0e-6f32
+    assert !(m_ser.voices[1u64].env.stage is .Release)
+
+    let b_ser = m_ser.render_interleaved_f32(800u64, false)
+    let b_par = m_par.render_interleaved_f32(800u64, true)
+    // Serial == SimPool parallel 100% bit-exact!
+    assert pcm_block_digest(b_ser.view_of()) == pcm_block_digest(b_par.view_of())
+    // After sample 400, lead_amp jumped to 1.0 and pad entered Release!
+    assert std.f32.abs(m_ser.voices[0u64].gain - 1.0f32) < 1.0e-6f32
+    assert m_ser.voices[1u64].env.stage is .Release
+
+    // 5. AudioMixer duck_gain uses fast attack when target_duck < duck_gain even if dlg_peak == 0!
+    let dm = AudioMixer.new(MixRules.default())
+    dm.dialogue_env = 0.25f32
+    dm.duck_gain = 1.0f32
+    let _ = dm.render_interleaved_f32(1u64, false)
+    // With dialogue_env ~ 0.25 (> 0.015), target_duck = 0.45 (< 1.0).
+    // Even though dlg_peak == 0 (so dlg_peak < dialogue_env -> slow release for dialogue_env),
+    // duck_gain MUST use fast duck_atk (~0.00208), dropping below 0.9990 in 1 sample (slow release would stay > 0.9999)!
+    assert dm.duck_gain < 0.9992f32
+}
+
+test "PEAU json_blob preserves Rust serde_json struct field order, f32-as-f64 format, and 0.0 -> 0" {
+    let w = BinWriter.with_capacity(512u64)
+    w.push_json_blob(AudioPluginConfig.default().to_json())
+    let r = BinReader.new()
+    let s = r.string(w.data.view_of(), 4096u64)?
+    let expected = r#"{"enabled":true,"mix":{"maxVoices":64,"master":1.0,"music":1.0,"ambient":1.0,"effects":1.0,"dialogue":1.0,"ui":1.0,"duck":0.3400000035762787,"commandBudget":4096},"environment":{"enabled":true,"underwaterCutoffHz":420.0,"underwaterGain":0.550000011920929,"waterSearchRadius":24.0,"windReferenceMps":20.0}}"#
+    std.test.assert_eq("PEAU default config JSON matches Rust serde_json byte-for-byte", s, expected)
+
+    let w2 = BinWriter.with_capacity(256u64)
+    let room = RoomConfig { size: .Some(0.35f32), send: 0.25f32, ir: .None, center: .Some([-10.0f32, 2.0f32, 0.0f32]), half_extents: .Some([8.0f32, 5.0f32, 10.0f32]), fade: 1.0f32 }
+    w2.push_json_blob(room.to_json())
+    let r2 = BinReader.new()
+    let s2 = r2.string(w2.data.view_of(), 4096u64)?
+    std.test.assert_eq(
+        "PEAU RoomConfig JSON matches Rust byte-for-byte",
+        s2,
+        r#"{"size":0.3499999940395355,"send":0.25,"center":[-10.0,2.0,0],"halfExtents":[8.0,5.0,10.0],"fade":1.0}"#,
+    )
+}

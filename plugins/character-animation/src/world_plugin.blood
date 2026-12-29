@@ -24,80 +24,6 @@ pub fn SimState.duplicate(s: SimState) -> SimState {
     SimState { anim: s.anim.clone_state() }
 }
 
-// ============================================================================
-// Bridging `world.Poses` <-> `pe_codec.SortedMap<AnimPresentation>`
-// ============================================================================
-
-priv fn anim_poses_from_world(poses: world.Poses) -> pe_codec.SortedMap<AnimPresentation> {
-    let out = pe_codec.SortedMap.with_capacity<AnimPresentation>(poses.len())
-    for i in 0u64..poses.len() {
-        let .Some(id) = poses.key_at(i) else { continue }
-        let .Some(ap) = poses.val_at_view(i) else { continue }
-        let pres = AnimPresentation {
-            translation: ap.at.translation
-            rotation: ap.at.rotation
-            scale: ap.at.scale
-            ik: Vec.new<AnimVisualIk>()
-            look: Vec.new<AnimVisualLook>()
-        }
-        let _ = out.insert(id.to_owned(), move pres)
-    }
-    out
-}
-
-priv fn sync_anim_presentation_to_world_poses(
-    anim_poses: pe_codec.SortedMap<AnimPresentation>,
-    mut poses: world.Poses,
-) {
-    for i in 0u64..anim_poses.len() {
-        let .Some(id_view) = anim_poses.key_at(i) else { continue }
-        let .Some(pres) = anim_poses.val_at_view(i) else { continue }
-        let id = id_view.to_owned()
-        let .Some(who) = poses.ref_of(id) else { continue }
-        let has_new = !pres.ik.is_empty() || !pres.look.is_empty()
-        let had_old = match poses.at(who) {
-            .Some(ap) => match ap.animation {
-                .Some(ab) => { let a = ab.view(); !a.ik.is_empty() || !a.look.is_empty() }
-                .None => false
-            }
-            .None => false
-        }
-        if !has_new && !had_old { continue }
-        let _ = poses.edit(who, { mut pose: world.ActorPose =>
-            let anim = match pose.animation {
-                .Some(existing) => existing.get()
-                .None => world.Animation {}
-            }
-            let ik_out = Vec.with_capacity<world.LimbTarget>(pres.ik.len())
-            for j in 0u64..pres.ik.len() {
-                let it = pres.ik[j]
-                ik_out.push(world.LimbTarget {
-                    root: it.root.clone()
-                    joint: it.joint.clone()
-                    end: it.end.clone()
-                    target: it.target
-                    pole: it.pole
-                    weight: it.weight
-                })
-            }
-            let look_out = Vec.with_capacity<world.LookTarget>(pres.look.len())
-            for j in 0u64..pres.look.len() {
-                let it = pres.look[j]
-                look_out.push(world.LookTarget {
-                    node: it.node.clone()
-                    axis: it.axis
-                    target: it.target
-                    weight: it.weight
-                    limit: it.limit
-                })
-            }
-            anim.ik = move ik_out
-            anim.look = move look_out
-            pose.set_animation(.Some(move anim))
-        })
-    }
-}
-
 priv fn anim_refused(e: AnimError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }
 }
@@ -387,22 +313,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let anim_phys = AnimPhysics.from_world(physics)
-        let anim_poses = anim_poses_from_world(poses)
-        state.anim.pre_physics_world(at.tick, at.dt, at.seed, mut anim_phys, anim_poses) catch {
+        state.anim.pre_physics_api<world.Terrain, world.Physics, world.Poses>(
+            at.tick, at.dt, at.seed, mut physics, poses,
+        ) catch {
             e => fail anim_refused(e)
-        }
-        // Flush every PD force, torque, impulse, and angular impulse applied by Puppet/Drive
-        // onto the real `world.Physics` bodies!
-        for i in 0u64..anim_phys.applied_actions.len() {
-            let (bid, act) = anim_phys.applied_actions[i]
-            let world_act = match act {
-                .Force { value } => world.BodyAction.Force { v: value }
-                .Torque { value } => world.BodyAction.Torque { w: value }
-                .Impulse { value } => world.BodyAction.Impulse { v: value }
-                .AngularImpulse { value } => world.BodyAction.AngularImpulse { w: value }
-            }
-            let _ = physics.apply(bid, world_act)
         }
     }
 
@@ -415,14 +329,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let anim_phys = AnimPhysics.from_world(physics)
-        let anim_terrain = AnimTerrain.of_world(terrain)
-        let anim_poses = anim_poses_from_world(poses)
-        state.anim.animation_world(at.tick, at.dt, at.seed, anim_phys, anim_terrain, mut anim_poses) catch {
+        state.anim.animation_api<world.Terrain, world.Physics, world.Poses>(
+            at.tick, at.dt, at.seed, physics, terrain, poses,
+        ) catch {
             e => fail anim_refused(e)
         }
         if state.anim.config.write_presentation {
-            sync_anim_presentation_to_world_poses(anim_poses, mut poses)
+            bindings_sync_presentation_world(state.anim.rigs, state.anim.postures, state.anim.dialogues, mut poses)
         }
     }
 
@@ -435,10 +348,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
-        let anim_phys = AnimPhysics.from_world(physics)
-        let anim_terrain = AnimTerrain.of_world(terrain)
-        let anim_poses = anim_poses_from_world(poses)
-        state.anim.post_physics_world(at.tick, at.seed, anim_phys, anim_terrain, anim_poses) catch {
+        state.anim.post_physics_api<world.Terrain, world.Physics, world.Poses>(
+            at.tick, at.seed, physics, terrain, poses,
+        ) catch {
             e => fail anim_refused(e)
         }
     }
@@ -455,18 +367,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         if state.anim.pose_cache.is_empty() && !state.anim.postures.is_empty() {
-            let anim_phys = AnimPhysics.from_world(physics)
-            let anim_poses = anim_poses_from_world(poses)
-            let authored = pe_codec.SortedMap.with_capacity<ActorPose>(anim_poses.len())
-            for i in 0u64..anim_poses.len() {
-                if anim_poses.key_at(i) is .Some(id_v) {
-                    let id = id_v.to_owned()
-                    if actor_pose(id, anim_phys, anim_poses) is .Some(ap) {
-                        let _ = authored.insert(move id, ap)
-                    }
-                }
-            }
-            state.anim.seed_bind_poses(authored)
+            state.anim.seed_bind_poses_api<world.Terrain, world.Physics, world.Poses>(physics, poses)
         } else {
             state.anim.sync_anchor()
         }
@@ -483,10 +384,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         physics: world.Physics,
         poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
-        let anim_phys = AnimPhysics.from_world(physics)
-        let anim_poses = anim_poses_from_world(poses)
-        state.anim.script_query(method, args_json, at.tick, anim_phys, anim_poses) catch {
-            e => fail anim_refused(e)
+        if !anim_is_query_method(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }
+        }
+        state.anim.script_query_api<world.Terrain, world.Physics, world.Poses>(
+            method, args_json, at.tick, physics, poses,
+        ) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message.clone() }
         }
     }
 
@@ -501,10 +405,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics,
         mut poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
-        let anim_phys = AnimPhysics.from_world(physics)
-        let anim_poses = anim_poses_from_world(poses)
-        state.anim.script_command(method, args_json, at.tick, anim_phys, anim_poses) catch {
-            e => fail anim_refused(e)
+        if !anim_is_command_method(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }
+        }
+        state.anim.script_command_api<world.Terrain, world.Physics, world.Poses>(
+            method, args_json, at.tick, physics, poses,
+        ) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message.clone() }
         }
     }
 }

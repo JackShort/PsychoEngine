@@ -95,7 +95,78 @@ pub struct VfxState {
     pub derived_epoch: u64 = 0u64
     pub tracking_entity_keys: bool = false
     pub added_entity_keys: Vec<str> = Vec.new<str>()
+    pub entity_key_u32: Vec<(u32, str)> = Vec.new<(u32, str)>()
+    pub added_entity_u32: Vec<u32> = Vec.new<u32>()
+    pub last_physics_count: u64 = 0u64
+    pub last_poses_count: u64 = 0u64
+    pub entity_index_synced: bool = false
     priv initial_plan_tables: Option<VfxInitialPlanTables> = .None
+}
+
+/// Binary searches a sorted `(u32, str)` entity key table for key existence (zero allocations).
+pub fn contains_entity_key_u32(entries: [(u32, str)], key: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mk = entries[mid].0
+        if mk == key { return true }
+        if mk < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Binary searches a sorted `(u32, str)` entity key table by FNV-1a 32-bit key (zero string formatting).
+pub fn lookup_entity_key_u32(entries: [(u32, str)], key: u32) -> Option<str> {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mk = entries[mid].0
+        if mk == key { return .Some(entries[mid].1.clone()) }
+        if mk < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Inserts `(key, id)` into a sorted `(u32, str)` table if absent; returns `true` iff newly inserted.
+pub fn insert_entity_key_u32(mut entries: Vec<(u32, str)>, key: u32, move id: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mk = entries[mid].0
+        if mk == key { return false }
+        if mk < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    entries.push((key, move id))
+    let idx = entries.len() - 1u64
+    while idx > lo {
+        entries.swap(idx - 1u64, idx)
+        idx -= 1u64
+    }
+    true
+}
+
+/// Removes `key` from a sorted `(u32, str)` table if present.
+pub fn remove_entity_key_u32(mut entries: Vec<(u32, str)>, key: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mk = entries[mid].0
+        if mk == key {
+            let n = entries.len()
+            let i = mid
+            while i + 1u64 < n {
+                entries.swap(i, i + 1u64)
+                i += 1u64
+            }
+            entries.truncate(n - 1u64)
+            return
+        }
+        if mk < key { lo = mid + 1u64 } else { hi = mid }
+    }
 }
 
 pub fn VfxState.effective_slots(s: VfxState) -> u64 {
@@ -152,6 +223,15 @@ pub fn VfxState.duplicate(s: VfxState) -> VfxState {
         }
         out
     }
+    let ek_u32 = if s.tables_omitted || s.entity_key_u32.is_empty() {
+        Vec.new<(u32, str)>()
+    } else {
+        let out = Vec.with_capacity<(u32, str)>(s.entity_key_u32.len())
+        for i in 0u64..s.entity_key_u32.len() {
+            out.push((s.entity_key_u32[i].0, s.entity_key_u32[i].1.clone()))
+        }
+        out
+    }
     VfxState {
         tick: s.tick
         world_seed: s.world_seed
@@ -188,6 +268,11 @@ pub fn VfxState.duplicate(s: VfxState) -> VfxState {
         derived_epoch: s.derived_epoch
         tracking_entity_keys: false
         added_entity_keys: Vec.new<str>()
+        entity_key_u32: move ek_u32
+        added_entity_u32: Vec.new<u32>()
+        last_physics_count: s.last_physics_count
+        last_poses_count: s.last_poses_count
+        entity_index_synced: s.entity_index_synced
         initial_plan_tables: match s.initial_plan_tables { .Some(t) => .Some(t.duplicate()), .None => .None }
     }
 }
@@ -253,6 +338,11 @@ pub fn VfxState.copy_for_step(s: VfxState) -> VfxState {
         derived_epoch: s.derived_epoch
         tracking_entity_keys: true
         added_entity_keys: Vec.new<str>()
+        entity_key_u32: Vec.new<(u32, str)>()
+        added_entity_u32: Vec.new<u32>()
+        last_physics_count: s.last_physics_count
+        last_poses_count: s.last_poses_count
+        entity_index_synced: s.entity_index_synced
         initial_plan_tables: .None
     }
 }
@@ -290,14 +380,28 @@ priv fn VfxState.repack_gpu_buffers(mut s: VfxState) {
 /// recovering cleanly across failed-tick rollbacks (`reconfigure` or entity spawn) and seeks.
 pub fn VfxState.receive_tables(mut dst: VfxState, mut src: VfxState) {
     if dst.tables_omitted {
-        // Undo any entity keys added by a staged tick that rolled back.
-        if !src.added_entity_keys.is_empty() && !dst.tracking_entity_keys {
+        if dst.tracking_entity_keys {
+            // Forward handoff from committed `src` -> newly staged `dst`:
+            // Clear `src`'s tracking flag & delta log so a rollback back into `src`
+            // on tick >= 2 reliably undoes any keys added during `dst`'s staged tick.
+            src.tracking_entity_keys = false
+            src.added_entity_keys.clear()
+            src.added_entity_u32.clear()
+        } else if !src.added_entity_keys.is_empty() || !src.added_entity_u32.is_empty() {
+            // Rollback or checkpoint restore from staged `src` -> committed/checkpoint `dst`:
+            // Undo any entity keys added by the uncommitted staged tick.
             for i in 0u64..src.added_entity_keys.len() {
                 let _ = src.entity_keys.remove(src.added_entity_keys[i])
             }
+            for i in 0u64..src.added_entity_u32.len() {
+                remove_entity_key_u32(mut src.entity_key_u32, src.added_entity_u32[i])
+            }
             src.added_entity_keys.clear()
+            src.added_entity_u32.clear()
+            dst.entity_index_synced = false
         }
         std.mem.swap(mut dst.entity_keys, mut src.entity_keys)
+        std.mem.swap(mut dst.entity_key_u32, mut src.entity_key_u32)
         std.mem.swap(mut dst.entity_transforms, mut src.entity_transforms)
         std.mem.swap(mut dst.initial_plan_tables, mut src.initial_plan_tables)
         dst.tables_omitted = false
@@ -452,16 +556,8 @@ pub fn VfxState.rebuild_derived_outputs(mut s: VfxState, prev_lamps: [PriorLamp]
             })
         }
     }
-    // Insertion sort `ranked` by ascending rank (1:1 parity with `sim.rs::ranked_lamps.sort_unstable_by_key`)
-    let ri: u64 = 1u64
-    while ri < ranked.len() {
-        let rj: u64 = ri
-        while rj > 0u64 && ranked[rj - 1u64].0 > ranked[rj].0 {
-            ranked.swap(rj - 1u64, rj)
-            rj -= 1u64
-        }
-        ri += 1u64
-    }
+    // O(L log L) sort `ranked` by ascending rank (1:1 parity with `sim.rs::ranked_lamps.sort_unstable_by_key`)
+    ranked.sort_by(|a: (u64, u32, f32), b: (u64, u32, f32)| -> Ordering { a.0.cmp(b.0) })
     let current_lamps = Vec.with_capacity<PriorLamp>(ranked.len())
     for i in 0u64..ranked.len() {
         current_lamps.push(PriorLamp { id: ranked[i].1, lumens: ranked[i].2 })
@@ -491,8 +587,10 @@ pub fn VfxState.shift(mut s: VfxState, delta: [f32; 3]) {
 }
 
 pub fn VfxState.register_entity(mut s: VfxState, id: str, tr: EntityTransform) {
-    let k = "${vfx_key(id)}"
+    let u = vfx_key(id)
+    let k = "${u}"
     let _ = s.entity_keys.insert(move k, id.clone())
+    let _ = insert_entity_key_u32(mut s.entity_key_u32, u, id.clone())
     let _ = s.entity_transforms.insert(id.clone(), tr)
 }
 
@@ -534,8 +632,23 @@ pub fn VfxState.reconfigure_plan(mut s: VfxState, move next: CompiledEffect) -> 
 
 pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids: [str]) -> VfxState {
     let entity_keys = pe_codec.SortedMap.new<str>()
+    let entity_key_u32 = Vec.with_capacity<(u32, str)>(entity_ids.len())
     for i in 0u64..entity_ids.len() {
-        let _ = entity_keys.insert("${vfx_key(entity_ids[i])}", entity_ids[i].clone())
+        let u = vfx_key(entity_ids[i])
+        let _ = entity_keys.insert("${u}", entity_ids[i].clone())
+        entity_key_u32.push((u, entity_ids[i].clone()))
+    }
+    entity_key_u32.sort_by(|a: (u32, str), b: (u32, str)| -> Ordering { a.0.cmp(b.0) })
+    // Dedup sorted u32 key table in-place
+    if entity_key_u32.len() > 1u64 {
+        let w: u64 = 1u64
+        for r in 1u64..entity_key_u32.len() {
+            if entity_key_u32[r].0 != entity_key_u32[w - 1u64].0 {
+                if w != r { entity_key_u32.swap(w, r) }
+                w += 1u64
+            }
+        }
+        entity_key_u32.truncate(w)
     }
     let eff_slots = if bundle.compiled.plan.total_slots() > bundle.config.budgets.max_slots {
         bundle.compiled.plan.total_slots()
@@ -597,6 +710,7 @@ pub fn VfxState.from_bundle(move bundle: ProjectVfxBundle, seed: u32, entity_ids
         emitter_names: move bundle.compiled.emitter_names
         param_slots: move bundle.compiled.param_slots
         entity_keys: move entity_keys
+        entity_key_u32: move entity_key_u32
         entity_transforms: pe_codec.SortedMap.new<EntityTransform>()
         runtime: move runtime
         world_anchor: VfxWorldAnchor.zero()
@@ -837,32 +951,33 @@ pub fn step_with_atmosphere<A: pe_plugin.AtmosphereField>(
     s.step_tick_env(tick, mut env)?
 }
 
-pub fn VfxState.step_tick_env_ctx<C, E: VfxEnvironment<C>>(mut s: VfxState, tick: u32, mut env: E, ctx: C) fails { pe_plugin.PluginError } {
+pub fn VfxState.collect_prior_lamps(s: VfxState) -> Vec<PriorLamp> {
     let emitted = Vec.new<RankedLamp>()
     let _ = s.runtime.collect_lamps(s.plan, mut emitted)
     let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
     for i in 0u64..emitted.len() {
         ranked.push((emitted[i].rank, emitted[i].particle.id, emitted[i].spec.lumens * emitted[i].particle.tint[3u64]))
     }
-    let ri: u64 = 1u64
-    while ri < ranked.len() {
-        let rj: u64 = ri
-        while rj > 0u64 && ranked[rj - 1u64].0 > ranked[rj].0 {
-            ranked.swap(rj - 1u64, rj)
-            rj -= 1u64
-        }
-        ri += 1u64
-    }
+    ranked.sort_by(|a: (u64, u32, f32), b: (u64, u32, f32)| -> Ordering { a.0.cmp(b.0) })
     let prior = Vec.with_capacity<PriorLamp>(ranked.len())
     for i in 0u64..ranked.len() {
         prior.push(PriorLamp { id: ranked[i].1, lumens: ranked[i].2 })
     }
-    s.runtime.step_ctx(s.plan, tick, mut env, ctx)
+    prior
+}
+
+pub fn VfxState.finish_tick_step(mut s: VfxState, tick: u32, prior: [PriorLamp]) fails { pe_plugin.PluginError } {
     if s.runtime.fault != 0u32 {
         fail pe_plugin.PluginError.ValidationFailed { reason: "pe-vfx runtime fault code ${s.runtime.fault}" }
     }
     s.tick = tick
-    s.rebuild_derived_outputs(prior.view_of())
+    s.rebuild_derived_outputs(prior)
+}
+
+pub fn VfxState.step_tick_env_ctx<C, E: VfxEnvironment<C>>(mut s: VfxState, tick: u32, mut env: E, ctx: C) fails { pe_plugin.PluginError } {
+    let prior = s.collect_prior_lamps()
+    s.runtime.step_ctx(s.plan, tick, mut env, ctx)
+    s.finish_tick_step(tick, prior.view_of())?
 }
 
 pub fn VfxState.step_tick_env<E: VfxEnvironment<()>>(mut s: VfxState, tick: u32, mut env: E) fails { pe_plugin.PluginError } {
@@ -908,7 +1023,11 @@ impl pe_plugin.SimPlugin<VfxState> for VfxSimPlugin {
         state.step_tick_env(ctx.tick, mut env)?
     }
 
-    fn carry(_p: VfxSimPlugin, prev: VfxState, mut next: VfxState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+    fn carry(_p: VfxSimPlugin, prev: VfxState, mut next: VfxState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        let wants = for i in 0u64..info.carried_entities.len() {
+            if info.carried_entities[i] == PLUGIN_ID { break true }
+        } else { false }
+        if !wants { return }
         let same_hash = true
         for i in 0u64..32u64 {
             if prev.config_hash[i] != next.config_hash[i] { same_hash = false; break }
@@ -1246,6 +1365,132 @@ pub fn vfx_script_query(s: VfxState, method: str, args: std.json.Value) -> std.j
     fail vfx_err("pe-vfx: unknown script query '${method}'")
 }
 
+/// Executes any of the 20 non-reconfigure script runtime commands directly against `mut runtime` and `plan`,
+/// allowing callers (such as `world_plugin.blood`) to borrow disjoint fields of `VfxState` (e.g. `entity_key_u32`)
+/// inside `ctx` with zero clones.
+pub fn vfx_runtime_command_with_env_ctx<C, E: VfxEnvironment<C>>(
+    mut runtime: EngineState,
+    plan: Plan,
+    method: str,
+    args: std.json.Value,
+    mut env: E,
+    ctx: C,
+) -> std.json.Value fails { VfxError } {
+    if method == "startPriority" {
+        let owner = sarg_u32(args, "owner")
+        if owner != 0u32 {
+            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
+            if check is .Err(_) {
+                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+            }
+        }
+        let .Some(ov) = sarg_param_overrides(args) else {
+            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
+        }
+        return reply_to_json(runtime.start_priority_slice(
+            plan, sarg_u32(args, "effect"), sarg_u32(args, "request"), sarg_u32(args, "seed"),
+            sarg_vec3(args, "position"), owner, sarg_u32(args, "priority"), ov.view_of(),
+        ))
+    }
+    if method == "play" || method == "playSet" || method == "start" || method == "startSet" {
+        let effect = if method == "start" || method == "startSet" { sarg_u32(args, "effect") } else { 0u32 }
+        let owner = sarg_u32(args, "owner")
+        if owner != 0u32 {
+            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
+            if check is .Err(_) {
+                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+            }
+        }
+        if method == "playSet" || method == "startSet" {
+            let .Some(ov) = sarg_param_overrides(args) else {
+                return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
+            }
+            return reply_to_json(runtime.start_set_slice(
+                plan, effect, sarg_u32(args, "request"), sarg_u32(args, "seed"),
+                sarg_vec3(args, "position"), owner, ov.view_of(),
+            ))
+        }
+        return reply_to_json(runtime.start(
+            plan, effect, sarg_u32(args, "request"), sarg_u32(args, "seed"),
+            sarg_vec3(args, "position"), owner,
+        ))
+    }
+    if method == "choose" {
+        return reply_to_json(runtime.choose(plan, sarg_u32(args, "handle"), sarg_u32(args, "param"), sarg_key_or_choice(args, "choice")))
+    }
+    if method == "set" {
+        return reply_to_json(runtime.set(plan, sarg_u32(args, "handle"), sarg_u32(args, "param"), sarg_vec4(args, "value")))
+    }
+    if method == "burst" {
+        return reply_to_json(runtime.burst(plan, sarg_u32(args, "handle"), sarg_u32(args, "request"), sarg_u32(args, "emitter"), sarg_u32(args, "count")))
+    }
+    if method == "comfort" {
+        return reply_to_json(runtime.comfort(sarg_u32(args, "handle"), sarg_u32(args, "reducedFlash") != 0u32))
+    }
+    if method == "priority" {
+        return reply_to_json(runtime.priority(sarg_u32(args, "handle"), sarg_u32(args, "priority")))
+    }
+    if method == "quality" {
+        let th = if jhas(args, "thresholds") { sarg_vec3(args, "thresholds") } else { [1.0f32, 8.0f32, 32.0f32] }
+        let rt = if jhas(args, "rates") { sarg_vec4(args, "rates") } else { [0.0f32, 0.25f32, 0.5f32, 1.0f32] }
+        return reply_to_json(runtime.quality(sarg_u32(args, "handle"), Policy {
+            pixels: sarg_f32(args, "pixels", 1.0f32)
+            distance: sarg_f32(args, "distance", 0.0f32)
+            importance: sarg_f32(args, "importance", 1.0f32)
+            cost: sarg_f32(args, "cost", 1.0f32)
+            reference_distance: sarg_f32(args, "referenceDistance", 40.0f32)
+            thresholds: th
+            hysteresis: sarg_f32(args, "hysteresis", 0.15f32)
+            rates: rt
+        }))
+    }
+    if method == "skin" {
+        let h = sarg_u32(args, "handle")
+        let owner = sarg_u32(args, "owner")
+        let sk = Skin { nodes: sarg_u32x4(args, "nodes"), weights: sarg_vec4(args, "weights"), inverse_bind: sarg_mat4x4(args, "inverseBind") }
+        let sock = Socket { part: sarg_u32(args, "part"), asset: sarg_u32(args, "asset"), node: 0u32, mesh_id: sarg_u32x8(args, "meshId") }
+        if owner == 0u32 || sock.part == 0u32 || !sk.valid() {
+            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
+        }
+        if attachment_sample_ctx(mut env, ctx, owner, sock, sk) is .Err(code) {
+            let o = JObj.new()
+            o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
+            return o.build()
+        }
+        return reply_to_json(runtime.skin(h, owner, sock, sk, sarg_vec3(args, "position")))
+    }
+    if method == "attach" || method == "socket" {
+        let h = sarg_u32(args, "handle")
+        let owner = sarg_u32(args, "owner")
+        let sock = if method == "socket" {
+            Socket { part: sarg_u32(args, "part"), asset: sarg_u32(args, "asset"), node: sarg_u32(args, "node"), mesh_id: sarg_u32x8(args, "meshId") }
+        } else {
+            Socket.default()
+        }
+        if owner == 0u32 || (method == "socket" && sock.part == 0u32) {
+            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
+        }
+        if VfxEnvironment.anchor(mut env, ctx, owner, sock) is .Err(code) {
+            let o = JObj.new()
+            o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
+            return o.build()
+        }
+        return reply_to_json(runtime.socket(h, owner, sock, sarg_vec3(args, "offset")))
+    }
+    if method == "detach" { return reply_to_json(runtime.detach(sarg_u32(args, "handle"))) }
+    if method == "place" { return reply_to_json(runtime.place(sarg_u32(args, "handle"), sarg_vec3(args, "position"))) }
+    if method == "pause" { return reply_to_json(runtime.pause(sarg_u32(args, "handle"))) }
+    if method == "resume" { return reply_to_json(runtime.resume(sarg_u32(args, "handle"))) }
+    if method == "stop" { return reply_to_json(runtime.stop(plan, sarg_u32(args, "handle"), sarg_u32(args, "mode"), sarg_u32(args, "fadeTicks"))) }
+    if method == "surface" {
+        return reply_to_json(runtime.surface(sarg_u32(args, "handle"), Surface {
+            tick: sarg_u32(args, "tick"), wet: sarg_u32(args, "wet"),
+            point: sarg_vec3(args, "point"), normal: sarg_vec3(args, "normal"), velocity: sarg_vec3(args, "velocity"),
+        }))
+    }
+    fail vfx_err("pe-vfx: unknown script command '${method}'")
+}
+
 /// Executes any of the 21 script runtime commands on `VfxState` against a caller-provided
 /// `VfxEnvironment<C>` and borrowed context `ctx` (resolving live transforms, animated sockets, and skins).
 pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
@@ -1270,119 +1515,7 @@ pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
         let report = s.reconfigure_plan(move compiled)
         return tr_report_to_json(report)
     }
-    if method == "startPriority" {
-        let owner = sarg_u32(args, "owner")
-        if owner != 0u32 {
-            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
-            if check is .Err(_) && !s.entity_keys.contains("${owner}") {
-                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
-            }
-        }
-        let .Some(ov) = sarg_param_overrides(args) else {
-            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
-        }
-        return reply_to_json(s.runtime.start_priority_slice(
-            s.plan, sarg_u32(args, "effect"), sarg_u32(args, "request"), sarg_u32(args, "seed"),
-            sarg_vec3(args, "position"), owner, sarg_u32(args, "priority"), ov.view_of(),
-        ))
-    }
-    if method == "play" || method == "playSet" || method == "start" || method == "startSet" {
-        let effect = if method == "start" || method == "startSet" { sarg_u32(args, "effect") } else { 0u32 }
-        let owner = sarg_u32(args, "owner")
-        if owner != 0u32 {
-            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
-            if check is .Err(_) && !s.entity_keys.contains("${owner}") {
-                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
-            }
-        }
-        if method == "playSet" || method == "startSet" {
-            let .Some(ov) = sarg_param_overrides(args) else {
-                return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
-            }
-            return reply_to_json(s.runtime.start_set_slice(
-                s.plan, effect, sarg_u32(args, "request"), sarg_u32(args, "seed"),
-                sarg_vec3(args, "position"), owner, ov.view_of(),
-            ))
-        }
-        return reply_to_json(s.runtime.start(
-            s.plan, effect, sarg_u32(args, "request"), sarg_u32(args, "seed"),
-            sarg_vec3(args, "position"), owner,
-        ))
-    }
-    if method == "choose" {
-        return reply_to_json(s.runtime.choose(s.plan, sarg_u32(args, "handle"), sarg_u32(args, "param"), sarg_key_or_choice(args, "choice")))
-    }
-    if method == "set" {
-        return reply_to_json(s.runtime.set(s.plan, sarg_u32(args, "handle"), sarg_u32(args, "param"), sarg_vec4(args, "value")))
-    }
-    if method == "burst" {
-        return reply_to_json(s.runtime.burst(s.plan, sarg_u32(args, "handle"), sarg_u32(args, "request"), sarg_u32(args, "emitter"), sarg_u32(args, "count")))
-    }
-    if method == "comfort" {
-        return reply_to_json(s.runtime.comfort(sarg_u32(args, "handle"), sarg_u32(args, "reducedFlash") != 0u32))
-    }
-    if method == "priority" {
-        return reply_to_json(s.runtime.priority(sarg_u32(args, "handle"), sarg_u32(args, "priority")))
-    }
-    if method == "quality" {
-        let th = if jhas(args, "thresholds") { sarg_vec3(args, "thresholds") } else { [1.0f32, 8.0f32, 32.0f32] }
-        let rt = if jhas(args, "rates") { sarg_vec4(args, "rates") } else { [0.0f32, 0.25f32, 0.5f32, 1.0f32] }
-        return reply_to_json(s.runtime.quality(sarg_u32(args, "handle"), Policy {
-            pixels: sarg_f32(args, "pixels", 1.0f32)
-            distance: sarg_f32(args, "distance", 0.0f32)
-            importance: sarg_f32(args, "importance", 1.0f32)
-            cost: sarg_f32(args, "cost", 1.0f32)
-            reference_distance: sarg_f32(args, "referenceDistance", 40.0f32)
-            thresholds: th
-            hysteresis: sarg_f32(args, "hysteresis", 0.15f32)
-            rates: rt
-        }))
-    }
-    if method == "skin" {
-        let h = sarg_u32(args, "handle")
-        let owner = sarg_u32(args, "owner")
-        let sk = Skin { nodes: sarg_u32x4(args, "nodes"), weights: sarg_vec4(args, "weights"), inverse_bind: sarg_mat4x4(args, "inverseBind") }
-        let sock = Socket { part: sarg_u32(args, "part"), asset: sarg_u32(args, "asset"), node: 0u32, mesh_id: sarg_u32x8(args, "meshId") }
-        if owner == 0u32 || sock.part == 0u32 || !sk.valid() {
-            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
-        }
-        if attachment_sample_ctx(mut env, ctx, owner, sock, sk) is .Err(code) {
-            let o = JObj.new()
-            o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
-            return o.build()
-        }
-        return reply_to_json(s.runtime.skin(h, owner, sock, sk, sarg_vec3(args, "position")))
-    }
-    if method == "attach" || method == "socket" {
-        let h = sarg_u32(args, "handle")
-        let owner = sarg_u32(args, "owner")
-        let sock = if method == "socket" {
-            Socket { part: sarg_u32(args, "part"), asset: sarg_u32(args, "asset"), node: sarg_u32(args, "node"), mesh_id: sarg_u32x8(args, "meshId") }
-        } else {
-            Socket.default()
-        }
-        if owner == 0u32 || (method == "socket" && sock.part == 0u32) {
-            return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
-        }
-        if VfxEnvironment.anchor(mut env, ctx, owner, sock) is .Err(code) {
-            let o = JObj.new()
-            o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
-            return o.build()
-        }
-        return reply_to_json(s.runtime.socket(h, owner, sock, sarg_vec3(args, "offset")))
-    }
-    if method == "detach" { return reply_to_json(s.runtime.detach(sarg_u32(args, "handle"))) }
-    if method == "place" { return reply_to_json(s.runtime.place(sarg_u32(args, "handle"), sarg_vec3(args, "position"))) }
-    if method == "pause" { return reply_to_json(s.runtime.pause(sarg_u32(args, "handle"))) }
-    if method == "resume" { return reply_to_json(s.runtime.resume(sarg_u32(args, "handle"))) }
-    if method == "stop" { return reply_to_json(s.runtime.stop(s.plan, sarg_u32(args, "handle"), sarg_u32(args, "mode"), sarg_u32(args, "fadeTicks"))) }
-    if method == "surface" {
-        return reply_to_json(s.runtime.surface(sarg_u32(args, "handle"), Surface {
-            tick: sarg_u32(args, "tick"), wet: sarg_u32(args, "wet"),
-            point: sarg_vec3(args, "point"), normal: sarg_vec3(args, "normal"), velocity: sarg_vec3(args, "velocity"),
-        }))
-    }
-    fail vfx_err("pe-vfx: unknown script command '${method}'")
+    vfx_runtime_command_with_env_ctx(mut s.runtime, s.plan, method, args, mut env, ctx)?
 }
 
 /// Executes any of the 21 script runtime commands on `VfxState` using its standalone `VfxWorldEnv`.

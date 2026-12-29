@@ -52,6 +52,23 @@ pub enum VoiceSourceKind {
     SampleClip
 }
 
+@derive(Copy, Eq, Show)
+pub enum VoiceParamKind {
+    Amp
+    Pan
+    Tone
+    Rate
+    Tight
+    Wide
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduledVoiceParam {
+    pub offset: u32
+    pub kind: VoiceParamKind
+    pub value: f32
+}
+
 /// One active synthesizer / sample / Foley voice in the real-time mixer.
 pub struct MixerVoice {
     pub id: str
@@ -67,6 +84,8 @@ pub struct MixerVoice {
     pub gain: f32
     pub pan: f32
     pub reverb_send: f32
+    pub reverb_tight: f32
+    pub reverb_wide: f32
     pub cutoff_hz: f32
     pub phase: f64
     pub sample_pos: f64
@@ -75,6 +94,7 @@ pub struct MixerVoice {
     pub filter: Biquad
     pub panner: BinauralPanner
     pub noise_state: u32
+    pub pink_b: [f32; 7]
     pub position: [f32; 3]
     pub forward: [f32; 3]
     pub inner_cone_cos: f32
@@ -83,6 +103,8 @@ pub struct MixerVoice {
     pub range: f32
     pub reference: f32
     pub start_delay_samples: u32
+    pub pending_stop: Option<u32>
+    pub pending_params: Vec<ScheduledVoiceParam>
 }
 
 @deterministic
@@ -100,13 +122,17 @@ pub fn MixerVoice.new_osc(
     MixerVoice {
         id: id.clone(), start_id, bus, kind, active: true,
         spatial: false, binaural: false, looping: true,
-        freq_hz, pitch_rate: 1.0f32, gain, pan, reverb_send: 0.0f32, cutoff_hz: 20_000.0f32,
+        freq_hz, pitch_rate: 1.0f32, gain, pan,
+        reverb_send: 0.0f32, reverb_tight: 0.0f32, reverb_wide: 0.0f32,
+        cutoff_hz: 20_000.0f32,
         phase: 0.0, sample_pos: 0.0, sample_clip: Clip.empty(),
         env, filter: Biquad.filter(.Lowpass, 20_000.0f32, FRAC_1_SQRT_2_F32),
         panner: BinauralPanner.new(), noise_state: (start_id & 0xffff_ffffu64).to_u32() ^ 0xa5a5_1234u32,
+        pink_b: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
         position: [0.0f32, 0.0f32, 0.0f32], forward: [0.0f32, 0.0f32, -1.0f32],
         inner_cone_cos: -1.0f32, outer_cone_cos: -1.0f32, outer_cone_gain: 1.0f32,
         range: 90.0f32, reference: 1.0f32, start_delay_samples: 0u32,
+        pending_stop: .None, pending_params: Vec.new<ScheduledVoiceParam>(),
     }
 }
 
@@ -125,14 +151,73 @@ pub fn MixerVoice.new_clip(
     MixerVoice {
         id: id.clone(), start_id, bus, kind: .SampleClip, active: true,
         spatial: false, binaural: false, looping,
-        freq_hz: 440.0f32, pitch_rate: 1.0f32, gain, pan, reverb_send: 0.0f32, cutoff_hz: 20_000.0f32,
+        freq_hz: 440.0f32, pitch_rate: 1.0f32, gain, pan,
+        reverb_send: 0.0f32, reverb_tight: 0.0f32, reverb_wide: 0.0f32,
+        cutoff_hz: 20_000.0f32,
         phase: 0.0, sample_pos: 0.0, sample_clip: move clip,
         env, filter: Biquad.filter(.Lowpass, 20_000.0f32, FRAC_1_SQRT_2_F32),
         panner: BinauralPanner.new(), noise_state: (start_id & 0xffff_ffffu64).to_u32() ^ 0x1357_2468u32,
+        pink_b: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
         position: [0.0f32, 0.0f32, 0.0f32], forward: [0.0f32, 0.0f32, -1.0f32],
         inner_cone_cos: -1.0f32, outer_cone_cos: -1.0f32, outer_cone_gain: 1.0f32,
         range: 90.0f32, reference: 1.0f32, start_delay_samples: 0u32,
+        pending_stop: .None, pending_params: Vec.new<ScheduledVoiceParam>(),
     }
+}
+
+@deterministic
+priv fn apply_voice_param_now(mut v: MixerVoice, kind: VoiceParamKind, value: f32) {
+    match kind {
+        .Amp => { v.gain = pe_math.f32_clamp(value, 0.0f32, 2.0f32) }
+        .Pan => { v.pan = pe_math.f32_clamp(value, -1.0f32, 1.0f32) }
+        .Tone => { v.set_cutoff(value) }
+        .Rate => { v.pitch_rate = pe_math.f32_clamp(value, 0.0625f32, 4.0f32) }
+        .Tight => { v.reverb_tight = pe_math.f32_clamp(value, 0.0f32, 1.0f32) }
+        .Wide => { v.reverb_wide = pe_math.f32_clamp(value, 0.0f32, 1.0f32) }
+    }
+}
+
+/// Paul Kellet 7-pole pink noise filter (~-3 dB/octave from 9 Hz to 22 kHz).
+@deterministic
+priv fn voice_pink_tick(mut st: u32, mut b: [f32; 7]) -> f32 {
+    let w = voice_noise_tick(mut st)
+    b[0u64] = 0.99886f32 * b[0u64] + w * 0.0555179f32
+    b[1u64] = 0.99332f32 * b[1u64] + w * 0.0750759f32
+    b[2u64] = 0.96900f32 * b[2u64] + w * 0.1538520f32
+    b[3u64] = 0.86650f32 * b[3u64] + w * 0.3104856f32
+    b[4u64] = 0.55000f32 * b[4u64] + w * 0.5329522f32
+    b[5u64] = -0.7616f32 * b[5u64] - w * 0.0168980f32
+    let pink = (b[0u64] + b[1u64] + b[2u64] + b[3u64] + b[4u64] + b[5u64] + b[6u64] + w * 0.5362f32) * 0.11f32
+    b[6u64] = w * 0.115926f32
+    pink
+}
+
+@deterministic
+priv fn advance_voice_scheduled_events(mut v: MixerVoice) -> bool {
+    if v.pending_stop is .Some(rem) {
+        if rem == 0u32 {
+            v.env.release()
+            v.pending_stop = .None
+        } else {
+            v.pending_stop = .Some(rem - 1u32)
+        }
+    }
+    if v.pending_params.is_empty() { return false }
+    let changed = false
+    let write_idx: u64 = 0u64
+    let n = v.pending_params.len()
+    for pi in 0u64..n {
+        let p = v.pending_params[pi]
+        if p.offset == 0u32 {
+            apply_voice_param_now(mut v, p.kind, p.value)
+            changed = true
+        } else {
+            v.pending_params[write_idx] = ScheduledVoiceParam { offset: p.offset - 1u32, kind: p.kind, value: p.value }
+            write_idx += 1u64
+        }
+    }
+    if write_idx < n { v.pending_params.truncate(write_idx) }
+    changed
 }
 
 @deterministic
@@ -175,8 +260,8 @@ priv fn render_voice_block(
         }
         return
     }
-    let eff_gain = v.gain
-    let eff_pan = v.pan
+    let spatial_atten: f32 = 1.0f32
+    let spatial_pan: f32 = 0.0f32
     if v.spatial {
         let lp = pe_math.Vec3.from_array(listener_at)
         let sp = pe_math.Vec3.from_array(v.position)
@@ -184,18 +269,30 @@ priv fn render_voice_block(
         let dist = delta.length()
         let atten = inverse_distance(v.range, v.reference, dist)
         let cone = cone_attenuation(sp, pe_math.Vec3.from_array(v.forward), lp, v.inner_cone_cos, v.outer_cone_cos, v.outer_cone_gain)
-        eff_gain = eff_gain * atten * cone
+        spatial_atten = atten * cone
         let right = pe_math.Vec3.from_array(listener_right).normalize_or_zero()
-        eff_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
+        spatial_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
     }
 
+    let eff_gain = v.gain * spatial_atten
+    let eff_pan = if v.spatial { spatial_pan } else { v.pan }
     let rate = pe_math.f32_clamp(v.pitch_rate, 0.0625f32, 4.0f32)
     let angle = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
     let (pan_r, pan_l) = std.f32.sin_cos(angle)
     let use_filter = v.cutoff_hz < 19_900.0f32
-    let send = pe_math.f32_clamp(v.reverb_send, 0.0f32, 1.0f32)
+    let send = pe_math.f32_clamp(v.reverb_send + v.reverb_tight + v.reverb_wide, 0.0f32, 1.0f32)
 
     for i in 0u64..frames {
+        if advance_voice_scheduled_events(mut v) {
+            eff_gain = v.gain * spatial_atten
+            eff_pan = if v.spatial { spatial_pan } else { v.pan }
+            rate = pe_math.f32_clamp(v.pitch_rate, 0.0625f32, 4.0f32)
+            let ang2 = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
+            let (pr2, pl2) = std.f32.sin_cos(ang2)
+            pan_r = pr2; pan_l = pl2
+            use_filter = v.cutoff_hz < 19_900.0f32
+            send = pe_math.f32_clamp(v.reverb_send + v.reverb_tight + v.reverb_wide, 0.0f32, 1.0f32)
+        }
         if v.start_delay_samples > 0u32 {
             v.start_delay_samples -= 1u32
             dry_out[i] = [0.0f32, 0.0f32]
@@ -261,7 +358,8 @@ priv fn render_voice_block(
                         let h = synth_step_phase(ph, 0.5)
                         (1.0 - 4.0 * std.f64.abs(ph - 0.5) + synth_blamp(ph, d) - synth_blamp(h, d)).to_f32()
                     }
-                    _ => voice_noise_tick(mut v.noise_state)
+                    .PinkNoise => voice_pink_tick(mut v.noise_state, mut v.pink_b)
+                    .SampleClip => 0.0f32
                 }
                 v.phase = synth_step_phase(ph, d)
                 if v.binaural {
@@ -309,8 +407,8 @@ priv fn render_voice_bucket(
         }
         return
     }
-    let eff_gain = b.voice.gain
-    let eff_pan = b.voice.pan
+    let spatial_atten: f32 = 1.0f32
+    let spatial_pan: f32 = 0.0f32
     if b.voice.spatial {
         let lp = pe_math.Vec3.from_array(listener_at)
         let sp = pe_math.Vec3.from_array(b.voice.position)
@@ -318,18 +416,30 @@ priv fn render_voice_bucket(
         let dist = delta.length()
         let atten = inverse_distance(b.voice.range, b.voice.reference, dist)
         let cone = cone_attenuation(sp, pe_math.Vec3.from_array(b.voice.forward), lp, b.voice.inner_cone_cos, b.voice.outer_cone_cos, b.voice.outer_cone_gain)
-        eff_gain = eff_gain * atten * cone
+        spatial_atten = atten * cone
         let right = pe_math.Vec3.from_array(listener_right).normalize_or_zero()
-        eff_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
+        spatial_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
     }
 
+    let eff_gain = b.voice.gain * spatial_atten
+    let eff_pan = if b.voice.spatial { spatial_pan } else { b.voice.pan }
     let rate = pe_math.f32_clamp(b.voice.pitch_rate, 0.0625f32, 4.0f32)
     let angle = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
     let (pan_r, pan_l) = std.f32.sin_cos(angle)
     let use_filter = b.voice.cutoff_hz < 19_900.0f32
-    let send = pe_math.f32_clamp(b.voice.reverb_send, 0.0f32, 1.0f32)
+    let send = pe_math.f32_clamp(b.voice.reverb_send + b.voice.reverb_tight + b.voice.reverb_wide, 0.0f32, 1.0f32)
 
     for i in 0u64..frames {
+        if advance_voice_scheduled_events(mut b.voice) {
+            eff_gain = b.voice.gain * spatial_atten
+            eff_pan = if b.voice.spatial { spatial_pan } else { b.voice.pan }
+            rate = pe_math.f32_clamp(b.voice.pitch_rate, 0.0625f32, 4.0f32)
+            let ang2 = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
+            let (pr2, pl2) = std.f32.sin_cos(ang2)
+            pan_r = pr2; pan_l = pl2
+            use_filter = b.voice.cutoff_hz < 19_900.0f32
+            send = pe_math.f32_clamp(b.voice.reverb_send + b.voice.reverb_tight + b.voice.reverb_wide, 0.0f32, 1.0f32)
+        }
         if b.voice.start_delay_samples > 0u32 {
             b.voice.start_delay_samples -= 1u32
             b.dry[i] = [0.0f32, 0.0f32]
@@ -395,7 +505,8 @@ priv fn render_voice_bucket(
                         let h = synth_step_phase(ph, 0.5)
                         (1.0 - 4.0 * std.f64.abs(ph - 0.5) + synth_blamp(ph, d) - synth_blamp(h, d)).to_f32()
                     }
-                    _ => voice_noise_tick(mut b.voice.noise_state)
+                    .PinkNoise => voice_pink_tick(mut b.voice.noise_state, mut b.voice.pink_b)
+                    .SampleClip => 0.0f32
                 }
                 b.voice.phase = synth_step_phase(ph, d)
                 if b.voice.binaural {
@@ -535,21 +646,36 @@ pub fn AudioMixer.ingest_commands(mut m: AudioMixer, cmds: [AudioCommand]) {
                 }
                 m.add_voice(move v)
             }
-            .StopSound { instance, offset_samples: _ } => {
+            .StopSound { instance, offset_samples } => {
                 for vi in 0u64..m.voices.len() {
                     if m.voices[vi].id == instance && m.voices[vi].active {
-                        m.voices[vi].env.release()
+                        if offset_samples == 0u32 {
+                            m.voices[vi].env.release()
+                            m.voices[vi].pending_stop = .None
+                        } else {
+                            m.voices[vi].pending_stop = .Some(offset_samples)
+                        }
                     }
                 }
             }
-            .SoundParameter { id, value, offset_samples: _ } => {
+            .SoundParameter { id, value, offset_samples } => {
                 for vi in 0u64..m.voices.len() {
                     let vn = m.voices[vi].id
-                    if id == "${vn}_amp" { m.voices[vi].gain = pe_math.f32_clamp(value, 0.0f32, 2.0f32) }
-                    else if id == "${vn}_pan" { m.voices[vi].pan = pe_math.f32_clamp(value, -1.0f32, 1.0f32) }
-                    else if id == "${vn}_tone" { m.voices[vi].set_cutoff(value) }
-                    else if id == "${vn}_rate" { m.voices[vi].pitch_rate = pe_math.f32_clamp(value, 0.0625f32, 4.0f32) }
-                    else if id == "${vn}_wide" || id == "${vn}_tight" { m.voices[vi].reverb_send = pe_math.f32_clamp(value, 0.0f32, 1.0f32) }
+                    let kind_opt: Option<VoiceParamKind> =
+                        if id == "${vn}_amp" { .Some(.Amp) }
+                        else if id == "${vn}_pan" { .Some(.Pan) }
+                        else if id == "${vn}_tone" { .Some(.Tone) }
+                        else if id == "${vn}_rate" { .Some(.Rate) }
+                        else if id == "${vn}_tight" { .Some(.Tight) }
+                        else if id == "${vn}_wide" { .Some(.Wide) }
+                        else { .None }
+                    if kind_opt is .Some(kind) {
+                        if offset_samples == 0u32 {
+                            apply_voice_param_now(mut m.voices[vi], kind, value)
+                        } else {
+                            m.voices[vi].pending_params.push(ScheduledVoiceParam { offset: offset_samples, kind, value })
+                        }
+                    }
                 }
             }
         }
@@ -729,7 +855,8 @@ pub fn AudioMixer.render_interleaved_f32(mut m: AudioMixer, frames: u64, use_par
         } else {
             1.0f32
         }
-        m.duck_gain = m.duck_gain + (target_duck - m.duck_gain) * dc
+        let duck_c = if target_duck < m.duck_gain { duck_atk } else { duck_rel }
+        m.duck_gain = m.duck_gain + (target_duck - m.duck_gain) * duck_c
 
         let rev = rev_buf[fi]
         let rev_g = m.reverb_return_gain * m.duck_gain

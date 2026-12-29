@@ -165,7 +165,7 @@ priv fn validate_library(lib: LibraryComponent, ci_opt: Option<view ContactIndex
             .Some(ci) => i < ci.common.len() && (ci.common[i] & (lib.tags[i][3u64].to_u32() ^ 0xffffffffu32)) != 0u32
             .None => false
         }
-        if opt_str_nonempty(lib.pages[i]).is_none() || common_bad || lib.tags[i][0u64] < 1.0f32
+        if !opt_str_is_nonempty(lib.pages[i]) || common_bad || lib.tags[i][0u64] < 1.0f32
             || f[0u64] < 1.0f32 || f[0u64] > 16.0f32 || f[1u64] < 0.0f32
             || f[2u64] < 0.01f32 || f[2u64] > 120.0f32 || f[3u64] < f[0u64] + f[1u64]
         {
@@ -183,7 +183,8 @@ priv fn page_sample(
     local: u64,
 ) -> Option<Vec<[f32; 4]>> {
     if page_idx >= lib.pages.len() { return .None }
-    let .Some(page_id) = opt_str_nonempty(lib.pages[page_idx]) else { return .None }
+    let .Some(page_id) = lib.pages[page_idx] else { return .None }
+    if page_id.is_empty() { return .None }
     let .Some(page) = pages.get_view(page_id) else { return .None }
     let stride = sample_stride(lib.points.to_u64())
     let start = local * stride
@@ -374,6 +375,7 @@ priv fn search_library(
         }
     }
 
+    let stride = sample_stride(points)
     for fi in 0u64..f_len {
         let j = finals_idx[fi]
         let fmt = lib.format[j]
@@ -381,13 +383,24 @@ priv fn search_library(
         let continuing = continue_clip && clip.to_f32() == prev[0u64][0u64]
         let from_start = first_frame && !continuing && (lib.tags[j][3u64].to_u32() & 4096u32) == 0u32
         let local_n = fmt[0u64].to_u64()
+        let page_v_opt: Option<view MotionPageComponent> = if j < lib.pages.len() {
+            match lib.pages[j] {
+                .Some(pid) => if pid.is_empty() { .None } else { pages.get_view(pid) }
+                .None => .None
+            }
+        } else {
+            .None
+        }
         for local in 0u64..local_n {
             let is_inc = match incumbent { .Some((ip, il)) => ip == j && il == local, .None => false }
             if (continuing && !is_inc) || (from_start && (local != 0u64 || fmt[1u64] != 0.0f32)) {
                 out.rejected[1u64][2u64] = out.rejected[1u64][2u64] + 1.0f32
                 continue
             }
-            let .Some(s) = page_sample(lib, pages, j, local) else { return false }
+            let .Some(page) = page_v_opt else { return false }
+            let start = local * stride
+            if start + stride > page.samples.len() { return false }
+            let s = page.samples.view_of()[start..start + stride]
             let index = local + fmt[1u64].to_u64()
             let seconds = s[0u64][0u64]; let period = s[0u64][1u64]
             let mask = s[0u64][2u64]; let distance = s[0u64][3u64]
@@ -421,7 +434,7 @@ priv fn search_library(
                     switching_c = switch_w * (if clip.to_f32() == prev[0u64][0u64] { 0.42f32 } else { 1.0f32 })
                 }
                 if full && (pose_w > 0.0f32 || derivative_w > 0.0f32) {
-                    let s_tail = s.view_of()[4u64..s.len()]
+                    let s_tail = s[4u64..s.len()]
                     for i in 0u64..points {
                         landmark_c = landmark_c + len_sq3(sub3(xyz(s[i + 4u64]), xyz(history[i])))
                         velocity_c = velocity_c + len_sq3(sub3(matcher_vel(s_tail, i, vel_base), matcher_vel(history.view_of(), i, vel_base)))
@@ -437,7 +450,7 @@ priv fn search_library(
             let raw_sum = ((((((costs[0u64][0u64] + costs[0u64][1u64]) + costs[0u64][2u64]) + costs[0u64][3u64])
                 + costs[1u64][0u64]) + costs[1u64][1u64]) + costs[1u64][2u64]) + costs[1u64][3u64]
             let score = pe_math.f32_min(raw_sum, 1.0e11f32)
-            out.insert(MatchCandidate { clip, page: j, index, local, score, costs }, s.view_of())
+            out.insert(MatchCandidate { clip, page: j, index, local, score, costs }, s)
         }
     }
 
@@ -664,144 +677,148 @@ pub fn matcher_update(
     postures: pe_codec.SortedMap<PostureComponent>,
     rigs: pe_codec.SortedMap<RigComponent>,
 ) fails { AnimError } {
-    let ids = movers.keys_cloned()
-    let n_movers = ids.len()
-    let results = Vec.with_capacity<EvalMoverResult>(n_movers)
-    for _ in 0u64..n_movers { results.push(EvalMoverResult.failed()) }
+    let n_movers = movers.len()
+    if n_movers > 0u64 {
+        let results = Vec.with_capacity<EvalMoverResult>(n_movers)
+        for _ in 0u64..n_movers { results.push(EvalMoverResult.failed()) }
 
-    if n_movers >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
-        std.sync.SimPool.par_chunks_mut<EvalMoverResult>(mut results.items.slice_mut(0u64, n_movers), 1u64, |idx, mut slice| {
-            let id = ids[idx]
-            if movers.get_view(id) is .Some(m) {
-                slice[0u64] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+        if n_movers >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<EvalMoverResult>(mut results.items.slice_mut(0u64, n_movers), 1u64, |idx, mut slice| {
+                if movers.key_at(idx) is .Some(id) {
+                    let m = movers.val(idx)
+                    slice[0u64] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+                }
+            })
+        } else {
+            for idx in 0u64..n_movers {
+                if movers.key_at(idx) is .Some(id) {
+                    let m = movers.val(idx)
+                    results[idx] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+                }
             }
-        })
-    } else {
+        }
+
         for idx in 0u64..n_movers {
-            let id = ids[idx]
-            if movers.get_view(id) is .Some(m) {
-                results[idx] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+            let .Some(id_v) = movers.key_at(idx) else { continue }
+            let id = id_v.to_owned()
+            if !results[idx].ok { fail anim_err("Mover ${id}: invalid Library or MotionPage") }
+            let m_v = movers.val(idx)
+            let initial = m_v.state[0u64][0u64] == 0.0f32
+            let prev_src_tick = m_v.source_tick
+            let next_state = results[idx].state
+            movers.with_val_mut(idx, |mut m: MoverComponent| {
+                m.state = next_state
+                m.source_tick = tick
+            })
+            if details.index_of(id) is .Some(didx) {
+                let due = results[idx].due
+                let pts = results[idx].points
+                let req_v = results[idx].req
+                let chg = results[idx].changed
+                let costs_v = results[idx].choice.top[0u64].costs
+                let alts_v = results[idx].choice.alternatives()
+                let rej_v = results[idx].choice.rejected
+                let corr_v = results[idx].choice.correction
+                let data_v = results[idx].choice.data.view_of()
+                details.with_val_mut(didx, |mut det: MotionDetailsComponent| {
+                    if due {
+                        det.costs = costs_v
+                        det.alternatives = alts_v
+                        det.rejected = rej_v
+                        det.correction = corr_v
+                        det.source_tick = tick
+                    } else {
+                        det.correction = corr_v
+                    }
+                    matcher_inertialize(
+                        id, pts, prev_src_tick, req_v, next_state,
+                        data_v, chg, initial,
+                        mut det, adaptations, postures, rigs,
+                    )
+                })
             }
         }
     }
 
-    for idx in 0u64..n_movers {
-        let id = ids[idx]
-        if !results[idx].ok { fail anim_err("Mover ${id}: invalid Library or MotionPage") }
-        let initial = match movers.get_view(id) { .Some(m) => m.state[0u64][0u64] == 0.0f32, .None => true }
-        let prev_src_tick = match movers.get_view(id) { .Some(m) => m.source_tick, .None => 0u32 }
-        if movers.remove(id) is .Some(m) {
-            m.state = results[idx].state
-            m.source_tick = tick
-            let _ = movers.insert(id.clone(), move m)
-        }
-        if details.remove(id) is .Some(det) {
-            if results[idx].due {
-                det.costs = results[idx].choice.top[0u64].costs
-                det.alternatives = results[idx].choice.alternatives()
-                det.rejected = results[idx].choice.rejected
-                det.correction = results[idx].choice.correction
-                det.source_tick = tick
-            } else {
-                det.correction = results[idx].choice.correction
-            }
-            matcher_inertialize(
-                id, results[idx].points, prev_src_tick, results[idx].req, results[idx].state,
-                results[idx].choice.data.view_of(), results[idx].changed, initial,
-                mut det, adaptations, postures, rigs,
-            )
-            let _ = details.insert(id.clone(), move det)
-        }
-    }
-
-    let fkeys = followers.keys_cloned()
-    for ki in 0u64..fkeys.len() {
-        let id = fkeys[ki]
-        let .Some(flw) = followers.remove(id) else { continue }
-        let .Some(leader_id) = opt_str_nonempty(flw.leader) else {
-            let _ = followers.insert(id.clone(), move flw)
+    for ki in 0u64..followers.len() {
+        let .Some(id_v) = followers.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let flw_v = followers.val(ki)
+        let .Some(leader_id) = opt_str_nonempty(flw_v.leader) else {
             fail anim_err("Follower ${id}: missing leader")
         }
         if leader_id == id {
-            let _ = followers.insert(id.clone(), move flw)
             fail anim_err("Follower ${id}: cannot follow self")
         }
         let .Some(leader) = movers.get_view(leader_id) else {
-            let _ = followers.insert(id.clone(), move flw)
             fail anim_err("Follower ${id}: unknown leader Mover ${leader_id}")
         }
         let .Some(lib_id) = opt_str_nonempty(leader.library) else {
-            let _ = followers.insert(id.clone(), move flw)
             fail anim_err("Follower ${id}: leader ${leader_id} missing library")
         }
         let .Some(lib) = libraries.get_view(lib_id) else {
-            let _ = followers.insert(id.clone(), move flw)
             fail anim_err("Follower ${id}: unknown Library ${lib_id}")
         }
         let source = leader.state
         let stage = source
         let .Some((j, _)) = matcher_ongoing(lib, source) else {
-            let _ = followers.insert(id.clone(), move flw)
             fail anim_err("Follower ${id}: leader ${leader_id} has no active clip")
         }
         let mask = source[1u64][0u64].to_u32()
-        if flw.phase > 0.0f32 && (lib.tags[j][3u64].to_u32() & 4096u32) != 0u32 {
-            stage[0u64][2u64] = (source[0u64][2u64] + source[0u64][3u64] * flw.phase) % source[0u64][3u64]
+        let flw_phase = flw_v.phase
+        if flw_phase > 0.0f32 && (lib.tags[j][3u64].to_u32() & 4096u32) != 0u32 {
+            stage[0u64][2u64] = (source[0u64][2u64] + source[0u64][3u64] * flw_phase) % source[0u64][3u64]
             let .Some((page, i)) = matcher_ongoing(lib, stage) else {
-                let _ = followers.insert(id.clone(), move flw)
                 fail anim_err("Follower ${id}: invalid phase offset")
             }
             let .Some(sample) = page_sample(lib, pages, page, i) else {
-                let _ = followers.insert(id.clone(), move flw)
                 fail anim_err("Follower ${id}: missing MotionPage sample")
             }
             mask = sample[0u64][2u64].to_u32()
             stage[0u64][1u64] = lib.format[page][1u64] + i.to_f32()
         }
-        flw.clock = stage[0u64]
-        flw.support = mask
-        flw.source_tick = tick
-        let _ = followers.insert(id.clone(), move flw)
+        let clock_out = stage[0u64]
+        followers.with_val_mut(ki, |mut flw: FollowerComponent| {
+            flw.clock = clock_out
+            flw.support = mask
+            flw.source_tick = tick
+        })
     }
 }
 
 /// Evaluate bounded motion `Warp` targets during `PostPhysics`.
 @deterministic
-pub fn matcher_warp(
+pub fn matcher_warp_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     tick: u32,
     mut warps: pe_codec.SortedMap<WarpComponent>,
     movers: pe_codec.SortedMap<MoverComponent>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) fails { AnimError } {
-    let wkeys = warps.keys_cloned()
-    for ki in 0u64..wkeys.len() {
-        let id = wkeys[ki]
-        let .Some(w) = warps.remove(id) else { continue }
-        let .Some(root) = actor_pose(id, physics, poses) else {
-            let _ = warps.insert(id.clone(), move w)
+    for ki in 0u64..warps.len() {
+        let .Some(id_v) = warps.key_at(ki) else { continue }
+        let id = id_v.to_owned()
+        let w_v = warps.val(ki)
+        let .Some(root) = actor_pose_api<T, P, S>(id, physics, poses) else {
             fail anim_err("Warp ${id}: missing actor pose")
         }
-        let frame = match opt_str_nonempty(w.target) {
+        let frame = match opt_str_nonempty(w_v.target) {
             .None => ActorPose.identity()
-            .Some(owner) => match actor_pose(owner, physics, poses) {
+            .Some(owner) => match actor_pose_api<T, P, S>(owner, physics, poses) {
                 .Some(p) => p
-                .None => {
-                    let _ = warps.insert(id.clone(), move w)
-                    fail anim_err("Warp ${id}: missing target pose ${owner}")
-                }
+                .None => fail anim_err("Warp ${id}: missing target pose ${owner}")
             }
         }
-        let goal = frame.world_point(w.point)
-        let look = rot3(frame.rotation.to_array(), [w.heading[0u64], 0.0f32, w.heading[1u64]])
-        let first = w.window[0u64]; let last = w.window[1u64]
-        let travel = w.window[2u64]; let blend_in = w.window[3u64]
-        let max_v = w.bounds[0u64]; let max_yaw = w.bounds[1u64]
-        let max_rate = w.bounds[2u64]; let tol = w.bounds[3u64]
+        let goal = frame.world_point(w_v.point)
+        let look = rot3(frame.rotation.to_array(), [w_v.heading[0u64], 0.0f32, w_v.heading[1u64]])
+        let first = w_v.window[0u64]; let last = w_v.window[1u64]
+        let travel = w_v.window[2u64]; let blend_in = w_v.window[3u64]
+        let max_v = w_v.bounds[0u64]; let max_yaw = w_v.bounds[1u64]
+        let max_rate = w_v.bounds[2u64]; let tol = w_v.bounds[3u64]
         let root_t = root.translation.to_array()
-        let delta = if w.age == 0u32 { ZERO_V3 } else { sub3(root_t, w.origin) }
-        let mismatch = length3(sub3(delta, w.requested))
-        let blocked = w.age > 0u32 && length3(w.requested) > tol && mismatch > tol
+        let delta = if w_v.age == 0u32 { ZERO_V3 } else { sub3(root_t, w_v.origin) }
+        let mismatch = length3(sub3(delta, w_v.requested))
+        let blocked = w_v.age > 0u32 && length3(w_v.requested) > tol && mismatch > tol
         let enabled = last > first && tick >= first.to_u32() && tick < last.to_u32()
         let frames = pe_math.f32_max(last - tick.to_f32(), 1.0f32)
         let to_goal = sub3(goal, root_t)
@@ -822,20 +839,35 @@ pub fn matcher_warp(
         )
         let rate = if travel > 0.0f32 { length3(ideal) / travel } else { 1.0f32 }
         let step = if enabled { scale3(add3(natural, scale3(steer, blend)), 1.0f32 / HZ.to_f32()) } else { ZERO_V3 }
-        let age = if enabled { sat_add_u32(w.age, 1u32) } else { 0u32 }
-        let miss = tick == last.to_u32() && w.age > 0u32 && length3(to_goal) > tol
-        w.origin = root_t
-        w.desired = ideal
-        w.accepted = delta
-        w.requested = step
-        w.facing = heading
-        w.adjustments = [yaw, rotation, rate, pe_math.f32_clamp(rate, 0.0f32, max_rate)]
-        w.age = age
-        w.active = enabled
-        w.blocked = miss || blocked
-        w.remaining = length3(to_goal)
-        let _ = warps.insert(id.clone(), move w)
+        let age = if enabled { sat_add_u32(w_v.age, 1u32) } else { 0u32 }
+        let miss = tick == last.to_u32() && w_v.age > 0u32 && length3(to_goal) > tol
+        let rem = length3(to_goal)
+        warps.with_val_mut(ki, |mut w: WarpComponent| {
+            w.origin = root_t
+            w.desired = ideal
+            w.accepted = delta
+            w.requested = step
+            w.facing = heading
+            w.adjustments = [yaw, rotation, rate, pe_math.f32_clamp(rate, 0.0f32, max_rate)]
+            w.age = age
+            w.active = enabled
+            w.blocked = miss || blocked
+            w.remaining = rem
+        })
     }
+}
+
+@deterministic
+pub fn matcher_warp(
+    tick: u32,
+    mut warps: pe_codec.SortedMap<WarpComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    matcher_warp_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, mut warps, movers, physics, poses,
+    )?
 }
 
 /// Handle `intent` Psychoscript command.
@@ -848,10 +880,12 @@ pub fn matcher_handle_intent(args: std.json.Value, mut movers: pe_codec.SortedMa
     for i in 0u64..6u64 {
         check_v4_range(input[i], -10000.0f32, 10000.0f32, "character-animation.intent.input")?
     }
-    if movers.remove(actor) is .Some(m) {
-        let ok = opt_str_nonempty(m.library).is_some()
-        if ok { m.input = input }
-        let _ = movers.insert(actor.clone(), move m)
+    if movers.index_of(actor) is .Some(midx) {
+        let ok = movers.with_val_mut(midx, |mut m: MoverComponent| -> bool {
+            let valid = opt_str_is_nonempty(m.library)
+            if valid { m.input = input }
+            valid
+        })
         return "{\"accepted\":${if ok { "true" } else { "false" }},\"code\":${if ok { 0u32 } else { 1u32 }}}"
     }
     "{\"accepted\":false,\"code\":1}"

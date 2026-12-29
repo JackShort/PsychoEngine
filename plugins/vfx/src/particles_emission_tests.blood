@@ -910,3 +910,58 @@ test "an idle kernel must not skip a pending upload or a new life" {
     let _ = trails.insert("k", trail.clone_trail())
     assert !b.caught_up(empty_book, trails, EmissionInputRow { life: 1u32, ..row }, 6.0)
 }
+
+test "emission_pause_slip_ribbon_clamping_trail_slots_limits_and_consumed_reset_parity" {
+    // 1. EMISSION_PAUSE_SLIP matches Rust `1.01f32 / 60.0f32`
+    assert std.f64.abs(EMISSION_PAUSE_SLIP - (1.01f32 / 60.0f32).to_f64()) < 1.0e-9
+    assert EMISSION_PAUSE_SLIP < 0.02
+
+    // 2. ribbon_segments clamped to 1..=256, trail history = cap * (segs + 1), first_trail_slot offset by primary + sub
+    let project = make_emission_test_project()
+    let e0 = project.scene.entities[0u64].clone()
+    let e1 = project.scene.entities[1u64].clone()
+    let cfg_lo = world.EmitterConfig {
+        space: .World, capacity: 10u32, gpu_sim: true
+        ribbon: .Some(world.Ribbon { enabled: true, segments: 0u32 })
+    }
+    let cfg_hi = world.EmitterConfig {
+        space: .World, capacity: 8u32, gpu_sim: true
+        ribbon: .Some(world.Ribbon { enabled: true, segments: 500u32 })
+    }
+    let s0 = StatefulEmissionSite.new(EmissionSite.new("lo", world.Emitter { kind: "sparks", color: "#ffffff", rate: 4.0f32, simulation: .Some(move cfg_lo) }, EmissionMount.new(project, e0), pe_math.Vec3.zero(), 1u32))
+    let s1 = StatefulEmissionSite.new(EmissionSite.new("hi", world.Emitter { kind: "sparks", color: "#ffffff", rate: 4.0f32, simulation: .Some(move cfg_hi) }, EmissionMount.new(project, e1), pe_math.Vec3.zero(), 2u32))
+    assert s0.ribbon_segments == 1u32
+    assert s1.ribbon_segments == 256u32
+
+    let stateful = Vec.new<StatefulEmissionSite>()
+    stateful.push(move s0)
+    stateful.push(move s1)
+    let sim = EmissionSimulation.from_sites(Vec.new<EmissionSite>(), move stateful, 32u32)
+    // primary_slots = 10 + 8 = 18; sub_capacity = 32 -> ribbon_history_offset = 50
+    // s0 has segs=1 (<2 -> 0 trail slots); s1 has segs=256 -> 8 * (256 + 1) = 2056 trail slots at offset 50!
+    assert sim.primary_slots == 18u32
+    assert sim.total_trail_history == 8u32 * 257u32
+    assert sim.stateful_sites[1u64].first_trail_slot == 50u32
+    let packed_ri = std.simd.u32x4.to_array(sim.packed_stateful[1u64].ribbon_info)
+    assert packed_ri[0u64] == 256u32
+    assert packed_ri[2u64] == 50u32
+
+    // 3. report_limited includes `"limits"` matching Rust `emission.rs:2136`
+    let rep = sim.report_limited(4u64)
+    let lim = jget_or_null(rep, "limits")
+    assert jhas(lim, "emitters") && jhas(lim, "slots") && jhas(lim, "perEmitter")
+
+    // 4. SiteBirths.consumed(true) clears dropped and trims admitted to pending_count
+    let b = SiteBirths.default()
+    b.admitted = 12u32
+    b.dropped = 5u32
+    b.pending_count = 3u32
+    b.clear = true
+    b.consumed(false)
+    assert b.admitted == 12u32 && b.dropped == 5u32 && b.pending_count == 0u32 && !b.clear
+
+    b.pending_count = 4u32
+    b.clear = true
+    b.consumed(true)
+    assert b.admitted == 4u32 && b.dropped == 0u32 && b.pending_count == 0u32 && !b.clear
+}

@@ -4,16 +4,16 @@
 namespace pe_animation
 
 @deterministic
-priv fn ensemble_endpoint(
+priv fn ensemble_endpoint_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     actor: str,
     owner: str,
     offset: [f32; 4],
     q: [f32; 4],
     roles: pe_codec.SortedMap<RoleComponent>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> Option<ActorPose> {
-    let .Some(anchor) = actor_pose(owner, physics, poses) else { return .None }
+    let .Some(anchor) = actor_pose_api<T, P, S>(owner, physics, poses) else { return .None }
     if roles.get_view(actor) is .Some(role) {
         let sock_pos = anchor.world_point(role.socket)
         anchor.translation = pe_math.Vec3.from_array(sock_pos)
@@ -33,12 +33,12 @@ priv fn marker_mask_bits(mask: f32, extra: f32) -> u64 {
 }
 
 @deterministic
-priv fn ensemble_preflight(
+priv fn ensemble_preflight_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     group_id: str,
     ens: EnsembleComponent,
     roles: pe_codec.SortedMap<RoleComponent>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> u32 {
     let n = ens.count.to_u64()
     if n < 2u64 || n > MAX_ENSEMBLE_PARTICIPANTS { return 1u32 }
@@ -57,10 +57,10 @@ priv fn ensemble_preflight(
             .None => false
         }
         if !role_ok { return 2u32 }
-        let .Some(p) = actor_pose(a, physics, poses) else { return 2u32 }
+        let .Some(p) = actor_pose_api<T, P, S>(a, physics, poses) else { return 2u32 }
         let offset = if i < ens.offsets.len() { ens.offsets[i] } else { ZERO_V4 }
         let rotation = if i < ens.rotations.len() { ens.rotations[i] } else { IDENTITY }
-        let .Some(q) = ensemble_endpoint(a, owner, offset, rotation, roles, physics, poses) else { return 3u32 }
+        let .Some(q) = ensemble_endpoint_api<T, P, S>(a, owner, offset, rotation, roles, physics, poses) else { return 3u32 }
         let win = if i < ens.windows.len() { ens.windows[i] } else { ZERO_V4 }
         let from_t = win[0u64]; let to_t = win[1u64]; let in_t = win[2u64]; let out_t = win[3u64]
         let clip = if i < ens.clips.len() { ens.clips[i] } else { 0u32 }
@@ -119,6 +119,165 @@ priv fn ensemble_gain(t: f32, w: [f32; 4]) -> f32 {
 
 /// Advance all active `Ensemble` groups during `PostPhysics`.
 @deterministic
+pub fn ensemble_update_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    tick: u32,
+    mut ensembles: pe_codec.SortedMap<EnsembleComponent>,
+    mut roles: pe_codec.SortedMap<RoleComponent>,
+    physics: P,
+    poses: S,
+) fails { AnimError } {
+    for ki in 0u64..ensembles.len() {
+        let .Some(gid_v) = ensembles.key_at(ki) else { continue }
+        let group_id = gid_v.to_owned()
+        let res = ensembles.with_val_mut(ki, |mut ens: EnsembleComponent| -> Result<(), AnimError> {
+            if ens.status == 0u32 { return .Ok(()) }
+            let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
+            if ens.status == 3u32 || ens.status == 4u32 {
+                for i in 0u64..count {
+                    if i < ens.people.len() {
+                        if ens.people[i] is .Some(a) {
+                            if roles.index_of(a) is .Some(ridx) {
+                                roles.with_val_mut(ridx, |mut role: RoleComponent| {
+                                    if role.raised != 0u32 { role.raised = 0u32 }
+                                })
+                            }
+                        }
+                    }
+                }
+                return .Ok(())
+            }
+            if ens.seen.len() < count {
+                ens.seen.reserve(count - ens.seen.len())
+                while ens.seen.len() < count { ens.seen.push(0u32) }
+            }
+            if ens.held.len() < count {
+                ens.held.reserve(count - ens.held.len())
+                while ens.held.len() < count { ens.held.push(0.0f32) }
+            }
+            let words_per_actor = (ens.markers.len() + 63u64) / 64u64
+            let need_words = count * words_per_actor
+            if words_per_actor > 0u64 && ens.seen_words.len() < need_words {
+                ens.seen_words.reserve(need_words - ens.seen_words.len())
+                while ens.seen_words.len() < need_words { ens.seen_words.push(0u64) }
+                for i in 0u64..count {
+                    ens.seen_words[i * words_per_actor] = ens.seen_words[i * words_per_actor] | ens.seen[i].to_u64()
+                }
+            }
+            let duration = (if ens.duration < 1u32 { 1u32 } else { ens.duration }).to_f32()
+            let now = pe_math.f32_min(ens.cursor, duration)
+            let first = ens.seed == tick
+            let delay = sat_sub_u32(tick, ens.interrupt_tick).to_f32()
+            let stopping = ens.status == 2u32
+            let active = false
+
+            for i in 0u64..count {
+                if i >= ens.people.len() {
+                    return .Err(anim_err("ensemble ${group_id}: missing participant ${i}"))
+                }
+                let .Some(a_raw) = ens.people[i] else {
+                    return .Err(anim_err("ensemble ${group_id}: missing participant ${i}"))
+                }
+                let a = a_raw.clone()
+                if i >= ens.anchors.len() {
+                    return .Err(anim_err("ensemble ${group_id}: missing anchor ${i}"))
+                }
+                let .Some(o_raw) = ens.anchors[i] else {
+                    return .Err(anim_err("ensemble ${group_id}: missing anchor ${i}"))
+                }
+                let owner = o_raw.clone()
+                let offset = if i < ens.offsets.len() { ens.offsets[i] } else { ZERO_V4 }
+                let rotation = if i < ens.rotations.len() { ens.rotations[i] } else { IDENTITY }
+                let .Some(goal) = ensemble_endpoint_api<T, P, S>(a, owner, offset, rotation, roles, physics, poses) else {
+                    return .Err(anim_err("ensemble ${group_id}: unable to resolve anchor pose for ${owner}"))
+                }
+                let w = if i < ens.windows.len() { ens.windows[i] } else { ZERO_V4 }
+                let amount = if stopping {
+                    let elapsed = pe_math.f32_max(delay - offset[3u64], 0.0f32)
+                    pe_math.f32_min(ens.held[i], 1.0f32 - smooth(elapsed / pe_math.f32_max(w[3u64], 1.0f32)))
+                } else {
+                    ensemble_gain(now, w)
+                }
+                let owns = amount > 0.0f32
+                active = active || owns
+
+                let raised: u32 = 0u32
+                if !stopping && words_per_actor > 0u64 && i < 64u64 {
+                    let actor_bit = 1u64 << i
+                    for j in 0u64..ens.markers.len() {
+                        let mk = ens.markers[j]
+                        let at = mk[0u64]; let name_v = mk[1u64]; let mask = mk[2u64]; let extra = mk[3u64]
+                        if name_v <= 0.0f32 || at > now { continue }
+                        let bits = marker_mask_bits(mask, extra)
+                        if (bits & actor_bit) == 0u64 { continue }
+                        let word_idx = i * words_per_actor + (j / 64u64)
+                        let marker_bit = 1u64 << (j % 64u64)
+                        if (ens.seen_words[word_idx] & marker_bit) == 0u64 {
+                            ens.seen_words[word_idx] = ens.seen_words[word_idx] | marker_bit
+                            if j < 32u64 {
+                                ens.seen[i] = ens.seen[i] | (1u32 << j.to_u32())
+                                raised = raised | (1u32 << j.to_u32())
+                            }
+                            ens.events = sat_add_u32(ens.events, 1u32)
+                        }
+                    }
+                }
+
+                let was_held = ens.held[i] > 0.0f32
+                ens.held[i] = amount
+                let clip_v = if i < ens.clips.len() { ens.clips[i] } else { 0u32 }
+                let secs_v = (if i < ens.seconds.len() { ens.seconds[i] } else { 0.0f32 }) * (now / duration)
+                let ens_epoch = ens.epoch
+                let owner_opt: Option<str> = if owns { .Some(owner.clone()) } else { .None }
+                let is_driver = a == owner
+                if !roles.contains(a) {
+                    let _ = roles.insert(a.clone(), RoleComponent.default())
+                }
+                if roles.index_of(a) is .Some(ridx) {
+                    roles.with_val_mut_arg(ridx, move owner_opt, |mut role: RoleComponent, move own_o: Option<str>| {
+                        let contacts: [[f32; 4]; 4] = [ZERO_V4; 4]
+                        for c_i in 0u64..4u64 {
+                            let t = role.contact[c_i]
+                            if t[3u64] > 0.0f32 {
+                                contacts[c_i] = row(goal.world_point(xyz(t)), amount * saturate(t[3u64]))
+                            }
+                        }
+                        if first {
+                            role.started = ens_epoch
+                            role.released = 0u32
+                        }
+                        if was_held && !owns {
+                            role.released = ens_epoch
+                        }
+                        role.index = i.to_u32()
+                        role.owner = move own_o
+                        role.goal = goal.translation.to_array()
+                        role.orientation = goal.rotation.to_array()
+                        role.clip = clip_v
+                        role.seconds = secs_v
+                        role.lock = amount
+                        role.driver = is_driver
+                        role.active = owns
+                        role.raised = raised
+                        role.reached = contacts
+                        role.source_tick = tick
+                    })
+                }
+            }
+            ens.phase = now / duration
+            if stopping {
+                if !active { ens.status = 4u32 }
+            } else if now >= duration {
+                ens.status = 3u32
+            } else {
+                ens.cursor = pe_math.f32_min(now + ens.speed, duration)
+            }
+            .Ok(())
+        })
+        if res is .Err(e) { fail e }
+    }
+}
+
+@deterministic
 pub fn ensemble_update(
     tick: u32,
     mut ensembles: pe_codec.SortedMap<EnsembleComponent>,
@@ -126,153 +285,102 @@ pub fn ensemble_update(
     physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
-    let keys = ensembles.keys_cloned()
-    for ki in 0u64..keys.len() {
-        let group_id = keys[ki]
-        let .Some(ens) = ensembles.remove(group_id) else { continue }
-        if ens.status == 0u32 {
-            let _ = ensembles.insert(group_id.clone(), move ens)
-            continue
-        }
-        let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
-        if ens.status == 3u32 || ens.status == 4u32 {
-            for i in 0u64..count {
-                if i < ens.people.len() {
-                    if ens.people[i] is .Some(a) {
-                        if roles.remove(a) is .Some(role) {
-                            if role.raised != 0u32 { role.raised = 0u32 }
-                            let _ = roles.insert(a.clone(), move role)
-                        }
-                    }
-                }
-            }
-            let _ = ensembles.insert(group_id.clone(), move ens)
-            continue
-        }
-        if ens.seen.len() < count {
-            ens.seen.reserve(count - ens.seen.len())
-            while ens.seen.len() < count { ens.seen.push(0u32) }
-        }
-        if ens.held.len() < count {
-            ens.held.reserve(count - ens.held.len())
-            while ens.held.len() < count { ens.held.push(0.0f32) }
-        }
-        let words_per_actor = (ens.markers.len() + 63u64) / 64u64
-        let need_words = count * words_per_actor
-        if words_per_actor > 0u64 && ens.seen_words.len() < need_words {
-            ens.seen_words.reserve(need_words - ens.seen_words.len())
-            while ens.seen_words.len() < need_words { ens.seen_words.push(0u64) }
-            for i in 0u64..count {
-                ens.seen_words[i * words_per_actor] = ens.seen_words[i * words_per_actor] | ens.seen[i].to_u64()
-            }
-        }
-        let duration = (if ens.duration < 1u32 { 1u32 } else { ens.duration }).to_f32()
-        let now = pe_math.f32_min(ens.cursor, duration)
-        let first = ens.seed == tick
-        let delay = sat_sub_u32(tick, ens.interrupt_tick).to_f32()
-        let stopping = ens.status == 2u32
-        let active = false
-
-        for i in 0u64..count {
-            if i >= ens.people.len() {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("ensemble ${group_id}: missing participant ${i}")
-            }
-            let .Some(a_raw) = ens.people[i] else {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("ensemble ${group_id}: missing participant ${i}")
-            }
-            let a = a_raw.clone()
-            if i >= ens.anchors.len() {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("ensemble ${group_id}: missing anchor ${i}")
-            }
-            let .Some(o_raw) = ens.anchors[i] else {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("ensemble ${group_id}: missing anchor ${i}")
-            }
-            let owner = o_raw.clone()
-            let offset = if i < ens.offsets.len() { ens.offsets[i] } else { ZERO_V4 }
-            let rotation = if i < ens.rotations.len() { ens.rotations[i] } else { IDENTITY }
-            let .Some(goal) = ensemble_endpoint(a, owner, offset, rotation, roles, physics, poses) else {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("ensemble ${group_id}: unable to resolve anchor pose for ${owner}")
-            }
-            let w = if i < ens.windows.len() { ens.windows[i] } else { ZERO_V4 }
-            let amount = if stopping {
-                let elapsed = pe_math.f32_max(delay - offset[3u64], 0.0f32)
-                pe_math.f32_min(ens.held[i], 1.0f32 - smooth(elapsed / pe_math.f32_max(w[3u64], 1.0f32)))
-            } else {
-                ensemble_gain(now, w)
-            }
-            let owns = amount > 0.0f32
-            active = active || owns
-
-            let raised: u32 = 0u32
-            if !stopping && words_per_actor > 0u64 && i < 64u64 {
-                let actor_bit = 1u64 << i
-                for j in 0u64..ens.markers.len() {
-                    let mk = ens.markers[j]
-                    let at = mk[0u64]; let name_v = mk[1u64]; let mask = mk[2u64]; let extra = mk[3u64]
-                    if name_v <= 0.0f32 || at > now { continue }
-                    let bits = marker_mask_bits(mask, extra)
-                    if (bits & actor_bit) == 0u64 { continue }
-                    let word_idx = i * words_per_actor + (j / 64u64)
-                    let marker_bit = 1u64 << (j % 64u64)
-                    if (ens.seen_words[word_idx] & marker_bit) == 0u64 {
-                        ens.seen_words[word_idx] = ens.seen_words[word_idx] | marker_bit
-                        if j < 32u64 {
-                            ens.seen[i] = ens.seen[i] | (1u32 << j.to_u32())
-                            raised = raised | (1u32 << j.to_u32())
-                        }
-                        ens.events = sat_add_u32(ens.events, 1u32)
-                    }
-                }
-            }
-
-            let role = match roles.remove(a) { .Some(r) => r, .None => RoleComponent.default() }
-            let contacts: [[f32; 4]; 4] = [ZERO_V4; 4]
-            for c_i in 0u64..4u64 {
-                let t = role.contact[c_i]
-                if t[3u64] > 0.0f32 {
-                    contacts[c_i] = row(goal.world_point(xyz(t)), amount * saturate(t[3u64]))
-                }
-            }
-            if first {
-                role.started = ens.epoch
-                role.released = 0u32
-            }
-            if ens.held[i] > 0.0f32 && !owns {
-                role.released = ens.epoch
-            }
-            ens.held[i] = amount
-            role.index = i.to_u32()
-            role.owner = if owns { .Some(owner.clone()) } else { .None }
-            role.goal = goal.translation.to_array()
-            role.orientation = goal.rotation.to_array()
-            role.clip = if i < ens.clips.len() { ens.clips[i] } else { 0u32 }
-            role.seconds = (if i < ens.seconds.len() { ens.seconds[i] } else { 0.0f32 }) * (now / duration)
-            role.lock = amount
-            role.driver = a == owner
-            role.active = owns
-            role.raised = raised
-            role.reached = contacts
-            role.source_tick = tick
-            let _ = roles.insert(a.clone(), move role)
-        }
-        ens.phase = now / duration
-        if stopping {
-            if !active { ens.status = 4u32 }
-        } else if now >= duration {
-            ens.status = 3u32
-        } else {
-            ens.cursor = pe_math.f32_min(now + ens.speed, duration)
-        }
-        let _ = ensembles.insert(group_id.clone(), move ens)
-    }
+    ensemble_update_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, mut ensembles, mut roles, physics, poses,
+    )?
 }
 
 /// Handle `enter`, `interrupt`, and `retime` Psychoscript commands.
+/// Validates ALL arguments before mutating `ensembles` in place (never removes on error).
+pub fn ensemble_handle_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    mut ensembles: pe_codec.SortedMap<EnsembleComponent>,
+    roles: pe_codec.SortedMap<RoleComponent>,
+    physics: P,
+    poses: S,
+) -> str fails { AnimError } {
+    let group_id = match json_get(args, "group") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let want: u32 = match json_get_some(args, "occurrence") {
+        .Some(v) => json_parse_u32(v, "occurrence") catch { AnimError { .. } => 0u32 }
+        .None => 0u32
+    }
+    if want < 1u32 || want > 16777215u32 {
+        fail anim_err("character-animation.${method}: occurrence must be in [1, 16777215]")
+    }
+    let .Some(eidx) = ensembles.index_of(group_id) else {
+        return "{\"accepted\":false,\"code\":1}"
+    }
+    let code: u32 = 0u32
+    if method == "enter" {
+        let ens_v = ensembles.val(eidx)
+        if want <= ens_v.epoch || ens_v.status == 1u32 || ens_v.status == 2u32 {
+            code = 8u32
+        } else {
+            let pf = ensemble_preflight_api<T, P, S>(group_id, ens_v, roles, physics, poses)
+            if pf != 0u32 {
+                code = pf
+            } else {
+                ensembles.with_val_mut(eidx, |mut ens: EnsembleComponent| {
+                    let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
+                    let words = (ens.markers.len() + 63u64) / 64u64
+                    ens.cursor = 0.0f32
+                    ens.phase = 0.0f32
+                    ens.status = 1u32
+                    ens.epoch = want
+                    ens.seed = tick
+                    ens.interrupt_tick = 0u32
+                    ens.events = 0u32
+                    ens.seen = Vec.filled<u32>(count, 0u32)
+                    ens.seen_words = Vec.filled<u64>(count * words, 0u64)
+                    ens.held = Vec.filled<f32>(count, 0.0f32)
+                })
+            }
+        }
+    } else if method == "interrupt" {
+        let ens_v = ensembles.val(eidx)
+        if ens_v.status != 1u32 || want != ens_v.epoch {
+            code = 9u32
+        } else {
+            ensembles.with_val_mut(eidx, |mut ens: EnsembleComponent| {
+                ens.status = 2u32
+                ens.interrupt_tick = tick
+            })
+        }
+    } else if method == "retime" {
+        let ens_v = ensembles.val(eidx)
+        if ens_v.status != 1u32 || want != ens_v.epoch {
+            code = 9u32
+        } else {
+            let t = match json_get_some(args, "tick") {
+                .Some(v) => json_parse_f32(v, "tick")?
+                .None => -1.0f32
+            }
+            let rate = match json_get_some(args, "speed") {
+                .Some(v) => json_parse_f32(v, "speed")?
+                .None => 1.0f32
+            }
+            if !std.f32.is_finite(t) || t < -1.0f32 || t > 86400.0f32
+                || !std.f32.is_finite(rate) || rate < 0.0f32 || rate > 4.0f32
+            {
+                fail anim_err("character-animation.retime: invalid tick or speed")
+            }
+            if t > ens_v.duration.to_f32() {
+                code = 10u32
+            } else {
+                ensembles.with_val_mut(eidx, |mut ens: EnsembleComponent| {
+                    if t >= 0.0f32 { ens.cursor = t }
+                    ens.speed = rate
+                })
+            }
+        }
+    } else {
+        fail anim_err("unknown ensemble command ${method}")
+    }
+    "{\"accepted\":${if code == 0u32 { "true" } else { "false" }},\"code\":${code}}"
+}
+
 pub fn ensemble_handle_command(
     method: str,
     args: std.json.Value,
@@ -282,78 +390,9 @@ pub fn ensemble_handle_command(
     physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) -> str fails { AnimError } {
-    let group_id = match json_get(args, "group") { .Some(.Str { value }) => value.clone(), _ => "" }
-    let want: u32 = match json_get(args, "occurrence") {
-        .Some(v) => json_parse_u32(v, "occurrence") catch { AnimError { .. } => 0u32 }
-        .None => 0u32
-    }
-    if want < 1u32 || want > 16777215u32 {
-        fail anim_err("character-animation.${method}: occurrence must be in [1, 16777215]")
-    }
-    let .Some(ens) = ensembles.remove(group_id) else {
-        return "{\"accepted\":false,\"code\":1}"
-    }
-    let code: u32 = 0u32
-    if method == "enter" {
-        if want <= ens.epoch || ens.status == 1u32 || ens.status == 2u32 {
-            code = 8u32
-        } else {
-            let pf = ensemble_preflight(group_id, ens, roles, physics, poses)
-            if pf != 0u32 {
-                code = pf
-            } else {
-                let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
-                let words = (ens.markers.len() + 63u64) / 64u64
-                ens.cursor = 0.0f32
-                ens.phase = 0.0f32
-                ens.status = 1u32
-                ens.epoch = want
-                ens.seed = tick
-                ens.interrupt_tick = 0u32
-                ens.events = 0u32
-                ens.seen = Vec.filled<u32>(count, 0u32)
-                ens.seen_words = Vec.filled<u64>(count * words, 0u64)
-                ens.held = Vec.filled<f32>(count, 0.0f32)
-            }
-        }
-    } else if method == "interrupt" {
-        if ens.status != 1u32 || want != ens.epoch {
-            code = 9u32
-        } else {
-            ens.status = 2u32
-            ens.interrupt_tick = tick
-        }
-    } else if method == "retime" {
-        if ens.status != 1u32 || want != ens.epoch {
-            code = 9u32
-        } else {
-            let t = match json_get(args, "tick") {
-                .Some(v) => json_parse_f32(v, "tick")?
-                .None => -1.0f32
-            }
-            let rate = match json_get(args, "speed") {
-                .Some(v) => json_parse_f32(v, "speed")?
-                .None => 1.0f32
-            }
-            if !std.f32.is_finite(t) || t < -1.0f32 || t > 86400.0f32
-                || !std.f32.is_finite(rate) || rate < 0.0f32 || rate > 4.0f32
-            {
-                let _ = ensembles.insert(group_id.clone(), move ens)
-                fail anim_err("character-animation.retime: invalid tick or speed")
-            }
-            if t > ens.duration.to_f32() {
-                code = 10u32
-            } else {
-                if t >= 0.0f32 { ens.cursor = t }
-                ens.speed = rate
-            }
-        }
-    } else {
-        let _ = ensembles.insert(group_id.clone(), move ens)
-        fail anim_err("unknown ensemble command ${method}")
-    }
-    let _ = ensembles.insert(group_id.clone(), move ens)
-    "{\"accepted\":${if code == 0u32 { "true" } else { "false" }},\"code\":${code}}"
+    ensemble_handle_command_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        method, args, tick, mut ensembles, roles, physics, poses,
+    )?
 }
 
 /// Handle Psychoscript `phase` query.

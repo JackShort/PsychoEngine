@@ -255,7 +255,7 @@ pub fn Wrist.update(
             )
             w.offset = add3(w.offset, adjustment)
         }
-        let decay = std.f32.exp(-21.0f32 * dt)
+        let decay = pe_math.libm_exp_f32(-21.0f32 * dt)
         let slope = add3(w.derivative, scale3(w.offset, 21.0f32))
         w.offset = scale3(add3(w.offset, scale3(slope, dt)), decay)
         w.derivative = scale3(sub3(w.derivative, scale3(slope, 21.0f32 * dt)), decay)
@@ -563,40 +563,80 @@ pub fn motion_update_performers(
     mut performers: pe_codec.SortedMap<PerformerComponent>,
     mut tracks: pe_codec.SortedMap<PerformerTrack>,
 ) {
-    // Retain only tracks belonging to active performers
-    let tkeys = tracks.keys_cloned()
-    for i in 0u64..tkeys.len() {
-        if !performers.contains(tkeys[i]) {
-            let _ = tracks.remove(tkeys[i])
+    // Retain only tracks belonging to active performers (zero alloc on steady-state ticks)
+    let has_stale = for i in 0u64..tracks.len() {
+        if tracks.key_at(i) is .Some(tk) && !performers.contains(tk) { break true }
+    } else { false }
+    if has_stale {
+        let tkeys = tracks.keys_cloned()
+        for i in 0u64..tkeys.len() {
+            if !performers.contains(tkeys[i]) {
+                let _ = tracks.remove(tkeys[i])
+            }
         }
     }
-    let pkeys = performers.keys_cloned()
-    let n = pkeys.len()
+    let n = performers.len()
     if n == 0u64 { return }
 
-    let items = Vec.with_capacity<PerformerWorkItem>(n)
+    // Ensure every active performer has a track slot (O(N log N) only on first tick / spawn)
     for i in 0u64..n {
-        let id = pkeys[i]
-        let .Some(perf) = performers.remove(id) else { continue }
-        let track = match tracks.remove(id) { .Some(t) => t, .None => PerformerTrack.default() }
-        items.push(PerformerWorkItem { id: id.clone(), perf: move perf, track: move track })
+        if performers.key_at(i) is .Some(pk) && !tracks.contains(pk) {
+            let _ = tracks.insert(pk.to_owned(), PerformerTrack.default())
+        }
     }
 
-    let item_count = items.len()
-    if item_count >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+    if n >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let items = Vec.with_capacity<PerformerWorkItem>(n)
+        for i in 0u64..n {
+            let .Some(id_v) = performers.key_at(i) else { continue }
+            let id = id_v.to_owned()
+            let perf = performers.with_val_mut(i, |mut p: PerformerComponent| -> PerformerComponent {
+                let tmp = PerformerComponent.default()
+                std.mem.swap(mut p, mut tmp)
+                tmp
+            })
+            let track = if tracks.index_of(id) is .Some(tidx) {
+                tracks.with_val_mut(tidx, |mut t: PerformerTrack| -> PerformerTrack {
+                    let tmp = PerformerTrack.default()
+                    std.mem.swap(mut t, mut tmp)
+                    tmp
+                })
+            } else {
+                PerformerTrack.default()
+            }
+            items.push(PerformerWorkItem { id: move id, perf: move perf, track: move track })
+        }
+        let item_count = items.len()
         std.sync.SimPool.par_chunks_mut<PerformerWorkItem>(mut items.items.slice_mut(0u64, item_count), 1u64, |_idx, mut slice| {
             let item_id = slice[0u64].id.clone()
             step_single_performer(item_id, tick, dt, seed, banks, mut slice[0u64].perf, mut slice[0u64].track)
         })
-    } else {
-        for i in 0u64..items.len() {
-            let item_id = items[i].id.clone()
-            step_single_performer(item_id, tick, dt, seed, banks, mut items[i].perf, mut items[i].track)
+        for i in 0u64..item_count {
+            let perf_out = PerformerComponent.default()
+            std.mem.swap(mut items[i].perf, mut perf_out)
+            let track_out = PerformerTrack.default()
+            std.mem.swap(mut items[i].track, mut track_out)
+            performers.with_val_mut_arg(i, move perf_out, |mut p: PerformerComponent, move v: PerformerComponent| {
+                p = move v
+            })
+            if tracks.index_of(items[i].id) is .Some(tidx) {
+                tracks.with_val_mut_arg(tidx, move track_out, |mut t: PerformerTrack, move v: PerformerTrack| {
+                    t = move v
+                })
+            } else {
+                let _ = tracks.insert(items[i].id.clone(), move track_out)
+            }
         }
-    }
-
-    for i in 0u64..items.len() {
-        let _ = performers.insert(items[i].id.clone(), items[i].perf.clone_comp())
-        let _ = tracks.insert(items[i].id.clone(), items[i].track.clone_track())
+    } else {
+        for i in 0u64..n {
+            let .Some(id_v) = performers.key_at(i) else { continue }
+            let id = id_v.to_owned()
+            let .Some(tidx) = tracks.index_of(id) else { continue }
+            performers.with_val_mut(i, |mut perf: PerformerComponent| {
+                tracks.with_val_mut(tidx, |mut track: PerformerTrack| {
+                    step_single_performer(id, tick, dt, seed, banks, mut perf, mut track)
+                })
+            })
+        }
     }
 }

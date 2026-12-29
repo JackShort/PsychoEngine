@@ -7,48 +7,48 @@
 namespace pe_animation
 
 @deterministic
-priv fn body_inertia_world(physics: AnimPhysics, id: str, v: [f32; 3]) -> [f32; 3] {
-    let .Some(body) = physics.body_view(id) else { return v }
-    let .Some(pose) = physics.pose_view(id) else { return v }
-    let principal = body.principal_inertia()
+priv fn body_inertia_world_api<T, P: AnimPhysicsApi<T>>(physics: P, id: str, v: [f32; 3]) -> [f32; 3] {
+    let .Some((_, _, principal)) = physics.phys_body_info(id) else { return v }
+    let .Some(pose) = physics.phys_body_pose(id) else { return v }
     let local = rot3(qinv(pose.rotation), v)
     rot3(pose.rotation, [principal[0u64] * local[0u64], principal[1u64] * local[1u64], principal[2u64] * local[2u64]])
 }
 
 @deterministic
-priv fn validate_puppet_bodies(
+priv fn validate_puppet_bodies_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     puppet_id: str,
     puppet: PuppetComponent,
     drives: pe_codec.SortedMap<DriveComponent>,
-    physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    physics: P,
+    poses: S,
 ) -> bool {
     let n = puppet.count.to_u64()
     if n == 0u64 || n > MAX_PUPPET_BODIES || puppet.bodies.len() < n
-        || puppet.root.to_u64() >= n || actor_pose(puppet_id, physics, poses).is_none()
+        || puppet.root.to_u64() >= n || actor_pose_api<T, P, S>(puppet_id, physics, poses).is_none()
     {
         return false
     }
     for i in 0u64..n {
-        let .Some(body_id) = opt_str_nonempty(puppet.bodies[i]) else { return false }
+        let .Some(body_id) = puppet.bodies[i] else { return false }
+        if body_id.is_empty() { return false }
         for prev in 0u64..i {
-            if opt_str_nonempty(puppet.bodies[prev]) is .Some(pb) && pb == body_id { return false }
+            if puppet.bodies[prev] is .Some(pb) && pb == body_id { return false }
         }
         let drv_ok = match drives.get_view(body_id) {
             .Some(d) => match d.puppet { .Some(p) => p == puppet_id, .None => false }
             .None => false
         }
         if !drv_ok { return false }
-        let .Some(body) = physics.body_view(body_id) else { return false }
-        let .Some(pose) = physics.pose_view(body_id) else { return false }
-        let is_dyn = match body.kind { .Dynamic => true, _ => false }
+        let .Some((kind, _, _)) = physics.phys_body_info(body_id) else { return false }
+        let .Some(pose) = physics.phys_body_pose(body_id) else { return false }
+        let is_dyn = match kind { .Dynamic => true, _ => false }
         if !is_dyn || !pose.enabled { return false }
     }
     true
 }
 
 @deterministic
-priv fn drive_body(
+priv fn drive_body_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     puppet_id: str,
     puppet: PuppetComponent,
     body_id: str,
@@ -61,71 +61,87 @@ priv fn drive_body(
     rigs: pe_codec.SortedMap<RigComponent>,
     postures: pe_codec.SortedMap<PostureComponent>,
     pose_cache: pe_codec.SortedMap<ActorJointCache>,
-    mut physics: AnimPhysics,
-    poses: pe_codec.SortedMap<AnimPresentation>,
+    mut physics: P,
+    poses: S,
 ) fails { AnimError } {
-    let .Some(drv_v) = drives.get_view(body_id) else { fail anim_err("Drive ${body_id}: missing Drive component") }
-    let drv_snap = drv_v.clone_comp()
-    let .Some(body) = physics.body_view(body_id) else { fail anim_err("Drive ${body_id}: missing physics Body") }
-    let body_mass = body.mass
-    let .Some(body_pose) = physics.pose_view(body_id) else { fail anim_err("Drive ${body_id}: missing physics Pose") }
+    let .Some(didx) = drives.index_of(body_id) else { fail anim_err("Drive ${body_id}: missing Drive component") }
+    let drv_v = drives.val(didx)
+    let drv_follow_base = drv_v.follow_base
+    let drv_joint = drv_v.joint
+    let drv_joint_rotation = drv_v.joint_rotation
+    let drv_offset = drv_v.offset
+    let drv_point = drv_v.point
+    let drv_orientation = drv_v.orientation
+    let drv_rel = opt_str_nonempty(drv_v.relative_to)
+    let drv_rest = drv_v.rest
+    let drv_cone = drv_v.cone
+    let drv_stiffness = drv_v.stiffness
+    let drv_clamp = drv_v.clamp
+    let drv_ready = drv_v.ready
+    let drv_animated = drv_v.animated
+    let drv_previous = drv_v.previous
+    let drv_handoff = drv_v.handoff
+    let drv_spin = drv_v.spin
 
-    let (end, target) = if drv_snap.follow_base {
-        let .Some((pos, q)) = driving_pose(puppet_id, drv_snap.joint.to_u64(), rigs, postures, pose_cache, physics, poses) else {
-            fail anim_err("Drive ${body_id}: followBase failed to sample joint ${drv_snap.joint}")
+    let .Some((_, body_mass, _)) = physics.phys_body_info(body_id) else { fail anim_err("Drive ${body_id}: missing physics Body") }
+    let .Some(body_pose) = physics.phys_body_pose(body_id) else { fail anim_err("Drive ${body_id}: missing physics Pose") }
+
+    let (end, target) = if drv_follow_base {
+        let .Some((pos, q)) = driving_pose_api<T, P, S>(puppet_id, drv_joint.to_u64(), rigs, postures, pose_cache, physics, poses) else {
+            fail anim_err("Drive ${body_id}: followBase failed to sample joint ${drv_joint}")
         }
-        let r = qmul(q, qinv(drv_snap.joint_rotation))
-        (sub3(pos, rot3(r, drv_snap.offset)), r)
+        let r = qmul(q, qinv(drv_joint_rotation))
+        (sub3(pos, rot3(r, drv_offset)), r)
     } else {
-        (frame.world_point(drv_snap.point), qmul(frame.rotation.to_array(), drv_snap.orientation))
+        (frame.world_point(drv_point), qmul(frame.rotation.to_array(), drv_orientation))
     }
 
     let reaction = ZERO_V3
     let violation: f32 = 0.0f32
-    if opt_str_nonempty(drv_snap.relative_to) is .Some(rel_id) {
+    if drv_rel is .Some(rel_id) {
         let rel_ok = rel_id != body_id && match drives.get_view(rel_id) {
             .Some(d) => match d.puppet { .Some(p) => p == puppet_id, .None => false }
             .None => false
         }
         if !rel_ok { fail anim_err("Drive ${body_id}: invalid relativeTo ${rel_id}") }
-        let .Some(parent_pose) = physics.pose_view(rel_id) else {
+        let .Some(parent_pose) = physics.phys_body_pose(rel_id) else {
             fail anim_err("Drive ${body_id}: missing parent body ${rel_id}")
         }
-        let desired = qmul(parent_pose.rotation, drv_snap.rest)
+        let desired = qmul(parent_pose.rotation, drv_rest)
         let q = qmul(body_pose.rotation, qinv(desired))
         let axis = scale3(xyz(q), if q[3u64] < 0.0f32 { -1.0f32 } else { 1.0f32 })
-        let cone = drv_snap.cone[0u64]; let k = drv_snap.cone[1u64]
-        let c = drv_snap.cone[2u64]; let bound = drv_snap.cone[3u64]
+        let cone = drv_cone[0u64]; let k = drv_cone[1u64]
+        let c = drv_cone[2u64]; let bound = drv_cone[3u64]
         let angle = 2.0f32 * std.f32.abs(signed_angle_2d([0.0f32, 1.0f32], [length3(axis), std.f32.abs(q[3u64])]))
         violation = pe_math.f32_max(angle - cone, 0.0f32)
         if violation > 0.0f32 && bound > 0.0f32 {
             let spin = sub3(body_pose.angular_velocity, parent_pose.angular_velocity)
             let u = normalized3(axis, UP)
             let torque_mag = pe_math.f32_max(violation * k + c * dot3(spin, u), 0.0f32)
-            reaction = limited3(body_inertia_world(physics, body_id, scale3(u, -torque_mag)), bound)
-            physics.apply(body_id, .Torque { value: reaction })
-            physics.apply(rel_id, .Torque { value: scale3(reaction, -1.0f32) })
+            reaction = limited3(body_inertia_world_api<T, P>(physics, body_id, scale3(u, -torque_mag)), bound)
+            physics.phys_apply(body_id, .Torque { value: reaction })
+            physics.phys_apply(rel_id, .Torque { value: scale3(reaction, -1.0f32) })
         }
     }
 
-    let k = drv_snap.stiffness[0u64]; let c = drv_snap.stiffness[1u64]
-    let twist = drv_snap.stiffness[2u64]; let brake = drv_snap.stiffness[3u64]
-    let force_limit = drv_snap.clamp[0u64]; let torque_limit = drv_snap.clamp[1u64]
-    let v_max = drv_snap.clamp[2u64]; let w_max = drv_snap.clamp[3u64]
-    let v = if drv_snap.ready { scale3(sub3(end, drv_snap.animated), 1.0f32 / dt) } else { ZERO_V3 }
-    let w = if drv_snap.ready { scale3(turn_vector(drv_snap.previous, target), 1.0f32 / dt) } else { ZERO_V3 }
+    let k = drv_stiffness[0u64]; let c = drv_stiffness[1u64]
+    let twist = drv_stiffness[2u64]; let brake = drv_stiffness[3u64]
+    let force_limit = drv_clamp[0u64]; let torque_limit = drv_clamp[1u64]
+    let v_max = drv_clamp[2u64]; let w_max = drv_clamp[3u64]
+    let v = if drv_ready { scale3(sub3(end, drv_animated), 1.0f32 / dt) } else { ZERO_V3 }
+    let w = if drv_ready { scale3(turn_vector(drv_previous, target), 1.0f32 / dt) } else { ZERO_V3 }
     let velocity = body_pose.velocity
     let spin = body_pose.angular_velocity
-    let handoff = drv_snap.handoff
-    let handoff_spin = drv_snap.spin
+    let handoff = drv_handoff
+    let handoff_spin = drv_spin
     if entry {
         let travel = add3(puppet.linear, cross3(puppet.angular, sub3(end, frame.translation.to_array())))
         velocity = limited3(add3(v, travel), v_max)
         spin = limited3(add3(w, puppet.angular), w_max)
         let lin_imp = scale3(sub3(velocity, body_pose.velocity), body_mass)
-        let ang_imp = body_inertia_world(physics, body_id, sub3(spin, body_pose.angular_velocity))
-        physics.apply(body_id, .Impulse { value: lin_imp })
-        physics.apply(body_id, .AngularImpulse { value: ang_imp })
+        let ang_imp = body_inertia_world_api<T, P>(physics, body_id, sub3(spin, body_pose.angular_velocity))
+        physics.phys_apply(body_id, .Impulse { value: lin_imp })
+        physics.phys_apply(body_id, .AngularImpulse { value: ang_imp })
         handoff = velocity
         handoff_spin = spin
     }
@@ -134,13 +150,13 @@ priv fn drive_body(
     let f = scale3(add3(scale3(sub3(end, body_pose.translation), k), scale3(sub3(v, velocity), c)), body_mass * gain)
     let r = scale3(add3(scale3(turn_vector(body_pose.rotation, target), twist), scale3(sub3(w, spin), brake)), gain)
     let force = limited3(f, force_limit)
-    let torque = limited3(body_inertia_world(physics, body_id, r), torque_limit)
+    let torque = limited3(body_inertia_world_api<T, P>(physics, body_id, r), torque_limit)
     if gain > 0.0f32 {
-        physics.apply(body_id, .Force { value: force })
-        physics.apply(body_id, .Torque { value: torque })
+        physics.phys_apply(body_id, .Force { value: force })
+        physics.phys_apply(body_id, .Torque { value: torque })
     }
 
-    if drives.remove(body_id) is .Some(drv) {
+    drives.with_val_mut(didx, |mut drv: DriveComponent| {
         drv.reaction = reaction
         drv.violation = violation
         drv.handoff = handoff
@@ -152,21 +168,20 @@ priv fn drive_body(
         drv.previous = target
         drv.ready = true
         drv.source_tick = tick
-        let _ = drives.insert(body_id.clone(), move drv)
-    }
+    })
 }
 
 @deterministic
-priv fn clearance_check(
+priv fn clearance_check_api<T, P: AnimPhysicsApi<T>>(
     mut puppet: PuppetComponent,
     root_body_id: str,
-    physics: AnimPhysics,
-    terrain: AnimTerrain,
+    physics: P,
+    terrain: T,
 ) -> u32 {
-    let .Some(body_pose) = physics.pose_view(root_body_id) else { return 1u32 }
+    let .Some(body_pose) = physics.phys_body_pose(root_body_id) else { return 1u32 }
     let radius = puppet.clearance[0u64]; let half = puppet.clearance[1u64]; let raise = puppet.clearance[2u64]
     let layer = puppet.world_mask
-    let .Some(floor) = physics.query_ray(
+    let .Some(floor) = physics.phys_query_ray(
         terrain,
         add3(body_pose.translation, [0.0f32, 0.18f32, 0.0f32]),
         [0.0f32, -1.0f32, 0.0f32],
@@ -177,7 +192,8 @@ priv fn clearance_check(
     ) else { return 1u32 }
     if floor.normal[1u64] < 0.67f32 { return 1u32 }
     let contact = add3(floor.point, [0.0f32, raise, 0.0f32])
-    if physics.query_overlap_capsule(
+    if physics.phys_query_overlap_capsule(
+        terrain,
         radius, half, add3(floor.point, [0.0f32, radius + half + 0.025f32, 0.0f32]),
         layer, .Some(root_body_id.clone()),
     ) {
@@ -200,6 +216,57 @@ priv fn clearance_check(
 
 /// Pre-physics puppet PD actuation and momentum handoff.
 @deterministic
+pub fn physical_update_pre_physics_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    tick: u32,
+    dt: f32,
+    puppets: pe_codec.SortedMap<PuppetComponent>,
+    mut drives: pe_codec.SortedMap<DriveComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut physics: P,
+    poses: S,
+) fails { AnimError } {
+    for ki in 0u64..puppets.len() {
+        let .Some(pid_v) = puppets.key_at(ki) else { continue }
+        let puppet_id = pid_v.to_owned()
+        let puppet = puppets.val(ki)
+        if !validate_puppet_bodies_api<T, P, S>(puppet_id, puppet, drives, physics, poses) {
+            fail anim_err("Puppet ${puppet_id}: invalid dynamic Drive body configuration")
+        }
+        let .Some(frame) = actor_pose_api<T, P, S>(puppet_id, physics, poses) else {
+            fail anim_err("Puppet ${puppet_id}: missing actor pose")
+        }
+        let progress = if puppet.span == 0u32 {
+            1.0f32
+        } else {
+            smooth(sat_sub_u32(tick, puppet.start).to_f32() / puppet.span.to_f32())
+        }
+        let n = puppet.count.to_u64()
+        for index in 0u64..n {
+            let .Some(body_id_v) = puppet.bodies[index] else { continue }
+            if body_id_v.is_empty() { continue }
+            let body_id = body_id_v.clone()
+            let enter = puppet.start == tick && !puppet.body_prior(index) && puppet.body_active(index)
+            let (cur_weight, cur_init) = match drives.get_view(body_id) {
+                .Some(d) => (d.weight, d.initial)
+                .None => (0.0f32, 0.0f32)
+            }
+            let weight = if puppet.mode == 3u32 || puppet.mode == 5u32 {
+                cur_weight
+            } else {
+                let blend = if puppet.body_active(index) { puppet.strength } else { 0.0f32 }
+                saturate(cur_init + (blend - cur_init) * progress)
+            }
+            drive_body_api<T, P, S>(
+                puppet_id, puppet, body_id, frame, tick, weight, enter, dt,
+                mut drives, rigs, postures, pose_cache, mut physics, poses,
+            )?
+        }
+    }
+}
+
+@deterministic
 pub fn physical_update_pre_physics(
     tick: u32,
     dt: f32,
@@ -211,42 +278,77 @@ pub fn physical_update_pre_physics(
     mut physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
-    let keys = puppets.keys_cloned()
-    for ki in 0u64..keys.len() {
-        let puppet_id = keys[ki]
-        let .Some(puppet) = puppets.get_view(puppet_id) else { continue }
-        if !validate_puppet_bodies(puppet_id, puppet, drives, physics, poses) {
-            fail anim_err("Puppet ${puppet_id}: invalid dynamic Drive body configuration")
-        }
-        let .Some(frame) = actor_pose(puppet_id, physics, poses) else {
-            fail anim_err("Puppet ${puppet_id}: missing actor pose")
-        }
-        let progress = if puppet.span == 0u32 {
-            1.0f32
-        } else {
-            smooth(sat_sub_u32(tick, puppet.start).to_f32() / puppet.span.to_f32())
-        }
-        let n = puppet.count.to_u64()
-        for index in 0u64..n {
-            let .Some(body_id) = opt_str_nonempty(puppet.bodies[index]) else { continue }
-            let enter = puppet.start == tick && !puppet.body_prior(index) && puppet.body_active(index)
-            let cur_weight = match drives.get_view(body_id) { .Some(d) => d.weight, .None => 0.0f32 }
-            let cur_init = match drives.get_view(body_id) { .Some(d) => d.initial, .None => 0.0f32 }
-            let weight = if puppet.mode == 3u32 || puppet.mode == 5u32 {
-                cur_weight
-            } else {
-                let blend = if puppet.body_active(index) { puppet.strength } else { 0.0f32 }
-                saturate(cur_init + (blend - cur_init) * progress)
-            }
-            drive_body(
-                puppet_id, puppet, body_id, frame, tick, weight, enter, dt,
-                mut drives, rigs, postures, pose_cache, mut physics, poses,
-            )?
-        }
-    }
+    physical_update_pre_physics_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, dt, puppets, mut drives, rigs, postures, pose_cache, mut physics, poses,
+    )?
 }
 
 /// Post-physics recovery clearance and solved physical body capture.
+@deterministic
+pub fn physical_update_post_physics_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    tick: u32,
+    mut puppets: pe_codec.SortedMap<PuppetComponent>,
+    mut drives: pe_codec.SortedMap<DriveComponent>,
+    physics: P,
+    terrain: T,
+    poses: S,
+) fails { AnimError } {
+    for ki in 0u64..puppets.len() {
+        let .Some(pid_v) = puppets.key_at(ki) else { continue }
+        let puppet_id = pid_v.to_owned()
+        if !validate_puppet_bodies_api<T, P, S>(puppet_id, puppets.val(ki), drives, physics, poses) {
+            fail anim_err("Puppet ${puppet_id}: invalid dynamic Drive body configuration")
+        }
+        puppets.with_val_mut(ki, |mut puppet: PuppetComponent| {
+            let n = puppet.count.to_u64()
+            let progress = if puppet.span == 0u32 {
+                1.0f32
+            } else {
+                smooth(sat_sub_u32(tick, puppet.start).to_f32() / puppet.span.to_f32())
+            }
+            let mode = puppet.mode
+            let recovery: u32 = 0u32
+            if mode == 3u32 {
+                let root_body = match opt_str_nonempty(puppet.bodies[puppet.root.to_u64()]) { .Some(s) => s, .None => "" }
+                recovery = clearance_check_api<T, P>(mut puppet, root_body, physics, terrain)
+                puppet.blocked = recovery
+                if recovery == 0u32 {
+                    puppet.mode = 4u32
+                    puppet.owner = 2u32
+                    puppet.start = tick
+                    puppet.clear_mask()
+                } else {
+                    puppet.mode = 5u32
+                }
+            }
+            for index in 0u64..n {
+                let .Some(body_id) = puppet.bodies[index] else { continue }
+                if body_id.is_empty() { continue }
+                let .Some(b) = physics.phys_body_pose(body_id) else { continue }
+                if drives.index_of(body_id) is .Some(didx) {
+                    drives.with_val_mut(didx, |mut drv: DriveComponent| {
+                        let weight = drv.weight
+                        if mode == 3u32 && recovery == 0u32 {
+                            drv.frozen = b.translation
+                            drv.held = b.rotation
+                        }
+                        let target = if mode == 4u32 { drv.frozen } else { b.translation }
+                        let rotation = if mode == 4u32 { drv.held } else { b.rotation }
+                        drv.solved = lerp3(drv.animated, target, weight)
+                        drv.rotation = qmix(drv.previous, rotation, weight)
+                    })
+                }
+            }
+            puppet.sample_tick = tick
+            puppet.transition = progress
+            if (mode == 4u32 || (mode == 1u32 && !puppet.any_active())) && progress == 1.0f32 {
+                puppet.mode = 0u32
+                puppet.owner = 0u32
+            }
+        })
+    }
+}
+
 @deterministic
 pub fn physical_update_post_physics(
     tick: u32,
@@ -256,62 +358,117 @@ pub fn physical_update_post_physics(
     terrain: AnimTerrain,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
-    let keys = puppets.keys_cloned()
-    for ki in 0u64..keys.len() {
-        let puppet_id = keys[ki]
-        let .Some(puppet) = puppets.remove(puppet_id) else { continue }
-        if !validate_puppet_bodies(puppet_id, puppet, drives, physics, poses) {
-            let _ = puppets.insert(puppet_id.clone(), move puppet)
-            fail anim_err("Puppet ${puppet_id}: invalid dynamic Drive body configuration")
-        }
-        let n = puppet.count.to_u64()
-        let progress = if puppet.span == 0u32 {
-            1.0f32
-        } else {
-            smooth(sat_sub_u32(tick, puppet.start).to_f32() / puppet.span.to_f32())
-        }
-        let mode = puppet.mode
-        let recovery: u32 = 0u32
-        if mode == 3u32 {
-            let root_body = match opt_str_nonempty(puppet.bodies[puppet.root.to_u64()]) { .Some(s) => s, .None => "" }
-            recovery = clearance_check(mut puppet, root_body, physics, terrain)
-            puppet.blocked = recovery
-            if recovery == 0u32 {
-                puppet.mode = 4u32
-                puppet.owner = 2u32
-                puppet.start = tick
-                puppet.clear_mask()
-            } else {
-                puppet.mode = 5u32
-            }
-        }
-        for index in 0u64..n {
-            let .Some(body_id) = opt_str_nonempty(puppet.bodies[index]) else { continue }
-            let .Some(b) = physics.pose_view(body_id) else { continue }
-            if drives.remove(body_id) is .Some(drv) {
-                let weight = drv.weight
-                if mode == 3u32 && recovery == 0u32 {
-                    drv.frozen = b.translation
-                    drv.held = b.rotation
-                }
-                let target = if mode == 4u32 { drv.frozen } else { b.translation }
-                let rotation = if mode == 4u32 { drv.held } else { b.rotation }
-                drv.solved = lerp3(drv.animated, target, weight)
-                drv.rotation = qmix(drv.previous, rotation, weight)
-                let _ = drives.insert(body_id.clone(), move drv)
-            }
-        }
-        puppet.sample_tick = tick
-        puppet.transition = progress
-        if (mode == 4u32 || (mode == 1u32 && !puppet.any_active())) && progress == 1.0f32 {
-            puppet.mode = 0u32
-            puppet.owner = 0u32
-        }
-        let _ = puppets.insert(puppet_id.clone(), move puppet)
-    }
+    physical_update_post_physics_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        tick, mut puppets, mut drives, physics, terrain, poses,
+    )?
 }
 
 /// Project active physical `Puppet`/`Drive` bodies onto solved `Posture` joints with cone clamping.
+@deterministic
+pub fn physical_project_all_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    puppets: pe_codec.SortedMap<PuppetComponent>,
+    mut drives: pe_codec.SortedMap<DriveComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    mut postures: pe_codec.SortedMap<PostureComponent>,
+    physics: P,
+    poses: S,
+) -> pe_codec.SortedMap<u32> fails { AnimError } {
+    let driven_counts = pe_codec.SortedMap.new<u32>()
+    for ki in 0u64..puppets.len() {
+        let .Some(aid_v) = puppets.key_at(ki) else { continue }
+        let actor_id = aid_v.to_owned()
+        let puppet = puppets.val(ki)
+        if puppet.count == 0u32 || puppet.mode == 0u32 { continue }
+        let .Some(pidx) = postures.index_of(actor_id) else { continue }
+        let rig_joints: u64 = match postures.val(pidx).rig {
+            .Some(rid) => if rid.is_empty() { 0u64 } else { match rigs.get_view(rid) { .Some(r) => r.joints.to_u64(), .None => 0u64 } }
+            .None => 0u64
+        }
+        let count = if rig_joints < MAX_RIG_JOINTS { rig_joints } else { MAX_RIG_JOINTS }
+        if count == 0u64 || postures.val(pidx).achieved.len() < count || postures.val(pidx).orientation.len() < count {
+            continue
+        }
+        let frame = match actor_pose_api<T, P, S>(actor_id, physics, poses) { .Some(ap) => ap, .None => ActorPose.identity() }
+        let n_raw = if puppet.count.to_u64() < MAX_PUPPET_BODIES { puppet.count.to_u64() } else { MAX_PUPPET_BODIES }
+        let n = if n_raw < puppet.bodies.len() { n_raw } else { puppet.bodies.len() }
+        let by_joint = Vec.with_capacity<Option<str>>(count)
+        for _ in 0u64..count { by_joint.push(.None) }
+        for i in 0u64..n {
+            let .Some(body_id) = puppet.bodies[i] else { continue }
+            if body_id.is_empty() { continue }
+            let .Some(drv) = drives.get_view(body_id) else { continue }
+            let j = drv.joint.to_u64()
+            if j >= count || by_joint[j].is_some() {
+                fail anim_err("Puppet ${actor_id}: duplicate or invalid Drive joint ${j}")
+            }
+            by_joint[j] = .Some(body_id.clone())
+        }
+
+        let res = postures.with_val_mut(pidx, |mut posture: PostureComponent| -> Result<u32, AnimError> {
+            let old = clone_vec_v4(posture.achieved.view_of())
+            let basis = clone_vec_v4(posture.orientation.view_of())
+            let active: u32 = 0u32
+            let owned = Vec.filled<bool>(count, false)
+            for j in 0u64..count {
+                let link = posture.achieved[j][3u64].to_u64()
+                if link > 0u64 && owned[link - 1u64] {
+                    let k = link - 1u64
+                    let turn_q = qmul(posture.orientation[k], qinv(basis[k]))
+                    let here = add3(xyz(posture.achieved[k]), rot3(turn_q, sub3(xyz(old[j]), xyz(old[k]))))
+                    posture.achieved[j] = row(here, posture.achieved[j][3u64])
+                    posture.orientation[j] = qmul(turn_q, basis[j])
+                    owned[j] = true
+                }
+                let .Some(body_id) = by_joint[j] else { continue }
+                if body_id.is_empty() { continue }
+                let .Some(didx) = drives.index_of(body_id) else { continue }
+                let drv_v = drives.val(didx)
+                let drv_weight = drv_v.weight
+                if drv_weight <= 0.0f32 { continue }
+                let drv_frozen = drv_v.frozen
+                let drv_held = drv_v.held
+                let drv_offset = drv_v.offset
+                let drv_joint_rotation = drv_v.joint_rotation
+                let drv_rest = drv_v.rest
+                let drv_cone0 = drv_v.cone[0u64]
+                let drv_rel = opt_str_nonempty(drv_v.relative_to)
+                let .Some(body_pose) = physics.phys_body_pose(body_id) else {
+                    return .Err(anim_err("Puppet ${actor_id}: missing physics pose for ${body_id}"))
+                }
+                let at = if puppet.mode == 4u32 { drv_frozen } else { body_pose.translation }
+                let direction = if puppet.mode == 4u32 { drv_held } else { body_pose.rotation }
+                let origin = add3(at, rot3(direction, drv_offset))
+                let turn_q = qmul(direction, drv_joint_rotation)
+                let desired = qmix(posture.orientation[j], qmul(qinv(frame.rotation.to_array()), turn_q), drv_weight)
+                if drv_rel is .Some(parent_id) && link > 0u64 {
+                    let k = link - 1u64
+                    let parent_ok = match by_joint[k] { .Some(s) => s == parent_id, .None => false }
+                    if !parent_ok {
+                        return .Err(anim_err("Puppet ${actor_id}: relativeTo parent ${parent_id} mismatch at joint ${j}"))
+                    }
+                    let parent_joint_rot = match drives.get_view(parent_id) { .Some(p) => p.joint_rotation, .None => IDENTITY }
+                    let parent_body = qmul(posture.orientation[k], qinv(parent_joint_rot))
+                    let neutral = qmul(qmul(parent_body, drv_rest), drv_joint_rotation)
+                    let (solved, hit) = clamp_swing_quat(neutral, desired, drv_cone0)
+                    posture.orientation[j] = solved
+                    drives.with_val_mut(didx, |mut d_mut: DriveComponent| { d_mut.projected = hit })
+                } else {
+                    posture.achieved[j] = row(lerp3(xyz(posture.achieved[j]), frame.local_point(origin), drv_weight), posture.achieved[j][3u64])
+                    posture.orientation[j] = desired
+                }
+                owned[j] = true
+                active += 1u32
+            }
+            .Ok(active)
+        })
+        match res {
+            .Ok(active) => { let _ = driven_counts.insert(actor_id.clone(), active) }
+            .Err(e) => fail e
+        }
+    }
+    driven_counts
+}
+
 @deterministic
 pub fn physical_project_all(
     puppets: pe_codec.SortedMap<PuppetComponent>,
@@ -321,95 +478,154 @@ pub fn physical_project_all(
     physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) -> pe_codec.SortedMap<u32> fails { AnimError } {
-    let driven_counts = pe_codec.SortedMap.new<u32>()
-    let pkeys = puppets.keys_cloned()
-    for ki in 0u64..pkeys.len() {
-        let actor_id = pkeys[ki]
-        let .Some(puppet) = puppets.get_view(actor_id) else { continue }
-        if puppet.count == 0u32 || puppet.mode == 0u32 { continue }
-        let .Some(posture) = postures.remove(actor_id) else { continue }
-        let rig_joints: u64 = match opt_str_nonempty(posture.rig) {
-            .Some(rid) => match rigs.get_view(rid) { .Some(r) => r.joints.to_u64(), .None => 0u64 }
-            .None => 0u64
-        }
-        let count = if rig_joints < MAX_RIG_JOINTS { rig_joints } else { MAX_RIG_JOINTS }
-        if count == 0u64 || posture.achieved.len() < count || posture.orientation.len() < count {
-            let _ = postures.insert(actor_id.clone(), move posture)
-            continue
-        }
-        let frame = match actor_pose(actor_id, physics, poses) { .Some(ap) => ap, .None => ActorPose.identity() }
-        let n_raw = if puppet.count.to_u64() < MAX_PUPPET_BODIES { puppet.count.to_u64() } else { MAX_PUPPET_BODIES }
-        let n = if n_raw < puppet.bodies.len() { n_raw } else { puppet.bodies.len() }
-        let by_joint = Vec.with_capacity<Option<str>>(count)
-        for _ in 0u64..count { by_joint.push(.None) }
-        for i in 0u64..n {
-            let .Some(body_id) = opt_str_nonempty(puppet.bodies[i]) else { continue }
-            let .Some(drv) = drives.get_view(body_id) else { continue }
-            let j = drv.joint.to_u64()
-            if j >= count || by_joint[j].is_some() {
-                let _ = postures.insert(actor_id.clone(), move posture)
-                fail anim_err("Puppet ${actor_id}: duplicate or invalid Drive joint ${j}")
-            }
-            by_joint[j] = .Some(body_id.clone())
-        }
-
-        let old = clone_vec_v4(posture.achieved.view_of())
-        let basis = clone_vec_v4(posture.orientation.view_of())
-        let active: u32 = 0u32
-        let owned = Vec.filled<bool>(count, false)
-        for j in 0u64..count {
-            let link = posture.achieved[j][3u64].to_u64()
-            if link > 0u64 && owned[link - 1u64] {
-                let k = link - 1u64
-                let turn_q = qmul(posture.orientation[k], qinv(basis[k]))
-                let here = add3(xyz(posture.achieved[k]), rot3(turn_q, sub3(xyz(old[j]), xyz(old[k]))))
-                posture.achieved[j] = row(here, posture.achieved[j][3u64])
-                posture.orientation[j] = qmul(turn_q, basis[j])
-                owned[j] = true
-            }
-            let .Some(body_id) = opt_str_nonempty(by_joint[j]) else { continue }
-            let .Some(drv_v) = drives.get_view(body_id) else { continue }
-            let drv = drv_v.clone_comp()
-            if drv.weight <= 0.0f32 { continue }
-            let .Some(body_pose) = physics.pose_view(body_id) else {
-                let _ = postures.insert(actor_id.clone(), move posture)
-                fail anim_err("Puppet ${actor_id}: missing physics pose for ${body_id}")
-            }
-            let at = if puppet.mode == 4u32 { drv.frozen } else { body_pose.translation }
-            let direction = if puppet.mode == 4u32 { drv.held } else { body_pose.rotation }
-            let origin = add3(at, rot3(direction, drv.offset))
-            let turn_q = qmul(direction, drv.joint_rotation)
-            let desired = qmix(posture.orientation[j], qmul(qinv(frame.rotation.to_array()), turn_q), drv.weight)
-            if opt_str_nonempty(drv.relative_to) is .Some(parent_id) && link > 0u64 {
-                let k = link - 1u64
-                let parent_ok = match by_joint[k] { .Some(s) => s == parent_id, .None => false }
-                if !parent_ok {
-                    let _ = postures.insert(actor_id.clone(), move posture)
-                    fail anim_err("Puppet ${actor_id}: relativeTo parent ${parent_id} mismatch at joint ${j}")
-                }
-                let parent_joint_rot = match drives.get_view(parent_id) { .Some(p) => p.joint_rotation, .None => IDENTITY }
-                let parent_body = qmul(posture.orientation[k], qinv(parent_joint_rot))
-                let neutral = qmul(qmul(parent_body, drv.rest), drv.joint_rotation)
-                let (solved, hit) = clamp_swing_quat(neutral, desired, drv.cone[0u64])
-                posture.orientation[j] = solved
-                if drives.remove(body_id) is .Some(d_mut) {
-                    d_mut.projected = hit
-                    let _ = drives.insert(body_id.clone(), move d_mut)
-                }
-            } else {
-                posture.achieved[j] = row(lerp3(xyz(posture.achieved[j]), frame.local_point(origin), drv.weight), posture.achieved[j][3u64])
-                posture.orientation[j] = desired
-            }
-            owned[j] = true
-            active += 1u32
-        }
-        let _ = postures.insert(actor_id.clone(), move posture)
-        let _ = driven_counts.insert(actor_id.clone(), active)
-    }
-    driven_counts
+    physical_project_all_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        puppets, mut drives, rigs, mut postures, physics, poses,
+    )?
 }
 
 /// Handle `physical` and `recover` Psychoscript commands.
+/// Validates ALL arguments before mutating `puppets`/`drives` in place (never removes on error).
+pub fn physical_handle_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    mut puppets: pe_codec.SortedMap<PuppetComponent>,
+    mut drives: pe_codec.SortedMap<DriveComponent>,
+    physics: P,
+    poses: S,
+) -> str fails { AnimError } {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let release = method == "recover"
+    let .Some(pidx) = puppets.index_of(actor) else { return "{\"accepted\":false,\"code\":1}" }
+    let pup_v = puppets.val(pidx)
+    if !validate_puppet_bodies_api<T, P, S>(actor, pup_v, drives, physics, poses) {
+        return "{\"accepted\":false,\"code\":1}"
+    }
+    let before_mask = pup_v.mask
+    let before_words = clone_vec_u64(pup_v.mask_words.view_of())
+    let n = pup_v.count.to_u64()
+    let pup_owner = pup_v.owner
+    let pup_root = pup_v.root.to_u64()
+
+    let ticks = match json_get_some(args, "ticks") {
+        .Some(v) => json_parse_u32(v, "ticks")?
+        .None => if release { 30u32 } else { 6u32 }
+    }
+    if ticks > 600u32 || (release && ticks < 2u32) {
+        fail anim_err("character-animation.${method}: ticks out of bounds")
+    }
+
+    if release {
+        if pup_owner != 1u32 {
+            return "{\"accepted\":false,\"code\":2}"
+        }
+        puppets.with_val_mut_arg(pidx, move before_words, |mut puppet: PuppetComponent, move bw: Vec<u64>| {
+            puppet.mode = 3u32
+            for i in 0u64..n {
+                if puppet.bodies[i] is .Some(body_id) && !body_id.is_empty() {
+                    if drives.index_of(body_id) is .Some(didx) {
+                        drives.with_val_mut(didx, |mut drv: DriveComponent| { drv.initial = drv.weight })
+                    }
+                }
+            }
+            puppet.prior = before_mask
+            puppet.prior_words = move bw
+            puppet.start = tick
+            puppet.span = ticks
+        })
+        return "{\"accepted\":true,\"code\":0}"
+    }
+
+    let strength = match json_get_some(args, "strength") { .Some(v) => json_parse_f32(v, "strength")?, .None => 1.0f32 }
+    let linear = match json_get(args, "linear") { .Some(v) => json_parse_v3(v, "physical.linear")?, .None => ZERO_V3 }
+    let angular = match json_get(args, "angular") { .Some(v) => json_parse_v3(v, "physical.angular")?, .None => ZERO_V3 }
+    if !std.f32.is_finite(strength) || strength < 0.0f32 || strength > 1.0f32
+        || std.f32.abs(linear[0u64]) > 200.0f32 || std.f32.abs(linear[1u64]) > 200.0f32 || std.f32.abs(linear[2u64]) > 200.0f32
+        || std.f32.abs(angular[0u64]) > 200.0f32 || std.f32.abs(angular[1u64]) > 200.0f32 || std.f32.abs(angular[2u64]) > 200.0f32
+    {
+        fail anim_err("character-animation.physical: parameter out of bounds")
+    }
+    let all_flag = match json_get_some(args, "all") { .Some(.Bool { value }) => value, _ => false }
+    let has_bodies = false
+    let bodies_list = Vec.new<u32>()
+    if json_get_some(args, "bodies") is .Some(bv) {
+        has_bodies = true
+        bodies_list = json_parse_vec_u32(bv, "physical.bodies")?
+    }
+    let words_len = (n + 63u64) / 64u64
+    let words = Vec.filled<u64>(words_len, 0u64)
+    let use_words = n > 32u64 || all_flag || has_bodies
+    if all_flag {
+        for idx in 0u64..n { words[idx / 64u64] = words[idx / 64u64] | (1u64 << (idx % 64u64)) }
+    } else if has_bodies {
+        for bi in 0u64..bodies_list.len() {
+            let idx = bodies_list[bi].to_u64()
+            if idx >= n {
+                return "{\"accepted\":false,\"code\":3}"
+            }
+            words[idx / 64u64] = words[idx / 64u64] | (1u64 << (idx % 64u64))
+        }
+    } else {
+        let mask_u64 = match json_get_some(args, "mask") { .Some(v) => json_parse_u64(v, "mask")?, .None => 0u64 }
+        if mask_u64 > 4294967295u64 {
+            return "{\"accepted\":false,\"code\":3}"
+        }
+        let mask = mask_u64.to_u32()
+        let full_mask_u32 = if n >= 32u64 { 4294967295u32 } else { (1u32 << n.to_u32()) - 1u32 }
+        if mask > full_mask_u32 {
+            return "{\"accepted\":false,\"code\":3}"
+        }
+        words[0u64] = mask.to_u64()
+        use_words = false
+    }
+
+    let root_active = (words[pup_root / 64u64] & (1u64 << (pup_root % 64u64))) != 0u64
+    let any_active = for wi in 0u64..words.len() {
+        if words[wi] != 0u64 { break true }
+    } else { false }
+    let all_active = for idx in 0u64..n {
+        if (words[idx / 64u64] & (1u64 << (idx % 64u64))) == 0u64 { break false }
+    } else { true }
+
+    if (any_active && strength <= 0.0f32) || (root_active && (!all_active || strength < 1.0f32)) {
+        return "{\"accepted\":false,\"code\":4}"
+    }
+    if pup_owner == 1u32 && !root_active {
+        return "{\"accepted\":false,\"code\":5}"
+    }
+    let full = root_active
+    puppets.with_val_mut_arg(
+        pidx,
+        (move words, move before_words),
+        |mut puppet: PuppetComponent, move pair: (Vec<u64>, Vec<u64>)| {
+            let (ws, bw) = pair
+            if use_words {
+                puppet.set_mask_words(move ws)
+            } else {
+                puppet.set_mask_u32(ws[0u64].to_u32())
+            }
+            puppet.strength = strength
+            puppet.owner = if full { 1u32 } else { 0u32 }
+            puppet.mode = if full { 2u32 } else { 1u32 }
+            puppet.blocked = 0u32
+            puppet.linear = linear
+            puppet.angular = angular
+            for i in 0u64..n {
+                if puppet.bodies[i] is .Some(body_id) && !body_id.is_empty() {
+                    if drives.index_of(body_id) is .Some(didx) {
+                        drives.with_val_mut(didx, |mut drv: DriveComponent| { drv.initial = drv.weight })
+                    }
+                }
+            }
+            puppet.prior = before_mask
+            puppet.prior_words = move bw
+            puppet.start = tick
+            puppet.span = ticks
+        },
+    )
+    "{\"accepted\":true,\"code\":0}"
+}
+
 pub fn physical_handle_command(
     method: str,
     args: std.json.Value,
@@ -419,126 +635,9 @@ pub fn physical_handle_command(
     physics: AnimPhysics,
     poses: pe_codec.SortedMap<AnimPresentation>,
 ) -> str fails { AnimError } {
-    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
-    let release = method == "recover"
-    let .Some(puppet) = puppets.remove(actor) else { return "{\"accepted\":false,\"code\":1}" }
-    if !validate_puppet_bodies(actor, puppet, drives, physics, poses) {
-        let _ = puppets.insert(actor.clone(), move puppet)
-        return "{\"accepted\":false,\"code\":1}"
-    }
-    let before_mask = puppet.mask
-    let before_words = clone_vec_u64(puppet.mask_words.view_of())
-    let n = puppet.count.to_u64()
-    let ticks = match json_get(args, "ticks") {
-        .Some(v) => json_parse_u32(v, "ticks")?
-        .None => if release { 30u32 } else { 6u32 }
-    }
-    if ticks > 600u32 || (release && ticks < 2u32) {
-        let _ = puppets.insert(actor.clone(), move puppet)
-        fail anim_err("character-animation.${method}: ticks out of bounds")
-    }
-
-    if release {
-        if puppet.owner != 1u32 {
-            let _ = puppets.insert(actor.clone(), move puppet)
-            return "{\"accepted\":false,\"code\":2}"
-        }
-        puppet.mode = 3u32
-    } else {
-        let strength = match json_get(args, "strength") { .Some(v) => json_parse_f32(v, "strength")?, .None => 1.0f32 }
-        let linear = match json_get(args, "linear") { .Some(v) => json_parse_v3(v, "physical.linear")?, .None => ZERO_V3 }
-        let angular = match json_get(args, "angular") { .Some(v) => json_parse_v3(v, "physical.angular")?, .None => ZERO_V3 }
-        if !std.f32.is_finite(strength) || strength < 0.0f32 || strength > 1.0f32
-            || std.f32.abs(linear[0u64]) > 200.0f32 || std.f32.abs(linear[1u64]) > 200.0f32 || std.f32.abs(linear[2u64]) > 200.0f32
-            || std.f32.abs(angular[0u64]) > 200.0f32 || std.f32.abs(angular[1u64]) > 200.0f32 || std.f32.abs(angular[2u64]) > 200.0f32
-        {
-            let _ = puppets.insert(actor.clone(), move puppet)
-            fail anim_err("character-animation.physical: parameter out of bounds")
-        }
-        let all_flag = match json_get(args, "all") { .Some(.Bool { value }) => value, _ => false }
-        let has_bodies = false
-        let bodies_list = Vec.new<u32>()
-        if json_get(args, "bodies") is .Some(bv) {
-            if !(bv is .Null) {
-                has_bodies = true
-                bodies_list = json_parse_vec_u32(bv, "physical.bodies")?
-            }
-        }
-        let words_len = (n + 63u64) / 64u64
-        let words = Vec.filled<u64>(words_len, 0u64)
-        let use_words = n > 32u64 || all_flag || has_bodies
-        if all_flag {
-            for idx in 0u64..n { words[idx / 64u64] = words[idx / 64u64] | (1u64 << (idx % 64u64)) }
-        } else if has_bodies {
-            for bi in 0u64..bodies_list.len() {
-                let idx = bodies_list[bi].to_u64()
-                if idx >= n {
-                    let _ = puppets.insert(actor.clone(), move puppet)
-                    return "{\"accepted\":false,\"code\":3}"
-                }
-                words[idx / 64u64] = words[idx / 64u64] | (1u64 << (idx % 64u64))
-            }
-        } else {
-            let mask_u64 = match json_get(args, "mask") { .Some(v) => json_parse_u64(v, "mask")?, .None => 0u64 }
-            if mask_u64 > 4294967295u64 {
-                let _ = puppets.insert(actor.clone(), move puppet)
-                return "{\"accepted\":false,\"code\":3}"
-            }
-            let mask = mask_u64.to_u32()
-            let full_mask_u32 = if n >= 32u64 { 4294967295u32 } else { (1u32 << n.to_u32()) - 1u32 }
-            if mask > full_mask_u32 {
-                let _ = puppets.insert(actor.clone(), move puppet)
-                return "{\"accepted\":false,\"code\":3}"
-            }
-            words[0u64] = mask.to_u64()
-            use_words = false
-        }
-
-        let root_idx = puppet.root.to_u64()
-        let root_active = (words[root_idx / 64u64] & (1u64 << (root_idx % 64u64))) != 0u64
-        let any_active = for wi in 0u64..words.len() {
-            if words[wi] != 0u64 { break true }
-        } else { false }
-        let all_active = for idx in 0u64..n {
-            if (words[idx / 64u64] & (1u64 << (idx % 64u64))) == 0u64 { break false }
-        } else { true }
-
-        if (any_active && strength <= 0.0f32) || (root_active && (!all_active || strength < 1.0f32)) {
-            let _ = puppets.insert(actor.clone(), move puppet)
-            return "{\"accepted\":false,\"code\":4}"
-        }
-        if puppet.owner == 1u32 && !root_active {
-            let _ = puppets.insert(actor.clone(), move puppet)
-            return "{\"accepted\":false,\"code\":5}"
-        }
-        let full = root_active
-        if use_words {
-            puppet.set_mask_words(move words)
-        } else {
-            puppet.set_mask_u32(words[0u64].to_u32())
-        }
-        puppet.strength = strength
-        puppet.owner = if full { 1u32 } else { 0u32 }
-        puppet.mode = if full { 2u32 } else { 1u32 }
-        puppet.blocked = 0u32
-        puppet.linear = linear
-        puppet.angular = angular
-    }
-
-    for i in 0u64..n {
-        if opt_str_nonempty(puppet.bodies[i]) is .Some(body_id) {
-            if drives.remove(body_id) is .Some(drv) {
-                drv.initial = drv.weight
-                let _ = drives.insert(body_id.clone(), move drv)
-            }
-        }
-    }
-    puppet.prior = before_mask
-    puppet.prior_words = move before_words
-    puppet.start = tick
-    puppet.span = ticks
-    let _ = puppets.insert(actor.clone(), move puppet)
-    "{\"accepted\":true,\"code\":0}"
+    physical_handle_command_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+        method, args, tick, mut puppets, mut drives, physics, poses,
+    )?
 }
 
 /// Handle `physicalState` Psychoscript query.

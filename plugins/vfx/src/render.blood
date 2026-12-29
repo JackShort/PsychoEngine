@@ -14,6 +14,27 @@ pub const VFX_LOOKS_WORDS: u64 = 200u64 * PLAN_EMITTERS + 4u64 * 208u64 // 4032 
 pub const VFX_SURFACES_VEC4S: u64 = (PLAN_EMITTERS / 4u64) + PLAN_EMITTERS * (DECAL_FILTER_LIMIT / 4u64) // 516 vec4u = 8256 B
 pub const VFX_DEFAULT_MESH_VERTICES: u32 = 24u32 // 8-triangle octahedron default
 pub const PARTICLE_ORDER_STRETCH: u32 = 2048u32
+pub const VFX_MAX_STORAGE_BUFFER_BINDING_SIZE: u64 = 134_217_728u64 // 128 MiB WebGPU guaranteed minimum
+pub const VFX_MAX_WORKGROUPS_PER_DIM: u32 = 65_535u32              // WebGPU guaranteed minimum
+
+/// Computes the hardware-safe upper bound on GPU particle slots matching `render.rs::max_gpu_slots`.
+@deterministic
+pub fn vfx_max_gpu_slots(inst_cap: u32) -> u32 {
+    let max_storage = VFX_MAX_STORAGE_BUFFER_BINDING_SIZE
+    let by_particle = max_storage / 64u64
+    let max_words_bits = max_storage / (VFX_BIN_COUNT * 2u64 * 4u64)
+    let ic = if inst_cap > 1u32 { inst_cap.to_u64() } else { 1u64 }
+    let max_words_trails = max_storage / (ic * 4u64)
+    let mw = if max_words_bits < max_words_trails { max_words_bits } else { max_words_trails }
+    let by_words = mw * 32u64
+    let by_dispatch = VFX_MAX_WORKGROUPS_PER_DIM.to_u64() * 64u64
+    let by_layers: u64 = (0xffff_ffffu32 / 3u32).to_u64()
+    let m1 = if by_particle < by_words { by_particle } else { by_words }
+    let m2 = if m1 < by_dispatch { m1 } else { by_dispatch }
+    let m3 = if m2 < by_layers { m2 } else { by_layers }
+    let m4 = if m3 < PLAN_MAX_SLOTS.to_u64() { m3 } else { PLAN_MAX_SLOTS.to_u64() }
+    if m4 > 1u64 { m4.to_u32() } else { 1u32 }
+}
 
 // ============================================================================
 // 16 Compile-Time Verified GPU Uniform & Storage Structs (100% WGSL Lockstep)
@@ -757,10 +778,13 @@ pub fn VfxRenderInst.ensure_capacities(
     let p2_inst = next_pow2_u32(clamped_inst)
     let new_inst = if p2_inst > max_inst { max_inst } else if p2_inst > inst.instance_capacity { p2_inst } else { inst.instance_capacity }
 
+    let hw_max = vfx_max_gpu_slots(new_inst)
     let min_slots = PLAN_SLOTS.to_u32()
-    let clamped_slots = if required_slots < min_slots { min_slots } else if required_slots > PLAN_MAX_SLOTS { PLAN_MAX_SLOTS } else { required_slots }
-    let p2_slots = next_pow2_u32(clamped_slots)
-    let new_slots = if p2_slots > PLAN_MAX_SLOTS { PLAN_MAX_SLOTS } else if p2_slots > inst.slot_capacity { p2_slots } else { inst.slot_capacity }
+    let clamped_req = if required_slots < min_slots { min_slots } else { required_slots }
+    let clamped_slots = if clamped_req > hw_max { hw_max } else { clamped_req }
+    let p2_slots = if clamped_slots > 0x8000_0000u32 { hw_max } else { next_pow2_u32(clamped_slots) }
+    let target_slots = if p2_slots > hw_max { hw_max } else { p2_slots }
+    let new_slots = if target_slots > inst.slot_capacity { target_slots } else { inst.slot_capacity }
 
     let grow_slots = new_slots > inst.slot_capacity
     let grow_inst = new_inst > inst.instance_capacity
@@ -1377,7 +1401,8 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             let m1 = if members_len > trails_len { members_len } else { trails_len }
             let m2 = if m1 > indices_len { m1 } else { indices_len }
             let reset_elems = if m2 > VFX_COUNTER_WORDS.to_u32() { m2 } else { VFX_COUNTER_WORDS.to_u32() }
-            let reset_groups = (reset_elems + 63u32) / 64u32
+            let raw_reset_groups = (reset_elems + 63u32) / 64u32
+            let reset_groups = if raw_reset_groups > VFX_MAX_WORKGROUPS_PER_DIM { VFX_MAX_WORKGROUPS_PER_DIM } else { raw_reset_groups }
 
             enc.set_compute_pipeline(inst.reset_pipe)
             enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.reset_bg, empty_dyn)

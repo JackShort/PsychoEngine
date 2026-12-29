@@ -207,9 +207,9 @@ pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { 
 }
 
 priv fn method_takes_effect_input(method: str) -> bool {
-    method == "read" || method == "validate" || method == "report" || method == "baseline"
-        || method == "check" || method == "sheet" || method == "bake" || method == "clip"
-        || method == "publish" || method == "sample" || method == "previewBirth"
+    method == "create" || method == "read" || method == "validate" || method == "report"
+        || method == "baseline" || method == "check" || method == "sheet" || method == "bake"
+        || method == "clip" || method == "publish" || method == "sample" || method == "previewBirth"
         || method == "previewDisplay" || method == "patch" || method == "derive"
         || method == "rebase" || method == "flatten" || method == "diff"
 }
@@ -333,6 +333,40 @@ priv fn collect_scene_vfx_entities(scene_doc: std.json.Value, mut proj: VfxProje
     }
 }
 
+priv fn vfx_check_level_in_game(game: std.json.Value, args: std.json.Value) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(lv_val) = jget(args, "level") else { return .None }
+    if lv_val.is_null() { return .None }
+    let .Some(level_id) = lv_val.as_str() else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "level must be a string" }
+    }
+    let scenes_opt: Option<std.json.Value> = match jget(game, "play") {
+        .Some(pv) => match jget(pv, "levels") {
+            .Some(lv) => jget(lv, "scenes")
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some(scenes) = scenes_opt else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    if !scenes.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(entry) = jget(scenes, level_id) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+    if entry.as_str() is .Some(sn) { return .Some(sn.clone()) }
+    if jget(entry, "scene") is .Some(.Str { value: sn }) { return .Some(sn.clone()) }
+    .Some(level_id.clone())
+}
+
+priv fn jobj_is_empty(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 0u64
+        _ => false
+    }
+}
+
 /// Apply `vfx.configure` or `vfx.clear` transactionally to real project `game.json` via
 /// `AuthorCtx` (`ctx.record`, `ctx.file`, `ctx.write`) AND `ctx.plugin_configs["vfx"]`.
 pub fn apply_vfx_edit_ctx(
@@ -380,14 +414,25 @@ pub fn apply_vfx_edit_ctx(
         let proj = VfxProjectView.default()
         proj.plugin_config_raw = .Some(jclone(cfg_json))
         if game_doc_opt is .Some(gd) {
-            let scene_id = match jget(args, "level") {
+            let level_scene = vfx_check_level_in_game(gd, args)?
+            let default_scene = match jget(gd, "scene") {
                 .Some(.Str { value }) => value.clone()
-                _ => match jget(gd, "scene") {
-                    .Some(.Str { value }) => value.clone()
-                    _ => "main"
+                _ => "main"
+            }
+            let scene_id = match level_scene {
+                .Some(s) => s
+                .None => default_scene.clone()
+            }
+            let scene_txt_opt = ctx.record("scenes/${scene_id}.scene.json")?
+            let resolved_scene_txt: Option<str> = match scene_txt_opt {
+                .Some(t) => .Some(move t)
+                .None => if scene_id != default_scene {
+                    ctx.record("scenes/${default_scene}.scene.json")?
+                } else {
+                    .None
                 }
             }
-            if ctx.record("scenes/${scene_id}.scene.json")? is .Some(scene_txt) {
+            if resolved_scene_txt is .Some(scene_txt) {
                 if (try parse_json_str(scene_txt)) is .Ok(scene_doc) {
                     collect_scene_vfx_entities(scene_doc, mut proj)
                 }
@@ -418,18 +463,22 @@ pub fn apply_vfx_edit_ctx(
         out.put("planVersion", ju32(bundle.compiled.plan.version()))
         out.put("configBytes", ju64(bundle.compiled.plan.encoded_len()))
         out.put("instances", ju64(bundle.auto_instances.len()))
-        out.put("hasSurfaces", jbool(!bundle.compiled.surfaces.is_empty()))
         return out.build()
     }
 
     if op == "vfx.clear" {
         let had_in_game = false
         if game_doc_opt is .Some(gd) {
+            let _ = vfx_check_level_in_game(gd, args)?
             let updated_game = jclone(gd)
             if jget(updated_game, "pluginConfigs") is .Some(pcs) && pcs.is_object() {
                 if jremove(mut pcs, "vfx") {
                     had_in_game = true
-                    jset(mut updated_game, "pluginConfigs", move pcs)
+                    if jobj_is_empty(pcs) {
+                        let _ = jremove(mut updated_game, "pluginConfigs")
+                    } else {
+                        jset(mut updated_game, "pluginConfigs", move pcs)
+                    }
                     ctx.write("game.json", jencode(updated_game))
                 }
             }
@@ -464,7 +513,6 @@ pub fn apply_vfx_edit(mut ctx: pe_plugin.AuthorCtx, op: str, args: std.json.Valu
         out.put("planVersion", ju32(bundle.compiled.plan.version()))
         out.put("configBytes", ju64(bundle.compiled.plan.encoded_len()))
         out.put("instances", ju64(bundle.auto_instances.len()))
-        out.put("hasSurfaces", jbool(!bundle.compiled.surfaces.is_empty()))
         return out.build()
     }
     if op == "vfx.clear" {

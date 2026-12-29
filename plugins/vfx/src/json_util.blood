@@ -4,8 +4,9 @@
 namespace pe_vfx
 
 pub const PLUGIN_ID: str = "vfx"
-pub const SAFE_MAX_U32: u32 = 1_000_000u32
-pub const SAFE_MAX_COUNT: u64 = 1_000_000u64
+pub const PLUGIN_VERSION: str = "0.2.2"
+pub const SAFE_MAX_U32: u32 = 2_147_483_647u32
+pub const SAFE_MAX_COUNT: u64 = 2_147_483_647u64
 pub const HZ: f32 = 60.0f32
 
 /// Unified error type across VFX compiler, simulation, cooking, and baking.
@@ -397,8 +398,67 @@ pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
     if ba.len() < bb.len() { .Less } else if ba.len() > bb.len() { .Greater } else { .Equal }
 }
 
+priv fn number_text_is_float(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { return true }
+    }
+    false
+}
+
+/// Formats an `f64` identically to Rust `serde_json` (`ryu` shortest round-trip):
+/// strips redundant trailing zeros (`0.30` -> `0.3`, `0.10` -> `0.1`), uses fixed
+/// decimal notation for `e-5`, and ensures a decimal point on integral floats (`1.0`).
+priv fn fmt_serde_f64(x: f64) -> str {
+    if x == 0.0f64 {
+        return if (std.f64.to_bits(x) >> 63u64) == 1u64 { "-0.0" } else { "0.0" }
+    }
+    let s = pe_codec.fmt_f64_shortest(x)
+    if s.ends_with("e-5") {
+        let first = if x < 0.0f64 { 1u64 } else { 0u64 }
+        let prefix = if x < 0.0f64 { "-0.0000" } else { "0.0000" }
+        let digits = s[first..s.len() - 3u64].clone().replace(".", "")
+        return "${prefix}${digits}"
+    }
+    if !number_text_is_float(s) { return "${s}.0" }
+    s
+}
+
+/// Normalizes parsed JSON float tokens to `serde_json` (`ryu`) shortest round-trip text
+/// while preserving integer tokens verbatim and retaining object key order.
+priv fn normalize_json_numbers(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let nk = Vec.with_capacity<str>(n)
+            let nv = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                nk.push(keys[i].clone())
+                nv.push(normalize_json_numbers(values[i]))
+            }
+            std.json.Value.Object { keys: move nk.items, values: move nv.items }
+        }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(normalize_json_numbers(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Number { value } => {
+            if number_text_is_float(value.text) {
+                if v.as_f64() is .Some(x) && std.f64.is_finite(x) {
+                    return std.json.Value.Number { value: std.json.Number { text: fmt_serde_f64(x) } }
+                }
+            }
+            std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        }
+        _ => jclone(v)
+    }
+}
+
 /// Canonicalizes a JSON document matching `plugins/vfx/src/cook/mod.rs::canonical`:
-/// object keys sorted lexicographically, integral floats `< 9e15` normalized to integer JSON.
+/// object keys sorted lexicographically, integral floats `< 9e15` normalized to integer JSON,
+/// and non-integral floats formatted via shortest round-trip (`serde_json` / `ryu`).
 pub fn canonical_json(v: std.json.Value) -> std.json.Value {
     match v {
         .Object { keys, values } => {
@@ -429,9 +489,12 @@ pub fn canonical_json(v: std.json.Value) -> std.json.Value {
             std.json.Value.List { items: move out.items }
         }
         .Number { value } => {
-            if v.as_f64() is .Some(x) {
-                if std.f64.is_finite(x) && std.f64.abs(x) < 9.0e15 && std.f64.floor(x) == x {
+            if v.as_f64() is .Some(x) && std.f64.is_finite(x) {
+                if std.f64.abs(x) < 9.0e15 && std.f64.floor(x) == x {
                     return std.json.Value.from_i64(x.to_i64())
+                }
+                if number_text_is_float(value.text) {
+                    return std.json.Value.Number { value: std.json.Number { text: fmt_serde_f64(x) } }
                 }
             }
             std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
@@ -454,9 +517,10 @@ pub fn doc_digest(v: std.json.Value) -> str {
 }
 
 pub fn parse_json_str(text: str) -> std.json.Value fails { VfxError } {
-    std.json.Value.parse(text) catch {
+    let raw = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => fail vfx_err("invalid JSON document")
     }
+    normalize_json_numbers(raw)
 }
 
 pub fn parse_json_bytes(bytes: [u8]) -> std.json.Value fails { VfxError } {
@@ -796,6 +860,8 @@ pub fn decode_png_rgba(bytes: [u8], expected_w: u32, expected_h: u32, opaque: bo
     let bit_depth: u8 = 0u8
     let color_type: u8 = 0u8
     let saw_ihdr = false
+    let saw_idat = false
+    let finished_idat = false
     let saw_iend = false
     let idat = Vec.new<u8>()
     while off + 12u64 <= bytes.len() {
@@ -808,25 +874,47 @@ pub fn decode_png_rgba(bytes: [u8], expected_w: u32, expected_h: u32, opaque: bo
         let calc_crc = crc32_ieee(bytes[off + 4u64..data_end])
         if stored_crc != calc_crc { fail vfx_err("PNG chunk CRC mismatch") }
         if ctype == 0x4948_4452u32 { // IHDR
+            if saw_ihdr || off != 8u64 { fail vfx_err("PNG IHDR must be the first and only header chunk") }
             if len != 13u64 { fail vfx_err("invalid PNG IHDR length") }
             width = read_u32_be(bytes, data_start)
             height = read_u32_be(bytes, data_start + 4u64)
             bit_depth = bytes[data_start + 8u64]
             color_type = bytes[data_start + 9u64]
+            let compression = bytes[data_start + 10u64]
+            let filter_method = bytes[data_start + 11u64]
             let interlace = bytes[data_start + 12u64]
+            if compression != 0u8 { fail vfx_err("invalid PNG IHDR compression method") }
+            if filter_method != 0u8 { fail vfx_err("invalid PNG IHDR filter method") }
             if interlace != 0u8 { fail vfx_err("interlaced PNG not supported") }
             saw_ihdr = true
-        } else if ctype == 0x7452_4e53u32 || ctype == 0x6163_544cu32 { // tRNS or acTL
-            fail vfx_err("each frame must be static 8-bit display sRGB RGB or RGBA")
-        } else if ctype == 0x4944_4154u32 { // IDAT
-            for k in data_start..data_end { idat.push(bytes[k]) }
-        } else if ctype == 0x4945_4e44u32 { // IEND
-            saw_iend = true
-            break
+        } else {
+            if !saw_ihdr { fail vfx_err("PNG chunk appeared before IHDR") }
+            if ctype == 0x7452_4e53u32 || ctype == 0x6163_544cu32 { // tRNS or acTL
+                fail vfx_err("each frame must be static 8-bit display sRGB RGB or RGBA")
+            } else if ctype == 0x4944_4154u32 { // IDAT
+                if finished_idat { fail vfx_err("non-consecutive PNG IDAT chunks") }
+                saw_idat = true
+                for k in data_start..data_end { idat.push(bytes[k]) }
+            } else if ctype == 0x4945_4e44u32 { // IEND
+                if len != 0u64 { fail vfx_err("invalid PNG IEND length") }
+                if !saw_idat { fail vfx_err("PNG missing IDAT chunk") }
+                if data_end + 4u64 != bytes.len() { fail vfx_err("trailing bytes after PNG IEND") }
+                saw_iend = true
+                off = data_end + 4u64
+                break
+            } else {
+                if saw_idat { finished_idat = true }
+                // Critical chunk check: bit 5 of first byte is 0 for critical chunks.
+                // Only IHDR, PLTE (0x504c_5445), IDAT, and IEND are standard critical chunks.
+                let is_critical = ((ctype >> 24u32) & 0x20u32) == 0u32
+                if is_critical && ctype != 0x504c_5445u32 {
+                    fail vfx_err("unknown critical PNG chunk")
+                }
+            }
         }
         off = data_end + 4u64
     }
-    if !saw_ihdr || !saw_iend { fail vfx_err("incomplete PNG stream") }
+    if !saw_ihdr || !saw_idat || !saw_iend || off != bytes.len() { fail vfx_err("incomplete PNG stream") }
     if width != expected_w || height != expected_h || width.to_u64() * height.to_u64() > 67_108_864u64 {
         fail vfx_err("expected a ${expected_w} by ${expected_h} frame within bake limits")
     }
