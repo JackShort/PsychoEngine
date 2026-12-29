@@ -93,29 +93,79 @@ priv fn piece_bounds(p:MeshPiece,coarse:[art.ModelVertex],original:Option<art.Mo
     (lo.to_array(),hi.to_array())
 }
 
+/// Each short block starts with a 32-bit payload offset and a 64-bit mask
+/// per 64 vertices. art.MorphSpan.delta_at and the renderer read that same
+/// layout. Count after quantization, including normal-only changes.
+priv fn pack_morph(mut out:Vec<art.MorphDelta>,values:[art.MorphDelta],live:u64)->bool {
+    let group=64u64
+    let n=values.len()
+    let groups=(n+group-1)/group
+    if n<group || groups+live>=n {
+        for d in values {out.push(d)}
+        return false
+    }
+    let zero=art.MorphDelta{position:[0i16;3],normal:[0i16;3]}
+    let start=out.len()
+    for _ in 0..groups {out.push(zero)}
+    for g in 0..groups {
+        let offset=out.len()-start
+        let mask=0u64
+        let base=g*group
+        for i in base..std.num.min(n,base+group) {
+            if values[i]!=zero {
+                mask|=1u64<<(i-base)
+                out.push(values[i])
+            }
+        }
+        out[start+g]=art.MorphDelta{
+            position:[offset.to_i16(),(offset>>16u64).to_i16(),mask.to_i16()]
+            normal:[(mask>>16u64).to_i16(),(mask>>32u64).to_i16(),(mask>>48u64).to_i16()]
+        }
+    }
+    true
+}
+
 priv fn piece_morphs(mut stream:art.VisualStream,layers:[MeshSet],piece:u64,vertex:u32)->Option<art.MorphSpan> {
     if layers.is_empty() {return .None}
     let n=layers[0].pieces[piece].morphs.len()
     if n==0 {return .None}
     let scales=Vec.with_capacity<f32>(n)
     let first=stream.deltas.len().to_u32()
+    let vertices=stream.vertices.len().to_u32()-vertex
+    let blocks=Vec.with_capacity<Option<u32>>(n)
+    let ends=Vec.with_capacity<u32>(n)
+    let sparse=false
+    let values=Vec.with_capacity<art.MorphDelta>(vertices.to_u64())
+    let zero=art.MorphDelta{position:[0i16;3],normal:[0i16;3]}
     for i in 0..n {
         let scale=0.0f32
         for layer in layers {
             let m=layer.pieces[piece].morphs[i]
             for p in m.positions {for k in 0..3 {scale=pe_math.f32_max(scale,std.f32.abs(p[k]))}}
         }
+        // Empty and normal-only shapes still need a valid position scale.
+        scale=pe_math.f32_max(scale,1.0e-20f32)
         scales.push(scale)
+        values.clear()
+        let live=0u64
         for layer in layers {
             let m=layer.pieces[piece].morphs[i]
             for j in 0..m.positions.len() {
                 let p=pe_math.Vec3.from_array(m.positions[j])
                 let normal=pe_math.Vec3.from_array(m.normals[j])
-                stream.deltas.push(art.MorphDelta.pack(p,normal,scale))
+                let delta=art.MorphDelta.pack(p,normal,scale)
+                if delta!=zero {live+=1}
+                values.push(delta)
             }
         }
+        if live==0 {blocks.push(.None);continue}
+        blocks.push(.Some(ends.len().to_u32()))
+        if pack_morph(mut stream.deltas,values,live) {sparse=true}
+        ends.push(stream.deltas.len().to_u32()-first)
     }
-    .Some(art.MorphSpan{vertex,vertices:stream.vertices.len().to_u32()-vertex,first,scales:move scales,blocks:[],ends:[]})
+    if ends.len()==n {blocks.clear()}
+    if !sparse {ends.clear()}
+    .Some(art.MorphSpan{vertex,vertices,first,scales:move scales,blocks:move blocks,ends:move ends})
 }
 
 priv fn mesh_bytes(set:MeshSet)->u64 {set.vertex_count()*44+set.triangle_count()*12}

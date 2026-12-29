@@ -53,8 +53,8 @@ priv fn mesh_empty_piece(name:str,node:u64,materials:kernel.Model,slot:u32,weigh
 }
 
 priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bones:u64,materials:kernel.Model,
-                   mut pieces:Vec<MeshPiece>,mut notices:Vec<str>) fails {pe_plugin.PluginError} {
-    let known=["positions","triangles","normals","tangents","uvs","colors","joints","weights","materials","hard","crease","indices","uv","name"]
+                   mut pieces:Vec<MeshPiece>,mut notices:Vec<str>,mut rig:world.Rig,mut allocated:u64) fails {pe_plugin.PluginError} {
+    let known=["positions","triangles","normals","tangents","uvs","colors","joints","weights","materials","hard","crease","indices","uv","name","morphs"]
     let .Object{keys,..}=obj else {fail mesh_bad("A mesh is an object with lists.")}
     for k in 0..keys.len() {
         let found=for key in known {if key==keys[k] {break true}} else {false}
@@ -92,6 +92,12 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
     let uv=mesh_uvs(obj,n,count,uv_name,name,mut notices)?
     let tangents=mesh_rows(obj,"tangents",n,count,4)?
     let skin=mesh_skin(obj,n,bones)?
+    let targets:[std.json.Value]=match obj.get_view("morphs") {
+        .Some(.List{items})=>items.view_of()
+        .None=>[]
+        _=>fail mesh_bad("morphs must be a list of named shapes.")
+    }
+    let original=Vec.new<Vec<u32>>()
     let assigned=mesh_indices(obj,"materials",0)?
     if !assigned.is_empty() && assigned.len()!=count/3 {
         fail mesh_bad("`materials` has ${assigned.len()} numbers for ${count/3} triangles.","Give one material number per triangle.")
@@ -133,6 +139,7 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
             slots.insert(slot,seen.len())
             seen.push(Map.new<RawCorner,u32>())
             pieces.push(mesh_empty_piece(name,node,materials,slot,!skin.is_empty()))
+            if !targets.is_empty() {original.push([])}
         }
         let s=slots.get_cloned(slot) ?? 0u64
         let at=start+s
@@ -153,14 +160,18 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
                 for k in 0..3 {tangent[k]=kernel.round(kernel.clamp(mesh_value(tangents,c,v,k),-1.0,1.0)*127.0).to_i8()}
                 tangent[3]=if mesh_value(tangents,c,v,3)<0.0 {-127i8} else {127i8}
             }
+            // Coincident source points can separate under a morph. Winding
+            // and normal generation still use their shared rest position.
+            let point=if targets.is_empty() {points[v]} else {indices[c]}
             let corner=RawCorner{
-                point:points[v],normal:[mesh_bits(normal.x),mesh_bits(normal.y),mesh_bits(normal.z)],group,
+                point,normal:[mesh_bits(normal.x),mesh_bits(normal.y),mesh_bits(normal.z)],group,
                 color,uv:[coord[0].to_bits(),coord[1].to_bits()],tangent,joints:row.joints,weights:row.weights
             }
             if seen[s].get_cloned(corner) is .Some(index) {tri[i]=index;continue}
             tri[i]=pieces[at].positions.len().to_u32()
             seen[s].insert(corner,tri[i])
             pieces[at].positions.push(positions[v])
+            if !targets.is_empty() {original[s].push(indices[c])}
             pieces[at].normals.push(normal)
             if colors.width>0 {pieces[at].colors.push(color)}
             if uv.width>0 {pieces[at].uvs.push(coord)}
@@ -169,6 +180,7 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
         }
         pieces[at].triangles.push(tri)
     }
+    mesh_morphs(targets,n,node,start,original,mut rig,mut pieces,mut allocated)?
 }
 
 priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(MeshSet,Vec<str>) fails {pe_plugin.PluginError} {
@@ -177,16 +189,17 @@ priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(Mes
     let bones=if args.get_view("joints") is .Some(.List{items}) {items.len()} else {0u64}
     let pieces=Vec.new<MeshPiece>()
     let rig=world.Rig.none()
+    let allocated=0u64
     match (args.get_view("mesh"),args.get_view("pieces")) {
         (.Some(v),.None)=>{
-            mesh_piece("mesh",v,uv,0,bones,source,mut pieces,mut notices)?
+            mesh_piece("mesh",v,uv,0,bones,source,mut pieces,mut notices,mut rig,mut allocated)?
             rig.nodes.push(world.RigNode{name:"mesh",parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
         }
         (.None,.Some(.List{items}))=>{
             for i in 0..items.len() {
                 let name=text_arg(items[i],"name") ?? "piece_${i+1}"
                 let .Some(v)=items[i].get_view("mesh") else {fail mesh_bad("pieces[$i] needs a mesh.")}
-                mesh_piece(name,v,uv,i,bones,source,mut pieces,mut notices)?
+                mesh_piece(name,v,uv,i,bones,source,mut pieces,mut notices,mut rig,mut allocated)?
                 rig.nodes.push(world.RigNode{name,parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
             }
         }

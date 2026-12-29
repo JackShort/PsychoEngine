@@ -1,0 +1,80 @@
+/// Resolve a shape in source vertex order once, then copy its deltas to
+/// every corner split by materials, hard edges or texture coordinates.
+namespace pe_modeler
+
+priv fn mesh_morph_vector(values:[f64],index:u64)->[f32;3] {
+    if values.is_empty() || index==std.u32.MAX.to_u64() {return [0.0f32;3]}
+    [values[3*index].to_f32(),values[3*index+1].to_f32(),values[3*index+2].to_f32()]
+}
+
+priv fn mesh_morphs(targets:[std.json.Value],n:u64,node:u64,from:u64,source:[Vec<u32>],
+                    mut rig:world.Rig,mut pieces:Vec<MeshPiece>,mut allocated:u64) fails {pe_plugin.PluginError} {
+    if targets.is_empty() {return}
+    if targets.len()>world.MAX_MORPH_TARGETS {
+        fail mesh_bad("A mesh can have at most ${world.MAX_MORPH_TARGETS} morph targets.")
+    }
+    // Prevent a few sparse rows on a highly split mesh from asking for
+    // more temporary vertex data than a native stream can hold.
+    for part in source {
+        allocated+=part.len()*targets.len()
+        if allocated>art.NATIVE_MAX_MORPH_DELTAS {
+            fail mesh_bad("The split meshes need too many morph deltas.","Use several model assets.")
+        }
+    }
+    let shapes=Vec.with_capacity<world.MorphTarget>(targets.len())
+    let names=std.Set.with_capacity<str>(targets.len())
+    for k in 0..targets.len() {
+        let item=targets[k]
+        let .Object{keys,..}=item else {fail mesh_bad("morphs[$k] must be an object.")}
+        for j in 0..keys.len() {
+            let field=keys[j]
+            if field!="name" && field!="weight" && field!="positions" && field!="normals" && field!="indices" {
+                fail mesh_bad("morphs[$k] has no $field.","Use name, positions, normals, indices and weight.")
+            }
+        }
+        let name=text_arg(item,"name") ?? ""
+        if name.is_empty() || name.len()>256 || !names.insert(name.clone()) {
+            fail mesh_bad("morphs[$k] needs a unique name from 1 to 256 bytes.")
+        }
+        let weight=0.0f32
+        if item.get_view("weight") is .Some(w) {
+            weight=(w.as_f64() ?? std.f64.INFINITY).to_f32()
+            if !(std.f32.abs(weight)<=world.VISUAL_MORPH_LIMIT) {
+                fail mesh_bad("Morph $name needs a finite weight of magnitude at most ${world.VISUAL_MORPH_LIMIT}.")
+            }
+        }
+        if !(item.get_view("positions") is .Some(.List{..})) {
+            fail mesh_bad("Morph $name needs position deltas.")
+        }
+        let indices=mesh_indices(item,"indices",1)?
+        let pos=mesh_numbers(item,"positions",3)?
+        let normal=mesh_numbers(item,"normals",3)?
+        let empty=pos.is_empty() && item.get_view("indices") is .Some(.List{..})
+        let count=if indices.is_empty() && !empty {n} else {indices.len()}
+        if pos.len()!=3*count || !normal.is_empty() && normal.len()!=3*count {
+            fail mesh_bad("Morph $name needs $count position triples and, if given, the same number of normal triples.")
+        }
+        for x in pos {if std.f64.abs(x)>kernel.MAX_COORDINATE {fail mesh_bad("Morph $name moves a vertex more than ${kernel.MAX_COORDINATE} metres.")}}
+        for x in normal {if std.f64.abs(x)>2.0 {fail mesh_bad("Morph $name normal deltas must be between -2 and 2.")}}
+        let map=Vec.new<u32>()
+        if !indices.is_empty() {
+            map=Vec.filled<u32>(n,std.u32.MAX)
+            for i in 0..indices.len() {
+                let v=indices[i].to_u64()
+                if v>=n || map[v]!=std.u32.MAX {fail mesh_bad("Morph $name needs distinct vertex indices from 0 to ${n-1}.")}
+                map[v]=i.to_u32()
+            }
+        }
+        for s in 0..source.len() {
+            let blend=MeshBlend{positions:Vec.with_capacity<[f32;3]>(source[s].len()),normals:Vec.with_capacity<[f32;3]>(source[s].len())}
+            for v in source[s] {
+                let at=if map.is_empty() {v.to_u64()} else {map[v.to_u64()].to_u64()}
+                blend.positions.push(mesh_morph_vector(pos,at))
+                blend.normals.push(mesh_morph_vector(normal,at))
+            }
+            pieces[from+s].morphs.push(move blend)
+        }
+        shapes.push(world.MorphTarget{name:move name,weight,wrinkle:[0.0f32;4]})
+    }
+    rig.morphs.push(world.MorphRow{node,targets:move shapes})
+}
