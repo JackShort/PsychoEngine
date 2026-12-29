@@ -225,22 +225,6 @@ impl world.PluginSet for MockNavNpcSet {
 // PluginSet 2: REAL `pe_navigation.Sim` + REAL `pe_npc.Sim` co-executing!
 // ============================================================================
 
-priv struct RealNavNpcOthers {
-    nav: Option<pe_navigation.SimState>
-}
-
-impl world.PluginServices for RealNavNpcOthers {
-    fn walkable(s: RealNavNpcOthers, point: pe_math.Vec3) -> Option<bool> {
-        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
-    }
-    fn floor(s: RealNavNpcOthers, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
-        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
-    }
-    fn has_profile(s: RealNavNpcOthers, profile: str) -> bool {
-        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
-    }
-}
-
 priv struct RealNavNpcSet {
     order: Vec<u64>
     npc: Option<SimState>
@@ -255,6 +239,15 @@ impl world.PluginServices for RealNavNpcSet {
     fn current_walk(s: RealNavNpcSet) -> Option<world.WalkView> {
         let .Some(n) = world.plugin_view(s.nav) else { return .None }
         world.PluginServices.current_walk(n)
+    }
+    fn walkable(s: RealNavNpcSet, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
+    }
+    fn floor(s: RealNavNpcSet, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
+    }
+    fn has_profile(s: RealNavNpcSet, profile: str) -> bool {
+        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
     }
 }
 
@@ -273,11 +266,11 @@ impl world.PluginSet for RealNavNpcSet {
     ) -> Result<RealNavNpcSet, Vec<world.Issue>> {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
-        roll.enter(Sim<RealNavNpcOthers> {}, project, mut issues)
-        roll.enter(pe_navigation.Sim<RealNavNpcOthers> {}, project, mut issues)
+        roll.enter(Sim<RealNavNpcSet> {}, project, mut issues)
+        roll.enter(pe_navigation.Sim<RealNavNpcSet> {}, project, mut issues)
         let order = roll.order(project, mut issues)
-        let npc_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<RealNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
-        let nav_st: Option<pe_navigation.SimState> = if roll.active[1u64] { world.start_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let npc_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<RealNavNpcSet> {}, project, seed, terrain, mut issues) } else { .None }
+        let nav_st: Option<pe_navigation.SimState> = if roll.active[1u64] { world.start_plugin(pe_navigation.Sim<RealNavNpcSet> {}, project, seed, terrain, mut issues) } else { .None }
         if !issues.is_empty() { return .Err(move issues) }
         .Ok(RealNavNpcSet { order: move order, npc: move npc_st, nav: move nav_st })
     }
@@ -290,17 +283,14 @@ impl world.PluginSet for RealNavNpcSet {
             }
             .None => .None
         }
-        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => {
-                    if st.keeper is .Some(k) { c.keeper = .Some(pe_walk.MeshKeeper.new(k.mesh().clone_mesh())) }
-                    .Some(move c)
-                }
-                .None => .None
-            }
-            .None => .None
-        }
+        let nav_copy = s.nav.clone()
         RealNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn copy_for_checkpoint(s: RealNavNpcSet) -> RealNavNpcSet {
+        let kept = world.PluginSet.copy_without_tables(s)
+        kept.nav = s.nav.clone()
+        move kept
     }
 
     fn copy_without_tables(s: RealNavNpcSet) -> RealNavNpcSet {
@@ -340,19 +330,13 @@ impl world.PluginSet for RealNavNpcSet {
             let slot = s.order[i]
             if slot == 1u64 {
                 if s.nav.take() is .Some(st) {
-                    let others = RealNavNpcOthers { nav: .None }
-                    let r = world.run_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    let r = world.run_plugin(pe_navigation.Sim<RealNavNpcSet> {}, mut st, phase, at, terrain, s, mut physics, mut poses)
                     s.nav = .Some(move st)
                     r?
                 }
             } else if slot == 0u64 {
                 if s.npc.take() is .Some(st) {
-                    let nav_snap: Option<pe_navigation.SimState> = match s.nav {
-                        .Some(n) => world.PluginServices.without_tables(n)
-                        .None => .None
-                    }
-                    let others = RealNavNpcOthers { nav: move nav_snap }
-                    let r = world.run_plugin(Sim<RealNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    let r = world.run_plugin(Sim<RealNavNpcSet> {}, mut st, phase, at, terrain, s, mut physics, mut poses)
                     s.npc = .Some(move st)
                     r?
                 }
@@ -366,13 +350,13 @@ impl world.PluginSet for RealNavNpcSet {
             let slot = s.order[i]
             if slot == 1u64 {
                 if s.nav.take() is .Some(st) {
-                    let r = world.refresh_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, terrain, physics, poses)
+                    let r = world.refresh_plugin(pe_navigation.Sim<RealNavNpcSet> {}, mut st, terrain, physics, poses)
                     s.nav = .Some(move st)
                     r?
                 }
             } else if slot == 0u64 {
                 if s.npc.take() is .Some(st) {
-                    let r = world.refresh_plugin(Sim<RealNavNpcOthers> {}, mut st, terrain, physics, poses)
+                    let r = world.refresh_plugin(Sim<RealNavNpcSet> {}, mut st, terrain, physics, poses)
                     s.npc = .Some(move st)
                     r?
                 }
@@ -402,8 +386,7 @@ impl world.PluginSet for RealNavNpcSet {
         }
         if id == "navigation" {
             let .Some(st) = s.nav else { return .Err("inactive plugin navigation") }
-            let others = RealNavNpcOthers { nav: .None }
-            return world.ask_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+            return world.ask_plugin(pe_navigation.Sim<RealNavNpcSet> {}, st, method, args_json, at, terrain, s, physics, poses)
         }
         .Err("inactive plugin ${id}")
     }
@@ -425,8 +408,7 @@ impl world.PluginSet for RealNavNpcSet {
         }
         if id == "navigation" {
             let .Some(st) = s.nav.take() else { return .Err("inactive plugin navigation") }
-            let others = RealNavNpcOthers { nav: .None }
-            let r = world.tell_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            let r = world.tell_plugin(pe_navigation.Sim<RealNavNpcSet> {}, mut st, method, args_json, at, terrain, s, mut physics, mut poses)
             s.nav = .Some(move st)
             return r
         }

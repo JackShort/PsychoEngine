@@ -11,22 +11,6 @@ namespace pe_crowds
 // Registered in reverse order to prove topological dependency resolution!
 // ============================================================================
 
-priv struct TrioOthers {
-    nav: Option<pe_navigation.SimState>
-}
-
-impl world.PluginServices for TrioOthers {
-    fn walkable(s: TrioOthers, point: pe_math.Vec3) -> Option<bool> {
-        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
-    }
-    fn floor(s: TrioOthers, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
-        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
-    }
-    fn has_profile(s: TrioOthers, profile: str) -> bool {
-        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
-    }
-}
-
 priv struct TrioSet {
     order: Vec<u64>
     crowds: Option<SimState>
@@ -38,6 +22,22 @@ priv fn TrioSet.new() -> TrioSet {
     TrioSet { order: Vec.new<u64>(), crowds: .None, npc: .None, nav: .None }
 }
 
+impl world.PluginServices for TrioSet {
+    fn current_walk(s: TrioSet) -> Option<world.WalkView> {
+        let .Some(n) = world.plugin_view(s.nav) else { return .None }
+        world.PluginServices.current_walk(n)
+    }
+    fn walkable(s: TrioSet, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
+    }
+    fn floor(s: TrioSet, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
+    }
+    fn has_profile(s: TrioSet, profile: str) -> bool {
+        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
+    }
+}
+
 impl world.PluginSet for TrioSet {
     fn start(
         _like: TrioSet, project: world.Project, seed: u32, terrain: world.Terrain,
@@ -45,13 +45,13 @@ impl world.PluginSet for TrioSet {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
         // Register crowds (0) and npc (1) BEFORE navigation (2) — topo sort MUST put 2 first!
-        roll.enter(Sim<TrioOthers> {}, project, mut issues)
-        roll.enter(pe_npc.Sim<TrioOthers> {}, project, mut issues)
-        roll.enter(pe_navigation.Sim<TrioOthers> {}, project, mut issues)
+        roll.enter(Sim<TrioSet> {}, project, mut issues)
+        roll.enter(pe_npc.Sim<TrioSet> {}, project, mut issues)
+        roll.enter(pe_navigation.Sim<TrioSet> {}, project, mut issues)
         let order = roll.order(project, mut issues)
-        let cr_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
-        let npc_st: Option<pe_npc.SimState> = if roll.active[1u64] { world.start_plugin(pe_npc.Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
-        let nav_st: Option<pe_navigation.SimState> = if roll.active[2u64] { world.start_plugin(pe_navigation.Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let cr_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<TrioSet> {}, project, seed, terrain, mut issues) } else { .None }
+        let npc_st: Option<pe_npc.SimState> = if roll.active[1u64] { world.start_plugin(pe_npc.Sim<TrioSet> {}, project, seed, terrain, mut issues) } else { .None }
+        let nav_st: Option<pe_navigation.SimState> = if roll.active[2u64] { world.start_plugin(pe_navigation.Sim<TrioSet> {}, project, seed, terrain, mut issues) } else { .None }
         if !issues.is_empty() { return .Err(move issues) }
         .Ok(TrioSet { order: move order, crowds: move cr_st, npc: move npc_st, nav: move nav_st })
     }
@@ -71,17 +71,14 @@ impl world.PluginSet for TrioSet {
             }
             .None => .None
         }
-        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
-            .Some(st) => match world.PluginServices.without_tables(st) {
-                .Some(c) => {
-                    if st.keeper is .Some(k) { c.keeper = .Some(pe_walk.MeshKeeper.new(k.mesh().clone_mesh())) }
-                    .Some(move c)
-                }
-                .None => .None
-            }
-            .None => .None
-        }
+        let nav_copy = s.nav.clone()
         TrioSet { order: s.order.clone(), crowds: move cr_copy, npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn copy_for_checkpoint(s: TrioSet) -> TrioSet {
+        let kept = world.PluginSet.copy_without_tables(s)
+        kept.nav = s.nav.clone()
+        move kept
     }
 
     fn copy_without_tables(s: TrioSet) -> TrioSet {
@@ -123,24 +120,19 @@ impl world.PluginSet for TrioSet {
             let slot = s.order[i]
             if slot == 2u64 {
                 if s.nav.take() is .Some(st) {
-                    let others = TrioOthers { nav: .None }
-                    let r = world.run_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    let r = world.run_plugin(pe_navigation.Sim<TrioSet> {}, mut st, phase, at, terrain, s, mut physics, mut poses)
                     s.nav = .Some(move st)
                     r?
                 }
             } else if slot == 1u64 {
                 if s.npc.take() is .Some(st) {
-                    let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
-                    let others = TrioOthers { nav: move nav_snap }
-                    let r = world.run_plugin(pe_npc.Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    let r = world.run_plugin(pe_npc.Sim<TrioSet> {}, mut st, phase, at, terrain, s, mut physics, mut poses)
                     s.npc = .Some(move st)
                     r?
                 }
             } else if slot == 0u64 {
                 if s.crowds.take() is .Some(st) {
-                    let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
-                    let others = TrioOthers { nav: move nav_snap }
-                    let r = world.run_plugin(Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    let r = world.run_plugin(Sim<TrioSet> {}, mut st, phase, at, terrain, s, mut physics, mut poses)
                     s.crowds = .Some(move st)
                     r?
                 }
@@ -154,17 +146,17 @@ impl world.PluginSet for TrioSet {
             let slot = s.order[i]
             if slot == 2u64 {
                 if s.nav.take() is .Some(st) {
-                    let r = world.refresh_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    let r = world.refresh_plugin(pe_navigation.Sim<TrioSet> {}, mut st, terrain, physics, poses)
                     s.nav = .Some(move st); r?
                 }
             } else if slot == 1u64 {
                 if s.npc.take() is .Some(st) {
-                    let r = world.refresh_plugin(pe_npc.Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    let r = world.refresh_plugin(pe_npc.Sim<TrioSet> {}, mut st, terrain, physics, poses)
                     s.npc = .Some(move st); r?
                 }
             } else if slot == 0u64 {
                 if s.crowds.take() is .Some(st) {
-                    let r = world.refresh_plugin(Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    let r = world.refresh_plugin(Sim<TrioSet> {}, mut st, terrain, physics, poses)
                     s.crowds = .Some(move st); r?
                 }
             }
@@ -188,19 +180,17 @@ impl world.PluginSet for TrioSet {
         s: TrioSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         physics: world.Physics, poses: world.Poses,
     ) -> Result<str, str> {
-        let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
-        let others = TrioOthers { nav: move nav_snap }
         if id == "crowds" {
             let .Some(st) = s.crowds else { return .Err("inactive plugin crowds") }
-            return world.ask_plugin(Sim<TrioOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+            return world.ask_plugin(Sim<TrioSet> {}, st, method, args_json, at, terrain, s, physics, poses)
         }
         if id == "npc" {
             let .Some(st) = s.npc else { return .Err("inactive plugin npc") }
-            return world.ask_plugin(pe_npc.Sim<TrioOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+            return world.ask_plugin(pe_npc.Sim<TrioSet> {}, st, method, args_json, at, terrain, s, physics, poses)
         }
         if id == "navigation" {
             let .Some(st) = s.nav else { return .Err("inactive plugin navigation") }
-            return world.ask_plugin(pe_navigation.Sim<TrioOthers> {}, st, method, args_json, at, terrain, TrioOthers { nav: .None }, physics, poses)
+            return world.ask_plugin(pe_navigation.Sim<TrioSet> {}, st, method, args_json, at, terrain, s, physics, poses)
         }
         .Err("inactive plugin ${id}")
     }
@@ -214,21 +204,19 @@ impl world.PluginSet for TrioSet {
         mut s: TrioSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
     ) -> Result<str, str> {
-        let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
-        let others = TrioOthers { nav: move nav_snap }
         if id == "crowds" {
             let .Some(st) = s.crowds.take() else { return .Err("inactive plugin crowds") }
-            let r = world.tell_plugin(Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            let r = world.tell_plugin(Sim<TrioSet> {}, mut st, method, args_json, at, terrain, s, mut physics, mut poses)
             s.crowds = .Some(move st); return r
         }
         if id == "npc" {
             let .Some(st) = s.npc.take() else { return .Err("inactive plugin npc") }
-            let r = world.tell_plugin(pe_npc.Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            let r = world.tell_plugin(pe_npc.Sim<TrioSet> {}, mut st, method, args_json, at, terrain, s, mut physics, mut poses)
             s.npc = .Some(move st); return r
         }
         if id == "navigation" {
             let .Some(st) = s.nav.take() else { return .Err("inactive plugin navigation") }
-            let r = world.tell_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, TrioOthers { nav: .None }, mut physics, mut poses)
+            let r = world.tell_plugin(pe_navigation.Sim<TrioSet> {}, mut st, method, args_json, at, terrain, s, mut physics, mut poses)
             s.nav = .Some(move st); return r
         }
         .Err("inactive plugin ${id}")
@@ -482,10 +470,10 @@ test "crowds_without_tables_o1_scaling_zero_pecr_and_rollback_fork_parity" {
     let snap_before = pe_plugin.PluginState.snapshot(st)
     let .Some(staged) = world.PluginServices.without_tables(st) else { assert false; return }
     world.PluginServices.take_tables(mut staged, mut st)
-    let plugin: Sim<TrioOthers> = Sim {}
+    let plugin: Sim<TrioSet> = Sim {}
     let at3 = world.PluginTick.at(3u32, 13u32, -10.0f32)
-    assert (try world.WorldPlugin.pre_physics(plugin, mut staged, at3, terr, TrioOthers { nav: .None }, mut phys, mut poses)).is_ok()
-    assert (try world.WorldPlugin.post_physics(plugin, mut staged, at3, terr, TrioOthers { nav: .None }, mut phys, mut poses)).is_ok()
+    assert (try world.WorldPlugin.pre_physics(plugin, mut staged, at3, terr, TrioSet.new(), mut phys, mut poses)).is_ok()
+    assert (try world.WorldPlugin.post_physics(plugin, mut staged, at3, terr, TrioSet.new(), mut phys, mut poses)).is_ok()
     assert pe_plugin.PluginState.snapshot(staged) != snap_before
     // Roll back aborted step into `st`
     world.PluginServices.take_tables(mut st, mut staged)
