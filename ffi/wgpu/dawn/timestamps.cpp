@@ -126,14 +126,38 @@ Buffer Job::resolveTimes() {
     if (bounded)
         bounded = markBoundary(*this, false);
     const auto pairs = markers.size() + size_t(bounded);
-    BufferDescriptor desc{};
-    desc.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
-    desc.size = pairs * 16;
-    auto result = c.device.CreateBuffer(&desc);
-    desc.usage = BufferUsage::CopyDst | BufferUsage::MapRead;
-    auto staging = c.device.CreateBuffer(&desc);
-    encoder.ResolveQuerySet(c.clock, bounded ? 0 : 2, U(pairs * 2), result, 0);
-    encoder.CopyBufferToBuffer(result, 0, staging, 0, desc.size);
+    const Q copySize = Q(pairs) * 16u;
+    const Q poolSize = Q(kPairs + 1u) * 16u;
+    if (!c.clockResult) {
+        BufferDescriptor desc{};
+        desc.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
+        desc.size = poolSize;
+        c.clockResult = c.device.CreateBuffer(&desc);
+        if (!c.clockResult) {
+            markers.clear();
+            return nullptr;
+        }
+    }
+    Buffer staging;
+    {
+        Lock guard(c.signals->lock);
+        if (!c.signals->clockStagingPool.empty()) {
+            staging = std::move(c.signals->clockStagingPool.back());
+            c.signals->clockStagingPool.pop_back();
+        }
+    }
+    if (!staging) {
+        BufferDescriptor desc{};
+        desc.usage = BufferUsage::CopyDst | BufferUsage::MapRead;
+        desc.size = poolSize;
+        staging = c.device.CreateBuffer(&desc);
+        if (!staging) {
+            markers.clear();
+            return nullptr;
+        }
+    }
+    encoder.ResolveQuerySet(c.clock, bounded ? 0 : 2, U(pairs * 2), c.clockResult, 0);
+    encoder.CopyBufferToBuffer(c.clockResult, 0, staging, 0, copySize);
     return staging;
 }
 
@@ -190,5 +214,10 @@ void Job::mapTimes(const Buffer &data) {
                           }
                       }
                       data.Unmap();
+                      if (!signals->lost) {
+                          Lock guard(signals->lock);
+                          if (signals->clockStagingPool.size() < kInFlight)
+                              signals->clockStagingPool.push_back(data);
+                      }
                   });
 }

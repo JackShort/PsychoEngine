@@ -714,10 +714,15 @@ PE_WGPU_EXPORT void pe_wgpu_context_destroy(Q id) {
     if (c->configured && c->surface)
         c->surface.Unconfigure();
     c->lists.clear();
-    c->table.clear();
+    c->clearTable();
     c->clearShaderCache();
     c->boundary = nullptr;
+    c->clockResult = nullptr;
     c->clock = nullptr;
+    {
+        Lock g(c->signals->lock);
+        c->signals->clockStagingPool.clear();
+    }
     c->device.Destroy();
     c->instance.ProcessEvents();
 }
@@ -888,7 +893,7 @@ PE_WGPU_EXPORT void pe_wgpu_clear_resources(Q id) {
         std::lock_guard guard(c->lock);
         c->check(0, 30000);
         c->lists.clear();
-        c->table.clear();
+        c->clearTable();
         c->nextFrame = 0;
         Lock g(c->signals->lock);
         c->signals->answers.clear();

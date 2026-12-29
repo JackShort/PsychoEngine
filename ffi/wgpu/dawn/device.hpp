@@ -76,6 +76,7 @@ struct Signals {
     std::atomic<U> pendingTimes{0}, validation{0}, interrupted{0};
     std::atomic<Q> sent{0}, done{0};
     std::unordered_map<U, Response> answers;
+    std::vector<Buffer> clockStagingPool;
     std::string error;
     void clear() {
         Lock g(lock);
@@ -138,13 +139,16 @@ struct Context {
     TextureView window;
     Limits limits{};
     CardInfo info{};
-    std::unordered_map<U, Resource> table;
+    static constexpr U kFastTableLimit = 65536u;
+    std::vector<Resource> fastTable;
+    std::unordered_map<U, Resource> overflowTable;
     std::mutex shaderCacheLock;
     std::unordered_map<std::string, ShaderModule> shaderCache;
     std::unordered_map<Q, CommandBuffer> lists;
     // The submissions that the card has not finished yet, the oldest first.
     std::deque<std::pair<Q, Future>> works;
     QuerySet clock;
+    Buffer clockResult;
     ComputePipeline boundary;
     U nextFrame = 0;
     bool detailed = false;
@@ -160,15 +164,57 @@ struct Context {
         Lock g(shaderCacheLock);
         shaderCache.clear();
     }
-    template <typename T> T get(U id) {
-        auto i = table.find(id);
-        if (i != table.end())
-            if (auto *p = std::get_if<T>(&i->second))
-                return *p;
+    Resource *findSlot(U id) {
+        if (id < kFastTableLimit) {
+            if (id < fastTable.size() && !std::holds_alternative<std::monostate>(fastTable[id]))
+                return &fastTable[id];
+            return nullptr;
+        }
+        auto i = overflowTable.find(id);
+        return i != overflowTable.end() ? &i->second : nullptr;
+    }
+    const Resource *findSlot(U id) const {
+        if (id < kFastTableLimit) {
+            if (id < fastTable.size() && !std::holds_alternative<std::monostate>(fastTable[id]))
+                return &fastTable[id];
+            return nullptr;
+        }
+        auto i = overflowTable.find(id);
+        return i != overflowTable.end() ? &i->second : nullptr;
+    }
+    void storeSlot(U id, Resource &&res) {
+        if (id < kFastTableLimit) {
+            if (id >= fastTable.size())
+                fastTable.resize(size_t(id) + 1u);
+            fastTable[id] = std::move(res);
+            return;
+        }
+        overflowTable.insert_or_assign(id, std::move(res));
+    }
+    void eraseSlot(U id) {
+        if (id < kFastTableLimit) {
+            if (id < fastTable.size())
+                fastTable[id] = std::monostate{};
+            return;
+        }
+        overflowTable.erase(id);
+    }
+    void clearTable() {
+        fastTable.clear();
+        overflowTable.clear();
+    }
+    template <typename T> const T *getRef(U id) {
+        if (auto *slot = findSlot(id))
+            if (auto *p = std::get_if<T>(slot))
+                return p;
         signals->fail("WebGPU resource " + std::to_string(id) + " is absent or has the wrong type");
         return nullptr;
     }
-    bool valid(U id) const { return table.find(id) != table.end(); }
+    template <typename T> T get(U id) {
+        auto *p = getRef<T>(id);
+        return p ? *p : T(nullptr);
+    }
+    bool valid(U id) const { return findSlot(id) != nullptr; }
     int fail(std::string message) {
         signals->fail(std::move(message));
         return 1;
@@ -208,6 +254,7 @@ struct Job {
     Buffer resolveTimes();
     void mapTimes(const Buffer &staging);
     bool recording;
+    bool flushed = false;
     CommandEncoder encoder;
     RenderPassEncoder render;
     ComputePassEncoder compute;
@@ -245,7 +292,7 @@ struct Job {
     template <typename T> int store(U id, T object) {
         if (!object)
             return fail("WebGPU creation failed");
-        c.table.insert_or_assign(id, std::move(object));
+        c.storeSlot(id, std::move(object));
         return 0;
     }
 };
