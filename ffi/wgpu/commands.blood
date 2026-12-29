@@ -177,6 +177,27 @@ priv fn resource(h: u64, op: u32, w: [u32], bytes: [u8]) -> i32 needs { WgpuRaw 
         let a = take_words(w, mut pos, 3u64)?
         return WgpuRaw.dawn_queries(h, a[0], a[1], a[2])
     }
+    if op == pe_gpu_abi.OP_CREATE_UPSCALER {
+        let a = take_words(w, mut pos, 10u64)?
+        return WgpuRaw.dawn_create_upscaler(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
+    }
+    if op == pe_gpu_abi.OP_CREATE_BINDLESS_GROUP {
+        let a = take_words(w, mut pos, 12u64)?
+        let views = take_words(w, mut pos, a[5].to_u64())?
+        return WgpuRaw.dawn_bindless_group(h, a[0], a[1], a[2], a[3], a[4], views, a[6], a[7], a[8], a[9], a[10], a[11])
+    }
+    if op == pe_gpu_abi.OP_CREATE_BLAS {
+        let a = take_words(w, mut pos, 3u64)?
+        for _ in 0u32..a[2] {
+            let p = take_words(w, mut pos, 4u64)?
+            let _ = WgpuRaw.dawn_blas_part(h, p[0], p[1], p[2], p[3])
+        }
+        return WgpuRaw.dawn_create_blas(h, a[0], a[1])
+    }
+    if op == pe_gpu_abi.OP_CREATE_TLAS {
+        let a = take_words(w, mut pos, 3u64)?
+        return WgpuRaw.dawn_create_tlas(h, a[0], a[1], a[2])
+    }
     fail PacketError.Unknown
 }
 
@@ -242,16 +263,21 @@ priv fn run_stream(h: u64, cmds: [u32], payload: [u8], recording: bool, mut repo
         // Compile independent Metal pipelines together. Bind groups with
         // inferred layouts and pass commands wait for only the required id.
         if pending && w.len() >= 2u64 && (op == pe_gpu_abi.OP_SET_PIPELINE ||
-            (op == pe_gpu_abi.OP_CREATE_BIND_GROUP && w.len() >= 3u64 && w[2] != 0u32)) {
+            ((op == pe_gpu_abi.OP_CREATE_BIND_GROUP || op == pe_gpu_abi.OP_CREATE_BINDLESS_GROUP)
+                && w.len() >= 3u64 && w[2] != 0u32)) {
             let _ = WgpuRaw.dawn_ready_pipeline(h, w[1])
         }
-        let command = (op >= 17u32 && op <= 34u32) || (op >= 44u32 && op <= 53u32)
+        let command = (op >= 17u32 && op <= 34u32) || (op >= 44u32 && op <= 55u32)
+            || op == pe_gpu_abi.OP_DISPATCH_UPSCALER
+            || (op >= pe_gpu_abi.OP_BUILD_BLAS && op <= pe_gpu_abi.OP_REFIT_TLAS)
         if command {
             invoke(h, op, w, payload, mut counts, mut report)?
             continue
         }
         if recording { fail PacketError.Forbidden }
         let makes = (op >= 1u32 && op <= 11u32) || (op >= 40u32 && op <= 43u32) || op == 60u32 || op == 61u32
+            || op == pe_gpu_abi.OP_CREATE_BLAS || op == pe_gpu_abi.OP_CREATE_TLAS
+            || op == pe_gpu_abi.OP_CREATE_UPSCALER || op == pe_gpu_abi.OP_CREATE_BINDLESS_GROUP
         if makes {
             if resource(h, op, w, payload)? == 0i32 {
                 if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE ||
@@ -334,6 +360,12 @@ priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecRepo
     if op == pe_gpu_abi.OP_DESTROY_RESOURCE {
         let a = take_words(w, mut pos, 2u64)?
         let _ = WgpuRaw.dawn_release(h, a[1])
+        report.resources_destroyed += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DESTROY_UPSCALER {
+        let a = take_words(w, mut pos, 1u64)?
+        let _ = WgpuRaw.dawn_destroy_upscaler(h, a[0])
         report.resources_destroyed += 1u32
         return
     }
@@ -535,6 +567,55 @@ priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, m
     if op == pe_gpu_abi.OP_OCCLUSION_QUERY {
         let a = take_words(w, mut pos, 2u64)?
         let _ = WgpuRaw.dawn_occlusion(h, a[0], a[1])
+        return
+    }
+    if op == pe_gpu_abi.OP_DISPATCH_UPSCALER {
+        let a = take_words(w, mut pos, 10u64)?
+        let _ = WgpuRaw.dawn_dispatch_upscaler(
+            h, a[0], a[1], a[2], a[3], a[4], a[5],
+            real_value(a[6]), real_value(a[7]), a[8], real_value(a[9]),
+        )
+        report.compute_dispatches += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_PLACE_IN_TREE {
+        let head = take_words(w, mut pos, 3u64)?
+        for _ in 0u32..head[2] {
+            let inst = take_words(w, mut pos, 3u64)?
+            let rows = take_words(w, mut pos, 12u64)?
+            let _ = WgpuRaw.dawn_place_instance(h, inst[0], inst[1], inst[2], rows)
+        }
+        let _ = WgpuRaw.dawn_place_in_tree(h, head[0], head[1])
+        return
+    }
+    if op == pe_gpu_abi.OP_BUILD_TREES {
+        let model_count = take_words(w, mut pos, 1u64)?[0]
+        for _ in 0u32..model_count {
+            let mh = take_words(w, mut pos, 2u64)?
+            for _ in 0u32..mh[1] {
+                let p = take_words(w, mut pos, 5u64)?
+                let _ = WgpuRaw.dawn_blas_build_part(h, p[0], p[1], p[2], p[3], p[4])
+            }
+            let _ = WgpuRaw.dawn_tree_push_model(h, mh[0])
+        }
+        let tail = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_build_trees(h, tail[0], tail[1])
+        return
+    }
+    if op == pe_gpu_abi.OP_BUILD_BLAS || op == pe_gpu_abi.OP_REFIT_BLAS {
+        let head = take_words(w, mut pos, 2u64)?
+        for _ in 0u32..head[1] {
+            let p = take_words(w, mut pos, 5u64)?
+            let _ = WgpuRaw.dawn_blas_build_part(h, p[0], p[1], p[2], p[3], p[4])
+        }
+        let refit = if op == pe_gpu_abi.OP_REFIT_BLAS { 1u32 } else { 0u32 }
+        let _ = WgpuRaw.dawn_build_blas(h, head[0], refit)
+        return
+    }
+    if op == pe_gpu_abi.OP_BUILD_TLAS || op == pe_gpu_abi.OP_REFIT_TLAS {
+        let a = take_words(w, mut pos, 2u64)?
+        let refit = if op == pe_gpu_abi.OP_REFIT_TLAS { 1u32 } else { 0u32 }
+        let _ = WgpuRaw.dawn_build_tlas(h, a[0], a[1], refit)
         return
     }
     fail PacketError.Unknown

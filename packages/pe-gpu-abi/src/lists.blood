@@ -15,6 +15,10 @@ pub const OP_READ_LATER: u32            = 65u32
 pub const OP_CREATE_BLAS: u32           = 66u32
 pub const OP_CREATE_TLAS: u32           = 67u32
 pub const OP_SCENE_READY: u32           = 68u32
+pub const OP_BUILD_BLAS: u32            = 73u32
+pub const OP_REFIT_BLAS: u32            = 74u32
+pub const OP_BUILD_TLAS: u32            = 75u32
+pub const OP_REFIT_TLAS: u32            = 76u32
 
 /// No operands. A window can hand the finished scene to the GPU now,
 /// before acquiring its image for reconstruction and transfer. This is
@@ -252,6 +256,59 @@ pub fn CommandEncoder.build_instances(mut e: CommandEncoder, tlas: Tlas, used: u
     e.used_leases.push(tlas.lease)
     e.stream.push_hdr(OP_BUILD_TREES, 3u32)
     e.stream.push_word(0u32)
+    e.stream.push_word(tlas.id)
+    e.stream.push_word(used)
+}
+
+priv fn CommandEncoder.encode_blas_op(mut e: CommandEncoder, op: u32, blas: Blas, parts: [TreeTriangles]) {
+    assert e.active_pass == 0u32
+    e.used_leases.push(blas.lease)
+    let n = parts.len().to_u32()
+    e.stream.push_hdr(op, 2u32 + 5u32 * n)
+    e.stream.push_word(blas.id)
+    e.stream.push_word(n)
+    for p in parts {
+        e.used_leases.push(p.vertices.lease)
+        e.stream.push_word(p.vertices.id)
+        e.stream.push_word(p.first_vertex)
+        e.stream.push_word(p.stride)
+        match p.indices {
+            .Some(b) => {
+                e.used_leases.push(b.lease)
+                e.stream.push_word(b.id)
+            }
+            .None => e.stream.push_word(0u32)
+        }
+        e.stream.push_word(p.first_index)
+    }
+}
+
+/// Build a single BLAS from its triangle geometry buffers (`OP_BUILD_BLAS`).
+pub fn CommandEncoder.build_blas(mut e: CommandEncoder, blas: Blas, parts: [TreeTriangles]) {
+    e.encode_blas_op(OP_BUILD_BLAS, blas, parts)
+}
+
+/// Refit an existing BLAS in place after skinned/dynamic vertex buffer updates (`OP_REFIT_BLAS`).
+/// Requires `TREE_ALLOW_UPDATE` on `create_blas`.
+pub fn CommandEncoder.refit_blas(mut e: CommandEncoder, blas: Blas, parts: [TreeTriangles]) {
+    e.encode_blas_op(OP_REFIT_BLAS, blas, parts)
+}
+
+/// Build a TLAS from the first `used` placed instances (`OP_BUILD_TLAS`).
+pub fn CommandEncoder.build_tlas(mut e: CommandEncoder, tlas: Tlas, used: u32) {
+    assert e.active_pass == 0u32
+    e.used_leases.push(tlas.lease)
+    e.stream.push_hdr(OP_BUILD_TLAS, 2u32)
+    e.stream.push_word(tlas.id)
+    e.stream.push_word(used)
+}
+
+/// Refit an existing TLAS in place after instance transform or mask updates (`OP_REFIT_TLAS`).
+/// Requires `TREE_ALLOW_UPDATE` on `create_tlas`.
+pub fn CommandEncoder.refit_tlas(mut e: CommandEncoder, tlas: Tlas, used: u32) {
+    assert e.active_pass == 0u32
+    e.used_leases.push(tlas.lease)
+    e.stream.push_hdr(OP_REFIT_TLAS, 2u32)
     e.stream.push_word(tlas.id)
     e.stream.push_word(used)
 }

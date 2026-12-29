@@ -1,0 +1,722 @@
+/// Real Apple Silicon Metal GPU verification tests for UE6-T2-I:
+/// 1. Native hardware Apple `MetalFX` Spatial (`MTLFXSpatialScaler`) & Temporal (`MTLFXTemporalScaler`)
+///    640x360 -> 1280x720 upscaling + portable GPU Lanczos-2/RCAS fallback, pixel readback & GPU timing.
+/// 2. Tiered bindless (`binding_array`) > 16 textures: 48 distinct textures in one compute pass AND
+///    64 distinct textures (32 VS + 32 FS) sampled in a single draw call on real Apple M2 Max Metal.
+/// 3. Full RT `OP_CREATE_BLAS` / `OP_CREATE_TLAS` / `OP_BUILD_BLAS` / `OP_REFIT_BLAS` (after live GPU
+///    skinned vertex deformation) / `OP_PLACE_IN_TREE` / `OP_BUILD_TLAS` / `OP_REFIT_TLAS` /
+///    `OP_BUILD_TREES` round-trip + validation audit with 0 validation errors.
+namespace pe.ffi.wgpu
+
+priv fn rhi_f32_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn rhi_is_finite(x: f32) -> bool {
+    let bits = std.f32.to_bits(x)
+    (bits & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+test "UE6-T2-I: real hardware MetalFX Spatial 640x360->1280x720 upscaling produces crisp pixels with measured GPU latency" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        assert (info.features & FEAT_UPSCALE_SPATIAL) != 0u32
+        if info.backend == BACKEND_METAL {
+            assert (info.features & FEAT_UPSCALE_TEMPORAL) != 0u32
+        }
+
+        let in_w = 640u32
+        let in_h = 360u32
+        let out_w = 1280u32
+        let out_h = 720u32
+
+        let dev = pe_gpu_abi.GpuDevice.new(out_w, out_h, 101u64)
+        dev.set_features(info.features)
+        assert dev.has_upscale_spatial()
+
+        let in_tex = dev.create_image("fx_in", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_BGRA8UNORM,
+            usage: gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+        })?
+        let out_tex = dev.create_image("fx_out", pe_gpu_abi.ImageDesc {
+            width: out_w, height: out_h, format: pe_gpu_abi.FMT_BGRA8UNORM,
+            usage: gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        })?
+
+        // Upload high-contrast 16px checkerboard + smooth spatial gradient (BGRA8Unorm)
+        let src_px = Vec.filled<u8>((in_w * in_h * 4u32).to_u64(), 0u8)
+        for y in 0u32..in_h {
+            let g_val = ((y * 255u32) / in_h).to_u8()
+            for x in 0u32..in_w {
+                let idx = ((y * in_w + x) * 4u32).to_u64()
+                let hi = (((x / 16u32) + (y / 16u32)) & 1u32) == 0u32
+                src_px[idx + 0u64] = if hi { 220u8 } else { 30u8 } // B (checkerboard)
+                src_px[idx + 1u64] = g_val                         // G (vertical gradient)
+                src_px[idx + 2u64] = ((x * 255u32) / in_w).to_u8() // R (horizontal gradient)
+                src_px[idx + 3u64] = 255u8                         // A
+            }
+        }
+        dev.write_image(in_tex, 0u32, [0u32, 0u32, 0u32], [in_w, in_h, 1u32], in_w * 4u32, in_h, src_px.view_of())?
+
+        let up = dev.create_upscaler(pe_gpu_abi.UpscalerDesc {
+            input_width: in_w, input_height: in_h,
+            output_width: out_w, output_height: out_h,
+            color_format: pe_gpu_abi.FMT_BGRA8UNORM,
+            mode: pe_gpu_abi.UPSCALE_MODE_PERCEPTUAL,
+            kind: .MetalFxSpatial,
+        })?
+
+        // 1280 * 4 = 5120 bytes per row (already 256-byte aligned: 5120 = 20 * 256!)
+        let rb_bytes = (out_w * out_h * 4u32).to_u64()
+        let rb = dev.create_buffer("fx_rb", gpu.BufferDesc {
+            size: rb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        })?
+
+        // Warmup + steady-state MetalFX dispatches (3 total)
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        for _ in 0u32..3u32 {
+            enc.dispatch_upscaler(up, pe_gpu_abi.UpscalerDispatchDesc {
+                color_tex: in_tex.id, output_tex: out_tex.id, sharpness: 0.5f32,
+            })
+        }
+        enc.copy_image(
+            .Image { image: out_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb.id, offset: 0u32, row_bytes: out_w * 4u32, rows: out_h },
+            [out_w, out_h, 1u32],
+        )
+        enc.read_later(901u32, rb, 0u32, rb_bytes.to_u32())
+        let fence = dev.submit_hidden(enc)?
+        exec_device_stream(ctx, mut dev)
+
+        // Verify hardware provider & measured GPU execution latency!
+        let provider = 0u32
+        let gpu_ns = 0u64
+        let dispatches = 0u32
+        assert WgpuRaw.dawn_upscaler_stats(ctx, up.id, mut provider, mut gpu_ns, mut dispatches) == 0i32
+        if info.backend == BACKEND_METAL {
+            assert provider == 1u32 // REAL Apple Silicon MTLFXSpatialScaler!
+        } else {
+            assert provider == 3u32
+        }
+        assert dispatches == 3u32
+        assert gpu_ns > 0u64 && gpu_ns < 50_000_000u64
+
+        // Read back 1280x720 BGRA8 pixels and verify sharpness, contrast, and spatial gradient!
+        let out_px = Vec.filled<u8>(rb_bytes, 0u8)
+        let got_n = -3i64
+        for _ in 0..5000 {
+            got_n = WgpuRaw.take_readback(ctx, 901u32, mut out_px.items.slice_mut(0u64, rb_bytes))
+            if got_n != -3i64 { break }
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+        }
+        assert got_n == rb_bytes.to_i64()
+
+        // High checker tile center (16, 16) vs low checker tile center (48, 16) in 2x upscaled image
+        let p_hi = ((16u32 * out_w + 16u32) * 4u32).to_u64()
+        let p_lo = ((16u32 * out_w + 48u32) * 4u32).to_u64()
+        let p_br = (((out_h - 16u32) * out_w + (out_w - 16u32)) * 4u32).to_u64()
+        assert out_px[p_hi + 0u64] > 180u8
+        assert out_px[p_lo + 0u64] < 70u8
+        assert out_px[p_hi + 0u64] > out_px[p_lo + 0u64] + 110u8
+        assert out_px[p_br + 1u64] > out_px[p_hi + 1u64] + 180u8 // G vertical gradient preserved
+        assert out_px[p_br + 2u64] > out_px[p_hi + 2u64] + 180u8 // R horizontal gradient preserved
+        assert out_px[p_hi + 3u64] == 255u8 && out_px[p_br + 3u64] == 255u8
+
+        // Clean deferred destroy via OP_DESTROY_UPSCALER
+        assert dev.destroy_upscaler(up)
+        assert dev.complete_fence(fence)
+        exec_device_stream(ctx, mut dev)
+        assert WgpuRaw.dawn_upscaler_stats(ctx, up.id, mut provider, mut gpu_ns, mut dispatches) != 0i32
+    }
+}
+
+test "UE6-T2-I: real hardware MetalFX Temporal 640x360->1280x720 HDR + portable FSR Lanczos/RCAS fallback" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+
+        let (in_w, in_h) = (640u32, 360u32)
+        let (out_w, out_h) = (1280u32, 720u32)
+        let dev = pe_gpu_abi.GpuDevice.new(out_w, out_h, 102u64)
+
+        // Render synthetic 640x360 HDR RGBA16Float color + Depth32Float + RG16Float motion vectors on GPU
+        let hdr_col = dev.create_image("hdr_col", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+        let hdr_col_v = dev.create_image_view(hdr_col, pe_gpu_abi.ViewDesc {})?
+        let hdr_dep = dev.create_image("hdr_dep", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        })?
+        let hdr_dep_v = dev.create_image_view(hdr_dep, pe_gpu_abi.ViewDesc {})?
+        let hdr_mot = dev.create_image("hdr_mot", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_RG16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+        let hdr_mot_v = dev.create_image_view(hdr_mot, pe_gpu_abi.ViewDesc {})?
+        let hdr_out = dev.create_image("hdr_out", pe_gpu_abi.ImageDesc {
+            width: out_w, height: out_h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+        let hdr_out_v = dev.create_image_view(hdr_out, pe_gpu_abi.ViewDesc {})?
+
+        let gen_wgsl = """
+struct FOut { @location(0) col: vec4f, @location(1) mot: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(uv * 2.0 - vec2f(1.0), 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> FOut {
+    let u = p.x / 640.0;
+    let v = p.y / 360.0;
+    let chk = select(0.15, 1.8, (((u32(p.x) / 16u) + (u32(p.y) / 16u)) & 1u) == 0u);
+    return FOut(vec4f(0.1 + 1.5 * u, 0.1 + 1.5 * v, chk, 1.0), vec4f(0.0, 0.0, 0.0, 0.0));
+}
+"""
+        let gen_mod = dev.create_shader_module("hdr_gen", gen_wgsl)?
+        let gen_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "hdr_gen", vertex: gen_mod, vertex_entry: "vs",
+            fragment: .Some(gen_mod), fragment_entry: "fs",
+            targets: [
+                pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+                pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT },
+            ],
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }),
+        })?
+
+        // Sample 4 probe locations + verify finiteness over the full 1280x720 HDR upscaled image on GPU
+        let probe_wgsl = """
+@group(0) @binding(0) var img: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn probe() {
+    let dim = textureDimensions(img);
+    let p_hi = textureLoad(img, vec2i(16, 16), 0);
+    let p_lo = textureLoad(img, vec2i(48, 16), 0);
+    let p_br = textureLoad(img, vec2i(i32(dim.x) - 16, i32(dim.y) - 16), 0);
+    // Stride-check across image for NaN/Inf
+    var bad = 0u;
+    for (var y = 0u; y < dim.y; y = y + 16u) {
+        for (var x = 0u; x < dim.x; x = x + 16u) {
+            let c = textureLoad(img, vec2i(i32(x), i32(y)), 0);
+            if (!(c.r >= -1e6 && c.r <= 1e6 && c.g >= -1e6 && c.g <= 1e6 && c.b >= -1e6 && c.b <= 1e6)) {
+                bad = bad + 1u;
+            }
+        }
+    }
+    out[0] = bad;
+    out[1] = bitcast<u32>(p_hi.b);
+    out[2] = bitcast<u32>(p_lo.b);
+    out[3] = bitcast<u32>(p_br.r);
+    out[4] = bitcast<u32>(p_br.g);
+    out[5] = bitcast<u32>(p_hi.r);
+    out[6] = bitcast<u32>(p_hi.g);
+    out[7] = dim.x;
+}
+"""
+        let probe_mod = dev.create_shader_module("hdr_probe", probe_wgsl)?
+        let probe_pipe = dev.create_compute_pipeline(0u32, probe_mod, "probe", false)?
+        let probe_buf = dev.create_buffer("probe_out", gpu.BufferDesc {
+            size: 32u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC),
+        })?
+        let probe_rb = dev.create_buffer("probe_rb", gpu.BufferDesc {
+            size: 32u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        })?
+        let probe_bg = dev.create_bind_group(probe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: hdr_out_v.id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: probe_buf.id, offset: 0u32, size: 32u32 },
+        ])?
+
+        let temp_up = dev.create_upscaler(pe_gpu_abi.UpscalerDesc {
+            input_width: in_w, input_height: in_h,
+            output_width: out_w, output_height: out_h,
+            color_format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            depth_format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            motion_format: pe_gpu_abi.FMT_RG16FLOAT,
+            mode: pe_gpu_abi.UPSCALE_MODE_HDR,
+            kind: .MetalFxTemporal,
+        })?
+
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.begin_wide_pass(
+            "hdr_gen",
+            [pe_gpu_abi.PassColor { view: hdr_col_v.id }, pe_gpu_abi.PassColor { view: hdr_mot_v.id }],
+            .Some(pe_gpu_abi.PassDepth { view: hdr_dep_v.id, clear: 0.5f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        e.set_render_pipeline(gen_pipe)
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+
+        // 3 temporal frames with Halton-style subpixel jitter
+        e.dispatch_upscaler(temp_up, pe_gpu_abi.UpscalerDispatchDesc {
+            color_tex: hdr_col.id, depth_tex: hdr_dep.id, motion_tex: hdr_mot.id, output_tex: hdr_out.id,
+            jitter_x: 0.0f32, jitter_y: 0.0f32, reset: true, sharpness: 0.5f32,
+        })
+        e.dispatch_upscaler(temp_up, pe_gpu_abi.UpscalerDispatchDesc {
+            color_tex: hdr_col.id, depth_tex: hdr_dep.id, motion_tex: hdr_mot.id, output_tex: hdr_out.id,
+            jitter_x: 0.25f32, jitter_y: -0.25f32, reset: false, sharpness: 0.5f32,
+        })
+        e.dispatch_upscaler(temp_up, pe_gpu_abi.UpscalerDispatchDesc {
+            color_tex: hdr_col.id, depth_tex: hdr_dep.id, motion_tex: hdr_mot.id, output_tex: hdr_out.id,
+            jitter_x: -0.25f32, jitter_y: 0.25f32, reset: false, sharpness: 0.5f32,
+        })
+        e.begin_compute_pass("hdr_probe")
+        e.set_compute_pipeline(probe_pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, probe_bg, [])
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        e.copy_buffer_to_buffer(probe_buf, 0u32, probe_rb, 0u32, 32u32)
+        e.read_later(902u32, probe_rb, 0u32, 32u32)
+        let _ = dev.submit_hidden(e)?
+        exec_device_stream(ctx, mut dev)
+
+        let prov = 0u32
+        let gpu_ns = 0u64
+        let disps = 0u32
+        assert WgpuRaw.dawn_upscaler_stats(ctx, temp_up.id, mut prov, mut gpu_ns, mut disps) == 0i32
+        if info.backend == BACKEND_METAL {
+            assert prov == 2u32 // REAL Apple Silicon MTLFXTemporalScaler!
+        }
+        assert disps == 3u32 && gpu_ns > 0u64
+
+        let w = wait_readback_words(ctx, 902u32, 8u64)
+        assert w[0u64] == 0u32 // 0 NaN/Inf across entire 1280x720 HDR output!
+        assert w[7u64] == 1280u32
+        let hi_b = std.f32.from_bits(w[1u64])
+        let lo_b = std.f32.from_bits(w[2u64])
+        let br_r = std.f32.from_bits(w[3u64])
+        let br_g = std.f32.from_bits(w[4u64])
+        let hi_r = std.f32.from_bits(w[5u64])
+        let hi_g = std.f32.from_bits(w[6u64])
+        assert rhi_is_finite(hi_b) && rhi_is_finite(lo_b) && rhi_is_finite(br_r)
+        assert hi_b > lo_b + 0.5f32 // HDR checker contrast preserved!
+        assert br_r > hi_r + 0.8f32 && br_g > hi_g + 0.8f32 // HDR spatial gradients preserved!
+
+        // Also test explicit portable FSR Lanczos-2 + RCAS compute fallback path!
+        let fsr_up = dev.create_upscaler(pe_gpu_abi.UpscalerDesc {
+            input_width: in_w, input_height: in_h,
+            output_width: out_w, output_height: out_h,
+            color_format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            mode: pe_gpu_abi.UPSCALE_MODE_HDR,
+            kind: .Fsr,
+        })?
+        let e2 = pe_gpu_abi.CommandEncoder.new()
+        e2.dispatch_upscaler(fsr_up, pe_gpu_abi.UpscalerDispatchDesc {
+            color_tex: hdr_col.id, output_tex: hdr_out.id, sharpness: 0.75f32,
+        })
+        e2.begin_compute_pass("fsr_probe")
+        e2.set_compute_pipeline(probe_pipe)
+        e2.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, probe_bg, [])
+        e2.dispatch_workgroups(1u32, 1u32, 1u32)
+        e2.end_compute_pass()
+        e2.copy_buffer_to_buffer(probe_buf, 0u32, probe_rb, 0u32, 32u32)
+        e2.read_later(903u32, probe_rb, 0u32, 32u32)
+        let _ = dev.submit_hidden(e2)?
+        exec_device_stream(ctx, mut dev)
+
+        assert WgpuRaw.dawn_upscaler_stats(ctx, fsr_up.id, mut prov, mut gpu_ns, mut disps) == 0i32
+        assert prov == 3u32 && disps == 1u32
+        let w2 = wait_readback_words(ctx, 903u32, 8u64)
+        assert w2[0u64] == 0u32
+        assert std.f32.from_bits(w2[1u64]) > std.f32.from_bits(w2[2u64]) + 0.8f32
+        assert std.f32.from_bits(w2[3u64]) > std.f32.from_bits(w2[5u64]) + 0.8f32
+    }
+}
+
+test "UE6-T2-I: tiered bindless binding_array samples 48 textures in 1 compute pass and 64 distinct textures in 1 draw call" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_BINDLESS_TEXTURES,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let max_bindless = WgpuRaw.context_max_bindless_textures(ctx)
+        if info.backend == BACKEND_METAL {
+            assert (info.features & FEAT_BINDLESS_TEXTURES) != 0u32
+            assert max_bindless >= 48u32 // Breaks the legacy 16-texture WebGPU ceiling!
+        }
+        if (info.features & FEAT_BINDLESS_TEXTURES) == 0u32 || max_bindless < 32u32 { return }
+
+        let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 103u64)
+        dev.set_features(info.features)
+        dev.set_max_bindless_textures(max_bindless)
+        assert dev.has_bindless_textures()
+
+        // Create 64 distinct 2x2 RGBA8 textures, each with a unique deterministic color signature!
+        let view_ids = Vec.with_capacity<u32>(64u64)
+        for i in 0u32..64u32 {
+            let tex = dev.create_image("bl_tex", pe_gpu_abi.ImageDesc {
+                width: 2u32, height: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+            })?
+            let tv = dev.create_image_view(tex, pe_gpu_abi.ViewDesc {})?
+            let r = (i * 3u32 + 5u32).to_u8()
+            let g = (250u32 - i * 3u32).to_u8()
+            let b = (i * 2u32 + 11u32).to_u8()
+            let px: [u8; 16] = [r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8]
+            dev.write_image(tex, 0u32, [0u32, 0u32, 0u32], [2u32, 2u32, 1u32], 8u32, 2u32, px)?
+            view_ids.push(tv.id)
+        }
+
+        // Part A: 48 distinct textures sampled in ONE compute dispatch via OP_CREATE_BINDLESS_GROUP!
+        if max_bindless >= 48u32 {
+            let cs_wgsl = """
+@group(0) @binding(0) var texs: binding_array<texture_2d<f32>, 48>;
+@group(0) @binding(48) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(48) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i < 48u) {
+        let c = textureLoad(texs[i], vec2u(0u, 0u), 0);
+        out[i] = u32(round(c.r * 255.0))
+               | (u32(round(c.g * 255.0)) << 8u)
+               | (u32(round(c.b * 255.0)) << 16u);
+    }
+}
+"""
+            let cs_mod = dev.create_shader_module("bindless48_cs", cs_wgsl)?
+            let bgl = dev.create_layout([
+                pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, 48u32),
+                pe_gpu_abi.Slot.buffer(48u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+            ])?
+            let pl = dev.create_pipeline_layout([bgl])?
+            let pipe = dev.create_compute_pipeline(pl.id, cs_mod, "main", false)?
+            let out_buf = dev.create_buffer("bl48_out", gpu.BufferDesc {
+                size: 48u64 * 4u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC),
+            })?
+            let rb_buf = dev.create_buffer("bl48_rb", gpu.BufferDesc {
+                size: 48u64 * 4u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+            })?
+            let bg = dev.create_bindless_group(pe_gpu_abi.BindlessTableDesc {
+                layout_id: bgl.id, base_binding: 0u32, array_count: 48u32,
+                extra_buf_binding: 48u32, extra_buf_id: out_buf.id, extra_buf_size: 48u32 * 4u32,
+            }, view_ids.view_of())?
+
+            let e = pe_gpu_abi.CommandEncoder.new()
+            e.begin_compute_pass("bindless48")
+            e.set_compute_pipeline(pipe)
+            e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+            e.dispatch_workgroups(1u32, 1u32, 1u32)
+            e.end_compute_pass()
+            e.copy_buffer_to_buffer(out_buf, 0u32, rb_buf, 0u32, 48u32 * 4u32)
+            e.read_later(910u32, rb_buf, 0u32, 48u32 * 4u32)
+            let _ = dev.submit_hidden(e)?
+            exec_device_stream(ctx, mut dev)
+
+            let got = wait_readback_words(ctx, 910u32, 48u64)
+            for i in 0u32..48u32 {
+                let want = (i * 3u32 + 5u32) | ((250u32 - i * 3u32) << 8u32) | ((i * 2u32 + 11u32) << 16u32)
+                assert got[i.to_u64()] == want
+            }
+        }
+
+        // Part B: 64 DISTINCT textures (32 in VS binding_array + 32 in FS binding_array) in ONE draw call!
+        let draw64_wgsl = """
+@group(0) @binding(0) var vs_texs: binding_array<texture_2d<f32>, 32>;
+@group(1) @binding(0) var fs_texs: binding_array<texture_2d<f32>, 32>;
+struct VOut {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) idx: u32,
+    @location(1) @interpolate(flat) vs_r: f32,
+}
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+    let c = vec2f(f32(vi & 1u), f32(vi >> 1u));
+    let x = (f32(ii) + c.x) / 16.0 - 1.0;
+    let y = c.y * 2.0 - 1.0;
+    let vr = textureLoad(vs_texs[ii], vec2u(0u, 0u), 0).r;
+    return VOut(vec4f(x, y, 0.0, 1.0), ii, vr);
+}
+@fragment fn fs(in: VOut) -> @location(0) vec4f {
+    let fc = textureLoad(fs_texs[in.idx], vec2u(0u, 0u), 0);
+    return vec4f(in.vs_r, fc.r, fc.b, 1.0);
+}
+"""
+        let draw_mod = dev.create_shader_module("bindless64_draw", draw64_wgsl)?
+        let bgl_vs = dev.create_layout([
+            pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, 32u32),
+        ])?
+        let bgl_fs = dev.create_layout([
+            pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, 32u32),
+        ])?
+        let pl_draw = dev.create_pipeline_layout([bgl_vs, bgl_fs])?
+        let rpipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "bindless64_draw", layout: pl_draw.id,
+            vertex: draw_mod, vertex_entry: "vs",
+            fragment: .Some(draw_mod), fragment_entry: "fs",
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }],
+            topology: pe_gpu_abi.TRIANGLE_STRIP,
+        })?
+
+        let views_0 = [view_ids[i] for i in 0u64..32u64]
+        let views_1 = [view_ids[32u64 + i] for i in 0u64..32u64]
+        let bg_vs = dev.create_bindless_group(pe_gpu_abi.BindlessTableDesc { layout_id: bgl_vs.id }, views_0.view_of())?
+        let bg_fs = dev.create_bindless_group(pe_gpu_abi.BindlessTableDesc { layout_id: bgl_fs.id }, views_1.view_of())?
+
+        let rt = dev.create_image("bl64_rt", pe_gpu_abi.ImageDesc {
+            width: 32u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        })?
+        let rt_v = dev.create_image_view(rt, pe_gpu_abi.ViewDesc {})?
+        let rb64 = dev.create_buffer("bl64_rb", gpu.BufferDesc {
+            size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        })?
+
+        let e2 = pe_gpu_abi.CommandEncoder.new()
+        e2.begin_wide_pass("bindless64", [pe_gpu_abi.PassColor { view: rt_v.id }], .None, pe_gpu_abi.PassExtra {})
+        e2.set_render_pipeline(rpipe)
+        e2.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg_vs, [])
+        e2.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, bg_fs, [])
+        e2.draw(4u32, 32u32, 0u32, 0u32)
+        e2.end_render_pass()
+        e2.copy_image(
+            .Image { image: rt.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb64.id, offset: 0u32, row_bytes: 256u32, rows: 1u32 },
+            [32u32, 1u32, 1u32],
+        )
+        e2.read_later(911u32, rb64, 0u32, 256u32)
+        let _ = dev.submit_hidden(e2)?
+        exec_device_stream(ctx, mut dev)
+
+        let px = wait_readback_words(ctx, 911u32, 64u64)
+        for i in 0u32..32u32 {
+            let want_r = i * 3u32 + 5u32               // from vs_texs[i] (textures 0..31)
+            let want_g = (i + 32u32) * 3u32 + 5u32     // from fs_texs[i] (textures 32..63)
+            let want_b = (i + 32u32) * 2u32 + 11u32    // from fs_texs[i] (textures 32..63)
+            let want = want_r | (want_g << 8u32) | (want_b << 16u32) | 0xff00_0000u32
+            assert px[i.to_u64()] == want
+        }
+    }
+}
+
+test "UE6-T2-I: Dawn BLAS/TLAS build, GPU-skinned vertex BLAS refit, TLAS refit, and validation audit" {
+    provide { WgpuRaw } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 104u64)
+
+        // Dynamic vertex buffer (6 vertices = 2 triangles spanning [-1, -2, 0] .. [3, 4, 5])
+        let verts: [f32; 18] = [
+            -1.0f32, -2.0f32, 0.0f32,
+             3.0f32, -2.0f32, 0.0f32,
+            -1.0f32,  4.0f32, 5.0f32,
+             3.0f32, -2.0f32, 0.0f32,
+             3.0f32,  4.0f32, 5.0f32,
+            -1.0f32,  4.0f32, 5.0f32,
+        ]
+        let vbytes = Vec.with_capacity<u8>(72u64)
+        for v in verts { vbytes.push_u32_le(std.f32.to_bits(v)) }
+        let vb = dev.create_buffer("skinned_vb", gpu.BufferDesc {
+            size: 72u64,
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_DST),
+        })?
+        dev.queue_write_buffer(vb, 0u32, vbytes.view_of())?
+
+        let blas = dev.create_blas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, [
+            pe_gpu_abi.TreePart { vertex_format: pe_gpu_abi.ATTR_FLOAT32X3, vertices: 6u32, indices: 0u32, opaque: true },
+        ])?
+        let tlas = dev.create_tlas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, 16u32)?
+
+        // Shader that binds `RES_TLAS` via `Slot.tree` and copies its 16 header words for GPU readback!
+        let inspect_wgsl = """
+@group(0) @binding(0) var<storage, read> tlas_hdr: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(16) fn inspect(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < 16u) { out[id.x] = tlas_hdr[id.x]; }
+}
+"""
+        let insp_mod = dev.create_shader_module("rt_inspect", inspect_wgsl)?
+        let insp_bgl = dev.create_layout([
+            pe_gpu_abi.Slot.tree(0u32, pe_gpu_abi.STAGE_COMPUTE),
+            pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        ])?
+        let insp_pl = dev.create_pipeline_layout([insp_bgl])?
+        let insp_pipe = dev.create_compute_pipeline(insp_pl.id, insp_mod, "inspect", false)?
+        let out_buf = dev.create_buffer("rt_out", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC),
+        })?
+        let rb_buf = dev.create_buffer("rt_rb", gpu.BufferDesc {
+            size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        })?
+        let insp_bg = dev.create_bind_group(insp_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TLAS, res_id: tlas.id, offset: 0u32, size: 0u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: out_buf.id, offset: 0u32, size: 64u32 },
+        ])?
+
+        // GPU skinning compute shader: shifts every vertex by (+5, +5, +5) in place!
+        let skin_wgsl = """
+@group(0) @binding(0) var<storage, read_write> v: array<f32>;
+@compute @workgroup_size(18) fn skin(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < 18u) { v[id.x] = v[id.x] + 5.0; }
+}
+"""
+        let skin_mod = dev.create_shader_module("rt_skin", skin_wgsl)?
+        let skin_pipe = dev.create_compute_pipeline(0u32, skin_mod, "skin", false)?
+        let skin_bg = dev.create_bind_group(skin_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vb.id, offset: 0u32, size: 72u32 },
+        ])?
+
+        // Round 1: Initial OP_BUILD_BLAS + OP_PLACE_IN_TREE + OP_BUILD_TLAS
+        let tri = [pe_gpu_abi.TreeTriangles { vertices: vb, first_vertex: 0u32, stride: 12u32, indices: .None, first_index: 0u32 }]
+        let e1 = pe_gpu_abi.CommandEncoder.new()
+        e1.build_blas(blas, tri)
+        e1.place_in_tree(tlas, 0u32, [
+            pe_gpu_abi.TreeInstance {
+                blas, custom: 7u32, mask: 0xffu32,
+                rows: [1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            },
+            pe_gpu_abi.TreeInstance {
+                blas, custom: 9u32, mask: 0xffu32,
+                rows: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 20.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            },
+        ])
+        e1.build_tlas(tlas, 2u32)
+        e1.begin_compute_pass("inspect1")
+        e1.set_compute_pipeline(insp_pipe)
+        e1.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, insp_bg, [])
+        e1.dispatch_workgroups(1u32, 1u32, 1u32)
+        e1.end_compute_pass()
+        e1.copy_buffer_to_buffer(out_buf, 0u32, rb_buf, 0u32, 64u32)
+        e1.read_later(920u32, rb_buf, 0u32, 64u32)
+        let _ = dev.submit_hidden(e1)?
+        exec_device_stream(ctx, mut dev)
+
+        let h1 = wait_readback_words(ctx, 920u32, 16u64)
+        assert h1[0u64] == 0x53414c54u32 // 'TLAS'
+        assert h1[3u64] == 2u32          // active_instances == 2
+        assert h1[4u64] == 1u32          // build_count == 1
+        assert h1[5u64] == 0u32          // refit_count == 0
+        // World AABB: inst0=[9..13, -2..4, 0..5], inst1=[-1..3, 18..24, 0..5] -> union=[-1..13, -2..24, 0..5]
+        assert rhi_f32_abs(std.f32.from_bits(h1[8u64]) - (-1.0f32)) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h1[9u64]) - (-2.0f32)) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h1[10u64]) - 0.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h1[12u64]) - 13.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h1[13u64]) - 24.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h1[14u64]) - 5.0f32) < 0.001f32
+
+        // Round 2: GPU vertex skinning (+5,+5,+5) -> OP_REFIT_BLAS -> moved inst0 (+50,0,0) -> OP_REFIT_TLAS!
+        let e2 = pe_gpu_abi.CommandEncoder.new()
+        e2.begin_compute_pass("skin")
+        e2.set_compute_pipeline(skin_pipe)
+        e2.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, skin_bg, [])
+        e2.dispatch_workgroups(1u32, 1u32, 1u32)
+        e2.end_compute_pass()
+        e2.refit_blas(blas, tri)
+        e2.place_in_tree(tlas, 0u32, [
+            pe_gpu_abi.TreeInstance {
+                blas, custom: 7u32, mask: 0xffu32,
+                rows: [1.0f32, 0.0f32, 0.0f32, 50.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            },
+        ])
+        e2.refit_tlas(tlas, 2u32)
+        e2.begin_compute_pass("inspect2")
+        e2.set_compute_pipeline(insp_pipe)
+        e2.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, insp_bg, [])
+        e2.dispatch_workgroups(1u32, 1u32, 1u32)
+        e2.end_compute_pass()
+        e2.copy_buffer_to_buffer(out_buf, 0u32, rb_buf, 0u32, 64u32)
+        e2.read_later(921u32, rb_buf, 0u32, 64u32)
+        let _ = dev.submit_hidden(e2)?
+        exec_device_stream(ctx, mut dev)
+
+        let h2 = wait_readback_words(ctx, 921u32, 16u64)
+        assert h2[3u64] == 2u32 && h2[4u64] == 1u32 && h2[5u64] == 1u32
+        // Skinned local AABB: [4..8, 3..9, 5..10]
+        // inst0 (+50,0,0) -> [54..58, 3..9, 5..10]; inst1 (0,+20,0) -> [4..8, 23..29, 5..10]
+        // Union: min=(4, 3, 5), max=(58, 29, 10)
+        assert rhi_f32_abs(std.f32.from_bits(h2[8u64]) - 4.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h2[9u64]) - 3.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h2[10u64]) - 5.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h2[12u64]) - 58.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h2[13u64]) - 29.0f32) < 0.001f32
+        assert rhi_f32_abs(std.f32.from_bits(h2[14u64]) - 10.0f32) < 0.001f32
+
+        let (k_b, b_b, r_b, i_b) = (0u32, 0u32, 0u32, 0u32)
+        assert WgpuRaw.dawn_rt_stats(ctx, blas.id, mut k_b, mut b_b, mut r_b, mut i_b) == 0i32
+        assert k_b == pe_gpu_abi.RES_BLAS && b_b == 1u32 && r_b == 1u32 && i_b == 1u32
+        let (k_t, b_t, r_t, i_t) = (0u32, 0u32, 0u32, 0u32)
+        assert WgpuRaw.dawn_rt_stats(ctx, tlas.id, mut k_t, mut b_t, mut r_t, mut i_t) == 0i32
+        assert k_t == pe_gpu_abi.RES_TLAS && b_t == 1u32 && r_t == 1u32 && i_t == 2u32
+
+        // Round 3: Combined OP_BUILD_TREES (build_models_and_instances) works with 0 validation errors
+        let e3 = pe_gpu_abi.CommandEncoder.new()
+        let tb = [pe_gpu_abi.TreeBuild { blas, parts: [tri[0u64]] }]
+        e3.build_models_and_instances(tb, tlas, 1u32)
+        let _ = dev.submit_hidden(e3)?
+        exec_device_stream(ctx, mut dev)
+        assert WgpuRaw.dawn_rt_stats(ctx, tlas.id, mut k_t, mut b_t, mut r_t, mut i_t) == 0i32
+        assert b_t == 2u32 && i_t == 1u32
+
+        // Round 4: Validation audit — out-of-bounds vertex offset & refit without TREE_ALLOW_UPDATE fail cleanly
+        let static_blas = dev.create_blas(pe_gpu_abi.TREE_FAST_TRACE, [
+            pe_gpu_abi.TreePart { vertex_format: pe_gpu_abi.ATTR_FLOAT32X3, vertices: 6u32, indices: 0u32, opaque: true },
+        ])?
+        let e_ok = pe_gpu_abi.CommandEncoder.new()
+        e_ok.build_blas(static_blas, tri)
+        let _ = dev.submit_hidden(e_ok)?
+        exec_device_stream(ctx, mut dev)
+
+        // Attempting refit on static BLAS (without TREE_ALLOW_UPDATE) must report validation error cleanly!
+        let e_bad = pe_gpu_abi.CommandEncoder.new()
+        e_bad.refit_blas(static_blas, tri)
+        let _ = dev.submit_hidden(e_bad)?
+        let rep_bad = PeWgpuExecReport.zero()
+        let _ = execute_stream(ctx, dev.stream.cmds.view_of(), dev.stream.payload.view_of(), mut rep_bad)
+        dev.begin_frame()
+        assert rep_bad.validation_errors > 0u32
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+
+        // Attempting out-of-bounds vertex offset must report validation error cleanly without device loss!
+        let e_oob = pe_gpu_abi.CommandEncoder.new()
+        e_oob.build_blas(blas, [pe_gpu_abi.TreeTriangles {
+            vertices: vb, first_vertex: 1u32 << 20u32, stride: 12u32, indices: .None, first_index: 0u32,
+        }])
+        let _ = dev.submit_hidden(e_oob)?
+        let rep_oob = PeWgpuExecReport.zero()
+        let _ = execute_stream(ctx, dev.stream.cmds.view_of(), dev.stream.payload.view_of(), mut rep_oob)
+        dev.begin_frame()
+        assert rep_oob.validation_errors > 0u32
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+    }
+}

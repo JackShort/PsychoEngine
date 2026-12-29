@@ -1,0 +1,197 @@
+/// Native hardware upscaler command-stream ABI (`MetalFX` Spatial/Temporal on Apple Silicon,
+/// plus provider abstraction for `FSR` / `DLSS` / `XeSS`).
+/// Pure Venom (`caps: []`, Wasm32 clean, zero `std.Unsafe`, zero FFI).
+namespace pe_gpu_abi
+
+pub const OP_CREATE_UPSCALER: u32   = 69u32
+pub const OP_DISPATCH_UPSCALER: u32 = 70u32
+pub const OP_DESTROY_UPSCALER: u32  = 71u32
+
+pub const RES_UPSCALER: u32 = 14u32
+
+/// Color processing mode for spatial/temporal hardware upscalers.
+pub const UPSCALE_MODE_PERCEPTUAL: u32 = 0u32
+pub const UPSCALE_MODE_LINEAR: u32     = 1u32
+pub const UPSCALE_MODE_HDR: u32        = 2u32
+
+/// Hardware/provider upscaler backend selector.
+@derive(Copy, Eq, Show)
+pub enum UpscalerKind {
+    None
+    MetalFxSpatial
+    MetalFxTemporal
+    Fsr
+    Dlss
+    XeSs
+}
+
+@inline
+pub fn upscaler_kind_code(k: UpscalerKind) -> u32 {
+    match k {
+        .None => 0u32
+        .MetalFxSpatial => 1u32
+        .MetalFxTemporal => 2u32
+        .Fsr => 3u32
+        .Dlss => 4u32
+        .XeSs => 5u32
+    }
+}
+
+@inline
+pub fn upscaler_kind_from_code(c: u32) -> UpscalerKind {
+    match c {
+        1u32 => .MetalFxSpatial
+        2u32 => .MetalFxTemporal
+        3u32 => .Fsr
+        4u32 => .Dlss
+        5u32 => .XeSs
+        _ => .None
+    }
+}
+
+/// Configuration for creating a hardware/compute upscaler instance (`OP_CREATE_UPSCALER`).
+@derive(Copy, Eq, Show)
+pub struct UpscalerDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32 = FMT_BGRA8UNORM
+    pub depth_format: u32 = FMT_NONE
+    pub motion_format: u32 = FMT_NONE
+    pub mode: u32 = UPSCALE_MODE_PERCEPTUAL
+    pub kind: UpscalerKind = .MetalFxSpatial
+}
+
+/// Per-frame dispatch inputs for `OP_DISPATCH_UPSCALER` (texture IDs, subpixel jitter, reset, sharpness).
+@derive(Copy, Eq, Show)
+pub struct UpscalerDispatchDesc {
+    pub color_tex: u32
+    pub depth_tex: u32 = 0u32
+    pub motion_tex: u32 = 0u32
+    pub exposure_tex: u32 = 0u32
+    pub output_tex: u32
+    pub jitter_x: f32 = 0.0f32
+    pub jitter_y: f32 = 0.0f32
+    pub reset: bool = false
+    pub sharpness: f32 = 0.5f32
+}
+
+/// Opaque resource handle for a GPU upscaler instance (lease-tracked by `GpuDevice`).
+@derive(Copy, Eq, Show)
+pub struct Upscaler {
+    pub id: u32
+    pub lease: gpu.ResourceId
+    pub kind: UpscalerKind
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+}
+
+/// Creates a hardware/compute upscaler (`OP_CREATE_UPSCALER`).
+pub fn GpuDevice.create_upscaler(mut d: GpuDevice, desc: UpscalerDesc) -> Upscaler fails { AbiError } {
+    if desc.input_width == 0u32 || desc.input_height == 0u32
+        || desc.output_width < desc.input_width || desc.output_height < desc.input_height
+        || desc.color_format == FMT_NONE
+    {
+        fail .InvalidLayout
+    }
+    let (id, lease) = d.alloc_slot(RES_UPSCALER)?
+    d.stream.push_hdr(OP_CREATE_UPSCALER, 10u32)
+    d.stream.push_word(id)
+    d.stream.push_word(upscaler_kind_code(desc.kind))
+    d.stream.push_word(desc.input_width)
+    d.stream.push_word(desc.input_height)
+    d.stream.push_word(desc.output_width)
+    d.stream.push_word(desc.output_height)
+    d.stream.push_word(desc.color_format)
+    d.stream.push_word(desc.depth_format)
+    d.stream.push_word(desc.motion_format)
+    d.stream.push_word(desc.mode)
+    Upscaler {
+        id
+        lease
+        kind: desc.kind
+        input_width: desc.input_width
+        input_height: desc.input_height
+        output_width: desc.output_width
+        output_height: desc.output_height
+    }
+}
+
+/// Retires and destroys an upscaler (`OP_DESTROY_UPSCALER`, deferred if still referenced by an in-flight fence).
+pub fn GpuDevice.destroy_upscaler(mut d: GpuDevice, upscaler: Upscaler) -> bool {
+    d.retire_resource(upscaler.lease)
+}
+
+/// Encodes a hardware/compute upscale dispatch between render/compute passes (`OP_DISPATCH_UPSCALER`).
+pub fn CommandEncoder.dispatch_upscaler(mut e: CommandEncoder, upscaler: Upscaler, desc: UpscalerDispatchDesc) {
+    assert e.active_pass == 0u32
+    e.used_leases.push(upscaler.lease)
+    e.stream.push_hdr(OP_DISPATCH_UPSCALER, 10u32)
+    e.stream.push_word(upscaler.id)
+    e.stream.push_word(desc.color_tex)
+    e.stream.push_word(desc.depth_tex)
+    e.stream.push_word(desc.motion_tex)
+    e.stream.push_word(desc.exposure_tex)
+    e.stream.push_word(desc.output_tex)
+    e.stream.push_word(std.f32.to_bits(desc.jitter_x))
+    e.stream.push_word(std.f32.to_bits(desc.jitter_y))
+    e.stream.push_word(if desc.reset { 1u32 } else { 0u32 })
+    e.stream.push_word(std.f32.to_bits(desc.sharpness))
+    e.stream.compute_dispatches += 1u32
+}
+
+test "upscaler ABI structs stay under 104B and encode create, dispatch, and deferred destroy" {
+    assert std.mem.size_of<UpscalerDesc>() < 104u64
+    assert std.mem.size_of<UpscalerDispatchDesc>() < 104u64
+    assert std.mem.size_of<Upscaler>() < 104u64
+
+    let dev = GpuDevice.new(1280u32, 720u32, 3u64)
+    dev.set_features(FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL | FEAT_BINDLESS_TEXTURES)
+    assert dev.has_upscale_spatial()
+    assert dev.has_upscale_temporal()
+    assert dev.has_bindless_textures()
+
+    // Reject invalid upscale dimensions (output < input or zero)
+    assert (try dev.create_upscaler(UpscalerDesc {
+        input_width: 1280u32, input_height: 720u32, output_width: 640u32, output_height: 360u32,
+    })) is .Err(.InvalidLayout)
+
+    let up = dev.create_upscaler(UpscalerDesc {
+        input_width: 640u32
+        input_height: 360u32
+        output_width: 1280u32
+        output_height: 720u32
+        color_format: FMT_RGBA16FLOAT
+        depth_format: FMT_DEPTH32FLOAT
+        motion_format: FMT_RG16FLOAT
+        mode: UPSCALE_MODE_HDR
+        kind: .MetalFxTemporal
+    })?
+    assert upscaler_kind_from_code(upscaler_kind_code(up.kind)) == .MetalFxTemporal
+
+    let enc = CommandEncoder.new()
+    enc.dispatch_upscaler(up, UpscalerDispatchDesc {
+        color_tex: 10u32
+        depth_tex: 11u32
+        motion_tex: 12u32
+        exposure_tex: 0u32
+        output_tex: 13u32
+        jitter_x: 0.25f32
+        jitter_y: -0.25f32
+        reset: true
+        sharpness: 0.75f32
+    })
+    let fence = dev.queue_submit(enc)?
+    // Destroy while in flight -> deferred until fence completes, then emits OP_DESTROY_UPSCALER!
+    let before = dev.stream.cmd_count
+    assert dev.destroy_upscaler(up)
+    assert dev.stream.cmd_count == before
+    assert dev.complete_fence(fence)
+    assert dev.stream.cmd_count == before + 1u32
+    let last_hdr = dev.stream.cmds[dev.stream.cmds.len() - 2u64]
+    assert (last_hdr & 0xffffu32) == OP_DESTROY_UPSCALER
+    assert validate_command_words(dev.stream.cmds.view_of()) == .Some(dev.stream.cmd_count)
+}

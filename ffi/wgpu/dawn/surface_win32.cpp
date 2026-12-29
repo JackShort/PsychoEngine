@@ -396,6 +396,19 @@ bool atomicRename(const std::filesystem::path &from, const std::filesystem::path
     return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
+U queryUpscalerFeatures(const Context &) {
+    return 0;
+}
+
+bool createNativeUpscaler(Context &, UpscalerResource &, std::string &) {
+    return false;
+}
+
+int dispatchNativeUpscaler(Job &, UpscalerResource &, const Texture &, const Texture &, const Texture &,
+                           const Texture &, const Texture &, float, float, bool, float) {
+    return -1;
+}
+
 } // namespace pe::platform
 
 #if defined(_MSVC_STL_UPDATE) && _MSVC_STL_UPDATE <= 202503L

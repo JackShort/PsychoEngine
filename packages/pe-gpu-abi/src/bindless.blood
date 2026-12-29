@@ -1,0 +1,107 @@
+/// Tiered bindless texture-array descriptor ABI (`OP_CREATE_BINDLESS_GROUP`, `BindlessTableDesc`).
+/// Breaks the 16-texture WebGPU ceiling via Dawn `binding_array<texture_*, N>` on native adapters
+/// while keeping portable WebGPU layouts clean.
+/// Pure Venom (`caps: []`, Wasm32 clean, zero `std.Unsafe`, zero FFI).
+namespace pe_gpu_abi
+
+pub const OP_CREATE_BINDLESS_GROUP: u32 = 72u32
+
+pub const BINDLESS_NO_BINDING: u32 = 0xffff_ffffu32
+
+/// Descriptor for creating a bindless texture-array bind group (`OP_CREATE_BINDLESS_GROUP`).
+/// Pairs a contiguous `binding_array` of sampled texture views starting at `base_binding` with
+/// optional companion sampler and storage/uniform buffer bindings in the same bind group.
+@derive(Copy, Eq, Show)
+pub struct BindlessTableDesc {
+    pub layout_id: u32
+    pub owner_kind: u32 = BG_LAYOUT_EXPLICIT
+    pub group_index: u32 = 0u32
+    pub base_binding: u32 = 0u32
+    pub array_count: u32 = 0u32
+    pub sampler_binding: u32 = BINDLESS_NO_BINDING
+    pub sampler_id: u32 = 0u32
+    pub extra_buf_binding: u32 = BINDLESS_NO_BINDING
+    pub extra_buf_id: u32 = 0u32
+    pub extra_buf_offset: u32 = 0u32
+    pub extra_buf_size: u32 = 0u32
+}
+
+/// Encodes `OP_CREATE_BINDLESS_GROUP` populating `base_binding .. base_binding + count` with
+/// `texture_views` (plus optional companion sampler/buffer) in a single compact wire packet.
+pub fn GpuDevice.create_bindless_group(
+    mut d: GpuDevice,
+    desc: BindlessTableDesc,
+    texture_views: [u32],
+) -> BindGroup fails { AbiError } {
+    let count: u64 = if desc.array_count == 0u32 { texture_views.len() } else { desc.array_count.to_u64() }
+    if count == 0u64 || count > texture_views.len() || count > 4096u64 {
+        fail .InvalidLayout
+    }
+    let (id, lease) = d.alloc_slot(RES_BIND_GROUP)?
+    d.stream.push_hdr(OP_CREATE_BINDLESS_GROUP, 12u32 + count.to_u32())
+    d.stream.push_word(id)
+    d.stream.push_word(desc.layout_id)
+    d.stream.push_word(desc.owner_kind)
+    d.stream.push_word(desc.group_index)
+    d.stream.push_word(desc.base_binding)
+    d.stream.push_word(count.to_u32())
+    d.stream.push_word(desc.sampler_binding)
+    d.stream.push_word(desc.sampler_id)
+    d.stream.push_word(desc.extra_buf_binding)
+    d.stream.push_word(desc.extra_buf_id)
+    d.stream.push_word(desc.extra_buf_offset)
+    d.stream.push_word(desc.extra_buf_size)
+    for i in 0u64..count {
+        d.stream.push_word(texture_views[i])
+    }
+    BindGroup { id, lease }
+}
+
+test "bindless table descriptor stays under 104B and encodes 64 texture views cleanly" {
+    assert std.mem.size_of<BindlessTableDesc>() < 104u64
+    let dev = GpuDevice.new(64u32, 64u32, 5u64)
+    dev.set_features(FEAT_BINDLESS_TEXTURES)
+    dev.set_max_bindless_textures(64u32)
+    assert dev.has_bindless_textures() && dev.max_bindless_textures == 64u32
+
+    let bgl = dev.create_layout([
+        Slot.texture_array(0u32, STAGE_COMPUTE, SAMPLE_FLOAT, VIEW_2D, 64u32),
+        Slot.buffer(64u32, STAGE_COMPUTE, BIND_STORAGE),
+    ])?
+    let views = [100u32 + i for i in 0u32..64u32]
+    let bg = dev.create_bindless_group(BindlessTableDesc {
+        layout_id: bgl.id
+        base_binding: 0u32
+        extra_buf_binding: 64u32
+        extra_buf_id: 999u32
+        extra_buf_size: 256u32
+    }, views.view_of())?
+    assert bg.id > bgl.id
+    assert validate_command_words(dev.stream.cmds.view_of()) == .Some(dev.stream.cmd_count)
+    // Empty views must fail validation
+    let empty: [u32; 0] = []
+    assert (try dev.create_bindless_group(BindlessTableDesc { layout_id: bgl.id }, empty)) is .Err(.InvalidLayout)
+}
+
+test "granular RT BLAS and TLAS build and refit opcodes validate cleanly on the wire" {
+    let dev = GpuDevice.new(64u32, 64u32, 9u64)
+    let vb = dev.create_buffer("skin_vb", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_DST),
+    })?
+    let blas = dev.create_blas(TREE_ALLOW_UPDATE | TREE_FAST_TRACE, [
+        TreePart { vertex_format: ATTR_FLOAT32X3, vertices: 12u32, indices: 0u32, opaque: true },
+    ])?
+    let tlas = dev.create_tlas(TREE_ALLOW_UPDATE | TREE_FAST_TRACE, 8u32)?
+    let enc = CommandEncoder.new()
+    let tri = [TreeTriangles { vertices: vb, first_vertex: 0u32, stride: 12u32, indices: .None, first_index: 0u32 }]
+    enc.build_blas(blas, tri)
+    enc.place_in_tree(tlas, 0u32, [TreeInstance {
+        blas, custom: 42u32, mask: 0xffu32
+        rows: [1.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    }])
+    enc.build_tlas(tlas, 1u32)
+    enc.refit_blas(blas, tri)
+    enc.refit_tlas(tlas, 1u32)
+    let _ = dev.queue_submit(enc)?
+    assert validate_command_words(dev.stream.cmds.view_of()) == .Some(dev.stream.cmd_count)
+}

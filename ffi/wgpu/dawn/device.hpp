@@ -107,9 +107,62 @@ struct PipelineTicket {
     explicit PipelineTicket(U id) : id(id) {}
 };
 using Ticket = std::shared_ptr<PipelineTicket>;
-using Resource =
-    std::variant<std::monostate, Buffer, Texture, TextureView, Sampler, ShaderModule, BindGroupLayout,
-                 PipelineLayout, BindGroup, RenderPipeline, ComputePipeline, QuerySet, Ticket>;
+
+struct UpscalerResource {
+    U id = 0;
+    U requestedKind = 0;
+    U activeProvider = 0; // 1=MetalFxSpatial, 2=MetalFxTemporal, 3=FsrCompute
+    U inW = 0, inH = 0, outW = 0, outH = 0;
+    U colorFmt = 0, depthFmt = 255, motionFmt = 255, mode = 0;
+    Q lastGpuNs = 0;
+    U dispatches = 0;
+    std::shared_ptr<void> nativeState;
+    Texture midTex;
+    TextureView midView;
+    Buffer paramBuf;
+};
+
+struct BlasPartDesc {
+    U vertexFormat = 0;
+    U vertices = 0;
+    U indices = 0;
+    U opaque = 1;
+};
+
+struct BlasResource {
+    U id = 0;
+    U flags = 0;
+    std::vector<BlasPartDesc> parts;
+    Buffer bvhBuffer;
+    U buildCount = 0;
+    U refitCount = 0;
+    bool built = false;
+};
+
+struct TlasSlot {
+    U blasId = 0;
+    U custom = 0;
+    U mask = 0xffu;
+    float rows[12]{};
+    bool valid = false;
+};
+
+struct TlasResource {
+    U id = 0;
+    U flags = 0;
+    U maxInstances = 0;
+    U activeInstances = 0;
+    U buildCount = 0;
+    U refitCount = 0;
+    bool built = false;
+    std::vector<TlasSlot> slots;
+    Buffer tlasBuffer;
+};
+
+using Resource = std::variant<std::monostate, Buffer, Texture, TextureView, Sampler, ShaderModule,
+                              BindGroupLayout, PipelineLayout, BindGroup, RenderPipeline, ComputePipeline,
+                              QuerySet, Ticket, std::shared_ptr<UpscalerResource>,
+                              std::shared_ptr<BlasResource>, std::shared_ptr<TlasResource>>;
 struct Handoff {
     Q lateAcquire = 0, submit = 0, present = 0, scene = 0, submitted = 0;
     U offscreen = 0, late = 0;
@@ -150,6 +203,16 @@ struct Context {
     QuerySet clock;
     Buffer clockResult;
     ComputePipeline boundary;
+    bool hasSharedIOSurface = false;
+    bool hasSizedBindingArray = false;
+    std::shared_ptr<void> metalUpscalerQueue;
+    ComputePipeline upscaleEasuPipe;
+    ComputePipeline upscaleRcasPipe;
+    RenderPipeline upscalePresentPipe;
+    TextureFormat upscalePresentFmt = TextureFormat::Undefined;
+    Sampler upscaleLinearSampler;
+    ComputePipeline rtBlasAabbPipe;
+    ComputePipeline rtTlasFoldPipe;
     U nextFrame = 0;
     bool detailed = false;
     Q nextList = 1;
@@ -269,6 +332,21 @@ struct Job {
     RenderPassDepthStencilAttachment depth;
     std::vector<Read> reads;
     std::vector<CommandBuffer> batch;
+    struct BlasPartBuild {
+        U verticesBuf = 0;
+        U firstVertex = 0;
+        U stride = 0;
+        U indicesBuf = 0;
+        U firstIndex = 0;
+    };
+    struct BlasBuildItem {
+        U blasId = 0;
+        std::vector<BlasPartBuild> parts;
+    };
+    std::vector<BlasPartDesc> blasParts;
+    std::vector<BlasPartBuild> blasBuildParts;
+    std::vector<BlasBuildItem> treeBuilds;
+    std::vector<TlasSlot> tlasPlacements;
     Job(std::shared_ptr<Context> owner, bool record)
         : context(std::move(owner)), lock(context->lock), c(*context), recording(record) {
         c.signals->clear();
@@ -309,6 +387,11 @@ int dx12RemovedReason(const Context &c, U *outHr);
 int dx12RemoveDevice(const Context &c);
 std::filesystem::path cacheDirectory();
 bool atomicRename(const std::filesystem::path &from, const std::filesystem::path &to);
+U queryUpscalerFeatures(const Context &c);
+bool createNativeUpscaler(Context &c, UpscalerResource &u, std::string &error);
+int dispatchNativeUpscaler(Job &j, UpscalerResource &u, const Texture &colorTex, const Texture &depthTex,
+                           const Texture &motionTex, const Texture &exposureTex, const Texture &outputTex,
+                           float jitterX, float jitterY, bool reset, float sharpness);
 } // namespace platform
 
 std::shared_ptr<Context> find(Q id);

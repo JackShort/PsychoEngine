@@ -383,12 +383,19 @@ void createContextBody(void *raw) {
     static constexpr InstanceFeatureName kInstanceFeatures[] = {
         InstanceFeatureName::TimedWaitAny,
     };
+    static constexpr const char *kInstanceEnabledToggles[] = {
+        "allow_unsafe_apis",
+    };
+    DawnTogglesDescriptor instToggles{};
+    instToggles.enabledToggleCount = std::size(kInstanceEnabledToggles);
+    instToggles.enabledToggles = kInstanceEnabledToggles;
     auto searchStorage = platform::runtimeSearchPaths(a.dxcPath, a.dxcLen);
     std::vector<std::string_view> searchViews;
     searchViews.reserve(searchStorage.size());
     for (const auto &s : searchStorage)
         searchViews.emplace_back(s);
     dawn::native::DawnInstanceDescriptor native;
+    native.nextInChain = &instToggles;
     native.platform = c->platform.get();
     native.additionalRuntimeSearchPaths = searchViews;
     InstanceDescriptor instance{};
@@ -399,6 +406,16 @@ void createContextBody(void *raw) {
     if (!c->instance) {
         a.result = refuse("WebGPU instance creation failed");
         return;
+    }
+    {
+        SupportedWGSLLanguageFeatures wgslFeats{};
+        c->instance.GetWGSLLanguageFeatures(&wgslFeats);
+        for (size_t i = 0; i < wgslFeats.featureCount; ++i) {
+            if (wgslFeats.features[i] == WGSLLanguageFeatureName::SizedBindingArray) {
+                c->hasSizedBindingArray = true;
+                break;
+            }
+        }
     }
 
     if (a.kind) {
@@ -486,6 +503,16 @@ void createContextBody(void *raw) {
             features.push_back(F::MultiDrawIndirect);
             c->info.features |= 256u;
         }
+        if (c->hasSizedBindingArray && c->limits.maxSampledTexturesPerShaderStage > 16u) {
+            c->info.features |= 512u; // FEAT_BINDLESS_TEXTURES
+        }
+        c->hasSharedIOSurface = false;
+        if (c->adapter.HasFeature(F::SharedTextureMemoryIOSurface)) {
+            features.push_back(F::SharedTextureMemoryIOSurface);
+            c->hasSharedIOSurface = true;
+            if (c->adapter.HasFeature(F::SharedFenceMTLSharedEvent))
+                features.push_back(F::SharedFenceMTLSharedEvent);
+        }
         add(F::DepthClipControl);
         add(F::Float32Filterable);
         add(F::Float32Blendable);
@@ -495,15 +522,17 @@ void createContextBody(void *raw) {
         add(F::BGRA8UnormStorage);
 
         static constexpr const char *kDisableDxc[] = {"use_dxc"};
+        static constexpr const char *kEnableUnsafe[] = {"allow_unsafe_apis"};
         DawnTogglesDescriptor toggles{};
+        toggles.enabledToggleCount = std::size(kEnableUnsafe);
+        toggles.enabledToggles = kEnableUnsafe;
         if (isD3D12 && !allowDxc) {
             toggles.disabledToggleCount = std::size(kDisableDxc);
             toggles.disabledToggles = kDisableDxc;
         }
 
         DeviceDescriptor d{};
-        if (isD3D12 && !allowDxc)
-            d.nextInChain = &toggles;
+        d.nextInChain = &toggles;
         d.requiredFeatureCount = features.size();
         d.requiredFeatures = features.data();
         d.requiredLimits = &c->limits;
@@ -543,6 +572,8 @@ void createContextBody(void *raw) {
         return;
     }
     c->queue = c->device.GetQueue();
+    const U upscalerFeats = platform::queryUpscalerFeatures(*c);
+    c->info.features |= upscalerFeats ? upscalerFeats : 1024u; // portable Lanczos+RCAS spatial fallback
     auto id = nextId.fetch_add(1);
     Lock g(registry);
     devices.emplace(id, std::move(c));
@@ -725,6 +756,13 @@ PE_WGPU_EXPORT void pe_wgpu_context_destroy(Q id) {
     c->clearTable();
     c->clearShaderCache();
     c->boundary = nullptr;
+    c->upscaleEasuPipe = nullptr;
+    c->upscaleRcasPipe = nullptr;
+    c->upscalePresentPipe = nullptr;
+    c->upscaleLinearSampler = nullptr;
+    c->rtBlasAabbPipe = nullptr;
+    c->rtTlasFoldPipe = nullptr;
+    c->metalUpscalerQueue.reset();
     c->clockResult = nullptr;
     c->clock = nullptr;
     {
@@ -755,9 +793,15 @@ PE_WGPU_EXPORT int pe_wgpu_context_limits(Q id, Capabilities *out) {
             a.maxStorageBuffersPerShaderStage,
             a.maxSampledTexturesPerShaderStage,
             a.maxComputeWorkgroupsPerDimension,
-            0,
+            65536u,
             a.maxTextureArrayLayers};
     return 0;
+}
+PE_WGPU_EXPORT U pe_wgpu_context_max_bindless_textures(Q id) {
+    auto c = find(id);
+    if (!c)
+        return 0;
+    return c->limits.maxSampledTexturesPerShaderStage;
 }
 PE_WGPU_EXPORT int pe_wgpu_context_card_memory(Q id, CardMemory *out) {
     auto c = find(id);

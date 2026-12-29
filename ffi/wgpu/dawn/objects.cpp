@@ -106,7 +106,11 @@ DRIVER(buffer, U id, U size, U usage, const uint8_t *name, size_t len) {
     BufferDescriptor d{};
     d.size = size;
     d.label = text(name, len);
-    d.usage = BufferUsage(usage & 0x3fffffff);
+    BufferUsage bu = BufferUsage(usage & 0x3fffffff);
+    if ((usage & 0xc0000000u) && !(bu & (BufferUsage::MapRead | BufferUsage::MapWrite))) {
+        bu |= BufferUsage::Storage | BufferUsage::CopySrc;
+    }
+    d.usage = bu;
     return j.store(id, c.device.CreateBuffer(&d));
 }
 DRIVER(texture, U id, U w, U h, U layers, U mips, U samples, U fmt, U usage, U dim, const uint8_t *name,
@@ -247,6 +251,26 @@ DRIVER(layout_entry, U binding, U stages, U resource, U a, U b, U d) {
         e.storageTexture.format = format(b, c.format);
         e.storageTexture.viewDimension = dimension(d);
         break;
+    case 7: // BINDING_TREE (TLAS structured BVH buffer binding)
+        e.buffer.type = BufferBindingType::ReadOnlyStorage;
+        e.buffer.hasDynamicOffset = false;
+        e.buffer.minBindingSize = 0;
+        break;
+    case 8: { // BIND_TEXTURE_ARRAY (`binding_array<texture_*, count>`)
+        using T = TextureSampleType;
+        static constexpr T sample[] = {T::Float, T::UnfilterableFloat, T::Depth, T::Sint, T::Uint};
+        if (a >= std::size(sample))
+            return j.fail("unsupported bindless texture array sample type");
+        if (!c.hasSizedBindingArray)
+            return j.fail("device does not support WGSL sized binding_array");
+        if (d == 0 || d > c.limits.maxSampledTexturesPerShaderStage)
+            return j.fail("bindless texture array count exceeds maxSampledTexturesPerShaderStage");
+        e.bindingArraySize = d;
+        e.texture.sampleType = sample[a];
+        e.texture.viewDimension = dimension(b);
+        e.texture.multisampled = false;
+        break;
+    }
     default:
         return j.fail("unsupported bind layout entry");
     }
@@ -285,7 +309,14 @@ DRIVER(group_entry, U binding, U type, U resource, U from, U size) {
         entry.textureView = c.get<TextureView>(resource);
     else if (type == 4)
         entry.sampler = c.get<Sampler>(resource);
-    else
+    else if (type == 13) { // RES_TLAS
+        auto *tlas = c.getRef<std::shared_ptr<TlasResource>>(resource);
+        if (!tlas || !*tlas || !(*tlas)->tlasBuffer)
+            return j.fail("TLAS resource is absent or uninitialized");
+        entry.buffer = (*tlas)->tlasBuffer;
+        entry.offset = 0;
+        entry.size = WGPU_WHOLE_SIZE;
+    } else
         return j.fail("unsupported bind group resource");
     j.group.push_back(std::move(entry));
     return 0;
@@ -311,6 +342,61 @@ DRIVER(group, U id, U owner, U kind, U index) {
     auto created = c.device.CreateBindGroup(&d);
     j.group.clear();
     return j.store(id, std::move(created));
+}
+DRIVER(bindless_group, U id, U owner, U kind, U index, U baseBinding, const U *views, size_t viewCount,
+       U samplerBinding, U samplerId, U bufBinding, U bufId, U bufOffset, U bufSize) {
+    JOB;
+    if (!viewCount || !views)
+        return j.fail("bindless group requires at least one texture view");
+    if (viewCount > c.limits.maxSampledTexturesPerShaderStage)
+        return j.fail("bindless group texture count exceeds maxSampledTexturesPerShaderStage");
+    BindGroupDescriptor d{};
+    if (kind == 0)
+        d.layout = c.get<BindGroupLayout>(owner);
+    else if (kind == 1) {
+        if (auto *p = c.getRef<RenderPipeline>(owner))
+            d.layout = p->GetBindGroupLayout(index);
+    } else if (kind == 2) {
+        if (auto *p = c.getRef<ComputePipeline>(owner))
+            d.layout = p->GetBindGroupLayout(index);
+    }
+    if (!d.layout)
+        return j.fail("invalid bindless group layout parent");
+    std::vector<BindGroupEntry> entries;
+    entries.reserve(viewCount + 2u);
+    for (size_t i = 0; i < viewCount; ++i) {
+        auto v = c.get<TextureView>(views[i]);
+        if (!v)
+            return 1;
+        BindGroupEntry e{};
+        e.binding = baseBinding + U(i);
+        e.textureView = std::move(v);
+        entries.push_back(std::move(e));
+    }
+    if (samplerBinding != UINT32_MAX && samplerId != 0) {
+        auto s = c.get<Sampler>(samplerId);
+        if (!s)
+            return 1;
+        BindGroupEntry e{};
+        e.binding = samplerBinding;
+        e.sampler = std::move(s);
+        entries.push_back(std::move(e));
+    }
+    if (bufBinding != UINT32_MAX && bufId != 0) {
+        auto b = c.get<Buffer>(bufId);
+        if (!b)
+            return 1;
+        BindGroupEntry e{};
+        e.binding = bufBinding;
+        e.buffer = std::move(b);
+        e.offset = bufOffset;
+        if (bufSize)
+            e.size = bufSize;
+        entries.push_back(std::move(e));
+    }
+    d.entryCount = entries.size();
+    d.entries = entries.data();
+    return j.store(id, c.device.CreateBindGroup(&d));
 }
 DRIVER(queries, U id, U type, U count) {
     JOB;

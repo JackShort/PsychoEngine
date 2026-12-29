@@ -7,6 +7,9 @@ namespace pe_gpu_abi
 /// Optional GPU adapter/device capability bits shared across native Dawn and browser WebGPU.
 pub const FEAT_SUBGROUPS: u32           = 128u32
 pub const FEAT_MULTI_DRAW_INDIRECT: u32 = 256u32
+pub const FEAT_BINDLESS_TEXTURES: u32   = 512u32
+pub const FEAT_UPSCALE_SPATIAL: u32     = 1024u32
+pub const FEAT_UPSCALE_TEMPORAL: u32    = 2048u32
 
 /// Normal rendering samples the zero-based submission at the start of
 /// each group of five. Detailed captures can opt into every picture.
@@ -491,8 +494,11 @@ pub struct GpuDevice {
     pub frame_num: u32
     pub next_id: u32
     pub submit_serial: u32
-    /// Granted adapter/device feature mask (e.g. `FEAT_SUBGROUPS`, `FEAT_MULTI_DRAW_INDIRECT`).
+    /// Granted adapter/device feature mask (e.g. `FEAT_SUBGROUPS`, `FEAT_MULTI_DRAW_INDIRECT`,
+    /// `FEAT_BINDLESS_TEXTURES`, `FEAT_UPSCALE_SPATIAL`, `FEAT_UPSCALE_TEMPORAL`).
     pub features: u32 = 0u32
+    /// Maximum sampled textures bindable per shader stage (16 portable baseline, >16 on native bindless).
+    pub max_bindless_textures: u32 = 16u32
     pub free_ids: Vec<u32>
     pub leases: gpu.LeaseTracker
     pub upload_ring: gpu.FrameRing
@@ -594,6 +600,30 @@ pub fn GpuDevice.has_subgroups(d: GpuDevice) -> bool {
 @inline
 pub fn GpuDevice.has_multi_draw_indirect(d: GpuDevice) -> bool {
     (d.features & FEAT_MULTI_DRAW_INDIRECT) != 0u32
+}
+
+/// Whether the active GPU device supports tiered bindless texture arrays (`binding_array` > 16 textures).
+@inline
+pub fn GpuDevice.has_bindless_textures(d: GpuDevice) -> bool {
+    (d.features & FEAT_BINDLESS_TEXTURES) != 0u32
+}
+
+/// Whether the active GPU device supports hardware/native spatial upscaling (`MetalFX` spatial / provider).
+@inline
+pub fn GpuDevice.has_upscale_spatial(d: GpuDevice) -> bool {
+    (d.features & FEAT_UPSCALE_SPATIAL) != 0u32
+}
+
+/// Whether the active GPU device supports hardware/native temporal upscaling (`MetalFX` temporal / provider).
+@inline
+pub fn GpuDevice.has_upscale_temporal(d: GpuDevice) -> bool {
+    (d.features & FEAT_UPSCALE_TEMPORAL) != 0u32
+}
+
+/// Records the maximum sampled texture array capacity per shader stage reported by the active adapter.
+@inline
+pub fn GpuDevice.set_max_bindless_textures(mut d: GpuDevice, max_textures: u32) {
+    d.max_bindless_textures = if max_textures > 0u32 { max_textures } else { 16u32 }
 }
 
 /// Sub-allocates `size` bytes from the active `pkg/gpu` `FrameRing` upload slot (4-byte aligned minimum).
@@ -889,9 +919,14 @@ priv fn GpuDevice.remove_slot_at(mut d: GpuDevice, idx: u64) {
     if entry_id < d.slot_pos.len() {
         d.slot_pos[entry_id] = SLOT_NONE
     }
-    d.stream.push_hdr(OP_DESTROY_RESOURCE, 2u32)
-    d.stream.push_word(entry.kind)
-    d.stream.push_word(entry.id)
+    if entry.kind == RES_UPSCALER {
+        d.stream.push_hdr(OP_DESTROY_UPSCALER, 1u32)
+        d.stream.push_word(entry.id)
+    } else {
+        d.stream.push_hdr(OP_DESTROY_RESOURCE, 2u32)
+        d.stream.push_word(entry.kind)
+        d.stream.push_word(entry.id)
+    }
     d.free_ids.push(entry.id)
 }
 
