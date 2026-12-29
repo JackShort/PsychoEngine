@@ -553,11 +553,10 @@ pub fn probe_emitter(
             .get(&listener.room)
             .and_then(|m| m.get(emitter_room))
     {
-        for labels in paths {
-            if !labels
-                .iter()
-                .all(|k| ctx.portal_open.get(k).copied().unwrap_or(false))
-            {
+        'route: for labels in paths {
+            if !labels.iter().all(|k| {
+                ctx.portal_open.get(k).copied().unwrap_or(false) && ctx.portals.contains_key(k)
+            }) {
                 continue;
             }
             let mut start = ear;
@@ -567,8 +566,7 @@ pub fn probe_emitter(
             let mut segments = Vec::new();
             for key in labels {
                 let Some(p) = ctx.portals.get(key) else {
-                    through = 0.0;
-                    break;
+                    continue 'route;
                 };
                 let p_at = Vec3::from(p.at);
                 length += (p_at - start).length();

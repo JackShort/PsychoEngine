@@ -1241,6 +1241,139 @@ fn round2_auto_instance_params_entity_dedup_and_decal_filter_128() {
     assert!(decal_129.validate().is_err());
 }
 
+#[test]
+fn quality_command_defaults_omitted_thresholds_and_rates() {
+    let cfg = VfxConfig {
+        enabled: true,
+        effect: Some(native_light_effect_doc()),
+        instances: vec![VfxInstanceSpec {
+            position: [0.0, 1.0, 0.0],
+            seed: 7,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let proj = project_with_vfx(cfg);
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &proj.game.plugin_configs["vfx"],
+        seed: 42,
+    };
+    let mut boxed = VfxPlugin.init(&init_ctx).unwrap();
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let reg = PluginRegistry::new();
+
+    let handle = boxed
+        .as_any()
+        .downcast_ref::<VfxState>()
+        .unwrap()
+        .runtime
+        .active_instances()
+        .next()
+        .unwrap()
+        .handle;
+
+    {
+        let mut tctx = TickCtx {
+            tick: 1,
+            dt: 1.0 / 60.0,
+            seed: 42,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &reg,
+        };
+        // Omitting thresholds & rates must use Policy::default() ([1, 8, 32] and [0, 0.25, 0.5, 1])
+        // instead of [0, 0, 0]/[0, 0, 0, 0] which previously always returned REJECTED.
+        let qr = VfxPlugin
+            .script_command(
+                boxed.as_mut(),
+                "quality",
+                &json!({"handle": handle, "pixels": 2.0, "distance": 15.0}),
+                &mut tctx,
+            )
+            .unwrap();
+        assert_eq!(qr["status"], engine::ACCEPTED);
+
+        // Explicit invalid thresholds must still be rejected.
+        let bad_qr = VfxPlugin
+            .script_command(
+                boxed.as_mut(),
+                "quality",
+                &json!({"handle": handle, "pixels": 2.0, "thresholds": [0.0, 8.0, 32.0]}),
+                &mut tctx,
+            )
+            .unwrap();
+        assert_eq!(bad_qr["status"], engine::REJECTED);
+    }
+
+    let qctx = QueryCtx {
+        tick: 1,
+        seed: 42,
+        stage: &stage,
+        physics: &physics,
+        poses: &poses,
+        states: &other_states,
+        registry: &reg,
+    };
+    let insp = VfxPlugin
+        .script_query(boxed.as_ref(), "inspect", &json!({"handle": handle}), &qctx)
+        .unwrap();
+    assert_eq!(insp["status"], engine::ACCEPTED);
+    // score = 2.0 / (1.0 + 15.0 / 40.0) = 1.4545... -> tier 1 under default [1, 8, 32], rate = 0.25
+    assert_eq!(insp["tier"], 1);
+    assert!((insp["qualityScale"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((insp["score"].as_f64().unwrap() - (2.0 / 1.375)).abs() < 1e-4);
+}
+
+#[test]
+fn source_and_decal_validate_wind_drag_and_emissive_bounds() {
+    // Valid boundary values
+    for (drag, wind) in [(0.0, 0.0), (100.0, 10.0), (0.5, 2.5)] {
+        let s = VfxSourceComponent {
+            drag,
+            wind,
+            ..Default::default()
+        };
+        assert!(s.validate().is_ok(), "drag={drag}, wind={wind} should be valid");
+    }
+    // Invalid drag values
+    for bad_drag in [-0.01, 100.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let s = VfxSourceComponent {
+            drag: bad_drag,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err(), "drag={bad_drag} must be rejected");
+    }
+    // Invalid wind values
+    for bad_wind in [-0.01, 10.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let s = VfxSourceComponent {
+            wind: bad_wind,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err(), "wind={bad_wind} must be rejected");
+    }
+    // Valid and invalid decal emissive values
+    for good_em in [0.0, 1.0, 100.0] {
+        let d = VfxDecalComponent {
+            emissive: good_em,
+            ..Default::default()
+        };
+        assert!(d.validate().is_ok(), "emissive={good_em} should be valid");
+    }
+    for bad_em in [-0.01, 100.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let d = VfxDecalComponent {
+            emissive: bad_em,
+            ..Default::default()
+        };
+        assert!(d.validate().is_err(), "emissive={bad_em} must be rejected");
+    }
+}
+
 // ============================================================================
 // 5. AuthorPlugin, 24 Native Commands, Patch Ops & Flipbook PNG Baking
 // ============================================================================

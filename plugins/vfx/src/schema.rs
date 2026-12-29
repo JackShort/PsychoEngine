@@ -450,8 +450,11 @@ impl VfxSourceComponent {
         {
             return Err("vfx.Source vectors/colors must be finite (spread >= 0)".into());
         }
-        if !self.drag.is_finite() || self.drag < 0.0 {
-            return Err("vfx.Source.drag must be finite and >= 0".into());
+        if !self.drag.is_finite() || !(0.0..=100.0).contains(&self.drag) {
+            return Err("vfx.Source.drag must be finite in 0..=100".into());
+        }
+        if !self.wind.is_finite() || !(0.0..=10.0).contains(&self.wind) {
+            return Err("vfx.Source.wind must be finite in 0..=10".into());
         }
         if !self.radius[0].is_finite()
             || !self.radius[1].is_finite()
@@ -510,6 +513,9 @@ impl VfxDecalComponent {
         }
         if !self.fade.is_finite() || !(0.0..=60.0).contains(&self.fade) {
             return Err("vfx.Decal.fade must be in 0..=60".into());
+        }
+        if !self.emissive.is_finite() || !(0.0..=100.0).contains(&self.emissive) {
+            return Err("vfx.Decal.emissive must be finite in 0..=100".into());
         }
         if let Some(mode) = &self.filter_mode {
             if !matches!(mode.as_str(), "allow" | "deny") {

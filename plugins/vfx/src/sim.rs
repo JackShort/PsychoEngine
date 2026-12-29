@@ -1327,17 +1327,32 @@ impl SimPlugin for VfxPlugin {
                 Ok(reply_json(r))
             }
             "quality" => {
+                let def = Policy::default();
+                let thresholds = if args.get("thresholds").is_some_and(|v| !v.is_null()) {
+                    arg_vec3(args, "thresholds")
+                } else {
+                    def.thresholds
+                };
+                let rates = if args.get("rates").is_some_and(|v| !v.is_null()) {
+                    arg_vec4(args, "rates")
+                } else {
+                    def.rates
+                };
                 let r = s.runtime.quality(
                     arg_u32(args, "handle"),
                     Policy {
-                        pixels: arg_f32(args, "pixels", 1.0),
-                        distance: arg_f32(args, "distance", 0.0),
-                        importance: arg_f32(args, "importance", 1.0),
-                        cost: arg_f32(args, "cost", 1.0),
-                        reference_distance: arg_f32(args, "referenceDistance", 40.0),
-                        thresholds: arg_vec3(args, "thresholds"),
-                        hysteresis: arg_f32(args, "hysteresis", 0.15),
-                        rates: arg_vec4(args, "rates"),
+                        pixels: arg_f32(args, "pixels", def.pixels),
+                        distance: arg_f32(args, "distance", def.distance),
+                        importance: arg_f32(args, "importance", def.importance),
+                        cost: arg_f32(args, "cost", def.cost),
+                        reference_distance: arg_f32(
+                            args,
+                            "referenceDistance",
+                            def.reference_distance,
+                        ),
+                        thresholds,
+                        hysteresis: arg_f32(args, "hysteresis", def.hysteresis),
+                        rates,
                     },
                 );
                 Ok(reply_json(r))

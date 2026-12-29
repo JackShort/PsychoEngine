@@ -46,6 +46,14 @@ fn marker_mask_bits(mask: f32, extra: f32) -> u64 {
     lo | hi
 }
 
+const ENSEMBLE_MASK_WORDS: usize = MAX_ENSEMBLE_PARTICIPANTS.div_ceil(64);
+
+fn marker_actor_bitset(mask: f32, extra: f32) -> [u64; ENSEMBLE_MASK_WORDS] {
+    let mut words = [0u64; ENSEMBLE_MASK_WORDS];
+    words[0] = marker_mask_bits(mask, extra);
+    words
+}
+
 fn preflight(
     group_id: &str,
     ens: &EnsembleComponent,
@@ -224,13 +232,14 @@ pub fn update(
 
             let mut raised = 0u32;
             if !stopping && words_per_actor > 0 {
-                let actor_bit = 1u64 << i;
+                let actor_word = i / 64;
+                let actor_bit = 1u64 << (i % 64);
                 for (j, &[at, name, mask, extra]) in ens.markers.iter().enumerate() {
                     if name <= 0.0 || at > now {
                         continue;
                     }
-                    let bits = marker_mask_bits(mask, extra);
-                    if bits & actor_bit == 0 {
+                    let bitset = marker_actor_bitset(mask, extra);
+                    if actor_word >= bitset.len() || bitset[actor_word] & actor_bit == 0 {
                         continue;
                     }
                     let word_idx = i * words_per_actor + (j / 64);

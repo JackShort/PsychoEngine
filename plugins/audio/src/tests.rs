@@ -2627,3 +2627,100 @@ fn acoustics_four_plus_alternative_paths_retain_top_three_lowest_attenuation() {
     assert_eq!(best[1], vec!["p_direct_mid".to_string()]);
     assert_eq!(best[2], vec!["p_atrium_in".to_string(), "p_atrium_out".to_string()]);
 }
+
+#[test]
+fn probe_emitter_skips_missing_portal_without_wasted_raycasts() {
+    use crate::acoustics::{ListenerState, ProbeContext, compile_rooms, probe_emitter};
+    use crate::schema::{AcousticsConfig, BarrierMaterial, PortalConfig, RoomConfig};
+
+    let mut physics = Physics::new(Default::default()).unwrap();
+    // Solid wall between listener at (0, 1, 0) and emitter at (6, 1, 0) so direct path is blocked.
+    let mut wall = Rigid::default();
+    wall.kind = BodyKind::Static;
+    wall.shape = Collider::Box {
+        half_extents: [0.5, 4.0, 4.0],
+    };
+    wall.layer = 1;
+    wall.mask = u32::MAX;
+    physics
+        .insert("wall", &wall, [3.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+        .unwrap();
+    let terrain = Terrain {
+        form: Landform::Void,
+        water: Water::Dry,
+        ..Default::default()
+    };
+
+    let ac = AcousticsConfig {
+        rays: 5,
+        terrain: false,
+        ..AcousticsConfig::default()
+    };
+    let mut rooms_cfg = BTreeMap::new();
+    rooms_cfg.insert("street".to_string(), RoomConfig::default());
+    rooms_cfg.insert("nave".to_string(), RoomConfig::default());
+    let (compiled_rooms, ir_presets, _) = compile_rooms(&rooms_cfg);
+
+    let mut barriers = BTreeMap::new();
+    barriers.insert(
+        "wall".to_string(),
+        BarrierMaterial {
+            loss_db: 40.0,
+            cutoff_hz: 400.0,
+        },
+    );
+
+    // One valid portal + one missing portal referenced by routes and marked open in portal_open.
+    let mut portals = BTreeMap::new();
+    portals.insert(
+        "real_portal".to_string(),
+        PortalConfig {
+            from: "street".into(),
+            to: "mid".into(),
+            at: [0.0, 1.0, 6.0],
+            open: true,
+            loss_db: 1.0,
+            cutoff_hz: 14_000.0,
+        },
+    );
+    let mut portal_open = BTreeMap::new();
+    portal_open.insert("real_portal".to_string(), true);
+    portal_open.insert("ghost_portal".to_string(), true);
+
+    let mut routes = BTreeMap::new();
+    let mut to_map = BTreeMap::new();
+    to_map.insert(
+        "nave".to_string(),
+        vec![
+            vec!["ghost_portal".to_string()],
+            vec!["real_portal".to_string(), "ghost_portal".to_string()],
+        ],
+    );
+    routes.insert("street".to_string(), to_map);
+
+    let ctx = ProbeContext {
+        acoustics: &ac,
+        barriers: &barriers,
+        portals: &portals,
+        portal_open: &portal_open,
+        routes: &routes,
+        rooms: &compiled_rooms,
+        ir_count: ir_presets.len(),
+        physics: &physics,
+        terrain: &terrain,
+    };
+    let listener = ListenerState {
+        at: [0.0, 1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        room: "street".into(),
+        ..ListenerState::default()
+    };
+
+    let facts = probe_emitter(&ctx, [6.0, 1.0, 0.0], "nave", None, 0.25, 40.0, 1.0, 1.0, &listener);
+    assert!(facts.obstruction > 0.0, "direct ray fan must be blocked by wall");
+    assert_eq!(
+        facts.queries, ac.rays,
+        "missing portal routes must not fire any portal raycasts"
+    );
+    assert!(facts.path.is_empty());
+}

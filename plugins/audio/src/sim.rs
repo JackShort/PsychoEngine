@@ -518,18 +518,25 @@ impl AudioState {
         let now = u64::from(ctx.tick) * TICK_SAMPLES;
 
         // 1. Adaptive score step
-        if let Some(music_cfg) = self.config.music.clone() {
+        if let Some(music_cfg) = self.config.music.as_ref() {
             let score = self
                 .score
-                .get_or_insert_with(|| ScoreRuntime::from_config(&music_cfg));
-            score.step(&music_cfg, score_req, now, bus)?;
+                .get_or_insert_with(|| ScoreRuntime::from_config(music_cfg));
+            score.step(music_cfg, score_req, now, bus)?;
         }
 
         // 2. Geometric room/portal/ray-fan/Doppler emitters
         if !self.emitters.is_empty() {
-            let ac = self.effective_acoustics();
+            let default_ac;
+            let ac = match self.config.acoustics.as_ref() {
+                Some(ac) => ac,
+                None => {
+                    default_ac = AcousticsConfig::default();
+                    &default_ac
+                }
+            };
             let probe_ctx = ProbeContext {
-                acoustics: &ac,
+                acoustics: ac,
                 barriers: &self.barriers,
                 portals: &self.portals,
                 portal_open: &self.portal_open,
@@ -539,7 +546,7 @@ impl AudioState {
                 physics: ctx.physics,
                 terrain: &ctx.stage.terrain,
             };
-            let listener = self.listener.clone();
+            let listener = &self.listener;
             let has_algo = self.has_algo;
             let default_req = EmitterStepRequest::default();
             for (id, em) in &mut self.emitters {
@@ -550,7 +557,7 @@ impl AudioState {
                     now,
                     em,
                     req,
-                    &listener,
+                    listener,
                     room_or_portal_changed,
                     has_algo,
                     bus,
@@ -1996,9 +2003,16 @@ impl SimPlugin for AudioPlugin {
                 {
                     return Err("audio.probe invalid radius, range, or reference".into());
                 }
-                let ac = audio.effective_acoustics();
+                let default_ac;
+                let ac = match audio.config.acoustics.as_ref() {
+                    Some(ac) => ac,
+                    None => {
+                        default_ac = AcousticsConfig::default();
+                        &default_ac
+                    }
+                };
                 let probe_ctx = ProbeContext {
-                    acoustics: &ac,
+                    acoustics: ac,
                     barriers: &audio.barriers,
                     portals: &audio.portals,
                     portal_open: &audio.portal_open,

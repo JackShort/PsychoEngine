@@ -520,16 +520,8 @@ pub fn update(
         }
     }
 
-    let shared_cast: BTreeSet<String> = if any_shared {
-        members.keys().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
-    let individual_cast: BTreeSet<String> = if any_individual {
-        attentions.keys().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
+    let mut shared_cast: Option<BTreeSet<String>> = None;
+    let mut individual_cast: Option<BTreeSet<String>> = None;
 
     for (owner, plan) in plans.iter_mut() {
         if capture && plan.watchers == 0 {
@@ -537,9 +529,9 @@ pub fn update(
         }
         let shared = members.contains_key(owner);
         let cast = if shared {
-            &shared_cast
+            shared_cast.get_or_insert_with(|| members.keys().cloned().collect())
         } else {
-            &individual_cast
+            individual_cast.get_or_insert_with(|| attentions.keys().cloned().collect())
         };
         let window = match schedule::select(owner, plan, tick, cast, capture, history, physics, poses)
         {

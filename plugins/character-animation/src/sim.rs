@@ -857,6 +857,7 @@ impl SimPlugin for AnimationPlugin {
         carry_map!(motion_details);
         carry_map!(warps);
         carry_map!(followers);
+        carry_map!(attention_plans);
         carry_map!(attentions);
         carry_map!(attention_styles);
         carry_map!(attention_members);
@@ -1474,35 +1475,38 @@ impl SimPlugin for AnimationPlugin {
                 if perf.bank.as_deref().is_none_or(str::is_empty) {
                     return Ok(json!({"accepted": false}));
                 }
-                if let Some(v) = args.get("velocity") {
+                let vel: V2 = if let Some(v) = args.get("velocity") {
                     let vel: V2 = world::parse_json_value(v)
                         .map_err(|e| format!("character-animation.steer.velocity: {e}"))?;
                     if !vel.iter().all(|x| x.is_finite() && x.abs() <= 48.0) {
                         return Err("character-animation.steer.velocity out of [-48, 48]".into());
                     }
-                    perf.velocity = vel;
+                    vel
                 } else {
-                    perf.velocity = [0.0, 0.0];
-                }
-                if let Some(v) = args.get("facing") {
+                    [0.0, 0.0]
+                };
+                let fac: V2 = if let Some(v) = args.get("facing") {
                     let fac: V2 = world::parse_json_value(v)
                         .map_err(|e| format!("character-animation.steer.facing: {e}"))?;
                     if !fac.iter().all(|x| x.is_finite() && x.abs() <= 1.0) {
                         return Err("character-animation.steer.facing out of [-1, 1]".into());
                     }
-                    perf.facing = fac;
+                    fac
                 } else {
-                    perf.facing = [0.0, 1.0];
-                }
+                    [0.0, 1.0]
+                };
                 let style = args.get("style").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 if !style.is_finite() || !(0.0..=1.0).contains(&style) {
                     return Err("character-animation.steer.style must be in [0, 1]".into());
                 }
-                perf.style = style;
-                let hold = args.get("holdFeet").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if hold > 3 {
+                let hold_raw = args.get("holdFeet").and_then(Value::as_u64).unwrap_or(0);
+                if hold_raw > 3 {
                     return Err("character-animation.steer.holdFeet must be in 0..=3".into());
                 }
+                let hold = hold_raw as u32;
+                perf.velocity = vel;
+                perf.facing = fac;
+                perf.style = style;
                 perf.hold_feet = hold;
                 Ok(json!({"accepted": true}))
             }

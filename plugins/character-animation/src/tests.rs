@@ -2127,3 +2127,231 @@ fn multiple_attention_plans_keyed_by_entity_id_coexist() {
     assert!(pe.active.iter().any(|x| x.as_deref() == Some("e0")));
     assert!(pe.active.iter().any(|x| x.as_deref() == Some("e1")));
 }
+
+#[test]
+fn ensemble_over_64_participants_never_panics_or_wraps_marker_bits() {
+    let mut proj = base_project(true);
+    let count = 72usize;
+    let mut people = Vec::with_capacity(count);
+    let mut anchors = Vec::with_capacity(count);
+    let mut offsets = Vec::with_capacity(count);
+    let mut clips = Vec::with_capacity(count);
+    let mut seconds = Vec::with_capacity(count);
+    let mut windows = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = format!("dancer_{i:02}");
+        people.push(Some(name.clone()));
+        anchors.push(Some("dancer_00".to_string()));
+        offsets.push([i as f32 * 0.25, 0.0, 0.0, 0.0]);
+        clips.push(100 + i as u32);
+        seconds.push(1.0);
+        windows.push([0.0, 60.0, 2.0, 2.0]);
+        proj.scene.entities.push(entity_with_plugin_data(
+            &name,
+            [i as f32 * 0.25, 0.0, 0.0],
+            vec![(
+                "Role",
+                serde_json::to_value(RoleComponent {
+                    group: Some("big_troupe".into()),
+                    ..RoleComponent::default()
+                })
+                .unwrap(),
+            )],
+        ));
+    }
+    // Target participant 0 (bit 0), participant 1 (bit 1), and participant 55 (extra bit 23 = 2^23 <= 16_777_215).
+    // Participants 64..72 must NOT panic on shift overflow (debug) or wrap onto bits 0..7 (release).
+    let markers = vec![
+        [1.0, 1.0, 3.0, (1u32 << 23) as f32],
+    ];
+    let ens = EnsembleComponent {
+        count: count as u32,
+        duration: 60,
+        speed: 1.0,
+        people,
+        anchors,
+        offsets,
+        clips,
+        seconds,
+        windows,
+        markers,
+        limits: [32.0, 3.14, 0.0, 0.0],
+        ..EnsembleComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "big_troupe",
+        [0.0; 3],
+        vec![("Ensemble", serde_json::to_value(&ens).unwrap())],
+    ));
+
+    let issues = AnimationPlugin.validate_project(&proj);
+    assert!(
+        issues.is_empty(),
+        "72-participant ensemble should validate cleanly: {issues:?}"
+    );
+
+    let mut h = SimHarness::new(&proj);
+    let entered = h.command("enter", json!({"group": "big_troupe", "occurrence": 1}));
+    assert_eq!(entered["accepted"], true);
+
+    for _ in 0..5 {
+        h.step_one();
+    }
+    let ph = h.query("phase", json!({"group": "big_troupe"}));
+    assert_eq!(ph["playing"], true);
+    assert_eq!(ph["events"], 3, "only participants 0, 1, and 55 should fire the marker");
+    let ens_state = &h.anim().ensembles["big_troupe"];
+    assert_eq!(ens_state.seen[0], 1);
+    assert_eq!(ens_state.seen[1], 1);
+    assert_eq!(ens_state.seen[55], 1);
+    for idx in 64..count {
+        assert_eq!(ens_state.seen[idx], 0, "participant {idx} must not wrap marker bit");
+        assert_eq!(
+            h.anim().roles[&format!("dancer_{idx:02}")].raised,
+            0,
+            "participant {idx} must not raise wrapped marker"
+        );
+    }
+
+    let snap = h.state.snapshot();
+    let mut restored = AnimationState::default();
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.snapshot(), snap);
+}
+
+#[test]
+fn carry_preserves_attention_plans_for_carried_entities() {
+    let mut proj = base_project(true);
+    let plan_keep = AttentionPlanComponent {
+        point: [3.0, 1.5, -2.0],
+        slots: 4,
+        changes: 2,
+        interval: 6,
+        fade: 3,
+        epoch: 5,
+        ..AttentionPlanComponent::default()
+    };
+    let plan_drop = AttentionPlanComponent {
+        point: [10.0, 1.0, 0.0],
+        slots: 2,
+        ..AttentionPlanComponent::default()
+    };
+    proj.scene.entities.push(entity_with_plugin_data(
+        "carried_owner",
+        [0.0; 3],
+        vec![("AttentionPlan", serde_json::to_value(&plan_keep).unwrap())],
+    ));
+    proj.scene.entities.push(entity_with_plugin_data(
+        "local_owner",
+        [5.0, 0.0, 0.0],
+        vec![("AttentionPlan", serde_json::to_value(&plan_drop).unwrap())],
+    ));
+
+    let h = SimHarness::new(&proj);
+    let empty_proj = base_project(true);
+    let mut next_state =
+        AnimationState::from_project(&empty_proj, AnimationConfig::default(), 7).unwrap();
+    let mut carry = world::levels::Carry::default();
+    carry.entities.insert("carried_owner".into());
+    AnimationPlugin
+        .carry(h.state.as_ref(), &mut next_state, &carry)
+        .unwrap();
+
+    assert_eq!(
+        next_state.attention_plans.get("carried_owner"),
+        Some(&plan_keep),
+        "carried entity must retain its AttentionPlan"
+    );
+    assert!(
+        !next_state.attention_plans.contains_key("local_owner"),
+        "uncarried entity must not leak its AttentionPlan"
+    );
+}
+
+#[test]
+fn steer_validates_all_arguments_before_mutating_performer() {
+    let mut proj = base_project(true);
+    let bank = test_motion_bank();
+    proj.scene.entities.push(entity_with_plugin_data(
+        "bank",
+        [0.0; 3],
+        vec![("MotionBank", serde_json::to_value(&bank).unwrap())],
+    ));
+    proj.scene.entities.push(entity_with_plugin_data(
+        "hero",
+        [0.0; 3],
+        vec![(
+            "Performer",
+            serde_json::to_value(PerformerComponent {
+                bank: Some("bank".into()),
+                ..PerformerComponent::default()
+            })
+            .unwrap(),
+        )],
+    ));
+
+    let mut h = SimHarness::new(&proj);
+    let ok = h.command(
+        "steer",
+        json!({
+            "actor": "hero",
+            "velocity": [2.5, -1.25],
+            "facing": [0.6, 0.8],
+            "style": 0.4,
+            "holdFeet": 2
+        }),
+    );
+    assert_eq!(ok["accepted"], true);
+
+    let run_steer = |h: &mut SimHarness, args: Value| {
+        let mut ctx = TickCtx {
+            tick: h.tick,
+            dt: 1.0 / world::HZ as f32,
+            seed: h.seed,
+            stage: &h.stage,
+            physics: &mut h.physics,
+            poses: &mut h.poses,
+            other_states: &h.other_states,
+            registry: &h.registry,
+        };
+        AnimationPlugin.script_command(h.state.as_mut(), "steer", &args, &mut ctx)
+    };
+
+    // Invalid facing must not corrupt velocity
+    assert!(
+        run_steer(
+            &mut h,
+            json!({"actor": "hero", "velocity": [9.0, 9.0], "facing": [2.0, 0.0], "style": 0.1, "holdFeet": 1})
+        )
+        .is_err()
+    );
+    // Invalid style must not corrupt velocity or facing
+    assert!(
+        run_steer(
+            &mut h,
+            json!({"actor": "hero", "velocity": [9.0, 9.0], "facing": [0.0, 1.0], "style": 1.5, "holdFeet": 1})
+        )
+        .is_err()
+    );
+    // Invalid holdFeet (both > 3 and u64 > u32::MAX) must not corrupt velocity, facing, or style
+    assert!(
+        run_steer(
+            &mut h,
+            json!({"actor": "hero", "velocity": [9.0, 9.0], "facing": [0.0, 1.0], "style": 0.9, "holdFeet": 4})
+        )
+        .is_err()
+    );
+    assert!(
+        run_steer(
+            &mut h,
+            json!({"actor": "hero", "velocity": [9.0, 9.0], "facing": [0.0, 1.0], "style": 0.9, "holdFeet": 4_294_967_296u64})
+        )
+        .is_err()
+    );
+
+    let perf = &h.anim().performers["hero"];
+    assert_eq!(perf.velocity, [2.5, -1.25]);
+    assert_eq!(perf.facing, [0.6, 0.8]);
+    assert_eq!(perf.style, 0.4);
+    assert_eq!(perf.hold_feet, 2);
+}
