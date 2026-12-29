@@ -224,7 +224,10 @@ pub fn Router.primary(mut r: Router, preferred: str) {
     }
 }
 
-pub fn Router.send(mut r: Router, tree: Tree, id: str, kind: str, original: std.json.Value, detail_in: std.json.Value) {
+pub fn Router.send(
+    mut r: Router, tree: Tree, id: str, kind: str, original: std.json.Value, detail_in: std.json.Value,
+    point: Option<(pe_math.Vec2, bool)> = .None,
+) {
     let detail = if kind == "key" || kind == "pointerDown" || kind == "pointerUp"
         || kind == "press" || kind == "wheel" || kind == "drag" || kind == "dragstart"
         || kind == "dragend" || kind == "dragenter" || kind == "dragleave"
@@ -283,7 +286,14 @@ pub fn Router.send(mut r: Router, tree: Tree, id: str, kind: str, original: std.
             ev.push("id", j_str(id))
             ev.push("current", j_str(node.id))
             ev.push("action", action)
-            ev.push("detail", detail)
+            // A captured pointer may be over another node or outside the surface.
+            // Measure it against each handler, including the ancestors it bubbles to.
+            if point is .Some(at) &&
+                node_fraction_at(node.matrix, node.local, tree.node_panel_opt(node), at.0, at.1) is .Some(fraction) {
+                ev.push("detail", j_set(detail, "fraction", j_arr2(fraction)))
+            } else {
+                ev.push("detail", detail)
+            }
             ev.push("value", j_get(node.props, "value"))
             ev.push("serial", j_u64(r.serial))
             ev.push("source", j_str(source))
@@ -1795,14 +1805,14 @@ pub fn Router.route_point(
                             }
                         }
                     }
-                    r.send(t, id, "pointerDown", e, point_json)
+                    r.send(t, id, "pointerDown", e, point_json, .Some((p, is_local)))
                 }
             }
         } else if is_up {
             r.drag_move(t, e, contact, p, id, is_local)
             if r.input.remove_contact(contact) is .Some(c) {
                 r.primary("")
-                r.send(t, c.target, "pointerUp", e, point_json)
+                r.send(t, c.target, "pointerUp", e, point_json, .Some((p, is_local)))
                 if c.drag && c.moved {
                     r.drag_release(t, e, c.target, p, id, is_local)
                 } else if c.target == id {
@@ -1833,7 +1843,7 @@ pub fn Router.route_point(
                     }
                 }
                 r.drag_move(t, e, contact, p, id, is_local)
-                r.send(t, cid_target, "drag", e, point_json)
+                r.send(t, cid_target, "drag", e, point_json, .Some((p, is_local)))
             }
         }
     } else if kind == "pointercancel" || kind == "touchcancel" {
