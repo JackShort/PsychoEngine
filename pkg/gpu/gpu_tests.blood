@@ -271,6 +271,48 @@ test "LeaseTracker reclaims ready bindings in FIFO order across ring wrap" {
     assert fifo.reclaim() is .None
 }
 
+/// Binds, submits, retires and completes in an order that `seed` picks. The same again on a tracker
+/// that starts small and grows where it is full.
+test "LeaseTracker that grows answers like one that was large from the start" {
+    let (large, small) = (LeaseTracker.new(3u64, 4096u64, 256u64, 65536u64), LeaseTracker.new(3u64, 1u64, 0u64, 0u64))
+    let (ids, fences): (Vec<ResourceId>, Vec<Fence>) = ([], [])
+    let (seed, slot) = (11u64, 0u32)
+    let grown = 0u32
+    for _ in 0u32..20000u32 {
+        seed = std.hash.mix64(seed + 1u64)
+        let pick = seed >> 8u64
+        let turn = seed % 16u64
+        if turn < 6u64 && large.live_count() < 1500u64 {
+            let (resources, flights, uses) = small.capacity()
+            if small.live_count() + small.retired_count() == resources { small.grow(2u64 * resources, flights, uses); grown += 1u32 }
+            let made = large.bind(slot, 1u64)
+            assert made == small.bind(slot, 1u64)
+            if made is .Some(id) { assert id.slot() == slot; ids.push(id) }
+            slot += 1u32
+        } else if turn < 9u64 && !ids.is_empty() {
+            let used = [ids[(pick + k * 7u64) % ids.len()] for k in 0u64..pick % 40u64]
+            let (resources, flights, uses) = small.capacity()
+            if small.in_flight() == flights { small.grow(resources, 2u64 * flights + 1u64, uses); grown += 1u32 }
+            if small.held() + used.len() > uses { small.grow(0u64, 0u64, 2u64 * uses + used.len()); grown += 1u32 }
+            let a: Option<Fence> = try { .Some(large.submit(1u64, used)?) } catch { _ => .None }
+            let b: Option<Fence> = try { .Some(small.submit(1u64, used)?) } catch { _ => .None }
+            assert a == b
+            if a is .Some(f) { fences.push(f) }
+        } else if turn < 12u64 && !fences.is_empty() {
+            let f = fences.swap_remove(pick % fences.len())?
+            assert large.complete(f) && small.complete(f)
+        } else if turn < 15u64 && !ids.is_empty() {
+            let id = ids[pick % ids.len()]
+            assert large.retire(id) == small.retire(id)
+        } else {
+            let a = large.reclaim()
+            assert a == small.reclaim()
+        }
+        assert large.live_count() == small.live_count() && large.retired_count() == small.retired_count() && large.held() == small.held()
+    }
+    assert grown > 12u32 && small.live_count() > 500u64
+}
+
 test "FrameRing tracks unique busy fences, aligned bumps, overflow rollback, and idle-only growth" {
     assert FrameRing.new(0u32, 64u64) is .None
     let .Some(r) = FrameRing.new(2u32, 64u64) else { assert false; return }

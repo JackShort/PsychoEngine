@@ -2,7 +2,8 @@
 ///
 /// Separates logical slot reuse from physical resource destruction: a retired `ResourceId` can
 /// never enter a new submission, while every submission already holding it keeps its lease until
-/// that exact `(epoch, device_gen, serial)` `Fence` completes. Only `LeaseTracker.new` allocates.
+/// that exact `(epoch, device_gen, serial)` `Fence` completes. Only `LeaseTracker.new` and
+/// `LeaseTracker.grow` allocate.
 namespace gpu
 
 priv const LEASE_EMPTY: u32 = std.u32.MAX
@@ -16,6 +17,10 @@ pub struct ResourceId {
     priv gen: u64
     priv device_gen: u64
 }
+
+/// The slot that it is bound to.
+@inline
+pub fn ResourceId.slot(id: ResourceId) -> u32 { id.slot }
 
 /// Exact submission token. Callbacks are matched by equality, never by a high-water mark.
 @derive(Copy, Eq, Show)
@@ -147,6 +152,39 @@ pub fn LeaseTracker.new(epoch: u64, resources: u64, flights: u64, uses: u64) -> 
 
 @inline
 pub fn LeaseTracker.epoch(t: LeaseTracker) -> u64 { t.epoch }
+
+/// How many resources, flights and uses fit, as `new` or the last `grow` said.
+pub fn LeaseTracker.capacity(t: LeaseTracker) -> (u64, u64, u64) { (t.resource_cap, t.flight_cap, t.use_cap) }
+
+/// Makes room for at least so many, for a host that would rather wait once than refuse a resource. No
+/// capacity gets smaller. Every id and fence stays as it is, and resources come free in the same order.
+pub fn LeaseTracker.grow(mut t: LeaseTracker, resources: u64, flights: u64, uses: u64) {
+    assert resources < LEASE_EMPTY.to_u64() && flights < LEASE_EMPTY.to_u64() && uses < LEASE_EMPTY.to_u64()
+    if resources > t.resource_cap {
+        let cap = lease_table_cap(resources)
+        t.slot_table = Vec.filled<u32>(cap, LEASE_EMPTY)
+        t.live_slot_table = Vec.filled<u32>(cap, LEASE_EMPTY)
+        for i in 0u64..t.bindings.len() {
+            let b = t.bindings[i]
+            slot_insert(mut t, b.id, i)
+            if !b.retired { live_slot_insert(mut t, b.id.slot, i) }
+        }
+        // The ring begins at its oldest entry again.
+        let ready = Vec.with_capacity<ResourceId>(resources)
+        for i in 0u64..t.ready_len { ready.push(t.ready[(t.ready_head + i) % t.resource_cap]) }
+        while ready.len() < resources { ready.push(lease_resource_id(0u32, 0u64, 0u64, 0u64)) }
+        t.ready = move ready
+        t.ready_head = 0u64
+        while t.seen_stamp.len() < resources { t.seen_stamp.push(0u64) }
+        t.resource_cap = resources
+    }
+    if flights > t.flight_cap {
+        t.flight_table = Vec.filled<u32>(lease_table_cap(flights), LEASE_EMPTY)
+        for i in 0u64..t.flights.len() { let f = t.flights[i].fence; flight_insert(mut t, f, i) }
+        t.flight_cap = flights
+    }
+    t.use_cap = std.num.max(t.use_cap, uses)
+}
 
 priv const LEASE_NOT_FOUND: u64 = std.u64.MAX
 
@@ -538,6 +576,10 @@ pub fn LeaseTracker.complete(mut t: LeaseTracker, fence: Fence) -> bool {
 
 @inline
 pub fn LeaseTracker.in_flight(t: LeaseTracker) -> u64 { t.flights.len() }
+
+/// How many `(submission, resource)` pairs are outstanding.
+@inline
+pub fn LeaseTracker.held(t: LeaseTracker) -> u64 { t.use_used }
 
 pub fn LeaseTracker.live_count(t: LeaseTracker) -> u64 { t.live_len }
 

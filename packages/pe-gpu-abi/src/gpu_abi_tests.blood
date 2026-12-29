@@ -101,6 +101,35 @@ test "deferred_lease_destruction_via_pkg_gpu_lease_tracker_and_frame_ring" {
     assert dev.leases.live_count() == 0u64
 }
 
+test "a device takes as many buffers and submissions as a large city asks for" {
+    let dev = GpuDevice.new(640u32, 480u32, 7u64)
+    dev.begin_frame()
+    let desc = gpu.BufferDesc { size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST) }
+    let made = [dev.create_buffer("pose", desc)? for _ in 0u32..40000u32]
+    let fences: Vec<gpu.Fence> = []
+    // All three ways to submit, twice as often as the tracker takes at first
+    let reused = CommandEncoder.new()
+    for i in 0u64..300u64 {
+        let way = i % 3u64
+        let enc = if way == 0u64 { dev.begin_direct() } else { CommandEncoder.new() }
+        let named = if way == 1u64 { std.mem.replace(mut reused, CommandEncoder.new()) } else { move enc }
+        for k in 0u64..1000u64 { named.clear_buffer(made[(i * 131u64 + k) % made.len()], 0u32, 256u32) }
+        if way == 0u64 { fences.push(dev.submit_direct(move named)?) } else if way == 1u64 {
+            // Only an empty stream takes the short way.
+            dev.stream.clear()
+            fences.push(dev.queue_submit_reusing(mut named)?)
+            reused = move named
+        } else { fences.push(dev.queue_submit(named)?) }
+    }
+    let before = dev.stream.cmd_count
+    for b in made { assert dev.retire_resource(b.lease) }
+    for f in fences { assert dev.complete_fence(f) }
+    assert dev.stream.cmd_count == before + 40000u32 && dev.leases.live_count() == 0u64
+    // Numbers come back.
+    let again = dev.create_buffer("again", desc)?
+    assert again.id <= 40000u32
+}
+
 test "worker_prepare_tile_virtual_page_and_background_two_phase_abi" {
     // 1. prepare_tile (16x16 RGBA8 -> 16B MLB1 + 8x8 RGBA8 = 272 B)
     let rgba = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)

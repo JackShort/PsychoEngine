@@ -549,7 +549,16 @@ fn GpuDevice.alloc_slot(mut d: GpuDevice, kind: u32) -> (u32, gpu.ResourceId) fa
         d.next_id = cur + 1u32
         cur
     }
-    let .Some(lease) = d.leases.bind(id, d.device_gen) else { fail .LeaseCapacity }
+    let lease = match d.leases.bind(id, d.device_gen) {
+        .Some(l) => l
+        .None => {
+            // A large city has tens of thousands of buffers and groups.
+            let (resources, flights, uses) = d.leases.capacity()
+            d.leases.grow(2u64 * resources, flights, uses)
+            let .Some(l) = d.leases.bind(id, d.device_gen) else { fail .LeaseCapacity }
+            l
+        }
+    }
     let pos = d.slot_kinds.len().to_u32()
     d.slot_kinds.push(SlotEntry { id, kind, lease })
     let sid = id.to_u64()
@@ -978,6 +987,16 @@ pub fn GpuDevice.queue_write_texture(
     d.stream.push_word(pay_len)
 }
 
+/// Lets the tracker take one more submission that names `named` leases. It takes at most one use for each.
+priv fn GpuDevice.make_room(mut d: GpuDevice, named: u64) {
+    let (resources, flights, uses) = d.leases.capacity()
+    let full = d.leases.in_flight() >= flights
+    let wanted = d.leases.held() + named
+    if full || wanted > uses {
+        d.leases.grow(resources, if full { 2u64 * flights } else { flights }, if wanted > uses { 2u64 * wanted } else { uses })
+    }
+}
+
 /// Appends a recorded `CommandEncoder`, advances `FrameRing`, and emits `OP_SUBMIT`.
 pub fn GpuDevice.queue_submit(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
     let fence = d.splice(enc)?
@@ -990,6 +1009,7 @@ pub fn GpuDevice.queue_submit(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fenc
 pub fn GpuDevice.queue_submit_reusing(mut d: GpuDevice, mut enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
     if enc.active_pass != 0u32 { fail .InvalidPassState }
     let fence = if d.stream.cmds.is_empty() && d.stream.payload.is_empty() {
+        d.make_room(enc.used_leases.len())
         let f = d.leases.submit(d.device_gen, enc.used_leases.view_of()) catch {
             gpu.LeaseError.StaleResource => fail .StaleResource
             gpu.LeaseError.Capacity => fail .LeaseCapacity
@@ -1062,6 +1082,7 @@ pub fn GpuDevice.submit_direct(mut d: GpuDevice, move enc: CommandEncoder) -> gp
         d.direct_leases = move used_leases
         fail .InvalidPassState
     }
+    d.make_room(used_leases.len())
     let fence = d.leases.submit(d.device_gen, used_leases.view_of()) catch {
         gpu.LeaseError.StaleResource => {
             restore(mut d, snap)
@@ -1093,6 +1114,7 @@ priv fn GpuDevice.emit_submit(mut d: GpuDevice, fence: gpu.Fence) -> gpu.Fence {
 /// tracks all referenced resource leases in `LeaseTracker`. A submit has to follow.
 fn GpuDevice.splice(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { AbiError } {
     if enc.active_pass != 0u32 { fail .InvalidPassState }
+    d.make_room(enc.used_leases.len())
     let fence = d.leases.submit(d.device_gen, enc.used_leases.view_of()) catch {
         gpu.LeaseError.StaleResource => fail .StaleResource
         gpu.LeaseError.Capacity => fail .LeaseCapacity
