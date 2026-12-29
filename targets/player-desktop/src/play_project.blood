@@ -2483,16 +2483,30 @@ priv fn live_window_copy_of(mut k: pe_render.Keeper, scene: ShownScene) -> Resul
     .Ok(.Some(move made))
 }
 
+/// A stage owns its map reader. TextureFeed bounds the requests in flight and
+/// uploads completed maps on the drawing thread. Keep the reader if spawn fails.
+priv linear enum LiveMaps {
+    Worker { thread: std.sys.Thread<()> }
+    Inline { reader: art.PackReader }
+}
+
 priv linear struct LiveStageFiles {
     files: art.PackFiles
-    maps: art.PackReader
+    maps: LiveMaps
     tiles: art.PackReader
     pages: art.PageReader
     cells: art.PackReader
 }
 
-priv fn LiveStageFiles.open(move files: art.PackFiles) -> LiveStageFiles {
-    let maps = files.reader(.Maps)
+priv fn LiveStageFiles.open(move files: art.PackFiles) -> LiveStageFiles needs { std.sys.Fs, std.sys.Threads } {
+    let maps: LiveMaps = match move std.sys.Thread.spawn(files.reader(.Maps),
+        std.sys.Thread.Options { name: .Some("material maps") }, art.PackReader.run) {
+        .Ok(thread) => .Worker { thread: move thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failed
+            .Inline { reader: move arg }
+        }
+    }
     let tiles = files.reader(.Tiles)
     let pages = files.page_reader()
     let cells = files.reader(.Cells)
@@ -2505,7 +2519,7 @@ priv fn LiveStageFiles.pump(mut sf: LiveStageFiles) needs { std.sys.Fs } {
         if !sf.cells.step() { break }
         if std.perf.now_ns() - begun_cells >= 3_000_000u64 { break }
     }
-    let _ = sf.maps.step()
+    if sf.maps is .Inline { reader } { let _ = reader.step() }
     let begun_pages = std.perf.now_ns()
     for _ in 0u32..8u32 {
         if !sf.pages.step() { break }
@@ -2520,8 +2534,14 @@ priv fn LiveStageFiles.pump(mut sf: LiveStageFiles) needs { std.sys.Fs } {
 
 priv fn LiveStageFiles.close(move sf: LiveStageFiles) {
     let LiveStageFiles { files, maps, tiles, pages, cells } = move sf
+    // Withdraw queued work and wake a blocked reader before waiting for the
+    // current map. Its reply channel stays alive until the reader exits.
+    files.finish()
+    match move maps {
+        .Worker { thread } => std.sys.Thread.join(move thread)
+        .Inline { reader } => reader.close()
+    }
     cells.close()
-    maps.close()
     tiles.close()
     pages.close()
     art.PackFiles.close(move files)
@@ -2938,7 +2958,7 @@ priv fn open_window_graphics(
     a: Option<view world.Arcade>, size: [u32; 2], profile: Option<str>,
     pretend_mib: Option<u32>, scripted: bool, planar: bool,
 ) -> Result<OpenedBackend, str> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw,
+    std.sys.Fs, std.sys.Threads, std.sys.Env, std.sys.Process, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw,
     pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc,
 } {
     while choices.next() is .Some(attempt) {
@@ -2995,7 +3015,7 @@ priv fn LiveWindowPicture.open_sealed(
     profile: Option<str>,
     pretend_mib: Option<u32>,
     scripted: bool,
-) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let LiveSealedScene { manifest, pack, level } = move prepared
     let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
     let limits = rp.limits
@@ -3043,7 +3063,7 @@ priv fn LiveWindowPicture.reload_live(
     mut backend: NativeGpuBackend,
     size: [u32; 2],
     scripted: bool,
-) -> Result<(),str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<(),str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     if !session.scene_reload_needed { return .Ok(()) }
     let staged = session.live_scene.take()
     if session.ui.surface.package.config.plane is .Some(_) { staged=.None }
@@ -3088,7 +3108,7 @@ priv fn LiveWindowPicture.open_project(
     pretend_mib: Option<u32>,
     scripted: bool,
     planar: bool,
-) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let active_level = desktop_active_level_id(project, a_opt)
     if planar {
         let rp=resolve_desktop_pools(backend,project,profile,scripted)
@@ -3736,6 +3756,7 @@ needs {
     pe_script.GameDlRaw,
     std.Unsafe,
     std.sys.Fs,
+    std.sys.Threads,
     std.sys.Stdio,
     std.sys.Clock,
     pe.ffi.sdl3.Sdl3Raw,
