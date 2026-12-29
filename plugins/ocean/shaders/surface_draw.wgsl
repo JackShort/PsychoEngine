@@ -312,7 +312,15 @@ fn filmLevel(p: vec2f) -> f32 {
     let entrainment = clamp(0.68 + 1.8 * (filaments.y - 0.5), 0.15, 1.0);
     let veil = aeration * entrainment * (1.0 - exp(-3.0 * thickness));
     let milk = (diffuse + 0.065 * incident) * vec3f(0.17, 0.52, 0.48);
-    let through = mix(mix(scatter, floorSample.rgb, attenuation), milk, veil);
+    let bedPos = p + refr * min(depth, 40.0);
+    let geomWaterDepth = max(0.0, p.y - bedPos.y);
+    let waterDepth = select(geomWaterDepth, min(geomWaterDepth, local.w), interactionWeight > 0.5 && local.w < 19.5);
+    let causticRgb = spectralOceanCaustics(
+        fftLong, fftMid, fftShort, oRepeat,
+        bedPos.xz, waterDepth, f.sun.xyz, max(0.0, ocean.moved.w), metres,
+    );
+    let floorLit = floorSample.rgb + incident * causticRgb * (0.28 + 0.55 * min(floorSample.rgb, vec3f(1.5)));
+    let through = mix(mix(scatter, floorLit, attenuation), milk, veil);
     var radiance = mix(through, mirror, fresnel) + surfaceSun(n, view, alpha) * directVisibility + lamps.specular;
 
     let openSea = smoothstep(0.15, 0.35, length(gradient)) * smoothstep(0.15, 0.74, swell.x + chop.x);

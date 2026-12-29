@@ -1,0 +1,187 @@
+/// Physically-based spectral refractive underwater caustics driven by the live ocean wave field.
+///
+/// Mirrors the exact WGSL math in `plugins/ocean/shaders/common.wgsl`, `surface_draw.wgsl`,
+/// and `water_film.wgsl`:
+///   1. Snell's law air-to-water refraction with chromatic RGB IOR dispersion
+///      (`n_R = 1.331`, `n_G = 1.333`, `n_B = 1.339`).
+///   2. Projection along refracted sun rays onto submerged seabed depth `d > 0`.
+///   3. 2D focusing Jacobian convergence intensity `1 / max(|det(J)|, eps)` via central finite
+///      differences of the refracted ray projection map on the live wave field.
+///   4. Spectral Beer-Lambert underwater absorption `exp(-sigma * sun_path)` + shallow-water & sun fade.
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_ocean
+
+pub const CAUSTIC_IOR_R: f32 = 1.331f32
+pub const CAUSTIC_IOR_G: f32 = 1.333f32
+pub const CAUSTIC_IOR_B: f32 = 1.339f32
+
+pub const CAUSTIC_ETA_R: f32 = 1.0f32 / 1.331f32
+pub const CAUSTIC_ETA_G: f32 = 1.0f32 / 1.333f32
+pub const CAUSTIC_ETA_B: f32 = 1.0f32 / 1.339f32
+
+/// Spectral underwater Beer-Lambert absorption coefficients (m^-1) matching `surface_draw.wgsl`.
+pub const CAUSTIC_BEER_SIGMA: [f32; 3] = [0.55f32, 0.204f32, 0.135f32]
+
+@deterministic
+@inline
+priv fn caustic_smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Exact Snell's law vector refraction matching WGSL `refract(i, n, eta)`.
+/// `i_dir` is the incident unit ray traveling INTO the interface; `n` is the outward unit normal.
+@deterministic
+@inline
+pub fn snell_refract(i_dir: pe_math.Vec3, n: pe_math.Vec3, eta: f32) -> pe_math.Vec3 {
+    let ndi = n.dot(i_dir)
+    let k = 1.0f32 - eta * eta * (1.0f32 - ndi * ndi)
+    if k < 0.0f32 {
+        return pe_math.Vec3.zero()
+    }
+    i_dir.scale(eta).sub(n.scale(eta * ndi + sqrt_f32(k)))
+}
+
+/// Horizontal refracted ray displacement per metre of vertical depth `T.xz / max(-T.y, 0.08)`.
+@deterministic
+@inline
+pub fn caustic_refract_offset(sun_dir: pe_math.Vec3, n: pe_math.Vec3, eta: f32) -> [f32; 2] {
+    let t = snell_refract(sun_dir.neg(), n, eta)
+    let inv_down = 1.0f32 / pe_math.f32_max(-t.y, 0.08f32)
+    [t.x * inv_down, t.z * inv_down]
+}
+
+/// Computes the 2x2 wave-focusing Jacobian determinant `det(J)` and bounded excess focusing
+/// convergence intensity `clamp(1 / max(|det(J)|, eps) - 1, 0, 4.5)` from a 4-point central
+/// difference normal stencil (`+x, -x, +z, -z`) around the wave surface entry point.
+@deterministic
+pub fn caustic_channel_jacobian(
+    sun_dir: pe_math.Vec3,
+    n_px: pe_math.Vec3,
+    n_nx: pe_math.Vec3,
+    n_pz: pe_math.Vec3,
+    n_nz: pe_math.Vec3,
+    step_m: f32,
+    depth_m: f32,
+    eta: f32,
+) -> (f32, f32) {
+    let inv_two_h = 0.5f32 / pe_math.f32_max(step_m, 1.0e-4f32)
+    let r_px = caustic_refract_offset(sun_dir, n_px, eta)
+    let r_nx = caustic_refract_offset(sun_dir, n_nx, eta)
+    let r_pz = caustic_refract_offset(sun_dir, n_pz, eta)
+    let r_nz = caustic_refract_offset(sun_dir, n_nz, eta)
+
+    let dr_dx_x = (r_px[0u64] - r_nx[0u64]) * inv_two_h
+    let dr_dx_z = (r_px[1u64] - r_nx[1u64]) * inv_two_h
+    let dr_dz_x = (r_pz[0u64] - r_nz[0u64]) * inv_two_h
+    let dr_dz_z = (r_pz[1u64] - r_nz[1u64]) * inv_two_h
+
+    let j00 = 1.0f32 + depth_m * dr_dx_x
+    let j01 = depth_m * dr_dz_x
+    let j10 = depth_m * dr_dx_z
+    let j11 = 1.0f32 + depth_m * dr_dz_z
+    let det_j = j00 * j11 - j01 * j10
+    let eps = 0.12f32 + 0.025f32 * depth_m
+    let denom = pe_math.f32_max(std.f32.abs(det_j), eps)
+    let focus = pe_math.f32_clamp(1.0f32 / denom - 1.0f32, 0.0f32, 4.5f32)
+    (det_j, focus)
+}
+
+/// Evaluates physically-based RGB spectral refractive caustics from an arbitrary wave-normal field
+/// `normal_fn([x, z]) -> unit_normal` (mirrors `spectralOceanCaustics` in `common.wgsl` 1:1).
+@deterministic
+pub fn evaluate_caustics_from_normal_field(
+    seabed_xz: [f32; 2],
+    depth_m: f32,
+    sun_dir_in: pe_math.Vec3,
+    strength: f32,
+    normal_fn: |[f32; 2]| -> pe_math.Vec3,
+) -> [f32; 3] {
+    if strength <= 0.001f32 || depth_m <= 0.0f32 || depth_m >= 36.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let len = sun_dir_in.length()
+    if len <= 1.0e-5f32 { return [0.0f32, 0.0f32, 0.0f32] }
+    let sun_dir = sun_dir_in.scale(1.0f32 / len)
+    if sun_dir.y <= 0.01f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+
+    let up = pe_math.Vec3.unit_y()
+    let flat_r = caustic_refract_offset(sun_dir, up, CAUSTIC_ETA_R)
+    let flat_g = caustic_refract_offset(sun_dir, up, CAUSTIC_ETA_G)
+    let flat_b = caustic_refract_offset(sun_dir, up, CAUSTIC_ETA_B)
+
+    let entry_g: [f32; 2] = [seabed_xz[0u64] - flat_g[0u64] * depth_m, seabed_xz[1u64] - flat_g[1u64] * depth_m]
+    let shift_r: [f32; 2] = [(flat_g[0u64] - flat_r[0u64]) * depth_m * 3.5f32, (flat_g[1u64] - flat_r[1u64]) * depth_m * 3.5f32]
+    let shift_b: [f32; 2] = [(flat_g[0u64] - flat_b[0u64]) * depth_m * 3.5f32, (flat_g[1u64] - flat_b[1u64]) * depth_m * 3.5f32]
+
+    let h = pe_math.f32_clamp(0.11f32 + 0.018f32 * depth_m, 0.11f32, 0.42f32)
+    let n_px = normal_fn([entry_g[0u64] + h, entry_g[1u64]])
+    let n_nx = normal_fn([entry_g[0u64] - h, entry_g[1u64]])
+    let n_pz = normal_fn([entry_g[0u64], entry_g[1u64] + h])
+    let n_nz = normal_fn([entry_g[0u64], entry_g[1u64] - h])
+
+    let (_, focus_g) = caustic_channel_jacobian(sun_dir, n_px, n_nx, n_pz, n_nz, h, depth_m, CAUSTIC_ETA_G)
+
+    let ddx = shift_b[0u64] - shift_r[0u64]
+    let ddz = shift_b[1u64] - shift_r[1u64]
+    let disp_mag = sqrt_f32(ddx * ddx + ddz * ddz)
+    let focus_r: f32 = 0.0f32
+    let focus_b: f32 = 0.0f32
+    if disp_mag > 0.002f32 {
+        let er: [f32; 2] = [entry_g[0u64] + shift_r[0u64], entry_g[1u64] + shift_r[1u64]]
+        let (_, fr) = caustic_channel_jacobian(
+            sun_dir,
+            normal_fn([er[0u64] + h, er[1u64]]),
+            normal_fn([er[0u64] - h, er[1u64]]),
+            normal_fn([er[0u64], er[1u64] + h]),
+            normal_fn([er[0u64], er[1u64] - h]),
+            h, depth_m, CAUSTIC_ETA_R,
+        )
+        focus_r = fr
+
+        let eb: [f32; 2] = [entry_g[0u64] + shift_b[0u64], entry_g[1u64] + shift_b[1u64]]
+        let (_, fb) = caustic_channel_jacobian(
+            sun_dir,
+            normal_fn([eb[0u64] + h, eb[1u64]]),
+            normal_fn([eb[0u64] - h, eb[1u64]]),
+            normal_fn([eb[0u64], eb[1u64] + h]),
+            normal_fn([eb[0u64], eb[1u64] - h]),
+            h, depth_m, CAUSTIC_ETA_B,
+        )
+        focus_b = fb
+    } else {
+        let (_, fr) = caustic_channel_jacobian(sun_dir, n_px, n_nx, n_pz, n_nz, h, depth_m, CAUSTIC_ETA_R)
+        let (_, fb) = caustic_channel_jacobian(sun_dir, n_px, n_nx, n_pz, n_nz, h, depth_m, CAUSTIC_ETA_B)
+        focus_r = fr
+        focus_b = fb
+    }
+
+    let t_flat_g = snell_refract(sun_dir.neg(), up, CAUSTIC_ETA_G)
+    let sun_path = depth_m / pe_math.f32_max(-t_flat_g.y, 0.15f32)
+    let beer_r = exp_f32(-CAUSTIC_BEER_SIGMA[0u64] * sun_path)
+    let beer_g = exp_f32(-CAUSTIC_BEER_SIGMA[1u64] * sun_path)
+    let beer_b = exp_f32(-CAUSTIC_BEER_SIGMA[2u64] * sun_path)
+    let shallow_fade = caustic_smoothstep(0.0f32, 0.18f32, depth_m)
+    let sun_fade = caustic_smoothstep(0.01f32, 0.16f32, sun_dir.y)
+    let gain = shallow_fade * sun_fade * strength
+
+    [focus_r * beer_r * gain, focus_g * beer_g * gain, focus_b * beer_b * gain]
+}
+
+/// Evaluates physically-based spectral refractive caustics directly from the live JONSWAP `WaveModes`.
+@deterministic
+pub fn evaluate_caustics_from_waves(
+    basis: WaveModes,
+    seabed_xz: [f32; 2],
+    depth_m: f32,
+    sun_dir: pe_math.Vec3,
+    strength: f32,
+) -> [f32; 3] {
+    evaluate_caustics_from_normal_field(seabed_xz, depth_m, sun_dir, strength, |p| {
+        let s = waves_sample(basis, p[0u64], p[1u64])
+        pe_math.Vec3.from_array(s.normal)
+    })
+}

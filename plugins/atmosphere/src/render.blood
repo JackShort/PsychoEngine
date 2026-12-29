@@ -343,6 +343,9 @@ pub struct AtmosphereRenderInst {
     // Planet-scale volumetric cloud system
     pub clouds: CloudRenderState
 
+    // Hillaire 2020 4-LUT GPU multi-scattering sky atmosphere
+    pub hillaire_gpu: HillaireSkyGpu
+
     // Cached physical sky solver (avoids rebuilding LUT/SH caches every frame)
     pub sky_solver: SkySolver
     pub sky_lut_updates: u32
@@ -576,6 +579,8 @@ pub fn AtmosphereRenderInst.report_json(inst: AtmosphereRenderInst) -> std.json.
     m.put("cloudAtlasSlots", ju32(inst.cloud_atlas_slots))
     m.put("cloudsActive", jbool(inst.clouds.active))
     m.put("skyUpdates", ju32(inst.last_sky_updates))
+    m.put("hillaireMediumUpdates", ju32(inst.hillaire_gpu.medium_updates))
+    m.put("hillaireViewUpdates", ju32(inst.hillaire_gpu.view_updates))
     m.build()
 }
 
@@ -801,6 +806,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             bg_buf(3u32, storm_sprites), bg_tex(4u32, noise_3d_view), bg_sam(5u32, tile_repeat),
         ])?
         let clouds = CloudRenderState.create(mut device, false)?
+        let hillaire_gpu = HillaireSkyGpu.create(mut device)?
 
         AtmosphereRenderInst {
             scene_copy_extent: [w, h], scene_copy, scene_copy_view,
@@ -822,7 +828,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             depth_standin_tex, depth_standin_view,
             noise_bg, shape_bg, light_bg, sky_bg, census_bg,
             survey_bg, integrate_bg, motion_bg, resolve_bg, draw_bg,
-            storm_compute_bg: shape_bg, storm_render_bg: resolve_bg, clouds,
+            storm_compute_bg: shape_bg, storm_render_bg: resolve_bg, clouds, hillaire_gpu,
             sky_solver: SkySolver.new(.Standard), sky_lut_updates: 0u32,
             active: false, noise_ready: false, needs_reset: true, last_tick: .None,
             passes_encoded: 0u64, last_sky_updates: 0u32,
@@ -897,6 +903,8 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 inst.last_sky_updates += 1u32
             }
         }
+        let hillaire_atmo = PlanetAtmosphere.from_optics(env.optics ?? world.AtmosphereOptics.default())
+        inst.hillaire_gpu.prepare(mut device, hillaire_atmo, ill.source.sun, ill.source.altitude, HillaireFrustum.default(), frame.reset)?
         inst.clouds.prepare(mut device, env, sim.baseline_weather, frame)?
     }
 
@@ -954,6 +962,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 enc.dispatch_workgroups(census_groups, 1u32, 1u32)
                 enc.end_compute_pass()
 
+                inst.passes_encoded += inst.hillaire_gpu.encode_pre_compute(mut enc)
                 inst.clouds.encode_pre_compute(mut enc)
                 inst.passes_encoded += 4u64
             }

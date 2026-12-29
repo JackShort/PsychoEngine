@@ -1259,6 +1259,122 @@ fn washFilmSample(
     let lace = edge * power * (0.13 + 0.59 * fleck);
     return mix(color, bubblesLit, lace);
 }
+
+
+
+
+
+const CAUSTIC_ETA_R: f32 = 0.7513148009;
+const CAUSTIC_ETA_G: f32 = 0.7501875469;
+const CAUSTIC_ETA_B: f32 = 0.7468259895;
+
+fn causticWaveNormal(
+    fftLong: texture_2d<f32>,
+    fftMid: texture_2d<f32>,
+    fftShort: texture_2d<f32>,
+    sam: sampler,
+    p: vec2f,
+    fineWeight: f32,
+) -> vec3f {
+    let halfTexel = vec2f(0.5 / 128.0);
+    let gLong = textureSampleLevel(fftLong, sam, p / 192.0 + halfTexel, 0.0).zw;
+    let gMid = textureSampleLevel(fftMid, sam, p / 48.0 + halfTexel, 0.0).zw;
+    let gShort = textureSampleLevel(fftShort, sam, p / 8.0 + halfTexel, 0.0).zw;
+    let grad = gLong * 0.45 + gMid + gShort * fineWeight;
+    return normalize(vec3f(-grad.x, 1.0, -grad.y));
+}
+
+fn causticRefractOffset(sunDir: vec3f, n: vec3f, eta: f32) -> vec2f {
+    let t = refract(-sunDir, n, eta);
+    return t.xz / max(-t.y, 0.08);
+}
+
+fn causticChannelFocus(
+    sunDir: vec3f,
+    nPx: vec3f,
+    nNx: vec3f,
+    nPz: vec3f,
+    nNz: vec3f,
+    invTwoStep: f32,
+    depth: f32,
+    eta: f32,
+) -> f32 {
+    let drDx = (causticRefractOffset(sunDir, nPx, eta) - causticRefractOffset(sunDir, nNx, eta)) * invTwoStep;
+    let drDz = (causticRefractOffset(sunDir, nPz, eta) - causticRefractOffset(sunDir, nNz, eta)) * invTwoStep;
+    let j00 = 1.0 + depth * drDx.x;
+    let j01 = depth * drDz.x;
+    let j10 = depth * drDx.y;
+    let j11 = 1.0 + depth * drDz.y;
+    let detJ = j00 * j11 - j01 * j10;
+    let eps = 0.12 + 0.025 * depth;
+    let focus = 1.0 / max(abs(detJ), eps);
+    return clamp(focus - 1.0, 0.0, 4.5);
+}
+
+fn spectralOceanCaustics(
+    fftLong: texture_2d<f32>,
+    fftMid: texture_2d<f32>,
+    fftShort: texture_2d<f32>,
+    sam: sampler,
+    seabedXZ: vec2f,
+    depth: f32,
+    sunDir: vec3f,
+    strength: f32,
+    metres: f32,
+) -> vec3f {
+    if (strength <= 0.001 || depth <= 0.005 || depth >= 36.0 || sunDir.y <= 0.01) {
+        return vec3f(0.0);
+    }
+    let distFade = 1.0 - smoothstep(0.09, 0.34, metres);
+    if (distFade <= 0.001) {
+        return vec3f(0.0);
+    }
+    let up = vec3f(0.0, 1.0, 0.0);
+    let flatR = causticRefractOffset(sunDir, up, CAUSTIC_ETA_R);
+    let flatG = causticRefractOffset(sunDir, up, CAUSTIC_ETA_G);
+    let flatB = causticRefractOffset(sunDir, up, CAUSTIC_ETA_B);
+    let entryG = seabedXZ - flatG * depth;
+    let shiftR = (flatG - flatR) * depth * 3.5;
+    let shiftB = (flatG - flatB) * depth * 3.5;
+
+    let h = clamp(0.11 + 0.018 * depth, 0.11, 0.42);
+    let invTwoStep = 0.5 / h;
+    let fineWeight = 1.0 - smoothstep(0.02, 0.16, metres);
+
+    let nPx = causticWaveNormal(fftLong, fftMid, fftShort, sam, entryG + vec2f(h, 0.0), fineWeight);
+    let nNx = causticWaveNormal(fftLong, fftMid, fftShort, sam, entryG - vec2f(h, 0.0), fineWeight);
+    let nPz = causticWaveNormal(fftLong, fftMid, fftShort, sam, entryG + vec2f(0.0, h), fineWeight);
+    let nNz = causticWaveNormal(fftLong, fftMid, fftShort, sam, entryG - vec2f(0.0, h), fineWeight);
+    let focusG = causticChannelFocus(sunDir, nPx, nNx, nPz, nNz, invTwoStep, depth, CAUSTIC_ETA_G);
+
+    var focusR: f32;
+    var focusB: f32;
+    if (length(shiftB - shiftR) > 0.002) {
+        let eR = entryG + shiftR;
+        let eB = entryG + shiftB;
+        let nRPx = causticWaveNormal(fftLong, fftMid, fftShort, sam, eR + vec2f(h, 0.0), fineWeight);
+        let nRNx = causticWaveNormal(fftLong, fftMid, fftShort, sam, eR - vec2f(h, 0.0), fineWeight);
+        let nRPz = causticWaveNormal(fftLong, fftMid, fftShort, sam, eR + vec2f(0.0, h), fineWeight);
+        let nRNz = causticWaveNormal(fftLong, fftMid, fftShort, sam, eR - vec2f(0.0, h), fineWeight);
+        focusR = causticChannelFocus(sunDir, nRPx, nRNx, nRPz, nRNz, invTwoStep, depth, CAUSTIC_ETA_R);
+
+        let nBPx = causticWaveNormal(fftLong, fftMid, fftShort, sam, eB + vec2f(h, 0.0), fineWeight);
+        let nBNx = causticWaveNormal(fftLong, fftMid, fftShort, sam, eB - vec2f(h, 0.0), fineWeight);
+        let nBPz = causticWaveNormal(fftLong, fftMid, fftShort, sam, eB + vec2f(0.0, h), fineWeight);
+        let nBNz = causticWaveNormal(fftLong, fftMid, fftShort, sam, eB - vec2f(0.0, h), fineWeight);
+        focusB = causticChannelFocus(sunDir, nBPx, nBNx, nBPz, nBNz, invTwoStep, depth, CAUSTIC_ETA_B);
+    } else {
+        focusR = causticChannelFocus(sunDir, nPx, nNx, nPz, nNz, invTwoStep, depth, CAUSTIC_ETA_R);
+        focusB = causticChannelFocus(sunDir, nPx, nNx, nPz, nNz, invTwoStep, depth, CAUSTIC_ETA_B);
+    }
+
+    let tFlatG = refract(-sunDir, up, CAUSTIC_ETA_G);
+    let sunPath = depth / max(-tFlatG.y, 0.15);
+    let beer = exp(-vec3f(0.55, 0.204, 0.135) * sunPath);
+    let shallowFade = smoothstep(0.0, 0.18, depth);
+    let sunFade = smoothstep(0.01, 0.16, sunDir.y);
+    return vec3f(focusR, focusG, focusB) * beer * (shallowFade * sunFade * distFade * strength);
+}
 "#
 
 pub const WGSL_FFT_COLUMNS: str = r#"
@@ -2179,7 +2295,15 @@ fn filmLevel(p: vec2f) -> f32 {
     let entrainment = clamp(0.68 + 1.8 * (filaments.y - 0.5), 0.15, 1.0);
     let veil = aeration * entrainment * (1.0 - exp(-3.0 * thickness));
     let milk = (diffuse + 0.065 * incident) * vec3f(0.17, 0.52, 0.48);
-    let through = mix(mix(scatter, floorSample.rgb, attenuation), milk, veil);
+    let bedPos = p + refr * min(depth, 40.0);
+    let geomWaterDepth = max(0.0, p.y - bedPos.y);
+    let waterDepth = select(geomWaterDepth, min(geomWaterDepth, local.w), interactionWeight > 0.5 && local.w < 19.5);
+    let causticRgb = spectralOceanCaustics(
+        fftLong, fftMid, fftShort, oRepeat,
+        bedPos.xz, waterDepth, f.sun.xyz, max(0.0, ocean.moved.w), metres,
+    );
+    let floorLit = floorSample.rgb + incident * causticRgb * (0.28 + 0.55 * min(floorSample.rgb, vec3f(1.5)));
+    let through = mix(mix(scatter, floorLit, attenuation), milk, veil);
     var radiance = mix(through, mirror, fresnel) + surfaceSun(n, view, alpha) * directVisibility + lamps.specular;
 
     let openSea = smoothstep(0.15, 0.35, length(gradient)) * smoothstep(0.15, 0.74, swell.x + chop.x);
@@ -2329,8 +2453,23 @@ fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, eye.xz).x
         + coastalSample(coast, oClamp, eye.xz).x;
     if (eye.y < height) {
+        var underRgb = raw.rgb;
+        if (raw.a > 0.0 && raw.a < 64.0) {
+            let surfaceAt = sea[0].x
+                + wavesSample(fftLong, fftMid, fftShort, oRepeat, p.xz).x
+                + coastalSample(coast, oClamp, p.xz).x;
+            let waterDepth = surfaceAt - p.y;
+            let causticRgb = spectralOceanCaustics(
+                fftLong, fftMid, fftShort, oRepeat,
+                p.xz, waterDepth, f.sun.xyz, max(0.0, ocean.moved.w), raw.a * inv_screen.y,
+            );
+            if (any(causticRgb > vec3f(0.0))) {
+                let underVis = umbra(p, vec3f(0.0, 1.0, 0.0), true, frag.xy) * cloud_shadow(p);
+                underRgb += irradiance() * underVis * causticRgb * (0.28 + 0.55 * min(raw.rgb, vec3f(1.5)));
+            }
+        }
         let fog = exp(-vec3f(0.41, 0.172, 0.119) * max(0.0, raw.a));
-        return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), raw.rgb, fog), raw.a);
+        return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), underRgb, fog), raw.a);
     }
     let near = coastAt(p.xz);
     if (raw.a <= 0.0 || max(abs(near.x), abs(near.y)) > 64.0 || abs(p.y - sea[0].x) > 5.0) {

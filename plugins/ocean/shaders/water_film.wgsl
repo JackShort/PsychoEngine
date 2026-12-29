@@ -99,8 +99,23 @@ fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, eye.xz).x
         + coastalSample(coast, oClamp, eye.xz).x;
     if (eye.y < height) {
+        var underRgb = raw.rgb;
+        if (raw.a > 0.0 && raw.a < 64.0) {
+            let surfaceAt = sea[0].x
+                + wavesSample(fftLong, fftMid, fftShort, oRepeat, p.xz).x
+                + coastalSample(coast, oClamp, p.xz).x;
+            let waterDepth = surfaceAt - p.y;
+            let causticRgb = spectralOceanCaustics(
+                fftLong, fftMid, fftShort, oRepeat,
+                p.xz, waterDepth, f.sun.xyz, max(0.0, ocean.moved.w), raw.a * inv_screen.y,
+            );
+            if (any(causticRgb > vec3f(0.0))) {
+                let underVis = umbra(p, vec3f(0.0, 1.0, 0.0), true, frag.xy) * cloud_shadow(p);
+                underRgb += irradiance() * underVis * causticRgb * (0.28 + 0.55 * min(raw.rgb, vec3f(1.5)));
+            }
+        }
         let fog = exp(-vec3f(0.41, 0.172, 0.119) * max(0.0, raw.a));
-        return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), raw.rgb, fog), raw.a);
+        return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), underRgb, fog), raw.a);
     }
     let near = coastAt(p.xz);
     if (raw.a <= 0.0 || max(abs(near.x), abs(near.y)) > 64.0 || abs(p.y - sea[0].x) > 5.0) {

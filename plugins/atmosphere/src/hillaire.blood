@@ -1,0 +1,1920 @@
+/// Sébastien Hillaire (EGSR 2020) "A Scalable and Production Ready Sky and Atmosphere
+/// Rendering Technique" — Real-Time 4-LUT Multi-Scattering Sky Atmosphere (CPU + WebGPU).
+///
+/// Implements the exact 4-LUT architecture behind UE 5.6/UE6 Sky Atmosphere:
+///   1. Transmittance LUT      (`256x64`,   optical depth to space)
+///   2. Multiple-Scattering LUT (`32x32`,   isotropic infinite-order series `f_ms = 1 / (1 - F_ms)`)
+///   3. Sky-View LUT           (`192x108`,  non-linear horizon-concentrated latitude mapping)
+///   4. Aerial Perspective LUT (`32x32x32`, in-scattered radiance + transmittance along view ray)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, `SimPool`-parallelized, zero `std.Unsafe`, Wasm32-clean).
+namespace pe_atmosphere
+
+pub const HILLAIRE_TRANSMITTANCE_W: u32 = 256u32
+pub const HILLAIRE_TRANSMITTANCE_H: u32 = 64u32
+pub const HILLAIRE_MULTISCATTER_W: u32 = 32u32
+pub const HILLAIRE_MULTISCATTER_H: u32 = 32u32
+pub const HILLAIRE_SKY_VIEW_W: u32 = 192u32
+pub const HILLAIRE_SKY_VIEW_H: u32 = 108u32
+pub const HILLAIRE_AERIAL_W: u32 = 32u32
+pub const HILLAIRE_AERIAL_H: u32 = 32u32
+pub const HILLAIRE_AERIAL_D: u32 = 32u32
+
+priv const HIL_PI: f32 = 3.14159265358979323846f32
+priv const HIL_HALF_PI: f32 = 1.57079632679489661923f32
+priv const HIL_TAU: f32 = 6.28318530717958647692f32
+priv const HIL_INV_PI: f32 = 0.31830988618379067154f32
+priv const HIL_INV_4PI: f32 = 0.07957747154594766788f32
+priv const HIL_GOLDEN_ANGLE: f32 = 2.39996322972865332223f32
+
+// ============================================================================
+// Planetary Atmosphere Model (`PlanetAtmosphere`)
+// ============================================================================
+
+/// Configurable physical planetary atmosphere (kilometres & km^-1 extinction/scattering units).
+/// Defaults match Earth (Hillaire EGSR 2020, Table 1 / Bruneton 2017).
+/// Intentionally non-`Copy` to keep value-passing zero-copy (`< 104 B` copy ratchet).
+@derive(Eq, Show)
+pub struct PlanetAtmosphere {
+    pub bottom_radius_km: f32
+    pub top_radius_km: f32
+    pub rayleigh_scale_height_km: f32
+    pub rayleigh_scattering: [f32; 3]
+    pub mie_scale_height_km: f32
+    pub mie_scattering: [f32; 3]
+    pub mie_extinction: [f32; 3]
+    pub mie_phase_g: f32
+    pub ozone_altitude_km: f32
+    pub ozone_width_km: f32
+    pub ozone_absorption: [f32; 3]
+    pub ground_albedo: [f32; 3]
+    pub solar_illuminance: [f32; 3]
+    pub sun_angular_radius_rad: f32
+    pub multi_scattering_factor: f32
+}
+
+/// Physical Earth atmosphere (Hillaire EGSR 2020 Table 1).
+@deterministic
+pub fn PlanetAtmosphere.earth() -> PlanetAtmosphere {
+    PlanetAtmosphere {
+        bottom_radius_km: 6360.0f32
+        top_radius_km: 6460.0f32
+        rayleigh_scale_height_km: 8.0f32
+        rayleigh_scattering: [5.802e-3f32, 13.558e-3f32, 33.1e-3f32]
+        mie_scale_height_km: 1.2f32
+        mie_scattering: [3.996e-3f32, 3.996e-3f32, 3.996e-3f32]
+        mie_extinction: [4.440e-3f32, 4.440e-3f32, 4.440e-3f32]
+        mie_phase_g: 0.8f32
+        ozone_altitude_km: 25.0f32
+        ozone_width_km: 15.0f32
+        ozone_absorption: [0.650e-3f32, 1.881e-3f32, 0.085e-3f32]
+        ground_albedo: [0.3f32, 0.3f32, 0.3f32]
+        solar_illuminance: [1.0f32, 1.0f32, 1.0f32]
+        sun_angular_radius_rad: 0.004675f32
+        multi_scattering_factor: 1.0f32
+    }
+}
+
+/// Thin dust-rich Martian atmosphere (warm butterscotch daytime sky, cool blue sunsets).
+@deterministic
+pub fn PlanetAtmosphere.mars() -> PlanetAtmosphere {
+    PlanetAtmosphere {
+        bottom_radius_km: 3390.0f32
+        top_radius_km: 3470.0f32
+        rayleigh_scale_height_km: 11.1f32
+        rayleigh_scattering: [1.99e-3f32, 1.35e-3f32, 0.57e-3f32]
+        mie_scale_height_km: 4.5f32
+        mie_scattering: [21.0e-3f32, 12.5e-3f32, 6.2e-3f32]
+        mie_extinction: [25.0e-3f32, 17.0e-3f32, 11.5e-3f32]
+        mie_phase_g: 0.72f32
+        ozone_altitude_km: 20.0f32
+        ozone_width_km: 10.0f32
+        ozone_absorption: [0.0f32, 0.0f32, 0.0f32]
+        ground_albedo: [0.24f32, 0.13f32, 0.08f32]
+        solar_illuminance: [0.43f32, 0.43f32, 0.43f32]
+        sun_angular_radius_rad: 0.00307f32
+        multi_scattering_factor: 1.0f32
+    }
+}
+
+/// Derives a Hillaire 2020 `PlanetAtmosphere` from PsychoEngine's `world.AtmosphereOptics`.
+@deterministic
+pub fn PlanetAtmosphere.from_optics(o: world.AtmosphereOptics) -> PlanetAtmosphere {
+    let rb = pe_math.f32_max(o.planet_radius_m * 0.001f32, 100.0f32)
+    let top_h = pe_math.f32_max(o.top_m * 0.001f32, 20.0f32)
+    let h_r = pe_math.f32_max(o.molecular_height_m * 0.001f32, 0.5f32)
+    let h_m = pe_math.f32_max(o.aerosol_height_m * 0.001f32, 0.1f32)
+    // Scale Mie extinction from vertical aerosol optical depth `tau = sigma_t * H_m`.
+    let mie_ext_s = pe_math.f32_max(o.aerosol_depth / h_m, 0.0f32)
+    let mie_albedo = pe_math.f32_clamp(o.aerosol_albedo, 0.0f32, 0.99f32)
+    let mie_scat_s = mie_ext_s * mie_albedo
+    let oz_scale = pe_math.f32_clamp(o.ozone, 0.0f32, 4.0f32)
+    PlanetAtmosphere {
+        bottom_radius_km: rb
+        top_radius_km: rb + top_h
+        rayleigh_scale_height_km: h_r
+        rayleigh_scattering: [5.802e-3f32, 13.558e-3f32, 33.1e-3f32]
+        mie_scale_height_km: h_m
+        mie_scattering: [mie_scat_s, mie_scat_s, mie_scat_s]
+        mie_extinction: [mie_ext_s, mie_ext_s, mie_ext_s]
+        mie_phase_g: pe_math.f32_clamp(o.aerosol_g, -0.8f32, 0.95f32)
+        ozone_altitude_km: 25.0f32
+        ozone_width_km: 15.0f32
+        ozone_absorption: [0.650e-3f32 * oz_scale, 1.881e-3f32 * oz_scale, 0.085e-3f32 * oz_scale]
+        ground_albedo: o.ground_albedo
+        solar_illuminance: o.solar_rgb
+        sun_angular_radius_rad: 0.004675f32
+        multi_scattering_factor: 1.0f32
+    }
+}
+
+pub fn PlanetAtmosphere.duplicate(a: PlanetAtmosphere) -> PlanetAtmosphere {
+    PlanetAtmosphere {
+        bottom_radius_km: a.bottom_radius_km
+        top_radius_km: a.top_radius_km
+        rayleigh_scale_height_km: a.rayleigh_scale_height_km
+        rayleigh_scattering: a.rayleigh_scattering
+        mie_scale_height_km: a.mie_scale_height_km
+        mie_scattering: a.mie_scattering
+        mie_extinction: a.mie_extinction
+        mie_phase_g: a.mie_phase_g
+        ozone_altitude_km: a.ozone_altitude_km
+        ozone_width_km: a.ozone_width_km
+        ozone_absorption: a.ozone_absorption
+        ground_albedo: a.ground_albedo
+        solar_illuminance: a.solar_illuminance
+        sun_angular_radius_rad: a.sun_angular_radius_rad
+        multi_scattering_factor: a.multi_scattering_factor
+    }
+}
+
+@deterministic
+pub fn PlanetAtmosphere.validate(a: PlanetAtmosphere) fails { AtmosphereError } {
+    if !std.f32.is_finite(a.bottom_radius_km) || a.bottom_radius_km < 10.0f32 {
+        fail atmo_err("PlanetAtmosphere.bottom_radius_km must be >= 10 km")
+    }
+    if !std.f32.is_finite(a.top_radius_km) || a.top_radius_km <= a.bottom_radius_km + 1.0f32 {
+        fail atmo_err("PlanetAtmosphere.top_radius_km must exceed bottom_radius_km by at least 1 km")
+    }
+    if !std.f32.is_finite(a.rayleigh_scale_height_km) || a.rayleigh_scale_height_km <= 0.01f32 {
+        fail atmo_err("PlanetAtmosphere.rayleigh_scale_height_km must be > 0.01 km")
+    }
+    if !std.f32.is_finite(a.mie_scale_height_km) || a.mie_scale_height_km <= 0.01f32 {
+        fail atmo_err("PlanetAtmosphere.mie_scale_height_km must be > 0.01 km")
+    }
+    if !std.f32.is_finite(a.mie_phase_g) || a.mie_phase_g <= -0.99f32 || a.mie_phase_g >= 0.99f32 {
+        fail atmo_err("PlanetAtmosphere.mie_phase_g must be in (-0.99, 0.99)")
+    }
+    if !std.f32.is_finite(a.multi_scattering_factor) || a.multi_scattering_factor < 0.0f32 || a.multi_scattering_factor > 4.0f32 {
+        fail atmo_err("PlanetAtmosphere.multi_scattering_factor must be in [0, 4]")
+    }
+    for i in 0u64..3u64 {
+        if a.rayleigh_scattering[i] < 0.0f32 || a.mie_scattering[i] < 0.0f32
+            || a.mie_extinction[i] < a.mie_scattering[i] || a.ozone_absorption[i] < 0.0f32
+            || a.ground_albedo[i] < 0.0f32 || a.ground_albedo[i] > 1.0f32
+            || a.solar_illuminance[i] < 0.0f32
+        {
+            fail atmo_err("PlanetAtmosphere coefficients must be non-negative and physically passive (mie_extinction >= mie_scattering, albedo <= 1)")
+        }
+    }
+}
+
+/// Camera frustum basis for the `32x32x32` Aerial Perspective Volume LUT (48 bytes `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct HillaireFrustum {
+    pub forward: pe_math.Vec3
+    pub right: pe_math.Vec3
+    pub up: pe_math.Vec3
+    pub tan_half_fov_x: f32
+    pub tan_half_fov_y: f32
+    pub max_distance_km: f32
+}
+
+@deterministic
+pub fn HillaireFrustum.default() -> HillaireFrustum {
+    HillaireFrustum {
+        forward: pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+        right: pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+        up: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        tan_half_fov_x: 1.0f32
+        tan_half_fov_y: 0.57735027f32 // tan(30 deg) -> 60 deg vertical FOV
+        max_distance_km: 32.0f32
+    }
+}
+
+@deterministic
+pub fn HillaireFrustum.from_view(
+    forward_in: pe_math.Vec3,
+    fov_y_rad: f32,
+    aspect: f32,
+    max_distance_km: f32,
+) -> HillaireFrustum {
+    let fwd = world.sky_normalize_or(forward_in, pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let ref_up = if std.f32.abs(fwd.y) > 0.98f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    let right = world.sky_normalize_or(fwd.cross(ref_up), pe_math.Vec3.unit_x())
+    let up = world.sky_normalize_or(right.cross(fwd), pe_math.Vec3.unit_y())
+    let half = pe_math.f32_clamp(fov_y_rad * 0.5f32, 0.1f32, 1.35f32)
+    let (sn, cs) = pe_math.libm_sin_cos_f32(half)
+    let tan_y = sn / pe_math.f32_max(cs, 0.05f32)
+    let tan_x = tan_y * pe_math.f32_clamp(aspect, 0.25f32, 4.0f32)
+    HillaireFrustum {
+        forward: fwd, right, up
+        tan_half_fov_x: tan_x, tan_half_fov_y: tan_y
+        max_distance_km: pe_math.f32_clamp(max_distance_km, 0.5f32, 256.0f32)
+    }
+}
+
+// ============================================================================
+// Pure Physics Kernels (1:1 Parity with `shaders/sky/hillaire_atmosphere.wgsl`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct HillaireMediumSample {
+    pub rayleigh_scat: pe_math.Vec3
+    pub mie_scat: pe_math.Vec3
+    pub scattering: pe_math.Vec3
+    pub extinction: pe_math.Vec3
+}
+
+@deterministic
+@inline
+priv fn hil_safe_sqrt(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@deterministic
+@inline
+priv fn hil_from_sub_uvs(u: f32, res: f32) -> f32 {
+    pe_math.f32_clamp((u - 0.5f32 / res) * (res / (res - 1.0f32)), 0.0f32, 1.0f32)
+}
+
+@deterministic
+@inline
+pub fn hillaire_medium_sample(a: PlanetAtmosphere, h_km: f32) -> HillaireMediumSample {
+    let h = pe_math.f32_max(h_km, 0.0f32)
+    let r_dens = pe_math.libm_exp_f32(-h / pe_math.f32_max(a.rayleigh_scale_height_km, 0.01f32))
+    let m_dens = pe_math.libm_exp_f32(-h / pe_math.f32_max(a.mie_scale_height_km, 0.01f32))
+    let oz_dens = pe_math.f32_max(
+        1.0f32 - std.f32.abs(h - a.ozone_altitude_km) / pe_math.f32_max(a.ozone_width_km, 0.01f32),
+        0.0f32,
+    )
+    let r_scat = pe_math.Vec3.from_array(a.rayleigh_scattering).scale(r_dens)
+    let m_scat = pe_math.Vec3.from_array(a.mie_scattering).scale(m_dens)
+    let m_ext = pe_math.Vec3.from_array(a.mie_extinction).scale(m_dens)
+    let o_abs = pe_math.Vec3.from_array(a.ozone_absorption).scale(oz_dens)
+    HillaireMediumSample {
+        rayleigh_scat: r_scat
+        mie_scat: m_scat
+        scattering: r_scat.add(m_scat)
+        extinction: r_scat.add(m_ext).add(o_abs)
+    }
+}
+
+@deterministic
+@inline
+pub fn hillaire_rayleigh_phase(cos_theta: f32) -> f32 {
+    3.0f32 * (1.0f32 + cos_theta * cos_theta) / (16.0f32 * HIL_PI)
+}
+
+@deterministic
+@inline
+pub fn hillaire_hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = pe_math.f32_max(1.0f32 + g2 - 2.0f32 * g * cos_theta, 1.0e-4f32)
+    (1.0f32 - g2) / (4.0f32 * HIL_PI * denom * std.f32.sqrt(denom))
+}
+
+@deterministic
+@inline
+pub fn hillaire_ray_dist_to_top(r: f32, mu: f32, rt: f32) -> f32 {
+    let b = r * mu
+    let neg_c = pe_math.f32_max((rt - r) * (rt + r), 0.0f32)
+    let s = std.f32.sqrt(b * b + neg_c)
+    if b < 0.0f32 {
+        s - b
+    } else {
+        neg_c / pe_math.f32_max(s + b, 1.0e-5f32)
+    }
+}
+
+@deterministic
+@inline
+priv fn hil_ray_top_vec(o: pe_math.Vec3, d: pe_math.Vec3, rt: f32) -> f32 {
+    let r = o.length()
+    let mu = o.dot(d) / pe_math.f32_max(r, 1.0e-5f32)
+    hillaire_ray_dist_to_top(r, mu, rt)
+}
+
+@deterministic
+@inline
+priv fn hil_ray_ground_vec(o: pe_math.Vec3, d: pe_math.Vec3, rb: f32) -> f32 {
+    let b = o.dot(d)
+    if b >= 0.0f32 { return -1.0f32 }
+    let r = o.length()
+    let c = pe_math.f32_max((r - rb) * (r + rb), 0.0f32)
+    let disc = b * b - c
+    if disc < 0.0f32 { return -1.0f32 }
+    let s = std.f32.sqrt(disc)
+    c / pe_math.f32_max(-b + s, 1.0e-5f32)
+}
+
+@deterministic
+@inline
+priv fn hil_step_scatter(s: pe_math.Vec3, ext: pe_math.Vec3, tr: pe_math.Vec3, dt: f32) -> pe_math.Vec3 {
+    let rx = if ext.x * dt < 1.0e-4f32 { s.x * dt * (1.0f32 - 0.5f32 * ext.x * dt) } else { (s.x - s.x * tr.x) / pe_math.f32_max(ext.x, 1.0e-7f32) }
+    let ry = if ext.y * dt < 1.0e-4f32 { s.y * dt * (1.0f32 - 0.5f32 * ext.y * dt) } else { (s.y - s.y * tr.y) / pe_math.f32_max(ext.y, 1.0e-7f32) }
+    let rz = if ext.z * dt < 1.0e-4f32 { s.z * dt * (1.0f32 - 0.5f32 * ext.z * dt) } else { (s.z - s.z * tr.z) / pe_math.f32_max(ext.z, 1.0e-7f32) }
+    pe_math.Vec3.new(rx, ry, rz)
+}
+
+@deterministic
+@inline
+priv fn hil_sun_horiz_basis(sun_dir: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let sx = world.sky_normalize_or(pe_math.Vec3.new(sun_dir.x, 0.0f32, sun_dir.z), pe_math.Vec3.unit_x())
+    let sz = pe_math.Vec3.unit_y().cross(sx)
+    (sx, sz)
+}
+
+@deterministic
+@inline
+pub fn hillaire_transmittance_uv_to_rmu(a: PlanetAtmosphere, u: f32, v: f32) -> (f32, f32) {
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let h_max = hil_safe_sqrt((rt - rb) * (rt + rb))
+    let x_mu = hil_from_sub_uvs(u, HILLAIRE_TRANSMITTANCE_W.to_f32())
+    let x_r = hil_from_sub_uvs(v, HILLAIRE_TRANSMITTANCE_H.to_f32())
+    let rho = h_max * x_r
+    let r = hil_safe_sqrt(rho * rho + rb * rb)
+    let d_min = rt - r
+    let d_max = rho + h_max
+    let d = d_min + x_mu * (d_max - d_min)
+    let mu = if d > 1.0e-5f32 {
+        pe_math.f32_clamp((h_max * h_max - rho * rho - d * d) / (2.0f32 * r * d), -1.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    (r, mu)
+}
+
+@deterministic
+@inline
+pub fn hillaire_rmu_to_transmittance_uv(a: PlanetAtmosphere, r: f32, mu: f32) -> (f32, f32) {
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let h_max = hil_safe_sqrt((rt - rb) * (rt + rb))
+    let rc = pe_math.f32_clamp(r, rb, rt)
+    let rho = hil_safe_sqrt((rc - rb) * (rc + rb))
+    let x_r = pe_math.f32_clamp(rho / pe_math.f32_max(h_max, 1.0e-5f32), 0.0f32, 1.0f32)
+    let d_min = rt - rc
+    let d_max = rho + h_max
+    let d = hillaire_ray_dist_to_top(rc, mu, rt)
+    let x_mu = pe_math.f32_clamp((d - d_min) / pe_math.f32_max(d_max - d_min, 1.0e-5f32), 0.0f32, 1.0f32)
+    (x_mu, x_r)
+}
+
+@deterministic
+@inline
+pub fn hillaire_sky_view_uv_to_angles(a: PlanetAtmosphere, r: f32, u: f32, v: f32) -> (f32, f32) {
+    let phi = u * HIL_TAU
+    let dip = pe_math.libm_acos_f32(pe_math.f32_clamp(a.bottom_radius_km / pe_math.f32_max(r, a.bottom_radius_km), 0.0f32, 1.0f32))
+    let lat = if v < 0.5f32 {
+        let c = 1.0f32 - 2.0f32 * v
+        -dip - c * c * (HIL_HALF_PI - dip)
+    } else {
+        let c = 2.0f32 * v - 1.0f32
+        -dip + c * c * (HIL_HALF_PI + dip)
+    }
+    (phi, lat)
+}
+
+@deterministic
+@inline
+pub fn hillaire_angles_to_sky_view_uv(a: PlanetAtmosphere, r: f32, phi: f32, lat: f32) -> (f32, f32) {
+    let norm_phi = phi - std.f32.floor(phi / HIL_TAU) * HIL_TAU
+    let u = pe_math.f32_clamp(norm_phi / HIL_TAU, 0.0f32, 1.0f32)
+    let dip = pe_math.libm_acos_f32(pe_math.f32_clamp(a.bottom_radius_km / pe_math.f32_max(r, a.bottom_radius_km), 0.0f32, 1.0f32))
+    let v = if lat < -dip {
+        let denom = pe_math.f32_max(HIL_HALF_PI - dip, 1.0e-5f32)
+        let c = hil_safe_sqrt(pe_math.f32_clamp((-dip - lat) / denom, 0.0f32, 1.0f32))
+        0.5f32 - 0.5f32 * c
+    } else {
+        let denom = pe_math.f32_max(HIL_HALF_PI + dip, 1.0e-5f32)
+        let c = hil_safe_sqrt(pe_math.f32_clamp((lat + dip) / denom, 0.0f32, 1.0f32))
+        0.5f32 + 0.5f32 * c
+    }
+    (u, pe_math.f32_clamp(v, 0.0f32, 1.0f32))
+}
+
+// ============================================================================
+// LUT 1: Transmittance LUT (`256 x 64`)
+// ============================================================================
+
+pub struct HillaireTransmittanceLut {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<pe_math.Vec3>
+}
+
+@deterministic
+pub fn HillaireTransmittanceLut.build(a: PlanetAtmosphere) -> HillaireTransmittanceLut {
+    let w = HILLAIRE_TRANSMITTANCE_W.to_u64()
+    let h = HILLAIRE_TRANSMITTANCE_H.to_u64()
+    let texels = Vec.filled<pe_math.Vec3>(w * h, pe_math.Vec3.one())
+    let total = texels.len()
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(
+        mut texels.items.slice_mut(0u64, total),
+        w,
+        |row_idx, mut row| {
+            let v = (row_idx.to_f32() + 0.5f32) / h.to_f32()
+            for x in 0u64..w {
+                let u = (x.to_f32() + 0.5f32) / w.to_f32()
+                let (r, mu) = hillaire_transmittance_uv_to_rmu(a, u, v)
+                let t_top = hillaire_ray_dist_to_top(r, mu, rt)
+                if t_top <= 1.0e-5f32 {
+                    row[x] = pe_math.Vec3.one()
+                } else {
+                    let sin_t = hil_safe_sqrt(1.0f32 - mu * mu)
+                    let origin = pe_math.Vec3.new(0.0f32, r, 0.0f32)
+                    let dir = pe_math.Vec3.new(sin_t, mu, 0.0f32)
+                    let steps: u32 = 40u32
+                    let dt = t_top / steps.to_f32()
+                    let od = pe_math.Vec3.zero()
+                    for i in 0u32..steps {
+                        let t = (i.to_f32() + 0.5f32) * dt
+                        let p = origin.add(dir.scale(t))
+                        let alt = pe_math.f32_max(p.length() - rb, 0.0f32)
+                        od = od.add(hillaire_medium_sample(a, alt).extinction.scale(dt))
+                    }
+                    row[x] = world.sky_exp(od.neg()).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one())
+                }
+            }
+        },
+    )
+    HillaireTransmittanceLut { width: HILLAIRE_TRANSMITTANCE_W, height: HILLAIRE_TRANSMITTANCE_H, texels: move texels }
+}
+
+@deterministic
+pub fn HillaireTransmittanceLut.sample(lut: HillaireTransmittanceLut, a: PlanetAtmosphere, r_km: f32, mu: f32) -> pe_math.Vec3 {
+    let (xu, xv) = hillaire_rmu_to_transmittance_uv(a, r_km, mu)
+    let w = lut.width.to_u64()
+    let h = lut.height.to_u64()
+    let fx_pos = xu * (w - 1u64).to_f32()
+    let fy_pos = xv * (h - 1u64).to_f32()
+    let x0 = fx_pos.to_u64()
+    let y0 = fy_pos.to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let tx = pe_math.f32_clamp(fx_pos - x0.to_f32(), 0.0f32, 1.0f32)
+    let ty = pe_math.f32_clamp(fy_pos - y0.to_f32(), 0.0f32, 1.0f32)
+    let r0 = sky_mix(lut.texels[y0 * w + x0], lut.texels[y0 * w + x1], tx)
+    let r1 = sky_mix(lut.texels[y1 * w + x0], lut.texels[y1 * w + x1], tx)
+    sky_mix(r0, r1, ty)
+}
+
+@deterministic
+pub fn HillaireTransmittanceLut.encode_rgba16f_bytes(lut: HillaireTransmittanceLut) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lut.texels.len() * 8u64)
+    let one16 = pe_math.f16_from_f32(1.0f32)
+    for i in 0u64..lut.texels.len() {
+        let c = lut.texels[i]
+        out.push_u16_le(pe_math.f16_from_f32(c.x))
+        out.push_u16_le(pe_math.f16_from_f32(c.y))
+        out.push_u16_le(pe_math.f16_from_f32(c.z))
+        out.push_u16_le(one16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// LUT 2: Isotropic Multiple-Scattering LUT (`32 x 32`, `f_ms = 1 / (1 - F_ms)`)
+// ============================================================================
+
+pub struct HillaireMultiScatterLut {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<pe_math.Vec3>
+    pub f_ms_max: f32
+}
+
+@deterministic
+pub fn HillaireMultiScatterLut.build(a: PlanetAtmosphere, trans: HillaireTransmittanceLut) -> HillaireMultiScatterLut {
+    let w = HILLAIRE_MULTISCATTER_W.to_u64()
+    let h = HILLAIRE_MULTISCATTER_H.to_u64()
+    let texels = Vec.filled<pe_math.Vec3>(w * h, pe_math.Vec3.zero())
+    let row_fms_max = Vec.filled<f32>(h, 0.0f32)
+    let total = texels.len()
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let ground_albedo = pe_math.Vec3.from_array(a.ground_albedo)
+
+    // Precompute the exact 64 uniform Fibonacci sphere directions once (matches GPU shader).
+    let dirs: [pe_math.Vec3; 64] = [pe_math.Vec3.unit_y(); 64]
+    for k in 0u64..64u64 {
+        let y = 1.0f32 - 2.0f32 * (k.to_f32() + 0.5f32) / 64.0f32
+        let rad = hil_safe_sqrt(1.0f32 - y * y)
+        let (sn, cs) = pe_math.libm_sin_cos_f32(k.to_f32() * HIL_GOLDEN_ANGLE)
+        dirs[k] = pe_math.Vec3.new(cs * rad, y, sn * rad)
+    }
+
+    // Store per-texel `(psi_ms.xyz, f_ms_peak)` during parallel pass to stay 100% deterministic.
+    let packed = Vec.filled<pe_math.Vec4>(total, pe_math.Vec4.zero())
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec4>(
+        mut packed.items.slice_mut(0u64, total),
+        w,
+        |row_idx, mut row| {
+            let v_unit = row_idx.to_f32() / (h - 1u64).to_f32()
+            let r = pe_math.f32_clamp(rb + v_unit * (rt - rb), rb + 0.001f32, rt - 0.001f32)
+            let origin = pe_math.Vec3.new(0.0f32, r, 0.0f32)
+            for x in 0u64..w {
+                let u_unit = x.to_f32() / (w - 1u64).to_f32()
+                let cos_sun = pe_math.f32_clamp(u_unit * 2.0f32 - 1.0f32, -1.0f32, 1.0f32)
+                let sin_sun = hil_safe_sqrt(1.0f32 - cos_sun * cos_sun)
+                let sun_dir = pe_math.Vec3.new(sin_sun, cos_sun, 0.0f32)
+
+                let l_2nd = pe_math.Vec3.zero()
+                let f_ms = pe_math.Vec3.zero()
+                for k in 0u64..64u64 {
+                    let dir = dirs[k]
+                    let t_top = hil_ray_top_vec(origin, dir, rt)
+                    let t_ground = hil_ray_ground_vec(origin, dir, rb)
+                    let hits_ground = t_ground >= 0.0f32 && t_ground < t_top
+                    let t_max = if hits_ground { t_ground } else { t_top }
+                    let steps: u32 = 20u32
+                    let dt = t_max / steps.to_f32()
+                    let throughput = pe_math.Vec3.one()
+                    let l_ray = pe_math.Vec3.zero()
+                    let f_ray = pe_math.Vec3.zero()
+
+                    for i in 0u32..steps {
+                        let t = (i.to_f32() + 0.5f32) * dt
+                        let p = origin.add(dir.scale(t))
+                        let pr = p.length()
+                        let alt = pe_math.f32_max(pr - rb, 0.0f32)
+                        let m = hillaire_medium_sample(a, alt)
+                        let tr = world.sky_exp(m.extinction.scale(-dt))
+                        let sint = hil_step_scatter(m.scattering, m.extinction, tr, dt)
+
+                        f_ray = f_ray.add(throughput.mul(sint))
+
+                        let up = p.scale(1.0f32 / pe_math.f32_max(pr, 1.0e-5f32))
+                        let mu_s = up.dot(sun_dir)
+                        let sun_vis = if hil_ray_ground_vec(p, sun_dir, rb) >= 0.0f32 { 0.0f32 } else { 1.0f32 }
+                        if sun_vis > 0.0f32 {
+                            let t_sun = trans.sample(a, pr, mu_s)
+                            l_ray = l_ray.add(throughput.mul(sint).mul(t_sun).scale(HIL_INV_4PI))
+                        }
+                        throughput = throughput.mul(tr)
+                    }
+
+                    if hits_ground && t_max > 0.0f32 {
+                        let pg = origin.add(dir.scale(t_max))
+                        let ng = world.sky_normalize_or(pg, pe_math.Vec3.unit_y())
+                        let ndl = pe_math.f32_max(ng.dot(sun_dir), 0.0f32)
+                        if ndl > 0.0f32 {
+                            let t_sun_g = trans.sample(a, rb, ndl)
+                            l_ray = l_ray.add(throughput.mul(t_sun_g).mul(ground_albedo).scale(HIL_INV_PI * ndl))
+                        }
+                    }
+
+                    l_2nd = l_2nd.add(l_ray.scale(1.0f32 / 64.0f32))
+                    f_ms = f_ms.add(f_ray.scale(1.0f32 / 64.0f32))
+                }
+
+                let f_clamped = f_ms.max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(0.99f32))
+                let inv_geom = pe_math.Vec3.new(
+                    1.0f32 / (1.0f32 - f_clamped.x),
+                    1.0f32 / (1.0f32 - f_clamped.y),
+                    1.0f32 / (1.0f32 - f_clamped.z),
+                )
+                let psi_ms = l_2nd.max(pe_math.Vec3.zero()).mul(inv_geom).min(pe_math.Vec3.splat(65000.0f32))
+                row[x] = psi_ms.extend(f_ms.max_element())
+            }
+        },
+    )
+
+    let peak_fms: f32 = 0.0f32
+    for i in 0u64..total {
+        let p = packed[i]
+        texels[i] = p.truncate()
+        if p.w > peak_fms { peak_fms = p.w }
+    }
+    let _ = row_fms_max
+    HillaireMultiScatterLut {
+        width: HILLAIRE_MULTISCATTER_W
+        height: HILLAIRE_MULTISCATTER_H
+        texels: move texels
+        f_ms_max: peak_fms
+    }
+}
+
+@deterministic
+pub fn HillaireMultiScatterLut.sample(lut: HillaireMultiScatterLut, a: PlanetAtmosphere, r_km: f32, cos_sun: f32) -> pe_math.Vec3 {
+    let u = pe_math.f32_clamp(cos_sun * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let v = pe_math.f32_clamp((r_km - a.bottom_radius_km) / pe_math.f32_max(a.top_radius_km - a.bottom_radius_km, 1.0e-4f32), 0.0f32, 1.0f32)
+    let w = lut.width.to_u64()
+    let h = lut.height.to_u64()
+    let fx_pos = u * (w - 1u64).to_f32()
+    let fy_pos = v * (h - 1u64).to_f32()
+    let x0 = fx_pos.to_u64()
+    let y0 = fy_pos.to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let tx = pe_math.f32_clamp(fx_pos - x0.to_f32(), 0.0f32, 1.0f32)
+    let ty = pe_math.f32_clamp(fy_pos - y0.to_f32(), 0.0f32, 1.0f32)
+    let r0 = sky_mix(lut.texels[y0 * w + x0], lut.texels[y0 * w + x1], tx)
+    let r1 = sky_mix(lut.texels[y1 * w + x0], lut.texels[y1 * w + x1], tx)
+    sky_mix(r0, r1, ty)
+}
+
+@deterministic
+pub fn HillaireMultiScatterLut.encode_rgba16f_bytes(lut: HillaireMultiScatterLut) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lut.texels.len() * 8u64)
+    let one16 = pe_math.f16_from_f32(1.0f32)
+    for i in 0u64..lut.texels.len() {
+        let c = lut.texels[i]
+        out.push_u16_le(pe_math.f16_from_f32(c.x))
+        out.push_u16_le(pe_math.f16_from_f32(c.y))
+        out.push_u16_le(pe_math.f16_from_f32(c.z))
+        out.push_u16_le(one16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// LUT 3: Sky-View LUT (`192 x 108`, Non-Linear Horizon-Concentrated Latitude)
+// ============================================================================
+
+pub struct HillaireSkyViewLut {
+    pub width: u32
+    pub height: u32
+    pub altitude_km: f32
+    pub sun_dir: pe_math.Vec3
+    pub texels: Vec<pe_math.Vec4>
+}
+
+@deterministic
+priv fn hil_integrate_ray(
+    a: PlanetAtmosphere,
+    trans: HillaireTransmittanceLut,
+    ms: HillaireMultiScatterLut,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    t_max_limit: f32,
+    steps: u32,
+    include_ground: bool,
+) -> pe_math.Vec4 {
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let t_top = hil_ray_top_vec(origin, dir, rt)
+    if t_top <= 1.0e-5f32 { return pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+    let t_ground = hil_ray_ground_vec(origin, dir, rb)
+    let hits_ground = t_ground >= 0.0f32 && t_ground < t_top
+    let t_max = if hits_ground { t_ground } else { t_top }
+    let clipped = t_max_limit > 0.0f32 && t_max_limit < t_max
+    if clipped { t_max = t_max_limit }
+
+    let cos_theta = pe_math.f32_clamp(dir.dot(sun_dir), -1.0f32, 1.0f32)
+    let p_r = hillaire_rayleigh_phase(cos_theta)
+    let p_m = hillaire_hg_phase(cos_theta, a.mie_phase_g)
+    let ms_gain = a.multi_scattering_factor
+
+    let throughput = pe_math.Vec3.one()
+    let inscatter = pe_math.Vec3.zero()
+    let t_prev: f32 = 0.0f32
+    let inv_steps = 1.0f32 / steps.to_f32()
+
+    for i in 0u32..steps {
+        let u1 = (i + 1u32).to_f32() * inv_steps
+        let t_next = t_max * (u1 * 0.65f32 + u1 * u1 * 0.35f32)
+        let dt = pe_math.f32_max(t_next - t_prev, 1.0e-5f32)
+        let t_mid = 0.5f32 * (t_prev + t_next)
+        t_prev = t_next
+
+        let p = origin.add(dir.scale(t_mid))
+        let pr = p.length()
+        let alt = pe_math.f32_max(pr - rb, 0.0f32)
+        let m = hillaire_medium_sample(a, alt)
+        let tr = world.sky_exp(m.extinction.scale(-dt))
+
+        let up = p.scale(1.0f32 / pe_math.f32_max(pr, 1.0e-5f32))
+        let mu_s = up.dot(sun_dir)
+        let sun_vis = if hil_ray_ground_vec(p, sun_dir, rb) >= 0.0f32 { 0.0f32 } else { 1.0f32 }
+        let single_s = if sun_vis > 0.0f32 {
+            let t_sun = trans.sample(a, pr, mu_s)
+            m.rayleigh_scat.scale(p_r).add(m.mie_scat.scale(p_m)).mul(t_sun)
+        } else {
+            pe_math.Vec3.zero()
+        }
+        let psi_ms = ms.sample(a, pr, mu_s)
+        let multi_s = m.scattering.mul(psi_ms).scale(ms_gain)
+        let sint = hil_step_scatter(single_s.add(multi_s), m.extinction, tr, dt)
+
+        inscatter = inscatter.add(throughput.mul(sint))
+        throughput = throughput.mul(tr)
+    }
+
+    if include_ground && hits_ground && !clipped {
+        let pg = origin.add(dir.scale(t_max))
+        let ng = world.sky_normalize_or(pg, pe_math.Vec3.unit_y())
+        let ndl = pe_math.f32_max(ng.dot(sun_dir), 0.0f32)
+        let t_sun_g = trans.sample(a, rb, ndl)
+        let psi_g = ms.sample(a, rb, ndl)
+        let g_alb = pe_math.Vec3.from_array(a.ground_albedo)
+        let g_bounce = t_sun_g.scale(ndl).add(psi_g.scale(ms_gain)).mul(g_alb).scale(HIL_INV_PI)
+        inscatter = inscatter.add(throughput.mul(g_bounce))
+    }
+
+    let solar = pe_math.Vec3.from_array(a.solar_illuminance)
+    let rad = inscatter.mul(solar).max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(65000.0f32))
+    let mean_t = pe_math.f32_clamp(world.sky_luma(throughput), 0.0f32, 1.0f32)
+    rad.extend(mean_t)
+}
+
+@deterministic
+pub fn HillaireSkyViewLut.build(
+    a: PlanetAtmosphere,
+    trans: HillaireTransmittanceLut,
+    ms: HillaireMultiScatterLut,
+    sun_dir_in: pe_math.Vec3,
+    altitude_m: f32,
+) -> HillaireSkyViewLut {
+    let w = HILLAIRE_SKY_VIEW_W.to_u64()
+    let h = HILLAIRE_SKY_VIEW_H.to_u64()
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let alt_km = pe_math.f32_clamp(altitude_m * 0.001f32, 0.001f32, (rt - rb) - 0.001f32)
+    let r = rb + alt_km
+    let origin = pe_math.Vec3.new(0.0f32, r, 0.0f32)
+    let sun_dir = world.sky_normalize_or(sun_dir_in, pe_math.Vec3.unit_y())
+    let (sun_x, sun_z) = hil_sun_horiz_basis(sun_dir)
+
+    let texels = Vec.filled<pe_math.Vec4>(w * h, pe_math.Vec4.zero())
+    let total = texels.len()
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec4>(
+        mut texels.items.slice_mut(0u64, total),
+        w,
+        |row_idx, mut row| {
+            let v = (row_idx.to_f32() + 0.5f32) / h.to_f32()
+            for x in 0u64..w {
+                let u = (x.to_f32() + 0.5f32) / w.to_f32()
+                let (phi, lat) = hillaire_sky_view_uv_to_angles(a, r, u, v)
+                let (sin_l, cos_l) = pe_math.libm_sin_cos_f32(lat)
+                let (sin_p, cos_p) = pe_math.libm_sin_cos_f32(phi)
+                let dir = world.sky_normalize_or(
+                    sun_x.scale(cos_l * cos_p).add(pe_math.Vec3.new(0.0f32, sin_l, 0.0f32)).add(sun_z.scale(cos_l * sin_p)),
+                    pe_math.Vec3.unit_y(),
+                )
+                row[x] = hil_integrate_ray(a, trans, ms, origin, dir, sun_dir, -1.0f32, 32u32, true)
+            }
+        },
+    )
+    HillaireSkyViewLut {
+        width: HILLAIRE_SKY_VIEW_W
+        height: HILLAIRE_SKY_VIEW_H
+        altitude_km: alt_km
+        sun_dir
+        texels: move texels
+    }
+}
+
+/// Bilinear lookup into the `192 x 108` Sky-View LUT for any world-space direction `dir`.
+@deterministic
+pub fn HillaireSkyViewLut.sample(lut: HillaireSkyViewLut, a: PlanetAtmosphere, dir_in: pe_math.Vec3) -> pe_math.Vec4 {
+    let dir = world.sky_normalize_or(dir_in, pe_math.Vec3.unit_y())
+    let (sun_x, sun_z) = hil_sun_horiz_basis(lut.sun_dir)
+    let lat = HIL_HALF_PI - pe_math.libm_acos_f32(pe_math.f32_clamp(dir.y, -1.0f32, 1.0f32))
+    let phi = pe_math.libm_atan2_f32(dir.dot(sun_z), dir.dot(sun_x))
+    let r = a.bottom_radius_km + lut.altitude_km
+    let (u, v) = hillaire_angles_to_sky_view_uv(a, r, phi, lat)
+    let w = lut.width.to_u64()
+    let h = lut.height.to_u64()
+    let fx_pos = u * w.to_f32() - 0.5f32
+    let fy_pos = pe_math.f32_clamp(v * h.to_f32() - 0.5f32, 0.0f32, (h - 1u64).to_f32())
+    let x0_i = std.f32.floor(fx_pos).to_i64()
+    let x0 = ((x0_i % w.to_i64() + w.to_i64()) % w.to_i64()).to_u64()
+    let x1 = (x0 + 1u64) % w
+    let y0 = fy_pos.to_u64()
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let tx = pe_math.f32_clamp(fx_pos - std.f32.floor(fx_pos), 0.0f32, 1.0f32)
+    let ty = pe_math.f32_clamp(fy_pos - y0.to_f32(), 0.0f32, 1.0f32)
+    let r0 = sky_mix4(lut.texels[y0 * w + x0], lut.texels[y0 * w + x1], tx)
+    let r1 = sky_mix4(lut.texels[y1 * w + x0], lut.texels[y1 * w + x1], tx)
+    sky_mix4(r0, r1, ty)
+}
+
+@deterministic
+pub fn HillaireSkyViewLut.encode_rgba16f_bytes(lut: HillaireSkyViewLut) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lut.texels.len() * 8u64)
+    for i in 0u64..lut.texels.len() {
+        let p = lut.texels[i]
+        out.push_u16_le(pe_math.f16_from_f32(p.x))
+        out.push_u16_le(pe_math.f16_from_f32(p.y))
+        out.push_u16_le(pe_math.f16_from_f32(p.z))
+        out.push_u16_le(pe_math.f16_from_f32(p.w))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// LUT 4: `32 x 32 x 32` Aerial Perspective Volume LUT
+// ============================================================================
+
+pub struct HillaireAerialVolumeLut {
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub altitude_km: f32
+    pub frustum: HillaireFrustum
+    /// Voxels laid out in `[z * 32 * 32 + y * 32 + x]` order (matches GPU `32 x 1024` 2D atlas!).
+    pub voxels: Vec<pe_math.Vec4>
+}
+
+@deterministic
+pub fn HillaireAerialVolumeLut.build(
+    a: PlanetAtmosphere,
+    trans: HillaireTransmittanceLut,
+    ms: HillaireMultiScatterLut,
+    sun_dir_in: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: HillaireFrustum,
+) -> HillaireAerialVolumeLut {
+    let w = HILLAIRE_AERIAL_W.to_u64()
+    let h = HILLAIRE_AERIAL_H.to_u64()
+    let d = HILLAIRE_AERIAL_D.to_u64()
+    let rb = a.bottom_radius_km
+    let rt = a.top_radius_km
+    let alt_km = pe_math.f32_clamp(altitude_m * 0.001f32, 0.001f32, (rt - rb) - 0.001f32)
+    let r = rb + alt_km
+    let origin = pe_math.Vec3.new(0.0f32, r, 0.0f32)
+    let sun_dir = world.sky_normalize_or(sun_dir_in, pe_math.Vec3.unit_y())
+    let max_dist_km = pe_math.f32_max(frustum.max_distance_km, 0.5f32)
+    let solar = pe_math.Vec3.from_array(a.solar_illuminance)
+    let ms_gain = a.multi_scattering_factor
+
+    // Parallelize across the 32*32 = 1024 view rays; each ray fills its 32 depth slices incrementally.
+    let ray_columns = Vec.filled<pe_math.Vec4>(w * h * d, pe_math.Vec4.zero())
+    let total = ray_columns.len()
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec4>(
+        mut ray_columns.items.slice_mut(0u64, total),
+        d,
+        |ray_idx, mut col| {
+            let x = ray_idx % w
+            let y = ray_idx / w
+            let ndc_x = (x.to_f32() + 0.5f32) / w.to_f32() * 2.0f32 - 1.0f32
+            let ndc_y = (y.to_f32() + 0.5f32) / h.to_f32() * 2.0f32 - 1.0f32
+            let dir = world.sky_normalize_or(
+                frustum.forward
+                    .add(frustum.right.scale(ndc_x * frustum.tan_half_fov_x))
+                    .add(frustum.up.scale(-ndc_y * frustum.tan_half_fov_y)),
+                frustum.forward,
+            )
+            let t_top = hil_ray_top_vec(origin, dir, rt)
+            let t_ground = hil_ray_ground_vec(origin, dir, rb)
+            let ray_limit = pe_math.f32_min(max_dist_km, t_top)
+            if t_ground >= 0.0f32 && t_ground < ray_limit { ray_limit = t_ground }
+
+            let cos_theta = pe_math.f32_clamp(dir.dot(sun_dir), -1.0f32, 1.0f32)
+            let p_r = hillaire_rayleigh_phase(cos_theta)
+            let p_m = hillaire_hg_phase(cos_theta, a.mie_phase_g)
+
+            let throughput = pe_math.Vec3.one()
+            let inscatter = pe_math.Vec3.zero()
+            let t_prev: f32 = 0.0f32
+
+            for z in 0u64..d {
+                let wz = (z + 1u64).to_f32() / d.to_f32()
+                let t_slice = pe_math.f32_min(max_dist_km * wz * wz, ray_limit)
+                let dt_total = pe_math.f32_max(t_slice - t_prev, 0.0f32)
+                if dt_total > 1.0e-6f32 {
+                    let sub: u32 = 2u32
+                    let dt = dt_total / sub.to_f32()
+                    for s in 0u32..sub {
+                        let t_mid = t_prev + (s.to_f32() + 0.5f32) * dt
+                        let p = origin.add(dir.scale(t_mid))
+                        let pr = p.length()
+                        let alt = pe_math.f32_max(pr - rb, 0.0f32)
+                        let m = hillaire_medium_sample(a, alt)
+                        let tr = world.sky_exp(m.extinction.scale(-dt))
+
+                        let up_n = p.scale(1.0f32 / pe_math.f32_max(pr, 1.0e-5f32))
+                        let mu_s = up_n.dot(sun_dir)
+                        let sun_vis = if hil_ray_ground_vec(p, sun_dir, rb) >= 0.0f32 { 0.0f32 } else { 1.0f32 }
+                        let single_s = if sun_vis > 0.0f32 {
+                            let t_sun = trans.sample(a, pr, mu_s)
+                            m.rayleigh_scat.scale(p_r).add(m.mie_scat.scale(p_m)).mul(t_sun)
+                        } else {
+                            pe_math.Vec3.zero()
+                        }
+                        let psi_ms = ms.sample(a, pr, mu_s)
+                        let multi_s = m.scattering.mul(psi_ms).scale(ms_gain)
+                        let sint = hil_step_scatter(single_s.add(multi_s), m.extinction, tr, dt)
+
+                        inscatter = inscatter.add(throughput.mul(sint))
+                        throughput = throughput.mul(tr)
+                    }
+                    t_prev = t_slice
+                }
+                let rad = inscatter.mul(solar).max(pe_math.Vec3.zero()).min(pe_math.Vec3.splat(65000.0f32))
+                let mean_t = pe_math.f32_clamp(world.sky_luma(throughput), 0.0f32, 1.0f32)
+                col[z] = rad.extend(mean_t)
+            }
+        },
+    )
+
+    // Transpose from `[ray_idx * 32 + z]` to `[z * 32 * 32 + y * 32 + x]` (matches GPU 32x1024 layout).
+    let voxels = Vec.filled<pe_math.Vec4>(w * h * d, pe_math.Vec4.zero())
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let ray_base = (y * w + x) * d
+            for z in 0u64..d {
+                voxels[(z * h + y) * w + x] = ray_columns[ray_base + z]
+            }
+        }
+    }
+    HillaireAerialVolumeLut {
+        width: HILLAIRE_AERIAL_W, height: HILLAIRE_AERIAL_H, depth: HILLAIRE_AERIAL_D
+        altitude_km: alt_km, frustum, voxels: move voxels
+    }
+}
+
+/// Trilinear lookup `(inscatter.rgb, mean_transmittance)` at frustum UV `(u, v) in [0, 1]^2` and `dist_km`.
+@deterministic
+pub fn HillaireAerialVolumeLut.sample_uv_dist(lut: HillaireAerialVolumeLut, u: f32, v: f32, dist_km: f32) -> pe_math.Vec4 {
+    if dist_km <= 0.0f32 { return pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+    let w = lut.width.to_u64()
+    let h = lut.height.to_u64()
+    let d = lut.depth.to_u64()
+    let max_d = pe_math.f32_max(lut.frustum.max_distance_km, 0.5f32)
+    let wz = hil_safe_sqrt(pe_math.f32_clamp(dist_km / max_d, 0.0f32, 1.0f32))
+    let fx = pe_math.f32_clamp(u * w.to_f32() - 0.5f32, 0.0f32, (w - 1u64).to_f32())
+    let fy = pe_math.f32_clamp(v * h.to_f32() - 0.5f32, 0.0f32, (h - 1u64).to_f32())
+    let fz = pe_math.f32_clamp(wz * d.to_f32() - 1.0f32, 0.0f32, (d - 1u64).to_f32())
+
+    let x0 = fx.to_u64(); let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+    let y0 = fy.to_u64(); let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let z0 = fz.to_u64(); let z1 = if z0 + 1u64 < d { z0 + 1u64 } else { d - 1u64 }
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let ty = pe_math.f32_clamp(fy - y0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+
+    let s0 = z0 * h * w
+    let s1 = z1 * h * w
+    let c00 = sky_mix4(lut.voxels[s0 + y0 * w + x0], lut.voxels[s0 + y0 * w + x1], tx)
+    let c01 = sky_mix4(lut.voxels[s0 + y1 * w + x0], lut.voxels[s0 + y1 * w + x1], tx)
+    let c10 = sky_mix4(lut.voxels[s1 + y0 * w + x0], lut.voxels[s1 + y0 * w + x1], tx)
+    let c11 = sky_mix4(lut.voxels[s1 + y1 * w + x0], lut.voxels[s1 + y1 * w + x1], tx)
+    let slice0 = sky_mix4(c00, c01, ty)
+    let slice1 = sky_mix4(c10, c11, ty)
+    let blended = sky_mix4(slice0, slice1, tz)
+    // Smooth fade to zero inscatter / unity transmittance inside the first slice (0 .. slice 0).
+    let first_slice_km = max_d / (d * d).to_f32()
+    if dist_km < first_slice_km {
+        let f0 = pe_math.f32_clamp(dist_km / pe_math.f32_max(first_slice_km, 1.0e-5f32), 0.0f32, 1.0f32)
+        return sky_mix4(pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32), blended, f0)
+    }
+    blended
+}
+
+// ============================================================================
+// Granular Dirty-Checked Hillaire 2020 Cache (`HillaireSkyCache`)
+// ============================================================================
+
+/// Cached 4-LUT Hillaire 2020 sky state with two-tier dirty checking:
+/// - Tier 1 (Transmittance `256x64` + Multi-Scattering `32x32`): recomputes ONLY when `PlanetAtmosphere` changes.
+/// - Tier 2 (Sky-View `192x108` + Aerial Volume `32^3`): recomputes ONLY when medium, `sun_dir`, `altitude`, or `frustum` changes.
+/// - Static frames perform ZERO LUT recomputation.
+pub struct HillaireSkyCache {
+    pub atmosphere: PlanetAtmosphere
+    pub transmittance: Option<HillaireTransmittanceLut>
+    pub multiscatter: Option<HillaireMultiScatterLut>
+    pub sky_view: Option<HillaireSkyViewLut>
+    pub aerial_volume: Option<HillaireAerialVolumeLut>
+    pub cached_atmo: Option<PlanetAtmosphere>
+    pub cached_sun: Option<pe_math.Vec3>
+    pub cached_alt_q_m: Option<i32>
+    pub cached_frustum: Option<HillaireFrustum>
+    pub medium_updates: u32
+    pub view_updates: u32
+    pub aerial_updates: u32
+}
+
+pub fn HillaireSkyCache.new() -> HillaireSkyCache {
+    HillaireSkyCache {
+        atmosphere: PlanetAtmosphere.earth()
+        transmittance: .None
+        multiscatter: .None
+        sky_view: .None
+        aerial_volume: .None
+        cached_atmo: .None
+        cached_sun: .None
+        cached_alt_q_m: .None
+        cached_frustum: .None
+        medium_updates: 0u32
+        view_updates: 0u32
+        aerial_updates: 0u32
+    }
+}
+
+/// Updates only dirty Hillaire 2020 LUTs. Returns `true` if any LUT was recomputed.
+@deterministic
+pub fn HillaireSkyCache.update(
+    mut cache: HillaireSkyCache,
+    atmo: PlanetAtmosphere,
+    sun_dir_in: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: HillaireFrustum,
+    include_aerial: bool,
+) -> bool {
+    let sun_dir = world.sky_normalize_or(sun_dir_in, pe_math.Vec3.unit_y())
+    let clamped_alt_m = pe_math.f32_clamp(altitude_m, 1.0f32, (atmo.top_radius_km - atmo.bottom_radius_km) * 1000.0f32 - 1.0f32)
+    let alt_q = std.f32.round(clamped_alt_m).to_i32()
+
+    let need_medium = match cache.cached_atmo {
+        .Some(prev) => prev != atmo
+        .None => true
+    } || (cache.transmittance is .None) || (cache.multiscatter is .None)
+
+    let changed = false
+    if need_medium {
+        let trans = HillaireTransmittanceLut.build(atmo)
+        let ms = HillaireMultiScatterLut.build(atmo, trans)
+        cache.atmosphere = atmo.duplicate()
+        cache.cached_atmo = .Some(atmo.duplicate())
+        cache.transmittance = .Some(move trans)
+        cache.multiscatter = .Some(move ms)
+        cache.sky_view = .None
+        cache.aerial_volume = .None
+        cache.medium_updates += 1u32
+        changed = true
+    }
+
+    let need_view = need_medium || (cache.sky_view is .None) || match (cache.cached_sun, cache.cached_alt_q_m) {
+        (.Some(ps), .Some(pa)) => ps != sun_dir || pa != alt_q
+        _ => true
+    }
+
+    if need_view {
+        if cache.transmittance is .Some(t) && cache.multiscatter is .Some(ms) {
+            let sv = HillaireSkyViewLut.build(cache.atmosphere, t, ms, sun_dir, clamped_alt_m)
+            cache.sky_view = .Some(move sv)
+            cache.cached_sun = .Some(sun_dir)
+            cache.cached_alt_q_m = .Some(alt_q)
+            cache.view_updates += 1u32
+            changed = true
+        }
+    }
+
+    if include_aerial {
+        let need_aerial = need_view || (cache.aerial_volume is .None) || match cache.cached_frustum {
+            .Some(pf) => pf != frustum
+            .None => true
+        }
+        if need_aerial {
+            if cache.transmittance is .Some(t) && cache.multiscatter is .Some(ms) {
+                let av = HillaireAerialVolumeLut.build(cache.atmosphere, t, ms, sun_dir, clamped_alt_m, frustum)
+                cache.aerial_volume = .Some(move av)
+                cache.cached_frustum = .Some(frustum)
+                cache.aerial_updates += 1u32
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+// ============================================================================
+// GPU Uniform Structs (96 B each, strictly < 104 B!) & `HillaireSkyGpu`
+// ============================================================================
+
+/// 96-byte `std140` uniform matching `HillaireMediumUniform` in `shaders/sky/hillaire_atmosphere.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct HillaireMediumGpu {
+    pub radii_scales: simd<f32, 4>
+    pub rayleigh_g: simd<f32, 4>
+    pub mie_scat_oz_alt: simd<f32, 4>
+    pub mie_ext_oz_w: simd<f32, 4>
+    pub ozone_ms: simd<f32, 4>
+    pub ground_sun: simd<f32, 4>
+}
+
+/// 96-byte `std140` uniform matching `HillaireViewUniform` in `shaders/sky/hillaire_atmosphere.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct HillaireViewGpu {
+    pub sun_dir_alt: simd<f32, 4>
+    pub solar_aerial: simd<f32, 4>
+    pub cam_forward_fovx: simd<f32, 4>
+    pub cam_right_fovy: simd<f32, 4>
+    pub cam_up_pad: simd<f32, 4>
+    pub sun_basis_x_pad: simd<f32, 4>
+}
+
+@deterministic
+pub fn pack_hillaire_medium_gpu(a: PlanetAtmosphere) -> HillaireMediumGpu {
+    HillaireMediumGpu {
+        radii_scales: std.simd.f32x4.from_array([a.bottom_radius_km, a.top_radius_km, a.rayleigh_scale_height_km, a.mie_scale_height_km])
+        rayleigh_g: std.simd.f32x4.from_array([a.rayleigh_scattering[0u64], a.rayleigh_scattering[1u64], a.rayleigh_scattering[2u64], a.mie_phase_g])
+        mie_scat_oz_alt: std.simd.f32x4.from_array([a.mie_scattering[0u64], a.mie_scattering[1u64], a.mie_scattering[2u64], a.ozone_altitude_km])
+        mie_ext_oz_w: std.simd.f32x4.from_array([a.mie_extinction[0u64], a.mie_extinction[1u64], a.mie_extinction[2u64], a.ozone_width_km])
+        ozone_ms: std.simd.f32x4.from_array([a.ozone_absorption[0u64], a.ozone_absorption[1u64], a.ozone_absorption[2u64], a.multi_scattering_factor])
+        ground_sun: std.simd.f32x4.from_array([a.ground_albedo[0u64], a.ground_albedo[1u64], a.ground_albedo[2u64], a.sun_angular_radius_rad])
+    }
+}
+
+@deterministic
+pub fn pack_hillaire_view_gpu(
+    a: PlanetAtmosphere,
+    sun_dir_in: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: HillaireFrustum,
+) -> HillaireViewGpu {
+    let sun = world.sky_normalize_or(sun_dir_in, pe_math.Vec3.unit_y())
+    let (sun_x, _) = hil_sun_horiz_basis(sun)
+    let alt_km = pe_math.f32_clamp(altitude_m * 0.001f32, 0.001f32, (a.top_radius_km - a.bottom_radius_km) - 0.001f32)
+    HillaireViewGpu {
+        sun_dir_alt: std.simd.f32x4.from_array([sun.x, sun.y, sun.z, alt_km])
+        solar_aerial: std.simd.f32x4.from_array([a.solar_illuminance[0u64], a.solar_illuminance[1u64], a.solar_illuminance[2u64], frustum.max_distance_km])
+        cam_forward_fovx: std.simd.f32x4.from_array([frustum.forward.x, frustum.forward.y, frustum.forward.z, frustum.tan_half_fov_x])
+        cam_right_fovy: std.simd.f32x4.from_array([frustum.right.x, frustum.right.y, frustum.right.z, frustum.tan_half_fov_y])
+        cam_up_pad: std.simd.f32x4.from_array([frustum.up.x, frustum.up.y, frustum.up.z, 0.0f32])
+        sun_basis_x_pad: std.simd.f32x4.from_array([sun_x.x, 0.0f32, sun_x.z, 0.0f32])
+    }
+}
+
+/// Verbatim WGSL source matching `plugins/atmosphere/shaders/sky/hillaire_atmosphere.wgsl`.
+pub const RAW_WGSL_HILLAIRE_ATMOSPHERE: str = r#"// Sebastien Hillaire (EGSR 2020) "A Scalable and Production Ready Sky and Atmosphere
+// Rendering Technique" — Real-Time 4-LUT Multi-Scattering Atmosphere Compute Shaders.
+//
+// 4 Compute Passes (100% portable WGSL, zero extensions, uniform workgroup barriers):
+//   1. cs_transmittance_lut      (256x64   Rgba16Float) — optical depth to space
+//   2. cs_multiscatter_lut       (32x32    Rgba16Float) — 64-dir isotropic infinite-order f_ms = 1/(1 - F_ms)
+//   3. cs_sky_view_lut           (192x108  Rgba16Float) — non-linear horizon-concentrated sky radiance
+//   4. cs_aerial_perspective_lut (32x32x32 packed as 32x1024 Rgba16Float) — frustum inscatter + transmittance
+//
+// Units: kilometres (km) internally for crisp f32 planetary sphere intersection precision.
+
+const PI: f32 = 3.14159265358979323846;
+const INV_PI: f32 = 0.31830988618379067154;
+const INV_4PI: f32 = 0.07957747154594766788;
+const GOLDEN_ANGLE: f32 = 2.39996322972865332223;
+
+const TRANSMITTANCE_W: f32 = 256.0;
+const TRANSMITTANCE_H: f32 = 64.0;
+const MULTISCATTER_RES: f32 = 32.0;
+const SKY_VIEW_W: f32 = 192.0;
+const SKY_VIEW_H: f32 = 108.0;
+const AERIAL_RES: u32 = 32u;
+
+struct HillaireMediumUniform {
+    radii_scales: vec4f,    // [bottom_radius_km, top_radius_km, rayleigh_scale_h_km, mie_scale_h_km]
+    rayleigh_g: vec4f,      // [rayleigh_scat.rgb, mie_phase_g]
+    mie_scat_oz_alt: vec4f, // [mie_scat.rgb, ozone_altitude_km]
+    mie_ext_oz_w: vec4f,    // [mie_ext.rgb, ozone_width_km]
+    ozone_ms: vec4f,        // [ozone_abs.rgb, multi_scattering_factor]
+    ground_sun: vec4f,      // [ground_albedo.rgb, sun_angular_radius_rad]
+}
+
+struct HillaireViewUniform {
+    sun_dir_alt: vec4f,      // [sun_dir.xyz, camera_alt_km]
+    solar_aerial: vec4f,     // [solar_illuminance.rgb, aerial_max_dist_km]
+    cam_forward_fovx: vec4f, // [forward.xyz, tan_half_fov_x]
+    cam_right_fovy: vec4f,   // [right.xyz, tan_half_fov_y]
+    cam_up_pad: vec4f,       // [up.xyz, 0.0]
+    sun_basis_x_pad: vec4f,  // [sun_horiz.x, 0.0, sun_horiz.z, 0.0]
+}
+
+struct MediumSample {
+    rayleigh_scat: vec3f,
+    mie_scat: vec3f,
+    scattering: vec3f,
+    extinction: vec3f,
+}
+
+@group(0) @binding(0) var<uniform> medium: HillaireMediumUniform;
+@group(0) @binding(1) var<uniform> view: HillaireViewUniform;
+@group(0) @binding(2) var linearClamp: sampler;
+@group(0) @binding(3) var transmittanceTex: texture_2d<f32>;
+@group(0) @binding(4) var multiScatterTex: texture_2d<f32>;
+@group(0) @binding(5) var transmittanceOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var multiScatterOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var skyViewOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var aerialVolumeOut: texture_storage_2d<rgba16float, write>;
+
+fn fromSubUvsToUnit(u: f32, res: f32) -> f32 {
+    return clamp((u - 0.5 / res) * (res / (res - 1.0)), 0.0, 1.0);
+}
+
+fn safeSqrt(x: f32) -> f32 {
+    return sqrt(max(0.0, x));
+}
+
+fn sampleMedium(h_km: f32) -> MediumSample {
+    let h = max(0.0, h_km);
+    let r_dens = exp(-h / max(0.01, medium.radii_scales.z));
+    let m_dens = exp(-h / max(0.01, medium.radii_scales.w));
+    let oz_dens = max(0.0, 1.0 - abs(h - medium.mie_scat_oz_alt.w) / max(0.01, medium.mie_ext_oz_w.w));
+
+    let r_scat = medium.rayleigh_g.xyz * r_dens;
+    let m_scat = medium.mie_scat_oz_alt.xyz * m_dens;
+    let m_ext = medium.mie_ext_oz_w.xyz * m_dens;
+    let o_abs = medium.ozone_ms.xyz * oz_dens;
+
+    var s: MediumSample;
+    s.rayleigh_scat = r_scat;
+    s.mie_scat = m_scat;
+    s.scattering = r_scat + m_scat;
+    s.extinction = r_scat + m_ext + o_abs;
+    return s;
+}
+
+fn rayleighPhase(cos_theta: f32) -> f32 {
+    return 3.0 * (1.0 + cos_theta * cos_theta) / (16.0 * PI);
+}
+
+fn hgPhase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4);
+    return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+// Cancellation-free distance to exit the atmosphere top sphere from inside/on boundary (r <= rt).
+fn rayDistToTop(r: f32, mu: f32, rt: f32) -> f32 {
+    let b = r * mu;
+    let neg_c = max(0.0, (rt - r) * (rt + r));
+    let s = sqrt(b * b + neg_c);
+    if (b < 0.0) {
+        return s - b;
+    }
+    return neg_c / max(s + b, 1.0e-5);
+}
+
+fn rayDistToTopVec(o: vec3f, d: vec3f, rt: f32) -> f32 {
+    let r = length(o);
+    let mu = dot(o, d) / max(r, 1.0e-5);
+    return rayDistToTop(r, mu, rt);
+}
+
+// Cancellation-free distance to hit the planet ground sphere from outside/on boundary (r >= rb).
+fn rayDistToGroundVec(o: vec3f, d: vec3f, rb: f32) -> f32 {
+    let b = dot(o, d);
+    if (b >= 0.0) {
+        return -1.0;
+    }
+    let r = length(o);
+    let c = max(0.0, (r - rb) * (r + rb));
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    let s = sqrt(disc);
+    return c / max(-b + s, 1.0e-5);
+}
+
+fn transmittanceUvToRMu(uv: vec2f) -> vec2f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let h_max = safeSqrt((rt - rb) * (rt + rb));
+    let x_mu = fromSubUvsToUnit(uv.x, TRANSMITTANCE_W);
+    let x_r = fromSubUvsToUnit(uv.y, TRANSMITTANCE_H);
+    let rho = h_max * x_r;
+    let r = safeSqrt(rho * rho + rb * rb);
+    let d_min = rt - r;
+    let d_max = rho + h_max;
+    let d = d_min + x_mu * (d_max - d_min);
+    var mu = 1.0;
+    if (d > 1.0e-5) {
+        mu = clamp((h_max * h_max - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0);
+    }
+    return vec2f(r, mu);
+}
+
+fn rMuToTransmittanceUv(r: f32, mu: f32) -> vec2f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let h_max = safeSqrt((rt - rb) * (rt + rb));
+    let rc = clamp(r, rb, rt);
+    let rho = safeSqrt((rc - rb) * (rc + rb));
+    let x_r = clamp(rho / max(h_max, 1.0e-5), 0.0, 1.0);
+    let d_min = rt - rc;
+    let d_max = rho + h_max;
+    let d = rayDistToTop(rc, mu, rt);
+    let x_mu = clamp((d - d_min) / max(d_max - d_min, 1.0e-5), 0.0, 1.0);
+    return vec2f(
+        (0.5 + x_mu * (TRANSMITTANCE_W - 1.0)) / TRANSMITTANCE_W,
+        (0.5 + x_r * (TRANSMITTANCE_H - 1.0)) / TRANSMITTANCE_H,
+    );
+}
+
+fn sampleTransmittanceLut(r: f32, mu: f32) -> vec3f {
+    let uv = rMuToTransmittanceUv(r, mu);
+    return textureSampleLevel(transmittanceTex, linearClamp, uv, 0.0).rgb;
+}
+
+fn sampleMultiScatterLut(r: f32, cos_sun_zenith: f32) -> vec3f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let u_unit = clamp(cos_sun_zenith * 0.5 + 0.5, 0.0, 1.0);
+    let v_unit = clamp((r - rb) / max(rt - rb, 1.0e-4), 0.0, 1.0);
+    let uv = vec2f(
+        (0.5 + u_unit * (MULTISCATTER_RES - 1.0)) / MULTISCATTER_RES,
+        (0.5 + v_unit * (MULTISCATTER_RES - 1.0)) / MULTISCATTER_RES,
+    );
+    return textureSampleLevel(multiScatterTex, linearClamp, uv, 0.0).rgb;
+}
+
+// Energy-conserving analytical step scatter integral: (s - s * exp(-ext * dt)) / ext
+fn stepScatterIntegral(s: vec3f, ext: vec3f, tr: vec3f, dt: f32) -> vec3f {
+    let tau = ext * dt;
+    let small = tau < vec3f(1.0e-4);
+    let exact = (s - s * tr) / max(ext, vec3f(1.0e-7));
+    let taylor = s * dt * (vec3f(1.0) - 0.5 * tau);
+    return select(exact, taylor, small);
+}
+
+// ============================================================================
+// Pass 1: Transmittance LUT (256 x 64)
+// ============================================================================
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_transmittance_lut(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= 256u || gid.y >= 64u) {
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(TRANSMITTANCE_W, TRANSMITTANCE_H);
+    let r_mu = transmittanceUvToRMu(uv);
+    let r = r_mu.x;
+    let mu = r_mu.y;
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+
+    let t_top = rayDistToTop(r, mu, rt);
+    if (t_top <= 1.0e-5) {
+        textureStore(transmittanceOut, gid.xy, vec4f(1.0));
+        return;
+    }
+    let sin_t = safeSqrt(1.0 - mu * mu);
+    let origin = vec3f(0.0, r, 0.0);
+    let dir = vec3f(sin_t, mu, 0.0);
+    let steps = 40u;
+    let dt = t_top / f32(steps);
+    var optical_depth = vec3f(0.0);
+    for (var i = 0u; i < steps; i++) {
+        let t = (f32(i) + 0.5) * dt;
+        let p = origin + dir * t;
+        let h = max(0.0, length(p) - rb);
+        optical_depth += sampleMedium(h).extinction * dt;
+    }
+    let transmittance = exp(-optical_depth);
+    textureStore(transmittanceOut, gid.xy, vec4f(clamp(transmittance, vec3f(0.0), vec3f(1.0)), 1.0));
+}
+
+// ============================================================================
+// Pass 2: Isotropic Multiple-Scattering LUT (32 x 32, 64-dir workgroup reduction)
+// ============================================================================
+
+var<workgroup> shared_l2: array<vec3f, 64>;
+var<workgroup> shared_fms: array<vec3f, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_multiscatter_lut(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let u_unit = f32(wid.x) / (MULTISCATTER_RES - 1.0);
+    let v_unit = f32(wid.y) / (MULTISCATTER_RES - 1.0);
+    let cos_sun = clamp(u_unit * 2.0 - 1.0, -1.0, 1.0);
+    let sin_sun = safeSqrt(1.0 - cos_sun * cos_sun);
+    let sun_dir = vec3f(sin_sun, cos_sun, 0.0);
+    let r = clamp(rb + v_unit * (rt - rb), rb + 0.001, rt - 0.001);
+    let origin = vec3f(0.0, r, 0.0);
+
+    // Uniform 64-point Fibonacci sphere direction for this thread
+    let y = 1.0 - 2.0 * (f32(tid) + 0.5) / 64.0;
+    let rad = safeSqrt(1.0 - y * y);
+    let phi = f32(tid) * GOLDEN_ANGLE;
+    let dir = vec3f(cos(phi) * rad, y, sin(phi) * rad);
+
+    let t_top = rayDistToTopVec(origin, dir, rt);
+    let t_ground = rayDistToGroundVec(origin, dir, rb);
+    let hits_ground = t_ground >= 0.0 && t_ground < t_top;
+    let t_max = select(t_top, t_ground, hits_ground);
+
+    let steps = 20u;
+    let dt = t_max / f32(steps);
+    var throughput = vec3f(1.0);
+    var l_ray = vec3f(0.0);
+    var f_ray = vec3f(0.0);
+
+    for (var i = 0u; i < steps; i++) {
+        let t = (f32(i) + 0.5) * dt;
+        let p = origin + dir * t;
+        let pr = length(p);
+        let h = max(0.0, pr - rb);
+        let m = sampleMedium(h);
+        let tr = exp(-m.extinction * dt);
+        let sint = stepScatterIntegral(m.scattering, m.extinction, tr, dt);
+
+        f_ray += throughput * sint;
+
+        let up = p / max(pr, 1.0e-5);
+        let mu_s = dot(up, sun_dir);
+        let sun_vis = select(1.0, 0.0, rayDistToGroundVec(p, sun_dir, rb) >= 0.0);
+        let t_sun = sampleTransmittanceLut(pr, mu_s);
+        l_ray += throughput * sint * t_sun * (INV_4PI * sun_vis);
+
+        throughput *= tr;
+    }
+
+    if (hits_ground && t_max > 0.0) {
+        let pg = origin + dir * t_max;
+        let ng = normalize(pg);
+        let ndl = max(0.0, dot(ng, sun_dir));
+        let t_sun_g = sampleTransmittanceLut(rb, ndl);
+        l_ray += throughput * t_sun_g * (medium.ground_sun.xyz * INV_PI * ndl);
+    }
+
+    shared_l2[tid] = l_ray * (1.0 / 64.0);
+    shared_fms[tid] = f_ray * (1.0 / 64.0);
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            shared_l2[tid] += shared_l2[tid + stride];
+            shared_fms[tid] += shared_fms[tid + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (tid == 0u) {
+        let l_2nd = max(shared_l2[0], vec3f(0.0));
+        let f_ms = clamp(shared_fms[0], vec3f(0.0), vec3f(0.99));
+        let psi_ms = l_2nd / (vec3f(1.0) - f_ms);
+        textureStore(multiScatterOut, wid.xy, vec4f(min(psi_ms, vec3f(65000.0)), 1.0));
+    }
+}
+
+// ============================================================================
+// Pass 3: Sky-View LUT (192 x 108, non-linear horizon-concentrated latitude)
+// ============================================================================
+
+fn integrateAtmosphereRay(
+    origin: vec3f,
+    dir: vec3f,
+    sun_dir: vec3f,
+    t_max_limit: f32,
+    steps: u32,
+    include_ground: bool,
+) -> vec4f {
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let t_top = rayDistToTopVec(origin, dir, rt);
+    if (t_top <= 1.0e-5) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let t_ground = rayDistToGroundVec(origin, dir, rb);
+    let hits_ground = t_ground >= 0.0 && t_ground < t_top;
+    var t_max = select(t_top, t_ground, hits_ground);
+    let clipped_to_scene = t_max_limit > 0.0 && t_max_limit < t_max;
+    if (clipped_to_scene) {
+        t_max = t_max_limit;
+    }
+
+    let cos_theta = dot(dir, sun_dir);
+    let p_r = rayleighPhase(cos_theta);
+    let p_m = hgPhase(cos_theta, medium.rayleigh_g.w);
+    let ms_gain = medium.ozone_ms.w;
+
+    var throughput = vec3f(1.0);
+    var inscatter = vec3f(0.0);
+    var t_prev = 0.0;
+    let inv_steps = 1.0 / f32(steps);
+
+    for (var i = 0u; i < steps; i++) {
+        let u1 = f32(i + 1u) * inv_steps;
+        let t_next = t_max * mix(u1, u1 * u1, 0.35);
+        let dt = max(t_next - t_prev, 1.0e-5);
+        let t_mid = 0.5 * (t_prev + t_next);
+        t_prev = t_next;
+
+        let p = origin + dir * t_mid;
+        let pr = length(p);
+        let h = max(0.0, pr - rb);
+        let m = sampleMedium(h);
+        let tr = exp(-m.extinction * dt);
+
+        let up = p / max(pr, 1.0e-5);
+        let mu_s = dot(up, sun_dir);
+        let sun_vis = select(1.0, 0.0, rayDistToGroundVec(p, sun_dir, rb) >= 0.0);
+        let t_sun = sampleTransmittanceLut(pr, mu_s);
+        let psi_ms = sampleMultiScatterLut(pr, mu_s);
+
+        let single_s = (m.rayleigh_scat * p_r + m.mie_scat * p_m) * (t_sun * sun_vis);
+        let multi_s = m.scattering * (psi_ms * ms_gain);
+        let sint = stepScatterIntegral(single_s + multi_s, m.extinction, tr, dt);
+
+        inscatter += throughput * sint;
+        throughput *= tr;
+    }
+
+    if (include_ground && hits_ground && !clipped_to_scene) {
+        let pg = origin + dir * t_max;
+        let ng = normalize(pg);
+        let ndl = max(0.0, dot(ng, sun_dir));
+        let t_sun_g = sampleTransmittanceLut(rb, ndl);
+        let psi_g = sampleMultiScatterLut(rb, ndl);
+        let g_bounce = (t_sun_g * ndl + psi_g * ms_gain) * (medium.ground_sun.xyz * INV_PI);
+        inscatter += throughput * g_bounce;
+    }
+
+    let rad = clamp(inscatter * view.solar_aerial.xyz, vec3f(0.0), vec3f(65000.0));
+    let mean_t = clamp(dot(throughput, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    return vec4f(rad, mean_t);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_sky_view_lut(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= 192u || gid.y >= 108u) {
+        return;
+    }
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let alt_km = clamp(view.sun_dir_alt.w, 0.001, (rt - rb) - 0.001);
+    let r = rb + alt_km;
+    let origin = vec3f(0.0, r, 0.0);
+
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(SKY_VIEW_W, SKY_VIEW_H);
+    let phi = uv.x * 2.0 * PI;
+    let dip = acos(clamp(rb / r, 0.0, 1.0));
+    var lat: f32;
+    if (uv.y < 0.5) {
+        let c = 1.0 - 2.0 * uv.y;
+        lat = -dip - c * c * (0.5 * PI - dip);
+    } else {
+        let c = 2.0 * uv.y - 1.0;
+        lat = -dip + c * c * (0.5 * PI + dip);
+    }
+
+    let cos_l = cos(lat);
+    let sin_l = sin(lat);
+    let sun_dir = normalize(view.sun_dir_alt.xyz);
+    let sun_x = normalize(vec3f(view.sun_basis_x_pad.x, 0.0, view.sun_basis_x_pad.z));
+    let sun_z = cross(vec3f(0.0, 1.0, 0.0), sun_x);
+    let dir = normalize(sun_x * (cos_l * cos(phi)) + vec3f(0.0, sin_l, 0.0) + sun_z * (cos_l * sin(phi)));
+
+    let res = integrateAtmosphereRay(origin, dir, sun_dir, -1.0, 32u, true);
+    textureStore(skyViewOut, gid.xy, res);
+}
+
+// ============================================================================
+// Pass 4: 32x32x32 Aerial Perspective Volume LUT (packed as 32 x 1024 Rgba16Float)
+// ============================================================================
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_aerial_perspective_lut(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= AERIAL_RES || gid.y >= AERIAL_RES) {
+        return;
+    }
+    let rb = medium.radii_scales.x;
+    let rt = medium.radii_scales.y;
+    let alt_km = clamp(view.sun_dir_alt.w, 0.001, (rt - rb) - 0.001);
+    let r = rb + alt_km;
+    let origin = vec3f(0.0, r, 0.0);
+
+    let ndc = (vec2f(gid.xy) + 0.5) / f32(AERIAL_RES) * 2.0 - 1.0;
+    let fwd = normalize(view.cam_forward_fovx.xyz);
+    let right = normalize(view.cam_right_fovy.xyz);
+    let up = normalize(view.cam_up_pad.xyz);
+    let dir = normalize(fwd + right * (ndc.x * view.cam_forward_fovx.w) + up * (-ndc.y * view.cam_right_fovy.w));
+
+    let sun_dir = normalize(view.sun_dir_alt.xyz);
+    let max_dist_km = max(0.5, view.solar_aerial.w);
+    let t_top = rayDistToTopVec(origin, dir, rt);
+    let t_ground = rayDistToGroundVec(origin, dir, rb);
+    var ray_limit = min(max_dist_km, t_top);
+    if (t_ground >= 0.0 && t_ground < ray_limit) {
+        ray_limit = t_ground;
+    }
+
+    let cos_theta = dot(dir, sun_dir);
+    let p_r = rayleighPhase(cos_theta);
+    let p_m = hgPhase(cos_theta, medium.rayleigh_g.w);
+    let ms_gain = medium.ozone_ms.w;
+
+    var throughput = vec3f(1.0);
+    var inscatter = vec3f(0.0);
+    var t_prev = 0.0;
+
+    for (var z = 0u; z < AERIAL_RES; z++) {
+        let wz = f32(z + 1u) / f32(AERIAL_RES);
+        let t_slice = min(max_dist_km * wz * wz, ray_limit);
+        let dt_total = max(0.0, t_slice - t_prev);
+        if (dt_total > 1.0e-6) {
+            let sub = 2u;
+            let dt = dt_total / f32(sub);
+            for (var s = 0u; s < sub; s++) {
+                let t_mid = t_prev + (f32(s) + 0.5) * dt;
+                let p = origin + dir * t_mid;
+                let pr = length(p);
+                let h = max(0.0, pr - rb);
+                let m = sampleMedium(h);
+                let tr = exp(-m.extinction * dt);
+
+                let up_n = p / max(pr, 1.0e-5);
+                let mu_s = dot(up_n, sun_dir);
+                let sun_vis = select(1.0, 0.0, rayDistToGroundVec(p, sun_dir, rb) >= 0.0);
+                let t_sun = sampleTransmittanceLut(pr, mu_s);
+                let psi_ms = sampleMultiScatterLut(pr, mu_s);
+
+                let single_s = (m.rayleigh_scat * p_r + m.mie_scat * p_m) * (t_sun * sun_vis);
+                let multi_s = m.scattering * (psi_ms * ms_gain);
+                let sint = stepScatterIntegral(single_s + multi_s, m.extinction, tr, dt);
+
+                inscatter += throughput * sint;
+                throughput *= tr;
+            }
+            t_prev = t_slice;
+        }
+        let rad = clamp(inscatter * view.solar_aerial.xyz, vec3f(0.0), vec3f(65000.0));
+        let mean_t = clamp(dot(throughput, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        // Pack 3D (x, y, z) into 2D atlas (x, z * 32 + y) of size 32 x 1024
+        textureStore(aerialVolumeOut, vec2u(gid.x, z * AERIAL_RES + gid.y), vec4f(rad, mean_t));
+    }
+}
+"#
+
+/// GPU pipelines, textures, and dirty-checked uniform state for the 4 Hillaire 2020 LUT passes.
+pub struct HillaireSkyGpu {
+    pub medium_buf: pe_gpu_abi.Buffer
+    pub view_buf: pe_gpu_abi.Buffer
+    pub linear_clamp: pe_gpu_abi.Sampler
+
+    pub transmittance_tex: pe_gpu_abi.Texture
+    pub transmittance_view: pe_gpu_abi.TextureView
+    pub multiscatter_tex: pe_gpu_abi.Texture
+    pub multiscatter_view: pe_gpu_abi.TextureView
+    pub sky_view_tex: pe_gpu_abi.Texture
+    pub sky_view_view: pe_gpu_abi.TextureView
+    pub aerial_volume_tex: pe_gpu_abi.Texture
+    pub aerial_volume_view: pe_gpu_abi.TextureView
+
+    pub transmittance_pipe: pe_gpu_abi.ComputePipeline
+    pub multiscatter_pipe: pe_gpu_abi.ComputePipeline
+    pub sky_view_pipe: pe_gpu_abi.ComputePipeline
+    pub aerial_pipe: pe_gpu_abi.ComputePipeline
+
+    pub transmittance_bg: pe_gpu_abi.BindGroup
+    pub multiscatter_bg: pe_gpu_abi.BindGroup
+    pub sky_view_bg: pe_gpu_abi.BindGroup
+    pub aerial_bg: pe_gpu_abi.BindGroup
+
+    pub last_medium: Option<HillaireMediumGpu>
+    pub last_view: Option<HillaireViewGpu>
+    pub dirty_medium: bool
+    pub dirty_view: bool
+    pub medium_updates: u32
+    pub view_updates: u32
+}
+
+priv fn hil_bgl_entry(binding: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
+    pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: pe_gpu_abi.STAGE_COMPUTE, kind, aux }
+}
+
+priv fn hil_mk_tex(
+    mut d: pe_gpu_abi.GpuDevice,
+    w: u32,
+    h: u32,
+) -> (pe_gpu_abi.Texture, pe_gpu_abi.TextureView) fails { pe_plugin.PluginError } {
+    let tex = d.create_texture(gpu.TextureDesc {
+        width: w, height: h, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = d.create_texture_view(tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (tex, view)
+}
+
+pub fn HillaireSkyGpu.create(mut device: pe_gpu_abi.GpuDevice) -> HillaireSkyGpu fails { pe_plugin.PluginError } {
+    let medium_buf = device.create_buffer("pe-atmosphere.hillaireMedium", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireMediumGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view_buf = device.create_buffer("pe-atmosphere.hillaireView", gpu.BufferDesc {
+        size: std.GpuLayout.gpu_size<HillaireViewGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let linear_clamp = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let (transmittance_tex, transmittance_view) = hil_mk_tex(mut device, HILLAIRE_TRANSMITTANCE_W, HILLAIRE_TRANSMITTANCE_H)?
+    let (multiscatter_tex, multiscatter_view) = hil_mk_tex(mut device, HILLAIRE_MULTISCATTER_W, HILLAIRE_MULTISCATTER_H)?
+    let (sky_view_tex, sky_view_view) = hil_mk_tex(mut device, HILLAIRE_SKY_VIEW_W, HILLAIRE_SKY_VIEW_H)?
+    let (aerial_volume_tex, aerial_volume_view) = hil_mk_tex(mut device, HILLAIRE_AERIAL_W, HILLAIRE_AERIAL_H * HILLAIRE_AERIAL_D)?
+
+    let shader = device.create_shader_module("pe-atmosphere.hillaireSky", RAW_WGSL_HILLAIRE_ATMOSPHERE) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Pass 1: Transmittance LUT (bindings 0, 5)
+    let trans_bgl = device.create_bind_group_layout([
+        hil_bgl_entry(0u32, 1u32, 0u32),
+        hil_bgl_entry(5u32, 3u32, 1u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let trans_pl = device.create_pipeline_layout([trans_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let transmittance_pipe = device.create_compute_pipeline(trans_pl.id, shader, "cs_transmittance_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let transmittance_bg = device.create_bind_group(trans_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 2: Multi-Scattering LUT (bindings 0, 2, 3, 6)
+    let ms_bgl = device.create_bind_group_layout([
+        hil_bgl_entry(0u32, 1u32, 0u32),
+        hil_bgl_entry(2u32, 4u32, 0u32),
+        hil_bgl_entry(3u32, 3u32, 0u32),
+        hil_bgl_entry(6u32, 3u32, 1u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let ms_pl = device.create_pipeline_layout([ms_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let multiscatter_pipe = device.create_compute_pipeline(ms_pl.id, shader, "cs_multiscatter_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let multiscatter_bg = device.create_bind_group(ms_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 3: Sky-View LUT (bindings 0, 1, 2, 3, 4, 7)
+    let sv_bgl = device.create_bind_group_layout([
+        hil_bgl_entry(0u32, 1u32, 0u32),
+        hil_bgl_entry(1u32, 1u32, 0u32),
+        hil_bgl_entry(2u32, 4u32, 0u32),
+        hil_bgl_entry(3u32, 3u32, 0u32),
+        hil_bgl_entry(4u32, 3u32, 0u32),
+        hil_bgl_entry(7u32, 3u32, 1u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sv_pl = device.create_pipeline_layout([sv_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sky_view_pipe = device.create_compute_pipeline(sv_pl.id, shader, "cs_sky_view_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let sky_view_bg = device.create_bind_group(sv_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: sky_view_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Pass 4: 32x32x32 Aerial Perspective Volume LUT (bindings 0, 1, 2, 3, 4, 8)
+    let ap_bgl = device.create_bind_group_layout([
+        hil_bgl_entry(0u32, 1u32, 0u32),
+        hil_bgl_entry(1u32, 1u32, 0u32),
+        hil_bgl_entry(2u32, 4u32, 0u32),
+        hil_bgl_entry(3u32, 3u32, 0u32),
+        hil_bgl_entry(4u32, 3u32, 0u32),
+        hil_bgl_entry(8u32, 3u32, 1u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let ap_pl = device.create_pipeline_layout([ap_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let aerial_pipe = device.create_compute_pipeline(ap_pl.id, shader, "cs_aerial_perspective_lut", false) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let aerial_bg = device.create_bind_group(ap_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: medium_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: view_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: linear_clamp.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: transmittance_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: multiscatter_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 8u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: aerial_volume_view.id, offset: 0u32, size: 0u32 },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    HillaireSkyGpu {
+        medium_buf, view_buf, linear_clamp,
+        transmittance_tex, transmittance_view,
+        multiscatter_tex, multiscatter_view,
+        sky_view_tex, sky_view_view,
+        aerial_volume_tex, aerial_volume_view,
+        transmittance_pipe, multiscatter_pipe, sky_view_pipe, aerial_pipe,
+        transmittance_bg, multiscatter_bg, sky_view_bg, aerial_bg,
+        last_medium: .None, last_view: .None,
+        dirty_medium: false, dirty_view: false,
+        medium_updates: 0u32, view_updates: 0u32,
+    }
+}
+
+priv fn same_f32x4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let aa = std.simd.f32x4.to_array(a)
+    let bb = std.simd.f32x4.to_array(b)
+    aa[0u64] == bb[0u64] && aa[1u64] == bb[1u64] && aa[2u64] == bb[2u64] && aa[3u64] == bb[3u64]
+}
+
+priv fn same_hillaire_medium(a: HillaireMediumGpu, b: HillaireMediumGpu) -> bool {
+    same_f32x4(a.radii_scales, b.radii_scales)
+        && same_f32x4(a.rayleigh_g, b.rayleigh_g)
+        && same_f32x4(a.mie_scat_oz_alt, b.mie_scat_oz_alt)
+        && same_f32x4(a.mie_ext_oz_w, b.mie_ext_oz_w)
+        && same_f32x4(a.ozone_ms, b.ozone_ms)
+        && same_f32x4(a.ground_sun, b.ground_sun)
+}
+
+priv fn same_hillaire_view(a: HillaireViewGpu, b: HillaireViewGpu) -> bool {
+    same_f32x4(a.sun_dir_alt, b.sun_dir_alt)
+        && same_f32x4(a.solar_aerial, b.solar_aerial)
+        && same_f32x4(a.cam_forward_fovx, b.cam_forward_fovx)
+        && same_f32x4(a.cam_right_fovy, b.cam_right_fovy)
+        && same_f32x4(a.cam_up_pad, b.cam_up_pad)
+        && same_f32x4(a.sun_basis_x_pad, b.sun_basis_x_pad)
+}
+
+/// Dirty-checked GPU uniform upload. Static frames upload 0 bytes and dispatch 0 LUT passes!
+pub fn HillaireSkyGpu.prepare(
+    mut g: HillaireSkyGpu,
+    mut device: pe_gpu_abi.GpuDevice,
+    atmo: PlanetAtmosphere,
+    sun_dir: pe_math.Vec3,
+    altitude_m: f32,
+    frustum: HillaireFrustum,
+    force_reset: bool,
+) fails { pe_plugin.PluginError } {
+    let med = pack_hillaire_medium_gpu(atmo)
+    let vw = pack_hillaire_view_gpu(atmo, sun_dir, altitude_m, frustum)
+    let med_changed = force_reset || match g.last_medium {
+        .Some(prev) => !same_hillaire_medium(prev, med)
+        .None => true
+    }
+    let vw_changed = med_changed || match g.last_view {
+        .Some(prev) => !same_hillaire_view(prev, vw)
+        .None => true
+    }
+    if med_changed {
+        let bytes = std.pod.to_bytes<HillaireMediumGpu>(med)
+        device.queue_write_buffer(g.medium_buf, 0u32, bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        g.last_medium = .Some(med)
+        g.dirty_medium = true
+    }
+    if vw_changed {
+        let bytes = std.pod.to_bytes<HillaireViewGpu>(vw)
+        device.queue_write_buffer(g.view_buf, 0u32, bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        g.last_view = .Some(vw)
+        g.dirty_view = true
+    }
+}
+
+/// Encodes only the dirty Hillaire 2020 compute passes during `.PreCompute`.
+pub fn HillaireSkyGpu.encode_pre_compute(mut g: HillaireSkyGpu, mut enc: pe_gpu_abi.CommandEncoder) -> u64 {
+    let no_dyn: [u32; 0] = []
+    let count: u64 = 0u64
+    if g.dirty_medium {
+        enc.begin_compute_pass("pe-atmosphere.hillaire_transmittance")
+        enc.set_compute_pipeline(g.transmittance_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.transmittance_bg, no_dyn)
+        enc.dispatch_workgroups(HILLAIRE_TRANSMITTANCE_W / 8u32, HILLAIRE_TRANSMITTANCE_H / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("pe-atmosphere.hillaire_multiscatter")
+        enc.set_compute_pipeline(g.multiscatter_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.multiscatter_bg, no_dyn)
+        enc.dispatch_workgroups(HILLAIRE_MULTISCATTER_W, HILLAIRE_MULTISCATTER_H, 1u32)
+        enc.end_compute_pass()
+
+        g.dirty_medium = false
+        g.medium_updates += 1u32
+        count += 2u64
+    }
+    if g.dirty_view {
+        enc.begin_compute_pass("pe-atmosphere.hillaire_sky_view")
+        enc.set_compute_pipeline(g.sky_view_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.sky_view_bg, no_dyn)
+        enc.dispatch_workgroups((HILLAIRE_SKY_VIEW_W + 7u32) / 8u32, (HILLAIRE_SKY_VIEW_H + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_compute_pass("pe-atmosphere.hillaire_aerial_volume")
+        enc.set_compute_pipeline(g.aerial_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.aerial_bg, no_dyn)
+        enc.dispatch_workgroups(HILLAIRE_AERIAL_W / 8u32, HILLAIRE_AERIAL_H / 8u32, 1u32)
+        enc.end_compute_pass()
+
+        g.dirty_view = false
+        g.view_updates += 1u32
+        count += 2u64
+    }
+    count
+}

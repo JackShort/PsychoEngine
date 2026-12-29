@@ -1401,3 +1401,236 @@ test "W7-F1 regression: pre_physics preserves weather_changed grid rebuild, SkyS
     assert inst.motion_bg.id != old_motion_bg
     let _ = dev.finish_frame()
 }
+
+// ============================================================================
+// 15. UE6-T2-B: Hillaire 2020 Real-Time 4-LUT Multi-Scattering Sky Atmosphere
+// ============================================================================
+
+test "hillaire_2020_noon_blue_sunset_warm_twilight_smooth_and_multiscatter_energy" {
+    let earth = PlanetAtmosphere.earth()
+    assert (try earth.validate()).is_ok()
+    let mars = PlanetAtmosphere.mars()
+    assert (try mars.validate()).is_ok()
+    let from_opt = PlanetAtmosphere.from_optics(world.AtmosphereOptics.default())
+    assert (try from_opt.validate()).is_ok()
+
+    // Reject unphysical atmosphere configs (passive extinction violation, out-of-range g)
+    let bad_ext = earth.duplicate()
+    bad_ext.mie_extinction = [1.0e-3f32, 1.0e-3f32, 1.0e-3f32] // < mie_scattering
+    assert (try bad_ext.validate()).is_err()
+    let bad_g = earth.duplicate()
+    bad_g.mie_phase_g = 1.05f32
+    assert (try bad_g.validate()).is_err()
+
+    // 1. Build all 4 Hillaire 2020 LUTs at noon (sun ~65 deg elevation)
+    let solver = SkySolver.new(.Standard)
+    let noon_sun = pe_math.Vec3.new(0.25f32, 0.90f32, 0.35f32).normalize()
+    let frustum = HillaireFrustum.from_view(pe_math.Vec3.new(0.0f32, 0.05f32, -1.0f32), 1.0472f32, 1.7777f32, 32.0f32)
+    assert solver.update_hillaire(earth, noon_sun, 10.0f32, frustum, true)
+
+    // Verify exact Hillaire 2020 LUT dimensions & bounded finite energy conservation
+    let .Some(tr_lut) = solver.hillaire.transmittance else { assert false; return }
+    let .Some(ms_lut) = solver.hillaire.multiscatter else { assert false; return }
+    let .Some(sv_lut) = solver.hillaire.sky_view else { assert false; return }
+    let .Some(ap_lut) = solver.hillaire.aerial_volume else { assert false; return }
+    assert tr_lut.width == 256u32 && tr_lut.height == 64u32 && tr_lut.texels.len() == 256u64 * 64u64
+    assert ms_lut.width == 32u32 && ms_lut.height == 32u32 && ms_lut.texels.len() == 32u64 * 32u64
+    assert sv_lut.width == 192u32 && sv_lut.height == 108u32 && sv_lut.texels.len() == 192u64 * 108u64
+    assert ap_lut.width == 32u32 && ap_lut.height == 32u32 && ap_lut.depth == 32u32 && ap_lut.voxels.len() == 32u64 * 32u64 * 32u64
+
+    // Exact infinite-order geometric series stability: 0 < F_ms < 1 strictly!
+    assert ms_lut.f_ms_max > 0.05f32 && ms_lut.f_ms_max < 0.95f32
+    for i in 0u64..tr_lut.texels.len() {
+        let t = tr_lut.texels[i]
+        assert std.f32.is_finite(t.x) && t.x >= 0.0f32 && t.x <= 1.0001f32
+        assert std.f32.is_finite(t.y) && t.y >= 0.0f32 && t.y <= 1.0001f32
+        assert std.f32.is_finite(t.z) && t.z >= 0.0f32 && t.z <= 1.0001f32
+    }
+    for i in 0u64..ms_lut.texels.len() {
+        let m = ms_lut.texels[i]
+        assert std.f32.is_finite(m.x) && m.x >= 0.0f32 && m.x < 100.0f32
+        assert std.f32.is_finite(m.y) && m.y >= 0.0f32 && m.y < 100.0f32
+        assert std.f32.is_finite(m.z) && m.z >= 0.0f32 && m.z < 100.0f32
+    }
+
+    // 2. Noon zenith sky must be physical Rayleigh blue: B > G > R > 0!
+    let zenith_noon = solver.sample_hillaire_sky(pe_math.Vec3.unit_y())
+    assert zenith_noon.z > zenith_noon.y && zenith_noon.y > zenith_noon.x && zenith_noon.x > 0.001f32
+    assert zenith_noon.w > 0.5f32 && zenith_noon.w < 1.0f32
+
+    // 3. 32^3 Aerial Perspective volume: monotonic distance haze & transmittance decay!
+    let ap0 = solver.sample_hillaire_aerial(0.5f32, 0.5f32, 0.0f32)
+    let ap1 = solver.sample_hillaire_aerial(0.5f32, 0.5f32, 1000.0f32)
+    let ap8 = solver.sample_hillaire_aerial(0.5f32, 0.5f32, 8000.0f32)
+    let ap24 = solver.sample_hillaire_aerial(0.5f32, 0.5f32, 24000.0f32)
+    assert approx(ap0.w, 1.0f32, 1.0e-5f32) && luma(ap0.truncate()) == 0.0f32
+    assert ap24.w < ap8.w && ap8.w < ap1.w && ap1.w < 1.0f32
+    assert luma(ap24.truncate()) > luma(ap8.truncate()) && luma(ap8.truncate()) > luma(ap1.truncate()) && luma(ap1.truncate()) > 0.0f32
+
+    // 4. Sunset (sun ~2 deg above horizon): warm orange/red horizon toward sun (R > B)!
+    let sunset_sun = pe_math.Vec3.new(0.9994f32, 0.0349f32, 0.0f32).normalize()
+    assert solver.update_hillaire(earth, sunset_sun, 10.0f32, frustum, false)
+    let horiz_sunset = solver.sample_hillaire_sky(pe_math.Vec3.new(0.9995f32, 0.03f32, 0.0f32).normalize())
+    assert horiz_sunset.x > horiz_sunset.z && horiz_sunset.x > 0.02f32
+
+    // 5. Smooth twilight transition below 0 deg solar elevation (multi-scattering prevents black cutoff!)
+    let elev_sins: [f32; 5] = [0.0349f32, 0.0f32, -0.0349f32, -0.0698f32, -0.1045f32] // +2, 0, -2, -4, -6 deg
+    let twi_lumas: [f32; 5] = [0.0f32; 5]
+    let look_twi = pe_math.Vec3.new(0.995f32, 0.10f32, 0.0f32).normalize()
+    for ei in 0u64..5u64 {
+        let sy = elev_sins[ei]
+        let sx = std.f32.sqrt(pe_math.f32_max(1.0f32 - sy * sy, 0.0f32))
+        let sdir = pe_math.Vec3.new(sx, sy, 0.0f32)
+        let _ = solver.update_hillaire(earth, sdir, 10.0f32, frustum, false)
+        let sample = solver.sample_hillaire_sky(look_twi)
+        twi_lumas[ei] = luma(sample.truncate())
+        assert std.f32.is_finite(twi_lumas[ei])
+    }
+    // Still visibly luminous at -2 deg and -4 deg (no hard black cutoff at 0 deg!), monotonically fading!
+    assert twi_lumas[2u64] > 0.0005f32 && twi_lumas[3u64] > 0.00005f32
+    assert twi_lumas[0u64] > twi_lumas[1u64] && twi_lumas[1u64] > twi_lumas[2u64] && twi_lumas[2u64] > twi_lumas[3u64]
+
+    // Verify multiple scattering physically boosts twilight zenith glow compared to single-scattering alone
+    let twi_sun = pe_math.Vec3.new(0.9986f32, -0.0523f32, 0.0f32).normalize() // -3 deg
+    let _ = solver.update_hillaire(earth, twi_sun, 10.0f32, frustum, false)
+    let with_ms = luma(solver.sample_hillaire_sky(pe_math.Vec3.unit_y()).truncate())
+    let no_ms_atmo = earth.duplicate()
+    no_ms_atmo.multi_scattering_factor = 0.0f32
+    let no_ms_solver = SkySolver.new(.Standard)
+    let _ = no_ms_solver.update_hillaire(no_ms_atmo, twi_sun, 10.0f32, frustum, false)
+    let without_ms = luma(no_ms_solver.sample_hillaire_sky(pe_math.Vec3.unit_y()).truncate())
+    assert with_ms > without_ms && with_ms > 0.00005f32
+
+    // 6. Configurable planetary atmosphere: Mars produces dusty warm noon sky (R > B) vs Earth (B > R)
+    let mars_solver = SkySolver.new(.Standard)
+    assert mars_solver.update_hillaire(mars, noon_sun, 10.0f32, frustum, false)
+    let mars_zenith = mars_solver.sample_hillaire_sky(pe_math.Vec3.unit_y())
+    assert mars_zenith.x > mars_zenith.z && mars_zenith.x > 0.001f32
+}
+
+test "hillaire_2020_orbital_altitudes_0m_to_80000m_simpool_parity_and_dirty_caching" {
+    let earth = PlanetAtmosphere.earth()
+    let sun = pe_math.Vec3.new(0.45f32, 0.82f32, 0.35f32).normalize()
+    let frustum = HillaireFrustum.default()
+    let solver = SkySolver.new(.Standard)
+
+    // 1. Sweep altitude from sea level (0 m) to orbital (80,000 m): bounded, finite, darker zenith, higher T
+    let alts: [f32; 5] = [0.0f32, 2000.0f32, 15000.0f32, 45000.0f32, 80000.0f32]
+    let zenith_lumas: [f32; 5] = [0.0f32; 5]
+    let zenith_ts: [f32; 5] = [0.0f32; 5]
+    for ai in 0u64..5u64 {
+        let _ = solver.update_hillaire(earth, sun, alts[ai], frustum, true)
+        let z = solver.sample_hillaire_sky(pe_math.Vec3.unit_y())
+        let limb = solver.sample_hillaire_sky(pe_math.Vec3.new(0.99f32, -0.14f32, 0.0f32).normalize())
+        let tr = solver.sample_hillaire_transmittance(alts[ai], 1.0f32)
+        assert std.f32.is_finite(z.x) && std.f32.is_finite(z.y) && std.f32.is_finite(z.z) && z.w >= 0.0f32 && z.w <= 1.0001f32
+        assert std.f32.is_finite(limb.x) && limb.x >= 0.0f32 && limb.x < 65001.0f32
+        assert tr.x > 0.0f32 && tr.x <= 1.0001f32 && tr.z > 0.0f32 && tr.z <= 1.0001f32
+        zenith_lumas[ai] = luma(z.truncate())
+        zenith_ts[ai] = tr.z
+    }
+    // Space darkens at 80 km orbit while upward optical transmittance approaches 1.0!
+    assert zenith_lumas[4u64] < zenith_lumas[2u64] && zenith_lumas[2u64] < zenith_lumas[0u64]
+    assert zenith_ts[4u64] > 0.99f32 && zenith_ts[4u64] > zenith_ts[0u64]
+
+    // Non-linear horizon latitude mapping round-trips cleanly at both 0 m and 80,000 m!
+    let radii: [f32; 2] = [earth.bottom_radius_km + 0.001f32, earth.bottom_radius_km + 80.0f32]
+    let test_vs: [f32; 5] = [0.08f32, 0.35f32, 0.51f32, 0.72f32, 0.95f32]
+    for ri in 0u64..2u64 {
+        for vi in 0u64..5u64 {
+            let (phi, lat) = hillaire_sky_view_uv_to_angles(earth, radii[ri], 0.37f32, test_vs[vi])
+            let (u_rt, v_rt) = hillaire_angles_to_sky_view_uv(earth, radii[ri], phi, lat)
+            assert approx(u_rt, 0.37f32, 1.0e-5f32)
+            assert approx(v_rt, test_vs[vi], 1.0e-4f32)
+        }
+    }
+
+    // 2. Two-tier dirty caching: zero recompute when static, partial recompute on sun/altitude/frustum change!
+    let cached = SkySolver.new(.Standard)
+    assert cached.update_hillaire(earth, sun, 50.0f32, frustum, true)
+    assert cached.hillaire.medium_updates == 1u32 && cached.hillaire.view_updates == 1u32 && cached.hillaire.aerial_updates == 1u32
+
+    // Identical static call -> ZERO recompute!
+    assert !cached.update_hillaire(earth, sun, 50.0f32, frustum, true)
+    assert cached.hillaire.medium_updates == 1u32 && cached.hillaire.view_updates == 1u32 && cached.hillaire.aerial_updates == 1u32
+
+    // Frustum-only change -> recomputes ONLY Aerial Volume, preserves Transmittance/MS/Sky-View!
+    let frustum2 = HillaireFrustum.from_view(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1.0472f32, 1.7777f32, 32.0f32)
+    assert cached.update_hillaire(earth, sun, 50.0f32, frustum2, true)
+    assert cached.hillaire.medium_updates == 1u32 && cached.hillaire.view_updates == 1u32 && cached.hillaire.aerial_updates == 2u32
+
+    // Sun change -> preserves Transmittance/MS (`medium_updates == 1`), updates Sky-View + Aerial!
+    let sun2 = pe_math.Vec3.new(-0.3f32, 0.5f32, 0.8f32).normalize()
+    assert cached.update_hillaire(earth, sun2, 50.0f32, frustum2, true)
+    assert cached.hillaire.medium_updates == 1u32 && cached.hillaire.view_updates == 2u32 && cached.hillaire.aerial_updates == 3u32
+
+    // Planet medium change -> rebuilds all 4 LUTs!
+    assert cached.update_hillaire(PlanetAtmosphere.mars(), sun2, 50.0f32, frustum2, true)
+    assert cached.hillaire.medium_updates == 2u32 && cached.hillaire.view_updates == 3u32 && cached.hillaire.aerial_updates == 4u32
+
+    // 3. SimPool bit-exact multi-thread determinism (1 thread vs 4 threads)
+    let tr1 = std.sync.SimPool.with_threads<HillaireTransmittanceLut>(1u64, || { HillaireTransmittanceLut.build(earth) })
+    let tr4 = std.sync.SimPool.with_threads<HillaireTransmittanceLut>(4u64, || { HillaireTransmittanceLut.build(earth) })
+    for i in 0u64..tr1.texels.len() {
+        assert std.f32.to_bits(tr1.texels[i].x) == std.f32.to_bits(tr4.texels[i].x)
+        assert std.f32.to_bits(tr1.texels[i].z) == std.f32.to_bits(tr4.texels[i].z)
+    }
+    let ms1 = std.sync.SimPool.with_threads<HillaireMultiScatterLut>(1u64, || { HillaireMultiScatterLut.build(earth, tr1) })
+    let ms4 = std.sync.SimPool.with_threads<HillaireMultiScatterLut>(4u64, || { HillaireMultiScatterLut.build(earth, tr4) })
+    for i in 0u64..ms1.texels.len() {
+        assert std.f32.to_bits(ms1.texels[i].x) == std.f32.to_bits(ms4.texels[i].x)
+        assert std.f32.to_bits(ms1.texels[i].z) == std.f32.to_bits(ms4.texels[i].z)
+    }
+    assert tr1.encode_rgba16f_bytes().len() == 256u64 * 64u64 * 8u64
+    assert ms1.encode_rgba16f_bytes().len() == 32u64 * 32u64 * 8u64
+}
+
+test "hillaire_2020_wgsl_disk_parity_gpu_layout_and_cached_render_dispatches" {
+    // 1. Verbatim disk parity for `plugins/atmosphere/shaders/sky/hillaire_atmosphere.wgsl`
+    provide { std.sys.SystemFs } {
+        let on_disk = read_atmo_repo_file("plugins/atmosphere/shaders/sky/hillaire_atmosphere.wgsl")
+        assert !on_disk.is_empty()
+        std.test.assert_eq("hillaire_atmosphere.wgsl disk match", RAW_WGSL_HILLAIRE_ATMOSPHERE, on_disk)
+    }
+    assert RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_transmittance_lut")
+        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_multiscatter_lut")
+        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_sky_view_lut")
+        && RAW_WGSL_HILLAIRE_ATMOSPHERE.contains("fn cs_aerial_perspective_lut")
+
+    // 2. GPU uniform layout lockstep (96 B each, strictly < 104 B copy ratchet!)
+    assert std.GpuLayout.gpu_size<HillaireMediumGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<HillaireMediumGpu>() == 16u64
+    assert std.mem.size_of<HillaireMediumGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<HillaireViewGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<HillaireViewGpu>() == 16u64
+    assert std.mem.size_of<HillaireViewGpu>() == 96u64
+
+    // 3. Cached GPU dispatch check: Frame 1 computes all 4 LUTs; Frame 2 static dispatches 0 Hillaire passes!
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let rp = AtmosphereRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let cfg = make_preset_strike_cfg("harbour")
+    let st = AtmosphereState.from_project(AtmosphereProjectView.default(), cfg)?
+    st.step_tick(1u32, world.Weather.default(), PoseTable.new())
+    let fv = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero() }
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)?
+    let _ = dev.queue_submit(enc1)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.medium_updates == 1u32 && inst.hillaire_gpu.view_updates == 1u32
+
+    // Static frame 2 -> ZERO Hillaire GPU LUT recomputation!
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)?
+    let _ = dev.queue_submit(enc2)?
+    let _ = dev.finish_frame()
+    assert inst.hillaire_gpu.medium_updates == 1u32 && inst.hillaire_gpu.view_updates == 1u32
+    let rep = inst.report_json().encode()
+    assert rep.contains("\"hillaireMediumUpdates\":1") && rep.contains("\"hillaireViewUpdates\":1")
+}

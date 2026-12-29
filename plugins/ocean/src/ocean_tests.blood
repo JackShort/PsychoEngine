@@ -1134,3 +1134,175 @@ test "W7-F1 regression: Cylinder/Cone hydro dimensions, model=0 piece rejection,
     let flat = TerrainSurface.flat(-5.0f32, .Sea)
     assert flat.ground_at([3.0f32, 1.0f32, -2.0f32], 0.5f32) == .Some(-5.0f32)
 }
+
+// ============================================================================
+// 8. UE6-T2-B: Physically-Based Spectral Refractive Underwater Caustics
+// ============================================================================
+
+test "spectral_refractive_caustics_convex_focus_beer_lambert_dispersion_and_waterline" {
+    // 1. Snell's law verification for RGB chromatic IORs (1.331 / 1.333 / 1.339)
+    let incident_sun = pe_math.Vec3.new(0.5f32, 0.8660254f32, 0.0f32).normalize() // 30 deg from zenith (sin = 0.5)
+    let up = pe_math.Vec3.unit_y()
+    let tr = snell_refract(incident_sun.neg(), up, CAUSTIC_ETA_R)
+    let tg = snell_refract(incident_sun.neg(), up, CAUSTIC_ETA_G)
+    let tb = snell_refract(incident_sun.neg(), up, CAUSTIC_ETA_B)
+    // Snell's law: n_water * sin(theta_t) == sin(theta_i) = 0.5
+    assert approx(CAUSTIC_IOR_R * std.f32.abs(tr.x), 0.5f32, 1.0e-5f32)
+    assert approx(CAUSTIC_IOR_G * std.f32.abs(tg.x), 0.5f32, 1.0e-5f32)
+    assert approx(CAUSTIC_IOR_B * std.f32.abs(tb.x), 0.5f32, 1.0e-5f32)
+    // Blue refracts steeper toward vertical than red (dispersion!)
+    assert std.f32.abs(tb.x) < std.f32.abs(tg.x) && std.f32.abs(tg.x) < std.f32.abs(tr.x)
+
+    // 2. Convex wave crest focuses bright filaments vs flat water (0) & concave trough (0)
+    let overhead = pe_math.Vec3.unit_y()
+    let flat_n = |_p: [f32; 2]| -> pe_math.Vec3 { pe_math.Vec3.unit_y() }
+    let convex_crest_n = |p: [f32; 2]| -> pe_math.Vec3 {
+        // eta(x, z) = 0.28 * cos(1.4*x) * cos(1.4*z) -> convex crest centered at (0, 0)
+        let gx = -0.28f32 * 1.4f32 * std.f32.sin(1.4f32 * p[0u64]) * std.f32.cos(1.4f32 * p[1u64])
+        let gz = -0.28f32 * 1.4f32 * std.f32.cos(1.4f32 * p[0u64]) * std.f32.sin(1.4f32 * p[1u64])
+        pe_math.Vec3.new(-gx, 1.0f32, -gz).normalize()
+    }
+    let concave_trough_n = |p: [f32; 2]| -> pe_math.Vec3 {
+        // eta(x, z) = -0.28 * cos(1.4*x) * cos(1.4*z) -> concave trough centered at (0, 0)
+        let gx = 0.28f32 * 1.4f32 * std.f32.sin(1.4f32 * p[0u64]) * std.f32.cos(1.4f32 * p[1u64])
+        let gz = 0.28f32 * 1.4f32 * std.f32.cos(1.4f32 * p[0u64]) * std.f32.sin(1.4f32 * p[1u64])
+        pe_math.Vec3.new(-gx, 1.0f32, -gz).normalize()
+    }
+
+    // Check Jacobian determinant sign directly: convex crest det(J) < 1, concave trough det(J) > 1
+    let (det_crest, focus_crest) = caustic_channel_jacobian(
+        overhead,
+        convex_crest_n([0.15f32, 0.0f32]), convex_crest_n([-0.15f32, 0.0f32]),
+        convex_crest_n([0.0f32, 0.15f32]), convex_crest_n([0.0f32, -0.15f32]),
+        0.15f32, 2.0f32, CAUSTIC_ETA_G,
+    )
+    let (det_trough, focus_trough) = caustic_channel_jacobian(
+        overhead,
+        concave_trough_n([0.15f32, 0.0f32]), concave_trough_n([-0.15f32, 0.0f32]),
+        concave_trough_n([0.0f32, 0.15f32]), concave_trough_n([0.0f32, -0.15f32]),
+        0.15f32, 2.0f32, CAUSTIC_ETA_G,
+    )
+    assert det_crest < 0.7f32 && focus_crest > 0.5f32
+    assert det_trough > 1.3f32 && focus_trough == 0.0f32
+
+    let c_flat = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, overhead, 1.0f32, flat_n)
+    let c_crest = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, overhead, 1.0f32, convex_crest_n)
+    let c_trough = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, overhead, 1.0f32, concave_trough_n)
+    assert c_flat == [0.0f32, 0.0f32, 0.0f32]
+    assert c_trough == [0.0f32, 0.0f32, 0.0f32]
+    assert c_crest[0u64] > 0.2f32 && c_crest[1u64] > 0.5f32 && c_crest[2u64] > 0.5f32
+
+    // 3. Physical focal plane + Beer-Lambert spectral attenuation:
+    //    For eta = 0.28 * cos(1.4x)cos(1.4z), focal depth d_f = 1 / ((1 - eta_w) * A * k^2) ~= 7.3 m.
+    //    Past focus, Beer-Lambert attenuates red fastest (0.55/m) and blue slowest (0.135/m).
+    let c_2m = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, overhead, 1.0f32, convex_crest_n)
+    let c_5m = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 5.0f32, overhead, 1.0f32, convex_crest_n)
+    let c_12m = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 12.0f32, overhead, 1.0f32, convex_crest_n)
+    let c_20m = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 20.0f32, overhead, 1.0f32, convex_crest_n)
+    let c_deep = evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 40.0f32, overhead, 1.0f32, convex_crest_n)
+    // Bright caustic convergence near the focal plane (5m) exceeds shallow unfocused 2m
+    assert c_5m[1u64] > c_2m[1u64] && c_2m[1u64] > 0.3f32
+    // Spectral Beer-Lambert ordering at 5 m: B > G > R > 0
+    assert c_5m[2u64] > c_5m[1u64] && c_5m[1u64] > c_5m[0u64] && c_5m[0u64] > 0.0f32
+    // Monotonic Beer-Lambert decay into deep water past focal depth (5m -> 12m -> 20m -> 40m)
+    assert c_20m[1u64] < c_12m[1u64] && c_12m[1u64] < c_5m[1u64]
+    assert c_20m[2u64] < c_12m[2u64] && c_12m[2u64] < c_5m[2u64]
+    assert c_deep == [0.0f32, 0.0f32, 0.0f32]
+
+    // 4. Chromatic RGB dispersion produces distinct R/G/B intensities on an angled-sun caustic flank
+    let angled_sun = pe_math.Vec3.new(0.45f32, 0.85f32, 0.25f32).normalize()
+    let c_prism = evaluate_caustics_from_normal_field([-0.35f32, -0.15f32], 3.0f32, angled_sun, 1.0f32, convex_crest_n)
+    assert c_prism[2u64] != c_prism[1u64] && c_prism[1u64] != c_prism[0u64]
+
+    // 5. Vanishes strictly above water (depth <= 0), at night (sun.y <= 0), and when strength == 0!
+    assert evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 0.0f32, overhead, 1.0f32, convex_crest_n) == [0.0f32, 0.0f32, 0.0f32]
+    assert evaluate_caustics_from_normal_field([0.0f32, 0.0f32], -0.25f32, overhead, 1.0f32, convex_crest_n) == [0.0f32, 0.0f32, 0.0f32]
+    assert evaluate_caustics_from_normal_field([0.0f32, 0.0f32], -5.0f32, overhead, 1.0f32, convex_crest_n) == [0.0f32, 0.0f32, 0.0f32]
+    assert evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, pe_math.Vec3.new(0.5f32, -0.1f32, 0.0f32), 1.0f32, convex_crest_n) == [0.0f32, 0.0f32, 0.0f32]
+    assert evaluate_caustics_from_normal_field([0.0f32, 0.0f32], 2.0f32, overhead, 0.0f32, convex_crest_n) == [0.0f32, 0.0f32, 0.0f32]
+
+    // 6. Live JONSWAP wave field integration ("shore" preset): finite, bright crests, bit-exact!
+    let .Some(p_shr) = preset_by_name("shore") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p_shr.to_spectral(), p_shr.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt.pack_header(90u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+    let peak_g: f32 = 0.0f32
+    for ix in 0u64..16u64 {
+        for iz in 0u64..16u64 {
+            let pt: [f32; 2] = [ix.to_f32() * 1.25f32 - 10.0f32, iz.to_f32() * 1.25f32 - 10.0f32]
+            let c1 = evaluate_caustics_from_waves(basis, pt, 2.5f32, angled_sun, 1.0f32)
+            let c2 = evaluate_caustics_from_waves(basis, pt, 2.5f32, angled_sun, 1.0f32)
+            assert c1 == c2
+            assert std.f32.is_finite(c1[0u64]) && c1[0u64] >= 0.0f32
+            assert std.f32.is_finite(c1[1u64]) && c1[1u64] >= 0.0f32
+            assert std.f32.is_finite(c1[2u64]) && c1[2u64] >= 0.0f32
+            if c1[1u64] > peak_g { peak_g = c1[1u64] }
+        }
+    }
+    assert peak_g > 0.02f32
+}
+
+test "spectral_caustics_config_snapshot_parity_and_wgsl_binding_validation" {
+    // 1. Default causticStrength (1.0) is omitted from saved JSON so existing snapshots stay 100% bit-exact!
+    let def_cfg = OceanConfig {
+        spectral: .Some(SpectralConfig.default())
+        bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>()
+    }
+    assert !def_cfg.to_saved_json().contains("causticStrength")
+    assert !def_cfg.to_canonical_json().contains("causticStrength")
+
+    // 2. Non-default causticStrength round-trips cleanly through JSON, validation, configure, and PEOC snapshot!
+    let custom = OceanConfig.from_json_str("{\"spectral\":{\"level\":0,\"wind\":[-8,0],\"causticStrength\":2.25}}") catch {
+        _ => { assert false; return }
+    }
+    assert (try custom.validate()).is_ok()
+    let .Some(sp_c) = custom.spectral else { assert false; return }
+    assert approx(sp_c.caustic_strength, 2.25f32, 1.0e-6f32)
+    assert custom.to_saved_json().contains("\"causticStrength\":2.25")
+
+    // Reject out-of-range causticStrength (< 0 or > 4)
+    let bad_lo_ok = match try OceanConfig.from_json_str("{\"spectral\":{\"causticStrength\":-0.1}}") {
+        .Ok(c) => (try c.validate()).is_ok()
+        .Err(_) => false
+    }
+    assert !bad_lo_ok
+    let bad_hi_ok = match try OceanConfig.from_json_str("{\"spectral\":{\"causticStrength\":4.5}}") {
+        .Ok(c) => (try c.validate()).is_ok()
+        .Err(_) => false
+    }
+    assert !bad_hi_ok
+
+    // PEOC snapshot/restore round-trip preserves custom causticStrength losslessly
+    let st = OceanState.new(TerrainSurface.flat(-4.0f32, .Sea), custom, 7u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    assert approx(st.spectral.caustic_strength, 2.25f32, 1.0e-6f32)
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let st_rt = OceanState.new(TerrainSurface.flat(-4.0f32, .Sea), def_cfg, 7u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    assert (try pe_plugin.PluginState.restore(mut st_rt, snap.view_of())).is_ok()
+    assert approx(st_rt.spectral.caustic_strength, 2.25f32, 1.0e-6f32)
+
+    // Script `configure` command updates causticStrength cleanly
+    let ack = told(mut st_rt, "configure", "{\"causticStrength\":0.75}") catch { _ => { assert false; return } }
+    assert ack.contains("\"accepted\":true") && approx(st_rt.spectral.caustic_strength, 0.75f32, 1.0e-6f32)
+
+    // 3. WGSL linking + zero extra texture bindings over WebGPU's 16-texture ceiling!
+    let surf_src = pe_render.linked_text(ocean_coast(WGSL_SURFACE_DRAW), pe_render.TextOptions { lighting: true }) catch {
+        _ => { assert false; return }
+    }
+    let film_src = pe_render.linked_text(ocean_coast(WGSL_WATER_FILM), pe_render.TextOptions { lighting: true }) catch {
+        _ => { assert false; return }
+    }
+    assert surf_src.contains("fn spectralOceanCaustics")
+        && surf_src.contains("CAUSTIC_ETA_R")
+        && surf_src.contains("CAUSTIC_ETA_G")
+        && surf_src.contains("CAUSTIC_ETA_B")
+        && surf_src.contains("ocean.moved.w")
+    assert film_src.contains("fn spectralOceanCaustics") && film_src.contains("ocean.moved.w")
+    // Verify @group(1) still has ZERO binding >= 14 (no extra texture bindings added!)
+    assert !WGSL_SURFACE_DRAW.contains("@group(1) @binding(14)")
+    assert !WGSL_WATER_FILM.contains("@group(1) @binding(14)")
+    // Verify SpectralConfig & SpectralRuntime stay strictly below 104 B copy ratchet!
+    assert std.mem.size_of<SpectralConfig>() < 104u64
+    assert std.mem.size_of<SpectralRuntime>() < 104u64
+}
