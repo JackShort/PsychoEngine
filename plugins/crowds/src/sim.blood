@@ -7,6 +7,7 @@ namespace pe_crowds
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 82u8] // b"PECR"
 pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const SNAPSHOT_VERSION_V2: u32 = 2u32
 
 @derive(Copy, Eq, Show)
 pub struct Booking {
@@ -88,6 +89,11 @@ pub struct Member {
     pub motion_out: [f32; 4]
     pub pose_out: [f32; 4]
     pub social_out: [f32; 4]
+    // Transient per-tick parallel steer outputs (never serialized in PECR).
+    pub step_overlap: f32 = 0.0f32
+    pub step_soft: f32 = 0.0f32
+    pub step_updated: u8 = 0u8
+    pub step_activity: u8 = 0u8
 }
 
 pub fn Member.default() -> Member {
@@ -107,6 +113,25 @@ pub fn Member.default() -> Member {
         tier: 0u32, enabled: 0u32, sample: 0u32, age: 0u32
         booking: Booking.default()
         motion_out: [0.0f32; 4], pose_out: [0.0f32; 4], social_out: [0.0f32; 4]
+    }
+}
+
+pub fn Member.duplicate_without_id(m: Member) -> Member {
+    Member {
+        entity_id: ""
+        actor_key: m.actor_key, body_kind: m.body_kind, owner: m.owner, partner: m.partner
+        monitor: m.monitor, generation: m.generation, group: m.group, slot: m.slot
+        role: m.role, tags: m.tags, priority: m.priority, radius: m.radius, half: m.half
+        pos: m.pos, velocity: m.velocity, accepted: m.accepted, facing: m.facing
+        phase: m.phase, old: m.old, status: m.status, since: m.since, tick: m.tick
+        target: m.target, wish: m.wish, request: m.request, correction: m.correction
+        error: m.error, remaining: m.remaining, progress: m.progress, last_remaining: m.last_remaining
+        stall: m.stall, reversals: m.reversals, reversed: m.reversed, seen: m.seen, hit: m.hit
+        near: m.near, lost: m.lost, conflicts: m.conflicts, field: m.field, cell: m.cell
+        next: m.next, order: m.order, crossed: m.crossed, lane: m.lane, ahead: m.ahead
+        columns: m.columns, personal: m.personal, goal: m.goal, tier: m.tier
+        enabled: m.enabled, sample: m.sample, age: m.age, booking: m.booking
+        motion_out: m.motion_out, pose_out: m.pose_out, social_out: m.social_out
     }
 }
 
@@ -318,11 +343,15 @@ pub struct CrowdsState {
     pub gpu_draw_rows: Vec<u32>
     pub gpu_generation: u64
 
-    // --- O(1) per-tick table handoff flags (`copy_for_step` / `receive_tables`) ---
+    // --- O(1) per-tick table handoff & lazy-storage flags ---
     pub tables_omitted: bool = false
+    pub entity_ids_omitted: bool = false
     pub gpu_omitted: bool = false
     pub grid_omitted: bool = false
     pub grid_dirty: bool = false
+    pub has_kinematic: bool = false
+    pub has_observer: bool = false
+    pub snapshot_min_groups: u64 = 1u64
 }
 
 pub fn CrowdsState.ensure_group(mut s: CrowdsState, gi: u64) {
@@ -519,7 +548,8 @@ pub fn CrowdsState.from_project(
     }
 
     let initial_groups = u64_min(u64_max(max_group_used, u64_min(DEFAULT_MAX_GROUPS, max_groups)), max_groups)
-    let groups = Vec.filled<Group>(initial_groups + 1u64, Group.init())
+    let snapshot_min_groups = initial_groups + 1u64
+    let groups = Vec.filled<Group>(u64_min(max_group_used, max_groups) + 1u64, Group.init())
     for i in 0u64..config.groups.len() {
         let gc = config.groups[i]
         let gi = gc.group.to_u64()
@@ -560,11 +590,15 @@ pub fn CrowdsState.from_project(
         }
     }
 
+    let has_kinematic: bool = false
+    let has_observer: bool = false
+    for i in 1u64..members.len() {
+        if members[i].body_kind == 2u32 { has_kinematic = true }
+        if members[i].owner == 2u32 { has_observer = true }
+    }
     let planner = Planner.with_capacities(max_nodes, max_edges, max_fields, config.flow_field.expansions_per_tick)
     let member_table_len = members.len()
     let grid_cap = if member_table_len > 1u64 { member_table_len - 1u64 } else { 1u64 }
-    let points = Vec.with_capacity<InteractionPoint>(1u64)
-    points.push(InteractionPoint.default())
     let gpu_figures = Vec.with_capacity<[f32; 4]>(1u64)
     gpu_figures.push([0.0f32; 4])
 
@@ -578,21 +612,24 @@ pub fn CrowdsState.from_project(
         sequence: 0u32
         token: 0u32
         ids: move ids
-        reports: Vec.filled<ContactReport>(member_table_len, ContactReport.default())
+        reports: if has_kinematic { Vec.filled<ContactReport>(member_table_len, ContactReport.default()) } else { Vec.new<ContactReport>() }
         members: move members
         groups: move groups
         offsets: Vec.new<Offset>()
-        points: move points
+        points: Vec.new<InteractionPoint>()
         obstacles: move obstacles
         planner: move planner
         district: move district
-        events: Vec.filled<CrowdEvent>(EVENT_RING_SIZE, CrowdEvent.default())
+        events: Vec.new<CrowdEvent>()
         anchor: CrowdsWorldAnchor.zero()
         grid: SpatialGrid.with_capacity(grid_cap)
         gpu_figures: move gpu_figures
         gpu_district: Vec.new<[f32; 4]>()
         gpu_draw_rows: Vec.new<u32>()
         gpu_generation: 0u64
+        has_kinematic
+        has_observer
+        snapshot_min_groups
     }
     st.recensus()
     formation_schedule(mut st)
@@ -611,8 +648,9 @@ priv fn next_seq(s: u32) -> u32 {
 pub fn CrowdsState.emit_event(mut s: CrowdsState, id: u64, kind: u32, source: u32, value: u32) {
     s.sequence = next_seq(s.sequence)
     let gen = if id < s.members.len() { s.members[id].generation } else { 0u32 }
-    let ring_len = u64_max(s.events.len(), 1u64)
+    let ring_len = u64_max(s.events.len(), EVENT_RING_SIZE)
     let slot = ((s.sequence - 1u32).to_u64()) % ring_len
+    while s.events.len() <= slot { s.events.push(CrowdEvent.default()) }
     s.events[slot] = CrowdEvent {
         sequence: s.sequence
         tick: s.tick
@@ -755,6 +793,7 @@ priv fn CrowdsState.sync_anchor(mut s: CrowdsState) {
 /// moving every world-space position in members, groups, interaction points, flow nodes,
 /// pedestrian districts, and packed GPU figures by `delta` metres.
 pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
+    if s.snapshot_min_groups > 0u64 { s.ensure_group(s.snapshot_min_groups - 1u64) }
     s.sync_anchor()
     // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
     let neg_delta = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
@@ -841,78 +880,361 @@ pub fn CrowdsState.district_total(s: CrowdsState) -> u32 {
 // Canonical Deterministic Binary Snapshot / Restore (`PECR` v1)
 // ============================================================================
 
-pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
-    let w = BinWriter.new()
-    w.write_raw(SNAPSHOT_MAGIC)
-    w.u32(SNAPSHOT_VERSION)
+pub const DEFAULT_CONTACT_REPORT_BYTES: [u8; 48] = [0u8; 48]
 
-    w.u32(s.tick)
-    w.u32(s.world_seed)
-    let cfg_str = s.config.to_serde_json_str()
+@inline
+priv fn row_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    canon_f32_bits(a[0u64]) == canon_f32_bits(b[0u64])
+        && canon_f32_bits(a[1u64]) == canon_f32_bits(b[1u64])
+        && canon_f32_bits(a[2u64]) == canon_f32_bits(b[2u64])
+        && canon_f32_bits(a[3u64]) == canon_f32_bits(b[3u64])
+}
+
+@inline
+priv fn v3_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    canon_f32_bits(a[0u64]) == canon_f32_bits(b[0u64])
+        && canon_f32_bits(a[1u64]) == canon_f32_bits(b[1u64])
+        && canon_f32_bits(a[2u64]) == canon_f32_bits(b[2u64])
+}
+
+@inline
+priv fn v3_is_zero_bits(a: [f32; 3]) -> bool {
+    canon_f32_bits(a[0u64]) == 0u32 && canon_f32_bits(a[1u64]) == 0u32 && canon_f32_bits(a[2u64]) == 0u32
+}
+
+@inline
+priv fn w_var_u32(mut w: BinWriter, v: u32) {
+    if v < 254u32 {
+        w.u8(v.to_u8())
+    } else if v <= 65_535u32 {
+        w.u8(254u8)
+        w.u16(v.to_u16())
+    } else {
+        w.u8(255u8)
+        w.u32(v)
+    }
+}
+
+@inline
+priv fn r_var_u32(mut r: BinReader, data: [u8]) -> u32 fails { CrowdsError } {
+    let b = r.u8(data)?
+    if b < 254u8 {
+        b.to_u32()
+    } else if b == 254u8 {
+        r.u16(data)?.to_u32()
+    } else {
+        r.u32(data)?
+    }
+}
+
+pub fn crowds_snapshot_bytes_ext(
+    s: CrowdsState,
+    cfg: CrowdsConfig,
+    cfg_json: str,
+    ids: [u32],
+    obstacles: [ObstacleReg],
+    member_eids: [str],
+    pad_legacy: bool,
+) -> Vec<u8> {
+    let compact_v2 = !pad_legacy
+    let cfg_str = if !cfg_json.is_empty() { cfg_json } else { cfg.to_serde_json_str() }
     let cfg_bytes: [u8] = cfg_str
+    let pop_count: u32 = 0u32
+    for i in 1u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 { pop_count += 1u32 }
+    }
+    let glen = if pad_legacy { u64_max(s.groups.len(), s.snapshot_min_groups) } else { u64_max(s.groups.len(), 1u64) }
+    let ev_len = if pad_legacy { u64_max(s.events.len(), EVENT_RING_SIZE) } else { u64_max(s.events.len(), 1u64) }
+    let per_mem_est: u64 = if compact_v2 { 128u64 } else { 472u64 }
+    let per_ev_est: u64 = if compact_v2 { 6u64 } else { 28u64 }
+    let est = 512u64 + cfg_bytes.len()
+        + ids.len() * (if compact_v2 { 2u64 } else { 4u64 })
+        + pop_count.to_u64() * per_mem_est
+        + glen * 240u64
+        + s.district.records.len() * 16u64
+        + ev_len * per_ev_est
+    let w = BinWriter.with_capacity(est)
+    w.write_raw(SNAPSHOT_MAGIC)
+    w.u32(if compact_v2 { SNAPSHOT_VERSION_V2 } else { SNAPSHOT_VERSION })
+
+    w.u32_2([s.tick, s.world_seed])
     w.bytes(cfg_bytes)
 
-    w.u32(s.max_members.to_u32())
-    w.u32(s.max_groups.to_u32())
-    w.u32(s.max_points.to_u32())
-    w.u32(s.sequence)
-    w.u32(s.token)
-    w.u32(s.members.len().to_u32())
+    w.u32_4(s.max_members.to_u32(), s.max_groups.to_u32(), s.max_points.to_u32(), s.sequence)
+    w.u32_2([s.token, s.members.len().to_u32()])
 
-    w.u32(s.ids.len().to_u32())
-    for i in 0u64..s.ids.len() { w.u32(s.ids[i]) }
-
-    let populated = Vec.new<u64>()
-    for i in 1u64..s.members.len() {
-        if s.members[i].actor_key != 0u32 { populated.push(i) }
-    }
-    w.u32(populated.len().to_u32())
-    for pi in 0u64..populated.len() {
-        let i = populated[pi]
-        w.u32(i.to_u32())
-        let m = s.members[i]
-        w.string(m.entity_id)
-        w.u32(m.actor_key); w.u32(m.body_kind); w.u32(m.owner); w.u32(m.partner)
-        w.u32(m.monitor); w.u32(m.generation); w.u32(m.group); w.u32(m.slot)
-        w.u32(m.role); w.u32(m.tags); w.f32(m.priority); w.f32(m.radius); w.f32(m.half)
-        w.f32_3(m.pos); w.f32_3(m.velocity); w.f32_3(m.accepted); w.f32_3(m.facing)
-        w.f32(m.phase); w.f32_3(m.old)
-        w.u32(m.status); w.u32(m.since); w.u32(m.tick)
-        w.f32_3(m.target); w.f32_3(m.wish); w.f32_3(m.request); w.f32_3(m.correction)
-        w.f32(m.error); w.f32(m.remaining); w.f32(m.progress); w.f32(m.last_remaining)
-        w.u32(m.stall); w.u32(m.reversals); w.u32(m.reversed); w.u32(m.seen); w.u32(m.hit)
-        w.u32_8(m.near)
-        w.u32(m.lost); w.u32(m.conflicts); w.u32(m.field); w.u32(m.cell); w.u32(m.next)
-        w.u32(m.order); w.u32(m.crossed); w.u32(m.lane); w.u32(m.ahead); w.u32(m.columns)
-        w.u32(m.personal); w.f32_3(m.goal); w.u32(m.tier); w.u32(m.enabled)
-        w.u32(m.sample); w.u32(m.age)
-        let b = m.booking
-        w.u32(b.point); w.u32(b.preferred); w.u32(b.priority); w.u32(b.requested); w.u32(b.ttl)
-        w.u32(b.rank); w.u32(b.seat); w.u32(b.token); w.u32(b.expiry); w.u32(b.occupied)
-        w.f32_4(m.motion_out); w.f32_4(m.pose_out); w.f32_4(m.social_out)
-
-        let r = s.reports[i]
-        w.u32(r.tick); w.u32(r.flags); w.f32_3(r.normal); w.u32(r.support)
-        w.u32(r.blocker); w.f32_3(r.accepted); w.u32(r.hits); w.u32(r.total)
+    let small_ids = s.members.len() <= 65_535u64
+    w.u32(ids.len().to_u32())
+    if compact_v2 && small_ids {
+        for id_i in 0u64..ids.len() { w.u16(ids[id_i].to_u16()) }
+    } else {
+        let id_i: u64 = 0u64
+        while id_i + 4u64 <= ids.len() {
+            w.u32_4(ids[id_i], ids[id_i + 1u64], ids[id_i + 2u64], ids[id_i + 3u64])
+            id_i += 4u64
+        }
+        while id_i < ids.len() { w.u32(ids[id_i]); id_i += 1u64 }
     }
 
-    w.u32(s.groups.len().to_u32())
-    for gi in 0u64..s.groups.len() {
+    w.u32(pop_count)
+    let has_reports = !s.reports.is_empty()
+    if compact_v2 {
+        let small_groups = s.max_groups <= 65_535u64
+        let s_tick = s.tick
+        let glen_live = s.groups.len()
+        let prev_rad_bits: u32 = 0xffff_ffffu32
+        let prev_half_bits: u32 = 0xffff_ffffu32
+        let has_prev_shape: bool = false
+        for i in 1u64..s.members.len() {
+            if s.members[i].actor_key == 0u32 { continue }
+            if small_ids { w.u16(i.to_u16()) } else { w.u32(i.to_u32()) }
+            let eid = if s.entity_ids_omitted && i < member_eids.len() { member_eids[i] } else { s.members[i].entity_id }
+            let gi = s.members[i].group.to_u64()
+
+            let has_rep = has_reports && i < s.reports.len() && {
+                let r = s.reports[i]
+                r.tick != 0u32 || r.flags != 0u32 || r.support != 0u32 || r.blocker != 0u32
+                    || r.hits != 0u32 || r.total != 0u32
+                    || !v3_is_zero_bits(r.normal) || !v3_is_zero_bits(r.accepted)
+            }
+            let b = s.members[i].booking
+            let has_bk = b.point != 0u32 || b.preferred != 0u32 || b.priority != 0u32
+                || b.requested != 0u32 || b.ttl != 0u32 || b.rank != 0u32
+                || b.seat != 0u32 || b.token != 0u32 || b.expiry != 0u32 || b.occupied != 0u32
+            let soc = s.members[i].social_out
+            let has_soc = canon_f32_bits(soc[0u64]) != 0u32 || canon_f32_bits(soc[1u64]) != 0u32
+                || canon_f32_bits(soc[2u64]) != 0u32 || canon_f32_bits(soc[3u64]) != 0u32
+            let has_pers = s.members[i].personal != 0u32 || !v3_is_zero_bits(s.members[i].goal)
+            let m_owner = s.members[i].owner
+            let has_meta = m_owner != 0u32 || s.members[i].partner != 0u32 || s.members[i].monitor != 0u32
+                || s.members[i].role != 0u32 || s.members[i].tags != 0u32
+            let has_nav = s.members[i].field != 0u32 || s.members[i].cell != 0u32 || s.members[i].next != 0u32
+                || s.members[i].crossed != 0u32 || s.members[i].lane != 0u32 || s.members[i].ahead != 0u32
+                || s.members[i].stall != 0u32 || s.members[i].reversals != 0u32
+                || s.members[i].reversed != 0u32 || s.members[i].seen != 0u32 || s.members[i].age != 0u32
+                || canon_f32_bits(s.members[i].progress) != 0u32
+            let m_pos = s.members[i].pos
+            let m_old = s.members[i].old
+            let m_vel = s.members[i].velocity
+            let m_acc = s.members[i].accepted
+            let m_fac = s.members[i].facing
+            let m_tgt = s.members[i].target
+            let m_wsh = s.members[i].wish
+            let m_req = s.members[i].request
+            let m_st = s.members[i].status
+            let m_ph = s.members[i].phase
+            let def_mot = canon_row(row(if m_owner == 1u32 { m_req } else { m_vel }, m_st.to_f32()))
+            let custom_mot = !row_bits_eq(s.members[i].motion_out, def_mot)
+            let def_pose = canon_row(row(m_fac, m_ph))
+            let custom_pose = !row_bits_eq(s.members[i].pose_out, def_pose)
+            let def_corr = canon_v3(v_sub(m_req, m_wsh))
+            let custom_corr = !v3_bits_eq(s.members[i].correction, def_corr)
+            let py_bits = canon_f32_bits(m_pos[1u64])
+            let is_planar = canon_f32_bits(m_vel[1u64]) == 0u32
+                && canon_f32_bits(m_acc[1u64]) == 0u32
+                && canon_f32_bits(m_fac[1u64]) == 0u32
+                && canon_f32_bits(m_wsh[1u64]) == 0u32
+                && canon_f32_bits(m_req[1u64]) == 0u32
+                && canon_f32_bits(m_old[1u64]) == py_bits
+                && canon_f32_bits(m_tgt[1u64]) == py_bits
+            let has_hit = s.members[i].hit != 0u32 || s.members[i].conflicts != 0u32 || s.members[i].lost != 0u32
+            let m_rem = s.members[i].remaining
+            let diff_err = canon_f32_bits(s.members[i].error) != canon_f32_bits(m_rem)
+            let custom_core = !(s.members[i].generation == 1u32 && s.members[i].body_kind == 3u32
+                && s.members[i].enabled == 1u32 && s.members[i].tier == 1u32
+                && canon_f32_bits(s.members[i].priority) == 0x3f80_0000u32)
+            let grp_match = gi < glen_live
+                && s.members[i].order == s.groups[gi].order
+                && s.members[i].columns == s.groups[gi].columns
+                && s.members[i].tick == s_tick
+            let vel_from_acc = v3_bits_eq(m_vel, canon_v3(v_mul(m_acc, 1.0f32 / DT)))
+            let rad_bits = std.f32.to_bits(s.members[i].radius)
+            let half_bits = std.f32.to_bits(s.members[i].half)
+            let same_shape = has_prev_shape && rad_bits == prev_rad_bits && half_bits == prev_half_bits
+
+            let flags: u16 = (if has_rep { 1u16 } else { 0u16 })
+                | (if has_bk { 2u16 } else { 0u16 })
+                | (if has_soc { 4u16 } else { 0u16 })
+                | (if has_pers { 8u16 } else { 0u16 })
+                | (if has_meta { 16u16 } else { 0u16 })
+                | (if has_nav { 32u16 } else { 0u16 })
+                | (if custom_mot { 64u16 } else { 0u16 })
+                | (if custom_pose { 128u16 } else { 0u16 })
+                | (if custom_corr { 256u16 } else { 0u16 })
+                | (if is_planar { 512u16 } else { 0u16 })
+                | (if has_hit { 1024u16 } else { 0u16 })
+                | (if diff_err { 2048u16 } else { 0u16 })
+                | (if custom_core { 4096u16 } else { 0u16 })
+                | (if grp_match { 8192u16 } else { 0u16 })
+                | (if vel_from_acc { 16384u16 } else { 0u16 })
+                | (if same_shape { 32768u16 } else { 0u16 })
+            w.u16(flags)
+
+            let eb: [u8] = eid
+            if eb.len() < 255u64 {
+                w.u8(eb.len().to_u8())
+                w.buf.push_bytes(eb)
+            } else {
+                w.u8(255u8)
+                w.bytes(eb)
+            }
+            w.u32(s.members[i].actor_key)
+            if small_groups { w.u16(s.members[i].group.to_u16()) } else { w.u32(s.members[i].group) }
+            if small_ids { w.u16(s.members[i].slot.to_u16()) } else { w.u32(s.members[i].slot) }
+            if !grp_match {
+                w.u32_2([s.members[i].order, s.members[i].columns])
+                w.u32(s.members[i].tick)
+            }
+            w.u8(m_st.to_u8())
+            w_var_u32(mut w, s.members[i].since)
+            w_var_u32(mut w, s.members[i].sample)
+            if !same_shape {
+                w.f32_2([s.members[i].radius, s.members[i].half])
+                prev_rad_bits = rad_bits
+                prev_half_bits = half_bits
+                has_prev_shape = true
+            }
+            w.f32_3(m_pos)
+            w.f32_3([m_ph, m_rem, s.members[i].last_remaining])
+            if is_planar {
+                w.f32_4([m_old[0u64], m_old[2u64], m_acc[0u64], m_acc[2u64]])
+                w.f32_4([m_fac[0u64], m_fac[2u64], m_tgt[0u64], m_tgt[2u64]])
+                w.f32_4([m_wsh[0u64], m_wsh[2u64], m_req[0u64], m_req[2u64]])
+                if !vel_from_acc { w.f32_2([m_vel[0u64], m_vel[2u64]]) }
+            } else {
+                w.f32_3(m_old); w.f32_3(m_acc); w.f32_3(m_fac)
+                w.f32_3(m_tgt); w.f32_3(m_wsh); w.f32_3(m_req)
+                if !vel_from_acc { w.f32_3(m_vel) }
+            }
+            let near = s.members[i].near
+            let nk: u64 = 8u64
+            while nk > 0u64 && near[nk - 1u64] == 0u32 { nk -= 1u64 }
+            w.u8(nk.to_u8())
+            if small_ids {
+                for ni in 0u64..nk { w.u16(near[ni].to_u16()) }
+            } else {
+                for ni in 0u64..nk { w.u32(near[ni]) }
+            }
+            if custom_core {
+                w.u32_4(s.members[i].generation, s.members[i].body_kind, s.members[i].enabled, s.members[i].tier)
+                w.f32(s.members[i].priority)
+            }
+            if diff_err { w.f32(s.members[i].error) }
+            if has_hit {
+                let mh = s.members[i].hit
+                let mc = s.members[i].conflicts
+                let ml = s.members[i].lost
+                if mh == 0u32 && mc <= 255u32 && ml <= 255u32 {
+                    w.u8(0u8)
+                    w.u8(mc.to_u8())
+                    w.u8(ml.to_u8())
+                } else {
+                    w.u8(1u8)
+                    w.u32_2([mh, mc])
+                    w.u32(ml)
+                }
+            }
+            if custom_corr { w.f32_3(s.members[i].correction) }
+            if custom_mot { w.f32_4(s.members[i].motion_out) }
+            if custom_pose { w.f32_4(s.members[i].pose_out) }
+            if has_meta {
+                w.u32_4(m_owner, s.members[i].partner, s.members[i].monitor, s.members[i].role)
+                w.u32(s.members[i].tags)
+            }
+            if has_nav {
+                w.u32_4(s.members[i].field, s.members[i].cell, s.members[i].next, s.members[i].crossed)
+                w.u32_4(s.members[i].lane, s.members[i].ahead, s.members[i].stall, s.members[i].reversals)
+                w.u32_2([s.members[i].reversed, s.members[i].seen]); w.u32(s.members[i].age)
+                w.f32(s.members[i].progress)
+            }
+            if has_pers { w.u32(s.members[i].personal); w.f32_3(s.members[i].goal) }
+            if has_soc { w.f32_4(soc) }
+            if has_bk {
+                w.u32_4(b.point, b.preferred, b.priority, b.requested)
+                w.u32_4(b.ttl, b.rank, b.seat, b.token)
+                w.u32_2([b.expiry, b.occupied])
+            }
+            if has_rep {
+                let r = s.reports[i]
+                w.u32_2([r.tick, r.flags]); w.f32_3(r.normal); w.u32_2([r.support, r.blocker])
+                w.f32_3(r.accepted); w.u32_2([r.hits, r.total])
+            }
+        }
+    } else {
+        for i in 1u64..s.members.len() {
+            if s.members[i].actor_key == 0u32 { continue }
+            w.u32(i.to_u32())
+            let m = s.members[i]
+            let eid = if s.entity_ids_omitted && i < member_eids.len() { member_eids[i] } else { m.entity_id }
+            w.string(eid)
+            w.u32_4(m.actor_key, m.body_kind, m.owner, m.partner)
+            w.u32_4(m.monitor, m.generation, m.group, m.slot)
+            w.u32_2([m.role, m.tags])
+            w.f32_3([m.priority, m.radius, m.half])
+            w.f32_3(m.pos); w.f32_3(m.velocity); w.f32_3(m.accepted); w.f32_3(m.facing)
+            w.f32_4([m.phase, m.old[0u64], m.old[1u64], m.old[2u64]])
+            w.u32_2([m.status, m.since]); w.u32(m.tick)
+            w.f32_3(m.target); w.f32_3(m.wish); w.f32_3(m.request); w.f32_3(m.correction)
+            w.f32_4([m.error, m.remaining, m.progress, m.last_remaining])
+            w.u32_4(m.stall, m.reversals, m.reversed, m.seen)
+            w.u32(m.hit)
+            w.u32_8(m.near)
+            w.u32_4(m.lost, m.conflicts, m.field, m.cell)
+            w.u32_4(m.next, m.order, m.crossed, m.lane)
+            w.u32_2([m.ahead, m.columns]); w.u32(m.personal)
+            w.f32_3(m.goal)
+            w.u32_4(m.tier, m.enabled, m.sample, m.age)
+            let b = m.booking
+            w.u32_4(b.point, b.preferred, b.priority, b.requested)
+            w.u32_4(b.ttl, b.rank, b.seat, b.token)
+            w.u32_2([b.expiry, b.occupied])
+            w.f32_4(m.motion_out); w.f32_4(m.pose_out); w.f32_4(m.social_out)
+
+            if has_reports && i < s.reports.len() {
+                let r = s.reports[i]
+                w.u32_2([r.tick, r.flags]); w.f32_3(r.normal); w.u32_2([r.support, r.blocker])
+                w.f32_3(r.accepted); w.u32_2([r.hits, r.total])
+            } else {
+                w.write_raw(DEFAULT_CONTACT_REPORT_BYTES)
+            }
+        }
+    }
+
+    w.u32(glen.to_u32())
+    let live_g = u64_min(s.groups.len(), glen)
+    for gi in 0u64..live_g {
         let g = s.groups[gi]
-        w.f32_4(g.motor); w.u32(g.carry); w.u32(g.profile); w.u32(g.volume); w.u32(g.seed)
+        w.f32_4(g.motor); w.u32_4(g.carry, g.profile, g.volume, g.seed)
         w.f32_4(g.limits); w.f32_2(g.bounds); w.f32_4(g.weights); w.f32_4(g.radii)
-        w.f32_3(g.current); w.u32(g.stride); w.u32(g.style); w.f32_3(g.tint); w.f32(g.scale)
+        w.f32_3(g.current); w.u32_2([g.stride, g.style]); w.f32_4([g.tint[0u64], g.tint[1u64], g.tint[2u64], g.scale])
         w.f32(g.seek); w.u32(g.follow); w.f32_3(g.interest); w.f32_4(g.influences); w.f32_4(g.distances)
-        w.u32(g.shape); w.u32(g.columns); w.f32_2(g.spacing); w.f32_3(g.heading)
-        w.f32(g.radius); w.f32(g.arc); w.u32(g.leader); w.u32(g.policy); w.f32(g.quorum)
-        w.u32(g.adaptive); w.f32(g.switch_cost); w.f32_3(g.goal); w.u32(g.field)
-        w.u32(g.active); w.u32(g.paused); w.u32(g.order); w.u32(g.changed)
-        w.u32(g.gate.id); w.f32_3(g.gate.center); w.f32(g.gate.width); w.f32(g.gate.thickness)
-        w.f32(g.gate.approach); w.f32(g.gate.clearance); w.f32(g.gate.pitch)
-        w.u32(g.gate.open); w.u32(g.gate.columns)
-        w.f32(g.largest); w.u32(g.count); w.u32(g.crossings); w.u32(g.vacant)
-        w.u32(g.reassigned); w.u32(g.checks); w.u32(g.updates)
-        w.f32(g.overlap); w.u32(g.overlap_ticks); w.f32(g.soft)
+        w.u32_2([g.shape, g.columns]); w.f32_2(g.spacing); w.f32_3(g.heading)
+        w.f32_2([g.radius, g.arc]); w.u32_2([g.leader, g.policy]); w.f32(g.quorum)
+        w.u32(g.adaptive); w.f32(g.switch_cost); w.f32_3(g.goal)
+        w.u32_4(g.field, g.active, g.paused, g.order); w.u32_2([g.changed, g.gate.id])
+        w.f32_3(g.gate.center); w.f32_4([g.gate.width, g.gate.thickness, g.gate.approach, g.gate.clearance])
+        w.f32(g.gate.pitch); w.u32_2([g.gate.open, g.gate.columns])
+        w.f32(g.largest); w.u32_4(g.count, g.crossings, g.vacant, g.reassigned)
+        w.u32_2([g.checks, g.updates]); w.f32(g.overlap); w.u32(g.overlap_ticks); w.f32(g.soft)
+    }
+    if live_g < glen {
+        let dg = Group.init()
+        let gw = BinWriter.with_capacity(256u64)
+        gw.f32_4(dg.motor); gw.u32_4(dg.carry, dg.profile, dg.volume, dg.seed)
+        gw.f32_4(dg.limits); gw.f32_2(dg.bounds); gw.f32_4(dg.weights); gw.f32_4(dg.radii)
+        gw.f32_3(dg.current); gw.u32_2([dg.stride, dg.style]); gw.f32_4([dg.tint[0u64], dg.tint[1u64], dg.tint[2u64], dg.scale])
+        gw.f32(dg.seek); gw.u32(dg.follow); gw.f32_3(dg.interest); gw.f32_4(dg.influences); gw.f32_4(dg.distances)
+        gw.u32_2([dg.shape, dg.columns]); gw.f32_2(dg.spacing); gw.f32_3(dg.heading)
+        gw.f32_2([dg.radius, dg.arc]); gw.u32_2([dg.leader, dg.policy]); gw.f32(dg.quorum)
+        gw.u32(dg.adaptive); gw.f32(dg.switch_cost); gw.f32_3(dg.goal)
+        gw.u32_4(dg.field, dg.active, dg.paused, dg.order); gw.u32_2([dg.changed, dg.gate.id])
+        gw.f32_3(dg.gate.center); gw.f32_4([dg.gate.width, dg.gate.thickness, dg.gate.approach, dg.gate.clearance])
+        gw.f32(dg.gate.pitch); gw.u32_2([dg.gate.open, dg.gate.columns])
+        gw.f32(dg.largest); gw.u32_4(dg.count, dg.crossings, dg.vacant, dg.reassigned)
+        gw.u32_2([dg.checks, dg.updates]); gw.f32(dg.overlap); gw.u32(dg.overlap_ticks); gw.f32(dg.soft)
+        let gbytes = gw.buf.view_of()
+        let rem = glen - live_g
+        for _ in 0u64..rem { w.buf.push_bytes(gbytes) }
     }
 
     w.u32(s.offsets.len().to_u32())
@@ -921,7 +1243,7 @@ pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
         w.u32(o.group); w.u32(o.role); w.u32(o.slot); w.f32_3(o.point)
     }
 
-    w.u32(s.points.len().to_u32())
+    w.u32(u64_max(s.points.len(), 1u64).to_u32())
     let active_pts = Vec.new<u64>()
     for i in 1u64..s.points.len() {
         if s.points[i].capacity != 0u32 { active_pts.push(i) }
@@ -944,9 +1266,9 @@ pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
         w.u32(p.blocked); w.u32(p.invalidations); w.u32(p.active)
     }
 
-    w.u32(s.obstacles.len().to_u32())
-    for i in 0u64..s.obstacles.len() {
-        let o = s.obstacles[i]
+    w.u32(obstacles.len().to_u32())
+    for i in 0u64..obstacles.len() {
+        let o = obstacles[i]
         w.string(o.entity_id); w.u32(o.actor_key); w.f32(o.margin); w.f32(o.weight)
     }
 
@@ -969,8 +1291,13 @@ pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
         w.u32(ed.flags); w.u32(ed.open); w.u32(ed.next)
         w.u32(ed.link); w.u32(ed.blocker); w.u32(ed.attributes)
     }
-    w.u32(pl.alias.len().to_u32())
-    for i in 0u64..pl.alias.len() { w.u32(pl.alias[i]) }
+    if pl.alias.is_empty() {
+        w.u32(1u32)
+        w.u32(0u32)
+    } else {
+        w.u32(pl.alias.len().to_u32())
+        for i in 0u64..pl.alias.len() { w.u32(pl.alias[i]) }
+    }
     let active_fields = Vec.new<u64>()
     for k in 1u64..pl.fields.len() {
         if pl.fields[k].goal != 0u32 { active_fields.push(k) }
@@ -1030,14 +1357,79 @@ pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
     w.u32(rec_len.to_u32())
     for i in 0u64..rec_len { w.f32_4(d.records[i]) }
 
-    // Event ring
-    w.u32(s.events.len().to_u32())
-    for i in 0u64..s.events.len() {
-        let ev = s.events[i]
-        w.u32(ev.sequence); w.u32(ev.tick); w.u32(ev.id); w.u32(ev.generation)
-        w.u32(ev.kind); w.u32(ev.source); w.u32(ev.value)
+    // Event ring (padded to EVENT_RING_SIZE for 0-bit Rust PECR v1 parity; compact delta-packed in v2!)
+    w.u32(ev_len.to_u32())
+    let live_ev = u64_min(s.events.len(), ev_len)
+    if compact_v2 {
+        let prev_seq: u32 = 0u32
+        let prev_tick: u32 = 0u32
+        for i in 0u64..ev_len {
+            if i < live_ev {
+                let ev = s.events[i]
+                if ev.sequence == 0u32 && ev.tick == 0u32 && ev.id == 0u32 && ev.generation == 0u32
+                    && ev.kind == 0u32 && ev.source == 0u32 && ev.value == 0u32
+                {
+                    w.u8(64u8)
+                    continue
+                }
+                let seq_next = prev_seq < U32_MAX && ev.sequence == prev_seq + 1u32
+                let tick_same = ev.tick == prev_tick
+                let tick_u16 = !tick_same && ev.tick <= 65_535u32
+                let id_u16 = ev.id <= 65_535u32
+                let gen_is_1 = ev.generation == 1u32
+                let ksv_small = ev.kind < 16u32 && ev.source < 16u32 && ev.value < 256u32
+                let ef: u8 = (if seq_next { 1u8 } else { 0u8 })
+                    | (if tick_same { 2u8 } else { 0u8 })
+                    | (if tick_u16 { 4u8 } else { 0u8 })
+                    | (if id_u16 { 8u8 } else { 0u8 })
+                    | (if gen_is_1 { 16u8 } else { 0u8 })
+                    | (if ksv_small { 32u8 } else { 0u8 })
+                w.u8(ef)
+                if !seq_next { w.u32(ev.sequence) }
+                if !tick_same {
+                    if tick_u16 { w.u16(ev.tick.to_u16()) } else { w.u32(ev.tick) }
+                }
+                if id_u16 { w.u16(ev.id.to_u16()) } else { w.u32(ev.id) }
+                if !gen_is_1 { w.u32(ev.generation) }
+                if ksv_small {
+                    w.u8((ev.kind | (ev.source << 4u32)).to_u8())
+                    w.u8(ev.value.to_u8())
+                } else {
+                    w.u32_2([ev.kind, ev.source])
+                    w.u32(ev.value)
+                }
+                prev_seq = ev.sequence
+                prev_tick = ev.tick
+            } else {
+                w.u8(64u8)
+            }
+        }
+    } else {
+        for i in 0u64..live_ev {
+            let ev = s.events[i]
+            w.u32_4(ev.sequence, ev.tick, ev.id, ev.generation)
+            w.u32_2([ev.kind, ev.source]); w.u32(ev.value)
+        }
+        if live_ev < ev_len {
+            let rem_bytes = (ev_len - live_ev) * 28u64
+            let z224: [u8; 224] = [0u8; 224]
+            while rem_bytes >= 224u64 {
+                w.buf.push_bytes(z224)
+                rem_bytes -= 224u64
+            }
+            let z28: [u8; 28] = [0u8; 28]
+            while rem_bytes >= 28u64 {
+                w.buf.push_bytes(z28)
+                rem_bytes -= 28u64
+            }
+        }
     }
-    w.buf
+    BinWriter.into_vec(move w)
+}
+
+pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
+    let empty_eids = Vec.new<str>()
+    crowds_snapshot_bytes_ext(s, s.config, "", s.ids.view_of(), s.obstacles.view_of(), empty_eids.view_of(), true)
 }
 
 pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError } {
@@ -1051,9 +1443,10 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
         fail crowds_err("invalid PECR snapshot magic")
     }
     let ver = r.u32(data)?
-    if ver != SNAPSHOT_VERSION {
+    if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_VERSION_V2 {
         fail crowds_err("unsupported PECR snapshot version ${ver}")
     }
+    let is_v2 = ver == SNAPSHOT_VERSION_V2
 
     let tick = r.u32(data)?
     let world_seed = r.u32(data)?
@@ -1073,13 +1466,14 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
         fail crowds_err("invalid member table length in PECR snapshot")
     }
 
+    let small_ids = members_len <= 65_535u64
     let ids_len = r.u32(data)?.to_u64()
     if ids_len >= members_len {
         fail crowds_err("member id count exceeds member table in PECR snapshot")
     }
     let ids = Vec.with_capacity<u32>(ids_len)
     for _ in 0u64..ids_len {
-        let id = r.u32(data)?
+        let id = if is_v2 && small_ids { r.u16(data)?.to_u32() } else { r.u32(data)? }
         if id == 0u32 || id.to_u64() >= members_len {
             fail crowds_err("out-of-range member id in PECR snapshot")
         }
@@ -1093,42 +1487,172 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     if pop_len >= members_len {
         fail crowds_err("populated member count exceeds member table in PECR snapshot")
     }
-    for _ in 0u64..pop_len {
-        let idx = r.u32(data)?.to_u64()
-        if idx == 0u64 || idx >= members_len {
-            fail crowds_err("out-of-range member slot in PECR snapshot")
+    let v2_grp_match = Vec.new<u64>()
+    if is_v2 {
+        let small_groups = max_groups <= 65_535u64
+        let prev_rad: f32 = 0.0f32
+        let prev_half: f32 = 0.0f32
+        for _ in 0u64..pop_len {
+            let idx = if small_ids { r.u16(data)?.to_u64() } else { r.u32(data)?.to_u64() }
+            if idx == 0u64 || idx >= members_len {
+                fail crowds_err("out-of-range member slot in PECR snapshot")
+            }
+            let flags = r.u16(data)?
+            let m = Member.default()
+            let elen_b = r.u8(data)?
+            m.entity_id = if elen_b < 255u8 {
+                let s0 = r.take_check(data, elen_b.to_u64())?
+                std.text.from_utf8_lossy(data[s0..(s0 + elen_b.to_u64())])
+            } else {
+                r.string(data)?
+            }
+            m.actor_key = r.u32(data)?
+            m.group = if small_groups { r.u16(data)?.to_u32() } else { r.u32(data)? }
+            m.slot = if small_ids { r.u16(data)?.to_u32() } else { r.u32(data)? }
+            if (flags & 8192u16) != 0u16 {
+                m.tick = tick
+                v2_grp_match.push(idx)
+            } else {
+                m.order = r.u32(data)?
+                m.columns = r.u32(data)?
+                m.tick = r.u32(data)?
+            }
+            m.status = r.u8(data)?.to_u32()
+            m.since = r_var_u32(mut r, data)?
+            m.sample = r_var_u32(mut r, data)?
+            if (flags & 32768u16) != 0u16 {
+                m.radius = prev_rad
+                m.half = prev_half
+            } else {
+                m.radius = r.f32(data)?
+                m.half = r.f32(data)?
+                prev_rad = m.radius
+                prev_half = m.half
+            }
+            m.pos = r.f32_3(data)?
+            m.phase = r.f32(data)?
+            m.remaining = r.f32(data)?
+            m.last_remaining = r.f32(data)?
+            let vel_from_acc = (flags & 16384u16) != 0u16
+            if (flags & 512u16) != 0u16 {
+                let py = m.pos[1u64]
+                let ox = r.f32(data)?; let oz = r.f32(data)?
+                let ax = r.f32(data)?; let az = r.f32(data)?
+                let fx = r.f32(data)?; let fz = r.f32(data)?
+                let tx = r.f32(data)?; let tz = r.f32(data)?
+                let wx = r.f32(data)?; let wz = r.f32(data)?
+                let rx = r.f32(data)?; let rz = r.f32(data)?
+                m.old = [ox, py, oz]
+                m.accepted = [ax, 0.0f32, az]
+                m.facing = [fx, 0.0f32, fz]
+                m.target = [tx, py, tz]
+                m.wish = [wx, 0.0f32, wz]
+                m.request = [rx, 0.0f32, rz]
+                if vel_from_acc {
+                    m.velocity = canon_v3(v_mul(m.accepted, 1.0f32 / DT))
+                } else {
+                    let vx = r.f32(data)?; let vz = r.f32(data)?
+                    m.velocity = [vx, 0.0f32, vz]
+                }
+            } else {
+                m.old = r.f32_3(data)?; m.accepted = r.f32_3(data)?; m.facing = r.f32_3(data)?
+                m.target = r.f32_3(data)?; m.wish = r.f32_3(data)?; m.request = r.f32_3(data)?
+                m.velocity = if vel_from_acc { canon_v3(v_mul(m.accepted, 1.0f32 / DT)) } else { r.f32_3(data)? }
+            }
+            let nk = r.u8(data)?.to_u64()
+            if nk > 8u64 { fail crowds_err("invalid near count in PECR v2 snapshot") }
+            for ni in 0u64..nk {
+                m.near[ni] = if small_ids { r.u16(data)?.to_u32() } else { r.u32(data)? }
+            }
+            if (flags & 4096u16) != 0u16 {
+                m.generation = r.u32(data)?; m.body_kind = r.u32(data)?
+                m.enabled = r.u32(data)?; m.tier = r.u32(data)?; m.priority = r.f32(data)?
+            } else {
+                m.generation = 1u32; m.body_kind = 3u32; m.enabled = 1u32; m.tier = 1u32; m.priority = 1.0f32
+            }
+            m.error = if (flags & 2048u16) != 0u16 { r.f32(data)? } else { m.remaining }
+            if (flags & 1024u16) != 0u16 {
+                if r.u8(data)? == 0u8 {
+                    m.hit = 0u32
+                    m.conflicts = r.u8(data)?.to_u32()
+                    m.lost = r.u8(data)?.to_u32()
+                } else {
+                    m.hit = r.u32(data)?; m.conflicts = r.u32(data)?; m.lost = r.u32(data)?
+                }
+            }
+            m.correction = if (flags & 256u16) != 0u16 { r.f32_3(data)? } else { canon_v3(v_sub(m.request, m.wish)) }
+            let has_custom_mot = (flags & 64u16) != 0u16
+            if has_custom_mot { m.motion_out = r.f32_4(data)? }
+            m.pose_out = if (flags & 128u16) != 0u16 { r.f32_4(data)? } else { canon_row(row(m.facing, m.phase)) }
+            if (flags & 16u16) != 0u16 {
+                m.owner = r.u32(data)?; m.partner = r.u32(data)?; m.monitor = r.u32(data)?
+                m.role = r.u32(data)?; m.tags = r.u32(data)?
+            }
+            if !has_custom_mot {
+                m.motion_out = canon_row(row(if m.owner == 1u32 { m.request } else { m.velocity }, m.status.to_f32()))
+            }
+            if (flags & 32u16) != 0u16 {
+                m.field = r.u32(data)?; m.cell = r.u32(data)?; m.next = r.u32(data)?; m.crossed = r.u32(data)?
+                m.lane = r.u32(data)?; m.ahead = r.u32(data)?; m.stall = r.u32(data)?; m.reversals = r.u32(data)?
+                m.reversed = r.u32(data)?; m.seen = r.u32(data)?; m.age = r.u32(data)?
+                m.progress = r.f32(data)?
+            }
+            if (flags & 8u16) != 0u16 { m.personal = r.u32(data)?; m.goal = r.f32_3(data)? }
+            if (flags & 4u16) != 0u16 { m.social_out = r.f32_4(data)? }
+            if (flags & 2u16) != 0u16 {
+                m.booking = Booking {
+                    point: r.u32(data)?, preferred: r.u32(data)?, priority: r.u32(data)?
+                    requested: r.u32(data)?, ttl: r.u32(data)?, rank: r.u32(data)?
+                    seat: r.u32(data)?, token: r.u32(data)?, expiry: r.u32(data)?, occupied: r.u32(data)?
+                }
+            }
+            members[idx] = move m
+            if (flags & 1u16) != 0u16 {
+                reports[idx] = ContactReport {
+                    tick: r.u32(data)?, flags: r.u32(data)?, normal: r.f32_3(data)?
+                    support: r.u32(data)?, blocker: r.u32(data)?, accepted: r.f32_3(data)?
+                    hits: r.u32(data)?, total: r.u32(data)?
+                }
+            }
         }
-        let m = Member.default()
-        m.entity_id = r.string(data)?
-        m.actor_key = r.u32(data)?; m.body_kind = r.u32(data)?; m.owner = r.u32(data)?
-        m.partner = r.u32(data)?; m.monitor = r.u32(data)?; m.generation = r.u32(data)?
-        m.group = r.u32(data)?; m.slot = r.u32(data)?; m.role = r.u32(data)?; m.tags = r.u32(data)?
-        m.priority = r.f32(data)?; m.radius = r.f32(data)?; m.half = r.f32(data)?
-        m.pos = r.f32_3(data)?; m.velocity = r.f32_3(data)?; m.accepted = r.f32_3(data)?
-        m.facing = r.f32_3(data)?; m.phase = r.f32(data)?; m.old = r.f32_3(data)?
-        m.status = r.u32(data)?; m.since = r.u32(data)?; m.tick = r.u32(data)?
-        m.target = r.f32_3(data)?; m.wish = r.f32_3(data)?; m.request = r.f32_3(data)?
-        m.correction = r.f32_3(data)?; m.error = r.f32(data)?; m.remaining = r.f32(data)?
-        m.progress = r.f32(data)?; m.last_remaining = r.f32(data)?
-        m.stall = r.u32(data)?; m.reversals = r.u32(data)?; m.reversed = r.u32(data)?
-        m.seen = r.u32(data)?; m.hit = r.u32(data)?; m.near = r.u32_8(data)?
-        m.lost = r.u32(data)?; m.conflicts = r.u32(data)?; m.field = r.u32(data)?
-        m.cell = r.u32(data)?; m.next = r.u32(data)?; m.order = r.u32(data)?
-        m.crossed = r.u32(data)?; m.lane = r.u32(data)?; m.ahead = r.u32(data)?
-        m.columns = r.u32(data)?; m.personal = r.u32(data)?; m.goal = r.f32_3(data)?
-        m.tier = r.u32(data)?; m.enabled = r.u32(data)?; m.sample = r.u32(data)?; m.age = r.u32(data)?
-        m.booking = Booking {
-            point: r.u32(data)?, preferred: r.u32(data)?, priority: r.u32(data)?
-            requested: r.u32(data)?, ttl: r.u32(data)?, rank: r.u32(data)?
-            seat: r.u32(data)?, token: r.u32(data)?, expiry: r.u32(data)?, occupied: r.u32(data)?
-        }
-        m.motion_out = r.f32_4(data)?; m.pose_out = r.f32_4(data)?; m.social_out = r.f32_4(data)?
-        members[idx] = move m
+    } else {
+        for _ in 0u64..pop_len {
+            let idx = r.u32(data)?.to_u64()
+            if idx == 0u64 || idx >= members_len {
+                fail crowds_err("out-of-range member slot in PECR snapshot")
+            }
+            let m = Member.default()
+            m.entity_id = r.string(data)?
+            m.actor_key = r.u32(data)?; m.body_kind = r.u32(data)?; m.owner = r.u32(data)?
+            m.partner = r.u32(data)?; m.monitor = r.u32(data)?; m.generation = r.u32(data)?
+            m.group = r.u32(data)?; m.slot = r.u32(data)?; m.role = r.u32(data)?; m.tags = r.u32(data)?
+            m.priority = r.f32(data)?; m.radius = r.f32(data)?; m.half = r.f32(data)?
+            m.pos = r.f32_3(data)?; m.velocity = r.f32_3(data)?; m.accepted = r.f32_3(data)?
+            m.facing = r.f32_3(data)?; m.phase = r.f32(data)?; m.old = r.f32_3(data)?
+            m.status = r.u32(data)?; m.since = r.u32(data)?; m.tick = r.u32(data)?
+            m.target = r.f32_3(data)?; m.wish = r.f32_3(data)?; m.request = r.f32_3(data)?
+            m.correction = r.f32_3(data)?; m.error = r.f32(data)?; m.remaining = r.f32(data)?
+            m.progress = r.f32(data)?; m.last_remaining = r.f32(data)?
+            m.stall = r.u32(data)?; m.reversals = r.u32(data)?; m.reversed = r.u32(data)?
+            m.seen = r.u32(data)?; m.hit = r.u32(data)?; m.near = r.u32_8(data)?
+            m.lost = r.u32(data)?; m.conflicts = r.u32(data)?; m.field = r.u32(data)?
+            m.cell = r.u32(data)?; m.next = r.u32(data)?; m.order = r.u32(data)?
+            m.crossed = r.u32(data)?; m.lane = r.u32(data)?; m.ahead = r.u32(data)?
+            m.columns = r.u32(data)?; m.personal = r.u32(data)?; m.goal = r.f32_3(data)?
+            m.tier = r.u32(data)?; m.enabled = r.u32(data)?; m.sample = r.u32(data)?; m.age = r.u32(data)?
+            m.booking = Booking {
+                point: r.u32(data)?, preferred: r.u32(data)?, priority: r.u32(data)?
+                requested: r.u32(data)?, ttl: r.u32(data)?, rank: r.u32(data)?
+                seat: r.u32(data)?, token: r.u32(data)?, expiry: r.u32(data)?, occupied: r.u32(data)?
+            }
+            m.motion_out = r.f32_4(data)?; m.pose_out = r.f32_4(data)?; m.social_out = r.f32_4(data)?
+            members[idx] = move m
 
-        reports[idx] = ContactReport {
-            tick: r.u32(data)?, flags: r.u32(data)?, normal: r.f32_3(data)?
-            support: r.u32(data)?, blocker: r.u32(data)?, accepted: r.f32_3(data)?
-            hits: r.u32(data)?, total: r.u32(data)?
+            reports[idx] = ContactReport {
+                tick: r.u32(data)?, flags: r.u32(data)?, normal: r.f32_3(data)?
+                support: r.u32(data)?, blocker: r.u32(data)?, accepted: r.f32_3(data)?
+                hits: r.u32(data)?, total: r.u32(data)?
+            }
         }
     }
 
@@ -1161,6 +1685,14 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
         g.updates = r.u32(data)?; g.overlap = r.f32(data)?; g.overlap_ticks = r.u32(data)?
         g.soft = r.f32(data)?
         groups.push(g)
+    }
+    for vi in 0u64..v2_grp_match.len() {
+        let idx = v2_grp_match[vi]
+        let gi = members[idx].group.to_u64()
+        if gi < groups.len() {
+            members[idx].order = groups[gi].order
+            members[idx].columns = groups[gi].columns
+        }
     }
 
     let off_len = r.u32(data)?.to_u64()
@@ -1333,14 +1865,58 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     let ev_len = r.u32(data)?.to_u64()
     if ev_len == 0u64 || ev_len > SAFE_MAX_COUNT { fail crowds_err("invalid event ring length in PECR snapshot") }
     let events = Vec.with_capacity<CrowdEvent>(ev_len)
-    for _ in 0u64..ev_len {
-        events.push(CrowdEvent {
-            sequence: r.u32(data)?, tick: r.u32(data)?, id: r.u32(data)?, generation: r.u32(data)?
-            kind: r.u32(data)?, source: r.u32(data)?, value: r.u32(data)?
-        })
+    if is_v2 {
+        let prev_seq: u32 = 0u32
+        let prev_tick: u32 = 0u32
+        for _ in 0u64..ev_len {
+            let ef = r.u8(data)?
+            if (ef & 64u8) != 0u8 {
+                events.push(CrowdEvent.default())
+                continue
+            }
+            let seq = if (ef & 1u8) != 0u8 { prev_seq + 1u32 } else { r.u32(data)? }
+            let tk = if (ef & 2u8) != 0u8 {
+                prev_tick
+            } else if (ef & 4u8) != 0u8 {
+                r.u16(data)?.to_u32()
+            } else {
+                r.u32(data)?
+            }
+            let eid = if (ef & 8u8) != 0u8 { r.u16(data)?.to_u32() } else { r.u32(data)? }
+            let gen = if (ef & 16u8) != 0u8 { 1u32 } else { r.u32(data)? }
+            let kind: u32 = 0u32
+            let src: u32 = 0u32
+            let val: u32 = 0u32
+            if (ef & 32u8) != 0u8 {
+                let ks = r.u8(data)?.to_u32()
+                kind = ks & 15u32
+                src = ks >> 4u32
+                val = r.u8(data)?.to_u32()
+            } else {
+                kind = r.u32(data)?
+                src = r.u32(data)?
+                val = r.u32(data)?
+            }
+            prev_seq = seq
+            prev_tick = tk
+            events.push(CrowdEvent { sequence: seq, tick: tk, id: eid, generation: gen, kind, source: src, value: val })
+        }
+    } else {
+        for _ in 0u64..ev_len {
+            events.push(CrowdEvent {
+                sequence: r.u32(data)?, tick: r.u32(data)?, id: r.u32(data)?, generation: r.u32(data)?
+                kind: r.u32(data)?, source: r.u32(data)?, value: r.u32(data)?
+            })
+        }
     }
     r.finish(data)?
 
+    let has_kin: bool = false
+    let has_obs: bool = false
+    for i in 1u64..members.len() {
+        if members[i].body_kind == 2u32 { has_kin = true }
+        if members[i].owner == 2u32 { has_obs = true }
+    }
     s.tick = tick
     s.world_seed = world_seed
     s.config = move config
@@ -1352,6 +1928,7 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     s.ids = move ids
     s.reports = move reports
     s.members = move members
+    s.snapshot_min_groups = groups.len()
     s.groups = move groups
     s.offsets = move offsets
     s.points = move points
@@ -1361,9 +1938,12 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     s.events = move events
     s.grid = SpatialGrid.with_capacity(if members_len > 1u64 { members_len - 1u64 } else { 1u64 })
     s.tables_omitted = false
+    s.entity_ids_omitted = false
     s.gpu_omitted = false
     s.grid_omitted = false
     s.grid_dirty = false
+    s.has_kinematic = has_kin
+    s.has_observer = has_obs
     steer_rebuild_derived(mut s)
 }
 
@@ -1374,13 +1954,30 @@ pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
     } else {
         let v = Vec.with_capacity<u32>(s.ids.len()); v.append_copy(s.ids); v
     }
-    let reports = Vec.with_capacity<ContactReport>(s.reports.len()); reports.append_copy(s.reports)
+    let reports = if s.reports.is_empty() {
+        Vec.new<ContactReport>()
+    } else {
+        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
+    }
     let members = Vec.with_capacity<Member>(s.members.len())
-    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
+    if s.entity_ids_omitted {
+        for i in 0u64..s.members.len() { members.push(s.members[i].duplicate_without_id()) }
+    } else {
+        for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
+    }
     let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
-    let offsets = Vec.with_capacity<Offset>(s.offsets.len()); offsets.append_copy(s.offsets)
-    let points = Vec.with_capacity<InteractionPoint>(s.points.len())
-    for i in 0u64..s.points.len() { points.push(s.points[i].duplicate()) }
+    let offsets = if s.offsets.is_empty() {
+        Vec.new<Offset>()
+    } else {
+        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
+    }
+    let points = if s.points.is_empty() {
+        Vec.new<InteractionPoint>()
+    } else {
+        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
+        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
+        pts
+    }
     let obstacles = if s.tables_omitted || s.obstacles.is_empty() {
         Vec.new<ObstacleReg>()
     } else {
@@ -1388,7 +1985,11 @@ pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
         for i in 0u64..s.obstacles.len() { obs.push(s.obstacles[i].duplicate()) }
         obs
     }
-    let events = Vec.with_capacity<CrowdEvent>(s.events.len()); events.append_copy(s.events)
+    let events = if s.events.is_empty() {
+        Vec.new<CrowdEvent>()
+    } else {
+        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
+    }
     let gpu_figures = if s.gpu_omitted || s.gpu_figures.is_empty() {
         Vec.new<[f32; 4]>()
     } else {
@@ -1430,27 +2031,113 @@ pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
         gpu_draw_rows: move gpu_draw_rows
         gpu_generation: s.gpu_generation
         tables_omitted: s.tables_omitted
+        entity_ids_omitted: s.entity_ids_omitted
         gpu_omitted: s.gpu_omitted
         grid_omitted: s.grid_omitted
         grid_dirty: s.grid_dirty
+        has_kinematic: s.has_kinematic
+        has_observer: s.has_observer
+        snapshot_min_groups: s.snapshot_min_groups
+    }
+}
+
+/// Ultra-light per-tick copy for `SimState.without_tables`: omits immutable `config`, `ids`,
+/// `obstacles`, `members[i].entity_id` (all preserved in `CrowdsWorldTables` & O(1) swapped in
+/// `take_tables`), `grid`, and GPU buffers — zero per-member string allocations!
+pub fn CrowdsState.copy_for_step_world(s: CrowdsState) -> CrowdsState {
+    let reports = if s.reports.is_empty() {
+        Vec.new<ContactReport>()
+    } else {
+        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
+    }
+    let members = Vec.with_capacity<Member>(s.members.len())
+    for i in 0u64..s.members.len() { members.push(s.members[i].duplicate_without_id()) }
+    let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
+    let offsets = if s.offsets.is_empty() {
+        Vec.new<Offset>()
+    } else {
+        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
+    }
+    let points = if s.points.is_empty() {
+        Vec.new<InteractionPoint>()
+    } else {
+        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
+        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
+        pts
+    }
+    let events = if s.events.is_empty() {
+        Vec.new<CrowdEvent>()
+    } else {
+        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
+    }
+    CrowdsState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config: CrowdsConfig.default()
+        max_members: s.max_members
+        max_groups: s.max_groups
+        max_points: s.max_points
+        sequence: s.sequence
+        token: s.token
+        ids: Vec.new<u32>()
+        reports: move reports
+        members: move members
+        groups: move groups
+        offsets: move offsets
+        points: move points
+        obstacles: Vec.new<ObstacleReg>()
+        planner: s.planner.clone_planner()
+        district: s.district.clone_district()
+        events: move events
+        anchor: CrowdsWorldAnchor.zero()
+        grid: SpatialGrid.empty()
+        gpu_figures: Vec.new<[f32; 4]>()
+        gpu_district: Vec.new<[f32; 4]>()
+        gpu_draw_rows: Vec.new<u32>()
+        gpu_generation: s.gpu_generation
+        tables_omitted: true
+        entity_ids_omitted: true
+        gpu_omitted: true
+        grid_omitted: true
+        grid_dirty: false
+        has_kinematic: s.has_kinematic
+        has_observer: s.has_observer
+        snapshot_min_groups: s.snapshot_min_groups
     }
 }
 
 /// Lightweight per-tick copy omitting derived `anchor`/GPU buffers and spatial `grid` so
 /// `receive_tables` transfers them in O(1) via `std.mem.swap` (while keeping `config`/`ids`/`obstacles`
-/// self-contained so `Run.fork` / `PluginSet.duplicate` works cleanly even without `take_tables`).
+/// self-contained for standalone callers).
 pub fn CrowdsState.copy_for_step(s: CrowdsState) -> CrowdsState {
     let ids = Vec.with_capacity<u32>(s.ids.len()); ids.append_copy(s.ids)
-    let reports = Vec.with_capacity<ContactReport>(s.reports.len()); reports.append_copy(s.reports)
+    let reports = if s.reports.is_empty() {
+        Vec.new<ContactReport>()
+    } else {
+        let v = Vec.with_capacity<ContactReport>(s.reports.len()); v.append_copy(s.reports); v
+    }
     let members = Vec.with_capacity<Member>(s.members.len())
     for i in 0u64..s.members.len() { members.push(s.members[i].duplicate()) }
     let groups = Vec.with_capacity<Group>(s.groups.len()); groups.append_copy(s.groups)
-    let offsets = Vec.with_capacity<Offset>(s.offsets.len()); offsets.append_copy(s.offsets)
-    let points = Vec.with_capacity<InteractionPoint>(s.points.len())
-    for i in 0u64..s.points.len() { points.push(s.points[i].duplicate()) }
+    let offsets = if s.offsets.is_empty() {
+        Vec.new<Offset>()
+    } else {
+        let v = Vec.with_capacity<Offset>(s.offsets.len()); v.append_copy(s.offsets); v
+    }
+    let points = if s.points.is_empty() {
+        Vec.new<InteractionPoint>()
+    } else {
+        let pts = Vec.with_capacity<InteractionPoint>(s.points.len())
+        for i in 0u64..s.points.len() { pts.push(s.points[i].duplicate()) }
+        pts
+    }
     let obstacles = Vec.with_capacity<ObstacleReg>(s.obstacles.len())
     for i in 0u64..s.obstacles.len() { obstacles.push(s.obstacles[i].duplicate()) }
-    let events = Vec.with_capacity<CrowdEvent>(s.events.len()); events.append_copy(s.events)
+    let events = if s.events.is_empty() {
+        Vec.new<CrowdEvent>()
+    } else {
+        let v = Vec.with_capacity<CrowdEvent>(s.events.len()); v.append_copy(s.events); v
+    }
     CrowdsState {
         tick: s.tick
         world_seed: s.world_seed
@@ -1477,9 +2164,13 @@ pub fn CrowdsState.copy_for_step(s: CrowdsState) -> CrowdsState {
         gpu_draw_rows: Vec.new<u32>()
         gpu_generation: s.gpu_generation
         tables_omitted: false
+        entity_ids_omitted: false
         gpu_omitted: true
         grid_omitted: true
         grid_dirty: false
+        has_kinematic: s.has_kinematic
+        has_observer: s.has_observer
+        snapshot_min_groups: s.snapshot_min_groups
     }
 }
 

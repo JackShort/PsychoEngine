@@ -360,6 +360,30 @@ priv fn point_param_on_seg(px: f64, py: f64, s: RawSeg) -> Option<f64> {
 }
 
 @deterministic
+priv fn intersect_pair_inner(s1: RawSeg, s2: RawSeg, mut t1s: Vec<f64>, mut t2s: Vec<f64>) {
+    if point_param_on_seg(s2.ax, s2.ay, s1) is .Some(t) { push_split_t(mut t1s, t) }
+    if point_param_on_seg(s2.bx, s2.by, s1) is .Some(t) { push_split_t(mut t1s, t) }
+    if point_param_on_seg(s1.ax, s1.ay, s2) is .Some(u) { push_split_t(mut t2s, u) }
+    if point_param_on_seg(s1.bx, s1.by, s2) is .Some(u) { push_split_t(mut t2s, u) }
+
+    let d1x = s1.bx - s1.ax
+    let d1y = s1.by - s1.ay
+    let d2x = s2.bx - s2.ax
+    let d2y = s2.by - s2.ay
+    let denom = d1x * d2y - d1y * d2x
+    let scale_sq = (d1x * d1x + d1y * d1y) * (d2x * d2x + d2y * d2y)
+    if denom * denom <= 1.0e-24 * scale_sq { return }
+    let rx = s2.ax - s1.ax
+    let ry = s2.ay - s1.ay
+    let t = (rx * d2y - ry * d2x) / denom
+    let u = (rx * d1y - ry * d1x) / denom
+    if t >= -1.0e-9 && t <= 1.0 + 1.0e-9 && u >= -1.0e-9 && u <= 1.0 + 1.0e-9 {
+        push_split_t(mut t1s, pe_math.f64_clamp(t, 0.0, 1.0))
+        push_split_t(mut t2s, pe_math.f64_clamp(u, 0.0, 1.0))
+    }
+}
+
+@deterministic
 priv fn intersect_pair(s1: RawSeg, s2: RawSeg, mut t1s: Vec<f64>, mut t2s: Vec<f64>) {
     let min1x = pe_math.f64_min(s1.ax, s1.bx)
     let max1x = pe_math.f64_max(s1.ax, s1.bx)
@@ -371,27 +395,7 @@ priv fn intersect_pair(s1: RawSeg, s2: RawSeg, mut t1s: Vec<f64>, mut t2s: Vec<f
     let min2y = pe_math.f64_min(s2.ay, s2.by)
     let max2y = pe_math.f64_max(s2.ay, s2.by)
     if max1y < min2y - SNAP_EPS * 8.0 || max2y < min1y - SNAP_EPS * 8.0 { return }
-
-    if point_param_on_seg(s2.ax, s2.ay, s1) is .Some(t) { push_split_t(mut t1s, t) }
-    if point_param_on_seg(s2.bx, s2.by, s1) is .Some(t) { push_split_t(mut t1s, t) }
-    if point_param_on_seg(s1.ax, s1.ay, s2) is .Some(u) { push_split_t(mut t2s, u) }
-    if point_param_on_seg(s1.bx, s1.by, s2) is .Some(u) { push_split_t(mut t2s, u) }
-
-    let d1x = s1.bx - s1.ax
-    let d1y = s1.by - s1.ay
-    let d2x = s2.bx - s2.ax
-    let d2y = s2.by - s2.ay
-    let denom = d1x * d2y - d1y * d2x
-    let scale = std.f64.sqrt((d1x * d1x + d1y * d1y) * (d2x * d2x + d2y * d2y))
-    if std.f64.abs(denom) <= 1.0e-12 * scale { return }
-    let rx = s2.ax - s1.ax
-    let ry = s2.ay - s1.ay
-    let t = (rx * d2y - ry * d2x) / denom
-    let u = (rx * d1y - ry * d1x) / denom
-    if t >= -1.0e-9 && t <= 1.0 + 1.0e-9 && u >= -1.0e-9 && u <= 1.0 + 1.0e-9 {
-        push_split_t(mut t1s, pe_math.f64_clamp(t, 0.0, 1.0))
-        push_split_t(mut t2s, pe_math.f64_clamp(u, 0.0, 1.0))
-    }
+    intersect_pair_inner(s1, s2, mut t1s, mut t2s)
 }
 
 @deterministic
@@ -444,15 +448,80 @@ priv fn build_seg_infos(segs: [RawSeg], owner: u8) -> Vec<SegInfo> {
     out
 }
 
-/// Evaluates exact `(W_left, W_right)` NonZero winding numbers of elementary edge `u -> v`
-/// against precomputed `SegInfo` slices using an exact transverse ray + O(1) AABB rejection.
+priv struct SegIndex {
+    by_y: Vec<SegInfo>
+    max_y_pref: Vec<f64>
+    by_x: Vec<SegInfo>
+    max_x_pref: Vec<f64>
+}
+
 @deterministic
-priv fn edge_side_windings_fast(
+priv fn sift_down_seg_key(mut segs: Vec<SegInfo>, by_x: bool, start: u64, end: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let sw = root
+        let kv_sw = if by_x { segs[sw].min_x } else { segs[sw].min_y }
+        let kv_ch = if by_x { segs[child].min_x } else { segs[child].min_y }
+        if kv_sw < kv_ch { sw = child; kv_sw = kv_ch }
+        if child + 1u64 < end {
+            let kv_r = if by_x { segs[child + 1u64].min_x } else { segs[child + 1u64].min_y }
+            if kv_sw < kv_r { sw = child + 1u64 }
+        }
+        if sw == root { return }
+        segs.swap(root, sw)
+        root = sw
+    }
+}
+
+@deterministic
+priv fn sort_seg_infos(mut segs: Vec<SegInfo>, by_x: bool) {
+    let n = segs.len()
+    if n <= 1u64 { return }
+    let st = n / 2u64
+    while st > 0u64 {
+        st -= 1u64
+        sift_down_seg_key(mut segs, by_x, st, n)
+    }
+    let en = n
+    while en > 1u64 {
+        en -= 1u64
+        segs.swap(0u64, en)
+        sift_down_seg_key(mut segs, by_x, 0u64, en)
+    }
+}
+
+@deterministic
+priv fn build_seg_index(segs: [RawSeg], owner: u8) -> SegIndex {
+    let by_y = build_seg_infos(segs, owner)
+    let n = by_y.len()
+    let by_x = Vec.with_capacity<SegInfo>(n)
+    for i in 0u64..n { by_x.push(by_y[i]) }
+    sort_seg_infos(mut by_y, false)
+    sort_seg_infos(mut by_x, true)
+    let max_y_pref = Vec.with_capacity<f64>(n)
+    let max_x_pref = Vec.with_capacity<f64>(n)
+    let ry = -1.0e300
+    let rx = -1.0e300
+    for i in 0u64..n {
+        ry = pe_math.f64_max(ry, by_y[i].max_y)
+        max_y_pref.push(ry)
+        rx = pe_math.f64_max(rx, by_x[i].max_x)
+        max_x_pref.push(rx)
+    }
+    SegIndex { by_y: move by_y, max_y_pref: move max_y_pref, by_x: move by_x, max_x_pref: move max_x_pref }
+}
+
+/// Evaluates exact `(W_left, W_right)` NonZero winding numbers of elementary edge `u -> v`
+/// using binary-searched sorted interval prefix pruning (O(log S + active_band) per edge).
+@deterministic
+priv fn edge_side_windings_idx(
     ux_in: f64, uy_in: f64,
     vx_in: f64, vy_in: f64,
-    segs: [SegInfo],
+    idx: SegIndex,
 ) -> (i32, i32) {
-    if segs.is_empty() { return (0i32, 0i32) }
+    let n = idx.by_y.len()
+    if n == 0u64 { return (0i32, 0i32) }
     let rotate = std.f64.abs(vx_in - ux_in) > std.f64.abs(vy_in - uy_in)
     let mx_in = (ux_in + vx_in) * 0.5
     let my_in = (uy_in + vy_in) * 0.5
@@ -466,15 +535,32 @@ priv fn edge_side_windings_fast(
     let edy = vy - uy
     let tol = SNAP_EPS * 16.0
 
+    let segs = if rotate { idx.by_x.view_of() } else { idx.by_y.view_of() }
+    let prefs = if rotate { idx.max_x_pref.view_of() } else { idx.max_y_pref.view_of() }
+    let key_hi = (if rotate { mx_in } else { my_in }) + tol
+    let key_lo = (if rotate { mx_in } else { my_in }) - tol
+
+    // Upper bound: first index with min_coord > key_hi
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mv = if rotate { segs[mid].min_x } else { segs[mid].min_y }
+        if mv <= key_hi { lo = mid + 1u64 } else { hi = mid }
+    }
+
     let w_other: i32 = 0i32
     let delta_l: i32 = 0i32
 
-    for i in 0u64..segs.len() {
+    let i = lo
+    while i > 0u64 {
+        i -= 1u64
+        if prefs[i] < key_lo { break }
         let s = segs[i]
         if rotate {
-            if mx_in < s.min_x - tol || mx_in > s.max_x + tol || s.max_y < my_in - tol { continue }
+            if s.max_x < key_lo || s.max_y < my_in - tol { continue }
         } else {
-            if my_in < s.min_y - tol || my_in > s.max_y + tol || s.max_x < mx_in - tol { continue }
+            if s.max_y < key_lo || s.max_x < mx_in - tol { continue }
         }
         let ax = if rotate { s.ay } else { s.ax }
         let ay = if rotate { -s.ax } else { s.ay }
@@ -800,7 +886,7 @@ priv fn build_elementary_edges(raw_segs: [RawSeg]) -> (VertexTable, Vec<ElemEdge
             if max_ys[sj] < min_yi || min_ys[sj] > max_yi { continue }
             t1.clear()
             t2.clear()
-            intersect_pair(seg_i, raw_segs[sj], mut t1, mut t2)
+            intersect_pair_inner(seg_i, raw_segs[sj], mut t1, mut t2)
             for k in 0u64..t1.len() { splits[si].push(t1[k]) }
             for k in 0u64..t2.len() { splits[sj].push(t2[k]) }
         }
@@ -890,15 +976,15 @@ pub fn poly_overlay(subject: [Shape2], clip: [Shape2], op: BoolOp) -> Vec<Shape2
     if raw.is_empty() { return Vec.new<Shape2>() }
 
     let (vt, elem) = build_elementary_edges(raw.view_of())
-    let subj_segs = build_seg_infos(raw.view_of(), 0u8)
-    let clip_segs = build_seg_infos(raw.view_of(), 1u8)
+    let subj_idx = build_seg_index(raw.view_of(), 0u8)
+    let clip_idx = build_seg_index(raw.view_of(), 1u8)
     let kept = Vec.with_capacity<DirEdge>(elem.len())
     for i in 0u64..elem.len() {
         let e = elem[i]
         let pu = vt.pts[e.u.to_u64()]
         let pv = vt.pts[e.v.to_u64()]
-        let (ws_l, ws_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_segs.view_of())
-        let (wc_l, wc_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], clip_segs.view_of())
+        let (ws_l, ws_r) = edge_side_windings_idx(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_idx)
+        let (wc_l, wc_r) = edge_side_windings_idx(pu[0u64], pu[1u64], pv[0u64], pv[1u64], clip_idx)
         let res_l = eval_bool_op(op, ws_l != 0i32, wc_l != 0i32)
         let res_r = eval_bool_op(op, ws_r != 0i32, wc_r != 0i32)
         if res_l && !res_r {
@@ -929,13 +1015,13 @@ pub fn poly_split(subject: [Shape2], cut_path: [[f64; 2]]) -> Vec<Shape2> {
     if raw.is_empty() { return Vec.new<Shape2>() }
 
     let (vt, elem) = build_elementary_edges(raw.view_of())
-    let subj_segs = build_seg_infos(raw.view_of(), 0u8)
+    let subj_idx = build_seg_index(raw.view_of(), 0u8)
     let kept = Vec.with_capacity<DirEdge>(elem.len() * 2u64)
     for i in 0u64..elem.len() {
         let e = elem[i]
         let pu = vt.pts[e.u.to_u64()]
         let pv = vt.pts[e.v.to_u64()]
-        let (ws_l, ws_r) = edge_side_windings_fast(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_segs.view_of())
+        let (ws_l, ws_r) = edge_side_windings_idx(pu[0u64], pu[1u64], pv[0u64], pv[1u64], subj_idx)
         let in_l = ws_l != 0i32
         let in_r = ws_r != 0i32
         if in_l && !in_r {

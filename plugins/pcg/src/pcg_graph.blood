@@ -362,13 +362,69 @@ priv fn grid_variation(seed: u32, slot: u32) -> u32 {
 }
 
 @deterministic
+pub fn PcgGraph.needs_space(g: PcgGraph) -> bool {
+    for ni in 0u64..g.nodes.len() {
+        match g.nodes[ni] {
+            .Filter { clearance, .. } => {
+                if clearance is .Some(_) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn bump_use(mut map: pe_codec.SortedMap<u64>, key: str) {
+    let cur = map.get_cloned(key) ?? 0u64
+    let _ = map.insert(key.clone(), cur + 1u64)
+}
+
+priv fn take_or_clone_stream(
+    mut streams: pe_codec.SortedMap<Vec<PcgPoint>>,
+    mut rem_uses: pe_codec.SortedMap<u64>,
+    name: str,
+) -> Option<Vec<PcgPoint>> {
+    let rem = rem_uses.get_cloned(name) ?? 0u64
+    if rem <= 1u64 {
+        let _ = rem_uses.insert(name.clone(), 0u64)
+        return streams.remove(name)
+    }
+    let _ = rem_uses.insert(name.clone(), rem - 1u64)
+    match streams.get_view(name) {
+        .Some(list) => {
+            let out = Vec.with_capacity<PcgPoint>(list.len())
+            for i in 0u64..list.len() { out.push(list[i].clone_point()) }
+            .Some(move out)
+        }
+        .None => .None
+    }
+}
+
+@deterministic
 pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<AuthoredSpace>) -> PcgResult fails { PcgError } {
     if g.nodes.is_empty() || g.nodes.len() > MAX_PCG_NODES {
         fail pcg_err("PCG graph requires 1–$MAX_PCG_NODES nodes")
     }
     let terrain = project.terrain
     terrain.validate()?
+    let wt = terrain.to_world_eval()
+    let has_ocean = project.ocean_water.configured || project.ocean_water.disabled || project.plugin_configs.contains("ocean")
     let use_mesh = !(project.mesh_terrain is .None)
+    let rem_uses = pe_codec.SortedMap.new<u64>()
+    for ni in 0u64..g.nodes.len() {
+        match g.nodes[ni] {
+            .Sample { .. } => {}
+            .Filter { input, inputs, .. } => {
+                if input is .Some(s) { bump_use(mut rem_uses, s) }
+                for k in 0u64..inputs.len() { bump_use(mut rem_uses, inputs[k]) }
+            }
+            .Transform { input, .. } => { bump_use(mut rem_uses, input) }
+            .Merge { inputs, .. } => {
+                for k in 0u64..inputs.len() { bump_use(mut rem_uses, inputs[k]) }
+            }
+            .SpawnPrefab { input, .. } => { bump_use(mut rem_uses, input) }
+        }
+    }
     let streams = pe_codec.SortedMap.new<Vec<PcgPoint>>()
     let seen = pe_codec.SortedMap.new<bool>()
     let stats = pe_codec.SortedMap.new<PcgNodeStats>()
@@ -432,9 +488,9 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             })
                         } else {
                             if conform_terrain && terrain.hole(pos[0u64], pos[2u64]) { continue }
-                            if conform_terrain && terrain.form != .Void { pos[1u64] = terrain.height(pos[0u64], pos[2u64]) }
+                            if conform_terrain && terrain.form != .Void { pos[1u64] = wt.height(pos[0u64], pos[2u64]) }
                             let rot = if align_normal && terrain.form != .Void {
-                                let up = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(pos[0u64], pos[2u64]).as_dvec3().normalize())
+                                let up = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), wt.normal(pos[0u64], pos[2u64]).as_dvec3().normalize())
                                 let bq = dquat_from_f32_array(sample.rotation).normalize()
                                 dquat_to_f32_array(up.mul_quat(bq).normalize())
                             } else { sample.rotation }
@@ -516,9 +572,9 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                     }
                                 } else {
                                     if conform_terrain && terrain.hole(x, z) { slot += 1u32; continue }
-                                    let y = if conform_terrain && terrain.form != .Void { terrain.height(x, z) } else { 0.0f32 }
+                                    let y = if conform_terrain && terrain.form != .Void { wt.height(x, z) } else { 0.0f32 }
                                     let rot = if align_normal && terrain.form != .Void {
-                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(x, z).as_dvec3().normalize()))
+                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), wt.normal(x, z).as_dvec3().normalize()))
                                     } else { UNIT_QUAT_F32 }
                                     let tcopy = Vec.with_capacity<str>(tags.len())
                                     for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
@@ -547,7 +603,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             let spacing_3d = !surface_mode.is_top()
                             for idx in 0u64..n {
                                 std.fuel.charge(1u64)
-                                let stream = root_rng.fork(idx.to_u32())
+                                let stream = root_rng.fork_fast(idx.to_u32())
                                 let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
                                 for att in 0u16..attempts {
                                     let x = (x0.to_f64() + (x1 - x0).to_f64() * stream.unit()?).to_f32()
@@ -596,7 +652,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             let cells = SpatialHash2.with_capacity(if sp > 0.0 { min_u64(n, 8192u64) } else { 16u64 })
                             for idx in 0u64..n {
                                 std.fuel.charge(1u64)
-                                let stream = root_rng.fork(idx.to_u32())
+                                let stream = root_rng.fork_fast(idx.to_u32())
                                 let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
                                 for _ in 0u16..attempts {
                                     let x = (x0.to_f64() + (x1 - x0).to_f64() * stream.unit()?).to_f32()
@@ -614,9 +670,9 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                         if cells.has_close(cx, cz, pt2, sp * sp) { continue }
                                         cells.insert(cx, cz, pt2)
                                     }
-                                    let y = if conform_terrain && terrain.form != .Void { terrain.height(x, z) } else { 0.0f32 }
+                                    let y = if conform_terrain && terrain.form != .Void { wt.height(x, z) } else { 0.0f32 }
                                     let rot = if align_normal && terrain.form != .Void {
-                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(x, z).as_dvec3().normalize()))
+                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), wt.normal(x, z).as_dvec3().normalize()))
                                     } else { UNIT_QUAT_F32 }
                                     let tcopy = Vec.with_capacity<str>(tags.len())
                                     for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
@@ -708,22 +764,21 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 let cells = SpatialHash2.with_capacity(if !use_mesh { cell_cap } else { 16u64 })
                 let cells3 = SpatialHash3.with_capacity(if use_mesh { cell_cap } else { 16u64 })
                 let rejected = pe_codec.SortedMap.new<u64>()
-                let out = Vec.new<PcgPoint>()
+                let out = Vec.with_capacity<PcgPoint>(in_count)
                 let skip_paths = mask_filter.skips_roads()
 
                 for si in 0u64..srcs.len() {
-                  let .Some(src_list) = streams.get_view(srcs[si]) else { continue }
-                  for pi in 0u64..src_list.len() {
+                  let .Some(src_list) = take_or_clone_stream(mut streams, mut rem_uses, srcs[si]) else { continue }
+                  for pt_item in move src_list {
                     std.fuel.charge(1u64)
-                    let pt_view = src_list[pi]
-                    let x = pt_view.transform.translation[0u64]
-                    let y = pt_view.transform.translation[1u64]
-                    let z = pt_view.transform.translation[2u64]
+                    let x = pt_item.transform.translation[0u64]
+                    let y = pt_item.transform.translation[1u64]
+                    let z = pt_item.transform.translation[2u64]
                     let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
                     if !require_tags.is_empty() {
                         let ok = false
                         for ti in 0u64..require_tags.len() {
-                            if str_vec_contains(pt_view.tags.view_of(), require_tags[ti]) { ok = true; break }
+                            if str_vec_contains(pt_item.tags.view_of(), require_tags[ti]) { ok = true; break }
                         }
                         if !ok { bump_rej(mut rejected, "tags"); continue }
                     }
@@ -749,12 +804,12 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                     }
 
                     if use_mesh {
-                        let cached_valid = match pt_view.surface {
+                        let cached_valid = match pt_item.surface {
                             .Some(s) => std.f32.abs(s.point[0u64] - x) <= 1.0e-3f32 && std.f32.abs(s.point[2u64] - z) <= 1.0e-3f32
                             .None => false
                         }
                         let resolved: Option<TerrainSurfaceSample> = if cached_valid && surface_mode is .None {
-                            match pt_view.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
+                            match pt_item.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
                         } else {
                             let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
                             if col.is_empty() {
@@ -763,7 +818,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 let allowed = select_surface_hit_indices(col.view_of(), mode)
                                 if allowed.is_empty() {
                                     .None
-                                } else if pt_view.surface is .Some(_) {
+                                } else if pt_item.surface is .Some(_) {
                                     match nearest_col_idx(col.view_of(), y) {
                                         .Some(idx) => {
                                             let ok = false
@@ -778,7 +833,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                         .None => .None
                                     }
                                 }
-                            } else if pt_view.surface is .Some(_) {
+                            } else if pt_item.surface is .Some(_) {
                                 match nearest_col_idx(col.view_of(), y) {
                                     .Some(idx) => .Some(col[idx].clone_sample())
                                     .None => .None
@@ -801,7 +856,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                                 bump_rej(mut rejected, "water"); continue
                             }
                         }
-                        let eff_mode = surface_mode ?? pt_view.surface_mode
+                        let eff_mode = surface_mode ?? pt_item.surface_mode
                         if max_slope_degrees is .Some(_) || min_slope_degrees is .Some(_) {
                             let sdeg = effective_slope_deg(sample, eff_mode)
                             if (max_slope_degrees is .Some(mx) && sdeg > mx + 1.0e-4f32)
@@ -823,7 +878,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             }
                         }
                         if density is .Some(d) {
-                            let s = rng.fork(pt_view.slot)
+                            let s = rng.fork_fast(pt_item.slot)
                             if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
                         }
                         if sp > 0.0 {
@@ -835,23 +890,29 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                             }
                             cells3.insert(cx, cz, pt3)
                         }
-                        let pt = pt_view.clone_point()
-                        pt.surface = .Some(move sample)
-                        if surface_mode is .Some(m) { pt.surface_mode = m }
-                        out.push(move pt)
+                        pt_item.surface = .Some(move sample)
+                        if surface_mode is .Some(m) { pt_item.surface_mode = m }
+                        out.push(move pt_item)
                         continue
                     }
 
                     // Legacy terrain filter
-                    if skip_paths && terrain.road(x, z) < 1.0f32 { bump_rej(mut rejected, "path"); continue }
+                    if skip_paths && wt.road(x, z) < 1.0f32 { bump_rej(mut rejected, "path"); continue }
                     if max_water_depth is .Some(lim) {
-                        let gh = if terrain.form == .Void { y } else { terrain.height(x, z) }
-                        if project.rest_water_height(x, z) is .Some(wh) && (wh - gh > lim) {
+                        let gh = if terrain.form == .Void { y } else { wt.height(x, z) }
+                        let wh_opt: Option<f32> = if has_ocean {
+                            project.rest_water_height(x, z)
+                        } else if wt.water_at(x, z) {
+                            .Some(project.water_y)
+                        } else {
+                            .None
+                        }
+                        if wh_opt is .Some(wh) && (wh - gh > lim) {
                             bump_rej(mut rejected, "water"); continue
                         }
                     }
                     if max_slope_degrees is .Some(_) || min_slope_degrees is .Some(_) {
-                        let n = if terrain.form == .Void { pe_math.DVec3.unit_y() } else { terrain.normal(x, z).as_dvec3().normalize() }
+                        let n = if terrain.form == .Void { pe_math.DVec3.unit_y() } else { wt.normal(x, z).as_dvec3().normalize() }
                         let sdeg = f64_to_deg(std.f64.acos(pe_math.f64_clamp(n.y, -1.0, 1.0))).to_f32()
                         if (max_slope_degrees is .Some(mx) && sdeg > mx + 1.0e-4f32)
                             || (min_slope_degrees is .Some(mn) && sdeg + 1.0e-4f32 < mn)
@@ -870,7 +931,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                         }
                     }
                     if density is .Some(d) {
-                        let s = rng.fork(pt_view.slot)
+                        let s = rng.fork_fast(pt_item.slot)
                         if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
                     }
                     if sp > 0.0 {
@@ -881,7 +942,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                         }
                         cells.insert(cx, cz, pt2)
                     }
-                    out.push(pt_view.clone_point())
+                    out.push(move pt_item)
                   }
                 }
                 let _ = stats.insert(id.clone(), PcgNodeStats { input: in_count, output: out.len(), rejected: move rejected })
@@ -889,7 +950,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
             }
 
             .Transform { id, input, offset, jitter_translation, yaw_degrees, pitch_degrees, roll_degrees, scale, align_normal, snap_terrain, add_tags, surface_mode } => {
-                let .Some(src_list) = streams.get_view(input) else {
+                let .Some(src_list) = take_or_clone_stream(mut streams, mut rem_uses, input) else {
                     fail pcg_err("PCG transform $id: unknown input node $input")
                 }
                 let in_count = src_list.len()
@@ -908,10 +969,9 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                 let seed = pcg_node_seed(g.seed, id, 0u32)
                 let rng = RandomStream.new(RandomState.new(seed, id, 0u32))?
                 let out = Vec.with_capacity<PcgPoint>(in_count)
-                for pi in 0u64..in_count {
+                for pt in move src_list {
                     std.fuel.charge(1u64)
-                    let pt = src_list[pi].clone_point()
-                    let s = rng.fork(pt.slot)
+                    let s = rng.fork_fast(pt.slot)
                     let jx = if jitter_translation[0u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[0u64].to_f64() } else { 0.0 }
                     let jy = if jitter_translation[1u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[1u64].to_f64() } else { 0.0 }
                     let jz = if jitter_translation[2u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[2u64].to_f64() } else { 0.0 }
@@ -942,7 +1002,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                     } else {
                         if snap_terrain && terrain.hole(x, z) { continue }
                         if snap_terrain && terrain.form != .Void {
-                            terrain.height(x, z) + offset[1u64] + jy.to_f32()
+                            wt.height(x, z) + offset[1u64] + jy.to_f32()
                         } else {
                             pt.transform.translation[1u64] + offset[1u64] + jy.to_f32()
                         }
@@ -956,7 +1016,7 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                         if snapped_normal is .Some(n) {
                             q = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n).mul_quat(q)
                         } else if !use_mesh && terrain.form != .Void {
-                            let n = terrain.normal(x, z).as_dvec3().normalize()
+                            let n = wt.normal(x, z).as_dvec3().normalize()
                             q = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n).mul_quat(q)
                         }
                     }
@@ -992,15 +1052,22 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
 
             .Merge { id, inputs } => {
                 if inputs.is_empty() { fail pcg_err("PCG merge $id: inputs must be nonempty") }
-                let out = Vec.new<PcgPoint>()
+                let total_cap: u64 = 0u64
                 for si in 0u64..inputs.len() {
                     let src_name = inputs[si]
                     let .Some(list) = streams.get_view(src_name) else {
                         fail pcg_err("PCG merge $id: unknown input node $src_name")
                     }
-                    for k in 0u64..list.len() {
+                    total_cap += list.len()
+                }
+                let out = Vec.with_capacity<PcgPoint>(min_u64(total_cap, MAX_PCG_POINTS))
+                for si in 0u64..inputs.len() {
+                    let src_name = inputs[si]
+                    let .Some(list) = take_or_clone_stream(mut streams, mut rem_uses, src_name) else {
+                        fail pcg_err("PCG merge $id: unknown input node $src_name")
+                    }
+                    for nxt in move list {
                         if out.len() >= MAX_PCG_POINTS { fail pcg_err("PCG merge $id: exceeds $MAX_PCG_POINTS points") }
-                        let nxt = list[k].clone_point()
                         nxt.slot = out.len().to_u32()
                         out.push(move nxt)
                     }
@@ -1012,32 +1079,45 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
 
             .SpawnPrefab { id, input, prefab, overrides, tags, max_instances } => {
                 sink_count += 1u64
-                let .Some(incoming) = streams.get_view(input) else {
+                let .Some(incoming) = take_or_clone_stream(mut streams, mut rem_uses, input) else {
                     fail pcg_err("PCG spawnPrefab $id: unknown input node $input")
                 }
                 if !project.prefabs.contains(prefab) && !project.prefab_trees.contains(prefab) {
                     fail pcg_err("PCG spawnPrefab $id: unknown prefab $prefab")
                 }
+                let in_len = incoming.len()
                 let cap = min_u64(max_instances ?? 512u64, MAX_PCG_SPAWNS)
-                let take_n = min_u64(incoming.len(), cap)
-                for pi in 0u64..take_n {
+                let take_n = min_u64(in_len, cap)
+                spawns.reserve(take_n)
+                let has_ovs = !overrides.is_empty()
+                let has_extra_tags = !tags.is_empty()
+                let taken: u64 = 0u64
+                for pt in move incoming {
+                    if taken >= take_n { break }
+                    taken += 1u64
                     if spawns.len() >= MAX_PCG_SPAWNS {
                         fail pcg_err("PCG graph exceeds $MAX_PCG_SPAWNS total spawned instances")
                     }
-                    let pt = incoming[pi]
-                    let merged_tags = Vec.with_capacity<str>(pt.tags.len() + tags.len())
-                    for ti in 0u64..pt.tags.len() { merged_tags.push(pt.tags[ti].clone()) }
-                    for ti in 0u64..tags.len() {
-                        if !str_vec_contains(merged_tags.view_of(), tags[ti]) { merged_tags.push(tags[ti].clone()) }
+                    let merged_tags = if !has_extra_tags {
+                        move pt.tags
+                    } else {
+                        let mt = move pt.tags
+                        for ti in 0u64..tags.len() {
+                            if !str_vec_contains(mt.view_of(), tags[ti]) { mt.push(tags[ti].clone()) }
+                        }
+                        move mt
                     }
                     min_x = pe_math.f32_min(min_x, pt.transform.translation[0u64])
                     min_z = pe_math.f32_min(min_z, pt.transform.translation[2u64])
                     max_x = pe_math.f32_max(max_x, pt.transform.translation[0u64])
                     max_z = pe_math.f32_max(max_z, pt.transform.translation[2u64])
                     let ovs = pe_codec.SortedMap.new<std.json.Value>()
-                    let ok = overrides.keys_cloned()
-                    for k in 0u64..ok.len() {
-                        if overrides.get_view(ok[k]) is .Some(val) { let _ = ovs.insert(ok[k].clone(), jclone(val)) }
+                    if has_ovs {
+                        for k in 0u64..overrides.len() {
+                            if overrides.key_at(k) is .Some(ok) && overrides.val_at_view(k) is .Some(val) {
+                                let _ = ovs.insert(ok.to_owned(), jclone(val))
+                            }
+                        }
                     }
                     spawns.push(PcgSpawn {
                         node_id: id.clone(), slot: pt.slot, variation: pt.variation,
@@ -1045,10 +1125,10 @@ pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<Authore
                     })
                 }
                 let rej = pe_codec.SortedMap.new<u64>()
-                if incoming.len() > take_n {
-                    let _ = rej.insert("maxInstances", incoming.len() - take_n)
+                if in_len > take_n {
+                    let _ = rej.insert("maxInstances", in_len - take_n)
                 }
-                let _ = stats.insert(id.clone(), PcgNodeStats { input: incoming.len(), output: take_n, rejected: move rej })
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: in_len, output: take_n, rejected: move rej })
                 let _ = streams.insert(id.clone(), Vec.new<PcgPoint>())
             }
         }

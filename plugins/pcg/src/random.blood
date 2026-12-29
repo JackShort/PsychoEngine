@@ -204,6 +204,90 @@ pub fn RandomStream.integer(mut s: RandomStream, min: i32, max: i32) -> i32 fail
     min
 }
 
+@derive(Copy, Eq)
+pub struct FastRng {
+    pub key: u64
+    pub cursor: u32
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn FastRng.word(mut s: FastRng) -> u64 fails { PcgError } {
+    if s.cursor == 0xffff_ffffu32 {
+        fail pcg_err("Random stream exhausted")
+    }
+    let i = s.cursor + 1u32
+    s.cursor = i
+    scramble(s.key + i.to_u64() * SPLITMIX_STEP)
+}
+
+@deterministic
+@inline
+pub fn FastRng.unit(mut s: FastRng) -> f64 fails { PcgError } {
+    let w = s.word()?
+    (w >> 11u64).to_f64() * (1.0 / 9_007_199_254_740_992.0)
+}
+
+@overflow(wrap)
+@deterministic
+pub fn FastRng.integer(mut s: FastRng, min: i32, max: i32) -> i32 fails { PcgError } {
+    if min > max {
+        fail pcg_err("Expected min ≤ max")
+    }
+    let n = (max.to_i64() - min.to_i64() + 1i64).to_u64()
+    let neg_n = 0u64 - n
+    let threshold = neg_n % n
+    while true {
+        let w = s.word()?
+        let (lo, hi) = mul_u64_wide(w, n)
+        if lo >= threshold {
+            return (min.to_i64() + hi.to_i64()).to_i32()
+        }
+    }
+    min
+}
+
+/// Zero-allocation bit-exact fork matching `RandomStream.fork(index)` byte-for-byte.
+@overflow(wrap)
+@deterministic
+pub fn RandomStream.fork_fast(s: RandomStream, index: u32) -> FastRng {
+    let fk = scramble(s.key ^ index.to_u64())
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let seed = s.state.seed
+    let buf: [u8; 42] = [
+        119u8, 111u8, 114u8, 108u8, 100u8, 46u8, 114u8, 97u8, 110u8, 100u8, 111u8, 109u8, 46u8, 118u8, 49u8, // "world.random.v1"
+        (seed & 0xffu32).to_u8(),
+        ((seed >> 8u32) & 0xffu32).to_u8(),
+        ((seed >> 16u32) & 0xffu32).to_u8(),
+        ((seed >> 24u32) & 0xffu32).to_u8(),
+        98u8, 114u8, 97u8, 110u8, 99u8, 104u8, 46u8, // "branch."
+        hex[(fk >> 60u64) & 0xfu64], hex[(fk >> 56u64) & 0xfu64],
+        hex[(fk >> 52u64) & 0xfu64], hex[(fk >> 48u64) & 0xfu64],
+        hex[(fk >> 44u64) & 0xfu64], hex[(fk >> 40u64) & 0xfu64],
+        hex[(fk >> 36u64) & 0xfu64], hex[(fk >> 32u64) & 0xfu64],
+        hex[(fk >> 28u64) & 0xfu64], hex[(fk >> 24u64) & 0xfu64],
+        hex[(fk >> 20u64) & 0xfu64], hex[(fk >> 16u64) & 0xfu64],
+        hex[(fk >> 12u64) & 0xfu64], hex[(fk >> 8u64) & 0xfu64],
+        hex[(fk >> 4u64) & 0xfu64], hex[fk & 0xfu64],
+    ]
+    let h = pe_codec.Blake3Hasher.new()
+    h.update(buf)
+    let digest = h.finish_bytes()
+    let key: u64 = digest[0u64].to_u64()
+        | (digest[1u64].to_u64() << 8u64)
+        | (digest[2u64].to_u64() << 16u64)
+        | (digest[3u64].to_u64() << 24u64)
+        | (digest[4u64].to_u64() << 32u64)
+        | (digest[5u64].to_u64() << 40u64)
+        | (digest[6u64].to_u64() << 48u64)
+        | (digest[7u64].to_u64() << 56u64)
+    FastRng { key, cursor: 0u32 }
+}
+
 @deterministic
 pub fn RandomStream.fork(s: RandomStream, index: u32) -> RandomStream {
     let key = scramble(s.key ^ index.to_u64())

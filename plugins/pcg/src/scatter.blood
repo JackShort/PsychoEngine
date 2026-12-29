@@ -810,10 +810,12 @@ priv fn Scatter.build_inner(
         .None => .None
     }
     let skip_paths = mask_filter.skips_roads()
+    let wt = t.to_world_eval()
+    let has_ocean = water_field.configured || water_field.disabled
     for idx in 0u64..s.count {
         std.fuel.charge(1u64)
         let slot = s.state.cursor + idx.to_u32()
-        let stream = root.fork(slot)
+        let stream = root.fork_fast(slot)
         let sc = (s.scale[0u64].to_f64() + (s.scale[1u64].to_f64() - s.scale[0u64].to_f64()) * stream.unit()?).to_f32()
         let yaw = f64_to_rad(s.yaw_degrees[0u64].to_f64() + (s.yaw_degrees[1u64].to_f64() - s.yaw_degrees[0u64].to_f64()) * stream.unit()?)
         let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
@@ -837,20 +839,27 @@ priv fn Scatter.build_inner(
                     result.rejected.spacing += 1u32; continue
                 }
             }
-            let height = if t.form == .Void { 0.0f32 } else { t.height(x, z) }
+            let height = if t.form == .Void { 0.0f32 } else { wt.height(x, z) }
             if s.height_range is .Some(hr) && (height < hr[0u64] || height > hr[1u64]) {
                 result.rejected.height += 1u32; continue
             }
-            if skip_paths && t.road(x, z) < 1.0f32 {
+            if skip_paths && wt.road(x, z) < 1.0f32 {
                 result.rejected.path += 1u32; continue
             }
             if s.max_water_depth is .Some(lim) {
-                if water_field.rest_height(t, water_y, x, z) is .Some(wh) && (wh - height > lim) {
+                let wh_opt: Option<f32> = if has_ocean {
+                    water_field.rest_height(t, water_y, x, z)
+                } else if wt.water_at(x, z) {
+                    .Some(water_y)
+                } else {
+                    .None
+                }
+                if wh_opt is .Some(wh) && (wh - height > lim) {
                     result.rejected.water += 1u32; continue
                 }
             }
             let normal = if (s.align_normal || floor_y is .Some(_)) && t.form != .Void {
-                t.normal(x, z).as_dvec3().normalize()
+                wt.normal(x, z).as_dvec3().normalize()
             } else {
                 pe_math.DVec3.unit_y()
             }

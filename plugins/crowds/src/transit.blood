@@ -70,6 +70,8 @@ pub struct District {
     pub zones: Vec<Zone>
     pub integrated: u32
     pub had_gpu_data: bool
+    /// Derived per-traveller max speed cache (rebuilt lazily on restore, never serialized in PECR).
+    pub ped_max_speed: Vec<f32> = Vec.new<f32>()
 }
 
 pub fn District.with_capacities(
@@ -117,11 +119,13 @@ pub fn District.clone_district(d: District) -> District {
     let lanes = Vec.with_capacity<Lane>(d.lanes.len()); lanes.append_copy(d.lanes)
     let arms = Vec.with_capacity<Arm>(d.arms.len()); arms.append_copy(d.arms)
     let zones = Vec.with_capacity<Zone>(d.zones.len()); zones.append_copy(d.zones)
+    let pms = Vec.with_capacity<f32>(d.ped_max_speed.len()); pms.append_copy(d.ped_max_speed)
     District {
         max_logical: d.max_logical, max_ambient: d.max_ambient, max_streams: d.max_streams
         base_id: d.base_id, header: d.header, balance: move balance, records: move records
         lanes: move lanes, n: d.n, ambient: d.ambient, paused: d.paused
         arms: move arms, zones: move zones, integrated: d.integrated, had_gpu_data: d.had_gpu_data
+        ped_max_speed: move pms
     }
 }
 
@@ -282,10 +286,15 @@ pub fn District.add_stream(
     let start_row = d.n.to_u64()
     let needed = start_row + count.to_u64()
     while d.records.len() < needed { d.records.push([0.0f32; 4]) }
+    while d.ped_max_speed.len() < needed { d.ped_max_speed.push(0.0f32) }
+    let speed_span = speed[1u64] - speed[0u64]
     for i in 0u32..count {
         let home = -((i / columns).to_f32()) * spacing[1u64]
-        let jitter = noise((first + i) ^ seed) * variability
-        d.records[start_row + i.to_u64()] = [home, 0.0f32, home + distance + jitter, 0.0f32]
+        let id = first + i
+        let jitter = noise(id ^ seed) * variability
+        let ridx = start_row + i.to_u64()
+        d.records[ridx] = [home, 0.0f32, home + distance + jitter, 0.0f32]
+        d.ped_max_speed[ridx] = speed[0u64] + speed_span * noise(seed ^ mul_271_wrap(id))
     }
     d.n = d.n + count
     ack_ok(first)
@@ -490,6 +499,22 @@ pub fn District.advance(mut d: District, tick: u32) {
         tick.to_f32(),
         active_streams.to_f32(),
     ]
+    if d.ped_max_speed.len() < d.n.to_u64() {
+        while d.ped_max_speed.len() < d.n.to_u64() { d.ped_max_speed.push(0.0f32) }
+        for li in 0u64..d.lanes.len() {
+            let l = d.lanes[li]
+            if l.n == 0u32 { continue }
+            let sp0 = l.speed[0u64]
+            let sp_span = l.speed[1u64] - sp0
+            for k in 0u32..l.n {
+                let id = l.first + k
+                let ridx = (id - d.base_id).to_u64()
+                if ridx < d.ped_max_speed.len() {
+                    d.ped_max_speed[ridx] = sp0 + sp_span * noise(l.seed ^ mul_271_wrap(id))
+                }
+            }
+        }
+    }
     for index in 0u64..d.lanes.len() {
         let l = d.lanes[index]
         if l.n == 0u32 { continue }
@@ -507,6 +532,7 @@ pub fn District.advance(mut d: District, tick: u32) {
         l.busiest = 0u32
         let gap = 2.0f32 * l.radius + 0.04f32
         let age = u32_sat_sub(tick, l.created)
+        let stop_rad = l.stop - l.radius
         for column in 0u32..l.columns {
             let lag = u32_min(district_phase(column, l.stride, age), age)
             l.age = u32_max(l.age, lag)
@@ -519,12 +545,13 @@ pub fn District.advance(mut d: District, tick: u32) {
             }
             let before = l.reached
             let dt = u32_min(l.stride, u32_max(age, 1u32)).to_f32() * DT
+            let dt_accel = dt * l.accel
             let upper: f32 = 1.0e8f32
             let i: u32 = column
             let backlog: u32 = 0u32
+            let base_off = (l.first - d.base_id).to_u64()
             while i < l.n {
-                let id = l.first + i
-                let rec_idx = (id - d.base_id).to_u64()
+                let rec_idx = base_off + i.to_u64()
                 let sample = d.records[rec_idx]
                 if sample[3u64] <= 0.0f32 {
                     l.updated = l.updated + 1u32
@@ -532,14 +559,13 @@ pub fn District.advance(mut d: District, tick: u32) {
                     let current = sample[0u64]
                     let goal = pe_math.f32_min(desired, upper)
                     if l.closed != 0u32 && current < l.stop {
-                        goal = pe_math.f32_min(goal, l.stop - l.radius)
+                        goal = pe_math.f32_min(goal, stop_rad)
                     }
                     if controlled && arm.grant == 0u32 && current <= arm.lo {
                         goal = pe_math.f32_min(goal, arm.lo)
                     }
-                    let max_speed = l.speed[0u64]
-                        + (l.speed[1u64] - l.speed[0u64]) * noise(l.seed ^ mul_271_wrap(id))
-                    let velocity = pe_math.f32_min(sample[1u64] + dt * l.accel, max_speed)
+                    let max_speed = d.ped_max_speed[rec_idx]
+                    let velocity = pe_math.f32_min(sample[1u64] + dt_accel, max_speed)
                     let advance = if d.paused != 0u32 {
                         0.0f32
                     } else {
@@ -592,12 +618,18 @@ pub fn District.build_gpu_packets(
 ) {
     let active = d.n.to_u64() + d.ambient.to_u64()
     out_district.clear()
-    out_draw_rows.clear()
-    if active == 0u64 { return }
+    if active == 0u64 {
+        out_draw_rows.clear()
+        return
+    }
 
     let active_streams = d.active_stream_count()
     let record_offset = DISTRICT_HEADER_ROWS + active_streams * STREAM_HEADER_ROWS
     let rec_count = u64_min(d.n.to_u64(), d.records.len())
+    let needed_rows = record_offset + rec_count
+    if out_district.cap() < needed_rows {
+        out_district.reserve(needed_rows - out_district.len())
+    }
 
     out_district.push([
         d.n.to_f32(),
@@ -629,13 +661,23 @@ pub fn District.build_gpu_packets(
         ])
     }
 
-    for i in 0u64..rec_count {
-        out_district.push(d.records[i])
+    if rec_count == d.records.len() {
+        out_district.append_copy(d.records)
+    } else {
+        for i in 0u64..rec_count {
+            out_district.push(d.records[i])
+        }
     }
 
     let used = (active + DRAW_LAYERS - 1u64) / DRAW_LAYERS
-    for i in 0u64..used {
-        out_draw_rows.push(i.to_u32())
+    if out_draw_rows.len() != used {
+        out_draw_rows.clear()
+        if out_draw_rows.cap() < used {
+            out_draw_rows.reserve(used)
+        }
+        for i in 0u64..used {
+            out_draw_rows.push(i.to_u32())
+        }
     }
 }
 

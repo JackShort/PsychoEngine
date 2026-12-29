@@ -637,7 +637,7 @@ priv fn sort_key_indices(mut order: Vec<u64>, keys: [str]) {
     }
 }
 
-priv fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+pub fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
     let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
     match v {
         .Null => out.push_str("null")
@@ -692,6 +692,12 @@ priv fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
 
 pub fn jencode_canonical(v: std.json.Value) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64)
+    push_json_canonical(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn jencode_canonical_cap(v: std.json.Value, cap: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(cap)
     push_json_canonical(mut out, v)
     std.text.from_utf8_lossy(out.view_of())
 }
@@ -807,7 +813,30 @@ pub fn jremove(obj: std.json.Value, key: str) -> std.json.Value {
 }
 
 pub fn jhas(obj: std.json.Value, key: str) -> bool {
-    jget(obj, key) is .Some(_)
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn jget_is_null(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { values[found.to_u64()] is .Null } else { true }
+        }
+        _ => true
+    }
 }
 
 pub fn j_as_str(v: std.json.Value) -> Option<str> {
@@ -867,11 +896,31 @@ pub fn j_as_u64(v: std.json.Value) -> Option<u64> {
 }
 
 pub fn jget_str(obj: std.json.Value, key: str) -> Option<str> {
-    match jget(obj, key) { .Some(v) => j_as_str(v), .None => .None }
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { j_as_str(values[found.to_u64()]) } else { .None }
+        }
+        _ => .None
+    }
 }
 
 pub fn jget_bool(obj: std.json.Value, key: str) -> Option<bool> {
-    match jget(obj, key) { .Some(v) => j_as_bool(v), .None => .None }
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { j_as_bool(values[found.to_u64()]) } else { .None }
+        }
+        _ => .None
+    }
 }
 
 pub fn jget_flag(obj: std.json.Value, key: str) -> bool {
@@ -879,19 +928,39 @@ pub fn jget_flag(obj: std.json.Value, key: str) -> bool {
 }
 
 pub fn jget_f64(obj: std.json.Value, key: str) -> Option<f64> {
-    match jget(obj, key) { .Some(v) => j_as_f64(v), .None => .None }
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { j_as_f64(values[found.to_u64()]) } else { .None }
+        }
+        _ => .None
+    }
 }
 
 pub fn jget_f32(obj: std.json.Value, key: str) -> Option<f32> {
-    match jget(obj, key) { .Some(v) => j_as_f32(v), .None => .None }
+    match jget_f64(obj, key) { .Some(x) => .Some(x.to_f32()), .None => .None }
 }
 
 pub fn jget_i64(obj: std.json.Value, key: str) -> Option<i64> {
-    match jget(obj, key) { .Some(v) => j_as_i64(v), .None => .None }
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { j_as_i64(values[found.to_u64()]) } else { .None }
+        }
+        _ => .None
+    }
 }
 
 pub fn jget_u64(obj: std.json.Value, key: str) -> Option<u64> {
-    match jget(obj, key) { .Some(v) => j_as_u64(v), .None => .None }
+    match jget_i64(obj, key) { .Some(x) => if x >= 0i64 { .Some(x.to_u64()) } else { .None }, .None => .None }
 }
 
 pub fn j_as_vec2_f32(v: std.json.Value) -> Option<[f32; 2]> {

@@ -39,11 +39,96 @@ pub fn Transform.at(x: f32, y: f32, z: f32) -> Transform {
 }
 
 pub fn Transform.to_json(t: Transform) -> std.json.Value {
-    let o = JObj.new()
-    o.put("translation", jvec3(t.translation))
-    o.put("rotation", jvec4(t.rotation))
-    o.put("scale", jvec3(t.scale))
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("rotation", jvec4(t.rotation))
+    o.push_unique("scale", jvec3(t.scale))
+    o.push_unique("translation", jvec3(t.translation))
     o.build()
+}
+
+pub fn push_f32_canonical(mut out: std.bytes.Bytes, v: f32) {
+    if v == 0.0f32 {
+        out.push_str("0.0")
+    } else if v == 1.0f32 {
+        out.push_str("1.0")
+    } else if v == -1.0f32 {
+        out.push_str("-1.0")
+    } else if !std.f32.is_finite(v) {
+        out.push_str("null")
+    } else {
+        out.push_str(pe_codec.fmt_f32_shortest(canonical_f32(v)))
+    }
+}
+
+pub fn push_vec2_canonical(mut out: std.bytes.Bytes, v: [f32; 2]) {
+    out.push_byte(91u8)
+    push_f32_canonical(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[1u64])
+    out.push_byte(93u8)
+}
+
+pub fn push_vec3_canonical(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    out.push_byte(91u8)
+    if v[0u64] == v[1u64] && v[1u64] == v[2u64] && std.f32.is_finite(v[0u64]) && v[0u64] != 0.0f32 && v[0u64] != 1.0f32 && v[0u64] != -1.0f32 {
+        let s = pe_codec.fmt_f32_shortest(canonical_f32(v[0u64]))
+        out.push_str(s); out.push_byte(44u8); out.push_str(s); out.push_byte(44u8); out.push_str(s)
+    } else {
+        push_f32_canonical(mut out, v[0u64])
+        out.push_byte(44u8)
+        push_f32_canonical(mut out, v[1u64])
+        out.push_byte(44u8)
+        push_f32_canonical(mut out, v[2u64])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn push_vec4_canonical(mut out: std.bytes.Bytes, v: [f32; 4]) {
+    out.push_byte(91u8)
+    push_f32_canonical(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[1u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[2u64])
+    out.push_byte(44u8)
+    push_f32_canonical(mut out, v[3u64])
+    out.push_byte(93u8)
+}
+
+pub fn push_jstr_canonical(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+pub fn push_str_list_canonical(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_jstr_canonical(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn push_transform_canonical(mut out: std.bytes.Bytes, t: Transform) {
+    out.push_byte(123u8)
+    let first = true
+    if t.rotation != UNIT_QUAT_F32 {
+        out.push_str("\"rotation\":")
+        push_vec4_canonical(mut out, t.rotation)
+        first = false
+    }
+    if t.scale != [1.0f32, 1.0f32, 1.0f32] {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"scale\":")
+        push_vec3_canonical(mut out, t.scale)
+        first = false
+    }
+    if t.translation != [0.0f32, 0.0f32, 0.0f32] {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"translation\":")
+        push_vec3_canonical(mut out, t.translation)
+    }
+    out.push_byte(125u8)
 }
 
 pub fn Transform.from_json(v: std.json.Value) -> Transform fails { PcgError } {
@@ -863,24 +948,68 @@ pub fn Terrain.from_world(wt: world.Terrain) -> Terrain {
     t
 }
 
+/// Converts `pe_pcg.Terrain` to `world.Terrain` for geometry/height/normal/road/water
+/// evaluation (skips color hex parsing which has zero effect on elevation or hydrology).
+pub fn Terrain.to_world_eval(t: Terrain) -> world.Terrain {
+    let wt = world.Terrain.default()
+    wt.form = match t.form {
+        .Flat => .Flat
+        .Hills => .Hills
+        .Island => .Island
+        .Valley => .Valley
+        .Void => .Void
+    }
+    wt.water = match t.water {
+        .Dry => .Dry
+        .Sea => .Sea
+        .River => .River
+    }
+    wt.seed = t.seed
+    wt.elevation = t.elevation
+    wt.relief = t.relief
+    wt.wavelength = t.wavelength
+    wt.center = t.center
+    wt.radius = t.radius
+    wt.shore = t.shore
+    wt.max_grade = t.max_grade
+    wt.wade_depth = t.wade_depth
+    for i in 0u64..t.paths.len() {
+        let pts = Vec.with_capacity<[f32; 2]>(t.paths[i].points.len())
+        for k in 0u64..t.paths[i].points.len() { pts.push(t.paths[i].points[k]) }
+        wt.paths.push(world.Trail { points: move pts, width: t.paths[i].width })
+    }
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        wt.brushes.push(world.Brush { center: b.center, radius: b.radius, core: b.core, add: b.add, level: b.level })
+    }
+    if t.field is .Some(f) {
+        let cm = Vec.with_capacity<i16>(f.cm.len())
+        for i in 0u64..f.cm.len() { cm.push(f.cm[i]) }
+        wt.field = .Some(world.HeightField {
+            columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm,
+        })
+    }
+    wt
+}
+
 @deterministic
 pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
-    t.to_world().height(x, z)
+    t.to_world_eval().height(x, z)
 }
 
 @deterministic
 pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
-    t.to_world().normal(x, z)
+    t.to_world_eval().normal(x, z)
 }
 
 @deterministic
 pub fn Terrain.road(t: Terrain, x: f32, z: f32) -> f32 {
-    t.to_world().road(x, z)
+    t.to_world_eval().road(x, z)
 }
 
 @deterministic
 pub fn Terrain.water_at(t: Terrain, x: f32, z: f32) -> bool {
-    t.to_world().water_at(x, z)
+    t.to_world_eval().water_at(x, z)
 }
 
 @deterministic
@@ -1911,11 +2040,21 @@ pub fn ShadingSpec.from_json(v: std.json.Value) -> ShadingSpec fails { PcgError 
 }
 
 pub fn ShadingSpec.to_json(s: ShadingSpec) -> std.json.Value {
-    let o = JObj.new()
-    o.put("family", jstr(ShadingSpec.family_name(s.family)))
-    o.put("weight", jf32(s.weight))
-    o.put("roughness", jf32(s.roughness))
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("family", jstr(ShadingSpec.family_name(s.family)))
+    o.push_unique("roughness", jf32(s.roughness))
+    o.push_unique("weight", jf32(s.weight))
     o.build()
+}
+
+pub fn push_shading_canonical(mut out: std.bytes.Bytes, s: ShadingSpec) {
+    out.push_str("{\"family\":")
+    push_jstr_canonical(mut out, ShadingSpec.family_name(s.family))
+    out.push_str(",\"roughness\":")
+    push_f32_canonical(mut out, s.roughness)
+    out.push_str(",\"weight\":")
+    push_f32_canonical(mut out, s.weight)
+    out.push_byte(125u8)
 }
 
 @derive(Eq)
@@ -1949,8 +2088,8 @@ pub fn Visual.default() -> Visual {
         translation: [0.0f32, 0.0f32, 0.0f32]
         rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
         scale: [1.0f32, 1.0f32, 1.0f32]
-        color: "#cccccc"
-        roughness: 0.7f32
+        color: "#ffffff"
+        roughness: 0.55f32
         metallic: 0.0f32
         opacity: 1.0f32
         emission: 0.0f32
@@ -2021,44 +2160,138 @@ pub fn Visual.validate(v: Visual) fails { PcgError } {
 }
 
 pub fn Visual.to_json(v: Visual) -> std.json.Value {
-    let o = JObj.new()
-    o.put("kind", jstr(v.kind))
-    o.put("size", jvec3(v.size))
-    o.put("translation", jvec3(v.translation))
-    o.put("rotation", jvec4(v.rotation))
-    o.put("scale", jvec3(v.scale))
-    o.put("color", jstr(v.color))
-    o.put("roughness", jf32(v.roughness))
-    o.put("metallic", jf32(v.metallic))
-    o.put("opacity", jf32(v.opacity))
-    o.put("emission", jf32(v.emission))
-    o.put("castsShadow", jbool(v.casts_shadow))
-    if v.shading is .Some(sh) { o.put("shading", sh.to_json()) }
-    if v.material is .Some(m) { o.put("material", jstr(m)) }
-    if v.uv_meters is .Some(u) { o.put("uvMeters", jvec2(u)) }
-    if v.asset is .Some(a) { o.put("asset", jstr(a)) }
-    if !v.positions.is_empty() {
-        let ps = Vec.with_capacity<std.json.Value>(v.positions.len())
-        for i in 0u64..v.positions.len() { ps.push(jvec3(v.positions[i])) }
-        o.put("positions", jlist(move ps))
-    }
+    let o = JObj.with_capacity(8u64)
+    if v.asset is .Some(a) { o.push_unique("asset", jstr(a)) }
+    if !v.casts_shadow { o.push_unique("castsShadow", jbool(false)) }
+    if v.color != "#ffffff" { o.push_unique("color", jstr(v.color)) }
+    if v.emission != 0.0f32 { o.push_unique("emission", jf32(v.emission)) }
+    if !v.indices.is_empty() { o.push_unique("indices", ju32_list(v.indices.view_of())) }
+    o.push_unique("kind", jstr(v.kind))
+    if v.material is .Some(m) { o.push_unique("material", jstr(m)) }
+    if v.metallic != 0.0f32 { o.push_unique("metallic", jf32(v.metallic)) }
     if !v.normals.is_empty() {
         let ns = Vec.with_capacity<std.json.Value>(v.normals.len())
         for i in 0u64..v.normals.len() { ns.push(jvec3(v.normals[i])) }
-        o.put("normals", jlist(move ns))
+        o.push_unique("normals", jlist(move ns))
     }
-    if !v.uv.is_empty() {
-        let us = Vec.with_capacity<std.json.Value>(v.uv.len())
-        for i in 0u64..v.uv.len() { us.push(jvec2(v.uv[i])) }
-        o.put("uv", jlist(move us))
-    }
-    if !v.indices.is_empty() { o.put("indices", ju32_list(v.indices.view_of())) }
+    if v.opacity != 1.0f32 { o.push_unique("opacity", jf32(v.opacity)) }
     if !v.parts.is_empty() {
         let ps = Vec.with_capacity<std.json.Value>(v.parts.len())
         for i in 0u64..v.parts.len() { ps.push(v.parts[i].to_json()) }
-        o.put("parts", jlist(move ps))
+        o.push_unique("parts", jlist(move ps))
     }
+    if !v.positions.is_empty() {
+        let ps = Vec.with_capacity<std.json.Value>(v.positions.len())
+        for i in 0u64..v.positions.len() { ps.push(jvec3(v.positions[i])) }
+        o.push_unique("positions", jlist(move ps))
+    }
+    if v.rotation != UNIT_QUAT_F32 { o.push_unique("rotation", jvec4(v.rotation)) }
+    if v.roughness != 0.55f32 { o.push_unique("roughness", jf32(v.roughness)) }
+    if v.scale != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("scale", jvec3(v.scale)) }
+    if v.shading is .Some(sh) { o.push_unique("shading", sh.to_json()) }
+    if v.size != [1.0f32, 1.0f32, 1.0f32] { o.push_unique("size", jvec3(v.size)) }
+    if v.translation != [0.0f32, 0.0f32, 0.0f32] { o.push_unique("translation", jvec3(v.translation)) }
+    if !v.uv.is_empty() {
+        let us = Vec.with_capacity<std.json.Value>(v.uv.len())
+        for i in 0u64..v.uv.len() { us.push(jvec2(v.uv[i])) }
+        o.push_unique("uv", jlist(move us))
+    }
+    if v.uv_meters is .Some(u) { o.push_unique("uvMeters", jvec2(u)) }
     o.build()
+}
+
+pub fn push_visual_canonical(mut out: std.bytes.Bytes, v: Visual) {
+    out.push_byte(123u8)
+    let first = true
+    if v.asset is .Some(a) {
+        out.push_str("\"asset\":"); push_jstr_canonical(mut out, a); first = false
+    }
+    if !v.casts_shadow {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"castsShadow\":false"); first = false
+    }
+    if v.color != "#ffffff" {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"color\":"); push_jstr_canonical(mut out, v.color); first = false
+    }
+    if v.emission != 0.0f32 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"emission\":"); push_f32_canonical(mut out, v.emission); first = false
+    }
+    if !v.indices.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"indices\":[")
+        for i in 0u64..v.indices.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("${v.indices[i]}")
+        }
+        out.push_byte(93u8); first = false
+    }
+    if !first { out.push_byte(44u8) }
+    out.push_str("\"kind\":"); push_jstr_canonical(mut out, v.kind)
+    if v.material is .Some(m) {
+        out.push_str(",\"material\":"); push_jstr_canonical(mut out, m)
+    }
+    if v.metallic != 0.0f32 {
+        out.push_str(",\"metallic\":"); push_f32_canonical(mut out, v.metallic)
+    }
+    if !v.normals.is_empty() {
+        out.push_str(",\"normals\":[")
+        for i in 0u64..v.normals.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_vec3_canonical(mut out, v.normals[i])
+        }
+        out.push_byte(93u8)
+    }
+    if v.opacity != 1.0f32 {
+        out.push_str(",\"opacity\":"); push_f32_canonical(mut out, v.opacity)
+    }
+    if !v.parts.is_empty() {
+        out.push_str(",\"parts\":[")
+        for i in 0u64..v.parts.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_visual_canonical(mut out, v.parts[i])
+        }
+        out.push_byte(93u8)
+    }
+    if !v.positions.is_empty() {
+        out.push_str(",\"positions\":[")
+        for i in 0u64..v.positions.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_vec3_canonical(mut out, v.positions[i])
+        }
+        out.push_byte(93u8)
+    }
+    if v.rotation != UNIT_QUAT_F32 {
+        out.push_str(",\"rotation\":"); push_vec4_canonical(mut out, v.rotation)
+    }
+    if v.roughness != 0.55f32 {
+        out.push_str(",\"roughness\":"); push_f32_canonical(mut out, v.roughness)
+    }
+    if v.scale != [1.0f32, 1.0f32, 1.0f32] {
+        out.push_str(",\"scale\":"); push_vec3_canonical(mut out, v.scale)
+    }
+    if v.shading is .Some(sh) {
+        out.push_str(",\"shading\":"); push_shading_canonical(mut out, sh)
+    }
+    if v.size != [1.0f32, 1.0f32, 1.0f32] {
+        out.push_str(",\"size\":"); push_vec3_canonical(mut out, v.size)
+    }
+    if v.translation != [0.0f32, 0.0f32, 0.0f32] {
+        out.push_str(",\"translation\":"); push_vec3_canonical(mut out, v.translation)
+    }
+    if !v.uv.is_empty() {
+        out.push_str(",\"uv\":[")
+        for i in 0u64..v.uv.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_vec2_canonical(mut out, v.uv[i])
+        }
+        out.push_byte(93u8)
+    }
+    if v.uv_meters is .Some(u) {
+        out.push_str(",\"uvMeters\":"); push_vec2_canonical(mut out, u)
+    }
+    out.push_byte(125u8)
 }
 
 pub fn Visual.from_json(v: std.json.Value) -> Visual fails { PcgError } {
@@ -2136,11 +2369,21 @@ pub fn Light.clone_light(l: Light) -> Light {
 }
 
 pub fn Light.to_json(l: Light) -> std.json.Value {
-    let o = JObj.new()
-    o.put("color", jstr(l.color))
-    o.put("lumens", jf32(l.lumens))
-    o.put("radius", jf32(l.radius))
+    let o = JObj.with_capacity(3u64)
+    o.push_unique("color", jstr(l.color))
+    o.push_unique("lumens", jf32(l.lumens))
+    o.push_unique("radius", jf32(l.radius))
     o.build()
+}
+
+pub fn push_light_canonical(mut out: std.bytes.Bytes, l: Light) {
+    out.push_str("{\"color\":")
+    push_jstr_canonical(mut out, l.color)
+    out.push_str(",\"lumens\":")
+    push_f32_canonical(mut out, l.lumens)
+    out.push_str(",\"radius\":")
+    push_f32_canonical(mut out, l.radius)
+    out.push_byte(125u8)
 }
 
 pub fn Light.from_json(v: std.json.Value) -> Light fails { PcgError } {
@@ -2191,18 +2434,44 @@ pub fn Components.clone_components(c: Components) -> Components {
 }
 
 pub fn Components.to_json(c: Components) -> std.json.Value {
-    let o = JObj.new()
-    o.put("Transform", c.transform.to_json())
-    if c.visual is .Some(v) { o.put("Visual", v.to_json()) }
-    if c.body is .Some(b) { o.put("Body", b.to_json()) }
-    if c.light is .Some(l) { o.put("Light", l.to_json()) }
+    let o = JObj.with_capacity(6u64)
+    if c.body is .Some(b) { o.push_unique("Body", b.to_json()) }
+    if c.has_camera { o.push_unique("Camera", jobj_empty()) }
+    if c.light is .Some(l) { o.push_unique("Light", l.to_json()) }
     if c.prop is .Some(p) {
-        let po = JObj.new()
-        po.put("variant", ju32(p.variant))
-        o.put("Prop", po.build())
+        let po = JObj.with_capacity(1u64)
+        po.push_unique("variant", ju32(p.variant))
+        o.push_unique("Prop", po.build())
     }
-    if c.has_camera { o.put("Camera", jobj_empty()) }
+    o.push_unique("Transform", c.transform.to_json())
+    if c.visual is .Some(v) { o.push_unique("Visual", v.to_json()) }
     o.build()
+}
+
+pub fn push_components_canonical(mut out: std.bytes.Bytes, c: Components) {
+    out.push_byte(123u8)
+    let first = true
+    if c.body is .Some(b) {
+        out.push_str("\"Body\":"); push_json_canonical(mut out, b.to_json()); first = false
+    }
+    if c.has_camera {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Camera\":{}"); first = false
+    }
+    if c.light is .Some(l) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Light\":"); push_light_canonical(mut out, l); first = false
+    }
+    if c.prop is .Some(p) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"Prop\":{\"variant\":${p.variant}}"); first = false
+    }
+    if !first { out.push_byte(44u8) }
+    out.push_str("\"Transform\":"); push_transform_canonical(mut out, c.transform)
+    if c.visual is .Some(v) {
+        out.push_str(",\"Visual\":"); push_visual_canonical(mut out, v)
+    }
+    out.push_byte(125u8)
 }
 
 pub fn Components.from_json(v: std.json.Value) -> Components fails { PcgError } {
@@ -2292,13 +2561,51 @@ pub fn Entity.has_tag(e: Entity, tag: str) -> bool {
 }
 
 pub fn Entity.to_json(e: Entity) -> std.json.Value {
-    let o = JObj.new()
-    o.put("id", jstr(e.id))
-    o.put("name", jstr(e.name))
-    if e.parent is .Some(p) { o.put("parent", jstr(p)) }
-    o.put("tags", jstr_list(e.tags.view_of()))
-    o.put("components", e.components.to_json())
+    let o = JObj.with_capacity(5u64)
+    o.push_unique("components", e.components.to_json())
+    o.push_unique("id", jstr(e.id))
+    o.push_unique("name", jstr(e.name))
+    if e.parent is .Some(p) { o.push_unique("parent", jstr(p)) }
+    o.push_unique("tags", jstr_list(e.tags.view_of()))
     o.build()
+}
+
+pub fn push_entity_canonical(mut out: std.bytes.Bytes, e: Entity) {
+    out.push_str("{\"components\":")
+    push_components_canonical(mut out, e.components)
+    out.push_str(",\"id\":")
+    push_jstr_canonical(mut out, e.id)
+    out.push_str(",\"name\":")
+    push_jstr_canonical(mut out, e.name)
+    if e.parent is .Some(p) {
+        out.push_str(",\"parent\":")
+        push_jstr_canonical(mut out, p)
+    }
+    out.push_str(",\"tags\":")
+    push_str_list_canonical(mut out, e.tags.view_of())
+    out.push_byte(125u8)
+}
+
+pub fn encode_entity_canonical(e: Entity) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    push_entity_canonical(mut out, e)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn entity_has_large_buffers(e: Entity) -> bool {
+    if e.components.visual is .Some(v) {
+        if !v.positions.is_empty() || !v.normals.is_empty() || !v.uv.is_empty() || !v.indices.is_empty() || !v.parts.is_empty() {
+            return true
+        }
+    }
+    if e.components.body is .Some(b) {
+        if !b.uvs.is_empty() || !b.triangle_surfaces.is_empty() || !b.triangle_sections.is_empty() { return true }
+        match b.shape {
+            .Convex { .. } | .Mesh { .. } | .Compound { .. } => return true
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn Entity.from_json(v: std.json.Value) -> Entity fails { PcgError } {
@@ -2474,6 +2781,95 @@ pub fn PrefabNode.to_json(n: PrefabNode) -> std.json.Value {
     o.build()
 }
 
+pub fn push_prefab_node_canonical(mut out: std.bytes.Bytes, n: PrefabNode) {
+    out.push_byte(123u8)
+    let first = true
+    if n.at is .Some(a) {
+        out.push_str("\"at\":"); push_vec3_canonical(mut out, a); first = false
+    }
+    if !n.children.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"children\":{")
+        for i in 0u64..n.children.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if n.children.key_at(i) is .Some(ck) && n.children.val_at_view(i) is .Some(cv) {
+                push_jstr_canonical(mut out, ck.to_owned())
+                out.push_byte(58u8)
+                push_prefab_node_canonical(mut out, cv)
+            }
+        }
+        out.push_byte(125u8); first = false
+    }
+    if n.components is .Some(c) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"components\":"); push_components_canonical(mut out, c); first = false
+    }
+    if n.name is .Some(s) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"name\":"); push_jstr_canonical(mut out, s); first = false
+    }
+    if !n.overrides.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"overrides\":{")
+        for i in 0u64..n.overrides.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if n.overrides.key_at(i) is .Some(ok) && n.overrides.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                push_json_canonical(mut out, ov)
+            }
+        }
+        out.push_byte(125u8); first = false
+    }
+    if n.prefab is .Some(s) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"prefab\":"); push_jstr_canonical(mut out, s); first = false
+    }
+    if n.rotation is .Some(r) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"rotation\":"); push_vec4_canonical(mut out, r); first = false
+    }
+    if n.scale is .Some(s) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"scale\":"); push_vec3_canonical(mut out, s); first = false
+    }
+    if !n.tags.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"tags\":"); push_str_list_canonical(mut out, n.tags.view_of())
+    }
+    out.push_byte(125u8)
+}
+
+pub fn push_prefab_tree_canonical(mut out: std.bytes.Bytes, t: PrefabTree) {
+    out.push_str("{\"tree\":{")
+    let first = true
+    if !t.children.is_empty() {
+        out.push_str("\"children\":{")
+        for i in 0u64..t.children.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if t.children.key_at(i) is .Some(ck) && t.children.val_at_view(i) is .Some(cv) {
+                push_jstr_canonical(mut out, ck.to_owned())
+                out.push_byte(58u8)
+                push_prefab_node_canonical(mut out, cv)
+            }
+        }
+        out.push_byte(125u8); first = false
+    }
+    if t.components is .Some(c) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"components\":"); push_components_canonical(mut out, c); first = false
+    }
+    if t.name is .Some(s) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"name\":"); push_jstr_canonical(mut out, s); first = false
+    }
+    if !t.tags.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"tags\":"); push_str_list_canonical(mut out, t.tags.view_of())
+    }
+    out.push_str("}}")
+}
+
 pub fn PrefabTree.to_scene_json(t: PrefabTree) -> std.json.Value {
     let inner = JObj.new()
     if t.name is .Some(s) { inner.put("name", jstr(s)) }
@@ -2517,11 +2913,70 @@ pub struct InstanceRecord {
     pub original: Option<std.json.Value> = .None
     pub originals: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
     pub overrides: pe_codec.SortedMap<std.json.Value> = pe_codec.SortedMap.new<std.json.Value>()
+    pub original_raw: Option<str> = .None
+    pub originals_raw: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+}
+
+pub fn push_instance_record_canonical(mut out: std.bytes.Bytes, r: InstanceRecord) {
+    out.push_str("{\"nodes\":{")
+    for i in 0u64..r.node_ids.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
+            push_jstr_canonical(mut out, nk.to_owned())
+            out.push_byte(58u8)
+            push_jstr_canonical(mut out, eid.to_owned())
+        }
+    }
+    out.push_str("},\"original\":")
+    if r.original_raw is .Some(raw) {
+        out.push_str(raw)
+    } else if r.original is .Some(orig) {
+        push_json_canonical(mut out, orig)
+    } else {
+        out.push_str("{}")
+    }
+    if !r.originals_raw.is_empty() {
+        out.push_str(",\"originals\":{")
+        for i in 0u64..r.originals_raw.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                out.push_str(ov.to_owned())
+            }
+        }
+        out.push_byte(125u8)
+    } else if !r.originals.is_empty() {
+        out.push_str(",\"originals\":{")
+        for i in 0u64..r.originals.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                push_json_canonical(mut out, ov)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    if !r.overrides.is_empty() {
+        out.push_str(",\"overrides\":{")
+        for i in 0u64..r.overrides.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if r.overrides.key_at(i) is .Some(ok) && r.overrides.val_at_view(i) is .Some(ov) {
+                push_jstr_canonical(mut out, ok.to_owned())
+                out.push_byte(58u8)
+                push_json_canonical(mut out, ov)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str(",\"prefab\":")
+    push_jstr_canonical(mut out, r.prefab)
+    out.push_byte(125u8)
 }
 
 pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
     let o = JObj.with_capacity(5u64)
-    o.push_unique("prefab", jstr(r.prefab))
     let ns = JObj.with_capacity(r.node_ids.len())
     for i in 0u64..r.node_ids.len() {
         if r.node_ids.key_at(i) is .Some(nk) && r.node_ids.val_at_view(i) is .Some(eid) {
@@ -2529,11 +2984,24 @@ pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
         }
     }
     o.push_unique("nodes", ns.build())
-    match r.original {
-        .Some(orig) => o.push_unique("original", jclone(orig))
-        .None => o.push_unique("original", jobj_empty())
+    if r.original_raw is .Some(raw) {
+        let parsed = match try parse_json_str(raw) { .Ok(v) => v, .Err(_) => jobj_empty() }
+        o.push_unique("original", move parsed)
+    } else if r.original is .Some(orig) {
+        o.push_unique("original", jclone(orig))
+    } else {
+        o.push_unique("original", jobj_empty())
     }
-    if !r.originals.is_empty() {
+    if !r.originals_raw.is_empty() {
+        let os = JObj.with_capacity(r.originals_raw.len())
+        for i in 0u64..r.originals_raw.len() {
+            if r.originals_raw.key_at(i) is .Some(ok) && r.originals_raw.val_at_view(i) is .Some(ov) {
+                let parsed = match try parse_json_str(ov.to_owned()) { .Ok(v) => v, .Err(_) => jobj_empty() }
+                os.push_unique(ok.to_owned(), move parsed)
+            }
+        }
+        o.push_unique("originals", os.build())
+    } else if !r.originals.is_empty() {
         let os = JObj.with_capacity(r.originals.len())
         for i in 0u64..r.originals.len() {
             if r.originals.key_at(i) is .Some(ok) && r.originals.val_at_view(i) is .Some(ov) {
@@ -2551,6 +3019,7 @@ pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
         }
         o.push_unique("overrides", ovs.build())
     }
+    o.push_unique("prefab", jstr(r.prefab))
     o.build()
 }
 
@@ -2620,6 +3089,9 @@ pub struct PcgProject {
     pub mesh_terrain: MeshTerrainMode
     pub plugin_configs: pe_codec.SortedMap<std.json.Value>
     pub ocean_water: OceanWaterField
+    pub fast_raw_out: bool = false
+    pub raw_recipes: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    pub raw_entity_cache: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
 }
 
 pub fn PcgProject.blank() -> PcgProject {
@@ -2706,6 +3178,14 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
                 }
             }
             let orig_c: Option<std.json.Value> = match ir.original { .Some(v) => .Some(jclone(v)), .None => .None }
+            let orig_raw_c: Option<str> = match ir.original_raw { .Some(s) => .Some(s.clone()), .None => .None }
+            let orks = Vec.with_capacity<str>(ir.originals_raw.len())
+            let orvs = Vec.with_capacity<str>(ir.originals_raw.len())
+            for j in 0u64..ir.originals_raw.len() {
+                if ir.originals_raw.key_at(j) is .Some(ok) && ir.originals_raw.val_at_view(j) is .Some(ov) {
+                    orks.push(ok.to_owned()); orvs.push(ov.to_owned())
+                }
+            }
             ikeys.push(ik.to_owned())
             ivals.push(InstanceRecord {
                 prefab: ir.prefab.clone(),
@@ -2713,6 +3193,8 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
                 original: move orig_c,
                 originals: pe_codec.SortedMap.from_sorted(move oks, move ovs),
                 overrides: pe_codec.SortedMap.from_sorted(move vks, move vvs),
+                original_raw: move orig_raw_c,
+                originals_raw: pe_codec.SortedMap.from_sorted(move orks, move orvs),
             })
         }
     }

@@ -317,9 +317,28 @@ pub fn FlowField.new(node_count: u64) -> FlowField {
     }
 }
 
-pub fn FlowField.empty() -> FlowField { FlowField.new(0u64) }
+pub fn FlowField.empty() -> FlowField {
+    FlowField {
+        goal: 0u32, profile: 0u32, region_id: 0u32, policy: 0u32, allow: 0u32
+        radius: 0.0f32, budget: 8u32, interval: 0u32, smoothing: 0.4f32
+        penalty: 0.0f32, threshold: 0.12f32, start: 0u32, status: 0u32
+        revision: 0u32, hits: 0u32, invalidations: 0u32, expansions: 0u32
+        work: 0u32, visits: 0u32
+        dist: Vec.new<f32>(), link: Vec.new<u32>(), done: Vec.new<u8>()
+        density: Vec.new<f32>(), prior: Vec.new<u32>()
+        heap: Vec.new<HeapItem>(), heap_valid: false, heap_can_reopen: false
+        inc_dirty: false, dirty_nodes: Vec.new<u32>(), reopen_nodes: Vec.new<u32>()
+        macro_valid: false, macro_dist: Vec.new<f32>(), macro_next: Vec.new<u32>()
+        macro_portal_edge: Vec.new<u32>(), tile_state: Vec.new<u8>()
+        local_dist: Vec.new<f32>(), local_link: Vec.new<u32>(), local_done: Vec.new<u8>()
+        macro_expansions: 0u32, dirty_tiles_rebuilt: 0u32, local_tiles_solved: 0u32
+    }
+}
 
 pub fn FlowField.clone_field(f: FlowField) -> FlowField {
+    if f.goal == 0u32 && f.dist.is_empty() && f.heap.is_empty() && !f.macro_valid {
+        return FlowField.empty()
+    }
     let dist = Vec.with_capacity<f32>(f.dist.len()); dist.append_copy(f.dist)
     let link = Vec.with_capacity<u32>(f.link.len()); link.append_copy(f.link)
     let done = Vec.with_capacity<u8>(f.done.len()); done.append_copy(f.done)
@@ -476,14 +495,6 @@ pub fn Planner.with_capacities(
     max_fields: u64,
     expansions_per_tick: u32,
 ) -> Planner {
-    let nodes = Vec.with_capacity<NavNode>(1u64)
-    nodes.push(NavNode.default())
-    let edges = Vec.with_capacity<NavEdge>(1u64)
-    edges.push(NavEdge.default())
-    let fields = Vec.with_capacity<FlowField>(1u64)
-    fields.push(FlowField.empty())
-    let alias = Vec.with_capacity<u32>(1u64)
-    alias.push(0u32)
     Planner {
         max_nodes: u64_max(max_nodes, 1u64)
         max_edges: u64_max(max_edges, 1u64)
@@ -497,10 +508,10 @@ pub fn Planner.with_capacities(
         available: 0u32
         blocked: 0u32
         accepted: 0u32
-        nodes: move nodes
-        edges: move edges
-        fields: move fields
-        alias: move alias
+        nodes: Vec.new<NavNode>()
+        edges: Vec.new<NavEdge>()
+        fields: Vec.new<FlowField>()
+        alias: Vec.new<u32>()
         hier: HierIndex.empty()
     }
 }
@@ -525,6 +536,17 @@ pub fn Planner.default() -> Planner {
 }
 
 pub fn Planner.clone_planner(pl: Planner) -> Planner {
+    if pl.n == 0u32 && pl.e == 0u32 && pl.fields.is_empty() && pl.alias.is_empty() && !pl.hier.valid {
+        return Planner {
+            max_nodes: pl.max_nodes, max_edges: pl.max_edges, max_fields: pl.max_fields
+            expansions_per_tick: pl.expansions_per_tick
+            n: 0u32, e: 0u32, revision: pl.revision, cursor: pl.cursor
+            nav: pl.nav, available: pl.available, blocked: pl.blocked, accepted: pl.accepted
+            nodes: Vec.new<NavNode>(), edges: Vec.new<NavEdge>()
+            fields: Vec.new<FlowField>(), alias: Vec.new<u32>()
+            hier: HierIndex.empty()
+        }
+    }
     let nodes = Vec.with_capacity<NavNode>(pl.nodes.len()); nodes.append_copy(pl.nodes)
     let edges = Vec.with_capacity<NavEdge>(pl.edges.len()); edges.append_copy(pl.edges)
     let alias = Vec.with_capacity<u32>(pl.alias.len()); alias.append_copy(pl.alias)
@@ -536,7 +558,7 @@ pub fn Planner.clone_planner(pl: Planner) -> Planner {
         n: pl.n, e: pl.e, revision: pl.revision, cursor: pl.cursor
         nav: pl.nav, available: pl.available, blocked: pl.blocked, accepted: pl.accepted
         nodes: move nodes, edges: move edges, fields: move fields, alias: move alias
-        hier: pl.hier.clone_index()
+        hier: if pl.hier.valid { pl.hier.clone_index() } else { HierIndex.empty() }
     }
 }
 
@@ -634,7 +656,7 @@ priv fn Planner.build_hierarchy(mut pl: Planner) {
 
     // Build forward adjacency CSR `fwd_off` / `fwd_edges` over `1..=e`
     let fwd_deg = Vec.filled<u32>(n + 1u64, 0u32)
-    let e_hi = u64_min(e, pl.edges.len() - 1u64)
+    let e_hi = if pl.edges.is_empty() { 0u64 } else { u64_min(e, pl.edges.len() - 1u64) }
     for ei in 1u64..(e_hi + 1u64) {
         let u = pl.edges[ei].from.to_u64()
         if u >= 1u64 && u <= n { fwd_deg[u] = fwd_deg[u] + 1u32 }
@@ -749,7 +771,7 @@ priv fn Planner.rebuild_macro_regions_and_portals(mut pl: Planner) {
     let raw_portals = Vec.new<MacroPortal>()
     let rev_deg = Vec.filled<u32>(rcount, 0u32)
     let exit_deg = Vec.filled<u32>(tc, 0u32)
-    let e_hi = u64_min(pl.e.to_u64(), pl.edges.len() - 1u64)
+    let e_hi = if pl.edges.is_empty() { 0u64 } else { u64_min(pl.e.to_u64(), pl.edges.len() - 1u64) }
     for ei in 1u64..(e_hi + 1u64) {
         let ed = pl.edges[ei]
         if ed.open == 0u32 { continue }
@@ -1359,6 +1381,7 @@ pub fn Planner.configure_flow_field(
             return ack_ok(k.to_u32())
         }
     }
+    if pl.fields.is_empty() { pl.fields.push(FlowField.empty()) }
     let free_slot: Option<u64> = .None
     for k in 1u64..pl.fields.len() {
         let in_use: bool = false

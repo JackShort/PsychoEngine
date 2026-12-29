@@ -267,10 +267,49 @@ pub fn formation_edit_gate(
 
 @deterministic
 pub fn formation_destination(state: CrowdsState, id: u64) -> [f32; 3] {
-    let m = state.members[id]
-    let g = state.groups[m.group.to_u64()]
-    if m.personal != 0u32 { return m.goal }
-    v_add(g.goal, formation_delta(g, m.slot, state.offsets.view_of(), m.group))
+    if state.members[id].personal != 0u32 { return state.members[id].goal }
+    let gi_u32 = state.members[id].group
+    let gi = gi_u32.to_u64()
+    let slot = state.members[id].slot
+    let shape = state.groups[gi].shape
+    let goal = state.groups[gi].goal
+    if shape == 0u32 { return goal }
+    let k = u32_sat_sub(slot, 1u32)
+    let c = u32_max(state.groups[gi].columns, 1u32)
+    let dx = state.groups[gi].spacing[0u64]
+    let dz = state.groups[gi].spacing[1u64]
+    let local_offset = if shape >= 1u32 && shape <= 3u32 {
+        let span = (c - 1u32).to_f32() * 0.5f32
+        [((k % c).to_f32() - span) * dx, 0.0f32, -((k / c).to_f32()) * dz]
+    } else if shape == 4u32 || shape == 5u32 {
+        let n = u32_max(state.groups[gi].count, 1u32).to_f32()
+        let angle = if shape == 4u32 {
+            k.to_f32() * pe_math.TAU_F32 / n
+        } else {
+            let denom = pe_math.f32_max(n - 1.0f32, 1.0f32)
+            state.groups[gi].arc * (k.to_f32() / denom - 0.5f32)
+        }
+        let rad = state.groups[gi].radius
+        [sin_f32(angle) * rad, 0.0f32, cos_f32(angle) * rad]
+    } else if shape == 6u32 {
+        let d = ((k + 1u32) / 2u32).to_f32()
+        [if k % 2u32 == 0u32 { d * dx } else { -d * dx }, 0.0f32, -d * dz]
+    } else if shape == 7u32 {
+        let n = u32_max(state.groups[gi].count, 1u32).to_f32()
+        let angle = k.to_f32() * 2.399_963_1f32 + noise(state.groups[gi].seed) * pe_math.TAU_F32
+        let d = sqrt_f32(k.to_f32() / n) * state.groups[gi].radius
+        [sin_f32(angle) * d, 0.0f32, cos_f32(angle) * d]
+    } else {
+        let found = ZERO
+        for i in 0u64..state.offsets.len() {
+            if state.offsets[i].group == gi_u32 && state.offsets[i].slot == slot {
+                found = state.offsets[i].point
+                break
+            }
+        }
+        found
+    }
+    v_add(goal, local(local_offset, state.groups[gi].heading))
 }
 
 @derive(Copy, Eq, Show)
