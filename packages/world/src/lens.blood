@@ -334,18 +334,22 @@ fn push_billboard_json(mut jb: JsonBuf, b: Billboard) {
 
 /// How an actor is shown: its place, and what its animation and the script make of it.
 /// `seconds` counts how long `clip` has been running. (`Pose` is the one of a body.)
+/// Cold optional sub-structs (`light`, `emitter`, `animation`, `staged`, `billboard`) are
+/// heap-boxed (`Option<std.Box<T>>`, 8 bytes each when absent) so ordinary actors pay ~184 B
+/// inline instead of ~1.3 KB.
 pub struct ActorPose {
     /// As its lamp shines now
-    pub light: Option<LightSpec> = .None
+    pub light: Option<std.Box<LightSpec>> = .None
     /// As its emitter gives off particles now
-    pub emitter: Option<ActorEmission> = .None
+    pub emitter: Option<std.Box<ActorEmission>> = .None
     /// What it plays beside `clip`
-    pub animation: Option<Animation> = .None
+    pub animation: Option<std.Box<Animation>> = .None
     /// How a running sequence poses it on top of that
-    pub staged: Option<StagedPose> = .None
-    pub at: Presentation
-    pub visible: bool
+    pub staged: Option<std.Box<StagedPose>> = .None
+    /// Optional camera-facing billboard override (drawn pose only).
+    pub billboard: Option<std.Box<Billboard>> = .None
     pub clip: Option<str>
+    pub at: Presentation
     pub seconds: f32
     pub tint: [f32; 3]
     pub emission: f32
@@ -354,15 +358,14 @@ pub struct ActorPose {
     pub section_mask: u32
     /// Metres by which it counts as further away where see-through things are sorted.
     pub sort_offset: f32
-    /// Optional camera-facing billboard override (drawn pose only).
-    pub billboard: Option<Billboard> = .None
     /// These go before what its material says.
     pub roughness: Option<f32>
     pub metallic: Option<f32>
     pub wetness: Option<f32>
-    pub wetness_direct: Option<bool>
     pub layer_blend: Option<f32>
     pub layer_blend_offset: Option<f32>
+    pub visible: bool
+    pub wetness_direct: Option<bool>
 }
 
 priv const ALL_SECTIONS: u32 = 4294967295u32
@@ -390,6 +393,63 @@ pub fn ActorPose.new(at: Presentation) -> ActorPose {
 
 pub fn ActorPose.clone_pose(p: ActorPose) -> ActorPose { p.clone() }
 
+pub fn ActorPose.set_light(mut p: ActorPose, move light: Option<LightSpec>) {
+    match move light {
+        .Some(v) => match p.light.take() {
+            .Some(b) => { let bx = move b; bx.set(move v); p.light = .Some(move bx) }
+            .None => p.light = .Some(std.Box.new(move v))
+        }
+        .None => p.light = .None
+    }
+}
+
+pub fn ActorPose.set_emitter(mut p: ActorPose, move emitter: Option<ActorEmission>) {
+    match move emitter {
+        .Some(v) => match p.emitter.take() {
+            .Some(b) => { let bx = move b; bx.set(move v); p.emitter = .Some(move bx) }
+            .None => p.emitter = .Some(std.Box.new(move v))
+        }
+        .None => p.emitter = .None
+    }
+}
+
+pub fn ActorPose.set_animation(mut p: ActorPose, move animation: Option<Animation>) {
+    match move animation {
+        .Some(v) => match p.animation.take() {
+            .Some(b) => { let bx = move b; bx.set(move v); p.animation = .Some(move bx) }
+            .None => p.animation = .Some(std.Box.new(move v))
+        }
+        .None => p.animation = .None
+    }
+}
+
+pub fn ActorPose.set_staged(mut p: ActorPose, move staged: Option<StagedPose>) {
+    match move staged {
+        .Some(v) => match p.staged.take() {
+            .Some(b) => { let bx = move b; bx.set(move v); p.staged = .Some(move bx) }
+            .None => p.staged = .Some(std.Box.new(move v))
+        }
+        .None => p.staged = .None
+    }
+}
+
+pub fn ActorPose.set_billboard(mut p: ActorPose, billboard: Option<Billboard>) {
+    match billboard {
+        .Some(v) => match p.billboard.take() {
+            .Some(b) => { let bx = move b; bx.set(v); p.billboard = .Some(move bx) }
+            .None => p.billboard = .Some(std.Box.new(v))
+        }
+        .None => p.billboard = .None
+    }
+}
+
+pub fn ActorPose.billboard_value(p: ActorPose) -> Option<Billboard> {
+    match p.billboard {
+        .Some(b) => .Some(b.get())
+        .None => .None
+    }
+}
+
 priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
     if v is .Some(x) {
         jb.push_raw(key)
@@ -399,24 +459,24 @@ priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
 
 @cold
 priv fn push_actor_pose_head_optional(mut jb: JsonBuf, p: ActorPose) {
-    if p.light is .Some(l) {
+    if p.light is .Some(lb) {
         jb.push_raw("\"light\":")
-        push_light_json(mut jb, l)
+        push_light_json(mut jb, lb.view())
         jb.push_byte(44u8)
     }
-    if p.emitter is .Some(e) {
+    if p.emitter is .Some(eb) {
         jb.push_raw("\"emitter\":")
-        push_emission_json(mut jb, e)
+        push_emission_json(mut jb, eb.view())
         jb.push_byte(44u8)
     }
-    if p.animation is .Some(a) {
+    if p.animation is .Some(ab) {
         jb.push_raw("\"animation\":")
-        push_animation_json(mut jb, a)
+        push_animation_json(mut jb, ab.view())
         jb.push_byte(44u8)
     }
-    if p.staged is .Some(s) {
+    if p.staged is .Some(sb) {
         jb.push_raw("\"staged\":")
-        push_staged_json(mut jb, s)
+        push_staged_json(mut jb, sb.view())
         jb.push_byte(44u8)
     }
 }
@@ -460,7 +520,7 @@ fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
         jb.push_raw(",\"sortOffset\":")
         jb.push_f32(p.sort_offset)
     }
-    if p.billboard is .Some(b) { push_actor_pose_billboard(mut jb, b) }
+    if p.billboard is .Some(bb) { push_actor_pose_billboard(mut jb, bb.view()) }
     push_set(mut jb, ",\"roughness\":", p.roughness)
     push_set(mut jb, ",\"metallic\":", p.metallic)
     push_set(mut jb, ",\"wetness\":", p.wetness)
@@ -480,7 +540,7 @@ fn ActorPose.looks_like(p: ActorPose, o: ActorPose) -> bool {
         && p.billboard == o.billboard
         && p.roughness == o.roughness && p.metallic == o.metallic && p.wetness == o.wetness
         && p.wetness_direct == o.wetness_direct && p.layer_blend == o.layer_blend && p.layer_blend_offset == o.layer_blend_offset
-        && same_light(p.light, o.light) && p.emitter == o.emitter && p.animation == o.animation && p.staged == o.staged
+        && same_boxed_light(p.light, o.light) && p.emitter == o.emitter && p.animation == o.animation && p.staged == o.staged
 }
 
 /// What rests keeps its exact value, which blending could change in its last bit.
@@ -500,8 +560,9 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
         out.stage(.None, 1.0f32)
         return out
     }
-    let light: Option<LightSpec> = if p.light is .Some(l) {
-        if old.light is .Some(last) { .Some(l.between(last, t)) } else { .Some(l.between(l, t)) }
+    let light: Option<std.Box<LightSpec>> = if p.light is .Some(lb) {
+        let l = lb.view()
+        if old.light is .Some(last_b) { .Some(std.Box.new(l.between(last_b.view(), t))) } else { .Some(std.Box.new(l.between(l, t))) }
     } else {
         .None
     }
@@ -513,7 +574,7 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
         rotation = [turned.x, turned.y, turned.z, turned.w]
     }
     // Motion matching can jump forward to another sample in the very same clip.
-    let jumped = if p.animation is .Some(anim) && anim.locomotion is .Some(gait) { gait.jumped } else { false }
+    let jumped = if p.animation is .Some(ab) && ab.view().locomotion is .Some(gait) { gait.jumped } else { false }
     let seconds = if !jumped && p.clip == old.clip && p.seconds >= old_seconds {
         old_seconds + (p.seconds - old_seconds) * t
     } else {
@@ -522,7 +583,7 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
     let out = ActorPose {
         light: move light
         emitter: p.emitter.clone()
-        animation: Animation.between(p, old, old_seconds, t)
+        animation: match Animation.between(p, old, old_seconds, t) { .Some(a) => .Some(std.Box.new(move a)), .None => .None }
         staged: p.staged.clone()
         at: Presentation {
             translation: resting3(old.at.translation, p.at.translation, t)
@@ -537,7 +598,7 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
         opacity: old.opacity + (p.opacity - old.opacity) * t
         section_mask: p.section_mask
         sort_offset: old.sort_offset + (p.sort_offset - old.sort_offset) * t
-        billboard: p.billboard
+        billboard: p.billboard.clone()
         roughness: mixed_set(old.roughness, p.roughness, t)
         metallic: mixed_set(old.metallic, p.metallic, t)
         wetness: mixed_set(old.wetness, p.wetness, t)
@@ -587,12 +648,12 @@ test "a gait can jump forward within one clip without playing the skipped part" 
     let now = before.clone_pose()
     now.seconds = 2.25f32
     now.at.translation[0u64] = 3.0f32
-    now.animation = .Some(Animation { locomotion: .Some(Locomotion { jumped: true }) })
+    now.set_animation(.Some(Animation { locomotion: .Some(Locomotion { jumped: true }) }))
     for t in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
         let sample = now.sample_root(before, before.seconds, t, true)
         assert sample.seconds == 2.25f32
         assert sample.at.translation[0u64] == 1.0f32 + 2.0f32 * t
     }
-    now.animation = .Some(Animation { locomotion: .Some(Locomotion {}) })
+    now.set_animation(.Some(Animation { locomotion: .Some(Locomotion {}) }))
     assert now.sample_root(before, before.seconds, 0.5f32, true).seconds == 1.25f32
 }

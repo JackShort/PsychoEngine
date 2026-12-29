@@ -1864,7 +1864,8 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
         let .Some(gm_v) = rt.anim_graphs.val_at_view(i) else { continue }
         let gm = clone_anim_graph(gm_v)
         if poses.get_view(id) is .Some(p) {
-            if p.animation is .Some(a) {
+            if p.animation is .Some(ab) {
+                let a = ab.view()
                 for pi in 0u64..a.graph_params.len() {
                     gm.set_param(a.graph_params[pi].name, .Float(a.graph_params[pi].value))
                 }
@@ -1874,11 +1875,11 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
             if poses.ref_of(id) is .Some(who) {
                 let state_name = gm.current_state.clone()
                 let _ = poses.edit(who, |mut pose: ActorPose| -> () {
-                    let a = match pose.animation { .Some(cur) => cur.clone(), .None => Animation {} }
+                    let a = match pose.animation { .Some(cur) => cur.get(), .None => Animation {} }
                     a.fade = fade_s
                     a.graph = .Some(state_name.clone())
                     let rate = a.rate
-                    pose.animation = .Some(move a)
+                    pose.set_animation(.Some(move a))
                     pose.play(next_clip, rate)
                 })
             }
@@ -1889,7 +1890,7 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
     let n = poses.len()
     for place in 0u64..n {
         let has_expr = match poses.val_at_view(place) {
-            .Some(p) => match p.animation { .Some(a) => !a.expressions.is_empty(), .None => false }
+            .Some(p) => match p.animation { .Some(ab) => !ab.view().expressions.is_empty(), .None => false }
             .None => false
         }
         if !has_expr { continue }
@@ -1897,23 +1898,25 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
         let id = id_v.to_owned()
         if poses.ref_of(id) is .Some(who) {
             let _ = poses.edit(who, |mut pose: ActorPose| -> () {
-                let .Some(a0) = pose.animation else { return }
-                let a = a0.clone()
-                for ei in 0u64..a.expressions.len() {
-                    let ew = a.expressions[ei]
-                    let found = false
-                    for mi in 0u64..a.morphs.len() {
-                        if a.morphs[mi].target == ew.name {
-                            a.morphs[mi].weight = ew.value
-                            found = true
-                            break
+                if pose.animation.take() is .Some(ab) {
+                    let bx = move ab
+                    let sl = bx.view_of_mut()
+                    for ei in 0u64..sl[0u64].expressions.len() {
+                        let ew = sl[0u64].expressions[ei]
+                        let found = false
+                        for mi in 0u64..sl[0u64].morphs.len() {
+                            if sl[0u64].morphs[mi].target == ew.name {
+                                sl[0u64].morphs[mi].weight = ew.value
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            sl[0u64].morphs.push(MorphControl { node: "face", target: ew.name.clone(), weight: ew.value, mix: 1.0f32 })
                         }
                     }
-                    if !found {
-                        a.morphs.push(MorphControl { node: "face", target: ew.name.clone(), weight: ew.value, mix: 1.0f32 })
-                    }
+                    pose.animation = .Some(move bx)
                 }
-                pose.animation = .Some(move a)
             })
         }
     }

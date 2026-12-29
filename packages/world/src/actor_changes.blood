@@ -461,7 +461,7 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
         return .Err("cannot set both layerBlend and layerBlendOffset in the same change")
     }
     if c.sort_offset is .Some(v) { p.sort_offset = v }
-    if c.billboard is .Some(v) { p.billboard = v }
+    if c.billboard is .Some(v) { p.set_billboard(v) }
     if c.roughness is .Some(v) { p.roughness = v }
     if c.metallic is .Some(v) { p.metallic = v }
     if c.wetness is .Some(v) { p.wetness = v }
@@ -479,19 +479,26 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
     else if c.light_lumens is .Some(x) {
         if p.light is .None { return .Err("missing Light component") }
         if !std.f32.is_finite(x) || x < 0.0f32 { return .Err("light.lumens: light lumens out of range") }
-        if p.light is .Some(l) && l.source is .Some(_) {
+        if p.light is .Some(lb) && lb.view().source is .Some(_) {
             // Inherited area lights also validate their source, radius and spot.
             apply_light_edit_json(mut p, "{\"lumens\":${std.json.encode(x)}}")?
-        } else if p.light.take() is .Some(light) {
-            light.lumens = x
-            p.light = .Some(move light)
+        } else if p.light.take() is .Some(lb) {
+            let bx = move lb
+            let sl = bx.view_of_mut()
+            sl[0u64].lumens = x
+            p.light = .Some(move bx)
         }
     }
     if c.emitter_json is .Some(ej) { apply_emitter_edit_json(mut p, ej)? }
     else if c.emitter_rate is .Some(x) {
         if p.emitter is .None { return .Err("missing Emitter component") }
         if !(x >= 0.0f32 && x <= 100000.0f32) { return .Err("emitter rate out of range") }
-        if p.emitter.take() is .Some(emitter) { emitter.rate = x; p.emitter = .Some(move emitter) }
+        if p.emitter.take() is .Some(eb) {
+            let bx = move eb
+            let sl = bx.view_of_mut()
+            sl[0u64].rate = x
+            p.emitter = .Some(move bx)
+        }
     }
     let rate = p.clip_rate()
     if c.animation_json is .Some(aj) { p.apply_animation_json(aj)? }
@@ -502,7 +509,7 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
     if c.section_mask is .Some(v) { p.section_mask = v }
     if c.emission is .Some(v) { p.emission = v }
     if c.opacity is .Some(v) { p.opacity = v }
-    if p.billboard is .Some(b) { b.validate()? }
+    if p.billboard is .Some(bb) { bb.view().validate()? }
     if !p.is_valid() { return .Err("invalid dynamic transform, material or animation value") }
     .Ok(())
 }
@@ -519,10 +526,16 @@ priv fn scalar_edit(raw: str, prefix: str) -> Option<f32> {
 }
 
 priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
-    let .Some(l0) = p.light else { return .Err("missing Light component") }
+    let .Some(l0_b) = p.light else { return .Err("missing Light component") }
+    let l0 = l0_b.view()
     // Inherited area lights also check their radius and spot constraints.
     if l0.source is .None && scalar_edit(json_text, r#"{"lumens":"#) is .Some(x) && x >= 0.0f32 {
-        if p.light.take() is .Some(light) { light.lumens = x; p.light = .Some(move light) }
+        if p.light.take() is .Some(lb) {
+            let bx = move lb
+            let sl = bx.view_of_mut()
+            sl[0u64].lumens = x
+            p.light = .Some(move bx)
+        }
         return .Ok(())
     }
     let l = l0.clone_light()
@@ -548,17 +561,22 @@ priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), st
     f.end([], mut issues)
     if point && l.spot is .Some(_) { return .Err("a light cannot be both point and spot") }
     if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
-    p.light = .Some(move l)
+    p.set_light(.Some(move l))
     .Ok(())
 }
 
 priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
-    let .Some(e0) = p.emitter else { return .Err("missing Emitter component") }
+    let .Some(e0_b) = p.emitter else { return .Err("missing Emitter component") }
     if scalar_edit(json_text, r#"{"rate":"#) is .Some(x) && x >= 0.0f32 && x <= 100000.0f32 {
-        if p.emitter.take() is .Some(emitter) { emitter.rate = x; p.emitter = .Some(move emitter) }
+        if p.emitter.take() is .Some(eb) {
+            let bx = move eb
+            let sl = bx.view_of_mut()
+            sl[0u64].rate = x
+            p.emitter = .Some(move bx)
+        }
         return .Ok(())
     }
-    let e = e0.clone()
+    let e = e0_b.get()
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid emitter edit JSON") }
     if !v.is_object() { return .Err("emitter edit must be an object") }
     if v.get_view("color") is .Some(cv) {
@@ -581,7 +599,7 @@ priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), 
         if !(x >= 0.0f32 && x <= 100.0f32) { return .Err("emitter speed out of range") }
         e.speed = x
     }
-    p.emitter = .Some(move e)
+    p.set_emitter(.Some(move e))
     .Ok(())
 }
 
@@ -652,7 +670,7 @@ priv fn ActorPose.is_valid(p: ActorPose) -> bool {
     let long = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).length_squared()
     let clip_fits = match p.clip { .Some(c) => c.len() <= MAX_CLIP_NAME, .None => true }
     let offset_fits = match p.layer_blend_offset { .Some(x) => x >= -1.0f32 && x <= 1.0f32, .None => true }
-    let billboard_fits = match p.billboard { .Some(b) => b.is_valid(), .None => true }
+    let billboard_fits = match p.billboard { .Some(bb) => bb.view().is_valid(), .None => true }
     within3(p.at.translation, -100000.0f32, 100000.0f32) && within3(p.at.scale, 0.0001f32, 1000.0f32)
         && within3(p.tint, 0.0f32, 64.0f32)
         && p.emission >= 0.0f32 && p.emission <= 10000.0f32

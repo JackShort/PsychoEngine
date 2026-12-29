@@ -312,14 +312,16 @@ fn Animation.advance(mut a: Animation) {
 
 /// The clocks of its layers and fades one tick on
 fn ActorPose.advance_animation(mut p: ActorPose) {
-    let .Some(now) = p.animation else { return }
-    let a = now.clone()
-    a.advance()
-    p.animation = .Some(move a)
+    if p.animation.take() is .Some(b) {
+        let bx = move b
+        let sl = bx.view_of_mut()
+        sl[0u64].advance()
+        p.animation = .Some(move bx)
+    }
 }
 
 /// How fast its clip runs
-fn ActorPose.clip_rate(p: ActorPose) -> f32 { match p.animation { .Some(a) => a.rate, .None => 1.0f32 } }
+fn ActorPose.clip_rate(p: ActorPose) -> f32 { match p.animation { .Some(ab) => ab.view().rate, .None => 1.0f32 } }
 
 /// The actor plays another clip from its start. With a `fade` the one until now goes on underneath, as
 /// fast as it ran: `rate`, which a change of the same moment may already have replaced in the pose.
@@ -327,30 +329,32 @@ fn ActorPose.play(mut p: ActorPose, clip: str, rate: f32) {
     let same = match p.clip { .Some(now) => now == clip, .None => clip.is_empty() }
     if same { return }
     let before = std.mem.replace(mut p.clip, if clip.is_empty() { .None } else { .Some(clip.clone()) })
-    if p.animation is .Some(now) {
-        let a = now.clone()
-        let previous_looping: Option<bool> = match a.locomotion {
+    if p.animation.take() is .Some(b) {
+        let bx = move b
+        let sl = bx.view_of_mut()
+        let previous_looping: Option<bool> = match sl[0u64].locomotion {
             .Some(g) => .Some(g.previous_looping)
             .None => .None
         }
-        if a.locomotion is .Some(g) {
+        if sl[0u64].locomotion is .Some(g) {
             let next_g = g.clone_locomotion()
             next_g.previous_looping = next_g.looping
             next_g.decision = .None
-            a.locomotion = .Some(move next_g)
+            sl[0u64].locomotion = .Some(move next_g)
         }
-        if a.fade > 0.0f32 && a.fade_mode == .Some("inertialize") {
-            let looping = match a.locomotion { .Some(g) => g.looping, .None => true }
+        if sl[0u64].fade > 0.0f32 && sl[0u64].fade_mode == .Some("inertialize") {
+            let looping = match sl[0u64].locomotion { .Some(g) => g.looping, .None => true }
             let from = CutSample { clip: move before, seconds: p.seconds, rate, looping: previous_looping ?? true, scaled: true }
-            let to = CutSample { clip: p.clip.clone(), seconds: 0.0f32, rate: a.rate, looping, scaled: true }
-            a.cut_to(a.fade, [move from], [move to])
+            let to = CutSample { clip: p.clip.clone(), seconds: 0.0f32, rate: sl[0u64].rate, looping, scaled: true }
+            let fade = sl[0u64].fade
+            sl[0u64].cut_to(fade, [move from], [move to])
         } else {
-            let next_fade: Option<ClipFade> = if a.fade > 0.0f32 {
-                .Some(ClipFade { clip: move before, seconds: p.seconds, rate, elapsed: 0.0f32, duration: a.fade })
+            let next_fade: Option<ClipFade> = if sl[0u64].fade > 0.0f32 {
+                .Some(ClipFade { clip: move before, seconds: p.seconds, rate, elapsed: 0.0f32, duration: sl[0u64].fade })
             } else { .None }
-            a.replace_transition(move next_fade, previous_looping)
+            sl[0u64].replace_transition(move next_fade, previous_looping)
         }
-        p.animation = .Some(move a)
+        p.animation = .Some(move bx)
     }
     p.seconds = 0.0f32
 }
@@ -395,10 +399,11 @@ fn mix_limbs(last: [LimbTarget], mut now: Vec<LimbTarget>, t: f32) {
 
 /// The animation of `p`, `t` of the way from `old`, whose clock says `old_seconds`.
 fn Animation.between(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> Option<Animation> {
-    let .Some(now) = p.animation else { return .None }
-    let a = now.clone()
+    let .Some(now_b) = p.animation else { return .None }
+    let a = now_b.get()
     if t < 1.0f32 { a.fade_between(p, old, old_seconds, t) }
-    if old.animation is .Some(last) {
+    if old.animation is .Some(last_b) {
+        let last = last_b.view()
         a.cut_between(last, t)
         mix_layers(last.layers.view_of(), mut a.layers, t)
         mix_morphs(last.morphs.view_of(), mut a.morphs, t)
@@ -428,7 +433,8 @@ priv fn Animation.fade_between(mut a: Animation, p: ActorPose, old: ActorPose, o
         }
     }
     if switched && !starting { return }
-    let .Some(last) = old.animation else { return }
+    let .Some(last_b) = old.animation else { return }
+    let last = last_b.view()
     let .Some(before) = last.transition else { return }
     if !starting {
         let next: Option<ClipFade> = match a.transition {
@@ -484,21 +490,21 @@ priv fn StagedPose.between(p: StagedPose, old: StagedPose, t: f32) -> StagedPose
 
 /// Lays the pose of a running sequence over the animation, `t` of the way from that of the tick before.
 /// Its joints stay in `staged`: they count where the bones are worked out.
-fn ActorPose.stage(mut p: ActorPose, old: Option<StagedPose>, t: f32) {
-    let .Some(shot) = std.mem.replace(mut p.staged, Option<StagedPose>.None) else { return }
-    let pose = shot.clone()
-    if t < 1.0f32 && old is .Some(before) { pose = shot.between(before, t) }
+fn ActorPose.stage(mut p: ActorPose, old: Option<std.Box<StagedPose>>, t: f32) {
+    let .Some(shot_b) = p.staged.take() else { return }
+    let shot = shot_b.view()
+    let pose = if t < 1.0f32 && old is .Some(before_b) { shot.between(before_b.view(), t) } else { shot_b.get() }
     if !pose.inherit { p.animation = .None }
     if !pose.layers.is_empty() || !pose.look.is_empty() || !pose.ik.is_empty() || !pose.morphs.is_empty() {
-        let a = match p.animation { .Some(now) => now.clone(), .None => Animation {} }
+        let a = match p.animation { .Some(now_b) => now_b.get(), .None => Animation {} }
         for i in 0u64..pose.layers.len() { a.layers.push(pose.layers[i].clone()) }
         for i in 0u64..pose.look.len() { a.look.push(pose.look[i].clone()) }
         for i in 0u64..pose.ik.len() { a.ik.push(pose.ik[i].clone()) }
         for i in 0u64..pose.morphs.len() { a.morphs.push(pose.morphs[i].clone()) }
-        p.animation = .Some(move a)
+        p.set_animation(.Some(move a))
     }
     if pose.joints.is_empty() { return }
-    p.staged = .Some(StagedPose { part: pose.part.clone(), asset: pose.asset.clone(), inherit: true, joints: pose.joints.clone() })
+    p.staged = .Some(std.Box.new(StagedPose { part: pose.part.clone(), asset: pose.asset.clone(), inherit: true, joints: pose.joints.clone() }))
 }
 
 priv fn unit3(v: [f32; 3]) -> pe_math.Vec3 { pe_math.Vec3.from_array(v).normalize() }
@@ -536,10 +542,22 @@ fn LightSpec.in_game(l: LightSpec) -> LightSpec {
     out
 }
 
+priv fn same_light_spec(x: LightSpec, y: LightSpec) -> bool {
+    x.color == y.color && x.lumens == y.lumens && x.radius == y.radius && x.source == y.source
+        && x.spot == y.spot && x.scattering == y.scattering && x.flicker == y.flicker && x.emissive == y.emissive
+}
+
 fn same_light(a: Option<LightSpec>, b: Option<LightSpec>) -> bool {
     match (a, b) {
-        (.Some(x), .Some(y)) => x.color == y.color && x.lumens == y.lumens && x.radius == y.radius && x.source == y.source
-            && x.spot == y.spot && x.scattering == y.scattering && x.flicker == y.flicker && x.emissive == y.emissive
+        (.Some(x), .Some(y)) => same_light_spec(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+fn same_boxed_light(a: Option<std.Box<LightSpec>>, b: Option<std.Box<LightSpec>>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => same_light_spec(x.view(), y.view())
         (.None, .None) => true
         _ => false
     }
@@ -806,7 +824,7 @@ pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Resul
         return .Ok(())
     }
     if !v.is_object() { return .Err("animation must be an object or null") }
-    let a = match p.animation { .Some(cur) => cur.clone(), .None => Animation {} }
+    let a = match p.animation { .Some(cur) => cur.get(), .None => Animation {} }
     if v.get_view("fade") is .Some(fv) {
         let f = (fv.as_f64() ?? -1.0).to_f32()
         if !(f >= 0.0f32 && f <= 60.0f32) { return .Err("animation.fade must be 0..60") }
@@ -960,7 +978,7 @@ pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Resul
         }
         a.fbik = move next_f
     }
-    p.animation = .Some(move a)
+    p.set_animation(.Some(move a))
     .Ok(())
 }
 

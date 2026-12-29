@@ -215,7 +215,7 @@ test "a lamp changed in the project shines at once and one that the game dimmed 
         assert run.state.play.poses.edit(who, { mut pose: ActorPose =>
             let dim = LightSpec.default()
             dim.lumens = 5.0f32
-            pose.light = .Some(move dim)
+            pose.set_light(.Some(move dim))
         })
     }
     let next = first.clone_project()
@@ -223,8 +223,8 @@ test "a lamp changed in the project shines at once and one that the game dimmed 
     bright.lumens = 900.0f32
     next.scene.entities[0u64].light = .Some(move bright)
     assert run.swap_scene(next, .Preserve) is .Ok(_)
-    assert run.state.play.poses.get_view(first.scene.entities[0u64].id) is .Some(a) && a.light is .Some(l) && l.lumens == 900.0f32
-    assert run.state.play.poses.get_view(first.scene.entities[1u64].id) is .Some(b) && b.light is .Some(m) && m.lumens == 5.0f32
+    assert run.state.play.poses.get_view(first.scene.entities[0u64].id) is .Some(a) && a.light is .Some(l) && l.view().lumens == 900.0f32
+    assert run.state.play.poses.get_view(first.scene.entities[1u64].id) is .Some(b) && b.light is .Some(m) && m.view().lumens == 5.0f32
 }
 
 test "a camera is read as scripts write it" {
@@ -305,4 +305,43 @@ test "camera arm invalid requests never become live" {
     }
     assert Lens.from_json(r#"{"eye":[0,1,10001],"target":[0,1,0],"fov":48,"arm":{}}"#) is .Err(_)
     assert Lens.from_json(r#"{"eye":[0,1,2],"target":[0,1,0],"fov":48,"nearMeters":5,"farMeters":4}"#) is .Err(_)
+}
+
+test "actor pose keeps cold optional fields boxed and compact" {
+    let pose_bytes = std.mem.size_of<ActorPose>()
+    std.test.assert_eq("ActorPose inline size", pose_bytes, 184u64)
+    std.test.assert_eq("boxed light option", std.mem.size_of<Option<std.Box<LightSpec>>>(), 8u64)
+    std.test.assert_eq("boxed emitter option", std.mem.size_of<Option<std.Box<ActorEmission>>>(), 8u64)
+    std.test.assert_eq("boxed animation option", std.mem.size_of<Option<std.Box<Animation>>>(), 8u64)
+    std.test.assert_eq("boxed staged option", std.mem.size_of<Option<std.Box<StagedPose>>>(), 8u64)
+    std.test.assert_eq("boxed billboard option", std.mem.size_of<Option<std.Box<Billboard>>>(), 8u64)
+    // 24,265-actor scene inline array footprint stays under 5 MiB (was 30.73 MiB at 1,328 B/actor).
+    assert 24265u64 * pose_bytes < 5u64 * 1024u64 * 1024u64
+
+    // Verify boxed setters allocate, reuse in-place, clone independently, and clear cleanly.
+    let p = ActorPose.new(Presentation.default())
+    let lamp = LightSpec.default()
+    lamp.lumens = 120.0f32
+    p.set_light(.Some(move lamp))
+    assert p.light is .Some(lb) && lb.view().lumens == 120.0f32
+    let bright = LightSpec.default()
+    bright.lumens = 800.0f32
+    p.set_light(.Some(move bright))
+    p.set_emitter(.Some(ActorEmission { color: "#112233", rate: 9.0f32 }))
+    p.set_animation(.Some(Animation { rate: 1.5f32 }))
+    p.set_staged(.Some(StagedPose { part: "arm", asset: "hero", inherit: true }))
+    p.set_billboard(.Some(Billboard { roll: 0.25f32 }))
+    let copy = p.clone_pose()
+    assert copy.looks_like(p)
+    p.set_light(.None)
+    p.set_emitter(.None)
+    p.set_animation(.None)
+    p.set_staged(.None)
+    p.set_billboard(.None)
+    assert p.light is .None && p.emitter is .None && p.animation is .None && p.staged is .None && p.billboard is .None
+    assert copy.light is .Some(lb2) && lb2.view().lumens == 800.0f32
+    assert copy.emitter is .Some(eb2) && eb2.view().rate == 9.0f32
+    assert copy.animation is .Some(ab2) && ab2.view().rate == 1.5f32
+    assert copy.staged is .Some(sb2) && sb2.view().part == "arm"
+    assert copy.billboard_value() == .Some(Billboard { roll: 0.25f32 })
 }
