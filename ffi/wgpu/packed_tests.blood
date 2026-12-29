@@ -1,0 +1,269 @@
+/// The shaders and `art.PackHead` must read the same vertices from the same words.
+///
+/// 1:1 port of `crates/render/src/packed_tests.rs` (ER-158): live Metal/Vulkan/D3D12
+/// compute probe exercising `model_vertex()`, `model_vertex_number()`, `model_channels()`,
+/// `model_decode()`, and `projected_vertex()` across 4,600 vertices × 32 projection modes
+/// (contiguous <=32-bit skin channels, `skin < 32u` rigid single-joint fast path,
+/// wide-palette >32-bit fallback, exact 32-bit joint channels with zero-width weights,
+/// zero-width skin fast path, cross-word boundaries, and >512 MiB group offsets).
+namespace pe.ffi.wgpu
+
+priv const PACKED_PROBE_WGSL: str = r#"
+@group(0) @binding(0) var<storage, read> ask: array<u32>;
+@group(0) @binding(1) var<storage, read_write> told: array<array<vec4f, 7>>;
+@compute @workgroup_size(64) fn probe(@builtin(global_invocation_id) id: vec3u) {
+  if id.x >= arrayLength(&ask) { return; }
+  let index = ask[id.x];
+  let v = model_vertex(index);
+  // Bits: shadow, skinned, wind, slab/stream, custom vertex hook. The two
+  // spare lanes of the UV row report the first failing mode and attribute.
+  var failure = vec2f(0.);
+  for (var mode = 0u; mode < 32u; mode++) {
+      let shadow = (mode & 1u) != 0u;
+      let skin = (mode & 2u) != 0u;
+      let wind = (mode & 4u) != 0u;
+      let slab = (mode & 8u) != 0u;
+      let hook = (mode & 16u) != 0u;
+      let refs = vec4u(0u, select(0x80000000u, 1u, skin), select(0u, 1u << 18u, wind), select(255u, 256u, slab));
+      let p = projected_vertex(index, refs, mode, shadow);
+      if any(p.pos != v.pos) { failure = vec2f(f32(mode), 1.); break; }
+      if skin && (any(p.joints != v.joints) || any(p.weights != v.weights)) { failure = vec2f(f32(mode), 2.); break; }
+      if (slab || wind || hook) && any(p.norm != v.norm) { failure = vec2f(f32(mode), 3.); break; }
+      if (shadow || hook) && (any(p.uv != v.uv) || any(p.color != v.color)) { failure = vec2f(f32(mode), 4.); break; }
+  }
+  told[id.x] = array(vec4f(v.pos, f32(model_vertex_number(ask[id.x]))), v.norm, v.color, vec4f(v.joints), vec4f(v.uv, failure), v.weights, v.tangent);
+}"#
+
+priv fn packed_normalize_or_y(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 { v.scale(rcp) } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn packed_orthonormal(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = if v.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.vec3(b, sign + v.y * v.y * a, -v.y)
+}
+
+priv fn packed_test_vertices() -> Vec<art.ModelVertex> {
+    let dice = pe_math.Dice.new(9u32)
+    let out = Vec.with_capacity<art.ModelVertex>(4600u64)
+    // Groups with wide, single, narrow, exactly 32-bit and no joint channels.
+    for k in 0u32..4600u32 {
+        let nx = dice.f(-1.0f32, 1.0f32)
+        let ny = dice.f(-1.0f32, 1.0f32)
+        let nz = dice.f(-1.0f32, 1.0f32)
+        let normal = packed_normalize_or_y(pe_math.vec3(nx, ny, nz))
+        let px = dice.f(-40.0f32, 40.0f32)
+        let py = dice.f(0.0f32, 9.0f32)
+        let pz = dice.f(-0.1f32, 0.1f32)
+        let ux = dice.f(-3.0f32, 7.0f32)
+        let uy = dice.f(0.0f32, 1.0f32)
+        let v = art.ModelVertex.new(pe_math.vec3(px, py, pz), normal, pe_math.vec2(ux, uy))
+        let c0 = dice.f(0.0f32, 255.0f32).to_u8()
+        let c1 = dice.f(0.0f32, 255.0f32).to_u8()
+        let c2 = dice.f(0.0f32, 255.0f32).to_u8()
+        let c3 = dice.f(0.0f32, 255.0f32).to_u8()
+        v.color = [c0, c1, c2, c3]
+        if k < 1024u32 {
+            let j0 = dice.f(0.0f32, 900.0f32).to_u16()
+            let j1 = dice.f(0.0f32, 900.0f32).to_u16()
+            let j2 = dice.f(0.0f32, 900.0f32).to_u16()
+            let j3 = dice.f(0.0f32, 900.0f32).to_u16()
+            v.joints = [j0, j1, j2, j3]
+            let a = dice.f(0.0f32, 200.0f32).to_u8()
+            v.weights = [a, 255u8 - a, 0u8, 0u8]
+        } else if k < 2048u32 {
+            v.joints = [(k % 300u32).to_u16(), 0u16, 0u16, 0u16]
+            v.weights = [255u8, 0u8, 0u8, 0u8]
+        } else if k < 3072u32 {
+            v.joints = [(k % 8u32).to_u16(), (k % 32u32).to_u16(), (k % 7u32).to_u16(), 1u16]
+            let a = (k % 100u32).to_u8()
+            let b = (k % 90u32).to_u8()
+            v.weights = [a, b, 245u8 - a - b, 10u8]
+        } else if k < 4096u32 {
+            let j = (k % 256u32).to_u16()
+            v.joints = [j, j, j, j]
+            v.weights = [64u8, 64u8, 64u8, 63u8]
+        }
+        if k % 3u32 > 0u32 {
+            let t = packed_orthonormal(normal).scale(127.0f32)
+            v.tangent = [t.x.to_i8(), t.y.to_i8(), t.z.to_i8(), if k % 2u32 == 0u32 { 127i8 } else { -127i8 }]
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn packed_near4(got: [f32], off: u64, want: [f32; 4], slack: f32, vertex: u64) needs { std.test.Asserts } {
+    for c in 0u64..4u64 {
+        let diff = std.f32.abs(got[off + c] - want[c])
+        if diff > slack {
+            std.test.assert_eq("vertex ${vertex} lane ${c}: got=${got[off + c]} want=${want[c]} diff=${diff}", false, true)
+        }
+    }
+}
+
+/// The groups lie behind `offset` blocks of the buffer.
+priv fn compare_packed_vertices(offset: u64) -> bool needs { WgpuRaw, std.test.Asserts } fails { pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    let source = packed_test_vertices()
+    let words = art.pack_vertices(source.view_of())
+    let heads = art.pack_heads(words.view_of())
+    let starts = art.pack_starts(words.view_of())
+    assert heads.len() == 5u64 && starts.len() == 5u64
+
+    // Confirm all five skin-channel paths are actually present in the packed groups:
+    // 0: wide (>32b), 1: rigid single-joint (skin < 32u), 2: narrow+weights (<=32b),
+    // 3: exactly 32b joints + zero-width weights, 4: zero-width skin (skin == 0u).
+    let skin0 = words[heads[0u64].word_offset + 13u64]
+    let j0_sum = (skin0 & 31u32) + ((skin0 >> 5u32) & 31u32) + ((skin0 >> 10u32) & 31u32) + ((skin0 >> 15u32) & 31u32)
+    assert j0_sum > 32u32
+    let skin1 = words[heads[1u64].word_offset + 13u64]
+    assert skin1 > 0u32 && skin1 < 32u32
+    let skin2 = words[heads[2u64].word_offset + 13u64]
+    let j2_sum = (skin2 & 31u32) + ((skin2 >> 5u32) & 31u32) + ((skin2 >> 10u32) & 31u32) + ((skin2 >> 15u32) & 31u32)
+    assert j2_sum > 0u32 && j2_sum < 32u32 && (skin2 >> 20u32) > 0u32
+    let skin3 = words[heads[3u64].word_offset + 13u64]
+    let j3_sum = (skin3 & 31u32) + ((skin3 >> 5u32) & 31u32) + ((skin3 >> 10u32) & 31u32) + ((skin3 >> 15u32) & 31u32)
+    assert j3_sum == 32u32 && (skin3 >> 20u32) == 0u32
+    let skin4 = words[heads[4u64].word_offset + 13u64]
+    assert skin4 == 0u32
+
+    let bytes = (offset * art.VISUAL_PACK_BLOCK + words.len()) * 4u64
+    let .Some(c) = Card.open(0u32) else { assert false; return false }
+    defer { WgpuRaw.context_destroy(c.ctx) }
+
+    let lim = PeWgpuLimits {
+        max_buffer_size: 0u64, max_storage_buffer_binding_size: 0u64, max_uniform_buffer_binding_size: 0u64,
+        max_texture_dimension_2d: 0u32, max_storage_buffers_per_stage: 0u32,
+        max_sampled_textures_per_stage: 0u32, max_compute_workgroups_per_dim: 0u32,
+        max_tlas_instance_count: 0u32, max_texture_array_layers: 0u32,
+    }
+    assert WgpuRaw.context_limits(c.ctx, mut lim) == 0i32
+    if lim.max_storage_buffer_binding_size < bytes || lim.max_buffer_size < bytes { return false }
+
+    let data = c.d.create_buffer("groups", gpu.BufferDesc {
+        size: bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let word_bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for w in words { word_bytes.push_u32_le(w) }
+    let write_off = (offset * art.VISUAL_PACK_BLOCK * 4u64).to_u32()
+    c.d.queue_write_buffer(data, write_off, word_bytes.view_of())?
+
+    let ask = Vec.with_capacity<u32>(4600u64)
+    for gi in 0u64..heads.len() {
+        let h = heads[gi]
+        let at = starts[gi]
+        for k in 0u64..h.count {
+            ask.push(((offset.to_u32() + at) << art.VISUAL_PACK_LOCAL_BITS) | k.to_u32())
+        }
+    }
+    assert ask.len() == 4600u64
+
+    let asked = c.buffer(ask.view_of(), gpu.BUF_STORAGE)?
+    let told_bytes = ask.len() * 7u64 * 16u64
+    let told = c.d.create_buffer("told", gpu.BufferDesc {
+        size: told_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    })?
+
+    let linked = pe_render.linked_text(PACKED_PROBE_WGSL, pe_render.TextOptions {})?
+    let pipeline = c.compute(linked, "probe")?
+    let entries: [pe_gpu_abi.BindGroupEntry; 3] = [
+        whole(0u32, asked),
+        whole(1u32, told),
+        whole(60u32, data),
+    ]
+    let group = c.d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+    let none: [u32; 0] = []
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_compute_pass("probe")
+    e.set_compute_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+    let workgroups = ((ask.len() + 63u64) / 64u64).to_u32()
+    e.dispatch_workgroups(workgroups, 1u32, 1u32)
+    e.end_compute_pass()
+    c.ask(mut e, 158u32, told, told_bytes.to_u32())?
+    let _ = c.d.submit_hidden(e)?
+    c.run()
+
+    let raw = c.answer(158u32, told_bytes / 4u64)
+    let read = Vec.with_capacity<f32>(raw.len())
+    for w in raw { read.push(std.f32.from_bits(w)) }
+    assert read.len() == 4600u64 * 28u64
+
+    let row_at = 0u64
+    for gi in 0u64..heads.len() {
+        let h = heads[gi]
+        let unpacked = Vec.new<art.ModelVertex>()
+        h.unpack(words.view_of(), mut unpacked)
+        for k in 0u64..unpacked.len() {
+            let v = unpacked[k]
+            let r = row_at * 28u64
+            let vertex_id = h.first.to_u64() + k
+            // Exact bit-for-bit position, vertex index, UV, 32-mode projected_vertex failure flags, and joint IDs.
+            assert std.f32.to_bits(read[r + 0u64]) == std.f32.to_bits(v.pos[0u64])
+            assert std.f32.to_bits(read[r + 1u64]) == std.f32.to_bits(v.pos[1u64])
+            assert std.f32.to_bits(read[r + 2u64]) == std.f32.to_bits(v.pos[2u64])
+            assert read[r + 3u64] == (h.first + k.to_u32()).to_f32()
+            assert std.f32.to_bits(read[r + 16u64]) == std.f32.to_bits(v.uv[0u64])
+            assert std.f32.to_bits(read[r + 17u64]) == std.f32.to_bits(v.uv[1u64])
+            if read[r + 18u64] != 0.0f32 || read[r + 19u64] != 0.0f32 {
+                std.test.assert_eq(
+                    "projected vertex ${vertex_id} failed at [mode=${read[r + 18u64]}, attr=${read[r + 19u64]}]",
+                    false,
+                    true,
+                )
+            }
+            for c_i in 0u64..4u64 {
+                assert read[r + 12u64 + c_i] == v.joints[c_i].to_f32()
+            }
+            let want_n: [f32; 4] = [
+                v.normal[0u64].to_f32() / 127.0f32,
+                v.normal[1u64].to_f32() / 127.0f32,
+                v.normal[2u64].to_f32() / 127.0f32,
+                v.normal[3u64].to_f32() / 127.0f32,
+            ]
+            let want_c: [f32; 4] = [
+                v.color[0u64].to_f32() / 255.0f32,
+                v.color[1u64].to_f32() / 255.0f32,
+                v.color[2u64].to_f32() / 255.0f32,
+                v.color[3u64].to_f32() / 255.0f32,
+            ]
+            let want_w: [f32; 4] = [
+                v.weights[0u64].to_f32() / 255.0f32,
+                v.weights[1u64].to_f32() / 255.0f32,
+                v.weights[2u64].to_f32() / 255.0f32,
+                v.weights[3u64].to_f32() / 255.0f32,
+            ]
+            let want_t: [f32; 4] = [
+                v.tangent[0u64].to_f32() / 127.0f32,
+                v.tangent[1u64].to_f32() / 127.0f32,
+                v.tangent[2u64].to_f32() / 127.0f32,
+                v.tangent[3u64].to_f32() / 127.0f32,
+            ]
+            packed_near4(read.view_of(), r + 4u64, want_n, 1e-5f32, vertex_id)
+            packed_near4(read.view_of(), r + 8u64, want_c, 1e-5f32, vertex_id)
+            packed_near4(read.view_of(), r + 20u64, want_w, 1e-5f32, vertex_id)
+            packed_near4(read.view_of(), r + 24u64, want_t, 0.005f32, vertex_id)
+            row_at += 1u64
+        }
+    }
+    assert row_at == 4600u64
+    true
+}
+
+test "ER-158: shaders read the vertices that were packed across 4,600 vertices and 32 modes" {
+    provide { WgpuRaw } {
+        assert compare_packed_vertices(0u64)?
+    }
+}
+
+test "ER-158: groups behind 512 MiB read the same across 4,600 vertices and 32 modes" {
+    provide { WgpuRaw } {
+        let ran = compare_packed_vertices((1u64 << 21u64) + 3u64)?
+        if std.os.target_os() == 1u8 { assert ran }
+    }
+}

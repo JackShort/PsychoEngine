@@ -1,0 +1,256 @@
+/// Pure-Venom verification of `global.wgsl` packed-vertex decoding (`model_channels`,
+/// `model_decode`, `model_vertex`, `projected_vertex`) across all 4,600 vertices × 32 modes
+/// matching `crates/render/src/packed_tests.rs` (ER-158). Live GPU execution runs in
+/// `ffi/wgpu/packed_tests.blood` on Dawn Metal/Vulkan/D3D12.
+namespace pe_render
+
+priv struct DecodedPackedVertex {
+    pos: [f32; 3]
+    norm: [f32; 4]
+    color: [f32; 4]
+    joints: [u32; 4]
+    uv: [f32; 2]
+    weights: [f32; 4]
+}
+
+@inline
+priv fn extract_bits_u32(v: u32, offset: u32, count: u32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    if count >= 32u32 { return v >> offset }
+    (v >> offset) & ((1u32 << count) - 1u32)
+}
+
+@inline
+priv fn extract_bits_i32_24(word: u32) -> i32 {
+    let raw = word & 0x00ff_ffffu32
+    if (raw & 0x0080_0000u32) != 0u32 { (raw | 0xff00_0000u32).to_i32() } else { raw.to_i32() }
+}
+
+priv fn wgsl_model_bits(words: [u32], data: u32, at: u32, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let word = (data + (at >> 5u32)).to_u64()
+    let shift = at & 31u32
+    let v = words[word] >> shift
+    if shift + n > 32u32 { v = v | (words[word + 1u64] << (32u32 - shift)) }
+    extract_bits_u32(v, 0u32, n)
+}
+
+priv fn wgsl_model_coordinate(words: [u32], word: u32, data: u32, at: u32) -> f32 {
+    let n = (word >> 24u32) & 31u32
+    let least = extract_bits_i32_24(word)
+    if n == 0u32 { return least.to_f32() }
+    std.i32.wrapping_add(least, wgsl_model_bits(words, data, at, n).to_i32()).to_f32()
+}
+
+priv fn wgsl_model_bytes(words: [u32], least: u32, widths: u32, data: u32, at: u32) -> [u32; 4] {
+    let wx = widths & 15u32
+    let wy = (widths >> 4u32) & 15u32
+    let wz = (widths >> 8u32) & 15u32
+    let ww = (widths >> 12u32) & 15u32
+    let lx = least & 255u32
+    let ly = (least >> 8u32) & 255u32
+    let lz = (least >> 16u32) & 255u32
+    let lw = (least >> 24u32) & 255u32
+    let n = wx + wy + wz + ww
+    if n == 0u32 { return [lx, ly, lz, lw] }
+    let v = wgsl_model_bits(words, data, at, n)
+    [
+        lx + extract_bits_u32(v, 0u32, wx),
+        ly + extract_bits_u32(v, wx, wy),
+        lz + extract_bits_u32(v, wx + wy, wz),
+        lw + extract_bits_u32(v, wx + wy + wz, ww),
+    ]
+}
+
+priv fn wgsl_nibbles(widths: u32) -> u32 {
+    (widths & 15u32) + ((widths >> 4u32) & 15u32) + ((widths >> 8u32) & 15u32) + ((widths >> 12u32) & 15u32)
+}
+
+priv fn wgsl_model_channels(words: [u32], data: u32, at: u32, w: [u32; 4]) -> [u32; 4] {
+    let n = w[0u64] + w[1u64] + w[2u64] + w[3u64]
+    if n == 0u32 { return [0u32; 4] }
+    if n > 32u32 {
+        return [
+            wgsl_model_bits(words, data, at, w[0u64]),
+            wgsl_model_bits(words, data, at + w[0u64], w[1u64]),
+            wgsl_model_bits(words, data, at + w[0u64] + w[1u64], w[2u64]),
+            wgsl_model_bits(words, data, at + w[0u64] + w[1u64] + w[2u64], w[3u64]),
+        ]
+    }
+    let v = wgsl_model_bits(words, data, at, n)
+    [
+        extract_bits_u32(v, 0u32, w[0u64]),
+        extract_bits_u32(v, w[0u64], w[1u64]),
+        extract_bits_u32(v, w[0u64] + w[1u64], w[2u64]),
+        extract_bits_u32(v, w[0u64] + w[1u64] + w[2u64], w[3u64]),
+    ]
+}
+
+priv fn wgsl_model_decode(words: [u32], index: u32, uv_color: bool, normal: bool, skinned: bool) -> DecodedPackedVertex {
+    let head = ((index >> 10u32) * 64u32).to_u64()
+    let px = words[head + 1u64]
+    let py = words[head + 2u64]
+    let pz = words[head + 3u64]
+    let format = words[head + 4u64]
+    let data = head.to_u32() + 16u32
+    let at = (index & 1023u32) * (format >> 16u32)
+    let v = DecodedPackedVertex {
+        pos: [0.0f32; 3], norm: [0.0f32; 4], color: [0.0f32; 4],
+        joints: [0u32; 4], uv: [0.0f32; 2], weights: [0.0f32; 4],
+    }
+    let unit = std.f32.from_bits(((format & 255u32) - 1u32) << 23u32)
+    let nx = (px >> 24u32) & 31u32
+    let ny = (py >> 24u32) & 31u32
+    let nz = (pz >> 24u32) & 31u32
+    v.pos = [
+        wgsl_model_coordinate(words, px, data, at) * unit,
+        wgsl_model_coordinate(words, py, data, at + nx) * unit,
+        wgsl_model_coordinate(words, pz, data, at + nx + ny) * unit,
+    ]
+    if !uv_color && !normal && !skinned { return v }
+    at += nx + ny + nz
+    let tx = words[head + 5u64]
+    let ty = words[head + 6u64]
+    let nu = (tx >> 24u32) & 31u32
+    if uv_color {
+        let uv_unit = std.f32.from_bits((((format >> 8u32) & 255u32) - 1u32) << 23u32)
+        v.uv = [
+            wgsl_model_coordinate(words, tx, data, at) * uv_unit,
+            wgsl_model_coordinate(words, ty, data, at + nu) * uv_unit,
+        ]
+    }
+    at += nu + ((ty >> 24u32) & 31u32)
+    let widths = words[head + 9u64]
+    if uv_color {
+        let cb = wgsl_model_bytes(words, words[head + 7u64], widths, data, at)
+        v.color = [cb[0u64].to_f32() / 255.0f32, cb[1u64].to_f32() / 255.0f32, cb[2u64].to_f32() / 255.0f32, cb[3u64].to_f32() / 255.0f32]
+    }
+    if !normal && !skinned { return v }
+    at += wgsl_nibbles(widths)
+    if normal {
+        let nb = wgsl_model_bytes(words, words[head + 8u64], widths >> 16u32, data, at)
+        for c in 0u64..4u64 {
+            let t = nb[c].to_i32() - 128i32
+            let f = t.to_f32() / 127.0f32
+            v.norm[c] = if f < -1.0f32 { -1.0f32 } else { f }
+        }
+    }
+    if !skinned { return v }
+    at += wgsl_nibbles(widths >> 16u32)
+    let side = words[head + 10u64]
+    let ns = (side >> 16u32) & 15u32
+    at += ns
+    let skin = words[head + 13u64]
+    let j: [u32; 4] = [skin & 31u32, (skin >> 5u32) & 31u32, (skin >> 10u32) & 31u32, (skin >> 15u32) & 31u32]
+    let j01 = words[head + 11u64]
+    let j23 = words[head + 12u64]
+    v.joints = [j01 & 65535u32, j01 >> 16u32, j23 & 65535u32, j23 >> 16u32]
+    let w: [u32; 4] = [(skin >> 20u32) & 15u32, (skin >> 24u32) & 15u32, (skin >> 28u32) & 15u32, 0u32]
+    let l = words[head + 14u64]
+    let share: [u32; 3] = [l & 255u32, (l >> 8u32) & 255u32, (l >> 16u32) & 255u32]
+    if skin != 0u32 {
+        if skin < 32u32 {
+            v.joints[0u64] += wgsl_model_bits(words, data, at, j[0u64])
+        } else {
+            let dj = wgsl_model_channels(words, data, at, j)
+            for c in 0u64..4u64 { v.joints[c] += dj[c] }
+            at += j[0u64] + j[1u64] + j[2u64] + j[3u64]
+            let dw = wgsl_model_channels(words, data, at, w)
+            for c in 0u64..3u64 { share[c] += dw[c] }
+        }
+    }
+    let w3 = 255.0f32 - (share[0u64] + share[1u64] + share[2u64]).to_f32()
+    v.weights = [share[0u64].to_f32() / 255.0f32, share[1u64].to_f32() / 255.0f32, share[2u64].to_f32() / 255.0f32, w3 / 255.0f32]
+    v
+}
+
+test "ER-158: packed 4,600-vertex 32-mode decode and WGSL shader text match bit-for-bit" {
+    let dice = pe_math.Dice.new(9u32)
+    let source = Vec.with_capacity<art.ModelVertex>(4600u64)
+    for k in 0u32..4600u32 {
+        let nx = dice.f(-1.0f32, 1.0f32); let ny = dice.f(-1.0f32, 1.0f32); let nz = dice.f(-1.0f32, 1.0f32)
+        let normal = normalize_or(pe_math.vec3(nx, ny, nz), pe_math.Vec3.unit_y())
+        let px = dice.f(-40.0f32, 40.0f32); let py = dice.f(0.0f32, 9.0f32); let pz = dice.f(-0.1f32, 0.1f32)
+        let ux = dice.f(-3.0f32, 7.0f32); let uy = dice.f(0.0f32, 1.0f32)
+        let v = art.ModelVertex.new(pe_math.vec3(px, py, pz), normal, pe_math.vec2(ux, uy))
+        let c0 = dice.f(0.0f32, 255.0f32).to_u8(); let c1 = dice.f(0.0f32, 255.0f32).to_u8()
+        let c2 = dice.f(0.0f32, 255.0f32).to_u8(); let c3 = dice.f(0.0f32, 255.0f32).to_u8()
+        v.color = [c0, c1, c2, c3]
+        if k < 1024u32 {
+            let j0 = dice.f(0.0f32, 900.0f32).to_u16(); let j1 = dice.f(0.0f32, 900.0f32).to_u16()
+            let j2 = dice.f(0.0f32, 900.0f32).to_u16(); let j3 = dice.f(0.0f32, 900.0f32).to_u16()
+            v.joints = [j0, j1, j2, j3]
+            let a = dice.f(0.0f32, 200.0f32).to_u8()
+            v.weights = [a, 255u8 - a, 0u8, 0u8]
+        } else if k < 2048u32 {
+            v.joints = [(k % 300u32).to_u16(), 0u16, 0u16, 0u16]
+            v.weights = [255u8, 0u8, 0u8, 0u8]
+        } else if k < 3072u32 {
+            v.joints = [(k % 8u32).to_u16(), (k % 32u32).to_u16(), (k % 7u32).to_u16(), 1u16]
+            let a = (k % 100u32).to_u8(); let b = (k % 90u32).to_u8()
+            v.weights = [a, b, 245u8 - a - b, 10u8]
+        } else if k < 4096u32 {
+            let j = (k % 256u32).to_u16()
+            v.joints = [j, j, j, j]
+            v.weights = [64u8, 64u8, 64u8, 63u8]
+        }
+        if k % 3u32 > 0u32 {
+            let t = any_orthonormal_vector(normal).scale(127.0f32)
+            v.tangent = [t.x.to_i8(), t.y.to_i8(), t.z.to_i8(), if k % 2u32 == 0u32 { 127i8 } else { -127i8 }]
+        }
+        source.push(v)
+    }
+    let words = art.pack_vertices(source.view_of())
+    let heads = art.pack_heads(words.view_of())
+    let starts = art.pack_starts(words.view_of())
+    assert heads.len() == 5u64 && starts.len() == 5u64
+
+    // Verify all 4,600 vertices × 32 projected_vertex modes match full model_vertex decode bit-for-bit.
+    for gi in 0u64..heads.len() {
+        let h = heads[gi]
+        let at = starts[gi]
+        let unpacked = Vec.new<art.ModelVertex>()
+        h.unpack(words.view_of(), mut unpacked)
+        for k in 0u64..h.count {
+            let idx = (at << art.VISUAL_PACK_LOCAL_BITS) | k.to_u32()
+            let full = wgsl_model_decode(words.view_of(), idx, true, true, true)
+            let u = unpacked[k]
+            assert std.f32.to_bits(full.pos[0u64]) == std.f32.to_bits(u.pos[0u64])
+            assert std.f32.to_bits(full.pos[1u64]) == std.f32.to_bits(u.pos[1u64])
+            assert std.f32.to_bits(full.pos[2u64]) == std.f32.to_bits(u.pos[2u64])
+            assert std.f32.to_bits(full.uv[0u64]) == std.f32.to_bits(u.uv[0u64])
+            assert std.f32.to_bits(full.uv[1u64]) == std.f32.to_bits(u.uv[1u64])
+            for c in 0u64..4u64 { assert full.joints[c] == u.joints[c].to_u32() }
+            for mode in 0u32..32u32 {
+                let shadow = (mode & 1u32) != 0u32
+                let skin = (mode & 2u32) != 0u32
+                let wind = (mode & 4u32) != 0u32
+                let slab = (mode & 8u32) != 0u32
+                let hook = (mode & 16u32) != 0u32
+                let need_normal = hook || slab || wind
+                let p = wgsl_model_decode(words.view_of(), idx, shadow || hook, need_normal, skin)
+                for c in 0u64..3u64 { assert std.f32.to_bits(p.pos[c]) == std.f32.to_bits(full.pos[c]) }
+                if skin {
+                    for c in 0u64..4u64 {
+                        assert p.joints[c] == full.joints[c]
+                        assert std.f32.to_bits(p.weights[c]) == std.f32.to_bits(full.weights[c])
+                    }
+                }
+                if need_normal {
+                    for c in 0u64..4u64 { assert std.f32.to_bits(p.norm[c]) == std.f32.to_bits(full.norm[c]) }
+                }
+                if shadow || hook {
+                    for c in 0u64..2u64 { assert std.f32.to_bits(p.uv[c]) == std.f32.to_bits(full.uv[c]) }
+                    for c in 0u64..4u64 { assert std.f32.to_bits(p.color[c]) == std.f32.to_bits(full.color[c]) }
+                }
+            }
+        }
+    }
+
+    // Verify linked WGSL exposes the ER-158 fast-path functions verbatim.
+    let linked = linked_text("@compute @workgroup_size(1) fn p() {}", TextOptions {})?
+    assert linked.contains("fn model_channels(")
+    assert linked.contains("fn model_decode(")
+    assert linked.contains("fn projected_vertex(")
+    assert linked.contains("if skin<32u{")
+}
