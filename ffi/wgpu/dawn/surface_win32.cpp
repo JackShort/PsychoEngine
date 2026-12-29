@@ -1,9 +1,12 @@
 #include "device.hpp"
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <dawn/native/D3D12Backend.h>
+#include <algorithm>
+#include <cmath>
+#include <cwchar>
 #include <functional>
 
 namespace pe::platform {
@@ -234,6 +237,145 @@ ComPtr<IDXGIAdapter3> findDxgiAdapter(const Context &c) {
     }
     return nullptr;
 }
+struct Win32SurfaceState {
+    HWND hwnd = nullptr;
+    U space = 0; // 0 = sRGB SDR, 1 = scRGB extended linear (G10 P709), 2 = HDR10 Rec.2020 PQ ST.2084 (G2084 P2020)
+    float minNits = 0.001f;
+    float maxNits = 1000.0f;
+    float maxCll = 1000.0f;
+    float maxFall = 400.0f;
+    float paperWhiteNits = 203.0f;
+    ComPtr<IDXGISwapChain4> swapChain;
+};
+
+std::mutex &win32SurfaceRegistryLock() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<WGPUSurface, Win32SurfaceState> &win32SurfaceRegistry() {
+    static std::unordered_map<WGPUSurface, Win32SurfaceState> map;
+    return map;
+}
+
+// Builds DXGI_HDR_METADATA_HDR10 with ITU-R BT.2020 primaries + CIE D65 white point.
+// DXGI units: primaries/white normalized by 50000 (0.00002/unit), MaxMasteringLuminance in 1 nit,
+// MinMasteringLuminance in 0.0001 nit, MaxCLL/MaxFALL in 1 nit.
+DXGI_HDR_METADATA_HDR10 buildDxgiHdr10Metadata(float minNits, float maxNits, float maxCll, float maxFall) {
+    DXGI_HDR_METADATA_HDR10 meta{};
+    meta.RedPrimary[0] = 35400u;   // 0.708
+    meta.RedPrimary[1] = 14600u;   // 0.292
+    meta.GreenPrimary[0] = 8500u;  // 0.170
+    meta.GreenPrimary[1] = 39850u; // 0.797
+    meta.BluePrimary[0] = 6550u;   // 0.131
+    meta.BluePrimary[1] = 2300u;   // 0.046
+    meta.WhitePoint[0] = 15635u;   // 0.3127 (D65)
+    meta.WhitePoint[1] = 16450u;   // 0.3290 (D65)
+    const float clampedMax = std::clamp(std::isfinite(maxNits) ? maxNits : 1000.0f, 100.0f, 10000.0f);
+    const float clampedMin = std::clamp(std::isfinite(minNits) ? minNits : 0.001f, 0.0001f, 5.0f);
+    const float clampedCll = std::clamp(std::isfinite(maxCll) ? maxCll : clampedMax, 100.0f, 10000.0f);
+    const float clampedFall = std::clamp(std::isfinite(maxFall) ? maxFall : 400.0f, 50.0f, clampedCll);
+    meta.MaxMasteringLuminance = static_cast<UINT>(std::lround(clampedMax));
+    meta.MinMasteringLuminance = static_cast<UINT>(std::lround(double(clampedMin) * 10000.0));
+    meta.MaxContentLightLevel = static_cast<UINT16>(std::lround(clampedCll));
+    meta.MaxFrameAverageLightLevel = static_cast<UINT16>(std::lround(clampedFall));
+    return meta;
+}
+
+ComPtr<IDXGIOutput6> findDxgiOutput6(const Context &c, HWND hwnd) {
+    auto adapter3 = findDxgiAdapter(c);
+    if (!adapter3)
+        return nullptr;
+    HMONITOR targetMon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    ComPtr<IDXGIOutput6> fallback;
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIOutput> output;
+        if (adapter3->EnumOutputs(i, &output) == DXGI_ERROR_NOT_FOUND)
+            break;
+        ComPtr<IDXGIOutput6> output6;
+        if (FAILED(output.As(&output6)) || !output6)
+            continue;
+        if (!fallback)
+            fallback = output6;
+        if (targetMon) {
+            DXGI_OUTPUT_DESC1 desc1{};
+            if (SUCCEEDED(output6->GetDesc1(&desc1)) && desc1.Monitor == targetMon)
+                return output6;
+        }
+    }
+    return fallback;
+}
+
+float queryWindowsSdrWhiteNits(const wchar_t *deviceName) {
+#if defined(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)
+    if (!deviceName || !*deviceName)
+        return 0.0f;
+    UINT32 pathCount = 0;
+    UINT32 modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS ||
+        !pathCount)
+        return 0.0f;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) !=
+        ERROR_SUCCESS)
+        return 0.0f;
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS)
+            continue;
+        if (std::wcscmp(srcName.viewGdiDeviceName, deviceName) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL sdr{};
+        sdr.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        sdr.header.size = sizeof(sdr);
+        sdr.header.adapterId = paths[i].targetInfo.adapterId;
+        sdr.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sdr.header) == ERROR_SUCCESS && sdr.SDRWhiteLevel > 0u) {
+            return std::clamp((static_cast<float>(sdr.SDRWhiteLevel) / 1000.0f) * 80.0f, 80.0f, 480.0f);
+        }
+    }
+#else
+    (void)deviceName;
+#endif
+    return 0.0f;
+}
+
+bool applyDxgiSwapChainHdr(IDXGISwapChain4 *swapChain, U space, const DXGI_HDR_METADATA_HDR10 &meta,
+                           std::string &error) {
+    if (!swapChain)
+        return true;
+    const DXGI_COLOR_SPACE_TYPE cs = space == 2u   ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                     : space == 1u ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support = 0u;
+    if (FAILED(swapChain->CheckColorSpaceSupport(cs, &support)) ||
+        !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+        error = "DXGI swapchain does not support requested HDR/EDR color space";
+        return false;
+    }
+    if (FAILED(swapChain->SetColorSpace1(cs))) {
+        error = "IDXGISwapChain4::SetColorSpace1 failed";
+        return false;
+    }
+    if (space == 2u) {
+        DXGI_HDR_METADATA_HDR10 copy = meta;
+        if (FAILED(swapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(copy), &copy))) {
+            error = "IDXGISwapChain4::SetHDRMetaData(HDR10) failed";
+            return false;
+        }
+    } else if (space == 1u) {
+        DXGI_HDR_METADATA_HDR10 copy = meta;
+        (void)swapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(copy), &copy);
+    } else {
+        (void)swapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0u, nullptr);
+    }
+    return true;
+}
 } // namespace
 
 void withAutoreleasePool(void (*fn)(void *), void *ctx) {
@@ -257,16 +399,237 @@ Surface createSurface(const Instance &instance, U kind, Q handleA, Q handleB, st
         error = "Expected a Win32 HWND";
         return nullptr;
     }
+    HWND hwnd = reinterpret_cast<HWND>(uintptr_t(handleA));
     SurfaceSourceWindowsHWND source{};
-    source.hwnd = reinterpret_cast<void *>(uintptr_t(handleA));
+    source.hwnd = reinterpret_cast<void *>(hwnd);
     source.hinstance =
         handleB ? reinterpret_cast<void *>(uintptr_t(handleB)) : static_cast<void *>(GetModuleHandleW(nullptr));
     SurfaceDescriptor d{};
     d.nextInChain = &source;
     auto surface = instance.CreateSurface(&d);
-    if (!surface)
+    if (!surface) {
         error = "Win32 surface creation failed";
+        return nullptr;
+    }
+    Lock g(win32SurfaceRegistryLock());
+    Win32SurfaceState st{};
+    st.hwnd = hwnd;
+    win32SurfaceRegistry()[surface.Get()] = std::move(st);
     return surface;
+}
+
+void attachDxgiSwapChain(WGPUSurface surface, IDXGISwapChain4 *swapChain) {
+    if (!surface)
+        return;
+    Lock g(win32SurfaceRegistryLock());
+    win32SurfaceRegistry()[surface].swapChain = swapChain;
+}
+
+int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
+    if (!out)
+        return -1;
+    *out = {};
+    bool supportsRgba16f = false;
+    bool supportsRgb10a2 = false;
+    HWND hwnd = nullptr;
+    if (c.surface) {
+        SurfaceCapabilities caps{};
+        if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success)
+            return -2;
+        for (size_t i = 0; i < caps.presentModeCount; ++i) {
+            auto m = caps.presentModes[i];
+            out->present |= m == PresentMode::Fifo        ? 1u
+                            : m == PresentMode::Immediate ? 2u
+                            : m == PresentMode::Mailbox   ? 4u
+                                                          : 8u;
+        }
+        for (size_t i = 0; i < caps.formatCount; ++i) {
+            if (caps.formats[i] == TextureFormat::RGBA16Float)
+                supportsRgba16f = true;
+            if (caps.formats[i] == TextureFormat::RGB10A2Unorm)
+                supportsRgb10a2 = true;
+        }
+        Lock g(win32SurfaceRegistryLock());
+        auto it = win32SurfaceRegistry().find(c.surface.Get());
+        if (it != win32SurfaceRegistry().end())
+            hwnd = it->second.hwnd;
+    } else {
+        out->present = 1u;
+        supportsRgba16f = true;
+        supportsRgb10a2 = true;
+    }
+
+    auto output6 = findDxgiOutput6(c, hwnd);
+    if (!output6) {
+        if (supportsRgba16f)
+            out->extended |= 1u | 2u;
+        if (supportsRgb10a2)
+            out->extended |= 4u;
+        out->coarse = 0u;
+        return 0;
+    }
+
+    DXGI_OUTPUT_DESC1 desc1{};
+    if (FAILED(output6->GetDesc1(&desc1))) {
+        out->coarse = 0u;
+        return 0;
+    }
+
+    const bool isHdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (supportsRgba16f)
+        out->extended |= 1u | 2u; // Extended sRGB + scRGB G10 P709
+    if (supportsRgb10a2 || isHdr)
+        out->extended |= 4u; // HDR10 Rec.2020 PQ G2084 P2020
+
+    out->coarse = isHdr ? 2u : 1u;
+    const float reportedWhite = queryWindowsSdrWhiteNits(desc1.DeviceName);
+    const float paperWhite = reportedWhite > 0.0f ? reportedWhite : (isHdr ? 203.0f : 80.0f);
+    const float peakNits =
+        (isHdr && desc1.MaxLuminance > 0.0f) ? std::clamp(desc1.MaxLuminance, paperWhite, 10000.0f) : 100.0f;
+    const float headroom = isHdr ? std::clamp(peakNits / std::max(paperWhite, 80.0f), 1.0f, 64.0f) : 1.0f;
+
+    out->white = paperWhite;
+    out->peak = peakNits;
+    out->headroom = headroom;
+    out->potential = headroom;
+    out->current = headroom;
+    return 0;
+}
+
+int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
+    std::lock_guard guard(c.lock);
+    if (!cfg.width || !cfg.height || cfg.width > c.limits.maxTextureDimension2D ||
+        cfg.height > c.limits.maxTextureDimension2D) {
+        error = "surface dimensions exceed GPU capabilities";
+        return c.fail(error);
+    }
+
+    TextureFormat requested = pe::format(cfg.format, c.format);
+    if (cfg.space == 1u && requested != TextureFormat::RGBA16Float)
+        requested = TextureFormat::RGBA16Float;
+    else if (cfg.space == 2u && requested != TextureFormat::RGB10A2Unorm &&
+             requested != TextureFormat::RGBA16Float)
+        requested = TextureFormat::RGB10A2Unorm;
+    if (requested == TextureFormat::Undefined) {
+        error = "unsupported surface format";
+        return c.fail(error);
+    }
+
+    c.width = cfg.width;
+    c.height = cfg.height;
+    c.image = nullptr;
+    c.window = nullptr;
+    auto usage = TextureUsage(cfg.usage) | TextureUsage::RenderAttachment;
+    TextureFormat selected = requested;
+
+    if (!c.surface) {
+        TextureDescriptor d{};
+        d.label = "Headless screen";
+        d.format = selected;
+        d.size = {c.width, c.height, 1};
+        d.usage = usage | TextureUsage::CopySrc | TextureUsage::TextureBinding;
+        c.image = c.device.CreateTexture(&d);
+        if (c.image)
+            c.window = c.image.CreateView();
+        c.configured = bool(c.window);
+    } else {
+        SurfaceCapabilities caps{};
+        if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success || !caps.formatCount) {
+            error = "surface capabilities unavailable";
+            return c.fail(error);
+        }
+        auto hasFmt = [&](TextureFormat fmt) {
+            return std::find(caps.formats, caps.formats + caps.formatCount, fmt) !=
+                   caps.formats + caps.formatCount;
+        };
+        if (!hasFmt(selected)) {
+            if (cfg.space == 2u && hasFmt(TextureFormat::RGBA16Float))
+                selected = TextureFormat::RGBA16Float;
+            else if (cfg.space == 1u && hasFmt(TextureFormat::RGBA16Float))
+                selected = TextureFormat::RGBA16Float;
+            else
+                selected = caps.formats[0];
+        }
+
+        SurfaceConfiguration sc{};
+        sc.width = c.width;
+        sc.height = c.height;
+        sc.device = c.device;
+        sc.format = selected;
+        sc.usage = usage | (caps.usages & TextureUsage::CopySrc);
+        auto mode = cfg.present == 1u   ? PresentMode::Immediate
+                    : cfg.present == 2u ? PresentMode::Mailbox
+                    : cfg.present == 3u ? PresentMode::FifoRelaxed
+                                        : PresentMode::Fifo;
+        if (std::find(caps.presentModes, caps.presentModes + caps.presentModeCount, mode) !=
+            caps.presentModes + caps.presentModeCount)
+            sc.presentMode = mode;
+        auto alpha = cfg.alpha == 1u   ? CompositeAlphaMode::Opaque
+                     : cfg.alpha == 2u ? CompositeAlphaMode::Premultiplied
+                                       : CompositeAlphaMode::Auto;
+        if (alpha != CompositeAlphaMode::Auto &&
+            std::find(caps.alphaModes, caps.alphaModes + caps.alphaModeCount, alpha) !=
+                caps.alphaModes + caps.alphaModeCount)
+            sc.alphaMode = alpha;
+        else
+            sc.alphaMode = CompositeAlphaMode::Auto;
+        c.surface.Configure(&sc);
+        c.configured = true;
+
+        Win32SurfaceState st{};
+        {
+            Lock g(win32SurfaceRegistryLock());
+            auto &entry = win32SurfaceRegistry()[c.surface.Get()];
+            entry.space = cfg.space;
+            if (auto out6 = findDxgiOutput6(c, entry.hwnd)) {
+                DXGI_OUTPUT_DESC1 desc1{};
+                if (SUCCEEDED(out6->GetDesc1(&desc1))) {
+                    if (desc1.MaxLuminance >= 100.0f)
+                        entry.maxNits = desc1.MaxLuminance;
+                    if (desc1.MinLuminance > 0.0f && desc1.MinLuminance <= 5.0f)
+                        entry.minNits = desc1.MinLuminance;
+                    if (desc1.MaxFullFrameLuminance >= 50.0f)
+                        entry.maxFall = desc1.MaxFullFrameLuminance;
+                }
+            }
+            st = entry;
+        }
+        if (st.swapChain) {
+            const auto meta = buildDxgiHdr10Metadata(st.minNits, st.maxNits, st.maxCll, st.maxFall);
+            if (!applyDxgiSwapChainHdr(st.swapChain.Get(), st.space, meta, error))
+                return c.fail(error);
+        }
+    }
+
+    c.format = selected;
+    return c.configured ? 0 : c.fail("unable to configure screen");
+}
+
+int applyHdr10Metadata(const Context &c, float minNits, float maxNits, float maxCll, float maxFall,
+                       float paperWhiteNits) {
+    if (!c.surface)
+        return -2;
+    Win32SurfaceState st{};
+    {
+        Lock g(win32SurfaceRegistryLock());
+        auto it = win32SurfaceRegistry().find(c.surface.Get());
+        if (it == win32SurfaceRegistry().end())
+            return -2;
+        it->second.minNits = std::clamp(std::isfinite(minNits) ? minNits : 0.001f, 0.0001f, 5.0f);
+        it->second.maxNits = std::clamp(std::isfinite(maxNits) ? maxNits : 1000.0f, 100.0f, 10000.0f);
+        it->second.maxCll = std::clamp(std::isfinite(maxCll) ? maxCll : it->second.maxNits, 100.0f, 10000.0f);
+        it->second.maxFall = std::clamp(std::isfinite(maxFall) ? maxFall : 400.0f, 50.0f, it->second.maxCll);
+        it->second.paperWhiteNits =
+            std::clamp(std::isfinite(paperWhiteNits) ? paperWhiteNits : 203.0f, 80.0f, 400.0f);
+        st = it->second;
+    }
+    if (st.swapChain) {
+        std::string err;
+        const auto meta = buildDxgiHdr10Metadata(st.minNits, st.maxNits, st.maxCll, st.maxFall);
+        if (!applyDxgiSwapChainHdr(st.swapChain.Get(), st.space, meta, err))
+            return -2;
+    }
+    return 0;
 }
 
 std::vector<std::string> runtimeSearchPaths(const uint8_t *dxcPath, size_t dxcLen) {
@@ -410,6 +773,33 @@ int dispatchNativeUpscaler(Job &, UpscalerResource &, const Texture &, const Tex
 }
 
 } // namespace pe::platform
+
+extern "C" {
+
+PE_WGPU_EXPORT int pe_wgpu_surface_configure_hdr(pe::Q id, const pe::SurfaceCfg *cfg) {
+    auto c = pe::find(id);
+    if (!c || !cfg)
+        return -1;
+    std::string err;
+    return pe::platform::configureSurface(*c, *cfg, err) ? -2 : 0;
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_query_hdr(pe::Q id, pe::SurfaceHdr *out) {
+    auto c = pe::find(id);
+    if (!c || !out)
+        return -1;
+    return pe::platform::querySurfaceHdr(*c, out);
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_set_hdr10_metadata(pe::Q id, float minNits, float maxNits, float maxCll,
+                                                      float maxFall, float paperWhiteNits) {
+    auto c = pe::find(id);
+    if (!c)
+        return -1;
+    return pe::platform::applyHdr10Metadata(*c, minNits, maxNits, maxCll, maxFall, paperWhiteNits);
+}
+
+} // extern "C"
 
 #if defined(_MSVC_STL_UPDATE) && _MSVC_STL_UPDATE <= 202503L
 // Official prebuilt Dawn Windows archives are compiled with newer MSVC STL toolsets
