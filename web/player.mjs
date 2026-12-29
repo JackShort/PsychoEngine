@@ -133,8 +133,9 @@ const W = Object.freeze({
   load: [, 'load', 'clear'],
 })
 
-let _decoder = null
-let _encoder = null
+let _decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null
+if (_decoder) _decoder.decode()
+let _encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 const getDecoder = () => (_decoder ??= new TextDecoder('utf-8'))
 // The Encoding API disallows views into shared linear memory. Copy only the
 // returned UTF-8 bytes, never the entire memory or an ordinary Wasm view.
@@ -2077,6 +2078,20 @@ function toU8(input) {
 }
 
 function withU8(e, data, fn) {
+  if (typeof data === 'string') {
+    const strLen = data.length
+    if (strLen === 0) return fn(0, 0)
+    if (strLen >= 4096 && !(typeof SharedArrayBuffer !== 'undefined' && e.memory.buffer instanceof SharedArrayBuffer)) {
+      const slot = allocBytes(e, strLen, 16)
+      try {
+        const view = new Uint8Array(e.memory.buffer, slot.ptr, strLen)
+        const res = getEncoder().encodeInto(data, view)
+        if (res.read === strLen) return fn(slot.ptr, res.written)
+      } finally {
+        freeBytes(e, slot.ptr, slot.cap)
+      }
+    }
+  }
   const bytes = toU8(data)
   if (bytes.length === 0) return fn(0, 0)
   const slot = allocBytes(e, bytes.length, 16)
@@ -2559,7 +2574,7 @@ export class Renderer {
       timingFrame: this._filmShadows ? 0 : nextFrame,
       scene: !!gameHandle,
       spans: this._instrumented,
-      custom: this._game?._world?.game?.gpu?.passes,
+      custom: this._game?._worldGame ? this._game._worldGame()?.gpu?.passes : this._game?._world?.game?.gpu?.passes,
       onAfterFrame: this._presentedArmed ? (tex) => {
         if (!tex) return
         this._presentedArmed = false
@@ -4300,10 +4315,118 @@ function bindProfileClock(exports) {
   table.set(0, bridge.exports.t)
 }
 
+const GAME_META_FALLBACK = Symbol('game_meta_fallback')
+
+function skipJsonWs(text, i, n) {
+  while (i < n) {
+    const c = text.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13) i++
+    else break
+  }
+  return i
+}
+
+function skipJsonString(text, i, n) {
+  i++
+  while (i < n) {
+    const c = text.charCodeAt(i)
+    if (c === 34) return i + 1
+    if (c === 92) i += 2
+    else i++
+  }
+  return -1
+}
+
+function skipJsonValue(text, i, n) {
+  i = skipJsonWs(text, i, n)
+  if (i >= n) return -1
+  const c = text.charCodeAt(i)
+  if (c === 34) return skipJsonString(text, i, n)
+  if (c === 123 || c === 91) {
+    let depth = 0
+    while (i < n) {
+      const ch = text.charCodeAt(i)
+      if (ch === 34) {
+        i = skipJsonString(text, i, n)
+        if (i < 0) return -1
+        continue
+      }
+      if (ch === 123 || ch === 91) depth++
+      else if (ch === 125 || ch === 93) {
+        depth--
+        if (depth === 0) return i + 1
+      }
+      i++
+    }
+    return -1
+  }
+  while (i < n) {
+    const ch = text.charCodeAt(i)
+    if (ch === 44 || ch === 125 || ch === 93 || ch === 32 || ch === 9 || ch === 10 || ch === 13) return i
+    i++
+  }
+  return n
+}
+
+// Extracts only the top-level `"game"` member from serialized project JSON
+// without eagerly parsing multi-megabyte `"scene"` entity payloads.
+function extractTopLevelGame(text) {
+  if (typeof text !== 'string') return GAME_META_FALLBACK
+  const n = text.length
+  let i = skipJsonWs(text, 0, n)
+  if (i >= n || text.charCodeAt(i) !== 123) return undefined
+  i = skipJsonWs(text, i + 1, n)
+  if (i < n && text.charCodeAt(i) === 125) return undefined
+  while (i < n) {
+    if (text.charCodeAt(i) !== 34) return GAME_META_FALLBACK
+    const keyStart = i + 1
+    const keyEnd = skipJsonString(text, i, n)
+    if (keyEnd < 0) return GAME_META_FALLBACK
+    const rawKeyLen = (keyEnd - 1) - keyStart
+    let isGame = false
+    if (rawKeyLen === 4 &&
+        text.charCodeAt(keyStart) === 103 &&
+        text.charCodeAt(keyStart + 1) === 97 &&
+        text.charCodeAt(keyStart + 2) === 109 &&
+        text.charCodeAt(keyStart + 3) === 101) {
+      isGame = true
+    } else if (rawKeyLen > 4) {
+      const esc = text.indexOf('\\', keyStart)
+      if (esc !== -1 && esc < keyEnd - 1) {
+        try {
+          isGame = JSON.parse(text.slice(i, keyEnd)) === 'game'
+        } catch {
+          return GAME_META_FALLBACK
+        }
+      }
+    }
+    i = skipJsonWs(text, keyEnd, n)
+    if (i >= n || text.charCodeAt(i) !== 58) return GAME_META_FALLBACK
+    const valStart = skipJsonWs(text, i + 1, n)
+    const valEnd = skipJsonValue(text, valStart, n)
+    if (valEnd < 0) return GAME_META_FALLBACK
+    if (isGame) {
+      try {
+        return JSON.parse(text.slice(valStart, valEnd))
+      } catch {
+        return GAME_META_FALLBACK
+      }
+    }
+    i = skipJsonWs(text, valEnd, n)
+    if (i >= n) return GAME_META_FALLBACK
+    const sep = text.charCodeAt(i)
+    if (sep === 125) return undefined
+    if (sep !== 44) return GAME_META_FALLBACK
+    i = skipJsonWs(text, i + 1, n)
+  }
+  return GAME_META_FALLBACK
+}
+
 export class Game {
   constructor(worldJson = '{}', codeBytes = new Uint8Array(), navTiles = null, existingHandle = 0n) {
     this._worldText = typeof worldJson === 'string' ? worldJson : JSON.stringify(worldJson ?? {})
-    this._world = safeJsonParse(this._worldText, { game: {}, scene: { entities: [] } }) || { game: {}, scene: { entities: [] } }
+    this._worldCache = undefined
+    this._gameMeta = undefined
     this._code = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes ?? 0)
     this._navTiles = navTiles instanceof Uint8Array ? navTiles : navTiles ? new Uint8Array(navTiles) : null
     const e = requireWasm().exports
@@ -4312,6 +4435,8 @@ export class Game {
     }
     this._exports = e
     this._handle = 0n
+    this._saveSlot = { ptr: 0, cap: 0 }
+    this._saveHint = 8192
     this._gameWasm = null
     this._gameWasmLive = 0n
     this._programs = []
@@ -4337,7 +4462,28 @@ export class Game {
     this._guestSteps = []
     // Match Arc identity in the streamed catalog. A separately opened world
     // may use the same names and still refer to completely different bytes.
-    this._streamKey = this._world.game?.play?.levels?.cells?.stream ? {} : null
+    this._streamKey = this._worldGame()?.play?.levels?.cells?.stream ? {} : null
+  }
+
+  get _world() {
+    if (this._worldCache === undefined) {
+      this._worldCache = safeJsonParse(this._worldText, { game: {}, scene: { entities: [] } }) || { game: {}, scene: { entities: [] } }
+    }
+    return this._worldCache
+  }
+
+  set _world(value) {
+    this._worldCache = value
+    this._gameMeta = value?.game ?? undefined
+  }
+
+  _worldGame() {
+    if (this._worldCache !== undefined) return this._worldCache?.game
+    if (this._gameMeta === undefined) {
+      const extracted = extractTopLevelGame(this._worldText)
+      this._gameMeta = extracted === GAME_META_FALLBACK ? (this._world?.game ?? null) : (extracted ?? null)
+    }
+    return this._gameMeta ?? undefined
   }
 
   _installNavigation() {
@@ -4411,7 +4557,7 @@ export class Game {
     // ABI 2 numbers behavior modules in ascending order of their SDK names.
     // A module index of zero always denotes the world.
     if (!this._profileModules) {
-      const sdk = this._world.game?.play?.sdk ?? {}
+      const sdk = this._worldGame()?.play?.sdk ?? {}
       this._profileModules = ['world', ...Object.keys(sdk.behaviors ?? {}).sort()]
     }
     const module = typeof call.module === 'number' ? this._profileModules[call.module] :
@@ -4578,6 +4724,7 @@ export class Game {
     const e = this._wasm()
     const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_controls(this._handle, ptr, len))))
     if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'controls failed'))
+    this._saveHint += str.length + 80
     this._dropAbandonedPrograms()
     return ret >>> 0
   }
@@ -4587,6 +4734,7 @@ export class Game {
     const e = this._wasm()
     const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_command(this._handle, ptr, len))))
     if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'command failed'))
+    this._saveHint += str.length + 80
     this._dropAbandonedPrograms()
     return ret >>> 0
   }
@@ -4786,7 +4934,10 @@ export class Game {
     const cloned = guardWasmCall(() => e.pe_game_clone(this._handle))
     if (cloned) {
       const copy = new Game(this._worldText, this._code, this._navTiles, cloned)
+      copy._worldCache = this._worldCache
+      copy._gameMeta = this._gameMeta
       copy._streamKey = this._streamKey
+      copy._saveHint = this._saveHint
       if (this._gameWasm && this._gameWasmLive) {
         const liveCopy = this._gameWasm.copy(this._gameWasmLive)
         if (!liveCopy) {
@@ -4812,6 +4963,7 @@ export class Game {
     const hasSeat = Number.isInteger(seat) ? 1 : 0
     const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
     if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
+    this._saveHint = 8192
     this._installNavigation()
     this._forgetPrograms()
     if (this._gameWasm) {
@@ -4843,7 +4995,18 @@ export class Game {
 
   save() {
     const e = this._wasm()
-    return callOutString(e, 'pe_game_save', 'pe_game_read_out', null, this._handle, [], 8192, false)
+    const slot = this._saveSlot
+    growScratch(e, slot, Math.max(8192, this._saveHint))
+    const len = guardWasmCall(() => e.pe_game_save(this._handle, slot.ptr, slot.cap)) >>> 0
+    if (len === 0) return ''
+    if (len > slot.cap) {
+      this._saveHint = len + 1024
+      growScratch(e, slot, len)
+      const got = guardWasmCall(() => e.pe_game_read_out(this._handle, slot.ptr, len)) >>> 0
+      return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, Math.min(got, len)))
+    }
+    this._saveHint = Math.max(8192, len + 1024)
+    return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, len))
   }
 
   restore(text) {
@@ -4852,6 +5015,7 @@ export class Game {
     if (this._gameWasm?.abiVersion === 2) return this._restoreTyped(str, false)
     const ok = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_restore(this._handle, ptr, len))))
     if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid save record'))
+    this._saveHint = Math.max(8192, str.length + 1024)
     if (this._programs.length) this._restoredProgram(this._epochCount(str))
   }
 
@@ -5041,13 +5205,14 @@ export class Game {
   // earlier tick. Guest handles cannot be shared by navigation copies.
   _program() {
     return {
-      world: this._world, text: this._worldText, code: this._code, revision: this._edition,
+      world: this._worldCache, gameMeta: this._gameMeta, text: this._worldText, code: this._code, revision: this._edition,
       guest: this._gameWasm, live: this._gameWasmLive,
     }
   }
 
   _useProgram(p) {
-    this._world = p.world
+    this._worldCache = p.world
+    this._gameMeta = p.gameMeta !== undefined ? p.gameMeta : p.world?.game
     this._worldText = p.text
     this._code = p.code
     this._edition = p.revision
@@ -5195,7 +5360,8 @@ export class Game {
       )
     )
     this._worldText = nextText
-    this._world = safeJsonParse(nextText, this._world) || this._world
+    this._worldCache = undefined
+    this._gameMeta = undefined
     if (toRev !== undefined) this._edition = String(toRev)
     return out
   }
@@ -5215,11 +5381,18 @@ export class Game {
     const handle = this._handle
     if (!handle) return
     const e = this._exports
+    const slot = this._saveSlot
     this._handle = 0n
     this._exports = null
+    this._saveSlot = { ptr: 0, cap: 0 }
     if (!e) return
-    if (e !== activeWasm?.exports) e.pe_game_close(handle)
-    else if (!poisoned) guardWasmCall(() => e.pe_game_close(handle))
+    if (e !== activeWasm?.exports) {
+      e.pe_game_close(handle)
+      freeBytes(e, slot.ptr, slot.cap)
+    } else if (!poisoned) {
+      guardWasmCall(() => e.pe_game_close(handle))
+      freeBytes(e, slot.ptr, slot.cap)
+    }
   }
 }
 
