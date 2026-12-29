@@ -35,6 +35,8 @@ pub struct SceneModels {
     software: bool = false
     software_excluded: Vec<u32> = []
     pub lists: InstanceLists
+    /// Only split off opaque depth when all source ranges are certified.
+    depth_only: bool = false
     /// What moves the actors of a scene that runs. At most one, and `Painter.live` takes it.
     pub living: Vec<LivingModels>
     /// Without it: where the actors are in the next picture, and what else moves their pieces
@@ -70,7 +72,14 @@ pub fn Painter.follow_models(mut t: Painter, mut k: Keeper, move lists: Instance
     t.release_visibility(mut k)
     for i in 0u64..t.scene.len() { t.scene[i].give_back(mut k) }
     t.scene.clear()
-    t.scene.push(SceneModels { lists, living: [], states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [], cuts: [], pages: [], behind: Behind.with_visibility(mut k, t.air.visibility)?, wear: [] })
+    // A caller can supply draw ranges and a GPU buffer without giving
+    // us the vertex alpha. In that case keep the original coverage pass.
+    // A pending page without intermediate steps will be scanned by place.
+    let depth_only = true
+    for model in lists.models {
+        if !model.checked_alpha && (!(model.base is .None) || !model.steps.is_empty()) { depth_only = false; break }
+    }
+    t.scene.push(SceneModels { lists, depth_only, living: [], states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [], cuts: [], pages: [], behind: Behind.with_visibility(mut k, t.air.visibility)?, wear: [] })
 }
 
 /// The actors in the lists live from now on.
@@ -567,7 +576,7 @@ fn SceneModels.cast_sun(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, caster
         if which == (if moving == 1u64 { SunDraw.Still } else { SunDraw.Moving }) { continue }
         let b: view PieceBatch = if moving == 1u64 { m.lists.sun_moving[c] } else { m.lists.sun_static[c] }
         // PieceBatch sorts built-in casters by coverage before depth.
-        let split = b.span_of(0u64, false)[1u64]
+        let split = if m.depth_only { b.span_of(0u64, false)[1u64] } else { 0u64 }
         m.draw(mut e, casters.solid[of], groups[0u64], b, [0u64, split])
         m.draw(mut e, pipeline, groups[1u64], b, [split, b.builtin_end])
         m.cast_own(mut e, b, c)
@@ -586,7 +595,7 @@ priv fn shadow_beside(b: PieceBatch, row: u32, volume: view LampVolume, moving: 
 /// Casters near one face of a lamp, either those that move or the others.
 fn SceneModels.cast_lamp(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, casters: ShadowCast, face: LampDraw, moving: bool) {
     let groups = m.groups[0u64].lamps[face.slot]
-    let split = m.lists.shadow.span_of(0u64, false)[1u64]
+    let split = if m.depth_only { m.lists.shadow.span_of(0u64, false)[1u64] } else { 0u64 }
     if split != 0u64 { m.open(mut e, casters.solid[0u64], groups[0u64]) }
     for i in 0u64..m.lists.shadow.builtin_end {
         if i == split { m.open(mut e, casters.models[0u64], groups[1u64]) }
