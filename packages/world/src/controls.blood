@@ -770,3 +770,71 @@ fn ControlsState.visible_rows(c: ControlsState, iso: CutsceneSkipIsolation, seat
     if iso.held_input || iso.spent_control is .Some(_) { return c.for_sequence(iso).script_rows(seat) }
     c.script_rows(seat)
 }
+
+/// Bridges this tick's `ControlsState` (flat controls, XR axes, subtick timestamps, or compact
+/// per-seat `SeatAxes`) into an `EnhancedInputFrame` for `seat` at `tick` with zero breaking changes.
+pub fn ControlsState.enhanced_frame(c: ControlsState, tick: u32, seat: u32) -> EnhancedInputFrame {
+    let frame = if seat == 0u32 && c.seat_axes.is_empty() {
+        let f = EnhancedInputFrame.new(tick, seat)
+        for i in 0u64..c.held.len() {
+            if c.held.key_at(i) is .Some(name) && c.held.val_at_view(i) is .Some(q) {
+                f.set(name, (q.to_f64() / 1000.0).to_f32())
+            }
+        }
+        if c.xr is .Some(_) {
+            for name in XR_AXES {
+                if !c.held.contains(name) {
+                    let q = xr_axis(c.xr, name)
+                    if q != 0i64 { f.set(name, (q.to_f64() / 1000.0).to_f32()) }
+                }
+            }
+        }
+        move f
+    } else {
+        EnhancedInputFrame.from_seat_axes(c.seat_axes, tick, seat)
+    }
+    if seat == 0u32 {
+        for i in 0u64..c.timed.len() {
+            if c.timed.key_at(i) is .Some(name) && c.timed.val_at_view(i) is .Some(q) {
+                let _ = frame.subtick.insert(name.to_owned(), (q.to_f64() / 1000.0).to_f32())
+            }
+        }
+    }
+    frame
+}
+
+/// Returns the sorted seat IDs present in this tick's controls (`[0u32]` for flat single-seat input).
+pub fn ControlsState.active_seats(c: ControlsState) -> Vec<u32> {
+    if c.seat_axes.is_empty() { return [0u32] }
+    let n = c.seat_axes.len()
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(c.seat_axes.at(i).seat) }
+    out
+}
+
+/// Convenience hook: converts `c` for `state.seat` at `tick` and steps `state` in place.
+pub fn ControlsState.step_enhanced(c: ControlsState, mut state: EnhancedInputState, tick: u32) {
+    let frame = c.enhanced_frame(tick, state.seat)
+    state.step(frame)
+}
+
+/// Convenience hook: steps every active seat in `seats` from `c` at `tick`
+/// (including seats already registered in `seats` whose input went to rest this tick).
+pub fn ControlsState.step_enhanced_seats(c: ControlsState, mut seats: EnhancedInputSeats, tick: u32) {
+    let seen = Vec.new<u32>()
+    for seat in c.active_seats() {
+        seen.push(seat)
+        seats.step_seat(c.enhanced_frame(tick, seat))
+    }
+    // Also advance any already-registered seat that sent no controls this tick so holds/taps resolve cleanly.
+    let total = seats.len()
+    for i in 0u64..total {
+        let seat = seats.seat_at(i)
+        let already = for j in 0u64..seen.len() {
+            if seen[j] == seat { break true }
+        } else { false }
+        if !already {
+            seats.step_seat(c.enhanced_frame(tick, seat))
+        }
+    }
+}
