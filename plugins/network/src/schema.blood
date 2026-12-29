@@ -15,9 +15,14 @@ pub const SIM_HZ: u32 = 60u32
 pub const SIM_DT: f32 = 1.0f32 / 60.0f32
 pub const MAX_TICKS: u32 = 60u32 * 60u32 * 60u32 // 216,000 ticks (1 hour at 60 Hz)
 
-/// Seats `0..=253` sit strictly below `PLAYER_NONE = 255`.
-pub const MAX_SEATS: u64 = 254u64
+/// Seats `0..=253` encode in 1 legacy wire byte; seats `254..=1023` use the
+/// `SEAT_EXTENDED_MARKER (254u8) + u16 LE` extended wire prefix while preserving
+/// `PLAYER_NONE = 255u8` (`SEAT_NONE_U16 = 65535u16`) for spectators/none.
+pub const MAX_LEGACY_SEATS: u64 = 254u64
+pub const MAX_SEATS: u64 = 1024u64
+pub const SEAT_EXTENDED_MARKER: u8 = 254u8
 pub const PLAYER_NONE: u8 = 255u8
+pub const SEAT_NONE_U16: u16 = 65535u16
 pub const BASE_SEATS: u64 = 8u64
 pub const DIAGNOSTICS_AUTO_OFF_SEATS: u64 = 16u64
 pub const DEFAULT_DIAGNOSTICS_SAMPLE: u64 = 4u64
@@ -25,9 +30,9 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 pub const INPUT_RECORD_V2: u8 = 2u8
 pub const MAX_V1_FIELDS: u64 = 48u64
-pub const MAX_COMPACT_SEATS: u64 = 254u64
+pub const MAX_COMPACT_SEATS: u64 = 1024u64
 pub const MAX_SEAT_AXES: u64 = 32u64
-pub const MAX_TOTAL_AXES: u64 = 2048u64
+pub const MAX_TOTAL_AXES: u64 = 8192u64
 pub const MAX_SUBTICK_ACTIONS: u64 = 32u64
 pub const MAX_UI_EVENTS: u64 = 32u64
 pub const MAX_UI_EVENTS_BYTES: u64 = 8192u64
@@ -111,7 +116,7 @@ pub struct NetworkInterestComponentMeta {
 
 /// Canonical JSON Schema for `network.Replicated`.
 pub fn replicated_component_schema_json() -> str {
-    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"netId\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"ownerSeat\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255,\"default\":255},\"visibility\":{\"type\":\"string\",\"enum\":[\"all\",\"owner\",\"team\",\"serverOnly\"],\"default\":\"all\"},\"priorityWeight\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64.0,\"default\":1.0},\"dormancyTicks\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":216000,\"default\":180},\"replicatedMask\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":511,\"default\":255}}}"
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"netId\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"ownerSeat\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535,\"default\":65535},\"visibility\":{\"type\":\"string\",\"enum\":[\"all\",\"owner\",\"team\",\"serverOnly\"],\"default\":\"all\"},\"priorityWeight\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64.0,\"default\":1.0},\"dormancyTicks\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":216000,\"default\":180},\"replicatedMask\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":511,\"default\":255}}}"
 }
 
 /// Canonical JSON Schema for `network.Interest`.
@@ -748,7 +753,7 @@ pub struct NetworkRules {
     pub entity_visibility: pe_codec.SortedMap<Visibility>
     pub component_visibility: pe_codec.SortedMap<Visibility>
     pub state_visibility: pe_codec.SortedMap<Visibility>
-    pub state_owners: pe_codec.SortedMap<u8>
+    pub state_owners: pe_codec.SortedMap<u16>
     pub state_teams: pe_codec.SortedMap<str>
     pub entity_teams: pe_codec.SortedMap<str>
     pub parents: pe_codec.SortedMap<str>
@@ -761,7 +766,7 @@ pub fn NetworkRules.new() -> NetworkRules {
         entity_visibility: pe_codec.SortedMap.new<Visibility>()
         component_visibility: pe_codec.SortedMap.new<Visibility>()
         state_visibility: pe_codec.SortedMap.new<Visibility>()
-        state_owners: pe_codec.SortedMap.new<u8>()
+        state_owners: pe_codec.SortedMap.new<u16>()
         state_teams: pe_codec.SortedMap.new<str>()
         entity_teams: pe_codec.SortedMap.new<str>()
         parents: pe_codec.SortedMap.new<str>()
@@ -960,8 +965,8 @@ pub fn NetworkRules.merge_from_json(mut r: NetworkRules, v: std.json.Value) {
             if val is .Object { keys: ok, values: ov } {
                 for j in 0u64..ok.len() {
                     if ov[j] is .Number { value } {
-                        if (try parse_u64_decimal(value.text)) is .Ok(seat_n) && seat_n <= MAX_SEATS {
-                            let _ = r.state_owners.insert(ok[j].clone(), seat_n.to_u8())
+                        if (try parse_u64_decimal(value.text)) is .Ok(seat_n) && seat_n < MAX_SEATS {
+                            let _ = r.state_owners.insert(ok[j].clone(), seat_n.to_u16())
                         }
                     }
                 }

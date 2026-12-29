@@ -1,0 +1,1186 @@
+/// Server-Side Deterministic Lag-Compensated Hit-Rewind History (Valve GDC 2001–style):
+/// - Bounded O(1) ring buffer (default 64 ticks = 1.07s at 60 Hz) of compact 32-byte
+///   quantized actor AABB/Capsule/Sphere hitbox poses per shard
+/// - O(log T) binary-search tick bracket lookup + linear position / half-extent lerp &
+///   shortest-arc quaternion slerp interpolation for fractional sub-tick rewind
+/// - Conservative frame-AABB + per-actor bounding-sphere broadphase followed by exact
+///   rotated OBB / Capsule / Sphere narrowphase queries (`rewind_raycast`,
+///   `rewind_raycast_all`, `rewind_sphere_query`, `rewind_capsule_query`)
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+pub const DEFAULT_REWIND_CAPACITY: u64     = 64u64
+pub const DEFAULT_REWIND_WINDOW_TICKS: u32 = 60u32
+
+pub const REWIND_SHAPE_AABB: u8    = 0u8
+pub const REWIND_SHAPE_CAPSULE: u8 = 1u8
+pub const REWIND_SHAPE_SPHERE: u8  = 2u8
+
+pub const REWIND_FLAG_ACTIVE: u8 = 1u8
+
+/// Compact 32-byte quantized actor hitbox pose (2 per 64-byte cache line).
+/// For `REWIND_SHAPE_AABB`: `half_extents_mm` = `[hx, hy, hz]` in millimetres.
+/// For `REWIND_SHAPE_CAPSULE`: `half_extents_mm` = `[radius_mm, half_height_mm, radius_mm]`.
+/// For `REWIND_SHAPE_SPHERE`: `half_extents_mm` = `[radius_mm, radius_mm, radius_mm]`.
+@derive(Copy, Eq, Show)
+pub struct RewindActorPose {
+    pub net_id: u32
+    pub pos_mm: [i32; 3]
+    pub rot_packed: u32
+    pub half_extents_mm: [u16; 3]
+    pub shape_kind: u8
+    pub flags: u8
+    pub team_id: u16
+    pub owner_seat: u16
+}
+
+@deterministic
+priv fn quantize_extent_mm(m: f32) -> u16 {
+    if !std.f32.is_finite(m) || m <= 0.0f32 { return 1u16 }
+    let mm = round_f32_ties_away(pe_math.f32_clamp(m * 1000.0f32, 1.0f32, 65535.0f32))
+    mm.to_u16()
+}
+
+@deterministic
+pub fn RewindActorPose.from_world(
+    net_id: u32,
+    pos_m: [f32; 3],
+    rot: [f32; 4],
+    half_extents_m: [f32; 3],
+    shape_kind: u8,
+    owner_seat: Option<u16>,
+    team_id: u16,
+) -> RewindActorPose {
+    RewindActorPose {
+        net_id
+        pos_mm: quantize_pos(pos_m)
+        rot_packed: pack_quat_smallest_three(rot)
+        half_extents_mm: [
+            quantize_extent_mm(half_extents_m[0u64]),
+            quantize_extent_mm(half_extents_m[1u64]),
+            quantize_extent_mm(half_extents_m[2u64]),
+        ]
+        shape_kind
+        flags: REWIND_FLAG_ACTIVE
+        team_id
+        owner_seat: owner_seat.unwrap_or(SEAT_NONE_U16)
+    }
+}
+
+@inline @deterministic
+pub fn RewindActorPose.world_pos(p: RewindActorPose) -> [f32; 3] {
+    dequantize_pos(p.pos_mm)
+}
+
+@inline @deterministic
+pub fn RewindActorPose.world_rot(p: RewindActorPose) -> [f32; 4] {
+    unpack_quat_smallest_three(p.rot_packed)
+}
+
+@inline @deterministic
+pub fn RewindActorPose.world_half_extents(p: RewindActorPose) -> [f32; 3] {
+    [
+        p.half_extents_mm[0u64].to_f32() / 1000.0f32,
+        p.half_extents_mm[1u64].to_f32() / 1000.0f32,
+        p.half_extents_mm[2u64].to_f32() / 1000.0f32,
+    ]
+}
+
+@inline @deterministic
+pub fn RewindActorPose.bounding_radius_m(p: RewindActorPose) -> f32 {
+    let hx = p.half_extents_mm[0u64].to_f32() / 1000.0f32
+    let hy = p.half_extents_mm[1u64].to_f32() / 1000.0f32
+    let hz = p.half_extents_mm[2u64].to_f32() / 1000.0f32
+    if p.shape_kind == REWIND_SHAPE_SPHERE {
+        return hx
+    }
+    if p.shape_kind == REWIND_SHAPE_CAPSULE {
+        return hx + hy
+    }
+    std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+}
+
+@inline @deterministic
+priv fn RewindActorPose.bounding_radius_mm(p: RewindActorPose) -> i32 {
+    let r = p.bounding_radius_m() * 1000.0f32
+    std.f32.ceil(r).to_i32()
+}
+
+/// Deterministic linear position + half-extent interpolation & shortest-arc quaternion slerp.
+@deterministic
+pub fn RewindActorPose.interpolate(a: RewindActorPose, b: RewindActorPose, alpha_in: f32) -> RewindActorPose {
+    let t = pe_math.f32_clamp(alpha_in, 0.0f32, 1.0f32)
+    if t <= 0.0f32 { return a }
+    if t >= 1.0f32 { return b }
+    let pa = pe_math.Vec3.from_array(a.world_pos())
+    let pb = pe_math.Vec3.from_array(b.world_pos())
+    let pos = pa.lerp(pb, t).to_array()
+    let qa = pe_math.Quat.from_array(a.world_rot()).normalize_or_identity()
+    let qb = pe_math.Quat.from_array(b.world_rot()).normalize_or_identity()
+    let rot = qa.slerp(qb, t).to_array()
+    let ha = a.world_half_extents()
+    let hb = b.world_half_extents()
+    let he: [f32; 3] = [
+        ha[0u64] + (hb[0u64] - ha[0u64]) * t,
+        ha[1u64] + (hb[1u64] - ha[1u64]) * t,
+        ha[2u64] + (hb[2u64] - ha[2u64]) * t,
+    ]
+    RewindActorPose {
+        net_id: a.net_id
+        pos_mm: quantize_pos(pos)
+        rot_packed: pack_quat_smallest_three(rot)
+        half_extents_mm: [
+            quantize_extent_mm(he[0u64]),
+            quantize_extent_mm(he[1u64]),
+            quantize_extent_mm(he[2u64]),
+        ]
+        shape_kind: b.shape_kind
+        flags: a.flags & b.flags
+        team_id: b.team_id
+        owner_seat: b.owner_seat
+    }
+}
+
+/// Filter excluding shooter / friendly seat / team from hit-rewind queries.
+@derive(Copy, Eq, Show)
+pub struct RewindQueryFilter {
+    pub exclude_net_id: u32
+    pub exclude_seat: u16
+    pub exclude_team: u16
+}
+
+pub fn RewindQueryFilter.none() -> RewindQueryFilter {
+    RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: SEAT_NONE_U16, exclude_team: 0u16 }
+}
+
+@inline @deterministic
+priv fn RewindQueryFilter.allows(f: RewindQueryFilter, actor: RewindActorPose) -> bool {
+    if (actor.flags & REWIND_FLAG_ACTIVE) == 0u8 { return false }
+    if f.exclude_net_id != 0u32 && actor.net_id == f.exclude_net_id { return false }
+    if f.exclude_seat != SEAT_NONE_U16 && actor.owner_seat == f.exclude_seat { return false }
+    if f.exclude_team != 0u16 && actor.team_id == f.exclude_team { return false }
+    true
+}
+
+/// Compact 56-byte hit-rewind query result (well under 104B copy limit).
+@derive(Copy, Eq, Show)
+pub struct RewindHit {
+    pub net_id: u32
+    pub owner_seat: u16
+    pub team_id: u16
+    pub distance: f32
+    pub hit_pos: [f32; 3]
+    pub hit_normal: [f32; 3]
+    pub actor_pos: [f32; 3]
+    pub sample_tick: u32
+    pub age_ticks: u32
+}
+
+/// One historical tick frame stored inside `LagRewindHistory`.
+pub struct RewindTickFrame {
+    pub tick: u32
+    pub timestamp_ms: u32
+    pub min_mm: [i32; 3]
+    pub max_mm: [i32; 3]
+    /// Sorted strictly ascending by `net_id` for O(log A) lookup and O(A) two-pointer interpolation.
+    pub actors: Vec<RewindActorPose>
+}
+
+/// Bounded O(1) ring buffer of historical quantized actor hitbox frames for lag-compensated queries.
+pub struct LagRewindHistory {
+    pub capacity: u64
+    pub tick_hz: u32
+    pub max_rewind_ticks: u32
+    priv frames: Vec<RewindTickFrame>
+    priv head: u64
+    priv count: u64
+    pub total_recorded: u64
+}
+
+pub fn LagRewindHistory.new(capacity_in: u64, tick_hz_in: u32, max_rewind_ticks_in: u32) -> LagRewindHistory {
+    let cap = if capacity_in < 2u64 { 2u64 } else { capacity_in }
+    let hz = if tick_hz_in == 0u32 { SIM_HZ } else { tick_hz_in }
+    let max_rw = if max_rewind_ticks_in >= cap.to_u32() { (cap - 1u64).to_u32() } else { max_rewind_ticks_in }
+    LagRewindHistory {
+        capacity: cap
+        tick_hz: hz
+        max_rewind_ticks: max_rw
+        frames: Vec.with_capacity<RewindTickFrame>(cap)
+        head: 0u64
+        count: 0u64
+        total_recorded: 0u64
+    }
+}
+
+pub fn LagRewindHistory.default_60hz() -> LagRewindHistory {
+    LagRewindHistory.new(DEFAULT_REWIND_CAPACITY, SIM_HZ, DEFAULT_REWIND_WINDOW_TICKS)
+}
+
+pub fn LagRewindHistory.len(h: LagRewindHistory) -> u64 { h.count }
+pub fn LagRewindHistory.is_empty(h: LagRewindHistory) -> bool { h.count == 0u64 }
+
+@inline
+priv fn LagRewindHistory.slot_of(h: LagRewindHistory, logical_idx: u64) -> u64 {
+    (h.head + logical_idx) % h.frames.len()
+}
+
+pub fn LagRewindHistory.oldest_tick(h: LagRewindHistory) -> Option<u32> {
+    if h.count == 0u64 { return .None }
+    .Some(h.frames[h.slot_of(0u64)].tick)
+}
+
+pub fn LagRewindHistory.newest_tick(h: LagRewindHistory) -> Option<u32> {
+    if h.count == 0u64 { return .None }
+    .Some(h.frames[h.slot_of(h.count - 1u64)].tick)
+}
+
+@deterministic
+priv fn sift_down_rewind_actors(mut xs: Vec<RewindActorPose>, root_in: u64, end: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if xs[swap_idx].net_id < xs[child].net_id { swap_idx = child }
+        if child + 1u64 < end && xs[swap_idx].net_id < xs[child + 1u64].net_id { swap_idx = child + 1u64 }
+        if swap_idx == root { return }
+        xs.swap(root, swap_idx)
+        root = swap_idx
+    }
+}
+
+@deterministic
+priv fn sort_rewind_actors_if_needed(mut xs: Vec<RewindActorPose>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let sorted = for i in 1u64..n {
+        if xs[i - 1u64].net_id > xs[i].net_id { break false }
+    } else { true }
+    if sorted { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_rewind_actors(mut xs, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        xs.swap(0u64, end)
+        sift_down_rewind_actors(mut xs, 0u64, end)
+    }
+}
+
+@deterministic
+priv fn build_rewind_frame(tick: u32, tick_hz: u32, move actors: Vec<RewindActorPose>) -> RewindTickFrame {
+    sort_rewind_actors_if_needed(mut actors)
+    let min_mm: [i32; 3] = [2_000_000_000i32, 2_000_000_000i32, 2_000_000_000i32]
+    let max_mm: [i32; 3] = [-2_000_000_000i32, -2_000_000_000i32, -2_000_000_000i32]
+    if actors.is_empty() {
+        min_mm = [0i32, 0i32, 0i32]
+        max_mm = [0i32, 0i32, 0i32]
+    } else {
+        for i in 0u64..actors.len() {
+            let a = actors[i]
+            let rad = a.bounding_radius_mm()
+            for ax in 0u64..3u64 {
+                let lo = a.pos_mm[ax] - rad
+                let hi = a.pos_mm[ax] + rad
+                if lo < min_mm[ax] { min_mm[ax] = lo }
+                if hi > max_mm[ax] { max_mm[ax] = hi }
+            }
+        }
+    }
+    let ts_ms = ((tick.to_u64() * 1000u64 + (tick_hz.to_u64() / 2u64)) / tick_hz.to_u64()).to_u32()
+    RewindTickFrame { tick, timestamp_ms: ts_ms, min_mm, max_mm, actors: move actors }
+}
+
+/// Records one tick frame into the bounded O(1) circular ring buffer (zero `Vec.remove(0)`).
+pub fn LagRewindHistory.record_frame(mut h: LagRewindHistory, tick: u32, move actors: Vec<RewindActorPose>) {
+    let frame = build_rewind_frame(tick, h.tick_hz, move actors)
+    if h.count > 0u64 {
+        let last_slot = h.slot_of(h.count - 1u64)
+        let last_tick = h.frames[last_slot].tick
+        if tick == last_tick {
+            h.frames[last_slot] = move frame
+            return
+        }
+        if tick < last_tick {
+            // Reset ring on non-monotonic timeline jump (e.g. match restart).
+            h.frames.clear()
+            h.head = 0u64
+            h.count = 0u64
+        }
+    }
+    if h.frames.len() < h.capacity {
+        h.frames.push(move frame)
+        h.count += 1u64
+    } else {
+        h.frames[h.head] = move frame
+        h.head = (h.head + 1u64) % h.capacity
+        h.count = h.capacity
+    }
+    h.total_recorded += 1u64
+}
+
+/// Captures one rewind frame directly from a shared `TickSlab` (already sorted by `net_id`).
+pub fn LagRewindHistory.record_from_slab(
+    mut h: LagRewindHistory,
+    slab: TickSlab,
+    default_half_extents_m: [f32; 3],
+    shape_kind: u8,
+) {
+    let n = slab.current.len()
+    let actors = Vec.with_capacity<RewindActorPose>(n)
+    let he_mm: [u16; 3] = [
+        quantize_extent_mm(default_half_extents_m[0u64]),
+        quantize_extent_mm(default_half_extents_m[1u64]),
+        quantize_extent_mm(default_half_extents_m[2u64]),
+    ]
+    for i in 0u64..n {
+        let e = slab.current[i]
+        if !e.visible { continue }
+        actors.push(RewindActorPose {
+            net_id: e.net_id
+            pos_mm: e.pos
+            rot_packed: e.rot
+            half_extents_mm: he_mm
+            shape_kind
+            flags: REWIND_FLAG_ACTIVE
+            team_id: 0u16
+            owner_seat: SEAT_NONE_U16
+        })
+    }
+    h.record_frame(slab.tick, move actors)
+}
+
+/// Captures one rewind frame from `SimWorld`, using `EntityTable` for deterministic `net_id`s.
+pub fn LagRewindHistory.record_from_world(
+    mut h: LagRewindHistory,
+    world: SimWorld,
+    mut table: EntityTable,
+    default_half_extents_m: [f32; 3],
+    shape_kind: u8,
+) {
+    let n = world.entities.len()
+    let actors = Vec.with_capacity<RewindActorPose>(n)
+    for i in 0u64..n {
+        let e = world.entities[i]
+        if !e.visible { continue }
+        let nid = table.intern(e.id)
+        let he: [f32; 3] = [
+            default_half_extents_m[0u64] * pe_math.f32_max(e.scale[0u64], 0.01f32),
+            default_half_extents_m[1u64] * pe_math.f32_max(e.scale[1u64], 0.01f32),
+            default_half_extents_m[2u64] * pe_math.f32_max(e.scale[2u64], 0.01f32),
+        ]
+        let seat_opt: Option<u16> = match e.owner_seat {
+            .Some(s) => .Some(s.to_u16())
+            .None => .None
+        }
+        actors.push(RewindActorPose.from_world(nid, e.translation, e.rotation, he, shape_kind, seat_opt, 0u16))
+    }
+    h.record_frame(world.tick, move actors)
+}
+
+/// Computes the Valve GDC 2001 target historical tick for a client firing at `current_tick`
+/// with measured `rtt_ms` and client interpolation buffer `interp_ms`, clamped to the rewind window.
+@deterministic
+pub fn LagRewindHistory.target_tick_for_rtt(
+    h: LagRewindHistory,
+    current_tick: u32,
+    rtt_ms: f32,
+    interp_ms: f32,
+) -> f32 {
+    let half_rtt = pe_math.f32_max(rtt_ms, 0.0f32) * 0.5f32
+    let interp = pe_math.f32_max(interp_ms, 0.0f32)
+    let rewind_ticks = ((half_rtt + interp) / 1000.0f32) * h.tick_hz.to_f32()
+    let clamped = pe_math.f32_min(rewind_ticks, h.max_rewind_ticks.to_f32())
+    let raw = current_tick.to_f32() - clamped
+    if raw < 0.0f32 { 0.0f32 } else { raw }
+}
+
+/// O(log T) binary search locating the bracketing ring slots `(slot_a, slot_b, alpha)` for
+/// `target_tick_f` within `[newest_tick - max_rewind_ticks, newest_tick]`.
+@deterministic
+pub fn LagRewindHistory.find_bracket(h: LagRewindHistory, target_tick_f: f32) -> Option<(u64, u64, f32)> {
+    if h.count == 0u64 || !std.f32.is_finite(target_tick_f) { return .None }
+    let first_slot = h.slot_of(0u64)
+    let last_slot = h.slot_of(h.count - 1u64)
+    let oldest = h.frames[first_slot].tick.to_f32()
+    let newest = h.frames[last_slot].tick.to_f32()
+    let min_allowed = newest - h.max_rewind_ticks.to_f32()
+    if target_tick_f > newest + 1.0e-4f32 { return .None }
+    if target_tick_f < oldest - 1.0e-4f32 || target_tick_f < min_allowed - 1.0e-4f32 { return .None }
+    let t = pe_math.f32_clamp(target_tick_f, oldest, newest)
+
+    // Binary search for greatest logical index `lo` with `frames[slot(lo)].tick <= t`.
+    let lo: u64 = 0u64
+    let hi: u64 = h.count - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if h.frames[h.slot_of(mid)].tick.to_f32() <= t {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    let sa = h.slot_of(lo)
+    let ta = h.frames[sa].tick.to_f32()
+    if lo + 1u64 >= h.count || std.f32.abs(t - ta) <= 1.0e-5f32 {
+        return .Some((sa, sa, 0.0f32))
+    }
+    let sb = h.slot_of(lo + 1u64)
+    let tb = h.frames[sb].tick.to_f32()
+    let span = tb - ta
+    if span <= 1.0e-6f32 {
+        return .Some((sa, sa, 0.0f32))
+    }
+    let alpha = pe_math.f32_clamp((t - ta) / span, 0.0f32, 1.0f32)
+    .Some((sa, sb, alpha))
+}
+
+@deterministic
+priv fn find_actor_in_frame(actors: [RewindActorPose], net_id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = actors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = actors[mid].net_id
+        if id == net_id { return .Some(mid) }
+        if id < net_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// O(log T + log A) interpolated pose lookup for a single actor at `target_tick_f`.
+@deterministic
+pub fn LagRewindHistory.sample_actor_at(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    net_id: u32,
+) -> Option<RewindActorPose> {
+    let .Some((sa, sb, alpha)) = h.find_bracket(target_tick_f) else { return .None }
+    let fa = h.frames[sa]
+    if sa == sb || alpha <= 1.0e-5f32 {
+        let .Some(idx) = find_actor_in_frame(fa.actors.view_of(), net_id) else { return .None }
+        return .Some(fa.actors[idx])
+    }
+    let fb = h.frames[sb]
+    let ia = find_actor_in_frame(fa.actors.view_of(), net_id)
+    let ib = find_actor_in_frame(fb.actors.view_of(), net_id)
+    match (ia, ib) {
+        (.Some(a), .Some(b)) => .Some(RewindActorPose.interpolate(fa.actors[a], fb.actors[b], alpha))
+        (.Some(a), .None) => .Some(fa.actors[a])
+        (.None, .Some(b)) => .Some(fb.actors[b])
+        (.None, .None) => .None
+    }
+}
+
+/// Reconstructs all interpolated actor poses at `target_tick_f` in O(A) two-pointer merge.
+@deterministic
+pub fn LagRewindHistory.reconstruct_poses_at(h: LagRewindHistory, target_tick_f: f32) -> Option<(u32, Vec<RewindActorPose>)> {
+    let .Some((sa, sb, alpha)) = h.find_bracket(target_tick_f) else { return .None }
+    let fa = h.frames[sa]
+    let sample_tick = round_f32_ties_away(target_tick_f).to_u32()
+    if sa == sb || alpha <= 1.0e-5f32 {
+        let out = Vec.with_capacity<RewindActorPose>(fa.actors.len())
+        for i in 0u64..fa.actors.len() { out.push(fa.actors[i]) }
+        return .Some((fa.tick, move out))
+    }
+    let fb = h.frames[sb]
+    if alpha >= 1.0f32 - 1.0e-5f32 {
+        let out = Vec.with_capacity<RewindActorPose>(fb.actors.len())
+        for i in 0u64..fb.actors.len() { out.push(fb.actors[i]) }
+        return .Some((fb.tick, move out))
+    }
+    let na = fa.actors.len()
+    let nb = fb.actors.len()
+    let out = Vec.with_capacity<RewindActorPose>(u64_max(na, nb))
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < na && ib < nb {
+        let aa = fa.actors[ia]
+        let ab = fb.actors[ib]
+        if aa.net_id == ab.net_id {
+            out.push(RewindActorPose.interpolate(aa, ab, alpha))
+            ia += 1u64
+            ib += 1u64
+        } else if aa.net_id < ab.net_id {
+            out.push(aa)
+            ia += 1u64
+        } else {
+            out.push(ab)
+            ib += 1u64
+        }
+    }
+    while ia < na { out.push(fa.actors[ia]); ia += 1u64 }
+    while ib < nb { out.push(fb.actors[ib]); ib += 1u64 }
+    .Some((sample_tick, move out))
+}
+
+// ============================================================================
+// Broadphase & Exact Narrowphase Ray / Sphere / Capsule Geometry Kernels
+// ============================================================================
+
+@deterministic
+priv fn ray_aabb_world_hits(o: pe_math.Vec3, d: pe_math.Vec3, bmin: [f32; 3], bmax: [f32; 3], max_d: f32) -> bool {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let oa: [f32; 3] = [o.x, o.y, o.z]
+    let da: [f32; 3] = [d.x, d.y, d.z]
+    for i in 0u64..3u64 {
+        let di = da[i]
+        let oi = oa[i]
+        if std.f32.abs(di) < 1.0e-7f32 {
+            if oi < bmin[i] || oi > bmax[i] { return false }
+        } else {
+            let inv = 1.0f32 / di
+            let t1 = (bmin[i] - oi) * inv
+            let t2 = (bmax[i] - oi) * inv
+            let lo = pe_math.f32_min(t1, t2)
+            let up = pe_math.f32_max(t1, t2)
+            tmin = pe_math.f32_max(tmin, lo)
+            tmax = pe_math.f32_min(tmax, up)
+            if tmin > tmax { return false }
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn ray_bounding_sphere_hits(o: pe_math.Vec3, d: pe_math.Vec3, center: pe_math.Vec3, r: f32, max_d: f32) -> bool {
+    let m = o.sub(center)
+    let c = m.dot(m) - r * r
+    if c <= 0.0f32 { return true }
+    let b = m.dot(d)
+    if b > 0.0f32 { return false }
+    let disc = b * b - c
+    if disc < 0.0f32 { return false }
+    let t = -b - std.f32.sqrt(disc)
+    t >= 0.0f32 && t <= max_d
+}
+
+@deterministic
+priv fn ray_aabb_local_with_normal(
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    max_d: f32,
+) -> Option<(f32, pe_math.Vec3)> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let hit_axis: u64 = 0u64
+    let hit_sign: f32 = -1.0f32
+    let oa: [f32; 3] = [o.x, o.y, o.z]
+    let da: [f32; 3] = [d.x, d.y, d.z]
+    let ha: [f32; 3] = [hx, hy, hz]
+    let inside = std.f32.abs(o.x) <= hx && std.f32.abs(o.y) <= hy && std.f32.abs(o.z) <= hz
+    if inside {
+        return .Some((0.0f32, d.scale(-1.0f32).normalize_or_zero()))
+    }
+    for i in 0u64..3u64 {
+        let di = da[i]
+        let oi = oa[i]
+        let hi = ha[i]
+        if std.f32.abs(di) < 1.0e-7f32 {
+            if oi < -hi || oi > hi { return .None }
+        } else {
+            let inv = 1.0f32 / di
+            let t1 = (-hi - oi) * inv
+            let t2 = (hi - oi) * inv
+            let lo = t1
+            let up = t2
+            let sgn: f32 = -1.0f32
+            if t1 > t2 {
+                lo = t2
+                up = t1
+                sgn = 1.0f32
+            }
+            if lo > tmin {
+                tmin = lo
+                hit_axis = i
+                hit_sign = sgn
+            }
+            tmax = pe_math.f32_min(tmax, up)
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin < 0.0f32 || tmin > max_d { return .None }
+    let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    n[hit_axis] = hit_sign
+    .Some((tmin, pe_math.Vec3.from_array(n)))
+}
+
+@deterministic
+priv fn ray_sphere_local_with_normal(
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    r: f32,
+    max_d: f32,
+) -> Option<(f32, pe_math.Vec3)> {
+    let c = o.dot(o) - r * r
+    if c <= 0.0f32 {
+        let n = if o.length_squared() > 1.0e-12f32 { o.normalize() } else { d.scale(-1.0f32).normalize_or_zero() }
+        return .Some((0.0f32, n))
+    }
+    let b = o.dot(d)
+    if b > 0.0f32 { return .None }
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let t = -b - std.f32.sqrt(disc)
+    if t >= 0.0f32 && t <= max_d {
+        let p = o.add(d.scale(t))
+        .Some((t, p.normalize_or_zero()))
+    } else {
+        .None
+    }
+}
+
+@deterministic
+priv fn ray_capsule_local_with_normal(
+    o: pe_math.Vec3,
+    d: pe_math.Vec3,
+    r: f32,
+    hh: f32,
+    max_d: f32,
+) -> Option<(f32, pe_math.Vec3)> {
+    let best_t: f32 = max_d + 1.0f32
+    let best_n = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+
+    // 1. Cylinder lateral surface around Y in [-hh, +hh]
+    let a = d.x * d.x + d.z * d.z
+    let c = o.x * o.x + o.z * o.z - r * r
+    if c <= 0.0f32 && std.f32.abs(o.y) <= hh {
+        let ln = pe_math.Vec3.new(o.x, 0.0f32, o.z).normalize_or_zero()
+        return .Some((0.0f32, ln))
+    }
+    if a >= 1.0e-12f32 {
+        let b = o.x * d.x + o.z * d.z
+        let disc = b * b - a * c
+        if disc >= 0.0f32 {
+            let t = (-b - std.f32.sqrt(disc)) / a
+            if t >= 0.0f32 && t <= max_d {
+                let py = o.y + d.y * t
+                if std.f32.abs(py) <= hh && t < best_t {
+                    best_t = t
+                    best_n = pe_math.Vec3.new(o.x + d.x * t, 0.0f32, o.z + d.z * t).normalize_or_zero()
+                }
+            }
+        }
+    }
+
+    // 2. Top hemisphere centered at (0, +hh, 0)
+    let o_top = pe_math.Vec3.new(o.x, o.y - hh, o.z)
+    if ray_sphere_local_with_normal(o_top, d, r, max_d) is .Some((t, n)) {
+        if t < best_t { best_t = t; best_n = n }
+    }
+    // 3. Bottom hemisphere centered at (0, -hh, 0)
+    let o_bot = pe_math.Vec3.new(o.x, o.y + hh, o.z)
+    if ray_sphere_local_with_normal(o_bot, d, r, max_d) is .Some((t, n)) {
+        if t < best_t { best_t = t; best_n = n }
+    }
+    if best_t <= max_d { .Some((best_t, best_n)) } else { .None }
+}
+
+/// Closest point on segment `[p0, p1]` to `q`.
+@deterministic
+priv fn closest_pt_on_segment(q: pe_math.Vec3, p0: pe_math.Vec3, p1: pe_math.Vec3) -> pe_math.Vec3 {
+    let ab = p1.sub(p0)
+    let len_sq = ab.dot(ab)
+    if len_sq <= 1.0e-12f32 { return p0 }
+    let t = pe_math.f32_clamp(q.sub(p0).dot(ab) / len_sq, 0.0f32, 1.0f32)
+    p0.add(ab.scale(t))
+}
+
+/// Exact closest-points distance between two 3D segments `[p1, q1]` and `[p2, q2]` (Ericson RTCD 5.1.9).
+@deterministic
+priv fn closest_pts_segment_segment(
+    p1: pe_math.Vec3,
+    q1: pe_math.Vec3,
+    p2: pe_math.Vec3,
+    q2: pe_math.Vec3,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s: f32 = 0.0f32
+    let t: f32 = 0.0f32
+    if a <= 1.0e-12f32 && e <= 1.0e-12f32 {
+        return (p1, p2)
+    }
+    if a <= 1.0e-12f32 {
+        t = pe_math.f32_clamp(f / e, 0.0f32, 1.0f32)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1.0e-12f32 {
+            s = pe_math.f32_clamp(-c / a, 0.0f32, 1.0f32)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom != 0.0f32 {
+                s = pe_math.f32_clamp((b * f - c * e) / denom, 0.0f32, 1.0f32)
+            } else {
+                s = 0.0f32
+            }
+            t = (b * s + f) / e
+            if t < 0.0f32 {
+                t = 0.0f32
+                s = pe_math.f32_clamp(-c / a, 0.0f32, 1.0f32)
+            } else if t > 1.0f32 {
+                t = 1.0f32
+                s = pe_math.f32_clamp((b - c) / a, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+@deterministic
+priv fn closest_pt_on_aabb_local(p: pe_math.Vec3, he: [f32; 3]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(p.x, -he[0u64], he[0u64]),
+        pe_math.f32_clamp(p.y, -he[1u64], he[1u64]),
+        pe_math.f32_clamp(p.z, -he[2u64], he[2u64]),
+    )
+}
+
+@deterministic
+priv fn sort_rewind_hits(mut hits: Vec<RewindHit>) {
+    let i: u64 = 1u64
+    while i < hits.len() {
+        let j = i
+        while j > 0u64 {
+            let a = hits[j - 1u64]
+            let b = hits[j]
+            if a.distance > b.distance || (a.distance == b.distance && a.net_id > b.net_id) {
+                hits.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Tests one actor hitbox against a world-space ray `(o, dir, max_d)`.
+@deterministic
+priv fn intersect_actor_ray(
+    actor: RewindActorPose,
+    o: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_d: f32,
+    sample_tick: u32,
+    age_ticks: u32,
+) -> Option<RewindHit> {
+    let pos_arr = actor.world_pos()
+    let pos = pe_math.Vec3.from_array(pos_arr)
+    let rad_bound = actor.bounding_radius_m()
+    if !ray_bounding_sphere_hits(o, dir, pos, rad_bound, max_d) {
+        return .None
+    }
+    let q = pe_math.Quat.from_array(actor.world_rot()).normalize_or_identity()
+    let inv_q = q.conjugate()
+    let lo = inv_q.mul_vec3(o.sub(pos))
+    let ld = inv_q.mul_vec3(dir)
+    let he = actor.world_half_extents()
+
+    let res: Option<(f32, pe_math.Vec3)> = if actor.shape_kind == REWIND_SHAPE_SPHERE {
+        ray_sphere_local_with_normal(lo, ld, he[0u64], max_d)
+    } else if actor.shape_kind == REWIND_SHAPE_CAPSULE {
+        ray_capsule_local_with_normal(lo, ld, he[0u64], he[1u64], max_d)
+    } else {
+        ray_aabb_local_with_normal(lo, ld, he[0u64], he[1u64], he[2u64], max_d)
+    }
+    let .Some((t, ln)) = res else { return .None }
+    let wn = q.mul_vec3(ln).normalize_or_zero()
+    let hp = o.add(dir.scale(t))
+    .Some(RewindHit {
+        net_id: actor.net_id
+        owner_seat: actor.owner_seat
+        team_id: actor.team_id
+        distance: t
+        hit_pos: hp.to_array()
+        hit_normal: wn.to_array()
+        actor_pos: pos_arr
+        sample_tick
+        age_ticks
+    })
+}
+
+/// Evaluates a lag-compensated piercing raycast against all rewound actor hitboxes at `target_tick_f`,
+/// returning all hits sorted deterministically by `(distance ASC, net_id ASC)`.
+@deterministic
+pub fn rewind_raycast_all(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+    filter: RewindQueryFilter,
+) -> Vec<RewindHit> {
+    let out = Vec.new<RewindHit>()
+    if max_distance <= 0.0f32 || !std.f32.is_finite(max_distance) { return out }
+    let dir_v = pe_math.Vec3.from_array(direction)
+    let dlen = dir_v.length()
+    if dlen <= 1.0e-7f32 { return out }
+    let dir = dir_v.scale(1.0f32 / dlen)
+    let o = pe_math.Vec3.from_array(origin)
+
+    let .Some((sa, sb, alpha)) = h.find_bracket(target_tick_f) else { return out }
+    let fa = h.frames[sa]
+    let fb = h.frames[sb]
+    // Frame-level AABB union broadphase early-out.
+    let fmin: [f32; 3] = [
+        i32_min(fa.min_mm[0u64], fb.min_mm[0u64]).to_f32() / 1000.0f32,
+        i32_min(fa.min_mm[1u64], fb.min_mm[1u64]).to_f32() / 1000.0f32,
+        i32_min(fa.min_mm[2u64], fb.min_mm[2u64]).to_f32() / 1000.0f32,
+    ]
+    let fmax: [f32; 3] = [
+        i32_max(fa.max_mm[0u64], fb.max_mm[0u64]).to_f32() / 1000.0f32,
+        i32_max(fa.max_mm[1u64], fb.max_mm[1u64]).to_f32() / 1000.0f32,
+        i32_max(fa.max_mm[2u64], fb.max_mm[2u64]).to_f32() / 1000.0f32,
+    ]
+    if !ray_aabb_world_hits(o, dir, fmin, fmax, max_distance) { return out }
+
+    let newest = h.newest_tick().unwrap_or(fa.tick)
+    let sample_tick = round_f32_ties_away(target_tick_f).to_u32()
+    let age_ticks = if newest >= sample_tick { newest - sample_tick } else { 0u32 }
+
+    if sa == sb || alpha <= 1.0e-5f32 {
+        for i in 0u64..fa.actors.len() {
+            let a = fa.actors[i]
+            if !filter.allows(a) { continue }
+            if intersect_actor_ray(a, o, dir, max_distance, fa.tick, age_ticks) is .Some(hit) {
+                out.push(hit)
+            }
+        }
+    } else if alpha >= 1.0f32 - 1.0e-5f32 {
+        for i in 0u64..fb.actors.len() {
+            let a = fb.actors[i]
+            if !filter.allows(a) { continue }
+            if intersect_actor_ray(a, o, dir, max_distance, fb.tick, age_ticks) is .Some(hit) {
+                out.push(hit)
+            }
+        }
+    } else {
+        // Streaming O(A) two-pointer merge with zero intermediate Vec allocation!
+        let na = fa.actors.len()
+        let nb = fb.actors.len()
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        while ia < na || ib < nb {
+            let actor = if ia < na && ib < nb {
+                let aa = fa.actors[ia]
+                let ab = fb.actors[ib]
+                if aa.net_id == ab.net_id {
+                    ia += 1u64; ib += 1u64
+                    RewindActorPose.interpolate(aa, ab, alpha)
+                } else if aa.net_id < ab.net_id {
+                    ia += 1u64
+                    aa
+                } else {
+                    ib += 1u64
+                    ab
+                }
+            } else if ia < na {
+                let aa = fa.actors[ia]; ia += 1u64; aa
+            } else {
+                let ab = fb.actors[ib]; ib += 1u64; ab
+            }
+            if !filter.allows(actor) { continue }
+            if intersect_actor_ray(actor, o, dir, max_distance, sample_tick, age_ticks) is .Some(hit) {
+                out.push(hit)
+            }
+        }
+    }
+    sort_rewind_hits(mut out)
+    out
+}
+
+/// Evaluates a lag-compensated closest-hit raycast at `target_tick_f` (integer or fractional tick).
+@deterministic
+pub fn rewind_raycast(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+    filter: RewindQueryFilter,
+) -> Option<RewindHit> {
+    let hits = rewind_raycast_all(h, target_tick_f, origin, direction, max_distance, filter)
+    if hits.is_empty() { .None } else { .Some(hits[0u64]) }
+}
+
+@deterministic
+priv fn intersect_actor_sphere(
+    actor: RewindActorPose,
+    center: pe_math.Vec3,
+    radius: f32,
+    sample_tick: u32,
+    age_ticks: u32,
+) -> Option<RewindHit> {
+    let pos_arr = actor.world_pos()
+    let pos = pe_math.Vec3.from_array(pos_arr)
+    let bound = actor.bounding_radius_m() + radius
+    let diff_w = center.sub(pos)
+    if diff_w.length_squared() > bound * bound { return .None }
+
+    let q = pe_math.Quat.from_array(actor.world_rot()).normalize_or_identity()
+    let inv_q = q.conjugate()
+    let lc = inv_q.mul_vec3(diff_w)
+    let he = actor.world_half_extents()
+
+    let closest_local = pe_math.Vec3.zero()
+    let shape_r: f32 = 0.0f32
+    if actor.shape_kind == REWIND_SHAPE_SPHERE {
+        closest_local = pe_math.Vec3.zero()
+        shape_r = he[0u64]
+    } else if actor.shape_kind == REWIND_SHAPE_CAPSULE {
+        let cy = pe_math.f32_clamp(lc.y, -he[1u64], he[1u64])
+        closest_local = pe_math.Vec3.new(0.0f32, cy, 0.0f32)
+        shape_r = he[0u64]
+    } else {
+        closest_local = closest_pt_on_aabb_local(lc, he)
+        shape_r = 0.0f32
+    }
+
+    let delta_l = lc.sub(closest_local)
+    let dist_center = delta_l.length()
+    let surface_dist = pe_math.f32_max(dist_center - shape_r, 0.0f32)
+    if surface_dist > radius { return .None }
+
+    let ln = if dist_center > 1.0e-6f32 { delta_l.scale(1.0f32 / dist_center) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    let surf_local = closest_local.add(ln.scale(shape_r))
+    let wn = q.mul_vec3(ln).normalize_or_zero()
+    let wp = pos.add(q.mul_vec3(surf_local))
+    .Some(RewindHit {
+        net_id: actor.net_id
+        owner_seat: actor.owner_seat
+        team_id: actor.team_id
+        distance: surface_dist
+        hit_pos: wp.to_array()
+        hit_normal: wn.to_array()
+        actor_pos: pos_arr
+        sample_tick
+        age_ticks
+    })
+}
+
+/// Evaluates a lag-compensated sphere overlap query (AOE / splash / melee) at `target_tick_f`.
+@deterministic
+pub fn rewind_sphere_query(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    center: [f32; 3],
+    radius: f32,
+    filter: RewindQueryFilter,
+) -> Vec<RewindHit> {
+    let out = Vec.new<RewindHit>()
+    if radius < 0.0f32 || !std.f32.is_finite(radius) { return out }
+    let c = pe_math.Vec3.from_array(center)
+    let .Some((sa, sb, alpha)) = h.find_bracket(target_tick_f) else { return out }
+    let fa = h.frames[sa]
+    let fb = h.frames[sb]
+
+    // Frame-level AABB sphere early-out.
+    for ax in 0u64..3u64 {
+        let lo = i32_min(fa.min_mm[ax], fb.min_mm[ax]).to_f32() / 1000.0f32 - radius
+        let hi = i32_max(fa.max_mm[ax], fb.max_mm[ax]).to_f32() / 1000.0f32 + radius
+        if center[ax] < lo || center[ax] > hi { return out }
+    }
+
+    let newest = h.newest_tick().unwrap_or(fa.tick)
+    let sample_tick = round_f32_ties_away(target_tick_f).to_u32()
+    let age_ticks = if newest >= sample_tick { newest - sample_tick } else { 0u32 }
+
+    let .Some((st, poses)) = h.reconstruct_poses_at(target_tick_f) else { return out }
+    let _ = st
+    for i in 0u64..poses.len() {
+        let a = poses[i]
+        if !filter.allows(a) { continue }
+        if intersect_actor_sphere(a, c, radius, sample_tick, age_ticks) is .Some(hit) {
+            out.push(hit)
+        }
+    }
+    sort_rewind_hits(mut out)
+    out
+}
+
+@deterministic
+priv fn intersect_actor_capsule(
+    actor: RewindActorPose,
+    seg_a: pe_math.Vec3,
+    seg_b: pe_math.Vec3,
+    radius: f32,
+    sample_tick: u32,
+    age_ticks: u32,
+) -> Option<RewindHit> {
+    let pos_arr = actor.world_pos()
+    let pos = pe_math.Vec3.from_array(pos_arr)
+    // Broadphase: distance from actor center to query segment vs bounding_radius + radius
+    let near_seg = closest_pt_on_segment(pos, seg_a, seg_b)
+    let bound = actor.bounding_radius_m() + radius
+    if near_seg.sub(pos).length_squared() > bound * bound { return .None }
+
+    let q = pe_math.Quat.from_array(actor.world_rot()).normalize_or_identity()
+    let inv_q = q.conjugate()
+    let la = inv_q.mul_vec3(seg_a.sub(pos))
+    let lb = inv_q.mul_vec3(seg_b.sub(pos))
+    let he = actor.world_half_extents()
+
+    if actor.shape_kind == REWIND_SHAPE_SPHERE {
+        let q_pt = closest_pt_on_segment(pe_math.Vec3.zero(), la, lb)
+        let d = q_pt.length()
+        let surf_d = pe_math.f32_max(d - he[0u64], 0.0f32)
+        if surf_d > radius { return .None }
+        let ln = if d > 1.0e-6f32 { q_pt.scale(1.0f32 / d) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+        let wp = pos.add(q.mul_vec3(ln.scale(he[0u64])))
+        let wn = q.mul_vec3(ln).normalize_or_zero()
+        return .Some(RewindHit {
+            net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+            distance: surf_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
+            actor_pos: pos_arr, sample_tick, age_ticks
+        })
+    }
+
+    if actor.shape_kind == REWIND_SHAPE_CAPSULE {
+        let cap_p0 = pe_math.Vec3.new(0.0f32, -he[1u64], 0.0f32)
+        let cap_p1 = pe_math.Vec3.new(0.0f32, he[1u64], 0.0f32)
+        let (pt_q, pt_c) = closest_pts_segment_segment(la, lb, cap_p0, cap_p1)
+        let delta = pt_q.sub(pt_c)
+        let d = delta.length()
+        let surf_d = pe_math.f32_max(d - he[0u64], 0.0f32)
+        if surf_d > radius { return .None }
+        let ln = if d > 1.0e-6f32 { delta.scale(1.0f32 / d) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+        let wp = pos.add(q.mul_vec3(pt_c.add(ln.scale(he[0u64]))))
+        let wn = q.mul_vec3(ln).normalize_or_zero()
+        return .Some(RewindHit {
+            net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+            distance: surf_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
+            actor_pos: pos_arr, sample_tick, age_ticks
+        })
+    }
+
+    // AABB vs Capsule: first test swept ray against expanded AABB, then sample endpoints & closest point.
+    let seg_dir = lb.sub(la)
+    let seg_len = seg_dir.length()
+    if seg_len > 1.0e-6f32 {
+        let udir = seg_dir.scale(1.0f32 / seg_len)
+        if ray_aabb_local_with_normal(la, udir, he[0u64] + radius, he[1u64] + radius, he[2u64] + radius, seg_len) is .Some((t, ln)) {
+            let hit_on_seg = la.add(udir.scale(t))
+            let box_pt = closest_pt_on_aabb_local(hit_on_seg, he)
+            let d = hit_on_seg.sub(box_pt).length()
+            if d <= radius + 1.0e-4f32 {
+                let wp = pos.add(q.mul_vec3(box_pt))
+                let wn = q.mul_vec3(ln).normalize_or_zero()
+                return .Some(RewindHit {
+                    net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+                    distance: pe_math.f32_min(d, radius), hit_pos: wp.to_array(), hit_normal: wn.to_array()
+                    actor_pos: pos_arr, sample_tick, age_ticks
+                })
+            }
+        }
+    }
+    // Check endpoints + closest segment point to box center
+    let pts: [pe_math.Vec3; 3] = [la, lb, closest_pt_on_segment(pe_math.Vec3.zero(), la, lb)]
+    let best_d: f32 = radius + 1.0f32
+    let best_box = pe_math.Vec3.zero()
+    let best_seg = pe_math.Vec3.zero()
+    for k in 0u64..3u64 {
+        let bp = closest_pt_on_aabb_local(pts[k], he)
+        let d = pts[k].sub(bp).length()
+        if d < best_d { best_d = d; best_box = bp; best_seg = pts[k] }
+    }
+    if best_d > radius { return .None }
+    let delta = best_seg.sub(best_box)
+    let ln = if delta.length_squared() > 1.0e-12f32 { delta.normalize() } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    let wp = pos.add(q.mul_vec3(best_box))
+    let wn = q.mul_vec3(ln).normalize_or_zero()
+    .Some(RewindHit {
+        net_id: actor.net_id, owner_seat: actor.owner_seat, team_id: actor.team_id
+        distance: best_d, hit_pos: wp.to_array(), hit_normal: wn.to_array()
+        actor_pos: pos_arr, sample_tick, age_ticks
+    })
+}
+
+/// Evaluates a lag-compensated swept capsule / fat-ray query against rewound hitboxes at `target_tick_f`.
+@deterministic
+pub fn rewind_capsule_query(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    seg_a: [f32; 3],
+    seg_b: [f32; 3],
+    radius: f32,
+    filter: RewindQueryFilter,
+) -> Vec<RewindHit> {
+    let out = Vec.new<RewindHit>()
+    if radius < 0.0f32 || !std.f32.is_finite(radius) { return out }
+    let .Some((sa, sb, _)) = h.find_bracket(target_tick_f) else { return out }
+    let fa = h.frames[sa]
+    let fb = h.frames[sb]
+
+    // Frame-level AABB capsule broadphase early-out.
+    for ax in 0u64..3u64 {
+        let qmin = pe_math.f32_min(seg_a[ax], seg_b[ax]) - radius
+        let qmax = pe_math.f32_max(seg_a[ax], seg_b[ax]) + radius
+        let flo = i32_min(fa.min_mm[ax], fb.min_mm[ax]).to_f32() / 1000.0f32
+        let fhi = i32_max(fa.max_mm[ax], fb.max_mm[ax]).to_f32() / 1000.0f32
+        if qmax < flo || qmin > fhi { return out }
+    }
+
+    let newest = h.newest_tick().unwrap_or(fa.tick)
+    let sample_tick = round_f32_ties_away(target_tick_f).to_u32()
+    let age_ticks = if newest >= sample_tick { newest - sample_tick } else { 0u32 }
+    let .Some((_, poses)) = h.reconstruct_poses_at(target_tick_f) else { return out }
+    let va = pe_math.Vec3.from_array(seg_a)
+    let vb = pe_math.Vec3.from_array(seg_b)
+    for i in 0u64..poses.len() {
+        let a = poses[i]
+        if !filter.allows(a) { continue }
+        if intersect_actor_capsule(a, va, vb, radius, sample_tick, age_ticks) is .Some(hit) {
+            out.push(hit)
+        }
+    }
+    sort_rewind_hits(mut out)
+    out
+}
+
+/// Method convenience forwarders on `LagRewindHistory`.
+@deterministic
+pub fn LagRewindHistory.raycast(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+    filter: RewindQueryFilter,
+) -> Option<RewindHit> {
+    rewind_raycast(h, target_tick_f, origin, direction, max_distance, filter)
+}
+
+@deterministic
+pub fn LagRewindHistory.sphere_query(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    center: [f32; 3],
+    radius: f32,
+    filter: RewindQueryFilter,
+) -> Vec<RewindHit> {
+    rewind_sphere_query(h, target_tick_f, center, radius, filter)
+}
+
+@deterministic
+pub fn LagRewindHistory.capsule_query(
+    h: LagRewindHistory,
+    target_tick_f: f32,
+    seg_a: [f32; 3],
+    seg_b: [f32; 3],
+    radius: f32,
+    filter: RewindQueryFilter,
+) -> Vec<RewindHit> {
+    rewind_capsule_query(h, target_tick_f, seg_a, seg_b, radius, filter)
+}

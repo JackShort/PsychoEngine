@@ -65,14 +65,30 @@ pub fn SimEvent.duplicate(e: SimEvent) -> SimEvent {
 }
 
 /// Held axis record for one seat (`axis_name -> quantized milli-unit [-1000..1000]`).
+/// Preserves legacy `seat: u8` (`0..=253`) and extends to `1024+` seats via `seat_u16`.
 pub struct SeatAxisFrame {
     pub seat: u8
     pub axes: pe_codec.SortedMap<i16>
     pub raw_input: str = ""
+    pub seat_u16: u16 = 0u16
 }
 
 pub fn SeatAxisFrame.new(seat: u8) -> SeatAxisFrame {
-    SeatAxisFrame { seat, axes: pe_codec.SortedMap.new<i16>() }
+    SeatAxisFrame { seat, axes: pe_codec.SortedMap.new<i16>(), seat_u16: seat.to_u16() }
+}
+
+pub fn SeatAxisFrame.for_seat(seat: u64, move axes: pe_codec.SortedMap<i16>, raw_input: str = "") -> SeatAxisFrame {
+    let s8: u8 = if seat < 254u64 { seat.to_u8() } else { SEAT_EXTENDED_MARKER }
+    SeatAxisFrame { seat: s8, axes: move axes, raw_input: raw_input.clone(), seat_u16: seat.to_u16() }
+}
+
+@inline @deterministic
+pub fn SeatAxisFrame.seat_index(f: SeatAxisFrame) -> u64 {
+    if f.seat == SEAT_EXTENDED_MARKER || f.seat_u16 >= 254u16 {
+        f.seat_u16.to_u64()
+    } else {
+        f.seat.to_u64()
+    }
 }
 
 pub fn SeatAxisFrame.duplicate(f: SeatAxisFrame) -> SeatAxisFrame {
@@ -82,7 +98,7 @@ pub fn SeatAxisFrame.duplicate(f: SeatAxisFrame) -> SeatAxisFrame {
             let _ = m.insert(k.to_owned(), v)
         }
     }
-    SeatAxisFrame { seat: f.seat, axes: move m, raw_input: f.raw_input.clone() }
+    SeatAxisFrame { seat: f.seat, axes: move m, raw_input: f.raw_input.clone(), seat_u16: f.seat_u16 }
 }
 
 /// Compact deterministic simulation state for multiplayer authority, client prediction,
@@ -170,8 +186,9 @@ pub fn SimWorld.pose_of(w: SimWorld, id: str) -> Option<ActorPose> {
 
 pub fn SimWorld.set_seat_input(mut w: SimWorld, move frame: SeatAxisFrame) {
     frame.raw_input = ""
+    let target = frame.seat_index()
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat == frame.seat {
+        if w.seat_inputs[i].seat_index() == target {
             w.seat_inputs[i] = move frame
             return
         }
@@ -180,17 +197,21 @@ pub fn SimWorld.set_seat_input(mut w: SimWorld, move frame: SeatAxisFrame) {
 }
 
 pub fn SimWorld.clear_seat_input(mut w: SimWorld, seat: u8) {
+    w.clear_seat_input_u64(seat.to_u64())
+}
+
+pub fn SimWorld.clear_seat_input_u64(mut w: SimWorld, seat: u64) {
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat == seat {
+        if w.seat_inputs[i].seat_index() == seat {
             w.seat_inputs[i].axes = pe_codec.SortedMap.new<i16>()
             return
         }
     }
 }
 
-priv fn SimWorld.seat_axis_value(w: SimWorld, seat: u8, axis: str) -> f32 {
+priv fn SimWorld.seat_axis_value(w: SimWorld, seat: u64, axis: str) -> f32 {
     for i in 0u64..w.seat_inputs.len() {
-        if w.seat_inputs[i].seat == seat {
+        if w.seat_inputs[i].seat_index() == seat {
             if w.seat_inputs[i].axes.get_view(axis) is .Some(v) {
                 let iv: i16 = v
                 return iv.to_f32() / 1000.0f32
@@ -216,11 +237,10 @@ pub fn SimWorld.step_tick(mut w: SimWorld) {
         let yaw_in: f32 = 0.0f32
         let jump_in: f32 = 0.0f32
         if w.entities[i].owner_seat is .Some(seat) {
-            let s8 = seat.to_u8()
-            ax = w.seat_axis_value(s8, "moveX") + w.seat_axis_value(s8, "p${seat + 1u64}x")
-            az = w.seat_axis_value(s8, "moveY") + w.seat_axis_value(s8, "moveZ") + w.seat_axis_value(s8, "p${seat + 1u64}z")
-            yaw_in = w.seat_axis_value(s8, "turn")
-            jump_in = w.seat_axis_value(s8, "jump")
+            ax = w.seat_axis_value(seat, "moveX") + w.seat_axis_value(seat, "p${seat + 1u64}x")
+            az = w.seat_axis_value(seat, "moveY") + w.seat_axis_value(seat, "moveZ") + w.seat_axis_value(seat, "p${seat + 1u64}z")
+            yaw_in = w.seat_axis_value(seat, "turn")
+            jump_in = w.seat_axis_value(seat, "jump")
         }
         let vx = w.entities[i].velocity[0u64] * w.drag + ax * w.speed_scale * (1.0f32 - w.drag)
         let vz = w.entities[i].velocity[2u64] * w.drag + az * w.speed_scale * (1.0f32 - w.drag)
@@ -319,7 +339,7 @@ pub fn SimWorld.snapshot_bytes(w: SimWorld) -> Vec<u8> {
         for a in 0u64..3u64 { push_f32_le(mut out, e.velocity[a]) }
         out.push(if e.visible { 1u8 } else { 0u8 })
         match e.owner_seat {
-            .Some(s) => out.push(s.to_u8())
+            .Some(s) => write_wire_seat_opt(mut out, .Some(s.to_u16()))
             .None => out.push(PLAYER_NONE)
         }
         let pb_str = match e.parent_id { .Some(p) => p, .None => "" }
@@ -330,7 +350,7 @@ pub fn SimWorld.snapshot_bytes(w: SimWorld) -> Vec<u8> {
     write_uvarint(mut out, w.seat_inputs.len())
     for i in 0u64..w.seat_inputs.len() {
         let si = w.seat_inputs[i]
-        out.push(si.seat)
+        write_wire_seat_opt(mut out, .Some(si.seat_index().to_u16()))
         write_uvarint(mut out, si.axes.len())
         for k in 0u64..si.axes.len() {
             if si.axes.key_at(k) is .Some(ax) && si.axes.val_at_view(k) is .Some(v) {
@@ -650,7 +670,8 @@ fn Authority.advance_game<G: RoomGame>(mut a: Authority, cfg: RoomConfig, mut tr
                 }
             }
         }
-        let sf = SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
+        let dup_axes = prop.duplicate().axes
+        let sf = SeatAxisFrame.for_seat(prop.seat, move dup_axes, prop.raw_input)
         applied_frames.push(move sf)
     }
 
@@ -926,7 +947,7 @@ fn encode_lockstep_delta_wire(from: u32, to: u32, ack: u32, commits: [AuthCommit
         write_uvarint(mut out, c.seat_frames.len())
         for fi in 0u64..c.seat_frames.len() {
             let sf = c.seat_frames[fi]
-            out.push(sf.seat)
+            write_wire_seat_opt(mut out, .Some(sf.seat_index().to_u16()))
             write_uvarint(mut out, sf.axes.len())
             for ai in 0u64..sf.axes.len() {
                 if sf.axes.key_at(ai) is .Some(k) && sf.axes.val_at_view(ai) is .Some(v) {
@@ -969,8 +990,8 @@ fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { Network
         if sfn > raw.len() - pos { fail net_err("invalid lockstep seat count") }
         let sfs = Vec.with_capacity<SeatAxisFrame>(sfn)
         for _ in 0u64..sfn {
-            if pos >= raw.len() { fail net_err("truncated seat byte") }
-            let seat = raw[pos]; pos += 1u64
+            let (seat, seat_opt) = read_wire_seat_opt(raw, mut pos)?
+            let seat_u16 = seat_opt.unwrap_or(0u16)
             let an = read_uvarint(raw, mut pos)?
             let axes = pe_codec.SortedMap.new<i16>()
             for _ in 0u64..an {
@@ -979,7 +1000,7 @@ fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { Network
                 let _ = axes.insert(move k, v)
             }
             let raw_input = if raw[0u64] == 0xA4u8 { read_len_str(raw, mut pos, 16384u64)? } else { "" }
-            sfs.push(SeatAxisFrame { seat, axes: move axes, raw_input })
+            sfs.push(SeatAxisFrame { seat, axes: move axes, raw_input, seat_u16 })
         }
         let en = read_uvarint(raw, mut pos)?
         if en > raw.len() - pos { fail net_err("invalid lockstep event count") }
@@ -1171,7 +1192,8 @@ fn PeerReplica.predict_game<G: RoomGame>(mut p: PeerReplica, cfg: RoomConfig, ta
         for i in 0u64..p.proposals.len() {
             let prop = p.proposals.at(i)
             if prop.tick == next_tick {
-                let sf = SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
+                let dup_axes = prop.duplicate().axes
+                let sf = SeatAxisFrame.for_seat(prop.seat, move dup_axes, prop.raw_input)
                 p.predicted.set_seat_input(sf.duplicate())
                 predicted_frames.push(move sf)
             }
@@ -1709,6 +1731,7 @@ pub struct Room {
     pub trace: Trace
     pub slab: TickSlab
     pub grid: SpatialGrid
+    pub hit_rewind: LagRewindHistory = LagRewindHistory.default_60hz()
     pub hotpatches: HotPatchRuntime
     pub interventions: u32
     pub closed: bool
@@ -1726,6 +1749,9 @@ pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: S
     let sources = world.to_slab_sources()
     slab.capture(world.tick, sources.view_of())
     let grid = SpatialGrid.build(slab, cell_sz)
+    let rw_cap = u64_max(lag.to_u64() + 2u64, DEFAULT_REWIND_CAPACITY)
+    let hit_rewind = LagRewindHistory.new(rw_cap, SIM_HZ, u32_max(lag, DEFAULT_REWIND_WINDOW_TICKS))
+    hit_rewind.record_from_slab(slab, [0.5f32, 0.9f32, 0.5f32], REWIND_SHAPE_CAPSULE)
     Room {
         config: move config
         rules: move rules
@@ -1735,6 +1761,7 @@ pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: S
         trace: Trace.new()
         slab: move slab
         grid: move grid
+        hit_rewind: move hit_rewind
         hotpatches: HotPatchRuntime.new()
         interventions: 0u32
         closed: false
@@ -1766,21 +1793,23 @@ priv fn Room.describe_seats(
     let out = Vec.new<u8>()
     out.push(91u8)
     let cur_tick = r.tick()
-    for i in 0u64..r.config.seats.len() {
+    let seat_n = r.config.seats.len()
+    let seat_peer = Vec.filled<Option<u64>>(seat_n, .None)
+    for pi in 0u64..r.peers.len() {
+        let p = r.peers[pi]
+        if p.seat >= seat_n || seat_peer[p.seat] is .Some(_) { continue }
+        let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
+        if alive { seat_peer[p.seat] = .Some(pi) }
+    }
+    for i in 0u64..seat_n {
         if i > 0u64 { out.push(44u8) }
         let s = r.config.seats[i]
         let cli_j: str = "null"
         let res_j: str = "null"
-        for pi in 0u64..r.peers.len() {
+        if seat_peer[i] is .Some(pi) {
             let p = r.peers[pi]
-            if p.seat == i {
-                let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
-                if alive {
-                    cli_j = json_str_lit(p.id)
-                    res_j = match p.disconnected_until { .Some(u) => "${u}", .None => "null" }
-                    break
-                }
-            }
+            cli_j = json_str_lit(p.id)
+            res_j = match p.disconnected_until { .Some(u) => "${u}", .None => "null" }
         }
         let head = "{\"seat\":${i},\"client\":${cli_j},\"reservedUntil\":${res_j},\"axes\":["
         let hb: [u8] = head; push_bytes(mut out, hb)
@@ -1958,9 +1987,10 @@ pub fn Room.advance_game<G: RoomGame>(mut r: Room, ticks: u32, settle: bool, mut
         let _ = r.hotpatches.apply_due(mut r.server.world, next_tick)
         let _ = r.server.advance_game(r.config, mut r.trace, mut game)?
 
-        // Quantize dirty entities ONCE per tick into the shared tick slab.
+        // Quantize dirty entities ONCE per tick into the shared tick slab + compact hit-rewind ring.
         let srcs = r.server.world.to_slab_sources()
         r.slab.capture(r.tick(), srcs.view_of())
+        r.hit_rewind.record_from_slab(r.slab, [0.5f32, 0.9f32, 0.5f32], REWIND_SHAPE_CAPSULE)
         if r.config.mode == .Projected {
             r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
         }

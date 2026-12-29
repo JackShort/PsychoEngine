@@ -1697,11 +1697,20 @@ priv fn append_json_fields(base_obj: str, extra_fields: str) -> str {
 
 pub fn RoomHostRuntime.roster_json(rt: RoomHostRuntime) -> str {
     let cur_tick = rt.room.tick()
+    let seat_count = rt.room.config.seats.len()
+    // Build O(peers) seat -> active/reserved peer index table to avoid O(seats * peers) scans!
+    let seat_peer = Vec.filled<Option<u64>>(seat_count, .None)
+    for pi in 0u64..rt.room.peers.len() {
+        let p = rt.room.peers[pi]
+        if p.seat >= seat_count || seat_peer[p.seat] is .Some(_) { continue }
+        let alive = match p.disconnected_until { .None => true, .Some(u) => u > cur_tick }
+        if alive { seat_peer[p.seat] = .Some(pi) }
+    }
     let seat_rows = Vec.new<u8>()
     seat_rows.push(91u8)
     let claimed_count: u64 = 0u64
     let ready_count: u64 = 0u64
-    for i in 0u64..rt.room.config.seats.len() {
+    for i in 0u64..seat_count {
         if i > 0u64 { seat_rows.push(44u8) }
         let s = rt.room.config.seats[i]
         let status_s: str = "open"
@@ -1710,31 +1719,25 @@ pub fn RoomHostRuntime.roster_json(rt: RoomHostRuntime) -> str {
         let res_j: str = "null"
         let is_online: bool = false
         let is_ready: bool = false
-        for pi in 0u64..rt.room.peers.len() {
+        if seat_peer[i] is .Some(pi) {
             let p = rt.room.peers[pi]
-            if p.seat == i {
-                match p.disconnected_until {
-                    .None => {
-                        status_s = "claimed"
-                        cli_j = json_str_lit(p.id)
-                        let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
-                        name_j = json_str_lit(dn)
-                        is_online = true
-                        is_ready = rt.lobby.ready.get_view(p.id) == .Some(true)
-                        claimed_count += 1u64
-                        if is_ready { ready_count += 1u64 }
-                        break
-                    }
-                    .Some(until) => {
-                        if until > cur_tick {
-                            status_s = "reserved"
-                            cli_j = json_str_lit(p.id)
-                            let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
-                            name_j = json_str_lit(dn)
-                            res_j = "${until}"
-                            break
-                        }
-                    }
+            match p.disconnected_until {
+                .None => {
+                    status_s = "claimed"
+                    cli_j = json_str_lit(p.id)
+                    let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                    name_j = json_str_lit(dn)
+                    is_online = true
+                    is_ready = rt.lobby.ready.get_view(p.id) == .Some(true)
+                    claimed_count += 1u64
+                    if is_ready { ready_count += 1u64 }
+                }
+                .Some(until) => {
+                    status_s = "reserved"
+                    cli_j = json_str_lit(p.id)
+                    let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                    name_j = json_str_lit(dn)
+                    res_j = "${until}"
                 }
             }
         }
@@ -1839,9 +1842,21 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                         if s < rt.room.config.seats.len() && !rt.room.seat_occupied(s) { .Some(s) } else { .None }
                     }
                     .None => {
+                        let sc_n = rt.room.config.seats.len()
+                        let occ = Vec.filled<bool>(sc_n, false)
+                        let cur_t = rt.room.tick()
+                        for pi in 0u64..rt.room.peers.len() {
+                            let p = rt.room.peers[pi]
+                            if p.seat < sc_n {
+                                match p.disconnected_until {
+                                    .None => { occ[p.seat] = true }
+                                    .Some(u) => if u > cur_t { occ[p.seat] = true }
+                                }
+                            }
+                        }
                         let found: Option<u64> = .None
-                        for s in 0u64..rt.room.config.seats.len() {
-                            if !rt.room.seat_occupied(s) { found = .Some(s); break }
+                        for s in 0u64..sc_n {
+                            if !occ[s] { found = .Some(s); break }
                         }
                         found
                     }
@@ -2123,6 +2138,18 @@ pub fn RoomHostRuntime.advance_and_push(mut rt: RoomHostRuntime, host: WsHostHan
     let stepped = rt.room.advance(ticks, true)?
     let to_tick = rt.room.tick()
     let _ = rt.push_hotpatch_broadcasts(host)
+    let pidx = ProjectionIndex.build(rt.room.config, rt.room.rules, rt.room.slab)
+    let peer_map = pe_codec.SortedMap.new<u64>()
+    for pi in 0u64..rt.room.peers.len() {
+        let _ = peer_map.insert(rt.room.peers[pi].id.clone(), pi)
+    }
+    let tick_evs = Vec.new<BinaryEvent>()
+    for ei in 0u64..rt.room.server.world.events.len() {
+        let ev = rt.room.server.world.events[ei]
+        if ev.tick > from_tick && ev.tick <= to_tick {
+            tick_evs.push(BinaryEvent { tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone() })
+        }
+    }
     for i in 0u64..rt.invitations.len() {
         let inv = rt.invitations[i]
         if !host.has_subscriber(inv.key) || !inv.active(rt.room) { continue }
@@ -2142,23 +2169,19 @@ pub fn RoomHostRuntime.advance_and_push(mut rt: RoomHostRuntime, host: WsHostHan
         let viewer = ViewerContext.for_seat(inv.client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
         viewer.anchor_id = move anchor_id
         viewer.generation = inv.generation
-        let vis_evs = Vec.new<BinaryEvent>()
-        for ei in 0u64..rt.room.server.world.events.len() {
-            let ev = rt.room.server.world.events[ei]
-            if ev.tick > from_tick && ev.tick <= to_tick {
-                vis_evs.push(BinaryEvent { tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone() })
-            }
-        }
-        let tmp = match rt.room.find_peer(inv.client) {
+        let vis_evs = Vec.with_capacity<BinaryEvent>(tick_evs.len())
+        for ei in 0u64..tick_evs.len() { vis_evs.push(tick_evs[ei].duplicate()) }
+        let peer_idx = peer_map.get_view(inv.client)
+        let tmp = match peer_idx {
             .Some(pi) => rt.room.peers[pi].projection.duplicate()
             .None => SeatProjectionState.new()
         }
-        let pkt = project_for_seat_with_state(
-            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
+        let pkt = project_for_seat_indexed_with_state(
+            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, pidx, viewer,
             mut tmp, from_tick, false, false, move vis_evs,
             rt.room.server.world.play_state_json, .None,
         )
-        if rt.room.find_peer(inv.client) is .Some(pi) {
+        if peer_idx is .Some(pi) {
             rt.room.peers[pi].projection = move tmp
         }
         if inv.binary_delta {
@@ -2443,11 +2466,33 @@ priv fn RoomHostRuntime.collect_committed_pushes(
     let more_hp = rt.drain_hotpatch_pushes(subscribed_keys)
     for m in move more_hp { out.push(move m) }
 
+    // Precompute O(S log S) subscription set, O(P log P) peer index, O(N) ProjectionIndex,
+    // and tick events ONCE per tick (zero O(seats^2) scans for 1,024+ seats!).
+    let sub_set = pe_codec.SortedMap.new<bool>()
+    for si in 0u64..subscribed_keys.len() {
+        if !subscribed_keys[si].is_empty() { let _ = sub_set.insert(subscribed_keys[si].clone(), true) }
+    }
+    let peer_map = pe_codec.SortedMap.new<u64>()
+    for pi in 0u64..rt.room.peers.len() {
+        let _ = peer_map.insert(rt.room.peers[pi].id.clone(), pi)
+    }
+    let pidx = ProjectionIndex.build(rt.room.config, rt.room.rules, rt.room.slab)
+    let tick_evs = Vec.new<BinaryEvent>()
+    for ei in 0u64..rt.room.server.world.events.len() {
+        let ev = rt.room.server.world.events[ei]
+        if ev.tick > from_tick && ev.tick <= to_tick {
+            tick_evs.push(BinaryEvent {
+                tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone()
+            })
+        }
+    }
+
     for i in 0u64..rt.invitations.len() {
         let inv = rt.invitations[i]
-        if !ws_key_in_list(subscribed_keys, inv.key) || !inv.active(rt.room) { continue }
+        if inv.key.is_empty() || !sub_set.contains(inv.key) || !inv.active(rt.room) { continue }
+        let peer_idx = peer_map.get_view(inv.client)
         if rt.room.config.mode == .Lockstep && !rt.room.server.world.game_digest.is_empty() {
-            let .Some(pi) = rt.room.find_peer(inv.client) else { continue }
+            let .Some(pi) = peer_idx else { continue }
             let end = rt.room.peers[pi].confirmed_tick
             if inv.synced_tick >= end { continue }
             let body = rt.lockstep_reply(pi, .Some(inv.synced_tick), .None)
@@ -2475,25 +2520,18 @@ priv fn RoomHostRuntime.collect_committed_pushes(
         let viewer = ViewerContext.for_seat(inv.client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
         viewer.anchor_id = move anchor_id
         viewer.generation = inv.generation
-        let vis_evs = Vec.new<BinaryEvent>()
-        for ei in 0u64..rt.room.server.world.events.len() {
-            let ev = rt.room.server.world.events[ei]
-            if ev.tick > from_tick && ev.tick <= to_tick {
-                vis_evs.push(BinaryEvent {
-                    tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone()
-                })
-            }
-        }
-        let tmp = match rt.room.find_peer(inv.client) {
+        let vis_evs = Vec.with_capacity<BinaryEvent>(tick_evs.len())
+        for ei in 0u64..tick_evs.len() { vis_evs.push(tick_evs[ei].duplicate()) }
+        let tmp = match peer_idx {
             .Some(pi) => rt.room.peers[pi].projection.duplicate()
             .None => SeatProjectionState.new()
         }
-        let pkt = project_for_seat_with_state(
-            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
+        let pkt = project_for_seat_indexed_with_state(
+            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, pidx, viewer,
             mut tmp, from_tick, false, false, move vis_evs,
             rt.room.server.world.play_state_json, .None,
         )
-        if rt.room.find_peer(inv.client) is .Some(pi) {
+        if peer_idx is .Some(pi) {
             rt.room.peers[pi].projection = move tmp
         }
         if inv.binary_delta {

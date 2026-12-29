@@ -63,13 +63,15 @@ test "wire_quantization_delta_datagram_rfc6455_hmac_live_roundtrip_and_rust_pari
 // ============================================================================
 
 test "seat_scaling_254_budgets_and_visibility_matrix" {
-    assert MAX_SEATS == 254u64
-    assert MAX_SEATS < PLAYER_NONE.to_u64()
+    assert MAX_LEGACY_SEATS == 254u64
+    assert MAX_SEATS == 1024u64
+    assert MAX_LEGACY_SEATS < PLAYER_NONE.to_u64()
     seat_count_validate(1u64)?
     seat_count_validate(64u64)?
     seat_count_validate(254u64)?
+    seat_count_validate(1024u64)?
     assert (try seat_count_validate(0u64)).is_err()
-    assert (try seat_count_validate(255u64)).is_err()
+    assert (try seat_count_validate(1025u64)).is_err()
 
     let seats254 = Vec.with_capacity<SeatConfig>(254u64)
     for _ in 0u64..254u64 {
@@ -2300,4 +2302,601 @@ test "w7_f4_network_los_occlusion_numeric_replica_salt_envelope_and_rings" {
     for i in 0u64..4u64 {
         assert rb.at(i).tick == (7u64 + i).to_u32()
     }
+}
+
+// ============================================================================
+// 18. UE6-T1-D: Binary `"PM\x02"` S2S Meshing, 1024+ Seats SimPool,
+//     60-Tick Lag-Compensated Hit-Rewind & Full `WorldRollbackPredictor`
+// ============================================================================
+
+priv fn run_pmv2_shard1_tcp_server(
+    lst_ch: std.sync.Channel<MeshTcpListener>,
+    res_ch: std.sync.Channel<str>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(lst) = lst_ch.try_recv() else { return }
+    defer lst.close()
+    let acc = try lst.accept_handshake_binary(3000u64)
+    let .Ok((conn, sender, _, ver)) = move acc else {
+        let _ = res_ch.try_send("ERR:accept")
+        return
+    }
+    defer conn.close()
+    if sender != "shard-0" || ver != MESH_PROTOCOL_BINARY_VERSION {
+        let _ = res_ch.try_send("ERR:hello")
+        return
+    }
+    let shard1 = MeshShardNode.new(1u16, CellBounds { min: [1i32, 0i32, 0i32], max: [1i32, 0i32, 0i32] }, 64.0f32)
+    shard1.tick = 12u32
+
+    // 1. Receive binary GhostSync
+    let .Ok(.Some(gmsg)) = try conn.recv_message(2000u64) else { let _ = res_ch.try_send("ERR:ghost"); return }
+    let ghost_ok = match gmsg {
+        .GhostSync { shard, tick, ghosts } => shard == 0u16 && tick == 11u32 && ghosts.len() == 1u64 && ghosts[0u64].vel_mm[0u64] == 4500i32 && ghosts[0u64].component_slab.len() == 8u64
+        _ => false
+    }
+    if !ghost_ok { let _ = res_ch.try_send("ERR:ghost_payload"); return }
+
+    // 2. Receive binary HandoffOffer carrying extended u16 seat = 512 (> 254!) + raw component slab
+    let .Ok(.Some(omsg)) = try conn.recv_message(2000u64) else { let _ = res_ch.try_send("ERR:offer"); return }
+    let .HandoffOffer {
+        handoff_id, root_global_id, root_id, authority_epoch, owner_seat, pos_mm, rot, vel_mm, component_slab, ..
+    } = move omsg else { let _ = res_ch.try_send("ERR:offer_tag"); return }
+    if owner_seat != .Some(512u16) || vel_mm[0u64] != 4500i32 || component_slab.len() != 8u64 {
+        let _ = res_ch.try_send("ERR:offer_fields")
+        return
+    }
+    let ent = MeshEntity {
+        global_id: root_global_id, id: move root_id, owner_shard: 0u16, authority_epoch
+        authoritative: true, pos: pos_mm, rot, scale: [1000i32, 1000i32, 1000i32]
+        visible: true, state_hash: 2u64, last_changed_tick: 12u32, vel: vel_mm, component_slab: move component_slab
+    }
+    let new_ep = shard1.accept_handoff_u16(move ent, owner_seat)
+
+    // 3. Send binary HandoffAck + binary SlabFrame
+    let _ = try conn.send_binary(
+        .HandoffAck { handoff_id, root_global_id, new_owner: 1u16, new_epoch: new_ep, accepted_tick: 12u32, seat: owner_seat },
+        2000u64,
+    )
+    let slab1 = shard1.emit_slab_frame(2u64)
+    let _ = try conn.send_binary(.Slab { frame: move slab1 }, 2000u64)
+    let _ = res_ch.try_send("OK:${new_ep}")
+}
+
+test "ue6_t1_d_binary_pmv2_s2s_vs_pmv1_json_benchmark_and_tcp_roundtrip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. Build a 128-entity shard SlabFrame and compare PMv1 JSON vs PMv2 Binary wire size & speed!
+        let n_ents: u32 = 128u32
+        let ents_named = Vec.with_capacity<MeshEntity>(n_ents.to_u64())
+        let ents_steady = Vec.with_capacity<MeshEntity>(n_ents.to_u64())
+        for i in 0u32..n_ents {
+            let qrot = pack_quat_smallest_three(pe_math.Quat.from_rotation_y(i.to_f32() * 0.05f32).to_array())
+            let pos: [i32; 3] = [(i.to_i32() * 1250i32) - 80_000i32, 1500i32, (i.to_i32() % 16i32) * 3200i32]
+            let gid = GlobalNetId { origin_shard: 0u16, local_id: i + 1u32 }
+            ents_named.push(MeshEntity {
+                global_id: gid, id: "actor_${i}", owner_shard: 0u16, authority_epoch: 1u32, authoritative: true
+                pos, rot: qrot, scale: [1000i32, 1000i32, 1000i32], visible: true
+                state_hash: 1u64, last_changed_tick: 42u32
+            })
+            ents_steady.push(MeshEntity {
+                global_id: gid, id: "", owner_shard: 0u16, authority_epoch: 1u32, authoritative: true
+                pos, rot: qrot, scale: [1000i32, 1000i32, 1000i32], visible: true
+                state_hash: 1u64, last_changed_tick: 42u32
+            })
+        }
+        let dig = pe_codec.sha256_str("shard0-tick42")
+        let frame_named = SlabFrame {
+            shard: 0u16, tick: 42u32, topology_version: 3u64, digest: dig.clone()
+            entities: move ents_named, removed: Vec.new<GlobalNetId>()
+        }
+        let frame_steady = SlabFrame {
+            shard: 0u16, tick: 42u32, topology_version: 3u64, digest: dig.clone()
+            entities: move ents_steady, removed: Vec.new<GlobalNetId>()
+        }
+
+        // Measure BEFORE (PMv1 JSON) vs AFTER (PMv2 Binary) wire bytes
+        let pmv1_json_str = mesh_slab_frame_json(frame_named)
+        let pmv1_wire = encode_mesh_frame(pmv1_json_str)?
+        let pmv2_named_wire = encode_mesh_binary_frame(.Slab { frame: SlabFrame {
+            shard: frame_named.shard, tick: frame_named.tick, topology_version: frame_named.topology_version
+            digest: frame_named.digest.clone()
+            entities: [e.duplicate() for e in frame_named.entities]
+            removed: Vec.new<GlobalNetId>()
+        } })?
+        let pmv2_steady_wire = encode_mesh_binary_frame(.Slab { frame: SlabFrame {
+            shard: frame_steady.shard, tick: frame_steady.tick, topology_version: frame_steady.topology_version
+            digest: frame_steady.digest.clone()
+            entities: [e.duplicate() for e in frame_steady.entities]
+            removed: Vec.new<GlobalNetId>()
+        } })?
+
+        // PMv2 named is >= 5x smaller than PMv1 JSON; steady-state (name-interned) is >= 7x smaller!
+        assert pmv1_wire.len() > 20_000u64
+        assert pmv2_named_wire.len() * 5u64 < pmv1_wire.len()
+        assert pmv2_steady_wire.len() * 7u64 < pmv1_wire.len()
+
+        // Verify exact lossless roundtrip + PMv1 backwards-compatible fallback decode!
+        let .Some((dec_v2, c_v2)) = decode_mesh_binary_frame(pmv2_named_wire.view_of())? else { assert false; return }
+        assert c_v2 == pmv2_named_wire.len()
+        match dec_v2 {
+            .Slab { frame: f } => {
+                assert f.shard == 0u16 && f.tick == 42u32 && f.topology_version == 3u64 && f.digest == dig
+                assert f.entities.len() == n_ents.to_u64()
+                assert f.entities[77u64].id == "actor_77"
+                assert f.entities[77u64].pos == frame_named.entities[77u64].pos
+                assert f.entities[77u64].rot == frame_named.entities[77u64].rot
+            }
+            _ => assert false
+        }
+        let .Some((dec_v1_fallback, c_v1)) = decode_mesh_binary_frame(pmv1_wire.view_of())? else { assert false; return }
+        assert c_v1 == pmv1_wire.len()
+        match dec_v1_fallback {
+            .Slab { frame: f } => assert f.entities.len() == n_ents.to_u64() && f.entities[0u64].id == "actor_0"
+            _ => assert false
+        }
+
+        // Benchmark encode+decode throughput over 100 iterations (PMv1 JSON vs PMv2 Binary)
+        let iters: u64 = 100u64
+        let t0 = std.sys.Clock.now()
+        let v1_chk: u64 = 0u64
+        for _ in 0u64..iters {
+            let js = mesh_slab_frame_json(frame_named)
+            let w = encode_mesh_frame(js)?
+            let .Some((txt, _)) = decode_mesh_frame(w.view_of())? else { assert false; return }
+            let pv = std.json.Value.parse(txt) catch { _ => { assert false; return } }
+            let sf = parse_mesh_slab_frame(pv)?
+            v1_chk += sf.entities.len()
+        }
+        let pmv1_ns = std.sys.Clock.now() - t0
+
+        let t1 = std.sys.Clock.now()
+        let v2_chk: u64 = 0u64
+        for _ in 0u64..iters {
+            let w = encode_mesh_binary_frame(.Slab { frame: SlabFrame {
+                shard: frame_named.shard, tick: frame_named.tick, topology_version: frame_named.topology_version
+                digest: frame_named.digest.clone()
+                entities: [e.duplicate() for e in frame_named.entities]
+                removed: Vec.new<GlobalNetId>()
+            } })?
+            let .Some((msg, _)) = decode_mesh_binary_frame(w.view_of())? else { assert false; return }
+            if msg is .Slab { frame: sf } { v2_chk += sf.entities.len() }
+        }
+        let pmv2_ns = std.sys.Clock.now() - t1
+        let t2 = std.sys.Clock.now()
+        let v2_steady_chk: u64 = 0u64
+        for _ in 0u64..iters {
+            let w = encode_mesh_binary_frame(.Slab { frame: SlabFrame {
+                shard: frame_steady.shard, tick: frame_steady.tick, topology_version: frame_steady.topology_version
+                digest: frame_steady.digest.clone()
+                entities: [e.duplicate() for e in frame_steady.entities]
+                removed: Vec.new<GlobalNetId>()
+            } })?
+            let .Some((msg, _)) = decode_mesh_binary_frame(w.view_of())? else { assert false; return }
+            if msg is .Slab { frame: sf } { v2_steady_chk += sf.entities.len() }
+        }
+        let pmv2_steady_ns = std.sys.Clock.now() - t2
+        assert v1_chk == iters * n_ents.to_u64() && v2_chk == v1_chk && v2_steady_chk == v1_chk
+        // Expect >= 3x speedup (typically 10-40x!)
+        assert pmv2_ns * 3u64 < pmv1_ns
+
+        let pmv1_us = pmv1_ns.to_f64() / (iters.to_f64() * 1000.0)
+        let pmv2_us = pmv2_ns.to_f64() / (iters.to_f64() * 1000.0)
+        let pmv2_st_us = pmv2_steady_ns.to_f64() / (iters.to_f64() * 1000.0)
+        let sz_ratio_named = pmv1_wire.len().to_f64() / pmv2_named_wire.len().to_f64()
+        let sz_ratio_steady = pmv1_wire.len().to_f64() / pmv2_steady_wire.len().to_f64()
+        let spd_named = pmv1_ns.to_f64() / pmv2_ns.to_f64()
+        let spd_steady = pmv1_ns.to_f64() / pmv2_steady_ns.to_f64()
+        let report = "[BENCH PMv1 vs PMv2 128-ent SlabFrame x${iters}]\n  PMv1 JSON:         ${pmv1_wire.len()} B | ${pe_codec.fmt_f64_shortest(pmv1_us)} us/frame\n  PMv2 Binary named: ${pmv2_named_wire.len()} B (${pe_codec.fmt_f64_shortest(sz_ratio_named)}x smaller) | ${pe_codec.fmt_f64_shortest(pmv2_us)} us/frame (${pe_codec.fmt_f64_shortest(spd_named)}x faster)\n  PMv2 Binary steady:${pmv2_steady_wire.len()} B (${pe_codec.fmt_f64_shortest(sz_ratio_steady)}x smaller) | ${pe_codec.fmt_f64_shortest(pmv2_st_us)} us/frame (${pe_codec.fmt_f64_shortest(spd_steady)}x faster)"
+        std.sys.Stdio.eprintln(report)
+
+        // Also roundtrip Health, Intent, Rebalance Split & Merge in PMv2
+        let h_wire = encode_mesh_binary_frame(.Health {
+            health: ShardHealth { shard: 3u16, tick: 900u32, seats: 840u64, owned_entities: 2400u64, ghost_entities: 120u64, tick_ms_p95: 4.25f32 }
+        })?
+        assert h_wire.len() == 30u64
+        let .Some((.Health { health: hh }, _)) = decode_mesh_binary_frame(h_wire.view_of())? else { assert false; return }
+        assert hh.shard == 3u16 && hh.seats == 840u64 && approx(hh.tick_ms_p95, 4.25f32, 1.0e-4f32)
+
+        let raw_p = Vec.new<u8>(); push_bytes(mut raw_p, b"\xDE\xAD\xBE\xEF")
+        let i_wire = encode_mesh_binary_frame(.Intent {
+            origin_shard: 0u16, intent_id: 99u64, target_shard: 1u16
+            target_entity: GlobalNetId { origin_shard: 1u16, local_id: 7u32 }
+            source_tick: 55u32, kind: "damage", payload: move raw_p
+        })?
+        let .Some((.Intent { intent_id: ii, kind: ik, payload: ip, .. }, _)) = decode_mesh_binary_frame(i_wire.view_of())? else { assert false; return }
+        assert ii == 99u64 && ik == "damage" && bytes_eq(ip.view_of(), b"\xDE\xAD\xBE\xEF")
+
+        let rb_wire = encode_mesh_binary_frame(.Rebalance {
+            plan: .Split {
+                from_shard: 0u16, new_shard: 1u16
+                keep_bounds: CellBounds { min: [0i32, 0i32, 0i32], max: [1i32, 0i32, 0i32] }
+                transfer_bounds: CellBounds { min: [2i32, 0i32, 0i32], max: [3i32, 0i32, 0i32] }
+                new_topology_version: 5u64
+            }
+        })?
+        let .Some((.Rebalance { plan: rbp }, _)) = decode_mesh_binary_frame(rb_wire.view_of())? else { assert false; return }
+        assert rbp is .Split { from_shard: 0u16, new_shard: 1u16, new_topology_version: 5u64, .. }
+
+        // 2. Live OS loopback TCP `"PM\x02"` handshake + GhostSync + HandoffOffer(seat=512) + HandoffAck + SlabFrame!
+        let listener = MeshTcpListener.bind("127.0.0.1:0", "pmv2-token-secret", 1u64, 64.0f32, 2u64)?
+        let mesh_addr = "127.0.0.1:${listener.port}"
+        let lch = std.sync.Channel.new<MeshTcpListener>(1u64)
+        defer { for rem in move std.sync.Channel.into_vec(move lch) { rem.close() } }
+        match lch.try_send(move listener) { .Ok(_) => {}, .Err(.Full { item }) => item.close(), .Err(.Closed { item }) => item.close() }
+        let res_ch = std.sync.Channel.new<str>(1u64)
+        defer { let _ = std.sync.Channel.into_vec(move res_ch) }
+
+        scope {
+            let s1_task = fork { run_pmv2_shard1_tcp_server(lch, res_ch) }
+            defer s1_task.join_ok()
+
+            let (conn, topo_v, cell_sz, scount) = MeshTcpConnection.connect_binary(mesh_addr, "shard-0", .Some(0u16), "pmv2-token-secret", 3000u64)?
+            defer conn.close()
+            assert topo_v == 1u64 && approx(cell_sz, 64.0f32, 1.0e-4f32) && scount == 2u64
+
+            let shard0 = MeshShardNode.new(0u16, CellBounds { min: [0i32, 0i32, 0i32], max: [0i32, 0i32, 0i32] }, 64.0f32)
+            shard0.tick = 11u32
+            let cslab = Vec.new<u8>(); push_bytes(mut cslab, b"SLABDATA")
+            let gid = shard0.spawn_owned_u16("titan_512", [63.5f32, 1.0f32, 0.0f32], [4.5f32, 0.0f32, 0.0f32], .Some(512u16), move cslab)
+            let proxy = MeshProxy.new()
+            proxy.ingest_slab(shard0.emit_slab_frame(1u64))
+            let .Some(wid0) = proxy.wire_id_of(gid) else { assert false; return }
+
+            // Send binary GhostSync for shard 1's border halo
+            let gsync = shard0.emit_ghost_sync(CellBounds { min: [1i32, 0i32, 0i32], max: [1i32, 0i32, 0i32] }, 1i32)
+            conn.send_binary(gsync, 2000u64)?
+
+            // Send binary HandoffOffer with extended seat 512 + raw binary component slab
+            let .Some((hid, moved_ent, seat_opt)) = shard0.begin_handoff_u16(gid, 1u16) else { assert false; return }
+            assert seat_opt == .Some(512u16)
+            conn.send_binary(.HandoffOffer {
+                handoff_id: hid, from_shard: 0u16, to_shard: 1u16, tick: 11u32
+                root_global_id: moved_ent.global_id, root_id: moved_ent.id.clone()
+                authority_epoch: moved_ent.authority_epoch, owner_seat: seat_opt
+                pos_mm: moved_ent.pos, rot: moved_ent.rot, vel_mm: moved_ent.vel
+                buffered_seq: 17u32, component_slab: moved_ent.component_slab
+            }, 2000u64)?
+
+            let .Some(.HandoffAck { new_owner, new_epoch, seat: ack_seat, .. }) = conn.recv_message(2000u64)? else { assert false; return }
+            assert new_owner == 1u16 && new_epoch == 2u32 && ack_seat == .Some(512u16)
+            shard0.complete_handoff(gid, new_owner, new_epoch)
+
+            let .Some(.Slab { frame: slab1 }) = conn.recv_message(2000u64)? else { assert false; return }
+            proxy.ingest_slab(slab1)
+            assert proxy.wire_id_of(gid) == .Some(wid0)
+            let .Some(merged) = proxy.get_merged(gid) else { assert false; return }
+            assert merged.owner_shard == 1u16 && merged.authority_epoch == 2u32 && merged.vel[0u64] == 4500i32
+            assert bytes_eq(merged.component_slab.view_of(), b"SLABDATA")
+        }
+        assert (match res_ch.try_recv() { .Ok(s) => s, .Err(_) => "" }) == "OK:2"
+    }
+}
+
+test "ue6_t1_d_1024_seat_spatial_grid_simpool_1t_eq_4t_and_extended_wire" {
+    // 1. Extended u16 seat wire roundtrip across 0xB1, 0xB2, Replica.decode, and PESW snapshot
+    //    preserving exact 1-byte wire parity for seats <= 253 & spectator (255)!
+    for seat_test in [0u16, 253u16, 254u16, 512u16, 1023u16] {
+        let ax = pe_codec.SortedMap.new<i16>()
+        let _ = ax.insert("moveX", 500i16)
+        let b2 = encode_compact_seat_input_u16(seat_test, 7u32, 99u32, ax)
+        if seat_test < 254u16 {
+            assert b2[2u64] == seat_test.to_u8() // 1-byte legacy wire parity!
+        } else {
+            assert b2[2u64] == SEAT_EXTENDED_MARKER // extended 3-byte prefix!
+        }
+        let dec2 = decode_compact_seat_input(b2.view_of())?
+        assert dec2.seat_u16 == seat_test && dec2.sequence == 7u32 && dec2.tick == 99u32
+
+        let df = BinaryDeltaFrame {
+            flags: FLAG_PROJECTED | FLAG_BASELINE, from_tick: 0u32, to_tick: 1u32, server_tick: 1u32
+            ack: 1u32, next_seq: 2u32
+            seat: if seat_test < 254u16 { seat_test.to_u8() } else { SEAT_EXTENDED_MARKER }
+            generation: 1u32, digest: "", names: Vec.new<WireNameBinding>()
+            entities: Vec.new<BinaryEntityDelta>(), removed: Vec.new<u32>()
+            state_json: .None, events: Vec.new<BinaryEvent>(), clock_json: .None
+            commits: Vec.new<WireCommit>(), ack_seq: .None, ack_tick: .None
+            seat_u16: .Some(seat_test)
+        }
+        let b1 = encode_delta(df)
+        let dec1 = decode_delta(b1.view_of())?
+        assert dec1.effective_seat() == .Some(seat_test)
+        let rep = Replica.new()
+        let rep_json = rep.decode(b1.view_of())?
+        assert rep_json.contains("\"seat\":${seat_test}")
+    }
+    // Spectator (None) remains 255u8 legacy single byte
+    let spec_df = BinaryDeltaFrame {
+        flags: FLAG_PROJECTED, from_tick: 0u32, to_tick: 1u32, server_tick: 1u32
+        ack: 0u32, next_seq: 1u32, seat: PLAYER_NONE, generation: 1u32, digest: ""
+        names: Vec.new<WireNameBinding>(), entities: Vec.new<BinaryEntityDelta>(), removed: Vec.new<u32>()
+        state_json: .None, events: Vec.new<BinaryEvent>(), clock_json: .None
+        commits: Vec.new<WireCommit>(), ack_seq: .None, ack_tick: .None, seat_u16: .None
+    }
+    let dec_spec = decode_delta(encode_delta(spec_df).view_of())?
+    assert dec_spec.effective_seat() is .None
+
+    // PESW snapshot roundtrip with seat 1023 entity + seat 1023 input
+    let sw = SimWorld.new(7u32, 1000u32)
+    sw.add_entity(SimEntity.new("p_1023", [12.0f32, 0.0f32, -4.0f32], .Some(1023u64)))
+    let ax1023 = pe_codec.SortedMap.new<i16>(); let _ = ax1023.insert("moveX", 1000i16)
+    sw.set_seat_input(SeatAxisFrame.for_seat(1023u64, move ax1023))
+    sw.step_tick()
+    assert sw.entities[0u64].translation[0u64] > 12.0f32
+    let sw_bytes = sw.snapshot_bytes()
+    let sw_back = decode_sim_world(sw_bytes.view_of())?
+    assert sw_back.entities[0u64].owner_seat == .Some(1023u64)
+    assert sw_back.seat_inputs.len() == 1u64 && sw_back.seat_inputs[0u64].seat_index() == 1023u64
+
+    // 2. 1,024-seat concurrent SpatialGrid + SimPool multi-seat projection (1T == 4T BIT-EXACT!)
+    let n_seats: u64 = 1024u64
+    let seats = Vec.with_capacity<SeatConfig>(n_seats)
+    let viewers = Vec.with_capacity<ViewerContext>(n_seats)
+    let srcs = Vec.with_capacity<SlabSourceEntity>(n_seats)
+    for i in 0u64..n_seats {
+        let gx = (i % 32u64).to_f32() * 40.0f32
+        let gz = (i / 32u64).to_f32() * 40.0f32
+        let team_s = if (i & 1u64) == 0u64 { "blue" } else { "red" }
+        let sc = SeatConfig.default()
+        sc.axes.push("moveX"); sc.axes.push("moveY")
+        sc.entities.push("u_${i}")
+        sc.team = .Some(team_s.clone())
+        seats.push(move sc)
+        viewers.push(ViewerContext.for_seat("cli_${i}", i, .Some(team_s), [gx, 0.0f32, gz], [1.0f32, 0.0f32, 0.0f32]))
+        srcs.push(SlabSourceEntity.simple("u_${i}", [gx, 0.0f32, gz], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    }
+    assert validate_seats_with_mode(seats.view_of(), .Projected, false)? == true
+    let cfg = RoomConfig.default_with_seats(move seats, 99u32)
+    cfg.mode = .Projected
+    cfg.relevancy.cell_size = 32.0f32
+    cfg.relevancy.radius = 60.0f32 // each seat sees ~4-9 nearby seats out of 1,024!
+    let rules = NetworkRules.new()
+    let slab = TickSlab.new()
+    slab.capture(1u32, srcs.view_of())
+    let grid = SpatialGrid.build(slab, cfg.relevancy.cell_size)
+
+    let prev_threads = std.sync.SimPool.configured_threads()
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        std.sync.SimPool.set_threads(1u64)
+        let t_1t0 = std.sys.Clock.now()
+        let out_1t = project_seats_simpool(cfg, rules, slab, grid, viewers.view_of(), 0u32, true)
+        let t_1t_ms = (std.sys.Clock.now() - t_1t0).to_f64() / 1_000_000.0
+        std.sync.SimPool.set_threads(4u64)
+        let t_4t0 = std.sys.Clock.now()
+        let out_4t = project_seats_simpool(cfg, rules, slab, grid, viewers.view_of(), 0u32, true)
+        let t_4t_ms = (std.sys.Clock.now() - t_4t0).to_f64() / 1_000_000.0
+        std.sync.SimPool.set_threads(prev_threads)
+
+        assert out_1t.len() == 1024u64 && out_4t.len() == 1024u64
+        for i in 0u64..1024u64 {
+            assert out_1t[i] == out_4t[i] // 1T == 4T BIT-EXACT across all 1,024 seats!
+            assert out_1t[i].selected_count >= 3u32 && out_1t[i].selected_count <= 16u32
+            assert out_1t[i].wire_bytes > 0u32
+        }
+        let srep = "[BENCH 1024-seat SpatialGrid + SimPool] 1T=${pe_codec.fmt_f64_shortest(t_1t_ms)} ms | 4T=${pe_codec.fmt_f64_shortest(t_4t_ms)} ms (1T==4T bit-exact across 1024 seats)"
+        std.sys.Stdio.eprintln(srep)
+    }
+}
+
+test "ue6_t1_d_lag_compensated_hit_rewind_60_ticks_ray_sphere_capsule" {
+    let hist = LagRewindHistory.default_60hz()
+    assert hist.capacity == 64u64 && hist.max_rewind_ticks == 60u32
+
+    // Record 81 ticks (0..=80 -> verifies O(1) ring buffer wraps past 64 ticks cleanly!).
+    // Actor 1 = shooter at (0, 1, -5) stationary;
+    // Actor 2 = sprinting capsule target moving +6 m/s along X: x(t) = t * 0.1 m;
+    // Actor 3 = rotating OBB target at (0, 1, +5) yawing at 0.05 rad/tick.
+    for tick in 0u32..=80u32 {
+        let actors = Vec.with_capacity<RewindActorPose>(3u64)
+        actors.push(RewindActorPose.from_world(
+            1u32, [0.0f32, 1.0f32, -5.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [0.35f32, 0.9f32, 0.35f32], REWIND_SHAPE_CAPSULE, .Some(0u16), 1u16,
+        ))
+        let tx = tick.to_f32() * 0.1f32
+        actors.push(RewindActorPose.from_world(
+            2u32, [tx, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [0.4f32, 0.9f32, 0.4f32], REWIND_SHAPE_CAPSULE, .Some(1u16), 2u16,
+        ))
+        let q3 = pe_math.Quat.from_rotation_y(tick.to_f32() * 0.05f32).to_array()
+        actors.push(RewindActorPose.from_world(
+            3u32, [0.0f32, 1.0f32, 5.0f32], q3,
+            [0.8f32, 0.8f32, 0.3f32], REWIND_SHAPE_AABB, .Some(2u16), 2u16,
+        ))
+        hist.record_frame(tick, move actors)
+    }
+    assert hist.len() == 64u64
+    assert hist.oldest_tick() == .Some(17u32)
+    assert hist.newest_tick() == .Some(80u32)
+
+    // At current tick = 80, actor 2 is at x = 8.0m.
+    // A shooter with 200 ms RTT + 100 ms interp (or 400 ms RTT -> 12 ticks back = tick 68, where x = 6.8m):
+    let cur_tick = 80u32
+    let rewind_tick = 68u32 // tick - 12 (200 ms one-way / 400 ms RTT)
+    let filter = RewindQueryFilter { exclude_net_id: 1u32, exclude_seat: 0u16, exclude_team: 1u16 }
+
+    // 1. Firing straight down +Z at x = 6.8m MISSES at current tick 80 (actor 2 moved away to x = 8.0m!)
+    let cur_miss = rewind_raycast(hist, cur_tick.to_f32(), [6.8f32, 1.0f32, -5.0f32], [0.0f32, 0.0f32, 1.0f32], 15.0f32, filter)
+    assert cur_miss is .None
+
+    // 2. Lag-compensated rewind raycast at tick - 12 (tick 68) HITS actor 2 dead-on!
+    let .Some(hit) = rewind_raycast(hist, rewind_tick.to_f32(), [6.8f32, 1.0f32, -5.0f32], [0.0f32, 0.0f32, 1.0f32], 15.0f32, filter) else {
+        assert false; return
+    }
+    assert hit.net_id == 2u32 && hit.owner_seat == 1u16 && hit.sample_tick == 68u32 && hit.age_ticks == 12u32
+    assert approx(hit.actor_pos[0u64], 6.8f32, 0.002f32)
+    assert approx(hit.distance, 4.6f32, 0.01f32) // 5.0m - 0.4m capsule radius = 4.6m!
+    assert approx(hit.hit_normal[2u64], -1.0f32, 0.01f32)
+
+    // 3. Fractional sub-tick interpolation at tick 68.5 -> actor 2 is at exact midpoint x = 6.85m!
+    let .Some(mid_pose) = hist.sample_actor_at(68.5f32, 2u32) else { assert false; return }
+    assert approx(mid_pose.world_pos()[0u64], 6.85f32, 0.002f32)
+    let .Some(mid_hit) = rewind_raycast(hist, 68.5f32, [6.85f32, 1.0f32, -5.0f32], [0.0f32, 0.0f32, 1.0f32], 15.0f32, filter) else {
+        assert false; return
+    }
+    assert mid_hit.net_id == 2u32 && approx(mid_hit.distance, 4.6f32, 0.01f32)
+
+    // 4. Rewind sphere query & swept capsule query at tick 68 hit actor 2 and miss at tick 80!
+    let sph_now = rewind_sphere_query(hist, cur_tick.to_f32(), [6.8f32, 1.0f32, 0.0f32], 0.3f32, filter)
+    assert sph_now.is_empty()
+    let sph_old = rewind_sphere_query(hist, rewind_tick.to_f32(), [6.8f32, 1.0f32, 0.0f32], 0.3f32, filter)
+    assert sph_old.len() == 1u64 && sph_old[0u64].net_id == 2u32
+
+    let cap_now = rewind_capsule_query(hist, cur_tick.to_f32(), [6.8f32, 1.0f32, -2.0f32], [6.8f32, 1.0f32, 2.0f32], 0.25f32, filter)
+    assert cap_now.is_empty()
+    let cap_old = rewind_capsule_query(hist, rewind_tick.to_f32(), [6.8f32, 1.0f32, -2.0f32], [6.8f32, 1.0f32, 2.0f32], 0.25f32, filter)
+    assert cap_old.len() == 1u64 && cap_old[0u64].net_id == 2u32
+
+    // 5. Out-of-window query (> 60 ticks old) is rejected cleanly!
+    assert rewind_raycast(hist, 10.0f32, [1.0f32, 1.0f32, -5.0f32], [0.0f32, 0.0f32, 1.0f32], 15.0f32, filter) is .None
+    // Valve GDC 2001 RTT helper computes exact target tick (200ms RTT = 100ms half-RTT + 33.33ms interp = 8 ticks)
+    let rtt_t = hist.target_tick_for_rtt(80u32, 200.0f32, 33.333333f32)
+    assert approx(rtt_t, 72.0f32, 0.02f32)
+}
+
+/// Deterministic Venom `GameplayModule` driving a real rigid-body actor via physics impulses
+/// AND stateful script counters (verifies full physics + script rollback & replay!).
+priv struct RollbackArenaModule {
+    pub impulses_applied: u32
+}
+
+impl world.GameplayModule for RollbackArenaModule {
+    fn abi_tag(_m: RollbackArenaModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("rb_arena", "rb_arena_v1", world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+    fn module_id(_m: RollbackArenaModule) -> str { "rb_arena" }
+    fn clone_module(m: RollbackArenaModule) -> RollbackArenaModule {
+        RollbackArenaModule { impulses_applied: m.impulses_applied }
+    }
+    fn snapshot_state_json(m: RollbackArenaModule) -> str {
+        "{\"impulses\":${m.impulses_applied}}"
+    }
+    fn restore_state_json(mut m: RollbackArenaModule, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch { _ => return .Err(.InvalidState { msg: "bad json" }) }
+        m.impulses_applied = json_u32_field(v, "impulses").unwrap_or(0u32)
+        .Ok(())
+    }
+    fn step(mut m: RollbackArenaModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)?
+        let mx = ctx.view.controls.axis("moveX")
+        let shove = ctx.view.controls.axis("shove")
+        if std.f32.abs(mx) > 1.0e-4f32 || std.f32.abs(shove) > 1.0e-4f32 {
+            let ch = world.ActorChange.none()
+            ch.impulse = .Some([mx * 1.2f32 + shove * 4.5f32, 0.0f32, 0.0f32])
+            ctx.wish_actor("rover", move ch)
+            m.impulses_applied += 1u32
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: RollbackArenaModule, mut _ctx: world.HookCtx, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: RollbackArenaModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: RollbackArenaModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+priv fn make_rollback_test_project() -> world.Project {
+    let body = world.Body.default()
+    body.kind = .Dynamic
+    body.mass = 1.0f32
+    body.linear_damping = 0.2f32
+    body.shape = .Sphere { radius: 0.5f32 }
+
+    let sc = world.SceneData.new("main")
+    let rover = world.Entity.new("rover", "Rover")
+    rover.transform.translation = [0.0f32, 0.5f32, 0.0f32]
+    rover.body = .Some(move body)
+    sc.entities.push(move rover)
+
+    let g = world.Game.default("rb_arena", "Rollback Arena")
+    g.seed = 42u32
+    g.terrain = .Some(world.Terrain.flat(0.0f32))
+    world.Project.new(move g, move sc)
+}
+
+test "ue6_t1_d_world_rollback_predictor_full_run_reconcile_and_smoothing" {
+    let proj_srv = make_rollback_test_project()
+    let proj_cli = make_rollback_test_project()
+    let .Ok(server_run) = world.Run.from_project(proj_srv, "", RollbackArenaModule { impulses_applied: 0u32 }) else { assert false; return }
+    let .Ok(client_run) = world.Run.from_project(proj_cli, "", RollbackArenaModule { impulses_applied: 0u32 }) else { assert false; return }
+
+    let predictor = WorldRollbackPredictor.new<world.NoPlugins>(WorldRollbackConfig.default())
+    predictor.seed_initial(client_run)
+
+    // Phase 1 (ticks 1..=8): client & server receive identical local inputs -> ZERO misprediction!
+    for t in 1u32..=8u32 {
+        let c_cmd = world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}")
+        let s_cmd = c_cmd.clone_cmd()
+        let _ = server_run.enqueue(move s_cmd)
+        assert server_run.step() is .Ok(_)
+        let cmds = Vec.new<world.Command>(); cmds.push(move c_cmd)
+        assert predictor.predict_tick(mut client_run, t.to_u64(), move cmds) == .Ok(t)
+    }
+    let snap_8 = server_run.save_snapshot()
+    let .Ok(r_clean) = predictor.reconcile(
+        mut client_run,
+        ServerAuthorityFrame.from_snapshot(8u64, move snap_8, Vec.new<world.Command>()),
+    ) else { assert false; return }
+    assert !r_clean.diverged && r_clean.replayed_ticks == 0u32 && predictor.stats.rollbacks == 0u64
+
+    // Phase 2 (ticks 9..=16): MISPREDICTION!
+    // Client predicts ahead ticks 9..=16 with local moveX=1.0, unaware that on tick 10 the server
+    // applied an authoritative remote shove impulse (e.g. another player's explosion / collision)!
+    for t in 9u32..=16u32 {
+        let c_cmd = world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}")
+        let cmds = Vec.new<world.Command>(); cmds.push(move c_cmd)
+        assert predictor.predict_tick(mut client_run, t.to_u64(), move cmds) == .Ok(t)
+    }
+    // Advance server through ticks 9..=10, injecting the unpredicted authoritative shove impulse on tick 10!
+    for t in 9u32..=10u32 {
+        let s_cmd = if t == 10u32 {
+            world.Command.input("in_10_shove", 10u32, 0u8, "{\"moveX\":1.0,\"shove\":-1.0}")
+        } else {
+            world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}")
+        }
+        let _ = server_run.enqueue(move s_cmd)
+        assert server_run.step() is .Ok(_)
+    }
+    let server_snap_10 = server_run.save_snapshot()
+    // Confirm client & server digests diverged at tick 10!
+    assert predictor.snapshot_digest_at(10u32) != .Some(server_snap_10.digest.clone())
+
+    let .Some(pre_vis) = predictor.visual_pose(client_run, "rover") else { assert false; return }
+
+    // Client reconciles against authoritative server snapshot at tick 10!
+    let .Ok(r_div) = predictor.reconcile(
+        mut client_run,
+        ServerAuthorityFrame.from_snapshot(10u64, move server_snap_10, Vec.new<world.Command>()),
+    ) else { assert false; return }
+    assert r_div.diverged && r_div.replayed_ticks == 6u32 // ticks 11..=16 replayed!
+    assert r_div.error_m > 0.05f32 && !r_div.hard_snapped
+    assert predictor.stats.rollbacks == 1u64 && predictor.stats.replayed_ticks == 6u64
+    assert client_run.state.tick == 16u32
+
+    // Now advance server_run with the SAME local client inputs for ticks 11..=16 and prove BIT-EXACT convergence!
+    for t in 11u32..=16u32 {
+        let s_cmd = world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}")
+        let _ = server_run.enqueue(move s_cmd)
+        assert server_run.step() is .Ok(_)
+    }
+    assert client_run.digest() == server_run.digest() // BIT-EXACT physics + Venom script convergence!!
+    assert client_run.module.impulses_applied == server_run.module.impulses_applied
+
+    // Verify smooth exponential visual error correction:
+    // Immediately post-rollback, visual pose preserves pre-rollback visual position (zero teleport pop!).
+    let .Some(post_vis_0) = predictor.visual_pose(client_run, "rover") else { assert false; return }
+    assert vec3_distance(post_vis_0.at, pre_vis.at) < 0.001f32
+    let off_start = predictor.max_visual_offset_m()
+    assert off_start > 0.05f32
+
+    // Over 45 frames (0.75s) of exponential smoothing, visual offset decays strictly monotonically to ~0!
+    let prev_off = off_start
+    for _ in 0u32..45u32 {
+        predictor.smooth(SIM_DT)
+        let cur_off = predictor.max_visual_offset_m()
+        assert cur_off <= prev_off + 1.0e-6f32
+        prev_off = cur_off
+    }
+    assert predictor.max_visual_offset_m() < 0.002f32
 }

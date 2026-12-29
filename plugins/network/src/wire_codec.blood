@@ -267,6 +267,48 @@ pub fn WireCommit.duplicate(c: WireCommit) -> WireCommit {
     }
 }
 
+/// Encodes a seat ID with 100% wire compatibility for legacy `0..=253` & `None` (`255u8`),
+/// and extended 3-byte `[254u8, lo, hi]` encoding for seats `254..=65534` (`MAX_SEATS = 1024+`).
+@inline
+@deterministic
+pub fn write_wire_seat_opt(mut out: Vec<u8>, seat_opt: Option<u16>) {
+    match seat_opt {
+        .None => out.push(PLAYER_NONE)
+        .Some(s) => {
+            if s == SEAT_NONE_U16 {
+                out.push(PLAYER_NONE)
+            } else if s < 254u16 {
+                out.push(s.to_u8())
+            } else {
+                out.push(SEAT_EXTENDED_MARKER)
+                out.push((s & 0xFFu16).to_u8())
+                out.push(((s >> 8u16) & 0xFFu16).to_u8())
+            }
+        }
+    }
+}
+
+/// Decodes a wire seat ID written by `write_wire_seat_opt`, returning `(legacy_u8, Option<u16>)`.
+@deterministic
+pub fn read_wire_seat_opt(input: [u8], mut pos: u64) -> (u8, Option<u16>) fails { NetworkError } {
+    if pos >= input.len() { fail net_err("truncated seat byte") }
+    let b = input[pos]
+    pos += 1u64
+    if b == PLAYER_NONE {
+        return (PLAYER_NONE, .None)
+    }
+    if b == SEAT_EXTENDED_MARKER {
+        if pos + 2u64 > input.len() { fail net_err("truncated extended u16 seat") }
+        let lo = input[pos].to_u16()
+        let hi = input[pos + 1u64].to_u16()
+        pos += 2u64
+        let s16 = lo | (hi << 8u16)
+        if s16 == SEAT_NONE_U16 { return (PLAYER_NONE, .None) }
+        return (SEAT_EXTENDED_MARKER, .Some(s16))
+    }
+    (b, .Some(b.to_u16()))
+}
+
 /// Complete `0xB1` wire frame (projected delta/baseline or lockstep binary delta).
 pub struct BinaryDeltaFrame {
     pub flags: u8
@@ -287,6 +329,20 @@ pub struct BinaryDeltaFrame {
     pub commits: Vec<WireCommit>
     pub ack_seq: Option<u32>
     pub ack_tick: Option<u32>
+    /// Extended `u16` seat ID for `>= 254` seats (defaults to `.None` for legacy `seat: u8` callers).
+    pub seat_u16: Option<u16> = .None
+}
+
+/// Resolves the canonical seat index (`0..=65534`) or `.None` (spectator) from `BinaryDeltaFrame`.
+@inline
+@deterministic
+pub fn BinaryDeltaFrame.effective_seat(f: BinaryDeltaFrame) -> Option<u16> {
+    if f.seat_u16 is .Some(s) {
+        if s == SEAT_NONE_U16 { return .None }
+        return .Some(s)
+    }
+    if f.seat == PLAYER_NONE { return .None }
+    .Some(f.seat.to_u16())
 }
 
 pub fn encode_entity(mut out: Vec<u8>, e: BinaryEntityDelta) {
@@ -439,7 +495,7 @@ pub fn encode_delta(frame: BinaryDeltaFrame) -> Vec<u8> {
     write_uvarint(mut out, frame.server_tick.to_u64())
     write_uvarint(mut out, frame.ack.to_u64())
     write_uvarint(mut out, frame.next_seq.to_u64())
-    out.push(frame.seat)
+    write_wire_seat_opt(mut out, frame.effective_seat())
     write_uvarint(mut out, frame.generation.to_u64())
     write_wire_digest(mut out, frame.digest)
 
@@ -515,9 +571,7 @@ pub fn decode_delta(input: [u8]) -> BinaryDeltaFrame fails { NetworkError } {
     let server_tick = read_uvarint(input, mut pos)?.to_u32()
     let ack = read_uvarint(input, mut pos)?.to_u32()
     let next_seq = read_uvarint(input, mut pos)?.to_u32()
-    if pos >= input.len() { fail net_err("truncated seat byte") }
-    let seat = input[pos]
-    pos += 1u64
+    let (seat, seat_u16) = read_wire_seat_opt(input, mut pos)?
     let generation = read_uvarint(input, mut pos)?.to_u32()
     let digest = read_wire_digest(input, mut pos)?
 
@@ -603,21 +657,22 @@ pub fn decode_delta(input: [u8]) -> BinaryDeltaFrame fails { NetworkError } {
         flags, from_tick, to_tick, server_tick, ack, next_seq, seat, generation
         digest: move digest, names: move names, entities: move entities, removed: move removed
         state_json: move state_json, events: move events, clock_json: move clock_json
-        commits: move commits, ack_seq, ack_tick
+        commits: move commits, ack_seq, ack_tick, seat_u16
     }
 }
 
 /// Compact `0xB2` binary encoding for one seat's quantized input record (keys sorted canonically).
-pub fn encode_compact_seat_input(
-    seat: u8,
+/// Seats `0..=253` encode in 1 legacy wire byte; seats `254..=1023` use `[254u8, lo, hi]`.
+pub fn encode_compact_seat_input_u16(
+    seat: u16,
     sequence: u32,
     tick: u32,
     axes: pe_codec.SortedMap<i16>,
 ) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(16u64 + axes.len() * 6u64)
+    let out = Vec.with_capacity<u8>(18u64 + axes.len() * 6u64)
     out.push(COMPACT_INPUT_MAGIC)
     out.push(INPUT_RECORD_V2)
-    out.push(seat)
+    write_wire_seat_opt(mut out, .Some(seat))
     write_uvarint(mut out, sequence.to_u64())
     write_uvarint(mut out, tick.to_u64())
     write_uvarint(mut out, axes.len())
@@ -632,19 +687,31 @@ pub fn encode_compact_seat_input(
     out
 }
 
+/// Compact `0xB2` binary encoding for legacy `u8` seat callers (`0..=253`).
+pub fn encode_compact_seat_input(
+    seat: u8,
+    sequence: u32,
+    tick: u32,
+    axes: pe_codec.SortedMap<i16>,
+) -> Vec<u8> {
+    encode_compact_seat_input_u16(seat.to_u16(), sequence, tick, axes)
+}
+
 pub struct DecodedCompactInput {
     pub seat: u8
     pub sequence: u32
     pub tick: u32
     pub axes: pe_codec.SortedMap<i16>
+    pub seat_u16: u16 = 0u16
 }
 
 pub fn decode_compact_seat_input(input: [u8]) -> DecodedCompactInput fails { NetworkError } {
     if input.len() < 3u64 || input[0u64] != COMPACT_INPUT_MAGIC || input[1u64] != INPUT_RECORD_V2 {
         fail net_err("invalid 0xB2 compact seat input header")
     }
-    let seat = input[2u64]
-    let pos: u64 = 3u64
+    let pos: u64 = 2u64
+    let (seat, seat_opt) = read_wire_seat_opt(input, mut pos)?
+    let seat_u16 = seat_opt.unwrap_or(SEAT_NONE_U16)
     let sequence = read_uvarint(input, mut pos)?.to_u32()
     let tick = read_uvarint(input, mut pos)?.to_u32()
     let count = read_uvarint(input, mut pos)?
@@ -656,7 +723,7 @@ pub fn decode_compact_seat_input(input: [u8]) -> DecodedCompactInput fails { Net
         if val < -1000i32 || val > 1000i32 { fail net_err("axis out of range") }
         let _ = axes.insert(move name, val.to_i16())
     }
-    DecodedCompactInput { seat, sequence, tick, axes: move axes }
+    DecodedCompactInput { seat, sequence, tick, axes: move axes, seat_u16 }
 }
 
 /// Applies one decoded `BinaryEntityDelta` onto a client mirror `QuantizedEntity` with overflow guards.
