@@ -861,6 +861,42 @@ pub fn HeterogeneousVolumeRenderer.set_phase(
     ])
 }
 
+@deterministic @inline
+priv fn hv_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+priv fn hv_pack_u32_bytes(xs: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() {
+        let v = xs[i]
+        out.push((v & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+@deterministic
+priv fn hv_pack_voxels_bytes(xs: [HeteroVoxelPacked]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 8u64)
+    for i in 0u64..xs.len() {
+        let v0 = xs[i].density_temp
+        let v1 = xs[i].fuel_speed
+        out.push((v0 & 0xffu32).to_u8())
+        out.push(((v0 >> 8u32) & 0xffu32).to_u8())
+        out.push(((v0 >> 16u32) & 0xffu32).to_u8())
+        out.push(((v0 >> 24u32) & 0xffu32).to_u8())
+        out.push((v1 & 0xffu32).to_u8())
+        out.push(((v1 >> 8u32) & 0xffu32).to_u8())
+        out.push(((v1 >> 16u32) & 0xffu32).to_u8())
+        out.push(((v1 >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
 /// Initializes WebGPU buffers, unified bind group (`<= 5` storage buffers), and all 3 compute pipelines.
 pub fn HeterogeneousVolumeRenderer.init_gpu(
     mut r: HeterogeneousVolumeRenderer,
@@ -870,11 +906,11 @@ pub fn HeterogeneousVolumeRenderer.init_gpu(
     let s_ro = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     let s_rw = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
 
-    let ind_sz = pe_math.f32_max((r.indirection.len() * 4u64).to_f32(), 16.0f32).to_u64()
-    let vox_sz = pe_math.f32_max((r.brick_voxels.len() * 8u64).to_f32(), 16.0f32).to_u64()
-    let lut_sz = pe_math.f32_max((r.shadow_lut.len() * 16u64).to_f32(), 16.0f32).to_u64()
-    let sm_sz = pe_math.f32_max((r.world_shadow_map.len() * 16u64).to_f32(), 16.0f32).to_u64()
-    let img_sz = pe_math.f32_max((r.output_image.len() * 16u64).to_f32(), 16.0f32).to_u64()
+    let ind_sz = hv_max_u64(r.indirection.len() * 4u64, 16u64)
+    let vox_sz = hv_max_u64(r.brick_voxels.len() * 8u64, 16u64)
+    let lut_sz = hv_max_u64(r.shadow_lut.len() * 16u64, 16u64)
+    let sm_sz = hv_max_u64(r.world_shadow_map.len() * 16u64, 16u64)
+    let img_sz = hv_max_u64(r.output_image.len() * 16u64, 16u64)
 
     let grid_buf = device.create_buffer("hv_grid", gpu.BufferDesc { size: 80u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let render_buf = device.create_buffer("hv_render", gpu.BufferDesc { size: 96u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -885,16 +921,15 @@ pub fn HeterogeneousVolumeRenderer.init_gpu(
     let image_buf = device.create_buffer("hv_output_image", gpu.BufferDesc { size: img_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     let cs = pe_gpu_abi.STAGE_COMPUTE
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 7] = [
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: cs, kind: 0u32, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: cs, kind: 0u32, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 2u32, visibility: cs, kind: 1u32, aux: 1u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 3u32, visibility: cs, kind: 1u32, aux: 1u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 4u32, visibility: cs, kind: 1u32, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 5u32, visibility: cs, kind: 1u32, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 6u32, visibility: cs, kind: 1u32, aux: 0u32 },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let layouts: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
     let pipe_layout = device.create_pipeline_layout(layouts) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
@@ -918,6 +953,14 @@ pub fn HeterogeneousVolumeRenderer.init_gpu(
     let r_bytes = std.pod.to_bytes<HeteroRenderParams>(r.render)
     device.queue_write_buffer(grid_buf, 0u32, g_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     device.queue_write_buffer(render_buf, 0u32, r_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let ind_bytes = hv_pack_u32_bytes(r.indirection.view_of())
+    if !ind_bytes.is_empty() {
+        device.queue_write_buffer(indirection_buf, 0u32, ind_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    }
+    let vox_bytes = hv_pack_voxels_bytes(r.brick_voxels.view_of())
+    if !vox_bytes.is_empty() {
+        device.queue_write_buffer(voxels_buf, 0u32, vox_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    }
 
     r.gpu = .Some(HeteroGpuResources {
         storage_buffer_count: HETERO_STORAGE_BUFFERS
@@ -925,6 +968,40 @@ pub fn HeterogeneousVolumeRenderer.init_gpu(
         bgl, pipe_layout, bind_group
         shadow_pipe, world_shadow_pipe, march_pipe
     })
+}
+
+/// Re-uploads `HeteroGridParams` and `HeteroRenderParams` uniforms after camera/sun/phase changes.
+pub fn HeterogeneousVolumeRenderer.upload_uniforms(
+    r: HeterogeneousVolumeRenderer,
+    mut device: pe_gpu_abi.GpuDevice,
+) fails { pe_plugin.PluginError } {
+    let .Some(g) = r.gpu else { return }
+    let g_bytes = std.pod.to_bytes<HeteroGridParams>(r.grid)
+    let r_bytes = std.pod.to_bytes<HeteroRenderParams>(r.render)
+    device.queue_write_buffer(g.grid_buf, 0u32, g_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    device.queue_write_buffer(g.render_buf, 0u32, r_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+/// Retires all allocated GPU buffers, bind groups, layouts, and compute pipelines.
+pub fn HeterogeneousVolumeRenderer.retire_gpu(
+    mut r: HeterogeneousVolumeRenderer,
+    mut device: pe_gpu_abi.GpuDevice,
+) {
+    let prev = std.mem.replace(mut r.gpu, Option<HeteroGpuResources>.None)
+    let .Some(g) = prev else { return }
+    let _ = device.retire_resource(g.grid_buf.lease)
+    let _ = device.retire_resource(g.render_buf.lease)
+    let _ = device.retire_resource(g.indirection_buf.lease)
+    let _ = device.retire_resource(g.voxels_buf.lease)
+    let _ = device.retire_resource(g.shadow_lut_buf.lease)
+    let _ = device.retire_resource(g.world_shadow_buf.lease)
+    let _ = device.retire_resource(g.image_buf.lease)
+    let _ = device.retire_resource(g.bind_group.lease)
+    let _ = device.retire_resource(g.shadow_pipe.lease)
+    let _ = device.retire_resource(g.world_shadow_pipe.lease)
+    let _ = device.retire_resource(g.march_pipe.lease)
+    let _ = device.retire_resource(g.pipe_layout.lease)
+    let _ = device.retire_resource(g.bgl.lease)
 }
 
 /// Encodes all 3 heterogeneous volume compute dispatches (`cs_volume_shadow` -> `cs_world_shadow_map` -> `cs_volume_march`).

@@ -45,6 +45,88 @@ fn fluid_bake_target(id: str, volume: Option<VolumeWish>) -> str {
     if volume is .Some(_) { "${id}-volume" } else { "${id}-film" }
 }
 
+/// Sparse NanoVDB-class `SVT1` bake request (`format: "svt1"`, 16 B `< 104 B`).
+@derive(Copy, Eq, Show)
+struct SvtBakeWish {
+    quant: u32
+    epsilon: f32
+    frame: Option<u32>
+}
+
+fn svt_bake_target(id: str) -> str {
+    "${id}-svt1"
+}
+
+fn svt_bake_wish(a: std.json.Value) -> Result<Option<SvtBakeWish>, str> {
+    let fmt_opt: Option<str> = match a.get_view("format") {
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(_) => return .Err("format must be \"film\", \"vol\", or \"svt1\"")
+        .None => .None
+    }
+    let has_svt_opt = a.get_view("quant") is .Some(_) || a.get_view("epsilon") is .Some(_) || a.get_view("frame") is .Some(_)
+    let is_svt = match fmt_opt {
+        .Some(f) => {
+            if f == "svt1" {
+                true
+            } else if f == "vol" || f == "volume" || f == "gas" {
+                if a.get_view("volumeEdge") is .None {
+                    return .Err("format \"${f}\" requires volumeEdge (24, 32, or 48)")
+                }
+                false
+            } else if f == "film" || f == "surface" {
+                if a.get_view("volumeEdge") is .Some(_) {
+                    return .Err("format \"${f}\" cannot be combined with volumeEdge")
+                }
+                false
+            } else {
+                return .Err("format must be \"film\", \"vol\", or \"svt1\"")
+            }
+        }
+        .None => false
+    }
+    if !is_svt {
+        if has_svt_opt {
+            return .Err("quant, epsilon and frame apply only when format is \"svt1\"")
+        }
+        return .Ok(.None)
+    }
+    for key in ["size", "view", "hide", "light", "volumeEdge", "heatRange", "holdFrom"] {
+        if a.get_view(key) is .Some(_) {
+            return .Err("size, view, hide, light, volumeEdge, heatRange and holdFrom cannot be combined with format \"svt1\"")
+        }
+    }
+    let quant: u32 = match a.get_view("quant") {
+        .Some(.Str { value }) => {
+            if value == "fp16" { SVT_QUANT_FP16 }
+            else if value == "unorm16" { SVT_QUANT_UNORM16 }
+            else { return .Err("quant must be \"fp16\" or \"unorm16\"") }
+        }
+        .Some(_) => return .Err("quant must be \"fp16\" or \"unorm16\"")
+        .None => SVT_QUANT_FP16
+    }
+    let epsilon: f32 = match a.get_view("epsilon") {
+        .Some(raw) => match raw.as_f64() {
+            .Some(v) => {
+                let f = v.to_f32()
+                if !(std.f32.is_finite(f) && f >= 0.0f32 && f <= 1.0f32) {
+                    return .Err("epsilon must be a finite number in [0, 1]")
+                }
+                f
+            }
+            .None => return .Err("epsilon must be a finite number in [0, 1]")
+        }
+        .None => 1.0e-4f32
+    }
+    let frame: Option<u32> = match a.get_view("frame") {
+        .Some(raw) => match raw.as_u64() {
+            .Some(x) if x <= std.u32.MAX.to_u64() => .Some(x.to_u32())
+            _ => return .Err("frame must be a non-negative integer")
+        }
+        .None => .None
+    }
+    .Ok(.Some(SvtBakeWish { quant, epsilon, frame }))
+}
+
 fn gas_sample(index: u64, intervals: f32, ease: f32, elapsed: f32) -> u32 {
     let u = index.to_f32() / intervals
     std.f32.round((1.0f32 - std.f32.pow(1.0f32 - u, 1.0f32 / ease)) * elapsed).to_u32()
@@ -230,6 +312,145 @@ fn bake_volume(
     out.push("gas", gas.value())
     out.push("bytes", std.json.Value.from_u64(bytes))
     out.push("voxelBytes", std.json.Value.from_u64(raw))
+    out.push("place", match position { .Some(p) => volume_position(p), .None => .Null })
+    out.finish().encode()
+}
+
+/// Picks the target solver frame for an `SVT1` sparse-volume bake: explicit `wish.frame`,
+/// or the peak-smoke visible frame in `plan.frames` (falling back to midpoint).
+fn svt_select_frame(wish: SvtBakeWish, doc: Doc, run: SimRun, plan: Plan) -> Result<u32, str> {
+    if wish.frame is .Some(f) {
+        let last = doc.frames()
+        if f > last { return .Err("frame ${f} exceeds simulation end frame ${last}") }
+        if run.limited is .Some(lim) && f >= lim.frame {
+            return .Err("frame ${f} was not simulated (memory limit reached at frame ${lim.frame})")
+        }
+        return .Ok(f)
+    }
+    if plan.frames.is_empty() {
+        return .Err("no visible frames available for SVT1 bake")
+    }
+    let best_frame = plan.frames[plan.frames.len() / 2u64]
+    let best_smoke = -1.0f64
+    for i in 0u64..plan.frames.len() {
+        let f = plan.frames[i]
+        for mi in 0u64..run.moments.len() {
+            if run.moments[mi].frame == f && run.moments[mi].bricks > 0u32 && run.moments[mi].smoke > best_smoke {
+                best_smoke = run.moments[mi].smoke
+                best_frame = f
+                break
+            }
+        }
+    }
+    .Ok(best_frame)
+}
+
+/// Bakes a deterministic NanoVDB-class `SVT1` sparse volume asset from the simulated recipe.
+fn bake_svt1(
+    mut ctx: pe_plugin.AuthorCtx,
+    wish: SvtBakeWish,
+    doc: Doc,
+    run: SimRun,
+    plan: Plan,
+    max_bytes: u32,
+    id: str,
+    asset: str,
+    position: Option<[f32; 3]>,
+    credit: BakeCredit,
+    dry_run: bool,
+) -> str fails { pe_plugin.PluginError } {
+    let target_frame = match svt_select_frame(wish, doc, run, plan) {
+        .Ok(f) => f
+        .Err(why) => fail pe_plugin.refused("invalid_request", why, "{}")
+    }
+    let order = Order {
+        doc: doc.clone_doc()
+        run_dir: ""
+        keep: [target_frame]
+        shots: Vec.new<Shot>()
+        passing: false
+        lattice: .None
+    }
+    let work = match execute_order(order, .None, []) {
+        .Ok(w) => w
+        .Err(why) => fail pe_plugin.refused("simulation_failed", why, "{}")
+    }
+    let vol_opt: Option<Volume> = .None
+    for vi in 0u64..work.volumes.len() {
+        if work.volumes[vi].0 == target_frame {
+            vol_opt = .Some(work.volumes[vi].1.clone_vol())
+            break
+        }
+    }
+    let .Some(vol) = vol_opt else {
+        fail pe_plugin.refused("simulation_failed", "simulation did not produce volume for frame ${target_frame}", "{}")
+    }
+
+    let sv = SparseVolume.from_volume(vol, wish.quant, wish.epsilon)
+    let content = sv.encode_svt1()
+    let bytes = content.len()
+    if bytes > max_bytes.to_u64() {
+        fail pe_plugin.refused("too_large", "SVT1 volume needs ${bytes} bytes (maxBytes ${max_bytes}). Raise epsilon, use unorm16, or raise maxBytes", "{}")
+    }
+    // Round-trip integrity verification before committing asset
+    let .Some(decoded) = SparseVolume.decode_svt1(content.view_of()) else {
+        fail pe_plugin.refused("simulation_failed", "SVT1 encode/decode verification failed", "{}")
+    }
+    if decoded.bricks.len() != sv.bricks.len() || decoded.brick_dims != sv.brick_dims {
+        fail pe_plugin.refused("simulation_failed", "SVT1 round-trip brick topology mismatch", "{}")
+    }
+
+    let stats = sv.stats()
+    let svt_digest = pe_codec.digest(content.view_of())
+    let quant_name = if wish.quant == SVT_QUANT_UNORM16 { "unorm16" } else { "fp16" }
+    let min_b = std.buf.new<std.json.Value>()
+    for k in 0u64..3u64 { min_b.push(std.json.Value.from_i64(sv.min_brick[k].to_i64())) }
+    let b_dims = std.buf.new<std.json.Value>()
+    for k in 0u64..3u64 { b_dims.push(std.json.Value.from_u64(sv.brick_dims[k].to_u64())) }
+
+    let report = std.json.object()
+    report.push("fluid", .Str { value: id.clone() })
+    report.push("simDigest", .Str { value: run.digest.clone() })
+    report.push("svtDigest", .Str { value: svt_digest.clone() })
+    report.push("frame", std.json.Value.from_u64(target_frame.to_u64()))
+    report.push("quant", .Str { value: quant_name.clone() })
+    report.push("epsilon", std.json.Value.from_f64(wish.epsilon.to_f64()))
+    report.push("cell", std.json.Value.from_f64(sv.cell.to_f64()))
+    report.push("origin", volume_position(sv.origin))
+    report.push("minBrick", .List { items: move min_b })
+    report.push("brickDims", .List { items: move b_dims })
+    report.push("channelMask", std.json.Value.from_u64(sv.channel_mask.to_u64()))
+    report.push("activeBricks", std.json.Value.from_u64(stats.active_bricks.to_u64()))
+    report.push("totalBricks", std.json.Value.from_u64(stats.total_bricks.to_u64()))
+    report.push("activeTiles", std.json.Value.from_u64(stats.active_tiles.to_u64()))
+    report.push("culledBricks", std.json.Value.from_u64(stats.culled_bricks.to_u64()))
+    report.push("denseBytes", std.json.Value.from_u64(stats.dense_bytes))
+    report.push("sparseMemoryBytes", std.json.Value.from_u64(stats.sparse_memory_bytes))
+    report.push("encodedBytes", std.json.Value.from_u64(stats.encoded_bytes))
+    report.push("wireRatio", std.json.Value.from_f64(round_sig3(stats.wire_ratio.to_f64())))
+    let svt_meta = report.finish()
+
+    if !dry_run {
+        let digest = ctx.keep("svt1", move content)
+        let settings = std.json.object()
+        settings.push("svt1", svt_meta.clone())
+        let record = credit.asset(id, "svt1", digest, bytes, move settings)
+        ctx.write("assets/${asset}.asset.json", record.encode())
+        ctx.lean = true
+    }
+
+    let out = std.json.object()
+    out.push("id", .Str { value: id.clone() })
+    out.push("asset", .Str { value: asset.clone() })
+    out.push("format", .Str { value: "svt1" })
+    if dry_run {
+        out.push("revision", .Str { value: ctx.revision.clone() })
+        out.push("dryRun", .Bool { value: true })
+    }
+    out.push("svt1", svt_meta)
+    out.push("bytes", std.json.Value.from_u64(bytes))
+    out.push("denseBytes", std.json.Value.from_u64(stats.dense_bytes))
+    out.push("activeBricks", std.json.Value.from_u64(stats.active_bricks.to_u64()))
     out.push("place", match position { .Some(p) => volume_position(p), .None => .Null })
     out.finish().encode()
 }

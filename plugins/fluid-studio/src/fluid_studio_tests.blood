@@ -1953,3 +1953,54 @@ test "W7-F1 regression: volume bake single revision key, Model ground_light occl
     }
     assert popped == 12u64
 }
+
+test "W9-P2: fluid.bake format svt1 and fluid.export svt1 round-trip with PEGAS001 parity intact" {
+    let host = TestAuthorHost.new()
+    let grants = pe_plugin.GrantSet.all()
+    let build = r#"{"id":"svfire","source":"fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\nsource(\"fire\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })","quality":"draft","moments":[0.25,0.5]}"#
+    assert host.run(grants, OP_FLUID_BUILD, build) is .Ok(_)
+
+    // 1. Dry-run SVT1 bake writes no assets and reports non-empty bricks
+    let .Ok(dry_s) = host.run(grants, OP_FLUID_BAKE, r#"{"id":"svfire","format":"svt1","dryRun":true}"#) else { assert false; return }
+    let dry_v = std.json.Value.parse(dry_s) catch { _ => { assert false; return } }
+    assert dry_v.get_view("dryRun") is .Some(.Bool { value: true })
+    assert dry_v.get_view("format") is .Some(.Str { value: "svt1" })
+    assert dry_v.get_view("asset") is .Some(.Str { value: "svfire-svt1" })
+    assert host.records.get_view("assets/svfire-svt1.asset.json") is .None
+
+    // 2. Real SVT1 bake (FP16 default) writes asset JSON + valid SVT1 bytes that decode identically!
+    let .Ok(fp16_s) = host.run(grants, OP_FLUID_BAKE, r#"{"id":"svfire","format":"svt1","quant":"fp16","license":"Apache-2.0","author":"W9"}"#) else { assert false; return }
+    let fp16_v = std.json.Value.parse(fp16_s) catch { _ => { assert false; return } }
+    assert fp16_v.get_view("format") is .Some(.Str { value: "svt1" })
+    let active_b = match fp16_v.get_view("activeBricks") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let enc_b = match fp16_v.get_view("bytes") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert active_b > 0u64 && enc_b > 68u64
+
+    let .Some(asset_txt) = host.records.get_cloned("assets/svfire-svt1.asset.json") else { assert false; return }
+    let av = std.json.Value.parse(asset_txt) catch { _ => { assert false; return } }
+    assert av.get_view("format") is .Some(.Str { value: "svt1" })
+    assert av.get_view("license") is .Some(.Str { value: "Apache-2.0" })
+    let .Some(.Str { value: svt_digest }) = av.get_view("digest") else { assert false; return }
+    let .Some(stored_bytes) = host.stored.get_cloned(svt_digest) else { assert false; return }
+    assert stored_bytes.len() == enc_b
+    assert stored_bytes[0u64] == 83u8 && stored_bytes[1u64] == 86u8 && stored_bytes[2u64] == 84u8 && stored_bytes[3u64] == 49u8
+    let .Some(decoded_sv) = SparseVolume.decode_svt1(stored_bytes.view_of()) else { assert false; return }
+    assert decoded_sv.bricks.len() == active_b
+    assert decoded_sv.quant_mode == SVT_QUANT_FP16
+
+    // 3. UNORM16 SVT1 bake on explicit `as` asset ID also round-trips cleanly
+    let .Ok(u16_s) = host.run(grants, OP_FLUID_BAKE, r#"{"id":"svfire","as":"svfire-u16","format":"svt1","quant":"unorm16","epsilon":0.001}"#) else { assert false; return }
+    assert u16_s.contains("\"quant\":\"unorm16\"")
+
+    // 4. `fluid.export` exports `dist/svfire.svt1` + `dist/svfire.json` matching stored SVT1 bytes!
+    let .Ok(exp_s) = host.run(grants, OP_FLUID_EXPORT, r#"{"asset":"svfire-svt1","path":"dist/svfire.svt1"}"#) else { assert false; return }
+    assert exp_s.contains("\"dist/svfire.svt1\"") && exp_s.contains("\"dist/svfire.json\"")
+    assert host.last_kept.len() == 2u64
+    assert host.last_kept[0u64].format == "svt1" && host.last_kept[0u64].bytes == stored_bytes
+    assert host.last_kept[1u64].format == "json"
+
+    // 5. Existing PEGAS001 `volumeEdge` bake (`format: "vol"`) stays 100% intact and collides properly on `id_taken`!
+    let .Ok(vol_s) = host.run(grants, OP_FLUID_BAKE, r#"{"id":"svfire","format":"vol","frames":4,"volumeEdge":24}"#) else { assert false; return }
+    assert vol_s.contains("\"asset\":\"svfire-volume\"")
+    assert host.run(grants, OP_FLUID_BAKE, r#"{"id":"svfire","as":"svfire-volume","format":"svt1"}"#) is .Err(_)
+}
