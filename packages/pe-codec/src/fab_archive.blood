@@ -1,0 +1,182 @@
+/// Shared data-only ZIP reader. Inspect the complete directory and all local
+/// headers before inflating any payload. Never materialise filesystem paths.
+namespace pe_codec
+
+pub const FAB_MEMBER_BYTES: u64 = 384u64 * 1024u64 * 1024u64
+pub const FAB_EXPANDED_BYTES: u64 = 2u64 * FAB_MEMBER_BYTES
+
+pub struct ArchiveEntry {
+    pub name: str
+    pub bytes: u64
+    pub order: u64
+    priv offset: u64
+    priv packed: u64
+    priv checksum: u32
+    priv method: u16
+}
+
+// All field reads below are inside a previously checked fixed-size header.
+priv fn zip_word(b: [u8], p: u64) -> u16 {
+    b[p].to_u16() | (b[p+1u64].to_u16() << 8u16)
+}
+priv fn zip_long(b: [u8], p: u64) -> u32 {
+    zip_word(b,p).to_u32() | (zip_word(b,p+2u64).to_u32() << 16u32)
+}
+
+/// No drive letters, streams, dot aliases, repeated separators or UNC paths.
+/// Retain the exact UTF-8 name so a selector always names the listed member.
+pub fn safe_archive_name(name: str) -> bool {
+    if name.is_empty() || name.len()>512u64 || name.contains("\\") || name.contains(":") { return false }
+    let bytes: [u8] = name
+    for c in bytes { if c<32u8 || c==127u8 { return false } }
+    for part in name.split("/") {
+        if part.is_empty() || part=="." || part==".." { return false }
+    }
+    true
+}
+
+priv fn zip_hidden(name: str) -> bool {
+    for part in name.split("/") {
+        if part=="__MACOSX" || part.starts_with("._") { return true }
+    }
+    false
+}
+
+priv fn zip_directory(raw: [u8]) -> Result<u64,str> {
+    if raw.len()<22u64 || raw[0]!=80u8 || raw[1]!=75u8 { return .Err("Invalid ZIP signature") }
+    let p = raw.len()-22u64
+    let first = if p>65535u64 { p-65535u64 } else { 0u64 }
+    loop {
+        if zip_long(raw,p)==0x06054b50u32 && p+22u64+zip_word(raw,p+20u64).to_u64()==raw.len()
+            && zip_long(raw,p+12u64).to_u64()+zip_long(raw,p+16u64).to_u64()==p {
+            if zip_long(raw,p+4u64)!=0u32 || zip_word(raw,p+8u64)!=zip_word(raw,p+10u64) {
+                return .Err("Split ZIP archives are unsupported")
+            }
+            return .Ok(p)
+        }
+        if p==first { break }
+        p-=1u64
+    }
+    .Err("Missing or inconsistent ZIP central directory")
+}
+
+/// Names are ordered once, before insertion into the map. The original index
+/// is retained for media inventory, where Fab follows central-directory order.
+pub fn archive_entries(raw: [u8], max_entries: u64, max_file: u64, max_total: u64)
+    -> Result<Vec<ArchiveEntry>,str> {
+    let end = zip_directory(raw)?
+    let count = zip_word(raw,end+10u64).to_u64()
+    let central = zip_long(raw,end+16u64).to_u64()
+    if count>max_entries || central+count*46u64>end { return .Err("Invalid ZIP entry count") }
+    let entries = Vec.with_capacity<ArchiveEntry>(count)
+    let ranges = Vec.with_capacity<(u64,u64)>(count)
+    let total = 0u64
+    let at = central
+    for i in 0u64..count {
+        std.fuel.charge(1u64)
+        if at+46u64>end || zip_long(raw,at)!=0x02014b50u32 { return .Err("Invalid ZIP record") }
+        let flags = zip_word(raw,at+8u64)
+        let method = zip_word(raw,at+10u64)
+        let crc = zip_long(raw,at+16u64)
+        let packed = zip_long(raw,at+20u64).to_u64()
+        let size = zip_long(raw,at+24u64).to_u64()
+        let n = zip_word(raw,at+28u64).to_u64()
+        let after = at+46u64+n+zip_word(raw,at+30u64).to_u64()+zip_word(raw,at+32u64).to_u64()
+        if after>end || n==0u64 || n>512u64 { return .Err("Invalid ZIP member name length") }
+        let raw_name = raw[at+46u64..at+46u64+n]
+        let name = std.text.from_utf8_slice(raw_name) catch { _ => return .Err("Invalid UTF-8 ZIP member name") }
+        let folder = name.ends_with("/")
+        let key = if folder { name[0u64..n-1u64].clone() } else { name.clone() }
+        if !safe_archive_name(key) { return .Err("Unsafe ZIP member path") }
+        let kind = (zip_long(raw,at+38u64)>>16u32) & 0xf000u32
+        if kind!=0u32 && !(kind==0x4000u32 && folder) && !(kind==0x8000u32 && !folder) {
+            return .Err("Links and special files cannot be ZIP members")
+        }
+        // Bits 1,2 are compression hints, 3 indicates a data descriptor, 11 is UTF-8.
+        if flags & 0xf7f1u16 != 0u16 || zip_word(raw,at+34u64)!=0u16 || (method!=0u16 && method!=8u16) {
+            return .Err("Encrypted, split or unsupported ZIP member")
+        }
+        let local = zip_long(raw,at+42u64).to_u64()
+        if local+30u64>central || zip_long(raw,local)!=0x04034b50u32
+            || zip_word(raw,local+6u64)!=flags || zip_word(raw,local+8u64)!=method
+            || zip_word(raw,local+26u64).to_u64()!=n {
+            return .Err("Invalid ZIP local header")
+        }
+        let offset = local+30u64+n+zip_word(raw,local+28u64).to_u64()
+        let last = offset+packed
+        if last>central || !std.bytes.eq(raw_name,raw[local+30u64..local+30u64+n]) {
+            return .Err("ZIP payload crosses the directory or uses a different name")
+        }
+        let check = local+14u64
+        if flags & 8u16 != 0u16 {
+            check = last
+            if check+16u64<=central && zip_long(raw,check)==0x08074b50u32 { check+=4u64 }
+            last = check+12u64
+        }
+        if last>central || zip_long(raw,check)!=crc || zip_long(raw,check+4u64).to_u64()!=packed
+            || zip_long(raw,check+8u64).to_u64()!=size || (method==0u16 && packed!=size) || (folder && size!=0u64) {
+            return .Err("Inconsistent ZIP member checksum or size")
+        }
+        if size>max_file || size>max_total-total { return .Err("ZIP expansion budget exceeded") }
+        total+=size
+        ranges.push((local,last))
+        at=after
+        if !folder && !zip_hidden(name) {
+            entries.push(ArchiveEntry {name, bytes:size, order:i, offset, packed, checksum:crc, method})
+        }
+    }
+    if at!=end { return .Err("Unconsumed ZIP directory records") }
+    ranges.sort_by(|a:(u64,u64), b:(u64,u64)| -> Ordering {
+        if a.0<b.0 { .Less } else if a.0>b.0 { .Greater } else { .Equal }
+    })
+    for i in 1u64..ranges.len() {
+        if ranges[i].0<ranges[i-1u64].1 { return .Err("Overlapping ZIP members") }
+    }
+    entries.sort_by(|a:ArchiveEntry,b:ArchiveEntry| -> Ordering { cmp_str_bytes(a.name,b.name) })
+    for i in 1u64..entries.len() {
+        if entries[i].name==entries[i-1u64].name { return .Err("Duplicate ZIP member name") }
+    }
+    .Ok(move entries)
+}
+
+pub fn ArchiveEntry.decode(e: ArchiveEntry, raw: [u8]) -> Result<Vec<u8>,str> {
+    if e.offset>raw.len() || e.packed>raw.len()-e.offset { return .Err("Truncated ZIP member") }
+    let data=raw[e.offset..e.offset+e.packed]
+    let out=if e.method==0u16 {
+        let v=Vec.with_capacity<u8>(e.packed)
+        v.push_bytes(data)
+        move v
+    } else {
+        std.compress.deflate.inflate_raw(data,e.bytes) catch { _ => return .Err("Invalid ZIP deflate stream") }
+    }
+    if out.len()!=e.bytes || std.hash.crc32_from(0u32,out.view_of())!=e.checksum {
+        return .Err("ZIP member checksum or size mismatch")
+    }
+    .Ok(move out)
+}
+
+/// Only data types consumed by surface and model importers can enter this map.
+pub fn fab_data_member(name: str) -> bool {
+    let lower=std.text.ascii_lower_str(name)
+    for ext in [".png",".jpg",".jpeg",".tga",".webp",".ktx2",".bin",".gltf",".glb",".fbx",".obj",".mtl",".usd",".usda",".usdc"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn fab_entries(raw: [u8]) -> Result<Vec<ArchiveEntry>,str> {
+    if raw.len()>FAB_MEMBER_BYTES { return .Err("Fab source exceeds the archive budget") }
+    archive_entries(raw,65535u64,FAB_MEMBER_BYTES,FAB_EXPANDED_BYTES)
+}
+
+pub fn fab_archive(raw: [u8]) -> Result<SortedMap<Vec<u8>>,str> {
+    let entries=fab_entries(raw)?
+    let files=Vec.with_capacity<(str,Vec<u8>)>(entries.len())
+    for entry in move entries {
+        if fab_data_member(entry.name) {
+            let data=entry.decode(raw)?
+            files.push((entry.name,move data))
+        }
+    }
+    .Ok(SortedMap.from_sorted_entries(move files))
+}

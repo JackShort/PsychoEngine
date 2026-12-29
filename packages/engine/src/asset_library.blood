@@ -82,7 +82,7 @@ priv fn EngineService.project_bytes(svc: EngineService, digest: str, format: str
 }
 
 /// Whether the session may use the item in this project.
-priv fn EngineService.may_use(svc: EngineService, sess: Session, item: std.json.Value, asset: AssetRecord) -> Result<(), EngineFault> {
+priv fn EngineService.may_use(svc: EngineService, sess: Session, item: std.json.Value, asset: AssetRecord) -> Result<(), EngineFault> needs { Errands } {
     if (j_opt_str(item, "scope") ?? "") != "actor" && (j_opt_str(item, "location") ?? "") != pe_codec.digest_str(svc.store.root_label) {
         let whose = empty_object()
         set_member(mut whose, "project", text_value(j_opt_str(item, "project") ?? ""))
@@ -94,13 +94,16 @@ priv fn EngineService.may_use(svc: EngineService, sess: Session, item: std.json.
 }
 
 /// Whether the person has agreed to the marketplace's terms for this project.
-priv fn EngineService.check_marketplace_terms(svc: EngineService, sess: Session) -> Result<(), EngineFault> {
+priv fn EngineService.check_marketplace_terms(svc: EngineService, sess: Session) -> Result<(), EngineFault> needs { Errands } {
     let p = svc.store.read_revision(svc.store.branch_head(sess.branch)?)?
+    if svc.fab_consent is .None {
+        return Errands.fab_terms(svc.store.root_label, p.game.id, svc.actor)
+    }
     verify_fab_consent(svc.fab_consent, p.game.id, svc.store.root_label, svc.actor)
 }
 
 /// What a client is told of an item.
-priv fn EngineService.describe_item(svc: EngineService, sess: Session, key: str, item: std.json.Value) -> Result<std.json.Value, EngineFault> {
+priv fn EngineService.describe_item(svc: EngineService, sess: Session, key: str, item: std.json.Value) -> Result<std.json.Value, EngineFault> needs { Errands } {
     let asset = item_asset(item)
     let allowed = svc.may_use(sess, item, asset)
     let out = empty_object()
@@ -176,7 +179,13 @@ priv fn EngineService.add_to_library(mut svc: EngineService, sess: Session, shel
             if !is_hex_64(orig.digest) {
                 return .Err(EngineFault.new("invalid_request", "marketplace source digest '${orig.digest}' must be a 64-hex BLAKE3 digest"))
             }
-            // Look up exact marketplace original in `.engine/fab/<digest>/source` or project blob store
+            // A real on-disk grant requires a complete, verified original.
+            // Only an embedded host carrying its own consent record may
+            // supply the older source representation below.
+            if svc.fab_consent is .None {
+                retained_sources.push(Errands.fab_retain(svc.store.root_label, p.game.id, svc.actor, shelf, orig)?)
+                continue
+            }
             let src_bytes: Vec<u8> = match Errands.bring(svc.store.root_label, ".engine/fab/${orig.digest}/source", LIB_MAX_SOURCE_BYTES) {
                 .Ok(b) => move b
                 .Err(_) => match svc.project_bytes(orig.digest, "fab")? {
@@ -345,16 +354,22 @@ priv fn EngineService.stage_library_source(
     let .Some(meta) = found_meta else {
         return .Err(EngineFault.new("not_found", "source was not retained in this item"))
     }
-    let bytes = library_file(shelf, digest)?
-    let sha = pe_codec.sha256(bytes.view_of())
-    if j_opt_str(meta, "sha256") is .Some(ms) && !ms.is_empty() && ms != sha {
-        return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
+    let reused = if svc.fab_consent is .None {
+        let p = svc.store.read_revision(svc.store.branch_head(sess.branch)?)?
+        Errands.fab_restore(svc.store.root_label, p.game.id, svc.actor, shelf, meta)?
+    } else {
+        let bytes = library_file(shelf, digest)?
+        let sha = pe_codec.sha256(bytes.view_of())
+        if j_opt_str(meta, "sha256") is .Some(ms) && !ms.is_empty() && ms != sha {
+            return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
+        }
+        if meta.get_view("bytes") is .Some(mb) && (mb.as_u64() ?? bytes.len()) != bytes.len() {
+            return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
+        }
+        let prior = svc.project_bytes(digest, "fab") is .Ok(.Some(_))
+        Errands.keep(svc.store.root_label, pe_plugin.KeptFile { digest: digest.clone(), format: "fab", bytes: move bytes })?
+        prior
     }
-    if meta.get_view("bytes") is .Some(mb) && (mb.as_u64() ?? bytes.len()) != bytes.len() {
-        return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
-    }
-    let reused = svc.project_bytes(digest, "fab") is .Ok(.Some(_))
-    Errands.keep(svc.store.root_label, pe_plugin.KeptFile { digest: digest.clone(), format: "fab", bytes: move bytes })?
     let out = empty_object()
     set_member(mut out, "item", text_value(key))
     set_member(mut out, "digest", text_value(digest))

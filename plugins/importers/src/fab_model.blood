@@ -1,0 +1,203 @@
+/// Model selection and attribution are confined to the acquired bytes.
+/// No archive member is extracted to disk or resolved against the OS.
+namespace pe_importers
+
+fn fab_record_license(source: std.json.Value,catalogued: bool) -> str {
+    if !catalogued { return "" }
+    match mo_json_str(source,"licenseUrl","") {
+        "https://creativecommons.org/licenses/by/4.0/" => "CC BY 4.0"
+        "https://creativecommons.org/publicdomain/zero/1.0/" => "CC0 1.0"
+        "" => match mo_json_str(source,"license","") {
+            "CC-BY" => "CC BY 4.0"
+            "CC0" | "CC-0" => "CC0 1.0"
+            "MIT" => "MIT"
+            _ => "Fab Standard"
+        }
+        _ => "Fab Standard"
+    }
+}
+
+priv fn fab_protected_setting(key: str) -> bool {
+    key=="provenance" || key=="origins" || key=="inputs"
+}
+
+priv fn fab_model_archive(raw: [u8]) -> ArchiveMap fails { ImportError } {
+    match pe_codec.fab_archive(raw) {
+        .Ok(files) => ArchiveMap { files:move files }
+        .Err(reason) => fail .InvalidData { reason }
+    }
+}
+
+priv fn fab_model_name(file: str) -> bool {
+    let low=ascii_lower(file)
+    low.ends_with(".glb") || low.ends_with(".gltf") || low.ends_with(".fbx") || low.ends_with(".obj")
+}
+
+priv struct FabNodeSet {
+    enabled: bool
+    labels: std.Map<str,bool>
+    ids: std.Map<u64,bool>
+}
+
+priv fn fab_node_id(mut out: FabNodeSet, item: std.json.Value) fails { ImportError } {
+    if item.as_str() is .Some(name) {
+        if name.len()>2048u64 { fail .InvalidData { reason:"Mesh selector is too long" } }
+        out.labels.insert(name.clone(),true)
+    } else if item.as_u64() is .Some(id) {
+        out.ids.insert(id,true)
+    } else { fail .InvalidData { reason:"Expected a mesh node index or name" } }
+}
+
+priv fn fab_node_set(settings: std.json.Value,key: str) -> FabNodeSet fails { ImportError } {
+    let out=FabNodeSet { enabled:false,labels:std.Map.new<str,bool>(),ids:std.Map.new<u64,bool>() }
+    if settings.get_view(key) is .Some(value) {
+        out.enabled=true
+        if value is .List {items} {
+            if items.len()>MAX_IMPORT_NODES { fail .InvalidData { reason:"Too many mesh selectors" } }
+            for i in 0u64..items.len() { fab_node_id(mut out,items[i])? }
+        } else { fab_node_id(mut out,value)? }
+    }
+    move out
+}
+
+priv fn fab_default_module(name: str) -> bool {
+    let low=ascii_lower(name)
+    for prefix in ["ucx_","ubx_","usp_","ucp_","collision_"] {
+        if low.starts_with(prefix) { return false }
+    }
+    for level in 1u64..10u64 {
+        if low.contains("lod${level}") || low.contains("lod_${level}") { return false }
+    }
+    true
+}
+
+/// Match the indices returned by fab.contents. Numeric selectors name the
+/// source node. String selectors match the exact name, including duplicates.
+priv fn fab_node_mask(scene: view ImportedScene, remap: [i64], settings: std.json.Value)
+    -> Vec<bool> fails { ImportError } {
+    let include=fab_node_set(settings,"nodes")?
+    let exclude=fab_node_set(settings,"excludeNodes")?
+    let all=mo_json_bool(settings,"allNodes",false)
+    let mask=Vec.filled<bool>(scene.nodes.len(),false)
+    let count=if remap.is_empty() {scene.nodes.len()} else {remap.len()}
+    for original in 0u64..count {
+        if !remap.is_empty() && remap[original]<0i64 { continue }
+        let i=if remap.is_empty() {original} else {remap[original].to_u64()}
+        if i>=scene.nodes.len() { fail .InvalidData { reason:"Unknown source node" } }
+        let name=scene.nodes[i].name
+        if include.enabled {
+            if include.ids.lookup(original) is .None && include.labels.lookup(name) is .None { continue }
+        } else if !all && !fab_default_module(name) { continue }
+        if exclude.enabled && (exclude.ids.lookup(original) is .Some(_) || exclude.labels.lookup(name) is .Some(_)) {
+            continue
+        }
+        mask[i]=true
+    }
+    mask
+}
+
+priv fn fab_model_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,settings: std.json.Value)
+    -> ImportedScene fails { ImportError } {
+    let limits=ImportLimits.verified_model(bytes.len())
+    if !fab_model_name(file) || bytes_starts_with_str(bytes,"PK") {
+        fail .InvalidFormat { reason:"Expected a GLB, glTF, FBX or OBJ member" }
+    }
+    match detect_format(file,bytes) {
+        .Glb | .Gltf => parse_gltf_scene(file,bytes,archive,limits,PureFallbackCodecSeam {},.None,.Some(settings))?
+        .FbxBinary | .FbxAscii => {
+            let scene=parse_fbx_scene(file,bytes,limits)?
+            let ids=Vec.new<i64>()
+            let visible=fab_node_mask(scene,ids.view_of(),settings)?
+            for i in 0u64..scene.nodes.len() { scene.nodes[i].mesh=.None }
+            let selected=Vec.new<ImportMesh>()
+            for mesh in move scene.meshes {
+                let .Some(id)=mesh.node_index else { continue }
+                if id.to_u64()>=visible.len() || !visible[id.to_u64()] { continue }
+                if scene.nodes[id.to_u64()].mesh is .None {
+                    scene.nodes[id.to_u64()].mesh=.Some(selected.len().to_u32())
+                }
+                selected.push(move mesh)
+            }
+            scene.meshes=move selected
+            move scene
+        }
+        .Obj => import_scene_auto(file,bytes,archive,limits,PureFallbackCodecSeam {})?
+        _ => fail .InvalidFormat { reason:"Unsupported model member format" }
+    }
+}
+
+priv fn fab_choose_model(file: str,bytes: [u8],settings: std.json.Value)
+    -> (str,ImportedScene) fails { ImportError } {
+    let chosen=mo_json_str(settings,"file","")
+    if !chosen.is_empty() && !pe_codec.safe_archive_name(chosen) {
+        fail .InvalidData { reason:"Invalid archive member name" }
+    }
+    if !bytes_starts_with_str(bytes,"PK") {
+        if !chosen.is_empty() && chosen!=file { fail .InvalidData { reason:"Source model name does not match" } }
+        return (file.clone(),fab_model_scene(file,bytes,.None,settings)?)
+    }
+    let archive=fab_model_archive(bytes)?
+    if chosen.is_empty() {
+        for name in archive.files.keys_view() {
+            if !fab_model_name(name) { continue }
+            if !chosen.is_empty() { fail .InvalidData { reason:"Select one model using settings.file" } }
+            chosen=name.clone()
+        }
+    }
+    let .Some(member)=archive.files.get_view(chosen) else {
+        fail .InvalidData { reason:"Missing model member in archive" }
+    }
+    let scene=fab_model_scene(chosen,member.view_of(),.Some(archive),settings)?
+    (move chosen,move scene)
+}
+
+priv fn stage_fab_model(
+    mut ctx: pe_plugin.AuthorCtx, id: str, digest: str, fallback: str, raw: [u8], settings: std.json.Value, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    if !world.valid_id(id) || !settings.is_object() || mo_json_str(args,"kind","model")!="model" {
+        fail pe_plugin.refused("invalid_request","Expected a valid model id, kind and settings","{}")
+    }
+    if !ctx.project_backed && pe_codec.digest(raw)!=digest {
+        fail pe_plugin.refused("digest_mismatch","Model differs from the supplied source","{}")
+    }
+    let (source,catalogued)=fab_source_record(mut ctx,digest,settings,args)?
+    let filename=mo_json_str(source,"file","")
+    let file=if !catalogued && filename.is_empty() {fallback} else {filename}
+    let _=mo_json_opt_str(settings,"file")?
+    let (member,scene)=fab_choose_model(file,raw,settings) catch {
+        e => fail pe_plugin.refused("import_failed",e.message(),"{}")
+    }
+    let packed=std.json.object()
+    if settings is .Object {keys,values} {
+        for i in 0u64..keys.len() {
+            if keys[i]!="file" && keys[i]!="importer" && !fab_protected_setting(keys[i]) {
+                packed.push(keys[i],values[i])
+            }
+        }
+    }
+    packed.push("file",j_str(member))
+    packed.push("importer",j_u64(1u64))
+    if catalogued { packed.push("provenance",source) }
+    let clean=packed.finish()
+    let cooked=cook_scene_to_model_file(move scene,encode_json_val(clean)) catch {
+        e => fail pe_plugin.refused("import_failed",e.message(),"{}")
+    }
+    let record=imp_build_asset_record_val(cooked.digest,cooked.vmd1_bytes.len(),mo_json_str(source,"seller",""),
+        fab_record_license(source,catalogued),catalogued,clean)
+    let report=std.json.Value.parse(cooked.report_json) catch {
+        _ => fail pe_plugin.refused("import_failed","Invalid model report","{}")
+    }
+    let details=std.json.object()
+    details.push("id",j_str(id))
+    details.push("digest",j_str(cooked.digest))
+    details.push("asset",record)
+    details.push("report",report)
+    details.push("source",match source.get_view("uid") { .Some(uid) => uid.to_owned(), .None => .Null })
+    details.push("modifications",j_str("Resampled, packed and optimized for real-time rendering"))
+    if !mo_json_bool(args,"dryRun",false) {
+        let kept=ctx.keep("model",move cooked.vmd1_bytes)
+        if kept!=cooked.digest { fail pe_plugin.refused("digest_mismatch","Model changed during storage","{}") }
+        ctx.write("assets/${id}.asset.json",encode_json_val(record))
+    }
+    encode_json_val(details.finish())
+}

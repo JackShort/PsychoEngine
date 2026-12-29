@@ -1667,6 +1667,11 @@ pub fn jpeg_decode_into(data: [u8], out_color: JpegColorSpace, strict: bool, mut
 /// Pure-Blood baseline/sequential & progressive JPEG decoder matching `zune-jpeg` output.
 /// Thin wrapper over streaming `jpeg_decode_into`.
 pub fn jpeg_decode(data: [u8], out_color: JpegColorSpace, strict: bool) -> JpegImage fails { ArtError } {
+    jpeg_decode_bounded(data, out_color, strict, std.u32.MAX)?
+}
+
+/// Reject oversized rasters before allocating the output buffer.
+pub fn jpeg_decode_bounded(data: [u8], out_color: JpegColorSpace, strict: bool, max_edge: u32) -> JpegImage fails { ArtError } {
     if data.len() < 4u64 || data[0u64] != 0xffu8 || data[1u64] != 0xd8u8 {
         fail .InvalidData("missing JPEG SOI marker")
     }
@@ -1674,6 +1679,9 @@ pub fn jpeg_decode(data: [u8], out_color: JpegColorSpace, strict: bool) -> JpegI
         fail .InvalidData("JPEG missing trailing EOI marker")
     }
     let info = jpeg_probe(data)?
+    if info.width > max_edge || info.height > max_edge {
+        fail .LimitExceeded("JPEG exceeds ${max_edge} pixels on an edge")
+    }
     let total = info.width.to_u64() * info.height.to_u64() * jpeg_color_bpp(out_color)
     let pixels = Vec.filled<u8>(total, 0u8)
     let decoded = jpeg_decode_into(data, out_color, strict, mut pixels.items.slice_mut(0u64, total))?
@@ -2422,8 +2430,13 @@ priv fn png_expand_row_rgba(color_type: u8, cur: [u8], mut dst: [u8], w: u64) {
 }
 
 /// Pure-Blood non-interlaced 8-bit PNG decoder (color types 0, 2, 4, 6) into RGBA8.
-@overflow(wrap)
 pub fn png_decode_rgba(data: [u8]) -> RgbaImage fails { ArtError } {
+    png_decode_rgba_bounded(data, std.u32.MAX)?
+}
+
+/// Check every IHDR before using its dimensions to size the inflate and pixel buffers.
+@overflow(wrap)
+pub fn png_decode_rgba_bounded(data: [u8], max_edge: u32) -> RgbaImage fails { ArtError } {
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     if data.len() < 33u64 { fail .Truncated("truncated PNG") }
     for i in 0u64..8u64 {
@@ -2448,6 +2461,9 @@ pub fn png_decode_rgba(data: [u8]) -> RgbaImage fails { ArtError } {
             if len != 13u64 { fail .InvalidData("invalid IHDR length") }
             width = read_u32_be(data, body_off)
             height = read_u32_be(data, body_off + 4u64)
+            if width > max_edge || height > max_edge {
+                fail .LimitExceeded("PNG exceeds ${max_edge} pixels on an edge")
+            }
             let depth = data[body_off + 8u64]
             color_type = data[body_off + 9u64]
             let interlace = data[body_off + 12u64]

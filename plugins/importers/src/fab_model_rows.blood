@@ -1,0 +1,346 @@
+/// glTF inventory reads only the document. In particular a buffer URI
+/// cannot cause a file read, decode or request during inspection.
+namespace pe_importers
+
+priv fn fab_bad_model(why: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("invalid_data",why,"{}")
+}
+
+priv fn fab_count(obj: std.json.Value, key: str) -> u64 {
+    if obj.get_view(key) is .Some(.List { items }) { items.len() } else { 0u64 }
+}
+
+priv fn fab_row_at(obj: std.json.Value,key: str,i: u64) -> Option<view std.json.Value> from {obj} {
+    let a=obj.get_view(key)?
+    a.at_view(i)
+}
+
+priv fn fab_label(obj: std.json.Value) -> std.json.Value {
+    if obj.get_view("name") is .Some(.Str {value}) && value.len()<=2048u64 { j_str(value.clone()) } else { .Null }
+}
+
+priv fn fab_get_transform(node: std.json.Value) -> pe_math.Mat4 fails { pe_plugin.PluginError } {
+    if node.get_view("matrix") is .Some(value) {
+        let .List {items}=value else { fail fab_bad_model("Invalid glTF matrix") }
+        if items.len()!=16u64 { fail fab_bad_model("Expected 16 glTF matrix components") }
+        let m=[0.0f32;16]
+        for i in 0u64..16u64 {
+            let .Some(c)=items[i].as_f64() else { fail fab_bad_model("Invalid glTF matrix component") }
+            m[i]=c.to_f32()
+        }
+        return pe_math.Mat4.from_cols_array(m)
+    }
+    let rotation=pe_math.Quat.from_array(json_vec4(node,"rotation",[0.0f32,0.0f32,0.0f32,1.0f32]))
+    if !std.f32.is_finite(rotation.length()) || rotation.length()<0.0001f32 {
+        fail fab_bad_model("Invalid glTF rotation")
+    }
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(json_vec3(node,"scale",[1.0f32;3])),
+        rotation.normalize(),
+        pe_math.Vec3.from_array(json_vec3(node,"translation",[0.0f32;3])),
+    )
+}
+
+priv fn fab_scene_transforms(doc: std.json.Value,index: u64) -> Vec<Option<pe_math.Mat4>> fails { pe_plugin.PluginError } {
+    let n=fab_count(doc,"nodes")
+    let transforms=Vec.filled<Option<pe_math.Mat4>>(n,.None)
+    if fab_count(doc,"scenes")==0u64 { return transforms }
+    let .Some(scene)=fab_row_at(doc,"scenes",index) else { fail fab_bad_model("Missing glTF scene") }
+    let stack=Vec.new<(u64,u64,pe_math.Mat4)>()
+    if scene.get_view("nodes") is .Some(.List {items}) {
+        if items.len()>n { fail fab_bad_model("Too many glTF roots") }
+        for i in 0u64..items.len() {
+            stack.push((items[i].as_u64() ?? n,0u64,pe_math.Mat4.identity()))
+        }
+    }
+    while !stack.is_empty() {
+        let .Ok((id,depth,parent))=try stack.pop() else { break }
+        if id>=n || depth>MAX_IMPORT_DEPTH || transforms[id] is .Some(_) {
+            fail fab_bad_model("Invalid or repeated glTF node")
+        }
+        let .Some(node)=fab_row_at(doc,"nodes",id) else { fail fab_bad_model("Missing glTF node") }
+        let world_transform=parent.mul_mat4(fab_get_transform(node)?)
+        if !mo_mat4_is_finite(world_transform) { fail fab_bad_model("Non-finite glTF transform") }
+        transforms[id]=.Some(world_transform)
+        if node.get_view("children") is .Some(.List {items}) {
+            if stack.len()+items.len()>n { fail fab_bad_model("Invalid glTF hierarchy") }
+            for i in 0u64..items.len() {
+                stack.push((items[i].as_u64() ?? n,depth+1u64,world_transform))
+            }
+        }
+    }
+    transforms
+}
+
+@derive(Copy)
+priv struct FabBounds { lo: pe_math.Vec3, hi: pe_math.Vec3 }
+
+priv fn fab_bounds_json(b: FabBounds) -> std.json.Value {
+    let out=std.json.object()
+    out.push("min",report_vector(b.lo.to_array()))
+    out.push("max",report_vector(b.hi.to_array()))
+    out.push("size",report_vector(b.hi.sub(b.lo).to_array()))
+    out.finish()
+}
+
+// Match the scene-space hints in model/variants.rs. A thin wall can
+// overlap another wall even though its third dimension is negligible.
+priv fn fab_alternative(a: FabBounds,b: FabBounds) -> bool {
+    let da=a.hi.sub(a.lo)
+    let db=b.hi.sub(b.lo)
+    let long=da.max(db).max_element()
+    if long<1e-6f32 { return false }
+    let shared=a.hi.min(b.hi).sub(a.lo.max(b.lo)).to_array()
+    let small=da.min(db).to_array()
+    let large=da.max(db).to_array()
+    let gap=a.lo.add(da.scale(0.5f32)).sub(b.lo.add(db.scale(0.5f32))).abs().to_array()
+    let aligned=0u64
+    for k in 0u64..3u64 {
+        if large[k]<0.006f32*long {
+            if gap[k]>0.005f32*long { return false }
+            continue
+        }
+        if small[k]<large[k]*0.15f32 || shared[k]<small[k]*0.32f32 { return false }
+        if shared[k]>large[k]*0.7f32 && gap[k]<=0.19f32*large[k] { aligned+=1u64 }
+    }
+    aligned>=2u64
+}
+
+priv fn fab_accessor_box(acc: std.json.Value) -> Option<FabBounds> {
+    if fab_count(acc,"min")!=3u64 || fab_count(acc,"max")!=3u64 { return .None }
+    let lo=pe_math.Vec3.from_array(json_vec3(acc,"min",[0.0f32;3]))
+    let hi=pe_math.Vec3.from_array(json_vec3(acc,"max",[0.0f32;3]))
+    if !lo.is_finite() || !hi.is_finite() || hi.sub(lo).min_element()<0.0f32 { return .None }
+    .Some(FabBounds {lo,hi})
+}
+
+priv fn fab_include_box(mut bounds: Option<FabBounds>,m: pe_math.Mat4,b: FabBounds) {
+    for x in [b.lo.x,b.hi.x] {
+        for y in [b.lo.y,b.hi.y] {
+            for z in [b.lo.z,b.hi.z] {
+                let p=m.transform_point3(pe_math.Vec3 {x,y,z})
+                if !p.is_finite() { continue }
+                bounds=match bounds {
+                    .None => .Some(FabBounds {lo:p,hi:p})
+                    .Some(prev) => .Some(FabBounds {lo:prev.lo.min(p),hi:prev.hi.max(p)})
+                }
+            }
+        }
+    }
+}
+
+priv fn fab_accessor(doc: std.json.Value,owner: std.json.Value,field: str) -> Option<view std.json.Value> from {doc} {
+    let index=json_u64_opt(owner,field)?
+    fab_row_at(doc,"accessors",index)
+}
+
+priv fn fab_quantity(owner: std.json.Value,field: str) -> std.json.Value {
+    if json_u64_opt(owner,field) is .Some(count) { j_u64(count) } else { .Null }
+}
+
+priv fn fab_primitives(doc: std.json.Value,mesh: std.json.Value,world_transform: Option<pe_math.Mat4>,
+    mut bounds: Option<FabBounds>) -> std.json.Value {
+    let parts=Vec.new<std.json.Value>()
+    if mesh.get_view("primitives") is .Some(.List {items}) {
+        for i in 0u64..items.len() {
+            let primitive=items[i]
+            let vertices=std.json.Value.Null
+            if primitive.get_view("attributes") is .Some(attrs) && fab_accessor(doc,attrs,"POSITION") is .Some(pos) {
+                vertices=fab_quantity(pos,"count")
+                if world_transform is .Some(m) && fab_accessor_box(pos) is .Some(box3) {
+                    fab_include_box(mut bounds,m,box3)
+                }
+            }
+            if i>=256u64 { continue }
+            let record=std.json.object()
+            record.push("material",fab_quantity(primitive,"material"))
+            record.push("vertices",vertices)
+            record.push("indices",match fab_accessor(doc,primitive,"indices") {
+                .Some(ind) => fab_quantity(ind,"count")
+                .None => .Null
+            })
+            parts.push(record.finish())
+        }
+    }
+    j_list(move parts)
+}
+
+priv fn fab_read_gltf(raw: [u8]) -> std.json.Value fails { pe_plugin.PluginError } {
+    let binary=bytes_starts_with_str(raw,"glTF")
+    let start=if binary {20u64} else {0u64}
+    let size=if binary {
+        let n=read_u32_le(raw,12u64) catch { _ => fail fab_bad_model("Truncated glTF header") }
+        n.to_u64()
+    } else { raw.len() }
+    if size>32u64*1024u64*1024u64 || start+size>raw.len() { fail fab_bad_model("Invalid or oversized glTF metadata") }
+    check_gltf_document(raw) catch { e => fail fab_bad_model(e.message()) }
+    let doc=std.json.Value.parse_bytes(raw[start..start+size]) catch { _ => fail fab_bad_model("Invalid glTF JSON") }
+    if fab_count(doc,"nodes")>MAX_IMPORT_NODES || fab_count(doc,"meshes")>MAX_IMPORT_MESHES
+        || fab_count(doc,"materials")>MAX_IMPORT_MATERIALS || fab_count(doc,"skins")>MAX_IMPORT_NODES
+        || fab_count(doc,"animations")>MAX_IMPORT_CLIPS || fab_count(doc,"images")>MAX_IMPORT_IMAGES {
+        fail fab_bad_model("glTF metadata budget exceeded")
+    }
+    doc
+}
+
+priv fn fab_gltf_rows(data: [u8],mut rows: Vec<std.json.Value>) fails { pe_plugin.PluginError } {
+    let doc=fab_read_gltf(data)?
+    let scene_index=json_u64_opt(doc,"scene") ?? 0u64
+    let active=fab_count(doc,"scenes")>0u64
+    let n=fab_count(doc,"nodes")
+    let matrices=fab_scene_transforms(doc,scene_index)?
+    let boxes=Vec.filled<Option<FabBounds>>(n,.None)
+    let bounded=Vec.new<u64>()
+    let geometry=Vec.with_capacity<(u64,std.json.Value)>(n)
+    let total=0u64
+    for i in 0u64..n {
+        let .Some(node)=fab_row_at(doc,"nodes",i) else { continue }
+        let .Some(mi)=json_u64_opt(node,"mesh") else { continue }
+        let .Some(mesh)=fab_row_at(doc,"meshes",mi) else { fail fab_bad_model("Missing glTF mesh") }
+        total+=fab_count(mesh,"primitives")
+        if total>65536u64 { fail fab_bad_model("Source primitive metadata budget exceeded") }
+        let transform: Option<pe_math.Mat4> = if json_u64_opt(node,"skin") is .Some(_) { .None } else { matrices[i] }
+        let parts=fab_primitives(doc,mesh,transform,mut boxes[i])
+        if boxes[i] is .Some(_) { bounded.push(i) }
+        let item=std.json.object()
+        item.push("kind",j_str("node"))
+        item.push("index",j_u64(i))
+        item.push("name",fab_label(node))
+        item.push("mesh",j_u64(mi))
+        item.push("skin",fab_quantity(node,"skin"))
+        item.push("bounds",match boxes[i] { .Some(b) => fab_bounds_json(b), .None => .Null })
+        let selector=std.json.object()
+        selector.push("nodes",j_list([j_u64(i)]))
+        item.push("selector",selector.finish())
+        item.push("primitives",parts)
+        geometry.push((i,item.finish()))
+    }
+    let checked=active && bounded.len()<=256u64
+    let warning=std.json.Value.Null
+    let found=0u64
+    let first=""
+    let nodes=Vec.with_capacity<std.json.Value>(geometry.len())
+    for (i,item) in move geometry {
+        let matches=Vec.new<std.json.Value>()
+        if checked && boxes[i] is .Some(a) {
+            for j in bounded {
+                if j!=i && boxes[j] is .Some(b) && fab_alternative(a,b) {
+                    if first.is_empty() { first="Mesh node ${i} overlaps node ${j} at rest." }
+                    matches.push(j_u64(j))
+                }
+            }
+        }
+        if !matches.is_empty() { found+=1u64 }
+        nodes.push(imp_json_obj_set(item,"overlapWith",j_list(move matches)))
+    }
+    if found>0u64 { warning=j_str("${first} Check for alternative modules before merging. Use settings.nodes to import individual variants. ${found} nodes flagged.") }
+    let summary=std.json.object()
+    summary.push("kind",j_str("summary"))
+    summary.push("scene",if active {j_u64(scene_index)} else {std.json.Value.Null})
+    summary.push("overlapChecked",j_bool(checked))
+    summary.push("overlapWarning",warning)
+    summary.push("boundsSource",j_str("glTF accessor hints in scene space, before unit or pivot correction"))
+    for key in ["nodes","meshes","materials","skins","images"] { summary.push(key,j_u64(fab_count(doc,key))) }
+    summary.push("clips",j_u64(fab_count(doc,"animations")))
+    rows.push(summary.finish())
+    for i in 0u64..fab_count(doc,"materials") {
+        let .Some(m)=fab_row_at(doc,"materials",i) else { continue }
+        let row=std.json.object()
+        row.push("kind",j_str("material"))
+        row.push("index",j_u64(i))
+        row.push("name",fab_label(m))
+        let alpha=match mo_json_str(m,"alphaMode","OPAQUE") { "BLEND"=>"Blend", "MASK"=>"Mask", _=>"Opaque" }
+        row.push("alpha",j_str(alpha))
+        rows.push(row.finish())
+    }
+    for node in move nodes { rows.push(move node) }
+    for key in ["skins","animations"] {
+        let skin=key=="skins"
+        let field=if skin {"joints"} else {"channels"}
+        for i in 0u64..fab_count(doc,key) {
+            let .Some(item)=fab_row_at(doc,key,i) else { continue }
+            let row=std.json.object()
+            row.push("kind",j_str(if skin {"skin"} else {"clip"}))
+            row.push("index",j_u64(i))
+            row.push("name",fab_label(item))
+            row.push(field,j_u64(fab_count(item,field)))
+            rows.push(row.finish())
+        }
+    }
+}
+
+// The native Venom FBX reader splits by material and produces triangulated
+// geometry. Report the importer’s mesh indices and actual transformed points.
+priv fn fab_fbx_rows(name: str,data: [u8],mut rows: Vec<std.json.Value>) fails { pe_plugin.PluginError } {
+    let scene=parse_fbx_scene(name,data,ImportLimits.default()) catch { e => fail fab_bad_model(e.message()) }
+    let matrices=scene.compute_world_matrices()
+    let time=0.0f32
+    for clip in scene.animations { time=std.f32.max(time,clip.duration) }
+    let summary=std.json.object()
+    summary.push("kind",j_str("summary"))
+    summary.push("meshes",j_u64(scene.meshes.len()))
+    summary.push("time",j_list([j_u64(0u64),report_f32(time)]))
+    summary.push("nodes",j_u64(scene.nodes.len()))
+    summary.push("materials",j_u64(scene.materials.len()))
+    rows.push(summary.finish())
+    let bones=0u64
+    for i in 0u64..scene.meshes.len() {
+        let mesh:view ImportMesh=scene.meshes[i]
+        let id=match mesh.node_index { .Some(index)=>index.to_u64(), .None=>scene.nodes.len() }
+        let m=if id<matrices.len() { matrices[id] } else { pe_math.Mat4.identity() }
+        let lo=pe_math.Vec3.splat(3.4e38f32)
+        let hi=pe_math.Vec3.splat(-3.4e38f32)
+        for point in mesh.positions {
+            let p=m.transform_point3(pe_math.Vec3.from_array(point))
+            if !p.is_finite() { fail fab_bad_model("Invalid FBX mesh transform") }
+            lo=lo.min(p)
+            hi=hi.max(p)
+        }
+        let joints=Vec.new<std.json.Value>()
+        if mesh.skin_index is .Some(skin_id) && skin_id.to_u64()<scene.skins.len() {
+            let skin:view SkinData=scene.skins[skin_id.to_u64()]
+            bones+=skin.joints.len()
+            if bones>65536u64 { fail fab_bad_model("Invalid FBX skin size") }
+            let weights=Vec.filled<u64>(skin.joints.len(),0u64)
+            for j in 0u64..mesh.joints.len() {
+                if j>=mesh.weights.len() { break }
+                for k in 0u64..4u64 {
+                    let b=mesh.joints[j][k].to_u64()
+                    if b<weights.len() && mesh.weights[j][k]>0u8 { weights[b]+=1u64 }
+                }
+            }
+            for j in 0u64..skin.joints.len() {
+                let joint=skin.joints[j].to_u64()
+                if joint>=scene.nodes.len() || joint>=matrices.len() { fail fab_bad_model("Invalid FBX joint") }
+                let bone=std.json.object()
+                bone.push("id",j_u64(joint))
+                bone.push("name",j_str(scene.nodes[joint].name))
+                bone.push("current",report_vector(matrices[joint].w_axis.truncate().to_array()))
+                if j<skin.inverse_bind_matrices.len() {
+                    let bind=m.mul_mat4(mat4_inverse(pe_math.Mat4.from_cols_array(skin.inverse_bind_matrices[j])))
+                    bone.push("bind",report_vector(bind.w_axis.truncate().to_array()))
+                }
+                bone.push("weights",j_u64(weights[j]))
+                joints.push(bone.finish())
+            }
+        }
+        let materials=Vec.new<std.json.Value>()
+        if mesh.material_index is .Some(slot) && slot.to_u64()<scene.materials.len() {
+            materials.push(j_str(scene.materials[slot.to_u64()].name))
+        } else if mesh.material_name is .Some(label) { materials.push(j_str(label.clone())) }
+        let row=std.json.object()
+        row.push("kind",j_str("mesh"))
+        row.push("id",j_u64(if id<scene.nodes.len() {id} else {i}))
+        row.push("name",j_str(if id<scene.nodes.len() {scene.nodes[id].name.clone()} else {mesh.name.clone()}))
+        row.push("vertices",j_u64(mesh.positions.len()))
+        row.push("triangles",j_u64(mesh.indices.len()/3u64))
+        row.push("materials",j_list(move materials))
+        row.push("uv",j_bool(!mesh.uv0.is_empty()))
+        row.push("joints",j_list(move joints))
+        if !mesh.positions.is_empty() {
+            row.push("min",report_vector(lo.to_array()))
+            row.push("max",report_vector(hi.to_array()))
+        }
+        rows.push(row.finish())
+    }
+}

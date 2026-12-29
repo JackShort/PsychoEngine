@@ -33,46 +33,40 @@ pub struct GlbSplit {
     pub bin_chunk: Option<Vec<u8>>
 }
 
-/// Splits a GLB binary container (`0x46546C67`) into its JSON text and optional BIN chunk,
-/// or returns raw UTF-8 JSON text for standalone `.gltf` files.
+/// Locate JSON and BIN once. Surface selection can borrow the original BIN
+/// instead of copying the file or expanding meshes and unrelated textures.
+priv fn glb_offsets(bytes: [u8]) -> (u64,u64,u64) fails { ImportError } {
+    if bytes.len() < 20u64 { fail .Truncated { reason: "truncated GLB container" } }
+    let ver = read_u32_le(bytes,4u64)?
+    if ver != GLB_VERSION { fail .Unsupported { reason: "unsupported GLB version ${ver}" } }
+    let total = read_u32_le(bytes,8u64)?.to_u64()
+    if total < 20u64 || total > bytes.len() { fail .Truncated { reason: "GLB total length out of bounds" } }
+    let end = 20u64 + read_u32_le(bytes,12u64)?.to_u64()
+    if read_u32_le(bytes,16u64)? != GLB_CHUNK_JSON || end > total {
+        fail .InvalidFormat { reason: "invalid GLB JSON chunk" }
+    }
+    if end + 8u64 > total { return (end,0u64,0u64) }
+    let last = end + 8u64 + read_u32_le(bytes,end)?.to_u64()
+    if read_u32_le(bytes,end+4u64)? != GLB_CHUNK_BIN || last > total {
+        fail .InvalidFormat { reason: "invalid GLB BIN chunk" }
+    }
+    (end,end+8u64,last)
+}
+
+/// Splits a GLB binary container into its JSON text and optional BIN chunk,
+/// or returns raw UTF-8 JSON text for standalone glTF files.
 pub fn parse_glb_container(bytes: [u8]) -> GlbSplit fails { ImportError } {
-    if bytes.len() >= 4u64 && bytes_starts_with_str(bytes, "glTF") {
-        if bytes.len() < 20u64 {
-            fail .Truncated { reason: "truncated GLB container" }
-        }
-        let ver = read_u32_le(bytes, 4u64)?
-        if ver != GLB_VERSION {
-            fail .Unsupported { reason: "unsupported GLB version ${ver}" }
-        }
-        let total = read_u32_le(bytes, 8u64)?.to_u64()
-        if total < 20u64 || total > bytes.len() {
-            fail .Truncated { reason: "GLB total length out of bounds" }
-        }
-        let json_len = read_u32_le(bytes, 12u64)?.to_u64()
-        let json_type = read_u32_le(bytes, 16u64)?
-        if json_type != GLB_CHUNK_JSON || 20u64 + json_len > total {
-            fail .InvalidFormat { reason: "invalid GLB JSON chunk" }
-        }
-        let json_text = std.text.from_utf8_lossy(bytes[20u64..20u64 + json_len])
-        let bin_off = 20u64 + json_len
-        let bin_chunk: Option<Vec<u8>> = if bin_off + 8u64 <= total {
-            let bin_len = read_u32_le(bytes, bin_off)?.to_u64()
-            let bin_type = read_u32_le(bytes, bin_off + 4u64)?
-            if bin_type != GLB_CHUNK_BIN || bin_off + 8u64 + bin_len > total {
-                fail .InvalidFormat { reason: "invalid GLB BIN chunk" }
-            }
-            let buf = Vec.with_capacity<u8>(bin_len)
-            push_bytes(mut buf, bytes[bin_off + 8u64..bin_off + 8u64 + bin_len])
+    if bytes_starts_with_str(bytes,"glTF") {
+        let (end,start,last) = glb_offsets(bytes)?
+        let json_text = std.text.from_utf8_lossy(bytes[20u64..end])
+        let bin_chunk: Option<Vec<u8>> = if start > 0u64 {
+            let buf = Vec.with_capacity<u8>(last-start)
+            push_bytes(mut buf,bytes[start..last])
             .Some(move buf)
-        } else {
-            .None
-        }
-        return GlbSplit { json_text, bin_chunk }
+        } else { .None }
+        return GlbSplit {json_text,bin_chunk}
     }
-    GlbSplit {
-        json_text: std.text.from_utf8_lossy(bytes)
-        bin_chunk: .None
-    }
+    GlbSplit {json_text:std.text.from_utf8_lossy(bytes),bin_chunk:.None}
 }
 
 /// Encodes a JSON string + optional BIN payload into a spec-compliant 4-byte aligned GLB v2 container.
@@ -802,6 +796,7 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
     limits: ImportLimits,
     seam: C,
     prototype: Option<view std.json.Value> = .None,
+    fab_settings: Option<view std.json.Value> = .None,
 ) -> ImportedScene fails { ImportError } {
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "glTF/GLB exceeds max_file_bytes" }
@@ -1486,6 +1481,15 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
         }
     }
 
+    // Fab inventory reports the original glTF index, before depth-first
+    // ordering. Retain all joints, ancestors, transforms and clip targets.
+    if fab_settings is .Some(settings) {
+        let visible = fab_node_mask(scene,node_map.view_of(),settings)?
+        for i in 0u64..scene.nodes.len() {
+            if !visible[i] { scene.nodes[i].mesh = .None }
+        }
+    }
+
     // 9. Parse skins
     if doc.get_view("skins") is .Some(skv) {
         if skv is .List { items } {
@@ -2086,55 +2090,144 @@ pub struct EmbeddedSurfaceImages {
     pub orm_bytes: Option<Vec<u8>>
 }
 
-/// Extracts the embedded base color (required), normal, and metallic-roughness raw image bytes
-/// for material slot `material_index` from a self-contained GLB (matching `embedded.rs::select`).
-pub fn select_embedded_surface(glb_bytes: [u8], material_index: u32) -> EmbeddedSurfaceImages fails { ImportError } {
-    if glb_bytes.len() < 12u64 || !bytes_starts_with_str(glb_bytes, "glTF") {
+priv fn surface_number(obj: std.json.Value, key: str, fallback: u64 = 0u64) -> u64 fails { ImportError } {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let .Some(n) = v.as_u64() else { fail .InvalidFormat { reason: "invalid GLB ${key}" } }
+    n
+}
+
+priv fn surface_range(
+    views: [GltfBufferView], obj: std.json.Value, count: u64, size: u64,
+) fails { ImportError } {
+    let index = surface_number(obj,"bufferView",views.len())?
+    if index >= views.len() { fail .ValidationFailed { reason: "missing GLB accessor view" } }
+    let v = views[index]
+    let stride = v.byte_stride ?? size
+    let offset = surface_number(obj,"byteOffset")?
+    if count == 0u64 || count > 3000000u64 || stride < size || stride > 252u64 ||
+        offset > v.byte_length || (count-1u64)*stride + size > v.byte_length-offset {
+        fail .ValidationFailed { reason: "invalid GLB accessor range" }
+    }
+}
+
+/// Check geometry references without allocating a mesh. Venom also accepts
+/// valid sparse accessors, so bound both their index and value arrays.
+priv fn surface_accessors(doc: std.json.Value, views: [GltfBufferView]) fails { ImportError } {
+    let .Some(.List {items}) = doc.get_view("accessors") else { return }
+    for i in 0u64..items.len() {
+        let a = items[i]
+        let comp = surface_number(a,"componentType")?
+        if comp > 65535u64 { fail .InvalidFormat { reason: "invalid GLB component type" } }
+        let size = comp_byte_size(comp.to_u32())? * type_num_components(json_str(a,"type",""))?
+        let count = surface_number(a,"count")?
+        if count == 0u64 || count > 3000000u64 { fail .ValidationFailed { reason: "invalid GLB accessor count" } }
+        if a.get_view("bufferView") is .Some(_) || a.get_view("sparse") is .None {
+            surface_range(views,a,count,size)?
+        }
+        if a.get_view("sparse") is .Some(sparse) {
+            let n = surface_number(sparse,"count")?
+            let .Some(indices) = sparse.get_view("indices") else { fail .InvalidFormat { reason: "missing sparse indices" } }
+            let .Some(values) = sparse.get_view("values") else { fail .InvalidFormat { reason: "missing sparse values" } }
+            let kind = surface_number(indices,"componentType")?
+            if n > count || (kind != 5121u64 && kind != 5123u64 && kind != 5125u64) {
+                fail .InvalidFormat { reason: "invalid sparse GLB accessor" }
+            }
+            surface_range(views,indices,n,comp_byte_size(kind.to_u32())?)?
+            surface_range(views,values,n,size)?
+        }
+    }
+}
+
+priv fn embedded_channel(
+    doc: std.json.Value, material: std.json.Value, key: str, views: [GltfBufferView], bin: [u8],
+) -> Option<Vec<u8>> fails { ImportError } {
+    let .Some(entry) = material.get_view(key) else { return .None }
+    let .Some(.List {items:textures}) = doc.get_view("textures") else {
+        fail .ValidationFailed { reason: "GLB ${key} has no textures" }
+    }
+    let index = surface_number(entry,"index",textures.len())?
+    if index >= textures.len() { fail .ValidationFailed { reason: "missing GLB texture for ${key}" } }
+    let .Some(.List {items:images}) = doc.get_view("images") else {
+        fail .ValidationFailed { reason: "GLB ${key} has no images" }
+    }
+    if images.len() > MAX_IMPORT_IMAGES { fail .LimitExceeded { reason: "too many glTF images" } }
+    let texture = textures[index]
+    let source = if texture.get_view("source") is .Some(_) {
+        surface_number(texture,"source")?
+    } else if texture.get_view("extensions") is .Some(ext) && ext.get_view("KHR_texture_basisu") is .Some(basis) {
+        surface_number(basis,"source",images.len())?
+    } else { images.len() }
+    if source >= images.len() { fail .ValidationFailed { reason: "missing GLB image for ${key}" } }
+    let image = images[source]
+    let view_id = surface_number(image,"bufferView",views.len())?
+    if image.get_view("uri") is .Some(_) || view_id >= views.len() {
+        fail .ValidationFailed { reason: "embed ${key} in the GLB binary" }
+    }
+    let v = views[view_id]
+    let data = Vec.with_capacity<u8>(v.byte_length)
+    push_bytes(mut data,bin[v.byte_offset..v.byte_offset+v.byte_length])
+    .Some(move data)
+}
+
+/// Extract the selected material without constructing unrelated mesh data,
+/// other materials, a rig, animations, or decoded textures.
+pub fn select_embedded_surface(glb_bytes: [u8], material_index: u32, max_bytes: u64 = DEFAULT_MODEL_FILE_BYTES) -> EmbeddedSurfaceImages fails { ImportError } {
+    if !bytes_starts_with_str(glb_bytes,"glTF") {
         fail .InvalidFormat { reason: "settings.material requires a self-contained binary GLB" }
     }
-    let scene = parse_gltf_scene("embedded.glb", glb_bytes, .None, ImportLimits.default(), PureFallbackCodecSeam {})?
-    if material_index.to_u64() >= scene.materials.len() {
-        fail .ValidationFailed { reason: "GLB material ${material_index} out of range (${scene.materials.len()} materials)" }
+    if glb_bytes.len() > max_bytes { fail .LimitExceeded { reason: "GLB exceeds file size limit" } }
+    let (end,start,last) = glb_offsets(glb_bytes)?
+    let doc = std.json.Value.parse(std.text.from_utf8_lossy(glb_bytes[20u64..end])) catch {
+        _ => fail .InvalidFormat { reason: "malformed glTF JSON" }
     }
-    let mat = scene.materials[material_index.to_u64()]
-    let .Some(ct) = mat.base_color_tex else {
+    check_gltf_doc_value(doc)?
+    if start == 0u64 { fail .ValidationFailed { reason: "a GLB with embedded data is required" } }
+    let .Some(.List {items:buffers}) = doc.get_view("buffers") else {
+        fail .ValidationFailed { reason: "missing GLB binary buffer" }
+    }
+    if buffers.len() != 1u64 || buffers[0].get_view("uri") is .Some(_) {
+        fail .ValidationFailed { reason: "a single embedded GLB buffer is required" }
+    }
+    let size = surface_number(buffers[0],"byteLength")?
+    if size == 0u64 || size > last-start { fail .Truncated { reason: "invalid GLB buffer length" } }
+    let .Some(.List {items:rows}) = doc.get_view("bufferViews") else {
+        fail .ValidationFailed { reason: "missing GLB buffer views" }
+    }
+    if rows.len() > 65536u64 { fail .LimitExceeded { reason: "too many GLB buffer views" } }
+    let views = Vec.with_capacity<GltfBufferView>(rows.len())
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        let off = surface_number(row,"byteOffset")?
+        let length = surface_number(row,"byteLength")?
+        if surface_number(row,"buffer",1u64)? != 0u64 || length == 0u64 ||
+            off > size || length > size-off {
+            fail .Truncated { reason: "invalid GLB view bounds" }
+        }
+        views.push(GltfBufferView {
+            buffer:0u64,byte_offset:off,byte_length:length,byte_stride:json_u64_opt(row,"byteStride")
+        })
+    }
+    surface_accessors(doc,views.view_of())?
+    let .Some(.List {items:materials}) = doc.get_view("materials") else {
+        fail .ValidationFailed { reason: "GLB has no materials" }
+    }
+    if materials.len() > MAX_IMPORT_MATERIALS { fail .LimitExceeded { reason: "too many glTF materials" } }
+    if material_index.to_u64() >= materials.len() {
+        fail .ValidationFailed { reason: "GLB material ${material_index} out of range (${materials.len()} materials)" }
+    }
+    let mat = materials[material_index.to_u64()]
+    let .Some(pbr) = mat.get_view("pbrMetallicRoughness") else {
         fail .ValidationFailed { reason: "GLB material ${material_index} has no embedded base color texture" }
     }
-    let ci = ct.image_index.to_u64()
-    if ci >= scene.images.len() || scene.images[ci].encoded_bytes.is_empty() {
-        fail .ValidationFailed { reason: "GLB base color image missing" }
+    let bin = glb_bytes[start..start+size]
+    let .Some(color_bytes) = embedded_channel(doc,pbr,"baseColorTexture",views.view_of(),bin)? else {
+        fail .ValidationFailed { reason: "GLB material ${material_index} has no embedded base color texture" }
     }
-    let color_bytes = Vec.with_capacity<u8>(scene.images[ci].encoded_bytes.len())
-    push_bytes(mut color_bytes, scene.images[ci].encoded_bytes.view_of())
-
-    let normal_bytes: Option<Vec<u8>> = match mat.normal_tex {
-        .Some(nt) => {
-            let ni = nt.image_index.to_u64()
-            if ni < scene.images.len() && !scene.images[ni].encoded_bytes.is_empty() {
-                let nb = Vec.with_capacity<u8>(scene.images[ni].encoded_bytes.len())
-                push_bytes(mut nb, scene.images[ni].encoded_bytes.view_of())
-                .Some(move nb)
-            } else { .None }
-        }
-        .None => .None
-    }
-    let orm_bytes: Option<Vec<u8>> = match mat.metallic_roughness_tex {
-        .Some(ot) => {
-            let oi = ot.image_index.to_u64()
-            if oi < scene.images.len() && !scene.images[oi].encoded_bytes.is_empty() {
-                let ob = Vec.with_capacity<u8>(scene.images[oi].encoded_bytes.len())
-                push_bytes(mut ob, scene.images[oi].encoded_bytes.view_of())
-                .Some(move ob)
-            } else { .None }
-        }
-        .None => .None
-    }
-
     EmbeddedSurfaceImages {
         material_index
-        material_name: mat.name.clone()
-        color_bytes: move color_bytes
-        normal_bytes
-        orm_bytes
+        material_name:json_str(mat,"name","material-${material_index}")
+        color_bytes:move color_bytes
+        normal_bytes:embedded_channel(doc,mat,"normalTexture",views.view_of(),bin)?
+        orm_bytes:embedded_channel(doc,pbr,"metallicRoughnessTexture",views.view_of(),bin)?
     }
 }

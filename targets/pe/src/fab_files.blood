@@ -1,0 +1,170 @@
+/// The private side of the Fab Agent API. A URL can enter a download
+/// only through an eligible file returned by the gated download-info call.
+namespace pe
+
+priv fn fab_delivery_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > FAB_URL_LIMIT { return false }
+    let b: [u8] = url
+    let end = b.len()
+    let label = 0u64
+    for i in 8u64..b.len() {
+        let c = b[i]
+        // Only unescaped URL bytes safe inside a single curl config line.
+        if c <= 32u8 || c >= 127u8 || c == 34u8 || c == 35u8 || c == 92u8 { return false }
+        if end < b.len() { continue }
+        if c == 47u8 || c == 46u8 {
+            if label == 0u64 || b[i-1u64] == 45u8 { return false }
+            if c == 47u8 { end = i }
+            label = 0u64
+        } else {
+            // No credentials, ports, percent encoding or IP literals.
+            if !std.text.is_ascii_alnum(c) && !(c == 45u8 && label > 0u64) { return false }
+            label += 1u64
+            if label > 63u64 { return false }
+        }
+    }
+    if end >= b.len() || end > 261u64 || end + 1u64 >= b.len() { return false }
+    let host = url[8u64..end]
+    host == "www.fab.com" || host.ends_with(".epicgamescdn.com") ||
+        host.ends_with(".epicgames.com") || host.ends_with(".fab.com") ||
+        host.ends_with(".epicgamesdev.com") || host.ends_with(".unrealengine.com")
+}
+
+priv fn fab_unsupported() -> engine.EngineFault {
+    engine.EngineFault.new("fab_ineligible", "Choose a free, non-mature listing with no paid tiers and a Professional, CC BY or CC0 license.")
+}
+
+priv fn fab_grant(details: std.json.Value) -> Result<std.json.Value, engine.EngineFault> {
+    if !engine.j_opt_bool(details, "isFree", false) || engine.j_opt_bool(details, "isMature", true) {
+        return .Err(fab_unsupported())
+    }
+    let .Some(.List { items }) = details.get_view("licenses") else { return .Err(fab_unsupported()) }
+    if items.len() == 0u64 || items.len() > 256u64 { return .Err(fab_unsupported()) }
+    // Check every tier, even if the first one is already eligible.
+    let professional = items.len()
+    let commons = items.len()
+    for i in 0u64..items.len() {
+        if !engine.j_opt_bool(items[i], "isFree", false) { return .Err(fab_unsupported()) }
+        let group = engine.j_opt_str(items[i], "group") ?? ""
+        let slug = engine.j_opt_str(items[i], "slug") ?? ""
+        if professional == items.len() && group == "standard" && slug == "professional" { professional = i }
+        if commons == items.len() && group == "cc" && (slug == "cc-by" || slug == "cc-0") { commons = i }
+    }
+    if professional < items.len() { return .Ok(items[professional].clone()) }
+    if commons < items.len() { return .Ok(items[commons].clone()) }
+    .Err(fab_unsupported())
+}
+
+priv fn fab_format_ok(format: str) -> bool {
+    format == "texture-set" || format == "glb" || format == "gltf" ||
+        format == "fbx" || format == "obj" || format == "additional-files"
+}
+
+priv fn fab_offers(details: std.json.Value, format: str) -> bool {
+    let .Some(.List { items }) = details.get_view("assetFormats") else { return false }
+    if items.len() > 256u64 { return false }
+    for i in 0u64..items.len() {
+        if items[i].get_view("assetFormatType") is .Some(kind)
+            && (engine.j_opt_str(kind, "code") ?? "") == format { return true }
+    }
+    false
+}
+
+// No nested objects or delivery links in the persistent source record.
+priv fn fab_named(s: str) -> bool {
+    !s.trim().is_empty() && s.len() <= 2048u64 && !engine.has_control_char(s) && !s.contains("://")
+}
+
+priv fn fab_optional(v: std.json.Value, field: str, numeric: bool) -> std.json.Value {
+    if v.get_view(field) is .Some(x) {
+        if x is .Str { value } && value.len() <= 512u64 && fab_named(value) { return x.to_owned() }
+        if numeric && x.as_u64() is .Some(_) { return x.to_owned() }
+    }
+    .Null
+}
+
+priv fn fab_acquisition_record(details: std.json.Value, uid: str, format: str) -> Result<std.json.Value, engine.EngineFault> {
+    if (engine.j_opt_str(details, "uid") ?? "") != uid { return .Err(fab_bad_catalog()) }
+    let terms = fab_grant(details)?
+    if !fab_offers(details, format) {
+        return .Err(engine.EngineFault.new("invalid_request", "This Fab listing does not offer the requested format"))
+    }
+    let .Some(user) = details.get_view("user") else { return .Err(fab_bad_catalog()) }
+    let title = engine.j_opt_str(details, "title") ?? ""
+    let seller = engine.j_opt_str(user, "sellerName") ?? ""
+    let license = engine.j_opt_str(terms, "name") ?? ""
+    if !fab_named(title) || !fab_named(seller) || !fab_named(license) { return .Err(fab_bad_catalog()) }
+    let agreement = match engine.j_opt_str(terms, "slug") ?? "" {
+        "cc-by" => "https://creativecommons.org/licenses/by/4.0/"
+        "cc-0" => "https://creativecommons.org/publicdomain/zero/1.0/"
+        _ => engine.FAB_EULA_URL
+    }
+    let record = std.json.object()
+    record.push("provider", cli_text("Fab"))
+    record.push("uid", cli_text(uid))
+    record.push("url", cli_text("https://www.fab.com/listings/${uid}"))
+    record.push("seller", cli_text(seller))
+    record.push("sellerId", fab_optional(user, "sellerId", true))
+    record.push("title", cli_text(title))
+    record.push("format", cli_text(format))
+    record.push("license", cli_text(license))
+    record.push("licenseId", fab_optional(terms, "listingLicenseId", true))
+    record.push("licenseUrl", cli_text(agreement))
+    record.push("free", .Bool { value: true })
+    record.push("published", fab_optional(details, "publishedAt", false))
+    for key in ["isAiForbidden","isAiGenerated"] {
+        let value = if details.get_view(key) is .Some(field) && field.is_bool() { field.to_owned() } else { std.json.Value.Null }
+        record.push(key,value)
+    }
+    .Ok(record.finish())
+}
+
+priv struct FabOption {
+    name: str
+    size: u64
+    main: bool
+    position: u64
+    link: str
+}
+
+// This structure and its link are host-private. Only project the four
+// fields in fab_rows. Equal sizes keep the service's original order.
+priv fn fab_options(info: std.json.Value) -> Result<Vec<FabOption>, engine.EngineFault> {
+    let .Some(.List { items }) = info.get_view("downloadInfo") else { return .Err(fab_bad_catalog()) }
+    if items.len() > 4096u64 { return .Err(fab_bad_catalog()) }
+    let choices = Vec.new<FabOption>()
+    for i in 0u64..items.len() {
+        let .Some(raw) = items[i].get_view("fileSize") else { continue }
+        let .Some(size) = raw.as_u64() else { continue }
+        if size == 0u64 || size > engine.FAB_MAX_BYTES || size > engine.FAB_TRANSFER_BYTES { continue }
+        let name = engine.j_opt_str(items[i], "name") ?? ""
+        let link = engine.j_opt_str(items[i], "downloadUrl") ?? ""
+        if !fab_named(name) || !pe_codec.safe_archive_name(name) || !fab_delivery_url(link) { continue }
+        choices.push(FabOption {
+            name, size, main: engine.j_opt_bool(items[i], "isMainFile", false), position: i, link
+        })
+    }
+    choices.sort_by(|a: FabOption, b: FabOption| -> Ordering {
+        if a.size < b.size { .Less } else if a.size > b.size { .Greater }
+        else if a.position < b.position { .Less } else if a.position > b.position { .Greater }
+        else { .Equal }
+    })
+    .Ok(move choices)
+}
+
+priv fn fab_rows(move record: std.json.Value, files: [FabOption]) -> str {
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..files.len() {
+        let row = std.json.object()
+        row.push("index", std.json.Value.from_u64(i))
+        row.push("name", cli_text(files[i].name))
+        row.push("bytes", std.json.Value.from_u64(files[i].size))
+        row.push("main", .Bool { value: files[i].main })
+        rows.push(row.finish())
+    }
+    let result = std.json.object()
+    result.push("listing", record)
+    result.push("files", cli_list_value(move rows))
+    result.push("limit", std.json.Value.from_u64(engine.FAB_TRANSFER_BYTES))
+    result.finish().encode()
+}

@@ -1,0 +1,202 @@
+/// Private Fab inventory. Only a folderless host may seed its own catalogue.
+/// Project commands receive a scoped snapshot from the authenticated host.
+namespace pe_importers
+
+priv fn fab_vault(mut ctx: pe_plugin.AuthorCtx,digest: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let text=ctx.script("fab.vault",digest,"")?
+    std.json.Value.parse(text) catch {
+        _ => fail pe_plugin.refused("invalid_data","Invalid private Fab catalogue","{}")
+    }
+}
+
+priv fn fab_page(rows: [std.json.Value],bind: str,source: std.json.Value,args: std.json.Value)
+    -> str fails { pe_plugin.PluginError } {
+    let start=0u64
+    if mo_json_opt_str(args,"cursor")? is .Some(token) {
+        let parts=token.split(":")
+        if parts.len()!=2u64 { fail pe_plugin.refused("invalid_request","Invalid Fab cursor","{}") }
+        if parts[0]!=bind {
+            fail pe_plugin.refused("cursor_expired","Fab selection or inventory changed","{\"current\":\"${bind}\"}")
+        }
+        start=std.num.parse_u64(parts[1]) catch { _ => fail pe_plugin.refused("invalid_request","Invalid Fab cursor","{}") }
+        if start>rows.len() { fail pe_plugin.refused("invalid_request","Invalid Fab cursor position","{}") }
+    }
+    let requested=mo_json_opt_i64(args,"limit")? ?? 25i64
+    let limit=if requested<1i64 {1u64} else if requested>250i64 {250u64} else {requested.to_u64()}
+    let selected=Vec.with_capacity<std.json.Value>(limit)
+    let bytes=0u64
+    let end=start
+    while end<rows.len() && end-start<limit {
+        let size=std.json.encode<std.json.Value>(rows[end]).len()
+        if end>start && bytes+size>65536u64 { break }
+        bytes+=size
+        selected.push(rows[end].clone())
+        end+=1u64
+    }
+    let page=std.json.object()
+    page.push("rows",j_list(move selected))
+    page.push("total",j_u64(rows.len()))
+    page.push("source",source)
+    page.push("truncated",j_bool(end<rows.len()))
+    page.push("cursor",if end<rows.len() {j_str("${bind}:${end}")} else {std.json.Value.Null})
+    encode_json_val(page.finish())
+}
+
+priv fn fab_sources(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let all=if ctx.project_backed { fab_vault(mut ctx,"")? } else {
+        let text=ctx.file("fab/sources.json")? ?? "[]"
+        std.json.Value.parse(text) catch { _ => fail pe_plugin.refused("invalid_data","Invalid Fab catalogue","{}") }
+    }
+    let query=std.text.lower(mo_json_opt_str(args,"search")? ?? "")
+    let .List {items}=all else { fail pe_plugin.refused("invalid_data","Expected a Fab source list","{}") }
+    let rows=Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        if query.is_empty() || std.text.lower(encode_json_val(items[i])).contains(query) {
+            rows.push(items[i].clone())
+        }
+    }
+    rows.sort_by(|a:std.json.Value,b:std.json.Value| -> Ordering {
+        pe_codec.cmp_str_bytes(mo_json_str(a,"digest",""),mo_json_str(b,"digest",""))
+    })
+    let bind=pe_codec.fingerprint<Vec<std.json.Value>>(rows)
+    fab_page(rows.view_of(),bind,j_str(bind),args)?
+}
+
+priv fn fab_media_kind(file: str) -> str {
+    let name=ascii_lower(file)
+    for ext in [".wav",".mp3",".ogg",".flac"] { if name.ends_with(ext) { return "audio" } }
+    for ext in [".exr",".hdr",".jpg",".jpeg",".png"] { if name.ends_with(ext) { return "sky" } }
+    if name.ends_with(".ttf") || name.ends_with(".otf") { return "font" }
+    if name.ends_with(".svg") { return "image" }
+    ""
+}
+
+priv fn fab_media_rows(mut entries: Vec<pe_codec.ArchiveEntry>, chosen: str) -> Vec<std.json.Value> {
+    entries.sort_by(|a:pe_codec.ArchiveEntry,b:pe_codec.ArchiveEntry| -> Ordering {
+        if a.order<b.order { .Less } else if a.order>b.order { .Greater } else { .Equal }
+    })
+    let rows=Vec.new<std.json.Value>()
+    for e in entries {
+        if !chosen.is_empty() && chosen!=e.name { continue }
+        let kind=fab_media_kind(e.name)
+        if kind.is_empty() { continue }
+        let row=std.json.object()
+        row.push("file",j_str(e.name))
+        row.push("bytes",j_u64(e.bytes))
+        row.push("kind",j_str(kind))
+        let kinds=Vec.new<std.json.Value>()
+        kinds.push(j_str(kind))
+        if ascii_lower(e.name).ends_with(".png") { kinds.push(j_str("image")) }
+        row.push("kinds",j_list(move kinds))
+        rows.push(row.finish())
+    }
+    rows
+}
+
+// Do not allocate a decoded image merely to display its width and height.
+priv fn fab_dimensions(file: str, data: [u8]) -> Option<(u64,u64)> {
+    if (try probe_image_metadata(data)) is .Ok(info) {
+        if info.width>0u32 && info.height>0u32 { return .Some((info.width.to_u64(),info.height.to_u64())) }
+    }
+    let name=ascii_lower(file)
+    if name.ends_with(".tga") && data.len()>=18u64 && data[1]<=1u8
+        && (data[2]==1u8 || data[2]==2u8 || data[2]==3u8 || data[2]==9u8 || data[2]==10u8 || data[2]==11u8) {
+        let w=data[12].to_u64()+256u64*data[13].to_u64()
+        let h=data[14].to_u64()+256u64*data[15].to_u64()
+        if w>0u64 && h>0u64 { return .Some((w,h)) }
+    }
+    if name.ends_with(".webp") && data.len()>=30u64 && bytes_starts_with_str(data,"RIFF")
+        && bytes_starts_with_str(data[8u64..data.len()],"WEBPVP8") {
+        if data[15]==88u8 {
+            let w=data[24].to_u64()+256u64*data[25].to_u64()+65536u64*data[26].to_u64()
+            let h=data[27].to_u64()+256u64*data[28].to_u64()+65536u64*data[29].to_u64()
+            return .Some((w+1u64,h+1u64))
+        }
+        if data[15]==76u8 && data[20]==47u8 {
+            let bits=read_u32_le(data,21u64) catch { _ => return .None }
+            return .Some(((bits & 16383u32).to_u64()+1u64,((bits>>14u32) & 16383u32).to_u64()+1u64))
+        }
+        if data[15]==32u8 && data[23]==157u8 && data[24]==1u8 && data[25]==42u8 {
+            let w=data[26].to_u64()+256u64*(data[27] & 63u8).to_u64()
+            let h=data[28].to_u64()+256u64*(data[29] & 63u8).to_u64()
+            if w>0u64 && h>0u64 { return .Some((w,h)) }
+        }
+    }
+    .None
+}
+
+priv fn fab_member(file: str,data: [u8]) -> std.json.Value {
+    let row=std.json.object()
+    row.push("file",j_str(file))
+    row.push("bytes",j_u64(data.len()))
+    row.push("format",j_str(detect_format(file,data).name()))
+    if fab_dimensions(file,data) is .Some((w,h)) { row.push("dimensions",j_list([j_u64(w),j_u64(h)])) }
+    row.finish()
+}
+
+priv fn fab_details(file: str,data: [u8],selected: bool,mut rows: Vec<std.json.Value>)
+    fails { pe_plugin.PluginError } {
+    let name=ascii_lower(file)
+    if selected && (name.ends_with(".glb") || name.ends_with(".gltf")) {
+        fab_gltf_rows(data,mut rows)?
+    } else if selected && name.ends_with(".fbx") {
+        fab_fbx_rows(file,data,mut rows)?
+    } else { rows.push(fab_member(file,data)) }
+}
+
+priv fn fab_contents(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let digest=mo_json_str(args,"digest","")
+    if digest.is_empty() { fail pe_plugin.refused("invalid_request","fab.contents requires digest","{}") }
+    let chosen=mo_json_opt_str(args,"file")? ?? ""
+    if !chosen.is_empty() && !pe_codec.safe_archive_name(chosen) {
+        fail pe_plugin.refused("invalid_request","Invalid Fab member name","{}")
+    }
+    let (source,catalogued)=fab_source_record(mut ctx,digest,std.json.object().finish(),args)?
+    let .Some(raw)=ctx.stored(digest,"raw")? else { fail pe_plugin.refused("not_found","Missing Fab source","{}") }
+    let rows=Vec.new<std.json.Value>()
+    if bytes_starts_with_str(raw.view_of(),"PK") {
+        let entries=match pe_codec.fab_entries(raw.view_of()) {
+            .Ok(found) => move found
+            .Err(reason) => fail pe_plugin.refused("invalid_data",reason,"{}")
+        }
+        if mo_json_str(source,"format","")=="additional-files" {
+            let media=fab_media_rows(mut entries,chosen)
+            return fab_page(media.view_of(),digest,j_str(digest),args)?
+        }
+        // One member at a time, including when examining a whole texture
+        // set. A requested member never causes its neighbours to inflate.
+        for entry in entries {
+            if !pe_codec.fab_data_member(entry.name) || (!chosen.is_empty() && entry.name!=chosen) { continue }
+            let data=match entry.decode(raw.view_of()) {
+                .Ok(decoded) => move decoded
+                .Err(reason) => fail pe_plugin.refused("invalid_data",reason,"{}")
+            }
+            fab_details(entry.name,data.view_of(),!chosen.is_empty(),mut rows)?
+        }
+        if !chosen.is_empty() && rows.is_empty() { fail pe_plugin.refused("not_found","Missing Fab source member","{}") }
+    } else {
+        let name=mo_json_str(source,"file","")
+        if !chosen.is_empty() && chosen!=name { fail pe_plugin.refused("not_found","Missing Fab source member","{}") }
+        if !catalogued && !ctx.project_backed {
+            // A folderless author host can supply one private, unlisted
+            // model. Preserve the single-file summary for that use case.
+            let file=if name.is_empty() { "source.glb" } else { name }
+            let scene=import_scene_auto(file,raw.view_of(),.None,ImportLimits.default(),PureFallbackCodecSeam {}) catch {
+                e => fail pe_plugin.refused("invalid_data",e.message(),"{}")
+            }
+            let row=std.json.object()
+            row.push("file",j_str(file))
+            row.push("format",j_str(scene.format.name()))
+            row.push("nodes",j_u64(scene.nodes.len()))
+            row.push("meshes",j_u64(scene.meshes.len()))
+            row.push("triangles",j_u64(scene.total_triangles()))
+            row.push("materials",j_u64(scene.materials.len()))
+            row.push("clips",j_u64(scene.animations.len()))
+            row.push("morphTargets",j_u64(scene.total_morph_targets()))
+            rows.push(row.finish())
+        } else { fab_details(name,raw.view_of(),!chosen.is_empty(),mut rows)? }
+    }
+    let member=if chosen.is_empty() {std.json.Value.Null} else {j_str(chosen)}
+    let bind=pe_codec.fingerprint(j_list([j_str(digest),member]))
+    fab_page(rows.view_of(),bind,source,args)?
+}

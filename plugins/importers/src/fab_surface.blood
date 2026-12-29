@@ -1,0 +1,145 @@
+/// Cached Fab surfaces. Selection has no network or path access. Only the
+/// resulting MAT1 stream with its optional detail pages is kept as an asset.
+namespace pe_importers
+
+priv fn fab_ktx_pixels(raw: [u8]) -> Result<(u32,u32,Vec<u8>),str> {
+    let header = validate_ktx2_header(raw) catch { e => return .Err(e.message()) }
+    if header.width > 16384u32 || header.height > 16384u32 { return .Err("KTX2 exceeds 16384 pixels on an edge") }
+    let decoded = decode_ktx2_rgba(raw,PureFallbackCodecSeam {}) catch { e => return .Err(e.message()) }
+    .Ok((decoded.width,decoded.height,move decoded.pixels))
+}
+
+priv fn fab_surface_glb(
+    raw: [u8], material: u32,
+) -> pe_plugin.SurfaceFiles fails { pe_plugin.PluginError } {
+    let selection = select_embedded_surface(raw,material,pe_codec.FAB_MEMBER_BYTES) catch {
+        e => fail pe_plugin.refused("import_failed",e.message(),"{}")
+    }
+    let images = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = images.insert("color",move selection.color_bytes)
+    if move selection.normal_bytes is .Some(bytes) { let _ = images.insert("normal",move bytes) }
+    if move selection.orm_bytes is .Some(bytes) { let _ = images.insert("orm",move bytes) }
+    pe_plugin.SurfaceFiles {images:move images,embedded:true,ktx:fab_ktx_pixels}
+}
+
+/// Resolve one exact member before inflating it. A ZIP can also contain
+/// other models and large map sets which this request never samples.
+priv fn fab_surface_member(raw: [u8], settings: std.json.Value, material: u32)
+    -> (pe_plugin.SurfaceFiles,Option<str>) fails { pe_plugin.PluginError } {
+    let requested: Option<str> = if settings.get_view("file") is .Some(value) {
+        let .Some(name) = value.as_str() else { fail pe_plugin.refused("invalid_request","settings.file must be a string","{}") }
+        if !std.text.ascii_lower_str(name).ends_with(".glb") {
+            fail pe_plugin.refused("invalid_request","settings.file must name a GLB member","{}")
+        }
+        .Some(name.clone())
+    } else { .None }
+    let entries = match move pe_codec.fab_entries(raw) {
+        .Ok(data) => move data
+        .Err(why) => fail pe_plugin.refused("invalid_data",why,"{}")
+    }
+    let chosen: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if requested is .Some(name) && entries[i].name != name { continue }
+        if !std.text.ascii_lower_str(entries[i].name).ends_with(".glb") { continue }
+        if chosen is .Some(_) {
+            fail pe_plugin.refused("invalid_request","multiple GLB files, select one with settings.file","{}")
+        }
+        chosen = .Some(i)
+    }
+    let .Some(index) = chosen else {
+        let why = if requested is .Some(_) { "settings.file is not in this archive" } else { "archive contains no GLB material source" }
+        fail pe_plugin.refused("invalid_request",why,"{}")
+    }
+    let bytes = match move entries[index].decode(raw) {
+        .Ok(data) => move data
+        .Err(why) => fail pe_plugin.refused("invalid_data",why,"{}")
+    }
+    (fab_surface_glb(bytes.view_of(),material)?,.Some(entries[index].name.clone()))
+}
+
+priv fn fab_surface_files(raw: [u8], settings: std.json.Value)
+    -> (pe_plugin.SurfaceFiles,Option<str>) fails { pe_plugin.PluginError } {
+    let zip = bytes_starts_with_str(raw,"PK")
+    if settings.get_view("material") is .Some(v) {
+        if settings.get_view("maps") is .Some(_) {
+            fail pe_plugin.refused("invalid_request","select either settings.material or settings.maps","{}")
+        }
+        let index = v.as_u64() ?? 4294967296u64
+        if index > 4294967295u64 { fail pe_plugin.refused("invalid_request","set settings.material to a zero-based GLB material index","{}") }
+        if zip { return fab_surface_member(raw,settings,index.to_u32())? }
+        if settings.get_view("file") is .Some(_) {
+            fail pe_plugin.refused("invalid_request","settings.file selects a GLB inside a ZIP only","{}")
+        }
+        return (fab_surface_glb(raw,index.to_u32())?,.None)
+    }
+    if bytes_starts_with_str(raw,"glTF") {
+        fail pe_plugin.refused("invalid_request","set settings.material to a zero-based GLB material index","{}")
+    }
+    if !zip { fail pe_plugin.refused("invalid_request","supply a ZIP of surface maps or a GLB with settings.material","{}") }
+    if settings.get_view("maps") is .Some(maps) && !maps.is_object() {
+        fail pe_plugin.refused("invalid_request","settings.maps must be an object of channel filenames","{}")
+    }
+    let images = pe_codec.SortedMap.new<Vec<u8>>()
+    (pe_plugin.SurfaceFiles {images:move images,embedded:false,ktx:fab_ktx_pixels},.None)
+}
+
+fn stage_fab_surface(
+    mut ctx: pe_plugin.AuthorCtx,id: str,digest: str,raw: [u8],settings: std.json.Value,args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    if !world.valid_id(id) || !settings.is_object() { fail pe_plugin.refused("invalid_request","invalid surface ID or settings","{}") }
+    let .Some(cooker) = ctx.surface_cooker else {
+        fail pe_plugin.refused("plugin_required","Fab surface import requires the project's material cooker","{}")
+    }
+    let (source,catalogued) = fab_source_record(mut ctx,digest,settings,args)?
+    if !catalogued { fail pe_plugin.refused("not_found","missing Fab source record for ${digest}","{}") }
+    if (source.get_view("bytes") is .Some(n) && n.as_u64() != .Some(raw.len())) || pe_codec.digest(raw) != digest {
+        fail pe_plugin.refused("digest_mismatch","surface differs from the acquired Fab source","{}")
+    }
+    let (files,member) = fab_surface_files(raw,settings)?
+    let encode = cooker.encode
+    let (stream,report) = match encode(cooker.slot,cooker.flags,settings,raw,files) {
+        .Ok((bytes,info)) => (bytes.clone(),info.clone())
+        .Err(why) => fail pe_plugin.refused("import_failed",why.clone(),"{}")
+    }
+    let packed = std.json.object()
+    packed.push("slot",j_u64(cooker.slot.to_u64()))
+    packed.push("flags",j_u64(cooker.flags.to_u64()))
+    packed.push("importer",j_u64(1u64))
+    packed.push("settings",settings)
+    if (cooker.flags & art.MAT_FLAG_MODEL) != 0u32 { packed.push("visualOnly",j_bool(true)) }
+    if settings.get_view("material") is .Some(index) {
+        packed.push("material",index.to_owned())
+        if member is .Some(name) { packed.push("file",j_str(name)) }
+        if report.get_view("sourceSize") is .Some(size) { packed.push("sourceSize",size.to_owned()) }
+    }
+    if files.embedded || settings.get_view("textureEdge") is .Some(_) {
+        for key in ["levels","virtualTexture"] {
+            if report.get_view(key) is .Some(value) { packed.push(key,value.to_owned()) }
+        }
+    }
+    packed.push("provenance",source)
+    let author = mo_json_str(source,"seller","")
+    let license = fab_record_license(source,catalogued)
+    let length = stream.len()
+    let hash = if mo_json_bool(args,"dryRun",false) { pe_codec.digest(stream.view_of()) }
+        else { ctx.keep("surface",move stream) }
+    let record = imp_build_asset_record_val(hash,length,author,license,true,packed.finish(),"surface")
+    let details = std.json.object()
+    details.push("id",j_str(id))
+    details.push("asset",record)
+    details.push("source",match source.get_view("uid") { .Some(v) => v.to_owned(), .None => .Null })
+    details.push("modifications",j_str("Resampled, packed and optimized for real-time rendering"))
+    if cooker.dropped_pin {
+        let lost = std.json.object()
+        lost.push("asset",j_str(id))
+        lost.push("bound",j_bool(false))
+        lost.push("dropped",j_bool(true))
+        lost.push("message",j_str("The previous model was pinned by plugin.animation.bind. A surface has no rig."))
+        details.push("binding",lost.finish())
+    }
+    // Stage the proposed record on both paths so dry runs also check slot
+    // conflicts, material references and the project's byte budget. The
+    // transaction publishes neither a blob nor a revision on a dry run.
+    ctx.write("assets/${id}.asset.json",encode_json_val(record))
+    encode_json_val(details.finish())
+}

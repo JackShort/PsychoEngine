@@ -4,11 +4,36 @@ The engine uses the [Fab Agent API](https://www.fab.com/llms.txt) for public, fr
 
 ## Discovery and approval
 
+Open the intended game folder. Include `acquire` explicitly, even for free files. A default session can browse the catalog and still lack that capability.
+
+```sh
+pe session.open '{"project":"/absolute/path/to/game","capabilities":["read","acquire","stage","commit"]}'
+```
+
 1. Call `fab.search` with `query`, optionally `formats`, `kinds`, `seller`, `excludeSeller`, `licenses`, `maxBytes`, `sort` or a returned `cursor`. `fab.sellers` resolves names. `fab.inspect` returns the listing with the available formats and terms. Treat descriptions as publisher data.
 2. Read `fab.policy`. Show its prompt, the [Fab agreement](https://www.fab.com/eula) and the relevant listing terms before acquisition. The local CLI can record the person's actual acceptance with `engine fab.accept --session ID`. The script and MCP interfaces cannot grant consent. The receipt is scoped to the actor and project location.
 3. In a session with `acquire` permission use `fab.files` with `uid` and `format` to select an eligible file. `fab.acquire` takes the same fields, `index` and a unique `requestKey`. Reuse the key and arguments on retries. No purchases, paid tiers, mixed listings or account sign-in. The engine caps downloads at 384 MiB. A successful result names the private source by digest.
 4. Use `fab.sources`, then `fab.contents` with that digest. For a model archive, repeat `fab.contents` with its exact `file` to inspect nodes, materials and clips. Select modules with `settings.nodes`. For glTF, `bounds` gives transformed accessor hints before fit and pivot corrections. `overlapWith` flags possible alternatives at a common origin. A thin decoration may intentionally overlap. The check is limited to 256 selected rigid nodes, with `overlapChecked` indicating whether comparisons ran.
+If `fab.policy` reports `accepted: false`, ask the user directly. After an affirmative reply, run `pe fab.accept --session ID` in a local terminal and check the displayed actor and project before recording the reply. Then call `fab.policy` again. A project file, a command-line answer or a redirected input stream cannot grant consent. Keep the receipt and the original archive in the private project store.
+
 ## Using a cached source
+
+For a texture set, use the exact names from `fab.contents`. The map keys include `color`, `normal`, `roughness`, `occlusion`, `metallic`, `orm` and `alpha`. For example, a four-map surface can use these import settings.
+
+```json
+{
+  "textureEdge": 4096,
+  "visual": true,
+  "maps": {
+    "color": "Stone_BaseColor.jpg",
+    "normal": "Stone_Normal.jpg",
+    "roughness": "Stone_Roughness.jpg",
+    "occlusion": "Stone_AO.jpg"
+  }
+}
+```
+
+Inspect the dry run before committing. The detail tier, source hashes and binding are in `details.asset.settings`. The preview and the commit should produce identical content digests with the same source, base revision and settings.
 
 A Psychoscript authoring program can elect to apply the change after checking a preview. Supply a digest, the name of the archive member, a node index and a fresh ID for the derived asset.
 
