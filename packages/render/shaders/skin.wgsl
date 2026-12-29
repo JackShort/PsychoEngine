@@ -46,7 +46,9 @@ fn skin_form(x:vec3f)->vec3f{return exp(-x)+exp(-x/3.);}
         let p=point((vec2f(q)+.5)/size,textureLoad(skin_z,q,0));
         // The tap's place on the surface is its radius on screen and its
         // step in depth. Across a silhouette that distance ends the exchange.
-        let deep=dot(p-centre,forward);
+        // At the transition, a tap can be much smaller than the rounding
+        // error in the two world positions. A texel has no depth step to itself.
+        let deep=select(dot(p-centre,forward),0.,all(q==at));
         let d=sqrt(r*r+deep*deep);
         // Each colour's profile at that distance over the red one that
         // placed the tap. On flat skin red weighs every tap alike.
