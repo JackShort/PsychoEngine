@@ -61,6 +61,27 @@ impl world.PluginSet for AudioWithEnv {
         }
     }
 
+    fn copy_without_tables(s: AudioWithEnv) -> AudioWithEnv {
+        AudioWithEnv {
+            audio: match s.audio { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
+            wind: s.wind
+            rain: s.rain
+            water_y: s.water_y
+        }
+    }
+
+    fn move_tables(mut s: AudioWithEnv, mut from: AudioWithEnv) {
+        if std.mem.replace(mut s.audio, Option<SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.audio, Option<SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.audio = .Some(move oth)
+            }
+            s.audio = .Some(move own)
+        }
+    }
+
     fn run(
         mut s: AudioWithEnv, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -211,4 +232,133 @@ test "audio_world_plugin_real_physics_wall_occlusion_portal_bypass_and_sibling_e
         let dist1 = pe_math.Vec3.from_array(e1.at).sub(pe_math.Vec3.from_array(copy.audio.listener.at)).length()
         assert std.f32.abs(dist1 - dist0) < 1.0e-4f32
     }
+}
+
+priv fn build_audio_scaling_state(n: u64) -> SimState {
+    let cfg = AudioPluginConfig.default()
+    let ac = AcousticsConfig.default()
+    let music = MusicConfig {
+        bpm: 120.0, beats_per_bar: 4u32, quantize_beats: 4u32,
+        fade_beats: 1.0f32, offset_samples: 0u32, initial: "main",
+        stems: pe_codec.SortedMap.new<StemConfig>(),
+        sections: pe_codec.SortedMap.new<pe_codec.SortedMap<f32>>(),
+    }
+    let main_gains = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..n {
+        let rm_id = "room_${i}"
+        let _ = ac.rooms.insert(rm_id.clone(), RoomConfig {
+            size: .Some(0.4f32), send: 0.3f32, ir: .None,
+            center: .Some([i.to_f32() * 10.0f32, 0.0f32, 0.0f32]),
+            half_extents: .Some([4.0f32, 4.0f32, 4.0f32]), fade: 1.0f32,
+        })
+        let pair_base = (i / 2u64) * 2u64
+        let from_rm = "room_${pair_base}"
+        let to_rm = "room_${pair_base + 1u64}"
+        let _ = ac.portals.insert("portal_${i}", PortalConfig {
+            from: move from_rm, to: move to_rm,
+            at: [i.to_f32() * 5.0f32, 1.5f32, 0.0f32],
+            open: false, loss_db: 2.0f32, cutoff_hz: 10_000.0f32,
+        })
+        let _ = ac.barriers.insert("barrier_${i}", BarrierMaterial { loss_db: 18.0f32, cutoff_hz: 1200.0f32 })
+        cfg.zones.push(AcousticZoneConfig {
+            id: "zone_${i}", center: [i.to_f32() * 10.0f32, 0.0f32, 0.0f32],
+            half_extents: [4.0f32, 4.0f32, 4.0f32], fade: 1.0f32, send: 0.35f32,
+            room: .Some(0.5f32), damping: .Some(0.4f32), ir: .None, lowpass_hz: .None,
+            soundscape: .None, priority: i.to_i32(),
+        })
+        cfg.soundscapes.push(SoundscapeConfig {
+            id: "sc_${i}", cue: "cue_${i}", bus: "ambient",
+            base_gain: 0.2f32, wind_gain: 0.1f32, rain_gain: 0.1f32, snow_gain: 0.0f32,
+            water_gain: 0.0f32, waterfall_gain: 0.0f32, underwater_gain: 0.0f32,
+            zone: .None, min_wind_mps: 0.0f32, max_wind_mps: 25.0f32,
+        })
+        let pctrls = pe_codec.SortedMap.new<f32>()
+        let _ = cfg.presets.insert("preset_${i}", SynthPresetConfig {
+            node: "reed", controls: move pctrls, bus: "effects",
+        })
+        let stem_name = "stem_${i}"
+        let _ = music.stems.insert(stem_name.clone(), StemConfig {
+            voice: .Some("voice_${i}"), level_param: .None, pan: 0.0f32, bus: "music",
+        })
+        if i < 4u64 { let _ = main_gains.insert(move stem_name, 1.0f32) }
+    }
+    let _ = music.sections.insert("main", move main_gains)
+    let _ = ac.emitters.insert("organ", ConfiguredEmitter {
+        voice: .Some("organ_voice"), body: .None, room: "room_0",
+        at: [2.0f32, 1.5f32, 0.0f32], bus: "effects", enabled: true, pulse: false,
+        pulse_frames: .None, tail_ms: .None, radius: 0.3f32, range: 40.0f32,
+        reference: 1.0f32, gain: 1.0f32, doppler: .None,
+    })
+    cfg.acoustics = .Some(move ac)
+    cfg.music = .Some(move music)
+    let proj = AudioProject.blank()
+    proj.seed = 17u32
+    let st = AudioState.from_project(proj, move cfg, 17u32) catch { _ => AudioState.default() }
+    assert st.rooms.len() == n && st.portals.len() == n && st.zones.len() == n && st.barriers.len() == n
+    SimState { audio: move st }
+}
+
+test "audio_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+    let forward_costs = Vec.new<u64>()
+    let rollback_costs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let state = build_audio_scaling_state(n)
+        let before = std.perf.heap_allocs()
+        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
+        world.PluginServices.take_tables(mut step, mut state)
+        forward_costs.push(std.perf.heap_allocs() - before)
+
+        assert step.audio.rooms.len() == n
+        assert step.audio.portals.len() == n
+        assert step.audio.zones.len() == n
+        assert step.audio.barriers.len() == n
+        assert step.audio.config.soundscapes.len() == n
+        assert step.audio.config.presets.len() == n
+        assert step.audio.emitters.len() == 1u64
+
+        let rb_before = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut state, mut step)
+        rollback_costs.push(std.perf.heap_allocs() - rb_before)
+        assert state.audio.rooms.len() == n && state.audio.portals.len() == n
+    }
+    // Exact 2-point scaling invariant: heap allocations do NOT scale with static audio tables.
+    assert forward_costs[0u64] == forward_costs[1u64]
+    assert rollback_costs[0u64] == rollback_costs[1u64]
+
+    // Verify full `duplicate()` parity (direct structural clone, zero snapshot/restore roundtrip).
+    let state = build_audio_scaling_state(200u64)
+    let snap_orig = pe_plugin.PluginState.snapshot(state)
+    let dup = state.duplicate()
+    assert pe_plugin.PluginState.snapshot(dup) == snap_orig
+    assert dup.audio.routes.map.len() == state.audio.routes.map.len()
+    assert dup.audio.compiled_rooms.len() == state.audio.compiled_rooms.len()
+
+    // Mutate `dup` independently and verify `state` is completely untouched.
+    let terrain = world.Terrain.flat(0.0f32)
+    let phys = world.Physics.default()
+    let poses = world.Poses.new()
+    let scene = AudioScene.from_world(terrain, phys, poses, AudioStageWeather.dry_void())
+    let cfg_args = jparse_str("{\"master\":0.25,\"speedMps\":500.0,\"environmentEnabled\":false}") catch { _ => jobj_empty() }
+    assert (try dup.audio.script_command("configure", cfg_args, 1u32, scene, .None, .None, .None, .None)).is_ok()
+    assert pe_plugin.PluginState.snapshot(state) == snap_orig
+
+    // Verify stepping + dirty config/portal mutation + rollback preserves exact state & outputs.
+    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut state)
+    let cfg_args2 = jparse_str("{\"master\":0.25,\"speedMps\":500.0,\"environmentEnabled\":false}") catch { _ => jobj_empty() }
+    assert (try staged.audio.script_command("configure", cfg_args2, 1u32, scene, .None, .None, .None, .None)).is_ok()
+    let portal_args = jparse_str("{\"id\":\"portal_0\",\"open\":true}") catch { _ => jobj_empty() }
+    assert (try staged.audio.script_command("setPortal", portal_args, 1u32, scene, .None, .None, .None, .None)).is_ok()
+    assert (try staged.audio.post_physics_tick(1u32, scene, .None, .None, .None, .None)).is_ok()
+    assert staged.audio.config.mix.master == 0.25f32
+    assert staged.audio.portal_open.get_view("portal_0") == .Some(true)
+
+    // Roll back aborted tick into `state`: all config scalars, portals, and snapshot bytes match verbatim!
+    world.PluginServices.take_tables(mut state, mut staged)
+    assert pe_plugin.PluginState.snapshot(state) == snap_orig
+    assert state.audio.config.mix.master == 1.0f32
+    assert state.audio.config.environment.enabled
+    assert state.audio.portal_open.get_view("portal_0") == .Some(false)
+    let .Some(p0) = state.audio.portals.get_view("portal_0") else { assert false; return }
+    assert !p0.open
 }

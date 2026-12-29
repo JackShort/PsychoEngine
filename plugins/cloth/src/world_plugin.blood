@@ -13,20 +13,7 @@ pub struct SimState {
 }
 
 pub fn SimState.duplicate(s: SimState) -> SimState {
-    let raw = pe_plugin.PluginState.snapshot(s.state)
-    let fresh = ClothState.default()
-    for i in 0u64..s.state.entity_poses.len() {
-        if s.state.entity_poses.key_at(i) is .Some(k) && s.state.entity_poses.val_at_view(i) is .Some(v) {
-            let _ = fresh.entity_poses.insert(k.to_owned(), EntityPose { translation: v.translation, rotation: v.rotation })
-        }
-    }
-    for i in 0u64..s.state.entity_records.len() {
-        if s.state.entity_records.key_at(i) is .Some(k) && s.state.entity_records.val_at_view(i) is .Some(v) {
-            let _ = fresh.entity_records.insert(k.to_owned(), v.clone_rec())
-        }
-    }
-    let _ = try pe_plugin.PluginState.restore(mut fresh, raw.view_of())
-    SimState { state: move fresh }
+    SimState { state: s.state.clone_state() }
 }
 
 @derive(Copy)
@@ -367,7 +354,15 @@ impl pe_plugin.PluginState for SimState {
     }
 }
 
-impl world.PluginServices for SimState {}
+impl world.PluginServices for SimState {
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState { state: s.state.copy_for_step() })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) {
+        s.state.receive_tables(mut from.state)
+    }
+}
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
@@ -484,8 +479,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     }
 
     fn command(
-        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain, _others: O,
-        mut physics: world.Physics, mut _poses: world.Poses,
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = if args_json.trim().is_empty() { jobj_empty() } else {
             std.json.Value.parse(args_json) catch {
@@ -493,6 +488,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
         }
         sync_world_physics_into_cloth(mut state.state.physics, physics)
+        if method == "attach" {
+            sync_world_poses_into_cloth(mut state.state.live_poses, poses)
+            sync_world_joints(mut state.state.pose_provider, state.state.entity_records, others)
+        }
         let res = try handle_cloth_command(mut state.state, method, args, at.tick)
         let impulses = std.mem.replace(mut state.state.physics.applied_impulses, Vec.new<(str, BodyAction)>())
         state.state.physics.world_physics = .None

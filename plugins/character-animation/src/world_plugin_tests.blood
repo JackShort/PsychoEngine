@@ -52,6 +52,25 @@ impl world.PluginSet for AnimWithObserver {
         }
     }
 
+    fn copy_without_tables(s: AnimWithObserver) -> AnimWithObserver {
+        AnimWithObserver {
+            anim: match s.anim { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
+            observed_joint_y: s.observed_joint_y.clone()
+        }
+    }
+
+    fn move_tables(mut s: AnimWithObserver, mut from: AnimWithObserver) {
+        if std.mem.replace(mut s.anim, Option<SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.anim, Option<SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.anim = .Some(move oth)
+            }
+            s.anim = .Some(move own)
+        }
+    }
+
     fn run(
         mut s: AnimWithObserver, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -296,4 +315,126 @@ test "anim_world_plugin_real_physics_puppet_ragdoll_actuation_and_recovery" {
         t11, terrain, run.state.play.physics, run.state.play.poses,
     ) else { assert false; return }
     assert json_num(parse_json_ok(ps_done), "mode") == 0.0
+}
+
+priv fn build_anim_scaling_state(n: u64) -> SimState {
+    let st = AnimationState.default()
+    st.world_seed = 1978u32
+    st.config.publish_poses = true
+    for i in 0u64..n {
+        let rig = RigComponent.default()
+        rig.joints = 8u32
+        for j in 0u64..8u64 {
+            let parent_f = if j == 0u64 { 0.0f32 } else { (j - 1u64).to_f32() }
+            rig.bind.push([0.0f32, j.to_f32() * 0.25f32, 0.0f32, parent_f])
+            rig.frame.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            rig.limits.push([0.0f32, 0.0f32, -1.0f32, 0.6f32])
+            rig.axis.push([0.0f32, 1.0f32, 0.0f32, 0.02f32])
+            rig.mirror.push(j.to_u32())
+        }
+        let _ = st.rigs.insert("rig_${i}", move rig)
+
+        let bank = MotionBankComponent.default()
+        bank.count = 1u32
+        let _ = st.motion_banks.insert("bank_${i}", move bank)
+
+        let mp = MotionPageComponent.default()
+        for s in 0u64..8u64 { mp.samples.push([s.to_f32(), i.to_f32(), 0.0f32, 1.0f32]) }
+        let _ = st.motion_pages.insert("page_${i}", move mp)
+
+        let lib = LibraryComponent.default()
+        lib.pages.push(.Some("page_${i}"))
+        let _ = st.libraries.insert("lib_${i}", move lib)
+
+        let sp = SpeechPageComponent.default()
+        for s in 0u64..4u64 { sp.frames.push([0.1f32, 0.2f32, 0.3f32, 0.4f32]) }
+        let _ = st.speech_pages.insert("sp_${i}", move sp)
+
+        let utt = UtteranceComponent.default()
+        utt.pages.push(.Some("sp_${i}"))
+        let _ = st.utterances.insert("utt_${i}", move utt)
+
+        let sty = AttentionStyleComponent.default()
+        sty.point = [i.to_f32(), 1.5f32, 0.0f32]
+        let _ = st.attention_styles.insert("style_${i}", move sty)
+
+        let ci = ContactIndexComponent.default()
+        ci.common.push(i.to_u32())
+        let _ = st.contact_indices.insert("ci_${i}", move ci)
+    }
+    let post = PostureComponent.default()
+    post.rig = .Some("rig_0")
+    let _ = st.postures.insert("hero", move post)
+    let authored = pe_codec.SortedMap.new<ActorPose>()
+    let _ = authored.insert("hero", ActorPose.identity())
+    st.seed_bind_poses(authored)
+    SimState { anim: move st }
+}
+
+test "anim_world_plugin_without_tables_scaling_rollback_and_duplicate_parity" {
+    let forward_costs = Vec.new<u64>()
+    let rollback_costs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let state = build_anim_scaling_state(n)
+        let before = std.perf.heap_allocs()
+        let .Some(step) = world.PluginServices.without_tables(state) else { assert false; return }
+        world.PluginServices.take_tables(mut step, mut state)
+        forward_costs.push(std.perf.heap_allocs() - before)
+
+        assert step.anim.rigs.len() == n
+        assert step.anim.motion_banks.len() == n
+        assert step.anim.motion_pages.len() == n
+        assert step.anim.libraries.len() == n
+        assert step.anim.speech_pages.len() == n
+        assert step.anim.utterances.len() == n
+        assert step.anim.attention_styles.len() == n
+        assert step.anim.contact_indices.len() == n
+        assert step.anim.postures.len() == 1u64
+
+        let rb_before = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut state, mut step)
+        rollback_costs.push(std.perf.heap_allocs() - rb_before)
+        assert state.anim.rigs.len() == n && state.anim.libraries.len() == n
+    }
+    // Exact 2-point scaling invariant: heap allocations do NOT scale with static animation tables.
+    assert forward_costs[0u64] == forward_costs[1u64]
+    assert rollback_costs[0u64] == rollback_costs[1u64]
+
+    // Verify full `duplicate()` parity (direct structural clone, zero PEAN snapshot/restore roundtrip).
+    let state = build_anim_scaling_state(200u64)
+    let snap_orig = pe_plugin.PluginState.snapshot(state)
+    let joint0_orig = world.PluginServices.joint(state, "hero", 0u32)
+    assert joint0_orig is .Some(_)
+    let dup = state.duplicate()
+    assert pe_plugin.PluginState.snapshot(dup) == snap_orig
+    assert world.PluginServices.joint(dup, "hero", 0u32) == joint0_orig
+
+    // Mutate `dup` via `writeComponent` and verify `state` is completely untouched.
+    let empty_phys = AnimPhysics.new()
+    let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+    assert (try dup.anim.script_command("writeComponent", "{\"entity\":\"rig_0\",\"component\":\"Rig\",\"patch\":{\"spine\":1}}", 1u32, empty_phys, empty_poses)).is_ok()
+    assert pe_plugin.PluginState.snapshot(state) == snap_orig
+
+    // Verify stepping + static `writeComponent` mutation + rollback preserves exact outputs bit-for-bit!
+    let .Some(staged) = world.PluginServices.without_tables(state) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut state)
+    assert (try staged.anim.script_command("writeComponent", "{\"entity\":\"rig_0\",\"component\":\"Rig\",\"patch\":{\"spine\":2}}", 1u32, empty_phys, empty_poses)).is_ok()
+    assert (try staged.anim.script_command("writeComponent", "{\"entity\":\"style_0\",\"component\":\"AttentionStyle\",\"patch\":{\"point\":[9,9,9]}}", 1u32, empty_phys, empty_poses)).is_ok()
+    let poses_mut = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_mut.insert("hero", AnimPresentation {
+        translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32], ik: Vec.new<AnimVisualIk>(), look: Vec.new<AnimVisualLook>(),
+    })
+    assert (try staged.anim.animation_world(1u32, DT_60HZ, 1978u32, empty_phys, AnimTerrain.flat(0.0f32), mut poses_mut)).is_ok()
+    let .Some(r0_staged) = staged.anim.rigs.get_view("rig_0") else { assert false; return }
+    assert r0_staged.spine == 2u32
+
+    // Roll back aborted tick into `state`: static tables & snapshot bytes match verbatim!
+    world.PluginServices.take_tables(mut state, mut staged)
+    assert pe_plugin.PluginState.snapshot(state) == snap_orig
+    assert world.PluginServices.joint(state, "hero", 0u32) == joint0_orig
+    let .Some(r0_after) = state.anim.rigs.get_view("rig_0") else { assert false; return }
+    assert r0_after.spine == 0u32
+    let .Some(st0_after) = state.anim.attention_styles.get_view("style_0") else { assert false; return }
+    assert st0_after.point[0u64] == 0.0f32
 }

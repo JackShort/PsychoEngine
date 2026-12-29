@@ -270,6 +270,24 @@ pub struct AudioState {
 
     // Compiler-checked `@world_coord` floating-origin anchor
     pub anchor: AudioWorldAnchor
+
+    // Transient table-sharing bookkeeping for O(1) `without_tables` / `take_tables` (never serialized)
+    pub tables_omitted: bool = false
+    pub saved_had_acoustics: bool = false
+    pub saved_speed_mps: f32 = 343.0f32
+    pub rooms_omitted: bool = false
+    pub rooms_dirty: bool = false
+    pub zones_omitted: bool = false
+    pub zones_dirty: bool = false
+    pub portals_omitted: bool = false
+    pub portals_dirty: bool = false
+    pub portal_open_omitted: bool = false
+    pub portal_open_dirty: bool = false
+    pub portal_open_gen: u64 = 0u64
+    pub initial_portal_open: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    pub initial_room_centers: pe_codec.SortedMap<Option<[f32; 3]>> = pe_codec.SortedMap.new<Option<[f32; 3]>>()
+    pub initial_zone_centers: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    pub initial_portal_ats: pe_codec.SortedMap<[f32; 3]> = pe_codec.SortedMap.new<[f32; 3]>()
 }
 
 pub fn AudioState.default() -> AudioState {
@@ -306,6 +324,369 @@ pub fn AudioState.rebuild_derived(mut s: AudioState) {
     s.ir_presets = move irs
     s.has_algo = ha
     s.routes = move rt
+}
+
+priv fn clone_rooms_map(m: pe_codec.SortedMap<RoomConfig>) -> pe_codec.SortedMap<RoomConfig> {
+    if m.is_empty() { return pe_codec.SortedMap.new<RoomConfig>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<RoomConfig>(m.len())
+    for i in 0u64..m.len() { vals.push(m.val(i).clone_r()) }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_portals_map(m: pe_codec.SortedMap<PortalConfig>) -> pe_codec.SortedMap<PortalConfig> {
+    if m.is_empty() { return pe_codec.SortedMap.new<PortalConfig>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<PortalConfig>(m.len())
+    for i in 0u64..m.len() { vals.push(m.val(i).clone_p()) }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_barriers_map(m: pe_codec.SortedMap<BarrierMaterial>) -> pe_codec.SortedMap<BarrierMaterial> {
+    if m.is_empty() { return pe_codec.SortedMap.new<BarrierMaterial>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<BarrierMaterial>(m.len())
+    for i in 0u64..m.len() {
+        let b = m.val(i)
+        vals.push(BarrierMaterial { loss_db: b.loss_db, cutoff_hz: b.cutoff_hz })
+    }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_emitters_map(m: pe_codec.SortedMap<EmitterRuntime>) -> pe_codec.SortedMap<EmitterRuntime> {
+    if m.is_empty() { return pe_codec.SortedMap.new<EmitterRuntime>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<EmitterRuntime>(m.len())
+    for i in 0u64..m.len() { vals.push(m.val(i).clone_rt()) }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_zones_vec(xs: [AcousticZoneConfig]) -> Vec<AcousticZoneConfig> {
+    if xs.is_empty() { return Vec.new<AcousticZoneConfig>() }
+    let out = Vec.with_capacity<AcousticZoneConfig>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone_z()) }
+    out
+}
+
+priv fn clone_cues_map(m: pe_codec.SortedMap<ActiveCueState>) -> pe_codec.SortedMap<ActiveCueState> {
+    if m.is_empty() { return pe_codec.SortedMap.new<ActiveCueState>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<ActiveCueState>(m.len())
+    for i in 0u64..m.len() { vals.push(m.val(i).clone_c()) }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_compiled_rooms_map(m: pe_codec.SortedMap<CompiledRoom>) -> pe_codec.SortedMap<CompiledRoom> {
+    if m.is_empty() { return pe_codec.SortedMap.new<CompiledRoom>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<CompiledRoom>(m.len())
+    for i in 0u64..m.len() { vals.push(m.val(i).clone_cr()) }
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
+}
+
+priv fn clone_commands_vec(xs: [AudioCommand]) -> Vec<AudioCommand> {
+    if xs.is_empty() { return Vec.new<AudioCommand>() }
+    let out = Vec.with_capacity<AudioCommand>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone_cmd()) }
+    out
+}
+
+priv fn clone_bool_map(m: pe_codec.SortedMap<bool>) -> pe_codec.SortedMap<bool> {
+    if m.is_empty() { return pe_codec.SortedMap.new<bool>() }
+    m.clone_map()
+}
+
+priv fn clone_f32_map(m: pe_codec.SortedMap<f32>) -> pe_codec.SortedMap<f32> {
+    if m.is_empty() { return pe_codec.SortedMap.new<f32>() }
+    m.clone_map()
+}
+
+priv fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+    if m.is_empty() { return pe_codec.SortedMap.new<str>() }
+    m.clone_map()
+}
+
+priv fn clone_opt_v3_map(m: pe_codec.SortedMap<Option<[f32; 3]>>) -> pe_codec.SortedMap<Option<[f32; 3]>> {
+    if m.is_empty() { return pe_codec.SortedMap.new<Option<[f32; 3]>>() }
+    m.clone_map()
+}
+
+priv fn clone_v3_map(m: pe_codec.SortedMap<[f32; 3]>) -> pe_codec.SortedMap<[f32; 3]> {
+    if m.is_empty() { return pe_codec.SortedMap.new<[f32; 3]>() }
+    m.clone_map()
+}
+
+priv fn clone_v3_vec(xs: [[f32; 3]]) -> Vec<[f32; 3]> {
+    if xs.is_empty() { return Vec.new<[f32; 3]>() }
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn AudioState.mark_portal_open_dirty(mut s: AudioState) {
+    if !s.portal_open_dirty {
+        s.initial_portal_open = clone_bool_map(s.portal_open)
+        s.portal_open_dirty = true
+    }
+    s.portal_open_gen += 1u64
+}
+
+priv fn AudioState.mark_rooms_zones_dirty(mut s: AudioState) {
+    if !s.rooms_dirty {
+        let rkeys = s.rooms.keys_cloned()
+        let rvals = Vec.with_capacity<Option<[f32; 3]>>(s.rooms.len())
+        for i in 0u64..s.rooms.len() { rvals.push(s.rooms.val(i).center) }
+        s.initial_room_centers = pe_codec.SortedMap.from_sorted(move rkeys, move rvals)
+        s.rooms_dirty = true
+    }
+    if !s.zones_dirty {
+        let zs = Vec.with_capacity<[f32; 3]>(s.zones.len())
+        for i in 0u64..s.zones.len() { zs.push(s.zones[i].center) }
+        s.initial_zone_centers = move zs
+        s.zones_dirty = true
+    }
+}
+
+priv fn AudioState.mark_portals_pos_dirty(mut s: AudioState) {
+    if !s.portals_dirty {
+        let pkeys = s.portals.keys_cloned()
+        let pvals = Vec.with_capacity<[f32; 3]>(s.portals.len())
+        for i in 0u64..s.portals.len() { pvals.push(s.portals.val(i).at) }
+        s.initial_portal_ats = pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
+        s.portals_dirty = true
+    }
+}
+
+/// Complete independent structural clone of `AudioState` (zero snapshot/restore, zero JSON re-parsing,
+/// zero Dijkstra route recomputation). Preserves every field bit-for-bit.
+pub fn AudioState.clone_state(s: AudioState) -> AudioState {
+    AudioState {
+        tick: s.tick
+        world_seed: s.world_seed
+        next_start_id: s.next_start_id
+        config: s.config.clone_cfg()
+        listener: s.listener.clone_l()
+        listener_auto_room: s.listener_auto_room
+        score: match s.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+        rooms: clone_rooms_map(s.rooms)
+        portals: clone_portals_map(s.portals)
+        portal_open: clone_bool_map(s.portal_open)
+        barriers: clone_barriers_map(s.barriers)
+        emitters: clone_emitters_map(s.emitters)
+        zones: clone_zones_vec(s.zones.view_of())
+        zone_entities: clone_str_map(s.zone_entities)
+        portal_entities: clone_str_map(s.portal_entities)
+        parameters: clone_f32_map(s.parameters)
+        active_cues: clone_cues_map(s.active_cues)
+        last_zone_eval: s.last_zone_eval.clone_ev()
+        environment: s.environment.clone_env()
+        last_commands: clone_commands_vec(s.last_commands.view_of())
+        tick_queries: s.tick_queries
+        total_queries: s.total_queries
+        total_commands: s.total_commands
+        stepped_this_tick: s.stepped_this_tick
+        routes: s.routes.clone_routes()
+        compiled_rooms: clone_compiled_rooms_map(s.compiled_rooms)
+        ir_presets: if s.ir_presets.is_empty() { Vec.new<str>() } else { s.ir_presets.clone() }
+        has_algo: s.has_algo
+        anchor: s.anchor.clone_anchor()
+        tables_omitted: s.tables_omitted
+        saved_had_acoustics: s.saved_had_acoustics
+        saved_speed_mps: s.saved_speed_mps
+        rooms_omitted: s.rooms_omitted
+        rooms_dirty: s.rooms_dirty
+        zones_omitted: s.zones_omitted
+        zones_dirty: s.zones_dirty
+        portals_omitted: s.portals_omitted
+        portals_dirty: s.portals_dirty
+        portal_open_omitted: s.portal_open_omitted
+        portal_open_dirty: s.portal_open_dirty
+        portal_open_gen: s.portal_open_gen
+        initial_portal_open: clone_bool_map(s.initial_portal_open)
+        initial_room_centers: clone_opt_v3_map(s.initial_room_centers)
+        initial_zone_centers: clone_v3_vec(s.initial_zone_centers.view_of())
+        initial_portal_ats: clone_v3_map(s.initial_portal_ats)
+    }
+}
+
+/// Copies only per-tick mutable state for `world.PluginServices.without_tables`, omitting immutable
+/// `config` tables, `barriers`, `zone_entities`, `portal_entities`, `routes`, `compiled_rooms`,
+/// `ir_presets`, `anchor`, and clean `rooms`/`zones`/`portals`/`portal_open` so `receive_tables`
+/// can transfer them in O(1) via swap.
+pub fn AudioState.copy_for_step(s: AudioState) -> AudioState {
+    let light_cfg = AudioPluginConfig.default()
+    light_cfg.enabled = s.config.enabled
+    light_cfg.mix = s.config.mix
+    light_cfg.environment = s.config.environment
+    let had_ac = if s.tables_omitted { s.saved_had_acoustics } else { s.config.acoustics.is_some() }
+    let spd = if s.tables_omitted {
+        s.saved_speed_mps
+    } else {
+        match s.config.acoustics { .Some(a) => a.speed_mps, .None => 343.0f32 }
+    }
+    let omit_rooms = !s.rooms_dirty || s.rooms_omitted
+    let omit_zones = !s.zones_dirty || s.zones_omitted
+    let omit_portals = !s.portals_dirty || s.portals_omitted
+    let omit_portal_open = !s.portal_open_dirty || s.portal_open_omitted
+    AudioState {
+        tick: s.tick
+        world_seed: s.world_seed
+        next_start_id: s.next_start_id
+        config: move light_cfg
+        listener: s.listener.clone_l()
+        listener_auto_room: s.listener_auto_room
+        score: match s.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+        rooms: if omit_rooms { pe_codec.SortedMap.new<RoomConfig>() } else { clone_rooms_map(s.rooms) }
+        portals: if omit_portals { pe_codec.SortedMap.new<PortalConfig>() } else { clone_portals_map(s.portals) }
+        portal_open: if omit_portal_open { pe_codec.SortedMap.new<bool>() } else { clone_bool_map(s.portal_open) }
+        barriers: pe_codec.SortedMap.new<BarrierMaterial>()
+        emitters: clone_emitters_map(s.emitters)
+        zones: if omit_zones { Vec.new<AcousticZoneConfig>() } else { clone_zones_vec(s.zones.view_of()) }
+        zone_entities: pe_codec.SortedMap.new<str>()
+        portal_entities: pe_codec.SortedMap.new<str>()
+        parameters: clone_f32_map(s.parameters)
+        active_cues: clone_cues_map(s.active_cues)
+        last_zone_eval: s.last_zone_eval.clone_ev()
+        environment: s.environment.clone_env()
+        last_commands: clone_commands_vec(s.last_commands.view_of())
+        tick_queries: s.tick_queries
+        total_queries: s.total_queries
+        total_commands: s.total_commands
+        stepped_this_tick: s.stepped_this_tick
+        routes: Routes.empty()
+        compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>()
+        ir_presets: Vec.new<str>()
+        has_algo: s.has_algo
+        anchor: AudioWorldAnchor.zero()
+        tables_omitted: true
+        saved_had_acoustics: had_ac
+        saved_speed_mps: spd
+        rooms_omitted: omit_rooms
+        rooms_dirty: s.rooms_dirty
+        zones_omitted: omit_zones
+        zones_dirty: s.zones_dirty
+        portals_omitted: omit_portals
+        portals_dirty: s.portals_dirty
+        portal_open_omitted: omit_portal_open
+        portal_open_dirty: s.portal_open_dirty
+        portal_open_gen: s.portal_open_gen
+        initial_portal_open: pe_codec.SortedMap.new<bool>()
+        initial_room_centers: pe_codec.SortedMap.new<Option<[f32; 3]>>()
+        initial_zone_centers: Vec.new<[f32; 3]>()
+        initial_portal_ats: pe_codec.SortedMap.new<[f32; 3]>()
+    }
+}
+
+/// Transfers static/clean tables in O(1) via `std.mem.swap` between a staged/checkpointed
+/// `AudioState` and its predecessor, restoring clean pre-mutation state on rollback or rewind.
+pub fn AudioState.receive_tables(mut dst: AudioState, mut src: AudioState) {
+    if dst.tables_omitted && !src.tables_omitted {
+        let dst_enabled = dst.config.enabled
+        let dst_mix = dst.config.mix
+        let dst_env = dst.config.environment
+        let dst_had_ac = dst.saved_had_acoustics
+        let dst_spd = dst.saved_speed_mps
+
+        let src_enabled = src.config.enabled
+        let src_mix = src.config.mix
+        let src_env = src.config.environment
+        let src_had_ac = src.config.acoustics.is_some()
+        let src_spd = match src.config.acoustics { .Some(a) => a.speed_mps, .None => 343.0f32 }
+
+        std.mem.swap(mut dst.config, mut src.config)
+        dst.config.enabled = dst_enabled
+        dst.config.mix = dst_mix
+        dst.config.environment = dst_env
+        if !dst_had_ac {
+            dst.config.acoustics = .None
+        } else if std.mem.take(mut dst.config.acoustics) is .Some(ac) {
+            ac.speed_mps = dst_spd
+            dst.config.acoustics = .Some(move ac)
+        }
+
+        src.config.enabled = src_enabled
+        src.config.mix = src_mix
+        src.config.environment = src_env
+        src.saved_had_acoustics = src_had_ac
+        src.saved_speed_mps = src_spd
+
+        std.mem.swap(mut dst.barriers, mut src.barriers)
+        std.mem.swap(mut dst.zone_entities, mut src.zone_entities)
+        std.mem.swap(mut dst.portal_entities, mut src.portal_entities)
+        std.mem.swap(mut dst.routes, mut src.routes)
+        std.mem.swap(mut dst.compiled_rooms, mut src.compiled_rooms)
+        std.mem.swap(mut dst.ir_presets, mut src.ir_presets)
+        std.mem.swap(mut dst.initial_portal_open, mut src.initial_portal_open)
+        std.mem.swap(mut dst.initial_room_centers, mut src.initial_room_centers)
+        std.mem.swap(mut dst.initial_zone_centers, mut src.initial_zone_centers)
+        std.mem.swap(mut dst.initial_portal_ats, mut src.initial_portal_ats)
+
+        dst.tables_omitted = false
+        src.tables_omitted = true
+    }
+
+    if dst.rooms_omitted && !src.rooms_omitted {
+        std.mem.swap(mut dst.rooms, mut src.rooms)
+        dst.rooms_omitted = false
+        src.rooms_omitted = true
+        if !dst.rooms_dirty && src.rooms_dirty {
+            for i in 0u64..dst.rooms.len() {
+                if dst.rooms.key_at(i) is .Some(rk) {
+                    if dst.initial_room_centers.get_view(rk) is .Some(orig_c) {
+                        let c_val = orig_c
+                        dst.rooms.with_val_mut(i, |mut r: RoomConfig| { r.center = c_val })
+                    }
+                }
+            }
+        }
+    }
+
+    if dst.zones_omitted && !src.zones_omitted {
+        std.mem.swap(mut dst.zones, mut src.zones)
+        dst.zones_omitted = false
+        src.zones_omitted = true
+        if !dst.zones_dirty && src.zones_dirty {
+            let lim = if dst.zones.len() < dst.initial_zone_centers.len() { dst.zones.len() } else { dst.initial_zone_centers.len() }
+            for i in 0u64..lim {
+                dst.zones[i].center = dst.initial_zone_centers[i]
+            }
+        }
+    }
+
+    if dst.portal_open_omitted && !src.portal_open_omitted {
+        std.mem.swap(mut dst.portal_open, mut src.portal_open)
+        dst.portal_open_omitted = false
+        src.portal_open_omitted = true
+        if !dst.portal_open_dirty && src.portal_open_dirty {
+            dst.portal_open = clone_bool_map(dst.initial_portal_open)
+        }
+    }
+
+    if dst.portals_omitted && !src.portals_omitted {
+        std.mem.swap(mut dst.portals, mut src.portals)
+        dst.portals_omitted = false
+        src.portals_omitted = true
+        if !dst.portals_dirty && src.portals_dirty {
+            for i in 0u64..dst.portals.len() {
+                if dst.portals.key_at(i) is .Some(pk) {
+                    if dst.initial_portal_ats.get_view(pk) is .Some(orig_at) {
+                        let at_val = orig_at
+                        dst.portals.with_val_mut(i, |mut p: PortalConfig| { p.at = at_val })
+                    }
+                }
+            }
+        }
+        if dst.portal_open_gen != src.portal_open_gen {
+            for i in 0u64..dst.portals.len() {
+                if dst.portals.key_at(i) is .Some(pk) {
+                    if dst.portal_open.get_view(pk) is .Some(ov) {
+                        let open_val = ov
+                        dst.portals.with_val_mut(i, |mut p: PortalConfig| { p.open = open_val })
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn AudioState.effective_acoustics(s: AudioState) -> AcousticsConfig {
@@ -557,6 +938,8 @@ pub fn AudioState.sync_anchor(mut s: AudioState) {
 /// `@world_coord` (`std.WorldCoord.shift_frame`), matching `sim.rs::AudioState::shift` bit-for-bit!
 @deterministic
 pub fn AudioState.shift(mut s: AudioState, delta: [f32; 3]) {
+    if !s.rooms.is_empty() || !s.zones.is_empty() { s.mark_rooms_zones_dirty() }
+    if !s.portals.is_empty() { s.mark_portals_pos_dirty() }
     s.sync_anchor()
     // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
     let neg = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
@@ -658,23 +1041,29 @@ pub fn AudioState.refresh_entity_poses(mut s: AudioState, scene: AudioScene) {
         let zid = s.zones[i].id.clone()
         if s.zone_entities.get_view(zid) is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
             let t = pose.translation
-            let z = s.zones[i].clone_z()
-            z.center = t
-            s.zones[i] = move z
-            if s.rooms.remove(zid) is .Some(r) {
-                r.center = .Some(t)
-                let _ = s.rooms.insert(zid.clone(), move r)
+            let cur = s.zones[i].center
+            if cur[0u64] != t[0u64] || cur[1u64] != t[1u64] || cur[2u64] != t[2u64] {
+                s.mark_rooms_zones_dirty()
+                s.zones[i].center = t
+                if s.rooms.index_of(zid) is .Some(ridx) {
+                    s.rooms.with_val_mut(ridx, |mut r: RoomConfig| { r.center = .Some(t) })
+                }
             }
         }
     }
-    let pkeys = s.portal_entities.keys_cloned()
-    for i in 0u64..pkeys.len() {
-        let pid = pkeys[i]
-        if s.portal_entities.get_view(pid) is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
-            let t = pose.translation
-            if s.portals.remove(pid) is .Some(p) {
-                p.at = t
-                let _ = s.portals.insert(pid.clone(), move p)
+    if !s.portal_entities.is_empty() {
+        let pkeys = s.portal_entities.keys_cloned()
+        for i in 0u64..pkeys.len() {
+            let pid = pkeys[i]
+            if s.portal_entities.get_view(pid) is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
+                let t = pose.translation
+                if s.portals.index_of(pid) is .Some(pidx) {
+                    let cur = s.portals.val(pidx).at
+                    if cur[0u64] != t[0u64] || cur[1u64] != t[1u64] || cur[2u64] != t[2u64] {
+                        s.mark_portals_pos_dirty()
+                        s.portals.with_val_mut(pidx, |mut p: PortalConfig| { p.at = t })
+                    }
+                }
             }
         }
     }
@@ -1019,10 +1408,13 @@ pub fn AudioState.script_command(
         let .Some(ov) = jget(args, "open") else { fail audio_err("audio.setPortal requires boolean open") }
         let .Some(open) = jas_bool(ov) else { fail audio_err("audio.setPortal requires boolean open") }
         if !s.portals.contains(id) { fail audio_err("unknown audio portal ${id}") }
-        let _ = s.portal_open.insert(id.clone(), open)
-        if s.portals.remove(id) is .Some(p) {
-            p.open = open
-            let _ = s.portals.insert(id.clone(), move p)
+        let was_open = match s.portal_open.get_view(id) { .Some(v) => v, .None => !open }
+        if was_open != open {
+            s.mark_portal_open_dirty()
+            let _ = s.portal_open.insert(id.clone(), open)
+            if s.portals.index_of(id) is .Some(pidx) {
+                s.portals.with_val_mut(pidx, |mut p: PortalConfig| { p.open = open })
+            }
         }
         return accepted_json()
     }
@@ -1195,9 +1587,14 @@ pub fn AudioState.script_command(
                 let .Some(open) = jas_bool(pvs[i]) else { fail audio_err("invalid portal update for ${pid}") }
                 if !s.portals.contains(pid) { fail audio_err("unknown portal ${pid}") }
                 let was = match s.portal_open.get_view(pid) { .Some(v) => v, .None => !open }
-                if was != open { changed = true }
-                let _ = s.portal_open.insert(pid.clone(), open)
-                if s.portals.remove(pid) is .Some(p) { p.open = open; let _ = s.portals.insert(pid.clone(), move p) }
+                if was != open {
+                    changed = true
+                    s.mark_portal_open_dirty()
+                    let _ = s.portal_open.insert(pid.clone(), open)
+                    if s.portals.index_of(pid) is .Some(pidx) {
+                        s.portals.with_val_mut(pidx, |mut p: PortalConfig| { p.open = open })
+                    }
+                }
             }
         }
         let emitter_reqs = pe_codec.SortedMap.new<EmitterStepRequest>()

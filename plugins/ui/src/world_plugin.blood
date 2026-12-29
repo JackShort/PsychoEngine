@@ -85,19 +85,18 @@ pub struct SimState {
     pub session: Option<UiReplaySession>
     pub world_panels: pe_codec.SortedMap<WorldPanelState>
     pub anchor: UiWorldAnchor
+    pub tables_omitted: bool = false
 }
 
 @derive(Copy)
 pub struct Sim<O> {}
 
 priv fn clone_world_panels(m: pe_codec.SortedMap<WorldPanelState>) -> pe_codec.SortedMap<WorldPanelState> {
-    let out = pe_codec.SortedMap.with_capacity<WorldPanelState>(m.len())
-    for i in 0u64..m.len() {
-        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
-            let _ = out.insert(k.to_owned(), v.clone_panel())
-        }
-    }
-    out
+    if m.is_empty() { return pe_codec.SortedMap.new<WorldPanelState>() }
+    let ks = m.keys_cloned()
+    let vs = Vec.with_capacity<WorldPanelState>(m.len())
+    for i in 0u64..m.len() { vs.push(m.val(i).clone_panel()) }
+    pe_codec.SortedMap.from_sorted(move ks, move vs)
 }
 
 priv fn rebuild_session_for(
@@ -132,29 +131,15 @@ pub fn SimState.sync_anchor(mut s: SimState) {
 }
 
 pub fn SimState.duplicate(s: SimState) -> SimState {
-    let ui_copy = s.ui.clone_state()
-    let sess = rebuild_session_for(ui_copy.clone_state(), s.source_json, s.viewport_size)
-    if std.mem.replace(mut sess, Option<UiReplaySession>.None) is .Some(taken) {
-        let live = move taken
-        if s.session is .Some(orig) {
-            live.router = orig.router.clone_r()
-            live.time_ms = orig.time_ms
-            live.projection = orig.projection
-            for i in 0u64..orig.commands.len() {
-                live.commands.push(orig.commands[i].clone_cmd())
-            }
-            let _ = try live.update(live.time_ms)
-        }
-        sess = .Some(move live)
-    }
     SimState {
-        ui: move ui_copy
+        ui: s.ui.clone_state()
         source_json: s.source_json.clone()
         controls_json: s.controls_json.clone()
         viewport_size: s.viewport_size
-        session: move sess
+        session: match s.session { .Some(orig) => .Some(orig.clone_session()), .None => .None }
         world_panels: clone_world_panels(s.world_panels)
         anchor: s.anchor.clone_anchor()
+        tables_omitted: s.tables_omitted
     }
 }
 
@@ -377,7 +362,38 @@ impl pe_plugin.PluginState for SimState {
     }
 }
 
-impl world.PluginServices for SimState {}
+impl world.PluginServices for SimState {
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState {
+            ui: s.ui.clone_state()
+            source_json: ""
+            controls_json: ""
+            viewport_size: s.viewport_size
+            session: match s.session { .Some(orig) => .Some(orig.copy_for_step()), .None => .None }
+            world_panels: clone_world_panels(s.world_panels)
+            anchor: UiWorldAnchor.zero()
+            tables_omitted: true
+        })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) {
+        if s.tables_omitted && !from.tables_omitted {
+            std.mem.swap(mut s.source_json, mut from.source_json)
+            std.mem.swap(mut s.controls_json, mut from.controls_json)
+            s.tables_omitted = false
+            from.tables_omitted = true
+        }
+        if std.mem.replace(mut s.session, Option<UiReplaySession>.None) is .Some(dst_s) {
+            let own = move dst_s
+            if std.mem.replace(mut from.session, Option<UiReplaySession>.None) is .Some(src_s) {
+                let oth = move src_s
+                own.receive_tables(mut oth)
+                from.session = .Some(move oth)
+            }
+            s.session = .Some(move own)
+        }
+    }
+}
 
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { UI_PLUGIN_ID.clone() }
