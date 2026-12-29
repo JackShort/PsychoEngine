@@ -661,3 +661,222 @@ test "upload budget: Behind occlusion static-scene upload attribution and ceilin
         )
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4. Camera-Orbit Static City & 24k-Entity 1T vs 4T Inst Prepare Benchmark
+// ---------------------------------------------------------------------------
+
+priv fn build_dense_city_painter(
+    static_count: u64,
+    moving_count: u64,
+    mut k: Keeper,
+) -> (Painter, Picture, pe_codec.SortedMap<str>) fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+    let mesh = budget_box_mesh()
+    let p = budget_picture(320u32, 180u32, Models.none())
+    p.lens.eye = pe_math.Vec3.new(0.0f32, 42.0f32, 85.0f32)
+    p.lens.target = pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+    let painter = Painter.new(mut k, p, PainterOptions { smooth: .Tsr })?
+
+    let model_count: u64 = 16u64
+    let dm = Vec.with_capacity<DrawModel>(model_count)
+    for m in 0u64..model_count {
+        let piece = ModelPiece {
+            first: (m * 36u64).to_u32()
+            count: 36u32
+            rest: PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        }
+        let d = DrawModel.of([piece])
+        d.base = .Some(0u32)
+        dm.push(move d)
+    }
+
+    let total = static_count + moving_count
+    let actors = Vec.with_capacity<SceneActor>(total)
+    let cols: u64 = 160u64
+    for i in 0u64..total {
+        let col = (i % cols).to_f32() - (cols.to_f32() * 0.5f32)
+        let row = (i / cols).to_f32() - ((total / cols).to_f32() * 0.5f32)
+        let model = (i % model_count).to_u32()
+        let tint = pe_math.Vec3.new(0.45f32 + (i % 5u64).to_f32() * 0.1f32, 0.55f32, 0.65f32)
+        let part = ActorPart.new(model, pe_math.Mat4.identity(), [PiecePaint { color: tint }])
+        part.casts = true
+        let actor = SceneActor.new((i + 1u64).to_u32(), [move part])
+        actor.fallback = pe_math.Mat4.from_translation(pe_math.Vec3.new(col * 1.4f32, 0.5f32, row * 1.4f32))
+        if i >= static_count {
+            actor.state = .Some((i - static_count).to_u32())
+        }
+        actors.push(move actor)
+    }
+
+    let lists = InstanceLists.new(move dm, move actors)
+    let geom = ModelGeometry {
+        vertices: k.filled(.Geometry, "city verts", gpu.BUF_STORAGE, Vec.filled<u8>(mesh.vertices.len() * 48u64, 0u8).view_of())?
+        indices: k.filled(.Geometry, "city idxs", gpu.BUF_INDEX | gpu.BUF_STORAGE, Vec.filled<u8>(model_count * 36u64 * 4u64, 0u8).view_of())?
+        joints: k.buffer(.Geometry, "city joints", 128u64, gpu.BUF_STORAGE)?
+        deltas: k.buffer(.Geometry, "city deltas", 4096u64, gpu.BUF_STORAGE)?
+    }
+    painter.follow_models(mut k, move lists, geom, total)?
+    let states = Vec.with_capacity<ActorState>(moving_count)
+    for m in 0u64..moving_count {
+        let i = static_count + m
+        let col = (i % cols).to_f32() - (cols.to_f32() * 0.5f32)
+        let row = (i / cols).to_f32() - ((total / cols).to_f32() * 0.5f32)
+        states.push(ActorState {
+            known: true
+            visible: true
+            translation: pe_math.Vec3.new(col * 1.4f32, 0.5f32, row * 1.4f32)
+        })
+    }
+    painter.scene[0u64].states = move states
+
+    let labels = pe_codec.SortedMap.new<str>()
+    let _ = attribute_uploads(k.dev.stream, mut labels)
+    (move painter, move p, move labels)
+}
+
+test "upload budget: camera-orbit static-city zero instance churn and zone-1 moving bound" {
+    let static_count: u64 = 4_096u64
+    let moving_count: u64 = 256u64
+    let k = Keeper.new(320u32, 180u32, 1u64 << 30u64)
+    let (painter, p, labels) = build_dense_city_painter(static_count, moving_count, mut k)?
+
+    // Frame 0 (cold) + warmup frames 1..2 so static prop slots & sun caches settle.
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true, jitter: true })?
+    let f0 = attribute_uploads(k.dev.stream, mut labels)
+    let full_pool_bytes = painter.scene[0u64].lists.stable_slots * OBJECT_BYTES
+    assert_budget(
+        f0.bytes_for("visual instances") <= full_pool_bytes + SENT_BLOCK,
+        "cold frame 0 exceeded stable pool size: ${f0.bytes_for("visual instances")}B > ${full_pool_bytes}B",
+    )
+    for w in 1u64..3u64 {
+        k.sent(w + 1u64)
+        k.finished(w)
+        let ang = w.to_f32() * 0.02f32
+        p.lens.eye = pe_math.Vec3.new(85.0f32 * std.f32.sin(ang), 42.0f32, 85.0f32 * std.f32.cos(ang))
+        p.lens.seconds = w.to_f32() / 60.0f32
+        let _ = painter.draw(mut k, p, Onset { cut: false, jitter: true })?
+        let _ = attribute_uploads(k.dev.stream, mut labels)
+    }
+
+    // Frames 3..10: orbiting camera over static city MUST upload 0 B to `visual instances`
+    // and only compact 4-byte `visual draw ids` with zero GPU buffer reallocations!
+    for f in 0u64..8u64 {
+        let fid = 3u64 + f
+        k.sent(fid + 1u64)
+        k.finished(fid)
+        let ang = fid.to_f32() * 0.04f32
+        p.lens.eye = pe_math.Vec3.new(85.0f32 * std.f32.sin(ang), 42.0f32, 85.0f32 * std.f32.cos(ang))
+        p.lens.seconds = fid.to_f32() / 60.0f32
+        let _ = painter.draw(mut k, p, Onset { cut: false, jitter: true })?
+        let st = attribute_uploads(k.dev.stream, mut labels)
+        assert_budget(
+            st.buffers_created == 0u64,
+            "orbit frame ${fid} unexpectedly allocated ${st.buffers_created} GPU buffers",
+        )
+        assert_budget(
+            st.bytes_for("visual instances") == 0u64,
+            "orbit frame ${fid} churned ${st.bytes_for("visual instances")}B to visual instances (expected 0B): ${st.format_top(6u64)}",
+        )
+        let id_ceiling = painter.scene[0u64].lists.draw_ids.len() * 4u64 + 1024u64
+        assert_budget(
+            st.bytes_for("visual draw ids") <= id_ceiling,
+            "orbit frame ${fid} draw ids ${st.bytes_for("visual draw ids")}B exceeded ceiling ${id_ceiling}B",
+        )
+        assert_budget(
+            st.total_bytes * 10u64 < full_pool_bytes,
+            "orbit frame ${fid} total upload ${st.total_bytes}B >= 10% of ${full_pool_bytes}B pool: ${st.format_top(6u64)}",
+        )
+    }
+
+    // Frames 11..14: orbiting camera + ALL Zone-1 moving units translating.
+    // Zone-0 static slots must stay untouched (visual instances upload <= Zone-1 blocks only!).
+    let zone1_blocks = (moving_count + OBJECTS_PER_BLOCK - 1u64) / OBJECTS_PER_BLOCK
+    let zone1_ceiling = zone1_blocks * SENT_BLOCK
+    for f in 0u64..4u64 {
+        let fid = 11u64 + f
+        k.sent(fid + 1u64)
+        k.finished(fid)
+        for m in 0u64..moving_count {
+            painter.scene[0u64].states[m].translation.x += 0.05f32
+        }
+        let ang = fid.to_f32() * 0.04f32
+        p.lens.eye = pe_math.Vec3.new(85.0f32 * std.f32.sin(ang), 42.0f32, 85.0f32 * std.f32.cos(ang))
+        p.lens.seconds = fid.to_f32() / 60.0f32
+        let _ = painter.draw(mut k, p, Onset { cut: false, jitter: true })?
+        let st = attribute_uploads(k.dev.stream, mut labels)
+        let inst = st.bytes_for("visual instances")
+        assert_budget(inst > 0u64, "moving frame ${fid} uploaded 0B to visual instances")
+        assert_budget(
+            inst <= zone1_ceiling,
+            "moving frame ${fid} uploaded ${inst}B > Zone-1 ceiling ${zone1_ceiling}B (Zone-0 leaked): ${st.format_top(6u64)}",
+        )
+    }
+}
+
+test "upload budget: 1T vs 4T bit-exact Inst prepare, render_sort_u64, and CommandStream parity" {
+    // 1. Verify deterministic `render_sort_u64` parity across 1T, 2T, 4T, and 8T above parallel threshold.
+    let n_keys: u64 = 40_000u64
+    let base_keys = Vec.with_capacity<u64>(n_keys)
+    let rng: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for i in 0u64..n_keys {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        base_keys.push(((rng >> 32u64) << 32u64) | i)
+    }
+    let ref_keys = base_keys.clone()
+    let scratch: Vec<u64> = []
+    std.sync.SimPool.with_threads<()>(1u64, || { render_sort_u64(mut ref_keys, mut scratch) })
+    for threads in [2u64, 4u64, 8u64] {
+        let got = base_keys.clone()
+        let sc: Vec<u64> = []
+        std.sync.SimPool.with_threads<()>(threads, || { render_sort_u64(mut got, mut sc) })
+        assert got.len() == ref_keys.len()
+        for i in 0u64..n_keys { assert got[i] == ref_keys[i] }
+    }
+
+    // 2. Verify full Painter.draw 1T vs 4T bit-exact parity on CommandStream, instances, draw_ids, and shadow draws.
+    let static_count: u64 = 2_048u64
+    let moving_count: u64 = 256u64
+    let k1 = Keeper.new(320u32, 180u32, 1u64 << 30u64)
+    let k4 = Keeper.new(320u32, 180u32, 1u64 << 30u64)
+    let (p1, pic1, _) = build_dense_city_painter(static_count, moving_count, mut k1)?
+    let (p4, pic4, _) = build_dense_city_painter(static_count, moving_count, mut k4)?
+
+    for f in 0u64..6u64 {
+        let ang = f.to_f32() * 0.05f32
+        let eye = pe_math.Vec3.new(85.0f32 * std.f32.sin(ang), 42.0f32, 85.0f32 * std.f32.cos(ang))
+        let sec = f.to_f32() / 60.0f32
+        pic1.lens.eye = eye; pic1.lens.seconds = sec
+        pic4.lens.eye = eye; pic4.lens.seconds = sec
+        if f >= 2u64 {
+            for m in 0u64..moving_count {
+                p1.scene[0u64].states[m].translation.x += 0.07f32
+                p4.scene[0u64].states[m].translation.x += 0.07f32
+            }
+        }
+        let onset = Onset { cut: f == 0u64, jitter: true }
+        k1.sent(f + 1u64)
+        k4.sent(f + 1u64)
+        if f > 0u64 { k1.finished(f); k4.finished(f) }
+        std.sync.SimPool.with_threads<()>(1u64, || {
+            let _ = p1.draw(mut k1, pic1, onset) catch { _ => { assert false; return } }
+        })
+        std.sync.SimPool.with_threads<()>(4u64, || {
+            let _ = p4.draw(mut k4, pic4, onset) catch { _ => { assert false; return } }
+        })
+        let l1: view InstanceLists = p1.scene[0u64].lists
+        let l4: view InstanceLists = p4.scene[0u64].lists
+        assert l1.stats == l4.stats
+        assert l1.solid.draws == l4.solid.draws
+        for c in 0u64..SUN_CASCADES {
+            assert l1.sun_static[c].draws == l4.sun_static[c].draws
+            assert l1.sun_moving[c].draws == l4.sun_moving[c].draws
+        }
+        assert std.bytes.eq(std.pod.vec_as_bytes<DrawSlot>(l1.draw_ids), std.pod.vec_as_bytes<DrawSlot>(l4.draw_ids))
+        assert std.bytes.eq(std.pod.vec_as_bytes<ObjectRow>(l1.instances), std.pod.vec_as_bytes<ObjectRow>(l4.instances))
+        assert k1.dev.stream.cmds == k4.dev.stream.cmds
+        assert std.bytes.eq(k1.dev.stream.payload.view_of(), k4.dev.stream.payload.view_of())
+        k1.dev.stream.clear()
+        k4.dev.stream.clear()
+    }
+}

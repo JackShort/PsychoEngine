@@ -10,8 +10,17 @@ pub struct InstanceLists {
     pub frame: ListFrame
     pub models: Vec<DrawModel>
     pub groups: Vec<ActorGroup>
-    /// The rows of the picture, by the places that the draws name.
+    /// The rows of the picture: persistent actor slots `[0..stable_slots]` followed by per-frame
+    /// ephemeral rows (tinted shadow glass, split glass panes, closed-glass far/near pairs).
     pub instances: Vec<ObjectRow>
+    /// Compact 4-byte draw-order indirection indices (`ListDraw.from..to -> instances[slot]`).
+    pub draw_ids: Vec<DrawSlot> = []
+    /// Number of persistent slots reserved for scene actors at the front of `instances`.
+    pub stable_slots: u64 = 0u64
+    /// Bitset of dirty `SENT_BLOCK` (`OBJECTS_PER_BLOCK` = 40-slot) blocks updated in `instances`.
+    pub dirty_blocks: Vec<u64> = []
+    /// Forces a full scan/upload on the next `PieceBuffers.send_indexed` (e.g. after `set_actors`).
+    pub pool_full_dirty: bool = true
     /// Solid pieces in view, see-through ones, layers that lie on a solid surface, and the two of what
     /// the player holds.
     pub solid: PieceBatch
@@ -111,6 +120,26 @@ pub fn InstanceLists.new(move models: Vec<DrawModel>, move actors: Vec<SceneActo
     l
 }
 
+/// Resolves a draw instance index (`ListDraw.from..to`) to its slot index in `instances`.
+/// Falls back to identity when `draw_ids` is empty (e.g. synthetic tests).
+@inline
+pub fn InstanceLists.draw_slot(l: InstanceLists, draw_idx: u32) -> u32 {
+    let i = draw_idx.to_u64()
+    if i < l.draw_ids.len() { l.draw_ids[i].id } else { draw_idx }
+}
+
+/// Returns the `ObjectRow` for draw instance index `draw_idx`.
+@inline
+pub fn InstanceLists.row_at(l: InstanceLists, draw_idx: u32) -> view ObjectRow from { l } {
+    l.instances[l.draw_slot(draw_idx).to_u64()]
+}
+
+/// Clears dirty-block tracking after `PieceBuffers.send_indexed` uploads changed slots.
+pub fn InstanceLists.clear_dirty(mut l: InstanceLists) {
+    for i in 0u64..l.dirty_blocks.len() { l.dirty_blocks[i] = 0u64 }
+    l.pool_full_dirty = false
+}
+
 pub fn InstanceLists.actor_count(l: InstanceLists) -> u64 {
     let n = 0u64
     for g in 0u64..l.groups.len() { n += l.groups[g].actors.len() }
@@ -151,6 +180,53 @@ pub fn InstanceLists.set_actors(mut l: InstanceLists, move actors: Vec<SceneActo
         l.groups[i / ACTORS_PER_GROUP].actors.push(move a)
         i += 1u64
     }
+    // Partition persistent `instances` slots into:
+    // - Zone 0: stationary actors (never driven/placed/roaming/posed) -> 0 bytes uploaded on orbit/moving frames
+    // - Zone 1 (aligned to `OBJECTS_PER_BLOCK` = 40-slot boundary): driven/posed/moving actors -> tight dirty blocks
+    let next_slot: u32 = 0u32
+    let has_static = false
+    let has_dynamic = false
+    for g in 0u64..l.groups.len() {
+        for ai in 0u64..l.groups[g].actors.len() {
+            let a: view SceneActor = l.groups[g].actors[ai]
+            let stationary = a.state is .None && !a.placed && !a.roams && a.posed is .None
+            if !stationary {
+                has_dynamic = true
+                continue
+            }
+            for p in 0u64..l.groups[g].actors[ai].parts.len() {
+                l.groups[g].actors[ai].parts[p].slot_base = next_slot
+                let m = l.groups[g].actors[ai].parts[p].model.to_u64()
+                if m < l.models.len() {
+                    let cnt = l.models[m].pieces.len().to_u32()
+                    next_slot += cnt
+                    if cnt > 0u32 { has_static = true }
+                }
+            }
+        }
+    }
+    if has_static && has_dynamic {
+        let rem = next_slot % OBJECTS_PER_BLOCK.to_u32()
+        if rem != 0u32 { next_slot += OBJECTS_PER_BLOCK.to_u32() - rem }
+    }
+    for g in 0u64..l.groups.len() {
+        for ai in 0u64..l.groups[g].actors.len() {
+            let a: view SceneActor = l.groups[g].actors[ai]
+            let stationary = a.state is .None && !a.placed && !a.roams && a.posed is .None
+            if stationary { continue }
+            for p in 0u64..l.groups[g].actors[ai].parts.len() {
+                l.groups[g].actors[ai].parts[p].slot_base = next_slot
+                let m = l.groups[g].actors[ai].parts[p].model.to_u64()
+                if m < l.models.len() { next_slot += l.models[m].pieces.len().to_u32() }
+            }
+        }
+    }
+    l.stable_slots = next_slot.to_u64()
+    l.instances = Vec.filled<ObjectRow>(l.stable_slots, ObjectRow.none())
+    let n_blocks = (l.stable_slots + OBJECTS_PER_BLOCK - 1u64) / OBJECTS_PER_BLOCK
+    let n_words = (n_blocks + 63u64) / 64u64
+    l.dirty_blocks = Vec.filled<u64>(n_words, 0u64)
+    l.pool_full_dirty = true
 }
 
 /// Makes the pieces of all actors anew, as after a detailed mesh has loaded or materials have changed.
@@ -216,8 +292,7 @@ pub fn InstanceLists.prepare_posed(
 ) {
     l.frame.cache_frame()
     l.frame.motion_gate = posed.motion_gate
-    posed.project_skins(l)
-    posed.prepare_sections(l, states, poses, shapes, compact, available)
+    posed.prepare_skins(l, states, poses, shapes, compact, available)
     l.fill(states, posed.pieces, posed.parts, posed.sections)
     posed.open()
     for g in 0u64..l.groups.len() { l.groups[g].send(poses, mut posed) }
@@ -239,11 +314,15 @@ priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [P
             }
         }
     } else {
-        prepare_fill<ActorGroup>(mut groups.slice_mut(0u64, groups.len()), 1u64, |_: u64, mut group: ActorGroup| {
-            if f.audit {
-                group.fill(f, models, states, posed, parts, sections)
-            } else {
-                group.fill_direct(f, models, states, posed, parts, sections)
+        let n_groups = groups.len()
+        let chunk = if n_groups >= 128u64 { 2u64 } else { 1u64 }
+        pe_codec.PreparePool.par_chunks_mut<ActorGroup>(mut groups.slice_mut(0u64, n_groups), chunk, |_: u64, mut slice: [ActorGroup]| {
+            for k in 0u64..slice.len() {
+                if f.audit {
+                    slice[k].fill(f, models, states, posed, parts, sections)
+                } else {
+                    slice[k].fill_direct(f, models, states, posed, parts, sections)
+                }
             }
         })
     }
@@ -253,25 +332,25 @@ priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [P
 /// Joins what the groups have found.
 priv fn InstanceLists.gather(mut l: InstanceLists) {
     l.join()
-    l.solid.compile_solid(l.groups, mut l.instances)
+    l.solid.compile_solid_indexed(l.groups, mut l.draw_ids, mut l.boxes, l.loose_boxes.view_of(), true)
     l.solid.join_cuts(mut l.ranges)
-    l.boxes.clear()
-    for at in l.solid.boxed { l.boxes.push(l.loose_boxes[at.to_u64()]) }
-    l.clear_ones.compile_clear(l.groups, mut l.instances)
-    l.surface_layers.compile_clear(l.groups, mut l.instances)
+    l.clear_ones.compile_clear_indexed(l.groups, mut l.instances, mut l.dirty_blocks, mut l.draw_ids)
+    l.surface_layers.compile_clear_indexed(l.groups, mut l.instances, mut l.dirty_blocks, mut l.draw_ids)
     // What adds up has no order, so the same meshes come together.
     l.haze.pending.sort_by({ a: ListedPiece, b: ListedPiece =>
         ((a.master.to_u64() << 32u64) | a.start.to_u64()).cmp((b.master.to_u64() << 32u64) | b.start.to_u64())
     })
-    l.haze.compile_clear(l.groups, mut l.instances)
-    l.hand_solid.compile_solid(l.groups, mut l.instances)
-    l.hand_clear.compile_clear(l.groups, mut l.instances)
+    l.haze.compile_clear_indexed(l.groups, mut l.instances, mut l.dirty_blocks, mut l.draw_ids)
+    let no_boxes: Vec<PieceBounds> = []
+    l.hand_solid.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
+    l.hand_clear.compile_clear_indexed(l.groups, mut l.instances, mut l.dirty_blocks, mut l.draw_ids)
     // Those of lamps wait until it is known which of them draw.
-    if l.frame.sun is .None { l.shadow.compile_solid(l.groups, mut l.instances) }
+    if l.frame.sun is .None { l.shadow.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false) }
 }
 
 priv fn InstanceLists.join(mut l: InstanceLists) {
-    l.instances.clear()
+    l.instances.truncate(l.stable_slots)
+    l.draw_ids.clear()
     l.solid.clear()
     l.clear_ones.clear()
     l.surface_layers.clear()
@@ -303,6 +382,54 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
     l.has_wind = false
     l.stats = ListStats {}
     l.fixed_hits = 0u64
+    // Commit staged group `ObjectRow` updates into persistent slots (or ephemeral pool tail)
+    // and pre-size `solid.pending` / `loose_boxes` in one pass to eliminate reallocations.
+    let total_opaque = 0u64
+    let total_boxes = 0u64
+    for g in 0u64..l.groups.len() {
+        let own: view ActorLists = l.groups[g].lists
+        total_opaque += own.opaque.len()
+        total_boxes += own.boxes.len()
+        let n_obj = own.objects.len()
+        if n_obj == 0u64 { continue }
+        let need_eph = false
+        for i in 0u64..n_obj {
+            let slot = own.object_slots[i]
+            if slot == EPHEMERAL_SLOT {
+                need_eph = true
+            } else {
+                let s = slot.to_u64()
+                if s >= l.instances.len() {
+                    l.instances.reserve(s + 1u64 - l.instances.len())
+                    while l.instances.len() <= s { l.instances.push(ObjectRow.none()) }
+                }
+                l.instances.items.copy_from_slice(s, own.objects.view_of(), i, 1u64)
+                mark_dirty_slot_bits(mut l.dirty_blocks, s)
+            }
+        }
+        if need_eph {
+            let eph = std.mem.take(mut l.groups[g].lists.ephemeral_slots)
+            eph.clear()
+            eph.reserve(n_obj)
+            let objs = l.groups[g].lists.objects.view_of()
+            let slots = l.groups[g].lists.object_slots.view_of()
+            for i in 0u64..n_obj {
+                let slot = slots[i]
+                if slot == EPHEMERAL_SLOT {
+                    let dst = l.instances.len()
+                    l.instances.reserve(1u64)
+                    l.instances.items.copy_from_slice(dst, objs, i, 1u64)
+                    mark_dirty_slot_bits(mut l.dirty_blocks, dst)
+                    eph.push(dst.to_u32())
+                } else {
+                    eph.push(slot)
+                }
+            }
+            l.groups[g].lists.ephemeral_slots = move eph
+        }
+    }
+    l.solid.pending.reserve(total_opaque)
+    l.loose_boxes.reserve(total_boxes)
     for g in 0u64..l.groups.len() {
         let own: view ActorLists = l.groups[g].lists
         l.fixed_hits += own.fixed_hits
@@ -311,8 +438,7 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
             let at = l.placed.len()
             l.placed.push(own.placed[i])
             if p.row is .Some(object) {
-                l.placed[at].row = .Some(l.instances.len().to_u32())
-                push_group_row_growing(mut l.instances, l.groups, object)
+                l.placed[at].row = .Some(resolve_slot(l.groups, object))
             }
         }
         let (at, boxed) = (l.solid.pending.len(), l.loose_boxes.len().to_u32())
@@ -458,31 +584,71 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
     l.sun_parts = [0u32; 5]
     l.sun_draws = [0u32; 5]
     let (kept, moved, triangles) = (0u32, 0u32, 0u32)
+    let static_heavy = 0u64
+    let moving_heavy = 0u64
     for k in 0u64..SUN_CASCADES {
         let bit = 1u32 << k.to_u32()
         l.sun_static[k].clear()
         l.sun_moving[k].clear()
         if actions[k].draws_static() {
+            let tiled = k >= 2u64 && (k - 2u64) < CASCADE_DISTANT && !(tiles[k - 2u64] is .None)
             for g in 0u64..l.groups.len() {
-                let rows: [ListedPiece] = l.groups[g].lists.sun_static[k]
-                for i in 0u64..rows.len() {
-                    let p: view ListedPiece = rows[i]
-                    if tile_due(maps_v, tiles, k, p.reach.truncate(), p.half) { l.sun_static[k].pending.push(rows[i]) }
+                if !tiled {
+                    l.sun_static[k].pending.append_copy(l.groups[g].lists.sun_static[k])
+                } else {
+                    let rows: [ListedPiece] = l.groups[g].lists.sun_static[k]
+                    for i in 0u64..rows.len() {
+                        let p: view ListedPiece = rows[i]
+                        if tile_due(maps_v, tiles, k, p.reach.truncate(), p.half) { l.sun_static[k].pending.push(rows[i]) }
+                    }
                 }
             }
-            l.sun_parts[k] += l.sun_static[k].pending.len().to_u32()
-            l.sun_static[k].compile_solid(l.groups, mut l.instances)
-            l.sun_draws[k] += l.sun_static[k].draws.len().to_u32()
-            triangles += l.sun_static[k].triangles()
+            if l.sun_static[k].pending.len() >= 256u64 { static_heavy += 1u64 }
             kept |= bit
         }
         if actions[k].draws_dynamic() {
             for g in 0u64..l.groups.len() { l.sun_moving[k].pending.append_copy(l.groups[g].lists.sun_moving[k]) }
+            if l.sun_moving[k].pending.len() >= 256u64 { moving_heavy += 1u64 }
+            moved |= bit
+        }
+    }
+    if static_heavy >= 2u64 && prepare_parallel() {
+        let batches = std.mem.take(mut l.sun_static)
+        pe_codec.PreparePool.par_chunks_mut<PieceBatch>(mut batches.slice_mut(0u64, SUN_CASCADES), 1u64, |_: u64, mut slot: [PieceBatch]| {
+            slot[0u64].arrange_solid(false)
+        })
+        l.sun_static = move batches
+    } else {
+        for k in 0u64..SUN_CASCADES {
+            if !l.sun_static[k].pending.is_empty() { l.sun_static[k].arrange_solid(true) }
+        }
+    }
+    if moving_heavy >= 2u64 && prepare_parallel() {
+        let batches = std.mem.take(mut l.sun_moving)
+        pe_codec.PreparePool.par_chunks_mut<PieceBatch>(mut batches.slice_mut(0u64, SUN_CASCADES), 1u64, |_: u64, mut slot: [PieceBatch]| {
+            slot[0u64].arrange_solid(false)
+        })
+        l.sun_moving = move batches
+    } else {
+        for k in 0u64..SUN_CASCADES {
+            if !l.sun_moving[k].pending.is_empty() { l.sun_moving[k].arrange_solid(true) }
+        }
+    }
+    let no_boxes: Vec<PieceBounds> = []
+    for k in 0u64..SUN_CASCADES {
+        if actions[k].draws_static() {
+            l.sun_parts[k] += l.sun_static[k].pending.len().to_u32()
+            l.sun_static[k].write_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], true)
+            l.sun_static[k].pending.clear()
+            l.sun_draws[k] += l.sun_static[k].draws.len().to_u32()
+            triangles += l.sun_static[k].triangles()
+        }
+        if actions[k].draws_dynamic() {
             l.sun_parts[k] += l.sun_moving[k].pending.len().to_u32()
-            l.sun_moving[k].compile_solid(l.groups, mut l.instances)
+            l.sun_moving[k].write_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], true)
+            l.sun_moving[k].pending.clear()
             l.sun_draws[k] += l.sun_moving[k].draws.len().to_u32()
             triangles += l.sun_moving[k].triangles()
-            moved |= bit
         }
     }
     l.shadow.clear()
@@ -493,7 +659,7 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
             if faces_want(still, moving, p.reach, p.half) { l.shadow.pending.push(rows[i]) }
         }
     }
-    l.shadow.compile_solid(l.groups, mut l.instances)
+    l.shadow.compile_solid_indexed(l.groups, mut l.draw_ids, mut no_boxes, [], false)
     // One row and one cut serve every shadow map that a caster is in.
     l.cut_casts.clear()
     l.lamp_cuts.clear()
@@ -514,8 +680,7 @@ pub fn InstanceLists.commit(mut l: InstanceLists, actions: [CascadeAction; 5], s
         let due = near || drawn[0u64] != 0u32 || drawn[1u64] != 0u32
         l.cut_casts.push(CutCast { job: c.job.to_u64(), drawn: due, matrix: c.place, wind: c.wind })
         if !due { continue }
-        let draw = CutDraw { master: c.master, masked: c.masked, job: c.job, row: l.instances.len().to_u32(), reach: c.reach, half: c.half }
-        push_group_row_growing(mut l.instances, l.groups, c.object)
+        let draw = CutDraw { master: c.master, masked: c.masked, job: c.job, row: resolve_slot(l.groups, c.object), reach: c.reach, half: c.half }
         if near { l.lamp_cuts.push(draw) }
         for k in 0u64..SUN_CASCADES {
             for j in 0u64..2u64 {

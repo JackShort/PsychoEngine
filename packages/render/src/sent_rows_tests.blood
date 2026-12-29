@@ -397,3 +397,54 @@ test "Painter.draw, Bounce.ask, and morph updates skip unchanged buffers on stea
     painter.update_morph_rows(mut k, morphs.view_of())?
     assert write_bytes_for(k, painter.scene[0u64].geometry.deltas, m2) == (256u64, 1u64)
 }
+
+test "SentRows.send_dirty skips clean blocks, coalesces dirty runs, diffs false positives, and handles tail growth" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let blocks: u64 = 10u64
+    let n = blocks * SENT_BLOCK
+    let s = SentRows.new(mut k, .Geometry, "dirty rows", gpu.BUF_STORAGE, n)?
+    let data = Vec.filled<u8>(n, 0x22u8)
+    let card = Vec.filled<u8>(n + SENT_BLOCK * 4u64, 0u8)
+    let dirty = Vec.filled<u64>(2u64, 0u64)
+
+    // Initial full upload (`full = true`).
+    let from = k.dev.stream.cmds.len()
+    let grown = s.send_dirty(mut k, data.view_of(), dirty.view_of(), true)?
+    assert !grown && s.written == n && write_bytes_for(k, s.buffer, from) == (n, 1u64)
+    written_to(k, s.buffer, from, mut card)
+    assert card.view_of()[0u64..n] == data.view_of()
+
+    // No dirty bits -> 0 B uploaded, 0 heap allocs.
+    let allocs = std.perf.heap_allocs()
+    from = k.dev.stream.cmds.len()
+    grown = s.send_dirty(mut k, data.view_of(), dirty.view_of(), false)?
+    assert !grown && s.written == 0u64 && k.dev.stream.cmds.len() == from && std.perf.heap_allocs() == allocs
+
+    // Dirty bit set on unchanged block -> `std.bytes.eq` still skips upload.
+    dirty[0u64] = 1u64 << 3u64
+    from = k.dev.stream.cmds.len()
+    grown = s.send_dirty(mut k, data.view_of(), dirty.view_of(), false)?
+    assert !grown && s.written == 0u64 && k.dev.stream.cmds.len() == from
+
+    // Adjacent blocks 2 and 3 + separate block 7 -> 2 writes (2*SENT_BLOCK and 1*SENT_BLOCK).
+    data[2u64 * SENT_BLOCK + 17u64] = 0x55u8
+    data[3u64 * SENT_BLOCK + 99u64] = 0x66u8
+    data[7u64 * SENT_BLOCK + 4u64] = 0x77u8
+    dirty[0u64] = (1u64 << 2u64) | (1u64 << 3u64) | (1u64 << 7u64)
+    from = k.dev.stream.cmds.len()
+    grown = s.send_dirty(mut k, data.view_of(), dirty.view_of(), false)?
+    assert !grown && s.written == 3u64 * SENT_BLOCK && write_bytes_for(k, s.buffer, from) == (3u64 * SENT_BLOCK, 2u64)
+    written_to(k, s.buffer, from, mut card)
+    assert card.view_of()[0u64..n] == data.view_of()
+
+    // Appending beyond capacity triggers growth and full upload into the new buffer.
+    let extra = Vec.filled<u8>(SENT_BLOCK * 2u64, 0x88u8)
+    data.push_bytes(extra.view_of())
+    dirty[0u64] = 0u64
+    from = k.dev.stream.cmds.len()
+    grown = s.send_dirty(mut k, data.view_of(), dirty.view_of(), false)?
+    assert grown && s.written == data.len()
+    let card2 = Vec.filled<u8>(data.len(), 0u8)
+    written_to(k, s.buffer, from, mut card2)
+    assert card2.view_of() == data.view_of()
+}

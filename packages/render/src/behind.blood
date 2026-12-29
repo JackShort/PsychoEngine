@@ -74,6 +74,7 @@ priv struct BehindBuffers {
 @derive(Copy)
 priv struct BehindGroups {
     depth: gpu.ResourceId
+    source_rows: gpu.ResourceId
     tests: [pe_gpu_abi.BindGroup; 2]
     scan: [pe_gpu_abi.BindGroup; 3]
     pack: [pe_gpu_abi.BindGroup; 3]
@@ -107,6 +108,8 @@ pub struct Behind {
     lists: [pe_gpu_abi.Buffer; 3]
     tally: pe_gpu_abi.Buffer
     ring: [pe_gpu_abi.Buffer; 3]
+    dummy_rows: pe_gpu_abi.Buffer
+    source_rows: Option<pe_gpu_abi.Buffer> = .None
     bound: Option<BehindGroups>
     leases: Vec<gpu.ResourceId>
     busy: [bool; 3] = [false; 3]
@@ -120,7 +123,7 @@ pub struct Behind {
     args: Vec<PieceArgs> = []
     pieces_mirror: SentMirror = SentMirror.new(1024u64)
     draws_mirror: SentMirror = SentMirror.new(512u64)
-    sent_list: Option<(u32, u32)> = .None
+    sent_list: Option<(u32, u32, u32)> = .None
     mode: BehindMode = .Off
     pays: BehindPays = BehindPays {}
     frame: u64 = 0u64
@@ -144,7 +147,8 @@ fn Behind.with_visibility(mut k: Keeper, module: pe_gpu_abi.ShaderModule) -> Beh
     }
     let lists = [k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?, k.buffer(.Geometry, "list of pieces", 16u64, gpu.BUF_UNIFORM)?]
     let ring = [k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?, k.buffer(.Geometry, "hidden pieces readback", 16u64, gpu.BUF_MAP_READ)?]
-    Behind { programs, buffers: .None, lists, tally: k.buffer(.Geometry, "hidden pieces", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, ring, bound: .None, leases: [] }
+    let dummy_rows = k.buffer(.Geometry, "piece source rows fallback", 4u64, gpu.BUF_STORAGE)?
+    Behind { programs, buffers: .None, lists, tally: k.buffer(.Geometry, "hidden pieces", 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?, ring, dummy_rows, bound: .None, leases: [] }
 }
 
 priv fn BehindBuffers.new(mut k: Keeper, pieces: u64, draws: u64) -> BehindBuffers fails { KeepError, pe_gpu_abi.AbiError } {
@@ -183,12 +187,57 @@ pub fn Behind.give_back(mut b: Behind, mut k: Keeper) {
     b.pieces_mirror.invalidate()
     b.draws_mirror.invalidate()
     b.sent_list = .None
-    for one in ([b.lists[0u64], b.lists[1u64], b.lists[2u64], b.ring[0u64], b.ring[1u64], b.ring[2u64], b.tally]) { k.release_buffer(.Geometry, one) }
+    b.source_rows = .None
+    for one in ([b.lists[0u64], b.lists[1u64], b.lists[2u64], b.ring[0u64], b.ring[1u64], b.ring[2u64], b.tally, b.dummy_rows]) { k.release_buffer(.Geometry, one) }
 }
 
 /// Takes the opaque pieces of this frame. `boxes` holds one entry for each instance of `draws`, in
 /// their order.
 pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [PieceBox], allowed: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    b.prepare_indexed(mut k, draws, boxes, .None, allowed)?
+}
+
+/// Takes the opaque pieces directly from `InstanceLists` without intermediate scratch copies on
+/// frames where occlusion culling is inactive. When `source_rows` is `.Some(buf)`, `piece_pack`
+/// resolves `buf[list.row + i]` to the stable instance slot index.
+pub fn Behind.prepare_solid(mut b: Behind, mut k: Keeper, draws: [ListDraw], boxes: [PieceBounds], source_rows: Option<pe_gpu_abi.Buffer>, allowed: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    b.frame += 1u64
+    b.mode = .Off
+    let triangles = 0u64
+    for d in draws { triangles += d.count.to_u64() / 3u64 * (d.to - d.from).to_u64() }
+    if !allowed || triangles < BEHIND_WORTH[0u64].to_u64() || draws.is_empty() { return }
+    if b.fresh {
+        b.fresh = false
+        b.pays.hear(b.latest[if b.pays.on { 2u64 } else { 0u64 }])
+    }
+    if b.pays.on { b.mode = .On } else if b.frame % BEHIND_LOOK_EVERY == 0u64 { b.mode = .Look } else { return }
+    b.source_rows = source_rows
+    let row = draws[0u64].from
+    b.pieces.clear()
+    b.pieces.reserve(boxes.len())
+    b.args.clear()
+    b.starts.clear()
+    let any_zero = false
+    let strict_starts = true
+    let prev_first = 0u32
+    for i in 0u64..draws.len() {
+        let d = draws[i]
+        let instances = d.to - d.from
+        let first = d.from - row
+        if instances == 0u32 { any_zero = true }
+        if i > 0u64 && first <= prev_first { strict_starts = false }
+        prev_first = first
+        b.args.push(PieceArgs { indices: d.count, instances: 0u32, first_index: d.first, base: 0u32, first_instance: 0u32 })
+        b.starts.push(first * 4u32)
+        for n in first..first + instances {
+            let from = boxes[n.to_u64()]
+            b.pieces.push(PieceBox { lo: [from.lo.x, from.lo.y, from.lo.z], draw: i.to_u32(), hi: [from.hi.x, from.hi.y, from.hi.z], first })
+        }
+    }
+    b.upload_prepared(mut k, draws.len(), row, any_zero, strict_starts)?
+}
+
+pub fn Behind.prepare_indexed(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [PieceBox], source_rows: Option<pe_gpu_abi.Buffer>, allowed: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     b.frame += 1u64
     b.mode = .Off
     let triangles = 0u64
@@ -199,6 +248,7 @@ pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [
         b.pays.hear(b.latest[if b.pays.on { 2u64 } else { 0u64 }])
     }
     if b.pays.on { b.mode = .On } else if b.frame % BEHIND_LOOK_EVERY == 0u64 { b.mode = .Look } else { return }
+    b.source_rows = source_rows
     let row = draws[0u64].first_instance
     b.pieces.clear()
     b.pieces.reserve(boxes.len())
@@ -220,11 +270,15 @@ pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [
             b.pieces.push(PieceBox { lo: from.lo, draw: i.to_u32(), hi: from.hi, first })
         }
     }
+    b.upload_prepared(mut k, draws.len(), row, any_zero, strict_starts)?
+}
+
+priv fn Behind.upload_prepared(mut b: Behind, mut k: Keeper, draw_count: u64, row: u32, any_zero: bool, strict_starts: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     let count = b.pieces.len()
     let fits = false
-    if b.buffers is .Some(own) { fits = own.pieces.size >= count * 32u64 && own.draws[0u64].size >= draws.len() * BEHIND_ARGS }
+    if b.buffers is .Some(own) { fits = own.pieces.size >= count * 32u64 && own.draws[0u64].size >= draw_count * BEHIND_ARGS }
     if !fits {
-        let next = BehindBuffers.new(mut k, rounded(256u64, count), rounded(64u64, draws.len()))?
+        let next = BehindBuffers.new(mut k, rounded(256u64, count), rounded(64u64, draw_count))?
         b.unbind(mut k)
         if b.buffers is .Some(own) { own.give_back(mut k) }
         b.buffers = .Some(next)
@@ -237,11 +291,12 @@ pub fn Behind.prepare(mut b: Behind, mut k: Keeper, draws: [PieceDraw], boxes: [
     // stale GPU instance count survive, in which case we force a full reset of all 3 buffers.
     if any_zero || !strict_starts { b.draws_mirror.invalidate() }
     b.draws_mirror.send_all(mut k.dev, own.draws, std.pod.vec_as_bytes<PieceArgs>(b.args))?
-    let list_key = (count.to_u32(), row)
+    let indirect = if b.source_rows is .Some(_) { 1u32 } else { 0u32 }
+    let list_key = (count.to_u32(), row, indirect)
     if b.sent_list != .Some(list_key) {
         for i in 0u64..BEHIND_LISTS {
             let words = Vec.with_capacity<u8>(16u64)
-            for w in ([count.to_u32(), row, i.to_u32() + 1u32, 0u32]) { words.push_u32_le(w) }
+            for w in ([count.to_u32(), row, i.to_u32() + 1u32, indirect]) { words.push_u32_le(w) }
             k.dev.queue_write_buffer(b.lists[i], 0u32, words.view_of())?
         }
         b.sent_list = .Some(list_key)
@@ -259,7 +314,8 @@ pub fn Behind.culls(b: Behind) -> bool { b.mode == .On }
 pub fn Behind.clear(b: Behind, mut e: pe_gpu_abi.CommandEncoder) { if b.looks() { e.clear_buffer(b.tally, 0u32, 0u32) } }
 
 priv fn Behind.bind(mut b: Behind, mut k: Keeper, uniform: pe_gpu_abi.Buffer, z: CutDepth) -> Option<BehindGroups> fails { pe_gpu_abi.AbiError } {
-    if b.bound is .Some(there) { if there.depth == z.depth.lease { return .Some(there) } }
+    let src_buf = b.source_rows ?? b.dummy_rows
+    if b.bound is .Some(there) { if there.depth == z.depth.lease && there.source_rows == src_buf.lease { return .Some(there) } }
     let .Some(own) = b.buffers else { return .None }
     b.unbind(mut k)
     let p = b.programs
@@ -271,10 +327,10 @@ priv fn Behind.bind(mut b: Behind, mut k: Keeper, uniform: pe_gpu_abi.Buffer, z:
     let late = bind_cut(mut k.dev, mut leases, p.late, tests)?
     for i in 0u64..BEHIND_LISTS {
         scan.push(bind_cut(mut k.dev, mut leases, p.scan, [whole(9u32, own.marks), whole(12u32, b.lists[i])])?)
-        pack.push(bind_cut(mut k.dev, mut leases, p.pack, [whole(8u32, own.pieces), whole(9u32, own.marks), whole(10u32, own.draws[i]), whole(11u32, own.rows[i]), whole(12u32, b.lists[i])])?)
+        pack.push(bind_cut(mut k.dev, mut leases, p.pack, [whole(8u32, own.pieces), whole(9u32, own.marks), whole(10u32, own.draws[i]), whole(11u32, own.rows[i]), whole(12u32, b.lists[i]), whole(15u32, src_buf)])?)
     }
     b.leases = move leases
-    let made = BehindGroups { depth: z.depth.lease, tests: [first, late], scan: [scan[0u64], scan[1u64], scan[2u64]], pack: [pack[0u64], pack[1u64], pack[2u64]] }
+    let made = BehindGroups { depth: z.depth.lease, source_rows: src_buf.lease, tests: [first, late], scan: [scan[0u64], scan[1u64], scan[2u64]], pack: [pack[0u64], pack[1u64], pack[2u64]] }
     b.bound = .Some(made)
     .Some(made)
 }

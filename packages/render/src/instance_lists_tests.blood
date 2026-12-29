@@ -552,33 +552,54 @@ priv fn digest_pages(mut d: TestDigest, from: [u32]) {
     for p in pages { d.word(p) }
 }
 
+priv fn TestDigest.batch_shifted(mut d: TestDigest, b: PieceBatch, shift: u32) {
+    d.word(b.draws.len().to_u32())
+    for v in b.draws {
+        for w in [v.first, v.count, v.from + shift, v.to + shift, v.master, v.program] { d.word(w) }
+        for w in [v.masked, v.unlit, v.frosted, v.glass] { d.flag(w) }
+    }
+    d.word(b.builtin_end.to_u32())
+    for s in b.starts { d.word(s.to_u32()) }
+    d.word(b.ranges.len().to_u32())
+    for r in b.ranges {
+        for w in [r.master, r.program, r.from.to_u32(), r.to.to_u32()] { d.word(w) }
+        for w in [r.masked, r.deferred, r.cuts] { d.flag(w) }
+    }
+    d.word(b.gbuf_end.to_u32())
+}
+
 /// Digests of the rows, the draws, the casters of the lamps, those of the sun, the counts and what the
 /// parts remember.
 priv fn InstanceLists.digest_seen(l: InstanceLists, mut styles: Vec<[u32; 6]>) -> Vec<TestDigest> {
+    let placed_rows = 0u32
+    for p in l.placed { if p.row is .Some(_) { placed_rows += 1u32 } }
     let rows = TestDigest {}
-    rows.word(l.instances.len().to_u32())
+    rows.word(placed_rows + l.draw_ids.len().to_u32())
+    for p in l.placed {
+        if p.row is .Some(r) { rows.row(l.instances[r.to_u64()]) }
+    }
     // What gathers in the map of soft shadows has no order.
     let sum = 0u64
-    for i in 0u64..l.instances.len() {
+    for i in 0u64..l.draw_ids.len() {
         let at = i.to_u32()
         let soft = false
         for d in l.haze.draws { soft = soft || (at >= d.from && at < d.to) }
         if soft {
             let one = TestDigest {}
-            one.row(l.instances[i])
+            one.row(l.row_at(at))
             sum = sum.wrapping_add(one.sum)
         } else {
-            rows.row(l.instances[i])
+            rows.row(l.row_at(at))
         }
     }
     rows.wide(sum)
     let draws = TestDigest {}
-    draws.batch(l.solid)
-    draws.batch(l.clear_ones)
-    draws.batch(l.surface_layers)
-    draws.batch(l.haze)
-    draws.batch(l.hand_solid)
-    draws.batch(l.hand_clear)
+    draws.batch_shifted(l.solid, placed_rows)
+    draws.batch_shifted(l.clear_ones, placed_rows)
+    draws.batch_shifted(l.surface_layers, placed_rows)
+    draws.batch_shifted(l.haze, placed_rows)
+    draws.batch_shifted(l.hand_solid, placed_rows)
+    draws.batch_shifted(l.hand_clear, placed_rows)
     for v in l.clear_ones.reach { draws.four(v.to_array()) }
     draws.word(l.boxes.len().to_u32())
     for b in l.boxes {
@@ -639,8 +660,12 @@ priv fn InstanceLists.digest_counts(l: InstanceLists, mut styles: Vec<[u32; 6]>)
     for v in l.demand.clear_scores { if v != 0.0f32 { d.real(v) } }
     for i in 0u64..styles.len() { styles[i][0u64] = std.u32.MAX }
     let bit = |v: bool| -> u32 { if v { 1u32 } else { 0u32 } }
+    let placed_seq = 0u32
     for p in l.placed {
-        if p.row is .Some(row) { styles[p.job.to_u64()] = [row, p.program, p.master, bit(p.masked), bit(p.deferred), bit(p.plain)] }
+        if p.row is .Some(_) {
+            styles[p.job.to_u64()] = [placed_seq, p.program, p.master, bit(p.masked), bit(p.deferred), bit(p.plain)]
+            placed_seq += 1u32
+        }
     }
     for style in styles { for w in style { d.word(w) } }
     d
@@ -668,7 +693,9 @@ priv fn InstanceLists.digest_parts(l: InstanceLists) -> TestDigest {
 /// What the shadow maps draw.
 priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec3, sun: bool) -> TestDigest {
     let d = TestDigest {}
-    let before = l.instances.len()
+    let placed_rows = 0u32
+    for p in l.placed { if p.row is .Some(_) { placed_rows += 1u32 } }
+    let before = l.draw_ids.len()
     let q = TestRng { seed: t * 77u32 + 5u32 }
     let actions = test_actions(mut q)
     let tiles: [Option<SunTiles>; 2] = [.None, .None]
@@ -693,10 +720,37 @@ priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec
     }
     l.commit(actions, faces[0u64..4u64], faces[4u64..8u64], tiles)
     if !sun { return d }
-    for i in before..l.instances.len() { d.row(l.instances[i]) }
-    for b in l.sun_static { d.batch(b) }
-    for b in l.sun_moving { d.batch(b) }
-    d.batch(l.shadow)
+    for i in before..l.draw_ids.len() { d.row(l.row_at(i.to_u32())) }
+    // Collect unique due clustered caster rows in `cut_casts` emission order and map to sequential Rust indices.
+    let cut_row_map: Vec<(u32, u32)> = []
+    let cut_base = placed_rows + l.draw_ids.len().to_u32()
+    let cut_next = cut_base
+    for k in 0u64..11u64 {
+        let list: [CutDraw] = if k == 0u64 { l.lamp_cuts } else { l.sun_cuts[k - 1u64] }
+        for c in list {
+            let found = false
+            for e in cut_row_map { if e.0 == c.job { found = true; break } }
+            if !found { cut_row_map.push((c.job, c.row)) }
+        }
+    }
+    for c in l.cut_casts {
+        if !c.drawn { continue }
+        for e in cut_row_map {
+            if e.0 == c.job.to_u32() { d.row(l.instances[e.1.to_u64()]); break }
+        }
+    }
+    let job_to_seq = |job: u32| -> u32 {
+        let seq = cut_base
+        for c in l.cut_casts {
+            if !c.drawn { continue }
+            if c.job.to_u32() == job { return seq }
+            seq += 1u32
+        }
+        cut_next
+    }
+    for b in l.sun_static { d.batch_shifted(b, placed_rows) }
+    for b in l.sun_moving { d.batch_shifted(b, placed_rows) }
+    d.batch_shifted(l.shadow, placed_rows)
     for c in l.cut_casts {
         d.word(c.job.to_u32())
         d.flag(c.drawn)
@@ -710,7 +764,7 @@ priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec
             d.word(c.master)
             d.flag(c.masked)
             d.word(c.job)
-            d.word(c.row)
+            d.word(job_to_seq(c.job))
             d.four(c.reach.to_array())
             d.vec(c.half)
         }
@@ -724,8 +778,8 @@ priv fn InstanceLists.digest_cast(mut l: InstanceLists, t: u32, eye: pe_math.Vec
     let runs: Vec<[u32; 2]> = []
     for i in 0u64..8u64 { for draw in l.shadow.draws { l.shadow.near(draw, faces[i].volume, i >= 4u64, mut runs) } }
     for run in runs {
-        d.word(run[0u64])
-        d.word(run[1u64])
+        d.word(run[0u64] + placed_rows)
+        d.word(run[1u64] + placed_rows)
     }
     d
 }
@@ -1097,7 +1151,7 @@ test "billboard actor state orients toward camera in InstanceLists.prepare" {
     assert lists.clear_ones.draws.len() == 1u64
     let draw = lists.clear_ones.draws[0u64]
     // Row 0..3 hold current matrix columns transposed: Z-axis column should align with camera eye direction.
-    let row = lists.instances[draw.from.to_u64()]
+    let row = lists.row_at(draw.from)
     let z_axis = pe_math.vec3(row.current[0u64][2u64], row.current[1u64][2u64], row.current[2u64][2u64]).normalize()
     assert z_axis.dot(eye.normalize()) > 0.9999f32
 }
@@ -1291,8 +1345,8 @@ test "retained draws refresh on detail changes and repaint at the same address" 
             assert part.pieces.cap() == 1u64 && part.made.cap() == 1u64
             let .Some(prop) = fast.groups[0u64].props.get(0u64) else { assert false; return }
             assert prop.solid
-            assert prop.made.start == start
-            assert prop.made.row.tint == fast.instances[0u64].tint
+            assert prop.start == start
+            assert part.made[0u64].row.tint == fast.instances[0u64].tint
         }
     }
 }
@@ -1679,7 +1733,7 @@ test "ER-151 moving opaque and blended groups warm offscreen and reject late mis
                 audit.frame.audit = true
                 std.sync.SimPool.with_threads<()>(workers, || { fast.prepare([state], []) })
                 std.sync.SimPool.with_threads<()>(workers, || { audit.prepare([state], []) })
-                if frame < 2u32 { assert fast.instances.is_empty() }
+                if frame < 2u32 { assert fast.draw_ids.is_empty() }
                 if frame == 1u32 || frame == 2u32 { assert fast.groups[0u64].lists.moving_hits == last + 1u64 }
                 if frame == 13u32 || frame == 17u32 || frame == 22u32 || frame == 28u32 {
                     assert fast.groups[0u64].lists.moving_hits == 0u64

@@ -21,25 +21,31 @@ pub struct ListView {
 pub struct BoxTest {
     clip: pe_math.Mat4
     planes: [pe_math.Vec3; 6]
+    pad4: [f32; 6]
+    pad5: [f32; 6]
     perspective: bool
 }
 
 pub fn BoxTest.new(v: ListView) -> BoxTest {
     let (x, y, z, w) = (clip_row(v.clip, 0u64), clip_row(v.clip, 1u64), clip_row(v.clip, 2u64), clip_row(v.clip, 3u64))
     let perspective = w != pe_math.Vec3.zero()
-    BoxTest {
-        clip: v.clip
-        planes: [
-            w.add(x).abs(), w.sub(x).abs(), w.add(y).abs(), w.sub(y).abs(),
-            if perspective { z.abs() } else { w.add(z).abs() },
-            w.sub(z).abs(),
-        ]
-        perspective
+    let planes: [pe_math.Vec3; 6] = [
+        w.add(x).abs(), w.sub(x).abs(), w.add(y).abs(), w.sub(y).abs(),
+        if perspective { z.abs() } else { w.add(z).abs() },
+        w.sub(z).abs(),
+    ]
+    let pad4 = [0.0f32; 6]
+    let pad5 = [0.0f32; 6]
+    for i in 0u64..6u64 {
+        let sum = planes[i].x + planes[i].y + planes[i].z
+        pad4[i] = sum * 0.04f32
+        pad5[i] = sum * 0.05f32
     }
+    BoxTest { clip: v.clip, planes, pad4, pad5, perspective }
 }
 
 @inline
-pub fn BoxTest.visible(t: BoxTest, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
+pub fn BoxTest.visible(t: view BoxTest, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
     let mid = lo.add(hi).scale(0.5f32)
     let ext = hi.sub(lo).scale(0.5f32).add(pe_math.Vec3.splat(pad))
     let p = t.clip.mul_vec4(mid.extend(1.0f32))
@@ -49,6 +55,35 @@ pub fn BoxTest.visible(t: BoxTest, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32)
         && p.w - p.y >= -t.planes[3u64].dot(ext)
         && (if t.perspective { p.z } else { p.w + p.z }) >= -t.planes[4u64].dot(ext)
         && p.w - p.z >= -t.planes[5u64].dot(ext)
+}
+
+/// Evaluates both `pad = 0.04` (draw) and `pad = 0.05` (hysteresis) from precomputed `(mid, half)`
+/// with a single `clip * mid` multiply and a single `planes[i].dot(half)` per plane.
+@inline
+pub fn BoxTest.test_pair(t: view BoxTest, mid: pe_math.Vec3, half: pe_math.Vec3) -> (bool, bool) {
+    let p = t.clip.mul_vec4(mid.extend(1.0f32))
+    let d0 = t.planes[0u64].dot(half)
+    let v0 = p.w + p.x + d0
+    if v0 < -t.pad5[0u64] { return (false, false) }
+    let d1 = t.planes[1u64].dot(half)
+    let v1 = p.w - p.x + d1
+    if v1 < -t.pad5[1u64] { return (false, false) }
+    let d2 = t.planes[2u64].dot(half)
+    let v2 = p.w + p.y + d2
+    if v2 < -t.pad5[2u64] { return (false, false) }
+    let d3 = t.planes[3u64].dot(half)
+    let v3 = p.w - p.y + d3
+    if v3 < -t.pad5[3u64] { return (false, false) }
+    let z = if t.perspective { p.z } else { p.w + p.z }
+    let d4 = t.planes[4u64].dot(half)
+    let v4 = z + d4
+    if v4 < -t.pad5[4u64] { return (false, false) }
+    let d5 = t.planes[5u64].dot(half)
+    let v5 = p.w - p.z + d5
+    if v5 < -t.pad5[5u64] { return (false, false) }
+    let seen = v0 >= -t.pad4[0u64] && v1 >= -t.pad4[1u64] && v2 >= -t.pad4[2u64]
+        && v3 >= -t.pad4[3u64] && v4 >= -t.pad4[4u64] && v5 >= -t.pad4[5u64]
+    (seen, true)
 }
 
 /// Tests an AABB against one camera frustum using precomputed plane extents.

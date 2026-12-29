@@ -280,6 +280,7 @@ struct PieceTally{first:atomic<u32>,pieces:atomic<u32>,triangles:atomic<u32>,lat
 @group(0) @binding(12) var<uniform> list:PieceList;
 @group(0) @binding(13) var wide_depth:texture_2d<f32>;
 @group(0) @binding(14) var<storage,read_write> tally:PieceTally;
+@group(0) @binding(15) var<storage,read> piece_source_rows:array<u32>;
 // Whether every tile that a box can touch holds only nearer surfaces. A tile
 // keeps its farthest depth, so a gap anywhere in it lets the box through.
 fn piece_behind(piece:Piece,view:mat4x4f,last_frame:bool)->bool{
@@ -356,7 +357,11 @@ fn piece_behind(piece:Piece,view:mat4x4f,last_frame:bool)->bool{
   let first=pieces[i].first;
   let place=marks[i].y-marks[first].y;
   let chosen=(marks[i].x&list.marks)!=0u;
-  if chosen{piece_rows[first+place]=list.row+i;}
+  if chosen{
+    var row=list.row+i;
+    if list.unused!=0u{row=piece_source_rows[row];}
+    piece_rows[first+place]=row;
+  }
   if i+1u>=list.pieces||pieces[i+1u].first!=first{
     piece_draws[pieces[i].draw].instances=place+u32(chosen);
   }

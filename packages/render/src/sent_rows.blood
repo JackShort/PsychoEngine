@@ -4,6 +4,8 @@ namespace pe_render
 /// Bytes that are compared and sent at once. Smaller pieces find more that is still the same, but a
 /// write for each of them costs more than its bytes.
 pub const SENT_BLOCK: u64 = 7680u64
+/// Number of 192-byte `ObjectRow`s per `SENT_BLOCK` (`7680 / 192 = 40`).
+pub const OBJECTS_PER_BLOCK: u64 = SENT_BLOCK / OBJECT_BYTES
 
 /// Minimum CPU shadow capacity before shrinking after sustained smaller payloads.
 priv const SENT_SHRINK_MIN: u64 = 262144u64
@@ -187,6 +189,7 @@ pub struct SentRows {
     pool: Pool
     label: str
     usage: u32
+    block: u64 = SENT_BLOCK
     /// What the card holds, and how much of that has been sent
     held: Vec<u8>
     known: u64 = 0u64
@@ -197,8 +200,13 @@ pub struct SentRows {
 
 /// `bytes` is how much fits before the buffer has to grow.
 pub fn SentRows.new(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: u64) -> SentRows fails { KeepError, pe_gpu_abi.AbiError } {
+    SentRows.new_blocked(mut k, pool, label, usage, bytes, SENT_BLOCK)?
+}
+
+/// Same as `SentRows.new`, with a custom diff block size (rounded down to a 4-byte multiple).
+pub fn SentRows.new_blocked(mut k: Keeper, pool: Pool, label: str, usage: u32, bytes: u64, block: u64) -> SentRows fails { KeepError, pe_gpu_abi.AbiError } {
     let buffer = k.buffer(pool, label, bytes, usage)?
-    SentRows { buffer, pool, label: label.clone(), usage, held: [] }
+    SentRows { buffer, pool, label: label.clone(), usage, block: std.num.max(block & ~3u64, 4u64), held: [] }
 }
 
 /// Rows in the first `bytes` of a buffer that has more behind them. There may never be more than fit there.
@@ -231,11 +239,12 @@ pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [
         s.small_frames = 0u32
     }
     s.front = front
+    let block = s.block
     let known = std.num.min(s.known, bytes.len())
     let (at, from) = (0u64, 0u64)
     let differs = false
     while at < known {
-        let to = std.num.min(at + SENT_BLOCK, known)
+        let to = std.num.min(at + block, known)
         // These are packed GPU bytes, including any float bit patterns.
         // Use the byte comparator so long unchanged blocks compare in lanes.
         let same = std.bytes.eq(bytes[at..to], s.held.view_of()[at..to])
@@ -246,11 +255,74 @@ pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [
     }
     if !differs { from = known }
     if from < bytes.len() { s.write(mut k, bytes, from, bytes.len())? }
-    if s.held.cap() > SENT_SHRINK_MIN && bytes.len() * 4u64 < s.held.cap() {
+    s.maybe_shrink(bytes.len())
+    grows
+}
+
+/// Diffs and uploads ONLY the `SENT_BLOCK`-sized blocks marked in `dirty_blocks` (bit `blk` in
+/// word `blk >> 6`), coalescing adjacent changed blocks into minimal GPU writes. When `full` is
+/// true, the buffer grows, or no shadow exists yet, falls back to a complete scan/upload.
+pub fn SentRows.send_dirty(
+    mut s: SentRows, mut k: Keeper, bytes: [u8], dirty_blocks: [u64], full: bool,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if bytes.is_empty() { s.written = 0u64; return false }
+    if full || s.known == 0u64 || s.front != 0u64 || bytes.len() > s.buffer.size {
+        return s.send_behind(mut k, 0u64, bytes)?
+    }
+    s.written = 0u64
+    let block = s.block
+    let known = std.num.min(s.known, bytes.len())
+    let (from, run_end) = (0u64, 0u64)
+    let differs = false
+    for w in 0u64..dirty_blocks.len() {
+        let word = dirty_blocks[w]
+        if word == 0u64 {
+            if differs {
+                s.write(mut k, bytes, from, run_end)?
+                differs = false
+            }
+            continue
+        }
+        let base_blk = w << 6u64
+        while word != 0u64 {
+            let bit = std.u64.trailing_zeros(word)
+            word &= word - 1u64
+            let at = (base_blk + bit) * block
+            if at >= known { break }
+            let to = std.num.min(at + block, known)
+            if differs && run_end != at {
+                s.write(mut k, bytes, from, run_end)?
+                differs = false
+            }
+            if !std.bytes.eq(bytes[at..to], s.held.view_of()[at..to]) {
+                if !differs { from = at; differs = true }
+                run_end = to
+            } else if differs {
+                s.write(mut k, bytes, from, run_end)?
+                differs = false
+            }
+        }
+    }
+    if known < bytes.len() {
+        if differs && run_end == known {
+            s.write(mut k, bytes, from, bytes.len())?
+        } else {
+            if differs { s.write(mut k, bytes, from, run_end)? }
+            s.write(mut k, bytes, known, bytes.len())?
+        }
+    } else if differs {
+        s.write(mut k, bytes, from, run_end)?
+    }
+    s.maybe_shrink(bytes.len())
+    false
+}
+
+priv fn SentRows.maybe_shrink(mut s: SentRows, live_len: u64) {
+    if s.held.cap() > SENT_SHRINK_MIN && live_len * 4u64 < s.held.cap() {
         s.small_frames += 1u32
         if s.small_frames >= SENT_SHRINK_FRAMES {
-            let keep = std.num.min(s.known, bytes.len())
-            let next = Vec.with_capacity<u8>(bytes.len())
+            let keep = std.num.min(s.known, live_len)
+            let next = Vec.with_capacity<u8>(live_len)
             if keep > 0u64 { next.push_bytes(s.held.view_of()[0u64..keep]) }
             s.held = move next
             s.known = keep
@@ -259,7 +331,6 @@ pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [
     } else {
         s.small_frames = 0u32
     }
-    grows
 }
 
 priv fn SentRows.write(mut s: SentRows, mut k: Keeper, bytes: [u8], from: u64, to: u64) fails { pe_gpu_abi.AbiError } {
@@ -295,10 +366,20 @@ fn power_of_two(n: u64) -> u64 {
     size
 }
 
-/// The rows of all pieces, and the numbers 0, 1, 2 and so on that the vertex stage counts them by.
+/// One 4-byte draw-order indirection entry pointing to a persistent/ephemeral slot in `InstanceLists.instances`.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct DrawSlot {
+    pub id: u32 = 0u32
+}
+
+/// The rows of all pieces, identity numbers 0, 1, 2... for clustered draws, and the compact
+/// 4-byte `draw_ids` indirection table mapping each draw instance to its persistent row slot.
 pub struct PieceBuffers {
     pub rows: SentRows
     pub numbers: pe_gpu_abi.Buffer
+    pub draw_ids: SentRows
 }
 
 /// `rows` is how many fit before the buffers have to grow.
@@ -307,6 +388,7 @@ pub fn PieceBuffers.new(mut k: Keeper, rows: u64) -> PieceBuffers fails { KeepEr
     PieceBuffers {
         rows: SentRows.new(mut k, .Geometry, "visual instances", gpu.BUF_STORAGE, room * OBJECT_BYTES)?
         numbers: k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, counted(room).view_of())?
+        draw_ids: SentRows.new_blocked(mut k, .Geometry, "visual draw ids", gpu.BUF_VERTEX | gpu.BUF_STORAGE, room * 4u64, 1024u64)?
     }
 }
 
@@ -323,9 +405,30 @@ pub fn PieceBuffers.send(mut p: PieceBuffers, mut k: Keeper, rows: Vec<ObjectRow
     grown
 }
 
+/// Sends persistent instance slots (dirty-block filtered) and compact 4-byte draw-order indirection
+/// IDs. Returns `(rows_grown, draw_ids_grown)`.
+pub fn PieceBuffers.send_indexed(
+    mut p: PieceBuffers, mut k: Keeper, rows: Vec<ObjectRow>, dirty_blocks: [u64], full: bool, draw_ids: Vec<DrawSlot>,
+) -> (bool, bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    let rows_grown = false
+    if !rows.is_empty() {
+        rows_grown = p.rows.send_dirty(mut k, std.pod.vec_as_bytes<ObjectRow>(rows), dirty_blocks, full)?
+        if rows_grown {
+            k.release_buffer(.Geometry, p.numbers)
+            let count = std.num.max(p.rows.buffer.size / OBJECT_BYTES, rows.len())
+            p.numbers = k.filled(.Geometry, "visual instance ids", gpu.BUF_VERTEX, counted(count).view_of())?
+        }
+    }
+    let ids_grown = if draw_ids.is_empty() { false } else {
+        p.draw_ids.send(mut k, std.pod.vec_as_bytes<DrawSlot>(draw_ids))?
+    }
+    (rows_grown, ids_grown)
+}
+
 pub fn PieceBuffers.give_back(p: PieceBuffers, mut k: Keeper) {
     k.release_buffer(.Geometry, p.rows.buffer)
     k.release_buffer(.Geometry, p.numbers)
+    k.release_buffer(.Geometry, p.draw_ids.buffer)
 }
 
 priv fn counted(n: u64) -> Vec<u8> {

@@ -59,9 +59,6 @@ pub struct SceneModels {
     /// The materials that the game writes itself. At most one, and `Painter.take_materials` makes it.
     pub books: Vec<MaterialBook> = []
     pub wear: Vec<SceneMaterials>
-    /// Reusable per-frame scratch buffers for `Behind.prepare`.
-    priv scratch_draws: Vec<PieceDraw> = []
-    priv scratch_boxes: Vec<PieceBox> = []
 }
 
 /// Makes the painter draw `lists` from now on, in place of the models that it was made with. `rows` is how
@@ -309,19 +306,12 @@ fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunS
     m.wind = state.wind
     let plan: view LampPlan = light.lamps.shadows.plan
     m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles])
-    if m.rows.send(mut k, m.lists.instances)? { m.unbind(mut k) }
+    let (rows_grown, ids_grown) = m.rows.send_indexed(mut k, m.lists.instances, m.lists.dirty_blocks.view_of(), m.lists.pool_full_dirty, m.lists.draw_ids)?
+    m.lists.clear_dirty()
+    if rows_grown { m.unbind(mut k) }
+    if ids_grown { m.behind.unbind(mut k) }
     if !m.cuts.is_empty() { m.cuts[0u64].cut.cast(mut k, m.lists.cut_casts)? }
-    m.scratch_draws.clear()
-    m.scratch_draws.reserve(m.lists.solid.draws.len())
-    for d in m.lists.solid.draws {
-        m.scratch_draws.push(PieceDraw { first_index: d.first, indices: d.count, first_instance: d.from, instances: d.to - d.from })
-    }
-    m.scratch_boxes.clear()
-    m.scratch_boxes.reserve(m.lists.boxes.len())
-    for b in m.lists.boxes {
-        m.scratch_boxes.push(PieceBox.new(b.lo, b.hi))
-    }
-    m.behind.prepare(mut k, m.scratch_draws.view_of(), m.scratch_boxes.view_of(), true)?
+    m.behind.prepare_solid(mut k, m.lists.solid.draws.view_of(), m.lists.boxes.view_of(), .Some(m.rows.draw_ids.buffer), true)?
 }
 
 /// What the last pictures left out because it stands behind others.
@@ -440,7 +430,7 @@ fn SceneModels.dress(mut m: SceneModels, mut k: Keeper, light: Light, move s: Ma
 priv fn SceneModels.open(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
     e.set_render_pipeline(pipeline)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
-    e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+    e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
     e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
 }
 

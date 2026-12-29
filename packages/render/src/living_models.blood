@@ -43,6 +43,9 @@ pub struct LivingModels {
     joints: SentRows
     table: SentRows
     rows: Vec<TableRow>
+    sent_slab_gen: u64 = 0u64
+    sent_table_init: bool = false
+    sent_shapes_empty: bool = true
     lamp_rows: Vec<art.RadianceLight> = []
     motion: Vec<MotionRow> = []
     motion_words: Vec<MotionWord> = []
@@ -213,11 +216,26 @@ fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) {
 
 /// Sends the joints and shapes that `prepare` found. Returns whether the joints have another buffer now.
 fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    l.rows.clear()
-    for words in l.slabs.rows { l.rows.push(TableRow { words }) }
-    while l.rows.len() < l.posed.slab_room { l.rows.push(TableRow { words: [0u32; 4] }) }
-    for words in l.posed.shapes { l.rows.push(TableRow { words }) }
-    if !l.rows.is_empty() { let _ = l.table.send(mut k, std.pod.vec_as_bytes<TableRow>(l.rows))? }
+    let shapes_empty = l.posed.shapes.is_empty()
+    let slabs_empty = l.slabs.rows.is_empty()
+    let table_unchanged = if shapes_empty && slabs_empty {
+        // WebGPU buffers are zero-initialized on creation; skip filling/diffing `slab_room`
+        // zeros on every frame when neither layered slabs nor morph shapes exist.
+        !l.sent_table_init || (l.sent_shapes_empty && l.slabs.generation == l.sent_slab_gen)
+    } else {
+        l.sent_table_init && shapes_empty && l.sent_shapes_empty && l.slabs.generation == l.sent_slab_gen
+    }
+    if !table_unchanged {
+        l.rows.clear()
+        l.rows.reserve(l.posed.slab_room + l.posed.shapes.len())
+        for words in l.slabs.rows { l.rows.push(TableRow { words }) }
+        while l.rows.len() < l.posed.slab_room { l.rows.push(TableRow { words: [0u32; 4] }) }
+        for words in l.posed.shapes { l.rows.push(TableRow { words }) }
+        if !l.rows.is_empty() { let _ = l.table.send(mut k, std.pod.vec_as_bytes<TableRow>(l.rows))? }
+        l.sent_table_init = true
+        l.sent_slab_gen = l.slabs.generation
+        l.sent_shapes_empty = shapes_empty
+    }
     if l.posed.homes == 0u64 && l.posed.joints.is_empty() { return false }
     let grown = l.joints.send_behind(mut k, l.posed.homes * JOINT_BYTES, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?
     if grown {

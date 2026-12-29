@@ -131,3 +131,53 @@ test "Behind.prepare uploads only dirty blocks, resets draw buffers on zero-inst
         assert write_bytes_for(k, b.lists[list], f5) == (16u64, 1u64)
     }
 }
+
+test "Behind.prepare_solid encodes indirect source_rows mode and rebinds when draw_ids grows" {
+    let k = Keeper.new(640u32, 360u32, 1u64 << 28u64)
+    let b = Behind.new(mut k)?
+    b.pays.on = true
+    let draws: Vec<ListDraw> = []
+    let boxes: Vec<PieceBounds> = []
+    for i in 0u32..40u32 {
+        draws.push(ListDraw {
+            first: i * 1000u32, count: 3000u32, from: i * 50u32, to: (i + 1u32) * 50u32
+            masked: false, master: 0u32, unlit: false, frosted: false, glass: false, program: 0u32
+        })
+        for j in 0u32..50u32 {
+            let p = pe_math.vec3(i.to_f32() * 2.0f32, 0.0f32, j.to_f32() * 2.0f32)
+            boxes.push(PieceBounds { lo: p, hi: p.add(pe_math.Vec3.one()) })
+        }
+    }
+    let ids_a = k.buffer(.Geometry, "draw ids a", 2000u64 * 4u64, gpu.BUF_VERTEX | gpu.BUF_STORAGE)?
+    let ids_b = k.buffer(.Geometry, "draw ids b", 4000u64 * 4u64, gpu.BUF_VERTEX | gpu.BUF_STORAGE)?
+    let uniform = k.buffer(.Rest, "behind uniform", 256u64, gpu.BUF_UNIFORM)?
+    let depth_desc = pe_gpu_abi.ImageDesc { width: 8u32, height: 8u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED }
+    let (_, depth_view) = k.seen(.Rest, "behind depth", depth_desc, pe_gpu_abi.VIEW_2D)?
+    let z = CutDepth { depth: depth_view, wide: depth_view }
+
+    // Frame 0: indirect `source_rows = .Some(ids_a)` writes `unused = 1` in `b.lists[0..3]`.
+    let f0 = k.dev.stream.cmds.len()
+    b.prepare_solid(mut k, draws.view_of(), boxes.view_of(), .Some(ids_a), true)?
+    assert b.culls()
+    let list_bytes = Vec.filled<u8>(16u64, 0u8)
+    written_to(k, b.lists[0u64], f0, mut list_bytes)
+    assert word_of(list_bytes.view_of(), 0u64) == 2000u32
+    assert word_of(list_bytes.view_of(), 1u64) == 0u32
+    assert word_of(list_bytes.view_of(), 2u64) == 1u32
+    assert word_of(list_bytes.view_of(), 3u64) == 1u32
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_compute("behind", .None)
+    b.encode(mut k, mut e, uniform, z, false)?
+    e.end_compute_pass()
+    let first_bound = match b.bound { .Some(g) => g.source_rows, .None => { assert false; ids_a.lease } }
+    assert first_bound == ids_a.lease
+
+    // Replacing `source_rows` with grown `ids_b` automatically invalidates and rebinds pack bind groups.
+    b.prepare_solid(mut k, draws.view_of(), boxes.view_of(), .Some(ids_b), true)?
+    let e2 = pe_gpu_abi.CommandEncoder.new()
+    e2.begin_wide_compute("behind2", .None)
+    b.encode(mut k, mut e2, uniform, z, false)?
+    e2.end_compute_pass()
+    let next_bound = match b.bound { .Some(g) => g.source_rows, .None => { assert false; ids_a.lease } }
+    assert next_bound == ids_b.lease
+}

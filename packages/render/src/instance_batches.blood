@@ -10,6 +10,11 @@ pub const PIECE_PROGRAMS: u64 = 5u64
 /// in it below them.
 pub const GROUP_ROW_BITS: u32 = 20u32
 priv const GROUP_ROW_MASK: u32 = (1u32 << GROUP_ROW_BITS) - 1u32
+/// High bit in `ListedPiece.object` marking a group-local ephemeral row instead of a direct
+/// persistent slot in `InstanceLists.instances`.
+pub const EPHEMERAL_BIT: u32 = 1u32 << 31u32
+/// Sentinel in `ActorLists.object_slots` marking an ephemeral row allocated in the pool tail.
+pub const EPHEMERAL_SLOT: u32 = std.u32.MAX
 
 /// One draw of a piece in one list. Most pieces are in several, and sorting moves these, so the row
 /// itself stays in one place.
@@ -113,6 +118,7 @@ pub struct PieceBatch {
     priv runs: Vec<MeshRun>
     priv ranked: Vec<u32>
     priv table: Vec<u32>
+    priv used_slots: Vec<u32> = []
 }
 
 pub fn PieceBatch.new(keeps_reach: bool, keeps_boxes: bool) -> PieceBatch {
@@ -163,6 +169,105 @@ priv fn ListedPiece.kind(p: view ListedPiece) -> u32 {
 @inline
 pub fn group_row(groups: [ActorGroup], at: u32) -> ObjectRow {
     groups[(at >> GROUP_ROW_BITS).to_u64()].lists.objects[(at & GROUP_ROW_MASK).to_u64()]
+}
+
+/// Resolves an encoded `ListedPiece.object` handle into its final persistent or ephemeral slot index
+/// in `InstanceLists.instances`. Direct persistent slots have bit 31 clear and resolve in 0 loads.
+@inline
+pub fn resolve_slot(groups: [ActorGroup], at: u32) -> u32 {
+    if (at & EPHEMERAL_BIT) == 0u32 { return at }
+    let raw = at & ~EPHEMERAL_BIT
+    groups[(raw >> GROUP_ROW_BITS).to_u64()].lists.ephemeral_slots[(raw & GROUP_ROW_MASK).to_u64()]
+}
+
+@inline
+pub fn mark_dirty_slot_bits(mut dirty_blocks: Vec<u64>, slot: u64) {
+    let blk = slot / OBJECTS_PER_BLOCK
+    let w = blk >> 6u64
+    while dirty_blocks.len() <= w { dirty_blocks.push(0u64) }
+    dirty_blocks[w] |= 1u64 << (blk & 63u64)
+}
+
+priv fn batch_row_partition(left: [u64], right: [u64], k: u64) -> u64 {
+    let lo = if k > right.len() { k - right.len() } else { 0u64 }
+    let hi = std.num.min(k, left.len())
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if left[mid] <= right[k - mid - 1u64] { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn batch_merge_window(all: [u64], at: u64, width: u64, mut dst: [u64]) {
+    let span = width * 2u64
+    let base = (at / span) * span
+    let center = std.num.min(base + width, all.len())
+    let end = std.num.min(base + span, all.len())
+    if center == end || all[center - 1u64] <= all[center] {
+        let _ = dst.copy_from(all[at..at + dst.len()])
+        return
+    }
+    let left = all[base..center]
+    let right = all[center..end]
+    let i = batch_row_partition(left, right, at - base)
+    let j = at - base - i
+    let k = 0u64
+    while k < dst.len() && i < left.len() && j < right.len() {
+        let a = left[i]
+        let b = right[j]
+        let first = a <= b
+        dst[k] = if first { a } else { b }
+        if first { i += 1u64 } else { j += 1u64 }
+        k += 1u64
+    }
+    if k < dst.len() {
+        let tail = dst.len() - k
+        if i < left.len() { for x in 0u64..tail { dst[k + x] = left[i + x] } }
+        else { for x in 0u64..tail { dst[k + x] = right[j + x] } }
+    }
+}
+
+/// Deterministic parallel u64 sort tuned for very large visible draw lists (`n >= 32768`),
+/// avoiding worker wakeup barriers when single-thread `sort_u64` is already sub-100us.
+/// Output is bit-exact across 1T, 2T, 4T, and 8T.
+pub fn render_sort_u64(mut keys: Vec<u64>, mut scratch: Vec<u64>) {
+    let n = keys.len()
+    if n < 32768u64 || !prepare_parallel() {
+        keys.sort_u64()
+        return
+    }
+    let workers = std.num.min(4u64, pe_codec.PreparePool.configured_threads())
+    if workers < 2u64 {
+        keys.sort_u64()
+        return
+    }
+    let i = 1u64
+    while i < n && keys[i - 1u64] <= keys[i] { i += 1u64 }
+    if i == n { return }
+    if i == 1u64 {
+        while i < n && keys[i - 1u64] >= keys[i] { i += 1u64 }
+        if i == n { keys.reverse(); return }
+    }
+    let width = (n + workers - 1u64) / workers
+    pe_codec.PreparePool.par_chunks_mut<u64>(mut keys.slice_mut(0u64, n), width, |_: u64, mut chunk: [u64]| {
+        chunk.sort_u64()
+    })
+    if scratch.len() < n {
+        scratch.reserve(n - scratch.len())
+        while scratch.len() < n { scratch.push(0u64) }
+    } else {
+        scratch.truncate(n)
+    }
+    let run = width
+    while run < n {
+        let step = run
+        let source = keys.view_of()
+        pe_codec.PreparePool.par_chunks_mut<u64>(mut scratch.slice_mut(0u64, n), width, |id: u64, mut part: [u64]| {
+            batch_merge_window(source, id * width, step, mut part)
+        })
+        std.mem.swap(mut keys, mut scratch)
+        run *= 2u64
+    }
 }
 
 /// Copy one grouped row into its final slot without returning a 192-byte
@@ -225,6 +330,57 @@ priv fn emit_clear_rows(
     }
 }
 
+/// Emits sorted transparent draw IDs from `pending` into `draw_ids`, expanding closed glass
+/// (`item.faces`) into two ephemeral rows at the tail of `instances`.
+priv fn emit_clear_rows_indexed(
+    mut draws: Vec<ListDraw>, mut reach: Vec<pe_math.Vec4>, keeps_reach: bool
+    keys: [u64], pending: [ListedPiece], groups: [ActorGroup],
+    mut instances: Vec<ObjectRow>, mut dirty_blocks: Vec<u64>, mut draw_ids: Vec<DrawSlot>,
+) {
+    draw_ids.reserve(keys.len())
+    for i in 0u64..keys.len() {
+        let item: view ListedPiece = pending[keys[i] & 0xffff_ffffu64]
+        let base_slot = resolve_slot(groups, item.object)
+        let from = draw_ids.len().to_u32()
+        if item.faces {
+            instances.reserve(2u64)
+            draw_ids.reserve(2u64)
+            let base_row = instances[base_slot.to_u64()]
+            let flags = base_row.custom[2u64]
+            let far_slot = instances.len().to_u32()
+            instances.push(base_row)
+            instances[far_slot.to_u64()].custom[2u64] = flags | ROW_FAR_FACES
+            mark_dirty_slot_bits(mut dirty_blocks, far_slot.to_u64())
+            let near_slot = instances.len().to_u32()
+            instances.push(base_row)
+            instances[near_slot.to_u64()].custom[2u64] = flags | ROW_NEAR_FACES
+            mark_dirty_slot_bits(mut dirty_blocks, near_slot.to_u64())
+            draw_ids.push(DrawSlot { id: far_slot })
+            draw_ids.push(DrawSlot { id: near_slot })
+        } else {
+            draw_ids.push(DrawSlot { id: base_slot })
+        }
+        let to = draw_ids.len().to_u32()
+        if keeps_reach { for _ in from..to { reach.push(item.reach) } }
+        let n = draws.len()
+        if n > 0u64 {
+            let last: view ListDraw = draws[n - 1u64]
+            if last.first == item.start && last.master == item.master && last.unlit == item.unlit && last.program == item.program {
+                let frosted = last.frosted || item.frosted
+                let glass = last.glass || item.glass
+                draws[n - 1u64].to = to
+                draws[n - 1u64].frosted = frosted
+                draws[n - 1u64].glass = glass
+                continue
+            }
+        }
+        draws.push(ListDraw {
+            first: item.start, count: item.count, from, to, masked: item.masked, master: item.master
+            unlit: item.unlit, frosted: item.frosted, glass: item.glass, program: item.program
+        })
+    }
+}
+
 /// See-through pieces, strictly from far to near. Only neighbours of one mesh and look are drawn at
 /// once, or the order would be wrong.
 pub fn PieceBatch.compile_clear(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
@@ -233,7 +389,7 @@ pub fn PieceBatch.compile_clear(mut b: PieceBatch, groups: [ActorGroup], mut ins
     for i in 0u64..b.pending.len() {
         b.keys.push(((ordered_bits(b.pending[i].distance) ^ 0xffff_ffffu32).to_u64() << 32u64) | i)
     }
-    pe_codec.PreparePool.sort_rows(mut b.keys, mut b.key_scratch)
+    render_sort_u64(mut b.keys, mut b.key_scratch)
     if b.keeps_reach { b.reach.clear() }
     b.reach_start = instances.len()
     emit_clear_rows(mut b.draws, mut b.reach, b.keeps_reach, b.keys.view_of(), b.pending.view_of(), groups, mut instances)
@@ -242,29 +398,89 @@ pub fn PieceBatch.compile_clear(mut b: PieceBatch, groups: [ActorGroup], mut ins
     b.starts = [0u64, b.builtin_end, b.builtin_end, b.builtin_end, b.builtin_end]
 }
 
-/// Puts the pending pieces into `order`: by program, material and holes, then the mesh whose nearest
-/// copy is nearest, then its copies from near to far.
-priv fn PieceBatch.arrange(mut b: PieceBatch) {
+/// Indexed see-through batch writing compact 4-byte `draw_ids` referencing persistent/ephemeral slots.
+pub fn PieceBatch.compile_clear_indexed(
+    mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>, mut dirty_blocks: Vec<u64>, mut draw_ids: Vec<DrawSlot>,
+) {
+    b.forget()
     let n = b.pending.len()
     b.keys.clear()
+    if n > 0u64 {
+        b.keys.reserve(n)
+        for i in 0u64..n {
+            b.keys.push(((ordered_bits(b.pending[i].distance) ^ 0xffff_ffffu32).to_u64() << 32u64) | i)
+        }
+        render_sort_u64(mut b.keys, mut b.key_scratch)
+    }
+    if b.keeps_reach { b.reach.clear() }
+    b.reach_start = draw_ids.len()
+    emit_clear_rows_indexed(mut b.draws, mut b.reach, b.keeps_reach, b.keys.view_of(), b.pending.view_of(), groups, mut instances, mut dirty_blocks, mut draw_ids)
+    b.pending.clear()
+    b.builtin_end = b.draws.len()
+    b.starts = [0u64, b.builtin_end, b.builtin_end, b.builtin_end, b.builtin_end]
+}
+
+priv fn PieceBatch.rehash_runs(mut b: PieceBatch, next_size: u64) {
+    zeroed(mut b.table, next_size)
+    b.used_slots.clear()
+    let mask = next_size - 1u64
+    for r in 0u64..b.runs.len() {
+        let run: view MeshRun = b.runs[r]
+        let slot = ((((run.kind.to_u64() << 32u64) | run.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & mask
+        while b.table[slot] != 0u32 { slot = (slot + 1u64) & mask }
+        b.table[slot] = r.to_u32() + 1u32
+        b.used_slots.push(slot.to_u32())
+    }
+}
+
+/// Puts the pending pieces into `order`: by program, material and holes, then the mesh whose nearest
+/// copy is nearest, then its copies from near to far. Pass `parallel_inner = false` when already
+/// executing inside an outer `PreparePool` dispatch across multiple batches.
+pub fn PieceBatch.arrange_solid(mut b: PieceBatch, parallel_inner: bool = true) {
+    b.arrange(parallel_inner)
+}
+
+priv fn PieceBatch.arrange(mut b: PieceBatch, parallel_inner: bool) {
+    let n = b.pending.len()
+    if n == 0u64 {
+        b.runs.clear()
+        b.ranked.clear()
+        b.order.clear()
+        return
+    }
+    b.keys.clear()
+    b.keys.reserve(n)
     for i in 0u64..n { b.keys.push((ordered_bits(b.pending[i].distance).to_u64() << 32u64) | i) }
-    pe_codec.PreparePool.sort_rows(mut b.keys, mut b.key_scratch)
-    let size = 16u64
-    while size < n * 2u64 { size *= 2u64 }
-    zeroed(mut b.table, size)
+    if parallel_inner { render_sort_u64(mut b.keys, mut b.key_scratch) } else { b.keys.sort_u64() }
+    if b.table.is_empty() {
+        zeroed(mut b.table, 256u64)
+        b.used_slots.clear()
+    } else {
+        for s in b.used_slots { b.table[s.to_u64()] = 0u32 }
+        b.used_slots.clear()
+    }
     b.runs.clear()
     b.run_of.clear()
+    b.run_of.reserve(n)
     // From near to far, so the first copy of a mesh is its nearest.
     for i in 0u64..n {
         let key = b.keys[i]
         let p: view ListedPiece = b.pending[key & 0xffff_ffffu64]
         let kind = p.kind()
-        let slot = ((((kind.to_u64() << 32u64) | p.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & (size - 1u64)
+        let mask = b.table.len() - 1u64
+        let slot = ((((kind.to_u64() << 32u64) | p.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & mask
         loop {
             let run = b.table[slot]
             if run == 0u32 {
+                if (b.runs.len() + 1u64) * 2u64 >= b.table.len() {
+                    b.rehash_runs(b.table.len() * 2u64)
+                    mask = b.table.len() - 1u64
+                    slot = ((((kind.to_u64() << 32u64) | p.start.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 32u64) & mask
+                    while b.table[slot] != 0u32 { slot = (slot + 1u64) & mask }
+                }
                 b.runs.push(MeshRun { kind, start: p.start, near: (key >> 32u64).to_u32(), count: 1u32 })
                 b.table[slot] = b.runs.len().to_u32()
+                b.used_slots.push(slot.to_u32())
                 b.run_of.push(b.runs.len().to_u32() - 1u32)
                 break
             }
@@ -274,7 +490,7 @@ priv fn PieceBatch.arrange(mut b: PieceBatch) {
                 b.run_of.push(run - 1u32)
                 break
             }
-            slot = (slot + 1u64) & (size - 1u64)
+            slot = (slot + 1u64) & mask
         }
     }
     b.ranked.clear()
@@ -296,7 +512,12 @@ priv fn PieceBatch.arrange(mut b: PieceBatch) {
         b.runs[run].at = at
         at += b.runs[run].count
     }
-    zeroed(mut b.order, n)
+    if b.order.len() < n {
+        b.order.reserve(n - b.order.len())
+        while b.order.len() < n { b.order.push(0u32) }
+    } else {
+        b.order.truncate(n)
+    }
     for i in 0u64..n {
         let run = b.run_of[i].to_u64()
         b.order[b.runs[run].at.to_u64()] = (b.keys[i] & 0xffff_ffffu64).to_u32()
@@ -304,7 +525,7 @@ priv fn PieceBatch.arrange(mut b: PieceBatch) {
     }
 }
 
-/// Solid pieces.
+/// Solid pieces (legacy flat copy into `instances`, used by standalone `PieceBatch` unit tests).
 pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
     b.forget()
     b.reach_start = instances.len()
@@ -314,9 +535,116 @@ pub fn PieceBatch.compile_solid(mut b: PieceBatch, groups: [ActorGroup], mut ins
     }
     if b.keeps_boxes { b.boxed.clear() }
     instances.reserve(b.pending.len())
-    b.arrange()
+    b.arrange(true)
     b.write_solid(groups, mut instances)
     b.pending.clear()
+}
+
+/// Indexed solid batch: sorts pending draws and appends ONLY 4-byte `draw_ids` referencing
+/// stable slots in `InstanceLists.instances` (zero 192-byte `ObjectRow` copies!).
+pub fn PieceBatch.compile_solid_indexed(
+    mut b: PieceBatch, groups: [ActorGroup], mut draw_ids: Vec<DrawSlot>, mut boxes_out: Vec<PieceBounds>,
+    loose_boxes: [PieceBounds], parallel_scatter: bool,
+) {
+    b.arrange(true)
+    b.write_solid_indexed(groups, mut draw_ids, mut boxes_out, loose_boxes, parallel_scatter)
+    b.pending.clear()
+}
+
+/// Emits draws, 4-byte `draw_ids`, and optional `boxes_out`/`reach` after `arrange_solid` has run.
+pub fn PieceBatch.write_solid_indexed(
+    mut b: PieceBatch, groups: [ActorGroup], mut draw_ids: Vec<DrawSlot>, mut boxes_out: Vec<PieceBounds>,
+    loose_boxes: [PieceBounds], parallel_scatter: bool,
+) {
+    b.forget()
+    let base = draw_ids.len()
+    b.reach_start = base
+    if b.keeps_reach {
+        b.reach.clear()
+        b.halves.clear()
+    }
+    if b.keeps_boxes {
+        b.boxed.clear()
+        boxes_out.clear()
+    }
+    let n = b.pending.len()
+    if n == 0u64 { return }
+    let program = 0u64
+    let builtin_done = false
+    let at = 0u64
+    for r in 0u64..b.ranked.len() {
+        let count = b.runs[b.ranked[r].to_u64()].count.to_u64()
+        let end = at + count
+        let head: view ListedPiece = b.pending[b.order[at].to_u64()]
+        if head.master == 0u32 {
+            let own = head.program.to_u64()
+            for p in program + 1u64..own + 1u64 { b.starts[p] = b.draws.len() }
+            program = std.num.max(program, own)
+        } else if !builtin_done {
+            b.builtin_end = b.draws.len()
+            for p in program + 1u64..PIECE_PROGRAMS { b.starts[p] = b.builtin_end }
+            builtin_done = true
+        }
+        let from = (base + at).to_u32()
+        let to = (base + end).to_u32()
+        at = end
+        let draw = b.draws.len()
+        b.draws.push(ListDraw {
+            first: head.start, count: head.count, from, to, masked: head.masked
+            master: head.master, unlit: false, frosted: false, glass: false, program: head.program
+        })
+        if head.master == 0u32 { continue }
+        let own = MasterRange { master: head.master, program: head.program, masked: head.masked, deferred: head.deferred, from: draw, to: draw + 1u64 }
+        let last = b.ranges.len()
+        if last > 0u64 && b.ranges[last - 1u64].alike(own) && b.ranges[last - 1u64].to == draw {
+            b.ranges[last - 1u64].to = draw + 1u64
+        } else {
+            b.ranges.push(own)
+        }
+    }
+    b.count_deferred()
+    if !builtin_done {
+        b.builtin_end = b.draws.len()
+        for p in program + 1u64..PIECE_PROGRAMS { b.starts[p] = b.builtin_end }
+    }
+    if parallel_scatter && !b.keeps_reach && n >= 65536u64 && prepare_parallel() {
+        draw_ids.reserve(n)
+        for _ in 0u64..n { draw_ids.push(DrawSlot {}) }
+        let order = b.order.view_of()
+        let pending = b.pending.view_of()
+        pe_codec.PreparePool.par_chunks_mut<DrawSlot>(mut draw_ids.slice_mut(base, base + n), 1024u64, |chunk: u64, mut dst: [DrawSlot]| {
+            let off = chunk * 1024u64
+            for j in 0u64..dst.len() {
+                dst[j] = DrawSlot { id: resolve_slot(groups, pending[order[off + j].to_u64()].object) }
+            }
+        })
+        if b.keeps_boxes && !loose_boxes.is_empty() {
+            boxes_out.reserve(n)
+            for _ in 0u64..n { boxes_out.push(PieceBounds {}) }
+            pe_codec.PreparePool.par_chunks_mut<PieceBounds>(mut boxes_out.slice_mut(0u64, n), 1024u64, |chunk: u64, mut dst: [PieceBounds]| {
+                let off = chunk * 1024u64
+                for j in 0u64..dst.len() {
+                    dst[j] = loose_boxes[pending[order[off + j].to_u64()].boxed.to_u64()]
+                }
+            })
+        }
+        return
+    }
+    draw_ids.reserve(n)
+    if b.keeps_reach {
+        b.reach.reserve(n)
+        b.halves.reserve(n)
+    }
+    if b.keeps_boxes && !loose_boxes.is_empty() { boxes_out.reserve(n) }
+    for i in 0u64..n {
+        let item: view ListedPiece = b.pending[b.order[i].to_u64()]
+        draw_ids.push(DrawSlot { id: resolve_slot(groups, item.object) })
+        if b.keeps_reach {
+            b.reach.push(item.reach)
+            b.halves.push(item.half)
+        }
+        if b.keeps_boxes && !loose_boxes.is_empty() { boxes_out.push(loose_boxes[item.boxed.to_u64()]) }
+    }
 }
 
 priv fn PieceBatch.write_solid(mut b: PieceBatch, groups: [ActorGroup], mut instances: Vec<ObjectRow>) {
