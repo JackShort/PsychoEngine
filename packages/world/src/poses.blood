@@ -1241,23 +1241,32 @@ priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
 // --- The text of the state
 
 /// Every pose by the name of its actor, as `main` writes them into the state.
-fn push_poses_json(mut jb: JsonBuf, p: Poses) {
-    jb.push_byte(123u8)
-    for place in 0u64..p.len() {
-        if place > 0u64 { jb.push_byte(44u8) }
-        if p.key_at(place) is .Some(id) { jb.push_key(id) }
-        push_actor_pose_json(mut jb, p.now[place], p.now[place].seconds)
-    }
-    jb.push_byte(125u8)
+fn push_poses_json(mut jb: JsonBuf, p: Poses, rt: Option<view ArcadeRuntime> = .None) {
+    push_pose_map(mut jb, p, rt, false)
 }
 
 /// The same for the tick before
-fn push_poses_before_json(mut jb: JsonBuf, p: Poses) {
+fn push_poses_before_json(mut jb: JsonBuf, p: Poses, rt: Option<view ArcadeRuntime> = .None) {
+    push_pose_map(mut jb, p, rt, true)
+}
+
+priv fn push_pose_map(mut jb: JsonBuf, p: Poses, rt: Option<view ArcadeRuntime>, before: bool) {
     jb.push_byte(123u8)
+    let current = 0u64
+    let previous = 0u64
     for place in 0u64..p.len() {
         if place > 0u64 { jb.push_byte(44u8) }
-        if p.key_at(place) is .Some(id) { jb.push_key(id) }
-        if p.before_at(place) is .Some(pose) { push_actor_pose_json(mut jb, pose, p.clocks[place]) }
+        let .Some(id) = p.key_at(place) else { continue }
+        jb.push_key(id)
+        let slots: Option<view ActorMaterialSlots> = match rt {
+            .Some(r) => pose_materials(r, id, before, mut current, mut previous)
+            .None => .None
+        }
+        if before {
+            if p.before_at(place) is .Some(pose) { push_actor_pose_json(mut jb, pose, p.clocks[place], slots) }
+        } else {
+            push_actor_pose_json(mut jb, p.now[place], p.now[place].seconds, slots)
+        }
     }
     jb.push_byte(125u8)
 }

@@ -139,6 +139,92 @@ pub fn ArcadeRuntime.edit_named_materials(mut rt: ArcadeRuntime, text: str) -> R
     .Ok(())
 }
 
+/// The sparse previous map records changed actors only. Its empty entries
+/// represent an actor's first override and take priority over current slots.
+fn pose_materials(
+    rt: ArcadeRuntime, id: str, before: bool, mut current: u64, mut previous: u64,
+) -> Option<view ActorMaterialSlots> {
+    if before {
+        if next_pose_slots(rt.previous_actor_materials, id, mut previous) is .Some(was) { return .Some(was) }
+    }
+    next_pose_slots(rt.actor_materials, id, mut current)
+}
+
+/// Poses and both slot tables are in actor name order. Walk each table once.
+priv fn next_pose_slots(
+    rows: pe_codec.SortedMap<ActorMaterialSlots>, id: str, mut at: u64,
+) -> Option<view ActorMaterialSlots> {
+    while at < rows.len() {
+        match pe_codec.cmp_str_bytes(rows.keys_view()[at], id) {
+            .Less => { at += 1u64 }
+            .Greater => return .None
+            .Equal => return rows.val_at_view(at)
+        }
+    }
+    .None
+}
+
+priv fn material_key(mut jb: JsonBuf, mut first: bool, key: str) {
+    if !first { jb.push_byte(44u8) }
+    first = false
+    jb.push_raw(key)
+}
+
+priv fn material_number(mut jb: JsonBuf, mut first: bool, key: str, v: Option<f32>) {
+    if v is .Some(x) { material_key(mut jb, mut first, key); jb.push_f32(x) }
+}
+
+/// The same field order as MaterialOverride on main. Omitted fields stay
+/// absent so an unpainted actor has exactly its original snapshot bytes.
+priv fn push_material_override(mut jb: JsonBuf, m: MaterialOverride) {
+    jb.push_byte(123u8)
+    let first = true
+    if m.tint is .Some(v) { material_key(mut jb, mut first, "\"tint\":"); jb.push_f32_3(v) }
+    material_number(mut jb, mut first, "\"emission\":", m.emission)
+    if m.emission_color is .Some(v) { material_key(mut jb, mut first, "\"emissionColor\":"); jb.push_f32_3(v) }
+    material_number(mut jb, mut first, "\"opacity\":", m.opacity)
+    material_number(mut jb, mut first, "\"roughness\":", m.roughness)
+    material_number(mut jb, mut first, "\"metallic\":", m.metallic)
+    material_number(mut jb, mut first, "\"wetness\":", m.wetness)
+    if m.wetness_direct is .Some(v) { material_key(mut jb, mut first, "\"wetnessDirect\":"); jb.push_bool(v) }
+    material_number(mut jb, mut first, "\"layerBlend\":", m.layer_blend)
+    material_number(mut jb, mut first, "\"layerBlendOffset\":", m.layer_blend_offset)
+    if m.uv_offset is .Some(v) { material_key(mut jb, mut first, "\"uvOffset\":"); jb.push_f32_2(v) }
+    if m.uv_scale is .Some(v) { material_key(mut jb, mut first, "\"uvScale\":"); jb.push_f32_2(v) }
+    if m.render_target is .Some(v) { material_key(mut jb, mut first, "\"renderTarget\":"); jb.push_str(v) }
+    material_number(mut jb, mut first, "\"coatWeight\":", m.coat_weight)
+    material_number(mut jb, mut first, "\"coatRoughness\":", m.coat_roughness)
+    material_number(mut jb, mut first, "\"sheenWeight\":", m.sheen_weight)
+    material_number(mut jb, mut first, "\"sheenRoughness\":", m.sheen_roughness)
+    if !m.params.is_empty() {
+        material_key(mut jb, mut first, "\"params\":{")
+        for i in 0u64..m.params.len() {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_key(m.params.keys_view()[i])
+            match m.params.val(i) {
+                .Scalar(x) => jb.push_f32(x)
+                .Vec2(x) => jb.push_f32_2(x)
+                .Vec3(x) => jb.push_f32_3(x)
+                .Vec4(x) => jb.push_f32_4(x)
+                .Text(x) => jb.push_str(x)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}
+
+fn push_actor_slots(mut jb: JsonBuf, actor: ActorMaterialSlots) {
+    if actor.slots.is_empty() { return }
+    jb.push_raw(",\"materials\":{")
+    for i in 0u64..actor.slots.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_key(actor.slots.keys_view()[i])
+        push_material_override(mut jb, actor.slots.val(i))
+    }
+    jb.push_byte(125u8)
+}
+
 test "material edits: instance values persist across ticks and invalid changes are atomic" {
     let masters = pe_codec.SortedMap.new<str>()
     let instances = pe_codec.SortedMap.new<str>()
