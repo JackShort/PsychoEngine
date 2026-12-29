@@ -1,0 +1,2160 @@
+/// NanoVDB-Class Hierarchical 2-Level Sparse Volume Texture (SVT1) with Quantized 16-bit Slabs,
+/// Empty-Brick Culling, Per-Channel SoA RLE Compression, `SimPool`-Parallel Bit-Exact Packing,
+/// Deterministic Trilinear/Tricubic Sampling, Temporal Delta-Brick Streaming (`SparseVolumeSequence`),
+/// and O(1) Intrusive LRU Resident Brick Pool (`SvtResidentPool`).
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Every `@derive(Copy)` struct is strictly `< 104 B` to satisfy workspace performance guards.
+namespace pe_fluid_studio
+
+pub const SVT_MAGIC: [u8; 4] = [83u8, 86u8, 84u8, 49u8] // "SVT1"
+pub const SVT_VERSION: u32 = 1u32
+
+pub const SVT_BRICK_EDGE: i32 = 8i32
+pub const SVT_BRICK_VOXELS: u64 = 512u64
+pub const SVT_TILE_EDGE: i32 = 4i32
+pub const SVT_TILE_BRICKS: u64 = 64u64
+pub const SVT_EMPTY_SLOT: u32 = 0u32
+
+// Multi-channel bitflags
+pub const SVT_CH_DENSITY: u32     = 1u32
+pub const SVT_CH_TEMPERATURE: u32 = 2u32
+pub const SVT_CH_FUEL: u32        = 4u32
+pub const SVT_CH_VELOCITY: u32    = 8u32
+pub const SVT_CH_ALL: u32         = 15u32
+
+// Quantization modes
+pub const SVT_QUANT_FP16: u32     = 0u32
+pub const SVT_QUANT_UNORM16: u32  = 1u32
+
+// Per-channel compression tags inside an SVT1 brick
+priv const SVT_COMP_ALL_ZERO: u8  = 0u8
+priv const SVT_COMP_CONSTANT: u8  = 1u8
+priv const SVT_COMP_RLE16: u8     = 2u8
+priv const SVT_COMP_RAW16: u8     = 3u8
+
+// Temporal delta frame opcodes
+pub const SVT_DELTA_REUSE: u8     = 0u8
+pub const SVT_DELTA_FULL: u8      = 1u8
+pub const SVT_DELTA_REMOVE: u8    = 2u8
+
+priv const SVT_HASH_EMPTY: u32    = 0xffff_ffffu32
+priv const SVT_POOL_NONE: u32     = 0xffff_ffffu32
+priv const SVT_PAR_THRESHOLD: u64 = 16u64
+
+// ============================================================================
+// Compact Value Types (All `@derive(Copy)` Strictly < 104 B)
+// ============================================================================
+
+/// Multi-channel physical voxel sample (32 B).
+@derive(Copy, Eq, Show)
+pub struct SvtVoxel {
+    pub density: f32
+    pub temperature: f32
+    pub fuel: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+}
+
+pub fn SvtVoxel.zero() -> SvtVoxel {
+    SvtVoxel { density: 0.0f32, temperature: 0.0f32, fuel: 0.0f32, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32 }
+}
+
+@deterministic @inline
+pub fn SvtVoxel.speed(v: SvtVoxel) -> f32 {
+    std.f32.sqrt(v.vx * v.vx + v.vy * v.vy + v.vz * v.vz)
+}
+
+/// Per-brick metadata, min/max quantization bounds, and 64-bit content hash (80 B).
+@derive(Copy, Eq, Show)
+pub struct SvtBrickMeta {
+    pub place: [i32; 3]
+    pub active_mask: u32
+    pub ch_min: [f32; 6]
+    pub ch_max: [f32; 6]
+    pub content_hash: u64
+    pub quant_mode: u32
+    pub flags: u32
+}
+
+pub fn SvtBrickMeta.empty(place: [i32; 3], quant_mode: u32) -> SvtBrickMeta {
+    SvtBrickMeta {
+        place
+        active_mask: 0u32
+        ch_min: [0.0f32; 6]
+        ch_max: [0.0f32; 6]
+        content_hash: 0u64
+        quant_mode
+        flags: 0u32
+    }
+}
+
+/// Level-1 coarse macro-tile header covering `4×4×4` bricks (`32×32×32` voxels, 40 B).
+@derive(Copy, Eq, Show)
+pub struct SvtTileHeader {
+    pub tile_coord: [i32; 3]
+    pub pad: u32
+    pub occupancy: u64
+    pub max_density: f32
+    pub max_temp: f32
+    pub max_fuel: f32
+    pub max_speed: f32
+}
+
+/// Compression and memory accounting summary (56 B).
+@derive(Copy, Eq, Show)
+pub struct SvtStats {
+    pub active_bricks: u32
+    pub total_bricks: u32
+    pub active_tiles: u32
+    pub culled_bricks: u32
+    pub dense_bytes: u64
+    pub sparse_memory_bytes: u64
+    pub encoded_bytes: u64
+    pub memory_ratio: f32
+    pub wire_ratio: f32
+}
+
+/// O(1) LRU resident brick pool telemetry (40 B).
+@derive(Copy, Eq, Show)
+pub struct SvtPoolStats {
+    pub capacity: u32
+    pub resident: u32
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub bytes_streamed: u64
+}
+
+/// Open-addressed 3D brick coordinate hash table slot (16 B).
+@derive(Copy, Eq, Show)
+priv struct SvtHashSlot {
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+    pub value: u32
+}
+
+/// Key for LRU resident brick cache `(frame_idx, bx, by, bz)` (16 B).
+@derive(Copy, Eq, Show)
+pub struct SvtPoolKey {
+    pub frame: u32
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+}
+
+/// Intrusive doubly-linked LRU node (32 B).
+@derive(Copy, Eq, Show)
+priv struct SvtPoolNode {
+    pub key: SvtPoolKey
+    pub prev: u32
+    pub next: u32
+    pub brick_idx: u32
+    pub occupied: u32
+}
+
+/// Sequence delta brick summary record (24 B).
+@derive(Copy, Eq, Show)
+pub struct SvtDeltaOp {
+    pub op: u8
+    pub pad0: u8
+    pub pad1: u16
+    pub place: [i32; 3]
+    pub payload_index: u32
+    pub content_hash: u64
+}
+
+// ============================================================================
+// Integer Floor Division & Deterministic Spatial Hashing Helpers
+// ============================================================================
+
+@deterministic @inline
+priv fn div_floor_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) { q - 1i32 } else { q }
+}
+
+@deterministic @inline
+priv fn mod_floor_i32(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+@deterministic @inline
+pub fn svt_voxel_index(lx: u64, ly: u64, lz: u64) -> u64 {
+    lx + 8u64 * (ly + 8u64 * lz)
+}
+
+@deterministic @inline
+pub fn svt_tile_child_index(tx: u64, ty: u64, tz: u64) -> u64 {
+    tx + 4u64 * (ty + 4u64 * tz)
+}
+
+@deterministic @inline @overflow(wrap)
+priv fn hash_ivec3_u64(x: i32, y: i32, z: i32) -> u64 {
+    let h: u64 = (x.to_u32().to_u64() * 73856093u64)
+        ^ (y.to_u32().to_u64() * 19349663u64)
+        ^ (z.to_u32().to_u64() * 83492791u64)
+    let k = h ^ (h >> 33u64)
+    let m = k * 0xff51_afd7_ed55_8ccdu64
+    m ^ (m >> 33u64)
+}
+
+@deterministic @inline @overflow(wrap)
+priv fn hash_pool_key_u64(k: SvtPoolKey) -> u64 {
+    let h = hash_ivec3_u64(k.bx, k.by, k.bz) ^ (k.frame.to_u64() * 0x9e37_79b9_7f4a_7c15u64)
+    let m = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    m ^ (m >> 31u64)
+}
+
+@deterministic @inline
+priv fn next_pow2_u64(n: u64) -> u64 {
+    let p: u64 = 16u64
+    while p < n { p = p * 2u64 }
+    p
+}
+
+// ============================================================================
+// Open-Addressed Deterministic 3D Spatial Hash Table (`SvtBrickHash`)
+// ============================================================================
+
+pub struct SvtBrickHash {
+    mask: u64
+    slots: Vec<SvtHashSlot>
+    count: u64
+}
+
+pub fn SvtBrickHash.with_capacity(expected: u64) -> SvtBrickHash {
+    let cap = next_pow2_u64(if expected < 8u64 { 16u64 } else { expected * 2u64 + 8u64 })
+    SvtBrickHash {
+        mask: cap - 1u64
+        slots: Vec.filled<SvtHashSlot>(cap, SvtHashSlot { bx: 0i32, by: 0i32, bz: 0i32, value: SVT_HASH_EMPTY })
+        count: 0u64
+    }
+}
+
+@deterministic
+pub fn SvtBrickHash.insert(mut h: SvtBrickHash, place: [i32; 3], val: u32) {
+    if (h.count + 1u64) * 10u64 >= h.slots.len() * 7u64 {
+        let new_cap = h.slots.len() * 2u64
+        let next = Vec.filled<SvtHashSlot>(new_cap, SvtHashSlot { bx: 0i32, by: 0i32, bz: 0i32, value: SVT_HASH_EMPTY })
+        let new_mask = new_cap - 1u64
+        for i in 0u64..h.slots.len() {
+            let s = h.slots[i]
+            if s.value == SVT_HASH_EMPTY { continue }
+            let idx = hash_ivec3_u64(s.bx, s.by, s.bz) & new_mask
+            while next[idx].value != SVT_HASH_EMPTY { idx = (idx + 1u64) & new_mask }
+            next[idx] = s
+        }
+        h.slots = move next
+        h.mask = new_mask
+    }
+    let idx = hash_ivec3_u64(place[0u64], place[1u64], place[2u64]) & h.mask
+    while true {
+        let cur = h.slots[idx]
+        if cur.value == SVT_HASH_EMPTY {
+            h.slots[idx] = SvtHashSlot { bx: place[0u64], by: place[1u64], bz: place[2u64], value: val }
+            h.count += 1u64
+            return
+        }
+        if cur.bx == place[0u64] && cur.by == place[1u64] && cur.bz == place[2u64] {
+            h.slots[idx].value = val
+            return
+        }
+        idx = (idx + 1u64) & h.mask
+    }
+}
+
+@deterministic @inline
+pub fn SvtBrickHash.get(h: SvtBrickHash, place: [i32; 3]) -> Option<u32> {
+    if h.count == 0u64 { return .None }
+    let idx = hash_ivec3_u64(place[0u64], place[1u64], place[2u64]) & h.mask
+    let steps: u64 = 0u64
+    let cap = h.slots.len()
+    while steps < cap {
+        let cur = h.slots[idx]
+        if cur.value == SVT_HASH_EMPTY { return .None }
+        if cur.bx == place[0u64] && cur.by == place[1u64] && cur.bz == place[2u64] {
+            return .Some(cur.value)
+        }
+        idx = (idx + 1u64) & h.mask
+        steps += 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// Level-1 Coarse Tile Node & Level-0 Quantized 16-bit Leaf Brick Slab
+// ============================================================================
+
+/// Level-1 internal tree node (`4×4×4` child brick slots; `0` = empty, `slot+1` = active brick).
+pub struct SvtTileNode {
+    pub header: SvtTileHeader
+    pub children: Vec<u32> // always length 64
+}
+
+pub fn SvtTileNode.new(tile_coord: [i32; 3]) -> SvtTileNode {
+    SvtTileNode {
+        header: SvtTileHeader {
+            tile_coord
+            pad: 0u32
+            occupancy: 0u64
+            max_density: 0.0f32
+            max_temp: 0.0f32
+            max_fuel: 0.0f32
+            max_speed: 0.0f32
+        }
+        children: Vec.filled<u32>(SVT_TILE_BRICKS, SVT_EMPTY_SLOT)
+    }
+}
+
+/// Quantized 16-bit SoA leaf brick (`8×8×8` = 512 voxels).
+/// Channels not present in `meta.active_mask` or all-zero keep empty `Vec` (zero wasted RAM!).
+pub struct SvtBrickSlab {
+    pub meta: SvtBrickMeta
+    /// 6 channel planes: `[density, temperature, fuel, vx, vy, vz]`.
+    /// Each plane has length `0` (all zero / absent), `1` (constant across 512 voxels), or `512`.
+    pub density: Vec<u16>
+    pub temperature: Vec<u16>
+    pub fuel: Vec<u16>
+    pub vx: Vec<u16>
+    pub vy: Vec<u16>
+    pub vz: Vec<u16>
+}
+
+pub fn SvtBrickSlab.empty(place: [i32; 3], quant_mode: u32) -> SvtBrickSlab {
+    SvtBrickSlab {
+        meta: SvtBrickMeta.empty(place, quant_mode)
+        density: Vec.new<u16>()
+        temperature: Vec.new<u16>()
+        fuel: Vec.new<u16>()
+        vx: Vec.new<u16>()
+        vy: Vec.new<u16>()
+        vz: Vec.new<u16>()
+    }
+}
+
+pub fn SvtBrickSlab.clone_slab(b: SvtBrickSlab) -> SvtBrickSlab {
+    let copy_u16 = |src: [u16]| -> Vec<u16> {
+        let out = Vec.with_capacity<u16>(src.len())
+        for i in 0u64..src.len() { out.push(src[i]) }
+        out
+    }
+    SvtBrickSlab {
+        meta: b.meta
+        density: copy_u16(b.density.view_of())
+        temperature: copy_u16(b.temperature.view_of())
+        fuel: copy_u16(b.fuel.view_of())
+        vx: copy_u16(b.vx.view_of())
+        vy: copy_u16(b.vy.view_of())
+        vz: copy_u16(b.vz.view_of())
+    }
+}
+
+@deterministic
+pub fn SvtBrickSlab.memory_bytes(b: SvtBrickSlab) -> u64 {
+    80u64 + 2u64 * (
+        b.density.len() + b.temperature.len() + b.fuel.len()
+        + b.vx.len() + b.vy.len() + b.vz.len()
+    )
+}
+
+@deterministic @inline
+priv fn quantize_u16(val: f32, lo: f32, hi: f32, mode: u32) -> u16 {
+    if mode == SVT_QUANT_FP16 {
+        return pe_math.Half.from_f32(val).to_bits()
+    }
+    let span = hi - lo
+    if span <= 1.0e-12f32 { return 0u16 }
+    let t = pe_math.f32_clamp((val - lo) / span, 0.0f32, 1.0f32)
+    let q = std.f32.round(t * 65535.0f32).to_u32()
+    if q > 65535u32 { 65535u16 } else { q.to_u16() }
+}
+
+@deterministic @inline
+priv fn dequantize_u16(bits: u16, lo: f32, hi: f32, mode: u32) -> f32 {
+    if mode == SVT_QUANT_FP16 {
+        return pe_math.Half.from_bits(bits).to_f32()
+    }
+    lo + (bits.to_f32() / 65535.0f32) * (hi - lo)
+}
+
+@deterministic @inline
+priv fn read_plane_val(plane: [u16], idx: u64, lo: f32, hi: f32, mode: u32) -> f32 {
+    let n = plane.len()
+    if n == 0u64 { return 0.0f32 }
+    if n == 1u64 { return dequantize_u16(plane[0u64], lo, hi, mode) }
+    dequantize_u16(plane[idx], lo, hi, mode)
+}
+
+@deterministic @inline
+pub fn SvtBrickSlab.read_voxel(b: SvtBrickSlab, idx: u64) -> SvtVoxel {
+    let m = b.meta
+    let q = m.quant_mode
+    SvtVoxel {
+        density: read_plane_val(b.density.view_of(), idx, m.ch_min[0u64], m.ch_max[0u64], q)
+        temperature: read_plane_val(b.temperature.view_of(), idx, m.ch_min[1u64], m.ch_max[1u64], q)
+        fuel: read_plane_val(b.fuel.view_of(), idx, m.ch_min[2u64], m.ch_max[2u64], q)
+        vx: read_plane_val(b.vx.view_of(), idx, m.ch_min[3u64], m.ch_max[3u64], q)
+        vy: read_plane_val(b.vy.view_of(), idx, m.ch_min[4u64], m.ch_max[4u64], q)
+        vz: read_plane_val(b.vz.view_of(), idx, m.ch_min[5u64], m.ch_max[5u64], q)
+    }
+}
+
+/// Packs one float channel (`512` values) into an optimal quantized `Vec<u16>` (`0`, `1`, or `512` elems).
+@deterministic
+priv fn pack_channel_plane(vals: [f32], mode: u32, eps: f32) -> (Vec<u16>, f32, f32, bool) {
+    let lo = vals[0u64]
+    let hi = vals[0u64]
+    let max_abs = std.f32.abs(vals[0u64])
+    for i in 1u64..SVT_BRICK_VOXELS {
+        let v = vals[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        let av = std.f32.abs(v)
+        if av > max_abs { max_abs = av }
+    }
+    if max_abs <= eps {
+        return (Vec.new<u16>(), 0.0f32, 0.0f32, false)
+    }
+    if (hi - lo) <= eps * 0.5f32 {
+        let one = Vec.with_capacity<u16>(1u64)
+        one.push(quantize_u16(lo, lo, hi, mode))
+        return (move one, lo, hi, true)
+    }
+    let plane = Vec.with_capacity<u16>(SVT_BRICK_VOXELS)
+    for i in 0u64..SVT_BRICK_VOXELS {
+        plane.push(quantize_u16(vals[i], lo, hi, mode))
+    }
+    (move plane, lo, hi, true)
+}
+
+@deterministic @overflow(wrap)
+priv fn hash_plane_u64(h_in: u64, plane: [u16]) -> u64 {
+    let h = (h_in ^ plane.len()) * 1099511628211u64
+    for i in 0u64..plane.len() {
+        h = (h ^ plane[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@deterministic @overflow(wrap)
+pub fn compute_brick_content_hash(b: SvtBrickSlab) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ b.meta.quant_mode.to_u64()) * 1099511628211u64
+    h = (h ^ b.meta.active_mask.to_u64()) * 1099511628211u64
+    for c in 0u64..6u64 {
+        h = (h ^ std.f32.to_bits(b.meta.ch_min[c]).to_u64()) * 1099511628211u64
+        h = (h ^ std.f32.to_bits(b.meta.ch_max[c]).to_u64()) * 1099511628211u64
+    }
+    h = hash_plane_u64(h, b.density.view_of())
+    h = hash_plane_u64(h, b.temperature.view_of())
+    h = hash_plane_u64(h, b.fuel.view_of())
+    h = hash_plane_u64(h, b.vx.view_of())
+    h = hash_plane_u64(h, b.vy.view_of())
+    h = hash_plane_u64(h, b.vz.view_of())
+    h
+}
+
+/// Quantizes `512` multi-channel voxels into a compact `SvtBrickSlab`, returning `.None` if empty.
+@deterministic
+pub fn pack_brick_slab(
+    place: [i32; 3],
+    voxels: [SvtVoxel],
+    channel_mask: u32,
+    quant_mode: u32,
+    epsilon: f32,
+) -> Option<SvtBrickSlab> {
+    if voxels.len() != SVT_BRICK_VOXELS { return .None }
+    let d_buf = [0.0f32; 512]
+    let t_buf = [0.0f32; 512]
+    let f_buf = [0.0f32; 512]
+    let vx_buf = [0.0f32; 512]
+    let vy_buf = [0.0f32; 512]
+    let vz_buf = [0.0f32; 512]
+    for i in 0u64..SVT_BRICK_VOXELS {
+        let v = voxels[i]
+        d_buf[i] = v.density
+        t_buf[i] = v.temperature
+        f_buf[i] = v.fuel
+        vx_buf[i] = v.vx
+        vy_buf[i] = v.vy
+        vz_buf[i] = v.vz
+    }
+
+    let meta = SvtBrickMeta.empty(place, quant_mode)
+    let active: u32 = 0u32
+
+    let d_plane = Vec.new<u16>()
+    if (channel_mask & SVT_CH_DENSITY) != 0u32 {
+        let (p, lo, hi, nz) = pack_channel_plane(d_buf, quant_mode, epsilon)
+        d_plane = move p
+        meta.ch_min[0u64] = lo
+        meta.ch_max[0u64] = hi
+        if nz { active = active | SVT_CH_DENSITY }
+    }
+    let t_plane = Vec.new<u16>()
+    if (channel_mask & SVT_CH_TEMPERATURE) != 0u32 {
+        let (p, lo, hi, nz) = pack_channel_plane(t_buf, quant_mode, epsilon)
+        t_plane = move p
+        meta.ch_min[1u64] = lo
+        meta.ch_max[1u64] = hi
+        if nz { active = active | SVT_CH_TEMPERATURE }
+    }
+    let f_plane = Vec.new<u16>()
+    if (channel_mask & SVT_CH_FUEL) != 0u32 {
+        let (p, lo, hi, nz) = pack_channel_plane(f_buf, quant_mode, epsilon)
+        f_plane = move p
+        meta.ch_min[2u64] = lo
+        meta.ch_max[2u64] = hi
+        if nz { active = active | SVT_CH_FUEL }
+    }
+    let vx_plane = Vec.new<u16>()
+    let vy_plane = Vec.new<u16>()
+    let vz_plane = Vec.new<u16>()
+    if (channel_mask & SVT_CH_VELOCITY) != 0u32 {
+        let (px, lox, hix, nzx) = pack_channel_plane(vx_buf, quant_mode, epsilon)
+        let (py, loy, hiy, nzy) = pack_channel_plane(vy_buf, quant_mode, epsilon)
+        let (pz, loz, hiz, nzz) = pack_channel_plane(vz_buf, quant_mode, epsilon)
+        vx_plane = move px; vy_plane = move py; vz_plane = move pz
+        meta.ch_min[3u64] = lox; meta.ch_max[3u64] = hix
+        meta.ch_min[4u64] = loy; meta.ch_max[4u64] = hiy
+        meta.ch_min[5u64] = loz; meta.ch_max[5u64] = hiz
+        if nzx || nzy || nzz { active = active | SVT_CH_VELOCITY }
+    }
+
+    if active == 0u32 { return .None }
+    meta.active_mask = active
+    let slab = SvtBrickSlab {
+        meta
+        density: move d_plane
+        temperature: move t_plane
+        fuel: move f_plane
+        vx: move vx_plane
+        vy: move vy_plane
+        vz: move vz_plane
+    }
+    slab.meta.content_hash = compute_brick_content_hash(slab)
+    .Some(move slab)
+}
+
+// ============================================================================
+// GPU-Friendly 3D Indirection Grid Export (`SvtIndirectionGrid`)
+// ============================================================================
+
+/// Flattened 3D indirection buffer (`0 = empty`, `slot + 1 = active brick`) plus packed active brick coords.
+pub struct SvtIndirectionGrid {
+    pub min_brick: [i32; 3]
+    pub brick_dims: [u32; 3]
+    pub table: Vec<u32>
+    pub packed_coords: Vec<u32>
+}
+
+@deterministic @inline
+pub fn pack_brick_coord_u32(rx: u32, ry: u32, rz: u32) -> u32 {
+    (rx & 0x3ffu32) | ((ry & 0x3ffu32) << 10u32) | ((rz & 0x3ffu32) << 20u32)
+}
+
+@deterministic @inline
+pub fn unpack_brick_coord_u32(packed: u32) -> [u32; 3] {
+    [packed & 0x3ffu32, (packed >> 10u32) & 0x3ffu32, (packed >> 20u32) & 0x3ffu32]
+}
+
+// ============================================================================
+// Hierarchical 2-Level NanoVDB-Class Sparse Volume (`SparseVolume`)
+// ============================================================================
+
+pub struct SparseVolume {
+    pub cell: f32
+    pub origin: [f32; 3]
+    pub time: f32
+    pub channel_mask: u32
+    pub quant_mode: u32
+    pub min_brick: [i32; 3]
+    pub brick_dims: [u32; 3]
+    pub culled_bricks: u32
+    /// Level-1 coarse macro-tiles (`4×4×4` bricks per tile).
+    pub tiles: Vec<SvtTileNode>
+    pub tile_hash: SvtBrickHash
+    /// Level-0 active `8×8×8` quantized leaf bricks in canonical sorted coordinate order.
+    pub bricks: Vec<SvtBrickSlab>
+    pub brick_hash: SvtBrickHash
+}
+
+pub fn SparseVolume.empty(cell: f32, origin: [f32; 3], time: f32, channel_mask: u32, quant_mode: u32) -> SparseVolume {
+    SparseVolume {
+        cell: if cell > 1.0e-6f32 { cell } else { 0.05f32 }
+        origin
+        time
+        channel_mask
+        quant_mode
+        min_brick: [0i32; 3]
+        brick_dims: [0u32; 3]
+        culled_bricks: 0u32
+        tiles: Vec.new<SvtTileNode>()
+        tile_hash: SvtBrickHash.with_capacity(16u64)
+        bricks: Vec.new<SvtBrickSlab>()
+        brick_hash: SvtBrickHash.with_capacity(16u64)
+    }
+}
+
+/// Deterministic shell sort for bricks in canonical `(x, y, z)` order.
+@deterministic
+priv fn sort_bricks_canonical(mut bricks: Vec<SvtBrickSlab>) {
+    let n = bricks.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let j = i
+            while j >= gap && cmp_ivec3(bricks[j - gap].meta.place, bricks[j].meta.place) is .Greater {
+                bricks.swap(j - gap, j)
+                j -= gap
+            }
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Builds the 2-level coarse tile hierarchy (`4×4×4` bricks/tile) and spatial hashes from active bricks.
+@deterministic
+pub fn SparseVolume.from_slabs(
+    cell: f32,
+    origin: [f32; 3],
+    time: f32,
+    channel_mask: u32,
+    quant_mode: u32,
+    domain_min_brick: [i32; 3],
+    domain_brick_dims: [u32; 3],
+    culled_bricks: u32,
+    move bricks_in: Vec<SvtBrickSlab>,
+) -> SparseVolume {
+    let bricks = move bricks_in
+    sort_bricks_canonical(mut bricks)
+    let nb = bricks.len()
+    let brick_hash = SvtBrickHash.with_capacity(nb)
+    let tile_hash = SvtBrickHash.with_capacity(nb / 4u64 + 8u64)
+    let tiles = Vec.new<SvtTileNode>()
+
+    let min_b = domain_min_brick
+    let dims_b = domain_brick_dims
+    if dims_b[0u64] == 0u32 && nb > 0u64 {
+        let lo = bricks[0u64].meta.place
+        let hi = lo
+        for i in 1u64..nb {
+            let p = bricks[i].meta.place
+            for k in 0u64..3u64 {
+                if p[k] < lo[k] { lo[k] = p[k] }
+                if p[k] > hi[k] { hi[k] = p[k] }
+            }
+        }
+        min_b = lo
+        dims_b = [
+            (hi[0u64] - lo[0u64] + 1i32).to_u32(),
+            (hi[1u64] - lo[1u64] + 1i32).to_u32(),
+            (hi[2u64] - lo[2u64] + 1i32).to_u32(),
+        ]
+    }
+
+    for bi in 0u64..nb {
+        let m = bricks[bi].meta
+        let p = m.place
+        let slot_plus_1 = bi.to_u32() + 1u32
+        brick_hash.insert(p, bi.to_u32())
+
+        let tc: [i32; 3] = [
+            div_floor_i32(p[0u64], SVT_TILE_EDGE),
+            div_floor_i32(p[1u64], SVT_TILE_EDGE),
+            div_floor_i32(p[2u64], SVT_TILE_EDGE),
+        ]
+        let lx = mod_floor_i32(p[0u64], SVT_TILE_EDGE).to_u64()
+        let ly = mod_floor_i32(p[1u64], SVT_TILE_EDGE).to_u64()
+        let lz = mod_floor_i32(p[2u64], SVT_TILE_EDGE).to_u64()
+        let child_idx = svt_tile_child_index(lx, ly, lz)
+
+        let tile_idx: u64 = match tile_hash.get(tc) {
+            .Some(ti) => ti.to_u64()
+            .None => {
+                let ti = tiles.len()
+                tiles.push(SvtTileNode.new(tc))
+                tile_hash.insert(tc, ti.to_u32())
+                ti
+            }
+        }
+        tiles[tile_idx].children[child_idx] = slot_plus_1
+        tiles[tile_idx].header.occupancy = tiles[tile_idx].header.occupancy | (1u64 << child_idx)
+        if m.ch_max[0u64] > tiles[tile_idx].header.max_density {
+            tiles[tile_idx].header.max_density = m.ch_max[0u64]
+        }
+        if m.ch_max[1u64] > tiles[tile_idx].header.max_temp {
+            tiles[tile_idx].header.max_temp = m.ch_max[1u64]
+        }
+        if m.ch_max[2u64] > tiles[tile_idx].header.max_fuel {
+            tiles[tile_idx].header.max_fuel = m.ch_max[2u64]
+        }
+        let sp = std.f32.sqrt(
+            pe_math.f32_max(std.f32.abs(m.ch_min[3u64]), std.f32.abs(m.ch_max[3u64]))
+                * pe_math.f32_max(std.f32.abs(m.ch_min[3u64]), std.f32.abs(m.ch_max[3u64]))
+            + pe_math.f32_max(std.f32.abs(m.ch_min[4u64]), std.f32.abs(m.ch_max[4u64]))
+                * pe_math.f32_max(std.f32.abs(m.ch_min[4u64]), std.f32.abs(m.ch_max[4u64]))
+            + pe_math.f32_max(std.f32.abs(m.ch_min[5u64]), std.f32.abs(m.ch_max[5u64]))
+                * pe_math.f32_max(std.f32.abs(m.ch_min[5u64]), std.f32.abs(m.ch_max[5u64]))
+        )
+        if sp > tiles[tile_idx].header.max_speed {
+            tiles[tile_idx].header.max_speed = sp
+        }
+    }
+
+    SparseVolume {
+        cell: if cell > 1.0e-6f32 { cell } else { 0.05f32 }
+        origin
+        time
+        channel_mask
+        quant_mode
+        min_brick: min_b
+        brick_dims: dims_b
+        culled_bricks
+        tiles: move tiles
+        tile_hash: move tile_hash
+        bricks: move bricks
+        brick_hash: move brick_hash
+    }
+}
+
+/// 2-level hierarchical brick lookup: checks Level-1 tile occupancy bitmask first, then child slot.
+@deterministic @inline
+pub fn SparseVolume.lookup_brick(sv: SparseVolume, place: [i32; 3]) -> Option<u32> {
+    let tc: [i32; 3] = [
+        div_floor_i32(place[0u64], SVT_TILE_EDGE),
+        div_floor_i32(place[1u64], SVT_TILE_EDGE),
+        div_floor_i32(place[2u64], SVT_TILE_EDGE),
+    ]
+    let .Some(ti) = sv.tile_hash.get(tc) else { return .None }
+    let lx = mod_floor_i32(place[0u64], SVT_TILE_EDGE).to_u64()
+    let ly = mod_floor_i32(place[1u64], SVT_TILE_EDGE).to_u64()
+    let lz = mod_floor_i32(place[2u64], SVT_TILE_EDGE).to_u64()
+    let child_idx = svt_tile_child_index(lx, ly, lz)
+    if (sv.tiles[ti.to_u64()].header.occupancy & (1u64 << child_idx)) == 0u64 {
+        return .None
+    }
+    let slot_p1 = sv.tiles[ti.to_u64()].children[child_idx]
+    if slot_p1 == SVT_EMPTY_SLOT { .None } else { .Some(slot_p1 - 1u32) }
+}
+
+/// Converts an existing `PEFLUID1` `Volume` into a NanoVDB-class `SparseVolume` with empty-brick culling
+/// and `SimPool`-parallel brick packing (`1T == 4T` bit-exact!).
+@deterministic
+pub fn SparseVolume.from_volume(v: Volume, quant_mode: u32, epsilon: f32) -> SparseVolume {
+    let n = v.places.len()
+    let packed_slots = Vec.with_capacity<Option<SvtBrickSlab>>(n)
+    for _ in 0u64..n { packed_slots.push(.None) }
+
+    let pack_one = |bi: u64| -> Option<SvtBrickSlab> {
+        let base = bi * BRICK_CELLS
+        let vox = [SvtVoxel.zero(); 512]
+        let has_vel = v.motion.len() >= (bi + 1u64) * BRICK_CELLS
+        for ci in 0u64..BRICK_CELLS {
+            let g = v.gas[base + ci]
+            let vx = 0.0f32
+            let vy = 0.0f32
+            let vz = 0.0f32
+            if has_vel {
+                let m = v.motion[base + ci]
+                vx = m[0u64].to_f32()
+                vy = m[1u64].to_f32()
+                vz = m[2u64].to_f32()
+            }
+            vox[ci] = SvtVoxel {
+                density: g[0u64].to_f32()
+                temperature: g[1u64].to_f32()
+                fuel: g[2u64].to_f32()
+                vx, vy, vz
+            }
+        }
+        pack_brick_slab(v.places[bi], vox, SVT_CH_ALL, quant_mode, epsilon)
+    }
+
+    if n >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut packed_slots.items.slice_mut(0u64, n),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                slot[0u64] = pack_one(bi)
+            },
+        )
+    } else {
+        for bi in 0u64..n {
+            packed_slots[bi] = pack_one(bi)
+        }
+    }
+
+    let kept = Vec.with_capacity<SvtBrickSlab>(n)
+    let culled: u32 = 0u32
+    for bi in 0u64..n {
+        let taken = std.mem.replace(mut packed_slots[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => kept.push(move sl)
+            .None => { culled += 1u32 }
+        }
+    }
+    let min_b = [0i32; 3]
+    let dims_b = [0u32; 3]
+    if brick_bounds(v.places.view_of()) is .Some(bb) {
+        min_b = bb.min
+        dims_b = [bb.size[0u64].to_u32(), bb.size[1u64].to_u32(), bb.size[2u64].to_u32()]
+    }
+    SparseVolume.from_slabs(v.cell, v.origin, v.time, SVT_CH_ALL, quant_mode, min_b, dims_b, culled, move kept)
+}
+
+/// Builds a sparse volume from a dense `(nx, ny, nz)` grid with `SimPool`-parallel empty-brick culling
+/// and quantized slab packing (`1T == 4T` bit-exact!).
+@deterministic
+pub fn SparseVolume.from_dense(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    cell: f32,
+    origin: [f32; 3],
+    time: f32,
+    voxels: [SvtVoxel],
+    channel_mask: u32,
+    quant_mode: u32,
+    epsilon: f32,
+) -> SparseVolume {
+    let bx_cnt = (nx + 7u32) / 8u32
+    let by_cnt = (ny + 7u32) / 8u32
+    let bz_cnt = (nz + 7u32) / 8u32
+    let total_bricks = (bx_cnt * by_cnt * bz_cnt).to_u64()
+    if total_bricks == 0u64 || voxels.len() != (nx.to_u64() * ny.to_u64() * nz.to_u64()) {
+        return SparseVolume.empty(cell, origin, time, channel_mask, quant_mode)
+    }
+
+    let packed_slots = Vec.with_capacity<Option<SvtBrickSlab>>(total_bricks)
+    for _ in 0u64..total_bricks { packed_slots.push(.None) }
+
+    let pack_idx = |bi: u64| -> Option<SvtBrickSlab> {
+        let bx = (bi % bx_cnt.to_u64()).to_u32()
+        let by = ((bi / bx_cnt.to_u64()) % by_cnt.to_u64()).to_u32()
+        let bz = (bi / (bx_cnt.to_u64() * by_cnt.to_u64())).to_u32()
+        let buf = [SvtVoxel.zero(); 512]
+        let any_nonzero = false
+        for lz in 0u32..8u32 {
+            let gz = bz * 8u32 + lz
+            if gz >= nz { continue }
+            for ly in 0u32..8u32 {
+                let gy = by * 8u32 + ly
+                if gy >= ny { continue }
+                let row_off = (gy.to_u64() + ny.to_u64() * gz.to_u64()) * nx.to_u64()
+                for lx in 0u32..8u32 {
+                    let gx = bx * 8u32 + lx
+                    if gx >= nx { continue }
+                    let v = voxels[row_off + gx.to_u64()]
+                    if std.f32.abs(v.density) > epsilon
+                        || std.f32.abs(v.temperature) > epsilon
+                        || std.f32.abs(v.fuel) > epsilon
+                        || std.f32.abs(v.vx) > epsilon
+                        || std.f32.abs(v.vy) > epsilon
+                        || std.f32.abs(v.vz) > epsilon
+                    {
+                        any_nonzero = true
+                    }
+                    buf[svt_voxel_index(lx.to_u64(), ly.to_u64(), lz.to_u64())] = v
+                }
+            }
+        }
+        if !any_nonzero { return .None }
+        pack_brick_slab([bx.to_i32(), by.to_i32(), bz.to_i32()], buf, channel_mask, quant_mode, epsilon)
+    }
+
+    if total_bricks >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut packed_slots.items.slice_mut(0u64, total_bricks),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                slot[0u64] = pack_idx(bi)
+            },
+        )
+    } else {
+        for bi in 0u64..total_bricks {
+            packed_slots[bi] = pack_idx(bi)
+        }
+    }
+
+    let kept = Vec.new<SvtBrickSlab>()
+    let culled: u32 = 0u32
+    for bi in 0u64..total_bricks {
+        let taken = std.mem.replace(mut packed_slots[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => kept.push(move sl)
+            .None => { culled += 1u32 }
+        }
+    }
+    SparseVolume.from_slabs(
+        cell, origin, time, channel_mask, quant_mode,
+        [0i32, 0i32, 0i32], [bx_cnt, by_cnt, bz_cnt], culled, move kept,
+    )
+}
+
+/// Builds a realistic sparse rising fire-and-smoke plume/explosion directly in brick space
+/// (zero dense grid allocation!) using `SimPool` parallelism.
+@deterministic
+pub fn SparseVolume.build_plume(
+    brick_dims: [u32; 3],
+    cell: f32,
+    origin: [f32; 3],
+    time: f32,
+    quant_mode: u32,
+    epsilon: f32,
+) -> SparseVolume {
+    let bx_n = brick_dims[0u64]
+    let by_n = brick_dims[1u64]
+    let bz_n = brick_dims[2u64]
+    let total = (bx_n * by_n * bz_n).to_u64()
+    let slots = Vec.with_capacity<Option<SvtBrickSlab>>(total)
+    for _ in 0u64..total { slots.push(.None) }
+
+    let wx_size = (bx_n * 8u32).to_f32() * cell
+    let wy_size = (by_n * 8u32).to_f32() * cell
+    let wz_size = (bz_n * 8u32).to_f32() * cell
+    let cx = origin[0u64] + 0.5f32 * wx_size
+    let cz = origin[2u64] + 0.5f32 * wz_size
+    let base_r = pe_math.f32_min(wx_size, wz_size) * 0.14f32
+    let phase = time * 1.6f32
+
+    let eval_brick = |bi: u64| -> Option<SvtBrickSlab> {
+        let bx = (bi % bx_n.to_u64()).to_u32()
+        let by = ((bi / bx_n.to_u64()) % by_n.to_u64()).to_u32()
+        let bz = (bi / (bx_n.to_u64() * by_n.to_u64())).to_u32()
+        // Fast analytic macro-bound reject for empty air bricks
+        let b_cx = origin[0u64] + (bx.to_f32() * 8.0f32 + 4.0f32) * cell
+        let b_cy = origin[1u64] + (by.to_f32() * 8.0f32 + 4.0f32) * cell
+        let b_cz = origin[2u64] + (bz.to_f32() * 8.0f32 + 4.0f32) * cell
+        let hy = pe_math.f32_clamp((b_cy - origin[1u64]) / pe_math.f32_max(wy_size, 1.0e-4f32), 0.0f32, 1.0f32)
+        let max_rad = base_r * (0.9f32 + 0.9f32 * hy) + 8.0f32 * cell
+        let dx0 = b_cx - cx
+        let dz0 = b_cz - cz
+        if dx0 * dx0 + dz0 * dz0 > (max_rad + 0.25f32 * wx_size) * (max_rad + 0.25f32 * wx_size) {
+            return .None
+        }
+
+        let buf = [SvtVoxel.zero(); 512]
+        let any = false
+        for lz in 0u32..8u32 {
+            let pz = origin[2u64] + ((bz * 8u32 + lz).to_f32() + 0.5f32) * cell
+            for ly in 0u32..8u32 {
+                let py = origin[1u64] + ((by * 8u32 + ly).to_f32() + 0.5f32) * cell
+                let h = (py - origin[1u64]) / pe_math.f32_max(wy_size, 1.0e-4f32)
+                if h < 0.04f32 || h > 0.88f32 { continue }
+                let sway_x = 0.08f32 * wx_size * std.f32.sin(h * 5.0f32 - phase) * h
+                let sway_z = 0.06f32 * wz_size * std.f32.cos(h * 4.2f32 - phase * 0.8f32) * h
+                let plume_r = base_r * (0.55f32 + 0.75f32 * std.f32.sqrt(h))
+                for lx in 0u32..8u32 {
+                    let px = origin[0u64] + ((bx * 8u32 + lx).to_f32() + 0.5f32) * cell
+                    let dx = px - (cx + sway_x)
+                    let dz = pz - (cz + sway_z)
+                    let r = std.f32.sqrt(dx * dx + dz * dz) / pe_math.f32_max(plume_r, 1.0e-4f32)
+                    if r >= 1.0f32 { continue }
+                    let billow = 0.82f32 + 0.18f32 * std.f32.sin(px * 4.5f32 + py * 3.1f32 - phase) * std.f32.cos(pz * 4.3f32)
+                    let falloff = (1.0f32 - r * r) * (1.0f32 - r * r) * billow
+                    let vfade = pe_math.f32_clamp((h - 0.04f32) * 8.0f32, 0.0f32, 1.0f32)
+                        * pe_math.f32_clamp((0.88f32 - h) * 4.5f32, 0.0f32, 1.0f32)
+                    let dens = falloff * vfade * 1.4f32
+                    if dens <= epsilon { continue }
+                    // Hot incandescent fire core near base (`h < 0.35`), cooling to dark billowing smoke above
+                    let core = pe_math.f32_clamp(1.0f32 - h / 0.36f32, 0.0f32, 1.0f32) * pe_math.f32_clamp(1.0f32 - r * 1.15f32, 0.0f32, 1.0f32)
+                    let temp = if core > 0.02f32 { 900.0f32 + 3100.0f32 * core * core } else { 0.0f32 }
+                    let fuel = if core > 0.08f32 { core * 0.85f32 } else { 0.0f32 }
+                    let vy = (1.8f32 + 3.2f32 * core) * falloff
+                    let vx = -dz * 0.65f32 * falloff
+                    let vz = dx * 0.65f32 * falloff
+                    buf[svt_voxel_index(lx.to_u64(), ly.to_u64(), lz.to_u64())] = SvtVoxel {
+                        density: dens, temperature: temp, fuel, vx, vy, vz
+                    }
+                    any = true
+                }
+            }
+        }
+        if !any { return .None }
+        pack_brick_slab([bx.to_i32(), by.to_i32(), bz.to_i32()], buf, SVT_CH_ALL, quant_mode, epsilon)
+    }
+
+    if total >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut slots.items.slice_mut(0u64, total),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                slot[0u64] = eval_brick(bi)
+            },
+        )
+    } else {
+        for bi in 0u64..total { slots[bi] = eval_brick(bi) }
+    }
+
+    let kept = Vec.new<SvtBrickSlab>()
+    let culled: u32 = 0u32
+    for bi in 0u64..total {
+        let taken = std.mem.replace(mut slots[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => kept.push(move sl)
+            .None => { culled += 1u32 }
+        }
+    }
+    SparseVolume.from_slabs(
+        cell, origin, time, SVT_CH_ALL, quant_mode,
+        [0i32, 0i32, 0i32], brick_dims, culled, move kept,
+    )
+}
+
+/// Builds a flattened GPU indirection grid + packed active brick coordinate buffer.
+@deterministic
+pub fn SparseVolume.build_indirection_grid(sv: SparseVolume) -> SvtIndirectionGrid {
+    let sx = sv.brick_dims[0u64].to_u64()
+    let sy = sv.brick_dims[1u64].to_u64()
+    let sz = sv.brick_dims[2u64].to_u64()
+    let total = sx * sy * sz
+    let table = Vec.filled<u32>(total, SVT_EMPTY_SLOT)
+    let packed_coords = Vec.with_capacity<u32>(sv.bricks.len())
+    for bi in 0u64..sv.bricks.len() {
+        let p = sv.bricks[bi].meta.place
+        let rx = (p[0u64] - sv.min_brick[0u64]).to_u32()
+        let ry = (p[1u64] - sv.min_brick[1u64]).to_u32()
+        let rz = (p[2u64] - sv.min_brick[2u64]).to_u32()
+        let flat = rx.to_u64() + sx * (ry.to_u64() + sy * rz.to_u64())
+        if flat < total {
+            table[flat] = bi.to_u32() + 1u32
+        }
+        packed_coords.push(pack_brick_coord_u32(rx, ry, rz))
+    }
+    SvtIndirectionGrid {
+        min_brick: sv.min_brick
+        brick_dims: sv.brick_dims
+        table: move table
+        packed_coords: move packed_coords
+    }
+}
+
+/// Converts back to a `PEFLUID1` `Volume` for full interop with existing `fluid-studio` tools.
+@deterministic
+pub fn SparseVolume.to_volume(sv: SparseVolume) -> Volume {
+    let n = sv.bricks.len()
+    let places = Vec.with_capacity<[i32; 3]>(n)
+    let gas = Vec.with_capacity<[pe_math.Half; 4]>(n * BRICK_CELLS)
+    let motion = Vec.with_capacity<[pe_math.Half; 4]>(n * BRICK_CELLS)
+    for bi in 0u64..n {
+        places.push(sv.bricks[bi].meta.place)
+        for ci in 0u64..BRICK_CELLS {
+            let v = sv.bricks[bi].read_voxel(ci)
+            gas.push([
+                pe_math.Half.from_f32(v.density),
+                pe_math.Half.from_f32(v.temperature),
+                pe_math.Half.from_f32(v.fuel),
+                pe_math.HALF_ZERO,
+            ])
+            motion.push([
+                pe_math.Half.from_f32(v.vx),
+                pe_math.Half.from_f32(v.vy),
+                pe_math.Half.from_f32(v.vz),
+                pe_math.HALF_ZERO,
+            ])
+        }
+    }
+    let vol = Volume {
+        cell: sv.cell
+        origin: sv.origin
+        time: sv.time
+        places: move places
+        most: Vec.new<[f32; 4]>()
+        gas: move gas
+        motion: move motion
+        drift: Vec.new<[[pe_math.Half; 4]; 2]>()
+        turns: [0.0f32; 2]
+    }
+    vol.bound()
+    vol
+}
+
+// ============================================================================
+// Deterministic Nearest, Trilinear & Tricubic (Catmull-Rom) Sampling
+// ============================================================================
+
+@deterministic @inline
+pub fn SparseVolume.read_voxel_coord(sv: SparseVolume, gx: i32, gy: i32, gz: i32) -> SvtVoxel {
+    let bx = div_floor_i32(gx, SVT_BRICK_EDGE)
+    let by = div_floor_i32(gy, SVT_BRICK_EDGE)
+    let bz = div_floor_i32(gz, SVT_BRICK_EDGE)
+    let .Some(slot) = sv.lookup_brick([bx, by, bz]) else { return SvtVoxel.zero() }
+    let lx = mod_floor_i32(gx, SVT_BRICK_EDGE).to_u64()
+    let ly = mod_floor_i32(gy, SVT_BRICK_EDGE).to_u64()
+    let lz = mod_floor_i32(gz, SVT_BRICK_EDGE).to_u64()
+    sv.bricks[slot.to_u64()].read_voxel(svt_voxel_index(lx, ly, lz))
+}
+
+@deterministic @inline
+pub fn SparseVolume.world_to_voxel(sv: SparseVolume, world_pt: [f32; 3]) -> [f32; 3] {
+    let inv = 1.0f32 / pe_math.f32_max(sv.cell, 1.0e-6f32)
+    [
+        (world_pt[0u64] - sv.origin[0u64]) * inv - 0.5f32,
+        (world_pt[1u64] - sv.origin[1u64]) * inv - 0.5f32,
+        (world_pt[2u64] - sv.origin[2u64]) * inv - 0.5f32,
+    ]
+}
+
+@deterministic
+pub fn SparseVolume.sample_nearest(sv: SparseVolume, world_pt: [f32; 3]) -> SvtVoxel {
+    let p = sv.world_to_voxel(world_pt)
+    sv.read_voxel_coord(
+        std.f32.round(p[0u64]).to_i32(),
+        std.f32.round(p[1u64]).to_i32(),
+        std.f32.round(p[2u64]).to_i32(),
+    )
+}
+
+@deterministic @inline
+priv fn svt_voxel_add_scaled(a: SvtVoxel, b: SvtVoxel, w: f32) -> SvtVoxel {
+    SvtVoxel {
+        density: a.density + b.density * w
+        temperature: a.temperature + b.temperature * w
+        fuel: a.fuel + b.fuel * w
+        vx: a.vx + b.vx * w
+        vy: a.vy + b.vy * w
+        vz: a.vz + b.vz * w
+    }
+}
+
+/// Deterministic 8-tap trilinear interpolation seamlessly spanning brick boundaries.
+@deterministic
+pub fn SparseVolume.sample_trilinear(sv: SparseVolume, world_pt: [f32; 3]) -> SvtVoxel {
+    let p = sv.world_to_voxel(world_pt)
+    let x0 = std.f32.floor(p[0u64]).to_i32()
+    let y0 = std.f32.floor(p[1u64]).to_i32()
+    let z0 = std.f32.floor(p[2u64]).to_i32()
+    let fx = p[0u64] - x0.to_f32()
+    let fy = p[1u64] - y0.to_f32()
+    let fz = p[2u64] - z0.to_f32()
+
+    let wx: [f32; 2] = [1.0f32 - fx, fx]
+    let wy: [f32; 2] = [1.0f32 - fy, fy]
+    let wz: [f32; 2] = [1.0f32 - fz, fz]
+
+    let acc = SvtVoxel.zero()
+    for kz in 0u64..2u64 {
+        for ky in 0u64..2u64 {
+            let wyz = wy[ky] * wz[kz]
+            for kx in 0u64..2u64 {
+                let v = sv.read_voxel_coord(x0 + kx.to_i32(), y0 + ky.to_i32(), z0 + kz.to_i32())
+                acc = svt_voxel_add_scaled(acc, v, wx[kx] * wyz)
+            }
+        }
+    }
+    acc
+}
+
+@deterministic @inline
+priv fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [
+        -0.5f32 * t + t2 - 0.5f32 * t3,
+        1.0f32 - 2.5f32 * t2 + 1.5f32 * t3,
+        0.5f32 * t + 2.0f32 * t2 - 1.5f32 * t3,
+        -0.5f32 * t2 + 0.5f32 * t3,
+    ]
+}
+
+/// Deterministic 64-tap monotone-clamped Catmull-Rom tricubic sampler (preserves crisp wisps
+/// without negative density/temperature/fuel ringing across sparse brick boundaries).
+@deterministic
+pub fn SparseVolume.sample_tricubic(sv: SparseVolume, world_pt: [f32; 3]) -> SvtVoxel {
+    let p = sv.world_to_voxel(world_pt)
+    let ix = std.f32.floor(p[0u64]).to_i32()
+    let iy = std.f32.floor(p[1u64]).to_i32()
+    let iz = std.f32.floor(p[2u64]).to_i32()
+    let wx = catmull_rom_weights(p[0u64] - ix.to_f32())
+    let wy = catmull_rom_weights(p[1u64] - iy.to_f32())
+    let wz = catmull_rom_weights(p[2u64] - iz.to_f32())
+
+    let acc = SvtVoxel.zero()
+    let d_lo = 1.0e30f32; let d_hi = 0.0f32
+    let t_lo = 1.0e30f32; let t_hi = 0.0f32
+    let f_lo = 1.0e30f32; let f_hi = 0.0f32
+    for kz in 0u64..4u64 {
+        let gz = iz + kz.to_i32() - 1i32
+        for ky in 0u64..4u64 {
+            let gy = iy + ky.to_i32() - 1i32
+            let wyz = wy[ky] * wz[kz]
+            for kx in 0u64..4u64 {
+                let gx = ix + kx.to_i32() - 1i32
+                let v = sv.read_voxel_coord(gx, gy, gz)
+                if kx >= 1u64 && kx <= 2u64 && ky >= 1u64 && ky <= 2u64 && kz >= 1u64 && kz <= 2u64 {
+                    if v.density < d_lo { d_lo = v.density }
+                    if v.density > d_hi { d_hi = v.density }
+                    if v.temperature < t_lo { t_lo = v.temperature }
+                    if v.temperature > t_hi { t_hi = v.temperature }
+                    if v.fuel < f_lo { f_lo = v.fuel }
+                    if v.fuel > f_hi { f_hi = v.fuel }
+                }
+                acc = svt_voxel_add_scaled(acc, v, wx[kx] * wyz)
+            }
+        }
+    }
+    // Monotone clamp scalar non-negative fields to local 2×2×2 cell hull (zero overshoot/ringing)
+    acc.density = pe_math.f32_clamp(acc.density, pe_math.f32_max(d_lo, 0.0f32), d_hi)
+    acc.temperature = pe_math.f32_clamp(acc.temperature, pe_math.f32_max(t_lo, 0.0f32), t_hi)
+    acc.fuel = pe_math.f32_clamp(acc.fuel, pe_math.f32_max(f_lo, 0.0f32), f_hi)
+    acc
+}
+
+// ============================================================================
+// `SVT1` Compact Binary Wire Format (RLE16 / Constant / AllZero + SimPool Parallel)
+// ============================================================================
+
+priv fn svt_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn svt_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn svt_push_u64(mut out: Vec<u8>, v: u64) {
+    svt_push_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    svt_push_u32(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn svt_read_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn svt_read_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn svt_read_u64(b: [u8], off: u64) -> u64 {
+    svt_read_u32(b, off).to_u64() | (svt_read_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+/// Encodes one channel plane (`0`, `1`, or `512` `u16`s) using AllZero / Constant / RLE16 / Raw16.
+@deterministic
+priv fn encode_plane_rle(mut out: Vec<u8>, plane: [u16]) {
+    let n = plane.len()
+    if n == 0u64 {
+        out.push(SVT_COMP_ALL_ZERO)
+        return
+    }
+    if n == 1u64 {
+        out.push(SVT_COMP_CONSTANT)
+        svt_push_u16(mut out, plane[0u64])
+        return
+    }
+    // Check if all 512 quantized values collapsed to one constant
+    let first = plane[0u64]
+    let all_same = true
+    for i in 1u64..n {
+        if plane[i] != first { all_same = false; break }
+    }
+    if all_same {
+        if first == 0u16 {
+            out.push(SVT_COMP_ALL_ZERO)
+        } else {
+            out.push(SVT_COMP_CONSTANT)
+            svt_push_u16(mut out, first)
+        }
+        return
+    }
+
+    // Attempt RLE16 encoding into a temporary buffer; fall back to Raw16 if larger than 1024 B.
+    let rle = Vec.with_capacity<u8>(512u64)
+    let i: u64 = 0u64
+    while i < n {
+        // Count run of equal u16s (up to 128)
+        let run: u64 = 1u64
+        let v = plane[i]
+        while i + run < n && run < 128u64 && plane[i + run] == v {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            rle.push((0x80u64 | (run - 1u64)).to_u8())
+            svt_push_u16(mut rle, v)
+            i += run
+        } else {
+            // Collect literal run until next >=3-repeat or max 128
+            let lit_start = i
+            let lit_len: u64 = 0u64
+            while i < n && lit_len < 128u64 {
+                if i + 2u64 < n && plane[i] == plane[i + 1u64] && plane[i] == plane[i + 2u64] {
+                    break
+                }
+                i += 1u64
+                lit_len += 1u64
+            }
+            rle.push((lit_len - 1u64).to_u8())
+            for k in 0u64..lit_len {
+                svt_push_u16(mut rle, plane[lit_start + k])
+            }
+        }
+    }
+
+    if rle.len() + 2u64 < n * 2u64 {
+        out.push(SVT_COMP_RLE16)
+        svt_push_u16(mut out, rle.len().to_u16())
+        for k in 0u64..rle.len() { out.push(rle[k]) }
+    } else {
+        out.push(SVT_COMP_RAW16)
+        for k in 0u64..n { svt_push_u16(mut out, plane[k]) }
+    }
+}
+
+@deterministic
+priv fn decode_plane_rle(data: [u8], mut off: u64) -> Option<Vec<u16>> {
+    if off >= data.len() { return .None }
+    let tag = data[off]
+    off += 1u64
+    if tag == SVT_COMP_ALL_ZERO {
+        return .Some(Vec.new<u16>())
+    }
+    if tag == SVT_COMP_CONSTANT {
+        if off + 2u64 > data.len() { return .None }
+        let v = svt_read_u16(data, off)
+        off += 2u64
+        let out = Vec.with_capacity<u16>(1u64)
+        out.push(v)
+        return .Some(move out)
+    }
+    if tag == SVT_COMP_RAW16 {
+        if off + SVT_BRICK_VOXELS * 2u64 > data.len() { return .None }
+        let out = Vec.with_capacity<u16>(SVT_BRICK_VOXELS)
+        for _ in 0u64..SVT_BRICK_VOXELS {
+            out.push(svt_read_u16(data, off))
+            off += 2u64
+        }
+        return .Some(move out)
+    }
+    if tag == SVT_COMP_RLE16 {
+        if off + 2u64 > data.len() { return .None }
+        let rle_len = svt_read_u16(data, off).to_u64()
+        off += 2u64
+        if off + rle_len > data.len() { return .None }
+        let end = off + rle_len
+        let out = Vec.with_capacity<u16>(SVT_BRICK_VOXELS)
+        while off < end && out.len() < SVT_BRICK_VOXELS {
+            let hdr = data[off]
+            off += 1u64
+            let cnt = (hdr & 0x7fu8).to_u64() + 1u64
+            if (hdr & 0x80u8) != 0u8 {
+                if off + 2u64 > end { return .None }
+                let val = svt_read_u16(data, off)
+                off += 2u64
+                for _ in 0u64..cnt {
+                    if out.len() < SVT_BRICK_VOXELS { out.push(val) }
+                }
+            } else {
+                if off + cnt * 2u64 > end { return .None }
+                for _ in 0u64..cnt {
+                    let val = svt_read_u16(data, off)
+                    off += 2u64
+                    if out.len() < SVT_BRICK_VOXELS { out.push(val) }
+                }
+            }
+        }
+        if out.len() != SVT_BRICK_VOXELS || off != end { return .None }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Encodes one brick slab (metadata + 6 RLE/constant/zero-culled channel planes) into bytes.
+@deterministic
+pub fn encode_brick_bytes(b: SvtBrickSlab) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(512u64)
+    let m = b.meta
+    for k in 0u64..3u64 { svt_push_u32(mut out, m.place[k].to_u32()) }
+    svt_push_u32(mut out, m.active_mask)
+    svt_push_u32(mut out, m.quant_mode)
+    svt_push_u64(mut out, m.content_hash)
+    for c in 0u64..6u64 {
+        svt_push_u32(mut out, std.f32.to_bits(m.ch_min[c]))
+        svt_push_u32(mut out, std.f32.to_bits(m.ch_max[c]))
+    }
+    encode_plane_rle(mut out, b.density.view_of())
+    encode_plane_rle(mut out, b.temperature.view_of())
+    encode_plane_rle(mut out, b.fuel.view_of())
+    encode_plane_rle(mut out, b.vx.view_of())
+    encode_plane_rle(mut out, b.vy.view_of())
+    encode_plane_rle(mut out, b.vz.view_of())
+    out
+}
+
+/// Decodes one brick slab from its encoded byte slice.
+@deterministic
+pub fn decode_brick_bytes(data: [u8]) -> Option<SvtBrickSlab> {
+    if data.len() < 76u64 { return .None }
+    let off: u64 = 0u64
+    let place: [i32; 3] = [
+        svt_read_u32(data, 0u64).to_i32(),
+        svt_read_u32(data, 4u64).to_i32(),
+        svt_read_u32(data, 8u64).to_i32(),
+    ]
+    let active_mask = svt_read_u32(data, 12u64)
+    let quant_mode = svt_read_u32(data, 16u64)
+    let content_hash = svt_read_u64(data, 20u64)
+    off = 28u64
+    let ch_min = [0.0f32; 6]
+    let ch_max = [0.0f32; 6]
+    for c in 0u64..6u64 {
+        ch_min[c] = std.f32.from_bits(svt_read_u32(data, off))
+        ch_max[c] = std.f32.from_bits(svt_read_u32(data, off + 4u64))
+        off += 8u64
+    }
+    let .Some(density) = decode_plane_rle(data, mut off) else { return .None }
+    let .Some(temperature) = decode_plane_rle(data, mut off) else { return .None }
+    let .Some(fuel) = decode_plane_rle(data, mut off) else { return .None }
+    let .Some(vx) = decode_plane_rle(data, mut off) else { return .None }
+    let .Some(vy) = decode_plane_rle(data, mut off) else { return .None }
+    let .Some(vz) = decode_plane_rle(data, mut off) else { return .None }
+    if off != data.len() { return .None }
+
+    let meta = SvtBrickMeta {
+        place, active_mask, ch_min, ch_max, content_hash, quant_mode, flags: 0u32
+    }
+    .Some(SvtBrickSlab {
+        meta
+        density: move density
+        temperature: move temperature
+        fuel: move fuel
+        vx: move vx
+        vy: move vy
+        vz: move vz
+    })
+}
+
+/// Encodes `SparseVolume` to `SVT1` compact binary wire format using `SimPool` parallel brick
+/// compression (`1T == 2T == 4T` bit-exact!).
+/// Header layout (64 bytes):
+///   0..4: "SVT1", 4..8: version, 8..12: channel_mask, 12..16: quant_mode,
+///   16..20: cell, 20..32: origin[3], 32..36: time, 36..48: min_brick[3],
+///   48..60: brick_dims[3], 60..64: brick_count, 64..68: culled_bricks,
+///   followed by `brick_count` offset+length directory entries (8 B each) and brick payloads!
+@deterministic
+pub fn SparseVolume.encode_svt1(sv: SparseVolume) -> Vec<u8> {
+    let nb = sv.bricks.len()
+    let encoded_bricks = Vec.with_capacity<Vec<u8>>(nb)
+    for _ in 0u64..nb { encoded_bricks.push(Vec.new<u8>()) }
+
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<u8>>(
+            mut encoded_bricks.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Vec<u8>]| {
+                slot[0u64] = encode_brick_bytes(sv.bricks[bi])
+            },
+        )
+    } else {
+        for bi in 0u64..nb {
+            encoded_bricks[bi] = encode_brick_bytes(sv.bricks[bi])
+        }
+    }
+
+    let payload_total: u64 = 0u64
+    for bi in 0u64..nb { payload_total += encoded_bricks[bi].len() }
+    let header_bytes = 68u64 + nb * 8u64
+    let out = Vec.with_capacity<u8>(header_bytes + payload_total)
+
+    for k in 0u64..4u64 { out.push(SVT_MAGIC[k]) }
+    svt_push_u32(mut out, SVT_VERSION)
+    svt_push_u32(mut out, sv.channel_mask)
+    svt_push_u32(mut out, sv.quant_mode)
+    svt_push_u32(mut out, std.f32.to_bits(sv.cell))
+    for k in 0u64..3u64 { svt_push_u32(mut out, std.f32.to_bits(sv.origin[k])) }
+    svt_push_u32(mut out, std.f32.to_bits(sv.time))
+    for k in 0u64..3u64 { svt_push_u32(mut out, sv.min_brick[k].to_u32()) }
+    for k in 0u64..3u64 { svt_push_u32(mut out, sv.brick_dims[k]) }
+    svt_push_u32(mut out, nb.to_u32())
+    svt_push_u32(mut out, sv.culled_bricks)
+
+    // Directory table: (relative_offset_u32, byte_len_u32) enables O(1) random brick streaming!
+    let rel_off: u32 = 0u32
+    for bi in 0u64..nb {
+        let blen = encoded_bricks[bi].len().to_u32()
+        svt_push_u32(mut out, rel_off)
+        svt_push_u32(mut out, blen)
+        rel_off += blen
+    }
+    for bi in 0u64..nb {
+        let eb = encoded_bricks[bi].view_of()
+        for k in 0u64..eb.len() { out.push(eb[k]) }
+    }
+    out
+}
+
+/// Decodes an `SVT1` compact binary stream using `SimPool` parallel brick unpacking
+/// (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn SparseVolume.decode_svt1(data: [u8]) -> Option<SparseVolume> {
+    if data.len() < 68u64 { return .None }
+    for k in 0u64..4u64 { if data[k] != SVT_MAGIC[k] { return .None } }
+    if svt_read_u32(data, 4u64) != SVT_VERSION { return .None }
+    let channel_mask = svt_read_u32(data, 8u64)
+    let quant_mode = svt_read_u32(data, 12u64)
+    let cell = std.f32.from_bits(svt_read_u32(data, 16u64))
+    let origin: [f32; 3] = [
+        std.f32.from_bits(svt_read_u32(data, 20u64)),
+        std.f32.from_bits(svt_read_u32(data, 24u64)),
+        std.f32.from_bits(svt_read_u32(data, 28u64)),
+    ]
+    let time = std.f32.from_bits(svt_read_u32(data, 32u64))
+    let min_brick: [i32; 3] = [
+        svt_read_u32(data, 36u64).to_i32(),
+        svt_read_u32(data, 40u64).to_i32(),
+        svt_read_u32(data, 44u64).to_i32(),
+    ]
+    let brick_dims: [u32; 3] = [
+        svt_read_u32(data, 48u64),
+        svt_read_u32(data, 52u64),
+        svt_read_u32(data, 56u64),
+    ]
+    let nb = svt_read_u32(data, 60u64).to_u64()
+    let culled_bricks = svt_read_u32(data, 64u64)
+
+    let payload_base = 68u64 + nb * 8u64
+    if data.len() < payload_base { return .None }
+
+    let spans = Vec.with_capacity<[u64; 2]>(nb)
+    for bi in 0u64..nb {
+        let doff = 68u64 + bi * 8u64
+        let rel = svt_read_u32(data, doff).to_u64()
+        let blen = svt_read_u32(data, doff + 4u64).to_u64()
+        let start = payload_base + rel
+        if start + blen > data.len() { return .None }
+        spans.push([start, start + blen])
+    }
+
+    let decoded = Vec.with_capacity<Option<SvtBrickSlab>>(nb)
+    for _ in 0u64..nb { decoded.push(.None) }
+
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut decoded.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                let sp = spans[bi]
+                slot[0u64] = decode_brick_bytes(data[sp[0u64]..sp[1u64]])
+            },
+        )
+    } else {
+        for bi in 0u64..nb {
+            let sp = spans[bi]
+            decoded[bi] = decode_brick_bytes(data[sp[0u64]..sp[1u64]])
+        }
+    }
+
+    let bricks = Vec.with_capacity<SvtBrickSlab>(nb)
+    for bi in 0u64..nb {
+        let taken = std.mem.replace(mut decoded[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => bricks.push(move sl)
+            .None => return .None
+        }
+    }
+    .Some(SparseVolume.from_slabs(
+        cell, origin, time, channel_mask, quant_mode, min_brick, brick_dims, culled_bricks, move bricks,
+    ))
+}
+
+/// Computes canonical 16-char BLAKE3 digest of `SparseVolume` (`SVT1` byte stream).
+@deterministic
+pub fn SparseVolume.digest(sv: SparseVolume) -> str {
+    let bytes = sv.encode_svt1()
+    let h = pe_codec.Blake3Hasher.new()
+    h.update(bytes.view_of())
+    let hex = h.finish_hex()
+    hex[0u64..16u64].clone()
+}
+
+/// Computes memory savings and wire compression ratio vs a dense 3D float32 multi-channel grid.
+@deterministic
+pub fn SparseVolume.stats(sv: SparseVolume) -> SvtStats {
+    let total_bricks = sv.brick_dims[0u64] * sv.brick_dims[1u64] * sv.brick_dims[2u64]
+    let total_voxels = total_bricks.to_u64() * SVT_BRICK_VOXELS
+    let ch_count: u64 = 0u64
+    if (sv.channel_mask & SVT_CH_DENSITY) != 0u32 { ch_count += 1u64 }
+    if (sv.channel_mask & SVT_CH_TEMPERATURE) != 0u32 { ch_count += 1u64 }
+    if (sv.channel_mask & SVT_CH_FUEL) != 0u32 { ch_count += 1u64 }
+    if (sv.channel_mask & SVT_CH_VELOCITY) != 0u32 { ch_count += 3u64 }
+    let dense_bytes = total_voxels * ch_count * 4u64
+
+    let sparse_mem: u64 = sv.tiles.len() * (40u64 + SVT_TILE_BRICKS * 4u64)
+    for bi in 0u64..sv.bricks.len() {
+        sparse_mem += sv.bricks[bi].memory_bytes()
+    }
+    let encoded_bytes = sv.encode_svt1().len()
+    let mem_ratio = if sparse_mem > 0u64 { dense_bytes.to_f32() / sparse_mem.to_f32() } else { 0.0f32 }
+    let wire_ratio = if encoded_bytes > 0u64 { dense_bytes.to_f32() / encoded_bytes.to_f32() } else { 0.0f32 }
+    SvtStats {
+        active_bricks: sv.bricks.len().to_u32()
+        total_bricks
+        active_tiles: sv.tiles.len().to_u32()
+        culled_bricks: sv.culled_bricks
+        dense_bytes
+        sparse_memory_bytes: sparse_mem
+        encoded_bytes
+        memory_ratio: mem_ratio
+        wire_ratio
+    }
+}
+
+// ============================================================================
+// Streaming Temporal Keyframe Animation + O(1) LRU Resident Brick Pool
+// ============================================================================
+
+/// Compressed delta keyframe storing only bricks that changed vs the previous frame.
+pub struct SvtDeltaFrame {
+    pub frame_index: u32
+    pub time: f32
+    pub cell: f32
+    pub origin: [f32; 3]
+    pub channel_mask: u32
+    pub quant_mode: u32
+    pub min_brick: [i32; 3]
+    pub brick_dims: [u32; 3]
+    pub ops: Vec<SvtDeltaOp>
+    pub payloads: Vec<Vec<u8>>
+    pub reused_bricks: u32
+    pub updated_bricks: u32
+    pub removed_bricks: u32
+    /// Fast coordinate -> `(source_frame_idx, payload_idx)` index resolved at ingest for O(1) streaming!
+    pub brick_map: SvtBrickHash
+    pub brick_source_frame: Vec<u32>
+    pub brick_payload_idx: Vec<u32>
+    pub brick_places: Vec<[i32; 3]>
+}
+
+/// Streaming temporal SVT sequence with frame-to-frame delta brick deduplication.
+pub struct SparseVolumeSequence {
+    pub fps: f32
+    pub frames: Vec<SvtDeltaFrame>
+    pub total_payload_bytes: u64
+    pub raw_svt1_bytes: u64
+    pub total_reused_bricks: u64
+    pub total_stored_bricks: u64
+}
+
+pub fn SparseVolumeSequence.new(fps: f32) -> SparseVolumeSequence {
+    SparseVolumeSequence {
+        fps: if fps > 0.0f32 { fps } else { 24.0f32 }
+        frames: Vec.new<SvtDeltaFrame>()
+        total_payload_bytes: 0u64
+        raw_svt1_bytes: 0u64
+        total_reused_bricks: 0u64
+        total_stored_bricks: 0u64
+    }
+}
+
+/// Appends a keyframe to the sequence, deduplicating unchanged bricks against the previous frame
+/// by 64-bit content hash (zero voxel bytes stored for unchanged bricks!).
+@deterministic
+pub fn SparseVolumeSequence.push_frame(mut seq: SparseVolumeSequence, sv: SparseVolume) {
+    let fidx = seq.frames.len().to_u32()
+    let raw_bytes = sv.encode_svt1().len()
+    seq.raw_svt1_bytes += raw_bytes
+
+    let ops = Vec.new<SvtDeltaOp>()
+    let payloads = Vec.new<Vec<u8>>()
+    let brick_map = SvtBrickHash.with_capacity(sv.bricks.len())
+    let brick_source_frame = Vec.with_capacity<u32>(sv.bricks.len())
+    let brick_payload_idx = Vec.with_capacity<u32>(sv.bricks.len())
+    let brick_places = Vec.with_capacity<[i32; 3]>(sv.bricks.len())
+
+    let reused: u32 = 0u32
+    let updated: u32 = 0u32
+    let removed: u32 = 0u32
+
+    // Encode all candidate changed bricks (parallelizable on SimPool!)
+    let nb = sv.bricks.len()
+    let reuse_flags = Vec.filled<bool>(nb, false)
+    let reuse_src_frame = Vec.filled<u32>(nb, fidx)
+    let reuse_src_pay = Vec.filled<u32>(nb, 0u32)
+
+    if fidx > 0u32 {
+        let prev_i = (fidx - 1u32).to_u64()
+        let prev_frame = seq.frames[prev_i]
+        for bi in 0u64..nb {
+            let p = sv.bricks[bi].meta.place
+            let ch = sv.bricks[bi].meta.content_hash
+            if prev_frame.brick_map.get(p) is .Some(prev_entry) {
+                let prev_op_hash = prev_frame.ops[prev_entry.to_u64()].content_hash
+                if prev_op_hash == ch {
+                    reuse_flags[bi] = true
+                    reuse_src_frame[bi] = prev_frame.brick_source_frame[prev_entry.to_u64()]
+                    reuse_src_pay[bi] = prev_frame.brick_payload_idx[prev_entry.to_u64()]
+                }
+            }
+        }
+        // Record bricks that vanished since previous frame
+        for pi in 0u64..prev_frame.brick_places.len() {
+            let pp = prev_frame.brick_places[pi]
+            if sv.brick_hash.get(pp) is .None {
+                ops.push(SvtDeltaOp {
+                    op: SVT_DELTA_REMOVE, pad0: 0u8, pad1: 0u16, place: pp, payload_index: 0u32, content_hash: 0u64
+                })
+                removed += 1u32
+            }
+        }
+    }
+
+    // Parallel compress all updated/new bricks with SimPool
+    let comp_slots = Vec.with_capacity<Vec<u8>>(nb)
+    for _ in 0u64..nb { comp_slots.push(Vec.new<u8>()) }
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<u8>>(
+            mut comp_slots.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Vec<u8>]| {
+                if !reuse_flags[bi] {
+                    slot[0u64] = encode_brick_bytes(sv.bricks[bi])
+                }
+            },
+        )
+    } else {
+        for bi in 0u64..nb {
+            if !reuse_flags[bi] {
+                comp_slots[bi] = encode_brick_bytes(sv.bricks[bi])
+            }
+        }
+    }
+
+    let op_start = ops.len()
+    for bi in 0u64..nb {
+        let p = sv.bricks[bi].meta.place
+        let ch = sv.bricks[bi].meta.content_hash
+        let entry_idx = brick_places.len().to_u32()
+        brick_places.push(p)
+        brick_map.insert(p, entry_idx)
+
+        if reuse_flags[bi] {
+            brick_source_frame.push(reuse_src_frame[bi])
+            brick_payload_idx.push(reuse_src_pay[bi])
+            ops.push(SvtDeltaOp {
+                op: SVT_DELTA_REUSE, pad0: 0u8, pad1: 0u16, place: p,
+                payload_index: reuse_src_pay[bi], content_hash: ch
+            })
+            reused += 1u32
+            seq.total_reused_bricks += 1u64
+        } else {
+            let pay = std.mem.replace(mut comp_slots[bi], Vec.new<u8>())
+            let pay_len = pay.len()
+            let pay_idx = payloads.len().to_u32()
+            payloads.push(move pay)
+            seq.total_payload_bytes += pay_len
+            seq.total_stored_bricks += 1u64
+            brick_source_frame.push(fidx)
+            brick_payload_idx.push(pay_idx)
+            ops.push(SvtDeltaOp {
+                op: SVT_DELTA_FULL, pad0: 0u8, pad1: 0u16, place: p,
+                payload_index: pay_idx, content_hash: ch
+            })
+            updated += 1u32
+        }
+    }
+    // Keep brick_map pointing to the op index for hash checks in next frame
+    let fixed_map = SvtBrickHash.with_capacity(nb)
+    for bi in 0u64..nb {
+        fixed_map.insert(sv.bricks[bi].meta.place, (op_start + bi).to_u32())
+    }
+    // Align brick_source_frame & brick_payload_idx with ops indices when removals preceded
+    if op_start > 0u64 {
+        let aligned_src = Vec.filled<u32>(op_start + nb, 0u32)
+        let aligned_pay = Vec.filled<u32>(op_start + nb, 0u32)
+        for bi in 0u64..nb {
+            aligned_src[op_start + bi] = brick_source_frame[bi]
+            aligned_pay[op_start + bi] = brick_payload_idx[bi]
+        }
+        brick_source_frame = move aligned_src
+        brick_payload_idx = move aligned_pay
+    }
+
+    seq.frames.push(SvtDeltaFrame {
+        frame_index: fidx
+        time: sv.time
+        cell: sv.cell
+        origin: sv.origin
+        channel_mask: sv.channel_mask
+        quant_mode: sv.quant_mode
+        min_brick: sv.min_brick
+        brick_dims: sv.brick_dims
+        ops: move ops
+        payloads: move payloads
+        reused_bricks: reused
+        updated_bricks: updated
+        removed_bricks: removed
+        brick_map: move fixed_map
+        brick_source_frame: move brick_source_frame
+        brick_payload_idx: move brick_payload_idx
+        brick_places: move brick_places
+    })
+}
+
+/// Reconstructs a full `SparseVolume` for frame `frame_idx` directly from the delta sequence.
+@deterministic
+pub fn SparseVolumeSequence.materialize_frame(seq: SparseVolumeSequence, frame_idx: u32) -> Option<SparseVolume> {
+    if frame_idx.to_u64() >= seq.frames.len() { return .None }
+    let f = seq.frames[frame_idx.to_u64()]
+    let nb = f.brick_places.len()
+    let slabs = Vec.with_capacity<Option<SvtBrickSlab>>(nb)
+    for _ in 0u64..nb { slabs.push(.None) }
+
+    let decode_one = |bi: u64| -> Option<SvtBrickSlab> {
+        let p = f.brick_places[bi]
+        let .Some(op_i) = f.brick_map.get(p) else { return .None }
+        let sf = f.brick_source_frame[op_i.to_u64()].to_u64()
+        let pi = f.brick_payload_idx[op_i.to_u64()].to_u64()
+        decode_brick_bytes(seq.frames[sf].payloads[pi].view_of())
+    }
+
+    if nb >= SVT_PAR_THRESHOLD && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Option<SvtBrickSlab>>(
+            mut slabs.items.slice_mut(0u64, nb),
+            1u64,
+            |bi: u64, mut slot: [Option<SvtBrickSlab>]| {
+                slot[0u64] = decode_one(bi)
+            },
+        )
+    } else {
+        for bi in 0u64..nb { slabs[bi] = decode_one(bi) }
+    }
+
+    let out = Vec.with_capacity<SvtBrickSlab>(nb)
+    for bi in 0u64..nb {
+        let taken = std.mem.replace(mut slabs[bi], Option<SvtBrickSlab>.None)
+        match move taken {
+            .Some(sl) => out.push(move sl)
+            .None => return .None
+        }
+    }
+    let total_dom = f.brick_dims[0u64] * f.brick_dims[1u64] * f.brick_dims[2u64]
+    let culled = if total_dom > out.len().to_u32() { total_dom - out.len().to_u32() } else { 0u32 }
+    .Some(SparseVolume.from_slabs(
+        f.cell, f.origin, f.time, f.channel_mask, f.quant_mode, f.min_brick, f.brick_dims, culled, move out,
+    ))
+}
+
+// ============================================================================
+// O(1) Intrusive Doubly-Linked LRU Resident Brick Pool (`SvtResidentPool`)
+// Zero `Vec.remove(0)` — strictly O(1) lookup, touch, evict, and stream!
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct SvtPoolHashSlot {
+    pub key: SvtPoolKey
+    pub slot: u32
+    pub state: u32 // 0=empty, 1=occupied, 2=tombstone
+}
+
+pub struct SvtResidentPool {
+    capacity: u32
+    resident: u32
+    head: u32 // MRU
+    tail: u32 // LRU
+    free_head: u32
+    nodes: Vec<SvtPoolNode>
+    slabs: Vec<SvtBrickSlab>
+    hash_mask: u64
+    hash_slots: Vec<SvtPoolHashSlot>
+    hash_used: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub bytes_streamed: u64
+}
+
+pub fn SvtResidentPool.new(capacity: u32) -> SvtResidentPool {
+    let cap = if capacity < 4u32 { 4u32 } else { capacity }
+    let cap64 = cap.to_u64()
+    let nodes = Vec.with_capacity<SvtPoolNode>(cap64)
+    let slabs = Vec.with_capacity<SvtBrickSlab>(cap64)
+    let zero_k = SvtPoolKey { frame: 0u32, bx: 0i32, by: 0i32, bz: 0i32 }
+    for i in 0u64..cap64 {
+        let nxt = if i + 1u64 < cap64 { (i + 1u64).to_u32() } else { SVT_POOL_NONE }
+        nodes.push(SvtPoolNode { key: zero_k, prev: SVT_POOL_NONE, next: nxt, brick_idx: i.to_u32(), occupied: 0u32 })
+        slabs.push(SvtBrickSlab.empty([0i32; 3], SVT_QUANT_FP16))
+    }
+    let hcap = next_pow2_u64(cap64 * 4u64)
+    SvtResidentPool {
+        capacity: cap
+        resident: 0u32
+        head: SVT_POOL_NONE
+        tail: SVT_POOL_NONE
+        free_head: 0u32
+        nodes: move nodes
+        slabs: move slabs
+        hash_mask: hcap - 1u64
+        hash_slots: Vec.filled<SvtPoolHashSlot>(hcap, SvtPoolHashSlot { key: zero_k, slot: SVT_POOL_NONE, state: 0u32 })
+        hash_used: 0u64
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+        bytes_streamed: 0u64
+    }
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_rehash(mut pool: SvtResidentPool) {
+    let hcap = pool.hash_slots.len()
+    let zero_k = SvtPoolKey { frame: 0u32, bx: 0i32, by: 0i32, bz: 0i32 }
+    let next = Vec.filled<SvtPoolHashSlot>(hcap, SvtPoolHashSlot { key: zero_k, slot: SVT_POOL_NONE, state: 0u32 })
+    let mask = pool.hash_mask
+    let used: u64 = 0u64
+    for i in 0u64..pool.nodes.len() {
+        if pool.nodes[i].occupied == 0u32 { continue }
+        let k = pool.nodes[i].key
+        let idx = hash_pool_key_u64(k) & mask
+        while next[idx].state == 1u32 { idx = (idx + 1u64) & mask }
+        next[idx] = SvtPoolHashSlot { key: k, slot: i.to_u32(), state: 1u32 }
+        used += 1u64
+    }
+    pool.hash_slots = move next
+    pool.hash_used = used
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.hash_find(pool: SvtResidentPool, k: SvtPoolKey) -> Option<u32> {
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let steps: u64 = 0u64
+    let cap = pool.hash_slots.len()
+    while steps < cap {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 { return .None }
+        if s.state == 1u32 && s.key == k { return .Some(s.slot) }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+    .None
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_put(mut pool: SvtResidentPool, k: SvtPoolKey, slot: u32) {
+    if (pool.hash_used + 1u64) * 10u64 >= pool.hash_slots.len() * 6u64 {
+        pool.hash_rehash()
+    }
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let first_tomb = SVT_POOL_NONE
+    while true {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 {
+            let dst = if first_tomb != SVT_POOL_NONE { first_tomb.to_u64() } else { idx }
+            pool.hash_slots[dst] = SvtPoolHashSlot { key: k, slot, state: 1u32 }
+            pool.hash_used += 1u64
+            return
+        }
+        if s.state == 1u32 && s.key == k {
+            pool.hash_slots[idx].slot = slot
+            return
+        }
+        if s.state == 2u32 && first_tomb == SVT_POOL_NONE {
+            first_tomb = idx.to_u32()
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@deterministic
+priv fn SvtResidentPool.hash_remove(mut pool: SvtResidentPool, k: SvtPoolKey) {
+    let mask = pool.hash_mask
+    let idx = hash_pool_key_u64(k) & mask
+    let steps: u64 = 0u64
+    let cap = pool.hash_slots.len()
+    while steps < cap {
+        let s = pool.hash_slots[idx]
+        if s.state == 0u32 { return }
+        if s.state == 1u32 && s.key == k {
+            pool.hash_slots[idx].state = 2u32
+            return
+        }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.unlink(mut pool: SvtResidentPool, slot: u32) {
+    let n = pool.nodes[slot.to_u64()]
+    if n.prev != SVT_POOL_NONE {
+        pool.nodes[n.prev.to_u64()].next = n.next
+    } else {
+        pool.head = n.next
+    }
+    if n.next != SVT_POOL_NONE {
+        pool.nodes[n.next.to_u64()].prev = n.prev
+    } else {
+        pool.tail = n.prev
+    }
+    pool.nodes[slot.to_u64()].prev = SVT_POOL_NONE
+    pool.nodes[slot.to_u64()].next = SVT_POOL_NONE
+}
+
+@deterministic @inline
+priv fn SvtResidentPool.push_front(mut pool: SvtResidentPool, slot: u32) {
+    pool.nodes[slot.to_u64()].prev = SVT_POOL_NONE
+    pool.nodes[slot.to_u64()].next = pool.head
+    if pool.head != SVT_POOL_NONE {
+        pool.nodes[pool.head.to_u64()].prev = slot
+    } else {
+        pool.tail = slot
+    }
+    pool.head = slot
+}
+
+/// O(1) resident brick fetch from `SparseVolumeSequence` with LRU promotion & eviction.
+@deterministic
+pub fn SvtResidentPool.fetch_brick(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    frame_idx: u32,
+    place: [i32; 3],
+) -> Option<u32> {
+    if frame_idx.to_u64() >= seq.frames.len() { return .None }
+    let f = seq.frames[frame_idx.to_u64()]
+    let .Some(op_i) = f.brick_map.get(place) else { return .None }
+    // Key by canonical deduplicated `(source_frame, place)` so unchanged bricks share 1 resident slot across frames!
+    let sf = f.brick_source_frame[op_i.to_u64()]
+    let pi = f.brick_payload_idx[op_i.to_u64()]
+    let key = SvtPoolKey { frame: sf, bx: place[0u64], by: place[1u64], bz: place[2u64] }
+
+    if pool.hash_find(key) is .Some(slot) {
+        pool.hits += 1u64
+        if pool.head != slot {
+            pool.unlink(slot)
+            pool.push_front(slot)
+        }
+        return .Some(slot)
+    }
+
+    pool.misses += 1u64
+    let payload = seq.frames[sf.to_u64()].payloads[pi.to_u64()].view_of()
+    let .Some(slab) = decode_brick_bytes(payload) else { return .None }
+    pool.bytes_streamed += payload.len()
+
+    let slot: u32 = if pool.free_head != SVT_POOL_NONE {
+        let s = pool.free_head
+        pool.free_head = pool.nodes[s.to_u64()].next
+        pool.resident += 1u32
+        s
+    } else {
+        // Evict LRU tail in O(1)
+        let victim = pool.tail
+        let old_key = pool.nodes[victim.to_u64()].key
+        pool.unlink(victim)
+        pool.hash_remove(old_key)
+        pool.evictions += 1u64
+        victim
+    }
+
+    pool.nodes[slot.to_u64()].key = key
+    pool.nodes[slot.to_u64()].occupied = 1u32
+    pool.slabs[slot.to_u64()] = move slab
+    pool.push_front(slot)
+    pool.hash_put(key, slot)
+    .Some(slot)
+}
+
+@deterministic @inline
+pub fn SvtResidentPool.read_voxel_at(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    frame_idx: u32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+) -> SvtVoxel {
+    let bx = div_floor_i32(gx, SVT_BRICK_EDGE)
+    let by = div_floor_i32(gy, SVT_BRICK_EDGE)
+    let bz = div_floor_i32(gz, SVT_BRICK_EDGE)
+    let .Some(slot) = pool.fetch_brick(seq, frame_idx, [bx, by, bz]) else { return SvtVoxel.zero() }
+    let lx = mod_floor_i32(gx, SVT_BRICK_EDGE).to_u64()
+    let ly = mod_floor_i32(gy, SVT_BRICK_EDGE).to_u64()
+    let lz = mod_floor_i32(gz, SVT_BRICK_EDGE).to_u64()
+    pool.slabs[slot.to_u64()].read_voxel(svt_voxel_index(lx, ly, lz))
+}
+
+/// Streams and trilinearly samples `SparseVolumeSequence` at continuous `time_s`, blending
+/// consecutive frames with O(1) LRU resident brick caching.
+@deterministic
+pub fn SvtResidentPool.sample_sequence_trilinear(
+    mut pool: SvtResidentPool,
+    seq: SparseVolumeSequence,
+    time_s: f32,
+    world_pt: [f32; 3],
+) -> SvtVoxel {
+    let nf = seq.frames.len()
+    if nf == 0u64 { return SvtVoxel.zero() }
+    let sample_frame = |fi: u32| -> SvtVoxel {
+        let f = seq.frames[fi.to_u64()]
+        let inv = 1.0f32 / pe_math.f32_max(f.cell, 1.0e-6f32)
+        let px = (world_pt[0u64] - f.origin[0u64]) * inv - 0.5f32
+        let py = (world_pt[1u64] - f.origin[1u64]) * inv - 0.5f32
+        let pz = (world_pt[2u64] - f.origin[2u64]) * inv - 0.5f32
+        let x0 = std.f32.floor(px).to_i32()
+        let y0 = std.f32.floor(py).to_i32()
+        let z0 = std.f32.floor(pz).to_i32()
+        let fx = px - x0.to_f32()
+        let fy = py - y0.to_f32()
+        let fz = pz - z0.to_f32()
+        let wx: [f32; 2] = [1.0f32 - fx, fx]
+        let wy: [f32; 2] = [1.0f32 - fy, fy]
+        let wz: [f32; 2] = [1.0f32 - fz, fz]
+        let acc = SvtVoxel.zero()
+        for kz in 0u64..2u64 {
+            for ky in 0u64..2u64 {
+                let wyz = wy[ky] * wz[kz]
+                for kx in 0u64..2u64 {
+                    let v = pool.read_voxel_at(seq, fi, x0 + kx.to_i32(), y0 + ky.to_i32(), z0 + kz.to_i32())
+                    acc = svt_voxel_add_scaled(acc, v, wx[kx] * wyz)
+                }
+            }
+        }
+        acc
+    }
+
+    if nf == 1u64 { return sample_frame(0u32) }
+    let fpos = pe_math.f32_clamp(time_s * seq.fps, 0.0f32, (nf - 1u64).to_f32())
+    let f0 = std.f32.floor(fpos).to_u32()
+    let f1 = if f0 + 1u32 < nf.to_u32() { f0 + 1u32 } else { f0 }
+    let alpha = fpos - f0.to_f32()
+    let v0 = sample_frame(f0)
+    if f0 == f1 || alpha <= 1.0e-5f32 { return v0 }
+    let v1 = sample_frame(f1)
+    let oma = 1.0f32 - alpha
+    SvtVoxel {
+        density: v0.density * oma + v1.density * alpha
+        temperature: v0.temperature * oma + v1.temperature * alpha
+        fuel: v0.fuel * oma + v1.fuel * alpha
+        vx: v0.vx * oma + v1.vx * alpha
+        vy: v0.vy * oma + v1.vy * alpha
+        vz: v0.vz * oma + v1.vz * alpha
+    }
+}
+
+@deterministic
+pub fn SvtResidentPool.stats(pool: SvtResidentPool) -> SvtPoolStats {
+    SvtPoolStats {
+        capacity: pool.capacity
+        resident: pool.resident
+        hits: pool.hits
+        misses: pool.misses
+        evictions: pool.evictions
+        bytes_streamed: pool.bytes_streamed
+    }
+}

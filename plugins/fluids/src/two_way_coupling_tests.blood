@@ -1,0 +1,245 @@
+/// Comprehensive unit & live `world.Run` integration tests for Two-Way Rigid-Body <-> Fluid
+/// Momentum Coupling (`plugins/fluids/src/two_way_coupling.blood` + `world_plugin.blood`):
+/// - Struct size perf guards (`< 104 B` on every `@derive(Copy)` struct)
+/// - Exact Newton's 3rd Law linear momentum conservation (`|p_fluid_delta + p_body_hydro| < 1e-3`)
+/// - Archimedes buoyancy float equilibrium + righting torque on tilted dynamic hulls
+/// - Quadratic drag + potential-flow added-mass deceleration + wake velocity injection
+/// - Spinning body wake vortex generation (zero net linear momentum bias!)
+/// - Local fluid curl ($\nabla \times \mathbf{u}$) vortex torque spinning up an immersed dynamic body
+/// - Volume-conserving plunge splash ring & horizontal bow-wave displacement in shallow water
+/// - End-to-end live `world.Run` integration + bit-exact determinism + zero `PEFL` snapshot drift
+namespace pe_fluids
+
+priv fn tw_approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn make_shallow_pool(nx: u32, nz: u32, sx: f32, sz: f32, depth: f32) -> FluidsState fails { FluidsError } {
+    let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 77u32)?
+    let init_vol = sx * sz * depth
+    let cmd = "{\"region\":1,\"solver\":3,\"mode\":3,\"size\":[${sx},3.0,${sz}],\"resolution\":[${nx},1,${nz}],\"center\":[0,1.5,0],\"initialVolume\":${init_vol},\"maxSpeed\":12.0,\"maxSubsteps\":2}"
+    let ack = run_cmd(mut st, "create", cmd, .None)
+    assert j_bool(ack, "accepted")
+    st
+}
+
+priv fn make_gas3d_box(n: u32, s: f32) -> FluidsState fails { FluidsError } {
+    let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 88u32)?
+    let cmd = "{\"region\":1,\"solver\":2,\"mode\":3,\"size\":[${s},${s},${s}],\"resolution\":[${n},${n},${n}],\"center\":[0,2.0,0],\"initialConcentration\":0.85,\"initialHeat\":0.4,\"maxSpeed\":16.0,\"maxSubsteps\":2}"
+    let ack = run_cmd(mut st, "create", cmd, .None)
+    assert j_bool(ack, "accepted")
+    st
+}
+
+test "two_way_coupling_struct_sizes_and_newton_momentum_conservation" {
+    // 1. All Copy structs strictly < 104 B (workspace perf guard)
+    assert std.mem.size_of<CoupledBodyDesc>() < 104u64
+    assert std.mem.size_of<CouplingConfig>() < 104u64
+    assert std.mem.size_of<CouplingImpulseResult>() < 104u64
+    assert std.mem.size_of<TwoWayCouplingLedger>() < 104u64
+
+    // 2. Moving rigid hull plowing through still shallow water:
+    //    - Experiences quadratic drag + added-mass opposing motion (-X)
+    //    - Injects equal-and-opposite wake momentum (+X) into water cells
+    //    - |p_fluid_delta + p_body_hydro| conserved to machine precision!
+    //    - Generates volume-conserving bow wave ahead (+X) and trough behind (-X)!
+    let st = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+    let vol_before = 0.0f64
+    for i in 0u64..st.regions[0u64].cells.len() {
+        vol_before += st.regions[0u64].cells[i].d.to_f64() * st.regions[0u64].domain.area().to_f64()
+    }
+
+    let boat = CoupledBodyDesc.box_body([0.0f32, 0.7f32, 0.0f32], [0.6f32, 0.4f32, 0.5f32], 250.0f32, 1.0f32)
+    boat.velocity = [4.0f32, 0.0f32, 0.0f32]
+    let cfg = CouplingConfig.default()
+    let dt = 1.0f32 / 60.0f32
+
+    let res = couple_body_with_region(mut st.regions[0u64], boat, cfg, dt)
+    assert res.active
+    assert res.submerged_fraction > 0.4f32
+    assert res.buoyancy_impulse_y > 0.0f32
+    assert res.drag_impulse_mag > 0.0f32
+    assert res.added_mass_impulse_mag > 0.0f32
+    // Drag + added mass oppose boat's +X velocity
+    assert res.hydro_exchange_impulse[0u64] < -1.0f32
+    // Equal-and-opposite wake momentum injected into water in +X direction!
+    assert res.fluid_momentum_delta[0u64] > 1.0f32
+    assert res.wake_cells_touched >= 4u32
+    // Exact Newton's 3rd Law linear momentum conservation: |p_fluid_delta + p_body_hydro| < 1e-3!
+    assert res.momentum_residual < 1.0e-3f32
+    assert tw_approx(res.fluid_momentum_delta[0u64] + res.hydro_exchange_impulse[0u64], 0.0f32, 1.0e-3f32)
+
+    // Bow wave raised ahead (+X) and trough lowered behind (-X), while conserving total water volume!
+    assert res.splash_volume_moved > 0.0f32
+    let vol_after = 0.0f64
+    let ahead_depth = 0.0f32
+    let behind_depth = 0.0f32
+    let a = st.regions[0u64].domain
+    for i in 0u64..st.regions[0u64].cells.len() {
+        let d = st.regions[0u64].cells[i].d
+        vol_after += d.to_f64() * a.area().to_f64()
+        let wp = a.world(a.point(i))
+        if wp[0u64] > 0.1f32 && wp[0u64] < 1.5f32 && std.f32.abs(wp[2u64]) < 1.0f32 { ahead_depth += d }
+        if wp[0u64] < -0.1f32 && wp[0u64] > -1.5f32 && std.f32.abs(wp[2u64]) < 1.0f32 { behind_depth += d }
+    }
+    assert std.f64.abs(vol_after - vol_before) < 1.0e-4
+    assert ahead_depth > behind_depth
+
+    // 3. 3D Gas blast / plume coupling conserves full 3D (X, Y, Z) momentum!
+    let gst = make_gas3d_box(8u32, 4.0f32)?
+    let sphere = CoupledBodyDesc.sphere_body([0.0f32, 2.0f32, 0.0f32], 0.45f32, 8.0f32, 0.5f32)
+    sphere.velocity = [3.5f32, -2.0f32, 1.5f32]
+    let gres = couple_body_with_region(mut gst.regions[0u64], sphere, cfg, dt)
+    assert gres.active
+    assert gres.wake_cells_touched >= 8u32
+    assert gres.fluid_momentum_delta[0u64] > 0.0f32
+    assert gres.fluid_momentum_delta[1u64] < 0.0f32
+    assert gres.fluid_momentum_delta[2u64] > 0.0f32
+    assert gres.momentum_residual < 1.0e-3f32
+}
+
+test "two_way_coupling_vortex_curl_torque_spinning_wake_and_plunge_splash" {
+    let cfg = CouplingConfig.default()
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Swirl vortex in 3D fluid (curl_y > 0) imparts real spin-up torque around +Y onto stationary body!
+    let gst = make_gas3d_box(10u32, 5.0f32)?
+    let a = gst.regions[0u64].domain
+    for i in 0u64..gst.regions[0u64].cells.len() {
+        let wp = a.world(a.point(i))
+        // Solid-body rotation flow u = (-omega * z, 0, +omega * x) -> curl = (0, -2*omega, 0) or (+2*omega)
+        // With u = (+omega * z, 0, -omega * x): du_x/dz - du_z/dx = +omega - (-omega) = +2*omega (around +Y!)
+        gst.regions[0u64].cells[i].v = [3.0f32 * wp[2u64], 0.0f32, -3.0f32 * wp[0u64]]
+        gst.regions[0u64].cells[i].d = 1.0f32
+    }
+    let curl0 = sample_fluid_curl(gst.regions[0u64], [0.0f32, 2.0f32, 0.0f32])
+    assert curl0[1u64] > 4.0f32 // analytical curl_y == +6.0 rad/s!
+
+    let buoy = CoupledBodyDesc.box_body([0.0f32, 2.0f32, 0.0f32], [0.5f32, 0.5f32, 0.5f32], 5.0f32, 0.0f32)
+    let vres = couple_body_with_region(mut gst.regions[0u64], buoy, cfg, dt)
+    assert vres.active
+    assert vres.vortex_torque_mag > 0.0f32
+    assert vres.angular_impulse[1u64] > 0.0f32 // spun up in the exact +Y direction of the fluid vortex!
+
+    // 2. Spinning rigid turbine/paddle in still water injects real tangential wake swirl with ZERO net linear drift!
+    let st_spin = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+    let rotor = CoupledBodyDesc.box_body([0.0f32, 0.6f32, 0.0f32], [0.7f32, 0.4f32, 0.7f32], 120.0f32, 1.0f32)
+    rotor.angular_velocity = [0.0f32, 6.0f32, 0.0f32]
+    let sres = couple_body_with_region(mut st_spin.regions[0u64], rotor, cfg, dt)
+    assert sres.active
+    assert sres.angular_impulse[1u64] < 0.0f32 // rotational hydrodynamic damping opposes rotor spin
+    // Surrounding fluid acquired real tangential swirl velocity (nonzero curl!) while net linear momentum ~ 0!
+    let max_speed = 0.0f32
+    for i in 0u64..st_spin.regions[0u64].cells.len() {
+        let sp = v_len(st_spin.regions[0u64].cells[i].v)
+        if sp > max_speed { max_speed = sp }
+    }
+    assert max_speed > 0.01f32
+    assert v_len(sres.fluid_momentum_delta) < 1.0e-2f32
+
+    // 3. Plunging heavy sphere creates a radial splash ring in shallow water while conserving volume!
+    let st_plunge = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.0f32)?
+    let ball = CoupledBodyDesc.sphere_body([0.0f32, 0.65f32, 0.0f32], 0.55f32, 80.0f32, 0.5f32)
+    ball.velocity = [0.0f32, -6.0f32, 0.0f32]
+    let pres = couple_body_with_region(mut st_plunge.regions[0u64], ball, cfg, dt)
+    assert pres.active
+    assert pres.splash_volume_moved > 0.005f32
+    let center_d = sample_region_ref(st_plunge.regions[0u64], [0.0f32, 0.5f32, 0.0f32]).depth
+    let rim_d = sample_region_ref(st_plunge.regions[0u64], [1.0f32, 0.5f32, 0.0f32]).depth
+    assert rim_d > center_d // splash crater in center + raised ring at rim!
+}
+
+test "two_way_coupling_live_world_run_floating_crate_wake_and_determinism" {
+    let game_json = r#"{"schema":1,"id":"tw_world","name":"TWWorld","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"pool","name":"pool","components":{"Transform":{"translation":[0,1.5,0]},"PluginData":{"fluids.Domain":{"region":1,"solver":3,"size":[10,3,10],"resolution":[16,1,16],"initialVolume":150,"terrain":false}}}},
+        {"id":"crate","name":"crate","components":{"Transform":{"translation":[-1.5,1.2,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"mass":400,"buoyancy":1.0,"velocity":[3.5,0,0],"canSleep":false}}}
+    ]}"#
+
+    let run_once = || -> (str, [f32; 3], [f32; 3], f32, TwoWayCouplingLedger) {
+        let proj = make_world_project(game_json, scene_json)
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneFluids.new(), 41u32) else {
+            assert false
+            return ("", ZERO, ZERO, 0.0f32, TwoWayCouplingLedger.zero())
+        }
+        assert run.step_n(30u32) is .Ok(_)
+        let .Some(pose) = run.state.play.physics.pose("crate") else {
+            assert false
+            return ("", ZERO, ZERO, 0.0f32, TwoWayCouplingLedger.zero())
+        }
+        let .Some(st) = run.plugins.fluids else {
+            assert false
+            return ("", ZERO, ZERO, 0.0f32, TwoWayCouplingLedger.zero())
+        }
+        // Measure peak fluid velocity induced in the initially still shallow pool by the moving crate!
+        let peak_fluid_vx = 0.0f32
+        for i in 0u64..st.fluids.regions[0u64].cells.len() {
+            let vx = st.fluids.regions[0u64].cells[i].v[0u64]
+            if vx > peak_fluid_vx { peak_fluid_vx = vx }
+        }
+        (run.digest(), pose.translation, pose.velocity, peak_fluid_vx, st.fluids.two_way_ledger)
+    }
+
+    let (d1, pos1, vel1, wake1, ledger1) = run_once()
+    let (d2, pos2, vel2, wake2, ledger2) = run_once()
+
+    // 1. 100% bit-exact determinism across independent world.Run runs!
+    std.test.assert_eq("two-way world.Run deterministic digest", d1, d2)
+    assert pos1 == pos2 && vel1 == vel2 && ledger1.ticks_coupled == ledger2.ticks_coupled
+
+    // 2. Fluid -> Body: buoyant crate floats near the 1.5 m waterline (does NOT sink to ground y=0.5)
+    //    and hydrodynamic drag slows its horizontal velocity below initial 3.5 m/s!
+    assert pos1[1u64] > 0.9f32 && pos1[1u64] < 2.2f32
+    assert vel1[0u64] < 3.4f32 && vel1[0u64] > 0.1f32
+
+    // 3. Body -> Fluid: initially completely still pool now has real +X wake flow & bow waves!
+    assert wake1 > 0.05f32
+    assert ledger1.coupled_bodies == 1u32
+    assert ledger1.ticks_coupled >= 25u32
+    assert ledger1.total_buoyancy_impulse > 0.0f32
+    assert ledger1.total_drag_impulse > 0.0f32
+    assert ledger1.max_momentum_residual < 1.0e-3f32
+}
+
+test "two_way_coupling_tilted_hull_righting_torque_and_all_dynamic_sinking_splash" {
+    let cfg = CouplingConfig.default()
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Wide hull tilted around Z-axis (right edge submerged deeper than left edge) gets righting torque!
+    let st = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.0f32)?
+    let hull = CoupledBodyDesc.box_body([0.0f32, 1.0f32, 0.0f32], [1.2f32, 0.35f32, 0.6f32], 350.0f32, 1.0f32)
+    // Tilt by -0.35 rad around Z -> +X end dips down into water, -X end lifts out -> buoyant righting torque is +Z!
+    hull.rotation = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), -0.35f32).to_array()
+    let r_tilt = couple_body_with_region(mut st.regions[0u64], hull, cfg, dt)
+    assert r_tilt.active
+    assert r_tilt.buoyancy_impulse_y > 0.0f32
+    assert r_tilt.angular_impulse[2u64] > 0.0f32 // restores tilted hull back toward level!
+
+    // 2. Live world.Run with couple_all_dynamic = true: non-buoyant heavy iron ball (buoyancy = 0)
+    //    falling into shallow pool still gets hydrodynamic drag/added-mass AND injects a real splash & wake!
+    let game_json = r#"{"schema":1,"id":"tw_sink","name":"TWSink","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"pool","name":"pool","components":{"Transform":{"translation":[0,1.5,0]},"PluginData":{"fluids.Domain":{"region":1,"solver":3,"size":[8,3,8],"resolution":[16,1,16],"initialVolume":96,"terrain":false}}}},
+        {"id":"cannonball","name":"cannonball","components":{"Transform":{"translation":[0,1.6,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.45},"mass":120,"buoyancy":0.0,"velocity":[2.5,-5.0,0],"canSleep":false}}}
+    ]}"#
+    let proj = make_world_project(game_json, scene_json)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    if std.mem.replace(mut run.plugins.fluids, Option<SimState>.None) is .Some(taken) {
+        let own = move taken
+        own.fluids.enable_two_way_all_dynamic(true)
+        run.plugins.fluids = .Some(move own)
+    }
+    assert run.step_n(20u32) is .Ok(_)
+    let .Some(st2) = run.plugins.fluids else { assert false; return }
+    assert st2.fluids.two_way_ledger.coupled_bodies == 1u32
+    assert st2.fluids.two_way_ledger.ticks_coupled >= 10u32
+    assert st2.fluids.two_way_ledger.total_splash_displaced > 0.0f32
+    assert st2.fluids.two_way_ledger.max_momentum_residual < 1.0e-3f32
+    // Verify PEFL snapshot/restore remains 100% valid and bit-exact after two-way coupling!
+    let snap = pe_plugin.PluginState.snapshot(st2)
+    let restored = SimState { fluids: FluidsState.default() }
+    pe_plugin.PluginState.restore(mut restored, snap.view_of())?
+    assert pe_plugin.PluginState.snapshot(restored) == snap
+}

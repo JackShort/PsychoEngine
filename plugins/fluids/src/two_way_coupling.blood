@@ -1,0 +1,786 @@
+/// Full Two-Way Momentum-Conserving Rigid-Body <-> Fluid Coupling (`pe-fluids`):
+///
+/// - **Fluid -> Rigid Body**:
+///   - 27-point (3×3×3) surface/volume quadrature Archimedes buoyancy & righting torque
+///   - Stability-clamped quadratic hydrodynamic drag ($\frac{1}{2}\rho C_d A |v_{rel}| v_{rel}$)
+///   - Potential-flow added-mass inertia exchange impulse ($m_a = C_m \rho V_{\text{sub}}$)
+///   - Local fluid vorticity (curl $\nabla \times \mathbf{u}$) & shear torque spin-up
+/// - **Rigid Body -> Fluid**:
+///   - Exact Newton's 3rd law wake velocity impulse injection ($|\Delta p_{\text{fluid}} + \Delta p_{\text{body, hydro}}| \approx 0$)
+///   - Spinning body zero-net-momentum wake vortex swirl injection
+///   - Volume-conserving plunge splash rings & horizontal bow-wave height divergence in shallow water
+///   - Coupled FLIP parcel wake kicks
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Every `@derive(Copy)` struct is strictly `< 104 B`. Zero impact on default `PEFL` v2 bytes
+/// and O(1) `without_tables`/`take_tables` scaling.
+namespace pe_fluids
+
+pub const COUPLE_SHAPE_BOX: u32     = 1u32
+pub const COUPLE_SHAPE_SPHERE: u32  = 2u32
+pub const COUPLE_SHAPE_CAPSULE: u32 = 3u32
+
+// ============================================================================
+// Compact Value Types (All Strictly < 104 B)
+// ============================================================================
+
+/// Dynamic rigid body snapshot passed into two-way fluid coupling (80 B).
+@derive(Copy, Eq, Show)
+pub struct CoupledBodyDesc {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub mass: f32
+    pub buoyancy_scale: f32
+    pub drag_coeff: f32
+    pub shape_kind: u32
+}
+
+pub fn CoupledBodyDesc.box_body(
+    translation: [f32; 3],
+    half_extents: [f32; 3],
+    mass: f32,
+    buoyancy_scale: f32,
+) -> CoupledBodyDesc {
+    CoupledBodyDesc {
+        translation
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        angular_velocity: ZERO
+        half_extents
+        mass: max_f32(mass, 1.0e-3f32)
+        buoyancy_scale
+        drag_coeff: 1.05f32
+        shape_kind: COUPLE_SHAPE_BOX
+    }
+}
+
+pub fn CoupledBodyDesc.sphere_body(
+    translation: [f32; 3],
+    radius: f32,
+    mass: f32,
+    buoyancy_scale: f32,
+) -> CoupledBodyDesc {
+    let r = max_f32(radius, 1.0e-3f32)
+    CoupledBodyDesc {
+        translation
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        angular_velocity: ZERO
+        half_extents: [r, r, r]
+        mass: max_f32(mass, 1.0e-3f32)
+        buoyancy_scale
+        drag_coeff: 0.47f32
+        shape_kind: COUPLE_SHAPE_SPHERE
+    }
+}
+
+/// Global two-way coupling tuning knobs (40 B, zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct CouplingConfig {
+    pub enabled: bool
+    pub couple_all_dynamic: bool
+    pub pad0: u16
+    pub drag_scale: f32
+    pub added_mass_coeff: f32
+    pub vortex_torque_gain: f32
+    pub wake_injection_gain: f32
+    pub splash_displacement_gain: f32
+    pub max_impulse_per_tick: f32
+    pub min_submersion: f32
+    pub swirl_wake_gain: f32
+}
+
+pub fn CouplingConfig.default() -> CouplingConfig {
+    CouplingConfig {
+        enabled: true
+        couple_all_dynamic: false
+        pad0: 0u16
+        drag_scale: 1.0f32
+        added_mass_coeff: 0.5f32
+        vortex_torque_gain: 0.65f32
+        wake_injection_gain: 1.0f32
+        splash_displacement_gain: 0.45f32
+        max_impulse_per_tick: 5000.0f32
+        min_submersion: 1.0e-4f32
+        swirl_wake_gain: 0.35f32
+    }
+}
+
+/// Per-body per-step two-way coupling impulse & momentum conservation receipt (88 B).
+@derive(Copy, Eq, Show)
+pub struct CouplingImpulseResult {
+    pub linear_impulse: [f32; 3]
+    pub angular_impulse: [f32; 3]
+    pub hydro_exchange_impulse: [f32; 3]
+    pub fluid_momentum_delta: [f32; 3]
+    pub buoyancy_impulse_y: f32
+    pub drag_impulse_mag: f32
+    pub added_mass_impulse_mag: f32
+    pub vortex_torque_mag: f32
+    pub submerged_fraction: f32
+    pub displaced_volume: f32
+    pub splash_volume_moved: f32
+    pub momentum_residual: f32
+    pub wake_cells_touched: u32
+    pub active: bool
+}
+
+pub fn CouplingImpulseResult.zero() -> CouplingImpulseResult {
+    CouplingImpulseResult {
+        linear_impulse: ZERO
+        angular_impulse: ZERO
+        hydro_exchange_impulse: ZERO
+        fluid_momentum_delta: ZERO
+        buoyancy_impulse_y: 0.0f32
+        drag_impulse_mag: 0.0f32
+        added_mass_impulse_mag: 0.0f32
+        vortex_torque_mag: 0.0f32
+        submerged_fraction: 0.0f32
+        displaced_volume: 0.0f32
+        splash_volume_moved: 0.0f32
+        momentum_residual: 0.0f32
+        wake_cells_touched: 0u32
+        active: false
+    }
+}
+
+/// Aggregate per-tick two-way coupling telemetry stored on `FluidsState` (64 B, zero heap allocs).
+@derive(Copy, Eq, Show)
+pub struct TwoWayCouplingLedger {
+    pub coupled_bodies: u32
+    pub wake_cells_updated: u32
+    pub ticks_coupled: u32
+    pub pad0: u32
+    pub total_buoyancy_impulse: f32
+    pub total_drag_impulse: f32
+    pub total_vortex_torque: f32
+    pub total_splash_displaced: f32
+    pub max_momentum_residual: f32
+    pub total_body_hydro_impulse: [f32; 3]
+    pub total_fluid_momentum_delta: [f32; 3]
+}
+
+pub fn TwoWayCouplingLedger.zero() -> TwoWayCouplingLedger {
+    TwoWayCouplingLedger {
+        coupled_bodies: 0u32
+        wake_cells_updated: 0u32
+        ticks_coupled: 0u32
+        pad0: 0u32
+        total_buoyancy_impulse: 0.0f32
+        total_drag_impulse: 0.0f32
+        total_vortex_torque: 0.0f32
+        total_splash_displaced: 0.0f32
+        max_momentum_residual: 0.0f32
+        total_body_hydro_impulse: ZERO
+        total_fluid_momentum_delta: ZERO
+    }
+}
+
+// ============================================================================
+// Fluid Curl (Vorticity), Volume Geometry & Local Fluid Sampling
+// ============================================================================
+
+@deterministic @inline
+priv fn body_volume_and_area(b: CoupledBodyDesc) -> (f32, f32, f32) {
+    let hx = max_f32(b.half_extents[0u64], 1.0e-3f32)
+    let hy = max_f32(b.half_extents[1u64], 1.0e-3f32)
+    let hz = max_f32(b.half_extents[2u64], 1.0e-3f32)
+    if b.shape_kind == COUPLE_SHAPE_SPHERE {
+        let vol = 4.1887902f32 * hx * hx * hx
+        let area = 3.14159265f32 * hx * hx
+        return (vol, area, hx)
+    }
+    if b.shape_kind == COUPLE_SHAPE_CAPSULE {
+        let r = min_f32(hx, hz)
+        let hh = max_f32(hy - r, 0.0f32)
+        let vol = 3.14159265f32 * r * r * (2.0f32 * hh + 1.3333334f32 * r)
+        let area = 3.14159265f32 * r * r + 4.0f32 * r * hh
+        return (vol, area, max_f32(r, hy * 0.5f32))
+    }
+    let vol = 8.0f32 * hx * hy * hz
+    let area = 4.0f32 * max_f32(hx * hy, max_f32(hy * hz, hx * hz))
+    let r_eff = sqrt_f32((hx * hx + hy * hy + hz * hz) / 3.0f32)
+    (vol, area, r_eff)
+}
+
+@deterministic @inline
+priv fn sample_cell_vel_local(r: FluidRegion, ix: u64, iy: u64, iz: u64) -> [f32; 3] {
+    let a = r.domain
+    let cx = min_u64(ix, a.shape[0u64] - 1u64)
+    let cy = min_u64(iy, a.shape[1u64] - 1u64)
+    let cz = min_u64(iz, a.shape[2u64] - 1u64)
+    let c = r.cells[cx * a.stride[0u64] + cy * a.stride[1u64] + cz * a.stride[2u64]]
+    if c.solid != 0.0f32 { ZERO } else { c.v }
+}
+
+/// Computes local world-space fluid vorticity $\boldsymbol{\omega} = \nabla \times \mathbf{u}$
+/// at `world_pt` via centered finite differences on the fluid grid.
+@deterministic
+pub fn sample_fluid_curl(r: FluidRegion, world_pt: [f32; 3]) -> [f32; 3] {
+    let a = r.domain
+    let x = a.local(world_pt)
+    if !a.inside(x) { return ZERO }
+    let idx = a.index(x)
+    let ix = a.coord(idx, 0u64)
+    let iy = a.coord(idx, 1u64)
+    let iz = a.coord(idx, 2u64)
+
+    let x_lo = if ix > 0u64 { ix - 1u64 } else { ix }
+    let x_hi = if ix + 1u64 < a.shape[0u64] { ix + 1u64 } else { ix }
+    let y_lo = if iy > 0u64 { iy - 1u64 } else { iy }
+    let y_hi = if iy + 1u64 < a.shape[1u64] { iy + 1u64 } else { iy }
+    let z_lo = if iz > 0u64 { iz - 1u64 } else { iz }
+    let z_hi = if iz + 1u64 < a.shape[2u64] { iz + 1u64 } else { iz }
+
+    let dv_dx = if x_hi > x_lo {
+        v_mul(v_sub(sample_cell_vel_local(r, x_hi, iy, iz), sample_cell_vel_local(r, x_lo, iy, iz)),
+              1.0f32 / ((x_hi - x_lo).to_f32() * a.dx[0u64]))
+    } else { ZERO }
+    let dv_dy = if y_hi > y_lo {
+        v_mul(v_sub(sample_cell_vel_local(r, ix, y_hi, iz), sample_cell_vel_local(r, ix, y_lo, iz)),
+              1.0f32 / ((y_hi - y_lo).to_f32() * a.dx[1u64]))
+    } else { ZERO }
+    let dv_dz = if z_hi > z_lo {
+        v_mul(v_sub(sample_cell_vel_local(r, ix, iy, z_hi), sample_cell_vel_local(r, ix, iy, z_lo)),
+              1.0f32 / ((z_hi - z_lo).to_f32() * a.dx[2u64]))
+    } else { ZERO }
+
+    let curl_local: [f32; 3] = [
+        dv_dy[2u64] - dv_dz[1u64],
+        dv_dz[0u64] - dv_dx[2u64],
+        dv_dx[1u64] - dv_dy[0u64],
+    ]
+    rot(a.q, curl_local)
+}
+
+@deterministic
+priv fn clamp_vec3_mag(v: [f32; 3], max_len: f32) -> [f32; 3] {
+    let m2 = v_dot(v, v)
+    if m2 <= max_len * max_len || m2 <= 1.0e-18f32 { return v }
+    v_mul(v, max_len / sqrt_f32(m2))
+}
+
+@deterministic @inline
+priv fn region_body_overlap_aabb(a: Domain, b: CoupledBodyDesc) -> bool {
+    let local_c = a.local(b.translation)
+    let r = sqrt_f32(
+        b.half_extents[0u64] * b.half_extents[0u64]
+        + b.half_extents[1u64] * b.half_extents[1u64]
+        + b.half_extents[2u64] * b.half_extents[2u64]
+    ) + max_f32(a.dx[0u64], max_f32(a.dx[1u64], a.dx[2u64]))
+    local_c[0u64] >= -r && local_c[0u64] <= a.size[0u64] + r
+        && local_c[1u64] >= -r && local_c[1u64] <= a.size[1u64] + r
+        && local_c[2u64] >= -r && local_c[2u64] <= a.size[2u64] + r
+}
+
+// ============================================================================
+// Core Two-Way Rigid-Body <-> Fluid Momentum Coupling Step
+// ============================================================================
+
+/// Performs a full, momentum-conserving two-way rigid-body <-> fluid interaction step:
+///   1. Evaluates 27-point quadrature Archimedes buoyancy, quadratic drag, potential-flow
+///      added-mass exchange, and fluid-curl vortex torque on `body`.
+///   2. Injects exact equal-and-opposite wake impulse (`-J_hydro`), spin wake swirl,
+///      and volume-conserving splash/bow-wave height divergence back into `reg`.
+///   3. Returns exact linear/angular impulses for the physics engine and conservation diagnostics.
+@deterministic
+pub fn couple_body_with_region(
+    mut reg: FluidRegion,
+    body: CoupledBodyDesc,
+    cfg: CouplingConfig,
+    dt: f32,
+) -> CouplingImpulseResult {
+    let out = CouplingImpulseResult.zero()
+    let a = reg.domain
+    if !cfg.enabled || a.id == 0u32 || a.mode == MODE_VISUAL || dt <= 1.0e-6f32 || body.mass <= 1.0e-5f32 {
+        return out
+    }
+    if !region_body_overlap_aabb(a, body) {
+        return out
+    }
+
+    let (body_vol, body_area, r_eff) = body_volume_and_area(body)
+    let is_shallow = a.solver == SOLVER_SHALLOW
+    let is_gas = a.solver < SOLVER_SHALLOW
+    let cd = max_f32(body.drag_coeff * cfg.drag_scale, 0.0f32)
+    let grav = a.gravity
+    let neg_grav = v_mul(grav, -1.0f32)
+
+    // 3x3x3 Gaussian-like quadrature offsets across [-0.67, 0, +0.67] of half extents
+    let pts: [f32; 3] = [-0.6666667f32, 0.0f32, 0.6666667f32]
+    let inside_pts: u32 = 0u32
+    for kz in 0u64..3u64 {
+        for ky in 0u64..3u64 {
+            for kx in 0u64..3u64 {
+                if body.shape_kind == COUPLE_SHAPE_SPHERE {
+                    let r2 = pts[kx] * pts[kx] + pts[ky] * pts[ky] + pts[kz] * pts[kz]
+                    if r2 > 1.05f32 { continue }
+                }
+                inside_pts += 1u32
+            }
+        }
+    }
+    let inv_n = 1.0f32 / max_u32(inside_pts, 1u32).to_f32()
+    let sub_h_cell = body.half_extents[1u64] * 0.6666667f32
+
+    let j_buoy = ZERO
+    let j_drag = ZERO
+    let j_added = ZERO
+    let l_buoy = ZERO
+    let l_hydro = ZERO
+    let l_vortex = ZERO
+    let sub_sum = 0.0f32
+    let disp_vol = 0.0f32
+    let eff_rho_acc = 0.0f32
+    let eff_rho_w = 0.0f32
+
+    for kz in 0u64..3u64 {
+        for ky in 0u64..3u64 {
+            for kx in 0u64..3u64 {
+                if body.shape_kind == COUPLE_SHAPE_SPHERE {
+                    let r2 = pts[kx] * pts[kx] + pts[ky] * pts[ky] + pts[kz] * pts[kz]
+                    if r2 > 1.05f32 { continue }
+                }
+                let local_off: [f32; 3] = [
+                    pts[kx] * body.half_extents[0u64],
+                    pts[ky] * body.half_extents[1u64],
+                    pts[kz] * body.half_extents[2u64],
+                ]
+                let lever = rot(body.rotation, local_off)
+                let wp = v_add(body.translation, lever)
+                let samp = sample_region_ref(reg, wp)
+                if !samp.inside || samp.solid { continue }
+
+                // Compute continuous submersion weight w_k in [0, 1]
+                let wk = 0.0f32
+                let rho_k = reg.mat.density
+                if is_shallow {
+                    if samp.depth > 1.0e-5f32 {
+                        let y_lo = wp[1u64] - sub_h_cell
+                        let y_hi = wp[1u64] + sub_h_cell
+                        let water_lo = samp.bed
+                        let water_hi = samp.y
+                        let ov_lo = max_f32(y_lo, water_lo)
+                        let ov_hi = min_f32(y_hi, water_hi)
+                        let span = max_f32(y_hi - y_lo, 1.0e-4f32)
+                        wk = clamp_f32((ov_hi - ov_lo) / span, 0.0f32, 1.0f32)
+                    }
+                } else if is_gas {
+                    let flow_sp = v_len(samp.v)
+                    if samp.d > 1.0e-4f32 || samp.heat > 1.0e-4f32 || flow_sp > 1.0e-4f32 {
+                        wk = clamp_f32(max_f32(samp.d, if flow_sp > 1.0e-3f32 { 0.35f32 } else { 0.0f32 }), 0.0f32, 1.0f32)
+                        rho_k = reg.mat.density * (0.35f32 + 0.65f32 * samp.d)
+                    }
+                } else {
+                    // FLIP liquid
+                    if samp.wet || samp.occupancy > 1.0e-4f32 {
+                        wk = clamp_f32(samp.occupancy, 0.0f32, 1.0f32)
+                    }
+                }
+
+                if wk <= 1.0e-5f32 { continue }
+                let dv_k = body_vol * inv_n * wk
+                let da_k = body_area * inv_n * wk
+                let dm_fluid = rho_k * dv_k
+                sub_sum += inv_n * wk
+                disp_vol += dv_k
+                eff_rho_acc += rho_k * wk
+                eff_rho_w += wk
+
+                // 1. Archimedes Buoyancy (external hydrostatic pressure force, applied at quadrature point!)
+                if !is_gas && body.buoyancy_scale > 0.0f32 {
+                    let jb = v_mul(neg_grav, dm_fluid * body.buoyancy_scale * dt)
+                    j_buoy = v_add(j_buoy, jb)
+                    l_buoy = v_add(l_buoy, v_cross(lever, jb))
+                } else if is_gas && body.buoyancy_scale > 0.0f32 && samp.heat > 1.0e-4f32 {
+                    // Thermal updraft buoyancy lift in hot plumes/fire
+                    let jb = v_mul(neg_grav, dm_fluid * body.buoyancy_scale * (1.0f32 + 2.0f32 * samp.heat) * dt)
+                    j_buoy = v_add(j_buoy, jb)
+                    l_buoy = v_add(l_buoy, v_cross(lever, jb))
+                }
+
+                // Local surface velocity vs local fluid velocity
+                let v_surf = v_add(body.velocity, v_cross(body.angular_velocity, lever))
+                let v_rel = v_sub(samp.v, v_surf)
+                let v_rel_mag = v_len(v_rel)
+
+                // 2. Quadratic hydrodynamic drag (stability-capped against body mass share so it never reverses v_rel)
+                let jd_k = ZERO
+                if v_rel_mag > 1.0e-6f32 && cd > 0.0f32 {
+                    let raw_drag_mag = 0.5f32 * rho_k * cd * da_k * v_rel_mag * v_rel_mag * dt
+                    let max_stable = 0.45f32 * (body.mass * inv_n) * v_rel_mag
+                    let clamped_mag = min_f32(raw_drag_mag, max_stable)
+                    jd_k = v_mul(v_rel, clamped_mag / v_rel_mag)
+                    j_drag = v_add(j_drag, jd_k)
+                }
+
+                // 3. Potential-flow added-mass momentum exchange impulse
+                let ja_k = ZERO
+                if cfg.added_mass_coeff > 0.0f32 && v_rel_mag > 1.0e-6f32 {
+                    let m_added = cfg.added_mass_coeff * dm_fluid
+                    let m_body_share = body.mass * inv_n
+                    let m_reduced = (m_body_share * m_added) / max_f32(m_body_share + m_added, 1.0e-6f32)
+                    // Smooth sub-step relaxation toward coupled equilibrium velocity
+                    let am_alpha = clamp_f32(dt * 8.0f32, 0.05f32, 0.35f32)
+                    ja_k = v_mul(v_rel, m_reduced * am_alpha)
+                    j_added = v_add(j_added, ja_k)
+                }
+
+                // Off-center hydrodynamic shear torque
+                let j_exch_k = v_add(jd_k, ja_k)
+                l_hydro = v_add(l_hydro, v_cross(lever, j_exch_k))
+
+                // 4. Local fluid vorticity (curl = grad x u) spin-up torque
+                if cfg.vortex_torque_gain > 0.0f32 {
+                    let curl = sample_fluid_curl(reg, wp)
+                    let target_omega = v_mul(curl, 0.5f32)
+                    let d_omega = v_sub(target_omega, body.angular_velocity)
+                    let i_fluid = dm_fluid * r_eff * r_eff
+                    let tv_k = v_mul(d_omega, cfg.vortex_torque_gain * i_fluid * dt)
+                    l_vortex = v_add(l_vortex, tv_k)
+                }
+            }
+        }
+    }
+
+    if sub_sum < cfg.min_submersion {
+        return out
+    }
+
+    // Clamp total hydrodynamic exchange impulse to configured per-tick budget BEFORE Newton 3rd law split
+    // so fluid reaction receives the EXACT opposite impulse!
+    let j_hydro = clamp_vec3_mag(v_add(j_drag, j_added), cfg.max_impulse_per_tick)
+    let j_buoy_clamped = clamp_vec3_mag(j_buoy, cfg.max_impulse_per_tick)
+    let j_total = v_add(j_buoy_clamped, j_hydro)
+    let l_total = clamp_vec3_mag(v_add(v_add(l_buoy, l_hydro), l_vortex), cfg.max_impulse_per_tick * max_f32(r_eff, 0.25f32))
+
+    // ========================================================================
+    // Step C: Body -> Fluid Wake Impulse, Spin Swirl & Splash/Bow-Wave Injection
+    // ========================================================================
+    // Reaction impulse imparted to the fluid is EXACTLY `-wake_gain * j_hydro` (Newton's 3rd Law).
+    let j_react_world = v_mul(j_hydro, -cfg.wake_injection_gain)
+    let j_react_local = rot(inv_quat(a.q), j_react_world)
+    let body_local_c = a.local(body.translation)
+    let body_vel_local = rot(inv_quat(a.q), body.velocity)
+    let body_omega_local = rot(inv_quat(a.q), body.angular_velocity)
+    let halo_r = max_f32(
+        sqrt_f32(body.half_extents[0u64] * body.half_extents[0u64]
+            + body.half_extents[1u64] * body.half_extents[1u64]
+            + body.half_extents[2u64] * body.half_extents[2u64]),
+        max_f32(a.dx[0u64], a.dx[2u64]),
+    ) + max_f32(a.dx[0u64], max_f32(a.dx[1u64], a.dx[2u64]))
+
+    // Determine bounding cell window around body in domain local coordinates
+    let ix0 = if body_local_c[0u64] <= halo_r { 0u64 } else { min_u64(((body_local_c[0u64] - halo_r) / a.dx[0u64]).to_u64(), a.shape[0u64] - 1u64) }
+    let ix1 = min_u64(((body_local_c[0u64] + halo_r) / a.dx[0u64]).to_u64() + 1u64, a.shape[0u64])
+    let iy0 = if is_shallow { 0u64 } else if body_local_c[1u64] <= halo_r { 0u64 } else { min_u64(((body_local_c[1u64] - halo_r) / a.dx[1u64]).to_u64(), a.shape[1u64] - 1u64) }
+    let iy1 = if is_shallow { 1u64 } else { min_u64(((body_local_c[1u64] + halo_r) / a.dx[1u64]).to_u64() + 1u64, a.shape[1u64]) }
+    let iz0 = if a.planar() { 0u64 } else if body_local_c[2u64] <= halo_r { 0u64 } else { min_u64(((body_local_c[2u64] - halo_r) / a.dx[2u64]).to_u64(), a.shape[2u64] - 1u64) }
+    let iz1 = if a.planar() { 1u64 } else { min_u64(((body_local_c[2u64] + halo_r) / a.dx[2u64]).to_u64() + 1u64, a.shape[2u64]) }
+
+    // Gather eligible wake cells with mass-weighted kernel `w_i = m_i * K_i` so `sum(m_i * dv_i) == j_react` EXACTLY!
+    let wake_idx = Vec.new<u64>()
+    let wake_mass = Vec.new<f32>()
+    let wake_kern = Vec.new<f32>()
+    let wake_rel = Vec.new<[f32; 3]>()
+    let total_mk = 0.0f32
+    let eff_rho = if eff_rho_w > 0.0f32 { eff_rho_acc / eff_rho_w } else { reg.mat.density }
+    let inv_r2 = 1.0f32 / max_f32(halo_r * halo_r, 1.0e-5f32)
+
+    for iz in iz0..iz1 {
+        for iy in iy0..iy1 {
+            for ix in ix0..ix1 {
+                let ci = ix * a.stride[0u64] + iy * a.stride[1u64] + iz * a.stride[2u64]
+                let c = reg.cells[ci]
+                if c.solid != 0.0f32 { continue }
+                let cp = a.point(ci)
+                let rel = v_sub(cp, body_local_c)
+                if is_shallow { rel[1u64] = 0.0f32 }
+                let d2 = v_dot(rel, rel)
+                if d2 > halo_r * halo_r { continue }
+                let k_val = max_f32(1.0f32 - d2 * inv_r2, 0.05f32)
+                let cell_m = if is_shallow {
+                    if c.d <= 1.0e-5f32 { 0.0f32 } else { reg.mat.density * c.d * a.area() }
+                } else if is_gas {
+                    max_f32(eff_rho, 0.25f32) * a.dv()
+                } else {
+                    if c.d <= 1.0e-4f32 { 0.0f32 } else { reg.mat.density * c.d * a.dv() }
+                }
+                if cell_m <= 1.0e-6f32 { continue }
+                wake_idx.push(ci)
+                wake_mass.push(cell_m)
+                wake_kern.push(k_val)
+                wake_rel.push(rel)
+                total_mk += cell_m * k_val
+            }
+        }
+    }
+
+    let fluid_dp_local = ZERO
+    let wake_touched: u32 = 0u32
+
+    if total_mk > 1.0e-8f32 && !wake_idx.is_empty() {
+        let j_inject = j_react_local
+        if is_shallow { j_inject[1u64] = 0.0f32 }
+        if a.planar() { j_inject[2u64] = 0.0f32 }
+
+        // Check if any cell velocity would hit domain.limit; if so, scale uniformly to preserve direction & stability
+        let scale_safe = 1.0f32
+        for wi in 0u64..wake_idx.len() {
+            let ci = wake_idx[wi]
+            let dv = v_mul(j_inject, wake_kern[wi] / total_mk)
+            let next_v = v_add(reg.cells[ci].v, dv)
+            let sp = v_len(next_v)
+            if sp > a.limit && v_len(dv) > 1.0e-6f32 {
+                let room = max_f32(a.limit - v_len(reg.cells[ci].v), 0.0f32)
+                let s = clamp_f32(room / v_len(dv), 0.0f32, 1.0f32)
+                if s < scale_safe { scale_safe = s }
+            }
+        }
+
+        // Apply exact momentum-conserving linear wake impulse + zero-net-momentum spinning wake swirl
+        let omega_mag = v_len(body_omega_local)
+        let swirl_raw = Vec.with_capacity<[f32; 3]>(wake_idx.len())
+        let swirl_mom_sum = ZERO
+        let total_mass = 0.0f32
+        for wi in 0u64..wake_idx.len() {
+            total_mass += wake_mass[wi]
+            if omega_mag > 1.0e-4f32 && cfg.swirl_wake_gain > 0.0f32 {
+                let sv = v_mul(v_cross(body_omega_local, wake_rel[wi]), cfg.swirl_wake_gain * wake_kern[wi] * dt * 2.0f32)
+                if is_shallow { sv[1u64] = 0.0f32 }
+                if a.planar() { sv[2u64] = 0.0f32 }
+                swirl_raw.push(sv)
+                swirl_mom_sum = v_add(swirl_mom_sum, v_mul(sv, wake_mass[wi]))
+            } else {
+                swirl_raw.push(ZERO)
+            }
+        }
+        // Subtract mass-weighted mean swirl so spinning wake has EXACTLY zero net linear momentum bias!
+        let swirl_bias = if total_mass > 1.0e-6f32 { v_mul(swirl_mom_sum, 1.0f32 / total_mass) } else { ZERO }
+
+        for wi in 0u64..wake_idx.len() {
+            let ci = wake_idx[wi]
+            let dv_lin = v_mul(j_inject, (wake_kern[wi] / total_mk) * scale_safe)
+            let dv_swirl = v_sub(swirl_raw[wi], swirl_bias)
+            let dv_tot = v_add(dv_lin, dv_swirl)
+            let v_before = reg.cells[ci].v
+            let v_after = v_add(v_before, dv_tot)
+            // Keep within domain speed limit
+            let sp2 = v_dot(v_after, v_after)
+            if sp2 > a.limit * a.limit {
+                v_after = v_mul(v_after, a.limit / sqrt_f32(sp2))
+            }
+            let dv_actual = v_sub(v_after, v_before)
+            reg.cells[ci].v = v_after
+            fluid_dp_local = v_add(fluid_dp_local, v_mul(dv_actual, wake_mass[wi]))
+            wake_touched += 1u32
+        }
+
+        // Also couple wake kick into nearby FLIP liquid parcels when solver is FLIP2D/FLIP3D
+        if a.solver >= SOLVER_FLIP2D {
+            for pi in 0u64..a.count {
+                if reg.parcels[pi].m <= 0.0f32 { continue }
+                let rel = v_sub(reg.parcels[pi].x, body_local_c)
+                let d2 = v_dot(rel, rel)
+                if d2 <= halo_r * halo_r {
+                    let k_p = max_f32(1.0f32 - d2 * inv_r2, 0.05f32)
+                    let dv_p = v_mul(j_inject, (k_p / total_mk) * scale_safe)
+                    let nv = v_add(reg.parcels[pi].v, dv_p)
+                    if a.planar() { nv[2u64] = 0.0f32 }
+                    reg.parcels[pi].v = clamp_vec3_mag(nv, a.limit)
+                }
+            }
+        }
+    }
+
+    // Volume-conserving splash ring & bow-wave height divergence in Shallow Water!
+    let splash_moved = 0.0f32
+    if is_shallow && cfg.splash_displacement_gain > 0.0f32 && wake_idx.len() >= 2u64 {
+        let plunge_speed = max_f32(-body_vel_local[1u64], 0.0f32)
+        let horiz_v = [body_vel_local[0u64], 0.0f32, body_vel_local[2u64]]
+        let horiz_speed = v_len(horiz_v)
+        let horiz_dir = if horiz_speed > 1.0e-4f32 { v_mul(horiz_v, 1.0f32 / horiz_speed) } else { ZERO }
+
+        // Separate inner/stern donor cells from outer-rim/bow receiver cells to conserve water volume EXACTLY!
+        let donor_ids = Vec.new<u64>()
+        let donor_take = Vec.new<f32>()
+        let recv_ids = Vec.new<u64>()
+        let recv_w = Vec.new<f32>()
+        let total_take = 0.0f32
+        let total_rw = 0.0f32
+        let inner_r = max_f32(min_f32(body.half_extents[0u64], body.half_extents[2u64]), 0.5f32 * a.dx[0u64])
+
+        for wi in 0u64..wake_idx.len() {
+            let ci = wake_idx[wi]
+            let rel = wake_rel[wi]
+            let dist = sqrt_f32(rel[0u64] * rel[0u64] + rel[2u64] * rel[2u64])
+            let ahead = rel[0u64] * horiz_dir[0u64] + rel[2u64] * horiz_dir[2u64]
+
+            // Vertical plunge displaces water from directly under body to surrounding splash ring;
+            // horizontal motion scoops wake trough behind/under hull and piles up bow wave ahead!
+            let is_donor = (plunge_speed > 0.05f32 && dist <= inner_r) || (horiz_speed > 0.1f32 && ahead < 0.0f32)
+            let is_recv = (plunge_speed > 0.05f32 && dist > inner_r) || (horiz_speed > 0.1f32 && ahead > 0.0f32)
+
+            if is_donor && !is_recv {
+                let rate = cfg.splash_displacement_gain * (plunge_speed * 0.35f32 + horiz_speed * 0.20f32) * dt
+                let max_drop = 0.25f32 * reg.cells[ci].d
+                let drop = min_f32(rate * wake_kern[wi], max_drop)
+                if drop > 1.0e-6f32 {
+                    donor_ids.push(ci)
+                    donor_take.push(drop)
+                    total_take += drop
+                }
+            } else if is_recv {
+                let w_r = wake_kern[wi] * (1.0f32 + max_f32(ahead, 0.0f32) * 0.5f32)
+                recv_ids.push(ci)
+                recv_w.push(w_r)
+                total_rw += w_r
+            }
+        }
+
+        if total_take > 1.0e-6f32 && total_rw > 1.0e-6f32 && !recv_ids.is_empty() {
+            // Check receiver headroom so total volume is conserved strictly without clipping
+            let actual_added = 0.0f32
+            for ri in 0u64..recv_ids.len() {
+                let ci = recv_ids[ri]
+                let cap = max_f32(a.size[1u64] - reg.cells[ci].bed, 0.0f32)
+                let want = total_take * (recv_w[ri] / total_rw)
+                let add = min_f32(want, max_f32(cap - reg.cells[ci].d, 0.0f32))
+                reg.cells[ci].d += add
+                actual_added += add
+            }
+            let ratio = actual_added / total_take
+            for di in 0u64..donor_ids.len() {
+                let ci = donor_ids[di]
+                reg.cells[ci].d = max_f32(reg.cells[ci].d - donor_take[di] * ratio, 0.0f32)
+            }
+            splash_moved = actual_added * a.area()
+        }
+    }
+
+    let fluid_dp_world = rot(a.q, fluid_dp_local)
+    // Measure exact conservation residual across coupled axes (horizontal XZ in shallow water, full XYZ in 3D gas/FLIP)
+    let cmp_body = j_hydro
+    if is_shallow { cmp_body[1u64] = 0.0f32 }
+    if a.planar() { cmp_body[2u64] = 0.0f32 }
+    let residual = v_len(v_add(fluid_dp_world, v_mul(cmp_body, cfg.wake_injection_gain)))
+
+    out.linear_impulse = j_total
+    out.angular_impulse = l_total
+    out.hydro_exchange_impulse = j_hydro
+    out.fluid_momentum_delta = fluid_dp_world
+    out.buoyancy_impulse_y = j_buoy_clamped[1u64]
+    out.drag_impulse_mag = v_len(j_drag)
+    out.added_mass_impulse_mag = v_len(j_added)
+    out.vortex_torque_mag = v_len(l_vortex)
+    out.submerged_fraction = clamp_f32(sub_sum, 0.0f32, 1.0f32)
+    out.displaced_volume = disp_vol
+    out.splash_volume_moved = splash_moved
+    out.momentum_residual = residual
+    out.wake_cells_touched = wake_touched
+    out.active = true
+    out
+}
+
+// ============================================================================
+// Live `world.Physics` Bridge (Wired Cleanly into `world_plugin.blood`)
+// ============================================================================
+
+priv fn body_desc_from_entry(entry: view world.BodyEntry) -> Option<CoupledBodyDesc> {
+    if !(entry.body.kind is .Dynamic) || !entry.body.enabled || entry.body.sensor {
+        return .None
+    }
+    let (sk, he): (u32, [f32; 3]) = match entry.body.shape {
+        .Box { half_extents } => (COUPLE_SHAPE_BOX, half_extents)
+        .Sphere { radius } => (COUPLE_SHAPE_SPHERE, [radius, radius, radius])
+        .Capsule { radius, half_height } => (COUPLE_SHAPE_CAPSULE, [radius, radius + half_height, radius])
+        _ => (COUPLE_SHAPE_BOX, [0.5f32, 0.5f32, 0.5f32])
+    }
+    .Some(CoupledBodyDesc {
+        translation: entry.pose.translation
+        rotation: entry.pose.rotation
+        velocity: entry.pose.velocity
+        angular_velocity: entry.pose.angular_velocity
+        half_extents: he
+        mass: max_f32(entry.body.mass, 1.0e-3f32)
+        buoyancy_scale: entry.body.buoyancy
+        drag_coeff: if sk == COUPLE_SHAPE_SPHERE { 0.47f32 } else { 1.05f32 }
+        shape_kind: sk
+    })
+}
+
+/// Applies two-way rigid-body <-> fluid coupling between all active dynamic rigid bodies in
+/// `physics` and all active gameplay/combined regions in `state`, preserving O(1) fast-path
+/// skip when no dynamic bodies require coupling.
+pub fn apply_two_way_world_coupling(
+    mut state: FluidsState,
+    mut physics: world.Physics,
+    dt: f32,
+) {
+    let cfg = state.two_way_cfg
+    if !state.active || !cfg.enabled || state.regions.is_empty() { return }
+    let ref_n = physics.ref_count()
+    if ref_n == 0u64 { return }
+
+    let ledger = TwoWayCouplingLedger.zero()
+    let applied_rows = Vec.new<world.BodyRow>()
+
+    for idx in 0u64..ref_n {
+        let .Some(bref) = physics.ref_at(idx) else { continue }
+        let desc_opt: Option<CoupledBodyDesc> = match physics.body_at(bref) {
+            .Some(entry) => {
+                if !cfg.couple_all_dynamic && entry.body.buoyancy <= 0.0f32 {
+                    .None
+                } else {
+                    body_desc_from_entry(entry)
+                }
+            }
+            .None => .None
+        }
+        let .Some(desc) = desc_opt else { continue }
+
+        let body_lin = ZERO
+        let body_ang = ZERO
+        let body_coupled = false
+
+        for ri in 0u64..state.regions.len() {
+            let res = couple_body_with_region(mut state.regions[ri], desc, cfg, dt)
+            if !res.active { continue }
+            body_coupled = true
+            body_lin = v_add(body_lin, res.linear_impulse)
+            body_ang = v_add(body_ang, res.angular_impulse)
+            ledger.wake_cells_updated += res.wake_cells_touched
+            ledger.total_buoyancy_impulse += res.buoyancy_impulse_y
+            ledger.total_drag_impulse += res.drag_impulse_mag
+            ledger.total_vortex_torque += res.vortex_torque_mag
+            ledger.total_splash_displaced += res.splash_volume_moved
+            ledger.total_body_hydro_impulse = v_add(ledger.total_body_hydro_impulse, res.hydro_exchange_impulse)
+            ledger.total_fluid_momentum_delta = v_add(ledger.total_fluid_momentum_delta, res.fluid_momentum_delta)
+            if res.momentum_residual > ledger.max_momentum_residual {
+                ledger.max_momentum_residual = res.momentum_residual
+            }
+        }
+
+        if body_coupled {
+            ledger.coupled_bodies += 1u32
+            if v_dot(body_lin, body_lin) > 1.0e-12f32 {
+                applied_rows.push(world.BodyRow.impulse(bref, body_lin))
+            }
+            if v_dot(body_ang, body_ang) > 1.0e-12f32 {
+                applied_rows.push(world.BodyRow.angular_impulse(bref, body_ang))
+            }
+        }
+    }
+
+    if !applied_rows.is_empty() {
+        let _ = physics.apply_rows_each(applied_rows.view_of())
+        ledger.ticks_coupled = state.two_way_ledger.ticks_coupled + 1u32
+        state.two_way_ledger = ledger
+    } else if ledger.coupled_bodies > 0u32 {
+        ledger.ticks_coupled = state.two_way_ledger.ticks_coupled + 1u32
+        state.two_way_ledger = ledger
+    }
+}
