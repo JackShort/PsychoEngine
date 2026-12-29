@@ -1,0 +1,226 @@
+/// Comprehensive EQS 2.0 verification & release throughput benchmark suite (`eqs_tests`):
+/// 1. UE 5.6 / UE 6 Generators: `Donut` (rings/arc/spiral), `Cone` (directional wedge),
+///    and `PathingGrid` (BFS-flooded over navmesh, excluding wall-isolated rooms!).
+/// 2. Composite Scorers: `Density`, `LineOfSightCone`, `CoverQuality` (crouch + stand + peek),
+///    `PathCostNormalized` (BFS reuse + batch normalize), and `FlankAngle`.
+/// 3. Scoring Curves & Modifiers: `Linear`, `Square`, `InvLinear`, `Smoothstep`,
+///    `clampMin`/`clampMax`, `remapMin`/`remapMax`, `normalize`, `invert`.
+/// 4. `SimPool` parallel batch candidate scoring (`>= 128` candidates) with bit-exact
+///    `1T == 2T == 4T` determinism.
+/// 5. Release throughput benchmark: `1,024` candidates × 4 composite scorers (`candidates/ms`).
+namespace pe_npc
+
+// ============================================================================
+// 1. EQS 2.0 Generators: Donut, Cone & PathingGrid (BFS-Flooded NavMesh)
+// ============================================================================
+
+test "EQS 2.0 generators: Donut, Cone and PathingGrid BFS flood over navmesh" {
+    // 1. Donut generator: innerRadius=3, outerRadius=9, 3 rings x 12 points, 180-deg arc, spiralOffset
+    let scene = NpcScene.new("eqs_gen")
+    scene.add_actor("scout", Presentation.at([0.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    let donut_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"maxCandidates\":64,\"limit\":64,\"from\":{\"kind\":\"donut\",\"innerRadius\":3.0,\"outerRadius\":9.0,\"rings\":3,\"pointsPerRing\":12,\"arcAngleDeg\":180.0,\"startAngleDeg\":0.0,\"spiralOffset\":true,\"snapToNav\":false}}") catch { _ => { assert false; return } }
+    let drep = run_spots_query(scene, .None, .None, donut_q) catch { _ => { assert false; return } }
+    assert drep.evaluated == 36u64 && drep.passed == 36u64
+    for i in 0u64..drep.candidates.len() {
+        let p = drep.candidates[i].position
+        let r = std.f64.sqrt(p[0u64].to_f64() * p[0u64].to_f64() + p[2u64].to_f64() * p[2u64].to_f64())
+        assert r >= 2.99 && r <= 9.01
+    }
+
+    // 2. Cone generator: 60-deg wedge pointing along -Z (scout default forward), range [2..8] step 2
+    let cone_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"maxCandidates\":64,\"limit\":64,\"from\":{\"kind\":\"cone\",\"coneDegrees\":60.0,\"angleStepDeg\":15.0,\"minRange\":2.0,\"maxRange\":8.0,\"rangeStep\":2.0,\"snapToNav\":false}}") catch { _ => { assert false; return } }
+    let crep = run_spots_query(scene, .None, .None, cone_q) catch { _ => { assert false; return } }
+    assert crep.evaluated == 20u64 // 4 ranges x 5 angles (-30, -15, 0, +15, +30)
+    for i in 0u64..crep.candidates.len() {
+        let p = crep.candidates[i].position
+        let r = std.f64.sqrt(p[0u64].to_f64() * p[0u64].to_f64() + p[2u64].to_f64() * p[2u64].to_f64())
+        assert r >= 1.99 && r <= 8.01 && p[2u64] < 0.0f32
+        // Dot with -Z must be >= cos(30 deg) ~ 0.866
+        let dot = (-p[2u64].to_f64()) / r
+        assert dot >= 0.865
+    }
+
+    // 3. PathingGrid BFS-flooded generator: solid wall at x=0 completely isolates x > 0 from scout at x=-3!
+    let pscene = NpcScene.new("eqs_bfs")
+    pscene.add_actor("scout", Presentation.at([-3.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    // Full-span dividing wall across z in [-10, 10] at x=0
+    pscene.physics.insert("divider", NpcBody.static_box([0.4f32, 2.0f32, 10.0f32]), [0.0f32, 1.0f32, 0.0f32], UNIT_QUAT)
+    pscene.walk_mesh = .Some(NpcWalkMesh.bake([-8.0f32, -8.0f32, 8.0f32, 8.0f32], 0.5f32, pscene.terrain, pscene.physics, 0.3f32))
+
+    let pg_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"maxCandidates\":512,\"limit\":512,\"from\":{\"kind\":\"pathingGrid\",\"maxDistance\":8.0,\"stride\":2,\"maxSteps\":2048},\"criteria\":[{\"kind\":\"pathCostNormalized\",\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let pg_rep = run_spots_query(pscene, .None, .None, pg_q) catch { _ => { assert false; return } }
+    assert pg_rep.evaluated > 20u64 && pg_rep.passed == pg_rep.evaluated
+    // ZERO BFS-flooded candidates may leak across the sealed wall at x=0!
+    for i in 0u64..pg_rep.candidates.len() {
+        assert pg_rep.candidates[i].position[0u64] < 0.0f32
+    }
+    // Nearest candidate has PathCostNormalized score == 1.0 and raw cost == 0.0, with 0 extra A* expansions (BFS cost reused!)
+    assert pg_rep.expansions == 0u64
+    assert pg_rep.candidates[0u64].score == 1.0f32
+    assert pg_rep.candidates[0u64].breakdown[0u64].raw == .Some(0.0f32)
+}
+
+// ============================================================================
+// 2. EQS 2.0 Composite Scorers & Scoring Curves (Clamp / Remap / Normalize / Invert)
+// ============================================================================
+
+test "EQS 2.0 scorers & curves: Density, LineOfSightCone, CoverQuality, PathCostNormalized and FlankAngle" {
+    // Verify all 4 ScoringCurves & ScoreModifier math
+    assert ScoringCurve.Linear.eval(0.5) == 0.5
+    assert ScoringCurve.Square.eval(0.5) == 0.25
+    assert ScoringCurve.InvLinear.eval(0.25) == 0.75
+    assert ScoringCurve.Smoothstep.eval(0.5) == 0.5
+    assert std.f64.abs(ScoringCurve.Smoothstep.eval(0.25) - 0.15625) < 1.0e-12
+    let mod_test = ScoreModifier {
+        clamp_min: .Some(2.0f32), clamp_max: .Some(10.0f32),
+        remap_min: .Some(2.0f32), remap_max: .Some(10.0f32),
+        normalize: false, invert: true, curve: .Square,
+    }
+    // raw=6 -> clamped=6 -> t=(6-2)/8=0.5 -> square=0.25 -> invert=0.75
+    assert std.f64.abs(mod_test.apply(6.0, 0.0, 1.0) - 0.75) < 1.0e-12
+
+    // Build tactical arena testing all 5 composite scorers!
+    let cfg = NpcConfig.default()
+    let _ = cfg.profiles.insert("p", Profile.default())
+    let _ = cfg.agents.insert("scout", Agent.new("p"))
+    let _ = cfg.agents.insert("enemy", Agent.new("p"))
+
+    // 4 authored cover spots around enemy at [0, 0, 0] facing -Z:
+    // - full_peek: behind narrow tall pillar at [0, 0, 3.0] -> crouch blocked + stand blocked + can peek sideways! (quality = 1.0)
+    // - full_deep: behind wide tall wall at [-6, 0, 0] -> crouch + stand blocked, no peek (quality = 0.85)
+    // - low_cover: behind low waist wall at [6, 0, 0] -> crouch blocked (0.9m), stand exposed (1.7m) + peekable (quality = 0.65)
+    // - exposed_front: in front of enemy at [0, 0, -4] inside enemy vision cone (quality = 0.0)
+    let sp1 = SpotSpec.default(); sp1.position = .Some([0.0f32, 0.0f32, 4.0f32]); sp1.tags.push("tact")
+    let sp2 = SpotSpec.default(); sp2.position = .Some([-6.0f32, 0.0f32, 0.0f32]); sp2.tags.push("tact")
+    let sp3 = SpotSpec.default(); sp3.position = .Some([6.0f32, 0.0f32, 0.0f32]); sp3.tags.push("tact")
+    let sp4 = SpotSpec.default(); sp4.position = .Some([0.0f32, 0.0f32, -4.0f32]); sp4.tags.push("tact")
+    let _ = cfg.spots.insert("full_peek", move sp1)
+    let _ = cfg.spots.insert("full_deep", move sp2)
+    let _ = cfg.spots.insert("low_cover", move sp3)
+    let _ = cfg.spots.insert("exposed_front", move sp4)
+
+    let scene = NpcScene.new("eqs_scorers")
+    scene.add_actor("scout", Presentation.at([-2.0f32, 0.0f32, 4.0f32]), .None, Vec.new<str>())
+    scene.add_actor("enemy", Presentation.at([0.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    // Crowd cluster of 3 allies near `full_deep` ([-6, 0, 0]) to test `Density`!
+    scene.add_actor("ally1", Presentation.at([-5.5f32, 0.0f32, 0.5f32]), .None, ["ally"])
+    scene.add_actor("ally2", Presentation.at([-6.5f32, 0.0f32, -0.5f32]), .None, ["ally"])
+    scene.add_actor("ally3", Presentation.at([-6.0f32, 0.0f32, 1.0f32]), .None, ["ally"])
+
+    // Narrow tall pillar between enemy [0,0,0] and full_peek [0,0,4] (half_x=0.25 so peek_offset=0.6 clears front corner!)
+    scene.physics.insert("pillar", NpcBody.static_box([0.25f32, 1.2f32, 0.3f32]), [0.0f32, 1.2f32, 2.5f32], UNIT_QUAT)
+    // Wide tall wall between enemy and full_deep [-6,0,0] (half_z=3.0 blocks peek too!)
+    scene.physics.insert("wide_wall", NpcBody.static_box([0.3f32, 1.2f32, 3.0f32]), [-3.5f32, 1.2f32, 0.0f32], UNIT_QUAT)
+    // Low waist-high wall between enemy and low_cover [6,0,0] (height 1.1m blocks 0.9m crouch, misses 1.7m stand!)
+    scene.physics.insert("low_wall", NpcBody.static_box([0.3f32, 0.55f32, 3.0f32]), [3.5f32, 0.55f32, 0.0f32], UNIT_QUAT)
+
+    let empty_ents = Vec.new<NpcEntity>()
+    let .Some(plan) = NpcPlan.compile("eqs_scorers", .Some(cfg), empty_ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+
+    // A. CoverQuality test: ranks full_peek (1.0) > full_deep (0.85) > low_cover (0.50) > exposed_front (0.0)
+    let cq = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"tact\"]},\"criteria\":[{\"kind\":\"coverQuality\",\"from\":\"enemy\",\"lowOffset\":0.9,\"highOffset\":1.7,\"peekOffset\":0.6,\"targetOffset\":1.0,\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let crep = run_spots_query(scene, .Some(plan.clone_plan()), .None, cq) catch { _ => { assert false; return } }
+    assert crep.candidates.len() == 4u64
+    assert crep.candidates[0u64].id == .Some("full_peek") && std.f32.abs(crep.candidates[0u64].score - 1.0f32) < 1.0e-4f32
+    assert crep.candidates[1u64].id == .Some("full_deep") && std.f32.abs(crep.candidates[1u64].score - 0.85f32) < 1.0e-4f32
+    assert crep.candidates[2u64].id == .Some("low_cover") && std.f32.abs(crep.candidates[2u64].score - 0.50f32) < 1.0e-4f32
+    assert crep.candidates[3u64].id == .Some("exposed_front") && crep.candidates[3u64].score == 0.0f32
+
+    // B. LineOfSightCone test: enemy faces -Z; `exposed_front` [0,0,-4] is directly in clear cone!
+    let lq = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"tact\"]},\"criteria\":[{\"kind\":\"lineOfSightCone\",\"from\":\"enemy\",\"halfAngleDeg\":45.0,\"maxRange\":15.0,\"want\":true,\"filter\":true,\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let lrep = run_spots_query(scene, .Some(plan.clone_plan()), .None, lq) catch { _ => { assert false; return } }
+    assert lrep.passed == 1u64 && lrep.candidates[0u64].id == .Some("exposed_front") && lrep.candidates[0u64].score > 0.7f32
+
+    // C. Density test: `full_deep` has 3 allies within radius 3m; with `invert: false` + `normalize: true` it scores 1.0!
+    let dq = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"tact\"]},\"criteria\":[{\"kind\":\"density\",\"tag\":\"ally\",\"radius\":3.0,\"normalize\":true,\"curve\":\"smoothstep\",\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let drep = run_spots_query(scene, .Some(plan.clone_plan()), .None, dq) catch { _ => { assert false; return } }
+    assert drep.candidates[0u64].id == .Some("full_deep") && drep.candidates[0u64].score == 1.0f32
+    assert drep.candidates[0u64].breakdown[0u64].raw == .Some(3.0f32)
+
+    // D. FlankAngle test: idealAngleDeg=180 (rear backstab) picks `full_peek` [0,0,4] (180 deg from -Z)!
+    let fq_rear = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"tact\"]},\"criteria\":[{\"kind\":\"flankAngle\",\"of\":\"enemy\",\"idealAngleDeg\":180.0,\"toleranceDeg\":90.0,\"curve\":\"smoothstep\",\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let frep_r = run_spots_query(scene, .Some(plan.clone_plan()), .None, fq_rear) catch { _ => { assert false; return } }
+    assert frep_r.candidates[0u64].id == .Some("full_peek") && std.f32.abs(frep_r.candidates[0u64].score - 1.0f32) < 1.0e-4f32
+    // idealAngleDeg=90 (side flank) puts `full_deep` (-X) and `low_cover` (+X) at score 1.0!
+    let fq_side = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"tact\"]},\"criteria\":[{\"kind\":\"flankAngle\",\"of\":\"enemy\",\"idealAngleDeg\":90.0,\"toleranceDeg\":90.0,\"weight\":1.0}]}") catch { _ => { assert false; return } }
+    let frep_s = run_spots_query(scene, .Some(plan), .None, fq_side) catch { _ => { assert false; return } }
+    assert std.f32.abs(frep_s.candidates[0u64].score - 1.0f32) < 1.0e-4f32
+    assert std.f32.abs(frep_s.candidates[1u64].score - 1.0f32) < 1.0e-4f32
+}
+
+// ============================================================================
+// 3. EQS 2.0 SimPool: 1T == 2T == 4T Bit-Exact Parallel Scoring (1,024 Candidates)
+//    & Release Throughput Benchmark (1,024 Candidates x 4 Composite Scorers)
+// ============================================================================
+
+priv fn mk_eqs_1024_arena() -> (NpcScene, SpotsQuery) fails { NpcError } {
+    let scene = NpcScene.new("eqs_1024")
+    scene.add_actor("scout", Presentation.at([0.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    scene.add_actor("enemy", Presentation.at([0.0f32, 0.0f32, -14.0f32]), .None, ["threat"])
+    // Scatter 16 allies for Density scorer
+    for i in 0u64..16u64 {
+        let ax = ((i % 4u64).to_f32() - 1.5f32) * 8.0f32
+        let az = ((i / 4u64).to_f32() - 1.5f32) * 8.0f32
+        scene.add_actor("ally_${i}", Presentation.at([ax, 0.0f32, az]), .None, ["ally"])
+    }
+    // Place 8 cover walls across the arena
+    for wi in 0u64..8u64 {
+        let wx = ((wi % 4u64).to_f32() - 1.5f32) * 7.5f32
+        let wz = if wi < 4u64 { -6.0f32 } else { 6.0f32 }
+        scene.physics.insert("wall_${wi}", NpcBody.static_box([1.2f32, 1.2f32, 0.4f32]), [wx, 1.2f32, wz], UNIT_QUAT)
+    }
+
+    // 16 rings x 64 pointsPerRing = EXACTLY 1,024 candidates x 4 composite scorers!
+    let q_str = "{\"type\":\"spots\",\"actor\":\"scout\",\"maxCandidates\":1024,\"limit\":32,\"from\":{\"kind\":\"donut\",\"innerRadius\":2.0,\"outerRadius\":24.0,\"rings\":16,\"pointsPerRing\":64,\"spiralOffset\":true,\"snapToNav\":false},\"criteria\":[{\"kind\":\"density\",\"tag\":\"ally\",\"radius\":5.0,\"normalize\":true,\"invert\":true,\"curve\":\"smoothstep\",\"weight\":1.2},{\"kind\":\"lineOfSightCone\",\"from\":\"enemy\",\"halfAngleDeg\":55.0,\"maxRange\":35.0,\"want\":false,\"curve\":\"linear\",\"weight\":1.5},{\"kind\":\"coverQuality\",\"from\":\"enemy\",\"lowOffset\":0.9,\"highOffset\":1.7,\"peekOffset\":0.6,\"targetOffset\":1.0,\"curve\":\"smoothstep\",\"weight\":2.0},{\"kind\":\"flankAngle\",\"of\":\"enemy\",\"idealAngleDeg\":90.0,\"toleranceDeg\":90.0,\"normalize\":true,\"curve\":\"square\",\"weight\":1.0}]}"
+    let q = SpotsQuery.from_json_str(q_str)?
+    (move scene, move q)
+}
+
+test "EQS 2.0 SimPool: 1T == 2T == 4T bit-exact determinism on 1024 candidates x 4 composite scorers" {
+    let (scene, q) = mk_eqs_1024_arena()?
+    let j1 = std.sync.SimPool.with_threads<str>(1u64, || {
+        let r = run_spots_query(scene, .None, .None, q) catch { _ => return "" }
+        assert r.evaluated == 1024u64 && r.passed == 1024u64 && r.returned == 32u64
+        r.to_json_str()
+    })
+    let j2 = std.sync.SimPool.with_threads<str>(2u64, || {
+        let r = run_spots_query(scene, .None, .None, q) catch { _ => return "" }
+        r.to_json_str()
+    })
+    let j4 = std.sync.SimPool.with_threads<str>(4u64, || {
+        let r = run_spots_query(scene, .None, .None, q) catch { _ => return "" }
+        r.to_json_str()
+    })
+    assert !j1.is_empty() && j1 == j2 && j1 == j4
+    assert pe_codec.digest_str(j1) == pe_codec.digest_str(j4)
+}
+
+test "EQS 2.0 release throughput benchmark: 1024 candidates x 4 composite scorers (candidates/ms)" {
+    let (scene, q) = mk_eqs_1024_arena()?
+    // Warmup
+    let warm = run_spots_query(scene, .None, .None, q) catch { _ => { assert false; return } }
+    assert warm.evaluated == 1024u64
+
+    let iters: u64 = 12u64
+    let ns_1t = std.sync.SimPool.with_threads<u64>(1u64, || {
+        let t0 = std.perf.now_ns()
+        for _ in 0u64..iters {
+            let r = run_spots_query(scene, .None, .None, q) catch { _ => return 0u64 }
+            assert r.evaluated == 1024u64
+        }
+        std.perf.now_ns() - t0
+    })
+    let ns_4t = std.sync.SimPool.with_threads<u64>(4u64, || {
+        let t0 = std.perf.now_ns()
+        for _ in 0u64..iters {
+            let r = run_spots_query(scene, .None, .None, q) catch { _ => return 0u64 }
+            assert r.evaluated == 1024u64
+        }
+        std.perf.now_ns() - t0
+    })
+    let ms_1t = pe_math.f64_max(ns_1t.to_f64() / (1.0e6 * iters.to_f64()), 0.001)
+    let ms_4t = pe_math.f64_max(ns_4t.to_f64() / (1.0e6 * iters.to_f64()), 0.001)
+    let cands_per_ms_4t = 1024.0 / ms_4t
+    let cands_per_ms_1t = 1024.0 / ms_1t
+    assert cands_per_ms_4t > 10.0 && cands_per_ms_1t > 5.0
+}

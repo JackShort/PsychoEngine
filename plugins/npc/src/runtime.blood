@@ -850,3 +850,73 @@ pub fn NpcStorage.inspect(st: NpcStorage, id: str) -> Option<str> {
         .None => .None
     }
 }
+
+/// Evaluates all bound `StateTree` agents against current `NpcStorage` observations and `scene` tags
+/// using `SimPool` parallel batches (`StateTree.evaluate_batch`), appending deterministic `Trace`
+/// records into each agent's history (bounded by `trace_depth`) and returning emitted `TreeIntent`s
+/// in canonical sorted agent order.
+@deterministic
+pub fn NpcStorage.evaluate_state_trees(
+    mut st: NpcStorage,
+    trees: pe_codec.SortedMap<StateTree>,
+    mut instances: pe_codec.SortedMap<StateTreeInstance>,
+    scene: NpcScene,
+    trace_depth: u64,
+) -> Vec<TreeIntent> {
+    let all_intents = Vec.new<TreeIntent>()
+    if trees.is_empty() || instances.is_empty() { return all_intents }
+    let tick = st.tick
+    // Group agents by tree_id for SimPool parallel batch evaluation per tree
+    let tree_keys = trees.keys_cloned()
+    for ti in 0u64..tree_keys.len() {
+        let tid = tree_keys[ti]
+        let .Some(tree) = trees.get_view(tid) else { continue }
+        let batch_ids = Vec.new<str>()
+        let batch_obs = Vec.new<Observation>()
+        let batch_tags = Vec.new<Vec<str>>()
+        let batch_insts = Vec.new<StateTreeInstance>()
+        for ii in 0u64..instances.len() {
+            let .Some(aid_v) = instances.key_at(ii) else { continue }
+            let .Some(inst_v) = instances.val_at_view(ii) else { continue }
+            if inst_v.tree_id != tid { continue }
+            let aid = aid_v.to_owned()
+            batch_ids.push(aid.clone())
+            let obs = match st.agents.get_view(aid) {
+                .Some(ag) => ag.view.clone_obs()
+                .None => Observation.default()
+            }
+            batch_obs.push(move obs)
+            batch_tags.push(scene.tags_of(aid))
+            batch_insts.push(inst_v.clone_inst())
+        }
+        if batch_ids.is_empty() { continue }
+        let outputs = tree.evaluate_batch(
+            batch_ids.view_of(), batch_obs.view_of(), batch_tags.view_of(),
+            mut batch_insts.items.slice_mut(0u64, batch_ids.len()), tick, trace_depth > 0u64,
+        )
+        for bi in 0u64..batch_ids.len() {
+            let aid = batch_ids[bi]
+            let _ = instances.insert(aid.clone(), batch_insts[bi].clone_inst())
+            let out = outputs[bi]
+            for ji in 0u64..out.intents.len() {
+                all_intents.push(out.intents[ji].clone_intent())
+            }
+            if out.trace is .Some(tr) {
+                if st.agents.remove(aid) is .Some(ag) {
+                    if trace_depth > 0u64 {
+                        ag.history.push(tr.clone_trace())
+                        if ag.history.len() > trace_depth {
+                            let drop_n = ag.history.len() - trace_depth
+                            let keep = Vec.with_capacity<Trace>(trace_depth)
+                            for hi in drop_n..ag.history.len() { keep.push(ag.history[hi].clone_trace()) }
+                            ag.history = move keep
+                        }
+                    }
+                    st.stats.decisions += 1u64
+                    let _ = st.agents.insert(aid.clone(), move ag)
+                }
+            }
+        }
+    }
+    all_intents
+}

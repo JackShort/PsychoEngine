@@ -1,0 +1,537 @@
+/// Comprehensive verification & release throughput benchmarks for:
+/// 1. Hierarchical StateTree (`statetree.blood`): nested states, linked subtrees, evaluators,
+///    LCA Enter/Tick/Exit task lifecycle, priority transitions, hysteresis, cooldowns, utility
+///    selection, schema validation, `Trace` emission, `SimPool` 1T == 2T == 4T determinism,
+///    and release agents/ms benchmark.
+/// 2. SmartObjects (`smart_objects.blood`): multi-slot transforms, contextual anim/IK payloads,
+///    cubic Hermite entry/exit trajectories, `SmartSpatialGrid` lookup parity vs brute force,
+///    atomic claim/preempt/release/expire lifecycle, floating-origin shift, and release slots/ms
+///    benchmark.
+/// 3. Live `WorldPlugin` (`Sim<O>`) integration: `stateTree*` and `smartObject*` queries/commands,
+///    lossless `PNX2` snapshot/restore (preserving byte-exact `PNPC`/`PNAI` when unused), and
+///    O(1) `without_tables`/`take_tables` scaling.
+namespace pe_npc
+
+priv fn mk_tactical_statetree_json() -> str {
+    "{\"id\":\"guard_hsm\",\"evaluators\":[{\"name\":\"threat_eval\",\"kind\":\"threatLevel\",\"range\":[0,12],\"threshold\":0.5,\"output\":\"threat\",\"outputTag\":\"high_threat\"},{\"name\":\"vis_eval\",\"kind\":\"sensorCopy\",\"sensor\":\"hasVisible\",\"output\":\"can_see\"},{\"name\":\"flank_cd\",\"kind\":\"cooldownReady\",\"state\":\"sprint_flank\",\"output\":\"flank_ready\"}],\"subtrees\":{\"investigate_sub\":{\"id\":\"investigate_root\",\"kind\":\"group\",\"children\":[{\"id\":\"scan_area\",\"kind\":\"state\",\"tasks\":[{\"name\":\"t_scan_enter\",\"kind\":\"emitIntent\",\"onEnter\":true,\"action\":\"scan_begin\"},{\"name\":\"t_scan_check\",\"kind\":\"checkCondition\",\"onTick\":true,\"failOnFalse\":true,\"condition\":{\"fact\":\"area_clear\",\"value\":true}},{\"name\":\"t_scan_exit\",\"kind\":\"emitIntent\",\"onExit\":true,\"action\":\"scan_end\"}],\"transitions\":[{\"trigger\":\"onStateFailed\",\"to\":\"peaceful\",\"reason\":\"scan_failed\"}]}]}},\"root\":{\"id\":\"root\",\"kind\":\"group\",\"selection\":\"childrenInOrder\",\"children\":[{\"id\":\"combat\",\"kind\":\"group\",\"tag\":\"in_combat\",\"minTicks\":2,\"interruptible\":true,\"enterConditions\":[{\"fact\":\"threat\",\"op\":\">=\",\"value\":0.5}],\"transitions\":[{\"trigger\":\"onEvent\",\"event\":\"flashbang\",\"to\":\"stunned\",\"priority\":100,\"interrupt\":true,\"reason\":\"flashed\"},{\"trigger\":\"onTick\",\"to\":\"peaceful\",\"priority\":10,\"when\":[{\"fact\":\"threat\",\"op\":\"<\",\"value\":0.2}],\"reason\":\"threat_cleared\"}],\"children\":[{\"id\":\"attack_close\",\"kind\":\"state\",\"enterConditions\":[{\"sensor\":\"nearestVisibleDistance\",\"op\":\"<=\",\"value\":4.0}],\"tasks\":[{\"name\":\"t_draw\",\"kind\":\"emitIntent\",\"onEnter\":true,\"action\":\"melee_draw\"},{\"name\":\"t_strike\",\"kind\":\"emitIntent\",\"onTick\":true,\"action\":\"melee_strike\"},{\"name\":\"t_sheathe\",\"kind\":\"emitIntent\",\"onExit\":true,\"action\":\"melee_sheathe\"}]},{\"id\":\"sprint_flank\",\"kind\":\"state\",\"cooldownTicks\":3,\"tasks\":[{\"name\":\"t_flank_go\",\"kind\":\"emitIntent\",\"onEnter\":true,\"action\":\"flank_start\"},{\"name\":\"t_flank_delay\",\"kind\":\"delay\",\"durationTicks\":2},{\"name\":\"t_flank_done\",\"kind\":\"emitIntent\",\"onExit\":true,\"action\":\"flank_end\"}],\"transitions\":[{\"trigger\":\"onStateCompleted\",\"to\":\"linked_investigate\",\"reason\":\"flank_complete\"}]}]},{\"id\":\"peaceful\",\"kind\":\"group\",\"selection\":\"childrenInOrder\",\"children\":[{\"id\":\"patrol\",\"kind\":\"state\",\"minTicks\":3,\"tasks\":[{\"name\":\"t_bb\",\"kind\":\"writeBlackboard\",\"onEnter\":true,\"key\":\"patrol_entered\",\"value\":1},{\"name\":\"t_walk\",\"kind\":\"emitIntent\",\"onEnter\":true,\"action\":\"patrol_walk\"},{\"name\":\"t_stop\",\"kind\":\"emitIntent\",\"onExit\":true,\"action\":\"patrol_stop\"}],\"transitions\":[{\"trigger\":\"onTick\",\"to\":\"combat\",\"priority\":20,\"interrupt\":true,\"when\":[{\"hasTag\":\"high_threat\"}],\"reason\":\"spotted_threat\"},{\"trigger\":\"onEvent\",\"event\":\"alarm\",\"to\":\"linked_investigate\",\"priority\":15,\"interrupt\":true,\"reason\":\"heard_alarm\"}]}]},{\"id\":\"linked_investigate\",\"kind\":\"linked\",\"linkedSubtree\":\"investigate_sub\"},{\"id\":\"stunned\",\"kind\":\"state\",\"minTicks\":2,\"interruptible\":false,\"tasks\":[{\"name\":\"t_stagger\",\"kind\":\"emitIntent\",\"onEnter\":true,\"action\":\"stagger\"},{\"name\":\"t_stun_wait\",\"kind\":\"delay\",\"durationTicks\":2},{\"name\":\"t_recover\",\"kind\":\"emitIntent\",\"onExit\":true,\"action\":\"recover\"}],\"transitions\":[{\"trigger\":\"onStateCompleted\",\"to\":\"peaceful\",\"reason\":\"stun_expired\"},{\"trigger\":\"onEvent\",\"event\":\"alarm\",\"to\":\"combat\",\"priority\":99,\"interrupt\":true,\"reason\":\"should_be_blocked\"}]}]}}"
+}
+
+priv fn obs_with_enemy(dist: f32) -> Observation {
+    let obs = Observation.default()
+    obs.decide = true
+    obs.visible.push(Visible {
+        id: "enemy", generation: 1u32, position: [0.0f32, 1.0f32, -dist],
+        sample: [0.0f32, 1.0f32, -dist], distance: dist, angle: 0.0f32, exposure: 1.0f32,
+    })
+    obs
+}
+
+priv fn obs_empty() -> Observation {
+    let obs = Observation.default()
+    obs.decide = true
+    obs
+}
+
+priv fn intents_has_action(xs: [TreeIntent], action: str, phase: TaskPhase) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i].action == action && xs[i].phase == phase { return true }
+    }
+    false
+}
+
+// ============================================================================
+// 1. Hierarchical StateTree: Nested States, Linked Subtrees, Evaluators, LCA Tasks & Traces
+// ============================================================================
+
+test "StateTree: hierarchical states, linked subtrees, evaluators, LCA Enter/Tick/Exit hooks and Trace" {
+    let tree = StateTree.from_json_str(mk_tactical_statetree_json()) catch { _ => { assert false; return } }
+    assert tree.nodes.len() == 10u64
+    assert tree.evaluators.len() == 3u64
+    assert tree.subtree_roots.len() == 1u64
+    assert tree.fingerprint().len() == 64u64
+
+    let inst = StateTreeInstance.new(tree.id)
+    let no_tags: [str] = []
+
+    // Tick 1 (calm): root -> peaceful -> patrol (skips combat because threat=0 < 0.5)
+    let o1 = tree.tick_agent("guard", obs_empty(), no_tags, mut inst, 1u32, true)
+    assert o1.changed && o1.current_leaf == "patrol"
+    assert inst.path.depth() == 3u64
+    assert intents_has_action(o1.intents.view_of(), "patrol_walk", .Enter)
+    assert inst.blackboard.nums.get_view("patrol_entered") == .Some(1.0)
+    assert o1.trace is .Some(_)
+
+    // Tick 2: post "alarm" event -> transitions via interrupt into Linked subtree (`linked_investigate -> investigate_root -> scan_area`)
+    inst.post_event("alarm")
+    let o2 = tree.tick_agent("guard", obs_empty(), no_tags, mut inst, 2u32, true)
+    assert o2.changed && o2.current_leaf == "scan_area"
+    let names2 = inst.active_path_names(tree)
+    assert names2.len() == 4u64 && names2[0u64] == "root" && names2[1u64] == "linked_investigate"
+        && names2[2u64] == "investigate_root" && names2[3u64] == "scan_area"
+    // LCA was `root` (entered_at[0] remains 1!), exited patrol bottom-up, entered scan_area top-down!
+    assert inst.path.entered_at[0u64] == 1u32 && inst.path.entered_at[3u64] == 2u32
+    assert intents_has_action(o2.intents.view_of(), "patrol_stop", .Exit)
+    assert intents_has_action(o2.intents.view_of(), "scan_begin", .Enter)
+
+    // Tick 3: `scan_area` CheckCondition(failOnFalse=true) fails -> OnStateFailed returns to `peaceful -> patrol`!
+    let o3 = tree.tick_agent("guard", obs_empty(), no_tags, mut inst, 3u32, true)
+    assert o3.changed && o3.current_leaf == "patrol" && o3.reason == "scan_failed"
+    assert intents_has_action(o3.intents.view_of(), "scan_end", .Exit)
+    assert intents_has_action(o3.intents.view_of(), "patrol_walk", .Enter)
+
+    // Tick 4: enemy appears at 2.5m -> ThreatLevel evaluator adds "high_threat" tag BEFORE selection -> enters combat -> attack_close!
+    let o4 = tree.tick_agent("guard", obs_with_enemy(2.5f32), no_tags, mut inst, 4u32, true)
+    assert o4.changed && o4.current_leaf == "attack_close" && o4.reason == "spotted_threat"
+    assert intents_has_action(o4.intents.view_of(), "patrol_stop", .Exit)
+    assert intents_has_action(o4.intents.view_of(), "melee_draw", .Enter)
+
+    // Tick 5: Tick emits `melee_strike`; parent `combat` high-priority `flashbang` event preempts into `stunned`!
+    inst.post_event("flashbang")
+    let o5 = tree.tick_agent("guard", obs_with_enemy(2.5f32), no_tags, mut inst, 5u32, true)
+    assert o5.changed && o5.current_leaf == "stunned" && o5.reason == "flashed"
+    assert intents_has_action(o5.intents.view_of(), "melee_strike", .Tick)
+    assert intents_has_action(o5.intents.view_of(), "melee_sheathe", .Exit)
+    assert intents_has_action(o5.intents.view_of(), "stagger", .Enter)
+
+    // Tick 6: `stunned` has `minTicks=2, interruptible=false` -> alarm event cannot interrupt!
+    inst.post_event("alarm")
+    let o6 = tree.tick_agent("guard", obs_with_enemy(2.5f32), no_tags, mut inst, 6u32, true)
+    assert !o6.changed && o6.current_leaf == "stunned"
+
+    // Tick 7: `ticks_in_state == 2` -> Delay(2) succeeds -> OnStateCompleted transitions to `peaceful -> patrol`!
+    let o7 = tree.tick_agent("guard", obs_empty(), no_tags, mut inst, 7u32, true)
+    assert o7.changed && o7.current_leaf == "patrol" && o7.reason == "stun_expired"
+    assert intents_has_action(o7.intents.view_of(), "recover", .Exit)
+    assert intents_has_action(o7.intents.view_of(), "patrol_walk", .Enter)
+
+    // JSON serialization check
+    let j = inst.to_json_str(tree)
+    assert j.contains("\"leaf\":\"patrol\"") && j.contains("\"tree\":\"guard_hsm\"")
+}
+
+// ============================================================================
+// 2. StateTree: Utility Selection, Cooldowns & Schema Validation Errors
+// ============================================================================
+
+test "StateTree: utility child selection, cooldowns and strict validation error rejection" {
+    let util_json = "{\"id\":\"util_tree\",\"root\":{\"id\":\"root\",\"kind\":\"group\",\"selection\":\"childrenByUtility\",\"children\":[{\"id\":\"idle\",\"kind\":\"state\",\"baseScore\":0.3,\"stayBonus\":0.15,\"priority\":1},{\"id\":\"engage\",\"kind\":\"state\",\"priority\":5,\"cooldownTicks\":2,\"score\":[{\"sensor\":\"hasVisible\",\"weight\":0.8}]},{\"id\":\"hide\",\"kind\":\"state\",\"priority\":8,\"score\":[{\"fact\":\"hurt\",\"weight\":1.2}]}]}}"
+    let utree = StateTree.from_json_str(util_json) catch { _ => { assert false; return } }
+    let inst = StateTreeInstance.new("util_tree")
+    let no_tags: [str] = []
+
+    // Tick 1: enemy visible -> engage scores 0.8 > idle 0.3
+    let r1 = utree.tick_agent("a", obs_with_enemy(5.0f32), no_tags, mut inst, 1u32, false)
+    assert r1.changed && r1.current_leaf == "engage"
+
+    // Tick 2: agent hurt=true -> hide scores 1.2 > engage 0.8; exiting engage puts engage on cooldown until tick 4!
+    inst.blackboard.set_bool("hurt", true)
+    let r2 = utree.tick_agent("a", obs_with_enemy(5.0f32), no_tags, mut inst, 2u32, false)
+    assert r2.changed && r2.current_leaf == "hide" && r2.reason == "utility"
+
+    // Tick 3: healed (`hurt=false`), enemy still visible, but engage is on cooldown (until tick 4) -> picks idle!
+    inst.blackboard.set_bool("hurt", false)
+    let r3 = utree.tick_agent("a", obs_with_enemy(5.0f32), no_tags, mut inst, 3u32, false)
+    assert r3.changed && r3.current_leaf == "idle"
+
+    // Tick 4: engage cooldown expired -> re-enters engage!
+    let r4 = utree.tick_agent("a", obs_with_enemy(5.0f32), no_tags, mut inst, 4u32, false)
+    assert r4.changed && r4.current_leaf == "engage"
+
+    // Schema validation rejections:
+    // 1. Linked subtree cycle
+    assert (try StateTree.from_json_str("{\"id\":\"cyc\",\"subtrees\":{\"a\":{\"id\":\"sa\",\"kind\":\"linked\",\"linkedSubtree\":\"b\"},\"b\":{\"id\":\"sb\",\"kind\":\"linked\",\"linkedSubtree\":\"a\"}},\"root\":{\"id\":\"r\",\"kind\":\"linked\",\"linkedSubtree\":\"a\"}}")).is_err()
+    // 2. Missing transition target
+    assert (try StateTree.from_json_str("{\"id\":\"bad_t\",\"root\":{\"id\":\"r\",\"kind\":\"state\",\"transitions\":[{\"trigger\":\"onTick\",\"to\":\"nope\"}]}}")).is_err()
+    // 3. Empty group
+    assert (try StateTree.from_json_str("{\"id\":\"empty_g\",\"root\":{\"id\":\"r\",\"kind\":\"group\",\"children\":[]}}")).is_err()
+    // 4. Duplicate node ID
+    assert (try StateTree.from_json_str("{\"id\":\"dup\",\"root\":{\"id\":\"r\",\"kind\":\"group\",\"children\":[{\"id\":\"x\"},{\"id\":\"x\"}]}}")).is_err()
+}
+
+// ============================================================================
+// 3. StateTree: SimPool 1T == 2T == 4T Bit-Exact Batch Determinism & Benchmark
+// ============================================================================
+
+priv fn run_statetree_batch_threads(tree: StateTree, n_agents: u64, n_ticks: u32, threads: u64) -> (str, u64) {
+    std.sync.SimPool.with_threads<(str, u64)>(threads, || {
+        let slots = Vec.with_capacity<StateTreeAgentSlot>(n_agents)
+        let obs_calm = Vec.with_capacity<Observation>(n_agents)
+        let obs_hot = Vec.with_capacity<Observation>(n_agents)
+        let tags = Vec.with_capacity<Vec<str>>(n_agents)
+        for i in 0u64..n_agents {
+            slots.push(StateTreeAgentSlot.new("npc_${i}", tree.id))
+            obs_calm.push(obs_empty())
+            obs_hot.push(obs_with_enemy(2.0f32 + (i % 7u64).to_f32()))
+            let tg = Vec.new<str>()
+            if (i & 1u64) == 0u64 { tg.push("veteran") }
+            tags.push(move tg)
+        }
+        let total_intents: u64 = 0u64
+        for t in 1u32..=n_ticks {
+            // Mix events & observations deterministically per agent/tick
+            for i in 0u64..n_agents {
+                if t == 3u32 && (i % 5u64) == 0u64 { slots[i].instance.post_event("alarm") }
+                if t == 6u32 && (i % 4u64) == 0u64 { slots[i].instance.post_event("flashbang") }
+            }
+            let use_hot = t >= 4u32 && t <= 8u32
+            let obs_slice = if use_hot { obs_hot.view_of() } else { obs_calm.view_of() }
+            tree.evaluate_batch_slots(obs_slice, tags.view_of(), mut slots.items.slice_mut(0u64, n_agents), t, false)
+            for i in 0u64..n_agents { total_intents += slots[i].output.intents.len() }
+        }
+        (state_tree_slots_digest(slots.view_of(), tree), total_intents)
+    })
+}
+
+test "StateTree: SimPool 1T == 2T == 4T bit-exact determinism across 256 agents" {
+    let tree = StateTree.from_json_str(mk_tactical_statetree_json()) catch { _ => { assert false; return } }
+    let (d1, c1) = run_statetree_batch_threads(tree, 256u64, 12u32, 1u64)
+    let (d2, c2) = run_statetree_batch_threads(tree, 256u64, 12u32, 2u64)
+    let (d4, c4) = run_statetree_batch_threads(tree, 256u64, 12u32, 4u64)
+    assert c1 > 0u64 && d1 == d2 && d1 == d4 && c1 == c2 && c1 == c4
+
+    // Also verify `evaluate_batch` slice API matches `evaluate_batch_slots` bit-for-bit!
+    let ids = Vec.with_capacity<str>(32u64)
+    let obs = Vec.with_capacity<Observation>(32u64)
+    let tgs = Vec.with_capacity<Vec<str>>(32u64)
+    let insts = Vec.with_capacity<StateTreeInstance>(32u64)
+    for i in 0u64..32u64 {
+        ids.push("b_${i}")
+        obs.push(if (i & 1u64) == 0u64 { obs_with_enemy(3.0f32) } else { obs_empty() })
+        tgs.push(Vec.new<str>())
+        insts.push(StateTreeInstance.new(tree.id))
+    }
+    let out1 = std.sync.SimPool.with_threads<Vec<StateTreeStepOutput>>(1u64, || {
+        let ic = Vec.with_capacity<StateTreeInstance>(32u64)
+        for i in 0u64..32u64 { ic.push(insts[i].clone_inst()) }
+        tree.evaluate_batch(ids.view_of(), obs.view_of(), tgs.view_of(), mut ic.items.slice_mut(0u64, 32u64), 1u32, true)
+    })
+    let out4 = std.sync.SimPool.with_threads<Vec<StateTreeStepOutput>>(4u64, || {
+        let ic = Vec.with_capacity<StateTreeInstance>(32u64)
+        for i in 0u64..32u64 { ic.push(insts[i].clone_inst()) }
+        tree.evaluate_batch(ids.view_of(), obs.view_of(), tgs.view_of(), mut ic.items.slice_mut(0u64, 32u64), 1u32, true)
+    })
+    assert out1.len() == 32u64 && out4.len() == 32u64
+    for i in 0u64..32u64 {
+        assert out1[i].current_leaf == out4[i].current_leaf && out1[i].path == out4[i].path
+    }
+}
+
+test "StateTree: release throughput benchmark (agents/ms)" {
+    let tree = StateTree.from_json_str(mk_tactical_statetree_json()) catch { _ => { assert false; return } }
+    let n_agents: u64 = 512u64
+    let n_ticks: u32 = 40u32
+    let slots = Vec.with_capacity<StateTreeAgentSlot>(n_agents)
+    let obs_list = Vec.with_capacity<Observation>(n_agents)
+    let tags = Vec.with_capacity<Vec<str>>(n_agents)
+    for i in 0u64..n_agents {
+        slots.push(StateTreeAgentSlot.new("ag_${i}", tree.id))
+        obs_list.push(if (i % 3u64) == 0u64 { obs_with_enemy(3.0f32) } else { obs_empty() })
+        tags.push(Vec.new<str>())
+    }
+    // Warmup tick
+    tree.evaluate_batch_slots(obs_list.view_of(), tags.view_of(), mut slots.items.slice_mut(0u64, n_agents), 1u32, false)
+
+    let elapsed_ns = std.sync.SimPool.with_threads<u64>(4u64, || {
+        let t0 = std.perf.now_ns()
+        for t in 2u32..=(n_ticks + 1u32) {
+            tree.evaluate_batch_slots(obs_list.view_of(), tags.view_of(), mut slots.items.slice_mut(0u64, n_agents), t, false)
+        }
+        std.perf.now_ns() - t0
+    })
+    let ms = pe_math.f64_max(elapsed_ns.to_f64() / 1.0e6, 0.001)
+    let total_evals = n_agents * n_ticks.to_u64()
+    let agents_per_ms = total_evals.to_f64() / ms
+    assert agents_per_ms > 50.0
+}
+
+// ============================================================================
+// 4. SmartObjects: Multi-Slot Payloads, Cubic Hermite Trajectories & Spatial Grid
+// ============================================================================
+
+priv fn mk_bench_smart_object(id: str, pos: [f32; 3], rot: [f32; 4], role: str, tag: str) -> SmartObjectDef {
+    let obj = SmartObjectDef.new(id, pos)
+    obj.rotation = rot
+    obj.tags.push(tag.clone())
+
+    let s0 = SmartSlotDef.default("left")
+    s0.local_offset = [-0.6f32, 0.0f32, 0.0f32]
+    s0.local_facing = [0.0f32, 0.0f32, -1.0f32]
+    s0.approach = ApproachPose { position: [-0.6f32, 0.0f32, 1.0f32], facing: [0.0f32, 0.0f32, -1.0f32], tolerance: 0.2f32 }
+    s0.role = role.clone()
+    s0.tags.push(tag.clone())
+    s0.tags.push("seat")
+    s0.anim = AnimPayload {
+        clip: "sit_bench_left", blend_in: 0.2f32, blend_out: 0.25f32, duration: 4.0f32, looping: true,
+        ik_targets: [IkTarget { bone: "hand_l", position: [-0.9f32, 0.55f32, 0.0f32], rotation: UNIT_QUAT, weight: 0.9f32 }],
+    }
+    s0.entry_trajectory = HermiteTrajectory {
+        p0: [-0.6f32, 0.0f32, 1.0f32], m0: [0.5f32, 0.0f32, -1.0f32],
+        p1: [-0.6f32, 0.0f32, 0.0f32], m1: [0.0f32, 0.0f32, -0.5f32], duration: 0.8f32,
+    }
+    s0.exit_trajectory = HermiteTrajectory {
+        p0: [-0.6f32, 0.0f32, 0.0f32], m0: [0.0f32, 0.0f32, 0.5f32],
+        p1: [-0.6f32, 0.0f32, 1.2f32], m1: [-0.4f32, 0.0f32, 1.0f32], duration: 0.6f32,
+    }
+    s0.cooldown_ticks = 5u32
+    s0.preempt_tier = 1u8
+    s0.capacity = 1u32
+    obj.slots.push(move s0)
+
+    let s1 = SmartSlotDef.default("right")
+    s1.local_offset = [0.6f32, 0.0f32, 0.0f32]
+    s1.approach = ApproachPose { position: [0.6f32, 0.0f32, 1.0f32], facing: [0.0f32, 0.0f32, -1.0f32], tolerance: 0.2f32 }
+    s1.role = role.clone()
+    s1.tags.push(tag.clone())
+    s1.tags.push("seat")
+    s1.anim.clip = "sit_bench_right"
+    s1.preempt_tier = 2u8
+    s1.capacity = 2u32
+    obj.slots.push(move s1)
+    obj
+}
+
+test "SmartObjects: multi-slot transforms, anim/IK payloads, cubic Hermite trajectories and spatial grid parity" {
+    // 1. Cubic Hermite trajectory math: exact endpoints, midpoint curve deflection, arc length > chord
+    let tr = HermiteTrajectory {
+        p0: [0.0f32, 0.0f32, 2.0f32], m0: [2.0f32, 0.0f32, -2.0f32],
+        p1: [0.0f32, 0.0f32, 0.0f32], m1: [-2.0f32, 0.0f32, -2.0f32], duration: 1.0f32,
+    }
+    let s0 = tr.sample(0.0f32)
+    let s5 = tr.sample(0.5f32)
+    let s1 = tr.sample(1.0f32)
+    assert s0.position == [0.0f32, 0.0f32, 2.0f32]
+    assert s1.position == [0.0f32, 0.0f32, 0.0f32]
+    // At u=0.5: h10=0.125, h11=-0.125 -> x = 0.125*2 + (-0.125)*(-2) = 0.5!
+    assert std.f32.abs(s5.position[0u64] - 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(s5.position[2u64] - 1.0f32) < 1.0e-5f32
+    let arc = tr.arc_length(32u32)
+    assert arc > 2.15f32 && arc < 2.60f32
+
+    // 2. JSON loading & rotated world-space resolution
+    let json_so = "{\"id\":\"turret_1\",\"position\":[10,0,5],\"rotation\":[0,0.70710678,0,0.70710678],\"tags\":[\"combat\"],\"slots\":[{\"id\":\"gunner\",\"offset\":[0,0,1],\"role\":\"operate\",\"tags\":[\"turret\"],\"allowedTeams\":[\"blue\"],\"anim\":{\"clip\":\"man_turret\",\"ikTargets\":[{\"bone\":\"hand_r\",\"position\":[0.2,1.1,0.1],\"weight\":1.0}]},\"cooldownTicks\":4,\"preemptTier\":2,\"capacity\":1}]}"
+    let parsed = SmartObjectDef.from_json(parse_json_str(json_so) catch { _ => { assert false; return } }) catch { _ => { assert false; return } }
+    let sw = SmartObjectWorld.new(8.0f32)
+    assert (try sw.register(move parsed)).is_ok()
+
+    // Team filter rejects red, accepts blue; world position rotated 90 deg around Y: (0,0,1) -> (1,0,0) => [11, 0, 5]
+    let q_red = SmartSlotQuery.new("red_1", [10.0f32, 0.0f32, 5.0f32], 10.0f32)
+    q_red.team = .Some("red")
+    assert sw.find_best_slot(q_red, 1u32) is .None
+
+    let q_blue = SmartSlotQuery.new("blue_1", [10.0f32, 0.0f32, 5.0f32], 10.0f32)
+    q_blue.team = .Some("blue")
+    q_blue.role = .Some("operate")
+    q_blue.tags.push("turret")
+    let .Some(bm) = sw.find_best_slot(q_blue, 1u32) else { assert false; return }
+    assert bm.object_id == "turret_1" && bm.slot_id == "gunner"
+    assert std.f32.abs(bm.world_position[0u64] - 11.0f32) < 1.0e-3f32
+    assert std.f32.abs(bm.world_position[2u64] - 5.0f32) < 1.0e-3f32
+    assert bm.anim.clip == "man_turret" && bm.anim.ik_targets.len() == 1u64
+
+    // 3. Spatial grid parity vs brute force across 150 objects (300 slots)
+    let w_big = SmartObjectWorld.new(6.0f32)
+    for i in 0u64..150u64 {
+        let gx = ((i % 15u64).to_f32() - 7.0f32) * 4.5f32
+        let gz = ((i / 15u64).to_f32() - 5.0f32) * 4.5f32
+        let tag = if (i % 3u64) == 0u64 { "cover" } else { "rest" }
+        assert (try w_big.register_deferred(mk_bench_smart_object("so_${i}", [gx, 0.0f32, gz], UNIT_QUAT, "sit", tag))).is_ok()
+    }
+    w_big.rebuild_grid()
+    assert w_big.catalog.total_slots() == 300u64
+
+    let q = SmartSlotQuery.new("npc_0", [5.2f32, 0.0f32, -3.7f32], 12.0f32)
+    q.tags.push("cover")
+    let .Some(grid_best) = w_big.find_best_slot(q, 1u32) else { assert false; return }
+
+    // Compare against brute-force scan over all 300 slots
+    let bf_best_d = 1.0e9
+    let bf_best_obj: str = ""
+    let bf_best_slot: str = ""
+    for oi in 0u64..w_big.catalog.objects.len() {
+        let obj = w_big.catalog.objects[oi]
+        for si in 0u64..obj.slots.len() {
+            let sl = obj.slots[si]
+            if !vec_contains_str(sl.tags.view_of(), "cover") { continue }
+            let flat = w_big.catalog.slot_offsets[oi].to_u64() + si
+            let wp = w_big.catalog.slot_world_pos[flat]
+            let dx = wp[0u64].to_f64() - 5.2
+            let dz = wp[2u64].to_f64() + 3.7
+            let d = std.f64.sqrt(dx * dx + dz * dz)
+            if d > 12.0 { continue }
+            let sc = pe_math.f64_clamp(1.0 - d / 12.0, 0.0, 1.0) + sl.preempt_tier.to_f64() * 0.05
+            if sc > bf_best_d || bf_best_obj.is_empty() {
+                bf_best_d = sc; bf_best_obj = obj.id.clone(); bf_best_slot = sl.id.clone()
+            }
+        }
+    }
+    assert grid_best.object_id == bf_best_obj && grid_best.slot_id == bf_best_slot
+}
+
+// ============================================================================
+// 5. SmartObjects: Atomic Claim / Preempt / Release / Expire Lifecycle & Shift
+// ============================================================================
+
+test "SmartObjects: atomic claim, preemption eviction, release cooldowns, expiry and floating-origin shift" {
+    let sw = SmartObjectWorld.new(8.0f32)
+    assert (try sw.register(mk_bench_smart_object("bench_a", [4.0f32, 0.0f32, 2.0f32], UNIT_QUAT, "sit", "rest"))).is_ok()
+
+    // Claim left slot (capacity=1, cooldown=5)
+    let c1 = sw.claim("guard_1", "bench_a", "left", 10i32, 1u8, .None, 10u32, .Some(20u32))
+    assert c1.granted && !c1.preempted && !c1.renewed
+    assert c1.anim is .Some(_) && c1.entry_trajectory is .Some(_)
+
+    // Non-preempting claim by guard_2 denied ("occupied")
+    let c2 = sw.claim("guard_2", "bench_a", "left", 50i32, 2u8, .None, 11u32, .Some(20u32))
+    assert !c2.granted && c2.reason == "occupied"
+
+    // Lower-priority preempt by guard_2 fails ATOMICALLY (state digest unchanged!)
+    let pre_fail_digest = sw.state.digest()
+    let p_fail = sw.preempt("guard_2", "bench_a", "left", 5i32, 1u8, .None, 12u32, .Some(20u32))
+    assert !p_fail.granted && p_fail.reason == "preempt_denied"
+    assert sw.state.digest() == pre_fail_digest
+
+    // Higher-priority preempt by boss_1 atomically evicts guard_1!
+    let p_ok = sw.preempt("boss_1", "bench_a", "left", 25i32, 2u8, .None, 13u32, .Some(10u32))
+    assert p_ok.granted && p_ok.preempted && p_ok.evicted == .Some("guard_1")
+
+    // Renewal by boss_1 succeeds
+    let ren = sw.claim("boss_1", "bench_a", "left", 25i32, 2u8, .None, 15u32, .Some(10u32))
+    assert ren.granted && ren.renewed
+
+    // Release returns world-space exit trajectory & applies 5-tick cooldown (until tick 21)
+    let rel = sw.release("boss_1", .Some("bench_a"), .Some("left"), 16u32)
+    assert rel.released == 1u32 && rel.exit_trajectories.len() == 1u64
+    // Blocked during cooldown at tick 18
+    let cd_hit = sw.claim("guard_1", "bench_a", "left", 10i32, 1u8, .None, 18u32, .Some(5u32))
+    assert !cd_hit.granted && cd_hit.reason == "cooldown"
+    // Allowed once cooldown elapsed at tick 21
+    let post_cd = sw.claim("guard_1", "bench_a", "left", 10i32, 1u8, .None, 21u32, .Some(5u32))
+    assert post_cd.granted
+
+    // Expire at tick 26 sweeps guard_1's lease (`21 + 5 = 26`)!
+    let exp = sw.expire(26u32)
+    assert exp.len() == 1u64 && exp[0u64].agent_id == "guard_1"
+
+    // Floating-origin shift (+delta then -delta) is exact identity
+    let before_pos = sw.catalog.slot_world_pos[0u64]
+    sw.shift([100.0f32, 0.0f32, -50.0f32])
+    assert std.f32.abs(sw.catalog.slot_world_pos[0u64][0u64] - (before_pos[0u64] + 100.0f32)) < 1.0e-4f32
+    sw.shift([-100.0f32, 0.0f32, 50.0f32])
+    assert sw.catalog.slot_world_pos[0u64] == before_pos
+}
+
+test "SmartObjects: release throughput benchmark (slots/ms)" {
+    let sw = SmartObjectWorld.new(8.0f32)
+    for i in 0u64..500u64 {
+        let gx = ((i % 25u64).to_f32() - 12.0f32) * 5.0f32
+        let gz = ((i / 25u64).to_f32() - 10.0f32) * 5.0f32
+        let obj = SmartObjectDef.new("so_${i}", [gx, 0.0f32, gz])
+        obj.tags.push("work")
+        for si in 0u64..4u64 {
+            let sl = SmartSlotDef.default("s${si}")
+            sl.local_offset = [(si.to_f32() - 1.5f32) * 0.8f32, 0.0f32, 0.0f32]
+            sl.tags.push("work")
+            sl.role = "craft"
+            obj.slots.push(move sl)
+        }
+        assert (try sw.register_deferred(move obj)).is_ok()
+    }
+    sw.rebuild_grid()
+    assert sw.catalog.total_slots() == 2000u64
+
+    let ops: u64 = 2000u64
+    let t0 = std.perf.now_ns()
+    let matched: u64 = 0u64
+    for i in 0u64..ops {
+        let ox = (((i * 7u64) % 25u64).to_f32() - 12.0f32) * 5.0f32 + 0.5f32
+        let oz = (((i * 11u64) % 20u64).to_f32() - 10.0f32) * 5.0f32 - 0.5f32
+        let q = SmartSlotQuery.new("a_${i % 64u64}", [ox, 0.0f32, oz], 12.0f32)
+        q.tags.push("work")
+        if sw.find_best_slot(q, (i + 1u64).to_u32()) is .Some(m) {
+            let cr = sw.claim("a_${i % 64u64}", m.object_id, m.slot_id, 1i32, 0u8, .None, (i + 1u64).to_u32(), .Some(10u32))
+            if cr.granted {
+                let _ = sw.release("a_${i % 64u64}", .Some(m.object_id), .Some(m.slot_id), (i + 1u64).to_u32())
+                matched += 1u64
+            }
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let ms = pe_math.f64_max(elapsed_ns.to_f64() / 1.0e6, 0.001)
+    let slots_per_ms = matched.to_f64() / ms
+    assert matched == ops && slots_per_ms > 10.0
+}
+
+// ============================================================================
+// 6. Live WorldPlugin Integration: Commands, Queries, PNX2 Snapshot & O(1) Tables
+// ============================================================================
+
+test "WorldPlugin integration: live stateTree & smartObjects queries/commands, PNX2 snapshot and without_tables" {
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-8,-8,8,8],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let ai_cfg = "{\"profiles\":{\"guard\":{\"range\":20,\"fov\":120,\"eye\":[0,1.0,0],\"forward\":[0,0,-1]}},\"agents\":{\"g1\":{\"profile\":\"guard\",\"targets\":[\"hero\"]}},\"targets\":{\"hero\":{\"offset\":[0,1.0,0]}}}"
+    let ents = ",{\"id\":\"g1\",\"name\":\"g1\",\"components\":{\"Transform\":{\"translation\":[0,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-3]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let project = build_world_project("{\"navigation\":true,\"npc\":{\"probeEvery\":1,\"ai\":${ai_cfg}}}", nav_cfg, ents)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), RealNavNpcSet.new(), 7u32) else {
+        assert false; return
+    }
+    let flat_t = world.Terrain.flat(0.0f32)
+    let t0 = world.PluginTick.at(0u32, 7u32, -10.0f32)
+    let t1 = world.PluginTick.at(1u32, 7u32, -10.0f32)
+
+    // Before loading StateTree/SmartObjects, snapshot is byte-exact PNPC+PNAI (no PNX2 trailer!)
+    let .Some(st_init) = run.plugins.npc else { assert false; return }
+    let snap_base = pe_plugin.PluginState.snapshot(st_init)
+    assert snap_base.len() > 70u64
+
+    // Load StateTree + bind g1 + register SmartObject + claim via live plugin commands!
+    let r_load = world.PluginSet.command(mut run.plugins, "npc", "stateTreeLoad", mk_tactical_statetree_json(), t0, flat_t, mut run.state.play.physics, mut run.state.play.poses)
+    assert r_load is .Ok(s) && s.contains("\"id\":\"guard_hsm\"")
+    let r_bind = world.PluginSet.command(mut run.plugins, "npc", "stateTreeBind", "{\"agent\":\"g1\",\"tree\":\"guard_hsm\"}", t0, flat_t, mut run.state.play.physics, mut run.state.play.poses)
+    assert r_bind is .Ok(s) && s.contains("\"bound\":true")
+
+    let so_json = "{\"id\":\"cover_crate\",\"position\":[2,0,-1],\"tags\":[\"cover\"],\"slots\":[{\"id\":\"west\",\"offset\":[-1,0,0],\"role\":\"take_cover\",\"tags\":[\"cover\"],\"leaseTicks\":3,\"cooldownTicks\":2}]}"
+    let r_reg = world.PluginSet.command(mut run.plugins, "npc", "smartObjectRegister", so_json, t0, flat_t, mut run.state.play.physics, mut run.state.play.poses)
+    assert r_reg is .Ok(s) && s.contains("\"registered\":true")
+    let q_so = world.PluginSet.query(run.plugins, "npc", "smartObjects", "{\"agent\":\"g1\",\"origin\":[0,0,0],\"maxDistance\":10,\"tags\":[\"cover\"]}", t0, flat_t, run.state.play.physics, run.state.play.poses)
+    assert q_so is .Ok(s) && s.contains("\"object\":\"cover_crate\"") && s.contains("\"slot\":\"west\"")
+    let r_cl = world.PluginSet.command(mut run.plugins, "npc", "smartObjectClaim", "{\"agent\":\"g1\",\"object\":\"cover_crate\",\"slot\":\"west\",\"priority\":10}", t1, flat_t, mut run.state.play.physics, mut run.state.play.poses)
+    assert r_cl is .Ok(s) && s.contains("\"granted\":true")
+
+    // Step tick 1 in real world.Run -> g1 sees hero at 3m -> StateTree enters `attack_close` and emits Trace!
+    assert run.step() is .Ok(_)
+    let .Ok(q_st) = world.PluginSet.query(run.plugins, "npc", "stateTree", "{\"id\":\"g1\"}", t1, flat_t, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert q_st.contains("\"leaf\":\"attack_close\"")
+    let .Ok(q_tr) = world.PluginSet.query(run.plugins, "npc", "traces", "{\"id\":\"g1\"}", t1, flat_t, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert q_tr.contains("\"selected\":\"attack_close\"")
+
+    // Live EQS 2.0 PathingGrid query over real pe_navigation NavMesh!
+    let pg_live = "{\"type\":\"spots\",\"actor\":\"g1\",\"maxCandidates\":64,\"limit\":8,\"from\":{\"kind\":\"pathingGrid\",\"maxDistance\":5.0,\"stride\":2},\"criteria\":[{\"kind\":\"pathCostNormalized\",\"weight\":1.0}]}"
+    let .Ok(pg_res) = world.PluginSet.query(run.plugins, "npc", "spots", pg_live, t1, flat_t, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert pg_res.contains("\"returned\":8")
+
+    // Verify PNX2 snapshot/restore preserves StateTree cursor AND SmartObject lease losslessly!
+    let .Some(st_cur) = run.plugins.npc else { assert false; return }
+    let snap_x2 = pe_plugin.PluginState.snapshot(st_cur)
+    assert snap_x2.len() > snap_base.len()
+    let .Some(rest) = world.PluginServices.without_tables(st_cur) else { assert false; return }
+    rest.tables = st_cur.tables.clone_tables()
+    rest.state_tree_agents.clear()
+    rest.smart_state = SmartObjectState.empty()
+    assert (try pe_plugin.PluginState.restore(mut rest, snap_x2.view_of())).is_ok()
+    assert pe_plugin.PluginState.snapshot(rest) == snap_x2
+    assert rest.smart_state.digest() == st_cur.smart_state.digest()
+    let .Some(g1_cur) = st_cur.state_tree_agents.get_view("g1") else { assert false; return }
+    let .Some(g1_res) = rest.state_tree_agents.get_view("g1") else { assert false; return }
+    assert g1_res.path.leaf() == g1_cur.path.leaf()
+
+    // Verify without_tables keeps state_trees & smart_catalog empty in the lightweight copy (O(1) scaling!)
+    let .Some(light) = world.PluginServices.without_tables(st_cur) else { assert false; return }
+    assert light.tables.state_trees.is_empty() && light.tables.smart_catalog.objects.is_empty()
+
+    // Step ticks 2, 3, 4 -> SmartObject lease (claimed tick 1, leaseTicks=3 -> expires tick 4) expires automatically!
+    assert run.step() is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.step() is .Ok(_)
+    let t4 = world.PluginTick.at(4u32, 7u32, -10.0f32)
+    let .Ok(sum4) = world.PluginSet.query(run.plugins, "npc", "smartObjects", "{}", t4, flat_t, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert sum4.contains("\"activeLeases\":0")
+}
