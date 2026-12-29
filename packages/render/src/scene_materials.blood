@@ -246,6 +246,7 @@ pub fn Painter.write_custom_materials(t: Painter, mut out: std.json.Writer) {
 /// Of the lists, what each master draws in this picture and in its shadow maps.
 priv fn SceneMaterials.wants(w: SceneMaterials, lists: InstanceLists, ids: bool) -> Vec<u32> {
     let needs = Vec.filled<u32>(w.programs.active.len(), 0u32)
+    if w.table.terrain_master != 0u32 { w.programs.want(mut needs, w.table.terrain_master, NEED_GROUND) }
     for r in w.ranges { w.programs.want_range(mut needs, r, MaterialWish { noting: w.noting, ids }) }
     for d in lists.clear_ones.draws { if d.master != 0u32 { w.programs.want_blend(mut needs, d.master, d.unlit, MaterialWish { ids }) } }
     for d in lists.surface_layers.draws { w.programs.want(mut needs, d.master, NEED_LAYER) }
@@ -483,6 +484,23 @@ fn SceneModels.light_surfaces(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, 
         m.draw_span(mut e, layers, [i, i + 1u64])
     })
     thin.record_light(mut e)
+}
+
+/// The ground and what is built on it, by the program of the ground's own material. False without one, and
+/// then nothing is drawn. Copies of props stay with the ordinary program.
+fn SceneModels.draw_own_ground(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, s: Scenery) -> bool {
+    if m.wear.is_empty() || m.wear[0u64].table.terrain_master == 0u32 { return false }
+    let w: view SceneMaterials = m.wear[0u64]
+    if !w.shown.bind(mut e, w.programs, w.table.terrain_master, .Ground) { return false }
+    s.draw_land(mut e, s.runs.view_of())
+    true
+}
+
+/// The surfaces of the scenery, each by its program.
+fn Painter.draw_scenery(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    let own = !t.scene.is_empty() && t.scene[0u64].draw_own_ground(mut e, t.scenery)
+    let left = if own { 0u64 } else { t.scenery.runs.len() }
+    t.scenery.draw(mut e, t.surfaces.scenery, t.surfaces.scenery_group, t.scenery.runs.view_of()[0u64..left])
 }
 
 /// Draws those that are lit where they stand, and shades all others.

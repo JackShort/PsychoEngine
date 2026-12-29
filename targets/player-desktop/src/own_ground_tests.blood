@@ -1,0 +1,100 @@
+namespace pe_player_desktop
+
+/// A flat ground that wears an instance of a material with code, which glows green, under a camera that
+/// looks down on it.
+priv fn own_ground_project(dir: str, entities: str) -> Result<(), str> needs { std.sys.Fs } {
+    let game = "{\"schema\":1,\"id\":\"own-ground\",\"name\":\"Own ground\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#8a4020\",\"surfaces\":{\"ground\":{\"material\":\"paint-green\",\"meters\":2}}}}"
+    let camera = "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,6,6]},\"Camera\":{\"target\":[0,0,0],\"fov\":45}}}"
+    pt_test_write_project(dir, game, "{\"schema\":1,\"scene\":\"main\",\"entities\":[${camera}${entities}]}")?
+    let texts: [(str, str); 2] = [
+        ("materials/paint", "{\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ff0000\"},\"strength\":{\"kind\":\"scalar\",\"default\":2}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\"}"),
+        ("material-instances/paint-green", "{\"parent\":\"paint\",\"params\":{\"tone\":\"#00ff00\",\"strength\":1}}"),
+    ]
+    for folder in ["materials", "material-instances"] { std.sys.Fs.make_dir_all("${dir}/${folder}") catch { _ => return .Err("no folder ${folder}") } }
+    for one in texts { std.sys.Fs.write("${dir}/${one.0}.json", std.bytes.of_str(one.1)) catch { _ => return .Err("could not write ${one.0}") } }
+    .Ok(())
+}
+
+priv const OWN_GROUND_SIZE: [u32; 2] = [320u32, 180u32]
+/// Where the ground shows in every scene, and where the box stands
+priv const BARE_GROUND: [u32; 2] = [60u32, 100u32]
+priv const BOX_ON_GROUND: [u32; 2] = [160u32, 90u32]
+
+/// The colour of a live picture at a place.
+priv fn own_ground_live(mut b: NativeGpuBackend, dir: str, places: [[u32; 2]]) -> Result<Vec<[u8; 3]>, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let read = read_folder(dir)
+    for issue in read.issues { return .Err("${issue.path}: ${issue.message}") }
+    let cooked = art.cook_scene(read.project, pe_codec.SortedMap.new<Result<Vec<u8>, str>>()) catch { e => return .Err("${e}") }
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", b.texture_format())?
+    let files = art.PackFiles.new(move manifest)
+    defer { art.PackFiles.close(move files) }
+    let (_, limits) = b.level(pack.project)
+    let seen = b.view_stage(move pack, mut files, OWN_GROUND_SIZE, .Standard, limits, StillOptions { warmup: 4u32 })?
+    let out: Vec<[u8; 3]> = []
+    for at in places {
+        let i = (at[1u64].to_u64() * OWN_GROUND_SIZE[0u64].to_u64() + at[0u64].to_u64()) * 4u64
+        out.push([seen.rgba[i], seen.rgba[i + 1u64], seen.rgba[i + 2u64]])
+    }
+    .Ok(out)
+}
+
+priv fn glows_green(c: [u8; 3]) -> bool { c[1u64] > 120u8 && c[1u64] / 2u8 > c[0u64] && c[1u64] / 2u8 > c[2u64] }
+
+test "a ground wears a material with code, live with and without a model, and in a path trace" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Env.Snapshot,
+        std.sys.Threads.Live,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let dir = "/tmp/pe-test-own-ground"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let b = NativeGpuBackend.open_headless(OWN_GROUND_SIZE[0u64], OWN_GROUND_SIZE[1u64], .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let box = ",{\"id\":\"box\",\"name\":\"box\",\"components\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,1,1.5],\"roughness\":1,\"color\":\"#0000ff\",\"emission\":1}}}"
+        for (name, entities) in [("bare", ""), ("model", box)] {
+            assert own_ground_project("${dir}/${name}", entities) is .Ok(_)
+            let seen = match own_ground_live(mut b, "${dir}/${name}", [BARE_GROUND, BOX_ON_GROUND]) {
+                .Ok(all) => move all
+                .Err(why) => { std.sys.Stdio.eprintln("live picture of ${name}: ${why}"); assert false; return }
+            }
+            for c in seen { std.sys.Stdio.eprintln("[own ground] ${name}: ${c[0u64]} ${c[1u64]} ${c[2u64]}") }
+            assert glows_green(seen[0u64])
+            // What stands on it keeps its own look.
+            assert glows_green(seen[1u64]) == (name == "bare")
+        }
+
+        let read = read_folder("${dir}/model")
+        let library: Option<world.MaterialLibrary> = .Some(move read.library)
+        let project = move read.project
+        let (picture, limits, _lacks) = opening_picture("${dir}/model", project, b, .Standard, OWN_GROUND_SIZE[0u64], OWN_GROUND_SIZE[1u64], .None, library)
+        let air = pe_render.FirstAir.of(project, b.largest_binding(), false)
+        let ask = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 16u32, bounces: 0u32, seed: 5u32, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let out = match gpu_path_trace_scene(mut b, picture, project, library, limits, move air, ask, [], .None) {
+            .Ok(o) => move o
+            .Err(why) => { std.sys.Stdio.eprintln("trace of the ground: ${why}"); assert false; return }
+        }
+        assert out.validation_errors == 0u32
+        let at: Vec<[f32; 2]> = [
+            [(p[0u64].to_f32() + 0.5f32) / OWN_GROUND_SIZE[0u64].to_f32(), (p[1u64].to_f32() + 0.5f32) / OWN_GROUND_SIZE[1u64].to_f32()] for p in [BARE_GROUND, BOX_ON_GROUND]
+        ]
+        let seen = pe_render.sample_path_points(out.sums.view_of(), OWN_GROUND_SIZE, out.samples, at.view_of())
+        let (ground, on_it) = (seen[0u64].rgb, seen[1u64].rgb)
+        std.sys.Stdio.eprintln("[own ground] traced: ${ground[0u64]} ${ground[1u64]} ${ground[2u64]}, the box ${on_it[0u64]} ${on_it[1u64]} ${on_it[2u64]}")
+        let near = |a: f64, b: f64| -> bool { std.f64.abs(a - b) < 0.03 }
+        assert near(ground[0u64], 0.0) && near(ground[1u64], 1.0) && near(ground[2u64], 0.0)
+        assert near(on_it[0u64], 0.0) && near(on_it[1u64], 0.0) && near(on_it[2u64], 1.0)
+    }
+}
