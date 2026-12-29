@@ -19,15 +19,34 @@ esac
 export ENGINE_HOME="${ENGINE_HOME:-$home_native}"
 
 # Use the Venom that this branch names, unless the caller chose one.
-venom_name=$(sed -n 's/^name=//p' "$home/scripts/venom.pin" | tr -d '\r')
+venom_name=""
+venom_wants=""
+while IFS='=' read -r key value || [ -n "$key" ]; do
+  value=${value%[[:cntrl:]]} # Windows ends lines with one more
+  case "$key" in
+    name) venom_name=$value ;;
+    compiler) venom_wants=$value ;;
+  esac
+done < "$home/scripts/venom.pin"
 toolchain=$HOME/.blood/toolchains/$venom_name
 if [ "$is_win" -eq 1 ]; then
   toolchain_native=$(cygpath -m "$toolchain")
 else
   toolchain_native=$toolchain
 fi
-if [ -z "${VENOM_BIN:-}${BLOOD_STD_STORE:-}" ] && [ ! -d "$toolchain/std-store" ]; then
-  echo "with-env: $venom_name is not installed. Run scripts/get-venom.sh once (about a minute)." >&2
+if [ -z "${VENOM_BIN:-}${BLOOD_STD_STORE:-}" ]; then
+  if [ ! -d "$toolchain/std-store" ]; then
+    echo "with-env: $venom_name is not installed. Run scripts/get-venom.sh once (about a minute)." >&2
+  else
+    # The same name can hold another compiler. scripts/get-venom.sh compares them alike.
+    venom_has=""
+    if [ -f "$toolchain/compiler" ]; then read -r venom_has < "$toolchain/compiler" || true; fi
+    venom_has=${venom_has%[[:cntrl:]]}
+    if [ "$venom_has" != "$venom_wants" ]; then
+      echo "with-env: $toolchain is another Venom: its compiler is ${venom_has:-not named}, and scripts/venom.pin wants $venom_wants.
+Rename or delete that folder, then run scripts/get-venom.sh again to install the right one." >&2
+    fi
+  fi
 fi
 export VENOM_BIN="${VENOM_BIN:-$toolchain_native/venom$exe}"
 export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$toolchain_native/std-store}"
