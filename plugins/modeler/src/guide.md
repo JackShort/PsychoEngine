@@ -1,4 +1,6 @@
-# Modelling guide
+# PsychoEngine Modeler
+
+Make a model with `model.build`, then check its shape, dimensions and materials with `model.inspect`. For geometry computed by a script, use `model.mesh` (see `pe guide "model levels"`). For existing asset files, read `pe guide models`.
 
 `model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
