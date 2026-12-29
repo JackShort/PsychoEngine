@@ -2957,6 +2957,7 @@ priv fn open_window_graphics(
     ray_switch: pe_render.RaySwitch, root: str, project: world.Project,
     a: Option<view world.Arcade>, size: [u32; 2], profile: Option<str>,
     pretend_mib: Option<u32>, scripted: bool, planar: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
 ) -> Result<OpenedBackend, str> needs {
     std.sys.Fs, std.sys.Threads, std.sys.Env, std.sys.Process, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw,
     pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc,
@@ -2979,7 +2980,7 @@ priv fn open_window_graphics(
             continue
         }
         b.launch.device = std.perf.now_ns()
-        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted, planar) {
+        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted, planar, plugins) {
             .Ok(value) => move value
             .Err(why) => {
                 b.close()
@@ -3015,6 +3016,7 @@ priv fn LiveWindowPicture.open_sealed(
     profile: Option<str>,
     pretend_mib: Option<u32>,
     scripted: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
 ) -> Result<OpenedWindowPicture,str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let LiveSealedScene { manifest, pack, level } = move prepared
     let rp = resolve_desktop_pools(backend, pack.project, profile, scripted)
@@ -3030,7 +3032,7 @@ priv fn LiveWindowPicture.open_sealed(
         notes: backend.material_notes(),
     }
     let pack_lacks = issue_lines(pack.issues)
-    match move ShownScene.open_stage(mut keeper, move pack, a, move opts) {
+    match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
         .Ok(scene) => {
             scene.mesh_tracing_enabled = mt_enabled
             scene.mesh_tracing_scene_json = move mt_scene_json
@@ -3070,12 +3072,15 @@ priv fn LiveWindowPicture.reload_live(
     let active: Option<view world.Arcade> = match session.run {
         .Some(r) => .Some(r.state.play), .None => .None
     }
+    let plugins_opt: Option<view pe_stock.DesktopPluginSet> = match session.run {
+        .Some(r) => .Some(r.plugins), .None => .None
+    }
     let profile = session.settings.profile()
     let pretend = shown.pools.pretend_mib
     let rebuilt = match move staged {
         .Some(pack) => {
             let .Some(a) = active else { return .Err("No active game for the new scene") }
-            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted)?
+            LiveWindowPicture.open_sealed(move pack,mut backend,a,size,profile,pretend,scripted,plugins_opt)?
         }
         .None => {
             let proj = match session.run {
@@ -3085,7 +3090,7 @@ priv fn LiveWindowPicture.reload_live(
                 }
                 .None => project.clone_project()
             }
-            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted,session.ui.surface.package.config.plane is .Some(_))?
+            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted,session.ui.surface.package.config.plane is .Some(_),plugins_opt)?
         }
     }
     let OpenedWindowPicture { picture: next_pic, lacks: _ } = move rebuilt
@@ -3108,6 +3113,7 @@ priv fn LiveWindowPicture.open_project(
     pretend_mib: Option<u32>,
     scripted: bool,
     planar: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
 ) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, std.sys.Threads, pe.ffi.wgpu.WgpuRaw } {
     let active_level = desktop_active_level_id(project, a_opt)
     if planar {
@@ -3132,7 +3138,7 @@ priv fn LiveWindowPicture.open_project(
         let sealed_err = ""
         match move prepare_live_sealed_scene(root, project, a_opt, backend.texture_format()) {
             .Ok(prepared) => {
-                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, profile, pretend_mib, scripted) {
+                match move LiveWindowPicture.open_sealed(move prepared, mut backend, a, size, profile, pretend_mib, scripted, plugins) {
                     .Ok(opened) => return .Ok(move opened)
                     .Err(why) => sealed_err = why
                 }
@@ -3189,7 +3195,7 @@ priv fn LiveWindowPicture.open_project(
                     pages: .Some(rp.live.geometry_budget),
                     notes: backend.material_notes(),
                 }
-                match move ShownScene.open_stage(mut keeper, move pack, a, move opts) {
+                match move ShownScene.open_stage(mut keeper, move pack, a, move opts, plugins) {
                     .Ok(scene) => {
                         scene.mesh_tracing_enabled = mt_enabled
                         scene.mesh_tracing_scene_json = move mt_scene_json
@@ -3591,11 +3597,12 @@ needs {
     let ray_switch = pe_render.RaySwitch.read(std.sys.Env.var("PSYCHOENGINE_RAY_QUERY"))
     let size = picture_size(window.seen)
     let arcade_opt: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+    let plugins_opt: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
     let window_ready = std.perf.now_ns()
     let installed = match move open_window_graphics(
         BackendChoices.read(window.surface.kind), window.surface, ray_switch, root, project_copy,
         arcade_opt, size, session.settings.profile(), cli.graphics_memory_mib, !(cli.script is .None),
-        session.ui.surface.package.config.plane is .Some(_),
+        session.ui.surface.package.config.plane is .Some(_), plugins_opt,
     ) {
         .Ok(value) => move value
         .Err(e) => {
@@ -3978,7 +3985,8 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
+                let plugins_op: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
+                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: op_lacks } = move rebuilt
                         for li in 0u64..op_lacks.len() {
@@ -4128,7 +4136,8 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
+                let plugins_lvl: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
+                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_lvl) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: lvl_lacks } = move rebuilt
                         for li in 0u64..lvl_lacks.len() {

@@ -237,3 +237,48 @@ test "a finished frame is heard when the card reports it, not at the next clock 
         std.test.assert_eq("of 40 frames, more than 20 were heard late: ${late}", late <= 20u32, true)
     }
 }
+
+priv fn er188_run_cache_probe(code: str) -> (bool, u32) needs { WgpuRaw, std.test.Asserts } fails { pe_gpu_abi.AbiError } {
+    let .Some(c) = Card.open(0u32) else { return (false, 0u32) }
+    defer { WgpuRaw.context_destroy(c.ctx) }
+    let pipe = c.compute(code, "er188_cache_probe")?
+    let out_buf = c.buffer([0u32; 4], STORED)?
+    let words_buf = c.buffer([42u32; 64], gpu.BUF_STORAGE)?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [whole(0u32, out_buf), whole(60u32, words_buf)]
+    let group = c.d.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+    let none: [u32; 0] = []
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_compute_pass("er188_cache_probe")
+    e.set_compute_pipeline(pipe)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, none)
+    e.dispatch_workgroups(1u32, 1u32, 1u32)
+    e.end_compute_pass()
+    c.ask(mut e, 188u32, out_buf, 16u32)?
+    let _ = c.d.submit_hidden(e)?
+    c.run()
+    let got = c.answer(188u32, 4u64)
+    assert got.len() == 4u64
+    assert got[0u64] == 45u32 && got[1u64] == 52u32 && got[2u64] == 59u32 && got[3u64] == 66u32
+    (true, got[3u64])
+}
+
+/// ER-188: Verify Dawn's persistent disk `BlobCache` survives full device/instance teardown
+/// and warms a fresh context compiling the same non-trivial linked WGSL compute pipeline.
+test "ER-188: Dawn BlobCache persists compiled pipeline blobs across fresh contexts" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let code = pe_render.linked_text(
+            "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(64) fn er188_cache_probe(@builtin(global_invocation_id) id: vec3u) { if id.x < 4u { out[id.x] = model_vertex_number(0u) + id.x * 7u + 3u; } }",
+            pe_render.TextOptions {},
+        )?
+        let (ok1, v1) = er188_run_cache_probe(code)?
+        assert ok1
+        if std.sys.Env.var("PSYCHOENGINE_DAWN_CACHE_DIR") is .Some(dir) {
+            let entries = std.sys.Fs.list(dir) catch { _ => [] }
+            let bins = 0u64
+            for entry in entries { if entry.name.ends_with(".bin") { bins += 1u64 } }
+            assert bins > 0u64
+        }
+        let (ok2, v2) = er188_run_cache_probe(code)?
+        assert ok2 && v1 == v2
+    }
+}

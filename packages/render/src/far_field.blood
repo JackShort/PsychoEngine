@@ -2677,6 +2677,37 @@ priv fn far_world_phase(origin: world.CellCoord, cell_size: u32) -> [f32; 3] {
     [rem(wx), rem(wy), rem(wz)]
 }
 
+/// Precompiles `FarFieldGpu`, `FarFieldPipelines`, `StandBaker`, `StandLayouts`, and
+/// `StandPipelines` upfront during streamed-world open so neither the first far-field frame,
+/// nor a lamp visibility transition, nor the first distant stand-in cell compiles mid-flight (ER-238).
+fn Painter.ensure_far_field_programs(mut t: Painter, mut k: Keeper, lit: bool) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if t.extras.far_field.gpu is .None {
+        t.extras.far_field.gpu = .Some(FarFieldGpu.create(mut k)?)
+    }
+    let formats = t.signals.formats()
+    let fsig = far_format_sig(formats)
+    let need_pipes = match t.extras.far_field.pipes {
+        .Some(p) => p.format_sig != fsig || (lit && !p.lit)
+        .None => true
+    }
+    if need_pipes {
+        t.extras.far_field.pipes = .Some(FarFieldPipelines.create(mut k, t.extras.plugin_layout, formats, lit)?)
+    }
+    if t.extras.far_field.stands.is_empty() {
+        t.extras.far_field.stands.push(StandField.precompiled(mut k)?)
+    } else {
+        t.extras.far_field.stands[0u64].precompile_baker(mut k)?
+    }
+    let .Some(pipes) = t.extras.far_field.pipes else { return }
+    let shadows: Option<pe_gpu_abi.Buffer> = match t.extras.far_field.gpu {
+        .Some(g) => .Some(g.shadow_views)
+        .None => .None
+    }
+    if shadows is .Some(shadow_views) {
+        t.extras.far_field.stands[0u64].ensure_programs(mut k, t.extras.plugin_layout, pipes.own_layout, formats, pipes.lit, shadow_views)?
+    }
+}
+
 /// Ensures `FarFieldPipelines`, `@group(1)` bind group, and the 8960-byte `U` uniform buffer are
 /// up to date for the current `FrameBlock` (`origin/main:crates/render/src/far_field.rs::draw`).
 fn Painter.prepare_far_field_frame(mut t: Painter, mut k: Keeper, f: FrameBlock) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {

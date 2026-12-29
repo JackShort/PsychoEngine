@@ -238,6 +238,7 @@ pub fn ShownScene.open_stage(
     move pack: pe_stage.ScenePack,
     a: world.Arcade,
     move options: pe_stage.SceneOptions,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
 ) -> Result<ShownScene, str> {
     let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     options.retain_arm = true
@@ -245,8 +246,15 @@ pub fn ShownScene.open_stage(
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(options.tier.is_compact(), move shoreline)
     let running = pe_stage.RunningScene.open(mut k, move pack, a, move options)?
+    // Prewarm every built-in forward surface variant (opaque + transparent/glass) authored anywhere
+    // in the scene so startup `overlap_pipelines()` compiles them in parallel instead of stalling
+    // Frame 1 or mid-flight camera turns (ER-188, ER-238).
+    let authored_surfaces = running.painter.authored_surface_kinds()
+    running.painter.admit_opening_surfaces(mut k, authored_surfaces) catch {
+        e => return .Err("opening scene surfaces could not be prepared: ${e}")
+    }
     let effects = DesktopEffects {}
-    effects.precompile(mut k, running.painter, destruction)?
+    effects.precompile(mut k, running.painter, running.picture, destruction, plugins)?
     // Clear initial `options.pages` once `ModelPages` has opened so `SceneModels.stream` does not
     // re-invoke `retarget()` on every subsequent frame.
     running.options.pages = .None

@@ -518,14 +518,12 @@ fn Painter.widen_forward_features(mut t: Painter, mut k: Keeper, features: u32) 
     }
 }
 
-/// Precompiles the distant-model impostor baker (`StandBaker`) and shared `StandLayouts`
-/// when opening a streamed world so the first distant stand-in bake compiles zero pipelines.
-pub fn Painter.precompile_far_stands(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
-    if t.extras.far_field.stands.is_empty() {
-        t.extras.far_field.stands.push(StandField.precompiled(mut k)?)
-    } else {
-        t.extras.far_field.stands[0u64].precompile_baker(mut k)?
-    }
+/// Precompiles the distant-world `FarFieldPipelines`, `StandBaker`, `StandLayouts`, and
+/// `StandPipelines` when opening a streamed world so the first distant terrain/proxy/stand-in
+/// draw and lamp transitions compile zero pipelines mid-flight (ER-238).
+pub fn Painter.precompile_far_stands(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let lit = (t.surfaces.absent & FWD_ABSENT_LAMPS) == 0u32
+    t.ensure_far_field_programs(mut k, lit)?
 }
 
 /// Attaches a `SceneLamps` driver (flicker, sway, IES profiles, emissive ordering, streamed cells)
@@ -543,7 +541,6 @@ pub fn Painter.attach_lamps(
     let declared = lamps.declared_features(streamed_tables)
     let settled = lamps.settled()
     let want_faces = std.num.max(t.light.lamps.shadows.plan.faces, lamps.shadow_faces(streamed_tables))
-    if streamed_tables { t.precompile_far_stands(mut k)? }
     if want_faces > t.light.lamps.shadows.plan.faces {
         let new_plan = LampPlan.new(move settled, LampBudget.new(tier), want_faces)
         t.light.lamps.shadows = LampShadows.new(mut k, move new_plan, profiles, tier)?
@@ -589,6 +586,7 @@ pub fn Painter.attach_lamps(
     t.extras.lamps.sampled_this_frame = false
     if need_rebind { t.rebind_lamp_resources(mut k)? }
     if (t.surfaces.absent & declared) != 0u32 { t.widen_forward_features(mut k, declared)? }
+    if streamed_tables { t.precompile_far_stands(mut k)? }
 }
 
 /// Convenience helper: extracts all lamps and IES profiles from a `world.Project` and attaches them.

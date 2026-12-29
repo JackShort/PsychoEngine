@@ -116,6 +116,38 @@ pub fn SceneCast.opening_programs(c: SceneCast, entities: [world.Entity]) -> Sur
     wanted
 }
 
+/// Every built-in forward surface kind (`Solid`, `Deep`, `Living`, `Hair`, `Coat`, `Sheer`,
+/// `Blend`) authored across all actors in the active scene, regardless of opening camera frustum.
+/// Admitting this set during scene open eliminates Frame-1 and camera-turn pipeline stalls (ER-238).
+pub fn Painter.authored_surface_kinds(t: Painter) -> SurfaceKindSet {
+    let wanted = SurfaceKindSet.empty()
+    if t.scene.is_empty() { return wanted }
+    let groups: view Vec<ActorGroup> = t.scene[0u64].lists.groups
+    for gi in 0u64..groups.len() {
+        let actors: view Vec<SceneActor> = groups[gi].actors
+        for ai in 0u64..actors.len() {
+            let parts: view Vec<ActorPart> = actors[ai].parts
+            for pi in 0u64..parts.len() {
+                if parts[pi].shadow_only { continue }
+                let paints: view Vec<PiecePaint> = parts[pi].paints
+                for ki in 0u64..paints.len() {
+                    let paint: view PiecePaint = paints[ki]
+                    if paint.custom[0u64] != 0u32 || paint.cutoff > 1.0f32 { continue }
+                    let opacity = paint.fades(1.0f32)
+                    if opacity <= 0.0f32 { continue }
+                    let clear = paint.blend || opacity < 0.9999f32 || paint.transmission > 0.0f32
+                    if clear {
+                        wanted.add(SURFACE_KIND_ALL[5u64 + clear_program(paint.program)], true)
+                    } else if paint.program.to_u64() < 5u64 {
+                        wanted.add(SURFACE_KIND_ALL[paint.program.to_u64()], true)
+                    }
+                }
+            }
+        }
+    }
+    wanted
+}
+
 /// Use the same specialization and cache as drawing and background compilation.
 /// Ensures `PainterClear` blur/filter state and opening/driven-actor fade `ClearProgram`
 /// entries are initialized with `t.surfaces.absent` so the first fade frame compiles nothing.
@@ -181,4 +213,40 @@ test "er238: next_surface_program prioritizes Sheer and Blend ahead of unused op
     t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Blend))?
     assert t.scene[0u64].clear[1u64] is .Some(c1) && c1.group is .Some(_) && c1.behind is .Some(_)
     assert t.next_surface_program(true, true) == .Some(1u32)
+}
+
+test "er238: authored_surface_kinds discovers off-camera opaque and clear materials and prevents mid-flight compiles" {
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let solid = Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.5f32, -3.0f32)), tag: 1u32, look: Look {} }
+    let coat_look = Look { program: .Coat }
+    let coat_behind = Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.5f32, 15.0f32)), tag: 2u32, look: coat_look }
+    let glass_look = Look { blend: true, transmission: 0.8f32, program: .Coat }
+    let glass_behind = Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(2.0f32, 0.5f32, 15.0f32)), tag: 3u32, look: glass_look }
+    let sheer_look = Look { opacity: 0.5f32, blend: true }
+    let sheer_behind = Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(-2.0f32, 0.5f32, 15.0f32)), tag: 4u32, look: sheer_look }
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32, display: [pe_math.Vec4.zero(); 5], weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32, land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+        }
+        scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [solid, coat_behind, glass_behind, sheer_behind] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    let authored = t.authored_surface_kinds()
+    assert authored.has(.Solid) && authored.has(.Coat) && authored.has(.Sheer) && authored.has(.Blend)
+    assert !authored.has(.Deep) && !authored.has(.Living) && !authored.has(.Hair)
+    t.admit_opening_surfaces(mut k, authored)?
+    // Opening frame + 180-degree camera turn must compile zero forward or clear pipelines.
+    let before = count_pipeline_ops(k.dev)
+    let _ = t.draw(mut k, p, Onset {})?
+    p.lens = Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 20.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+    let _ = t.draw(mut k, p, Onset {})?
+    assert count_pipeline_ops(k.dev) == before
 }

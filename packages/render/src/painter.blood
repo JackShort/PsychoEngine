@@ -1979,10 +1979,23 @@ test "er238: ThinSurfaces builds eagerly on wear_scene_materials for deferred ma
     let _ = lib.masters.insert("stone", move m)
     t.take_materials(mut k, lib, "", MaterialSetup {})?
     assert !t.scene[0u64].wear.is_empty() && !t.scene[0u64].wear[0u64].thin.is_empty()
-    // Attaching streamed lamps precompiles StandBaker + widens absent bits before frame 0.
+    // Attaching streamed lamps precompiles FarFieldPipelines, StandBaker, StandPipelines + widens absent bits before frame 0.
     t.attach_lamps(mut k, SceneLamps.new([], ProfileSet.none(), true), [], .Standard, true)?
     assert (t.surfaces.absent & (FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH)) == 0u32
+    assert t.extras.far_field.gpu is .Some(_)
+    assert t.extras.far_field.pipes is .Some(fp) && fp.lit
     assert !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].baker is .Some(_)
+    assert t.extras.far_field.stands[0u64].programs is .Some(_)
+    // Turning far-field reach on and transitioning from 0 -> 4 visible lamps compiles zero mid-flight pipelines.
+    t.extras.far_field.reach = 500.0f32
+    let before = count_pipeline_ops(k.dev)
+    let f0 = FrameBlock.new()
+    t.prepare_far_field_frame(mut k, f0)?
+    assert count_pipeline_ops(k.dev) == before
+    let f1 = FrameBlock.new()
+    f1.words(OFF_FRAME_COUNTS, [0u32, 0u32, 4u32, 1u32])
+    t.prepare_far_field_frame(mut k, f1)?
+    assert count_pipeline_ops(k.dev) == before
 }
 
 test "Painter.reset_capture resets frame, temporal, and bounced-light settle state" {
