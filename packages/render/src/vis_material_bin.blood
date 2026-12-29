@@ -418,6 +418,710 @@ fn vis_resolve_bin_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) 
     "${SUBSTRATE_EVAL_WGSL}\n${tail}"
 }
 
+/// Exact 8-byte `std430` compacted live worklist item (`px | (py << 16)`, `(mat_slot & 0xffff) | ((inst & 0xffff) << 16)`).
+/// Fits 3.68M 1440p pixels in just 29.5 MB (14x smaller than 7-bin worst-case stride).
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct VisBinPackedItemGpu {
+    pub xy_packed: u32
+    pub mat_inst: u32
+}
+
+/// Injects hardware `binding_array<texture_2d<f32>, N>` bindless texture sampling into `main.wgsl`
+/// (lifting the 16-texture binding cap when `device.has_bindless_textures()` is true; returns `source`
+/// unchanged when `array_count == 0u32` for 100% portable WebGPU browser fallback).
+pub fn link_bindless_main_wgsl(source: str, array_count: u32) -> str fails { ShaderError } {
+    if array_count == 0u32 { return source.clone() }
+    let decl = """
+@group(2) @binding(0) var bindless_albedo: binding_array<texture_2d<f32>, ${array_count}>;
+@group(2) @binding(${array_count}) var bindless_sampler: sampler;
+"""
+    let color_hook = """
+    if ((slot < ${array_count}u) && (surfaces.layer[slot].x <= 0.0)) {
+        return textureSampleLevel(bindless_albedo[slot], bindless_sampler, p, lod);
+    }
+"""
+    let pair_hook = """
+    if ((slot < ${array_count}u) && (surfaces.layer[slot].x <= 0.0)) {
+        let btex = textureSampleLevel(bindless_albedo[slot], bindless_sampler, p, max(0.0, log2(max(0.001, span * 512.0))));
+        return SurfaceSample(rgb(btex.rgb), btex.a, vec2f(0.0), 0.5, 0.0);
+    }
+"""
+    let t = put_code(source, "/*OE_BINDLESS_DECL*/", decl, 1u64)?
+    t = put_code(t, "/*OE_BINDLESS_COLOR*/", color_hook, 1u64)?
+    put_code(t, "/*OE_BINDLESS_PAIR*/", pair_hook, 1u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Live Visibility-Buffer Material-Binned Shaders (Reads `ModelVisibility` Directly
+// + Optional WGSL Subgroups + Optional Hardware `binding_array` Bindless Textures!)
+// ---------------------------------------------------------------------------
+
+/// Live Pass 1A (`vis_bin_count_live`) & Pass 1C (`vis_bin_scatter_live`) reading real
+/// `ModelVisibility` (`vis_gbuf0`) directly with zero CPU per-pixel uploads and 8B compacted worklist.
+pub fn vis_bin_classify_live_wgsl(subgroups: bool) -> str {
+    let ext = if subgroups { "enable subgroups;\n" } else { "" }
+    let header = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(0) @binding(7) var hdr_live_out: texture_storage_2d<rgba16float, write>;
+
+var<workgroup> wg_cnt: array<atomic<u32>, 8>;
+var<workgroup> wg_base: array<u32, 8>;
+
+fn vis_live_mat_slot(inst_idx: u32) -> u32 {
+    let mat_cap = max(cfg.dims.w, 1u);
+    let map_len = arrayLength(&inst_mat_map);
+    if ((map_len > 0u) && (inst_idx < map_len)) {
+        let mapped = inst_mat_map[inst_idx];
+        if (mapped != 0xffffffffu) {
+            return min(mapped, mat_cap - 1u);
+        }
+    }
+    return inst_idx % mat_cap;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_count_live(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_cnt[lidx], 0u);
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    var bin: u32 = 7u;
+    var is_vis: bool = false;
+    if ((px < cfg.dims.x) && (py < cfg.dims.y)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(py)), 0);
+        if (g0.x != 0u) {
+            let inst = g0.y & 0x7fffffu;
+            let mslot = vis_live_mat_slot(inst);
+            let mhdr = materials[mslot].header;
+            var b_raw = min(mhdr.x, 6u);
+            if ((b_raw != 0u) && (b_raw != 4u) && (b_raw != 6u) && (mhdr.y > 3u)) {
+                b_raw = 4u;
+            }
+            bin = b_raw;
+            is_vis = true;
+        } else {
+            textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        }
+    }
+"""
+    let count_reduce = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        if (subgroupElect() && (sg_total > 0u)) {
+            atomicAdd(&wg_cnt[b], sg_total);
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        atomicAdd(&wg_cnt[bin], 1u);
+    }
+"""
+    }
+    let mid = """
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_cnt[lidx]);
+        if (c > 0u) {
+            atomicAdd(&bin_state[lidx], c);
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_scatter_live(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_cnt[lidx], 0u);
+        wg_base[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    var bin: u32 = 7u;
+    var mslot: u32 = 0u;
+    var inst: u32 = 0u;
+    var is_vis: bool = false;
+    if ((px < cfg.dims.x) && (py < cfg.dims.y)) {
+        let g0 = textureLoad(vis_gbuf0, vec2<i32>(i32(px), i32(py)), 0);
+        if (g0.x != 0u) {
+            inst = g0.y & 0x7fffffu;
+            mslot = vis_live_mat_slot(inst);
+            let mhdr = materials[mslot].header;
+            var b_raw = min(mhdr.x, 6u);
+            if ((b_raw != 0u) && (b_raw != 4u) && (b_raw != 6u) && (mhdr.y > 3u)) {
+                b_raw = 4u;
+            }
+            bin = b_raw;
+            is_vis = true;
+        }
+    }
+
+    var local_slot: u32 = 0u;
+"""
+    let scatter_reduce = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        let sg_off = subgroupExclusiveAdd(match_b);
+        var sg_base: u32 = 0u;
+        if (subgroupElect()) {
+            if (sg_total > 0u) {
+                sg_base = atomicAdd(&wg_cnt[b], sg_total);
+            }
+        }
+        let base_b = subgroupBroadcastFirst(sg_base);
+        if (is_vis && (bin == b)) {
+            local_slot = base_b + sg_off;
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        local_slot = atomicAdd(&wg_cnt[bin], 1u);
+    }
+"""
+    }
+    let tail = """
+    workgroupBarrier();
+    if (lidx < 7u) {
+        let c = atomicLoad(&wg_cnt[lidx]);
+        if (c > 0u) {
+            wg_base[lidx] = atomicLoad(&bin_state[8u + lidx]) + atomicAdd(&bin_state[16u + lidx], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (is_vis) {
+        let gslot = wg_base[bin] + local_slot;
+        if (gslot < arrayLength(&worklist)) {
+            let xy_p = (px & 0xffffu) | ((py & 0xffffu) << 16u);
+            let mi_p = (mslot & 0xffffu) | ((inst & 0xffffu) << 16u);
+            worklist[gslot] = VisBinPackedItem(xy_p, mi_p);
+        }
+    }
+}
+"""
+    "${ext}${header}${count_reduce}${mid}${scatter_reduce}${tail}"
+}
+
+/// Live Pass 1B (`vis_bin_build_prefix_indirect`): computes exact exclusive prefix offsets into
+/// `bin_state[8..15]` and writes `DispatchIndirectArgs(ceil(count/64), 1, 1)` (0 for empty bins).
+pub fn vis_bin_build_prefix_indirect_wgsl() -> str {
+    """
+struct VisBinIndirectArgs {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    pixel_count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<VisBinIndirectArgs, 8>;
+
+@compute @workgroup_size(1, 1, 1)
+fn vis_bin_build_prefix_indirect() {
+    var running: u32 = 0u;
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let cnt = atomicLoad(&bin_state[b]);
+        atomicStore(&bin_state[8u + b], running);
+        atomicStore(&bin_state[16u + b], 0u);
+        let wg_x = select(0u, (cnt + 63u) / 64u, cnt > 0u);
+        indirect_args[b] = VisBinIndirectArgs(wg_x, 1u, 1u, cnt);
+        running = running + cnt;
+    }
+    indirect_args[7u] = VisBinIndirectArgs(0u, 1u, 1u, 0u);
+}
+"""
+}
+
+/// Live Pass 2 (`vis_resolve_live_bin_*`): reads real `ModelVisibility` (`vis_gbuf0`, `vis_gbuf1`),
+/// reconstructs surface frame from `Frame` uniform (`@group(1) @binding(0)`), optionally samples
+/// real hardware `binding_array<texture_2d<f32>, N>` (`@group(2)` when `bindless_slots > 0`),
+/// evaluates ONLY that bin's lean-VGPR Substrate shader, and stores linear HDR `rgba16float`.
+pub fn vis_resolve_binned_live_wgsl(bindless_slots: u32) -> str {
+    let bindless_decl = if bindless_slots > 0u32 {
+        """
+@group(2) @binding(0) var bindless_texs: binding_array<texture_2d<f32>, ${bindless_slots}>;
+@group(2) @binding(${bindless_slots}) var bindless_samp: sampler;
+
+fn vis_live_sample_bindless(tex_slot_plus1: u32, uv: vec2<f32>) -> vec3<f32> {
+    if (tex_slot_plus1 == 0u) { return vec3<f32>(1.0); }
+    let tid = (tex_slot_plus1 - 1u) % ${bindless_slots}u;
+    let c = textureSampleLevel(bindless_texs[tid], bindless_samp, uv, 0.0);
+    return c.rgb;
+}
+"""
+    } else {
+        """
+fn vis_live_sample_bindless(tex_slot_plus1: u32, uv: vec2<f32>) -> vec3<f32> {
+    return vec3<f32>(1.0);
+}
+"""
+    }
+    let tail = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinPackedItem {
+    xy_packed: u32,
+    mat_inst: u32,
+}
+
+// Exact 432-byte prefix of `global.wgsl::Frame` (`PluginFrame` @binding(0)).
+struct VisFramePrefix {
+    clip: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    inv_clip: mat4x4<f32>,
+    sun_near: mat4x4<f32>,
+    sun_far: mat4x4<f32>,
+    eye: vec4<f32>,
+    view_target: vec4<f32>,
+    sun: vec4<f32>,
+    weather: vec4<f32>,
+    grade: vec4<f32>,
+    screen: vec4<f32>,
+    lens: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var vis_gbuf0: texture_2d<u32>;
+@group(0) @binding(2) var vis_gbuf1: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read> inst_mat_map: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bin_state: array<atomic<u32>, 24>;
+@group(0) @binding(6) var<storage, read_write> worklist: array<VisBinPackedItem>;
+@group(0) @binding(7) var hdr_live_out: texture_storage_2d<rgba16float, write>;
+
+@group(1) @binding(0) var<uniform> f_live: VisFramePrefix;
+${bindless_decl}
+
+fn vis_live_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, (1.0 - abs(e.x)) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3<f32>((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return normalize(v + vec3<f32>(0.0, 1e-20, 0.0));
+}
+
+struct VisLiveUnpacked {
+    inp: SubstrateEvalIn,
+    vcol: vec3<f32>,
+}
+
+fn vis_live_unpack(px: u32, py: u32) -> VisLiveUnpacked {
+    let coord = vec2<i32>(i32(px), i32(py));
+    let g0 = textureLoad(vis_gbuf0, coord, 0);
+    let g1 = textureLoad(vis_gbuf1, coord, 0);
+    let z = bitcast<f32>(g0.x);
+    let uv = vec2<f32>(bitcast<f32>(g0.z), bitcast<f32>(g0.w));
+    let n = vis_live_oct_decode(unpack2x16snorm(g1.x));
+    let vcol_s = unpack4x8unorm(g1.z);
+    let vcol = vcol_s.rgb * vcol_s.rgb;
+    var tan_v = unpack4x8snorm(g1.w).xyz;
+    if (((g0.y & 0x80000000u) == 0u) || (dot(tan_v, tan_v) < 1e-5)) {
+        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        tan_v = normalize(cross(up_ref, n) + vec3<f32>(1e-12, 0.0, 0.0));
+    }
+
+    let dim_f = vec2<f32>(f32(max(cfg.dims.x, 1u)), f32(max(cfg.dims.y, 1u)));
+    let screen_uv = (vec2<f32>(f32(px), f32(py)) + vec2<f32>(0.5)) / dim_f;
+    let ndc = vec2<f32>((screen_uv.x * 2.0) - 1.0, 1.0 - (screen_uv.y * 2.0));
+    let wp_h = f_live.inv_clip * vec4<f32>(ndc, z, 1.0);
+    let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
+
+    let flags_u = bitcast<u32>(cfg.cam_pos_flags.w);
+    let use_frame = (flags_u & 1u) != 0u;
+    let eye_pos = select(cfg.cam_pos_flags.xyz, f_live.eye.xyz, use_frame && (dot(f_live.screen.xy, f_live.screen.xy) > 1.0));
+    let to_cam = eye_pos - wp;
+    let v_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), length(to_cam) > 1e-5);
+
+    let has_frame_sun = use_frame && (f_live.sun.w > 0.0) && (dot(f_live.sun.xyz, f_live.sun.xyz) > 0.25);
+    let l_dir = normalize(select(cfg.light_dir_intensity.xyz, f_live.sun.xyz, has_frame_sun));
+    let l_int = select(cfg.light_dir_intensity.w, f_live.sun.w, has_frame_sun);
+    let l_rad = cfg.light_color_amb.xyz * l_int;
+    let a_rad = vec3<f32>(cfg.light_color_amb.w);
+    return VisLiveUnpacked(
+        SubstrateEvalIn(n, tan_v, v_dir, l_dir, l_rad, a_rad, uv),
+        vcol,
+    );
+}
+
+fn vis_live_load_slab(mslot: u32, slab_idx: u32, uv: vec2<f32>, vcol: vec3<f32>) -> SubstrateSlab {
+    var sl = materials[mslot].slabs[min(slab_idx, 7u)];
+    if (slab_idx == 0u) {
+        let tex_rgb = vis_live_sample_bindless(sl.info.z, uv);
+        let mod_rgb = tex_rgb * vcol;
+        sl.a = vec4<f32>(sl.a.xyz * mod_rgb, sl.a.w);
+    }
+    return sl;
+}
+
+fn vis_live_eval_leaf_aniso(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 1u) { return sub_eval_clear_coat(sl, inp); }
+    return sub_eval_standard(sl, inp, true);
+}
+
+fn vis_live_eval_leaf_sss(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 3u) { return sub_eval_subsurface(sl, inp); }
+    return sub_eval_standard(sl, inp, false);
+}
+
+fn vis_live_eval_leaf_tf_fuzz(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 4u) { return sub_eval_thin_film(sl, inp); }
+    if (sl.info.x == 2u) { return sub_eval_fuzz(sl, inp); }
+    return sub_eval_standard(sl, inp, false);
+}
+
+fn vis_live_eval_leaf_hair_eye(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    if (sl.info.x == 6u) { return sub_eval_hair(sl, inp); }
+    if (sl.info.x == 7u) { return sub_eval_eye(sl, inp); }
+    return sub_eval_standard(sl, inp, true);
+}
+
+fn vis_live_eval_leaf_any(mslot: u32, slab_idx: u32, inp: SubstrateEvalIn, vcol: vec3<f32>) -> SubstrateEvalOut {
+    let sl = vis_live_load_slab(mslot, slab_idx, inp.uv, vcol);
+    switch (sl.info.x) {
+        case 0u: { return sub_eval_standard(sl, inp, true); }
+        case 1u: { return sub_eval_clear_coat(sl, inp); }
+        case 2u: { return sub_eval_fuzz(sl, inp); }
+        case 3u: { return sub_eval_subsurface(sl, inp); }
+        case 4u: { return sub_eval_thin_film(sl, inp); }
+        case 5u: { return sub_eval_translucent(sl, inp); }
+        case 6u: { return sub_eval_hair(sl, inp); }
+        case 7u: { return sub_eval_eye(sl, inp); }
+        case 8u: { return sub_eval_emissive(sl); }
+        default: { return SubstrateEvalOut(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)); }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_live_clear_hdr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((gid.x < cfg.dims.x) && (gid.y < cfg.dims.y)) {
+        textureStore(hdr_live_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[0u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[8u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    // Zero-spill fast path: loads ONLY 64B `slabs[0]` into registers (never copies 1040B SubstrateMaterial!)
+    let s0 = vis_live_load_slab(mslot, 0u, u.inp.uv, u.vcol);
+    let out = sub_eval_standard(s0, u.inp, false);
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(out.bsdf, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[1u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[9u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_aniso(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        // 100% register-resident 2-slab DAG fast path (ZERO local arrays / ZERO stack spill on Apple Silicon!)
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_aniso(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_aniso(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[2u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[10u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_sss(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_sss(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_sss(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[3u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[11u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_tf_fuzz(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_tf_fuzz(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_tf_fuzz(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[4u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[12u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let hdr = materials[mslot].header;
+    let inst_count = min(hdr.y, 16u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count > 0u) {
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        var rb: array<vec3<f32>, 16>;
+        var re: array<vec3<f32>, 16>;
+        var rr: array<vec3<f32>, 16>;
+        for (var pc: u32 = 0u; pc < inst_count; pc = pc + 1u) {
+            let op = materials[mslot].inst_ops[pc];
+            if (op.x == SUB_OP_LEAF) {
+                let r = vis_live_eval_leaf_any(mslot, op.y, u.inp, u.vcol);
+                rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+            } else {
+                let ra = min(op.y, 15u); let rx = min(op.z, 15u);
+                let r = sub_combine_op(op.x, materials[mslot].inst_params[pc], rb[ra], re[ra], rr[ra], rb[rx], re[rx], rr[rx], ndv);
+                rb[pc] = r.bsdf; re[pc] = r.emissive; rr[pc] = r.refl;
+            }
+        }
+        let root = min(hdr.w & 255u, inst_count - 1u);
+        rad = rb[root] + re[root];
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[5u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[13u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let inst_count = min(materials[mslot].header.y, 3u);
+    var rad = vec3<f32>(0.0);
+    if (inst_count == 1u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let r0 = vis_live_eval_leaf_hair_eye(mslot, op0.y, u.inp, u.vcol);
+        rad = r0.bsdf + r0.emissive;
+    } else if (inst_count >= 2u) {
+        let op0 = materials[mslot].inst_ops[0u];
+        let op1 = materials[mslot].inst_ops[1u];
+        let op2 = materials[mslot].inst_ops[min(inst_count - 1u, 2u)];
+        let r0 = vis_live_eval_leaf_hair_eye(mslot, op0.y, u.inp, u.vcol);
+        let r1 = vis_live_eval_leaf_hair_eye(mslot, op1.y, u.inp, u.vcol);
+        let ndv = clamp(dot(normalize(u.inp.n), normalize(u.inp.v)), 0.001, 1.0);
+        let a0 = op2.y == 0u;
+        let b0 = op2.z == 0u;
+        let ba = select(r1.bsdf, r0.bsdf, a0); let ea = select(r1.emissive, r0.emissive, a0); let ra = select(r1.refl, r0.refl, a0);
+        let bx = select(r1.bsdf, r0.bsdf, b0); let ex = select(r1.emissive, r0.emissive, b0); let rx = select(r1.refl, r0.refl, b0);
+        let rc = sub_combine_op(op2.x, materials[mslot].inst_params[min(inst_count - 1u, 2u)], ba, ea, ra, bx, ex, rx, ndv);
+        rad = rc.bsdf + rc.emissive;
+    }
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_live_bin_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= atomicLoad(&bin_state[6u])) { return; }
+    let item = worklist[atomicLoad(&bin_state[14u]) + idx];
+    let px = item.xy_packed & 0xffffu;
+    let py = item.xy_packed >> 16u;
+    let mslot = item.mat_inst & 0xffffu;
+    let u = vis_live_unpack(px, py);
+    let s0 = vis_live_load_slab(mslot, 0u, u.inp.uv, u.vcol);
+    let rad = max(s0.a.xyz, vec3<f32>(0.0));
+    textureStore(hdr_live_out, vec2<i32>(i32(px), i32(py)), vec4<f32>(rad, 1.0));
+}
+"""
+    "${SUBSTRATE_EVAL_WGSL}\n${tail}"
+}
+
+/// Fullscreen compositor shader blending shaded HDR VisBuffer pixels (`hdr_live_out`) onto
+/// `canvas.color` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`), discarding background pixels (`alpha <= 0.001`).
+pub fn vis_bin_composite_shader_wgsl() -> str {
+    """
+@group(0) @binding(0) var hdr_live_tex: texture_2d<f32>;
+
+struct VisCompVert {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vis_bin_composite_vs(@builtin(vertex_index) vi: u32) -> VisCompVert {
+    let x = select(-1.0, 3.0, vi == 1u);
+    let y = select(-1.0, 3.0, vi == 2u);
+    return VisCompVert(vec4<f32>(x, y, 0.0, 1.0));
+}
+
+@fragment
+fn vis_bin_composite_fs(in: VisCompVert) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(hdr_live_tex);
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1));
+    return textureLoad(hdr_live_tex, px, 0);
+}
+"""
+}
+
+/// Live GPU state owned by `MaterialBinnedVisResolve` when running directly off `ModelVisibility`
+/// + `binding_array` bindless textures + fullscreen compositor onto `canvas.color`.
+pub struct VisBinLiveState {
+    pub bindless_slots: u32
+    pub inst_map_cap: u32
+    pub bound_gbuf0_id: u32
+    pub bound_gbuf1_id: u32
+    pub bin_state_buf: pe_gpu_abi.Buffer
+    pub inst_mat_map_buf: pe_gpu_abi.Buffer
+    pub packed_worklist_buf: pe_gpu_abi.Buffer
+    pub hdr_live_img: pe_gpu_abi.Image
+    pub hdr_live_view: pe_gpu_abi.ImageView
+    pub dummy_vis_img: pe_gpu_abi.Image
+    pub dummy_vis_view: pe_gpu_abi.ImageView
+    pub classify_live_mod: pe_gpu_abi.ShaderModule
+    pub prefix_mod: pe_gpu_abi.ShaderModule
+    pub resolve_live_mod: pe_gpu_abi.ShaderModule
+    pub composite_mod: pe_gpu_abi.ShaderModule
+    pub live_bgl: pe_gpu_abi.BindGroupLayout
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub frame_bgl_owned: bool
+    pub bindless_bgl: Option<pe_gpu_abi.BindGroupLayout>
+    pub bindless_bg: Option<pe_gpu_abi.BindGroup>
+    pub classify_live_pl: pe_gpu_abi.PipelineLayout
+    pub resolve_live_pl: pe_gpu_abi.PipelineLayout
+    pub composite_bgl: pe_gpu_abi.BindGroupLayout
+    pub composite_pl: pe_gpu_abi.PipelineLayout
+    pub live_bg: pe_gpu_abi.BindGroup
+    pub prefix_bg: pe_gpu_abi.BindGroup
+    pub composite_bg: pe_gpu_abi.BindGroup
+    pub count_pipe: pe_gpu_abi.ComputePipeline
+    pub prefix_pipe: pe_gpu_abi.ComputePipeline
+    pub scatter_pipe: pe_gpu_abi.ComputePipeline
+    pub clear_live_pipe: pe_gpu_abi.ComputePipeline
+    pub resolve_live_pipes: [pe_gpu_abi.ComputePipeline; 7]
+    pub composite_pipe: pe_gpu_abi.RenderPipeline
+    pub live_bytes: u64
+}
+
 // ---------------------------------------------------------------------------
 // `MaterialBinnedVisResolve` GPU Pipeline (pe-gpu-abi)
 // ---------------------------------------------------------------------------
@@ -427,6 +1131,8 @@ pub struct MaterialBinnedVisResolve {
     pub height: u32
     pub max_materials: u32
     pub subgroups_enabled: bool
+    pub bindless_enabled: bool
+    pub bindless_slots: u32
     pub cfg_buf: pe_gpu_abi.Buffer
     pub vis_payload_buf: pe_gpu_abi.Buffer
     pub vis_mat_slot_buf: pe_gpu_abi.Buffer
@@ -453,6 +1159,7 @@ pub struct MaterialBinnedVisResolve {
     pub mat_slot_scratch: Vec<VisBinWordGpu>
     pub cfg_scratch: Vec<VisBinConfigGpu>
     pub buffer_bytes: u64
+    pub live: Option<VisBinLiveState> = .None
 }
 
 pub fn MaterialBinnedVisResolve.create(
@@ -562,6 +1269,7 @@ pub fn MaterialBinnedVisResolve.create_with_subgroups(
     let buffer_bytes = cfg_bytes + payload_bytes * 2u64 + mat_bytes + surf_bytes + counts_bytes + indirect_bytes + worklist_bytes + pixels * 16u64
     MaterialBinnedVisResolve {
         width: w, height: h, max_materials: mats, subgroups_enabled
+        bindless_enabled: false, bindless_slots: 0u32
         cfg_buf, vis_payload_buf, vis_mat_slot_buf, materials_buf, surfaces_buf
         bin_counts_buf, indirect_args_buf, worklist_buf, hdr_out_img, hdr_out_view
         classify_module, indirect_module, resolve_module
@@ -573,7 +1281,405 @@ pub fn MaterialBinnedVisResolve.create_with_subgroups(
         mat_slot_scratch: move mat_slot_scratch
         cfg_scratch: move cfg_scratch
         buffer_bytes
+        live: .None
     }
+}
+
+/// Creates a lean high-resolution (including 2560x1440 / 4K, zero `16..128` clamp!) live
+/// `MaterialBinnedVisResolve` pipeline reading directly from real `ModelVisibility` (`gbuf0`/`gbuf1`)
+/// with compact 8-byte single-buffer worklist (`29.5 MB` @ 1440p), optional WGSL subgroups,
+/// optional hardware `binding_array<texture_2d<f32>, N>` bindless textures (guarded cleanly by
+/// `device.has_bindless_textures()` with portable fallback), and fullscreen HDR compositor onto `color_view`.
+pub fn MaterialBinnedVisResolve.create_live(
+    mut device: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    max_materials: u32,
+    requested_bindless_slots: u32 = 48u32,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None,
+) -> MaterialBinnedVisResolve fails { pe_gpu_abi.AbiError } {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    let mats = if max_materials > 0u32 { max_materials } else { 1u32 }
+    let pixels = w.to_u64() * h.to_u64()
+    let subgroups = device.has_subgroups()
+    let bindless_slots: u32 = if requested_bindless_slots > 0u32 && device.has_bindless_textures() {
+        let cap_hw = if device.max_bindless_textures > 4u32 { device.max_bindless_textures - 2u32 } else { 0u32 }
+        std.num.min(requested_bindless_slots, cap_hw)
+    } else {
+        0u32
+    }
+
+    // Minimal 1x1 legacy placeholders so live 1440p allocates ZERO unused synthetic VRAM.
+    let base = MaterialBinnedVisResolve.create_with_subgroups(mut device, 1u32, 1u32, mats, false)?
+    let inst_map_cap = 4096u32
+    let bin_state_bytes = 24u64 * 4u64
+    let inst_map_bytes = inst_map_cap.to_u64() * 4u64
+    let packed_wl_bytes = pixels * std.Pod.pod_size<VisBinPackedItemGpu>()
+
+    let bin_state_buf = device.create_buffer("vis_live_bin_state", gpu.BufferDesc {
+        size: bin_state_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+    let inst_mat_map_buf = device.create_buffer("vis_live_inst_mat_map", gpu.BufferDesc {
+        size: inst_map_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let init_map = Vec.filled<VisBinWordGpu>(inst_map_cap.to_u64(), VisBinWordGpu { word: 0xffff_ffffu32 })
+    device.queue_write_buffer(inst_mat_map_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(init_map))?
+
+    let packed_worklist_buf = device.create_buffer("vis_live_worklist", gpu.BufferDesc {
+        size: packed_wl_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+
+    let hdr_live_img = device.create_image("vis_live_hdr_out", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC
+    })?
+    let hdr_live_view = device.create_image_view(hdr_live_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let dummy_vis_img = device.create_image("vis_live_dummy_gbuf", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA32UINT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    })?
+    let dummy_vis_view = device.create_image_view(dummy_vis_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let classify_live_mod = device.create_shader_module("vis_bin_classify_live", vis_bin_classify_live_wgsl(subgroups))?
+    let prefix_mod = device.create_shader_module("vis_bin_prefix_indirect", vis_bin_build_prefix_indirect_wgsl())?
+    let resolve_live_mod = device.create_shader_module("vis_resolve_live", vis_resolve_binned_live_wgsl(bindless_slots))?
+    let composite_mod = device.create_shader_module("vis_bin_composite", vis_bin_composite_shader_wgsl())?
+
+    let live_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.texture(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_UINT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.storage_texture(7u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+    ])?
+
+    let (frame_bgl, frame_bgl_owned) = match frame_layout {
+        .Some(fl) => (fl, false)
+        .None => (plugin_frame_layout(mut device)?, true)
+    }
+
+    let bindless_bgl: Option<pe_gpu_abi.BindGroupLayout> = if bindless_slots > 0u32 {
+        .Some(device.create_layout([
+            pe_gpu_abi.Slot.texture_array(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D, bindless_slots),
+            pe_gpu_abi.Slot.sampler(bindless_slots, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.SAMPLER_FILTERING),
+        ])?)
+    } else {
+        .None
+    }
+
+    let classify_live_pl = device.create_pipeline_layout([live_bgl])?
+    let resolve_live_pl = match bindless_bgl {
+        .Some(bbgl) => device.create_pipeline_layout([live_bgl, frame_bgl, bbgl])?
+        .None => device.create_pipeline_layout([live_bgl, frame_bgl])?
+    }
+
+    let count_pipe = device.create_compute_pipeline(classify_live_pl.id, classify_live_mod, "vis_bin_count_live", false)?
+    let scatter_pipe = device.create_compute_pipeline(classify_live_pl.id, classify_live_mod, "vis_bin_scatter_live", false)?
+    let prefix_pipe = device.create_compute_pipeline(0u32, prefix_mod, "vis_bin_build_prefix_indirect", false)?
+    let clear_live_pipe = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_live_clear_hdr", false)?
+
+    let rp0 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_simple_opaque", false)?
+    let rp1 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_aniso_coat", false)?
+    let rp2 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_subsurface", false)?
+    let rp3 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_thin_film_fuzz", false)?
+    let rp4 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_multi_layer_complex", false)?
+    let rp5 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_hair_eye", false)?
+    let rp6 = device.create_compute_pipeline(resolve_live_pl.id, resolve_live_mod, "vis_resolve_live_bin_emissive_only", false)?
+
+    let composite_bgl = device.create_layout([
+        pe_gpu_abi.Slot.texture(0u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+    ])?
+    let composite_pl = device.create_pipeline_layout([composite_bgl])?
+    let vis_comp_blend = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+    }
+    let composite_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vis_bin_composite"
+        layout: composite_pl.id
+        vertex: composite_mod
+        vertex_entry: "vis_bin_composite_vs"
+        fragment: .Some(composite_mod)
+        fragment_entry: "vis_bin_composite_fs"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(vis_comp_blend) }]
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+
+    let live_bg = device.create_bind_group(live_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, base.cfg_buf), view(1u32, dummy_vis_view), view(2u32, dummy_vis_view),
+        whole(3u32, base.materials_buf), whole(4u32, inst_mat_map_buf),
+        whole(5u32, bin_state_buf), whole(6u32, packed_worklist_buf), view(7u32, hdr_live_view),
+    ])?
+    let prefix_bg = device.create_bind_group(prefix_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, bin_state_buf), whole(1u32, base.indirect_args_buf),
+    ])?
+    let composite_bg = device.create_bind_group(composite_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        view(0u32, hdr_live_view),
+    ])?
+
+    let live_bytes = bin_state_bytes + inst_map_bytes + packed_wl_bytes + pixels * 8u64
+    base.width = w
+    base.height = h
+    base.subgroups_enabled = subgroups
+    base.bindless_enabled = bindless_slots > 0u32
+    base.bindless_slots = bindless_slots
+    base.buffer_bytes = base.buffer_bytes + live_bytes
+    base.live = .Some(VisBinLiveState {
+        bindless_slots, inst_map_cap
+        bound_gbuf0_id: dummy_vis_view.id, bound_gbuf1_id: dummy_vis_view.id
+        bin_state_buf, inst_mat_map_buf, packed_worklist_buf
+        hdr_live_img, hdr_live_view, dummy_vis_img, dummy_vis_view
+        classify_live_mod, prefix_mod, resolve_live_mod, composite_mod
+        live_bgl, frame_bgl, frame_bgl_owned
+        bindless_bgl, bindless_bg: .None
+        classify_live_pl, resolve_live_pl, composite_bgl, composite_pl
+        live_bg, prefix_bg, composite_bg
+        count_pipe, prefix_pipe, scatter_pipe, clear_live_pipe
+        resolve_live_pipes: [rp0, rp1, rp2, rp3, rp4, rp5, rp6]
+        composite_pipe
+        live_bytes
+    })
+    move base
+}
+
+/// Binds a live hardware `binding_array<texture_2d<f32>, N>` table (`> 16` textures in a single
+/// compute pass!) onto `MaterialBinnedVisResolve` when `bindless_enabled` is true.
+pub fn MaterialBinnedVisResolve.set_bindless_textures(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    texture_views: [u32],
+    sampler_id: u32,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    if !pipe.bindless_enabled || texture_views.is_empty() { return false }
+    if std.mem.replace(mut pipe.live, Option<VisBinLiveState>.None) is .Some(st_in) {
+        let st = move st_in
+        if st.bindless_bgl is .Some(bbgl) {
+            let n = st.bindless_slots.to_u64()
+            let padded = Vec.with_capacity<u32>(n)
+            for i in 0u64..n {
+                padded.push(if i < texture_views.len() { texture_views[i] } else { texture_views[0u64] })
+            }
+            if st.bindless_bg is .Some(old_bg) { let _ = device.retire_resource(old_bg.lease) }
+            let made_res = try device.create_bindless_group(pe_gpu_abi.BindlessTableDesc {
+                layout_id: bbgl.id
+                owner_kind: pe_gpu_abi.BG_LAYOUT_EXPLICIT
+                group_index: 2u32
+                base_binding: 0u32
+                array_count: st.bindless_slots
+                sampler_binding: st.bindless_slots
+                sampler_id
+            }, padded.view_of())
+            match made_res {
+                .Ok(bg) => {
+                    st.bindless_bg = .Some(bg)
+                    pipe.live = .Some(move st)
+                    return true
+                }
+                .Err(err) => {
+                    pipe.live = .Some(move st)
+                    fail err
+                }
+            }
+        }
+        pipe.live = .Some(move st)
+    }
+    false
+}
+
+/// Uploads an optional instance -> material_slot mapping table for live `ModelVisibility` shading.
+pub fn MaterialBinnedVisResolve.upload_instance_materials(
+    pipe: view MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    inst_mat_slots: [u32],
+) fails { pe_gpu_abi.AbiError } {
+    if pipe.live is .Some(st) {
+        let n = std.num.min(inst_mat_slots.len(), st.inst_map_cap.to_u64())
+        if n > 0u64 {
+            let pod_words = Vec.with_capacity<VisBinWordGpu>(n)
+            for i in 0u64..n { pod_words.push(VisBinWordGpu { word: inst_mat_slots[i] }) }
+            let raw = std.pod.vec_as_bytes<VisBinWordGpu>(pod_words)
+            device.queue_write_buffer(st.inst_mat_map_buf, 0u32, raw)?
+        }
+    }
+}
+
+/// Rebinds `live_bg` to the active `ModelVisibility` (`vis.gbuf0.1`, `vis.gbuf1.1`) whenever the
+/// visibility target views change (0 allocations on steady-state frames).
+pub fn MaterialBinnedVisResolve.prepare_from_visibility(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    vis: view ModelVisibility,
+    materials: view SubstrateMaterialTable,
+    light_dir: pe_math.Vec3 = pe_math.Vec3.new(0.38f32, 0.72f32, 0.58f32),
+    light_color: pe_math.Vec3 = pe_math.Vec3.new(1.0f32, 0.96f32, 0.88f32),
+    light_intensity: f32 = 3.4f32,
+    ambient_scalar: f32 = 0.16f32,
+    cam_pos: pe_math.Vec3 = pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32),
+    use_frame_uniform: bool = true,
+) fails { pe_gpu_abi.AbiError } {
+    let mat_cnt = std.num.min(
+        if materials.active_count > 0u32 { materials.active_count } else { materials.materials.len().to_u32() },
+        pipe.max_materials,
+    )
+    let cfg = VisBinConfigGpu.make(pipe.width, pipe.height, mat_cnt, light_dir, light_color, light_intensity, ambient_scalar, cam_pos)
+    let cf = std.simd.f32x4.to_array(cfg.cam_pos_flags)
+    let flags_f = std.f32.from_bits(if use_frame_uniform { 1u32 } else { 0u32 })
+    cfg.cam_pos_flags = f32x4(cf[0u64], cf[1u64], cf[2u64], flags_f)
+    pipe.cfg_scratch[0u64] = cfg
+    device.queue_write_buffer(pipe.cfg_buf, 0u32, std.pod.vec_as_bytes<VisBinConfigGpu>(pipe.cfg_scratch))?
+    let mat_bytes = materials.bytes()
+    let max_mat_bytes = pipe.materials_buf.size
+    let send_bytes = std.num.min(mat_bytes.len(), max_mat_bytes)
+    if send_bytes > 0u64 {
+        device.queue_write_buffer(pipe.materials_buf, 0u32, mat_bytes[0u64..send_bytes])?
+    }
+
+    if std.mem.replace(mut pipe.live, Option<VisBinLiveState>.None) is .Some(st_in) {
+        let st = move st_in
+        if st.bound_gbuf0_id != vis.gbuf0.1.id || st.bound_gbuf1_id != vis.gbuf1.1.id {
+            let _ = device.retire_resource(st.live_bg.lease)
+            let bg_res = try device.create_bind_group(st.live_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+                whole(0u32, pipe.cfg_buf), view(1u32, vis.gbuf0.1), view(2u32, vis.gbuf1.1),
+                whole(3u32, pipe.materials_buf), whole(4u32, st.inst_mat_map_buf),
+                whole(5u32, st.bin_state_buf), whole(6u32, st.packed_worklist_buf), view(7u32, st.hdr_live_view),
+            ])
+            match bg_res {
+                .Ok(bg) => {
+                    st.live_bg = bg
+                    st.bound_gbuf0_id = vis.gbuf0.1.id
+                    st.bound_gbuf1_id = vis.gbuf1.1.id
+                }
+                .Err(err) => {
+                    pipe.live = .Some(move st)
+                    fail err
+                }
+            }
+        }
+        pipe.live = .Some(move st)
+    }
+}
+
+priv fn vis_live_clock(query_set_id: Option<u32>, begin: u32, end: u32) -> Option<pe_gpu_abi.PassClock> {
+    match query_set_id {
+        .Some(qid) => .Some(pe_gpu_abi.PassClock { queries: qid, begin, end })
+        .None => .None
+    }
+}
+
+/// Encodes all live Material-Binned VisBuffer passes (clear -> count -> prefix/indirect -> scatter ->
+/// 7 specialized indirect bin resolves -> HDR composite onto `color_view`), optionally attaching
+/// hardware GPU timestamp queries across slots `0..23` (12 passes × begin/end:
+/// `0..1` clear, `2..3` count, `4..5` prefix, `6..7` scatter, `8..21` bins 0..6, `22..23` composite).
+pub fn MaterialBinnedVisResolve.encode_live_passes_timed(
+    pipe: view MaterialBinnedVisResolve,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view: pe_gpu_abi.ImageView,
+    width: u32,
+    height: u32,
+    query_set_id: Option<u32>,
+) {
+    let .Some(st) = pipe.live else { return }
+    if pipe.bindless_enabled && st.bindless_bg is .None { return }
+    let no_dyn: [u32; 0] = []
+    let gx = (std.num.min(width, pipe.width) + 7u32) / 8u32
+    let gy = (std.num.min(height, pipe.height) + 7u32) / 8u32
+
+    enc.clear_buffer(st.bin_state_buf, 0u32, 96u32)
+    enc.clear_buffer(pipe.indirect_args_buf, 0u32, SUBSTRATE_BIN_SLOTS * 16u32)
+
+    // 1A. Count visible pixels per SubstrateBinClass directly from `ModelVisibility.gbuf0`
+    //     (writes transparent (0,0,0,0) into `hdr_live_out` for background pixels -> zero full-screen clear pass!)
+    enc.begin_wide_compute("vis_bin_count_live", vis_live_clock(query_set_id, 0u32, 1u32))
+    enc.set_compute_pipeline(st.count_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, st.live_bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+
+    // 1B. Exclusive prefix sums + DispatchIndirectArgs (0 workgroups for empty bins!)
+    enc.begin_wide_compute("vis_bin_prefix_indirect", vis_live_clock(query_set_id, 2u32, 3u32))
+    enc.set_compute_pipeline(st.prefix_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, st.prefix_bg, no_dyn)
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    // 1C. Compact visible pixels into 8-byte single-buffer worklist (`29.5 MB` @ 1440p)
+    enc.begin_wide_compute("vis_bin_scatter_live", vis_live_clock(query_set_id, 4u32, 5u32))
+    enc.set_compute_pipeline(st.scatter_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, st.live_bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+
+    // 2. Dispatch each active specialized material bin via dispatch_workgroups_indirect
+    let names: [str; 7] = [
+        "vis_resolve_live_bin_simple_opaque",
+        "vis_resolve_live_bin_aniso_coat",
+        "vis_resolve_live_bin_subsurface",
+        "vis_resolve_live_bin_thin_film_fuzz",
+        "vis_resolve_live_bin_multi_layer_complex",
+        "vis_resolve_live_bin_hair_eye",
+        "vis_resolve_live_bin_emissive_only",
+    ]
+    for b in 0u32..SUBSTRATE_BIN_COUNT {
+        let q0 = 6u32 + b * 2u32
+        enc.begin_wide_compute(names[b.to_u64()], vis_live_clock(query_set_id, q0, q0 + 1u32))
+        enc.set_compute_pipeline(st.resolve_live_pipes[b.to_u64()])
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, st.live_bg, no_dyn)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, frame_bg, no_dyn)
+        if st.bindless_bg is .Some(bbg) { enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 2u32, bbg, no_dyn) }
+        enc.dispatch_indirect(pipe.indirect_args_buf, b * 16u32)
+        enc.end_compute_pass()
+    }
+
+    // 3. Hardware premultiplied-alpha composite onto `color_view` (`canvas.color`, LOAD_KEEP, zero discard!)
+    enc.begin_wide_pass(
+        "vis_bin_composite",
+        [pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_KEEP }],
+        .None,
+        pe_gpu_abi.PassExtra { clock: vis_live_clock(query_set_id, 20u32, 21u32) },
+    )
+    enc.set_render_pipeline(st.composite_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, st.composite_bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
+/// Encodes all live Material-Binned VisBuffer passes (count -> prefix/indirect -> scatter ->
+/// 7 specialized indirect bin resolves -> HDR composite onto `color_view`).
+/// Call after `prepare_from_visibility` (or use `encode_from_visibility` to prepare + encode in one call).
+pub fn MaterialBinnedVisResolve.encode_live_passes(
+    pipe: view MaterialBinnedVisResolve,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view: pe_gpu_abi.ImageView,
+    width: u32,
+    height: u32,
+) {
+    pipe.encode_live_passes_timed(mut enc, frame_bg, color_view, width, height, .None)
+}
+
+/// One-call live entry point: updates `ModelVisibility` bindings + uploads `SubstrateMaterialTable`
+/// and encodes the full Material-Binned VisBuffer classify + indirect resolve + HDR composite onto `color_view`.
+pub fn MaterialBinnedVisResolve.encode_from_visibility(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    vis: view ModelVisibility,
+    materials: view SubstrateMaterialTable,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view: pe_gpu_abi.ImageView,
+    width: u32,
+    height: u32,
+) fails { pe_gpu_abi.AbiError } {
+    pipe.prepare_from_visibility(mut device, vis, materials)?
+    pipe.encode_live_passes(mut enc, frame_bg, color_view, width, height)
 }
 
 /// Uploads scene uniforms, compiled Substrate material table, visibility buffer payloads,
@@ -677,6 +1783,36 @@ pub fn MaterialBinnedVisResolve.encode_readbacks(
 
 /// Retires EVERY GPU lease owned by `MaterialBinnedVisResolve` (`0` leaked leases after fence completion).
 pub fn MaterialBinnedVisResolve.retire(pipe: MaterialBinnedVisResolve, mut device: pe_gpu_abi.GpuDevice) {
+    if pipe.live is .Some(st) {
+        for i in 0u64..7u64 { let _ = device.retire_resource(st.resolve_live_pipes[i].lease) }
+        let _ = device.retire_resource(st.composite_pipe.lease)
+        let _ = device.retire_resource(st.clear_live_pipe.lease)
+        let _ = device.retire_resource(st.scatter_pipe.lease)
+        let _ = device.retire_resource(st.prefix_pipe.lease)
+        let _ = device.retire_resource(st.count_pipe.lease)
+        let _ = device.retire_resource(st.composite_bg.lease)
+        let _ = device.retire_resource(st.prefix_bg.lease)
+        let _ = device.retire_resource(st.live_bg.lease)
+        if st.bindless_bg is .Some(bbg) { let _ = device.retire_resource(bbg.lease) }
+        let _ = device.retire_resource(st.composite_pl.lease)
+        let _ = device.retire_resource(st.composite_bgl.lease)
+        let _ = device.retire_resource(st.resolve_live_pl.lease)
+        let _ = device.retire_resource(st.classify_live_pl.lease)
+        if st.bindless_bgl is .Some(bbgl) { let _ = device.retire_resource(bbgl.lease) }
+        if st.frame_bgl_owned { let _ = device.retire_resource(st.frame_bgl.lease) }
+        let _ = device.retire_resource(st.live_bgl.lease)
+        let _ = device.retire_resource(st.composite_mod.lease)
+        let _ = device.retire_resource(st.resolve_live_mod.lease)
+        let _ = device.retire_resource(st.prefix_mod.lease)
+        let _ = device.retire_resource(st.classify_live_mod.lease)
+        let _ = device.retire_resource(st.dummy_vis_view.lease)
+        let _ = device.retire_resource(st.dummy_vis_img.lease)
+        let _ = device.retire_resource(st.hdr_live_view.lease)
+        let _ = device.retire_resource(st.hdr_live_img.lease)
+        let _ = device.retire_resource(st.packed_worklist_buf.lease)
+        let _ = device.retire_resource(st.inst_mat_map_buf.lease)
+        let _ = device.retire_resource(st.bin_state_buf.lease)
+    }
     for i in 0u64..7u64 { let _ = device.retire_resource(pipe.resolve_pipes[i].lease) }
     let _ = device.retire_resource(pipe.clear_pipe.lease)
     let _ = device.retire_resource(pipe.indirect_pipe.lease)

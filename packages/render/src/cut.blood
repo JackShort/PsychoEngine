@@ -533,6 +533,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     }
     // As much again as the output holds at most.
     let kept = CutKept.new(mut k.dev, module, groups, used, count, std.num.min(output, setup.binding / 4u64 - output))?
+    k.let_go([module.lease])
     for i in 0u64..flat.floors.len() { flat.floors[i].range[3u64] = kept.entry(jobs.rows[i].index) }
     // Notes, which they need, are of the native player alone.
     let clumps: Option<CutClumps> = if setup.native && kept.len() > 0u64 { .Some(CutClumps.new(mut k, count, kept.heads())?) } else { .None }
@@ -898,22 +899,36 @@ pub fn Cuts.prepare(mut c: Cuts, mut k: Keeper, jobs: CutJobs, pixels: f32, prog
     }
     if rows > 0u64 { c.placements_mirror.send(mut k.dev, c.placements, std.pod.vec_as_bytes<CutPlacement>(upload))? }
     c.upload = move upload
-    if c.foliage_voxels is .Some(vbuf) {
-        if !c.foliage_groups.is_empty() && vbuf.size >= 16u64 {
-            let cap_bricks = (vbuf.size - 16u64) / std.Pod.pod_size<FoliageVoxelBrickGpu>()
+    if c.foliage_voxels is .Some(vbuf_cur) {
+        if !c.foliage_groups.is_empty() && vbuf_cur.size >= 16u64 {
+            let vbuf = vbuf_cur
             let bricks_gpu = Vec.new<FoliageVoxelBrickGpu>()
-            if programs_draw && !c.prototype {
+            if programs_draw {
                 for i in 0u64..rows {
                     let job = jobs.rows[i]
                     let .Some(inst) = job.instance else { continue }
                     if job.index >= c.foliage_groups.len() { continue }
                     let grp_bricks: view Vec<art.FoliageVoxelBrick> = c.foliage_groups[job.index]
-                    let flags = if job.foliage { VIS_FOLIAGE_DENSE_BIT } else { 0u32 }
+                    let flags = if job.foliage || c.prototype { VIS_FOLIAGE_DENSE_BIT } else { 0u32 }
                     for b in 0u64..grp_bricks.len() {
-                        if bricks_gpu.len() >= cap_bricks { break }
                         bricks_gpu.push(FoliageVoxelBrickGpu.from_art(grp_bricks[b], inst, i.to_u32(), flags))
                     }
-                    if bricks_gpu.len() >= cap_bricks { break }
+                }
+            }
+            let brick_bytes = std.Pod.pod_size<FoliageVoxelBrickGpu>()
+            let need_bytes = 16u64 + std.num.max(bricks_gpu.len(), 1u64) * brick_bytes
+            if need_bytes > vbuf.size {
+                let grow_bytes = std.num.max(need_bytes, vbuf.size * 2u64)
+                let grown_opt: Option<pe_gpu_abi.Buffer> = try k.buffer(.Geometry, "nanite2 foliage voxels", grow_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+                if grown_opt is .Some(grown) {
+                    k.release_buffer(.Geometry, vbuf)
+                    vbuf = grown
+                    c.foliage_voxels = .Some(grown)
+                    c.foliage_mirror = SentMirror.new(1024u64)
+                    c.bytes = c.weigh() + grown.size
+                } else {
+                    let cap_bricks = (vbuf.size - 16u64) / brick_bytes
+                    bricks_gpu.truncate(cap_bricks)
                 }
             }
             let raw = std.mem.take(mut c.foliage_upload)
@@ -1390,5 +1405,11 @@ pub fn Cuts.give_back(mut c: Cuts, mut k: Keeper) {
     if c.foliage_voxels is .Some(vbuf) { k.release_buffer(.Geometry, vbuf) }
     c.foliage_voxels = .None
     c.foliage_voxel_count = 0u32
+    k.let_go([
+        c.programs.foresee.lease, c.programs.sift.lease, c.programs.classify.lease,
+        c.programs.casters.lease, c.programs.judge.lease, c.programs.rank.lease,
+        c.programs.allocate.lease, c.programs.rank_again.lease, c.programs.allocate_again.lease,
+        c.programs.levels.lease, c.programs.compact.lease, c.programs.reject.lease,
+    ])
     c.sieve.give_back(mut k)
 }

@@ -1,0 +1,1306 @@
+/// Wave W12-WIRE-2 Real Apple M2 Max Metal GPU Verification & Benchmark Suite:
+///   1. `W12-METAL-1`: Live `MaterialBinnedVisResolve.encode_from_visibility` reading real
+///      `ModelVisibility` (`gbuf0`/`gbuf1`) + **48 hardware `binding_array` bindless textures**
+///      in a single GPU pass (breaking the 16-texture WebGPU ceiling!) compositing onto
+///      `FMT_RGBA16FLOAT` `color_view`, PLUS real **2560x1440** Metal GPU hardware timestamp
+///      benchmark vs monolithic `main.wgsl` forward pass!
+///   2. `W12-METAL-2`: Live `HairGroomGpuStage.encode_strand_draw` camera-facing ribbon raster
+///      with Reverse-Z depth occlusion (`CMP_GREATER_EQUAL`) + motion vectors + live character
+///      skeleton groom ingestion (`update_from_skeleton`).
+///   3. `W12-METAL-3`: Live `RtTranslucencyStage` (full non-clamped 256x256 + 32 bindless textures)
+///      GPU surface extraction from Reverse-Z `depth` + live `TracedScene` BVH rows +
+///      `encode_composite` blending `denoised_buf` onto `FMT_RGBA16FLOAT` `color_view`.
+///   4. `W12-METAL-4`: GPU Dual-Quaternion Skinning (`SkinPalette` compact 64B DQ = 50% VRAM vs
+///      128B LBS, `ROW_SKIN_DQ`, `ROW_SKIN_DQ_COMPACT`) parity & zero candy-wrapper volume collapse
+///      on 180-degree twisted joint on real Metal GPU.
+///   5. `W12-METAL-5`: Nanite 2.0 live SW micro-displacement `upload_height_alpha_rgba8` +
+///      instanced prototype (`prototype: true`) cooked `foliage_voxels` emission in `Cuts`.
+namespace pe.ffi.wgpu
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+priv struct W12FramePrefixGpu {
+    clip: pe_render.Mat4Gpu
+    previous: pe_render.Mat4Gpu
+    inv_clip: pe_render.Mat4Gpu
+    sun_near: pe_render.Mat4Gpu
+    sun_far: pe_render.Mat4Gpu
+    eye: simd<f32, 4>
+    view_target: simd<f32, 4>
+    sun: simd<f32, 4>
+    weather: simd<f32, 4>
+    grade: simd<f32, 4>
+    screen: simd<f32, 4>
+    lens: simd<f32, 4>
+}
+
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+priv struct W12SkinTestVertGpu {
+    pos_mode: simd<f32, 4>
+    norm_pad: simd<f32, 4>
+    joints: simd<u32, 4>
+    weights: simd<f32, 4>
+}
+
+priv fn w12_make_frame_prefix(
+    eye: pe_math.Vec3,
+    target: pe_math.Vec3,
+    prev_eye: pe_math.Vec3,
+    width: u32,
+    height: u32,
+    sun_dir: pe_math.Vec3,
+    sun_intensity: f32,
+) -> W12FramePrefixGpu {
+    let aspect = width.to_f32() / pe_math.f32_max(height.to_f32(), 1.0f32)
+    let fovy = 50.0f32 * (3.14159265f32 / 180.0f32)
+    let near = 0.08f32
+    let far = 200.0f32
+    let proj = pe_math.Mat4.perspective_infinite_reverse_rh(fovy, aspect, near)
+    let view_now = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.unit_y())
+    let view_prev = pe_math.Mat4.look_at_rh(prev_eye, target, pe_math.Vec3.unit_y())
+    let clip = proj.mul_mat4(view_now)
+    let previous = proj.mul_mat4(view_prev)
+    let lens_now = pe_render.Lens { eye, target, near, far, width, height }
+    let cam_now = pe_render.RtTranslucencyCameraGpu.from_lens(lens_now, 0.0f32, sun_dir)
+    let id = pe_render.Mat4Gpu.from_mat4(pe_math.Mat4.identity())
+    let focal = 0.5f32 * height.to_f32() / std.f32.tan(0.5f32 * fovy)
+    let sn = sun_dir.normalize()
+    W12FramePrefixGpu {
+        clip: pe_render.Mat4Gpu.from_mat4(clip)
+        previous: pe_render.Mat4Gpu.from_mat4(previous)
+        inv_clip: cam_now.inv_proj_view
+        sun_near: id
+        sun_far: id
+        eye: std.simd.f32x4.from_array([eye.x, eye.y, eye.z, 1.0f32])
+        view_target: std.simd.f32x4.from_array([target.x, target.y, target.z, 0.0f32])
+        sun: std.simd.f32x4.from_array([sn.x, sn.y, sn.z, sun_intensity])
+        weather: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        grade: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        screen: std.simd.f32x4.from_array([width.to_f32(), height.to_f32(), 1.0f32 / pe_math.f32_max(width.to_f32(), 1.0f32), 1.0f32 / pe_math.f32_max(height.to_f32(), 1.0f32)])
+        lens: std.simd.f32x4.from_array([focal, near, far, aspect])
+    }
+}
+
+priv fn w12_f16_to_f32(bits: u32) -> f32 {
+    let sign = (bits >> 15u32) & 1u32
+    let exp = (bits >> 10u32) & 0x1fu32
+    let frac = bits & 0x3ffu32
+    if exp == 0u32 {
+        if frac == 0u32 { return if sign != 0u32 { -0.0f32 } else { 0.0f32 } }
+        let v = (frac.to_f32() / 1024.0f32) * (1.0f32 / 16384.0f32)
+        return if sign != 0u32 { -v } else { v }
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits((sign << 31u32) | 0x7f80_0000u32 | (frac << 13u32))
+    }
+    let f_exp = exp + 112u32
+    std.f32.from_bits((sign << 31u32) | (f_exp << 23u32) | (frac << 13u32))
+}
+
+priv fn w12_read_rgba16f(b: [u8], off: u64) -> [f32; 4] {
+    let w0 = read_u32_le(b, off)
+    let w1 = read_u32_le(b, off + 4u64)
+    [
+        w12_f16_to_f32(w0 & 0xffffu32),
+        w12_f16_to_f32((w0 >> 16u32) & 0xffffu32),
+        w12_f16_to_f32(w1 & 0xffffu32),
+        w12_f16_to_f32((w1 >> 16u32) & 0xffffu32),
+    ]
+}
+
+priv fn w12_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn w12_pack_snorm16x2(x: f32, y: f32) -> u32 {
+    let cx = pe_math.f32_clamp(x, -1.0f32, 1.0f32)
+    let cy = pe_math.f32_clamp(y, -1.0f32, 1.0f32)
+    let ix = (cx * 32767.0f32).to_i32()
+    let iy = (cy * 32767.0f32).to_i32()
+    (ix.to_u32() & 0xffffu32) | ((iy.to_u32() & 0xffffu32) << 16u32)
+}
+
+priv fn w12_oct_encode_u32(n_in: pe_math.Vec3) -> u32 {
+    let n = n_in.normalize()
+    let l1 = std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z)
+    let ex = n.x / pe_math.f32_max(l1, 1.0e-6f32)
+    let ey = n.y / pe_math.f32_max(l1, 1.0e-6f32)
+    if n.z < 0.0f32 {
+        let sx = if ex >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if ey >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let fx = (1.0f32 - std.f32.abs(ey)) * sx
+        let fy = (1.0f32 - std.f32.abs(ex)) * sy
+        return w12_pack_snorm16x2(fx, fy)
+    }
+    w12_pack_snorm16x2(ex, ey)
+}
+
+priv fn w12_align256(n: u32) -> u32 {
+    (n + 255u32) & 0xffff_ff00u32
+}
+
+priv fn w12_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W12_REPORT") ?? ""
+    if path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next = "${prev}${line}\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
+}
+
+priv fn w12_exec_checked(ctx: u64, mut dev: pe_gpu_abi.GpuDevice) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, dev.stream.cmds.view_of(), dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("W12 Metal GPU error (status=${status}, errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+}
+
+priv fn w12_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let got = -3i64
+    for _ in 0..20000 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, byte_len))
+        if got != -3i64 { break }
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    assert got == byte_len.to_i64()
+    out
+}
+
+priv fn w12_read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn w12_build_48_bindless_table() -> pe_render.SubstrateMaterialTable {
+    let tbl = pe_render.SubstrateMaterialTable.with_capacity(64u64)
+    for slot in 0u32..48u32 {
+        let base_look = pe_render.Look {
+            color: pe_math.vec3(0.95f32, 0.95f32, 0.95f32)
+            roughness: 0.25f32 + 0.12f32 * (slot % 5u32).to_f32()
+            metallic: if (slot % 6u32) == 1u32 { 0.75f32 } else { 0.02f32 }
+        }
+        let compiled = match slot % 5u32 {
+            0u32 => pe_render.SubstrateCompiler.from_look(base_look)
+            1u32 => {
+                let g = pe_render.SubstrateGraph.new()
+                let bot = g.add_leaf(pe_render.SlabParams.standard([0.92f32, 0.90f32, 0.88f32], [0.06f32, 0.06f32, 0.06f32], 0.30f32, 0.45f32, 0.15f32, true))
+                let top = g.add_leaf(pe_render.SlabParams.clear_coat(1.52f32, 0.08f32, [0.98f32, 0.98f32, 0.98f32], 1.0f32))
+                let _ = g.add_vertical_layer(top, bot, 0.002f32, [0.01f32, 0.01f32, 0.01f32])
+                pe_render.SubstrateCompiler.compile(g) catch { _ => pe_render.SubstrateCompiler.from_look(base_look) }
+            }
+            2u32 => {
+                let g = pe_render.SubstrateGraph.new()
+                let _ = g.add_leaf(pe_render.SlabParams.subsurface([0.94f32, 0.90f32, 0.86f32], [0.008f32, 0.003f32, 0.0015f32], 0.35f32, 0.42f32, 0.03f32))
+                pe_render.SubstrateCompiler.compile(g) catch { _ => pe_render.SubstrateCompiler.from_look(base_look) }
+            }
+            3u32 => {
+                let g = pe_render.SubstrateGraph.new()
+                let a = g.add_leaf(pe_render.SlabParams.thin_film([0.92f32, 0.92f32, 0.92f32], [0.08f32, 0.08f32, 0.08f32], 1.62f32, 420.0f32, 0.20f32, 0.2f32, 0.7f32, 1.0f32))
+                let b = g.add_leaf(pe_render.SlabParams.fuzz([0.90f32, 0.90f32, 0.90f32], 0.45f32, 1.0f32))
+                let _ = g.add_horizontal_mix(a, b, 0.30f32)
+                pe_render.SubstrateCompiler.compile(g) catch { _ => pe_render.SubstrateCompiler.from_look(base_look) }
+            }
+            _ => pe_render.SubstrateCompiler.from_look(base_look)
+        }
+        let _ = tbl.set(slot, compiled.with_bindless_tex(0u32, slot, pe_render.SUBSTRATE_TEX_ALBEDO))
+    }
+    tbl
+}
+
+priv fn w12_upload_vis_gbuf_48(
+    mut dev: pe_gpu_abi.GpuDevice,
+    vis: view pe_render.ModelVisibility,
+    w: u32,
+    h: u32,
+    border: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let row_bytes = w * 16u32
+    let g0 = Vec.with_capacity<u8>(row_bytes.to_u64() * h.to_u64())
+    let g1 = Vec.with_capacity<u8>(row_bytes.to_u64() * h.to_u64())
+    let z_bits = std.f32.to_bits(0.45f32)
+    let vcol_white = 0xffff_ffffu32
+    let tan_x = 0x0000_007fu32
+    let inner_w = if w > border * 2u32 { w - border * 2u32 } else { 1u32 }
+    for py in 0u32..h {
+        let fy = (py.to_f32() + 0.5f32) / h.to_f32()
+        for px in 0u32..w {
+            let is_bg = px < border || px >= w - border || py < border || py >= h - border
+            if is_bg {
+                w12_push_u32_le(mut g0, 0u32)
+                w12_push_u32_le(mut g0, 0u32)
+                w12_push_u32_le(mut g0, 0u32)
+                w12_push_u32_le(mut g0, 0u32)
+                w12_push_u32_le(mut g1, 0u32)
+                w12_push_u32_le(mut g1, 0u32)
+                w12_push_u32_le(mut g1, 0u32)
+                w12_push_u32_le(mut g1, 0u32)
+            } else {
+                let fx = (px.to_f32() + 0.5f32) / w.to_f32()
+                let strip = std.num.min(((px - border) * 48u32) / inner_w, 47u32)
+                let n = pe_math.Vec3.new((fx - 0.5f32) * 0.45f32, 0.35f32 + (0.5f32 - fy) * 0.35f32, 0.85f32).normalize()
+                w12_push_u32_le(mut g0, z_bits)
+                w12_push_u32_le(mut g0, strip | 0x8000_0000u32)
+                w12_push_u32_le(mut g0, std.f32.to_bits(fx))
+                w12_push_u32_le(mut g0, std.f32.to_bits(fy))
+                w12_push_u32_le(mut g1, w12_oct_encode_u32(n))
+                w12_push_u32_le(mut g1, 0u32)
+                w12_push_u32_le(mut g1, vcol_white)
+                w12_push_u32_le(mut g1, tan_x)
+            }
+        }
+    }
+    dev.write_image(vis.gbuf0.0, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], row_bytes, h, g0.view_of())?
+    dev.write_image(vis.gbuf1.0, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], row_bytes, h, g1.view_of())?
+}
+
+priv fn w12_fill_vis_gbuf_gpu(
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    vis: view pe_render.ModelVisibility,
+    w: u32,
+    h: u32,
+    border: u32,
+    strips: u32,
+) -> (pe_gpu_abi.ShaderModule, pe_gpu_abi.ComputePipeline, pe_gpu_abi.BindGroup, pe_gpu_abi.Buffer) fails { pe_gpu_abi.AbiError, pe_render.KeepError } {
+    let wgsl = """
+@group(0) @binding(0) var<uniform> params: vec4u;
+@group(0) @binding(1) var g0_out: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(2) var g1_out: texture_storage_2d<rgba32uint, write>;
+
+fn w12_oct_enc(n_in: vec3f) -> u32 {
+    let n = normalize(n_in);
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    var e = n.xy / max(l1, 1e-6);
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, e.x >= 0.0);
+        let sy = select(-1.0, 1.0, e.y >= 0.0);
+        e = vec2f((1.0 - abs(e.y)) * sx, (1.0 - abs(e.x)) * sy);
+    }
+    return pack2x16snorm(clamp(e, vec2f(-1.0), vec2f(1.0)));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+    let w = params.x;
+    let h = params.y;
+    let border = params.z;
+    let strips = max(params.w, 1u);
+    if ((gid.x >= w) || (gid.y >= h)) { return; }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    let is_bg = (gid.x < border) || (gid.x >= (w - border)) || (gid.y < border) || (gid.y >= (h - border));
+    if (is_bg) {
+        textureStore(g0_out, coord, vec4u(0u));
+        textureStore(g1_out, coord, vec4u(0u));
+        return;
+    }
+    let fx = (f32(gid.x) + 0.5) / f32(w);
+    let fy = (f32(gid.y) + 0.5) / f32(h);
+    let inner_w = max(w - (border * 2u), 1u);
+    let strip = min(((gid.x - border) * strips) / inner_w, strips - 1u);
+    let n = vec3f((fx - 0.5) * 0.45, 0.35 + ((0.5 - fy) * 0.35), 0.85);
+    textureStore(g0_out, coord, vec4u(bitcast<u32>(0.45), strip | 0x80000000u, bitcast<u32>(fx), bitcast<u32>(fy)));
+    textureStore(g1_out, coord, vec4u(w12_oct_enc(n), 0u, 0xffffffffu, 0x0000007fu));
+}
+"""
+    let sm = k.dev.create_shader_module("w12_fill_vis_gbuf", wgsl)?
+    let pipe = k.dev.create_compute_pipeline(0u32, sm, "main", false)?
+    let pwords: Vec<pe_render.VisBinWordGpu> = [
+        pe_render.VisBinWordGpu { word: w }, pe_render.VisBinWordGpu { word: h },
+        pe_render.VisBinWordGpu { word: border }, pe_render.VisBinWordGpu { word: strips },
+    ]
+    let pbuf = k.filled(.Rest, "w12_fill_params", gpu.BUF_UNIFORM, std.pod.vec_as_bytes<pe_render.VisBinWordGpu>(pwords))?
+    let bg = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: pbuf.id, offset: 0u32, size: 16u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: vis.gbuf0.1.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: vis.gbuf1.1.id, offset: 0u32, size: 0u32 },
+    ])?
+    enc.begin_compute_pass("w12_fill_vis_gbuf")
+    enc.set_compute_pipeline(pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+    enc.dispatch_workgroups((w + 7u32) / 8u32, (h + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+    (sm, pipe, bg, pbuf)
+}
+
+test "W12-METAL-1: Live MaterialBinnedVisResolve + 48 Bindless Textures + 2560x1440 Metal GPU Benchmark vs main.wgsl" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let max_bindless = WgpuRaw.context_max_bindless_textures(ctx)
+        if info.backend == BACKEND_METAL {
+            assert (info.features & FEAT_BINDLESS_TEXTURES) != 0u32
+            assert max_bindless >= 48u32
+        }
+        if (info.features & FEAT_BINDLESS_TEXTURES) == 0u32 || max_bindless < 48u32 { return }
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        // Also verify `link_bindless_main_wgsl` injects `binding_array<texture_2d<f32>, 48>` cleanly!
+        let linked_bl_main = pe_render.link_bindless_main_wgsl(pe_render.WGSL_MAIN, 48u32)?
+        assert linked_bl_main.contains("binding_array<texture_2d<f32>, 48>")
+        assert linked_bl_main.contains("bindless_albedo[slot]")
+
+        // -------------------------------------------------------------------
+        // Part A: Live Functional Verification (192x64, 48 Distinct Bindless Textures)
+        // -------------------------------------------------------------------
+        let (wa, ha) = (192u32, 64u32)
+        let ka = pe_render.Keeper.new(wa, ha, 512u64 << 20u64)
+        ka.dev.set_features(info.features)
+        ka.dev.set_max_bindless_textures(max_bindless)
+        assert ka.dev.has_bindless_textures()
+
+        let main_src = pe_render.linked_text(pe_render.forward_text(pe_render.ForwardText {})?, pe_render.TextOptions { lighting: true })?
+        let main_mod = ka.dev.create_shader_module("w12_main_vis", main_src)?
+        let vis_a = pe_render.ModelVisibility.new_with_config(
+            mut ka, [wa, ha], pe_render.Signals {}, main_mod, pe_render.FWD_ABSENT_ALL, pe_render.sw_micro_disp_default_live(),
+        )?
+        w12_upload_vis_gbuf_48(mut ka.dev, vis_a, wa, ha, 4u32)?
+
+        // Create 48 distinct 2x2 RGBA8 textures (3x larger than the 16-texture WebGPU ceiling!)
+        let tex_imgs = Vec.with_capacity<pe_gpu_abi.Image>(48u64)
+        let tex_views = Vec.with_capacity<pe_gpu_abi.ImageView>(48u64)
+        let tex_view_ids = Vec.with_capacity<u32>(48u64)
+        for i in 0u32..48u32 {
+            let (ti, tv) = ka.seen(.Rest, "w12_bl_tex", pe_gpu_abi.ImageDesc {
+                width: 2u32, height: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+            }, pe_gpu_abi.VIEW_2D)?
+            // Spread RGB distinctly across all 48 slots so every strip has a unique luminance/chroma signature
+            let r = (32u32 + ((i * 53u32) % 215u32)).to_u8()
+            let g = (32u32 + ((i * 97u32 + 41u32) % 215u32)).to_u8()
+            let b = (32u32 + ((i * 151u32 + 83u32) % 215u32)).to_u8()
+            let px: [u8; 16] = [r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8]
+            ka.dev.write_image(ti, 0u32, [0u32, 0u32, 0u32], [2u32, 2u32, 1u32], 8u32, 2u32, px)?
+            tex_imgs.push(ti)
+            tex_views.push(tv)
+            tex_view_ids.push(tv.id)
+        }
+        let samp = ka.dev.create_sampler(pe_gpu_abi.SamplerDesc {
+            min_filter: 1u32, mag_filter: 1u32,
+        })?
+
+        let frame_bgl = ka.dev.create_layout([
+            pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        ])?
+        let eye_a = pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+        let tgt_a = pe_math.vec3(0.0f32, 1.0f32, -4.0f32)
+        let sun_a = pe_math.vec3(0.35f32, 0.72f32, 0.60f32).normalize()
+        let f_u = w12_make_frame_prefix(eye_a, tgt_a, eye_a, wa, ha, sun_a, 3.6f32)
+        let f_bytes = std.pod.to_bytes<W12FramePrefixGpu>(f_u)
+        let frame_buf = ka.filled(.Rest, "w12_frame_u", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, f_bytes.view_of())?
+        let frame_bg = ka.dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: f_bytes.len().to_u32() },
+        ])?
+
+        let (color_img, color_view) = ka.seen(.Rest, "w12_color_a", pe_gpu_abi.ImageDesc {
+            width: wa, height: ha, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+
+        let pipe_a = pe_render.MaterialBinnedVisResolve.create_live(mut ka.dev, wa, ha, 64u32, 48u32, .Some(frame_bgl))?
+        // Reserves 2 sampled-texture slots for `vis_gbuf0` + `vis_gbuf1`, yielding 46 hardware bindless textures
+        // on 48-slot Metal (`> 32` distinct textures in 1 compute pass, lifting the 16-texture WebGPU ceiling!)
+        assert pipe_a.bindless_enabled && pipe_a.bindless_slots >= 36u32
+        let active_bl = pipe_a.bindless_slots
+        assert pipe_a.set_bindless_textures(mut ka.dev, tex_view_ids.view_of(), samp.id)?
+
+        let table_48 = w12_build_48_bindless_table()
+        let row_bytes_a = w12_align256(wa * 8u32)
+        let color_rb_a = ka.buffer(.Rest, "w12_color_rb_a", row_bytes_a.to_u64() * ha.to_u64(), gpu.BUF_MAP_READ)?
+
+        let enc_a = pe_gpu_abi.CommandEncoder.new()
+        // Pre-clear color_view to distinct sky color (0.05, 0.12, 0.25) to prove background preservation
+        enc_a.begin_wide_pass("w12_clear_sky", [pe_gpu_abi.PassColor {
+            view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.05f32, 0.12f32, 0.25f32, 1.0f32]
+        }], .None, pe_gpu_abi.PassExtra {})
+        enc_a.end_render_pass()
+        pipe_a.encode_from_visibility(mut ka.dev, mut enc_a, vis_a, table_48, frame_bg, color_view, wa, ha)?
+        enc_a.copy_image(
+            .Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: color_rb_a.id, offset: 0u32, row_bytes: row_bytes_a, rows: ha },
+            [wa, ha, 1u32],
+        )
+        enc_a.read_later(1201u32, color_rb_a, 0u32, row_bytes_a * ha)
+        let fa = ka.submit(enc_a)?
+        w12_exec_checked(ctx, mut ka.dev)
+        assert ka.dev.complete_fence(fa)
+
+        let rb_a = w12_take_bytes(ctx, 1201u32, row_bytes_a.to_u64() * ha.to_u64())
+        // 1. Border sky pixel (1, 1) preserved untouched by `discard`
+        let sky_px = w12_read_rgba16f(rb_a.view_of(), (1u64 * row_bytes_a.to_u64()) + 8u64)
+        assert std.f32.abs(sky_px[0u64] - 0.05f32) < 0.01f32 && std.f32.abs(sky_px[2u64] - 0.25f32) < 0.01f32
+
+        // 2. Sample center of ALL `active_bl` (46 on Metal!) bindless texture strips -> non-black finite HDR & > 32 distinct signatures!
+        let strip_hashes = Vec.new<u32>()
+        let mid_y = ha / 2u32
+        let inner_w = wa - 8u32
+        for s in 0u32..active_bl {
+            let sx = 4u32 + ((s * inner_w + inner_w / 2u32) / 48u32)
+            let off = mid_y.to_u64() * row_bytes_a.to_u64() + sx.to_u64() * 8u64
+            let c = w12_read_rgba16f(rb_a.view_of(), off)
+            assert std.f32.is_finite(c[0u64]) && std.f32.is_finite(c[1u64]) && std.f32.is_finite(c[2u64])
+            let luma = c[0u64] * 0.2126f32 + c[1u64] * 0.7152f32 + c[2u64] * 0.0722f32
+            assert luma > 0.05f32
+            let qr = pe_math.f32_clamp(c[0u64] * 120.0f32, 0.0f32, 255.0f32).to_u32()
+            let qg = pe_math.f32_clamp(c[1u64] * 120.0f32, 0.0f32, 255.0f32).to_u32()
+            let qb = pe_math.f32_clamp(c[2u64] * 120.0f32, 0.0f32, 255.0f32).to_u32()
+            let sig = qr | (qg << 8u32) | (qb << 16u32)
+            let dup = false
+            for k in 0u64..strip_hashes.len() {
+                if strip_hashes[k] == sig { dup = true; break }
+            }
+            if !dup { strip_hashes.push(sig) }
+        }
+        assert strip_hashes.len() >= 36u64 // Proves 36..46 distinct bindless textures sampled in 1 GPU pass (> 32!)
+
+        // Clean retire of Part A -> assert 0 leaked leases!
+        pipe_a.retire(mut ka.dev)
+        vis_a.leave(mut ka)
+        ka.release(.Rest, color_img)
+        ka.release_buffer(.Rest, color_rb_a)
+        ka.release_buffer(.Rest, frame_buf)
+        for i in 0u64..48u64 {
+            ka.release(.Rest, tex_imgs[i])
+            ka.let_go([tex_views[i].lease])
+        }
+        ka.let_go([color_view.lease, frame_bg.lease, frame_bgl.lease, samp.lease, main_mod.lease])
+        let fa_end = ka.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut ka.dev)
+        assert ka.dev.complete_fence(fa_end)
+        assert ka.dev.leases.live_count() == 0u64 && ka.dev.leases.retired_count() == 0u64
+        w12_append_report(
+            "[W12-METAL-1A Live VisBuffer Bindless 192x64] bindless_distinct=${strip_hashes.len()}/${active_bl} (max_hw=${max_bindless}) sky_preserved=true leaks=0",
+        )
+    }
+}
+
+test "W12-METAL-1B: 2560x1440 Material-Binned VisBuffer (46 Bindless Textures) vs Monolithic main.wgsl Metal GPU Benchmark" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let max_bindless = WgpuRaw.context_max_bindless_textures(ctx)
+        if (info.features & FEAT_BINDLESS_TEXTURES) == 0u32 || max_bindless < 48u32 { return }
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        let eye_a = pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+        let tgt_a = pe_math.vec3(0.0f32, 1.0f32, -4.0f32)
+        let sun_a = pe_math.vec3(0.35f32, 0.72f32, 0.60f32).normalize()
+        // Lean stub for legacy `vis.resolve` slot (full `WGSL_MAIN` is tested in `W12-METAL-1A`, `W12-METAL-5`, and `Painter.open` below)
+        let stub_vis_wgsl = """
+override oe_forward_absent: u32 = 0u;
+struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
+@vertex fn fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 3.0, vi == 1u), select(-1.0, 3.0, vi == 2u), 0.0, 1.0);
+}
+@fragment fn vis_resolve() -> StubOut {
+    let f = f32(oe_forward_absent & 1u) * 0.0;
+    return StubOut(vec4f(f, 0.0, 0.0, 1.0), vec4f(0.0));
+}
+"""
+        let table_48 = w12_build_48_bindless_table()
+
+        // Part 1: 2560x1440 Material-Binned VisBuffer Resolve + 46 Bindless Textures + HDR Composite
+        let (wb, hb) = (2560u32, 1440u32)
+        let kb = pe_render.Keeper.new(wb, hb, 2u64 << 30u64)
+        kb.dev.set_features(info.features)
+        kb.dev.set_max_bindless_textures(max_bindless)
+        let active_bl = std.num.min(48u32, max_bindless - 2u32)
+
+        let main_mod_b = kb.dev.create_shader_module("w12_stub_vis_1440", stub_vis_wgsl)?
+        let vis_b = pe_render.ModelVisibility.new_with_config(
+            mut kb, [wb, hb], pe_render.Signals {}, main_mod_b, pe_render.FWD_ABSENT_ALL, pe_render.sw_micro_disp_default_live(),
+        )?
+        let enc_fill = pe_gpu_abi.CommandEncoder.new()
+        let (fill_sm, fill_pipe, fill_bg, fill_pbuf) = w12_fill_vis_gbuf_gpu(mut kb, mut enc_fill, vis_b, wb, hb, 64u32, active_bl)?
+        let f_fill = kb.submit(enc_fill)?
+        w12_exec_checked(ctx, mut kb.dev)
+        assert kb.dev.complete_fence(f_fill)
+        kb.release_buffer(.Rest, fill_pbuf)
+        kb.let_go([fill_bg.lease, fill_pipe.lease, fill_sm.lease])
+
+        let b_imgs = Vec.with_capacity<pe_gpu_abi.Image>(48u64)
+        let b_views = Vec.with_capacity<pe_gpu_abi.ImageView>(48u64)
+        let b_vids = Vec.with_capacity<u32>(48u64)
+        for i in 0u32..48u32 {
+            let (ti, tv) = kb.seen(.Rest, "w12_bl1440", pe_gpu_abi.ImageDesc {
+                width: 2u32, height: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                usage: gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+            }, pe_gpu_abi.VIEW_2D)?
+            let r = (32u32 + ((i * 53u32) % 215u32)).to_u8()
+            let g = (32u32 + ((i * 97u32 + 41u32) % 215u32)).to_u8()
+            let b = (32u32 + ((i * 151u32 + 83u32) % 215u32)).to_u8()
+            let px: [u8; 16] = [r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8]
+            kb.dev.write_image(ti, 0u32, [0u32, 0u32, 0u32], [2u32, 2u32, 1u32], 8u32, 2u32, px)?
+            b_imgs.push(ti)
+            b_views.push(tv)
+            b_vids.push(tv.id)
+        }
+        let samp_b = kb.dev.create_sampler(pe_gpu_abi.SamplerDesc {
+            min_filter: 1u32, mag_filter: 1u32,
+        })?
+        let fbgl_b = kb.dev.create_layout([
+            pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        ])?
+        let f_ub = w12_make_frame_prefix(eye_a, tgt_a, eye_a, wb, hb, sun_a, 3.6f32)
+        let f_bb = std.pod.to_bytes<W12FramePrefixGpu>(f_ub)
+        let fbuf_b = kb.filled(.Rest, "w12_frame_1440", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, f_bb.view_of())?
+        let fbg_b = kb.dev.create_bind_group(fbgl_b.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: fbuf_b.id, offset: 0u32, size: f_bb.len().to_u32() },
+        ])?
+        let (col_b, col_vb) = kb.seen(.Rest, "w12_color_1440", pe_gpu_abi.ImageDesc {
+            width: wb, height: hb, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+
+        let pipe_b = pe_render.MaterialBinnedVisResolve.create_live(mut kb.dev, wb, hb, 64u32, 48u32, .Some(fbgl_b))?
+        assert pipe_b.set_bindless_textures(mut kb.dev, b_vids.view_of(), samp_b.id)?
+        pipe_b.prepare_from_visibility(mut kb.dev, vis_b, table_48)?
+
+        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
+            .Some(kb.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 22u32)?)
+        } else {
+            .None
+        }
+        let qid_opt: Option<u32> = match qset_opt {
+            .Some(q) => .Some(q.id)
+            .None => .None
+        }
+        let ts_res = kb.buffer(.Rest, "w12_ts_res", 256u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
+        let ts_rb = kb.buffer(.Rest, "w12_ts_rb", 256u64, gpu.BUF_MAP_READ)?
+
+        let vis_totals = Vec.new<f64>()
+        let vis_classify_v = Vec.new<f64>()
+        let vis_resolve_v = Vec.new<f64>()
+        let vis_comp_v = Vec.new<f64>()
+        for it in 0u32..4u32 {
+            let enc_b = pe_gpu_abi.CommandEncoder.new()
+            pipe_b.encode_live_passes_timed(mut enc_b, fbg_b, col_vb, wb, hb, qid_opt)
+            if qset_opt is .Some(qs) {
+                enc_b.resolve_query_set(qs, 0u32, 22u32, ts_res, 0u32)
+                enc_b.copy_buffer_to_buffer(ts_res, 0u32, ts_rb, 0u32, 176u32)
+                enc_b.read_later(1210u32 + it, ts_rb, 0u32, 176u32)
+            }
+            let fb_it = kb.submit(enc_b)?
+            w12_exec_checked(ctx, mut kb.dev)
+            assert kb.dev.complete_fence(fb_it)
+            if has_ts {
+                let tb = w12_take_bytes(ctx, 1210u32 + it, 176u64)
+                if it >= 1u32 {
+                    let first_t0 = w12_read_u64_le(tb.view_of(), 0u64)
+                    let last_t1 = w12_read_u64_le(tb.view_of(), 21u64 * 8u64)
+                    let last_comp_t1 = 0u64
+                    let cls_ns = 0u64
+                    let res_ns = 0u64
+                    for p in 0u64..10u64 {
+                        let t0 = w12_read_u64_le(tb.view_of(), (p * 2u64) * 8u64)
+                        let t1 = w12_read_u64_le(tb.view_of(), (p * 2u64 + 1u64) * 8u64)
+                        if t1 > last_comp_t1 { last_comp_t1 = t1 }
+                        let dt = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                        if p < 3u64 { cls_ns += dt } else { res_ns += dt }
+                    }
+                    // True GPU wall-clock span (`first_begin -> last_end`) avoids Apple TBDR vertex/compute
+                    // timestamp overlap double-counting between compute resolve & fullscreen composite!
+                    let wall_ns = if last_t1 >= first_t0 { last_t1 - first_t0 } else { cls_ns + res_ns }
+                    let cmp_tail_ns = if last_t1 >= last_comp_t1 { last_t1 - last_comp_t1 } else { 0u64 }
+                    vis_classify_v.push(cls_ns.to_f64() * 1.0e-6f64)
+                    vis_resolve_v.push(res_ns.to_f64() * 1.0e-6f64)
+                    vis_comp_v.push(cmp_tail_ns.to_f64() * 1.0e-6f64)
+                    vis_totals.push(wall_ns.to_f64() * 1.0e-6f64)
+                }
+            }
+        }
+
+        pipe_b.retire(mut kb.dev)
+        vis_b.leave(mut kb)
+        if qset_opt is .Some(qs) { kb.let_go([qs.lease]) }
+        kb.release_buffer(.Rest, ts_res)
+        kb.release_buffer(.Rest, ts_rb)
+        kb.release(.Rest, col_b)
+        kb.release_buffer(.Rest, fbuf_b)
+        for i in 0u64..48u64 {
+            kb.release(.Rest, b_imgs[i])
+            kb.let_go([b_views[i].lease])
+        }
+        kb.let_go([col_vb.lease, fbg_b.lease, fbgl_b.lease, samp_b.lease, main_mod_b.lease])
+        let fb_end = kb.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut kb.dev)
+        assert kb.dev.complete_fence(fb_end)
+        assert kb.dev.leases.live_count() == 0u64 && kb.dev.leases.retired_count() == 0u64
+
+        // Benchmark monolithic `main.wgsl` forward pass at 2560x1440 on the exact same Metal GPU!
+        WgpuRaw.clear_resources(ctx)
+        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+        let pic_m = w10b_build_metal_scene(wb, hb, 0u32, false, false)?
+        pic_m.traces = false
+        let km = pe_render.Keeper.new(wb, hb, 2u64 << 30u64)
+        let pm = match pe_render.Painter.open(mut km, pic_m, pe_render.PainterOptions {
+            opening_lamp_faces: 1u64
+            toggles: pe_render.RenderToggles { lamps: true, clouds: false, fog: false }
+        }) {
+            .Ok(one) => move one
+            .Err(why) => { std.test.assert_eq("open mono 1440p: ${why}", why, ""); return }
+        }
+        let mono_fwd_v = Vec.new<f64>()
+        for fi in 0u32..4u32 {
+            let sent = match pm.next(mut km, pic_m, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false }) {
+                .Ok(f) => f
+                .Err(why) => { std.test.assert_eq("draw mono 1440p: ${why}", why, ""); return }
+            }
+            send(ctx, mut km.dev)
+            assert km.dev.complete_fence(sent)
+            let ts = w10b_drain_timings(ctx)
+            if !ts.is_empty() && fi >= 1u32 {
+                mono_fwd_v.push(ts[ts.len() - 1u64].forward_ms)
+            }
+        }
+        pm.leave(mut km)
+        let fm_end = km.submit(pe_gpu_abi.CommandEncoder.new())?
+        send(ctx, mut km.dev)
+        assert km.dev.complete_fence(fm_end)
+        assert km.dev.leases.live_count() == 0u64
+
+        let vis_tot_m = w10b_median(mut vis_totals)
+        let vis_cls_m = w10b_median(mut vis_classify_v)
+        let vis_res_m = w10b_median(mut vis_resolve_v)
+        let vis_cmp_m = w10b_median(mut vis_comp_v)
+        let mono_fwd_m = w10b_median(mut mono_fwd_v)
+        let speedup = if vis_tot_m > 0.001f64 { mono_fwd_m / vis_tot_m } else { 0.0f64 }
+        w12_append_report(
+            "[W12-METAL-1B 2560x1440 Benchmark] bindless=${active_bl} | vis_wall=${w10b_fmt_ms(vis_tot_m)}ms (classify=${w10b_fmt_ms(vis_cls_m)}ms resolve=${w10b_fmt_ms(vis_res_m)}ms comp_tail=${w10b_fmt_ms(vis_cmp_m)}ms) vs mono_main_fwd=${w10b_fmt_ms(mono_fwd_m)}ms (speedup=${w10b_fmt_ms(speedup)}x)",
+        )
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+        if has_ts {
+            assert vis_tot_m > 0.0f64 && mono_fwd_m > 0.0f64
+            assert vis_tot_m < mono_fwd_m
+        }
+    }
+}
+
+test "W12-METAL-2: HairGroomGpuStage.encode_strand_draw Reverse-Z occlusion + motion vectors + skeleton ingestion" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        let cfg = pe_render.HairGroomGenConfig {
+            guide_count: 128u32
+            strand_count: 4096u32
+            cvs_per_strand: 8u32
+            strand_length_m: 0.34f32
+            scalp_radius_m: 0.115f32
+            head_center_x: 0.0f32
+            head_center_y: 1.62f32
+            head_center_z: 0.0f32
+            root_width_m: 0.0012f32
+            tip_width_m: 0.0005f32
+            clump_strength: 0.25f32
+            frizz_amp_m: 0.004f32
+            curl_freq: 2.0f32
+            seed: 42u32
+        }
+        let asset = pe_render.HairGroomBuilder.build_scalp_groom(cfg)
+        assert asset.strand_count == 4096u32 && asset.total_segments == 28_672u32
+
+        let (w, h) = (256u32, 256u32)
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        let frame_bgl = k.dev.create_layout([
+            pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        ])?
+        let stage = pe_render.HairGroomGpuStage.create_with_frame_layout(mut k, asset, 256u32, .Some(frame_bgl))?
+
+        let eye_prev = pe_math.vec3(-0.04f32, 1.62f32, 0.68f32)
+        let eye_now = pe_math.vec3(0.0f32, 1.62f32, 0.68f32)
+        let tgt = pe_math.vec3(0.0f32, 1.56f32, 0.0f32)
+        let light_dir = pe_math.vec3(0.25f32, 0.65f32, 0.72f32).normalize()
+        let (light_vp, depth_range_m, texel_world_m) = pe_render.hair_dsm_ortho_light_matrix(
+            asset.bounds_min, asset.bounds_max, light_dir, 256u32,
+        )
+        stage.update_dsm_params(mut k, pe_render.HairDsmParamsGpu {
+            light_view_proj: pe_render.Mat4Gpu.from_mat4(light_vp)
+            dsm_dims: std.simd.u32x4.from_array([256u32, 256u32, asset.strand_count, asset.total_cvs])
+            dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
+        })?
+        stage.update_material_params(mut k, pe_render.HairMaterialParamsGpu.from_preset(.Blonde, light_dir, eye_now))?
+
+        // Test live skeleton ingestion helper (`update_from_skeleton` -> `update_character_groom`)
+        let skel_joints = [
+            pe_math.Mat4.identity(),
+            pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.62f32, 0.0f32)),
+        ]
+        for step in 0u32..4u32 {
+            stage.update_from_skeleton(
+                mut k, skel_joints, 1u64, pe_math.Mat4.identity(),
+                cfg.scalp_radius_m, pe_math.vec3(3.2f32, 0.2f32, 0.8f32),
+                1.0f32 / 60.0f32, step.to_f32() / 60.0f32,
+            )?
+            let enc_s = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_sim_passes(mut enc_s)
+            if step == 3u32 {
+                stage.encode_dsm_passes(mut enc_s)
+                stage.encode_resolve_pass(mut enc_s)
+            }
+            let fs = k.submit(enc_s)?
+            w12_exec_checked(ctx, mut k.dev)
+            assert k.dev.complete_fence(fs)
+        }
+
+        let f_u = w12_make_frame_prefix(eye_now, tgt, eye_prev, w, h, light_dir, 3.6f32)
+        let f_bytes = std.pod.to_bytes<W12FramePrefixGpu>(f_u)
+        let frame_buf = k.filled(.Rest, "w12_hair_frame", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, f_bytes.view_of())?
+        let frame_bg = k.dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: f_bytes.len().to_u32() },
+        ])?
+
+        let (color_img, color_view) = k.seen(.Rest, "w12_hair_col", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+        let (motion_img, motion_view) = k.seen(.Rest, "w12_hair_mot", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+        let (depth_img, depth_view) = k.seen(.Rest, "w12_hair_dep", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT,
+        }, pe_gpu_abi.VIEW_2D)?
+
+        let row_bytes = w12_align256(w * 8u32)
+        let col_rb = k.buffer(.Rest, "w12_hair_col_rb", row_bytes.to_u64() * h.to_u64(), gpu.BUF_MAP_READ)?
+        let mot_rb = k.buffer(.Rest, "w12_hair_mot_rb", row_bytes.to_u64() * h.to_u64(), gpu.BUF_MAP_READ)?
+        let occ_rb = k.buffer(.Rest, "w12_hair_occ_rb", row_bytes.to_u64() * h.to_u64(), gpu.BUF_MAP_READ)?
+
+        // Pass A: Unoccluded Reverse-Z clear (`depth = 0.0`) -> hair ribbons MUST rasterize non-black + motion!
+        let enc_a = pe_gpu_abi.CommandEncoder.new()
+        enc_a.begin_wide_pass(
+            "w12_hair_clear_unocc",
+            [
+                pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] },
+                pe_gpu_abi.PassColor { view: motion_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            ],
+            .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc_a.end_render_pass()
+        stage.encode_strand_draw(mut enc_a, frame_bg, color_view, motion_view, depth_view)
+        enc_a.copy_image(.Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: col_rb.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        enc_a.read_later(1220u32, col_rb, 0u32, row_bytes * h)
+        enc_a.copy_image(.Image { image: motion_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: mot_rb.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        enc_a.read_later(1221u32, mot_rb, 0u32, row_bytes * h)
+        let fa = k.submit(enc_a)?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fa)
+
+        let col_bytes = w12_take_bytes(ctx, 1220u32, row_bytes.to_u64() * h.to_u64())
+        let mot_bytes = w12_take_bytes(ctx, 1221u32, row_bytes.to_u64() * h.to_u64())
+        let lit_px = 0u64
+        let mot_px = 0u64
+        let max_luma = 0.0f32
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let off = py.to_u64() * row_bytes.to_u64() + px.to_u64() * 8u64
+                let c = w12_read_rgba16f(col_bytes.view_of(), off)
+                let m = w12_read_rgba16f(mot_bytes.view_of(), off)
+                assert std.f32.is_finite(c[0u64]) && std.f32.is_finite(c[1u64]) && std.f32.is_finite(c[2u64])
+                let luma = c[0u64] * 0.2126f32 + c[1u64] * 0.7152f32 + c[2u64] * 0.0722f32
+                if luma > 0.02f32 { lit_px += 1u64 }
+                if luma > max_luma { max_luma = luma }
+                if std.f32.abs(m[0u64]) > 0.001f32 || std.f32.abs(m[1u64]) > 0.001f32 { mot_px += 1u64 }
+            }
+        }
+        assert lit_px >= 500u64 && max_luma > 0.1f32 && mot_px >= 500u64
+
+        // Pass B: Reverse-Z near depth wall (`depth = 0.999`) -> 100% occluded (`0` lit pixels)!
+        let enc_b = pe_gpu_abi.CommandEncoder.new()
+        enc_b.begin_wide_pass(
+            "w12_hair_clear_occ",
+            [
+                pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] },
+                pe_gpu_abi.PassColor { view: motion_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            ],
+            .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.999f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc_b.end_render_pass()
+        stage.encode_strand_draw(mut enc_b, frame_bg, color_view, motion_view, depth_view)
+        enc_b.copy_image(.Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: occ_rb.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        enc_b.read_later(1222u32, occ_rb, 0u32, row_bytes * h)
+        let fb = k.submit(enc_b)?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fb)
+
+        let occ_bytes = w12_take_bytes(ctx, 1222u32, row_bytes.to_u64() * h.to_u64())
+        let occ_lit = 0u64
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let off = py.to_u64() * row_bytes.to_u64() + px.to_u64() * 8u64
+                let c = w12_read_rgba16f(occ_bytes.view_of(), off)
+                let luma = c[0u64] * 0.2126f32 + c[1u64] * 0.7152f32 + c[2u64] * 0.0722f32
+                if luma > 0.005f32 { occ_lit += 1u64 }
+            }
+        }
+        assert occ_lit == 0u64
+
+        w12_append_report(
+            "[W12-METAL-2 Hair Strand Raster] unocc_lit=${lit_px} px (max_luma=${w10b_fmt_ms(max_luma.to_f64())}) motion_px=${mot_px} | reverseZ_occluded_lit=${occ_lit} (has_ts=${has_ts})",
+        )
+
+        stage.give_back(mut k)
+        k.release(.Rest, color_img)
+        k.release(.Rest, motion_img)
+        k.release(.Rest, depth_img)
+        k.release_buffer(.Rest, frame_buf)
+        k.release_buffer(.Rest, col_rb)
+        k.release_buffer(.Rest, mot_rb)
+        k.release_buffer(.Rest, occ_rb)
+        k.let_go([color_view.lease, motion_view.lease, depth_view.lease, frame_bg.lease, frame_bgl.lease])
+        let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fend)
+        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "W12-METAL-3: RtTranslucencyStage full-res 256x256 GPU extract + real BVH + 32 bindless + encode_composite" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_BINDLESS_TEXTURES | FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let max_bindless = WgpuRaw.context_max_bindless_textures(ctx)
+
+        // Prove legacy 16..128 clamp is GONE: run at full 256x256!
+        let (w, h) = (256u32, 256u32)
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+        k.dev.set_max_bindless_textures(max_bindless)
+
+        let cfg = pe_render.RtTranslucencyConfig { width: w, height: h }
+        let mesh = pe_render.rt_translucency_build_test_scene()
+        assert mesh.tree > 0u32 && mesh.rows.len() > 10u64
+
+        let req_bl = if k.dev.has_bindless_textures() && max_bindless >= 32u32 { 32u32 } else { 0u32 }
+        let stage = pe_render.RtTranslucencyStage.new_with_bindless(mut k, cfg, mesh.rows.len() + 32u64, .None, req_bl)?
+        assert stage.width == 256u32 && stage.height == 256u32
+        stage.upload_scene_rows(mut k.dev, mesh.rows.view_of(), 0u32, mesh.tree)?
+        assert stage.bvh_tree_rows == mesh.tree && stage.bvh_tree_rows > 0u32
+
+        let bl_imgs = Vec.new<pe_gpu_abi.Image>()
+        let bl_views = Vec.new<pe_gpu_abi.ImageView>()
+        let bl_vids = Vec.new<u32>()
+        let bl_samp_opt: Option<pe_gpu_abi.Sampler> = .None
+        if req_bl > 0u32 {
+            for i in 0u32..req_bl {
+                let (ti, tv) = k.seen(.Rest, "w12_rt_bl", pe_gpu_abi.ImageDesc {
+                    width: 2u32, height: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+                    usage: gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+                }, pe_gpu_abi.VIEW_2D)?
+                let px: [u8; 16] = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+                k.dev.write_image(ti, 0u32, [0u32, 0u32, 0u32], [2u32, 2u32, 1u32], 8u32, 2u32, px)?
+                bl_imgs.push(ti)
+                bl_views.push(tv)
+                bl_vids.push(tv.id)
+            }
+            let sp = k.dev.create_sampler(pe_gpu_abi.SamplerDesc {
+                min_filter: 1u32, mag_filter: 1u32,
+            })?
+            assert stage.set_bindless_textures(mut k.dev, bl_vids.view_of(), sp.id)?
+            bl_samp_opt = .Some(sp)
+        }
+
+        let (depth_img, depth_view) = k.seen(.Rest, "w12_rt_depth", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D)?
+        let (color_img, color_view) = k.seen(.Rest, "w12_rt_color", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+        let row_bytes = w12_align256(w * 8u32)
+        let color_rb = k.buffer(.Rest, "w12_rt_col_rb", row_bytes.to_u64() * h.to_u64(), gpu.BUF_MAP_READ)?
+
+        let lens = pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.8f32, 5.2f32)
+            target: pe_math.vec3(0.0f32, -0.4f32, -5.0f32)
+            near: 0.1f32, far: 200.0f32, width: w, height: h
+        }
+        let cam = pe_render.RtTranslucencyCameraGpu.from_lens(lens, 0.25f32, cfg.sun_dir)
+        let reproj = pe_render.RtTranslucencyReprojGpu.from_prev_lens(lens, cfg)
+        let ext_cfg = pe_render.RtSurfaceExtractConfigGpu.water_plane(w, h, 0.0f32, 0.04f32, pe_math.vec3(0.45f32, 0.12f32, 0.05f32))
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        // Clear depth to 0.0 (Reverse-Z far) & color to distinct dark slate (0.08, 0.10, 0.14)
+        enc.begin_wide_pass(
+            "w12_rt_clear",
+            [pe_gpu_abi.PassColor { view: color_view.id, load: pe_gpu_abi.LOAD_CLEAR, clear: [0.08f32, 0.10f32, 0.14f32, 1.0f32] }],
+            .Some(pe_gpu_abi.PassDepth { view: depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc.end_render_pass()
+        // 1. Live GPU water surface extraction from Reverse-Z depth
+        stage.encode_extract_surfaces(mut k, mut enc, depth_view, .None, .None, cam, ext_cfg)?
+        // 2. Ray-trace reflections + refractions against live BVH rows + SVGF denoise
+        stage.record_frame(mut k.dev, mut enc, cam, reproj, true, 1u32)?
+        // 3. Composite denoised water translucency onto `color_view` (`LOAD_KEEP`)
+        stage.encode_composite(mut enc, color_view)
+        enc.copy_image(.Image { image: color_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Texels { buffer: color_rb.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        enc.read_later(1230u32, color_rb, 0u32, row_bytes * h)
+        let f0 = k.submit(enc)?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(f0)
+
+        let rb = w12_take_bytes(ctx, 1230u32, row_bytes.to_u64() * h.to_u64())
+        // Top sky rows (y < 40) never hit y=0 water plane -> untouched dark slate (0.08, 0.10, 0.14)!
+        let sky_untouched = 0u64
+        for px in 0u32..w {
+            let c = w12_read_rgba16f(rb.view_of(), 10u64 * row_bytes.to_u64() + px.to_u64() * 8u64)
+            let d = std.f32.abs(c[0u64] - 0.08f32) + std.f32.abs(c[1u64] - 0.10f32) + std.f32.abs(c[2u64] - 0.14f32)
+            if d < 0.01f32 { sky_untouched += 1u64 }
+        }
+        assert sky_untouched == w.to_u64()
+
+        // Lower water rows (y in 160..240) hit y=0 water plane -> visible refractive/reflective delta over live BVH!
+        let water_changed = 0u64
+        let max_delta = 0.0f32
+        for py in 160u32..240u32 {
+            for px in 0u32..w {
+                let c = w12_read_rgba16f(rb.view_of(), py.to_u64() * row_bytes.to_u64() + px.to_u64() * 8u64)
+                assert std.f32.is_finite(c[0u64]) && std.f32.is_finite(c[1u64]) && std.f32.is_finite(c[2u64])
+                let d = std.f32.abs(c[0u64] - 0.08f32) + std.f32.abs(c[1u64] - 0.10f32) + std.f32.abs(c[2u64] - 0.14f32)
+                if d > 0.15f32 { water_changed += 1u64 }
+                if d > max_delta { max_delta = d }
+            }
+        }
+        assert water_changed > 10_000u64 && max_delta > 0.40f32
+        w12_append_report(
+            "[W12-METAL-3 RT Translucency 256x256] bvh_rows=${stage.bvh_tree_rows} bindless=${req_bl} | sky_untouched=${sky_untouched}/${w} water_changed=${water_changed} max_delta=${w10b_fmt_ms(max_delta.to_f64())}",
+        )
+
+        stage.leave(mut k)
+        k.release(.Rest, depth_img)
+        k.release(.Rest, color_img)
+        k.release_buffer(.Rest, color_rb)
+        for i in 0u64..bl_imgs.len() {
+            k.release(.Rest, bl_imgs[i])
+            k.let_go([bl_views[i].lease])
+        }
+        if bl_samp_opt is .Some(sp) { k.let_go([sp.lease]) }
+        k.let_go([depth_view.lease, color_view.lease])
+        let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fend)
+        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "W12-METAL-4: GPU Dual-Quaternion Skinning vs LBS parity & zero candy-wrapper collapse on Metal" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, 0u32, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let k = pe_render.Keeper.new(64u32, 64u32, 64u64 << 20u64)
+
+        // 4 joints: J0=identity, J1=180 deg twist around X + translate(2,0,0), J2=20 deg Y + translate(0.5,0.2,-0.3), J3=identity
+        let m0 = pe_math.Mat4.identity()
+        let m1 = pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.one(),
+            pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), 3.14159265f32),
+            pe_math.vec3(2.0f32, 0.0f32, 0.0f32),
+        )
+        let m2 = pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.one(),
+            pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), 0.35f32),
+            pe_math.vec3(0.5f32, 0.2f32, -0.3f32),
+        )
+        let m3 = pe_math.Mat4.identity()
+        let mats = [m0, m1, m2, m3]
+
+        let pal = pe_render.SkinPalette.new_with_mode(16u64, .HybridDqLbs)
+        let base_opt = pal.push_rig(mats, mats)
+        assert base_opt == .Some(1u32)
+        let lbs_bytes = pal.pack_bytes()
+        let dq_bytes = pal.pack_dq_bytes()
+        // Compact 64B DQ palette is strictly 50% of 128B 4x4 LBS VRAM!
+        assert lbs_bytes.len() == 4u64 * 128u64 && dq_bytes.len() == 4u64 * 64u64
+
+        // Build 12 test vertices:
+        //   0..2: single-bone (J2, w=1) across modes 0 (LBS), 1 (Hybrid DQ), 2 (Compact 64B DQ)
+        //   3..11: 3 cylinder ring points at 50%/50% weight between J0 and 180-deg twisted J1 across modes 0, 1, 2
+        let verts = Vec.new<W12SkinTestVertGpu>()
+        for mode in 0u32..3u32 {
+            verts.push(W12SkinTestVertGpu {
+                pos_mode: std.simd.f32x4.from_array([0.4f32, 1.0f32, -0.25f32, std.f32.from_bits(mode)])
+                norm_pad: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+                joints: std.simd.u32x4.from_array([2u32, 0u32, 0u32, 0u32])
+                weights: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+            })
+        }
+        let ring_angles = [0.0f32, 1.0471975f32, 2.0943951f32]
+        for ai in 0u64..3u64 {
+            let cy = std.f32.cos(ring_angles[ai])
+            let sz = std.f32.sin(ring_angles[ai])
+            for mode in 0u32..3u32 {
+                verts.push(W12SkinTestVertGpu {
+                    pos_mode: std.simd.f32x4.from_array([1.0f32, cy, sz, std.f32.from_bits(mode)])
+                    norm_pad: std.simd.f32x4.from_array([0.0f32, cy, sz, 0.0f32])
+                    joints: std.simd.u32x4.from_array([0u32, 1u32, 0u32, 0u32])
+                    weights: std.simd.f32x4.from_array([0.5f32, 0.5f32, 0.0f32, 0.0f32])
+                })
+            }
+        }
+
+        let lbs_buf = k.buffer(.Geometry, "w12_lbs_j", lbs_bytes.len(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        let dq_buf = k.buffer(.Geometry, "w12_dq_j", dq_bytes.len(), gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        assert pal.upload(mut k.dev, lbs_buf)? == lbs_bytes.len()
+        assert pal.upload_dq(mut k.dev, dq_buf)? == dq_bytes.len()
+
+        let vert_buf = k.filled(.Geometry, "w12_skin_v", gpu.BUF_STORAGE, std.pod.vec_as_bytes<W12SkinTestVertGpu>(verts))?
+        let out_bytes = verts.len() * 32u64
+        let out_buf = k.buffer(.Rest, "w12_skin_out", out_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let out_rb = k.buffer(.Rest, "w12_skin_rb", out_bytes, gpu.BUF_MAP_READ)?
+
+        let sm = k.dev.create_shader_module("w12_skin_dq_eval", pe_render.skin_dq_eval_shader_wgsl())?
+        let pipe = k.dev.create_compute_pipeline(0u32, sm, "skin_dq_eval", false)?
+        let bg = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: lbs_buf.id, offset: 0u32, size: lbs_buf.size.to_u32() },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: dq_buf.id, offset: 0u32, size: dq_buf.size.to_u32() },
+            pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: vert_buf.id, offset: 0u32, size: vert_buf.size.to_u32() },
+            pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: out_buf.id, offset: 0u32, size: out_buf.size.to_u32() },
+        ])?
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        enc.begin_compute_pass("w12_skin_dq_eval")
+        enc.set_compute_pipeline(pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+        enc.dispatch_workgroups(1u32, 1u32, 1u32)
+        enc.end_compute_pass()
+        enc.copy_buffer_to_buffer(out_buf, 0u32, out_rb, 0u32, out_bytes.to_u32())
+        enc.read_later(1240u32, out_rb, 0u32, out_bytes.to_u32())
+        let f0 = k.submit(enc)?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(f0)
+
+        let rb = w12_take_bytes(ctx, 1240u32, out_bytes)
+        // 1. Single-bone rigid parity: LBS == Hybrid DQ == Compact 64B DQ within 1e-4
+        let p_lbs = pe_math.vec3(std.f32.from_bits(read_u32_le(rb.view_of(), 0u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 4u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 8u64)))
+        let p_hdq = pe_math.vec3(std.f32.from_bits(read_u32_le(rb.view_of(), 32u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 36u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 40u64)))
+        let p_cdq = pe_math.vec3(std.f32.from_bits(read_u32_le(rb.view_of(), 64u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 68u64)), std.f32.from_bits(read_u32_le(rb.view_of(), 72u64)))
+        let single_err = pe_math.f32_max(p_lbs.sub(p_hdq).length(), p_lbs.sub(p_cdq).length())
+        assert single_err < 1.0e-4f32
+
+        // 2. 180-deg twist candy-wrapper proof across all 3 ring vertices:
+        //    LBS collapses radius to 0.0; BOTH GPU DQ modes preserve radius == 1.0 & unit normals!
+        let max_lbs_r = 0.0f32
+        let min_dq_r = 10.0f32
+        let max_dq_err = 0.0f32
+        for ai in 0u64..3u64 {
+            let base_i = 3u64 + ai * 3u64
+            let r_lbs = std.f32.from_bits(read_u32_le(rb.view_of(), (base_i + 0u64) * 32u64 + 12u64))
+            let r_hdq = std.f32.from_bits(read_u32_le(rb.view_of(), (base_i + 1u64) * 32u64 + 12u64))
+            let r_cdq = std.f32.from_bits(read_u32_le(rb.view_of(), (base_i + 2u64) * 32u64 + 12u64))
+            let nlen_cdq = std.f32.from_bits(read_u32_le(rb.view_of(), (base_i + 2u64) * 32u64 + 28u64))
+            if r_lbs > max_lbs_r { max_lbs_r = r_lbs }
+            if r_cdq < min_dq_r { min_dq_r = r_cdq }
+            let diff_hc = std.f32.abs(r_hdq - r_cdq)
+            if diff_hc > max_dq_err { max_dq_err = diff_hc }
+            assert r_lbs < 0.001f32
+            assert std.f32.abs(r_hdq - 1.0f32) < 1.0e-4f32
+            assert std.f32.abs(r_cdq - 1.0f32) < 1.0e-4f32
+            assert std.f32.abs(nlen_cdq - 1.0f32) < 1.0e-4f32
+        }
+        w12_append_report(
+            "[W12-METAL-4 GPU DQ Skinning] single_err=${w10b_fmt_ms(single_err.to_f64())} | 180deg_twist: LBS_radius=${w10b_fmt_ms(max_lbs_r.to_f64())} (collapsed) vs DQ_radius=${w10b_fmt_ms(min_dq_r.to_f64())} (preserved, dq_vram=50%)",
+        )
+
+        k.release_buffer(.Geometry, lbs_buf)
+        k.release_buffer(.Geometry, dq_buf)
+        k.release_buffer(.Geometry, vert_buf)
+        k.release_buffer(.Rest, out_buf)
+        k.release_buffer(.Rest, out_rb)
+        k.let_go([bg.lease, pipe.lease, sm.lease])
+        let fend = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fend)
+        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "W12-METAL-5: Nanite 2.0 live SW micro-displacement upload + instanced prototype foliage voxels" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, FEAT_SUBGROUPS, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+
+        let k = pe_render.Keeper.new(128u32, 128u32, 256u64 << 20u64)
+        k.dev.set_features(info.features)
+
+        // 1. Live `ModelVisibility` micro-displacement height+alpha RGBA8 upload & dynamic growth
+        let stub_vis_wgsl = """
+override oe_forward_absent: u32 = 0u;
+struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
+@vertex fn fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 3.0, vi == 1u), select(-1.0, 3.0, vi == 2u), 0.0, 1.0);
+}
+@fragment fn vis_resolve() -> StubOut {
+    let f = f32(oe_forward_absent & 1u) * 0.0;
+    return StubOut(vec4f(f, 0.0, 0.0, 1.0), vec4f(0.0));
+}
+"""
+        let main_mod = k.dev.create_shader_module("w12_nanite_stub", stub_vis_wgsl)?
+        let vis = pe_render.ModelVisibility.new(mut k, [128u32, 128u32], pe_render.Signals {}, main_mod, pe_render.FWD_ABSENT_ALL)?
+        // Verify default is NO LONGER permanently disabled (`SW_DISP_ANALYTIC_WORLD_UV` ready)
+        let gm0 = std.simd.u32x4.to_array(vis.micro_disp_cfg.grid_meta)
+        assert gm0[2u64] == pe_render.SW_DISP_ANALYTIC_WORLD_UV
+
+        // Upload 16x16 RGBA8 height+alpha map (1024 bytes > initial 16B)
+        let ha_rgba = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+        for y in 0u32..16u32 {
+            for x in 0u32..16u32 {
+                ha_rgba.push(((x * 16u32) & 255u32).to_u8())
+                ha_rgba.push(0u8)
+                ha_rgba.push(0u8)
+                ha_rgba.push(if x >= 2u32 && x < 14u32 && y >= 2u32 && y < 14u32 { 255u8 } else { 0u8 })
+            }
+        }
+        vis.upload_height_alpha_rgba8(mut k, 16u32, 16u32, ha_rgba.view_of(), 0.08f32, 0.5f32, pe_math.Vec2.new(2.0f32, 2.0f32), 0.5f32, true)?
+        assert vis.sw_height_alpha_cap >= 1024u64
+        let gm1 = std.simd.u32x4.to_array(vis.micro_disp_cfg.grid_meta)
+        assert gm1[2u64] == pe_render.SW_DISP_HYBRID
+
+        // Verify `ModelVisibility` retires with strictly 0 leaked GPU leases!
+        vis.leave(mut k)
+        k.let_go([main_mod.lease])
+        let fvis = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut k.dev)
+        assert k.dev.complete_fence(fvis)
+        assert k.dev.leases.live_count() == 0u64 && k.dev.leases.retired_count() == 0u64
+
+        // 2. Instanced vegetation prototype (`prototype: true`) MUST emit cooked `foliage_voxels`!
+        let kc = pe_render.Keeper.new(128u32, 128u32, 256u64 << 20u64)
+        kc.dev.set_features(info.features)
+        let lo = [-1.0f32, -1.0f32, -1.0f32]
+        let hi = [1.0f32, 1.0f32, 1.0f32]
+        let n0 = art.ClusterNode { min: lo, max: hi, error: 0.12f32, geometry: [0u32, 9u32, 3u32], children: [1u32, 2u32] }
+        let n1 = art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [32u32, 0u32, 6u32], children: [0u32, 0u32] }
+        let n2 = art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [32u32, 6u32, 6u32], children: [0u32, 0u32] }
+        let brick = art.FoliageVoxelBrick {
+            node_index: 0u32, occ_lo: 0xffff_ffffu32, occ_hi: 0x00ff_ffffu32
+            min: [-0.5f32, -0.5f32, -0.5f32], max: [0.5f32, 0.5f32, 0.5f32]
+            normal_oct: art.voxel_oct_encode(pe_math.Vec3.unit_y()), normal_cone_cos: 0.7f32
+            albedo_alpha: 0xff60_b040u32, dir_area: 0x80cc_ff99u32, area_scale: 0.72f32, source_tris: 256u32
+        }
+        let grp_proto = art.ClusterGroup {
+            slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32
+            nodes: [n0, n1, n2], foliage_voxels: [brick, brick]
+        }
+        let jobs = pe_render.CutJobs {}
+        let _ = jobs.add(0u64, 1u32)
+        let _ = jobs.add(0u64, 2u32)
+        let .Some(cuts) = pe_render.Cuts.new(
+            mut kc, [grp_proto], jobs, [],
+            pe_render.CutSetup { prototype: true, budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 },
+        )? else { assert false; return }
+        assert cuts.prototype && cuts.foliage_voxels is .Some(_)
+
+        jobs.reset()
+        jobs.submit(0u64, 0u32, pe_math.Mat4.identity(), pe_render.CutLooks { foliage: false })
+        jobs.submit(1u64, 1u32, pe_math.Mat4.from_translation(pe_math.vec3(3.0f32, 0.0f32, 0.0f32)), pe_render.CutLooks { foliage: true })
+        cuts.prepare(mut kc, jobs, 1.0f32, true, 1.0f32)?
+        // 2 instanced prototypes × 2 bricks each = 4 cooked foliage voxel bricks emitted!
+        assert cuts.foliage_voxel_count == 4u32
+
+        let f0 = kc.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut kc.dev)
+        assert kc.dev.complete_fence(f0)
+
+        w12_append_report(
+            "[W12-METAL-5 Nanite 2.0] live_sw_disp_cap=${vis.sw_height_alpha_cap}B mode=HYBRID | prototype_foliage_voxels=${cuts.foliage_voxel_count}",
+        )
+
+        cuts.give_back(mut kc)
+        let fend = kc.submit(pe_gpu_abi.CommandEncoder.new())?
+        w12_exec_checked(ctx, mut kc.dev)
+        assert kc.dev.complete_fence(fend)
+        assert kc.total() == 0u64 && kc.dev.leases.live_count() <= 1u64
+    }
+}

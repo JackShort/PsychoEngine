@@ -37,28 +37,229 @@ pub fn skin_transmission(metres: f32, shape: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Skeletal Skinning Palette Uploader (`ModelJointGpu`, 128 B/joint)
+// Skeletal Skinning Palette Uploader (4x4 LBS + Compact 64 B Dual-Quaternion)
 // ---------------------------------------------------------------------------
 
 pub const MAX_SKIN_JOINTS: u64 = 16_384u64
+pub const DQ_JOINT_BYTES: u64 = 64u64
+
+/// Bit 29 of `ObjectRow.custom[2]` (`custom_mat.z` in `main.wgsl` & `vis_raster.wgsl`):
+/// activates GPU Dual-Quaternion + LBS scale-preserving vertex skinning over 4x4 `ModelJoint`s.
+pub const ROW_SKIN_DQ: u32 = 1u32 << 29u32
+/// Bit 31 of `ObjectRow.custom[2]` (`custom_mat.z` in `main.wgsl` & `vis_raster.wgsl`):
+/// reads compact 64-byte `SkinDqJointGpu` pairs directly from `model_joints` (50% VRAM vs LBS).
+pub const ROW_SKIN_DQ_COMPACT: u32 = 1u32 << 31u32
+
+/// Runtime GPU skinning mode selected on `SkinPalette` and `LivingModels`.
+@derive(Copy, Eq, Show)
+pub enum SkinMode {
+    /// Standard 4x4 Linear Blend Skinning (`128 B/joint`).
+    Lbs
+    /// Compact Dual-Quaternion Skinning (`64 B/joint`, zero candy-wrapper volume collapse).
+    DualQuaternion
+    /// Dual-Quaternion rotation/translation + linear scale blend over 4x4 joint matrices.
+    HybridDqLbs
+}
+
+/// Exact 32-byte `std430` unit dual quaternion `(real, dual)` (`dot(real, real) == 1`, `dot(real, dual) == 0`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct DualQuatGpu {
+    pub real: simd<f32, 4>
+    pub dual: simd<f32, 4>
+}
+
+pub fn DualQuatGpu.identity() -> DualQuatGpu {
+    DualQuatGpu {
+        real: f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        dual: f32x4_zero()
+    }
+}
+
+/// Constructs a unit dual quaternion from a rotation quaternion `q` and world translation `t`.
+@deterministic
+pub fn DualQuatGpu.from_quat_translation(q_in: pe_math.Quat, t: pe_math.Vec3) -> DualQuatGpu {
+    let q = q_in.normalize_or_identity()
+    let qr = if q.w < 0.0f32 { pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w) } else { q }
+    let qd_x = 0.5f32 * ( t.x * qr.w + t.y * qr.z - t.z * qr.y)
+    let qd_y = 0.5f32 * (-t.x * qr.z + t.y * qr.w + t.z * qr.x)
+    let qd_z = 0.5f32 * ( t.x * qr.y - t.y * qr.x + t.z * qr.w)
+    let qd_w = 0.5f32 * (-t.x * qr.x - t.y * qr.y - t.z * qr.z)
+    DualQuatGpu {
+        real: f32x4(qr.x, qr.y, qr.z, qr.w)
+        dual: f32x4(qd_x, qd_y, qd_z, qd_w)
+    }
+}
+
+/// Extracts the rigid unit dual quaternion from a 4x4 affine bone matrix (orthonormalizing any scale).
+@deterministic
+pub fn DualQuatGpu.from_mat4(m: pe_math.Mat4) -> DualQuatGpu {
+    let c0 = m.x_axis.truncate()
+    let c1 = m.y_axis.truncate()
+    let c2 = m.z_axis.truncate()
+    let sx = c0.length()
+    let sy = c1.length()
+    let sz = c2.length()
+    if (sx + sy + sz) < 1.0e-6f32 {
+        return DualQuatGpu.identity()
+    }
+    let rx = c0.scale(1.0f32 / pe_math.f32_max(sx, 1.0e-6f32))
+    let ry = c1.scale(1.0f32 / pe_math.f32_max(sy, 1.0e-6f32))
+    let rz0 = c2.scale(1.0f32 / pe_math.f32_max(sz, 1.0e-6f32))
+    let det_sign = if rx.dot(ry.cross(rz0)) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let qr = pe_math.Quat.from_rotation_axes(rx, ry, rz0.scale(det_sign)).normalize_or_identity()
+    DualQuatGpu.from_quat_translation(qr, m.w_axis.truncate())
+}
+
+/// Converts a dual quaternion back to an exact rigid orthonormal `pe_math.Mat4`.
+@deterministic
+pub fn DualQuatGpu.to_mat4(dq: DualQuatGpu) -> pe_math.Mat4 {
+    let ra = std.simd.f32x4.to_array(dq.real)
+    let da = std.simd.f32x4.to_array(dq.dual)
+    let len2 = ra[0u64] * ra[0u64] + ra[1u64] * ra[1u64] + ra[2u64] * ra[2u64] + ra[3u64] * ra[3u64]
+    if len2 < 1.0e-12f32 { return pe_math.Mat4.identity() }
+    let inv = 1.0f32 / std.f32.sqrt(len2)
+    let rx = ra[0u64] * inv; let ry = ra[1u64] * inv; let rz = ra[2u64] * inv; let rw = ra[3u64] * inv
+    let dot_rd = (ra[0u64] * da[0u64] + ra[1u64] * da[1u64] + ra[2u64] * da[2u64] + ra[3u64] * da[3u64]) * inv * inv
+    let dx = (da[0u64] - rx * dot_rd) * inv
+    let dy = (da[1u64] - ry * dot_rd) * inv
+    let dz = (da[2u64] - rz * dot_rd) * inv
+    let dw = (da[3u64] - rw * dot_rd) * inv
+
+    let x2 = rx + rx; let y2 = ry + ry; let z2 = rz + rz
+    let xx = rx * x2; let xy = rx * y2; let xz = rx * z2
+    let yy = ry * y2; let yz = ry * z2; let zz = rz * z2
+    let wx = rw * x2; let wy = rw * y2; let wz = rw * z2
+    let tx = 2.0f32 * (-dw * rx + dx * rw - dy * rz + dz * ry)
+    let ty = 2.0f32 * (-dw * ry + dy * rw - dz * rx + dx * rz)
+    let tz = 2.0f32 * (-dw * rz + dz * rw - dx * ry + dy * rx)
+    pe_math.Mat4.from_cols(
+        pe_math.vec4(1.0f32 - (yy + zz), xy + wz, xz - wy, 0.0f32),
+        pe_math.vec4(xy - wz, 1.0f32 - (xx + zz), yz + wx, 0.0f32),
+        pe_math.vec4(xz + wy, yz - wx, 1.0f32 - (xx + yy), 0.0f32),
+        pe_math.vec4(tx, ty, tz, 1.0f32),
+    )
+}
+
+/// Exact 64-byte `std430` double-frame Dual-Quaternion joint (`cur` + `old` for exact skinned motion
+/// vectors at **50% VRAM / bandwidth** vs 128-byte `ModelJointGpu`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SkinDqJointGpu {
+    pub cur_real: simd<f32, 4>
+    pub cur_dual: simd<f32, 4>
+    pub old_real: simd<f32, 4>
+    pub old_dual: simd<f32, 4>
+}
+
+pub fn SkinDqJointGpu.identity() -> SkinDqJointGpu {
+    let id = DualQuatGpu.identity()
+    SkinDqJointGpu { cur_real: id.real, cur_dual: id.dual, old_real: id.real, old_dual: id.dual }
+}
+
+@deterministic
+pub fn SkinDqJointGpu.from_mat4s(cur: pe_math.Mat4, old: pe_math.Mat4) -> SkinDqJointGpu {
+    let c = DualQuatGpu.from_mat4(cur)
+    let o = DualQuatGpu.from_mat4(old)
+    SkinDqJointGpu { cur_real: c.real, cur_dual: c.dual, old_real: o.real, old_dual: o.dual }
+}
+
+@deterministic
+pub fn SkinDqJointGpu.from_joint_row(row: JointRow) -> SkinDqJointGpu {
+    let cur = pe_math.Mat4.from_cols_array(row.current)
+    let old = pe_math.Mat4.from_cols_array(row.previous)
+    SkinDqJointGpu.from_mat4s(cur, old)
+}
+
+/// Deterministic CPU Dual-Quaternion Linear Blend (DLB) matching `main.wgsl::skin_deform_dq`
+/// and `vis_raster.wgsl::vis_skin_deform_dq` bit-for-bit (with antipodal hemisphere alignment).
+@deterministic
+pub fn dq_skin_blend_cpu(joints: [DualQuatGpu], ids: [u32; 4], weights: [f32; 4]) -> pe_math.Mat4 {
+    if joints.is_empty() { return pe_math.Mat4.identity() }
+    let max_i = joints.len() - 1u64
+    let d0 = joints[std.num.min(ids[0u64].to_u64(), max_i)]
+    let r0 = std.simd.f32x4.to_array(d0.real)
+    let u0 = std.simd.f32x4.to_array(d0.dual)
+    let br = [r0[0u64] * weights[0u64], r0[1u64] * weights[0u64], r0[2u64] * weights[0u64], r0[3u64] * weights[0u64]]
+    let bd = [u0[0u64] * weights[0u64], u0[1u64] * weights[0u64], u0[2u64] * weights[0u64], u0[3u64] * weights[0u64]]
+    for k in 1u64..4u64 {
+        let wk = weights[k]
+        if wk <= 0.0f32 { continue }
+        let dk = joints[std.num.min(ids[k].to_u64(), max_i)]
+        let rk = std.simd.f32x4.to_array(dk.real)
+        let uk = std.simd.f32x4.to_array(dk.dual)
+        let dot0 = r0[0u64] * rk[0u64] + r0[1u64] * rk[1u64] + r0[2u64] * rk[2u64] + r0[3u64] * rk[3u64]
+        let s = if dot0 < 0.0f32 { -wk } else { wk }
+        for c in 0u64..4u64 {
+            br[c] = br[c] + rk[c] * s
+            bd[c] = bd[c] + uk[c] * s
+        }
+    }
+    DualQuatGpu.to_mat4(DualQuatGpu {
+        real: f32x4(br[0u64], br[1u64], br[2u64], br[3u64])
+        dual: f32x4(bd[0u64], bd[1u64], bd[2u64], bd[3u64])
+    })
+}
+
+/// Deterministic CPU 4x4 Linear Blend Skinning (LBS) reference for parity & volume comparisons.
+@deterministic
+pub fn lbs_skin_blend_cpu(joints: [pe_math.Mat4], ids: [u32; 4], weights: [f32; 4]) -> pe_math.Mat4 {
+    if joints.is_empty() { return pe_math.Mat4.identity() }
+    let max_i = joints.len() - 1u64
+    let m0 = joints[std.num.min(ids[0u64].to_u64(), max_i)]
+    let x = m0.x_axis.scale(weights[0u64])
+    let y = m0.y_axis.scale(weights[0u64])
+    let z = m0.z_axis.scale(weights[0u64])
+    let w = m0.w_axis.scale(weights[0u64])
+    for k in 1u64..4u64 {
+        let wk = weights[k]
+        if wk <= 0.0f32 { continue }
+        let mk = joints[std.num.min(ids[k].to_u64(), max_i)]
+        x = x.add(mk.x_axis.scale(wk))
+        y = y.add(mk.y_axis.scale(wk))
+        z = z.add(mk.z_axis.scale(wk))
+        w = w.add(mk.w_axis.scale(wk))
+    }
+    pe_math.Mat4.from_cols(x, y, z, w)
+}
 
 /// Double-frame skeletal joint palette tracking both `current` and `old` joint transforms
-/// for exact skinned motion vectors and GPU cluster bounding-box posing (`vis_raster.wgsl`).
+/// in 4x4 LBS (`128 B/joint`) and/or compact Dual-Quaternion (`64 B/joint`) layouts for exact
+/// skinned motion vectors and GPU cluster bounding-box posing (`main.wgsl` & `vis_raster.wgsl`).
 pub struct SkinPalette {
     pub joints: Vec<ModelJointGpu>
+    pub dq_joints: Vec<SkinDqJointGpu> = Vec.new<SkinDqJointGpu>()
+    pub mode: SkinMode = .Lbs
     pub active_count: u32
 }
 
 pub fn SkinPalette.new(capacity: u64) -> SkinPalette {
+    SkinPalette.new_with_mode(capacity, .Lbs)
+}
+
+pub fn SkinPalette.new_with_mode(capacity: u64, mode: SkinMode) -> SkinPalette {
     let cap = if capacity > MAX_SKIN_JOINTS { MAX_SKIN_JOINTS } else { capacity }
     SkinPalette {
-        joints: Vec.with_capacity<ModelJointGpu>(cap)
+        joints: Vec.with_capacity<ModelJointGpu>(if mode == .DualQuaternion { 0u64 } else { cap })
+        dq_joints: Vec.with_capacity<SkinDqJointGpu>(if mode == .Lbs { 0u64 } else { cap })
+        mode
         active_count: 0u32
     }
 }
 
+pub fn SkinPalette.set_mode(mut p: SkinPalette, mode: SkinMode) {
+    p.mode = mode
+}
+
 pub fn SkinPalette.clear(mut p: SkinPalette) {
     p.joints.clear()
+    p.dq_joints.clear()
     p.active_count = 0u32
 }
 
@@ -70,33 +271,65 @@ pub fn SkinPalette.push_rig(
     prev_mats: [pe_math.Mat4],
 ) -> Option<u32> {
     let n = current_mats.len()
-    if n == 0u64 || p.joints.len() + n > MAX_SKIN_JOINTS {
+    let cur_len = if p.mode == .DualQuaternion { p.dq_joints.len() } else { p.joints.len() }
+    if n == 0u64 || cur_len + n > MAX_SKIN_JOINTS {
         return .None
     }
-    let base_plus_1 = p.joints.len().to_u32() + 1u32
+    let base_plus_1 = cur_len.to_u32() + 1u32
     for i in 0u64..n {
-        let cur = Mat4Gpu.from_mat4(current_mats[i])
-        let old = if i < prev_mats.len() { Mat4Gpu.from_mat4(prev_mats[i]) } else { cur }
-        p.joints.push(ModelJointGpu { current: cur, old })
+        let cur_m = current_mats[i]
+        let old_m = if i < prev_mats.len() { prev_mats[i] } else { cur_m }
+        if p.mode != .DualQuaternion {
+            p.joints.push(ModelJointGpu {
+                current: Mat4Gpu.from_mat4(cur_m)
+                old: Mat4Gpu.from_mat4(old_m)
+            })
+        }
+        if p.mode != .Lbs {
+            p.dq_joints.push(SkinDqJointGpu.from_mat4s(cur_m, old_m))
+        }
     }
-    p.active_count = p.joints.len().to_u32()
+    p.active_count = (cur_len + n).to_u32()
     .Some(base_plus_1)
 }
 
-/// Serializes the entire joint palette to contiguous `std430` GPU bytes with zero `std.Unsafe`.
-pub fn SkinPalette.pack_bytes(p: SkinPalette) -> Vec<u8> {
-    let total = p.joints.len() * 128u64
-    let out = Vec.with_capacity<u8>(total)
-    for i in 0u64..p.joints.len() {
-        let jb = std.pod.to_bytes<ModelJointGpu>(p.joints[i])
-        for k in 0u64..jb.len() {
-            out.push(jb[k])
-        }
+/// Appends one skinned rig's joints directly into the compact 64-byte Dual-Quaternion palette.
+pub fn SkinPalette.push_rig_dq(
+    mut p: SkinPalette,
+    current_mats: [pe_math.Mat4],
+    prev_mats: [pe_math.Mat4],
+) -> Option<u32> {
+    let n = current_mats.len()
+    if n == 0u64 || p.dq_joints.len() + n > MAX_SKIN_JOINTS {
+        return .None
     }
-    out
+    let base_plus_1 = p.dq_joints.len().to_u32() + 1u32
+    for i in 0u64..n {
+        let cur_m = current_mats[i]
+        let old_m = if i < prev_mats.len() { prev_mats[i] } else { cur_m }
+        p.dq_joints.push(SkinDqJointGpu.from_mat4s(cur_m, old_m))
+    }
+    p.active_count = p.dq_joints.len().to_u32()
+    .Some(base_plus_1)
 }
 
-/// Uploads the packed joint palette into a `pe-gpu-abi` storage buffer.
+/// Serializes the 4x4 LBS joint palette to contiguous `std430` GPU bytes with zero `std.Unsafe`.
+pub fn SkinPalette.pack_bytes(p: SkinPalette) -> Vec<u8> {
+    std.pod.slice_to_bytes<ModelJointGpu>(p.joints.view_of())
+}
+
+/// Serializes the compact 64-byte Dual-Quaternion joint palette (padded to an even joint count so
+/// byte length is always a multiple of 128 B = `ModelJoint` stride for zero-rebind `ROW_SKIN_DQ_COMPACT`).
+pub fn SkinPalette.pack_dq_bytes(p: view SkinPalette) -> Vec<u8> {
+    let raw = std.pod.slice_to_bytes<SkinDqJointGpu>(p.dq_joints.view_of())
+    if (p.dq_joints.len() & 1u64) != 0u64 {
+        let pad = std.pod.to_bytes<SkinDqJointGpu>(SkinDqJointGpu.identity())
+        for k in 0u64..pad.len() { raw.push(pad[k]) }
+    }
+    raw
+}
+
+/// Uploads the packed 4x4 LBS joint palette into a `pe-gpu-abi` storage buffer.
 pub fn SkinPalette.upload(
     p: SkinPalette,
     mut device: pe_gpu_abi.GpuDevice,
@@ -107,6 +340,171 @@ pub fn SkinPalette.upload(
     let q = device.queue()
     q.write_buffer(mut device, joint_buf, 0u32, bytes.view_of())?
     bytes.len()
+}
+
+/// Uploads the compact 64-byte Dual-Quaternion joint palette into a `pe-gpu-abi` storage buffer.
+pub fn SkinPalette.upload_dq(
+    p: view SkinPalette,
+    mut device: pe_gpu_abi.GpuDevice,
+    dq_buf: pe_gpu_abi.Buffer,
+) -> u64 fails { pe_gpu_abi.AbiError } {
+    if p.dq_joints.is_empty() { return 0u64 }
+    let bytes = p.pack_dq_bytes()
+    let q = device.queue()
+    q.write_buffer(mut device, dq_buf, 0u32, bytes.view_of())?
+    bytes.len()
+}
+
+/// Standalone WGSL compute kernel mirroring `main.wgsl` & `vis_raster.wgsl` GPU Dual-Quaternion
+/// vs 4x4 LBS skinning for hardware Metal GPU parity & candy-wrapper volume tests.
+/// - `mode == 0u`: 4x4 LBS (`lbs_joints`)
+/// - `mode == 1u`: DQ+LBS extracted from 4x4 `lbs_joints` (`ROW_SKIN_DQ`)
+/// - `mode == 2u`: Compact 64-byte `dq_joints` (`ROW_SKIN_DQ_COMPACT`)
+pub fn skin_dq_eval_shader_wgsl() -> str {
+    r#"
+struct SkinJointLbs {
+    current: mat4x4f,
+    old: mat4x4f,
+}
+struct SkinJointDq {
+    cur_real: vec4f,
+    cur_dual: vec4f,
+    old_real: vec4f,
+    old_dual: vec4f,
+}
+struct SkinTestVert {
+    pos_mode: vec4f,  // xyz = rest pos, w = bitcast<f32>(mode_u32)
+    norm_pad: vec4f,  // xyz = rest normal, w = 0
+    joints: vec4u,
+    weights: vec4f,
+}
+struct SkinTestOut {
+    pos_radius: vec4f, // xyz = skinned pos, w = radial distance from X axis
+    norm_len: vec4f,   // xyz = skinned normal, w = length(normal)
+}
+
+@group(0) @binding(0) var<storage, read> lbs_joints: array<SkinJointLbs>;
+@group(0) @binding(1) var<storage, read> dq_joints: array<SkinJointDq>;
+@group(0) @binding(2) var<storage, read> verts: array<SkinTestVert>;
+@group(0) @binding(3) var<storage, read_write> out_verts: array<SkinTestOut>;
+
+struct EvalDq { qr: vec4f, qd: vec4f, sc: vec3f }
+
+fn ev_mat3_to_quat(x: vec3f, y: vec3f, z: vec3f) -> vec4f {
+    if (z.z <= 0.0) {
+        let most = 1.0 - z.z;
+        let rest = y.y - x.x;
+        if (rest <= 0.0) {
+            let four = max(most - rest, 1e-12);
+            let k = 0.5 * inverseSqrt(four);
+            return vec4f(four * k, (x.y + y.x) * k, (x.z + z.x) * k, (y.z - z.y) * k);
+        }
+        let four = max(most + rest, 1e-12);
+        let k = 0.5 * inverseSqrt(four);
+        return vec4f((x.y + y.x) * k, four * k, (y.z + z.y) * k, (z.x - x.z) * k);
+    }
+    let most = 1.0 + z.z;
+    let rest = y.y + x.x;
+    if (rest <= 0.0) {
+        let four = max(most - rest, 1e-12);
+        let k = 0.5 * inverseSqrt(four);
+        return vec4f((x.z + z.x) * k, (y.z + z.y) * k, four * k, (x.y - y.x) * k);
+    }
+    let four = max(most + rest, 1e-12);
+    let k = 0.5 * inverseSqrt(four);
+    return vec4f((y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, four * k);
+}
+
+fn ev_mat4_to_dq(m: mat4x4f) -> EvalDq {
+    let sx = length(m[0].xyz);
+    let sy = length(m[1].xyz);
+    let sz = length(m[2].xyz);
+    if ((sx + sy + sz) < 1e-6) { return EvalDq(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0), vec3f(0.0)); }
+    let rx = m[0].xyz / max(sx, 1e-6);
+    let ry = m[1].xyz / max(sy, 1e-6);
+    let rz = m[2].xyz / max(sz, 1e-6);
+    let det_sign = select(1.0, -1.0, dot(rx, cross(ry, rz)) < 0.0);
+    let qr = normalize(ev_mat3_to_quat(rx, ry, rz * det_sign));
+    let t = m[3].xyz;
+    let qd = vec4f(
+        0.5 * ((t.x * qr.w) + (t.y * qr.z) - (t.z * qr.y)),
+        0.5 * ((-t.x * qr.z) + (t.y * qr.w) + (t.z * qr.x)),
+        0.5 * ((t.x * qr.y) - (t.y * qr.x) + (t.z * qr.w)),
+        0.5 * ((-t.x * qr.x) - (t.y * qr.y) - (t.z * qr.z)),
+    );
+    return EvalDq(qr, qd, vec3f(sx, sy, sz * det_sign));
+}
+
+fn ev_dq_to_mat4(qr_in: vec4f, qd_in: vec4f, sc: vec3f) -> mat4x4f {
+    let len2 = dot(qr_in, qr_in);
+    if (len2 < 1e-12) { return mat4x4f(vec4f(1.0,0.0,0.0,0.0), vec4f(0.0,1.0,0.0,0.0), vec4f(0.0,0.0,1.0,0.0), vec4f(0.0,0.0,0.0,1.0)); }
+    let inv_len = inverseSqrt(len2);
+    let nr = qr_in * inv_len;
+    let nd = (qd_in - (nr * ((dot(qr_in, qd_in) * inv_len) * inv_len))) * inv_len;
+    let x2 = nr.x + nr.x; let y2 = nr.y + nr.y; let z2 = nr.z + nr.z;
+    let xx = nr.x * x2; let xy = nr.x * y2; let xz = nr.x * z2;
+    let yy = nr.y * y2; let yz = nr.y * z2; let zz = nr.z * z2;
+    let wx = nr.w * x2; let wy = nr.w * y2; let wz = nr.w * z2;
+    let c0 = vec4f((1.0 - (yy + zz)) * sc.x, (xy + wz) * sc.x, (xz - wy) * sc.x, 0.0);
+    let c1 = vec4f((xy - wz) * sc.y, (1.0 - (xx + zz)) * sc.y, (yz + wx) * sc.y, 0.0);
+    let c2 = vec4f((xz + wy) * sc.z, (yz - wx) * sc.z, (1.0 - (xx + yy)) * sc.z, 0.0);
+    let tx = 2.0 * (((-nd.w * nr.x) + (nd.x * nr.w)) - (nd.y * nr.z) + (nd.z * nr.y));
+    let ty = 2.0 * (((-nd.w * nr.y) + (nd.y * nr.w)) - (nd.z * nr.x) + (nd.x * nr.z));
+    let tz = 2.0 * (((-nd.w * nr.z) + (nd.z * nr.w)) - (nd.x * nr.y) + (nd.y * nr.x));
+    return mat4x4f(c0, c1, c2, vec4f(tx, ty, tz, 1.0));
+}
+
+fn ev_load_dq(j_idx: u32, compact: bool) -> EvalDq {
+    if (compact) {
+        return EvalDq(dq_joints[j_idx].cur_real, dq_joints[j_idx].cur_dual, vec3f(1.0));
+    }
+    return ev_mat4_to_dq(lbs_joints[j_idx].current);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn skin_dq_eval(@builtin(global_invocation_id) gid: vec3u) {
+    let idx = gid.x;
+    if (idx >= arrayLength(&verts)) { return; }
+    let v = verts[idx];
+    let mode = bitcast<u32>(v.pos_mode.w);
+    let j = v.joints;
+    let w = v.weights;
+    var m: mat4x4f;
+    if (mode == 0u) {
+        m = lbs_joints[j.x].current * w.x;
+        if (w.y > 0.0) { m = m + lbs_joints[j.y].current * w.y; }
+        if (w.z > 0.0) { m = m + lbs_joints[j.z].current * w.z; }
+        if (w.w > 0.0) { m = m + lbs_joints[j.w].current * w.w; }
+    } else {
+        let compact = (mode == 2u);
+        let d0 = ev_load_dq(j.x, compact);
+        var br = d0.qr * w.x;
+        var bd = d0.qd * w.x;
+        var sc = d0.sc * w.x;
+        if (w.y > 0.0) {
+            let d1 = ev_load_dq(j.y, compact);
+            let s1 = select(1.0, -1.0, dot(d0.qr, d1.qr) < 0.0);
+            br = br + d1.qr * (w.y * s1); bd = bd + d1.qd * (w.y * s1); sc = sc + d1.sc * w.y;
+        }
+        if (w.z > 0.0) {
+            let d2 = ev_load_dq(j.z, compact);
+            let s2 = select(1.0, -1.0, dot(d0.qr, d2.qr) < 0.0);
+            br = br + d2.qr * (w.z * s2); bd = bd + d2.qd * (w.z * s2); sc = sc + d2.sc * w.z;
+        }
+        if (w.w > 0.0) {
+            let d3 = ev_load_dq(j.w, compact);
+            let s3 = select(1.0, -1.0, dot(d0.qr, d3.qr) < 0.0);
+            br = br + d3.qr * (w.w * s3); bd = bd + d3.qd * (w.w * s3); sc = sc + d3.sc * w.w;
+        }
+        m = ev_dq_to_mat4(br, bd, sc);
+    }
+    let sp = (m * vec4f(v.pos_mode.xyz, 1.0)).xyz;
+    let sn = (m * vec4f(v.norm_pad.xyz, 0.0)).xyz;
+    let nlen = length(sn);
+    let nunit = select(vec3f(0.0, 1.0, 0.0), sn / nlen, nlen > 1e-6);
+    out_verts[idx] = SkinTestOut(vec4f(sp, length(sp.yz)), vec4f(nunit, nlen));
+}
+"#
 }
 
 // ---------------------------------------------------------------------------
