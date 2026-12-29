@@ -628,6 +628,7 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
 
 /// Encodes one square RGBA8 `(color, response)` pair into a portable `MAT1` packet
 /// (JPEG color q=89, JPEG response q=88, raw deflate alpha+metal level 5), matching `surfaces.rs::encode`.
+@overflow(wrap)
 pub fn encode_mat1_from_rgba(
     slot: u32,
     edge: u32,
@@ -639,17 +640,25 @@ pub fn encode_mat1_from_rgba(
     if color_rgba.len() != 4u64 * n || response_rgba.len() != 4u64 * n {
         fail .InvalidDimensions("MAT1 source buffer length mismatch")
     }
-    let rgb = Vec.with_capacity<u8>(3u64 * n)
-    let resp = Vec.with_capacity<u8>(3u64 * n)
-    let extra = Vec.with_capacity<u8>(2u64 * n)
-    for i in 0u64..n {
-        let o = i * 4u64
-        rgb.push(color_rgba[o]); rgb.push(color_rgba[o + 1u64]); rgb.push(color_rgba[o + 2u64])
-        resp.push(response_rgba[o]); resp.push(response_rgba[o + 1u64]); resp.push(response_rgba[o + 2u64])
-        extra.push(color_rgba[o + 3u64]); extra.push(response_rgba[o + 3u64])
+    let rgb = Vec.filled<u8>(3u64 * n, 0u8)
+    let resp = Vec.filled<u8>(3u64 * n, 0u8)
+    let extra = Vec.filled<u8>(2u64 * n, 0u8)
+    let rgb_m = rgb.items.slice_mut(0u64, 3u64 * n)
+    let resp_m = resp.items.slice_mut(0u64, 3u64 * n)
+    let extra_m = extra.items.slice_mut(0u64, 2u64 * n)
+    let o = 0u64
+    let r = 0u64
+    let e = 0u64
+    for _ in 0u64..n {
+        rgb_m[r] = color_rgba[o]; rgb_m[r + 1u64] = color_rgba[o + 1u64]; rgb_m[r + 2u64] = color_rgba[o + 2u64]
+        resp_m[r] = response_rgba[o]; resp_m[r + 1u64] = response_rgba[o + 1u64]; resp_m[r + 2u64] = response_rgba[o + 2u64]
+        extra_m[e] = color_rgba[o + 3u64]; extra_m[e + 1u64] = response_rgba[o + 3u64]
+        o += 4u64
+        r += 3u64
+        e += 2u64
     }
-    let base_jpg = jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
-    let resp_jpg = jpeg_encode_baseline(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
+    let base_jpg = jpeg_encode_baseline_serial(rgb.view_of(), edge, edge, 3u8, VT_COLOR_QUALITY)?
+    let resp_jpg = jpeg_encode_baseline_serial(resp.view_of(), edge, edge, 3u8, VT_RESPONSE_QUALITY)?
     let extra_def = pe_codec.asset_deflate(extra.view_of(), 5u8)
     write_mat1_packet(slot, edge, flags, base_jpg.view_of(), resp_jpg.view_of(), extra_def.view_of())
 }
@@ -696,11 +705,11 @@ pub fn vt_encode_one_page(
                     e2.push(b[o + 3u64])
                 }
             }
-            tile_planes.push(jpeg_encode_baseline(c3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_COLOR_QUALITY)?)
-            tile_planes.push(jpeg_encode_baseline(r3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_RESPONSE_QUALITY)?)
+            tile_planes.push(jpeg_encode_baseline_serial(c3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_COLOR_QUALITY)?)
+            tile_planes.push(jpeg_encode_baseline_serial(r3.view_of(), VT_SLOT, VT_SLOT, 3u8, VT_RESPONSE_QUALITY)?)
             tile_planes.push(pe_codec.asset_deflate(e2.view_of(), 5u8))
             if relief {
-                tile_planes.push(jpeg_encode_baseline(height.view_of(), VT_SLOT, VT_SLOT, 1u8, VT_RELIEF_QUALITY)?)
+                tile_planes.push(jpeg_encode_baseline_serial(height.view_of(), VT_SLOT, VT_SLOT, 1u8, VT_RELIEF_QUALITY)?)
             }
         }
     }
