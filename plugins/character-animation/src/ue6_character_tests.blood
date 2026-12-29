@@ -1,0 +1,953 @@
+/// Comprehensive verification & release-benchmark suite for UE6-surpassing
+/// Pure-Venom Character Animation & Digital Human Systems:
+///
+/// 1. 100,000-Frame PCA (24D -> 8D) + Balanced KD-Tree Motion Matching (`PoseKdTree`),
+///    exact full-dim oracle 100% parity, fast PCA-8D <1% cost delta & >25x speedup (<20 us/query),
+///    continuation bias + C¹ inertialization, and 128-performer `SimPool` 1T == 2T == 4T bit-exactness.
+/// 2. Declarative Multi-Column Chooser Tables (`ChooserTable`): JSON loader, enum/bool/range/tags,
+///    priority & fallback semantics, and strictly ZERO heap allocations per query.
+/// 3. Universal Cross-Proportion IK Retargeter (`IkRetargeter`): 0.5x..2.0x height scaling,
+///    T-pose <-> A-pose rest alignment, pelvis drop, zero foot sliding, zero floor penetration,
+///    exact bone length preservation, and world-space hand IK pinning.
+/// 4. 52-Channel ARKit/MetaHuman FACS Facial Rig (`FacsRig`, `FacsCorrective`), critically-damped
+///    spring-damper filtering, and upgraded 52-channel phoneme-to-FACS + emotion driver.
+/// 5. Exact Kavan (2007) Dual-Quaternion Skinning (`DualQuat`, `skin_vertices_dq`):
+///    100% volume preservation at 90°-180° twists vs LBS candy-wrapper collapse, antipodal sign
+///    invariance, LBS/DQ hybrid blend, 32-byte `std430` GPU pod layout, and `SimPool` 1T == 2T == 4T.
+namespace pe_animation
+
+// ============================================================================
+// Deterministic 100,000-Frame Human Locomotion Database Generator
+// ============================================================================
+
+@deterministic
+@overflow(wrap)
+priv fn synth_prng_f32(state: u32) -> (u32, f32) {
+    let next = hash_u32(state * 1664525u32 + 1013904223u32)
+    let unit = (next & 0x00ffffffu32).to_f32() / 16777216.0f32
+    (next, unit * 2.0f32 - 1.0f32)
+}
+
+@deterministic
+priv fn synth_locomotion_sample(
+    clip_idx: u32,
+    frame_in_clip: u32,
+    noise_seed: u32,
+) -> PoseSampleInput {
+    // 100 distinct human locomotion clips spanning idle/walk/jog/sprint [0.0..5.8 m/s],
+    // curved turns, angled strafes, and backpedals on a smooth physical locomotion manifold.
+    let speed_band = (clip_idx % 10u32).to_f32()
+    let dir_band = ((clip_idx / 10u32) % 10u32).to_f32()
+    let speed = speed_band * 0.62f32 // 0.0 .. 5.58 m/s
+    // Realistic heading-aligned locomotion: forward, angled strafes, turns, and occasional backpedal
+    let move_angle = if dir_band < 8.0f32 {
+        (dir_band - 3.5f32) * 0.22f32 // -0.77 .. +0.77 rad (~+/-44 deg strafe/turn)
+    } else if dir_band == 8.0f32 {
+        -1.35f32
+    } else {
+        1.35f32
+    }
+    let turn_rate = ((clip_idx % 5u32).to_f32() - 2.0f32) * 0.42f32 + move_angle * 0.35f32
+
+    let t = frame_in_clip.to_f32() / 60.0f32
+    let speed_mod = pe_math.f32_max(speed + 0.30f32 * pe_math.libm_sin_f32(t * 0.37f32 + clip_idx.to_f32() * 0.13f32), 0.0f32)
+    let yaw_rate = turn_rate * (0.80f32 + 0.20f32 * pe_math.libm_cos_f32(t * 0.29f32))
+    let stride_freq = 1.15f32 + speed_mod * 0.42f32
+    let phase = t * stride_freq * TAU_F32 + (clip_idx.to_f32() * 0.41f32)
+
+    let vx0 = pe_math.libm_sin_f32(move_angle) * speed_mod
+    let vz0 = pe_math.libm_cos_f32(move_angle) * speed_mod
+
+    // Smooth curved root trajectory at +0.2s, +0.4s, +0.6s
+    let y20 = yaw_rate * 0.2f32
+    let y40 = yaw_rate * 0.4f32
+    let y60 = yaw_rate * 0.6f32
+    let c20 = pe_math.libm_cos_f32(y20); let s20 = pe_math.libm_sin_f32(y20)
+    let c40 = pe_math.libm_cos_f32(y40); let s40 = pe_math.libm_sin_f32(y40)
+    let c60 = pe_math.libm_cos_f32(y60); let s60 = pe_math.libm_sin_f32(y60)
+
+    let p20: [f32; 2] = [vx0 * 0.2f32 + s20 * speed_mod * 0.04f32, vz0 * 0.2f32]
+    let p40: [f32; 2] = [vx0 * 0.4f32 + s40 * speed_mod * 0.12f32, vz0 * 0.4f32]
+    let p60: [f32; 2] = [vx0 * 0.6f32 + s60 * speed_mod * 0.24f32, vz0 * 0.6f32]
+
+    // Foot stride kinematics on the smooth human gait manifold (antiphase harmonic left/right feet)
+    let stride_amp = pe_math.f32_min(0.10f32 + speed_mod * 0.11f32, 0.72f32)
+    let sp = pe_math.libm_sin_f32(phase)
+    let cp = pe_math.libm_cos_f32(phase)
+    let fwd_x = pe_math.libm_sin_f32(move_angle)
+    let fwd_z = pe_math.libm_cos_f32(move_angle)
+
+    let (_, n1) = synth_prng_f32(noise_seed)
+    let jit = 0.001f32
+
+    let lf_lift = 0.04f32 + (0.5f32 + 0.5f32 * cp) * (0.06f32 + speed_mod * 0.02f32)
+    let rf_lift = 0.04f32 + (0.5f32 - 0.5f32 * cp) * (0.06f32 + speed_mod * 0.02f32)
+
+    let lf_pos: [f32; 3] = [
+        -0.11f32 + fwd_x * stride_amp * sp + n1 * jit,
+        lf_lift,
+        fwd_z * stride_amp * sp,
+    ]
+    let rf_pos: [f32; 3] = [
+        0.11f32 - fwd_x * stride_amp * sp - n1 * jit,
+        rf_lift,
+        -fwd_z * stride_amp * sp,
+    ]
+    let vel_amp = stride_amp * stride_freq * TAU_F32 * 0.35f32
+    let lf_vel: [f32; 2] = [fwd_x * vel_amp * cp, fwd_z * vel_amp * cp]
+    let rf_vel: [f32; 2] = [-fwd_x * vel_amp * cp, -fwd_z * vel_amp * cp]
+    let hip_vel: [f32; 2] = [vx0, vz0]
+
+    PoseSampleInput {
+        traj_pos_20: p20, traj_dir_20: [s20, c20],
+        traj_pos_40: p40, traj_dir_40: [s40, c40],
+        traj_pos_60: p60, traj_dir_60: [s60, c60],
+        left_foot_pos: lf_pos, right_foot_pos: rf_pos,
+        left_foot_vel: lf_vel, right_foot_vel: rf_vel,
+        hip_vel,
+    }
+}
+
+priv fn build_100k_locomotion_tree() -> PoseKdTree {
+    let n_clips: u32 = 100u32
+    let frames_per_clip: u32 = 1000u32
+    let total: u64 = n_clips.to_u64() * frames_per_clip.to_u64()
+    let builder = PoseDatabaseBuilder.with_capacity(total, default_pose_feature_weights())
+    for c in 0u32..n_clips {
+        let clip_id = c + 1u32
+        for f in 0u32..frames_per_clip {
+            let seed = clip_id * 65537u32 + f * 31u32 + 7u32
+            let sample = synth_locomotion_sample(c, f, seed)
+            builder.add_sample(clip_id, f, 0u32, sample)
+        }
+    }
+    PoseKdTree.build(builder)
+}
+
+// ============================================================================
+// 1. 100,000-Frame PCA + KD-Tree Motion Matching, Oracle Parity & 128-Performer SimPool
+// ============================================================================
+
+test "UE6-T3-E: 100k-frame Power-Iteration PCA + KD-Tree parity, <20us query, >25x speedup, 128-performer 1T==2T==4T" {
+    let t_build_0 = std.perf.now_ns()
+    let tree = build_100k_locomotion_tree()
+    let build_ms = (std.perf.now_ns() - t_build_0).to_f64() / 1.0e6
+
+    assert tree.frame_count == 100_000u64
+    assert tree.nodes.len() > 1000u64
+    // 1. Verify PCA 24D -> 8D captures >95% variance and basis vectors are orthonormal (V * V^T == I_8)
+    assert tree.pca.explained_variance_ratio > 0.95f32
+    for a in 0u64..POSE_PCA_DIM {
+        for b in 0u64..POSE_PCA_DIM {
+            let dot = 0.0f32
+            for d in 0u64..POSE_FEATURE_DIM {
+                dot = dot + tree.pca.basis[a * POSE_FEATURE_DIM + d] * tree.pca.basis[b * POSE_FEATURE_DIM + d]
+            }
+            let expected = if a == b { 1.0f32 } else { 0.0f32 }
+            assert std.f32.abs(dot - expected) < 1.0e-3f32
+        }
+        if a + 1u64 < POSE_PCA_DIM {
+            assert tree.pca.eigenvalues[a] >= tree.pca.eigenvalues[a + 1u64] - 1.0e-4f32
+        }
+    }
+
+    // 2. Build 128 realistic performer queries (mix of fresh searches and continuing clips with bonus)
+    let queries = Vec.with_capacity<PosePerformerQuery>(128u64)
+    for p in 0u32..128u32 {
+        let base_clip = (p * 17u32) % 100u32
+        let base_frame = (p * 73u32 + 19u32) % 990u32
+        let s = synth_locomotion_sample(base_clip, base_frame, p * 997u32 + 12345u32)
+        let feat = pack_pose_feature(s)
+        // Perturb slightly so queries are realistic out-of-sample poses
+        let st = p * 7919u32 + 42u32
+        for d in 0u64..POSE_FEATURE_DIM {
+            let (nst, r) = synth_prng_f32(st)
+            st = nst
+            feat[d] = feat[d] + r * 0.03f32
+        }
+        let has_prev = (p % 2u32) == 0u32
+        let cur_clip = if has_prev { base_clip + 1u32 } else { 0u32 }
+        let cur_fic = if has_prev && base_frame > 0u32 { base_frame - 1u32 } else { 0u32 }
+        let cur_idx = if has_prev && base_frame > 0u32 { base_clip * 1000u32 + (base_frame - 1u32) } else { POSE_INVALID_FRAME }
+        queries.push(PosePerformerQuery.new(feat, cur_clip, cur_fic, cur_idx))
+    }
+
+    let cfg_exact = PoseSearchConfig.exact_full(0.15f32)
+    let cfg_fast = PoseSearchConfig.fast_pca(0.15f32)
+
+    // 3. Verify EXACT mode matches brute-force linear oracle 100.0% top-1 on 32 queries,
+    //    AND fast PCA-8D mode achieves < 1% cost delta!
+    let verify_n: u64 = 32u64
+    let t_lin_0 = std.perf.now_ns()
+    let oracle_res = Vec.with_capacity<PoseSearchResult>(verify_n)
+    for i in 0u64..verify_n {
+        oracle_res.push(tree.query_linear_oracle(queries[i], cfg_exact))
+    }
+    let lin_ns = std.perf.now_ns() - t_lin_0
+    let lin_us_per_q = lin_ns.to_f64() / (verify_n.to_f64() * 1000.0)
+
+    let exact_matches: u64 = 0u64
+    let t_ex_0 = std.perf.now_ns()
+    for i in 0u64..verify_n {
+        let r_ex = tree.query(queries[i], cfg_exact)
+        if r_ex.frame_index == oracle_res[i].frame_index {
+            exact_matches += 1u64
+        }
+        assert r_ex.frame_index == oracle_res[i].frame_index
+        assert std.f32.abs(r_ex.cost - oracle_res[i].cost) < 1.0e-4f32
+    }
+    let exact_us_per_q = (std.perf.now_ns() - t_ex_0).to_f64() / (verify_n.to_f64() * 1000.0)
+    assert exact_matches == verify_n
+
+    // Fast PCA-8D mode accuracy & speed benchmark across 128 queries (repeated for stable timing)
+    let cost_sum_oracle = 0.0
+    let cost_sum_fast = 0.0
+    for i in 0u64..verify_n {
+        let r_fast = tree.query(queries[i], cfg_fast)
+        let fast_full_cost = tree.frame_full_cost(
+            queries[i].features,
+            r_fast.frame_index,
+            queries[i].current_clip_id,
+            cfg_fast.same_clip_bonus,
+        )
+        cost_sum_oracle = cost_sum_oracle + oracle_res[i].cost.to_f64()
+        cost_sum_fast = cost_sum_fast + fast_full_cost.to_f64()
+    }
+    let rel_cost_delta = (cost_sum_fast - cost_sum_oracle) / pe_math.f64_max(cost_sum_oracle, 1.0e-6)
+    assert rel_cost_delta >= -1.0e-5 && rel_cost_delta < 0.01
+
+    // Warmup & measure fast PCA-8D per-query latency and 128-performer batch 1T vs 2T vs 4T
+    let _warm = query_performers_batch(tree, queries.view_of(), cfg_fast)
+
+    let iters: u64 = 16u64
+    let t_1t_0 = std.perf.now_ns()
+    let res_1t = Vec.new<PoseSearchResult>()
+    for _ in 0u64..iters {
+        res_1t = std.sync.SimPool.with_threads<Vec<PoseSearchResult>>(1u64, || -> Vec<PoseSearchResult> {
+            query_performers_batch(tree, queries.view_of(), cfg_fast)
+        })
+    }
+    let batch_1t_ns = (std.perf.now_ns() - t_1t_0) / iters
+
+    let res_2t = std.sync.SimPool.with_threads<Vec<PoseSearchResult>>(2u64, || -> Vec<PoseSearchResult> {
+        query_performers_batch(tree, queries.view_of(), cfg_fast)
+    })
+
+    let t_4t_0 = std.perf.now_ns()
+    let res_4t = Vec.new<PoseSearchResult>()
+    for _ in 0u64..iters {
+        res_4t = std.sync.SimPool.with_threads<Vec<PoseSearchResult>>(4u64, || -> Vec<PoseSearchResult> {
+            query_performers_batch(tree, queries.view_of(), cfg_fast)
+        })
+    }
+    let batch_4t_ns = (std.perf.now_ns() - t_4t_0) / iters
+
+    // Bit-exact 1T == 2T == 4T across all 128 performers!
+    assert res_1t.len() == 128u64 && res_2t.len() == 128u64 && res_4t.len() == 128u64
+    for i in 0u64..128u64 {
+        assert res_1t[i].frame_index == res_2t[i].frame_index
+        assert res_1t[i].frame_index == res_4t[i].frame_index
+        assert res_1t[i].clip_id == res_4t[i].clip_id
+        assert res_1t[i].frame_in_clip == res_4t[i].frame_in_clip
+        assert std.f32.to_bits(res_1t[i].cost) == std.f32.to_bits(res_2t[i].cost)
+        assert std.f32.to_bits(res_1t[i].cost) == std.f32.to_bits(res_4t[i].cost)
+        assert res_1t[i].trigger_inertialize == res_4t[i].trigger_inertialize
+    }
+
+    // Also verify bit-exact 1T == 4T in exact full-24D mode!
+    let ex_1t = std.sync.SimPool.with_threads<Vec<PoseSearchResult>>(1u64, || -> Vec<PoseSearchResult> {
+        query_performers_batch(tree, queries.view_of()[0u64..32u64], cfg_exact)
+    })
+    let ex_4t = std.sync.SimPool.with_threads<Vec<PoseSearchResult>>(4u64, || -> Vec<PoseSearchResult> {
+        query_performers_batch(tree, queries.view_of()[0u64..32u64], cfg_exact)
+    })
+    for i in 0u64..32u64 {
+        assert ex_1t[i].frame_index == ex_4t[i].frame_index
+        assert std.f32.to_bits(ex_1t[i].cost) == std.f32.to_bits(ex_4t[i].cost)
+    }
+
+    let kd_us_per_q = batch_1t_ns.to_f64() / (128.0 * 1000.0)
+    let speedup = lin_us_per_q / pe_math.f64_max(kd_us_per_q, 0.001)
+    let batch_1t_ms = batch_1t_ns.to_f64() / 1.0e6
+    let batch_4t_ms = batch_4t_ns.to_f64() / 1.0e6
+
+    assert tree.pca.explained_variance_ratio > 0.95f32
+    assert build_ms >= 0.0
+    assert kd_us_per_q < 20.0
+    assert exact_us_per_q < lin_us_per_q
+    assert speedup > 25.0
+    assert batch_1t_ms > 0.0 && batch_4t_ms > 0.0
+
+    // 4. Verify continuation bias prevents clip thrashing & triggers PoseInertializer on jump/switch
+    let q_cont = queries[0u64]
+    let r_stay = tree.query(q_cont, PoseSearchConfig.fast_pca(10.0f32))
+    assert r_stay.clip_id == q_cont.current_clip_id
+    // Force jump to a completely different clip (clip 99 vs clip 1) with small bonus -> must switch & trigger inertialize!
+    let s_other = synth_locomotion_sample(95u32, 500u32, 9999u32)
+    let q_switch = PosePerformerQuery.new(pack_pose_feature(s_other), 1u32, 10u32, 10u32)
+    let r_sw = tree.query(q_switch, PoseSearchConfig.fast_pca(0.05f32))
+    assert r_sw.clip_id != 1u32
+    assert r_sw.trigger_inertialize
+    assert r_sw.blend_duration == 0.20f32
+
+    // Verify C¹ Hermite PoseInertializer smoothly eliminates discontinuity and decays to 0
+    let inh = PoseInertializer.new(2u64)
+    let prev_p: [[f32; 3]; 2] = [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let prev_v: [[f32; 3]; 2] = [[0.5f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    let next_p: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+    let next_v: [[f32; 3]; 2] = [ZERO_V3, ZERO_V3]
+    inh.trigger(prev_p, prev_v, next_p, next_v, 0.20f32)
+    let pose_t0: [[f32; 3]; 2] = [ZERO_V3, ZERO_V3]
+    inh.advance_and_apply(0.0f32, mut pose_t0)
+    // At t=0, inertialized pose matches prev_p continuously!
+    assert std.f32.abs(pose_t0[0u64][0u64] - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(pose_t0[1u64][1u64] - 1.0f32) < 1.0e-5f32
+    // After full blend_duration (0.20s), offset decays completely to 0!
+    let pose_end: [[f32; 3]; 2] = [ZERO_V3, ZERO_V3]
+    inh.advance_and_apply(0.20f32, mut pose_end)
+    assert length3(pose_end[0u64]) < 1.0e-5f32
+    assert length3(pose_end[1u64]) < 1.0e-5f32
+}
+
+// ============================================================================
+// 2. Chooser Tables (`ChooserTable`) — JSON Loader, Priorities, Fallbacks & 0 Allocs
+// ============================================================================
+
+test "UE6-T3-E: ChooserTable JSON loader, multi-column predicates, priority/fallback & ZERO heap allocs per query" {
+    let json = r##"{
+        "name": "CombatLocomotionChooser",
+        "tags": ["Combat", "Stealth", "Injured", "InAir", "Sprinting"],
+        "columns": [
+            {"name": "stance", "kind": "enum", "values": ["Stand", "Crouch", "Prone"]},
+            {"name": "hasWeapon", "kind": "bool"},
+            {"name": "speed", "kind": "range"},
+            {"name": "tags", "kind": "tags"}
+        ],
+        "rows": [
+            {
+                "result": "DisabledOverride",
+                "resultId": 999,
+                "priority": 100,
+                "enabled": false,
+                "cells": ["*", "*", "*", "*"]
+            },
+            {
+                "result": "AirborneFall",
+                "resultId": 50,
+                "priority": 30,
+                "cells": ["*", "*", "*", {"any": ["InAir"]}]
+            },
+            {
+                "result": "CombatWeaponSprint",
+                "resultId": 101,
+                "priority": 20,
+                "cells": ["Stand", true, [4.0, 9.0], {"all": ["Combat", "Sprinting"]}]
+            },
+            {
+                "result": "CombatJogLowPrio",
+                "resultId": 102,
+                "priority": 10,
+                "cells": ["Stand", true, [1.5, 6.0], {"all": ["Combat"]}]
+            },
+            {
+                "result": "StealthCrouchMove",
+                "resultId": 201,
+                "priority": 15,
+                "cells": ["Crouch", "*", {"min": 0.1, "max": 2.5, "exclusive": true}, {"none": ["Combat", "InAir"]}]
+            },
+            {
+                "result": "UnarmedWalk",
+                "resultId": 301,
+                "priority": 5,
+                "cells": ["Stand", false, [0.5, 3.5], "*"]
+            },
+            {
+                "result": "FallbackIdle",
+                "resultId": 1,
+                "priority": 0,
+                "fallback": true,
+                "cells": ["*", "*", "*", "*"]
+            }
+        ]
+    }"##
+
+    let table = ChooserTable.from_json(json) catch { AnimError { .. } => { assert false; return } }
+    assert table.name == "CombatLocomotionChooser"
+    assert table.col_kinds.len() == 4u64
+    assert table.rows.len() == 7u64
+
+    let c_stance = table.resolve_col("stance") ?? 99u64
+    let c_weapon = table.resolve_col("hasWeapon") ?? 99u64
+    let c_speed = table.resolve_col("speed") ?? 99u64
+    let c_tags = table.resolve_col("tags") ?? 99u64
+    assert c_stance == 0u64 && c_weapon == 1u64 && c_speed == 2u64 && c_tags == 3u64
+
+    let e_stand = table.resolve_enum(c_stance, "Stand") ?? 99u32
+    let e_crouch = table.resolve_enum(c_stance, "Crouch") ?? 99u32
+    let e_prone = table.resolve_enum(c_stance, "Prone") ?? 99u32
+    let t_combat = table.resolve_tag("Combat")
+    let t_stealth = table.resolve_tag("Stealth")
+    let t_inair = table.resolve_tag("InAir")
+    let t_sprint = table.resolve_tag("Sprinting")
+
+    // Case 1: Both CombatWeaponSprint (prio 20) and CombatJogLowPrio (prio 10) match at speed=5.0 -> prio 20 wins!
+    let ctx = ChooserContext.new()
+    ctx.set_enum(c_stance, e_stand)
+    ctx.set_bool(c_weapon, true)
+    ctx.set_num(c_speed, 5.0f32)
+    ctx.set_tags(c_tags, t_combat | t_sprint)
+    let r1 = table.evaluate(ctx)
+    assert r1.matched && !r1.used_fallback && r1.result_id == 101u32
+    assert (table.result_name(r1) ?? "") == "CombatWeaponSprint"
+
+    // Case 2: InAir tag overrides CombatWeaponSprint via higher priority (30 > 20)
+    ctx.set_tags(c_tags, t_combat | t_sprint | t_inair)
+    let r2 = table.evaluate(ctx)
+    assert r2.matched && !r2.used_fallback && r2.result_id == 50u32
+
+    // Case 3: Exclusive range (0.1 < speed < 2.5) + TagsNone(["Combat", "InAir"])
+    ctx.set_enum(c_stance, e_crouch)
+    ctx.set_bool(c_weapon, false)
+    ctx.set_num(c_speed, 1.2f32)
+    ctx.set_tags(c_tags, t_stealth)
+    let r3 = table.evaluate(ctx)
+    assert r3.matched && !r3.used_fallback && r3.result_id == 201u32
+
+    // At boundary 0.1f32, exclusive range does NOT match -> falls through to FallbackIdle!
+    ctx.set_num(c_speed, 0.1f32)
+    let r4 = table.evaluate(ctx)
+    assert r4.matched && r4.used_fallback && r4.result_id == 1u32
+
+    // Prone with no matching primary row -> FallbackIdle
+    ctx.set_enum(c_stance, e_prone)
+    let r5 = table.evaluate(ctx)
+    assert r5.matched && r5.used_fallback && r5.result_id == 1u32
+
+    // Malformed JSON rejected cleanly
+    assert (try ChooserTable.from_json("{bad")).is_err()
+    assert (try ChooserTable.from_json("{\"columns\":[{\"name\":\"x\",\"kind\":\"bogus\"}],\"rows\":[]}")).is_err()
+
+    // ZERO HEAP ALLOCATIONS VERIFICATION across 2,000 queries!
+    let alloc_before = std.perf.heap_allocs()
+    let checksum: u64 = 0u64
+    for iter in 0u64..2000u64 {
+        ctx.set_enum(c_stance, (iter % 3u64).to_u32())
+        ctx.set_bool(c_weapon, (iter % 2u64) == 0u64)
+        ctx.set_num(c_speed, (iter % 80u64).to_f32() * 0.1f32)
+        ctx.set_tags(c_tags, if (iter % 5u64) == 0u64 { t_combat | t_sprint } else { t_stealth })
+        let res = table.evaluate(ctx)
+        checksum = checksum + res.result_id.to_u64()
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc_before
+    assert checksum > 0u64
+    assert alloc_delta == 0u64
+}
+
+// ============================================================================
+// 3. Universal Cross-Proportion IK Retargeter (`IkRetargeter`) — 0.5x..2.0x + T/A-Pose
+// ============================================================================
+
+/// Builds a 14-bone humanoid skeleton with customizable height scale, leg proportion multiplier,
+/// and arm rest-pose droop angle (`0.0` = pure T-pose, `0.785` = 45° A-pose!).
+priv fn make_test_humanoid(scale: f32, leg_mult: f32, arm_droop_rad: f32) -> RetargetSkeleton {
+    // 0:Pelvis, 1:Spine1, 2:Spine2, 3:Head
+    // 4:L_Hip, 5:L_Knee, 6:L_Ankle
+    // 7:R_Hip, 8:R_Knee, 9:R_Ankle
+    // 10:L_Shoulder, 11:L_Elbow, 12:L_Hand
+    // 13:R_Shoulder, 14:R_Elbow, 15:R_Hand (16 bones total!)
+    let names: Vec<str> = [
+        "Pelvis", "Spine1", "Spine2", "Head",
+        "L_Hip", "L_Knee", "L_Ankle",
+        "R_Hip", "R_Knee", "R_Ankle",
+        "L_Shoulder", "L_Elbow", "L_Hand",
+        "R_Shoulder", "R_Elbow", "R_Hand",
+    ]
+    let parents: Vec<i32> = [
+        -1i32, 0i32, 1i32, 2i32,
+        0i32, 4i32, 5i32,
+        0i32, 7i32, 8i32,
+        2i32, 10i32, 11i32,
+        2i32, 13i32, 14i32,
+    ]
+    let sole = 0.08f32 * scale
+    let thigh = 0.44f32 * scale * leg_mult
+    let shin = 0.42f32 * scale * leg_mult
+    let pelvis_y = sole + thigh + shin
+    let hip_x = 0.11f32 * scale
+    let uarm = 0.30f32 * scale
+    let farm = 0.28f32 * scale
+
+    // T-pose has arms along +/-X; A-pose rotates left arm by +arm_droop_rad around Z (Wait: left is -X, so -Z droops -X down;
+    // right is +X, so -Z droops +X down! Let's compute explicit rotated offsets so rest local rot can be IDENTITY or rotated!)
+    let ca = pe_math.libm_cos_f32(arm_droop_rad)
+    let sa = pe_math.libm_sin_f32(arm_droop_rad)
+
+    let lpos: Vec<[f32; 3]> = [
+        [0.0f32, pelvis_y, 0.0f32],
+        [0.0f32, 0.22f32 * scale, 0.0f32],
+        [0.0f32, 0.24f32 * scale, 0.0f32],
+        [0.0f32, 0.20f32 * scale, 0.0f32],
+        [-hip_x, 0.0f32, 0.0f32],
+        [0.0f32, -thigh, 0.0f32],
+        [0.0f32, -shin, 0.0f32],
+        [hip_x, 0.0f32, 0.0f32],
+        [0.0f32, -thigh, 0.0f32],
+        [0.0f32, -shin, 0.0f32],
+        [-0.18f32 * scale, 0.0f32, 0.0f32],
+        [-uarm * ca, -uarm * sa, 0.0f32],
+        [-farm * ca, -farm * sa, 0.0f32],
+        [0.18f32 * scale, 0.0f32, 0.0f32],
+        [uarm * ca, -uarm * sa, 0.0f32],
+        [farm * ca, -farm * sa, 0.0f32],
+    ]
+    let lrot = Vec.filled<[f32; 4]>(16u64, IDENTITY)
+    RetargetSkeleton.new(move names, move parents, move lpos, move lrot, 0u32, 0.0f32)
+}
+
+priv fn make_standard_retarget_chains() -> Vec<RetargetChain> {
+    let chains = Vec.new<RetargetChain>()
+    chains.push(RetargetChain {
+        name: "Spine", kind: .Spine,
+        src_bones: [1u32, 2u32, 3u32], dst_bones: [1u32, 2u32, 3u32],
+        ik_blend: 0.0f32, pin_to_floor: false, floor_contact_tol: 0.02f32,
+        pole_hint: [0.0f32, 0.0f32, 1.0f32], stride_scale_override: 0.0f32,
+    })
+    chains.push(RetargetChain {
+        name: "LeftLeg", kind: .Leg,
+        src_bones: [4u32, 5u32, 6u32], dst_bones: [4u32, 5u32, 6u32],
+        ik_blend: 1.0f32, pin_to_floor: true, floor_contact_tol: 0.02f32,
+        pole_hint: [0.0f32, 0.0f32, 1.0f32], stride_scale_override: 0.0f32,
+    })
+    chains.push(RetargetChain {
+        name: "RightLeg", kind: .Leg,
+        src_bones: [7u32, 8u32, 9u32], dst_bones: [7u32, 8u32, 9u32],
+        ik_blend: 1.0f32, pin_to_floor: true, floor_contact_tol: 0.02f32,
+        pole_hint: [0.0f32, 0.0f32, 1.0f32], stride_scale_override: 0.0f32,
+    })
+    chains.push(RetargetChain {
+        name: "LeftArm", kind: .Arm,
+        src_bones: [10u32, 11u32, 12u32], dst_bones: [10u32, 11u32, 12u32],
+        ik_blend: 1.0f32, pin_to_floor: false, floor_contact_tol: 0.0f32,
+        pole_hint: [0.0f32, 0.0f32, -1.0f32], stride_scale_override: 0.0f32,
+    })
+    chains.push(RetargetChain {
+        name: "RightArm", kind: .Arm,
+        src_bones: [13u32, 14u32, 15u32], dst_bones: [13u32, 14u32, 15u32],
+        ik_blend: 1.0f32, pin_to_floor: false, floor_contact_tol: 0.0f32,
+        pole_hint: [0.0f32, 0.0f32, -1.0f32], stride_scale_override: 0.0f32,
+    })
+    chains
+}
+
+/// Generates a physically grounded source walk pose at step index `step` (`0..12`) where
+/// left foot is firmly planted at world `( -0.11, 0.08, 0.0 )` while root advances in +Z and right foot swings!
+priv fn make_grounded_walk_src_pose(src: RetargetSkeleton, step: u64) -> RetargetPose {
+    let u = step.to_f32() / 12.0f32
+    let z_root = -0.14f32 + u * 0.28f32 // root moves forward +0.28m over stance
+    let pelvis_y = src.rest_global_pos[0u64][1u64] - 0.04f32 - 0.015f32 * pe_math.libm_sin_f32(u * PI_F32)
+    let lp = Vec.with_capacity<[f32; 3]>(16u64)
+    let lr = Vec.with_capacity<[f32; 4]>(16u64)
+    for i in 0u64..16u64 {
+        lp.push(src.rest_local_pos[i])
+        lr.push(src.rest_local_rot[i])
+    }
+    lp[0u64] = [0.0f32, pelvis_y, z_root]
+    // Subtle spine twist & arm swing
+    lr[1u64] = axis_angle_quat(UP, 0.12f32 * (u - 0.5f32))
+    lr[10u64] = axis_angle_quat([0.0f32, 1.0f32, 0.0f32], 0.25f32 * (u - 0.5f32))
+    lr[13u64] = axis_angle_quat([0.0f32, 1.0f32, 0.0f32], -0.25f32 * (u - 0.5f32))
+
+    let (gp, gr) = compute_skeleton_fk(src.parents.view_of(), lp.view_of(), lr.view_of())
+    // Solve exact source leg IK so source left foot is strictly stationary at (-0.11, 0.08, 0.0)
+    // and right foot swings smoothly above floor (y >= 0.08)
+    let l_target: [f32; 3] = [-0.11f32, 0.08f32, 0.0f32]
+    let r_lift = 0.12f32 * pe_math.libm_sin_f32(u * PI_F32)
+    let r_target: [f32; 3] = [0.11f32, 0.08f32 + r_lift, -0.26f32 + u * 0.52f32]
+    solve_retarget_two_bone_ik(4u64, 5u64, 6u64, l_target, IDENTITY, 1.0f32, [0.0f32, 0.0f32, 1.0f32], src, mut gp.items.slice_mut(0u64, 16u64), mut gr.items.slice_mut(0u64, 16u64))
+    solve_retarget_two_bone_ik(7u64, 8u64, 9u64, r_target, IDENTITY, 1.0f32, [0.0f32, 0.0f32, 1.0f32], src, mut gp.items.slice_mut(0u64, 16u64), mut gr.items.slice_mut(0u64, 16u64))
+    rebuild_locals_and_propagate(src, lp[0u64], mut gp.items.slice_mut(0u64, 16u64), mut gr.items.slice_mut(0u64, 16u64))
+}
+
+test "UE6-T3-E: Universal IkRetargeter 0.5x..2.0x height, T->A pose offset, zero foot slide & zero floor penetration" {
+    let src_tpose = make_test_humanoid(1.0f32, 1.0f32, 0.0f32)            // 1.0x T-pose source
+    let dst_half = make_test_humanoid(0.5f32, 1.0f32, 0.785398f32)        // 0.5x A-pose (45° down!)
+    let dst_giant = make_test_humanoid(2.0f32, 1.0f32, 0.610865f32)       // 2.0x A-pose (35° down!)
+    let dst_shortleg = make_test_humanoid(1.0f32, 0.80f32, 0.5f32)        // asymmetric short legs (tests pelvis drop!)
+
+    let ret_half = IkRetargeter.new(move make_test_humanoid(1.0f32, 1.0f32, 0.0f32), move dst_half, move make_standard_retarget_chains(), true)
+    let ret_giant = IkRetargeter.new(move make_test_humanoid(1.0f32, 1.0f32, 0.0f32), move dst_giant, move make_standard_retarget_chains(), true)
+    let ret_short = IkRetargeter.new(move make_test_humanoid(1.0f32, 1.0f32, 0.0f32), move dst_shortleg, move make_standard_retarget_chains(), true)
+
+    assert std.f32.abs(ret_half.height_scale - 0.5f32) < 1.0e-3f32
+    assert std.f32.abs(ret_giant.height_scale - 2.0f32) < 1.0e-3f32
+
+    // 1. T-pose -> A-pose alignment test: source rest T-pose must lift A-pose target's arms to horizontal!
+    let src_rest = RetargetPose.from_rest(src_tpose)
+    let empty_pins: [RetargetPinOverride; 0] = []
+    let out_half_rest = ret_half.retarget(src_rest, empty_pins)
+    let r_arm_dir_half = normalized3(sub3(out_half_rest.global_pos[15u64], out_half_rest.global_pos[13u64]), UP)
+    // Right arm should point horizontally along (+1, 0, 0) matching source T-pose, NOT 45° down!
+    assert r_arm_dir_half[0u64] > 0.999f32 && std.f32.abs(r_arm_dir_half[1u64]) < 1.0e-3f32
+
+    let out_giant_rest = ret_giant.retarget(src_rest, empty_pins)
+    let r_arm_dir_giant = normalized3(sub3(out_giant_rest.global_pos[15u64], out_giant_rest.global_pos[13u64]), UP)
+    assert r_arm_dir_giant[0u64] > 0.999f32 && std.f32.abs(r_arm_dir_giant[1u64]) < 1.0e-3f32
+
+    // 2. Grounded walk cycle across 0.5x and 2.0x targets: ZERO foot sliding & ZERO floor penetration!
+    let prev_lf_half = ZERO_V3
+    let prev_lf_giant = ZERO_V3
+    let half_sole = ret_half.dst.rest_global_pos[6u64][1u64]
+    let giant_sole = ret_giant.dst.rest_global_pos[6u64][1u64]
+    let half_thigh_len = length3(sub3(ret_half.dst.rest_global_pos[5u64], ret_half.dst.rest_global_pos[4u64]))
+    let giant_thigh_len = length3(sub3(ret_giant.dst.rest_global_pos[5u64], ret_giant.dst.rest_global_pos[4u64]))
+
+    for step in 0u64..13u64 {
+        let sp = make_grounded_walk_src_pose(src_tpose, step)
+        let ph = ret_half.retarget(sp, empty_pins)
+        let pg = ret_giant.retarget(sp, empty_pins)
+        let ps = ret_short.retarget(sp, empty_pins)
+
+        // Zero floor penetration on ALL 3 target skeletons (both feet!)
+        assert ph.global_pos[6u64][1u64] >= half_sole - 1.0e-3f32
+        assert ph.global_pos[9u64][1u64] >= half_sole - 1.0e-3f32
+        assert pg.global_pos[6u64][1u64] >= giant_sole - 1.0e-3f32
+        assert pg.global_pos[9u64][1u64] >= giant_sole - 1.0e-3f32
+        assert ps.global_pos[6u64][1u64] >= ret_short.dst.rest_global_pos[6u64][1u64] - 1.0e-3f32
+
+        // Planted left foot stays locked at exact ground contact height
+        assert std.f32.abs(ph.global_pos[6u64][1u64] - half_sole) < 1.0e-3f32
+        assert std.f32.abs(pg.global_pos[6u64][1u64] - giant_sole) < 1.0e-3f32
+
+        // ZERO foot sliding during stance across frames!
+        if step > 0u64 {
+            let slip_h = hypot_f32(ph.global_pos[6u64][0u64] - prev_lf_half[0u64], ph.global_pos[6u64][2u64] - prev_lf_half[2u64])
+            let slip_g = hypot_f32(pg.global_pos[6u64][0u64] - prev_lf_giant[0u64], pg.global_pos[6u64][2u64] - prev_lf_giant[2u64])
+            assert slip_h < 5.0e-4f32
+            assert slip_g < 5.0e-4f32
+        }
+        prev_lf_half = ph.global_pos[6u64]
+        prev_lf_giant = pg.global_pos[6u64]
+
+        // Exact bone length preservation (zero stretching!)
+        let cur_h_thigh = length3(sub3(ph.global_pos[5u64], ph.global_pos[4u64]))
+        let cur_g_thigh = length3(sub3(pg.global_pos[5u64], pg.global_pos[4u64]))
+        assert std.f32.abs(cur_h_thigh - half_thigh_len) < 1.0e-4f32
+        assert std.f32.abs(cur_g_thigh - giant_thigh_len) < 1.0e-4f32
+    }
+
+    // 3. Explicit world-space hand IK pinning hits target handle to < 1mm on both 0.5x and 2.0x!
+    let pin_half: [RetargetPinOverride; 1] = [RetargetPinOverride {
+        chain_index: 4u32, // RightArm
+        world_pos: [0.22f32, 0.72f32, 0.18f32],
+        world_rot: IDENTITY,
+        weight: 1.0f32,
+        pin_rot: false,
+    }]
+    let pinned_h = ret_half.retarget(src_rest, pin_half)
+    assert length3(sub3(pinned_h.global_pos[15u64], [0.22f32, 0.72f32, 0.18f32])) < 1.0e-3f32
+
+    let pin_giant: [RetargetPinOverride; 1] = [RetargetPinOverride {
+        chain_index: 4u32, // RightArm
+        world_pos: [0.85f32, 2.70f32, 0.65f32],
+        world_rot: IDENTITY,
+        weight: 1.0f32,
+        pin_rot: false,
+    }]
+    let pinned_g = ret_giant.retarget(src_rest, pin_giant)
+    assert length3(sub3(pinned_g.global_pos[15u64], [0.85f32, 2.70f32, 0.65f32])) < 1.0e-3f32
+
+    // 4. Differing spine bone counts (2-bone source spine -> 4-bone target spine) smoothly distributes twist!
+    let s2_names: Vec<str> = ["Pelvis", "SpineA", "SpineB"]
+    let s2_par: Vec<i32> = [-1i32, 0i32, 1i32]
+    let s2_pos: Vec<[f32; 3]> = [[0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.25f32, 0.0f32], [0.0f32, 0.25f32, 0.0f32]]
+    let s2_rot: Vec<[f32; 4]> = [IDENTITY, IDENTITY, IDENTITY]
+    let src_2sp = RetargetSkeleton.new(move s2_names, move s2_par, move s2_pos, move s2_rot, 0u32, 0.0f32)
+
+    let d4_names: Vec<str> = ["Pelvis", "Sp1", "Sp2", "Sp3", "Sp4"]
+    let d4_par: Vec<i32> = [-1i32, 0i32, 1i32, 2i32, 3i32]
+    let d4_pos: Vec<[f32; 3]> = [
+        [0.0f32, 1.5f32, 0.0f32],
+        [0.0f32, 0.18f32, 0.0f32],
+        [0.0f32, 0.18f32, 0.0f32],
+        [0.0f32, 0.18f32, 0.0f32],
+        [0.0f32, 0.18f32, 0.0f32],
+    ]
+    let d4_rot: Vec<[f32; 4]> = [IDENTITY, IDENTITY, IDENTITY, IDENTITY, IDENTITY]
+    let dst_4sp = RetargetSkeleton.new(move d4_names, move d4_par, move d4_pos, move d4_rot, 0u32, 0.0f32)
+
+    let sp_chains: Vec<RetargetChain> = [RetargetChain {
+        name: "Spine", kind: .Spine,
+        src_bones: [1u32, 2u32], dst_bones: [1u32, 2u32, 3u32, 4u32],
+        ik_blend: 0.0f32, pin_to_floor: false, floor_contact_tol: 0.02f32,
+        pole_hint: [0.0f32, 0.0f32, 1.0f32], stride_scale_override: 0.0f32,
+    }]
+    let tw_pos: Vec<[f32; 3]> = [[0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.25f32, 0.0f32], [0.0f32, 0.25f32, 0.0f32]]
+    let tw_rot: Vec<[f32; 4]> = [IDENTITY, axis_angle_quat(UP, 0.30f32), axis_angle_quat(UP, 0.30f32)]
+    let twisted_src = RetargetPose.from_local(src_2sp, move tw_pos, move tw_rot)
+    let ret_sp = IkRetargeter.new(move src_2sp, move dst_4sp, move sp_chains, true)
+    let out_sp = ret_sp.retarget(twisted_src, empty_pins)
+    // End of 4-bone target spine matches total 0.60 rad twist of 2-bone source spine!
+    let src_end_fwd = rot3(twisted_src.global_rot[2u64], FORWARD)
+    let dst_end_fwd = rot3(out_sp.global_rot[4u64], FORWARD)
+    assert dot3(src_end_fwd, dst_end_fwd) > 0.9999f32
+}
+
+// ============================================================================
+// 4. 52-Channel ARKit/MetaHuman FACS Rig, Correctives & Speech+Emotion Co-Articulation
+// ============================================================================
+
+test "UE6-T3-E: 52-channel MetaHuman FACS rig, pair/triple correctives, spring-damper & speech+emotion" {
+    // 1. All 52 canonical names biject cleanly
+    assert FACS_CHANNEL_NAMES.len() == 52u64
+    for i in 0u64..52u64 {
+        assert (facs_channel_index(FACS_CHANNEL_NAMES[i]) ?? 999u64) == i
+    }
+    assert (facs_channel_index("browInnerUp") ?? 999u64) == FACS_BROW_INNER_UP
+    assert (facs_channel_index("jawOpen") ?? 999u64) == FACS_JAW_OPEN
+    assert (facs_channel_index("eyeBlinkLeft") ?? 999u64) == FACS_EYE_BLINK_LEFT
+    assert (facs_channel_index("mouthSmileRight") ?? 999u64) == FACS_MOUTH_SMILE_RIGHT
+    assert facs_channel_index("nonexistentAU").is_none()
+
+    // 2. Pair & Triple Corrective combination shapes prevent jaw+smile and blink+wide clipping!
+    let rig = FacsRig.default_metahuman()
+    rig.set_target(FACS_JAW_OPEN, 0.80f32)
+    rig.set_target(FACS_MOUTH_SMILE_LEFT, 0.90f32)
+    rig.set_target(FACS_CHEEK_SQUINT_LEFT, 0.70f32)
+    rig.set_target(FACS_EYE_BLINK_LEFT, 1.0f32)
+    rig.set_target(FACS_EYE_WIDE_LEFT, 0.85f32)
+    rig.snap_to_targets()
+
+    // Pair corrective 0: jawOpen(0.8) * mouthSmileLeft(0.9) = 0.72
+    assert std.f32.abs(rig.corrective_weights[0u64] - 0.72f32) < 1.0e-4f32
+    // Suppression reduces mouthSmileLeft from 0.90 by 0.72 * 0.35 = 0.252 -> 0.648 (no lip clipping!)
+    assert rig.final_weights[FACS_MOUTH_SMILE_LEFT] < rig.filtered[FACS_MOUTH_SMILE_LEFT]
+    assert std.f32.abs(rig.final_weights[FACS_MOUTH_SMILE_LEFT] - 0.648f32) < 1.0e-4f32
+    // Triple corrective 4: jawOpen(0.8) * mouthSmileLeft(0.9) * cheekSquintLeft(0.7) = 0.504
+    assert std.f32.abs(rig.corrective_weights[4u64] - 0.504f32) < 1.0e-4f32
+    // EyeBlink(1.0) + EyeWide(0.85) -> eyeWideLeft completely suppressed to 0.0!
+    assert rig.corrective_weights[6u64] > 0.84f32
+    assert rig.final_weights[FACS_EYE_WIDE_LEFT] == 0.0f32
+
+    // 3. Critically-damped spring-damper filtering: monotonic, zero overshoot, converges to target
+    let srig = FacsRig.default_metahuman()
+    srig.set_target(FACS_JAW_OPEN, 0.75f32)
+    let prev_jaw = 0.0f32
+    for _tick in 0u64..45u64 {
+        srig.step(DT_60HZ)
+        let cur = srig.filtered[FACS_JAW_OPEN]
+        assert cur >= prev_jaw - 1.0e-6f32
+        assert cur <= 0.75f32 + 1.0e-5f32 // ZERO overshoot!
+        prev_jaw = cur
+    }
+    assert std.f32.abs(srig.filtered[FACS_JAW_OPEN] - 0.75f32) < 1.0e-3f32
+
+    // 4. Upgraded 52-channel phoneme-to-FACS speech + emotion co-articulation driver
+    let cues: [[f32; 4]; 8] = [
+        [0.10f32, 0.10f32, 1.0f32, 1.0f32], // A
+        [0.26f32, 0.10f32, 3.0f32, 0.90f32], // O
+        [0.42f32, 0.10f32, 5.0f32, 1.0f32], // P/B/M (bilabial seal)
+        [0.58f32, 0.10f32, 6.0f32, 0.95f32], // F/V (labiodental)
+        [0.74f32, 0.10f32, 7.0f32, 0.90f32], // T/D/L/N (tongue)
+        ZERO_V4, ZERO_V4, ZERO_V4,
+    ]
+    let emo = FacsEmotion.neutral()
+    emo.joy = 0.80f32
+    emo.gaze_x = 0.50f32
+    emo.blink_right = 0.60f32
+
+    // At t=0.10s (phoneme A + joy): wide jawOpen + Duchenne smile + cheekSquint + corrective 0 & 4 fire!
+    let (act_a, ok_a) = srig.drive_speech_and_emotion(0.10f32, cues, emo)
+    assert ok_a && act_a == 1u32
+    srig.snap_to_targets()
+    assert srig.filtered[FACS_JAW_OPEN] > 0.80f32
+    assert srig.filtered[FACS_MOUTH_SMILE_LEFT] > 0.60f32
+    assert srig.filtered[FACS_CHEEK_SQUINT_LEFT] > 0.45f32
+    assert srig.filtered[FACS_EYE_LOOK_IN_LEFT] == 0.50f32
+    assert srig.filtered[FACS_EYE_BLINK_RIGHT] == 0.60f32
+    assert srig.corrective_weights[0u64] > 0.45f32
+    assert srig.corrective_weights[4u64] > 0.20f32
+
+    // At t=0.42s (phoneme P/B/M): bilabial seal closes lips & suppresses jawOpen to 0!
+    let (act_p, ok_p) = srig.drive_speech_and_emotion(0.42f32, cues, FacsEmotion.neutral())
+    assert ok_p && act_p == 1u32
+    srig.snap_to_targets()
+    assert srig.filtered[FACS_MOUTH_CLOSE] > 0.95f32
+    assert srig.filtered[FACS_JAW_OPEN] < 1.0e-4f32
+
+    // At t=0.74s (phoneme T/D/L/N): alveolar tongueOut activates!
+    let (_, ok_t) = srig.drive_speech_and_emotion(0.74f32, cues, FacsEmotion.neutral())
+    assert ok_t
+    assert srig.target[FACS_TONGUE_OUT] > 0.25f32
+
+    // Rejects invalid phoneme index cleanly
+    let bad_cues = cues
+    bad_cues[0u64] = [0.10f32, 0.10f32, 99.0f32, 1.0f32]
+    let (_, ok_bad) = srig.drive_speech_and_emotion(0.10f32, bad_cues, emo)
+    assert !ok_bad
+}
+
+// ============================================================================
+// 5. Dual-Quaternion Skinning (`DualQuat`, `skin_vertices_dq`) — Candy-Wrapper & SimPool
+// ============================================================================
+
+test "UE6-T3-E: DualQuat 100% volume preservation at 90-180 deg twist vs LBS collapse + SimPool 1T==2T==4T" {
+    // 1. Unit DualQuat rigid transform roundtrip & GPU pod 32B size
+    let q_test = axis_angle_quat([0.0f32, 1.0f32, 0.0f32], 1.15f32)
+    let t_test: [f32; 3] = [1.5f32, -0.75f32, 2.25f32]
+    let dq_test = DualQuat.from_rot_trans(q_test, t_test)
+    let t_rec = dq_test.translation()
+    assert length3(sub3(t_rec, t_test)) < 1.0e-5f32
+    let p_in: [f32; 3] = [0.4f32, 0.8f32, -0.3f32]
+    let p_dq = dq_test.transform_point(p_in)
+    let p_ref = add3(rot3(q_test, p_in), t_test)
+    assert length3(sub3(p_dq, p_ref)) < 1.0e-5f32
+
+    let pod_vec: Vec<DualQuat> = [dq_test, DualQuat.identity()]
+    let pod_bytes = std.pod.vec_as_bytes(pod_vec)
+    assert pod_bytes.len() == 64u64 // exact 32 bytes per DualQuat!
+
+    // 2. Candy-wrapper twist test along a cylindrical arm mesh (radius R = 0.08m along +X axis)
+    //    Joint 0 fixed at 0°, Joint 1 twisted around X by 90°, 135°, and 180°!
+    //    Midpoint ring vertices have exact weights (0.5, 0.5) on joints (0, 1).
+    let radius = 0.08f32
+    let ring_n: u64 = 16u64
+    let ring_verts = Vec.with_capacity<SkinVertexIn>(ring_n)
+    for k in 0u64..ring_n {
+        let ang = k.to_f32() * TAU_F32 / ring_n.to_f32()
+        let y = radius * pe_math.libm_cos_f32(ang)
+        let z = radius * pe_math.libm_sin_f32(ang)
+        let ny = pe_math.libm_cos_f32(ang)
+        let nz = pe_math.libm_sin_f32(ang)
+        ring_verts.push(SkinVertexIn {
+            pos: [0.25f32, y, z]
+            normal: [0.0f32, ny, nz]
+            joints: [0u16, 1u16, 0u16, 0u16]
+            weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+        })
+    }
+
+    let twist_angles: [f32; 3] = [FRAC_PI_2_F32, 0.75f32 * PI_F32, PI_F32]
+    for ti in 0u64..3u64 {
+        let theta = twist_angles[ti]
+        let m0 = pe_math.Mat4.identity()
+        let q1_twist = norm_quat(axis_angle_quat([1.0f32, 0.0f32, 0.0f32], theta))
+        let m1 = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), q1_twist, pe_math.Vec3.zero())
+        let lbs_pal: [pe_math.Mat4; 2] = [m0, m1]
+        let dq0 = DualQuat.identity()
+        // Explicitly test antipodal hemisphere alignment by flipping sign on dq1 at 135° & 180°!
+        let dq1_raw = DualQuat.from_rot_trans(axis_angle_quat([1.0f32, 0.0f32, 0.0f32], theta), ZERO_V3)
+        let dq1 = if ti >= 1u64 {
+            DualQuat {
+                real: [-dq1_raw.real[0u64], -dq1_raw.real[1u64], -dq1_raw.real[2u64], -dq1_raw.real[3u64]]
+                dual: [-dq1_raw.dual[0u64], -dq1_raw.dual[1u64], -dq1_raw.dual[2u64], -dq1_raw.dual[3u64]]
+            }
+        } else {
+            dq1_raw
+        }
+        let dq_pal: [DualQuat; 2] = [dq0, dq1]
+
+        let out_dq = skin_vertices_dq(ring_verts.view_of(), dq_pal, lbs_pal, 1.0f32)
+        let out_lbs = skin_vertices_dq(ring_verts.view_of(), dq_pal, lbs_pal, 0.0f32)
+        let out_hyb = skin_vertices_dq(ring_verts.view_of(), dq_pal, lbs_pal, 0.5f32)
+
+        for k in 0u64..ring_n {
+            let r_dq = hypot_f32(out_dq[k].pos[1u64], out_dq[k].pos[2u64])
+            let r_lbs = hypot_f32(out_lbs[k].pos[1u64], out_lbs[k].pos[2u64])
+            let r_hyb = hypot_f32(out_hyb[k].pos[1u64], out_hyb[k].pos[2u64])
+
+            // DQ preserves 100.00% cross-sectional radius & volume at 90°, 135°, AND 180°!
+            let vol_ratio_dq = (r_dq * r_dq) / (radius * radius)
+            assert std.f32.abs(vol_ratio_dq - 1.0f32) < 1.0e-4f32
+            assert std.f32.abs(length3(out_dq[k].normal) - 1.0f32) < 1.0e-4f32
+
+            // LBS collapses severely: 50% area at 90°, ~14.6% at 135°, 0.0% total collapse at 180°!
+            let vol_ratio_lbs = (r_lbs * r_lbs) / (radius * radius)
+            if ti == 0u64 {
+                assert std.f32.abs(vol_ratio_lbs - 0.5f32) < 1.0e-3f32
+            } else if ti == 2u64 {
+                assert vol_ratio_lbs < 1.0e-6f32 // complete candy-wrapper pinch to 0!
+            }
+            // Hybrid lies strictly between LBS and DQ
+            assert r_hyb > r_lbs && r_hyb < r_dq
+        }
+    }
+
+    // 3. Large-mesh SimPool 1T == 2T == 4T bit-exactness & vertices/ms release throughput (32,768 verts, 64 bones)
+    let n_bones: u64 = 64u64
+    let dq_pal_big = Vec.with_capacity<DualQuat>(n_bones)
+    let lbs_pal_big = Vec.with_capacity<pe_math.Mat4>(n_bones)
+    for b in 0u64..n_bones {
+        let ang = b.to_f32() * 0.19f32
+        let q = axis_angle_quat([0.3f32, 0.8f32, 0.5f32], ang)
+        let tr: [f32; 3] = [b.to_f32() * 0.05f32, pe_math.libm_sin_f32(ang) * 0.2f32, pe_math.libm_cos_f32(ang) * 0.2f32]
+        let dq = DualQuat.from_rot_trans(q, tr)
+        // Flip every odd bone to exercise antipodal hemisphere alignment under parallelism
+        if (b % 2u64) == 1u64 {
+            dq_pal_big.push(DualQuat {
+                real: [-dq.real[0u64], -dq.real[1u64], -dq.real[2u64], -dq.real[3u64]]
+                dual: [-dq.dual[0u64], -dq.dual[1u64], -dq.dual[2u64], -dq.dual[3u64]]
+            })
+        } else {
+            dq_pal_big.push(dq)
+        }
+        lbs_pal_big.push(pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), norm_quat(q), pe_math.Vec3.from_array(tr)))
+    }
+
+    let n_verts: u64 = 32_768u64
+    let mesh = Vec.with_capacity<SkinVertexIn>(n_verts)
+    for i in 0u64..n_verts {
+        let j0 = (i % n_bones).to_u16()
+        let j1 = ((i + 1u64) % n_bones).to_u16()
+        let j2 = ((i + 7u64) % n_bones).to_u16()
+        let j3 = ((i + 13u64) % n_bones).to_u16()
+        mesh.push(SkinVertexIn {
+            pos: [(i % 97u64).to_f32() * 0.01f32, ((i / 97u64) % 89u64).to_f32() * 0.01f32, ((i / 8633u64) % 41u64).to_f32() * 0.02f32]
+            normal: normalized3([0.3f32, 0.9f32, -0.2f32], UP)
+            joints: [j0, j1, j2, j3]
+            weights: [0.45f32, 0.30f32, 0.15f32, 0.10f32]
+        })
+    }
+
+    let empty_mats: [pe_math.Mat4; 0] = []
+    let _warm_dq = skin_vertices_dq(mesh.view_of(), dq_pal_big.view_of(), empty_mats, 1.0f32)
+
+    let dq_iters: u64 = 16u64
+    let t_dq_1t = std.perf.now_ns()
+    let sk_1t = Vec.new<SkinVertexOut>()
+    for _ in 0u64..dq_iters {
+        sk_1t = std.sync.SimPool.with_threads<Vec<SkinVertexOut>>(1u64, || -> Vec<SkinVertexOut> {
+            skin_vertices_dq(mesh.view_of(), dq_pal_big.view_of(), empty_mats, 1.0f32)
+        })
+    }
+    let dq_1t_ns = (std.perf.now_ns() - t_dq_1t) / dq_iters
+
+    let sk_2t = std.sync.SimPool.with_threads<Vec<SkinVertexOut>>(2u64, || -> Vec<SkinVertexOut> {
+        skin_vertices_dq(mesh.view_of(), dq_pal_big.view_of(), empty_mats, 1.0f32)
+    })
+
+    let t_dq_4t = std.perf.now_ns()
+    let sk_4t = Vec.new<SkinVertexOut>()
+    for _ in 0u64..dq_iters {
+        sk_4t = std.sync.SimPool.with_threads<Vec<SkinVertexOut>>(4u64, || -> Vec<SkinVertexOut> {
+            skin_vertices_dq(mesh.view_of(), dq_pal_big.view_of(), empty_mats, 1.0f32)
+        })
+    }
+    let dq_4t_ns = (std.perf.now_ns() - t_dq_4t) / dq_iters
+
+    assert sk_1t.len() == n_verts && sk_2t.len() == n_verts && sk_4t.len() == n_verts
+    for i in 0u64..n_verts {
+        for c in 0u64..3u64 {
+            assert std.f32.to_bits(sk_1t[i].pos[c]) == std.f32.to_bits(sk_2t[i].pos[c])
+            assert std.f32.to_bits(sk_1t[i].pos[c]) == std.f32.to_bits(sk_4t[i].pos[c])
+            assert std.f32.to_bits(sk_1t[i].normal[c]) == std.f32.to_bits(sk_2t[i].normal[c])
+            assert std.f32.to_bits(sk_1t[i].normal[c]) == std.f32.to_bits(sk_4t[i].normal[c])
+        }
+    }
+
+    let dq_1t_ms = dq_1t_ns.to_f64() / 1.0e6
+    let dq_4t_ms = dq_4t_ns.to_f64() / 1.0e6
+    let verts_per_ms_1t = n_verts.to_f64() / pe_math.f64_max(dq_1t_ms, 0.001)
+    let verts_per_ms_4t = n_verts.to_f64() / pe_math.f64_max(dq_4t_ms, 0.001)
+    assert dq_1t_ms > 0.0 && dq_4t_ms > 0.0
+    assert verts_per_ms_1t > 5000.0 && verts_per_ms_4t > 10000.0
+}

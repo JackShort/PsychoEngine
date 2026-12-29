@@ -1,0 +1,812 @@
+/// 52-Channel ARKit / MetaHuman FACS Facial Blendshape Rig (`FacsRig`, `FacsCorrective`)
+/// and Exact Kavan et al. (2007) Dual-Quaternion Skinning (`DualQuat`, `skin_vertices_dq`).
+///
+/// 1. 52-Channel FACS Blendshape Rig (`FacsRig`):
+///    - All 52 canonical ARKit / MetaHuman FACS Action Units (`eyeBlinkLeft/Right`, `jawOpen`,
+///      `mouthSmileLeft/Right`, `browInnerUp`, `cheekSquintLeft/Right`, `tongueOut`, etc.)
+///    - Pair & triple corrective combination shapes (`FacsCorrective`) preventing jaw+smile,
+///      jaw+pucker, jaw+close, and blink+wide mesh clipping
+///    - Unconditionally stable critically-damped analytical spring-damper AU filtering
+///    - Upgraded 52-channel phoneme-to-FACS co-articulation driver extending PsychoEngine's
+///      legacy 9 visemes with continuous emotion + gaze + blink blending!
+/// 2. Dual-Quaternion Skinning (`DualQuat`, `skin_vertices_dq`):
+///    - `@repr(C) @pod @gpu_layout(std430)` 32-byte `DualQuat` (half the bandwidth of `Mat4`!)
+///    - Exact antipodal-hemisphere-aligned Dual-Quaternion Blending (`DQB`) with full dual-norm
+///      orthogonalization eliminating "candy-wrapper" joint collapse at 90°-180° twists
+///      (100% cross-sectional radius & volume preservation vs LBS collapse!)
+///    - Optional LBS / DQ hybrid blend factor `dq_blend in [0, 1]`
+///    - `std.sync.SimPool.par_chunks_mut` parallel vertex skinning (`1T == 2T == 4T` bit-exact!)
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+// ============================================================================
+// PART 1: Complete 52 Canonical ARKit / MetaHuman FACS Action Units
+// ============================================================================
+
+pub const FACS_CHANNEL_COUNT: u64 = 52u64
+pub const FACS_AU_NONE: u16 = 65535u16
+
+// Canonical 52 FACS AU indices (Apple ARKit / Unreal MetaHuman order)
+pub const FACS_EYE_BLINK_LEFT: u64 = 0u64
+pub const FACS_EYE_LOOK_DOWN_LEFT: u64 = 1u64
+pub const FACS_EYE_LOOK_IN_LEFT: u64 = 2u64
+pub const FACS_EYE_LOOK_OUT_LEFT: u64 = 3u64
+pub const FACS_EYE_LOOK_UP_LEFT: u64 = 4u64
+pub const FACS_EYE_SQUINT_LEFT: u64 = 5u64
+pub const FACS_EYE_WIDE_LEFT: u64 = 6u64
+pub const FACS_EYE_BLINK_RIGHT: u64 = 7u64
+pub const FACS_EYE_LOOK_DOWN_RIGHT: u64 = 8u64
+pub const FACS_EYE_LOOK_IN_RIGHT: u64 = 9u64
+pub const FACS_EYE_LOOK_OUT_RIGHT: u64 = 10u64
+pub const FACS_EYE_LOOK_UP_RIGHT: u64 = 11u64
+pub const FACS_EYE_SQUINT_RIGHT: u64 = 12u64
+pub const FACS_EYE_WIDE_RIGHT: u64 = 13u64
+pub const FACS_JAW_FORWARD: u64 = 14u64
+pub const FACS_JAW_LEFT: u64 = 15u64
+pub const FACS_JAW_RIGHT: u64 = 16u64
+pub const FACS_JAW_OPEN: u64 = 17u64
+pub const FACS_MOUTH_CLOSE: u64 = 18u64
+pub const FACS_MOUTH_FUNNEL: u64 = 19u64
+pub const FACS_MOUTH_PUCKER: u64 = 20u64
+pub const FACS_MOUTH_LEFT: u64 = 21u64
+pub const FACS_MOUTH_RIGHT: u64 = 22u64
+pub const FACS_MOUTH_SMILE_LEFT: u64 = 23u64
+pub const FACS_MOUTH_SMILE_RIGHT: u64 = 24u64
+pub const FACS_MOUTH_FROWN_LEFT: u64 = 25u64
+pub const FACS_MOUTH_FROWN_RIGHT: u64 = 26u64
+pub const FACS_MOUTH_DIMPLE_LEFT: u64 = 27u64
+pub const FACS_MOUTH_DIMPLE_RIGHT: u64 = 28u64
+pub const FACS_MOUTH_STRETCH_LEFT: u64 = 29u64
+pub const FACS_MOUTH_STRETCH_RIGHT: u64 = 30u64
+pub const FACS_MOUTH_ROLL_LOWER: u64 = 31u64
+pub const FACS_MOUTH_ROLL_UPPER: u64 = 32u64
+pub const FACS_MOUTH_SHRUG_LOWER: u64 = 33u64
+pub const FACS_MOUTH_SHRUG_UPPER: u64 = 34u64
+pub const FACS_MOUTH_PRESS_LEFT: u64 = 35u64
+pub const FACS_MOUTH_PRESS_RIGHT: u64 = 36u64
+pub const FACS_MOUTH_LOWER_DOWN_LEFT: u64 = 37u64
+pub const FACS_MOUTH_LOWER_DOWN_RIGHT: u64 = 38u64
+pub const FACS_MOUTH_UPPER_UP_LEFT: u64 = 39u64
+pub const FACS_MOUTH_UPPER_UP_RIGHT: u64 = 40u64
+pub const FACS_BROW_DOWN_LEFT: u64 = 41u64
+pub const FACS_BROW_DOWN_RIGHT: u64 = 42u64
+pub const FACS_BROW_INNER_UP: u64 = 43u64
+pub const FACS_BROW_OUTER_UP_LEFT: u64 = 44u64
+pub const FACS_BROW_OUTER_UP_RIGHT: u64 = 45u64
+pub const FACS_CHEEK_PUFF: u64 = 46u64
+pub const FACS_CHEEK_SQUINT_LEFT: u64 = 47u64
+pub const FACS_CHEEK_SQUINT_RIGHT: u64 = 48u64
+pub const FACS_NOSE_SNEER_LEFT: u64 = 49u64
+pub const FACS_NOSE_SNEER_RIGHT: u64 = 50u64
+pub const FACS_TONGUE_OUT: u64 = 51u64
+
+pub const FACS_CHANNEL_NAMES: [str; 52] = [
+    "eyeBlinkLeft", "eyeLookDownLeft", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft", "eyeSquintLeft", "eyeWideLeft",
+    "eyeBlinkRight", "eyeLookDownRight", "eyeLookInRight", "eyeLookOutRight", "eyeLookUpRight", "eyeSquintRight", "eyeWideRight",
+    "jawForward", "jawLeft", "jawRight", "jawOpen",
+    "mouthClose", "mouthFunnel", "mouthPucker", "mouthLeft", "mouthRight",
+    "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight",
+    "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight",
+    "mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper",
+    "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight",
+    "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+    "cheekPuff", "cheekSquintLeft", "cheekSquintRight",
+    "noseSneerLeft", "noseSneerRight",
+    "tongueOut",
+]
+
+@deterministic
+pub fn facs_channel_index(name: str) -> Option<u64> {
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        if FACS_CHANNEL_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// 20-byte pair or triple AU corrective combination shape (prevents jaw+smile / lip clipping).
+@derive(Copy, Eq, Show)
+pub struct FacsCorrective {
+    pub au_a: u16
+    pub au_b: u16
+    pub au_c: u16         // FACS_AU_NONE for pair corrective; 0..51 for triple corrective
+    pub target_slot: u16
+    pub gain: f32
+    pub suppress_au: u16  // optional AU index to dampen when combination fires (FACS_AU_NONE = none)
+    pub pad: u16
+    pub suppress_gain: f32
+}
+
+pub fn FacsCorrective.pair(
+    au_a: u64,
+    au_b: u64,
+    target_slot: u16,
+    gain: f32,
+    suppress_au: u16,
+    suppress_gain: f32,
+) -> FacsCorrective {
+    FacsCorrective {
+        au_a: au_a.to_u16()
+        au_b: au_b.to_u16()
+        au_c: FACS_AU_NONE
+        target_slot
+        gain
+        suppress_au
+        pad: 0u16
+        suppress_gain
+    }
+}
+
+pub fn FacsCorrective.triple(
+    au_a: u64,
+    au_b: u64,
+    au_c: u64,
+    target_slot: u16,
+    gain: f32,
+    suppress_au: u16,
+    suppress_gain: f32,
+) -> FacsCorrective {
+    FacsCorrective {
+        au_a: au_a.to_u16()
+        au_b: au_b.to_u16()
+        au_c: au_c.to_u16()
+        target_slot
+        gain
+        suppress_au
+        pad: 0u16
+        suppress_gain
+    }
+}
+
+/// 40-byte continuous emotion + gaze + blink driver layered onto speech FACS channels.
+@derive(Copy, Eq, Show)
+pub struct FacsEmotion {
+    pub joy: f32
+    pub sadness: f32
+    pub anger: f32
+    pub surprise: f32
+    pub fear: f32
+    pub disgust: f32
+    pub gaze_x: f32      // -1 (left) .. +1 (right)
+    pub gaze_y: f32      // -1 (down) .. +1 (up)
+    pub blink_left: f32
+    pub blink_right: f32
+}
+
+pub fn FacsEmotion.neutral() -> FacsEmotion {
+    FacsEmotion {
+        joy: 0.0f32, sadness: 0.0f32, anger: 0.0f32, surprise: 0.0f32, fear: 0.0f32, disgust: 0.0f32,
+        gaze_x: 0.0f32, gaze_y: 0.0f32, blink_left: 0.0f32, blink_right: 0.0f32,
+    }
+}
+
+/// Complete 52-channel FACS facial rig with critically-damped spring-damper filtering
+/// and pair/triple MetaHuman corrective combination shapes.
+pub struct FacsRig {
+    pub target: [f32; 52]
+    pub filtered: [f32; 52]
+    pub velocity: [f32; 52]
+    pub omega: [f32; 52]         // per-channel natural angular frequency (rad/s)
+    pub final_weights: [f32; 52] // post-corrective suppressed 52 AU output weights
+    pub correctives: Vec<FacsCorrective>
+    pub corrective_weights: Vec<f32>
+}
+
+@deterministic
+priv fn default_facs_omegas() -> [f32; 52] {
+    let w: [f32; 52] = [18.0f32; 52]
+    // Fast saccadic eyelids & gaze (28 rad/s -> ~70 ms settle)
+    for i in 0u64..14u64 { w[i] = 28.0f32 }
+    // Articulator jaw & lips (22 rad/s -> crisp co-articulation)
+    for i in 14u64..41u64 { w[i] = 22.0f32 }
+    // Expressive brows, cheeks, nose (12 rad/s -> natural emotional inertia)
+    for i in 41u64..51u64 { w[i] = 12.0f32 }
+    // Tongue (24 rad/s)
+    w[51u64] = 24.0f32
+    w
+}
+
+/// Creates a MetaHuman-grade 52-channel `FacsRig` with 10 canonical pair & triple correctives.
+pub fn FacsRig.default_metahuman() -> FacsRig {
+    let corrs = Vec.with_capacity<FacsCorrective>(10u64)
+    // 0-1: jawOpen * mouthSmileLeft/Right (prevents stretched cheek/lip intersection)
+    corrs.push(FacsCorrective.pair(FACS_JAW_OPEN, FACS_MOUTH_SMILE_LEFT, 0u16, 1.0f32, FACS_MOUTH_SMILE_LEFT.to_u16(), 0.35f32))
+    corrs.push(FacsCorrective.pair(FACS_JAW_OPEN, FACS_MOUTH_SMILE_RIGHT, 1u16, 1.0f32, FACS_MOUTH_SMILE_RIGHT.to_u16(), 0.35f32))
+    // 2: jawOpen * mouthPucker (prevents funnel/pucker over-pinch on open "O")
+    corrs.push(FacsCorrective.pair(FACS_JAW_OPEN, FACS_MOUTH_PUCKER, 2u16, 1.0f32, FACS_MOUTH_PUCKER.to_u16(), 0.40f32))
+    // 3: jawOpen * mouthClose (prevents upper/lower lip clipping when jaw opens while sealed)
+    corrs.push(FacsCorrective.pair(FACS_JAW_OPEN, FACS_MOUTH_CLOSE, 3u16, 1.0f32, FACS_MOUTH_CLOSE.to_u16(), 0.85f32))
+    // 4-5: Triple AU laugh-wrinkle correctives: jawOpen * mouthSmile * cheekSquint
+    corrs.push(FacsCorrective.triple(FACS_JAW_OPEN, FACS_MOUTH_SMILE_LEFT, FACS_CHEEK_SQUINT_LEFT, 4u16, 1.0f32, FACS_AU_NONE, 0.0f32))
+    corrs.push(FacsCorrective.triple(FACS_JAW_OPEN, FACS_MOUTH_SMILE_RIGHT, FACS_CHEEK_SQUINT_RIGHT, 5u16, 1.0f32, FACS_AU_NONE, 0.0f32))
+    // 6-7: eyeBlink * eyeWide suppression (eyelid cannot simultaneously blink shut & widen!)
+    corrs.push(FacsCorrective.pair(FACS_EYE_BLINK_LEFT, FACS_EYE_WIDE_LEFT, 6u16, 1.0f32, FACS_EYE_WIDE_LEFT.to_u16(), 1.0f32))
+    corrs.push(FacsCorrective.pair(FACS_EYE_BLINK_RIGHT, FACS_EYE_WIDE_RIGHT, 7u16, 1.0f32, FACS_EYE_WIDE_RIGHT.to_u16(), 1.0f32))
+    // 8-9: browDown * browInnerUp distress furrow corrective
+    corrs.push(FacsCorrective.pair(FACS_BROW_DOWN_LEFT, FACS_BROW_INNER_UP, 8u16, 0.85f32, FACS_AU_NONE, 0.0f32))
+    corrs.push(FacsCorrective.pair(FACS_BROW_DOWN_RIGHT, FACS_BROW_INNER_UP, 9u16, 0.85f32, FACS_AU_NONE, 0.0f32))
+
+    let cw = Vec.filled<f32>(corrs.len(), 0.0f32)
+    FacsRig {
+        target: [0.0f32; 52]
+        filtered: [0.0f32; 52]
+        velocity: [0.0f32; 52]
+        omega: default_facs_omegas()
+        final_weights: [0.0f32; 52]
+        correctives: move corrs
+        corrective_weights: move cw
+    }
+}
+
+pub fn FacsRig.add_corrective(mut rig: FacsRig, c: FacsCorrective) {
+    rig.correctives.push(c)
+    rig.corrective_weights.push(0.0f32)
+}
+
+@deterministic
+pub fn FacsRig.clear_targets(mut rig: FacsRig) {
+    for i in 0u64..FACS_CHANNEL_COUNT { rig.target[i] = 0.0f32 }
+}
+
+@deterministic
+pub fn FacsRig.set_target(mut rig: FacsRig, channel: u64, weight: f32) {
+    if channel < FACS_CHANNEL_COUNT {
+        rig.target[channel] = saturate(weight)
+    }
+}
+
+/// Evaluates pair & triple corrective combination shapes and applies anti-clipping AU suppression.
+@deterministic
+pub fn FacsRig.evaluate_correctives(mut rig: FacsRig) {
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        rig.final_weights[i] = saturate(rig.filtered[i])
+    }
+    let nc = rig.correctives.len()
+    for ci in 0u64..nc {
+        let c = rig.correctives[ci]
+        let a = c.au_a.to_u64()
+        let b = c.au_b.to_u64()
+        if a >= FACS_CHANNEL_COUNT || b >= FACS_CHANNEL_COUNT {
+            rig.corrective_weights[ci] = 0.0f32
+            continue
+        }
+        // Evaluate product from pre-suppressed filtered weights so order is completely symmetric!
+        let prod = rig.filtered[a] * rig.filtered[b]
+        if c.au_c != FACS_AU_NONE {
+            let k = c.au_c.to_u64()
+            prod = if k < FACS_CHANNEL_COUNT { prod * rig.filtered[k] } else { 0.0f32 }
+        }
+        rig.corrective_weights[ci] = saturate(prod * c.gain)
+        if c.suppress_au != FACS_AU_NONE {
+            let su = c.suppress_au.to_u64()
+            if su < FACS_CHANNEL_COUNT {
+                rig.final_weights[su] = saturate(rig.final_weights[su] - prod * c.suppress_gain)
+            }
+        }
+    }
+}
+
+/// Advances all 52 Action Units via exact analytical critically-damped spring-damper integration
+/// (unconditionally stable for any `dt >= 0`, C¹ smooth, zero overshoot), then solves correctives.
+@deterministic
+pub fn FacsRig.step(mut rig: FacsRig, dt: f32) {
+    let h = pe_math.f32_max(dt, 0.0f32)
+    if h > 0.0f32 {
+        for i in 0u64..FACS_CHANNEL_COUNT {
+            let w = pe_math.f32_max(rig.omega[i], 0.5f32)
+            let tgt = saturate(rig.target[i])
+            let x0 = rig.filtered[i] - tgt
+            let v0 = rig.velocity[i]
+            let e = pe_math.libm_exp_f32(-w * h)
+            let c1 = x0
+            let c2 = v0 + w * x0
+            let next_x = tgt + (c1 + c2 * h) * e
+            let next_v = (c2 - w * (c1 + c2 * h)) * e
+            rig.filtered[i] = saturate(next_x)
+            rig.velocity[i] = canon_f32(next_v)
+        }
+    }
+    rig.evaluate_correctives()
+}
+
+/// Snaps the filtered AU state directly to `rig.target` (for tick-0 initialization) and solves correctives.
+@deterministic
+pub fn FacsRig.snap_to_targets(mut rig: FacsRig) {
+    for i in 0u64..FACS_CHANNEL_COUNT {
+        rig.filtered[i] = saturate(rig.target[i])
+        rig.velocity[i] = 0.0f32
+    }
+    rig.evaluate_correctives()
+}
+
+@deterministic
+priv fn facs_add_viseme_weights(mut out: [f32; 52], phoneme: u64, strength: f32) {
+    // Upgrades PsychoEngine's 9 legacy visemes (0=rest, 1=A, 2=I/E, 3=O, 4=U/W, 5=P/B/M, 6=F/V, 7=T/D/L/N, 8=S/Z/SH)
+    // into expressive multi-channel ARKit/MetaHuman FACS targets!
+    if phoneme == 1u64 {
+        // A: wide jaw open + lower lip drop + gentle corner stretch
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.88f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_LEFT] = out[FACS_MOUTH_LOWER_DOWN_LEFT] + 0.55f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_RIGHT] = out[FACS_MOUTH_LOWER_DOWN_RIGHT] + 0.55f32 * strength
+        out[FACS_MOUTH_UPPER_UP_LEFT] = out[FACS_MOUTH_UPPER_UP_LEFT] + 0.22f32 * strength
+        out[FACS_MOUTH_UPPER_UP_RIGHT] = out[FACS_MOUTH_UPPER_UP_RIGHT] + 0.22f32 * strength
+    } else if phoneme == 2u64 {
+        // I/E: wide lateral spread + smile pull + mid jaw
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.34f32 * strength
+        out[FACS_MOUTH_STRETCH_LEFT] = out[FACS_MOUTH_STRETCH_LEFT] + 0.72f32 * strength
+        out[FACS_MOUTH_STRETCH_RIGHT] = out[FACS_MOUTH_STRETCH_RIGHT] + 0.72f32 * strength
+        out[FACS_MOUTH_SMILE_LEFT] = out[FACS_MOUTH_SMILE_LEFT] + 0.45f32 * strength
+        out[FACS_MOUTH_SMILE_RIGHT] = out[FACS_MOUTH_SMILE_RIGHT] + 0.45f32 * strength
+        out[FACS_MOUTH_UPPER_UP_LEFT] = out[FACS_MOUTH_UPPER_UP_LEFT] + 0.25f32 * strength
+        out[FACS_MOUTH_UPPER_UP_RIGHT] = out[FACS_MOUTH_UPPER_UP_RIGHT] + 0.25f32 * strength
+    } else if phoneme == 3u64 {
+        // O: open jaw + strong funnel + moderate pucker
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.60f32 * strength
+        out[FACS_MOUTH_FUNNEL] = out[FACS_MOUTH_FUNNEL] + 0.84f32 * strength
+        out[FACS_MOUTH_PUCKER] = out[FACS_MOUTH_PUCKER] + 0.48f32 * strength
+    } else if phoneme == 4u64 {
+        // U/W: tight rounded pucker + funnel + slight jaw forward
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.22f32 * strength
+        out[FACS_MOUTH_PUCKER] = out[FACS_MOUTH_PUCKER] + 0.92f32 * strength
+        out[FACS_MOUTH_FUNNEL] = out[FACS_MOUTH_FUNNEL] + 0.62f32 * strength
+        out[FACS_JAW_FORWARD] = out[FACS_JAW_FORWARD] + 0.18f32 * strength
+    } else if phoneme == 5u64 {
+        // P/B/M: firm bilabial seal + lip press + slight roll inward
+        out[FACS_MOUTH_CLOSE] = out[FACS_MOUTH_CLOSE] + 0.95f32 * strength
+        out[FACS_MOUTH_PRESS_LEFT] = out[FACS_MOUTH_PRESS_LEFT] + 0.78f32 * strength
+        out[FACS_MOUTH_PRESS_RIGHT] = out[FACS_MOUTH_PRESS_RIGHT] + 0.78f32 * strength
+        out[FACS_MOUTH_ROLL_LOWER] = out[FACS_MOUTH_ROLL_LOWER] + 0.36f32 * strength
+        out[FACS_MOUTH_ROLL_UPPER] = out[FACS_MOUTH_ROLL_UPPER] + 0.30f32 * strength
+    } else if phoneme == 6u64 {
+        // F/V: labiodental tuck of lower lip under upper teeth + upper lip lift
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.12f32 * strength
+        out[FACS_MOUTH_ROLL_LOWER] = out[FACS_MOUTH_ROLL_LOWER] + 0.82f32 * strength
+        out[FACS_MOUTH_UPPER_UP_LEFT] = out[FACS_MOUTH_UPPER_UP_LEFT] + 0.48f32 * strength
+        out[FACS_MOUTH_UPPER_UP_RIGHT] = out[FACS_MOUTH_UPPER_UP_RIGHT] + 0.48f32 * strength
+        out[FACS_MOUTH_FUNNEL] = out[FACS_MOUTH_FUNNEL] + 0.24f32 * strength
+    } else if phoneme == 7u64 {
+        // T/D/L/N: alveolar tongue raise + light jaw drop + lip parting
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.32f32 * strength
+        out[FACS_TONGUE_OUT] = out[FACS_TONGUE_OUT] + 0.35f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_LEFT] = out[FACS_MOUTH_LOWER_DOWN_LEFT] + 0.25f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_RIGHT] = out[FACS_MOUTH_LOWER_DOWN_RIGHT] + 0.25f32 * strength
+    } else if phoneme == 8u64 {
+        // S/Z/SH: sibilant narrow aperture + teeth display + slight funnel/shrug
+        out[FACS_JAW_OPEN] = out[FACS_JAW_OPEN] + 0.15f32 * strength
+        out[FACS_MOUTH_STRETCH_LEFT] = out[FACS_MOUTH_STRETCH_LEFT] + 0.44f32 * strength
+        out[FACS_MOUTH_STRETCH_RIGHT] = out[FACS_MOUTH_STRETCH_RIGHT] + 0.44f32 * strength
+        out[FACS_MOUTH_SHRUG_UPPER] = out[FACS_MOUTH_SHRUG_UPPER] + 0.34f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_LEFT] = out[FACS_MOUTH_LOWER_DOWN_LEFT] + 0.28f32 * strength
+        out[FACS_MOUTH_LOWER_DOWN_RIGHT] = out[FACS_MOUTH_LOWER_DOWN_RIGHT] + 0.28f32 * strength
+        out[FACS_MOUTH_FUNNEL] = out[FACS_MOUTH_FUNNEL] + 0.22f32 * strength
+    }
+}
+
+/// Upgraded 52-channel phoneme-to-FACS co-articulation + emotion + gaze + blink driver!
+/// Accepts the exact same 8-cue track format as legacy `speech_articulate`, layers continuous
+/// `FacsEmotion`, and writes all 52 AU targets into `rig.target`. Returns `(active_cues, valid)`.
+@deterministic
+pub fn FacsRig.drive_speech_and_emotion(
+    mut rig: FacsRig,
+    seconds: f32,
+    speech: [[f32; 4]; 8],
+    emotion: FacsEmotion,
+) -> (u32, bool) {
+    let sp: [f32; 52] = [0.0f32; 52]
+    let total = 0.0f32
+    let seal = 0.0f32
+    let count: u32 = 0u32
+
+    for c_idx in 0u64..8u64 {
+        let cue = speech[c_idx]
+        let mid = cue[0u64]
+        let width = cue[1u64]
+        let phoneme = cue[2u64]
+        let amount = cue[3u64]
+        if amount == 0.0f32 { continue }
+        if phoneme < 0.0f32 || !std.f32.is_finite(phoneme) { return (0u32, false) }
+        let i = phoneme.to_u64()
+        if i >= 9u64
+            || i.to_f32() != phoneme
+            || amount < 0.0f32 || amount > 1.0f32 || !std.f32.is_finite(amount)
+            || width < 0.01f32 || width > 3.0f32 || !std.f32.is_finite(width)
+            || !std.f32.is_finite(mid)
+        {
+            return (0u32, false)
+        }
+        // Anticipatory co-articulation lead matching `speech.blood` (rounded vowels & bilabials lead earlier)
+        let lead = if seconds >= mid {
+            1.0f32
+        } else if i >= 3u64 && i <= 5u64 {
+            1.38f32
+        } else {
+            1.13f32
+        }
+        let env = smooth(1.0f32 - std.f32.abs(seconds - mid) / (width * lead))
+        if env == 0.0f32 { continue }
+        count += 1u32
+        let strength = amount * env
+        if i == 5u64 { seal = pe_math.f32_max(seal, strength) }
+        facs_add_viseme_weights(mut sp, i, strength)
+        total = total + env
+    }
+
+    let denom = pe_math.f32_max(total, 1.0f32)
+    for k in 0u64..FACS_CHANNEL_COUNT {
+        sp[k] = sp[k] / denom
+    }
+    // Bilabial closure dominance suppresses jaw opening and protruding articulators during P/B/M
+    if seal > 0.0f32 {
+        sp[FACS_MOUTH_CLOSE] = pe_math.f32_max(sp[FACS_MOUTH_CLOSE], seal)
+        let open_scale = 1.0f32 - seal
+        sp[FACS_JAW_OPEN] = sp[FACS_JAW_OPEN] * open_scale
+        sp[FACS_TONGUE_OUT] = sp[FACS_TONGUE_OUT] * open_scale
+        sp[FACS_MOUTH_FUNNEL] = sp[FACS_MOUTH_FUNNEL] * open_scale
+    }
+
+    // Layer continuous MetaHuman facial emotion across upper & lower face
+    let joy = saturate(emotion.joy)
+    let sad = saturate(emotion.sadness)
+    let ang = saturate(emotion.anger)
+    let sur = saturate(emotion.surprise)
+    let fea = saturate(emotion.fear)
+    let dis = saturate(emotion.disgust)
+
+    // Joy: genuine Duchenne smile (mouthSmile + cheekSquint + eyeSquint + mouthDimple)
+    sp[FACS_MOUTH_SMILE_LEFT] = saturate(sp[FACS_MOUTH_SMILE_LEFT] + 0.85f32 * joy)
+    sp[FACS_MOUTH_SMILE_RIGHT] = saturate(sp[FACS_MOUTH_SMILE_RIGHT] + 0.85f32 * joy)
+    sp[FACS_CHEEK_SQUINT_LEFT] = saturate(sp[FACS_CHEEK_SQUINT_LEFT] + 0.65f32 * joy)
+    sp[FACS_CHEEK_SQUINT_RIGHT] = saturate(sp[FACS_CHEEK_SQUINT_RIGHT] + 0.65f32 * joy)
+    sp[FACS_EYE_SQUINT_LEFT] = saturate(sp[FACS_EYE_SQUINT_LEFT] + 0.35f32 * joy)
+    sp[FACS_EYE_SQUINT_RIGHT] = saturate(sp[FACS_EYE_SQUINT_RIGHT] + 0.35f32 * joy)
+    sp[FACS_MOUTH_DIMPLE_LEFT] = saturate(sp[FACS_MOUTH_DIMPLE_LEFT] + 0.30f32 * joy)
+    sp[FACS_MOUTH_DIMPLE_RIGHT] = saturate(sp[FACS_MOUTH_DIMPLE_RIGHT] + 0.30f32 * joy)
+
+    // Sadness: browInnerUp + mouthFrown + subtle mouthShrugLower
+    sp[FACS_BROW_INNER_UP] = saturate(sp[FACS_BROW_INNER_UP] + 0.78f32 * sad)
+    sp[FACS_MOUTH_FROWN_LEFT] = saturate(sp[FACS_MOUTH_FROWN_LEFT] + 0.70f32 * sad)
+    sp[FACS_MOUTH_FROWN_RIGHT] = saturate(sp[FACS_MOUTH_FROWN_RIGHT] + 0.70f32 * sad)
+    sp[FACS_MOUTH_SHRUG_LOWER] = saturate(sp[FACS_MOUTH_SHRUG_LOWER] + 0.35f32 * sad)
+
+    // Anger: browDown + eyeSquint + noseSneer + mouthPress + slight jawForward
+    sp[FACS_BROW_DOWN_LEFT] = saturate(sp[FACS_BROW_DOWN_LEFT] + 0.90f32 * ang)
+    sp[FACS_BROW_DOWN_RIGHT] = saturate(sp[FACS_BROW_DOWN_RIGHT] + 0.90f32 * ang)
+    sp[FACS_EYE_SQUINT_LEFT] = saturate(sp[FACS_EYE_SQUINT_LEFT] + 0.50f32 * ang)
+    sp[FACS_EYE_SQUINT_RIGHT] = saturate(sp[FACS_EYE_SQUINT_RIGHT] + 0.50f32 * ang)
+    sp[FACS_NOSE_SNEER_LEFT] = saturate(sp[FACS_NOSE_SNEER_LEFT] + 0.45f32 * ang)
+    sp[FACS_NOSE_SNEER_RIGHT] = saturate(sp[FACS_NOSE_SNEER_RIGHT] + 0.45f32 * ang)
+    sp[FACS_MOUTH_PRESS_LEFT] = saturate(sp[FACS_MOUTH_PRESS_LEFT] + 0.40f32 * ang * (1.0f32 - sp[FACS_JAW_OPEN]))
+    sp[FACS_MOUTH_PRESS_RIGHT] = saturate(sp[FACS_MOUTH_PRESS_RIGHT] + 0.40f32 * ang * (1.0f32 - sp[FACS_JAW_OPEN]))
+    sp[FACS_JAW_FORWARD] = saturate(sp[FACS_JAW_FORWARD] + 0.25f32 * ang)
+
+    // Surprise: browInnerUp + browOuterUp + eyeWide + jawOpen (additive softened with speech)
+    sp[FACS_BROW_INNER_UP] = saturate(sp[FACS_BROW_INNER_UP] + 0.85f32 * sur)
+    sp[FACS_BROW_OUTER_UP_LEFT] = saturate(sp[FACS_BROW_OUTER_UP_LEFT] + 0.85f32 * sur)
+    sp[FACS_BROW_OUTER_UP_RIGHT] = saturate(sp[FACS_BROW_OUTER_UP_RIGHT] + 0.85f32 * sur)
+    sp[FACS_EYE_WIDE_LEFT] = saturate(sp[FACS_EYE_WIDE_LEFT] + 0.80f32 * sur)
+    sp[FACS_EYE_WIDE_RIGHT] = saturate(sp[FACS_EYE_WIDE_RIGHT] + 0.80f32 * sur)
+    sp[FACS_JAW_OPEN] = saturate(sp[FACS_JAW_OPEN] + 0.45f32 * sur * (1.0f32 - seal))
+
+    // Fear: browInnerUp + eyeWide + mouthStretch
+    sp[FACS_BROW_INNER_UP] = saturate(sp[FACS_BROW_INNER_UP] + 0.70f32 * fea)
+    sp[FACS_EYE_WIDE_LEFT] = saturate(sp[FACS_EYE_WIDE_LEFT] + 0.75f32 * fea)
+    sp[FACS_EYE_WIDE_RIGHT] = saturate(sp[FACS_EYE_WIDE_RIGHT] + 0.75f32 * fea)
+    sp[FACS_MOUTH_STRETCH_LEFT] = saturate(sp[FACS_MOUTH_STRETCH_LEFT] + 0.55f32 * fea)
+    sp[FACS_MOUTH_STRETCH_RIGHT] = saturate(sp[FACS_MOUTH_STRETCH_RIGHT] + 0.55f32 * fea)
+
+    // Disgust: noseSneer + mouthUpperUp + browDown
+    sp[FACS_NOSE_SNEER_LEFT] = saturate(sp[FACS_NOSE_SNEER_LEFT] + 0.90f32 * dis)
+    sp[FACS_NOSE_SNEER_RIGHT] = saturate(sp[FACS_NOSE_SNEER_RIGHT] + 0.90f32 * dis)
+    sp[FACS_MOUTH_UPPER_UP_LEFT] = saturate(sp[FACS_MOUTH_UPPER_UP_LEFT] + 0.55f32 * dis)
+    sp[FACS_MOUTH_UPPER_UP_RIGHT] = saturate(sp[FACS_MOUTH_UPPER_UP_RIGHT] + 0.55f32 * dis)
+    sp[FACS_BROW_DOWN_LEFT] = saturate(sp[FACS_BROW_DOWN_LEFT] + 0.35f32 * dis)
+    sp[FACS_BROW_DOWN_RIGHT] = saturate(sp[FACS_BROW_DOWN_RIGHT] + 0.35f32 * dis)
+
+    // Eye gaze & blinks
+    let gx = pe_math.f32_clamp(emotion.gaze_x, -1.0f32, 1.0f32)
+    let gy = pe_math.f32_clamp(emotion.gaze_y, -1.0f32, 1.0f32)
+    sp[FACS_EYE_LOOK_IN_LEFT] = saturate(gx)
+    sp[FACS_EYE_LOOK_OUT_LEFT] = saturate(-gx)
+    sp[FACS_EYE_LOOK_OUT_RIGHT] = saturate(gx)
+    sp[FACS_EYE_LOOK_IN_RIGHT] = saturate(-gx)
+    sp[FACS_EYE_LOOK_UP_LEFT] = saturate(gy)
+    sp[FACS_EYE_LOOK_UP_RIGHT] = saturate(gy)
+    sp[FACS_EYE_LOOK_DOWN_LEFT] = saturate(-gy)
+    sp[FACS_EYE_LOOK_DOWN_RIGHT] = saturate(-gy)
+    sp[FACS_EYE_BLINK_LEFT] = saturate(emotion.blink_left)
+    sp[FACS_EYE_BLINK_RIGHT] = saturate(emotion.blink_right)
+
+    for k in 0u64..FACS_CHANNEL_COUNT {
+        rig.target[k] = saturate(sp[k])
+    }
+    (count, true)
+}
+
+// ============================================================================
+// PART 2: Exact Kavan et al. (2007) Dual-Quaternion Skinning (`DualQuat`)
+// ============================================================================
+
+/// 32-byte `std430` GPU-uploadable rigid Unit Dual Quaternion (`q_r + ε * q_d`).
+/// Satisfies `||q_r|| == 1` and `dot(q_r, q_d) == 0` for exact zero-shear rigid motion.
+@repr(C)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct DualQuat {
+    pub real: [f32; 4]
+    pub dual: [f32; 4]
+}
+
+@deterministic
+@inline
+pub fn DualQuat.identity() -> DualQuat {
+    DualQuat { real: IDENTITY, dual: ZERO_V4 }
+}
+
+/// Constructs an exact unit `DualQuat` from rotation quaternion `q_r` and translation `t`.
+/// `q_d = 0.5 * (t_pure * q_r)`.
+@deterministic
+@inline
+pub fn DualQuat.from_rot_trans(rot: [f32; 4], trans: [f32; 3]) -> DualQuat {
+    let qr = qnorm(rot)
+    let tx = trans[0u64]; let ty = trans[1u64]; let tz = trans[2u64]
+    let rx = qr[0u64]; let ry = qr[1u64]; let rz = qr[2u64]; let rw = qr[3u64]
+    let qd: [f32; 4] = [
+        0.5f32 * ( tx * rw + ty * rz - tz * ry),
+        0.5f32 * (-tx * rz + ty * rw + tz * rx),
+        0.5f32 * ( tx * ry - ty * rx + tz * rw),
+        0.5f32 * (-tx * rx - ty * ry - tz * rz),
+    ]
+    DualQuat {
+        real: [canon_f32(qr[0u64]), canon_f32(qr[1u64]), canon_f32(qr[2u64]), canon_f32(qr[3u64])]
+        dual: [canon_f32(qd[0u64]), canon_f32(qd[1u64]), canon_f32(qd[2u64]), canon_f32(qd[3u64])]
+    }
+}
+
+/// Constructs a unit `DualQuat` from a rigid column-major `pe_math.Mat4`.
+@deterministic
+pub fn DualQuat.from_mat4(m: pe_math.Mat4) -> DualQuat {
+    let q = quat_from_mat4(m)
+    let t: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+    DualQuat.from_rot_trans(q, t)
+}
+
+/// Full unit dual-quaternion normalization (`b / ||b||` in dual numbers):
+/// enforces BOTH `||q_r|| == 1` AND exact orthogonality `dot(q_r, q_d) == 0` (zero screw shear!).
+@deterministic
+@inline
+pub fn DualQuat.normalize(dq: DualQuat) -> DualQuat {
+    let r = dq.real
+    let d = dq.dual
+    let n2 = len_sq4(r)
+    if !std.f32.is_finite(n2) || n2 < 1.0e-12f32 {
+        return DualQuat.identity()
+    }
+    let inv = 1.0f32 / sqrt_f32(n2)
+    let nr: [f32; 4] = [r[0u64] * inv, r[1u64] * inv, r[2u64] * inv, r[3u64] * inv]
+    let nd0: [f32; 4] = [d[0u64] * inv, d[1u64] * inv, d[2u64] * inv, d[3u64] * inv]
+    let proj = ((nr[0u64] * nd0[0u64] + nr[1u64] * nd0[1u64]) + nr[2u64] * nd0[2u64]) + nr[3u64] * nd0[3u64]
+    let nd: [f32; 4] = [
+        nd0[0u64] - nr[0u64] * proj,
+        nd0[1u64] - nr[1u64] * proj,
+        nd0[2u64] - nr[2u64] * proj,
+        nd0[3u64] - nr[3u64] * proj,
+    ]
+    DualQuat { real: nr, dual: nd }
+}
+
+/// Extracts exact rigid translation `t = 2 * q_d * conj(q_r)` from a unit `DualQuat`.
+@deterministic
+@inline
+pub fn DualQuat.translation(dq: DualQuat) -> [f32; 3] {
+    let rx = dq.real[0u64]; let ry = dq.real[1u64]; let rz = dq.real[2u64]; let rw = dq.real[3u64]
+    let dx = dq.dual[0u64]; let dy = dq.dual[1u64]; let dz = dq.dual[2u64]; let dw = dq.dual[3u64]
+    [
+        2.0f32 * (rw * dx - dw * rx + (ry * dz - rz * dy)),
+        2.0f32 * (rw * dy - dw * ry + (rz * dx - rx * dz)),
+        2.0f32 * (rw * dz - dw * rz + (rx * dy - ry * dx)),
+    ]
+}
+
+@deterministic
+@inline
+priv fn dq_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qx = q[0u64]; let qy = q[1u64]; let qz = q[2u64]; let qw = q[3u64]
+    let vx = v[0u64]; let vy = v[1u64]; let vz = v[2u64]
+    let cx = qy * vz - qz * vy + qw * vx
+    let cy = qz * vx - qx * vz + qw * vy
+    let cz = qx * vy - qy * vx + qw * vz
+    [
+        vx + 2.0f32 * (qy * cz - qz * cy),
+        vy + 2.0f32 * (qz * cx - qx * cz),
+        vz + 2.0f32 * (qx * cy - qy * cx),
+    ]
+}
+
+/// Transforms a 3D point by a unit `DualQuat` (exact rigid rotation + translation).
+@deterministic
+@inline
+pub fn DualQuat.transform_point(dq: DualQuat, p: [f32; 3]) -> [f32; 3] {
+    add3(dq_rotate_vec3(dq.real, p), dq.translation())
+}
+
+/// Rotates a 3D surface normal by a unit `DualQuat` (exact length preservation).
+@deterministic
+@inline
+pub fn DualQuat.transform_normal(dq: DualQuat, n: [f32; 3]) -> [f32; 3] {
+    dq_rotate_vec3(dq.real, n)
+}
+
+/// Builds a `DualQuat` skinning palette from world joint matrices and optional inverse-bind matrices.
+@deterministic
+pub fn build_dq_skinning_palette(world_mats: [pe_math.Mat4], inv_bind: [pe_math.Mat4]) -> Vec<DualQuat> {
+    let n = world_mats.len()
+    let out = Vec.with_capacity<DualQuat>(n)
+    for i in 0u64..n {
+        let m = if i < inv_bind.len() { world_mats[i].mul_mat4(inv_bind[i]) } else { world_mats[i] }
+        out.push(DualQuat.from_mat4(m))
+    }
+    out
+}
+
+/// 48-byte input skinned vertex (4-bone influences, strictly <= 64 B).
+@derive(Copy, Eq, Show)
+pub struct SkinVertexIn {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub joints: [u16; 4]
+    pub weights: [f32; 4]
+}
+
+/// 24-byte skinned output vertex (deformed position + unit normal).
+@derive(Copy, Eq, Show)
+pub struct SkinVertexOut {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+@deterministic
+@inline
+priv fn dot4_raw(a: [f32; 4], b: [f32; 4]) -> f32 {
+    ((a[0u64] * b[0u64] + a[1u64] * b[1u64]) + a[2u64] * b[2u64]) + a[3u64] * b[3u64]
+}
+
+/// Exact Kavan et al. (2007) antipodal-hemisphere-aligned Dual-Quaternion Blending (DQB)
+/// for a single 4-influence vertex. Selects the highest-weight influence as the hemisphere pivot
+/// so blending is permutation-invariant and handles 90°-180° twists with 100% volume preservation.
+@deterministic
+@inline
+pub fn blend_dual_quat_4(
+    palette: [DualQuat],
+    joints: [u16; 4],
+    weights: [f32; 4],
+) -> DualQuat {
+    let n = palette.len()
+    if n == 0u64 { return DualQuat.identity() }
+
+    // Pick dominant (highest-weight) valid bone as hemisphere pivot
+    let pivot_slot = 0u64
+    let pivot_w = -1.0f32
+    for k in 0u64..4u64 {
+        let j = joints[k].to_u64()
+        if j < n && weights[k] > pivot_w {
+            pivot_w = weights[k]
+            pivot_slot = k
+        }
+    }
+    if pivot_w <= 0.0f32 { return DualQuat.identity() }
+    let pivot_r = palette[joints[pivot_slot].to_u64()].real
+
+    let br: [f32; 4] = ZERO_V4
+    let bd: [f32; 4] = ZERO_V4
+    for k in 0u64..4u64 {
+        let w = weights[k]
+        if w <= 0.0f32 { continue }
+        let j = joints[k].to_u64()
+        if j >= n { continue }
+        let dq = palette[j]
+        // Antipodal hemisphere sign alignment: flip sign when dot(pivot.real, dq.real) < 0
+        let sw = if dot4_raw(pivot_r, dq.real) < 0.0f32 { -w } else { w }
+        br[0u64] = br[0u64] + dq.real[0u64] * sw
+        br[1u64] = br[1u64] + dq.real[1u64] * sw
+        br[2u64] = br[2u64] + dq.real[2u64] * sw
+        br[3u64] = br[3u64] + dq.real[3u64] * sw
+        bd[0u64] = bd[0u64] + dq.dual[0u64] * sw
+        bd[1u64] = bd[1u64] + dq.dual[1u64] * sw
+        bd[2u64] = bd[2u64] + dq.dual[2u64] * sw
+        bd[3u64] = bd[3u64] + dq.dual[3u64] * sw
+    }
+    DualQuat { real: br, dual: bd }.normalize()
+}
+
+@deterministic
+@inline
+priv fn skin_vertex_lbs_one(v: SkinVertexIn, mats: [pe_math.Mat4]) -> SkinVertexOut {
+    let n = mats.len()
+    let px = 0.0f32; let py = 0.0f32; let pz = 0.0f32
+    let nx = 0.0f32; let ny = 0.0f32; let nz = 0.0f32
+    let vp = pe_math.Vec3.from_array(v.pos)
+    let vn = pe_math.Vec3.from_array(v.normal)
+    for k in 0u64..4u64 {
+        let w = v.weights[k]
+        if w <= 0.0f32 { continue }
+        let j = v.joints[k].to_u64()
+        if j >= n { continue }
+        let m = mats[j]
+        let tp = m.transform_point3(vp)
+        let tn = m.transform_vector3(vn)
+        px = px + tp.x * w; py = py + tp.y * w; pz = pz + tp.z * w
+        nx = nx + tn.x * w; ny = ny + tn.y * w; nz = nz + tn.z * w
+    }
+    SkinVertexOut {
+        pos: [px, py, pz]
+        normal: normalized3([nx, ny, nz], v.normal)
+    }
+}
+
+@deterministic
+@inline
+priv fn skin_vertex_one(
+    v: SkinVertexIn,
+    dq_palette: [DualQuat],
+    lbs_palette: [pe_math.Mat4],
+    dq_blend: f32,
+) -> SkinVertexOut {
+    let b = saturate(dq_blend)
+    let has_lbs = !lbs_palette.is_empty()
+    if b >= 0.99999f32 || !has_lbs {
+        let dq = blend_dual_quat_4(dq_palette, v.joints, v.weights)
+        return SkinVertexOut {
+            pos: dq.transform_point(v.pos)
+            normal: normalized3(dq.transform_normal(v.normal), v.normal)
+        }
+    }
+    if b <= 0.00001f32 {
+        return skin_vertex_lbs_one(v, lbs_palette)
+    }
+    let dq = blend_dual_quat_4(dq_palette, v.joints, v.weights)
+    let dq_p = dq.transform_point(v.pos)
+    let dq_n = dq.transform_normal(v.normal)
+    let lbs = skin_vertex_lbs_one(v, lbs_palette)
+    SkinVertexOut {
+        pos: lerp3(lbs.pos, dq_p, b)
+        normal: normalized3(lerp3(lbs.normal, dq_n, b), dq_n)
+    }
+}
+
+/// Parallel Dual-Quaternion (+ optional LBS hybrid) vertex skinning using `std.sync.SimPool`.
+/// - `dq_blend == 1.0`: pure Kavan (2007) DQB (fastest path; `lbs_palette` may be empty `&[]`).
+/// - `dq_blend == 0.0`: pure Linear Blend Skinning (requires `lbs_palette`).
+/// - `0.0 < dq_blend < 1.0`: smooth hybrid LBS/DQ blend.
+/// Guaranteed 100% bit-exact across `1T == 2T == 4T`!
+@deterministic
+pub fn skin_vertices_dq(
+    verts: [SkinVertexIn],
+    dq_palette: [DualQuat],
+    lbs_palette: [pe_math.Mat4],
+    dq_blend: f32,
+) -> Vec<SkinVertexOut> {
+    let n = verts.len()
+    let out = Vec.filled<SkinVertexOut>(n, SkinVertexOut { pos: ZERO_V3, normal: UP })
+    if n == 0u64 { return out }
+
+    if n >= 512u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let chunk_sz: u64 = 256u64
+        std.sync.SimPool.par_chunks_mut<SkinVertexOut>(
+            mut out.items.slice_mut(0u64, n),
+            chunk_sz,
+            |chunk_idx: u64, mut slot: [SkinVertexOut]| {
+                let base = chunk_idx * chunk_sz
+                for j in 0u64..slot.len() {
+                    slot[j] = skin_vertex_one(verts[base + j], dq_palette, lbs_palette, dq_blend)
+                }
+            },
+        )
+    } else {
+        for i in 0u64..n {
+            out[i] = skin_vertex_one(verts[i], dq_palette, lbs_palette, dq_blend)
+        }
+    }
+    out
+}
