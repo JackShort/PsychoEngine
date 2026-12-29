@@ -4831,11 +4831,17 @@ needs {
                     let sz = picture_size(window.seen)
                     match backend.take_window_capture(sz) {
                         .Ok(rgba) => {
-                            if encode_rgba8_png(sz[0u64], sz[1u64], rgba.view_of()) is .Ok(png) {
+                            if !sc.pending_passes.is_empty() {
+                                capture_scene_passes(backend.wgpu_ctx, mut shown.keeper, shown.scene, cap_path, sc.pending_passes.view_of())?
+                                write_capture_png(cap_path, sz, rgba.view_of())?
+                                sc.pending_passes.clear()
+                            } else if encode_rgba8_png(sz[0u64], sz[1u64], rgba.view_of()) is .Ok(png) {
                                 let _ = try std.sys.Fs.write(cap_path, png)
                             }
                         }
-                        .Err(_) => {
+                        .Err(why) => {
+                            // The legacy fallback can draw again. A pass set must have exactly one source frame.
+                            if !sc.pending_passes.is_empty() { return .Err("capture failed for ${cap_path}: ${why}") }
                             if !shown.scene.swapchain_present && shown.scene.request_readback(mut shown.keeper).is_ok() {
                                 if send_and_wait(backend.wgpu_ctx, mut shown.keeper).is_ok() {
                                     if picture_rows(backend.wgpu_ctx, sz) is .Ok(rgba) {

@@ -3553,17 +3553,17 @@ priv fn pwe_read_film_light(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_r
 priv fn pwe_observe_frame(ctx: u64, mut k: pe_render.Keeper, painter: pe_render.Painter, indices: [u32], passes: [str]) -> Result<Vec<(str, Vec<u8>)>, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let opts = pe_render.GpuDiagnosticOptions { passes: pwe_device_passes(passes), overlays: [] }
     let batch = painter.encode_diagnostic_scope(mut k, opts, indices, [])?
+    defer { batch.release(mut k) }
     let report = send_and_wait(ctx, mut k)?
     if report.validation_errors > 0u32 { return .Err("GPU diagnostic validation failed: ${last_words(ctx)}") }
     let out = Vec.with_capacity<(str, Vec<u8>)>(batch.slots.len())
     for slot in batch.slots {
         let data = gd_take_readback(ctx, slot.id, slot.byte_len)?
-        let tight = if slot.row_bytes == 0u32 { move data } else {
+        let tight = if slot.row_bytes == 0u32 || slot.row_bytes == slot.tight_row { move data } else {
             pe_render.diag_unpad_rows(data.view_of(), slot.row_bytes, slot.tight_row, slot.height)
         }
         out.push((slot.key.clone(), move tight))
     }
-    batch.release(mut k)
     .Ok(move out)
 }
 
