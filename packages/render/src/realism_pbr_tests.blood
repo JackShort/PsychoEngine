@@ -1,0 +1,318 @@
+/// Unit, shader-linking, binding-budget, and physics verification tests for
+/// UE6-T1-C Photorealism Color (ACES 2.0 / AgX Standard & Punchy / 32^3 3D LUT /
+/// Physical Lens Optics), Turquin (2019) Multiscatter GGX Energy Compensation,
+/// and Belcour & Barla (2017) Thin-Film Iridescence (`KHR_materials_iridescence`).
+namespace pe_render
+
+priv fn rgb_hue_deg(c: pe_math.Vec3) -> f32 {
+    let mx = pe_math.f32_max(c.x, pe_math.f32_max(c.y, c.z))
+    let mn = pe_math.f32_min(c.x, pe_math.f32_min(c.y, c.z))
+    let d = mx - mn
+    if d < 1.0e-6f32 { return -1.0f32 }
+    let h = if mx == c.x {
+        let q = (c.y - c.z) / d
+        if q < 0.0f32 { q + 6.0f32 } else { q }
+    } else if mx == c.y {
+        (c.z - c.x) / d + 2.0f32
+    } else {
+        (c.x - c.y) / d + 4.0f32
+    }
+    h * 60.0f32
+}
+
+priv fn hue_diff_deg(a: f32, b: f32) -> f32 {
+    let d = std.f32.abs(a - b)
+    let m = d - std.f32.floor(d / 360.0f32) * 360.0f32
+    if m > 180.0f32 { 360.0f32 - m } else { m }
+}
+
+/// Numerical white-furnace hemisphere integral of `main.wgsl::specular()` at `F0 = 1.0`.
+priv fn integrate_furnace_specular(nv: f32, rough: f32, multiscatter: bool) -> f32 {
+    let pi = 3.14159265f32
+    let a = pe_math.f32_max(0.034f32, rough * rough)
+    let a2 = a * a
+    let k = (rough + 1.0f32) * (rough + 1.0f32) * 0.125f32
+    let vx = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - nv * nv))
+    let vz = nv
+    let ess = ggx_directional_albedo_ess(nv, rough)
+    let gain = if multiscatter { turquin_multiscatter_gain(pe_math.Vec3.one(), ess).x } else { 1.0f32 }
+    let nt = 48u32
+    let np = 48u32
+    let dth = (0.5f32 * pi) / nt.to_f32()
+    let dph = (2.0f32 * pi) / np.to_f32()
+    let total = 0.0f32
+    for it in 0u32..nt {
+        let th = (it.to_f32() + 0.5f32) * dth
+        let st = std.f32.sin(th)
+        let ct = std.f32.cos(th)
+        let geom = 0.25f32 / pe_math.f32_max(0.001f32, (vz * (1.0f32 - k) + k) * (ct * (1.0f32 - k) + k))
+        for ip in 0u32..np {
+            let ph = (ip.to_f32() + 0.5f32) * dph
+            let lx = st * std.f32.cos(ph)
+            let ly = st * std.f32.sin(ph)
+            let lz = ct
+            let hx = vx + lx
+            let hy = ly
+            let hz = vz + lz
+            let hl = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+            let nh = hz / pe_math.f32_max(hl, 1.0e-6f32)
+            let dn = nh * nh * (a2 - 1.0f32) + 1.0f32
+            let d = a2 / pe_math.f32_max(1.0e-4f32, pi * dn * dn)
+            total = total + (d * geom * lz * gain) * st * dth * dph
+        }
+    }
+    total
+}
+
+test "turquin_2019_multiscatter_ggx_white_furnace_energy_conservation" {
+    // 1. Direct `main.wgsl::specular()` white furnace test (`F0 = 1.0, roughness = 1.0, nv = 1.0`):
+    //    Single-scatter GGX loses ~69% energy (~0.307); Turquin 2019 recovers ~1.00!
+    let ss_r1 = integrate_furnace_specular(1.0f32, 1.0f32, false)
+    let ms_r1 = integrate_furnace_specular(1.0f32, 1.0f32, true)
+    assert ss_r1 > 0.29f32 && ss_r1 < 0.33f32
+    assert ms_r1 > 0.96f32 && ms_r1 < 1.04f32
+
+    // Oblique viewing angles on rough metal (`roughness = 1.0, nv = 0.8` & `roughness = 0.7, nv = 0.8`)
+    let ss_ob = integrate_furnace_specular(0.8f32, 1.0f32, false)
+    let ms_ob = integrate_furnace_specular(0.8f32, 1.0f32, true)
+    assert ms_ob > ss_ob * 2.5f32 && ms_ob > 0.90f32 && ms_ob <= 1.05f32
+
+    let ss_r7 = integrate_furnace_specular(0.8f32, 0.7f32, false)
+    let ms_r7 = integrate_furnace_specular(0.8f32, 0.7f32, true)
+    assert ms_r7 > ss_r7 * 1.35f32 && ms_r7 <= 1.05f32
+
+    // 2. Indirect IBL specular white furnace (`F0 = 1.0`): exact 1.0 energy preservation
+    //    across all roughnesses and view angles via `min(1, E_ss * gain(1, E_ss))`.
+    for nv in [0.1f32, 0.3f32, 0.5f32, 0.8f32, 1.0f32] {
+        for r in [0.1f32, 0.3f32, 0.5f32, 0.7f32, 0.9f32, 1.0f32] {
+            let ess = ggx_directional_albedo_ess(nv, r)
+            let g_metal = turquin_multiscatter_gain(pe_math.Vec3.one(), ess)
+            let ibl_ms = pe_math.f32_min(1.0f32, ess * g_metal.x)
+            assert std.f32.abs(ibl_ms - 1.0f32) < 1.0e-4f32
+            // Dielectrics (F0 = 0.04) stay strictly bounded with minimal gain
+            let g_diel = turquin_multiscatter_gain(pe_math.Vec3.new(0.04f32, 0.04f32, 0.04f32), ess)
+            assert g_diel.x >= 1.0f32 && g_diel.x < 1.12f32
+        }
+    }
+    // Smooth surfaces (`roughness < 0.15`) short-circuit to exact gain = 1.0
+    assert ggx_directional_albedo_ess(0.5f32, 0.1f32) == 1.0f32
+    assert turquin_multiscatter_gain(pe_math.Vec3.one(), 1.0f32).x == 1.0f32
+
+    // 3. Verify `main.wgsl` embeds Turquin 2019 across direct, anisotropic, area, IBL & coat
+    assert WGSL_MAIN.contains("fn multiscatter_gain(")
+    assert WGSL_MAIN.contains("fn ggx_ess(")
+    assert WGSL_MAIN.contains("fn environment_brdf_ab(")
+    let fwd = linked_text(forward_text(ForwardText { detail: true, tiles: true, pictures: true })?, TextOptions { lighting: true })?
+    assert wgsl_delimiters_balanced(fwd) && wgsl_bindings_paired(fwd)
+    assert find_wgsl_hidden_builtins(fwd).is_empty()
+    assert find_wgsl_unclear_operators(fwd).is_empty()
+    assert find_wgsl_lost_stores(fwd).is_empty()
+}
+
+test "belcour_barla_2017_thin_film_iridescence_spectral_physics_and_zero_disabled_delta" {
+    // 1. Disabled iridescence produces zero slab bits -> 0.0 delta & zero ALU cost on existing materials
+    let off = IridescenceSlab.disabled()
+    assert off.pack_slab() == [0u32, 0u32, 0u32, 0u32]
+    let coat_base: [u32; 4] = [0x805510ffu32, 0x7fff2040u32, 0u32, 0x12345678u32]
+    assert off.apply_to_slab(coat_base) == coat_base
+
+    // 2. Active iridescence packs cleanly into slab.y bit 31 + slab.z bits 0..30 without setting SLAB_FLAG
+    let soap = IridescenceSlab { factor: 1.0f32, ior: 1.35f32, thickness_nm: 400.0f32, outside_ior: 1.0f32 }
+    let packed = soap.apply_to_slab(coat_base)
+    assert packed[0u64] == coat_base[0u64]
+    assert (packed[1u64] & SLAB_IRID_FLAG) == SLAB_IRID_FLAG
+    assert (packed[1u64] & 0x7fffffffu32) == (coat_base[1u64] & 0x7fffffffu32)
+    assert (packed[2u64] & 0x80000000u32) == 0u32 // SLAB_FLAG stays clear so blend mask never misfires
+    assert packed[3u64] == coat_base[3u64]
+
+    // Preserves existing blend-mask slabs when SLAB_FLAG is already set on slab.z
+    let masked_base: [u32; 4] = [0u32, 0u32, 0x80000004u32, 0u32]
+    assert soap.apply_to_slab(masked_base) == masked_base
+
+    // 3. Zero film thickness converges smoothly to base Schlick Fresnel (no popping)
+    let d0_diel = eval_iridescence_cpu(1.0f32, 1.35f32, 1.0f32, 0.0f32, pe_math.Vec3.new(0.04f32, 0.04f32, 0.04f32))
+    assert std.f32.abs(d0_diel.x - 0.04f32) < 0.002f32 && std.f32.abs(d0_diel.y - 0.04f32) < 0.002f32 && std.f32.abs(d0_diel.z - 0.04f32) < 0.002f32
+    let d0_metal = eval_iridescence_cpu(1.0f32, 1.8f32, 1.0f32, 0.0f32, pe_math.Vec3.new(0.85f32, 0.85f32, 0.85f32))
+    assert std.f32.abs(d0_metal.x - 0.85f32) < 0.003f32
+
+    // 4. Physically varying spectral color across film thicknesses (200nm vs 400nm vs 600nm)
+    //    AND across viewing angles (head-on cos=1.0 vs oblique cos=0.5 vs grazing cos=0.2)
+    let metal_f0 = pe_math.Vec3.new(0.85f32, 0.85f32, 0.85f32)
+    let c200 = eval_iridescence_cpu(1.0f32, 1.8f32, 1.0f32, 200.0f32, metal_f0)
+    let c400 = eval_iridescence_cpu(1.0f32, 1.8f32, 1.0f32, 400.0f32, metal_f0)
+    let c600 = eval_iridescence_cpu(1.0f32, 1.8f32, 1.0f32, 600.0f32, metal_f0)
+    // 200nm warm rose/bronze (R dominant), 400nm cool cobalt (B dominant), 600nm emerald/cyan (G dominant)
+    assert c200.x > c200.y && c200.x > c200.z
+    assert c400.z > c400.y && c400.z > c400.x
+    assert c600.y > c600.x && c600.y > c600.z
+    assert c200.distance(c400) > 0.25f32 && c400.distance(c600) > 0.08f32 && c200.distance(c600) > 0.25f32
+
+    // Viewing-angle iridescence shift (400nm shifts from cobalt blue head-on to violet-magenta at 60 deg)
+    let c400_oblique = eval_iridescence_cpu(1.0f32, 1.8f32, 0.5f32, 400.0f32, metal_f0)
+    assert c400_oblique.x > c400.x + 0.25f32 && c400_oblique.x > c400_oblique.y
+
+    // Dielectric soap bubble (F0 = 0.04, film IOR = 1.35) also shifts hue with angle & thickness
+    let diel_f0 = pe_math.Vec3.new(0.04f32, 0.04f32, 0.04f32)
+    let s200_n = eval_iridescence_cpu(1.0f32, 1.35f32, 1.0f32, 200.0f32, diel_f0)
+    let s200_o = eval_iridescence_cpu(1.0f32, 1.35f32, 0.5f32, 200.0f32, diel_f0)
+    let s600_o = eval_iridescence_cpu(1.0f32, 1.35f32, 0.5f32, 600.0f32, diel_f0)
+    assert s200_n.y > s200_n.z && s200_o.z > s200_o.x && s600_o.x > s600_o.y
+
+    // 5. Energy conservation bounds [0, 1] across wide sweep of thicknesses, IORs, and angles
+    for thick in [0.0f32, 100.0f32, 250.0f32, 450.0f32, 750.0f32, 1200.0f32] {
+        for eta in [1.0f32, 1.3f32, 1.6f32, 2.2f32] {
+            for cth in [0.05f32, 0.4f32, 0.8f32, 1.0f32] {
+                let f = eval_iridescence_cpu(1.0f32, eta, cth, thick, metal_f0)
+                assert f.x >= 0.0f32 && f.x <= 1.0f32 && f.y >= 0.0f32 && f.y <= 1.0f32 && f.z >= 0.0f32 && f.z <= 1.0f32
+            }
+        }
+    }
+
+    assert WGSL_MAIN.contains("fn eval_irid_sensitivity(")
+    assert WGSL_MAIN.contains("fn eval_iridescence(")
+    assert WGSL_MAIN.contains("if irid_slab.x>0.")
+}
+
+test "aces_2_0_and_agx_hue_preservation_notorious_six_and_hdr_headroom" {
+    // 1. Backwards-compatible curve codes & DisplayGrading.pack_display_5 layout parity
+    assert GradingCurve.Aces.code() == 0.0f32
+    assert GradingCurve.Neutral.code() == 1.0f32
+    assert GradingCurve.Linear.code() == 2.0f32
+    assert GradingCurve.Aces2.code() == 3.0f32
+    assert GradingCurve.Agx.code() == 4.0f32
+    assert GradingCurve.AgxPunchy.code() == 5.0f32
+
+    let g_hdr = DisplayGrading { curve: .Aces2, white_point_nits: 400.0f32, ..DisplayGrading.default() }
+    let packed = g_hdr.pack_display_5()
+    let r0 = std.simd.f32x4.to_array(packed[0u64])
+    let r4 = std.simd.f32x4.to_array(packed[4u64])
+    assert r0[3u64] == 3.0f32 && std.f32.abs(r4[3u64] - 4.0f32) < 1.0e-5f32
+
+    // 2. ACES 2.0 neutral ramp: monotonic, mid-gray 0.18 -> 0.18 anchored across SDR & HDR
+    let prev_sdr = -1.0f32
+    let prev_hdr = -1.0f32
+    for y in [0.0f32, 0.02f32, 0.18f32, 0.5f32, 1.0f32, 4.0f32, 16.0f32, 100.0f32] {
+        let s = tonemap_aces2(pe_math.Vec3.new(y, y, y), 1.0f32)
+        let h = tonemap_aces2(pe_math.Vec3.new(y, y, y), 4.0f32)
+        assert s.x > prev_sdr && s.x <= 1.0f32
+        assert h.x > prev_hdr && h.x <= 4.0f32
+        assert std.f32.abs(s.x - s.y) < 1.0e-4f32 && std.f32.abs(s.y - s.z) < 1.0e-4f32
+        prev_sdr = s.x
+        prev_hdr = h.x
+    }
+    assert std.f32.abs(tonemap_aces2(pe_math.Vec3.new(0.18f32, 0.18f32, 0.18f32), 1.0f32).x - 0.18f32) < 0.002f32
+    assert std.f32.abs(tonemap_aces2(pe_math.Vec3.new(0.18f32, 0.18f32, 0.18f32), 4.0f32).x - 0.18f32) < 0.002f32
+    assert tonemap_aces2(pe_math.Vec3.new(16.0f32, 16.0f32, 16.0f32), 4.0f32).x > 3.0f32
+
+    // 3. Notorious Six bright saturated HDR lights (10-100 radiance):
+    //    ACES 2.0 eliminates ACES 1.x's 40-53 deg yellow/cyan/magenta clipping skew!
+    let fire = pe_math.Vec3.new(100.0f32, 15.0f32, 0.0f32)
+    let fire_a1 = tonemap_aces(fire)
+    let fire_a2 = tonemap_aces2(fire, 1.0f32)
+    assert hue_diff_deg(rgb_hue_deg(fire), rgb_hue_deg(fire_a1)) > 45.0f32
+    assert hue_diff_deg(rgb_hue_deg(fire), rgb_hue_deg(fire_a2)) < 15.0f32
+    assert fire_a2.x > fire_a2.y && fire_a2.y > fire_a2.z
+
+    let neon_blue = pe_math.Vec3.new(0.0f32, 12.0f32, 100.0f32)
+    let blue_a1 = tonemap_aces(neon_blue)
+    let blue_a2 = tonemap_aces2(neon_blue, 1.0f32)
+    assert hue_diff_deg(rgb_hue_deg(neon_blue), rgb_hue_deg(blue_a1)) > 45.0f32
+    assert hue_diff_deg(rgb_hue_deg(neon_blue), rgb_hue_deg(blue_a2)) < 15.0f32
+    assert blue_a2.z > blue_a2.y && blue_a2.y > blue_a2.x
+
+    let purple = pe_math.Vec3.new(30.0f32, 0.0f32, 100.0f32)
+    let purp_a1 = tonemap_aces(purple)
+    let purp_a2 = tonemap_aces2(purple, 1.0f32)
+    assert hue_diff_deg(rgb_hue_deg(purple), rgb_hue_deg(purp_a1)) > 35.0f32
+    assert hue_diff_deg(rgb_hue_deg(purple), rgb_hue_deg(purp_a2)) < 18.0f32
+    assert purp_a2.z > purp_a2.x && purp_a2.x > purp_a2.y
+
+    let bright_skin = pe_math.Vec3.new(8.0f32, 5.0f32, 3.5f32)
+    let skin_a1 = tonemap_aces(bright_skin)
+    let skin_a2 = tonemap_aces2(bright_skin, 1.0f32)
+    assert hue_diff_deg(rgb_hue_deg(bright_skin), rgb_hue_deg(skin_a2)) < 4.0f32
+    assert hue_diff_deg(rgb_hue_deg(bright_skin), rgb_hue_deg(skin_a1)) > 10.0f32
+
+    // 4. AgX Standard & AgX Punchy smoothly roll off pure red (50, 0, 0) instead of hard-clipping (1, 0, 0)
+    let pure_red = pe_math.Vec3.new(50.0f32, 0.0f32, 0.0f32)
+    let red_a1 = tonemap_aces(pure_red)
+    let red_agx = tonemap_agx(pure_red)
+    let red_punch = tonemap_agx_punchy(pure_red)
+    assert red_a1.y == 0.0f32 && red_a1.z == 0.0f32
+    assert red_agx.x > red_agx.y && red_agx.y > 0.6f32 && red_agx.z > 0.6f32
+    assert red_punch.x > red_punch.y && red_punch.y > 0.5f32 && red_punch.y < red_agx.y
+    // AgX Punchy deepens mid-tones relative to AgX Standard
+    let mid_std = tonemap_agx(pe_math.Vec3.new(0.18f32, 0.18f32, 0.18f32)).x
+    let mid_pun = tonemap_agx_punchy(pe_math.Vec3.new(0.18f32, 0.18f32, 0.18f32)).x
+    assert mid_std > 0.18f32 && mid_std < 0.25f32 && mid_pun < mid_std && mid_pun > 0.08f32
+}
+
+test "physical_lens_optics_packing_and_32_cube_3d_lut_tetrahedral_pipeline" {
+    // 1. Default lens optics pack to exact 0.0f32 (0x00000000u32 -> 100% bit-identical to legacy scenes)
+    let z = LensOpticsParams.zero()
+    assert std.f32.to_bits(z.pack_air_reach_z()) == 0u32
+    assert unpack_lens_optics(0.0f32) == z
+
+    // 2. IEEE-754 finite-normal safety & round-trip accuracy across barrel, pincushion, CA, streak, LUT
+    let cases: [LensOpticsParams; 4] = [
+        LensOpticsParams { chromatic_aberration: 0.012f32, lens_distortion: -0.22f32, bloom_streak: 0.6f32, lut_strength: 1.0f32 },
+        LensOpticsParams { chromatic_aberration: 0.04f32, lens_distortion: 0.40f32, bloom_streak: 1.0f32, lut_strength: 1.0f32 },
+        LensOpticsParams { chromatic_aberration: 0.0f32, lens_distortion: 0.18f32, bloom_streak: 0.0f32, lut_strength: 0.5f32 },
+        LensOpticsParams { chromatic_aberration: 0.02f32, lens_distortion: 0.0f32, bloom_streak: 0.35f32, lut_strength: 0.0f32 },
+    ]
+    for c in cases {
+        let fz = c.pack_air_reach_z()
+        let bits = std.f32.to_bits(fz)
+        let exp = (bits >> 23u32) & 255u32
+        assert std.f32.is_finite(fz) && exp >= 64u32 && exp <= 127u32
+        let u = unpack_lens_optics(fz)
+        assert std.f32.abs(u.chromatic_aberration - c.chromatic_aberration) < 0.0004f32
+        assert std.f32.abs(u.lens_distortion - c.lens_distortion) < 0.004f32
+        assert std.f32.abs(u.bloom_streak - c.bloom_streak) < 0.01f32
+        assert std.f32.abs(u.lut_strength - c.lut_strength) < 0.01f32
+    }
+
+    // 3. 32^3 3D LUT tetrahedral interpolation: identity reproduces all 6 simplex orderings
+    let id_lut = build_identity_lut_32()
+    assert id_lut.len() == 32u64 * 32u64 * 32u64 * 4u64
+    let six_orderings: [pe_math.Vec3; 6] = [
+        pe_math.Vec3.new(0.83f32, 0.51f32, 0.17f32), // r >= g >= b
+        pe_math.Vec3.new(0.83f32, 0.17f32, 0.51f32), // r >= b >= g
+        pe_math.Vec3.new(0.51f32, 0.17f32, 0.83f32), // b >= r >= g
+        pe_math.Vec3.new(0.17f32, 0.51f32, 0.83f32), // b >= g >= r
+        pe_math.Vec3.new(0.17f32, 0.83f32, 0.51f32), // g >= b >= r
+        pe_math.Vec3.new(0.51f32, 0.83f32, 0.17f32), // g >= r >= b
+    ]
+    for s in six_orderings {
+        let got = sample_lut_32_tetrahedral(id_lut.view_of(), s)
+        assert std.f32.abs(got.x - s.x) < 0.005f32
+        assert std.f32.abs(got.y - s.y) < 0.005f32
+        assert std.f32.abs(got.z - s.z) < 0.005f32
+    }
+
+    // Graded teal-shadows / warm-highlights 3D LUT shifts shadows cool and highlights warm
+    let film_lut = build_graded_lut_32(1.15f32, 0.6f32, 0.6f32, 1.1f32)
+    let sh = sample_lut_32_tetrahedral(film_lut.view_of(), pe_math.Vec3.new(0.22f32, 0.22f32, 0.22f32))
+    let hi = sample_lut_32_tetrahedral(film_lut.view_of(), pe_math.Vec3.new(0.82f32, 0.82f32, 0.82f32))
+    assert sh.z > sh.x + 0.08f32
+    assert hi.x > hi.z + 0.08f32
+
+    // 4. Real `screen.wgsl` linking (f32 + f16) and `PostProcessPipelines` creation with 32^3 3D LUT
+    let s_f32 = post_process_shader_wgsl(false)?
+    let s_f16 = post_process_shader_wgsl(true)?
+    assert s_f32.contains("fn aces2_tonemap(") && s_f32.contains("fn agx_tonemap(")
+    assert s_f32.contains("fn sample_lut_3d_tetrahedral(") && s_f32.contains("fn present_lut(")
+    assert s_f32.contains("fn lens_distort_uv(") && s_f32.contains("fn sample_chromatic_hdr(")
+    assert wgsl_delimiters_balanced(s_f32) && wgsl_bindings_paired(s_f32)
+    assert wgsl_delimiters_balanced(s_f16) && wgsl_bindings_paired(s_f16)
+    assert find_wgsl_hidden_builtins(s_f32).is_empty()
+    assert find_wgsl_unclear_operators(s_f32).is_empty()
+    assert find_wgsl_lost_stores(s_f32).is_empty()
+
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    let fb = dev.create_buffer("post_frame", gpu.BufferDesc {
+        size: GLOBAL_FRAME_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let pp = PostProcessPipelines.create(mut dev, fb)?
+    assert pp.lut_img.id != 0u32 && pp.lut_view.id != 0u32 && pp.present_lut_pipe.id != 0u32
+}

@@ -777,6 +777,84 @@ fn fur(seed:f32)->vec3f{
     if seed<.83{return vec3f(.082,.062,.051);}
     return vec3f(.454,.151,.054);
 }
+// Turquin (2019) single-to-multi-scattering GGX energy compensation factor,
+// matching `path_trace.wgsl::pt_gain`: gain = 1 + F0 * (1 / max(E_ss, 0.05) - 1).
+// Recovers microfacet inter-reflection energy lost by single-scatter GGX on rough
+// conductors and dielectrics with virtually zero ALU overhead.
+fn multiscatter_gain(f0:vec3f,ess:f32)->vec3f{
+   return vec3f(1.)+f0*((1.-ess)/max(ess,.05));
+}
+// Analytic single-scatter GGX directional albedo E_ss(N.V, roughness) from the
+// pre-fitted height-correlated Smith integral `lobe_albedo(..., F0=1)` (zero
+// texture reads, short-circuits to 1.0 on smooth surfaces).
+fn ggx_ess(nv:f32,rough:f32)->f32{
+   if rough<.15{return 1.;}
+   return clamp(lobe_albedo(nv,rough,vec3f(1.)).x,.05,1.);
+}
+// Dual-tap prefiltered BRDF LUT read returning (scale_a, bias_b) so indirect IBL
+// specular derives both `F0 * a + b` and `E_ss = a + b` with zero extra taps.
+fn environment_brdf_ab(nv:f32,r:f32)->vec2f{
+   let p=(clamp(vec2f(nv,r),vec2f(0.),vec2f(1.))*63.+.5)/vec2f(128.,64.);
+   let lod=4.-f32(f.settings.x);
+   return vec2f(
+      textureSampleLevel(sky_image,sky_sampler,p,lod).a,
+      textureSampleLevel(sky_image,sky_sampler,p+vec2f(.5,0.),lod).a,
+   );
+}
+// Belcour & Barla (SIGGRAPH 2017) spectral thin-film interference (`KHR_materials_iridescence`).
+// Packed into `slab.y` bit 31 (`SLAB_IRID_FLAG`) + `slab.z` bits 0..30 when no blend mask
+// uses `slab.z`, with zero ALU cost when disabled (`irid_slab.x == 0.0`).
+const SLAB_IRID_FLAG:u32=0x80000000u;
+var<private> irid_slab:vec4f;
+// CIE Illuminant E -> D65 Rec.709 linear RGB (column-major), white-preserving at OPD=0.
+const IRID_XYZ_TO_RGB=mat3x3f(
+   vec3f( 3.0799545,-0.9212582, 0.0528874),
+   vec3f(-1.5371385, 1.8760108,-0.2040259),
+   vec3f(-0.5428160, 0.0452474, 1.1511385),
+);
+fn eval_irid_sensitivity(opd:f32,shift:vec3f)->vec3f{
+   let phase=TAU*opd*1e-9;
+   let val=vec3f(5.4856e-13,4.4201e-13,5.2481e-13);
+   let pos=vec3f(1.6810e6,1.7953e6,2.2084e6);
+   let v=vec3f(4.3278e9,9.3046e9,6.6121e9);
+   var xyz=val*sqrt(TAU*v)*cos(pos*phase+shift)*exp(-phase*phase*v);
+   xyz.x+=9.7470e-14*sqrt(TAU*4.5282e9)*cos(2.2399e6*phase+shift.x)*exp(-4.5282e9*phase*phase);
+   return IRID_XYZ_TO_RGB*(xyz*(1./1.0685e-7));
+}
+fn eval_iridescence(outside_ior:f32,eta2:f32,cos_theta1:f32,thickness_nm:f32,base_f0:vec3f)->vec3f{
+   let irid_ior=mix(outside_ior,eta2,smoothstep(0.,30.,thickness_nm));
+   let sin2_t2=sq(outside_ior/max(irid_ior,1e-4))*(1.-sq(cos_theta1));
+   let cos2_t2=1.-sin2_t2;
+   if cos2_t2<0.{return vec3f(1.);}
+   let cos_t2=sqrt(cos2_t2);
+   // Top interface (outside medium -> thin film)
+   let r0=sq((outside_ior-irid_ior)/(outside_ior+irid_ior));
+   let r12=r0+(1.-r0)*pow(1.-sat(cos_theta1),5.);
+   let t121=1.-r12;
+   let phi12=select(0.,PI,irid_ior<outside_ior);
+   let phi21=PI-phi12;
+   // Bottom interface (thin film -> base material via F0 -> IOR)
+   let sf=sqrt(clamp(base_f0,vec3f(0.),vec3f(.9999)));
+   let base_ior=(vec3f(1.)+sf)/max(vec3f(1.)-sf,vec3f(1e-5));
+   let r1_k=(vec3f(irid_ior)-base_ior)/(vec3f(irid_ior)+base_ior);
+   let r1=r1_k*r1_k;
+   let r23=clamp(r1+(vec3f(1.)-r1)*pow(1.-cos_t2,5.),vec3f(0.),vec3f(.9999));
+   let phi23=select(vec3f(0.),vec3f(PI),base_ior<vec3f(irid_ior));
+   // Fabry-Perot Airy summation (DC + m = 1, 2 Fourier harmonics)
+   let opd=2.*irid_ior*thickness_nm*cos_t2;
+   let phi=vec3f(phi21)+phi23;
+   let r123=clamp(r12*r23,vec3f(0.),vec3f(.9999));
+   let sr123=sqrt(r123);
+   let rs=(t121*t121)*r23/max(vec3f(1.)-r123,vec3f(1e-5));
+   var irid=vec3f(r12)+rs;
+   var cm=rs-vec3f(t121);
+   for(var m=1;m<=2;m++){
+      cm*=sr123;
+      let fm=f32(m);
+      irid+=cm*(2.*eval_irid_sensitivity(fm*opd,fm*phi));
+   }
+   return clamp(irid,vec3f(0.),vec3f(1.));
+}
 fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
    let h=(v+l)*inverseSqrt(max(.000001,dot(v+l,v+l)));
    let nh=sat(dot(n,h));let nv=sat(dot(n,v));let nl=sat(dot(n,l));
@@ -784,8 +862,13 @@ fn specular(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
    let distribution=a*a/max(.0001,PI*sq(nh*nh*(a*a-1.)+1.));
    let k=(rough+1.)*(rough+1.)*.125;
    let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
-   let fresnel=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
-   return min(vec3f(4.),fresnel*distribution*geom*nl);
+   let vh=sat(dot(v,h));
+   var fresnel=f0+(1.-f0)*pow(1.-vh,5.);
+   if irid_slab.x>0.{
+      fresnel=mix(fresnel,eval_iridescence(irid_slab.w,irid_slab.y,vh,irid_slab.z,f0),irid_slab.x);
+   }
+   let ms_gain=multiscatter_gain(f0,ggx_ess(nv,rough));
+   return min(vec3f(4.),fresnel*ms_gain*distribution*geom*nl);
 }
 // An anisotropic highlight stretches along `lobe_axis`, a world direction
 // with the strength in w, after KHR_materials_anisotropy. Only the program
@@ -803,8 +886,14 @@ fn gloss_lobe(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,rough:f32)->vec3f{
    let distribution=1./max(.0001,PI*along*a*sq(dot(w,w)));
    let k=(rough+1.)*(rough+1.)*.125;
    let geom=.25/max(.001,(nv*(1.-k)+k)*(nl*(1.-k)+k));
-   let fresnel=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
-   return min(vec3f(4.),fresnel*distribution*geom*nl);
+   let vh=sat(dot(v,h));
+   var fresnel=f0+(1.-f0)*pow(1.-vh,5.);
+   if irid_slab.x>0.{
+      fresnel=mix(fresnel,eval_iridescence(irid_slab.w,irid_slab.y,vh,irid_slab.z,f0),irid_slab.x);
+   }
+   let eff_r=sqrt(sqrt(along*a));
+   let ms_gain=multiscatter_gain(f0,ggx_ess(nv,eff_r));
+   return min(vec3f(4.),fresnel*ms_gain*distribution*geom*nl);
 }
 // The environment seen in an anisotropic surface: reflect about a normal
 // bent towards the stretch, as the glTF sample viewer does.
@@ -1007,7 +1096,11 @@ struct Tress { surface:Reflections, gloss:vec3f, body:vec3f }
 // widen it by their size (area.wgsl).
 fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f32,plain:bool)->vec3f{
    if sample.kind==0u{return sample.radiance*gloss_lobe(n,v,sample.wi,f0,rough);}
-   if sample.kind<3u{return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis,plain);}
+   if sample.kind<3u{
+      let nv=sat(dot(n,v));
+      let ms_gain=multiscatter_gain(f0,ggx_ess(nv,rough));
+      return sample.radiance*area_gloss(lights[lamp],p,n,v,f0,rough,lobe_axis,plain)*ms_gain;
+   }
    // A stretched lobe gathers more of a sphere along its stretch.
    var stretch=0.;
    if lobe_axis.w>0.{stretch=mix(max(.034,rough*rough),1.,lobe_axis.w*lobe_axis.w);}
@@ -2062,6 +2155,7 @@ struct LitInput{
    sheen_w:f32, sheen_r:f32, sheen_col:vec3f,
    has_coat:bool, coat_w:f32, coat_r_base:f32, coat_f0:f32, coat_tint:vec3f,
    coat_n:vec3f, coat_var:f32, coat_is_cornea:bool,
+   irid:vec4f,
    vel:vec2f, reactive:f32,
    shadow_factor:f32, detail_axis:vec4f, detail_iris:f32,
    cavity:f32, relief:f32, skin_reach:f32,
@@ -2270,13 +2364,14 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        var tress:Tress;
        var coat_lamps=vec3f(0.);
        let axis_weight=lobe_axis.w;
+       irid_slab=s.irid;
        if TOLD{
            tress.surface.diffuse=told_light.diffuse;
            tress.surface.glossy=told_light.glossy;
            coat_lamps=told_light.coat;
        }else{for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
            let top=slab==1u;
-           if top{lobe_axis.w=0.;}
+           if top{lobe_axis.w=0.;irid_slab.x=0.;}
            let slab_rough=select(spec_rough,coat_r,top);
            var under=layer;
            if top{under=Coating(1u,coat_w,coat_r_base,coat_f0);}
@@ -2286,6 +2381,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            if top{coat_lamps=got.surface.glossy;}else{tress=got;}
        }}
        lobe_axis.w=axis_weight;
+       irid_slab=s.irid;
        let local=tress.surface;
        // A full metal keeps some matte light, so that it reads without much to
        // reflect. A conductor keeps none (world::shading::Shading::conductor).
@@ -2310,9 +2406,26 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
        var env_ref=toward;
        var split=lobe_albedo(nv,spec_rough,f0);
+       var ess=ggx_ess(nv,spec_rough);
        if f.sky.w>.5{
            env_ref=mix(toward,distant,sky_visibility);
-           split=environment_brdf(nv,spec_rough,f0);
+           let ab=environment_brdf_ab(nv,spec_rough);
+           split=f0*ab.x+ab.y;
+           ess=clamp(ab.x+ab.y,.05,1.);
+       }
+       // Turquin (2019) multiscatter energy compensation for indirect IBL specular.
+       split=min(vec3f(1.),split*multiscatter_gain(f0,ess));
+       // Belcour & Barla (2017) thin-film iridescence on indirect IBL + energy-conserving diffuse attenuation.
+       if irid_slab.x>0.{
+           let irid_f_nv=eval_iridescence(irid_slab.w,irid_slab.y,nv,irid_slab.z,f0);
+           let irid_split=min(vec3f(1.),irid_f_nv*ess*multiscatter_gain(irid_f_nv,ess));
+           split=mix(split,irid_split,irid_slab.x);
+           let max_irid=max(irid_f_nv.r,max(irid_f_nv.g,irid_f_nv.b));
+           let max_f0=max(f0.r,max(f0.g,f0.b));
+           let diff_keep=mix(1.,(1.-max_irid)/max(1.-max_f0,.04),irid_slab.x*(1.-metal));
+           direct*=diff_keep;
+           gi*=diff_keep;
+           diffuse_tint*=diff_keep;
        }
        // A traced hit replaces the box-projected probes. A miss keeps them, and
        // sees the sky or the ground where there are none.
@@ -2441,12 +2554,19 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
        }
        if has_coat{
            lobe_axis.w=0.;
+           irid_slab.x=0.;
            let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
            var sky_coat=far_env;
            if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
            sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
            var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
-           if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat_f0));}
+           var coat_ess=ggx_ess(coat_nv,coat_r);
+           if f.sky.w>.5{
+               let cab=environment_brdf_ab(coat_nv,coat_r);
+               coat_weight=vec3f(coat_f0)*cab.x+cab.y;
+               coat_ess=clamp(cab.x+cab.y,.05,1.);
+           }
+           coat_weight=min(vec3f(1.),coat_weight*multiscatter_gain(vec3f(coat_f0),coat_ess));
            let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
            let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
            direct*=beneath;
@@ -2508,7 +2628,7 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
           // skin, hair, sheen, foliage, bake or scaled reflection. Then the
           // share of the reflection that traced hits and box probes replace.
           case 24u:{
-             let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
+             let layered=has_coat||sheen_w>0.||s.irid.x>0.||layer.family==2u||layer.family==5u||flesh||hair;
              let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
              c=vec3f(select(0.,1.,modelled),local_env.a,0.);
           }
@@ -2600,6 +2720,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
    var coat_w=0.;
    var coat_r_base=.18;
    var coat_f0=.04;
+   var coat_ior_val=1.5;
    var coat_tint=vec3f(1.);
    var coat_n=s.n;
    var coat_var=spec_var;
@@ -2615,8 +2736,8 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        has_coat=true;
        coat_w=f32(v.slab.x&255u)*(1./255.);
        coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
-       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
-       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
+       coat_ior_val=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
+       coat_f0=sq((coat_ior_val-1.)/(coat_ior_val+1.));
        let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
        coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
        coat_n=normalize(mix(s.gn,s.n,n_scale)+vec3f(1e-20));
@@ -2633,6 +2754,14 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
    }
    if s.custom_coat.y>=0.{
        coat_r_base=sat(s.custom_coat.y);
+   }
+   var irid=vec4f(0.);
+   if model_slot&&(v.slab.y&SLAB_IRID_FLAG)!=0u&&(v.slab.z&SLAB_FLAG)==0u{
+       let irid_f=f32(v.slab.z&255u)*(1./255.);
+       let irid_ior=1.+1.5*f32((v.slab.z>>8u)&255u)*(1./255.);
+       let irid_thick=f32((v.slab.z>>16u)&4095u)*(1200./4095.);
+       let irid_out=select(1.,coat_ior_val,has_coat);
+       if irid_f>0.{irid=vec4f(irid_f,irid_ior,irid_thick,irid_out);}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
    let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
@@ -2654,6 +2783,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,strands:bool
        sheen_w, sheen_r, sheen_col,
        has_coat, coat_w, coat_r_base, coat_f0, coat_tint,
        coat_n, coat_var, coat_is_cornea,
+       irid,
        velocity, reactive,
        s.detail.shadow, s.detail.axis, s.detail.iris,
        s.cavity, s.relief, s.skin_reach,
@@ -2840,6 +2970,7 @@ struct LampsOut{@location(0) diffuse:u32,@location(1) glossy:u32,@location(2) co
        t.sheen_w, t.sheen_r, vec3f(1.),
        (t.flags&CGBUF_HAS_COAT)!=0u, t.coat_w, t.coat_r, .04, vec3f(1.),
        t.n, t.spec_var, false,
+       vec4f(0.),
        t.vel, t.reactive,
        1., vec4f(0.), 0.,
        1., 0., 1.,

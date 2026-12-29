@@ -15,6 +15,9 @@ struct ExposureState { bins:array<atomic<u32>,64>, state:vec4f }
 struct ExposureRead { bins:array<u32,64>, state:vec4f }
 @group(0) @binding(14) var<storage,read_write> exposure_buf:ExposureState;
 @group(0) @binding(15) var<storage,read> exposure_read:ExposureRead;
+// Optional 32^3 3D Color Grading LUT (`present_lut` only; 6/16 sampled textures,
+// preserving `present` and `present_aloft` bind group layouts bit-identically).
+@group(0) @binding(16) var color_lut:texture_3d<f32>;
 struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(18) var vel_tiles:texture_2d<f32>;
 @group(0) @binding(19) var dof_near_tex:texture_2d<f32>;
@@ -1667,6 +1670,187 @@ fn bloom_tent(level:texture_2d<f32>,uv:vec2f,at:vec2u,size:vec2u)->vec3f{
     sum+=.125*bloom_tent(bloom_in_b,v.uv,vec2u(sizes[0].x,0u),sizes[1]);
     return vec4f(sum,1.);
 }
+// Academy ACES 2.0 Output Transform (Hellwig 2022 JMh perceptual CAM + Michaelis-Menten
+// tonescale + hue-preserving chroma compression + constant-hue Rec.709 gamut projection).
+// Column-major Rec.709 -> D65-adapted CAT16 LMS and its exact inverse.
+const ACES2_RGB_TO_LMS=mat3x3f(
+    vec3f(0.3103371, 0.1512899, 0.0257851),
+    vec3f(0.6174493, 0.7647279, 0.1362905),
+    vec3f(0.0722136, 0.0839823, 0.8379245),
+);
+const ACES2_LMS_TO_RGB=mat3x3f(
+    vec3f( 5.3137690,-1.0520842, 0.0076059),
+    vec3f(-4.2853236, 2.1798976,-0.2226954),
+    vec3f(-0.0284454,-0.1278134, 1.2150895),
+);
+// Hellwig 2022 achromatic A and opponent chroma (a, b) transforms (column-major).
+const ACES2_LMS_TO_AAB=mat3x3f(
+    vec3f(0.6557377, 1.0000000, 0.1111111),
+    vec3f(0.3278689,-1.0909091, 0.1111111),
+    vec3f(0.0163934, 0.0909091,-0.2222222),
+);
+const ACES2_AAB_TO_LMS=mat3x3f(
+    vec3f(1.0000000, 1.0000000, 1.0000000),
+    vec3f(0.3214540,-0.6350677,-0.1568068),
+    vec3f(0.2052744,-0.1860299,-4.4903778),
+);
+const ACES2_K_CAM:f32=6.472;
+fn aces2_cam_fwd1(x:f32)->f32{
+    let p=pow(max(x,0.),.42);
+    return (1.+ACES2_K_CAM)*p/(ACES2_K_CAM+p);
+}
+fn aces2_cam_fwd3(x:vec3f)->vec3f{
+    let p=pow(max(x,vec3f(0.)),vec3f(.42));
+    return (1.+ACES2_K_CAM)*p/(vec3f(ACES2_K_CAM)+p);
+}
+fn aces2_cam_inv1(y:f32)->f32{
+    let yc=clamp(y,0.,(1.+ACES2_K_CAM)*.9999);
+    let p=ACES2_K_CAM*yc/max((1.+ACES2_K_CAM)-yc,1e-5);
+    return pow(p,1./.42);
+}
+fn aces2_cam_inv3(y:vec3f)->vec3f{
+    let yc=clamp(y,vec3f(0.),vec3f((1.+ACES2_K_CAM)*.9999));
+    let p=ACES2_K_CAM*yc/max(vec3f(1.+ACES2_K_CAM)-yc,vec3f(1e-5));
+    return pow(p,vec3f(1./.42));
+}
+// ACES 2.0 Michaelis-Menten + toe tone scale (g=1.15, t1=0.04, mid-gray 0.18 -> 0.18).
+fn aces2_tonescale(y_in:f32,peak:f32)->f32{
+    let y=max(y_in,0.);
+    let t1=.04;
+    let m2=.5*(peak+sqrt(peak*(peak+4.*t1)));
+    let s2=.18*(pow(m2/.213646,1./1.15)-1.);
+    let r=m2*pow(y/max(y+s2,1e-6),1.15);
+    return (r*r)/(r+t1);
+}
+fn aces2_tonemap(rgb:vec3f,peak:f32)->vec3f{
+    let c=max(rgb,vec3f(0.));
+    let lms_a=aces2_cam_fwd3(ACES2_RGB_TO_LMS*c);
+    let aab=ACES2_LMS_TO_AAB*lms_a;
+    if aab.x<=1e-6{return vec3f(0.);}
+    let y_scene=aces2_cam_inv1(aab.x);
+    let y_ts=aces2_tonescale(y_scene,peak);
+    let a_ts=aces2_cam_fwd1(y_ts);
+    // Hue-preserving chroma compression: scaling (a, b) identically locks perceptual hue h.
+    let j_ratio=a_ts/max(aab.x,1e-6);
+    let m_chroma=length(aab.yz);
+    let hi_t=sat(y_ts/max(peak,1e-4));
+    let hi_desat=1.-.85*pow(hi_t,2.4);
+    let m_comp=1./(1.+.12*m_chroma*(1.+2.*hi_t));
+    let ab_scale=j_ratio*hi_desat*m_comp;
+    let lms_a_out=ACES2_AAB_TO_LMS*vec3f(a_ts,aab.y*ab_scale,aab.z*ab_scale);
+    let out_raw=ACES2_LMS_TO_RGB*aces2_cam_inv3(max(lms_a_out,vec3f(0.)));
+    // Constant-hue analytical Rec.709 gamut boundary projection toward neutral (y_ts).
+    let mn=min(out_raw.r,min(out_raw.g,out_raw.b));
+    let mx=max(out_raw.r,max(out_raw.g,out_raw.b));
+    var t_scale=1.;
+    if mn<0.&&y_ts>0.{t_scale=min(t_scale,y_ts/max(y_ts-mn,1e-6));}
+    if mx>peak&&y_ts<peak{t_scale=min(t_scale,(peak-y_ts)/max(mx-y_ts,1e-6));}
+    return clamp(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.),vec3f(peak));
+}
+// Troy Sobotka / Blender 4.0 AgX tone mapper (column-major inset & outset matrices +
+// 6th-order polynomial contrast sigmoid + optional Punchy ASC-CDL look).
+const AGX_INSET=mat3x3f(
+    vec3f(0.84247906,0.04232824,0.04237565),
+    vec3f(0.07843360,0.87846864,0.07843360),
+    vec3f(0.07922375,0.07916613,0.87914297),
+);
+const AGX_OUTSET=mat3x3f(
+    vec3f( 1.19687901,-0.05289685,-0.05297164),
+    vec3f(-0.09802088, 1.15190313,-0.09804345),
+    vec3f(-0.09902974,-0.09896118, 1.15107367),
+);
+fn agx_contrast(x:vec3f)->vec3f{
+    let x2=x*x;
+    let x4=x2*x2;
+    return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+.4298*x2+.1191*x-.00232;
+}
+fn agx_tonemap(rgb:vec3f,punchy:bool)->vec3f{
+    var v=AGX_INSET*max(rgb,vec3f(0.));
+    v=clamp((log2(max(v,vec3f(1e-10)))+12.47393)*(1./16.5),vec3f(0.),vec3f(1.));
+    v=sat3(agx_contrast(v));
+    if punchy{
+        v=pow(v,vec3f(1.35));
+        let l=luma(v);
+        v=max(vec3f(0.),vec3f(l)+1.4*(v-vec3f(l)));
+    }
+    v=sat3(AGX_OUTSET*v);
+    // Linearize back from AgX ~2.2 display encoding before engine sRGB OETF / grading.
+    return pow(v,vec3f(2.2));
+}
+// Optional physical lens optics & 3D LUT blend packed into `f.air_reach.z` with
+// IEEE-754 finite-normal tag bit `0x20000000u` (strictly 0.0 when disabled).
+// Returns (chromatic_aberration, lens_distortion_k1, bloom_streak, lut_strength).
+fn lens_optics()->vec4f{
+    let bits=bitcast<u32>(f.air_reach.z);
+    if (bits&0x20000000u)==0u{return vec4f(0.);}
+    let ca=f32(bits&127u)*(.04/127.);
+    let dist_q=(bits>>7u)&255u;
+    let k1=select(0.,(f32(dist_q)-128.)*(.40/127.),dist_q!=0u);
+    let streak=f32((bits>>15u)&127u)*(1./127.);
+    let lut_w=f32((bits>>22u)&127u)*(1./127.);
+    return vec4f(ca,k1,streak,lut_w);
+}
+// Brown-Conrady radial barrel (k1 < 0) / pincushion (k1 > 0) lens distortion.
+// Normalized by max(aspect, 1) so circles stay circular and mapping stays strictly
+// monotonic (zero fold-over) at every aspect ratio from 1:1 through 32:9 ultrawide.
+fn lens_distort_uv(uv:vec2f,k1:f32)->vec2f{
+    let aspect=f.screen.z/max(f.screen.w,1.);
+    let d=uv-vec2f(.5);
+    let da=d*vec2f(min(1.,aspect),min(1.,1./max(aspect,1e-4)));
+    let r2=dot(da,da);
+    let scale=1.+k1*r2+(.25*k1*k1)*r2*r2;
+    return vec2f(.5)+d*scale;
+}
+// Radial lateral chromatic aberration (longer wavelengths refract less than blue).
+fn sample_chromatic_hdr(uv:vec2f,ca:f32)->vec3f{
+    let px=.5/max(f.screen.zw,vec2f(1.));
+    let d=uv-vec2f(.5);
+    let shift=d*(ca*(.35+1.3*dot(d,d)));
+    let uv_r=clamp(uv+shift,px,vec2f(1.)-px);
+    let uv_b=clamp(uv-shift,px,vec2f(1.)-px);
+    let r=textureSampleLevel(image,interpolate_color,uv_r,0.).r;
+    let g=textureSampleLevel(image,interpolate_color,uv,0.).g;
+    let b=textureSampleLevel(image,interpolate_color,uv_b,0.).b;
+    return vec3f(r,g,b);
+}
+// Exact 6-simplex tetrahedral interpolation on a 32^3 (or N^3) 3D color grading LUT.
+fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
+    let dims=vec3i(textureDimensions(color_lut,0));
+    let max_i=dims-vec3i(1);
+    let scaled=sat3(rgb)*vec3f(max_i);
+    let base=vec3i(floor(scaled));
+    let frac=scaled-vec3f(base);
+    let c000=textureLoad(color_lut,clamp(base,vec3i(0),max_i),0).rgb;
+    let c111=textureLoad(color_lut,clamp(base+vec3i(1,1,1),vec3i(0),max_i),0).rgb;
+    var o1:vec3i;var o2:vec3i;
+    var w0:f32;var w1:f32;var w2:f32;var w3:f32;
+    if frac.r>=frac.g{
+        if frac.g>=frac.b{
+            o1=vec3i(1,0,0);o2=vec3i(1,1,0);
+            w0=1.-frac.r;w1=frac.r-frac.g;w2=frac.g-frac.b;w3=frac.b;
+        }else if frac.r>=frac.b{
+            o1=vec3i(1,0,0);o2=vec3i(1,0,1);
+            w0=1.-frac.r;w1=frac.r-frac.b;w2=frac.b-frac.g;w3=frac.g;
+        }else{
+            o1=vec3i(0,0,1);o2=vec3i(1,0,1);
+            w0=1.-frac.b;w1=frac.b-frac.r;w2=frac.r-frac.g;w3=frac.g;
+        }
+    }else{
+        if frac.b>=frac.g{
+            o1=vec3i(0,0,1);o2=vec3i(0,1,1);
+            w0=1.-frac.b;w1=frac.b-frac.g;w2=frac.g-frac.r;w3=frac.r;
+        }else if frac.b>=frac.r{
+            o1=vec3i(0,1,0);o2=vec3i(0,1,1);
+            w0=1.-frac.g;w1=frac.g-frac.b;w2=frac.b-frac.r;w3=frac.r;
+        }else{
+            o1=vec3i(0,1,0);o2=vec3i(1,1,0);
+            w0=1.-frac.g;w1=frac.g-frac.r;w2=frac.r-frac.b;w3=frac.b;
+        }
+    }
+    let c1=textureLoad(color_lut,clamp(base+o1,vec3i(0),max_i),0).rgb;
+    let c2=textureLoad(color_lut,clamp(base+o2,vec3i(0),max_i),0).rgb;
+    return c000*w0+c1*w1+c2*w2+c111*w3;
+}
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
     let gain=f.display[1];
@@ -1687,6 +1871,12 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
             let over=peak-cap;
             mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
         }
+    }else if balance.w==3.{
+        mapped=aces2_tonemap(v,1.);
+    }else if balance.w==4.{
+        mapped=agx_tonemap(v,false);
+    }else if balance.w==5.{
+        mapped=agx_tonemap(v,true);
     }
     let contrast=f.display[4].y;
     if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
@@ -1711,6 +1901,13 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
             let over=peak-cap;
             mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
         }
+    }else if f.display[0].w==3.{
+        mapped=aces2_tonemap(v,headroom);
+    }else if f.display[0].w==4.||f.display[0].w==5.{
+        let sdr=agx_tonemap(v,f.display[0].w==5.);
+        let e=max(v-vec3f(.48),vec3f(0.));
+        let t=e/(e+.5*headroom);
+        mapped=sdr+(headroom-1.)*t*t;
     }
     let contrast=f.display[4].y;
     if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
@@ -2089,7 +2286,18 @@ fn soft_bloom(uv:vec2f)->vec3f{
     // The largest level and the others together: see `bloom_join`.
     let m0=hp3(min(max(textureSampleLevel(bloom,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
     let up1=hp3(min(max(textureSampleLevel(bloom_in_a,interpolate_color,uv,0.).rgb,vec3f(0.)),vec3f(64.)));
-    return vec3f(m0*hp(.5)+up1*hp(.5));
+    var out=vec3f(m0*hp(.5)+up1*hp(.5));
+    let streak_w=lens_optics().z;
+    if streak_w>0.{
+        let bx=1./max(f32(textureDimensions(bloom).x),1.);
+        let s1=min(max(textureSampleLevel(bloom,interpolate_color,vec2f(sat(uv.x-2.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.))
+              +min(max(textureSampleLevel(bloom,interpolate_color,vec2f(sat(uv.x+2.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.));
+        let s2=min(max(textureSampleLevel(bloom_in_a,interpolate_color,vec2f(sat(uv.x-5.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.))
+              +min(max(textureSampleLevel(bloom_in_a,interpolate_color,vec2f(sat(uv.x+5.*bx),uv.y),0.).rgb,vec3f(0.)),vec3f(64.));
+        let anamorphic=(s1*.30+s2*.20)*vec3f(.88,.96,1.12);
+        out=mix(out,out*.65+anamorphic,streak_w);
+    }
+    return out;
 }
 fn sharpened(uv:vec2f,c:vec3f)->vec3f{
     let px=1./f.screen.zw;
@@ -2132,14 +2340,21 @@ fn graded(c:vec3f,uv:vec2f,pos:vec2f)->vec4f{
     let grain=(hash2(pos)-.5)*(f.display[4].x/255.);
     return vec4f(grained(display_rgb(hdr*auto_gain(),r),grain),1.);
 }
-@fragment fn present(v:Quad)->@location(0) vec4f{
-    let uv=v.uv;
-    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv*vec2f(textureDimensions(image))),0).rgb,1.);}
-    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv)*f.grade.y)),1.);}
+struct PresentSample{hdr:vec3f,uv:vec2f,inside:bool}
+fn present_focused_hdr(v:Quad)->PresentSample{
+    let opt=lens_optics();
+    var uv=v.uv;
+    if opt.y!=0.{
+        uv=lens_distort_uv(uv,opt.y);
+        if any(uv<vec2f(0.))||any(uv>vec2f(1.)){
+            return PresentSample(vec3f(0.),clamp(uv,vec2f(0.),vec2f(1.)),false);
+        }
+    }
     let pixel=textureSampleLevel(image,interpolate_color,uv,0.);
     let img_dim=textureDimensions(image);
     let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
-    let c=pixel.rgb;
+    var c=pixel.rgb;
+    if opt.x>0.{c=sample_chromatic_hdr(uv,opt.x);}
     let sharp=sharpened(uv,c);
     let px=1./f.screen.zw;
     let distance_to_focus=distance(f.eye.xyz,f.view.xyz);
@@ -2164,7 +2379,47 @@ fn graded(c:vec3f,uv:vec2f,pos:vec2f)->vec4f{
            focused=mix(sharp,total*.1,min(.921,blur));
         }
     }
-    return graded(focused,uv,v.pos.xy);
+    return PresentSample(focused,uv,true);
+}
+@fragment fn present(v:Quad)->@location(0) vec4f{
+    let uv0=v.uv;
+    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv0*vec2f(textureDimensions(image))),0).rgb,1.);}
+    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv0)*f.grade.y)),1.);}
+    let s=present_focused_hdr(v);
+    if !s.inside{return vec4f(0.,0.,0.,1.);}
+    return graded(s.hdr,s.uv,v.pos.xy);
+}
+// Display transfer with 32^3 3D Color Grading LUT tetrahedral lookup (`@binding(16)`,
+// 6/16 sampled textures, zero impact on `present`/`present_aloft` bind group layouts).
+@fragment fn present_lut(v:Quad)->@location(0) vec4f{
+    let uv0=v.uv;
+    if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv0*vec2f(textureDimensions(image))),0).rgb,1.);}
+    if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv0)*f.grade.y)),1.);}
+    let s=present_focused_hdr(v);
+    if !s.inside{return vec4f(0.,0.,0.,1.);}
+    var hdr=s.hdr;
+    if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(s.uv);}
+    let r=dot(s.uv-.5,s.uv-.5);
+    var disp=display_rgb(hdr*auto_gain(),r);
+    let lut_w=lens_optics().w;
+    if lut_w>0.{
+        let peak=max(disp.r,max(disp.g,disp.b));
+        if peak>1.{
+            let base01=disp/peak;
+            let srgb_in=select(12.92*base01,1.055*pow(base01,vec3f(1./2.4))-.055,base01>vec3f(.0031308));
+            let srgb_lut=sample_lut_3d_tetrahedral(srgb_in);
+            let lin_lut=select(srgb_lut/12.92,pow((srgb_lut+.055)/1.055,vec3f(2.4)),srgb_lut>vec3f(.04045));
+            disp=mix(disp,lin_lut*peak,lut_w);
+        }else{
+            let c01=sat3(disp);
+            let srgb_in=select(12.92*c01,1.055*pow(c01,vec3f(1./2.4))-.055,c01>vec3f(.0031308));
+            let srgb_lut=sample_lut_3d_tetrahedral(srgb_in);
+            let lin_lut=select(srgb_lut/12.92,pow((srgb_lut+.055)/1.055,vec3f(2.4)),srgb_lut>vec3f(.04045));
+            disp=mix(disp,lin_lut,lut_w);
+        }
+    }
+    let grain=(hash2(v.pos.xy)-.5)*(f.display[4].x/255.);
+    return vec4f(grained(disp,grain),1.);
 }
 // `present` for a picture without a lens, with the airborne particles on it.
 @fragment fn present_aloft(v:Quad)->Overlaid{

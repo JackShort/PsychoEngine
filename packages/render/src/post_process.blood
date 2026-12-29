@@ -10,6 +10,11 @@ pub const EXPOSURE_MAX_LOG_LUM: f32  = 12.0f32
 pub const FILM_HISTORY_BYTES: u64    = 128u64 * MIB_U64
 pub const FILM_HISTORY_STRIDE: i64   = 64i64
 pub const FILM_HISTORY_FRAMES: u64   = 4u64
+pub const LUT_3D_SIZE: u32           = 32u32
+/// Bit 31 of `v.slab.y` enabling Belcour & Barla (2017) thin-film iridescence in `main.wgsl`.
+pub const SLAB_IRID_FLAG: u32        = 0x80000000u32
+/// IEEE-754 finite-normal tag bit (`0x20000000u`) for packed lens optics in `Frame.air_reach.z`.
+pub const LENS_OPTICS_TAG: u32       = 0x20000000u32
 
 /// Exact 272-byte `std430` auto-exposure histogram buffer matching `screen.wgsl::ExposureRead`
 /// (`bins: array<u32, 64>` + `state: vec4f`).
@@ -217,17 +222,25 @@ pub fn solve_auto_exposure(
 @derive(Copy, Eq, Show)
 pub enum GradingCurve {
     Aces
-    Agx
     Neutral
     Linear
+    Aces2
+    Agx
+    AgxPunchy
 }
 
+/// Exact curve code read by `screen.wgsl::display_rgb` (`f.display[0].w`).
+/// Preserves existing Film (0.0), Neutral (1.0), Linear (2.0) bit-identically and adds
+/// Academy ACES 2.0 (3.0), AgX Standard (4.0), and AgX Punchy (5.0).
+@deterministic
 pub fn GradingCurve.code(c: GradingCurve) -> f32 {
     match c {
-        .Aces    => 0.0f32
-        .Agx     => 0.25f32
-        .Neutral => 0.5f32
-        .Linear  => 1.0f32
+        .Aces      => 0.0f32
+        .Neutral   => 1.0f32
+        .Linear    => 2.0f32
+        .Aces2     => 3.0f32
+        .Agx       => 4.0f32
+        .AgxPunchy => 5.0f32
     }
 }
 
@@ -261,43 +274,156 @@ pub fn DisplayGrading.default() -> DisplayGrading {
     }
 }
 
+/// Packs `DisplayGrading` into the exact 5-vec4 `Frame.display[5]` layout consumed by
+/// `screen.wgsl::display_rgb` and `hdr_display_rgb`:
+/// - `[0]`: `(wb_r * mul, wb_g * mul, wb_b * mul, curve_code)`
+/// - `[1]`: `(gain.x, gain.y, gain.z, saturation)`
+/// - `[2]`: `(lift.x, lift.y, lift.z, inv_gamma)`
+/// - `[3]`: `(vignette, sharpen, bloom_intensity, bloom_threshold)`
+/// - `[4]`: `(grain, contrast, auto_exposure_flag, hdr_headroom)`
+@deterministic
 pub fn DisplayGrading.pack_display_5(g: DisplayGrading) -> [simd<f32, 4>; 5] {
+    let mul = std.f32.exp2(g.exposure_bias)
+    let gamma_avg = pe_math.f32_max((g.gamma.x + g.gamma.y + g.gamma.z) * (1.0f32 / 3.0f32), 1.0e-4f32)
+    let headroom = if g.white_point_nits > 100.0f32 { pe_math.f32_min(g.white_point_nits / 100.0f32, 64.0f32) } else { 0.0f32 }
     [
-        f32x4(g.curve.code(), g.exposure_bias, g.contrast, g.saturation),
-        f32x4(g.lift.x, g.lift.y, g.lift.z, g.bloom_intensity),
-        f32x4(g.gamma.x, g.gamma.y, g.gamma.z, g.vignette),
-        f32x4(g.gain.x, g.gain.y, g.gain.z, g.white_point_nits),
-        f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        f32x4(mul, mul, mul, g.curve.code()),
+        f32x4(g.gain.x, g.gain.y, g.gain.z, g.saturation),
+        f32x4(g.lift.x, g.lift.y, g.lift.z, 1.0f32 / gamma_avg),
+        f32x4(g.vignette, 0.0f32, g.bloom_intensity, 0.884f32),
+        f32x4(0.0f32, g.contrast, 0.0f32, headroom),
     ]
 }
 
-/// Deterministic ACES filmic approximation (Narkowicz 2015) matching WGSL tone curve.
+/// Deterministic ACES 1.x filmic approximation (Narkowicz 2015) matching `screen.wgsl` curve `0.0`.
 @deterministic
 pub fn tonemap_aces(x: pe_math.Vec3) -> pe_math.Vec3 {
     let map1 = |v: f32| -> f32 {
-        let num = v * (2.51f32 * v + 0.03f32)
-        let den = v * (2.43f32 * v + 0.59f32) + 0.14f32
+        let c = pe_math.f32_max(v, 0.0f32)
+        let num = c * (2.51f32 * c + 0.03f32)
+        let den = c * (2.43f32 * c + 0.59f32) + 0.14f32
         pe_math.f32_clamp(num / pe_math.f32_max(den, 1.0e-6f32), 0.0f32, 1.0f32)
     }
     pe_math.Vec3.new(map1(x.x), map1(x.y), map1(x.z))
 }
 
-/// Deterministic AgX-inspired compressed log sigmoid curve (preserves chroma under bright HDR).
-@deterministic
-pub fn tonemap_agx(x: pe_math.Vec3) -> pe_math.Vec3 {
-    // Inset matrix softly desaturates saturated highlights before sigmoid compression
-    let r = (0.842479f32 * x.x + 0.0784336f32 * x.y) + 0.0792237f32 * x.z
-    let g = (0.0423282f32 * x.x + 0.878469f32 * x.y) + 0.0791661f32 * x.z
-    let b = (0.0423757f32 * x.x + 0.0784336f32 * x.y) + 0.879143f32 * x.z
-    let map1 = |v: f32| -> f32 {
-        let lv = (std.f32.log2(pe_math.f32_max(v, 1.0e-6f32)) + 12.47393f32) / 16.5f32
-        let t = pe_math.f32_clamp(lv, 0.0f32, 1.0f32)
-        let t2 = t * t
-        let t3 = t2 * t
-        pe_math.f32_clamp(t2 * (3.0f32 - 2.0f32 * t) * 0.85f32 + t3 * 0.15f32, 0.0f32, 1.0f32)
-    }
-    pe_math.Vec3.new(map1(r), map1(g), map1(b))
+priv fn aces2_cam_fwd1(x: f32) -> f32 {
+    let p = std.f32.pow(pe_math.f32_max(x, 0.0f32), 0.42f32)
+    7.472f32 * p / (6.472f32 + p)
 }
+
+priv fn aces2_cam_inv1(y: f32) -> f32 {
+    let yc = pe_math.f32_clamp(y, 0.0f32, 7.472f32 * 0.9999f32)
+    let p = 6.472f32 * yc / pe_math.f32_max(7.472f32 - yc, 1.0e-5f32)
+    std.f32.pow(p, 1.0f32 / 0.42f32)
+}
+
+/// Deterministic Academy ACES 2.0 Output Transform (Hellwig 2022 JMh perceptual CAM +
+/// Michaelis-Menten tone scale + hue-preserving chroma & gamut compression) matching
+/// `screen.wgsl::aces2_tonemap` (curve `3.0`). Supports both SDR (`peak = 1.0`) and HDR (`peak > 1.0`).
+@deterministic
+pub fn tonemap_aces2(rgb: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
+    let pk = pe_math.f32_max(peak, 1.0f32)
+    let r = pe_math.f32_max(rgb.x, 0.0f32)
+    let g = pe_math.f32_max(rgb.y, 0.0f32)
+    let b = pe_math.f32_max(rgb.z, 0.0f32)
+    // 1. Rec.709 -> D65-adapted CAT16 LMS -> Hellwig 2022 cone compression
+    let la = aces2_cam_fwd1(0.3103371f32 * r + 0.6174493f32 * g + 0.0722136f32 * b)
+    let ma = aces2_cam_fwd1(0.1512899f32 * r + 0.7647279f32 * g + 0.0839823f32 * b)
+    let sa = aces2_cam_fwd1(0.0257851f32 * r + 0.1362905f32 * g + 0.8379245f32 * b)
+    // 2. Achromatic A and opponent chroma (a, b)
+    let ach = 0.6557377f32 * la + 0.3278689f32 * ma + 0.0163934f32 * sa
+    let opp_a = la - 1.0909091f32 * ma + 0.0909091f32 * sa
+    let opp_b = 0.1111111f32 * la + 0.1111111f32 * ma - 0.2222222f32 * sa
+    if ach <= 1.0e-6f32 { return pe_math.Vec3.zero() }
+    // 3. ACES 2.0 Michaelis-Menten + toe tone scale (g=1.15, t1=0.04, 0.18 -> 0.18)
+    let y_scene = aces2_cam_inv1(ach)
+    let t1 = 0.04f32
+    let m2 = 0.5f32 * (pk + std.f32.sqrt(pk * (pk + 4.0f32 * t1)))
+    let s2 = 0.18f32 * (std.f32.pow(m2 / 0.213646f32, 1.0f32 / 1.15f32) - 1.0f32)
+    let f_val = m2 * std.f32.pow(y_scene / pe_math.f32_max(y_scene + s2, 1.0e-6f32), 1.15f32)
+    let y_ts = (f_val * f_val) / (f_val + t1)
+    let a_ts = aces2_cam_fwd1(y_ts)
+    // 4. Hue-preserving chroma compression
+    let j_ratio = a_ts / pe_math.f32_max(ach, 1.0e-6f32)
+    let m_chroma = std.f32.sqrt(opp_a * opp_a + opp_b * opp_b)
+    let hi_t = pe_math.f32_clamp(y_ts / pk, 0.0f32, 1.0f32)
+    let hi_desat = 1.0f32 - 0.85f32 * std.f32.pow(hi_t, 2.4f32)
+    let m_comp = 1.0f32 / (1.0f32 + 0.12f32 * m_chroma * (1.0f32 + 2.0f32 * hi_t))
+    let ab_scale = j_ratio * hi_desat * m_comp
+    let oa = opp_a * ab_scale
+    let ob = opp_b * ab_scale
+    // 5. Invert (A_ts, oa, ob) -> LMS -> Rec.709 RGB
+    let l_out = aces2_cam_inv1(pe_math.f32_max(a_ts + 0.3214540f32 * oa + 0.2052744f32 * ob, 0.0f32))
+    let m_out = aces2_cam_inv1(pe_math.f32_max(a_ts - 0.6350677f32 * oa - 0.1860299f32 * ob, 0.0f32))
+    let s_out = aces2_cam_inv1(pe_math.f32_max(a_ts - 0.1568068f32 * oa - 4.4903778f32 * ob, 0.0f32))
+    let or_raw = 5.3137690f32 * l_out - 4.2853236f32 * m_out - 0.0284454f32 * s_out
+    let og_raw = -1.0520842f32 * l_out + 2.1798976f32 * m_out - 0.1278134f32 * s_out
+    let ob_raw = 0.0076059f32 * l_out - 0.2226954f32 * m_out + 1.2150895f32 * s_out
+    // 6. Constant-hue display gamut projection toward neutral (y_ts)
+    let mn = pe_math.f32_min(or_raw, pe_math.f32_min(og_raw, ob_raw))
+    let mx = pe_math.f32_max(or_raw, pe_math.f32_max(og_raw, ob_raw))
+    let t_scale = 1.0f32
+    if mn < 0.0f32 && y_ts > 0.0f32 {
+        t_scale = pe_math.f32_min(t_scale, y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32))
+    }
+    if mx > pk && y_ts < pk {
+        t_scale = pe_math.f32_min(t_scale, (pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32))
+    }
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(y_ts + (or_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (og_raw - y_ts) * t_scale, 0.0f32, pk),
+        pe_math.f32_clamp(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32, pk),
+    )
+}
+
+priv fn agx_contrast_1(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    pe_math.f32_clamp(
+        15.5f32 * x4 * x2 - 40.14f32 * x4 * x + 31.96f32 * x4 - 6.868f32 * x2 * x + 0.4298f32 * x2 + 0.1191f32 * x - 0.00232f32,
+        0.0f32,
+        1.0f32,
+    )
+}
+
+priv fn agx_core(x: pe_math.Vec3, punchy: bool) -> pe_math.Vec3 {
+    let xr = pe_math.f32_max(x.x, 0.0f32)
+    let xg = pe_math.f32_max(x.y, 0.0f32)
+    let xb = pe_math.f32_max(x.z, 0.0f32)
+    // Exact Troy Sobotka / Blender 4.0 AgX inset matrix
+    let ir = 0.84247906f32 * xr + 0.07843360f32 * xg + 0.07922375f32 * xb
+    let ig = 0.04232824f32 * xr + 0.87846864f32 * xg + 0.07916613f32 * xb
+    let ib = 0.04237565f32 * xr + 0.07843360f32 * xg + 0.87914297f32 * xb
+    let log_norm = |v: f32| -> f32 {
+        pe_math.f32_clamp((std.f32.log2(pe_math.f32_max(v, 1.0e-10f32)) + 12.47393f32) * (1.0f32 / 16.5f32), 0.0f32, 1.0f32)
+    }
+    let cr = agx_contrast_1(log_norm(ir))
+    let cg = agx_contrast_1(log_norm(ig))
+    let cb = agx_contrast_1(log_norm(ib))
+    if punchy {
+        let pr = std.f32.pow(cr, 1.35f32)
+        let pg = std.f32.pow(cg, 1.35f32)
+        let pb = std.f32.pow(cb, 1.35f32)
+        let l = 0.2126f32 * pr + 0.7152f32 * pg + 0.0722f32 * pb
+        cr = pe_math.f32_max(0.0f32, l + 1.4f32 * (pr - l))
+        cg = pe_math.f32_max(0.0f32, l + 1.4f32 * (pg - l))
+        cb = pe_math.f32_max(0.0f32, l + 1.4f32 * (pb - l))
+    }
+    // Exact AgX outset matrix + display linearization
+    let or_ = pe_math.f32_clamp(1.19687901f32 * cr - 0.09802088f32 * cg - 0.09902974f32 * cb, 0.0f32, 1.0f32)
+    let og_ = pe_math.f32_clamp(-0.05289685f32 * cr + 1.15190313f32 * cg - 0.09896118f32 * cb, 0.0f32, 1.0f32)
+    let ob_ = pe_math.f32_clamp(-0.05297164f32 * cr - 0.09804345f32 * cg + 1.15107367f32 * cb, 0.0f32, 1.0f32)
+    pe_math.Vec3.new(std.f32.pow(or_, 2.2f32), std.f32.pow(og_, 2.2f32), std.f32.pow(ob_, 2.2f32))
+}
+
+/// Deterministic Troy Sobotka / Blender 4.0 AgX Standard curve matching `screen.wgsl` curve `4.0`.
+@deterministic
+pub fn tonemap_agx(x: pe_math.Vec3) -> pe_math.Vec3 { agx_core(x, false) }
+
+/// Deterministic Blender 4.0 AgX Punchy curve matching `screen.wgsl` curve `5.0`.
+@deterministic
+pub fn tonemap_agx_punchy(x: pe_math.Vec3) -> pe_math.Vec3 { agx_core(x, true) }
 
 /// Evaluates the chosen display grading curve on linear HDR `rgb`.
 @deterministic
@@ -308,12 +434,335 @@ pub fn apply_display_grading(rgb: pe_math.Vec3, g: DisplayGrading) -> pe_math.Ve
         pe_math.f32_max(rgb.y * exp_mult, 0.0f32),
         pe_math.f32_max(rgb.z * exp_mult, 0.0f32),
     )
+    let peak = if g.white_point_nits > 100.0f32 { pe_math.f32_min(g.white_point_nits / 100.0f32, 64.0f32) } else { 1.0f32 }
     match g.curve {
-        .Aces    => tonemap_aces(lin)
-        .Agx     => tonemap_agx(lin)
-        .Neutral => pe_math.Vec3.new(lin.x / (1.0f32 + lin.x), lin.y / (1.0f32 + lin.y), lin.z / (1.0f32 + lin.z))
-        .Linear  => pe_math.Vec3.new(pe_math.f32_clamp(lin.x, 0.0f32, 1.0f32), pe_math.f32_clamp(lin.y, 0.0f32, 1.0f32), pe_math.f32_clamp(lin.z, 0.0f32, 1.0f32))
+        .Aces      => tonemap_aces(lin)
+        .Aces2     => tonemap_aces2(lin, peak)
+        .Agx       => tonemap_agx(lin)
+        .AgxPunchy => tonemap_agx_punchy(lin)
+        .Neutral   => pe_math.Vec3.new(lin.x / (1.0f32 + lin.x), lin.y / (1.0f32 + lin.y), lin.z / (1.0f32 + lin.z))
+        .Linear    => pe_math.Vec3.new(pe_math.f32_clamp(lin.x, 0.0f32, peak), pe_math.f32_clamp(lin.y, 0.0f32, peak), pe_math.f32_clamp(lin.z, 0.0f32, peak))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in Physical Lens Optics (Chromatic Aberration, Distortion, Bloom Streak)
+// & 32^3 3D Color Grading LUT (`screen.wgsl::lens_optics` + `present_lut`)
+// ---------------------------------------------------------------------------
+
+/// Opt-in physical lens optics & 3D LUT blend (16 bytes; all zero by default so existing
+/// scenes stay 100% bit-identical). Packed losslessly into `Frame.air_reach.z` using IEEE-754
+/// finite-normal tag bit `0x20000000u`.
+@derive(Copy, Eq, Show)
+pub struct LensOpticsParams {
+    /// Radial lateral chromatic aberration shift in `[0.0, 0.04]` (0.0 = off).
+    pub chromatic_aberration: f32
+    /// Brown-Conrady radial barrel (`< 0`) / pincushion (`> 0`) distortion in `[-0.4, 0.4]` (0.0 = off).
+    pub lens_distortion: f32
+    /// Horizontal anamorphic bloom streak strength in `[0.0, 1.0]` (0.0 = off).
+    pub bloom_streak: f32
+    /// 32^3 3D Color Grading LUT blend weight in `[0.0, 1.0]` (0.0 = off).
+    pub lut_strength: f32
+}
+
+pub fn LensOpticsParams.zero() -> LensOpticsParams {
+    LensOpticsParams { chromatic_aberration: 0.0f32, lens_distortion: 0.0f32, bloom_streak: 0.0f32, lut_strength: 0.0f32 }
+}
+
+/// Packs `LensOpticsParams` into `f.air_reach.z` (`0.0f32` when all fields are zero).
+/// Always produces a normal finite IEEE-754 float (exponent in `[64, 127]`, never NaN/Inf/subnormal).
+@deterministic
+pub fn LensOpticsParams.pack_air_reach_z(o: LensOpticsParams) -> f32 {
+    if o.chromatic_aberration <= 0.0f32 && o.lens_distortion == 0.0f32 && o.bloom_streak <= 0.0f32 && o.lut_strength <= 0.0f32 {
+        return 0.0f32
+    }
+    let ca_q = std.f32.round(pe_math.f32_clamp(o.chromatic_aberration / 0.04f32, 0.0f32, 1.0f32) * 127.0f32).to_u32() & 127u32
+    let dist_q = if o.lens_distortion == 0.0f32 {
+        0u32
+    } else {
+        let q = std.f32.round(pe_math.f32_clamp(o.lens_distortion / 0.40f32, -1.0f32, 1.0f32) * 127.0f32 + 128.0f32).to_u32()
+        if q < 1u32 { 1u32 } else if q > 255u32 { 255u32 } else { q }
+    }
+    let streak_q = std.f32.round(pe_math.f32_clamp(o.bloom_streak, 0.0f32, 1.0f32) * 127.0f32).to_u32() & 127u32
+    let lut_q = std.f32.round(pe_math.f32_clamp(o.lut_strength, 0.0f32, 1.0f32) * 127.0f32).to_u32() & 127u32
+    let bits = LENS_OPTICS_TAG | ca_q | (dist_q << 7u32) | (streak_q << 15u32) | (lut_q << 22u32)
+    std.f32.from_bits(bits)
+}
+
+/// Decodes `f.air_reach.z` back into `LensOpticsParams` (exact match to `screen.wgsl::lens_optics`).
+@deterministic
+pub fn unpack_lens_optics(air_reach_z: f32) -> LensOpticsParams {
+    let bits = std.f32.to_bits(air_reach_z)
+    if (bits & LENS_OPTICS_TAG) == 0u32 { return LensOpticsParams.zero() }
+    let ca = (bits & 127u32).to_f32() * (0.04f32 / 127.0f32)
+    let dist_q = (bits >> 7u32) & 255u32
+    let k1 = if dist_q == 0u32 { 0.0f32 } else { (dist_q.to_f32() - 128.0f32) * (0.40f32 / 127.0f32) }
+    let streak = ((bits >> 15u32) & 127u32).to_f32() * (1.0f32 / 127.0f32)
+    let lut_w = ((bits >> 22u32) & 127u32).to_f32() * (1.0f32 / 127.0f32)
+    LensOpticsParams { chromatic_aberration: ca, lens_distortion: k1, bloom_streak: streak, lut_strength: lut_w }
+}
+
+/// Builds a 32^3 RGBA8UNORM identity 3D color grading LUT (131,072 bytes; X=R, Y=G, Z=B).
+@deterministic
+pub fn build_identity_lut_32() -> Vec<u8> {
+    let n = LUT_3D_SIZE.to_u64()
+    let out = Vec.with_capacity<u8>(n * n * n * 4u64)
+    let inv = 255.0f32 / (n - 1u64).to_f32()
+    for b in 0u64..n {
+        let bv = std.f32.round(b.to_f32() * inv).to_u8()
+        for g in 0u64..n {
+            let gv = std.f32.round(g.to_f32() * inv).to_u8()
+            for r in 0u64..n {
+                out.push(std.f32.round(r.to_f32() * inv).to_u8())
+                out.push(gv)
+                out.push(bv)
+                out.push(255u8)
+            }
+        }
+    }
+    out
+}
+
+/// Builds a stylized 32^3 RGBA8UNORM film-stock 3D color grading LUT (cool teal shadows,
+/// warm amber highlights, S-curve contrast, and saturation).
+@deterministic
+pub fn build_graded_lut_32(contrast: f32, warmth: f32, teal_shadows: f32, saturation: f32) -> Vec<u8> {
+    let n = LUT_3D_SIZE.to_u64()
+    let out = Vec.with_capacity<u8>(n * n * n * 4u64)
+    let inv = 1.0f32 / (n - 1u64).to_f32()
+    for bz in 0u64..n {
+        let b0 = bz.to_f32() * inv
+        for gy in 0u64..n {
+            let g0 = gy.to_f32() * inv
+            for rx in 0u64..n {
+                let r0 = rx.to_f32() * inv
+                // Pivot contrast around mid-gray 0.5 in sRGB LUT domain
+                let r1 = pe_math.f32_clamp((r0 - 0.5f32) * contrast + 0.5f32, 0.0f32, 1.0f32)
+                let g1 = pe_math.f32_clamp((g0 - 0.5f32) * contrast + 0.5f32, 0.0f32, 1.0f32)
+                let b1 = pe_math.f32_clamp((b0 - 0.5f32) * contrast + 0.5f32, 0.0f32, 1.0f32)
+                let l = 0.2126f32 * r1 + 0.7152f32 * g1 + 0.0722f32 * b1
+                // Split toning: cool shadows, warm highlights
+                let sh_w = (1.0f32 - l) * (1.0f32 - l) * teal_shadows
+                let hi_w = l * l * warmth
+                let r2 = pe_math.f32_clamp(l + (r1 - l) * saturation - sh_w * 0.18f32 + hi_w * 0.22f32, 0.0f32, 1.0f32)
+                let g2 = pe_math.f32_clamp(l + (g1 - l) * saturation + sh_w * 0.06f32 + hi_w * 0.06f32, 0.0f32, 1.0f32)
+                let b2 = pe_math.f32_clamp(l + (b1 - l) * saturation + sh_w * 0.22f32 - hi_w * 0.18f32, 0.0f32, 1.0f32)
+                out.push(std.f32.round(r2 * 255.0f32).to_u8())
+                out.push(std.f32.round(g2 * 255.0f32).to_u8())
+                out.push(std.f32.round(b2 * 255.0f32).to_u8())
+                out.push(255u8)
+            }
+        }
+    }
+    out
+}
+
+/// Exact 6-simplex tetrahedral lookup into a 32^3 RGBA8UNORM LUT matching
+/// `screen.wgsl::sample_lut_3d_tetrahedral`.
+@deterministic
+pub fn sample_lut_32_tetrahedral(lut: [u8], rgb: pe_math.Vec3) -> pe_math.Vec3 {
+    let n = LUT_3D_SIZE.to_i64()
+    let max_i = n - 1i64
+    let sr = pe_math.f32_clamp(rgb.x, 0.0f32, 1.0f32) * max_i.to_f32()
+    let sg = pe_math.f32_clamp(rgb.y, 0.0f32, 1.0f32) * max_i.to_f32()
+    let sb = pe_math.f32_clamp(rgb.z, 0.0f32, 1.0f32) * max_i.to_f32()
+    let br = std.f32.floor(sr).to_i64()
+    let bg = std.f32.floor(sg).to_i64()
+    let bb = std.f32.floor(sb).to_i64()
+    let fr = sr - br.to_f32()
+    let fg = sg - bg.to_f32()
+    let fb = sb - bb.to_f32()
+    let load = |x: i64, y: i64, z: i64| -> pe_math.Vec3 {
+        let cx = if x < 0i64 { 0i64 } else if x > max_i { max_i } else { x }
+        let cy = if y < 0i64 { 0i64 } else if y > max_i { max_i } else { y }
+        let cz = if z < 0i64 { 0i64 } else if z > max_i { max_i } else { z }
+        let idx = ((cz * n + cy) * n + cx).to_u64() * 4u64
+        pe_math.Vec3.new(
+            lut[idx].to_f32() * (1.0f32 / 255.0f32),
+            lut[idx + 1u64].to_f32() * (1.0f32 / 255.0f32),
+            lut[idx + 2u64].to_f32() * (1.0f32 / 255.0f32),
+        )
+    }
+    let c000 = load(br, bg, bb)
+    let c111 = load(br + 1i64, bg + 1i64, bb + 1i64)
+    let (o1x, o1y, o1z, o2x, o2y, o2z, w0, w1, w2, w3) = if fr >= fg {
+        if fg >= fb {
+            (1i64, 0i64, 0i64, 1i64, 1i64, 0i64, 1.0f32 - fr, fr - fg, fg - fb, fb)
+        } else if fr >= fb {
+            (1i64, 0i64, 0i64, 1i64, 0i64, 1i64, 1.0f32 - fr, fr - fb, fb - fg, fg)
+        } else {
+            (0i64, 0i64, 1i64, 1i64, 0i64, 1i64, 1.0f32 - fb, fb - fr, fr - fg, fg)
+        }
+    } else if fb >= fg {
+        (0i64, 0i64, 1i64, 0i64, 1i64, 1i64, 1.0f32 - fb, fb - fg, fg - fr, fr)
+    } else if fb >= fr {
+        (0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1.0f32 - fg, fg - fb, fb - fr, fr)
+    } else {
+        (0i64, 1i64, 0i64, 1i64, 1i64, 0i64, 1.0f32 - fg, fg - fr, fr - fb, fb)
+    }
+    let c1 = load(br + o1x, bg + o1y, bb + o1z)
+    let c2 = load(br + o2x, bg + o2y, bb + o2z)
+    pe_math.Vec3.new(
+        c000.x * w0 + c1.x * w1 + c2.x * w2 + c111.x * w3,
+        c000.y * w0 + c1.y * w1 + c2.y * w2 + c111.y * w3,
+        c000.z * w0 + c1.z * w1 + c2.z * w2 + c111.z * w3,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Turquin (2019) Multiscatter GGX & Belcour-Barla (2017) Thin-Film Iridescence
+// ---------------------------------------------------------------------------
+
+/// Turquin (2019) multiscatter energy compensation gain matching `main.wgsl::multiscatter_gain`.
+@deterministic
+pub fn turquin_multiscatter_gain(f0: pe_math.Vec3, ess: f32) -> pe_math.Vec3 {
+    let k = (1.0f32 - pe_math.f32_clamp(ess, 0.0f32, 1.0f32)) / pe_math.f32_max(ess, 0.05f32)
+    pe_math.Vec3.new(1.0f32 + f0.x * k, 1.0f32 + f0.y * k, 1.0f32 + f0.z * k)
+}
+
+/// Fitted single-scatter GGX directional albedo `E_ss(nv, rough)` matching `global.wgsl::lobe_albedo(..., 1)`
+/// and `main.wgsl::ggx_ess`.
+@deterministic
+pub fn ggx_directional_albedo_ess(nv: f32, rough: f32) -> f32 {
+    if rough < 0.15f32 { return 1.0f32 }
+    let x = pe_math.f32_clamp(nv, 0.02f32, 1.0f32)
+    let y = pe_math.f32_clamp(rough, 0.03f32, 1.0f32)
+    let p4 = |c0: f32, c1: f32, c2: f32, c3: f32, c4: f32| -> f32 {
+        c0 + y * (c1 + y * (c2 + y * (c3 + y * c4)))
+    }
+    let k0x = p4(-0.1138431f32, 1.689592f32, 3.716014f32, -9.214408f32, 4.874023f32)
+    let k0y = p4(0.2054407f32, -2.7721f32, -4.060428f32, 5.16019f32, -1.5951f32)
+    let k1x = p4(7.215432f32, -42.13005f32, 73.12699f32, -48.00529f32, 7.214236f32)
+    let k1y = p4(-9.396203f32, 58.37255f32, -157.5198f32, 167.2343f32, -66.04195f32)
+    let k2x = p4(-21.55344f32, 238.7062f32, -643.7868f32, 667.3913f32, -234.5174f32)
+    let k2y = p4(20.56777f32, -217.9992f32, 611.1631f32, -680.8568f32, 279.0395f32)
+    let k3x = p4(34.481f32, -528.1975f32, 1634.019f32, -1872.083f32, 722.7097f32)
+    let k3y = p4(-50.35018f32, 353.5384f32, -722.7357f32, 609.9373f32, -212.7848f32)
+    let k4x = p4(-27.93251f32, 508.2303f32, -1672.301f32, 1999.433f32, -800.6428f32)
+    let k4y = p4(35.33278f32, -302.7799f32, 438.2005f32, -110.3802f32, -40.03159f32)
+    let k5x = p4(8.925376f32, -178.866f32, 608.5026f32, -744.4217f32, 303.8376f32)
+    let k5y = p4(-3.123343f32, 111.9088f32, -167.5598f32, 13.10166f32, 39.33918f32)
+    let px = k0x + x * (k1x + x * (k2x + x * (k3x + x * (k4x + x * k5x))))
+    let py = k0y + x * (k1y + x * (k2y + x * (k3y + x * (k4y + x * k5y))))
+    let a = pe_math.f32_clamp(px, 0.0f32, 1.0f32)
+    let b = pe_math.f32_max(0.0f32, std.f32.exp(py) - 0.001f32)
+    pe_math.f32_clamp(a + b, 0.05f32, 1.0f32)
+}
+
+/// Composable Belcour & Barla (SIGGRAPH 2017) thin-film iridescence slab (`KHR_materials_iridescence`),
+/// packed into `slab.y` bit 31 + `slab.z` bits 0..30 (16 bytes, zero overhead when `factor == 0.0`).
+@derive(Copy, Eq, Show)
+pub struct IridescenceSlab {
+    pub factor: f32
+    pub ior: f32
+    pub thickness_nm: f32
+    pub outside_ior: f32
+}
+
+pub fn IridescenceSlab.disabled() -> IridescenceSlab {
+    IridescenceSlab { factor: 0.0f32, ior: 1.3f32, thickness_nm: 400.0f32, outside_ior: 1.0f32 }
+}
+
+/// Packs `IridescenceSlab` onto an existing `[u32; 4]` Substrate slab without disturbing
+/// coat, sheen, displacement, or `SLAB_FLAG` (`0x80000000u` on `slab[2]`).
+@deterministic
+pub fn IridescenceSlab.apply_to_slab(ir: IridescenceSlab, base_slab: [u32; 4]) -> [u32; 4] {
+    if ir.factor <= 0.0f32 || (base_slab[2u64] & SLAB_IRID_FLAG) != 0u32 { return base_slab }
+    let fq = std.f32.round(pe_math.f32_clamp(ir.factor, 0.0f32, 1.0f32) * 255.0f32).to_u32() & 255u32
+    if fq == 0u32 { return base_slab }
+    let ior_q = std.f32.round(pe_math.f32_clamp((ir.ior - 1.0f32) / 1.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u32() & 255u32
+    let th_q = std.f32.round(pe_math.f32_clamp(ir.thickness_nm / 1200.0f32, 0.0f32, 1.0f32) * 4095.0f32).to_u32() & 4095u32
+    [base_slab[0u64], base_slab[1u64] | SLAB_IRID_FLAG, fq | (ior_q << 8u32) | (th_q << 16u32), base_slab[3u64]]
+}
+
+@deterministic
+pub fn IridescenceSlab.pack_slab(ir: IridescenceSlab) -> [u32; 4] {
+    ir.apply_to_slab([0u32; 4])
+}
+
+priv fn irid_sensitivity_cpu(opd: f32, sx: f32, sy: f32, sz: f32) -> pe_math.Vec3 {
+    let tau = 6.28318531f32
+    let phase = tau * opd * 1.0e-9f32
+    let p2 = phase * phase
+    let x0 = 5.4856e-13f32 * std.f32.sqrt(tau * 4.3278e9f32) * std.f32.cos(1.6810e6f32 * phase + sx) * std.f32.exp(-p2 * 4.3278e9f32)
+        + 9.7470e-14f32 * std.f32.sqrt(tau * 4.5282e9f32) * std.f32.cos(2.2399e6f32 * phase + sx) * std.f32.exp(-p2 * 4.5282e9f32)
+    let y0 = 4.4201e-13f32 * std.f32.sqrt(tau * 9.3046e9f32) * std.f32.cos(1.7953e6f32 * phase + sy) * std.f32.exp(-p2 * 9.3046e9f32)
+    let z0 = 5.2481e-13f32 * std.f32.sqrt(tau * 6.6121e9f32) * std.f32.cos(2.2084e6f32 * phase + sz) * std.f32.exp(-p2 * 6.6121e9f32)
+    let inv = 1.0f32 / 1.0685e-7f32
+    let xv = x0 * inv
+    let yv = y0 * inv
+    let zv = z0 * inv
+    pe_math.Vec3.new(
+        3.0799545f32 * xv - 1.5371385f32 * yv - 0.5428160f32 * zv,
+        -0.9212582f32 * xv + 1.8760108f32 * yv + 0.0452474f32 * zv,
+        0.0528874f32 * xv - 0.2040259f32 * yv + 1.1511385f32 * zv,
+    )
+}
+
+/// Deterministic CPU reference for Belcour & Barla (2017) thin-film iridescence matching
+/// `main.wgsl::eval_iridescence`.
+@deterministic
+pub fn eval_iridescence_cpu(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: f32, base_f0: pe_math.Vec3) -> pe_math.Vec3 {
+    let pi = 3.14159265f32
+    let st = pe_math.f32_clamp(thickness_nm / 30.0f32, 0.0f32, 1.0f32)
+    let sm_t = st * st * (3.0f32 - 2.0f32 * st)
+    let irid_ior = outside_ior + (eta2 - outside_ior) * sm_t
+    let ratio = outside_ior / pe_math.f32_max(irid_ior, 1.0e-4f32)
+    let c1 = pe_math.f32_clamp(cos_theta1, 0.0f32, 1.0f32)
+    let cos2_t2 = 1.0f32 - ratio * ratio * (1.0f32 - c1 * c1)
+    if cos2_t2 < 0.0f32 { return pe_math.Vec3.one() }
+    let cos_t2 = std.f32.sqrt(cos2_t2)
+    let r0k = (outside_ior - irid_ior) / (outside_ior + irid_ior)
+    let r0 = r0k * r0k
+    let om1 = 1.0f32 - c1
+    let r12 = r0 + (1.0f32 - r0) * (om1 * om1 * om1 * om1 * om1)
+    let t121 = 1.0f32 - r12
+    let phi12 = if irid_ior < outside_ior { pi } else { 0.0f32 }
+    let phi21 = pi - phi12
+    let om2 = 1.0f32 - cos_t2
+    let om25 = om2 * om2 * om2 * om2 * om2
+    let bot = |f0c: f32| -> (f32, f32) {
+        let sf = std.f32.sqrt(pe_math.f32_clamp(f0c, 0.0f32, 0.9999f32))
+        let n3 = (1.0f32 + sf) / pe_math.f32_max(1.0f32 - sf, 1.0e-5f32)
+        let k = (irid_ior - n3) / (irid_ior + n3)
+        let r1 = k * k
+        let r23c = pe_math.f32_clamp(r1 + (1.0f32 - r1) * om25, 0.0f32, 0.9999f32)
+        let p23c = if n3 < irid_ior { pi } else { 0.0f32 }
+        (r23c, p23c)
+    }
+    let (r23x, p23x) = bot(base_f0.x)
+    let (r23y, p23y) = bot(base_f0.y)
+    let (r23z, p23z) = bot(base_f0.z)
+    let opd = 2.0f32 * irid_ior * thickness_nm * cos_t2
+    let px = phi21 + p23x
+    let py = phi21 + p23y
+    let pz = phi21 + p23z
+    let r123x = pe_math.f32_clamp(r12 * r23x, 0.0f32, 0.9999f32)
+    let r123y = pe_math.f32_clamp(r12 * r23y, 0.0f32, 0.9999f32)
+    let r123z = pe_math.f32_clamp(r12 * r23z, 0.0f32, 0.9999f32)
+    let sr_x = std.f32.sqrt(r123x)
+    let sr_y = std.f32.sqrt(r123y)
+    let sr_z = std.f32.sqrt(r123z)
+    let rsx = (t121 * t121) * r23x / pe_math.f32_max(1.0f32 - r123x, 1.0e-5f32)
+    let rsy = (t121 * t121) * r23y / pe_math.f32_max(1.0f32 - r123y, 1.0e-5f32)
+    let rsz = (t121 * t121) * r23z / pe_math.f32_max(1.0f32 - r123z, 1.0e-5f32)
+    let ix = r12 + rsx
+    let iy = r12 + rsy
+    let iz = r12 + rsz
+    let cmx = rsx - t121
+    let cmy = rsy - t121
+    let cmz = rsz - t121
+    for m in 1u32..3u32 {
+        let fm = m.to_f32()
+        cmx = cmx * sr_x
+        cmy = cmy * sr_y
+        cmz = cmz * sr_z
+        let sm = irid_sensitivity_cpu(fm * opd, fm * px, fm * py, fm * pz)
+        ix = ix + cmx * 2.0f32 * sm.x
+        iy = iy + cmy * 2.0f32 * sm.y
+        iz = iz + cmz * 2.0f32 * sm.z
+    }
+    pe_math.Vec3.new(pe_math.f32_clamp(ix, 0.0f32, 1.0f32), pe_math.f32_clamp(iy, 0.0f32, 1.0f32), pe_math.f32_clamp(iz, 0.0f32, 1.0f32))
 }
 
 /// Realtime lens DoF optics (`global.wgsl::Frame.optics`) + motion blur (`motion_ctrl`).
@@ -424,6 +873,8 @@ pub struct PostProcessPipelines {
     pub vel_b_view: pe_gpu_abi.ImageView
     pub dof_tile_img: pe_gpu_abi.Image
     pub dof_tile_view: pe_gpu_abi.ImageView
+    pub lut_img: pe_gpu_abi.Image
+    pub lut_view: pe_gpu_abi.ImageView
     pub nearer_sampler: pe_gpu_abi.Sampler
     pub smooth_sampler: pe_gpu_abi.Sampler
     pub shader_module: pe_gpu_abi.ShaderModule
@@ -444,6 +895,7 @@ pub struct PostProcessPipelines {
     pub bloom_pipe: pe_gpu_abi.RenderPipeline
     pub tsr_pipe: pe_gpu_abi.RenderPipeline
     pub present_pipe: pe_gpu_abi.RenderPipeline
+    pub present_lut_pipe: pe_gpu_abi.RenderPipeline
 }
 
 pub fn PostProcessPipelines.create(
@@ -517,6 +969,16 @@ pub fn PostProcessPipelines.create(
     })?
     let dof_tile_view = device.create_image_view(dof_tile_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
 
+    let lut_img = device.create_image("pe_color_lut_32", pe_gpu_abi.ImageDesc {
+        width: LUT_3D_SIZE, height: LUT_3D_SIZE, layers: LUT_3D_SIZE
+        format: pe_gpu_abi.FMT_RGBA8UNORM
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        dimension: pe_gpu_abi.TEX_3D
+    })?
+    let lut_view = device.create_image_view(lut_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_3D })?
+    let id_lut = build_identity_lut_32()
+    device.write_image(lut_img, 0u32, [0u32, 0u32, 0u32], [LUT_3D_SIZE, LUT_3D_SIZE, LUT_3D_SIZE], LUT_3D_SIZE * 4u32, LUT_3D_SIZE, id_lut.view_of())?
+
     let nearer_sampler = device.create_wide_sampler(pe_gpu_abi.SamplerWide {
         mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL
     })?
@@ -538,6 +1000,7 @@ pub fn PostProcessPipelines.create(
     let bloom_pipe = covering(mut device, shader_module, "bloom_prefilter", pe_gpu_abi.FMT_RGBA16FLOAT)?
     let tsr_pipe = covering(mut device, shader_module, "spatial_resolve", pe_gpu_abi.FMT_RGBA16FLOAT)?
     let present_pipe = covering(mut device, shader_module, "present", pe_gpu_abi.FMT_RGBA8UNORM)?
+    let present_lut_pipe = covering(mut device, shader_module, "present_lut", pe_gpu_abi.FMT_RGBA8UNORM)?
 
     let contact_half_bg = device.create_bind_group(contact_half_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), view(2u32, motion_view), view(3u32, depth_view),
@@ -567,6 +1030,7 @@ pub fn PostProcessPipelines.create(
         hdr_img, hdr_view, motion_img, motion_view, depth_img, depth_view
         sun_pair_img, sun_pair_view, contact_a_img, contact_a_view, contact_b_img, contact_b_view
         vel_a_img, vel_a_view, vel_b_img, vel_b_view, dof_tile_img, dof_tile_view
+        lut_img, lut_view
         nearer_sampler, smooth_sampler, shader_module
         contact_half_pipe, contact_half_bg
         contact_filter_pipe, contact_filter_bg
@@ -575,7 +1039,7 @@ pub fn PostProcessPipelines.create(
         vel_tile_pipe, vel_tile_bg
         vel_neighbor_pipe, vel_neighbor_bg
         dof_dilate_pipe, dof_dilate_bg
-        bloom_pipe, tsr_pipe, present_pipe
+        bloom_pipe, tsr_pipe, present_pipe, present_lut_pipe
     }
 }
 
