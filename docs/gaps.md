@@ -365,11 +365,12 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 
 ### Venom on Windows
 
-*Owner: Claude (Windows), since 28 December. The first item is paused, the others are being worked on. Found by the runs in `HANDOFF_WINDOWS_WAVE2.md` on the branch `windows-parity-wave2`, on an RTX 4090 Laptop.*
+*Claude (Windows) looked into the first item and has paused it since 28 December. Nobody works on the others yet. All of it was seen on an RTX 4090 Laptop, the first item in the runs of `HANDOFF_WINDOWS_WAVE2.md` on the branch `windows-parity-wave2`.*
 
 - **A collapse ends differently from Rust.** `tests/bench/run.py --subsystems destruction` cooks the same 96 pieces in both engines, but at tick 90 Rust has reported 78 breaks and has 60 chunks moving, and Venom 79 and 58. Each engine repeats its own result. Find the first tick that differs and its cause in `plugins/destruction` or `packages/world`. Fixed once the digests agree. *Medium.*
-- **The desktop player is linked as a console program on Windows,** and `export.native` refuses it for that. *Small.*
-- **Pictures with a warm shader cache take longer than Rust's,** 1,008 against 650 ms for rendering and 1,928 against 1,390 ms for lighting. That is the whole `render.capture` call as its caller sees it. *Medium.*
+- **An exported game may not start on a PC without the Visual C++ package.** `psychoengine-player.exe` imports `MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`, and `export.native` does not add them. Fixed once the player imports none of them, or the export brings them along. *Small.*
+- **`tests/e2e/windows_export.py` is out of date.** It does not expect `SDL3.dll` in the export, and it wants the name of the msvc target in the notices, where the build receipt has `x86_64-pc-windows-gnu`. *Small.*
+- **The first picture of a new preview worker takes 0.9 to 1 s.** Most of that is the driver creating the Direct3D 12 device, 0.35 to 1.2 s when measured alone. Further pictures take 219 ms for rendering and 399 ms for lighting. Compare with Rust again before any work on this: in the earlier numbers Rust had kept its worker and Venom had not. *Medium.*
 
 Left for others: `ffi/codecs` has no native Brotli on Windows, which four tests of `packages/engine` need, and seven `OP_FLUID_BAKE` tests of `plugins/fluid-studio` run into their time limit.
 
