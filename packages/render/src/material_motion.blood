@@ -196,12 +196,69 @@ struct MaterialWork {
     active: Vec<u32> = []
     rows: Vec<u32> = []
     all: bool = false
+    /// The tick of the last picture and which visit to a level that was, and how many actors had controls
+    seen: Option<(u32, u32)> = .None
+    controls: u64 = 0u64
+    /// The same actors have controls as in the last picture
+    held: bool = false
+    /// `rows` are those of `active` and no others
+    settled: bool = false
+    /// Whose controls that tick changed. They were between two values then, so the next one visits them too.
+    moving: Vec<u32> = []
+    /// Whose controls have to be sampled for this picture, in scene order
+    due: Vec<u32> = []
+}
+
+/// The world logs the previous controls of each actor that a tick changed. So a picture of the same tick as
+/// the last one, or of the next, has to sample only these and those that were moving. False where the log
+/// does not tell all: after a jump, or if several actors have one name.
+priv fn MaterialWork.follow(
+    mut work: MaterialWork, mut names: ActorNameIndex, shown: [ShownActor], changed: [str], at: Option<(u32, u32)>, controls: u64,
+) -> bool {
+    let next = false
+    if at is .Some(now) && work.seen is .Some(was) { next = now.1 == was.1 && (now.0 == was.0 || now.0 == was.0 + 1u32) }
+    let same = next && at == work.seen
+    work.seen = at
+    work.due.clear()
+    if !same { std.mem.swap(mut work.due, mut work.moving) }
+    let whole = true
+    for id in changed {
+        let found = names.lookup_roots([], shown, id)
+        if names.index.len() != shown.len() { whole = false; break }
+        if found is .Some(i) { work.moving.push(i) }
+    }
+    work.moving.sort_unstable()
+    work.moving.dedup()
+    if !whole {
+        work.seen = .None
+        work.held = false
+        return false
+    }
+    // An actor can get controls in a tick, but does not lose its entry.
+    work.held = next && work.controls == controls
+    work.controls = controls
+    if !next { return false }
+    for i in work.moving { work.due.push(i) }
+    work.due.sort_unstable()
+    work.due.dedup()
+    true
 }
 
 /// Return true for a complete visit. A master table change invalidates every
 /// lease, and a dense map is cheaper to walk in scene order by default.
 priv fn MaterialWork.prepare(mut work: MaterialWork, mut names: ActorNameIndex, shown: [ShownActor], ids: [str], changed: bool) -> bool {
     let full = changed || work.all
+    if work.held && !full {
+        if !work.settled {
+            work.rows.clear()
+            for i in work.active { work.rows.push(i) }
+            work.rows.sort_unstable()
+            work.rows.dedup()
+            work.settled = true
+        }
+        return false
+    }
+    work.settled = false
     work.all = false
     work.rows.clear()
     std.mem.swap(mut work.rows, mut work.active)
@@ -263,7 +320,7 @@ priv fn sample_dresses(
 
 priv fn actor_material_frames(
     mut l: LivingModels, mut lists: InstanceLists, mut wear: Vec<SceneMaterials>,
-    book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32,
+    book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32, tick: Option<u32>,
 ) {
     let layer = |id: str| book.layer(id)
     let named = !rt.named_materials.is_empty() || !rt.previous_named_materials.is_empty()
@@ -278,17 +335,25 @@ priv fn actor_material_frames(
     }
     let empty = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
     while l.material_overlays.len() < l.shown.len() { l.material_overlays.push(MaterialDress {}) }
+    let visit = if rt.levels is .Some(lv) { lv.transitions } else { 0u32 }
+    let at: Option<(u32, u32)> = match tick { .Some(now) => .Some((now, visit)), .None => .None }
+    let told = l.material_work.follow(mut l.names, l.shown, rt.previous_actor_materials.keys_view(), at, rt.actor_materials.len())
     let full = l.material_work.prepare(mut l.names, l.shown, rt.actor_materials.keys_view(), moved)
     let count = if full { l.shown.len() } else { l.material_work.rows.len() }
-    let parallel = count >= 256u64 && prepare_parallel()
+    let parallel = (if told { l.material_work.due.len() } else { count }) >= 128u64 && prepare_parallel()
     if parallel {
-        sample_dresses(mut l.material_overlays.slice_mut(0u64, l.shown.len()), l.shown, rt, alpha, full, l.material_work.rows)
+        let n = l.shown.len()
+        if told { sample_dresses(mut l.material_overlays.slice_mut(0u64, n), l.shown, rt, alpha, false, l.material_work.due) }
+        else { sample_dresses(mut l.material_overlays.slice_mut(0u64, n), l.shown, rt, alpha, full, l.material_work.rows) }
     }
+    let d = 0u64
     for k in 0u64..count {
         let i = if full { k } else { l.material_work.rows[k].to_u64() }
         let g = i / ACTORS_PER_GROUP
         let a = i % ACTORS_PER_GROUP
-        let repaint = if parallel { l.material_overlays[i].changed } else { l.material_overlays[i].sample(rt, l.shown[i].id, alpha) }
+        while told && d < l.material_work.due.len() && l.material_work.due[d].to_u64() < i { d += 1u64 }
+        let due = !told || (d < l.material_work.due.len() && l.material_work.due[d].to_u64() == i)
+        let repaint = due && (if parallel { l.material_overlays[i].changed } else { l.material_overlays[i].sample(rt, l.shown[i].id, alpha) })
         let slots: view world.ActorMaterialSlots = l.material_overlays[i].values(empty)
         if !moved && !repaint {
             if wear.is_empty() || slots.slots.is_empty() || l.shown[i].holds_material_rows(mut wear[0u64].table) { continue }
@@ -314,14 +379,15 @@ priv fn actor_material_frames(
     }
 }
 
-pub fn Painter.sample_materials(mut t: Painter, rt: world.ArcadeRuntime, alpha: f32) {
+/// `tick` is that of `rt`. Without it, and after a jump, every actor's controls are compared.
+pub fn Painter.sample_materials(mut t: Painter, rt: world.ArcadeRuntime, alpha: f32, tick: Option<u32> = .None) {
     if t.extras.screen.programs is .Some(_) { t.extras.screen.moves.sample(rt, alpha) }
     if t.scene.is_empty() || t.scene[0u64].living.is_empty() || t.scene[0u64].books.is_empty() { return }
-    t.scene[0u64].sample_materials(rt, alpha)
+    t.scene[0u64].sample_materials(rt, alpha, tick)
 }
 
-priv fn SceneModels.sample_materials(mut m: SceneModels, rt: world.ArcadeRuntime, alpha: f32) {
-    actor_material_frames(mut m.living[0u64], mut m.lists, mut m.wear, m.books[0u64], rt, alpha)
+priv fn SceneModels.sample_materials(mut m: SceneModels, rt: world.ArcadeRuntime, alpha: f32, tick: Option<u32>) {
+    actor_material_frames(mut m.living[0u64], mut m.lists, mut m.wear, m.books[0u64], rt, alpha, tick)
 }
 
 test "material dress retains shared overrides while actors move and restores removed slots (ER-147)" {
@@ -460,4 +526,81 @@ test "material samples agree with serial interpolation across sparse, dense and 
             assert parallel[127u64].current[0u64].slots.val(0u64).opacity == .Some(0.3125f32)
         }
     }
+}
+
+test "the log of a tick names all whose controls a picture has to sample" {
+    let shown: Vec<ShownActor> = []
+    for id in ["z", "x", "y", "a", "b", "c", "d", "e"] {
+        shown.push(ShownActor { id: id.clone(), entity: shown.len().to_u32(), movable: false, breaks: false, parts: [] })
+    }
+    let names = ActorNameIndex.new()
+    let work = MaterialWork {}
+    // The first picture and one after a jump compare all.
+    assert !work.follow(mut names, shown, ["y"], .Some((10u32, 0u32)), 3u64)
+    // The same tick, a little later, and then the next.
+    assert work.follow(mut names, shown, ["y"], .Some((10u32, 0u32)), 3u64) && work.held
+    assert work.due == [2u32]
+    assert work.follow(mut names, shown, ["e", "x"], .Some((11u32, 0u32)), 4u64) && !work.held
+    assert work.due == [1u32, 2u32, 7u32]
+    // What stopped changing is visited once more, at rest.
+    assert work.follow(mut names, shown, [], .Some((12u32, 0u32)), 4u64) && work.held
+    assert work.due == [1u32, 7u32]
+    assert work.follow(mut names, shown, [], .Some((13u32, 0u32)), 4u64)
+    assert work.due.is_empty()
+    assert !work.follow(mut names, shown, ["a"], .Some((15u32, 0u32)), 4u64)
+    assert !work.follow(mut names, shown, [], .Some((14u32, 0u32)), 4u64)
+    assert !work.follow(mut names, shown, [], .Some((15u32, 1u32)), 4u64)
+    assert !work.follow(mut names, shown, [], .None, 4u64)
+    assert !work.follow(mut names, shown, [], .Some((16u32, 1u32)), 4u64)
+    // Two of one name: the index knows only the first.
+    names.forget()
+    shown[7u64].id = "z"
+    assert !work.follow(mut names, shown, ["z"], .Some((17u32, 1u32)), 4u64)
+    assert !work.follow(mut names, shown, [], .Some((18u32, 1u32)), 4u64)
+}
+
+test "sampling what a tick logged shows the same as comparing every actor" {
+    let names = ["a", "b", "c", "d", "e", "f"]
+    let shown: Vec<ShownActor> = []
+    for id in names { shown.push(ShownActor { id: id.clone(), entity: shown.len().to_u32(), movable: false, breaks: false, parts: [] }) }
+    let index = ActorNameIndex.new()
+    let work = MaterialWork {}
+    let quick: Vec<MaterialDress> = [MaterialDress {} for _ in names]
+    let whole: Vec<MaterialDress> = [MaterialDress {} for _ in names]
+    let rt = world.ArcadeRuntime.empty()
+    let slots = |v: u64| -> world.ActorMaterialSlots {
+        let map = pe_codec.SortedMap.new<world.MaterialOverride>()
+        let edit = world.MaterialOverride.default()
+        edit.opacity = .Some(v.to_f32() / 256.0f32)
+        let _ = map.insert("*", move edit)
+        world.ActorMaterialSlots { slots: move map }
+    }
+    let tick = 0u32
+    let seed = 7u64
+    let told = 0u64
+    for _picture in 0u64..600u64 {
+        // Zero to two ticks between pictures, each of which changes some.
+        seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
+        for _t in 0u64..(seed >> 8u64) % 3u64 {
+            tick += 1u32
+            rt.previous_actor_materials.clear()
+            for i in 0u64..names.len() {
+                seed = (seed * 1103515245u64 + 12345u64) & 0x7fffffffu64
+                if (seed >> 9u64) % 5u64 != 0u64 { continue }
+                let before = rt.actor_materials.insert(names[i].clone(), slots((seed >> 12u64) & 255u64))
+                let old = match move before { .Some(b) => move b, .None => world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() } }
+                let _ = rt.previous_actor_materials.insert(names[i].clone(), move old)
+            }
+        }
+        let alpha = ((seed >> 5u64) & 15u64).to_f32() / 15.0f32
+        let follows = work.follow(mut index, shown, rt.previous_actor_materials.keys_view(), .Some((tick, 0u32)), rt.actor_materials.len())
+        if follows { told += 1u64 }
+        for i in 0u64..names.len() {
+            let _ = whole[i].sample(rt, names[i], alpha)
+            if !follows || work.due.contains(i.to_u32()) { let _ = quick[i].sample(rt, names[i], alpha) }
+            assert quick[i].current.len() == whole[i].current.len()
+            if !whole[i].current.is_empty() { assert quick[i].current[0u64].slots == whole[i].current[0u64].slots }
+        }
+    }
+    assert told > 300u64
 }
