@@ -345,3 +345,47 @@ fn oversized_fracture_grids_are_refused_before_allocating_sites() {
         assert!(error.to_string().contains("over the limit of 65536"), "{error}");
     }
 }
+
+#[test]
+fn canonical_masonry_office_matches_arm64_and_venom() {
+    let mut stream = Stream::default();
+    let corner = |k: usize| {
+        Vec3::new(
+            if (k & 1) != 0 { 8.0 } else { -8.0 },
+            if ((k >> 1) & 1) != 0 { 24.0 } else { 0.0 },
+            if ((k >> 2) & 1) != 0 { 8.0 } else { -8.0 },
+        )
+    };
+    for f in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+        let q = f.map(corner);
+        let n = (q[1] - q[0]).cross(q[2] - q[0]).normalize();
+        let first = stream.vertices.len() as u32;
+        stream.vertices.extend(q.map(|p| ModelVertex::new(p, n, [0.0, 0.0].into())));
+        stream.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    let pieces = vec![Piece::measure(&stream, 0).unwrap()];
+    let whole = Imported {
+        model: Model { source: "office.obj".into(), pieces, ..Default::default() },
+        stream,
+        detail: Stream::default(),
+    };
+    let recipe = Recipe {
+        size: Some([4.0, 4.0, 4.0]),
+        rubble: 0.5,
+        pattern: Pattern::Masonry { stagger: 0.5 },
+        ..Default::default()
+    };
+    let w = cut(&whole, &recipe).unwrap();
+    let total_volume = w.report["volume"].as_f64().unwrap();
+    assert_eq!(w.report["openSolids"], 0);
+    assert_eq!(w.report["pieces"], 96);
+    assert_eq!(w.report["joins"], 482);
+    assert_eq!(w.report["standing"], 16);
+    assert_eq!(w.report["heaps"], 16);
+    assert_eq!(w.report["patches"], 8);
+    assert_eq!(w.report["cutTriangles"], 389_318);
+    assert_eq!(w.report["breakFaces"], 351_438);
+    assert_eq!(w.report["triangles"], 69_230);
+    assert_eq!(w.model.stream.vertices.len(), 68_688);
+    assert!((total_volume - 6143.922).abs() < 0.001, "volume={total_volume:.6}");
+}

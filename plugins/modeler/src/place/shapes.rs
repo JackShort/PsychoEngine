@@ -268,11 +268,16 @@ fn soup(vertices: Vec<[f32; 3]>, triangles: &[[u32; 3]]) -> Shape {
 /// The surface of a detailed body that stands still, with fewer triangles but
 /// never further off than `within`. None when it needs more than `LIGHT`.
 fn lighter(solid: &Solid, within: f64) -> Option<Shape> {
-    use meshopt::{SimplifyOptions as S, VertexDataAdapter};
     let points: Vec<[f32; 3]> = solid.points.iter().map(|p| p.as_vec3().to_array()).collect();
     let indices: Vec<u32> = solid.triangles.iter().flatten().copied().collect();
-    let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
-    let mut kept = meshopt::simplify(&indices, &adapter, EXACT * 3, within as f32, S::ErrorAbsolute | S::Prune, None);
+    let mut kept = art::simplify::simplify_positions(
+        &indices,
+        &points,
+        EXACT * 3,
+        within as f32,
+        art::simplify::OPT_ERROR_ABSOLUTE | art::simplify::OPT_PRUNE,
+        None,
+    );
     if kept.is_empty() || kept.len() > LIGHT * 3 {
         return None;
     }

@@ -1374,17 +1374,18 @@ fn simplify_piece_with(
         } else {
             vec![false; v.len()]
         };
-        let simplify = |flags, err_out: Option<&mut f32>| {
-            meshopt::simplify_with_attributes_and_locks(
+        let simplify = |flags: S, err_out: Option<&mut f32>| {
+            art::simplify::simplify_with_bool_locks(
                 &piece.indices,
-                &adapter,
+                bytemuck::cast_slice(v),
+                v.len(),
+                std::mem::size_of::<ModelVertex>(),
                 &attr,
                 &weights,
-                weights.len() * 4,
                 &locks,
                 max,
                 target_error,
-                flags,
+                flags.bits(),
                 err_out,
             )
         };
@@ -1406,9 +1407,21 @@ fn simplify_piece_with(
         if !preserve && !strict_shape && (stuck || coarse && off > shells::TORN) {
             // Taking edges from loose planks and boxes ends in shreds. Seams
             // stay if that does not cost too much.
-            let keep = |flags| {
+            let keep = |flags: S| {
                 let some = |indices: &[u32], off| {
-                    meshopt::simplify_with_attributes_and_locks(indices, &adapter, &attr, &weights, weights.len() * 4, &locks, max, off, flags, None)
+                    art::simplify::simplify_with_bool_locks(
+                        indices,
+                        bytemuck::cast_slice(v),
+                        v.len(),
+                        std::mem::size_of::<ModelVertex>(),
+                        &attr,
+                        &weights,
+                        &locks,
+                        max,
+                        off,
+                        flags.bits(),
+                        None,
+                    )
                 };
                 shells::keep(piece, max, some)
             };

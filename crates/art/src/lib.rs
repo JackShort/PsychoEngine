@@ -17,6 +17,7 @@ pub mod cover;
 mod clearing;
 pub mod cloth;
 pub mod work;
+pub mod simplify;
 #[cfg(feature="cook")]
 pub mod props;
 

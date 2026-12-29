@@ -13,7 +13,9 @@ use crate::schema::{TerrainMaterial, TerrainModifier, TerrainSpec};
 use anyhow::{Result, ensure};
 use art::visual::{Imported, Model, ModelVertex, Piece, Stream, tangent};
 use glam::{Vec2, Vec3};
-use meshopt::{SimplifyOptions, VertexDataAdapter};
+use art::simplify::{
+    OPT_ERROR_ABSOLUTE, OPT_LOCK_BORDER, OPT_NONE, simplify_with_bool_locks,
+};
 use std::collections::BTreeMap;
 
 /// Minimum and maximum per-axis grid cell counts for a single spatial partition.
@@ -200,14 +202,13 @@ pub fn build_partition(
     }
 
     let pos_bytes = positions_to_bytes(&raw_local_pos);
-    let pos_adapter = VertexDataAdapter::new(&pos_bytes, 12, 0)
-        .map_err(|e| anyhow::anyhow!("meshopt position adapter failed: {e}"))?;
 
     // Border-locked adaptive QEM simplification for the visual mesh, followed by
     // boundary-preserving diagonal flips to eliminate any zero-XZ-area border fins.
     let mut visual_indices = simplify_visual_mesh(
         &raw_indices,
-        &pos_adapter,
+        &pos_bytes,
+        raw_local_pos.len(),
         &raw_attrs,
         &is_border,
         cells_x,
@@ -275,7 +276,7 @@ pub fn build_partition(
             anchor,
             &raw_local_pos,
             &raw_indices,
-            &pos_adapter,
+            &pos_bytes,
             &is_border,
         )?
     } else {
@@ -454,7 +455,8 @@ fn positions_to_bytes(positions: &[[f32; 3]]) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 fn simplify_visual_mesh(
     raw_indices: &[u32],
-    pos_adapter: &VertexDataAdapter<'_>,
+    pos_bytes: &[u8],
+    vertex_count: usize,
     attrs: &[f32],
     locks: &[bool],
     cells_x: usize,
@@ -481,16 +483,17 @@ fn simplify_visual_mesh(
     let normal_w = 0.2 + 0.35 * curvature_weight.clamp(0.0, 1.0);
     let attr_weights = [normal_w, normal_w, normal_w, 0.25, 0.25, 0.25, 0.25];
 
-    let simplified = meshopt::simplify_with_attributes_and_locks(
+    let simplified = simplify_with_bool_locks(
         raw_indices,
-        pos_adapter,
+        pos_bytes,
+        vertex_count,
+        12,
         attrs,
         &attr_weights,
-        attr_weights.len() * 4,
         locks,
         target_indices,
         target_error,
-        SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
+        OPT_LOCK_BORDER | OPT_ERROR_ABSOLUTE,
         None,
     );
 
@@ -616,7 +619,7 @@ fn build_collision_mesh(
     anchor: [f32; 3],
     raw_local_pos: &[[f32; 3]],
     raw_indices: &[u32],
-    pos_adapter: &VertexDataAdapter<'_>,
+    pos_bytes: &[u8],
     locks: &[bool],
 ) -> Result<(Vec<[f32; 3]>, Vec<[u16; 3]>, Vec<String>, Vec<u16>)> {
     let target_indices = (MAX_COLLISION_TRIANGLES_PER_PARTITION * 3).min(raw_indices.len());
@@ -628,16 +631,17 @@ fn build_collision_mesh(
     } else {
         let mut best = raw_indices.to_vec();
         for err in [0.20f32, 0.50, 1.25, 3.0] {
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 raw_indices,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
                 locks,
                 target_indices,
                 err,
-                SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute,
+                OPT_LOCK_BORDER | OPT_ERROR_ABSOLUTE,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -648,16 +652,17 @@ fn build_collision_mesh(
             }
         }
         if best.len() > target_indices {
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 raw_indices,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
                 locks,
                 target_indices,
                 1.0,
-                SimplifyOptions::LockBorder,
+                OPT_LOCK_BORDER,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -665,17 +670,17 @@ fn build_collision_mesh(
             }
         }
         if best.len() > target_indices {
-            let no_locks = vec![false; raw_local_pos.len()];
-            let candidate = meshopt::simplify_with_attributes_and_locks(
+            let candidate = simplify_with_bool_locks(
                 &best,
-                pos_adapter,
+                pos_bytes,
+                raw_local_pos.len(),
+                12,
                 &empty_attrs,
                 &empty_weights,
-                0,
-                &no_locks,
+                &[],
                 target_indices,
                 1.0,
-                SimplifyOptions::None,
+                OPT_NONE,
                 None,
             );
             if !candidate.is_empty() && candidate.len() % 3 == 0 {
@@ -692,17 +697,17 @@ fn build_collision_mesh(
     if compacted_pos.len() > world::physics::MAX_MESH_VERTICES {
         // Fallback simplification if an extreme grid exceeded u16 vertex capacity.
         let safe_target = ((world::physics::MAX_MESH_VERTICES / 2) * 3).min(col_indices.len());
-        let no_locks = vec![false; raw_local_pos.len()];
-        let candidate = meshopt::simplify_with_attributes_and_locks(
+        let candidate = simplify_with_bool_locks(
             raw_indices,
-            pos_adapter,
+            pos_bytes,
+            raw_local_pos.len(),
+            12,
             &empty_attrs,
             &empty_weights,
-            0,
-            &no_locks,
+            &[],
             safe_target,
             1.0,
-            SimplifyOptions::None,
+            OPT_NONE,
             None,
         );
         if !candidate.is_empty() && candidate.len() % 3 == 0 {
