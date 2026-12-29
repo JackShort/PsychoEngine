@@ -1,0 +1,73 @@
+/// Wind on a model.mesh material. Height is measured in model space before
+/// placement. The cooked mesh carries a byte per vertex in the existing
+/// normal stream, so the player has no plants or weights to reconstruct.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct MeshWind {
+    wind:art.VisualWind
+    root:f64 = 0.0
+    tip:Option<f64> = .None
+    exponent:f64 = 1.0
+}
+
+priv fn mesh_wind(material:std.json.Value,i:u64,spec:recipe.DocMaterial)->Option<MeshWind> fails {pe_plugin.PluginError} {
+    let .Some(profile)=material.get_view("wind") else {return .None}
+    let .Object{keys,values}=profile else {fail mesh_bad("materials[$i].wind needs an object.")}
+    if spec.family()!=.Standard && spec.family()!=.Foliage {
+        fail mesh_bad("Wind needs standard or foliage shading on materials[$i].")
+    }
+    let w=MeshWind{wind:art.VisualWind.default()}
+    for k in 0..keys.len() {
+        let key=keys[k]
+        let x=values[k].as_f64() ?? std.f64.INFINITY
+        if !std.f64.is_finite(x) {fail mesh_bad("materials[$i].wind.$key needs a finite number.")}
+        match key {
+            "amplitude"=>w.wind.amplitude=x.to_f32()
+            "flutter"=>w.wind.flutter=x.to_f32()
+            "frequency"=>w.wind.frequency=x.to_f32()
+            "rootHeight"=>w.root=x
+            "tipHeight"=>w.tip=.Some(x)
+            "exponent"=>w.exponent=x
+            _=>fail mesh_bad("materials[$i].wind has no $key.","Use amplitude, flutter, frequency, rootHeight, tipHeight and exponent.")
+        }
+    }
+    if !w.wind.valid() {
+        fail mesh_bad("Invalid wind on materials[$i].","Use amplitude above 0 through 2 m, flutter from 0 through 0.5 m and frequency from 0.5 through 4.")
+    }
+    if w.exponent<=0.0 || (w.tip is .Some(top) && top<=w.root) {
+        fail mesh_bad("materials[$i].wind needs a positive exponent and tipHeight above rootHeight.")
+    }
+    .Some(w)
+}
+
+/// Measure across all parts assigned to this slot. Vertex splits and
+/// material seams must not move the top of the plant.
+priv fn mesh_sway(winds:[Option<MeshWind>],mut pieces:Vec<MeshPiece>) fails {pe_plugin.PluginError} {
+    if winds.is_empty() {return}
+    let tops=Vec.filled<f64>(winds.len(),-std.f64.INFINITY)
+    for p in pieces {
+        let i=p.material_index.to_u64()
+        if winds[i] is .Some(w) && w.tip is .None {
+            for v in p.positions {tops[i]=kernel.max(tops[i],v.y)}
+        }
+    }
+    for j in 0..pieces.len() {
+        let i=pieces[j].material_index.to_u64()
+        let .Some(w)=winds[i] else {continue}
+        let height=(w.tip ?? tops[i])-w.root
+        if !(height>0.0) || !std.f64.is_finite(height) {
+            fail mesh_bad("materials[$i].wind has no height above rootHeight.","Set rootHeight and tipHeight in model metres.")
+        }
+        let .Some(f)=std.mem.take(mut pieces[j].finish) else {continue}
+        f.wind=.Some(w.wind)
+        pieces[j].finish=.Some(move f)
+        let weights=Vec.with_capacity<i8>(pieces[j].positions.len())
+        for v in pieces[j].positions {
+            let h=kernel.clamp((v.y-w.root)/height,0.0,1.0)
+            let weight=if w.exponent==1.0 {h} else {pe_math.libm_pow(h,w.exponent)}
+            weights.push(art.wind_encode_weight(weight.to_f32()))
+        }
+        pieces[j].wind_weights=move weights
+    }
+}

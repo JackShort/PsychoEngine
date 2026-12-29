@@ -244,7 +244,9 @@ fn bend_local(d:vec3f,turn:vec4f)->vec3f{
 }
 // Match bend_stir in main.wgsl.
 fn bend_stir(p:vec3f)->f32{
-    if (u.bend.z|u.bend.w)==0u{return 0.;}
+    if u.bend.z==0u{return 0.;}
+    let near=p-u.bends[select(64u,0u,u.bend.x>0u)].base.xyz;
+    if dot(near,near)>bitcast<f32>(u.bend.w){return 0.;}
     var most=0.;
     let cur=min(u.bend.x,64u);
     let prev=min(u.bend.y,64u);
@@ -252,7 +254,9 @@ fn bend_stir(p:vec3f)->f32{
         let b=u.bends[i];
         let heat=b.reach.w;
         if heat<=most{continue;}
-        let q=bend_local(p-b.base.xyz,b.turn);
+        let d=p-b.base.xyz;
+        if dot(d,d)>2.*b.reach.x+.2451{continue;}
+        let q=bend_local(d,b.turn);
         let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
         most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
     }
@@ -260,7 +264,9 @@ fn bend_stir(p:vec3f)->f32{
         let b=u.bends[64u+i];
         let heat=b.reach.w;
         if heat<=most{continue;}
-        let q=bend_local(p-b.base.xyz,b.turn);
+        let d=p-b.base.xyz;
+        if dot(d,d)>2.*b.reach.x+.2451{continue;}
+        let q=bend_local(d,b.turn);
         let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
         most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
     }
@@ -269,21 +275,39 @@ fn bend_stir(p:vec3f)->f32{
 fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
 }
-fn foliage_press(p:vec3f,weight:f32,b:FarBend)->vec3f{
-    let d=p-b.base.xyz;
-    if dot(d,d)>b.reach.x{return p;}
-    let q=bend_local(d,b.turn);
-    let drop=q.y+b.reach.z;
-    if drop<=0.{return p;}
-    let gap=length(max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.)));
-    let press=b.base.w*(1.-smoothstep(0.,b.size.w,gap))*min(1.,weight*b.reach.y);
-    return p-bend_up(b.turn)*(drop*press);
-}
-fn tuft_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
-    var p = at;
-    for (var i = 0u; i < min(count, 64u); i++) {
-        p = foliage_press(p, weight, u.bends[first + i]);
+// Positive clearance keeps the original straight press. A negative
+// value instead gives the lateral sweep, with no drop below the sole.
+// Evaluate each sweep at the original swayed point. Blending by pressure
+// prevents overlapping release samples from flattening the stem repeatedly.
+fn foliage_press(at:vec3f,weight:f32,first:u32,count:u32)->vec3f{
+    var p=at;
+    var sweep=vec3f(0.);
+    var total=0.;
+    for(var i=0u;i<min(count,64u);i++){
+        let b=u.bends[first+i];
+        let outward=b.reach.z<0.;
+        let d=select(p,at,outward)-b.base.xyz;
+        if dot(d,d)>b.reach.x{continue;}
+        let q=bend_local(d,b.turn);
+        let drop=q.y+max(0.,b.reach.z);
+        if drop<=0.{continue;}
+        let outside=max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.));
+        if dot(outside,outside)>=b.size.w*b.size.w{continue;}
+        let press=b.base.w*(1.-smoothstep(0.,b.size.w,length(outside)))*min(1.,weight*b.reach.y);
+        let up=bend_up(b.turn);
+        let distance=drop*press;
+        if !outward{p-=up*distance;continue;}
+        let radial=d-up*q.y;
+        // A rounded centre prevents a leaf from snapping through 180
+        // degrees as the foot passes. Tips yield more than the lower stem.
+        let soft=.32*min(b.size.x,b.size.z);
+        let side=radial*inverseSqrt(dot(radial,radial)+soft*soft);
+        let curve=(-b.reach.z)*(.43+.57*sqrt(weight));
+        let influence=distance*distance;
+        sweep+=(side*curve-up)*(distance*influence);
+        total+=influence;
     }
+    if total>0.{p+=sweep/total;}
     return p;
 }
 
@@ -366,8 +390,8 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
     var world = swayed;
     var before = swayed;
     if mode > 1.5 && (u.bend.x | u.bend.y) != 0u {
-        world = tuft_press(swayed, blade_h * blade_h, 0u, u.bend.x);
-        before = tuft_press(swayed, blade_h * blade_h, 64u, u.bend.y);
+        world = foliage_press(swayed, blade_h * blade_h, 0u, u.bend.x);
+        before = foliage_press(swayed, blade_h * blade_h, 64u, u.bend.y);
     }
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
     var v: V;

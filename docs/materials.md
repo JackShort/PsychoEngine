@@ -573,11 +573,12 @@ The volume is a box. Its position is the centre of its underside and it reaches 
 | `rotation` | `[0,0,0,1]` | Unit quaternion that turns the box in the entity's space. A model whose up is +Z takes `[0.7071068,0,0,0.7071068]` |
 | `edge` | 0.15 | Metres outside the box over which the press fades out. Leaves farther out do not move |
 | `strength` | 1 | Share of the way down |
+| `splay` | 0 | Outward sweep as a share of the drop, from 0 to 1. Try 0.72 on a shoe. Moving volumes with splay leave a short trail that recovers over `easeOut` |
 | `flex` | 0.1 | Bend weight from which a leaf goes all the way down. Lighter weights move in proportion. Lower it if stiff lower leaves still show |
 | `easeIn`, `easeOut` | 0.2, 0.5 | Seconds to press down and to rise. Leaves can cross an object until `easeIn` has passed, so shorten it for one that lands fast |
 | `active` | true | `false` lets the leaves rise and keeps the volume |
 
-The volume follows the nearest actor at or above its entity. While that actor is hidden the leaves rise where it last stood. An authored volume starts fully pressed, so nothing moves as a level opens.
+The volume follows the nearest actor at or above its entity. When an actor disappears the leaves rise where it last stood. An enabled body can still press with its own mesh hidden, for example a foot below a skinned character. Disable the body to release it. An authored volume starts fully pressed, so nothing moves as a level opens.
 
 PsychoScript adds, changes and removes volumes with `bends`. An authored volume has its entity's ID.
 

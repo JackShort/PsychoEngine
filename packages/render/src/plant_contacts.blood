@@ -1,0 +1,94 @@
+/// Sample on the same tick boundary as the colliders. The world owns the
+/// history. A renderer may draw the same tick any number of times.
+namespace pe_render
+
+@budget(max_heap_allocs: 0)
+priv fn plant_sample(v: world.PlantVolume, e: world.PlantPress, before: world.PlantPose, key: u64, alpha: f32) -> BendSample {
+    let row = GameBend {
+        at: e.pose.at, turn: e.pose.turn, last_at: before.at, last_turn: before.turn
+        size: v.size, edge: v.edge, flex: v.flex, strength: v.strength
+        level: e.level, last_level: e.previous
+    }
+    let sample = row.sample(alpha)
+    sample.key = key
+    sample.splay = v.splay
+    if v.splay > 0.0f32 {
+        // The simulation has already integrated the spring. Only interpolate.
+        let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+        sample.press = (e.previous + (e.level - e.previous) * t) * v.strength
+    }
+    sample
+}
+
+pub fn PictureAir.sample_plants(mut air: PictureAir, a: world.Arcade, alpha: f32) {
+    air.bends.clear()
+    for i in 0u64..a.plant_bends.len() {
+        let t: view world.PlantTrack = a.plant_bends[i]
+        if t.press.level > 0.0f32 || t.press.previous > 0.0f32 {
+            air.bends.push(plant_sample(t.volume, t.press, t.before, t.key, alpha))
+        }
+        for k in 0u64..3u64 {
+            let e = t.trail[k]
+            if e.level > 0.0f32 || e.previous > 0.0f32 {
+                air.bends.push(plant_sample(t.volume, e, e.pose, t.key + (k + 1u64) * 2u64, alpha))
+            }
+        }
+    }
+}
+
+/// The fragment shader checks for disocclusion on *every* surface. A
+/// conservative sphere around the moving volumes avoids a row scan for
+/// the rest of the picture, including the sky and distant ground. Use a
+/// row centre as the origin so floating origin shifts change no radius.
+priv fn stir_reach(rows: [BendRow], center: pe_math.Vec3) -> f32 {
+    let far = 0.0f32
+    for r in rows {
+        if r.reach.w <= 0.0f32 { continue }
+        let radius = std.f32.sqrt(r.reach.x) + 0.351f32
+        far = pe_math.f32_max(far, r.base.truncate().distance(center) + radius)
+    }
+    far
+}
+
+fn FoliageBends.near_motion(b: FoliageBends, mut f: FrameBlock) {
+    let bits = b.stirred[0u64] | b.stirred[1u64]
+    if bits == 0u32 { return }
+    let center = if b.rows.is_empty() { b.last[0u64].base.truncate() } else { b.rows[0u64].base.truncate() }
+    let far = pe_math.f32_max(stir_reach(b.rows, center), stir_reach(b.last, center))
+    f.word(OFF_FRAME_BEND_HDR + 8u64, bits)
+    f.float(OFF_FRAME_BEND_HDR + 12u64, far * far)
+}
+
+priv fn include_plants(mut b: PieceBounds, rows: [BendRow]) {
+    for r in rows {
+        let span = pe_math.Vec3.splat(std.f32.sqrt(r.reach.x))
+        b.join(PieceBounds { lo: r.base.truncate().sub(span), hi: r.base.truncate().add(span) })
+    }
+}
+
+/// Feed exactly the GPU selection to the culler and retained shadow keys.
+/// Static pieces away from all presses can skip the vertex loop. Check both
+/// frames so that the last lifted leaf still gets a valid motion vector.
+fn ListFrame.plants(mut frame: ListFrame, b: FoliageBends) {
+    frame.bends.clear()
+    frame.previous_plants.clear()
+    frame.bends_moving = b.moving
+    frame.plant_region = .None
+    if b.rows.is_empty() && b.last.is_empty() { return }
+    let envelope = PieceBounds {}
+    include_plants(mut envelope, b.rows)
+    include_plants(mut envelope, b.last)
+    frame.plant_region = .Some(envelope)
+    // The last affected shadow must be invalidated on the first picture
+    // without that contact. The previous sphere alone is enough.
+    if b.moving {
+        for r in b.last { frame.previous_plants.push(r.base.truncate().extend(r.reach.x)) }
+    }
+    for r in b.rows { frame.bends.push(PlantBend { base: r.base, turn: r.turn, size: r.size, reach: r.reach }) }
+}
+
+@budget(max_heap_allocs: 0)
+fn outside_plants(envelope: Option<PieceBounds>, b: PieceBounds) -> bool {
+    let .Some(q) = envelope else { return false }
+    b.hi.x < q.lo.x || b.lo.x > q.hi.x || b.hi.y < q.lo.y || b.lo.y > q.hi.y || b.hi.z < q.lo.z || b.lo.z > q.hi.z
+}

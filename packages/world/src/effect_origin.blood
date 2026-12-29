@@ -1,0 +1,35 @@
+/// A game may repeat the same scenery and translate its own moving bodies.
+/// This offset carries transient effects only. It does not move the scene,
+/// edit physics, trigger cell admission, or change any streaming addresses.
+namespace world
+
+/// Add this to a local point for playback in the opening coordinate frame.
+/// Automatic cells and manual shifts each contribute their own displacement.
+pub fn Arcade.effect_frame(a: Arcade) -> [f64; 3] {
+    let by = if a.runtime.levels is .Some(lv) { lv.frame_shift } else { [0.0f64; 3] }
+    let extra = a.runtime.effect_origin
+    if extra == [0.0f32; 3] { return by }
+    for i in 0u64..3u64 { by[i] += extra[i].to_f64() }
+    by
+}
+
+fn effect_displacement(before: [f32; 3], after: [f32; 3]) -> [f32; 3] {
+    [before[0] - after[0], before[1] - after[1], before[2] - after[2]]
+}
+
+/// Existing local effects follow the actor translation. New effects on this
+/// tick are already in the new frame. Particle history joins after commit.
+fn Arcade.apply_effect_origin(mut a: Arcade, origin: [f32; 3], tick: u32, mut events: Vec<SimEvent>) {
+    let old = a.runtime.effect_origin
+    if old == origin { return }
+    let by = effect_displacement(old, origin)
+    for i in 0u64..3u64 { a.wishes.effect_motion[i] += by[i] }
+    let exact = [0.0f64; 3]
+    for i in 0u64..3u64 { exact[i] = old[i].to_f64() - origin[i].to_f64() }
+    // Cursors may emit at the start of the tick, before the script runs.
+    move_sound_events(tick, mut events, exact)
+    a.shift_sound_sources(by, exact)
+    a.runtime.shift_decals(by)
+    for i in 0u64..a.runtime.bends.len() { pe_plugin.shift_place(mut a.runtime.bends[i].center, by) }
+    a.runtime.effect_origin = origin
+}

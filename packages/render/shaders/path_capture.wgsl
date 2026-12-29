@@ -227,7 +227,7 @@ fn capture_copies(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         }
         var o:Varying;
         o.p=centre.xyz+pt_field_turn(copy[1],local);
-        if plant{for(var i=0u;i<min(f.bend.x,8u);i++){o.p=foliage_press(o.p,tip*tip,f.bends[i]);}}
+        if plant{o.p=foliage_press(o.p,tip*tip,0u,f.bend.x);}
         o.n=pt_field_turn(copy[1],normalize(pt_field_vector(a+3u)/max(half.xyz,vec3f(.001))));
         o.albedo=vec4f(color,abs(finish.w));
         o.vertex_mask=tip;

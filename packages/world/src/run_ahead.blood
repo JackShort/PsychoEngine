@@ -55,6 +55,7 @@ priv struct ParkedTables {
     pose_body_places: Vec<u32> = []
     history: Option<EmitterHistory> = .None
     decals: Vec<RuntimeDecal> = []
+    plant_bends: Vec<PlantTrack> = []
 }
 
 priv fn Arcade.park_immutable(
@@ -63,6 +64,7 @@ priv fn Arcade.park_immutable(
 ) -> ParkedTables {
     let parked = ParkedTables { decals: a.runtime.park_decals(decal_base) }
     if level_tables {
+        parked.plant_bends = std.mem.take(mut a.plant_bends)
         parked.terrain = .Some(std.mem.replace(mut a.terrain, Terrain.default()))
         parked.sound_sources = .Some(std.mem.replace(mut a.sound_sources, SoundSources.none()))
         parked.hierarchy = std.mem.take(mut a.hierarchy)
@@ -98,6 +100,7 @@ priv fn Arcade.park_immutable(
 }
 
 priv fn Arcade.restore_immutable(mut a: Arcade, move parked: ParkedTables) {
+    if !parked.plant_bends.is_empty() { a.plant_bends = move parked.plant_bends }
     if !parked.decals.is_empty() { a.runtime.decals = move parked.decals }
     if move parked.terrain is .Some(t) { a.terrain = move t }
     if move parked.sound_sources is .Some(s) { a.sound_sources = move s }
@@ -675,6 +678,13 @@ priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet + std.Storable>(
     }
     r.paused_error = .None
     commit.state.play.physics.receive_meshes(mut r.state.play.physics)
+    // Rebuild only the accepted tick from the committed pose delta. No
+    // per-worker heap copy or publication for the contact histories.
+    if commit.level_tables {
+        std.mem.swap(mut commit.state.play.plant_bends, mut r.state.play.plant_bends)
+        commit.state.play.plant_origin = r.state.play.plant_origin
+        commit.state.play.advance_plant_bends()
+    }
     if move commit.emitter_step is .Some(estep) {
         if std.mem.take(mut r.state.play.history) is .Some(h) {
             let _ = h.apply_step(move estep)

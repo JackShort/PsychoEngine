@@ -141,6 +141,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
   if f.bend.x==0u||(place.control.y&2u)==0u{return box;}
   var low=box.mid-box.extent;
   var high=box.mid+box.extent;
+  var sweep=0.;
   for(var i=0u;i<min(f.bend.x,64u);i++){
     let b=f.bends[i];
     // Each volume acts on what the ones before it left, as in the vertex shader.
@@ -148,6 +149,14 @@ fn pressed_box(box:Box,place:Placement)->Box{
     if dot(gap,gap)>b.reach.x{continue;}
     let q=b.turn;
     let up=vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+    if b.reach.z<0.{
+      // All samples of a pressure trail share the unpressed position.
+      // Match sweep_radius in bend_rows.blood.
+      let top=dot(box.mid-b.base.xyz,up)+dot(abs(up),box.extent);
+      let distance=clamp(top,0.,b.size.y+b.size.w)*b.base.w;
+      sweep=max(sweep,distance*sqrt(1.+b.reach.z*b.reach.z));
+      continue;
+    }
     let top=dot(.5*(low+high)-b.base.xyz,up)+dot(abs(up),.5*(high-low));
     let drop=min(top,b.size.y+b.size.w)+b.reach.z;
     if drop<=0.{continue;}
@@ -155,7 +164,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
     low+=min(shift,vec3f(0.));
     high+=max(shift,vec3f(0.));
   }
-  return Box(.5*(low+high),.5*(high-low));
+  return Box(.5*(low+high),.5*(high-low)+vec3f(sweep));
 }
 fn intersects(box:Box)->bool{
   // Support of each homogeneous clip plane over the world bounding box.

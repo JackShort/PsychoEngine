@@ -14,7 +14,7 @@ priv struct RawCorner {
     weights:[u8;4]
 }
 
-priv fn mesh_materials(args:std.json.Value)->kernel.Model fails {pe_plugin.PluginError} {
+priv fn mesh_materials(args:std.json.Value,mut winds:Vec<Option<MeshWind>>)->kernel.Model fails {pe_plugin.PluginError} {
     let materials=Vec.new<recipe.DocMaterial>()
     if args.get_view("materials") is .Some(.List{items}) {
         for i in 0..items.len() {
@@ -28,12 +28,13 @@ priv fn mesh_materials(args:std.json.Value)->kernel.Model fails {pe_plugin.Plugi
             for k in 0..keys.len() {
                 let key=keys[k].clone()
                 if key=="name" || key=="preset" || key=="shading" || key=="anisotropy" || key=="shared" {whole.put(key,values[k])}
-                else if key!="settings" {settings.put(key,values[k])}
+                else if key!="settings" && key!="wind" {settings.put(key,values[k])}
             }
             whole.raw("settings",settings.text())
             let mat=std.json.decode<recipe.DocMaterial>(whole.text()) catch {_=>fail mesh_bad("Invalid material at materials[$i].")}
             if mat.name.is_empty() {fail mesh_bad("materials[$i] needs a name.")}
             kernel.check_material(mat) catch {e=>fail explained(e)}
+            winds.push(mesh_wind(m,i,mat)?)
             materials.push(move mat)
         }
     }
@@ -184,7 +185,8 @@ priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bone
 }
 
 priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(MeshSet,Vec<str>) fails {pe_plugin.PluginError} {
-    let source=mesh_materials(args)?
+    let winds=Vec.new<Option<MeshWind>>()
+    let source=mesh_materials(args,mut winds)?
     let uv=text_arg(args,"uv")
     let bones=if args.get_view("joints") is .Some(.List{items}) {items.len()} else {0u64}
     let pieces=Vec.new<MeshPiece>()
@@ -205,6 +207,7 @@ priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(Mes
         }
         _=>fail pe_plugin.refused("mesh_required","Give either mesh or pieces.","{\"fix\":\"mesh: {positions: [0,0,0, 1,0,0, 0,1,0], triangles: [0,1,2]}\"}")
     }
+    mesh_sway(winds,mut pieces)?
     if bones>0 && args.get_view("joints") is .Some(.List{items}) {
         let base=rig.nodes.len()
         let joints=Vec.with_capacity<u64>(bones)

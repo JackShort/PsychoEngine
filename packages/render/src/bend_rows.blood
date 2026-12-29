@@ -19,6 +19,10 @@ priv const BEND_FULL: f32 = 0.01f32
 /// A volume as it presses at one moment.
 @derive(Copy)
 pub struct BendSample {
+    /// Stable key of a moving component, zero for a still scene.
+    pub key: u64 = 0u64
+    /// Lateral sweep as a share of the drop. Zero presses straight down.
+    pub splay: f32 = 0.0f32
     /// Centre of the underside
     pub at: pe_math.Vec3
     pub turn: pe_math.Quat = pe_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
@@ -104,7 +108,7 @@ pub struct BendRow {
     /// Half width, height, half length and the soft edge outside them
     pub size: pe_math.Vec4 = pe_math.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
     /// Squared distance from the base that the volume reaches, one over the weight that bends
-    /// fully, clearance, and from 0 to 1 how much the row moved
+    /// fully, clearance (negative for outward sweep), and how much the row moved
     pub reach: pe_math.Vec4 = pe_math.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
 }
 
@@ -114,7 +118,7 @@ priv fn bend_row(s: BendSample) -> BendRow {
     let half = half_size(s)
     BendRow {
         base: s.at.extend(s.press), turn: pe_math.Vec4.from_array(s.turn.to_array()), size: half.extend(s.edge)
-        reach: pe_math.vec4(half.add(pe_math.Vec3.splat(s.edge)).length_squared(), 1.0f32 / s.flex, BEND_CLEARANCE, 0.0f32)
+        reach: pe_math.vec4(half.add(pe_math.Vec3.splat(s.edge)).length_squared(), 1.0f32 / s.flex, if s.splay > 0.0f32 { -s.splay } else { BEND_CLEARANCE }, 0.0f32)
     }
 }
 
@@ -186,7 +190,10 @@ pub fn FoliageBends.load(mut b: FoliageBends, mut f: FrameBlock, game: [GameBend
 /// The same for the volumes of a scene that no game runs in.
 pub fn FoliageBends.load_still(mut b: FoliageBends, mut f: FrameBlock, scene: [BendSample], reset: bool) {
     b.turn()
-    for i in 0u64..scene.len() { b.offer((i + 1u64) << 1u64, i, scene[i]) }
+    for i in 0u64..scene.len() {
+        let key = if scene[i].key == 0u64 { (i + 1u64) << 1u64 } else { scene[i].key }
+        b.offer(key, i, scene[i])
+    }
     b.settle(mut f, reset)
 }
 
@@ -227,6 +234,10 @@ priv fn FoliageBends.settle(mut b: FoliageBends, mut f: FrameBlock, reset: bool)
     for i in 0u64..std.num.min(b.rows.len(), b.last.len()) {
         if !alike_bends(b.rows[i], b.last[i]) { b.moving = true }
     }
+    b.write(mut f)
+}
+
+fn FoliageBends.write(b: FoliageBends, mut f: FrameBlock) {
     f.words(OFF_FRAME_BEND_HDR, [b.rows.len().to_u32(), b.last.len().to_u32(), b.stirred[0u64], b.stirred[1u64]])
     write_bends(mut f, OFF_FRAME_BENDS, b.rows)
     write_bends(mut f, OFF_FRAME_BENDS + BEND_ROWS * 64u64, b.last)
@@ -294,11 +305,26 @@ pub fn bends_reach(rows: [BendRow], lo: pe_math.Vec3, hi: pe_math.Vec3) -> bool 
     false
 }
 
+/// Outward pushes are evaluated from the same swayed position and
+/// blended, so the largest radius bounds the entire trail. Adding every
+/// footprint instead would make a resting cluster grow with each step.
+@budget(max_heap_allocs: 0)
+fn sweep_radius(base: pe_math.Vec4, turn: pe_math.Vec4, size: pe_math.Vec4, reach: pe_math.Vec4, lo: pe_math.Vec3, hi: pe_math.Vec3) -> f32 {
+    let up = pe_math.Quat.from_array(turn.to_array()).mul_vec3(pe_math.Vec3.unit_y())
+    let top = lo.add(hi).scale(0.5f32).sub(base.truncate()).dot(up) + up.abs().dot(hi.sub(lo).scale(0.5f32))
+    pe_math.f32_clamp(top, 0.0f32, size.y + size.w) * base.w * std.f32.sqrt(1.0f32 + reach.z * reach.z)
+}
+
 /// Grows a box by as far as the rows can press anything inside it. `pressed_box` in
 /// `refinement.wgsl` does the same for clusters.
 pub fn bend_box(rows: [BendRow], lo: pe_math.Vec3, hi: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
     let (a, b) = (lo, hi)
+    let sweep = 0.0f32
     for r in rows {
+        if r.reach.z < 0.0f32 {
+            if bend_touches(r, lo, hi) { sweep = pe_math.f32_max(sweep, sweep_radius(r.base, r.turn, r.size, r.reach, lo, hi)) }
+            continue
+        }
         // Each volume acts on what the ones before it left.
         if !bend_touches(r, a, b) { continue }
         let up = pe_math.Quat.from_array(r.turn.to_array()).mul_vec3(pe_math.Vec3.unit_y())
@@ -309,5 +335,6 @@ pub fn bend_box(rows: [BendRow], lo: pe_math.Vec3, hi: pe_math.Vec3) -> (pe_math
         a = a.add(shift.min(pe_math.Vec3.zero()))
         b = b.add(shift.max(pe_math.Vec3.zero()))
     }
+    if sweep > 0.0f32 { return (a.sub(pe_math.Vec3.splat(sweep)), b.add(pe_math.Vec3.splat(sweep))) }
     (a, b)
 }

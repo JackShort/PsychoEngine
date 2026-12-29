@@ -49,6 +49,8 @@ pub struct ListFrame {
     pub wind_clock: f32 = 0.0f32
     pub bends: Vec<PlantBend>
     pub bends_moving: bool = false
+    plant_region: Option<PieceBounds> = .None
+    previous_plants: Vec<pe_math.Vec4> = []
     pub seconds: f32 = 0.0f32
     /// After a cut in the view nothing has a history.
     pub reset: bool = false
@@ -1912,6 +1914,10 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
     let words = slot_words(paint.texture ?? NO_TEXTURE, paint.glow_map, paint.bits, sent.morph, paint.custom[2u64])
     let custom = paint.custom
     custom[2u64] = words[2u64] | (if info.decals { 0u32 } else { ROW_NO_DECALS }) | (if piece.one_joint { ROW_ONE_JOINT } else { 0u32 })
+    if paint.wind && ((paint.bits >> 25u32) & 15u32) == 0u32 && piece.wind is .Some(w) && w.flutter > 0.0f32 {
+        let fine = pe_math.f32_clamp(std.f32.round(w.flutter * 7500.0f32), 1.0f32, 127.0f32).to_u32()
+        custom[2u64] |= fine << ROW_FINE_FLUTTER
+    }
     let wear = paint.worn(state.wear)
     let rows = if hoist_skin {
         match skin_rows {
@@ -1963,6 +1969,7 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
         }
         h.half_word(out.row.refs[2u64])
         h.half_word((custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32)
+        if paint.wind && (custom[2u64] & 0x7f00u32) != 0u32 { h.half_word(custom[2u64] & 0x7f00u32) }
         if now.broken { h.word(state.pieces ?? 0u64) } else if pose != 0u64 { h.word(pose) }
         if paint.slab != 0u32 { h.half_word(paint.slab) }
         h.float(opacity * shade)
@@ -2273,8 +2280,18 @@ priv fn ActorLists.piece_fields(mut l: ActorLists, f: ListFrame, who: PieceOwner
     l.has_wind = l.has_wind || made.wind
     let wind_moving = made.wind && f.wind != 0.0f32
     let bent = false
-    if made.wind { for k in 0u64..f.bends.len() { bent = bent || f.bends[k].touches(reach.lo, reach.hi) } }
+    if made.wind && !outside_plants(f.plant_region, reach) {
+        for r in f.bends { if r.touches(reach.lo, reach.hi) { bent = true; break } }
+        if !bent {
+            for old in f.previous_plants {
+                let at = old.truncate()
+                if at.max(reach.lo).min(reach.hi).distance_squared(at) <= old.w { bent = true; break }
+            }
+        }
+    }
     let skinned = model.pieces[i].skinned
+    let unpressed = made.wind && !skinned && sent.morph == 0u32 && !sent.simulated && sent.place == sent.old
+        && !bent && f.plant_region is .Some(_)
     let bends = skinned && now.rigged
     let moving = sent.place != sent.old || bends || (now.dynamic && now.broken) || sent.morph != 0u32 || sent.simulated || wind_moving || made.bulges
     let glow = made.row.glow
@@ -2288,6 +2305,7 @@ priv fn ActorLists.piece_fields(mut l: ActorLists, f: ListFrame, who: PieceOwner
         {
             l.ordinary_slot(f, slot, b, reach, made, sorted_at(away, who.sort_offset), info.high, made.row)
             let row_idx = l.objects.len() - 1u64
+            if unpressed { l.objects[row_idx].custom[2u64] |= ROW_NO_PRESS }
             if live_glow { l.objects[row_idx].response[1u64] += ROW_LIVE_GLOW }
             l.objects[row_idx].previous = if sent.place == sent.old { l.objects[row_idx].current } else { place_rows(sent.old) }
             if skinned { l.stats.skinned += 1u32 }
@@ -2308,6 +2326,7 @@ priv fn ActorLists.piece_fields(mut l: ActorLists, f: ListFrame, who: PieceOwner
     let object = slot
     l.objects.push(made.row)
     l.object_slots.push(slot)
+    if unpressed { l.objects[row_idx].custom[2u64] |= ROW_NO_PRESS }
     if live_glow { l.objects[row_idx].response[1u64] += ROW_LIVE_GLOW }
     l.objects[row_idx].previous = if sent.place == sent.old { l.objects[row_idx].current } else { place_rows(sent.old) }
     if lit { l.objects[row_idx].custom[3u64] = made.light }

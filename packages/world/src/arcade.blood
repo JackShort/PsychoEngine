@@ -106,6 +106,11 @@ pub struct Arcade {
     /// Presentation data derived from the live plugin. Excluded from the simulation digest.
     pub water_records: Vec<u8> = []
     pub history: Option<EmitterHistory> = .None
+    /// Fixed-tick pressure and release samples, included in seek points.
+    pub plant_bends: Vec<PlantTrack> = []
+    /// Coordinate frame of the last accepted plant samples. A new script
+    /// origin can arrive before a tick has committed its physics and poses.
+    plant_origin: [f32; 3] = [0.0f32; 3]
     pub weather: TickWeather
     /// Authored media and ephemeris inputs in the opening frame.
     pub atmosphere: Atmosphere = Atmosphere {}
@@ -241,6 +246,9 @@ fn Arcade.clone_for_restore(a: Arcade) -> Arcade {
 fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
     if lend_actors { a.runtime.new_actor_materials.clear() }
     let next = a.tick_checkpoint(false, lend_actors, lend_bodies, false, false, lend_actors, lend_actors)
+    // In a fixed level only the final infallible step touches these rows.
+    // A streaming tick keeps the independent copy for atomic level changes.
+    if a.runtime.levels is .None { std.mem.swap(mut next.plant_bends, mut a.plant_bends) }
     if lend_actors {
         std.mem.swap(mut next.sdk.actors, mut a.sdk.actors)
         std.mem.swap(mut next.sdk.undo, mut a.sdk.undo)
@@ -269,6 +277,7 @@ fn Arcade.swap_motion_tables(mut a: Arcade, mut other: Arcade) {
 }
 
 fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
+    if a.runtime.levels is .None { std.mem.swap(mut next.plant_bends, mut a.plant_bends) }
     if next.sdk.undo.active {
         next.swap_motion_tables(mut a)
         let previous = next.runtime.previous_actor_materials
@@ -292,6 +301,8 @@ fn Arcade.tick_checkpoint(
 ) -> Arcade {
     let lend_motion = omit_motion || (!ready && lend_actors)
     Arcade {
+        plant_bends: if ready || a.runtime.levels is .Some(_) { a.plant_bends.clone() } else { [] }
+        plant_origin: a.plant_origin
         physics: a.physics.copy_physics(ready, lend_bodies, forward_meshes, forward_meshes, skip_motion)
         terrain: a.terrain.clone_terrain()
         water_y: a.water_y
@@ -1041,6 +1052,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     a.day_cycle = project.game.environment.day_cycle
     a.sdk_on = setup.enabled
     a.poses = Poses.of(move names, move poses)
+    a.open_plant_bends(project, indices)?
     a.open_emitters(project, indices, 0u32)
     a.locals = move locals
     if !a.locals.is_empty() { a.locals_revision += 1u64 }
@@ -1190,6 +1202,10 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     }
     if a.sdk_on { append_arcade_sdk_snapshot(a, mut jb) }
     if a.history is .Some(history) { append_arcade_trails_snapshot(history, mut jb) }
+    if a.runtime.effect_origin != [0.0f32; 3] {
+        jb.push_raw(",\"effectOrigin\":")
+        jb.push_f32_3(a.runtime.effect_origin)
+    }
     if !a.runtime.decals.is_empty() || a.runtime.decal_serial != 0u32 { a.runtime.append_decals(mut jb) }
     let clock_cp = if a.runtime.sound_rt.scheduled is .Some(_) { a.runtime.sound_rt.clock_checkpoint() } else { "" }
     if !a.plugin_answers.is_empty() || !checkpoint.is_empty() || !clock_cp.is_empty() {
@@ -2812,6 +2828,7 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     if !physics_locked { PluginSet.run(mut plugins, .PostPhysics, physics_at, a.terrain, mut a.physics, mut a.poses)? }
     a.physics.step_rate = 1.0f32
     a.advance_cells(tick, mut events)?
+    a.advance_plant_bends()
     a.runtime.note_cuts(tick, a.camera.cut)
     a.effects.end_tick()
     .Ok(())
@@ -3041,6 +3058,7 @@ pub fn Arcade.switch_level(
     if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
     a.poses = Poses.of(move names, move poses)
     a.poses.jumped()
+    a.open_plant_bends(project, indices)?
     a.open_emitters(project, indices, tick)
     a.locals = move locals
     a.locals_revision += 1u64
@@ -3217,22 +3235,8 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
             a.sdk.editing_actor(ai)
             a.sdk.actors[ai].translation = [t[0u64] - dx, t[1u64] - dy, t[2u64] - dz]
         }
-        for i in 0u64..a.named_sounds.voices.len() {
-            if a.named_sounds.voices[i].at is .Some(position) {
-                let at = position
-                pe_plugin.shift_place(mut at, [-dx, -dy, -dz])
-                a.named_sounds.voices[i].at = .Some(at)
-            }
-        }
-        a.runtime.sound_rt.shift_waiting([-shift.x, -shift.y, -shift.z])
-        let sound_ids = a.runtime.sound_rt.active_positions.keys_cloned()
-        for id in sound_ids {
-            if a.runtime.sound_rt.active_positions.remove(id) is .Some(position) {
-                let p = position
-                pe_plugin.shift_place(mut p, [-dx, -dy, -dz])
-                let _ = a.runtime.sound_rt.active_positions.insert(id.clone(), p)
-            }
-        }
+        a.shift_sound_sources([-dx, -dy, -dz], [-shift.x, -shift.y, -shift.z])
+        a.shift_plant_bends(pe_math.vec3(-dx, -dy, -dz))
         for i in 0u64..a.runtime.bends.len() {
             pe_plugin.shift_place(mut a.runtime.bends[i].center, [-dx, -dy, -dz])
         }

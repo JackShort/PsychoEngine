@@ -18,7 +18,7 @@ fn script_fault(why: str) -> ScriptFault { ScriptFault { why: why.clone() } }
 ///   together. See [[script_field_kind]] for where the value is. With `ROW_NULL` it goes back to the project's.
 ///   The place, turn and size of an actor that belongs to another one are seen from that one.
 /// - `OP_DESTROY`: `target` left the world. The rows that hide it came before.
-/// - `OP_PUT`: `field` names the area. `PUT_PHYSICS_TIME_SCALE` uses `at[0]`, other areas use JSON in `data`.
+/// - `OP_PUT`: `field` names the area. `PUT_PHYSICS_TIME_SCALE` and `PUT_EFFECT_ORIGIN` use `at`. Others use JSON in `data`.
 /// - `OP_JOINT`: the change of the joint `key`, or `null` to remove it. One row for a joint.
 /// - `OP_EVENT`: `key` is the kind and `data` the detail. `OP_SOUND`: `data` is the sound.
 /// - `OP_NPC`: `key` is `write`, `forget`, `share`, `decisions`, `claims`, `releases` or `sounds`.
@@ -136,6 +136,7 @@ pub struct ScriptCommit {
     joints: pe_codec.SortedMap<u32>
     puts: Vec<str>
     physics_time_scale: Option<f32> = .None
+    effect_origin: Option<[f32; 3]> = .None
     finished: bool
     /// Components came or went.
     changed: bool
@@ -178,6 +179,7 @@ priv fn ScriptCommit.clear(mut c: ScriptCommit, tick: u32) {
     c.born.clear()
     c.others.clear()
     c.physics_time_scale = .None
+    c.effect_origin = .None
     if c.joints.len() > 0u64 { c.joints = pe_codec.SortedMap.new<u32>() }
     for i in 0u64..c.puts.len() { if c.puts[i].len() > 0u64 { c.puts[i] = "" } }
     c.finished = false
@@ -564,6 +566,17 @@ fn ScriptCommit.apply<W: ScriptWorld>(mut c: ScriptCommit, plan: ScriptPlan, mut
 priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: ScriptStore, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
     if r.op == pe.OP_PUT {
         if r.field >= pe.PUT_COUNT { fail script_fault("unknown output ${r.field}") }
+        if r.field == pe.PUT_EFFECT_ORIGIN {
+            if owner != OWNER_WORLD || input.reload || r.flags != pe.ROW_DIRECT || r.data.from != r.data.to {
+                fail script_fault("effectOrigin requires a numeric world step output")
+            }
+            plan.carries("effectOrigin")?
+            let at = [r.at[0], r.at[1], r.at[2]]
+            // Leave room to subtract two opposite offsets and add the result to local positions.
+            if !bounded3(at, std.f32.MAX / 4.0f32) { fail script_fault("effectOrigin requires three finite coordinates") }
+            c.effect_origin = .Some(at)
+            return
+        }
         if r.field == pe.PUT_PHYSICS_TIME_SCALE {
             if owner != OWNER_WORLD || input.reload || r.flags != pe.ROW_DIRECT || r.data.from != r.data.to {
                 fail script_fault("physicsTimeScale requires a numeric world step output")
@@ -1134,6 +1147,13 @@ fn ScriptCommit.finish(mut c: ScriptCommit, plan: ScriptPlan) -> ScriptChanges {
             gone.op = pe.OP_DESTROY
             rows.push(gone)
         }
+    }
+    // Translate existing history before applying this tick's decals and sounds.
+    if c.effect_origin is .Some(origin) {
+        let row = set_row(pe.Id.none(), pe.PUT_EFFECT_ORIGIN)
+        row.op = pe.OP_PUT
+        row.at = [origin[0], origin[1], origin[2], 0.0f32]
+        rows.push(row)
     }
     for i in 0u64..c.puts.len() {
         if c.puts[i].len() == 0u64 { continue }

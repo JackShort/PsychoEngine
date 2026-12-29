@@ -154,6 +154,7 @@ pub struct TickWishes {
     expressions: Vec<NamedWeight> = []
     priv places: std.Map<u64, u64>
     priv camera: Option<Lens>
+    effect_motion: [f32; 3] = [0.0f32; 3]
     physics_time_scale: f32 = 1.0f32
 }
 
@@ -169,6 +170,7 @@ pub fn TickWishes.new() -> TickWishes {
 pub fn TickWishes.clone_wishes(w: TickWishes) -> TickWishes {
     let out = TickWishes.new()
     out.camera = w.camera
+    out.effect_motion = w.effect_motion
     out.physics_time_scale = w.physics_time_scale
     out.expressions = w.expressions.clone()
     for i in 0u64..w.actors.len() { out.add(w.actors[i], w.changes[i].clone_change()) }
@@ -207,7 +209,25 @@ pub fn Arcade.wish_camera(mut a: Arcade, lens: Lens) -> Result<(), str> {
 fn Arcade.carry_out_camera(mut a: Arcade) {
     a.previous_camera = a.camera
     a.camera.cut = false
-    if !a.runtime.frozen("camera") && a.wishes.camera is .Some(lens) { a.camera = lens }
+    if !a.runtime.frozen("camera") && a.wishes.camera is .Some(lens) {
+        a.camera = lens
+        let by = a.wishes.effect_motion
+        if lens.cut || by == [0.0f32; 3] { return }
+        // A script may carry its own camera across a change of effect origin.
+        // Only the old lens still belongs to the previous frame. A world-fixed
+        // camera, or a camera with an explicit cut, needs no compensation.
+        let delta = pe_math.Vec3.from_array(lens.eye).sub(pe_math.Vec3.from_array(a.previous_camera.eye))
+        let residual = delta.sub(pe_math.Vec3.from_array(by))
+        if residual.length_squared() >= delta.length_squared() { return }
+        for i in 0u64..3u64 {
+            a.previous_camera.eye[i] += by[i]
+            a.previous_camera.target[i] += by[i]
+        }
+        if a.previous_camera.probe_target is .Some(p) {
+            a.previous_camera.probe_target = .Some([p[0] + by[0], p[1] + by[1], p[2] + by[2]])
+        }
+        a.previous_camera.shift_subjects([-by[0], -by[1], -by[2]])
+    }
 }
 
 /// Carries out the changes of all actors in the order of their names, whoever asked first. So a

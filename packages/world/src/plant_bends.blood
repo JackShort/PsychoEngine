@@ -1,0 +1,255 @@
+/// A BendVolume is presentation state. Like the emitter history it follows
+/// accepted physics ticks, so frame rate, pause and seek never drive recovery.
+namespace world
+
+@derive(Copy)
+pub struct PlantPose {
+    pub at: pe_math.Vec3
+    pub turn: pe_math.Quat
+}
+
+@derive(Copy)
+pub struct PlantPress {
+    pub pose: PlantPose
+    pub level: f32 = 0.0f32
+    pub previous: f32 = 0.0f32
+    velocity: f32 = 0.0f32
+}
+
+@derive(Copy)
+pub struct PlantVolume {
+    pub size: pe_math.Vec3
+    pub edge: f32
+    pub flex: f32
+    pub splay: f32
+    pub strength: f32
+    pub mount: PlantPose
+    pub active: bool
+    rise: PlantRate
+    fall: PlantRate
+}
+
+@derive(Copy)
+pub struct PlantTrack {
+    pub key: u64
+    pub volume: PlantVolume
+    pub press: PlantPress
+    pub before: PlantPose
+    // A short trail of stationary presses. A fast-moving shoe must not drag
+    // the flattening across the ground or leave the last leaf stuck down.
+    pub trail: [PlantPress; 3]
+    actor: u64
+    anchor: PlantPose
+    slot: u64 = 0u64
+}
+
+@derive(Copy)
+struct PlantRate {
+    step: f32
+    frequency: f32
+    decay: f32
+}
+
+/// Eight time constants settle the spring to within 0.31 percent of its
+/// target over the specified duration. Compute the exponential only when
+/// reading the component, never in the simulation loop.
+priv fn plant_step(seconds: f32) -> PlantRate {
+    let step = if seconds <= 1.0f32 / 60.0f32 { 1.0f32 } else { 1.0f32 / (60.0f32 * seconds) }
+    let frequency = 8.0f32 * step
+    PlantRate { step, frequency, decay: pe_math.libm_exp_f32(-frequency) }
+}
+
+/// Exact one-tick integration of a critically damped spring. The leaves
+/// keep their velocity if the sole returns before the release has ended.
+/// Plain boxes keep the original Hermite easing in GameBend.sample.
+@budget(max_heap_allocs: 0)
+priv fn PlantPress.approach(mut p: PlantPress, rate: PlantRate, spring: bool, target: f32) {
+    p.previous = p.level
+    if p.level == target && p.velocity == 0.0f32 { return }
+    if rate.step >= 1.0f32 {
+        p.level = target
+        p.velocity = 0.0f32
+    } else if spring {
+        let x = p.level - target
+        let change = p.velocity + rate.frequency * x
+        let dx = (x + change) * rate.decay
+        p.velocity = (p.velocity - rate.frequency * change) * rate.decay
+        p.level = pe_math.f32_clamp(target + dx, 0.0f32, 1.0f32)
+        if std.f32.abs(dx) <= 0.0031f32 {
+            p.level = target
+            p.velocity = 0.0f32
+        }
+    } else {
+        p.level = pe_math.f32_clamp(p.level + (if target > 0.0f32 { rate.step } else { -rate.step }), 0.0f32, 1.0f32)
+    }
+}
+
+pub fn PlantVolume.read(text: str, id: str) -> Result<PlantVolume, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(text, "${id}.BendVolume", mut issues) else { return .Err("${id}.BendVolume needs an object") }
+    f.needs(["size"])
+    let size = f.triple("size", [0.0f32; 3])
+    let offset = f.triple("offset", [0.0f32; 3])
+    let turn = pe_math.Quat.from_array(f.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    for n in size {
+        if n < 0.05f32 || n > 16.0f32 { f.issue("size", "needs three lengths from 0.05 to 16 metres"); break }
+    }
+    for n in offset {
+        if std.f32.abs(n) > 100.0f32 { f.issue("offset", "needs three distances within 100 metres"); break }
+    }
+    if !turn.is_finite() || std.f32.abs(turn.length_squared() - 1.0f32) > 0.001f32 {
+        f.issue("rotation", "needs a unit quaternion")
+    }
+    let volume = PlantVolume {
+        size: pe_math.Vec3.from_array(size)
+        mount: PlantPose { at: pe_math.Vec3.from_array(offset), turn: turn.normalize_or_identity() }
+        edge: f.within("edge", 0.15f32, 0.01f32, 4.0f32)
+        strength: f.within("strength", 1.0f32, 0.0f32, 1.0f32)
+        flex: f.within("flex", 0.1f32, 0.01f32, 1.0f32)
+        splay: f.within("splay", 0.0f32, 0.0f32, 1.0f32)
+        rise: plant_step(f.within("easeIn", 0.2f32, 0.0f32, 10.0f32))
+        fall: plant_step(f.within("easeOut", 0.5f32, 0.0f32, 10.0f32))
+        active: f.flag("active", true)
+    }
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(volume)
+}
+
+/// The component is measured in metres, unaffected by visual scale.
+@budget(max_heap_allocs: 0)
+pub fn PlantPose.under(p: PlantPose, translation: [f32; 3], rotation: [f32; 4]) -> PlantPose {
+    let q = pe_math.Quat.from_array(rotation).normalize_or_identity()
+    PlantPose { at: pe_math.Vec3.from_array(translation).add(q.mul_vec3(p.at)), turn: q.mul_quat(p.turn).normalize_or_identity() }
+}
+
+priv fn plant_target(v: PlantVolume, actor: u64, sdk: SdkStore, poses: Poses, physics: Physics) -> Option<PlantPose> {
+    if !v.active || actor >= sdk.actors.len() || !sdk.actors[actor].active { return .None }
+    let id: view str = sdk.actors[actor].id
+    let .Some(place) = poses.driver_place(actor, id) else { return .None }
+    let .Some(p) = poses.val_at_view(place) else { return .None }
+    // An enabled collider can drive a separate skinned visual, with the
+    // mesh on the collider itself hidden. Pooled or disabled bodies cannot.
+    if physics.find_body_present(id) is .Some(index) {
+        if !physics.entries[index].pose.enabled { return .None }
+    } else if !p.visible { return .None }
+    .Some(v.mount.under(p.at.translation, p.at.rotation))
+}
+
+priv fn plant_key(id: str) -> u64 {
+    let n = 0xcbf2_9ce4_8422_2325u64
+    for b in std.bytes.of_str(id) { n = (n ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    // Reserve three further odd row keys for releases. Even keys are
+    // reserved for a renderer showing a still scene.
+    (n << 3u64) | 1u64
+}
+
+fn Arcade.open_plant_bends(mut a: Arcade, project: Project, indices: [u64], retain: bool = false) -> Result<(), str> {
+    let next = Vec.new<PlantTrack>()
+    let old = std.Map.new<u64, u64>()
+    if retain {
+        for i in 0u64..a.plant_bends.len() { old.insert(a.plant_bends[i].key, i) }
+    }
+    for i in indices {
+        let e: view Entity = project.scene.entities[i]
+        if !e.has_bend_volume { continue }
+        let .Some(text) = e.plugin_data.get_view("world.BendVolume") else { continue }
+        if next.len() >= 4096u64 { return .Err("A level may have at most 4096 bend volumes") }
+        let v = PlantVolume.read(text, e.id)?
+        if !v.active || v.strength <= 0.0f32 { continue }
+        let key = plant_key(e.id)
+        let actor = i
+        for _ in 0u64..project.scene.entities.len() {
+            let part: view Entity = project.scene.entities[actor]
+            if part.body is .Some(_) || part.driver is .Some(_) || part.visual is .Some(_) { break }
+            let .Some(parent) = part.parent else { break }
+            let .Some(index) = project.find_entity(parent) else { break }
+            if !a.poses.contains(parent) { break }
+            v.mount = v.mount.under(part.transform.translation, part.transform.rotation)
+            actor = index
+        }
+        let .Some(row) = a.poses.ref_of(project.scene.entities[actor].id) else { continue }
+        let owner = row.index.to_u64()
+        if old.lookup(key) is .Some(k) {
+            let held = a.plant_bends[k]
+            held.actor = owner
+            held.volume = v
+            next.push(held)
+            continue
+        }
+        let target = plant_target(v, owner, a.sdk, a.poses, a.physics)
+        let pose = target ?? v.mount
+        let level = if target is .Some(_) { 1.0f32 } else { 0.0f32 }
+        next.push(PlantTrack {
+            key, actor: owner, volume: v, anchor: pose, before: pose
+            press: PlantPress { pose, level, previous: level }
+            trail: [PlantPress { pose }; 3]
+        })
+    }
+    a.plant_bends = move next
+    if !retain { a.plant_origin = a.runtime.effect_origin }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PlantTrack.advance(mut t: PlantTrack, target: Option<PlantPose>) {
+    let v = t.volume
+    for i in 0u64..3u64 {
+        t.trail[i].approach(v.fall, v.splay > 0.0f32, 0.0f32)
+    }
+    let p = t.press.pose
+    t.before = p
+    let .Some(next) = target else {
+        t.press.approach(v.fall, v.splay > 0.0f32, 0.0f32)
+        return
+    }
+    let jump = pe_math.f32_max(v.size.x, v.size.z) * 0.5f32 + v.edge
+    let moved = next.at.distance_squared(p.at) > jump * jump
+    // One press for each third of the footprint an actor leaves. Ignore
+    // minor pose jitter and movement down into the same patch of leaves.
+    let d = next.at.sub(t.anchor.at)
+    let stride = pe_math.f32_max(0.04f32, 0.33f32 * (pe_math.f32_min(v.size.x, v.size.z) + v.edge))
+    let rising = pe_math.f32_max(0.0f32, d.y)
+    let away = d.x*d.x + d.z*d.z + rising*rising > stride*stride
+    if t.press.level > 0.0f32 && (moved || (away && v.splay > 0.0f32)) {
+        // Hold a fixed number per actor. Never replace a strong release
+        // mid-rise just because a foot was moving quickly.
+        if moved || t.trail[t.slot].level < 0.25f32 {
+            t.trail[t.slot] = PlantPress { pose: p, level: t.press.level }
+            t.trail[t.slot].approach(v.fall, v.splay > 0.0f32, 0.0f32)
+            t.slot = (t.slot + 1u64) % 3u64
+            t.anchor = next
+        }
+    }
+    if moved || t.press.level <= 0.0f32 {
+        t.before = next
+        t.anchor = next
+        t.press.level = 0.0f32
+        t.press.velocity = 0.0f32
+    } else if next.at.y < t.anchor.at.y { t.anchor.at.y = next.at.y }
+    t.press.pose = next
+    t.press.approach(v.rise, v.splay > 0.0f32, 1.0f32)
+}
+
+fn Arcade.advance_plant_bends(mut a: Arcade) {
+    // Commit the origin and the solved poses together. Until this point a
+    // rejected tick can return the original histories without undoing a shift.
+    if a.plant_origin != a.runtime.effect_origin {
+        let by = effect_displacement(a.plant_origin, a.runtime.effect_origin)
+        a.shift_plant_bends(pe_math.Vec3.from_array(by))
+        a.plant_origin = a.runtime.effect_origin
+    }
+    for i in 0u64..a.plant_bends.len() {
+        let target = plant_target(a.plant_bends[i].volume, a.plant_bends[i].actor, a.sdk, a.poses, a.physics)
+        a.plant_bends[i].advance(target)
+    }
+}
+
+fn Arcade.shift_plant_bends(mut a: Arcade, by: pe_math.Vec3) {
+    for t in mut a.plant_bends {
+        t.press.pose.at = t.press.pose.at.add(by)
+        t.before.at = t.before.at.add(by)
+        t.anchor.at = t.anchor.at.add(by)
+        for i in 0u64..3u64 { t.trail[i].pose.at = t.trail[i].pose.at.add(by) }
+    }
+}

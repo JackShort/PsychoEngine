@@ -36,16 +36,37 @@ priv fn carried_packet(text: str, by: [f64; 3]) -> str {
 /// before the focus of this tick can move the frame. Later replays and
 /// players must never reinterpret these events in another local frame.
 fn Arcade.carry_sound_events(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
-    let .Some(level) = a.runtime.levels else { return }
-    if level.frame_shift == [0.0; 3] { return }
+    move_sound_events(tick, mut events, a.effect_frame())
+}
+
+fn move_sound_events(tick: u32, mut events: Vec<SimEvent>, by: [f64; 3]) {
+    if by == [0.0; 3] { return }
     let n = events.len()
     while n != 0u64 {
         n -= 1u64
         if events[n].tick != tick { break }
         if events[n].kind == "audio" {
-            let packet = carried_packet(events[n].detail, level.frame_shift)
+            let packet = carried_packet(events[n].detail, by)
             events[n].detail = move packet
         }
+    }
+}
+
+/// Both cell streams and world scripts keep queued and named sounds in local
+/// coordinates. The mixer receives opening-frame positions on dispatch.
+fn Arcade.shift_sound_sources(mut a: Arcade, by: [f32; 3], exact: [f64; 3]) {
+    for i in 0u64..a.named_sounds.voices.len() {
+        if a.named_sounds.voices[i].at is .Some(position) {
+            let at = position
+            pe_plugin.shift_place(mut at, by)
+            a.named_sounds.voices[i].at = .Some(at)
+        }
+    }
+    a.runtime.sound_rt.shift_waiting(exact)
+    for i in 0u64..a.runtime.sound_rt.active_positions.len() {
+        a.runtime.sound_rt.active_positions.with_val_mut(i, |mut p: [f32; 3]| -> () {
+            pe_plugin.shift_place(mut p, by)
+        })
     }
 }
 

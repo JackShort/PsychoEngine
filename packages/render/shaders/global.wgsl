@@ -29,7 +29,7 @@ struct FoliageBend {
     base:vec4f,   // centre of the underside, eased strength
     turn:vec4f,   // rotation
     size:vec4f,   // half width, height, half length, soft edge outside them
-    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, motion stir heat in [0, 1]
+    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance or negative splay, motion stir heat in [0, 1]
 }
 struct Frame {
     clip: mat4x4f,
@@ -114,7 +114,7 @@ struct Frame {
     pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then legacy 4-bit stir nibbles / nonzero stir flags
+    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then motion bits and squared stir reach about the first base
     bends:array<FoliageBend,128>, // 64 for this frame, then 64 for the last one
     dims2:vec4u,                 // wide probe grid: dimensions, cell count
     grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
