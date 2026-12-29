@@ -740,6 +740,28 @@ pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
     }
 }
 
+pub fn ProjectStore.empty() -> ProjectStore {
+    ProjectStore {
+        root_label: ""
+        pieces: PieceStore.new()
+        revisions: pe_codec.SortedMap.new<Revision>()
+        revision_order: Vec.new<str>()
+        branches: pe_codec.SortedMap.new<Branch>()
+        sessions: pe_codec.SortedMap.new<Session>()
+        stages: pe_codec.SortedMap.new<StageRecord>()
+        receipts: pe_codec.SortedMap.new<IdempotencyReceipt>()
+        events: Vec.new<StoreEvent>()
+        next_seq: 1u64
+        next_token: 1u64
+        clock_tick: 1u64
+        checkout_revision: ""
+        checkout_files: pe_codec.SortedMap.new<str>()
+        saved_checkpoint: .None
+        rollback_count: 0u64
+        changed: Vec.new<ChangedRow>()
+    }
+}
+
 /// Initializes an in-memory `ProjectStore` with root commit on `main`.
 pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str) -> ProjectStore {
     let ps = PieceStore.new()
@@ -1192,6 +1214,7 @@ pub fn ProjectStore.commit_tree(
     merged: Option<str>,
     next_project: Project,
     message: str,
+    already_validated: bool = false,
 ) -> Result<Revision, EngineFault> {
     if message.len() > MAX_COMMIT_MSG_BYTES {
         return .Err(EngineFault.new("invalid_request", "commit message exceeds 400 bytes"))
@@ -1204,7 +1227,9 @@ pub fn ProjectStore.commit_tree(
             "{\"base\":\"${expected_base}\",\"head\":\"${current}\",\"retry\":\"read_then_rebase\"}",
         ))
     }
-    if next_project.validate() is .Err(_) { next_project.validate_since(st.read_revision(expected_base)?)? }
+    if !already_validated {
+        if next_project.validate() is .Err(_) { next_project.validate_since(st.read_revision(expected_base)?)? }
+    }
     let tree_json = next_project.to_json()
     let tree_digest = st.pieces.put(tree_json)
 
@@ -1270,6 +1295,7 @@ pub fn ProjectStore.stage_tree(
     expected_base: str,
     next_project: Project,
     merged: Option<str> = .None,
+    already_validated: bool = false,
 ) -> Result<StageRecord, EngineFault> {
     sess.require_grant(.Stage)?
     let current = st.branch_head(sess.branch)?
@@ -1280,7 +1306,9 @@ pub fn ProjectStore.stage_tree(
             "{\"base\":\"${expected_base}\",\"head\":\"${current}\"}",
         ))
     }
-    if next_project.validate() is .Err(_) { next_project.validate_since(st.read_revision(expected_base)?)? }
+    if !already_validated {
+        if next_project.validate() is .Err(_) { next_project.validate_since(st.read_revision(expected_base)?)? }
+    }
     let tree_digest = st.pieces.put(next_project.to_json())
     let stage_id = st.mint_token("st")
     st.clock_tick += 1u64

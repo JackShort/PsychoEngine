@@ -89,8 +89,37 @@ priv fn text_in(p: Project, path: str) -> Option<str> {
     match p.files.files.get_view(path) { .Some(file) => .Some(file.text.clone()), .None => .None }
 }
 
+/// Zero-copy equality check on a single project file across two projects.
+fn same_file_text(a: Project, b: Project, path: str) -> bool {
+    match a.files.files.get_view(path) {
+        .Some(fa) => match b.files.files.get_view(path) {
+            .Some(fb) => fa.text == fb.text
+            .None => false
+        }
+        .None => b.files.files.get_view(path) is .None
+    }
+}
+
+/// Whether every input hashed by `Project.simulation_id()` (`game.json`, primary scene, and `.venom` scripts)
+/// is byte-identical between `a` and `b`.
+priv fn same_simulation_inputs(a: Project, b: Project) -> bool {
+    if !same_file_text(a, b, "game.json") { return false }
+    if a.game.scene != b.game.scene { return false }
+    if !same_file_text(a, b, scene_path(a.game.scene)) { return false }
+    if a.scripts.len() != b.scripts.len() { return false }
+    for i in 0u64..a.scripts.len() {
+        let .Some(ka) = a.scripts.key_at(i) else { return false }
+        let .Some(kb) = b.scripts.key_at(i) else { return false }
+        if ka != kb { return false }
+        let .Some(va) = a.scripts.val_at_view(i) else { return false }
+        let .Some(vb) = b.scripts.val_at_view(i) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
 /// The paths that one of the projects has, in order. `game.lock` follows from the others.
-priv fn all_paths(a: Project, b: Project, c: Project) -> Vec<str> {
+fn all_paths(a: Project, b: Project, c: Project) -> Vec<str> {
     let seen = pe_codec.SortedMap.new<bool>()
     note_paths(mut seen, a)
     note_paths(mut seen, b)
@@ -211,9 +240,9 @@ pub fn diff_projects(a: Project, b: Project) -> Result<Vec<ChangeRow>, EngineFau
     let paths = all_paths(a, b, b)
     for i in 0u64..paths.len() {
         let path = paths[i]
+        if same_file_text(a, b, path) { continue }
         let before = text_in(a, path)
         let after = text_in(b, path)
-        if before == after { continue }
         let place = place_of_file(path, start)
         let old = file_as_value(path, before)?
         let new = file_as_value(path, after)?
@@ -243,7 +272,7 @@ priv fn push_unique(mut xs: Vec<str>, tag: str) {
 /// The parts of the engine that a change concerns (`change.rs::invalidated`).
 pub fn invalidated_subsystems(a: Project, b: Project, rows: [ChangeRow]) -> Vec<str> {
     let out = Vec.new<str>()
-    if a.simulation_id() != b.simulation_id() {
+    if !same_simulation_inputs(a, b) && a.simulation_id() != b.simulation_id() {
         push_unique(mut out, "rules")
         push_unique(mut out, "navigation")
         push_unique(mut out, "recordings")

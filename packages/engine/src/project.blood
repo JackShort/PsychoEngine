@@ -235,18 +235,46 @@ fn files_of(texts: pe_codec.SortedMap<str>) -> pe_project.ProjectFiles {
 /// The project in these files. Without `game.json` or the scene that it starts with there is none.
 /// Anything else that is wrong stays as it is and can be repaired, `validate` tells it.
 pub fn Project.of_files(move files: pe_project.ProjectFiles) -> Result<Project, EngineFault> {
-    let game = file_value(files, "game.json")?
-    let _ = file_value(files, scene_path(check_id(j_req_str(game, "scene")?)?))?
-    .Ok(Project.seen_in(move files))
+    let game_val = file_value(files, "game.json")?
+    let start_scene = check_id(j_req_str(game_val, "scene")?)?
+    let spath = scene_path(start_scene)
+    let scene_opt: Option<SceneDoc> = match files.files.get_view(spath) {
+        .Some(sf) => pull_scene_doc(sf.text)
+        .None => return .Err(file_fault(pe_project.Fault.new("file_missing", spath, "is no file of this project")))
+    }
+    let scene_doc = match move scene_opt {
+        .Some(sd) => move sd
+        .None => scene_view(file_value(files, spath)?)
+    }
+    .Ok(Project.seen_in_parsed(move files, game_view(game_val), spath, move scene_doc))
 }
 
 /// Reads all of the files anew.
 fn Project.seen_in(move files: pe_project.ProjectFiles) -> Project {
+    let game_val = value_or_empty(files, "game.json")
+    let game = game_view(game_val)
+    let spath = scene_path(game.scene)
+    let scene_doc = match files.files.get_view(spath) {
+        .Some(sf) => match pull_scene_doc(sf.text) {
+            .Some(sd) => move sd
+            .None => scene_view(value_or_empty(files, spath))
+        }
+        .None => scene_view(empty_object())
+    }
+    Project.seen_in_parsed(move files, move game, spath, move scene_doc)
+}
+
+priv fn Project.seen_in_parsed(
+    move files: pe_project.ProjectFiles,
+    move game: GameConfig,
+    primary_scene_path: str,
+    move scene_doc: SceneDoc,
+) -> Project {
     let paths = files.files.keys_cloned()
     let p = Project {
         files: move files
-        game: GameConfig.default_with("", "")
-        scene: scene_view(empty_object())
+        game: move game
+        scene: move scene_doc
         ui_json: "null"
         scripts: pe_codec.SortedMap.new<str>()
         routes: pe_codec.SortedMap.new<str>()
@@ -257,15 +285,15 @@ fn Project.seen_in(move files: pe_project.ProjectFiles) -> Project {
         material_instances: pe_codec.SortedMap.new<str>()
         material_functions: pe_codec.SortedMap.new<str>()
     }
-    // `game.json` says which scene counts, and comes before the scenes
     let interface = false
     for i in 0u64..paths.len() {
-        if paths[i].starts_with("ui/") {
-            // Its three files make one text
+        let path = paths[i]
+        if path == "game.json" || path == primary_scene_path { continue }
+        if path.starts_with("ui/") {
             if interface { continue }
             interface = true
         }
-        p.look_at(paths[i])
+        p.look_at(path)
     }
     move p
 }
@@ -276,7 +304,16 @@ fn Project.look_at(mut p: Project, path: str) {
     if path == "game.json" {
         let before = p.game.scene.clone()
         p.game = game_view(value_or_empty(p.files, path))
-        if p.game.scene != before { p.scene = scene_view(value_or_empty(p.files, scene_path(p.game.scene))) }
+        if p.game.scene != before {
+            let sp = scene_path(p.game.scene)
+            p.scene = match p.files.files.get_view(sp) {
+                .Some(sf) => match pull_scene_doc(sf.text) {
+                    .Some(sd) => move sd
+                    .None => scene_view(value_or_empty(p.files, sp))
+                }
+                .None => scene_view(empty_object())
+            }
+        }
         return
     }
     if path.starts_with("ui/") {
@@ -287,7 +324,15 @@ fn Project.look_at(mut p: Project, path: str) {
     let id = pe_project.id_in(path) ?? ""
     if id.is_empty() { return }
     if path.starts_with("scenes/") {
-        if id == p.game.scene { p.scene = scene_view(value_or_empty(p.files, path)) }
+        if id == p.game.scene {
+            p.scene = match p.files.files.get_view(path) {
+                .Some(sf) => match pull_scene_doc(sf.text) {
+                    .Some(sd) => move sd
+                    .None => scene_view(value_or_empty(p.files, path))
+                }
+                .None => scene_view(empty_object())
+            }
+        }
         return
     }
     let text = p.record(path)
@@ -359,8 +404,7 @@ fn push_str_map_raw(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
         if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
             jb.push_str(k)
             jb.push_byte(58u8)
-            let canon = pe_codec.canonicalize_json(v) catch { std.json.Bad { .. } => v.to_owned() }
-            jb.push_raw(canon)
+            jb.push_raw(canonicalize_json_fast(v))
         }
     }
     jb.push_byte(125u8)
@@ -769,9 +813,402 @@ priv fn scene_view(v: std.json.Value) -> SceneDoc {
     }
 }
 
+/// Zero-DOM streaming JSON canonicalizer matching `pe_codec.canonicalize_json` byte-for-byte
+/// without allocating `std.json.Value` DOM nodes for large numeric mesh arrays.
+priv fn bytes_has_byte(b: [u8], target: u8) -> bool {
+    for i in 0u64..b.len() { if b[i] == target { return true } }
+    false
+}
+
+priv fn push_pull_str_canon(raw: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if !bytes_has_byte(raw, 92u8) {
+        out.push_bytes(raw)
+        return
+    }
+    let sp = std.json.Pull.new(raw)
+    let s = sp.read_str()?
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+priv fn push_pull_canonical(src: [u8], base: u64, mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null | .Bool | .Number => out.push_bytes(p.read_raw()?)
+        .Str => push_pull_str_canon(p.read_raw()?, mut out)?
+        .Array => {
+            p.enter_array()?
+            out.push_byte(91u8)
+            let first = true
+            while p.next_elem_kind()? is .Some(_) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                push_pull_canonical(src, base, mut p, mut out)?
+            }
+            out.push_byte(93u8)
+        }
+        .Object => {
+            p.enter_object()?
+            let keys = Vec.new<str>()
+            let starts = Vec.new<u64>()
+            let ends = Vec.new<u64>()
+            while p.next_field_key()? is .Some(key_raw) {
+                let k = std.json.key_str(key_raw)?
+                let v0 = base + p.offset()
+                p.skip_value()?
+                let v1 = base + p.offset()
+                keys.push(move k)
+                starts.push(v0)
+                ends.push(v1)
+            }
+            let n = keys.len()
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            let i = 1u64
+            while i < n {
+                let j = i
+                while j > 0u64 && pe_codec.cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                    order.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            out.push_byte(123u8)
+            for k in 0u64..n {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = order[k]
+                std.json.push_str_with(mut out, keys[idx], opt)
+                out.push_byte(58u8)
+                let s0 = starts[idx]
+                let s1 = ends[idx]
+                let sub = std.json.Pull.new(src[s0..s1])
+                push_pull_canonical(src, s0, mut sub, mut out)?
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn push_pull_compact(mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null | .Bool | .Number => out.push_bytes(p.read_raw()?)
+        .Str => push_pull_str_canon(p.read_raw()?, mut out)?
+        .Array => {
+            p.enter_array()?
+            out.push_byte(91u8)
+            let first = true
+            while p.next_elem_kind()? is .Some(_) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                push_pull_compact(mut p, mut out)?
+            }
+            out.push_byte(93u8)
+        }
+        .Object => {
+            p.enter_object()?
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            out.push_byte(123u8)
+            let first = true
+            while p.next_field_key()? is .Some(key_raw) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                let k = std.json.key_str(key_raw)?
+                std.json.push_str_with(mut out, k, opt)
+                out.push_byte(58u8)
+                push_pull_compact(mut p, mut out)?
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn canonicalize_json_slice_fast(src: [u8], from: u64, to: u64) -> str {
+    let parsed: Result<str, std.json.Bad> = try {
+        let p = std.json.Pull.new(src[from..to])
+        let out = std.bytes.Bytes.with_capacity(to - from)
+        push_pull_canonical(src, from, mut p, mut out)?
+        if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "end of input", found: std.json.Token.Other } }
+        out.into_str_lossy()
+    }
+    match move parsed {
+        .Ok(s) => move s
+        .Err(_) => std.text.from_utf8_lossy(src[from..to])
+    }
+}
+
+pub fn canonicalize_json_fast(text: str) -> str {
+    let b: [u8] = text
+    canonicalize_json_slice_fast(b, 0u64, b.len())
+}
+
+priv fn compact_json_fast(text: str) -> str {
+    let b: [u8] = text
+    let parsed: Result<str, std.json.Bad> = try {
+        let p = std.json.Pull.new(b)
+        let out = std.bytes.Bytes.with_capacity(b.len())
+        push_pull_compact(mut p, mut out)?
+        if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "end of input", found: std.json.Token.Other } }
+        out.into_str_lossy()
+    }
+    match move parsed {
+        .Ok(s) => move s
+        .Err(_) => text.clone()
+    }
+}
+
+priv fn pull_f32_3_opt(mut p: std.json.Pull, def: [f32; 3]) -> [f32; 3] fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return def }
+    p.enter_array()?
+    let out = def
+    let n = 0u64
+    while p.next_elem_kind()? is .Some(ek) {
+        if n < 3u64 && ek is .Number {
+            out[n] = p.read_f64()?.to_f32()
+        } else {
+            p.skip_value()?
+        }
+        n += 1u64
+    }
+    if n < 3u64 { def } else { out }
+}
+
+priv fn pull_f32_4_opt(mut p: std.json.Pull, def: [f32; 4]) -> [f32; 4] fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return def }
+    p.enter_array()?
+    let out = def
+    let n = 0u64
+    while p.next_elem_kind()? is .Some(ek) {
+        if n < 4u64 && ek is .Number {
+            out[n] = p.read_f64()?.to_f32()
+        } else {
+            p.skip_value()?
+        }
+        n += 1u64
+    }
+    if n < 4u64 { def } else { out }
+}
+
+priv fn pull_str_list_opt(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out = Vec.new<str>()
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return move out }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(ek) {
+        if ek is .Str { out.push(p.read_str()?) } else { p.skip_value()? }
+    }
+    move out
+}
+
+priv fn pull_raw_json_map(src: [u8], mut p: std.json.Pull) -> pe_codec.SortedMap<str> fails { std.json.Bad } {
+    let out = pe_codec.SortedMap.new<str>()
+    if !(p.peek_kind()? is .Object) { p.skip_value()?; return move out }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key_raw) {
+        let k = std.json.key_str(key_raw)?
+        let v0 = p.offset()
+        p.skip_value()?
+        let v1 = p.offset()
+        let _ = out.insert(move k, canonicalize_json_slice_fast(src, v0, v1))
+    }
+    move out
+}
+
+priv fn pull_entity_doc(src: [u8], mut p: std.json.Pull) -> EntityDoc fails { std.json.Bad } {
+    let id = ""
+    let name = ""
+    let has_name = false
+    let parent: Option<str> = .None
+    let tags = Vec.new<str>()
+    let transform = world.Transform.default()
+    let components = pe_codec.SortedMap.new<str>()
+    if !(p.peek_kind()? is .Object) {
+        p.skip_value()?
+        return EntityDoc.new("", "")
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key_raw) {
+        if std.json.key_eq(key_raw, "id") {
+            if p.peek_kind()? is .Str { id = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(key_raw, "name") {
+            if p.peek_kind()? is .Str { name = p.read_str()?; has_name = true } else { p.skip_value()? }
+        } else if std.json.key_eq(key_raw, "parent") {
+            if p.peek_kind()? is .Str { parent = .Some(p.read_str()?) } else { p.skip_value()? }
+        } else if std.json.key_eq(key_raw, "tags") {
+            tags = pull_str_list_opt(mut p)?
+        } else if std.json.key_eq(key_raw, "components") {
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(ckey_raw) {
+                    if std.json.key_eq(ckey_raw, "Transform") {
+                        if p.peek_kind()? is .Object {
+                            p.enter_object()?
+                            while p.next_field_key()? is .Some(tkey_raw) {
+                                if std.json.key_eq(tkey_raw, "translation") {
+                                    transform.translation = pull_f32_3_opt(mut p, transform.translation)?
+                                } else if std.json.key_eq(tkey_raw, "rotation") {
+                                    transform.rotation = pull_f32_4_opt(mut p, transform.rotation)?
+                                } else if std.json.key_eq(tkey_raw, "scale") {
+                                    transform.scale = pull_f32_3_opt(mut p, transform.scale)?
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    } else {
+                        let ck = std.json.key_str(ckey_raw)?
+                        let v0 = p.offset()
+                        p.skip_value()?
+                        let v1 = p.offset()
+                        let _ = components.insert(move ck, canonicalize_json_slice_fast(src, v0, v1))
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    EntityDoc {
+        id: id.clone()
+        name: if has_name { move name } else { move id }
+        parent: move parent
+        tags: move tags
+        transform
+        components: move components
+    }
+}
+
+/// Zero-DOM streaming reader for `scenes/<name>.scene.json`. Falls back to `scene_view` if `None`.
+priv fn pull_scene_doc(text: str) -> Option<SceneDoc> {
+    let src: [u8] = text
+    let res: Result<Option<SceneDoc>, std.json.Bad> = try {
+        let p = std.json.Pull.new(src)
+        if !(p.peek_kind()? is .Object) { return .None }
+        p.enter_object()?
+        let schema = ENGINE_API
+        let scene = ""
+        let entities = Vec.new<EntityDoc>()
+        let prefabs = pe_codec.SortedMap.new<str>()
+        let instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
+        let recipes = pe_codec.SortedMap.new<str>()
+        while p.next_field_key()? is .Some(key_raw) {
+            if std.json.key_eq(key_raw, "schema") {
+                if p.peek_kind()? is .Number {
+                    let n = p.read_i64() catch { _ => return .None }
+                    if n >= 0i64 && n <= 4294967295i64 { schema = n.to_u32() }
+                } else {
+                    p.skip_value()?
+                }
+            } else if std.json.key_eq(key_raw, "scene") {
+                if p.peek_kind()? is .Str { scene = p.read_str()? } else { p.skip_value()? }
+            } else if std.json.key_eq(key_raw, "entities") {
+                if p.peek_kind()? is .Array {
+                    p.enter_array()?
+                    while p.next_elem_kind()? is .Some(_) {
+                        entities.push(pull_entity_doc(src, mut p)?)
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else if std.json.key_eq(key_raw, "prefabs") {
+                prefabs = pull_raw_json_map(src, mut p)?
+            } else if std.json.key_eq(key_raw, "recipes") {
+                recipes = pull_raw_json_map(src, mut p)?
+            } else if std.json.key_eq(key_raw, "instances") {
+                if p.peek_kind()? is .Object {
+                    p.enter_object()?
+                    while p.next_field_key()? is .Some(ikey_raw) {
+                        let ik = std.json.key_str(ikey_raw)?
+                        let prefab = ""
+                        let overrides = pe_codec.SortedMap.new<str>()
+                        let removed = Vec.new<str>()
+                        if p.peek_kind()? is .Object {
+                            p.enter_object()?
+                            while p.next_field_key()? is .Some(fkey_raw) {
+                                if std.json.key_eq(fkey_raw, "prefab") {
+                                    if p.peek_kind()? is .Str { prefab = p.read_str()? } else { p.skip_value()? }
+                                } else if std.json.key_eq(fkey_raw, "overrides") {
+                                    overrides = pull_raw_json_map(src, mut p)?
+                                } else if std.json.key_eq(fkey_raw, "removed") {
+                                    removed = pull_str_list_opt(mut p)?
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                        let _ = instances.insert(move ik, PrefabInstanceDoc {
+                            prefab: move prefab
+                            overrides: move overrides
+                            removed: move removed
+                        })
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        if !p.at_end() { return .None }
+        .Some(SceneDoc {
+            schema
+            scene: move scene
+            entities: move entities
+            prefabs: move prefabs
+            instances: move instances
+            recipes: move recipes
+        })
+    }
+    match move res {
+        .Ok(opt) => move opt
+        .Err(_) => .None
+    }
+}
+
+/// Fast streaming reader for `Project.to_json()` (`{"files":{"path":"text",...}}`), avoiding DOM
+/// construction and avoiding cloning large scene strings. Returns `.None` to fall back on legacy or
+/// malformed JSON.
+priv fn pull_project_files_only(raw: str) -> Option<pe_project.ProjectFiles> {
+    let b: [u8] = raw
+    let res: Result<Option<pe_project.ProjectFiles>, std.json.Bad> = try {
+        let p = std.json.Pull.new(b)
+        if !(p.peek_kind()? is .Object) { return .None }
+        p.enter_object()?
+        let files_map = pe_codec.SortedMap.new<pe_project.ProjectFile>()
+        let saw_files = false
+        let field_count = 0u64
+        while p.next_field_key()? is .Some(key_raw) {
+            field_count += 1u64
+            if !std.json.key_eq(key_raw, "files") { return .None }
+            if !(p.peek_kind()? is .Object) { return .None }
+            saw_files = true
+            p.enter_object()?
+            while p.next_field_key()? is .Some(fkey_raw) {
+                let path = std.json.key_str(fkey_raw)?
+                if !(p.peek_kind()? is .Str) { return .None }
+                let text = p.read_str()?
+                let _ = files_map.insert(move path, pe_project.ProjectFile { text: move text, read: .None })
+            }
+        }
+        if !saw_files || field_count != 1u64 || !p.at_end() { return .None }
+        .Some(pe_project.ProjectFiles { files: move files_map, removed: pe_codec.SortedMap.new<str>() })
+    }
+    match move res {
+        .Ok(opt) => move opt
+        .Err(_) => .None
+    }
+}
+
 /// Takes up what `to_json` gave. Until 26 December 2026 the history kept only what this version read,
 /// so nothing can be made whole from that.
 pub fn Project.from_json(raw: str) -> Result<Project, EngineFault> {
+    if pull_project_files_only(raw) is .Some(pfiles) {
+        return Project.of_files(move pfiles)
+    }
     let v = parse_json_obj(raw)?
     let .Some(.Object { keys, values }) = v.get_view("files") else {
         if v.get_view("game") is .Some(_) {
@@ -845,9 +1282,73 @@ pub fn Project.validate(p: Project) -> Result<(), EngineFault> { refuse_issues(p
 /// Whether nothing is wrong that was not wrong in `before`. So a project with faults can be repaired
 /// step by step.
 pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineFault> {
+    if p.can_validate_without_scene_reparse(before) {
+        let stub_scene = "{\"schema\":1,\"scene\":\"${p.game.scene}\",\"entities\":[]}"
+        let now = validate_issues_with_stub_scene(p, stub_scene)
+        if now.is_empty() { return .Ok(()) }
+        let prev = validate_issues_with_stub_scene(before, stub_scene)
+        return refuse_issues(new_lines(now, prev))
+    }
     let now = p.validate_issues()
     if now.is_empty() { return .Ok(()) }
     refuse_issues(new_lines(now, before.validate_issues()))
+}
+
+priv fn Project.can_validate_without_scene_reparse(p: Project, before: Project) -> bool {
+    if p.game.scene != before.game.scene { return false }
+    let spath = scene_path(p.game.scene)
+    let scene_len = match p.files.files.get_view(spath) { .Some(f) => f.text.len(), .None => 0u64 }
+    if scene_len < 65536u64 { return false }
+    // Verify every non-asset played file (game.json, primary scene, scripts, ui, materials) is byte-identical.
+    let changed_assets = Vec.new<str>()
+    let paths = all_paths(p, before, before)
+    for i in 0u64..paths.len() {
+        let path = paths[i]
+        if same_file_text(p, before, path) { continue }
+        if path.starts_with("assets/") && path.ends_with(".asset.json") {
+            let .Some(aid) = pe_project.id_in(path) else { return false }
+            changed_assets.push(move aid)
+        } else if is_played(path) {
+            return false
+        }
+    }
+    // Check if any scene entity component (`Gas`, `Visual`, `Light`) mentions a changed asset ID.
+    if !changed_assets.is_empty() {
+        for ei in 0u64..p.scene.entities.len() {
+            let comps = p.scene.entities[ei].components
+            for cname in ["Gas", "Visual", "Light"] {
+                if comps.get_view(cname) is .Some(raw) {
+                    for ai in 0u64..changed_assets.len() {
+                        if raw.contains(changed_assets[ai]) { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_issues_with_stub_scene(p: Project, stub_scene: str) -> Vec<str> {
+    let spath = scene_path(p.game.scene)
+    let stub_files = pe_codec.SortedMap.with_capacity<pe_project.ProjectFile>(p.files.files.len())
+    for i in 0u64..p.files.files.len() {
+        let .Some(k) = p.files.files.key_at(i) else { continue }
+        let .Some(f) = p.files.files.val_at_view(i) else { continue }
+        if k == spath {
+            let _ = stub_files.insert(k.to_owned(), pe_project.ProjectFile { text: stub_scene.clone(), read: .None })
+        } else if is_played(k) {
+            let _ = stub_files.insert(k.to_owned(), pe_project.ProjectFile { text: f.text.clone(), read: .None })
+        }
+    }
+    let pf = pe_project.ProjectFiles { files: move stub_files, removed: pe_codec.SortedMap.new<str>() }
+    let issues = Vec.new<str>()
+    let read = pe_project.game_project(pf)
+    for i in 0u64..read.issues.len() {
+        if !read.issues[i].is_later() { issues.push("${read.issues[i].path} ${read.issues[i].message}") }
+    }
+    let more = p.own_issues()
+    for i in 0u64..more.len() { issues.push(more[i].clone()) }
+    issues
 }
 
 priv fn new_lines(now: Vec<str>, before: Vec<str>) -> Vec<str> {
@@ -896,8 +1397,7 @@ pub fn Project.record(p: Project, path: str) -> Option<str> {
     if path == "game.lock" { return .None }
     let .Some(file) = p.files.files.get_view(path) else { return .None }
     if !path.ends_with(".json") { return .Some(file.text.clone()) }
-    let v = std.json.Value.parse(file.text) catch { _ => return .Some(file.text.clone()) }
-    .Some(std.json.encode<std.json.Value>(v))
+    .Some(compact_json_fast(file.text))
 }
 
 /// Gives a file a new text, makes it or takes it away. In a JSON file only what differs is written
@@ -1184,5 +1684,19 @@ test "project_validation emits canonical rule 'play.invalid' for playable game.p
             }
         }
         assert found_play_invalid
+    }
+}
+
+test "canonicalize_json_fast matches pe_codec.canonicalize_json across nested objects, escapes, and float arrays" {
+    let cases: [str; 5] = [
+        r#"{"z": 1, "a": {"d": true, "b": [3, 2, 1]}}"#,
+        r#"{"shape":{"vertices":[0.0,-1.5,2.25e-5,100],"indices":[0,1,2],"type":"mesh"},"kind":"static"}"#,
+        r#"{"msg":"hello\n\"world\"\u0041","empty":{},"arr":[]}"#,
+        r#"{"b":null,"a":false,"c":-0.0}"#,
+        r#"{"outer":{"k2":"plain","k1":{"z":9,"a":1}}}"#,
+    ]
+    for i in 0u64..cases.len() {
+        let expected = pe_codec.canonicalize_json(cases[i]) catch { _ => "" }
+        assert canonicalize_json_fast(cases[i]) == expected
     }
 }

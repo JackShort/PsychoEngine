@@ -63,3 +63,35 @@ test "a folder that is not there is an error" {
         }
     }
 }
+
+test "run_bin streams raw BLOB, TEXT, INTEGER, and NULL columns without hex encoding" {
+    provide { std.sys.SystemFs, SqliteRaw } {
+        let db = opened(fresh("bin"))
+        assert run(db, "CREATE TABLE b(id INTEGER PRIMARY KEY, name TEXT, payload BLOB); INSERT INTO b VALUES(7,'a|b',X'00017C0AFFFE'),(8,NULL,X'');") == .Ok("")
+        let .Ok(raw) = run_bin(db, "SELECT id, name, payload FROM b ORDER BY id;") else { assert false; return }
+        let s = raw.view_of()
+        let off = 0u64
+        // Row 1: 3 cols -> [1:"7", 1:"a|b", 2:6 bytes]
+        assert std.bytes.load_u32_le(s, off) == 3u32; off += 4u64
+        assert s[off] == COL_TEXT; off += 1u64
+        let l0 = std.bytes.load_u32_le(s, off).to_u64(); off += 4u64
+        assert std.text.from_utf8_lossy(s[off..(off + l0)]) == "7"; off += l0
+        assert s[off] == COL_TEXT; off += 1u64
+        let l1 = std.bytes.load_u32_le(s, off).to_u64(); off += 4u64
+        assert std.text.from_utf8_lossy(s[off..(off + l1)]) == "a|b"; off += l1
+        assert s[off] == COL_BLOB; off += 1u64
+        let l2 = std.bytes.load_u32_le(s, off).to_u64(); off += 4u64
+        assert l2 == 6u64 && s[off] == 0u8 && s[off + 1u64] == 1u8 && s[off + 2u64] == 0x7cu8 && s[off + 5u64] == 0xfeu8
+        off += l2
+        // Row 2: 3 cols -> [1:"8", 0:NULL, 2:0 bytes]
+        assert std.bytes.load_u32_le(s, off) == 3u32; off += 4u64
+        assert s[off] == COL_TEXT; off += 1u64
+        let r2l0 = std.bytes.load_u32_le(s, off).to_u64(); off += 4u64
+        assert std.text.from_utf8_lossy(s[off..(off + r2l0)]) == "8"; off += r2l0
+        assert s[off] == COL_NULL; off += 1u64
+        assert s[off] == COL_BLOB; off += 1u64
+        assert std.bytes.load_u32_le(s, off) == 0u32; off += 4u64
+        assert off == s.len()
+        assert SqliteRaw.close(db) == STATUS_OK
+    }
+}

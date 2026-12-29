@@ -37,7 +37,15 @@ uint64_t pe_sqlite_open(const uint8_t *path, size_t path_len, uint32_t wait_ms,
  * by a missing COMMIT, and the latter is an error too. */
 void pe_sqlite_run(uint64_t handle, const uint8_t *sql, size_t sql_len, PeSqliteResult *out);
 
-/* Copies the text of the last run. Returns the number of bytes copied. */
+/* Runs all statements and frames rows in binary without hex escaping:
+ * each row is [u32_le col_count], followed by col_count columns, each:
+ *   tag 0 (NULL)
+ *   tag 1 (TEXT/INT/FLOAT) + [u32_le len] + [utf8 bytes]
+ *   tag 2 (BLOB)           + [u32_le len] + [raw blob bytes]
+ * Errors are still reported as UTF-8 text in pe_sqlite_text. */
+void pe_sqlite_run_bin(uint64_t handle, const uint8_t *sql, size_t sql_len, PeSqliteResult *out);
+
+/* Copies the text or binary payload of the last run. Returns the number of bytes copied. */
 uint64_t pe_sqlite_text(uint64_t handle, uint8_t *buf, size_t cap);
 
 int32_t pe_sqlite_close(uint64_t handle);

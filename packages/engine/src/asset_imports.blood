@@ -246,7 +246,7 @@ fn EngineService.save_with_files(
         if !j_opt_bool(args, "stage", false) { sess.require_grant(.Commit)? }
         for i in 0u64..files.len() { Errands.keep(svc.store.root_label, files[i])? }
     }
-    svc.save_edit(sess, op, args, args_json, base, old, next, std.json.encode<std.json.Value>(details), false)
+    svc.save_edit(sess, op, args, args_json, base, old, next, std.json.encode<std.json.Value>(details), false, true)
 }
 
 priv fn is_ascii_alpha_byte(b: u8) -> bool {
@@ -437,6 +437,21 @@ priv fn pin_model_file_binding(
 
 /// Validates that any `game.play.physics.hitRegions` in `next` still resolve their bones on bound rigs.
 priv fn check_project_hit_regions(next: Project) -> Result<(), EngineFault> {
+    let has_hit_regions = match next.files.json("game.json") {
+        .Ok(gv) => match gv.get_view("play") {
+            .Some(pv) => match pv.get_view("physics") {
+                .Some(ph) => match ph.get_view("hitRegions") {
+                    .Some(.List { items }) => items.len() > 0u64
+                    .Some(.Object { keys, .. }) => keys.len() > 0u64
+                    _ => false
+                }
+                .None => false
+            }
+            .None => false
+        }
+        .Err(_) => true
+    }
+    if !has_hit_regions { return .Ok(()) }
     let reading = pe_project.game_project(next.files)
     if world.check_hit_regions(reading.project) is .Err(why) {
         return .Err(EngineFault.new("validation_failed", why))

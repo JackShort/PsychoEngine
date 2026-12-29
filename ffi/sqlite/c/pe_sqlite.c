@@ -20,6 +20,8 @@ enum {
     SQL_NOMEM = 7,
     SQL_ROW = 100,
     SQL_DONE = 101,
+    SQL_BLOB = 4,
+    SQL_NULL = 5,
     OPEN_READWRITE = 0x2,
     OPEN_CREATE = 0x4,
     OPEN_FULLMUTEX = 0x10000,
@@ -40,7 +42,9 @@ static struct {
     int (*step)(sqlite3_stmt *);
     int (*finalize)(sqlite3_stmt *);
     int (*column_count)(sqlite3_stmt *);
+    int (*column_type)(sqlite3_stmt *, int);
     const unsigned char *(*column_text)(sqlite3_stmt *, int);
+    const void *(*column_blob)(sqlite3_stmt *, int);
     int (*column_bytes)(sqlite3_stmt *, int);
     int (*get_autocommit)(sqlite3 *);
 } api;
@@ -97,7 +101,9 @@ static int ready(void) {
         {&api.step, "sqlite3_step"},
         {&api.finalize, "sqlite3_finalize"},
         {&api.column_count, "sqlite3_column_count"},
+        {&api.column_type, "sqlite3_column_type"},
         {&api.column_text, "sqlite3_column_text"},
+        {&api.column_blob, "sqlite3_column_blob"},
         {&api.column_bytes, "sqlite3_column_bytes"},
         {&api.get_autocommit, "sqlite3_get_autocommit"},
     };
@@ -124,6 +130,16 @@ static int put(Slot *s, const void *data, size_t n) {
     if (n) memcpy(s->text + s->len, data, n);
     s->len += n;
     return 1;
+}
+
+static int put_u32_le(Slot *s, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xffu),
+        (uint8_t)((v >> 8) & 0xffu),
+        (uint8_t)((v >> 16) & 0xffu),
+        (uint8_t)((v >> 24) & 0xffu),
+    };
+    return put(s, b, 4);
 }
 
 static void finish(Slot *s, PeSqliteResult *out, int status, int code, const char *why) {
@@ -270,6 +286,79 @@ void pe_sqlite_run(uint64_t handle, const uint8_t *sql, size_t sql_len, PeSqlite
                 if (room && t) room = put(s, t, (size_t)len);
             }
             if (!room || !put(s, "\n", 1)) {
+                finish(s, out, PE_SQLITE_NO_MEMORY, SQL_NOMEM, "not enough memory for the answer");
+                failed = 1;
+                break;
+            }
+        }
+        if (!failed && rc != SQL_DONE) {
+            finish(s, out, PE_SQLITE_FAILED, api.extended_errcode(s->db), api.errmsg(s->db));
+            failed = 1;
+        }
+        api.finalize(st);
+    }
+    free(script);
+    if (!failed) {
+        if (api.get_autocommit(s->db)) finish(s, out, PE_SQLITE_OK, 0, NULL);
+        else finish(s, out, PE_SQLITE_FAILED, 0, "the script leaves its transaction open");
+    }
+    undo_open_transaction(s->db);
+    give_back(s);
+}
+
+void pe_sqlite_run_bin(uint64_t handle, const uint8_t *sql, size_t sql_len, PeSqliteResult *out) {
+    int32_t status;
+    *out = (PeSqliteResult){0};
+    Slot *s = take(handle, &status);
+    if (!s) {
+        out->status = status;
+        return;
+    }
+    s->len = 0;
+    char *script = c_text(sql, sql_len);
+    if (!script) {
+        finish(s, out, PE_SQLITE_FAILED, 0, "the script holds a zero byte, or there is no memory for it");
+        give_back(s);
+        return;
+    }
+    const char *rest = script;
+    int failed = 0;
+    while (*rest && !failed) {
+        sqlite3_stmt *st = NULL;
+        int rc = api.prepare_v2(s->db, rest, -1, &st, &rest);
+        if (rc != SQL_OK) {
+            finish(s, out, PE_SQLITE_FAILED, api.extended_errcode(s->db), api.errmsg(s->db));
+            failed = 1;
+            break;
+        }
+        if (!st) continue;
+        while ((rc = api.step(st)) == SQL_ROW) {
+            int n = api.column_count(st);
+            int room = put_u32_le(s, (uint32_t)n);
+            for (int c = 0; c < n && room; c++) {
+                int ty = api.column_type(st, c);
+                if (ty == SQL_NULL) {
+                    uint8_t tag = 0;
+                    room = put(s, &tag, 1);
+                } else if (ty == SQL_BLOB) {
+                    const void *b = api.column_blob(st, c);
+                    int len = api.column_bytes(st, c);
+                    if (!b && len == 0 && api.extended_errcode(s->db) == SQL_NOMEM) room = 0;
+                    uint8_t tag = 2;
+                    if (room) room = put(s, &tag, 1);
+                    if (room) room = put_u32_le(s, (uint32_t)len);
+                    if (room && b && len > 0) room = put(s, b, (size_t)len);
+                } else {
+                    const unsigned char *t = api.column_text(st, c);
+                    int len = api.column_bytes(st, c);
+                    if (!t && len == 0 && api.extended_errcode(s->db) == SQL_NOMEM) room = 0;
+                    uint8_t tag = 1;
+                    if (room) room = put(s, &tag, 1);
+                    if (room) room = put_u32_le(s, (uint32_t)len);
+                    if (room && t && len > 0) room = put(s, t, (size_t)len);
+                }
+            }
+            if (!room) {
                 finish(s, out, PE_SQLITE_NO_MEMORY, SQL_NOMEM, "not enough memory for the answer");
                 failed = 1;
                 break;

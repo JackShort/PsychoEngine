@@ -225,7 +225,7 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
         next.validate_since(old)?
         if !dry { svc.check_hold()? }
         if !dry { for f in ctx.kept { Errands.keep(svc.store.root_label, f)? } }
-        return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean)
+        return svc.save_edit(s, op, args, args_json, at, old, next, out, ctx.lean, true)
     }
     .Err(EngineFault.new("plugin_error", "`$op` asked for more than $max_reads things."))
 }
@@ -275,6 +275,7 @@ fn EngineService.save_edit(
     next: Project,
     details: str,
     lean: bool,
+    validated: bool = false,
 ) -> Result<str, EngineFault> {
     let dry = op == "scene.plan" || j_opt_bool(args, "dryRun", false)
     let staged = op == "tx.stage" || j_opt_bool(args, "stage", false)
@@ -283,16 +284,28 @@ fn EngineService.save_edit(
     let key = if dry { "" } else { extract_request_key(args)? }
     let rows = diff_projects(old, next)?
     let gone = JsonOut.with_capacity(256u64)
+    let tree_digest = ""
     if dry {
         gone.push_raw("\"dryRun\":true")
+        if !lean { tree_digest = next.fingerprint() }
     } else {
         if staged {
-            gone.push_raw("\"stageId\":"); gone.push_str(svc.store.stage_tree(sess, base, next)?.id)
+            let st = svc.store.stage_tree(sess, base, next, .None, validated)?
+            tree_digest = st.tree.clone()
+            gone.push_raw("\"stageId\":"); gone.push_str(st.id)
         } else if rows.is_empty() {
+            if !lean {
+                tree_digest = match svc.store.revisions.get_view(base) {
+                    .Some(r) => r.tree.clone()
+                    .None => next.fingerprint()
+                }
+            }
             gone.push_raw("\"revision\":"); gone.push_str(base); gone.push_raw(",\"unchanged\":true")
         } else {
             let message = j_opt_str(args, "message") ?? op.clone()
-            gone.push_raw("\"revision\":"); gone.push_str(svc.store.commit_tree(sess, base, .None, next, message)?.id)
+            let rev = svc.store.commit_tree(sess, base, .None, next, message, validated)?
+            tree_digest = rev.tree.clone()
+            gone.push_raw("\"revision\":"); gone.push_str(rev.id)
         }
     }
     let jb = JsonOut.with_capacity(details.len() + 512u64)
@@ -306,7 +319,7 @@ fn EngineService.save_edit(
         jb.push_byte(123u8)
         jb.push_raw(gone.into_str())
         jb.push_raw(",\"base\":"); jb.push_str(base)
-        jb.push_raw(",\"tree\":"); jb.push_str(next.fingerprint())
+        jb.push_raw(",\"tree\":"); jb.push_str(tree_digest)
         jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
         jb.push_raw(",\"invalidated\":"); jb.push_str_list(invalidated_subsystems(old, next, rows.view_of()).view_of())
         jb.push_raw(",\"details\":"); jb.push_raw(details)
