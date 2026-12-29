@@ -130,6 +130,9 @@ pub struct WebPlayerSession {
     pub time_seconds: f32
     pub last_scene_out: str
     pub last_scene_err: str
+    /// The first browser fault belongs to this device. Subsequent invalid
+    /// commands can be consequences of the same resource creation failure.
+    gpu_fault: str = ""
 }
 
 /// Boxes a `WebGameSession` onto the heap and registers it in `std.hot` (24-byte slot payload).
@@ -993,6 +996,19 @@ pub fn pe_gpu_read_out(handle: u64, mut out: [u8]) -> u32 {
     write_str_out(sv[0u64].last_scene_out, mut out)
 }
 
+/// Browser device events are asynchronous and outside the command stream.
+/// Keep scoped errors and device-loss recovery on their existing paths.
+@export("pe_gpu_uncaptured")
+pub fn pe_gpu_uncaptured(handle: u64, message: [u8]) {
+    if message.is_empty() { return }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if !sl[0u64].gpu_fault.is_empty() { return }
+    let count = std.num.min(message.len(), 16384u64)
+    sl[0u64].gpu_fault = std.text.from_utf8_lossy(message[0u64..count])
+}
+
 @export("pe_gpu_last_error")
 pub fn pe_gpu_last_error(handle: u64, mut out: [u8]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
@@ -1002,9 +1018,9 @@ pub fn pe_gpu_last_error(handle: u64, mut out: [u8]) -> u32 {
         return write_str_out(sv[0u64].last_scene_err, mut out)
     }
     if sv[0u64].scene_painter is .Some(spb) {
-        return write_str_out(spb.view_of()[0u64].last_err, mut out)
+        if !spb.view_of()[0u64].last_err.is_empty() { return write_str_out(spb.view_of()[0u64].last_err, mut out) }
     }
-    0u32
+    write_str_out(sv[0u64].gpu_fault, mut out)
 }
 
 @export("pe_gpu_awaits")
@@ -1060,14 +1076,14 @@ pub fn pe_gpu_report(handle: u64, bounded: u32, mut out: [u8]) -> u32 {
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sl = sb.view_of_mut()
     if sl[0u64].plane is .Some(pb) {
-        let text=pb.view_of()[0u64].report(sl[0u64].ui.view_of()[0u64])
+        let text=pb.view_of()[0u64].report(sl[0u64].ui.view_of()[0u64],sl[0u64].gpu_fault)
         sl[0u64].last_scene_out=text.clone()
         return write_str_out(text,mut out)
     }
     if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
         let txt = {
             let spl = spb.view_of_mut()
-            spl[0u64].report_json(sl[0u64].ui.view_of()[0u64], bounded != 0u32)
+            spl[0u64].report_json(sl[0u64].ui.view_of()[0u64], bounded != 0u32, sl[0u64].gpu_fault)
         }
         sl[0u64].last_scene_out = txt.clone()
         sl[0u64].scene_painter = .Some(move spb)

@@ -953,7 +953,10 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,...(d.omittedLights&&{omittedLights:d.omittedLights}),grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      if(d.gpuFault&&telemetry.gpuFault!==d.gpuFault)sample(errors,d.gpuFault,24)
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,...(d.omittedLights&&{omittedLights:d.omittedLights}),grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick}
+      if(d.gpuFault)telemetry.gpuFault=d.gpuFault
+      break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId

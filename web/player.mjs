@@ -2078,9 +2078,58 @@ function createGpuExecutor(device, options = {}) {
   }
 }
 
+// WebGPU reports many creation and submission errors asynchronously. Listen
+// on the actual device owner, without consuming events or popping user scopes.
+function watchGpuFault(device, receive) {
+  if (typeof device?.addEventListener !== 'function') return null
+  let watching = true
+  function stop() {
+    if (!watching) return
+    watching = false
+    device.removeEventListener?.('uncapturederror', fault)
+  }
+  function fault({ error }) {
+    if (!watching || !error) return
+    stop()
+    const name = error.name || error.constructor?.name
+    const kind = name?.startsWith('GPU') ? name : 'GPUError'
+    receive((kind + (error.message ? ': ' + error.message : '')).slice(0, 4096))
+  }
+  device.addEventListener('uncapturederror', fault)
+  return stop
+}
+
+// A frame can fail during setup, before the owning Wasm session is attached.
+// Keep the first message for that owner, including during pipeline warmup.
+function gpuFaultRelay(e, device, first = '') {
+  let owner = 0n
+  function publish() {
+    if (!owner || !first || poisoned || activeWasm?.exports !== e || typeof e.pe_gpu_uncaptured !== 'function') return
+    try {
+      withU8(e, first, (p, n) => e.pe_gpu_uncaptured(owner, p, n))
+    } catch {
+      // A failed allocation can also leave Wasm without scratch space.
+      // The browser copy remains available to the diagnostic report.
+    }
+  }
+  function receive(message) {
+    if (first || !message) return
+    first = message
+    publish()
+  }
+  const stop = watchGpuFault(device, receive)
+  return {
+    receive,
+    bind(handle) { owner = handle; publish() },
+    read: () => first,
+    close() { owner = 0n; stop?.() },
+  }
+}
+
 export function createGpuDriver(device, options = {}) {
   const wasm = requireWasm()
   const e = wasm.exports
+  const faults = options.faults ?? gpuFaultRelay(e, device)
   const preferredFormat = options.preferredFormat ?? 'bgra8unorm'
   const hasTimestamps = Boolean(
     device?.features?.has?.('timestamp-query') &&
@@ -2287,6 +2336,7 @@ export function createGpuDriver(device, options = {}) {
   function close() {
     if (closed) return
     closed = true
+    faults.close()
     e.pe_gpu_timing_close(meter)
     executor.close()
     freeBytes(e, headerSlot.ptr, headerSlot.cap)
@@ -2351,6 +2401,8 @@ export function createGpuDriver(device, options = {}) {
 
   return {
     isWorkerThread: false,
+    bindGpuFault: faults.bind,
+    gpuFault: faults.read,
     headerPtr: () => headerSlot.ptr,
     replaySessionHeader,
     scanAndPrewarmSessionHeader,
@@ -2460,6 +2512,7 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
     if (!s || s.closed) return
     s.closed = true
     sessions.delete(sessionId)
+    s.stopGpuFault?.()
     try { s.executor?.close() } catch {}
     try { s.context?.unconfigure?.() } catch {}
     if (s.ownsDevice) {
@@ -2534,18 +2587,26 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
       }
       session.device = device
       session.ownsDevice = ownsDevice
+      session.stopGpuFault = watchGpuFault(device, message => {
+        if (session.closed || session.lostReason) return
+        // The client registers its session when configureSurface resolves.
+        if (session.configured) post({ type: 'gpuFault', sessionId, message })
+        else session.openingFault = message
+      })
       post({ type: 'deviceOpened', sessionId })
       if (device?.lost && typeof device.lost.then === 'function') {
         device.lost.then((info) => {
           if (session.closed) return
           const reason = `${info?.reason ?? 'unknown'} ${info?.message ?? ''}`.trim()
           session.lostReason = reason
+          session.stopGpuFault?.()
           notifyFailed()
           post({ type: 'deviceLost', sessionId, reason })
         }, () => {})
       }
       replyOk(rpcId, { deviceCaps: serializeGpuCaps(device) })
     } catch (err) {
+      session.stopGpuFault?.()
       replyErr(rpcId, err)
     }
   }
@@ -2576,6 +2637,7 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
         }
       }
       if (!surface) {
+        session.stopGpuFault?.()
         if (session.ownsDevice) try { device.destroy?.() } catch {}
         sessions.delete(sessionId)
         replyErr(rpcId, failure ?? new Error('No WebGPU surface available.'))
@@ -2605,10 +2667,13 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
       }
       replyOk(rpcId, {
         surface,
+        openingFault: session.openingFault,
         hasTimestamps: session.executor.hasTimestamps(),
         availableQuerySlots: slots?.length ?? 0,
       })
+      session.configured = true
     } catch (err) {
+      session.stopGpuFault?.()
       replyErr(rpcId, err)
     }
   }
@@ -3089,6 +3154,9 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
       case 'compileEvent':
         sessions.get(msg.sessionId)?.onCompileEvent(msg)
         return
+      case 'gpuFault':
+        sessions.get(msg.sessionId)?.onGpuFault(msg.message)
+        return
       case 'adapterSeen':
         if (msg.sessionId === host.activeSessionId) host.hooks.onAdapterSeen?.()
         return
@@ -3132,6 +3200,7 @@ export function attachGpuSubmitWorker(canvas, worker, hooks = {}) {
 function createGpuWorkerDriver(host, sessionId, openInfo) {
   const wasm = requireWasm()
   const e = wasm.exports
+  const faults = gpuFaultRelay(e, null, openInfo.openingFault)
   const hasTimestamps = Boolean(openInfo.hasTimestamps)
   const availableQuerySlots = openInfo.availableQuerySlots ?? 0
   const queryLayout = openInfo.queryLayout
@@ -3196,6 +3265,7 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
   }
 
   host.registerSession(sessionId, {
+    onGpuFault: faults.receive,
     onFrameDone(msg) {
       if (msg.seq > completedSeq) completedSeq = msg.seq
       if (msg.isDraw && msg.drawSeq > completedDrawSeq) completedDrawSeq = msg.drawSeq
@@ -3527,6 +3597,7 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
     closed = true
     host.rejectSessionRpcs(sessionId, new Error('GPU driver is closed'))
     host.unregisterSession(sessionId)
+    faults.close()
     rejectInFlightReadbacks()
     wakeReadyWaiters()
     try { host.post({ type: 'close', sessionId }) } catch {}
@@ -3541,6 +3612,8 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
 
   return {
     isWorkerThread: true,
+    bindGpuFault: faults.bind,
+    gpuFault: faults.read,
     headerPtr: () => headerSlot.ptr,
     replaySessionHeader,
     scanAndPrewarmSessionHeader,
@@ -3993,6 +4066,7 @@ export class Renderer {
     this._exports = requireWasm().exports
     this._sessionHandle = handle
     this._driver = driver
+    driver?.bindGpuFault?.(handle)
     this._device = device
     this._context = info.context ?? null
     this._scenePainter = Boolean(info.scenePainter)
@@ -4179,6 +4253,7 @@ export class Renderer {
       surface = cfgRes.surface
       hasSurface = Boolean(adapterRes.hasSurface)
       driver = createGpuWorkerDriver(host, sessionId, {
+        openingFault: cfgRes.openingFault,
         hasTimestamps: cfgRes.hasTimestamps,
         availableQuerySlots: cfgRes.availableQuerySlots,
         queryLayout,
@@ -4208,6 +4283,7 @@ export class Renderer {
           [width, height, resolveWidth ?? 0, resolveHeight ?? 0, plan.maxTextureDimension2D], 4)
       }
       sizePresentationCanvas(context?.canvas ?? canvas, width, height)
+      const faults = gpuFaultRelay(e, device)
       for (const candidate of plan.surfaces) {
         try {
           context?.configure?.({ device, ...candidate.descriptor })
@@ -4218,10 +4294,12 @@ export class Renderer {
         }
       }
       if (!surface) {
+        faults.close()
         if (adapter) device.destroy?.()
         throw failure ?? Error('No WebGPU surface available.')
       }
       driver = createGpuDriver(device, {
+        faults,
         context,
         preferredFormat: surface.descriptor.format,
         getSwapchainView: options.getSwapchainView,
@@ -4664,6 +4742,9 @@ export class Renderer {
       report.deviceLimits = report.device.limits
     }
     report.resources = this._driver.resourceCount()
+    // Stock renderers and older Wasm packages may lack the session field.
+    const fault = this._driver.gpuFault?.()
+    if (fault && !report.gpuFault) report.gpuFault = fault
     this._driver.applyGpuTimings(report)
     if (!measured) report.memoryEstimate = e.memory.buffer.byteLength
     report.timing = {
