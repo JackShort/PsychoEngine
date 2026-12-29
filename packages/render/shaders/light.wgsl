@@ -496,11 +496,13 @@ fn grid_corners(p:vec3f,v:GridView)->GridCorners{
 }
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
    let v=grid_view(level);
+   // An unavailable grid holds nothing. A previous ray in this same
+   // invocation may have gathered a different, still resident level.
+   grid_held=0.;
    if !v.ready{return vec4f(0.);}
    let biased=p+n*min(.179,.118*v.spacing.x);
    let c=grid_corners(biased,v);
    var total=vec4f(0.);
-   grid_held=0.;
    // Each X pair shares row and plane weights. Read each probe at its
    // tap so both records need not stay live at the same time.
    for(var j=0u;j<4u;j++){
@@ -524,12 +526,12 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    let v=grid_view(level);
+   grid_held=0.;
    if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
    let biased=p+n*min(.179,.118*v.spacing.x);
    let c=grid_corners(biased,v);
    var along_n=vec4f(0.);
    var along_r=vec3f(0.);
-   grid_held=0.;
    for(var j=0u;j<4u;j++){
       let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
       let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
