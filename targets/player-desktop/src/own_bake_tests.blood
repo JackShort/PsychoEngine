@@ -1,0 +1,94 @@
+namespace pe_player_desktop
+
+/// Objects in the dark. All light there comes from materials whose code glows.
+priv fn dark_project(dir: str, terrain: str, entities: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    let game = "{\"schema\":1,\"id\":\"own-bake\",\"name\":\"Own bake\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":${terrain}}"
+    let all = ["{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,3,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}}"].to_vec()
+    for one in entities { all.push(one.clone()) }
+    pt_test_write_project(dir, game, pt_test_scene_json(all.view_of()))?
+    std.sys.Fs.make_dir_all("${dir}/materials") catch { _ => return .Err("no folder for materials") }
+    let glows = "{\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#00ff00\"}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * 4.0;\\nreturn o;\"}"
+    std.sys.Fs.write("${dir}/materials/glows.json", std.bytes.of_str(glows)) catch { _ => return .Err("could not write the material") }
+    .Ok(())
+}
+
+/// How much light of each colour the texels of a scene take in, and how many texels get any.
+priv fn bake_colors(mut b: NativeGpuBackend, dir: str) -> Result<([f64; 3], u64), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let read = read_folder(dir)
+    for issue in read.issues { return .Err("${issue.path}: ${issue.message}") }
+    let ask = pe_light_baker.Ask { texels_per_meter: 2.0f32, ..pe_light_baker.Ask.default() }
+    let trace = pe_light_baker.TraceOptions { samples: 64u32, bounces: 2u32, seed: 3u32, probe_spacing: 0.0f32, reflection_edge: 0u32, ..pe_light_baker.TraceOptions.default() }
+    let scene = pe_light_baker.extract_bake_scene(read.project, read.library, pe_codec.SortedMap.new<art.ModelFile>(), pe_codec.SortedMap.new<bool>(), .None, ask)?
+    let session = match try pe_light_baker.SceneBakeSession.start(move scene, pe_codec.SortedMap.new<str>(), "light-main", .None, ask, trace, .None, 32u64 * 1024u64 * 1024u64, 1.0f32, .None) {
+        .Ok(s) => move s
+        .Err(_) => return .Err("the bake did not start")
+    }
+    let (asked, given, taken) = ("${dir}/scene.bin", "${dir}/in.bin", "${dir}/out.bin")
+    std.sys.Fs.write(asked, pe_light_baker.encode_bake_scene_bin(session.scene)) catch { _ => return .Err("no room for the scene") }
+    let host = gpu_bake_host_init(mut b, dir, asked)?
+    defer { gpu_bake_host_close(host) }
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    let lit = 0u64
+    loop {
+        let step: pe_light_baker.BakeStepResult = match session.next_gpu_work(4096u64) {
+            .StepReady { step } => move step
+            .Surface { samples, bounces, seed, clamp, rows, item_count, .. } => {
+                std.sys.Fs.write(given, pe_light_baker.encode_gpu_f32_bin(rows.view_of())) catch { _ => return .Err("no room for the texels") }
+                let (_, wrong) = gpu_bake_host_dispatch_chunk(mut host, "surface", given, taken, item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32)?
+                if wrong > 0u32 { return .Err("the card refused a bake") }
+                let raw = std.sys.Fs.read(taken) catch { _ => return .Err("no light came back") }
+                let out = pe_light_baker.decode_gpu_f32_bin(raw.view_of())?
+                for i in 0u64..item_count.to_u64() {
+                    // Where the light of each colour leans to, as path_bake.wgsl adds it up
+                    let any = 0.0
+                    for c in 0u64..3u64 {
+                        for k in 0u64..3u64 { any += std.f64.abs(out[i * 28u64 + 16u64 + c * 4u64 + k].to_f64()) }
+                        for k in 0u64..3u64 { sums[c] += std.f64.abs(out[i * 28u64 + 16u64 + c * 4u64 + k].to_f64()) }
+                    }
+                    if any > 0.0 { lit += 1u64 }
+                }
+                session.absorb_gpu_work(out.view_of())
+            }
+            _ => return .Err("nobody asked for light in the air")
+        }
+        if step is .AllDone { break }
+    }
+    .Ok((sums, lit))
+}
+
+test "baked light: what glows by its own code lights the room, and so does the ground" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let dir = "/tmp/pe-test-own-bake"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let b = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        // A hidden part in front: the numbers of the others must not move.
+        let floor = "{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"group\",\"visible\":false,\"parts\":[{\"kind\":\"box\",\"size\":[1,1,1]}]},{\"kind\":\"box\",\"size\":[4,0.2,4],\"color\":\"#ffffff\",\"roughness\":1}]}}}"
+        let panel = "{\"id\":\"panel\",\"name\":\"panel\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.2,4],\"material\":\"glows\"}}}"
+        let scenes = [
+            ("panel", "{\"form\":\"void\",\"water\":\"dry\"}", [floor.clone(), panel].to_vec()),
+            ("ground", "{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#8a4020\",\"surfaces\":{\"ground\":{\"material\":\"glows\",\"meters\":2}}}", [floor].to_vec()),
+        ]
+        for (name, terrain, entities) in scenes {
+            assert dark_project("${dir}/${name}", terrain, entities.view_of()) is .Ok(_)
+            let (light, lit) = match bake_colors(mut b, "${dir}/${name}") {
+                .Ok(all) => all
+                .Err(why) => { std.sys.Stdio.eprintln("bake of ${name}: ${why}"); assert false; return }
+            }
+            std.sys.Stdio.eprintln("[own bake] ${name}: ${light[0u64]} ${light[1u64]} ${light[2u64]} on ${lit} texels")
+            assert lit > 20u64
+            assert light[1u64] > 1.0 && light[0u64] < light[1u64] * 0.02 && light[2u64] < light[1u64] * 0.02
+        }
+    }
+}

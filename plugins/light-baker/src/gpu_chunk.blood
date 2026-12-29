@@ -10,10 +10,10 @@
 namespace pe_light_baker
 
 // ---------------------------------------------------------------------------
-// Binary Transport Codec (`PGBS1` Scene + Raw Little-Endian `f32` Row Buffers)
+// Binary Transport Codec (`GBS2` Scene + Raw Little-Endian `f32` Row Buffers)
 // ---------------------------------------------------------------------------
 
-priv const GPU_BAKE_SCENE_MAGIC: u32 = 0x3153_4247u32 // "GBS1"
+priv const GPU_BAKE_SCENE_MAGIC: u32 = 0x3253_4247u32 // "GBS2"
 
 priv fn gbc_push_u32(mut out: Vec<u8>, v: u32) {
     out.push((v & 255u32).to_u8())
@@ -24,12 +24,6 @@ priv fn gbc_push_u32(mut out: Vec<u8>, v: u32) {
 
 priv fn gbc_push_f32(mut out: Vec<u8>, v: f32) {
     gbc_push_u32(mut out, std.f32.to_bits(v))
-}
-
-priv fn gbc_push_vec3(mut out: Vec<u8>, v: pe_math.Vec3) {
-    gbc_push_f32(mut out, v.x)
-    gbc_push_f32(mut out, v.y)
-    gbc_push_f32(mut out, v.z)
 }
 
 priv fn gbc_read_u32(raw: [u8], mut pos: u64) -> Result<u32, str> {
@@ -47,127 +41,82 @@ priv fn gbc_read_f32(raw: [u8], mut pos: u64) -> Result<f32, str> {
     .Ok(std.f32.from_bits(w))
 }
 
-priv fn gbc_read_vec3(raw: [u8], mut pos: u64) -> Result<pe_math.Vec3, str> {
-    let x = gbc_read_f32(raw, mut pos)?
-    let y = gbc_read_f32(raw, mut pos)?
-    let z = gbc_read_f32(raw, mut pos)?
-    .Ok(pe_math.Vec3.new(x, y, z))
+/// A part of the scene whose light is baked, by its object and its number among the parts of that.
+@derive(Eq, Show)
+pub struct GpuBakePart {
+    pub entity: str
+    pub part: u32
 }
 
-/// Decoded static triangle record sent to the GPU bake host.
-@derive(Copy)
-pub struct GpuBakeTriPacket {
-    pub orig_id: u32
-    pub v0: pe_math.Vec3
-    pub v1: pe_math.Vec3
-    pub v2: pe_math.Vec3
-    pub n0: pe_math.Vec3
-    pub n1: pe_math.Vec3
-    pub n2: pe_math.Vec3
-    pub uv0: [f32; 2]
-    pub uv1: [f32; 2]
-    pub uv2: [f32; 2]
-    pub mat_idx: u32
-    pub group_id: u32
+/// A triangle that texels of baked light lie on.
+@derive(Copy, Eq, Show)
+pub struct GpuBakeFace {
+    /// Its number in `BakeScene.tris`, by which `CoverSpot` names it
+    pub id: u32
+    /// Which of the parts, which piece of that and which triangle of the piece
+    pub part: u32
+    pub seat: [u32; 2]
 }
 
-/// Decoded static scene packet sent once per bake via `"light-bake-init"`.
+/// What the player has to know of a scene to bake its light. The scene itself it opens from the project,
+/// as for a picture, so that light meets the same surfaces in both.
+@derive(Eq, Show)
 pub struct GpuBakeScenePacket {
-    pub orig_tri_count: u32
-    pub tris: Vec<GpuBakeTriPacket>
-    pub mats: Vec<BakeMat>
+    /// How many triangles the scene of the baker has
+    pub triangles: u32
+    pub parts: Vec<GpuBakePart>
+    pub faces: Vec<GpuBakeFace>
 }
 
-/// Encodes all non-moving triangles and materials of `scene` into exact binary `GBS1` format
-/// preserving original `BakeScene.tris` indices (`orig_id`) so GPU `path_bake` `CoverSpot.tri_id`
-/// maps 1:1 to BVH leaf indices!
-@deterministic
+/// The parts and triangles of a scene that get baked light.
 pub fn encode_bake_scene_bin(scene: BakeScene) -> Vec<u8> {
-    let static_n = 0u64
-    for i in 0u64..scene.tris.len() {
-        if !scene.tris[i].moving { static_n += 1u64 }
-    }
-    let out = Vec.with_capacity<u8>(16u64 + static_n * 108u64 + scene.mats.len() * 44u64)
+    let faces = 0u64
+    for p in scene.parts { faces += p.faces.len() }
+    let out = Vec.with_capacity<u8>(16u64 + scene.parts.len() * 40u64 + faces * 16u64)
     gbc_push_u32(mut out, GPU_BAKE_SCENE_MAGIC)
     gbc_push_u32(mut out, scene.tris.len().to_u32())
-    gbc_push_u32(mut out, static_n.to_u32())
-    gbc_push_u32(mut out, scene.mats.len().to_u32())
-    for i in 0u64..scene.tris.len() {
-        let tr = scene.tris[i]
-        if tr.moving { continue }
-        let v1 = tr.v0.add(tr.e1)
-        let v2 = tr.v0.add(tr.e2)
-        let group_id = if tr.part_idx != unwrap.NONE_U32 {
-            tr.part_idx
-        } else {
-            1_000_000u32 + tr.mat_idx
-        }
-        gbc_push_u32(mut out, i.to_u32())
-        gbc_push_vec3(mut out, tr.v0)
-        gbc_push_vec3(mut out, v1)
-        gbc_push_vec3(mut out, v2)
-        gbc_push_vec3(mut out, tr.n0)
-        gbc_push_vec3(mut out, tr.n1)
-        gbc_push_vec3(mut out, tr.n2)
-        gbc_push_f32(mut out, tr.uv0[0u64]); gbc_push_f32(mut out, tr.uv0[1u64])
-        gbc_push_f32(mut out, tr.uv1[0u64]); gbc_push_f32(mut out, tr.uv1[1u64])
-        gbc_push_f32(mut out, tr.uv2[0u64]); gbc_push_f32(mut out, tr.uv2[1u64])
-        gbc_push_u32(mut out, tr.mat_idx)
-        gbc_push_u32(mut out, group_id)
+    gbc_push_u32(mut out, scene.parts.len().to_u32())
+    gbc_push_u32(mut out, faces.to_u32())
+    for p in scene.parts {
+        let name = std.bytes.of_str(p.block.entity)
+        gbc_push_u32(mut out, p.block.part)
+        gbc_push_u32(mut out, name.len().to_u32())
+        for b in name { out.push(b) }
     }
-    for i in 0u64..scene.mats.len() {
-        let m = scene.mats[i]
-        gbc_push_vec3(mut out, m.albedo)
-        gbc_push_vec3(mut out, m.emission)
-        gbc_push_f32(mut out, m.roughness)
-        gbc_push_f32(mut out, m.metallic)
-        gbc_push_u32(mut out, if m.is_glass { 1u32 } else { 0u32 })
-        gbc_push_f32(mut out, m.ior)
-        gbc_push_f32(mut out, m.opacity)
+    for i in 0u64..scene.parts.len() {
+        for f in scene.parts[i].faces {
+            let seat = scene.tris[f.tri_id.to_u64()].seat
+            for n in [f.tri_id, i.to_u32(), seat[0u64], seat[1u64]] { gbc_push_u32(mut out, n) }
+        }
     }
     out
 }
 
-/// Decodes a `GBS1` binary scene packet inside the authoring preview worker.
 pub fn decode_bake_scene_bin(raw: [u8]) -> Result<GpuBakeScenePacket, str> {
     let pos = 0u64
-    let magic = gbc_read_u32(raw, mut pos)?
-    if magic != GPU_BAKE_SCENE_MAGIC { return .Err("invalid GBS1 bake scene header") }
-    let orig_tri_count = gbc_read_u32(raw, mut pos)?
-    let static_n = gbc_read_u32(raw, mut pos)?.to_u64()
-    let mat_n = gbc_read_u32(raw, mut pos)?.to_u64()
-    let tris = Vec.with_capacity<GpuBakeTriPacket>(static_n)
-    for _ in 0u64..static_n {
-        let orig_id = gbc_read_u32(raw, mut pos)?
-        let v0 = gbc_read_vec3(raw, mut pos)?
-        let v1 = gbc_read_vec3(raw, mut pos)?
-        let v2 = gbc_read_vec3(raw, mut pos)?
-        let n0 = gbc_read_vec3(raw, mut pos)?
-        let n1 = gbc_read_vec3(raw, mut pos)?
-        let n2 = gbc_read_vec3(raw, mut pos)?
-        let u0 = gbc_read_f32(raw, mut pos)?; let w0 = gbc_read_f32(raw, mut pos)?
-        let u1 = gbc_read_f32(raw, mut pos)?; let w1 = gbc_read_f32(raw, mut pos)?
-        let u2 = gbc_read_f32(raw, mut pos)?; let w2 = gbc_read_f32(raw, mut pos)?
-        let mat_idx = gbc_read_u32(raw, mut pos)?
-        let group_id = gbc_read_u32(raw, mut pos)?
-        tris.push(GpuBakeTriPacket {
-            orig_id, v0, v1, v2, n0, n1, n2
-            uv0: [u0, w0], uv1: [u1, w1], uv2: [u2, w2]
-            mat_idx, group_id
-        })
+    if gbc_read_u32(raw, mut pos)? != GPU_BAKE_SCENE_MAGIC { return .Err("this is not a scene for baked light") }
+    let triangles = gbc_read_u32(raw, mut pos)?
+    let part_n = gbc_read_u32(raw, mut pos)?.to_u64()
+    let face_n = gbc_read_u32(raw, mut pos)?.to_u64()
+    let parts: Vec<GpuBakePart> = []
+    for _ in 0u64..part_n {
+        let part = gbc_read_u32(raw, mut pos)?
+        let size = gbc_read_u32(raw, mut pos)?.to_u64()
+        if size > raw.len() - pos { return .Err("the scene for baked light ends in the name of a part") }
+        parts.push(GpuBakePart { entity: std.text.from_utf8_lossy(raw[pos..pos + size]), part })
+        pos += size
     }
-    let mats = Vec.with_capacity<BakeMat>(mat_n)
-    for _ in 0u64..mat_n {
-        let albedo = gbc_read_vec3(raw, mut pos)?
-        let emission = gbc_read_vec3(raw, mut pos)?
-        let roughness = gbc_read_f32(raw, mut pos)?
-        let metallic = gbc_read_f32(raw, mut pos)?
-        let is_glass = gbc_read_u32(raw, mut pos)? != 0u32
-        let ior = gbc_read_f32(raw, mut pos)?
-        let opacity = gbc_read_f32(raw, mut pos)?
-        mats.push(BakeMat { albedo, emission, roughness, metallic, is_glass, ior, opacity })
+    if face_n * 16u64 != raw.len() - pos { return .Err("the scene for baked light has ${raw.len() - pos} bytes for ${face_n} triangles") }
+    let faces = Vec.with_capacity<GpuBakeFace>(face_n)
+    for _ in 0u64..face_n {
+        let id = gbc_read_u32(raw, mut pos)?
+        let part = gbc_read_u32(raw, mut pos)?
+        let piece = gbc_read_u32(raw, mut pos)?
+        let nth = gbc_read_u32(raw, mut pos)?
+        if id >= triangles || part.to_u64() >= part_n { return .Err("a triangle for baked light is of no part") }
+        faces.push(GpuBakeFace { id, part, seat: [piece, nth] })
     }
-    .Ok(GpuBakeScenePacket { orig_tri_count, tris: move tris, mats: move mats })
+    .Ok(GpuBakeScenePacket { triangles, parts: move parts, faces: move faces })
 }
 
 /// Encodes a flat `f32` array into raw little-endian bytes for zero-loss GPU IPC.

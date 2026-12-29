@@ -654,6 +654,8 @@ pub struct GpuBakeHostSession {
     pub keeper: pe_render.Keeper
     pub kernels: pe_render.GpuPathBakeKernels
     pub bake: pe_render.GpuPathBakeSession
+    /// The leaf of each triangle of the baker that texels lie on, by its number there
+    pub leaves: Vec<u32>
     pub sample_ids_buf: pe_gpu_abi.Buffer
     pub total_dispatches: u64
 }
@@ -671,49 +673,50 @@ priv fn gpu_pt_alloc_sample_ids_buf(mut keeper: pe_render.Keeper, count: u32) ->
     .Ok(buf)
 }
 
-/// Converts a decoded `pe_light_baker.GpuBakeScenePacket` into `pe_render.DirectPathTri` & `DirectPathMat`.
-priv fn bake_packet_to_direct(
-    pkt: pe_light_baker.GpuBakeScenePacket,
-) -> (Vec<pe_render.DirectPathTri>, Vec<pe_render.DirectPathMat>) {
-    let tris = Vec.with_capacity<pe_render.DirectPathTri>(pkt.tris.len())
-    for i in 0u64..pkt.tris.len() {
-        let t = pkt.tris[i]
-        tris.push(pe_render.DirectPathTri {
-            v0: t.v0, v1: t.v1, v2: t.v2
-            n0: t.n0, n1: t.n1, n2: t.n2
-            uv0: t.uv0, uv1: t.uv1, uv2: t.uv2
-            mat_idx: t.mat_idx
-            group_id: t.group_id
-            orig_id: t.orig_id
-        })
+/// Whether part `wanted` of a look is shown. A hidden part hides what belongs to it. `count` is how many
+/// parts came before, counted as `art.collect_placed_parts` does.
+priv fn part_shows(v: world.VisualSpec, wanted: u32, above: bool, mut count: u32) -> Option<bool> {
+    let shown = above && v.visible
+    if v.kind != "group" {
+        if count == wanted { return .Some(shown) }
+        count += 1u32
     }
-    let mats = Vec.with_capacity<pe_render.DirectPathMat>(pkt.mats.len())
-    for i in 0u64..pkt.mats.len() {
-        let m = pkt.mats[i]
-        let is_cond = m.metallic > 0.9f32 && m.roughness < 0.25f32
-        mats.push(pe_render.DirectPathMat {
-            albedo: m.albedo
-            opacity: m.opacity
-            emission: m.emission
-            roughness: m.roughness
-            metallic: m.metallic
-            is_glass: m.is_glass
-            glass_weight: 1.0f32
-            glass_roughness: if m.is_glass { m.roughness } else { 0.0f32 }
-            ior: m.ior
-            conductor: is_cond
-            casts_shadow: true
-            is_skin: false
-            glass_depth: 0.02f32
-            tag: 2000u32 + i.to_u32()
-        })
+    for one in v.parts { if part_shows(one, wanted, shown, mut count) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// The leaf for each triangle of the baker, by its number there. Both have the triangles of a piece in the
+/// order of its mesh. Nobody sees the light of a hidden part, so that one gets the first leaf.
+priv fn bake_leaves(p: world.Project, asked: pe_light_baker.GpuBakeScenePacket, stands: [pe_render.PathStand], leaf_of: [u32], lacks: Vec<str>) -> Result<Vec<u32>, str> {
+    let known = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..stands.len() { let _ = known.insert("${stands[i].tag} ${stands[i].seat[0u64]} ${stands[i].seat[1u64]}", i) }
+    let out = Vec.filled<u32>(asked.triangles.to_u64(), 0u32)
+    let last: Option<(u32, u32)> = .None
+    let stand: Option<pe_render.PathStand> = .None
+    for f in asked.faces {
+        let part = asked.parts[f.part.to_u64()]
+        if last != .Some((f.part, f.seat[0u64])) {
+            last = .Some((f.part, f.seat[0u64]))
+            let .Some(at) = p.find_entity(part.entity) else { return .Err("the project has no entity '${part.entity}', whose light is to be baked") }
+            stand = match known.get_cloned("${pe_render.FIRST_TAG + at.to_u32()} ${part.part} ${f.seat[0u64]}") { .Some(i) => .Some(stands[i]), .None => .None }
+            if stand is .None && p.scene.entities[at].visual is .Some(v) {
+                let count = 0u32
+                if part_shows(v, part.part, true, mut count) == .Some(true) {
+                    return .Err("part ${part.part} of '${part.entity}' is not in the picture that its light is baked from\n${std.text.join(lacks, "\n")}")
+                }
+            }
+        }
+        let .Some(s) = stand else { continue }
+        if f.seat[1u64] >= s.count { return .Err("part ${part.part} of '${part.entity}' has ${s.count} triangles in the picture that its light is baked from, and the baker asks for number ${f.seat[1u64]}") }
+        out[f.id.to_u64()] = leaf_of[(s.first + f.seat[1u64]).to_u64()]
     }
-    (move tris, move mats)
+    .Ok(out)
 }
 
 /// Opens a warm GPU light-bake session on `backend.wgpu_ctx`: primes `Painter` for `project_root`
 /// (real sky/sun/lamps/FrameBlock/textures), compiles `path_bake.wgsl` (`path_bake`, `path_air`,
-/// `path_mirror`), and uploads the exact `GBS1` static scene BVH + `pt_mesh` into GPU VRAM!
+/// `path_mirror`), and captures the still part of its picture, with every detail of its models. So light
+/// that is baked meets the same maps, materials and scenery as a path trace.
 pub fn gpu_bake_host_init(
     mut backend: NativeGpuBackend,
     project_root: str,
@@ -725,15 +728,13 @@ pub fn gpu_bake_host_init(
     let scene_bytes = std.sys.Fs.read(scene_bin_path) catch {
         _ => return .Err("cannot read bake scene binary '${scene_bin_path}'")
     }
-    let pkt = pe_light_baker.decode_bake_scene_bin(scene_bytes.view_of())?
-    let orig_total = pkt.orig_tri_count.to_u64()
-    let (direct_tris, direct_mats) = bake_packet_to_direct(pkt)
+    let asked = pe_light_baker.decode_bake_scene_bin(scene_bytes.view_of())?
 
-    // Load project to get exact `SkyLight`, `OESceneLamp`s, `FrameBlock`, `TextureStore` on GPU!
     let read = read_folder(project_root)
     let proj = move read.project
+    let library: Option<world.MaterialLibrary> = .Some(move read.library)
     let tier = pe_render.QualityTier.of(world.film_tier(proj.named_tier(), .None)?)
-    let (picture, base_limits, _lacks) = opening_picture(project_root, proj, backend, tier, 64u32, 64u32)
+    let (picture, base_limits, lacks) = opening_picture(project_root, proj, backend, tier, 64u32, 64u32, .None, library, .None, 1.0f32, 0.0f32, pe_render.PieceSamples {}, true)
     let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
     let graph = pe_render.gpu_pt_compile_screen_graph(proj)
 
@@ -744,16 +745,13 @@ pub fn gpu_bake_host_init(
 
     let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air)?
     let no_plugins: [(str, str); 0] = []
-    let kernels = pe_render.GpuPathBakeKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), .None, no_plugins)?
+    let kernels = pe_render.GpuPathBakeKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), library, no_plugins, picture.models)?
 
-    let ids = pe_render.gpu_pt_entity_ids(proj)
-    let frame_block = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
-    let frame_buf = keeper.filled(.Rest, "bake frame", gpu.BUF_UNIFORM, frame_block.bytes.view_of()) catch {
-        _ => return .Err("bake frame upload failed")
-    }
-    let gpu_scene = pe_render.gpu_pt_build_direct_scene(
-        painter, mut keeper, direct_tris.view_of(), direct_mats.view_of(), orig_total, frame_buf, true,
-    )?
+    let cap = pe_render.gpu_pt_encode_bake_capture(painter, mut keeper, kernels, picture, proj, graph)?
+    if send_and_wait(ctx, mut keeper)?.validation_errors > 0u32 { return .Err("the capture for baked light failed: ${last_words(ctx)}") }
+    let corners = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, corners.view_of(), kernels.params, true)?
+    let leaves = bake_leaves(proj, asked, cap.stands.view_of(), gpu_scene.leaf_of.view_of(), lacks)?
     let bake_sess = pe_render.GpuPathBakeSession.create(mut keeper, kernels, move gpu_scene, 8u64 * 1024u64 * 1024u64)?
     let sample_ids_buf = gpu_pt_alloc_sample_ids_buf(mut keeper, 65_536u32)?
     let _ = send_and_wait(ctx, mut keeper)?
@@ -764,6 +762,7 @@ pub fn gpu_bake_host_init(
         keeper: move keeper
         kernels: move kernels
         bake: move bake_sess
+        leaves: move leaves
         sample_ids_buf
         total_dispatches: 0u64
     })
@@ -804,7 +803,7 @@ pub fn gpu_bake_host_dispatch_chunk(
 
     // For `path_bake`, remap each spot's original `BakeScene.tris` index -> GPU BVH leaf index in `pt_tris`!
     if kind_u == 0u32 {
-        let leaf_of = host.bake.scene.leaf_of.view_of()
+        let leaf_of = host.leaves.view_of()
         for i in 0u64..item_count.to_u64() {
             let base = i * 28u64
             for q in 0u64..4u64 {

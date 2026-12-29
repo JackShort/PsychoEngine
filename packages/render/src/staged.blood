@@ -8,7 +8,7 @@ namespace pe_render
 pub const NEAR_METERS: f32 = 0.07f32
 pub const FAR_METERS: f32 = 490.0f32
 /// The first tag of an object. Lower ones belong to the ground and what grows on it.
-priv const FIRST_TAG: u32 = 2000u32
+pub const FIRST_TAG: u32 = 2000u32
 
 pub struct Staged {
     pub lens: Lens
@@ -47,6 +47,17 @@ priv struct Casting {
     laid: MaterialDress = MaterialDress {}
     slabs: SlabRows
     issues: Vec<world.Issue>
+    /// Whether models show every detail, however small they are in the picture
+    finest: bool = false
+    /// How many parts of this object came before
+    parts: u32 = 0u32
+}
+
+/// How many parts a look has with all below it, shown or not.
+priv fn parts_of(v: world.VisualSpec) -> u32 {
+    let n = if v.kind == "group" { 0u32 } else { 1u32 }
+    for one in v.parts { n += parts_of(one) }
+    n
 }
 
 /// What a part takes over from those that it belongs to.
@@ -127,7 +138,7 @@ pub fn OpeningView.of(p: world.Project, width: u32, height: u32, selected: Optio
 /// as one storage buffer.
 pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, supplied: bool = false, selected: Option<OpeningCamera> = .None, compact: bool = false, materials: Option<world.MaterialLibrary> = .None,
     sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32,
-    pieces: PieceSamples = PieceSamples {}, binding: u64 = 134_217_728u64,
+    pieces: PieceSamples = PieceSamples {}, binding: u64 = 134_217_728u64, finest: bool = false,
 ) -> Staged {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
@@ -139,7 +150,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
     // How fine a model is depends on where it is seen from.
     let c = Casting {
         models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), book: move book, own: move own, slabs: SlabRows.new()
-        seconds, issues: undrawn_places(t, env)
+        seconds, finest, issues: undrawn_places(t, env)
     }
     let tiles: Option<GroundTiles> = match t.surfaces {
         .Some(s) => .Some(match materials {
@@ -180,6 +191,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
                 }
             }
             let whole = Heir { place: parent, opacity: 1.0f32, casts: true, decals: true, bounces: true }
+            c.parts = 0u32
             c.part(p, library, v, whole, FIRST_TAG + i.to_u32(), "entities.${e.id}.Visual")
         }
     }
@@ -235,24 +247,26 @@ fn Casting.part(mut c: Casting, p: world.Project, library: Library, v: world.Vis
         decals: from.decals && v.receives_decals
         bounces: from.bounces && v.gi
     }
+    let seat = c.parts
+    if v.kind != "group" { c.parts += 1u32 }
     let stands = match here.broken { .Some(form) => form == (c.state.pieces is .Some(_)), .None => true }
     if stands && v.kind != "group" && here.opacity > 0.0f32 {
         if v.kind == "model" {
             match library.models.get_view(v.asset ?? "") {
-                .Some(m) => c.model(m, v, here, tag, path)
+                .Some(m) => c.model(m, v, here, tag, seat, path)
                 .None => c.lacks("${path}.asset", "this model could not be read")
             }
         } else {
-            c.shape(v, here, tag, path)
+            c.shape(v, here, tag, seat, path)
         }
     }
     for i in 0u64..v.parts.len() {
         // A hidden part hides what belongs to it.
-        if v.parts[i].visible { c.part(p, library, v.parts[i], here, tag, "${path}.parts.${i}") }
+        if v.parts[i].visible { c.part(p, library, v.parts[i], here, tag, "${path}.parts.${i}") } else { c.parts += parts_of(v.parts[i]) }
     }
 }
 
-fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, seat: u32, path: str) {
     // Everything that the builder of shapes reads. The size counts too, since a bevel has one width.
     let name = "${v.kind} ${v.size[0u64]} ${v.size[1u64]} ${v.size[2u64]} ${v.segments} ${v.tube} ${v.bevel}"
     if v.kind == "mesh" { name = "mesh ${pe_codec.digest(v.mesh.bytes())}" }
@@ -290,6 +304,7 @@ fn Casting.shape(mut c: Casting, v: world.VisualSpec, at: Heir, tag: u32, path: 
         mesh
         place: at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
         tag
+        seat: [seat, 0u32]
         casts: worn.casts
         bounces: at.bounces && !worn.sheer
         look: worn.look
@@ -378,7 +393,7 @@ priv fn material_book(p: world.Project, library: Library, materials: Option<worl
 }
 
 /// A model from a file, at the level for its size in the picture.
-fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, path: str) {
+fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir, tag: u32, seat: u32, path: str) {
     let model = m.file.model
     let place = at.place.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
@@ -411,7 +426,9 @@ fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir,
     }
     let extent = m.extent(place, pose)
     let wide = extent.pixels(c.eye, c.sight)
-    let level = if c.sight.sees(extent, 0.05f32) { model.level(wide, false, .Base) } else { art.Level.Base }
+    let level = if c.finest {
+        if model.detail is .Some(_) { art.Level.Fine { step: 0u64 } } else { art.Level.Base }
+    } else if c.sight.sees(extent, 0.05f32) { model.level(wide, false, .Base) } else { art.Level.Base }
     let mesh = c.posed_mesh(m, v.asset ?? "", level, pose)
     let pieces = c.pieces_of(m, v.asset ?? "")
     let (joints, skinned) = (c.models.joints.len(), false)
@@ -425,7 +442,7 @@ fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir,
         worn.look.holes = worn.look.holes || m.bulks[i].holes
         // How much light leaves let through and where a skin has its limbs is not known there yet.
         let bounces = at.bounces && !worn.sheer && !worn.look.holes && piece.skin is .None
-        let one = Placed { mesh, part: .Some(model.range(level, i)), piece: .Some(pieces + i.to_u32()), place, tag, casts: worn.casts, bounces, look: worn.look }
+        let one = Placed { mesh, part: .Some(model.range(level, i)), piece: .Some(pieces + i.to_u32()), place, tag, seat: [seat, i.to_u32()], casts: worn.casts, bounces, look: worn.look }
         match piece.skin {
             .Some(s) => {
                 skinned = true

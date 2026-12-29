@@ -19,90 +19,8 @@ pub const GPU_PT_SVGF_OUT_READBACK: u32  = 4105u32
 pub const GPU_PT_SVGF_HIST_READBACK: u32 = 4106u32
 
 // ---------------------------------------------------------------------------
-// Octahedral, IEEE-754 F16, and PathMesh Packing Helpers (`path_capture.wgsl` 1:1)
+// What the card gives back and what it is given
 // ---------------------------------------------------------------------------
-
-/// Octahedral unit-vector encoding matching `path_capture.wgsl::pt_oct`.
-@deterministic
-pub fn pt_pack_oct(v: pe_math.Vec3) -> [f32; 2] {
-    let s = std.f32.abs(v.x) + std.f32.abs(v.y) + std.f32.abs(v.z)
-    if s < 1.0e-20f32 { return [0.0f32, 0.0f32] }
-    let px = v.x / s
-    let py = v.y / s
-    if v.z >= 0.0f32 { return [px, py] }
-    let sx = if px >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-    let sy = if py >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-    [(1.0f32 - std.f32.abs(py)) * sx, (1.0f32 - std.f32.abs(px)) * sy]
-}
-
-/// WGSL `pack2x16snorm` equivalent for 2 floats in `[-1, 1]`.
-@deterministic
-pub fn pt_pack_snorm2x16(a: f32, b: f32) -> u32 {
-    let qa = std.f32.round(pe_math.f32_clamp(a, -1.0f32, 1.0f32) * 32767.0f32).to_i32()
-    let qb = std.f32.round(pe_math.f32_clamp(b, -1.0f32, 1.0f32) * 32767.0f32).to_i32()
-    (qa.to_u32() & 0xffffu32) | ((qb.to_u32() & 0xffffu32) << 16u32)
-}
-
-/// Packs a unit normal using octahedral + `pack2x16snorm` (`path_capture.wgsl:51`).
-@deterministic
-pub fn pt_pack_oct_snorm2x16(v: pe_math.Vec3) -> u32 {
-    let e = pt_pack_oct(v)
-    pt_pack_snorm2x16(e[0u64], e[1u64])
-}
-
-/// Packs tangent xyz + handedness w matching `path_capture.wgsl::pt_oct15`.
-@deterministic
-pub fn pt_pack_oct15(v: pe_math.Vec3, w: f32) -> u32 {
-    let e = pt_pack_oct(v)
-    let qx = std.f32.round(pe_math.f32_clamp(e[0u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 32767.0f32).to_u32() & 32767u32
-    let qy = std.f32.round(pe_math.f32_clamp(e[1u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 32767.0f32).to_u32() & 32767u32
-    let sw = std.f32.round(pe_math.f32_clamp(w, -1.0f32, 1.0f32)).to_i32() + 1i32
-    qx | (qy << 15u32) | ((sw.to_u32() & 3u32) << 30u32)
-}
-
-/// Converts IEEE-754 `f32` to IEEE-754 binary16 (`f16`) bits matching WGSL `pack2x16float`.
-@deterministic
-pub fn pt_f32_to_f16_bits(x: f32) -> u32 {
-    let bits = std.f32.to_bits(x)
-    let sign = (bits >> 16u32) & 0x8000u32
-    let exp = ((bits >> 23u32) & 0xffu32).to_i32() - 127i32
-    let frac = bits & 0x007f_ffffu32
-    if exp == 128i32 {
-        return sign | 0x7c00u32 | (if frac != 0u32 { 0x0200u32 } else { 0u32 })
-    }
-    if exp > 15i32 {
-        return sign | 0x7bffu32
-    }
-    if exp < -14i32 {
-        if exp < -24i32 { return sign }
-        let m = frac | 0x0080_0000u32
-        let sh = (-14i32 - exp + 13i32).to_u32()
-        return sign | ((m + (1u32 << (sh - 1u32))) >> sh)
-    }
-    let he = (exp + 15i32).to_u32()
-    let hf = (frac + 0x0000_1000u32) >> 13u32
-    if hf >= 0x0400u32 {
-        return sign | ((he + 1u32) << 10u32)
-    }
-    sign | (he << 10u32) | hf
-}
-
-/// WGSL `pack2x16float` equivalent.
-@deterministic
-pub fn pt_pack_f16x2(a: f32, b: f32) -> u32 {
-    (pt_f32_to_f16_bits(a) & 0xffffu32) | ((pt_f32_to_f16_bits(b) & 0xffffu32) << 16u32)
-}
-
-/// Packs `coating(bits)` bits matching `main.wgsl::coating(bits)` (`refs.z` bits 8..31).
-@deterministic
-pub fn pt_pack_coating_bits(family: u32, weight: f32, rough: f32, ior: f32) -> u32 {
-    let f_bits = (family & 7u32) << 8u32
-    let w_bits = (std.f32.round(pe_math.f32_clamp(weight, 0.0f32, 1.0f32) * 127.0f32).to_u32() & 127u32) << 11u32
-    let r_bits = (std.f32.round(pe_math.f32_clamp(rough, 0.0f32, 1.0f32) * 127.0f32).to_u32() & 127u32) << 18u32
-    let i_norm = pe_math.f32_clamp((ior - 1.0f32) / 1.5f32, 0.0f32, 1.0f32)
-    let i_bits = (std.f32.round(i_norm * 127.0f32).to_u32() & 127u32) << 25u32
-    f_bits | w_bits | r_bits | i_bits
-}
 
 /// Unpacks little-endian `f32` vector from GPU readback bytes.
 pub fn gpu_pt_bytes_to_f32(raw: [u8]) -> Vec<f32> {
@@ -470,6 +388,34 @@ priv fn path_mover_of(movers: [PathMover], own: u32) -> Option<u64> {
     .None
 }
 
+/// What captures the triangles of a picture for rays.
+pub struct PathCapture {
+    pub models: pe_gpu_abi.ComputePipeline
+    pub movers: Vec<PathMover>
+    pub props: pe_gpu_abi.ComputePipeline
+    pub field: [pe_gpu_abi.ComputePipeline; 2]
+    pub given: Option<pe_gpu_abi.ComputePipeline> = .None
+}
+
+/// `models` are those that it will capture. `given` asks for the capture of surfaces that plugins give.
+priv fn PathCapture.of(mut k: Keeper, forward: str, materials: Option<world.MaterialLibrary>, models: Models, given: bool = false) -> Result<PathCapture, str> {
+    let movers = path_movers(mut k, forward, materials, models)?
+    let text = linked_text(path_capture_source(forward.clone())?, TextOptions { lighting: true }) catch {
+        ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
+    }
+    let module = k.dev.create_shader_module("path tracer capture", text) catch { e => return .Err("capture module: ${e}") }
+    .Ok(PathCapture {
+        models: path_pipeline(mut k, module, "capture_models")?, movers: move movers, props: path_pipeline(mut k, module, "capture_props")?
+        field: [path_pipeline(mut k, module, "capture_ground")?, path_pipeline(mut k, module, "capture_copies")?]
+        given: if given { .Some(path_pipeline(mut k, module, "capture_given")?) } else { .None }
+    })
+}
+
+priv fn path_pipeline(mut k: Keeper, module: pe_gpu_abi.ShaderModule, entry: str) -> Result<pe_gpu_abi.ComputePipeline, str> {
+    let made = k.dev.create_compute_pipeline(0u32, module, entry, false) catch { e => return .Err("${entry}: ${e}") }
+    .Ok(made)
+}
+
 /// Dedicated path-tracer pipelines (avoids compiling `path_bake.wgsl` during `render.capture`).
 pub struct GpuPathTraceKernels {
     pub capture_given: Option<pe_gpu_abi.ComputePipeline> = .None
@@ -504,11 +450,7 @@ pub fn GpuPathTraceKernels.create(
     has_surfaces: bool = false,
 ) -> Result<GpuPathTraceKernels, str> {
     let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
-    let movers = path_movers(mut k, forward, materials, models)?
-    let cap_raw = path_capture_source(forward.clone())?
-    let cap_wgsl = linked_text(cap_raw, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
-    }
+    let capture = PathCapture.of(mut k, forward, materials, models, has_surfaces)?
     let (trace_raw, level) = path_trace_source(forward, false, materials, plugins)?
     let trace_wgsl = linked_text(trace_raw, TextOptions { lighting: true }) catch {
         ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
@@ -520,15 +462,10 @@ pub fn GpuPathTraceKernels.create(
         ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
     }
 
-    let cap_sm = k.dev.create_shader_module("path tracer capture", cap_wgsl) catch { e => return .Err("capture module: ${e}") }
     let trace_sm = k.dev.create_shader_module("path tracer", trace_wgsl) catch { e => return .Err("trace module: ${e}") }
     let show_sm = k.dev.create_shader_module("path tracer picture", show_wgsl) catch { e => return .Err("show module: ${e}") }
     let clean_sm = k.dev.create_shader_module("path tracer noise filter", clean_wgsl) catch { e => return .Err("clean module: ${e}") }
 
-    let capture_models = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_models", false) catch { e => return .Err("capture_models: ${e}") }
-    let capture_props = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_props", false) catch { e => return .Err("capture_props: ${e}") }
-    let ground = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_ground", false) catch { e => return .Err("capture_ground: ${e}") }
-    let copies = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_copies", false) catch { e => return .Err("capture_copies: ${e}") }
     let trace = k.dev.create_compute_pipeline(0u32, trace_sm, "path_trace", false) catch { e => return .Err("path_trace: ${e}") }
     let noise = k.dev.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("path_noise: ${e}") }
     let clean_ready = k.dev.create_compute_pipeline(0u32, clean_sm, "clean_ready", false) catch { e => return .Err("clean_ready: ${e}") }
@@ -549,15 +486,11 @@ pub fn GpuPathTraceKernels.create(
     }) catch { e => return .Err("path_resolve: ${e}") }
 
     let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
-    let capture_given = Option<pe_gpu_abi.ComputePipeline>.None
-    if has_surfaces {
-        let pipe = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_given", false) catch { e => return .Err("capture_given: ${e}") }
-        capture_given = .Some(pipe)
-    }
+    let PathCapture { models: capture_models, movers, props: capture_props, field: capture_field, given: capture_given } = move capture
     .Ok(GpuPathTraceKernels {
         capture_given
         params, level: move level, movers: move movers
-        capture_models, capture_props, capture_field: [ground, copies], trace, noise, picture, resolve
+        capture_models, capture_props, capture_field, trace, noise, picture, resolve
         clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous
         table: path_lobe_table()
     })
@@ -566,21 +499,25 @@ pub fn GpuPathTraceKernels.create(
 /// Dedicated light-baker pipelines (`path_bake`, `path_air`, `path_mirror` from `path_bake.wgsl`).
 pub struct GpuPathBakeKernels {
     pub params: bool
+    pub capture: PathCapture
     pub bake: pe_gpu_abi.ComputePipeline
     pub air: pe_gpu_abi.ComputePipeline
     pub mirror: pe_gpu_abi.ComputePipeline
     pub table: Vec<[f32; 2]>
 }
 
-/// Compiles the real `path_bake.wgsl` (`path_bake`, `path_air`, `path_mirror`) compute pipelines on `k.dev`.
+/// Compiles the real `path_bake.wgsl` (`path_bake`, `path_air`, `path_mirror`) compute pipelines on `k.dev`,
+/// and what captures `models` for them.
 pub fn GpuPathBakeKernels.create(
     t: Painter,
     mut k: Keeper,
     graph: Option<world.ScreenGraph>,
     materials: Option<world.MaterialLibrary>,
     plugins: [(str, str)],
+    models: Models,
 ) -> Result<GpuPathBakeKernels, str> {
     let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
+    let capture = PathCapture.of(mut k, forward, materials, models)?
     let (trace_raw, _) = path_trace_source(forward, false, materials, plugins)?
     let bake_wgsl = linked_text(path_bake_source(trace_raw), TextOptions { lighting: true }) catch {
         ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
@@ -591,7 +528,7 @@ pub fn GpuPathBakeKernels.create(
     let mirror = k.dev.create_compute_pipeline(0u32, bake_sm, "path_mirror", false) catch { e => return .Err("path_mirror: ${e}") }
     let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
     .Ok(GpuPathBakeKernels {
-        params, bake, air, mirror
+        params, capture: move capture, bake, air, mirror
         table: path_lobe_table()
     })
 }
@@ -665,6 +602,18 @@ pub struct GpuPathCaptureState {
     pub glass_groups: Vec<(bool, Vec<u32>)>
     pub body_groups: Vec<(bool, Vec<u32>)>
     pub scenery_ranges: Vec<(u32, u32)>
+    /// Which triangles the pieces of the models became
+    pub stands: Vec<PathStand>
+}
+
+/// The triangles of a piece of a model in the scene of the rays, in the order of its mesh.
+@derive(Copy)
+pub struct PathStand {
+    /// Of the object, with its part and the piece of that, as `Placed` has them
+    pub tag: u32
+    pub seat: [u32; 2]
+    pub first: u32
+    pub count: u32
 }
 
 pub struct GpuPathScene {
@@ -728,6 +677,12 @@ pub fn gpu_pt_encode_capture(
     gpu_pt_encode_scene_capture(t, mut k, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, .Some(kernels.capture_field), picture, proj, graph, bake, kernels.capture_given, surfaces)
 }
 
+/// The capture of a picture whose light is baked: all but what moves.
+pub fn gpu_pt_encode_bake_capture(t: Painter, mut k: Keeper, kernels: GpuPathBakeKernels, picture: Picture, proj: world.Project, graph: Option<world.ScreenGraph>) -> Result<GpuPathCaptureState, str> {
+    let c = kernels.capture
+    gpu_pt_encode_scene_capture(t, mut k, c.models, c.movers.view_of(), c.props, .Some(c.field), picture, proj, graph, true)
+}
+
 pub fn gpu_pt_encode_capture_with_pipelines(
     t: Painter,
     mut k: Keeper,
@@ -767,6 +722,7 @@ priv fn gpu_pt_encode_scene_capture(
     let model_lists = [PathChunkList.new() for _ in 0u64..movers.len() + 1u64]
     let glass_groups = Vec.new<(bool, Vec<u32>)>()
     let body_groups = Vec.new<(bool, Vec<u32>)>()
+    let stands = Vec.with_capacity<PathStand>(n_placed)
     let next_tri = 0u32
     let row_count = 0u32
 
@@ -816,6 +772,7 @@ priv fn gpu_pt_encode_scene_capture(
         let start_tri = next_tri
         model_lists[which].add(first_idx, idx_count, row_count, flags, mut next_tri)
         let tri_n = next_tri - start_tri
+        stands.push(PathStand { tag: one.tag, seat: one.seat, first: start_tri, count: tri_n })
         if is_glass && tri_n > 0u32 {
             let g_tris = Vec.with_capacity<u32>(tri_n.to_u64())
             for ti in start_tri..next_tri { g_tris.push(ti) }
@@ -983,6 +940,7 @@ priv fn gpu_pt_encode_scene_capture(
         glass_groups: move glass_groups
         body_groups: move body_groups
         scenery_ranges: move scenery_ranges
+        stands: move stands
     })
 }
 
@@ -1073,230 +1031,6 @@ pub fn gpu_pt_finish_capture(
         nodes_buf, tris_buf, mesh_buf: cap.mesh_buf, frame_buf: cap.frame_buf
         total_tris: cap.total_tris, flat_words: cap.flat_words, node_count
         solid_glass: solids, closed_bodies: bodies, pane_faces, broken_tris: broken
-        leaf_of: move leaf_of
-        scene_entries: move scene_entries
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Direct Pure-Venom Scene Upload (for `light-bake-init` & Metal Unit Tests!)
-// ---------------------------------------------------------------------------
-
-/// Direct CPU-authored material descriptor packed 1:1 into `PathRow` (`20 u32` words) for `path_surface.wgsl`.
-@derive(Copy)
-pub struct DirectPathMat {
-    pub albedo: pe_math.Vec3 = pe_math.Vec3.one()
-    pub opacity: f32 = 1.0f32
-    pub emission: pe_math.Vec3 = pe_math.Vec3.zero()
-    pub roughness: f32 = 0.8f32
-    pub metallic: f32 = 0.0f32
-    pub is_glass: bool = false
-    pub glass_weight: f32 = 1.0f32
-    pub glass_roughness: f32 = 0.0f32
-    pub ior: f32 = 1.5f32
-    pub conductor: bool = false
-    pub casts_shadow: bool = true
-    pub is_skin: bool = false
-    pub glass_depth: f32 = 0.25f32
-    pub tag: u32 = 2000u32
-}
-
-/// Direct CPU-authored world-space triangle packed 1:1 into `pt_mesh` (`29 u32` words) + SAH BVH.
-@derive(Copy)
-pub struct DirectPathTri {
-    pub v0: pe_math.Vec3
-    pub v1: pe_math.Vec3
-    pub v2: pe_math.Vec3
-    pub n0: pe_math.Vec3
-    pub n1: pe_math.Vec3
-    pub n2: pe_math.Vec3
-    pub uv0: [f32; 2]
-    pub uv1: [f32; 2]
-    pub uv2: [f32; 2]
-    pub mat_idx: u32
-    /// Connected placement/object group ID for watertight solid/pane/body detection.
-    pub group_id: u32
-    /// Original triangle index (e.g. `BakeScene.tris` index) so `orig_to_leaf` maps 1:1!
-    pub orig_id: u32
-}
-
-/// Packs `DirectPathTri` + `DirectPathMat` directly into GPU `pt_nodes`, `pt_tris`, `pt_mesh`
-/// matching `path_surface.wgsl` (`PT_TRIANGLE = 29`, `PathRow = 20`) 1:1, with exact
-/// `path_scene_mark_solids` + `path_scene_mark_panes` + `path_scene_mark_bodies` + 16-bin SAH BVH!
-pub fn gpu_pt_build_direct_scene(
-    t: Painter,
-    mut k: Keeper,
-    tris_in: [DirectPathTri],
-    mats: [DirectPathMat],
-    orig_total: u64,
-    frame_buf: pe_gpu_abi.Buffer,
-    bake: bool,
-) -> Result<GpuPathScene, str> {
-    let n_tris = tris_in.len()
-    let n_mats = std.num.max(mats.len(), 1u64)
-    let flat_words = (n_tris * PT_TRIANGLE_WORDS).to_u32()
-    let mesh_words = Vec.filled<u32>(std.num.max(flat_words.to_u64() + n_mats * PT_ROW_WORDS, 4u64), 0u32)
-
-    let corners = Vec.with_capacity<f32>(n_tris * PT_POINT_WORDS)
-    let flags = Vec.with_capacity<u32>(n_tris)
-
-    // Group triangle indices by `group_id` for solid-glass / thin-pane / closed-body analysis
-    let glass_map = pe_codec.SortedMap.new<Vec<u32>>()
-    let glass_keys = Vec.new<str>()
-    let body_map = pe_codec.SortedMap.new<Vec<u32>>()
-    let body_keys = Vec.new<str>()
-
-    for i in 0u64..n_tris {
-        let tr = tris_in[i]
-        let m = if tr.mat_idx.to_u64() < mats.len() { mats[tr.mat_idx.to_u64()] } else { DirectPathMat {} }
-
-        corners.push(tr.v0.x); corners.push(tr.v0.y); corners.push(tr.v0.z)
-        corners.push(tr.v1.x); corners.push(tr.v1.y); corners.push(tr.v1.z)
-        corners.push(tr.v2.x); corners.push(tr.v2.y); corners.push(tr.v2.z)
-        corners.push(0.0f32)
-
-        // Pack 3 corners x 9 words (`path_capture.wgsl::pt_write` 1:1)
-        let base = i * PT_TRIANGLE_WORDS
-        let ns: [pe_math.Vec3; 3] = [tr.n0.normalize_or_zero(), tr.n1.normalize_or_zero(), tr.n2.normalize_or_zero()]
-        let uvs: [[f32; 2]; 3] = [tr.uv0, tr.uv1, tr.uv2]
-        let alb01 = pt_pack_f16x2(m.albedo.x, m.albedo.y)
-        let alb23 = pt_pack_f16x2(m.albedo.z, m.opacity)
-        let mb_word = pt_pack_f16x2(1.0f32, 1.0f32) // vertex_mask=1, blend_v=1
-        for c in 0u64..3u64 {
-            let a = base + c * 9u64
-            mesh_words[a] = pt_pack_oct_snorm2x16(ns[c])
-            mesh_words[a + 1u64] = std.f32.to_bits(uvs[c][0u64])
-            mesh_words[a + 2u64] = std.f32.to_bits(uvs[c][1u64])
-            mesh_words[a + 3u64] = alb01
-            mesh_words[a + 4u64] = alb23
-            mesh_words[a + 5u64] = mb_word
-            mesh_words[a + 6u64] = pt_pack_oct15(pe_math.Vec3.zero(), 0.0f32)
-            mesh_words[a + 7u64] = 0u32
-            mesh_words[a + 8u64] = 0u32
-        }
-        // Flat words 27 & 28: placement row index and props.z (`64 + NO_TEXTURE`)
-        mesh_words[base + 27u64] = tr.mat_idx
-        mesh_words[base + 28u64] = 64u32 + NO_TEXTURE
-
-        let fl = 0u32
-        if m.casts_shadow { fl |= PT_FLAG_SHADE }
-        if m.opacity < 0.9999f32 { fl |= PT_FLAG_TEST }
-        if m.is_glass && m.glass_weight > 0.0f32 { fl |= PT_FLAG_GLASS }
-        else if m.is_skin { fl |= PT_FLAG_SKIN }
-        flags.push(fl)
-
-        if (fl & PT_FLAG_GLASS) != 0u32 {
-            let gk = "${tr.group_id}"
-            let existed = glass_map.contains(gk)
-            let lst = match glass_map.remove(gk) { .Some(v) => move v, .None => Vec.new<u32>() }
-            lst.push(i.to_u32())
-            if !existed { glass_keys.push(gk.clone()) }
-            let _ = glass_map.insert(move gk, move lst)
-        } else if bake && (fl & (PT_FLAG_GLASS | PT_FLAG_TEST | PT_FLAG_LEAF)) == 0u32 {
-            let bk = "${tr.group_id}"
-            let existed = body_map.contains(bk)
-            let lst = match body_map.remove(bk) { .Some(v) => move v, .None => Vec.new<u32>() }
-            lst.push(i.to_u32())
-            if !existed { body_keys.push(bk.clone()) }
-            let _ = body_map.insert(move bk, move lst)
-        }
-    }
-
-    // Pack `PathRow` (20 u32 words per material at offset `flat_words`, matching `path_capture.wgsl::pt_row` + `main.wgsl::visual`)
-    for mi in 0u64..mats.len() {
-        let m = mats[mi]
-        let a = flat_words.to_u64() + mi * PT_ROW_WORDS
-        let rough_u8 = std.f32.round((1.0f32 - pe_math.f32_clamp(m.roughness, 0.0f32, 1.0f32)) * 255.0f32).to_u32() & 255u32
-        let metal_u8 = std.f32.round(pe_math.f32_clamp(m.metallic, 0.0f32, 1.0f32) * 255.0f32).to_u32() & 255u32
-        let coat_bits = if m.is_glass {
-            pt_pack_coating_bits(2u32, m.glass_weight, m.glass_roughness, m.ior)
-        } else if m.is_skin {
-            pt_pack_coating_bits(3u32, 1.0f32, 0.0f32, 1.0f32)
-        } else if m.conductor {
-            pt_pack_coating_bits(0u32, 1.0f32, 0.0f32, 1.5f32)
-        } else {
-            0u32
-        }
-        let glow_slot = NO_TEXTURE
-        // props = (rough_u8, metal_u8 | (((glow_slot>>8)&15)<<16), 64 + primary_slot, (glow_slot&255) | coat_bits)
-        mesh_words[a + 0u64] = rough_u8
-        mesh_words[a + 1u64] = metal_u8 | (((glow_slot >> 8u32) & 15u32) << 16u32)
-        mesh_words[a + 2u64] = 64u32 + NO_TEXTURE
-        mesh_words[a + 3u64] = (glow_slot & 255u32) | (coat_bits & 0xffff_ff00u32)
-        // dye = (emission.xyz, cutoff=0)
-        mesh_words[a + 4u64] = std.f32.to_bits(m.emission.x)
-        mesh_words[a + 5u64] = std.f32.to_bits(m.emission.y)
-        mesh_words[a + 6u64] = std.f32.to_bits(m.emission.z)
-        mesh_words[a + 7u64] = std.f32.to_bits(0.0f32)
-        // data = (tag, response.w, wetness=0, 0)
-        let data_y = if m.is_glass { 0.25f32 * pe_math.f32_clamp(m.glass_depth, 0.005f32, 0.75f32) } else { 0.0f32 }
-        mesh_words[a + 8u64] = std.f32.to_bits(m.tag.to_f32())
-        mesh_words[a + 9u64] = std.f32.to_bits(data_y)
-        mesh_words[a + 10u64] = std.f32.to_bits(0.0f32)
-        mesh_words[a + 11u64] = std.f32.to_bits(0.0f32)
-        // slab = 0, custom = (0, 0, ((NO_TEXTURE>>8)&15)<<16 | ((NO_TEXTURE>>8)&15)<<20, 0)
-        let hi_slots = (((NO_TEXTURE >> 8u32) & 15u32) << 16u32) | (((NO_TEXTURE >> 8u32) & 15u32) << 20u32)
-        mesh_words[a + 18u64] = hi_slots
-    }
-
-    // Solid glass + thin pane + closed body detection
-    let glass_only = Vec.with_capacity<Vec<u32>>(glass_keys.len())
-    let glass_mir = Vec.with_capacity<(Vec<u32>, bool)>(glass_keys.len())
-    for ki in 0u64..glass_keys.len() {
-        if glass_map.get_view(glass_keys[ki]) is .Some(lst) {
-            glass_only.push(lst.to_owned())
-            glass_mir.push((lst.to_owned(), false))
-        }
-    }
-    let solids = if !glass_only.is_empty() {
-        path_scene_mark_solids(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), glass_only.view_of())
-    } else {
-        0u64
-    }
-    let (panes, pane_faces) = if !glass_mir.is_empty() {
-        path_scene_mark_panes(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), glass_mir.view_of())
-    } else {
-        (Vec.filled<f32>(n_tris, 0.0f32), 0u64)
-    }
-    let bodies = if bake && !body_keys.is_empty() {
-        let bl = Vec.with_capacity<(Vec<u32>, bool)>(body_keys.len())
-        for ki in 0u64..body_keys.len() {
-            if body_map.get_view(body_keys[ki]) is .Some(lst) { bl.push((lst.to_owned(), false)) }
-        }
-        path_scene_mark_bodies(corners.view_of(), mut flags.items.slice_mut(0u64, flags.len()), bl.view_of())
-    } else {
-        0u64
-    }
-
-    let (nodes, tris) = if n_tris > 0u64 {
-        path_scene_build(corners.view_of(), flags.view_of(), panes.view_of())
-    } else {
-        let en = Vec.with_capacity<PathNodeGpu>(1u64); en.push(pt_node_zero())
-        let et = Vec.with_capacity<PathTriangleGpu>(1u64); et.push(pt_tri_zero())
-        (move en, move et)
-    }
-
-    // Map original triangle index (`orig_id`) -> leaf index in `pt_tris`!
-    let map_len = std.num.max(orig_total, n_tris)
-    let leaf_of = Vec.filled<u32>(map_len, 0u32)
-    for li in 0u64..tris.len() {
-        let local_id = pt_tri_id(tris[li]).to_u64()
-        if local_id < n_tris {
-            let oid = tris_in[local_id].orig_id.to_u64()
-            if oid < leaf_of.len() { leaf_of[oid] = li.to_u32() }
-        }
-    }
-
-    let node_count = nodes.len().to_u32()
-    let nodes_buf = pt_fill_buf(mut k, .Geometry, "direct pt hierarchy", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathNodeGpu>(nodes))?
-    let tris_buf = pt_fill_buf(mut k, .Geometry, "direct pt leaves", gpu.BUF_STORAGE, std.pod.vec_as_bytes<PathTriangleGpu>(tris))?
-    let mesh_buf = pt_fill_buf(mut k, .Geometry, "direct pt mesh", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(mesh_words.view_of()).view_of())?
-    let scene_entries = gpu_pt_scene_entries(t, frame_buf, false)?
-
-    .Ok(GpuPathScene {
-        nodes_buf, tris_buf, mesh_buf, frame_buf
-        total_tris: n_tris.to_u32(), flat_words, node_count
-        solid_glass: solids, closed_bodies: bodies, pane_faces, broken_tris: path_scene_broken(corners.view_of())
         leaf_of: move leaf_of
         scene_entries: move scene_entries
     })
@@ -2313,11 +2047,7 @@ pub fn GpuPathBakedKernels.create(
     models: Models,
 ) -> Result<GpuPathBakedKernels, str> {
     let forward = path_forward_source(t.wear.has_finer(), false, false, t.signals, graph)?
-    let movers = path_movers(mut k, forward, materials, models)?
-    let cap_raw = path_capture_source(forward.clone())?
-    let cap_wgsl = linked_text(cap_raw, TextOptions { lighting: true }) catch {
-        ShaderError.Mark { mark, found } => return .Err("baked capture mark `${mark}` found ${found} times")
-    }
+    let PathCapture { models: capture_models, movers, props: capture_props, field: capture_field, .. } = PathCapture.of(mut k, forward, materials, models)?
     let (trace_raw, _) = path_trace_source(forward, false, materials, plugins)?
     let combined_raw = path_baked_view_source(trace_raw)
     let combined_wgsl = linked_text(combined_raw, TextOptions { lighting: true }) catch {
@@ -2330,15 +2060,10 @@ pub fn GpuPathBakedKernels.create(
         ShaderError.Mark { mark, found } => return .Err("baked clean mark `${mark}` found ${found} times")
     }
 
-    let cap_sm = k.dev.create_shader_module("baked capture", cap_wgsl) catch { e => return .Err("baked cap module: ${e}") }
     let comb_sm = k.dev.create_shader_module("baked + trace", combined_wgsl) catch { e => return .Err("baked+trace module: ${e}") }
     let show_sm = k.dev.create_shader_module("baked show", show_wgsl) catch { e => return .Err("baked show module: ${e}") }
     let clean_sm = k.dev.create_shader_module("baked clean", clean_wgsl) catch { e => return .Err("baked clean module: ${e}") }
 
-    let capture_models = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_models", false) catch { e => return .Err("baked capture_models: ${e}") }
-    let capture_props = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_props", false) catch { e => return .Err("baked capture_props: ${e}") }
-    let ground = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_ground", false) catch { e => return .Err("capture_ground: ${e}") }
-    let copies = k.dev.create_compute_pipeline(0u32, cap_sm, "capture_copies", false) catch { e => return .Err("capture_copies: ${e}") }
     let baked_view = k.dev.create_compute_pipeline(0u32, comb_sm, "path_baked_view", false) catch { e => return .Err("path_baked_view: ${e}") }
     let trace = k.dev.create_compute_pipeline(0u32, comb_sm, "path_trace", false) catch { e => return .Err("baked path_trace: ${e}") }
     let noise = k.dev.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("baked path_noise: ${e}") }
@@ -2360,7 +2085,7 @@ pub fn GpuPathBakedKernels.create(
 
     let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
     .Ok(GpuPathBakedKernels {
-        params, capture_models, movers: move movers, capture_props, capture_field: [ground, copies], baked_view, trace, noise, picture, resolve
+        params, capture_models, movers: move movers, capture_props, capture_field, baked_view, trace, noise, picture, resolve
         clean_ready, clean_picture, svgf_temporal, svgf_moments, svgf_atrous
         table: path_lobe_table()
     })
