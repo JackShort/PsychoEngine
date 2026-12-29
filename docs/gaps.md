@@ -365,12 +365,10 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 
 ### Venom on Windows
 
-*Claude (Windows) looked into the first item and has paused it since 28 December. Nobody works on the others yet. All of it was seen on an RTX 4090 Laptop, the first item in the runs of `HANDOFF_WINDOWS_WAVE2.md` on the branch `windows-parity-wave2`.*
+*Seen on an RTX 4090 Laptop (`HANDOFF_WINDOWS_WAVE4.md`, `windows-parity-wave4`, `venom-v9` vs Rust `origin/main@54cb97b91`). The Visual C++ runtime packaging gap and `tests/e2e/windows_export.py` are resolved (`b4b2fd826`), and warm `01. Rendering` now beats Rust (`138.6 ms` vs `173.6 ms`, `-20.16%`).*
 
-- **A collapse ends differently from Rust.** `tests/bench/run.py --subsystems destruction` cooks the same 96 pieces in both engines, but at tick 90 Rust has reported 78 breaks and has 60 chunks moving, and Venom 79 and 58. Each engine repeats its own result. Find the first tick that differs and its cause in `plugins/destruction` or `packages/world`. Fixed once the digests agree. *Medium.*
-- **An exported game may not start on a PC without the Visual C++ package.** `psychoengine-player.exe` imports `MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`, and `export.native` does not add them. Fixed once the player imports none of them, or the export brings them along. *Small.*
-- **`tests/e2e/windows_export.py` is out of date.** It does not expect `SDL3.dll` in the export, and it wants the name of the msvc target in the notices, where the build receipt has `x86_64-pc-windows-gnu`. *Small.*
-- **The first picture of a new preview worker takes 0.9 to 1 s.** Most of that is the driver creating the Direct3D 12 device, 0.35 to 1.2 s when measured alone. Further pictures take 219 ms for rendering and 399 ms for lighting. Compare with Rust again before any work on this: in the earlier numbers Rust had kept its worker and Venom had not. *Medium.*
+- **A collapse ends differently from Rust on Windows x86_64 (root-caused to Rust `origin/main`).** 2×2 cross-simulation proves Venom's runtime destruction and physics are 100% bit-exact across macOS ARM64 and Windows x86_64 (matching macOS ARM64 Rust: `69,230` tris, `vol=6143.922`, tick-90 `(79, 58, 0)`, tick-240 `(120, 43, 0)`). The divergence occurs solely in Rust `origin/main` on Windows, where MSVC `/O2` compiles `meshopt-0.6.2`'s `simplifier.cpp` with baseline SSE2 (0 FMA instructions) instead of FMA contraction (`PureQemMeshopt` / Apple Clang ARM64). Needs a `meshopt` FMA/pure-Rust fix in `origin/main`. *Small (Rust `origin/main`).*
+- **Warm DDGI lighting captures are 117 ms behind Rust on RTX 4090 D3D12.** With the warm preview worker on `venom-v9` + Wave 4, `06. Lighting` (`ddgi_capture_p50_ms`) dropped from `1,928 ms` to `580.5 ms` against Rust's `463.1 ms` (`+25.37%`, `PASS` parity, `23.7` vs `37.0 MiB` RSS). *Small.*
 
 ## Not checked yet
 
