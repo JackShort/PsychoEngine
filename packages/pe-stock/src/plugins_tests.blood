@@ -59,3 +59,558 @@ test "linked navigator borrows only a clean consecutive desktop table" {
     let .Some(unchanged) = world.PluginServices.current_walk(checkpoint) else { assert false; return }
     assert unchanged.keeper.repair.pending() == 0u64
 }
+
+// ============================================================================
+// Permanent All-14-Plugin Master Scaling Guard (`DesktopPluginSet`)
+// ============================================================================
+
+priv fn dp_scale_project(game_json: str, scene_json: str, ui_json: str) -> world.Project {
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", "")
+    texts.ui = ui_json.clone()
+    let reading = world.read_project(texts)
+    assert reading.issues.is_empty()
+    reading.project.clone_project()
+}
+
+priv fn dp_scale_ocean(n: u64) -> Option<pe_ocean.SimState> {
+    let terrain = world.Terrain.flat(-12.0f32)
+    for i in 0u64..n {
+        terrain.brushes.push(world.Brush {
+            center: [i.to_f32() * 10.0f32, 0.0f32], radius: 4.0f32, core: 1.0f32, add: 1.5f32, level: .None
+        })
+    }
+    let cfg = pe_ocean.OceanConfig.default()
+    cfg.spectral = .Some(pe_ocean.SpectralConfig.default())
+    for i in 0u64..n {
+        let waves = Vec.with_capacity<pe_ocean.HarmonicWave>(2u64)
+        waves.push(pe_ocean.HarmonicWave { amplitude: 0.15f32, direction: [1.0f32, 0.0f32], wavelength: 8.0f32, speed: .None, phase: 0.0f32 })
+        waves.push(pe_ocean.HarmonicWave { amplitude: 0.08f32, direction: [0.0f32, 1.0f32], wavelength: 5.0f32, speed: .None, phase: 0.5f32 })
+        cfg.bodies.push(pe_ocean.WaterBody {
+            id: "dp_ocean_lake_${i}"
+            flow: [0.2f32, 0.0f32], density: 1.0f32, drag: 1.0f32, shore_foam: 0.5f32
+            waves: move waves
+            shape: .Lake { height: .Some(0.0f32), center: [i.to_f32() * 40.0f32, 0.0f32], radius: [12.0f32, 12.0f32], yaw: 0.0f32 }
+        })
+        cfg.dry.push(pe_ocean.DryDeck {
+            center: [i.to_f32() * 40.0f32, 1.0f32, 5.0f32], size: [2.0f32, 2.0f32, 2.0f32], yaw: 0.0f32, follow: .None
+        })
+        cfg.ripples.push(pe_ocean.ScheduledRipple {
+            tick: (i + 500u64).to_u32(), point: [i.to_f32(), 0.0f32], amplitude: 0.1f32, radius: 2.0f32
+        })
+    }
+    let .Ok(ocean) = try pe_ocean.OceanState.new(pe_ocean.TerrainSurface.of_land(terrain), cfg, 11u32, 0.0f32, .None) else {
+        assert false
+        return .None
+    }
+    for i in 0u64..n {
+        let pp = pe_ocean.PiecePartsComponent {
+            count: 2u32
+            orientations: [[0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]]
+            columns: [[0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32, 1.0f32]]
+            half_extents: [[0.5f32, 0.5f32, 0.5f32], [0.5f32, 0.5f32, 0.5f32]]
+        }
+        let _ = ocean.piece_parts.insert("dp_hull_${i}", move pp)
+    }
+    .Some(pe_ocean.SimState { ocean: move ocean })
+}
+
+priv fn dp_scale_destruction(n: u64) -> pe_destruction.SimState {
+    let pieces = Vec.with_capacity<pe_destruction.WreckPart>(n)
+    let touch = Vec.with_capacity<Vec<u32>>(n)
+    for i in 0u64..n {
+        pieces.push(pe_destruction.WreckPart {
+            center: [i.to_f32(), 0.0f32, 0.0f32], half: [0.5f32, 0.5f32, 0.5f32], volume: 1.0f32, foot: false, low: false
+            material: 0u16, color: [1.0f32, 1.0f32, 1.0f32], cluster: [i.to_u32()]
+            points: [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]], triangles: [[0u16, 1u16, 2u16]]
+        })
+        touch.push([0u32])
+    }
+    let def = pe_destruction.WreckDef {
+        table: pe_destruction.WreckTable {
+            parts: move pieces, joins: [], mounds: [], matter: pe_destruction.Matter.preset("concrete"), materials: [], levels: 0u8
+            rubble: 0.0f32, touch: move touch, share: [], mass: [], typical_mass: 1.0f32, pitch: 1.0f32, floor: 0.0f32
+            radius: 1.0f32, center: [0.0f32, 0.0f32, 0.0f32], load: [], place: .None
+        }
+        traits: pe_destruction.BreakableComponent.default(), body: .None, seed: 1u32
+    }
+    let st = pe_destruction.SimState { game: pe_destruction.DestructionState.default(), shown: pe_codec.SortedMap.new<u64>() }
+    let _ = st.game.models.defs.insert("house", move def)
+    move st
+}
+
+priv fn dp_scale_atmosphere(n: u64) -> pe_atmosphere.SimState {
+    let cfg = pe_atmosphere.AtmosphereConfig.default()
+    cfg.active = true
+    cfg.resolution = if n > 10u64 { [16u32, 8u32, 16u32] } else { [4u32, 4u32, 4u32] }
+    for i in 0u64..n {
+        let rc = pe_atmosphere.RegionConfig.default()
+        rc.id = (i + 1u64).to_u32()
+        rc.center = [i.to_f32() * 12.0f32, 10.0f32, 0.0f32]
+        rc.radii = [8.0f32, 8.0f32, 8.0f32]
+        rc.wind = .Some([6.0f32, 0.0f32, 1.0f32])
+        rc.rain = .Some(0.4f32)
+        rc.attach = .Some("dp_atmo_ent_${i}")
+        cfg.regions.push(move rc)
+    }
+    let proj = pe_atmosphere.AtmosphereProjectView.default()
+    let .Ok(st) = try pe_atmosphere.AtmosphereState.from_project(proj, cfg) else {
+        assert false
+        return pe_atmosphere.SimState { atmosphere: pe_atmosphere.AtmosphereState.default() }
+    }
+    let optics = world.AtmosphereOptics.default()
+    let air = pe_atmosphere.Air.new(optics)
+    let src = pe_atmosphere.SkySource.evaluate(optics, world.Weather.default(), 10.0f32, 0.0f32, 0.0f32)
+    let lk = pe_atmosphere.SkyLookup.integrate(optics, src, .Compact, .Some(pe_atmosphere.Air.new(optics)))
+    st.sky_solver.air = .Some(move air)
+    st.sky_solver.lookup = .Some(move lk)
+    st.sky_solver.cached_optics = .Some(optics)
+    st.sky_solver.cached_source = .Some(src)
+    pe_atmosphere.SimState { atmosphere: move st }
+}
+
+priv fn dp_scale_vegetation(n: u64) -> pe_vegetation.SimState {
+    let terrain = world.Terrain.flat(0.0f32)
+    for i in 0u64..n {
+        terrain.brushes.push(world.Brush {
+            center: [i.to_f32() * 6.0f32, 0.0f32], radius: 3.0f32, core: 1.0f32, add: 1.0f32, level: .None
+        })
+    }
+    let cfg = pe_vegetation.VegetationConfig.default()
+    cfg.active = true
+    cfg.calendar.interval = 60u32
+    cfg.budgets.max_plots = 512u32
+    cfg.budgets.max_gpu_instances = 512u32
+    for i in 0u64..n {
+        let sc = pe_vegetation.StandConfig.default()
+        sc.id = "dp_stand_${i}"
+        sc.bounds = [i.to_f32() * 5.0f32, 0.0f32, i.to_f32() * 5.0f32 + 4.0f32, 4.0f32]
+        cfg.stands.push(move sc)
+        let cc = pe_vegetation.CanopyConfig.default()
+        cc.id = "dp_canopy_${i}"
+        cc.center = [i.to_f32() * 5.0f32, 0.0f32, 5.0f32]
+        cfg.canopies.push(move cc)
+    }
+    let proj = pe_vegetation.VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.with_capacity<pe_vegetation.VegEntity>(n)
+        terrain: pe_vegetation.VegTerrain.of_world(terrain)
+        water_y: -10.0f32
+        rain: 0.2f32
+        weather: pe_vegetation.VegStageWeather.default()
+        level_ids: Vec.new<str>()
+    }
+    for i in 0u64..n {
+        let ve = pe_vegetation.VegEntity.new("dp_plot_${i}", [i.to_f32() * 4.0f32, 0.0f32, 0.0f32])
+        let pv = std.json.Value.parse("{\"stable\":${i + 1u64},\"guild\":1,\"initial\":0.5}") catch { _ => std.json.Value.Null }
+        let sv = std.json.Value.parse("{\"radiusM\":3.0,\"density\":1.0}") catch { _ => std.json.Value.Null }
+        ve.with_component(pe_vegetation.COMP_PLOT, move pv)
+        ve.with_component(pe_vegetation.COMP_STAND, move sv)
+        proj.entities.push(move ve)
+    }
+    let .Ok(st) = try pe_vegetation.VegetationState.from_project(proj, move cfg, 73u32) else {
+        assert false
+        return pe_vegetation.SimState { vegetation: pe_vegetation.VegetationState.default() }
+    }
+    pe_vegetation.SimState { vegetation: move st }
+}
+
+priv fn dp_scale_fluids(n: u64) -> pe_fluids.SimState {
+    let cfg = pe_fluids.FluidsConfig.default()
+    for i in 0u64..n {
+        let ov = pe_fluids.MaterialOverride.default()
+        ov.density = .Some(1.0f32 + i.to_f32() * 0.01f32)
+        let _ = cfg.materials.insert("dp_mat_${i}", ov)
+        let fc = pe_fluids.FieldConfig.default()
+        fc.id = pe_fluids.IdSpec.Name { name: "dp_field_${i}" }
+        fc.center = [i.to_f32() * 2.0f32, 1.0f32, 0.0f32]
+        cfg.shared_fields.push(move fc)
+    }
+    let proj = pe_fluids.FluidsProjectView.default()
+    let .Ok(st) = try pe_fluids.FluidsState.from_project(proj, cfg, 41u32) else {
+        assert false
+        return pe_fluids.SimState { fluids: pe_fluids.FluidsState.default() }
+    }
+    let create_args = std.json.Value.parse(r#"{"region":1,"solver":2,"mode":3,"size":[4,4,4],"resolution":[4,4,4],"center":[2,2,0],"initialConcentration":0.7,"initialHeat":0.9,"maxSubsteps":2}"#) catch { _ => std.json.Value.Null }
+    let _ = st.execute_command("create", create_args, 0u32, .None)
+    st.step_post_physics(1u32, .None)
+    pe_fluids.SimState { fluids: move st }
+}
+
+priv fn dp_scale_vfx(n: u64) -> Option<pe_vfx.SimState> {
+    let game = r#"{"schema":1,"id":"dp-vfx","name":"Vfx","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vfx":{"enabled":true}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_vfx.Sim<world.NoPlugins> = pe_vfx.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{\"enabled\":true}", 7u32, terrain) else { assert false; return .None }
+    let pv = pe_vfx.VfxProjectView.default()
+    let cfg_val = std.json.Value.parse("{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"scale_fx\",\"seed\":7,\"emitters\":[{\"id\":\"sparks\",\"capacity\":64,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":8}]},\"init\":{\"life\":2.0,\"width\":0.1},\"render\":[{\"type\":\"sprite\"}]}]},\"instances\":[{}]}") catch { _ => std.json.Value.Null }
+    pv.plugin_config_raw = .Some(move cfg_val)
+    let .Ok(bundle) = try pe_vfx.compile_project_vfx(pv) else { assert false; return .None }
+    let ids = Vec.with_capacity<str>(n)
+    for i in 0u64..n { ids.push("dp_vfx_ent_${i}") }
+    let vfx = pe_vfx.VfxState.from_bundle(move bundle, 7u32, ids.view_of())
+    for i in 0u64..n {
+        vfx.register_entity("dp_vfx_ent_${i}", pe_vfx.EntityTransform {
+            translation: [i.to_f32(), 0.0f32, 0.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+    }
+    vfx.bank.atlas = Vec.filled<u8>(n * 256u64, 42u8)
+    vfx.bank.forms = Vec.filled<u8>(n * 64u64, 7u8)
+    let e_empty = pe_vfx.EmptyEnv {}
+    let _ = try vfx.step_tick_env(1u32, mut e_empty)
+    let vols = Vec.with_capacity<world.AirVolume>(n)
+    for i in 0u64..n {
+        vols.push(world.AirVolume {
+            id: "dp_vfx_air_${i}"
+            center: [i.to_f32() * 5.0f32, 2.0f32, 0.0f32]
+            radii: [4.0f32, 4.0f32, 4.0f32]
+            velocity: [1.0f32, 0.0f32, 0.0f32]
+            density: 0.5f32
+        })
+    }
+    st.vfx = move vfx
+    st.air_volumes = move vols
+    .Some(move st)
+}
+
+priv fn dp_scale_vehicles(n: u64) -> Option<pe_vehicles.SimState> {
+    let game = r#"{"schema":1,"id":"dp-veh","name":"Veh","scene":"main","seed":42,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vehicles":{}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_vehicles.Sim<world.NoPlugins> = pe_vehicles.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 42u32, terrain) else { assert false; return .None }
+    for i in 0u64..n {
+        let _ = st.state.config.surfaces.insert("dp_surf_${i}", pe_vehicles.SurfaceGrip {
+            grip: 0.9f32, rolling: 0.015f32, wet_loss: .Some(0.2f32), material: i.to_u32()
+        })
+        let def = pe_vehicles.VehicleDefinition.default()
+        def.drive = .Some(pe_vehicles.DriveComponent.default())
+        def.ground = .Some(pe_vehicles.GroundComponent.default())
+        let _ = st.state.config.vehicles.insert("dp_spec_${i}", move def)
+        let _ = st.state.roads.insert("dp_road_${i}", pe_vehicles.RoadComponent {
+            grip: 1.0f32, rolling: 0.01f32, belt: [0.0f32, 0.0f32, 0.0f32], reaction: false, material: i.to_u32()
+        })
+        st.state.world_anchor.water_heights.push(std.WorldPos.new(0.0, i.to_f64() * 0.1, 0.0))
+    }
+    let _ = st.state.vehicles.insert("car", pe_vehicles.VehicleEntry.new(
+        pe_vehicles.VehicleComponent.default(),
+        .Some(pe_vehicles.GroundComponent.default()),
+        .Some(pe_vehicles.DriveComponent.default()),
+        .None,
+        .None,
+    ))
+    .Some(move st)
+}
+
+priv fn dp_scale_cloth(n: u64) -> pe_cloth.SimState {
+    let st = pe_cloth.ClothState.default()
+    st.seed = 13u32
+    st.stage.world_terrain = .Some(world.Terrain.flat(0.0f32))
+    st.stage.terrain = pe_cloth.ClothTerrain.flat(0.0f32)
+    for i in 0u64..n {
+        let id = "dp_cloth_${i}"
+        let _ = st.entity_poses.insert(id.clone(), pe_cloth.EntityPose {
+            translation: pe_math.Vec3.new(i.to_f32() * 2.0f32, 1.5f32, 0.0f32)
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        })
+        let sf = pe_cloth.Surface.default()
+        sf.active = true
+        sf.vertices = 4u32
+        sf.triangles = 2u32
+        sf.edges = 5u32
+        sf.bends = 1u32
+        sf.rest = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, -1.0f32, 0.0f32], [1.0f32, -1.0f32, 0.0f32]]
+        sf.uv = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32], [1.0f32, 1.0f32]]
+        sf.faces = [0u32, 2u32, 1u32, 1u32, 2u32, 3u32]
+        sf.links = [0u32, 1u32, 0u32, 2u32, 1u32, 3u32, 2u32, 3u32, 1u32, 2u32]
+        sf.hinges = [1u32, 2u32, 0u32, 3u32]
+        let rec = pe_cloth.EntityClothRecords.default()
+        rec.fabric = .Some(pe_cloth.FabricComponent.default())
+        rec.surface = .Some(move sf)
+        let qr = pe_cloth.QualityRangeComponent.default()
+        qr.distance = 10.0f32
+        rec.quality_range = .Some(move qr)
+        let _ = st.entity_records.insert(id, move rec)
+        st.config.colliders.push(pe_cloth.ClothColliderConfig.Sphere {
+            id: "dp_col_${i}", follow: .None, center: [i.to_f32(), 0.5f32, 0.0f32], radius: 0.4f32
+        })
+        let gp = pe_cloth.GarmentPresetConfig.default()
+        gp.id = "dp_garm_${i}"
+        st.config.garments.push(move gp)
+    }
+    let _ = st.panels.insert("banner", pe_cloth.Panel.new("banner"))
+    let _ = st.entity_poses.insert("banner", pe_cloth.EntityPose {
+        translation: pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    })
+    let brec = pe_cloth.EntityClothRecords.default()
+    brec.fabric = .Some(pe_cloth.FabricComponent.default())
+    let _ = st.entity_records.insert("banner", move brec)
+    st.sync_world_anchor()
+    pe_cloth.SimState { state: move st }
+}
+
+priv fn dp_scale_navigation(n: u64) -> Option<pe_navigation.SimState> {
+    let half = 4u64 + n / 10u64
+    let game = "{\"schema\":1,\"id\":\"dp-nav\",\"name\":\"Nav\",\"scene\":\"main\",\"seed\":17,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-4},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{},\"controls\":{},\"navigation\":{\"bounds\":[-${half},-4,${half},4],\"cell\":0.5}}}"
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_navigation.Sim<world.NoPlugins> = pe_navigation.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
+    assert st.keeper is .Some(_)
+    .Some(move st)
+}
+
+priv fn dp_scale_npc(n: u64) -> Option<pe_npc.SimState> {
+    let game = r#"{"schema":1,"id":"dp-npc","name":"Npc","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-4},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}},"pluginConfigs":{"npc":{}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_npc.Sim<world.NoPlugins> = pe_npc.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
+    st.tables.entities.clear()
+    for i in 0u64..n {
+        st.tables.entities.push(pe_npc.NpcEntity.new("dp_npc_ent_${i}", [i.to_f32() * 2.0f32, 0.0f32, 0.0f32]))
+    }
+    .Some(move st)
+}
+
+priv fn dp_scale_crowds(n: u64) -> Option<pe_crowds.SimState> {
+    let game = r#"{"schema":1,"id":"dp-crowds","name":"Crowds","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-4},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}},"pluginConfigs":{"crowds":{}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_crowds.Sim<world.NoPlugins> = pe_crowds.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{}", 17u32, terrain) else { assert false; return .None }
+    st.tables.surfaces.clear()
+    for i in 0u64..n {
+        st.tables.surfaces.push(pe_crowds.WalkSurfaceProfileView {
+            name: "dp_profile_${i}", radius: 0.4f32, height: 1.8f32, padding: 0.1f32
+            terrain: true, has_wade_depth: false, is_walk_medium: true
+            mesh_revision_hex: "0000", nav_revision_hex: "0000"
+            links: Vec.new<pe_crowds.WalkSurfaceLinkView>()
+            cells: Vec.new<pe_crowds.WalkSurfaceCellView>()
+        })
+    }
+    .Some(move st)
+}
+
+priv fn dp_scale_animation(n: u64) -> pe_animation.SimState {
+    let st = pe_animation.AnimationState.default()
+    st.world_seed = 1978u32
+    st.config.publish_poses = true
+    for i in 0u64..n {
+        let rig = pe_animation.RigComponent.default()
+        rig.joints = 8u32
+        for j in 0u64..8u64 {
+            let parent_f = if j == 0u64 { 0.0f32 } else { (j - 1u64).to_f32() }
+            rig.bind.push([0.0f32, j.to_f32() * 0.25f32, 0.0f32, parent_f])
+            rig.frame.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            rig.limits.push([0.0f32, 0.0f32, -1.0f32, 0.6f32])
+            rig.axis.push([0.0f32, 1.0f32, 0.0f32, 0.02f32])
+            rig.mirror.push(j.to_u32())
+        }
+        let _ = st.rigs.insert("dp_rig_${i}", move rig)
+        let bank = pe_animation.MotionBankComponent.default()
+        bank.count = 1u32
+        let _ = st.motion_banks.insert("dp_bank_${i}", move bank)
+        let mp = pe_animation.MotionPageComponent.default()
+        for s in 0u64..8u64 { mp.samples.push([s.to_f32(), i.to_f32(), 0.0f32, 1.0f32]) }
+        let _ = st.motion_pages.insert("dp_page_${i}", move mp)
+        let lib = pe_animation.LibraryComponent.default()
+        lib.pages.push(.Some("dp_page_${i}"))
+        let _ = st.libraries.insert("dp_lib_${i}", move lib)
+        let sp = pe_animation.SpeechPageComponent.default()
+        for s in 0u64..4u64 { sp.frames.push([0.1f32, 0.2f32, 0.3f32, 0.4f32]) }
+        let _ = st.speech_pages.insert("dp_sp_${i}", move sp)
+        let utt = pe_animation.UtteranceComponent.default()
+        utt.pages.push(.Some("dp_sp_${i}"))
+        let _ = st.utterances.insert("dp_utt_${i}", move utt)
+        let sty = pe_animation.AttentionStyleComponent.default()
+        sty.point = [i.to_f32(), 1.5f32, 0.0f32]
+        let _ = st.attention_styles.insert("dp_style_${i}", move sty)
+        let ci = pe_animation.ContactIndexComponent.default()
+        ci.common.push(i.to_u32())
+        let _ = st.contact_indices.insert("dp_ci_${i}", move ci)
+    }
+    let post = pe_animation.PostureComponent.default()
+    post.rig = .Some("dp_rig_0")
+    let _ = st.postures.insert("hero", move post)
+    let authored = pe_codec.SortedMap.new<pe_animation.ActorPose>()
+    let _ = authored.insert("hero", pe_animation.ActorPose.identity())
+    st.seed_bind_poses(authored)
+    pe_animation.SimState { anim: move st }
+}
+
+priv fn dp_scale_audio(n: u64) -> pe_audio.SimState {
+    let cfg = pe_audio.AudioPluginConfig.default()
+    let ac = pe_audio.AcousticsConfig.default()
+    let music = pe_audio.MusicConfig {
+        bpm: 120.0, beats_per_bar: 4u32, quantize_beats: 4u32,
+        fade_beats: 1.0f32, offset_samples: 0u32, initial: "main",
+        stems: pe_codec.SortedMap.new<pe_audio.StemConfig>(),
+        sections: pe_codec.SortedMap.new<pe_codec.SortedMap<f32>>(),
+    }
+    let main_gains = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..n {
+        let _ = ac.rooms.insert("dp_room_${i}", pe_audio.RoomConfig {
+            size: .Some(0.4f32), send: 0.3f32, ir: .None,
+            center: .Some([i.to_f32() * 10.0f32, 0.0f32, 0.0f32]),
+            half_extents: .Some([4.0f32, 4.0f32, 4.0f32]), fade: 1.0f32,
+        })
+        let pair_base = (i / 2u64) * 2u64
+        let _ = ac.portals.insert("dp_portal_${i}", pe_audio.PortalConfig {
+            from: "dp_room_${pair_base}", to: "dp_room_${pair_base + 1u64}",
+            at: [i.to_f32() * 5.0f32, 1.5f32, 0.0f32], open: false, loss_db: 2.0f32, cutoff_hz: 10_000.0f32,
+        })
+        let _ = ac.barriers.insert("dp_barrier_${i}", pe_audio.BarrierMaterial { loss_db: 18.0f32, cutoff_hz: 1200.0f32 })
+        cfg.zones.push(pe_audio.AcousticZoneConfig {
+            id: "dp_zone_${i}", center: [i.to_f32() * 10.0f32, 0.0f32, 0.0f32],
+            half_extents: [4.0f32, 4.0f32, 4.0f32], fade: 1.0f32, send: 0.35f32,
+            room: .Some(0.5f32), damping: .Some(0.4f32), ir: .None, lowpass_hz: .None,
+            soundscape: .None, priority: i.to_i32(),
+        })
+        cfg.soundscapes.push(pe_audio.SoundscapeConfig {
+            id: "dp_sc_${i}", cue: "dp_cue_${i}", bus: "ambient",
+            base_gain: 0.2f32, wind_gain: 0.1f32, rain_gain: 0.1f32, snow_gain: 0.0f32,
+            water_gain: 0.0f32, waterfall_gain: 0.0f32, underwater_gain: 0.0f32,
+            zone: .None, min_wind_mps: 0.0f32, max_wind_mps: 25.0f32,
+        })
+        let _ = cfg.presets.insert("dp_preset_${i}", pe_audio.SynthPresetConfig {
+            node: "reed", controls: pe_codec.SortedMap.new<f32>(), bus: "effects",
+        })
+        let stem_name = "dp_stem_${i}"
+        let _ = music.stems.insert(stem_name.clone(), pe_audio.StemConfig {
+            voice: .Some("dp_voice_${i}"), level_param: .None, pan: 0.0f32, bus: "music",
+        })
+        if i < 4u64 { let _ = main_gains.insert(move stem_name, 1.0f32) }
+    }
+    let _ = music.sections.insert("main", move main_gains)
+    let _ = ac.emitters.insert("organ", pe_audio.ConfiguredEmitter {
+        voice: .Some("organ_voice"), body: .None, room: "dp_room_0",
+        at: [2.0f32, 1.5f32, 0.0f32], bus: "effects", enabled: true, pulse: false,
+        pulse_frames: .None, tail_ms: .None, radius: 0.3f32, range: 40.0f32,
+        reference: 1.0f32, gain: 1.0f32, doppler: .None,
+    })
+    cfg.acoustics = .Some(move ac)
+    cfg.music = .Some(move music)
+    let proj = pe_audio.AudioProject.blank()
+    proj.seed = 17u32
+    let st = pe_audio.AudioState.from_project(proj, move cfg, 17u32) catch { _ => pe_audio.AudioState.default() }
+    pe_audio.SimState { audio: move st }
+}
+
+priv fn dp_scale_ui(n: u64) -> Option<pe_ui.SimState> {
+    let jsx_buf = std.bytes.Bytes.with_capacity(n * 64u64 + 64u64)
+    jsx_buf.push_str("function view(u){return <screen id='menu'>")
+    let css_buf = std.bytes.Bytes.with_capacity(n * 72u64 + 128u64)
+    css_buf.push_str("screen { display:flex; flex-direction:row; flex-wrap:wrap; width:100%; height:100%; background:#12161c } ")
+    for i in 0u64..n {
+        jsx_buf.push_str("<button id='btn_${i}' onPress='start'>Item ${i}</button>")
+        css_buf.push_str("#btn_${i} { width:40px; height:24px; background:#1e2633; color:#e5cd97 } ")
+    }
+    jsx_buf.push_str("</screen>}")
+    let jsx_str = std.text.from_utf8_lossy(jsx_buf.view_of())
+    let css_str = std.text.from_utf8_lossy(css_buf.view_of())
+    let ui_src = "{\"jsx\":\"${jsx_str}\",\"css\":\"${css_str}\"}"
+    let game = r#"{"schema":1,"id":"dp-ui","name":"UI","scene":"main","seed":11,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ui":{"enabled":true,"initialScreen":"menu"}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = dp_scale_project(game, scene, ui_src)
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_ui.Sim<world.NoPlugins> = pe_ui.Sim {}
+    match try world.WorldPlugin.start(plugin, proj, "{\"enabled\":true,\"initialScreen\":\"menu\"}", 11u32, terrain) {
+        .Ok(st) => .Some(move st)
+        .Err(_) => { assert false; .None }
+    }
+}
+
+priv fn build_desktop_all14_set(n: u64) -> DesktopPluginSet {
+    let set = DesktopPluginSet.new()
+    for idx in 0u64..14u64 { set.order.push(idx) }
+    set.slots.push(DesktopPluginSlots {
+        ocean: dp_scale_ocean(n)
+        destruction: .Some(dp_scale_destruction(n))
+        atmosphere: .Some(dp_scale_atmosphere(n))
+        vegetation: .Some(dp_scale_vegetation(n))
+        fluids: .Some(dp_scale_fluids(n))
+        vfx: dp_scale_vfx(n)
+        vehicles: dp_scale_vehicles(n)
+        cloth: .Some(dp_scale_cloth(n))
+        navigation: dp_scale_navigation(n)
+        npc: dp_scale_npc(n)
+        crowds: dp_scale_crowds(n)
+        animation: .Some(dp_scale_animation(n))
+        audio: .Some(dp_scale_audio(n))
+        ui: dp_scale_ui(n)
+    })
+    assert set.active_names().len() == 14u64
+    move set
+}
+
+priv fn assert_desktop_all14_tables_present(s: DesktopPluginSet, n: u64) {
+    assert !s.slots.is_empty()
+    let .Some(oc) = s.slots[0u64].ocean else { assert false; return }
+    assert oc.ocean.config.bodies.len() == n && oc.ocean.piece_parts.len() == n
+    let .Some(de) = s.slots[0u64].destruction else { assert false; return }
+    let .Some(hdef) = de.game.models.defs.get_view("house") else { assert false; return }
+    assert hdef.table.parts.len() == n
+    let .Some(at) = s.slots[0u64].atmosphere else { assert false; return }
+    assert at.atmosphere.links0.len() == n && at.atmosphere.sky_solver.air is .Some(_) && at.atmosphere.sky_solver.lookup is .Some(_)
+    let .Some(vg) = s.slots[0u64].vegetation else { assert false; return }
+    assert vg.vegetation.roster.len() == n && vg.vegetation.config.stands.len() == n && vg.vegetation.config.canopies.len() == n
+    let .Some(fl) = s.slots[0u64].fluids else { assert false; return }
+    assert fl.fluids.config.materials.len() == n && fl.fluids.config.shared_fields.len() == n
+    let .Some(vf) = s.slots[0u64].vfx else { assert false; return }
+    assert vf.air_volumes.len() == n && vf.vfx.entity_keys.len() == n && vf.vfx.bank.atlas.len() == n * 256u64
+    let .Some(vh) = s.slots[0u64].vehicles else { assert false; return }
+    assert vh.state.config.surfaces.len() == n && vh.state.config.vehicles.len() == n && vh.state.roads.len() == n
+    let .Some(cl) = s.slots[0u64].cloth else { assert false; return }
+    assert cl.state.entity_records.len() == n + 1u64 && cl.state.config.colliders.len() == n && cl.state.config.garments.len() == n
+    assert world.PluginServices.current_walk(s) is .Some(_)
+    let .Some(np) = s.slots[0u64].npc else { assert false; return }
+    assert np.tables.entities.len() == n
+    let .Some(cr) = s.slots[0u64].crowds else { assert false; return }
+    assert cr.tables.surfaces.len() == n
+    let .Some(an) = s.slots[0u64].animation else { assert false; return }
+    assert an.anim.rigs.len() == n && an.anim.libraries.len() == n && an.anim.motion_pages.len() == n
+    let .Some(au) = s.slots[0u64].audio else { assert false; return }
+    assert au.audio.rooms.len() == n && au.audio.portals.len() == n && au.audio.zones.len() == n && au.audio.barriers.len() == n
+    let .Some(ui) = s.slots[0u64].ui else { assert false; return }
+    assert !ui.source_json.is_empty()
+    let .Some(sess) = ui.session else { assert false; return }
+    assert sess.tree.nodes.len() >= n && sess.atlas.quads.len() >= n
+}
+
+test "master scaling guard: DesktopPluginSet all 14 plugins O(1) without_tables + 0-alloc rollback" {
+    let fwd_allocs = Vec.new<u64>()
+    let dup_allocs = Vec.new<u64>()
+    for n in [4u64, 100u64] {
+        let base = build_desktop_all14_set(n)
+        assert_desktop_all14_tables_present(base, n)
+
+        let dup_before = std.perf.heap_allocs()
+        let full = world.PluginSet.duplicate(base)
+        dup_allocs.push(std.perf.heap_allocs() - dup_before)
+        assert_desktop_all14_tables_present(full, n)
+
+        let fwd_before = std.perf.heap_allocs()
+        let step = world.PluginSet.copy_without_tables(base)
+        world.PluginSet.move_tables(mut step, mut base)
+        fwd_allocs.push(std.perf.heap_allocs() - fwd_before)
+        assert_desktop_all14_tables_present(step, n)
+
+        let rb_before = std.perf.heap_allocs()
+        world.PluginSet.move_tables(mut base, mut step)
+        let rb_allocs = std.perf.heap_allocs() - rb_before
+        std.test.assert_eq("DesktopPluginSet rollback allocs (n=${n})", rb_allocs, 0u64)
+        assert_desktop_all14_tables_present(base, n)
+    }
+    std.test.assert_eq("DesktopPluginSet all-14 O(1) allocs(N=100) == allocs(N=4)", fwd_allocs[1u64], fwd_allocs[0u64])
+    assert dup_allocs[1u64] > dup_allocs[0u64] + 5000u64
+}

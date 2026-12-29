@@ -276,6 +276,73 @@ pub fn TerrainSimState.dormant() -> TerrainSimState {
     }
 }
 
+priv fn clone_world_pos_vec(xs: Vec<std.WorldPos>) -> Vec<std.WorldPos> {
+    let out = Vec.with_capacity<std.WorldPos>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_terrain_world_anchor(a: TerrainWorldAnchor) -> TerrainWorldAnchor {
+    TerrainWorldAnchor {
+        origin: a.origin
+        bounds_min: a.bounds_min
+        bounds_max: a.bounds_max
+        partition_anchors: clone_world_pos_vec(a.partition_anchors)
+        pad_centers: clone_world_pos_vec(a.pad_centers)
+        cave_anchors: clone_world_pos_vec(a.cave_anchors)
+    }
+}
+
+priv fn clone_rendered_chunk(c: RenderedChunkMesh) -> RenderedChunkMesh {
+    let verts = Vec.with_capacity<art.ModelVertex>(c.vertices.len())
+    for i in 0u64..c.vertices.len() { verts.push(c.vertices[i]) }
+    let idxs = Vec.with_capacity<u32>(c.indices.len())
+    for i in 0u64..c.indices.len() { idxs.push(c.indices[i]) }
+    RenderedChunkMesh {
+        coord: c.coord
+        anchor: c.anchor
+        slot_indices: c.slot_indices
+        vertices: move verts
+        indices: move idxs
+    }
+}
+
+priv fn clone_pending_erosion(j: PendingGpuErosionJob) -> PendingGpuErosionJob {
+    let hs = Vec.with_capacity<f32>(j.heights.len())
+    for i in 0u64..j.heights.len() { hs.push(j.heights[i]) }
+    let bed = Vec.with_capacity<f32>(j.bedrock.len())
+    for i in 0u64..j.bedrock.len() { bed.push(j.bedrock[i]) }
+    let mask = Vec.with_capacity<f32>(j.region_mask.len())
+    for i in 0u64..j.region_mask.len() { mask.push(j.region_mask[i]) }
+    PendingGpuErosionJob {
+        cols: j.cols
+        rows: j.rows
+        iterations: j.iterations
+        uniforms: j.uniforms
+        heights: move hs
+        bedrock: move bed
+        region_mask: move mask
+        readback_id: j.readback_id
+    }
+}
+
+pub fn TerrainSimState.clone_state(s: TerrainSimState) -> TerrainSimState {
+    let chunks = Vec.with_capacity<RenderedChunkMesh>(s.chunks.len())
+    for i in 0u64..s.chunks.len() { chunks.push(clone_rendered_chunk(s.chunks[i])) }
+    TerrainSimState {
+        active: s.active
+        tick: s.tick
+        seed: s.seed
+        anchor: clone_terrain_world_anchor(s.anchor)
+        spec: match s.spec { .Some(sp) => .Some(sp.clone_spec()), .None => .None }
+        field: match s.field { .Some(fl) => .Some(fl.clone_field()), .None => .None }
+        chunks: move chunks
+        pending_erosion: match s.pending_erosion { .Some(job) => .Some(clone_pending_erosion(job)), .None => .None }
+        gpu_erosion_dispatches: s.gpu_erosion_dispatches
+        last_field_digest: s.last_field_digest.clone()
+    }
+}
+
 /// Initialize an active `TerrainSimState` from a validated `TerrainSpec`, evaluating
 /// the heightfield, cooking partition meshes, and staging an optional GPU erosion pass.
 pub fn TerrainSimState.from_spec(spec: TerrainSpec, stage_gpu_erosion: bool) -> TerrainSimState fails { TerrainError } {
