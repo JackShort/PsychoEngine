@@ -17,10 +17,12 @@ pub const CONV_DIRECT_LEN: u64 = 64u64
 pub const CONV_SHORT_BLOCK: u64 = 64u64
 pub const CONV_SHORT_FFT: u64 = 128u64
 pub const CONV_SHORT_BINS: u64 = 65u64
+pub const CONV_SHORT_STRIDE: u64 = 72u64
 pub const CONV_SHORT_PARTS: u64 = 7u64
 pub const CONV_LONG_BLOCK: u64 = 512u64
 pub const CONV_LONG_FFT: u64 = 1024u64
 pub const CONV_LONG_BINS: u64 = 513u64
+pub const CONV_LONG_STRIDE: u64 = 520u64
 pub const CONV_LONG_OFFSET: u64 = 512u64
 pub const CONV_MAX_RAW_PEAK: f32 = 16.0f32
 pub const CONV_MAX_RMS_NORM_PEAK: f32 = 4.0f32
@@ -152,13 +154,15 @@ pub struct ConvComplex {
 
 pub struct ConvFftPlan {
     n: u64
-    bitrev: Vec<u64>
-    twiddles: Vec<ConvComplex>
+    bitrev: Vec<u32>
+    tw_re: Vec<f32>
+    tw_im: Vec<f32>
     inv_n: f32
 }
 
+@overflow(wrap)
 pub fn ConvFftPlan.new(n: u64) -> ConvFftPlan {
-    let bitrev = Vec.with_capacity<u64>(n)
+    let bitrev = Vec.with_capacity<u32>(n)
     for i in 0u64..n {
         let left = i
         let rev = 0u64
@@ -168,41 +172,97 @@ pub fn ConvFftPlan.new(n: u64) -> ConvFftPlan {
             left >>= 1u64
             sz >>= 1u64
         }
-        bitrev.push(rev)
+        bitrev.push(rev.to_u32())
     }
-    let twiddles = Vec.filled<ConvComplex>(n, cc_zero())
+    let tw_re = Vec.filled<f32>(n, 0.0f32)
+    let tw_im = Vec.filled<f32>(n, 0.0f32)
     let half = 1u64
     while half < n {
         let step = -pe_math.PI_F32 / half.to_f32()
         for j in 0u64..half {
             let rot = bank_from_angle(step * j.to_f32())
-            twiddles[half + j] = ConvComplex { re: rot[0u64], im: rot[1u64] }
+            tw_re[half + j] = rot[0u64]
+            tw_im[half + j] = rot[1u64]
         }
         half <<= 1u64
     }
-    ConvFftPlan { n, bitrev: move bitrev, twiddles: move twiddles, inv_n: 1.0f32 / n.to_f32() }
+    ConvFftPlan { n, bitrev: move bitrev, tw_re: move tw_re, tw_im: move tw_im, inv_n: 1.0f32 / n.to_f32() }
 }
 
-pub fn ConvFftPlan.forward(p: ConvFftPlan, mut buf: [ConvComplex]) {
+@overflow(wrap)
+pub fn ConvFftPlan.forward_soa(p: ConvFftPlan, mut re: [f32], mut im: [f32]) {
     let n = p.n
+    let br = p.bitrev.view_of()
+    let tw_re = p.tw_re.view_of()
+    let tw_im = p.tw_im.view_of()
     for i in 0u64..n {
-        let j = p.bitrev[i]
+        let j = br[i].to_u64()
         if i < j {
-            let tmp = buf[i]
-            buf[i] = buf[j]
-            buf[j] = tmp
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
         }
     }
-    let half = 1u64
+    if n >= 2u64 {
+        let w1r = tw_re[1u64]
+        let w1i = tw_im[1u64]
+        let base = 0u64
+        while base < n {
+            let b = base + 1u64
+            let ur = re[base]; let ui = im[base]
+            let xr = re[b]; let xi = im[b]
+            let vr = xr * w1r - xi * w1i
+            let vi = xr * w1i + xi * w1r
+            re[base] = ur + vr; im[base] = ui + vi
+            re[b] = ur - vr; im[b] = ui - vi
+            base += 2u64
+        }
+    }
+    if n >= 4u64 {
+        let w0r = tw_re[2u64]; let w0i = tw_im[2u64]
+        let w1r = tw_re[3u64]; let w1i = tw_im[3u64]
+        let base = 0u64
+        while base < n {
+            let a0 = base; let b0 = base + 2u64
+            let ur0 = re[a0]; let ui0 = im[a0]
+            let xr0 = re[b0]; let xi0 = im[b0]
+            let vr0 = xr0 * w0r - xi0 * w0i
+            let vi0 = xr0 * w0i + xi0 * w0r
+            re[a0] = ur0 + vr0; im[a0] = ui0 + vi0
+            re[b0] = ur0 - vr0; im[b0] = ui0 - vi0
+
+            let a1 = base + 1u64; let b1 = base + 3u64
+            let ur1 = re[a1]; let ui1 = im[a1]
+            let xr1 = re[b1]; let xi1 = im[b1]
+            let vr1 = xr1 * w1r - xi1 * w1i
+            let vi1 = xr1 * w1i + xi1 * w1r
+            re[a1] = ur1 + vr1; im[a1] = ui1 + vi1
+            re[b1] = ur1 - vr1; im[b1] = ui1 - vi1
+            base += 4u64
+        }
+    }
+    let half = 4u64
     while half < n {
         let step = half << 1u64
         let base = 0u64
         while base < n {
-            for j in 0u64..half {
-                let u = buf[base + j]
-                let v = cc_mul(buf[base + j + half], p.twiddles[half + j])
-                buf[base + j] = cc_add(u, v)
-                buf[base + j + half] = cc_sub(u, v)
+            let j = 0u64
+            while j < half {
+                let a = base + j
+                let b = a + half
+                let tw = half + j
+                let ur = std.simd.f32x4.load_slice(re, a)
+                let ui = std.simd.f32x4.load_slice(im, a)
+                let xr = std.simd.f32x4.load_slice(re, b)
+                let xi = std.simd.f32x4.load_slice(im, b)
+                let wr = std.simd.f32x4.load_slice(tw_re, tw)
+                let wi = std.simd.f32x4.load_slice(tw_im, tw)
+                let vr = std.simd.f32x4.sub(std.simd.f32x4.mul(xr, wr), std.simd.f32x4.mul(xi, wi))
+                let vi = std.simd.f32x4.add(std.simd.f32x4.mul(xr, wi), std.simd.f32x4.mul(xi, wr))
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ur, vr), mut re, a)
+                std.simd.f32x4.store_slice(std.simd.f32x4.add(ui, vi), mut im, a)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ur, vr), mut re, b)
+                std.simd.f32x4.store_slice(std.simd.f32x4.sub(ui, vi), mut im, b)
+                j += 4u64
             }
             base += step
         }
@@ -210,22 +270,25 @@ pub fn ConvFftPlan.forward(p: ConvFftPlan, mut buf: [ConvComplex]) {
     }
 }
 
-pub fn ConvFftPlan.inverse_real(p: ConvFftPlan, mut buf: [ConvComplex]) {
+@overflow(wrap)
+pub fn ConvFftPlan.inverse_real_soa(p: ConvFftPlan, mut re: [f32], mut im: [f32]) {
     let n = p.n
-    let half = n / 2u64
-    buf[0u64].im = 0.0f32
-    buf[half].im = 0.0f32
+    let half = n >> 1u64
+    im[0u64] = -0.0f32
+    im[half] = -0.0f32
     for k in 1u64..half {
-        buf[n - k] = cc_conj(buf[k])
+        let rk = re[k]
+        let ik = im[k]
+        re[n - k] = rk
+        im[n - k] = ik
+        im[k] = -ik
     }
-    for i in 0u64..n {
-        buf[i] = cc_conj(buf[i])
-    }
-    p.forward(mut buf)
-    let scale = p.inv_n
-    for i in 0u64..n {
-        buf[i].re = buf[i].re * scale
-        buf[i].im = -buf[i].im * scale
+    p.forward_soa(mut re, mut im)
+    let sv = std.simd.f32x4.splat(p.inv_n)
+    let i = 0u64
+    while i < n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(re, i), sv), mut re, i)
+        i += 4u64
     }
 }
 
@@ -253,32 +316,39 @@ pub fn IrSourceMeta.clone_meta(m: IrSourceMeta) -> IrSourceMeta {
 pub struct PartitionedIr {
     pub len_frames: u32
     pub direct_len: u64
-    pub direct: Vec<[f32; 2]>
+    pub direct_l: [f32; 64]
+    pub direct_r: [f32; 64]
     pub short_parts: u64
-    pub short_l: Vec<ConvComplex> // short_parts * CONV_SHORT_BINS
-    pub short_r: Vec<ConvComplex>
+    pub short_l_re: Vec<f32> // short_parts * CONV_SHORT_STRIDE
+    pub short_l_im: Vec<f32>
+    pub short_r_re: Vec<f32>
+    pub short_r_im: Vec<f32>
     pub long_parts: u64
-    pub long_l: Vec<ConvComplex> // long_parts * CONV_LONG_BINS
-    pub long_r: Vec<ConvComplex>
+    pub long_l_re: Vec<f32> // long_parts * CONV_LONG_STRIDE
+    pub long_l_im: Vec<f32>
+    pub long_r_re: Vec<f32>
+    pub long_r_im: Vec<f32>
     pub source: Option<IrSourceMeta>
 }
 
+priv fn clone_f32_vec(v: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(v.len())
+    let s = v.view_of()
+    for i in 0u64..s.len() { out.push(s[i]) }
+    out
+}
+
 pub fn PartitionedIr.clone_ir(ir: PartitionedIr) -> PartitionedIr {
-    let direct = Vec.with_capacity<[f32; 2]>(ir.direct.len())
-    for i in 0u64..ir.direct.len() { direct.push(ir.direct[i]) }
-    let short_l = Vec.with_capacity<ConvComplex>(ir.short_l.len())
-    for i in 0u64..ir.short_l.len() { short_l.push(ir.short_l[i]) }
-    let short_r = Vec.with_capacity<ConvComplex>(ir.short_r.len())
-    for i in 0u64..ir.short_r.len() { short_r.push(ir.short_r[i]) }
-    let long_l = Vec.with_capacity<ConvComplex>(ir.long_l.len())
-    for i in 0u64..ir.long_l.len() { long_l.push(ir.long_l[i]) }
-    let long_r = Vec.with_capacity<ConvComplex>(ir.long_r.len())
-    for i in 0u64..ir.long_r.len() { long_r.push(ir.long_r[i]) }
     let source: Option<IrSourceMeta> = match ir.source { .Some(m) => .Some(m.clone_meta()), .None => .None }
     PartitionedIr {
-        len_frames: ir.len_frames, direct_len: ir.direct_len, direct: move direct
-        short_parts: ir.short_parts, short_l: move short_l, short_r: move short_r
-        long_parts: ir.long_parts, long_l: move long_l, long_r: move long_r, source: move source
+        len_frames: ir.len_frames, direct_len: ir.direct_len, direct_l: ir.direct_l, direct_r: ir.direct_r
+        short_parts: ir.short_parts
+        short_l_re: clone_f32_vec(ir.short_l_re), short_l_im: clone_f32_vec(ir.short_l_im)
+        short_r_re: clone_f32_vec(ir.short_r_re), short_r_im: clone_f32_vec(ir.short_r_im)
+        long_parts: ir.long_parts
+        long_l_re: clone_f32_vec(ir.long_l_re), long_l_im: clone_f32_vec(ir.long_l_im)
+        long_r_re: clone_f32_vec(ir.long_r_re), long_r_im: clone_f32_vec(ir.long_r_im)
+        source: move source
     }
 }
 
@@ -324,64 +394,84 @@ pub fn PartitionedIr.from_stereo(
 
     let len = ir.len()
     let direct_len = if len < CONV_DIRECT_LEN { len } else { CONV_DIRECT_LEN }
-    let direct = Vec.filled<[f32; 2]>(CONV_DIRECT_LEN, [0.0f32, 0.0f32])
-    for i in 0u64..direct_len { direct[i] = ir[i] }
+    let direct_l: [f32; 64] = [0.0f32; 64]
+    let direct_r: [f32; 64] = [0.0f32; 64]
+    for i in 0u64..direct_len {
+        direct_l[i] = ir[i][0u64]
+        direct_r[i] = ir[i][1u64]
+    }
 
     let short_end = if len < CONV_LONG_OFFSET { len } else { CONV_LONG_OFFSET }
     let short_span = if short_end > CONV_DIRECT_LEN { short_end - CONV_DIRECT_LEN } else { 0u64 }
     let short_parts = (short_span + CONV_SHORT_BLOCK - 1u64) / CONV_SHORT_BLOCK
-    let short_l = Vec.with_capacity<ConvComplex>(short_parts * CONV_SHORT_BINS)
-    let short_r = Vec.with_capacity<ConvComplex>(short_parts * CONV_SHORT_BINS)
+    let short_l_re = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_l_im = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_r_re = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
+    let short_r_im = Vec.filled<f32>(short_parts * CONV_SHORT_STRIDE, 0.0f32)
     if short_parts > 0u64 {
-        let buf_l = Vec.filled<ConvComplex>(CONV_SHORT_FFT, cc_zero())
-        let buf_r = Vec.filled<ConvComplex>(CONV_SHORT_FFT, cc_zero())
+        let lr = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let li = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let rr = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
+        let ri = Vec.filled<f32>(CONV_SHORT_FFT, 0.0f32)
         for p in 0u64..short_parts {
-            for i in 0u64..CONV_SHORT_FFT { buf_l[i] = cc_zero(); buf_r[i] = cc_zero() }
+            for i in 0u64..CONV_SHORT_FFT { lr[i] = 0.0f32; li[i] = 0.0f32; rr[i] = 0.0f32; ri[i] = 0.0f32 }
             let base = CONV_DIRECT_LEN + p * CONV_SHORT_BLOCK
             let rem = short_end - base
             let cnt = if rem < CONV_SHORT_BLOCK { rem } else { CONV_SHORT_BLOCK }
             for i in 0u64..cnt {
-                buf_l[i].re = ir[base + i][0u64]
-                buf_r[i].re = ir[base + i][1u64]
+                lr[i] = ir[base + i][0u64]
+                rr[i] = ir[base + i][1u64]
             }
-            fft_short.forward(mut buf_l.items.slice_mut(0u64, CONV_SHORT_FFT))
-            fft_short.forward(mut buf_r.items.slice_mut(0u64, CONV_SHORT_FFT))
+            fft_short.forward_soa(mut lr.items.slice_mut(0u64, CONV_SHORT_FFT), mut li.items.slice_mut(0u64, CONV_SHORT_FFT))
+            fft_short.forward_soa(mut rr.items.slice_mut(0u64, CONV_SHORT_FFT), mut ri.items.slice_mut(0u64, CONV_SHORT_FFT))
+            let dst = p * CONV_SHORT_STRIDE
             for b in 0u64..CONV_SHORT_BINS {
-                short_l.push(buf_l[b])
-                short_r.push(buf_r[b])
+                short_l_re[dst + b] = lr[b]
+                short_l_im[dst + b] = li[b]
+                short_r_re[dst + b] = rr[b]
+                short_r_im[dst + b] = ri[b]
             }
         }
     }
 
     let long_span = if len > CONV_LONG_OFFSET { len - CONV_LONG_OFFSET } else { 0u64 }
     let long_parts = (long_span + CONV_LONG_BLOCK - 1u64) / CONV_LONG_BLOCK
-    let long_l = Vec.with_capacity<ConvComplex>(long_parts * CONV_LONG_BINS)
-    let long_r = Vec.with_capacity<ConvComplex>(long_parts * CONV_LONG_BINS)
+    let long_l_re = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_l_im = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_r_re = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
+    let long_r_im = Vec.filled<f32>(long_parts * CONV_LONG_STRIDE, 0.0f32)
     if long_parts > 0u64 {
-        let buf_l = Vec.filled<ConvComplex>(CONV_LONG_FFT, cc_zero())
-        let buf_r = Vec.filled<ConvComplex>(CONV_LONG_FFT, cc_zero())
+        let lr = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let li = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let rr = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
+        let ri = Vec.filled<f32>(CONV_LONG_FFT, 0.0f32)
         for p in 0u64..long_parts {
-            for i in 0u64..CONV_LONG_FFT { buf_l[i] = cc_zero(); buf_r[i] = cc_zero() }
+            for i in 0u64..CONV_LONG_FFT { lr[i] = 0.0f32; li[i] = 0.0f32; rr[i] = 0.0f32; ri[i] = 0.0f32 }
             let base = CONV_LONG_OFFSET + p * CONV_LONG_BLOCK
             let rem = len - base
             let cnt = if rem < CONV_LONG_BLOCK { rem } else { CONV_LONG_BLOCK }
             for i in 0u64..cnt {
-                buf_l[i].re = ir[base + i][0u64]
-                buf_r[i].re = ir[base + i][1u64]
+                lr[i] = ir[base + i][0u64]
+                rr[i] = ir[base + i][1u64]
             }
-            fft_long.forward(mut buf_l.items.slice_mut(0u64, CONV_LONG_FFT))
-            fft_long.forward(mut buf_r.items.slice_mut(0u64, CONV_LONG_FFT))
+            fft_long.forward_soa(mut lr.items.slice_mut(0u64, CONV_LONG_FFT), mut li.items.slice_mut(0u64, CONV_LONG_FFT))
+            fft_long.forward_soa(mut rr.items.slice_mut(0u64, CONV_LONG_FFT), mut ri.items.slice_mut(0u64, CONV_LONG_FFT))
+            let dst = p * CONV_LONG_STRIDE
             for b in 0u64..CONV_LONG_BINS {
-                long_l.push(buf_l[b])
-                long_r.push(buf_r[b])
+                long_l_re[dst + b] = lr[b]
+                long_l_im[dst + b] = li[b]
+                long_r_re[dst + b] = rr[b]
+                long_r_im[dst + b] = ri[b]
             }
         }
     }
 
     .Ok(PartitionedIr {
-        len_frames: len.to_u32(), direct_len, direct: move direct
-        short_parts, short_l: move short_l, short_r: move short_r
-        long_parts, long_l: move long_l, long_r: move long_r, source: .None
+        len_frames: len.to_u32(), direct_len, direct_l, direct_r
+        short_parts, short_l_re: move short_l_re, short_l_im: move short_l_im
+        short_r_re: move short_r_re, short_r_im: move short_r_im
+        long_parts, long_l_re: move long_l_re, long_l_im: move long_l_im
+        long_r_re: move long_r_re, long_r_im: move long_r_im, source: .None
     })
 }
 
@@ -574,130 +664,276 @@ pub fn IrSpec.compile_from_pcm(s: IrSpec, pcm: PcmAsset, fft_short: ConvFftPlan,
 // Zero-Latency 3-Stage Partitioned Overlap-Add Stereo Convolver
 // ---------------------------------------------------------------------------
 
+priv struct ConvStageIo {
+    in_l: [f32; 512]
+    in_r: [f32; 512]
+    out_l: [f32; 512]
+    out_r: [f32; 512]
+    ov_l: [f32; 512]
+    ov_r: [f32; 512]
+}
+
 priv struct ConvStage {
     block: u64
     fft_n: u64
     bins: u64
+    stride: u64
     parts: u64
-    in_buf: Vec<[f32; 2]>
-    out_buf: Vec<[f32; 2]>
-    overlap: Vec<[f32; 2]>
+    io: std.Box<ConvStageIo>
     pos: u64
-    fdl_l: Vec<ConvComplex> // parts * bins
-    fdl_r: Vec<ConvComplex>
+    fdl_l_re: Vec<f32> // parts * stride
+    fdl_l_im: Vec<f32>
+    fdl_r_re: Vec<f32>
+    fdl_r_im: Vec<f32>
     head: u64
-    scratch: Vec<ConvComplex>
+    scratch_re: Vec<f32> // fft_n
+    scratch_im: Vec<f32>
 }
 
-priv fn ConvStage.new(block: u64, fft_n: u64, bins: u64, parts: u64) -> ConvStage {
+priv fn ConvStage.new(block: u64, fft_n: u64, bins: u64, stride: u64, parts: u64) -> ConvStage {
+    let io = std.Box.new(ConvStageIo {
+        in_l: [0.0f32; 512], in_r: [0.0f32; 512]
+        out_l: [0.0f32; 512], out_r: [0.0f32; 512]
+        ov_l: [0.0f32; 512], ov_r: [0.0f32; 512]
+    })
     ConvStage {
-        block, fft_n, bins, parts
-        in_buf: Vec.filled<[f32; 2]>(block, [0.0f32, 0.0f32])
-        out_buf: Vec.filled<[f32; 2]>(block, [0.0f32, 0.0f32])
-        overlap: Vec.filled<[f32; 2]>(block, [0.0f32, 0.0f32])
+        block, fft_n, bins, stride, parts
+        io: move io
         pos: 0u64
-        fdl_l: Vec.filled<ConvComplex>(parts * bins, cc_zero())
-        fdl_r: Vec.filled<ConvComplex>(parts * bins, cc_zero())
+        fdl_l_re: Vec.filled<f32>(parts * stride, 0.0f32)
+        fdl_l_im: Vec.filled<f32>(parts * stride, 0.0f32)
+        fdl_r_re: Vec.filled<f32>(parts * stride, 0.0f32)
+        fdl_r_im: Vec.filled<f32>(parts * stride, 0.0f32)
         head: 0u64
-        scratch: Vec.filled<ConvComplex>(fft_n, cc_zero())
+        scratch_re: Vec.filled<f32>(fft_n, 0.0f32)
+        scratch_im: Vec.filled<f32>(fft_n, 0.0f32)
     }
 }
 
-priv fn ConvStage.convolve_block(mut st: ConvStage, ir_l: [ConvComplex], ir_r: [ConvComplex], plan: ConvFftPlan) {
+@overflow(wrap)
+priv fn convolve_mac_simd(
+    fdl_re: [f32],
+    fdl_im: [f32],
+    ir_re: [f32],
+    ir_im: [f32],
+    mut out_re: [f32],
+    mut out_im: [f32],
+    stride: u64,
+    parts: u64,
+    head: u64,
+) {
+    let z = std.simd.f32x4.splat(0.0f32)
+    let first_cnt = head + 1u64
+    let second_cnt = parts - first_cnt
+    let head_base = head * stride
+    let tail_base = (parts - 1u64) * stride
+    let bin = 0u64
+    while bin < stride {
+        let ar0 = z
+        let ai0 = z
+        let ar1 = z
+        let ai1 = z
+        let s_off = head_base + bin
+        let i_off = bin
+        for _ in 0u64..first_cnt {
+            let xr0 = std.simd.f32x4.load_slice(fdl_re, s_off)
+            let xi0 = std.simd.f32x4.load_slice(fdl_im, s_off)
+            let hr0 = std.simd.f32x4.load_slice(ir_re, i_off)
+            let hi0 = std.simd.f32x4.load_slice(ir_im, i_off)
+            ar0 = std.simd.f32x4.add(ar0, std.simd.f32x4.sub(std.simd.f32x4.mul(xr0, hr0), std.simd.f32x4.mul(xi0, hi0)))
+            ai0 = std.simd.f32x4.add(ai0, std.simd.f32x4.add(std.simd.f32x4.mul(xr0, hi0), std.simd.f32x4.mul(xi0, hr0)))
+
+            let s1 = s_off + 4u64
+            let i1 = i_off + 4u64
+            let xr1 = std.simd.f32x4.load_slice(fdl_re, s1)
+            let xi1 = std.simd.f32x4.load_slice(fdl_im, s1)
+            let hr1 = std.simd.f32x4.load_slice(ir_re, i1)
+            let hi1 = std.simd.f32x4.load_slice(ir_im, i1)
+            ar1 = std.simd.f32x4.add(ar1, std.simd.f32x4.sub(std.simd.f32x4.mul(xr1, hr1), std.simd.f32x4.mul(xi1, hi1)))
+            ai1 = std.simd.f32x4.add(ai1, std.simd.f32x4.add(std.simd.f32x4.mul(xr1, hi1), std.simd.f32x4.mul(xi1, hr1)))
+
+            s_off -= stride
+            i_off += stride
+        }
+        s_off = tail_base + bin
+        for _ in 0u64..second_cnt {
+            let xr0 = std.simd.f32x4.load_slice(fdl_re, s_off)
+            let xi0 = std.simd.f32x4.load_slice(fdl_im, s_off)
+            let hr0 = std.simd.f32x4.load_slice(ir_re, i_off)
+            let hi0 = std.simd.f32x4.load_slice(ir_im, i_off)
+            ar0 = std.simd.f32x4.add(ar0, std.simd.f32x4.sub(std.simd.f32x4.mul(xr0, hr0), std.simd.f32x4.mul(xi0, hi0)))
+            ai0 = std.simd.f32x4.add(ai0, std.simd.f32x4.add(std.simd.f32x4.mul(xr0, hi0), std.simd.f32x4.mul(xi0, hr0)))
+
+            let s1 = s_off + 4u64
+            let i1 = i_off + 4u64
+            let xr1 = std.simd.f32x4.load_slice(fdl_re, s1)
+            let xi1 = std.simd.f32x4.load_slice(fdl_im, s1)
+            let hr1 = std.simd.f32x4.load_slice(ir_re, i1)
+            let hi1 = std.simd.f32x4.load_slice(ir_im, i1)
+            ar1 = std.simd.f32x4.add(ar1, std.simd.f32x4.sub(std.simd.f32x4.mul(xr1, hr1), std.simd.f32x4.mul(xi1, hi1)))
+            ai1 = std.simd.f32x4.add(ai1, std.simd.f32x4.add(std.simd.f32x4.mul(xr1, hi1), std.simd.f32x4.mul(xi1, hr1)))
+
+            s_off -= stride
+            i_off += stride
+        }
+        std.simd.f32x4.store_slice(ar0, mut out_re, bin)
+        std.simd.f32x4.store_slice(ai0, mut out_im, bin)
+        std.simd.f32x4.store_slice(ar1, mut out_re, bin + 4u64)
+        std.simd.f32x4.store_slice(ai1, mut out_im, bin + 4u64)
+        bin += 8u64
+    }
+}
+
+@overflow(wrap)
+priv fn ConvStage.convolve_block(
+    mut st: ConvStage,
+    ir_lr: [f32],
+    ir_li: [f32],
+    ir_rr: [f32],
+    ir_ri: [f32],
+    plan: ConvFftPlan,
+) {
     let b = st.block
     let f = st.fft_n
     let k = st.bins
+    let stride = st.stride
     let parts = st.parts
-    let head_off = st.head * k
+    let head = st.head
+    let head_off = head * stride
+    let z = std.simd.f32x4.splat(0.0f32)
+
+    let sr = st.scratch_re.items.slice_mut(0u64, f)
+    let si = st.scratch_im.items.slice_mut(0u64, f)
+    let flr = st.fdl_l_re.items.slice_mut(0u64, parts * stride)
+    let fli = st.fdl_l_im.items.slice_mut(0u64, parts * stride)
+    let frr = st.fdl_r_re.items.slice_mut(0u64, parts * stride)
+    let fri = st.fdl_r_im.items.slice_mut(0u64, parts * stride)
+    let io = st.io.view_of_mut()
 
     // Forward FFT left
-    for i in 0u64..b { st.scratch[i] = ConvComplex { re: st.in_buf[i][0u64], im: 0.0f32 } }
-    for i in b..f { st.scratch[i] = cc_zero() }
-    plan.forward(mut st.scratch.items.slice_mut(0u64, f))
-    for bin in 0u64..k { st.fdl_l[head_off + bin] = st.scratch[bin] }
+    let i = 0u64
+    while i < b {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(io[0u64].in_l, i), mut sr, i)
+        std.simd.f32x4.store_slice(z, mut si, i)
+        i += 4u64
+    }
+    while i < f {
+        std.simd.f32x4.store_slice(z, mut sr, i)
+        std.simd.f32x4.store_slice(z, mut si, i)
+        i += 4u64
+    }
+    plan.forward_soa(mut sr, mut si)
+    for bin in 0u64..k {
+        flr[head_off + bin] = sr[bin]
+        fli[head_off + bin] = si[bin]
+    }
 
     // Forward FFT right
-    for i in 0u64..b { st.scratch[i] = ConvComplex { re: st.in_buf[i][1u64], im: 0.0f32 } }
-    for i in b..f { st.scratch[i] = cc_zero() }
-    plan.forward(mut st.scratch.items.slice_mut(0u64, f))
-    for bin in 0u64..k { st.fdl_r[head_off + bin] = st.scratch[bin] }
-
-    // Complex MAC left
-    for bin in 0u64..k { st.scratch[bin] = cc_zero() }
-    for p in 0u64..parts {
-        let slot_off = ((st.head + parts - p) % parts) * k
-        let ir_off = p * k
-        for bin in 0u64..k {
-            let prod = cc_mul(st.fdl_l[slot_off + bin], ir_l[ir_off + bin])
-            st.scratch[bin].re += prod.re
-            st.scratch[bin].im += prod.im
-        }
+    i = 0u64
+    while i < b {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(io[0u64].in_r, i), mut sr, i)
+        std.simd.f32x4.store_slice(z, mut si, i)
+        i += 4u64
     }
-    plan.inverse_real(mut st.scratch.items.slice_mut(0u64, f))
-    for i in 0u64..b {
-        st.out_buf[i][0u64] = st.overlap[i][0u64] + st.scratch[i].re
-        st.overlap[i][0u64] = st.scratch[b + i].re
+    while i < f {
+        std.simd.f32x4.store_slice(z, mut sr, i)
+        std.simd.f32x4.store_slice(z, mut si, i)
+        i += 4u64
+    }
+    plan.forward_soa(mut sr, mut si)
+    for bin in 0u64..k {
+        frr[head_off + bin] = sr[bin]
+        fri[head_off + bin] = si[bin]
     }
 
-    // Complex MAC right
-    for bin in 0u64..k { st.scratch[bin] = cc_zero() }
-    for p in 0u64..parts {
-        let slot_off = ((st.head + parts - p) % parts) * k
-        let ir_off = p * k
-        for bin in 0u64..k {
-            let prod = cc_mul(st.fdl_r[slot_off + bin], ir_r[ir_off + bin])
-            st.scratch[bin].re += prod.re
-            st.scratch[bin].im += prod.im
-        }
-    }
-    plan.inverse_real(mut st.scratch.items.slice_mut(0u64, f))
-    for i in 0u64..b {
-        st.out_buf[i][1u64] = st.overlap[i][1u64] + st.scratch[i].re
-        st.overlap[i][1u64] = st.scratch[b + i].re
+    // Complex MAC + inverse FFT left
+    convolve_mac_simd(flr, fli, ir_lr, ir_li, mut sr, mut si, stride, parts, head)
+    plan.inverse_real_soa(mut sr, mut si)
+    i = 0u64
+    while i < b {
+        let ov = std.simd.f32x4.load_slice(io[0u64].ov_l, i)
+        let lo = std.simd.f32x4.load_slice(sr, i)
+        let hi = std.simd.f32x4.load_slice(sr, b + i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(ov, lo), mut io[0u64].out_l, i)
+        std.simd.f32x4.store_slice(hi, mut io[0u64].ov_l, i)
+        i += 4u64
     }
 
-    st.head += 1u64
-    if st.head == parts { st.head = 0u64 }
+    // Complex MAC + inverse FFT right
+    convolve_mac_simd(frr, fri, ir_rr, ir_ri, mut sr, mut si, stride, parts, head)
+    plan.inverse_real_soa(mut sr, mut si)
+    i = 0u64
+    while i < b {
+        let ov = std.simd.f32x4.load_slice(io[0u64].ov_r, i)
+        let lo = std.simd.f32x4.load_slice(sr, i)
+        let hi = std.simd.f32x4.load_slice(sr, b + i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(ov, lo), mut io[0u64].out_r, i)
+        std.simd.f32x4.store_slice(hi, mut io[0u64].ov_r, i)
+        i += 4u64
+    }
+
+    let next_head = head + 1u64
+    st.head = if next_head == parts { 0u64 } else { next_head }
 }
 
-priv fn ConvStage.step(mut st: ConvStage, inp: [f32; 2], ir_l: [ConvComplex], ir_r: [ConvComplex], plan: ConvFftPlan) -> [f32; 2] {
-    let out = st.out_buf[st.pos]
-    st.in_buf[st.pos] = inp
-    st.pos += 1u64
-    if st.pos == st.block {
+@inline(always)
+@overflow(wrap)
+priv fn ConvStage.step(
+    mut st: ConvStage,
+    inp: [f32; 2],
+    ir_lr: [f32],
+    ir_li: [f32],
+    ir_rr: [f32],
+    ir_ri: [f32],
+    plan: ConvFftPlan,
+) -> [f32; 2] {
+    let pos = st.pos
+    let io = st.io.view_of_mut()
+    let out_l = io[0u64].out_l[pos]
+    let out_r = io[0u64].out_r[pos]
+    io[0u64].in_l[pos] = inp[0u64]
+    io[0u64].in_r[pos] = inp[1u64]
+    let next = pos + 1u64
+    if next == st.block {
         st.pos = 0u64
-        st.convolve_block(ir_l, ir_r, plan)
+        st.convolve_block(ir_lr, ir_li, ir_rr, ir_ri, plan)
+    } else {
+        st.pos = next
     }
-    out
+    [out_l, out_r]
+}
+
+priv struct ConvDirectRing {
+    l: [f32; 128]
+    r: [f32; 128]
 }
 
 pub struct PartitionedConvolver {
     pub ir_idx: u64
     pub tail: u32
-    ring: Vec<[f32; 2]>
+    ring: std.Box<ConvDirectRing>
     cursor: u64
-    short_stage: Option<ConvStage>
-    long_stage: Option<ConvStage>
+    short_stage: Vec<ConvStage>
+    long_stage: Vec<ConvStage>
 }
 
 pub fn PartitionedConvolver.new(ir_idx: u64, ir: PartitionedIr) -> PartitionedConvolver {
-    let short_stage: Option<ConvStage> = if ir.short_parts > 0u64 {
-        .Some(ConvStage.new(CONV_SHORT_BLOCK, CONV_SHORT_FFT, CONV_SHORT_BINS, ir.short_parts))
-    } else {
-        .None
+    let short_stage = Vec.new<ConvStage>()
+    if ir.short_parts > 0u64 {
+        short_stage.push(ConvStage.new(CONV_SHORT_BLOCK, CONV_SHORT_FFT, CONV_SHORT_BINS, CONV_SHORT_STRIDE, ir.short_parts))
     }
-    let long_stage: Option<ConvStage> = if ir.long_parts > 0u64 {
-        .Some(ConvStage.new(CONV_LONG_BLOCK, CONV_LONG_FFT, CONV_LONG_BINS, ir.long_parts))
-    } else {
-        .None
+    let long_stage = Vec.new<ConvStage>()
+    if ir.long_parts > 0u64 {
+        long_stage.push(ConvStage.new(CONV_LONG_BLOCK, CONV_LONG_FFT, CONV_LONG_BINS, CONV_LONG_STRIDE, ir.long_parts))
     }
     PartitionedConvolver {
         ir_idx, tail: ir.len_frames
-        ring: Vec.filled<[f32; 2]>(CONV_DIRECT_LEN, [0.0f32, 0.0f32])
+        ring: std.Box.new(ConvDirectRing { l: [0.0f32; 128], r: [0.0f32; 128] })
         cursor: 0u64, short_stage: move short_stage, long_stage: move long_stage
     }
 }
 
+@overflow(wrap)
 pub fn PartitionedConvolver.process_sample(
     mut c: PartitionedConvolver,
     inp: [f32; 2],
@@ -705,30 +941,47 @@ pub fn PartitionedConvolver.process_sample(
     fft_short: ConvFftPlan,
     fft_long: ConvFftPlan,
 ) -> [f32; 2] {
-    c.ring[c.cursor] = inp
+    let cur = c.cursor
+    let rg = c.ring.view_of_mut()
+    rg[0u64].l[cur] = inp[0u64]
+    rg[0u64].l[cur + 64u64] = inp[0u64]
+    rg[0u64].r[cur] = inp[1u64]
+    rg[0u64].r[cur + 64u64] = inp[1u64]
+    let base = cur + 64u64
     let acc_x = 0.0f32
     let acc_y = 0.0f32
     let len = ir.direct_len
-    let idx = c.cursor
-    for k in 0u64..len {
-        acc_x += c.ring[idx][0u64] * ir.direct[k][0u64]
-        acc_y += c.ring[idx][1u64] * ir.direct[k][1u64]
-        idx = if idx == 0u64 { CONV_DIRECT_LEN - 1u64 } else { idx - 1u64 }
+    if len == 64u64 {
+        let k = 0u64
+        while k < 64u64 {
+            let p = base - k
+            acc_x = (((acc_x + rg[0u64].l[p] * ir.direct_l[k])
+                + rg[0u64].l[p - 1u64] * ir.direct_l[k + 1u64])
+                + rg[0u64].l[p - 2u64] * ir.direct_l[k + 2u64])
+                + rg[0u64].l[p - 3u64] * ir.direct_l[k + 3u64]
+            acc_y = (((acc_y + rg[0u64].r[p] * ir.direct_r[k])
+                + rg[0u64].r[p - 1u64] * ir.direct_r[k + 1u64])
+                + rg[0u64].r[p - 2u64] * ir.direct_r[k + 2u64])
+                + rg[0u64].r[p - 3u64] * ir.direct_r[k + 3u64]
+            k += 4u64
+        }
+    } else {
+        for k in 0u64..len {
+            let p = base - k
+            acc_x += rg[0u64].l[p] * ir.direct_l[k]
+            acc_y += rg[0u64].r[p] * ir.direct_r[k]
+        }
     }
-    c.cursor = (c.cursor + 1u64) & (CONV_DIRECT_LEN - 1u64)
-    if std.mem.replace(mut c.short_stage, Option<ConvStage>.None) is .Some(st) {
-        let s = move st
-        let v = s.step(inp, ir.short_l.view_of(), ir.short_r.view_of(), fft_short)
+    c.cursor = (cur + 1u64) & 63u64
+    if !c.short_stage.is_empty() {
+        let v = c.short_stage[0u64].step(inp, ir.short_l_re.view_of(), ir.short_l_im.view_of(), ir.short_r_re.view_of(), ir.short_r_im.view_of(), fft_short)
         acc_x += v[0u64]
         acc_y += v[1u64]
-        c.short_stage = .Some(move s)
     }
-    if std.mem.replace(mut c.long_stage, Option<ConvStage>.None) is .Some(st) {
-        let s = move st
-        let v = s.step(inp, ir.long_l.view_of(), ir.long_r.view_of(), fft_long)
+    if !c.long_stage.is_empty() {
+        let v = c.long_stage[0u64].step(inp, ir.long_l_re.view_of(), ir.long_l_im.view_of(), ir.long_r_re.view_of(), ir.long_r_im.view_of(), fft_long)
         acc_x += v[0u64]
         acc_y += v[1u64]
-        c.long_stage = .Some(move s)
     }
     [acc_x, acc_y]
 }

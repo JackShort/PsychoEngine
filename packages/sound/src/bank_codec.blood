@@ -288,15 +288,9 @@ priv fn u8_leading_ones(x: u8) -> u64 {
     n
 }
 
+@inline(always)
 priv fn u8_leading_zeros(x: u8) -> u32 {
-    if x == 0u8 { return 8u32 }
-    let n = 0u32
-    let v = x
-    while (v & 0x80u8) == 0u8 {
-        n += 1u32
-        v = v << 1u8
-    }
-    n
+    std.u8.leading_zeros(x).to_u32()
 }
 
 priv fn flac_read_utf8_num(bytes: [u8], pos: u64) -> Result<(u64, u64), str> {
@@ -513,16 +507,19 @@ priv struct FlacBitReader {
     bit: u8
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn FlacBitReader.read_u32(mut r: FlacBitReader, bytes: [u8], n_in: u32) -> Result<u32, str> {
     let n = n_in
     let out = 0u32
+    let blen = bytes.len()
     while n > 0u32 {
-        if r.byte >= bytes.len() { return .Err("unexpected end of FLAC bitstream") }
+        if r.byte >= blen { return .Err("unexpected end of FLAC bitstream") }
         let b = bytes[r.byte]
         let avail = (8u8 - r.bit).to_u32()
         let take = if n < avail { n } else { avail }
         let shift = (avail - take).to_u8()
-        let mask = ((1u16 << take.to_u16()) - 1u16).to_u8()
+        let mask = ((1u32 << take) - 1u32).to_u8()
         out = (out << take) | ((b >> shift) & mask).to_u32()
         r.bit += take.to_u8()
         if r.bit == 8u8 {
@@ -534,29 +531,25 @@ priv fn FlacBitReader.read_u32(mut r: FlacBitReader, bytes: [u8], n_in: u32) -> 
     .Ok(out)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn FlacBitReader.read_signed(mut r: FlacBitReader, bytes: [u8], n: u32) -> Result<i32, str> {
     if n == 0u32 { return .Ok(0i32) }
     let raw = r.read_u32(bytes, n)?
-    if n >= 32u32 {
-        let v = if raw >= 0x8000_0000u32 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
-        return .Ok(v.to_i32())
-    }
-    let sign_bit = 1u32 << (n - 1u32)
-    if (raw & sign_bit) != 0u32 {
-        let v = raw.to_i64() - (1i64 << n.to_i64())
-        .Ok(v.to_i32())
-    } else {
-        .Ok(raw.to_i32())
-    }
+    let shift = 32u32 - n
+    .Ok((raw << shift).to_i32() >> shift.to_i32())
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn FlacBitReader.read_unary(mut r: FlacBitReader, bytes: [u8]) -> Result<u32, str> {
     let zeros = 0u32
+    let blen = bytes.len()
     while true {
-        if r.byte >= bytes.len() { return .Err("unexpected end of FLAC bitstream") }
+        if r.byte >= blen { return .Err("unexpected end of FLAC bitstream") }
         let b = bytes[r.byte]
         let avail = (8u8 - r.bit).to_u32()
-        let masked = b & (((1u16 << avail.to_u16()) - 1u16).to_u8())
+        let masked = b & (((1u32 << avail) - 1u32).to_u8())
         if masked != 0u8 {
             let lead = u8_leading_zeros(masked) - r.bit.to_u32()
             zeros += lead
@@ -575,7 +568,8 @@ priv fn FlacBitReader.read_unary(mut r: FlacBitReader, bytes: [u8]) -> Result<u3
     .Ok(zeros)
 }
 
-priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: Vec<i32>, order: u64) -> Result<(), str> {
+@overflow(wrap)
+priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: [i32], order: u64) -> Result<(), str> {
     let method = r.read_u32(bytes, 2u32)?
     let (param_bits, escape) = if method == 0u32 {
         (4u32, 15u32)
@@ -601,13 +595,21 @@ priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: Vec<i32
                 out[cursor] = r.read_signed(bytes, raw_bits)?
                 cursor += 1u64
             }
+        } else if param == 0u32 {
+            for _ in 0u64..count {
+                let q = r.read_unary(bytes)?
+                let u = q.to_u64()
+                let signed = ((u >> 1u64).to_i64()) ^ -((u & 1u64).to_i64())
+                out[cursor] = signed.to_i32()
+                cursor += 1u64
+            }
         } else {
             for _ in 0u64..count {
                 let q = r.read_unary(bytes)?
-                let rem = if param > 0u32 { r.read_u32(bytes, param)? } else { 0u32 }
+                let rem = r.read_u32(bytes, param)?
                 let u = (q.to_u64() << param.to_u64()) | rem.to_u64()
                 if u > 0xffff_ffffu64 { return .Err("FLAC residual overflow") }
-                let signed = if (u & 1u64) != 0u64 { -((u >> 1u64).to_i64()) - 1i64 } else { (u >> 1u64).to_i64() }
+                let signed = ((u >> 1u64).to_i64()) ^ -((u & 1u64).to_i64())
                 out[cursor] = signed.to_i32()
                 cursor += 1u64
             }
@@ -616,7 +618,8 @@ priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: Vec<i32
     .Ok(())
 }
 
-priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: u32, mut out: Vec<i32>) -> Result<(), str> {
+@overflow(wrap)
+priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: u32, mut out_vec: Vec<i32>) -> Result<(), str> {
     let bps = bps_in
     let header = r.read_u32(bytes, 8u32)?
     if (header & 0x80u32) != 0u32 { return .Err("invalid FLAC subframe padding bit") }
@@ -627,8 +630,13 @@ priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: 
         if wasted >= bps { return .Err("invalid FLAC wasted bits") }
         bps -= wasted
     }
-    out.clear()
-    for _ in 0u64..n { out.push(0i32) }
+    if out_vec.len() < n {
+        let add = n - out_vec.len()
+        for _ in 0u64..add { out_vec.push(0i32) }
+    } else if out_vec.len() > n {
+        out_vec.truncate(n)
+    }
+    let out = out_vec.items.slice_mut(0u64, n)
     if kind == 0u32 {
         let val = r.read_signed(bytes, bps)?
         for i in 0u64..n { out[i] = val }
@@ -639,20 +647,14 @@ priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: 
         if order > n { return .Err("FLAC fixed predictor order exceeds block size") }
         for i in 0u64..order { out[i] = r.read_signed(bytes, bps)? }
         decode_flac_residual(mut r, bytes, mut out, order)?
-        for i in order..n {
-            let res = out[i].to_i64()
-            let pred = if order == 0u64 {
-                0i64
-            } else if order == 1u64 {
-                out[i - 1u64].to_i64()
-            } else if order == 2u64 {
-                2i64 * out[i - 1u64].to_i64() - out[i - 2u64].to_i64()
-            } else if order == 3u64 {
-                3i64 * out[i - 1u64].to_i64() - 3i64 * out[i - 2u64].to_i64() + out[i - 3u64].to_i64()
-            } else {
-                4i64 * out[i - 1u64].to_i64() - 6i64 * out[i - 2u64].to_i64() + 4i64 * out[i - 3u64].to_i64() - out[i - 4u64].to_i64()
-            }
-            out[i] = (res + pred).to_i32()
+        if order == 1u64 {
+            for i in 1u64..n { out[i] = (out[i].to_i64() + out[i - 1u64].to_i64()).to_i32() }
+        } else if order == 2u64 {
+            for i in 2u64..n { out[i] = (out[i].to_i64() + 2i64 * out[i - 1u64].to_i64() - out[i - 2u64].to_i64()).to_i32() }
+        } else if order == 3u64 {
+            for i in 3u64..n { out[i] = (out[i].to_i64() + 3i64 * out[i - 1u64].to_i64() - 3i64 * out[i - 2u64].to_i64() + out[i - 3u64].to_i64()).to_i32() }
+        } else if order == 4u64 {
+            for i in 4u64..n { out[i] = (out[i].to_i64() + 4i64 * out[i - 1u64].to_i64() - 6i64 * out[i - 2u64].to_i64() + 4i64 * out[i - 3u64].to_i64() - out[i - 4u64].to_i64()).to_i32() }
         }
     } else if kind >= 32u32 && kind <= 63u32 {
         let order = (kind - 31u32).to_u64()
@@ -677,11 +679,13 @@ priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: 
         return .Err("unsupported FLAC subframe type")
     }
     if wasted > 0u32 {
-        for i in 0u64..n { out[i] = (out[i].to_i64() << wasted.to_i64()).to_i32() }
+        let ws = wasted.to_i64()
+        for i in 0u64..n { out[i] = (out[i].to_i64() << ws).to_i32() }
     }
     .Ok(())
 }
 
+@inline(always)
 priv fn clamp_i16(v: i32) -> i16 {
     if v < -32768i32 { -32768i16 } else if v > 32767i32 { 32767i16 } else { v.to_i16() }
 }
@@ -719,27 +723,46 @@ priv fn decode_flac_frame_bytes(frame: [u8], info: BankStreamInfo, want_frames: 
     if n == 2u64 {
         decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 8u8 || ch_assign == 10u8 { 17u32 } else { 16u32 }, mut ch1)?
     }
-    out.clear()
+    let need = block_size * n
+    if out.len() < need {
+        let add = need - out.len()
+        for _ in 0u64..add { out.push(0i16) }
+    } else if out.len() > need {
+        out.truncate(need)
+    }
+    let dst = out.items.slice_mut(0u64, need)
+    let c0 = ch0.view_of()
     if n == 1u64 {
-        for i in 0u64..block_size { out.push(clamp_i16(ch0[i])) }
+        for i in 0u64..block_size { dst[i] = clamp_i16(c0[i]) }
     } else {
-        for i in 0u64..block_size {
-            let a = ch0[i]
-            let b = ch1[i]
-            let (l, r) = if ch_assign == 1u8 {
-                (a, b)
-            } else if ch_assign == 8u8 {
-                (a, a - b)
-            } else if ch_assign == 9u8 {
-                (a + b, b)
-            } else if ch_assign == 10u8 {
-                let mid = (a << 1i32) + (b & 1i32)
-                ((mid + b) >> 1i32, (mid - b) >> 1i32)
-            } else {
-                return .Err("invalid FLAC channel assignment")
+        let c1 = ch1.view_of()
+        if ch_assign == 1u8 {
+            for i in 0u64..block_size {
+                dst[2u64 * i] = clamp_i16(c0[i])
+                dst[2u64 * i + 1u64] = clamp_i16(c1[i])
             }
-            out.push(clamp_i16(l))
-            out.push(clamp_i16(r))
+        } else if ch_assign == 8u8 {
+            for i in 0u64..block_size {
+                let a = c0[i]
+                dst[2u64 * i] = clamp_i16(a)
+                dst[2u64 * i + 1u64] = clamp_i16(a - c1[i])
+            }
+        } else if ch_assign == 9u8 {
+            for i in 0u64..block_size {
+                let b = c1[i]
+                dst[2u64 * i] = clamp_i16(c0[i] + b)
+                dst[2u64 * i + 1u64] = clamp_i16(b)
+            }
+        } else if ch_assign == 10u8 {
+            for i in 0u64..block_size {
+                let a = c0[i]
+                let b = c1[i]
+                let mid = (a << 1i32) + (b & 1i32)
+                dst[2u64 * i] = clamp_i16((mid + b) >> 1i32)
+                dst[2u64 * i + 1u64] = clamp_i16((mid - b) >> 1i32)
+            }
+        } else {
+            return .Err("invalid FLAC channel assignment")
         }
     }
     .Ok(())
@@ -1032,40 +1055,47 @@ pub struct SampleHead {
     pub position: u64
     pub looping: bool
     pub wraps: u64
-    block0: u32
-    buf0: Vec<i16>
-    block1: u32
-    buf1: Vec<i16>
+    blocks: [u32; 4]
+    bufs: Vec<Vec<i16>>
+    work_l: Vec<i32>
+    work_r: Vec<i32>
     next_slot: u8
 }
 
 pub fn SampleHead.new(pcm_idx: u64, pcm: PcmAsset, start: u32, end: Option<u32>, looping: bool) -> SampleHead {
     let e = end ?? pcm.frames
     let size = if e > start { e - start } else { 0u32 }
+    let bufs = Vec.with_capacity<Vec<i16>>(4u64)
+    for _ in 0u64..4u64 { bufs.push(Vec.new<i16>()) }
     SampleHead {
         pcm_idx, hz: pcm.hz, peak: pcm.peak, start, size
         span: size.to_u64() * SAMPLE_HEAD_ONE, position: 0u64, looping, wraps: 0u64
-        block0: 0xffff_ffffu32, buf0: Vec.new<i16>()
-        block1: 0xffff_ffffu32, buf1: Vec.new<i16>()
+        blocks: [0xffff_ffffu32; 4], bufs: move bufs
+        work_l: Vec.new<i32>(), work_r: Vec.new<i32>()
         next_slot: 0u8
     }
 }
 
 pub fn SampleHead.clone_clock(h: SampleHead) -> SampleHead {
+    let bufs = Vec.with_capacity<Vec<i16>>(4u64)
+    for _ in 0u64..4u64 { bufs.push(Vec.new<i16>()) }
     SampleHead {
         pcm_idx: h.pcm_idx, hz: h.hz, peak: h.peak, start: h.start, size: h.size
         span: h.span, position: h.position, looping: h.looping, wraps: h.wraps
-        block0: 0xffff_ffffu32, buf0: Vec.new<i16>()
-        block1: 0xffff_ffffu32, buf1: Vec.new<i16>()
+        blocks: [0xffff_ffffu32; 4], bufs: move bufs
+        work_l: Vec.new<i32>(), work_r: Vec.new<i32>()
         next_slot: 0u8
     }
 }
 
+@inline(always)
 priv fn rem_euclid_i64(a: i64, m: i64) -> u64 {
     let r = a % m
     if r < 0i64 { (r + m).to_u64() } else { r.to_u64() }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn SampleHead.read_at(mut h: SampleHead, pcm: PcmAsset, i: i32) -> [f32; 2] {
     let n = h.size.to_i32()
     if n <= 0i32 { return [0.0f32, 0.0f32] }
@@ -1082,45 +1112,35 @@ priv fn SampleHead.read_at(mut h: SampleHead, pcm: PcmAsset, i: i32) -> [f32; 2]
     match pcm.backing {
         .Pcm16 { data } => read_pcm16_frame(data.view_of(), pcm.channels, frame)
         .Stream { asset } => {
-            let block = (frame.to_u64() / asset.info.block_frames).to_u32()
-            let within = frame.to_u64() % asset.info.block_frames
+            let bf = asset.info.block_frames
+            let block = (frame.to_u64() / bf).to_u32()
+            let within = frame.to_u64() % bf
             let ch = asset.info.channels
-            let use_slot = if h.block0 == block {
-                0u8
-            } else if h.block1 == block {
-                1u8
+            let slot = if h.blocks[0u64] == block {
+                0u64
+            } else if h.blocks[1u64] == block {
+                1u64
+            } else if h.blocks[2u64] == block {
+                2u64
+            } else if h.blocks[3u64] == block {
+                3u64
             } else {
-                let target = h.next_slot
-                h.next_slot = 1u8 - target
-                if target == 0u8 {
-                    if asset.decode_block(block, mut h.buf0) is .Ok(_) {
-                        h.block0 = block
-                    } else {
-                        h.block0 = 0xffff_ffffu32
-                        return [0.0f32, 0.0f32]
-                    }
+                let target = h.next_slot.to_u64()
+                h.next_slot = ((h.next_slot + 1u8) & 3u8)
+                if asset.decode_into(block, mut h.bufs[target], mut h.work_l, mut h.work_r) is .Ok(_) {
+                    h.blocks[target] = block
                 } else {
-                    if asset.decode_block(block, mut h.buf1) is .Ok(_) {
-                        h.block1 = block
-                    } else {
-                        h.block1 = 0xffff_ffffu32
-                        return [0.0f32, 0.0f32]
-                    }
+                    h.blocks[target] = 0xffff_ffffu32
+                    return [0.0f32, 0.0f32]
                 }
                 target
             }
             let base = within * ch
-            if use_slot == 0u8 {
-                if base >= h.buf0.len() { return [0.0f32, 0.0f32] }
-                let l = h.buf0[base].to_f32() * (1.0f32 / 32768.0f32)
-                let r = if ch == 1u64 { l } else { h.buf0[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
-                [l, r]
-            } else {
-                if base >= h.buf1.len() { return [0.0f32, 0.0f32] }
-                let l = h.buf1[base].to_f32() * (1.0f32 / 32768.0f32)
-                let r = if ch == 1u64 { l } else { h.buf1[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
-                [l, r]
-            }
+            let b = h.bufs[slot].view_of()
+            if base >= b.len() { return [0.0f32, 0.0f32] }
+            let l = b[base].to_f32() * (1.0f32 / 32768.0f32)
+            let r = if ch == 1u64 { l } else { b[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+            [l, r]
         }
     }
 }
