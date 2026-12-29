@@ -736,17 +736,20 @@ fn EmitterHistory.capture_step(h: EmitterHistory, tick: u32, prev_epoch: u64) ->
 
 fn EmitterHistory.fits_step(h: EmitterHistory, step: EmitterStep) -> bool {
     h.book.epoch == step.epoch && h.book.lines.len() == step.count && h.book.places.len() == step.count
-        && h.book.seen == step.prev_seen
+        && h.book.seen == step.prev_seen && step.deltas.len() == step.count
 }
 
 fn EmitterHistory.apply_step(mut h: EmitterHistory, move step: EmitterStep) -> bool {
     if !h.fits_step(step) { return false }
-    let n = step.count
-    for i in 0u64..n {
-        if step.deltas[i].kind != TRAIL_DELTA_FALLBACK {
-            if !h.book.lines[i].trail.apply_delta(step.deltas[i]) { return false }
+    // The trails are long, and each moves up by a sample per tick.
+    let deltas: view Vec<TrailDelta> = step.deltas
+    let width = 64u64
+    pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut h.book.lines.slice_mut(0u64, step.count), width, |part: u64, mut lines: [BirthLine]| {
+        for i in 0u64..lines.len() {
+            let d = deltas[part * width + i]
+            if d.kind != TRAIL_DELTA_FALLBACK { let _ = lines[i].trail.apply_delta(d) }
         }
-    }
+    })
     for item in move step.fallbacks {
         let (idx, line) = move item
         h.book.lines[idx] = move line
