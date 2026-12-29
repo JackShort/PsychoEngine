@@ -214,69 +214,74 @@ fn MeshRepair.look_tiled<B: WalkBodies>(mut r: MeshRepair, physics: B, config: W
     }
     let moved: Vec<MovedBody> = []
     let n = physics.len()
-    let nb = r.bodies.view().len()
-    let merged = Vec.with_capacity<BakedBody>(nb)
-    let bi = 0u64
-    let pi = 0u64
-    while bi < nb || pi < n {
-        let take_phys = if bi >= nb {
-            true
-        } else if pi >= n {
-            false
-        } else {
-            pe_codec.cmp_str_bytes(physics.name(pi), r.bodies.view()[bi].id) is .Less
-        }
-        if take_phys {
-            let b = physics.look(pi)
-            let id = physics.name(pi)
-            if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(id) {
-                let rect = NOTHING_COVERED
-                physics.cover(pi, b.at, b.turn, mut rect)
-                let pose: ([f32; 3], [f32; 4]) = (b.at, b.turn)
-                let new_idx = merged.len()
-                merged.push(BakedBody {
-                    id: id.to_owned(), baked: pose, bounds: rect, now: .Some(pose)
-                    shape: b.shape_version, place: pi, known: true
-                    measured: false, reach: NearBox { lo: b.at, hi: b.at }, soup: b.soup
-                })
-                moved.push(MovedBody { body: new_idx, was: .None, parts: .None })
+    let merged = Vec.new<BakedBody>()
+    {
+        let bodies = r.bodies.view()
+        let nb = bodies.len()
+        merged = Vec.with_capacity<BakedBody>(nb)
+        let bi = 0u64
+        let pi = 0u64
+        while bi < nb || pi < n {
+            let take_phys = if bi >= nb {
+                true
+            } else if pi >= n {
+                false
+            } else {
+                pe_codec.cmp_str_bytes(physics.name(pi), bodies[bi].id) is .Less
             }
-            pi += 1u64
-            continue
-        }
-        let known = pi < n && physics.name(pi) == r.bodies.view()[bi].id
-        let place = pi
-        let entry = r.bodies.view()[bi]
-        entry.place = place
-        entry.known = known
-        let now: Option<([f32; 3], [f32; 4])> = .None
-        let shape = 0u64
-        if known {
-            let b = physics.look(place)
-            shape = b.shape_version
-            if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(entry.id) {
-                now = .Some((b.at, b.turn))
+            if take_phys {
+                let b = physics.look(pi)
+                let id = physics.name(pi)
+                if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(id) {
+                    let rect = NOTHING_COVERED
+                    physics.cover(pi, b.at, b.turn, mut rect)
+                    let pose: ([f32; 3], [f32; 4]) = (b.at, b.turn)
+                    let new_idx = merged.len()
+                    merged.push(BakedBody {
+                        id: id.to_owned(), baked: pose, bounds: rect, now: .Some(pose)
+                        shape: b.shape_version, place: pi, known: true
+                        measured: false, reach: NearBox { lo: b.at, hi: b.at }, soup: b.soup
+                    })
+                    moved.push(MovedBody { body: new_idx, was: .None, parts: .None })
+                }
+                pi += 1u64
+                continue
             }
-            pi += 1u64
-        }
-        let was = entry.now
-        let idx = merged.len()
-        if now != was || shape != entry.shape {
-            let parts: Option<Vec<[[f32; 3]; 2]>> = .None
-            if now == was && now is .Some(_) && known {
-                parts = physics.reshaped(place, entry.shape)
+            let entry: view BakedBody = bodies[bi]
+            let known = pi < n && physics.name(pi) == entry.id
+            let place = pi
+            let now: Option<([f32; 3], [f32; 4])> = .None
+            let shape = 0u64
+            if known {
+                let b = physics.look(place)
+                shape = b.shape_version
+                if (b.kind is .Static) && !b.sensor && b.enabled && !live_ids.contains(entry.id) {
+                    now = .Some((b.at, b.turn))
+                }
+                pi += 1u64
             }
-            moved.push(MovedBody { body: idx, was, parts })
-            entry.now = now
-            entry.shape = shape
-            entry.measured = false
+            let was = entry.now
+            let idx = merged.len()
+            let next_now = was
+            let next_shape = entry.shape
+            let next_measured = entry.measured
+            if now != was || shape != entry.shape {
+                let parts: Option<Vec<[[f32; 3]; 2]>> = .None
+                if now == was && now is .Some(_) && known {
+                    parts = physics.reshaped(place, entry.shape)
+                }
+                moved.push(MovedBody { body: idx, was, parts })
+                next_now = now
+                next_shape = shape
+                next_measured = false
+            }
+            merged.push(BakedBody {
+                id: entry.id.clone(), baked: entry.baked, bounds: entry.bounds, now: next_now
+                shape: next_shape, place, known
+                measured: next_measured, reach: entry.reach, soup: entry.soup
+            })
+            bi += 1u64
         }
-        merged.push(BakedBody {
-            id: entry.id.clone(), baked: entry.baked, bounds: entry.bounds, now: entry.now
-            shape: entry.shape, place: entry.place, known: entry.known
-            measured: entry.measured, reach: entry.reach, soup: entry.soup
-        })
-        bi += 1u64
     }
     r.bodies.set(move merged)
     moved
@@ -339,10 +344,11 @@ fn MeshRepair.queue_dirty_tiles<B: WalkBodies>(mut r: MeshRepair, mut mesh: NavM
             for box in parts { rects.push([box[0u64][0u64], box[0u64][2u64], box[1u64][0u64], box[1u64][2u64]]) }
             continue
         }
-        let rect = r.bodies.view()[m.body].bounds
-        let known = r.bodies.view()[m.body].known
-        let place = r.bodies.view()[m.body].place
-        let now = r.bodies.view()[m.body].now
+        let (rect, known, place, now) = {
+            let bodies = r.bodies.view()
+            let b: view BakedBody = bodies[m.body]
+            (b.bounds, b.known, b.place, b.now)
+        }
         let new_bounds = NOTHING_COVERED
         if known {
             if m.was is .Some(pose) { physics.cover(place, pose.0, pose.1, mut rect) }
@@ -353,8 +359,8 @@ fn MeshRepair.queue_dirty_tiles<B: WalkBodies>(mut r: MeshRepair, mut mesh: NavM
         }
         if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
         if new_bounds[0u64] <= new_bounds[2u64] && new_bounds[1u64] <= new_bounds[3u64] {
-            let bid = r.bodies.view()[m.body].id.clone()
             let own = r.bodies.edit()
+            let bid = own[0u64][m.body].id.clone()
             own[0u64][m.body].bounds = new_bounds
             let _ = mesh.fixed_bounds.insert(move bid, new_bounds)
         }
@@ -449,14 +455,20 @@ fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBod
     let n = physics.len()
     let at = 0u64
     let before = 0u64
-    for i in 0u64..r.bodies.view().len() {
-        let place = r.bodies.view()[i].place
-        let guess = at + place.saturating_sub(before)
-        before = place
-        let known = guess < n && physics.name(guess) == r.bodies.view()[i].id
-        if known { at = guess } else {
-            while at < n && pe_codec.cmp_str_bytes(physics.name(at), r.bodies.view()[i].id) is .Less { at += 1u64 }
-            known = at < n && physics.name(at) == r.bodies.view()[i].id
+    let nb = r.bodies.view().len()
+    for i in 0u64..nb {
+        let (place, known, was, old_shape, old_known) = {
+            let bodies = r.bodies.view()
+            let b_entry: view BakedBody = bodies[i]
+            let place = b_entry.place
+            let guess = at + place.saturating_sub(before)
+            before = place
+            let known = guess < n && physics.name(guess) == b_entry.id
+            if known { at = guess } else {
+                while at < n && pe_codec.cmp_str_bytes(physics.name(at), b_entry.id) is .Less { at += 1u64 }
+                known = at < n && physics.name(at) == b_entry.id
+            }
+            (place, known, b_entry.now, b_entry.shape, b_entry.known)
         }
         let now: Option<([f32; 3], [f32; 4])> = .None
         let shape = 0u64
@@ -465,10 +477,8 @@ fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBod
             shape = b.shape_version
             if b.enabled { now = .Some((b.at, b.turn)) }
         }
-        let was = r.bodies.view()[i].now
-        let old_shape = r.bodies.view()[i].shape
         let same = now == was && shape == old_shape
-        if same && place == at && r.bodies.view()[i].known == known { continue }
+        if same && place == at && old_known == known { continue }
         let own = r.bodies.edit()
         own[0u64][i].place = at
         own[0u64][i].known = known
@@ -545,18 +555,21 @@ fn MeshRepair.empty_columns<B: WalkBodies>(
     moved: [MovedBody],
 ) {
     let rects: Vec<[f32; 4]> = []
-    for m in moved {
-        let b = r.bodies.view()[m.body]
-        if m.parts is .Some(parts) {
-            for box in parts { rects.push([box[0u64][0u64], box[0u64][2u64], box[1u64][0u64], box[1u64][2u64]]) }
-            continue
+    {
+        let bodies = r.bodies.view()
+        for m in moved {
+            if m.parts is .Some(parts) {
+                for box in parts { rects.push([box[0u64][0u64], box[0u64][2u64], box[1u64][0u64], box[1u64][2u64]]) }
+                continue
+            }
+            let b: view BakedBody = bodies[m.body]
+            let rect = b.bounds
+            if b.known {
+                if m.was is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
+                if b.now is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
+            }
+            if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
         }
-        let rect = b.bounds
-        if b.known {
-            if m.was is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
-            if b.now is .Some(pose) { physics.cover(b.place, pose.0, pose.1, mut rect) }
-        }
-        if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
     }
     r.set_fixed(mut mesh, moved)
     if !r.busy() { r.jobs += 1u32 }
@@ -593,10 +606,11 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
     let vals = Vec.with_capacity<([f32; 3], [f32; 4])>(names.len() + moved.len())
     let m = 0u64
     let i = 0u64
+    let bodies = r.bodies.view()
     for name in move names {
         let same = false
         while m < moved.len() {
-            let b = r.bodies.view()[moved[m].body]
+            let b: view BakedBody = bodies[moved[m].body]
             let order = pe_codec.cmp_str_bytes(b.id, name)
             if order is .Less {
                 // One that was not there comes in before the next
@@ -608,7 +622,7 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
             break
         }
         if same {
-            if r.bodies.view()[moved[m].body].now is .Some(pose) { keys.push(move name); vals.push(pose) }
+            if bodies[moved[m].body].now is .Some(pose) { keys.push(move name); vals.push(pose) }
             m += 1u64
         } else {
             keys.push(move name)
@@ -617,7 +631,7 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
         i += 1u64
     }
     while m < moved.len() {
-        let b = r.bodies.view()[moved[m].body]
+        let b: view BakedBody = bodies[moved[m].body]
         if b.now is .Some(pose) { keys.push(b.id.clone()); vals.push(pose) }
         m += 1u64
     }
