@@ -4,7 +4,10 @@
 namespace world
 
 pub const GROUND_ID: str = "@terrain"
-pub const MAX_BODIES: u64 = 8192u64
+/// Reference high-scale body capacity (`65,536` bodies); all physics tables grow purely on
+/// demand with zero upfront allocation for small worlds (`Physics.max_bodies()` defaults to
+/// `UNLIMITED_COUNT` unless bounded via `Physics.with_body_limit`).
+pub const MAX_BODIES: u64 = 65536u64
 pub const MAX_CONTACTS: u64 = 2147483647u64
 pub const MAX_JOINTS: u64 = 2147483647u64
 pub const MAX_SPEED: f32 = 10000.0f32
@@ -1423,6 +1426,74 @@ fn Physics.forget_places(mut w: Physics) {
     w.static_broad_unchanged = false
     w.joint_body_cache_valid = false
     w.forget_sleep_groups()
+}
+
+/// Batch body insertion descriptor for O(N log N) demand-grown bulk inserts up to 65,536+ bodies.
+pub struct BodyInsert {
+    pub id: str
+    pub body: Body
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// Inserts a batch of bodies transactionally in O((N + M) log M) regardless of ID ordering,
+/// preserving exact lexicographical `entries` order, `BodyIndices` numbering, and zero upfront
+/// memory for small worlds.
+pub fn Physics.insert_batch(mut w: Physics, items: [BodyInsert]) -> Result<(), str> {
+    if items.is_empty() { return .Ok(()) }
+    let old = w.entries.len()
+    let limit = w.max_bodies()
+    let ccd = false
+    for i in 0u64..items.len() {
+        w.check_new(items[i].id, items[i].body, items[i].translation, items[i].rotation, i, NO_PLACE)?
+        if items[i].body.ccd { ccd = true }
+    }
+    let order = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() { order.push(i) }
+    order.sort_by(|m: u64, n: u64| -> Ordering { pe_codec.cmp_str_bytes(items[m].id, items[n].id) })
+    for k in 1u64..order.len() {
+        let id = items[order[k]].id
+        if id == items[order[k - 1u64]].id {
+            return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
+        }
+    }
+    let layout = w.before_body_edits([])
+    let places = Vec.with_capacity<u64>(order.len())
+    for k in 0u64..order.len() {
+        let (_, at) = w.find_body(items[order[k]].id)
+        places.push(at + k)
+    }
+    if ccd { w.holds_ccd = true }
+
+    let goes = Vec.with_capacity<u64>(old + order.len())
+    let before = 0u64
+    for i in 0u64..old {
+        while before < places.len() && places[before] <= i + before { before += 1u64 }
+        goes.push(i + before)
+    }
+    let numbers = Vec.with_capacity<u32>(items.len())
+    for _ in 0u64..items.len() { numbers.push(w.indices.take(0u64)) }
+    w.entries.reserve(order.len())
+    for k in 0u64..order.len() {
+        let item = items[order[k]]
+        let index = numbers[order[k]]
+        w.entries.push(body_entry(item.id, item.body, item.translation, item.rotation, index))
+        goes.push(places[k])
+    }
+    for i in 0u64..goes.len() {
+        while goes[i] != i {
+            let to = goes[i]
+            w.entries.swap(i, to)
+            goes.swap(i, to)
+        }
+    }
+    for i in places[0u64]..w.entries.len() {
+        let index = w.entries[i].index
+        w.indices.moved(index, i)
+    }
+    w.forget_places()
+    w.after_body_edits(layout.view_of())
+    .Ok(())
 }
 
 pub fn Physics.insert(

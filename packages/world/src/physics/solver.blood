@@ -880,7 +880,7 @@ priv fn solve_contacts_symm_bias(mut contacts: [ContactConstraint], mut moving: 
 }
 
 @deterministic
-priv fn large_resolve_local(bodies: [Rigid], slot: [u32], bi: u64, mut moving_v: Vec<SolverBody>, mut na_map: Vec<u32>) -> u32 {
+priv fn large_resolve_local(bodies: [Rigid], slot: [u32], bi: u64, mut moving_v: Vec<SolverBody>, mut na_map: [u32]) -> u32 {
     if bodies[bi].is_dynamic() && !bodies[bi].sleeping {
         return slot[bi]
     }
@@ -1913,6 +1913,7 @@ priv fn solve_large_island(
     island_touches: [u32],
     island_links: [u32],
     isl: IslandRange,
+    mut non_active: [u32],
     mut touch_obs: [Option<ObsRec>],
     mut exported_manifolds: [Option<CachedManifold>],
     mut shared_supports: Vec<SupportMark>,
@@ -1931,9 +1932,6 @@ priv fn solve_large_island(
         let bi = island_bodies[k].to_u64()
         moving.push(bodies[bi].to_solver_body(bi))
     }
-
-    let non_active = Vec.with_capacity<u32>(bodies.len())
-    for _ in 0u64..bodies.len() { non_active.push(NONE_U32) }
 
     let touch_pairs = Vec.with_capacity<LocalPair>(tc)
     let touch_ids = Vec.with_capacity<u32>(tc)
@@ -1961,6 +1959,10 @@ priv fn solve_large_island(
     }
 
     let nm = moving.len()
+    // Reset only the non-active slots touched by this island (O(island) instead of O(world))!
+    for i in dc..nm {
+        non_active[moving[i].global.to_u64()] = NONE_U32
+    }
     let contacts = Vec.with_capacity<ContactConstraint>(tc)
     prepare_large_contacts(
         tc, touch_ids.view_of(), touches, patches, touch_pairs.view_of(),
@@ -1994,7 +1996,7 @@ priv fn solve_large_island(
     for c in 0u64..active_c_colors {
         let wb = WideColorBatch.new()
         let (lo, hi) = cg.contacts.bucket_range(c)
-        wb.pack(cg.contacts.order.view_of()[lo..hi], contacts.view_of())
+        wb.pack(cg.contacts.order.view_of()[lo..hi], contacts.view_of(), moving.view_of())
         wide_batches.push(move wb)
     }
     let (ov_c_lo, ov_c_hi) = cg.contacts.bucket_range(OVERFLOW_COLOR)
@@ -2738,6 +2740,16 @@ fn find_pairs(
     if use_broad_bvh {
         broad_collect_pairs_bvh(
             mobile_ivs.view_of(), w.static_broad_bvh, bodies, excluded, mut candidates,
+        )
+    } else if end >= 64u64 {
+        // Large partial tick (>= 64 active bodies): use O(N log N) 3D BVH instead of O(N^2) X-SAP!
+        let f_items = Vec.with_capacity<QueryBvhItem>(fixed_ivs.len())
+        for fi in 0u64..fixed_ivs.len() {
+            f_items.push(QueryBvhItem { bounds: fixed_ivs[fi].bounds, entry_idx: fixed_ivs[fi].index.to_u32() })
+        }
+        let partial_static_bvh = QueryBvh.build(move f_items)
+        broad_collect_pairs_bvh(
+            mobile_ivs.view_of(), partial_static_bvh, bodies, excluded, mut candidates,
         )
     } else {
         broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
@@ -3545,84 +3557,94 @@ priv fn solve_tick(
         }
         let batch_outs = Vec.with_capacity<SmallBatchOut>(n_tasks)
         for _ in 0u64..n_tasks { batch_outs.push(SmallBatchOut.new()) }
-        let b_ro = bodies.view_of()
-        let ip_ro = impulses_push.view_of()
-        let itw_ro = impulses_twist.view_of()
-        let isl_ro = islands.view_of()
-        let si_ro = small_indices.view_of()
-        let tlo_ro = task_lo.view_of()
-        let thi_ro = task_hi.view_of()
-        let lpt_ro = lpt_order.view_of()
-        let out_sl = batch_outs.slice_mut(0u64, n_tasks)
-        std.sync.SimPool.par_chunks_mut(mut out_sl, 1u64, |exec_i, mut chunk| {
-            let ti = lpt_ro[exec_i]
-            let sc = SmallIslandScratch.new()
-            let lo = tlo_ro[ti]
-            let hi = thi_ro[ti]
-            for si in lo..hi {
-                let isl = isl_ro[si_ro[si]]
-                match prepare_and_solve_small_island(
-                    mut sc, isl, ev_solve, b_ro, j_ro, l_ro, p_ro, t_ro, cm_ro,
-                    sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, frames,
-                    hertz, damping_ratio, contact_speed,
-                    substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
-                ) {
-                    .Ok(()) => {
-                        export_small_island_batch(
-                            sc, isl, ev_solve, b_ro, t_ro, cm_ro, it_ro, terrain, water_y_d, mut chunk[0u64],
-                        )
-                    }
-                    .Err(e) => {
-                        chunk[0u64].err = .Some(e)
-                        return
+        {
+            let b_ro = bodies.view_of()
+            let ip_ro = impulses_push.view_of()
+            let itw_ro = impulses_twist.view_of()
+            let isl_ro = islands.view_of()
+            let si_ro = small_indices.view_of()
+            let tlo_ro = task_lo.view_of()
+            let thi_ro = task_hi.view_of()
+            let lpt_ro = lpt_order.view_of()
+            let out_sl = batch_outs.slice_mut(0u64, n_tasks)
+            std.sync.SimPool.par_chunks_mut(mut out_sl, 1u64, |exec_i, mut chunk| {
+                let ti = lpt_ro[exec_i]
+                let sc = SmallIslandScratch.new()
+                let lo = tlo_ro[ti]
+                let hi = thi_ro[ti]
+                for si in lo..hi {
+                    let isl = isl_ro[si_ro[si]]
+                    match prepare_and_solve_small_island(
+                        mut sc, isl, ev_solve, b_ro, j_ro, l_ro, p_ro, t_ro, cm_ro,
+                        sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, frames,
+                        hertz, damping_ratio, contact_speed,
+                        substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
+                    ) {
+                        .Ok(()) => {
+                            export_small_island_batch(
+                                sc, isl, ev_solve, b_ro, t_ro, cm_ro, it_ro, terrain, water_y_d, mut chunk[0u64],
+                            )
+                        }
+                        .Err(e) => {
+                            chunk[0u64].err = .Some(e)
+                            return
+                        }
                     }
                 }
-            }
-        })
+            })
+        }
         // Map original canonical task index `0..n_tasks` -> `exec_i` slot in `batch_outs`
         let inv_lpt = Vec.with_capacity<u64>(n_tasks)
         for _ in 0u64..n_tasks { inv_lpt.push(0u64) }
         for exec_i in 0u64..n_tasks { inv_lpt[lpt_order[exec_i]] = exec_i }
         for orig_ti in 0u64..n_tasks {
             let ei = inv_lpt[orig_ti]
-            if batch_outs[ei].err is .Some(e) { return .Err(e.clone()) }
+            let err_slot = std.mem.replace(mut batch_outs[ei].err, .None)
+            if move err_slot is .Some(e) { return .Err(move e) }
         }
         for orig_ti in 0u64..n_tasks {
-            let bo: view SmallBatchOut = batch_outs[inv_lpt[orig_ti]]
-            for bi in 0u64..bo.body_outs.len() {
-                let s: view SmallBodyOut = bo.body_outs[bi]
-                let g = s.global.to_u64()
-                bodies[g].p = s.p
-                bodies[g].q = s.q
-                bodies[g].v = s.v
-                bodies[g].w = s.w
-                bodies[g].inverse = s.inv_inertia
-                bodies[g].up = s.up
-                if s.woken { bodies[g].wake() }
-                if s.has_lift { bodies[g].lift = s.lift }
+            let ei_slot = inv_lpt[orig_ti]
+            let SmallBatchOut {
+                body_outs: bo_bodies,
+                joint_outs: bo_joints,
+                obs_outs: bo_obs,
+                mf_outs: bo_mfs,
+                dyn_supports: bo_ds,
+                shared_supports: bo_ss,
+                err: _,
+            } = std.mem.replace(mut batch_outs[ei_slot], SmallBatchOut.new())
+            for bi in 0u64..bo_bodies.len() {
+                let g = bo_bodies[bi].global.to_u64()
+                bodies[g].p = bo_bodies[bi].p
+                bodies[g].q = bo_bodies[bi].q
+                bodies[g].v = bo_bodies[bi].v
+                bodies[g].w = bo_bodies[bi].w
+                bodies[g].inverse = bo_bodies[bi].inv_inertia
+                bodies[g].up = bo_bodies[bi].up
+                if bo_bodies[bi].woken { bodies[g].wake() }
+                if bo_bodies[bi].has_lift { bodies[g].lift = bo_bodies[bi].lift }
             }
-            for ji in 0u64..bo.joint_outs.len() {
-                let jo: view SmallJointOut = bo.joint_outs[ji]
-                let l_idx = jo.l_idx.to_u64()
-                impulses_push[l_idx] = jo.push
-                impulses_twist[l_idx] = jo.twist
-                if jo.peak_push > peak_push[l_idx] { peak_push[l_idx] = jo.peak_push }
-                if jo.peak_twist > peak_twist[l_idx] { peak_twist[l_idx] = jo.peak_twist }
+            for ji in 0u64..bo_joints.len() {
+                let l_idx = bo_joints[ji].l_idx.to_u64()
+                impulses_push[l_idx] = bo_joints[ji].push
+                impulses_twist[l_idx] = bo_joints[ji].twist
+                if bo_joints[ji].peak_push > peak_push[l_idx] { peak_push[l_idx] = bo_joints[ji].peak_push }
+                if bo_joints[ji].peak_twist > peak_twist[l_idx] { peak_twist[l_idx] = bo_joints[ji].peak_twist }
             }
-            for oi in 0u64..bo.obs_outs.len() {
-                let (t_idx, obs) = bo.obs_outs[oi]
+            for oi in 0u64..bo_obs.len() {
+                let (t_idx, obs) = bo_obs[oi]
                 touch_obs[t_idx.to_u64()] = .Some(obs)
             }
-            for ds in 0u64..bo.dyn_supports.len() {
-                let s = bo.dyn_supports[ds]
+            for ds in 0u64..bo_ds.len() {
+                let s = bo_ds[ds]
                 bodies[s.body_g.to_u64()].mark_support(s.sup_g.to_u64(), s.y)
             }
-            for ss in 0u64..bo.shared_supports.len() {
-                shared_supports.push(bo.shared_supports[ss])
+            for ss in 0u64..bo_ss.len() {
+                shared_supports.push(bo_ss[ss])
             }
-            for mi in 0u64..bo.mf_outs.len() {
-                let t_idx = bo.mf_outs[mi].0
-                exported_manifolds[t_idx.to_u64()] = .Some(bo.mf_outs[mi].1.clone_manifold())
+            for pair_mf in move bo_mfs {
+                let (t_idx, mf) = move pair_mf
+                exported_manifolds[t_idx.to_u64()] = .Some(move mf)
             }
         }
     } else if n_small > 0u64 {
@@ -3646,18 +3668,22 @@ priv fn solve_tick(
     }
 
     // Run each large island through deterministic graph-colored 4-wide SoA solver
-    for li in 0u64..large_indices.len() {
-        let k = large_indices[li]
-        solve_large_island(
-            w.config, ev_solve, terrain, gravity, water_y_d, substeps, bias_iters, joint_passes, h, tick_dt,
-            links, mut bodies.slice_mut(0u64, nb_all), frames,
-            mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
-            mut peak_push.slice_mut(0u64, n_links), mut peak_twist.slice_mut(0u64, n_links),
-            patches.view_of(), touches.view_of(), w.contact_impulses.view_of(),
-            slot.view_of(), island_bodies.view_of(), island_touches.view_of(), island_links.view_of(),
-            islands[k], mut touch_obs.slice_mut(0u64, nt), mut exported_manifolds.slice_mut(0u64, nt),
-            mut shared_supports,
-        )?
+    if !large_indices.is_empty() {
+        let large_non_active = Vec.filled<u32>(nb_all, NONE_U32)
+        let lna_sl = large_non_active.slice_mut(0u64, nb_all)
+        for li in 0u64..large_indices.len() {
+            let k = large_indices[li]
+            solve_large_island(
+                w.config, ev_solve, terrain, gravity, water_y_d, substeps, bias_iters, joint_passes, h, tick_dt,
+                links, mut bodies.slice_mut(0u64, nb_all), frames,
+                mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
+                mut peak_push.slice_mut(0u64, n_links), mut peak_twist.slice_mut(0u64, n_links),
+                patches.view_of(), touches.view_of(), w.contact_impulses.view_of(),
+                slot.view_of(), island_bodies.view_of(), island_touches.view_of(), island_links.view_of(),
+                islands[k], mut lna_sl, mut touch_obs.slice_mut(0u64, nt), mut exported_manifolds.slice_mut(0u64, nt),
+                mut shared_supports,
+            )?
+        }
     }
 
     sort_supports(mut shared_supports)
@@ -3735,9 +3761,9 @@ priv fn solve_tick(
     finds.seen = merge_seen(mut unseen)
 
     let next_manifolds = Vec.with_capacity<CachedManifold>(dormant_manifolds.len() + nt)
-    for i in 0u64..dormant_manifolds.len() { next_manifolds.push(dormant_manifolds[i].clone_manifold()) }
-    for i in 0u64..nt {
-        if exported_manifolds[i] is .Some(m) { next_manifolds.push(m.clone_manifold()) }
+    for m in move dormant_manifolds { next_manifolds.push(move m) }
+    for slot_mf in move exported_manifolds {
+        if move slot_mf is .Some(m) { next_manifolds.push(move m) }
     }
     sort_manifolds(mut next_manifolds)
     finds.next_manifolds = move next_manifolds
@@ -4524,7 +4550,8 @@ priv fn step_subset<W: pe_plugin.WaterField>(
     let resting_changed = false
     for i in 0u64..end {
         let gi = list[i].to_u64()
-        if out_poses[i] is .Some(np) {
+        let taken_pose = std.mem.replace(mut out_poses[i], .None)
+        if move taken_pose is .Some(np) {
             if bodies[i].kind is .Dynamic {
                 let was_sleeping = w.entries[gi].pose.sleeping
                 let now_sleeping = np.sleeping
@@ -4544,7 +4571,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                 }
             }
             w.entries[gi].prev_pose = .Some((w.entries[gi].pose.translation, w.entries[gi].pose.rotation))
-            w.entries[gi].pose = np.clone_pose()
+            w.entries[gi].pose = move np
             w.entries[gi].quiet = quiet[i]
             w.entries[gi].lift = out_lifts[i]
             w.entries[gi].frame_motion = out_frame_motions[i]
