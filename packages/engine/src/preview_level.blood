@@ -1,0 +1,33 @@
+/// The level of graphics that a preview is drawn at. A command names one in `profile`. Without it the
+/// project's own counts, as `world.preview_tier` has it. The engine settles the level before it
+/// asks a player, so both players and the report about the picture have the same one.
+namespace engine
+
+/// What `profile` says, or nothing when the command leaves it out.
+fn asked_profile(args: std.json.Value) -> Result<str, EngineFault> {
+    match args.get_view("profile") {
+        .None | .Some(.Null) => .Ok("")
+        .Some(.Str { value }) => match world.RenderTier.parse(value) {
+            .Ok(tier) => .Ok(tier.as_str().clone())
+            .Err(_) => .Err(EngineFault.new("invalid_request", "unknown profile '${value}'; choose mobile, compact, standard, high or ultra, or leave it out for the project's own"))
+        }
+        .Some(_) => .Err(EngineFault.new("invalid_request", "profile must be mobile, compact, standard, high or ultra"))
+    }
+}
+
+/// The level for a picture of the project. `asked` comes from `asked_profile`. Films and path traces
+/// are `full`: they refuse the levels for small devices.
+pub fn preview_profile(p: Project, asked: str, full: bool) -> Result<str, EngineFault> {
+    let named: Option<world.RenderTier> = match world.RenderTier.parse(asked) { .Ok(tier) => .Some(tier), .Err(_) => .None }
+    let own: Option<world.RenderTier> = match p.record("game.json") { .Some(game) => world.source_tier(game), .None => .None }
+    if !full { return .Ok(world.preview_tier(own, named).as_str().clone()) }
+    match world.film_tier(own, named) {
+        .Ok(tier) => .Ok(tier.as_str().clone())
+        .Err(why) => .Err(EngineFault.new("invalid_request", why))
+    }
+}
+
+/// Whether the level uses the small renderer, for the browser's player, which asks for that apart.
+fn is_small_profile(name: str) -> bool {
+    match world.RenderTier.parse(name) { .Ok(tier) => tier.is_small(), .Err(_) => false }
+}

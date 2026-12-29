@@ -116,6 +116,29 @@ test "only a named level or a desktop profile fixes the level of graphics" {
     std.test.assert_eq("nothing", named_in("null"), "no budgets")
 }
 
+test "a preview has the level that is asked for, or the project's own, or Standard" {
+    let levels: [RenderTier; 5] = [.Mobile, .Compact, .Standard, .High, .Ultra]
+    for own in levels {
+        // The text of a project and the project say the same.
+        let text = "{\"rendering\":{\"tier\":\"${own.as_str()}\",\"sunShadow\":1024}}"
+        let p = read_limited(text, "").project
+        assert p.named_tier() == .Some(own) && source_tier("{\"budgets\":${text}}") == .Some(own)
+        std.test.assert_eq("own", preview_tier(.Some(own), .None).as_str(), own.as_str())
+        // Films and traces need the full renderer.
+        let filmed: RenderTier = if own.is_small() { .Standard } else { own }
+        assert film_tier(.Some(own), .None) == .Ok(filmed)
+        for asked in levels {
+            std.test.assert_eq("asked", preview_tier(.Some(own), .Some(asked)).as_str(), asked.as_str())
+            match film_tier(.Some(own), .Some(asked)) {
+                .Ok(t) => { assert t == asked && !asked.is_small() }
+                .Err(why) => { assert asked.is_small() && why.contains(asked.as_str()) && why.contains("choose standard, high or ultra") }
+            }
+        }
+    }
+    assert preview_tier(.None, .None) == .Standard && film_tier(.None, .None) == .Ok(.Standard)
+    assert source_tier("{\"budgets\":{\"profile\":\"ultra\"}}") == .Some(.Ultra) && source_tier("{}") is .None && source_tier("no json") is .None
+}
+
 test "limits that make no sense are issues with the text of main" {
     let cases: [(str, str); 16] = [
         ("{\"profile\":\"bogus\"}", "unknown game.budgets.profile \"bogus\"; choose \"default\", \"unconstrained\", \"web\", \"tactical\", \"large\", \"desktop\", \"native\" or \"ultra\""),

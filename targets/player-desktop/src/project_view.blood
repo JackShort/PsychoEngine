@@ -190,9 +190,10 @@ priv fn read_fixed_scenery(root: str, p: world.Project, mut picture: pe_render.P
     picture.take_scenery(move fixed, binding)
 }
 
-/// The opening picture of a project for a card, with the memory that it may take and one line for each
-/// thing that is missing in it.
-fn opening_picture(root: str, p: world.Project, card: NativeGpuBackend, width: u32, height: u32, selected: Option<pe_render.OpeningCamera> = .None, selected_tier: Option<pe_render.QualityTier> = .None, materials: Option<world.MaterialLibrary> = .None, sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32, pieces: pe_render.PieceSamples = pe_render.PieceSamples {}) -> (pe_render.Picture, pe_render.PoolLimits, Vec<str>)
+/// The opening picture of a project for a card at a level of graphics, with the memory that it may take
+/// there and one line for each thing that is missing in it. Scenery and particles are made for the
+/// level, so the picture must also be drawn at it.
+fn opening_picture(root: str, p: world.Project, card: NativeGpuBackend, tier: pe_render.QualityTier, width: u32, height: u32, selected: Option<pe_render.OpeningCamera> = .None, materials: Option<world.MaterialLibrary> = .None, sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32, pieces: pe_render.PieceSamples = pe_render.PieceSamples {}) -> (pe_render.Picture, pe_render.PoolLimits, Vec<str>)
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let missing = Vec.new<world.Issue>()
     let textures = read_textures(root, p, card.texture_format(), mut missing)
@@ -208,8 +209,7 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
         )
     }
     let fixed = has_fixed_scenery(p)
-    let (choice, limits) = card.level(p)
-    let tier = selected_tier ?? choice.tier
+    let limits = card.limits_at(p, tier)
     let (picture, lacks) = project_picture(p, library, width, height, fixed, selected, tier.is_compact(), materials, sample, alpha, seconds, pieces)
     picture.tier = tier
     if fixed && read_fixed_scenery(root, p, mut picture, card.largest_binding()) is .Err(why) {
@@ -236,10 +236,12 @@ pub fn draw_project(root: str, to: str, cli: DesktopCli) -> Result<Vec<str>, str
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let read = read_folder(root)
     if read.project.scene.entities.is_empty() { return .Err("there is no scene to draw in '${root}'\n${std.text.join(issue_lines(read.issues), "\n")}") }
+    let named = asked_level(read.project, cli.profile ?? "", false)?
     let card = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
     let (pack, files, lines) = cooked_scene(root, move read, card.texture_format())?
-    let (choice, limits) = card.level(pack.project)
-    let made = card.view_stage(move pack, mut files, [cli.width, cli.height], choice.tier, limits, StillOptions {})
+    let tier = named ?? card.level(pack.project).0.tier
+    let limits = card.limits_at(pack.project, tier)
+    let made = card.view_stage(move pack, mut files, [cli.width, cli.height], tier, limits, StillOptions {})
     art.PackFiles.close(move files)
     card.close()
     let seen = made?

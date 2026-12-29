@@ -701,6 +701,7 @@ pub struct PlanSettings {
     pub interface_json: Option<str>
     pub mix_through: Option<u32>
     pub backend: str
+    /// The level of graphics, or nothing for the one of the project
     pub profile: str
 }
 
@@ -1030,12 +1031,7 @@ pub fn PlanSettings.from_args(a: std.json.Value, seq: Sequence, preview: bool) -
     if backend != "auto" && backend != "native" && backend != "browser" {
         fail cin_err("backend must be auto, native or browser")
     }
-    let compact_flag = jread_bool(a, "compact", false, "settings")?
-    let profile_def: str = if compact_flag { "compact" } else { "standard" }
-    let profile = jread_str(a, "profile", profile_def, "settings")?
-    if profile != "standard" && profile != "compact" {
-        fail cin_err("profile must be standard or compact")
-    }
+    let profile = film_profile(a, "", "settings")?
     let _ = select_contact_tiles(seq, sheet, frames.view_of(), selection.view_of())?
     PlanSettings {
         preset, width, height, temporal, spatial, warmup, rays, shadows, tile_size,
@@ -1767,8 +1763,21 @@ pub fn PlanSettings.to_json(s: PlanSettings) -> std.json.Value {
     }
     if s.mix_through is .Some(m) { o.put("mixThrough", ju32(m)) }
     if !s.backend.is_empty() && s.backend != "auto" { o.put("backend", jstr(s.backend)) }
-    if !s.profile.is_empty() && s.profile != "standard" { o.put("profile", jstr(s.profile)) }
+    if !s.profile.is_empty() { o.put("profile", jstr(s.profile)) }
     o.build()
+}
+
+/// The level of graphics that a film asks for in `profile`. Nothing stands for the project's own.
+/// The levels for small devices are refused here, before any frame is drawn.
+fn film_profile(a: std.json.Value, kept: str, path: str) -> str fails { CinemaError } {
+    let fallback: str = if jread_bool(a, "compact", false, path)? { "compact" } else { kept.clone() }
+    let name = jread_str(a, "profile", fallback, path)?
+    if name.is_empty() { return "" }
+    let .Ok(tier) = world.RenderTier.parse(name) else {
+        fail cin_err("unknown profile '${name}'; choose standard, high or ultra, or leave it out for the project's own")
+    }
+    if world.film_tier(.None, .Some(tier)) is .Err(why) { fail cin_err(why) }
+    name
 }
 
 pub fn PlanSettings.from_saved_json(v: std.json.Value) -> PlanSettings fails { CinemaError } {
@@ -1815,7 +1824,7 @@ pub fn PlanSettings.from_saved_json(v: std.json.Value) -> PlanSettings fails { C
     }
     let mix_through: Option<u32> = if jhas(v, "mixThrough") { .Some(jread_u32(v, "mixThrough", 0u32, "plan.settings")?) } else { .None }
     let backend = jread_str(v, "backend", "auto", "plan.settings")?
-    let profile = jread_str(v, "profile", "standard", "plan.settings")?
+    let profile = jread_str(v, "profile", "", "plan.settings")?
     PlanSettings {
         preset, width, height, temporal, spatial, warmup, rays, shadows, tile_size,
         range, frames: move frames, selection: move selection, outputs: move outputs,

@@ -28,9 +28,11 @@ const step=(phase,completed,total)=>{
 }
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const origin='http://127.0.0.1/'
+// The level of graphics that the engine settled for this request
+const levelOf=q=>q.tier??(q.compact?'compact':'standard')
 async function loadScene(q){
   const {width,height,build,seal}=q
-  const key=[width,height,build,seal,!!q.compact,q.candidate?.id??'sealed'].join('/')
+  const key=[width,height,build,seal,levelOf(q),q.candidate?.id??'sealed'].join('/')
   step('load')
   const warm=!!browser?.isConnected()
   if(!warm){browser=await openGPU();active=null}
@@ -58,7 +60,7 @@ async function loadScene(q){
   }
   // Keep WebGPU resources for script and lighting edits. Rebuild the
   // deterministic simulation at the requested tick using the new bytecode.
-  const signature=String(!!q.compact)+'/'+Object.entries(files).filter(([n])=>!['orders.venom','world.json','manifest.json'].includes(n))
+  const signature=levelOf(q)+'/'+Object.entries(files).filter(([n])=>!['orders.venom','world.json','manifest.json'].includes(n))
     .map(([n,f])=>n+'='+f.sha256).sort().join(',')
   if(active && active.signature===signature && active.width===width && active.height===height && !active.page.isClosed()){
     const changed=await active.page.evaluate(({text,code})=>{
@@ -125,7 +127,7 @@ async function loadScene(q){
     await page.evaluate(installLevels,!!q.compact)
     await page.evaluate('window.lensOf='+lensOf)
     const app='app-'+build
-    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
+    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true,options:{tier:levelOf(q)}})
     await page.evaluate(async app=>{
       if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
       await fillPages()
@@ -424,7 +426,7 @@ async function runDiagnose(q,status,page){
   const args={
     tick:q.tick,
     warmup:q.warmup??8,
-    profile:q.profile??(q.compact?'compact':'standard'),
+    profile:levelOf(q),
     shot:q.shot,
     camera:q.camera,
     entity:q.entity,
@@ -512,7 +514,7 @@ async function capture(q){
   if(q.op==='diagnose'||q.mode==='diagnose')return runDiagnose(q,status,page)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
-  if(q.interface)await page.evaluate(openInterface,{options:q.interface,size:[width,height],app:'app-'+active.build,tick,profile:q.compact?'compact':'standard'})
+  if(q.interface)await page.evaluate(openInterface,{options:q.interface,size:[width,height],app:'app-'+active.build,tick,profile:levelOf(q)})
   const lenses=[],images=[],virtualTiles=[],streamedCells=[]
   let done=0
   step('frames',0,views.length*frames)

@@ -94,6 +94,8 @@ A change of tier while the game runs connects a new renderer, like a change of C
 
 A `--script` run without `--profile` uses the project's tier or Standard, so its captures are the same on every computer.
 
+`render.capture`, `render.sweep` and `view.diagnose` go by the same rule. `profile` asks for another tier, and the report names the tier that was drawn. Films and path traces need the full renderer, which Mobile and Compact do not have. Without `profile` they show a Mobile or Compact project at Standard. With one of these two the command is refused before anything is drawn.
+
 ## Project settings
 
 All are optional fields of `game.budgets.rendering`:

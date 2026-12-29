@@ -1088,12 +1088,7 @@ priv fn build_cinema_gpu_batch_request(
     if req_backend != "auto" && req_backend != "native" && req_backend != "browser" {
         fail pe_plugin.PluginError.ValidationFailed { reason: "backend must be auto, native or browser" }
     }
-    let compact_ovr = jread_bool(render_args, "compact", cfg.profile == "compact", "film.render") catch { _ => cfg.profile == "compact" }
-    let def_prof: str = if compact_ovr { "compact" } else { cfg.profile.clone() }
-    let req_profile = jread_str(render_args, "profile", def_prof, "film.render") catch { _ => def_prof }
-    if req_profile != "standard" && req_profile != "compact" {
-        fail pe_plugin.PluginError.ValidationFailed { reason: "profile must be standard or compact" }
-    }
+    let req_profile = film_profile(render_args, cfg.profile, "film.render") catch { e => fail to_plugin_err(e) }
 
     let frame_items = Vec.with_capacity<std.json.Value>(frames_to_render.len())
     let leads = LeadPaths {}
@@ -1450,6 +1445,7 @@ priv fn execute_render_in_ctx(
     let gpu_seconds: f64 = 0.0
     let gpu_backend_str: str = ""
     let gpu_adapter_str: str = ""
+    let gpu_tier_str: str = ""
 
     if !frames_to_render.is_empty() {
         let batch_req_json = build_cinema_gpu_batch_request(
@@ -1478,6 +1474,7 @@ priv fn execute_render_in_ctx(
         }
         gpu_backend_str = jread_str(gpu_resp, "backend", "", "cinema.gpu_render") catch { _ => "" }
         gpu_adapter_str = jread_str(gpu_resp, "adapter", "", "cinema.gpu_render") catch { _ => "" }
+        gpu_tier_str = jread_str(gpu_resp, "tier", "", "cinema.gpu_render") catch { _ => "" }
         if jget(gpu_resp, "profile") is .Some(gp) {
             gpu_readback_bytes = jread_u64(gp, "readbackBytes", 0u64, "gpu.profile") catch { _ => 0u64 }
             let gb = jread_u64(gp, "browserBatches", 1u64, "gpu.profile") catch { _ => 1u64 }
@@ -1797,6 +1794,8 @@ priv fn execute_render_in_ctx(
     man.put("inspection", jclone(inspection))
     if !gpu_backend_str.is_empty() { man.put("backend", jstr(gpu_backend_str)) }
     if !gpu_adapter_str.is_empty() { man.put("adapter", jstr(gpu_adapter_str)) }
+    // The level of graphics that was drawn. A film's `profile` holds its times and memory.
+    if !gpu_tier_str.is_empty() { man.put("tier", jstr(gpu_tier_str)) }
     if !audio_receipt.is_null() { man.put("audio", jclone(audio_receipt)) }
     if !mix_ledger.is_null() { man.put("mixLedger", jclone(mix_ledger)) }
 
@@ -1847,6 +1846,7 @@ priv fn execute_render_in_ctx(
     res_obj.put("reusedAudio", jbool(audio_reused))
     if !gpu_backend_str.is_empty() { res_obj.put("backend", jstr(gpu_backend_str)) }
     if !gpu_adapter_str.is_empty() { res_obj.put("adapter", jstr(gpu_adapter_str)) }
+    if !gpu_tier_str.is_empty() { res_obj.put("tier", jstr(gpu_tier_str)) }
     res_obj.put("profile", jclone(prof_v))
     if contact_digest is .Some(cd) {
         res_obj.put("artifact", jstr(cd))
@@ -1885,6 +1885,7 @@ priv fn execute_render_in_ctx(
     out.put("reusedAudio", jbool(audio_reused))
     if !gpu_backend_str.is_empty() { out.put("backend", jstr(gpu_backend_str)) }
     if !gpu_adapter_str.is_empty() { out.put("adapter", jstr(gpu_adapter_str)) }
+    if !gpu_tier_str.is_empty() { out.put("tier", jstr(gpu_tier_str)) }
     out.put("profile", move prof_v)
     if contact_digest is .Some(cd) {
         out.put("artifact", jstr(cd))

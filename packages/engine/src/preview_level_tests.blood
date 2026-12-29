@@ -1,0 +1,51 @@
+/// The level of graphics that previews are drawn at, see `preview_level`.
+namespace engine
+
+priv fn asked_in(op: str, args: str) -> Result<str, EngineFault> {
+    let settings = RenderCaptureSettings.parse(op, parse_json_obj(args)?, .None)?
+    .Ok(settings.profile.clone())
+}
+
+priv fn level_project(tier: str) -> Project needs { std.test.Asserts } {
+    let p = Project.blank("levels", "Levels")
+    if !tier.is_empty() {
+        let game = parse_json_obj(p.record("game.json") ?? "{}") catch { _ => { assert false; return p } }
+        set_member(mut game, "budgets", std.json.Value.parse("{\"rendering\":{\"tier\":\"${tier}\",\"sunShadow\":1024}}") catch { _ => std.json.Value.Null })
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game))) is .Ok(_)
+    }
+    p
+}
+
+test "a capture without a profile is drawn at the project's own level" {
+    for op in ["render.capture", "render.sweep"] {
+        let asked = asked_in(op, "{}") catch { _ => "refused" }
+        std.test.assert_eq(op, asked, "")
+        for tier in ["mobile", "compact", "standard", "high", "ultra"] {
+            let p = level_project(tier)
+            let own = preview_profile(p, asked, false) catch { _ => "refused" }
+            std.test.assert_eq("own", own, tier)
+            for other in ["mobile", "compact", "standard", "high", "ultra"] {
+                let named = asked_in(op, "{\"profile\":\"${other}\"}") catch { _ => "refused" }
+                let drawn = preview_profile(p, named, false) catch { _ => "refused" }
+                std.test.assert_eq("${tier} as ${other}", drawn, other)
+            }
+        }
+        let none = preview_profile(level_project(""), asked, false) catch { _ => "refused" }
+        std.test.assert_eq("a project that names none", none, "standard")
+        let .Err(why) = asked_in(op, "{\"profile\":\"best\"}") else { assert false; return }
+        assert why.code == "invalid_request" && why.message.contains("'best'") && why.message.contains("mobile, compact, standard, high or ultra")
+        let .Err(_) = asked_in(op, "{\"profile\":2}") else { assert false; return }
+    }
+}
+
+test "films and path traces show a project for small devices at standard" {
+    for (tier, drawn) in [("mobile", "standard"), ("compact", "standard"), ("standard", "standard"), ("high", "high"), ("ultra", "ultra"), ("", "standard")] {
+        let p = level_project(tier)
+        let own = preview_profile(p, "", true) catch { _ => "refused" }
+        std.test.assert_eq(tier, own, drawn)
+        let .Err(why) = preview_profile(p, "compact", true) else { assert false; return }
+        assert why.code == "invalid_request" && why.message.contains("choose standard, high or ultra")
+    }
+    let traced = asked_in("render.capture", "{\"pathTrace\":true,\"profile\":\"high\"}") catch { _ => "refused" }
+    std.test.assert_eq("a trace may name a level", traced, "high")
+}

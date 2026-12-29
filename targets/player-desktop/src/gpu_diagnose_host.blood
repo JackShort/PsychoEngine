@@ -438,8 +438,6 @@ priv fn gd_run_once(
     let replay_tick = if gd_j_get(req, "recording") is .Some(rec) { gd_j_u32(rec, "ticks", default_tick) } else { default_tick }
     let tick = gd_j_u32(req, "tick", replay_tick)
     let warmup = gd_j_u32(req, "warmup", 8u32)
-    let profile = gd_j_str(req, "profile") ?? "standard"
-    let compact = profile == "compact" || gd_j_bool(req, "compact", false)
     let build_id = gd_j_str(req, "build") ?? ""
     let entity_opt = gd_j_str(req, "entity")
     let part_opt = gd_j_str(req, "part")
@@ -490,8 +488,8 @@ priv fn gd_run_once(
     let (sub_low, sub_high, sub_cloth) = gd_resolve_subject(labels.view_of(), entity_opt.clone(), part_opt.clone())?
 
     // 3. Open real `pe_stage.RunningScene` on `s.backend.wgpu_ctx`
-    let (choice, limits) = s.backend.level(pack.project)
-    let tier = if compact { pe_render.QualityTier.Compact } else { choice.tier }
+    let pools = pwe_resolve_stage_pools(s.backend, pack.project, req)?
+    let (tier, limits) = (pools.tier, pools.limits)
     let diag_headroom = 512u64 * 1024u64 * 1024u64
     if limits.card < diag_headroom { limits.card = diag_headroom }
     if limits.sum < diag_headroom { limits.sum = diag_headroom }
@@ -513,9 +511,12 @@ priv fn gd_run_once(
         smooth: pe_render.AntiAliasing.Tsr
         binding: s.backend.largest_binding()
         notes: s.backend.material_notes()
+        pages: .Some(pools.geometry_budget)
         jitter: false
         read: false
     })?
+    // The budget sizes the store when it opens. Left in place it would ask for its size again each frame.
+    running.options.pages = .None
     running.painter.diag_set_audit(true)
     running.picture.shadow_attribution = true
     running.picture.shadow_tick = tick
@@ -734,7 +735,7 @@ priv fn gd_run_once(
         rw.field_str("reason", if total_val_errs > 0u32 { "GPU validation errors during diagnostic observation" } else { "Observation changed presentation or replay state" })
     }
     rw.field_str("runner", "native")
-    rw.field_str("profile", if compact { "compact" } else { "standard" })
+    rw.field_str("profile", tier.name())
     rw.field_str("build", if build_id.is_empty() { pe_codec.digest_str("${root}:${pre_digest}") } else { build_id })
     rw.field_str("browser", "native-wgpu/${s.backend.gpu_backend}")
     rw.field_str("adapter", s.backend.gpu_adapter)

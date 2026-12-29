@@ -257,6 +257,17 @@ test "view_diagnose_gpu_ingest_records_buffer_sheet_and_sqlite_reopen" {
             .Err(f) => { std.test.assert_eq("validate", "${f.code}: ${f.message}", ""); db1.close(); return }
         }
 
+        // Without a profile the project decides, and every level may be named.
+        assert req.profile.is_empty()
+        for (name, taken) in [("mobile", true), ("compact", true), ("standard", true), ("high", true), ("ultra", true), ("best", false)] {
+            let more = match diag_test_parse(args_str.replace("\"tick\":30", "\"tick\":30,\"profile\":\"${name}\"")) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+            match validate_view_diagnose_request(svc1, sid, more) {
+                .Ok(r) => std.test.assert_eq("named", r.profile, name)
+                .Err(_) => std.test.assert_eq(name, taken, false)
+            }
+        }
+        req.profile = "standard"
+
         let (rep_json, pres_png, raw_files) = diag_test_make_gpu_payload(64u32, 64u32, 30u32)
         let ingested = match diag_ingest_worker_report(mut svc1, rev, req, args, rep_json, pres_png.view_of(), raw_files) {
             .Ok(s) => s
@@ -274,6 +285,7 @@ test "view_diagnose_gpu_ingest_records_buffer_sheet_and_sqlite_reopen" {
         let vel_id = j_opt_str(value_below(data, ["buffers", "isolated"]), "velocity") ?? ""
         let col_id = j_opt_str(value_below(data, ["buffers", "context"]), "color") ?? ""
         assert ev_id.starts_with("ev_") && vel_id.starts_with("ev_") && col_id.starts_with("ev_")
+        std.test.assert_eq("the answer names the level", j_opt_str(data, "profile") ?? "", "standard")
 
         // `view.records` on `visuals` & `bounds` + cursor_expired check
         let vis_raw = match svc1.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"visuals\",\"query\":\"flower\"}") {

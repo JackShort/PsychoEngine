@@ -1,0 +1,65 @@
+/// One project for small devices through every way that the preview worker draws.
+namespace pe_player_desktop
+
+priv fn drawn_file(path: str) -> str needs { std.sys.Fs } {
+    let png = std.sys.Fs.read(path) catch { _ => Vec.new<u8>() }
+    assert png.len() > 100u64
+    pe_codec.digest(png.view_of())
+}
+
+test "every preview of a project has one level of graphics" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.SystemFs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = "/tmp/pe-preview-level-test"
+        let _ = try std.sys.Fs.remove_tree(work)
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let scene = "{\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,6,12]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"box0\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[2,2,2],\"color\":\"#867558\",\"roughness\":0.55}}}]}"
+        for (name, level) in [("small", "\"tier\":\"compact\","), ("open", "")] {
+            let _ = try std.sys.Fs.make_dir_all("${work}/${name}/scenes")
+            let game = "{\"schema\":1,\"id\":\"pl\",\"name\":\"PL\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"budgets\":{\"rendering\":{${level}\"sunShadow\":1024}},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#485566\"},\"environment\":{\"sun\":[-0.55,0.72,-0.42],\"sunStrength\":4.2,\"vegetation\":0.0}}"
+            let _ = try std.sys.Fs.write("${work}/${name}/game.json", std.bytes.of_str(game))
+            let _ = try std.sys.Fs.write("${work}/${name}/scenes/main.scene.json", std.bytes.of_str(scene))
+        }
+
+        let s = PreviewWorkerSession.open(work, 320u32, 180u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let camera = "{\"eye\":[0,6,12],\"target\":[0,1,0],\"fov\":50}"
+        let ways: [(str, str); 6] = [
+            ("still", ",\"op\":\"capture\",\"camera\":${camera}")
+            ("grid", ",\"op\":\"capture\",\"views\":[${camera},{\"eye\":[10,5,8],\"target\":[0,1,0],\"fov\":48}]")
+            ("clip", ",\"op\":\"capture\",\"frames\":2,\"fps\":8,\"camera\":${camera}")
+            ("sweep", ",\"op\":\"sweep\",\"series\":[{\"samples\":[{\"tick\":0,\"camera\":${camera}}]}]")
+            ("film", ",\"op\":\"capture\",\"filmLinear\":true,\"passes\":[\"color\"],\"camera\":${camera}")
+            ("diagnose", ",\"op\":\"diagnose\",\"passes\":[\"color\"],\"camera\":${camera}")
+        ]
+        for (way, request) in ways {
+            // What is drawn when nobody names a level, and what when somebody does
+            let film = way == "film"
+            for (project, asked, drawn) in [
+                ("small", "", if film { "standard" } else { "compact" }), ("small", "standard", "standard"), ("small", "high", "high"),
+                ("small", "compact", if film { "" } else { "compact" }), ("open", "", "standard"),
+            ] {
+                let more = if asked.is_empty() { "" } else { ",\"profile\":\"${asked}\"" }
+                let out = "${way}-${project}-${asked}"
+                let (text, _) = pwe_dispatch_request(mut s, "{\"project\":\"${work}/${project}\",\"resolution\":[320,180],\"width\":320,\"height\":180,\"warmup\":2,\"outDir\":\"${work}/${out}\",\"outputPng\":\"${work}/${out}.png\"${request}${more}}")
+                let said = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+                if drawn.is_empty() {
+                    assert !pwe_j_bool(said, "ok", false) && (pwe_j_str(said, "error") ?? "").contains("choose standard, high or ultra")
+                    continue
+                }
+                std.test.assert_eq("${out}: ${text}", pwe_j_bool(said, "ok", false), true)
+                let level = if way == "diagnose" {
+                    let report = std.sys.Fs.read_text("${work}/${out}/report.json") catch { _ => "{}" }
+                    pwe_j_str(std.json.Value.parse(report) catch { _ => std.json.Value.Null }, "profile")
+                } else { pwe_j_str(said, "profile") }
+                std.test.assert_eq(out, level ?? "", drawn)
+            }
+            if film || way == "sweep" { continue }
+            // Standard is the whole of Standard: the picture of a project that names no level.
+            let file: str = if way == "diagnose" { "/presented.png" } else { ".png" }
+            std.test.assert_eq("${way} at standard", drawn_file("${work}/${way}-small-standard${file}"), drawn_file("${work}/${way}-open-${file}"))
+            std.test.assert_eq("${way} at compact", drawn_file("${work}/${way}-small-compact${file}"), drawn_file("${work}/${way}-small-${file}"))
+            std.test.assert_eq("${way} shows the level", drawn_file("${work}/${way}-small-${file}") == drawn_file("${work}/${way}-open-${file}"), false)
+        }
+    }
+}

@@ -103,6 +103,30 @@ pub fn NativeGpuBackend.level(b: NativeGpuBackend, p: world.Project) -> (pe_rend
     level_of_project(b.graphics_card(), p, b.largest_side())
 }
 
+/// The level that a preview is drawn at: the one that `name` says, or else the project's own as
+/// `world.preview_tier` has it. `full` is for films and traces. None is the level of the card,
+/// for "auto".
+pub fn asked_level(p: world.Project, name: str, full: bool) -> Result<Option<pe_render.QualityTier>, str> {
+    if name == "auto" { return .Ok(.None) }
+    let asked: Option<world.RenderTier> = .None
+    if !name.is_empty() {
+        let .Ok(tier) = world.RenderTier.parse(name) else {
+            return .Err("unknown profile \"${name}\"; choose auto, mobile, compact, standard, high or ultra")
+        }
+        asked = .Some(tier)
+    }
+    let own = p.named_tier()
+    let tier = if full { world.film_tier(own, asked)? } else { world.preview_tier(own, asked) }
+    .Ok(.Some(pe_render.QualityTier.of(tier)))
+}
+
+/// The memory that each kind of use may take at a level that is already chosen. From Standard up the
+/// project's own numbers go over those of the level.
+pub fn NativeGpuBackend.limits_at(b: NativeGpuBackend, p: world.Project, tier: pe_render.QualityTier) -> pe_render.PoolLimits needs { pe.ffi.wgpu.WgpuRaw } {
+    let own = match p.game.budgets { .Some(said) => pe_render.BudgetOverrides.of(said.rendering), .None => pe_render.BudgetOverrides.none() }
+    pe_render.PoolLimits.of(pe_render.resolve_render_budgets(tier, own, b.largest_side()), .Some(b.graphics_card()))
+}
+
 /// The level that `game.budgets` names, or else the one for this card. The project's own numbers
 /// go over those of the level. `side` is the largest side of an image.
 pub fn level_of_project(move card: pe_render.GpuCard, p: world.Project, side: u32) -> (pe_render.LevelChoice, pe_render.PoolLimits) {

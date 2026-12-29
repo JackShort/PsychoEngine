@@ -1951,7 +1951,7 @@ priv fn render_cinema_batch_native(
     let warmup = cj_u32(req, "warmup", 2u32)
     let seed = cj_u32(req, "seed", 1u32)
     let temporal = cj_u32(req, "temporal", 1u32)
-    let profile = engine.j_opt_str(req, "profile") ?? "standard"
+    let profile = engine.j_opt_str(req, "profile") ?? ""
     let rays = cj_u32(req, "rays", 16u32)
     let shadows = cj_u32(req, "shadows", 2048u32)
     let iface_mode = engine.j_opt_str(req, "interface") ?? "off"
@@ -2307,7 +2307,9 @@ priv fn render_cinema_batch_native(
     let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
     let frames_str = move completed_frames
     let out = engine.JsonOut.with_capacity(frames_str.len() + 256u64)
-    out.push_raw("{\"ok\":true,\"backend\":\"native\",\"gpuBackend\":")
+    out.push_raw("{\"ok\":true,\"backend\":\"native\",\"tier\":")
+    out.push_str(profile)
+    out.push_raw(",\"gpuBackend\":")
     out.push_str(gpu_backend_name)
     out.push_raw(",\"adapter\":")
     out.push_str(gpu_adapter_name)
@@ -2411,7 +2413,7 @@ priv fn CinemaWarmNativeWorker.browser(
     let hello = pe_cinema.JObj.new()
     hello.put("op", pe_cinema.jstr("open"))
     hello.put("build", pe_cinema.jstr(bid))
-    for key in ["width", "height", "shadows", "rays", "tileSize"] {
+    for key in ["width", "height", "shadows", "rays", "tileSize", "tier"] {
         if req.get_view(key) is .Some(val) { hello.put(key, pe_cinema.jclone(val)) }
     }
     let message = std.json.encode<std.json.Value>(hello.build())
@@ -2557,6 +2559,7 @@ priv fn FilmBrowser.plan(
         if req.get_view(key) is .Some(val) { start.put(key, pe_cinema.jclone(val)) }
     }
     let hello = pe_cinema.JObj.new()
+    if req.get_view("profile") is .Some(level) { hello.put("tier", pe_cinema.jclone(level)) }
     for key in ["width", "height", "shadows", "rays", "tileSize"] {
         if req.get_view(key) is .Some(val) { hello.put(key, pe_cinema.jclone(val)) }
     }
@@ -2850,7 +2853,9 @@ priv fn render_cinema_batch_browser(
     let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1.0e9
     let frames_str = move completed_frames
     let out = engine.JsonOut.with_capacity(frames_str.len() + 256u64)
-    out.push_raw("{\"ok\":true,\"backend\":\"browser\",\"gpuBackend\":\"webgpu\",\"adapter\":")
+    out.push_raw("{\"ok\":true,\"backend\":\"browser\",\"tier\":")
+    out.push_str(engine.j_opt_str(req, "profile") ?? "")
+    out.push_raw(",\"gpuBackend\":\"webgpu\",\"adapter\":")
     out.push_str(browser.adapter)
     out.push_raw(",\"profile\":{\"readbackBytes\":")
     out.push_u64(browser.bytes)
@@ -2880,6 +2885,10 @@ priv fn handle_cinema_gpu_render_errand(
     mut transient_blobs: pe_codec.SortedMap<Vec<u8>>,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let req = engine.parse_json_obj(input)?
+    // Settle the level before any player draws, so that every frame and its receipt have the same one.
+    let filmed = svc.store.read_revision(resolve_cinema_build_revision(svc, at_rev, req))?
+    let level = engine.preview_profile(filmed, engine.j_opt_str(req, "profile") ?? "", true)?
+    pe_cinema.jset(mut req, "profile", pe_cinema.jstr(level))
     let req_backend = engine.j_opt_str(req, "backend") ?? "auto"
     let env_backend = std.sys.Env.var("PSYCHOENGINE_PREVIEW_BACKEND") ?? ""
     let effective_backend = if req_backend != "auto" && !req_backend.is_empty() {

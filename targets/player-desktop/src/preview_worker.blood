@@ -1171,7 +1171,7 @@ struct PweStageRenderOut {
     lenses: Vec<PweViewLens>
 }
 
-priv struct PweStagePools {
+struct PweStagePools {
     tier: pe_render.QualityTier
     geometry_budget: u64
     limits: pe_render.PoolLimits
@@ -2646,15 +2646,30 @@ priv fn pwe_has_baked_light_asset(proj: world.Project) -> bool {
     false
 }
 
-/// Resolves quality tier, geometry pool budget, and pool limits for preview-worker stills,
-/// matching `origin/main:crates/render/src/render.rs:1795-1827` (honoring `game.budgets.rendering`,
-/// `--graphics-memory`, optional `graphicsMemoryMiB` / `geometryPoolMiB`, and `wholeTextures`).
-priv fn pwe_resolve_stage_pools(
+/// Whether a request is for a path trace.
+priv fn pwe_is_traced(req: std.json.Value) -> bool {
+    match pwe_j_get(req, "pathTrace") {
+        .Some(.Null) | .None => false
+        .Some(.Bool { value }) => value
+        .Some(_) => true
+    }
+}
+
+/// Whether a request is for a frame of a film.
+priv fn pwe_is_film(req: std.json.Value) -> bool {
+    pwe_j_bool(req, "filmLinear", false) || pwe_j_bool(req, "filmMotion", false)
+}
+
+/// The level of graphics for a request, and the memory that each kind of use may take at that level.
+/// From Standard up the project's own numbers go over those of the level, and a request may set `graphicsMemoryMiB` and
+/// `geometryPoolMiB`. Whatever draws a picture for the worker takes all of them from here.
+fn pwe_resolve_stage_pools(
     b: NativeGpuBackend,
     p: world.Project,
-    profile: str,
     req: std.json.Value,
-) -> PweStagePools needs { pe.ffi.wgpu.WgpuRaw } {
+) -> Result<PweStagePools, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let name = pwe_j_str(req, "profile") ?? (if pwe_j_bool(req, "compact", false) { "compact" } else { "" })
+    let named = asked_level(p, name, pwe_is_traced(req) || pwe_is_film(req))?
     let card = b.graphics_card()
     if pwe_j_get(req, "graphicsMemoryMiB") is .Some(gv) {
         if gv.as_f64() is .Some(mib_f) && mib_f > 0.0 && mib_f <= 4294967295.0 {
@@ -2672,25 +2687,6 @@ priv fn pwe_resolve_stage_pools(
     let _ = pe.ffi.wgpu.WgpuRaw.context_limits(b.wgpu_ctx, mut said)
     let side = if said.max_texture_dimension_2d == 0u32 { 8192u32 } else { said.max_texture_dimension_2d }
     let max_buf = if said.max_buffer_size == 0u64 { std.u64.MAX } else { said.max_buffer_size }
-
-    let compact = profile == "compact"
-    let named: Option<pe_render.QualityTier> = if profile == "auto" {
-        .None
-    } else if profile == "mobile" {
-        .Some(.Mobile)
-    } else if compact {
-        .Some(.Compact)
-    } else if profile == "high" {
-        .Some(.High)
-    } else if profile == "ultra" {
-        .Some(.Ultra)
-    } else if p.game.budgets is .Some(_) {
-        // Match `origin/main` `render.rs:1797-1798`: when `!compact` and `game.budgets` is present,
-        // honor `project.budgets().rendering.tier` (e.g. `high` -> 8M cut indices in `native_pages.py`).
-        .Some(pe_render.QualityTier.of(p.budgets().rendering.tier))
-    } else {
-        .Some(.Standard)
-    }
 
     let own = pe_render.BudgetOverrides.none()
     if p.game.budgets is .Some(b_cfg) {
@@ -2711,7 +2707,7 @@ priv fn pwe_resolve_stage_pools(
     let limits = pe_render.PoolLimits.of(asked, .Some(move c2))
     // Match `origin/main` `wholeTextures: true`: stills keep textures whole regardless of texture pool.
     limits.own[0u64] = std.u64.MAX / 4u64
-    PweStagePools { tier: choice.tier, geometry_budget: live.geometry_budget, limits }
+    .Ok(PweStagePools { tier: choice.tier, geometry_budget: live.geometry_budget, limits })
 }
 
 priv fn pwe_backend_pretend_mib(b: NativeGpuBackend) -> Option<u32> {
@@ -2742,6 +2738,7 @@ priv fn pwe_prepare_scene(
     let stream_root = pwe_j_str(req, "streamRoot")
     let proj_raw = read.project.clone_project()
     let proj = move read.project
+    let pools = pwe_resolve_stage_pools(backend, proj, req)?
     let resolved_materials: Option<world.MaterialLibrary> = .Some(move read.library)
     let tick = tick_override ?? pwe_j_u32(req, "tick", 0u32)
     let eff_cam: Option<std.json.Value> = match cam_override {
@@ -2756,7 +2753,6 @@ priv fn pwe_prepare_scene(
         _ => .None
     }
     let seed = rec_seed_opt ?? pwe_j_u32(req, "seed", proj.game.seed)
-    let profile = pwe_j_str(req, "profile") ?? "standard"
 
     let has_emitters = false
     for ei in 0u64..proj.scene.entities.len() {
@@ -2917,7 +2913,7 @@ priv fn pwe_prepare_scene(
     }
 
     let film: Option<pe_render.FilmCamera> = .None
-    if pwe_j_bool(req, "filmLinear", false) || pwe_j_bool(req, "filmMotion", false) {
+    if pwe_is_film(req) {
         if eff_cam is .Some(c) { film = pe_render.FilmCamera.read(c, true)? }
         else { film = .Some(pe_render.FilmCamera {}) }
     }
@@ -2926,7 +2922,6 @@ priv fn pwe_prepare_scene(
     pwe_apply_environment(mut proj, eff_cam)
     pwe_apply_environment(mut proj_stage, eff_cam)
 
-    let pools = pwe_resolve_stage_pools(backend, proj, profile, req)
     // A traced sample owns this copy of the game. Apply the layer to both
     // pose tables before the vertices and lamps are gathered, never to the run.
     if load_full_picture && film is .Some(_) && eff_cam is .Some(data) {
@@ -2939,7 +2934,7 @@ priv fn pwe_prepare_scene(
     }
     let want_full = load_full_picture || pwe_has_baked_light_asset(proj_raw)
     let picture: pe_render.Picture = if want_full {
-        let (pic, _old_lim, _lacks) = opening_picture(root, proj, backend, width, height, camera, .Some(pools.tier), resolved_materials,
+        let (pic, _old_lim, _lacks) = opening_picture(root, proj, backend, pools.tier, width, height, camera, resolved_materials,
             match sim_state_opt { .Some(st) => .Some(st.play), .None => .None }, alpha, seconds, pieces)
         move pic
     } else {
@@ -2968,7 +2963,7 @@ priv fn pwe_prepare_scene(
     if stream_root is .Some(_) && sim_state_opt is .Some(st) {
         picture.terrain = st.play.terrain.clone_terrain()
     }
-    let air = if want_full { pe_render.FirstAir.of(proj, backend.largest_binding(), false) } else { pe_render.FirstAir.none() }
+    let air = if want_full { pe_render.FirstAir.of(proj, backend.largest_binding(), pools.tier.is_compact()) } else { pe_render.FirstAir.none() }
     let env = proj.game.environment
     let pw_cam = PwCamera.from_lens(
         picture.lens,
@@ -4311,6 +4306,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                         .Ok(p) => move p
                         .Err(e) => return pwe_err_json(e)
                     }
+                    s.last_profile = prep.picture.tier.name()
                     let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
@@ -4355,6 +4351,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                         .Ok(p) => move p
                         .Err(e) => return pwe_err_json(e)
                     }
+                    s.last_profile = prep.picture.tier.name()
                     let seen = match pwe_render_stage_with_retry(mut s, prep, StillOptions { warmup, jitter: false }) {
                         .Ok(sv) => move sv
                         .Err(e) => return pwe_err_json(e)
@@ -4408,6 +4405,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     jw.begin_object()
     jw.field_bool("ok", true)
     jw.field_str("op", "sweep")
+    jw.field_str("profile", s.last_profile)
     jw.field_str("image", out_png)
     jw.field_u64("width", sw.to_u64())
     jw.field_u64("height", sh.to_u64())
@@ -5510,11 +5508,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     }
 
     // 1. Path-traced capture (supports BOTH single beauty AND `passes` + `noise`/`timeLimit` early stop + `notTraced` gaps!)
-    let has_pt = match pwe_j_get(req, "pathTrace") {
-        .Some(.Null) | .None => false
-        .Some(.Bool { value }) => value
-        .Some(_) => true
-    }
+    let has_pt = pwe_is_traced(req)
     if has_pt || frames > 1u32 {
         s.clear_warm_stage()
         if frames == 0u32 { return pwe_err_json("A capture needs at least one frame") }
@@ -5579,6 +5573,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                     .Ok(p) => move p
                     .Err(e) => return pwe_err_json(e)
                 }
+                s.last_profile = prep.picture.tier.name()
                 let lens = match pwe_resolve_view_spec(prep, views[vi]) {
                     .Ok(l) => l
                     .Err(e) => return pwe_err_json(e)
@@ -5659,6 +5654,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         s.requests_handled += 1u32
         let jb = sound.SoundJson.with_capacity(1024u64)
         jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+        jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
         jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
         jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
         jb.raw(",\"image\":"); jb.str_val(out_png_path)
@@ -5707,6 +5703,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
                 if losses_after == losses_before {
                     let stage_digest = stage.digest.clone()
                     let stage_tick = stage.tick
+                    s.last_profile = stage.rs.options.tier.name()
                     s.warm_stage.push(move stage)
                     match move warm_res {
                         .Ok(seen) => {
@@ -5734,6 +5731,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
 
                             let jb = sound.SoundJson.with_capacity(512u64)
                             jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+                            jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
                             jb.raw(",\"reloaded\":\"none\"")
                             jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
                             jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
@@ -5774,6 +5772,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         .Ok(p) => move p
         .Err(e) => return pwe_err_json(e)
     }
+    s.last_profile = prep.picture.tier.name()
     if pwe_j_bool(req, "filmMotion", false) {
         return match pwe_film_motion(mut s, mut prep, req, out_dir) {
             .Ok(body) => move body
@@ -5906,6 +5905,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
 
     let jb = sound.SoundJson.with_capacity(512u64)
     jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+    jb.raw(",\"profile\":"); jb.str_val(s.last_profile)
     jb.raw(",\"reloaded\":\"full\"")
     jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
     jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
@@ -6026,9 +6026,8 @@ fn bake_game_views(
     let (read,texts) = pwe_read_project_with_texts(root)
     let proj = move read.project
     let env = proj.game.environment
-    let pools = pwe_resolve_stage_pools(card,proj,"standard",.Null)
-    let (picture,_,_) = opening_picture(root,proj,card,size[0],size[1])
-    picture.tier = pools.tier
+    let pools = pwe_resolve_stage_pools(card,proj,.Null)?
+    let (picture,_,_) = opening_picture(root,proj,card,pools.tier,size[0],size[1])
     let camera = PwCamera.from_lens(picture.lens,pe_math.Vec3.from_array(env.sun),
         env.sun_strength,picture.now.exposure,picture.now.fog)
     let settings = std.json.object()
@@ -6864,19 +6863,41 @@ test "pwe_stage_pools_and_grid_composition_parity" {
         b_cfg.rendering.shadow_pool_mib = .Some(256u32)
         g_cfg.budgets = .Some(move b_cfg)
         let proj = world.Project.new(move g_cfg, world.SceneData.new("main"))
-        let req_empty = std.json.Value.parse("{}") catch { _ => std.json.Value.Null }
-        let p_std = pwe_resolve_stage_pools(backend, proj, "standard", req_empty)
-        assert p_std.tier == .High
-        assert p_std.geometry_budget == 18u64 * pe_render.MIB_U64
-        assert p_std.limits.own[0u64] >= std.u64.MAX / 4u64
+        let pools_for = |p: world.Project, text: str| -> PweStagePools {
+            let req = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+            match pwe_resolve_stage_pools(backend, p, req) {
+                .Ok(pools) => pools
+                .Err(why) => { std.test.assert_eq(text, why, ""); PweStagePools { tier: .Mobile, geometry_budget: 0u64, limits: pe_render.PoolLimits.shared(0u64) } }
+            }
+        }
+        let own = pools_for(proj, "{}")
+        assert own.tier == .High
+        assert own.geometry_budget == 18u64 * pe_render.MIB_U64
+        assert own.limits.own[0u64] >= std.u64.MAX / 4u64
 
-        let p_cmp = pwe_resolve_stage_pools(backend, proj, "compact", req_empty)
-        assert p_cmp.tier == .Compact
-        assert p_cmp.geometry_budget == pe_render.QualityTier.Compact.geometry_budget()
+        // Another level comes with its own limits. What the project sets holds from Standard up.
+        for (name, tier) in [("mobile", pe_render.QualityTier.Mobile), ("compact", .Compact), ("standard", .Standard), ("high", .High), ("ultra", .Ultra)] {
+            let asked = pools_for(proj, "{\"profile\":\"${name}\"}")
+            std.test.assert_eq("asked", asked.tier.name(), name)
+            let small = tier.is_compact()
+            assert asked.tier == tier && asked.geometry_budget == (if small { tier.geometry_budget() } else { 18u64 * pe_render.MIB_U64 })
+            std.test.assert_eq("${name} has the total of its level", asked.limits.sum == std.u64.MAX, !small)
+        }
 
-        let req_gmem = std.json.Value.parse("{\"graphicsMemoryMiB\":256}") catch { _ => std.json.Value.Null }
-        let p_fit = pwe_resolve_stage_pools(backend, proj, "standard", req_gmem)
-        assert p_fit.geometry_budget < 18u64 * pe_render.MIB_U64
+        // A project for small devices keeps its level unless another is named. A film of it is standard.
+        let compact = world.Budgets.default()
+        compact.rendering.tier = .Some(.Compact)
+        compact.rendering.sun_shadow = .Some(1024u32)
+        proj.game.budgets = .Some(move compact)
+        for (text, name) in [("{}", "compact"), ("{\"profile\":\"standard\"}", "standard"), ("{\"profile\":\"mobile\"}", "mobile"), ("{\"filmLinear\":true}", "standard"), ("{\"pathTrace\":true}", "standard"), ("{\"pathTrace\":false}", "compact")] {
+            std.test.assert_eq(text, pools_for(proj, text).tier.name(), name)
+        }
+        let film = std.json.Value.parse("{\"filmLinear\":true,\"profile\":\"compact\"}") catch { _ => std.json.Value.Null }
+        let .Err(refused) = pwe_resolve_stage_pools(backend, proj, film) else { assert false; return }
+        assert refused.contains("choose standard, high or ultra")
+
+        let fit = pools_for(proj, "{\"profile\":\"standard\",\"graphicsMemoryMiB\":256}")
+        assert fit.geometry_budget < pools_for(proj, "{\"profile\":\"standard\"}").geometry_budget
 
         // 3. `geometryPages` JSON encoding matches exact camelCase schema
         let jb = sound.SoundJson.with_capacity(256u64)

@@ -380,10 +380,7 @@ pub fn RenderCaptureSettings.parse(
         return .Err(EngineFault.new("invalid_request", "resolution must be [width,height] up to ${MAX_PREVIEW_DIM}x${MAX_PREVIEW_DIM}"))
     }
 
-    let profile = match j_opt_str(args, "profile") { .Some(p) => p, .None => "standard" }
-    if profile != "standard" && profile != "compact" {
-        return .Err(EngineFault.new("invalid_request", "expected standard or compact"))
-    }
+    let profile = asked_profile(args)?
     let sweep = op == "render.sweep"
     let tick = (j_opt_u64(args, "tick", 0u64)?).to_u32()
     let warmup = (j_opt_u64(args, "warmup", if sweep { 1u64 } else if replay_frame { 8u64 } else { 16u64 })?).to_u32()
@@ -513,8 +510,8 @@ pub fn RenderCaptureSettings.parse(
     if sweep && pass_code != 0u32 {
         return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
     }
-    if has_path_trace && (sweep || profile != "standard") {
-        return .Err(EngineFault.new("invalid_request", "pathTrace draws beauty stills and clips in the standard profile"))
+    if has_path_trace && sweep {
+        return .Err(EngineFault.new("invalid_request", "render.sweep draws no path traces; ask render.capture for one"))
     }
     if has_path_trace && has_passes {
         if frames != 1u32 || views_count != 1u32 { return .Err(EngineFault.new("invalid_request", "traced passes belong to one still. For a clip use film.render with pathTrace and passes, and for several views ask once for each")) }
@@ -1772,6 +1769,7 @@ pub fn capture_project_screenshot(
     out_png_path: str,
     width: u32,
     height: u32,
+    profile: str,
     graphics_memory_mib: Option<u32>,
     timeout_ns: u64,
     own_sources: str = world.player_sources(),
@@ -1795,6 +1793,8 @@ pub fn capture_project_screenshot(
     std.sys.arg(mut cmd, "${width}")
     std.sys.arg(mut cmd, "--height")
     std.sys.arg(mut cmd, "${height}")
+    std.sys.arg(mut cmd, "--profile")
+    std.sys.arg(mut cmd, profile)
     if graphics_memory_mib is .Some(mb) {
         std.sys.arg(mut cmd, "--graphics-memory")
         std.sys.arg(mut cmd, "${mb}")
@@ -2654,6 +2654,7 @@ priv fn execute_render_capture_impl(
         return .Ok(answer)
     }
     let proj = svc.store.read_revision(selected_rev)?
+    settings.profile = preview_profile(proj, settings.profile, settings.has_path_trace)?
     let resolved = resolve_preview_backend(settings.backend_req, local_player_bin)?
     let audio_samples = if settings.audio && settings.frames > 1u32 {
         preview_audio_samples(settings.frames, settings.fps)
@@ -2701,7 +2702,9 @@ priv fn execute_render_capture_impl(
         bjb.push_raw(",\"height\":")
         bjb.push_u64(settings.height.to_u64())
         bjb.push_raw(",\"compact\":")
-        bjb.push_bool(settings.profile == "compact")
+        bjb.push_bool(is_small_profile(settings.profile))
+        bjb.push_raw(",\"tier\":")
+        bjb.push_str(settings.profile)
         bjb.push_raw(",\"jitter\":")
         bjb.push_bool(settings.jitter)
         bjb.push_raw(",\"views\":")
@@ -2750,6 +2753,7 @@ priv fn execute_render_capture_impl(
         set_member(mut meta_val, "revision", text_value(selected_rev))
         set_member(mut meta_val, "build", text_value(bid))
         set_member(mut meta_val, "backend", text_value("browser"))
+        set_member(mut meta_val, "profile", text_value(settings.profile))
         set_member(mut meta_val, "width", std.json.Value.from_u64(settings.width.to_u64()))
         set_member(mut meta_val, "height", std.json.Value.from_u64(settings.height.to_u64()))
         set_member(mut meta_val, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
@@ -2841,7 +2845,9 @@ priv fn execute_render_capture_impl(
         let out_jb = JsonOut.with_capacity(1024u64)
         out_jb.push_raw("{\"id\":")
         out_jb.push_str(cap_id)
-        out_jb.push_raw(",\"ok\":true,\"backend\":\"browser\",\"mode\":\"browser-preview\",\"revision\":")
+        out_jb.push_raw(",\"ok\":true,\"backend\":\"browser\",\"mode\":\"browser-preview\",\"profile\":")
+        out_jb.push_str(settings.profile)
+        out_jb.push_raw(",\"revision\":")
         out_jb.push_str(selected_rev)
         out_jb.push_raw(",\"build\":")
         out_jb.push_str(bid)
@@ -3149,6 +3155,7 @@ priv fn execute_render_capture_impl(
                 out_png,
                 settings.width,
                 settings.height,
+                settings.profile,
                 settings.graphics_memory_mib,
                 PREVIEW_SUBPROCESS_TIMEOUT_NS,
             )?
@@ -3169,6 +3176,7 @@ priv fn execute_render_capture_impl(
     set_member(mut meta_val, "build", text_value(build_id))
     set_member(mut meta_val, "stageKey", text_value(stage_key))
     set_member(mut meta_val, "backend", text_value("native"))
+    set_member(mut meta_val, "profile", text_value(settings.profile))
     set_member(mut meta_val, "width", std.json.Value.from_u64(settings.width.to_u64()))
     set_member(mut meta_val, "height", std.json.Value.from_u64(settings.height.to_u64()))
     set_member(mut meta_val, "tick", std.json.Value.from_u64(settings.tick.to_u64()))
@@ -3471,7 +3479,9 @@ priv fn execute_render_capture_impl(
     let out_jb = JsonOut.with_capacity(1536u64)
     out_jb.push_raw("{\"id\":")
     out_jb.push_str(cap_id)
-    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"mode\":")
+    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"profile\":")
+    out_jb.push_str(settings.profile)
+    out_jb.push_raw(",\"mode\":")
     out_jb.push_str(mode_str)
     out_jb.push_raw(",\"revision\":")
     out_jb.push_str(selected_rev)
@@ -3638,6 +3648,7 @@ pub fn execute_render_sweep_with_player(
     if settings.frames != 1u32 || settings.audio || settings.pass_code != 0u32 {
         return .Err(EngineFault.new("invalid_request", "render.sweep captures still beauty tiles, not clips or audio"))
     }
+    settings.profile = preview_profile(proj, settings.profile, false)?
     let resolved = resolve_preview_backend(settings.backend_req, local_player_bin)?
     let player_bin = match resolved.backend {
         .Native => match resolved.player_bin {
@@ -3821,7 +3832,9 @@ pub fn execute_render_sweep_with_player(
     let out_jb = JsonOut.with_capacity(1024u64)
     out_jb.push_raw("{\"id\":")
     out_jb.push_str(sweep_id)
-    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"revision\":")
+    out_jb.push_raw(",\"ok\":true,\"backend\":\"native\",\"profile\":")
+    out_jb.push_str(settings.profile)
+    out_jb.push_raw(",\"revision\":")
     out_jb.push_str(selected_rev)
     out_jb.push_raw(",\"build\":")
     out_jb.push_str(build_id)
@@ -4259,6 +4272,7 @@ pub fn execute_view_diagnose_with_hosts(
     let req = validate_view_diagnose_request(svc, sid, args)?
     let planes = diagnostic_backing_passes(req.passes.view_of())
     let proj = svc.store.read_revision(selected_rev)?
+    req.profile = preview_profile(proj, req.profile, false)?
     let bk_req = preview_parse_diag_backend_req(req.backend, env_backend)?
     let resolved = resolve_preview_backend(bk_req, local_player_bin)?
 
@@ -4303,7 +4317,9 @@ pub fn execute_view_diagnose_with_hosts(
         bjb.push_raw(",\"height\":")
         bjb.push_u64(req.height.to_u64())
         bjb.push_raw(",\"compact\":")
-        bjb.push_bool(req.compact)
+        bjb.push_bool(is_small_profile(req.profile))
+        bjb.push_raw(",\"tier\":")
+        bjb.push_str(req.profile)
         bjb.push_raw(",\"profile\":")
         bjb.push_str(req.profile)
         bjb.push_raw(",\"tick\":")
@@ -4379,8 +4395,6 @@ pub fn execute_view_diagnose_with_hosts(
         njb.push_u64(req.height.to_u64())
         njb.push_raw(",\"profile\":")
         njb.push_str(req.profile)
-        njb.push_raw(",\"compact\":")
-        njb.push_bool(req.compact)
         njb.push_raw(",\"tick\":")
         njb.push_u64(req.tick.to_u64())
         njb.push_raw(",\"warmup\":")

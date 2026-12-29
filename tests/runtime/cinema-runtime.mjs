@@ -201,7 +201,7 @@ async function load(config){
     list.then(text=>foundation('',JSON.parse(text).pages)),init({module_or_path:module})
   ])
   wasm=runtime
-  const {width,height,shadows}=config
+  const {width,height,shadows,tier}=config
   scene=JSON.parse(world)
   const graph=JSON.parse(meta)
   levels=active=finishCells=undefined
@@ -219,7 +219,7 @@ async function load(config){
   }
   const canvas=new OffscreenCanvas(width,height)
   r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
-    undefined,undefined,undefined,'{"wholeTextures":true}',pipelineBatch())
+    undefined,undefined,undefined,JSON.stringify({wholeTextures:true,...(tier&&{tier})}),pipelineBatch())
   tiles=window.tileStream(r,decodePage,read,{whole:true,served:finished,limit:256*1024*1024})
   settled=host=undefined
   await catalog()
