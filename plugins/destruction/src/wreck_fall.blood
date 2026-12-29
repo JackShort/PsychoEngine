@@ -1128,12 +1128,14 @@ pub fn Wrecks.shift(mut w: Wrecks, by: [f32; 3]) {
 
 pub fn Wrecks.debris_sources(w: Wrecks, models: WreckModels) -> Vec<WreckDebrisSource> {
     let out = Vec.new<WreckDebrisSource>()
-    let n = w.log.rows.view().len()
-    let playback = w.log.playback.view().len()
+    let rows = w.log.rows.view()
+    let playbacks = w.log.playback.view()
+    let n = rows.len()
+    let playback = playbacks.len()
     let i = n
     while i > 0u64 {
         i -= 1u64
-        let row = w.log.rows.view()[i]
+        let row = rows[i]
         let .Some(def) = models.defs.get_view(row.target) else { continue }
         if !def.traits.debris { continue }
         let mat_idx = row.material.to_u64()
@@ -1142,13 +1144,13 @@ pub fn Wrecks.debris_sources(w: Wrecks, models: WreckModels) -> Vec<WreckDebrisS
         } else {
             def.table.matter
         }
-        while playback > 0u64 && w.log.playback.view()[playback - 1u64].0 > row.sequence { playback -= 1u64 }
-        let cached = playback > 0u64 && w.log.playback.view()[playback - 1u64].0 == row.sequence
+        while playback > 0u64 && playbacks[playback - 1u64].0 > row.sequence { playback -= 1u64 }
+        let cached = playback > 0u64 && playbacks[playback - 1u64].0 == row.sequence
         out.push(WreckDebrisSource {
             target: row.target.clone()
             sequence: row.sequence
             tick: row.tick
-            born: if cached { .Some(w.log.playback.view()[playback - 1u64].1) } else { .None }
+            born: if cached { .Some(playbacks[playback - 1u64].1) } else { .None }
             clock: w.clock
             kind_code: row.kind.code()
             point: row.point
@@ -2827,9 +2829,9 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand + std.Shareabl
     if w.clock.held() { return .Ok(()) }
     if w.clock.paused() {
         for i in 0u64..w.live.len() {
-            let groups = w.live.at(i).groups
-            for j in 0u64..groups.len() {
-                let g = groups[j]
+            let wk = w.live.at(i)
+            for j in 0u64..wk.groups.len() {
+                let g = wk.groups[j]
                 if g.solid { WreckBodies.hold_piece(mut bodies, g.body(w.live.ids()[i])) }
             }
         }
@@ -2883,9 +2885,9 @@ pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand + std.Shareabl
     let changed_defs = Vec.new<u64>()
     let fresh = Vec.new<NewLump>()
     for i in 0u64..w.live.len() {
-        let gs = w.live.at(i).groups
-        for gi in 0u64..gs.len() {
-            if gs[gi].solid { solid += 1u64 }
+        let wk = w.live.at(i)
+        for gi in 0u64..wk.groups.len() {
+            if wk.groups[gi].solid { solid += 1u64 }
         }
     }
     let def_cur = SortedCursor.new()
@@ -3567,27 +3569,36 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
                 let .Some(row) = w.live.find(id) else { continue }
                 let per_tick = field.amount / dur_f
                 let is_radial = field.mode is .RadialVelocity
-                for gi in 0u64..w.live.at(row).groups.len() {
-                    let wp = base.at(w.live.at(row).groups[gi].at.t)
-                    let wt = wreck_field_weight(field, wp)
-                    if wt <= 0.0f32 { continue }
-                    let dir = if is_radial { field_away(field, wp) } else { field_direction(field, wp) }
-                    let mass: f32 = 0.0f32
-                    for part in w.live.at(row).groups[gi].parts { mass += t.mass[part.to_u64()] }
-                    mass = pe_math.f32_max(mass, 0.1f32)
-                    let mag = if is_radial {
-                        pe_math.f32_clamp(per_tick * wt, -80.0f32, 80.0f32)
-                    } else {
-                        pe_math.f32_clamp((per_tick * wt) / mass, -80.0f32, 80.0f32)
+                let ng = w.live.at(row).groups.len()
+                for gi in 0u64..ng {
+                    let update: Option<(pe_math.Vec3, pe_math.Vec3, f32)> = {
+                        let wk = w.live.at(row)
+                        let wp = base.at(wk.groups[gi].at.t)
+                        let wt = wreck_field_weight(field, wp)
+                        if wt <= 0.0f32 {
+                            .None
+                        } else {
+                            let dir = if is_radial { field_away(field, wp) } else { field_direction(field, wp) }
+                            let mass: f32 = 0.0f32
+                            for part in wk.groups[gi].parts { mass += t.mass[part.to_u64()] }
+                            mass = pe_math.f32_max(mass, 0.1f32)
+                            let mag = if is_radial {
+                                pe_math.f32_clamp(per_tick * wt, -80.0f32, 80.0f32)
+                            } else {
+                                pe_math.f32_clamp((per_tick * wt) / mass, -80.0f32, 80.0f32)
+                            }
+                            let dv = dir.scale(mag)
+                            let v = pe_math.Vec3.from_array(wk.groups[gi].speed).add(dv)
+                            // As `glam::Vec3::clamp_length_max` does it
+                            let long = v.length_squared()
+                            let clamped_v = if long > 80.0f32 * 80.0f32 {
+                                let len = std.f32.sqrt(long)
+                                pe_math.Vec3.new(80.0f32 * (v.x / len), 80.0f32 * (v.y / len), 80.0f32 * (v.z / len))
+                            } else { v }
+                            .Some((dv, clamped_v, mass))
+                        }
                     }
-                    let dv = dir.scale(mag)
-                    let v = pe_math.Vec3.from_array(w.live.at(row).groups[gi].speed).add(dv)
-                    // As `glam::Vec3::clamp_length_max` does it
-                    let long = v.length_squared()
-                    let clamped_v = if long > 80.0f32 * 80.0f32 {
-                        let len = std.f32.sqrt(long)
-                        pe_math.Vec3.new(80.0f32 * (v.x / len), 80.0f32 * (v.y / len), 80.0f32 * (v.z / len))
-                    } else { v }
+                    let .Some((dv, clamped_v, mass)) = update else { continue }
                     let own = w.live.edit(row)
                     own[0u64].groups[gi].speed = clamped_v.to_array()
                     own[0u64].groups[gi].quiet = 0u32
@@ -3658,10 +3669,11 @@ pub fn Wrecks.apply_field_now<B: WreckBodies, P: WreckStands, G: WreckLand>(
             }
             .Sleep => {
                 let .Some(row) = w.live.find(id) else { continue }
-                let groups = w.live.at(row).groups
-                let reached = false
-                for gi in 0u64..groups.len() {
-                    if wreck_field_weight(field, base.at(groups[gi].at.t)) > 0.0f32 { reached = true; break }
+                let reached = {
+                    let wk = w.live.at(row)
+                    for gi in 0u64..wk.groups.len() {
+                        if wreck_field_weight(field, base.at(wk.groups[gi].at.t)) > 0.0f32 { break true }
+                    } else { false }
                 }
                 if !reached { continue }
                 let gone = Vec.new<str>()
