@@ -1,0 +1,97 @@
+/// W12 End-to-End Cooked PCG HLOD Streaming Round-Trip Test:
+///   `geometry.hlod.<name>` recipe (from `plugins/pcg/src/author_ops.blood`)
+///     -> `packages/engine/src/export_cook.blood` (`StreamHlodBucket` + cell `assets`)
+///     -> `packages/render/src/far_field.blood` (`FarField.install_data` -> `FarHlodCluster` -> `FarField.prepare_cells`)
+namespace engine
+
+test "w12 cooked PCG HLOD recipes round-trip through export_cook StreamHlodBucket into FarField FarHlodCluster" {
+    let p = Project.blank("w12-hlod-roundtrip", "W12 HLOD Round-Trip")
+    let g = value_or_empty(p.files, "game.json")
+    set_member(mut g, "terrain", object_value("{\"form\":\"flat\",\"water\":\"dry\"}"))
+    set_member(
+        mut g,
+        "play",
+        object_value("{\"state\":{},\"physics\":{\"gravity\":[0,-9.81,0]},\"levels\":{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":64,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":4,\"seed\":3,\"relief\":0.5,\"ridges\":4},\"stream\":{\"extent\":{\"min\":[0,0,0],\"max\":[2,0,2]},\"assign\":true,\"stamps\":[],\"budget\":{\"maxLive\":9,\"loadsPerTick\":4,\"maxEntities\":1024,\"maxParked\":32},\"far\":{\"cells\":16,\"standins\":512}}}}}"),
+    )
+    assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(g))) is .Ok(_)
+
+    // Canonical `geometry.hlod.ridge_forest` recipe matching `pe_pcg.pcg_build_cooked_hlod_bundle`
+    // placed in cell `[1, 0, 0]` (`center = [64, 0, 0]`, world X in `[32, 96]`, Z in `[-32, 32]`).
+    let cooked_hlod_recipe = "{\"kind\":\"pcg_hlod\",\"version\":1,\"recipe\":\"ridge_forest\",\"cellSize\":64.0,\"clusters\":[{\"id\":\"pcg:ridge_forest:c1_0\",\"recipe\":\"ridge_forest\",\"cell\":[1,0,0],\"cellSize\":64.0,\"boundsMin\":[48.0,0.0,-14.0],\"boundsMax\":[80.0,12.0,14.0],\"center\":[64.0,6.0,0.0],\"radius\":22.4,\"dominantColor\":\"#3b7a42\",\"roughness\":0.64,\"metallic\":0.08,\"hlod1Triangles\":420,\"hlod1Vertices\":280,\"hlod1Asset\":\"hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1\",\"hlod1Digest\":\"deadbeef00112233445566778899aabb\",\"impostorAsset\":\"hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp\",\"impostorDigest\":\"deadbeef00112233445566778899aabb\",\"impostorCardCount\":24,\"octahedralGridSize\":8}],\"assets\":[{\"id\":\"hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1\",\"role\":\"hlod_mesh\",\"format\":\"vmd1\",\"digest\":\"deadbeef00112233445566778899aabb\",\"triangles\":420},{\"id\":\"hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp\",\"role\":\"hlod_impostor\",\"format\":\"imp\",\"digest\":\"deadbeef00112233445566778899aabb\",\"cards\":24}]}"
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"prefabs\":{},\"recipes\":{\"geometry.hlod.ridge_forest\":${cooked_hlod_recipe}},\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[-8,6,10],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":55}}},{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0.9,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{},\"Visual\":{\"kind\":\"box\",\"size\":[0.8,1.8,0.8],\"color\":\"#e04a2f\"}}},{\"id\":\"shrine\",\"name\":\"Shrine\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[64,2.0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[4.0,4.0,4.0],\"color\":\"#8c8276\"}}}]}"
+    assert p.put_record("scenes/main.scene.json", .Some(scene)) is .Ok(_)
+
+    // 1. Cook streamed world via `export_cook.blood`.
+    let cooked = match cook_project_streamed_scenery_mem_with_threshold(p, pe_codec.SortedMap.new<Vec<u8>>(), 4096u64, true) {
+        .Ok(c) => move c
+        .Err(f) => { std.test.assert_eq("w12 hlod streamed cook failed", f.message, ""); return }
+    }
+
+    // Verify cell `[1, 0, 0]` (`stream/cells/c1_0_0.json`) contains cooked HLOD bucket + asset refs!
+    let .Some(cell_raw) = cooked.files.get_view("stream/cells/c1_0_0.json") else {
+        std.test.assert_eq("missing stream/cells/c1_0_0.json", "missing", "present"); return
+    }
+    let cell_txt = std.text.from_utf8_lossy(cell_raw.view_of())
+    assert cell_txt.contains("hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1")
+    assert cell_txt.contains("hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp")
+    assert cell_txt.contains("\"hlod1Triangles\":420")
+    assert cell_txt.contains("\"impostorCardCount\":24")
+    assert cell_txt.contains("\"cookedDigest\":\"deadbeef00112233445566778899aabb\"")
+
+    // 2. Install cooked stream manifest, catalogue page, and cell pack into `pe_render.FarField`.
+    let ff = pe_render.FarField.new()
+    for i in 0u64..cooked.files.len() {
+        let .Some(path) = cooked.files.key_at(i) else { continue }
+        if !path.starts_with("stream/manifests/") { continue }
+        if cooked.files.val_at_view(i) is .Some(raw) {
+            let txt = std.text.from_utf8_lossy(raw.view_of())
+            assert ff.install_data(txt) is .Ok(_)
+        }
+    }
+    for i in 0u64..cooked.files.len() {
+        let .Some(path) = cooked.files.key_at(i) else { continue }
+        if !path.starts_with("stream/pages/") { continue }
+        if cooked.files.val_at_view(i) is .Some(raw) {
+            let txt = std.text.from_utf8_lossy(raw.view_of())
+            assert ff.install_data(txt) is .Ok(_)
+        }
+    }
+    assert ff.install_data(cell_txt) is .Ok(_)
+
+    // 3. Verify `FarField.pack_hlod_clusters([1, 0, 0])` decoded cooked `FarHlodCluster` fields verbatim!
+    let target_cell = world.CellCoord.new(1i32, 0i32, 0i32)
+    let hlod_clusters = ff.pack_hlod_clusters(target_cell)
+    assert !hlod_clusters.is_empty()
+    let found_cooked = false
+    for ci in 0u64..hlod_clusters.len() {
+        let cl = hlod_clusters[ci]
+        if cl.hlod1_asset == .Some("hlod/ridge_forest/c1_0_hlod1_deadbeef00112233.vmd1") {
+            found_cooked = true
+            assert cl.hlod1_triangles == 420u32
+            assert cl.impostor_asset == .Some("hlod/ridge_forest/c1_0_hlod2_deadbeef00112233.imp")
+            assert cl.impostor_cards == 24u32
+            assert cl.cooked_digest == .Some("deadbeef00112233445566778899aabb")
+            assert std.f32.abs(cl.roughness - 0.64f32) < 0.01f32
+            assert std.f32.abs(cl.metallic - 0.08f32) < 0.01f32
+            assert cl.dominant_color == "#3b7a42"
+        }
+    }
+    assert found_cooked
+
+    // 4. Prepare far-field draw data for a distant camera (cell `[0, 0, 0]` live, `[1, 0, 0]` far)
+    //    and confirm `FarField` consumes the cooked HLOD cluster (`cooked_hlod_clusters_drawn > 0`)!
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(2i32, 0i32, 2i32) })
+    cfg.far.cells = 16u32
+    cfg.far.standins = 512u32
+
+    let k = pe_render.Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let live: [world.CellCoord; 1] = [world.CellCoord.zero()]
+    let poses = world.Poses.new()
+    // Place camera at `-80` X so cell `[1, 0, 0]` center (`x=64`) is 144m away (well inside HLOD band!).
+    let prep: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(-80.0f32, 12.0f32, 0.0f32), poses, 1.0f32)
+    assert prep is .Some(_)
+    assert ff.cooked_hlod_clusters_drawn() >= 1u64
+}

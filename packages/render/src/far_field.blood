@@ -166,6 +166,13 @@ pub struct FarHlodCluster {
     pub bounds_min: [f32; 3]
     pub bounds_max: [f32; 3]
     pub dominant_color: str
+    pub roughness: f32 = 0.80f32
+    pub metallic: f32 = 0.0f32
+    pub hlod1_asset: Option<str> = .None
+    pub hlod1_triangles: u32 = 0u32
+    pub impostor_asset: Option<str> = .None
+    pub impostor_cards: u32 = 0u32
+    pub cooked_digest: Option<str> = .None
 }
 
 pub struct FarPack {
@@ -245,6 +252,7 @@ pub struct FarField {
     stands: Vec<StandField> = []
     vegetation: u64 = 0u64
     clusters: u64 = 0u64
+    cooked_hlod_clusters: u64 = 0u64
     model_visuals: u64 = 0u64
     ground_verts: u64
     ground_tris: u64
@@ -319,6 +327,7 @@ pub fn FarField.invalidate(mut f: FarField) {
     f.instance_flags.clear()
     f.vegetation = 0u64
     f.clusters = 0u64
+    f.cooked_hlod_clusters = 0u64
     f.model_visuals = 0u64
     f.ground_verts = 0u64
     f.ground_tris = 0u64
@@ -347,6 +356,30 @@ pub fn FarField.narrow_next(mut f: FarField) {
 pub fn FarField.pages_loaded(f: FarField) -> u64 { f.pages.len() }
 pub fn FarField.packs_loaded(f: FarField) -> u64 { f.packs.len() }
 pub fn FarField.manifests_loaded(f: FarField) -> u64 { f.manifests.len() }
+pub fn FarField.cooked_hlod_clusters_drawn(f: FarField) -> u64 { f.cooked_hlod_clusters }
+
+/// Returns cloned `FarHlodCluster` metadata installed for `cell` (including cooked PCG HLOD
+/// mesh/impostor asset refs, triangle counts, and PBR dominant material values).
+pub fn FarField.pack_hlod_clusters(f: FarField, cell: world.CellCoord) -> Vec<FarHlodCluster> {
+    let out = Vec.new<FarHlodCluster>()
+    let .Some(pack) = f.packs.get_view(far_cell_key(cell)) else { return out }
+    for i in 0u64..pack.hlod.len() {
+        let c: view FarHlodCluster = pack.hlod[i]
+        out.push(FarHlodCluster {
+            bounds_min: c.bounds_min
+            bounds_max: c.bounds_max
+            dominant_color: c.dominant_color.clone()
+            roughness: c.roughness
+            metallic: c.metallic
+            hlod1_asset: match c.hlod1_asset { .Some(s) => .Some(s.clone()), .None => .None }
+            hlod1_triangles: c.hlod1_triangles
+            impostor_asset: match c.impostor_asset { .Some(s) => .Some(s.clone()), .None => .None }
+            impostor_cards: c.impostor_cards
+            cooked_digest: match c.cooked_digest { .Some(s) => .Some(s.clone()), .None => .None }
+        })
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Naming, Math & Byte Helpers
@@ -1005,6 +1038,13 @@ priv fn far_parse_pack(v: std.json.Value) -> Result<FarPack, str> {
                     bounds_min: far_j_f32_3(ci, "boundsMin", [0.0f32, 0.0f32, 0.0f32])
                     bounds_max: far_j_f32_3(ci, "boundsMax", [0.0f32, 0.0f32, 0.0f32])
                     dominant_color: far_j_str(ci, "dominantColor", "#9aa0a6")
+                    roughness: pe_math.f32_clamp(far_j_f32(ci, "roughness", 0.80f32), 0.04f32, 1.0f32)
+                    metallic: pe_math.f32_clamp(far_j_f32(ci, "metallic", 0.0f32), 0.0f32, 1.0f32)
+                    hlod1_asset: far_j_opt_str(ci, "hlod1Asset")
+                    hlod1_triangles: far_j_u64(ci, "hlod1Triangles", 0u64).to_u32()
+                    impostor_asset: far_j_opt_str(ci, "impostorAsset")
+                    impostor_cards: far_j_u64(ci, "impostorCardCount", 0u64).to_u32()
+                    cooked_digest: far_j_opt_str(ci, "cookedDigest")
                 })
             }
         }
@@ -1388,6 +1428,7 @@ pub fn FarField.cell_wants_from(
     jw.field_u64("bundles", f.bundles.len())
     jw.field_u64("vegetationInstances", f.vegetation)
     jw.field_u64("hlodClusters", f.clusters)
+    jw.field_u64("cookedHlodClusters", f.cooked_hlod_clusters)
     jw.field_u64("modelVisuals", f.model_visuals)
     if !f.stands.is_empty() {
         let models = f.stands[0u64]
@@ -2133,23 +2174,32 @@ fn far_crossfade(distance: f32, size: f32, load: f32, release: f32, far: f32, cl
     (0.0f32, 1.0f32 - b, b)
 }
 
-priv fn far_clusters(pack: FarPack, off: pe_math.Vec3, fade: f32, complementary: bool, mut rows: Vec<(u64, FarInstanceRow)>) -> u64 {
-    if fade <= 0.001f32 { return 0u64 }
+priv fn far_clusters(pack: FarPack, off: pe_math.Vec3, fade: f32, complementary: bool, mut rows: Vec<(u64, FarInstanceRow)>) -> (u64, u64) {
+    if fade <= 0.001f32 { return (0u64, 0u64) }
     let before = rows.len()
+    let cooked: u64 = 0u64
     for c in pack.hlod {
         let lo = pe_math.Vec3.from_array(c.bounds_min)
         let hi = pe_math.Vec3.from_array(c.bounds_max)
         let half = hi.sub(lo).scale(0.5f32).max(pe_math.Vec3.splat(0.15f32))
         if !half.is_finite() || half.length_squared() < 1e-5f32 { continue }
         let center = lo.add(hi).scale(0.5f32).add(off)
+        if !(c.hlod1_asset is .None) || !(c.impostor_asset is .None) {
+            cooked += 1u64
+        }
         rows.push((FAR_SHAPE_BOX, FarInstanceRow {
             centre_mode: [center.x, center.y, center.z, FAR_MODE_HLOD]
             rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
             half_color: [half.x, half.y, half.z, far_parse_hex_rgb(c.dominant_color).to_f32()]
-            material: [0.80f32, 0.0f32, 0.0f32, if complementary { -fade } else { fade }]
+            material: [
+                pe_math.f32_clamp(c.roughness, 0.04f32, 1.0f32),
+                pe_math.f32_clamp(c.metallic, 0.0f32, 1.0f32),
+                0.0f32,
+                if complementary { -fade } else { fade },
+            ]
         }))
     }
-    rows.len() - before
+    (rows.len() - before, cooked)
 }
 
 /// Rebuilds the streamed terrain mesh (when pages/packs/origin change) and uploads instanced
@@ -2443,6 +2493,7 @@ priv fn FarField.prepare_stream(
     let batched = Vec.new<(u64, FarInstanceRow)>()
     let static_visual_count: u32 = 0u32
     f.clusters = 0u64
+    f.cooked_hlod_clusters = 0u64
     f.model_visuals = f.draws.models
 
     for ci in 0u64..live_cells.len() {
@@ -2452,7 +2503,9 @@ priv fn FarField.prepare_stream(
         if f.draws.live.contains(ck) { continue }
         let off = cell_offset(c)
         let (detail, hlod, _) = far_crossfade(off.distance(eye), sf, load, release, far, !pack.hlod.is_empty())
-        f.clusters += far_clusters(pack, off, hlod, detail > 0.001f32 && detail < 1.0f32, mut batched)
+        let (cl_cnt, ck_cnt) = far_clusters(pack, off, hlod, detail > 0.001f32 && detail < 1.0f32, mut batched)
+        f.clusters += cl_cnt
+        f.cooked_hlod_clusters += ck_cnt
         if detail <= 0.001f32 { continue }
         if !pack.visuals.is_empty() {
             for vi in 0u64..pack.visuals.len() {
@@ -2503,7 +2556,9 @@ priv fn FarField.prepare_stream(
         let dist = pe_math.f32_max(release, off.distance(eye))
         let (_, hlod, standin) = far_crossfade(dist, sf, load, release, far, true)
         if hlod > 0.001f32 {
-            f.clusters += far_clusters(pack, off, hlod, standin > 0.001f32, mut batched)
+            let (cl_cnt, ck_cnt) = far_clusters(pack, off, hlod, standin > 0.001f32, mut batched)
+            f.clusters += cl_cnt
+            f.cooked_hlod_clusters += ck_cnt
             let _ = fading.insert(move key, standin)
         }
     }

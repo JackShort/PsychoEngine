@@ -1,0 +1,67 @@
+/// W12 PCG Cooked HLOD (`author_ops.blood`) verification tests:
+/// - `pcg_generate` with `hlod` enabled enriches `info.hlod` with cooked mesh (`.vmd1`)
+///   and impostor (`.imp`) summaries & asset refs (`cookedClusters`, `cookedAssets`).
+/// - Persists a canonical `geometry.hlod.<name>` recipe doc in `p.recipes` consumable
+///   directly by `packages/engine/src/export_cook.blood` (`StreamHlodBucket`) and
+///   `packages/render/src/far_field.blood` (`FarHlodCluster`).
+/// - `pcg_remove` cleanly removes `geometry.hlod.<name>` alongside `geometry.output.<name>`.
+namespace pe_pcg
+
+test "w12 pcg_generate persists cooked HLOD meshes and impostors to geometry.hlod recipe and cleans up on remove" {
+    let p = PcgProject.blank()
+    let pine = Components.from_json(parse_json_str(
+        "{\"Transform\":{\"translation\":[0,2.5,0]},\"Visual\":{\"kind\":\"cylinder\",\"size\":[1.2,5.0,1.2],\"color\":\"#2d6b38\",\"roughness\":0.62,\"metallic\":0.05}}"
+    )?)?
+    let _ = p.prefabs.insert("pine", move pine)
+
+    let args = parse_json_str(
+        "{\"id\":\"ridge_forest\",\"recipe\":{\"seed\":42,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"bounds\":[-24,-24,24,24],\"count\":20,\"spacing\":5.0},{\"id\":\"sp\",\"type\":\"spawnPrefab\",\"input\":\"s\",\"prefab\":\"pine\",\"maxInstances\":16}]},\"hlod\":{\"enabled\":true,\"cellSize\":64.0,\"hlod0Distance\":60.0,\"hlod1Distance\":160.0}}"
+    )?
+    let _ = pcg_generate(mut p, args)?
+
+    // 1. Canonical `geometry.hlod.<name>` recipe doc is persisted in `p.recipes`.
+    let hkey = hlod_recipe_key("ridge_forest")
+    assert hkey == "geometry.hlod.ridge_forest"
+    let .Some(hdoc) = p.recipes.get_view(hkey) else { assert false; return }
+    assert jget_str(hdoc, "kind") == .Some("pcg_hlod")
+    assert jget_u64(hdoc, "version") == .Some(1u64)
+    assert jget_str(hdoc, "recipe") == .Some("ridge_forest")
+
+    let .Some(clusters_v) = jget(hdoc, "clusters") else { assert false; return }
+    let .List { items: clusters } = clusters_v else { assert false; return }
+    assert clusters.len() > 0u64
+
+    let .Some(assets_v) = jget(hdoc, "assets") else { assert false; return }
+    let .List { items: assets } = assets_v else { assert false; return }
+    assert assets.len() >= clusters.len() * 2u64
+
+    let c0 = clusters[0u64]
+    let hlod1_asset = jget_str(c0, "hlod1Asset") ?? ""
+    let imp_asset = jget_str(c0, "impostorAsset") ?? ""
+    let dom_col = jget_str(c0, "dominantColor") ?? ""
+    let dig = jget_str(c0, "hlod1Digest") ?? ""
+    let imp_dig = jget_str(c0, "impostorDigest") ?? ""
+    assert hlod1_asset.starts_with("hlod/ridge_forest/") && hlod1_asset.ends_with(".vmd1")
+    assert imp_asset.starts_with("hlod/ridge_forest/") && imp_asset.ends_with(".imp")
+    assert dom_col.starts_with("#") && dom_col.len() == 7u64
+    assert !dig.is_empty() && !imp_dig.is_empty()
+    assert (jget_u64(c0, "hlod1Triangles") ?? 0u64) > 0u64
+    assert (jget_u64(c0, "impostorCardCount") ?? 0u64) > 0u64
+    assert jget(c0, "boundsMin") is .Some(_) && jget(c0, "boundsMax") is .Some(_)
+
+    // 2. Output recipe `info.hlod` also exposes `cookedClusters` and `cookedAssets`.
+    let .Some(out_rec) = p.recipes.get_view(recipe_key("ridge_forest")) else { assert false; return }
+    let .Some(info) = jget(out_rec, "info") else { assert false; return }
+    let .Some(hlod_info) = jget(info, "hlod") else { assert false; return }
+    let .Some(cc_v) = jget(hlod_info, "cookedClusters") else { assert false; return }
+    let .List { items: cc_items } = cc_v else { assert false; return }
+    assert cc_items.len() == clusters.len()
+    let .Some(ca_v) = jget(hlod_info, "cookedAssets") else { assert false; return }
+    let .List { items: ca_items } = ca_v else { assert false; return }
+    assert ca_items.len() == assets.len()
+
+    // 3. `pcg_remove` cleans up BOTH `geometry.output.<name>` and `geometry.hlod.<name>`.
+    let _ = pcg_remove(mut p, "ridge_forest")?
+    assert !p.recipes.contains(recipe_key("ridge_forest"))
+    assert !p.recipes.contains(hkey)
+}

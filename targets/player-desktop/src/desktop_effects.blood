@@ -3,6 +3,9 @@ namespace pe_player_desktop
 /// Device-owned presentation persists across game ticks. The custom player
 /// builder removes each optional plugin block absent from its manifest.
 struct DesktopEffects {
+    // #if pe-atmosphere
+    atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    // #endif pe-atmosphere
     // #if pe-ocean
     ocean: pe_ocean.OceanPresentation = pe_ocean.OceanPresentation {}
     // #endif pe-ocean
@@ -15,6 +18,28 @@ struct DesktopEffects {
     // #if pe-destruction
     debris: pe_destruction.DestructionPresentation = pe_destruction.DestructionPresentation {}
     // #endif pe-destruction
+    // #if pe-pcg
+    pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    // #endif pe-pcg
+}
+
+// #if pe-pcg
+fn DesktopEffects.queue_pcg_scatter(mut e: DesktopEffects, id: str, move plan: pe_pcg.GpuPcgPlan) {
+    e.pcg.queue_plan(id, move plan)
+}
+// #endif pe-pcg
+
+fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice) {
+    // #if pe-atmosphere
+    e.atmosphere.retire_all(mut d)
+    // #endif pe-atmosphere
+    // #if pe-fluids
+    e.fluids.retire_all(mut d)
+    e.wet = false
+    // #endif pe-fluids
+    // #if pe-pcg
+    e.pcg.retire_all(mut d)
+    // #endif pe-pcg
 }
 
 fn DesktopEffects.has_destruction(project: world.Project) -> bool {
@@ -32,6 +57,12 @@ fn DesktopEffects.precompile(
 ) -> Result<(), str> {
     let _ = picture
     let _ = plugins
+    // #if pe-atmosphere
+    if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
+        fx.atmosphere.prepare(mut k, painter, picture, sim, 0.0f32, true)?
+        fx.atmosphere.active = false
+    }
+    // #endif pe-atmosphere
     // #if pe-ocean
     if plugins is .Some(set) && desktop_visible_water(set) is .Some(sim) {
         fx.ocean.prepare(mut k, painter, picture, sim, 0.0f32, true)?
@@ -55,6 +86,14 @@ fn DesktopEffects.prepare(
     plugins: Option<view pe_stock.DesktopPluginSet>, alpha: f32, binding: u64,
 ) -> Result<(), str> {
     e.active = false
+    // #if pe-atmosphere
+    let restart_atmo = !e.atmosphere.active
+    e.atmosphere.active = false
+    if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
+        e.atmosphere.prepare(mut k, painter, picture, sim, alpha, restart_atmo)?
+        if e.atmosphere.active { e.active = true }
+    }
+    // #endif pe-atmosphere
     // #if pe-ocean
     let restart_water = !e.ocean.active
     e.ocean.active = false
@@ -69,6 +108,12 @@ fn DesktopEffects.prepare(
         e.fluids.prepare(mut k, painter, picture, sim, alpha, e.restart)?
         e.active = true
         e.wet = true
+    } else if pe_fluids.FluidsPresentation.picture_has_svt1(picture) || e.fluids.has_heterogeneous() {
+        e.fluids.prepare_hetero(mut k, painter, picture, e.restart)?
+        if e.fluids.has_heterogeneous() {
+            e.active = true
+            e.wet = true
+        }
     }
     e.restart = !e.wet
     // #endif pe-fluids
@@ -79,6 +124,12 @@ fn DesktopEffects.prepare(
         if e.debris.active { e.active = true }
     }
     // #endif pe-destruction
+    // #if pe-pcg
+    if e.pcg.has_pending() {
+        e.pcg.prepare(mut k.dev)?
+    }
+    if e.pcg.active { e.active = true }
+    // #endif pe-pcg
     .Ok(())
 }
 
@@ -86,11 +137,17 @@ fn DesktopEffects.encode(
     mut e: DesktopEffects, stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx,
     mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
+    // #if pe-pcg
+    e.pcg.encode(stage, mut enc)
+    // #endif pe-pcg
+    // #if pe-atmosphere
+    e.atmosphere.encode(stage, ctx, mut enc, mut d)
+    // #endif pe-atmosphere
     // #if pe-ocean
     e.ocean.encode(stage, ctx, mut enc, mut d)
     // #endif pe-ocean
     // #if pe-fluids
-    if e.wet { e.fluids.encode(stage, ctx, mut enc) }
+    if e.wet { e.fluids.encode_with_device(stage, ctx, mut enc, mut d) }
     // #endif pe-fluids
     // #if pe-destruction
     e.debris.encode(stage, ctx, mut enc, mut d)
@@ -98,6 +155,9 @@ fn DesktopEffects.encode(
 }
 
 fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
+    // #if pe-atmosphere
+    if e.atmosphere.active { e.atmosphere.check()? }
+    // #endif pe-atmosphere
     // #if pe-ocean
     if e.ocean.active { e.ocean.check()? }
     // #endif pe-ocean
@@ -107,6 +167,9 @@ fn DesktopEffects.check(e: DesktopEffects) -> Result<(), str> {
     // #if pe-destruction
     if e.debris.active { e.debris.check()? }
     // #endif pe-destruction
+    // #if pe-pcg
+    e.pcg.check()?
+    // #endif pe-pcg
     .Ok(())
 }
 
@@ -139,6 +202,14 @@ fn DesktopEffects.draw_picture(
     .Ok(sent)
 }
 
+// #if pe-atmosphere
+fn desktop_visible_atmosphere(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_atmosphere.AtmosphereState> {
+    if plugins.slots.is_empty() { return .None }
+    let .Some(sim) = world.plugin_view(plugins.slots[0u64].atmosphere) else { return .None }
+    if sim.atmosphere.has_picture() { .Some(sim.atmosphere) } else { .None }
+}
+// #endif pe-atmosphere
+
 // #if pe-ocean
 fn desktop_visible_water(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_ocean.OceanState> {
     if plugins.slots.is_empty() { return .None }
@@ -151,7 +222,11 @@ fn desktop_visible_water(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_o
 fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_fluids.FluidsState> {
     if plugins.slots.is_empty() { return .None }
     let .Some(sim) = world.plugin_view(plugins.slots[0u64].fluids) else { return .None }
-    if sim.fluids.has_detail_active || sim.fluids.has_coarse_visible { .Some(sim.fluids) } else { .None }
+    if sim.fluids.has_detail_active || sim.fluids.has_coarse_visible || sim.fluids.has_gas3d_volume() {
+        .Some(sim.fluids)
+    } else {
+        .None
+    }
 }
 // #endif pe-fluids
 
@@ -159,7 +234,8 @@ fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_
 fn desktop_visible_debris(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_destruction.DestructionState> {
     if plugins.slots.is_empty() { return .None }
     let .Some(sim) = world.plugin_view(plugins.slots[0u64].destruction) else { return .None }
-    if !sim.game.debris_packets.view().is_empty() || sim.game.config.effective_gpu_debris_capacity() > 0u32 {
+    let pkts: view Vec<pe_destruction.DebrisPacket> = sim.game.debris_packets.view()
+    if !pkts.is_empty() || sim.game.config.effective_gpu_debris_capacity() > 0u32 {
         .Some(sim.game)
     } else {
         .None

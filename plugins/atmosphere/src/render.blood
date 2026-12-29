@@ -1065,3 +1065,281 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
         }
     }
 }
+
+/// Binds a live scene depth view (such as `ctx.depth_view` / `canvas.depth`) into
+/// `AtmosphereRenderInst`'s `HillaireSkyGpu` resolve bind group, replacing any 1x1 stand-in.
+pub fn AtmosphereRenderInst.bind_live_depth(
+    mut inst: AtmosphereRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    depth_view: pe_gpu_abi.ImageView,
+) fails { pe_plugin.PluginError } {
+    inst.hillaire_gpu.bind_output_ids(
+        mut device,
+        inst.dome_view.id,
+        inst.scene_copy_view.id,
+        depth_view.id,
+        .Some(depth_view.lease),
+    )?
+}
+
+// ============================================================================
+// Live `AtmospherePresentation` (Hillaire 2020 4-LUT GPU Sky & 32^3 Aerial)
+// Mirrors `OceanPresentation` / `FluidsPresentation` for DesktopEffects & WebEffects.
+// Zero GPU allocation when idle; binds REAL `ctx.color_view` (`canvas.composed`) and
+// REAL `ctx.depth_view` (`canvas.depth`) with zero 1x1 dummy depth hacks.
+// ============================================================================
+
+/// Whether `AtmosphereState` has live sky/atmosphere optics to present.
+pub fn AtmosphereState.has_picture(s: AtmosphereState) -> bool {
+    (s.initialized && s.active) || (s.optics is .Some(_))
+}
+
+priv struct AtmosphereGpuLive {
+    device_gen: u64
+    hillaire: HillaireSkyGpu
+    dome_tex: pe_gpu_abi.Texture
+    dome_view: pe_gpu_abi.TextureView
+    scene_copy: Option<(pe_gpu_abi.Texture, pe_gpu_abi.TextureView)>
+    scene_extent: [u32; 2]
+}
+
+priv fn AtmosphereGpuLive.create(mut d: pe_gpu_abi.GpuDevice) -> AtmosphereGpuLive fails { pe_plugin.PluginError } {
+    let hillaire = HillaireSkyGpu.create(mut d)?
+    let (dome_tex, dome_view) = mk_storage_tex(mut d, DOME_EXTENT[0u64], DOME_EXTENT[1u64], .Rgba16Float)?
+    hillaire.bind_output_ids(mut d, dome_view.id, 0u32, 0u32, .None)?
+    AtmosphereGpuLive {
+        device_gen: d.device_gen
+        hillaire: move hillaire
+        dome_tex, dome_view
+        scene_copy: .None
+        scene_extent: [0u32, 0u32]
+    }
+}
+
+priv fn AtmosphereGpuLive.ensure_scene_copy(
+    mut g: AtmosphereGpuLive,
+    mut d: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+) -> pe_gpu_abi.TextureView fails { pe_plugin.PluginError } {
+    let cw = if width > 1u32 { width } else { 1u32 }
+    let ch = if height > 1u32 { height } else { 1u32 }
+    if g.scene_copy is .Some((tex, view)) {
+        if g.scene_extent[0u64] == cw && g.scene_extent[1u64] == ch && d.leases.is_live(view.lease) {
+            return view
+        }
+        let _ = d.retire_resource(view.lease)
+        let _ = d.retire_resource(tex.lease)
+        g.scene_copy = .None
+    }
+    let (ntex, nview) = mk_scene_copy(mut d, cw, ch)?
+    g.scene_copy = .Some((ntex, nview))
+    g.scene_extent = [cw, ch]
+    nview
+}
+
+priv fn AtmosphereGpuLive.retire_all(mut g: AtmosphereGpuLive, mut d: pe_gpu_abi.GpuDevice) {
+    g.hillaire.retire_all(mut d)
+    if std.mem.replace(mut g.scene_copy, Option<(pe_gpu_abi.Texture, pe_gpu_abi.TextureView)>.None) is .Some((tex, view)) {
+        let _ = d.retire_resource(view.lease)
+        let _ = d.retire_resource(tex.lease)
+    }
+    let _ = d.retire_resource(g.dome_view.lease)
+    let _ = d.retire_resource(g.dome_tex.lease)
+    g.scene_extent = [0u32, 0u32]
+}
+
+/// Live Hillaire 2020 4-LUT + 32^3 Aerial Perspective GPU presentation mounted in
+/// `DesktopEffects` and `WebEffects`. Allocates 0 GPU resources when dormant.
+pub struct AtmospherePresentation {
+    live: Vec<AtmosphereGpuLive> = []
+    pub active: bool = false
+    pub apply_sky: bool = true
+    pub apply_aerial: bool = true
+    stepped: bool = false
+    fault: Option<str> = .None
+    pub last_frustum: HillaireFrustum = HillaireFrustum.default()
+    pub last_bound_depth_id: u32 = 0u32
+    pub last_bound_color_id: u32 = 0u32
+    pub passes_encoded: u64 = 0u64
+}
+
+priv fn AtmospherePresentation.ensure_live(
+    mut p: AtmospherePresentation,
+    mut d: pe_gpu_abi.GpuDevice,
+) -> bool fails { pe_plugin.PluginError } {
+    if !p.live.is_empty() {
+        let g: view AtmosphereGpuLive = p.live[0u64]
+        if g.device_gen == d.device_gen && d.leases.is_live(g.hillaire.aerial_resolve_pipe.lease) {
+            return false
+        }
+        p.retire_all(mut d)
+    }
+    let created = AtmosphereGpuLive.create(mut d)?
+    p.live.push(move created)
+    true
+}
+
+/// Prepares Hillaire 2020 4-LUT uniforms from live `AtmosphereState` and camera `Picture`.
+pub fn AtmospherePresentation.prepare(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    sim: AtmosphereState,
+    alpha: f32,
+    restart: bool = false,
+) -> Result<(), str> {
+    let _ = alpha
+    p.active = false
+    p.stepped = false
+    p.fault = .None
+    if !sim.has_picture() { return .Ok(()) }
+    p.prepare_sky(mut k, painter, picture, sim.optics, sim.baseline_weather, restart)
+}
+
+/// Prepares Hillaire 2020 4-LUT uniforms directly from `Picture` + optional `AtmosphereOptics`
+/// (usable both from `AtmosphereState` and directly in scene/GPU tests).
+pub fn AtmospherePresentation.prepare_sky(
+    mut p: AtmospherePresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    picture: pe_render.Picture,
+    optics: Option<world.AtmosphereOptics> = .None,
+    weather: world.Weather = world.Weather.default(),
+    restart: bool = false,
+) -> Result<(), str> {
+    p.active = false
+    p.stepped = false
+    p.fault = .None
+    let fresh = p.ensure_live(mut k.dev) catch {
+        why => return .Err("create atmosphere: ${why}")
+    }
+    let frame = painter.frame_view(picture, fresh || restart)
+    let frustum = HillaireFrustum.from_frame_view(frame)
+    let opt = optics ?? world.AtmosphereOptics.default()
+    let atmo = PlanetAtmosphere.from_optics(opt)
+
+    // Match live scene sun direction & physical HDR illuminance scale.
+    let sun_dir = if frame.sun_dir.length_squared() > 1.0e-5f32 {
+        frame.sun_dir.normalize()
+    } else {
+        SkySource.evaluate(opt, weather, frame.eye.y, frame.time_seconds, 0.0f32).sun
+    }
+    let sun_gain = if frame.sun_strength > 1.0e-4f32 {
+        pe_math.f32_clamp(frame.sun_strength, 0.25f32, 32.0f32)
+    } else {
+        1.0f32
+    }
+    atmo.solar_illuminance = [
+        atmo.solar_illuminance[0u64] * sun_gain,
+        atmo.solar_illuminance[1u64] * sun_gain,
+        atmo.solar_illuminance[2u64] * sun_gain,
+    ]
+    let alt_m = pe_math.f32_max(frame.eye.y - opt.sea_level_m, 1.0f32)
+
+    p.live[0u64].hillaire.prepare(mut k.dev, atmo, sun_dir, alt_m, frustum, fresh || restart) catch {
+        why => return .Err("prepare atmosphere luts: ${why}")
+    }
+    p.live[0u64].hillaire.prepare_resolve(mut k.dev, frame, p.apply_sky, p.apply_aerial) catch {
+        why => return .Err("prepare atmosphere resolve: ${why}")
+    }
+    p.last_frustum = frustum
+    p.active = true
+    .Ok(())
+}
+
+/// Encodes `.PreCompute` (4 Hillaire GPU LUTs + dome bridge) and `.SkyAndAtmosphere`
+/// (copies REAL `ctx.color_image` -> `scene_copy`, binds REAL `ctx.depth_view` (`canvas.depth`),
+/// and composites Hillaire sky + limb-darkened sun + 32^3 aerial perspective into `ctx.color_view`).
+pub fn AtmospherePresentation.encode(
+    mut p: AtmospherePresentation,
+    stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut d: pe_gpu_abi.GpuDevice,
+) {
+    if !p.active || p.fault is .Some(_) || p.live.is_empty() || ctx.path_shown { return }
+    if stage == .PreCompute {
+        if p.stepped { return }
+        p.stepped = true
+        let n_lut = p.live[0u64].hillaire.encode_pre_compute(mut enc)
+        let n_dome = p.live[0u64].hillaire.encode_dome_bridge(mut enc)
+        p.passes_encoded += n_lut + n_dome
+        return
+    }
+    if stage != .SkyAndAtmosphere { return }
+    if ctx.color_view.id == 0u32 || ctx.depth_view.id == 0u32 || ctx.width == 0u32 || ctx.height == 0u32 {
+        return
+    }
+    let scene_view = p.live[0u64].ensure_scene_copy(mut d, ctx.width, ctx.height) catch {
+        why => { p.fault = .Some("resize atmosphere scene copy: ${why}"); return }
+    }
+    if p.live[0u64].scene_copy is .Some((scene_tex, _)) {
+        if ctx.color_image.id != 0u32 {
+            let cw = if ctx.width < p.live[0u64].scene_extent[0u64] { ctx.width } else { p.live[0u64].scene_extent[0u64] }
+            let ch = if ctx.height < p.live[0u64].scene_extent[1u64] { ctx.height } else { p.live[0u64].scene_extent[1u64] }
+            if cw > 0u32 && ch > 0u32 {
+                enc.copy_image(
+                    .Image { image: ctx.color_image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    .Image { image: scene_tex.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    [cw, ch, 1u32],
+                )
+            }
+        }
+    }
+    let dome_id = p.live[0u64].dome_view.id
+    p.live[0u64].hillaire.bind_output_ids(
+        mut d,
+        dome_id,
+        scene_view.id,
+        ctx.depth_view.id,
+        .Some(ctx.depth_view.lease),
+    ) catch {
+        why => { p.fault = .Some("bind atmosphere outputs: ${why}"); return }
+    }
+    p.last_bound_depth_id = ctx.depth_view.id
+    p.last_bound_color_id = ctx.color_view.id
+    p.passes_encoded += p.live[0u64].hillaire.encode_sky_and_aerial(mut enc, ctx.color_view.id)
+}
+
+pub fn AtmospherePresentation.check(p: AtmospherePresentation) -> Result<(), str> {
+    if p.fault is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Retires every GPU texture, buffer, pipeline, shader module, and bind group held by
+/// `AtmospherePresentation` so teardown leaks 0 GPU leases.
+pub fn AtmospherePresentation.retire_all(mut p: AtmospherePresentation, mut d: pe_gpu_abi.GpuDevice) {
+    let prior = std.mem.replace(mut p.live, Vec.new<AtmosphereGpuLive>())
+    for item in move prior {
+        let g = move item
+        g.retire_all(mut d)
+    }
+    p.active = false
+    p.stepped = false
+    p.last_bound_depth_id = 0u32
+    p.last_bound_color_id = 0u32
+}
+
+pub fn AtmospherePresentation.has_gpu(p: AtmospherePresentation) -> bool {
+    !p.live.is_empty()
+}
+
+pub fn AtmospherePresentation.report_json(p: AtmospherePresentation) -> std.json.Value {
+    let m = JObj.new()
+    m.put("active", jbool(p.active))
+    m.put("allocated", jbool(!p.live.is_empty()))
+    m.put("passesEncoded", ju64(p.passes_encoded))
+    m.put("boundDepthId", ju32(p.last_bound_depth_id))
+    m.put("boundColorId", ju32(p.last_bound_color_id))
+    if !p.live.is_empty() {
+        let g: view AtmosphereGpuLive = p.live[0u64]
+        m.put("mediumUpdates", ju32(g.hillaire.medium_updates))
+        m.put("viewUpdates", ju32(g.hillaire.view_updates))
+        m.put("domeUpdates", ju32(g.hillaire.dome_updates))
+        m.put("resolvePasses", ju32(g.hillaire.resolve_passes))
+        m.put("extent", ju32x2(g.scene_extent))
+    }
+    m.build()
+}

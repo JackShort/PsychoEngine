@@ -6,10 +6,205 @@
 namespace pe_pcg
 
 pub const RECIPE_PREFIX: str = "geometry.output."
+pub const HLOD_RECIPE_PREFIX: str = "geometry.hlod."
 pub const TERRAIN_LAYER_KEY: str = "geometry.terrain"
 
 pub fn recipe_key(name: str) -> str {
     "$RECIPE_PREFIX$name"
+}
+
+pub fn hlod_recipe_key(name: str) -> str {
+    "$HLOD_RECIPE_PREFIX$name"
+}
+
+priv fn pcg_hlod_hex_digit(n: u32) -> u8 {
+    let v = n & 15u32
+    if v < 10u32 { (48u32 + v).to_u8() } else { (87u32 + v).to_u8() }
+}
+
+/// Converts a linear/unit RGB albedo triplet to canonical lowercase `#rrggbb` hex string.
+@deterministic
+priv fn pcg_albedo_to_hex(rgb: [f32; 3]) -> str {
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(35u8) // '#'
+    for c in 0u64..3u64 {
+        let clamped = pe_math.f32_clamp(rgb[c], 0.0f32, 1.0f32)
+        let b = std.f32.round(clamped * 255.0f32).to_u32()
+        let byte = if b > 255u32 { 255u32 } else { b }
+        out.push_byte(pcg_hlod_hex_digit(byte >> 4u32))
+        out.push_byte(pcg_hlod_hex_digit(byte & 15u32))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pcg_short_digest(dig: str) -> str {
+    if dig.len() >= 16u64 { dig[0u64..16u64].clone() } else if !dig.is_empty() { dig.clone() } else { "0000000000000000" }
+}
+
+/// Converts a `pcg_run_hlod_report` JSON payload into cooked HLOD mesh/impostor cluster
+/// summaries + deterministic asset refs consumable directly by `export_cook.blood`
+/// (`StreamHlodBucket`) and `packages/render/src/far_field.blood` (`FarHlodCluster`).
+@deterministic
+priv fn pcg_build_cooked_hlod_bundle(
+    name: str,
+    lrep: std.json.Value,
+    cell_size: f32,
+) -> (std.json.Value, std.json.Value) {
+    let clusters = Vec.new<std.json.Value>()
+    let cooked_assets = Vec.new<std.json.Value>()
+    if jget(lrep, "cells") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cell_v = items[i]
+            let cx: i32 = 0i32
+            let cz: i32 = 0i32
+            if jget(cell_v, "cell") is .Some(.List { items: ci }) && ci.len() >= 2u64 {
+                cx = (ci[0u64].as_f64() ?? 0.0).to_i32()
+                cz = (ci[1u64].as_f64() ?? 0.0).to_i32()
+            }
+            let digest = jget_str(cell_v, "digest") ?? ""
+            let h1_opt = jget(cell_v, "hlod1")
+            let h2_opt = jget(cell_v, "hlod2")
+
+            let bmin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let bmax: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let has_bounds = false
+            let h1_tris: u64 = 0u64
+            let h1_verts: u64 = 0u64
+            let min_dist: f32 = 150.0f32
+            let max_dist: f32 = 500.0f32
+            if h1_opt is .Some(h1) {
+                h1_tris = jget_u64(h1, "simplifiedTriangles") ?? 0u64
+                h1_verts = jget_u64(h1, "vertexCount") ?? 0u64
+                min_dist = jget_f32(h1, "minDistanceM") ?? min_dist
+                max_dist = jget_f32(h1, "maxDistanceM") ?? max_dist
+                if jget(h1, "bounds") is .Some(bv) {
+                    if jget(bv, "min") is .Some(mnv) && jget(bv, "max") is .Some(mxv) {
+                        if j_as_vec3_f32(mnv) is .Some(mn) && j_as_vec3_f32(mxv) is .Some(mx) {
+                            bmin = mn; bmax = mx; has_bounds = true
+                        }
+                    }
+                }
+            }
+
+            let albedo: [f32; 3] = [0.6f32, 0.6f32, 0.6f32]
+            let roughness: f32 = 0.80f32
+            let metallic: f32 = 0.0f32
+            let card_count: u64 = 0u64
+            let oct_grid: u64 = 8u64
+            let proxy_digest = digest.clone()
+            let sphere_r: f32 = 0.0f32
+            let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            if h2_opt is .Some(h2) {
+                if jget(h2, "dominantAlbedo") is .Some(av) {
+                    if j_as_vec3_f32(av) is .Some(rgb) { albedo = rgb }
+                }
+                roughness = jget_f32(h2, "dominantRoughness") ?? roughness
+                metallic = jget_f32(h2, "dominantMetallic") ?? metallic
+                card_count = jget_u64(h2, "impostorCardCount") ?? 0u64
+                oct_grid = jget_u64(h2, "octahedralGridSize") ?? 8u64
+                proxy_digest = jget_str(h2, "proxyDigest") ?? proxy_digest
+                if !has_bounds {
+                    if jget(h2, "bounds") is .Some(bv) {
+                        if jget(bv, "min") is .Some(mnv) && jget(bv, "max") is .Some(mxv) {
+                            if j_as_vec3_f32(mnv) is .Some(mn) && j_as_vec3_f32(mxv) is .Some(mx) {
+                                bmin = mn; bmax = mx; has_bounds = true
+                            }
+                        }
+                    }
+                }
+                if jget(h2, "boundingSphere") is .Some(.List { items: sp }) && sp.len() >= 4u64 {
+                    center = [
+                        (sp[0u64].as_f64() ?? 0.0).to_f32(),
+                        (sp[1u64].as_f64() ?? 0.0).to_f32(),
+                        (sp[2u64].as_f64() ?? 0.0).to_f32(),
+                    ]
+                    sphere_r = (sp[3u64].as_f64() ?? 0.0).to_f32()
+                }
+            }
+            if !has_bounds { continue }
+            if sphere_r <= 0.0f32 {
+                center = [
+                    0.5f32 * (bmin[0u64] + bmax[0u64]),
+                    0.5f32 * (bmin[1u64] + bmax[1u64]),
+                    0.5f32 * (bmin[2u64] + bmax[2u64]),
+                ]
+                let dx = 0.5f32 * (bmax[0u64] - bmin[0u64])
+                let dy = 0.5f32 * (bmax[1u64] - bmin[1u64])
+                let dz = 0.5f32 * (bmax[2u64] - bmin[2u64])
+                sphere_r = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+
+            let h1_ref = "hlod/${name}/c${cx}_${cz}_hlod1_${pcg_short_digest(digest)}.vmd1"
+            let h2_ref = "hlod/${name}/c${cx}_${cz}_hlod2_${pcg_short_digest(proxy_digest)}.imp"
+            let dom_hex = pcg_albedo_to_hex(albedo)
+
+            let cell_arr = Vec.with_capacity<std.json.Value>(3u64)
+            cell_arr.push(ji32(cx)); cell_arr.push(ji32(0i32)); cell_arr.push(ji32(cz))
+
+            let co = JObj.new()
+            co.put("id", jstr("pcg:${name}:c${cx}_${cz}"))
+            co.put("recipe", jstr(name))
+            co.put("cell", jlist(move cell_arr))
+            co.put("cellSize", jf32(cell_size))
+            co.put("boundsMin", jvec3(bmin))
+            co.put("boundsMax", jvec3(bmax))
+            co.put("center", jvec3(center))
+            co.put("radius", jf32(sphere_r))
+            co.put("dominantColor", jstr(dom_hex))
+            co.put("roughness", jf32(roughness))
+            co.put("metallic", jf32(metallic))
+            co.put("hlod1Triangles", ju64(h1_tris))
+            co.put("hlod1Vertices", ju64(h1_verts))
+            co.put("hlod1Asset", jstr(h1_ref))
+            co.put("hlod1Digest", jstr(digest))
+            co.put("impostorAsset", jstr(h2_ref))
+            co.put("impostorDigest", jstr(proxy_digest))
+            co.put("impostorCardCount", ju64(card_count))
+            co.put("octahedralGridSize", ju64(oct_grid))
+            co.put("minDistanceM", jf32(min_dist))
+            co.put("maxDistanceM", jf32(max_dist))
+            clusters.push(co.build())
+
+            let a1 = JObj.new()
+            a1.put("id", jstr(h1_ref))
+            a1.put("role", jstr("hlod_mesh"))
+            a1.put("format", jstr("vmd1"))
+            a1.put("digest", jstr(digest))
+            a1.put("triangles", ju64(h1_tris))
+            a1.put("vertices", ju64(h1_verts))
+            cooked_assets.push(a1.build())
+
+            let a2 = JObj.new()
+            a2.put("id", jstr(h2_ref))
+            a2.put("role", jstr("hlod_impostor"))
+            a2.put("format", jstr("imp"))
+            a2.put("digest", jstr(proxy_digest))
+            a2.put("cards", ju64(card_count))
+            a2.put("octahedralGridSize", ju64(oct_grid))
+            cooked_assets.push(a2.build())
+        }
+    }
+
+    let clusters_val = jlist(move clusters)
+    let assets_val = jlist(move cooked_assets)
+    let enriched = jset(jset(lrep, "cookedClusters", jclone(clusters_val)), "cookedAssets", jclone(assets_val))
+
+    let doc = JObj.new()
+    doc.put("version", ju64(1u64))
+    doc.put("kind", jstr("pcg_hlod"))
+    doc.put("recipe", jstr(name))
+    doc.put("cellSize", jf32(cell_size))
+    doc.put("clusters", move clusters_val)
+    doc.put("assets", move assets_val)
+    (move enriched, doc.build())
+}
+
+/// Returns the persisted cooked HLOD mesh/impostor recipe document for PCG recipe `name`, if any.
+pub fn pcg_cooked_hlod_json(p: PcgProject, name: str) -> Option<std.json.Value> {
+    match p.recipes.get_view(hlod_recipe_key(name)) {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
 }
 
 priv fn strip_recipe_prefix(key: str) -> Option<str> {
@@ -2835,12 +3030,16 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
         let grep = pcg_run_gpu_plan_report(graph, p, gopts, eval.bounds)?
         info_o.put("gpuPlan", move grep)
     }
+    let cooked_hlod_doc: Option<std.json.Value> = .None
     if hlod_opt is .Some(lopts) {
+        let cell_sz = lopts.cell_size
         let lrep = pcg_run_hlod_report(
             p, eval.spawns.view_of(), higen_cells.view_of(),
             higen_assets.view_of(), higen_mats.view_of(), lopts,
         )?
-        info_o.put("hlod", move lrep)
+        let (enriched_lrep, hlod_doc) = pcg_build_cooked_hlod_bundle(name, lrep, cell_sz)
+        info_o.put("hlod", move enriched_lrep)
+        cooked_hlod_doc = .Some(move hlod_doc)
     }
 
     let before_world = pe_codec.SortedMap.new<pe_math.Mat4>()
@@ -2852,6 +3051,11 @@ pub fn pcg_generate(mut p: PcgProject, args: std.json.Value) -> std.json.Value f
     let report = instances_sync(mut p, args, SyncBatch {
         kind: "pcg", spec: move spec, info: info_o.build(), bounds: eval.bounds, outputs: move outputs,
     })?
+    if cooked_hlod_doc is .Some(doc) {
+        let _ = p.recipes.insert(hlod_recipe_key(name), move doc)
+    } else {
+        let _ = p.recipes.remove(hlod_recipe_key(name))
+    }
     detach_orphaned_children(mut p, before_world)
 
     // O(M log M) instance binding update & live-entity prune (avoids rebuilding node_ids when all live)
@@ -2935,6 +3139,7 @@ pub fn pcg_remove(mut p: PcgProject, name: str) -> std.json.Value fails { PcgErr
         }
     }
     let report = instances_remove(mut p, name)?
+    let _ = p.recipes.remove(hlod_recipe_key(name))
     detach_orphaned_children(mut p, before_world)
     let live = std.Set.with_capacity<str>(p.entities.len())
     for i in 0u64..p.entities.len() { let _ = live.insert(p.entities[i].id.clone()) }
