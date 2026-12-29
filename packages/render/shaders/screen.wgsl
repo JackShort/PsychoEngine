@@ -1279,6 +1279,21 @@ fn look(a:ptr<function,Around>,b:Block,ox:i32,oy:i32){
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
     let vel_div_reject=smoothstep(.45,1.35,mismatch);
+    // Where two layers move apart, neither can borrow the other's history.
+    // A sharp Lanczos tap alone magnifies isolated sub-pixel hits there. Integrate
+    // the linear reconstruction over one jitter cell instead. On either axis the
+    // adjacent texels weigh (0.5 +/- offset)^2 / 2. Four bilinear reads give the
+    // separable product without crossing the 3x3 neighbourhood.
+    if upscaling&&edge&&jittered&&!vm_case&&vel_div_reject>0.{
+        let left=.5-sub_off_in;let right=.5+sub_off_in;
+        let lo=center_uv-px*left*left;
+        let hi=center_uv+px*right*right;
+        let sum=textureSampleLevel(image,interpolate_color,lo,0.).rgb
+            +textureSampleLevel(image,interpolate_color,vec2f(hi.x,lo.y),0.).rgb
+            +textureSampleLevel(image,interpolate_color,vec2f(lo.x,hi.y),0.).rgb
+            +textureSampleLevel(image,interpolate_color,hi,0.).rgb;
+        cur_rgb=mix(cur_rgb,max(vec3f(0.),sum*.25),vel_div_reject);
+    }
     let adjacent=select(0.,(1.-smoothstep(.25,1.45,screen_motion))*(1.-vel_div_reject*select(0.,.85,stale)),edge&&support&&jittered&&!hard_disocc);
     let base_cap=mix(.89,.938,upscale_t);
     let reactive_drop=mix(.55,.68,upscale_t);
