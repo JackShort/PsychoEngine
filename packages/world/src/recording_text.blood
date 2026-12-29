@@ -503,18 +503,15 @@ fn SavedRecording.tape_bytes_into(r: SavedRecording, t: Tape, mut buf: std.bytes
     buf.reserve(need)
     let out = JsonBuf { bytes: std.mem.replace(mut buf, std.bytes.Bytes.new()) }
     r.push_head(mut out)
-    let hash = pe_codec.Blake3Hasher.new()
-    let hashed = 0u64
+    let same = false
     if written != 0u64 {
         let cache = t.written[0u64]
         let hb: [u8] = cache.head
-        let same = std.bytes.eq(hb, out.bytes.view_of())
+        same = std.bytes.eq(hb, out.bytes.view_of())
         out.bytes.push_bytes(cache.body.bytes.view_of())
-        if same {
-            hash = cache.hash.clone()
-            hashed = out.bytes.len()
-        }
     }
+    let hashed = if same { out.bytes.len() } else { 0u64 }
+    let hash = if same { t.written[0u64].hash.clone() } else { pe_codec.Blake3Hasher.new() }
     if written < t.commands.len() {
         push_pending_commands(t.commands.view_of(), written, mut out)
     }
@@ -524,6 +521,110 @@ fn SavedRecording.tape_bytes_into(r: SavedRecording, t: Tape, mut buf: std.bytes
     out.push_str(hash.finish_hex())
     out.push_byte(125u8)
     buf = move out.bytes
+}
+
+@cold
+priv fn hash_recording_full(head_bytes: [u8], t: Tape, body_len: u64, suffix_body: [u8]) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update(head_bytes)
+    if body_len > 0u64 { h.update(t.written[0u64].body.bytes.view_of()) }
+    h.update(suffix_body)
+    h.update_str("\"\"}")
+    h.finish_hex()
+}
+
+@cold
+priv fn fill_save_fallback(
+    head_bytes: [u8],
+    t: Tape,
+    body_len: u64,
+    suffix_all: [u8],
+    total: u64,
+    mut fallback: std.bytes.Bytes,
+) -> (u64, bool) {
+    fallback.clear()
+    fallback.reserve(total)
+    fallback.push_bytes(head_bytes)
+    if body_len > 0u64 {
+        fallback.push_bytes(t.written[0u64].body.bytes.view_of())
+    }
+    fallback.push_bytes(suffix_all)
+    (total, false)
+}
+
+/// Writes the exact recording JSON UTF-8 bytes directly into `out` when it fits,
+/// eliminating intermediate buffer allocation and the second copy across the Wasm ABI.
+/// When `out` is too small, writes into `fallback` instead and returns `(total, false)`
+/// so callers can serve a follow-up read without recomputing digests or hashes.
+fn SavedRecording.tape_bytes_direct_or_buf(
+    r: SavedRecording,
+    t: Tape,
+    mut out: [u8],
+    mut fallback: std.bytes.Bytes,
+) -> (u64, bool) {
+    let written = if t.written.is_empty() { 0u64 } else { t.written[0u64].count }
+    let body_len = if written == 0u64 { 0u64 } else { t.written[0u64].body.bytes.len() }
+    let pending = if t.commands.len() > written { t.commands.len() - written } else { 0u64 }
+
+    let scratch = JsonBuf.with_capacity(512u64 + r.epochs.len() * 256u64 + pending * 128u64)
+    r.push_head(mut scratch)
+    let head_len = scratch.bytes.len()
+    if pending > 0u64 {
+        push_pending_commands(t.commands.view_of(), written, mut scratch)
+    }
+    r.push_tail(mut scratch)
+
+    let pre = scratch.bytes.view_of()
+    let head_bytes = pre[0u64..head_len]
+    let suffix_body = pre[head_len..]
+    let same = if written != 0u64 {
+        let hb: [u8] = t.written[0u64].head
+        std.bytes.eq(hb, head_bytes)
+    } else {
+        false
+    }
+    let hex = if same {
+        let h = t.written[0u64].hash.clone()
+        h.update(suffix_body)
+        h.update_str("\"\"}")
+        h.finish_hex()
+    } else {
+        hash_recording_full(head_bytes, t, body_len, suffix_body)
+    }
+    scratch.push_str(hex)
+    scratch.push_byte(125u8)
+
+    let post = scratch.bytes.view_of()
+    let head_out = post[0u64..head_len]
+    let suffix_out = post[head_len..]
+    let total = head_len + body_len + suffix_out.len()
+    if out.len() < total {
+        return fill_save_fallback(head_out, t, body_len, suffix_out, total, mut fallback)
+    }
+    let pos: u64 = 0u64
+    if head_len > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..head_len], head_out)
+        pos = head_len
+    }
+    if body_len > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[pos..pos + body_len], t.written[0u64].body.bytes.view_of())
+        pos += body_len
+    }
+    if !suffix_out.is_empty() {
+        let _ = std.slice.copy_bytes(mut out[pos..pos + suffix_out.len()], suffix_out)
+        pos += suffix_out.len()
+    }
+    (pos, true)
+}
+
+/// Writes the exact recording JSON UTF-8 bytes directly into `out` when it fits,
+/// or populates `fallback` when `out` is too small.
+pub fn Run.recording_bytes_direct_or_buf<M: GameplayModule, P: PluginSet>(
+    r: Run<M, P>,
+    mut out: [u8],
+    mut fallback: std.bytes.Bytes,
+) -> (u64, bool) {
+    r.recording_frame(r.digest(), r.seen()).tape_bytes_direct_or_buf(r.inputs, mut out, mut fallback)
 }
 
 /// The header may have changed at a live program revision. Reuse the
@@ -550,4 +651,75 @@ pub fn Run.played<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
         push_command(mut out, r.inputs.commands[i])
     }
     out.blake3_hex()
+}
+
+test "SavedRecording.tape_bytes_direct_or_buf matches tape_bytes_into across cached, pending, changed-header, and fallback paths" {
+    let base = SavedRecording {
+        epochs: []
+        version: 1u32
+        simulation: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        seed: 7u32
+        seat: 0u8
+        inputs: []
+        ticks: 4u32
+        digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        seen: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        integrity: ""
+    }
+    let tape = Tape.new()
+    tape.commands.push(Command.input("c1", 1u32, 0u8, "{\"moveX\":1}"))
+    tape.commands.push(Command.input("c2", 2u32, 0u8, "{\"moveX\":-1}"))
+    tape.commands.push(Command.input("c3", 5u32, 0u8, "{\"jump\":true}"))
+
+    // Build WrittenInputs cache for first 2 commands, leaving 3rd command pending.
+    let head_buf = JsonBuf.with_capacity(192u64)
+    base.push_head(mut head_buf)
+    let head = head_buf.into_str()
+    let hash = pe_codec.Blake3Hasher.new()
+    hash.update_str(head)
+    let wi = WrittenInputs { head: move head, hash: move hash, count: 0u64, body: JsonBuf.with_capacity(256u64) }
+    wi.append(tape.commands.view_of(), 2u64)
+    tape.written.push(move wi)
+
+    // 1. Cached + pending, same header, direct fits.
+    let want = std.bytes.Bytes.new()
+    base.tape_bytes_into(tape, mut want)
+    let out = Vec.filled<u8>(want.len() + 64u64, 0u8)
+    let fb = std.bytes.Bytes.new()
+    let (n1, direct1) = base.tape_bytes_direct_or_buf(tape, mut out.view_of_mut(), mut fb)
+    assert direct1
+    std.test.assert_eq("direct1_len", "${n1}", "${want.len()}")
+    std.test.assert_eq("direct1_fb_empty", "${fb.len()}", "0")
+    std.test.assert_eq("direct1_bytes", std.text.from_utf8_lossy(out.view_of()[0u64..n1]), std.text.from_utf8_lossy(want.view_of()))
+
+    // 2. Output slice 1 byte too small -> populates fallback cleanly with exact bytes.
+    let small = Vec.filled<u8>(want.len() - 1u64, 0u8)
+    let (n2, direct2) = base.tape_bytes_direct_or_buf(tape, mut small.view_of_mut(), mut fb)
+    assert !direct2
+    std.test.assert_eq("fallback_len", "${n2}", "${want.len()}")
+    std.test.assert_eq("fallback_bytes", std.text.from_utf8_lossy(fb.view_of()), std.text.from_utf8_lossy(want.view_of()))
+
+    // 3. Header changed (epoch added) -> checksum recomputed over head+body+pending+tail.
+    let with_epoch = base.clone()
+    with_epoch.epochs.push(RecordingEpoch {
+        tick: 2u32, from: "rev1", to: "rev2", source: "game", target: "game"
+        before: "1111", after: "2222", kind: .Some("reload"), pose_mode: .Some(.Preserve)
+    })
+    let want_ep = std.bytes.Bytes.new()
+    with_epoch.tape_bytes_into(tape, mut want_ep)
+    let out_ep = Vec.filled<u8>(want_ep.len() + 64u64, 0u8)
+    let fb_ep = std.bytes.Bytes.new()
+    let (n3, direct3) = with_epoch.tape_bytes_direct_or_buf(tape, mut out_ep.view_of_mut(), mut fb_ep)
+    assert direct3
+    std.test.assert_eq("direct3_bytes", std.text.from_utf8_lossy(out_ep.view_of()[0u64..n3]), std.text.from_utf8_lossy(want_ep.view_of()))
+
+    // 4. Empty tape, direct fits.
+    let empty_tape = Tape.new()
+    let want_empty = std.bytes.Bytes.new()
+    base.tape_bytes_into(empty_tape, mut want_empty)
+    let out_empty = Vec.filled<u8>(want_empty.len(), 0u8)
+    let fb_empty = std.bytes.Bytes.new()
+    let (n4, direct4) = base.tape_bytes_direct_or_buf(empty_tape, mut out_empty.view_of_mut(), mut fb_empty)
+    assert direct4
+    std.test.assert_eq("direct4_bytes", std.text.from_utf8_lossy(out_empty.view_of()[0u64..n4]), std.text.from_utf8_lossy(want_empty.view_of()))
 }
