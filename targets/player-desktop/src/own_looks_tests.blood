@@ -1,0 +1,92 @@
+/// The materials that a project writes itself look the same in every picture of it: live, staged and in a
+/// diagnosis. Nothing shines on this project, so each material shows the colour in which its own code glows.
+namespace pe_player_desktop
+
+priv const OWN_LOOKS_SIZE: [u32; 2] = [320u32, 180u32]
+priv const OWN_GLOWS: [str; 5] = ["red: a box", "green: the ground", "blue: one piece of a model", "yellow: a box that its code cuts", "magenta: a box that its code lifts"]
+
+priv fn own_looks_project(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let box = |id: str, at: str, material: str| "{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":${at}},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,1,1.5],\"color\":\"#404040\",\"material\":\"${material}\"}}}"
+    let model = "{\"id\":\"squares\",\"name\":\"squares\",\"components\":{\"Transform\":{\"translation\":[0.6,0.5,0.5]},\"Visual\":{\"kind\":\"model\",\"asset\":\"squares\",\"materials\":{\"1\":\"paint-blue\"}}}}"
+    own_ground_project(dir, ",${box("whole", "[-3,0.5,0]", "paint")},${box("cut", "[-1,0.5,1.5]", "fence")},${box("lifted", "[-1,0.5,-1]", "lift")},${model}")?
+    let file = squares_model([])
+    let digest = pe_codec.hex_encode(std.hash.blake3(file.view_of()))
+    let glows = |color: str| "var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = ${color};\\nreturn o;"
+    let texts: [(str, str); 4] = [
+        ("material-instances/paint-blue.json", "{\"parent\":\"paint\",\"params\":{\"tone\":\"#0000ff\",\"strength\":1}}"),
+        ("materials/fence.json", "{\"blend\":\"masked\",\"params\":{\"height\":{\"kind\":\"scalar\",\"default\":0.6}},\"surface\":\"${glows("vec3f(1.0, 1.0, 0.0)")}\",\"mask\":\"return step(params.height, p.position.y);\"}"),
+        ("materials/lift.json", "{\"maxDisplacementMeters\":2,\"surface\":\"${glows("vec3f(1.0, 0.0, 1.0)")}\",\"vertex\":\"var o = oe_vertex(v);\\no.offset = vec3f(0.0, 1.5, 0.0);\\nreturn o;\"}"),
+        ("assets/squares.asset.json", "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/squares.model\",\"license\":\"Original\",\"author\":\"Engine test\",\"distribute\":true,\"bytes\":${file.len()},\"settings\":{}}"),
+    ]
+    for folder in ["assets", ".engine/blobs"] { std.sys.Fs.make_dir_all("${dir}/${folder}") catch { _ => return .Err("no folder ${folder}") } }
+    for one in texts { std.sys.Fs.write("${dir}/${one.0}", std.bytes.of_str(one.1)) catch { _ => return .Err("could not write ${one.0}") } }
+    std.sys.Fs.write("${dir}/.engine/blobs/${digest}", file) catch { _ => return .Err("could not write the model") }
+    .Ok(())
+}
+
+/// How many pixels glow in each colour of `OWN_GLOWS`. `at` gives channel `c` of pixel `i`.
+priv fn glow_counts(at: |u64, u64| -> f32) -> [u64; 5] {
+    let out = [0u64; 5]
+    for i in 0u64..OWN_LOOKS_SIZE[0u64].to_u64() * OWN_LOOKS_SIZE[1u64].to_u64() {
+        let (r, g, b) = (at(i, 0u64), at(i, 1u64), at(i, 2u64))
+        let most = pe_math.f32_max(r, pe_math.f32_max(g, b))
+        if most < 0.3f32 { continue }
+        let half = 0.5f32 * most
+        let bits = (if r > half { 1u32 } else { 0u32 }) | (if g > half { 2u32 } else { 0u32 }) | (if b > half { 4u32 } else { 0u32 })
+        let kinds: [u32; 5] = [1u32, 2u32, 4u32, 3u32, 5u32]
+        for k in 0u64..5u64 { if bits == kinds[k] { out[k] += 1u64 } }
+    }
+    out
+}
+
+priv fn glows_shown(rgba: [u8]) -> [u64; 5] { glow_counts(|i: u64, c: u64| rgba[4u64 * i + c].to_f32() / 255.0f32) }
+
+/// The same of a view of a diagnosis with sixteen bits for each number.
+priv fn glows_measured(raw: [u8]) -> [u64; 5] {
+    glow_counts(|i: u64, c: u64| pe_math.f16_to_f32((raw[8u64 * i + 2u64 * c].to_u32() | (raw[8u64 * i + 2u64 * c + 1u64].to_u32() << 8u32)).to_u16()))
+}
+
+priv fn own_live_picture(mut b: NativeGpuBackend, dir: str) -> Result<Vec<u8>, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let read = read_folder(dir)
+    for issue in read.issues { return .Err("${issue.path}: ${issue.message}") }
+    let CookedDiagScene { pack, files, .. } = gd_cook_diag_scene(dir, move read, b.texture_format(), .None)?
+    defer { art.PackFiles.close(move files) }
+    let (_, limits) = b.level(pack.project)
+    let seen = b.view_stage(move pack, mut files, OWN_LOOKS_SIZE, .Standard, limits, StillOptions { warmup: 4u32 })?
+    .Ok(move seen.rgba)
+}
+
+/// Each colour covers what it covers in the live picture. Around its edges the light of what glows may spill.
+priv fn assert_same_glows(what: str, seen: [u64; 5], live: [u64; 5]) needs { std.test.Asserts, std.sys.Stdio } {
+    for k in 0u64..5u64 {
+        std.sys.Stdio.eprintln("[own looks] ${what}, ${OWN_GLOWS[k]}: ${seen[k]} of ${live[k]}")
+        let apart = if seen[k] > live[k] { seen[k] - live[k] } else { live[k] - seen[k] }
+        std.test.assert_eq("${what}, ${OWN_GLOWS[k]}, ${seen[k]} of ${live[k]}", apart <= live[k] / 8u64 + 12u64, true)
+    }
+}
+
+test "a staged picture shows the materials that a project writes itself as the live one does" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.Threads.Live, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let dir = "/tmp/pe-test-own-staged"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        if own_looks_project(dir) is .Err(why) { std.test.assert_eq("the project", why, ""); return }
+        let b = NativeGpuBackend.open_headless(OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let live = match own_live_picture(mut b, dir) { .Ok(rgba) => glows_shown(rgba.view_of()), .Err(why) => { std.test.assert_eq("the live picture", why, ""); return } }
+        for k in 0u64..5u64 { assert live[k] > 100u64 }
+
+        let read = read_folder(dir)
+        let library: Option<world.MaterialLibrary> = .Some(move read.library)
+        let project = move read.project
+        let (picture, limits, lacks) = opening_picture(dir, project, b, .Standard, OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None, library)
+        for why in lacks { std.test.assert_eq("what the staged picture lacks", why, "") }
+        let air = pe_render.FirstAir.of(project, b.largest_binding(), false)
+        let seen = match b.view_within(picture, limits, StillOptions { warmup: 4u32 }, move air) { .Ok(one) => move one, .Err(why) => { std.test.assert_eq("the staged picture", why, ""); return } }
+        assert_same_glows("staged", glows_shown(seen.rgba.view_of()), live)
+    }
+}

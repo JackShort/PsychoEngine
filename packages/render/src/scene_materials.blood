@@ -90,16 +90,36 @@ pub fn Painter.wear_materials(mut t: Painter, mut k: Keeper, move table: GameMat
 pub fn Painter.wear_scene_materials(mut t: Painter, mut k: Keeper, move table: GameMaterialTable, l: world.MaterialLibrary, ground: str, setup: MaterialSetup, entities: [world.Entity]) fails {
     world.MaterialError, ShaderError, KeepError, pe_gpu_abi.AbiError
 } {
-    for i in 0u64..t.scene[0u64].wear.len() { t.scene[0u64].wear[i].give_back(mut k) }
-    t.scene[0u64].wear.clear()
-    if !l.programmed() { return }
-    let env = MaterialEnv { signals: t.signals, detail: t.wear.has_finer(), pictures: !(t.atlas is .None), features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(setup.notes)
+    if !l.programmed() {
+        t.undress(mut k)
+        return
+    }
     let plans = plan_materials(l, ground, [], [])?
     plan_actor_fades(mut plans, l, entities)
+    t.wear_planned(mut k, move table, move plans, setup.notes)?
+}
+
+/// Draws the pieces of a picture that stands alone with the materials that came with it. With `notes`, solid
+/// ones draw their geometry once, which the card has to be able to do.
+pub fn Painter.wear_own(mut t: Painter, mut k: Keeper, own: OwnMaterials, notes: bool) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    t.wear_planned(mut k, own.table.clone(), own.plans.clone(), notes)?
+}
+
+priv fn Painter.undress(mut t: Painter, mut k: Keeper) {
+    for i in 0u64..t.scene[0u64].wear.len() { t.scene[0u64].wear[i].give_back(mut k) }
+    t.scene[0u64].wear.clear()
+}
+
+priv fn Painter.wear_planned(mut t: Painter, mut k: Keeper, move table: GameMaterialTable, move plans: Vec<MaterialPlan>, notes: bool) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    t.undress(mut k)
+    let env = MaterialEnv { signals: t.signals, detail: t.wear.has_finer(), pictures: !(t.atlas is .None), features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(notes)
     let programs = MaterialPrograms.new(mut k, env, move plans, t.surface_overrides())?
     let starts = k.buffer(.Geometry, "where the triangles of objects start", 4096u64, gpu.BUF_STORAGE)?
+    // The path tracer reads the rows too, and may do so before the first picture.
+    let rows = MaterialRows.new(mut k)?
+    let _ = rows.send(mut k, table)?
     t.scene[0u64].wear.push(SceneMaterials {
-        table: move table, rows: MaterialRows.new(mut k)?, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
+        table: move table, rows: move rows, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
         behind: [view(0u32, t.veil), view(1u32, t.canvas.depth), sampler(2u32, t.samplers.smooth)], ranges: [], noted: []
     })
     t.ensure_thin_surfaces(mut k)?
@@ -136,27 +156,9 @@ fn Painter.ensure_thin_surfaces(mut t: Painter, mut k: Keeper) fails { KeepError
     t.scene[0u64].wear[0u64].thin.push(move made)
 }
 
-/// Sends the rows of the materials that a staged picture was painted with, for the path tracer. The table
-/// of a running scene does that by itself.
-pub fn Painter.bring_own_materials(mut t: Painter, mut k: Keeper, p: Picture) -> Result<(), str> {
-    if p.own.is_empty() { return .Ok(()) }
-    t.send_own_rows(mut k, p.own[0u64]) catch {
-        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
-        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
-        e => return .Err("the rows of the project's own materials could not be sent: ${e}")
-    }
-    .Ok(())
-}
-
-priv fn Painter.send_own_rows(mut t: Painter, mut k: Keeper, table: GameMaterialTable) fails { KeepError, pe_gpu_abi.AbiError } {
-    if t.extras.path.rows.is_empty() { t.extras.path.rows.push(MaterialRows.new(mut k)?) }
-    let _ = t.extras.path.rows[0u64].send(mut k, table)?
-}
-
-/// The rows of the project's own materials on the card, for shaders beside those of the running scene.
+/// The rows of the project's own materials on the card, for shaders beside those of the scene.
 pub fn Painter.own_rows(t: Painter) -> Result<pe_gpu_abi.Buffer, str> {
     if !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() { return .Ok(t.scene[0u64].wear[0u64].rows.buffer) }
-    if !t.extras.path.rows.is_empty() { return .Ok(t.extras.path.rows[0u64].buffer) }
     .Err("the table 'custom material params' with the values of the project's own materials is missing")
 }
 

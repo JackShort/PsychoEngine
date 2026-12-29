@@ -18,8 +18,8 @@ pub struct Staged {
     pub models: Models
     pub lamps: Vec<Lamp>
     pub tiles: Option<GroundTiles>
-    /// The rows of the project's own materials that the looks of the models name. At most one table.
-    pub own: Vec<GameMaterialTable>
+    /// The materials that the project writes itself, which the looks of the models name. At most one.
+    pub own: Vec<OwnMaterials>
     pub issues: Vec<world.Issue>
 }
 
@@ -41,8 +41,8 @@ priv struct Casting {
     known: pe_codec.SortedMap<u32>
     /// The surfaces and materials of the project
     book: MaterialBook
-    /// The rows of those that it writes itself. At most one table.
-    own: Vec<GameMaterialTable> = []
+    /// Those that it writes itself. At most one.
+    own: Vec<OwnMaterials> = []
     /// What a script laid over the materials of the actor whose look this is
     laid: MaterialDress = MaterialDress {}
     slabs: SlabRows
@@ -145,7 +145,12 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
     let OpeningView { lens, now, seen } = OpeningView.of(p, width, height, selected)
     let lamps = Vec.new<Lamp>()
     let moves = match sample { .Some(a) => MaterialMoves.of(a.runtime, alpha), .None => MaterialMoves {} }
-    let own = if materials is .Some(l) { own_rows(p, l, binding, moves) } else { own_rows(p, library.materials, binding, moves) }
+    let made = if materials is .Some(l) { try own_materials(p, l, binding, moves) } else { try own_materials(p, library.materials, binding, moves) }
+    let (own, refused) = (Vec.new<OwnMaterials>(), Option<str>.None)
+    match move made {
+        .Ok(all) => { own = move all }
+        .Err(.Wrong { message }) => { refused = .Some(move message) }
+    }
     let book = material_book(p, library, materials, mut own)
     // How fine a model is depends on where it is seen from.
     let c = Casting {
@@ -159,9 +164,7 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
         })
         .None => .None
     }
-    if t.surfaces is .Some(s) && c.book.material(s.ground.material) is .Some(k) {
-        if k.material.programmable { c.lacks("game.terrain.surfaces.ground.material", "the program of this material is not drawn yet") }
-    }
+    if refused is .Some(why) { c.lacks("materials", why) }
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
         if e.light is .Some(light) {
@@ -219,12 +222,6 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, su
 
 fn Casting.lacks(mut c: Casting, path: str, message: str) {
     c.issues.push(world.Issue { path: path.clone(), message: message.clone() })
-}
-
-/// The same once, however many pieces lack it.
-fn Casting.lacks_once(mut c: Casting, path: str, message: str) {
-    for i in 0u64..c.issues.len() { if c.issues[i].path == path && c.issues[i].message == message { return } }
-    c.lacks(path, message)
 }
 
 /// The finite terrain path includes mountains, rocks, ground cover and the
@@ -327,14 +324,13 @@ priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Fi
     // A name that the project does not have was an issue when it was read.
     let from = match c.book.piece_from(v, i, called, asks) { .Ok(one) => one, .Err(_) => PieceFrom {} }
     let material: Option<PieceMaterial> = match from.known { .Some(k) => .Some(k.material), .None => .None }
-    if material is .Some(m) { if m.programmable { c.lacks_once(path, "the program of its material is not drawn yet") } }
     let surface: Option<SurfaceLook> = match v.material { .Some(id) => c.book.surface(id), .None => .None }
     let ask = PaintAsk { part: PartFinish.of(v, at.opacity, surface, .None), slots: slots.to_vec(), material }
     if from.known is .Some(k) { ask.program = k.program }
     if !c.laid.current.is_empty() {
         ask.over = WornSlots.of(c.laid.current[0u64], c.book).at(i, called)
         if ask.program is .Some(row) && !c.own.is_empty() {
-            ask.program = .Some(actor_row(mut c.own[0u64], c.book, row, piece_values(c.laid.current[0u64], i, called)))
+            ask.program = .Some(actor_row(mut c.own[0u64].table, c.book, row, piece_values(c.laid.current[0u64], i, called)))
         }
     }
     let (paint, gives) = paint_piece(ask, own, own, c.book.tables, mut c.slabs)
@@ -347,8 +343,9 @@ priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Fi
         wetness: wear.wetness ?? paint.wetness
         shading: paint.bits, slab: if paint.slab == 0u32 { .None } else { .Some(c.slabs.rows[(paint.slab >> 8u32).to_u64()]) }
         program: SurfaceProgram.all()[paint.program.to_u64()], texture: paint.texture ?? NO_TEXTURE, mean: paint.mean, proxy_albedo: gives.proxy_albedo, glow_map: paint.glow_map, glow_mean: gives.glow_mean
-        repeat: paint.repeat, uv: pe_math.Vec4.from_array(paint.uv), custom: paint.custom, cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32, decals: at.decals, blend: paint.blend
+        repeat: paint.repeat, uv: pe_math.Vec4.from_array(paint.uv), cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32, decals: at.decals, blend: paint.blend
         transmission: paint.transmission, weight: paint.weight, lobe: paint.lobe, glass: (own.shading ?? world.Shading {}).transmission() > 0.0f32
+        custom: paint.custom, params: paint.params, masked_blend: paint.masked_blend, deferred: paint.deferred, displaces: paint.displaces, swells: paint.swells
     }
     Worn { look, casts: at.casts && !paint.shadowless, unseen: look.opacity <= 0.0f32 || look.cutoff > 1.0f32, sheer: gives.sheer }
 }
@@ -364,14 +361,13 @@ priv fn surface_layer(p: world.Project, id: str) -> u32 {
     world.NO_SURFACE_LAYER
 }
 
-/// The rows of the materials that the project writes itself, if it has any.
-priv fn own_rows(p: world.Project, l: world.MaterialLibrary, binding: u64, moves: MaterialMoves) -> Vec<GameMaterialTable> {
-    if !l.programmed() { return [] }
-    [GameMaterialTable.of_scene(l, p.game.terrain_or_default(), binding, moves, |id: str| surface_layer(p, id))]
+/// Those that the project writes itself, if there are any.
+priv fn own_materials(p: world.Project, l: world.MaterialLibrary, binding: u64, moves: MaterialMoves) -> Vec<OwnMaterials> fails { world.MaterialError } {
+    OwnMaterials.of(l, p.game.terrain_or_default(), binding, moves, |id: str| surface_layer(p, id))?
 }
 
-/// The surfaces and materials that looks can name. `own` are the rows of those that the project writes itself.
-priv fn material_book(p: world.Project, library: Library, materials: Option<world.MaterialLibrary>, mut own: Vec<GameMaterialTable>) -> MaterialBook {
+/// The surfaces and materials that looks can name. `own` are those that the project writes itself.
+priv fn material_book(p: world.Project, library: Library, materials: Option<world.MaterialLibrary>, mut own: Vec<OwnMaterials>) -> MaterialBook {
     let b = MaterialBook.of([])
     for i in 0u64..p.assets.len() {
         let .Some(a) = p.assets.val_at_view(i) else { continue }
@@ -383,7 +379,7 @@ priv fn material_book(p: world.Project, library: Library, materials: Option<worl
     // all resolve against the same library as its shader and raster passes.
     if !own.is_empty() {
         let layer = |id: str| surface_layer(p, id)
-        if materials is .Some(l) { own[0u64].teach(l, mut b, layer) } else { own[0u64].teach(library.materials, mut b, layer) }
+        if materials is .Some(l) { own[0u64].table.teach(l, mut b, layer) } else { own[0u64].table.teach(library.materials, mut b, layer) }
     } else if materials is .Some(l) { b.know_all(l) } else { b.know_all(library.materials) }
     for i in 0u64..library.models.len() {
         let .Some(m) = library.models.val_at_view(i) else { continue }
@@ -553,7 +549,7 @@ pub fn append_traced_cells(mut picture: Picture, p: world.Project, library: Libr
             if e.visual is .Some(v) { remember_cell_mesh(mut by_mesh, v) }
         }
     }
-    let own = std.mem.replace(mut picture.own, Vec.new<GameMaterialTable>())
+    let own = std.mem.replace(mut picture.own, Vec.new<OwnMaterials>())
     let book = material_book(p, library, materials, mut own)
     let c = Casting {
         models: std.mem.replace(mut picture.models, Models.none())
