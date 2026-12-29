@@ -2270,6 +2270,81 @@ pub const SCRIPT_QUERIES: [str; 14] = [
     "queue", "events", "page", "density", "crossing", "population", "pedestrians",
 ]
 
+/// Extended ZoneGraph + Exact ORCA + 50k LOD command dispatcher operating on `CrowdsWorldTables`
+/// (keeps `SCRIPT_COMMANDS` / `SCRIPT_QUERIES` and `PECR` v1 snapshot format 100% bit-exact!).
+pub fn crowds_try_zone_orca_command(
+    mut zg: ZoneGraph,
+    mut lod: CrowdLodWorld,
+    mut orca_params: OrcaParams,
+    mut orca_enabled: bool,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> Option<std.json.Value> fails { CrowdsError } {
+    if method == "zoneLane" {
+        let ack = zg.add_lane_json(args)?
+        return .Some(ack_to_json(ack, tick))
+    }
+    if method == "zoneCorridor" {
+        let ack = zg.add_corridor_json(args)?
+        return .Some(ack_to_json(ack, tick))
+    }
+    if method == "zoneMerge" {
+        let ack = zg.add_merge_json(args)?
+        return .Some(ack_to_json(ack, tick))
+    }
+    if method == "orcaConfig" {
+        orca_enabled = arg_bool(args, "enabled", true)?
+        orca_params.time_horizon = arg_f32(args, "timeHorizon", .Some(orca_params.time_horizon), 0.1f32, 30.0f32)?
+        orca_params.time_horizon_obst = arg_f32(args, "timeHorizonObst", .Some(orca_params.time_horizon_obst), 0.1f32, 30.0f32)?
+        orca_params.max_neighbors = arg_u32(args, "maxNeighbors", .Some(orca_params.max_neighbors), 1u32, 24u32)?
+        orca_params.neighbor_dist = arg_f32(args, "neighborDist", .Some(orca_params.neighbor_dist), 0.5f32, 50.0f32)?
+        orca_params.symmetry_bias = arg_f32(args, "symmetryBias", .Some(orca_params.symmetry_bias), 0.0f32, 0.25f32)?
+        orca_params.enabled_3d = arg_bool(args, "enabled3d", orca_params.enabled_3d)?
+        lod.orca_params = orca_params
+        return .Some(ack_to_json(ack_ok(if orca_enabled { 1u32 } else { 0u32 }), tick))
+    }
+    if method == "crowdLodSpawn" {
+        let count = arg_u32(args, "count", .Some(100u32), 1u32, 200_000u32)?.to_u64()
+        let radius = arg_f32(args, "radius", .Some(0.3f32), 0.08f32, 3.0f32)?
+        let speed = arg_vec2(args, "speed", .Some([1.2f32, 1.8f32]), 0.1f32, 15.0f32)?
+        let seed = arg_u32(args, "seed", .Some(73u32), 0u32, U32_MAX)?
+        let added = lod.spawn_on_zone_graph(zg, count, radius, speed[0u64], speed[1u64], seed)
+        return .Some(ack_to_json(ack_ok(added.to_u32()), tick))
+    }
+    if method == "crowdLodFocus" {
+        lod.lod_cfg.focus = arg_vec3(args, "focus", .Some(lod.lod_cfg.focus), -100_000.0f32, 100_000.0f32)?
+        lod.lod_cfg.tier0_radius = arg_f32(args, "tier0Radius", .Some(lod.lod_cfg.tier0_radius), 1.0f32, 5000.0f32)?
+        lod.lod_cfg.tier1_radius = arg_f32(args, "tier1Radius", .Some(lod.lod_cfg.tier1_radius), 2.0f32, 20_000.0f32)?
+        lod.lod_cfg.hysteresis = arg_f32(args, "hysteresis", .Some(lod.lod_cfg.hysteresis), 0.0f32, 100.0f32)?
+        lod.lod_cfg.tier0_budget = arg_u32(args, "tier0Budget", .Some(lod.lod_cfg.tier0_budget), 1u32, 50_000u32)?
+        return .Some(ack_to_json(ack_ok(lod.agents.len().to_u32()), tick))
+    }
+    .None
+}
+
+/// Extended ZoneGraph + 50k LOD read-only query dispatcher.
+pub fn crowds_try_zone_orca_query(
+    zg: ZoneGraph,
+    lod: CrowdLodWorld,
+    method: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> fails { CrowdsError } {
+    if method == "zoneSample" {
+        let lane = arg_u32(args, "lane", .Some(1u32), 1u32, U32_MAX)?
+        let dist = arg_f32(args, "distance", .Some(0.0f32), -100_000.0f32, 100_000.0f32)?
+        let lat = arg_f32(args, "lateral", .Some(0.0f32), -1000.0f32, 1000.0f32)?
+        return .Some(zg.query_lane_json(lane, dist, lat))
+    }
+    if method == "zoneGraph" {
+        return .Some(zg.query_summary_json())
+    }
+    if method == "crowdLod" {
+        return .Some(lod.query_summary_json())
+    }
+    .None
+}
+
 // ============================================================================
 // `CrowdsSimPlugin`: `pe_plugin.SimPlugin<CrowdsState>` Implementation
 // ============================================================================

@@ -522,3 +522,62 @@ test "crowds_world_probe_is_safe_returns_false_on_none_floor_and_live_query_pari
     assert live_q.contains("\"crossing\":{")
     assert live_q.contains("\"surface\":{")
 }
+
+// ============================================================================
+// 5. UE6-T3-C: WorldPlugin ZoneGraph + ORCA + 50k LOD O(1) `without_tables` Guard
+// ============================================================================
+
+test "crowds_world_plugin_zonegraph_orca_50k_o1_without_tables_guard" {
+    let crowds_cfg = "{\"active\":true,\"orca\":{\"enabled\":true,\"timeHorizon\":2.0},\"groups\":[{\"group\":1,\"style\":1,\"limits\":[2.5,8.0,6.0,0.1]}]}"
+    let e_m1 = ",{\"id\":\"z1\",\"name\":\"z1\",\"components\":{\"Transform\":{\"translation\":[-2,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":1}}}}"
+    let e_m2 = ",{\"id\":\"z2\",\"name\":\"z2\",\"components\":{\"Transform\":{\"translation\":[2,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":2,\"group\":1,\"slot\":2}}}}"
+    let p = build_trio_project("{\"crowds\":${crowds_cfg}}", "", "{\"form\":\"flat\"}", "${e_m1}${e_m2}")
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 19u32) else {
+        assert false; return
+    }
+
+    // Author curved ZoneGraph lane + corridor + spawn 500 agents via live plugin commands!
+    let lane_cmd = "{\"lane\":1,\"mode\":\"catmullRom\",\"closed\":true,\"knots\":[[0,0,0],[20,0,10],[0,0,20],[-20,0,10]]}"
+    assert run.state.play.wish_plugin("world", "zl1", "crowds", "zoneLane", lane_cmd) is .Ok(_)
+    assert run.state.play.wish_plugin("world", "zc1", "crowds", "zoneCorridor", "{\"corridor\":1,\"lane\":1,\"subLanes\":4,\"laneWidth\":1.2}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "zs1", "crowds", "crowdLodSpawn", "{\"count\":500,\"radius\":0.3,\"speed\":[1.2,1.8]}") is .Ok(_)
+    assert run.step_n(5u32) is .Ok(_)
+
+    let at5 = world.PluginTick.at(5u32, 19u32, -10.0f32)
+    let flat_t = world.Terrain.flat(0.0f32)
+    let .Ok(zg_q) = world.PluginSet.query(run.plugins, "crowds", "zoneGraph", "{}", at5, flat_t, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    assert zg_q.contains("\"lanes\":1") && zg_q.contains("\"corridors\":1")
+
+    let .Ok(samp_q) = world.PluginSet.query(run.plugins, "crowds", "zoneSample", "{\"lane\":1,\"distance\":10.0,\"lateral\":0.5}", at5, flat_t, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    assert samp_q.contains("\"found\":true")
+
+    let .Ok(lod_q) = world.PluginSet.query(run.plugins, "crowds", "crowdLod", "{}", at5, flat_t, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    assert lod_q.contains("\"total\":500")
+
+    // Verify STRICT O(1) `without_tables` + `take_tables` allocations with 500 vs 50,000 LOD agents!
+    let .Some(st) = run.plugins.crowds.take() else { assert false; return }
+    assert st.tables.orca_enabled && st.tables.lod_world.agents.len() == 500u64
+
+    let a0 = std.perf.heap_allocs()
+    let .Some(step_small) = world.PluginServices.without_tables(st) else { assert false; return }
+    world.PluginServices.take_tables(mut step_small, mut st)
+    let allocs_500 = std.perf.heap_allocs() - a0
+    world.PluginServices.take_tables(mut st, mut step_small)
+
+    // Scale `tables.lod_world` up 100x to 50,000 agents -> `without_tables + take_tables` MUST stay O(1)!
+    let _ = st.tables.lod_world.spawn_on_zone_graph(st.tables.zone_graph, 49_500u64, 0.3f32, 1.2f32, 1.8f32, 99u32)
+    assert st.tables.lod_world.agents.len() == 50_000u64
+
+    let a1 = std.perf.heap_allocs()
+    let .Some(step_50k) = world.PluginServices.without_tables(st) else { assert false; return }
+    world.PluginServices.take_tables(mut step_50k, mut st)
+    let allocs_50k = std.perf.heap_allocs() - a1
+    assert step_50k.tables.lod_world.agents.len() == 50_000u64
+    std.test.assert_eq("50k ZoneGraph+ORCA without_tables+take_tables O(1) allocs", allocs_500, allocs_50k)
+}

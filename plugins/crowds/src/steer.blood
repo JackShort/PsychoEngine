@@ -1729,3 +1729,51 @@ pub fn steer_rebuild_gpu_only(mut state: CrowdsState) {
     state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
     state.rebuild_gpu_district()
 }
+
+/// Applies exact 2D/3D Van den Berg ORCA velocity-obstacle solving (`steer_orca_spatial_grid`)
+/// over all active members in `state` in parallel via `std.sync.SimPool` (`1T == 2T == 4T` bit-exact!),
+/// replacing heuristic repulsion with exact LP2/LP3 collision-free velocities when ORCA is enabled.
+@deterministic
+pub fn steer_refine_requests_orca_simpool(mut state: CrowdsState, params: OrcaParams) {
+    let n = state.ids.len()
+    if n == 0u64 { return }
+    let ids_v = state.ids.view_of()
+    let members_v = state.members.view_of()
+    let groups_v = state.groups.view_of()
+    let grid_v = state.grid
+    let threads = std.sync.SimPool.configured_threads()
+    let chunk = if threads > 1u64 && n >= 64u64 {
+        let b = (n + threads - 1u64) / threads
+        if b > 16u64 { b } else { 16u64 }
+    } else {
+        n
+    }
+    let packed = Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    std.sync.SimPool.par_chunks_mut<[f32; 4]>(
+        mut packed.items.slice_mut(0u64, n),
+        chunk,
+        |ci: u64, mut dst: [[f32; 4]]| {
+            let base = ci * chunk
+            for li in 0u64..dst.len() {
+                let id = ids_v[base + li].to_u64()
+                let m = members_v[id]
+                if m.enabled == 0u32 || m.group == 0u32 || m.owner == 2u32 {
+                    dst[li] = [m.request[0u64], m.request[1u64], m.request[2u64], 0.0f32]
+                    continue
+                }
+                let g = groups_v[m.group.to_u64()]
+                let (v, conf) = steer_orca_spatial_grid(grid_v, id, m.near, g, m.wish, params)
+                dst[li] = [v[0u64], v[1u64], v[2u64], conf.to_f32()]
+            }
+        },
+    )
+    for k in 0u64..n {
+        let id = state.ids[k].to_u64()
+        if state.members[id].enabled == 0u32 || state.members[id].group == 0u32 || state.members[id].owner == 2u32 { continue }
+        let r = packed[k]
+        let next = canon_v3([r[0u64], r[1u64], r[2u64]])
+        state.members[id].request = next
+        state.members[id].correction = canon_v3(v_sub(next, state.members[id].wish))
+        state.members[id].conflicts = state.members[id].conflicts + r[3u64].to_u32()
+    }
+}

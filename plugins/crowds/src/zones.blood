@@ -1,0 +1,1220 @@
+/// `ZoneGraph`: Cubic Hermite & Catmull-Rom curved spline lanes (`ZoneLane`), uniform
+/// arc-length LUT parameterization for O(1) constant-speed traversal, multi-lane corridors
+/// with smooth lane-change offsets (`ZoneCorridor`), deterministic conflict-free intersection/merge
+/// reservation slots (`MergeZone`), floating-origin `shift`, and JSON authoring/query wiring.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32 clean).
+namespace pe_crowds
+
+pub const ZONE_SPLINE_HERMITE: u32 = 0u32
+pub const ZONE_SPLINE_CATMULL_ROM: u32 = 1u32
+pub const ZONE_DEFAULT_LUT_SUBSTEPS: u32 = 32u32
+pub const ZONE_DEFAULT_DENSITY_BINS: u32 = 32u32
+
+// ============================================================================
+// Compact `@derive(Copy)` Value Structs (All Strictly < 104 B!)
+// ============================================================================
+
+/// Spline control knot (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct SplineKnot {
+    pub pos: [f32; 3]
+    pub tangent: [f32; 3]
+    pub width: f32
+    pub speed_limit: f32
+}
+
+@deterministic
+pub fn SplineKnot.new(pos: [f32; 3], tangent: [f32; 3], width: f32, speed_limit: f32) -> SplineKnot {
+    SplineKnot {
+        pos: canon_v3(pos)
+        tangent: canon_v3(tangent)
+        width: pe_math.f32_max(width, 0.2f32)
+        speed_limit: pe_math.f32_max(speed_limit, 0.1f32)
+    }
+}
+
+/// Evaluated point & orthonormal frame along a curved `ZoneLane` (48 bytes).
+@derive(Copy, Eq, Show)
+pub struct LaneSample {
+    pub pos: [f32; 3]
+    pub tangent: [f32; 3]
+    pub right: [f32; 3]
+    pub width: f32
+    pub speed_limit: f32
+    pub s: f32
+}
+
+@deterministic
+pub fn LaneSample.zero() -> LaneSample {
+    LaneSample {
+        pos: ZERO, tangent: Z_AXIS, right: [1.0f32, 0.0f32, 0.0f32]
+        width: 1.0f32, speed_limit: 1.5f32, s: 0.0f32
+    }
+}
+
+/// Incoming branch connecting a curved `ZoneLane` into a `MergeZone` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct MergeBranch {
+    pub lane_id: u32
+    pub trigger_s: f32
+    pub stop_s: f32
+    pub exit_s: f32
+    pub priority: u32
+    pub next_lane_id: u32
+    pub next_entry_s: f32
+    pub open: u32
+}
+
+@deterministic
+pub fn MergeBranch.default() -> MergeBranch {
+    MergeBranch {
+        lane_id: 0u32, trigger_s: 0.0f32, stop_s: 0.0f32, exit_s: 0.0f32
+        priority: 1u32, next_lane_id: 0u32, next_entry_s: 0.0f32, open: 1u32
+    }
+}
+
+/// Deterministic merge reservation bid submitted by an agent approaching a `MergeZone` (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct MergeBid {
+    pub agent_id: u32
+    pub branch_idx: u32
+    pub priority: u32
+    pub wait_ticks: u32
+    pub dist_to_stop: f32
+    pub inside: u32
+}
+
+/// Compact `@derive(Copy)` flat lane descriptor (36 bytes < 104 B) for zero-allocation O(1)
+/// parallel LUT sampling across 50,000+ agents on `SimPool`.
+@derive(Copy, Eq, Show)
+pub struct FlatLaneMeta {
+    pub id: u32
+    pub lut_offset: u32
+    pub lut_count: u32
+    pub closed: u32
+    pub next_lane_id: u32
+    pub total_length: f32
+    pub inv_ds: f32
+    pub lc_rate: f32
+    pub sub_lanes_and_cap: u32 // low 16 bits: sub_lane_count, high 16 bits: density_cap * 100
+}
+
+@deterministic
+@inline
+pub fn flat_sample_lane(
+    meta: FlatLaneMeta,
+    lut_pos: [[f32; 3]],
+    lut_tan: [[f32; 3]],
+    lut_right: [[f32; 3]],
+    lut_speed: [f32],
+    s_in: f32,
+    lateral_offset: f32,
+) -> LaneSample {
+    if meta.lut_count < 2u32 || meta.total_length <= 1.0e-6f32 {
+        return LaneSample.zero()
+    }
+    let s = if meta.closed != 0u32 {
+        let m = s_in - std.f32.floor(s_in / meta.total_length) * meta.total_length
+        if m < 0.0f32 { m + meta.total_length } else if m >= meta.total_length { 0.0f32 } else { m }
+    } else {
+        pe_math.f32_clamp(s_in, 0.0f32, meta.total_length)
+    }
+    let f = s * meta.inv_ds
+    let last_i = (meta.lut_count - 1u32).to_u64()
+    let i0_raw = std.f32.floor(f).to_u64()
+    let i0_loc = if i0_raw >= last_i { last_i - 1u64 } else { i0_raw }
+    let i0 = meta.lut_offset.to_u64() + i0_loc
+    let i1 = i0 + 1u64
+    let a = pe_math.f32_clamp(f - i0_loc.to_f32(), 0.0f32, 1.0f32)
+    let oma = 1.0f32 - a
+
+    let p0 = lut_pos[i0]; let p1 = lut_pos[i1]
+    let t0 = lut_tan[i0]; let t1 = lut_tan[i1]
+    let r0 = lut_right[i0]; let r1 = lut_right[i1]
+    let tx = t0[0u64] * oma + t1[0u64] * a
+    let ty = t0[1u64] * oma + t1[1u64] * a
+    let tz = t0[2u64] * oma + t1[2u64] * a
+    let tl2 = tx * tx + ty * ty + tz * tz
+    let tinv = if tl2 > 1.0e-12f32 { 1.0f32 / sqrt_f32(tl2) } else { 1.0f32 }
+    let tan: [f32; 3] = [canon_f32(tx * tinv), canon_f32(ty * tinv), canon_f32(tz * tinv)]
+
+    let rx = r0[0u64] * oma + r1[0u64] * a
+    let rz = r0[2u64] * oma + r1[2u64] * a
+    let rl2 = rx * rx + rz * rz
+    let rinv = if rl2 > 1.0e-12f32 { 1.0f32 / sqrt_f32(rl2) } else { 1.0f32 }
+    let rgt: [f32; 3] = [canon_f32(rx * rinv), 0.0f32, canon_f32(rz * rinv)]
+
+    let pos: [f32; 3] = [
+        canon_f32(p0[0u64] * oma + p1[0u64] * a + rgt[0u64] * lateral_offset),
+        canon_f32(p0[1u64] * oma + p1[1u64] * a),
+        canon_f32(p0[2u64] * oma + p1[2u64] * a + rgt[2u64] * lateral_offset),
+    ]
+    let speed_limit = lut_speed[i0] * oma + lut_speed[i1] * a
+    LaneSample { pos, tangent: tan, right: rgt, width: 1.0f32, speed_limit, s }
+}
+
+/// Multi-lane corridor descriptor over a curved `ZoneLane` spine (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct ZoneCorridor {
+    pub id: u32
+    pub lane_id: u32
+    pub sub_lane_count: u32
+    pub lane_width: f32
+    pub bidirectional: u32
+    pub lane_change_rate: f32
+    pub density_cap: f32
+    pub flags: u32
+}
+
+@deterministic
+pub fn ZoneCorridor.default() -> ZoneCorridor {
+    ZoneCorridor {
+        id: 0u32, lane_id: 0u32, sub_lane_count: 1u32, lane_width: 1.2f32
+        bidirectional: 0u32, lane_change_rate: 1.4f32, density_cap: 1.5f32, flags: 0u32
+    }
+}
+
+// ============================================================================
+// Cubic Hermite & Catmull-Rom Curved Spline Lane (`ZoneLane`) + Uniform Arc-Length LUT
+// ============================================================================
+
+/// Curved spline lane with baked fine cumulative arc-length table AND uniform O(1) arc-length LUT.
+pub struct ZoneLane {
+    pub id: u32
+    pub mode: u32
+    pub closed: bool
+    pub tension: f32
+    pub tags: u32
+    pub next_lane_id: u32
+    pub knots: Vec<SplineKnot>
+    /// Fine cumulative arc lengths (`seg_count * substeps + 1` entries) for exact inverse lookup.
+    pub substeps: u32
+    pub cum_s: Vec<f32>
+    pub total_length: f32
+    /// Uniform arc-length LUT (`lut_count` evenly spaced points at `s_k = k * ds`) for O(1) sampling!
+    pub lut_count: u32
+    pub inv_ds: f32
+    pub lut_pos: Vec<[f32; 3]>
+    pub lut_tan: Vec<[f32; 3]>
+    pub lut_right: Vec<[f32; 3]>
+    pub lut_width: Vec<f32>
+    pub lut_speed: Vec<f32>
+}
+
+pub fn ZoneLane.empty(id: u32) -> ZoneLane {
+    ZoneLane {
+        id
+        mode: ZONE_SPLINE_CATMULL_ROM
+        closed: false
+        tension: 0.5f32
+        tags: 0u32
+        next_lane_id: 0u32
+        knots: Vec.new<SplineKnot>()
+        substeps: ZONE_DEFAULT_LUT_SUBSTEPS
+        cum_s: Vec.new<f32>()
+        total_length: 0.0f32
+        lut_count: 0u32
+        inv_ds: 0.0f32
+        lut_pos: Vec.new<[f32; 3]>()
+        lut_tan: Vec.new<[f32; 3]>()
+        lut_right: Vec.new<[f32; 3]>()
+        lut_width: Vec.new<f32>()
+        lut_speed: Vec.new<f32>()
+    }
+}
+
+pub fn ZoneLane.clone_lane(l: ZoneLane) -> ZoneLane {
+    let knots = Vec.with_capacity<SplineKnot>(l.knots.len()); knots.append_copy(l.knots)
+    let cum_s = Vec.with_capacity<f32>(l.cum_s.len()); cum_s.append_copy(l.cum_s)
+    let lut_pos = Vec.with_capacity<[f32; 3]>(l.lut_pos.len()); lut_pos.append_copy(l.lut_pos)
+    let lut_tan = Vec.with_capacity<[f32; 3]>(l.lut_tan.len()); lut_tan.append_copy(l.lut_tan)
+    let lut_right = Vec.with_capacity<[f32; 3]>(l.lut_right.len()); lut_right.append_copy(l.lut_right)
+    let lut_width = Vec.with_capacity<f32>(l.lut_width.len()); lut_width.append_copy(l.lut_width)
+    let lut_speed = Vec.with_capacity<f32>(l.lut_speed.len()); lut_speed.append_copy(l.lut_speed)
+    ZoneLane {
+        id: l.id, mode: l.mode, closed: l.closed, tension: l.tension, tags: l.tags
+        next_lane_id: l.next_lane_id, knots: move knots, substeps: l.substeps
+        cum_s: move cum_s, total_length: l.total_length, lut_count: l.lut_count, inv_ds: l.inv_ds
+        lut_pos: move lut_pos, lut_tan: move lut_tan, lut_right: move lut_right
+        lut_width: move lut_width, lut_speed: move lut_speed
+    }
+}
+
+/// Builds a horizontal right-hand lateral vector perpendicular to unit tangent `t`.
+@deterministic
+@inline
+pub fn zone_right_of(t: [f32; 3]) -> [f32; 3] {
+    let r = [t[2u64], 0.0f32, -t[0u64]]
+    let len2 = r[0u64] * r[0u64] + r[2u64] * r[2u64]
+    if len2 > 1.0e-8f32 {
+        let inv = 1.0f32 / sqrt_f32(len2)
+        canon_v3([r[0u64] * inv, 0.0f32, r[2u64] * inv])
+    } else {
+        [1.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Evaluates cubic Hermite position & first derivative at parameter `u in [0, 1]`.
+@deterministic
+@inline
+pub fn eval_cubic_hermite(
+    p0: [f32; 3],
+    m0: [f32; 3],
+    p1: [f32; 3],
+    m1: [f32; 3],
+    u: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+    let h10 = u3 - 2.0f32 * u2 + u
+    let h01 = -2.0f32 * u3 + 3.0f32 * u2
+    let h11 = u3 - u2
+
+    let dh00 = 6.0f32 * u2 - 6.0f32 * u
+    let dh10 = 3.0f32 * u2 - 4.0f32 * u + 1.0f32
+    let dh01 = -6.0f32 * u2 + 6.0f32 * u
+    let dh11 = 3.0f32 * u2 - 2.0f32 * u
+
+    let pos: [f32; 3] = [
+        h00 * p0[0u64] + h10 * m0[0u64] + h01 * p1[0u64] + h11 * m1[0u64],
+        h00 * p0[1u64] + h10 * m0[1u64] + h01 * p1[1u64] + h11 * m1[1u64],
+        h00 * p0[2u64] + h10 * m0[2u64] + h01 * p1[2u64] + h11 * m1[2u64],
+    ]
+    let deriv: [f32; 3] = [
+        dh00 * p0[0u64] + dh10 * m0[0u64] + dh01 * p1[0u64] + dh11 * m1[0u64],
+        dh00 * p0[1u64] + dh10 * m0[1u64] + dh01 * p1[1u64] + dh11 * m1[1u64],
+        dh00 * p0[2u64] + dh10 * m0[2u64] + dh01 * p1[2u64] + dh11 * m1[2u64],
+    ]
+    (canon_v3(pos), canon_v3(deriv))
+}
+
+@deterministic
+@inline
+pub fn ZoneLane.segment_count(l: ZoneLane) -> u64 {
+    let n = l.knots.len()
+    if n < 2u64 { return 0u64 }
+    if l.closed { n } else { n - 1u64 }
+}
+
+/// Evaluates exact cubic Hermite segment `seg` at local `u in [0, 1]`.
+@deterministic
+pub fn ZoneLane.eval_segment(l: ZoneLane, seg: u64, u_in: f32) -> ([f32; 3], [f32; 3], f32, f32) {
+    let n = l.knots.len()
+    if n == 0u64 { return (ZERO, Z_AXIS, 1.0f32, 1.5f32) }
+    if n == 1u64 { return (l.knots[0u64].pos, Z_AXIS, l.knots[0u64].width, l.knots[0u64].speed_limit) }
+    let u = pe_math.f32_clamp(u_in, 0.0f32, 1.0f32)
+    let i0 = seg % n
+    let i1 = (seg + 1u64) % n
+    let k0 = l.knots[i0]
+    let k1 = l.knots[i1]
+    let (pos, deriv) = eval_cubic_hermite(k0.pos, k0.tangent, k1.pos, k1.tangent, u)
+    let dlen = v_length(deriv)
+    let tan = if dlen > 1.0e-6f32 {
+        v_mul(deriv, 1.0f32 / dlen)
+    } else {
+        let chord = v_sub(k1.pos, k0.pos)
+        if v_length(chord) > 1.0e-6f32 { v_unit(chord) } else { Z_AXIS }
+    }
+    let width = k0.width + (k1.width - k0.width) * u
+    let spd = k0.speed_limit + (k1.speed_limit - k0.speed_limit) * u
+    (pos, canon_v3(tan), width, spd)
+}
+
+/// Auto-derives smooth C1 Catmull-Rom tangents when `mode == ZONE_SPLINE_CATMULL_ROM`,
+/// then integrates cumulative arc length and bakes the uniform O(1) arc-length LUT.
+@deterministic
+pub fn ZoneLane.bake(mut l: ZoneLane, substeps_in: u32) {
+    let n = l.knots.len()
+    l.cum_s.clear()
+    l.lut_pos.clear()
+    l.lut_tan.clear()
+    l.lut_right.clear()
+    l.lut_width.clear()
+    l.lut_speed.clear()
+    l.total_length = 0.0f32
+    l.lut_count = 0u32
+    l.inv_ds = 0.0f32
+    if n < 2u64 { return }
+
+    // 1. Derive Catmull-Rom tangents if requested (smooth C1 continuity across all knots!)
+    if l.mode == ZONE_SPLINE_CATMULL_ROM {
+        let ten = pe_math.f32_clamp(l.tension, 0.05f32, 1.0f32)
+        let tans = Vec.with_capacity<[f32; 3]>(n)
+        for i in 0u64..n {
+            let prev = if i == 0u64 {
+                if l.closed { l.knots[n - 1u64].pos } else { l.knots[0u64].pos }
+            } else {
+                l.knots[i - 1u64].pos
+            }
+            let next = if i + 1u64 == n {
+                if l.closed { l.knots[0u64].pos } else { l.knots[n - 1u64].pos }
+            } else {
+                l.knots[i + 1u64].pos
+            }
+            let raw_t = if !l.closed && (i == 0u64 || i + 1u64 == n) {
+                v_mul(v_sub(next, prev), ten * 2.0f32)
+            } else {
+                v_mul(v_sub(next, prev), ten)
+            }
+            tans.push(canon_v3(raw_t))
+        }
+        for i in 0u64..n { l.knots[i].tangent = tans[i] }
+    }
+
+    // 2. Integrate fine cumulative arc-length table across all segments.
+    let substeps = u32_max(substeps_in, 8u32)
+    l.substeps = substeps
+    let segs = l.segment_count()
+    let total_steps = segs * substeps.to_u64()
+    l.cum_s = Vec.with_capacity<f32>(total_steps + 1u64)
+    l.cum_s.push(0.0f32)
+
+    let acc_s: f32 = 0.0f32
+    let (prev_p, _, _, _) = l.eval_segment(0u64, 0.0f32)
+    let inv_sub = 1.0f32 / substeps.to_f32()
+    for seg in 0u64..segs {
+        for k in 1u32..(substeps + 1u32) {
+            let u = k.to_f32() * inv_sub
+            let (cur_p, _, _, _) = l.eval_segment(seg, u)
+            acc_s = acc_s + v_length(v_sub(cur_p, prev_p))
+            l.cum_s.push(acc_s)
+            prev_p = cur_p
+        }
+    }
+    l.total_length = acc_s
+    if acc_s <= 1.0e-6f32 { return }
+
+    // 3. Resample into uniform arc-length LUT (exact constant-speed parameterization, O(1) lookup!).
+    let lut_n = u64_max(total_steps + 1u64, 17u64)
+    l.lut_count = lut_n.to_u32()
+    let ds = acc_s / (lut_n - 1u64).to_f32()
+    l.inv_ds = (lut_n - 1u64).to_f32() / acc_s
+    l.lut_pos = Vec.with_capacity<[f32; 3]>(lut_n)
+    l.lut_tan = Vec.with_capacity<[f32; 3]>(lut_n)
+    l.lut_right = Vec.with_capacity<[f32; 3]>(lut_n)
+    l.lut_width = Vec.with_capacity<f32>(lut_n)
+    l.lut_speed = Vec.with_capacity<f32>(lut_n)
+
+    let cursor: u64 = 0u64
+    for i in 0u64..lut_n {
+        let target_s = if i + 1u64 == lut_n { acc_s } else { i.to_f32() * ds }
+        while cursor + 1u64 < total_steps && l.cum_s[cursor + 1u64] < target_s {
+            cursor = cursor + 1u64
+        }
+        let s0 = l.cum_s[cursor]
+        let s1 = l.cum_s[cursor + 1u64]
+        let span = s1 - s0
+        let frac = if span > 1.0e-8f32 { pe_math.f32_clamp((target_s - s0) / span, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let seg = cursor / substeps.to_u64()
+        let sub = cursor % substeps.to_u64()
+        let u = (sub.to_f32() + frac) * inv_sub
+        let (p, t, w, sp) = l.eval_segment(seg, u)
+        l.lut_pos.push(p)
+        l.lut_tan.push(t)
+        l.lut_right.push(zone_right_of(t))
+        l.lut_width.push(w)
+        l.lut_speed.push(sp)
+    }
+}
+
+/// Wraps or clamps arc-length `s` cleanly according to `l.closed`.
+@deterministic
+@inline
+pub fn ZoneLane.wrap_s(l: ZoneLane, s: f32) -> f32 {
+    if l.total_length <= 1.0e-6f32 { return 0.0f32 }
+    if l.closed {
+        let m = s - std.f32.floor(s / l.total_length) * l.total_length
+        if m < 0.0f32 { m + l.total_length } else if m >= l.total_length { 0.0f32 } else { m }
+    } else {
+        pe_math.f32_clamp(s, 0.0f32, l.total_length)
+    }
+}
+
+/// O(1) constant-speed arc-length LUT query with lateral offset (zero binary search!).
+@deterministic
+pub fn ZoneLane.sample_at_distance(l: ZoneLane, s_in: f32, lateral_offset: f32) -> LaneSample {
+    if l.lut_count < 2u32 || l.total_length <= 1.0e-6f32 {
+        return LaneSample.zero()
+    }
+    let s = l.wrap_s(s_in)
+    let f = s * l.inv_ds
+    let last_i = (l.lut_count - 1u32).to_u64()
+    let i0_raw = std.f32.floor(f).to_u64()
+    let i0 = if i0_raw >= last_i { last_i - 1u64 } else { i0_raw }
+    let i1 = i0 + 1u64
+    let a = pe_math.f32_clamp(f - i0.to_f32(), 0.0f32, 1.0f32)
+    let oma = 1.0f32 - a
+
+    let p0 = l.lut_pos[i0]; let p1 = l.lut_pos[i1]
+    let t0 = l.lut_tan[i0]; let t1 = l.lut_tan[i1]
+    let r0 = l.lut_right[i0]; let r1 = l.lut_right[i1]
+    let tan = v_unit([
+        t0[0u64] * oma + t1[0u64] * a,
+        t0[1u64] * oma + t1[1u64] * a,
+        t0[2u64] * oma + t1[2u64] * a,
+    ])
+    let rgt = v_unit([
+        r0[0u64] * oma + r1[0u64] * a,
+        r0[1u64] * oma + r1[1u64] * a,
+        r0[2u64] * oma + r1[2u64] * a,
+    ])
+    let center: [f32; 3] = [
+        p0[0u64] * oma + p1[0u64] * a,
+        p0[1u64] * oma + p1[1u64] * a,
+        p0[2u64] * oma + p1[2u64] * a,
+    ]
+    let pos = canon_v3([
+        center[0u64] + rgt[0u64] * lateral_offset,
+        center[1u64] + rgt[1u64] * lateral_offset,
+        center[2u64] + rgt[2u64] * lateral_offset,
+    ])
+    let width = l.lut_width[i0] * oma + l.lut_width[i1] * a
+    let speed_limit = l.lut_speed[i0] * oma + l.lut_speed[i1] * a
+    LaneSample { pos, tangent: canon_v3(tan), right: canon_v3(rgt), width, speed_limit, s }
+}
+
+/// Exact binary-search + cubic-Hermite polynomial evaluation at arc-length `s`.
+@deterministic
+pub fn ZoneLane.sample_exact(l: ZoneLane, s_in: f32, lateral_offset: f32) -> LaneSample {
+    if l.cum_s.len() < 2u64 || l.total_length <= 1.0e-6f32 {
+        return LaneSample.zero()
+    }
+    let s = l.wrap_s(s_in)
+    let lo: u64 = 0u64
+    let hi: u64 = l.cum_s.len() - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if l.cum_s[mid] <= s { lo = mid } else { hi = mid }
+    }
+    let s0 = l.cum_s[lo]
+    let s1 = l.cum_s[lo + 1u64]
+    let frac = if s1 - s0 > 1.0e-8f32 { pe_math.f32_clamp((s - s0) / (s1 - s0), 0.0f32, 1.0f32) } else { 0.0f32 }
+    let sub = u32_max(l.substeps, 1u32).to_u64()
+    let seg = lo / sub
+    let k = lo % sub
+    let u = (k.to_f32() + frac) / sub.to_f32()
+    let (center, tan, width, speed_limit) = l.eval_segment(seg, u)
+    let rgt = zone_right_of(tan)
+    let pos = canon_v3(v_add(center, v_mul(rgt, lateral_offset)))
+    LaneSample { pos, tangent: tan, right: rgt, width, speed_limit, s }
+}
+
+/// Projects a world position onto the closest arc-length `s` and signed `lateral_offset`.
+@deterministic
+pub fn ZoneLane.project_point(l: ZoneLane, world_pos: [f32; 3]) -> (f32, f32, f32) {
+    if l.lut_count < 2u32 || l.total_length <= 1.0e-6f32 {
+        return (0.0f32, 0.0f32, F32_MAX)
+    }
+    let ds = l.total_length / (l.lut_count - 1u32).to_f32()
+    let best_d2: f32 = F32_MAX
+    let best_s: f32 = 0.0f32
+    let best_lat: f32 = 0.0f32
+    for i in 0u64..(l.lut_count.to_u64() - 1u64) {
+        let a = l.lut_pos[i]
+        let b = l.lut_pos[i + 1u64]
+        let ab = v_sub(b, a)
+        let ab2 = v_dot(ab, ab)
+        let t = if ab2 > 1.0e-8f32 {
+            pe_math.f32_clamp(v_dot(v_sub(world_pos, a), ab) / ab2, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let closest = v_add(a, v_mul(ab, t))
+        let diff = v_sub(world_pos, closest)
+        let d2 = v_dot(diff, diff)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_s = (i.to_f32() + t) * ds
+            let r0 = l.lut_right[i]
+            let r1 = l.lut_right[i + 1u64]
+            let rgt = v_unit([
+                r0[0u64] * (1.0f32 - t) + r1[0u64] * t,
+                r0[1u64] * (1.0f32 - t) + r1[1u64] * t,
+                r0[2u64] * (1.0f32 - t) + r1[2u64] * t,
+            ])
+            best_lat = v_dot(diff, rgt)
+        }
+    }
+    (best_s, best_lat, sqrt_f32(best_d2))
+}
+
+@deterministic
+pub fn ZoneLane.shift(mut l: ZoneLane, delta: [f32; 3]) {
+    for i in 0u64..l.knots.len() { l.knots[i].pos = shift_v3(l.knots[i].pos, delta) }
+    for i in 0u64..l.lut_pos.len() { l.lut_pos[i] = shift_v3(l.lut_pos[i], delta) }
+}
+
+// ============================================================================
+// Multi-Lane Corridor & Smooth Lane-Change Helpers
+// ============================================================================
+
+/// Returns signed lateral offset of `sub_lane in 0..sub_lane_count` centered on the corridor spine.
+@deterministic
+@inline
+pub fn corridor_sublane_offset(sub_lane: u32, sub_lane_count: u32, lane_width: f32) -> f32 {
+    if sub_lane_count <= 1u32 { return 0.0f32 }
+    let idx = if sub_lane >= sub_lane_count { sub_lane_count - 1u32 } else { sub_lane }
+    (idx.to_f32() - 0.5f32 * (sub_lane_count - 1u32).to_f32()) * lane_width
+}
+
+/// Smoothly advances lateral offset toward `target_lat` without discontinuous jumps.
+@deterministic
+@inline
+pub fn step_lane_change_offset(current_lat: f32, target_lat: f32, rate: f32, dt: f32) -> f32 {
+    let diff = target_lat - current_lat
+    let max_step = pe_math.f32_max(rate, 0.05f32) * dt
+    if std.f32.abs(diff) <= max_step {
+        canon_f32(target_lat)
+    } else if diff > 0.0f32 {
+        canon_f32(current_lat + max_step)
+    } else {
+        canon_f32(current_lat - max_step)
+    }
+}
+
+// ============================================================================
+// Deterministic Intersection / Merge Reservation Zone (`MergeZone`)
+// ============================================================================
+
+/// Conflict-free deterministic priority yield reservation zone for intersecting or merging lanes.
+pub struct MergeZone {
+    pub id: u32
+    pub center: [f32; 3]
+    pub radius: f32
+    pub capacity: u32
+    pub max_quantum: u32
+    pub branches: Vec<MergeBranch>
+    /// Currently reserved `(agent_id, branch_idx)` slots inside `[stop_s, exit_s]`.
+    pub active_owners: Vec<u32>
+    pub active_branches: Vec<u32>
+    pub hold_ticks: u32
+    pub last_branch: u32
+    pub token: u32
+    pub grants: u32
+    pub yields: u32
+    pub conflicts_prevented: u32
+}
+
+pub fn MergeZone.new(id: u32, center: [f32; 3], radius: f32, capacity: u32, max_quantum: u32) -> MergeZone {
+    MergeZone {
+        id
+        center: canon_v3(center)
+        radius: pe_math.f32_max(radius, 0.25f32)
+        capacity: u32_max(capacity, 1u32)
+        max_quantum: u32_max(max_quantum, 1u32)
+        branches: Vec.new<MergeBranch>()
+        active_owners: Vec.new<u32>()
+        active_branches: Vec.new<u32>()
+        hold_ticks: 0u32
+        last_branch: 0xffff_ffffu32
+        token: 0u32
+        grants: 0u32
+        yields: 0u32
+        conflicts_prevented: 0u32
+    }
+}
+
+pub fn MergeZone.clone_merge(m: MergeZone) -> MergeZone {
+    let branches = Vec.with_capacity<MergeBranch>(m.branches.len()); branches.append_copy(m.branches)
+    let active_owners = Vec.with_capacity<u32>(m.active_owners.len()); active_owners.append_copy(m.active_owners)
+    let active_branches = Vec.with_capacity<u32>(m.active_branches.len()); active_branches.append_copy(m.active_branches)
+    MergeZone {
+        id: m.id, center: m.center, radius: m.radius, capacity: m.capacity, max_quantum: m.max_quantum
+        branches: move branches, active_owners: move active_owners, active_branches: move active_branches
+        hold_ticks: m.hold_ticks, last_branch: m.last_branch, token: m.token
+        grants: m.grants, yields: m.yields, conflicts_prevented: m.conflicts_prevented
+    }
+}
+
+@deterministic
+pub fn MergeZone.is_granted(m: MergeZone, agent_id: u32) -> bool {
+    for i in 0u64..m.active_owners.len() {
+        if m.active_owners[i] == agent_id { return true }
+    }
+    false
+}
+
+/// Effective deterministic priority score for a merge reservation bid (higher wins).
+@deterministic
+@inline
+priv fn merge_bid_better(a: MergeBid, b: MergeBid, last_branch: u32) -> bool {
+    let wait_a = u32_min(a.wait_ticks, 600u32)
+    let wait_b = u32_min(b.wait_ticks, 600u32)
+    let fair_a = if a.branch_idx != last_branch { 32u32 } else { 0u32 }
+    let fair_b = if b.branch_idx != last_branch { 32u32 } else { 0u32 }
+    let score_a = a.priority * 64u32 + wait_a + fair_a
+    let score_b = b.priority * 64u32 + wait_b + fair_b
+    if score_a != score_b { return score_a > score_b }
+    if a.dist_to_stop != b.dist_to_stop { return a.dist_to_stop < b.dist_to_stop }
+    a.agent_id < b.agent_id
+}
+
+/// Deterministic conflict-free reservation arbitration across all approaching/occupying `bids`.
+/// Guarantees:
+/// 1. Any agent already inside `[stop_s, exit_s]` keeps its slot until exiting (no mid-box interruption).
+/// 2. At most `capacity` agents occupy the protected merge box simultaneously, and when `capacity == 1`,
+///    strictly ONE branch owns the intersection at a time (zero conflicting occupancy!).
+/// 3. Waiting agents from lower-priority or contending branches yield smoothly without starvation
+///    thanks to wait-tick aging + round-robin `last_branch` alternation!
+@deterministic
+pub fn MergeZone.arbitrate(mut m: MergeZone, bids: [MergeBid]) {
+    // 1. Retain only active owners that are still reported inside or waiting-with-grant.
+    let kept_owners = Vec.new<u32>()
+    let kept_branches = Vec.new<u32>()
+    let any_inside: bool = false
+    for oi in 0u64..m.active_owners.len() {
+        let aid = m.active_owners[oi]
+        let bidx = m.active_branches[oi]
+        let still_present: bool = false
+        for bi in 0u64..bids.len() {
+            if bids[bi].agent_id == aid {
+                still_present = true
+                if bids[bi].inside != 0u32 { any_inside = true }
+                break
+            }
+        }
+        if still_present {
+            kept_owners.push(aid)
+            kept_branches.push(bidx)
+        }
+    }
+    m.active_owners = move kept_owners
+    m.active_branches = move kept_branches
+
+    if m.active_owners.is_empty() {
+        m.hold_ticks = 0u32
+    } else {
+        m.hold_ticks = u32_sat_add(m.hold_ticks, 1u32)
+    }
+
+    // Check if another branch is waiting while quantum expired (drain before admitting more from same branch)
+    let active_branch_0: Option<u32> = if m.active_branches.is_empty() { .None } else { .Some(m.active_branches[0u64]) }
+    let other_waiting: bool = false
+    for bi in 0u64..bids.len() {
+        let bid = bids[bi]
+        if bid.inside == 0u32 && !m.is_granted(bid.agent_id) {
+            if active_branch_0 is .Some(ab) && bid.branch_idx != ab { other_waiting = true }
+        }
+    }
+    let draining = other_waiting && m.hold_ticks >= m.max_quantum && any_inside
+
+    // 2. Fill remaining free reservation slots deterministically in priority order!
+    if !draining {
+        while m.active_owners.len() < m.capacity.to_u64() {
+            let best_idx: Option<u64> = .None
+            for bi in 0u64..bids.len() {
+                let bid = bids[bi]
+                if bid.branch_idx.to_u64() >= m.branches.len() { continue }
+                if m.branches[bid.branch_idx.to_u64()].open == 0u32 { continue }
+                if m.is_granted(bid.agent_id) { continue }
+                // For strict conflict prevention, only co-admit same-branch agents if box is already occupied!
+                if !m.active_branches.is_empty() && m.active_branches[0u64] != bid.branch_idx {
+                    continue
+                }
+                match best_idx {
+                    .None => { best_idx = .Some(bi) }
+                    .Some(cur_best) => {
+                        if merge_bid_better(bid, bids[cur_best], m.last_branch) {
+                            best_idx = .Some(bi)
+                        }
+                    }
+                }
+            }
+            let .Some(win_i) = best_idx else { break }
+            let winner = bids[win_i]
+            m.active_owners.push(winner.agent_id)
+            m.active_branches.push(winner.branch_idx)
+            m.last_branch = winner.branch_idx
+            m.token = u32_sat_add(m.token, 1u32)
+            m.grants = u32_sat_add(m.grants, 1u32)
+        }
+    }
+
+    // 3. Count deterministic yields & prevented conflicts for telemetry.
+    for bi in 0u64..bids.len() {
+        let bid = bids[bi]
+        if !m.is_granted(bid.agent_id) {
+            m.yields = u32_sat_add(m.yields, 1u32)
+            if !m.active_branches.is_empty() && m.active_branches[0u64] != bid.branch_idx {
+                m.conflicts_prevented = u32_sat_add(m.conflicts_prevented, 1u32)
+            }
+        }
+    }
+}
+
+/// Computes the safe braking speed limit for an agent approaching a merge stop line.
+@deterministic
+pub fn MergeZone.speed_limit_for(
+    m: MergeZone,
+    agent_id: u32,
+    lane_id: u32,
+    s: f32,
+    max_speed: f32,
+    decel: f32,
+) -> (f32, bool) {
+    for bi in 0u64..m.branches.len() {
+        let br = m.branches[bi]
+        if br.lane_id != lane_id { continue }
+        if s >= br.trigger_s && s <= br.stop_s {
+            if br.open != 0u32 && m.is_granted(agent_id) {
+                return (max_speed, false)
+            }
+            let gap = pe_math.f32_max(br.stop_s - s, 0.0f32)
+            let v_brake = sqrt_f32(2.0f32 * pe_math.f32_max(decel, 0.5f32) * gap)
+            return (pe_math.f32_min(max_speed, v_brake), true)
+        }
+    }
+    (max_speed, false)
+}
+
+// ============================================================================
+// `ZoneGraph`: Complete Container, Corridor Routing, Shift, Digest & JSON API
+// ============================================================================
+
+pub struct ZoneGraph {
+    pub lanes: Vec<ZoneLane>
+    pub corridors: Vec<ZoneCorridor>
+    pub merges: Vec<MergeZone>
+    pub revision: u32
+    /// Flattened zero-copy LUT cache rebuilt whenever lanes/corridors mutate (enables ZERO-alloc 50k parallel step!).
+    pub flat_meta: Vec<FlatLaneMeta>
+    pub flat_pos: Vec<[f32; 3]>
+    pub flat_tan: Vec<[f32; 3]>
+    pub flat_right: Vec<[f32; 3]>
+    pub flat_speed: Vec<f32>
+    pub flat_dirty: bool
+}
+
+pub fn ZoneGraph.empty() -> ZoneGraph {
+    ZoneGraph {
+        lanes: Vec.new<ZoneLane>()
+        corridors: Vec.new<ZoneCorridor>()
+        merges: Vec.new<MergeZone>()
+        revision: 0u32
+        flat_meta: Vec.new<FlatLaneMeta>()
+        flat_pos: Vec.new<[f32; 3]>()
+        flat_tan: Vec.new<[f32; 3]>()
+        flat_right: Vec.new<[f32; 3]>()
+        flat_speed: Vec.new<f32>()
+        flat_dirty: false
+    }
+}
+
+pub fn ZoneGraph.clone_graph(g: ZoneGraph) -> ZoneGraph {
+    let lanes = Vec.with_capacity<ZoneLane>(g.lanes.len())
+    for i in 0u64..g.lanes.len() { lanes.push(g.lanes[i].clone_lane()) }
+    let corridors = Vec.with_capacity<ZoneCorridor>(g.corridors.len())
+    corridors.append_copy(g.corridors)
+    let merges = Vec.with_capacity<MergeZone>(g.merges.len())
+    for i in 0u64..g.merges.len() { merges.push(g.merges[i].clone_merge()) }
+    let flat_meta = Vec.with_capacity<FlatLaneMeta>(g.flat_meta.len()); flat_meta.append_copy(g.flat_meta)
+    let flat_pos = Vec.with_capacity<[f32; 3]>(g.flat_pos.len()); flat_pos.append_copy(g.flat_pos)
+    let flat_tan = Vec.with_capacity<[f32; 3]>(g.flat_tan.len()); flat_tan.append_copy(g.flat_tan)
+    let flat_right = Vec.with_capacity<[f32; 3]>(g.flat_right.len()); flat_right.append_copy(g.flat_right)
+    let flat_speed = Vec.with_capacity<f32>(g.flat_speed.len()); flat_speed.append_copy(g.flat_speed)
+    ZoneGraph {
+        lanes: move lanes, corridors: move corridors, merges: move merges, revision: g.revision
+        flat_meta: move flat_meta, flat_pos: move flat_pos, flat_tan: move flat_tan
+        flat_right: move flat_right, flat_speed: move flat_speed, flat_dirty: g.flat_dirty
+    }
+}
+
+/// Rebuilds the flat zero-copy LUT arrays across all baked lanes (called only when `flat_dirty == true`).
+@deterministic
+pub fn ZoneGraph.ensure_flat_lut(mut g: ZoneGraph) {
+    if !g.flat_dirty { return }
+    g.flat_meta.clear()
+    g.flat_pos.clear()
+    g.flat_tan.clear()
+    g.flat_right.clear()
+    g.flat_speed.clear()
+    for i in 0u64..g.lanes.len() {
+        let lid = g.lanes[i].id
+        let off = g.flat_pos.len().to_u32()
+        let cnt = g.lanes[i].lut_pos.len().to_u32()
+        let lc_rate = 1.4f32
+        let sub_lanes = 1u32
+        let dcap = 2.0f32
+        if g.corridor_for_lane(lid) is .Some(c) {
+            lc_rate = c.lane_change_rate
+            sub_lanes = u32_max(c.sub_lane_count, 1u32)
+            dcap = pe_math.f32_max(c.density_cap, 0.5f32)
+        }
+        let packed_sc = (sub_lanes & 0xffffu32) | ((u32_min((dcap * 100.0f32).to_u32(), 65_535u32)) << 16u32)
+        g.flat_meta.push(FlatLaneMeta {
+            id: lid
+            lut_offset: off
+            lut_count: cnt
+            closed: if g.lanes[i].closed { 1u32 } else { 0u32 }
+            next_lane_id: g.lanes[i].next_lane_id
+            total_length: g.lanes[i].total_length
+            inv_ds: g.lanes[i].inv_ds
+            lc_rate
+            sub_lanes_and_cap: packed_sc
+        })
+        g.flat_pos.append_copy(g.lanes[i].lut_pos)
+        g.flat_tan.append_copy(g.lanes[i].lut_tan)
+        g.flat_right.append_copy(g.lanes[i].lut_right)
+        g.flat_speed.append_copy(g.lanes[i].lut_speed)
+    }
+    g.flat_dirty = false
+}
+
+@deterministic
+pub fn ZoneGraph.lane_index(g: ZoneGraph, lane_id: u32) -> Option<u64> {
+    if lane_id > 0u32 {
+        let fast = (lane_id - 1u32).to_u64()
+        if fast < g.lanes.len() && g.lanes[fast].id == lane_id { return .Some(fast) }
+    }
+    for i in 0u64..g.lanes.len() {
+        if g.lanes[i].id == lane_id { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+pub fn ZoneGraph.corridor_for_lane(g: ZoneGraph, lane_id: u32) -> Option<ZoneCorridor> {
+    if lane_id > 0u32 {
+        let fast = (lane_id - 1u32).to_u64()
+        if fast < g.corridors.len() && g.corridors[fast].lane_id == lane_id { return .Some(g.corridors[fast]) }
+    }
+    for i in 0u64..g.corridors.len() {
+        if g.corridors[i].lane_id == lane_id { return .Some(g.corridors[i]) }
+    }
+    .None
+}
+
+@deterministic
+pub fn ZoneGraph.merge_index(g: ZoneGraph, merge_id: u32) -> Option<u64> {
+    for i in 0u64..g.merges.len() {
+        if g.merges[i].id == merge_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Inserts or replaces a curved `ZoneLane` and bakes its uniform arc-length LUT.
+@deterministic
+pub fn ZoneGraph.add_lane(
+    mut g: ZoneGraph,
+    id: u32,
+    mode: u32,
+    closed: bool,
+    tension: f32,
+    next_lane_id: u32,
+    knots: [SplineKnot],
+    substeps: u32,
+) -> Ack {
+    if id == 0u32 || knots.len() < 2u64 {
+        return ack_err(4u32, id)
+    }
+    let lane = ZoneLane.empty(id)
+    lane.mode = if mode == ZONE_SPLINE_HERMITE { ZONE_SPLINE_HERMITE } else { ZONE_SPLINE_CATMULL_ROM }
+    lane.closed = closed
+    lane.tension = pe_math.f32_clamp(tension, 0.05f32, 1.0f32)
+    lane.next_lane_id = next_lane_id
+    for i in 0u64..knots.len() { lane.knots.push(knots[i]) }
+    lane.bake(substeps)
+    if lane.total_length <= 1.0e-5f32 {
+        return ack_err(4u32, id)
+    }
+    match g.lane_index(id) {
+        .Some(idx) => { g.lanes[idx] = move lane }
+        .None => { g.lanes.push(move lane) }
+    }
+    g.revision = u32_sat_add(g.revision, 1u32)
+    g.flat_dirty = true
+    ack_ok(id)
+}
+
+/// Registers a multi-lane corridor over an existing `ZoneLane`.
+@deterministic
+pub fn ZoneGraph.add_corridor(mut g: ZoneGraph, corr: ZoneCorridor) -> Ack {
+    if corr.id == 0u32 || corr.sub_lane_count == 0u32 || corr.lane_width < 0.2f32 {
+        return ack_err(4u32, corr.id)
+    }
+    if g.lane_index(corr.lane_id) is .None {
+        return ack_err(1u32, corr.lane_id)
+    }
+    for i in 0u64..g.corridors.len() {
+        if g.corridors[i].id == corr.id {
+            g.corridors[i] = corr
+            g.revision = u32_sat_add(g.revision, 1u32)
+            g.flat_dirty = true
+            return ack_ok(corr.id)
+        }
+    }
+    g.corridors.push(corr)
+    g.revision = u32_sat_add(g.revision, 1u32)
+    g.flat_dirty = true
+    ack_ok(corr.id)
+}
+
+/// Registers a deterministic priority-yield `MergeZone` across `branches`.
+@deterministic
+pub fn ZoneGraph.add_merge(
+    mut g: ZoneGraph,
+    id: u32,
+    center: [f32; 3],
+    radius: f32,
+    capacity: u32,
+    max_quantum: u32,
+    branches: [MergeBranch],
+) -> Ack {
+    if id == 0u32 || branches.is_empty() {
+        return ack_err(4u32, id)
+    }
+    let mz = MergeZone.new(id, center, radius, capacity, max_quantum)
+    for i in 0u64..branches.len() {
+        let br = branches[i]
+        if g.lane_index(br.lane_id) is .None { return ack_err(1u32, br.lane_id) }
+        if br.stop_s < br.trigger_s || br.exit_s <= br.stop_s { return ack_err(4u32, br.lane_id) }
+        mz.branches.push(br)
+    }
+    match g.merge_index(id) {
+        .Some(idx) => { g.merges[idx] = move mz }
+        .None => { g.merges.push(move mz) }
+    }
+    g.revision = u32_sat_add(g.revision, 1u32)
+    ack_ok(id)
+}
+
+/// O(1) sample along `lane_id` at arc-length `s` and lateral offset `lateral`.
+@deterministic
+pub fn ZoneGraph.sample_lane(g: ZoneGraph, lane_id: u32, s: f32, lateral: f32) -> Option<LaneSample> {
+    let .Some(idx) = g.lane_index(lane_id) else { return .None }
+    .Some(g.lanes[idx].sample_at_distance(s, lateral))
+}
+
+/// Floating-origin rebase shifting all lane knots, LUT points, and merge centers by `delta`.
+@deterministic
+pub fn ZoneGraph.shift(mut g: ZoneGraph, delta: [f32; 3]) {
+    for i in 0u64..g.lanes.len() { g.lanes[i].shift(delta) }
+    for i in 0u64..g.merges.len() { g.merges[i].center = shift_v3(g.merges[i].center, delta) }
+    for i in 0u64..g.flat_pos.len() { g.flat_pos[i] = shift_v3(g.flat_pos[i], delta) }
+}
+
+/// Deterministic 64-bit digest over all baked lanes, corridors, and merge reservation states.
+@deterministic
+@overflow(wrap)
+pub fn ZoneGraph.digest_u64(g: ZoneGraph) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = (h ^ g.revision.to_u64()) * 0x0000_0100_0000_01b3u64
+    for i in 0u64..g.lanes.len() {
+        h = (h ^ g.lanes[i].id.to_u64()) * 0x0000_0100_0000_01b3u64
+        h = (h ^ std.f32.to_bits(canon_f32(g.lanes[i].total_length)).to_u64()) * 0x0000_0100_0000_01b3u64
+        for li in 0u64..g.lanes[i].lut_pos.len() {
+            let p = g.lanes[i].lut_pos[li]
+            h = (h ^ std.f32.to_bits(canon_f32(p[0u64])).to_u64()) * 0x0000_0100_0000_01b3u64
+            h = (h ^ std.f32.to_bits(canon_f32(p[2u64])).to_u64()) * 0x0000_0100_0000_01b3u64
+        }
+    }
+    for i in 0u64..g.corridors.len() {
+        let c = g.corridors[i]
+        h = (h ^ ((c.id.to_u64() << 32u64) | c.sub_lane_count.to_u64())) * 0x0000_0100_0000_01b3u64
+    }
+    for i in 0u64..g.merges.len() {
+        h = (h ^ ((g.merges[i].id.to_u64() << 32u64) | g.merges[i].token.to_u64())) * 0x0000_0100_0000_01b3u64
+        h = (h ^ ((g.merges[i].grants.to_u64() << 32u64) | g.merges[i].yields.to_u64())) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+// ============================================================================
+// JSON Authoring & Query Wiring for `ZoneGraph`
+// ============================================================================
+
+priv fn z_vec3(v: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] fails { CrowdsError } {
+    let .Some(val) = jget(v, key) else { return def }
+    if val is .Null { return def }
+    match val {
+        .List { items } => {
+            if items.len() != 3u64 { fail crowds_err("zoneGraph.${key} must be [x,y,z]") }
+            let out = ZERO
+            for i in 0u64..3u64 {
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("zoneGraph.${key}[${i}] must be numeric") }
+                out[i] = canon_f32(f.to_f32())
+            }
+            out
+        }
+        _ => fail crowds_err("zoneGraph.${key} must be [x,y,z]")
+    }
+}
+
+priv fn z_f32(v: std.json.Value, key: str, def: f32) -> f32 fails { CrowdsError } {
+    let .Some(val) = jget(v, key) else { return def }
+    if val is .Null { return def }
+    let .Some(f) = j_as_f64(val) else { fail crowds_err("zoneGraph.${key} must be numeric") }
+    canon_f32(f.to_f32())
+}
+
+priv fn z_u32(v: std.json.Value, key: str, def: u32) -> u32 fails { CrowdsError } {
+    let .Some(val) = jget(v, key) else { return def }
+    if val is .Null { return def }
+    let .Some(u) = j_as_u64(val) else { fail crowds_err("zoneGraph.${key} must be unsigned integer") }
+    u.to_u32()
+}
+
+priv fn z_bool(v: std.json.Value, key: str, def: bool) -> bool fails { CrowdsError } {
+    let .Some(val) = jget(v, key) else { return def }
+    if val is .Null { return def }
+    let .Some(b) = j_as_bool(val) else { fail crowds_err("zoneGraph.${key} must be boolean") }
+    b
+}
+
+/// Authors a curved lane from JSON:
+/// `{ "lane": 1, "mode": "catmullRom"|"hermite", "closed": false, "tension": 0.5,
+///    "nextLane": 0, "substeps": 32, "knots": [{ "pos":[x,y,z], "tangent":[tx,ty,tz], "width":2.0, "speed":1.6 }, ...] }`
+pub fn ZoneGraph.add_lane_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    let id = z_u32(args, "lane", 1u32)?
+    let mode_str = match jget(args, "mode") {
+        .Some(v) => match j_as_str(v) { .Some(s) => s, .None => "catmullRom" }
+        .None => "catmullRom"
+    }
+    let mode = if mode_str == "hermite" { ZONE_SPLINE_HERMITE } else { ZONE_SPLINE_CATMULL_ROM }
+    let closed = z_bool(args, "closed", false)?
+    let tension = z_f32(args, "tension", 0.5f32)?
+    let next_lane = z_u32(args, "nextLane", 0u32)?
+    let substeps = z_u32(args, "substeps", ZONE_DEFAULT_LUT_SUBSTEPS)?
+    let def_w = z_f32(args, "width", 2.0f32)?
+    let def_spd = z_f32(args, "speed", 1.6f32)?
+
+    let .Some(kv) = jget(args, "knots") else { fail crowds_err("zoneLane requires knots array") }
+    let knots = Vec.new<SplineKnot>()
+    match kv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                match item {
+                    .List { items: pt } => {
+                        if pt.len() != 3u64 { fail crowds_err("zoneLane knot[${i}] must be [x,y,z] or object") }
+                        let p = [
+                            canon_f32(j_as_f64(pt[0u64]).unwrap_or(0.0).to_f32()),
+                            canon_f32(j_as_f64(pt[1u64]).unwrap_or(0.0).to_f32()),
+                            canon_f32(j_as_f64(pt[2u64]).unwrap_or(0.0).to_f32()),
+                        ]
+                        knots.push(SplineKnot.new(p, ZERO, def_w, def_spd))
+                    }
+                    .Object { .. } => {
+                        let p = z_vec3(item, "pos", ZERO)?
+                        let t = z_vec3(item, "tangent", ZERO)?
+                        let w = z_f32(item, "width", def_w)?
+                        let s = z_f32(item, "speed", def_spd)?
+                        knots.push(SplineKnot.new(p, t, w, s))
+                    }
+                    _ => fail crowds_err("zoneLane knot[${i}] must be [x,y,z] or object")
+                }
+            }
+        }
+        _ => fail crowds_err("zoneLane knots must be an array")
+    }
+    g.add_lane(id, mode, closed, tension, next_lane, knots.view_of(), substeps)
+}
+
+/// Authors a multi-lane corridor from JSON.
+pub fn ZoneGraph.add_corridor_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    let corr = ZoneCorridor {
+        id: z_u32(args, "corridor", 1u32)?
+        lane_id: z_u32(args, "lane", 1u32)?
+        sub_lane_count: z_u32(args, "subLanes", 2u32)?
+        lane_width: z_f32(args, "laneWidth", 1.25f32)?
+        bidirectional: if z_bool(args, "bidirectional", false)? { 1u32 } else { 0u32 }
+        lane_change_rate: z_f32(args, "laneChangeRate", 1.4f32)?
+        density_cap: z_f32(args, "densityCap", 1.5f32)?
+        flags: z_u32(args, "flags", 0u32)?
+    }
+    g.add_corridor(corr)
+}
+
+/// Authors an intersection / merge reservation zone from JSON.
+pub fn ZoneGraph.add_merge_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    let id = z_u32(args, "merge", 1u32)?
+    let center = z_vec3(args, "center", ZERO)?
+    let radius = z_f32(args, "radius", 2.0f32)?
+    let capacity = z_u32(args, "capacity", 1u32)?
+    let quantum = z_u32(args, "quantum", 120u32)?
+    let .Some(bv) = jget(args, "branches") else { fail crowds_err("zoneMerge requires branches array") }
+    let branches = Vec.new<MergeBranch>()
+    match bv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                branches.push(MergeBranch {
+                    lane_id: z_u32(it, "lane", 0u32)?
+                    trigger_s: z_f32(it, "triggerS", 0.0f32)?
+                    stop_s: z_f32(it, "stopS", 1.0f32)?
+                    exit_s: z_f32(it, "exitS", 2.0f32)?
+                    priority: z_u32(it, "priority", 1u32)?
+                    next_lane_id: z_u32(it, "nextLane", 0u32)?
+                    next_entry_s: z_f32(it, "nextEntryS", 0.0f32)?
+                    open: if z_bool(it, "open", true)? { 1u32 } else { 0u32 }
+                })
+            }
+        }
+        _ => fail crowds_err("zoneMerge branches must be an array")
+    }
+    g.add_merge(id, center, radius, capacity, quantum, branches.view_of())
+}
+
+/// Builds a complete `ZoneGraph` from a JSON object `{ "lanes": [...], "corridors": [...], "merges": [...] }`.
+pub fn ZoneGraph.from_json(val: std.json.Value) -> ZoneGraph fails { CrowdsError } {
+    let g = ZoneGraph.empty()
+    if jget(val, "lanes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ack = g.add_lane_json(items[i])?
+            if !ack.is_ok() { fail crowds_err("invalid zoneGraph lane at index ${i}") }
+        }
+    }
+    if jget(val, "corridors") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ack = g.add_corridor_json(items[i])?
+            if !ack.is_ok() { fail crowds_err("invalid zoneGraph corridor at index ${i}") }
+        }
+    }
+    if jget(val, "merges") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ack = g.add_merge_json(items[i])?
+            if !ack.is_ok() { fail crowds_err("invalid zoneGraph merge at index ${i}") }
+        }
+    }
+    g
+}
+
+/// Queries a curved lane sample at `(lane, distance, lateral)` and returns JSON.
+pub fn ZoneGraph.query_lane_json(g: ZoneGraph, lane_id: u32, dist: f32, lateral: f32) -> std.json.Value {
+    let o = JObj.new()
+    match g.lane_index(lane_id) {
+        .Some(idx) => {
+            let s = g.lanes[idx].sample_at_distance(dist, lateral)
+            o.put("found", jbool(true))
+            o.put("lane", ju32(g.lanes[idx].id))
+            o.put("length", jf32(g.lanes[idx].total_length))
+            o.put("closed", jbool(g.lanes[idx].closed))
+            o.put("lutCount", ju32(g.lanes[idx].lut_count))
+            o.put("s", jf32(s.s))
+            o.put("position", jvec3(s.pos))
+            o.put("tangent", jvec3(s.tangent))
+            o.put("right", jvec3(s.right))
+            o.put("width", jf32(s.width))
+            o.put("speedLimit", jf32(s.speed_limit))
+        }
+        .None => {
+            o.put("found", jbool(false))
+            o.put("lane", ju32(lane_id))
+        }
+    }
+    o.build()
+}
+
+/// Queries summary metadata of the entire `ZoneGraph` as JSON.
+pub fn ZoneGraph.query_summary_json(g: ZoneGraph) -> std.json.Value {
+    let o = JObj.new()
+    o.put("revision", ju32(g.revision))
+    o.put("lanes", ju64(g.lanes.len()))
+    o.put("corridors", ju64(g.corridors.len()))
+    o.put("merges", ju64(g.merges.len()))
+    let total_len: f32 = 0.0f32
+    for i in 0u64..g.lanes.len() { total_len = total_len + g.lanes[i].total_length }
+    o.put("totalLength", jf32(total_len))
+    o.build()
+}

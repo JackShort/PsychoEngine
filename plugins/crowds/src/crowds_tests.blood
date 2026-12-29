@@ -1448,3 +1448,362 @@ test "hierarchical_flow_field_4096_cell_benchmark_ms_per_plan" {
     let ms_2048_queries = (std.perf.now_ns() - t2).to_f64() / 1.0e6
     assert ms_per_full_plan < 25.0 && ms_per_inc_repair < 25.0 && ms_2048_queries < 25.0
 }
+
+// ============================================================================
+// 19. ZoneGraph Curved Splines, Arc-Length LUT, Corridors & Priority Merges
+// ============================================================================
+
+test "zone_graph_cubic_hermite_catmull_rom_arc_length_lut_corridors_and_merges" {
+    // 1. Author a Catmull-Rom S-curve lane AND a Cubic Hermite crossing lane + corridor + merge via JSON!
+    let zg_json = r##"{
+        "lanes": [
+            {
+                "lane": 1,
+                "mode": "catmullRom",
+                "closed": false,
+                "tension": 0.5,
+                "substeps": 32,
+                "width": 3.0,
+                "speed": 2.0,
+                "knots": [
+                    { "pos": [0, 0, 0] },
+                    { "pos": [10, 0, 6] },
+                    { "pos": [20, 0, -6] },
+                    { "pos": [30, 0, 0] }
+                ]
+            },
+            {
+                "lane": 2,
+                "mode": "hermite",
+                "closed": false,
+                "substeps": 32,
+                "width": 2.4,
+                "speed": 1.8,
+                "knots": [
+                    { "pos": [15, 0, -15], "tangent": [0, 0, 12], "width": 2.4, "speed": 1.8 },
+                    { "pos": [15, 0, 0],   "tangent": [4, 0, 12], "width": 2.4, "speed": 1.8 },
+                    { "pos": [15, 0, 15],  "tangent": [0, 0, 12], "width": 2.4, "speed": 1.8 }
+                ]
+            },
+            {
+                "lane": 3,
+                "mode": "catmullRom",
+                "closed": true,
+                "tension": 0.5,
+                "substeps": 24,
+                "knots": [[40,0,0], [50,0,10], [40,0,20], [30,0,10]]
+            }
+        ],
+        "corridors": [
+            { "corridor": 1, "lane": 1, "subLanes": 4, "laneWidth": 1.2, "laneChangeRate": 1.5, "densityCap": 1.2 }
+        ],
+        "merges": [
+            {
+                "merge": 1,
+                "center": [15, 0, 0],
+                "radius": 2.5,
+                "capacity": 1,
+                "quantum": 30,
+                "branches": [
+                    { "lane": 1, "triggerS": 10.0, "stopS": 14.0, "exitS": 18.0, "priority": 2 },
+                    { "lane": 2, "triggerS": 10.0, "stopS": 13.5, "exitS": 17.5, "priority": 1 }
+                ]
+            }
+        ]
+    }"##
+
+    let zg = ZoneGraph.from_json(parse_json_str(zg_json)?)?
+    assert zg.lanes.len() == 3u64 && zg.corridors.len() == 1u64 && zg.merges.len() == 1u64
+    let lane1 = zg.lanes[0u64]
+    let lane2 = zg.lanes[1u64]
+    let lane3 = zg.lanes[2u64]
+    assert lane1.total_length > 30.0f32 // Curved S-bend is strictly longer than 30m straight chord!
+    assert lane2.total_length > 30.0f32
+    assert lane3.closed && lane3.total_length > 50.0f32
+
+    // 2. Verify constant-speed uniform arc-length LUT precision (< 1% step variation + matches sample_exact!)
+    let step_s = lane1.total_length / 40.0f32
+    let prev = lane1.sample_at_distance(0.0f32, 0.0f32)
+    for k in 1u32..41u32 {
+        let s = k.to_f32() * step_s
+        let cur = lane1.sample_at_distance(s, 0.0f32)
+        let exact = lane1.sample_exact(s, 0.0f32)
+        let chord = v_length(v_sub(cur.pos, prev.pos))
+        assert std.f32.abs(chord - step_s) < step_s * 0.03f32
+        assert v_length(v_sub(cur.pos, exact.pos)) < 0.02f32
+        // Tangent and right vectors remain orthonormal
+        assert approx(v_length(cur.tangent), 1.0f32, 1.0e-3f32)
+        assert approx(v_length(cur.right), 1.0f32, 1.0e-3f32)
+        assert std.f32.abs(v_dot(cur.tangent, cur.right)) < 1.0e-3f32
+        prev = cur
+    }
+
+    // 3. Verify closed loop wrap_s seamless continuity and lateral offset projection!
+    let loop0 = lane3.sample_at_distance(0.0f32, 0.75f32)
+    let loop1 = lane3.sample_at_distance(lane3.total_length, 0.75f32)
+    assert v_length(v_sub(loop0.pos, loop1.pos)) < 0.05f32
+    let sample_mid = lane1.sample_at_distance(12.0f32, 1.5f32)
+    let (proj_s, proj_lat, proj_err) = lane1.project_point(sample_mid.pos)
+    assert std.f32.abs(proj_s - 12.0f32) < 0.4f32 && std.f32.abs(proj_lat - 1.5f32) < 0.2f32 && proj_err < 1.6f32
+
+    // 4. Verify multi-lane corridor sublane offsets & smooth lane-change transitions!
+    let off0 = corridor_sublane_offset(0u32, 4u32, 1.2f32)
+    let off3 = corridor_sublane_offset(3u32, 4u32, 1.2f32)
+    assert approx(off0, -1.8f32, 1.0e-4f32) && approx(off3, 1.8f32, 1.0e-4f32)
+    let cur_lat = off0
+    for _ in 0u32..180u32 { cur_lat = step_lane_change_offset(cur_lat, off3, 1.5f32, DT) }
+    assert approx(cur_lat, off3, 1.0e-4f32)
+
+    // 5. Verify deterministic conflict-free priority-yield merge arbitration (zero simultaneous conflicting branches!)
+    let mz = zg.merges[0u64]
+    let bid_b0 = MergeBid { agent_id: 10u32, branch_idx: 0u32, priority: 2u32, wait_ticks: 0u32, dist_to_stop: 1.0f32, inside: 0u32 }
+    let bid_b1 = MergeBid { agent_id: 20u32, branch_idx: 1u32, priority: 1u32, wait_ticks: 0u32, dist_to_stop: 0.5f32, inside: 0u32 }
+    let round1: [MergeBid; 2] = [bid_b0, bid_b1]
+    mz.arbitrate(round1)
+    // Branch 0 has higher priority (2 vs 1), so agent 10 MUST win and agent 20 MUST yield!
+    assert mz.is_granted(10u32) && !mz.is_granted(20u32)
+    assert mz.active_owners.len() == 1u64 && mz.conflicts_prevented >= 1u32
+    let (v_yield, is_yld) = mz.speed_limit_for(20u32, 2u32, 13.0f32, 2.0f32, 3.5f32)
+    assert is_yld && v_yield < 2.0f32
+    // Once agent 10 exits, agent 20 MUST immediately get granted (zero starvation!)
+    let round2: [MergeBid; 1] = [MergeBid { agent_id: 20u32, branch_idx: 1u32, priority: 1u32, wait_ticks: 5u32, dist_to_stop: 0.1f32, inside: 0u32 }]
+    mz.arbitrate(round2)
+    assert !mz.is_granted(10u32) && mz.is_granted(20u32) && mz.grants == 2u32
+
+    // 6. Floating-origin shift & JSON query wiring
+    let before_q = zg.query_lane_json(1u32, 10.0f32, 0.5f32)
+    assert j_as_bool(jget_or_null(before_q, "found")) == .Some(true)
+    let sum_q = zg.query_summary_json()
+    assert j_as_u64(jget_or_null(sum_q, "lanes")) == .Some(3u64)
+    let p_before = zg.lanes[0u64].sample_at_distance(10.0f32, 0.5f32).pos
+    zg.shift([100.0f32, -5.0f32, -200.0f32])
+    let p_after = zg.lanes[0u64].sample_at_distance(10.0f32, 0.5f32).pos
+    assert approx(p_after[0u64] - p_before[0u64], 100.0f32, 1.0e-3f32)
+    assert approx(p_after[1u64] - p_before[1u64], -5.0f32, 1.0e-3f32)
+    assert approx(p_after[2u64] - p_before[2u64], -200.0f32, 1.0e-3f32)
+}
+
+// ============================================================================
+// 20. Exact 2D/3D ORCA LP2/LP3 Solver & 100-Agent Head-On Crossing (Zero Overlap!)
+// ============================================================================
+
+priv fn build_100_agent_head_on_crossing() -> CrowdLodWorld {
+    let w = CrowdLodWorld.with_capacity(100u64)
+    w.orca_params = OrcaParams {
+        time_horizon: 3.0f32
+        time_horizon_obst: 1.5f32
+        time_step: DT
+        max_neighbors: 20u32
+        neighbor_dist: 6.0f32
+        symmetry_bias: 0.015f32
+        enabled_3d: false
+    }
+    w.lod_cfg = CrowdLodConfig {
+        focus: ZERO
+        tier0_radius: 200.0f32
+        tier1_radius: 400.0f32
+        hysteresis: 2.0f32
+        tier0_budget: 1024u32
+        ambient_stride: 1u32
+        density_bin_size: 4.0f32
+    }
+    // 50 Eastbound agents (5 cols x 10 rows on left side) vs 50 Westbound agents (5 cols x 10 rows on right side)
+    // crossing directly through x = 0 in opposing head-on rows!
+    for i in 0u32..50u32 {
+        let col = (i / 10u32).to_f32()
+        let row_i = (i % 10u32).to_f32() - 4.5f32
+        let x0 = -10.0f32 - col * 1.4f32
+        let z0 = row_i * 1.3f32
+        let a = LodAgent {
+            id: i + 1u32, lane_id: 0u32
+            px: x0, py: 0.0f32, pz: z0
+            vx: 1.6f32, vy: 0.0f32, vz: 0.0f32
+            radius: 0.35f32, max_speed: 1.8f32
+            lane_s: 0.0f32, lateral: 0.0f32, target_lateral: 0.0f32
+            goal_x: 16.0f32 + col * 1.4f32, goal_z: z0
+            tier_flags: AGENT_FLAG_ACTIVE | AGENT_FLAG_HAS_GOAL | LOD_TIER_ORCA
+        }
+        let _ = w.spawn_agent(a)
+    }
+    for i in 0u32..50u32 {
+        let col = (i / 10u32).to_f32()
+        let row_i = (i % 10u32).to_f32() - 4.5f32
+        let x0 = 10.0f32 + col * 1.4f32
+        let z0 = row_i * 1.3f32
+        let a = LodAgent {
+            id: 51u32 + i, lane_id: 0u32
+            px: x0, py: 0.0f32, pz: z0
+            vx: -1.6f32, vy: 0.0f32, vz: 0.0f32
+            radius: 0.35f32, max_speed: 1.8f32
+            lane_s: 0.0f32, lateral: 0.0f32, target_lateral: 0.0f32
+            goal_x: -16.0f32 - col * 1.4f32, goal_z: z0
+            tier_flags: AGENT_FLAG_ACTIVE | AGENT_FLAG_HAS_GOAL | LOD_TIER_ORCA
+        }
+        let _ = w.spawn_agent(a)
+    }
+    w
+}
+
+test "orca_exact_lp2_lp3_solver_and_100_agent_head_on_crossing_zero_overlap" {
+    // 1. Direct unit test: feasible 2D LP2 finds exact nearest velocity inside half-plane intersection!
+    let lns_feas: [OrcaLine; 2] = [
+        // Require vx <= 0.5: det2((0, 1), (vx - 0.5, vz)) = 0.5 - vx >= 0
+        OrcaLine { point: [0.5f32, 0.0f32], direction: [0.0f32, 1.0f32] },
+        // Require vz >= 0.4: det2((1, 0), (vx, vz - 0.4)) = vz - 0.4 >= 0
+        OrcaLine { point: [0.0f32, 0.4f32], direction: [1.0f32, 0.0f32] },
+    ]
+    let (fail_f, vf) = solve_lp2(lns_feas, 2u64, 2.0f32, [1.5f32, 0.0f32], false)
+    assert fail_f == 2u64
+    assert approx(vf[0u64], 0.5f32, 1.0e-4f32) && approx(vf[1u64], 0.4f32, 1.0e-4f32)
+
+    // 2. Direct unit test: infeasible LP2 triggers exact LP3 minimum-penetration projection!
+    // Line 0 requires vx >= 1.0 (dir (0, 1) at (1, 0): left is vx <= 1? Wait: det((0,1),(vx-1,vz)) = -(vx-1) >= 0 -> vx <= 1!
+    // So vx >= 1.0 has dir (0, -1) at (1, 0) -> det((0,-1),(vx-1,vz)) = vx - 1 >= 0; Wait:
+    // det2((0,1), (vx-1, vz)) = 0*vz - 1*(vx-1) = 1 - vx >= 0 => vx <= 1.0!
+    // det2((0,-1), (vx-1, vz)) = 0*vz - (-1)*(vx-1) = vx - 1 >= 0 => vx >= 1.0!
+    // Make two contradictory half-planes: vx <= -1.0 AND vx >= +1.0! LP3 midpoint MUST be vx == 0.0!
+    let lns_infeas: [OrcaLine; 2] = [
+        OrcaLine { point: [-1.0f32, 0.0f32], direction: [0.0f32, 1.0f32] },  // vx <= -1.0
+        OrcaLine { point: [1.0f32, 0.0f32], direction: [0.0f32, -1.0f32] },  // vx >= +1.0
+    ]
+    let (v_lp3, used_lp3) = orca_solve_lines(lns_infeas, 2u64, 0u64, 2.0f32, [0.0f32, 0.5f32], 0.0f32)
+    assert used_lp3
+    assert std.f32.abs(v_lp3[0u64]) < 1.0e-3f32 // Exact minimum-penetration bisector vx == 0!
+    assert sqrt_f32(orca_len_sq2(v_lp3)) <= 2.001f32
+
+    // 3. 100-agent dense head-on opposing crossing (50 Eastbound vs 50 Westbound):
+    //    Verify ZERO physical overlap across the entire crossing, ZERO deadlocks, AND 1T == 2T == 4T bit-exact!
+    let run_crossing = |threads: u64| -> (u64, f32, u32, u32) {
+        std.sync.SimPool.with_threads<(u64, f32, u32, u32)>(threads, || -> (u64, f32, u32, u32) {
+            let w = build_100_agent_head_on_crossing()
+            let zg = ZoneGraph.empty()
+            let worst_pen: f32 = 0.0f32
+            let total_overlap_pairs: u32 = 0u32
+            for t in 0u32..2000u32 {
+                w.step(mut zg, DT)
+                if t % 5u32 == 0u32 {
+                    let (pen, pairs) = w.measure_tier0_overlap(0.025f32)
+                    if pen > worst_pen { worst_pen = pen }
+                    total_overlap_pairs = total_overlap_pairs + pairs
+                }
+            }
+            // Count how many agents crossed completely across x = 0 to the far side!
+            let crossed: u32 = 0u32
+            for i in 0u64..50u64 { if w.agents[i].px > 6.0f32 { crossed = crossed + 1u32 } }
+            for i in 50u64..100u64 { if w.agents[i].px < -6.0f32 { crossed = crossed + 1u32 } }
+            (w.digest_u64(), worst_pen, total_overlap_pairs, crossed)
+        })
+    }
+
+    let (d1, pen1, ov1, crossed1) = run_crossing(1u64)
+    let (d2, _, _, _) = run_crossing(2u64)
+    let (d4, pen4, ov4, crossed4) = run_crossing(4u64)
+
+    std.test.assert_eq("100-agent head-on ORCA 1T == 2T digest", d1, d2)
+    std.test.assert_eq("100-agent head-on ORCA 1T == 4T digest", d1, d4)
+    std.test.assert_eq("100-agent head-on ORCA zero overlap pairs", ov1, 0u32)
+    std.test.assert_eq("100-agent head-on ORCA zero overlap pairs 4T", ov4, 0u32)
+    assert pen1 <= 0.025f32 && pen4 <= 0.025f32
+    assert crossed1 == 100u32 && crossed4 == 100u32 // ALL 100 opposing agents crossed with ZERO deadlocks!
+}
+
+// ============================================================================
+// 21. 50,000-Agent Mixed ZoneGraph + Parallel ORCA Hierarchical LOD Scale Test
+// ============================================================================
+
+priv fn build_50k_zonegraph_orca_world() -> (ZoneGraph, CrowdLodWorld) {
+    let zg = ZoneGraph.empty()
+    // Build 16 curved closed Catmull-Rom corridor loops spanning near focus (Tier 0),
+    // mid-range district (Tier 1), and far perimeter city rings (Tier 2)!
+    for li in 0u32..16u32 {
+        let lid = li + 1u32
+        let ring_r = if li < 2u32 {
+            16.0f32 + li.to_f32() * 9.0f32         // Near focus: Tier 0 physical ORCA + ZoneGraph!
+        } else if li < 8u32 {
+            48.0f32 + (li - 2u32).to_f32() * 14.0f32 // Mid district: Tier 1 ZoneGraph Logical!
+        } else {
+            160.0f32 + (li - 8u32).to_f32() * 22.0f32 // Far perimeter: Tier 2 Ambient Statistical!
+        }
+        let knots = Vec.with_capacity<SplineKnot>(8u64)
+        for ki in 0u32..8u32 {
+            let ang = (ki.to_f32() / 8.0f32) * pe_math.TAU_F32
+            let wob = if ki % 2u32 == 0u32 { 1.08f32 } else { 0.94f32 }
+            let x = cos_f32(ang) * ring_r * wob
+            let z = sin_f32(ang) * ring_r * wob
+            knots.push(SplineKnot.new([x, 0.0f32, z], ZERO, 5.0f32, 2.0f32))
+        }
+        let _ = zg.add_lane(lid, ZONE_SPLINE_CATMULL_ROM, true, 0.5f32, 0u32, knots.view_of(), 16u32)
+        let _ = zg.add_corridor(ZoneCorridor {
+            id: lid, lane_id: lid, sub_lane_count: 4u32, lane_width: 1.35f32
+            bidirectional: 0u32, lane_change_rate: 1.2f32, density_cap: 1.5f32, flags: 0u32
+        })
+    }
+
+    let w = CrowdLodWorld.with_capacity(50_000u64)
+    w.orca_params = OrcaParams {
+        time_horizon: 2.0f32
+        time_horizon_obst: 1.5f32
+        time_step: DT
+        max_neighbors: 12u32
+        neighbor_dist: 4.0f32
+        symmetry_bias: 0.008f32
+        enabled_3d: false
+    }
+    w.lod_cfg = CrowdLodConfig {
+        focus: ZERO
+        tier0_radius: 32.0f32
+        tier1_radius: 135.0f32
+        hysteresis: 3.0f32
+        tier0_budget: 2048u32
+        ambient_stride: 4u32
+        density_bin_size: 4.0f32
+    }
+    let spawned = w.spawn_on_zone_graph(zg, 50_000u64, 0.3f32, 1.25f32, 1.85f32, 73u32)
+    assert spawned == 50_000u64
+    (move zg, move w)
+}
+
+test "crowds_50000_agent_zonegraph_orca_hierarchical_lod_1t_4t_bit_exact_and_bench" {
+    let run_50k = |threads: u64, ticks: u32| -> (f64, u64, LodStats, u32, u32, u64) {
+        std.sync.SimPool.with_threads<(f64, u64, LodStats, u32, u32, u64)>(threads, || -> (f64, u64, LodStats, u32, u32, u64) {
+            let (zg, w) = build_50k_zonegraph_orca_world()
+            // Warmup 2 ticks so LOD tiers settle into steady state (Tier 0 + Tier 1 + Tier 2!)
+            w.step(mut zg, DT)
+            w.step(mut zg, DT)
+            let settled = w.stats
+
+            let a_before = std.perf.heap_allocs()
+            let t0 = std.perf.now_ns()
+            for _ in 0u32..ticks {
+                w.step(mut zg, DT)
+            }
+            let elapsed_ns = std.perf.now_ns() - t0
+            let allocs_step = (std.perf.heap_allocs() - a_before) / ticks.to_u64()
+            let ms_per_tick = (elapsed_ns.to_f64() / 1.0e6) / ticks.to_f64()
+
+            // Exercise seamless LOD promotion/demotion by shifting focus outward onto the mid ring!
+            w.lod_cfg.focus = [75.0f32, 0.0f32, 0.0f32]
+            w.step(mut zg, DT)
+            let promos = w.stats.promotions
+            let demos = w.stats.demotions
+            (ms_per_tick, w.digest_u64(), settled, promos, demos, allocs_step)
+        })
+    }
+
+    let (ms_1t, d_1t, st_1t, promo1, demo1, al1) = run_50k(1u64, 10u32)
+    let (ms_4t, d_4t, st_4t, promo4, demo4, al4) = run_50k(4u64, 10u32)
+
+    assert st_1t.total_agents == 50_000u32
+    assert st_1t.tier0_count >= 1500u32 && st_1t.tier0_count <= 2048u32
+    assert st_1t.tier1_count >= 10_000u32
+    assert st_1t.tier2_count >= 20_000u32
+    assert st_1t.tier0_count + st_1t.tier1_count + st_1t.tier2_count == 50_000u32
+    assert promo1 > 100u32 && demo1 > 100u32 // Real LOD promotions AND demotions verified!
+    std.test.assert_eq("50k LOD promotions 1T == 4T", promo1, promo4)
+    std.test.assert_eq("50k LOD demotions 1T == 4T", demo1, demo4)
+    std.test.assert_eq("50k Tier0 count 1T == 4T", st_1t.tier0_count, st_4t.tier0_count)
+    std.test.assert_eq("50k ZoneGraph+ORCA 1T == 4T bit-exact digest", d_1t, d_4t)
+    std.test.assert_eq("50k steady-state 1T zero heap allocs/tick", al1, 0u64)
+    std.test.assert_eq("50k steady-state 4T zero heap allocs/tick", al4, 0u64)
+    assert ms_1t > 0.0 && ms_4t > 0.0 && ms_4t < 16.6
+}

@@ -1,0 +1,533 @@
+/// Comprehensive unit, concurrency, determinism, binary snapshot, and 100,000-entity
+/// release benchmark tests for `ArchetypeWorld`, `ArchetypeTable`, `ColumnSlab`,
+/// `SystemSchedule`, and `CommandBuffer`.
+namespace world
+
+priv fn ecs_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+priv struct CustomArmorPod {
+    pub rating: f32
+    pub durability: u32
+    pub material: u32
+}
+
+// ============================================================================
+// 1. 128-Component Mask, SoA ColumnSlabs, 0-Byte Tags & `@pod` Binary Access
+// ============================================================================
+
+test "archetype_ecs_128_component_mask_pod_slabs_and_zero_byte_tags" {
+    let w = ArchetypeWorld.new()
+    // Register 128 component types spanning both `lo` (0..63) and `hi` (64..127)!
+    let pos_id = w.register_vec4_component("Position")?
+    let vel_id = w.register_vec4_component("Velocity")?
+    let xform_id = w.register_component("Transform", 32u32, 4u32)?
+    let armor_id = w.register_component("Armor", 12u32, 4u32)?
+    let tag0_id = w.register_component("StaticTag", 0u32, 1u32)?
+    let words_id = w.register_word_component("FlagsWords", 2u32)?
+
+    // Fill intermediate slots up to 127 so we prove full 128-component capacity!
+    while w.registry.len() < 127u64 {
+        let idx = w.registry.len()
+        let _ = w.register_component("Comp_${idx}", 4u32, 4u32)?
+    }
+    let hi_tag_id = w.register_component("HighBitTag127", 0u32, 1u32)?
+    assert hi_tag_id == 127u32
+    // 129th component MUST fail cleanly against 128-component limit!
+    assert (try w.register_component("Overflow128", 4u32, 4u32)) is .Err(_)
+
+    // Build masks using both low bits (<64) and high bits (>=64)
+    let m_dyn = ComponentMask.empty()
+        .with(pos_id)
+        .with(vel_id)
+        .with(xform_id)
+        .with(armor_id)
+        .with(words_id)
+        .with(hi_tag_id)
+    assert m_dyn.has(pos_id) && m_dyn.has(hi_tag_id) && !m_dyn.has(tag0_id)
+    assert m_dyn.popcount() == 6u32
+
+    let m_stat = ComponentMask.empty().with(pos_id).with(tag0_id)
+
+    let e1 = w.spawn_with_mask(m_dyn)
+    let e2 = w.spawn_with_mask(m_dyn)
+    let e3 = w.spawn_with_mask(m_stat)
+    assert w.alive_count == 3u64
+    assert w.is_alive(e1) && w.is_alive(e2) && w.is_alive(e3)
+
+    // Write & read `@pod` values directly with ZERO JSON marshaling!
+    assert w.set_vec4(e1, pos_id, EcsVec4.new(1.5f32, 2.5f32, -3.0f32, 1.0f32))
+    assert w.set_vec4(e1, vel_id, EcsVec4.new(0.5f32, 0.0f32, 1.0f32, 0.0f32))
+    assert w.set_pod<EcsTransform>(e1, xform_id, EcsTransform {
+        px: 10.0f32, py: 20.0f32, pz: 30.0f32, scale: 2.0f32
+        rx: 0.0f32, ry: 0.70710677f32, rz: 0.0f32, rw: 0.70710677f32
+    })
+    assert w.set_pod<CustomArmorPod>(e1, armor_id, CustomArmorPod { rating: 42.5f32, durability: 99u32, material: 7u32 })
+    assert w.set_vec4(e2, pos_id, EcsVec4.new(-4.0f32, 0.0f32, 8.0f32, 1.0f32))
+    assert w.set_vec4(e3, pos_id, EcsVec4.new(100.0f32, 0.0f32, 0.0f32, 1.0f32))
+
+    let .Some(p1) = w.get_vec4(e1, pos_id) else { assert false; return }
+    assert ecs_approx(p1.x, 1.5f32, 1.0e-6f32) && ecs_approx(p1.z, -3.0f32, 1.0e-6f32)
+
+    let .Some(xf1) = w.get_pod<EcsTransform>(e1, xform_id) else { assert false; return }
+    assert ecs_approx(xf1.px, 10.0f32, 1.0e-6f32) && ecs_approx(xf1.scale, 2.0f32, 1.0e-6f32)
+
+    let .Some(ar1) = w.get_pod<CustomArmorPod>(e1, armor_id) else { assert false; return }
+    assert ecs_approx(ar1.rating, 42.5f32, 1.0e-6f32) && ar1.durability == 99u32 && ar1.material == 7u32
+
+    // Query filters (`with` / `without` including high bit 127)
+    let f_all_pos = ArchetypeFilter.new(ComponentMask.single(pos_id), ComponentMask.empty())
+    assert w.count_matching(f_all_pos) == 3u64
+    let f_movable = ArchetypeFilter.new(ComponentMask.single(pos_id), ComponentMask.single(tag0_id))
+    assert w.count_matching(f_movable) == 2u64
+    let f_hi = ArchetypeFilter.new(ComponentMask.single(hi_tag_id), ComponentMask.empty())
+    assert w.count_matching(f_hi) == 2u64
+
+    // Zero-copy `ColumnSlab.as_bytes()` lengths match exact `rows * stride_bytes`
+    let loc1 = w.entity_locs[e1.index.to_u64()]
+    let arch_dyn = w.archetypes[loc1.archetype.to_u64()]
+    let .Some(ci_pos) = arch_dyn.col_index(pos_id) else { assert false; return }
+    let .Some(ci_arm) = arch_dyn.col_index(armor_id) else { assert false; return }
+    let .Some(ci_hi) = arch_dyn.col_index(hi_tag_id) else { assert false; return }
+    assert arch_dyn.columns[ci_pos].as_bytes().len() == 2u64 * 16u64
+    assert arch_dyn.columns[ci_arm].as_bytes().len() == 2u64 * 12u64
+    assert arch_dyn.columns[ci_hi].as_bytes().len() == 0u64 // 0-byte tag slab!
+}
+
+// ============================================================================
+// 2. Static Disjoint Read/Write Scheduler (`SystemSchedule`), Wave Coloring & Cycle Guard
+// ============================================================================
+
+test "archetype_ecs_disjoint_rw_scheduler_wave_dag_and_cycle_detection" {
+    let pos = 0u32
+    let vel = 1u32
+    let acc = 2u32
+    let hp = 3u32
+    let bnd = 4u32
+    let static_tag = 5u32
+
+    let sched = SystemSchedule.new()
+    // Wave 0 candidates:
+    //   S0: R[acc], W[vel]               (writes vel)
+    //   S1: R[],    W[hp]                (disjoint from S0!)
+    //   S2: R[pos], W[bnd]               (disjoint from S0 & S1!)
+    //   S3: R[],    W[pos] with[static]  (archetype-disjoint from S4 which has without[static]!)
+    // Wave 1:
+    //   S4: R[vel], W[pos] without[static] (RAW on vel from S0, WAR on pos from S2!)
+    // Wave 2:
+    //   S5: R[pos], W[bnd]               (RAW on pos from S4, WAW on bnd from S2!)
+    let s0 = sched.add_system(
+        ComponentMask.single(acc),
+        ComponentMask.single(vel),
+        ArchetypeFilter.new(ComponentMask.empty().with(vel).with(acc), ComponentMask.empty()),
+        .IntegrateAccelClamp { vel_comp: vel, accel_comp: acc, max_speed: 20.0f32 },
+        512u64,
+    )
+    let s1 = sched.add_system(
+        ComponentMask.empty(),
+        ComponentMask.single(hp),
+        ArchetypeFilter.new(ComponentMask.single(hp), ComponentMask.empty()),
+        .RegenHealth { health_comp: hp },
+        512u64,
+    )
+    let s2 = sched.add_system(
+        ComponentMask.single(pos),
+        ComponentMask.single(bnd),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(bnd), ComponentMask.empty()),
+        .SyncBoundsFromPos { bounds_comp: bnd, pos_comp: pos },
+        512u64,
+    )
+    let s3 = sched.add_system(
+        ComponentMask.empty(),
+        ComponentMask.single(pos),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(static_tag), ComponentMask.empty()),
+        .DampenVec4 { dst_comp: pos, damping: 1.0f32, bias_x: 0.0f32, bias_y: 0.0f32, bias_z: 0.0f32 },
+        512u64,
+    )
+    let s4 = sched.add_system(
+        ComponentMask.single(vel),
+        ComponentMask.single(pos),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(vel), ComponentMask.single(static_tag)),
+        .IntegrateVec4 { dst_comp: pos, src_comp: vel, scale: 1.0f32 },
+        512u64,
+    )
+    let s5 = sched.add_system(
+        ComponentMask.single(pos),
+        ComponentMask.single(bnd),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(bnd), ComponentMask.empty()),
+        .SyncBoundsFromPos { bounds_comp: bnd, pos_comp: pos },
+        512u64,
+    )
+
+    // Verify static conflict detection directly:
+    assert !sched.nodes[s0.to_u64()].conflicts_with(sched.nodes[s1.to_u64()])
+    assert !sched.nodes[s0.to_u64()].conflicts_with(sched.nodes[s2.to_u64()])
+    assert !sched.nodes[s3.to_u64()].conflicts_with(sched.nodes[s4.to_u64()]) // Archetype-disjoint!
+    assert sched.nodes[s0.to_u64()].conflicts_with(sched.nodes[s4.to_u64()])  // RAW on vel!
+    assert sched.nodes[s2.to_u64()].conflicts_with(sched.nodes[s4.to_u64()])  // WAR on pos!
+    assert sched.nodes[s4.to_u64()].conflicts_with(sched.nodes[s5.to_u64()])  // RAW on pos!
+    assert sched.nodes[s2.to_u64()].conflicts_with(sched.nodes[s5.to_u64()])  // WAW on bnd!
+
+    let proof = sched.compile()?
+    assert proof.verified_disjoint
+    assert proof.system_count == 6u32
+    assert proof.wave_count == 3u32
+    // Wave 0 packs S0, S1, S2 (and S3 conflicts with S2 on pos R/W because S2 doesn't exclude static_tag).
+    // Verify Wave 0 width >= 3 and zero conflicts within every wave!
+    assert sched.waves[0u64].systems.len() >= 3u64
+    assert proof.max_wave_width >= 3u32
+
+    // Verify explicit cycle rejection!
+    let cyc = SystemSchedule.new()
+    let a = cyc.add_system(ComponentMask.empty(), ComponentMask.single(0u32), ArchetypeFilter.new(ComponentMask.empty(), ComponentMask.empty()), .External, 64u64)
+    let b = cyc.add_system(ComponentMask.empty(), ComponentMask.single(1u32), ArchetypeFilter.new(ComponentMask.empty(), ComponentMask.empty()), .External, 64u64)
+    cyc.add_dependency(a, b)
+    cyc.add_dependency(b, a)
+    assert (try cyc.compile()) is .Err(_)
+}
+
+// ============================================================================
+// 3. Deferred Deterministic `CommandBuffer`, Archetype Migration & Canonical Merge
+// ============================================================================
+
+test "archetype_ecs_command_buffer_migration_and_canonical_order_invariance" {
+    let build_base = || -> (ArchetypeWorld, u32, u32, u32, Vec<EcsEntity>) {
+        let w = ArchetypeWorld.new()
+        let pos = w.register_vec4_component("Position") catch { _ => 0u32 }
+        let vel = w.register_vec4_component("Velocity") catch { _ => 1u32 }
+        let hp = w.register_vec4_component("Health") catch { _ => 2u32 }
+        let m_pv = ComponentMask.empty().with(pos).with(vel)
+        let ents = w.spawn_batch(m_pv, 16u64)
+        for i in 0u64..16u64 {
+            let fi = i.to_f32()
+            let _ = w.set_vec4(ents[i], pos, EcsVec4.new(fi, fi * 2.0f32, -fi, 1.0f32))
+            let _ = w.set_vec4(ents[i], vel, EcsVec4.new(0.5f32, 0.0f32, -0.25f32, 0.0f32))
+        }
+        (move w, pos, vel, hp, move ents)
+    }
+
+    // Run A: Worker 1 records low indices, Worker 2 records high indices; merge Worker 1 then Worker 2.
+    let (wa, pos_a, vel_a, hp_a, ents_a) = build_base()
+    let cb1a = CommandBuffer.new()
+    let cb2a = CommandBuffer.new()
+    let sp_mask = ComponentMask.empty().with(pos_a).with(hp_a)
+    let sq1 = cb1a.spawn(100u32, sp_mask)
+    cb1a.spawn_attach_pod<EcsVec4>(sq1, pos_a, EcsVec4.new(9.0f32, 8.0f32, 7.0f32, 1.0f32))
+    cb1a.spawn_attach_pod<EcsVec4>(sq1, hp_a, EcsVec4.new(50.0f32, 100.0f32, 5.0f32, 0.0f32))
+    cb1a.add_component_pod<EcsVec4>(ents_a[2u64], hp_a, EcsVec4.new(80.0f32, 100.0f32, 2.0f32, 10.0f32))
+    cb1a.remove_component(ents_a[4u64], vel_a)
+    cb1a.despawn(ents_a[1u64])
+
+    let sq2 = cb2a.spawn(50u32, sp_mask) // Smaller temp_id -> MUST spawn before temp_id 100!
+    cb2a.spawn_attach_pod<EcsVec4>(sq2, pos_a, EcsVec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
+    cb2a.add_component_pod<EcsVec4>(ents_a[11u64], hp_a, EcsVec4.new(60.0f32, 100.0f32, 1.0f32, 0.0f32))
+    cb2a.despawn(ents_a[9u64])
+
+    let merged_a = CommandBuffer.new()
+    merged_a.merge_from(cb1a)
+    merged_a.merge_from(cb2a)
+    let spawned_a = merged_a.apply(mut wa)
+
+    // Run B: Merge in REVERSE worker order (Worker 2 then Worker 1) -> MUST yield BIT-EXACT world!
+    let (wb, pos_b, vel_b, hp_b, ents_b) = build_base()
+    let cb1b = CommandBuffer.new()
+    let cb2b = CommandBuffer.new()
+    let sp_mask_b = ComponentMask.empty().with(pos_b).with(hp_b)
+    let sq1b = cb1b.spawn(100u32, sp_mask_b)
+    cb1b.spawn_attach_pod<EcsVec4>(sq1b, pos_b, EcsVec4.new(9.0f32, 8.0f32, 7.0f32, 1.0f32))
+    cb1b.spawn_attach_pod<EcsVec4>(sq1b, hp_b, EcsVec4.new(50.0f32, 100.0f32, 5.0f32, 0.0f32))
+    cb1b.add_component_pod<EcsVec4>(ents_b[2u64], hp_b, EcsVec4.new(80.0f32, 100.0f32, 2.0f32, 10.0f32))
+    cb1b.remove_component(ents_b[4u64], vel_b)
+    cb1b.despawn(ents_b[1u64])
+
+    let sq2b = cb2b.spawn(50u32, sp_mask_b)
+    cb2b.spawn_attach_pod<EcsVec4>(sq2b, pos_b, EcsVec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
+    cb2b.add_component_pod<EcsVec4>(ents_b[11u64], hp_b, EcsVec4.new(60.0f32, 100.0f32, 1.0f32, 0.0f32))
+    cb2b.despawn(ents_b[9u64])
+
+    let merged_b = CommandBuffer.new()
+    merged_b.merge_from(cb2b)
+    merged_b.merge_from(cb1b)
+    let spawned_b = merged_b.apply(mut wb)
+
+    assert spawned_a.len() == 2u64 && spawned_b.len() == 2u64
+    assert spawned_a[0u64] == spawned_b[0u64] && spawned_a[1u64] == spawned_b[1u64]
+    assert wa.alive_count == 16u64 && wb.alive_count == 16u64
+    assert wa.digest_u64() == wb.digest_u64()
+    assert wa.digest_hex() == wb.digest_hex()
+
+    // Verify migrated entity `ents_a[2]` retained exact Position & Velocity AND gained Health!
+    let .Some(p2) = wa.get_vec4(ents_a[2u64], pos_a) else { assert false; return }
+    let .Some(v2) = wa.get_vec4(ents_a[2u64], vel_a) else { assert false; return }
+    let .Some(h2) = wa.get_vec4(ents_a[2u64], hp_a) else { assert false; return }
+    assert ecs_approx(p2.x, 2.0f32, 1.0e-6f32) && ecs_approx(p2.y, 4.0f32, 1.0e-6f32)
+    assert ecs_approx(v2.x, 0.5f32, 1.0e-6f32) && ecs_approx(h2.x, 80.0f32, 1.0e-6f32)
+
+    // Verify entity `ents_a[4]` lost Velocity but kept Position!
+    assert wa.get_vec4(ents_a[4u64], vel_a) is .None
+    let .Some(p4) = wa.get_vec4(ents_a[4u64], pos_a) else { assert false; return }
+    assert ecs_approx(p4.x, 4.0f32, 1.0e-6f32)
+
+    // Verify despawned handles are rejected and slot recycling bumps generation!
+    assert !wa.is_alive(ents_a[1u64]) && !wa.is_alive(ents_a[9u64])
+    let recycled = wa.spawn_with_mask(ComponentMask.single(pos_a))
+    assert (recycled.index == ents_a[9u64].index || recycled.index == ents_a[1u64].index)
+    assert recycled.generation == 2u32
+    assert !wa.is_alive(ents_a[9u64]) // Old generation handle still dead!
+}
+
+// ============================================================================
+// 4. Zero-Copy Binary Slab Snapshot / Restore (`PEEC` v1) & Corruption Guards
+// ============================================================================
+
+test "archetype_ecs_peec_binary_slab_snapshot_restore_and_corruption_guards" {
+    let w = ArchetypeWorld.new()
+    let pos = w.register_vec4_component("Position")?
+    let vel = w.register_vec4_component("Velocity")?
+    let armor = w.register_component("Armor", 12u32, 4u32)?
+    let flags = w.register_word_component("Flags", 1u32)?
+    let mask = ComponentMask.empty().with(pos).with(vel).with(armor).with(flags)
+    let ents = w.spawn_batch(mask, 64u64)
+    for i in 0u64..64u64 {
+        let fi = i.to_f32()
+        let _ = w.set_vec4(ents[i], pos, EcsVec4.new(fi * 0.5f32, 1.0f32, -fi, 0.0f32))
+        let _ = w.set_vec4(ents[i], vel, EcsVec4.new(1.25f32, 0.0f32, -0.75f32, 0.0f32))
+        let _ = w.set_pod<CustomArmorPod>(ents[i], armor, CustomArmorPod { rating: fi, durability: i.to_u32() * 3u32, material: 2u32 })
+    }
+    let _ = w.despawn(ents[7u64])
+    let _ = w.despawn(ents[31u64])
+    w.tick = 42u64
+
+    let snap = w.snapshot_bytes()
+    let d_orig = w.digest_u64()
+    let hex_orig = w.digest_hex()
+
+    let restored = ArchetypeWorld.restore_bytes(snap.view_of())?
+    assert restored.tick == 42u64
+    assert restored.alive_count == 62u64
+    assert restored.digest_u64() == d_orig
+    assert restored.digest_hex() == hex_orig
+    assert restored.snapshot_bytes().view_of() == snap.view_of()
+
+    // Corruption guards: bad magic, truncated, trailing byte
+    let bad_magic = Vec.with_capacity<u8>(snap.len())
+    bad_magic.append_copy(snap)
+    bad_magic[0u64] = 88u8
+    assert (try ArchetypeWorld.restore_bytes(bad_magic.view_of())) is .Err(_)
+    assert (try ArchetypeWorld.restore_bytes(snap.view_of()[0u64..12u64])) is .Err(_)
+    let trailing = Vec.with_capacity<u8>(snap.len() + 1u64)
+    trailing.append_copy(snap)
+    trailing.push(0u8)
+    assert (try ArchetypeWorld.restore_bytes(trailing.view_of())) is .Err(_)
+}
+
+// ============================================================================
+// 5. 100,000-Entity Multi-Archetype Movement/Filtering + 1T==2T==4T Bit-Exact & Benchmark
+// ============================================================================
+
+priv fn build_100k_ecs_world() -> (ArchetypeWorld, SystemSchedule) {
+    let w = ArchetypeWorld.new()
+    let pos = w.register_vec4_component("Position") catch { _ => 0u32 }
+    let vel = w.register_vec4_component("Velocity") catch { _ => 1u32 }
+    let acc = w.register_vec4_component("Accel") catch { _ => 2u32 }
+    let hp = w.register_vec4_component("Health") catch { _ => 3u32 }
+    let bnd = w.register_vec4_component("Bounds") catch { _ => 4u32 }
+    let static_tag = w.register_component("Static", 0u32, 1u32) catch { _ => 5u32 }
+
+    // 3 distinct archetypes totaling EXACTLY 100,000 entities:
+    //   Arch 1 (60,000): [Position, Velocity, Accel, Health, Bounds] — full dynamic actors
+    //   Arch 2 (25,000): [Position, Velocity, Bounds]                 — kinematic movers
+    //   Arch 3 (15,000): [Position, Health, Static]                   — static props (excluded from motion!)
+    let m_dyn = ComponentMask.empty().with(pos).with(vel).with(acc).with(hp).with(bnd)
+    let m_kin = ComponentMask.empty().with(pos).with(vel).with(bnd)
+    let m_sta = ComponentMask.empty().with(pos).with(hp).with(static_tag)
+
+    let a_dyn = w.ensure_archetype(m_dyn).to_u64()
+    let a_kin = w.ensure_archetype(m_kin).to_u64()
+    let a_sta = w.ensure_archetype(m_sta).to_u64()
+
+    // Populate directly into contiguous slabs for fast deterministic fixture setup
+    let _ = w.spawn_batch(m_dyn, 60_000u64)
+    let _ = w.spawn_batch(m_kin, 25_000u64)
+    let _ = w.spawn_batch(m_sta, 15_000u64)
+
+    // Initialize Arch 1 (60,000 dynamic actors)
+    let .Some(c_pos1) = w.archetypes[a_dyn].col_index(pos) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_vel1) = w.archetypes[a_dyn].col_index(vel) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_acc1) = w.archetypes[a_dyn].col_index(acc) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_hp1) = w.archetypes[a_dyn].col_index(hp) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_bnd1) = w.archetypes[a_dyn].col_index(bnd) else { return (move w, SystemSchedule.new()) }
+    for i in 0u64..60_000u64 {
+        let gx = ((i % 250u64).to_f32() - 125.0f32) * 0.8f32
+        let gz = ((i / 250u64).to_f32() - 120.0f32) * 0.8f32
+        let phase = (i % 31u64).to_f32() * 0.1f32 - 1.5f32
+        w.archetypes[a_dyn].columns[c_pos1].vec4s[i] = EcsVec4.new(gx, 0.0f32, gz, 1.0f32)
+        w.archetypes[a_dyn].columns[c_vel1].vec4s[i] = EcsVec4.new(1.5f32 + phase * 0.2f32, 0.0f32, -1.0f32 + phase * 0.15f32, 0.0f32)
+        w.archetypes[a_dyn].columns[c_acc1].vec4s[i] = EcsVec4.new(0.25f32 * phase, 0.0f32, -0.15f32 * phase, 0.05f32)
+        w.archetypes[a_dyn].columns[c_hp1].vec4s[i] = EcsVec4.new(50.0f32 + (i % 40u64).to_f32(), 100.0f32, 3.0f32, 10.0f32)
+        w.archetypes[a_dyn].columns[c_bnd1].vec4s[i] = EcsVec4.new(gx, 0.0f32, gz, 0.45f32)
+    }
+
+    // Initialize Arch 2 (25,000 kinematic movers)
+    let .Some(c_pos2) = w.archetypes[a_kin].col_index(pos) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_vel2) = w.archetypes[a_kin].col_index(vel) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_bnd2) = w.archetypes[a_kin].col_index(bnd) else { return (move w, SystemSchedule.new()) }
+    for i in 0u64..25_000u64 {
+        let gx = ((i % 200u64).to_f32() - 100.0f32) * 1.1f32
+        let gz = ((i / 200u64).to_f32() - 62.5f32) * 1.1f32
+        w.archetypes[a_kin].columns[c_pos2].vec4s[i] = EcsVec4.new(gx, 1.0f32, gz, 1.0f32)
+        w.archetypes[a_kin].columns[c_vel2].vec4s[i] = EcsVec4.new(-0.8f32, 0.0f32, 1.4f32, 0.0f32)
+        w.archetypes[a_kin].columns[c_bnd2].vec4s[i] = EcsVec4.new(gx, 1.0f32, gz, 0.35f32)
+    }
+
+    // Initialize Arch 3 (15,000 static props)
+    let .Some(c_pos3) = w.archetypes[a_sta].col_index(pos) else { return (move w, SystemSchedule.new()) }
+    let .Some(c_hp3) = w.archetypes[a_sta].col_index(hp) else { return (move w, SystemSchedule.new()) }
+    for i in 0u64..15_000u64 {
+        let gx = (i % 150u64).to_f32() * 2.0f32
+        let gz = (i / 150u64).to_f32() * 2.0f32
+        w.archetypes[a_sta].columns[c_pos3].vec4s[i] = EcsVec4.new(gx, 0.0f32, gz, 1.0f32)
+        w.archetypes[a_sta].columns[c_hp3].vec4s[i] = EcsVec4.new(75.0f32, 100.0f32, 1.5f32, 0.0f32)
+    }
+
+    // Build 3-wave schedule:
+    //   Wave 0: [TurbulentFieldVel (R:pos W:vel, without Static), RegenHealth (W:hp)] — 2 disjoint systems!
+    //   Wave 1: [IntegratePosBounded (R:vel W:pos, without Static)]                   — 85,000 moving entities!
+    //   Wave 2: [SyncBoundsFromPos   (R:pos W:bnd)]                                   — 85,000 bounded entities!
+    let sched = SystemSchedule.new()
+    let _ = sched.add_system(
+        ComponentMask.single(pos),
+        ComponentMask.single(vel),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(vel), ComponentMask.single(static_tag)),
+        .TurbulentFieldVel { vel_comp: vel, pos_comp: pos, max_speed: 12.0f32 },
+        1024u64,
+    )
+    let _ = sched.add_system(
+        ComponentMask.empty(),
+        ComponentMask.single(hp),
+        ArchetypeFilter.new(ComponentMask.single(hp), ComponentMask.empty()),
+        .RegenHealth { health_comp: hp },
+        4096u64,
+    )
+    let _ = sched.add_system(
+        ComponentMask.single(vel),
+        ComponentMask.single(pos),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(vel), ComponentMask.single(static_tag)),
+        .IntegratePosBounded { pos_comp: pos, vel_comp: vel, half_extent: 250.0f32 },
+        4096u64,
+    )
+    let _ = sched.add_system(
+        ComponentMask.single(pos),
+        ComponentMask.single(bnd),
+        ArchetypeFilter.new(ComponentMask.empty().with(pos).with(bnd), ComponentMask.empty()),
+        .SyncBoundsFromPos { bounds_comp: bnd, pos_comp: pos },
+        4096u64,
+    )
+    let _ = sched.compile() catch { _ => sched.proof }
+    (move w, move sched)
+}
+
+priv fn run_100k_ecs_bench(threads: u64, ticks: u64, wave_concurrent: bool) -> (f64, u64, u64) {
+    std.sync.SimPool.with_threads<(f64, u64, u64)>(threads, || -> (f64, u64, u64) {
+        let (w, sched) = build_100k_ecs_world()
+        let dt = 1.0f32 / 60.0f32
+        // Warmup 5 ticks so CPU frequency & L2/L3 caches settle cleanly
+        for _ in 0u64..5u64 {
+            if wave_concurrent {
+                let _ = try sched.run_wave_concurrent(mut w, dt)
+            } else {
+                let _ = try sched.run(mut w, dt)
+            }
+        }
+        let al0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _ in 0u64..ticks {
+            if wave_concurrent {
+                let _ = try sched.run_wave_concurrent(mut w, dt)
+            } else {
+                let _ = try sched.run(mut w, dt)
+            }
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let al_per_tick = (std.perf.heap_allocs() - al0) / ticks
+        let ms_per_tick = (elapsed_ns.to_f64() / 1.0e6) / ticks.to_f64()
+        (ms_per_tick, w.digest_u64(), al_per_tick)
+    })
+}
+
+test "archetype_ecs_100k_entities_1t_2t_4t_bit_exact_and_wave_concurrency" {
+    let (w0, sched0) = build_100k_ecs_world()
+    assert w0.alive_count == 100_000u64
+    assert sched0.proof.verified_disjoint
+    assert sched0.proof.wave_count == 3u32
+    assert sched0.waves[0u64].systems.len() == 2u64 // Accel + HealthRegen in parallel Wave 0!
+    // Verify static props are NOT touched by IntegratePosBounded (`without StaticTag`)
+    let sta_pos_before = w0.archetypes[3u64].columns[0u64].vec4s[0u64]
+    sched0.run(mut w0, 1.0f32 / 60.0f32)?
+    let sta_pos_after = w0.archetypes[3u64].columns[0u64].vec4s[0u64]
+    assert sta_pos_before == sta_pos_after
+    // Verify dynamic entity 0 moved and its Bounds synchronized with its new Position!
+    let dyn_pos = w0.archetypes[1u64].columns[0u64].vec4s[0u64]
+    let dyn_bnd = w0.archetypes[1u64].columns[4u64].vec4s[0u64]
+    assert ecs_approx(dyn_pos.x, dyn_bnd.x, 1.0e-6f32) && ecs_approx(dyn_pos.z, dyn_bnd.z, 1.0e-6f32)
+
+    // 0-ULP bit-exact parity across 1T, 2T, 4T for BOTH chunked dispatch AND wave-concurrent dispatch!
+    let (ms_1t, d_1t, al_1t) = run_100k_ecs_bench(1u64, 100u64, false)
+    let (ms_2t, d_2t, al_2t) = run_100k_ecs_bench(2u64, 100u64, false)
+    let (ms_4t, d_4t, al_4t) = run_100k_ecs_bench(4u64, 100u64, false)
+    let (ms_w4, d_w4, _) = run_100k_ecs_bench(4u64, 100u64, true)
+
+    std.test.assert_eq("100k ECS 1T == 2T digest", d_1t, d_2t)
+    std.test.assert_eq("100k ECS 1T == 4T digest", d_1t, d_4t)
+    std.test.assert_eq("100k ECS chunked == wave-concurrent 4T digest", d_1t, d_w4)
+    std.test.assert_eq("100k ECS 1T zero heap allocs/tick", al_1t, 0u64)
+    assert al_2t <= 4u64
+    std.test.assert_eq("100k ECS 4T zero heap allocs/tick", al_4t, 0u64)
+    assert ms_1t > 0.0 && ms_2t > 0.0 && ms_4t > 0.0 && ms_w4 > 0.0
+    assert ms_4t < 20.0
+
+    // Optional benchmark report output when PE_ECS_BENCH_OUT is set
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        if std.sys.Env.var("PE_ECS_BENCH_OUT") is .Some(out_path) {
+            if !out_path.is_empty() {
+                let speedup = ms_1t / ms_4t
+                let report = "[BENCH-ECS-100K] entities=100000 ticks=100  1T=${ms_1t} ms/tick(al=${al_1t})  2T=${ms_2t} ms/tick  4T=${ms_4t} ms/tick(al=${al_4t})  wave4T=${ms_w4} ms/tick  speedup_4T=${speedup}x  digest=${d_1t}\n"
+                let _ = try std.sys.Fs.write(out_path, std.bytes.of_str(report))
+            }
+        }
+    }
+}
+
+test "archetype_ecs_par_for_each_vec4_rw_1t_2t_4t_bit_exact" {
+    let run_custom = |threads: u64| -> u64 {
+        std.sync.SimPool.with_threads<u64>(threads, || -> u64 {
+            let w = ArchetypeWorld.new()
+            let pos = w.register_vec4_component("Pos") catch { _ => 0u32 }
+            let vel = w.register_vec4_component("Vel") catch { _ => 1u32 }
+            let mask = ComponentMask.empty().with(pos).with(vel)
+            let _ = w.spawn_batch(mask, 16_384u64)
+            let arch = w.ensure_archetype(mask).to_u64()
+            for i in 0u64..16_384u64 {
+                let fi = i.to_f32() * 0.01f32
+                w.archetypes[arch].columns[0u64].vec4s[i] = EcsVec4.new(fi, 0.0f32, -fi, 1.0f32)
+                w.archetypes[arch].columns[1u64].vec4s[i] = EcsVec4.new(2.0f32, 0.5f32, -1.0f32, 0.0f32)
+            }
+            let filt = ArchetypeFilter.new(mask, ComponentMask.empty())
+            for _ in 0u32..5u32 {
+                w.par_for_each_vec4_rw(filt, pos, vel, 1024u64, |_row: u64, p: EcsVec4, v: EcsVec4| -> EcsVec4 {
+                    EcsVec4.new(p.x + v.x * 0.016f32, p.y + v.y * 0.016f32, p.z + v.z * 0.016f32, p.w)
+                })
+            }
+            w.digest_u64()
+        })
+    }
+    let d1 = run_custom(1u64)
+    let d2 = run_custom(2u64)
+    let d4 = run_custom(4u64)
+    std.test.assert_eq("par_for_each_vec4_rw 1T == 2T", d1, d2)
+    std.test.assert_eq("par_for_each_vec4_rw 1T == 4T", d1, d4)
+}

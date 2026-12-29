@@ -40,15 +40,28 @@ pub fn WorldCrowdsCache.clone_cache(c: WorldCrowdsCache) -> WorldCrowdsCache {
     }
 }
 
-/// Immutable baked walk-surface profiles held out of per-tick copies via `without_tables`/`take_tables`.
+/// Immutable baked walk-surface profiles, `ZoneGraph`, and 50k LOD / ORCA workspaces held out of
+/// per-tick copies via O(1) `without_tables` / `take_tables` handoff (zero per-tick heap allocations!).
 pub struct CrowdsWorldTables {
     pub surfaces: Vec<WalkSurfaceProfileView>
     pub nav_json: Option<str>
     pub water_y: f32
+    pub zone_graph: ZoneGraph
+    pub lod_world: CrowdLodWorld
+    pub orca_params: OrcaParams
+    pub orca_enabled: bool
 }
 
 pub fn CrowdsWorldTables.empty() -> CrowdsWorldTables {
-    CrowdsWorldTables { surfaces: Vec.new<WalkSurfaceProfileView>(), nav_json: .None, water_y: -1000.0f32 }
+    CrowdsWorldTables {
+        surfaces: Vec.new<WalkSurfaceProfileView>()
+        nav_json: .None
+        water_y: -1000.0f32
+        zone_graph: ZoneGraph.empty()
+        lod_world: CrowdLodWorld.empty()
+        orca_params: OrcaParams.default()
+        orca_enabled: false
+    }
 }
 
 pub fn CrowdsWorldTables.clone_tables(t: CrowdsWorldTables) -> CrowdsWorldTables {
@@ -90,6 +103,10 @@ pub fn CrowdsWorldTables.clone_tables(t: CrowdsWorldTables) -> CrowdsWorldTables
         surfaces: move ss
         nav_json: match t.nav_json { .Some(s) => .Some(s.clone()), .None => .None }
         water_y: t.water_y
+        zone_graph: t.zone_graph.clone_graph()
+        lod_world: t.lod_world.clone_world()
+        orca_params: t.orca_params
+        orca_enabled: t.orca_enabled
     }
 }
 
@@ -978,6 +995,60 @@ pub fn crowds_world_methods() -> Vec<world.PluginMethod> {
             args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"offset":{"type":"integer"}}}"##
             result_json: r##"{"type":"object","properties":{"integrated":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}},"positions":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"goals":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"state":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"heldTicks":{"type":"array","items":{"type":"integer"}},"tick":{"type":"integer"}}}"##
         },
+        world.PluginMethod {
+            name: "zoneLane", command: true
+            about: r##"Author a curved Cubic Hermite or Catmull-Rom ZoneGraph spline lane with uniform arc-length LUT."##
+            args_json: r##"{"type":"object","properties":{"lane":{"type":"integer"},"mode":{"type":"string"},"closed":{"type":"boolean"},"tension":{"type":"number"},"nextLane":{"type":"integer"},"substeps":{"type":"integer"},"knots":{"type":"array"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "zoneCorridor", command: true
+            about: r##"Register a multi-lane curved ZoneGraph corridor with lane-change rate and density cap."##
+            args_json: r##"{"type":"object","properties":{"corridor":{"type":"integer"},"lane":{"type":"integer"},"subLanes":{"type":"integer"},"laneWidth":{"type":"number"},"bidirectional":{"type":"boolean"},"laneChangeRate":{"type":"number"},"densityCap":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "zoneMerge", command: true
+            about: r##"Register a deterministic conflict-free priority-yield intersection/merge reservation zone."##
+            args_json: r##"{"type":"object","properties":{"merge":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"radius":{"type":"number"},"capacity":{"type":"integer"},"quantum":{"type":"integer"},"branches":{"type":"array"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "orcaConfig", command: true
+            about: r##"Configure exact 2D/3D Van den Berg ORCA velocity-obstacle collision avoidance parameters."##
+            args_json: r##"{"type":"object","properties":{"enabled":{"type":"boolean"},"timeHorizon":{"type":"number"},"timeHorizonObst":{"type":"number"},"maxNeighbors":{"type":"integer"},"neighborDist":{"type":"number"},"symmetryBias":{"type":"number"},"enabled3d":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "crowdLodSpawn", command: true
+            about: r##"Spawn hierarchical 3-tier LOD agents (Tier 0 ORCA, Tier 1 ZoneGraph, Tier 2 Ambient) onto ZoneGraph lanes."##
+            args_json: r##"{"type":"object","properties":{"count":{"type":"integer"},"radius":{"type":"number"},"speed":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"seed":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "crowdLodFocus", command: true
+            about: r##"Update the hierarchical LOD viewer focus position, tier radii, hysteresis, and Tier 0 ORCA budget."##
+            args_json: r##"{"type":"object","properties":{"focus":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"tier0Radius":{"type":"number"},"tier1Radius":{"type":"number"},"hysteresis":{"type":"number"},"tier0Budget":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "zoneSample", command: false
+            about: r##"Sample a curved ZoneGraph lane at constant-speed arc-length distance and lateral offset."##
+            args_json: r##"{"type":"object","properties":{"lane":{"type":"integer"},"distance":{"type":"number"},"lateral":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"found":{"type":"boolean"},"lane":{"type":"integer"},"length":{"type":"number"},"s":{"type":"number"},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"tangent":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"right":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+        },
+        world.PluginMethod {
+            name: "zoneGraph", command: false
+            about: r##"Inspect summary counts and total arc length of the authored ZoneGraph."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"revision":{"type":"integer"},"lanes":{"type":"integer"},"corridors":{"type":"integer"},"merges":{"type":"integer"},"totalLength":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "crowdLod", command: false
+            about: r##"Inspect hierarchical 3-tier LOD population counts, promotions, demotions, and focus bounds."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"integer"},"total":{"type":"integer"},"tier0":{"type":"integer"},"tier1":{"type":"integer"},"tier2":{"type":"integer"},"promotions":{"type":"integer"},"demotions":{"type":"integer"}}}"##
+        },
     ]
 }
 
@@ -1094,6 +1165,27 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             .Some(pl) => match pl.navigation_json { .Some(s) => .Some(s.clone()), .None => .None }
             .None => .None
         }
+        let zg = ZoneGraph.empty()
+        let orca_params = OrcaParams.default()
+        let orca_enabled: bool = false
+        if !config_json.trim().is_empty() {
+            if (try parse_json_str(config_json)) is .Ok(cfg_val) {
+                if jget(cfg_val, "zoneGraph") is .Some(zg_val) {
+                    zg = ZoneGraph.from_json(zg_val) catch { e => fail crowds_refused(e) }
+                }
+                if jget(cfg_val, "orca") is .Some(ov) {
+                    if ov is .Bool { value } {
+                        orca_enabled = value
+                    } else if ov is .Object { .. } {
+                        orca_enabled = match jget(ov, "enabled") { .Some(b) => j_as_bool(b).unwrap_or(true), .None => true }
+                        if jget(ov, "timeHorizon") is .Some(v) && j_as_f64(v) is .Some(f) { orca_params.time_horizon = canon_f32(f.to_f32()) }
+                        if jget(ov, "neighborDist") is .Some(v) && j_as_f64(v) is .Some(f) { orca_params.neighbor_dist = canon_f32(f.to_f32()) }
+                    }
+                }
+            }
+        }
+        let lod_world = CrowdLodWorld.empty()
+        lod_world.orca_params = orca_params
         SimState {
             crowds: move st
             cache: WorldCrowdsCache.empty()
@@ -1101,6 +1193,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 surfaces: Vec.new<WalkSurfaceProfileView>()
                 nav_json: move nav_json
                 water_y: project.game.environment.water_y
+                zone_graph: move zg
+                lod_world: move lod_world
+                orca_params
+                orca_enabled
             }
         }
     }
@@ -1132,6 +1228,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             state.cache_dirty = false
         }
         world_steer_step(mut state.crowds, state.cache, at, terrain, others, mut physics)
+        if state.tables.orca_enabled {
+            steer_refine_requests_orca_simpool(mut state.crowds, state.tables.orca_params)
+        }
+        if !state.tables.lod_world.agents.is_empty() {
+            state.tables.lod_world.step(mut state.tables.zone_graph, at.dt)
+        }
     }
 
     fn post_physics(
@@ -1153,6 +1255,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
 
     fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
         state.crowds.shift(delta)
+        state.tables.zone_graph.shift(delta)
+        state.tables.lod_world.shift(delta)
     }
 
     fn query(
@@ -1165,6 +1269,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if method == "__live_query" {
             return jencode_sorted(state.crowds.query_live_json(args, at.tick))
         }
+        let zq = crowds_try_zone_orca_query(state.tables.zone_graph, state.tables.lod_world, method, args) catch {
+            e => fail crowds_bad_cmd(e)
+        }
+        if zq is .Some(zv) { return jencode_sorted(zv) }
         let val = state.crowds.execute_query(method, args) catch { e => fail crowds_bad_cmd(e) }
         jencode_sorted(val)
     }
@@ -1176,6 +1284,16 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
             e => fail crowds_bad_cmd(e)
         }
+        let zc = crowds_try_zone_orca_command(
+            mut state.tables.zone_graph,
+            mut state.tables.lod_world,
+            mut state.tables.orca_params,
+            mut state.tables.orca_enabled,
+            method,
+            args,
+            at.tick,
+        ) catch { e => fail crowds_bad_cmd(e) }
+        if zc is .Some(zv) { return jencode_sorted(zv) }
         if method == "surface" && state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
             state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
         }

@@ -1,0 +1,2151 @@
+/// Effect-Checked Deterministic Multithreaded Archetype SoA ECS (`ArchetypeWorld`,
+/// `ArchetypeTable`, `ColumnSlab`, `SystemSchedule`, `CommandBuffer`, `PEEC` binary slab snapshot).
+///
+/// Key architectural properties:
+/// - Cache-friendly Archetype SoA storage: entities grouped by 128-bit `ComponentMask`
+///   (`{ lo: u64, hi: u64 }`) into contiguous fixed-stride `@pod` binary `ColumnSlab` buffers
+///   (zero JSON marshaling on hot paths; supports 0-byte tags, arbitrary `@pod` byte strides,
+///   aligned `EcsWord` columns, and SIMD-friendly 16-byte `EcsVec4` columns).
+/// - Static Disjoint Read/Write Parallel System Scheduler (`SystemSchedule`): each system
+///   declares `(reads, writes, filter_with, filter_without)` masks; `compile()` constructs a
+///   deterministic conflict DAG (respecting both component-mask disjointness AND archetype-filter
+///   disjointness!), detects dependency cycles, and packs non-conflicting systems into parallel
+///   waves with zero STM rollback overhead.
+/// - Safe `std.sync.SimPool` execution (ZERO `std.Unsafe`, ZERO FFI, Wasm32 clean, `caps: []`):
+///   dispatches both concurrent multi-system waves (extracting disjoint writable `ColumnSlab`s
+///   via O(1) `std.mem.swap` into `WaveTask` slots) AND per-chunk entity range iterations across
+///   contiguous SoA columns with **0-ULP bit-exact `1T == 2T == 4T` determinism**.
+/// - Deferred deterministic `CommandBuffer` for structural spawn / despawn / add-component /
+///   remove-component archetype migration, canonicalized by entity ID at wave barriers.
+/// - Zero-copy binary slab `as_bytes()` views and `PEEC` v1 binary snapshot/restore + digest.
+namespace world
+
+pub const ECS_MAX_COMPONENTS: u32 = 128u32
+pub const ECS_SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 69u8, 67u8] // b"PEEC"
+pub const ECS_SNAPSHOT_VERSION: u32 = 1u32
+pub const ECS_DEFAULT_CHUNK_ROWS: u64 = 1024u64
+
+// ============================================================================
+// Errors & Built-in `@pod` Fixed-Stride Component Types (All < 104 B!)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct EcsError {
+    pub message: str
+}
+
+pub fn ecs_err(msg: str) -> EcsError {
+    EcsError { message: msg.clone() }
+}
+
+/// Stable generational entity handle (8 bytes, `@pod`).
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsEntity {
+    pub index: u32
+    pub generation: u32
+}
+
+@deterministic
+@inline
+pub fn EcsEntity.null() -> EcsEntity {
+    EcsEntity { index: 0xffff_ffffu32, generation: 0u32 }
+}
+
+@deterministic
+@inline
+pub fn EcsEntity.is_null(e: EcsEntity) -> bool {
+    e.generation == 0u32 && e.index == 0xffff_ffffu32
+}
+
+@deterministic
+@inline
+pub fn EcsEntity.to_u64(e: EcsEntity) -> u64 {
+    (e.generation.to_u64() << 32u64) | e.index.to_u64()
+}
+
+/// 4-byte aligned `@pod` word for zero-copy `std.pod.vec_as_bytes` word columns.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsWord {
+    pub bits: u32
+}
+
+/// 16-byte SIMD-friendly `@pod` 4-float component lane (Position, Velocity, Accel, Health, etc.).
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsVec4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@deterministic
+@inline
+pub fn EcsVec4.zero() -> EcsVec4 {
+    EcsVec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+}
+
+@deterministic
+@inline
+pub fn EcsVec4.new(x: f32, y: f32, z: f32, w: f32) -> EcsVec4 {
+    EcsVec4 { x, y, z, w }
+}
+
+/// Standard 32-byte `@pod` transform component (`pos.xyz + scale`, `rot.xyzw`).
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsTransform {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub scale: f32
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub rw: f32
+}
+
+@deterministic
+@inline
+pub fn EcsTransform.identity() -> EcsTransform {
+    EcsTransform {
+        px: 0.0f32, py: 0.0f32, pz: 0.0f32, scale: 1.0f32
+        rx: 0.0f32, ry: 0.0f32, rz: 0.0f32, rw: 1.0f32
+    }
+}
+
+/// Standard 16-byte `@pod` health / vitals component.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsHealth {
+    pub hp: f32
+    pub max_hp: f32
+    pub regen: f32
+    pub shield: f32
+}
+
+/// Standard 16-byte `@pod` bounding sphere component.
+@pod
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct EcsBounds {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub radius: f32
+}
+
+/// Internal entity directory entry (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct EntityLoc {
+    pub archetype: u32
+    pub row: u32
+    pub generation: u32
+    pub alive: u32
+}
+
+// ============================================================================
+// 128-Bit ComponentMask (16 bytes, Supports 128 Distinct Component Types)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ComponentMask {
+    pub lo: u64
+    pub hi: u64
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.empty() -> ComponentMask {
+    ComponentMask { lo: 0u64, hi: 0u64 }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.single(comp_id: u32) -> ComponentMask {
+    if comp_id < 64u32 {
+        ComponentMask { lo: 1u64 << comp_id.to_u64(), hi: 0u64 }
+    } else if comp_id < ECS_MAX_COMPONENTS {
+        ComponentMask { lo: 0u64, hi: 1u64 << (comp_id - 64u32).to_u64() }
+    } else {
+        ComponentMask.empty()
+    }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.with(m: ComponentMask, comp_id: u32) -> ComponentMask {
+    if comp_id < 64u32 {
+        ComponentMask { lo: m.lo | (1u64 << comp_id.to_u64()), hi: m.hi }
+    } else if comp_id < ECS_MAX_COMPONENTS {
+        ComponentMask { lo: m.lo, hi: m.hi | (1u64 << (comp_id - 64u32).to_u64()) }
+    } else {
+        m
+    }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.without(m: ComponentMask, comp_id: u32) -> ComponentMask {
+    if comp_id < 64u32 {
+        ComponentMask { lo: m.lo & ((1u64 << comp_id.to_u64()) ^ 0xffff_ffff_ffff_ffffu64), hi: m.hi }
+    } else if comp_id < ECS_MAX_COMPONENTS {
+        ComponentMask { lo: m.lo, hi: m.hi & ((1u64 << (comp_id - 64u32).to_u64()) ^ 0xffff_ffff_ffff_ffffu64) }
+    } else {
+        m
+    }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.has(m: ComponentMask, comp_id: u32) -> bool {
+    if comp_id < 64u32 {
+        (m.lo & (1u64 << comp_id.to_u64())) != 0u64
+    } else if comp_id < ECS_MAX_COMPONENTS {
+        (m.hi & (1u64 << (comp_id - 64u32).to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.union(a: ComponentMask, b: ComponentMask) -> ComponentMask {
+    ComponentMask { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.intersect(a: ComponentMask, b: ComponentMask) -> ComponentMask {
+    ComponentMask { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.intersects(a: ComponentMask, b: ComponentMask) -> bool {
+    ((a.lo & b.lo) | (a.hi & b.hi)) != 0u64
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.contains_all(m: ComponentMask, req: ComponentMask) -> bool {
+    ((m.lo & req.lo) == req.lo) && ((m.hi & req.hi) == req.hi)
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.is_empty(m: ComponentMask) -> bool {
+    m.lo == 0u64 && m.hi == 0u64
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.popcount(m: ComponentMask) -> u32 {
+    m.lo.popcount().to_u32() + m.hi.popcount().to_u32()
+}
+
+@deterministic
+@inline
+pub fn ComponentMask.cmp_order(a: ComponentMask, b: ComponentMask) -> i32 {
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    0i32
+}
+
+@deterministic
+@overflow(wrap)
+@inline
+pub fn ComponentMask.hash64(m: ComponentMask) -> u64 {
+    let h = m.lo ^ (m.hi * 0x9e37_79b9_7f4a_7c15u64)
+    let h2 = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let h3 = (h2 ^ (h2 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    h3 ^ (h3 >> 31u64)
+}
+
+/// Archetype query filter (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct ArchetypeFilter {
+    pub with_mask: ComponentMask
+    pub without_mask: ComponentMask
+}
+
+@deterministic
+@inline
+pub fn ArchetypeFilter.new(with_mask: ComponentMask, without_mask: ComponentMask) -> ArchetypeFilter {
+    ArchetypeFilter { with_mask, without_mask }
+}
+
+@deterministic
+@inline
+pub fn ArchetypeFilter.matches(f: ArchetypeFilter, arch_mask: ComponentMask) -> bool {
+    arch_mask.contains_all(f.with_mask) && !arch_mask.intersects(f.without_mask)
+}
+
+// ============================================================================
+// Component Metadata & Contiguous SoA `ColumnSlab`
+// ============================================================================
+
+/// Storage backing class for a `ColumnSlab`.
+/// All three kinds expose zero-copy contiguous little-endian binary views via `as_bytes()`.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    /// Arbitrary fixed-stride `@pod` byte column (including 0-byte tag components).
+    RawBytes
+    /// 16-byte SIMD-friendly `EcsVec4` column (`stride_bytes == 16`).
+    Vec4F32
+    /// 4-byte-multiple aligned `EcsWord` column (`stride_bytes == 4 * k`).
+    WordsU32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComponentDesc {
+    pub id: u32
+    pub stride_bytes: u32
+    pub align_bytes: u32
+    pub kind: ColumnKind
+    pub name_hash: u64
+}
+
+@deterministic
+@overflow(wrap)
+priv fn ecs_fnv1a_64(name: str) -> u64 {
+    let bs: [u8] = name
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Contiguous Structure-of-Arrays component column slab (zero JSON, fixed-stride binary).
+pub struct ColumnSlab {
+    pub component_id: u32
+    pub stride_bytes: u32
+    pub kind: ColumnKind
+    pub len: u64
+    pub bytes: Vec<u8>
+    pub vec4s: Vec<EcsVec4>
+    pub words: Vec<EcsWord>
+}
+
+pub fn ColumnSlab.empty(component_id: u32, stride_bytes: u32, kind: ColumnKind) -> ColumnSlab {
+    ColumnSlab {
+        component_id
+        stride_bytes
+        kind
+        len: 0u64
+        bytes: Vec.new<u8>()
+        vec4s: Vec.new<EcsVec4>()
+        words: Vec.new<EcsWord>()
+    }
+}
+
+pub fn ColumnSlab.with_capacity(
+    component_id: u32,
+    stride_bytes: u32,
+    kind: ColumnKind,
+    cap_rows: u64,
+) -> ColumnSlab {
+    match kind {
+        .RawBytes => ColumnSlab {
+            component_id, stride_bytes, kind, len: 0u64
+            bytes: Vec.with_capacity<u8>(cap_rows * stride_bytes.to_u64())
+            vec4s: Vec.new<EcsVec4>()
+            words: Vec.new<EcsWord>()
+        }
+        .Vec4F32 => ColumnSlab {
+            component_id, stride_bytes: 16u32, kind, len: 0u64
+            bytes: Vec.new<u8>()
+            vec4s: Vec.with_capacity<EcsVec4>(cap_rows)
+            words: Vec.new<EcsWord>()
+        }
+        .WordsU32 => {
+            let sw = stride_bytes.to_u64() / 4u64
+            ColumnSlab {
+                component_id, stride_bytes, kind, len: 0u64
+                bytes: Vec.new<u8>()
+                vec4s: Vec.new<EcsVec4>()
+                words: Vec.with_capacity<EcsWord>(cap_rows * sw)
+            }
+        }
+    }
+}
+
+pub fn ColumnSlab.clone_slab(s: ColumnSlab) -> ColumnSlab {
+    let bytes = Vec.with_capacity<u8>(s.bytes.len()); bytes.append_copy(s.bytes)
+    let vec4s = Vec.with_capacity<EcsVec4>(s.vec4s.len()); vec4s.append_copy(s.vec4s)
+    let words = Vec.with_capacity<EcsWord>(s.words.len()); words.append_copy(s.words)
+    ColumnSlab {
+        component_id: s.component_id
+        stride_bytes: s.stride_bytes
+        kind: s.kind
+        len: s.len
+        bytes: move bytes
+        vec4s: move vec4s
+        words: move words
+    }
+}
+
+/// Zero-copy raw binary view over the entire contiguous column slab!
+pub fn ColumnSlab.as_bytes(s: ColumnSlab) -> [u8] {
+    match s.kind {
+        .RawBytes => s.bytes.view_of()
+        .Vec4F32 => std.pod.vec_as_bytes<EcsVec4>(s.vec4s)
+        .WordsU32 => std.pod.vec_as_bytes<EcsWord>(s.words)
+    }
+}
+
+@deterministic
+@inline
+priv fn read_u32_le_ecs(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@deterministic
+@inline
+priv fn write_u32_le_ecs(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Appends one zero-initialized row to the column slab.
+@deterministic
+pub fn ColumnSlab.push_zero(mut s: ColumnSlab) {
+    match s.kind {
+        .RawBytes => {
+            let stride = s.stride_bytes.to_u64()
+            for _ in 0u64..stride { s.bytes.push(0u8) }
+        }
+        .Vec4F32 => {
+            s.vec4s.push(EcsVec4.zero())
+        }
+        .WordsU32 => {
+            let sw = s.stride_bytes.to_u64() / 4u64
+            for _ in 0u64..sw { s.words.push(EcsWord { bits: 0u32 }) }
+        }
+    }
+    s.len = s.len + 1u64
+}
+
+/// Appends one row initialized from raw little-endian bytes (`raw.len() == stride_bytes`).
+@deterministic
+pub fn ColumnSlab.push_bytes(mut s: ColumnSlab, raw: [u8]) {
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            for i in 0u64..stride {
+                s.bytes.push(if i < raw.len() { raw[i] } else { 0u8 })
+            }
+        }
+        .Vec4F32 => {
+            if raw.len() >= 16u64 {
+                s.vec4s.push(EcsVec4 {
+                    x: std.f32.from_bits(read_u32_le_ecs(raw, 0u64))
+                    y: std.f32.from_bits(read_u32_le_ecs(raw, 4u64))
+                    z: std.f32.from_bits(read_u32_le_ecs(raw, 8u64))
+                    w: std.f32.from_bits(read_u32_le_ecs(raw, 12u64))
+                })
+            } else {
+                s.vec4s.push(EcsVec4.zero())
+            }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            for wi in 0u64..sw {
+                let off = wi * 4u64
+                let bits = if off + 4u64 <= raw.len() { read_u32_le_ecs(raw, off) } else { 0u32 }
+                s.words.push(EcsWord { bits })
+            }
+        }
+    }
+    s.len = s.len + 1u64
+}
+
+/// Overwrites row `row` with raw little-endian bytes (`raw.len() == stride_bytes`).
+@deterministic
+pub fn ColumnSlab.write_row_bytes(mut s: ColumnSlab, row: u64, raw: [u8]) {
+    if row >= s.len { return }
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            let base = row * stride
+            let lim = if raw.len() < stride { raw.len() } else { stride }
+            for i in 0u64..lim { s.bytes[base + i] = raw[i] }
+        }
+        .Vec4F32 => {
+            if raw.len() >= 16u64 {
+                s.vec4s[row] = EcsVec4 {
+                    x: std.f32.from_bits(read_u32_le_ecs(raw, 0u64))
+                    y: std.f32.from_bits(read_u32_le_ecs(raw, 4u64))
+                    z: std.f32.from_bits(read_u32_le_ecs(raw, 8u64))
+                    w: std.f32.from_bits(read_u32_le_ecs(raw, 12u64))
+                }
+            }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            let base = row * sw
+            for wi in 0u64..sw {
+                let off = wi * 4u64
+                if off + 4u64 <= raw.len() {
+                    s.words[base + wi] = EcsWord { bits: read_u32_le_ecs(raw, off) }
+                }
+            }
+        }
+    }
+}
+
+/// Copies row `src_row` from `src` and appends it to `dst` (for archetype migration).
+@deterministic
+pub fn ColumnSlab.push_row_from(mut dst: ColumnSlab, src: ColumnSlab, src_row: u64) {
+    let stride = dst.stride_bytes.to_u64()
+    match dst.kind {
+        .RawBytes => {
+            let base = src_row * stride
+            for i in 0u64..stride { dst.bytes.push(src.bytes[base + i]) }
+        }
+        .Vec4F32 => {
+            dst.vec4s.push(src.vec4s[src_row])
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            let base = src_row * sw
+            for wi in 0u64..sw { dst.words.push(src.words[base + wi]) }
+        }
+    }
+    dst.len = dst.len + 1u64
+}
+
+/// O(1) swap-remove of `row` (moves the last row into `row` and shrinks by 1).
+@deterministic
+pub fn ColumnSlab.swap_remove_row(mut s: ColumnSlab, row: u64) {
+    if s.len == 0u64 || row >= s.len { return }
+    let last = s.len - 1u64
+    let stride = s.stride_bytes.to_u64()
+    match s.kind {
+        .RawBytes => {
+            if row != last && stride > 0u64 {
+                let d_off = row * stride
+                let s_off = last * stride
+                for i in 0u64..stride { s.bytes[d_off + i] = s.bytes[s_off + i] }
+            }
+            for _ in 0u64..stride { let _ = s.bytes.pop() catch { _ => 0u8 } }
+        }
+        .Vec4F32 => {
+            if row != last { s.vec4s[row] = s.vec4s[last] }
+            let _ = s.vec4s.pop() catch { _ => EcsVec4.zero() }
+        }
+        .WordsU32 => {
+            let sw = stride / 4u64
+            if row != last && sw > 0u64 {
+                let d_off = row * sw
+                let s_off = last * sw
+                for wi in 0u64..sw { s.words[d_off + wi] = s.words[s_off + wi] }
+            }
+            for _ in 0u64..sw { let _ = s.words.pop() catch { _ => EcsWord { bits: 0u32 } } }
+        }
+    }
+    s.len = last
+}
+
+/// Reads row `row` as a freshly owned byte vector (`stride_bytes` bytes).
+pub fn ColumnSlab.read_row_bytes(s: ColumnSlab, row: u64) -> Vec<u8> {
+    let stride = s.stride_bytes.to_u64()
+    let out = Vec.filled<u8>(stride, 0u8)
+    if row >= s.len || stride == 0u64 { return out }
+    let raw = s.as_bytes()
+    let base = row * stride
+    for i in 0u64..stride { out[i] = raw[base + i] }
+    out
+}
+
+/// Loads a `@pod` value `T` directly from row `row` without JSON marshaling.
+pub fn ColumnSlab.get_pod<T: std.Pod + std.Copy>(s: ColumnSlab, row: u64) -> Option<T> {
+    let stride = s.stride_bytes.to_u64()
+    if row >= s.len || stride == 0u64 { return .None }
+    let raw = s.as_bytes()
+    let base = row * stride
+    match std.pod.from_bytes<T>(raw[base..base + stride]) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Writes a `@pod` value `T` directly into row `row` without JSON marshaling.
+pub fn ColumnSlab.set_pod<T: std.Pod + std.Copy>(mut s: ColumnSlab, row: u64, val: T) {
+    let bs = std.pod.to_bytes<T>(val)
+    s.write_row_bytes(row, bs.view_of())
+}
+
+// ============================================================================
+// `ArchetypeTable` (Dense Entity Vector + Aligned Contiguous SoA Columns)
+// ============================================================================
+
+pub struct ArchetypeTable {
+    pub id: u32
+    pub mask: ComponentMask
+    pub entities: Vec<EcsEntity>
+    pub columns: Vec<ColumnSlab>
+    /// Direct O(1) map from `component_id (0..128)` -> column index (or `-1` if absent).
+    pub comp_to_col: Vec<i16>
+}
+
+pub fn ArchetypeTable.new(id: u32, mask: ComponentMask, registry: [ComponentDesc]) -> ArchetypeTable {
+    let comp_to_col = Vec.filled<i16>(ECS_MAX_COMPONENTS.to_u64(), -1i16)
+    let columns = Vec.new<ColumnSlab>()
+    for cid in 0u32..ECS_MAX_COMPONENTS {
+        if mask.has(cid) {
+            let desc = registry[cid.to_u64()]
+            comp_to_col[cid.to_u64()] = columns.len().to_i16()
+            columns.push(ColumnSlab.empty(cid, desc.stride_bytes, desc.kind))
+        }
+    }
+    ArchetypeTable {
+        id
+        mask
+        entities: Vec.new<EcsEntity>()
+        columns: move columns
+        comp_to_col: move comp_to_col
+    }
+}
+
+@deterministic
+@inline
+pub fn ArchetypeTable.len(t: ArchetypeTable) -> u64 {
+    t.entities.len()
+}
+
+@deterministic
+@inline
+pub fn ArchetypeTable.col_index(t: ArchetypeTable, comp_id: u32) -> Option<u64> {
+    if comp_id >= ECS_MAX_COMPONENTS { return .None }
+    let idx = t.comp_to_col[comp_id.to_u64()]
+    if idx < 0i16 { .None } else { .Some(idx.to_u64()) }
+}
+
+@deterministic
+pub fn ArchetypeTable.push_zero_entity(mut t: ArchetypeTable, ent: EcsEntity) -> u64 {
+    let row = t.entities.len()
+    t.entities.push(ent)
+    for ci in 0u64..t.columns.len() {
+        t.columns[ci].push_zero()
+    }
+    row
+}
+
+/// O(1) swap-remove of `row` from the archetype table.
+/// Returns `.Some(swapped_entity)` if the tail entity was moved into `row`.
+@deterministic
+pub fn ArchetypeTable.swap_remove(mut t: ArchetypeTable, row: u64) -> Option<EcsEntity> {
+    let n = t.entities.len()
+    if n == 0u64 || row >= n { return .None }
+    let last = n - 1u64
+    let moved: Option<EcsEntity> = if row != last {
+        let tail = t.entities[last]
+        t.entities[row] = tail
+        .Some(tail)
+    } else {
+        .None
+    }
+    let _ = t.entities.pop() catch { _ => EcsEntity.null() }
+    for ci in 0u64..t.columns.len() {
+        t.columns[ci].swap_remove_row(row)
+    }
+    moved
+}
+
+// ============================================================================
+// `ArchetypeWorld`: Complete Archetype SoA Registry, Entity Table & Binary Snapshots
+// ============================================================================
+
+pub struct ArchetypeWorld {
+    pub registry: Vec<ComponentDesc>
+    pub archetypes: Vec<ArchetypeTable>
+    pub entity_locs: Vec<EntityLoc>
+    pub free_slots: Vec<u32>
+    pub alive_count: u64
+    pub tick: u64
+}
+
+pub fn ArchetypeWorld.new() -> ArchetypeWorld {
+    let empty_reg: [ComponentDesc; 0] = []
+    let archetypes = Vec.with_capacity<ArchetypeTable>(16u64)
+    archetypes.push(ArchetypeTable.new(0u32, ComponentMask.empty(), empty_reg))
+    ArchetypeWorld {
+        registry: Vec.with_capacity<ComponentDesc>(32u64)
+        archetypes: move archetypes
+        entity_locs: Vec.with_capacity<EntityLoc>(256u64)
+        free_slots: Vec.new<u32>()
+        alive_count: 0u64
+        tick: 0u64
+    }
+}
+
+/// Registers an arbitrary fixed-stride `@pod` byte component (supports 0-byte tags up to any stride).
+pub fn ArchetypeWorld.register_component(
+    mut w: ArchetypeWorld,
+    name: str,
+    stride_bytes: u32,
+    align_bytes: u32,
+) -> u32 fails { EcsError } {
+    if w.registry.len() >= ECS_MAX_COMPONENTS.to_u64() {
+        fail ecs_err("ArchetypeWorld supports at most 128 component types")
+    }
+    let id = w.registry.len().to_u32()
+    w.registry.push(ComponentDesc {
+        id
+        stride_bytes
+        align_bytes: if align_bytes == 0u32 { 1u32 } else { align_bytes }
+        kind: .RawBytes
+        name_hash: ecs_fnv1a_64(name)
+    })
+    id
+}
+
+/// Registers a 16-byte SIMD-friendly `EcsVec4` SoA component column (zero-copy `vec_as_bytes`).
+pub fn ArchetypeWorld.register_vec4_component(mut w: ArchetypeWorld, name: str) -> u32 fails { EcsError } {
+    if w.registry.len() >= ECS_MAX_COMPONENTS.to_u64() {
+        fail ecs_err("ArchetypeWorld supports at most 128 component types")
+    }
+    let id = w.registry.len().to_u32()
+    w.registry.push(ComponentDesc {
+        id
+        stride_bytes: 16u32
+        align_bytes: 16u32
+        kind: .Vec4F32
+        name_hash: ecs_fnv1a_64(name)
+    })
+    id
+}
+
+/// Registers a 4-byte-multiple aligned `EcsWord` SoA component column.
+pub fn ArchetypeWorld.register_word_component(
+    mut w: ArchetypeWorld,
+    name: str,
+    word_count: u32,
+) -> u32 fails { EcsError } {
+    if w.registry.len() >= ECS_MAX_COMPONENTS.to_u64() {
+        fail ecs_err("ArchetypeWorld supports at most 128 component types")
+    }
+    let id = w.registry.len().to_u32()
+    w.registry.push(ComponentDesc {
+        id
+        stride_bytes: word_count * 4u32
+        align_bytes: 4u32
+        kind: .WordsU32
+        name_hash: ecs_fnv1a_64(name)
+    })
+    id
+}
+
+/// Finds or creates the archetype table matching `mask`.
+@deterministic
+pub fn ArchetypeWorld.ensure_archetype(mut w: ArchetypeWorld, mask: ComponentMask) -> u32 {
+    for i in 0u64..w.archetypes.len() {
+        if w.archetypes[i].mask == mask { return i.to_u32() }
+    }
+    let id = w.archetypes.len().to_u32()
+    w.archetypes.push(ArchetypeTable.new(id, mask, w.registry.view_of()))
+    id
+}
+
+/// Returns canonical sorted archetype indices matching `filter`.
+@deterministic
+pub fn ArchetypeWorld.matching_archetypes(w: ArchetypeWorld, filter: ArchetypeFilter) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..w.archetypes.len() {
+        if filter.matches(w.archetypes[i].mask) {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Counts total live entities matching `filter`.
+@deterministic
+pub fn ArchetypeWorld.count_matching(w: ArchetypeWorld, filter: ArchetypeFilter) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..w.archetypes.len() {
+        if filter.matches(w.archetypes[i].mask) {
+            total = total + w.archetypes[i].len()
+        }
+    }
+    total
+}
+
+@deterministic
+@inline
+pub fn ArchetypeWorld.is_alive(w: ArchetypeWorld, ent: EcsEntity) -> bool {
+    let idx = ent.index.to_u64()
+    if idx >= w.entity_locs.len() { return false }
+    let loc = w.entity_locs[idx]
+    loc.alive != 0u32 && loc.generation == ent.generation
+}
+
+/// Allocates a new entity handle and inserts it (zero-initialized) into the archetype for `mask`.
+@deterministic
+pub fn ArchetypeWorld.spawn_with_mask(mut w: ArchetypeWorld, mask: ComponentMask) -> EcsEntity {
+    let arch_id = w.ensure_archetype(mask)
+    let ent = if !w.free_slots.is_empty() {
+        let idx = w.free_slots.pop() catch { _ => 0u32 }
+        let gen = w.entity_locs[idx.to_u64()].generation
+        EcsEntity { index: idx, generation: gen }
+    } else {
+        let idx = w.entity_locs.len().to_u32()
+        w.entity_locs.push(EntityLoc { archetype: 0u32, row: 0u32, generation: 1u32, alive: 0u32 })
+        EcsEntity { index: idx, generation: 1u32 }
+    }
+    let row = w.archetypes[arch_id.to_u64()].push_zero_entity(ent)
+    w.entity_locs[ent.index.to_u64()] = EntityLoc {
+        archetype: arch_id
+        row: row.to_u32()
+        generation: ent.generation
+        alive: 1u32
+    }
+    w.alive_count = w.alive_count + 1u64
+    ent
+}
+
+/// Batch-spawns `count` zero-initialized entities into the archetype for `mask` in one contiguous reserve.
+@deterministic
+pub fn ArchetypeWorld.spawn_batch(mut w: ArchetypeWorld, mask: ComponentMask, count: u64) -> Vec<EcsEntity> {
+    let arch_id = w.ensure_archetype(mask)
+    let out = Vec.with_capacity<EcsEntity>(count)
+    for _ in 0u64..count {
+        let ent = if !w.free_slots.is_empty() {
+            let idx = w.free_slots.pop() catch { _ => 0u32 }
+            let gen = w.entity_locs[idx.to_u64()].generation
+            EcsEntity { index: idx, generation: gen }
+        } else {
+            let idx = w.entity_locs.len().to_u32()
+            w.entity_locs.push(EntityLoc { archetype: 0u32, row: 0u32, generation: 1u32, alive: 0u32 })
+            EcsEntity { index: idx, generation: 1u32 }
+        }
+        let row = w.archetypes[arch_id.to_u64()].push_zero_entity(ent)
+        w.entity_locs[ent.index.to_u64()] = EntityLoc {
+            archetype: arch_id
+            row: row.to_u32()
+            generation: ent.generation
+            alive: 1u32
+        }
+        w.alive_count = w.alive_count + 1u64
+        out.push(ent)
+    }
+    out
+}
+
+/// Despawns `ent` via O(1) swap-remove, increments generation, and recycles its slot.
+@deterministic
+pub fn ArchetypeWorld.despawn(mut w: ArchetypeWorld, ent: EcsEntity) -> bool {
+    if !w.is_alive(ent) { return false }
+    let idx = ent.index.to_u64()
+    let loc = w.entity_locs[idx]
+    let moved = w.archetypes[loc.archetype.to_u64()].swap_remove(loc.row.to_u64())
+    if moved is .Some(tail_ent) {
+        w.entity_locs[tail_ent.index.to_u64()].row = loc.row
+    }
+    w.entity_locs[idx] = EntityLoc {
+        archetype: 0u32
+        row: 0u32
+        generation: loc.generation + 1u32
+        alive: 0u32
+    }
+    w.free_slots.push(ent.index)
+    w.alive_count = w.alive_count - 1u64
+    true
+}
+
+/// Writes an `EcsVec4` value to `ent`'s component column `comp_id`.
+@deterministic
+pub fn ArchetypeWorld.set_vec4(mut w: ArchetypeWorld, ent: EcsEntity, comp_id: u32, val: EcsVec4) -> bool {
+    if !w.is_alive(ent) { return false }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let arch_i = loc.archetype.to_u64()
+    let .Some(ci) = w.archetypes[arch_i].col_index(comp_id) else { return false }
+    if w.archetypes[arch_i].columns[ci].kind is .Vec4F32 {
+        w.archetypes[arch_i].columns[ci].vec4s[loc.row.to_u64()] = val
+        return true
+    }
+    let bs = std.pod.to_bytes<EcsVec4>(val)
+    w.archetypes[arch_i].columns[ci].write_row_bytes(loc.row.to_u64(), bs.view_of())
+    true
+}
+
+/// Reads an `EcsVec4` value from `ent`'s component column `comp_id`.
+@deterministic
+pub fn ArchetypeWorld.get_vec4(w: ArchetypeWorld, ent: EcsEntity, comp_id: u32) -> Option<EcsVec4> {
+    if !w.is_alive(ent) { return .None }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let arch_i = loc.archetype.to_u64()
+    let .Some(ci) = w.archetypes[arch_i].col_index(comp_id) else { return .None }
+    if w.archetypes[arch_i].columns[ci].kind is .Vec4F32 {
+        return .Some(w.archetypes[arch_i].columns[ci].vec4s[loc.row.to_u64()])
+    }
+    w.archetypes[arch_i].columns[ci].get_pod<EcsVec4>(loc.row.to_u64())
+}
+
+/// Generic `@pod` component setter (zero JSON).
+pub fn ArchetypeWorld.set_pod<T: std.Pod + std.Copy>(mut w: ArchetypeWorld, ent: EcsEntity, comp_id: u32, val: T) -> bool {
+    if !w.is_alive(ent) { return false }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let arch_i = loc.archetype.to_u64()
+    let .Some(ci) = w.archetypes[arch_i].col_index(comp_id) else { return false }
+    w.archetypes[arch_i].columns[ci].set_pod<T>(loc.row.to_u64(), val)
+    true
+}
+
+/// Generic `@pod` component getter (zero JSON).
+pub fn ArchetypeWorld.get_pod<T: std.Pod + std.Copy>(w: ArchetypeWorld, ent: EcsEntity, comp_id: u32) -> Option<T> {
+    if !w.is_alive(ent) { return .None }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let arch_i = loc.archetype.to_u64()
+    let .Some(ci) = w.archetypes[arch_i].col_index(comp_id) else { return .None }
+    w.archetypes[arch_i].columns[ci].get_pod<T>(loc.row.to_u64())
+}
+
+/// Writes raw fixed-stride component bytes to `ent`.
+@deterministic
+pub fn ArchetypeWorld.set_raw_bytes(mut w: ArchetypeWorld, ent: EcsEntity, comp_id: u32, raw: [u8]) -> bool {
+    if !w.is_alive(ent) { return false }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let arch_i = loc.archetype.to_u64()
+    let .Some(ci) = w.archetypes[arch_i].col_index(comp_id) else { return false }
+    w.archetypes[arch_i].columns[ci].write_row_bytes(loc.row.to_u64(), raw)
+    true
+}
+
+/// Returns the current `ComponentMask` of a live entity.
+@deterministic
+pub fn ArchetypeWorld.entity_mask(w: ArchetypeWorld, ent: EcsEntity) -> Option<ComponentMask> {
+    if !w.is_alive(ent) { return .None }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    .Some(w.archetypes[loc.archetype.to_u64()].mask)
+}
+
+/// Migrates `ent` from its current archetype to `target_mask`, copying all shared columns
+/// in binary form, initializing any newly added column `added_cid` with `added_bytes` (or zero),
+/// and O(1) swap-removing from the source archetype.
+@deterministic
+pub fn ArchetypeWorld.migrate_entity(
+    mut w: ArchetypeWorld,
+    ent: EcsEntity,
+    target_mask: ComponentMask,
+    added_cid: Option<u32>,
+    added_bytes: [u8],
+) -> bool {
+    if !w.is_alive(ent) { return false }
+    let idx = ent.index.to_u64()
+    let loc = w.entity_locs[idx]
+    let src_arch = loc.archetype.to_u64()
+    let src_row = loc.row.to_u64()
+    if w.archetypes[src_arch].mask == target_mask {
+        if added_cid is .Some(cid) {
+            let _ = w.set_raw_bytes(ent, cid, added_bytes)
+        }
+        return true
+    }
+    let dst_arch = w.ensure_archetype(target_mask).to_u64()
+    // Copy every column of `dst_arch` either from `src_arch` or `added_bytes` / zero.
+    let dst_row = w.archetypes[dst_arch].entities.len()
+    w.archetypes[dst_arch].entities.push(ent)
+    let dst_col_count = w.archetypes[dst_arch].columns.len()
+    for dci in 0u64..dst_col_count {
+        let cid = w.archetypes[dst_arch].columns[dci].component_id
+        let is_added = match added_cid { .Some(ac) => ac == cid, .None => false }
+        if is_added {
+            w.archetypes[dst_arch].columns[dci].push_bytes(added_bytes)
+        } else if w.archetypes[src_arch].col_index(cid) is .Some(sci) {
+            let row_bytes = w.archetypes[src_arch].columns[sci].read_row_bytes(src_row)
+            w.archetypes[dst_arch].columns[dci].push_bytes(row_bytes.view_of())
+        } else {
+            w.archetypes[dst_arch].columns[dci].push_zero()
+        }
+    }
+    // O(1) swap-remove from source archetype and patch moved entity's row.
+    let moved = w.archetypes[src_arch].swap_remove(src_row)
+    if moved is .Some(tail_ent) {
+        w.entity_locs[tail_ent.index.to_u64()].row = src_row.to_u32()
+    }
+    w.entity_locs[idx].archetype = dst_arch.to_u32()
+    w.entity_locs[idx].row = dst_row.to_u32()
+    true
+}
+
+/// Adds component `comp_id` with raw binary payload `raw` to `ent` (migrating archetype if needed).
+@deterministic
+pub fn ArchetypeWorld.add_component_raw(
+    mut w: ArchetypeWorld,
+    ent: EcsEntity,
+    comp_id: u32,
+    raw: [u8],
+) -> bool {
+    if !w.is_alive(ent) || comp_id >= w.registry.len().to_u32() { return false }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let next_mask = w.archetypes[loc.archetype.to_u64()].mask.with(comp_id)
+    w.migrate_entity(ent, next_mask, .Some(comp_id), raw)
+}
+
+/// Removes component `comp_id` from `ent` (migrating archetype if present).
+@deterministic
+pub fn ArchetypeWorld.remove_component(mut w: ArchetypeWorld, ent: EcsEntity, comp_id: u32) -> bool {
+    if !w.is_alive(ent) || comp_id >= w.registry.len().to_u32() { return false }
+    let loc = w.entity_locs[ent.index.to_u64()]
+    let cur_mask = w.archetypes[loc.archetype.to_u64()].mask
+    if !cur_mask.has(comp_id) { return false }
+    let empty_b: [u8; 0] = []
+    w.migrate_entity(ent, cur_mask.without(comp_id), .None, empty_b)
+}
+
+// ============================================================================
+// Deferred Deterministic `CommandBuffer` (Canonical Entity-ID Order at Wave Barriers)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CmdOpKind {
+    Spawn
+    AddComponent
+    RemoveComponent
+    Despawn
+}
+
+/// Compact structural command record (48 bytes < 104 B).
+@derive(Copy, Eq, Show)
+pub struct StructuralCmd {
+    pub kind: CmdOpKind
+    pub sequence: u32
+    pub entity: EcsEntity
+    pub temp_id: u32
+    pub component_id: u32
+    pub mask: ComponentMask
+    pub payload_off: u64
+    pub payload_len: u32
+}
+
+/// Component payload attachment for deferred `Spawn` commands (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct SpawnPayloadSpan {
+    pub spawn_seq: u32
+    pub component_id: u32
+    pub payload_off: u32
+    pub payload_len: u32
+}
+
+/// Deferred structural command buffer safe to populate from workers and apply deterministically
+/// at wave barriers in canonical `(kind_phase, entity_id / temp_id, component_id, sequence)` order.
+pub struct CommandBuffer {
+    pub cmds: Vec<StructuralCmd>
+    pub spawn_spans: Vec<SpawnPayloadSpan>
+    pub payload: Vec<u8>
+    pub next_seq: u32
+}
+
+pub fn CommandBuffer.new() -> CommandBuffer {
+    CommandBuffer {
+        cmds: Vec.new<StructuralCmd>()
+        spawn_spans: Vec.new<SpawnPayloadSpan>()
+        payload: Vec.new<u8>()
+        next_seq: 0u32
+    }
+}
+
+pub fn CommandBuffer.clear(mut cb: CommandBuffer) {
+    cb.cmds.clear()
+    cb.spawn_spans.clear()
+    cb.payload.clear()
+    cb.next_seq = 0u32
+}
+
+@deterministic
+pub fn CommandBuffer.spawn(mut cb: CommandBuffer, temp_id: u32, mask: ComponentMask) -> u32 {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .Spawn
+        sequence: seq
+        entity: EcsEntity.null()
+        temp_id
+        component_id: 0u32
+        mask
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+    seq
+}
+
+/// Attaches raw binary component data to a deferred `spawn` command returned by `cb.spawn(...)`.
+@deterministic
+pub fn CommandBuffer.spawn_attach_bytes(
+    mut cb: CommandBuffer,
+    spawn_seq: u32,
+    component_id: u32,
+    raw: [u8],
+) {
+    let off = cb.payload.len().to_u32()
+    for i in 0u64..raw.len() { cb.payload.push(raw[i]) }
+    cb.spawn_spans.push(SpawnPayloadSpan {
+        spawn_seq
+        component_id
+        payload_off: off
+        payload_len: raw.len().to_u32()
+    })
+}
+
+pub fn CommandBuffer.spawn_attach_pod<T: std.Pod + std.Copy>(
+    mut cb: CommandBuffer,
+    spawn_seq: u32,
+    component_id: u32,
+    val: T,
+) {
+    let bs = std.pod.to_bytes<T>(val)
+    cb.spawn_attach_bytes(spawn_seq, component_id, bs.view_of())
+}
+
+@deterministic
+pub fn CommandBuffer.add_component_bytes(
+    mut cb: CommandBuffer,
+    entity: EcsEntity,
+    component_id: u32,
+    raw: [u8],
+) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    let off = cb.payload.len()
+    for i in 0u64..raw.len() { cb.payload.push(raw[i]) }
+    cb.cmds.push(StructuralCmd {
+        kind: .AddComponent
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id
+        mask: ComponentMask.empty()
+        payload_off: off
+        payload_len: raw.len().to_u32()
+    })
+}
+
+pub fn CommandBuffer.add_component_pod<T: std.Pod + std.Copy>(
+    mut cb: CommandBuffer,
+    entity: EcsEntity,
+    component_id: u32,
+    val: T,
+) {
+    let bs = std.pod.to_bytes<T>(val)
+    cb.add_component_bytes(entity, component_id, bs.view_of())
+}
+
+@deterministic
+pub fn CommandBuffer.remove_component(mut cb: CommandBuffer, entity: EcsEntity, component_id: u32) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .RemoveComponent
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id
+        mask: ComponentMask.empty()
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+}
+
+@deterministic
+pub fn CommandBuffer.despawn(mut cb: CommandBuffer, entity: EcsEntity) {
+    let seq = cb.next_seq
+    cb.next_seq = cb.next_seq + 1u32
+    cb.cmds.push(StructuralCmd {
+        kind: .Despawn
+        sequence: seq
+        entity
+        temp_id: 0u32
+        component_id: 0u32
+        mask: ComponentMask.empty()
+        payload_off: 0u64
+        payload_len: 0u32
+    })
+}
+
+/// Merges a worker-local `CommandBuffer` into `dst` (order-independent after canonical `apply`).
+@deterministic
+pub fn CommandBuffer.merge_from(mut dst: CommandBuffer, src: CommandBuffer) {
+    let base_payload = dst.payload.len()
+    let base_seq = dst.next_seq
+    dst.payload.append_copy(src.payload)
+    for i in 0u64..src.cmds.len() {
+        let c = src.cmds[i]
+        dst.cmds.push(StructuralCmd {
+            kind: c.kind
+            sequence: base_seq + c.sequence
+            entity: c.entity
+            temp_id: c.temp_id
+            component_id: c.component_id
+            mask: c.mask
+            payload_off: base_payload + c.payload_off
+            payload_len: c.payload_len
+        })
+    }
+    for i in 0u64..src.spawn_spans.len() {
+        let sp = src.spawn_spans[i]
+        dst.spawn_spans.push(SpawnPayloadSpan {
+            spawn_seq: base_seq + sp.spawn_seq
+            component_id: sp.component_id
+            payload_off: (base_payload + sp.payload_off.to_u64()).to_u32()
+            payload_len: sp.payload_len
+        })
+    }
+    dst.next_seq = base_seq + src.next_seq
+}
+
+@deterministic
+@inline
+priv fn cmd_phase_rank(k: CmdOpKind) -> u32 {
+    match k {
+        .Spawn => 0u32
+        .AddComponent => 1u32
+        .RemoveComponent => 2u32
+        .Despawn => 3u32
+    }
+}
+
+@deterministic
+priv fn cmp_structural_cmd(a: StructuralCmd, b: StructuralCmd) -> Ordering {
+    let pa = cmd_phase_rank(a.kind)
+    let pb = cmd_phase_rank(b.kind)
+    if pa != pb { return if pa < pb { .Less } else { .Greater } }
+    if a.kind is .Spawn {
+        if a.temp_id != b.temp_id { return if a.temp_id < b.temp_id { .Less } else { .Greater } }
+        let mc = a.mask.cmp_order(b.mask)
+        if mc != 0i32 { return if mc < 0i32 { .Less } else { .Greater } }
+    } else {
+        if a.entity.index != b.entity.index {
+            return if a.entity.index < b.entity.index { .Less } else { .Greater }
+        }
+        if a.entity.generation != b.entity.generation {
+            return if a.entity.generation < b.entity.generation { .Less } else { .Greater }
+        }
+        if a.component_id != b.component_id {
+            return if a.component_id < b.component_id { .Less } else { .Greater }
+        }
+    }
+    if a.sequence < b.sequence { .Less } else if a.sequence > b.sequence { .Greater } else { .Equal }
+}
+
+/// Applies all queued structural commands at a wave barrier in canonical entity-ID order!
+/// Returns the spawned `EcsEntity` handles in canonical `temp_id` order and clears the buffer.
+@deterministic
+pub fn CommandBuffer.apply(mut cb: CommandBuffer, mut w: ArchetypeWorld) -> Vec<EcsEntity> {
+    let spawned = Vec.new<EcsEntity>()
+    if cb.cmds.is_empty() { return spawned }
+    let order = Vec.with_capacity<u64>(cb.cmds.len())
+    for i in 0u64..cb.cmds.len() { order.push(i) }
+    order.sort_by(|ia: u64, ib: u64| -> Ordering { cmp_structural_cmd(cb.cmds[ia], cb.cmds[ib]) })
+
+    let pview = cb.payload.view_of()
+    for oi in 0u64..order.len() {
+        let c = cb.cmds[order[oi]]
+        match c.kind {
+            .Spawn => {
+                let ent = w.spawn_with_mask(c.mask)
+                // Apply any attached component payloads for this spawn command in component_id order.
+                for si in 0u64..cb.spawn_spans.len() {
+                    let sp = cb.spawn_spans[si]
+                    if sp.spawn_seq == c.sequence {
+                        let lo = sp.payload_off.to_u64()
+                        let hi = lo + sp.payload_len.to_u64()
+                        let _ = w.set_raw_bytes(ent, sp.component_id, pview[lo..hi])
+                    }
+                }
+                spawned.push(ent)
+            }
+            .AddComponent => {
+                let lo = c.payload_off
+                let hi = lo + c.payload_len.to_u64()
+                let _ = w.add_component_raw(c.entity, c.component_id, pview[lo..hi])
+            }
+            .RemoveComponent => {
+                let _ = w.remove_component(c.entity, c.component_id)
+            }
+            .Despawn => {
+                let _ = w.despawn(c.entity)
+            }
+        }
+    }
+    cb.clear()
+    spawned
+}
+
+// ============================================================================
+// Effect-Checked Disjoint Read/Write Parallel System Scheduler (`SystemSchedule`)
+// ============================================================================
+
+/// Built-in deterministic SoA kernel selector for compiled waves (zero closure-capture overhead!).
+@derive(Copy, Eq, Show)
+pub enum SystemKernel {
+    /// No-op / external user-dispatched system (schedule-only metadata).
+    External
+    /// `dst_vec4 += src_vec4 * dt` (e.g. `pos += vel * dt`, `vel += accel * dt`).
+    IntegrateVec4 { dst_comp: u32, src_comp: u32, scale: f32 }
+    /// `dst_vec4 = dst_vec4 * damping + bias * dt` (drag / gravity / linear decay).
+    DampenVec4 { dst_comp: u32, damping: f32, bias_x: f32, bias_y: f32, bias_z: f32 }
+    /// Health regeneration: `hp = min(max_hp, hp + regen * dt)` in a `Vec4F32` column `[hp, max_hp, regen, shield]`.
+    RegenHealth { health_comp: u32 }
+    /// Updates bounding sphere center `[cx, cy, cz, r]` from position column `[px, py, pz, _]` keeping `r`.
+    SyncBoundsFromPos { bounds_comp: u32, pos_comp: u32 }
+    /// Integrates velocity with drag and clamps max speed (`vel_comp` read+write, `accel_comp` read).
+    IntegrateAccelClamp { vel_comp: u32, accel_comp: u32, max_speed: f32 }
+    /// Integrates position from velocity and wraps/bounces cleanly inside `[-half_extent, +half_extent]`.
+    IntegratePosBounded { pos_comp: u32, vel_comp: u32, half_extent: f32 }
+    /// Computes deterministic 3D swirl/harmonic flow-field acceleration + drag + speed limit on `vel_comp` reading `pos_comp`.
+    TurbulentFieldVel { vel_comp: u32, pos_comp: u32, max_speed: f32 }
+}
+
+/// Static read/write effect declaration for one ECS system (non-Copy, borrowed by default!).
+@derive(Eq, Show)
+pub struct SystemNode {
+    pub id: u32
+    pub reads: ComponentMask
+    pub writes: ComponentMask
+    pub filter: ArchetypeFilter
+    pub kernel: SystemKernel
+    pub chunk_rows: u32
+}
+
+/// Checks whether two systems have a RAW, WAR, or WAW hazard on any overlapping archetype set.
+@deterministic
+pub fn SystemNode.conflicts_with(a: SystemNode, b: SystemNode) -> bool {
+    // Archetype-filter disjointness: if `a` requires a component `b` forbids (or vice versa),
+    // their matched archetype sets are strictly disjoint -> ZERO conflict even on identical writes!
+    if a.filter.with_mask.intersects(b.filter.without_mask) { return false }
+    if b.filter.with_mask.intersects(a.filter.without_mask) { return false }
+    // Component-mask RAW / WAR / WAW check
+    let waw = a.writes.intersects(b.writes)
+    let raw = a.writes.intersects(b.reads)
+    let war = a.reads.intersects(b.writes)
+    waw || raw || war
+}
+
+/// Explicit ordering constraint `before -> after` (8 bytes).
+@derive(Copy, Eq, Show)
+pub struct SystemDep {
+    pub before: u32
+    pub after: u32
+}
+
+/// Static proof produced by `SystemSchedule.compile()` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct ScheduleProof {
+    pub system_count: u32
+    pub wave_count: u32
+    pub max_wave_width: u32
+    pub conflict_edges: u32
+    pub explicit_edges: u32
+    pub verified_disjoint: bool
+}
+
+/// Compiled parallel execution wave of statically disjoint systems.
+pub struct ScheduleWave {
+    pub wave_index: u32
+    pub systems: Vec<u32>
+}
+
+pub struct SystemSchedule {
+    pub nodes: Vec<SystemNode>
+    pub explicit_deps: Vec<SystemDep>
+    pub waves: Vec<ScheduleWave>
+    pub proof: ScheduleProof
+    pub compiled: bool
+}
+
+pub fn SystemSchedule.new() -> SystemSchedule {
+    SystemSchedule {
+        nodes: Vec.new<SystemNode>()
+        explicit_deps: Vec.new<SystemDep>()
+        waves: Vec.new<ScheduleWave>()
+        proof: ScheduleProof {
+            system_count: 0u32, wave_count: 0u32, max_wave_width: 0u32
+            conflict_edges: 0u32, explicit_edges: 0u32, verified_disjoint: false
+        }
+        compiled: false
+    }
+}
+
+/// Registers a system with static `(reads, writes, filter)` effect masks and kernel.
+pub fn SystemSchedule.add_system(
+    mut sched: SystemSchedule,
+    reads: ComponentMask,
+    writes: ComponentMask,
+    filter: ArchetypeFilter,
+    kernel: SystemKernel,
+    chunk_rows: u64,
+) -> u32 {
+    let id = sched.nodes.len().to_u32()
+    sched.nodes.push(SystemNode {
+        id
+        reads
+        writes
+        filter
+        kernel
+        chunk_rows: if chunk_rows == 0u64 { ECS_DEFAULT_CHUNK_ROWS.to_u32() } else { chunk_rows.to_u32() }
+    })
+    sched.compiled = false
+    id
+}
+
+/// Adds an explicit ordering edge `before_id -> after_id` (enforced in addition to R/W conflicts).
+pub fn SystemSchedule.add_dependency(mut sched: SystemSchedule, before_id: u32, after_id: u32) {
+    sched.explicit_deps.push(SystemDep { before: before_id, after: after_id })
+    sched.compiled = false
+}
+
+/// Compiles all registered systems into a deterministic conflict-free wave DAG.
+/// Detects explicit dependency cycles and verifies every wave has 0 WAW/RAW/WAR hazards!
+@deterministic
+pub fn SystemSchedule.compile(mut sched: SystemSchedule) -> ScheduleProof fails { EcsError } {
+    let n = sched.nodes.len()
+    sched.waves.clear()
+    if n == 0u64 {
+        let p = ScheduleProof {
+            system_count: 0u32, wave_count: 0u32, max_wave_width: 0u32
+            conflict_edges: 0u32, explicit_edges: 0u32, verified_disjoint: true
+        }
+        sched.proof = p
+        sched.compiled = true
+        return p
+    }
+
+    // Build adjacency list & in-degree array for Kahn's topological wave layering.
+    let adj = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0u64..n { adj.push(Vec.new<u32>()) }
+    let indeg = Vec.filled<u32>(n, 0u32)
+
+    let explicit_cnt: u32 = 0u32
+    for ei in 0u64..sched.explicit_deps.len() {
+        let dep = sched.explicit_deps[ei]
+        if dep.before.to_u64() >= n || dep.after.to_u64() >= n {
+            fail ecs_err("SystemSchedule dependency refers to unknown system id")
+        }
+        if dep.before == dep.after {
+            fail ecs_err("SystemSchedule self-dependency cycle on system ${dep.before}")
+        }
+        let u = dep.before.to_u64()
+        let v = dep.after
+        let dup = for k in 0u64..adj[u].len() { if adj[u][k] == v { break true } } else { false }
+        if !dup {
+            adj[u].push(v)
+            indeg[v.to_u64()] = indeg[v.to_u64()] + 1u32
+            explicit_cnt = explicit_cnt + 1u32
+        }
+    }
+
+    // Add automatic conflict edges (if neither direction already exists via explicit deps,
+    // break ties canonically by registration order `i < j`).
+    let conflict_cnt: u32 = 0u32
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if !sched.nodes[i].conflicts_with(sched.nodes[j]) { continue }
+            // Check if explicit edge `j -> i` or `i -> j` already orders them.
+            let has_ij = for k in 0u64..adj[i].len() { if adj[i][k] == j.to_u32() { break true } } else { false }
+            let has_ji = for k in 0u64..adj[j].len() { if adj[j][k] == i.to_u32() { break true } } else { false }
+            if !has_ij && !has_ji {
+                adj[i].push(j.to_u32())
+                indeg[j] = indeg[j] + 1u32
+                conflict_cnt = conflict_cnt + 1u32
+            }
+        }
+    }
+
+    // Deterministic Kahn wave peeling: each wave takes ALL currently ready systems (`indeg == 0`)
+    // in ascending `system_id` order; every pair in the same wave is guaranteed conflict-free!
+    let placed = Vec.filled<u8>(n, 0u8)
+    let total_placed: u64 = 0u64
+    let max_width: u32 = 0u32
+    let wave_idx: u32 = 0u32
+
+    while total_placed < n {
+        let cur_wave = Vec.new<u32>()
+        for i in 0u64..n {
+            if placed[i] == 0u8 && indeg[i] == 0u32 {
+                cur_wave.push(i.to_u32())
+            }
+        }
+        if cur_wave.is_empty() {
+            fail ecs_err("SystemSchedule detected a cyclic dependency graph")
+        }
+        for k in 0u64..cur_wave.len() {
+            let sid = cur_wave[k].to_u64()
+            placed[sid] = 1u8
+            total_placed = total_placed + 1u64
+            for ei in 0u64..adj[sid].len() {
+                let nxt = adj[sid][ei].to_u64()
+                indeg[nxt] = indeg[nxt] - 1u32
+            }
+        }
+        if cur_wave.len().to_u32() > max_width { max_width = cur_wave.len().to_u32() }
+        sched.waves.push(ScheduleWave { wave_index: wave_idx, systems: move cur_wave })
+        wave_idx = wave_idx + 1u32
+    }
+
+    // Double-check static disjointness proof over every wave (defense-in-depth!).
+    let ok_disjoint: bool = true
+    for wi in 0u64..sched.waves.len() {
+        let ws = sched.waves[wi].systems.view_of()
+        for a in 0u64..ws.len() {
+            for b in (a + 1u64)..ws.len() {
+                if sched.nodes[ws[a].to_u64()].conflicts_with(sched.nodes[ws[b].to_u64()]) {
+                    ok_disjoint = false
+                }
+            }
+        }
+    }
+    if !ok_disjoint {
+        fail ecs_err("SystemSchedule wave disjointness verification failed")
+    }
+
+    let proof = ScheduleProof {
+        system_count: n.to_u32()
+        wave_count: sched.waves.len().to_u32()
+        max_wave_width: max_width
+        conflict_edges: conflict_cnt
+        explicit_edges: explicit_cnt
+        verified_disjoint: true
+    }
+    sched.proof = proof
+    sched.compiled = true
+    proof
+}
+
+// ============================================================================
+// Safe `std.sync.SimPool` Parallel Execution Engine (Wave-Level + Chunk-Level!)
+// ============================================================================
+
+/// Extracted disjoint writable slab slot for concurrent multi-system wave execution.
+priv struct WaveWriteSlot {
+    pub system_id: u32
+    pub archetype_id: u32
+    pub dst_col_idx: u64
+    pub src_col_idx: Option<u64>
+    pub kernel: SystemKernel
+    pub slab: ColumnSlab
+}
+
+/// Runs one SoA kernel over a single contiguous `EcsVec4` slice `[start_row..start_row + dst.len()]`.
+@deterministic
+priv fn run_vec4_kernel_range(
+    kernel: SystemKernel,
+    mut dst: [EcsVec4],
+    src_all: [EcsVec4],
+    base_row: u64,
+    dt: f32,
+) {
+    let n = dst.len()
+    match kernel {
+        .IntegrateVec4 { scale, .. } => {
+            let k = scale * dt
+            for i in 0u64..n {
+                let p = dst[i]
+                let v = src_all[base_row + i]
+                dst[i] = EcsVec4 {
+                    x: p.x + v.x * k
+                    y: p.y + v.y * k
+                    z: p.z + v.z * k
+                    w: p.w
+                }
+            }
+        }
+        .DampenVec4 { damping, bias_x, bias_y, bias_z, .. } => {
+            let bx = bias_x * dt
+            let by = bias_y * dt
+            let bz = bias_z * dt
+            for i in 0u64..n {
+                let v = dst[i]
+                dst[i] = EcsVec4 {
+                    x: v.x * damping + bx
+                    y: v.y * damping + by
+                    z: v.z * damping + bz
+                    w: v.w
+                }
+            }
+        }
+        .RegenHealth { .. } => {
+            for i in 0u64..n {
+                let h = dst[i]
+                let next_hp = h.x + h.z * dt
+                let clamped = if next_hp > h.y { h.y } else if next_hp < 0.0f32 { 0.0f32 } else { next_hp }
+                dst[i] = EcsVec4 { x: clamped, y: h.y, z: h.z, w: h.w }
+            }
+        }
+        .SyncBoundsFromPos { .. } => {
+            for i in 0u64..n {
+                let p = src_all[base_row + i]
+                let b = dst[i]
+                dst[i] = EcsVec4 { x: p.x, y: p.y, z: p.z, w: b.w }
+            }
+        }
+        .IntegrateAccelClamp { max_speed, .. } => {
+            let ms2 = max_speed * max_speed
+            for i in 0u64..n {
+                let v = dst[i]
+                let a = src_all[base_row + i]
+                let drag = pe_math.f32_clamp(1.0f32 - a.w * dt, 0.0f32, 1.0f32)
+                let vx = (v.x + a.x * dt) * drag
+                let vy = (v.y + a.y * dt) * drag
+                let vz = (v.z + a.z * dt) * drag
+                let sp2 = vx * vx + vy * vy + vz * vz
+                if sp2 > ms2 && sp2 > 1.0e-12f32 {
+                    let s = max_speed / std.f32.sqrt(sp2)
+                    dst[i] = EcsVec4 { x: vx * s, y: vy * s, z: vz * s, w: v.w }
+                } else {
+                    dst[i] = EcsVec4 { x: vx, y: vy, z: vz, w: v.w }
+                }
+            }
+        }
+        .IntegratePosBounded { half_extent, .. } => {
+            let neg_h = -half_extent
+            for i in 0u64..n {
+                let p = dst[i]
+                let v = src_all[base_row + i]
+                let nx = p.x + v.x * dt
+                let ny = p.y + v.y * dt
+                let nz = p.z + v.z * dt
+                if nx > half_extent { nx = nx - 2.0f32 * half_extent } else if nx < neg_h { nx = nx + 2.0f32 * half_extent }
+                if nz > half_extent { nz = nz - 2.0f32 * half_extent } else if nz < neg_h { nz = nz + 2.0f32 * half_extent }
+                dst[i] = EcsVec4 { x: nx, y: ny, z: nz, w: p.w }
+            }
+        }
+        .TurbulentFieldVel { max_speed, .. } => {
+            let ms2 = max_speed * max_speed
+            let drag = pe_math.f32_clamp(1.0f32 - 0.15f32 * dt, 0.0f32, 1.0f32)
+            for i in 0u64..n {
+                let v = dst[i]
+                let p = src_all[base_row + i]
+                let px = p.x * 0.04f32
+                let pz = p.z * 0.04f32
+                let sx = std.f32.sin(px + pz * 0.5f32)
+                let cz = std.f32.cos(pz - px * 0.5f32)
+                let swirl = std.f32.sin(px * 0.7f32 - pz * 0.7f32)
+                let ax = (-pz * 0.12f32 + cz * 2.4f32 + swirl * 0.8f32)
+                let az = (px * 0.12f32 + sx * 2.4f32 - swirl * 0.8f32)
+                let ay = -0.5f32 * p.y
+                let vx = (v.x + ax * dt) * drag
+                let vy = (v.y + ay * dt) * drag
+                let vz = (v.z + az * dt) * drag
+                let sp2 = vx * vx + vy * vy + vz * vz
+                if sp2 > ms2 && sp2 > 1.0e-12f32 {
+                    let s = max_speed / std.f32.sqrt(sp2)
+                    dst[i] = EcsVec4 { x: vx * s, y: vy * s, z: vz * s, w: v.w }
+                } else {
+                    dst[i] = EcsVec4 { x: vx, y: vy, z: vz, w: v.w }
+                }
+            }
+        }
+        .External => {}
+    }
+}
+
+@deterministic
+@inline
+priv fn kernel_dst_src(k: SystemKernel) -> (Option<u32>, Option<u32>) {
+    match k {
+        .External => (.None, .None)
+        .IntegrateVec4 { dst_comp, src_comp, .. } => (.Some(dst_comp), .Some(src_comp))
+        .DampenVec4 { dst_comp, .. } => (.Some(dst_comp), .None)
+        .RegenHealth { health_comp } => (.Some(health_comp), .None)
+        .SyncBoundsFromPos { bounds_comp, pos_comp } => (.Some(bounds_comp), .Some(pos_comp))
+        .IntegrateAccelClamp { vel_comp, accel_comp, .. } => (.Some(vel_comp), .Some(accel_comp))
+        .IntegratePosBounded { pos_comp, vel_comp, .. } => (.Some(pos_comp), .Some(vel_comp))
+        .TurbulentFieldVel { vel_comp, pos_comp, .. } => (.Some(vel_comp), .Some(pos_comp))
+    }
+}
+
+/// Executes a single system across all matching archetypes using per-chunk `SimPool.par_chunks_mut`
+/// directly over the contiguous `ColumnSlab` buffers (ZERO temporary allocation, 0-ULP bit-exact!).
+@deterministic
+priv fn execute_system_chunked(mut w: ArchetypeWorld, node: SystemNode, dt: f32) {
+    let (dst_opt, src_opt) = kernel_dst_src(node.kernel)
+    let .Some(dst_cid) = dst_opt else { return }
+    let threads = std.sync.SimPool.configured_threads()
+    let chunk_rows = if node.chunk_rows > 0u32 { node.chunk_rows.to_u64() } else { ECS_DEFAULT_CHUNK_ROWS }
+
+    for ai in 0u64..w.archetypes.len() {
+        if !node.filter.matches(w.archetypes[ai].mask) { continue }
+        let nrows = w.archetypes[ai].len()
+        if nrows == 0u64 { continue }
+        let .Some(dst_ci) = w.archetypes[ai].col_index(dst_cid) else { continue }
+
+        // O(1) extract the writable ColumnSlab so `w.archetypes[ai]` can be borrowed read-only for `src`!
+        let dummy = ColumnSlab.empty(dst_cid, 16u32, .Vec4F32)
+        std.mem.swap(mut dummy, mut w.archetypes[ai].columns[dst_ci])
+
+        let empty_src: [EcsVec4; 0] = []
+        let src_slice: [EcsVec4] = match src_opt {
+            .Some(scid) => match w.archetypes[ai].col_index(scid) {
+                .Some(sci) => w.archetypes[ai].columns[sci].vec4s.view_of()
+                .None => empty_src
+            }
+            .None => empty_src
+        }
+
+        let kern = node.kernel
+        if threads > 1u64 && nrows >= chunk_rows * 2u64 {
+            std.sync.SimPool.par_chunks_mut<EcsVec4>(
+                mut dummy.vec4s.items.slice_mut(0u64, nrows),
+                chunk_rows,
+                |chunk_idx: u64, mut chunk: [EcsVec4]| {
+                    run_vec4_kernel_range(kern, mut chunk, src_slice, chunk_idx * chunk_rows, dt)
+                },
+            )
+        } else {
+            run_vec4_kernel_range(
+                kern,
+                mut dummy.vec4s.items.slice_mut(0u64, nrows),
+                src_slice,
+                0u64,
+                dt,
+            )
+        }
+
+        // O(1) swap writable ColumnSlab back into its ArchetypeTable.
+        std.mem.swap(mut dummy, mut w.archetypes[ai].columns[dst_ci])
+    }
+}
+
+/// Executes all statically disjoint systems in a single wave concurrently across `SimPool`!
+///
+/// Uses a two-tier dispatch strategy (zero nested `SimPool` dispatch, 0-ULP bit-exact `1T==2T==4T`):
+/// - When the wave has multiple disjoint `(system, archetype)` write tasks AND `task_count >= threads`
+///   (or `force_wave_parallel` is true), extracts all disjoint writable `ColumnSlab`s in O(1) via
+///   `std.mem.swap` into `Vec<WaveWriteSlot>` and dispatches ALL non-conflicting systems simultaneously
+///   via `SimPool.par_chunks_mut<WaveWriteSlot>` while read-only columns remain immutably shared!
+/// - When the wave has fewer systems than threads and large tables (e.g. 100,000 entities), runs each
+///   system with full-width per-chunk `SimPool.par_chunks_mut<EcsVec4>` across all cores!
+@deterministic
+pub fn SystemSchedule.execute_wave_impl(
+    sched: SystemSchedule,
+    wave_idx: u64,
+    mut w: ArchetypeWorld,
+    dt: f32,
+    force_wave_parallel: bool,
+) {
+    let ws = sched.waves[wave_idx].systems.view_of()
+    if ws.is_empty() { return }
+    let threads = std.sync.SimPool.configured_threads()
+
+    if ws.len() > 1u64 && threads > 1u64 && force_wave_parallel {
+        // Extract every disjoint writable ColumnSlab across all systems in this wave via O(1) swap!
+        let slots = Vec.new<WaveWriteSlot>()
+        for si in 0u64..ws.len() {
+            let node = sched.nodes[ws[si].to_u64()]
+            let (dst_opt, src_opt) = kernel_dst_src(node.kernel)
+            let .Some(dst_cid) = dst_opt else { continue }
+            for ai in 0u64..w.archetypes.len() {
+                if !node.filter.matches(w.archetypes[ai].mask) { continue }
+                if w.archetypes[ai].len() == 0u64 { continue }
+                let .Some(dst_ci) = w.archetypes[ai].col_index(dst_cid) else { continue }
+                let src_ci: Option<u64> = match src_opt {
+                    .Some(scid) => w.archetypes[ai].col_index(scid)
+                    .None => .None
+                }
+                let extracted = ColumnSlab.empty(dst_cid, 16u32, .Vec4F32)
+                std.mem.swap(mut extracted, mut w.archetypes[ai].columns[dst_ci])
+                slots.push(WaveWriteSlot {
+                    system_id: node.id
+                    archetype_id: ai.to_u32()
+                    dst_col_idx: dst_ci
+                    src_col_idx: src_ci
+                    kernel: node.kernel
+                    slab: move extracted
+                })
+            }
+        }
+        let n_slots = slots.len()
+        if n_slots > 0u64 {
+            let empty_src: [EcsVec4; 0] = []
+            std.sync.SimPool.par_chunks_mut<WaveWriteSlot>(
+                mut slots.items.slice_mut(0u64, n_slots),
+                1u64,
+                |_ti: u64, mut slot_slice: [WaveWriteSlot]| {
+                    let ai = slot_slice[0u64].archetype_id.to_u64()
+                    let nrows = slot_slice[0u64].slab.len
+                    let kern = slot_slice[0u64].kernel
+                    let src_v: [EcsVec4] = match slot_slice[0u64].src_col_idx {
+                        .Some(sci) => w.archetypes[ai].columns[sci].vec4s.view_of()
+                        .None => empty_src
+                    }
+                    run_vec4_kernel_range(
+                        kern,
+                        mut slot_slice[0u64].slab.vec4s.items.slice_mut(0u64, nrows),
+                        src_v,
+                        0u64,
+                        dt,
+                    )
+                },
+            )
+            // O(1) swap all writable ColumnSlabs back into their ArchetypeTables.
+            for k in 0u64..n_slots {
+                let ai = slots[k].archetype_id.to_u64()
+                let dci = slots[k].dst_col_idx
+                std.mem.swap(mut slots[k].slab, mut w.archetypes[ai].columns[dci])
+            }
+        }
+        return
+    }
+
+    // Per-chunk parallel dispatch across each system in the wave (maximizes core utilization on 100k tables!).
+    for si in 0u64..ws.len() {
+        let node = sched.nodes[ws[si].to_u64()]
+        execute_system_chunked(mut w, node, dt)
+    }
+}
+
+/// Runs all compiled waves in topological wave order and advances `w.tick`.
+@deterministic
+pub fn SystemSchedule.run(sched: SystemSchedule, mut w: ArchetypeWorld, dt: f32) fails { EcsError } {
+    if !sched.compiled {
+        fail ecs_err("SystemSchedule.run called before SystemSchedule.compile()")
+    }
+    for wi in 0u64..sched.waves.len() {
+        sched.execute_wave_impl(wi, mut w, dt, false)
+    }
+    w.tick = w.tick + 1u64
+}
+
+/// Runs all compiled waves forcing multi-system concurrent wave dispatch whenever `wave.len() > 1`.
+@deterministic
+pub fn SystemSchedule.run_wave_concurrent(
+    sched: SystemSchedule,
+    mut w: ArchetypeWorld,
+    dt: f32,
+) fails { EcsError } {
+    if !sched.compiled {
+        fail ecs_err("SystemSchedule.run_wave_concurrent called before SystemSchedule.compile()")
+    }
+    for wi in 0u64..sched.waves.len() {
+        sched.execute_wave_impl(wi, mut w, dt, true)
+    }
+    w.tick = w.tick + 1u64
+}
+
+/// Convenience helper for arbitrary user per-chunk parallel iteration over one writable `EcsVec4`
+/// column and one read-only `EcsVec4` column across all archetypes matching `filter` (`1T==2T==4T`!).
+@deterministic
+pub fn ArchetypeWorld.par_for_each_vec4_rw(
+    mut w: ArchetypeWorld,
+    filter: ArchetypeFilter,
+    write_comp: u32,
+    read_comp: u32,
+    chunk_rows: u64,
+    f: |u64, EcsVec4, EcsVec4| -> EcsVec4,
+) {
+    let threads = std.sync.SimPool.configured_threads()
+    let csz = if chunk_rows > 0u64 { chunk_rows } else { ECS_DEFAULT_CHUNK_ROWS }
+    for ai in 0u64..w.archetypes.len() {
+        if !filter.matches(w.archetypes[ai].mask) { continue }
+        let nrows = w.archetypes[ai].len()
+        if nrows == 0u64 { continue }
+        let .Some(wci) = w.archetypes[ai].col_index(write_comp) else { continue }
+        let .Some(rci) = w.archetypes[ai].col_index(read_comp) else { continue }
+        if wci == rci { continue }
+
+        let extracted = ColumnSlab.empty(write_comp, 16u32, .Vec4F32)
+        std.mem.swap(mut extracted, mut w.archetypes[ai].columns[wci])
+        let src_v = w.archetypes[ai].columns[rci].vec4s.view_of()
+
+        let eff_chunk = if threads > 1u64 && nrows >= csz * 2u64 { csz } else { nrows }
+        std.sync.SimPool.par_chunks_mut<EcsVec4>(
+            mut extracted.vec4s.items.slice_mut(0u64, nrows),
+            eff_chunk,
+            |chunk_idx: u64, mut dst: [EcsVec4]| {
+                let base = chunk_idx * eff_chunk
+                for li in 0u64..dst.len() {
+                    let r = base + li
+                    dst[li] = f(r, dst[li], src_v[r])
+                }
+            },
+        )
+        std.mem.swap(mut extracted, mut w.archetypes[ai].columns[wci])
+    }
+}
+
+// ============================================================================
+// Zero-Copy Binary Slab Snapshot / Restore (`PEEC` v1) & Bit-Exact Digest
+// ============================================================================
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64_le_vec(mut out: Vec<u8>, v: u64) {
+    push_u32_le_vec(mut out, (v & 0xffff_ffffu64).to_u32())
+    push_u32_le_vec(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn read_u64_le_ecs(b: [u8], off: u64) -> u64 {
+    read_u32_le_ecs(b, off).to_u64() | (read_u32_le_ecs(b, off + 4u64).to_u64() << 32u64)
+}
+
+@deterministic
+@inline
+priv fn col_kind_tag(k: ColumnKind) -> u8 {
+    match k { .RawBytes => 0u8, .Vec4F32 => 1u8, .WordsU32 => 2u8 }
+}
+
+@deterministic
+priv fn col_kind_from_tag(t: u8) -> ColumnKind fails { EcsError } {
+    if t == 0u8 { return .RawBytes }
+    if t == 1u8 { return .Vec4F32 }
+    if t == 2u8 { return .WordsU32 }
+    fail ecs_err("invalid ColumnKind tag ${t} in PEEC snapshot")
+}
+
+/// Serializes the entire `ArchetypeWorld` using zero-copy binary slab byte views (`PEEC` v1).
+pub fn ArchetypeWorld.snapshot_bytes(w: ArchetypeWorld) -> Vec<u8> {
+    // Estimate exact byte size so the snapshot buffer allocates once.
+    let est: u64 = 64u64 + w.registry.len() * 24u64 + w.entity_locs.len() * 16u64 + w.free_slots.len() * 4u64
+    for ai in 0u64..w.archetypes.len() {
+        est = est + 32u64 + w.archetypes[ai].entities.len() * 8u64
+        for ci in 0u64..w.archetypes[ai].columns.len() {
+            est = est + 16u64 + w.archetypes[ai].columns[ci].len * w.archetypes[ai].columns[ci].stride_bytes.to_u64()
+        }
+    }
+    let out = Vec.with_capacity<u8>(est)
+    for i in 0u64..4u64 { out.push(ECS_SNAPSHOT_MAGIC[i]) }
+    push_u32_le_vec(mut out, ECS_SNAPSHOT_VERSION)
+    push_u64_le_vec(mut out, w.tick)
+    push_u64_le_vec(mut out, w.alive_count)
+
+    // 1. Registry
+    push_u32_le_vec(mut out, w.registry.len().to_u32())
+    for i in 0u64..w.registry.len() {
+        let d = w.registry[i]
+        push_u32_le_vec(mut out, d.id)
+        push_u32_le_vec(mut out, d.stride_bytes)
+        push_u32_le_vec(mut out, d.align_bytes)
+        out.push(col_kind_tag(d.kind))
+        push_u64_le_vec(mut out, d.name_hash)
+    }
+
+    // 2. Entity directory & free list
+    push_u32_le_vec(mut out, w.entity_locs.len().to_u32())
+    for i in 0u64..w.entity_locs.len() {
+        let loc = w.entity_locs[i]
+        push_u32_le_vec(mut out, loc.archetype)
+        push_u32_le_vec(mut out, loc.row)
+        push_u32_le_vec(mut out, loc.generation)
+        push_u32_le_vec(mut out, loc.alive)
+    }
+    push_u32_le_vec(mut out, w.free_slots.len().to_u32())
+    for i in 0u64..w.free_slots.len() { push_u32_le_vec(mut out, w.free_slots[i]) }
+
+    // 3. Archetype tables + zero-copy binary slab slices
+    push_u32_le_vec(mut out, w.archetypes.len().to_u32())
+    for ai in 0u64..w.archetypes.len() {
+        push_u32_le_vec(mut out, w.archetypes[ai].id)
+        push_u64_le_vec(mut out, w.archetypes[ai].mask.lo)
+        push_u64_le_vec(mut out, w.archetypes[ai].mask.hi)
+        push_u64_le_vec(mut out, w.archetypes[ai].entities.len())
+        let ent_bytes = std.pod.vec_as_bytes<EcsEntity>(w.archetypes[ai].entities)
+        out.push_bytes(ent_bytes)
+
+        push_u32_le_vec(mut out, w.archetypes[ai].columns.len().to_u32())
+        for ci in 0u64..w.archetypes[ai].columns.len() {
+            push_u32_le_vec(mut out, w.archetypes[ai].columns[ci].component_id)
+            push_u32_le_vec(mut out, w.archetypes[ai].columns[ci].stride_bytes)
+            out.push(col_kind_tag(w.archetypes[ai].columns[ci].kind))
+            push_u64_le_vec(mut out, w.archetypes[ai].columns[ci].len)
+            let raw = w.archetypes[ai].columns[ci].as_bytes()
+            push_u64_le_vec(mut out, raw.len())
+            out.push_bytes(raw)
+        }
+    }
+    out
+}
+
+priv fn take_span_ecs(mut pos: u64, data_len: u64, n: u64) -> u64 fails { EcsError } {
+    if n > data_len || pos > data_len - n {
+        fail ecs_err("truncated PEEC snapshot")
+    }
+    let start = pos
+    pos = pos + n
+    start
+}
+
+/// Restores an `ArchetypeWorld` from `PEEC` v1 binary slab snapshot bytes.
+pub fn ArchetypeWorld.restore_bytes(data: [u8]) -> ArchetypeWorld fails { EcsError } {
+    let dlen = data.len()
+    let pos: u64 = 0u64
+    let ms = take_span_ecs(mut pos, dlen, 4u64)?
+    if data[ms] != ECS_SNAPSHOT_MAGIC[0u64]
+        || data[ms + 1u64] != ECS_SNAPSHOT_MAGIC[1u64]
+        || data[ms + 2u64] != ECS_SNAPSHOT_MAGIC[2u64]
+        || data[ms + 3u64] != ECS_SNAPSHOT_MAGIC[3u64]
+    {
+        fail ecs_err("invalid PEEC snapshot magic")
+    }
+    let ver = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+    if ver != ECS_SNAPSHOT_VERSION {
+        fail ecs_err("unsupported PEEC snapshot version ${ver}")
+    }
+    let tick = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+    let alive_count = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+
+    let reg_len = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?).to_u64()
+    if reg_len > ECS_MAX_COMPONENTS.to_u64() {
+        fail ecs_err("PEEC snapshot registry exceeds 128 components")
+    }
+    let registry = Vec.with_capacity<ComponentDesc>(reg_len)
+    for _ in 0u64..reg_len {
+        let id = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let stride_bytes = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let align_bytes = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let kind = col_kind_from_tag(data[take_span_ecs(mut pos, dlen, 1u64)?])?
+        let name_hash = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+        registry.push(ComponentDesc { id, stride_bytes, align_bytes, kind, name_hash })
+    }
+
+    let locs_len = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?).to_u64()
+    let entity_locs = Vec.with_capacity<EntityLoc>(locs_len)
+    for _ in 0u64..locs_len {
+        let archetype = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let row = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let generation = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let alive = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        entity_locs.push(EntityLoc { archetype, row, generation, alive })
+    }
+
+    let free_len = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?).to_u64()
+    let free_slots = Vec.with_capacity<u32>(free_len)
+    for _ in 0u64..free_len {
+        free_slots.push(read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?))
+    }
+
+    let arch_len = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?).to_u64()
+    let archetypes = Vec.with_capacity<ArchetypeTable>(arch_len)
+    for _ in 0u64..arch_len {
+        let id = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+        let lo = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+        let hi = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+        let mask = ComponentMask { lo, hi }
+        let ent_len = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+        let ent_start = take_span_ecs(mut pos, dlen, ent_len * 8u64)?
+        let entities = Vec.with_capacity<EcsEntity>(ent_len)
+        for ei in 0u64..ent_len {
+            let off = ent_start + ei * 8u64
+            entities.push(EcsEntity {
+                index: read_u32_le_ecs(data, off)
+                generation: read_u32_le_ecs(data, off + 4u64)
+            })
+        }
+
+        let col_count = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?).to_u64()
+        let columns = Vec.with_capacity<ColumnSlab>(col_count)
+        let comp_to_col = Vec.filled<i16>(ECS_MAX_COMPONENTS.to_u64(), -1i16)
+        for ci in 0u64..col_count {
+            let cid = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+            let stride = read_u32_le_ecs(data, take_span_ecs(mut pos, dlen, 4u64)?)
+            let kind = col_kind_from_tag(data[take_span_ecs(mut pos, dlen, 1u64)?])?
+            let clen = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+            let raw_len = read_u64_le_ecs(data, take_span_ecs(mut pos, dlen, 8u64)?)
+            if clen * stride.to_u64() != raw_len {
+                fail ecs_err("column byte size mismatch in PEEC snapshot")
+            }
+            let raw_start = take_span_ecs(mut pos, dlen, raw_len)?
+            let raw = data[raw_start..raw_start + raw_len]
+            let slab = ColumnSlab.with_capacity(cid, stride, kind, clen)
+            match kind {
+                .RawBytes => {
+                    slab.bytes.push_bytes(raw)
+                    slab.len = clen
+                }
+                .Vec4F32 => {
+                    for ri in 0u64..clen {
+                        let off = ri * 16u64
+                        slab.vec4s.push(EcsVec4 {
+                            x: std.f32.from_bits(read_u32_le_ecs(raw, off))
+                            y: std.f32.from_bits(read_u32_le_ecs(raw, off + 4u64))
+                            z: std.f32.from_bits(read_u32_le_ecs(raw, off + 8u64))
+                            w: std.f32.from_bits(read_u32_le_ecs(raw, off + 12u64))
+                        })
+                    }
+                    slab.len = clen
+                }
+                .WordsU32 => {
+                    let nw = raw_len / 4u64
+                    for wi in 0u64..nw {
+                        slab.words.push(EcsWord { bits: read_u32_le_ecs(raw, wi * 4u64) })
+                    }
+                    slab.len = clen
+                }
+            }
+            if cid < ECS_MAX_COMPONENTS { comp_to_col[cid.to_u64()] = ci.to_i16() }
+            columns.push(move slab)
+        }
+        archetypes.push(ArchetypeTable {
+            id, mask, entities: move entities, columns: move columns, comp_to_col: move comp_to_col
+        })
+    }
+    if pos != dlen {
+        fail ecs_err("trailing bytes in PEEC snapshot")
+    }
+    ArchetypeWorld {
+        registry: move registry
+        archetypes: move archetypes
+        entity_locs: move entity_locs
+        free_slots: move free_slots
+        alive_count
+        tick
+    }
+}
+
+/// Fast 64-bit canonical FNV-1a digest over all entity tables and zero-copy binary column slabs.
+@deterministic
+@overflow(wrap)
+pub fn ArchetypeWorld.digest_u64(w: ArchetypeWorld) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = (h ^ w.tick) * 0x0000_0100_0000_01b3u64
+    h = (h ^ w.alive_count) * 0x0000_0100_0000_01b3u64
+    for ai in 0u64..w.archetypes.len() {
+        h = (h ^ w.archetypes[ai].mask.lo) * 0x0000_0100_0000_01b3u64
+        h = (h ^ w.archetypes[ai].mask.hi) * 0x0000_0100_0000_01b3u64
+        h = (h ^ w.archetypes[ai].entities.len()) * 0x0000_0100_0000_01b3u64
+        for ei in 0u64..w.archetypes[ai].entities.len() {
+            h = (h ^ w.archetypes[ai].entities[ei].to_u64()) * 0x0000_0100_0000_01b3u64
+        }
+        for ci in 0u64..w.archetypes[ai].columns.len() {
+            h = (h ^ w.archetypes[ai].columns[ci].component_id.to_u64()) * 0x0000_0100_0000_01b3u64
+            let raw = w.archetypes[ai].columns[ci].as_bytes()
+            let i: u64 = 0u64
+            while i + 8u64 <= raw.len() {
+                h = (h ^ read_u64_le_ecs(raw, i)) * 0x0000_0100_0000_01b3u64
+                i = i + 8u64
+            }
+            while i < raw.len() {
+                h = (h ^ raw[i].to_u64()) * 0x0000_0100_0000_01b3u64
+                i = i + 1u64
+            }
+        }
+    }
+    h
+}
+
+/// Cryptographic hex digest of the canonical `PEEC` v1 binary slab snapshot (`pe_codec.digest`).
+pub fn ArchetypeWorld.digest_hex(w: ArchetypeWorld) -> str {
+    let snap = w.snapshot_bytes()
+    pe_codec.digest(snap.view_of())
+}
