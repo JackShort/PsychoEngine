@@ -37,7 +37,12 @@ Guards:
   5. Zero-Alloc & Struct-Layout Static Check (`blood-lint.json`):
        - Verifies `blood-lint.json` does not suppress `remove_front_in_loop`,
          `large_copy_struct`, `needless_clone`, `redundant_self_copy`,
-         `clone_then_clear`, or `eager_front_compact`
+         `clone_then_clear`, `eager_front_compact`, or `temp_view_clone`
+  6. Temporary `.view()[...].` Index-Projection Guard (works on both `venom-v13` & `venom-v14`):
+       - Flags `<expr>.view()[<idx>].<field_or_method>` (excluding scalar conversions / `.clone()`)
+         across hot packages `{packages/interface, packages/world, packages/render, plugins}`
+       - Enforces hard ceiling 0 on `packages/interface` and every unlisted file, with a frozen
+         per-file ratchet for pre-existing legacy sites (`--strict-temp-view` enforces 0 everywhere)
 """
 
 from __future__ import annotations
@@ -180,6 +185,48 @@ PROTECTED_LINT_RULES: tuple[str, ...] = (
     "redundant_self_copy",
     "clone_then_clear",
     "eager_front_compact",
+    "temp_view_clone",
+)
+
+# Guard 6 hot-package static `.view()[...].` scanner (active on both venom-v13 and venom-v14).
+HOT_TEMP_VIEW_ROOTS: tuple[str, ...] = (
+    "packages/interface",
+    "packages/world",
+    "packages/render",
+    "plugins",
+)
+
+# Trivial scalar conversion / refcount-bump methods on primitive or Cow elements that are not
+# struct field projections through `.view()[i].`.
+TEMP_VIEW_SCALAR_METHODS = frozenset({
+    "to_u8", "to_u16", "to_u32", "to_u64", "to_usize",
+    "to_i8", "to_i16", "to_i32", "to_i64", "to_isize",
+    "to_f32", "to_f64", "to_bits", "clone", "copy",
+})
+
+# Frozen per-file legacy baseline for `.view()[...].<member>` in HOT_TEMP_VIEW_ROOTS.
+# `packages/interface` and every file NOT listed here have a hard ceiling of 0.
+# Fixing any legacy site lowers its count and always passes; any new site fails immediately.
+LEGACY_TEMP_VIEW_INDEX_BY_FILE: dict[str, int] = {
+    "packages/render/src/scene_decals.blood": 1,
+    "packages/world/src/emitter_births.blood": 17,
+    "packages/world/src/emitter_book.blood": 1,
+    "plugins/audio/src/sim.blood": 8,
+    "plugins/crowds/src/world_plugin.blood": 1,
+    "plugins/destruction/src/schema.blood": 2,
+    "plugins/destruction/src/sim.blood": 2,
+    "plugins/destruction/src/wreck_cache.blood": 1,
+    "plugins/destruction/src/wreck_fall.blood": 1,
+    "plugins/fluids/src/observe.blood": 1,
+    "plugins/fluids/src/sim.blood": 2,
+    "plugins/navigation/src/sim.blood": 3,
+    "plugins/ocean/src/hydrology.blood": 1,
+    "plugins/terrain/src/render.blood": 2,
+    "plugins/vegetation/src/sim.blood": 2,
+}
+
+TEMP_VIEW_INDEX_PROJ_RE = re.compile(
+    r"([A-Za-z0-9_.]+)\.view\(\)[ \t]*\[([^\]\n]+)\]\.([A-Za-z_][A-Za-z0-9_]*)"
 )
 
 LARGE_COPY_BYTES_RE = re.compile(r"\bis\s+(\d+)\s+bytes\b")
@@ -766,6 +813,23 @@ def guard_venom_lint(
                 f"{len(lcs_ge_104)}/{legacy_lcs_cap} (tighten LEGACY_LARGE_COPY_104_BY_PKG)"
             )
 
+    # 1e. temp_view_clone awareness (emitted by venom-v14+; gracefully 0 on venom-v13)
+    tvc_findings = [f for f in findings if f.get("rule") == "temp_view_clone"]
+    tvc_targets = [
+        f for f in tvc_findings
+        if (f.get("span") or {}).get("file", "").replace("\\", "/").startswith("targets/")
+    ]
+    for f in tvc_findings:
+        span = f.get("span") or {}
+        fp = span.get("file", "").replace("\\", "/")
+        violations.append({
+            "rule": "temp_view_clone",
+            "file": fp,
+            "line": span.get("line", 0),
+            "def_name": f.get("def_name", ""),
+            "message": f.get("message", "temporary .view() projection materializes a deep clone"),
+        })
+
     return {
         "guard": "1_venom_lint_ratchets",
         "ok": len(violations) == 0,
@@ -782,6 +846,8 @@ def guard_venom_lint(
             "targets_large_copy_ge_104": len(lcs_targets_ge_104),
             "workspace_large_copy_ge_104": len(lcs_ge_104),
             "workspace_large_copy_ge_104_cap": 0 if strict_workspace else sum(LEGACY_LARGE_COPY_104_BY_PKG.values()),
+            "targets_temp_view_clone": len(tvc_targets),
+            "workspace_temp_view_clone": len(tvc_findings),
             "unparsed_large_copy": unparsed_lcs,
         },
     }
@@ -1340,6 +1406,111 @@ def guard_blood_lint_config(root: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Guard 6: Temporary `.view()[...].` Index-Projection Scanner (v13 & v14)
+# ---------------------------------------------------------------------------
+
+def guard_temp_view_index_projection(
+    root: Path,
+    strict_temp_view: bool = False,
+) -> dict[str, Any]:
+    """Catch `<expr>.view()[<idx>].<field>` in hot packages (packages/interface, world, render, plugins)."""
+    violations: list[dict[str, Any]] = []
+    notes: list[str] = []
+    scanned_files = 0
+    hits_by_file: Counter[str] = Counter()
+    all_hits: list[dict[str, Any]] = []
+
+    blood_files: list[Path] = []
+    for sub in HOT_TEMP_VIEW_ROOTS:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.blood")):
+            if p.name.endswith("_tests.blood"):
+                continue
+            blood_files.append(p)
+
+    for path in blood_files:
+        scanned_files += 1
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if ".view()[" not in text and ".view() [" not in text:
+            continue
+        masked = strip_blood_comments_and_strings(text)
+        lines = text.splitlines()
+        masked_lines = masked.splitlines()
+        for idx, mline in enumerate(masked_lines):
+            if ".view()" not in mline:
+                continue
+            line_no = idx + 1
+            raw_line = lines[idx].strip() if idx < len(lines) else ""
+            for m in TEMP_VIEW_INDEX_PROJ_RE.finditer(mline):
+                index_expr = m.group(2)
+                member = m.group(3)
+                if ".." in index_expr or member in TEMP_VIEW_SCALAR_METHODS:
+                    continue
+                hits_by_file[rel] += 1
+                all_hits.append({
+                    "file": rel,
+                    "line": line_no,
+                    "expr": m.group(0),
+                    "member": member,
+                    "snippet": raw_line,
+                })
+
+    if strict_temp_view:
+        for h in all_hits:
+            violations.append({
+                "rule": "temp_view_index_projection",
+                "file": h["file"],
+                "line": h["line"],
+                "snippet": h["snippet"],
+                "message": (
+                    f"temporary `.view()[...].{h['member']}` projection `{h['expr']}` risks silently "
+                    f"deep-cloning the indexed element; bind `let v: view Vec<T> = ...view()` first"
+                ),
+            })
+    else:
+        seen_per_file: Counter[str] = Counter()
+        for h in all_hits:
+            fp = h["file"]
+            seen_per_file[fp] += 1
+            cap = LEGACY_TEMP_VIEW_INDEX_BY_FILE.get(fp, 0)
+            if seen_per_file[fp] > cap:
+                violations.append({
+                    "rule": "temp_view_index_projection",
+                    "file": fp,
+                    "line": h["line"],
+                    "snippet": h["snippet"],
+                    "message": (
+                        f"NEW temporary `.view()[...].{h['member']}` regression `{h['expr']}` "
+                        f"(baseline={cap}, got={hits_by_file[fp]}); bind `let v: view Vec<T> = ...view()` "
+                        f"first to borrow in place without deep-cloning"
+                    ),
+                })
+        legacy_cap = sum(LEGACY_TEMP_VIEW_INDEX_BY_FILE.values())
+        if len(all_hits) < legacy_cap and not violations:
+            notes.append(
+                f"temp_view_index_projection improved: {len(all_hits)}/{legacy_cap} "
+                f"(tighten LEGACY_TEMP_VIEW_INDEX_BY_FILE in scripts/check-perf-guards.py)"
+            )
+
+    return {
+        "guard": "6_temp_view_index_projection",
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "notes": notes,
+        "stats": {
+            "scanned_files": scanned_files,
+            "total_sites": len(all_hits),
+            "cap": 0 if strict_temp_view else sum(LEGACY_TEMP_VIEW_INDEX_BY_FILE.values()),
+            "violations": len(violations),
+            "strict_temp_view": strict_temp_view,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fail-First Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
@@ -1431,11 +1602,26 @@ def run_self_tests(as_json: bool = False) -> int:
         r3_ok = guard_plugin_copy_purity(clean_dir)
         r4_ok = guard_shared_plugin_states(clean_dir)
         r5_ok = guard_blood_lint_config(clean_dir)
+        r6_ok = guard_temp_view_index_projection(clean_dir)
         check("baseline_clean_g1_allows_96B_in_targets", r1_ok["ok"], str(r1_ok["violations"]))
         check("baseline_clean_g2_allows_two_step_view", r2_ok["ok"], str(r2_ok["violations"]))
         check("baseline_clean_g3_allows_direct_copy", r3_ok["ok"], str(r3_ok["violations"]))
         check("baseline_clean_g4_allows_wired_pluginsets", r4_ok["ok"], str(r4_ok["violations"]))
         check("baseline_clean_g5_allows_clean_lint_cfg", r5_ok["ok"], str(r5_ok["violations"]))
+        check("baseline_clean_g6_allows_bound_view", r6_ok["ok"], str(r6_ok["violations"]))
+
+        # 1d. Guard 1 catches temp_view_clone findings emitted by venom-v14+
+        lint_tvc = {
+            "schema_version": 1, "count": 1, "errors": 0, "warnings": 0, "advice": 1,
+            "findings": [{
+                "rule": "temp_view_clone", "tier": "perf", "severity": "advice",
+                "def_name": "ui.Fonts.shape_piece_plain",
+                "span": {"file": "packages/interface/src/text.blood", "line": 310},
+                "message": "indexing through a temporary view materializes a deep clone of `Font`",
+            }],
+        }
+        g1_tvc = guard_venom_lint(clean_dir, lint_data=lint_tvc)
+        check("g1_catches_temp_view_clone_finding", not g1_tvc["ok"] and any(v["rule"] == "temp_view_clone" for v in g1_tvc["violations"]))
 
         # 1a. Guard 1 catches lint error
         lint_err = {
@@ -1674,14 +1860,47 @@ impl pe_plugin.PluginState for SimState {
         r4_cp = guard_shared_plugin_states(g4_cp)
         check("g4_catches_a_custom_player_that_copies", not r4_cp["ok"] and any(v["rule"] == "custom_player_state_not_shared" for v in r4_cp["violations"]), str(r4_cp["violations"]))
 
-        # 5. Guard 5 catches suppressed perf rules in blood-lint.json
+        # 5. Guard 5 catches suppressed perf rules in blood-lint.json (including temp_view_clone)
         g5_bad = tmp_root / "g5_bad"
         files = _clean_synthetic_repo()
-        files["blood-lint.json"] = json.dumps({"allow": ["silent_catch", "large_copy_struct", "remove_front_in_loop", "needless_clone"]})
+        files["blood-lint.json"] = json.dumps({"allow": ["silent_catch", "large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"]})
         _write_tree(g5_bad, files)
         r5_bad = guard_blood_lint_config(g5_bad)
         sup = {v["suppressed_rule"] for v in r5_bad["violations"]}
-        check("g5_catches_suppressed_perf_rules", not r5_bad["ok"] and sup == {"large_copy_struct", "remove_front_in_loop", "needless_clone"}, str(sup))
+        check("g5_catches_suppressed_perf_rules", not r5_bad["ok"] and sup == {"large_copy_struct", "remove_front_in_loop", "needless_clone", "temp_view_clone"}, str(sup))
+
+        # 6a. Guard 6 catches `.view()[i].field` in hot packages (packages/interface, world, render, plugins)
+        g6_bad = tmp_root / "g6_bad"
+        files = _clean_synthetic_repo()
+        files["packages/interface/src/text.blood"] = """
+namespace ui
+priv fn shape(f: Fonts, fi: u64) {
+    ot_shape_run(f.faces.view()[fi].info, f.faces.view()[fi].bytes.view_of())
+}
+"""
+        _write_tree(g6_bad, files)
+        r6_bad = guard_temp_view_index_projection(g6_bad)
+        check("g6_catches_temp_view_index_proj_in_interface", not r6_bad["ok"] and len(r6_bad["violations"]) == 2, str(r6_bad["violations"]))
+
+        # 6b. Guard 6 ignores bound views, scalar `.to_u64()`/`.clone()`, slice ranges, comments & strings
+        g6_ok = tmp_root / "g6_ok"
+        files = _clean_synthetic_repo()
+        files["packages/interface/src/text.blood"] = """
+namespace ui
+// f.faces.view()[fi].info
+priv fn shape(f: Fonts, fi: u64) -> u64 {
+    let msg = "f.faces.view()[fi].info"
+    let faces: view Vec<Font> = f.faces.view()
+    let face: view Font = faces[fi]
+    let id = f.ids.view()[fi].to_u64()
+    let c = f.handles.view()[fi].clone()
+    let sl = f.bytes.view()[0u64..4u64].len()
+    use_face(face.info, id, c, sl)
+}
+"""
+        _write_tree(g6_ok, files)
+        r6_clean = guard_temp_view_index_projection(g6_ok)
+        check("g6_ignores_bound_view_scalar_methods_and_comments", r6_clean["ok"], str(r6_clean["violations"]))
 
     passed = sum(1 for c in cases if c["ok"])
     failed = len(cases) - passed
@@ -1710,9 +1929,11 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
                 f"errors={stats.get('errors', '?')}, "
                 f"targets(warn={stats.get('targets_warnings', '?')}, "
                 f"rfl={stats.get('targets_remove_front_in_loop', '?')}/0, "
-                f"lcs>=104B={stats.get('targets_large_copy_ge_104', '?')}/0), "
+                f"lcs>=104B={stats.get('targets_large_copy_ge_104', '?')}/0, "
+                f"tvc={stats.get('targets_temp_view_clone', '?')}/0), "
                 f"workspace(rfl={stats.get('workspace_remove_front_in_loop', '?')}/{stats.get('workspace_remove_front_in_loop_cap', '?')}, "
                 f"lcs>=104B={stats.get('workspace_large_copy_ge_104', '?')}/{stats.get('workspace_large_copy_ge_104_cap', '?')}, "
+                f"tvc={stats.get('workspace_temp_view_clone', '?')}/0, "
                 f"warnings={stats.get('warnings', '?')}, advice={stats.get('advice', '?')})"
             )
         elif guard == "2_box_value_copy_trap":
@@ -1732,6 +1953,12 @@ def _print_human_report(results: list[dict[str, Any]]) -> None:
             summary = f"shared plugin states: {shared} + custom player"
         elif guard == "5_blood_lint_config":
             summary = f"protected_rules={stats.get('protected_rules_checked', 0)}"
+        elif guard == "6_temp_view_index_projection":
+            summary = (
+                f"scanned={stats.get('scanned_files', 0)} files, "
+                f"sites={stats.get('total_sites', 0)}/{stats.get('cap', 0)}, "
+                f"violations={stats.get('violations', 0)}"
+            )
         else:
             summary = str(stats)
         print(f"[{status}] {guard}: {summary}")
@@ -1765,6 +1992,11 @@ def main(argv: list[str] | None = None) -> int:
         "--strict-workspace-lint",
         action="store_true",
         help="Guard 1: enforce 0 remove_front_in_loop and 0 large_copy_struct >= 104 B workspace-wide",
+    )
+    parser.add_argument(
+        "--strict-temp-view",
+        action="store_true",
+        help="Guard 6: enforce 0 `.view()[...].` sites across all hot packages (ignoring legacy baseline)",
     )
     parser.add_argument(
         "--allow-known-plugin-dups",
@@ -1804,6 +2036,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     results.append(guard_shared_plugin_states(root))
     results.append(guard_blood_lint_config(root))
+    results.append(
+        guard_temp_view_index_projection(
+            root,
+            strict_temp_view=args.strict_temp_view or args.strict_workspace_lint,
+        )
+    )
 
     all_ok = all(r["ok"] for r in results)
     if args.json:
