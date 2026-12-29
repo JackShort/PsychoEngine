@@ -2,7 +2,7 @@
 /// - Multi-level transitions (`carry`) & streamed cell sliding window + floating-origin rebase (`levels_stream.py`)
 /// - Cutscene / sequence playback (`SequenceShot`, follow/lookAt, `SteadyControl` parallel-transport,
 ///   `FramingBox3`, shot lights, `StagedPose`, `voters` skip voting, `CutsceneSkipIsolation`, `cutscene_pictures.py`)
-/// - Animation graphs (`AnimGraphMachine`), expressions -> morphs, 2-bone IK & FABRIK, rig constraints
+/// - Animation graphs (`AnimGraphMachine`), 2-bone IK & FABRIK, rig constraints
 /// - Weather transitions, decals, bend volumes, haptics (`rumble`), XR headsets, material/pass overrides,
 ///   flight/navigation intents, NPC policies/spots, and parent-child hierarchy propagation.
 namespace world
@@ -1853,10 +1853,10 @@ fn ArcadeRuntime.environment_tick(mut rt: ArcadeRuntime, tick: u32, controls: Co
     rt.xr_json = match controls.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
 }
 
-/// Evaluates active animation graphs (`AnimGraphMachine`), expression->morph blending,
-/// and 2-bone / FABRIK / rig constraints onto `poses`.
+/// Step the graphs that drive clip and fade transitions. The rig evaluates
+/// named expressions on every matching node, after explicit morphs. Keep them
+/// separate here so clearing an expression restores the underlying weights.
 pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses: Poses) {
-    // 1. Step per-actor `AnimGraphMachine` states and drive clip + fade transitions
     for i in 0u64..rt.anim_graphs.len() {
         let .Some(actor_id) = rt.anim_graphs.key_at(i) else { continue }
         let id = actor_id.to_owned()
@@ -1885,40 +1885,6 @@ pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses:
             }
         }
         let _ = rt.anim_graphs.insert(move id, move gm)
-    }
-    // 2. Project facial `expressions` weights into `morphs` when not explicitly overridden
-    let n = poses.len()
-    for place in 0u64..n {
-        let has_expr = match poses.val_at_view(place) {
-            .Some(p) => match p.animation { .Some(ab) => !ab.view().expressions.is_empty(), .None => false }
-            .None => false
-        }
-        if !has_expr { continue }
-        let .Some(id_v) = poses.key_at(place) else { continue }
-        let id = id_v.to_owned()
-        if poses.ref_of(id) is .Some(who) {
-            let _ = poses.edit(who, |mut pose: ActorPose| -> () {
-                if pose.animation.take() is .Some(ab) {
-                    let bx = move ab
-                    let sl = bx.view_of_mut()
-                    for ei in 0u64..sl[0u64].expressions.len() {
-                        let ew = sl[0u64].expressions[ei]
-                        let found = false
-                        for mi in 0u64..sl[0u64].morphs.len() {
-                            if sl[0u64].morphs[mi].target == ew.name {
-                                sl[0u64].morphs[mi].weight = ew.value
-                                found = true
-                                break
-                            }
-                        }
-                        if !found {
-                            sl[0u64].morphs.push(MorphControl { node: "face", target: ew.name.clone(), weight: ew.value, mix: 1.0f32 })
-                        }
-                    }
-                    pose.animation = .Some(move bx)
-                }
-            })
-        }
     }
 }
 

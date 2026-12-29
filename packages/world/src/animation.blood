@@ -380,6 +380,43 @@ fn mix_morphs(last: [MorphControl], mut now: Vec<MorphControl>, t: f32) {
     }
 }
 
+/// Sliders generally keep the same sorted names. Blend in place, avoiding
+/// temporary maps and strings on this path.
+@budget(max_heap_allocs: 0)
+priv fn mix_same_expressions(last: [NamedWeight], mut now: [NamedWeight], t: f32) -> bool {
+    if last.len() != now.len() { return false }
+    for i in 0u64..now.len() { if last[i].name != now[i].name { return false } }
+    for i in 0u64..now.len() {
+        if last[i].value != now[i].value { now[i].value = mixed(last[i].value, now[i].value, t) }
+    }
+    true
+}
+
+/// Both sets are sorted. When names change, blend additions and removals
+/// against zero. A cleared set releases the underlying authored weights.
+priv fn mix_expressions(last: [NamedWeight], mut now: Vec<NamedWeight>, t: f32) {
+    if t >= 1.0f32 || last.len() == 0u64 || now.is_empty() { return }
+    if mix_same_expressions(last, mut now.slice_mut(0u64, now.len()), t) { return }
+    let next = std.mem.take(mut now)
+    let out = Vec.with_capacity<NamedWeight>(last.len() + next.len())
+    let i = 0u64
+    for entry in move next {
+        while i < last.len() && pe_codec.cmp_str_bytes(last[i].name, entry.name) is .Less {
+            out.push(NamedWeight { name: last[i].name.clone(), value: mixed(last[i].value, 0.0f32, t) })
+            i += 1u64
+        }
+        let from = 0.0f32
+        if i < last.len() && last[i].name == entry.name { from = last[i].value; i += 1u64 }
+        entry.value = mixed(from, entry.value, t)
+        out.push(move entry)
+    }
+    while i < last.len() {
+        out.push(NamedWeight { name: last[i].name.clone(), value: mixed(last[i].value, 0.0f32, t) })
+        i += 1u64
+    }
+    now = move out
+}
+
 fn mix_look(last: [LookTarget], mut now: Vec<LookTarget>, t: f32) {
     for i in 0u64..now.len() {
         if i >= last.len() || last[i].node != now[i].node { continue }
@@ -407,6 +444,7 @@ fn Animation.between(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> 
         a.cut_between(last, t)
         mix_layers(last.layers.view_of(), mut a.layers, t)
         mix_morphs(last.morphs.view_of(), mut a.morphs, t)
+        mix_expressions(last.expressions.view_of(), mut a.expressions, t)
         mix_look(last.look.view_of(), mut a.look, t)
         mix_limbs(last.ik.view_of(), mut a.ik, t)
         if last.locomotion is .Some(prev_loc) && a.locomotion is .Some(cur_loc) {
@@ -816,6 +854,57 @@ fn push_animation_json(mut jb: JsonBuf, a: Animation) {
     jb.push_byte(125u8)
 }
 
+/// The control map replaces the previous set. An explicit zero overrides
+/// the clip or rest weight. Dropping the name releases that target.
+priv fn read_expression_weights(v: std.json.Value) -> Result<Vec<NamedWeight>, str> {
+    let .Object { keys, values } = v else { return .Err("animation.expressions.controls must be an object") }
+    if keys.len() > VISUAL_MAX_MORPH_CONTROLS { return .Err("too many expression controls") }
+    let out = Vec.with_capacity<NamedWeight>(keys.len())
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if name.trim().is_empty() || name.len() > 256u64 { return .Err("expression control names must be 1..256 bytes") }
+        let .Some(w) = f32_of(values[i]) else { return .Err("expression ${name} needs a finite weight") }
+        if std.f32.abs(w) > VISUAL_MORPH_LIMIT { return .Err("expression ${name} weight must be in -32..32") }
+        out.push(NamedWeight { name: name.clone(), value: no_minus(w) })
+    }
+    out.sort_by(|a: NamedWeight, b: NamedWeight| -> Ordering { pe_codec.cmp_str_bytes(a.name, b.name) })
+    .Ok(move out)
+}
+
+/// Accept the documented controls envelope as well as the direct named
+/// weights used by Venom games. A numeric target called "controls" stays a
+/// target. Rules require a corrective evaluator and cannot be read as weights.
+priv fn edit_expressions(mut a: Animation, v: std.json.Value) -> Result<(), str> {
+    let .Object { keys, values } = v else { return .Err("animation.expressions must be an object") }
+    if !(v.get_view("controls") is .Some(.Object { .. })) &&
+        !(v.get_view("enabled") is .Some(.Bool { .. })) &&
+        !(v.get_view("useRig") is .Some(.Bool { .. })) &&
+        !(v.get_view("rules") is .Some(.List { .. })) {
+        a.expressions = read_expression_weights(v)?
+        return .Ok(())
+    }
+    let enabled = true
+    for i in 0u64..keys.len() {
+        match keys[i] {
+            "controls" => { a.expressions = read_expression_weights(values[i])? }
+            "enabled" => {
+                let .Bool { value } = values[i] else { return .Err("animation.expressions.enabled must be a boolean") }
+                enabled = value
+            }
+            "useRig" => {
+                if !(values[i] is .Bool { .. }) { return .Err("animation.expressions.useRig must be a boolean") }
+            }
+            "rules" => {
+                if values[i] is .List { items } && items.len() == 0u64 { continue }
+                return .Err("animation.expressions.rules requires corrective expression evaluation")
+            }
+            _ => return .Err("unknown animation.expressions field ${keys[i]}")
+        }
+    }
+    if !enabled { a.expressions.clear() }
+    .Ok(())
+}
+
 /// Parses a script `animation` JSON object and applies it onto `p.animation`.
 pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid animation JSON") }
@@ -855,14 +944,7 @@ pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Resul
             }
         }
     }
-    if v.get_view("expressions") is .Some(.Object { keys, values }) {
-        a.expressions.clear()
-        for i in 0u64..keys.len() {
-            let w = (values[i].as_f64() ?? 0.0).to_f32()
-            if !(w >= 0.0f32 && w <= 1.0f32) { return .Err("expression weight must be 0..1") }
-            set_named_weight(mut a.expressions, keys[i], w)
-        }
-    }
+    if v.get_view("expressions") is .Some(e) && !(e is .Null) { edit_expressions(mut a, e)? }
     if v.get_view("locomotion") is .Some(lv) {
         if lv is .Null {
             let had = !(a.locomotion is .None)
