@@ -1582,18 +1582,28 @@ pub fn dq_query_skin_vertices(
         .Some(bv) => saturate(json_parse_f32(bv, "skinVertices.dqBlend")?)
         .None => cfg.dq_blend
     }
-    let lbs_mats: Vec<pe_math.Mat4> = match pose_cache.get_view(actor) {
-        .Some(c) => c.current.clone()
-        .None => Vec.new<pe_math.Mat4>()
-    }
-    let dq_mats: Vec<DualQuat> = match dq_palettes.get_view(actor) {
-        .Some(pc) => pc.view().current.clone()
-        .None => {
+    let (found, out) = if pose_cache.get_view(actor) is .Some(c) {
+        let lbs = c.current.view_of()
+        if dq_palettes.get_view(actor) is .Some(pc) {
+            let p = pc.view()
+            let dqs = p.current.view_of()
+            (!lbs.is_empty() || !dqs.is_empty(), skin_vertices_dq(verts.view_of(), dqs, lbs, blend))
+        } else {
             let empty_inv = Vec.new<pe_math.Mat4>()
-            build_dq_skinning_palette(lbs_mats.view_of(), empty_inv.view_of())
+            let dq_mats = build_dq_skinning_palette(lbs, empty_inv.view_of())
+            (!lbs.is_empty() || !dq_mats.is_empty(), skin_vertices_dq(verts.view_of(), dq_mats.view_of(), lbs, blend))
+        }
+    } else {
+        let empty_lbs = Vec.new<pe_math.Mat4>()
+        if dq_palettes.get_view(actor) is .Some(pc) {
+            let p = pc.view()
+            let dqs = p.current.view_of()
+            (!dqs.is_empty(), skin_vertices_dq(verts.view_of(), dqs, empty_lbs.view_of(), blend))
+        } else {
+            let empty_dq = Vec.new<DualQuat>()
+            (false, skin_vertices_dq(verts.view_of(), empty_dq.view_of(), empty_lbs.view_of(), blend))
         }
     }
-    let out = skin_vertices_dq(verts.view_of(), dq_mats.view_of(), lbs_mats.view_of(), blend)
     let ob = std.bytes.Bytes.with_capacity(out.len() * 64u64 + 2u64)
     ob.push_byte(91u8)
     for i in 0u64..out.len() {
@@ -1601,7 +1611,7 @@ pub fn dq_query_skin_vertices(
         ob.push_str("{\"pos\":${json_fmt_v3(out[i].pos)},\"normal\":${json_fmt_v3(out[i].normal)}}")
     }
     ob.push_byte(93u8)
-    "{\"found\":${if !lbs_mats.is_empty() || !dq_mats.is_empty() { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(blend)},\"vertices\":${std.text.from_utf8_lossy(ob.view_of())}}"
+    "{\"found\":${if found { "true" } else { "false" }},\"skinningMode\":${json_esc(cfg.mode.as_str())},\"dqBlend\":${json_fmt_f32(blend)},\"vertices\":${std.text.from_utf8_lossy(ob.view_of())}}"
 }
 
 // ============================================================================
