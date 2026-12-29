@@ -263,7 +263,25 @@ priv fn select_range_f32_total(mut xs: Vec<f32>, lo_in: u64, hi_in: u64, k: u64)
 /// Deterministic sort for `Vec<u64>` indices using `f32` height descending,
 /// tie-breaking by `u64` index descending (strict total order for MFD watershed routing).
 pub fn sort_indices_by_height_desc(mut order: Vec<u64>, heights: [f32]) {
-    if order.len() <= 1u64 { return }
+    let n = order.len()
+    if n <= 1u64 { return }
+    // Pack `((!f32_total_key(h)) << 32) | (!idx)` into contiguous `u64` keys when indices
+    // fit in u32 so ascending `u64` sort matches `(height DESC, idx DESC)` without random
+    // indirect `heights[a]` loads on every comparison.
+    if n <= 0xffff_ffffu64 && heights.len() <= 0xffff_ffffu64 {
+        let packed = Vec.with_capacity<u64>(n)
+        for i in 0u64..n {
+            let idx = order[i]
+            let inv_h: u64 = (f32_total_key(heights[idx]) ^ 0xffff_ffffu32).to_u64()
+            let inv_i: u64 = (idx.to_u32() ^ 0xffff_ffffu32).to_u64()
+            packed.push((inv_h << 32u64) | inv_i)
+        }
+        packed.sort_unstable_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+        for i in 0u64..n {
+            order[i] = (packed[i] & 0xffff_ffffu64) ^ 0xffff_ffffu64
+        }
+        return
+    }
     order.sort_unstable_by(|a: u64, b: u64| -> Ordering {
         let ka = f32_total_key(heights[a])
         let kb = f32_total_key(heights[b])

@@ -10,7 +10,7 @@ namespace pe_terrain
 /// Hard ceiling on per-axis authoring grid samples (`8193 x 8193`).
 pub const MAX_FIELD_AXIS_SAMPLES: u64 = 8193u64
 priv const FIELD_PAR_ROW_THRESHOLD: u64 = 128u64
-priv const FIELD_PAR_ROWS_PER_CHUNK: u64 = 16u64
+priv const FIELD_PAR_ROWS_PER_CHUNK: u64 = 32u64
 
 /// Interpolated physical erosion and occlusion masks sampled at a world `(x, z)` point.
 @derive(Copy, Eq, Show)
@@ -273,7 +273,7 @@ pub fn TerrainField.evaluate_stack(
 
     let bounds = field.bounds
     let derived_masks: bool = report.cache_hit_prefix > 0u64
-    let height_dirty: bool = false
+    let derivatives_valid: bool = report.cache_hit_prefix > 0u64
 
     for idx in report.cache_hit_prefix..spec.modifiers.len() {
         let modifier = spec.modifiers[idx]
@@ -283,13 +283,13 @@ pub fn TerrainField.evaluate_stack(
                 for i in 0u64..field.heights.len() {
                     field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
                 }
-                height_dirty = true
+                derivatives_valid = false
                 derived_masks = false
                 let c_take1 = std.mem.replace(mut cache, .None)
                 match move c_take1 {
                     .Some(c) => {
                         field.recompute_derivatives()
-                        height_dirty = false
+                        derivatives_valid = true
                         if digests_opt is .Some(d) {
                             c.insert_field_with_state(d.stages[idx], field, constraint_state)
                         }
@@ -299,13 +299,12 @@ pub fn TerrainField.evaluate_stack(
                 }
             }
             .Erosion { m } => {
-                if height_dirty {
-                    field.recompute_derivatives()
-                    height_dirty = false
-                }
+                // `apply_erosion_cpu` operates directly on `heights` and recomputes
+                // derivatives + physical masks at completion; no pre-pass needed.
                 let stats = apply_erosion_cpu(mut field, spec, m)
                 report.erosion_backend = stats.backend.clone()
                 report.erosion_passes.push(stats)
+                derivatives_valid = true
                 derived_masks = true
                 let c_take2 = std.mem.replace(mut cache, .None)
                 match move c_take2 {
@@ -319,8 +318,9 @@ pub fn TerrainField.evaluate_stack(
                 }
             }
             .Pad { .. } | .Road { .. } | .River { .. } | .Lake { .. } => {
-                if height_dirty {
+                if !derivatives_valid {
                     field.recompute_derivatives()
+                    derivatives_valid = true
                 }
                 let is_autoflow = match modifier {
                     .River { m } => match m.source { .AutoFlow { .. } => true, _ => false }
@@ -335,7 +335,7 @@ pub fn TerrainField.evaluate_stack(
                     field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
                 }
                 field.recompute_derivatives()
-                height_dirty = false
+                derivatives_valid = true
                 constraint_state.ensure_mask_len(field.len())
                 for i in 0u64..field.len() {
                     field.road_mask[i] = constraint_state.road_exclusion_mask[i]
@@ -358,7 +358,7 @@ pub fn TerrainField.evaluate_stack(
     for i in 0u64..field.heights.len() {
         field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
     }
-    if height_dirty || report.cache_hit_prefix == 0u64 {
+    if !derivatives_valid {
         field.recompute_derivatives()
     }
     if !derived_masks {
@@ -704,6 +704,51 @@ pub fn TerrainField.sample_weights(f: TerrainField, x: f32, z: f32, mut out: [f3
     } else {
         out[0u64] = 1.0f32
     }
+}
+
+/// Fused single-bilinear-lookup sample of height, unit normal, and normalized material weights
+/// (bit-identical to separate `sample_height` + `sample_normal` + `sample_weights` calls).
+@deterministic
+pub fn TerrainField.sample_height_normal_weights(
+    f: TerrainField,
+    x: f32,
+    z: f32,
+    mut w_out: [f32],
+) -> (f32, [f32; 3]) {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    let height = bilerp_f32(f.heights[i00], f.heights[i10], f.heights[i01], f.heights[i11], tx, tz)
+    let n00 = f.normals[i00]
+    let n10 = f.normals[i10]
+    let n01 = f.normals[i01]
+    let n11 = f.normals[i11]
+    let nx = bilerp_f32(n00[0u64], n10[0u64], n01[0u64], n11[0u64], tx, tz)
+    let ny = bilerp_f32(n00[1u64], n10[1u64], n01[1u64], n11[1u64], tx, tz)
+    let nz = bilerp_f32(n00[2u64], n10[2u64], n01[2u64], n11[2u64], tx, tz)
+    let normal = vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y()).to_array()
+    for i in 0u64..w_out.len() { w_out[i] = 0.0f32 }
+    let count = min_u64(w_out.len(), f.material_count)
+    if count > 0u64 {
+        let b00 = i00 * f.material_count
+        let b10 = i10 * f.material_count
+        let b01 = i01 * f.material_count
+        let b11 = i11 * f.material_count
+        let sum: f32 = 0.0f32
+        for m in 0u64..count {
+            let v = pe_math.f32_max(
+                bilerp_f32(f.weights[b00 + m], f.weights[b10 + m], f.weights[b01 + m], f.weights[b11 + m], tx, tz),
+                0.0f32,
+            )
+            w_out[m] = v
+            sum += v
+        }
+        if sum > 1.0e-6f32 {
+            let inv = 1.0f32 / sum
+            for m in 0u64..count { w_out[m] *= inv }
+        } else {
+            w_out[0u64] = 1.0f32
+        }
+    }
+    (height, normal)
 }
 
 @deterministic

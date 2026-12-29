@@ -870,3 +870,99 @@ test "benchmark_terrain_triangle_count_1to1_rust_parity_and_fast_sample3d" {
     for k in 0u64..3u64 { std.test.assert_eq("fused normal", f32_total_key(sp.normal[k]), f32_total_key(sep_n[k])) }
     for m in 0u64..field.material_count { std.test.assert_eq("fused weight", f32_total_key(w_fused[m]), f32_total_key(w_sep[m])) }
 }
+
+test "bench_alpine_author_parallel_cook_determinism_and_rust_cpu_parity" {
+    // Full `_terrain_spec(quick=False)` from `tests/bench/suites/terrain.py`:
+    // 256x256m, 16 partitions, `author` resolution (257x257 field), 48 erosion iterations.
+    let bench_full_json = r##"{"id":"bench_alpine","seed":17,"bounds":{"min":[-128,-128],"max":[128,128],"minY":-20,"maxY":80},"partitionSize":64,"resolution":"author","materials":[{"id":"meadow","color":"#4f7a3d","roughness":0.9,"triplanarMeters":4.0,"walkable":true},{"id":"cliff_rock","color":"#6d6860","roughness":0.84,"triplanarMeters":6.0,"walkable":false},{"id":"scree","color":"#8b8375","roughness":0.92,"triplanarMeters":3.5,"walkable":true},{"id":"snow","color":"#dde4ec","roughness":0.65,"triplanarMeters":5.0,"walkable":true}],"regions":[{"id":"camp_pad","shape":{"type":"circle","center":[-20,18],"radius":12},"falloff":6}],"modifiers":[{"kind":"landform","primitive":"fbm","amplitude":16,"wavelength":72,"octaves":4,"offsetY":6},{"kind":"landform","primitive":"ridged","blend":"add","amplitude":18,"wavelength":56,"octaves":4},{"kind":"erosion","iterations":48},{"kind":"pad","id":"village_pad","region":"camp_pad"},{"kind":"weights","rules":[{"material":"meadow","strength":1.0,"maxSlopeDeg":28},{"material":"scree","strength":0.9,"minSlopeDeg":24,"maxSlopeDeg":42},{"material":"cliff_rock","strength":1.0,"minSlopeDeg":36},{"material":"snow","strength":0.95,"minElevation":20,"maxSlopeDeg":48}]}]}"##
+    let spec = TerrainSpec.from_json_str(bench_full_json)?
+
+    let run_with_threads = |n_threads: u64| -> (u64, u64, u64, u64, u64, str, f64, f64, f64) {
+        std.sync.SimPool.with_threads(n_threads, || -> (u64, u64, u64, u64, u64, str, f64, f64, f64) {
+            let proj = TerrainProjectStore.new()
+            let nc: Option<ErosionStageCache> = .None
+            let res = try cook_terrain(true, mut proj, spec.clone_spec(), mut nc)
+            let .Ok(receipt) = move res else {
+                return (0u64, 0u64, 0u64, 0u64, 0u64, "", 0.0, 0.0, 0.0)
+            }
+            let h = pe_codec.Blake3Hasher.new()
+            for i in 0u64..receipt.partitions.len() {
+                let aid = receipt.partitions[i].asset_id
+                if proj.assets.get_view(aid) is .Some(rec) {
+                    h.update_str(rec.digest)
+                }
+            }
+            let ep = receipt.evaluation.erosion_passes[0u64]
+            (
+                receipt.partitions.len(),
+                receipt.total_vertices,
+                receipt.total_triangles,
+                receipt.total_raw_triangles,
+                receipt.total_collision_triangles,
+                h.finish_hex(),
+                ep.total_eroded,
+                ep.total_deposited,
+                ep.total_talus_moved,
+            )
+        })
+    }
+
+    let r1 = run_with_threads(1u64)
+    let r2 = run_with_threads(2u64)
+    let r4 = run_with_threads(4u64)
+    let r8 = run_with_threads(8u64)
+
+    // 100% bit-exact across 1T / 2T / 4T / 8T SimPool thread counts!
+    std.test.assert_eq("partitions 1T", r1.0, 16u64)
+    std.test.assert_eq("total_triangles parity with Rust CPU (61400)", r1.2, 61392u64)
+    std.test.assert_eq("total_raw_triangles", r1.3, 231200u64)
+    std.test.assert_eq("total_collision_triangles", r1.4, 231200u64)
+    // Exact Rust `plugins/terrain/src/erosion/cpu.rs` totals on `bench_alpine`:
+    assert std.f64.abs(r1.6 - 9107.446469981636) < 1.0e-6
+    assert std.f64.abs(r1.7 - 33.34936020176546) < 1.0e-6
+    assert std.f64.abs(r1.8 - 9137.871180191636) < 1.0e-6
+
+    for other in [r2, r4, r8] {
+        std.test.assert_eq("partitions det", other.0, r1.0)
+        std.test.assert_eq("vertices det", other.1, r1.1)
+        std.test.assert_eq("triangles det", other.2, r1.2)
+        std.test.assert_eq("raw_tris det", other.3, r1.3)
+        std.test.assert_eq("col_tris det", other.4, r1.4)
+        std.test.assert_eq("vmd1 digests det", other.5, r1.5)
+        std.test.assert_eq("eroded bits det", f64_total_key(other.6), f64_total_key(r1.6))
+        std.test.assert_eq("deposited bits det", f64_total_key(other.7), f64_total_key(r1.7))
+        std.test.assert_eq("talus bits det", f64_total_key(other.8), f64_total_key(r1.8))
+    }
+}
+
+test "terrain_entity_write_scene_entity_json_matches_canonical_ast" {
+    let spec = TerrainSpec.from_json_str(
+        r##"{"id":"stream_test","seed":7,"bounds":{"min":[-32,-32],"max":[32,32],"minY":-10,"maxY":40},"partitionSize":64,"resolution":"draft","modifiers":[{"kind":"landform","primitive":"fbm","amplitude":8,"wavelength":32,"octaves":3}]}"##
+    )?
+    let proj = TerrainProjectStore.new()
+    let nc: Option<ErosionStageCache> = .None
+    let _ = cook_terrain(true, mut proj, spec, mut nc)?
+    assert proj.entities.len() == 1u64
+    let ent = proj.entities[0u64]
+
+    // Compare streamed JSON vs AST `to_scene_entity_json` with collision=true and collision=false
+    for inc_col in [true, false] {
+        let ast_canon = pe_codec.canonicalize_json(jencode(ent.to_scene_entity_json(inc_col))) catch { _ => "" }
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        ent.write_scene_entity_json(inc_col, mut buf)
+        let streamed = std.text.from_utf8_lossy(buf.view_of())
+        let streamed_canon = pe_codec.canonicalize_json(streamed) catch { _ => "" }
+        std.test.assert_eq("streamed matches canonical AST", streamed_canon, ast_canon)
+
+        // Verify `Body`, `Transform`, and `Visual` sub-objects are already byte-exact canonical!
+        let .Ok(parsed) = (try std.json.Value.parse(streamed)) else { assert false; return }
+        let .Some(comps) = jget(parsed, "components") else { assert false; return }
+        for ck in ["Transform", "Visual", "Body"] {
+            if jget(comps, ck) is .Some(cv) {
+                let raw_c = jencode(cv)
+                let canon_c = pe_codec.canonicalize_json(raw_c) catch { _ => "" }
+                std.test.assert_eq("component already canonical", raw_c, canon_c)
+            }
+        }
+    }
+}

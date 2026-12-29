@@ -286,6 +286,118 @@ pub fn TerrainEntityRecord.to_scene_entity_json(e: TerrainEntityRecord, include_
     jobj(move ks, move vs)
 }
 
+priv fn push_json_f32_canon(mut out: std.bytes.Bytes, v: f32) {
+    if !std.f32.is_finite(v) {
+        out.push_str("null")
+    } else {
+        out.push_str(pe_codec.fmt_f32_shortest(if v == 0.0f32 { 0.0f32 } else { v }))
+    }
+}
+
+priv fn push_json_vec3_canon(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    out.push_byte(91u8)
+    push_json_f32_canon(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, v[1u64])
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, v[2u64])
+    out.push_byte(93u8)
+}
+
+priv fn push_json_str_canon(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+/// Streams a cooked partition entity directly to compact JSON bytes without building
+/// intermediate `std.json.Value` AST nodes. Every component object (`Body`, `Transform`,
+/// `Visual`) is emitted in canonical lexicographical key order matching `pe_codec.canonicalize_json`.
+pub fn TerrainEntityRecord.write_scene_entity_json(
+    e: TerrainEntityRecord,
+    include_collision: bool,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"id\":")
+    push_json_str_canon(mut out, e.id)
+    out.push_str(",\"name\":")
+    push_json_str_canon(mut out, e.name)
+    out.push_str(",\"tags\":[")
+    for i in 0u64..e.tags.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str_canon(mut out, e.tags[i])
+    }
+    out.push_str("],\"components\":{")
+
+    let has_body = include_collision && !e.collision_vertices.is_empty() && !e.collision_triangles.is_empty()
+    if has_body {
+        // Canonical alphabetical key order for `Body` (`kind`, `shape`, `surfaces`, `triangleSurfaces`)
+        // and `shape` (`triangles`, `type`, `vertices`).
+        out.push_str("\"Body\":{\"kind\":\"static\",\"shape\":{\"triangles\":[")
+        let ntris = e.collision_triangles.len()
+        for i in 0u64..ntris {
+            if i > 0u64 { out.push_byte(44u8) }
+            let tri = e.collision_triangles[i]
+            out.push_byte(91u8)
+            out.push_u64(tri[0u64].to_u64())
+            out.push_byte(44u8)
+            out.push_u64(tri[1u64].to_u64())
+            out.push_byte(44u8)
+            out.push_u64(tri[2u64].to_u64())
+            out.push_byte(93u8)
+        }
+        out.push_str("],\"type\":\"mesh\",\"vertices\":[")
+        let nverts = e.collision_vertices.len()
+        for i in 0u64..nverts {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_json_vec3_canon(mut out, e.collision_vertices[i])
+        }
+        out.push_str("]}")
+        if !e.collision_surfaces.is_empty() {
+            out.push_str(",\"surfaces\":[")
+            for i in 0u64..e.collision_surfaces.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_str_canon(mut out, e.collision_surfaces[i])
+            }
+            out.push_byte(93u8)
+        }
+        if !e.collision_triangle_surfaces.is_empty() {
+            out.push_str(",\"triangleSurfaces\":[")
+            let nts = e.collision_triangle_surfaces.len()
+            for i in 0u64..nts {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_u64(e.collision_triangle_surfaces[i].to_u64())
+            }
+            out.push_byte(93u8)
+        }
+        out.push_str("},")
+    }
+
+    // Transform (`rotation`, `scale`, `translation`)
+    out.push_str("\"Transform\":{\"rotation\":[")
+    push_json_f32_canon(mut out, 0.0f32)
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, 0.0f32)
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, 0.0f32)
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, 1.0f32)
+    out.push_str("],\"scale\":[")
+    push_json_f32_canon(mut out, 1.0f32)
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, 1.0f32)
+    out.push_byte(44u8)
+    push_json_f32_canon(mut out, 1.0f32)
+    out.push_str("],\"translation\":")
+    push_json_vec3_canon(mut out, e.position)
+
+    // Visual (`asset`, `kind`, `material`)
+    out.push_str("},\"Visual\":{\"asset\":")
+    push_json_str_canon(mut out, e.asset_id)
+    out.push_str(",\"kind\":\"model\",\"material\":")
+    push_json_str_canon(mut out, e.material_instance)
+    out.push_str("}}}")
+}
+
 /// Pure-Blood in-memory project workspace holding authored terrain documents,
 /// cooked partition `VMD1` blobs, entities, materials, surface assets, and
 /// real `world.Terrain` ground reference.
@@ -651,11 +763,10 @@ pub fn cook_terrain(
     mut cache: Option<ErosionStageCache>,
 ) -> CookReceipt fails { TerrainError } {
     if !materialize {
-        let none_f: Option<TerrainField> = .None
-        return cook_terrain_with_field(false, mut project, spec, none_f, EvaluateReport.default())?
+        return cook_terrain_with_owned_field(false, mut project, spec, .None, EvaluateReport.default())?
     }
     let (field, eval) = TerrainField.evaluate_stack(spec, mut cache)?
-    cook_terrain_with_field(true, mut project, spec, .Some(move field), move eval)?
+    cook_terrain_with_owned_field(true, mut project, spec, .Some(move field), move eval)?
 }
 
 pub fn cook_terrain_with_field(
@@ -663,6 +774,96 @@ pub fn cook_terrain_with_field(
     mut project: TerrainProjectStore,
     spec: TerrainSpec,
     pre_evaluated: Option<TerrainField>,
+    move evaluation: EvaluateReport,
+) -> CookReceipt fails { TerrainError } {
+    let owned_field: Option<TerrainField> = match pre_evaluated {
+        .Some(f) => .Some(f.clone_field())
+        .None => .None
+    }
+    cook_terrain_with_owned_field(materialize, mut project, spec, move owned_field, move evaluation)?
+}
+
+priv struct CookedPartitionBundle {
+    pub coord: PartitionCoord
+    pub is_volumetric: bool
+    pub cooked: CookedPartition
+    pub mat_inst: TerrainMaterialInstance
+    pub vmd1_bytes: Vec<u8>
+    pub digest: str
+    pub source: str
+    pub asset_id: str
+    pub entity_id: str
+    pub entity_pos: [f32; 3]
+}
+
+priv fn cook_single_partition_bundle(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    mat_colors: [[f32; 3]],
+    surface_assets: [str],
+    legacy_ground: world.Terrain,
+    coord: PartitionCoord,
+    is_volumetric: bool,
+) -> Result<CookedPartitionBundle, TerrainError> {
+    try {
+        let cooked = match compiled_vol {
+            .Some(cv) => {
+                if is_volumetric {
+                    build_volumetric_partition(spec, grid, field, cv, coord, .None, encode_splat_vertex_color)?
+                } else {
+                    build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
+                }
+            }
+            .None => build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
+        }
+
+        let mat_inst = build_partition_material_instance(spec.id, spec, cooked.slot_indices, surface_assets)?
+        let layer_cols: [[f32; 3]; 4] = [
+            mat_colors[cooked.slot_indices[0u64]],
+            mat_colors[cooked.slot_indices[1u64]],
+            mat_colors[cooked.slot_indices[2u64]],
+            mat_colors[cooked.slot_indices[3u64]],
+        ]
+        if !cooked.imported.model.pieces.is_empty() {
+            cooked.imported.model.pieces[0u64].material.material_ref = .Some(mat_inst.id.clone())
+            cooked.imported.model.pieces[0u64].material.vertex_layers = .Some(layer_cols)
+            cooked.imported.model.pieces[0u64].material.average = partition_mean_color(layer_cols, cooked.imported.stream)
+        }
+
+        let vmd1_bytes = encode_vmd1(cooked.imported)
+        let digest = pe_codec.digest(vmd1_bytes.view_of())
+        let source = "assets/data/${digest}.model"
+        let asset_id = safe_partition_id("terrain_chunk", spec.id, coord)
+        let entity_id = safe_partition_id("terrain_part", spec.id, coord)
+
+        let ax = cooked.anchor[0u64]
+        let ay = cooked.anchor[1u64]
+        let az = cooked.anchor[2u64]
+        let ground_y = legacy_ground.height(ax, az)
+        let entity_pos: [f32; 3] = [ax, ay - ground_y, az]
+
+        CookedPartitionBundle {
+            coord
+            is_volumetric
+            cooked: move cooked
+            mat_inst: move mat_inst
+            vmd1_bytes: move vmd1_bytes
+            digest: move digest
+            source: move source
+            asset_id: move asset_id
+            entity_id: move entity_id
+            entity_pos
+        }
+    }
+}
+
+priv fn cook_terrain_with_owned_field(
+    materialize: bool,
+    mut project: TerrainProjectStore,
+    spec: TerrainSpec,
+    move pre_evaluated: Option<TerrainField>,
     move evaluation: EvaluateReport,
 ) -> CookReceipt fails { TerrainError } {
     spec.validate()?
@@ -700,8 +901,8 @@ pub fn cook_terrain_with_field(
         }
     }
 
-    let field = match pre_evaluated {
-        .Some(f) => f.clone_field()
+    let field = match move pre_evaluated {
+        .Some(f) => move f
         .None => TerrainField.evaluate_base(spec)?
     }
     let grid = plan.grid
@@ -719,9 +920,10 @@ pub fn cook_terrain_with_field(
     let legacy_ground = project.legacy_terrain.clone_terrain()
 
     let coords = grid.all_coords()
-    let partition_entities = Vec.with_capacity<str>(coords.len())
-    let partition_assets = Vec.with_capacity<str>(coords.len())
-    let summaries = Vec.with_capacity<PartitionSummary>(coords.len())
+    let n_coords = coords.len()
+    let partition_entities = Vec.with_capacity<str>(n_coords)
+    let partition_assets = Vec.with_capacity<str>(n_coords)
+    let summaries = Vec.with_capacity<PartitionSummary>(n_coords)
     let mat_inst_set = pe_codec.SortedMap.new<bool>()
 
     let total_vertices: u64 = 0u64
@@ -730,43 +932,109 @@ pub fn cook_terrain_with_field(
     let total_collision_triangles: u64 = 0u64
     let total_bytes: u64 = 0u64
 
-    for ci in 0u64..coords.len() {
+    // Partition non-volumetric chunks for deterministic `SimPool` parallel cooking;
+    // volumetric chunks run sequentially because `build_volumetric_partition` already
+    // parallelizes its 3D SDF slabs internally via `SimPool`.
+    let is_vol_flags = Vec.with_capacity<bool>(n_coords)
+    let par_indices = Vec.with_capacity<u64>(n_coords)
+    let bundles = Vec.with_capacity<Option<Result<CookedPartitionBundle, TerrainError>>>(n_coords)
+    for ci in 0u64..n_coords {
         let coord = coords[ci]
-        let is_volumetric = for vi in 0u64..vol_coords.len() {
+        let is_vol = for vi in 0u64..vol_coords.len() {
             if vol_coords[vi].x == coord.x && vol_coords[vi].z == coord.z { break true }
         } else { false }
+        is_vol_flags.push(is_vol)
+        if !is_vol { par_indices.push(ci) }
+        bundles.push(.None)
+    }
 
-        let cooked = match compiled_vol {
-            .Some(cv) => {
-                if is_volumetric {
-                    build_volumetric_partition(spec, grid, field, cv, coord, .None, encode_splat_vertex_color)?
-                } else {
-                    build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
-                }
-            }
-            .None => build_partition(spec, grid, field, coord, .None, encode_splat_vertex_color)?
-        }
+    let surface_assets_ro = project.surface_assets.view_of()
+    let mat_colors_ro = mat_colors.view_of()
+    let coords_ro = coords.view_of()
 
-        let mat_inst_id = ensure_partition_material_in_store(mut project, spec.id, spec, cooked.slot_indices)?
-        let layer_cols: [[f32; 3]; 4] = [
-            mat_colors[cooked.slot_indices[0u64]],
-            mat_colors[cooked.slot_indices[1u64]],
-            mat_colors[cooked.slot_indices[2u64]],
-            mat_colors[cooked.slot_indices[3u64]],
-        ]
-        if !cooked.imported.model.pieces.is_empty() {
-            cooked.imported.model.pieces[0u64].material.material_ref = .Some(mat_inst_id.clone())
-            cooked.imported.model.pieces[0u64].material.vertex_layers = .Some(layer_cols)
-            cooked.imported.model.pieces[0u64].material.average = partition_mean_color(layer_cols, cooked.imported.stream)
+    if par_indices.len() > 1u64 {
+        let n_par = par_indices.len()
+        let par_idx_ro = par_indices.view_of()
+        let par_out = Vec.with_capacity<Option<Result<CookedPartitionBundle, TerrainError>>>(n_par)
+        for _ in 0u64..n_par { par_out.push(.None) }
+        std.sync.SimPool.par_chunks_mut<Option<Result<CookedPartitionBundle, TerrainError>>>(
+            mut par_out.items.slice_mut(0u64, n_par),
+            1u64,
+            |pi, mut dst| {
+                let ci = par_idx_ro[pi]
+                dst[0u64] = .Some(cook_single_partition_bundle(
+                    spec,
+                    grid,
+                    field,
+                    compiled_vol,
+                    mat_colors_ro,
+                    surface_assets_ro,
+                    legacy_ground,
+                    coords_ro[ci],
+                    false,
+                ))
+            },
+        )
+        for pi in 0u64..n_par {
+            let ci = par_indices[pi]
+            bundles[ci] = std.mem.replace(mut par_out[pi], .None)
         }
+    } else if par_indices.len() == 1u64 {
+        let ci = par_indices[0u64]
+        bundles[ci] = .Some(cook_single_partition_bundle(
+            spec,
+            grid,
+            field,
+            compiled_vol,
+            mat_colors_ro,
+            surface_assets_ro,
+            legacy_ground,
+            coords_ro[ci],
+            false,
+        ))
+    }
+
+    for ci in 0u64..n_coords {
+        if is_vol_flags[ci] {
+            bundles[ci] = .Some(cook_single_partition_bundle(
+                spec,
+                grid,
+                field,
+                compiled_vol,
+                mat_colors_ro,
+                surface_assets_ro,
+                legacy_ground,
+                coords_ro[ci],
+                true,
+            ))
+        }
+    }
+
+    // Deterministic aggregation and project mutation in strict row-major partition order!
+    if n_coords > 0u64 && project.master_material is .None {
+        project.master_material = .Some(master_material_asset())
+    }
+    for ci in 0u64..n_coords {
+        let slot = std.mem.replace(mut bundles[ci], .None)
+        let .Some(res) = move slot else { continue }
+        let bundle = match move res {
+            .Ok(b) => move b
+            .Err(e) => fail e
+        }
+        let coord = bundle.coord
+        let is_volumetric = bundle.is_volumetric
+        let cooked = move bundle.cooked
+        let mat_inst = move bundle.mat_inst
+        let mat_inst_id = mat_inst.id.clone()
+        let _ = project.material_instances.insert(mat_inst_id.clone(), move mat_inst)
         let _ = mat_inst_set.insert(mat_inst_id.clone(), true)
 
-        let bytes = encode_vmd1(cooked.imported)
+        let bytes = move bundle.vmd1_bytes
         let blob_len = bytes.len()
-        let digest = pe_codec.digest(bytes.view_of())
-        let source = "assets/data/${digest}.model"
-        let asset_id = safe_partition_id("terrain_chunk", spec.id, coord)
-        let entity_id = safe_partition_id("terrain_part", spec.id, coord)
+        let digest = move bundle.digest
+        let source = move bundle.source
+        let asset_id = move bundle.asset_id
+        let entity_id = move bundle.entity_id
 
         let _ = project.assets.insert(asset_id.clone(), TerrainAssetRecord {
             id: asset_id.clone()
@@ -784,17 +1052,11 @@ pub fn cook_terrain_with_field(
         for ti in 0u64..spec.tags.len() { tags.push(spec.tags[ti].clone()) }
         let col_tri_count = cooked.collision_triangles.len()
 
-        let ax = cooked.anchor[0u64]
-        let ay = cooked.anchor[1u64]
-        let az = cooked.anchor[2u64]
-        let ground_y = legacy_ground.height(ax, az)
-        let entity_pos: [f32; 3] = [ax, ay - ground_y, az]
-
         project.entities.push(TerrainEntityRecord {
             id: entity_id.clone()
             name: "${spec.id} [${coord.x},${coord.z}]"
             tags: move tags
-            position: entity_pos
+            position: bundle.entity_pos
             asset_id: asset_id.clone()
             material_instance: mat_inst_id.clone()
             collision_vertices: move cooked.collision_vertices

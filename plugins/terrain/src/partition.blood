@@ -525,14 +525,12 @@ pub fn build_partition_with_meshopt<M: art.MeshoptSeam>(
             let wx = axis_coord(min_x, max_x, ix, cells_x)
             let x_border = ix == 0u64 || ix == cells_x
 
-            let wy = field.sample_height(wx, wz)
-            let normal = field.sample_normal(wx, wz)
+            let v_idx = iz * stride_x + ix
+            let (wy, normal) = field.sample_height_normal_weights(wx, wz, mut scratch_w.items.slice_mut(0u64, mat_count))
 
             chunk_min_y = pe_math.f32_min(chunk_min_y, wy)
             chunk_max_y = pe_math.f32_max(chunk_max_y, wy)
 
-            let v_idx = iz * stride_x + ix
-            field.sample_weights(wx, wz, mut scratch_w.items.slice_mut(0u64, mat_count))
             for m in 0u64..mat_count {
                 let w = scratch_w[m]
                 all_weights[v_idx * mat_count + m] = w
@@ -948,6 +946,18 @@ pub fn fix_collinear_xz_triangles(positions: [[f32; 3]], mut indices: [u32]) {
     if tri_count < 2u64 { return }
 
     for _pass in 0u32..32u32 {
+        // Fast scan: skip building & sorting the 3*tri_count edge table when every triangle
+        // already has strictly positive XZ area (100% of unsimplified collision grids).
+        let has_bad: bool = false
+        for t in 0u64..tri_count {
+            let area2 = signed_xz_area2(positions, indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64])
+            if area2 <= 1.0e-6f32 {
+                has_bad = true
+                break
+            }
+        }
+        if !has_bad { break }
+
         let edge_table = build_edge_tri_table(indices, tri_count)
 
         let changed: bool = false
@@ -1193,7 +1203,13 @@ priv fn build_collision_mesh<M: art.MeshoptSeam>(
 
     let surfaces = Vec.new<str>()
     let triangle_surfaces = Vec.with_capacity<u16>(triangles.len())
-    let scratch_weights = Vec.filled<f32>(spec.materials.len(), 0.0f32)
+    let mat_count = spec.materials.len()
+    let scratch_weights = Vec.filled<f32>(mat_count, 0.0f32)
+    let mat_names = Vec.with_capacity<str>(mat_count)
+    for m in 0u64..mat_count {
+        mat_names.push(material_surface_name(spec.materials[m]))
+    }
+    let mat_palette = Vec.filled<u16>(mat_count, std.u16.MAX)
 
     for ti in 0u64..triangles.len() {
         let tri = triangles[ti]
@@ -1213,21 +1229,28 @@ priv fn build_collision_mesh<M: art.MeshoptSeam>(
                 dom_idx = m
             }
         }
-        let surface_name = material_surface_name(spec.materials[dom_idx])
-        let found: Option<u16> = .None
-        for si in 0u64..surfaces.len() {
-            if surfaces[si] == surface_name {
-                found = .Some(si.to_u16())
-                break
+        let cached = mat_palette[dom_idx]
+        let palette_idx = if cached != std.u16.MAX {
+            cached
+        } else {
+            let sname = mat_names[dom_idx]
+            let found: Option<u16> = .None
+            for si in 0u64..surfaces.len() {
+                if surfaces[si] == sname {
+                    found = .Some(si.to_u16())
+                    break
+                }
             }
-        }
-        let palette_idx = match found {
-            .Some(pos) => pos
-            .None => {
-                let pos = surfaces.len().to_u16()
-                surfaces.push(move surface_name)
-                pos
+            let pos = match found {
+                .Some(p) => p
+                .None => {
+                    let p = surfaces.len().to_u16()
+                    surfaces.push(sname.clone())
+                    p
+                }
             }
+            mat_palette[dom_idx] = pos
+            pos
         }
         triangle_surfaces.push(palette_idx)
     }

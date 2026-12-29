@@ -861,6 +861,122 @@ priv fn replace_terrain_entities_in_scene(
     jset_obj_key(scene_val, "entities", jlist(move out_ents))
 }
 
+/// Streams the updated scene JSON directly to bytes without building or cloning
+/// intermediate `std.json.Value` AST trees for terrain partition collision meshes.
+/// Parallelizes per-partition JSON formatting across `SimPool` when multiple partitions exist.
+priv fn encode_scene_with_terrain_entities(
+    scene_val: std.json.Value,
+    drop_ids: [str],
+    new_entities: [TerrainEntityRecord],
+    include_collision: bool,
+) -> str {
+    let n_new = new_entities.len()
+    let ent_bufs = Vec.with_capacity<std.bytes.Bytes>(n_new)
+    for _ in 0u64..n_new { ent_bufs.push(std.bytes.Bytes.new()) }
+
+    if n_new > 1u64 {
+        std.sync.SimPool.par_chunks_mut<std.bytes.Bytes>(
+            mut ent_bufs.items.slice_mut(0u64, n_new),
+            1u64,
+            |idx, mut dst| {
+                let e = new_entities[idx]
+                let est: u64 = if include_collision {
+                    512u64 + e.collision_vertices.len() * 36u64 + e.collision_triangles.len() * 20u64 + e.collision_triangle_surfaces.len() * 3u64
+                } else { 512u64 }
+                let b = std.bytes.Bytes.with_capacity(est)
+                e.write_scene_entity_json(include_collision, mut b)
+                dst[0u64] = move b
+            },
+        )
+    } else if n_new == 1u64 {
+        let e = new_entities[0u64]
+        let est: u64 = if include_collision {
+            512u64 + e.collision_vertices.len() * 36u64 + e.collision_triangles.len() * 20u64 + e.collision_triangle_surfaces.len() * 3u64
+        } else { 512u64 }
+        let b = std.bytes.Bytes.with_capacity(est)
+        e.write_scene_entity_json(include_collision, mut b)
+        ent_bufs[0u64] = move b
+    }
+
+    let kept_strs = Vec.new<str>()
+    let kept_bytes: u64 = 0u64
+    if scene_val is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys[i] == "entities" {
+                if values[i] is .List { items } {
+                    for ei in 0u64..items.len() {
+                        let e = items[ei]
+                        let drop = match jget(e, "id") {
+                            .Some(.Str { value: eid }) => str_in_slice(drop_ids, eid)
+                            _ => false
+                        }
+                        if !drop {
+                            let s = jencode(e)
+                            kept_bytes += s.len() + 1u64
+                            kept_strs.push(move s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let new_bytes: u64 = 0u64
+    for i in 0u64..n_new { new_bytes += ent_bufs[i].len() + 1u64 }
+    let out = std.bytes.Bytes.with_capacity(kept_bytes + new_bytes + 512u64)
+    let str_opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+    out.push_byte(123u8)
+    let wrote_field: bool = false
+    let wrote_entities: bool = false
+    if scene_val is .Object { keys, values } {
+        let n = art.min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if wrote_field { out.push_byte(44u8) }
+            wrote_field = true
+            std.json.push_str_with(mut out, keys[i], str_opt)
+            out.push_byte(58u8)
+            if keys[i] == "entities" {
+                wrote_entities = true
+                out.push_byte(91u8)
+                let first_e: bool = true
+                for ki in 0u64..kept_strs.len() {
+                    if !first_e { out.push_byte(44u8) }
+                    first_e = false
+                    out.push_str(kept_strs[ki])
+                }
+                for ni in 0u64..n_new {
+                    if !first_e { out.push_byte(44u8) }
+                    first_e = false
+                    out.push_bytes(ent_bufs[ni].view_of())
+                }
+                out.push_byte(93u8)
+            } else {
+                out.push_str(jencode(values[i]))
+            }
+        }
+    }
+    if !wrote_entities {
+        if wrote_field { out.push_byte(44u8) }
+        out.push_str("\"entities\":[")
+        let first_e: bool = true
+        for ki in 0u64..kept_strs.len() {
+            if !first_e { out.push_byte(44u8) }
+            first_e = false
+            out.push_str(kept_strs[ki])
+        }
+        for ni in 0u64..n_new {
+            if !first_e { out.push_byte(44u8) }
+            first_e = false
+            out.push_bytes(ent_bufs[ni].view_of())
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn str_in_slice(xs: [str], needle: str) -> bool {
     for i in 0u64..xs.len() { if xs[i] == needle { return true } }
     false
@@ -1019,11 +1135,10 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
             for i in 0u64..receipt.partitions.len() {
                 let aid = receipt.partitions[i].asset_id
                 new_assets.push(aid.clone())
-                if author.project.assets.get_view(aid) is .Some(rec) {
-                    let blob_copy = Vec.with_capacity<u8>(rec.blob.len())
-                    blob_copy.push_bytes(rec.blob.view_of())
-                    let _ = ctx.keep("model", move blob_copy)
-                    ctx.write("assets/${aid}.asset.json", jencode(rec.to_asset_json()))
+                if author.project.assets.remove(aid) is .Some(rec) {
+                    let asset_json = jencode(rec.to_asset_json())
+                    let _ = ctx.keep("model", move rec.blob)
+                    ctx.write("assets/${aid}.asset.json", asset_json)
                 }
             }
             for i in 0u64..prev_assets.len() {
@@ -1049,13 +1164,16 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
             // 3. Update `scenes/<scene>.scene.json` with cooked partition entities (preserving all others)
             let drop_eids = Vec.with_capacity<str>(prev_entities.len() + author.project.entities.len())
             for i in 0u64..prev_entities.len() { drop_eids.push(prev_entities[i].clone()) }
-            let new_e_json = Vec.with_capacity<std.json.Value>(author.project.entities.len())
             for i in 0u64..author.project.entities.len() {
                 drop_eids.push(author.project.entities[i].id.clone())
-                new_e_json.push(author.project.entities[i].to_scene_entity_json(spec.collision))
             }
-            let next_scene = replace_terrain_entities_in_scene(scene_val, drop_eids.view_of(), new_e_json.view_of())
-            ctx.write(scene_path, jencode(next_scene))
+            let next_scene_str = encode_scene_with_terrain_entities(
+                scene_val,
+                drop_eids.view_of(),
+                author.project.entities.view_of(),
+                spec.collision,
+            )
+            ctx.write(scene_path, next_scene_str)
 
             // 4. Write `documents/terrain.mesh.<id>.json`
             if author.project.documents.get_view(doc_key(spec.id)) is .Some(doc_v) {
