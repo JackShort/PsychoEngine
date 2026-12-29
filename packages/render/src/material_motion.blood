@@ -4,12 +4,15 @@
 namespace pe_render
 
 priv fn sampled_slots(cur: world.ActorMaterialSlots, old: world.ActorMaterialSlots, alpha: f32) -> world.ActorMaterialSlots {
-    let slots = pe_codec.SortedMap.with_capacity<world.MaterialOverride>(cur.slots.view().len())
-    for i in 0u64..cur.slots.view().len() {
-        let slot = cur.slots.view().keys_view()[i]
-        let value = match old.slots.view().get_view(slot) {
-            .Some(before) => before.interpolate(cur.slots.view().val(i), alpha)
-            .None => cur.slots.view().val(i).to_owned()
+    let cur_slots = cur.slots.view()
+    let old_slots = old.slots.view()
+    let cur_keys = cur_slots.keys_view()
+    let slots = pe_codec.SortedMap.with_capacity<world.MaterialOverride>(cur_slots.len())
+    for i in 0u64..cur_slots.len() {
+        let slot = cur_keys[i]
+        let value = match old_slots.get_view(slot) {
+            .Some(before) => before.interpolate(cur_slots.val(i), alpha)
+            .None => cur_slots.val(i).to_owned()
         }
         let _ = slots.insert(slot.clone(), move value)
     }
@@ -37,9 +40,13 @@ priv fn only_parameters(o: world.MaterialOverride) -> bool {
 /// A previous builtin override must be removed by the full paint path, even
 /// if its replacement consists exclusively of shader parameter values.
 priv fn parameter_edit(old: world.ActorMaterialSlots, next: world.ActorMaterialSlots) -> bool {
-    old.slots.view().len() == 1u64 && next.slots.view().len() == 1u64
-        && old.slots.view().keys_view()[0u64] == next.slots.view().keys_view()[0u64]
-        && only_parameters(old.slots.view().val(0u64)) && only_parameters(next.slots.view().val(0u64))
+    let old_slots = old.slots.view()
+    let next_slots = next.slots.view()
+    if old_slots.len() != 1u64 || next_slots.len() != 1u64 { return false }
+    let old_keys = old_slots.keys_view()
+    let next_keys = next_slots.keys_view()
+    old_keys[0u64] == next_keys[0u64]
+        && only_parameters(old_slots.val(0u64)) && only_parameters(next_slots.val(0u64))
 }
 
 fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, id: str, alpha: f32) -> bool {
@@ -75,8 +82,9 @@ fn MaterialDress.values(kept: MaterialDress, empty: world.ActorMaterialSlots) ->
 fn WornSlots.of(slots: world.ActorMaterialSlots, book: MaterialBook) -> WornSlots {
     let out = WornSlots {}
     let rows: view pe_codec.SortedMap<world.MaterialOverride> = slots.slots.view()
+    let keys = rows.keys_view()
     for j in 0u64..rows.len() {
-        out.put(rows.keys_view()[j].clone(), SlotWear.of(rows.val(j), |name: str| book.screen(name)))
+        out.put(keys[j].clone(), SlotWear.of(rows.val(j), |name: str| book.screen(name)))
     }
     out
 }
@@ -84,7 +92,8 @@ fn WornSlots.of(slots: world.ActorMaterialSlots, book: MaterialBook) -> WornSlot
 /// Resolve the wildcard first, then a piece's index, then its imported
 /// material name. Each may replace a subset of the previous values.
 fn piece_values(slots: world.ActorMaterialSlots, piece: u64, name: Option<str>) -> Option<pe_codec.SortedMap<world.MaterialValue>> {
-    if slots.slots.view().is_empty() { return .None }
+    let rows = slots.slots.view()
+    if rows.is_empty() { return .None }
     let out = pe_codec.SortedMap.new<world.MaterialValue>()
     let number = "${piece}"
     for turn in 0u64..3u64 {
@@ -93,8 +102,9 @@ fn piece_values(slots: world.ActorMaterialSlots, piece: u64, name: Option<str>) 
             1u64 => number.clone()
             _ => name.clone() ?? ""
         }
-        let .Some(over) = slots.slots.view().get_view(slot) else { continue }
-        for j in 0u64..over.params.len() { let _ = out.insert(over.params.keys_view()[j].clone(), over.params.val(j).canonical()) }
+        let .Some(over) = rows.get_view(slot) else { continue }
+        let param_keys = over.params.keys_view()
+        for j in 0u64..over.params.len() { let _ = out.insert(param_keys[j].clone(), over.params.val(j).canonical()) }
     }
     if out.is_empty() { .None } else { .Some(move out) }
 }
@@ -146,13 +156,15 @@ fn ShownPart.refresh_parameters(
     mut shown: ShownPart, mut part: ActorPart, model: ShownModel, slots: world.ActorMaterialSlots,
     mut table: GameMaterialTable, layer: |str| -> u32,
 ) -> bool {
+    let rows = slots.slots.view()
     if shown.gi || (part.casts && !part.shadow_only) || part.gi || part.moving.len() != 1u64 || part.paints.len() != 1u64
-        || shown.from.len() != 1u64 || model.model.pieces.len() != 1u64 || slots.slots.view().len() != 1u64 { return false }
+        || shown.from.len() != 1u64 || model.model.pieces.len() != 1u64 || rows.len() != 1u64 { return false }
     let .Some(known) = shown.from[0u64].known else { return false }
     let .Some(before) = known.program else { return false }
     if !known.lease.current(table, before.entry) || part.moving[0u64].made.custom_masked || part.moving[0u64].made.bulges
         || part.paints[0u64] != part.moving[0u64].paint || before.custom != part.paints[0u64].custom { return false }
-    let key = slots.slots.view().keys_view()[0u64]
+    let keys = rows.keys_view()
+    let key = keys[0u64]
     let name = model.model.pieces[0u64].material_name
     if key != "*" && key != "0" && !(name is .Some(label) && label == key) { return false }
     let row = table.paint_row(before.entry, piece_values(slots, 0u64, name), layer)

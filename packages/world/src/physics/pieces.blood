@@ -166,7 +166,10 @@ pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
     for i in 0u64..ids.len() {
         let (known, at) = w.find_body(ids[i])
         let piece = false
-        if known { piece = w.entries[at].view().owner is .Some(_) }
+        if known {
+            let entry = w.entries[at].view()
+            piece = entry.owner is .Some(_)
+        }
         if !piece { return .Err("${ids[i]} is no piece") }
         gone[at] = true
     }
@@ -289,9 +292,10 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         let (known, at) = w.find_body(r.entity)
         if !known { continue }
         if r.body.take() is .Some(body) {
+            let entry = w.entries[at].view()
             made.push(Remake {
                 at, body: move body, translation: r.translation, rotation: r.rotation
-                built: w.entries[at].view().built.clone(), change: .None, fresh: Vec.new<FreshSolid>()
+                built: entry.built.clone(), change: .None, fresh: Vec.new<FreshSolid>()
             })
         }
     }
@@ -304,8 +308,10 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         let Remake { at, body, translation, rotation, built, change, fresh } = move m
         if body.ccd { w.holds_ccd = true }
         w.recent_solids.keep(move fresh)
-        let entity = w.entries[at].view().id.clone()
-        let index = w.entries[at].view().index
+        let (entity, index) = {
+            let prev = w.entries[at].view()
+            (prev.id.clone(), prev.index)
+        }
         let entry = entry_of(entity, move body, move built, translation, rotation, index)
         entry.owner = .Some(entity.clone())
         w.entries[at] = std.Cow.new(move entry)
@@ -412,7 +418,10 @@ priv fn Physics.leave(mut w: Physics, gone: [bool]) {
 /// A resize changes contact features but keeps the body, its reference frame and the
 /// previous pair history. The solver needs the history to distinguish stay from end.
 fn Physics.resized(mut w: Physics, at: u64) {
-    let id = w.entries[at].view().id.clone()
+    let id = {
+        let entry = w.entries[at].view()
+        entry.id.clone()
+    }
     let marked = w.no_marks()
     marked[at] = true
     w.let_go(marked.view_of(), true)
@@ -490,30 +499,41 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool], resize: bool = false) {
 
     for i in 0u64..gone.len() {
         if gone[i] { continue }
-        let stood = false
-        if w.entries[i].view().pose.support is .Some(id) { stood = w.is_marked(gone, id) }
+        let stood = {
+            let entry = w.entries[i].view()
+            if entry.pose.support is .Some(id) { w.is_marked(gone, id) } else { false }
+        }
         if stood {
             let own = w.entries[i].edit()
             own[0u64].pose.support = .None
             own[0u64].pose.grounded = false
         }
-        let rode = false
-        if !resize && w.entries[i].view().pose.frame is .Some(id) { rode = w.is_marked(gone, id) }
+        let rode = if resize {
+            false
+        } else {
+            let entry = w.entries[i].view()
+            if entry.pose.frame is .Some(id) { w.is_marked(gone, id) } else { false }
+        }
         if rode {
             let own = w.entries[i].edit()
             own[0u64].pose.frame = .None
         }
         let released = stood || rode
-        let next: Option<Movement> = .None
-        if w.entries[i].view().pose.movement is .Some(m) { next = w.movement_without(gone, m) }
+        let next: Option<Movement> = {
+            let entry = w.entries[i].view()
+            if entry.pose.movement is .Some(m) { w.movement_without(gone, m) } else { .None }
+        }
         if next is .Some(_) {
             released = true
             let own = w.entries[i].edit()
             own[0u64].pose.movement = move next
         }
-        for wi in 0u64..w.entries[i].view().pose.wheels.len() {
-            let clear_w = false
-            if w.entries[i].view().pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
+        let wheel_count = w.entries[i].view().pose.wheels.len()
+        for wi in 0u64..wheel_count {
+            let clear_w = {
+                let entry = w.entries[i].view()
+                if entry.pose.wheels[wi].hit is .Some(h) { w.is_marked(gone, h.id) } else { false }
+            }
             if clear_w {
                 released = true
                 let own = w.entries[i].edit()
