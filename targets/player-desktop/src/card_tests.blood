@@ -96,3 +96,73 @@ test "a project's own limits reach the level and the pools" {
     assert named.tier == .High
     std.test.assert_eq("by the project", named.by, "project")
 }
+
+test "ER-238: authored surfaces, clouds, storm, and streamed far stands compile zero pipelines mid-flight on Metal" {
+    provide { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let b = NativeGpuBackend.open_headless(64u32, 32u32, .None)
+        if !b.has_wgpu_native { return }
+        let ctx = b.wgpu_ctx
+        defer { pe.ffi.wgpu.WgpuRaw.context_destroy(ctx) }
+
+        let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+        let solid = pe_render.Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.5f32, -3.0f32)), tag: 1u32, look: pe_render.Look {} }
+        let coat = pe_render.Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.5f32, 14.0f32)), tag: 2u32, look: pe_render.Look { program: .Coat } }
+        let glass = pe_render.Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(2.0f32, 0.5f32, 14.0f32)), tag: 3u32, look: pe_render.Look { blend: true, transmission: 0.8f32, program: .Coat } }
+        let sheer = pe_render.Placed { mesh: 0u32, place: pe_math.Mat4.from_translation(pe_math.vec3(-2.0f32, 0.5f32, 14.0f32)), tag: 4u32, look: pe_render.Look { opacity: 0.5f32, blend: true } }
+        let env = world.Environment.default()
+        env.clouds = 0.45f32
+        env.rain = 0.25f32
+        env.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds.default()) })
+        let p = pe_render.Picture {
+            lens: pe_render.Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+            sky: pe_render.SkyLight {
+                sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+                ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+                table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+            }
+            now: pe_render.Conditions {
+                exposure: 1.0f32, display: [pe_math.Vec4.zero(); 5], weather: pe_math.vec4(0.0f32, 0.45f32, 0.25f32, -10.0f32)
+                fog: 0.0f32, land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+            }
+            scenery: art.Geometry.new()
+            models: pe_render.Models { meshes: [move mesh], placed: [solid, coat, glass, sheer] }
+            absent: pe_render.FWD_ABSENT_ALL
+            air: pe_render.PictureAir.of(env)
+        }
+        let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+        let t = pe_render.Painter.new(mut k, p, pe_render.PainterOptions {})?
+        t.attach_lamps(mut k, pe_render.SceneLamps.new([], pe_render.ProfileSet.none(), true), [], .Standard, true)?
+        let authored = t.authored_surface_kinds()
+        t.admit_opening_surfaces(mut k, authored)?
+        // Also precompile ocean water + destruction debris plugins at startup via DesktopEffects.precompile.
+        let proj = desktop_multi_plugin_project()
+        let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+        let run = match world.Run.start_with(proj.clone_project(), script_src, ProjectScriptModule.new(script_src), pe_stock.DesktopPluginSet.new(), proj.game.seed) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        let fx = DesktopEffects {}
+        assert fx.precompile(mut k, t, p, true, .Some(run.plugins)) is .Ok(())
+        // Startup flush compiles every pipeline upfront with overlap_pipelines().
+        let (st0, rep0) = send_stream(ctx, mut k)
+        assert st0 == 0i32 && rep0.validation_errors == 0u32
+        assert rep0.render_pipelines_ok + rep0.compute_pipelines_ok > 0u32
+
+        // Frame 1 (opening view + ocean water), Frame 2 (180-deg turn to Coat + Glass + Sheer),
+        // Frame 3 (steady sweep + far reach): every mid-flight frame must create ZERO pipelines.
+        let views = [
+            pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+            pe_math.vec3(0.0f32, 1.0f32, 20.0f32),
+            pe_math.vec3(4.0f32, 1.0f32, 20.0f32),
+        ]
+        for vi in 0u64..views.len() {
+            if vi == 2u64 { t.extras.far_field.reach = 500.0f32 }
+            p.lens = pe_render.Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: views[vi], near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+            assert fx.draw_picture(mut t, mut k, p, pe_render.Onset {}, 0.0f32, .Some(run.plugins)) is .Ok(_)
+            let (st, rep) = send_stream(ctx, mut k)
+            assert st == 0i32 && rep.validation_errors == 0u32
+            assert rep.render_pipelines_ok == 0u32 && rep.compute_pipelines_ok == 0u32
+        }
+        assert pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+    }
+}
