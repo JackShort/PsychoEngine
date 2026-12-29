@@ -728,7 +728,7 @@ fn default_clearance() -> f32 {
 #[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RiverSource {
     AutoFlow {
-        #[serde(default = "default_min_accum")]
+        #[serde(default = "default_min_accum", alias = "minAccumulation")]
         min_accumulation: f32,
         #[serde(default = "default_one")]
         count: u8,
@@ -1480,5 +1480,21 @@ impl TerrainSpec {
     /// Returns `true` if any modifier in the stack introduces true 3D volumetric geometry.
     pub fn has_volumetric_3d(&self) -> bool {
         self.modifiers.iter().any(TerrainModifier::is_volumetric_3d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn river_source_auto_flow_accepts_camel_and_snake_case() {
+        let camel: RiverSource =
+            serde_json::from_str(r#"{"mode":"autoFlow","minAccumulation":0.42,"count":2}"#)
+                .expect("camelCase minAccumulation must parse");
+        let snake: RiverSource =
+            serde_json::from_str(r#"{"mode":"autoFlow","min_accumulation":0.42,"count":2}"#)
+                .expect("snake_case min_accumulation must remain supported");
+        assert_eq!(camel, snake);
     }
 }
