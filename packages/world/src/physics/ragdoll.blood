@@ -735,12 +735,15 @@ pub fn RagdollLinkPart.clone_part(p: RagdollLinkPart) -> RagdollLinkPart {
 pub struct RagdollLink {
     pub actor: str
     pub parts: Vec<RagdollLinkPart>
+    /// Other visuals driven by the same parts. Each can carry its own
+    /// material overrides, section mask and subset of named bones.
+    pub skins: Vec<str> = []
 }
 
 pub fn RagdollLink.clone_link(l: RagdollLink) -> RagdollLink {
     let ps = Vec.with_capacity<RagdollLinkPart>(l.parts.len())
     for i in 0u64..l.parts.len() { ps.push(l.parts[i].clone_part()) }
-    RagdollLink { actor: l.actor.clone(), parts: move ps }
+    RagdollLink { actor: l.actor.clone(), parts: move ps, skins: [s.clone() for s in l.skins] }
 }
 
 pub fn RagdollLink.validate(l: RagdollLink) -> Result<(), str> {
@@ -749,6 +752,13 @@ pub fn RagdollLink.validate(l: RagdollLink) -> Result<(), str> {
         return .Err(err)
     }
     let bodies = pe_codec.SortedMap.new<bool>()
+    if l.skins.len() > MAX_RAGDOLL_BONES { return .Err("ragdolls.${l.actor}: at most ${MAX_RAGDOLL_BONES} additional skins") }
+    for skin in l.skins {
+        if !valid_id(skin) || skin == l.actor || bodies.contains(skin) {
+            return .Err("ragdolls.${l.actor}: skins need unique actor IDs distinct from the primary actor and parts")
+        }
+        let _ = bodies.insert(skin.clone(), true)
+    }
     let nodes = pe_codec.SortedMap.new<bool>()
     for i in 0u64..l.parts.len() {
         let p = l.parts[i]
@@ -1173,6 +1183,14 @@ priv fn push_ragdoll_link_part_json(mut jb: JsonBuf, p: RagdollLinkPart) {
 fn push_ragdoll_link_json(mut jb: JsonBuf, l: RagdollLink) {
     jb.push_raw("{\"actor\":")
     jb.push_str(l.actor)
+    if !l.skins.is_empty() {
+        jb.push_raw(",\"skins\":[")
+        for k in 0u64..l.skins.len() {
+            if k > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(l.skins[k])
+        }
+        jb.push_byte(93u8)
+    }
     jb.push_raw(",\"parts\":[")
     for i in 0u64..l.parts.len() {
         if i > 0u64 { jb.push_byte(44u8) }

@@ -125,6 +125,8 @@ pub struct SceneCast {
     pub shown: Vec<ShownActor>
     /// The ids of all that move an actor, sorted. The row of each in the table of states has the same place.
     pub controllers: Vec<str>
+    /// The physics links used to resolve a body's driver and its rig node.
+    ragdolls: Vec<world.RagdollLink> = []
     pub slabs: SlabRows
     /// How many rows the table of posed pieces has.
     pub posed: u32
@@ -332,14 +334,23 @@ pub fn SceneCast.of(p: world.Project, models: [ShownModel], book: MaterialBook, 
         c.actors.push(move actor)
         c.shown.push(move shown)
     }
-    c.name_controllers(p, moved_by)
+    if p.game.play is .Some(play) {
+        for link in play.physics.ragdolls { c.ragdolls.push(link.clone_link()) }
+    }
+    c.name_controllers(p, moved_by, up.ids)
     .Ok(move c)
 }
 
 /// Gives each of those that move an actor a row.
-priv fn SceneCast.name_controllers(mut c: SceneCast, p: world.Project, moved_by: [Option<u32>]) {
+priv fn SceneCast.name_controllers(mut c: SceneCast, p: world.Project, moved_by: [Option<u32>], ids: std.Map<str, u32>) {
     let wanted = Vec.filled<bool>(p.scene.entities.len(), false)
     for by in moved_by { if by is .Some(e) { wanted[e.to_u64()] = true } }
+    // A body driving a joint need not have a visual of its own.
+    for link in c.ragdolls {
+        for part in link.parts {
+            if ids.lookup(part.body) is .Some(e) { wanted[e.to_u64()] = true }
+        }
+    }
     let order: Vec<u32> = []
     for i in 0u64..wanted.len() { if wanted[i] { order.push(i.to_u32()) } }
     let names: Vec<str> = [e.id.clone() for e in p.scene.entities]

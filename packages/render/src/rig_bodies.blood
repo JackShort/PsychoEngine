@@ -1,0 +1,95 @@
+/// Resolve the physics parts of a skinned actor at scene preparation. Body
+/// poses are already in the interpolated picture, including for links that
+/// have no visible surface. Sampling them here avoids script-side copies and
+/// keeps the rig and its rigid attachments on the same simulation interval.
+namespace pe_render
+
+@derive(Copy)
+struct BodyDriver {
+    node: u64
+    row: u64
+    offset: pe_math.Vec3
+    rotation: pe_math.Quat
+}
+
+struct BodyRig {
+    root: u64
+    drivers: Vec<BodyDriver>
+    bones: Vec<world.DrivenBone>
+}
+
+struct BodyRows {
+    links: std.Map<str, u64>
+    bodies: std.Map<str, u64>
+}
+
+fn body_rows(c: SceneCast) -> BodyRows {
+    let rows = BodyRows { links: std.Map.new<str, u64>(), bodies: std.Map.new<str, u64>() }
+    if !c.ragdolls.is_empty() {
+        for i in 0u64..c.controllers.len() { rows.bodies.insert(c.controllers[i].clone(), i) }
+        for i in 0u64..c.ragdolls.len() {
+            let link: view world.RagdollLink = c.ragdolls[i]
+            rows.links.insert(link.actor.clone(), i)
+            for skin in link.skins { rows.links.insert(skin.clone(), i) }
+        }
+    }
+    move rows
+}
+
+fn rig_bodies(mut rigs: Vec<BodyRig>, c: SceneCast, rows: BodyRows, actor: u64, r: world.Rig) -> Option<u32> {
+    if c.ragdolls.is_empty() || r.nodes.is_empty() { return .None }
+    if rows.links.lookup(c.shown[actor].id) is .Some(k) {
+        let link: view world.RagdollLink = c.ragdolls[k]
+        if link.parts.is_empty() { return .None }
+        let .Some(root) = rows.bodies.lookup(link.parts[0].body) else { return .None }
+        let drivers = Vec.with_capacity<BodyDriver>(link.parts.len())
+        for part in link.parts {
+            let .Some(node) = r.node(part.node) else { continue }
+            let .Some(row) = rows.bodies.lookup(part.body) else { continue }
+            drivers.push(BodyDriver {
+                node, row, offset: pe_math.Vec3.from_array(part.offset)
+                rotation: pe_math.Quat.from_array(part.node_rotation).normalize()
+            })
+        }
+        if drivers.is_empty() { return .None }
+        drivers.sort_by({ a: BodyDriver, b: BodyDriver => a.node.cmp(b.node) })
+        let at = rigs.len().to_u32()
+        let bones = Vec.with_capacity<world.DrivenBone>(drivers.len())
+        rigs.push(BodyRig { root, drivers: move drivers, bones: move bones })
+        return .Some(at)
+    }
+    .None
+}
+
+priv fn body_on(states: ActorStates, now: world.Poses, row: u64) -> bool {
+    let place = states.places[row].to_u64()
+    place < now.len() && states.rows[row].known && !now.is_off(place)
+}
+
+fn BodyRig.read(mut rig: BodyRig, states: ActorStates, now: world.Poses) {
+    rig.bones.clear()
+    if !body_on(states, now, rig.root) { return }
+    for driver in rig.drivers {
+        let row = driver.row
+        if !body_on(states, now, row) { continue }
+        let body: view ActorState = states.rows[row]
+        let location = body.translation
+        let orientation = body.rotation
+        // The regular visibility path skips interpolation for hidden drivers.
+        // Hidden bodies can nevertheless carry vertices of a visible actor.
+        let t = states.shown ?? 1.0f32
+        if !body.visible && t < 1.0f32 {
+            let index = states.places[row].to_u64()
+            if now.saved_before_at(index) is .Some(old) {
+                location = pe_math.Vec3.from_array(old.at.translation).scale(1.0f32-t).add(location.scale(t))
+                orientation = pe_math.Quat.from_array(old.at.rotation).toward(orientation,t)
+            }
+        }
+        let q = orientation.normalize()
+        let place = pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.one(), q.mul_quat(driver.rotation).normalize(),
+            location.add(q.mul_vec3(driver.offset))
+        )
+        rig.bones.push(world.DrivenBone { node: driver.node, place })
+    }
+}

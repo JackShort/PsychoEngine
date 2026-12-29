@@ -140,6 +140,33 @@ pub struct RigPose {
 
 pub fn RigPose.none() -> RigPose { RigPose { nodes: [], joints: [], starts: [], weights: [], locals: [] } }
 
+/// The world-space node transform carried by a live ragdoll part. The
+/// renderer resolves names once and submits the subset in rig order.
+@derive(Copy)
+pub struct DrivenBone {
+    pub node: u64
+    pub place: pe_math.Mat4
+}
+
+/// The incoming transforms are absolute. A forearm on a moving upper arm
+/// must not inherit its parent's rotation twice. Nodes with no body (for
+/// example, fingers) still inherit their parent's final transform.
+fn RigPose.from_bodies(mut p: RigPose, r: Rig, model: pe_math.Mat4, bones: [DrivenBone]) {
+    if bones.is_empty() { return }
+    let inverse = anim_mat4_inverse(model)
+    if !anim_mat4_is_finite(inverse) { return }
+    let next = 0u64
+    for i in 0u64..r.nodes.len() {
+        if next < bones.len() && bones[next].node == i {
+            p.nodes[i] = inverse.mul_mat4(bones[next].place)
+            next += 1u64
+        } else if r.nodes[i].parent is .Some(up) {
+            let local = r.nodes[i].matrix ?? standing(p.locals[i])
+            p.nodes[i] = p.nodes[up].mul_mat4(local)
+        }
+    }
+}
+
 /// As it was modelled, or at `seconds` of a clip.
 @deterministic
 pub fn Rig.pose(r: Rig, tracks: RigTracks, clip: Option<u64>, seconds: f32, looping: bool) -> RigPose {
