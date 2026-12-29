@@ -11,6 +11,7 @@ struct FilmFormat {
     png: bool
     exr: bool
     traced: bool
+    multilayer_exr: bool = false
 }
 
 struct FilmFrame {
@@ -20,6 +21,17 @@ struct FilmFrame {
     key: str = ""
     origin: str = ""
     row: std.json.Value = pe_cinema.jobj_empty()
+    burn_in: str = ""
+    mrg_graph_name: str = ""
+    mrg_schedule_digest: str = ""
+    mrg_halton_digest: str = ""
+    mrg_temporal: u32 = 1u32
+    mrg_spatial: u32 = 1u32
+    mrg_shutter_deg: f64 = 180.0
+    mrg_exposure_stops: f64 = 0.0
+    mrg_contrast: f64 = 1.0
+    mrg_saturation: f64 = 1.0
+    mrg_aovs: Vec<pe_cinema.MrgAovLayer> = []
 }
 
 fn FilmFrame.resume(
@@ -53,6 +65,8 @@ struct FilmPlane {
     report: str = ""
     overlay: Option<Vec<u8>> = .None
     interface_png: Option<Vec<u8>> = .None
+    subframes: Vec<Vec<[f32; 4]>> = []
+    subframe_samples: Vec<pe_cinema.MrgSubframeSample> = []
 }
 
 priv struct FilmTask {
@@ -108,13 +122,98 @@ priv fn FilmNotice.image(
     .Ok(record.build())
 }
 
+priv fn film_mrg_str(frame: FilmFrame, direct: str, key: str, def: str) -> str {
+    if !direct.is_empty() { return direct.clone() }
+    if frame.sample.get_view("mrg") is .Some(m) {
+        if m.get_view(key) is .Some(.Str { value }) { return value.clone() }
+    }
+    def.clone()
+}
+
+priv fn film_mrg_bool(frame: FilmFrame, direct: bool, key: str) -> bool {
+    if direct { return true }
+    if frame.sample.get_view("mrg") is .Some(m) {
+        if m.get_view(key) is .Some(.Bool { value }) { return value }
+    }
+    false
+}
+
+priv fn film_mrg_u32(frame: FilmFrame, direct: u32, key: str) -> u32 {
+    if direct > 1u32 { return direct }
+    if frame.sample.get_view("mrg") is .Some(m) {
+        if m.get_view(key) is .Some(v) {
+            if v.as_f64() is .Some(f) && f >= 1.0 { return f.to_u32() }
+        }
+    }
+    direct
+}
+
+priv fn film_mrg_f64(frame: FilmFrame, direct: f64, default_val: f64, key: str) -> f64 {
+    if std.f64.abs(direct - default_val) >= 1e-9 { return direct }
+    if frame.sample.get_view("mrg") is .Some(m) {
+        if m.get_view(key) is .Some(v) {
+            if v.as_f64() is .Some(f) { return f }
+        }
+    }
+    direct
+}
+
+priv fn film_mrg_grade(frame: FilmFrame) -> (f64, f64, f64) {
+    let exp = frame.mrg_exposure_stops
+    let con = frame.mrg_contrast
+    let sat = frame.mrg_saturation
+    if std.f64.abs(exp) < 1e-9 && std.f64.abs(con - 1.0) < 1e-9 && std.f64.abs(sat - 1.0) < 1e-9 {
+        if frame.sample.get_view("mrg") is .Some(m) {
+            if m.get_view("colorGrade") is .Some(cg) {
+                if cg.get_view("exposureStops") is .Some(v) {
+                    if v.as_f64() is .Some(f) { exp = f }
+                }
+                if cg.get_view("contrast") is .Some(v) {
+                    if v.as_f64() is .Some(f) { con = f }
+                }
+                if cg.get_view("saturation") is .Some(v) {
+                    if v.as_f64() is .Some(f) { sat = f }
+                }
+            }
+        }
+    }
+    (exp, con, sat)
+}
+
 priv fn FilmFrame.write(
     mut frame: FilmFrame, fmt: FilmFormat, move plane: FilmPlane, last: bool,
 ) -> Result<FilmNotice, engine.EngineFault> needs { std.sys.Fs } {
     let result = FilmNotice { number: frame.number, body: "" }
-    let FilmPlane { name, pixels, report, overlay, interface_png } = move plane
+    let FilmPlane { name, pixels, report, overlay, interface_png, subframes, subframe_samples } = move plane
+
+    // 1. Multi-subframe Halton(2,3) shutter-weighted HDR accumulation when subframes are submitted
+    if !subframes.is_empty() {
+        let n_subs = subframes.len()
+        let (acc_px, weight_sum, halton_dig) = pe_cinema.mrg_accumulate_subframes(
+            fmt.width, fmt.height, subframes.view_of(), subframe_samples.view_of(),
+        ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+        pixels = move acc_px
+        frame.mrg_halton_digest = halton_dig.clone()
+        pe_cinema.jset(mut frame.row, "haltonDigest", pe_cinema.jstr(halton_dig))
+        pe_cinema.jset(mut frame.row, "haltonSubframes", pe_cinema.ju64(n_subs))
+        pe_cinema.jset(mut frame.row, "haltonWeightSum", pe_cinema.jf64(weight_sum))
+    }
+
+    let burn_in_text = film_mrg_str(frame, frame.burn_in, "burnIn", "")
+    let want_ml_exr = film_mrg_bool(frame, fmt.multilayer_exr, "multilayerExr")
+
     if name == "beauty" {
-        let status = engine.parse_json_obj(report)?
+        // Apply MRG linear ColorGrade before EXR & PNG output when non-identity
+        let (cg_exp, cg_con, cg_sat) = film_mrg_grade(frame)
+        if std.f64.abs(cg_exp) >= 1e-9 || std.f64.abs(cg_con - 1.0) >= 1e-9 || std.f64.abs(cg_sat - 1.0) >= 1e-9 {
+            pe_cinema.mrg_apply_color_grade_linear(mut pixels, cg_exp, cg_con, cg_sat)
+            pe_cinema.jset(mut frame.row, "colorGradeApplied", pe_cinema.jbool(true))
+        }
+        let status = if report.trim().is_empty() {
+            pe_cinema.compute_linear_beauty_report(pixels.view_of(), fmt.width, fmt.height, frame.mrg_temporal * frame.mrg_spatial)
+        } else {
+            engine.parse_json_obj(report)?
+        }
         pe_cinema.jset(mut frame.row, "beautyReport", move status)
         if interface_png is .Some(png) {
             let image = result.image(fmt.root, "png", png.clone(), false)?
@@ -131,6 +230,11 @@ priv fn FilmFrame.write(
                 .None => pe_cinema.display_transform_rgb8_with_interface(
                     fmt.width, fmt.height, pixels.view_of(), look, .None,
                 ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+            }
+            if !burn_in_text.is_empty() {
+                pe_cinema.mrg_stamp_burn_in_rgb8(mut rgb, fmt.width, fmt.height, burn_in_text)
+                pe_cinema.jset(mut frame.row, "burnIn", pe_cinema.jstr(burn_in_text))
+                pe_cinema.jset(mut frame.row, "burnInStamped", pe_cinema.jbool(true))
             }
             let png = pe_cinema.encode_rgb8_png(fmt.width, fmt.height, rgb.view_of()) catch {
                 e => return .Err(engine.EngineFault.new("preview_failed", e.message))
@@ -155,6 +259,39 @@ priv fn FilmFrame.write(
             pe_cinema.jset(mut frame.row, "passes", move table)
         }
     }
+
+    // 2. Collect submitted AOV planes and emit combined multi-layer OpenEXR 2.0 on `last`
+    if want_ml_exr {
+        if (try pe_cinema.MrgAovChannel.from_str(name)) is .Ok(ch) {
+            let px_copy = Vec.with_capacity<[f32; 4]>(pixels.len())
+            for k in 0u64..pixels.len() { px_copy.push(pixels[k]) }
+            frame.mrg_aovs.push(pe_cinema.MrgAovLayer { channel: ch, pixels: move px_copy })
+        }
+        if last && !frame.mrg_aovs.is_empty() {
+            let ml_meta = pe_cinema.MrgExrMetadata {
+                graph_name: film_mrg_str(frame, frame.mrg_graph_name, "graph", "mrg")
+                schedule_digest: film_mrg_str(frame, frame.mrg_schedule_digest, "scheduleDigest", "")
+                burn_in: burn_in_text.clone()
+                halton_digest: film_mrg_str(frame, frame.mrg_halton_digest, "haltonDigest", "")
+                temporal_samples: film_mrg_u32(frame, frame.mrg_temporal, "temporalSamples")
+                spatial_samples: film_mrg_u32(frame, frame.mrg_spatial, "spatialSamples")
+                shutter_angle_deg: film_mrg_f64(frame, frame.mrg_shutter_deg, 180.0, "shutterAngleDeg")
+            }
+            let ml_exr = pe_cinema.encode_mrg_multilayer_exr(
+                "mrg", frame.number, fmt.width, fmt.height, fmt.fps,
+                frame.mrg_aovs.view_of(), frame.sample, ml_meta,
+            ) catch { e => return .Err(engine.EngineFault.new("preview_failed", e.message)) }
+            let layer_names = Vec.with_capacity<str>(frame.mrg_aovs.len())
+            for li in 0u64..frame.mrg_aovs.len() {
+                layer_names.push(frame.mrg_aovs[li].channel.name())
+            }
+            let ml_image = result.image(fmt.root, "exr", move ml_exr, true)?
+            pe_cinema.jset(mut frame.row, "multilayerExr", move ml_image)
+            pe_cinema.jset(mut frame.row, "mrgLayers", pe_cinema.jstr_list(layer_names.view_of()))
+            frame.mrg_aovs.clear()
+        }
+    }
+
     if last || !frame.checkpoint.is_empty() {
         let body = frame.row.encode()
         if !frame.checkpoint.is_empty() {
@@ -220,6 +357,7 @@ fn FilmWriter.start(format: FilmFormat) -> Result<FilmWriter, engine.EngineFault
             root: format.root.clone()
             width: format.width, height: format.height, fps: format.fps
             png: format.png, exr: format.exr, traced: format.traced
+            multilayer_exr: format.multilayer_exr
         }
         jobs: jobs.with_receiver(|receiver| receiver.share())
         replies: replies.sink()
@@ -323,4 +461,144 @@ fn FilmWriter.finish(
     w.frames.push_byte(125u8)
     let output = std.mem.replace(mut w.frames, engine.JsonOut.with_capacity(0u64))
     .Ok(output.into_str())
+}
+
+/// Result of executing a full `MovieRenderGraph` job through `FilmWriter`.
+struct MrgFilmExecution {
+    frames_json: str
+    blobs: pe_codec.SortedMap<Vec<u8>>
+    completed_frames: u32
+    completed_subframes: u64
+    aov_channels: u64
+    schedule_digest: str
+    checkpoint_digest: str
+}
+
+/// Executes a `pe_cinema.MovieRenderGraph` job end-to-end through `FilmWriter`'s live
+/// worker thread with `Halton(2,3)` multi-subframe accumulation, AOV channel extraction,
+/// linear `ColorGrade`, burn-in pixel stamping, and multi-layer OpenEXR 2.0 emission.
+fn execute_mrg_film_job(
+    root: str,
+    shot_id: str,
+    start_frame: u32,
+    end_frame: u32,
+    width: u32,
+    height: u32,
+    fps: [u32; 2],
+    seed: u32,
+    graph: pe_cinema.MovieRenderGraph,
+    render_subframe: |u32, pe_cinema.MrgSubframeSample| -> Vec<[f32; 4]>,
+    render_aov: |u32, pe_cinema.MrgAovChannel| -> Vec<[f32; 4]>,
+) -> Result<MrgFilmExecution, engine.EngineFault> needs { std.sys.Fs, std.sys.Threads } {
+    if end_frame <= start_frame {
+        return .Err(engine.EngineFault.new("invalid_request", "MRG job end_frame must exceed start_frame"))
+    }
+    let sched = graph.compile_schedule() catch {
+        e => return .Err(engine.EngineFault.new("invalid_request", e.message))
+    }
+    let cg_exp = 0.0
+    let cg_con = 1.0
+    let cg_sat = 1.0
+    for ni in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[ni]
+        if nd.enabled && nd.kind == .ColorGrade {
+            cg_exp = nd.exposure_stops
+            cg_con = nd.contrast
+            cg_sat = nd.saturation
+            break
+        }
+    }
+    let burn_tmpl = graph.burn_in_template()
+    let n_frames = (end_frame - start_frame).to_u64()
+    let fmt = FilmFormat {
+        root: root.clone()
+        width, height, fps
+        png: true
+        exr: true
+        traced: false
+        multilayer_exr: graph.has_aov_export()
+    }
+    let writer = FilmWriter.start(fmt)?
+    defer { writer.close() }
+    let job = FilmBatch {
+        player: "", folder: root.clone(), channel: "", width, height
+        timeout: 5_000_000_000u64, frames: n_frames, completed: 0u64, frame: start_frame, restarts: 0u64
+    }
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let total_subs: u64 = 0u64
+    let ckpt = pe_codec.Blake3Hasher.new()
+    ckpt.update_str("mrg-filmwriter-v1:${sched.schedule_digest}:")
+
+    let extra_aovs = Vec.new<pe_cinema.MrgAovChannel>()
+    for ai in 0u64..sched.active_aovs.len() {
+        if sched.active_aovs[ai] != .Beauty { extra_aovs.push(sched.active_aovs[ai]) }
+    }
+
+    for f in start_frame..end_frame {
+        job.frame = f
+        let sub_samples = pe_cinema.mrg_generate_frame_subframes(
+            f, sched.temporal_samples, sched.spatial_samples,
+            sched.shutter_angle_deg, sched.shutter_mode, sched.shutter_profile, seed,
+        )
+        let halton_dig = pe_cinema.mrg_halton_samples_digest(sub_samples.view_of())
+        total_subs += sub_samples.len()
+        ckpt.update_u32_le(f)
+        ckpt.update_str(halton_dig)
+
+        let burn_str = match burn_tmpl {
+            .Some(bt) => pe_cinema.mrg_format_burn_in(bt, shot_id, f, fps, width, height, 35.0)
+            .None => ""
+        }
+        let info = pe_cinema.JObj.new()
+        info.put("views", pe_cinema.jlist([pe_cinema.jobj_empty()]))
+        let frame_work = FilmFrame {
+            number: f
+            sample: info.build()
+            burn_in: move burn_str
+            mrg_graph_name: graph.name.clone()
+            mrg_schedule_digest: sched.schedule_digest.clone()
+            mrg_halton_digest: move halton_dig
+            mrg_temporal: sched.temporal_samples
+            mrg_spatial: sched.spatial_samples
+            mrg_shutter_deg: sched.shutter_angle_deg
+            mrg_exposure_stops: cg_exp
+            mrg_contrast: cg_con
+            mrg_saturation: cg_sat
+        }
+        writer.begin(move frame_work)
+
+        // Submit non-beauty AOV planes first (`last = false`)
+        for ai in 0u64..extra_aovs.len() {
+            let ch = extra_aovs[ai]
+            let aov_px = render_aov(f, ch)
+            let plane = FilmPlane { name: ch.cinema_pass_name(), pixels: move aov_px }
+            writer.submit(mut job, mut blobs, move plane, false)?
+        }
+
+        // Render and submit all Halton(2,3) subframes on the beauty plane (`last = true`)
+        let sub_bufs = Vec.with_capacity<Vec<[f32; 4]>>(sub_samples.len())
+        for si in 0u64..sub_samples.len() {
+            sub_bufs.push(render_subframe(f, sub_samples[si]))
+        }
+        let beauty_plane = FilmPlane {
+            name: "beauty"
+            pixels: Vec.new<[f32; 4]>()
+            report: "{\"samples\":${sub_samples.len()}}"
+            subframes: move sub_bufs
+            subframe_samples: move sub_samples
+        }
+        writer.submit(mut job, mut blobs, move beauty_plane, true)?
+    }
+
+    let frames_json = writer.finish(mut job, mut blobs)?
+    ckpt.update_str(frames_json)
+    .Ok(MrgFilmExecution {
+        frames_json: move frames_json
+        blobs: move blobs
+        completed_frames: n_frames.to_u32()
+        completed_subframes: total_subs
+        aov_channels: sched.active_aovs.len()
+        schedule_digest: sched.schedule_digest
+        checkpoint_digest: ckpt.finish_hex()
+    })
 }

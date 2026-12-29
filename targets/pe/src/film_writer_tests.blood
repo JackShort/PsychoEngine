@@ -147,3 +147,70 @@ test "film writer lease does not survive in a nested process and a second crash 
         assert fault.message.contains("row 5 is missing")
     }
 }
+
+test "w12_wire3b_film_writer_executes_mrg_halton_aovs_burnin_and_multilayer_exr" {
+    provide { std.sys.Threads.Live, std.sys.SystemFs } {
+        let .Ok(graph) = try pe_cinema.MovieRenderGraph.cinema_preset("fw_mrg", 2u32, 3u32, 2u32, 180.0) else {
+            assert false
+            return
+        }
+        let w = 32u32
+        let h = 24u32
+        let px = w.to_u64() * h.to_u64()
+        let exec_res = execute_mrg_film_job(
+            "", "shot_fw", 0u32, 2u32, w, h, [24u32, 1u32], 123u32, graph,
+            |frame: u32, sf: pe_cinema.MrgSubframeSample| -> Vec<[f32; 4]> {
+                let buf = Vec.with_capacity<[f32; 4]>(px)
+                let r = (0.2 + frame.to_f64() * 0.1 + sf.sample_index.to_f64() * 0.05).to_f32()
+                let g = (0.4 + sf.jitter_x * 0.1).to_f32()
+                let b = (0.6 + sf.jitter_y * 0.1).to_f32()
+                for _ in 0u64..px { buf.push([r, g, b, 1.0f32]) }
+                buf
+            },
+            |_frame: u32, ch: pe_cinema.MrgAovChannel| -> Vec<[f32; 4]> {
+                let buf = Vec.with_capacity<[f32; 4]>(px)
+                let val: [f32; 4] = match ch {
+                    .Depth => [12.5f32, 0.0f32, 0.0f32, 1.0f32]
+                    .Normal => [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+                    .Motion => [0.25f32, -0.125f32, 0.0f32, 1.0f32]
+                    .Albedo => [0.75f32, 0.5f32, 0.25f32, 1.0f32]
+                    _ => [0.1f32, 0.2f32, 0.3f32, 1.0f32]
+                }
+                for _ in 0u64..px { buf.push(val) }
+                buf
+            },
+        )
+        let .Ok(out) = exec_res else { assert false; return }
+        std.test.assert_eq("MRG completed 2 frames", out.completed_frames, 2u32)
+        std.test.assert_eq("MRG completed 12 Halton subframes (2 frames * 3x2)", out.completed_subframes, 12u64)
+        std.test.assert_eq("MRG 6 active AOVs", out.aov_channels, 6u64)
+        assert out.checkpoint_digest.len() == 64u64
+        let .Ok(frames_v) = engine.parse_json_obj(out.frames_json) else { assert false; return }
+        let .Some(f0) = frames_v.get_view("0") else { assert false; return }
+        assert f0.get_view("burnInStamped") is .Some(.Bool { value: true })
+        assert f0.get_view("haltonSubframes") is .Some(v) && v.as_f64() == .Some(6.0)
+        let .Some(ml) = f0.get_view("multilayerExr") else { assert false; return }
+        let .Some(ml_dig) = engine.j_opt_str(ml, "digest") else { assert false; return }
+        let .Some(ml_bytes) = out.blobs.get_view(ml_dig) else { assert false; return }
+        let .Ok(dec) = try pe_cinema.decode_mrg_multilayer_exr(ml_bytes.view_of()) else { assert false; return }
+        std.test.assert_eq("decoded EXR width", dec.width, w)
+        std.test.assert_eq("decoded EXR height", dec.height, h)
+        std.test.assert_eq("decoded all 6 AOV layers", dec.layers.len(), 6u64)
+        std.test.assert_eq("decoded MRG graph", dec.graph_name, "fw_mrg")
+        assert dec.burn_in.contains("shot_fw") && dec.burn_in.contains("00:00:00:00")
+        assert dec.halton_digest.len() == 64u64
+        // Verify Depth and Normal AOV pixel fidelity inside the decoded multi-layer EXR!
+        let checked_depth = false
+        let checked_normal = false
+        for li in 0u64..dec.layers.len() {
+            if dec.layers[li].channel == .Depth {
+                assert std.f32.abs(dec.layers[li].pixels[0u64][0u64] - 12.5f32) < 1e-4f32
+                checked_depth = true
+            } else if dec.layers[li].channel == .Normal {
+                assert std.f32.abs(dec.layers[li].pixels[0u64][1u64] - 1.0f32) < 1e-2f32
+                checked_normal = true
+            }
+        }
+        assert checked_depth && checked_normal
+    }
+}

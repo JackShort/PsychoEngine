@@ -663,3 +663,76 @@ test "ue6_t3_g_terrain_sim_state_cow_o1_copy_and_isolation_proof" {
     assert !large_copy.terrain.chunks.view()[0u64].shares(large.terrain.chunks.view()[0u64])
     assert large_copy.terrain.chunks.view()[15u64].shares(large.terrain.chunks.view()[15u64])
 }
+
+test "w12_wire3b_terrain_crater_drains_dirty_chunks_and_syncs_physics_colliders" {
+    let sim = Sim<world.NoPlugins> {}
+    let methods = world.WorldPlugin.methods(sim)
+    std.test.assert_eq("terrain world methods count", methods.len(), 13u64)
+
+    let spec = dl_test_spec("crater_phys", 64.0f32, "draft")?
+    let proj = world.Project.new(world.Game.default("crater_phys", "Crater Physics"), world.SceneData.new("main"))
+    let terrain = world.Terrain.default()
+    let st = world.WorldPlugin.start(sim, proj, "{\"spec\":${spec.to_json_str()}}", 29u32, terrain) catch { _ => { assert false; return } }
+    let physics = world.Physics.default()
+    let poses = world.Poses.new()
+    let tick1 = world.PluginTick.at(1u32, 29u32, -10.0f32)
+
+    // 1. Initial post_physics drains all 4 initial partition colliders into world.Physics!
+    assert physics.len() == 0u64
+    world.WorldPlugin.post_physics(sim, mut st, tick1, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => { assert false; return } }
+    std.test.assert_eq("4 static partition colliders installed in physics", physics.len(), 4u64)
+    std.test.assert_eq("initial collider_sync_count", st.collider_sync_count, 4u64)
+
+    let p00_id = safe_partition_id("terrain_part", "crater_phys", PartitionCoord { x: 0u32, z: 0u32 })
+    let p11_id = safe_partition_id("terrain_part", "crater_phys", PartitionCoord { x: 1u32, z: 1u32 })
+    let v00_before = physics.shape_version(p00_id)
+    let v11_before = physics.shape_version(p11_id)
+
+    let body_min_y = |w: world.Physics, eid: str| -> f32 {
+        match w.body(eid) {
+            .Some(b) => match b.shape {
+                .Mesh { vertices, .. } => {
+                    let lo = std.f32.INFINITY
+                    for vi in 0u64..vertices.len() {
+                        if vertices[vi][1u64] < lo { lo = vertices[vi][1u64] }
+                    }
+                    lo
+                }
+                _ => 999.0f32
+            }
+            .None => 999.0f32
+        }
+    }
+    assert dl_approx(body_min_y(physics, p00_id), 20.0f32, 0.05f32)
+    assert dl_approx(body_min_y(physics, p11_id), 20.0f32, 0.05f32)
+
+    // 2. Stamp runtime crater in chunk (0, 0) via Sim.command -> immediately syncs ONLY chunk (0, 0) in physics!
+    let crater_args = "{\"x\":-36.0,\"z\":-36.0,\"radius\":5.0,\"depth\":3.0,\"rimHeight\":0.5,\"rimWidth\":1.5,\"material\":1,\"scorch\":0.9}"
+    let crater_res = world.WorldPlugin.command(sim, mut st, "crater", crater_args, tick1, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert crater_res.contains("\"dirtyChunks\":1") && crater_res.contains("\"syncedColliders\":1")
+    std.test.assert_eq("physics body count stays 4 (replaced in place)", physics.len(), 4u64)
+    assert physics.shape_version(p00_id) == v00_before + 1u64
+    assert physics.shape_version(p11_id) == v11_before
+    // Physics mesh collider inside chunk (0, 0) now reflects the crater depth (< 17.6m)!
+    assert body_min_y(physics, p00_id) < 17.6f32
+    assert dl_approx(body_min_y(physics, p11_id), 20.0f32, 0.05f32)
+
+    // 3. GPU dirty chunk patches remain intact for live GPU rendering until drained by drain_gpu_chunk_patches!
+    let gpu_patches = st.drain_gpu_chunk_patches()
+    std.test.assert_eq("1 dirty GPU chunk patch exposed", gpu_patches.len(), 1u64)
+    assert gpu_patches[0u64].coord.x == 0u32 && gpu_patches[0u64].coord.z == 0u32
+
+    // 4. deformUndo reverts physics collider in chunk (0, 0) back to flat 20.0m!
+    let undo_res = world.WorldPlugin.command(sim, mut st, "deformUndo", "{\"count\":1}", tick1, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert undo_res.contains("\"undone\":1") && undo_res.contains("\"syncedColliders\":1")
+    assert physics.shape_version(p00_id) == v00_before + 2u64
+    assert dl_approx(body_min_y(physics, p00_id), 20.0f32, 0.05f32)
+
+    // 5. Snapshot + restore + post_physics deterministically re-syncs colliders into a fresh world.Physics!
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let st2 = world.WorldPlugin.start(sim, proj, "{\"spec\":${spec.to_json_str()}}", 29u32, terrain) catch { _ => { assert false; return } }
+    pe_plugin.PluginState.restore(mut st2, snap.view_of()) catch { _ => { assert false; return } }
+    let phys2 = world.Physics.default()
+    world.WorldPlugin.post_physics(sim, mut st2, tick1, terrain, world.NoPlugins {}, mut phys2, mut poses) catch { _ => { assert false; return } }
+    std.test.assert_eq("restored physics synced all 4 partition colliders", phys2.len(), 4u64)
+}
