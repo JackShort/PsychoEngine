@@ -1,0 +1,677 @@
+/// Articulated Tracked-Vehicle Caterpillar Tread & Multi-Roadwheel Suspension Solver.
+///
+/// Features:
+/// - Left/right track belt partitioning for arbitrary roadwheel counts (e.g., 5–16+ roadwheels/side)
+/// - Differential sprocket torque skid-steering & neutral-turn counter-rotation in place
+/// - Multi-roadwheel normal load sharing via articulated track belt tension + equalizer coupling
+/// - Bekker-Wong / Mohr-Coulomb cohesive soil, mud, and snow sinkage, compaction resistance,
+///   and Janosi-Hanamoto grouser shear traction
+/// - Dynamic track tension, slip ratio, and synchronized roadwheel rotation phase
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vehicles
+
+pub const DRIVE_TRAIN_WHEELED: u32 = 0u32
+pub const DRIVE_TRAIN_TRACKED: u32 = 1u32
+
+// ============================================================================
+// Configuration & Per-Track Runtime Telemetry
+// ============================================================================
+
+/// Opt-in caterpillar tracked vehicle configuration.
+/// Intentionally non-`Copy` to keep all `@derive(Copy)` structs strictly `< 64 B`.
+pub struct TrackConfig {
+    pub track_width: f32
+    pub sprocket_radius: f32
+    pub track_inertia: f32
+    pub pre_tension_n: f32
+    pub tension_stiffness: f32
+    pub load_sharing: f32
+    pub skid_steer_gain: f32
+    pub neutral_turn_gain: f32
+    pub lateral_friction_scale: f32
+    // Bekker-Wong / Mohr-Coulomb soil & terramechanics parameters
+    pub soil_cohesion_pa: f32
+    pub soil_friction_tan: f32
+    pub soil_kc: f32
+    pub soil_kphi: f32
+    pub soil_n: f32
+    pub soil_shear_k: f32
+    pub soil_softness: f32
+}
+
+@deterministic
+pub fn TrackConfig.default() -> TrackConfig {
+    TrackConfig {
+        track_width: 0.58f32
+        sprocket_radius: 0.34f32
+        track_inertia: 18.0f32
+        pre_tension_n: 12000.0f32
+        tension_stiffness: 45000.0f32
+        load_sharing: 0.65f32
+        skid_steer_gain: 1.0f32
+        neutral_turn_gain: 0.85f32
+        lateral_friction_scale: 0.42f32
+        soil_cohesion_pa: 4500.0f32
+        soil_friction_tan: 0.72f32
+        soil_kc: 25000.0f32
+        soil_kphi: 650000.0f32
+        soil_n: 0.85f32
+        soil_shear_k: 0.028f32
+        soil_softness: 0.0f32
+    }
+}
+
+@deterministic
+pub fn TrackConfig.mud() -> TrackConfig {
+    let c = TrackConfig.default()
+    c.soil_cohesion_pa = 3200.0f32
+    c.soil_friction_tan = 0.42f32
+    c.soil_kc = 8000.0f32
+    c.soil_kphi = 140000.0f32
+    c.soil_n = 0.70f32
+    c.soil_shear_k = 0.045f32
+    c.soil_softness = 0.85f32
+    c
+}
+
+@deterministic
+pub fn TrackConfig.snow() -> TrackConfig {
+    let c = TrackConfig.default()
+    c.soil_cohesion_pa = 1800.0f32
+    c.soil_friction_tan = 0.36f32
+    c.soil_kc = 4500.0f32
+    c.soil_kphi = 95000.0f32
+    c.soil_n = 1.15f32
+    c.soil_shear_k = 0.055f32
+    c.soil_softness = 0.90f32
+    c
+}
+
+pub fn TrackConfig.clone_cfg(c: TrackConfig) -> TrackConfig {
+    TrackConfig {
+        track_width: c.track_width, sprocket_radius: c.sprocket_radius,
+        track_inertia: c.track_inertia, pre_tension_n: c.pre_tension_n,
+        tension_stiffness: c.tension_stiffness, load_sharing: c.load_sharing,
+        skid_steer_gain: c.skid_steer_gain, neutral_turn_gain: c.neutral_turn_gain,
+        lateral_friction_scale: c.lateral_friction_scale,
+        soil_cohesion_pa: c.soil_cohesion_pa, soil_friction_tan: c.soil_friction_tan,
+        soil_kc: c.soil_kc, soil_kphi: c.soil_kphi, soil_n: c.soil_n,
+        soil_shear_k: c.soil_shear_k, soil_softness: c.soil_softness,
+    }
+}
+
+pub fn TrackConfig.validate(c: TrackConfig) fails { VehiclesError } {
+    if !in_range_f32(c.track_width, 0.05f32, 4.0f32)
+        || !in_range_f32(c.sprocket_radius, 0.05f32, 2.0f32)
+        || !in_range_f32(c.track_inertia, 0.1f32, 5000.0f32)
+        || !in_range_f32(c.pre_tension_n, 0.0f32, 500_000.0f32)
+        || !in_range_f32(c.tension_stiffness, 0.0f32, 5_000_000.0f32)
+        || !in_range_f32(c.load_sharing, 0.0f32, 1.0f32)
+        || !in_range_f32(c.skid_steer_gain, 0.0f32, 3.0f32)
+        || !in_range_f32(c.neutral_turn_gain, 0.0f32, 2.0f32)
+        || !in_range_f32(c.lateral_friction_scale, 0.05f32, 3.0f32)
+        || !in_range_f32(c.soil_cohesion_pa, 0.0f32, 200_000.0f32)
+        || !in_range_f32(c.soil_friction_tan, 0.05f32, 3.0f32)
+        || !in_range_f32(c.soil_kc, 100.0f32, 10_000_000.0f32)
+        || !in_range_f32(c.soil_kphi, 100.0f32, 50_000_000.0f32)
+        || !in_range_f32(c.soil_n, 0.25f32, 2.5f32)
+        || !in_range_f32(c.soil_shear_k, 0.002f32, 1.0f32)
+        || !in_range_f32(c.soil_softness, 0.0f32, 1.0f32)
+    {
+        fail veh_err("vehicles.Vehicle.track parameter out of valid range")
+    }
+}
+
+pub fn TrackConfig.from_json(v: std.json.Value) -> TrackConfig fails { VehiclesError } {
+    reject_unknown_keys(v, [
+        "trackWidth", "sprocketRadius", "trackInertia", "preTensionN", "tensionStiffness",
+        "loadSharing", "skidSteerGain", "neutralTurnGain", "lateralFrictionScale",
+        "soilCohesionPa", "soilFrictionTan", "soilKc", "soilKphi", "soilN",
+        "soilShearK", "soilSoftness",
+    ], "vehicles.Vehicle.track")?
+    let c = TrackConfig.default()
+    if jget(v, "trackWidth") is .Some(x) { c.track_width = parse_f32_field(x, "trackWidth")? }
+    if jget(v, "sprocketRadius") is .Some(x) { c.sprocket_radius = parse_f32_field(x, "sprocketRadius")? }
+    if jget(v, "trackInertia") is .Some(x) { c.track_inertia = parse_f32_field(x, "trackInertia")? }
+    if jget(v, "preTensionN") is .Some(x) { c.pre_tension_n = parse_f32_field(x, "preTensionN")? }
+    if jget(v, "tensionStiffness") is .Some(x) { c.tension_stiffness = parse_f32_field(x, "tensionStiffness")? }
+    if jget(v, "loadSharing") is .Some(x) { c.load_sharing = parse_f32_field(x, "loadSharing")? }
+    if jget(v, "skidSteerGain") is .Some(x) { c.skid_steer_gain = parse_f32_field(x, "skidSteerGain")? }
+    if jget(v, "neutralTurnGain") is .Some(x) { c.neutral_turn_gain = parse_f32_field(x, "neutralTurnGain")? }
+    if jget(v, "lateralFrictionScale") is .Some(x) { c.lateral_friction_scale = parse_f32_field(x, "lateralFrictionScale")? }
+    if jget(v, "soilCohesionPa") is .Some(x) { c.soil_cohesion_pa = parse_f32_field(x, "soilCohesionPa")? }
+    if jget(v, "soilFrictionTan") is .Some(x) { c.soil_friction_tan = parse_f32_field(x, "soilFrictionTan")? }
+    if jget(v, "soilKc") is .Some(x) { c.soil_kc = parse_f32_field(x, "soilKc")? }
+    if jget(v, "soilKphi") is .Some(x) { c.soil_kphi = parse_f32_field(x, "soilKphi")? }
+    if jget(v, "soilN") is .Some(x) { c.soil_n = parse_f32_field(x, "soilN")? }
+    if jget(v, "soilShearK") is .Some(x) { c.soil_shear_k = parse_f32_field(x, "soilShearK")? }
+    if jget(v, "soilSoftness") is .Some(x) { c.soil_softness = parse_f32_field(x, "soilSoftness")? }
+    c
+}
+
+pub fn TrackConfig.to_json_norm0(c: TrackConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("lateralFrictionScale", jf32_norm0(c.lateral_friction_scale))
+    o.put("loadSharing", jf32_norm0(c.load_sharing))
+    o.put("neutralTurnGain", jf32_norm0(c.neutral_turn_gain))
+    o.put("preTensionN", jf32_norm0(c.pre_tension_n))
+    o.put("skidSteerGain", jf32_norm0(c.skid_steer_gain))
+    o.put("soilCohesionPa", jf32_norm0(c.soil_cohesion_pa))
+    o.put("soilFrictionTan", jf32_norm0(c.soil_friction_tan))
+    o.put("soilKc", jf32_norm0(c.soil_kc))
+    o.put("soilKphi", jf32_norm0(c.soil_kphi))
+    o.put("soilN", jf32_norm0(c.soil_n))
+    o.put("soilShearK", jf32_norm0(c.soil_shear_k))
+    o.put("soilSoftness", jf32_norm0(c.soil_softness))
+    o.put("sprocketRadius", jf32_norm0(c.sprocket_radius))
+    o.put("tensionStiffness", jf32_norm0(c.tension_stiffness))
+    o.put("trackInertia", jf32_norm0(c.track_inertia))
+    o.put("trackWidth", jf32_norm0(c.track_width))
+    o.build()
+}
+
+/// Per-side caterpillar track state (36 bytes <= 64 B).
+@derive(Copy, Eq, Show)
+pub struct TrackSideState {
+    pub sprocket_omega: f32
+    pub belt_speed: f32
+    pub slip_ratio: f32
+    pub tension_n: f32
+    pub sinkage_m: f32
+    pub compaction_drag_n: f32
+    pub drive_torque_nm: f32
+    pub normal_load_n: f32
+    pub grounded_wheels: u32
+}
+
+@deterministic
+pub fn TrackSideState.zero() -> TrackSideState {
+    TrackSideState {
+        sprocket_omega: 0.0f32
+        belt_speed: 0.0f32
+        slip_ratio: 0.0f32
+        tension_n: 0.0f32
+        sinkage_m: 0.0f32
+        compaction_drag_n: 0.0f32
+        drive_torque_nm: 0.0f32
+        normal_load_n: 0.0f32
+        grounded_wheels: 0u32
+    }
+}
+
+pub fn TrackSideState.to_json(s: TrackSideState) -> std.json.Value {
+    let o = JObj.new()
+    o.put("sprocketOmega", jf32(s.sprocket_omega))
+    o.put("beltSpeed", jf32(s.belt_speed))
+    o.put("slipRatio", jf32(s.slip_ratio))
+    o.put("tensionN", jf32(s.tension_n))
+    o.put("sinkageM", jf32(s.sinkage_m))
+    o.put("compactionDragN", jf32(s.compaction_drag_n))
+    o.put("driveTorqueNm", jf32(s.drive_torque_nm))
+    o.put("normalLoadN", jf32(s.normal_load_n))
+    o.put("groundedWheels", ju32(s.grounded_wheels))
+    o.build()
+}
+
+/// Complete tracked vehicle runtime state (left + right track sides + neutral-turn indicator).
+/// Intentionally non-`Copy`.
+pub struct TrackRuntime {
+    pub left: TrackSideState
+    pub right: TrackSideState
+    pub neutral_turning: bool
+}
+
+@deterministic
+pub fn TrackRuntime.default() -> TrackRuntime {
+    TrackRuntime {
+        left: TrackSideState.zero()
+        right: TrackSideState.zero()
+        neutral_turning: false
+    }
+}
+
+pub fn TrackRuntime.clone_rt(r: TrackRuntime) -> TrackRuntime {
+    TrackRuntime { left: r.left, right: r.right, neutral_turning: r.neutral_turning }
+}
+
+pub fn TrackRuntime.to_json(r: TrackRuntime) -> std.json.Value {
+    let o = JObj.new()
+    o.put("left", r.left.to_json())
+    o.put("right", r.right.to_json())
+    o.put("neutralTurning", jbool(r.neutral_turning))
+    o.build()
+}
+
+// ============================================================================
+// Bekker-Wong / Mohr-Coulomb Terramechanics & Multi-Roadwheel Load Sharing
+// ============================================================================
+
+/// Result of Bekker-Wong sinkage and Mohr-Coulomb traction evaluation for one track belt. (16 bytes)
+@derive(Copy, Eq, Show)
+pub struct SoilTrackResult {
+    pub sinkage_m: f32
+    pub compaction_drag_n: f32
+    pub max_traction_n: f32
+    pub shear_factor: f32
+}
+
+/// Evaluates Bekker-Wong sinkage `z = (p / k_eq)^(1/n)`, compaction resistance
+/// `R_c = b * (k_eq / (n + 1)) * z^(n + 1)`, and Mohr-Coulomb / Janosi-Hanamoto tractive limit.
+@deterministic
+pub fn evaluate_track_soil(
+    cfg: TrackConfig,
+    normal_load: f32,
+    contact_length: f32,
+    road_grip: f32,
+    road_rolling: f32,
+    wetness: f32,
+    abs_slip: f32,
+) -> SoilTrackResult {
+    if normal_load <= 0.0f32 {
+        return SoilTrackResult { sinkage_m: 0.0f32, compaction_drag_n: 0.0f32, max_traction_n: 0.0f32, shear_factor: 0.0f32 }
+    }
+    let b = f32_max(cfg.track_width, 0.05f32)
+    let len = f32_max(contact_length, 0.4f32)
+    let area = b * len
+    let pressure = normal_load / area
+
+    // Combine explicit soil_softness with surface wetness & high rolling resistance (mud/snow roads)
+    let surface_soft = f32_clamp(
+        f32_max(cfg.soil_softness, f32_max(wetness * 0.65f32, f32_clamp((road_rolling - 0.03f32) * 4.0f32, 0.0f32, 1.0f32))),
+        0.0f32,
+        1.0f32,
+    )
+    let k_base = cfg.soil_kc / b + cfg.soil_kphi
+    // Hard pavement (surface_soft == 0) is ~10x stiffer than natural soil; mud/snow softens up to 8x
+    let k_eff = if surface_soft < 0.05f32 {
+        k_base * 10.0f32
+    } else {
+        k_base / (1.0f32 + 7.5f32 * surface_soft)
+    }
+    let n = f32_clamp(cfg.soil_n, 0.25f32, 2.5f32)
+    let z = f32_clamp(pe_math.libm_pow_f32(pressure / f32_max(k_eff, 100.0f32), 1.0f32 / n), 0.0f32, 0.35f32)
+
+    // Bekker compaction resistance + rolling resistance baseline
+    let r_comp = b * (k_eff / (n + 1.0f32)) * pe_math.libm_pow_f32(z, n + 1.0f32)
+    let drag = r_comp + road_rolling * normal_load
+
+    // Mohr-Coulomb cohesive + frictional shear limit
+    let coh_eff = cfg.soil_cohesion_pa * (0.25f32 + 0.75f32 * surface_soft)
+    let max_tract = (area * coh_eff + normal_load * cfg.soil_friction_tan) * f32_clamp(road_grip, 0.05f32, 4.0f32)
+
+    // Janosi-Hanamoto grouser shear curve: 1 - exp(-j / K), j = |slip| * L_eff
+    let j_disp = f32_max(abs_slip, 0.0f32) * len
+    let shear_f = 1.0f32 - pe_math.libm_exp_f32(-j_disp / f32_max(cfg.soil_shear_k, 0.002f32))
+
+    SoilTrackResult {
+        sinkage_m: z
+        compaction_drag_n: drag
+        max_traction_n: max_tract
+        shear_factor: f32_clamp(shear_f, 0.0f32, 1.0f32)
+    }
+}
+
+/// Equalizes normal loads across grounded roadwheels belonging to one track side via belt tension
+/// and torsion-bar/equalizer coupling while strictly conserving total normal load.
+@deterministic
+priv fn equalize_side_loads(mut ws: [Wheel], indices: [u64], load_sharing: f32) -> (f32, f32, u32) {
+    let n = indices.len()
+    let total_load = 0.0f32
+    let comp_sum = 0.0f32
+    let grounded = 0u32
+    for k in 0u64..n {
+        let w = ws[indices[k]]
+        if w.load > 0.0f32 {
+            total_load = total_load + w.load
+            comp_sum = comp_sum + f32_max(w.compression, 0.0f32)
+            grounded += 1u32
+        }
+    }
+    if grounded <= 1u32 || load_sharing <= 0.0f32 {
+        let mean_comp = if grounded > 0u32 { comp_sum / grounded.to_f32() } else { 0.0f32 }
+        return (total_load, mean_comp, grounded)
+    }
+    let avg_load = total_load / grounded.to_f32()
+    let blended_sum = 0.0f32
+    for k in 0u64..n {
+        let idx = indices[k]
+        let w = ws[idx]
+        if w.load > 0.0f32 {
+            let nl = f32_clamp((1.0f32 - load_sharing) * w.load + load_sharing * avg_load, 0.0f32, w.cap)
+            ws[idx].load = nl
+            blended_sum = blended_sum + nl
+        }
+    }
+    // Renormalize to preserve exact total vertical support force
+    if blended_sum > 1.0e-5f32 && std.f32.abs(blended_sum - total_load) > 1.0e-3f32 {
+        let ratio = total_load / blended_sum
+        for k in 0u64..n {
+            let idx = indices[k]
+            if ws[idx].load > 0.0f32 {
+                ws[idx].load = f32_min(ws[idx].load * ratio, ws[idx].cap)
+            }
+        }
+    }
+    (total_load, comp_sum / grounded.to_f32(), grounded)
+}
+
+/// Solves a single caterpillar track side (sprocket dynamics, Bekker-Wong soil sinkage/traction,
+/// roadwheel longitudinal + anisotropic lateral scrub impulses).
+@deterministic
+priv fn solve_track_side(
+    mut car: Motion,
+    mut ws: [Wheel],
+    mut roads: [Road],
+    indices: [u64],
+    mounts: [[f32; 4]],
+    cfg: TrackConfig,
+    prev_side: TrackSideState,
+    sprocket_torque: f32,
+    brake_torque_side: f32,
+    dt: f32,
+    mut out: StepReport,
+) -> TrackSideState {
+    let n = indices.len()
+    if n == 0u64 { return TrackSideState.zero() }
+
+    let (total_load, mean_comp, grounded) = equalize_side_loads(mut ws, indices, cfg.load_sharing)
+
+    // Apply equalized vertical normal impulses for this track side
+    for k in 0u64..n {
+        let idx = indices[k]
+        let w = ws[idx]
+        if w.load > 0.0f32 {
+            let j = w.normal.scale(w.load * dt)
+            car.impulse(j, w.point)
+            if roads[w.road].motion.inv_mass > 0.0f32 {
+                let rm = roads[w.road].motion
+                rm.impulse(j.neg(), w.point)
+                roads[w.road].motion = rm
+            }
+        }
+    }
+
+    // Contact length, average ground velocity along track, average road grip/rolling/wetness
+    let min_z = mounts[indices[0u64]][2u64]
+    let max_z = mounts[indices[0u64]][2u64]
+    let avg_u = 0.0f32
+    let avg_grip = 0.0f32
+    let avg_roll = 0.0f32
+    let avg_wet = 0.0f32
+    let avg_rad = 0.0f32
+    for k in 0u64..n {
+        let idx = indices[k]
+        let mz = mounts[idx][2u64]
+        min_z = f32_min(min_z, mz)
+        max_z = f32_max(max_z, mz)
+        avg_rad = avg_rad + mounts[idx][3u64]
+        let w = ws[idx]
+        if w.load > 0.0f32 {
+            let (u_i, _v_i) = tire_relative(car, roads[w.road].motion, w)
+            let wt = w.load / f32_max(total_load, 1.0f32)
+            avg_u = avg_u + u_i * wt
+            avg_grip = avg_grip + roads[w.road].grip * wt
+            avg_roll = avg_roll + roads[w.road].rolling * wt
+            avg_wet = avg_wet + out.wet[idx] * wt
+        }
+    }
+    avg_rad = avg_rad / n.to_f32()
+    let contact_len = f32_max(max_z - min_z, 0.5f32) + 2.0f32 * avg_rad
+
+    // Advance sprocket angular velocity with drive torque & track inertia
+    let sr = f32_max(cfg.sprocket_radius, 0.05f32)
+    let j_track = f32_max(cfg.track_inertia, 0.1f32)
+    let omega = prev_side.sprocket_omega + (sprocket_torque * dt) / j_track
+    let belt_v = omega * sr
+
+    let denom = f32_max(f32_max(std.f32.abs(belt_v), std.f32.abs(avg_u)), 0.5f32)
+    let slip = f32_clamp((belt_v - avg_u) / denom, -1.5f32, 1.5f32)
+
+    let soil = evaluate_track_soil(
+        cfg, total_load, contact_len,
+        if grounded > 0u32 { avg_grip } else { 1.0f32 },
+        if grounded > 0u32 { avg_roll } else { 0.015f32 },
+        avg_wet, std.f32.abs(slip),
+    )
+
+    // Track tension rises with preload, suspension compression, and sprocket driving pull
+    let drive_pull = std.f32.abs(sprocket_torque) / sr
+    let tension = f32_clamp(
+        cfg.pre_tension_n + cfg.tension_stiffness * mean_comp + 0.5f32 * drive_pull,
+        0.0f32,
+        5_000_000.0f32,
+    )
+
+    if grounded == 0u32 {
+        let spin = approach(omega, 0.0f32, dt * brake_torque_side / j_track)
+        let bv = spin * sr
+        for k in 0u64..n {
+            let idx = indices[k]
+            let w = ws[idx]
+            let rw_spin = bv / f32_max(w.radius, 0.05f32)
+            out.wheels[idx][2u64] = rw_spin
+            out.wheels[idx][3u64] = rem_tau_f32(w.phase + rw_spin * dt)
+            out.forces[idx] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            out.torques[idx] = [sprocket_torque / n.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+        }
+        return TrackSideState {
+            sprocket_omega: norm_f32(spin)
+            belt_speed: norm_f32(bv)
+            slip_ratio: 0.0f32
+            tension_n: norm_f32(tension)
+            sinkage_m: 0.0f32
+            compaction_drag_n: 0.0f32
+            drive_torque_nm: norm_f32(sprocket_torque)
+            normal_load_n: 0.0f32
+            grounded_wheels: 0u32
+        }
+    }
+
+    // Desired longitudinal track tractive force from Janosi-Hanamoto grouser shear + tension boost
+    let tension_grip_boost = 1.0f32 + 0.05f32 * f32_clamp(tension / f32_max(cfg.pre_tension_n, 1000.0f32) - 1.0f32, 0.0f32, 2.0f32)
+    let max_tract = soil.max_traction_n * tension_grip_boost
+
+    // Compute coupled track-belt + chassis sync impulse ceiling so ground traction can NEVER
+    // overshoot and reverse the driven sprocket in a single explicit step!
+    let avg_k_xx = 0.0f32
+    for k in 0u64..n {
+        let idx = indices[k]
+        let w = ws[idx]
+        if w.load > 0.0f32 {
+            let share = w.load / f32_max(total_load, 1.0f32)
+            let k_i = car.inverse(w.point, w.fwd, w.fwd) + roads[w.road].motion.inverse(w.point, w.fwd, w.fwd)
+            avg_k_xx = avg_k_xx + k_i * share
+        }
+    }
+    let k_belt_side = f32_max(avg_k_xx + (sr * sr) / j_track, 1.0e-7f32)
+    let j_sync_side = (belt_v - avg_u) / k_belt_side
+    let j_tract_raw = max_tract * soil.shear_factor * signum_f32(belt_v - avg_u) * dt
+    let j_tract_cap = f32_min(std.f32.abs(j_sync_side) * 0.92f32, max_tract * dt)
+    let j_tract_side = f32_clamp(j_tract_raw, -j_tract_cap, j_tract_cap)
+
+    // Subtract compaction & bulldozing resistance opposing ground travel
+    let drag_sign = if std.f32.abs(avg_u) > 0.02f32 { -signum_f32(avg_u) } else { 0.0f32 }
+    let j_drag_side = drag_sign * f32_min(soil.compaction_drag_n * dt, std.f32.abs(avg_u) / f32_max(avg_k_xx, 1.0e-7f32))
+    let j_net_side = j_tract_side + j_drag_side
+
+    // Distribute longitudinal & lateral scrub impulses across grounded roadwheels
+    let total_jx_tract = 0.0f32
+    for k in 0u64..n {
+        let idx = indices[k]
+        let w = ws[idx]
+        if w.load <= 0.0f32 { continue }
+        let share = w.load / f32_max(total_load, 1.0f32)
+        let road = roads[w.road]
+        let (u_i, v_i) = tire_relative(car, road.motion, w)
+        let k_xx = f32_max(car.inverse(w.point, w.fwd, w.fwd) + road.motion.inverse(w.point, w.fwd, w.fwd), 1.0e-7f32)
+        let k_yy = f32_max(car.inverse(w.point, w.right, w.right) + road.motion.inverse(w.point, w.right, w.right), 1.0e-7f32)
+
+        let wheel_limit = max_tract * share
+        let j_stop_x = -u_i / k_xx
+        let jx = if std.f32.abs(sprocket_torque) < 1.0f32 && brake_torque_side > 1.0f32 {
+            f32_clamp(j_stop_x, -wheel_limit * dt, wheel_limit * dt)
+        } else {
+            f32_clamp(j_net_side * share, -wheel_limit * dt, wheel_limit * dt)
+        }
+
+        // Anisotropic lateral skid-steer friction coupled to longitudinal shear via Coulomb friction ellipse
+        let ux_ratio = if wheel_limit * dt > 1.0e-5f32 { f32_clamp(std.f32.abs(jx) / (wheel_limit * dt), 0.0f32, 0.92f32) } else { 0.0f32 }
+        let lat_ellipse = sqrt_f32(f32_max(1.0f32 - ux_ratio * ux_ratio, 0.15f32))
+        let lat_limit = wheel_limit * cfg.lateral_friction_scale * lat_ellipse
+        let jy_stop = -v_i / k_yy
+        let jy = f32_clamp(jy_stop * 0.85f32, -lat_limit * dt, lat_limit * dt)
+
+        w.jx = jx
+        w.jy = jy
+        w.limit = wheel_limit
+        w.resistance = soil.compaction_drag_n * share * w.radius
+        w.drive = sprocket_torque * share
+        ws[idx] = w
+
+        let d_vec = w.fwd.scale(jx).add(w.right.scale(jy))
+        car.impulse(d_vec, w.point)
+        if road.motion.inv_mass > 0.0f32 {
+            let rm = roads[w.road].motion
+            rm.impulse(d_vec.neg(), w.point)
+            roads[w.road].motion = rm
+        }
+        total_jx_tract = total_jx_tract + j_tract_side * share
+    }
+
+    // Update sprocket spin from coupled ground traction impulse + track brake + compaction drag
+    let omega_post = omega - (total_jx_tract * sr) / j_track
+    let brake_eff = brake_torque_side + soil.compaction_drag_n * sr
+    let spin_final = approach(omega_post, 0.0f32, dt * brake_eff / j_track)
+    let belt_final = spin_final * sr
+
+    // Sync all roadwheels on this side to the caterpillar belt speed
+    let slip_final = f32_clamp((belt_final - avg_u) / f32_max(f32_max(std.f32.abs(belt_final), std.f32.abs(avg_u)), 0.5f32), -1.5f32, 1.5f32)
+    for k in 0u64..n {
+        let idx = indices[k]
+        let w = ws[idx]
+        let rw_spin = belt_final / f32_max(w.radius, 0.05f32)
+        out.wheels[idx][2u64] = rw_spin
+        out.wheels[idx][3u64] = rem_tau_f32(w.phase + rw_spin * dt)
+        let fx_i = w.jx / dt
+        let fy_i = w.jy / dt
+        let util = if w.limit > 0.0f32 { sqrt_f32(fx_i * fx_i + fy_i * fy_i) / w.limit } else { 0.0f32 }
+        out.forces[idx] = [fx_i, fy_i, w.load, w.limit]
+        out.torques[idx] = [w.drive, brake_torque_side / n.to_f32(), w.resistance, util]
+        if w.load > 0.0f32 {
+            let (u_p, v_p) = tire_relative(car, roads[w.road].motion, w)
+            out.slip[idx] = [slip_final, angle_f32(v_p, f32_max(std.f32.abs(u_p), 0.3f32)), u_p, v_p]
+        }
+    }
+
+    TrackSideState {
+        sprocket_omega: norm_f32(spin_final)
+        belt_speed: norm_f32(belt_final)
+        slip_ratio: norm_f32(slip_final)
+        tension_n: norm_f32(tension)
+        sinkage_m: norm_f32(soil.sinkage_m)
+        compaction_drag_n: norm_f32(soil.compaction_drag_n)
+        drive_torque_nm: norm_f32(sprocket_torque)
+        normal_load_n: norm_f32(total_load)
+        grounded_wheels: grounded
+    }
+}
+
+// ============================================================================
+// Top-Level Articulated Tracked Vehicle Solver (`treads_solve`)
+// ============================================================================
+
+@deterministic
+pub fn treads_solve(
+    mut car: Motion,
+    mut ws: [Wheel],
+    mut roads: [Road],
+    mut entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    frame: StepFrame,
+    mut out: StepReport,
+) -> ArcadeWrench {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    if count == 0u64 { return ArcadeWrench.none() }
+    let dt = frame.dt
+    let cfg = match entry.vehicle.track {
+        .Some(tc) => tc.clone_cfg()
+        .None => TrackConfig.default()
+    }
+    let prev_rt = match entry.runtime.tracks {
+        .Some(tr) => tr.clone_rt()
+        .None => TrackRuntime.default()
+    }
+
+    // Partition roadwheel slots into left (x < 0) and right (x >= 0) caterpillar tracks
+    let left_idx = Vec.with_capacity<u64>(count)
+    let right_idx = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        if !ground.active[i] { continue }
+        if entry.vehicle.mounts[i][0u64] < 0.0f32 {
+            left_idx.push(i)
+        } else {
+            right_idx.push(i)
+        }
+    }
+
+    // Run powertrain using mean sprocket shaft speed
+    let shaft = 0.5f32 * (prev_rt.left.sprocket_omega + prev_rt.right.sprocket_omega)
+    let rotor = 2.0f32 * f32_max(cfg.track_inertia, 0.1f32)
+    let axle = power_run(mut entry, frame.tick, shaft, rotor, dt, mut out)
+
+    let throttle = entry.vehicle.controls[0u64]
+    let steer = entry.vehicle.controls[1u64]
+    let brake = f32_max(entry.vehicle.controls[2u64], 0.0f32)
+    let park = f32_max(entry.vehicle.controls[3u64], 0.0f32)
+
+    // Compute left/right differential sprocket torques (including neutral-turn counter-rotation!)
+    let neutral_turn = std.f32.abs(throttle) < 0.08f32 && std.f32.abs(steer) > 0.02f32 && brake < 0.1f32 && park < 0.1f32
+    let left_torque = 0.0f32
+    let right_torque = 0.0f32
+
+    let max_motor = entry.vehicle.motor_torque * entry.vehicle.reduction * entry.vehicle.efficiency
+    if neutral_turn {
+        // Counter-rotate tracks in place: +steer (right turn) -> left forward (+), right reverse (-)
+        let pivot_tau = max_motor * cfg.neutral_turn_gain * steer
+        left_torque = pivot_tau
+        right_torque = -pivot_tau
+        out.rpm = f32_max(out.rpm, std.f32.abs(pivot_tau) * 0.5f32)
+    } else {
+        // Regenerative cross-drive differential steering:
+        // propulsion torque splits evenly (`half_tau`), while the hydrostatic cross-shaft transfers
+        // `steer_tau` from the inner track to the outer track (conserving total torque `L + R = axle.torque`).
+        let half_tau = 0.5f32 * axle.torque
+        let steer_tau = max_motor * 0.65f32 * cfg.skid_steer_gain * steer
+        left_torque = half_tau + steer_tau
+        right_torque = half_tau - steer_tau
+    }
+
+    let side_brake = 0.5f32 * (entry.vehicle.brake_torque * brake + entry.vehicle.park_torque * park)
+    out.kw = (prev_rt.left.sprocket_omega * left_torque + prev_rt.right.sprocket_omega * right_torque) * 0.001f32
+
+    // Solve left and right caterpillar tracks symmetrically
+    let left_state = solve_track_side(
+        mut car, mut ws, mut roads,
+        left_idx.view_of(), entry.vehicle.mounts.view_of(),
+        cfg, prev_rt.left, left_torque, side_brake, dt, mut out,
+    )
+    let right_state = solve_track_side(
+        mut car, mut ws, mut roads,
+        right_idx.view_of(), entry.vehicle.mounts.view_of(),
+        cfg, prev_rt.right, right_torque, side_brake, dt, mut out,
+    )
+
+    entry.runtime.tracks = .Some(TrackRuntime {
+        left: left_state
+        right: right_state
+        neutral_turning: neutral_turn
+    })
+
+    if axle.model != 0u32 {
+        power_record(mut entry, ground, ws)
+    }
+    ArcadeWrench.none()
+}

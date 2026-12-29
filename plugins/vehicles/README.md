@@ -61,4 +61,4 @@ Inspect `Mass.currentPrincipal`, `Mass.currentOrientation`, `Mass.currentInertia
 
 ## Capacity
 
-A level admits 128 wheel or hover probes. More are refused. The cost of a vehicle varies with its contacts. `vehicles.plan` estimates it.
+Wheel and hover probe storage grows on demand without a fixed 128-probe ceiling, bounded only by explicit project `budgets` (`maxVehicles`, `maxWheels`, `maxProbes`, `maxFuel`). The cost of a vehicle varies with its contacts. `vehicles.plan` estimates it.

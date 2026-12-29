@@ -960,3 +960,72 @@ test "vehicles_river_valley_water_at_excludes_dry_basin_and_detects_channel" {
     assert sea_sample.kind == 1u8
     assert sea_med == MEDIUM_WATER
 }
+
+// ============================================================================
+// 9. Real `world.Run` Integration: Pacejka Thermal + Tracked Tank + >128 Wheel Fleet
+// ============================================================================
+
+test "world_pacejka_thermal_tracked_tank_and_over_128_wheel_fleet" {
+    let ents = Vec.new<world.Entity>()
+
+    // 1. Pacejka MF 6.1 thermal sports car
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{\"tireModel\":\"pacejka\",\"controls\":[0.9,0.2,0,0],\"pacejka\":{\"initialTempC\":35}}")
+    ents.push(w_entity("pacejka_car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+
+    // 2. Tracked 12-roadwheel tank executing neutral-turn counter-rotation on real `world.Physics`
+    let tank_body = w_car_body(22_000.0f32)
+    tank_body.shape = .Box { half_extents: [1.5f32, 0.5f32, 3.0f32] }
+    let tank_pd = pe_codec.SortedMap.new<str>()
+    let _ = tank_pd.insert(
+        "vehicles.Vehicle",
+        "{\"count\":12,\"driveTrain\":\"tracked\",\"motorTorque\":3000,\"powerKW\":900,\"reduction\":12,\"controls\":[0,1,0,0],\"mounts\":[[-1.4,0,-2.5,0.34],[1.4,0,-2.5,0.34],[-1.4,0,-1.5,0.34],[1.4,0,-1.5,0.34],[-1.4,0,-0.5,0.34],[1.4,0,-0.5,0.34],[-1.4,0,0.5,0.34],[1.4,0,0.5,0.34],[-1.4,0,1.5,0.34],[1.4,0,1.5,0.34],[-1.4,0,2.5,0.34],[1.4,0,2.5,0.34]],\"struts\":[[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000],[0.58,0.32,160000,14000]]}",
+    )
+    ents.push(w_entity("tank", [12.0f32, 0.85f32, 0.0f32], .Some(move tank_body), move tank_pd))
+
+    // 3. 8 heavy 16-wheel trucks = 128 more wheels -> total 144 active wheel probes (> 128 ceiling!)
+    for ti in 0u64..8u64 {
+        let tr_body = w_car_body(10_000.0f32)
+        tr_body.shape = .Box { half_extents: [1.2f32, 0.45f32, 4.5f32] }
+        let mounts = Vec.with_capacity<std.json.Value>(16u64)
+        let struts = Vec.with_capacity<std.json.Value>(16u64)
+        for wi in 0u64..16u64 {
+            let sx = if (wi % 2u64) == 0u64 { -1.1 } else { 1.1 }
+            let sz = -3.5 + (wi / 2u64).to_f64() * 1.0
+            mounts.push(jvec4_f64([sx, 0.05, sz, 0.40]))
+            struts.push(jvec4_f64([0.52, 0.28, 60000.0, 4800.0]))
+        }
+        let vo = JObj.new()
+        vo.put("count", ju64(16u64))
+        vo.put("mounts", jlist(move mounts))
+        vo.put("struts", jlist(move struts))
+        vo.put("controls", jvec4([0.5f32, 0.0f32, 0.0f32, 0.0f32]))
+        let pd = pe_codec.SortedMap.new<str>()
+        let _ = pd.insert("vehicles.Vehicle", jencode_sorted(vo.build()))
+        ents.push(w_entity("hauler_${ti}", [24.0f32 + ti.to_f32() * 8.0f32, 0.72f32, 0.0f32], .Some(move tr_body), move pd))
+    }
+
+    let proj = w_project(w_flat_terrain(), move ents, .Some("{}"))
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 42u32) else {
+        assert false; return
+    }
+    assert run.step_n(30u32) is .Ok(_)
+    let d30 = run.digest()
+
+    let bud = w_query(run, "budget", "{}")
+    assert jnum(bud, "wheels") == 144.0
+    assert jnum(bud, "probes") == 144.0
+    assert jbool_val(bud, "withinBounds")
+
+    let w_pacejka = w_query(run, "wheel", "{\"target\":\"pacejka_car\",\"index\":0}")
+    assert jget(w_pacejka, "thermal") is .Some(_)
+    let tel_tank = w_query(run, "telemetry", "{\"target\":\"tank\"}")
+    assert jget(tel_tank, "tracks") is .Some(_)
+    assert jnum(tel_tank, "yawRate") < -0.05
+
+    // Verify deterministic seek + replay across PEVH v4 + >128 wheels
+    assert run.step_n(15u32) is .Ok(_)
+    let d45 = run.digest()
+    assert run.seek(30u32) == .Ok(d30)
+    assert run.seek(45u32) == .Ok(d45)
+}

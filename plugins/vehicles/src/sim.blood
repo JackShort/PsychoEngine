@@ -10,6 +10,9 @@ pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 86u8, 72u8] // "PEVH"
 pub const SNAPSHOT_VERSION: u32 = 2u32
 /// Also carries per-vehicle joint pull. Written only when any vehicle has nonzero pull.
 pub const SNAPSHOT_PULLED: u32 = 3u32
+/// Carries joint pull plus opt-in Pacejka MF 6.1 thermal tire & caterpillar track state.
+/// Written ONLY when at least one vehicle opts into `"tireModel": "pacejka"` or `"driveTrain": "tracked"`.
+pub const SNAPSHOT_EXTENDED: u32 = 4u32
 /// Sudden velocity/angular delta threshold beyond which a disturbance is treated as a collision.
 pub const CRASH_DELTA: f32 = 1.5f32
 pub const MAX_SNAPSHOT_ENTITIES: u64 = SAFE_MAX_COUNT
@@ -662,17 +665,62 @@ priv fn has_nonzero_pull(p: [[f32; 3]; 2]) -> bool {
         || p[1u64][0u64] != 0.0f32 || p[1u64][1u64] != 0.0f32 || p[1u64][2u64] != 0.0f32
 }
 
+priv fn entry_has_extended(entry: VehicleEntry) -> bool {
+    entry.vehicle.tire_model != TIRE_MODEL_DEFAULT
+        || entry.vehicle.drive_train != DRIVE_TRAIN_WHEELED
+        || entry.vehicle.pacejka.is_some()
+        || entry.vehicle.track.is_some()
+        || !entry.runtime.tire_thermal.is_empty()
+        || entry.runtime.tracks.is_some()
+}
+
+priv fn push_track_side(mut w: BinWriter, ts: TrackSideState) {
+    w.push_f32(ts.sprocket_omega)
+    w.push_f32(ts.belt_speed)
+    w.push_f32(ts.slip_ratio)
+    w.push_f32(ts.tension_n)
+    w.push_f32(ts.sinkage_m)
+    w.push_f32(ts.compaction_drag_n)
+    w.push_f32(ts.drive_torque_nm)
+    w.push_f32(ts.normal_load_n)
+    w.push_u32(ts.grounded_wheels)
+}
+
+priv fn br_track_side(data: [u8], mut r: BinReader) -> TrackSideState fails { pe_plugin.PluginError } {
+    TrackSideState {
+        sprocket_omega: br_f32(data, mut r)?
+        belt_speed: br_f32(data, mut r)?
+        slip_ratio: br_f32(data, mut r)?
+        tension_n: br_f32(data, mut r)?
+        sinkage_m: br_f32(data, mut r)?
+        compaction_drag_n: br_f32(data, mut r)?
+        drive_torque_nm: br_f32(data, mut r)?
+        normal_load_n: br_f32(data, mut r)?
+        grounded_wheels: br_u32(data, mut r)?
+    }
+}
+
 impl pe_plugin.PluginState for VehiclesState {
     fn snapshot(s: Self) -> Vec<u8> {
         let w = BinWriter.new()
         w.push_bytes(SNAPSHOT_MAGIC)
         let pulled = false
+        let extended = false
         for i in 0u64..s.vehicles.len() {
             if s.vehicles.val_at_view(i) is .Some(entry) {
-                if has_nonzero_pull(entry.runtime.pull) { pulled = true; break }
+                if has_nonzero_pull(entry.runtime.pull) { pulled = true }
+                if entry_has_extended(entry) { extended = true }
             }
         }
-        w.push_u32(if pulled { SNAPSHOT_PULLED } else { SNAPSHOT_VERSION })
+        let ver = if extended {
+            SNAPSHOT_EXTENDED
+        } else if pulled {
+            SNAPSHOT_PULLED
+        } else {
+            SNAPSHOT_VERSION
+        }
+        let write_pull = ver >= SNAPSHOT_PULLED
+        w.push_u32(ver)
         w.push_u32(s.tick)
         w.push_u32(s.world_seed)
 
@@ -767,7 +815,7 @@ impl pe_plugin.PluginState for VehiclesState {
                 w.push_v4_vec(rt.events.view_of())
                 w.push_u32(rt.sequence)
                 w.push_f32_4(rt.assisted)
-                if pulled {
+                if write_pull {
                     w.push_f32_3(rt.pull[0u64])
                     w.push_f32_3(rt.pull[1u64])
                 }
@@ -917,6 +965,54 @@ impl pe_plugin.PluginState for VehiclesState {
                         w.push_u32(m.runtime.updated)
                     }
                 }
+
+                // Optional Extended Pacejka MF 6.1 Thermal & Tracked Treads State (PEVH v4 only)
+                if extended {
+                    w.push_u32(vc.tire_model)
+                    w.push_u32(vc.drive_train)
+                    match vc.pacejka {
+                        .None => w.push_bool(false)
+                        .Some(pc) => {
+                            w.push_bool(true)
+                            w.push_f32(pc.b_x); w.push_f32(pc.c_x); w.push_f32(pc.d_x); w.push_f32(pc.e_x)
+                            w.push_f32(pc.b_y); w.push_f32(pc.c_y); w.push_f32(pc.d_y); w.push_f32(pc.e_y)
+                            w.push_f32(pc.fz0); w.push_f32(pc.load_sens_x); w.push_f32(pc.load_sens_y)
+                            w.push_f32(pc.camber_deg); w.push_f32(pc.camber_thrust); w.push_f32(pc.pneumatic_trail)
+                            w.push_f32(pc.ambient_temp_c); w.push_f32(pc.initial_temp_c); w.push_f32(pc.optimal_temp_c)
+                            w.push_f32(pc.cold_sigma_c); w.push_f32(pc.hot_sigma_c)
+                            w.push_f32(pc.cold_grip_floor); w.push_f32(pc.hot_grip_floor)
+                            w.push_f32(pc.nominal_pressure_kpa); w.push_f32(pc.wear_rate); w.push_f32(pc.wear_grip_loss)
+                        }
+                    }
+                    match vc.track {
+                        .None => w.push_bool(false)
+                        .Some(tc) => {
+                            w.push_bool(true)
+                            w.push_f32(tc.track_width); w.push_f32(tc.sprocket_radius); w.push_f32(tc.track_inertia)
+                            w.push_f32(tc.pre_tension_n); w.push_f32(tc.tension_stiffness); w.push_f32(tc.load_sharing)
+                            w.push_f32(tc.skid_steer_gain); w.push_f32(tc.neutral_turn_gain); w.push_f32(tc.lateral_friction_scale)
+                            w.push_f32(tc.soil_cohesion_pa); w.push_f32(tc.soil_friction_tan)
+                            w.push_f32(tc.soil_kc); w.push_f32(tc.soil_kphi); w.push_f32(tc.soil_n)
+                            w.push_f32(tc.soil_shear_k); w.push_f32(tc.soil_softness)
+                        }
+                    }
+                    w.push_u32(rt.tire_thermal.len().to_u32())
+                    for ti in 0u64..rt.tire_thermal.len() {
+                        let th = rt.tire_thermal[ti]
+                        w.push_f32(th.surface_temp_c); w.push_f32(th.core_temp_c); w.push_f32(th.gas_temp_c)
+                        w.push_f32(th.pressure_kpa); w.push_f32(th.wear); w.push_f32(th.grip_scale)
+                        w.push_f32(th.aligning_torque); w.push_f32(th.camber_rad)
+                    }
+                    match rt.tracks {
+                        .None => w.push_bool(false)
+                        .Some(tr) => {
+                            w.push_bool(true)
+                            push_track_side(mut w, tr.left)
+                            push_track_side(mut w, tr.right)
+                            w.push_bool(tr.neutral_turning)
+                        }
+                    }
+                }
             }
         }
         w.buf
@@ -934,7 +1030,7 @@ impl pe_plugin.PluginState for VehiclesState {
         }
         r.pos = 4u64
         let ver = br_u32(bytes, mut r)?
-        if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_PULLED {
+        if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_PULLED && ver != SNAPSHOT_EXTENDED {
             fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported pe-vehicles snapshot version ${ver}" }
         }
         let tick = br_u32(bytes, mut r)?
@@ -1014,6 +1110,10 @@ impl pe_plugin.PluginState for VehiclesState {
                 owner: br_u32(bytes, mut r)?
                 hold: br_u32(bytes, mut r)?
                 controls: br_f32_4(bytes, mut r)?
+                tire_model: TIRE_MODEL_DEFAULT
+                drive_train: DRIVE_TRAIN_WHEELED
+                pacejka: .None
+                track: .None
             }
             let rt_ready = br_bool(bytes, mut r)?
             let rt_rack = br_f32(bytes, mut r)?
@@ -1048,7 +1148,7 @@ impl pe_plugin.PluginState for VehiclesState {
             let rt_ev = br_v4_vec(bytes, mut r, MAX_WHEELS)?
             let rt_seq = br_u32(bytes, mut r)?
             let rt_ast = br_f32_4(bytes, mut r)?
-            let rt_pull = if ver == SNAPSHOT_PULLED {
+            let rt_pull = if ver >= SNAPSHOT_PULLED {
                 [br_f32_3(bytes, mut r)?, br_f32_3(bytes, mut r)?]
             } else {
                 [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
@@ -1064,6 +1164,8 @@ impl pe_plugin.PluginState for VehiclesState {
                 acceleration: rt_acc, proper_g: rt_pg, rates: rt_rates, kinematics: rt_kin,
                 landing: rt_land, events: move rt_ev, sequence: rt_seq, assisted: rt_ast,
                 pull: rt_pull, foreseen: .None,
+                tire_thermal: Vec.new<TireThermal>(),
+                tracks: .None,
             }
 
             let ground: Option<GroundEntry> = if br_bool(bytes, mut r)? {
@@ -1215,6 +1317,53 @@ impl pe_plugin.PluginState for VehiclesState {
                     }
                 })
             } else { .None }
+
+            if ver == SNAPSHOT_EXTENDED {
+                vehicle.tire_model = br_u32(bytes, mut r)?
+                vehicle.drive_train = br_u32(bytes, mut r)?
+                if br_bool(bytes, mut r)? {
+                    vehicle.pacejka = .Some(PacejkaConfig {
+                        b_x: br_f32(bytes, mut r)?, c_x: br_f32(bytes, mut r)?, d_x: br_f32(bytes, mut r)?, e_x: br_f32(bytes, mut r)?,
+                        b_y: br_f32(bytes, mut r)?, c_y: br_f32(bytes, mut r)?, d_y: br_f32(bytes, mut r)?, e_y: br_f32(bytes, mut r)?,
+                        fz0: br_f32(bytes, mut r)?, load_sens_x: br_f32(bytes, mut r)?, load_sens_y: br_f32(bytes, mut r)?,
+                        camber_deg: br_f32(bytes, mut r)?, camber_thrust: br_f32(bytes, mut r)?, pneumatic_trail: br_f32(bytes, mut r)?,
+                        ambient_temp_c: br_f32(bytes, mut r)?, initial_temp_c: br_f32(bytes, mut r)?, optimal_temp_c: br_f32(bytes, mut r)?,
+                        cold_sigma_c: br_f32(bytes, mut r)?, hot_sigma_c: br_f32(bytes, mut r)?,
+                        cold_grip_floor: br_f32(bytes, mut r)?, hot_grip_floor: br_f32(bytes, mut r)?,
+                        nominal_pressure_kpa: br_f32(bytes, mut r)?, wear_rate: br_f32(bytes, mut r)?, wear_grip_loss: br_f32(bytes, mut r)?,
+                    })
+                }
+                if br_bool(bytes, mut r)? {
+                    vehicle.track = .Some(TrackConfig {
+                        track_width: br_f32(bytes, mut r)?, sprocket_radius: br_f32(bytes, mut r)?, track_inertia: br_f32(bytes, mut r)?,
+                        pre_tension_n: br_f32(bytes, mut r)?, tension_stiffness: br_f32(bytes, mut r)?, load_sharing: br_f32(bytes, mut r)?,
+                        skid_steer_gain: br_f32(bytes, mut r)?, neutral_turn_gain: br_f32(bytes, mut r)?, lateral_friction_scale: br_f32(bytes, mut r)?,
+                        soil_cohesion_pa: br_f32(bytes, mut r)?, soil_friction_tan: br_f32(bytes, mut r)?,
+                        soil_kc: br_f32(bytes, mut r)?, soil_kphi: br_f32(bytes, mut r)?, soil_n: br_f32(bytes, mut r)?,
+                        soil_shear_k: br_f32(bytes, mut r)?, soil_softness: br_f32(bytes, mut r)?,
+                    })
+                }
+                let th_len = br_u32(bytes, mut r)?.to_u64()
+                if th_len > MAX_WHEELS {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "tire_thermal vec exceeds limit in vehicles snapshot" }
+                }
+                let th_cap = if th_len < 4096u64 { th_len } else { 4096u64 }
+                let th_vec = Vec.with_capacity<TireThermal>(th_cap)
+                for _ti in 0u64..th_len {
+                    th_vec.push(TireThermal {
+                        surface_temp_c: br_f32(bytes, mut r)?, core_temp_c: br_f32(bytes, mut r)?, gas_temp_c: br_f32(bytes, mut r)?,
+                        pressure_kpa: br_f32(bytes, mut r)?, wear: br_f32(bytes, mut r)?, grip_scale: br_f32(bytes, mut r)?,
+                        aligning_torque: br_f32(bytes, mut r)?, camber_rad: br_f32(bytes, mut r)?,
+                    })
+                }
+                runtime.tire_thermal = move th_vec
+                if br_bool(bytes, mut r)? {
+                    let ls = br_track_side(bytes, mut r)?
+                    let rs = br_track_side(bytes, mut r)?
+                    let nt = br_bool(bytes, mut r)?
+                    runtime.tracks = .Some(TrackRuntime { left: ls, right: rs, neutral_turning: nt })
+                }
+            }
 
             let entry = VehicleEntry {
                 vehicle: move vehicle, runtime: move runtime,
@@ -1434,98 +1583,22 @@ priv fn step_vehicle_pre(
 }
 
 // ============================================================================
-// Venom v3 `SimPool.par_chunks_mut` Multi-Vehicle Fleet Parallel Kernel
+// Venom `SimPool.par_chunks_mut` Demand-Grown Multi-Vehicle Fleet Parallel Kernel
 // ============================================================================
 
-/// Fixed-size `Copy` (`std.Portable`) vehicle slot for zero-unsafe parallel fleet stepping via
-/// `std.sync.SimPool.par_chunks_mut`. Supports standard wheeled fleet vehicles (<= 12 wheels,
-/// no dynamic road interaction, no `Parts`/`Mass`, no custom volume list) with **100% bit-exact**
-/// parity against serial `step_vehicle_pre` across 1/2/4/8 threads!
-@derive(Copy)
-pub struct PortableFleetSlot {
-    // --- Body snapshot + mass frame ---
-    pub translation: pe_math.Vec3
-    pub rotation: [f32; 4]
-    pub velocity: pe_math.Vec3
-    pub angular_velocity: pe_math.Vec3
-    pub mass: f32
-    pub gravity_scale: f32
-    pub layer: u32
-    pub mask: u32
+/// Demand-grown non-`Copy` vehicle slot for zero-unsafe parallel fleet stepping via
+/// `std.sync.SimPool.par_chunks_mut`. Supports arbitrary wheel counts (16-wheel trucks,
+/// multi-roadwheel tanks, >128-wheel fleets), Pacejka thermal tires, and caterpillar treads
+/// with **100% bit-exact** parity against serial `step_vehicle_pre` across 1/2/4/8 threads!
+pub struct FleetSlot {
+    pub id: str
+    pub entry: VehicleEntry
+    pub body: BodySnapshot
     pub mass_frame: MassFrameData
-
-    // --- Vehicle config (<= 12 wheels) ---
-    pub count: u32
-    pub sweep: bool
-    pub v_mask: u32
-    pub mounts: [[f32; 4]; 12]
-    pub struts: [[f32; 4]; 12]
-    pub rubber: [[f32; 4]; 12]
-    pub roles: [[f32; 4]; 12]
-    pub anti_roll: [f32; 6]
-    pub rebound: f32
-    pub bump_stop: f32
-    pub steer_limit: f32
-    pub steer_rate: f32
-    pub speed_fade: f32
-    pub ackermann: f32
-    pub motor_torque: f32
-    pub power_kw: f32
-    pub reduction: f32
-    pub efficiency: f32
-    pub rpm_limit: f32
-    pub coupling: f32
-    pub brake_torque: f32
-    pub park_torque: f32
-    pub traction: f32
-    pub abs: f32
-    pub stability: f32
-    pub terrain: [f32; 2]
-    pub wet_loss: f32
-    pub aero: [f32; 2]
-    pub owner: u32
-    pub hold: u32
-    pub controls: [f32; 4]
-
-    // --- Vehicle runtime in/out ---
-    pub ready: bool
-    pub rack: f32
-    pub contacts: u32
-    pub speed: f32
-    pub lateral_speed: f32
-    pub yaw_rate: f32
-    pub motor_rpm: f32
-    pub drive_kw: f32
-    pub downforce: f32
-    pub drag: [f32; 3]
-    pub wheels: [[f32; 4]; 12]
-    pub forces: [[f32; 4]; 12]
-    pub slip: [[f32; 4]; 12]
-    pub torques: [[f32; 4]; 12]
-    pub points: [[f32; 3]; 12]
-    pub normals: [[f32; 3]; 12]
-    pub support: [u32; 12]
-    pub material: [u32; 12]
-    pub contact_speed: [[f32; 3]; 12]
-    pub pending_owner: u32
-    pub handover_tick: u32
-    pub input_tick: u32
-    pub tick: u32
-    pub previous: [f32; 4]
-    pub landing: [f32; 4]
-    pub assisted: [f32; 4]
-    pub pull: [[f32; 3]; 2]
-    pub foreseen: [[f32; 3]; 2]
-
-    // --- Emitted events (at most 16 per single tick) ---
-    pub new_event_count: u32
-    pub new_events: [[u32; 3]; 16] // [kind, part, tick]
-
-    // --- Output forces applied back to physics in canonical sorted order ---
     pub aero_force: pe_math.Vec3
-    pub wheel_force_count: u32
-    pub wheel_forces: [pe_math.Vec3; 12]
-    pub wheel_points: [pe_math.Vec3; 12]
+    pub wrench: ArcadeWrench
+    pub wheel_forces: Vec<pe_math.Vec3>
+    pub wheel_points: Vec<pe_math.Vec3>
     pub ok: bool
 }
 
@@ -1534,12 +1607,10 @@ priv fn can_run_parallel_fleet(s: VehiclesState) -> bool {
     if !s.roads.is_empty() || !s.config.surfaces.is_empty() || !s.stage.volumes.is_empty() { return false }
     if s.water.active || s.stage.terrain.water != .Dry { return false }
     if s.physics.entries.len() != s.vehicles.len() { return false }
-    // Ensure every vehicle is a standard <=12-wheel fixed-electric vehicle without Ground/Drive/Parts/Mass
+    // Ensure every vehicle is an independent dynamic chassis without Ground/Drive/Parts/Mass cross-body deps
     for i in 0u64..s.vehicles.len() {
         if s.vehicles.key_at(i) is .Some(id) && s.vehicles.val_at_view(i) is .Some(e) {
-            if e.vehicle.count > 12u32 || e.ground.is_some() || e.drive.is_some()
-                || e.parts.is_some() || e.mass.is_some()
-            {
+            if e.ground.is_some() || e.drive.is_some() || e.parts.is_some() || e.mass.is_some() {
                 return false
             }
             let .Some(b) = s.physics.body_snapshot(id.to_owned()) else { return false }
@@ -1549,121 +1620,32 @@ priv fn can_run_parallel_fleet(s: VehiclesState) -> bool {
     true
 }
 
-priv fn PortableFleetSlot.pack(e: VehicleEntry, b: BodySnapshot, mf: MassFrameData) -> PortableFleetSlot {
-    let m: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let st: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let rb: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let rl: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let ar: [f32; 6] = [4500.0f32; 6]
-    let wh: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let fo: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let sl: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let tq: [[f32; 4]; 12] = [[0.0f32; 4]; 12]
-    let pt: [[f32; 3]; 12] = [[0.0f32; 3]; 12]
-    let nm: [[f32; 3]; 12] = [[0.0f32; 3]; 12]
-    let sp: [u32; 12] = [0u32; 12]
-    let mt: [u32; 12] = [0u32; 12]
-    let cs: [[f32; 3]; 12] = [[0.0f32; 3]; 12]
-    for i in 0u64..12u64 {
-        if i < e.vehicle.mounts.len() { m[i] = e.vehicle.mounts[i] }
-        if i < e.vehicle.struts.len() { st[i] = e.vehicle.struts[i] }
-        if i < e.vehicle.rubber.len() { rb[i] = e.vehicle.rubber[i] }
-        if i < e.vehicle.roles.len() { rl[i] = e.vehicle.roles[i] }
-        if i < e.runtime.wheels.len() { wh[i] = e.runtime.wheels[i] }
-        if i < e.runtime.forces.len() { fo[i] = e.runtime.forces[i] }
-        if i < e.runtime.slip.len() { sl[i] = e.runtime.slip[i] }
-        if i < e.runtime.torques.len() { tq[i] = e.runtime.torques[i] }
-        if i < e.runtime.points.len() { pt[i] = e.runtime.points[i] }
-        if i < e.runtime.normals.len() { nm[i] = e.runtime.normals[i] }
-        if i < e.runtime.support.len() { sp[i] = e.runtime.support[i] }
-        if i < e.runtime.material.len() { mt[i] = e.runtime.material[i] }
-        if i < e.runtime.contact_speed.len() { cs[i] = e.runtime.contact_speed[i] }
-    }
-    for i in 0u64..6u64 { if i < e.vehicle.anti_roll.len() { ar[i] = e.vehicle.anti_roll[i] } }
-    PortableFleetSlot {
-        translation: b.translation, rotation: b.rotation, velocity: b.velocity,
-        angular_velocity: b.angular_velocity, mass: b.mass, gravity_scale: b.gravity_scale,
-        layer: b.layer, mask: b.mask, mass_frame: mf,
-        count: e.vehicle.count, sweep: e.vehicle.sweep, v_mask: e.vehicle.mask,
-        mounts: m, struts: st, rubber: rb, roles: rl, anti_roll: ar,
-        rebound: e.vehicle.rebound, bump_stop: e.vehicle.bump_stop,
-        steer_limit: e.vehicle.steer_limit, steer_rate: e.vehicle.steer_rate,
-        speed_fade: e.vehicle.speed_fade, ackermann: e.vehicle.ackermann,
-        motor_torque: e.vehicle.motor_torque, power_kw: e.vehicle.power_kw,
-        reduction: e.vehicle.reduction, efficiency: e.vehicle.efficiency,
-        rpm_limit: e.vehicle.rpm_limit, coupling: e.vehicle.coupling,
-        brake_torque: e.vehicle.brake_torque, park_torque: e.vehicle.park_torque,
-        traction: e.vehicle.traction, abs: e.vehicle.abs, stability: e.vehicle.stability,
-        terrain: e.vehicle.terrain, wet_loss: e.vehicle.wet_loss, aero: e.vehicle.aero,
-        owner: e.vehicle.owner, hold: e.vehicle.hold, controls: e.vehicle.controls,
-        ready: e.runtime.ready, rack: e.runtime.rack, contacts: e.runtime.contacts,
-        speed: e.runtime.speed, lateral_speed: e.runtime.lateral_speed, yaw_rate: e.runtime.yaw_rate,
-        motor_rpm: e.runtime.motor_rpm, drive_kw: e.runtime.drive_kw, downforce: e.runtime.downforce,
-        drag: e.runtime.drag, wheels: wh, forces: fo, slip: sl, torques: tq,
-        points: pt, normals: nm, support: sp, material: mt, contact_speed: cs,
-        pending_owner: e.runtime.pending_owner, handover_tick: e.runtime.handover_tick,
-        input_tick: e.runtime.input_tick, tick: e.runtime.tick, previous: e.runtime.previous,
-        landing: e.runtime.landing, assisted: e.runtime.assisted, pull: e.runtime.pull,
-        foreseen: [[0.0f32; 3]; 2],
-        new_event_count: 0u32, new_events: [[0u32; 3]; 16],
-        aero_force: pe_math.Vec3.zero(), wheel_force_count: 0u32,
-        wheel_forces: [pe_math.Vec3.zero(); 12], wheel_points: [pe_math.Vec3.zero(); 12],
-        ok: true,
+priv fn FleetSlot.new(id: str, move entry: VehicleEntry, move body: BodySnapshot, mass_frame: MassFrameData) -> FleetSlot {
+    let wc = entry.vehicle.count.to_u64()
+    FleetSlot {
+        id: id.clone()
+        entry: move entry
+        body: move body
+        mass_frame
+        aero_force: pe_math.Vec3.zero()
+        wrench: ArcadeWrench.none()
+        wheel_forces: Vec.with_capacity<pe_math.Vec3>(wc)
+        wheel_points: Vec.with_capacity<pe_math.Vec3>(wc)
+        ok: true
     }
 }
 
 /// Bit-exact parallel per-slot execution invoked inside `std.sync.SimPool.par_chunks_mut`.
 @deterministic
-priv fn PortableFleetSlot.step_in_place(
-    mut s: PortableFleetSlot,
+priv fn FleetSlot.step_in_place(
+    mut s: FleetSlot,
     frame: StepFrame,
     terrain: TerrainView,
     weather: WeatherView,
     atmo: UniformAtmoField,
     wind_cfg: WindCouplingConfig,
 ) {
-    // Reconstruct standalone local VehicleEntry + single-body physics & stage, execute exact math!
-    let vc = VehicleComponent.default()
-    vc.count = s.count; vc.sweep = s.sweep; vc.mask = s.v_mask
-    for i in 0u64..12u64 {
-        vc.mounts[i] = s.mounts[i]; vc.struts[i] = s.struts[i]
-        vc.rubber[i] = s.rubber[i]; vc.roles[i] = s.roles[i]
-    }
-    for i in 0u64..6u64 { vc.anti_roll[i] = s.anti_roll[i] }
-    vc.rebound = s.rebound; vc.bump_stop = s.bump_stop; vc.steer_limit = s.steer_limit
-    vc.steer_rate = s.steer_rate; vc.speed_fade = s.speed_fade; vc.ackermann = s.ackermann
-    vc.motor_torque = s.motor_torque; vc.power_kw = s.power_kw; vc.reduction = s.reduction
-    vc.efficiency = s.efficiency; vc.rpm_limit = s.rpm_limit; vc.coupling = s.coupling
-    vc.brake_torque = s.brake_torque; vc.park_torque = s.park_torque; vc.traction = s.traction
-    vc.abs = s.abs; vc.stability = s.stability; vc.terrain = s.terrain
-    vc.wet_loss = s.wet_loss; vc.aero = s.aero; vc.owner = s.owner; vc.hold = s.hold
-    vc.controls = s.controls
-
-    let entry = VehicleEntry.new(move vc, .None, .None, .None, .None)
-    entry.runtime.ready = s.ready; entry.runtime.rack = s.rack; entry.runtime.contacts = s.contacts
-    entry.runtime.speed = s.speed; entry.runtime.lateral_speed = s.lateral_speed; entry.runtime.yaw_rate = s.yaw_rate
-    entry.runtime.motor_rpm = s.motor_rpm; entry.runtime.drive_kw = s.drive_kw; entry.runtime.downforce = s.downforce
-    entry.runtime.drag = s.drag
-    for i in 0u64..12u64 {
-        entry.runtime.wheels[i] = s.wheels[i]; entry.runtime.forces[i] = s.forces[i]
-        entry.runtime.slip[i] = s.slip[i]; entry.runtime.torques[i] = s.torques[i]
-        entry.runtime.points[i] = s.points[i]; entry.runtime.normals[i] = s.normals[i]
-        entry.runtime.support[i] = s.support[i]; entry.runtime.material[i] = s.material[i]
-        entry.runtime.contact_speed[i] = s.contact_speed[i]
-    }
-    entry.runtime.pending_owner = s.pending_owner; entry.runtime.handover_tick = s.handover_tick
-    entry.runtime.input_tick = s.input_tick; entry.runtime.tick = s.tick
-    entry.runtime.previous = s.previous; entry.runtime.landing = s.landing
-    entry.runtime.assisted = s.assisted; entry.runtime.pull = s.pull
-
-    let body = BodySnapshot {
-        id: "_slot", kind: .Dynamic, enabled: true, sensor: false,
-        layer: s.layer, mask: s.mask, terrain: true,
-        translation: s.translation, rotation: s.rotation,
-        velocity: s.velocity, angular_velocity: s.angular_velocity,
-        mass: s.mass, axis_inertia: s.mass_frame.inertia,
-        gravity_scale: s.gravity_scale, friction: 0.6f32, buoyancy: 0.0f32,
-    }
+    s.entry.ensure_len()
     let stage = StageView {
         terrain, water_y: 0.0f32, weather, volumes: Vec.new<AtmoVolumeView>(), terrain_surface: .None,
     }
@@ -1675,59 +1657,60 @@ priv fn PortableFleetSlot.step_in_place(
     let empty_phys = VehiclePhysicsWorld.new()
     let empty_roads = pe_codec.SortedMap.new<RoadComponent>()
 
-    advance_owner(mut entry, frame.tick)
-    let count = entry.vehicle.count.to_u64()
+    advance_owner(mut s.entry, frame.tick)
+    let count = s.entry.vehicle.count.to_u64()
     let ground = GroundView.from_entry(.None, count, frame.tick)
     let roles = Vec.with_capacity<[f32; 4]>(count)
-    for i in 0u64..count { roles.push(entry.vehicle.roles[i]) }
-    if !ground.valid(count) || (try entry.vehicle.validate()).is_err() {
+    for i in 0u64..count { roles.push(s.entry.vehicle.roles[i]) }
+    if !ground.valid(count) || (try s.entry.vehicle.validate()).is_err() {
         s.ok = false
         return
     }
-    let car = Motion.at_frame(body.translation, body.rotation, body.velocity, body.angular_velocity, true, s.mass_frame)
+    let car = Motion.at_frame(s.body.translation, s.body.rotation, s.body.velocity, s.body.angular_velocity, true, s.mass_frame)
     let out = StepReport.for_count(count)
     out.speed = -car.v.dot(car.axes.z_axis())
     out.lateral = car.v.dot(car.axes.x_axis())
     out.yaw = car.w.dot(car.axes.y_axis())
-    let fade = entry.vehicle.speed_fade
+    let fade = s.entry.vehicle.speed_fade
     let scale = if fade > 0.0f32 {
         let ratio = out.speed / fade
         1.0f32 / sqrt_f32(1.0f32 + ratio * ratio)
     } else { 1.0f32 }
-    out.rack = approach(entry.runtime.rack, entry.vehicle.controls[1u64] * entry.vehicle.steer_limit * scale, entry.vehicle.steer_rate * frame.dt)
+    out.rack = approach(s.entry.runtime.rack, s.entry.vehicle.controls[1u64] * s.entry.vehicle.steer_limit * scale, s.entry.vehicle.steer_rate * frame.dt)
 
-    let aero_point = body.translation
+    let aero_point = s.body.translation
     let (atmo_wind, body_wet) = sample_atmosphere(frame.tick, stage, atmo, cfg, aero_point)
     let (wheels, roads, _wd) = contact_probe(
         empty_phys, stage, atmo, UniformWaterField.none(), cfg, empty_roads,
-        body, car, entry, ground, roles.view_of(), frame, mut out, body_wet,
+        s.body, car, s.entry, ground, roles.view_of(), frame, mut out, body_wet,
     )
 
     let velocity = car.at(aero_point).sub(atmo_wind)
     let air_speed = sqrt_f32(velocity.length_squared())
-    let drag_k = f32_min(0.6125f32 * entry.vehicle.aero[0u64] * air_speed, 0.9f32 * body.mass / frame.dt)
+    let drag_k = f32_min(0.6125f32 * s.entry.vehicle.aero[0u64] * air_speed, 0.9f32 * s.body.mass / frame.dt)
     let drag = velocity.neg().scale(drag_k)
     let local = car.axes.local(velocity)
-    let max_drag = f32_min(0.9f32 * body.mass * air_speed / frame.dt, 5.0e7f32)
+    let max_drag = f32_min(0.9f32 * s.body.mass * air_speed / frame.dt, 5.0e7f32)
     let drag_mag = sqrt_f32(drag.length_squared())
     if drag_mag > max_drag && drag_mag > 0.0f32 { drag = drag.scale(max_drag / drag_mag) }
     out.drag = drag.to_array()
-    out.downforce = f32_min(0.6125f32 * entry.vehicle.aero[1u64] * local.z * local.z, 20.0f32 * body.mass)
+    out.downforce = f32_min(0.6125f32 * s.entry.vehicle.aero[1u64] * local.z * local.z, 20.0f32 * s.body.mass)
     let aero = drag.sub(car.axes.y_axis().scale(out.downforce))
     s.aero_force = aero
 
-    car.v = car.v.add(frame.gravity.scale(body.gravity_scale).add(aero.scale(car.inv_mass)).scale(frame.dt))
-    let push = pe_math.Vec3.from_array(entry.runtime.pull[0u64])
-    let turn = pe_math.Vec3.from_array(entry.runtime.pull[1u64])
+    car.v = car.v.add(frame.gravity.scale(s.body.gravity_scale).add(aero.scale(car.inv_mass)).scale(frame.dt))
+    let push = pe_math.Vec3.from_array(s.entry.runtime.pull[0u64])
+    let turn = pe_math.Vec3.from_array(s.entry.runtime.pull[1u64])
     car.v = car.v.add(push)
     car.w = car.w.add(turn)
 
+    s.wrench = ArcadeWrench.none()
     if count > 0u64 {
-        let _ = tires_solve(
+        s.wrench = tires_solve(
             mut car,
             mut wheels.items.slice_mut(0u64, count),
             mut roads.items.slice_mut(0u64, roads.len()),
-            mut entry,
+            mut s.entry,
             ground,
             roles.view_of(),
             frame,
@@ -1735,74 +1718,19 @@ priv fn PortableFleetSlot.step_in_place(
         )
     }
 
-    let wfc = 0u64
+    s.wheel_forces.clear()
+    s.wheel_points.clear()
     for i in 0u64..count {
         let wh = wheels[i]
         if wh.load <= 0.0f32 { continue }
         let tangent = wh.fwd.scale(wh.jx / frame.dt).add(wh.right.scale(wh.jy / frame.dt))
-        s.wheel_forces[wfc] = wh.normal.scale(wh.load).add(tangent)
-        s.wheel_points[wfc] = wh.point
-        wfc += 1u64
+        s.wheel_forces.push(wh.normal.scale(wh.load).add(tangent))
+        s.wheel_points.push(wh.point)
     }
-    s.wheel_force_count = wfc.to_u32()
 
-    signals_pre(mut entry, body, frame, out, ground.ids.view_of())
-    out.store_into(mut entry)
-
-    s.owner = entry.vehicle.owner
-    s.controls = entry.vehicle.controls
-    s.ready = entry.runtime.ready; s.rack = entry.runtime.rack; s.contacts = entry.runtime.contacts
-    s.speed = entry.runtime.speed; s.lateral_speed = entry.runtime.lateral_speed; s.yaw_rate = entry.runtime.yaw_rate
-    s.motor_rpm = entry.runtime.motor_rpm; s.drive_kw = entry.runtime.drive_kw
-    s.downforce = entry.runtime.downforce; s.drag = entry.runtime.drag
-    for i in 0u64..12u64 {
-        s.wheels[i] = entry.runtime.wheels[i]; s.forces[i] = entry.runtime.forces[i]
-        s.slip[i] = entry.runtime.slip[i]; s.torques[i] = entry.runtime.torques[i]
-        s.points[i] = entry.runtime.points[i]; s.normals[i] = entry.runtime.normals[i]
-        s.support[i] = entry.runtime.support[i]; s.material[i] = entry.runtime.material[i]
-        s.contact_speed[i] = entry.runtime.contact_speed[i]
-    }
-    s.pending_owner = entry.runtime.pending_owner; s.handover_tick = entry.runtime.handover_tick
-    s.tick = entry.runtime.tick; s.previous = entry.runtime.previous
-    s.landing = entry.runtime.landing; s.assisted = entry.runtime.assisted
-    s.foreseen = [car.v.sub(push).to_array(), car.w.sub(turn).to_array()]
-    let nev = if entry.runtime.events.len() < 16u64 { entry.runtime.events.len() } else { 16u64 }
-    s.new_event_count = nev.to_u32()
-    for i in 0u64..nev {
-        let ev = entry.runtime.events[i]
-        s.new_events[i] = [ev[1u64].to_u32(), ev[2u64].to_u32(), ev[3u64].to_u32()]
-    }
-}
-
-priv fn PortableFleetSlot.write_back(s: PortableFleetSlot, mut entry: VehicleEntry, id: str, mut physics: VehiclePhysicsWorld) fails { VehiclesError } {
-    entry.vehicle.owner = s.owner
-    entry.vehicle.controls = s.controls
-    entry.runtime.ready = s.ready; entry.runtime.rack = s.rack; entry.runtime.contacts = s.contacts
-    entry.runtime.speed = s.speed; entry.runtime.lateral_speed = s.lateral_speed; entry.runtime.yaw_rate = s.yaw_rate
-    entry.runtime.motor_rpm = s.motor_rpm; entry.runtime.drive_kw = s.drive_kw
-    entry.runtime.downforce = s.downforce; entry.runtime.drag = s.drag
-    for i in 0u64..12u64 {
-        entry.runtime.wheels[i] = s.wheels[i]; entry.runtime.forces[i] = s.forces[i]
-        entry.runtime.slip[i] = s.slip[i]; entry.runtime.torques[i] = s.torques[i]
-        entry.runtime.points[i] = s.points[i]; entry.runtime.normals[i] = s.normals[i]
-        entry.runtime.support[i] = s.support[i]; entry.runtime.material[i] = s.material[i]
-        entry.runtime.contact_speed[i] = s.contact_speed[i]
-    }
-    entry.runtime.pending_owner = s.pending_owner; entry.runtime.handover_tick = s.handover_tick
-    entry.runtime.tick = s.tick; entry.runtime.previous = s.previous
-    entry.runtime.landing = s.landing; entry.runtime.assisted = s.assisted
-    entry.runtime.foreseen = .Some(s.foreseen)
-    for i in 0u64..s.new_event_count.to_u64() {
-        let ev = s.new_events[i]
-        push_event(mut entry, ev[0u64], ev[1u64], ev[2u64])
-    }
-    physics.apply(id, BodyAction.Force { v: s.aero_force.to_array() })?
-    for i in 0u64..s.wheel_force_count.to_u64() {
-        physics.apply(id, BodyAction.ForceAt {
-            force: s.wheel_forces[i].to_array()
-            point: s.wheel_points[i].to_array()
-        })?
-    }
+    signals_pre(mut s.entry, s.body, frame, out, ground.ids.view_of())
+    out.store_into(mut s.entry)
+    s.entry.runtime.foreseen = .Some([car.v.sub(push).to_array(), car.w.sub(turn).to_array()])
 }
 
 // ============================================================================
@@ -1819,36 +1747,53 @@ pub fn VehiclesState.step_pre_physics(mut s: VehiclesState, tick: u32, dt: f32) 
 
     if can_run_parallel_fleet(s) {
         let n = ids.len()
-        let slots = Vec.with_capacity<PortableFleetSlot>(n)
+        let slots = Vec.with_capacity<FleetSlot>(n)
         for i in 0u64..n {
             let id = ids[i]
-            if s.vehicles.get_view(id) is .Some(e) {
-                let .Some(b) = s.physics.body_snapshot(id) else { fail veh_err("missing body ${id}") }
-                let .Some(mf) = s.physics.mass_frame(id) else { fail veh_err("missing mass frame ${id}") }
-                slots.push(PortableFleetSlot.pack(e, b, mf))
-            }
+            let .Some(b) = s.physics.body_snapshot(id) else { fail veh_err("missing body ${id}") }
+            let .Some(mf) = s.physics.mass_frame(id) else { fail veh_err("missing mass frame ${id}") }
+            let .Some(entry) = s.vehicles.remove(id) else { fail veh_err("missing vehicle ${id}") }
+            slots.push(FleetSlot.new(id, move entry, move b, mf))
         }
         let terrain = s.stage.terrain
         let weather = s.stage.weather
         let atmo = s.atmo
         let wind_cfg = s.config.wind_coupling
-        std.sync.SimPool.par_chunks_mut<PortableFleetSlot>(
+        std.sync.SimPool.par_chunks_mut<FleetSlot>(
             mut slots.items.slice_mut(0u64, n),
             1u64,
             |_idx, mut chunk| {
-                let sl = chunk[0u64]
-                sl.step_in_place(frame, terrain, weather, atmo, wind_cfg)
-                chunk[0u64] = sl
+                chunk[0u64].step_in_place(frame, terrain, weather, atmo, wind_cfg)
             },
         )
-        for i in 0u64..n {
-            if !slots[i].ok { fail veh_err("vehicles(11): invalid vehicle configuration on ${ids[i]}") }
-            let id = ids[i]
-            if s.vehicles.remove(id) is .Some(entry) {
-                slots[i].write_back(mut entry, id, mut s.physics)?
-                let _ = s.vehicles.insert(id.clone(), move entry)
+        let first_err: Option<str> = .None
+        for slot in move slots {
+            let ok = slot.ok
+            let id = move slot.id
+            let aero_force = slot.aero_force
+            let wrench = slot.wrench
+            let wf = move slot.wheel_forces
+            let wp = move slot.wheel_points
+            let _ = s.vehicles.insert(id.clone(), move slot.entry)
+            if !ok && first_err.is_none() {
+                first_err = .Some("vehicles(11): invalid vehicle configuration on ${id}")
+            } else if ok && first_err.is_none() {
+                s.physics.apply(id, BodyAction.Force { v: aero_force.to_array() })?
+                if wrench.has_force {
+                    s.physics.apply(id, BodyAction.Force { v: wrench.force.to_array() })?
+                }
+                if wrench.has_torque {
+                    s.physics.apply(id, BodyAction.Torque { v: wrench.torque.to_array() })?
+                }
+                for k in 0u64..wf.len() {
+                    s.physics.apply(id, BodyAction.ForceAt {
+                        force: wf[k].to_array()
+                        point: wp[k].to_array()
+                    })?
+                }
             }
         }
+        if first_err is .Some(msg) { fail veh_err(msg) }
         s.sync_world_anchor()
         return
     }
@@ -2302,6 +2247,8 @@ priv fn exec_owned_command(mut entry: VehicleEntry, method: str, args: std.json.
         entry.vehicle.controls = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
         entry.runtime.rack = 0.0f32
         entry.runtime.ready = false
+        entry.runtime.tire_thermal.clear()
+        entry.runtime.tracks = .None
         parts_reset(mut entry)
         power_reset(mut entry)
         let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)

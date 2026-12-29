@@ -700,6 +700,10 @@ pub struct VehicleComponent {
     pub owner: u32
     pub hold: u32
     pub controls: [f32; 4]
+    pub tire_model: u32
+    pub drive_train: u32
+    pub pacejka: Option<PacejkaConfig>
+    pub track: Option<TrackConfig>
 }
 
 pub fn VehicleComponent.default() -> VehicleComponent {
@@ -735,6 +739,10 @@ pub fn VehicleComponent.default() -> VehicleComponent {
         owner: 1u32
         hold: 0u32
         controls: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        tire_model: TIRE_MODEL_DEFAULT
+        drive_train: DRIVE_TRAIN_WHEELED
+        pacejka: .None
+        track: .None
     }
 }
 
@@ -751,19 +759,37 @@ pub fn VehicleComponent.clone_comp(c: VehicleComponent) -> VehicleComponent {
         brake_torque: c.brake_torque, park_torque: c.park_torque, traction: c.traction,
         abs: c.abs, stability: c.stability, terrain: c.terrain, wet_loss: c.wet_loss,
         aero: c.aero, owner: c.owner, hold: c.hold, controls: c.controls,
+        tire_model: c.tire_model, drive_train: c.drive_train,
+        pacejka: match c.pacejka { .Some(p) => .Some(p.clone_cfg()), .None => .None },
+        track: match c.track { .Some(t) => .Some(t.clone_cfg()), .None => .None },
     }
 }
 
 pub fn VehicleComponent.ensure_len(mut c: VehicleComponent) {
     let cnt = c.count.to_u64()
     let n = if cnt > DEFAULT_SLOTS { cnt } else { DEFAULT_SLOTS }
-    while c.mounts.len() < n { c.mounts.push(default_mount_at(c.mounts.len())) }
-    while c.struts.len() < n { c.struts.push([0.48f32, 0.27f32, 36500.0f32, 3200.0f32]) }
-    while c.rubber.len() < n { c.rubber.push([1.45f32, 1.13f32, 14.0f32, 17.0f32]) }
-    while c.roles.len() < n { c.roles.push([0.0f32, 1.0f32, 0.68f32, 1.0f32]) }
+    if c.mounts.len() < n {
+        c.mounts.reserve(n - c.mounts.len())
+        while c.mounts.len() < n { c.mounts.push(default_mount_at(c.mounts.len())) }
+    }
+    if c.struts.len() < n {
+        c.struts.reserve(n - c.struts.len())
+        while c.struts.len() < n { c.struts.push([0.48f32, 0.27f32, 36500.0f32, 3200.0f32]) }
+    }
+    if c.rubber.len() < n {
+        c.rubber.reserve(n - c.rubber.len())
+        while c.rubber.len() < n { c.rubber.push([1.45f32, 1.13f32, 14.0f32, 17.0f32]) }
+    }
+    if c.roles.len() < n {
+        c.roles.reserve(n - c.roles.len())
+        while c.roles.len() < n { c.roles.push([0.0f32, 1.0f32, 0.68f32, 1.0f32]) }
+    }
     let raw_ax = (cnt + 1u64) / 2u64
     let axles = if raw_ax > DEFAULT_AXLES { raw_ax } else { DEFAULT_AXLES }
-    while c.anti_roll.len() < axles { c.anti_roll.push(4500.0f32) }
+    if c.anti_roll.len() < axles {
+        c.anti_roll.reserve(axles - c.anti_roll.len())
+        while c.anti_roll.len() < axles { c.anti_roll.push(4500.0f32) }
+    }
 }
 
 pub fn VehicleComponent.validate(c: VehicleComponent) fails { VehiclesError } {
@@ -830,6 +856,14 @@ pub fn VehicleComponent.validate(c: VehicleComponent) fails { VehiclesError } {
             fail veh_err("vehicles.Vehicle.roles[${i}] out of [-4, 4]")
         }
     }
+    if c.tire_model > TIRE_MODEL_PACEJKA {
+        fail veh_err("vehicles.Vehicle.tireModel must be \"default\" or \"pacejka\"")
+    }
+    if c.drive_train > DRIVE_TRAIN_TRACKED {
+        fail veh_err("vehicles.Vehicle.driveTrain must be \"wheeled\" or \"tracked\"")
+    }
+    if c.pacejka is .Some(p) { p.validate()? }
+    if c.track is .Some(t) { t.validate()? }
 }
 
 pub fn VehicleComponent.from_json(v: std.json.Value) -> VehicleComponent fails { VehiclesError } {
@@ -839,6 +873,7 @@ pub fn VehicleComponent.from_json(v: std.json.Value) -> VehicleComponent fails {
         "motorTorque", "powerKW", "reduction", "efficiency", "rpmLimit", "coupling",
         "brakeTorque", "parkTorque", "traction", "abs", "stability", "terrain",
         "wetLoss", "aero", "owner", "hold", "controls",
+        "tireModel", "driveTrain", "pacejka", "track",
     ], "vehicles.Vehicle")?
     let c = VehicleComponent.default()
     if jget(v, "count") is .Some(x) { c.count = parse_u32_field(x, "count")? }
@@ -872,6 +907,28 @@ pub fn VehicleComponent.from_json(v: std.json.Value) -> VehicleComponent fails {
     if jget(v, "owner") is .Some(x) { c.owner = parse_u32_field(x, "owner")? }
     if jget(v, "hold") is .Some(x) { c.hold = parse_u32_field(x, "hold")? }
     if jget(v, "controls") is .Some(x) { c.controls = parse_vec4(x, "controls")? }
+    if jget(v, "tireModel") is .Some(x) {
+        if !j_is_null(x) {
+            let .Some(tm) = j_as_str(x) else { fail veh_err("tireModel: expected string") }
+            if tm == "default" || tm == "brush" || tm == "legacy" { c.tire_model = TIRE_MODEL_DEFAULT }
+            else if tm == "pacejka" { c.tire_model = TIRE_MODEL_PACEJKA }
+            else { fail veh_err("tireModel: unknown model `${tm}` (expected \"default\" or \"pacejka\")") }
+        }
+    }
+    if jget(v, "driveTrain") is .Some(x) {
+        if !j_is_null(x) {
+            let .Some(dt_s) = j_as_str(x) else { fail veh_err("driveTrain: expected string") }
+            if dt_s == "wheeled" || dt_s == "default" { c.drive_train = DRIVE_TRAIN_WHEELED }
+            else if dt_s == "tracked" { c.drive_train = DRIVE_TRAIN_TRACKED }
+            else { fail veh_err("driveTrain: unknown driveTrain `${dt_s}` (expected \"wheeled\" or \"tracked\")") }
+        }
+    }
+    if jget(v, "pacejka") is .Some(x) {
+        if !j_is_null(x) { c.pacejka = .Some(PacejkaConfig.from_json(x)?) }
+    }
+    if jget(v, "track") is .Some(x) {
+        if !j_is_null(x) { c.track = .Some(TrackConfig.from_json(x)?) }
+    }
     c
 }
 
@@ -886,12 +943,14 @@ pub fn VehicleComponent.to_json_norm0(c: VehicleComponent) -> std.json.Value {
     o.put("controls", jvec4_norm0(c.controls))
     o.put("count", ju32(c.count))
     o.put("coupling", jf32_norm0(c.coupling))
+    if c.drive_train == DRIVE_TRAIN_TRACKED { o.put("driveTrain", jstr("tracked")) }
     o.put("efficiency", jf32_norm0(c.efficiency))
     o.put("hold", ju32(c.hold))
     o.put("mask", ju32(c.mask))
     o.put("motorTorque", jf32_norm0(c.motor_torque))
     o.put("mounts", jvec4_slice_norm0(c.mounts.view_of()))
     o.put("owner", ju32(c.owner))
+    if c.pacejka is .Some(p) { o.put("pacejka", p.to_json_norm0()) }
     o.put("parkTorque", jf32_norm0(c.park_torque))
     o.put("powerKW", jf32_norm0(c.power_kw))
     o.put("rebound", jf32_norm0(c.rebound))
@@ -906,6 +965,8 @@ pub fn VehicleComponent.to_json_norm0(c: VehicleComponent) -> std.json.Value {
     o.put("struts", jvec4_slice_norm0(c.struts.view_of()))
     o.put("sweep", jbool(c.sweep))
     o.put("terrain", jvec2_norm0(c.terrain))
+    if c.tire_model == TIRE_MODEL_PACEJKA { o.put("tireModel", jstr("pacejka")) }
+    if c.track is .Some(t) { o.put("track", t.to_json_norm0()) }
     o.put("traction", jf32_norm0(c.traction))
     o.put("wetLoss", jf32_norm0(c.wet_loss))
     o.build()
@@ -2186,6 +2247,8 @@ pub struct VehicleRuntime {
     pub assisted: [f32; 4]
     pub pull: [[f32; 3]; 2]
     pub foreseen: Option<[[f32; 3]; 2]>
+    pub tire_thermal: Vec<TireThermal>
+    pub tracks: Option<TrackRuntime>
 }
 
 pub fn VehicleRuntime.for_count(count: u64) -> VehicleRuntime {
@@ -2213,7 +2276,16 @@ pub fn VehicleRuntime.for_count(count: u64) -> VehicleRuntime {
         assisted: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         pull: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
         foreseen: .None,
+        tire_thermal: Vec.new<TireThermal>(),
+        tracks: .None,
     }
+}
+
+priv fn clone_thermal_vec(src: [TireThermal]) -> Vec<TireThermal> {
+    if src.len() == 0u64 { return Vec.new<TireThermal>() }
+    let out = Vec.with_capacity<TireThermal>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
 }
 
 pub fn VehicleRuntime.clone_rt(r: VehicleRuntime) -> VehicleRuntime {
@@ -2232,20 +2304,49 @@ pub fn VehicleRuntime.clone_rt(r: VehicleRuntime) -> VehicleRuntime {
         rates: r.rates, kinematics: r.kinematics, landing: r.landing,
         events: clone_v4_vec(r.events.view_of()), sequence: r.sequence,
         assisted: r.assisted, pull: r.pull, foreseen: r.foreseen,
+        tire_thermal: clone_thermal_vec(r.tire_thermal.view_of()),
+        tracks: match r.tracks { .Some(t) => .Some(t.clone_rt()), .None => .None },
     }
 }
 
 pub fn VehicleRuntime.ensure_len(mut r: VehicleRuntime, count: u64) {
     let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
-    while r.wheels.len() < n { r.wheels.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
-    while r.forces.len() < n { r.forces.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
-    while r.slip.len() < n { r.slip.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
-    while r.torques.len() < n { r.torques.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
-    while r.points.len() < n { r.points.push([0.0f32, 0.0f32, 0.0f32]) }
-    while r.normals.len() < n { r.normals.push([0.0f32, 0.0f32, 0.0f32]) }
-    while r.support.len() < n { r.support.push(0u32) }
-    while r.material.len() < n { r.material.push(0u32) }
-    while r.contact_speed.len() < n { r.contact_speed.push([0.0f32, 0.0f32, 0.0f32]) }
+    if r.wheels.len() < n {
+        r.wheels.reserve(n - r.wheels.len())
+        while r.wheels.len() < n { r.wheels.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.forces.len() < n {
+        r.forces.reserve(n - r.forces.len())
+        while r.forces.len() < n { r.forces.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.slip.len() < n {
+        r.slip.reserve(n - r.slip.len())
+        while r.slip.len() < n { r.slip.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.torques.len() < n {
+        r.torques.reserve(n - r.torques.len())
+        while r.torques.len() < n { r.torques.push([0.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.points.len() < n {
+        r.points.reserve(n - r.points.len())
+        while r.points.len() < n { r.points.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.normals.len() < n {
+        r.normals.reserve(n - r.normals.len())
+        while r.normals.len() < n { r.normals.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
+    if r.support.len() < n {
+        r.support.reserve(n - r.support.len())
+        while r.support.len() < n { r.support.push(0u32) }
+    }
+    if r.material.len() < n {
+        r.material.reserve(n - r.material.len())
+        while r.material.len() < n { r.material.push(0u32) }
+    }
+    if r.contact_speed.len() < n {
+        r.contact_speed.reserve(n - r.contact_speed.len())
+        while r.contact_speed.len() < n { r.contact_speed.push([0.0f32, 0.0f32, 0.0f32]) }
+    }
 }
 
 pub struct GroundRuntime {
@@ -2746,6 +2847,10 @@ pub fn VehicleEntry.to_vehicle_json(e: VehicleEntry) -> std.json.Value {
     o.put("owner", ju32(c.owner))
     o.put("hold", ju32(c.hold))
     o.put("controls", jvec4(c.controls))
+    if c.tire_model == TIRE_MODEL_PACEJKA { o.put("tireModel", jstr("pacejka")) }
+    if c.drive_train == DRIVE_TRAIN_TRACKED { o.put("driveTrain", jstr("tracked")) }
+    if c.pacejka is .Some(p) { o.put("pacejka", p.to_json_norm0()) }
+    if c.track is .Some(t) { o.put("track", t.to_json_norm0()) }
 
     let rt = e.runtime
     o.put("ready", jbool(rt.ready))

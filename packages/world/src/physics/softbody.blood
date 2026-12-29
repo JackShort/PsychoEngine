@@ -1,0 +1,1666 @@
+/// Neo-Hookean Tetrahedral XPBD Softbody / Chaos-Flesh Physics Solver.
+///
+/// Implements Macklin & Müller (2021) *"A Constraint-Based Formulation of Stable Neo-Hookean
+/// Materials"* in `@deterministic` `f64` with coupled 2x2 hydrostatic + deviatoric XPBD
+/// constraints, guaranteed inversion recovery (planar collapse `det(F) = 0` and negative-volume
+/// inversion `det(F) < 0`), graph-colored vertex-disjoint tetrahedron batches solved in parallel
+/// via `std.sync.SimPool` with 0-ULP bit-exact `1T == 2T == 4T` determinism, two-way rigid-body
+/// tether coupling, plane/sphere/AABB collision with Coulomb friction, and full Rayleigh damping.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace world
+
+pub const SOFT_COLOR_COUNT: u64 = 128u64
+pub const SOFT_OVERFLOW_COLOR: u64 = 128u64
+pub const SOFT_TOTAL_BUCKETS: u64 = 129u64
+priv const SOFT_PAR_THRESHOLD: u64 = 32u64
+
+// ============================================================================
+// Material, Step Configuration & Collision Primitives (all Copy structs <= 56 B)
+// ============================================================================
+
+/// Hyperelastic Stable Neo-Hookean material with full Rayleigh damping (`C = a_M M + b_K K`)
+/// and Coulomb surface friction. (48 bytes)
+@derive(Copy, Eq, Show)
+pub struct SoftMaterial {
+    pub youngs_modulus: f64
+    pub poissons_ratio: f64
+    pub density: f64
+    pub damping_mass: f64
+    pub damping_stiffness: f64
+    pub friction: f64
+}
+
+@deterministic
+pub fn SoftMaterial.new(
+    youngs_modulus: f64,
+    poissons_ratio: f64,
+    density: f64,
+    damping_mass: f64,
+    damping_stiffness: f64,
+    friction: f64,
+) -> SoftMaterial {
+    SoftMaterial {
+        youngs_modulus: pe_math.f64_max(youngs_modulus, 1.0)
+        poissons_ratio: pe_math.f64_clamp(poissons_ratio, 0.0, 0.4995)
+        density: pe_math.f64_max(density, 1.0)
+        damping_mass: pe_math.f64_max(damping_mass, 0.0)
+        damping_stiffness: pe_math.f64_max(damping_stiffness, 0.0)
+        friction: pe_math.f64_clamp(friction, 0.0, 4.0)
+    }
+}
+
+/// Elastic vulcanized rubber preset (`E = 350 kPa`, `nu = 0.492`, `rho = 1100 kg/m^3`).
+@deterministic
+pub fn SoftMaterial.rubber() -> SoftMaterial {
+    SoftMaterial {
+        youngs_modulus: 350_000.0
+        poissons_ratio: 0.492
+        density: 1100.0
+        damping_mass: 0.15
+        damping_stiffness: 0.0005
+        friction: 0.75
+    }
+}
+
+/// Chaos-Flesh soft tissue preset (`E = 120 kPa`, `nu = 0.49`, `rho = 1050 kg/m^3`).
+@deterministic
+pub fn SoftMaterial.flesh() -> SoftMaterial {
+    SoftMaterial {
+        youngs_modulus: 120_000.0
+        poissons_ratio: 0.49
+        density: 1050.0
+        damping_mass: 0.35
+        damping_stiffness: 0.001
+        friction: 0.55
+    }
+}
+
+/// Stiff elastomer preset (`E = 1.5 MPa`, `nu = 0.46`, `rho = 1200 kg/m^3`).
+@deterministic
+pub fn SoftMaterial.stiff_rubber() -> SoftMaterial {
+    SoftMaterial {
+        youngs_modulus: 1_500_000.0
+        poissons_ratio: 0.46
+        density: 1200.0
+        damping_mass: 0.10
+        damping_stiffness: 0.0004
+        friction: 0.80
+    }
+}
+
+/// Second Lamé parameter `mu = E / (2 * (1 + nu))` (shear modulus).
+@deterministic
+@inline
+pub fn SoftMaterial.lame_mu(m: SoftMaterial) -> f64 {
+    let nu = pe_math.f64_clamp(m.poissons_ratio, 0.0, 0.4995)
+    pe_math.f64_max(m.youngs_modulus, 1.0) / (2.0 * (1.0 + nu))
+}
+
+/// First Lamé parameter `lambda = E * nu / ((1 + nu) * (1 - 2 * nu))`.
+@deterministic
+@inline
+pub fn SoftMaterial.lame_lambda(m: SoftMaterial) -> f64 {
+    let nu = pe_math.f64_clamp(m.poissons_ratio, 0.0, 0.4995)
+    let e = pe_math.f64_max(m.youngs_modulus, 1.0)
+    let raw = (e * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let floor = m.lame_mu() * 1.0e-6
+    pe_math.f64_max(raw, floor)
+}
+
+/// Returns `(mu, lambda)` Lamé parameters.
+@deterministic
+@inline
+pub fn SoftMaterial.lame_params(m: SoftMaterial) -> (f64, f64) {
+    (m.lame_mu(), m.lame_lambda())
+}
+
+/// Per-tick XPBD integration configuration. (48 bytes)
+@derive(Copy, Eq, Show)
+pub struct SoftStepConfig {
+    pub gravity: pe_math.DVec3
+    pub substeps: u32
+    pub iterations: u32
+    pub restitution: f64
+    pub sleep_speed: f64
+}
+
+@deterministic
+pub fn SoftStepConfig.default() -> SoftStepConfig {
+    SoftStepConfig {
+        gravity: pe_math.DVec3 { x: 0.0, y: -9.81, z: 0.0 }
+        substeps: 8u32
+        iterations: 1u32
+        restitution: 0.0
+        sleep_speed: 0.0
+    }
+}
+
+/// Analytic static collision primitives for softbody vertex contacts. (56 bytes)
+@derive(Copy, Eq, Show)
+pub enum SoftCollider {
+    /// Half-space `dot(normal, x) >= offset` (e.g. floor `y >= 0` has `normal = +Y, offset = 0`).
+    Plane { normal: pe_math.DVec3, offset: f64 }
+    /// Solid sphere exterior `|x - center| >= radius`.
+    Sphere { center: pe_math.DVec3, radius: f64 }
+    /// Solid axis-aligned box exterior outside `[min, max]`.
+    Aabb { min: pe_math.DVec3, max: pe_math.DVec3 }
+}
+
+/// Fixed or kinematic world-space pin constraint on a softbody vertex. (40 bytes)
+@derive(Copy, Eq, Show)
+pub struct SoftPin {
+    pub vertex: u32
+    pub target: pe_math.DVec3
+    pub compliance: f64
+}
+
+/// Two-way XPBD attachment tether between a softbody vertex and a dynamic rigid body
+/// (either a standalone `SoftRigidBody` index or a named `world.Physics` body).
+pub struct SoftBodyTether {
+    pub vertex: u32
+    pub rigid_index: u32
+    pub body_id: str
+    pub local_anchor: pe_math.DVec3
+    pub compliance: f64
+    pub lambda: pe_math.DVec3
+    pub last_impulse: pe_math.DVec3
+}
+
+/// Standalone dynamic rigid body participating in two-way XPBD momentum exchange with a softbody.
+/// Intentionally non-`Copy` (`> 104 B`) to avoid stack copies.
+pub struct SoftRigidBody {
+    pub pos: pe_math.DVec3
+    pub prev_pos: pe_math.DVec3
+    pub quat: pe_math.DQuat
+    pub prev_quat: pe_math.DQuat
+    pub vel: pe_math.DVec3
+    pub omega: pe_math.DVec3
+    pub inv_mass: f64
+    pub moments: pe_math.DVec3
+    pub inv_inertia_world: pe_math.DMat3
+    pub gravity_scale: f64
+}
+
+@deterministic
+pub fn SoftRigidBody.new_box(
+    mass: f64,
+    half_extents: pe_math.DVec3,
+    pos: pe_math.DVec3,
+    vel: pe_math.DVec3,
+    gravity_scale: f64,
+) -> SoftRigidBody {
+    let inv_mass = if mass > 0.0 { 1.0 / mass } else { 0.0 }
+    let d = half_extents.mul(half_extents)
+    let moments = if mass > 0.0 {
+        pe_math.DVec3 { x: d.y + d.z, y: d.x + d.z, z: d.x + d.y }.scale(mass / 3.0)
+    } else {
+        pe_math.DVec3.zero()
+    }
+    let q = pe_math.DQuat.identity()
+    let inv_i = inv_inertia_world(q, moments, .None)
+    SoftRigidBody {
+        pos, prev_pos: pos
+        quat: q, prev_quat: q
+        vel, omega: pe_math.DVec3.zero()
+        inv_mass, moments, inv_inertia_world: inv_i
+        gravity_scale
+    }
+}
+
+@deterministic
+pub fn SoftRigidBody.world_anchor(rb: SoftRigidBody, local_anchor: pe_math.DVec3) -> pe_math.DVec3 {
+    rb.pos.add(rb.quat.mul_vec3(local_anchor))
+}
+
+@deterministic
+pub fn SoftRigidBody.linear_momentum(rb: SoftRigidBody) -> pe_math.DVec3 {
+    if rb.inv_mass <= 0.0 { pe_math.DVec3.zero() } else { rb.vel.scale(1.0 / rb.inv_mass) }
+}
+
+// ============================================================================
+// Procedural Tetrahedral Mesh Generators (`SoftMesh`)
+// ============================================================================
+
+/// Tetrahedral mesh topology and rest vertex coordinates (all tets positively oriented).
+pub struct SoftMesh {
+    pub vertices: Vec<pe_math.DVec3>
+    pub tets: Vec<[u32; 4]>
+}
+
+@deterministic
+priv fn tet_signed_vol6(
+    a: pe_math.DVec3,
+    b: pe_math.DVec3,
+    c: pe_math.DVec3,
+    d: pe_math.DVec3,
+) -> f64 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let e3 = d.sub(a)
+    e1.dot(e2.cross(e3))
+}
+
+@deterministic
+priv fn push_oriented_tet(
+    verts: [pe_math.DVec3],
+    mut tets: Vec<[u32; 4]>,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+) {
+    let vol6 = tet_signed_vol6(verts[a.to_u64()], verts[b.to_u64()], verts[c.to_u64()], verts[d.to_u64()])
+    if std.f64.abs(vol6) <= 1.0e-15 { return }
+    if vol6 > 0.0 {
+        tets.push([a, b, c, d])
+    } else {
+        tets.push([a, b, d, c])
+    }
+}
+
+/// Builds a conformal parity-alternating 5-tetrahedra-per-cell 3D box grid spanning
+/// `[origin, origin + size]` with `(nx * ny * nz * 5)` positively oriented tetrahedra.
+@deterministic
+pub fn SoftMesh.box_grid(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    size: pe_math.DVec3,
+    origin: pe_math.DVec3,
+) -> SoftMesh {
+    let cx = if nx < 1u32 { 1u32 } else { nx }
+    let cy = if ny < 1u32 { 1u32 } else { ny }
+    let cz = if nz < 1u32 { 1u32 } else { nz }
+    let vx = cx.to_u64() + 1u64
+    let vy = cy.to_u64() + 1u64
+    let vz = cz.to_u64() + 1u64
+    let v_count = vx * vy * vz
+    let t_count = cx.to_u64() * cy.to_u64() * cz.to_u64() * 5u64
+    let vertices = Vec.with_capacity<pe_math.DVec3>(v_count)
+    let dx = size.x / cx.to_f64()
+    let dy = size.y / cy.to_f64()
+    let dz = size.z / cz.to_f64()
+    for iz in 0u64..vz {
+        for iy in 0u64..vy {
+            for ix in 0u64..vx {
+                vertices.push(pe_math.DVec3 {
+                    x: origin.x + ix.to_f64() * dx
+                    y: origin.y + iy.to_f64() * dy
+                    z: origin.z + iz.to_f64() * dz
+                })
+            }
+        }
+    }
+    let tets = Vec.with_capacity<[u32; 4]>(t_count)
+    let stride_y = vx
+    let stride_z = vx * vy
+    for iz in 0u64..cz.to_u64() {
+        for iy in 0u64..cy.to_u64() {
+            for ix in 0u64..cx.to_u64() {
+                let v000 = (iz * stride_z + iy * stride_y + ix).to_u32()
+                let v100 = (iz * stride_z + iy * stride_y + (ix + 1u64)).to_u32()
+                let v010 = (iz * stride_z + (iy + 1u64) * stride_y + ix).to_u32()
+                let v110 = (iz * stride_z + (iy + 1u64) * stride_y + (ix + 1u64)).to_u32()
+                let v001 = ((iz + 1u64) * stride_z + iy * stride_y + ix).to_u32()
+                let v101 = ((iz + 1u64) * stride_z + iy * stride_y + (ix + 1u64)).to_u32()
+                let v011 = ((iz + 1u64) * stride_z + (iy + 1u64) * stride_y + ix).to_u32()
+                let v111 = ((iz + 1u64) * stride_z + (iy + 1u64) * stride_y + (ix + 1u64)).to_u32()
+                if ((ix + iy + iz) & 1u64) == 0u64 {
+                    tets.push([v000, v100, v110, v101])
+                    tets.push([v000, v110, v010, v011])
+                    tets.push([v000, v101, v011, v001])
+                    tets.push([v110, v101, v111, v011])
+                    tets.push([v000, v110, v011, v101])
+                } else {
+                    tets.push([v000, v100, v010, v001])
+                    tets.push([v110, v010, v100, v111])
+                    tets.push([v101, v100, v001, v111])
+                    tets.push([v011, v001, v010, v111])
+                    tets.push([v100, v010, v001, v111])
+                }
+            }
+        }
+    }
+    SoftMesh { vertices: move vertices, tets: move tets }
+}
+
+/// Builds a cantilever beam tetrahedral grid along `+X` (`length x height x width`).
+@deterministic
+pub fn SoftMesh.beam(
+    segs_x: u32,
+    segs_y: u32,
+    segs_z: u32,
+    length: f64,
+    height: f64,
+    width: f64,
+    origin: pe_math.DVec3,
+) -> SoftMesh {
+    SoftMesh.box_grid(segs_x, segs_y, segs_z, pe_math.DVec3 { x: length, y: height, z: width }, origin)
+}
+
+/// Builds a 3D tetrahedral capsule aligned along the Y axis centered at `center` with
+/// hemispherical end-caps and a central spine (all tetrahedra guaranteed positive volume).
+@deterministic
+pub fn SoftMesh.capsule(
+    radius: f64,
+    half_height: f64,
+    radial_segs: u32,
+    cyl_segs: u32,
+    cap_rings: u32,
+    center: pe_math.DVec3,
+) -> SoftMesh {
+    let r = pe_math.f64_max(radius, 0.01)
+    let hh = pe_math.f64_max(half_height, 0.0)
+    let n_rad = (if radial_segs < 4u32 { 4u32 } else { radial_segs }).to_u64()
+    let n_cyl = (if cyl_segs < 1u32 { 1u32 } else { cyl_segs }).to_u64()
+    let n_cap = (if cap_rings < 1u32 { 1u32 } else { cap_rings }).to_u64()
+
+    // Latitude rings from bottom pole (exclusive) to top pole (exclusive)
+    let ring_y = Vec.new<f64>()
+    let ring_r = Vec.new<f64>()
+    let total_rings = 2u64 * (n_cap - 1u64) + n_cyl + 1u64
+    ring_y.reserve(total_rings)
+    ring_r.reserve(total_rings)
+
+    // Bottom hemisphere intermediate rings
+    for k in 1u64..n_cap {
+        let theta = (k.to_f64() / n_cap.to_f64()) * pe_math.FRAC_PI_2_F64
+        let (s, c) = pe_math.libm_sin_cos(theta)
+        ring_y.push(-hh - r * c)
+        ring_r.push(r * s)
+    }
+    // Cylinder rings from -hh to +hh (inclusive)
+    for k in 0u64..=n_cyl {
+        let t = k.to_f64() / n_cyl.to_f64()
+        ring_y.push(-hh + 2.0 * hh * t)
+        ring_r.push(r)
+    }
+    // Top hemisphere intermediate rings
+    for k in 1u64..n_cap {
+        let theta = (k.to_f64() / n_cap.to_f64()) * pe_math.FRAC_PI_2_F64
+        let (s, c) = pe_math.libm_sin_cos(theta)
+        ring_y.push(hh + r * s)
+        ring_r.push(r * c)
+    }
+
+    let nr = ring_y.len()
+    let vertices = Vec.with_capacity<pe_math.DVec3>(2u64 + nr * (n_rad + 1u64))
+    // Index 0: bottom pole, Index 1: top pole
+    let bot_pole: u32 = 0u32
+    let top_pole: u32 = 1u32
+    vertices.push(pe_math.DVec3 { x: center.x, y: center.y - hh - r, z: center.z })
+    vertices.push(pe_math.DVec3 { x: center.x, y: center.y + hh + r, z: center.z })
+
+    // Spine center vertices for each ring: [2 .. 2 + nr)
+    let spine_base: u64 = 2u64
+    for ri in 0u64..nr {
+        vertices.push(pe_math.DVec3 { x: center.x, y: center.y + ring_y[ri], z: center.z })
+    }
+    // Outer ring vertices: [2 + nr + ri * n_rad + si]
+    let ring_base: u64 = spine_base + nr
+    for ri in 0u64..nr {
+        let yr = center.y + ring_y[ri]
+        let rr = ring_r[ri]
+        for si in 0u64..n_rad {
+            let phi = (si.to_f64() / n_rad.to_f64()) * pe_math.TAU_F64
+            let (sp, cp) = pe_math.libm_sin_cos(phi)
+            vertices.push(pe_math.DVec3 {
+                x: center.x + rr * cp
+                y: yr
+                z: center.z + rr * sp
+            })
+        }
+    }
+
+    let tets = Vec.with_capacity<[u32; 4]>(n_rad * (2u64 + 3u64 * (if nr > 1u64 { nr - 1u64 } else { 0u64 })))
+    let v_view = vertices.view_of()
+
+    // Bottom cap fan: (bot_pole, spine[0], ring[0, s], ring[0, s+1])
+    let sp0 = spine_base.to_u32()
+    for si in 0u64..n_rad {
+        let sn = (si + 1u64) % n_rad
+        let r0 = (ring_base + si).to_u32()
+        let r1 = (ring_base + sn).to_u32()
+        push_oriented_tet(v_view, mut tets, bot_pole, sp0, r0, r1)
+    }
+
+    // Ring-to-ring triangular prisms split cleanly into 3 positive-volume tetrahedra
+    for ri in 0u64..(nr - 1u64) {
+        let c0 = (spine_base + ri).to_u32()
+        let c1 = (spine_base + ri + 1u64).to_u32()
+        let off0 = ring_base + ri * n_rad
+        let off1 = ring_base + (ri + 1u64) * n_rad
+        for si in 0u64..n_rad {
+            let sn = (si + 1u64) % n_rad
+            let a0 = (off0 + si).to_u32()
+            let b0 = (off0 + sn).to_u32()
+            let a1 = (off1 + si).to_u32()
+            let b1 = (off1 + sn).to_u32()
+            push_oriented_tet(v_view, mut tets, c0, a0, b0, c1)
+            push_oriented_tet(v_view, mut tets, a0, b0, c1, a1)
+            push_oriented_tet(v_view, mut tets, b0, c1, a1, b1)
+        }
+    }
+
+    // Top cap fan: (spine[nr-1], top_pole, ring[nr-1, s], ring[nr-1, s+1])
+    let sp_last = (spine_base + nr - 1u64).to_u32()
+    let off_last = ring_base + (nr - 1u64) * n_rad
+    for si in 0u64..n_rad {
+        let sn = (si + 1u64) % n_rad
+        let r0 = (off_last + si).to_u32()
+        let r1 = (off_last + sn).to_u32()
+        push_oriented_tet(v_view, mut tets, sp_last, top_pole, r0, r1)
+    }
+
+    SoftMesh { vertices: move vertices, tets: move tets }
+}
+
+// ============================================================================
+// Graph-Colored Tetrahedron Partitioning (`build_tet_colors`)
+// ============================================================================
+
+/// Conflict-free vertex-disjoint tetrahedron graph coloring (`128` parallel colors + `1` serial
+/// overflow bucket). Every dynamic vertex (`inv_mass > 0`) appears at most once per parallel color.
+pub struct TetColors {
+    pub starts: [u64; 129]
+    pub ends: [u64; 129]
+    pub active_colors: u64
+    pub has_overflow: bool
+    pub order: Vec<u32>
+}
+
+@deterministic
+pub fn TetColors.empty() -> TetColors {
+    TetColors {
+        starts: [0u64; 129]
+        ends: [0u64; 129]
+        active_colors: 0u64
+        has_overflow: false
+        order: Vec.new<u32>()
+    }
+}
+
+/// Deterministically colors `tets` in canonical index order `0..tets.len()` so no two tetrahedra
+/// in the same parallel color share a dynamic (`inv_mass > 0`) vertex.
+@deterministic
+pub fn build_tet_colors(vert_count: u64, inv_mass: [f64], tets: [[u32; 4]]) -> TetColors {
+    let n = tets.len()
+    if n == 0u64 { return TetColors.empty() }
+
+    // 4 x 32-bit color masks per vertex = 128 parallel colors
+    let mask0 = Vec.filled<u32>(vert_count, 0u32)
+    let mask1 = Vec.filled<u32>(vert_count, 0u32)
+    let mask2 = Vec.filled<u32>(vert_count, 0u32)
+    let mask3 = Vec.filled<u32>(vert_count, 0u32)
+
+    let assigned = Vec.with_capacity<u8>(n)
+    let counts: [u64; 129] = [0u64; 129]
+
+    for k in 0u64..n {
+        let tv = tets[k]
+        let v0 = tv[0u64].to_u64()
+        let v1 = tv[1u64].to_u64()
+        let v2 = tv[2u64].to_u64()
+        let v3 = tv[3u64].to_u64()
+        let d0 = v0 < vert_count && inv_mass[v0] > 0.0
+        let d1 = v1 < vert_count && inv_mass[v1] > 0.0
+        let d2 = v2 < vert_count && inv_mass[v2] > 0.0
+        let d3 = v3 < vert_count && inv_mass[v3] > 0.0
+
+        let occ0: u32 = (if d0 { mask0[v0] } else { 0u32 })
+            | (if d1 { mask0[v1] } else { 0u32 })
+            | (if d2 { mask0[v2] } else { 0u32 })
+            | (if d3 { mask0[v3] } else { 0u32 })
+        let occ1: u32 = (if d0 { mask1[v0] } else { 0u32 })
+            | (if d1 { mask1[v1] } else { 0u32 })
+            | (if d2 { mask1[v2] } else { 0u32 })
+            | (if d3 { mask1[v3] } else { 0u32 })
+        let occ2: u32 = (if d0 { mask2[v0] } else { 0u32 })
+            | (if d1 { mask2[v1] } else { 0u32 })
+            | (if d2 { mask2[v2] } else { 0u32 })
+            | (if d3 { mask2[v3] } else { 0u32 })
+        let occ3: u32 = (if d0 { mask3[v0] } else { 0u32 })
+            | (if d1 { mask3[v1] } else { 0u32 })
+            | (if d2 { mask3[v2] } else { 0u32 })
+            | (if d3 { mask3[v3] } else { 0u32 })
+
+        let free0: u32 = occ0 ^ 0xffff_ffffu32
+        let free1: u32 = occ1 ^ 0xffff_ffffu32
+        let free2: u32 = occ2 ^ 0xffff_ffffu32
+        let free3: u32 = occ3 ^ 0xffff_ffffu32
+
+        let color: u64 = if free0 != 0u32 {
+            let b = std.u32.trailing_zeros(free0)
+            let bit = 1u32 << b
+            if d0 { mask0[v0] = mask0[v0] | bit }
+            if d1 { mask0[v1] = mask0[v1] | bit }
+            if d2 { mask0[v2] = mask0[v2] | bit }
+            if d3 { mask0[v3] = mask0[v3] | bit }
+            b.to_u64()
+        } else if free1 != 0u32 {
+            let b = std.u32.trailing_zeros(free1)
+            let bit = 1u32 << b
+            if d0 { mask1[v0] = mask1[v0] | bit }
+            if d1 { mask1[v1] = mask1[v1] | bit }
+            if d2 { mask1[v2] = mask1[v2] | bit }
+            if d3 { mask1[v3] = mask1[v3] | bit }
+            32u64 + b.to_u64()
+        } else if free2 != 0u32 {
+            let b = std.u32.trailing_zeros(free2)
+            let bit = 1u32 << b
+            if d0 { mask2[v0] = mask2[v0] | bit }
+            if d1 { mask2[v1] = mask2[v1] | bit }
+            if d2 { mask2[v2] = mask2[v2] | bit }
+            if d3 { mask2[v3] = mask2[v3] | bit }
+            64u64 + b.to_u64()
+        } else if free3 != 0u32 {
+            let b = std.u32.trailing_zeros(free3)
+            let bit = 1u32 << b
+            if d0 { mask3[v0] = mask3[v0] | bit }
+            if d1 { mask3[v1] = mask3[v1] | bit }
+            if d2 { mask3[v2] = mask3[v2] | bit }
+            if d3 { mask3[v3] = mask3[v3] | bit }
+            96u64 + b.to_u64()
+        } else {
+            SOFT_OVERFLOW_COLOR
+        }
+        counts[color] += 1u64
+        assigned.push(color.to_u8())
+    }
+
+    let starts: [u64; 129] = [0u64; 129]
+    let ends: [u64; 129] = [0u64; 129]
+    let offsets: [u64; 129] = [0u64; 129]
+    let cursor: u64 = 0u64
+    let active: u64 = 0u64
+    for c in 0u64..SOFT_COLOR_COUNT {
+        let len = counts[c]
+        offsets[c] = cursor
+        starts[c] = cursor
+        ends[c] = cursor + len
+        cursor += len
+        if len > 0u64 { active = c + 1u64 }
+    }
+    let ov_len = counts[SOFT_OVERFLOW_COLOR]
+    offsets[SOFT_OVERFLOW_COLOR] = cursor
+    starts[SOFT_OVERFLOW_COLOR] = cursor
+    ends[SOFT_OVERFLOW_COLOR] = cursor + ov_len
+
+    let order = Vec.filled<u32>(n, 0u32)
+    for idx in 0u64..n {
+        let c = assigned[idx].to_u64()
+        let slot = offsets[c]
+        order[slot] = idx.to_u32()
+        offsets[c] = slot + 1u64
+    }
+
+    TetColors {
+        starts
+        ends
+        active_colors: active
+        has_overflow: ov_len > 0u64
+        order: move order
+    }
+}
+
+/// Builds a sealed Venom `std.sync.ColorGraphProof` certifying pairwise dynamic-vertex
+/// disjointness across every parallel color batch (`0..active_colors`).
+@deterministic
+pub fn TetColors.build_proof(
+    colors: TetColors,
+    inv_mass: [f64],
+    tets: [[u32; 4]],
+) -> Result<std.sync.ColorGraphProof, std.sync.DisjointViolation> {
+    let batches = Vec.with_capacity<Vec<u32>>(colors.active_colors)
+    for c in 0u64..colors.active_colors {
+        let lo = colors.starts[c]
+        let hi = colors.ends[c]
+        let b = Vec.with_capacity<u32>((hi - lo) * 4u64)
+        for k in lo..hi {
+            let tv = tets[colors.order[k].to_u64()]
+            if inv_mass[tv[0u64].to_u64()] > 0.0 { b.push(tv[0u64]) }
+            if inv_mass[tv[1u64].to_u64()] > 0.0 { b.push(tv[1u64]) }
+            if inv_mass[tv[2u64].to_u64()] > 0.0 { b.push(tv[2u64]) }
+            if inv_mass[tv[3u64].to_u64()] > 0.0 { b.push(tv[3u64]) }
+        }
+        batches.push(move b)
+    }
+    std.sync.ColorGraphProof.verify(move batches, inv_mass.len())
+}
+
+// ============================================================================
+// Precomputed Tetrahedron Element & Coupled 2x2 Stable Neo-Hookean XPBD Kernel
+// ============================================================================
+
+/// Color-ordered precomputed tetrahedron element with rest inverse shape matrix `dm_inv`,
+/// rest volume `rest_vol`, XPBD Lagrange multipliers, and lock-free parallel output slots.
+/// Intentionally non-`Copy` so Venom passes it by reference with zero stack-copy overhead.
+pub struct TetElem {
+    pub v: [u32; 4]
+    pub dm_inv: pe_math.DMat3
+    pub rest_vol: f64
+    pub lambda_d: f64
+    pub lambda_h: f64
+    pub dx0: pe_math.DVec3
+    pub dx1: pe_math.DVec3
+    pub dx2: pe_math.DVec3
+    pub dx3: pe_math.DVec3
+}
+
+/// Core coupled 2x2 Stable Neo-Hookean XPBD solve (Macklin & Müller 2021) for a single tet.
+///
+/// Solves the deviatoric constraint `C_D = sqrt(tr(F^T F))` and hydrostatic volume constraint
+/// `C_H = det(F) - (1 + mu / lambda)` simultaneously via their 2x2 symmetric positive-definite
+/// Delassus system, guaranteeing exact rest-state equilibrium (`F = I -> dx = 0`) for any
+/// `(E, nu, h)` and smooth, NaN-free recovery from both planar collapse (`det(F) = 0`) and
+/// negative-volume inversion (`det(F) < 0`).
+@deterministic
+@inline(always)
+priv fn solve_tet_elem(
+    mut t: TetElem,
+    x: [pe_math.DVec3],
+    x_prev: [pe_math.DVec3],
+    inv_mass: [f64],
+    inv_mu_h2: f64,
+    inv_lam_h2: f64,
+    gamma_rest: f64,
+    ray_k: f64,
+) {
+    let i0 = t.v[0u64].to_u64()
+    let i1 = t.v[1u64].to_u64()
+    let i2 = t.v[2u64].to_u64()
+    let i3 = t.v[3u64].to_u64()
+
+    let w0 = inv_mass[i0]
+    let w1 = inv_mass[i1]
+    let w2 = inv_mass[i2]
+    let w3 = inv_mass[i3]
+    if w0 == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+        t.dx0 = pe_math.DVec3.zero()
+        t.dx1 = pe_math.DVec3.zero()
+        t.dx2 = pe_math.DVec3.zero()
+        t.dx3 = pe_math.DVec3.zero()
+        return
+    }
+
+    let x0 = x[i0]
+    let x1 = x[i1]
+    let x2 = x[i2]
+    let x3 = x[i3]
+
+    // Deformation gradient F = D_s * D_m^{-1}
+    let ds = pe_math.DMat3.from_cols(x1.sub(x0), x2.sub(x0), x3.sub(x0))
+    let f = ds.mul_mat3(t.dm_inv)
+    let f1 = f.x_axis
+    let f2 = f.y_axis
+    let f3 = f.z_axis
+
+    let dm_inv_t = t.dm_inv.transpose()
+
+    // Hydrostatic constraint C_H = det(F) - (1 + mu / lambda), dC_H / dF = cof(F)
+    let c1 = f2.cross(f3)
+    let c2 = f3.cross(f1)
+    let c3 = f1.cross(f2)
+    let det_f = f1.dot(c1)
+    let ch = det_f - gamma_rest
+
+    let ph = pe_math.DMat3.from_cols(c1, c2, c3)
+    let gh = ph.mul_mat3(dm_inv_t)
+    let h1 = gh.x_axis
+    let h2 = gh.y_axis
+    let h3 = gh.z_axis
+    let h0 = h1.add(h2).add(h3).neg()
+
+    // Deviatoric constraint C_D = sqrt(tr(F^T F)), dC_D / dF = F / C_D
+    let ic = (f1.length_squared() + f2.length_squared()) + f3.length_squared()
+    let cd = std.f64.sqrt(ic)
+    let d0 = pe_math.DVec3.zero()
+    let d1 = pe_math.DVec3.zero()
+    let d2 = pe_math.DVec3.zero()
+    let d3 = pe_math.DVec3.zero()
+    if cd > 1.0e-12 {
+        let inv_cd = 1.0 / cd
+        let gf = f.mul_mat3(dm_inv_t)
+        d1 = gf.x_axis.scale(inv_cd)
+        d2 = gf.y_axis.scale(inv_cd)
+        d3 = gf.z_axis.scale(inv_cd)
+        d0 = d1.add(d2).add(d3).neg()
+    }
+
+    let inv_v0 = 1.0 / t.rest_vol
+    let alpha_d = inv_mu_h2 * inv_v0
+    let alpha_h = inv_lam_h2 * inv_v0
+
+    let s_dd = ((w0 * d0.length_squared() + w1 * d1.length_squared()) + w2 * d2.length_squared()) + w3 * d3.length_squared()
+    let s_hh = ((w0 * h0.length_squared() + w1 * h1.length_squared()) + w2 * h2.length_squared()) + w3 * h3.length_squared()
+    let s_dh = ((w0 * d0.dot(h0) + w1 * d1.dot(h1)) + w2 * d2.dot(h2)) + w3 * d3.dot(h3)
+
+    let damp_scale = 1.0 + ray_k
+    let a_dd = damp_scale * s_dd + alpha_d
+    let a_hh = damp_scale * s_hh + alpha_h
+    let a_dh = damp_scale * s_dh
+
+    let rd_damp = 0.0
+    let rh_damp = 0.0
+    if ray_k > 0.0 {
+        let v0 = x0.sub(x_prev[i0])
+        let v1 = x1.sub(x_prev[i1])
+        let v2 = x2.sub(x_prev[i2])
+        let v3 = x3.sub(x_prev[i3])
+        rd_damp = ray_k * (((d0.dot(v0) + d1.dot(v1)) + d2.dot(v2)) + d3.dot(v3))
+        rh_damp = ray_k * (((h0.dot(v0) + h1.dot(v1)) + h2.dot(v2)) + h3.dot(v3))
+    }
+
+    let r_d = -(cd + alpha_d * t.lambda_d + rd_damp)
+    let r_h = -(ch + alpha_h * t.lambda_h + rh_damp)
+
+    let det = a_dd * a_hh - a_dh * a_dh
+    if det > 1.0e-30 {
+        let inv_det = 1.0 / det
+        let dl_d = (a_hh * r_d - a_dh * r_h) * inv_det
+        let dl_h = (a_dd * r_h - a_dh * r_d) * inv_det
+        t.lambda_d = t.lambda_d + dl_d
+        t.lambda_h = t.lambda_h + dl_h
+        t.dx0 = if w0 > 0.0 { d0.scale(dl_d).add(h0.scale(dl_h)).scale(w0) } else { pe_math.DVec3.zero() }
+        t.dx1 = if w1 > 0.0 { d1.scale(dl_d).add(h1.scale(dl_h)).scale(w1) } else { pe_math.DVec3.zero() }
+        t.dx2 = if w2 > 0.0 { d2.scale(dl_d).add(h2.scale(dl_h)).scale(w2) } else { pe_math.DVec3.zero() }
+        t.dx3 = if w3 > 0.0 { d3.scale(dl_d).add(h3.scale(dl_h)).scale(w3) } else { pe_math.DVec3.zero() }
+    } else {
+        t.dx0 = pe_math.DVec3.zero()
+        t.dx1 = pe_math.DVec3.zero()
+        t.dx2 = pe_math.DVec3.zero()
+        t.dx3 = pe_math.DVec3.zero()
+    }
+}
+
+// ============================================================================
+// SoftBody Container & Stepping Pipeline
+// ============================================================================
+
+/// Complete Neo-Hookean tetrahedral XPBD softbody simulation state.
+pub struct SoftBody {
+    pub material: SoftMaterial
+    pub rest_pos: Vec<pe_math.DVec3>
+    pub pos: Vec<pe_math.DVec3>
+    pub prev_pos: Vec<pe_math.DVec3>
+    pub vel: Vec<pe_math.DVec3>
+    pub pre_vel: Vec<pe_math.DVec3>
+    pub inv_mass: Vec<f64>
+    pub base_inv_mass: Vec<f64>
+    pub tets_orig: Vec<[u32; 4]>
+    pub colored_tets: Vec<TetElem>
+    pub colors: TetColors
+    pub pins: Vec<SoftPin>
+    pub tethers: Vec<SoftBodyTether>
+    pub rest_total_vol: f64
+    // Preallocated per-vertex contact scratch (zero per-tick heap allocations)
+    contact_hit: Vec<bool>
+    contact_normal: Vec<pe_math.DVec3>
+}
+
+@deterministic
+pub fn SoftBody.from_mesh(mesh: SoftMesh, material: SoftMaterial) -> SoftBody {
+    let nv = mesh.vertices.len()
+    let nt_raw = mesh.tets.len()
+
+    let rest_pos = Vec.with_capacity<pe_math.DVec3>(nv)
+    let pos = Vec.with_capacity<pe_math.DVec3>(nv)
+    let prev_pos = Vec.with_capacity<pe_math.DVec3>(nv)
+    let vel = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+    let pre_vel = Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+    let mass = Vec.filled<f64>(nv, 0.0)
+    for i in 0u64..nv {
+        let p = mesh.vertices[i]
+        rest_pos.push(p)
+        pos.push(p)
+        prev_pos.push(p)
+    }
+
+    let tets_orig = Vec.with_capacity<[u32; 4]>(nt_raw)
+    let dm_invs = Vec.with_capacity<pe_math.DMat3>(nt_raw)
+    let rest_vols = Vec.with_capacity<f64>(nt_raw)
+    let total_vol = 0.0
+
+    for k in 0u64..nt_raw {
+        let raw = mesh.tets[k]
+        let a = raw[0u64]
+        let b = raw[1u64]
+        let c = raw[2u64]
+        let d = raw[3u64]
+        let ia = a.to_u64()
+        let ib = b.to_u64()
+        let ic = c.to_u64()
+        let id = d.to_u64()
+        if ia >= nv || ib >= nv || ic >= nv || id >= nv { continue }
+
+        let p0 = rest_pos[ia]
+        let p1 = rest_pos[ib]
+        let p2 = rest_pos[ic]
+        let p3 = rest_pos[id]
+        let vol6 = tet_signed_vol6(p0, p1, p2, p3)
+        if std.f64.abs(vol6) <= 1.0e-15 { continue }
+
+        let tv: [u32; 4] = if vol6 > 0.0 { [a, b, c, d] } else { [a, b, d, c] }
+        let q0 = rest_pos[tv[0u64].to_u64()]
+        let q1 = rest_pos[tv[1u64].to_u64()]
+        let q2 = rest_pos[tv[2u64].to_u64()]
+        let q3 = rest_pos[tv[3u64].to_u64()]
+        let dm = pe_math.DMat3.from_cols(q1.sub(q0), q2.sub(q0), q3.sub(q0))
+        let v0 = dm.determinant() / 6.0
+        if v0 <= 1.0e-15 { continue }
+        let dm_inv = dmat3_inverse(dm)
+
+        let m_share = 0.25 * material.density * v0
+        mass[tv[0u64].to_u64()] += m_share
+        mass[tv[1u64].to_u64()] += m_share
+        mass[tv[2u64].to_u64()] += m_share
+        mass[tv[3u64].to_u64()] += m_share
+
+        tets_orig.push(tv)
+        dm_invs.push(dm_inv)
+        rest_vols.push(v0)
+        total_vol += v0
+    }
+
+    let inv_mass = Vec.with_capacity<f64>(nv)
+    let base_inv_mass = Vec.with_capacity<f64>(nv)
+    for i in 0u64..nv {
+        let w = if mass[i] > 1.0e-15 { 1.0 / mass[i] } else { 0.0 }
+        inv_mass.push(w)
+        base_inv_mass.push(w)
+    }
+
+    let colors = build_tet_colors(nv, inv_mass.view_of(), tets_orig.view_of())
+    let nt = tets_orig.len()
+    let colored_tets = Vec.with_capacity<TetElem>(nt)
+    for slot in 0u64..nt {
+        let orig = colors.order[slot].to_u64()
+        colored_tets.push(TetElem {
+            v: tets_orig[orig]
+            dm_inv: dm_invs[orig]
+            rest_vol: rest_vols[orig]
+            lambda_d: 0.0
+            lambda_h: 0.0
+            dx0: pe_math.DVec3.zero()
+            dx1: pe_math.DVec3.zero()
+            dx2: pe_math.DVec3.zero()
+            dx3: pe_math.DVec3.zero()
+        })
+    }
+
+    SoftBody {
+        material
+        rest_pos: move rest_pos
+        pos: move pos
+        prev_pos: move prev_pos
+        vel: move vel
+        pre_vel: move pre_vel
+        inv_mass: move inv_mass
+        base_inv_mass: move base_inv_mass
+        tets_orig: move tets_orig
+        colored_tets: move colored_tets
+        colors: move colors
+        pins: Vec.new<SoftPin>()
+        tethers: Vec.new<SoftBodyTether>()
+        rest_total_vol: total_vol
+        contact_hit: Vec.filled<bool>(nv, false)
+        contact_normal: Vec.filled<pe_math.DVec3>(nv, pe_math.DVec3.zero())
+    }
+}
+
+/// Rebuilds graph colors and color-ordered tet buffers after pinning changes.
+@deterministic
+pub fn SoftBody.rebuild_colors(mut sb: SoftBody) {
+    let nv = sb.pos.len()
+    let nt = sb.tets_orig.len()
+    let new_colors = build_tet_colors(nv, sb.inv_mass.view_of(), sb.tets_orig.view_of())
+    let dm_invs = Vec.with_capacity<pe_math.DMat3>(nt)
+    let rest_vols = Vec.with_capacity<f64>(nt)
+    for orig in 0u64..nt {
+        let tv = sb.tets_orig[orig]
+        let q0 = sb.rest_pos[tv[0u64].to_u64()]
+        let q1 = sb.rest_pos[tv[1u64].to_u64()]
+        let q2 = sb.rest_pos[tv[2u64].to_u64()]
+        let q3 = sb.rest_pos[tv[3u64].to_u64()]
+        let dm = pe_math.DMat3.from_cols(q1.sub(q0), q2.sub(q0), q3.sub(q0))
+        dm_invs.push(dmat3_inverse(dm))
+        rest_vols.push(dm.determinant() / 6.0)
+    }
+    let colored_tets = Vec.with_capacity<TetElem>(nt)
+    for slot in 0u64..nt {
+        let orig = new_colors.order[slot].to_u64()
+        colored_tets.push(TetElem {
+            v: sb.tets_orig[orig]
+            dm_inv: dm_invs[orig]
+            rest_vol: rest_vols[orig]
+            lambda_d: 0.0
+            lambda_h: 0.0
+            dx0: pe_math.DVec3.zero()
+            dx1: pe_math.DVec3.zero()
+            dx2: pe_math.DVec3.zero()
+            dx3: pe_math.DVec3.zero()
+        })
+    }
+    sb.colors = move new_colors
+    sb.colored_tets = move colored_tets
+}
+
+/// Pins a vertex to a fixed/kinematic world target. When `compliance == 0.0`, the vertex becomes
+/// infinite-mass (`inv_mass = 0`) and is snapped directly to `target`; positive compliance yields
+/// a soft spring-like XPBD pin.
+@deterministic
+pub fn SoftBody.add_pin(mut sb: SoftBody, vertex: u32, target: pe_math.DVec3, compliance: f64) {
+    let vi = vertex.to_u64()
+    if vi >= sb.pos.len() { return }
+    let comp = pe_math.f64_max(compliance, 0.0)
+    if comp == 0.0 {
+        sb.inv_mass[vi] = 0.0
+        sb.pos[vi] = target
+        sb.prev_pos[vi] = target
+        sb.vel[vi] = pe_math.DVec3.zero()
+    }
+    sb.pins.push(SoftPin { vertex, target, compliance: comp })
+}
+
+/// Updates an existing pin's world-space target (e.g. for animated kinematic attachment).
+@deterministic
+pub fn SoftBody.set_pin_target(mut sb: SoftBody, pin_index: u64, target: pe_math.DVec3) {
+    if pin_index < sb.pins.len() {
+        sb.pins[pin_index].target = target
+    }
+}
+
+/// Adds a two-way attachment tether linking `vertex` to standalone rigid body `rigid_index`
+/// (and/or `world.Physics` body `body_id`) at `local_anchor`.
+@deterministic
+pub fn SoftBody.add_tether(
+    mut sb: SoftBody,
+    vertex: u32,
+    rigid_index: u32,
+    body_id: str,
+    local_anchor: pe_math.DVec3,
+    compliance: f64,
+) {
+    if vertex.to_u64() >= sb.pos.len() { return }
+    sb.tethers.push(SoftBodyTether {
+        vertex
+        rigid_index
+        body_id: body_id.clone()
+        local_anchor
+        compliance: pe_math.f64_max(compliance, 0.0)
+        lambda: pe_math.DVec3.zero()
+        last_impulse: pe_math.DVec3.zero()
+    })
+}
+
+/// Translates all vertices and rest positions cleanly (e.g. positioning a softbody in a scene).
+@deterministic
+pub fn SoftBody.translate(mut sb: SoftBody, offset: pe_math.DVec3) {
+    for i in 0u64..sb.pos.len() {
+        sb.pos[i] = sb.pos[i].add(offset)
+        sb.prev_pos[i] = sb.prev_pos[i].add(offset)
+    }
+}
+
+/// Adds a uniform initial velocity to all dynamic vertices.
+@deterministic
+pub fn SoftBody.set_velocity(mut sb: SoftBody, v: pe_math.DVec3) {
+    for i in 0u64..sb.vel.len() {
+        if sb.inv_mass[i] > 0.0 {
+            sb.vel[i] = v
+        }
+    }
+}
+
+/// Builds a `3x3` skew-symmetric cross-product matrix `[r]_x` such that `[r]_x v = r x v`.
+@deterministic
+@inline
+priv fn skew_mat3(r: pe_math.DVec3) -> pe_math.DMat3 {
+    pe_math.DMat3 {
+        x_axis: pe_math.DVec3 { x: 0.0, y: r.z, z: -r.y }
+        y_axis: pe_math.DVec3 { x: -r.z, y: 0.0, z: r.x }
+        z_axis: pe_math.DVec3 { x: r.y, y: -r.x, z: 0.0 }
+    }
+}
+
+/// Solves a single two-way XPBD attachment constraint between softbody vertex `vi` and rigid body `rb`.
+/// Conserves linear and angular momentum identically (`+J` to vertex, `-J` at anchor on rigid body).
+@deterministic
+priv fn solve_tether_rigid(
+    mut pos: [pe_math.DVec3],
+    inv_mass: [f64],
+    mut rb: SoftRigidBody,
+    mut tether: SoftBodyTether,
+    h: f64,
+) {
+    let vi = tether.vertex.to_u64()
+    if vi >= pos.len() { return }
+    let wp = inv_mass[vi]
+    let wb = rb.inv_mass
+    if wp <= 0.0 && wb <= 0.0 { return }
+
+    let r = rb.quat.mul_vec3(tether.local_anchor)
+    let anchor = rb.pos.add(r)
+    let c = pos[vi].sub(anchor)
+    let alpha_t = tether.compliance / (h * h)
+
+    // Effective inverse mass matrix K = (wp + wb + alpha_t) I - [r]_x * I_B^{-1} * [r]_x
+    let base_diag = wp + wb + alpha_t
+    let k_mat = if wb > 0.0 && !dmat3_is_zero(rb.inv_inertia_world) {
+        let rx = skew_mat3(r)
+        let rot_term = rx.mul_mat3(rb.inv_inertia_world).mul_mat3(rx)
+        pe_math.DMat3 {
+            x_axis: pe_math.DVec3 { x: base_diag - rot_term.x_axis.x, y: -rot_term.x_axis.y, z: -rot_term.x_axis.z }
+            y_axis: pe_math.DVec3 { x: -rot_term.y_axis.x, y: base_diag - rot_term.y_axis.y, z: -rot_term.y_axis.z }
+            z_axis: pe_math.DVec3 { x: -rot_term.z_axis.x, y: -rot_term.z_axis.y, z: base_diag - rot_term.z_axis.z }
+        }
+    } else {
+        pe_math.DMat3.from_diagonal(pe_math.DVec3.splat(base_diag))
+    }
+
+    let det = k_mat.determinant()
+    if std.f64.abs(det) <= 1.0e-30 { return }
+    let rhs = c.add(tether.lambda.scale(alpha_t)).neg()
+    let d_lambda = dmat3_inverse(k_mat).mul_vec3(rhs)
+    tether.lambda = tether.lambda.add(d_lambda)
+
+    if wp > 0.0 {
+        pos[vi] = pos[vi].add(d_lambda.scale(wp))
+    }
+    if wb > 0.0 {
+        rb.pos = rb.pos.sub(d_lambda.scale(wb))
+        if !dmat3_is_zero(rb.inv_inertia_world) {
+            let dtheta = rb.inv_inertia_world.mul_vec3(r.cross(d_lambda)).neg()
+            let dq = dquat_from_scaled_axis(dtheta)
+            rb.quat = dq.mul_quat(rb.quat).normalize()
+            rb.inv_inertia_world = inv_inertia_world(rb.quat, rb.moments, .None)
+        }
+    }
+    tether.last_impulse = d_lambda.scale(1.0 / h)
+}
+
+/// Resolves vertex vs static plane/sphere/AABB collisions with XPBD Coulomb friction.
+@deterministic
+priv fn resolve_vertex_colliders(
+    mut pos: [pe_math.DVec3],
+    prev_pos: [pe_math.DVec3],
+    inv_mass: [f64],
+    colliders: [SoftCollider],
+    friction: f64,
+    mut contact_hit: [bool],
+    mut contact_normal: [pe_math.DVec3],
+) {
+    let nv = pos.len()
+    let nc = colliders.len()
+    for i in 0u64..nv {
+        contact_hit[i] = false
+    }
+    if nc == 0u64 { return }
+
+    for i in 0u64..nv {
+        if inv_mass[i] <= 0.0 { continue }
+        let p = pos[i]
+        let p_prev = prev_pos[i]
+        for ci in 0u64..nc {
+            let hit = false
+            let n = pe_math.DVec3.zero()
+            let depth = 0.0
+
+            match colliders[ci] {
+                .Plane { normal, offset } => {
+                    let n_unit = normal.normalize_or_zero()
+                    let dist = n_unit.dot(p) - offset
+                    if dist < 0.0 {
+                        depth = -dist
+                        n = n_unit
+                        p = p.add(n.scale(depth))
+                        hit = true
+                    }
+                }
+                .Sphere { center, radius } => {
+                    let diff = p.sub(center)
+                    let dist2 = diff.length_squared()
+                    let r2 = radius * radius
+                    if dist2 < r2 {
+                        let dist = std.f64.sqrt(dist2)
+                        n = if dist > 1.0e-12 { diff.scale(1.0 / dist) } else { pe_math.DVec3.unit_y() }
+                        depth = radius - dist
+                        p = center.add(n.scale(radius))
+                        hit = true
+                    }
+                }
+                .Aabb { min, max } => {
+                    if p.x > min.x && p.x < max.x && p.y > min.y && p.y < max.y && p.z > min.z && p.z < max.z {
+                        let dx_lo = p.x - min.x
+                        let dx_hi = max.x - p.x
+                        let dy_lo = p.y - min.y
+                        let dy_hi = max.y - p.y
+                        let dz_lo = p.z - min.z
+                        let dz_hi = max.z - p.z
+                        let best = dx_lo
+                        n = pe_math.DVec3 { x: -1.0, y: 0.0, z: 0.0 }
+                        if dx_hi < best { best = dx_hi; n = pe_math.DVec3 { x: 1.0, y: 0.0, z: 0.0 } }
+                        if dy_lo < best { best = dy_lo; n = pe_math.DVec3 { x: 0.0, y: -1.0, z: 0.0 } }
+                        if dy_hi < best { best = dy_hi; n = pe_math.DVec3 { x: 0.0, y: 1.0, z: 0.0 } }
+                        if dz_lo < best { best = dz_lo; n = pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 } }
+                        if dz_hi < best { best = dz_hi; n = pe_math.DVec3 { x: 0.0, y: 0.0, z: 1.0 } }
+                        depth = best
+                        p = p.add(n.scale(depth))
+                        hit = true
+                    }
+                }
+            }
+
+            if hit {
+                if friction > 0.0 && depth > 0.0 {
+                    let dx = p.sub(p_prev)
+                    let dx_t = dx.sub(n.scale(dx.dot(n)))
+                    let t_len = dx_t.length()
+                    if t_len > 1.0e-12 {
+                        let max_fric = friction * depth
+                        if t_len <= max_fric {
+                            p = p.sub(dx_t)
+                        } else {
+                            p = p.sub(dx_t.scale(max_fric / t_len))
+                        }
+                    }
+                }
+                contact_hit[i] = true
+                contact_normal[i] = n
+            }
+        }
+        pos[i] = p
+    }
+}
+
+/// Solves all colored tetrahedron batches for one XPBD iteration, dispatching parallel colors
+/// across `std.sync.SimPool` with 0-ULP `1T == 2T == 4T` determinism.
+@deterministic
+priv fn solve_colored_tets(
+    mut sb: SoftBody,
+    inv_mu_h2: f64,
+    inv_lam_h2: f64,
+    gamma_rest: f64,
+    ray_k: f64,
+) {
+    let threads = std.sync.SimPool.configured_threads()
+    let active = sb.colors.active_colors
+    let nv = sb.pos.len()
+
+    for c in 0u64..active {
+        let lo = sb.colors.starts[c]
+        let hi = sb.colors.ends[c]
+        let count = hi - lo
+        if count == 0u64 { continue }
+
+        if threads > 1u64 && count >= SOFT_PAR_THRESHOLD {
+            let chunk_raw = (count + threads * 2u64 - 1u64) / (threads * 2u64)
+            let chunk_len = if chunk_raw < 8u64 { 8u64 } else { chunk_raw }
+            let x_ro = sb.pos.view_of()
+            let xp_ro = sb.prev_pos.view_of()
+            let w_ro = sb.inv_mass.view_of()
+            let tsl = sb.colored_tets.slice_mut(lo, hi)
+            std.sync.SimPool.par_chunks_mut(mut tsl, chunk_len, |_ci, mut chunk| {
+                for k in 0u64..chunk.len() {
+                    solve_tet_elem(
+                        mut chunk[k], x_ro, xp_ro, w_ro,
+                        inv_mu_h2, inv_lam_h2, gamma_rest, ray_k,
+                    )
+                }
+            })
+            // Scatter vertex-disjoint deltas in canonical slot order
+            for k in lo..hi {
+                let tv = sb.colored_tets[k].v
+                let i0 = tv[0u64].to_u64()
+                let i1 = tv[1u64].to_u64()
+                let i2 = tv[2u64].to_u64()
+                let i3 = tv[3u64].to_u64()
+                if sb.inv_mass[i0] > 0.0 { sb.pos[i0] = sb.pos[i0].add(sb.colored_tets[k].dx0) }
+                if sb.inv_mass[i1] > 0.0 { sb.pos[i1] = sb.pos[i1].add(sb.colored_tets[k].dx1) }
+                if sb.inv_mass[i2] > 0.0 { sb.pos[i2] = sb.pos[i2].add(sb.colored_tets[k].dx2) }
+                if sb.inv_mass[i3] > 0.0 { sb.pos[i3] = sb.pos[i3].add(sb.colored_tets[k].dx3) }
+            }
+        } else {
+            let tsl = sb.colored_tets.slice_mut(lo, hi)
+            for k in 0u64..count {
+                solve_tet_elem(
+                    mut tsl[k], sb.pos.view_of(), sb.prev_pos.view_of(), sb.inv_mass.view_of(),
+                    inv_mu_h2, inv_lam_h2, gamma_rest, ray_k,
+                )
+                let tv = tsl[k].v
+                let i0 = tv[0u64].to_u64()
+                let i1 = tv[1u64].to_u64()
+                let i2 = tv[2u64].to_u64()
+                let i3 = tv[3u64].to_u64()
+                if i0 < nv && sb.inv_mass[i0] > 0.0 { sb.pos[i0] = sb.pos[i0].add(tsl[k].dx0) }
+                if i1 < nv && sb.inv_mass[i1] > 0.0 { sb.pos[i1] = sb.pos[i1].add(tsl[k].dx1) }
+                if i2 < nv && sb.inv_mass[i2] > 0.0 { sb.pos[i2] = sb.pos[i2].add(tsl[k].dx2) }
+                if i3 < nv && sb.inv_mass[i3] > 0.0 { sb.pos[i3] = sb.pos[i3].add(tsl[k].dx3) }
+            }
+        }
+    }
+
+    // Serial overflow bucket (only if a mesh vertex had valence > 128)
+    if sb.colors.has_overflow {
+        let lo = sb.colors.starts[SOFT_OVERFLOW_COLOR]
+        let hi = sb.colors.ends[SOFT_OVERFLOW_COLOR]
+        let tsl = sb.colored_tets.slice_mut(lo, hi)
+        for k in 0u64..(hi - lo) {
+            solve_tet_elem(
+                mut tsl[k], sb.pos.view_of(), sb.prev_pos.view_of(), sb.inv_mass.view_of(),
+                inv_mu_h2, inv_lam_h2, gamma_rest, ray_k,
+            )
+            let tv = tsl[k].v
+            let i0 = tv[0u64].to_u64()
+            let i1 = tv[1u64].to_u64()
+            let i2 = tv[2u64].to_u64()
+            let i3 = tv[3u64].to_u64()
+            if sb.inv_mass[i0] > 0.0 { sb.pos[i0] = sb.pos[i0].add(tsl[k].dx0) }
+            if sb.inv_mass[i1] > 0.0 { sb.pos[i1] = sb.pos[i1].add(tsl[k].dx1) }
+            if sb.inv_mass[i2] > 0.0 { sb.pos[i2] = sb.pos[i2].add(tsl[k].dx2) }
+            if sb.inv_mass[i3] > 0.0 { sb.pos[i3] = sb.pos[i3].add(tsl[k].dx3) }
+        }
+    }
+}
+
+/// Steps the softbody (and any coupled standalone `SoftRigidBody` tethers) by `dt` seconds.
+@deterministic
+pub fn SoftBody.step_coupled(
+    mut sb: SoftBody,
+    mut rigids: [SoftRigidBody],
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) {
+    if dt <= 0.0 { return }
+    let substeps = if cfg.substeps < 1u32 { 1u32 } else { cfg.substeps }
+    let iters = if cfg.iterations < 1u32 { 1u32 } else { cfg.iterations }
+    let h = dt / substeps.to_f64()
+    let inv_h = 1.0 / h
+
+    let (mu, lam) = sb.material.lame_params()
+    let gamma_rest = 1.0 + mu / lam
+    let inv_mu_h2 = 1.0 / (mu * h * h)
+    let inv_lam_h2 = 1.0 / (lam * h * h)
+    let ray_k = sb.material.damping_stiffness * inv_h
+    let mass_damp = 1.0 / (1.0 + sb.material.damping_mass * h)
+
+    let nv = sb.pos.len()
+    let nt = sb.colored_tets.len()
+    let nr = rigids.len()
+
+    for _sub in 0u32..substeps {
+        // 1. Predict vertex positions under gravity
+        for i in 0u64..nv {
+            let p = sb.pos[i]
+            sb.prev_pos[i] = p
+            let w = sb.inv_mass[i]
+            if w > 0.0 {
+                let v = sb.vel[i].add(cfg.gravity.scale(h))
+                sb.pre_vel[i] = v
+                sb.pos[i] = p.add(v.scale(h))
+            } else {
+                sb.pre_vel[i] = pe_math.DVec3.zero()
+            }
+        }
+
+        // 2. Predict coupled rigid body poses
+        for ri in 0u64..nr {
+            rigids[ri].prev_pos = rigids[ri].pos
+            rigids[ri].prev_quat = rigids[ri].quat
+            if rigids[ri].inv_mass > 0.0 {
+                let v = rigids[ri].vel.add(cfg.gravity.scale(rigids[ri].gravity_scale * h))
+                rigids[ri].vel = v
+                rigids[ri].pos = rigids[ri].pos.add(v.scale(h))
+                let dq = dquat_from_scaled_axis(rigids[ri].omega.scale(h))
+                rigids[ri].quat = dq.mul_quat(rigids[ri].quat).normalize()
+                rigids[ri].inv_inertia_world = inv_inertia_world(rigids[ri].quat, rigids[ri].moments, .None)
+            }
+        }
+
+        // 3. Reset XPBD Lagrange multipliers for this substep
+        for k in 0u64..nt {
+            sb.colored_tets[k].lambda_d = 0.0
+            sb.colored_tets[k].lambda_h = 0.0
+        }
+        for ti in 0u64..sb.tethers.len() {
+            sb.tethers[ti].lambda = pe_math.DVec3.zero()
+        }
+
+        // 4. Solve XPBD constraints (Neo-Hookean tets, pins, two-way rigid tethers, colliders)
+        for _it in 0u32..iters {
+            solve_colored_tets(mut sb, inv_mu_h2, inv_lam_h2, gamma_rest, ray_k)
+
+            // Fixed / kinematic vertex pins
+            for pi in 0u64..sb.pins.len() {
+                let pin = sb.pins[pi]
+                let vi = pin.vertex.to_u64()
+                if vi >= nv { continue }
+                if pin.compliance == 0.0 {
+                    sb.pos[vi] = pin.target
+                } else {
+                    let w = sb.inv_mass[vi]
+                    if w > 0.0 {
+                        let a_pin = pin.compliance / (h * h)
+                        let diff = sb.pos[vi].sub(pin.target)
+                        let scale = w / (w + a_pin)
+                        sb.pos[vi] = sb.pos[vi].sub(diff.scale(scale))
+                    }
+                }
+            }
+
+            // Two-way rigid-body tethers
+            for ti in 0u64..sb.tethers.len() {
+                let ridx = sb.tethers[ti].rigid_index.to_u64()
+                if ridx < nr {
+                    solve_tether_rigid(
+                        mut sb.pos.slice_mut(0u64, nv),
+                        sb.inv_mass.view_of(),
+                        mut rigids[ridx],
+                        mut sb.tethers[ti],
+                        h,
+                    )
+                }
+            }
+
+            // Static plane / sphere / AABB collisions with Coulomb friction
+            resolve_vertex_colliders(
+                mut sb.pos.slice_mut(0u64, nv),
+                sb.prev_pos.view_of(),
+                sb.inv_mass.view_of(),
+                colliders,
+                sb.material.friction,
+                mut sb.contact_hit.slice_mut(0u64, nv),
+                mut sb.contact_normal.slice_mut(0u64, nv),
+            )
+        }
+
+        // 5. Derive vertex velocities, apply optional contact restitution & Rayleigh mass damping
+        for i in 0u64..nv {
+            if sb.inv_mass[i] > 0.0 {
+                let v = sb.pos[i].sub(sb.prev_pos[i]).scale(inv_h)
+                if sb.contact_hit[i] && cfg.restitution > 0.0 {
+                    let n = sb.contact_normal[i]
+                    let vn_old = sb.pre_vel[i].dot(n)
+                    if vn_old < -0.15 {
+                        let vn_new = v.dot(n)
+                        let target_vn = -cfg.restitution * vn_old
+                        if vn_new < target_vn {
+                            v = v.add(n.scale(target_vn - vn_new))
+                        }
+                    }
+                }
+                v = v.scale(mass_damp)
+                if cfg.sleep_speed > 0.0 && v.length_squared() < cfg.sleep_speed * cfg.sleep_speed {
+                    v = pe_math.DVec3.zero()
+                }
+                sb.vel[i] = v
+            } else {
+                sb.vel[i] = pe_math.DVec3.zero()
+            }
+        }
+
+        // 6. Derive coupled rigid body velocities from XPBD pose corrections
+        for ri in 0u64..nr {
+            if rigids[ri].inv_mass > 0.0 {
+                rigids[ri].vel = rigids[ri].pos.sub(rigids[ri].prev_pos).scale(inv_h)
+                rigids[ri].omega = rotation_delta(rigids[ri].prev_quat, rigids[ri].quat).scale(inv_h)
+            }
+        }
+    }
+}
+
+/// Steps a standalone softbody (without rigid tethers) by `dt` seconds.
+@deterministic
+pub fn SoftBody.step(
+    mut sb: SoftBody,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) {
+    let empty_rigids = Vec.new<SoftRigidBody>()
+    sb.step_coupled(mut empty_rigids.slice_mut(0u64, 0u64), dt, cfg, colliders)
+}
+
+/// Steps the softbody with two-way impulse feedback against live `world.Physics` rigid bodies!
+/// Each tethered `world.Physics` body drives the softbody and receives the exact equal-and-opposite
+/// linear and angular reaction impulse via `BodyAction.Impulse` / `BodyAction.AngularImpulse`.
+@deterministic
+pub fn SoftBody.step_with_physics(
+    mut sb: SoftBody,
+    mut physics: Physics,
+    dt: f64,
+    cfg: SoftStepConfig,
+    colliders: [SoftCollider],
+) -> Result<(), str> {
+    let nteth = sb.tethers.len()
+    if nteth == 0u64 {
+        sb.step(dt, cfg, colliders)
+        return .Ok(())
+    }
+
+    // Collect unique tethered rigid body IDs from `world.Physics` in canonical tether order
+    let body_ids = Vec.new<str>()
+    let rigids = Vec.new<SoftRigidBody>()
+    let init_vels = Vec.new<pe_math.DVec3>()
+    let init_omegas = Vec.new<pe_math.DVec3>()
+    let masses = Vec.new<f64>()
+    let world_inertias = Vec.new<pe_math.DMat3>()
+
+    for ti in 0u64..nteth {
+        let bid = sb.tethers[ti].body_id
+        let found_idx: i64 = for k in 0u64..body_ids.len() {
+            if body_ids[k] == bid { break k.to_i64() }
+        } else { -1i64 }
+        if found_idx >= 0i64 {
+            sb.tethers[ti].rigid_index = found_idx.to_u32()
+            continue
+        }
+        let .Some(bref) = physics.body_ref(bid) else {
+            sb.tethers[ti].rigid_index = 0xffff_ffffu32
+            continue
+        }
+        let .Some(entry) = physics.body_at(bref) else {
+            sb.tethers[ti].rigid_index = 0xffff_ffffu32
+            continue
+        }
+        let ridx = body_ids.len()
+        sb.tethers[ti].rigid_index = ridx.to_u32()
+        body_ids.push(bid.clone())
+
+        let is_dyn = entry.body.kind == .Dynamic && entry.pose.enabled && entry.body.mass > 0.0f32
+        let m_f64 = if is_dyn { entry.body.mass.to_f64() } else { 0.0 }
+        let inv_m = if is_dyn { 1.0 / m_f64 } else { 0.0 }
+        let q = quat_d(entry.pose.rotation)
+        let com_world = vec3_d(entry.pose.translation).add(q.mul_vec3(vec3_d(entry.body.center_of_mass)))
+        let v0 = vec3_d(entry.pose.velocity)
+        let w0 = vec3_d(entry.pose.angular_velocity)
+        let inv_i = if is_dyn && !entry.body.lock_rotation {
+            inv_inertia_world(q, entry.moments, entry.principal)
+        } else {
+            pe_math.DMat3.zero()
+        }
+        let pq = match entry.principal {
+            .Some(oq) => q.mul_quat(quat_d(oq))
+            .None => q
+        }
+        let rmat = pe_math.DMat3.from_quat(pq)
+        let i_world = if is_dyn && !entry.body.lock_rotation {
+            rmat.mul_mat3(pe_math.DMat3.from_diagonal(entry.moments)).mul_mat3(rmat.transpose())
+        } else {
+            pe_math.DMat3.zero()
+        }
+
+        rigids.push(SoftRigidBody {
+            pos: com_world, prev_pos: com_world
+            quat: q, prev_quat: q
+            vel: v0, omega: w0
+            inv_mass: inv_m
+            moments: if is_dyn && !entry.body.lock_rotation { entry.moments } else { pe_math.DVec3.zero() }
+            inv_inertia_world: inv_i
+            gravity_scale: 0.0 // Physics world already applies gravity to its bodies
+        })
+        init_vels.push(v0)
+        init_omegas.push(w0)
+        masses.push(m_f64)
+        world_inertias.push(i_world)
+    }
+
+    let nr = rigids.len()
+    sb.step_coupled(mut rigids.slice_mut(0u64, nr), dt, cfg, colliders)
+
+    // Deliver exact reaction linear & angular impulses back into `world.Physics`
+    for ri in 0u64..nr {
+        if rigids[ri].inv_mass <= 0.0 { continue }
+        let dv = rigids[ri].vel.sub(init_vels[ri])
+        let dw = rigids[ri].omega.sub(init_omegas[ri])
+        let lin_imp = dv.scale(masses[ri])
+        if lin_imp.length_squared() > 1.0e-20 {
+            physics.apply(body_ids[ri], .Impulse { v: arr_f32(lin_imp) })?
+        }
+        if !dmat3_is_zero(world_inertias[ri]) {
+            let ang_imp = world_inertias[ri].mul_vec3(dw)
+            if ang_imp.length_squared() > 1.0e-20 {
+                physics.apply(body_ids[ri], .AngularImpulse { w: arr_f32(ang_imp) })?
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Diagnostics, Volume Conservation & Bit-Exact Deterministic Digest
+// ============================================================================
+
+@deterministic
+pub fn SoftBody.vertex_count(sb: SoftBody) -> u64 { sb.pos.len() }
+
+@deterministic
+pub fn SoftBody.tet_count(sb: SoftBody) -> u64 { sb.tets_orig.len() }
+
+@deterministic
+pub fn SoftBody.rest_volume(sb: SoftBody) -> f64 { sb.rest_total_vol }
+
+/// Sum of signed volumes of all tetrahedra in canonical original order.
+@deterministic
+pub fn SoftBody.total_volume(sb: SoftBody) -> f64 {
+    let sum = 0.0
+    for k in 0u64..sb.tets_orig.len() {
+        let tv = sb.tets_orig[k]
+        sum += tet_signed_vol6(
+            sb.pos[tv[0u64].to_u64()],
+            sb.pos[tv[1u64].to_u64()],
+            sb.pos[tv[2u64].to_u64()],
+            sb.pos[tv[3u64].to_u64()],
+        ) / 6.0
+    }
+    sum
+}
+
+/// Number of tetrahedra currently degenerate or inverted (`det(F) <= 0`).
+@deterministic
+pub fn SoftBody.inverted_tet_count(sb: SoftBody) -> u64 {
+    let inv_cnt: u64 = 0u64
+    for k in 0u64..sb.tets_orig.len() {
+        let tv = sb.tets_orig[k]
+        let vol6 = tet_signed_vol6(
+            sb.pos[tv[0u64].to_u64()],
+            sb.pos[tv[1u64].to_u64()],
+            sb.pos[tv[2u64].to_u64()],
+            sb.pos[tv[3u64].to_u64()],
+        )
+        if vol6 <= 0.0 { inv_cnt += 1u64 }
+    }
+    inv_cnt
+}
+
+/// Minimum Jacobian determinant `det(F) = V_current / V_0` across all tetrahedra.
+@deterministic
+pub fn SoftBody.min_det_f(sb: SoftBody) -> f64 {
+    let min_j = 1.0e30
+    for k in 0u64..sb.colored_tets.len() {
+        let tv = sb.colored_tets[k].v
+        let vol = tet_signed_vol6(
+            sb.pos[tv[0u64].to_u64()],
+            sb.pos[tv[1u64].to_u64()],
+            sb.pos[tv[2u64].to_u64()],
+            sb.pos[tv[3u64].to_u64()],
+        ) / 6.0
+        let j = vol / sb.colored_tets[k].rest_vol
+        if j < min_j { min_j = j }
+    }
+    min_j
+}
+
+/// Total mass of dynamic vertices.
+@deterministic
+pub fn SoftBody.total_mass(sb: SoftBody) -> f64 {
+    let m = 0.0
+    for i in 0u64..sb.inv_mass.len() {
+        if sb.inv_mass[i] > 0.0 { m += 1.0 / sb.inv_mass[i] }
+    }
+    m
+}
+
+/// Mass-weighted center of mass of dynamic vertices.
+@deterministic
+pub fn SoftBody.center_of_mass(sb: SoftBody) -> pe_math.DVec3 {
+    let m_sum = 0.0
+    let p_sum = pe_math.DVec3.zero()
+    for i in 0u64..sb.pos.len() {
+        if sb.inv_mass[i] > 0.0 {
+            let m = 1.0 / sb.inv_mass[i]
+            m_sum += m
+            p_sum = p_sum.add(sb.pos[i].scale(m))
+        }
+    }
+    if m_sum > 0.0 { p_sum.scale(1.0 / m_sum) } else { pe_math.DVec3.zero() }
+}
+
+/// Total linear momentum `sum(m_i * v_i)` of dynamic vertices.
+@deterministic
+pub fn SoftBody.linear_momentum(sb: SoftBody) -> pe_math.DVec3 {
+    let p = pe_math.DVec3.zero()
+    for i in 0u64..sb.vel.len() {
+        if sb.inv_mass[i] > 0.0 {
+            p = p.add(sb.vel[i].scale(1.0 / sb.inv_mass[i]))
+        }
+    }
+    p
+}
+
+/// Returns true iff any vertex position or velocity is non-finite (`NaN` or `Inf`).
+@deterministic
+pub fn SoftBody.has_nan(sb: SoftBody) -> bool {
+    for i in 0u64..sb.pos.len() {
+        if !sb.pos[i].is_finite() || !sb.vel[i].is_finite() { return true }
+    }
+    false
+}
+
+@deterministic
+@overflow(wrap)
+priv fn fnv_mix_f64(h: u64, x: f64) -> u64 {
+    let bits = if x == 0.0 { 0u64 } else { std.f64.to_bits(x) }
+    let v = h ^ bits
+    v * 1099511628211u64
+}
+
+/// Bit-exact 64-bit FNV-1a state digest across all vertex positions and velocities.
+@deterministic
+@overflow(wrap)
+pub fn SoftBody.digest_u64(sb: SoftBody) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..sb.pos.len() {
+        let p = sb.pos[i]
+        let v = sb.vel[i]
+        h = fnv_mix_f64(h, p.x)
+        h = fnv_mix_f64(h, p.y)
+        h = fnv_mix_f64(h, p.z)
+        h = fnv_mix_f64(h, v.x)
+        h = fnv_mix_f64(h, v.y)
+        h = fnv_mix_f64(h, v.z)
+    }
+    h
+}

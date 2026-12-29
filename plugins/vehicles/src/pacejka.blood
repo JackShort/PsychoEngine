@@ -1,0 +1,619 @@
+/// Pacejka Magic Formula 6.1 combined-slip tire model coupled to a 3-node
+/// thermodynamic tire model (`TireThermal`: surface tread, carcass core, internal gas +
+/// ideal-gas pressure drift) and progressive tread wear.
+///
+/// Features:
+/// - Load-sensitive Magic Formula 6.1 (`B, C, D, E`) pure longitudinal and lateral curves
+/// - Combined-slip cosine friction-ellipse weighting (`G_xalpha`, `G_ykappa`)
+/// - Camber inclination thrust (`F_ygamma`) and slip shift
+/// - Pneumatic trail self-aligning torque (`M_z = -t(alpha) * F_y + M_zr`)
+/// - 3-node tire thermodynamics (slip friction + carcass hysteresis heating, internal
+///   conduction, road conduction, speed/wetness convective cooling, ideal-gas pressure drift)
+/// - Asymmetric Gaussian grip curve peaking at optimal operating temperature (cold low grip,
+///   optimal peak grip, overheated thermal degradation) and progressive slip-energy tread wear
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vehicles
+
+pub const TIRE_MODEL_DEFAULT: u32 = 0u32
+pub const TIRE_MODEL_PACEJKA: u32 = 1u32
+
+// ============================================================================
+// Configuration & Per-Wheel 3-Node Thermodynamic State
+// ============================================================================
+
+/// Opt-in Pacejka MF 6.1 + 3-node thermal tire parameters.
+/// Intentionally non-`Copy` to stay strictly under the 64 B / 104 B copy-struct guard.
+pub struct PacejkaConfig {
+    // Longitudinal MF 6.1
+    pub b_x: f32
+    pub c_x: f32
+    pub d_x: f32
+    pub e_x: f32
+    // Lateral MF 6.1
+    pub b_y: f32
+    pub c_y: f32
+    pub d_y: f32
+    pub e_y: f32
+    // Load sensitivity, camber & pneumatic trail
+    pub fz0: f32
+    pub load_sens_x: f32
+    pub load_sens_y: f32
+    pub camber_deg: f32
+    pub camber_thrust: f32
+    pub pneumatic_trail: f32
+    // 3-node thermodynamics & wear
+    pub ambient_temp_c: f32
+    pub initial_temp_c: f32
+    pub optimal_temp_c: f32
+    pub cold_sigma_c: f32
+    pub hot_sigma_c: f32
+    pub cold_grip_floor: f32
+    pub hot_grip_floor: f32
+    pub nominal_pressure_kpa: f32
+    pub wear_rate: f32
+    pub wear_grip_loss: f32
+}
+
+@deterministic
+pub fn PacejkaConfig.default() -> PacejkaConfig {
+    PacejkaConfig {
+        b_x: 11.5f32
+        c_x: 1.65f32
+        d_x: 1.18f32
+        e_x: 0.20f32
+        b_y: 9.5f32
+        c_y: 1.35f32
+        d_y: 1.12f32
+        e_y: -0.35f32
+        fz0: 4000.0f32
+        load_sens_x: 0.14f32
+        load_sens_y: 0.16f32
+        camber_deg: -1.5f32
+        camber_thrust: 0.08f32
+        pneumatic_trail: 0.042f32
+        ambient_temp_c: 22.0f32
+        initial_temp_c: 30.0f32
+        optimal_temp_c: 85.0f32
+        cold_sigma_c: 36.0f32
+        hot_sigma_c: 26.0f32
+        cold_grip_floor: 0.62f32
+        hot_grip_floor: 0.55f32
+        nominal_pressure_kpa: 220.0f32
+        wear_rate: 1.2e-7f32
+        wear_grip_loss: 0.32f32
+    }
+}
+
+pub fn PacejkaConfig.clone_cfg(c: PacejkaConfig) -> PacejkaConfig {
+    PacejkaConfig {
+        b_x: c.b_x, c_x: c.c_x, d_x: c.d_x, e_x: c.e_x,
+        b_y: c.b_y, c_y: c.c_y, d_y: c.d_y, e_y: c.e_y,
+        fz0: c.fz0, load_sens_x: c.load_sens_x, load_sens_y: c.load_sens_y,
+        camber_deg: c.camber_deg, camber_thrust: c.camber_thrust,
+        pneumatic_trail: c.pneumatic_trail,
+        ambient_temp_c: c.ambient_temp_c, initial_temp_c: c.initial_temp_c,
+        optimal_temp_c: c.optimal_temp_c, cold_sigma_c: c.cold_sigma_c,
+        hot_sigma_c: c.hot_sigma_c, cold_grip_floor: c.cold_grip_floor,
+        hot_grip_floor: c.hot_grip_floor, nominal_pressure_kpa: c.nominal_pressure_kpa,
+        wear_rate: c.wear_rate, wear_grip_loss: c.wear_grip_loss,
+    }
+}
+
+pub fn PacejkaConfig.validate(c: PacejkaConfig) fails { VehiclesError } {
+    if !in_range_f32(c.b_x, 0.5f32, 60.0f32)
+        || !in_range_f32(c.c_x, 0.5f32, 3.0f32)
+        || !in_range_f32(c.d_x, 0.05f32, 4.0f32)
+        || !in_range_f32(c.e_x, -5.0f32, 1.0f32)
+        || !in_range_f32(c.b_y, 0.5f32, 60.0f32)
+        || !in_range_f32(c.c_y, 0.5f32, 3.0f32)
+        || !in_range_f32(c.d_y, 0.05f32, 4.0f32)
+        || !in_range_f32(c.e_y, -5.0f32, 1.0f32)
+        || !in_range_f32(c.fz0, 100.0f32, 500_000.0f32)
+        || !in_range_f32(c.load_sens_x, 0.0f32, 0.8f32)
+        || !in_range_f32(c.load_sens_y, 0.0f32, 0.8f32)
+        || !in_range_f32(c.camber_deg, -20.0f32, 20.0f32)
+        || !in_range_f32(c.camber_thrust, 0.0f32, 1.0f32)
+        || !in_range_f32(c.pneumatic_trail, 0.0f32, 0.5f32)
+        || !in_range_f32(c.ambient_temp_c, -50.0f32, 80.0f32)
+        || !in_range_f32(c.initial_temp_c, -50.0f32, 250.0f32)
+        || !in_range_f32(c.optimal_temp_c, 10.0f32, 200.0f32)
+        || !in_range_f32(c.cold_sigma_c, 2.0f32, 200.0f32)
+        || !in_range_f32(c.hot_sigma_c, 2.0f32, 200.0f32)
+        || !in_range_f32(c.cold_grip_floor, 0.1f32, 1.0f32)
+        || !in_range_f32(c.hot_grip_floor, 0.1f32, 1.0f32)
+        || !in_range_f32(c.nominal_pressure_kpa, 50.0f32, 1200.0f32)
+        || !in_range_f32(c.wear_rate, 0.0f32, 0.01f32)
+        || !in_range_f32(c.wear_grip_loss, 0.0f32, 0.9f32)
+    {
+        fail veh_err("vehicles.Vehicle.pacejka parameter out of valid range")
+    }
+}
+
+pub fn PacejkaConfig.from_json(v: std.json.Value) -> PacejkaConfig fails { VehiclesError } {
+    reject_unknown_keys(v, [
+        "bx", "cx", "dx", "ex", "by", "cy", "dy", "ey",
+        "fz0", "loadSensX", "loadSensY", "camberDeg", "camberThrust", "pneumaticTrail",
+        "ambientTempC", "initialTempC", "optimalTempC", "coldSigmaC", "hotSigmaC",
+        "coldGripFloor", "hotGripFloor", "nominalPressureKPa", "wearRate", "wearGripLoss",
+    ], "vehicles.Vehicle.pacejka")?
+    let c = PacejkaConfig.default()
+    if jget(v, "bx") is .Some(x) { c.b_x = parse_f32_field(x, "bx")? }
+    if jget(v, "cx") is .Some(x) { c.c_x = parse_f32_field(x, "cx")? }
+    if jget(v, "dx") is .Some(x) { c.d_x = parse_f32_field(x, "dx")? }
+    if jget(v, "ex") is .Some(x) { c.e_x = parse_f32_field(x, "ex")? }
+    if jget(v, "by") is .Some(x) { c.b_y = parse_f32_field(x, "by")? }
+    if jget(v, "cy") is .Some(x) { c.c_y = parse_f32_field(x, "cy")? }
+    if jget(v, "dy") is .Some(x) { c.d_y = parse_f32_field(x, "dy")? }
+    if jget(v, "ey") is .Some(x) { c.e_y = parse_f32_field(x, "ey")? }
+    if jget(v, "fz0") is .Some(x) { c.fz0 = parse_f32_field(x, "fz0")? }
+    if jget(v, "loadSensX") is .Some(x) { c.load_sens_x = parse_f32_field(x, "loadSensX")? }
+    if jget(v, "loadSensY") is .Some(x) { c.load_sens_y = parse_f32_field(x, "loadSensY")? }
+    if jget(v, "camberDeg") is .Some(x) { c.camber_deg = parse_f32_field(x, "camberDeg")? }
+    if jget(v, "camberThrust") is .Some(x) { c.camber_thrust = parse_f32_field(x, "camberThrust")? }
+    if jget(v, "pneumaticTrail") is .Some(x) { c.pneumatic_trail = parse_f32_field(x, "pneumaticTrail")? }
+    if jget(v, "ambientTempC") is .Some(x) { c.ambient_temp_c = parse_f32_field(x, "ambientTempC")? }
+    if jget(v, "initialTempC") is .Some(x) { c.initial_temp_c = parse_f32_field(x, "initialTempC")? }
+    if jget(v, "optimalTempC") is .Some(x) { c.optimal_temp_c = parse_f32_field(x, "optimalTempC")? }
+    if jget(v, "coldSigmaC") is .Some(x) { c.cold_sigma_c = parse_f32_field(x, "coldSigmaC")? }
+    if jget(v, "hotSigmaC") is .Some(x) { c.hot_sigma_c = parse_f32_field(x, "hotSigmaC")? }
+    if jget(v, "coldGripFloor") is .Some(x) { c.cold_grip_floor = parse_f32_field(x, "coldGripFloor")? }
+    if jget(v, "hotGripFloor") is .Some(x) { c.hot_grip_floor = parse_f32_field(x, "hotGripFloor")? }
+    if jget(v, "nominalPressureKPa") is .Some(x) { c.nominal_pressure_kpa = parse_f32_field(x, "nominalPressureKPa")? }
+    if jget(v, "wearRate") is .Some(x) { c.wear_rate = parse_f32_field(x, "wearRate")? }
+    if jget(v, "wearGripLoss") is .Some(x) { c.wear_grip_loss = parse_f32_field(x, "wearGripLoss")? }
+    c
+}
+
+pub fn PacejkaConfig.to_json_norm0(c: PacejkaConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("ambientTempC", jf32_norm0(c.ambient_temp_c))
+    o.put("bx", jf32_norm0(c.b_x))
+    o.put("by", jf32_norm0(c.b_y))
+    o.put("camberDeg", jf32_norm0(c.camber_deg))
+    o.put("camberThrust", jf32_norm0(c.camber_thrust))
+    o.put("coldGripFloor", jf32_norm0(c.cold_grip_floor))
+    o.put("coldSigmaC", jf32_norm0(c.cold_sigma_c))
+    o.put("cx", jf32_norm0(c.c_x))
+    o.put("cy", jf32_norm0(c.c_y))
+    o.put("dx", jf32_norm0(c.d_x))
+    o.put("dy", jf32_norm0(c.d_y))
+    o.put("ex", jf32_norm0(c.e_x))
+    o.put("ey", jf32_norm0(c.e_y))
+    o.put("fz0", jf32_norm0(c.fz0))
+    o.put("hotGripFloor", jf32_norm0(c.hot_grip_floor))
+    o.put("hotSigmaC", jf32_norm0(c.hot_sigma_c))
+    o.put("initialTempC", jf32_norm0(c.initial_temp_c))
+    o.put("loadSensX", jf32_norm0(c.load_sens_x))
+    o.put("loadSensY", jf32_norm0(c.load_sens_y))
+    o.put("nominalPressureKPa", jf32_norm0(c.nominal_pressure_kpa))
+    o.put("optimalTempC", jf32_norm0(c.optimal_temp_c))
+    o.put("pneumaticTrail", jf32_norm0(c.pneumatic_trail))
+    o.put("wearGripLoss", jf32_norm0(c.wear_grip_loss))
+    o.put("wearRate", jf32_norm0(c.wear_rate))
+    o.build()
+}
+
+/// 3-node thermodynamic state for one Pacejka tire (`surface`, `core`, `gas` + pressure & wear).
+/// Compact 32-byte value struct (`<= 64 B`).
+@derive(Copy, Eq, Show)
+pub struct TireThermal {
+    pub surface_temp_c: f32
+    pub core_temp_c: f32
+    pub gas_temp_c: f32
+    pub pressure_kpa: f32
+    pub wear: f32
+    pub grip_scale: f32
+    pub aligning_torque: f32
+    pub camber_rad: f32
+}
+
+@deterministic
+pub fn TireThermal.from_config(cfg: PacejkaConfig) -> TireThermal {
+    let t0 = cfg.initial_temp_c
+    let p = cfg.nominal_pressure_kpa * (t0 + 273.15f32) / f32_max(cfg.ambient_temp_c + 273.15f32, 1.0f32)
+    let camb = cfg.camber_deg * (pe_math.PI_F32 / 180.0f32)
+    let th = TireThermal {
+        surface_temp_c: norm_f32(t0)
+        core_temp_c: norm_f32(t0)
+        gas_temp_c: norm_f32(t0)
+        pressure_kpa: norm_f32(p)
+        wear: 0.0f32
+        grip_scale: 1.0f32
+        aligning_torque: 0.0f32
+        camber_rad: norm_f32(camb)
+    }
+    let (gs, _st) = tire_thermal_grip_scale(th, cfg)
+    th.grip_scale = norm_f32(gs)
+    th
+}
+
+pub fn TireThermal.to_json(th: TireThermal) -> std.json.Value {
+    let o = JObj.new()
+    o.put("surfaceTempC", jf32(th.surface_temp_c))
+    o.put("coreTempC", jf32(th.core_temp_c))
+    o.put("gasTempC", jf32(th.gas_temp_c))
+    o.put("pressureKPa", jf32(th.pressure_kpa))
+    o.put("wear", jf32(th.wear))
+    o.put("gripScale", jf32(th.grip_scale))
+    o.put("aligningTorque", jf32(th.aligning_torque))
+    o.put("camber", jf32(th.camber_rad))
+    o.build()
+}
+
+/// Output of a single Pacejka MF 6.1 combined-slip evaluation. (24 bytes)
+@derive(Copy, Eq, Show)
+pub struct PacejkaEvalOut {
+    pub fx: f32
+    pub fy: f32
+    pub mz: f32
+    pub grip_scale: f32
+    pub trail: f32
+    pub mu_eff: f32
+}
+
+// ============================================================================
+// Pure-Venom `@deterministic` Pacejka MF 6.1 & 3-Node Thermodynamics
+// ============================================================================
+
+/// Pure Magic Formula core: `D * sin(C * atan(B*x - E*(B*x - atan(B*x))))`.
+@deterministic
+@inline
+pub fn mf61_pure(x: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
+    let bx = b * x
+    let at = pe_math.libm_atan_f32(bx)
+    let inner = bx - e * (bx - at)
+    d * pe_math.libm_sin_f32(c * pe_math.libm_atan_f32(inner))
+}
+
+/// Asymmetric Gaussian temperature grip curve + ideal-gas pressure + progressive tread wear.
+/// Returns `(grip_scale, stiffness_scale)`.
+@deterministic
+pub fn tire_thermal_grip_scale(th: TireThermal, cfg: PacejkaConfig) -> (f32, f32) {
+    let dt = th.surface_temp_c - cfg.optimal_temp_c
+    let temp_grip = if dt <= 0.0f32 {
+        let z = dt / f32_max(cfg.cold_sigma_c, 1.0f32)
+        let g = pe_math.libm_exp_f32(-0.5f32 * z * z)
+        cfg.cold_grip_floor + (1.0f32 - cfg.cold_grip_floor) * g
+    } else {
+        let z = dt / f32_max(cfg.hot_sigma_c, 1.0f32)
+        let g = pe_math.libm_exp_f32(-0.5f32 * z * z)
+        let base = cfg.hot_grip_floor + (1.0f32 - cfg.hot_grip_floor) * g
+        // Additional thermal blistering degradation well above optimal window
+        let over = f32_max(z - 1.5f32, 0.0f32)
+        f32_max(base * (1.0f32 - 0.12f32 * over * over), 0.35f32)
+    }
+
+    let p0 = f32_max(cfg.nominal_pressure_kpa, 1.0f32)
+    let dp = (th.pressure_kpa - p0) / p0
+    let press_grip = f32_clamp(1.0f32 - 0.25f32 * dp * dp, 0.85f32, 1.0f32)
+    let stiff_scale = f32_clamp(1.0f32 + 0.35f32 * dp, 0.70f32, 1.35f32)
+
+    let wear_clamped = f32_clamp(th.wear, 0.0f32, 1.0f32)
+    let wear_grip = 1.0f32 - cfg.wear_grip_loss * wear_clamped
+
+    (f32_clamp(temp_grip * press_grip * wear_grip, 0.20f32, 1.15f32), stiff_scale)
+}
+
+/// Evaluates Pacejka Magic Formula 6.1 combined longitudinal/lateral forces, camber thrust,
+/// and pneumatic-trail self-aligning torque for one contact patch.
+@deterministic
+pub fn pacejka_eval(
+    cfg: PacejkaConfig,
+    th: TireThermal,
+    fz: f32,
+    kappa: f32,
+    alpha: f32,
+    road_grip: f32,
+    tire_grip_nominal: f32,
+    wet: f32,
+    wet_loss: f32,
+    camber_rad: f32,
+) -> PacejkaEvalOut {
+    if fz <= 0.0f32 {
+        return PacejkaEvalOut { fx: 0.0f32, fy: 0.0f32, mz: 0.0f32, grip_scale: th.grip_scale, trail: 0.0f32, mu_eff: 0.0f32 }
+    }
+    let (grip_scale, stiff_scale) = tire_thermal_grip_scale(th, cfg)
+    let dfz = f32_clamp((fz - cfg.fz0) / f32_max(cfg.fz0, 1.0f32), -0.85f32, 2.5f32)
+    let rubber_scale = f32_clamp(tire_grip_nominal / 1.13f32, 0.1f32, 4.0f32)
+    let env_scale = f32_max(road_grip * rubber_scale * (1.0f32 - wet * wet_loss), 0.0f32)
+
+    let mu_x = f32_min(f32_max(cfg.d_x * (1.0f32 - cfg.load_sens_x * dfz) * env_scale * grip_scale, 0.02f32), 4.0f32)
+    let mu_y = f32_min(f32_max(cfg.d_y * (1.0f32 - cfg.load_sens_y * dfz) * env_scale * grip_scale, 0.02f32), 4.0f32)
+
+    let load_stiff = 1.0f32 / (1.0f32 + 0.15f32 * f32_max(dfz, 0.0f32))
+    let bx = cfg.b_x * stiff_scale * load_stiff
+    let by = cfg.b_y * stiff_scale * load_stiff
+
+    let dx_peak = mu_x * fz
+    let dy_peak = mu_y * fz
+
+    // Pure longitudinal force Fx0 (positive kappa drives forward)
+    let fx0 = mf61_pure(kappa, bx, cfg.c_x, dx_peak, cfg.e_x)
+
+    // Pure lateral force Fy0 + camber thrust (positive slip angle alpha = sliding right -> restoring Fy < 0)
+    let sin_gamma = pe_math.libm_sin_f32(camber_rad)
+    let alpha_eff = alpha + 0.04f32 * camber_rad
+    let fy_camber = cfg.camber_thrust * 10.0f32 * dy_peak * sin_gamma
+    let fy0 = mf61_pure(-alpha_eff, by, cfg.c_y, dy_peak, cfg.e_y) + fy_camber
+
+    // MF 6.1 combined-slip cosine friction-ellipse weighting functions (G_xalpha, G_ykappa)
+    let bxa = 10.0f32 * pe_math.libm_cos_f32(pe_math.libm_atan_f32(1.2f32 * kappa))
+    let gx = f32_clamp(pe_math.libm_cos_f32(1.05f32 * pe_math.libm_atan_f32(bxa * alpha)), 0.05f32, 1.0f32)
+
+    let byk = 8.5f32 * pe_math.libm_cos_f32(pe_math.libm_atan_f32(1.5f32 * alpha))
+    let gy = f32_clamp(pe_math.libm_cos_f32(1.08f32 * pe_math.libm_atan_f32(byk * kappa)), 0.05f32, 1.0f32)
+
+    let fx = gx * fx0
+    let fy = gy * fy0
+
+    // Guarantee friction-ellipse bound including camber thrust
+    let nx = fx / f32_max(dx_peak, 1.0e-4f32)
+    let ny = fy / f32_max(dy_peak, 1.0e-4f32)
+    let ell = sqrt_f32(nx * nx + ny * ny)
+    if ell > 1.0f32 {
+        let inv = 1.0f32 / ell
+        fx = fx * inv
+        fy = fy * inv
+    }
+
+    // Pneumatic trail t(alpha) and self-aligning torque Mz = -t * Fy + Mzr
+    let dt_peak = cfg.pneumatic_trail * f32_clamp(1.0f32 + 0.25f32 * dfz, 0.5f32, 1.75f32)
+    let alpha_eq = sqrt_f32(alpha * alpha + 0.6f32 * kappa * kappa) * signum_f32(alpha)
+    let bt_a = 10.5f32 * alpha_eq
+    let at_bt = pe_math.libm_atan_f32(bt_a)
+    let trail_cos = pe_math.libm_cos_f32(1.15f32 * pe_math.libm_atan_f32(bt_a + 0.8f32 * (bt_a - at_bt)))
+    let cos_a = pe_math.libm_cos_f32(f32_clamp(alpha, -1.5f32, 1.5f32))
+    let trail = dt_peak * trail_cos * cos_a
+    let mzr = 0.015f32 * dt_peak * fz * sin_gamma * cos_a
+    let mz = -trail * fy + mzr
+
+    PacejkaEvalOut {
+        fx, fy, mz, grip_scale, trail,
+        mu_eff: f32_max(mu_x, mu_y),
+    }
+}
+
+/// Advances the 3-node tire thermodynamic model (tread surface, carcass core, internal gas +
+/// ideal-gas pressure drift) and progressive slip-energy tread wear by `dt` seconds.
+@deterministic
+pub fn tire_thermal_step(
+    mut th: TireThermal,
+    cfg: PacejkaConfig,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    v_slip_x: f32,
+    v_slip_y: f32,
+    v_roll: f32,
+    wet: f32,
+    dt: f32,
+) {
+    if dt <= 0.0f32 { return }
+    let speed = std.f32.abs(v_roll)
+
+    // 1. Heat generation (W): frictional sliding work into surface, carcass flexing hysteresis into core
+    let slip_power = std.f32.abs(fx * v_slip_x) + std.f32.abs(fy * v_slip_y)
+    let q_slip = 0.65f32 * slip_power
+    let q_hyst = 0.0085f32 * f32_max(fz, 0.0f32) * speed
+
+    // 2. Conductive & convective heat transfer (W)
+    let h_sc = 22.0f32
+    let h_cg = 9.5f32
+    let q_sc = h_sc * (th.surface_temp_c - th.core_temp_c)
+    let q_cg = h_cg * (th.core_temp_c - th.gas_temp_c)
+
+    let air_h = (6.0f32 + 1.8f32 * sqrt_f32(speed * speed * 0.4f32 + speed)) * (1.0f32 + 2.5f32 * wet)
+    let q_air = air_h * (th.surface_temp_c - cfg.ambient_temp_c)
+    let q_road = if fz > 0.0f32 { 10.0f32 * (th.surface_temp_c - cfg.ambient_temp_c) } else { 0.0f32 }
+
+    // Thermal capacities (J/K)
+    let c_surf = 480.0f32
+    let c_core = 3800.0f32
+    let c_gas = 120.0f32
+
+    let next_surf = f32_clamp(th.surface_temp_c + ((q_slip - q_sc - q_air - q_road) / c_surf) * dt, -40.0f32, 260.0f32)
+    let next_core = f32_clamp(th.core_temp_c + ((q_hyst + q_sc - q_cg) / c_core) * dt, -40.0f32, 240.0f32)
+    let next_gas = f32_clamp(th.gas_temp_c + (q_cg / c_gas) * dt, -40.0f32, 220.0f32)
+
+    th.surface_temp_c = norm_f32(next_surf)
+    th.core_temp_c = norm_f32(next_core)
+    th.gas_temp_c = norm_f32(next_gas)
+
+    // 3. Ideal-gas internal inflation pressure drift
+    let t_ref_k = f32_max(cfg.ambient_temp_c + 273.15f32, 1.0f32)
+    let p_kpa = cfg.nominal_pressure_kpa * (th.gas_temp_c + 273.15f32) / t_ref_k
+    th.pressure_kpa = norm_f32(p_kpa)
+
+    // 4. Progressive tread wear (accelerated when operating above optimal temperature)
+    let over_norm = f32_max((th.surface_temp_c - cfg.optimal_temp_c) / f32_max(cfg.hot_sigma_c, 1.0f32), 0.0f32)
+    let thermal_wear = 1.0f32 + 2.0f32 * over_norm * over_norm
+    let d_wear = cfg.wear_rate * slip_power * dt * thermal_wear
+    th.wear = norm_f32(f32_clamp(th.wear + d_wear, 0.0f32, 1.0f32))
+
+    let (gs, _st) = tire_thermal_grip_scale(th, cfg)
+    th.grip_scale = norm_f32(gs)
+}
+
+/// Ensures `entry.runtime.tire_thermal` has `count` initialized `TireThermal` slots.
+@deterministic
+pub fn ensure_tire_thermal(mut entry: VehicleEntry, count: u64) {
+    let cfg = match entry.vehicle.pacejka {
+        .Some(p) => p.clone_cfg()
+        .None => PacejkaConfig.default()
+    }
+    if entry.runtime.tire_thermal.len() < count {
+        let need = count - entry.runtime.tire_thermal.len()
+        entry.runtime.tire_thermal.reserve(need)
+        let init = TireThermal.from_config(cfg)
+        for _ in 0u64..need {
+            entry.runtime.tire_thermal.push(init)
+        }
+    }
+}
+
+// ============================================================================
+// Coupled Pacejka MF 6.1 + Thermal Tire Solver (`pacejka_tires_solve`)
+// ============================================================================
+
+@deterministic
+pub fn pacejka_tires_solve(
+    mut car: Motion,
+    mut ws: [Wheel],
+    mut roads: [Road],
+    mut entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    frame: StepFrame,
+    mut out: StepReport,
+) -> ArcadeWrench {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    if count == 0u64 { return ArcadeWrench.none() }
+    let dt = frame.dt
+    let cfg = match entry.vehicle.pacejka {
+        .Some(p) => p.clone_cfg()
+        .None => PacejkaConfig.default()
+    }
+    ensure_tire_thermal(mut entry, count)
+
+    // Reuse existing powertrain, differential, ABS/TC/ESC, and arcade aids
+    let wrench = tires_drive(car, mut ws, roads, mut entry, ground, roles, frame, mut out)
+
+    // Apply normal suspension impulses first
+    for i in 0u64..count {
+        let w = ws[i]
+        if w.load > 0.0f32 {
+            let j = w.normal.scale(w.load * dt)
+            car.impulse(j, w.point)
+            if roads[w.road].motion.inv_mass > 0.0f32 {
+                let rm = roads[w.road].motion
+                rm.impulse(j.neg(), w.point)
+                roads[w.road].motion = rm
+            }
+        }
+    }
+
+    let net_aligning_mz = 0.0f32
+    let base_camber_rad = cfg.camber_deg * (pe_math.PI_F32 / 180.0f32)
+
+    for i in 0u64..count {
+        let w = ws[i]
+        let th = entry.runtime.tire_thermal[i]
+        // Mirror static camber sign between left (`x < 0`) and right (`x >= 0`) wheels
+        let side_sign = if entry.vehicle.mounts[i][0u64] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let wheel_camber = base_camber_rad * side_sign
+        th.camber_rad = norm_f32(wheel_camber)
+
+        if w.load <= 0.0f32 {
+            // Airborne wheel still cools by ambient convection & keeps spinning freely
+            let spin = approach(w.omega, 0.0f32, dt * w.brake / f32_max(w.inertia, 1.0e-4f32))
+            tire_thermal_step(mut th, cfg, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, spin * w.radius, out.wet[i], dt)
+            th.aligning_torque = 0.0f32
+            entry.runtime.tire_thermal[i] = th
+            out.wheels[i][2u64] = spin
+            out.wheels[i][3u64] = rem_tau_f32(w.phase + spin * dt)
+            out.forces[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            out.torques[i] = [w.drive, (w.omega - spin) * w.inertia / dt, 0.0f32, 0.0f32]
+            continue
+        }
+
+        let road = roads[w.road]
+        let (u, v) = tire_relative(car, road.motion, w)
+        let wet_loss = match road.wet_loss_override { .Some(wl) => wl, .None => entry.vehicle.wet_loss }
+
+        // Predict effective rim velocity after brake torque (clamping brake against wheel reversal)
+        let omega_post_brake = approach(w.omega, 0.0f32, dt * w.brake / f32_max(w.inertia, 1.0e-4f32))
+        let rim = omega_post_brake * w.radius
+        let v_denom = f32_max(f32_max(std.f32.abs(u), std.f32.abs(rim)), 0.5f32)
+        let kappa = f32_clamp((rim - u) / v_denom, -2.0f32, 2.0f32)
+        let alpha = angle_f32(v, f32_max(std.f32.abs(u), 0.35f32))
+
+        let ev = pacejka_eval(
+            cfg, th, w.load, kappa, alpha,
+            road.grip, entry.vehicle.rubber[i][1u64], out.wet[i], wet_loss, wheel_camber,
+        )
+
+        // Effective inverse masses along forward & lateral contact patch axes for implicit stability
+        let k_xx = car.inverse(w.point, w.fwd, w.fwd) + road.motion.inverse(w.point, w.fwd, w.fwd)
+        let k_yy = car.inverse(w.point, w.right, w.right) + road.motion.inverse(w.point, w.right, w.right)
+        let r2_inv_i = (w.radius * w.radius) / f32_max(w.inertia, 1.0e-4f32)
+        let k_slip_x = f32_max(k_xx + r2_inv_i, 1.0e-7f32)
+        let k_slip_y = f32_max(k_yy, 1.0e-7f32)
+
+        // Target impulses from MF 6.1 forces, clamped against single-tick kinematic overshooting
+        let v_slip_x_raw = rim - u
+        let jx_max_stop = std.f32.abs(v_slip_x_raw) / k_slip_x
+        let jx_raw = ev.fx * dt
+        let jx = if std.f32.abs(jx_raw) > jx_max_stop {
+            jx_max_stop * signum_f32(jx_raw)
+        } else {
+            jx_raw
+        }
+
+        // Also handle pure braking hold at near-zero speed when brakes lock the wheel
+        if w.brake > 1.0f32 && std.f32.abs(u) < 0.4f32 && std.f32.abs(w.drive) < 1.0f32 {
+            let j_hold = f32_clamp(-u / f32_max(k_xx, 1.0e-7f32), -ev.mu_eff * w.load * dt, ev.mu_eff * w.load * dt)
+            if std.f32.abs(j_hold) > std.f32.abs(jx) {
+                jx = j_hold
+            }
+        }
+
+        let jy_max_stop = std.f32.abs(v) / k_slip_y
+        let jy_raw = ev.fy * dt
+        let jy = if std.f32.abs(jy_raw) > jy_max_stop {
+            jy_max_stop * signum_f32(jy_raw)
+        } else {
+            jy_raw
+        }
+
+        w.jx = jx
+        w.jy = jy
+        w.limit = ev.mu_eff * w.load
+
+        let d_vec = w.fwd.scale(jx).add(w.right.scale(jy))
+        car.impulse(d_vec, w.point)
+        if road.motion.inv_mass > 0.0f32 {
+            let rm = roads[w.road].motion
+            rm.impulse(d_vec.neg(), w.point)
+            roads[w.road].motion = rm
+        }
+
+        // Update wheel spin with reaction torque from longitudinal ground impulse
+        let before = w.omega - jx * w.radius / f32_max(w.inertia, 1.0e-4f32)
+        let spin = approach(before, 0.0f32, dt * w.brake / f32_max(w.inertia, 1.0e-4f32))
+        let fx_act = jx / dt
+        let fy_act = jy / dt
+
+        // Advance 3-node thermal model & tread wear using post-contact slip velocities
+        let (u_post, v_post) = tire_relative(car, roads[w.road].motion, w)
+        let vsx = spin * w.radius - u_post
+        let vsy = v_post
+        tire_thermal_step(mut th, cfg, fx_act, fy_act, w.load, vsx, vsy, u_post, out.wet[i], dt)
+        th.aligning_torque = norm_f32(ev.mz)
+        entry.runtime.tire_thermal[i] = th
+        net_aligning_mz = net_aligning_mz + ev.mz
+
+        ws[i] = w
+        out.wheels[i][2u64] = spin
+        out.wheels[i][3u64] = rem_tau_f32(w.phase + spin * dt)
+        let utilization = if w.limit > 0.0f32 { sqrt_f32(fx_act * fx_act + fy_act * fy_act) / w.limit } else { 0.0f32 }
+        out.forces[i] = [fx_act, fy_act, w.load, w.limit]
+        out.torques[i] = [w.drive, (before - spin) * w.inertia / dt, w.resistance, utilization]
+        let rim_post = spin * w.radius
+        let ratio = (rim_post - u_post) / f32_max(f32_max(std.f32.abs(u_post), std.f32.abs(rim_post)), 0.5f32)
+        out.slip[i] = [ratio, angle_f32(v_post, f32_max(std.f32.abs(u_post), 0.3f32)), u_post, v_post]
+    }
+
+    // Apply net pneumatic-trail self-aligning yaw torque to chassis
+    if std.f32.abs(net_aligning_mz) > 1.0e-4f32 {
+        let align_vec = car.axes.y_axis().scale(net_aligning_mz)
+        if wrench.has_torque {
+            wrench.torque = wrench.torque.add(align_vec)
+        } else {
+            wrench.has_torque = true
+            wrench.torque = align_vec
+        }
+    }
+    wrench
+}

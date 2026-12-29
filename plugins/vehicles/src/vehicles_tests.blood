@@ -912,3 +912,315 @@ test "verify_pbt_shift_frame_and_ackermann_bounds" {
             && approx(eb.runtime.points[0u64][2u64], ea.runtime.points[0u64][2u64] + dz, 2.0e-3f32)
     }
 }
+
+// ============================================================================
+// 17. Pacejka MF 6.1 Combined-Slip, Camber, Aligning Torque & 3-Node Thermal Model
+// ============================================================================
+
+test "pacejka_mf61_combined_slip_camber_trail_and_thermal_curve" {
+    let cfg = PacejkaConfig.default()
+    let th_opt = TireThermal.from_config(cfg)
+    th_opt.surface_temp_c = cfg.optimal_temp_c
+    th_opt.core_temp_c = cfg.optimal_temp_c
+    th_opt.gas_temp_c = cfg.optimal_temp_c
+    th_opt.pressure_kpa = cfg.nominal_pressure_kpa
+
+    // 17a. Asymmetric Gaussian thermal grip curve: peaks at optimal (85C), lower cold (20C) & overheated (155C)
+    let th_cold = th_opt
+    th_cold.surface_temp_c = 20.0f32
+    let th_hot = th_opt
+    th_hot.surface_temp_c = 155.0f32
+    let (g_opt, _s0) = tire_thermal_grip_scale(th_opt, cfg)
+    let (g_cold, _s1) = tire_thermal_grip_scale(th_cold, cfg)
+    let (g_hot, _s2) = tire_thermal_grip_scale(th_hot, cfg)
+    assert approx(g_opt, 1.0f32, 0.01f32)
+    assert g_cold < g_opt - 0.15f32
+    assert g_hot < g_opt - 0.25f32
+
+    // 17b. Load sensitivity: doubling Fz produces strictly less than 2x peak lateral force
+    let ev_lo = pacejka_eval(cfg, th_opt, 3000.0f32, 0.0f32, 0.14f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    let ev_hi = pacejka_eval(cfg, th_opt, 6000.0f32, 0.0f32, 0.14f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    assert ev_lo.fy < -2000.0f32
+    assert std.f32.abs(ev_hi.fy) < 1.92f32 * std.f32.abs(ev_lo.fy)
+    assert std.f32.abs(ev_hi.fy) > 1.50f32 * std.f32.abs(ev_lo.fy)
+
+    // 17c. Combined-slip friction ellipse: lateral slip reduces longitudinal force & vice versa
+    let pure_x = pacejka_eval(cfg, th_opt, 4000.0f32, 0.12f32, 0.0f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    let comb = pacejka_eval(cfg, th_opt, 4000.0f32, 0.12f32, 0.18f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    assert pure_x.fx > 3500.0f32
+    assert comb.fx > 0.0f32 && comb.fx < pure_x.fx * 0.85f32
+    assert comb.fy < -1000.0f32
+
+    // 17d. Camber thrust at zero slip angle produces nonzero lateral force
+    let camb_pos = pacejka_eval(cfg, th_opt, 4000.0f32, 0.0f32, 0.0f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.05f32)
+    let camb_zero = pacejka_eval(cfg, th_opt, 4000.0f32, 0.0f32, 0.0f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    assert std.f32.abs(camb_zero.fy) < 1.0e-3f32
+    assert std.f32.abs(camb_pos.fy) > 50.0f32
+
+    // 17e. Pneumatic trail & self-aligning torque Mz: positive restoring torque at small slip angle,
+    // shrinking trail at very large slip angle
+    let ev_small = pacejka_eval(cfg, th_opt, 4000.0f32, 0.0f32, 0.06f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    let ev_large = pacejka_eval(cfg, th_opt, 4000.0f32, 0.0f32, 0.45f32, 1.0f32, 1.13f32, 0.0f32, 0.24f32, 0.0f32)
+    assert ev_small.trail > 0.01f32 && ev_small.mz > 10.0f32
+    assert ev_large.trail < ev_small.trail
+
+    // 17f. 3-node thermodynamic heating, ideal-gas pressure drift, and progressive tread wear
+    let th_run = TireThermal.from_config(cfg)
+    let p_start = th_run.pressure_kpa
+    let t_surf_0 = th_run.surface_temp_c
+    for _k in 0u32..360u32 {
+        tire_thermal_step(mut th_run, cfg, 4200.0f32, -2600.0f32, 4000.0f32, 3.5f32, 2.0f32, 20.0f32, 0.0f32, 1.0f32 / 60.0f32)
+    }
+    assert th_run.surface_temp_c > t_surf_0 + 25.0f32
+    assert th_run.core_temp_c > t_surf_0 + 2.0f32
+    assert th_run.gas_temp_c > t_surf_0 + 0.5f32
+    assert th_run.pressure_kpa > p_start + 0.3f32
+    assert th_run.wear > 0.005f32
+
+    // Wear strictly degrades peak grip at the same optimal temperature
+    let th_worn = th_opt
+    th_worn.wear = 0.8f32
+    let (g_worn, _sw) = tire_thermal_grip_scale(th_worn, cfg)
+    assert g_worn < g_opt - 0.20f32
+}
+
+test "pacejka_thermal_vehicle_cold_vs_optimal_vs_overheat_and_v4_snapshot" {
+    let make_pacejka_car = |init_temp_c: f32| -> VehiclesState {
+        let proj = ProjectView.default()
+        let ent = EntityView.with_body("gt", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+        let v_json = "{\"tireModel\":\"pacejka\",\"motorTorque\":540,\"powerKW\":300,\"traction\":0.0,\"pacejka\":{\"initialTempC\":${init_temp_c},\"wearRate\":5.0e-7}}"
+        ent.attach_vehicle_data("Vehicle", jparse(v_json) catch { _ => jobj_empty() })
+        proj.entities.push(move ent)
+        VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32) catch { _ => VehiclesState.default() }
+    }
+
+    // Launch hard & corner: optimal-temp tires (85C) out-accelerate cold (15C) and overheated (170C) tires!
+    let st_cold = make_pacejka_car(15.0f32)
+    let st_opt = make_pacejka_car(85.0f32)
+    let st_hot = make_pacejka_car(170.0f32)
+    let _ = cmd(mut st_cold, "drive", "{\"target\":\"gt\",\"throttle\":1.0,\"steer\":0.25,\"brake\":0,\"park\":0}")?
+    let _ = cmd(mut st_opt, "drive", "{\"target\":\"gt\",\"throttle\":1.0,\"steer\":0.25,\"brake\":0,\"park\":0}")?
+    let _ = cmd(mut st_hot, "drive", "{\"target\":\"gt\",\"throttle\":1.0,\"steer\":0.25,\"brake\":0,\"park\":0}")?
+    step_n(mut st_cold, 90u32)?
+    step_n(mut st_opt, 90u32)?
+    step_n(mut st_hot, 90u32)?
+
+    let spd_cold = jnum(qry(st_cold, "telemetry", "{\"target\":\"gt\"}")?, "speed")
+    let spd_opt = jnum(qry(st_opt, "telemetry", "{\"target\":\"gt\"}")?, "speed")
+    let spd_hot = jnum(qry(st_hot, "telemetry", "{\"target\":\"gt\"}")?, "speed")
+    assert spd_opt > spd_cold + 0.3
+    assert spd_opt > spd_hot + 0.5
+
+    // Verify thermal telemetry in `wheel` query shows heating, pressure drift, and wear
+    let w0_cold = qry(st_cold, "wheel", "{\"target\":\"gt\",\"index\":0}")?
+    let .Some(th_json) = jget(w0_cold, "thermal") else { assert false; return }
+    assert jnum(th_json, "surfaceTempC") > 15.5
+    assert jnum(th_json, "wear") > 0.0
+    assert jnum(th_json, "gripScale") > 0.5 && jnum(th_json, "gripScale") <= 1.05
+
+    // PEVH v4 snapshot / restore / deterministic seek replay parity
+    let snap4 = pe_plugin.PluginState.snapshot(st_cold)
+    let ver4 = snap4[4u64].to_u32() | (snap4[5u64].to_u32() << 8u32)
+    assert ver4 == SNAPSHOT_EXTENDED
+    let saved_phys = st_cold.physics.clone_world()
+    step_n(mut st_cold, 20u32)?
+    let end_d = pe_plugin.PluginState.digest(st_cold)
+
+    let rt = VehiclesState.default()
+    pe_plugin.PluginState.restore(mut rt, snap4.view_of())?
+    assert pe_plugin.PluginState.snapshot(rt) == snap4
+    rt.physics = move saved_phys
+    step_n(mut rt, 20u32)?
+    assert pe_plugin.PluginState.digest(rt) == end_d
+}
+
+// ============================================================================
+// 18. Articulated Tracked Caterpillar Treads: Skid-Steer, Neutral Turn, Load Sharing & Mud
+// ============================================================================
+
+priv fn make_tracked_tank(soil_softness: f32, load_sharing: f32) -> VehiclesState {
+    let proj = ProjectView.default()
+    let hull = RigidBody.default_dynamic(24_000.0f32, RigidShape.Box { half_extents: [1.55f32, 0.55f32, 3.1f32] })
+    let ent = EntityView.with_body("tank", [0.0f32, 0.85f32, 0.0f32], move hull)
+
+    // 12 roadwheels: 6 left (x=-1.45), 6 right (x=+1.45) spanning z=-2.5..+2.5
+    let mounts = Vec.new<std.json.Value>()
+    let struts = Vec.new<std.json.Value>()
+    let roles = Vec.new<std.json.Value>()
+    for i in 0u64..12u64 {
+        let side = if (i % 2u64) == 0u64 { -1.45 } else { 1.45 }
+        let row = (i / 2u64).to_f64()
+        let z = -2.5 + row * 1.0
+        mounts.push(jvec4_f64([side, 0.0, z, 0.34]))
+        struts.push(jvec4_f64([0.58, 0.32, 165000.0, 14000.0]))
+        roles.push(jvec4_f64([0.0, 1.0, 1.0, 1.0]))
+    }
+    let vo = JObj.new()
+    vo.put("count", ju64(12u64))
+    vo.put("driveTrain", jstr("tracked"))
+    vo.put("mounts", jlist(move mounts))
+    vo.put("struts", jlist(move struts))
+    vo.put("roles", jlist(move roles))
+    vo.put("motorTorque", jf32(3200.0f32))
+    vo.put("powerKW", jf32(950.0f32))
+    vo.put("reduction", jf32(12.0f32))
+    vo.put("brakeTorque", jf32(120_000.0f32))
+    vo.put("parkTorque", jf32(90_000.0f32))
+    let tr = JObj.new()
+    tr.put("loadSharing", jf32(load_sharing))
+    tr.put("soilSoftness", jf32(soil_softness))
+    vo.put("track", tr.build())
+
+    ent.attach_vehicle_data("Vehicle", vo.build())
+    proj.entities.push(move ent)
+    VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32) catch { _ => VehiclesState.default() }
+}
+
+test "treads_skid_steer_neutral_turn_load_sharing_and_mud_sinkage" {
+    // 18a. Neutral-turn counter-rotation in place (throttle=0, steer=+1 -> left forward, right reverse, pivot right!)
+    let tank_nt = make_tracked_tank(0.0f32, 0.7f32)
+    step_n(mut tank_nt, 20u32)?
+    let _ = cmd(mut tank_nt, "drive", "{\"target\":\"tank\",\"throttle\":0.0,\"steer\":1.0,\"brake\":0,\"park\":0}")?
+    step_n(mut tank_nt, 60u32)?
+    let tel_nt = qry(tank_nt, "telemetry", "{\"target\":\"tank\"}")?
+    let .Some(tr_nt) = jget(tel_nt, "tracks") else { assert false; return }
+    assert jbool_val(tr_nt, "neutralTurning")
+    let .Some(left_nt) = jget(tr_nt, "left") else { assert false; return }
+    let .Some(right_nt) = jget(tr_nt, "right") else { assert false; return }
+    assert jnum(left_nt, "beltSpeed") > 0.3
+    assert jnum(right_nt, "beltSpeed") < -0.3
+    assert jnum(left_nt, "groundedWheels") == 6.0 && jnum(right_nt, "groundedWheels") == 6.0
+    assert jnum(left_nt, "tensionN") > 12000.0
+    // Tank pivots right (-yaw) cleanly without translating away
+    assert jnum(tel_nt, "yawRate") < -0.15
+    assert std.f64.abs(jnum(tel_nt, "speed")) < 0.4
+
+    // 18b. Forward drive + differential skid-steer on hardpack vs deep cohesive mud (Bekker-Wong sinkage!)
+    let tank_hard = make_tracked_tank(0.0f32, 0.7f32)
+    let tank_mud = make_tracked_tank(0.90f32, 0.7f32)
+    let _ = cmd(mut tank_hard, "drive", "{\"target\":\"tank\",\"throttle\":0.85,\"steer\":0.0,\"brake\":0,\"park\":0}")?
+    let _ = cmd(mut tank_mud, "drive", "{\"target\":\"tank\",\"throttle\":0.85,\"steer\":0.0,\"brake\":0,\"park\":0}")?
+    step_n(mut tank_hard, 90u32)?
+    step_n(mut tank_mud, 90u32)?
+
+    let tel_hard = qry(tank_hard, "telemetry", "{\"target\":\"tank\"}")?
+    let tel_mud = qry(tank_mud, "telemetry", "{\"target\":\"tank\"}")?
+    let .Some(tr_hard) = jget(tel_hard, "tracks") else { assert false; return }
+    let .Some(tr_mud) = jget(tel_mud, "tracks") else { assert false; return }
+    let .Some(lh) = jget(tr_hard, "left") else { assert false; return }
+    let .Some(lm) = jget(tr_mud, "left") else { assert false; return }
+    // Mud produces much deeper sinkage & higher compaction drag, slowing the tank compared to hardpack
+    assert jnum(lm, "sinkageM") > jnum(lh, "sinkageM") + 0.015
+    assert jnum(lm, "compactionDragN") > jnum(lh, "compactionDragN") + 1500.0
+    assert jnum(tel_hard, "speed") > jnum(tel_mud, "speed") + 0.3
+
+    // 18c. Differential skid-steering while driving forward turns right smoothly
+    let _ = cmd(mut tank_hard, "drive", "{\"target\":\"tank\",\"throttle\":0.8,\"steer\":0.7,\"brake\":0,\"park\":0}")?
+    step_n(mut tank_hard, 45u32)?
+    let tel_skid = qry(tank_hard, "telemetry", "{\"target\":\"tank\"}")?
+    assert jnum(tel_skid, "yawRate") < -0.05
+    assert jnum(tel_skid, "speed") > 1.0
+
+    // 18d. Multi-roadwheel normal load sharing reduces load variance while conserving total vertical load
+    let tank_noshare = make_tracked_tank(0.0f32, 0.0f32)
+    let tank_share = make_tracked_tank(0.0f32, 0.85f32)
+    // Pitch nose down slightly so front roadwheels compress more than rear roadwheels
+    let pitch_q = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), -0.04f32).to_array()
+    tank_noshare.physics.apply("tank", BodyAction.Teleport { translation: [0.0f32, 0.78f32, 0.0f32], rotation: pitch_q })?
+    tank_share.physics.apply("tank", BodyAction.Teleport { translation: [0.0f32, 0.78f32, 0.0f32], rotation: pitch_q })?
+    step_n(mut tank_noshare, 1u32)?
+    step_n(mut tank_share, 1u32)?
+    let f_front_no = jnum_arr(qry(tank_noshare, "wheel", "{\"target\":\"tank\",\"index\":0}")?, "force", 2u64)
+    let f_rear_no = jnum_arr(qry(tank_noshare, "wheel", "{\"target\":\"tank\",\"index\":10}")?, "force", 2u64)
+    let f_front_sh = jnum_arr(qry(tank_share, "wheel", "{\"target\":\"tank\",\"index\":0}")?, "force", 2u64)
+    let f_rear_sh = jnum_arr(qry(tank_share, "wheel", "{\"target\":\"tank\",\"index\":10}")?, "force", 2u64)
+    assert std.f64.abs(f_front_sh - f_rear_sh) < std.f64.abs(f_front_no - f_rear_no) * 0.4
+
+    // 18e. PEVH v4 snapshot/restore roundtrip parity for tracked tank
+    let snap_t = pe_plugin.PluginState.snapshot(tank_hard)
+    assert (snap_t[4u64].to_u32() | (snap_t[5u64].to_u32() << 8u32)) == SNAPSHOT_EXTENDED
+    let rt_t = VehiclesState.default()
+    pe_plugin.PluginState.restore(mut rt_t, snap_t.view_of())?
+    assert pe_plugin.PluginState.snapshot(rt_t) == snap_t
+}
+
+// ============================================================================
+// 19. Demand-Grown >128 Wheels/Probes: 144-Wheel Mega-Crawler & 160-Wheel Parallel Fleet
+// ============================================================================
+
+priv fn make_multi_axle_fleet(n_trucks: u64, wheels_per_truck: u64, seed: u32) -> VehiclesState fails { VehiclesError } {
+    let proj = ProjectView.default()
+    let wn_f = f64_max(wheels_per_truck.to_f64(), 1.0)
+    // Scale per-wheel spring & damper inversely with wheel count so total chassis suspension frequency stays physical
+    let k_wheel = 1_100_000.0 / wn_f
+    let c_wheel = 88_000.0 / wn_f
+    for t in 0u64..n_trucks {
+        let hull = RigidBody.default_dynamic(12_000.0f32, RigidShape.Box { half_extents: [1.3f32, 0.45f32, 6.0f32] })
+        let ent = EntityView.with_body("truck_${t}", [t.to_f32() * 6.0f32, 0.80f32, 0.0f32], move hull)
+        let mounts = Vec.with_capacity<std.json.Value>(wheels_per_truck)
+        let struts = Vec.with_capacity<std.json.Value>(wheels_per_truck)
+        let roles = Vec.with_capacity<std.json.Value>(wheels_per_truck)
+        let axles = (wheels_per_truck + 1u64) / 2u64
+        for w in 0u64..wheels_per_truck {
+            let side = if (w % 2u64) == 0u64 { -1.15 } else { 1.15 }
+            let ax = (w / 2u64).to_f64()
+            let z = -5.0 + (ax / f64_max((axles - 1u64).to_f64(), 1.0)) * 10.0
+            mounts.push(jvec4_f64([side, 0.05, z, 0.42]))
+            struts.push(jvec4_f64([0.52, 0.28, k_wheel, c_wheel]))
+            roles.push(jvec4_f64([if w < 4u64 { 1.0 } else { 0.0 }, 1.0, 0.85, if w + 4u64 >= wheels_per_truck { 1.0 } else { 0.0 }]))
+        }
+        let vo = JObj.new()
+        vo.put("count", ju64(wheels_per_truck))
+        vo.put("mounts", jlist(move mounts))
+        vo.put("struts", jlist(move struts))
+        vo.put("roles", jlist(move roles))
+        vo.put("motorTorque", jf32(1800.0f32))
+        vo.put("powerKW", jf32(500.0f32))
+        vo.put("controls", jvec4([0.75f32, if (t % 2u64) == 0u64 { 0.08f32 } else { -0.08f32 }, 0.0f32, 0.0f32]))
+        ent.attach_vehicle_data("Vehicle", vo.build())
+        proj.entities.push(move ent)
+    }
+    VehiclesState.from_project(proj, VehiclesConfig.default(), seed)?
+}
+
+test "demand_grown_over_128_wheels_crawler_and_parallel_fleet" {
+    // 19a. Single 144-wheel mega-crawler (> 128 wheels on ONE chassis!)
+    let st_144 = make_multi_axle_fleet(1u64, 144u64, 77u32)?
+    step_n(mut st_144, 10u32)?
+    let bud144 = qry(st_144, "budget", "{}")?
+    assert jnum(bud144, "wheels") == 144.0
+    assert jnum(bud144, "probes") == 144.0
+    assert jbool_val(bud144, "withinBounds")
+    let tel144 = qry(st_144, "telemetry", "{\"target\":\"truck_0\"}")?
+    assert jnum(tel144, "contacts") == 144.0
+    assert jnum(tel144, "speed") > 0.1
+    let snap144 = pe_plugin.PluginState.snapshot(st_144)
+    let rt144 = VehiclesState.default()
+    pe_plugin.PluginState.restore(mut rt144, snap144.view_of())?
+    assert pe_plugin.PluginState.snapshot(rt144) == snap144
+
+    // 19b. Multi-axle parallel fleet: 10 x 16-wheel heavy trucks = 160 wheels/probes (>128 AND >12/truck!)
+    // Verify 0-ULP bit-exact parity across serial == 1T == 2T == 4T via demand-grown `FleetSlot`!
+    let run_160 = |threads: u64, parallel: bool| -> (str, f64, f64) {
+        std.sync.SimPool.with_threads<(str, f64, f64)>(threads, || -> (str, f64, f64) {
+            let st = make_multi_axle_fleet(10u64, 16u64, 88u32) catch { _ => VehiclesState.default() }
+            st.use_parallel_fleet = parallel
+            let dt = 1.0f32 / 60.0f32
+            for _k in 0u32..15u32 {
+                let _ = try st.step_full_tick(dt)
+            }
+            let bud = handle_vehicles_query(st, "budget", jobj_empty(), st.tick) catch { _ => jobj_empty() }
+            let tel = handle_vehicles_query(st, "telemetry", jparse("{\"target\":\"truck_9\"}") catch { _ => jobj_empty() }, st.tick) catch { _ => jobj_empty() }
+            (pe_plugin.PluginState.digest(st), jnum(bud, "probes"), jnum(tel, "speed"))
+        })
+    }
+    let (d_ser, p_ser, spd_ser) = run_160(1u64, false)
+    let (d_1t, p_1t, _s1) = run_160(1u64, true)
+    let (d_2t, _p2, _s2) = run_160(2u64, true)
+    let (d_4t, _p4, _s4) = run_160(4u64, true)
+    assert p_ser == 160.0 && p_1t == 160.0
+    assert spd_ser > 0.3
+    std.test.assert_eq("160-wheel fleet serial == 1T", d_1t, d_ser)
+    std.test.assert_eq("160-wheel fleet serial == 2T", d_2t, d_ser)
+    std.test.assert_eq("160-wheel fleet serial == 4T", d_4t, d_ser)
+}

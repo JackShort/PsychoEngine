@@ -1,0 +1,359 @@
+/// Verification and benchmark suite for the Neo-Hookean Tetrahedral XPBD Softbody /
+/// Chaos-Flesh Solver (`packages/world/src/physics/softbody.blood`).
+namespace world
+
+// ============================================================================
+// 1. Exact Rest-State Equilibrium & ColorGraphProof Certification
+// ============================================================================
+
+test "softbody_rest_equilibrium_and_color_graph_proof" {
+    let mesh = SoftMesh.box_grid(
+        4u32, 4u32, 4u32,
+        pe_math.DVec3 { x: 1.0, y: 1.0, z: 1.0 },
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    assert mesh.tets.len() == 320u64
+    let sb = SoftBody.from_mesh(mesh, SoftMaterial.flesh())
+    assert std.f64.abs(sb.rest_volume() - 1.0) < 1.0e-12
+    assert std.f64.abs(sb.total_volume() - 1.0) < 1.0e-12
+    assert sb.inverted_tet_count() == 0u64
+    assert !sb.colors.has_overflow
+
+    // Certify pairwise dynamic-vertex disjointness across ALL parallel colors via Venom's ColorGraphProof
+    let proof = sb.colors.build_proof(sb.inv_mass.view_of(), sb.tets_orig.view_of())
+    assert proof is .Ok(_)
+
+    // Zero-gravity rest state MUST remain exact fixed point (0 drift for any E, nu, h!)
+    let cfg = SoftStepConfig.default()
+    cfg.gravity = pe_math.DVec3.zero()
+    let empty_cols: [SoftCollider; 0] = []
+    for _ in 0u32..10u32 {
+        sb.step(1.0 / 60.0, cfg, empty_cols)
+    }
+    assert !sb.has_nan()
+    let max_drift = 0.0
+    for i in 0u64..sb.vertex_count() {
+        let d = sb.pos[i].sub(sb.rest_pos[i]).length()
+        if d > max_drift { max_drift = d }
+    }
+    assert max_drift < 1.0e-11
+    assert std.f64.abs(sb.total_volume() - 1.0) < 1.0e-12
+}
+
+// ============================================================================
+// 2. Rubber/Flesh Cube Drop & Bounce — Volume Conservation (|V - V0|/V0 < 1%)
+// ============================================================================
+
+test "softbody_rubber_flesh_cube_drop_bounce_volume_conservation" {
+    let mesh = SoftMesh.box_grid(
+        4u32, 4u32, 4u32,
+        pe_math.DVec3 { x: 0.6, y: 0.6, z: 0.6 },
+        pe_math.DVec3 { x: -0.3, y: 0.8, z: -0.3 },
+    )
+    let mat = SoftMaterial.rubber()
+    let sb = SoftBody.from_mesh(mesh, mat)
+    let v0 = sb.rest_volume()
+    assert std.f64.abs(v0 - 0.216) < 1.0e-12
+
+    let cfg = SoftStepConfig.default()
+    cfg.substeps = 8u32
+    cfg.iterations = 2u32
+    let colliders: [SoftCollider; 1] = [
+        SoftCollider.Plane { normal: pe_math.DVec3.unit_y(), offset: 0.0 },
+    ]
+
+    let min_com_y = 10.0
+    let post_impact_max_y = 0.0
+    let hit_ground = false
+    let max_rel_vol_err = 0.0
+
+    // Simulate 90 ticks (1.5 seconds): drop from y=0.8..1.4, impact floor y=0, bounce, settle
+    for _tick in 0u32..90u32 {
+        sb.step(1.0 / 60.0, cfg, colliders)
+        assert !sb.has_nan()
+        assert sb.inverted_tet_count() == 0u64
+        let com_y = sb.center_of_mass().y
+        if com_y < min_com_y { min_com_y = com_y }
+        if com_y < 0.35 { hit_ground = true }
+        if hit_ground && com_y > post_impact_max_y { post_impact_max_y = com_y }
+        let rel_err = std.f64.abs(sb.total_volume() - v0) / v0
+        if rel_err > max_rel_vol_err { max_rel_vol_err = rel_err }
+    }
+
+    // Must hit floor, bounce elastically back up, and keep |V - V0|/V0 < 1% throughout!
+    assert hit_ground
+    assert post_impact_max_y > min_com_y + 0.04
+    assert max_rel_vol_err < 0.01
+    let final_rel_err = std.f64.abs(sb.total_volume() - v0) / v0
+    assert final_rel_err < 0.005
+}
+
+// ============================================================================
+// 3. Complete Inversion & Planar Squash Recovery (y=0 Flat Squash + Mirror Inversion)
+// ============================================================================
+
+test "softbody_complete_inversion_and_flat_squash_recovery" {
+    // 3a. Planar squash: flatten EVERY vertex to y = 0 (zero volume, det(F) = 0 everywhere!)
+    let mesh_flat = SoftMesh.box_grid(
+        3u32, 3u32, 3u32,
+        pe_math.DVec3 { x: 0.6, y: 0.6, z: 0.6 },
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let sb_flat = SoftBody.from_mesh(mesh_flat, SoftMaterial.flesh())
+    let v0 = sb_flat.rest_volume()
+    for i in 0u64..sb_flat.vertex_count() {
+        sb_flat.pos[i].y = 0.0
+        sb_flat.prev_pos[i].y = 0.0
+        sb_flat.vel[i] = pe_math.DVec3.zero()
+    }
+    assert std.f64.abs(sb_flat.total_volume()) < 1.0e-12
+    assert sb_flat.inverted_tet_count() == sb_flat.tet_count()
+
+    let cfg = SoftStepConfig.default()
+    cfg.substeps = 8u32
+    cfg.iterations = 2u32
+    let floor: [SoftCollider; 1] = [
+        SoftCollider.Plane { normal: pe_math.DVec3.unit_y(), offset: 0.0 },
+    ]
+    for _ in 0u32..90u32 {
+        sb_flat.step(1.0 / 60.0, cfg, floor)
+        assert !sb_flat.has_nan()
+    }
+    assert sb_flat.inverted_tet_count() == 0u64
+    assert sb_flat.min_det_f() > 0.85
+    assert std.f64.abs(sb_flat.total_volume() - v0) / v0 < 0.02
+
+    // 3b. Full negative-volume mirror inversion: reflect y -> -y (det(F) = -1 everywhere!)
+    let mesh_inv = SoftMesh.box_grid(
+        2u32, 2u32, 2u32,
+        pe_math.DVec3 { x: 0.5, y: 0.5, z: 0.5 },
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let sb_inv = SoftBody.from_mesh(mesh_inv, SoftMaterial.rubber())
+    let v0_inv = sb_inv.rest_volume()
+    for i in 0u64..sb_inv.vertex_count() {
+        sb_inv.pos[i].y = -sb_inv.pos[i].y
+        sb_inv.prev_pos[i].y = sb_inv.pos[i].y
+        sb_inv.vel[i] = pe_math.DVec3.zero()
+    }
+    assert sb_inv.total_volume() < -0.99 * v0_inv
+    assert sb_inv.inverted_tet_count() == sb_inv.tet_count()
+
+    let cfg_inv = SoftStepConfig.default()
+    cfg_inv.gravity = pe_math.DVec3.zero()
+    cfg_inv.substeps = 12u32
+    cfg_inv.iterations = 2u32
+    let no_cols: [SoftCollider; 0] = []
+    for _ in 0u32..90u32 {
+        sb_inv.step(1.0 / 60.0, cfg_inv, no_cols)
+        assert !sb_inv.has_nan()
+    }
+    assert sb_inv.inverted_tet_count() == 0u64
+    assert sb_inv.min_det_f() > 0.90
+    assert std.f64.abs(sb_inv.total_volume() - v0_inv) / v0_inv < 0.01
+}
+
+// ============================================================================
+// 4. Two-Way Rigid-Body Tether Momentum Exchange (Standalone + `world.Physics`)
+// ============================================================================
+
+test "softbody_two_way_rigid_body_tether_momentum_exchange" {
+    // 4a. Zero-gravity momentum conservation: moving rigid body yanks softbody AND softbody
+    // pulls back on rigid body; total linear momentum P_soft + P_rigid is conserved!
+    let mesh = SoftMesh.box_grid(
+        2u32, 2u32, 2u32,
+        pe_math.DVec3 { x: 0.4, y: 0.4, z: 0.4 },
+        pe_math.DVec3 { x: -0.2, y: -0.2, z: -0.2 },
+    )
+    let mat = SoftMaterial.rubber()
+    mat.damping_mass = 0.0
+    let sb = SoftBody.from_mesh(mesh, mat)
+
+    // Pick vertex at (+0.2, +0.2, +0.2) — last vertex of 3x3x3 grid (index 26)
+    let top_v = (sb.vertex_count() - 1u64).to_u32()
+    let attach_pt = sb.pos[top_v.to_u64()]
+    let rb = SoftRigidBody.new_box(
+        40.0,
+        pe_math.DVec3 { x: 0.25, y: 0.25, z: 0.25 },
+        attach_pt.add(pe_math.DVec3 { x: 0.25, y: 0.0, z: 0.0 }),
+        pe_math.DVec3 { x: 6.0, y: 0.0, z: 0.0 },
+        0.0,
+    )
+    let rigids = Vec.new<SoftRigidBody>()
+    rigids.push(move rb)
+    sb.add_tether(top_v, 0u32, "anchor_box", pe_math.DVec3 { x: -0.25, y: 0.0, z: 0.0 }, 0.0)
+
+    let p_initial = sb.linear_momentum().add(rigids[0u64].linear_momentum())
+    let cfg = SoftStepConfig.default()
+    cfg.gravity = pe_math.DVec3.zero()
+    cfg.substeps = 8u32
+    cfg.iterations = 2u32
+    let no_cols: [SoftCollider; 0] = []
+
+    for _ in 0u32..30u32 {
+        sb.step_coupled(mut rigids.slice_mut(0u64, 1u64), 1.0 / 60.0, cfg, no_cols)
+        assert !sb.has_nan()
+    }
+    let p_final = sb.linear_momentum().add(rigids[0u64].linear_momentum())
+    let p_err = p_final.sub(p_initial).length() / p_initial.length()
+    // Rigid body must have slowed down (softbody pulled back!), softbody must have gained +X velocity!
+    assert rigids[0u64].vel.x < 5.0
+    assert sb.linear_momentum().x > 50.0
+    // Exact momentum conservation (< 1e-9 relative error!)
+    assert p_err < 1.0e-9
+
+    // 4b. Direct two-way coupling with real `world.Physics` rigid body
+    let phys = Physics.default()
+    let b = Body.default()
+    b.kind = .Dynamic
+    b.mass = 30.0f32
+    b.gravity_scale = 0.0f32
+    b.can_sleep = false
+    b.shape = .Box { half_extents: [0.25f32, 0.25f32, 0.25f32] }
+    b.velocity = [5.0f32, 0.0f32, 0.0f32]
+    assert phys.insert("tug", b, [0.45f32, 0.2f32, 0.2f32], IDENTITY_QUAT) is .Ok(_)
+
+    let mesh2 = SoftMesh.box_grid(
+        2u32, 2u32, 2u32,
+        pe_math.DVec3 { x: 0.4, y: 0.4, z: 0.4 },
+        pe_math.DVec3 { x: -0.2, y: -0.2, z: -0.2 },
+    )
+    let sb2 = SoftBody.from_mesh(mesh2, mat)
+    let v_att = (sb2.vertex_count() - 1u64).to_u32()
+    sb2.add_tether(v_att, 0u32, "tug", pe_math.DVec3 { x: -0.25, y: 0.0, z: 0.0 }, 0.0)
+    let void_t = Terrain.flat(0.0f32)
+    void_t.form = .Void
+    for _ in 0u32..15u32 {
+        assert sb2.step_with_physics(mut phys, 1.0 / 60.0, cfg, no_cols) is .Ok(())
+        assert phys.step(void_t, 0.0f32) is .Ok(_)
+    }
+    let .Some(tug_pose) = phys.pose("tug") else { assert false; return }
+    assert tug_pose.velocity[0u64] < 4.5f32
+    assert sb2.linear_momentum().x > 25.0
+}
+
+// ============================================================================
+// 5. Capsule, Cantilever Beam Pinning & Sphere/AABB Colliders with Friction
+// ============================================================================
+
+test "softbody_capsule_beam_pinning_and_sphere_aabb_friction" {
+    // 5a. Procedural tetrahedral capsule drops onto sphere + AABB collider
+    let cap = SoftMesh.capsule(0.25, 0.35, 8u32, 3u32, 2u32, pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 })
+    assert cap.tets.len() > 100u64
+    let sb_cap = SoftBody.from_mesh(cap, SoftMaterial.flesh())
+    let v0_cap = sb_cap.rest_volume()
+    assert v0_cap > 0.1
+    let cols: [SoftCollider; 3] = [
+        SoftCollider.Plane { normal: pe_math.DVec3.unit_y(), offset: 0.0 },
+        SoftCollider.Sphere { center: pe_math.DVec3 { x: 0.15, y: 0.45, z: 0.0 }, radius: 0.45 },
+        SoftCollider.Aabb { min: pe_math.DVec3 { x: -1.5, y: 0.0, z: -1.5 }, max: pe_math.DVec3 { x: -0.5, y: 0.5, z: 1.5 } },
+    ]
+    let cfg = SoftStepConfig.default()
+    for _ in 0u32..40u32 {
+        sb_cap.step(1.0 / 60.0, cfg, cols)
+        assert !sb_cap.has_nan()
+    }
+    assert sb_cap.inverted_tet_count() == 0u64
+    assert std.f64.abs(sb_cap.total_volume() - v0_cap) / v0_cap < 0.02
+
+    // 5b. Cantilever beam pinned at x == 0 bends under gravity without detaching
+    let beam = SoftMesh.beam(6u32, 2u32, 2u32, 1.2, 0.3, 0.3, pe_math.DVec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let sb_beam = SoftBody.from_mesh(beam, SoftMaterial.flesh())
+    for i in 0u64..sb_beam.vertex_count() {
+        if sb_beam.rest_pos[i].x < 1.0e-6 {
+            sb_beam.add_pin(i.to_u32(), sb_beam.rest_pos[i], 0.0)
+        }
+    }
+    sb_beam.rebuild_colors()
+    let no_cols: [SoftCollider; 0] = []
+    for _ in 0u32..30u32 {
+        sb_beam.step(1.0 / 60.0, cfg, no_cols)
+        assert !sb_beam.has_nan()
+    }
+    // Root stays pinned, free tip droops under gravity
+    let root_err = 0.0
+    let tip_droop = 0.0
+    for i in 0u64..sb_beam.vertex_count() {
+        if sb_beam.rest_pos[i].x < 1.0e-6 {
+            let e = sb_beam.pos[i].sub(sb_beam.rest_pos[i]).length()
+            if e > root_err { root_err = e }
+        }
+        if sb_beam.rest_pos[i].x > 1.19 {
+            let droop = sb_beam.rest_pos[i].y - sb_beam.pos[i].y
+            if droop > tip_droop { tip_droop = droop }
+        }
+    }
+    assert root_err < 1.0e-12
+    assert tip_droop > 0.01
+
+    // 5c. Coulomb friction slows sliding softbody cube compared to frictionless plane
+    let run_slide = |fric: f64| -> f64 {
+        let m = SoftMesh.box_grid(
+            2u32, 2u32, 2u32,
+            pe_math.DVec3 { x: 0.5, y: 0.5, z: 0.5 },
+            pe_math.DVec3 { x: 0.0, y: 0.01, z: 0.0 },
+        )
+        let mt = SoftMaterial.rubber()
+        mt.friction = fric
+        let s = SoftBody.from_mesh(m, mt)
+        s.set_velocity(pe_math.DVec3 { x: 5.0, y: 0.0, z: 0.0 })
+        let fl: [SoftCollider; 1] = [SoftCollider.Plane { normal: pe_math.DVec3.unit_y(), offset: 0.0 }]
+        for _ in 0u32..30u32 { s.step(1.0 / 60.0, cfg, fl) }
+        s.center_of_mass().x
+    }
+    let x_ice = run_slide(0.0)
+    let x_grip = run_slide(0.9)
+    assert x_ice > x_grip + 0.5
+}
+
+// ============================================================================
+// 6. Bit-Exact `1T == 2T == 4T` Determinism & 4,096+ Tet Release Benchmark
+// ============================================================================
+
+priv fn run_softbody_bench(threads: u64, nx: u32, ny: u32, nz: u32, ticks: u32) -> (u64, u64, f64, f64) {
+    std.sync.SimPool.with_threads<(u64, u64, f64, f64)>(threads, || -> (u64, u64, f64, f64) {
+        let mesh = SoftMesh.box_grid(
+            nx, ny, nz,
+            pe_math.DVec3 { x: 1.0, y: 1.0, z: 1.0 },
+            pe_math.DVec3 { x: 0.0, y: 0.25, z: 0.0 },
+        )
+        let sb = SoftBody.from_mesh(mesh, SoftMaterial.rubber())
+        let cfg = SoftStepConfig.default()
+        cfg.substeps = 4u32
+        cfg.iterations = 1u32
+        let fl: [SoftCollider; 1] = [SoftCollider.Plane { normal: pe_math.DVec3.unit_y(), offset: 0.0 }]
+        // 2 warmup ticks
+        for _ in 0u32..2u32 { sb.step(1.0 / 60.0, cfg, fl) }
+        let t0 = std.perf.now_ns()
+        for _ in 0u32..ticks {
+            sb.step(1.0 / 60.0, cfg, fl)
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let ms_per_tick = (elapsed_ns.to_f64() / 1.0e6) / ticks.to_f64()
+        let vol_err = std.f64.abs(sb.total_volume() - sb.rest_volume()) / sb.rest_volume()
+        (sb.tet_count(), sb.digest_u64(), ms_per_tick, vol_err)
+    })
+}
+
+test "softbody_parallel_1t_2t_4t_bit_exact_and_4096_tet_benchmark" {
+    // 8 x 8 x 13 x 5 = 4,160 tetrahedra (>= 4,096 tets!)
+    let (nt1, d1, ms1, err1) = run_softbody_bench(1u64, 8u32, 8u32, 13u32, 10u32)
+    let (nt2, d2, ms2, _e2) = run_softbody_bench(2u64, 8u32, 8u32, 13u32, 10u32)
+    let (nt4, d4, ms4, _e4) = run_softbody_bench(4u64, 8u32, 8u32, 13u32, 10u32)
+
+    assert nt1 == 4160u64 && nt2 == 4160u64 && nt4 == 4160u64
+    // 0-ULP bit-exact parity across 1T == 2T == 4T!
+    std.test.assert_eq("softbody 1T == 2T digest", d1, d2)
+    std.test.assert_eq("softbody 1T == 4T digest", d1, d4)
+    assert err1 < 0.01
+    assert ms1 > 0.0 && ms2 > 0.0 && ms4 > 0.0
+
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        if std.sys.Env.var("PE_SOFTBODY_BENCH_OUT") is .Some(out_path) {
+            if !out_path.is_empty() {
+                let msg = "[SOFTBODY-BENCH] tets=${nt1} 1T=${ms1} ms/tick  2T=${ms2} ms/tick  4T=${ms4} ms/tick  vol_err=${err1}  digest=${d1}\n"
+                let _ = try std.sys.Fs.write(out_path, std.bytes.of_str(msg))
+            }
+        }
+    }
+}
