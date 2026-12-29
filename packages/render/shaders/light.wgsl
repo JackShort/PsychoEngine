@@ -333,6 +333,67 @@ fn umbra_on(p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    }
    return lit;
 }
+// Opt-in Virtual Shadow Map (VSM) seamless cross-page sampling helpers shared with vsm.wgsl.
+// Pure helpers take the physical pool + decoded page entries so existing CSM pipelines keep
+// zero extra bindings and 100% backwards compatibility.
+const VSM_SUN_VIRTUAL_RES:f32=16384.;
+const VSM_SUN_PAGE_SIZE:f32=128.;
+const VSM_SUN_PAGE_MASK:u32=127u;
+const VSM_SUN_FLAG_MAPPED:u32=0x00020000u;
+fn vsm_sun_toroidal_page(local_page:vec2u,origin_pages:vec2i)->vec2u{
+   return vec2u(
+      bitcast<u32>(i32(local_page.x)+origin_pages.x)&VSM_SUN_PAGE_MASK,
+      bitcast<u32>(i32(local_page.y)+origin_pages.y)&VSM_SUN_PAGE_MASK
+   );
+}
+fn vsm_sun_select_level(p:vec3f,base_texel_m:f32,lod_bias:f32,level_count:u32)->u32{
+   if level_count<=1u{return 0u;}
+   let view_d=length(p-f.eye.xyz);
+   let pixel_m=view_d/max(f.lens.x,1.);
+   let ratio=max(pixel_m/max(base_texel_m,1e-6),1.);
+   return u32(clamp(ceil(log2(ratio)+lod_bias),0.,f32(level_count-1u)));
+}
+fn vsm_sun_pool_uv(entry:u32,in_page:vec2f,pool_texels:vec2f)->vec2f{
+   let phys=vec2f(f32((entry&63u)<<7u),f32(((entry>>6u)&63u)<<7u));
+   return (phys+clamp(in_page,vec2f(.5),vec2f(VSM_SUN_PAGE_SIZE-.5)))/max(pool_texels,vec2f(1.));
+}
+// Seamless cross-page comparison given the 2x2 page entries covering floor(vtex - 0.5) .. +1.
+fn vsm_sun_compare_quad(
+   pool:texture_depth_2d_array,cmp:sampler_comparison,pool_texels:vec2f,
+   vtex:vec2f,ref_z:f32,entries:vec4u
+)->f32{
+   let clamped=clamp(vtex,vec2f(.5),vec2f(VSM_SUN_VIRTUAL_RES-.5));
+   let vpage=vec2u(floor(clamped))>>vec2u(7u);
+   let in_page=clamped-vec2f(vpage<<vec2u(7u));
+   if all(in_page>=vec2f(.5))&&all(in_page<=vec2f(VSM_SUN_PAGE_SIZE-.5)){
+      if (entries.x&VSM_SUN_FLAG_MAPPED)==0u{return 1.;}
+      let uv=vsm_sun_pool_uv(entries.x,in_page,pool_texels);
+      return textureSampleCompareLevel(pool,cmp,uv,0,ref_z);
+   }
+   let shifted=clamped-vec2f(.5);
+   let t0=vec2u(floor(shifted));
+   let fr=shifted-vec2f(t0);
+   let p00=t0;let p10=min(t0+vec2u(1u,0u),vec2u(16383u));
+   let p01=min(t0+vec2u(0u,1u),vec2u(16383u));let p11=min(t0+vec2u(1u,1u),vec2u(16383u));
+   let e00=entries.x;let e10=entries.y;let e01=entries.z;let e11=entries.w;
+   let m00=select(0.,1.,(e00&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m10=select(0.,1.,(e10&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m01=select(0.,1.,(e01&VSM_SUN_FLAG_MAPPED)!=0u);
+   let m11=select(0.,1.,(e11&VSM_SUN_FLAG_MAPPED)!=0u);
+   let w00=(1.-fr.x)*(1.-fr.y)*m00;
+   let w10=fr.x*(1.-fr.y)*m10;
+   let w01=(1.-fr.x)*fr.y*m01;
+   let w11=fr.x*fr.y*m11;
+   let wsum=w00+w10+w01+w11;
+   if wsum<=1e-6{return 1.;}
+   let d00=select(1.,textureLoad(pool,vec2i(vec2u((e00&63u)<<7u,((e00>>6u)&63u)<<7u)+(p00&vec2u(127u))),0,0),m00>.5);
+   let d10=select(1.,textureLoad(pool,vec2i(vec2u((e10&63u)<<7u,((e10>>6u)&63u)<<7u)+(p10&vec2u(127u))),0,0),m10>.5);
+   let d01=select(1.,textureLoad(pool,vec2i(vec2u((e01&63u)<<7u,((e01>>6u)&63u)<<7u)+(p01&vec2u(127u))),0,0),m01>.5);
+   let d11=select(1.,textureLoad(pool,vec2i(vec2u((e11&63u)<<7u,((e11>>6u)&63u)<<7u)+(p11&vec2u(127u))),0,0),m11>.5);
+   let c00=select(0.,1.,ref_z<=d00);let c10=select(0.,1.,ref_z<=d10);
+   let c01=select(0.,1.,ref_z<=d01);let c11=select(0.,1.,ref_z<=d11);
+   return ((c00*w00)+(c10*w10)+(c01*w01)+(c11*w11))/wsum;
+}
 // The probe update reads the frame before's records, whose grids may have
 // stood elsewhere. Every other pass reads this frame's.
 var<private> grid_before:bool=false;

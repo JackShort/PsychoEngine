@@ -482,3 +482,54 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
     let start=p+n*.025;
     return traced_proxy_visibility(start,origin-start,allow_mesh);
 }
+// Opt-in Virtual Shadow Map (VSM) local spot/point light page-mapping & border-safe PCF helpers.
+// Keeps existing LocalShadowCache / LampBook paths untouched and adds zero extra @group(0) bindings.
+const VSM_LOCAL_FLAG_MAPPED:u32=0x00020000u;
+fn vsm_local_virtual_texel(clip:mat4x4f,p:vec3f,virtual_res:f32)->vec4f{
+    let pos=clip*vec4f(p,1.);
+    if pos.w<=1e-6||pos.z<0.||pos.z>pos.w{return vec4f(-1.,-1.,1.,0.);}
+    let ndc=pos.xy/pos.w;
+    if any(abs(ndc)>vec2f(1.)){return vec4f(-1.,-1.,1.,0.);}
+    let uv=(ndc*vec2f(.5,-.5))+.5;
+    return vec4f(uv*virtual_res,pos.z/pos.w,1.);
+}
+fn vsm_local_pool_uv(entry:u32,in_page:vec2f,pool_texels:vec2f)->vec2f{
+    let phys=vec2f(f32((entry&63u)<<7u),f32(((entry>>6u)&63u)<<7u));
+    return (phys+clamp(in_page,vec2f(.5),vec2f(127.5)))/max(pool_texels,vec2f(1.));
+}
+fn vsm_local_compare_quad(
+    pool:texture_depth_2d_array,cmp:sampler_comparison,pool_texels:vec2f,
+    vtex:vec2f,virtual_res:f32,ref_z:f32,entries:vec4u
+)->f32{
+    let limit=max(virtual_res,128.);
+    let clamped=clamp(vtex,vec2f(.5),vec2f(limit-.5));
+    let vpage=vec2u(floor(clamped))>>vec2u(7u);
+    let in_page=clamped-vec2f(vpage<<vec2u(7u));
+    if all(in_page>=vec2f(.5))&&all(in_page<=vec2f(127.5)){
+        if (entries.x&VSM_LOCAL_FLAG_MAPPED)==0u{return 1.;}
+        return textureSampleCompareLevel(pool,cmp,vsm_local_pool_uv(entries.x,in_page,pool_texels),0,ref_z);
+    }
+    let shifted=clamped-vec2f(.5);
+    let t0=vec2u(floor(shifted));
+    let fr=shifted-vec2f(t0);
+    let last_px=vec2u(u32(limit)-1u);
+    let p00=t0;let p10=min(t0+vec2u(1u,0u),last_px);
+    let p01=min(t0+vec2u(0u,1u),last_px);let p11=min(t0+vec2u(1u,1u),last_px);
+    let m00=select(0.,1.,(entries.x&VSM_LOCAL_FLAG_MAPPED)!=0u);
+    let m10=select(0.,1.,(entries.y&VSM_LOCAL_FLAG_MAPPED)!=0u);
+    let m01=select(0.,1.,(entries.z&VSM_LOCAL_FLAG_MAPPED)!=0u);
+    let m11=select(0.,1.,(entries.w&VSM_LOCAL_FLAG_MAPPED)!=0u);
+    let w00=(1.-fr.x)*(1.-fr.y)*m00;
+    let w10=fr.x*(1.-fr.y)*m10;
+    let w01=(1.-fr.x)*fr.y*m01;
+    let w11=fr.x*fr.y*m11;
+    let wsum=w00+w10+w01+w11;
+    if wsum<=1e-6{return 1.;}
+    let d00=select(1.,textureLoad(pool,vec2i(vec2u((entries.x&63u)<<7u,((entries.x>>6u)&63u)<<7u)+(p00&vec2u(127u))),0,0),m00>.5);
+    let d10=select(1.,textureLoad(pool,vec2i(vec2u((entries.y&63u)<<7u,((entries.y>>6u)&63u)<<7u)+(p10&vec2u(127u))),0,0),m10>.5);
+    let d01=select(1.,textureLoad(pool,vec2i(vec2u((entries.z&63u)<<7u,((entries.z>>6u)&63u)<<7u)+(p01&vec2u(127u))),0,0),m01>.5);
+    let d11=select(1.,textureLoad(pool,vec2i(vec2u((entries.w&63u)<<7u,((entries.w>>6u)&63u)<<7u)+(p11&vec2u(127u))),0,0),m11>.5);
+    let c00=select(0.,1.,ref_z<=d00);let c10=select(0.,1.,ref_z<=d10);
+    let c01=select(0.,1.,ref_z<=d01);let c11=select(0.,1.,ref_z<=d11);
+    return ((c00*w00)+(c10*w10)+(c01*w01)+(c11*w11))/wsum;
+}

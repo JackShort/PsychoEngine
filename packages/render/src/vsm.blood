@@ -1,0 +1,1582 @@
+/// Unified Virtual Shadow Maps (VSM) — 16k x 16k Virtual Clipmaps, 128 x 128 Physical Page Pool,
+/// Dual Static/Dynamic Page Caching with O(1) LRU Eviction, Toroidal Clipmap Scrolling,
+/// 7-Level Hierarchical Page Bitmask (HPB) Caster Culling, and Seamless Cross-Page Filtering.
+///
+/// Parallel/opt-in upgrade alongside existing CSM (`sun_shadow.blood`, `sun_tiles.blood`) and
+/// `LocalShadowCache` (`shadows.blood`), targeting `pe-gpu-abi` with WGSL subgroup ballot
+/// coalescing (`enable subgroups;`) and 2-level portable workgroup fallback.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Virtual Address Space & Page Table Constants (locked to `shaders/vsm.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const VSM_VIRTUAL_RES: u32          = 16384u32
+pub const VSM_PAGE_SIZE: u32            = 128u32
+pub const VSM_PAGE_SIZE_SHIFT: u32      = 7u32
+pub const VSM_PAGE_TABLE_RES: u32       = 128u32
+pub const VSM_PAGE_TABLE_MASK: u32      = 127u32
+pub const VSM_PAGES_PER_VIEW: u32       = 16384u32
+pub const VSM_MAX_CLIPMAP_LEVELS: u32   = 10u32
+pub const VSM_HPB_MIPS: u32             = 8u32
+pub const VSM_HPB_WORDS_PER_VIEW: u32   = 21845u32
+pub const VSM_INVALID_KEY: u32          = 0xffff_ffffu32
+pub const VSM_NONE_SLOT: u32            = 0xffff_ffffu32
+
+// Packed 32-bit page table entry flags (bits 0..5 = phys_x, bits 6..11 = phys_y)
+pub const VSM_FLAG_ALLOCATED: u32       = 0x0001_0000u32
+pub const VSM_FLAG_MAPPED: u32          = 0x0002_0000u32
+pub const VSM_FLAG_REQUESTED: u32       = 0x0004_0000u32
+pub const VSM_FLAG_STATIC_DIRTY: u32    = 0x0008_0000u32
+pub const VSM_FLAG_DYNAMIC_DIRTY: u32   = 0x0010_0000u32
+pub const VSM_FLAG_STATIC_CACHED: u32   = 0x0020_0000u32
+pub const VSM_HPB_RENDER_STATIC: u32    = 0x0040_0000u32
+pub const VSM_HPB_RENDER_DYNAMIC: u32   = 0x0080_0000u32
+
+priv const VSM_HPB_OFFSETS: [u32; 8] = [
+    0u32, 16384u32, 20480u32, 21504u32, 21760u32, 21824u32, 21840u32, 21844u32
+]
+
+// ---------------------------------------------------------------------------
+// GPU Buffer Structs (byte-locked to `shaders/vsm.wgsl`, all <= 96 bytes)
+// ---------------------------------------------------------------------------
+
+/// 64-byte uniform parameters (`vsm.wgsl::VsmParams`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmParamsGpu {
+    pub screen_dims: simd<u32, 4>
+    pub pool_dims: simd<u32, 4>
+    pub camera_clip: simd<f32, 4>
+    pub sun_dir: simd<f32, 4>
+}
+
+/// 96-byte camera inverse-projection uniform (`vsm.wgsl::VsmCamera`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmCameraGpu {
+    pub inv_clip: Mat4Gpu
+    pub eye_pos: simd<f32, 4>
+    pub screen_inv: simd<f32, 4>
+}
+
+/// 96-byte per-level sun clipmap descriptor (`vsm.wgsl::VsmClipmapLevel`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmClipmapLevelGpu {
+    pub view_proj: Mat4Gpu
+    pub origin_pages: simd<i32, 4>
+    pub metrics: simd<f32, 4>
+}
+
+/// 96-byte local spot/point VSM view descriptor (`vsm.wgsl::VsmLocalView`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmLocalViewGpu {
+    pub view_proj: Mat4Gpu
+    pub pos_radius: simd<f32, 4>
+    pub params: simd<f32, 4>
+}
+
+/// 32-byte shadow caster AABB (`vsm.wgsl::VsmCaster`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VsmCasterGpu {
+    pub center_kind: simd<f32, 4>
+    pub half_id: simd<f32, 4>
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Shader Assembly (Portable 2-Level Coalescing vs WGSL Subgroups Ballot)
+// ---------------------------------------------------------------------------
+
+priv const VSM_SG_COALESCE: str = r#"fn vsm_coalesce_mark(lane: u32, key: u32, sg_lane: u32, sg_size: u32) {
+    var pending = key;
+    var sg_emit = VSM_INVALID_KEY;
+    for (var iter = 0u; iter < 4u; iter = iter + 1u) {
+        let chosen = subgroupMin(pending);
+        let active_pick = chosen != VSM_INVALID_KEY;
+        let matched = active_pick && (pending == chosen);
+        let ballot = subgroupBallot(matched);
+        if active_pick {
+            var leader = 0u;
+            if ballot.x != 0u {
+                leader = countTrailingZeros(ballot.x);
+            } else if ballot.y != 0u {
+                leader = 32u + countTrailingZeros(ballot.y);
+            } else if ballot.z != 0u {
+                leader = 64u + countTrailingZeros(ballot.z);
+            } else {
+                leader = 96u + countTrailingZeros(ballot.w);
+            }
+            if sg_lane == leader {
+                if sg_emit == VSM_INVALID_KEY {
+                    sg_emit = chosen;
+                } else {
+                    atomicOr(&vsm_page_table[chosen], VSM_FLAG_REQUESTED);
+                }
+            }
+            if matched { pending = VSM_INVALID_KEY; }
+        }
+    }
+    if pending != VSM_INVALID_KEY {
+        atomicOr(&vsm_page_table[pending], VSM_FLAG_REQUESTED);
+    }
+    vsm_wg_keys[lane] = sg_emit;
+    workgroupBarrier();
+    var emit_final = sg_emit != VSM_INVALID_KEY;
+    if emit_final {
+        for (var j = 0u; j < lane; j = j + 1u) {
+            if vsm_wg_keys[j] == sg_emit {
+                emit_final = false;
+                break;
+            }
+        }
+    }
+    if emit_final {
+        atomicOr(&vsm_page_table[sg_emit], VSM_FLAG_REQUESTED);
+    }
+}"#
+
+priv fn vsm_replace_block(text: str, begin: str, end: str, code: str) -> str fails { ShaderError } {
+    let .Some(start) = place(text, begin) else { fail .Mark { mark: begin.clone(), found: 0u64 } }
+    let after_begin = start + begin.len
+    let .Some(rel_end) = place(text[after_begin..text.len], end) else {
+        fail .Mark { mark: end.clone(), found: 0u64 }
+    }
+    let finish = after_begin + rel_end + end.len
+    let out = std.bytes.Bytes.with_capacity(start + code.len + (text.len - finish))
+    out.push_str(text[0u64..start])
+    out.push_str(code)
+    out.push_str(text[finish..text.len])
+    out.into_str_lossy()
+}
+
+/// Builds the standalone `vsm.wgsl` compute shader with optional `enable subgroups;` ballot coalescing.
+pub fn vsm_shader_wgsl(subgroups: bool) -> str fails { ShaderError } {
+    if !subgroups {
+        return WGSL_VSM.clone()
+    }
+    let text = vsm_replace_block(WGSL_VSM, "/*OE_VSM_SG_COALESCE*/", "/*OE_VSM_SG_COALESCE_END*/", VSM_SG_COALESCE)?
+    let n_params = count_marks(text, "/*OE_VSM_SG_PARAMS*/")
+    text = put_code(text, "/*OE_VSM_SG_PARAMS*/", ",\n    @builtin(subgroup_invocation_id) sg_lane: u32,\n    @builtin(subgroup_size) sg_size: u32", n_params)?
+    let n_args = count_marks(text, "/*OE_VSM_SG_ARGS*/")
+    text = put_code(text, "/*OE_VSM_SG_ARGS*/", ", sg_lane, sg_size", n_args)?
+    join_text(["enable subgroups;", text])
+}
+
+// ---------------------------------------------------------------------------
+// Page Entry Packing & Toroidal Coordinate Helpers
+// ---------------------------------------------------------------------------
+
+@inline @deterministic
+pub fn vsm_toroidal_coord(world_page: i32) -> u32 {
+    world_page.to_u32() & VSM_PAGE_TABLE_MASK
+}
+
+@inline @deterministic
+pub fn vsm_pack_page_entry(phys_x: u32, phys_y: u32, flags: u32) -> u32 {
+    (phys_x & 63u32) | ((phys_y & 63u32) << 6u32) | (flags & 0xffff_0000u32)
+}
+
+@inline @deterministic
+pub fn vsm_entry_phys_x(entry: u32) -> u32 { entry & 63u32 }
+
+@inline @deterministic
+pub fn vsm_entry_phys_y(entry: u32) -> u32 { (entry >> 6u32) & 63u32 }
+
+@inline @deterministic
+pub fn vsm_entry_has(entry: u32, flag: u32) -> bool { (entry & flag) != 0u32 }
+
+@inline @deterministic
+pub fn vsm_entry_to_hpb_flags(entry: u32) -> u32 {
+    let req = (entry & VSM_FLAG_REQUESTED) != 0u32
+    let stat_dirty = ((entry & VSM_FLAG_STATIC_DIRTY) != 0u32) || ((entry & VSM_FLAG_STATIC_CACHED) == 0u32)
+    let dyn_dirty = ((entry & VSM_FLAG_DYNAMIC_DIRTY) != 0u32) || ((entry & VSM_FLAG_MAPPED) == 0u32) || stat_dirty
+    let base_bits = entry & 0x003f_0000u32
+    let rs = if req && stat_dirty { VSM_HPB_RENDER_STATIC } else { 0u32 }
+    let rd = if req && dyn_dirty { VSM_HPB_RENDER_DYNAMIC } else { 0u32 }
+    base_bits | rs | rd
+}
+
+@inline @deterministic
+pub fn vsm_hpb_mip_offset(mip: u32) -> u32 {
+    if mip < 8u32 { VSM_HPB_OFFSETS[mip.to_u64()] } else { 21844u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Quality Tier Configuration
+// ---------------------------------------------------------------------------
+
+/// Configures VSM physical page pool dimensions, clipmap stack depth, and static/dynamic caching.
+@derive(Copy, Eq, Show)
+pub struct VsmQualityConfig {
+    /// Physical `Depth32Float` pool edge in texels (e.g. 2048, 4096, or 8192).
+    pub pool_side: u32 = 4096u32
+    /// Number of toroidal directional sun clipmap levels (`1..=8`).
+    pub clipmap_levels: u32 = 6u32
+    /// Maximum active local spot/point VSM views sharing the physical page pool.
+    pub max_local_views: u32 = 64u32
+    /// World-space width in metres of clipmap level 0 (doubling per level: W0 * 2^L).
+    pub base_world_width_m: f32 = 64.0f32
+    /// LOD bias added to screen-footprint clipmap selection (0.0 = ~1 shadow texel per screen pixel).
+    pub lod_bias: f32 = 0.0f32
+    /// Dual-layer physical pool (layer 0 = live composed depth, layer 1 = static cached depth).
+    pub dual_static_cache: bool = true
+}
+
+pub fn VsmQualityConfig.for_tier(tier: QualityTier) -> VsmQualityConfig {
+    match tier {
+        .Mobile => VsmQualityConfig {
+            pool_side: 2048u32, clipmap_levels: 6u32, max_local_views: 16u32
+            base_world_width_m: 128.0f32, lod_bias: 1.0f32, dual_static_cache: true
+        }
+        .Compact => VsmQualityConfig {
+            pool_side: 2048u32, clipmap_levels: 7u32, max_local_views: 32u32
+            base_world_width_m: 128.0f32, lod_bias: 0.5f32, dual_static_cache: true
+        }
+        .Standard => VsmQualityConfig {
+            pool_side: 4096u32, clipmap_levels: 8u32, max_local_views: 64u32
+            base_world_width_m: 64.0f32, lod_bias: 0.5f32, dual_static_cache: true
+        }
+        .High => VsmQualityConfig {
+            pool_side: 8192u32, clipmap_levels: 9u32, max_local_views: 128u32
+            base_world_width_m: 32.0f32, lod_bias: 0.0f32, dual_static_cache: true
+        }
+        .Ultra => VsmQualityConfig {
+            pool_side: 8192u32, clipmap_levels: 10u32, max_local_views: 256u32
+            base_world_width_m: 16.0f32, lod_bias: 0.0f32, dual_static_cache: true
+        }
+    }
+}
+
+pub fn VsmQualityConfig.pool_pages_per_side(c: VsmQualityConfig) -> u32 {
+    std.num.max(c.pool_side / VSM_PAGE_SIZE, 1u32)
+}
+
+pub fn VsmQualityConfig.total_physical_pages(c: VsmQualityConfig) -> u32 {
+    let s = c.pool_pages_per_side()
+    s * s
+}
+
+pub fn VsmQualityConfig.pool_bytes(c: VsmQualityConfig) -> u64 {
+    let layers = if c.dual_static_cache { 2u64 } else { 1u64 }
+    c.pool_side.to_u64() * c.pool_side.to_u64() * 4u64 * layers
+}
+
+// ---------------------------------------------------------------------------
+// O(1) Physical Page Pool with Intrusive Doubly-Linked LRU & Dual Caching
+// ---------------------------------------------------------------------------
+
+/// Metadata for one 128x128 physical page slot inside the physical `Depth32Float` page pool.
+@derive(Copy, Eq, Show)
+pub struct VsmPhysicalSlot {
+    pub phys_x: u32
+    pub phys_y: u32
+    pub occupied: bool = false
+    /// Flat index into `VsmSystem.page_table` owning this physical slot.
+    pub owner_pt_index: u32 = VSM_INVALID_KEY
+    pub last_used_frame: u64 = 0u64
+    pub static_valid: bool = false
+    pub dynamic_dirty: bool = true
+    pub lru_prev: u32 = VSM_NONE_SLOT
+    pub lru_next: u32 = VSM_NONE_SLOT
+}
+
+/// Manages up to `64 x 64 = 4,096` physical `128 x 128` pages with O(1) free-list pop,
+/// O(1) LRU touch, and O(1) LRU eviction that protects pages active in the current frame.
+pub struct VsmPhysicalPool {
+    pub pages_per_side: u32
+    pub capacity: u32
+    pub slots: Vec<VsmPhysicalSlot>
+    pub free_stack: Vec<u32>
+    pub lru_head: u32 = VSM_NONE_SLOT
+    pub lru_tail: u32 = VSM_NONE_SLOT
+    pub allocated_count: u32 = 0u32
+    pub total_allocs: u64 = 0u64
+    pub total_evictions: u64 = 0u64
+    pub total_pool_full_skips: u64 = 0u64
+}
+
+pub fn VsmPhysicalPool.new(pages_per_side: u32) -> VsmPhysicalPool {
+    let side = std.num.clamp(pages_per_side, 1u32, 64u32)
+    let cap = side * side
+    let slots = Vec.with_capacity<VsmPhysicalSlot>(cap.to_u64())
+    let free_stack = Vec.with_capacity<u32>(cap.to_u64())
+    for i in 0u32..cap {
+        slots.push(VsmPhysicalSlot {
+            phys_x: i % side
+            phys_y: i / side
+        })
+    }
+    let idx = cap
+    while idx > 0u32 {
+        idx -= 1u32
+        free_stack.push(idx)
+    }
+    VsmPhysicalPool {
+        pages_per_side: side
+        capacity: cap
+        slots: move slots
+        free_stack: move free_stack
+    }
+}
+
+priv fn VsmPhysicalPool.lru_unlink(mut pool: VsmPhysicalPool, slot_idx: u32) {
+    let prev = pool.slots[slot_idx.to_u64()].lru_prev
+    let next = pool.slots[slot_idx.to_u64()].lru_next
+    if prev != VSM_NONE_SLOT {
+        pool.slots[prev.to_u64()].lru_next = next
+    } else if pool.lru_head == slot_idx {
+        pool.lru_head = next
+    }
+    if next != VSM_NONE_SLOT {
+        pool.slots[next.to_u64()].lru_prev = prev
+    } else if pool.lru_tail == slot_idx {
+        pool.lru_tail = prev
+    }
+    pool.slots[slot_idx.to_u64()].lru_prev = VSM_NONE_SLOT
+    pool.slots[slot_idx.to_u64()].lru_next = VSM_NONE_SLOT
+}
+
+priv fn VsmPhysicalPool.lru_push_front(mut pool: VsmPhysicalPool, slot_idx: u32) {
+    let old_head = pool.lru_head
+    pool.slots[slot_idx.to_u64()].lru_prev = VSM_NONE_SLOT
+    pool.slots[slot_idx.to_u64()].lru_next = old_head
+    if old_head != VSM_NONE_SLOT {
+        pool.slots[old_head.to_u64()].lru_prev = slot_idx
+    } else {
+        pool.lru_tail = slot_idx
+    }
+    pool.lru_head = slot_idx
+}
+
+/// Marks a live physical slot as most-recently-used in O(1).
+pub fn VsmPhysicalPool.touch(mut pool: VsmPhysicalPool, slot_idx: u32, frame: u64) {
+    if slot_idx >= pool.capacity { return }
+    pool.slots[slot_idx.to_u64()].last_used_frame = frame
+    if pool.lru_head == slot_idx { return }
+    pool.lru_unlink(slot_idx)
+    pool.lru_push_front(slot_idx)
+}
+
+/// Releases an occupied physical slot back to the O(1) free stack.
+pub fn VsmPhysicalPool.release(mut pool: VsmPhysicalPool, slot_idx: u32) {
+    if slot_idx >= pool.capacity { return }
+    if !pool.slots[slot_idx.to_u64()].occupied { return }
+    pool.lru_unlink(slot_idx)
+    pool.slots[slot_idx.to_u64()].occupied = false
+    pool.slots[slot_idx.to_u64()].owner_pt_index = VSM_INVALID_KEY
+    pool.slots[slot_idx.to_u64()].static_valid = false
+    pool.slots[slot_idx.to_u64()].dynamic_dirty = true
+    pool.allocated_count -= 1u32
+    pool.free_stack.push(slot_idx)
+}
+
+/// Acquires a physical page for `owner_pt_index`, using a free slot if available or evicting
+/// the least-recently-used slot from a prior frame (`last_used_frame < frame`).
+/// Returns `(slot_index, evicted_previous_owner_or_INVALID)`.
+pub fn VsmPhysicalPool.acquire(mut pool: VsmPhysicalPool, owner_pt_index: u32, frame: u64) -> Option<(u32, u32)> {
+    if !pool.free_stack.is_empty() {
+        let slot_idx = pool.free_stack.pop() catch { NotFound => return .None }
+        pool.slots[slot_idx.to_u64()].occupied = true
+        pool.slots[slot_idx.to_u64()].owner_pt_index = owner_pt_index
+        pool.slots[slot_idx.to_u64()].last_used_frame = frame
+        pool.slots[slot_idx.to_u64()].static_valid = false
+        pool.slots[slot_idx.to_u64()].dynamic_dirty = true
+        pool.lru_push_front(slot_idx)
+        pool.allocated_count += 1u32
+        pool.total_allocs += 1u64
+        return .Some((slot_idx, VSM_INVALID_KEY))
+    }
+    // Walk from LRU tail to find the oldest slot NOT active in the current frame.
+    let cand = pool.lru_tail
+    while cand != VSM_NONE_SLOT {
+        if pool.slots[cand.to_u64()].last_used_frame < frame {
+            let victim_owner = pool.slots[cand.to_u64()].owner_pt_index
+            pool.lru_unlink(cand)
+            pool.slots[cand.to_u64()].owner_pt_index = owner_pt_index
+            pool.slots[cand.to_u64()].last_used_frame = frame
+            pool.slots[cand.to_u64()].static_valid = false
+            pool.slots[cand.to_u64()].dynamic_dirty = true
+            pool.lru_push_front(cand)
+            pool.total_evictions += 1u64
+            pool.total_allocs += 1u64
+            return .Some((cand, victim_owner))
+        }
+        cand = pool.slots[cand.to_u64()].lru_prev
+    }
+    pool.total_pool_full_skips += 1u64
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Toroidal Directional Sun Clipmap Level & Local Light VSM Views
+// ---------------------------------------------------------------------------
+
+/// CPU state for one toroidal 16k x 16k directional sun clipmap level.
+pub struct VsmClipmapLevel {
+    pub level_index: u32
+    pub world_width_m: f32
+    pub page_world_m: f32
+    pub texel_world_m: f32
+    pub depth_reach_m: f32
+    pub depth_span_m: f32
+    pub z_anchor: f32 = 0.0f32
+    pub origin_x: i32 = 0i32
+    pub origin_y: i32 = 0i32
+    pub delta_x: i32 = 0i32
+    pub delta_y: i32 = 0i32
+    pub page_table_base: u32
+    pub initialized: bool = false
+    pub view_proj: pe_math.Mat4 = pe_math.Mat4.identity()
+}
+
+/// CPU state for one local spot/point light VSM view sharing the single physical pool.
+pub struct VsmLocalView {
+    pub active: bool = false
+    pub light_id: u32 = 0u32
+    pub face: u32 = 0u32
+    pub pos: pe_math.Vec3 = pe_math.Vec3.zero()
+    pub radius: f32 = 1.0f32
+    pub near_m: f32 = 0.05f32
+    pub far_m: f32 = 20.0f32
+    pub virtual_res: u32 = VSM_VIRTUAL_RES
+    pub page_table_base: u32 = 0u32
+    pub view_proj: pe_math.Mat4 = pe_math.Mat4.identity()
+}
+
+/// Summary of one toroidal scroll update across all clipmap levels.
+@derive(Copy, Eq, Show)
+pub struct VsmScrollStats {
+    pub cached_static_before: u64 = 0u64
+    pub preserved_static_pages: u64 = 0u64
+    pub invalidated_strip_pages: u64 = 0u64
+    pub full_level_resets: u32 = 0u32
+}
+
+pub fn VsmScrollStats.reuse_ratio(s: VsmScrollStats) -> f64 {
+    if s.cached_static_before == 0u64 { return 1.0 }
+    s.preserved_static_pages.to_f64() / s.cached_static_before.to_f64()
+}
+
+/// Per-frame telemetry and work-saving statistics for VSM.
+pub struct VsmFrameStats {
+    pub frame: u64 = 0u64
+    pub virtual_pages_total: u64 = 0u64
+    pub requested_pages: u64 = 0u64
+    pub static_cache_hits: u64 = 0u64
+    pub static_pages_rendered: u64 = 0u64
+    pub dynamic_pages_rendered: u64 = 0u64
+    pub local_requested_pages: u64 = 0u64
+    pub raw_pixel_marks: u64 = 0u64
+    pub coalesced_atomic_marks: u64 = 0u64
+    pub scroll: VsmScrollStats = VsmScrollStats {}
+}
+
+pub fn VsmFrameStats.copied(s: view VsmFrameStats) -> VsmFrameStats {
+    VsmFrameStats {
+        frame: s.frame
+        virtual_pages_total: s.virtual_pages_total
+        requested_pages: s.requested_pages
+        static_cache_hits: s.static_cache_hits
+        static_pages_rendered: s.static_pages_rendered
+        dynamic_pages_rendered: s.dynamic_pages_rendered
+        local_requested_pages: s.local_requested_pages
+        raw_pixel_marks: s.raw_pixel_marks
+        coalesced_atomic_marks: s.coalesced_atomic_marks
+        scroll: s.scroll
+    }
+}
+
+/// Right-handed perspective projection mapping `[near, far]` to WebGPU depth `[0, 1]` for local
+/// spot/point VSM views.
+@deterministic
+pub fn vsm_perspective_rh_zo(fov_y_radians: f32, aspect: f32, near_m: f32, far_m: f32) -> pe_math.Mat4 {
+    let f = 1.0f32 / std.f32.tan(fov_y_radians * 0.5f32)
+    let r = far_m / (near_m - far_m)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(f / aspect, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, r, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, r * near_m, 0.0f32)
+    }
+}
+
+pub fn VsmFrameStats.shadow_texel_savings_ratio(s: VsmFrameStats) -> f64 {
+    if s.virtual_pages_total == 0u64 { return 0.0 }
+    let rendered = std.num.max(s.static_pages_rendered, s.dynamic_pages_rendered)
+    1.0 - (rendered.to_f64() / s.virtual_pages_total.to_f64())
+}
+
+pub fn VsmFrameStats.visible_page_fraction(s: VsmFrameStats) -> f64 {
+    if s.virtual_pages_total == 0u64 { return 0.0 }
+    s.requested_pages.to_f64() / s.virtual_pages_total.to_f64()
+}
+
+pub fn VsmFrameStats.atomic_coalesce_savings_ratio(s: VsmFrameStats) -> f64 {
+    if s.raw_pixel_marks == 0u64 { return 0.0 }
+    1.0 - (s.coalesced_atomic_marks.to_f64() / s.raw_pixel_marks.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Unified VSM System (Clipmaps + Local Views + Physical Pool + HPB + Sampler)
+// ---------------------------------------------------------------------------
+
+pub struct VsmSystem {
+    pub config: VsmQualityConfig
+    pub pool: VsmPhysicalPool
+    pub clipmaps: Vec<VsmClipmapLevel>
+    pub locals: Vec<VsmLocalView>
+    /// Flat page table: `clipmaps` (`0 .. clipmap_levels * 16384`) followed by `locals`.
+    pub page_table: Vec<u32>
+    /// 7-level OR-reduction HPB pyramid (`8` total levels `0..7`, `21845` words per clipmap level).
+    pub hpb: Vec<u32>
+    /// Reverse lookup: flat page_table index -> physical slot index (or `VSM_NONE_SLOT`).
+    pub pt_to_slot: Vec<u32>
+    pub sun_dir: pe_math.Vec3 = pe_math.Vec3.new(0.4f32, 0.8f32, 0.4472136f32)
+    pub sun_initialized: bool = false
+    pub frame: u64 = 0u64
+    pub last_stats: VsmFrameStats = VsmFrameStats {}
+}
+
+pub fn VsmSystem.new(config: VsmQualityConfig) -> VsmSystem {
+    let levels = std.num.clamp(config.clipmap_levels, 1u32, VSM_MAX_CLIPMAP_LEVELS)
+    let cfg = config
+    cfg.clipmap_levels = levels
+    let clipmaps = Vec.with_capacity<VsmClipmapLevel>(levels.to_u64())
+    for l in 0u32..levels {
+        let w = cfg.base_world_width_m * (1u32 << l).to_f32()
+        let reach = pe_math.f32_max(w * 0.5f32 + 512.0f32, 1024.0f32)
+        clipmaps.push(VsmClipmapLevel {
+            level_index: l
+            world_width_m: w
+            page_world_m: w / VSM_PAGE_TABLE_RES.to_f32()
+            texel_world_m: w / VSM_VIRTUAL_RES.to_f32()
+            depth_reach_m: reach
+            depth_span_m: 2.0f32 * reach + 11.0f32 - 0.01f32
+            page_table_base: l * VSM_PAGES_PER_VIEW
+        })
+    }
+    let locals = Vec.with_capacity<VsmLocalView>(cfg.max_local_views.to_u64())
+    for i in 0u32..cfg.max_local_views {
+        locals.push(VsmLocalView {
+            page_table_base: (levels + i) * VSM_PAGES_PER_VIEW
+        })
+    }
+    let total_views = levels + cfg.max_local_views
+    let total_pt = total_views.to_u64() * VSM_PAGES_PER_VIEW.to_u64()
+    let total_hpb = levels.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64()
+    VsmSystem {
+        config: cfg
+        pool: VsmPhysicalPool.new(cfg.pool_pages_per_side())
+        clipmaps: move clipmaps
+        locals: move locals
+        page_table: Vec.filled<u32>(total_pt, VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY)
+        hpb: Vec.filled<u32>(total_hpb, 0u32)
+        pt_to_slot: Vec.filled<u32>(total_pt, VSM_NONE_SLOT)
+    }
+}
+
+pub fn VsmSystem.for_tier(tier: QualityTier) -> VsmSystem {
+    VsmSystem.new(VsmQualityConfig.for_tier(tier))
+}
+
+priv fn vsm_build_clipmap_matrix(
+    basis: pe_math.Mat4,
+    origin_x: i32,
+    origin_y: i32,
+    page_world_m: f32,
+    world_width_m: f32,
+    z_anchor: f32,
+    reach_m: f32,
+) -> pe_math.Mat4 {
+    let center_x = (origin_x + 64i32).to_f32() * page_world_m
+    let center_y = (origin_y + 64i32).to_f32() * page_world_m
+    let eye = pe_math.Vec3.new(center_x, center_y, z_anchor + reach_m)
+    let view = pe_math.Mat4.from_translation(eye.neg()).mul_mat4(basis)
+    let h = world_width_m * 0.5f32
+    orthographic_rh_zo(-h, h, -h, h, 0.01f32, 2.0f32 * reach_m + 11.0f32).mul_mat4(view)
+}
+
+/// Releases any physical slot backing `pt_index` and resets the page to dirty/unmapped.
+priv fn VsmSystem.invalidate_page_slot(mut sys: VsmSystem, pt_index: u32) -> bool {
+    let idx = pt_index.to_u64()
+    let was_cached = (sys.page_table[idx] & VSM_FLAG_STATIC_CACHED) != 0u32
+    let slot = sys.pt_to_slot[idx]
+    if slot != VSM_NONE_SLOT {
+        sys.pool.release(slot)
+        sys.pt_to_slot[idx] = VSM_NONE_SLOT
+    }
+    sys.page_table[idx] = VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+    was_cached
+}
+
+/// Invalidates every virtual page in clipmap `level_idx` (used on cold start or sun rotation).
+pub fn VsmSystem.invalidate_clipmap_level(mut sys: VsmSystem, level_idx: u32) -> u64 {
+    let base = sys.clipmaps[level_idx.to_u64()].page_table_base
+    let dropped = 0u64
+    for i in 0u32..VSM_PAGES_PER_VIEW {
+        if sys.invalidate_page_slot(base + i) { dropped += 1u64 }
+    }
+    dropped
+}
+
+/// Updates all sun clipmap levels for the new camera position and sun direction using
+/// page-snapped toroidal scrolling so unchanged static pages survive without re-rendering.
+pub fn VsmSystem.update_clipmaps(
+    mut sys: VsmSystem,
+    cam_pos: pe_math.Vec3,
+    sun_dir_raw: pe_math.Vec3,
+    frame: u64,
+) -> VsmScrollStats {
+    sys.frame = frame
+    let sun_dir = sun_dir_raw.normalize()
+    let sun_rotated = !sys.sun_initialized || sys.sun_dir.distance(sun_dir) > 1.0e-4f32
+    sys.sun_dir = sun_dir
+    sys.sun_initialized = true
+    let basis = cascade_light_basis(sun_dir)
+    let q = basis.transform_point3(cam_pos)
+
+    let stats = VsmScrollStats {}
+    let level_count = sys.clipmaps.len()
+    for li in 0u64..level_count {
+        let pt_base = sys.clipmaps[li].page_table_base
+        // Count static cached pages before scroll
+        let cached_here = 0u64
+        for p in 0u32..VSM_PAGES_PER_VIEW {
+            if (sys.page_table[(pt_base + p).to_u64()] & VSM_FLAG_STATIC_CACHED) != 0u32 {
+                cached_here += 1u64
+            }
+        }
+        stats.cached_static_before += cached_here
+
+        let page_w = sys.clipmaps[li].page_world_m
+        let new_ox = std.f32.floor(q.x / page_w).to_i32() - 64i32
+        let new_oy = std.f32.floor(q.y / page_w).to_i32() - 64i32
+        let old_ox = sys.clipmaps[li].origin_x
+        let old_oy = sys.clipmaps[li].origin_y
+        let reach = sys.clipmaps[li].depth_reach_m
+        let z_drift = std.f32.abs(q.z - sys.clipmaps[li].z_anchor)
+        let z_rebase = !sys.clipmaps[li].initialized || z_drift > reach * 0.4f32
+
+        let dx = new_ox - old_ox
+        let dy = new_oy - old_oy
+        let full_reset = !sys.clipmaps[li].initialized || sun_rotated || z_rebase
+            || std.i32.abs(dx) >= 128i32 || std.i32.abs(dy) >= 128i32
+
+        if full_reset {
+            let dropped = sys.invalidate_clipmap_level(li.to_u32())
+            stats.invalidated_strip_pages += dropped
+            stats.full_level_resets += 1u32
+            if z_rebase {
+                let z_step = 256.0f32
+                sys.clipmaps[li].z_anchor = std.f32.round(q.z / z_step) * z_step
+            }
+            sys.clipmaps[li].delta_x = 0i32
+            sys.clipmaps[li].delta_y = 0i32
+        } else {
+            let dropped = 0u64
+            // Invalidate ONLY newly exposed toroidal columns
+            if dx > 0i32 {
+                for step_x in 0i32..dx {
+                    let tx = vsm_toroidal_coord(old_ox + 128i32 + step_x)
+                    for ty in 0u32..VSM_PAGE_TABLE_RES {
+                        if sys.invalidate_page_slot(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx) {
+                            dropped += 1u64
+                        }
+                    }
+                }
+            } else if dx < 0i32 {
+                for step_x in 0i32..(-dx) {
+                    let tx = vsm_toroidal_coord(new_ox + step_x)
+                    for ty in 0u32..VSM_PAGE_TABLE_RES {
+                        if sys.invalidate_page_slot(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx) {
+                            dropped += 1u64
+                        }
+                    }
+                }
+            }
+            // Invalidate ONLY newly exposed toroidal rows
+            if dy > 0i32 {
+                for step_y in 0i32..dy {
+                    let ty = vsm_toroidal_coord(old_oy + 128i32 + step_y)
+                    for tx in 0u32..VSM_PAGE_TABLE_RES {
+                        if sys.invalidate_page_slot(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx) {
+                            dropped += 1u64
+                        }
+                    }
+                }
+            } else if dy < 0i32 {
+                for step_y in 0i32..(-dy) {
+                    let ty = vsm_toroidal_coord(new_oy + step_y)
+                    for tx in 0u32..VSM_PAGE_TABLE_RES {
+                        if sys.invalidate_page_slot(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx) {
+                            dropped += 1u64
+                        }
+                    }
+                }
+            }
+            stats.invalidated_strip_pages += dropped
+            stats.preserved_static_pages += if cached_here > dropped { cached_here - dropped } else { 0u64 }
+            sys.clipmaps[li].delta_x = dx
+            sys.clipmaps[li].delta_y = dy
+        }
+
+        sys.clipmaps[li].origin_x = new_ox
+        sys.clipmaps[li].origin_y = new_oy
+        sys.clipmaps[li].initialized = true
+        sys.clipmaps[li].view_proj = vsm_build_clipmap_matrix(
+            basis, new_ox, new_oy, page_w, sys.clipmaps[li].world_width_m,
+            sys.clipmaps[li].z_anchor, reach,
+        )
+    }
+
+    // Clear previous frame's REQUESTED bits before new screen-depth marking begins
+    let clear_mask = VSM_FLAG_REQUESTED ^ 0xffff_ffffu32
+    for i in 0u64..sys.page_table.len() {
+        sys.page_table[i] = sys.page_table[i] & clear_mask
+    }
+    sys.last_stats.scroll = stats
+    stats
+}
+
+/// Registers or updates a local spot/point VSM view sharing the single physical page pool.
+pub fn VsmSystem.set_local_view(
+    mut sys: VsmSystem,
+    view_slot: u32,
+    light_id: u32,
+    face: u32,
+    pos: pe_math.Vec3,
+    radius: f32,
+    near_m: f32,
+    far_m: f32,
+    view_proj: pe_math.Mat4,
+) -> bool {
+    let idx = view_slot.to_u64()
+    if idx >= sys.locals.len() { return false }
+    let changed = !sys.locals[idx].active
+        || sys.locals[idx].light_id != light_id
+        || sys.locals[idx].face != face
+        || sys.locals[idx].view_proj != view_proj
+    sys.locals[idx].active = true
+    sys.locals[idx].light_id = light_id
+    sys.locals[idx].face = face
+    sys.locals[idx].pos = pos
+    sys.locals[idx].radius = radius
+    sys.locals[idx].near_m = near_m
+    sys.locals[idx].far_m = far_m
+    sys.locals[idx].view_proj = view_proj
+    if changed {
+        let base = sys.locals[idx].page_table_base
+        for p in 0u32..VSM_PAGES_PER_VIEW {
+            let _ = sys.invalidate_page_slot(base + p)
+        }
+    }
+    true
+}
+
+/// Projects a world AABB `(center, half_extents)` into clipmap `level_idx` virtual page bounds
+/// `(lo_x, lo_y, hi_x, hi_y)` in `[0, 127]^2`, or `.None` if completely outside the frustum.
+@deterministic
+pub fn vsm_project_aabb_to_pages(
+    view_proj: pe_math.Mat4,
+    center: pe_math.Vec3,
+    half_ext: pe_math.Vec3,
+) -> Option<[u32; 4]> {
+    let p = view_proj.transform_point3(center)
+    let dx = std.f32.abs(view_proj.x_axis.x) * half_ext.x
+        + std.f32.abs(view_proj.y_axis.x) * half_ext.y
+        + std.f32.abs(view_proj.z_axis.x) * half_ext.z
+    let dy = std.f32.abs(view_proj.x_axis.y) * half_ext.x
+        + std.f32.abs(view_proj.y_axis.y) * half_ext.y
+        + std.f32.abs(view_proj.z_axis.y) * half_ext.z
+    let dz = std.f32.abs(view_proj.x_axis.z) * half_ext.x
+        + std.f32.abs(view_proj.y_axis.z) * half_ext.y
+        + std.f32.abs(view_proj.z_axis.z) * half_ext.z
+    if p.x + dx < -1.0f32 || p.x - dx > 1.0f32 || p.y + dy < -1.0f32 || p.y - dy > 1.0f32
+        || p.z + dz < 0.0f32 || p.z - dz > 1.0f32
+    {
+        return .None
+    }
+    let u0 = pe_math.f32_clamp((p.x - dx) * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let u1 = pe_math.f32_clamp((p.x + dx) * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v0 = pe_math.f32_clamp(-(p.y + dy) * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v1 = pe_math.f32_clamp(-(p.y - dy) * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let lo_x = std.num.min(std.f32.floor(u0 * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    let hi_x = std.num.min(std.f32.floor(u1 * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    let lo_y = std.num.min(std.f32.floor(v0 * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    let hi_y = std.num.min(std.f32.floor(v1 * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    .Some([lo_x, lo_y, hi_x, hi_y])
+}
+
+/// Marks static pages touched by world AABB `(lo, hi)` as `STATIC_DIRTY` (clearing `STATIC_CACHED`).
+pub fn VsmSystem.invalidate_static_aabb(mut sys: VsmSystem, lo: pe_math.Vec3, hi: pe_math.Vec3) -> u64 {
+    let center = lo.add(hi).scale(0.5f32)
+    let half_ext = hi.sub(lo).scale(0.5f32)
+    let touched = 0u64
+    let clear_static = VSM_FLAG_STATIC_CACHED ^ 0xffff_ffffu32
+    for li in 0u64..sys.clipmaps.len() {
+        let .Some(r) = vsm_project_aabb_to_pages(sys.clipmaps[li].view_proj, center, half_ext) else { continue }
+        let base = sys.clipmaps[li].page_table_base
+        let ox = sys.clipmaps[li].origin_x
+        let oy = sys.clipmaps[li].origin_y
+        for vy in r[1u64]..(r[3u64] + 1u32) {
+            let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+            for vx in r[0u64]..(r[2u64] + 1u32) {
+                let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                let idx = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                sys.page_table[idx] = (sys.page_table[idx] & clear_static) | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+                let slot = sys.pt_to_slot[idx]
+                if slot != VSM_NONE_SLOT {
+                    sys.pool.slots[slot.to_u64()].static_valid = false
+                    sys.pool.slots[slot.to_u64()].dynamic_dirty = true
+                }
+                touched += 1u64
+            }
+        }
+    }
+    touched
+}
+
+/// Marks ONLY `DYNAMIC_DIRTY` on pages touched by a moving caster AABB `(lo, hi)`, leaving
+/// `STATIC_CACHED` intact so static depth is never re-rendered for movers!
+pub fn VsmSystem.mark_dynamic_aabb(mut sys: VsmSystem, lo: pe_math.Vec3, hi: pe_math.Vec3) -> u64 {
+    let center = lo.add(hi).scale(0.5f32)
+    let half_ext = hi.sub(lo).scale(0.5f32)
+    let touched = 0u64
+    for li in 0u64..sys.clipmaps.len() {
+        let .Some(r) = vsm_project_aabb_to_pages(sys.clipmaps[li].view_proj, center, half_ext) else { continue }
+        let base = sys.clipmaps[li].page_table_base
+        let ox = sys.clipmaps[li].origin_x
+        let oy = sys.clipmaps[li].origin_y
+        for vy in r[1u64]..(r[3u64] + 1u32) {
+            let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+            for vx in r[0u64]..(r[2u64] + 1u32) {
+                let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                let idx = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                sys.page_table[idx] = sys.page_table[idx] | VSM_FLAG_DYNAMIC_DIRTY
+                let slot = sys.pt_to_slot[idx]
+                if slot != VSM_NONE_SLOT {
+                    sys.pool.slots[slot.to_u64()].dynamic_dirty = true
+                }
+                touched += 1u64
+            }
+        }
+    }
+    touched
+}
+
+/// Selects the sun clipmap level whose world texel size matches the screen pixel footprint at `world_pos`.
+@deterministic
+pub fn VsmSystem.select_clipmap_level(
+    sys: view VsmSystem,
+    world_pos: pe_math.Vec3,
+    eye_pos: pe_math.Vec3,
+    focal_px: f32,
+) -> u32 {
+    let count = sys.clipmaps.len().to_u32()
+    if count <= 1u32 { return 0u32 }
+    let dist = world_pos.distance(eye_pos)
+    let pixel_m = dist / pe_math.f32_max(focal_px, 1.0f32)
+    let base_texel = pe_math.f32_max(sys.clipmaps[0u64].texel_world_m, 1.0e-6f32)
+    let ratio = pe_math.f32_max(pixel_m / base_texel, 1.0f32)
+    let raw = std.f32.ceil(std.f32.log2(ratio) + sys.config.lod_bias)
+    let chosen = pe_math.f32_clamp(raw, 0.0f32, (count - 1u32).to_f32()).to_u32()
+    let lvl = chosen
+    while lvl < count {
+        let proj = sys.clipmaps[lvl.to_u64()].view_proj.transform_point3(world_pos)
+        if std.f32.abs(proj.x) <= 0.999f32 && std.f32.abs(proj.y) <= 0.999f32
+            && proj.z >= 0.0f32 && proj.z <= 1.0f32
+        {
+            return lvl
+        }
+        lvl += 1u32
+    }
+    count - 1u32
+}
+
+/// Computes the flat page table key for `world_pos` in the directional sun clipmap stack.
+@deterministic
+pub fn VsmSystem.sun_page_key(
+    sys: view VsmSystem,
+    world_pos: pe_math.Vec3,
+    eye_pos: pe_math.Vec3,
+    focal_px: f32,
+) -> u32 {
+    if sys.clipmaps.is_empty() { return VSM_INVALID_KEY }
+    let lvl_idx = sys.select_clipmap_level(world_pos, eye_pos, focal_px)
+    let lvl: view VsmClipmapLevel = sys.clipmaps[lvl_idx.to_u64()]
+    let proj = lvl.view_proj.transform_point3(world_pos)
+    let u = proj.x * 0.5f32 + 0.5f32
+    let v = -proj.y * 0.5f32 + 0.5f32
+    if u < 0.0f32 || u >= 1.0f32 || v < 0.0f32 || v >= 1.0f32 || proj.z < 0.0f32 || proj.z > 1.0f32 {
+        return VSM_INVALID_KEY
+    }
+    let vx = std.num.min(std.f32.floor(u * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    let vy = std.num.min(std.f32.floor(v * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+    let tx = vsm_toroidal_coord(vx.to_i32() + lvl.origin_x)
+    let ty = vsm_toroidal_coord(vy.to_i32() + lvl.origin_y)
+    lvl.page_table_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx
+}
+
+/// CPU reference implementation of `vsm_mark_pages` matching `vsm.wgsl` 1:1 (including 8x8 tile
+/// coalescing telemetry). Takes a `width x height` Reverse-Z depth image (`0.0` = sky).
+pub fn VsmSystem.mark_pages_from_depth_cpu(
+    mut sys: VsmSystem,
+    depth_rev_z: [f32],
+    width: u32,
+    height: u32,
+    inv_clip: pe_math.Mat4,
+    eye_pos: pe_math.Vec3,
+    focal_px: f32,
+) -> (u64, u64) {
+    let raw_marks = 0u64
+    let coalesced_marks = 0u64
+    let tiles_x = (width + 7u32) / 8u32
+    let tiles_y = (height + 7u32) / 8u32
+    let inv_w = 1.0f32 / pe_math.f32_max(width.to_f32(), 1.0f32)
+    let inv_h = 1.0f32 / pe_math.f32_max(height.to_f32(), 1.0f32)
+    let tile_keys: [u32; 64] = [VSM_INVALID_KEY; 64]
+    let active_locals: Vec<u64> = []
+    for li in 0u64..sys.locals.len() {
+        if sys.locals[li].active { active_locals.push(li) }
+    }
+
+    for ty in 0u32..tiles_y {
+        for tx in 0u32..tiles_x {
+            let unique_n = 0u64
+            for ly in 0u32..8u32 {
+                let py = ty * 8u32 + ly
+                if py >= height { continue }
+                let ndc_y = 1.0f32 - ((py.to_f32() + 0.5f32) * inv_h) * 2.0f32
+                for lx in 0u32..8u32 {
+                    let px = tx * 8u32 + lx
+                    if px >= width { continue }
+                    let z = depth_rev_z[(py * width + px).to_u64()]
+                    if z <= 0.0f32 { continue }
+                    let ndc_x = ((px.to_f32() + 0.5f32) * inv_w) * 2.0f32 - 1.0f32
+                    let wh = inv_clip.mul_vec4(pe_math.vec4(ndc_x, ndc_y, z, 1.0f32))
+                    if std.f32.abs(wh.w) <= 1.0e-7f32 { continue }
+                    let wp = pe_math.vec3(wh.x / wh.w, wh.y / wh.w, wh.z / wh.w)
+                    let key = sys.sun_page_key(wp, eye_pos, focal_px)
+                    if key != VSM_INVALID_KEY {
+                        raw_marks += 1u64
+                        let seen = false
+                        for u in 0u64..unique_n {
+                            if tile_keys[u] == key { seen = true; break }
+                        }
+                        if !seen && unique_n < 64u64 {
+                            tile_keys[unique_n] = key
+                            unique_n += 1u64
+                        }
+                    }
+                    // Also mark any active local VSM views covering `wp`
+                    for ai in 0u64..active_locals.len() {
+                        let lv_idx = active_locals[ai]
+                        let d = wp.sub(sys.locals[lv_idx].pos)
+                        let r = sys.locals[lv_idx].radius
+                        if d.length_squared() <= r * r {
+                            let lc = sys.locals[lv_idx].view_proj.mul_vec4(pe_math.vec4(wp.x, wp.y, wp.z, 1.0f32))
+                            if lc.w > 1.0e-6f32 && lc.z >= 0.0f32 && lc.z <= lc.w {
+                                let lx_ndc = lc.x / lc.w
+                                let ly_ndc = lc.y / lc.w
+                                if std.f32.abs(lx_ndc) <= 1.0f32 && std.f32.abs(ly_ndc) <= 1.0f32 {
+                                    let lu = lx_ndc * 0.5f32 + 0.5f32
+                                    let lv = -ly_ndc * 0.5f32 + 0.5f32
+                                    let lpx = std.num.min(std.f32.floor(lu * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+                                    let lpy = std.num.min(std.f32.floor(lv * VSM_PAGE_TABLE_RES.to_f32()).to_u32(), VSM_PAGE_TABLE_MASK)
+                                    let lkey = (sys.locals[lv_idx].page_table_base + (lpy << VSM_PAGE_SIZE_SHIFT) + lpx).to_u64()
+                                    sys.page_table[lkey] = sys.page_table[lkey] | VSM_FLAG_REQUESTED
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for u in 0u64..unique_n {
+                let k = tile_keys[u].to_u64()
+                sys.page_table[k] = sys.page_table[k] | VSM_FLAG_REQUESTED
+                coalesced_marks += 1u64
+            }
+        }
+    }
+    sys.last_stats.raw_pixel_marks = raw_marks
+    sys.last_stats.coalesced_atomic_marks = coalesced_marks
+    (raw_marks, coalesced_marks)
+}
+
+/// Allocates physical 128x128 pool slots for all `REQUESTED` virtual pages, touches LRU timestamps
+/// for hits, evicts LRU cold pages when saturated, and computes exact static/dynamic render counts.
+pub fn VsmSystem.allocate_requested_pages(mut sys: VsmSystem, frame: u64) -> VsmFrameStats {
+    sys.frame = frame
+    let sun_pages = sys.clipmaps.len() * VSM_PAGES_PER_VIEW.to_u64()
+    let stats = VsmFrameStats {
+        frame
+        virtual_pages_total: sun_pages
+        raw_pixel_marks: sys.last_stats.raw_pixel_marks
+        coalesced_atomic_marks: sys.last_stats.coalesced_atomic_marks
+        scroll: sys.last_stats.scroll
+    }
+
+    // Pass 1: Touch already-allocated requested pages FIRST so LRU eviction can never
+    // evict a page that is also visible in this same frame.
+    for i in 0u64..sys.page_table.len() {
+        let entry = sys.page_table[i]
+        if (entry & VSM_FLAG_REQUESTED) == 0u32 { continue }
+        if i < sun_pages { stats.requested_pages += 1u64 } else { stats.local_requested_pages += 1u64 }
+        let slot = sys.pt_to_slot[i]
+        if slot != VSM_NONE_SLOT {
+            sys.pool.touch(slot, frame)
+        }
+    }
+
+    // Pass 2: Allocate missing physical pages & classify static hit vs static/dynamic render.
+    for i in 0u64..sys.page_table.len() {
+        let entry = sys.page_table[i]
+        if (entry & VSM_FLAG_REQUESTED) == 0u32 { continue }
+        let slot = sys.pt_to_slot[i]
+        if slot == VSM_NONE_SLOT {
+            let .Some((new_slot, victim_pt)) = sys.pool.acquire(i.to_u32(), frame) else { continue }
+            if victim_pt != VSM_INVALID_KEY {
+                let v = victim_pt.to_u64()
+                sys.pt_to_slot[v] = VSM_NONE_SLOT
+                sys.page_table[v] = (sys.page_table[v] & VSM_FLAG_REQUESTED)
+                    | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+            }
+            sys.pt_to_slot[i] = new_slot
+            let px = sys.pool.slots[new_slot.to_u64()].phys_x
+            let py = sys.pool.slots[new_slot.to_u64()].phys_y
+            sys.page_table[i] = vsm_pack_page_entry(
+                px, py, VSM_FLAG_ALLOCATED | VSM_FLAG_REQUESTED | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+            )
+            if i < sun_pages {
+                stats.static_pages_rendered += 1u64
+                stats.dynamic_pages_rendered += 1u64
+            }
+        } else {
+            let need_static = (entry & VSM_FLAG_STATIC_DIRTY) != 0u32 || (entry & VSM_FLAG_STATIC_CACHED) == 0u32
+            let need_dynamic = need_static || (entry & VSM_FLAG_DYNAMIC_DIRTY) != 0u32 || (entry & VSM_FLAG_MAPPED) == 0u32
+            if i < sun_pages {
+                if !need_static { stats.static_cache_hits += 1u64 }
+                if need_static { stats.static_pages_rendered += 1u64 }
+                if need_dynamic { stats.dynamic_pages_rendered += 1u64 }
+            }
+        }
+    }
+    let out = stats.copied()
+    sys.last_stats = move stats
+    out
+}
+
+/// Marks all allocated requested pages as rendered/cached after the shadow render pass completes.
+pub fn VsmSystem.commit_rendered_pages(mut sys: VsmSystem) {
+    let clear_dirty = (VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY) ^ 0xffff_ffffu32
+    for i in 0u64..sys.page_table.len() {
+        let entry = sys.page_table[i]
+        if (entry & (VSM_FLAG_REQUESTED | VSM_FLAG_ALLOCATED)) == (VSM_FLAG_REQUESTED | VSM_FLAG_ALLOCATED) {
+            sys.page_table[i] = (entry & clear_dirty) | VSM_FLAG_MAPPED | VSM_FLAG_STATIC_CACHED
+            let slot = sys.pt_to_slot[i]
+            if slot != VSM_NONE_SLOT {
+                sys.pool.slots[slot.to_u64()].static_valid = true
+                sys.pool.slots[slot.to_u64()].dynamic_dirty = false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7-Level Hierarchical Page Bitmask (HPB) OR-Reduction Pyramid & O(1) Culling
+// ---------------------------------------------------------------------------
+
+/// Rebuilds the 7-level OR-reduction HPB pyramid (`128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`)
+/// in clipmap-local coordinates from the toroidal page table.
+pub fn VsmSystem.rebuild_hpb(mut sys: VsmSystem) {
+    for li in 0u64..sys.clipmaps.len() {
+        let pt_base = sys.clipmaps[li].page_table_base
+        let ox = sys.clipmaps[li].origin_x
+        let oy = sys.clipmaps[li].origin_y
+        let hpb_base = li * VSM_HPB_WORDS_PER_VIEW.to_u64()
+
+        // Mip 0 (128x128): clipmap-local virtual pages mapped through toroidal origin
+        for vy in 0u32..VSM_PAGE_TABLE_RES {
+            let ty = vsm_toroidal_coord(vy.to_i32() + oy)
+            for vx in 0u32..VSM_PAGE_TABLE_RES {
+                let tx = vsm_toroidal_coord(vx.to_i32() + ox)
+                let entry = sys.page_table[(pt_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()]
+                sys.hpb[hpb_base + ((vy << 7u32) + vx).to_u64()] = vsm_entry_to_hpb_flags(entry)
+            }
+        }
+
+        // Mips 1..7: 7 levels of 2x2 OR reduction down to 1x1
+        for mip in 1u32..VSM_HPB_MIPS {
+            let prev_off = hpb_base + vsm_hpb_mip_offset(mip - 1u32).to_u64()
+            let cur_off = hpb_base + vsm_hpb_mip_offset(mip).to_u64()
+            let prev_shift = 7u32 - (mip - 1u32)
+            let cur_shift = 7u32 - mip
+            let cur_side = 1u32 << cur_shift
+            for y in 0u32..cur_side {
+                let sy = y << 1u32
+                for x in 0u32..cur_side {
+                    let sx = x << 1u32
+                    let a = sys.hpb[prev_off + ((sy << prev_shift) + sx).to_u64()]
+                    let b = sys.hpb[prev_off + ((sy << prev_shift) + sx + 1u32).to_u64()]
+                    let c = sys.hpb[prev_off + (((sy + 1u32) << prev_shift) + sx).to_u64()]
+                    let d = sys.hpb[prev_off + (((sy + 1u32) << prev_shift) + sx + 1u32).to_u64()]
+                    sys.hpb[cur_off + ((y << cur_shift) + x).to_u64()] = a | b | c | d
+                }
+            }
+        }
+    }
+}
+
+/// Single O(1) 2x2 quad tap into `vsm_hpb` covering `[lo_x..=hi_x] x [lo_y..=hi_y]`.
+/// Guaranteed bitwise superset of all base pages in the rectangle -> ZERO false culls.
+@deterministic
+pub fn VsmSystem.hpb_query_rect(sys: view VsmSystem, level_idx: u32, lo_x: u32, lo_y: u32, hi_x: u32, hi_y: u32) -> u32 {
+    let lx = std.num.min(lo_x, VSM_PAGE_TABLE_MASK)
+    let ly = std.num.min(lo_y, VSM_PAGE_TABLE_MASK)
+    let hx = std.num.min(hi_x, VSM_PAGE_TABLE_MASK)
+    let hy = std.num.min(hi_y, VSM_PAGE_TABLE_MASK)
+    if lx > hx || ly > hy { return 0u32 }
+    let span = std.num.max(hx - lx, hy - ly)
+    let mip = 0u32
+    if span > 1u32 {
+        mip = 32u32 - std.u32.leading_zeros(span - 1u32)
+        let prev = mip - 1u32
+        if ((hx >> prev) - (lx >> prev) <= 1u32) && ((hy >> prev) - (ly >> prev) <= 1u32) {
+            mip = prev
+        }
+    }
+    if ((hx >> mip) - (lx >> mip) > 1u32) || ((hy >> mip) - (ly >> mip) > 1u32) {
+        mip += 1u32
+    }
+    mip = std.num.min(mip, 7u32)
+    let side_shift = 7u32 - mip
+    let hpb_base = level_idx.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64() + vsm_hpb_mip_offset(mip).to_u64()
+    let q_lx = lx >> mip
+    let q_ly = ly >> mip
+    let q_hx = hx >> mip
+    let q_hy = hy >> mip
+    let a = sys.hpb[hpb_base + ((q_ly << side_shift) + q_lx).to_u64()]
+    let b = sys.hpb[hpb_base + ((q_ly << side_shift) + q_hx).to_u64()]
+    let c = sys.hpb[hpb_base + ((q_hy << side_shift) + q_lx).to_u64()]
+    let d = sys.hpb[hpb_base + ((q_hy << side_shift) + q_hx).to_u64()]
+    a | b | c | d
+}
+
+/// Tests whether a world-space caster AABB `(center, half_ext)` touches any dirty requested page
+/// in clipmap `level_idx` using a single O(1) HPB quad tap.
+@deterministic
+pub fn VsmSystem.cull_caster_aabb(
+    sys: view VsmSystem,
+    level_idx: u32,
+    center: pe_math.Vec3,
+    half_ext: pe_math.Vec3,
+    is_dynamic: bool,
+) -> bool {
+    let .Some(r) = vsm_project_aabb_to_pages(sys.clipmaps[level_idx.to_u64()].view_proj, center, half_ext) else {
+        return false
+    }
+    let want = if is_dynamic { VSM_HPB_RENDER_DYNAMIC } else { VSM_HPB_RENDER_STATIC }
+    (sys.hpb_query_rect(level_idx, r[0u64], r[1u64], r[2u64], r[3u64]) & want) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// CPU Reference Seamless Cross-Page Physical Pool Sampling (Matches `vsm.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// Looks up one integer virtual texel `(itx, ity)` in a flat CPU physical depth pool buffer
+/// (`pool_side * pool_side` f32s). Returns `(depth, mapped_weight)`.
+@deterministic
+pub fn VsmSystem.load_virtual_texel_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    itx: i32,
+    ity: i32,
+) -> (f32, f32) {
+    let cx = std.num.clamp(itx, 0i32, VSM_VIRTUAL_RES.to_i32() - 1i32).to_u32()
+    let cy = std.num.clamp(ity, 0i32, VSM_VIRTUAL_RES.to_i32() - 1i32).to_u32()
+    let vx = cx >> VSM_PAGE_SIZE_SHIFT
+    let vy = cy >> VSM_PAGE_SIZE_SHIFT
+    let lvl: view VsmClipmapLevel = sys.clipmaps[level_idx.to_u64()]
+    let tx = vsm_toroidal_coord(vx.to_i32() + lvl.origin_x)
+    let ty = vsm_toroidal_coord(vy.to_i32() + lvl.origin_y)
+    let entry = sys.page_table[(lvl.page_table_base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()]
+    if (entry & VSM_FLAG_MAPPED) == 0u32 { return (1.0f32, 0.0f32) }
+    let phys_x = vsm_entry_phys_x(entry)
+    let phys_y = vsm_entry_phys_y(entry)
+    let pool_x = (phys_x << VSM_PAGE_SIZE_SHIFT) + (cx & (VSM_PAGE_SIZE - 1u32))
+    let pool_y = (phys_y << VSM_PAGE_SIZE_SHIFT) + (cy & (VSM_PAGE_SIZE - 1u32))
+    (pool_depth[(pool_y * pool_side + pool_x).to_u64()], 1.0f32)
+}
+
+/// Seamless cross-page bilinear shadow comparison matching `vsm.wgsl::vsm_compare_virtual_texel`
+/// bit-for-bit across `128x128` virtual page boundaries (`x = 127.5 -> 128.5`).
+@deterministic
+pub fn VsmSystem.compare_virtual_texel_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+) -> (f32, f32) {
+    let cx = pe_math.f32_clamp(vtx, 0.5f32, VSM_VIRTUAL_RES.to_f32() - 0.5f32)
+    let cy = pe_math.f32_clamp(vty, 0.5f32, VSM_VIRTUAL_RES.to_f32() - 0.5f32)
+    let sx = cx - 0.5f32
+    let sy = cy - 0.5f32
+    let x0 = std.f32.floor(sx).to_i32()
+    let y0 = std.f32.floor(sy).to_i32()
+    let fx = sx - x0.to_f32()
+    let fy = sy - y0.to_f32()
+    let (d00, m00) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0, y0)
+    let (d10, m10) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0 + 1i32, y0)
+    let (d01, m01) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0, y0 + 1i32)
+    let (d11, m11) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, x0 + 1i32, y0 + 1i32)
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy) * m00
+    let w10 = fx * (1.0f32 - fy) * m10
+    let w01 = (1.0f32 - fx) * fy * m01
+    let w11 = fx * fy * m11
+    let wsum = w00 + w10 + w01 + w11
+    if wsum <= 1.0e-6f32 { return (1.0f32, 0.0f32) }
+    let c00 = if ref_z <= d00 { 1.0f32 } else { 0.0f32 }
+    let c10 = if ref_z <= d10 { 1.0f32 } else { 0.0f32 }
+    let c01 = if ref_z <= d01 { 1.0f32 } else { 0.0f32 }
+    let c11 = if ref_z <= d11 { 1.0f32 } else { 0.0f32 }
+    ((c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / wsum, 1.0f32)
+}
+
+/// Seamless 4-tap rotated PCF filter across physical page boundaries matching `vsm.wgsl::vsm_sample_sun_pcf`.
+@deterministic
+pub fn VsmSystem.sample_sun_pcf_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+    radius_texels: f32,
+    spin_rad: f32,
+) -> f32 {
+    let cs = std.f32.cos(spin_rad)
+    let sn = std.f32.sin(spin_rad)
+    let o0x = (0.3827f32 * cs - (-0.9239f32) * sn) * radius_texels
+    let o0y = (0.3827f32 * sn + (-0.9239f32) * cs) * radius_texels
+    let o1x = (0.9239f32 * cs - 0.3827f32 * sn) * radius_texels
+    let o1y = (0.9239f32 * sn + 0.3827f32 * cs) * radius_texels
+    let (v0, w0) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx + o0x, vty + o0y, ref_z)
+    let (v1, w1) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx - o0x, vty - o0y, ref_z)
+    let (v2, w2) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx + o1x, vty + o1y, ref_z)
+    let (v3, w3) = sys.compare_virtual_texel_cpu(pool_depth, pool_side, level_idx, vtx - o1x, vty - o1y, ref_z)
+    let wsum = w0 + w1 + w2 + w3
+    if wsum <= 1.0e-6f32 { return 1.0f32 }
+    (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3) / wsum
+}
+
+/// Seamless PCSS (8-tap blocker search + 12-tap variable penumbra disk) matching `vsm.wgsl::vsm_sample_sun_pcss`.
+@deterministic
+pub fn VsmSystem.sample_sun_pcss_cpu(
+    sys: view VsmSystem,
+    pool_depth: [f32],
+    pool_side: u32,
+    level_idx: u32,
+    vtx: f32,
+    vty: f32,
+    ref_z: f32,
+    spin_rad: f32,
+    penumbra_scale: f32,
+) -> f32 {
+    let lvl: view VsmClipmapLevel = sys.clipmaps[level_idx.to_u64()]
+    let texel_m = pe_math.f32_max(lvl.texel_world_m, 1.0e-5f32)
+    let span_m = pe_math.f32_max(lvl.depth_span_m, 1.0f32)
+    let search_texels = pe_math.f32_clamp(0.45f32 / texel_m, 1.5f32, 16.0f32)
+    let bias_z = (0.5f32 * texel_m + 0.02f32) / span_m
+    let blocker_sum = 0.0f32
+    let blocker_cnt = 0.0f32
+    let g_angle = 2.39996323f32
+    for k in 0u32..8u32 {
+        let r = std.f32.sqrt((k.to_f32() + 0.5f32) * 0.125f32) * search_texels
+        let ang = spin_rad + k.to_f32() * g_angle
+        let tx = std.f32.floor(vtx + std.f32.cos(ang) * r).to_i32()
+        let ty = std.f32.floor(vty + std.f32.sin(ang) * r).to_i32()
+        let (d, mapped) = sys.load_virtual_texel_cpu(pool_depth, pool_side, level_idx, tx, ty)
+        if mapped > 0.5f32 && d < ref_z - bias_z {
+            blocker_sum += d
+            blocker_cnt += 1.0f32
+        }
+    }
+    if blocker_cnt == 0.0f32 {
+        return sys.sample_sun_pcf_cpu(pool_depth, pool_side, level_idx, vtx, vty, ref_z, 1.15f32, spin_rad)
+    }
+    if blocker_cnt >= 8.0f32 { return 0.0f32 }
+    let gap_m = pe_math.f32_max(0.0f32, ref_z - blocker_sum / blocker_cnt) * span_m
+    let penumbra_m = pe_math.f32_clamp(gap_m * pe_math.f32_max(penumbra_scale, 0.035f32), 1.15f32 * texel_m, 0.45f32)
+    let disk_texels = pe_math.f32_clamp(penumbra_m / texel_m, 1.15f32, search_texels)
+    let lit_sum = 0.0f32
+    let lit_w = 0.0f32
+    for k in 0u32..12u32 {
+        let r = std.f32.sqrt((k.to_f32() + 0.5f32) / 12.0f32) * disk_texels
+        let ang = spin_rad + k.to_f32() * g_angle
+        let (s, w) = sys.compare_virtual_texel_cpu(
+            pool_depth, pool_side, level_idx,
+            vtx + std.f32.cos(ang) * r, vty + std.f32.sin(ang) * r, ref_z,
+        )
+        lit_sum += s * w
+        lit_w += w
+    }
+    if lit_w <= 1.0e-6f32 { return 1.0f32 }
+    lit_sum / lit_w
+}
+
+/// Telemetry JSON summarizing VSM pool residency, savings, scroll reuse, and cache hit counts.
+pub fn VsmSystem.report_json(sys: view VsmSystem) -> str {
+    let w = std.json.Writer.new()
+    let s: view VsmFrameStats = sys.last_stats
+    w.begin_object()
+    w.field_u64("virtualRes", VSM_VIRTUAL_RES.to_u64())
+    w.field_u64("pageSize", VSM_PAGE_SIZE.to_u64())
+    w.field_u64("clipmapLevels", sys.clipmaps.len())
+    w.field_u64("poolSide", sys.config.pool_side.to_u64())
+    w.field_u64("physicalPagesCapacity", sys.pool.capacity.to_u64())
+    w.field_u64("physicalPagesAllocated", sys.pool.allocated_count.to_u64())
+    w.field_u64("poolBytes", sys.config.pool_bytes())
+    w.field_bool("dualStaticCache", sys.config.dual_static_cache)
+    w.field_u64("requestedPages", s.requested_pages)
+    w.field_u64("staticCacheHits", s.static_cache_hits)
+    w.field_u64("staticPagesRendered", s.static_pages_rendered)
+    w.field_u64("dynamicPagesRendered", s.dynamic_pages_rendered)
+    w.field_f64("visiblePageFraction", s.visible_page_fraction())
+    w.field_f64("shadowTexelSavingsRatio", s.shadow_texel_savings_ratio())
+    w.field_f64("scrollStaticReuseRatio", s.scroll.reuse_ratio())
+    w.field_f64("atomicCoalesceSavingsRatio", s.atomic_coalesce_savings_ratio())
+    w.field_u64("evictions", sys.pool.total_evictions)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// GPU Resources, Compute Pipelines & `pe-gpu-abi` Command Pass Encoders
+// ---------------------------------------------------------------------------
+
+/// Compiled compute pipelines for the GPU VSM passes (`vsm.wgsl`).
+pub struct VsmPipelines {
+    pub subgroups: bool
+    pub module: pe_gpu_abi.ShaderModule
+    pub mark_pages: pe_gpu_abi.ComputePipeline
+    pub hpb_0_to_4: pe_gpu_abi.ComputePipeline
+    pub hpb_4_to_7: pe_gpu_abi.ComputePipeline
+    pub cull_casters: pe_gpu_abi.ComputePipeline
+    pub eval_samples: pe_gpu_abi.ComputePipeline
+}
+
+pub fn VsmPipelines.new(mut d: pe_gpu_abi.GpuDevice) -> VsmPipelines fails { ShaderError, pe_gpu_abi.AbiError } {
+    let sg = d.has_subgroups()
+    let src = vsm_shader_wgsl(sg)?
+    let module = d.create_shader_module(if sg { "vsm_subgroups" } else { "vsm_portable" }, src)?
+    VsmPipelines {
+        subgroups: sg
+        module
+        mark_pages: d.create_compute_pipeline(0u32, module, "vsm_mark_pages", false)?
+        hpb_0_to_4: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_0_to_4", false)?
+        hpb_4_to_7: d.create_compute_pipeline(0u32, module, "vsm_hpb_build_4_to_7", false)?
+        cull_casters: d.create_compute_pipeline(0u32, module, "vsm_cull_casters", false)?
+        eval_samples: d.create_compute_pipeline(0u32, module, "vsm_eval_shadow_samples", false)?
+    }
+}
+
+pub fn VsmPipelines.leave(p: VsmPipelines, mut k: Keeper) {
+    k.let_go([
+        p.module.lease, p.mark_pages.lease, p.hpb_0_to_4.lease,
+        p.hpb_4_to_7.lease, p.cull_casters.lease, p.eval_samples.lease,
+    ])
+}
+
+/// GPU physical `Depth32Float` page pool (1 or 2 layers for dual static/dynamic caching),
+/// page table & HPB storage buffers, uniform buffers, comparison sampler, and compute bind groups.
+pub struct VsmGpuResources {
+    pub config: VsmQualityConfig
+    pub pool_image: pe_gpu_abi.Image
+    pub pool_array_view: pe_gpu_abi.ImageView
+    pub pool_live_view: pe_gpu_abi.ImageView
+    pub pool_static_view: Option<pe_gpu_abi.ImageView>
+    pub shadow_cmp: pe_gpu_abi.Sampler
+    pub params_buf: pe_gpu_abi.Buffer
+    pub camera_buf: pe_gpu_abi.Buffer
+    pub clipmaps_buf: pe_gpu_abi.Buffer
+    pub locals_buf: pe_gpu_abi.Buffer
+    pub page_table_buf: pe_gpu_abi.Buffer
+    pub hpb_buf: pe_gpu_abi.Buffer
+    pub casters_buf: pe_gpu_abi.Buffer
+    pub cull_masks_buf: pe_gpu_abi.Buffer
+    pub eval_out_buf: pe_gpu_abi.Buffer
+    pub mark_bg: pe_gpu_abi.BindGroup
+    pub hpb0_bg: pe_gpu_abi.BindGroup
+    pub hpb4_bg: pe_gpu_abi.BindGroup
+    pub cull_bg: pe_gpu_abi.BindGroup
+    pub eval_bg: pe_gpu_abi.BindGroup
+    pub max_casters: u32
+}
+
+pub fn VsmGpuResources.new(
+    mut k: Keeper,
+    pipes: view VsmPipelines,
+    config: VsmQualityConfig,
+    screen_depth_view: pe_gpu_abi.ImageView,
+    max_casters: u32,
+) -> VsmGpuResources fails { KeepError, pe_gpu_abi.AbiError } {
+    let levels = std.num.clamp(config.clipmap_levels, 1u32, VSM_MAX_CLIPMAP_LEVELS)
+    let layers = if config.dual_static_cache { 2u32 } else { 1u32 }
+    let pool_desc = pe_gpu_abi.ImageDesc {
+        width: config.pool_side
+        height: config.pool_side
+        layers
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    }
+    let (pool_image, pool_array_view) = k.seen(.Shadows, "vsm physical page pool", pool_desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let pool_live_view = k.dev.create_image_view(pool_image, pe_gpu_abi.ViewDesc {
+        dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32
+    })?
+    let pool_static_view: Option<pe_gpu_abi.ImageView> = if config.dual_static_cache {
+        .Some(k.dev.create_image_view(pool_image, pe_gpu_abi.ViewDesc {
+            dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32
+        })?)
+    } else {
+        .None
+    }
+    let shadow_cmp = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL
+    })?
+
+    let total_views = levels + std.num.max(config.max_local_views, 1u32)
+    let caster_cap = std.num.max(max_casters, 64u32)
+    let params_buf = k.buffer(.Shadows, "vsm params", std.GpuLayout.gpu_size<VsmParamsGpu>(), gpu.BUF_UNIFORM)?
+    let camera_buf = k.buffer(.Shadows, "vsm camera", std.GpuLayout.gpu_size<VsmCameraGpu>(), gpu.BUF_UNIFORM)?
+    let clipmaps_buf = k.buffer(.Shadows, "vsm clipmaps", levels.to_u64() * std.GpuLayout.gpu_size<VsmClipmapLevelGpu>(), gpu.BUF_STORAGE)?
+    let locals_buf = k.buffer(.Shadows, "vsm locals", std.num.max(config.max_local_views, 1u32).to_u64() * std.GpuLayout.gpu_size<VsmLocalViewGpu>(), gpu.BUF_STORAGE)?
+    let page_table_buf = k.buffer(.Shadows, "vsm page table", total_views.to_u64() * VSM_PAGES_PER_VIEW.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let hpb_buf = k.buffer(.Shadows, "vsm hpb pyramid", levels.to_u64() * VSM_HPB_WORDS_PER_VIEW.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let casters_buf = k.buffer(.Shadows, "vsm casters", caster_cap.to_u64() * std.GpuLayout.gpu_size<VsmCasterGpu>(), gpu.BUF_STORAGE)?
+    let cull_masks_buf = k.buffer(.Shadows, "vsm cull masks", caster_cap.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let eval_out_buf = k.buffer(.Shadows, "vsm eval out", caster_cap.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+
+    let mark_bg = k.dev.create_bind_group(pipes.mark_pages.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(1u32, camera_buf), whole(2u32, clipmaps_buf),
+        whole(3u32, locals_buf), whole(4u32, page_table_buf), view(6u32, screen_depth_view),
+    ])?
+    let hpb0_bg = k.dev.create_bind_group(pipes.hpb_0_to_4.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, clipmaps_buf), whole(4u32, page_table_buf), whole(5u32, hpb_buf),
+    ])?
+    let hpb4_bg = k.dev.create_bind_group(pipes.hpb_4_to_7.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(5u32, hpb_buf),
+    ])?
+    let cull_bg = k.dev.create_bind_group(pipes.cull_casters.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, clipmaps_buf), whole(5u32, hpb_buf),
+        whole(9u32, casters_buf), whole(10u32, cull_masks_buf),
+    ])?
+    let eval_bg = k.dev.create_bind_group(pipes.eval_samples.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, params_buf), whole(2u32, clipmaps_buf), whole(4u32, page_table_buf),
+        view(7u32, pool_array_view), sampler(8u32, shadow_cmp),
+        whole(9u32, casters_buf), whole(11u32, eval_out_buf),
+    ])?
+
+    VsmGpuResources {
+        config, pool_image, pool_array_view, pool_live_view, pool_static_view, shadow_cmp
+        params_buf, camera_buf, clipmaps_buf, locals_buf, page_table_buf, hpb_buf
+        casters_buf, cull_masks_buf, eval_out_buf
+        mark_bg, hpb0_bg, hpb4_bg, cull_bg, eval_bg
+        max_casters: caster_cap
+    }
+}
+
+/// Encodes `vsm_mark_pages` over a `screen_w x screen_h` Reverse-Z depth texture.
+pub fn VsmGpuResources.record_mark_pages(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    screen_w: u32,
+    screen_h: u32,
+) {
+    e.begin_wide_compute("vsm_mark_pages", .None)
+    e.set_compute_pipeline(pipes.mark_pages)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.mark_bg, [])
+    e.dispatch_workgroups((screen_w + 7u32) / 8u32, (screen_h + 7u32) / 8u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// Encodes the 2-dispatch SPD HPB build (`128 -> 8` then `8 -> 1`) for all clipmap levels.
+pub fn VsmGpuResources.record_build_hpb(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    clipmap_count: u32,
+) {
+    e.begin_wide_compute("vsm_hpb_build", .None)
+    e.set_compute_pipeline(pipes.hpb_0_to_4)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.hpb0_bg, [])
+    e.dispatch_workgroups(8u32, 8u32, clipmap_count)
+    e.set_compute_pipeline(pipes.hpb_4_to_7)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.hpb4_bg, [])
+    e.dispatch_workgroups(1u32, 1u32, clipmap_count)
+    e.end_compute_pass()
+}
+
+/// Encodes O(1) HPB caster culling across `caster_count` shadow casters.
+pub fn VsmGpuResources.record_cull_casters(
+    res: view VsmGpuResources,
+    pipes: view VsmPipelines,
+    mut e: pe_gpu_abi.CommandEncoder,
+    caster_count: u32,
+) {
+    if caster_count == 0u32 { return }
+    e.begin_wide_compute("vsm_cull_casters", .None)
+    e.set_compute_pipeline(pipes.cull_casters)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, res.cull_bg, [])
+    e.dispatch_workgroups((caster_count + 63u32) / 64u32, 1u32, 1u32)
+    e.end_compute_pass()
+}
+
+/// Releases every GPU buffer, texture, view, sampler, and bind group cleanly with zero leaks.
+pub fn VsmGpuResources.leave(res: VsmGpuResources, mut k: Keeper) {
+    k.release(.Shadows, res.pool_image)
+    k.release_buffer(.Shadows, res.params_buf)
+    k.release_buffer(.Shadows, res.camera_buf)
+    k.release_buffer(.Shadows, res.clipmaps_buf)
+    k.release_buffer(.Shadows, res.locals_buf)
+    k.release_buffer(.Shadows, res.page_table_buf)
+    k.release_buffer(.Shadows, res.hpb_buf)
+    k.release_buffer(.Shadows, res.casters_buf)
+    k.release_buffer(.Shadows, res.cull_masks_buf)
+    k.release_buffer(.Shadows, res.eval_out_buf)
+    let leases = Vec.with_capacity<gpu.ResourceId>(10u64)
+    leases.push(res.pool_array_view.lease)
+    leases.push(res.pool_live_view.lease)
+    if res.pool_static_view is .Some(sv) { leases.push(sv.lease) }
+    leases.push(res.shadow_cmp.lease)
+    leases.push(res.mark_bg.lease)
+    leases.push(res.hpb0_bg.lease)
+    leases.push(res.hpb4_bg.lease)
+    leases.push(res.cull_bg.lease)
+    leases.push(res.eval_bg.lease)
+    k.let_go(leases.view_of())
+}

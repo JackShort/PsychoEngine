@@ -323,3 +323,74 @@ pub fn SunMap.lay(mut m: SunMap, movers: [[f32; 4]]) {
     }
     m.over = .Some([r for r in movers])
 }
+
+// ---------------------------------------------------------------------------
+// Virtual Shadow Map (VSM) Tile-to-Page Bridge (128x128 Virtual Page Grid)
+// ---------------------------------------------------------------------------
+
+/// Maps a clip-space rectangle `[min_x, min_y, max_x, max_y]` in `[-1, 1]^2` onto inclusive
+/// VSM virtual page bounds `[lo_x, lo_y, hi_x, hi_y]` in `[0, 127]^2`.
+@deterministic
+pub fn vsm_clip_rect_to_pages(r: [f32; 4]) -> Option<[u32; 4]> {
+    if r[0u64] > 1.0f32 || r[2u64] < -1.0f32 || r[1u64] > 1.0f32 || r[3u64] < -1.0f32 {
+        return .None
+    }
+    let u0 = pe_math.f32_clamp(r[0u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let u1 = pe_math.f32_clamp(r[2u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v0 = pe_math.f32_clamp(-r[3u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let v1 = pe_math.f32_clamp(-r[1u64] * 0.5f32 + 0.5f32, 0.0f32, 0.999999f32)
+    let side = VSM_PAGE_TABLE_RES.to_f32()
+    .Some([
+        std.num.min(std.f32.floor(u0 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(v0 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(u1 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+        std.num.min(std.f32.floor(v1 * side).to_u32(), VSM_PAGE_TABLE_MASK),
+    ])
+}
+
+/// Converts a physical `128x128` page `(phys_x, phys_y)` inside a `pool_side`-texel physical pool
+/// into a clip-space quad `[x0, y0, x1, y1]` for `sun_tiles.wgsl::vsm_page_part`.
+@deterministic
+pub fn vsm_phys_page_clip_rect(phys_x: u32, phys_y: u32, pool_side: u32) -> [f32; 4] {
+    let inv = 2.0f32 / pe_math.f32_max(pool_side.to_f32(), 1.0f32)
+    let px0 = (phys_x << VSM_PAGE_SIZE_SHIFT).to_f32()
+    let py0 = (phys_y << VSM_PAGE_SIZE_SHIFT).to_f32()
+    let px1 = px0 + VSM_PAGE_SIZE.to_f32()
+    let py1 = py0 + VSM_PAGE_SIZE.to_f32()
+    [px0 * inv - 1.0f32, 1.0f32 - py1 * inv, px1 * inv - 1.0f32, 1.0f32 - py0 * inv]
+}
+
+/// Projects `SunTiles` (64x64 legacy dirty mask) onto a VSM clipmap level's `128x128` toroidal
+/// page table by marking every 2x2 VSM virtual page block belonging to each dirty `SunTile`.
+pub fn SunTiles.invalidate_vsm_level(t: SunTiles, mut sys: VsmSystem, level_idx: u32, static_dirty: bool) -> u64 {
+    if level_idx.to_u64() >= sys.clipmaps.len() { return 0u64 }
+    let base = sys.clipmaps[level_idx.to_u64()].page_table_base
+    let ox = sys.clipmaps[level_idx.to_u64()].origin_x
+    let oy = sys.clipmaps[level_idx.to_u64()].origin_y
+    let clear_static = VSM_FLAG_STATIC_CACHED ^ 0xffff_ffffu32
+    let marked = 0u64
+    for row in 0u64..SUN_TILE_SIDE {
+        let bits = t.rows[row]
+        while bits != 0u64 {
+            let col = std.u64.trailing_zeros(bits)
+            bits = bits & (bits - 1u64)
+            // Legacy `SunTiles` row 0 sits at clip Y = -1 (bottom); VSM virtual Y = 0 sits at top.
+            let vy_base = ((SUN_TILE_SIDE - 1u64 - row) * 2u64).to_u32()
+            let vx_base = (col * 2u64).to_u32()
+            for dy in 0u32..2u32 {
+                let ty = vsm_toroidal_coord((vy_base + dy).to_i32() + oy)
+                for dx in 0u32..2u32 {
+                    let tx = vsm_toroidal_coord((vx_base + dx).to_i32() + ox)
+                    let idx = (base + (ty << VSM_PAGE_SIZE_SHIFT) + tx).to_u64()
+                    if static_dirty {
+                        sys.page_table[idx] = (sys.page_table[idx] & clear_static) | VSM_FLAG_STATIC_DIRTY | VSM_FLAG_DYNAMIC_DIRTY
+                    } else {
+                        sys.page_table[idx] = sys.page_table[idx] | VSM_FLAG_DYNAMIC_DIRTY
+                    }
+                    marked += 1u64
+                }
+            }
+        }
+    }
+    marked
+}

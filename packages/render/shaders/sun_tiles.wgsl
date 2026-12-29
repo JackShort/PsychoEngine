@@ -27,3 +27,16 @@ fn shift(v:Moved)->@builtin(frag_depth) f32{
   // Where nothing stands it stays as far as the map reaches.
   return select(clamp(depth+v.by.z,0.,1.),1.,depth>=1.);
 }
+// Virtual Shadow Map (VSM) physical page clear and 128x128 static-to-live page copy.
+struct VsmPageCopy{
+  @builtin(position) pos:vec4f,
+  @location(0) @interpolate(flat) src_offset:vec2f,
+}
+@vertex
+fn vsm_page_part(@builtin(vertex_index) corner:u32,@location(0) dst_rect:vec4f,@location(1) src_offset:vec2f)->VsmPageCopy{
+  return VsmPageCopy(corner_of(dst_rect,corner),src_offset);
+}
+@fragment
+fn vsm_page_copy(v:VsmPageCopy)->@builtin(frag_depth) f32{
+  return textureLoad(kept,vec2i(v.pos.xy)+vec2i(v.src_offset),0);
+}
