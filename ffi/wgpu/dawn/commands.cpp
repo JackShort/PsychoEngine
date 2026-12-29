@@ -55,19 +55,21 @@ DRIVER(color, U view, U resolve, U clears, U keeps, float r, float g, float b, f
 DRIVER(begin_render, const uint8_t *name, size_t len, U depth, U depthLoad, U depthStore, float depthValue,
        U stencilLoad, U stencilStore, U stencilValue, U timer, U before, U after, U occlusion) {
     JOB;
-    if (j.render || j.compute)
+    if (j.render || j.compute) {
+        j.colors.clear();
         return j.fail("another pass is active");
-    auto colors = std::move(j.colors);
-    j.colors.clear();
+    }
     RenderPassDescriptor d{};
     d.label = text(name, len);
-    d.colorAttachmentCount = colors.size();
-    d.colorAttachments = colors.data();
+    d.colorAttachmentCount = j.colors.size();
+    d.colorAttachments = j.colors.data();
     RenderPassDepthStencilAttachment z{};
     if (depth) {
         z.view = c.get<TextureView>(depth);
-        if (!z.view)
+        if (!z.view) {
+            j.colors.clear();
             return 1;
+        }
         z.depthReadOnly = !depthLoad;
         z.depthLoadOp = loadOp(depthLoad);
         z.depthStoreOp = depthLoad ? storeOp(depthStore) : StoreOp::Undefined;
@@ -87,6 +89,7 @@ DRIVER(begin_render, const uint8_t *name, size_t len, U depth, U depthLoad, U de
     if (marks.querySet)
         d.timestampWrites = &marks;
     j.render = j.commands().BeginRenderPass(&d);
+    j.colors.clear();
     return j.render ? 0 : j.fail("could not start render pass");
 }
 DRIVER(begin_compute, const uint8_t *name, size_t len, U timer, U before, U after) {
@@ -110,11 +113,11 @@ DRIVER(end_pass, U kind) {
 }
 DRIVER(copy_buffer, U src, U from, U dst, U to, U count) {
     JOB;
-    auto a = c.get<Buffer>(src);
-    auto b = c.get<Buffer>(dst);
+    auto *a = c.getRef<Buffer>(src);
+    auto *b = c.getRef<Buffer>(dst);
     if (!a || !b)
         return 1;
-    j.commands().CopyBufferToBuffer(a, from, b, to, count);
+    j.commands().CopyBufferToBuffer(*a, from, *b, to, count);
     return 0;
 }
 DRIVER(transfer, U upload, U tex, U mip, U x, U y, U z, U width, U height, U depth, U plane, U id, U offset,
@@ -158,48 +161,48 @@ DRIVER(copy_image, U src, U sm, U x, U y, U z, U dst, U dm, U u, U v, U w, U wid
 }
 DRIVER(clear, U id, U offset, U size) {
     JOB;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
-    j.commands().ClearBuffer(b, offset, size ? Q(size) : WGPU_WHOLE_SIZE);
+    j.commands().ClearBuffer(*b, offset, size ? Q(size) : WGPU_WHOLE_SIZE);
     return 0;
 }
 DRIVER(resolve, U id, U first, U count, U dst, U offset) {
     JOB;
     if (!c.valid(id) && !(c.info.features & 1))
         return 0;
-    auto q = c.get<QuerySet>(id);
-    auto b = c.get<Buffer>(dst);
+    auto *q = c.getRef<QuerySet>(id);
+    auto *b = c.getRef<Buffer>(dst);
     if (!q || !b)
         return 1;
-    j.commands().ResolveQuerySet(q, first, count, b, offset);
+    j.commands().ResolveQuerySet(*q, first, count, *b, offset);
     return 0;
 }
 DRIVER(use_pipeline, U kind, U id) {
     JOB;
     if (kind == 0 && j.render) {
-        auto p = c.get<RenderPipeline>(id);
+        auto *p = c.getRef<RenderPipeline>(id);
         if (!p)
             return 1;
-        j.render.SetPipeline(p);
+        j.render.SetPipeline(*p);
     } else if (kind == 1 && j.compute) {
-        auto p = c.get<ComputePipeline>(id);
+        auto *p = c.getRef<ComputePipeline>(id);
         if (!p)
             return 1;
-        j.compute.SetPipeline(p);
+        j.compute.SetPipeline(*p);
     } else
         return j.fail("pipeline type differs from pass");
     return 0;
 }
 DRIVER(use_group, U kind, U index, U id, const U *offsets, size_t count) {
     JOB;
-    auto b = c.get<BindGroup>(id);
+    auto *b = c.getRef<BindGroup>(id);
     if (!b)
         return 1;
     if (kind == 0 && j.render)
-        j.render.SetBindGroup(index, b, count, offsets);
+        j.render.SetBindGroup(index, *b, count, offsets);
     else if (kind == 1 && j.compute)
-        j.compute.SetBindGroup(index, b, count, offsets);
+        j.compute.SetBindGroup(index, *b, count, offsets);
     else
         return j.fail("group type differs from pass");
     return 0;
@@ -214,18 +217,18 @@ DRIVER(use_group, U kind, U index, U id, const U *offsets, size_t count) {
     return j.fail("compute pass missing")
 DRIVER(vertex, U slot, U id, U offset, U size) {
     RENDER;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
-    j.render.SetVertexBuffer(slot, b, offset, size ? Q(size) : WGPU_WHOLE_SIZE);
+    j.render.SetVertexBuffer(slot, *b, offset, size ? Q(size) : WGPU_WHOLE_SIZE);
     return 0;
 }
 DRIVER(index, U id, U format, U offset, U size) {
     RENDER;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
-    j.render.SetIndexBuffer(b, format ? IndexFormat::Uint32 : IndexFormat::Uint16, offset,
+    j.render.SetIndexBuffer(*b, format ? IndexFormat::Uint32 : IndexFormat::Uint16, offset,
                             size ? Q(size) : WGPU_WHOLE_SIZE);
     return 0;
 }
@@ -251,13 +254,13 @@ DRIVER(draw_indexed, U n, U count, U first, U base, U instance) {
 }
 DRIVER(draw_indirect, U indexed, U id, U offset) {
     RENDER;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
     if (indexed)
-        j.render.DrawIndexedIndirect(b, offset);
+        j.render.DrawIndexedIndirect(*b, offset);
     else
-        j.render.DrawIndirect(b, offset);
+        j.render.DrawIndirect(*b, offset);
     return 0;
 }
 DRIVER(dispatch, U x, U y, U z) {
@@ -267,10 +270,10 @@ DRIVER(dispatch, U x, U y, U z) {
 }
 DRIVER(dispatch_indirect, U id, U offset) {
     COMPUTE;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
-    j.compute.DispatchWorkgroupsIndirect(b, offset);
+    j.compute.DispatchWorkgroupsIndirect(*b, offset);
     return 0;
 }
 DRIVER(blend, float r, float g, float b, float a) {

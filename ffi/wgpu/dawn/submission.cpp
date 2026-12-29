@@ -219,6 +219,7 @@ int Job::submit(bool present, U *completed, U *displayed) {
             ++*displayed;
     }
     c.instance.ProcessEvents();
+    flushed = true;
     return submitted ? 1 : 0;
 }
 extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_begin(Q id, U recording) {
@@ -243,10 +244,12 @@ extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_finish(Q token, U valid, U *errors) {
         }
     }
     // Invalid streams can unwind before Venom's normal batch completion.
+    const bool hadPending = !j->pending.empty();
     j->waitAll();
     if (!valid)
         j->fail("invalid WebGPU command stream");
-    c.instance.ProcessEvents();
+    if (!j->flushed || !valid || hadPending)
+        c.instance.ProcessEvents();
     *errors = c.signals->validation;
     current.reset();
     ticket = 0;

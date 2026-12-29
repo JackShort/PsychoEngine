@@ -55,18 +55,18 @@ void Job::waitFor(const Ticket &item) {
         ++renderReady;
     if (item->compute)
         ++computeReady;
-    auto slot = c.table.find(item->id);
-    if (slot == c.table.end())
+    auto *slot = c.findSlot(item->id);
+    if (!slot)
         return;
-    auto active = std::get_if<Ticket>(&slot->second);
+    auto active = std::get_if<Ticket>(slot);
     if (!active || *active != item)
         return;
     if (item->render)
-        slot->second = std::move(item->render);
+        *slot = std::move(item->render);
     else if (item->compute)
-        slot->second = std::move(item->compute);
+        *slot = std::move(item->compute);
     else
-        c.table.erase(slot);
+        c.eraseSlot(item->id);
 }
 void Job::waitAll() {
     for (const auto &item : pending)
@@ -75,9 +75,8 @@ void Job::waitAll() {
 }
 DRIVER(ready_pipeline, U id) {
     JOB;
-    auto slot = c.table.find(id);
-    if (slot != c.table.end()) {
-        if (auto value = std::get_if<Ticket>(&slot->second)) {
+    if (auto *slot = c.findSlot(id)) {
+        if (auto value = std::get_if<Ticket>(slot)) {
             auto item = *value;
             j.waitFor(item);
         }

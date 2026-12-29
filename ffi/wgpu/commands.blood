@@ -303,33 +303,10 @@ pub fn record_stream(ctx: u64, cmds: [u32], payload: [u8], mut out: PeWgpuExecRe
 
 priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecReport, present_at: Option<u32>) needs { WgpuRaw } fails { PacketError } {
     let pos = 0u64
-    if op == pe_gpu_abi.OP_DESTROY_RESOURCE {
-        let a = take_words(w, mut pos, 2u64)?
-        let _ = WgpuRaw.dawn_release(h, a[1])
-        report.resources_destroyed += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_CONFIGURE_SURFACE {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_configure(h, a[0], a[1], a[2], a[3])
-        return
-    }
     if op == pe_gpu_abi.OP_WRITE_BUFFER {
         let a = take_words(w, mut pos, 4u64)?
         let _ = WgpuRaw.dawn_write_buffer(h, a[0], a[1], data_range(bytes, a[2], a[3])?)
         report.buffer_writes += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_WRITE_TEXTURE {
-        let a = take_words(w, mut pos, 9u64)?
-        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], 0u32, a[4], a[5], 1u32, a[6], a[5], 0u32, data_range(bytes, a[7], a[8])?)
-        report.texture_writes += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_WIDE_WRITE_TEXTURE {
-        let a = take_words(w, mut pos, 13u64)?
-        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], data_range(bytes, a[11], a[12])?)
-        report.texture_writes += 1u32
         return
     }
     if op == pe_gpu_abi.OP_SUBMIT || op == pe_gpu_abi.OP_SUBMIT_HIDDEN || op == pe_gpu_abi.OP_SUBMIT_LISTS {
@@ -354,8 +331,10 @@ priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecRepo
         report.surfaces_presented += displayed
         return
     }
-    if op == pe_gpu_abi.OP_ERROR_SCOPE {
-        let _ = take_words(w, mut pos, 2u64)?
+    if op == pe_gpu_abi.OP_DESTROY_RESOURCE {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_release(h, a[1])
+        report.resources_destroyed += 1u32
         return
     }
     if op == pe_gpu_abi.OP_MAP_ASYNC || op == pe_gpu_abi.OP_READ_LATER {
@@ -364,11 +343,84 @@ priv fn queue(h: u64, op: u32, w: [u32], bytes: [u8], mut report: PeWgpuExecRepo
         let _ = WgpuRaw.dawn_read(h, a[0], a[1], a[2], a[3], later)
         return
     }
+    if op == pe_gpu_abi.OP_WRITE_TEXTURE {
+        let a = take_words(w, mut pos, 9u64)?
+        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], 0u32, a[4], a[5], 1u32, a[6], a[5], 0u32, data_range(bytes, a[7], a[8])?)
+        report.texture_writes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_WIDE_WRITE_TEXTURE {
+        let a = take_words(w, mut pos, 13u64)?
+        let _ = WgpuRaw.dawn_write_texture(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], data_range(bytes, a[11], a[12])?)
+        report.texture_writes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_CONFIGURE_SURFACE {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_configure(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_ERROR_SCOPE {
+        let _ = take_words(w, mut pos, 2u64)?
+        return
+    }
     fail PacketError.Unknown
 }
 
 priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, mut report: PeWgpuExecReport) needs { WgpuRaw } fails { PacketError } {
     let pos = 0u64
+    // Hot pass-recording opcodes first to avoid 15-25 failed branches per draw/dispatch.
+    if op == pe_gpu_abi.OP_SET_BIND_GROUP {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_use_group(h, a[0], a[1], a[2], take_words(w, mut pos, a[3].to_u64())?)
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_PIPELINE {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_use_pipeline(h, a[0], a[1])
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW_INDEXED {
+        let a = take_words(w, mut pos, 5u64)?
+        let _ = WgpuRaw.dawn_draw_indexed(h, a[0], a[1], a[2], a[3], a[4])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_dispatch(h, a[0], a[1], a[2])
+        report.compute_dispatches += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_draw(h, a[0], a[1], a[2], a[3])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_VERTEX_BUFFER {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_vertex(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_INDEX_BUFFER {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_index(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_END_PASS {
+        let a = take_words(w, mut pos, 1u64)?
+        let _ = WgpuRaw.dawn_end_pass(h, a[0])
+        return
+    }
+    if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS {
+        let a = take_words(w, mut pos, 2u64)?
+        let label = data_range(bytes, a[0], a[1])?
+        profile_pass(h, label, mut counts)
+        let _ = WgpuRaw.dawn_begin_compute(h, label, 0u32, 0u32, 0u32)
+        report.compute_passes += 1u32
+        return
+    }
     if op == pe_gpu_abi.OP_BEGIN_RENDER_PASS {
         let a = take_words(w, mut pos, 11u64)?
         let _ = WgpuRaw.dawn_color(h, a[0], 0u32, a[1], 1u32, real_value(a[2]), real_value(a[3]), real_value(a[4]), real_value(a[5]))
@@ -392,20 +444,44 @@ priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, m
         report.render_passes += 1u32
         return
     }
-    if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS {
-        let a = take_words(w, mut pos, 2u64)?
-        let label = data_range(bytes, a[0], a[1])?
-        profile_pass(h, label, mut counts)
-        let _ = WgpuRaw.dawn_begin_compute(h, label, 0u32, 0u32, 0u32)
-        report.compute_passes += 1u32
-        return
-    }
     if op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS {
         let a = take_words(w, mut pos, 5u64)?
         let label = data_range(bytes, a[0], a[1])?
         if a[2] == 0u32 { profile_pass(h, label, mut counts) }
         let _ = WgpuRaw.dawn_begin_compute(h, label, a[2], a[3], a[4])
         report.compute_passes += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DRAW_INDIRECT {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_draw_indirect(h, a[0], a[1], a[2])
+        report.draw_calls += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
+        let a = take_words(w, mut pos, 2u64)?
+        let _ = WgpuRaw.dawn_dispatch_indirect(h, a[0], a[1])
+        report.compute_dispatches += 1u32
+        return
+    }
+    if op == pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER {
+        let a = take_words(w, mut pos, 5u64)?
+        let _ = WgpuRaw.dawn_copy_buffer(h, a[0], a[1], a[2], a[3], a[4])
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_VIEWPORT {
+        let a = take_words(w, mut pos, 6u64)?
+        let _ = WgpuRaw.dawn_viewport(h, real_value(a[0]), real_value(a[1]), real_value(a[2]), real_value(a[3]), real_value(a[4]), real_value(a[5]))
+        return
+    }
+    if op == pe_gpu_abi.OP_SET_SCISSOR_RECT {
+        let a = take_words(w, mut pos, 4u64)?
+        let _ = WgpuRaw.dawn_scissor(h, a[0], a[1], a[2], a[3])
+        return
+    }
+    if op == pe_gpu_abi.OP_CLEAR_BUFFER {
+        let a = take_words(w, mut pos, 3u64)?
+        let _ = WgpuRaw.dawn_clear(h, a[0], a[1], a[2])
         return
     }
     if op == pe_gpu_abi.OP_COPY_TEXTURE_TO_BUFFER {
@@ -433,11 +509,6 @@ priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, m
         let _ = WgpuRaw.dawn_copy_image(h, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12])
         return
     }
-    if op == pe_gpu_abi.OP_SET_BIND_GROUP {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_use_group(h, a[0], a[1], a[2], take_words(w, mut pos, a[3].to_u64())?)
-        return
-    }
     if op == pe_gpu_abi.OP_MULTI_DRAW_INDIRECT {
         let a = take_words(w, mut pos, 4u64)?
         let stride = if a[0] == 0u32 { 16u32 } else { 20u32 }
@@ -448,79 +519,9 @@ priv fn invoke(h: u64, op: u32, w: [u32], bytes: [u8], mut counts: PassCounts, m
         report.draw_calls += a[3]
         return
     }
-    if op == pe_gpu_abi.OP_END_PASS {
-        let a = take_words(w, mut pos, 1u64)?
-        let _ = WgpuRaw.dawn_end_pass(h, a[0])
-        return
-    }
-    if op == pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER {
-        let a = take_words(w, mut pos, 5u64)?
-        let _ = WgpuRaw.dawn_copy_buffer(h, a[0], a[1], a[2], a[3], a[4])
-        return
-    }
-    if op == pe_gpu_abi.OP_CLEAR_BUFFER {
-        let a = take_words(w, mut pos, 3u64)?
-        let _ = WgpuRaw.dawn_clear(h, a[0], a[1], a[2])
-        return
-    }
     if op == pe_gpu_abi.OP_RESOLVE_QUERY_SET {
         let a = take_words(w, mut pos, 5u64)?
         let _ = WgpuRaw.dawn_resolve(h, a[0], a[1], a[2], a[3], a[4])
-        return
-    }
-    if op == pe_gpu_abi.OP_SET_PIPELINE {
-        let a = take_words(w, mut pos, 2u64)?
-        let _ = WgpuRaw.dawn_use_pipeline(h, a[0], a[1])
-        return
-    }
-    if op == pe_gpu_abi.OP_SET_VERTEX_BUFFER {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_vertex(h, a[0], a[1], a[2], a[3])
-        return
-    }
-    if op == pe_gpu_abi.OP_SET_INDEX_BUFFER {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_index(h, a[0], a[1], a[2], a[3])
-        return
-    }
-    if op == pe_gpu_abi.OP_SET_VIEWPORT {
-        let a = take_words(w, mut pos, 6u64)?
-        let _ = WgpuRaw.dawn_viewport(h, real_value(a[0]), real_value(a[1]), real_value(a[2]), real_value(a[3]), real_value(a[4]), real_value(a[5]))
-        return
-    }
-    if op == pe_gpu_abi.OP_SET_SCISSOR_RECT {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_scissor(h, a[0], a[1], a[2], a[3])
-        return
-    }
-    if op == pe_gpu_abi.OP_DRAW {
-        let a = take_words(w, mut pos, 4u64)?
-        let _ = WgpuRaw.dawn_draw(h, a[0], a[1], a[2], a[3])
-        report.draw_calls += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_DRAW_INDEXED {
-        let a = take_words(w, mut pos, 5u64)?
-        let _ = WgpuRaw.dawn_draw_indexed(h, a[0], a[1], a[2], a[3], a[4])
-        report.draw_calls += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_DRAW_INDIRECT {
-        let a = take_words(w, mut pos, 3u64)?
-        let _ = WgpuRaw.dawn_draw_indirect(h, a[0], a[1], a[2])
-        report.draw_calls += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS {
-        let a = take_words(w, mut pos, 3u64)?
-        let _ = WgpuRaw.dawn_dispatch(h, a[0], a[1], a[2])
-        report.compute_dispatches += 1u32
-        return
-    }
-    if op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
-        let a = take_words(w, mut pos, 2u64)?
-        let _ = WgpuRaw.dawn_dispatch_indirect(h, a[0], a[1])
-        report.compute_dispatches += 1u32
         return
     }
     if op == pe_gpu_abi.OP_SET_BLEND_CONSTANT {

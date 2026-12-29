@@ -293,24 +293,24 @@ DRIVER(group_entry, U binding, U type, U resource, U from, U size) {
 DRIVER(group, U id, U owner, U kind, U index) {
     JOB;
     BindGroupDescriptor d{};
-    auto group = std::move(j.group);
-    j.group.clear();
     if (kind == 0)
         d.layout = c.get<BindGroupLayout>(owner);
     else if (kind == 1) {
-        auto p = c.get<RenderPipeline>(owner);
-        if (p)
-            d.layout = p.GetBindGroupLayout(index);
+        if (auto *p = c.getRef<RenderPipeline>(owner))
+            d.layout = p->GetBindGroupLayout(index);
     } else if (kind == 2) {
-        auto p = c.get<ComputePipeline>(owner);
-        if (p)
-            d.layout = p.GetBindGroupLayout(index);
+        if (auto *p = c.getRef<ComputePipeline>(owner))
+            d.layout = p->GetBindGroupLayout(index);
     }
-    if (!d.layout)
+    if (!d.layout) {
+        j.group.clear();
         return j.fail("invalid bind group parent");
-    d.entryCount = group.size();
-    d.entries = group.data();
-    return j.store(id, c.device.CreateBindGroup(&d));
+    }
+    d.entryCount = j.group.size();
+    d.entries = j.group.data();
+    auto created = c.device.CreateBindGroup(&d);
+    j.group.clear();
+    return j.store(id, std::move(created));
 }
 DRIVER(queries, U id, U type, U count) {
     JOB;
@@ -323,7 +323,7 @@ DRIVER(queries, U id, U type, U count) {
 }
 DRIVER(release, U id) {
     JOB;
-    c.table.erase(id);
+    c.eraseSlot(id);
     return 0;
 }
 DRIVER(configure, U w, U h, U fmt, U alpha) {
@@ -332,12 +332,12 @@ DRIVER(configure, U w, U h, U fmt, U alpha) {
 }
 DRIVER(write_buffer, U id, U offset, const uint8_t *src, size_t len) {
     JOB;
-    auto b = c.get<Buffer>(id);
+    auto *b = c.getRef<Buffer>(id);
     if (!b)
         return 1;
-    if ((offset | len) & 3 || Q(offset) + len > b.GetSize())
+    if ((offset | len) & 3 || Q(offset) + len > b->GetSize())
         return j.fail("invalid buffer write range");
-    c.queue.WriteBuffer(b, offset, src, len);
+    c.queue.WriteBuffer(*b, offset, src, len);
     return 0;
 }
 DRIVER(write_texture, U id, U mip, U x, U y, U z, U w, U h, U depth, U row, U rows, U plane,
