@@ -607,11 +607,6 @@ fn encode_id(i:u32)->vec3f{
 fn coverage_test(v:Varying){
     let kind=v.props.z;
     let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-    if f.settings.z==4u&&f.mask.x>0u{
-        let flag=kind==9u||kind==25u;
-        let tag=u32(v.data.x);
-        if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
-    }
     if kind>=64u{
         let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
         if v.dye.w<0.{
@@ -620,8 +615,15 @@ fn coverage_test(v:Varying){
         /*OE_CUSTOM_MATERIAL_MASK*/
     }
 }
+// As in main.wgsl.
+fn id_wanted(v:Varying)->bool{
+    if f.settings.z!=4u||f.mask.x==0u{return true;}
+    let tag=u32(v.data.x);
+    return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
 @fragment fn id_coverage(v:Varying)->Pixel{
     coverage_test(v);
+    if !id_wanted(v){discard;}
     let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
     var o:Pixel;
     o.color=vec4f(encode_id(id),1.);

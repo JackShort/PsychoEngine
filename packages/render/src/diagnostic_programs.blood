@@ -1,0 +1,291 @@
+/// What draws the world in the passes of a diagnosis: the shaders of the picture itself, each with the
+/// entries of `diagnostics.wgsl` behind it, so that a diagnosis shows the surfaces that the picture has.
+/// A material that the project writes itself has a shader of its own here, as it has one there.
+namespace pe_render
+
+/// The parts of the world, each from a stream of its own
+priv const DIAG_LAND: u64 = 0u64
+priv const DIAG_MODELS: u64 = 1u64
+/// Clusters that the picture drew without the card's rasterizer. It never does so for a material with code.
+priv const DIAG_CLUSTERS: u64 = 2u64
+
+/// The shader of the picture with the entries of a diagnosis, before a master is in it. `views` adds those
+/// that show what a mesh holds before any light.
+pub fn diagnostic_text(of: ForwardText, s: Signals, g: Option<world.ScreenGraph>, views: bool) -> str fails { ShaderError } {
+    // Whole pieces and clusters of the software queue take the same way through the vertices. The entry of
+    // the picture stays as it is.
+    let vertex = "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{"
+    let text = put_code(lit_host(of, s, g)?, vertex, "${vertex}return model_varying(inst,corner);}\nfn model_varying(inst:u32,corner:u32)->Varying{", 1u64)?
+    let entries = WGSL_DIAGNOSTICS.clone()
+    let seen = if views { join_text([WGSL_SURFACE_VIEWS, WGSL_DIAGNOSTIC_SURFACE]) } else { "" }
+    if s.baked {
+        // Clusters find the light of a bake as whole pieces do in `visual_lit`.
+        let lit = "@vertex fn diagnostic_cluster_lit(@location(6) cluster:vec4u,@builtin(vertex_index) corner:u32)->Varying{var o=diagnostic_cluster_vertex(cluster,corner);let index=diagnostic_cluster_corner(cluster,corner);if index!=DIAGNOSTIC_NO_CORNER{baked_vertex(&o,cluster.z,model_vertex_number(index));}return o;}\n"
+        entries = join_text([put_code(entries, "/*OE_BAKED_READ*/", "baked_read(v);", 1u64)?, lit])
+        if views {
+            seen = put_code(seen, "@location(12) blend_v:f32,", "@location(12) blend_light:vec3f,", 1u64)?
+            seen = put_code(seen, "q.blend_v", "q.blend_light", 1u64)?
+        }
+    }
+    join_text([text, entries, seen])
+}
+
+@derive(Copy)
+priv struct DiagnosticShader {
+    /// The number of the master in it, or 0 for what the engine shades
+    master: u32
+    reads: world.MasterReads
+    module: pe_gpu_abi.ShaderModule
+    /// What of the world wears it
+    land: bool
+    models: bool
+}
+
+/// The shaders of one diagnosis: that of the engine first, then one for each master that the picture shows.
+struct DiagnosticShaders {
+    all: Vec<DiagnosticShader>
+}
+
+/// The masters that pieces of the picture wear, each once.
+priv fn SceneModels.masters_shown(m: SceneModels) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for phase in 0u64..DIAG_MODEL_BATCHES {
+        let batch: view PieceBatch = m.lists.diag_batch(phase)
+        for d in batch.draws { if d.master != 0u32 && !out.contains(d.master) { out.push(d.master) } }
+    }
+    if m.cuts.is_empty() { return out }
+    for s in m.cuts[0u64].cut.styles() { if s.master != 0u32 && !out.contains(s.master) { out.push(s.master) } }
+    out
+}
+
+fn DiagnosticShaders.new(t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, views: bool) -> DiagnosticShaders fails { ShaderError, pe_gpu_abi.AbiError } {
+    // The vertices and the light of the picture, but none of its further targets
+    let signals = Signals { presentation_sim: t.signals.presentation_sim, baked: t.signals.baked }
+    let host = diagnostic_text(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, signals, t.surface_overrides(), views)?
+    let plain = k.dev.create_shader_module("diagnostic observation", linked_text(host, TextOptions { lighting: true })?)?
+    batch.leases.push(plain.lease)
+    let out = DiagnosticShaders { all: [DiagnosticShader { master: 0u32, reads: world.MasterReads {}, module: plain, land: true, models: true }] }
+    if t.scene.is_empty() || t.scene[0u64].wear.is_empty() { return out }
+    let w: view SceneMaterials = t.scene[0u64].wear[0u64]
+    let worn = t.scene[0u64].masters_shown()
+    for i in 0u64..w.programs.active.len() {
+        let plan: view MaterialPlan = w.programs.active[i].plan
+        let (land, models) = (plan.number == w.table.terrain_master, worn.contains(plan.number))
+        if !land && !models { continue }
+        let module = k.dev.create_shader_module("diagnostic observation of ${plan.shader.id}", own_text(host, plan.shader, true)?)?
+        batch.leases.push(module.lease)
+        out.all.push(DiagnosticShader { master: plan.number, reads: plan.shader.reads, module, land, models })
+    }
+    out
+}
+
+/// One pass of a diagnosis: what its fragments write, and what they read beside what all of them do.
+struct DiagnosticStage {
+    fragment: str
+    format: u32
+    /// Whether the nearest surface alone is kept
+    depth: bool = false
+    /// Edges instead of faces
+    lines: bool = false
+    /// It asks for the whole surface in its light, and so reads all that the picture reads.
+    shades: bool = false
+    more: Vec<pe_gpu_abi.BindGroupEntry> = []
+}
+
+/// What a master draws in one pass, by the part of the world
+@derive(Copy)
+priv struct DiagnosticRow {
+    shader: DiagnosticShader
+    pipes: [Option<pe_gpu_abi.RenderPipeline>; 3]
+    groups: [Option<pe_gpu_abi.BindGroup>; 3]
+}
+
+struct DiagnosticPrograms {
+    stage: DiagnosticStage
+    /// In the order of `DiagnosticShaders.all`
+    rows: Vec<DiagnosticRow>
+}
+
+/// Line indices and draws made of the compacted buffers of this frame, for what the card itself chose.
+@derive(Copy)
+priv struct DiagnosticLines {
+    landscape: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
+    props: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
+    models: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
+}
+
+/// The indices that a pass draws: those of the picture, or edges made of them.
+@derive(Copy)
+struct DiagnosticIndices {
+    scenery: pe_gpu_abi.Buffer
+    models: Option<pe_gpu_abi.Buffer>
+    /// How many stand here for each one of the picture
+    factor: u32 = 1u32
+    lines: DiagnosticLines = DiagnosticLines {}
+}
+
+fn diag_pipeline(
+    mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, vertex: str, move buffers: Vec<pe_gpu_abi.VertexLayout>, stage: DiagnosticStage, absent: u32,
+    blend: Option<pe_gpu_abi.Blend> = .None,
+) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "diag ${vertex} ${stage.fragment}"
+        vertex: module
+        vertex_entry: vertex.clone()
+        buffers: move buffers
+        fragment: .Some(module)
+        fragment_entry: stage.fragment.clone()
+        fragment_constants: if stage.shades { [pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }] } else { [] }
+        targets: [pe_gpu_abi.Target { format: stage.format, blend }]
+        depth: if stage.depth { .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_GREATER_EQUAL }) } else { .None }
+        topology: if stage.lines { pe_gpu_abi.LINES } else { pe_gpu_abi.TRIANGLES }
+    })?
+}
+
+/// Makes what draws this pass. `sw` are the clusters of the software queue, if the picture has any.
+fn DiagnosticPrograms.new(
+    t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, shaders: DiagnosticShaders, move stage: DiagnosticStage, sw: Option<DiagnosticVisibility>,
+) -> DiagnosticPrograms fails { pe_gpu_abi.AbiError } {
+    let has_models = !t.scene.is_empty() || !t.crowd.draws.is_empty()
+    let lit = stage.shades && t.signals.baked
+    let rows: Vec<DiagnosticRow> = []
+    for s in shaders.all {
+        let row = DiagnosticRow { shader: s, pipes: [.None, .None, .None], groups: [.None, .None, .None] }
+        if s.land { row.pipes[DIAG_LAND] = .Some(diag_pipeline(mut k.dev, s.module, "scenery", scenery_layout(), stage, t.surfaces.absent)?) }
+        if s.models && has_models {
+            row.pipes[DIAG_MODELS] = .Some(diag_pipeline(mut k.dev, s.module, if lit { "visual_lit" } else { "visual" }, crowd_layout(), stage, t.surfaces.absent)?)
+        }
+        if s.master == 0u32 && !(sw is .None) {
+            let vertex = if lit { "diagnostic_cluster_lit" } else if stage.lines { "diagnostic_cluster_line" } else { "diagnostic_cluster" }
+            let queue = pe_gpu_abi.VertexLayout { stride: 16u32, step: pe_gpu_abi.STEP_INSTANCE, attributes: [attribute(pe_gpu_abi.ATTR_UINT32X4, 0u32, 6u32)] }
+            row.pipes[DIAG_CLUSTERS] = .Some(diag_pipeline(mut k.dev, s.module, vertex, [queue], stage, t.surfaces.absent)?)
+        }
+        for i in 0u64..3u64 { if row.pipes[i] is .Some(p) { batch.leases.push(p.lease) } }
+        rows.push(row)
+    }
+    DiagnosticPrograms { stage: move stage, rows: move rows }
+}
+
+/// What a shader reads for a part of the world in this pass, with `frame` for the frame of the picture.
+priv fn DiagnosticPrograms.entries(d: DiagnosticPrograms, t: Painter, s: DiagnosticShader, part: u64, frame: pe_gpu_abi.Buffer) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    let (shades, models) = (d.stage.shades, part != DIAG_LAND)
+    let out: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+    if shades {
+        for i in 0u64..t.reads.len() { if t.reads[i].binding != 0u32 { out.push(t.reads[i]) } }
+        if t.signals.baked && !t.scene.is_empty() {
+            let light: Vec<pe_gpu_abi.BindGroupEntry> = []
+            t.scene[0u64].light_entries(mut light)
+            // The land has no place in the atlas, so it leaves out where vertices lie there.
+            for one in light { if models || one.binding != 61u32 { out.push(one) } }
+        }
+    } else {
+        out.append_copy(worn_of(t.reads.view_of()))
+    }
+    if models {
+        if !t.scene.is_empty() { t.scene[0u64].entries(mut out) } else { t.crowd.entries(mut out) }
+    }
+    // Every pass tests the coverage.
+    for binding in master_bindings(s.reads, true, shades, models) {
+        if binding == 16u32 {
+            out.push(whole(16u32, t.scene[0u64].wear[0u64].rows.buffer))
+        } else {
+            for i in 0u64..t.reads.len() { if t.reads[i].binding == binding { out.push(t.reads[i]) } }
+        }
+    }
+    out.append_copy(d.stage.more)
+    out
+}
+
+/// Binds what the pass reads. Each picture of a pass has a frame of its own.
+fn DiagnosticPrograms.read(
+    mut d: DiagnosticPrograms, t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, frame: pe_gpu_abi.Buffer, sw: Option<DiagnosticVisibility>,
+) fails { pe_gpu_abi.AbiError } {
+    for i in 0u64..d.rows.len() {
+        for part in 0u64..3u64 {
+            let .Some(pipe) = d.rows[i].pipes[part] else { continue }
+            let entries = d.entries(t, d.rows[i].shader, part, frame)
+            if part == DIAG_CLUSTERS && sw is .Some(queue) { entries.push(whole(27u32, queue.indices)) }
+            let group = drawing(mut k.dev, pipe, 0u32, entries.view_of())?
+            batch.leases.push(group.lease)
+            d.rows[i].groups[part] = .Some(group)
+        }
+    }
+}
+
+/// Chooses what draws a part of the world that wears this master, or nothing at all.
+priv fn DiagnosticPrograms.use(d: DiagnosticPrograms, mut e: pe_gpu_abi.CommandEncoder, master: u32, part: u64) -> bool {
+    for i in 0u64..d.rows.len() {
+        if d.rows[i].shader.master != master { continue }
+        let .Some(pipe) = d.rows[i].pipes[part] else { return false }
+        let .Some(group) = d.rows[i].groups[part] else { return false }
+        e.set_render_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+        return true
+    }
+    false
+}
+
+/// Draws the world that the picture shows, each piece by the program of its material.
+fn DiagnosticPrograms.draw(d: DiagnosticPrograms, t: Painter, mut e: pe_gpu_abi.CommandEncoder, from: DiagnosticIndices, sw: Option<DiagnosticVisibility>) {
+    d.draw_scenery(t, mut e, from)
+    if t.scene.is_empty() { d.draw_crowd(t.crowd, mut e, from) } else { d.draw_models(t.scene[0u64], mut e, from) }
+    let .Some(queue) = sw else { return }
+    if !d.use(mut e, 0u32, DIAG_CLUSTERS) { return }
+    e.set_vertex_buffer(0u32, queue.queue, 16u32, 0u32)
+    e.draw_indirect(queue.args, if d.stage.lines { 16u32 } else { 0u32 })
+}
+
+priv fn DiagnosticPrograms.draw_scenery(d: DiagnosticPrograms, t: Painter, mut e: pe_gpu_abi.CommandEncoder, from: DiagnosticIndices) {
+    let s: view Scenery = t.scenery
+    if s.runs.is_empty() && s.props.is_empty() { return }
+    let ground = if t.scene.is_empty() || t.scene[0u64].wear.is_empty() { 0u32 } else { t.scene[0u64].wear[0u64].table.terrain_master }
+    e.set_vertex_buffer(0u32, s.vertices, 0u32, 0u32)
+    e.set_vertex_buffer(1u32, s.places, 0u32, 0u32)
+    if !s.runs.is_empty() && (d.use(mut e, ground, DIAG_LAND) || d.use(mut e, 0u32, DIAG_LAND)) {
+        if from.lines.landscape is .Some((indices, commands)) {
+            e.set_index_buffer(indices, .U32, 0u32, 0u32)
+            e.draw_indexed_indirect(commands, 0u32)
+        } else {
+            s.draw_ranges(mut e, from.scenery, s.runs.view_of(), false, from.factor)
+        }
+    }
+    // Copies of props keep the look of the engine, as in the picture.
+    if s.props.is_empty() || !d.use(mut e, 0u32, DIAG_LAND) { return }
+    e.set_index_buffer(from.scenery, .U32, 0u32, 0u32)
+    s.draw_copies(mut e, false, .None, from.factor)
+    if from.lines.props is .Some(pair) && s.props[0u64].cuts is .Some(cut) { cut.draw_with(mut e, s.places, PROP_ROW_BYTES.to_u32(), .None, pair) }
+}
+
+/// Models that no list holds. Nothing among them wears a material with code.
+priv fn DiagnosticPrograms.draw_crowd(d: DiagnosticPrograms, c: Crowd, mut e: pe_gpu_abi.CommandEncoder, from: DiagnosticIndices) {
+    let .Some(indices) = from.models else { return }
+    if c.draws.is_empty() || !d.use(mut e, 0u32, DIAG_MODELS) { return }
+    e.set_vertex_buffer(0u32, c.numbers, 0u32, 0u32)
+    e.set_index_buffer(indices, .U32, 0u32, 0u32)
+    for r in c.draws { e.draw_indexed(r.part[1u64] * from.factor, r.objects[1u64], r.part[0u64] * from.factor, 0i32, r.objects[0u64]) }
+}
+
+priv fn DiagnosticPrograms.draw_models(d: DiagnosticPrograms, m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, from: DiagnosticIndices) {
+    let .Some(indices) = from.models else { return }
+    if m.lists.diag_has_draws() {
+        e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
+        e.set_index_buffer(indices, .U32, 0u32, 0u32)
+        let bound: Option<u32> = .None
+        for phase in 0u64..DIAG_MODEL_BATCHES {
+            let batch: view PieceBatch = m.lists.diag_batch(phase)
+            for one in batch.draws {
+                if bound != .Some(one.master) {
+                    if !d.use(mut e, one.master, DIAG_MODELS) && !d.use(mut e, 0u32, DIAG_MODELS) { return }
+                    bound = .Some(one.master)
+                }
+                e.draw_indexed(one.count * from.factor, one.to - one.from, one.first * from.factor, 0i32, one.from)
+            }
+        }
+    }
+    if m.cuts.is_empty() || (from.factor != 1u32 && from.lines.models is .None) { return }
+    let cut: view Cuts = m.cuts[0u64].cut
+    for style in cut.styles() {
+        if !d.use(mut e, style.master, DIAG_MODELS) && !d.use(mut e, 0u32, DIAG_MODELS) { continue }
+        cut.draw_with(mut e, m.rows.numbers, 4u32, .Some(style), from.lines.models ?? cut.latest())
+    }
+}

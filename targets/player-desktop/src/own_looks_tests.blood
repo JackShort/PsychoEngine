@@ -90,3 +90,123 @@ test "a staged picture shows the materials that a project writes itself as the l
         assert_same_glows("staged", glows_shown(seen.rgba.view_of()), live)
     }
 }
+
+test "a diagnosis shows the materials that a project writes itself as the live picture does" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw
+        pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (dir, out) = ("/tmp/pe-test-own-diagnosis", "/tmp/pe-test-own-diagnosis-out")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(out)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = try std.sys.Fs.remove_tree(out)
+        }
+        if own_looks_project(dir) is .Err(why) { std.test.assert_eq("the project", why, ""); return }
+        let session = PreviewWorkerSession.open(out, OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None)
+        defer { session.close() }
+        assert session.backend.has_wgpu_native
+        let live = match own_live_picture(mut session.backend, dir) { .Ok(rgba) => glows_shown(rgba.view_of()), .Err(why) => { std.test.assert_eq("the live picture", why, ""); return } }
+        for k in 0u64..5u64 { assert live[k] > 100u64 }
+
+        // The running game, in every kind of pass
+        let passes = "\"color\",\"albedo\",\"normals\",\"material\",\"direct\",\"indirect\",\"specular\",\"shadow\",\"fog\",\"emission\",\"velocity\",\"uv\",\"position\",\"geomNormals\",\"wireframe\",\"cost\""
+        let ask = std.json.Value.parse("{\"op\":\"diagnose\",\"project\":\"${dir}\",\"work\":\"${out}\",\"width\":${OWN_LOOKS_SIZE[0u64]},\"height\":${OWN_LOOKS_SIZE[1u64]},\"tick\":0,\"warmup\":4,\"isolate\":false,\"passes\":[${passes}],\"overlays\":[]}") catch { _ => { assert false; return } }
+        let said = handle_gpu_view_diagnose(mut session, ask)
+        let reply = std.json.Value.parse(said) catch { _ => { assert false; return } }
+        std.test.assert_eq("the verdict of ${said}", gd_j_str(reply, "verdict") ?? "", "pass")
+        std.test.assert_eq("errors of the card", gd_j_u32(reply, "validationErrors", 99u32), 0u32)
+        for name in ["emission", "color"] {
+            let raw = std.sys.Fs.read("${out}/context-${name}.raw") catch { _ => { assert false; return } }
+            assert_same_glows("diagnosis of the game, ${name}", glows_measured(raw.view_of()), live)
+        }
+        // Where code cuts or lifts a surface, all passes agree on what stands there.
+        let sight = std.sys.Fs.read("${out}/context-sight.raw") catch { _ => { assert false; return } }
+        let cost = std.sys.Fs.read("${out}/context-cost.raw") catch { _ => { assert false; return } }
+        let apart = 0u64
+        for i in 0u64..OWN_LOOKS_SIZE[0u64].to_u64() * OWN_LOOKS_SIZE[1u64].to_u64() {
+            if (gdt_u32_le(cost.view_of(), i * 16u64 + 8u64) > 0u32) != (gdt_u32_le(sight.view_of(), i * 16u64 + 4u64) != 0u32) { apart += 1u64 }
+        }
+        std.test.assert_eq("pixels without a front surface", apart, 0u64)
+
+        // The staged picture before play
+        let read = read_folder(dir)
+        let library: Option<world.MaterialLibrary> = .Some(move read.library)
+        let project = move read.project
+        let (picture, limits, _) = opening_picture(dir, project, session.backend, .Standard, OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None, library)
+        let ctx = session.backend.wgpu_ctx
+        let k = pe_render.Keeper.within(OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], limits)
+        let air = pe_render.FirstAir.of(project, session.backend.largest_binding(), false)
+        let painter = match gpu_pt_open_and_prime_painter(ctx, mut k, picture, move air) { .Ok(t) => move t, .Err(why) => { std.test.assert_eq("the staged picture", why, ""); return } }
+        let options = pe_render.GpuDiagnosticOptions { passes: ["emission", "wireframe", "cost", "position"], overlays: [] }
+        let batch = match painter.encode_diagnostic_scope(mut k, options, picture.scenery.mesh.indices.view_of(), []) { .Ok(one) => move one, .Err(why) => { std.test.assert_eq("the staged diagnosis", why, ""); return } }
+        let sent = match send_and_wait(ctx, mut k) { .Ok(one) => move one, .Err(why) => { std.test.assert_eq("the staged diagnosis", why, ""); return } }
+        std.test.assert_eq("errors of the card", sent.validation_errors, 0u32)
+        for slot in batch.slots {
+            let raw = match gpu_pt_readback_bytes(ctx, slot.id, slot.byte_len) { .Ok(bytes) => move bytes, .Err(why) => { std.test.assert_eq("the staged diagnosis", why, ""); return } }
+            if slot.key != "emission" { continue }
+            let tight = pe_render.diag_unpad_rows(raw.view_of(), slot.row_bytes, slot.tight_row, slot.height)
+            assert_same_glows("diagnosis of the staged picture, emission", glows_measured(tight.view_of()), live)
+        }
+        batch.release(mut k)
+    }
+}
+
+/// A bake in which the same red light falls on all still parts of a project.
+priv fn red_bake(p: world.Project) -> Result<Vec<u8>, str> {
+    let (book, ask) = (art.LightLayout {}, art.LightRequest.default())
+    let parts = art.collect_placed_parts(p)
+    for i in 0u64..parts.len() { book.offer(i, parts[i], world.MaterialLibrary {}, ask, false, art.Model.none(), art.VisualStream.new(), art.VisualStream.new()) }
+    let (_, blocks) = match art.arrange_atlas(book.entries.view_of(), book.meshes.view_of(), parts.len(), ask) { .Ok(all) => move all, .Err(why) => return .Err("no atlas: ${why}") }
+    let kept = art.KeptLight.new(2u32, art.light_bake_sun(p.game.environment))
+    // The second layer says where the light comes from: a half is from everywhere.
+    let layers = [art.light_pack_rgb9e5([0.8f32, 0.0f32, 0.0f32]), art.light_pack_rgb9e5([0.5f32, 0.5f32, 0.5f32])]
+    for b in blocks {
+        let texels = Vec.new<u32>()
+        for layer in layers { for _ in 0u64..b.size[0u64].to_u64() * b.size[1u64].to_u64() { texels.push(layer) } }
+        if kept.push(b.digest, b.size, texels.view_of()) is .Err(why) { return .Err("no block: ${why}") }
+    }
+    let air = art.LightAirGrid { dims: [2u32, 2u32, 2u32], origin: [-4.0f32, 0.0f32, -4.0f32], step: [8.0f32, 4.0f32, 8.0f32] }
+    kept.air = .Some(air)
+    kept.probes = Vec.filled<u32>(air.count() * art.LIGHT_PROBE_WORDS, 0u32)
+    .Ok(kept.write())
+}
+
+test "a diagnosis of a level with baked light shows that light" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw
+        pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (dir, out) = ("/tmp/pe-test-baked-diagnosis", "/tmp/pe-test-baked-diagnosis-out")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(out)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = try std.sys.Fs.remove_tree(out)
+        }
+        let made = own_ground_project(dir, ",{\"id\":\"box\",\"name\":\"box\",\"components\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,1,1.5],\"roughness\":1,\"color\":\"#ffffff\"}}}")
+        if made is .Err(why) { std.test.assert_eq("the project", why, ""); return }
+        let bake = match red_bake(read_folder(dir).project) { .Ok(bytes) => move bytes, .Err(why) => { std.test.assert_eq("the bake", why, ""); return } }
+        let digest = pe_codec.hex_encode(std.hash.blake3(bake.view_of()))
+        for folder in ["assets", ".engine/blobs"] { assert (try std.sys.Fs.make_dir_all("${dir}/${folder}")).is_ok() }
+        let asset = "{\"digest\":\"${digest}\",\"format\":\"light\",\"source\":\"assets/baked.pelight\",\"license\":\"Original\",\"author\":\"Engine test\",\"distribute\":true,\"bytes\":${bake.len()},\"settings\":{}}"
+        assert (try std.sys.Fs.write("${dir}/assets/baked.asset.json", std.bytes.of_str(asset))).is_ok()
+        assert (try std.sys.Fs.write("${dir}/.engine/blobs/${digest}", bake)).is_ok()
+
+        let session = PreviewWorkerSession.open(out, OWN_LOOKS_SIZE[0u64], OWN_LOOKS_SIZE[1u64], .None)
+        defer { session.close() }
+        assert session.backend.has_wgpu_native
+        let live = match own_live_picture(mut session.backend, dir) { .Ok(rgba) => glows_shown(rgba.view_of()), .Err(why) => { std.test.assert_eq("the live picture", why, ""); return } }
+        std.sys.Stdio.eprintln("[own looks] red of the bake in the live picture: ${live[0u64]}")
+        assert live[0u64] > 300u64
+        let ask = std.json.Value.parse("{\"op\":\"diagnose\",\"project\":\"${dir}\",\"work\":\"${out}\",\"width\":${OWN_LOOKS_SIZE[0u64]},\"height\":${OWN_LOOKS_SIZE[1u64]},\"tick\":0,\"warmup\":4,\"isolate\":false,\"passes\":[\"color\",\"uv\",\"wireframe\",\"cost\"],\"overlays\":[]}") catch { _ => { assert false; return } }
+        let said = handle_gpu_view_diagnose(mut session, ask)
+        let reply = std.json.Value.parse(said) catch { _ => { assert false; return } }
+        std.test.assert_eq("the verdict of ${said}", gd_j_str(reply, "verdict") ?? "", "pass")
+        let raw = std.sys.Fs.read("${out}/context-color.raw") catch { _ => { assert false; return } }
+        let red = glows_measured(raw.view_of())[0u64]
+        std.sys.Stdio.eprintln("[own looks] red of the bake in the diagnosis: ${red}")
+        assert red + live[0u64] / 8u64 > live[0u64] && red < live[0u64] + live[0u64] / 8u64
+    }
+}

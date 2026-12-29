@@ -4,21 +4,23 @@
 // vis_raster.wgsl::corners, the first word points either at a foundation
 // index or at a packed triangle on a page with a preceding vertex table.
 @group(0) @binding(27) var<storage,read> diagnostic_indices:array<u32>;
-fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+const DIAGNOSTIC_NO_CORNER:u32=0xffffffffu;
+// Where the picture finds this corner, or none behind the last triangle.
+fn diagnostic_cluster_corner(cluster:vec4u,corner:u32)->u32{
     let tri=corner/3u;
-    if tri>=(cluster.y&1023u){
+    if tri>=(cluster.y&1023u){return DIAGNOSTIC_NO_CORNER;}
+    if (cluster.w&(1u<<25u))!=0u{return diagnostic_indices[cluster.x+corner];}
+    let before=cluster.y>>10u;
+    let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
+    let word=diagnostic_indices[cluster.x+tri];
+    return block|((word>>((corner%3u)*10u))&1023u);
+}
+fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+    let index=diagnostic_cluster_corner(cluster,corner);
+    if index==DIAGNOSTIC_NO_CORNER{
         var empty:Varying;
         empty.pos=vec4f(-2.,0.,0.,1.);
         return empty;
-    }
-    var index=0u;
-    if (cluster.w&(1u<<25u))!=0u {
-        index=diagnostic_indices[cluster.x+corner];
-    } else {
-        let before=cluster.y>>10u;
-        let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
-        let word=diagnostic_indices[cluster.x+tri];
-        index=block|((word>>((corner%3u)*10u))&1023u);
     }
     return model_varying(cluster.z,index);
 }
@@ -45,6 +47,7 @@ fn diagnostic_selected(v:Varying)->bool{
 @fragment fn diagnostic_shaded(v:Varying)->@location(0) vec4f{
     coverage_test(v);
     if !diagnostic_selected(v){discard;}
+    /*OE_BAKED_READ*/
     let shaded=shade_surface(v,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,true);
     if f.settings.z==16u{return vec4f(shaded.motion.xy*f.screen.xy,0.,1.);}
     return shaded.color;

@@ -16,22 +16,44 @@ fn wear(mut k: pe_render.Keeper, mut painter: pe_render.Painter, l: world.Materi
     painter.scene[0u64].lists.set_actors(move actors)
 }
 
-/// A picture of `p` whose models wear these. With `cut` they are drawn as clusters. Beside it how many runs of
-/// pieces drew their geometry once.
-fn worn_and_moving(ctx: u64, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], once: bool, cut: bool) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
-    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
-    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return ([], 0u32) } }
-    painter.let_models_move(mut k, p.models) catch { _ => { assert false; return ([], 0u32) } }
+/// A painter of `p` whose models wear these. With `cut` it draws them as clusters.
+priv fn dressed(mut k: pe_render.Keeper, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], once: bool, cut: bool) -> Option<pe_render.Painter> needs { std.test.Asserts } {
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return .None } }
+    painter.let_models_move(mut k, p.models) catch { _ => { assert false; return .None } }
     if cut {
-        let page = cut_boxes(mut k, mut painter, p.models.meshes[0u64]) catch { _ => { assert false; return ([], 0u32) } }
+        let page = cut_boxes(mut k, mut painter, p.models.meshes[0u64]) catch { _ => { assert false; return .None } }
         painter.scene[0u64].cuts[0u64].cut.install(mut k, BOX_PAGE, page, 12u32) catch { _ => assert false }
     }
     wear(mut k, mut painter, l, worn, once)
+    .Some(move painter)
+}
+
+/// A picture of `p` whose models wear these. Beside it how many runs of pieces drew their geometry once.
+fn worn_and_moving(ctx: u64, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], once: bool, cut: bool) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let .Some(painter) = dressed(mut k, p, l, worn, once, cut) else { return ([], 0u32) }
     let seen = drawn_heard(ctx, mut k, mut painter, p, 40u32)
     if cut { std.test.assert_eq("whole pieces drawn", painter.scene[0u64].lists.solid.draws.len(), 0u64) }
     let runs = painter.scene[0u64].wear[0u64].drawn_once()
     WgpuRaw.clear_resources(ctx)
     (seen, runs)
+}
+
+/// The base colours that a diagnosis shows of the same picture, as the card holds them.
+priv fn worn_and_diagnosed(ctx: u64, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], cut: bool) -> Vec<u32> needs { WgpuRaw, std.test.Asserts } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let .Some(painter) = dressed(mut k, p, l, worn, false, cut) else { return [] }
+    let _ = drawn_heard(ctx, mut k, mut painter, p, 40u32)
+    let options = pe_render.GpuDiagnosticOptions { passes: ["albedo", "wireframe", "cost"], overlays: [] }
+    let batch = match painter.encode_diagnostic_scope(mut k, options, p.scenery.mesh.indices.view_of(), []) { .Ok(one) => move one, .Err(why) => { std.test.assert_eq("diagnosis", why, ""); return [] } }
+    send(ctx, mut k.dev)
+    let out: Vec<u32> = []
+    for slot in batch.slots {
+        let words = answer(ctx, slot.id, slot.byte_len / 4u64)
+        if slot.key == "albedo" { out = move words }
+    }
+    WgpuRaw.clear_resources(ctx)
+    out
 }
 
 test "models of a running scene wear a game's materials" {
@@ -74,5 +96,26 @@ test "clusters with a game's materials look as the whole model does" {
             assert unlike(whole, cut, 1u32) < (if once { 60u64 } else { 1u64 })
             std.test.assert_eq("as drawn whole", unlike(whole, cut, 12u32), 0u64)
         }
+    }
+}
+
+test "a diagnosis shows a game's materials on whole models and on clusters" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let l = some_materials()
+        let places = [pe_math.vec3(-5.0f32, 1.0f32, 0.0f32), pe_math.vec3(0.5f32, 1.0f32, -4.0f32), pe_math.vec3(4.0f32, 1.0f32, 3.0f32), pe_math.vec3(-1.0f32, 1.0f32, 2.0f32)]
+        let p = lit_boxes_at(places) catch { _ => { assert false; return } }
+        let bare = worn_and_diagnosed(ctx, p, l, ["", "", "", ""], false)
+        let whole = worn_and_diagnosed(ctx, p, l, ["plain", "holes", "lift", "skin"], false)
+        let cut = worn_and_diagnosed(ctx, p, l, ["plain", "holes", "lift", "skin"], true)
+        assert bare.len() == whole.len() && whole.len() == cut.len()
+        let (worn, apart) = (0u64, 0u64)
+        for i in 0u64..whole.len() {
+            if whole[i] != bare[i] { worn += 1u64 }
+            if whole[i] != cut[i] { apart += 1u64 }
+        }
+        let _ = dbg("numbers that differ: ${worn} by the materials, ${apart} by the clusters, of ${whole.len()}")
+        assert worn > 1000u64 && apart * 50u64 < worn
     }
 }

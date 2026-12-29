@@ -99,12 +99,13 @@ struct Signals {
 // A callback writes only its ticket, never a device table or a Venom address.
 struct PipelineTicket {
     U id;
+    std::string label;
     Future future;
     RenderPipeline render;
     ComputePipeline compute;
     std::string error;
     bool complete = false;
-    explicit PipelineTicket(U id) : id(id) {}
+    PipelineTicket(U id, std::string label) : id(id), label(std::move(label)) {}
 };
 using Ticket = std::shared_ptr<PipelineTicket>;
 

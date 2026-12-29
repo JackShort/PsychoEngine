@@ -1650,11 +1650,6 @@ fn encode_id(i:u32)->vec3f{
 fn coverage_test(v:Varying){
     let kind=v.props.z;
     let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-    if f.settings.z==4u&&f.mask.x>0u{
-        let flag=kind==9u||kind==25u;
-        let tag=u32(v.data.x);
-        if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
-    }
     if kind>=64u{
         let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
         if v.dye.w<0.{
@@ -1663,8 +1658,15 @@ fn coverage_test(v:Varying){
         /*OE_CUSTOM_MATERIAL_MASK*/
     }
 }
+
+fn id_wanted(v:Varying)->bool{
+    if f.settings.z!=4u||f.mask.x==0u{return true;}
+    let tag=u32(v.data.x);
+    return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
 @fragment fn id_coverage(v:Varying)->Pixel{
     coverage_test(v);
+    if !id_wanted(v){discard;}
     let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
     var o:Pixel;
     o.color=vec4f(encode_id(id),1.);
@@ -2623,21 +2625,23 @@ pub const WGSL_DIAGNOSTICS: str = r#"
 
 
 @group(0) @binding(27) var<storage,read> diagnostic_indices:array<u32>;
-fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+const DIAGNOSTIC_NO_CORNER:u32=0xffffffffu;
+
+fn diagnostic_cluster_corner(cluster:vec4u,corner:u32)->u32{
     let tri=corner/3u;
-    if tri>=(cluster.y&1023u){
+    if tri>=(cluster.y&1023u){return DIAGNOSTIC_NO_CORNER;}
+    if (cluster.w&(1u<<25u))!=0u{return diagnostic_indices[cluster.x+corner];}
+    let before=cluster.y>>10u;
+    let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
+    let word=diagnostic_indices[cluster.x+tri];
+    return block|((word>>((corner%3u)*10u))&1023u);
+}
+fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+    let index=diagnostic_cluster_corner(cluster,corner);
+    if index==DIAGNOSTIC_NO_CORNER{
         var empty:Varying;
         empty.pos=vec4f(-2.,0.,0.,1.);
         return empty;
-    }
-    var index=0u;
-    if (cluster.w&(1u<<25u))!=0u {
-        index=diagnostic_indices[cluster.x+corner];
-    } else {
-        let before=cluster.y>>10u;
-        let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
-        let word=diagnostic_indices[cluster.x+tri];
-        index=block|((word>>((corner%3u)*10u))&1023u);
     }
     return model_varying(cluster.z,index);
 }
@@ -2664,6 +2668,7 @@ fn diagnostic_selected(v:Varying)->bool{
 @fragment fn diagnostic_shaded(v:Varying)->@location(0) vec4f{
     coverage_test(v);
     if !diagnostic_selected(v){discard;}
+    /*OE_BAKED_READ*/
     let shaded=shade_surface(v,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,true);
     if f.settings.z==16u{return vec4f(shaded.motion.xy*f.screen.xy,0.,1.);}
     return shaded.color;
@@ -8028,11 +8033,6 @@ fn coverage_test(v:Varying){
    let kind=v.props.z;
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
-   if f.settings.z==4u&&f.mask.x>0u{
-       let flag=kind==9u||kind==25u;
-       let tag=u32(v.data.x);
-       if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
-   }
    if kind>=64u{
        let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
        if v.dye.w<0.{
@@ -8054,8 +8054,17 @@ fn coverage_test(v:Varying){
 }
 
 
+
+fn id_wanted(v:Varying)->bool{
+   if f.settings.z!=4u||f.mask.x==0u{return true;}
+   let tag=u32(v.data.x);
+   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
+
+
 @fragment fn id_coverage(v:Varying)->Pixel{
    coverage_test(v);
+   if !id_wanted(v){discard;}
    let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
    var o:Pixel;
    o.color=vec4f(encode_id(id),1.);

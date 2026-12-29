@@ -562,68 +562,6 @@ priv fn diag_obs_frame_bytes(last: FrameBlock, channel: u32, mask: [u32; 4]) -> 
     move f.bytes
 }
 
-priv fn diag_reads_with_frame(reads: [pe_gpu_abi.BindGroupEntry], obs_frame: pe_gpu_abi.Buffer) -> Vec<pe_gpu_abi.BindGroupEntry> {
-    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(reads.len())
-    for i in 0u64..reads.len() {
-        if reads[i].binding == 0u32 {
-            out.push(whole(0u32, obs_frame))
-        } else {
-            out.push(reads[i])
-        }
-    }
-    out
-}
-
-priv fn diag_base_entries(reads: [pe_gpu_abi.BindGroupEntry], obs_frame: pe_gpu_abi.Buffer) -> Vec<pe_gpu_abi.BindGroupEntry> {
-    let out: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, obs_frame)]
-    out.append_copy(worn_of(reads))
-    out
-}
-
-priv fn diag_make_pipeline(
-    mut d: pe_gpu_abi.GpuDevice,
-    module: pe_gpu_abi.ShaderModule,
-    vertex: str,
-    fragment: str,
-    format: u32,
-    depth: bool,
-    topology: u32,
-    absent_opt: Option<u32>,
-    move buffers: Vec<pe_gpu_abi.VertexLayout>,
-    blend: Option<pe_gpu_abi.Blend>,
-) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
-    let constants = Vec.new<pe_gpu_abi.Constant>()
-    if absent_opt is .Some(ab) {
-        constants.push(pe_gpu_abi.Constant { name: "oe_forward_absent", value: ab.to_f64() })
-    }
-    let depth_state: Option<pe_gpu_abi.DepthState> = if depth {
-        .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_GREATER_EQUAL })
-    } else {
-        .None
-    }
-    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-        label: "diag ${vertex} ${fragment}"
-        vertex: module
-        vertex_entry: vertex.clone()
-        buffers: move buffers
-        fragment: .Some(module)
-        fragment_entry: fragment.clone()
-        fragment_constants: move constants
-        targets: [pe_gpu_abi.Target { format, blend }]
-        depth: depth_state
-        topology
-    })?
-}
-
-/// Generate line indices from the compacted buffers of this exact frame.
-/// The GPU already knows which ranges survived clipping and refinement.
-@derive(Copy)
-priv struct DiagnosticLines {
-    landscape: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
-    props: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
-    models: Option<(pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)> = .None
-}
-
 priv fn diag_wire_commands(
     mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, mut batch: GpuDiagBatch,
     edges: pe_gpu_abi.ComputePipeline, lines: pe_gpu_abi.ComputePipeline,
@@ -668,74 +606,6 @@ fn InstanceLists.diag_index_end(l: InstanceLists) -> u64 {
         for d in batch.draws { end = std.num.max(end, d.first.to_u64() + d.count.to_u64()) }
     }
     end
-}
-
-priv fn diag_draw_scene_pass(
-    t: Painter,
-    mut e: pe_gpu_abi.CommandEncoder,
-    scenery_pipe: pe_gpu_abi.RenderPipeline,
-    scenery_bg: pe_gpu_abi.BindGroup,
-    scenery_idx_buf: pe_gpu_abi.Buffer,
-    model_pipe_opt: Option<pe_gpu_abi.RenderPipeline>,
-    model_bg_opt: Option<pe_gpu_abi.BindGroup>,
-    model_idx_buf_opt: Option<pe_gpu_abi.Buffer>,
-    factor: u32,
-    lines: DiagnosticLines = DiagnosticLines {},
-) {
-    // 1. Scenery
-    if !t.scenery.runs.is_empty() || !t.scenery.props.is_empty() {
-        e.set_render_pipeline(scenery_pipe)
-        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, scenery_bg, [])
-        e.set_vertex_buffer(0u32, t.scenery.vertices, 0u32, 0u32)
-        e.set_vertex_buffer(1u32, t.scenery.places, 0u32, 0u32)
-        if lines.landscape is .Some((indices, commands)) {
-            e.set_index_buffer(indices, .U32, 0u32, 0u32)
-            e.draw_indexed_indirect(commands, 0u32)
-            e.set_index_buffer(scenery_idx_buf, .U32, 0u32, 0u32)
-        } else {
-            t.scenery.draw_ranges(mut e, scenery_idx_buf, t.scenery.runs.view_of(), false, factor)
-        }
-        t.scenery.draw_copies(mut e, false, .None, factor)
-        if lines.props is .Some(pair) && !t.scenery.props.is_empty() && t.scenery.props[0u64].cuts is .Some(cut) {
-            cut.draw_with(mut e, t.scenery.places, PROP_ROW_BYTES.to_u32(), .None, pair)
-        }
-    }
-    // 2. Models (`SceneModels` or static `Crowd`)
-    let .Some(mpipe) = model_pipe_opt else { return }
-    let .Some(mbg) = model_bg_opt else { return }
-    let .Some(midx) = model_idx_buf_opt else { return }
-    if !t.scene.is_empty() {
-        let m: view SceneModels = t.scene[0u64]
-        let has_draws = m.lists.diag_has_draws()
-        let has_cuts = !m.cuts.is_empty() && (factor == 1u32 || lines.models is .Some(_))
-        if has_draws || has_cuts {
-            e.set_render_pipeline(mpipe)
-            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, mbg, [])
-            if has_draws {
-                e.set_vertex_buffer(0u32, m.rows.draw_ids.buffer, 0u32, 0u32)
-                e.set_index_buffer(midx, .U32, 0u32, 0u32)
-                for phase in 0u64..DIAG_MODEL_BATCHES {
-                    let batch: view PieceBatch = m.lists.diag_batch(phase)
-                    for d in batch.draws {
-                        e.draw_indexed(d.count * factor, d.to - d.from, d.first * factor, 0i32, d.from)
-                    }
-                }
-            }
-            if has_cuts {
-                if lines.models is .Some(pair) { m.cuts[0u64].cut.draw_with(mut e, m.rows.numbers, 4u32, .None, pair) }
-                else { m.cuts[0u64].cut.draw(mut e, m.rows.numbers, 4u32, .None) }
-            }
-        }
-    } else if !t.crowd.draws.is_empty() {
-        e.set_render_pipeline(mpipe)
-        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, mbg, [])
-        e.set_vertex_buffer(0u32, t.crowd.numbers, 0u32, 0u32)
-        e.set_index_buffer(midx, .U32, 0u32, 0u32)
-        for i in 0u64..t.crowd.draws.len() {
-            let d = t.crowd.draws[i]
-            e.draw_indexed(d.part[1u64] * factor, d.objects[1u64], d.part[0u64] * factor, 0i32, d.objects[0u64])
-        }
-    }
 }
 
 priv fn diag_schedule_image_readback(
@@ -806,14 +676,6 @@ priv fn diag_expand_edges_gpu(
     edge_buf
 }
 
-priv fn diag_add_model_entries(t: Painter, mut entries: Vec<pe_gpu_abi.BindGroupEntry>) {
-    if !t.scene.is_empty() {
-        t.scene[0u64].entries(mut entries)
-    } else if !t.crowd.draws.is_empty() {
-        t.crowd.entries(mut entries)
-    }
-}
-
 /// Encodes ALL requested real-GPU diagnostic passes for one scope (`context` or `isolated`)
 /// directly against `Painter`'s committed GPU resources and submits the command stream.
 ///
@@ -855,27 +717,11 @@ priv fn encode_diagnostic_scope_inner(
         if !(diagnostic_surface_code(opts.passes[i]) is .None) { want_surface = true }
     }
 
-    // 1. Link real WGSL observation module (`main.wgsl` + `diagnostics.wgsl` [+ `diagnostic_surface.wgsl`])
-    //    Match vertex displacement without adding optional forward G-buffer fragment outputs.
-    let diag_signals = Signals { presentation_sim: t.signals.presentation_sim }
-    let fwd = diag_signals.link(forward_text(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) })?)?
-    // Both index-buffer draws and clusters from the software queue must
-    // enter the same posed vertex path. Keep the extra entry local to
-    // observation passes so ordinary and ray-query programs stay identical.
-    let vertex = "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{"
-    fwd = put_code(fwd, vertex, "${vertex}return model_varying(inst,corner);}\nfn model_varying(inst:u32,corner:u32)->Varying{", 1u64)?
-    let diag_src = if want_surface {
-        join_text([fwd, WGSL_DIAGNOSTICS, WGSL_SURFACE_VIEWS, WGSL_DIAGNOSTIC_SURFACE])
-    } else {
-        join_text([fwd, WGSL_DIAGNOSTICS])
-    }
-    let full_wgsl = linked_text(diag_src, TextOptions { lighting: true })?
-    let diag_mod = k.dev.create_shader_module("diagnostic observation", full_wgsl)?
-
-    let batch = GpuDiagBatch { slots: [], images: [], buffers: [], leases: [diag_mod.lease] }
+    let batch = GpuDiagBatch { slots: [], images: [], buffers: [], leases: [] }
     let next_id: u32 = DIAG_READBACK_BASE
+    // 1. The observation shaders: one for what the engine shades, and one for each master that the picture shows
+    let shaders = DiagnosticShaders.new(t, mut k, mut batch, want_surface)?
 
-    let has_models = !t.scene.is_empty() || !t.crowd.draws.is_empty()
     let model_idx_buf: Option<pe_gpu_abi.Buffer> = if !t.scene.is_empty() {
         .Some(t.scene[0u64].geometry.indices)
     } else if !t.crowd.draws.is_empty() {
@@ -883,6 +729,7 @@ priv fn encode_diagnostic_scope_inner(
     } else {
         .None
     }
+    let faces = DiagnosticIndices { scenery: t.scenery.indices, models: model_idx_buf }
 
     // 2. Private observation depth target (written by `diagnostic_sight`, read by `cost`, `wireframe`, `overlays`)
     let (obs_depth_img, obs_depth_view) = k.seen(
@@ -915,24 +762,8 @@ priv fn encode_diagnostic_scope_inner(
     batch.images.push(sight_img)
     batch.leases.push(sight_view.lease)
 
-    let sight_scenery = diag_make_pipeline(mut k.dev, diag_mod, "scenery", "diagnostic_sight", pe_gpu_abi.FMT_RGBA32UINT, true, pe_gpu_abi.TRIANGLES, .None, scenery_layout(), .None)?
-    batch.leases.push(sight_scenery.lease)
-    let sight_scenery_bg = drawing(mut k.dev, sight_scenery, 0u32, diag_base_entries(t.reads.view_of(), sight_frame).view_of())?
-    batch.leases.push(sight_scenery_bg.lease)
-
-    let sight_sw = DiagnosticReplay {}
-    let (sight_model_opt, sight_model_bg_opt): (Option<pe_gpu_abi.RenderPipeline>, Option<pe_gpu_abi.BindGroup>) = (.None, .None)
-    if has_models {
-        let mp = diag_make_pipeline(mut k.dev, diag_mod, "visual", "diagnostic_sight", pe_gpu_abi.FMT_RGBA32UINT, true, pe_gpu_abi.TRIANGLES, .None, crowd_layout(), .None)?
-        batch.leases.push(mp.lease)
-        let me = diag_base_entries(t.reads.view_of(), sight_frame)
-        diag_add_model_entries(t, mut me)
-        let mbg = drawing(mut k.dev, mp, 0u32, me.view_of())?
-        batch.leases.push(mbg.lease)
-        sight_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_sight", pe_gpu_abi.FMT_RGBA32UINT, true, .None, mut me, false)?
-        sight_model_opt = .Some(mp)
-        sight_model_bg_opt = .Some(mbg)
-    }
+    let sight = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage { fragment: "diagnostic_sight", format: pe_gpu_abi.FMT_RGBA32UINT, depth: true }, sw)?
+    sight.read(t, mut k, mut batch, sight_frame, sw)?
 
     e.begin_wide_pass(
         "diagnostic sight",
@@ -940,8 +771,7 @@ priv fn encode_diagnostic_scope_inner(
         .Some(pe_gpu_abi.PassDepth { view: obs_depth_view.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
         pe_gpu_abi.PassExtra {},
     )
-    diag_draw_scene_pass(t, mut e, sight_scenery, sight_scenery_bg, t.scenery.indices, sight_model_opt, sight_model_bg_opt, model_idx_buf, 1u32)
-    sight_sw.draw(mut e, sw, false)
+    sight.draw(t, mut e, faces, sw)
     e.end_render_pass()
     diag_schedule_image_readback(mut k, mut e, mut batch, next_id, "sight", sight_img, 16u32)?
     next_id += 1u32
@@ -963,33 +793,13 @@ priv fn encode_diagnostic_scope_inner(
         batch.images.push(dummy_img)
         batch.leases.push(dummy_view.lease)
 
-        let cost_scenery = diag_make_pipeline(mut k.dev, diag_mod, "scenery", "diagnostic_cost", pe_gpu_abi.FMT_RGBA8UNORM, false, pe_gpu_abi.TRIANGLES, .None, scenery_layout(), .None)?
-        batch.leases.push(cost_scenery.lease)
-        let cs_entries = diag_base_entries(t.reads.view_of(), sight_frame)
-        cs_entries.push(view(24u32, obs_depth_view))
-        cs_entries.push(whole(25u32, cost_buf))
-        let cost_scenery_bg = drawing(mut k.dev, cost_scenery, 0u32, cs_entries.view_of())?
-        batch.leases.push(cost_scenery_bg.lease)
-
-        let cost_sw = DiagnosticReplay {}
-        let (cost_model_opt, cost_model_bg_opt): (Option<pe_gpu_abi.RenderPipeline>, Option<pe_gpu_abi.BindGroup>) = (.None, .None)
-        if has_models {
-            let mp = diag_make_pipeline(mut k.dev, diag_mod, "visual", "diagnostic_cost", pe_gpu_abi.FMT_RGBA8UNORM, false, pe_gpu_abi.TRIANGLES, .None, crowd_layout(), .None)?
-            batch.leases.push(mp.lease)
-            let me = diag_base_entries(t.reads.view_of(), sight_frame)
-            diag_add_model_entries(t, mut me)
-            me.push(view(24u32, obs_depth_view))
-            me.push(whole(25u32, cost_buf))
-            let mbg = drawing(mut k.dev, mp, 0u32, me.view_of())?
-            batch.leases.push(mbg.lease)
-            cost_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_cost", pe_gpu_abi.FMT_RGBA8UNORM, false, .None, mut me, false)?
-            cost_model_opt = .Some(mp)
-            cost_model_bg_opt = .Some(mbg)
-        }
+        let cost = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage {
+            fragment: "diagnostic_cost", format: pe_gpu_abi.FMT_RGBA8UNORM, more: [view(24u32, obs_depth_view), whole(25u32, cost_buf)]
+        }, sw)?
+        cost.read(t, mut k, mut batch, sight_frame, sw)?
 
         e.begin_wide_pass("diagnostic cost", [pe_gpu_abi.PassColor { view: dummy_view.id }], .None, pe_gpu_abi.PassExtra {})
-        diag_draw_scene_pass(t, mut e, cost_scenery, cost_scenery_bg, t.scenery.indices, cost_model_opt, cost_model_bg_opt, model_idx_buf, 1u32)
-        cost_sw.draw(mut e, sw, false)
+        cost.draw(t, mut e, faces, sw)
         e.end_render_pass()
         e.copy_buffer_to_buffer(cost_buf, 0u32, cost_staging, 0u32, cost_bytes.to_u32())
         e.request_readback(next_id, cost_staging, 0u32, cost_bytes.to_u32())
@@ -1062,31 +872,13 @@ priv fn encode_diagnostic_scope_inner(
         batch.images.push(wire_img)
         batch.leases.push(wire_view.lease)
 
-        let wire_scenery = diag_make_pipeline(mut k.dev, diag_mod, "scenery", "diagnostic_wire", pe_gpu_abi.FMT_RGBA8UNORM, false, pe_gpu_abi.LINES, .None, scenery_layout(), .None)?
-        batch.leases.push(wire_scenery.lease)
-        let ws_entries = diag_base_entries(t.reads.view_of(), sight_frame)
-        ws_entries.push(view(24u32, obs_depth_view))
-        let wire_scenery_bg = drawing(mut k.dev, wire_scenery, 0u32, ws_entries.view_of())?
-        batch.leases.push(wire_scenery_bg.lease)
-
-        let wire_sw = DiagnosticReplay {}
-        let (wire_model_opt, wire_model_bg_opt): (Option<pe_gpu_abi.RenderPipeline>, Option<pe_gpu_abi.BindGroup>) = (.None, .None)
-        if has_models {
-            let mp = diag_make_pipeline(mut k.dev, diag_mod, "visual", "diagnostic_wire", pe_gpu_abi.FMT_RGBA8UNORM, false, pe_gpu_abi.LINES, .None, crowd_layout(), .None)?
-            batch.leases.push(mp.lease)
-            let me = diag_base_entries(t.reads.view_of(), sight_frame)
-            diag_add_model_entries(t, mut me)
-            me.push(view(24u32, obs_depth_view))
-            let mbg = drawing(mut k.dev, mp, 0u32, me.view_of())?
-            batch.leases.push(mbg.lease)
-            wire_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_wire", pe_gpu_abi.FMT_RGBA8UNORM, false, .None, mut me, true)?
-            wire_model_opt = .Some(mp)
-            wire_model_bg_opt = .Some(mbg)
-        }
+        let wire = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage {
+            fragment: "diagnostic_wire", format: pe_gpu_abi.FMT_RGBA8UNORM, lines: true, more: [view(24u32, obs_depth_view)]
+        }, sw)?
+        wire.read(t, mut k, mut batch, sight_frame, sw)?
 
         e.begin_wide_pass("diagnostic wireframe", [pe_gpu_abi.PassColor { view: wire_view.id }], .None, pe_gpu_abi.PassExtra {})
-        diag_draw_scene_pass(t, mut e, wire_scenery, wire_scenery_bg, scenery_edges, wire_model_opt, wire_model_bg_opt, model_edges_opt, 2u32, lines)
-        wire_sw.draw(mut e, sw, true)
+        wire.draw(t, mut e, DiagnosticIndices { scenery: scenery_edges, models: model_edges_opt, factor: 2u32, lines }, sw)
         e.end_render_pass()
         diag_schedule_image_readback(mut k, mut e, mut batch, next_id, "wireframe", wire_img, 4u32)?
         next_id += 1u32
@@ -1117,23 +909,10 @@ priv fn encode_diagnostic_scope_inner(
     }
 
     if !shaded_keys.is_empty() {
-        let shade_scenery = diag_make_pipeline(
-            mut k.dev, diag_mod, "scenery", "diagnostic_shaded", pe_gpu_abi.FMT_RGBA16FLOAT, true,
-            pe_gpu_abi.TRIANGLES, .Some(t.surfaces.absent), scenery_layout(), .None,
-        )?
-        batch.leases.push(shade_scenery.lease)
-        let shade_model_opt: Option<pe_gpu_abi.RenderPipeline> = if has_models {
-            let mp = diag_make_pipeline(
-                mut k.dev, diag_mod, "visual", "diagnostic_shaded", pe_gpu_abi.FMT_RGBA16FLOAT, true,
-                pe_gpu_abi.TRIANGLES, .Some(t.surfaces.absent), crowd_layout(), .None,
-            )?
-            batch.leases.push(mp.lease)
-            .Some(mp)
-        } else {
-            .None
-        }
+        let shaded = DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage {
+            fragment: "diagnostic_shaded", format: pe_gpu_abi.FMT_RGBA16FLOAT, depth: true, shades: true
+        }, sw)?
         let .Some(pdv) = pass_depth_view else { return move batch }
-        let shade_sw = DiagnosticReplay {}
         for si in 0u64..shaded_keys.len() {
             let (pname, code) = (shaded_keys[si].0.clone(), shaded_keys[si].1)
             let pframe = k.filled(.Rest, "diag frame ${pname}", gpu.BUF_UNIFORM, diag_obs_frame_bytes(t.last, code, mask).view_of())?
@@ -1150,20 +929,7 @@ priv fn encode_diagnostic_scope_inner(
             batch.images.push(pimg)
             batch.leases.push(pview.lease)
 
-            let s_entries = diag_reads_with_frame(t.reads.view_of(), pframe)
-            let s_bg = drawing(mut k.dev, shade_scenery, 0u32, s_entries.view_of())?
-            batch.leases.push(s_bg.lease)
-            let m_bg_opt: Option<pe_gpu_abi.BindGroup> = match shade_model_opt {
-                .Some(mp) => {
-                    let me = diag_reads_with_frame(t.reads.view_of(), pframe)
-                    diag_add_model_entries(t, mut me)
-                    let mbg = drawing(mut k.dev, mp, 0u32, me.view_of())?
-                    batch.leases.push(mbg.lease)
-                    shade_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_shaded", pe_gpu_abi.FMT_RGBA16FLOAT, true, .Some(t.surfaces.absent), mut me)?
-                    .Some(mbg)
-                }
-                .None => .None
-            }
+            shaded.read(t, mut k, mut batch, pframe, sw)?
 
             e.begin_wide_pass(
                 "diagnostic ${pname}",
@@ -1171,8 +937,7 @@ priv fn encode_diagnostic_scope_inner(
                 .Some(pe_gpu_abi.PassDepth { view: pdv.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
                 pe_gpu_abi.PassExtra {},
             )
-            diag_draw_scene_pass(t, mut e, shade_scenery, s_bg, t.scenery.indices, shade_model_opt, m_bg_opt, model_idx_buf, 1u32)
-            shade_sw.draw(mut e, sw)
+            shaded.draw(t, mut e, faces, sw)
             e.end_render_pass()
             diag_schedule_image_readback(mut k, mut e, mut batch, next_id, pname, pimg, 8u32)?
             next_id += 1u32
@@ -1182,64 +947,18 @@ priv fn encode_diagnostic_scope_inner(
     // 7. Surface passes (`diagnostic_surface`: `uv`/`position` -> `FMT_RGBA32FLOAT` 16 B/px; others -> `FMT_RGBA16FLOAT` 8 B/px)
     if want_surface {
         let .Some(pdv) = pass_depth_view else { return move batch }
-        let surf_half_sc: Option<pe_gpu_abi.RenderPipeline> = .None
-        let surf_half_md: Option<pe_gpu_abi.RenderPipeline> = .None
-        let surf_wide_sc: Option<pe_gpu_abi.RenderPipeline> = .None
-        let surf_wide_md: Option<pe_gpu_abi.RenderPipeline> = .None
-        let surf_wide_sw = DiagnosticReplay {}
-        let surf_half_sw = DiagnosticReplay {}
-
+        // One for wide targets and one for narrow ones, as far as they are asked for
+        let views = Vec.new<DiagnosticPrograms>()
         for i in 0u64..opts.passes.len() {
             let pname = opts.passes[i]
             let .Some(code) = diagnostic_surface_code(pname) else { continue }
             let is_wide = pname == "uv" || pname == "position"
             let fmt = if is_wide { pe_gpu_abi.FMT_RGBA32FLOAT } else { pe_gpu_abi.FMT_RGBA16FLOAT }
             let bpp = if is_wide { 16u32 } else { 8u32 }
-            let sc_pipe = if is_wide {
-                match surf_wide_sc {
-                    .Some(p) => p
-                    .None => {
-                        let p = diag_make_pipeline(mut k.dev, diag_mod, "scenery", "diagnostic_surface", fmt, true, pe_gpu_abi.TRIANGLES, .None, scenery_layout(), .None)?
-                        batch.leases.push(p.lease)
-                        surf_wide_sc = .Some(p)
-                        p
-                    }
-                }
-            } else {
-                match surf_half_sc {
-                    .Some(p) => p
-                    .None => {
-                        let p = diag_make_pipeline(mut k.dev, diag_mod, "scenery", "diagnostic_surface", fmt, true, pe_gpu_abi.TRIANGLES, .None, scenery_layout(), .None)?
-                        batch.leases.push(p.lease)
-                        surf_half_sc = .Some(p)
-                        p
-                    }
-                }
-            }
-            let md_pipe_opt: Option<pe_gpu_abi.RenderPipeline> = if has_models {
-                if is_wide {
-                    match surf_wide_md {
-                        .Some(p) => .Some(p)
-                        .None => {
-                            let p = diag_make_pipeline(mut k.dev, diag_mod, "visual", "diagnostic_surface", fmt, true, pe_gpu_abi.TRIANGLES, .None, crowd_layout(), .None)?
-                            batch.leases.push(p.lease)
-                            surf_wide_md = .Some(p)
-                            .Some(p)
-                        }
-                    }
-                } else {
-                    match surf_half_md {
-                        .Some(p) => .Some(p)
-                        .None => {
-                            let p = diag_make_pipeline(mut k.dev, diag_mod, "visual", "diagnostic_surface", fmt, true, pe_gpu_abi.TRIANGLES, .None, crowd_layout(), .None)?
-                            batch.leases.push(p.lease)
-                            surf_half_md = .Some(p)
-                            .Some(p)
-                        }
-                    }
-                }
-            } else {
-                .None
+            let at = 0u64
+            while at < views.len() && views[at].stage.format != fmt { at += 1u64 }
+            if at == views.len() {
+                views.push(DiagnosticPrograms.new(t, mut k, mut batch, shaders, DiagnosticStage { fragment: "diagnostic_surface", format: fmt, depth: true }, sw)?)
             }
 
             let pframe = k.filled(.Rest, "diag frame ${pname}", gpu.BUF_UNIFORM, diag_obs_frame_bytes(t.last, code, mask).view_of())?
@@ -1253,20 +972,7 @@ priv fn encode_diagnostic_scope_inner(
             batch.images.push(pimg)
             batch.leases.push(pview.lease)
 
-            let s_bg = drawing(mut k.dev, sc_pipe, 0u32, diag_base_entries(t.reads.view_of(), pframe).view_of())?
-            batch.leases.push(s_bg.lease)
-            let m_bg_opt: Option<pe_gpu_abi.BindGroup> = match md_pipe_opt {
-                .Some(mp) => {
-                    let me = diag_base_entries(t.reads.view_of(), pframe)
-                    diag_add_model_entries(t, mut me)
-                    let mbg = drawing(mut k.dev, mp, 0u32, me.view_of())?
-                    batch.leases.push(mbg.lease)
-                    if is_wide { surf_wide_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_surface", fmt, true, .None, mut me)? }
-                    else { surf_half_sw.bind(sw, mut k, mut batch, diag_mod, "diagnostic_surface", fmt, true, .None, mut me)? }
-                    .Some(mbg)
-                }
-                .None => .None
-            }
+            views[at].read(t, mut k, mut batch, pframe, sw)?
 
             e.begin_wide_pass(
                 "diagnostic ${pname}",
@@ -1274,8 +980,7 @@ priv fn encode_diagnostic_scope_inner(
                 .Some(pe_gpu_abi.PassDepth { view: pdv.id, load: pe_gpu_abi.LOAD_CLEAR, store: pe_gpu_abi.STORE_KEEP, clear: 0.0f32 }),
                 pe_gpu_abi.PassExtra {},
             )
-            diag_draw_scene_pass(t, mut e, sc_pipe, s_bg, t.scenery.indices, md_pipe_opt, m_bg_opt, model_idx_buf, 1u32)
-            if is_wide { surf_wide_sw.draw(mut e, sw) } else { surf_half_sw.draw(mut e, sw) }
+            views[at].draw(t, mut e, faces, sw)
             e.end_render_pass()
             diag_schedule_image_readback(mut k, mut e, mut batch, next_id, pname.clone(), pimg, bpp)?
             next_id += 1u32
@@ -1310,10 +1015,7 @@ priv fn encode_diagnostic_scope_inner(
             color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
             alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
         }
-        let ov_pipe = diag_make_pipeline(
-            mut k.dev, ov_mod, "diagnostic_stroke", "paint", pe_gpu_abi.FMT_RGBA8UNORM, false,
-            pe_gpu_abi.TRIANGLES, .None, [], .Some(alpha_blend),
-        )?
+        let ov_pipe = diag_pipeline(mut k.dev, ov_mod, "diagnostic_stroke", [], DiagnosticStage { fragment: "paint", format: pe_gpu_abi.FMT_RGBA8UNORM }, 0u32, .Some(alpha_blend))?
         batch.leases.push(ov_pipe.lease)
 
         let ov_frame = k.filled(.Rest, "diag overlay frame", gpu.BUF_UNIFORM, diag_obs_frame_bytes(t.last, 0u32, [0u32, 0u32, 0u32, if opts.xray { 1u32 } else { 0u32 }]).view_of())?

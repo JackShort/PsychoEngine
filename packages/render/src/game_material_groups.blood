@@ -11,13 +11,23 @@ pub enum MaterialGroupError {
     Missing { binding: u32, reader: str }
 }
 
+/// What a stage reads because of the code of a master in it, beside what it reads anyway: `covers` if it
+/// decides by that code which pixels are there, `shades` if it asks for the whole surface, and `moves` if
+/// its vertices run through the code. A stage that shades reads the surfaces, binding 11, anyway.
+fn master_bindings(r: world.MasterReads, covers: bool, shades: bool, moves: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if covers && !shades && r.mask_surfaces { out.push(11u32) }
+    if (moves && r.vertex_params) || (shades && r.surface_params) || (covers && r.mask_params) { out.push(16u32) }
+    out
+}
+
 /// The bindings of group 0 that a program reads.
 fn MaterialPass.bindings(p: MaterialPass, r: world.MasterReads, e: MaterialEnv) -> Vec<u32> {
     // The vertex stage of a model
     let model: [u32; 4] = [14u32, 15u32, 26u32, 60u32]
     let out: Vec<u32> = [0u32]
     let surfaces = true
-    let params = r.vertex_params
+    let (covers, shades) = (false, false)
     match p {
         .Solid => { surfaces = false }
         .ShadowNear => { surfaces = false }
@@ -30,7 +40,7 @@ fn MaterialPass.bindings(p: MaterialPass, r: world.MasterReads, e: MaterialEnv) 
     if !surfaces {
         if p == .Solid && e.signals.feedback { for b in [29u32, 42u32] { out.push(b) } }
     } else if p.slot() >= FIRST_LIT {
-        params = r.surface_params || (p != .Ground && r.vertex_params)
+        shades = true
         for b in [3u32, 6u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 22u32, 23u32, 28u32, 29u32, 32u32, 33u32, 34u32, 37u32, 39u32, 44u32, 45u32, 46u32, 47u32] { out.push(b) }
         if e.pictures { for b in [52u32, 53u32] { out.push(b) } }
         if e.signals.baked {
@@ -42,16 +52,15 @@ fn MaterialPass.bindings(p: MaterialPass, r: world.MasterReads, e: MaterialEnv) 
         for b in [9u32, 10u32, 12u32] { out.push(b) }
         if p == .Model || p == .Layer || p == .Fill || p == .FillPlain {
             for b in [8u32, 11u32, 29u32] { out.push(b) }
-            params = r.surface_params || r.vertex_params
+            shades = true
         } else {
             if p == .Holes && e.signals.feedback { out.push(29u32) }
-            if r.mask_surfaces { out.push(11u32) }
-            params = r.vertex_params || r.mask_params
+            covers = true
         }
     }
     if surfaces && e.detail { for b in [35u32, 36u32] { out.push(b) } }
     if surfaces && e.signals.feedback { for b in [40u32, 41u32, 42u32, 43u32] { out.push(b) } }
-    if params { out.push(16u32) }
+    for b in master_bindings(r, covers, shades, p != .Ground) { out.push(b) }
     out
 }
 

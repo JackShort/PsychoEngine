@@ -1,0 +1,41 @@
+/// Tests of what the passes of a diagnosis read. The card makes each layout from the code that a stage
+/// reaches, so a group has to hold exactly that.
+namespace pe_render
+
+test "a master in a diagnosis adds what its own code reads, and nothing else" {
+    let l = small_materials()
+    let host = diagnostic_text(ForwardText {}, Signals {}, .None, true)?
+    let plain = linked_text(host, TextOptions { lighting: true })?
+    for i in 0u64..l.masters.len() {
+        if l.master_number(i) == 0u32 { continue }
+        let m = l.shader_of(l.masters.keys_view()[i])?
+        let own = own_text(host, m, true)?
+        for (vertex, models) in [("scenery", false), ("visual", true)] {
+            for (fragment, shades) in [("diagnostic_sight", false), ("diagnostic_cost", false), ("diagnostic_wire", false), ("diagnostic_surface", false), ("diagnostic_shaded", true)] {
+                let wanted = bindings_reached(plain, [vertex.clone(), fragment.clone()])
+                for b in master_bindings(m.reads, true, shades, models) { if !wanted.contains(b) { wanted.push(b) } }
+                wanted.sort_by(|a: u32, b: u32| a.cmp(b))
+                std.test.assert_eq("${m.id}: ${vertex} ${fragment}", bindings_reached(own, [vertex.clone(), fragment.clone()]), wanted)
+            }
+        }
+    }
+}
+
+/// What a pair of stages reads in the second text that one reads in the first does not.
+priv fn read_besides(before: str, after: str, stages: [str; 3]) -> Vec<u32> needs { std.test.Asserts } {
+    let known = bindings_reached(before, [stages[0u64].clone(), stages[2u64].clone()])
+    [b for b in bindings_reached(after, [stages[1u64].clone(), stages[2u64].clone()]) if !known.contains(b)]
+}
+
+test "a diagnosis of a level with baked light reads that light" {
+    let dark = linked_text(diagnostic_text(ForwardText {}, Signals {}, .None, true)?, TextOptions { lighting: true })?
+    let lit = linked_text(diagnostic_text(ForwardText {}, Signals { baked: true }, .None, true)?, TextOptions { lighting: true })?
+    std.test.assert_eq("the land", read_besides(dark, lit, ["scenery", "scenery", "diagnostic_shaded"]), [62u32, 63u32])
+    std.test.assert_eq("models", read_besides(dark, lit, ["visual", "visual_lit", "diagnostic_shaded"]), [61u32, 62u32, 63u32])
+    std.test.assert_eq("clusters", read_besides(dark, lit, ["diagnostic_cluster", "diagnostic_cluster_lit", "diagnostic_shaded"]), [61u32, 62u32, 63u32])
+    for fragment in ["diagnostic_sight", "diagnostic_cost", "diagnostic_wire", "diagnostic_surface"] {
+        for vertex in ["scenery", "visual", "diagnostic_cluster"] { assert read_besides(dark, lit, [vertex.clone(), vertex.clone(), fragment.clone()]).is_empty() }
+    }
+    // Both ends of a stage agree on what lies between them.
+    assert !lit.contains("blend_v")
+}

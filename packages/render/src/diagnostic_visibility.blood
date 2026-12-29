@@ -17,12 +17,6 @@ struct DiagnosticVisibility {
     args: pe_gpu_abi.Buffer
 }
 
-@derive(Copy)
-struct DiagnosticReplay {
-    pipe: Option<pe_gpu_abi.RenderPipeline> = .None
-    group: Option<pe_gpu_abi.BindGroup> = .None
-}
-
 fn Painter.diagnostic_visibility(
     t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, mut e: pe_gpu_abi.CommandEncoder,
 ) -> Option<DiagnosticVisibility> fails { KeepError, pe_gpu_abi.AbiError } {
@@ -37,40 +31,4 @@ fn Painter.diagnostic_visibility(
     e.copy_buffer_to_buffer(queue, 12u32, args, 4u32, 4u32)
     e.copy_buffer_to_buffer(queue, 12u32, args, 20u32, 4u32)
     .Some(DiagnosticVisibility { queue, indices: t.scene[0u64].geometry.indices, args })
-}
-
-fn DiagnosticReplay.bind(
-    mut d: DiagnosticReplay, cut: Option<DiagnosticVisibility>, mut k: Keeper, mut batch: GpuDiagBatch,
-    module: pe_gpu_abi.ShaderModule, fragment: str, format: u32, depth: bool,
-    absent: Option<u32>, mut entries: Vec<pe_gpu_abi.BindGroupEntry>, lines: bool = false,
-) fails { pe_gpu_abi.AbiError } {
-    let .Some(sw) = cut else { return }
-    let layout: Vec<pe_gpu_abi.VertexLayout> = [pe_gpu_abi.VertexLayout {
-        stride: 16u32
-        step: pe_gpu_abi.STEP_INSTANCE
-        attributes: [attribute(pe_gpu_abi.ATTR_UINT32X4, 0u32, 6u32)]
-    }]
-    if d.pipe is .None {
-        let pipe = diag_make_pipeline(mut k.dev, module,
-            if lines { "diagnostic_cluster_line" } else { "diagnostic_cluster" },
-            fragment, format, depth, if lines { pe_gpu_abi.LINES } else { pe_gpu_abi.TRIANGLES },
-            absent, move layout, .None)?
-        batch.leases.push(pipe.lease)
-        d.pipe = .Some(pipe)
-    }
-    let .Some(pipe) = d.pipe else { return }
-    entries.push(whole(27u32, sw.indices))
-    let group = drawing(mut k.dev, pipe, 0u32, entries.view_of())?
-    batch.leases.push(group.lease)
-    d.group = .Some(group)
-}
-
-fn DiagnosticReplay.draw(d: DiagnosticReplay, mut e: pe_gpu_abi.CommandEncoder, cut: Option<DiagnosticVisibility>, lines: bool = false) {
-    let .Some(sw) = cut else { return }
-    let .Some(pipe) = d.pipe else { return }
-    let .Some(group) = d.group else { return }
-    e.set_render_pipeline(pipe)
-    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
-    e.set_vertex_buffer(0u32, sw.queue, 16u32, 0u32)
-    e.draw_indirect(sw.args, if lines { 16u32 } else { 0u32 })
 }

@@ -1262,17 +1262,12 @@ fn encode_id(i:u32)->vec3f{
     return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
 }
 
-// Evaluate opacity and diagnostic visibility exactly once before expensive lighting.
+// Evaluate opacity exactly once before expensive lighting.
 // Using the same vertex entry points keeps depth invariant on both passes.
 fn coverage_test(v:Varying){
    let kind=v.props.z;
    let ux=dpdx(v.uv);let uy=dpdy(v.uv);
    let span=max(length(ux),length(uy));
-   if f.settings.z==4u&&f.mask.x>0u{
-       let flag=kind==9u||kind==25u;
-       let tag=u32(v.data.x);
-       if tag<f.mask.x||tag>f.mask.y||(f.mask.z==1u&&!flag){discard;}
-   }
    if kind>=64u{
        let coverage=model_alpha(kind,v.uv,ux,uy)*v.vertex_mask;
        if v.dye.w<0.{
@@ -1292,10 +1287,19 @@ fn coverage_test(v:Varying){
        }
    }
 }
+// Whether a view of the numbers that asks for some objects alone shows this one.
+// It stays out of the shading: with this test in one function with a whole lit
+// surface, the compiler of an Apple card stops at a scene that lacks most lights.
+fn id_wanted(v:Varying)->bool{
+   if f.settings.z!=4u||f.mask.x==0u{return true;}
+   let tag=u32(v.data.x);
+   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
+}
 // A discarded fragment that has exactly the same depth as another object must
 // never inherit its ID. Resolve the diagnostic ID inside the visibility pass.
 @fragment fn id_coverage(v:Varying)->Pixel{
    coverage_test(v);
+   if !id_wanted(v){discard;}
    let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
    var o:Pixel;
    o.color=vec4f(encode_id(id),1.);

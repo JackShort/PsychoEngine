@@ -49,7 +49,7 @@ void Job::waitFor(const Ticket &item) {
     WaitStatus status = c.waitFuture(item->future);
     item->complete = true;
     if (status != WaitStatus::Success || (!item->render && !item->compute))
-        c.fail("WebGPU pipeline " + std::to_string(item->id) + ": " +
+        c.fail("WebGPU pipeline " + std::to_string(item->id) + " (" + item->label + "): " +
                (item->error.empty() ? "request failed" : item->error));
     if (item->render)
         ++renderReady;
@@ -113,7 +113,7 @@ DRIVER(compute_pipeline, U id, U layout, U module, const uint8_t *entry, size_t 
         d.compute.entryPoint = text(entry, n);
     d.compute.constantCount = entries.size();
     d.compute.constants = entries.data();
-    auto item = std::make_shared<PipelineTicket>(id);
+    auto item = std::make_shared<PipelineTicket>(id, string(text(label, len)));
     item->future = c.device.CreateComputePipelineAsync(
         &d, CallbackMode::WaitAnyOnly,
         [item](CreatePipelineAsyncStatus status, ComputePipeline pipeline, StringView message) {
@@ -242,7 +242,7 @@ DRIVER(render_pipeline, U id, U layout, const uint8_t *label, size_t len, U vert
         f.targets = builder.targets.data();
         d.fragment = &f;
     }
-    auto item = std::make_shared<PipelineTicket>(id);
+    auto item = std::make_shared<PipelineTicket>(id, string(text(label, len)));
     item->future = c.device.CreateRenderPipelineAsync(
         &d, CallbackMode::WaitAnyOnly,
         [item](CreatePipelineAsyncStatus status, RenderPipeline pipeline, StringView message) {
