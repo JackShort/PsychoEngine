@@ -417,6 +417,17 @@ export class WebRtcDataChannelClient {
     return sent
   }
 
+  get telemetry() {
+    return {
+      transportMode: this.transportMode,
+      localSeat: this.localSeat,
+      peers: this.#peers.size,
+      iceServers: this.iceServers.length,
+      iceTransportPolicy: this.iceTransportPolicy,
+      ...this.stats,
+    }
+  }
+
   close() {
     this.#closed = true
     try { this.#wtAbort?.abort() } catch {}
@@ -815,6 +826,18 @@ export class BrowserSpatialVoip {
     const startAt = Math.max(now + 0.02, seat.nextPlayTime)
     src.start(startAt)
     seat.nextPlayTime = startAt + pcm.length / VOIP_SAMPLE_RATE
+  }
+
+  get telemetry() {
+    return {
+      localSeat: this.localSeat,
+      codecMode: this.codecMode,
+      running: this.#running,
+      pttMode: this.pttMode,
+      pttPressed: this.pttPressed,
+      remoteSeats: this.#remoteSeats.size,
+      ...this.stats,
+    }
   }
 
   stop() {

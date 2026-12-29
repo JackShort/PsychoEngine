@@ -123,13 +123,17 @@ priv fn PatchJournal.apply(mut log: PatchJournal, mut patch: ClientPatch) {
     log.applied.push(patch.clone())
 }
 priv fn PatchJournal.cancel(mut log: PatchJournal, id: str) -> bool {
+    let found = false
+    let kept = Vec.with_capacity<ClientPatch>(log.pending.len())
     for i in 0u64..log.pending.len() {
-        if log.pending[i].id == id {
-            let _ = log.pending.remove(i) catch { _ => return false }
-            return true
+        if !found && log.pending[i].id == id {
+            found = true
+        } else {
+            kept.push(log.pending[i].clone())
         }
     }
-    false
+    if found { log.pending = move kept }
+    found
 }
 priv fn PatchJournal.schedule(mut log: PatchJournal, patch: ClientPatch) {
     for i in 0u64..log.pending.len() { if log.pending[i].id == patch.id { return } }
@@ -204,37 +208,306 @@ pub struct NetSession {
     seat: ClientSeat
     pub full_rollback: bool = false
     pub rollback_config: WorldRollbackConfig = WorldRollbackConfig.default()
+    pub local_seat: u64 = 0u64
+    pub webrtc_peers: Vec<WebRtcPeerSession>
+    pub voip: Option<SpatialVoipClient> = .None
+    pub rollback: Option<WorldRollbackPredictor<world.NoPlugins>> = .None
 }
 pub fn NetSession.new() -> NetSession {
     NetSession {
         patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new()
         full_rollback: false, rollback_config: WorldRollbackConfig.default()
+        local_seat: 0u64, webrtc_peers: Vec.new<WebRtcPeerSession>(), voip: .None, rollback: .None
     }
 }
 pub fn NetSession.with_config(options: std.json.Value) -> NetSession {
     let full_rb = client_flag(options, "fullRollback", false)
     let rb_cfg = WorldRollbackConfig.from_json(options)
+    let seat_id = client_number(options, "seat", 0.0).to_u64()
+    let want_voip = client_flag(options, "voip", false)
+    let jitter_ms = client_number(options, "voipJitterMs", 40.0).to_u32()
+    let voip_opt: Option<SpatialVoipClient> = if want_voip {
+        .Some(SpatialVoipClient.new(seat_id.to_u16(), jitter_ms))
+    } else {
+        .None
+    }
+    let rb_opt: Option<WorldRollbackPredictor<world.NoPlugins>> = if full_rb {
+        .Some(WorldRollbackPredictor.new<world.NoPlugins>(rb_cfg))
+    } else {
+        .None
+    }
     NetSession {
         patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new()
         full_rollback: full_rb, rollback_config: rb_cfg
+        local_seat: seat_id, webrtc_peers: Vec.new<WebRtcPeerSession>(), voip: move voip_opt, rollback: move rb_opt
     }
 }
 pub fn NetSession.rollback_config_json(s: NetSession) -> str {
     "{\"fullRollback\":${s.full_rollback},\"rollback\":${s.rollback_config.to_json()}}"
 }
+
+/// Ensures a `WebRtcPeerSession` exists for `remote_seat` and returns its index in `s.webrtc_peers`.
+pub fn NetSession.ensure_webrtc_peer(mut s: NetSession, remote_seat: u64) -> u64 {
+    for i in 0u64..s.webrtc_peers.len() {
+        if s.webrtc_peers[i].remote_seat == remote_seat { return i }
+    }
+    s.webrtc_peers.push(WebRtcPeerSession.new(s.local_seat, remote_seat, WebRtcConfig.default()))
+    s.webrtc_peers.len() - 1u64
+}
+
+/// Creates a WebRTC SDP offer targeting `remote_seat`.
+pub fn NetSession.create_webrtc_offer(mut s: NetSession, remote_seat: u64, sdp_override: Option<str>) -> WebRtcSignalMessage {
+    let idx = s.ensure_webrtc_peer(remote_seat)
+    s.webrtc_peers[idx].create_offer(sdp_override)
+}
+
+/// Feeds an inbound `WebRtcSignalMessage` into the matching `WebRtcPeerSession`, returning an
+/// automatic `rtc.answer` envelope when accepting a remote `rtc.offer`.
+pub fn NetSession.accept_webrtc_signal(
+    mut s: NetSession,
+    sig: WebRtcSignalMessage,
+    local_answer_override: Option<str>,
+) -> Option<WebRtcSignalMessage> fails { NetworkError } {
+    if sig.kind == .IceServers {
+        if s.webrtc_peers.is_empty() {
+            let _ = s.ensure_webrtc_peer(sig.from_seat)
+        }
+        for i in 0u64..s.webrtc_peers.len() {
+            let _ = s.webrtc_peers[i].accept_signal(sig.duplicate(), .None)?
+        }
+        return .None
+    }
+    let idx = s.ensure_webrtc_peer(sig.from_seat)
+    s.webrtc_peers[idx].accept_signal(sig, local_answer_override)?
+}
+
+/// Frames an outbound DataChannel payload (`reliable-control`, `unreliable-state`, or `voip-opus`).
+pub fn NetSession.send_webrtc_data(
+    mut s: NetSession,
+    remote_seat: u64,
+    channel: DataChannelKind,
+    now_ms: u32,
+    payload: [u8],
+) -> Vec<u8> fails { NetworkError } {
+    let idx = s.ensure_webrtc_peer(remote_seat)
+    s.webrtc_peers[idx].send_data(channel, now_ms, payload)?
+}
+
+/// Receives an inbound DataChannel wire frame from `remote_seat`; automatically routes
+/// `voip-opus` packets into `s.voip` when enabled!
+pub fn NetSession.receive_webrtc_wire(
+    mut s: NetSession,
+    remote_seat: u64,
+    raw: [u8],
+    arrival_ms: u32,
+) -> DataChannelKind fails { NetworkError } {
+    let idx = s.ensure_webrtc_peer(remote_seat)
+    let kind = s.webrtc_peers[idx].receive_wire(raw, arrival_ms)?
+    if kind == .VoipOpus && s.voip is .Some(_) {
+        if s.webrtc_peers[idx].pop_received() is .Some(pkt) {
+            let _ = try s.ingest_voip_wire(pkt.payload.view_of(), arrival_ms)
+        }
+    }
+    kind
+}
+
+/// Lazily initializes `s.voip` (`SpatialVoipClient`) for `s.local_seat`.
+pub fn NetSession.ensure_voip(mut s: NetSession, initial_jitter_ms: u32) {
+    if s.voip is .None {
+        s.voip = .Some(SpatialVoipClient.new(s.local_seat.to_u16(), initial_jitter_ms))
+    }
+}
+
+/// Ingests an incoming 16-byte-header `VOIP` wire packet into `s.voip`.
+pub fn NetSession.ingest_voip_wire(mut s: NetSession, raw: [u8], arrival_ms: u32) fails { NetworkError } {
+    s.ensure_voip(40u32)
+    let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+    let .Some(vc) = move taken else { fail net_err("VOIP client unavailable") }
+    let res = try vc.ingest_wire_packet(raw, arrival_ms)
+    s.voip = .Some(move vc)
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Decodes one 20 ms (960-sample @ 48 kHz) VOIP frame for `seat_id` in `s.voip`.
+pub fn NetSession.decode_voip_seat(mut s: NetSession, seat_id: u16) -> (f32, bool) {
+    let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+    let .Some(vc) = move taken else { return (0.0f32, false) }
+    let res = vc.decode_seat_frame(seat_id)
+    s.voip = .Some(move vc)
+    res
+}
+
+/// Lazily enables `s.rollback` (`WorldRollbackPredictor<world.NoPlugins>`).
+pub fn NetSession.ensure_rollback(mut s: NetSession) {
+    s.full_rollback = true
+    if s.rollback is .None {
+        s.rollback = .Some(WorldRollbackPredictor.new<world.NoPlugins>(s.rollback_config))
+    }
+}
+
+/// Predicts one deterministic tick on `run` through `s.rollback`!
+pub fn NetSession.predict_world_tick<M: world.GameplayModule + std.Storable>(
+    mut s: NetSession,
+    mut run: world.Run<M, world.NoPlugins>,
+    seq: u64,
+    move cmds: Vec<world.Command>,
+) -> Result<u32, str> {
+    s.ensure_rollback()
+    let taken = std.mem.replace(mut s.rollback, Option<WorldRollbackPredictor<world.NoPlugins>>.None)
+    let .Some(rb) = move taken else { return .Err("rollback predictor unavailable") }
+    let res = rb.predict_tick(mut run, seq, move cmds)
+    s.rollback = .Some(move rb)
+    res
+}
+
+/// Reconciles `run` against an authoritative server frame through `s.rollback`!
+pub fn NetSession.reconcile_world_authority<M: world.GameplayModule + std.Storable>(
+    mut s: NetSession,
+    mut run: world.Run<M, world.NoPlugins>,
+    move auth: ServerAuthorityFrame<world.NoPlugins>,
+) -> Result<RollbackReconcileResult, str> {
+    s.ensure_rollback()
+    let taken = std.mem.replace(mut s.rollback, Option<WorldRollbackPredictor<world.NoPlugins>>.None)
+    let .Some(rb) = move taken else { return .Err("rollback predictor unavailable") }
+    let res = rb.reconcile(mut run, move auth)
+    s.rollback = .Some(move rb)
+    res
+}
+
+priv fn NetSession.rtc_command(mut s: NetSession, op: str, v: std.json.Value) -> Result<str, str> {
+    let remote = client_number(v, "remoteSeat", client_number(v, "toSeat", 0.0)).to_u64()
+    if op == "rtc_offer" {
+        let sdp_ov: Option<str> = if client_has(v, "sdp") { .Some(client_text(v, "sdp")) } else { .None }
+        let offer = s.create_webrtc_offer(remote, sdp_ov)
+        return .Ok(offer.to_json())
+    }
+    if op == "rtc_signal" {
+        let sig = WebRtcSignalMessage.from_json(v, .None) catch { e => return .Err(e.message) }
+        let ans_ov: Option<str> = if client_has(v, "localAnswerSdp") { .Some(client_text(v, "localAnswerSdp")) } else { .None }
+        let reply = s.accept_webrtc_signal(sig, ans_ov) catch { e => return .Err(e.message) }
+        return match reply {
+            .Some(ans) => .Ok("{\"accepted\":true,\"reply\":${ans.to_json()}}")
+            .None => .Ok("{\"accepted\":true,\"reply\":null}")
+        }
+    }
+    if op == "rtc_ice_local" {
+        let idx = s.ensure_webrtc_peer(remote)
+        let cand = client_text(v, "candidate")
+        let mid = client_text(v, "sdpMid", "0")
+        let mline = client_number(v, "sdpMLineIndex", 0.0).to_u32()
+        let sig = s.webrtc_peers[idx].add_local_ice(cand, mid, mline)
+        return .Ok(sig.to_json())
+    }
+    if op == "rtc_telemetry" || op == "rtc_state" {
+        let idx = s.ensure_webrtc_peer(remote)
+        let p = s.webrtc_peers[idx]
+        let t = p.telemetry
+        return .Ok("{\"localSeat\":${p.local_seat},\"remoteSeat\":${p.remote_seat},\"connected\":${p.is_connected()},\"packetsSent\":${t.packets_sent},\"packetsRecv\":${t.packets_recv},\"bytesSent\":${t.bytes_sent},\"bytesRecv\":${t.bytes_recv},\"packetsLost\":${t.packets_lost},\"iceSent\":${t.ice_candidates_sent},\"iceRecv\":${t.ice_candidates_recv},\"pendingInbox\":${p.pending_inbox()}}")
+    }
+    .Err("Unknown WebRTC session command")
+}
+
+priv fn NetSession.voip_command(mut s: NetSession, op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "voip_configure" {
+        let jitter = client_number(v, "jitterMs", 40.0).to_u32()
+        s.ensure_voip(jitter)
+        let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+        if taken is .Some(vc) {
+            if client_has(v, "pttMode") { vc.capture.config.ptt_mode = client_flag(v, "pttMode", false) }
+            if client_has(v, "pttPressed") { vc.capture.set_ptt(client_flag(v, "pttPressed", false)) }
+            if client_has(v, "enableDtx") { vc.capture.config.enable_dtx = client_flag(v, "enableDtx", true) }
+            if client_has(v, "enableFec") { vc.capture.config.enable_fec = client_flag(v, "enableFec", true) }
+            s.voip = .Some(move vc)
+        }
+        return .Ok("{\"enabled\":true,\"localSeat\":${s.local_seat}}")
+    }
+    if op == "voip_set_ptt" {
+        s.ensure_voip(40u32)
+        let pressed = client_flag(v, "pressed", false)
+        let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+        if taken is .Some(vc) {
+            vc.capture.set_ptt(pressed)
+            s.voip = .Some(move vc)
+        }
+        return .Ok("{\"pttPressed\":${pressed}}")
+    }
+    if op == "voip_set_seat" {
+        s.ensure_voip(40u32)
+        let sid = client_number(v, "seat", 0.0).to_u16()
+        let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+        if taken is .Some(vc) {
+            if client_has(v, "muted") { vc.set_seat_mute(sid, client_flag(v, "muted", false)) }
+            if client_has(v, "gain") { vc.set_seat_gain(sid, client_number(v, "gain", 1.0).to_f32()) }
+            if v.get_view("worldPos") is .Some(.List { items }) && items.len() == 3u64 {
+                let pos: [f32; 3] = [
+                    (items[0u64].as_f64() ?? 0.0).to_f32(),
+                    (items[1u64].as_f64() ?? 0.0).to_f32(),
+                    (items[2u64].as_f64() ?? 0.0).to_f32(),
+                ]
+                vc.set_seat_pose(sid, pos, client_number(v, "occlusion", 1.0).to_f32())
+            }
+            s.voip = .Some(move vc)
+        }
+        return .Ok("{\"seat\":${sid},\"updated\":true}")
+    }
+    if op == "voip_telemetry" {
+        let taken = std.mem.replace(mut s.voip, Option<SpatialVoipClient>.None)
+        let .Some(vc) = move taken else {
+            return .Ok("{\"enabled\":false,\"seats\":0,\"framesEncoded\":0,\"dtxSuppressed\":0}")
+        }
+        let out = "{\"enabled\":true,\"localSeat\":${vc.capture.config.seat_id},\"seats\":${vc.seats.len()},\"framesEncoded\":${vc.capture.frames_encoded},\"dtxSuppressed\":${vc.capture.dtx_frames_suppressed}}"
+        s.voip = .Some(move vc)
+        return .Ok(move out)
+    }
+    .Err("Unknown VOIP session command")
+}
+
 pub fn NetSession.command(mut s: NetSession, op: str, v: std.json.Value) -> Result<str, str> {
     if op == "configure" {
         if v.is_object() {
+            if client_has(v, "seat") { s.local_seat = client_number(v, "seat", 0.0).to_u64() }
             if client_has(v, "fullRollback") {
                 s.full_rollback = client_flag(v, "fullRollback", s.full_rollback)
             }
             s.rollback_config = WorldRollbackConfig.from_json(v)
+            if s.full_rollback {
+                s.ensure_rollback()
+                let taken = std.mem.replace(mut s.rollback, Option<WorldRollbackPredictor<world.NoPlugins>>.None)
+                if taken is .Some(rb) {
+                    rb.config = s.rollback_config
+                    s.rollback = .Some(move rb)
+                }
+            }
+            if client_flag(v, "voip", false) {
+                s.ensure_voip(client_number(v, "voipJitterMs", 40.0).to_u32())
+            }
         }
         return .Ok(s.rollback_config_json())
     }
     if op == "rollback_config" {
         return .Ok(s.rollback_config_json())
     }
+    if op == "rollback_telemetry" {
+        let taken = std.mem.replace(mut s.rollback, Option<WorldRollbackPredictor<world.NoPlugins>>.None)
+        let .Some(rb) = move taken else { return .Err("Full rollback predictor not enabled") }
+        let out = rb.telemetry_json()
+        s.rollback = .Some(move rb)
+        return .Ok(move out)
+    }
+    if op == "rollback_smooth" {
+        let dt = client_number(v, "dt", 1.0 / 60.0).to_f32()
+        let taken = std.mem.replace(mut s.rollback, Option<WorldRollbackPredictor<world.NoPlugins>>.None)
+        let .Some(rb) = move taken else { return .Err("Full rollback predictor not enabled") }
+        rb.smooth(dt)
+        let off = rb.max_visual_offset_m()
+        s.rollback = .Some(move rb)
+        return .Ok("{\"smoothingOffsetM\":${pe_codec.fmt_f64_shortest(off.to_f64())}}")
+    }
+    if op.starts_with("rtc_") { return s.rtc_command(op, v) }
+    if op.starts_with("voip_") { return s.voip_command(op, v) }
     if op == "propose" || op == "dispatch" || op == "receipt" || op == "reject" || op == "align" {
         return playback_receipt(op, v)
     }
@@ -249,4 +522,149 @@ pub fn NetSession.command(mut s: NetSession, op: str, v: std.json.Value) -> Resu
     if op == "seat_configure" { s.seat = ClientSeat.new() }
     if op.starts_with("seat_") { return s.seat.command(op, v) }
     s.view.call(op, v)
+}
+
+priv fn cs_test_send_ws_srv(ch: std.sync.Channel<WsHostServer>, move srv: WsHostServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match ch.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.serve()
+        .Err(.Closed { item }) => item.serve()
+    }
+}
+
+priv fn cs_test_drain_ws_srv(move ch: std.sync.Channel<WsHostServer>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for rem in move std.sync.Channel.into_vec(move ch) { rem.serve() }
+}
+
+test "w12_wire_6_client_session_webrtc_voip_rollback_and_ws_host_push_rtc_signals" {
+    // 1. Live NetSession hosting WebRtcPeerSession + SpatialVoipClient + WorldRollbackPredictor
+    let cfg_a = client_json("{\"seat\":0,\"fullRollback\":true,\"voip\":true,\"voipJitterMs\":20}")
+    let cfg_b = client_json("{\"seat\":1,\"fullRollback\":true,\"voip\":true,\"voipJitterMs\":20}")
+    let sess_a = NetSession.with_config(cfg_a)
+    let sess_b = NetSession.with_config(cfg_b)
+    assert sess_a.full_rollback && sess_a.rollback is .Some(_) && sess_a.voip is .Some(_)
+
+    // 2. WebRTC SDP Offer/Answer + trickle ICE through RoomHostRuntime + WsHost.advance_and_push!
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s0 = SeatConfig.default(); s0.axes.push("moveX"); s0.entities.push("p0")
+        let s1 = SeatConfig.default(); s1.axes.push("moveX"); s1.entities.push("p1")
+        let seats = Vec.with_capacity<SeatConfig>(2u64)
+        seats.push(move s0); seats.push(move s1)
+        let rcfg = RoomConfig.default_with_seats(move seats, 7u32)
+        let sim = SimWorld.new(7u32, 300u32)
+        sim.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+        sim.add_entity(SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+        let room = Room.new(move rcfg, NetworkRules.new(), move sim)
+        let _ = room.join("alice", 0u64, Impairment.default(), Interest.default()) catch { _ => { assert false; return } }
+        let _ = room.join("bob", 1u64, Impairment.default(), Interest.default()) catch { _ => { assert false; return } }
+        let lobby = Lobby.new(true, .Some("W12R-TC01"), 4u64, 1u64)
+        let ice_list = Vec.new<IceServerConfig>()
+        ice_list.push(IceServerConfig.stun("stun:stun.l.google.com:19302"))
+        assert (try lobby.set_ice_servers(move ice_list, .All)).is_ok()
+        let rt = RoomHostRuntime.new("rtc-room", move room, move lobby, .None, "k_rtc")
+        let key_a = rt.invitations[0u64].key.clone()
+        let key_b = rt.invitations[1u64].key.clone()
+
+        let (ws_srv, ws_handle) = WsHost.bind(WsHostConfig.local("rtc-room")) catch { _ => { assert false; return } }
+        let ws_url = ws_handle.ws_url.clone()
+        let wch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer cs_test_drain_ws_srv(move wch)
+        cs_test_send_ws_srv(wch, move ws_srv)
+        scope {
+            let server_task = fork {
+                match wch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            let cli_b = WsClient.connect(ws_url, [], 3000u64) catch { _ => { ws_handle.stop(); server_task.join_ok(); ws_handle.release(); assert false; return } }
+            // Subscribe peer B by sending sync RPC over WS
+            assert (try cli_b.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":${json_str_lit(key_b)},\"message\":{\"op\":\"sync\"}}")).is_ok()
+            let sub_ok = false
+            for _ in 0u32..200u32 {
+                if ws_handle.receive(20u64) is .Some(pend) {
+                    let WsPending { ticket, request } = move pend
+                    let rep = rt.handle_request(request, 10u64)
+                    ws_handle.respond(move ticket, move rep)
+                    sub_ok = true
+                    break
+                }
+            }
+            assert sub_ok
+            let _ = try cli_b.recv_frame(1000u64)
+
+            // Peer A creates offer via NetSession -> submits to RoomHostRuntime -> advance_and_push MUST push it to Peer B!
+            let offer_sig = sess_a.create_webrtc_offer(1u64, .None)
+            let offer_json = offer_sig.to_json()
+            let ob: [u8] = offer_json
+            let offer_vec = Vec.with_capacity<u8>(ob.len())
+            push_bytes(mut offer_vec, ob)
+            let route_rep = rt.handle_request(HostRequest.Message { invitation: move key_a, body: move offer_vec }, 11u64)
+            assert route_rep.status == 200u16
+
+            // Advance 1 tick via advance_and_push — MUST push rtc.offer to subscribed Peer B!
+            assert (try rt.advance_and_push(ws_handle, 1u32)).is_ok()
+
+            let got_offer_push = false
+            for _ in 0u32..20u32 {
+                if (try cli_b.recv_frame(300u64)) is .Ok(.Some(fr)) {
+                    if fr.opcode == .Text {
+                        let txt = utf8_from_slice(fr.payload.view_of()) catch { _ => "" }
+                        if txt.contains("\"rtc.offer\"") {
+                            let pv = client_json(txt)
+                            let body_v = client_row(pv, "body")
+                            let parsed_sig = WebRtcSignalMessage.from_json(body_v, .None) catch { _ => { assert false; return } }
+                            let ans_opt = sess_b.accept_webrtc_signal(parsed_sig, .None) catch { _ => { assert false; return } }
+                            assert ans_opt is .Some(_)
+                            if ans_opt is .Some(ans) {
+                                assert (try sess_a.accept_webrtc_signal(ans, .None)).is_ok()
+                            }
+                            got_offer_push = true
+                            break
+                        }
+                    }
+                }
+            }
+            assert got_offer_push
+            assert sess_a.webrtc_peers[0u64].is_connected() && sess_b.webrtc_peers[0u64].is_connected()
+
+            // Send live 48 kHz voice packet from Seat A -> WebRTC voip-opus DataChannel -> Seat B SpatialVoipClient!
+            let tone = Vec.filled<f32>(VOIP_FRAME_SAMPLES, 0.0f32)
+            for i in 0u64..VOIP_FRAME_SAMPLES {
+                tone[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+            }
+            let taken_a = std.mem.replace(mut sess_a.voip, Option<SpatialVoipClient>.None)
+            let .Some(va) = move taken_a else { assert false; return }
+            let pkts = va.capture.push_sdl3_capture_pcm(tone.view_of())
+            sess_a.voip = .Some(move va)
+            assert pkts.len() == 1u64
+            let .Ok(voip_wire) = try encode_voip_packet(pkts[0u64].duplicate()) else { assert false; return }
+            let .Ok(dc_wire) = try sess_a.send_webrtc_data(1u64, .VoipOpus, 20u32, voip_wire.view_of()) else { assert false; return }
+            let .Ok(ch) = try sess_b.receive_webrtc_wire(0u64, dc_wire.view_of(), 22u32) else { assert false; return }
+            assert ch == .VoipOpus
+            let (rms, _) = sess_b.decode_voip_seat(0u16)
+            assert rms > 0.10f32
+
+            cli_b.close()
+            ws_handle.stop()
+            server_task.join_ok()
+        }
+        ws_handle.release()
+    }
+
+    // 3. PatchJournal cancel & advance zero remove_front_in_loop verification
+    let pj = PatchJournal.new()
+    let p1 = client_json("{\"patchId\":\"hp1\",\"version\":1,\"applyTick\":5,\"digest\":\"abc\"}")
+    let p2 = client_json("{\"patchId\":\"hp2\",\"version\":2,\"applyTick\":8,\"digest\":\"def\"}")
+    pj.schedule(ClientPatch.read(p1))
+    pj.schedule(ClientPatch.read(p2))
+    assert pj.cancel("hp1")
+    assert !pj.cancel("hp1")
+    assert pj.pending.len() == 1u64 && pj.pending[0u64].id == "hp2"
+    let _ = pj.advance(10u64)
+    assert pj.pending.is_empty() && pj.applied.len() == 1u64
+
+    // 4. NetSession rollback telemetry & smoothing API
+    let .Ok(rtel) = sess_a.command("rollback_telemetry", client_json("{}")) else { assert false; return }
+    assert rtel.contains("\"fullRollback\":true")
 }

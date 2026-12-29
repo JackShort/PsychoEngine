@@ -148,6 +148,8 @@ pub struct Conductor {
     frame: u64
     soon: u64
     pub orders: Orders
+    /// Sideband spatialization, 3D listener basis, RayAcoustics, and VOIP updates for `Mixer`/`Booth`.
+    pub spatial_sync: SpatialSync = SpatialSync.new()
     pub voices: Vec<Playing>
     next_id: u64
     phase: SoundPhase
@@ -283,6 +285,50 @@ pub fn Conductor.new(move plan: SoundPlan, prefs: SoundPrefs, rate: f64, device_
         c.orders.enter_zone(zone_room(rate, bank_zone_impulse().view_of()))
     }
     c
+}
+
+/// Sets opt-in `SpatialMode` (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`, `.AmbisonicsSoa`)
+/// propagated cleanly to `Mixer` / `Booth` on the next flush.
+pub fn Conductor.set_spatial_mode(mut c: Conductor, mode: SpatialMode) {
+    c.spatial_sync.spatial_mode = .Some(mode)
+}
+
+/// Queues a live `pe_audio.RayAcousticsResult` for `Mixer` -> `AmbisonicEarlyReflectionRenderer`.
+pub fn Conductor.set_ray_acoustics(mut c: Conductor, move res: pe_audio.RayAcousticsResult) {
+    c.spatial_sync.ray_acoustics = .Some(move res)
+}
+
+/// Converts a live simulated `pe_audio.RayAcousticsProbeState` into a `RayAcousticsResult` and
+/// queues it for `Mixer` -> `AmbisonicEarlyReflectionRenderer`.
+pub fn Conductor.set_ray_acoustics_probe(mut c: Conductor, probe: pe_audio.RayAcousticsProbeState) {
+    c.spatial_sync.ray_acoustics = .Some(ray_acoustics_result_from_probe(probe))
+}
+
+/// Enables the mounted `VoipSpatialMixer` inside `Mixer` / `Booth`.
+pub fn Conductor.enable_voip(mut c: Conductor, order: AmbisonicOrder, max_seats: u64) {
+    c.spatial_sync.voip_enable = .Some((order, max_seats))
+}
+
+/// Queues a remote VOIP seat 3D world pose, gain, and mute update.
+pub fn Conductor.set_voip_seat_pose(mut c: Conductor, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) {
+    c.spatial_sync.voip_poses.push(VoipSeatPoseUpdate { seat_id, muted, _pad0: 0u8, gain, world_pos })
+}
+
+/// Queues a per-seat `RayAcousticsResult` update for `VoipSpatialMixer`.
+pub fn Conductor.set_voip_seat_ray_acoustics(mut c: Conductor, seat_id: u16, move res: pe_audio.RayAcousticsResult) {
+    c.spatial_sync.voip_acoustics.push(VoipSeatAcousticsUpdate { seat_id, result: move res })
+}
+
+/// Queues a decoded 48 kHz mono voice PCM frame for `seat_id` into `Mixer` / `Booth`.
+pub fn Conductor.submit_voip_pcm(mut c: Conductor, seat_id: u16, pcm: [f32]) {
+    let copy = Vec.with_capacity<f32>(pcm.len())
+    for i in 0u64..pcm.len() { copy.push(pcm[i]) }
+    c.spatial_sync.voip_frames.push(VoipSeatPcmFrame { seat_id, pcm: move copy })
+}
+
+/// Takes and resets pending sideband spatial / RayAcoustics / VOIP updates for delivery to `Mixer`/`Booth`.
+pub fn Conductor.take_spatial_sync(mut c: Conductor) -> SpatialSync {
+    std.mem.replace(mut c.spatial_sync, SpatialSync.new())
 }
 
 /// Sets the deterministic PRNG seed used by `soundEvents` variant selection.
@@ -807,9 +853,19 @@ fn Conductor.open(mut c: Conductor, wanted: Playing) -> bool {
     let v = wanted
     v.id = c.next_id
     c.next_id += 1u64
-    if v.at is .Some(_) {
+    if v.at is .Some(pos) {
         let p = heard_from(v.at, c.ear, v.range)
         let voice = Voice.at_place(v.id, v.bus, p.pan.to_f32(), std.f64.min(p.cutoff, c.rate * 0.48f64).to_f32())
+        if c.ear is .Some(ear) {
+            let dx = (pos[0u64] - ear.eye[0u64]).to_f32()
+            let dy = (pos[1u64] - ear.eye[1u64]).to_f32()
+            let dz = (pos[2u64] - ear.eye[2u64]).to_f32()
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > 1.0e-8f32 {
+                let inv = 1.0f32 / std.f32.sqrt(d2)
+                voice.world_dir = .Some([dx * inv, dy * inv, dz * inv])
+            }
+        }
         c.orders.begin(move voice)
     } else {
         let voice = Voice.new(v.id, v.bus)
@@ -1001,8 +1057,40 @@ fn Conductor.zone_at(c: Conductor, eye: [f64;3]) -> (f64, Option<str>) {
     (level, move zone)
 }
 
+priv fn ear_world_basis(e: Ear) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let f0 = pe_math.Vec3.new(
+        (e.target[0u64] - e.eye[0u64]).to_f32(),
+        (e.target[1u64] - e.eye[1u64]).to_f32(),
+        (e.target[2u64] - e.eye[2u64]).to_f32(),
+    )
+    let fwd = if f0.length_squared() > 1.0e-8f32 { f0.normalize_or_zero() } else { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let steep = std.f32.abs(fwd.y) > 0.99995f32
+    let pole = match e.up {
+        .Some(u) => pe_math.Vec3.new(u[0u64].to_f32(), u[1u64].to_f32(), u[2u64].to_f32())
+        .None => if steep { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    }
+    let r0 = fwd.cross(pole)
+    let r_base = if r0.length_squared() > 1.0e-8f32 { r0.normalize_or_zero() } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let u_base = r_base.cross(fwd).normalize_or_zero()
+    let roll = e.roll.to_f32()
+    if std.f32.abs(roll) > 1.0e-6f32 {
+        let (sr, cr) = pe_math.libm_sin_cos_f32(roll)
+        let r = pe_math.Vec3.new(
+            r_base.x * cr + u_base.x * sr,
+            r_base.y * cr + u_base.y * sr,
+            r_base.z * cr + u_base.z * sr,
+        ).normalize_or_zero()
+        let u = r.cross(fwd).normalize_or_zero()
+        return (fwd.to_array(), r.to_array(), u.to_array())
+    }
+    (fwd.to_array(), r_base.to_array(), u_base.to_array())
+}
+
 priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, velocity: [f32;3], cut: bool) {
     let .Some(ear) = c.ear else { return }
+    let (fwd, rgt, up) = ear_world_basis(ear)
+    c.spatial_sync.listener_pos = .Some([ear.eye[0u64].to_f32(), ear.eye[1u64].to_f32(), ear.eye[2u64].to_f32()])
+    c.spatial_sync.listener_frame = .Some((fwd, rgt, up))
     if !c.plan.graph_plans.is_empty() {
         let sample = if c.offline { at } else { frame_at(c.now(), 48000.0f64) + 144u64 }
         c.orders.stream_op(StreamOp.Listener { ear, velocity, cut, sample })

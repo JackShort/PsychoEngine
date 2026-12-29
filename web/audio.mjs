@@ -1,6 +1,8 @@
 // Browser output adapter. The exported player owns the score, sound graph,
 // clocks, asset policy, captions, voice priorities, effects and stereo mix.
 import {playerBindings} from './input.mjs'
+import {BrowserSpatialVoip} from './webrtc_voip.mjs'
+export {BrowserSpatialVoip}
 export const audioConfig=(base,overlay,effects)=>({base,overlay,effects})
 export const words=(caption,lang='')=>playerBindings().SoundPlayer.words(JSON.stringify(caption??''),lang)
 
@@ -11,6 +13,8 @@ export class Mixer {
     this.errors=[]
     this.report={}
     this.connection=0
+    this.spatialMode='legacy'
+    this.voip=null
     this.graphLoad=new Promise(done=>{this.loaded=done})
     if(!module){this.failed("Compiled sound player unavailable");return}
     try {
@@ -69,6 +73,25 @@ export class Mixer {
   settings(){this.worker?.postMessage({op:'settings',prefs:this.prefs})}
   scene(phase,tick=0){this.worker?.postMessage({op:'scene',phase,tick})}
   play(cue,event){this.worker?.postMessage({op:'play',cue,event})}
+  setSpatialMode(mode='ambisonicsFoa'){
+    this.spatialMode=String(mode||'legacy')
+    this.worker?.postMessage({op:'spatialMode',mode:this.spatialMode})
+  }
+  enableVoip(options={}){
+    if(this.voip)return this.voip
+    this.voip=new BrowserSpatialVoip({
+      audioContext:this.ctx??null,
+      onError:e=>this.error(e?.message??e),
+      ...options
+    })
+    return this.voip
+  }
+  receiveVoipPacket(rawBytes){
+    if(!this.voip)this.enableVoip()
+    return this.voip?.receiveVoipPacket(rawBytes)??false
+  }
+  setVoipListenerPose(pos,forward,up){this.voip?.setListenerPose(pos,forward,up)}
+  setVoipSeatSpatial(seatId,opts){this.voip?.setRemoteSeatSpatial(seatId,opts)}
   // Transport only the sound fields of the committed frame. Never serialize
   // the complete gameplay/UI tree to the device thread.
   state(tick,play,events,jump,acoustics){
@@ -91,6 +114,8 @@ export class Mixer {
     }
   }
   stop(){
+    this.voip?.stop()
+    this.voip=null
     this.disconnect()
     this.worker?.terminate()
     this.worker=null
@@ -99,7 +124,8 @@ export class Mixer {
   inspect(){
     if(!this.waiting&&this.worker){this.waiting=true;this.worker?.postMessage({inspect:true})}
     return {...this.report,state:this.ctx?.state||(this.unavailable?'unavailable':'locked'),
-      time:this.ctx?.currentTime,physicalOutput:'unmeasured',
+      time:this.ctx?.currentTime,physicalOutput:'unmeasured',spatialMode:this.spatialMode,
+      voip:this.voip?.telemetry??null,
       errors:[...this.errors,...(this.report.errors||[])]}
   }
 }

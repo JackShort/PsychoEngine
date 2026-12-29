@@ -37,6 +37,9 @@ pub fn pe_speaker_call(h:u64,op:u32,text:[u8],mut out:[u8]) -> i64 {
         3u32 => .Ok(p[0u64].player.inspect())
         _ => .Err("Invalid device operation")
     }
+    if !p[0u64].player.conductor.spatial_sync.is_empty() {
+        p[0u64].player.mixer.apply_spatial_sync(p[0u64].player.conductor.take_spatial_sync())
+    }
     match move ans {
         .Ok(ret) => {
             let count=speaker_copy(ret,mut out)
@@ -176,4 +179,79 @@ pub fn pe_game_capture_caption(handle:u64,text:[u8],mut out:[u8]) -> i64 {
     let n=speaker_copy(answer,mut out)
     if n.to_u64()>out.len() {games[0u64].last_out=move answer}
     n.to_i64()
+}
+
+/// Switches opt-in Ambisonics / binaural / stereo / legacy spatialization mode on a live `Speaker`.
+@export("pe_speaker_set_spatial_mode")
+pub fn pe_speaker_set_spatial_mode(h: u64, mode_bytes: [u8]) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
+    defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
+    let p = b.view_of_mut()
+    match sound.SpatialMode.parse(std.text.from_utf8_lossy(mode_bytes)) {
+        .Ok(mode) => {
+            p[0u64].player.mixer.set_spatial_mode(mode)
+            true
+        }
+        .Err(e) => {
+            p[0u64].error = move e
+            false
+        }
+    }
+}
+
+/// Synchronizes live `pe_audio.SimState.audio.ray_acoustics` from a running `WebGameSession`
+/// directly into `Speaker`'s `Mixer` (`AmbisonicEarlyReflectionRenderer`) for audible web PCM output!
+@export("pe_speaker_sync_game_acoustics")
+pub fn pe_speaker_sync_game_acoustics(h: u64, game_handle: u64) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
+    defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
+    let p = b.view_of_mut()
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        p[0u64].error = "Invalid WebGameSession handle"
+        return false
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let g = gb.view_of()
+    if g[0u64].run.plugins.slots.is_empty() { return false }
+    if g[0u64].run.plugins.slots[0u64].audio is .Some(acow) {
+        let av: view pe_audio.SimState = acow.view()
+        if av.audio.ray_acoustics is .Some(ra_cow) {
+            let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
+            let res = sound.ray_acoustics_result_from_probe(rv)
+            p[0u64].player.mixer.set_ray_acoustics(move res)
+            return true
+        }
+    }
+    false
+}
+
+/// Enables the zero-allocation 48 kHz `VoipSpatialMixer` inside a live `Speaker`.
+@export("pe_speaker_voip_enable")
+pub fn pe_speaker_voip_enable(h: u64, order: u32, max_seats: u32) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
+    defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
+    let p = b.view_of_mut()
+    let ord = if order == 2u32 { sound.AmbisonicOrder.Second } else { sound.AmbisonicOrder.First }
+    p[0u64].player.mixer.enable_voip(ord, max_seats.to_u64())
+    true
+}
+
+/// Updates a remote VOIP seat's 3D world position, gain, and mute state inside `Speaker`.
+@export("pe_speaker_voip_seat")
+pub fn pe_speaker_voip_seat(h: u64, seat_id: u32, x: f32, y: f32, z: f32, gain: f32, muted: u32) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
+    defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
+    let p = b.view_of_mut()
+    p[0u64].player.mixer.voip_set_seat_pose(seat_id.to_u16(), [x, y, z], gain, muted != 0u32)
+    true
+}
+
+/// Submits decoded 48 kHz mono voice PCM directly into `Speaker`'s mounted `VoipSpatialMixer` (0 allocs!).
+@export("pe_speaker_voip_submit")
+pub fn pe_speaker_voip_submit(h: u64, seat_id: u32, pcm: [f32]) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<Speaker>>(h) else { return false }
+    defer { std.hot.box_put<std.Box<Speaker>>(h, move b) }
+    let p = b.view_of_mut()
+    p[0u64].player.mixer.voip_submit_seat_pcm(seat_id.to_u16(), pcm)
+    true
 }

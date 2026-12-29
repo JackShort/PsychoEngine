@@ -324,11 +324,33 @@ priv fn NetClient.receive_rollback(mut c: NetClient, raw_op: str, v: std.json.Va
         let g = gb.view_of_mut()
         let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
         let .Some(rb) = move taken_rb else { return .Err("Full rollback predictor not initialized") }
+        let fallback_poses = pe_network.parse_authoritative_poses_json(v, c.entity_id)
         let res = rb.reconcile(mut g[0].run, move auth_frame)
+        let final_res: Result<pe_network.RollbackReconcileResult, str> = match move res {
+            .Ok(outcome) => .Ok(outcome)
+            .Err(why) => {
+                if why == "rollback_snapshot_missing" && !fallback_poses.is_empty() {
+                    for pi in 0u64..fallback_poses.len() {
+                        if fallback_poses.key_at(pi) is .Some(aid) && fallback_poses.val_at_view(pi) is .Some(pose) {
+                            if g[0].run.state.play.poses.ref_of(aid) is .Some(who) {
+                                let _ = g[0].run.state.play.poses.place(who, pose.at, pose.rotation)
+                            }
+                        }
+                    }
+                    rb.reset_from_run(g[0].run)
+                    .Ok(pe_network.RollbackReconcileResult {
+                        ack_tick: ack_tick_u.to_u32(), ack_seq, diverged: true, replayed_ticks: 0u32,
+                        error_m: 0.0f32, hard_snapped: true,
+                    })
+                } else {
+                    .Err(why)
+                }
+            }
+        }
         let vis_json = format_rollback_visual(rb, g[0].run, c.entity_id)
         let dig = g[0].run.digest()
         c.rollback = .Some(move rb)
-        let outcome = res?
+        let outcome = final_res?
         return .Ok(outcome.to_json(dig, vis_json))
     }
 

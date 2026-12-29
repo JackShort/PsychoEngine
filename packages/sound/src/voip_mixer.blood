@@ -20,6 +20,7 @@ pub const VOIP_MIX_FRAME: u64       = 960u64 // 20 ms @ 48 kHz (exact Opus frame
 pub const VOIP_MIX_SUBBLOCK: u64    = 240u64 // 4 x 240 = 960; keeps HRIR work buffer <= 608 (0 allocs!)
 pub const VOIP_MIX_MAX_TAPS: u64    = 8u64
 pub const VOIP_MIX_ER_DELAY: u64    = 16384u64 // ~341 ms @ 48 kHz
+pub const VOIP_MIX_RING_CAP: u64    = 4096u64  // ~85 ms per-seat streaming ring (power of 2)
 pub const VOIP_MIX_DEFAULT_MAX_SEATS: u64 = 16u64
 
 /// Compact per-seat ray-acoustics snapshot (`48 B < 104 B`, Copy-safe).
@@ -218,6 +219,10 @@ pub struct VoipMixerSeat {
     pub pcm_960: Vec<f32>
     pub has_frame: bool
     pub smoothed_gain: f32
+    pcm_ring: Vec<f32>
+    ring_read: u64
+    ring_write: u64
+    ring_len: u64
 }
 
 priv fn VoipMixerSeat.new(seat_id: u16) -> VoipMixerSeat {
@@ -236,6 +241,10 @@ priv fn VoipMixerSeat.new(seat_id: u16) -> VoipMixerSeat {
         pcm_960: Vec.filled<f32>(VOIP_MIX_FRAME, 0.0f32)
         has_frame: false
         smoothed_gain: 1.0f32
+        pcm_ring: Vec.filled<f32>(VOIP_MIX_RING_CAP, 0.0f32)
+        ring_read: 0u64
+        ring_write: 0u64
+        ring_len: 0u64
     }
 }
 
@@ -389,6 +398,187 @@ pub fn VoipSpatialMixer.submit_seat_pcm_960(mut m: VoipSpatialMixer, seat_id: u1
     for i in 0u64..n { m.seats[idx].pcm_960[i] = pcm[i] }
     for i in n..VOIP_MIX_FRAME { m.seats[idx].pcm_960[i] = 0.0f32 }
     m.seats[idx].has_frame = true
+}
+
+/// Pushes decoded 48 kHz mono PCM (e.g. a 960-sample 20 ms Opus/ADPCM frame) into the seat's
+/// pre-allocated circular ring buffer for 128-frame `Mixer` / `Booth` audio callbacks (0 allocs!).
+pub fn VoipSpatialMixer.enqueue_seat_pcm(mut m: VoipSpatialMixer, seat_id: u16, pcm: [f32]) {
+    let .Some(idx) = m.find_seat_slot(seat_id) else { return }
+    m.seats[idx].active = true
+    let mask = VOIP_MIX_RING_CAP - 1u64
+    let w = m.seats[idx].ring_write
+    let r = m.seats[idx].ring_read
+    let len = m.seats[idx].ring_len
+    for i in 0u64..pcm.len() {
+        m.seats[idx].pcm_ring[w] = pcm[i]
+        w = (w + 1u64) & mask
+        if len < VOIP_MIX_RING_CAP {
+            len += 1u64
+        } else {
+            r = (r + 1u64) & mask
+        }
+    }
+    m.seats[idx].ring_write = w
+    m.seats[idx].ring_read = r
+    m.seats[idx].ring_len = len
+}
+
+/// Returns whether any seat has queued audio samples in its ring buffer.
+pub fn VoipSpatialMixer.has_queued_audio(m: VoipSpatialMixer) -> bool {
+    for i in 0u64..m.seats.len() {
+        if m.seats[i].active && m.seats[i].ring_len > 0u64 { return true }
+    }
+    false
+}
+
+/// Zero-allocation incremental subblock mixer for `Mixer.next_part` / `Booth.mix` (`frames <= 240`,
+/// e.g. `PART = 128`): pulls samples from each active seat's pre-allocated ring, spatializes
+/// through distance attenuation + occlusion LPF + 3D early reflections + FOA/SOA Ambisonics
+/// Wigner-D + Brown & Duda HRTF + RT60 late room reverb, and ADDS stereo output into
+/// `out_left[0..frames]` / `out_right[0..frames]`.
+@deterministic
+pub fn VoipSpatialMixer.mix_add_block(
+    mut m: VoipSpatialMixer,
+    frames: u64,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) -> bool {
+    let n0 = if frames < VOIP_MIX_SUBBLOCK { frames } else { VOIP_MIX_SUBBLOCK }
+    let n1 = if n0 < out_left.len() { n0 } else { out_left.len() }
+    let sub_n = if n1 < out_right.len() { n1 } else { out_right.len() }
+    if sub_n == 0u64 { return false }
+
+    let any_active = false
+    for si in 0u64..m.seats.len() {
+        if m.seats[si].active && (m.seats[si].ring_len > 0u64 || m.seats[si].smoothed_gain > 1.0e-5f32) {
+            any_active = true
+            break
+        }
+    }
+    if !any_active { return false }
+
+    let lpos = bv3_arr(m.listener_pos)
+    let lfwd = bv3_arr(m.listener_forward).try_norm() ?? bv3(0.0f32, 0.0f32, -1.0f32)
+    let lrgt = bv3_arr(m.listener_right).try_norm() ?? bv3(1.0f32, 0.0f32, 0.0f32)
+    let lup  = bv3_arr(m.listener_up).try_norm() ?? bv3(0.0f32, 1.0f32, 0.0f32)
+
+    m.ambi_bus.clear()
+    for i in 0u64..sub_n {
+        m.scratch_wet_l[i] = 0.0f32
+        m.scratch_wet_r[i] = 0.0f32
+        m.scratch_hrtf_l[i] = 0.0f32
+        m.scratch_hrtf_r[i] = 0.0f32
+    }
+
+    let mask = VOIP_MIX_RING_CAP - 1u64
+    let n_seats = m.seats.len()
+    for si in 0u64..n_seats {
+        if !m.seats[si].active { continue }
+        let has_in = m.seats[si].ring_len > 0u64 && !m.seats[si].muted
+        let ac = m.seats[si].acoustics
+        let spos = bv3_arr(m.seats[si].world_pos)
+        let delta = spos.sub(lpos)
+        let dist = delta.length()
+        let wdir = if dist > 1.0e-4f32 { delta.div_s(dist) } else { lfwd }
+
+        let dist_gain = m.distance_model.gain(dist, ac.range_m)
+        let target_gain = if has_in {
+            m.seats[si].gain * dist_gain * ac.occlusion_gain * ac.direct_gain
+        } else {
+            0.0f32
+        }
+        let air_hz = bank_air_cutoff(dist, ac.air_scale)
+        let lpf_hz = bank_air_series(air_hz, ac.occlusion_lpf_hz)
+
+        let g_cur = m.seats[si].smoothed_gain
+        let g_step = (target_gain - g_cur) / sub_n.to_f32()
+        let seat_energy = 0.0f32
+        let er_cap = m.seats[si].er_delay.len()
+        let er_start = m.seats[si].er_cursor
+        let r_idx = m.seats[si].ring_read
+        let r_len = m.seats[si].ring_len
+        for i in 0u64..sub_n {
+            g_cur += g_step
+            let raw = 0.0f32
+            if r_len > 0u64 {
+                raw = if m.seats[si].muted { 0.0f32 } else { m.seats[si].pcm_ring[r_idx] }
+                r_idx = (r_idx + 1u64) & mask
+                r_len -= 1u64
+            }
+            let filt = m.seats[si].lpf.process_lowpass([raw, raw], lpf_hz, m.sin_tbl)[0u64]
+            let conditioned = filt * g_cur
+            m.scratch_mono[i] = conditioned
+            m.seats[si].er_delay[(er_start + i) % er_cap] = raw * dist_gain * m.seats[si].gain
+            seat_energy += conditioned * conditioned
+        }
+        m.seats[si].ring_read = r_idx
+        m.seats[si].ring_len = r_len
+        m.seats[si].smoothed_gain = target_gain
+        m.seats[si].er_cursor = (er_start + sub_n) % er_cap
+
+        if seat_energy <= 1.0e-12f32 && ac.early_tap_count == 0u32 { continue }
+
+        let wdir_arr = wdir.to_arr()
+        m.ambi_bus.encode_block_world(m.scratch_mono.view_of()[0u64..sub_n], wdir_arr, 0.35f32)
+
+        let lx = wdir.dot(lrgt)
+        let ly = wdir.dot(lup)
+        let lz = wdir.dot(lfwd)
+        let ears = bank_head_ears(lx, ly, lz, 0.0875f32, 343.0f32)
+        let lat_l = std.f32.clamp(1.0f32 - 0.65f32 * lx, 0.20f32, 1.65f32)
+        let lat_r = std.f32.clamp(1.0f32 + 0.65f32 * lx, 0.20f32, 1.65f32)
+        for i in 0u64..sub_n {
+            let b = m.seats[si].binaural.process(m.scratch_mono[i], ears, m.shadow)
+            m.scratch_hrtf_l[i] += b[0u64] * lat_l * 0.72f32
+            m.scratch_hrtf_r[i] += b[1u64] * lat_r * 0.72f32
+        }
+
+        let ntaps = ac.early_tap_count.to_u64()
+        for t in 0u64..ntaps {
+            let tap = m.seats[si].early_taps[t]
+            let delay_samp = (pe_math.f32_max(tap.delay_s, 0.0f32) * VOIP_MIX_RATE).to_u64()
+            if delay_samp >= er_cap { continue }
+            let tap_gain = (tap.gain_low + tap.gain_mid + tap.gain_high) * (1.0f32 / 3.0f32)
+            if tap_gain <= 1.0e-5f32 { continue }
+            for i in 0u64..sub_n {
+                let rd = (er_start + i + er_cap - delay_samp) % er_cap
+                m.scratch_er[i] = m.seats[si].er_delay[rd]
+            }
+            m.ambi_bus.encode_block_world(m.scratch_er.view_of()[0u64..sub_n], tap.dir, tap_gain)
+        }
+
+        let wet_g = ac.wet_send * 0.45f32
+        if wet_g > 1.0e-4f32 {
+            let wl = wet_g * (0.5f32 + 0.25f32 * (-lx))
+            let wr = wet_g * (0.5f32 + 0.25f32 * lx)
+            for i in 0u64..sub_n {
+                let s = m.scratch_mono[i]
+                m.scratch_wet_l[i] += s * wl
+                m.scratch_wet_r[i] += s * wr
+            }
+        }
+    }
+
+    m.ambi_bus.rotate_and_decode_binaural(
+        sub_n,
+        mut m.scratch_sub_l.items.slice_mut(0u64, sub_n),
+        mut m.scratch_sub_r.items.slice_mut(0u64, sub_n),
+    )
+
+    let mg = m.master_gain
+    let block_peak = 0.0f32
+    for i in 0u64..sub_n {
+        let (rev_l, rev_r) = m.wet_reverb.process_sample(m.scratch_wet_l[i], m.scratch_wet_r[i])
+        let l = (m.scratch_sub_l[i] + m.scratch_hrtf_l[i] + rev_l) * mg
+        let r = (m.scratch_sub_r[i] + m.scratch_hrtf_r[i] + rev_r) * mg
+        let p = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+        if p > block_peak { block_peak = p }
+        out_left[i] = out_left[i] + l
+        out_right[i] = out_right[i] + r
+    }
+    if block_peak > m.peak { m.peak = block_peak }
+    m.frames_mixed += sub_n
+    block_peak > 1.0e-7f32
 }
 
 /// Mixes one full 20 ms (960-sample @ 48 kHz) stereo frame (`out_left[0..960]`, `out_right[0..960]`)

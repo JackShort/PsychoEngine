@@ -26,6 +26,65 @@ pub enum Knob {
     Cutoff { voice: u64 }
 }
 
+/// Compact per-seat VOIP spatial pose update (24 bytes, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipSeatPoseUpdate {
+    pub seat_id: u16
+    pub muted: bool
+    pub _pad0: u8
+    pub gain: f32
+    pub world_pos: [f32; 3]
+}
+
+/// One queued decoded 48 kHz VOIP frame routed from the game/network thread into `Booth`/`Mixer`.
+pub struct VoipSeatPcmFrame {
+    pub seat_id: u16
+    pub pcm: Vec<f32>
+}
+
+/// Per-seat ray-acoustics snapshot routed into `VoipSpatialMixer`.
+pub struct VoipSeatAcousticsUpdate {
+    pub seat_id: u16
+    pub result: pe_audio.RayAcousticsResult
+}
+
+/// Sideband spatialization, RayAcoustics, 3D listener basis, and VOIP control batch passed from
+/// `Conductor` / game thread to `Booth` / `Mixer` OUTSIDE the zero-alloc audio render callback.
+pub struct SpatialSync {
+    pub spatial_mode: Option<SpatialMode>
+    pub listener_pos: Option<[f32; 3]>
+    pub listener_frame: Option<([f32; 3], [f32; 3], [f32; 3])>
+    pub ray_acoustics: Option<pe_audio.RayAcousticsResult>
+    pub voip_enable: Option<(AmbisonicOrder, u64)>
+    pub voip_poses: Vec<VoipSeatPoseUpdate>
+    pub voip_acoustics: Vec<VoipSeatAcousticsUpdate>
+    pub voip_frames: Vec<VoipSeatPcmFrame>
+}
+
+pub fn SpatialSync.new() -> SpatialSync {
+    SpatialSync {
+        spatial_mode: .None
+        listener_pos: .None
+        listener_frame: .None
+        ray_acoustics: .None
+        voip_enable: .None
+        voip_poses: Vec.new<VoipSeatPoseUpdate>()
+        voip_acoustics: Vec.new<VoipSeatAcousticsUpdate>()
+        voip_frames: Vec.new<VoipSeatPcmFrame>()
+    }
+}
+
+pub fn SpatialSync.is_empty(s: SpatialSync) -> bool {
+    s.spatial_mode is .None
+        && s.listener_pos is .None
+        && s.listener_frame is .None
+        && s.ray_acoustics is .None
+        && s.voip_enable is .None
+        && s.voip_poses.is_empty()
+        && s.voip_acoustics.is_empty()
+        && s.voip_frames.is_empty()
+}
+
 pub struct Mixer {
     pub rate: f64
     /// End of prepared blocks. Scheduling uses this even when part of the last block remains.
@@ -74,9 +133,22 @@ pub struct Mixer {
     pub spatial_mode: SpatialMode = .Legacy
     /// Pre-allocated per-bus FOA/SOA Ambisonics buses (empty unless `spatial_mode` is Ambisonics).
     ambi_buses: Vec<AmbisonicsBus>
+    listener_pos: [f32; 3]
     listener_forward: [f32; 3]
     listener_right: [f32; 3]
     listener_up: [f32; 3]
+    /// Live ray-traced early reflections + binaural Ambisonics decoder (0 or 1, zero allocs in render!).
+    ray_er: Vec<AmbisonicEarlyReflectionRenderer>
+    ray_er_buf: Vec<AmbisonicBuffer>
+    ray_er_dec: Vec<AmbisonicBinauralDecoder>
+    ray_acoustics: Vec<pe_audio.RayAcousticsResult>
+    ray_mono: Vec<f32>
+    ray_out_l: Vec<f32>
+    ray_out_r: Vec<f32>
+    /// Live 48 kHz Spatial VOIP mixer mounted inside `Mixer` / `Booth` (0 or 1, zero allocs in render!).
+    voip: Vec<VoipSpatialMixer>
+    voip_l: Vec<f32>
+    voip_r: Vec<f32>
 }
 
 /// Samples of the left and the right side
@@ -97,12 +169,18 @@ fn Mixer.clear_output(mut m: Mixer) {
     if !m.room.is_empty() { m.room[0u64].clear_history() }
     for i in 0u64..m.zones.len() { m.zones[i].clear_history() }
     for i in 0u64..m.ambi_buses.len() { m.ambi_buses[i].reset() }
+    if !m.ray_er.is_empty() { m.ray_er[0u64].reset() }
+    if !m.ray_er_dec.is_empty() { m.ray_er_dec[0u64].reset() }
 }
 
 /// Switches opt-in spatialization mode (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`,
 /// or `.AmbisonicsSoa`), pre-allocating per-bus `AmbisonicsBus` buffers outside the audio render loop.
 pub fn Mixer.set_spatial_mode(mut m: Mixer, mode: SpatialMode) {
+    let prev_order = m.spatial_mode.ambisonic_order()
     m.spatial_mode = mode
+    if prev_order == mode.ambisonic_order() && (!mode.is_ambisonics() || m.ambi_buses.len() == BUSES) {
+        return
+    }
     m.ambi_buses.clear()
     if mode.ambisonic_order() is .Some(order) {
         for _ in 0u64..BUSES {
@@ -110,16 +188,122 @@ pub fn Mixer.set_spatial_mode(mut m: Mixer, mode: SpatialMode) {
             bus.set_listener_basis(m.listener_forward, m.listener_right, m.listener_up)
             m.ambi_buses.push(move bus)
         }
+        if !m.ray_er.is_empty() {
+            m.ray_er_buf.clear()
+            m.ray_er_buf.push(AmbisonicBuffer.new(order, PART))
+            m.ray_er_dec.clear()
+            m.ray_er_dec.push(AmbisonicBinauralDecoder.new(order, .DualBand))
+        }
     }
 }
 
-/// Updates the 3D listener head basis (`forward`, `right`, `up`) for Wigner-D Ambisonics rotation.
+/// Updates the 3D listener head basis (`forward`, `right`, `up`) for Wigner-D Ambisonics rotation
+/// and mounted `VoipSpatialMixer` head tracking.
 pub fn Mixer.set_listener_frame(mut m: Mixer, forward: [f32; 3], right: [f32; 3], up: [f32; 3]) {
     m.listener_forward = forward
     m.listener_right = right
     m.listener_up = up
     for i in 0u64..m.ambi_buses.len() {
         m.ambi_buses[i].set_listener_basis(forward, right, up)
+    }
+    if !m.voip.is_empty() {
+        m.voip[0u64].set_listener(m.listener_pos, forward, right, up)
+    }
+}
+
+/// Updates listener 3D world position + head basis across Ambisonics buses and VOIP spatial mixer.
+pub fn Mixer.set_listener_pose(
+    mut m: Mixer,
+    pos: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) {
+    m.listener_pos = pos
+    m.set_listener_frame(forward, right, up)
+}
+
+/// Installs a live ray-traced `pe_audio.RayAcousticsResult` into `Mixer`, activating Ambisonics +
+/// `AmbisonicEarlyReflectionRenderer` pre-allocated buffers (zero allocs during `render`!).
+pub fn Mixer.set_ray_acoustics(mut m: Mixer, move res: pe_audio.RayAcousticsResult) {
+    if !m.spatial_mode.is_ambisonics() {
+        m.set_spatial_mode(.AmbisonicsFoa)
+    }
+    let order = m.spatial_mode.ambisonic_order() ?? .First
+    if m.ray_er.is_empty() {
+        m.ray_er.push(AmbisonicEarlyReflectionRenderer.new(0.5f32, m.rate.to_f32()))
+        m.ray_er_buf.push(AmbisonicBuffer.new(order, PART))
+        m.ray_er_dec.push(AmbisonicBinauralDecoder.new(order, .DualBand))
+        m.ray_mono = Vec.filled<f32>(PART, 0.0f32)
+        m.ray_out_l = Vec.filled<f32>(PART, 0.0f32)
+        m.ray_out_r = Vec.filled<f32>(PART, 0.0f32)
+    }
+    if m.ray_acoustics.is_empty() {
+        m.ray_acoustics.push(move res)
+    } else {
+        m.ray_acoustics[0u64] = move res
+    }
+}
+
+pub fn Mixer.has_ray_acoustics(m: Mixer) -> bool { !m.ray_acoustics.is_empty() }
+
+/// Mounts a zero-allocation `VoipSpatialMixer` inside `Mixer` (call once outside audio callback).
+pub fn Mixer.enable_voip(mut m: Mixer, order: AmbisonicOrder, max_seats: u64) {
+    if !m.voip.is_empty() { return }
+    let vm = VoipSpatialMixer.new(order, max_seats)
+    vm.enable_limiter = false // Master `Mixer.limiter` limits the unified speaker bus!
+    vm.set_listener(m.listener_pos, m.listener_forward, m.listener_right, m.listener_up)
+    m.voip.push(move vm)
+    m.voip_l = Vec.filled<f32>(PART, 0.0f32)
+    m.voip_r = Vec.filled<f32>(PART, 0.0f32)
+}
+
+pub fn Mixer.has_voip(m: Mixer) -> bool { !m.voip.is_empty() }
+
+pub fn Mixer.voip_set_seat_pose(mut m: Mixer, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) {
+    if m.voip.is_empty() { m.enable_voip(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    m.voip[0u64].set_seat_pose(seat_id, world_pos, gain, muted)
+}
+
+pub fn Mixer.voip_set_seat_ray_acoustics(mut m: Mixer, seat_id: u16, res: pe_audio.RayAcousticsResult) {
+    if m.voip.is_empty() { m.enable_voip(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    m.voip[0u64].set_seat_ray_acoustics(seat_id, res)
+}
+
+/// Zero-allocation submission of decoded 48 kHz mono VOIP PCM into the mounted `VoipSpatialMixer` ring.
+pub fn Mixer.voip_submit_seat_pcm(mut m: Mixer, seat_id: u16, pcm: [f32]) {
+    if m.voip.is_empty() { m.enable_voip(.First, VOIP_MIX_DEFAULT_MAX_SEATS) }
+    m.voip[0u64].enqueue_seat_pcm(seat_id, pcm)
+}
+
+/// Applies a sideband `SpatialSync` batch from `Conductor` / game thread before `render` / `Booth.mix`.
+pub fn Mixer.apply_spatial_sync(mut m: Mixer, move sync: SpatialSync) {
+    if sync.spatial_mode is .Some(mode) {
+        m.set_spatial_mode(mode)
+    }
+    if sync.listener_pos is .Some(pos) {
+        m.listener_pos = pos
+    }
+    if sync.listener_frame is .Some((fwd, rgt, up)) {
+        m.set_listener_frame(fwd, rgt, up)
+    } else if sync.listener_pos is .Some(pos) && !m.voip.is_empty() {
+        m.voip[0u64].set_listener(pos, m.listener_forward, m.listener_right, m.listener_up)
+    }
+    if sync.voip_enable is .Some((order, max_seats)) {
+        m.enable_voip(order, max_seats)
+    }
+    if sync.ray_acoustics is .Some(res) {
+        m.set_ray_acoustics(move res)
+    }
+    for i in 0u64..sync.voip_poses.len() {
+        let u = sync.voip_poses[i]
+        m.voip_set_seat_pose(u.seat_id, u.world_pos, u.gain, u.muted)
+    }
+    for i in 0u64..sync.voip_acoustics.len() {
+        m.voip_set_seat_ray_acoustics(sync.voip_acoustics[i].seat_id, sync.voip_acoustics[i].result)
+    }
+    for i in 0u64..sync.voip_frames.len() {
+        m.voip_submit_seat_pcm(sync.voip_frames[i].seat_id, sync.voip_frames[i].pcm.view_of())
     }
 }
 
@@ -150,7 +334,12 @@ pub fn Mixer.new(rate: f64, reverb: f32) -> Mixer {
         to_room: Sides.new(PART), to_zone: Sides.new(PART), mix: Sides.new(PART), own: Sides.new(PART)
         peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
         spatial_mode: .Legacy, ambi_buses: Vec.new<AmbisonicsBus>()
+        listener_pos: [0.0f32, 0.0f32, 0.0f32]
         listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
+        ray_er: Vec.new<AmbisonicEarlyReflectionRenderer>(), ray_er_buf: Vec.new<AmbisonicBuffer>()
+        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_audio.RayAcousticsResult>()
+        ray_mono: Vec.new<f32>(), ray_out_l: Vec.new<f32>(), ray_out_r: Vec.new<f32>()
+        voip: Vec.new<VoipSpatialMixer>(), voip_l: Vec.new<f32>(), voip_r: Vec.new<f32>()
     }
 }
 
@@ -169,7 +358,12 @@ pub fn Mixer.dormant(rate: f64) -> Mixer {
         to_room: Sides.new(0u64), to_zone: Sides.new(0u64), mix: Sides.new(0u64), own: Sides.new(0u64)
         peak: 0.0f32, loudest: 0.0f32, ended: Vec.new<u64>(), late: 0u64
         spatial_mode: .Legacy, ambi_buses: Vec.new<AmbisonicsBus>()
+        listener_pos: [0.0f32, 0.0f32, 0.0f32]
         listener_forward: [0.0f32, 0.0f32, -1.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32], listener_up: [0.0f32, 1.0f32, 0.0f32]
+        ray_er: Vec.new<AmbisonicEarlyReflectionRenderer>(), ray_er_buf: Vec.new<AmbisonicBuffer>()
+        ray_er_dec: Vec.new<AmbisonicBinauralDecoder>(), ray_acoustics: Vec.new<pe_audio.RayAcousticsResult>()
+        ray_mono: Vec.new<f32>(), ray_out_l: Vec.new<f32>(), ray_out_r: Vec.new<f32>()
+        voip: Vec.new<VoipSpatialMixer>(), voip_l: Vec.new<f32>(), voip_r: Vec.new<f32>()
     }
 }
 
@@ -404,6 +598,62 @@ priv fn Mixer.next_part(mut m: Mixer, mut guest: [Mixer]) {
             m.mix.right[i] = m.mix.right[i] + r + pr
         }
     }
+    // Live RayAcoustics -> AmbisonicEarlyReflectionRenderer -> Binaural HRTF decode (ZERO allocs!)
+    if !m.ray_acoustics.is_empty() && !m.ray_er.is_empty() {
+        let ray_energy = 0.0f32
+        for i in 0u64..PART {
+            // Feed dry world effects (bus 2) + dialogue (bus 3) into the geometric ray-acoustics ER renderer
+            let el = m.lanes.left[PART * 2u64 + i] + m.lanes.left[PART * 3u64 + i]
+            let er = m.lanes.right[PART * 2u64 + i] + m.lanes.right[PART * 3u64 + i]
+            let mono = (el + er) * 0.5f32
+            m.ray_mono[i] = mono
+            ray_energy += mono * mono
+        }
+        m.ray_er_buf[0u64].clear()
+        m.ray_er[0u64].process_into_ambisonics(
+            m.ray_mono.view_of()[0u64..PART],
+            m.ray_acoustics[0u64],
+            m.listener_forward,
+            m.listener_right,
+            m.listener_up,
+            mut m.ray_er_buf[0u64],
+        )
+        m.ray_er_dec[0u64].decode_block(
+            m.ray_er_buf[0u64],
+            mut m.ray_out_l.items.slice_mut(0u64, PART),
+            mut m.ray_out_r.items.slice_mut(0u64, PART),
+        )
+        let wet_send = pe_math.f32_clamp(m.ray_acoustics[0u64].rt60.wet_gain, 0.0f32, 1.0f32)
+        let occ_dry = if m.ray_acoustics[0u64].direct_visible { 1.0f32 } else { 0.35f32 }
+        for i in 0u64..PART {
+            let rl = m.ray_out_l[i]
+            let rr = m.ray_out_r[i]
+            // Modulate world dry mix by occlusion visibility + add Ambisonic early reflections
+            m.mix.left[i] = m.mix.left[i] * occ_dry + rl * 0.55f32
+            m.mix.right[i] = m.mix.right[i] * occ_dry + rr * 0.55f32
+            if ray_energy > 1.0e-12f32 && wet_send > 1.0e-4f32 {
+                m.to_room.left[i] = m.to_room.left[i] + m.ray_mono[i] * wet_send * 0.35f32
+                m.to_room.right[i] = m.to_room.right[i] + m.ray_mono[i] * wet_send * 0.35f32
+            }
+        }
+    }
+    // Live 48 kHz Spatial VOIP Mixer (ZERO heap allocations on audio callback!)
+    if !m.voip.is_empty() {
+        for i in 0u64..PART {
+            m.voip_l[i] = 0.0f32
+            m.voip_r[i] = 0.0f32
+        }
+        if m.voip[0u64].mix_add_block(
+            PART,
+            mut m.voip_l.items.slice_mut(0u64, PART),
+            mut m.voip_r.items.slice_mut(0u64, PART),
+        ) {
+            for i in 0u64..PART {
+                m.mix.left[i] = m.mix.left[i] + m.voip_l[i]
+                m.mix.right[i] = m.mix.right[i] + m.voip_r[i]
+            }
+        }
+    }
     m.room[0u64].run(mut m.to_room.left.items.slice_mut(0u64, PART), mut m.to_room.right.items.slice_mut(0u64, PART))
     let in_zone = !m.zones.is_empty()
     if in_zone { m.zones[0u64].run(mut m.to_zone.left.items.slice_mut(0u64, PART), mut m.to_zone.right.items.slice_mut(0u64, PART)) }
@@ -466,4 +716,124 @@ fn Mixer.packet(mut m: Mixer, mut out: [f32], channels: u64, taps: bool, mut gue
             out[f * channels + c] = if channels == 1u64 { (l + r) * 0.5f32 } else if c == 0u64 { l } else if c == 1u64 { r } else { 0.0f32 }
         }
     }
+}
+
+test "w12_wire_6_mixer_ambisonics_ray_acoustics_and_booth_voip_zero_alloc_pcm_delta" {
+    // 1. Compare Mixer PCM in .Legacy vs .AmbisonicsSoa vs .AmbisonicsSoa + live RayAcoustics!
+    let make_placed_mixer = |mode: SpatialMode| -> Mixer {
+        let m = Mixer.new(48000.0f64, 0.0f32)
+        m.exact = true
+        m.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+        m.set_spatial_mode(mode)
+        m.set_listener_pose(
+            [0.0f32, 1.7f32, 0.0f32],
+            [0.0f32, 0.0f32, -1.0f32],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+        )
+        let v = Voice.at_direction(1u64, .Effects, [-0.894427f32, 0.0f32, -0.447214f32], 18000.0f32)
+        v.gain = Param.new(0.6f32)
+        let s = Source.new(Origin.Tone { wave: .Sine }, 0u64)
+        s.hz = [660.0f32, 660.0f32]
+        s.level = 0.7f32
+        v.sources.push(move s)
+        m.start(move v)
+        m
+    }
+
+    let m_legacy = make_placed_mixer(.Legacy)
+    let m_ambi = make_placed_mixer(.AmbisonicsSoa)
+    let m_ray = make_placed_mixer(.AmbisonicsSoa)
+
+    // Build concrete room RayAcousticsResult with real early reflection taps
+    let sc = pe_audio.AcousticScene.new()
+    let conc = sc.material_index(.Concrete)
+    let _ = sc.add_room_box([-6.0f32, 0.0f32, -6.0f32], [6.0f32, 4.0f32, 6.0f32], conc, conc, [conc, conc, conc, conc])
+    let bvh = sc.build_bvh()
+    let ray_res = pe_audio.trace_acoustic_probe(
+        bvh,
+        [-2.0f32, 1.7f32, -1.0f32],
+        [0.0f32, 1.7f32, 0.0f32],
+        pe_audio.AcousticProbeConfig.default(),
+    )
+    m_ray.set_ray_acoustics(clone_ray_acoustics_result(ray_res))
+    assert m_ray.has_ray_acoustics()
+
+    let frames = 1024u64
+    let pcm_leg = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let pcm_amb = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let pcm_ray = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    m_legacy.render(mut pcm_leg.view_of_mut(), 2u64)
+    m_ambi.render(mut pcm_amb.view_of_mut(), 2u64)
+    m_ray.render(mut pcm_ray.view_of_mut(), 2u64)
+
+    let diff_leg_amb = 0.0f64
+    let diff_amb_ray = 0.0f64
+    let e_amb_l = 0.0f64
+    let e_amb_r = 0.0f64
+    let e_ray = 0.0f64
+    for i in 0u64..frames {
+        let ll = pcm_leg[2u64 * i]; let lr = pcm_leg[2u64 * i + 1u64]
+        let al = pcm_amb[2u64 * i]; let ar = pcm_amb[2u64 * i + 1u64]
+        let rl = pcm_ray[2u64 * i]; let rr = pcm_ray[2u64 * i + 1u64]
+        assert std.f32.is_finite(al) && std.f32.is_finite(ar)
+        assert std.f32.is_finite(rl) && std.f32.is_finite(rr)
+        diff_leg_amb += std.f64.abs((al - ll).to_f64()) + std.f64.abs((ar - lr).to_f64())
+        diff_amb_ray += std.f64.abs((rl - al).to_f64()) + std.f64.abs((rr - ar).to_f64())
+        e_amb_l += (al * al).to_f64()
+        e_amb_r += (ar * ar).to_f64()
+        e_ray += (rl * rl + rr * rr).to_f64()
+    }
+    assert e_amb_l > 0.1f64 && e_amb_l > e_amb_r * 1.15f64
+    assert e_ray > 0.1f64
+    assert diff_leg_amb > 1.0f64
+    assert diff_amb_ray > 0.05f64
+
+    // Deterministic repeatability check for RayAcoustics + Ambisonics mixer
+    let m_ray2 = make_placed_mixer(.AmbisonicsSoa)
+    m_ray2.set_ray_acoustics(clone_ray_acoustics_result(ray_res))
+    let pcm_ray2 = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    m_ray2.render(mut pcm_ray2.view_of_mut(), 2u64)
+    for i in 0u64..(frames * 2u64) {
+        assert pcm_ray[i] == pcm_ray2[i]
+    }
+
+    // 2. Mount VoipSpatialMixer inside Booth -> ZERO heap allocations during Booth.mix() + >4x lateral separation!
+    let bm = Mixer.new(48000.0f64, 0.0f32)
+    bm.exact = true
+    bm.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+    let booth = Booth.new(move bm)
+    booth.enable_voip(.Second, 8u64)
+    booth.mixer.voip_set_seat_pose(2u16, [-2.0f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let dry_ac = VoipAcousticParams.clear_line_of_sight()
+    dry_ac.wet_send = 0.0f32
+    booth.mixer.voip[0u64].set_seat_acoustics(2u16, dry_ac)
+
+    let voice_960 = Vec.filled<f32>(VOIP_MIX_FRAME, 0.0f32)
+    for i in 0u64..VOIP_MIX_FRAME {
+        let t = i.to_f32() / 48000.0f32
+        voice_960[i] = 0.35f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 900.0f32 * t)
+            + 0.25f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 2100.0f32 * t)
+    }
+    booth.submit_voip_pcm(2u16, voice_960.view_of())
+    booth.submit_voip_pcm(2u16, voice_960.view_of())
+
+    // Prime 1 part, then verify strict ZERO heap allocations on steady-state Booth.mix()!
+    booth.mix()
+    let allocs_before = std.perf.heap_allocs()
+    let vl = 0.0f64
+    let vr = 0.0f64
+    for _ in 0u64..10u64 {
+        booth.mix()
+        for f in 0u64..PART {
+            let l = booth.part[2u64 * f]
+            let r = booth.part[2u64 * f + 1u64]
+            assert std.f32.is_finite(l) && std.f32.is_finite(r)
+            vl += (l * l).to_f64()
+            vr += (r * r).to_f64()
+        }
+    }
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    assert allocs_delta == 0u64
+    assert vl > 0.5f64 && vl > vr * 4.0f64
 }

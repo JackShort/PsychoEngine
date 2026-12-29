@@ -1,5 +1,8 @@
 // The independent browser replica. This module is included only in network
 // games and local developer listeners. Peers submit intent, never state.
+import {WebRtcDataChannelClient,BrowserSpatialVoip} from './webrtc_voip.mjs'
+export {WebRtcDataChannelClient,BrowserSpatialVoip}
+
 let playerBindings
 async function loadPlayerBindings(override=null){
   if(override)return override
@@ -128,21 +131,38 @@ export const canonicalJson=value=>query('canonical',value)
 export const computeHotPatchDigest=patch=>query('digest',patch)
 export const verifyHotPatchDigest=patch=>JSON.parse(query('verify',patch))
 
-// Projected prediction, collision displacement, correction and smoothing run
-// inside the engine. A cast uses the Game's read-only collision interface.
+function normalizeGameHandle(value){
+  if(typeof value==='bigint')return value>0n?value.toString():null
+  if(typeof value==='number'&&Number.isSafeInteger(value)&&value>0)return value
+  if(typeof value==='string'&&/^[1-9][0-9]*$/.test(value))return value
+  return null
+}
+
+// Projected prediction, collision displacement, full deterministic world rollback,
+// correction and smoothing run inside the engine. A cast uses the Game's read-only
+// collision interface; opt-in `fullRollback` attaches `gameHandle` for `WorldRollbackPredictor`.
 export class ProjectedPredictor {
   #model
   #collider
   #step
-  constructor({game,collider,stepFn,...settings}={}){
+  #fullRollback=false
+  #gameHandle=null
+  constructor({game,collider,stepFn,fullRollback=false,gameHandle=null,...settings}={}){
     const move=game?.predictMove??game?.predict_move
     this.#collider=typeof collider==='function'?collider
       :typeof collider?.predictMove==='function'?r=>collider.predictMove(r)
       :typeof move==='function'?r=>move.call(game,JSON.stringify(r)):null
     this.#step=typeof stepFn==='function'?stepFn:null
-    this.#model=new networkPlayer.NetPredict(JSON.stringify({
-      ...settings,hasCollider:!!this.#collider,custom:!!this.#step
-    }))
+    this.#fullRollback=Boolean(fullRollback)
+    this.#gameHandle=normalizeGameHandle(gameHandle??game?.handle??game?._handle)
+    const config={
+      ...settings,
+      fullRollback:this.#fullRollback,
+      hasCollider:!!this.#collider,
+      custom:!!this.#step
+    }
+    if(this.#gameHandle!=null)config.gameHandle=this.#gameHandle
+    this.#model=new networkPlayer.NetPredict(JSON.stringify(config))
   }
   #call(op,data=null){
     let out=JSON.parse(this.#model.command(op,JSON.stringify(data)))
@@ -161,6 +181,16 @@ export class ProjectedPredictor {
     }
     return out
   }
+  get fullRollback(){return this.#fullRollback}
+  get gameHandle(){return this.#gameHandle}
+  attachGame(gameOrHandle,entityId=null){
+    const h=normalizeGameHandle(gameOrHandle?.handle??gameOrHandle?._handle??gameOrHandle)
+    if(h==null)return null
+    this.#gameHandle=h
+    const payload={gameHandle:h}
+    if(entityId)payload.entityId=entityId
+    return this.#call('attach',payload)
+  }
   get entityId(){return this.#call('entity')}
   set entityId(id){this.#call('assign',id||null)}
   get initialized(){return this.#call('ready')}
@@ -169,10 +199,44 @@ export class ProjectedPredictor {
   get pendingBuffer(){return this.#call('pending')}
   get telemetry(){return this.#call('telemetry')}
   pendingFrom(seq){return this.#call('since',{seq})}
-  reset(pose,ack=0,{preserveVisualOffset:preserve=false}={}){return this.#call('reset',{pose,ack,preserve})}
-  recordInput(seq,tick,input,dt){return this.#call('predict',{seq,tick,input:input??{},dt})}
-  reconcile(pose,ack,{force=false}={}){return this.#call('reconcile',{pose,ack,force})}
-  stepSmoothing(dt){return this.#call('smooth',{dt})}
+  reset(pose,ack=0,{preserveVisualOffset:preserve=false}={}){
+    if(this.#fullRollback&&this.#gameHandle!=null)return this.#call('reset',{gameHandle:this.#gameHandle,pose,ack,preserve})
+    return this.#call('reset',{pose,ack,preserve})
+  }
+  recordInput(seq,tick,input,dt){
+    const payload={seq,tick,input:input??{},dt}
+    if(this.#fullRollback&&this.#gameHandle!=null)payload.gameHandle=this.#gameHandle
+    return this.#call('predict',payload)
+  }
+  rollbackReconcile({tick=0,ackTick,ack=0,ackSeq,digest='',serverDigest,pose=null,poses=null,authoritativePoses=null,remoteCommands=null,serverHandle=null}={}){
+    const payload={
+      tick:ackTick??tick??0,
+      ackTick:ackTick??tick??0,
+      ack:ackSeq??ack??0,
+      ackSeq:ackSeq??ack??0
+    }
+    const dig=serverDigest??digest
+    if(dig)payload.serverDigest=dig
+    if(pose)payload.pose=pose
+    if(poses)payload.poses=poses
+    if(authoritativePoses)payload.authoritativePoses=authoritativePoses
+    if(Array.isArray(remoteCommands)&&remoteCommands.length>0)payload.remoteCommands=remoteCommands
+    const srvH=normalizeGameHandle(serverHandle)
+    if(srvH!=null)payload.serverHandle=srvH
+    if(this.#gameHandle!=null)payload.gameHandle=this.#gameHandle
+    return this.#call('reconcile',payload)
+  }
+  reconcile(pose,ack,{force=false,tick=0,ackTick,digest='',serverDigest,poses=null,authoritativePoses=null,remoteCommands=null,serverHandle=null}={}){
+    if(this.#fullRollback){
+      return this.rollbackReconcile({tick,ackTick,ack,ackSeq:ack,digest,serverDigest,pose,poses,authoritativePoses,remoteCommands,serverHandle})
+    }
+    return this.#call('reconcile',{pose,ack,force})
+  }
+  stepSmoothing(dt){
+    const payload={dt}
+    if(this.#fullRollback&&this.#gameHandle!=null)payload.gameHandle=this.#gameHandle
+    return this.#call('smooth',payload)
+  }
   visualPose(){return this.#call('visual')}
   free(){this.#model.free()}
 }
@@ -773,6 +837,9 @@ export class NetworkPeer{
   #projectedDigest=''
   #projectedEnded=false
   #predictor=null
+  #fullRollback=false
+  #rtc=null
+  #voip=null
   #localSeq=1
   #handoffInFlight=false
   #session=new networkPlayer.NetSession()
@@ -878,7 +945,22 @@ export class NetworkPeer{
     peer.#scene=scene
     peer.#controllers=Boolean(peer.#scene.game?.play)
     peer.#localSeq=plan.local
-    if(plan.predict)peer.#predictor=new ProjectedPredictor({game:peer.game,...(options?.prediction||{}),entityId:plan.owned})
+    const fullRollback=Boolean(options?.fullRollback??options?.prediction?.fullRollback)
+    peer.#fullRollback=fullRollback
+    const gameHandle=normalizeGameHandle(peer.game?.handle??peer.game?._handle)
+    if(fullRollback){
+      const cfg={fullRollback:true}
+      if(gameHandle!=null)cfg.gameHandle=gameHandle
+      if(plan.owned)cfg.entityId=plan.owned
+      if(options?.prediction?.rollback)cfg.rollback=options.prediction.rollback
+      peer.#call('configure',cfg)
+    }
+    if(plan.predict)peer.#predictor=new ProjectedPredictor({
+      game:peer.game,
+      fullRollback,
+      ...(options?.prediction||{}),
+      entityId:plan.owned
+    })
     peer.roster=null
     peer.ready=false
     peer.onroster=null
@@ -937,6 +1019,11 @@ export class NetworkPeer{
   }
   #onPush(snapshot){
     if(this.#closed)return
+    const rtcOp=snapshot?.op||snapshot?.type
+    if(typeof rtcOp==='string'&&rtcOp.startsWith('rtc.')){
+      this.#rtc?.handleSignal(snapshot)?.catch(()=>{})
+      return
+    }
     const action=room('push',{info:snapshot,context:this.#membership()})
     if(action==='ignore')return
     if(action==='migrate'){
@@ -990,6 +1077,47 @@ export class NetworkPeer{
     const rows=this.#call('entities')
     for(const row of rows)if(row.pieces)row.pieces=asPieces(row.pieces)
     return rows
+  }
+  get fullRollback(){return this.#fullRollback}
+  get rtc(){return this.#rtc}
+  get voip(){return this.#voip}
+  connectWebRtc(options={}){
+    if(this.#closed)throw Error('Network peer closed')
+    if(this.#rtc)return this.#rtc
+    const dg=this.#transport?.datagramInfo??null
+    this.#rtc=new WebRtcDataChannelClient({
+      localSeat:this.seat??0,
+      signalingSend:msg=>{this.#transport?.exchange?.(msg)?.catch(()=>{})},
+      webTransportUrl:options.webTransportUrl??dg?.url??null,
+      webTransportCertHashes:options.webTransportCertHashes??dg?.hashes??null,
+      onChannelMessage:(remoteSeat,label,bytes)=>{
+        if(label==='voip-opus')this.#voip?.receiveVoipPacket(bytes)
+        options.onChannelMessage?.(remoteSeat,label,bytes)
+      },
+      onDatagram:bytes=>{
+        if(bytes?.byteLength>=16&&bytes[0]===0x56&&bytes[1]===0x4f&&bytes[2]===0x49&&bytes[3]===0x50){
+          this.#voip?.receiveVoipPacket(bytes)
+        }
+        options.onDatagram?.(bytes)
+      },
+      ...options
+    })
+    this.#transport?.exchange?.({op:'rtc.ice_servers'})
+      ?.then(res=>{if(res&&this.#rtc)return this.#rtc.handleSignal(res)})
+      ?.catch(()=>{})
+    return this.#rtc
+  }
+  startVoip(options={}){
+    if(this.#closed)throw Error('Network peer closed')
+    const rtc=this.#rtc??this.connectWebRtc(options.rtc||{})
+    if(!this.#voip){
+      this.#voip=new BrowserSpatialVoip({
+        localSeat:this.seat??0,
+        onEncodedPacket:pkt=>rtc.broadcastVoip(pkt),
+        ...options
+      })
+    }
+    return this.#voip
   }
   get prediction(){
     return this.#predictor
@@ -1257,11 +1385,32 @@ export class NetworkPeer{
     for(const row of update.events)this.events.push(row)
     for(const patch of snapshot.hotpatches??[])this.#handleHotPatch(patch)
     this.#activateDueHotPatches(update.tick)
-    if(update.owned&&!predictor.entityId)predictor.entityId=update.owned
+    if(update.owned&&predictor&&!predictor.entityId)predictor.entityId=update.owned
     const motion=update.motion
-    if(motion){
+    if(predictor?.fullRollback){
+      predictor.rollbackReconcile({
+        ackTick:update.tick,
+        ackSeq:update.ack,
+        serverDigest:update.digest,
+        pose:motion?.actor??null,
+        poses:snapshot.poses??null,
+        remoteCommands:snapshot.remoteCommands??null
+      })
+    }else if(motion){
       if(motion.reset)predictor.reset(motion.actor,update.ack,{preserveVisualOffset:motion.preserve})
       else predictor.reconcile(motion.actor,update.ack,{force:motion.force})
+    }else if(this.#fullRollback){
+      const gh=normalizeGameHandle(this.game?.handle??this.game?._handle)
+      if(gh!=null){
+        this.#call('rollback_reconcile',{
+          gameHandle:gh,
+          ackTick:update.tick,
+          ackSeq:update.ack,
+          serverDigest:update.digest,
+          ...(snapshot.poses?{poses:snapshot.poses}:{}),
+          ...(snapshot.remoteCommands?{remoteCommands:snapshot.remoteCommands}:{})
+        })
+      }
     }
     this.#revision++
   }
@@ -1442,6 +1591,10 @@ export class NetworkPeer{
     this.#closed=true
     this.onupdate=null
     this.onroster=null
+    this.#voip?.stop()
+    this.#voip=null
+    this.#rtc?.close()
+    this.#rtc=null
     this.#transport?.close?.()
     this.#view?.close()
     this.#predictor?.free()

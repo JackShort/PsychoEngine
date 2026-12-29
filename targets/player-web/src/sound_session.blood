@@ -256,7 +256,8 @@ pub fn WebSoundBank.clip_info_json(mut b: WebSoundBank, id: str) -> Result<str, 
 }
 
 /// Feeds a tick's events, listener `Ear`, and named sounds from a live `WebGameSession` directly
-/// into `packages/sound` (`Conductor` + `Mixer`).
+/// into `packages/sound` (`Conductor` + `Mixer`), flushing live 3D listener basis, `SpatialMode`,
+/// `RayAcousticsResult`, and VOIP updates cleanly.
 pub fn WebSoundBank.feed_tick(
     mut b: WebSoundBank,
     tick: u32,
@@ -271,6 +272,68 @@ pub fn WebSoundBank.feed_tick(
     b.conductor.set_named(move named)
     b.conductor.state(tick, scene, news, jumped)
     let _ = b.mixer.obey(mut b.conductor.orders)
+    if !b.conductor.spatial_sync.is_empty() {
+        b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+    }
+}
+
+/// Switches opt-in spatialization mode on the live `WebSoundBank` mixer.
+pub fn WebSoundBank.set_spatial_mode(mut b: WebSoundBank, mode: sound.SpatialMode) {
+    b.ensure_live()
+    b.conductor.set_spatial_mode(mode)
+    b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+}
+
+/// Feeds a live `pe_audio.RayAcousticsResult` directly into `WebSoundBank`'s Ambisonics mixer.
+pub fn WebSoundBank.set_ray_acoustics(mut b: WebSoundBank, move res: pe_audio.RayAcousticsResult) {
+    b.ensure_live()
+    b.conductor.set_ray_acoustics(move res)
+    b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+}
+
+/// Feeds `pe_audio.SimState.audio.ray_acoustics` (`RayAcousticsProbeState`) into `WebSoundBank`.
+pub fn WebSoundBank.set_ray_acoustics_probe(mut b: WebSoundBank, probe: pe_audio.RayAcousticsProbeState) {
+    b.ensure_live()
+    b.conductor.set_ray_acoustics_probe(probe)
+    b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+}
+
+/// Synchronizes live `pe_audio.SimState.audio.ray_acoustics` directly from `WebPluginSet` into `WebSoundBank`.
+pub fn WebSoundBank.sync_from_plugins(mut b: WebSoundBank, plugins: WebPluginSet) -> bool {
+    if plugins.slots.is_empty() { return false }
+    if plugins.slots[0u64].audio is .Some(acow) {
+        let av: view pe_audio.SimState = acow.view()
+        if av.audio.ray_acoustics is .Some(ra_cow) {
+            let rv: view pe_audio.RayAcousticsProbeState = ra_cow.view()
+            b.set_ray_acoustics_probe(rv)
+            return true
+        }
+    }
+    false
+}
+
+/// Mounts the zero-allocation 48 kHz `VoipSpatialMixer` inside `WebSoundBank.mixer`.
+pub fn WebSoundBank.enable_voip(mut b: WebSoundBank, order: sound.AmbisonicOrder, max_seats: u64) {
+    b.ensure_live()
+    b.mixer.enable_voip(order, max_seats)
+}
+
+/// Updates a remote VOIP seat's 3D world position, gain, and mute state in `WebSoundBank.mixer`.
+pub fn WebSoundBank.set_voip_seat_pose(mut b: WebSoundBank, seat_id: u16, world_pos: [f32; 3], gain: f32, muted: bool) {
+    b.ensure_live()
+    b.mixer.voip_set_seat_pose(seat_id, world_pos, gain, muted)
+}
+
+/// Applies ray-traced acoustics to a remote VOIP seat in `WebSoundBank.mixer`.
+pub fn WebSoundBank.set_voip_seat_ray_acoustics(mut b: WebSoundBank, seat_id: u16, res: pe_audio.RayAcousticsResult) {
+    b.ensure_live()
+    b.mixer.voip_set_seat_ray_acoustics(seat_id, res)
+}
+
+/// Submits a decoded 48 kHz mono voice PCM frame into `WebSoundBank.mixer`'s `VoipSpatialMixer` (0 allocs!).
+pub fn WebSoundBank.submit_voip_pcm_960(mut b: WebSoundBank, seat_id: u16, pcm: [f32]) {
+    b.ensure_live()
+    b.mixer.voip_submit_seat_pcm(seat_id, pcm)
 }
 
 /// Renders `frames` of interleaved stereo 48 kHz `f32` PCM (`frames * 2` floats) from `packages/sound.Mixer`.
@@ -412,4 +475,52 @@ pub fn WebSoundProbe.measure(mut p: WebSoundProbe, game: world.Arcade, tick: u32
 
 pub fn WebSoundProbe.measure_events(mut p: WebSoundProbe, game: world.Arcade, tick: u32, text: str) -> Result<str, str> {
     p.cues.measure(mut p.probe, p.bank, game, tick, text)
+}
+
+test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
+    let cfg = r##"{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":480,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+    let .Ok(bank_leg) = WebSoundBank.open(cfg) else { assert false; return }
+    let .Ok(bank_amb) = WebSoundBank.open(cfg) else { assert false; return }
+
+    bank_amb.set_spatial_mode(.AmbisonicsSoa)
+    let sc = pe_audio.AcousticScene.new()
+    let conc = sc.material_index(.Concrete)
+    let _ = sc.add_room_box([-6.0f32, 0.0f32, -6.0f32], [6.0f32, 4.0f32, 6.0f32], conc, conc, [conc, conc, conc, conc])
+    let bvh = sc.build_bvh()
+    let ray_res = pe_audio.trace_acoustic_probe(
+        bvh,
+        [3.0f32, 1.7f32, 0.0f32],
+        [0.0f32, 1.7f32, 0.0f32],
+        pe_audio.AcousticProbeConfig.default(),
+    )
+    let probe = pe_audio.RayAcousticsProbeState.from_result(
+        1u32, 1u64, 1u64, 12u64, "web-hall", [3.0f32, 1.7f32, 0.0f32], [0.0f32, 1.7f32, 0.0f32], move ray_res,
+    )
+    bank_amb.set_ray_acoustics_probe(probe)
+    bank_amb.enable_voip(.Second, 8u64)
+    bank_amb.set_voip_seat_pose(3u16, [-2.5f32, 0.0f32, 0.0f32], 1.0f32, false)
+    let voice = Vec.filled<f32>(960u64, 0.0f32)
+    for i in 0u64..960u64 {
+        voice[i] = 0.4f32 * std.f32.sin(6.2831853f32 * 300.0f32 * i.to_f32() / 48000.0f32)
+    }
+    bank_amb.submit_voip_pcm_960(3u16, voice.view_of())
+
+    let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
+    let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
+    let news = [sound.SoundNews { tick: 1i64, kind: "sound", detail: "{\"cue\":\"ping\",\"at\":[3.0,1.7,0.0]}" }]
+    bank_leg.feed_tick(1u32, scene, news, Vec.new<sound.NamedSound>(), false)
+    bank_amb.feed_tick(1u32, scene, news, Vec.new<sound.NamedSound>(), false)
+
+    let pcm_leg = bank_leg.render_stereo(1024u64)
+    let pcm_amb = bank_amb.render_stereo(1024u64)
+    assert pcm_leg.len() == 2048u64 && pcm_amb.len() == 2048u64
+
+    let energy_amb: f64 = 0.0
+    let diff: f64 = 0.0
+    for i in 0u64..2048u64 {
+        assert std.f32.is_finite(pcm_leg[i]) && std.f32.is_finite(pcm_amb[i])
+        energy_amb += (pcm_amb[i] * pcm_amb[i]).to_f64()
+        diff += std.f32.abs(pcm_leg[i] - pcm_amb[i]).to_f64()
+    }
+    assert energy_amb > 1.0 && diff > 1.0
 }
