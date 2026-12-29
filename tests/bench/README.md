@@ -30,6 +30,10 @@ python3 -B tests/bench/run.py --subsystems rendering --browser --rust-home /tmp/
 
 # 6. Run any individual subsystem suite standalone
 python3 -B tests/bench/suites/audio.py --only venom --quick --out target/bench-audio
+
+# 7. Run opt-in Frame-Budget & GPU Upload Attribution guardrails (24,265-entity / 1,000-moving-unit city)
+python3 -B tests/bench/run.py --guards --only venom --quick --out target/bench-frame-budget
+python3 -B tests/bench/run.py --subsystems frame_budget --only venom --quick --out target/bench-frame-budget
 ```
 
 > **Note on Node.js & Playwright:** `tests/bench/common.py` automatically discovers Node.js, Playwright (`NODE_LIB`), and Chromium (`CHROMIUM`) using the same paths as `scripts/with-env`, so commands work both directly and via `./scripts/with-env python3 -B tests/bench/run.py ...`.
@@ -96,6 +100,18 @@ python3 -B tests/bench/suites/audio.py --only venom --quick --out target/bench-a
 
 ---
 
+## Opt-In Frame-Budget & Guardrail Suites (`--guards` / `--subsystems frame_budget`)
+
+`--subsystems all` remains backward-compatible with the 15 charter subsystems above. Opt-in real-game guard suites catch GPU upload regressions, draw-prepare multi-core underutilization, and worker checkpoint tail-latency spikes:
+
+| # | Key | Guard Suite | Primary Metric | Measured Signals | Reused Drivers & Fixtures |
+| --: | --- | --- | --- | --- | --- |
+| 16 | `frame_budget` | Frame Budget & Upload Guards | `steady_moving_1k_upload_mib` (`MiB/f`) | Per-buffer `writeBuffer` byte attribution (`cold_frame0`, steady still/static-pan/1k-moving, sorted `top_upload_buffers`), `1T` vs `4T` live `draw()` CPU prepare (`prepare_1t_p50_ms`, `prepare_4t_p50_ms`, `multicore_speedup_x`, `helper_active_ratio`), and worker step `p50`/`p95`/`p99` + `checkpoint_spike_ratio` across 120-tick retention boundaries | `tests/e2e/linked_turn.py`, `tests/e2e/skinned_bend.py`, `tests/e2e/city-worker.mjs`, `suites/js/frame-budget-probe.mjs` |
+
+Each `frame_budget` sample writes a detailed per-buffer attribution breakdown to `<out>/frame_budget/guard-<engine>-<sample>.{json,md}` alongside the unified `report.{json,md}`.
+
+---
+
 ## Directory Layout
 
 ```text
@@ -120,9 +136,11 @@ tests/bench/
     ├── memory.py             # 13
     ├── multithreading.py     # 14
     ├── native_vs_wasm.py     # 15
+    ├── frame_budget.py       # 16 (opt-in --guards)
     └── js/                   # Reusable Node/Wasm drivers (single-engine & cross-engine)
         ├── assets_wasm.mjs
         ├── audio_wasm.mjs
+        ├── frame-budget-probe.mjs
         ├── gameplay_wasm.mjs
         ├── memory_wasm.mjs
         ├── particles_wasm.mjs

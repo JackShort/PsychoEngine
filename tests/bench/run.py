@@ -31,7 +31,7 @@ from common import (  # noqa: E402
     render_markdown,
     write_reports,
 )
-from suites import ALL_SUITES, select_suites  # noqa: E402
+from suites import ALL_SUITES, GUARD_SUITES, select_suites  # noqa: E402
 
 
 def print_list() -> None:
@@ -46,8 +46,22 @@ def print_list() -> None:
         )
         print(f"    Surfaces: {' | '.join(spec.surfaces)}")
         print(f"    Reuses:   {', '.join(spec.reuses)}")
+    if GUARD_SUITES:
+        print("-" * 98)
+        print("Opt-In Frame-Budget & Guardrail Suites (--guards or --subsystems frame_budget)")
+        print("-" * 98)
+        for spec in GUARD_SUITES:
+            print(
+                f"{spec.index:2d}  {spec.key:<15} {spec.name:<30} "
+                f"{spec.primary_metric:<30} {spec.primary_unit:<8}"
+            )
+            print(f"    Surfaces: {' | '.join(spec.surfaces)}")
+            print(f"    Reuses:   {', '.join(spec.reuses)}")
     print("=" * 98)
-    print("Select with: --subsystems all | --subsystems physics,audio,assets | --subsystems 1,2,9")
+    print(
+        "Select with: --subsystems all | --guards | --subsystems frame_budget | "
+        "--subsystems physics,audio,assets | --subsystems 1,2,9"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,8 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--subsystems",
-        default="all",
-        help="comma-separated subsystem keys or 1-based indices, or 'all' (default: all)",
+        default=None,
+        help="comma-separated subsystem keys or 1-based indices, 'all' (15 charter suites), or 'guards' (default: all)",
+    )
+    parser.add_argument(
+        "--guards",
+        action="store_true",
+        help="run opt-in frame-budget & upload-attribution guard suites (or append them to --subsystems)",
     )
     parser.add_argument(
         "--only",
@@ -187,7 +206,10 @@ def main(argv: List[str] | None = None) -> int:
         return 0
 
     try:
-        selected = select_suites(args.subsystems)
+        if args.guards and args.subsystems is None:
+            selected = select_suites("guards")
+        else:
+            selected = select_suites(args.subsystems or "all", include_guards=args.guards)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -242,8 +264,9 @@ def main(argv: List[str] | None = None) -> int:
 
     results: List[Dict[str, Any]] = []
     started = time.perf_counter()
+    total_suites = max(15, max((s.index for s in selected), default=15))
     for spec in selected:
-        print(f"[bench] -> [{spec.index:02d}/15] {spec.name} ({spec.key}) ...", flush=True)
+        print(f"[bench] -> [{spec.index:02d}/{total_suites:02d}] {spec.name} ({spec.key}) ...", flush=True)
         row = execute_subsystem(ctx, spec)
         results.append(row)
 
@@ -256,7 +279,7 @@ def main(argv: List[str] | None = None) -> int:
         v_s = f"{v_p50:.3f}{unit}" if v_p50 is not None else "—"
         d_s = f"{delta:+.2f}%" if delta is not None else "—"
         print(
-            f"[bench] <- [{spec.index:02d}/15] {spec.key:<15} rust={r_s:<14} venom={v_s:<14} "
+            f"[bench] <- [{spec.index:02d}/{total_suites:02d}] {spec.key:<15} rust={r_s:<14} venom={v_s:<14} "
             f"diff={d_s:<9} status={row['status']}",
             flush=True,
         )

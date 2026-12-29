@@ -1,0 +1,663 @@
+/// Per-buffer GPU upload byte attribution & dense-scene steady-frame guardrails.
+///
+/// Walks `pe_gpu_abi.CommandStream` directly (`OP_CREATE_BUFFER`, `OP_DESTROY_RESOURCE`,
+/// `OP_WRITE_BUFFER`, `OP_WRITE_TEXTURE`, `OP_WIDE_WRITE_TEXTURE`) to produce exact
+/// per-buffer-label write counts and byte totals with zero invasive renderer hooks.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Reusable CommandStream Upload Attribution Walker
+// ---------------------------------------------------------------------------
+
+priv struct BufferUploadStats {
+    pub label: str
+    pub write_count: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub zero_offset_bytes: u64 = 0u64
+}
+
+priv struct UploadBreakdown {
+    pub buffers: pe_codec.SortedMap<BufferUploadStats>
+    pub total_writes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub texture_writes: u64 = 0u64
+    pub texture_bytes: u64 = 0u64
+    pub buffers_created: u64 = 0u64
+    pub buffers_destroyed: u64 = 0u64
+    pub payload_bytes: u64 = 0u64
+    pub cmd_words: u64 = 0u64
+}
+
+priv fn buf_id_key(id: u32) -> str { "${id}" }
+
+priv fn stream_payload_str(stream: pe_gpu_abi.CommandStream, off: u64, len: u64) -> str {
+    if len == 0u64 || off + len > stream.payload.len() { return "" }
+    std.text.from_utf8_lossy(stream.payload.items.slice(off, off + len))
+}
+
+priv fn assert_budget(ok: bool, diag: str) needs { std.test.Asserts } {
+    if !ok { assert diag == "" }
+}
+
+/// Walks `stream` and attributes every `OP_WRITE_BUFFER` upload to the buffer label
+/// recorded by `OP_CREATE_BUFFER`, updating persistent `labels` (`buffer_id -> label`)
+/// across frames so buffers created during setup or earlier frames resolve cleanly.
+priv fn attribute_uploads(
+    stream: pe_gpu_abi.CommandStream,
+    mut labels: pe_codec.SortedMap<str>,
+) -> UploadBreakdown {
+    let out = UploadBreakdown {
+        buffers: pe_codec.SortedMap.new<BufferUploadStats>()
+        payload_bytes: stream.payload.len()
+        cmd_words: stream.cmds.len()
+    }
+    let cmds = stream.cmds.view_of()
+    let at: u64 = 0u64
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 || at + words > cmds.len() { break }
+
+        if op == pe_gpu_abi.OP_CREATE_BUFFER && words >= 6u64 {
+            let id = cmds[at + 1u64]
+            let raw = stream_payload_str(stream, cmds[at + 4u64].to_u64(), cmds[at + 5u64].to_u64())
+            let label = if raw.is_empty() { "<unlabeled>".clone() } else { move raw }
+            let _ = labels.insert(buf_id_key(id), move label)
+            out.buffers_created += 1u64
+        } else if op == pe_gpu_abi.OP_DESTROY_RESOURCE && words >= 3u64 {
+            if cmds[at + 1u64] == pe_gpu_abi.RES_BUFFER {
+                let _ = labels.remove(buf_id_key(cmds[at + 2u64]))
+                out.buffers_destroyed += 1u64
+            }
+        } else if op == pe_gpu_abi.OP_WRITE_BUFFER && words >= 5u64 {
+            let id = cmds[at + 1u64]
+            let dst_off = cmds[at + 2u64]
+            let byte_len = cmds[at + 4u64].to_u64()
+            let zero_bytes = if dst_off == 0u32 { byte_len } else { 0u64 }
+            let label: str = if labels.get_view(buf_id_key(id)) is .Some(name) {
+                "${name}"
+            } else {
+                "<unknown-buf-${id}>"
+            }
+            if out.buffers.index_of(label) is .Some(idx) {
+                out.buffers.with_val_mut<BufferUploadStats, ()>(idx, |mut s: BufferUploadStats| {
+                    s.write_count += 1u64
+                    s.total_bytes += byte_len
+                    s.zero_offset_bytes += zero_bytes
+                })
+            } else {
+                let key = label.clone()
+                let _ = out.buffers.insert(move key, BufferUploadStats {
+                    label: move label
+                    write_count: 1u64
+                    total_bytes: byte_len
+                    zero_offset_bytes: zero_bytes
+                })
+            }
+            out.total_writes += 1u64
+            out.total_bytes += byte_len
+        } else if op == pe_gpu_abi.OP_WRITE_TEXTURE && words >= 10u64 {
+            out.texture_writes += 1u64
+            out.texture_bytes += cmds[at + 9u64].to_u64()
+        } else if op == pe_gpu_abi.OP_WIDE_WRITE_TEXTURE && words >= 14u64 {
+            out.texture_writes += 1u64
+            out.texture_bytes += cmds[at + 13u64].to_u64()
+        }
+        at += words
+    }
+    move out
+}
+
+priv fn UploadBreakdown.bytes_for(b: UploadBreakdown, label: str) -> u64 {
+    match b.buffers.get_view(label) {
+        .Some(s) => s.total_bytes
+        .None => 0u64
+    }
+}
+
+priv fn UploadBreakdown.writes_for(b: UploadBreakdown, label: str) -> u64 {
+    match b.buffers.get_view(label) {
+        .Some(s) => s.write_count
+        .None => 0u64
+    }
+}
+
+priv fn UploadBreakdown.bytes_at_zero(b: UploadBreakdown, label: str) -> u64 {
+    match b.buffers.get_view(label) {
+        .Some(s) => s.zero_offset_bytes
+        .None => 0u64
+    }
+}
+
+priv fn UploadBreakdown.top_contributors(b: UploadBreakdown, limit: u64) -> Vec<BufferUploadStats> {
+    let rows = Vec.with_capacity<BufferUploadStats>(b.buffers.len())
+    for i in 0u64..b.buffers.len() {
+        let s: view BufferUploadStats = b.buffers.val(i)
+        rows.push(BufferUploadStats {
+            label: s.label.clone()
+            write_count: s.write_count
+            total_bytes: s.total_bytes
+            zero_offset_bytes: s.zero_offset_bytes
+        })
+    }
+    rows.sort_by({ a: BufferUploadStats, b: BufferUploadStats =>
+        let ord = b.total_bytes.cmp(a.total_bytes)
+        if ord == std.Ordering.Equal { a.label.cmp(b.label) } else { ord }
+    })
+    if rows.len() > limit { rows.truncate(limit) }
+    move rows
+}
+
+priv fn UploadBreakdown.format_top(b: UploadBreakdown, limit: u64) -> str {
+    let top = b.top_contributors(limit)
+    let out = "total=${b.total_bytes}B (${b.total_writes} writes, tex=${b.texture_bytes}B, payload=${b.payload_bytes}B) ["
+    for i in 0u64..top.len() {
+        if i > 0u64 { out = "${out}, " }
+        out = "${out}${top[i].label}=${top[i].total_bytes}B/${top[i].write_count}w"
+    }
+    "${out}]"
+}
+
+// ---------------------------------------------------------------------------
+// Dense Multi-Actor Test Scene Helpers
+// ---------------------------------------------------------------------------
+
+priv fn budget_box_mesh() -> art.PrimitiveMesh {
+    let verts = Vec.new<art.ModelVertex>()
+    let idxs = Vec.new<u32>()
+    for f in 0u64..6u64 {
+        let axis = f / 2u64
+        let side = if f % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+        let n: [f32; 3] = [0.0f32; 3]
+        let c: [f32; 3] = [0.0f32; 3]
+        let u: [f32; 3] = [0.0f32; 3]
+        n[axis] = side
+        c[(axis + 1u64) % 3u64] = side
+        u[(axis + 2u64) % 3u64] = 1.0f32
+        let normal = pe_math.Vec3.from_array(n)
+        let across = pe_math.Vec3.from_array(c)
+        let up = pe_math.Vec3.from_array(u)
+        let v0 = verts.len().to_u32()
+        for (a, b, uvx, uvy) in [
+            (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+            (1.0f32, -1.0f32, 1.0f32, 0.0f32),
+            (1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            (-1.0f32, 1.0f32, 0.0f32, 1.0f32),
+        ] {
+            let pos = normal.add(across.scale(a)).add(up.scale(b)).scale(0.5f32)
+            verts.push(art.ModelVertex.new(pos, normal, pe_math.Vec2.new(uvx, uvy)))
+        }
+        for i in [v0, v0 + 1u32, v0 + 2u32, v0, v0 + 2u32, v0 + 3u32] { idxs.push(i) }
+    }
+    art.PrimitiveMesh { source: "budget_box", vertices: move verts, indices: move idxs }
+}
+
+priv fn budget_picture(w: u32, h: u32, move models: Models) -> Picture {
+    let lens = Lens {
+        eye: pe_math.Vec3.new(0.0f32, 28.0f32, 68.0f32)
+        target: pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+        near: 0.1f32
+        far: 300.0f32
+        width: w
+        height: h
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: move models
+        absent: 0u32
+        sky: SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 3.0f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+            solar: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 1.0f32)
+            lunar: none
+            aerial: none
+            ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8)
+            table_size: [8u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: none
+            fog: 0.0f32
+            land: gray
+            trail: gray
+            lake: gray
+        }
+    }
+}
+
+priv fn budget_cluster_group(slot: u32) -> art.ClusterGroup {
+    let lo = [-0.5f32; 3]
+    let hi = [0.5f32; 3]
+    art.ClusterGroup {
+        slot
+        piece: 0u32
+        materials: []
+        roots: 1u32
+        pixels: 1.25f32
+        nodes: [
+            art.ClusterNode { min: lo, max: hi, error: 0.2f32, geometry: [0u32, 0u32, 36u32], children: [1u32, 2u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [32u32, 0u32, 18u32], children: [0u32, 0u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [32u32, 18u32, 18u32], children: [0u32, 0u32] }
+        ]
+    }
+}
+
+priv fn draw_budget_frame(
+    mut painter: Painter,
+    mut k: Keeper,
+    mut p: Picture,
+    mut show: ParticleShow,
+    air_roots: [str],
+    fixed_lamp_poses: [Option<LampPose>],
+    mut labels: pe_codec.SortedMap<str>,
+    static_count: u64,
+    total_count: u64,
+    frame_idx: u64,
+    cut: bool,
+    pan_x: f32,
+    move_dynamic: bool,
+) -> UploadBreakdown fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    k.sent(frame_idx + 1u64)
+    if frame_idx > 0u64 { k.finished(frame_idx) }
+
+    // Camera yaw/look pan: `eye` stays fixed while `target` pans gently inside cluster hysteresis,
+    // so front-to-back distances from `eye` and froxel focus remain stable for static geometry.
+    p.lens.eye = pe_math.Vec3.new(0.0f32, 28.0f32, 68.0f32)
+    p.lens.target = pe_math.Vec3.new(pan_x, 0.5f32, 0.0f32)
+    p.lens.seconds = frame_idx.to_f32() / 60.0f32
+
+    if move_dynamic {
+        // Move only the 64 dynamic actors (back rows of the courtyard) subtly in X so they
+        // stay in their distance band while the 512 static pieces remain completely still.
+        let offset = (frame_idx - 4u64).to_f32() * 0.08f32
+        for i in static_count..total_count {
+            let col = (i % 24u64).to_f32() - 11.5f32
+            let row = (i / 24u64).to_f32() - 11.5f32
+            painter.scene[0u64].states[i].translation = pe_math.Vec3.new(col * 1.1f32 + offset, 0.5f32, row * 1.1f32)
+        }
+    }
+
+    // Sample lamps with unchanged rest poses & non-flickering specs.
+    painter.sample_lamps(LampMoment { tick: frame_idx.to_u32(), alpha: 0.0f32, whole: false }, [p.lens.eye], fixed_lamp_poses)
+
+    // Update particles at static or advancing tick.
+    if frame_idx == 0u64 || move_dynamic {
+        let m = show.turn((frame_idx + 1u64).to_u32())
+        let tops = [show.pose_of(id) for id in air_roots]
+        painter.fly(p, show.book, show.poses.view_of(), tops.view_of(), Airborne {
+            world: m.world
+            fresh: frame_idx == 0u64
+            origin: m.origin
+            tick: m.flight.tick
+            alpha: m.flight.alpha
+            shown: true
+        })
+    } else {
+        let tops = [show.pose_of(id) for id in air_roots]
+        painter.fly(p, show.book, show.poses.view_of(), tops.view_of(), Airborne {
+            world: 1u32
+            fresh: false
+            tick: show.tick
+            alpha: 0.0f32
+            shown: true
+        })
+    }
+
+    let _ = painter.draw(mut k, p, Onset { cut })?
+    attribute_uploads(k.dev.stream, mut labels)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit Test: Walker Accounting (Create, Write, Late-Write, Recycled IDs)
+// ---------------------------------------------------------------------------
+
+test "upload attribution: exact per-buffer-label accounting across create, write, late-write, and recycled ids" {
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    let labels = pe_codec.SortedMap.new<str>()
+
+    let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    let alpha = dev.create_buffer("alpha rows", gpu.BufferDesc { size: 512u64, usage })?
+    let beta = dev.create_buffer("beta uniforms", gpu.BufferDesc { size: 256u64, usage })?
+    let temp = dev.create_buffer("ephemeral staging", gpu.BufferDesc { size: 128u64, usage })?
+
+    dev.queue_write_buffer(alpha, 0u32, [1u8; 64])?
+    dev.queue_write_late(alpha, 64u32, [2u8; 128])?
+    dev.queue_write_words_late(beta, 0u32, [10u32, 20u32, 30u32, 40u32])?
+    dev.queue_write_buffer(temp, 0u32, [9u8; 32])?
+
+    let f0 = attribute_uploads(dev.stream, mut labels)
+    assert f0.buffers_created == 3u64
+    assert f0.total_writes == 4u64
+    assert f0.total_bytes == 64u64 + 128u64 + 16u64 + 32u64
+    assert f0.bytes_for("alpha rows") == 192u64
+    assert f0.writes_for("alpha rows") == 2u64
+    assert f0.bytes_for("beta uniforms") == 16u64
+    assert f0.writes_for("beta uniforms") == 1u64
+    assert f0.bytes_for("ephemeral staging") == 32u64
+
+    let top0 = f0.top_contributors(3u64)
+    assert top0.len() == 3u64
+    assert top0[0u64].label == "alpha rows" && top0[0u64].total_bytes == 192u64
+    assert top0[1u64].label == "ephemeral staging" && top0[1u64].total_bytes == 32u64
+    assert top0[2u64].label == "beta uniforms" && top0[2u64].total_bytes == 16u64
+
+    // Retire `temp` (no in-flight submission holds it) -> emits OP_DESTROY_RESOURCE and frees its wire ID.
+    // Next frame starts with a fresh stream, creates a new buffer that recycles `temp.id`, and writes both.
+    dev.begin_frame()
+    let recycled_id = temp.id
+    assert dev.retire_resource(temp.lease)
+    let gamma = dev.create_buffer("gamma recycled", gpu.BufferDesc { size: 256u64, usage })?
+    assert gamma.id == recycled_id
+    dev.queue_write_buffer(alpha, 0u32, [3u8; 48])?
+    dev.queue_write_buffer(gamma, 0u32, [4u8; 96])?
+
+    let f1 = attribute_uploads(dev.stream, mut labels)
+    assert f1.buffers_destroyed == 1u64
+    assert f1.buffers_created == 1u64
+    assert f1.total_writes == 2u64
+    assert f1.total_bytes == 144u64
+    // Persistent label map still recognizes `alpha` from Frame 0 and maps recycled ID to `gamma`.
+    assert f1.bytes_for("alpha rows") == 48u64
+    assert f1.bytes_for("gamma recycled") == 96u64
+    assert f1.bytes_for("ephemeral staging") == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dense Multi-Actor Painter Upload Attribution & Steady-Frame Guardrail
+// ---------------------------------------------------------------------------
+
+test "upload budget: dense multi-actor painter static pan vs 10% moving attribution and steady allocs" {
+    let static_count: u64 = 512u64
+    let moving_count: u64 = 64u64
+    let total_count: u64 = static_count + moving_count
+    let cut_count: u64 = 64u64
+
+    let placed = Vec.with_capacity<Placed>(total_count)
+    for i in 0u64..total_count {
+        let col = (i % 24u64).to_f32() - 11.5f32
+        let row = (i / 24u64).to_f32() - 11.5f32
+        let pos = pe_math.Vec3.new(col * 1.1f32, 0.5f32, row * 1.1f32)
+        placed.push(Placed {
+            mesh: 0u32
+            place: pe_math.Mat4.from_translation(pos)
+            tag: (i + 1u64).to_u32()
+            look: Look { color: pe_math.Vec3.new(0.6f32, 0.65f32, 0.7f32) }
+            casts: true
+        })
+    }
+
+    let p = budget_picture(320u32, 180u32, Models { meshes: [budget_box_mesh()], placed: move placed })
+    let k = Keeper.new(320u32, 180u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+    painter.let_models_move(mut k, p.models)?
+
+    // Attach Cuts to the first 64 static pieces so clustered placement/caster upload paths are active.
+    let cut_groups = Vec.with_capacity<art.ClusterGroup>(cut_count)
+    for i in 0u64..cut_count {
+        cut_groups.push(budget_cluster_group(i.to_u32()))
+    }
+    assert painter.cut_models(mut k, move cut_groups, CutSetup {
+        prototype: false
+        budget: 16384u64
+        native: false
+        binding: 1u64 << 26u64
+    })?
+
+    // Attach 8 static local lamps (no flicker -> zero upload when unchanged).
+    let lamp_entities = Vec.with_capacity<LampEntity>(8u64)
+    for i in 0u64..8u64 {
+        let lx = (i.to_f32() - 3.5f32) * 4.0f32
+        let spec = LampSpec {
+            light: world.LightSpec {
+                color: "#ffd099"
+                lumens: 900.0f32
+                radius: 10.0f32
+                source: .None
+                shadow: .Some(.Proxy)
+                spot: .None
+                scattering: .None
+            }
+            flicker: .None
+            profile: .None
+        }
+        lamp_entities.push(LampEntity {
+            id: "lamp_${i}"
+            root: "lamp_${i}"
+            rest: pe_math.Mat4.from_translation(pe_math.Vec3.new(lx, 3.0f32, 0.0f32))
+            spec: move spec
+        })
+    }
+    let lamps = SceneLamps.new(move lamp_entities, ProfileSet { names: [], profiles: [] }, false)
+    painter.attach_lamps(mut k, move lamps, [], .Standard, false)?
+
+    // Attach 16 static scene decals.
+    let decals = Vec.with_capacity<SceneDecal>(16u64)
+    for i in 0u64..16u64 {
+        let dx = ((i % 4u64).to_f32() - 1.5f32) * 3.5f32
+        let dz = ((i / 4u64).to_f32() - 1.5f32) * 3.5f32
+        decals.push(SceneDecal {
+            paint: DecalPaint { color: pe_math.Vec3.new(0.8f32, 0.35f32, 0.2f32), opacity: 0.85f32 }
+            size: pe_math.Vec3.new(1.5f32, 1.0f32, 1.5f32)
+            model: pe_math.Mat4.from_translation(pe_math.Vec3.new(dx, 0.05f32, dz))
+            seen: 1.0f32
+        })
+    }
+    painter.set_decals(move decals, [], [], 0.0f32)
+
+    // Attach live particles (`ParticleShow`).
+    let show = ParticleShow.new(false)
+    let limits = FlightLimits { slots: 2048u32, per_emitter: 256u32, binding: 1u64 << 27u64 }
+    let plan = ParticlePlan.of(show.project, limits, false, |id: str| -> bool {
+        id == "smoke" || id == "wake" || id == "blast" || id == "sparks" || id == "vortex"
+    })
+    let air_roots = plan.air.roots()
+    painter.bring(
+        mut k,
+        move plan,
+        show.book,
+        |_name: str| -> Option<u32> { .None },
+    )?
+
+    // Populate initial actor states (known = true, matching rest positions).
+    for i in 0u64..total_count {
+        let col = (i % 24u64).to_f32() - 11.5f32
+        let row = (i / 24u64).to_f32() - 11.5f32
+        painter.scene[0u64].states[i] = ActorState {
+            known: true
+            translation: pe_math.Vec3.new(col * 1.1f32, 0.5f32, row * 1.1f32)
+        }
+    }
+
+    // Register every buffer created during Painter + subsystem setup before Frame 0 clears the stream.
+    let labels = pe_codec.SortedMap.new<str>()
+    let setup_stats = attribute_uploads(k.dev.stream, mut labels)
+    assert setup_stats.buffers_created > 0u64
+
+    let fixed_lamp_poses: Vec<Option<LampPose>> = Vec.filled<Option<LampPose>>(8u64, .None)
+
+    // Frame 0 (cold): uploads initial visual instances, lamps, decals, clusters, uniforms.
+    let f0 = draw_budget_frame(
+        mut painter, mut k, mut p, mut show, air_roots.view_of(), fixed_lamp_poses.view_of(),
+        mut labels, static_count, total_count, 0u64, true, 0.0f32, false,
+    )?
+    let cold_instances = f0.bytes_for("visual instances")
+    assert cold_instances > 0u64
+    assert f0.bytes_for("local lights") > 0u64
+    assert f0.total_bytes > 0u64
+
+    // Frames 1..4: completely static scene (camera pan only).
+    let static_totals: Vec<u64> = []
+    let static_instances: Vec<u64> = []
+    let static_lamps: Vec<u64> = []
+    let static_clusters: Vec<u64> = []
+    let last_static = move f0
+
+    // Track CommandStream capacity & heap-alloc stability across steady Frames 2..4.
+    let steady_cmd_cap = 0u64
+    let steady_pay_cap = 0u64
+    let steady_stream_grew = false
+    let steady_alloc_deltas: Vec<u64> = []
+
+    for f in 1u64..5u64 {
+        let pan = f.to_f32() * 0.05f32
+        let allocs_before = std.perf.heap_allocs()
+        let stats = draw_budget_frame(
+            mut painter, mut k, mut p, mut show, air_roots.view_of(), fixed_lamp_poses.view_of(),
+            mut labels, static_count, total_count, f, false, pan, false,
+        )?
+        let allocs_delta = std.perf.heap_allocs() - allocs_before
+
+        static_totals.push(stats.total_bytes)
+        static_instances.push(stats.bytes_for("visual instances"))
+        static_lamps.push(stats.bytes_for("local lights"))
+        static_clusters.push(stats.bytes_at_zero("light clusters"))
+
+        if f == 2u64 {
+            steady_cmd_cap = k.dev.stream.cmds.cap()
+            steady_pay_cap = k.dev.stream.payload.cap()
+        } else if f > 2u64 {
+            if k.dev.stream.cmds.cap() > steady_cmd_cap || k.dev.stream.payload.cap() > steady_pay_cap {
+                steady_stream_grew = true
+            }
+            steady_alloc_deltas.push(allocs_delta)
+        }
+        last_static = move stats
+    }
+
+    // Hard non-regression guard 1: `PieceBuffers` (`visual instances`, backed by `SentRows`)
+    // MUST upload 0 bytes on completely static camera-pan frames!
+    for i in 0u64..static_instances.len() {
+        assert_budget(
+            static_instances[i] == 0u64,
+            "static frame ${i + 1u64} uploaded ${static_instances[i]}B to visual instances; ${last_static.format_top(6u64)}",
+        )
+    }
+
+    // Hard non-regression guard 2: `LampLight` (`local lights` & `light clusters`)
+    // MUST upload 0 bytes when lamps and focus do not change!
+    for i in 0u64..static_lamps.len() {
+        assert_budget(static_lamps[i] == 0u64, "static frame ${i + 1u64} uploaded ${static_lamps[i]}B to local lights")
+        assert_budget(static_clusters[i] == 0u64, "static frame ${i + 1u64} uploaded ${static_clusters[i]}B to light clusters")
+    }
+
+    // Hard non-regression guard 3: steady-state CommandStream buffers do NOT grow after warmup,
+    // and steady frame heap allocations stay bounded without per-frame growth.
+    assert_budget(
+        !steady_stream_grew,
+        "CommandStream capacity grew on steady frames (cmds=${k.dev.stream.cmds.cap()}, pay=${k.dev.stream.payload.cap()})",
+    )
+    assert steady_alloc_deltas.len() == 2u64
+    assert_budget(
+        steady_alloc_deltas[1u64] <= steady_alloc_deltas[0u64] + 16u64,
+        "steady frame allocs grew: f3=${steady_alloc_deltas[0u64]} vs f4=${steady_alloc_deltas[1u64]}",
+    )
+
+    // Hard non-regression guard 4: total steady-state static-scene upload budget.
+    // Current steady static frame uploads ~123.6 KiB (light clusters tail 67 KiB [decals/shadows/heights],
+    // frame 38.8 KiB, probes 9.2 KiB, cluster transforms 5.1 KiB, particles ~3.3 KiB), with 0 B
+    // to visual instances and 0 B to local lights / froxel light clusters (offset 0).
+    // Tight ceiling: 192 KiB across all static frames 1..4 (ratchet down as incremental cuts/decals/particles land).
+    let static_steady_budget: u64 = 192u64 * 1024u64
+    for i in 0u64..static_totals.len() {
+        assert_budget(
+            static_totals[i] < static_steady_budget,
+            "static frame ${i + 1u64} exceeded ${static_steady_budget}B budget: ${last_static.format_top(8u64)}",
+        )
+    }
+
+    // Frames 5..8: 10% actors moving (64 dynamic actors translating; 512 static pieces untouched).
+    let moving_instances: Vec<u64> = []
+    let moving_lamps: Vec<u64> = []
+    let unchanged_static_floor: u64 = 76_800u64 // >= 400 unchanged static rows skipped by SentRows
+    for f in 5u64..9u64 {
+        let pan = f.to_f32() * 0.05f32
+        let stats = draw_budget_frame(
+            mut painter, mut k, mut p, mut show, air_roots.view_of(), fixed_lamp_poses.view_of(),
+            mut labels, static_count, total_count, f, false, pan, true,
+        )?
+        let inst = stats.bytes_for("visual instances")
+        let full_live_bytes = painter.scene[0u64].lists.instances.len() * OBJECT_BYTES
+        moving_instances.push(inst)
+        moving_lamps.push(stats.bytes_for("local lights"))
+        assert_budget(inst > 0u64, "moving frame ${f} uploaded 0B to visual instances")
+        assert_budget(
+            full_live_bytes > unchanged_static_floor && inst <= full_live_bytes - unchanged_static_floor,
+            "moving frame ${f} uploaded ${inst}B of ${full_live_bytes}B (failed to skip >= ${unchanged_static_floor}B static rows); ${stats.format_top(6u64)}",
+        )
+        assert_budget(
+            inst * 100u64 < full_live_bytes * 70u64,
+            "moving frame ${f} uploaded ${inst}B (>= 70% of ${full_live_bytes}B live instances); ${stats.format_top(6u64)}",
+        )
+        assert_budget(
+            stats.bytes_for("local lights") == 0u64,
+            "moving frame ${f} unexpectedly re-uploaded unchanged local lights",
+        )
+        assert_budget(
+            stats.bytes_at_zero("light clusters") == 0u64,
+            "moving frame ${f} unexpectedly re-uploaded unchanged froxel light clusters",
+        )
+    }
+    assert moving_instances.len() == 4u64 && moving_lamps.len() == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Behind Occlusion Upload Attribution & Ratchet Guardrail
+// ---------------------------------------------------------------------------
+
+test "upload budget: Behind occlusion static-scene upload attribution and ceiling" {
+    let k = Keeper.new(320u32, 180u32, 1u64 << 28u64)
+    let behind = Behind.new(mut k)?
+    let labels = pe_codec.SortedMap.new<str>()
+    let _ = attribute_uploads(k.dev.stream, mut labels)
+
+    // Construct 512 static pieces totaling 1,536,000 triangles (> BEHIND_WORTH[0] = 800,000)
+    // and feed a readback confirming > 800,000 hidden triangles so `Behind.mode == .On`.
+    let n_pieces: u64 = 512u64
+    let draws = [PieceDraw { first_index: 0u32, indices: 9000u32, first_instance: 0u32, instances: n_pieces.to_u32() }]
+    let boxes = Vec.with_capacity<PieceBox>(n_pieces)
+    for i in 0u64..n_pieces {
+        let x = (i % 32u64).to_f32() * 2.0f32
+        let z = (i / 32u64).to_f32() * 2.0f32
+        boxes.push(PieceBox.new(pe_math.Vec3.new(x, 0.0f32, z), pe_math.Vec3.new(x + 1.0f32, 2.0f32, z + 1.0f32)))
+    }
+    // Simulate a prior occlusion readback reporting 900,000 hidden triangles so Behind turns On.
+    let answer = Vec.with_capacity<u8>(16u64)
+    for w in [900_000u32, 300u32, 900_000u32, 0u32] { answer.push_u32_le(w) }
+    behind.busy[0u64] = true
+    behind.hear(0u64, answer.view_of())
+
+    // Frame 0: allocates BehindBuffers and uploads pieces + 3 draw arg buffers + 3 list uniforms.
+    k.sent(1u64)
+    behind.prepare(mut k, draws, boxes.view_of(), true)?
+    assert behind.culls()
+    let f0 = attribute_uploads(k.dev.stream, mut labels)
+    let expected_pieces = n_pieces * 32u64
+    let expected_draws = 3u64 * BEHIND_ARGS
+    let expected_lists = 3u64 * 16u64
+    assert f0.bytes_for("pieces to test") == expected_pieces
+    assert f0.bytes_for("draws of pieces in sight") == expected_draws
+    assert f0.bytes_for("list of pieces") == expected_lists
+
+    // Frames 1..3 with identical static draws & boxes:
+    // Record exact attribution; currently Behind re-uploads unconditionally (<= expected),
+    // and once incremental Behind lands this assertion continues to pass while allowing a ratchet to 0.
+    let ceiling = expected_pieces + expected_draws + expected_lists
+    for f in 1u64..4u64 {
+        k.sent(f + 1u64)
+        behind.prepare(mut k, draws, boxes.view_of(), true)?
+        let stats = attribute_uploads(k.dev.stream, mut labels)
+        assert stats.buffers_created == 0u64
+        assert_budget(
+            stats.total_bytes <= ceiling,
+            "Behind static frame ${f} exceeded ceiling ${ceiling}B: ${stats.format_top(6u64)}",
+        )
+    }
+}

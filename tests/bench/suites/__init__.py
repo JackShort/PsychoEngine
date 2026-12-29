@@ -1,4 +1,4 @@
-"""Registry of all 15 Performance Parity Charter subsystem benchmark suites."""
+"""Registry of all 15 Performance Parity Charter subsystem benchmark suites plus opt-in guard suites."""
 from __future__ import annotations
 
 from typing import Dict, List
@@ -8,6 +8,7 @@ from . import (
     assets,
     audio,
     destruction,
+    frame_budget,
     gameplay,
     lighting,
     memory,
@@ -39,31 +40,59 @@ ALL_SUITES = [
     native_vs_wasm.BENCHMARK,   # 15. Native & WebAssembly execution
 ]
 
-SUITES_BY_KEY: Dict[str, object] = {spec.key: spec for spec in ALL_SUITES}
+GUARD_SUITES = [
+    frame_budget.BENCHMARK,     # 16. Frame Budget & Upload Guards (opt-in / --guards)
+]
+
+ALL_REGISTERED_SUITES = [*ALL_SUITES, *GUARD_SUITES]
+SUITES_BY_KEY: Dict[str, object] = {spec.key: spec for spec in ALL_REGISTERED_SUITES}
 
 assert len(ALL_SUITES) == 15, f"Expected 15 charter subsystems, got {len(ALL_SUITES)}"
 assert [s.index for s in ALL_SUITES] == list(range(1, 16)), "Subsystem indices must be 1..15"
 
 
-def select_suites(selector: str) -> List[object]:
-    """Resolve `all` or a comma-separated list of subsystem keys or 1-based indices."""
+def select_suites(selector: str, *, include_guards: bool = False) -> List[object]:
+    """Resolve `all`, `guards`, or a comma-separated list of subsystem keys or 1-based indices.
+
+    `all` preserves backward compatibility by selecting the 15 Performance Parity Charter suites.
+    Pass `guards`, `frame_budget`, or `include_guards=True` to include opt-in guardrail suites.
+    """
     tokens = [tok.strip().lower() for tok in selector.split(",") if tok.strip()]
-    if not tokens or "all" in tokens:
-        return list(ALL_SUITES)
-    selected = []
+    selected: List[object] = []
     seen = set()
-    for tok in tokens:
-        spec = None
-        if tok.isdigit():
-            idx = int(tok)
-            if 1 <= idx <= len(ALL_SUITES):
-                spec = ALL_SUITES[idx - 1]
-        elif tok in SUITES_BY_KEY:
-            spec = SUITES_BY_KEY[tok]
-        if spec is None:
-            valid = ", ".join(s.key for s in ALL_SUITES)
-            raise ValueError(f"Unknown subsystem '{tok}'. Valid keys: {valid}")
+
+    def _add(spec: object) -> None:
         if spec.key not in seen:
             seen.add(spec.key)
             selected.append(spec)
+
+    if not tokens:
+        for spec in (GUARD_SUITES if include_guards else ALL_SUITES):
+            _add(spec)
+        return selected
+
+    for tok in tokens:
+        if tok == "all":
+            for spec in ALL_SUITES:
+                _add(spec)
+            continue
+        if tok == "guards":
+            for spec in GUARD_SUITES:
+                _add(spec)
+            continue
+        spec = None
+        if tok.isdigit():
+            idx = int(tok)
+            if 1 <= idx <= len(ALL_REGISTERED_SUITES):
+                spec = ALL_REGISTERED_SUITES[idx - 1]
+        elif tok in SUITES_BY_KEY:
+            spec = SUITES_BY_KEY[tok]
+        if spec is None:
+            valid = ", ".join(s.key for s in ALL_REGISTERED_SUITES)
+            raise ValueError(f"Unknown subsystem '{tok}'. Valid keys: {valid} (or 'all', 'guards')")
+        _add(spec)
+
+    if include_guards:
+        for spec in GUARD_SUITES:
+            _add(spec)
     return selected
