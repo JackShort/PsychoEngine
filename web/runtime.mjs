@@ -1142,7 +1142,7 @@ function completeLater(){
 // A pointer sample for a tick already computing would invalidate all
 // outstanding work. Accept it exactly once at the first unsent tick, as on
 // desktop. Carry held inputs into further catch-up steps, never the pulse.
-function scheduleLive(data,resumeUntil=0){
+function scheduleLive(data,owner=false){
   const held=JSON.stringify(data.input)
   let first=0
   if(data.pulse||controlKey!==held){
@@ -1151,15 +1151,17 @@ function scheduleLive(data,resumeUntil=0){
     if(first)queuedThrough=first
     controlKey=data.pulse?null:held
   }
-  const {release:after,count}=resumeUntil
-    ? {release:data.pulse&&first&&first<resumeUntil,count:0}
+  // The owner may finish exactly on a pulse and immediately restart
+  // speculation. Its release must already be on the tape for that tick.
+  const {release:after,count}=owner
+    ? {release:data.pulse&&first,count:0}
     : frameClock.release(first)
   if(after){
-    if(!resumeUntil)ticks.start(g,after)
+    if(!owner)ticks.start(g,after)
     const release=ticks.queue_live(g,held,queuedThrough)
     if(release){queuedThrough=release;controlKey=held}
   }
-  if(!resumeUntil)ticks.start(g,count)
+  if(!owner)ticks.start(g,count)
   return first
 }
 
@@ -1167,6 +1169,7 @@ async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
+  frameClock.displayInterval?.(g,data)
   // After an interruption there is no submitted prefix to publish. Pay
   // the due ticks in full before resuming speculative playback. Keep
   // uninterrupted pointer sampling on the ordinary one-tick pipeline.
@@ -1177,6 +1180,7 @@ async function render(data) {
   if(steps)ticksRetired=false
   const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
   let inputTick=0
+  let sampled=false
   if(plan.cancelHold)hold=null
   if(!predict)ticks?.stop()
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
@@ -1188,11 +1192,23 @@ async function render(data) {
     }
   }else if(steps){
     if(levels)level=await stepLevels(data,steps)
-    else if(pipeline)ticks.publish_live(g,steps)
-    else if(resume&&plan.controls&&queuedThrough>g.tick()&&rate===1&&data.stopAtTick===undefined){
+    else if(pipeline){
+      // A restarted queue cannot predict through an unreleased pulse.
+      let left=controlKey===null&&ticks.has_live?.(g)===false?frameClock.unpublished(g.tick(),true):0
+      if(!left){
+        ticks.publish_live(g,steps)
+        // An unfinished worker keeps its records and normal stall timer.
+        if(ticks.drained&&!g.ended())left=frameClock.unpublished(g.tick(),false)
+      }
+      if(left){
+        inputTick=scheduleLive(data,true)
+        sampled=true
+        advance(left)
+      }
+    }else if(resume&&plan.controls&&queuedThrough>g.tick()&&rate===1&&data.stopAtTick===undefined){
       // Commands recorded before a save still own their ticks. Append
       // this sample once and release pulses inside a long catch-up.
-      inputTick=scheduleLive(data,g.tick()+steps)
+      inputTick=scheduleLive(data,true)
       if(!batch)advance(steps)
     }else {
       if(plan.pulse){
@@ -1219,7 +1235,7 @@ async function render(data) {
   }
   const depth=frameClock.commit(g.tick(),g.ended(),level)
   if(depth){
-    if(pipeline)inputTick=scheduleLive(data)
+    if(pipeline&&!sampled)inputTick=scheduleLive(data)
     else ticks.start(g,depth)
   }
   configureTarget(data)

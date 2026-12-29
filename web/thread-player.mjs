@@ -215,6 +215,9 @@ export class PendingTick {
     return this._valid(g, curTick) ? this.tick + this.outstanding.length : curTick
   }
 
+  has_live(g) { return this._begun(g) > g.tick() }
+  get drained() { return !this.outstanding.length }
+
   start(g, count) {
     pe_retire(g)
     this.unretired = 0

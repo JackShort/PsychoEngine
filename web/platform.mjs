@@ -1119,6 +1119,7 @@ function step(time,eyes,after=false){
  const lookPreview=state.look?controls?.lookPreview:undefined
  const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:state.elapsed,
+    ...(state.game&&{liveIntervalMs:ms}),
     speed:state.speed,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
     interface:uiPacket,...(loads.now&&{opening:true}),
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
