@@ -30,6 +30,15 @@
 @pe_inside = private thread_local global i32 0, align 4
 @pe_owned = private thread_local global ptr null, align 4
 @pe_claimed = private thread_local global ptr null, align 4
+; Work beside the caller's own, see @pe_thread_post. One lane for drawing at 0 and
+; one for the simulation at 16, each like those in @pe_cpu.
+@pe_side = private global [32 x i32] zeroinitializer, align 128
+; What a lane lends: {code, environment}, {range, items, job, width}, the slice, the closure.
+%PeSidePost = type { { ptr, ptr }, { ptr, ptr, ptr, i64 }, [2 x i64], [2 x ptr] }
+@pe_side_posts = private global [2 x %PeSidePost] zeroinitializer, align 16
+@pe_side_owned = private thread_local global ptr null, align 4
+; Posts inside of a post. They ran at once.
+@pe_side_nested = private thread_local global i32 0, align 4
 declare i32 @llvm.wasm.memory.atomic.wait32(ptr, i32, i64)
 declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32)
 declare i32 @llvm.wasm.anytrue.v16i8(<16 x i8>) nounwind readnone
@@ -682,10 +691,23 @@ publish:
   %pulse = atomicrmw add ptr @pe_cpu, i32 1 release
   %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 4)
   call void @pe_drain(ptr %base, i1 false)
+  call void @pe_finish(ptr %base)
+  store ptr null, ptr @pe_owned
+  br label %done
+done:
+  store i32 %initial, ptr @pe_inside
+  ret i8 0
+}
+
+; Closes a lane, waits for its helpers and passes on a fault of theirs.
+define private void @pe_finish(ptr %base) nounwind {
+entry:
+  %slot = getelementptr i32, ptr %base, i32 3
+  %fault = getelementptr i32, ptr %base, i32 4
   %was = atomicrmw and ptr %base, i32 -2 acq_rel
   br label %join
 join:
-  %spins = phi i32 [0, %publish], [%next_spins, %spin], [0, %wait]
+  %spins = phi i32 [0, %entry], [%next_spins, %spin], [0, %wait]
   %remaining = load atomic i32, ptr %base acquire, align 4
   %released = icmp eq i32 %remaining, 0
   br i1 %released, label %joined, label %check_spin
@@ -699,7 +721,6 @@ wait:
   %slept = call i32 @llvm.wasm.memory.atomic.wait32(ptr %base, i32 %remaining, i64 -1)
   br label %join
 joined:
-  store ptr null, ptr @pe_owned
   store ptr null, ptr %slot
   %failed = load atomic i32, ptr %fault acquire, align 4
   %ok = icmp eq i32 %failed, 0
@@ -708,8 +729,114 @@ bad:
   call void @llvm.trap()
   unreachable
 done:
-  store i32 %initial, ptr @pe_inside
+  ret void
+}
+
+; Lends jobs to idle helpers and returns, so that the caller can go on with work that has
+; nothing to do with them. The caller keeps its own lane for that. What it lent stays
+; borrowed until @pe_thread_settle, so the slice and the closure are copied here: the
+; caller's stack may have reused their places by then.
+define hidden i8 @pe_thread_post(ptr %piece, ptr %items, ptr %job, i64 %width, i64 %jobs) nounwind {
+entry:
+  %role = load i32, ptr @pe_lane
+  %tick = icmp eq i32 %role, 1
+  %lane = zext i1 %tick to i32
+  %open = load ptr, ptr @pe_side_owned
+  %nested = icmp ne ptr %open, null
+  br i1 %nested, label %serial, label %publish
+serial:
+  %depth = load i32, ptr @pe_side_nested
+  %deeper = add i32 %depth, 1
+  store i32 %deeper, ptr @pe_side_nested
+  %all = call fastcc i8 %piece(ptr %items, ptr %job, i64 0, i64 %jobs, i64 %width)
   ret i8 0
+publish:
+  %post = getelementptr [2 x %PeSidePost], ptr @pe_side_posts, i32 0, i32 %lane
+  %task = getelementptr %PeSidePost, ptr %post, i32 0, i32 1
+  %own_items = getelementptr %PeSidePost, ptr %post, i32 0, i32 2
+  %own_job = getelementptr %PeSidePost, ptr %post, i32 0, i32 3
+  %slice = load [2 x i64], ptr %items, align 4
+  store [2 x i64] %slice, ptr %own_items, align 8
+  %closure = load [2 x ptr], ptr %job, align 4
+  store [2 x ptr] %closure, ptr %own_job, align 8
+  store ptr %piece, ptr %task, align 8
+  %items_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 1
+  store ptr %own_items, ptr %items_at, align 4
+  %job_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 2
+  store ptr %own_job, ptr %job_at, align 8
+  %width_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 3
+  store i64 %width, ptr %width_at, align 8
+  store ptr @pe_side_part, ptr %post, align 8
+  %env_at = getelementptr { ptr, ptr }, ptr %post, i32 0, i32 1
+  store ptr %task, ptr %env_at, align 4
+  %at = shl i32 %lane, 4
+  %base = getelementptr i32, ptr @pe_side, i32 %at
+  %next = getelementptr i32, ptr %base, i32 1
+  %limit = getelementptr i32, ptr %base, i32 2
+  %slot = getelementptr i32, ptr %base, i32 3
+  %fault = getelementptr i32, ptr %base, i32 4
+  %count = trunc i64 %jobs to i32
+  store atomic i32 0, ptr %next monotonic, align 4
+  store atomic i32 %count, ptr %limit monotonic, align 4
+  store ptr %post, ptr %slot
+  store atomic i32 0, ptr %fault monotonic, align 4
+  store ptr %base, ptr @pe_side_owned
+  store atomic i32 1, ptr %base release, align 4
+  %pulse = atomicrmw add ptr @pe_cpu, i32 1 release
+  %woke = call i32 @llvm.wasm.memory.atomic.notify(ptr @pe_cpu, i32 4)
+  ret i8 0
+}
+
+define private fastcc i8 @pe_side_part(i64 %index, ptr %task) nounwind {
+  %items_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 1
+  %job_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 2
+  %width_at = getelementptr { ptr, ptr, ptr, i64 }, ptr %task, i32 0, i32 3
+  %code = load ptr, ptr %task
+  %items = load ptr, ptr %items_at
+  %job = load ptr, ptr %job_at
+  %width = load i64, ptr %width_at
+  %end = add nuw i64 %index, 1
+  %result = call fastcc i8 %code(ptr %items, ptr %job, i64 %index, i64 %end, i64 %width)
+  ret i8 %result
+}
+
+; Does what no helper has begun and waits for the rest.
+define hidden i8 @pe_thread_settle() nounwind {
+entry:
+  %depth = load i32, ptr @pe_side_nested
+  %inner = icmp ne i32 %depth, 0
+  br i1 %inner, label %up, label %outer
+up:
+  %less = sub i32 %depth, 1
+  store i32 %less, ptr @pe_side_nested
+  ret i8 0
+outer:
+  %base = load ptr, ptr @pe_side_owned
+  call void @pe_drain(ptr %base, i1 false)
+  call void @pe_finish(ptr %base)
+  store ptr null, ptr @pe_side_owned
+  ret i8 0
+}
+
+; A side lane stays open while its owner works on something else. A helper that finds
+; nothing left in it has to look elsewhere.
+define private i32 @pe_side_join(ptr %base) nounwind {
+entry:
+  %state = load atomic i32, ptr %base acquire, align 4
+  %open = trunc i32 %state to i1
+  br i1 %open, label %look, label %no
+look:
+  %next_at = getelementptr i32, ptr %base, i32 1
+  %limit_at = getelementptr i32, ptr %base, i32 2
+  %next = load atomic i32, ptr %next_at monotonic, align 4
+  %limit = load atomic i32, ptr %limit_at monotonic, align 4
+  %left = icmp ult i32 %next, %limit
+  br i1 %left, label %join, label %no
+join:
+  %some = call i32 @pe_join(ptr %base)
+  ret i32 %some
+no:
+  ret i32 0
 }
 
 define private void @pe_leave(ptr %base) nounwind {
@@ -747,21 +874,30 @@ retry:
 }
 
 define i32 @pe_prepare_help() "wasm-export-name"="pe_prepare_help" {
+entry:
+  %beside = call i32 @pe_side_join(ptr @pe_side)
+  %none = icmp eq i32 %beside, 0
+  br i1 %none, label %lanes, label %yes
+lanes:
   %draw = call i32 @pe_join(ptr getelementptr (i32, ptr @pe_cpu, i32 16))
   %idle = icmp eq i32 %draw, 0
   br i1 %idle, label %spare, label %yes
 spare:
+  %tick_beside = call i32 @pe_side_join(ptr getelementptr (i32, ptr @pe_side, i32 16))
+  %unasked = icmp eq i32 %tick_beside, 0
+  br i1 %unasked, label %last, label %yes
+last:
   %tick = call i32 @pe_join(ptr getelementptr (i32, ptr @pe_cpu, i32 32))
   ret i32 %tick
 yes:
   ret i32 1
 }
 
-; Only called in the failing worker, after its callback stack has unwound.
-define void @pe_prepare_stopped() "wasm-export-name"="pe_prepare_stopped" {
-  %posted = load ptr, ptr @pe_owned
+; Takes a lane back from the helpers after its owner failed.
+define private void @pe_withdraw(ptr %posted) nounwind {
+entry:
   %borrowed = icmp ne ptr %posted, null
-  br i1 %borrowed, label %close, label %check
+  br i1 %borrowed, label %close, label %done
 close:
   %before = atomicrmw and ptr %posted, i32 -2 acq_rel
   br label %join
@@ -775,10 +911,22 @@ wait:
 joined:
   %job = getelementptr i32, ptr %posted, i32 3
   store ptr null, ptr %job
+  br label %done
+done:
+  ret void
+}
+
+; Only called in the failing worker, after its callback stack has unwound.
+define void @pe_prepare_stopped() "wasm-export-name"="pe_prepare_stopped" {
+entry:
+  %posted = load ptr, ptr @pe_owned
+  call void @pe_withdraw(ptr %posted)
+  %beside = load ptr, ptr @pe_side_owned
+  call void @pe_withdraw(ptr %beside)
   store ptr null, ptr @pe_owned
+  store ptr null, ptr @pe_side_owned
+  store i32 0, ptr @pe_side_nested
   store i32 0, ptr @pe_inside
-  br label %check
-check:
   %base = load ptr, ptr @pe_claimed
   %holding = icmp ne ptr %base, null
   br i1 %holding, label %fault, label %done

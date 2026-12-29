@@ -1,0 +1,50 @@
+namespace pe_codec
+
+priv struct Half { name: str, sum: u64 = 0u64 }
+priv struct Whole { left: Half, right: Half, both: Vec<u64>, seen: u64 = 0u64 }
+
+priv enum HalfJob { Left(Half), Right(Half), Out }
+
+priv fn Whole.add(mut w: Whole, upto: u64) -> u64 {
+    let blank = || -> Half { Half { name: "" } }
+    let side: Vec<HalfJob> = [HalfJob.Left(std.mem.replace(mut w.left, blank())), HalfJob.Right(std.mem.replace(mut w.right, blank()))]
+    let n = side.len()
+    let out = PreparePool.alongside<HalfJob, u64>(mut side.items.slice_mut(0u64, n), |_: u64, mut one: [HalfJob]| {
+        one[0u64] = match move std.mem.replace(mut one[0u64], HalfJob.Out) {
+            .Left(h) => { for i in 0u64..upto { h.sum += i }; HalfJob.Left(move h) }
+            .Right(h) => { for i in 0u64..upto { h.sum += 2u64 * i }; HalfJob.Right(move h) }
+            .Out => HalfJob.Out
+        }
+    }, || {
+        let items = Vec.filled<u64>(4096u64, 1u64)
+        let len = items.len()
+        PreparePool.par_chunks_mut<u64>(mut items.items.slice_mut(0u64, len), 64u64, |at: u64, mut part: [u64]| {
+            for i in 0u64..part.len() { part[i] += at }
+        })
+        for v in items { w.seen += v }
+        w.both.push(w.seen)
+        w.seen
+    })
+    for job in move side {
+        match move job {
+            .Left(h) => w.left = move h
+            .Right(h) => w.right = move h
+            .Out => assert false
+        }
+    }
+    out
+}
+
+test "stages run beside each other and give back what they were lent" {
+    let w = Whole { left: Half { name: "left" }, right: Half { name: "right" }, both: [] }
+    let expected = 4096u64 + 64u64 * (63u64 * 64u64 / 2u64)
+    for turn in 1u64..20u64 {
+        assert w.add(1000u64) == expected * turn
+        assert w.left.name == "left" && w.right.name == "right"
+        assert w.left.sum == turn * 499500u64
+        assert w.right.sum == turn * 999000u64
+        assert w.both.len() == turn
+    }
+    let none: Vec<u64> = []
+    assert PreparePool.alongside<u64, u64>(mut none.items.slice_mut(0u64, 0u64), |_: u64, mut _one: [u64]| { assert false }, || 7u64) == 7u64
+}

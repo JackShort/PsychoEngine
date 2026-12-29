@@ -87,7 +87,7 @@ def scoped_batches(ir):
     # Keep Venom in charge of slice addressing, checked bounds and invocation
     # of the typed closure. Reuse the compiler's original function for each
     # [i, i+1) range on a worker's private stack.
-    pattern = r"^define [^\n]+\.pe_scoped_dispatch_[a-f0-9]+\$[a-f0-9]+\([^\n]*\)[^\n]*\{\n.*?^\}"
+    pattern = r"^define [^\n]+\.pe_scoped_(dispatch|post|settle)_[a-f0-9]+\$[a-f0-9]+\([^\n]*\)[^\n]*\{\n.*?^\}"
     if not re.search(pattern, ir, re.M | re.S):
         return ir
 
@@ -101,11 +101,24 @@ def scoped_batches(ir):
                 or "call fastcc i8 %" not in fn):
             raise ValueError("unknown scoped batch layout")
         symbol = header.split("@", 1)[1].split("(", 1)[0]
+        opening = header.split(" noinline")[0]
+        if match.group(1) == "settle":
+            return f"""{opening} noinline #0 {{
+  %result = call i8 @pe_thread_settle()
+  ret i8 %result
+}}"""
         piece = symbol + "_part"
         body = fn.replace("@" + symbol + "(", "@" + piece + "(", 1)
+        if match.group(1) == "post":
+            return body + f"""
+
+{opening} noinline #0 {{
+  %result = call i8 @pe_thread_post(ptr @{piece}, ptr %arg_0, ptr %arg_1, i64 %arg_4, i64 %arg_3)
+  ret i8 %result
+}}"""
         return body + f"""
 
-{header.split(" noinline")[0]} noinline #0 {{
+{opening} noinline #0 {{
   %task = alloca {{ptr, ptr, ptr, i64}}, align 8
   %slot = getelementptr {{ptr, ptr, ptr, i64}}, ptr %task, i32 0, i32 1
   %width = getelementptr {{ptr, ptr, ptr, i64}}, ptr %task, i32 0, i32 3
@@ -136,6 +149,8 @@ define private fastcc i8 @pe_work_part(i64 %index, ptr %task) nounwind {
   ret i8 %result
 }
 declare hidden i8 @pe_thread_dispatch(ptr, i64)
+declare hidden i8 @pe_thread_post(ptr, ptr, ptr, i64, i64)
+declare hidden i8 @pe_thread_settle()
 """
 
 

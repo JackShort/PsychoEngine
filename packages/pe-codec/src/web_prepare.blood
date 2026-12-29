@@ -23,6 +23,31 @@ priv fn pe_scoped_dispatch<T: std.Portable>(
     }
 }
 
+/// Lends the same ranges to workers and returns at once. Whoever posted them has to settle them before
+/// anything else looks at the items.
+@inline(never)
+priv fn pe_scoped_post<T: std.Portable>(
+    mut items: [T], job: |u64, mut [T]| -> () from {}, first: u64, count: u64, width: u64
+) {
+    for index in first..count {
+        let lo = index * width
+        let len = std.num.min(items.len() - lo, width)
+        job(index, mut items[lo..lo + len])
+    }
+}
+
+/// Runs the ranges that no worker has taken and waits for the others.
+@inline(never)
+priv fn pe_scoped_settle<T: std.Portable>(
+    mut items: [T], job: |u64, mut [T]| -> () from {}, first: u64, count: u64, width: u64
+) {
+    for index in first..count {
+        let lo = index * width
+        let len = std.num.min(items.len() - lo, width)
+        job(index, mut items[lo..lo + len])
+    }
+}
+
 @inline
 pub fn PreparePool.configured_threads() -> u64 {
     if std.os.target() is .Wasm { pe_scoped_worker_count() }
@@ -48,4 +73,25 @@ pub fn PreparePool.par_chunks_mut<T: std.Portable>(
     assert chunk_len > 0u64
     let count = 1u64 + (n - 1u64) / chunk_len
     pe_scoped_dispatch<T>(mut items, f, 0u64, count, chunk_len)
+}
+
+/// Runs `main` here while idle workers do `job` for each of `side`, and returns once all of it is done.
+/// `main` can still spread work of its own. For stages of a picture that need nothing of each other: give
+/// each what it changes as an item of `side`, and take it back afterwards. A job has one thread to itself.
+///
+/// Without workers `job` runs after `main`, in order. So neither may depend on what the other did.
+pub fn PreparePool.alongside<T: std.Portable, R>(
+    mut side: [T], job: |u64, mut [T]| -> () from {}, main: || -> R from {}
+) -> R {
+    let n = side.len()
+    if n == 0u64 { return main() }
+    if !(std.os.target() is .Wasm) || pe_scoped_worker_count() <= 1u64 {
+        let out = main()
+        for i in 0u64..n { job(i, mut side[i..i + 1u64]) }
+        return out
+    }
+    pe_scoped_post<T>(mut side, job, 0u64, n, 1u64)
+    let out = main()
+    pe_scoped_settle<T>(mut side, job, 0u64, n, 1u64)
+    out
 }
