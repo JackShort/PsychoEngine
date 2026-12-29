@@ -106,6 +106,16 @@ pub struct VegetationState {
     pub tables_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
     pub unshifted_roster_pos: Option<Vec<[f32; 3]>> = .None
     pub unshifted_stand_origins: Option<Vec<pe_math.Vec3>> = .None
+
+    // --- UE6-T3-G High-scale dynamic BendVolumes (512+), O(1) spatial hash & persistent TrampleGrid ---
+    pub bend_volumes: Vec<BendVolume> = Vec.new<BendVolume>()
+    pub bend_grid: BendSpatialGrid = BendSpatialGrid.empty()
+    pub trample_grid: TrampleGrid = TrampleGrid.empty()
+    pub persistent_trampling: bool = false
+    pub bend_grid_omitted: bool = false
+    pub trample_omitted: bool = false
+    pub trample_epoch: u64 = 0u64
+    pub prev_trample_grid: Option<(u64, TrampleGrid)> = .None
 }
 
 pub fn VegetationState.default() -> VegetationState {
@@ -166,7 +176,7 @@ pub fn VegetationState.from_project(
     let roster = pe_codec.SortedMap.new<PlotRegistration>()
     let stand_entities = Vec.new<StandEntityEntry>()
     let tramplers = pe_codec.SortedMap.new<TramplerRegistration>()
-    let seen_stable = Vec.new<u32>()
+    let seen_stable = U32IndexMap.with_capacity(project.entities.len())
 
     for i in 0u64..project.entities.len() {
         let e = project.entities[i]
@@ -177,13 +187,9 @@ pub fn VegetationState.from_project(
             let comp = PlotComponent.from_json(raw)?
             comp.validate()?
             let input = PlotInput.from_component(comp, e.id)
-            let dup: bool = for k in 0u64..seen_stable.len() {
-                if seen_stable[k] == input.stable { break true }
-            } else { false }
-            if dup {
+            if !seen_stable.insert_unique(input.stable, i) {
                 fail veg_err("duplicate vegetation Plot stable ID (status 24)")
             }
-            seen_stable.push(input.stable)
             let _ = roster.insert(e.id.clone(), PlotRegistration {
                 entity_id: e.id.clone()
                 input
@@ -394,6 +400,13 @@ pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
         bs.append_copy(src.gpu_bend_sources)
         bs
     }
+    let bend_volumes = if src.bend_volumes.is_empty() {
+        Vec.new<BendVolume>()
+    } else {
+        let bvs = Vec.with_capacity<BendVolume>(src.bend_volumes.len())
+        bvs.append_copy(src.bend_volumes)
+        bvs
+    }
     VegetationState {
         tick: src.tick
         world_seed: src.world_seed
@@ -446,6 +459,14 @@ pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
         tables_frame: src.tables_frame
         unshifted_roster_pos: .None
         unshifted_stand_origins: .None
+        bend_volumes: move bend_volumes
+        bend_grid: BendSpatialGrid.empty()
+        trample_grid: TrampleGrid.empty()
+        persistent_trampling: src.persistent_trampling
+        bend_grid_omitted: true
+        trample_omitted: true
+        trample_epoch: src.trample_epoch
+        prev_trample_grid: .None
     }
 }
 
@@ -591,6 +612,23 @@ pub fn VegetationState.receive_tables(mut dst: VegetationState, mut src: Vegetat
         dst.sync_world_anchor()
         dst.anchor_epoch = saved_ae
     }
+    if dst.bend_grid_omitted {
+        std.mem.swap(mut dst.bend_grid, mut src.bend_grid)
+        dst.bend_grid_omitted = false
+        src.bend_grid_omitted = true
+    }
+    if dst.trample_omitted {
+        std.mem.swap(mut dst.trample_grid, mut src.trample_grid)
+        dst.trample_omitted = false
+        src.trample_omitted = true
+        if dst.trample_epoch != src.trample_epoch {
+            if std.mem.replace(mut src.prev_trample_grid, Option<(u64, TrampleGrid)>.None) is .Some((prev_ep, prev_tg)) {
+                if prev_ep == dst.trample_epoch {
+                    dst.trample_grid = move prev_tg
+                }
+            }
+        }
+    }
 }
 
 pub fn VegetationState.rebuild_derived_with_water<W: pe_plugin.WaterField>(
@@ -656,6 +694,134 @@ pub fn VegetationState.rebuild_gpu_bend_sources(mut s: VegetationState) {
     for i in 0u64..n {
         s.gpu_bend_sources.push(GpuBendSource.from_contact(s.contacts[i], s.tick, recover))
     }
+    if !s.bend_volumes.is_empty() {
+        let vcap = if b > HIGH_SCALE_MAX_BEND_VOLUMES { b } else { HIGH_SCALE_MAX_BEND_VOLUMES }
+        for i in 0u64..s.bend_volumes.len() {
+            if s.gpu_bend_sources.len() >= vcap { break }
+            s.gpu_bend_sources.push(GpuBendSource.from_contact(s.bend_volumes[i].to_contact(), s.tick, recover))
+        }
+        s.bend_grid.rebuild_combined(s.contacts.view_of(), s.bend_volumes.view_of())
+    } else if s.contacts.len() > 16u64 {
+        s.bend_grid.rebuild_from_contacts(s.contacts.view_of())
+    } else if !s.bend_grid.is_empty() {
+        s.bend_grid.rebuild_from_contacts(s.contacts.view_of())
+    }
+}
+
+/// Enable persistent `TrampleGrid` foliage flattening trails with `cell_size_m` and `recovery_ticks`.
+pub fn VegetationState.enable_persistent_trampling(
+    mut s: VegetationState,
+    cell_size_m: f32,
+    recovery_ticks: u32,
+) {
+    s.persistent_trampling = true
+    if s.trample_grid.is_empty() {
+        s.trample_grid = TrampleGrid.with_config(cell_size_m, recovery_ticks)
+    } else {
+        if recovery_ticks >= 1u32 { s.trample_grid.default_recovery_ticks = recovery_ticks }
+    }
+}
+
+/// Register or update a dynamic `BendVolume` (demand-grown up to 512+ volumes) and rebuild
+/// the O(1) 2D spatial hash grid on demand.
+pub fn VegetationState.push_bend_volume(mut s: VegetationState, vol: BendVolume) {
+    let cap0 = s.config.budgets.max_bend_contacts.to_u64()
+    let cap = if cap0 < HIGH_SCALE_MAX_BEND_VOLUMES { cap0 } else { cap0 }
+    if s.bend_volumes.len() < cap {
+        s.bend_volumes.push(vol)
+    } else if !s.bend_volumes.is_empty() {
+        let oldest_idx: u64 = 0u64
+        let oldest_tick = s.bend_volumes[0u64].born_tick
+        for i in 1u64..s.bend_volumes.len() {
+            if s.bend_volumes[i].born_tick < oldest_tick {
+                oldest_tick = s.bend_volumes[i].born_tick
+                oldest_idx = i
+            }
+        }
+        s.bend_volumes[oldest_idx] = vol
+    }
+    if s.persistent_trampling {
+        s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+        s.trample_grid.stamp_bend_volume(vol, s.trample_grid.default_recovery_ticks)
+        s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+    }
+}
+
+/// Rebuild `s.bend_grid` over all active `contacts` + `bend_volumes` in O(M) for O(1) plot bend lookup.
+@deterministic
+pub fn VegetationState.rebuild_bend_spatial_grid(mut s: VegetationState) {
+    s.bend_grid.rebuild_combined(s.contacts.view_of(), s.bend_volumes.view_of())
+}
+
+/// Evaluate O(1) spatial-hash bends across all active `plants` (up to 4,096+ plots x 512+ bends)
+/// using `std.sync.SimPool` (`1T == 2T == 4T == 8T` bit-exact!).
+@deterministic
+pub fn VegetationState.eval_all_plots_bend_parallel(
+    s: VegetationState,
+    max_sources: u64,
+) -> Vec<BendEvaluation> {
+    s.bend_grid.eval_plots_parallel(
+        s.plants.view_of(),
+        s.tick,
+        s.config.trampling.recover_ticks,
+        max_sources,
+    )
+}
+
+/// Stamp an actor footpath directly into persistent `TrampleGrid`.
+@deterministic
+pub fn VegetationState.stamp_trample_actor(
+    mut s: VegetationState,
+    from_xz: [f32; 2],
+    to_xz: [f32; 2],
+    radius: f32,
+    strength: f32,
+    heading: [f32; 2],
+    recovery_ticks: u32,
+) {
+    s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+    s.trample_grid.stamp_actor(from_xz, to_xz, radius, strength, heading, recovery_ticks)
+    s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+}
+
+/// Stamp twin vehicle tracks directly into persistent `TrampleGrid`.
+@deterministic
+pub fn VegetationState.stamp_trample_vehicle(
+    mut s: VegetationState,
+    from_xz: [f32; 2],
+    to_xz: [f32; 2],
+    track_spacing: f32,
+    track_half_width: f32,
+    strength: f32,
+    recovery_ticks: u32,
+) {
+    s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+    s.trample_grid.stamp_vehicle(from_xz, to_xz, track_spacing, track_half_width, strength, recovery_ticks)
+    s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+}
+
+/// Stamp a radial explosion shockwave directly into persistent `TrampleGrid`.
+@deterministic
+pub fn VegetationState.stamp_trample_explosion(
+    mut s: VegetationState,
+    center_xz: [f32; 2],
+    radius: f32,
+    strength: f32,
+    recovery_ticks: u32,
+) {
+    s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+    s.trample_grid.stamp_explosion(center_xz, radius, strength, recovery_ticks)
+    s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+}
+
+/// Advance deterministic spring-back recovery on `trample_grid` by 1 tick.
+@deterministic
+pub fn VegetationState.step_persistent_trampling(mut s: VegetationState) -> u64 {
+    if s.trample_grid.is_empty() { return 0u64 }
+    s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+    let rem = s.trample_grid.step_recovery()
+    s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+    rem
 }
 
 @deterministic
@@ -768,6 +934,15 @@ pub fn VegetationState.shift(mut s: VegetationState, delta: [f32; 3]) {
         let src = s.gpu_bend_sources[i]
         src.shift_xz(delta)
         s.gpu_bend_sources[i] = src
+    }
+    for i in 0u64..s.bend_volumes.len() {
+        s.bend_volumes[i] = s.bend_volumes[i].shift_xz(delta)
+    }
+    if !s.bend_grid.is_empty() {
+        s.bend_grid.shift_frame(delta)
+    }
+    if !s.trample_grid.is_empty() || s.persistent_trampling {
+        s.trample_grid.shift_frame(delta)
     }
     s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
 }
@@ -1085,6 +1260,14 @@ pub fn VegetationState.snapshot_pre_physics_tramplers(
 }
 
 pub fn VegetationState.push_or_merge_contact(mut s: VegetationState, contact: BendContact, max_contacts: u64) {
+    if s.persistent_trampling {
+        s.prev_trample_grid = .Some((s.trample_epoch, s.trample_grid.clone_grid()))
+        s.trample_grid.stamp_actor(
+            contact.from, contact.to, contact.radius, contact.strength, contact.heading,
+            s.trample_grid.default_recovery_ticks,
+        )
+        s.trample_epoch = s.trample_epoch.wrapping_add(1u64)
+    }
     for i in 0u64..s.contacts.len() {
         let dx = s.contacts[i].to[0u64] - contact.to[0u64]
         let dz = s.contacts[i].to[1u64] - contact.to[1u64]
@@ -1251,7 +1434,7 @@ pub fn VegetationState.pulse_with_samplers(
     let seconds = tick.to_f32() / SIM_HZ
     let positions = Vec.with_capacity<[f32; 3]>(n)
     let inputs = Vec.with_capacity<PlotInput>(n)
-    let claimed = Vec.with_capacity<u32>(n)
+    let claimed = U32IndexMap.with_capacity(n)
 
     for i in 0u64..n {
         let reg = roster_list[i]
@@ -1266,13 +1449,9 @@ pub fn VegetationState.pulse_with_samplers(
             }
             inp.guild = t.guild
         }
-        let dup: bool = for k in 0u64..claimed.len() {
-            if claimed[k] == inp.stable { break true }
-        } else { false }
-        if dup {
+        if !claimed.insert_unique(inp.stable, i) {
             fail veg_err("duplicate vegetation stable ID (status 24)")
         }
-        claimed.push(inp.stable)
         positions.push(pos)
         inputs.push(inp)
     }
@@ -1296,6 +1475,21 @@ pub fn VegetationState.pulse_with_samplers(
     let next = Vec.with_capacity<Plant>(n)
     let seen_active = Vec.filled<bool>(s.plants.len(), false)
     let seen_dormant = Vec.filled<bool>(s.dormant.len(), false)
+    let active_map = if changed && !s.plants.is_empty() {
+        let m = U32IndexMap.with_capacity(s.plants.len())
+        for k in 0u64..s.plants.len() { let _ = m.insert_unique(s.plants[k].stable, k) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
+    let dormant_map = if changed && !s.dormant.is_empty() {
+        let m = U32IndexMap.with_capacity(s.dormant.len())
+        for k in 0u64..s.dormant.len() { let _ = m.insert_unique(s.dormant[k].stable, k) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
+    let retired_map = if !s.retired.is_empty() {
+        let m = U32IndexMap.with_capacity(s.retired.len())
+        for ri in 0u64..s.retired.len() { let _ = m.insert_unique(s.retired[ri][0u64], ri) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
 
     for i in 0u64..n {
         let reg = roster_list[i]
@@ -1308,32 +1502,14 @@ pub fn VegetationState.pulse_with_samplers(
             p = s.plants[i].clone_val()
             found_existing = true
         } else {
-            let act_idx: i64 = -1i64
-            for k in 0u64..s.plants.len() {
-                if s.plants[k].stable == inp.stable {
-                    act_idx = k.to_i64()
-                    break
-                }
-            }
-            if act_idx >= 0i64 {
-                let ui = act_idx.to_u64()
+            if active_map.get(inp.stable) is .Some(ui) {
                 seen_active[ui] = true
                 p = s.plants[ui].clone_val()
                 found_existing = true
-            } else {
-                let dorm_idx: i64 = -1i64
-                for k in 0u64..s.dormant.len() {
-                    if s.dormant[k].stable == inp.stable {
-                        dorm_idx = k.to_i64()
-                        break
-                    }
-                }
-                if dorm_idx >= 0i64 {
-                    let ui = dorm_idx.to_u64()
-                    seen_dormant[ui] = true
-                    p = s.dormant[ui].clone_val()
-                    found_existing = true
-                }
+            } else if dormant_map.get(inp.stable) is .Some(ui) {
+                seen_dormant[ui] = true
+                p = s.dormant[ui].clone_val()
+                found_existing = true
             }
         }
 
@@ -1345,13 +1521,10 @@ pub fn VegetationState.pulse_with_samplers(
                     p.size = t.size(p.age)
                 }
             }
-            for ri in 0u64..s.retired.len() {
-                if s.retired[ri][0u64] == inp.stable {
-                    p.lose(1.0f32)
-                    p.removed = s.retired[ri][1u64]
-                    p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-                    break
-                }
+            if retired_map.get(inp.stable) is .Some(ri) {
+                p.lose(1.0f32)
+                p.removed = s.retired[ri][1u64]
+                p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
             }
         }
 
@@ -1580,7 +1753,7 @@ priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
     let seconds = tick.to_f32() / SIM_HZ
     let positions = Vec.with_capacity<[f32; 3]>(n)
     let inputs = Vec.with_capacity<PlotInput>(n)
-    let claimed = Vec.with_capacity<u32>(n)
+    let claimed = U32IndexMap.with_capacity(n)
 
     for i in 0u64..n {
         let reg = roster_list[i]
@@ -1595,13 +1768,9 @@ priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
             }
             inp.guild = t.guild
         }
-        let dup: bool = for k in 0u64..claimed.len() {
-            if claimed[k] == inp.stable { break true }
-        } else { false }
-        if dup {
+        if !claimed.insert_unique(inp.stable, i) {
             fail veg_err("duplicate vegetation stable ID (status 24)")
         }
-        claimed.push(inp.stable)
         positions.push(pos)
         inputs.push(inp)
     }
@@ -1625,6 +1794,21 @@ priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
     let next = Vec.with_capacity<Plant>(n)
     let seen_active = Vec.filled<bool>(s.plants.len(), false)
     let seen_dormant = Vec.filled<bool>(s.dormant.len(), false)
+    let active_map = if changed && !s.plants.is_empty() {
+        let m = U32IndexMap.with_capacity(s.plants.len())
+        for k in 0u64..s.plants.len() { let _ = m.insert_unique(s.plants[k].stable, k) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
+    let dormant_map = if changed && !s.dormant.is_empty() {
+        let m = U32IndexMap.with_capacity(s.dormant.len())
+        for k in 0u64..s.dormant.len() { let _ = m.insert_unique(s.dormant[k].stable, k) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
+    let retired_map = if !s.retired.is_empty() {
+        let m = U32IndexMap.with_capacity(s.retired.len())
+        for ri in 0u64..s.retired.len() { let _ = m.insert_unique(s.retired[ri][0u64], ri) }
+        m
+    } else { U32IndexMap.with_capacity(0u64) }
 
     for i in 0u64..n {
         let reg = roster_list[i]
@@ -1637,32 +1821,14 @@ priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
             p = s.plants[i].clone_val()
             found_existing = true
         } else {
-            let act_idx: i64 = -1i64
-            for k in 0u64..s.plants.len() {
-                if s.plants[k].stable == inp.stable {
-                    act_idx = k.to_i64()
-                    break
-                }
-            }
-            if act_idx >= 0i64 {
-                let ui = act_idx.to_u64()
+            if active_map.get(inp.stable) is .Some(ui) {
                 seen_active[ui] = true
                 p = s.plants[ui].clone_val()
                 found_existing = true
-            } else {
-                let dorm_idx: i64 = -1i64
-                for k in 0u64..s.dormant.len() {
-                    if s.dormant[k].stable == inp.stable {
-                        dorm_idx = k.to_i64()
-                        break
-                    }
-                }
-                if dorm_idx >= 0i64 {
-                    let ui = dorm_idx.to_u64()
-                    seen_dormant[ui] = true
-                    p = s.dormant[ui].clone_val()
-                    found_existing = true
-                }
+            } else if dormant_map.get(inp.stable) is .Some(ui) {
+                seen_dormant[ui] = true
+                p = s.dormant[ui].clone_val()
+                found_existing = true
             }
         }
 
@@ -1674,13 +1840,10 @@ priv fn VegetationState.pulse_with_samplers_no_terrain_overwrite(
                     p.size = t.size(p.age)
                 }
             }
-            for ri in 0u64..s.retired.len() {
-                if s.retired[ri][0u64] == inp.stable {
-                    p.lose(1.0f32)
-                    p.removed = s.retired[ri][1u64]
-                    p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-                    break
-                }
+            if retired_map.get(inp.stable) is .Some(ri) {
+                p.lose(1.0f32)
+                p.removed = s.retired[ri][1u64]
+                p.seed = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
             }
         }
 
@@ -2708,14 +2871,25 @@ pub fn VegetationState.query_bend(s: VegetationState, args: std.json.Value) -> s
     if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
         fail veg_err("vegetation.bend point must be finite XZ within +/-10000 m")
     }
-    let eval = sweep_bend(
-        xz,
-        s.contacts.view_of(),
-        Option<BendMemory>.None,
-        s.tick,
-        s.config.trampling.recover_ticks,
-        s.config.trampling.max_sources.to_u64(),
-    )
+    let eval = if !s.bend_grid.is_empty() || !s.trample_grid.is_empty() {
+        sample_combined_bend(
+            s.bend_grid,
+            s.trample_grid,
+            xz,
+            s.tick,
+            s.config.trampling.recover_ticks,
+            if !s.bend_volumes.is_empty() { HIGH_SCALE_MAX_BEND_VOLUMES } else { s.config.trampling.max_sources.to_u64() },
+        )
+    } else {
+        sweep_bend(
+            xz,
+            s.contacts.view_of(),
+            Option<BendMemory>.None,
+            s.tick,
+            s.config.trampling.recover_ticks,
+            s.config.trampling.max_sources.to_u64(),
+        )
+    }
     let o = JObj.new()
     o.put("bend", jvec2(eval.bend))
     o.put("angle", jf32(eval.angle))
@@ -3022,10 +3196,25 @@ pub fn VegetationState.snapshot_bytes(s: VegetationState) -> Vec<u8> {
     w.f32(s.resolved_wetness)
     w.f32(s.resolved_snow)
 
-    // Only a world whose origin has moved carries frame & front suffix.
-    if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
+    // Only a world whose origin has moved or carrying high-scale bend_volumes/trample_grid
+    // writes the suffix; default worlds keep 100% byte-identical 1292-byte PEVG v2 parity.
+    let has_ext = !s.bend_volumes.is_empty() || !s.trample_grid.is_empty() || s.persistent_trampling
+    if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 || has_ext {
         w.f32s(s.frame)
         w.f32(s.front)
+    }
+    if has_ext {
+        let pet2: [u8; 4] = [80u8, 69u8, 84u8, 50u8] // "PET2"
+        w.bytes(pet2)
+        w.u32(1u32)
+        w.bool(s.persistent_trampling)
+        w.u32(s.bend_volumes.len().to_u32())
+        for i in 0u64..s.bend_volumes.len() {
+            push_bend_volume_le(mut w.buf, s.bend_volumes[i])
+        }
+        let tg_bytes = s.trample_grid.snapshot_petg()
+        w.u32(tg_bytes.len().to_u32())
+        w.bytes(tg_bytes.view_of())
     }
     w.buf
 }
@@ -3194,6 +3383,31 @@ pub fn VegetationState.restore_bytes(mut s: VegetationState, bytes: [u8]) fails 
     let frame: [f32; 3] = if r.pos < bytes.len() { r.f32_3(bytes)? } else { [0.0f32, 0.0f32, 0.0f32] }
     let front: f32 = if r.pos < bytes.len() { r.f32(bytes)? } else { 0.0f32 }
 
+    let persistent_trampling = false
+    let bend_volumes = Vec.new<BendVolume>()
+    let trample_grid = TrampleGrid.empty()
+    if r.pos + 8u64 <= bytes.len()
+        && bytes[r.pos] == 80u8
+        && bytes[r.pos + 1u64] == 69u8
+        && bytes[r.pos + 2u64] == 84u8
+        && bytes[r.pos + 3u64] == 50u8
+    {
+        let _ = r.take_n(bytes, 4u64)?
+        let ext_ver = r.u32(bytes)?
+        if ext_ver != 1u32 { fail veg_err("unsupported PET2 vegetation extension version") }
+        persistent_trampling = r.bool(bytes)?
+        let bv_len = r.u32(bytes)?.to_u64()
+        if bv_len > MAX_BEND_CONTACTS { fail veg_err("PET2 bend volumes exceed limit") }
+        bend_volumes = Vec.with_capacity<BendVolume>(if bv_len < 4096u64 { bv_len } else { 4096u64 })
+        for _ in 0u64..bv_len {
+            let start = r.take_n(bytes, BEND_VOLUME_WIRE_BYTES)?
+            bend_volumes.push(read_bend_volume_le(bytes, start)?)
+        }
+        let tg_len = r.u32(bytes)?.to_u64()
+        let tg_start = r.take_n(bytes, tg_len)?
+        trample_grid.restore_petg(bytes[tg_start..(tg_start + tg_len)])?
+    }
+
     if r.pos != bytes.len() {
         fail veg_err("trailing bytes in vegetation snapshot")
     }
@@ -3264,6 +3478,17 @@ pub fn VegetationState.restore_bytes(mut s: VegetationState, bytes: [u8]) fails 
     s.tables_frame = frame
     s.unshifted_roster_pos = .None
     s.unshifted_stand_origins = .None
+    s.persistent_trampling = persistent_trampling
+    s.bend_volumes = move bend_volumes
+    s.trample_grid = move trample_grid
+    s.bend_grid = BendSpatialGrid.empty()
+    if !s.bend_volumes.is_empty() {
+        s.bend_grid.rebuild_combined(s.contacts.view_of(), s.bend_volumes.view_of())
+    }
+    s.bend_grid_omitted = false
+    s.trample_omitted = false
+    s.trample_epoch = 0u64
+    s.prev_trample_grid = .None
     s.rebuild_derived_plain()
     s.sync_world_anchor()
     s.provisional = true

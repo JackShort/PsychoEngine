@@ -186,6 +186,106 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             jpush_kv(mut ks, mut vs, "height", jf32(h))
             return jencode(jobj(move ks, move vs))
         }
+        if method == "deformStats" {
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            let (stamps, carves) = match state.terrain.deform {
+                .Some(df) => (df.journal.len(), df.sdf_carves.len())
+                .None => (0u64, 0u64)
+            }
+            jpush_kv(mut ks, mut vs, "stamps", ju64(stamps))
+            jpush_kv(mut ks, mut vs, "sdfCarves", ju64(carves))
+            jpush_kv(mut ks, mut vs, "fieldDigest", jstr(state.terrain.last_field_digest))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "dataLayerState" {
+            let args = std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+            }
+            let name = match jget(args, "name") { .Some(.Str { value }) => value.clone(), _ => "" }
+            let st_name = match state.terrain.data_layers {
+                .Some(dl) => match dl.layer_state(name) {
+                    .Some(ls) => ls.to_name()
+                    .None => "missing"
+                }
+                .None => "missing"
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "name", jstr(name))
+            jpush_kv(mut ks, mut vs, "state", jstr(st_name))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "foliageMask" || method == "propMask" {
+            let args = std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+            }
+            let x = (jget(args, "x") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let z = (jget(args, "z") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let val: f32 = match (state.terrain.data_layers, state.terrain.field) {
+                (.Some(dl), .Some(fl)) => if method == "foliageMask" {
+                    dl.sample_foliage_mask(fl, x, z)
+                } else {
+                    dl.sample_prop_mask(fl, x, z)
+                }
+                _ => 1.0f32
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "mask", jf32(val))
+            return jencode(jobj(move ks, move vs))
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
+        }
+        if method == "crater" {
+            let x = (jget(args, "x") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let z = (jget(args, "z") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let r = (jget(args, "radius") ?? jf32(4.0f32)).as_f64().unwrap_or(4.0).to_f32()
+            let d = (jget(args, "depth") ?? jf32(1.5f32)).as_f64().unwrap_or(1.5).to_f32()
+            let rim_h = (jget(args, "rimHeight") ?? jf32(0.4f32)).as_f64().unwrap_or(0.4).to_f32()
+            let rim_w = (jget(args, "rimWidth") ?? jf32(1.5f32)).as_f64().unwrap_or(1.5).to_f32()
+            let mat = (jget(args, "material") ?? ju64(DEFORM_MAT_NONE.to_u64())).as_u64().unwrap_or(DEFORM_MAT_NONE.to_u64()).to_u16()
+            let splat = (jget(args, "scorch") ?? jf32(0.85f32)).as_f64().unwrap_or(0.85).to_f32()
+            let st = DeformStamp.crater(x, z, r, d, rim_h, rim_w, mat, splat).with_tick(at.tick)
+            let id = state.terrain.apply_deform_stamp(st) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "id", ju64(id))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "deformUndo" {
+            let count = (jget(args, "count") ?? ju64(1u64)).as_u64().unwrap_or(1u64)
+            let undone = state.terrain.undo_deform(count)
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "undone", ju64(undone))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "dataLayerSet" {
+            let name = match jget(args, "name") { .Some(.Str { value }) => value.clone(), _ => "" }
+            let state_str = match jget(args, "state") { .Some(.Str { value }) => value.clone(), _ => "activated" }
+            let .Some(ls) = DataLayerState.from_name(state_str) else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "invalid data layer state" }
+            }
+            let rebuilt = state.terrain.set_data_layer_state(name, ls) catch {
+                TerrainError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "rebuiltTiles", ju32(rebuilt))
+            return jencode(jobj(move ks, move vs))
+        }
         fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }
     }
 }

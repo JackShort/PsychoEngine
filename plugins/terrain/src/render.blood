@@ -259,6 +259,8 @@ pub struct TerrainSimState {
     pub pending_erosion: Option<PendingGpuErosionJob>
     pub gpu_erosion_dispatches: u32
     pub last_field_digest: str
+    pub deform: Option<RuntimeTerrainDeform>
+    pub data_layers: Option<DataLayerStack>
 }
 
 pub fn TerrainSimState.dormant() -> TerrainSimState {
@@ -273,6 +275,8 @@ pub fn TerrainSimState.dormant() -> TerrainSimState {
         pending_erosion: .None
         gpu_erosion_dispatches: 0u32
         last_field_digest: ""
+        deform: .None
+        data_layers: .None
     }
 }
 
@@ -340,6 +344,8 @@ pub fn TerrainSimState.clone_state(s: TerrainSimState) -> TerrainSimState {
         pending_erosion: match s.pending_erosion { .Some(job) => .Some(clone_pending_erosion(job)), .None => .None }
         gpu_erosion_dispatches: s.gpu_erosion_dispatches
         last_field_digest: s.last_field_digest.clone()
+        deform: match s.deform { .Some(df) => .Some(df.clone_deform()), .None => .None }
+        data_layers: match s.data_layers { .Some(dl) => .Some(dl.clone_stack()), .None => .None }
     }
 }
 
@@ -448,6 +454,85 @@ pub fn TerrainSimState.from_spec(spec: TerrainSpec, stage_gpu_erosion: bool) -> 
         pending_erosion: move pending_erosion
         gpu_erosion_dispatches: 0u32
         last_field_digest: move field_digest
+        deform: .None
+        data_layers: .None
+    }
+}
+
+/// Apply a runtime deformation stamp directly to `TerrainSimState.field` (lazily initializing
+/// `RuntimeTerrainDeform` on first edit) and refresh `last_field_digest`.
+pub fn TerrainSimState.apply_deform_stamp(mut s: TerrainSimState, stamp: DeformStamp) -> u64 fails { TerrainError } {
+    let taken_field = std.mem.replace(mut s.field, Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot deform dormant terrain without field") }
+    let taken_def = std.mem.replace(mut s.deform, Option<RuntimeTerrainDeform>.None)
+    let df = match move taken_def {
+        .Some(existing) => move existing
+        .None => RuntimeTerrainDeform.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+    }
+    let res = try df.apply_stamp(mut fl, stamp)
+    s.last_field_digest = fl.digest()
+    s.deform = .Some(move df)
+    s.field = .Some(move fl)
+    match res {
+        .Ok(id) => id
+        .Err(e) => fail e
+    }
+}
+
+/// Undo the last `count` runtime deformation stamps on `TerrainSimState.field`.
+pub fn TerrainSimState.undo_deform(mut s: TerrainSimState, count: u64) -> u64 {
+    let taken_field = std.mem.replace(mut s.field, Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { return 0u64 }
+    let taken_def = std.mem.replace(mut s.deform, Option<RuntimeTerrainDeform>.None)
+    let undone: u64 = match move taken_def {
+        .Some(df) => {
+            let u = df.undo(mut fl, count)
+            s.deform = .Some(move df)
+            u
+        }
+        .None => 0u64
+    }
+    s.last_field_digest = fl.digest()
+    s.field = .Some(move fl)
+    undone
+}
+
+/// Register a named World Partition `DataLayer` on `TerrainSimState`.
+pub fn TerrainSimState.register_data_layer(mut s: TerrainSimState, move layer: DataLayer) fails { TerrainError } {
+    let taken_field = std.mem.replace(mut s.field, Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot register data layer without field") }
+    let taken_dl = std.mem.replace(mut s.data_layers, Option<DataLayerStack>.None)
+    let dl = match move taken_dl {
+        .Some(existing) => move existing
+        .None => DataLayerStack.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+    }
+    let res = try dl.register_layer(mut fl, move layer)
+    s.last_field_digest = fl.digest()
+    s.data_layers = .Some(move dl)
+    s.field = .Some(move fl)
+    if res is .Err(e) { fail e }
+}
+
+/// Toggle a named World Partition `DataLayer` state (`Unloaded` / `Loaded` / `Activated`).
+pub fn TerrainSimState.set_data_layer_state(
+    mut s: TerrainSimState,
+    name: str,
+    new_state: DataLayerState,
+) -> u32 fails { TerrainError } {
+    let taken_field = std.mem.replace(mut s.field, Option<TerrainField>.None)
+    let .Some(fl) = move taken_field else { fail terrain_err("cannot toggle data layer without field") }
+    let taken_dl = std.mem.replace(mut s.data_layers, Option<DataLayerStack>.None)
+    let .Some(dl) = move taken_dl else {
+        s.field = .Some(move fl)
+        fail terrain_err("no data layers registered on terrain")
+    }
+    let res = try dl.set_layer_state(mut fl, name, new_state)
+    s.last_field_digest = fl.digest()
+    s.data_layers = .Some(move dl)
+    s.field = .Some(move fl)
+    match res {
+        .Ok(n) => n
+        .Err(e) => fail e
     }
 }
 
@@ -471,6 +556,16 @@ pub fn TerrainSimState.shift_frame(mut s: TerrainSimState, delta: pe_math.Vec3) 
         fl.shift_frame(d3)
         s.last_field_digest = fl.digest()
         s.field = .Some(move fl)
+    }
+    let taken_def = std.mem.replace(mut s.deform, Option<RuntimeTerrainDeform>.None)
+    if taken_def is .Some(df) {
+        df.shift_frame(d3)
+        s.deform = .Some(move df)
+    }
+    let taken_dl = std.mem.replace(mut s.data_layers, Option<DataLayerStack>.None)
+    if taken_dl is .Some(dl) {
+        dl.shift_frame(d3)
+        s.data_layers = .Some(move dl)
     }
     for i in 0u64..s.chunks.len() {
         s.chunks[i].anchor[0u64] += delta.x
@@ -528,6 +623,25 @@ impl pe_plugin.PluginState for TerrainSimState {
             art.push_u32_le(mut out, c.vertices.len().to_u32())
             art.push_u32_le(mut out, c.indices.len().to_u32())
         }
+        // Optional backward-compatible trailers for World Partition Data Layers (`PEDL`)
+        // and runtime terrain deformation journal (`PEDF`). Omitted when unused so baseline
+        // `PETR` v1 snapshots stay 100% byte-for-byte identical.
+        if s.data_layers is .Some(dl) {
+            if !dl.is_empty() {
+                let pedl = dl.snapshot_pedl()
+                art.push_u32_le(mut out, PEDL_MAGIC)
+                art.push_u32_le(mut out, pedl.len().to_u32())
+                art.push_slice(mut out, pedl.view_of())
+            }
+        }
+        if s.deform is .Some(df) {
+            if !df.is_empty() {
+                let pedf = df.snapshot_pedf()
+                art.push_u32_le(mut out, PEDF_MAGIC)
+                art.push_u32_le(mut out, pedf.len().to_u32())
+                art.push_slice(mut out, pedf.view_of())
+            }
+        }
         out
     }
 
@@ -584,6 +698,47 @@ impl pe_plugin.PluginState for TerrainSimState {
         off += 4u64
         if off + dig_len <= bytes.len() && dig_len > 0u64 {
             s.last_field_digest = std.text.from_utf8_lossy(bytes[off..(off + dig_len)])
+        }
+        off += dig_len
+        if off + 4u64 <= bytes.len() {
+            let n_chunks = art.read_u32_le(bytes, off).to_u64()
+            off += 4u64 + n_chunks * 28u64
+        }
+        while off + 8u64 <= bytes.len() {
+            let tag = art.read_u32_le(bytes, off)
+            let blen = art.read_u32_le(bytes, off + 4u64).to_u64()
+            off += 8u64
+            if off + blen > bytes.len() {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "terrain snapshot extension truncated" }
+            }
+            if tag == PEDL_MAGIC {
+                let taken_fl = std.mem.replace(mut s.field, Option<TerrainField>.None)
+                if taken_fl is .Some(fl) {
+                    let dl = DataLayerStack.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+                    let r = try dl.restore_pedl(mut fl, bytes[off..(off + blen)])
+                    s.last_field_digest = fl.digest()
+                    s.field = .Some(move fl)
+                    if r is .Err(TerrainError { message }) {
+                        fail pe_plugin.PluginError.RestoreFailed { reason: message }
+                    }
+                    s.data_layers = .Some(move dl)
+                }
+            } else if tag == PEDF_MAGIC {
+                let taken_fl = std.mem.replace(mut s.field, Option<TerrainField>.None)
+                if taken_fl is .Some(fl) {
+                    let df = RuntimeTerrainDeform.new(fl, DEFAULT_DEFORM_TILE_CELLS)
+                    let r = try df.restore_pedf(mut fl, bytes[off..(off + blen)])
+                    s.last_field_digest = fl.digest()
+                    s.field = .Some(move fl)
+                    if r is .Err(TerrainError { message }) {
+                        fail pe_plugin.PluginError.RestoreFailed { reason: message }
+                    }
+                    s.deform = .Some(move df)
+                }
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unknown terrain snapshot extension tag" }
+            }
+            off += blen
         }
     }
 }
