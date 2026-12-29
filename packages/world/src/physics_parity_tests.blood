@@ -295,6 +295,37 @@ test "planar Xz suppresses vertical gravity and slides purely in horizontal plan
 // 4. Wheels (Suspension, Drive, Brake, Equal-and-Opposite Reaction)
 // ============================================================================
 
+test "wheel mask excludes a rider from suspension without widening chassis contacts" {
+    let terrain = parity_flat_terrain()
+    let w = Physics.default()
+    let chassis = parity_box(.Dynamic, 0.2f32, 0.1f32, 0.5f32)
+    chassis.layer = 4u32
+    chassis.mask = 3u32
+    assert w.insert("frame", chassis, [0.0f32, 0.9f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for i in 0u64..3u64 {
+        let body = parity_box(.Static, 1.0f32, 0.05f32, 1.0f32)
+        body.layer = [1u32, 2u32, 8u32][i]
+        let name = ["road", "rider", "ignored"][i]
+        assert w.insert(name, body, [0.0f32, i.to_f32() * 0.22f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    let plain = Wheel.default()
+    plain.rest_length = 0.8f32
+    let road = plain
+    road.mask = 1u32
+    let excluded = plain
+    excluded.mask = 8u32
+    let .Ok(c) = w.wheel_contacts(terrain, "frame", [plain, road, excluded]) else { assert false; return }
+    let .Some(first) = c[0u64].hit else { assert false; return }
+    let .Some(second) = c[1u64].hit else { assert false; return }
+    assert first.id == "rider" && second.id == "road"
+    assert c[2u64].hit is .None
+    assert c[1u64].compression > 0.0f32 && c[0u64].compression > c[1u64].compression
+    let issues = Vec.new<Issue>()
+    let .Ok(v) = try std.json.Value.parse(r#"{"type":"wheel","value":{"mask":1}}"#) else { assert false; return }
+    let .Some(.Wheel { wheel }) = BodyAction.from_json(move v, "wheel", mut issues) else { assert false; return }
+    assert wheel.mask == 1u32 && issues.is_empty()
+}
+
 test "four-wheel vehicle settles on suspension, accelerates with drive and brakes" {
     let terrain = Terrain.flat(0.0f32)
     let w = Physics.default()
