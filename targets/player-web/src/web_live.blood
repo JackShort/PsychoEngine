@@ -106,7 +106,6 @@ pub fn parse_live_view_config(v: std.json.Value) -> WebLiveViewConfig {
 
 /// Lazily allocated GPU-resident targets & pipelines for `liveView` and `livePick`.
 /// Never allocated during normal gameplay; zero runtime cost when F1 inspector is closed.
-@derive(Copy)
 pub struct WebLiveGpu {
     pub width: u32
     pub height: u32
@@ -225,7 +224,7 @@ pub fn pack_live_present_uniform(
 }
 
 pub fn WebLiveInspector.release_gpu(mut live: WebLiveInspector, mut k: pe_render.Keeper) {
-    if live.gpu is .Some(g) {
+    if live.gpu.take() is .Some(g) {
         k.let_go([
             g.sight_view.lease, g.shaded_view.lease, g.wire_view.lease, g.overlay_view.lease,
             g.present_pipe.lease, g.present_bg.lease, g.outline_pipe.lease, g.outline_bg.lease,
@@ -239,7 +238,6 @@ pub fn WebLiveInspector.release_gpu(mut live: WebLiveInspector, mut k: pe_render
         k.release_buffer(.Rest, g.cfg_buf)
         k.release_buffer(.Rest, g.pick_sight_buf)
         k.release_buffer(.Rest, g.pick_val_buf)
-        live.gpu = .None
         live.last_sight_valid = false
         live.last_shaded_valid = false
     }
@@ -250,20 +248,20 @@ pub fn WebLiveInspector.ensure_gpu(
     mut k: pe_render.Keeper,
     width: u32,
     height: u32,
-) -> Result<WebLiveGpu, str> {
+) -> Result<(), str> {
     let w = std.num.max<u32>(width, 1u32)
     let h = std.num.max<u32>(height, 1u32)
-    if live.gpu is .Some(existing) {
-        if existing.width == w && existing.height == h {
-            return .Ok(existing)
-        }
-        live.release_gpu(mut k)
+    let match_size = match live.gpu {
+        .Some(existing) => existing.width == w && existing.height == h
+        .None => false
     }
+    if match_size { return .Ok(()) }
+    if live.gpu is .Some(_) { live.release_gpu(mut k) }
     let made = create_live_gpu(mut k, w, h) catch {
         _ => return .Err("failed to create live inspector GPU resources")
     }
-    live.gpu = .Some(made)
-    .Ok(made)
+    live.gpu = .Some(move made)
+    .Ok(())
 }
 
 priv fn create_live_gpu(
@@ -459,7 +457,9 @@ pub fn encode_web_live_view(
     let (frame_num, drawn_sz, _clip, _inv, exposure) = painter.diag_frame_meta()
     let w = std.num.max<u32>(drawn_sz[0u64], 1u32)
     let h = std.num.max<u32>(drawn_sz[1u64], 1u32)
-    let lg = live.ensure_gpu(mut k, w, h)?
+    live.ensure_gpu(mut k, w, h)?
+    let .Some(lg) = live.gpu.take() else { return .Err("live inspector GPU resources unavailable") }
+    defer { live.gpu = .Some(move lg) }
 
     // Resolve isolate tag span (exact single-tag or tag-range mask)
     let (low, high): (u32, u32) = if cfg.isolate && !cfg.selected_tags.is_empty() {
@@ -619,7 +619,9 @@ pub fn encode_web_live_pick(
     let (frame_num, drawn_sz, _clip, _inv, _exp) = painter.diag_frame_meta()
     let w = std.num.max<u32>(drawn_sz[0u64], 1u32)
     let h = std.num.max<u32>(drawn_sz[1u64], 1u32)
-    let lg = live.ensure_gpu(mut k, w, h)?
+    live.ensure_gpu(mut k, w, h)?
+    let .Some(lg) = live.gpu.take() else { return .Err("live inspector GPU resources unavailable") }
+    defer { live.gpu = .Some(move lg) }
 
     let ux = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
     let vy = pe_math.f32_clamp(v, 0.0f32, 1.0f32)

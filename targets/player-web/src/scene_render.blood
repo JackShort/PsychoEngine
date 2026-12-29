@@ -679,7 +679,6 @@ priv fn web_scene_geometry(
 
 /// Blit pipelines bringing `Painter.picture_view()` (`FMT_RGBA8UNORM`) and `ui_layer_tex`
 /// (`FMT_BGRA8UNORM`) onto swapchain `view = 0` (`format = 0`, browser `preferredFormat`).
-@derive(Copy)
 pub struct WebPresentBlit {
     pub present_pipe: pe_gpu_abi.RenderPipeline
     pub present_bg: pe_gpu_abi.BindGroup
@@ -1350,7 +1349,7 @@ priv fn finish_web_scene_painter_boxed(
     }
     let pic_view = running.view_of()[0u64].painter.picture_view()
     let present_opt: Option<WebPresentBlit> = match try WebPresentBlit.new(mut keeper, pic_view) {
-        .Ok(b) => .Some(b)
+        .Ok(b) => .Some(move b)
         .Err(_) => .None
     }
     let setup_hdr = keeper.dev.finish_frame()
@@ -1359,7 +1358,7 @@ priv fn finish_web_scene_painter_boxed(
         keeper: move keeper
         running: move running
         effects: move effects
-        present: present_opt
+        present: move present_opt
         live: WebLiveInspector.new()
         ui_pipes: .None
         ui_apart: false
@@ -1681,13 +1680,13 @@ priv fn WebScenePainter.encode_present_blit(mut sp: WebScenePainter) -> Result<(
         let made = WebPresentBlit.new(mut sp.keeper, pic_view) catch {
             e => return .Err("failed to create present blit: ${e}")
         }
-        sp.present = .Some(made)
+        sp.present = .Some(move made)
     }
-    let .Some(pb) = sp.present else { return .Ok(()) }
+    let .Some(pb) = sp.present.take() else { return .Ok(()) }
+    defer { sp.present = .Some(move pb) }
     pb.rebind_picture(mut sp.keeper, pic_view) catch {
         e => return .Err("failed to rebind present blit: ${e}")
     }
-    sp.present = .Some(pb)
     let enc = sp.scratch_enc.take() ?? pe_gpu_abi.CommandEncoder.new()
     defer { enc.reset(); sp.scratch_enc = .Some(move enc) }
     enc.begin_wide_pass("web_present_swapchain", [pe_gpu_abi.PassColor { view: 0u32, load: pe_gpu_abi.LOAD_CLEAR }], .None, pe_gpu_abi.PassExtra {})
@@ -2482,10 +2481,9 @@ priv fn WebScenePainter.fit_display(
     }
     sp.drawn = drawn
     sp.shown = shown
-    if sp.present is .Some(pb_in) {
-        let pb = pb_in
+    if sp.present.take() is .Some(pb) {
         let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
-        sp.present = .Some(pb)
+        sp.present = .Some(move pb)
     }
     .Ok(())
 }
@@ -2631,10 +2629,9 @@ pub fn WebScenePainter.replace_scene(
     sp.ocean_active = world.PluginServices.has_water(game.run.plugins)
     sp.last_tick_seen = game.run.state.tick
     sp.last_scene_epoch = game.scene_epoch
-    if sp.present is .Some(pb_in) {
-        let pb = pb_in
+    if sp.present.take() is .Some(pb) {
         let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
-        sp.present = .Some(pb)
+        sp.present = .Some(move pb)
     }
 
     let jw = std.json.Writer.new()

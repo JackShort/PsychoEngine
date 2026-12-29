@@ -26,7 +26,6 @@ priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
     }
 }
 
-@derive(Copy)
 priv struct UiBlitPass {
     size: [u32; 2]
     target_format: u32
@@ -549,15 +548,16 @@ pub fn ShownScene.draw_ui(
         .None => true
     }
     if need_blit {
-        if s.ui_blit is .Some(old_blit) {
+        if s.ui_blit.take() is .Some(old_blit) {
             old_blit.retire(mut k.dev)
         }
         let made_blit = UiBlitPass.new(mut k.dev, [need_w, need_h], target_format,s.surface_white) catch {
             e => return .Err("the UI composite layer could not be prepared: ${e}")
         }
-        s.ui_blit = .Some(made_blit)
+        s.ui_blit = .Some(move made_blit)
     }
-    let .Some(blit) = s.ui_blit else { return .Err("UI layer unavailable") }
+    let .Some(blit) = s.ui_blit.take() else { return .Err("UI layer unavailable") }
+    defer { s.ui_blit = .Some(move blit) }
     let enc = pe_gpu_abi.CommandEncoder.new()
     let n = if plane is .Some(sample) {
         pe_render.encode_planar_interface(
@@ -606,9 +606,9 @@ pub fn ShownScene.enable_swapchain_present(mut s: ShownScene, mut k: pe_render.K
 fn ShownScene.resize(mut s: ShownScene, mut k: pe_render.Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
     // The interface composites an independent layer at the displayed size.
     // Its destination view is chosen at draw time, along with format and white level.
-    if s.ui_blit is .Some(old) && old.size != shown {
-        old.retire(mut k.dev)
-        s.ui_blit = .None
+    let retire_blit = match s.ui_blit { .Some(old) => old.size != shown, .None => false }
+    if retire_blit {
+        if s.ui_blit.take() is .Some(old) { old.retire(mut k.dev) }
     }
     s.fresh = true
     if !s.stage.is_empty() {
@@ -763,15 +763,16 @@ test "internal resolution changes preserve the display sized interface pass" {
     let .Ok(scene) = ShownScene.open(mut k, move picture) else { assert false; return }
     let shown = [640u32, 360u32]
     let pass = UiBlitPass.new(mut k.dev, shown, pe_gpu_abi.FMT_RGBA8UNORM, scene.surface_white)?
-    scene.ui_blit = .Some(pass)
+    let (layer_lease, group_lease, pipe_lease) = (pass.layer.lease, pass.group.lease, pass.pipeline.lease)
+    scene.ui_blit = .Some(move pass)
     for drawn in [[464u32, 260u32], [400u32, 224u32], [320u32, 180u32], shown] {
         assert scene.resize(mut k, drawn, shown).is_ok()
         let .Some(current) = scene.ui_blit else { assert false; return }
-        assert current.layer.lease == pass.layer.lease && current.group.lease == pass.group.lease
-        assert current.pipeline.lease == pass.pipeline.lease
-        assert k.dev.leases.is_live(pass.pipeline.lease)
+        assert current.layer.lease == layer_lease && current.group.lease == group_lease
+        assert current.pipeline.lease == pipe_lease
+        assert k.dev.leases.is_live(pipe_lease)
     }
     assert scene.resize(mut k, [320u32, 180u32], [320u32, 180u32]).is_ok()
     assert scene.ui_blit is .None
-    assert !k.dev.leases.is_live(pass.pipeline.lease) && !k.dev.leases.is_live(pass.layer.lease)
+    assert !k.dev.leases.is_live(pipe_lease) && !k.dev.leases.is_live(layer_lease)
 }
