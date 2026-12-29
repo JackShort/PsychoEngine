@@ -15,7 +15,25 @@ pub const FOLIAGE_DENSE_TRI_PX: f32   = 6.0f32
 pub const VIS_TIMING_PAIR: u32        = 11u32
 pub const VIS_RASTER_WORKGROUPS: u32  = 512u32
 pub const MAX_RASTER_BBOX_PIXELS: i32 = 16384i32
+pub const MAX_VOXEL_SPLAT_RAD: i32    = 16i32
 pub const VIS_PLAIN_INDEX_BIT: u32    = 1u32 << 25u32
+pub const VIS_FOLIAGE_DENSE_BIT: u32  = 1u32 << 24u32
+pub const VIS_VOXEL_PAYLOAD_BIT: u32  = 0x8000_0000u32
+
+// Heightmap micro-displacement modes matching `vis_raster.wgsl::SW_DISP_*`.
+pub const SW_DISP_OFF: u32              = 0u32
+pub const SW_DISP_HEIGHTMAP_UV: u32     = 1u32
+pub const SW_DISP_ANALYTIC_WORLD_UV: u32 = 2u32
+pub const SW_DISP_HYBRID: u32           = 3u32
+
+// Feature flags in `SwMicroDispConfigGpu.grid_meta.w`.
+pub const SW_CFG_ALPHA_MAP: u32         = 1u32
+pub const SW_CFG_WIND_OVERRIDE: u32     = 2u32
+pub const SW_CFG_VOXEL_TEMPORAL: u32    = 4u32
+
+// Material & fast-path bits in `SwTriPacketGpu.info.y`.
+pub const SW_PKT_SINGLE_PX_BIT: u32     = 1u32 << 30u32
+pub const SW_PKT_ALPHA_MAP_BIT: u32     = 1u32 << 31u32
 
 // ---------------------------------------------------------------------------
 // `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` Structs
@@ -193,6 +211,139 @@ pub struct PieceListGpu {
     pub unused: u32
 }
 
+/// Exact 64-byte `std140` uniform matching `vis_raster.wgsl::SwMicroDispConfig`.
+/// `params.x == 0.0` or `grid_meta.z == SW_DISP_OFF` guarantees exact 0.0 displacement delta.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct SwMicroDispConfigGpu {
+    pub params: simd<f32, 4>       // x = disp_scale_m, y = disp_bias, z = uv_tile_x, w = uv_tile_y
+    pub wind_ctrl: simd<f32, 4>    // x = wind_amp, y = wind_phase, z = wind_freq, w = alpha_cutoff
+    pub grid_meta: simd<u32, 4>    // x = height_w, y = height_h, z = disp_mode, w = flags
+    pub origin_scale: simd<f32, 4> // x = world_origin_x, y = world_origin_z, z = world_freq, w = seam_blend
+}
+
+pub fn SwMicroDispConfigGpu.disabled() -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(0.0f32, 0.5f32, 1.0f32, 1.0f32)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(0u32, 0u32, SW_DISP_OFF, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.heightmap_uv(scale_m: f32, bias: f32, width: u32, height: u32, uv_tile: pe_math.Vec2) -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(scale_m, bias, uv_tile.x, uv_tile.y)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(width, height, SW_DISP_HEIGHTMAP_UV, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.analytic_world_uv(scale_m: f32, bias: f32, world_freq: f32, seam_blend: f32, uv_tile: pe_math.Vec2) -> SwMicroDispConfigGpu {
+    SwMicroDispConfigGpu {
+        params: f32x4(scale_m, bias, uv_tile.x, uv_tile.y)
+        wind_ctrl: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        grid_meta: u32x4(0u32, 0u32, SW_DISP_ANALYTIC_WORLD_UV, 0u32)
+        origin_scale: f32x4(0.0f32, 0.0f32, world_freq, seam_blend)
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_wind(cfg: SwMicroDispConfigGpu, amp: f32, phase: f32, freq: f32) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let wc = std.simd.f32x4.to_array(cfg.wind_ctrl)
+    let flags = gm[3u64] | SW_CFG_WIND_OVERRIDE
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: f32x4(amp, phase, freq, wc[3u64])
+        grid_meta: u32x4(gm[0u64], gm[1u64], gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+pub fn SwMicroDispConfigGpu.with_alpha_cutout(cfg: SwMicroDispConfigGpu, cutoff: f32, use_map: bool, map_w: u32, map_h: u32) -> SwMicroDispConfigGpu {
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let wc = std.simd.f32x4.to_array(cfg.wind_ctrl)
+    let flags = if use_map { gm[3u64] | SW_CFG_ALPHA_MAP } else { gm[3u64] & (~SW_CFG_ALPHA_MAP) }
+    let w = if use_map && map_w > 0u32 { map_w } else { gm[0u64] }
+    let h = if use_map && map_h > 0u32 { map_h } else { gm[1u64] }
+    SwMicroDispConfigGpu {
+        params: cfg.params
+        wind_ctrl: f32x4(wc[0u64], wc[1u64], wc[2u64], cutoff)
+        grid_meta: u32x4(w, h, gm[2u64], flags)
+        origin_scale: cfg.origin_scale
+    }
+}
+
+/// Exact 64-byte (1 GPU cache line) `std430` compacted screen-space triangle packet matching `vis_raster.wgsl::SwTriPacket`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwTriPacketGpu {
+    pub p01: simd<f32, 4>
+    pub p2_z01: simd<f32, 4>
+    pub uv_z2: simd<u32, 4>
+    pub info: simd<u32, 4>
+}
+
+/// Exact 16-byte `std430` dual-stream header matching `vis_raster.wgsl::SwPacketBuffer`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwPacketQueueHeader {
+    pub single_count: u32
+    pub multi_count: u32
+    pub dispatch_z: u32
+    pub reserved: u32
+}
+
+/// Exact 64-byte `std430` 4×4×4 foliage micro-voxel brick matching `vis_raster.wgsl::FoliageVoxelBrick`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FoliageVoxelBrickGpu {
+    pub aabb_min_area: simd<f32, 4> // xyz = local min, w = area_scale
+    pub aabb_max_cone: simd<f32, 4> // xyz = local max, w = normal_cone_cos
+    pub occ_attrs: simd<u32, 4>     // x = occ_lo, y = occ_hi, z = normal_oct, w = albedo_alpha
+    pub info: simd<u32, 4>          // x = dir_area, y = instance, z = cluster_id, w = packed_flags
+}
+
+pub fn FoliageVoxelBrickGpu.from_art(
+    brick: art.FoliageVoxelBrick,
+    instance: u32,
+    cluster_id: u32,
+    flags: u32,
+) -> FoliageVoxelBrickGpu {
+    FoliageVoxelBrickGpu {
+        aabb_min_area: f32x4(brick.min[0u64], brick.min[1u64], brick.min[2u64], brick.area_scale)
+        aabb_max_cone: f32x4(brick.max[0u64], brick.max[1u64], brick.max[2u64], brick.normal_cone_cos)
+        occ_attrs: u32x4(brick.occ_lo, brick.occ_hi, brick.normal_oct, brick.albedo_alpha)
+        info: u32x4(brick.dir_area, instance, cluster_id, flags)
+    }
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::FoliageVoxelQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FoliageVoxelQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic VisBuffer Math (Reverse-Z Depth Ordering, Payload Packing, Octahedral Normals)
 // ---------------------------------------------------------------------------
@@ -219,13 +370,202 @@ pub fn vis_pack_payload(cluster_idx: u32, tri_id: u32) -> u32 {
     ((cluster_idx + 1u32) << 10u32) | (tri_id & 1023u32)
 }
 
-/// Decodes a non-zero visibility payload into `(cluster_idx, tri_id)`.
+/// Decodes a non-zero triangle visibility payload into `(cluster_idx, tri_id)`.
+/// Returns `.None` for empty pixels or micro-voxel foliage pixels (`VIS_VOXEL_PAYLOAD_BIT`).
 @deterministic
 pub fn vis_unpack_payload(payload: u32) -> Option<(u32, u32)> {
-    if payload == 0u32 { return .None }
+    if payload == 0u32 || (payload & VIS_VOXEL_PAYLOAD_BIT) != 0u32 { return .None }
     let c1 = payload >> 10u32
     if c1 == 0u32 { return .None }
     .Some((c1 - 1u32, payload & 1023u32))
+}
+
+/// Packs `(brick_idx, cell_id)` (`cell_id in 0..64`) into a 32-bit visibility payload tagged
+/// with `VIS_VOXEL_PAYLOAD_BIT` (`0x8000_0000`), disjoint from triangle payloads.
+@deterministic
+pub fn vis_pack_voxel_payload(brick_idx: u32, cell_id: u32) -> u32 {
+    VIS_VOXEL_PAYLOAD_BIT | ((brick_idx & 0x01ff_ffffu32) << 6u32) | (cell_id & 63u32)
+}
+
+@deterministic
+pub fn vis_is_voxel_payload(payload: u32) -> bool {
+    (payload & VIS_VOXEL_PAYLOAD_BIT) != 0u32
+}
+
+@deterministic
+pub fn vis_unpack_voxel_payload(payload: u32) -> Option<(u32, u32)> {
+    if (payload & VIS_VOXEL_PAYLOAD_BIT) == 0u32 { return .None }
+    .Some(((payload >> 6u32) & 0x01ff_ffffu32, payload & 63u32))
+}
+
+/// Packs `(height, alpha)` in `[0, 1]` into one 32-bit `sw_height_alpha` texel word.
+@deterministic
+pub fn vis_pack_height_alpha(height: f32, alpha: f32) -> u32 {
+    let h16 = std.f32.round(pe_math.f32_clamp(height, 0.0f32, 1.0f32) * 65535.0f32).to_u32() & 0xffffu32
+    let a16 = std.f32.round(pe_math.f32_clamp(alpha, 0.0f32, 1.0f32) * 65535.0f32).to_u32() & 0xffffu32
+    h16 | (a16 << 16u32)
+}
+
+@deterministic
+pub fn vis_unpack_height_alpha(word: u32) -> (f32, f32) {
+    let h = (word & 0xffffu32).to_f32() / 65535.0f32
+    let a = ((word >> 16u32) & 0xffffu32).to_f32() / 65535.0f32
+    (h, a)
+}
+
+priv fn sw_fract_f32(x: f32) -> f32 { x - std.f32.floor(x) }
+
+priv fn sw_hash2_cpu(vx: f32, vy: f32) -> f32 {
+    let ax = sw_fract_f32(vx * 0.1031f32)
+    let ay = sw_fract_f32(vy * 0.1030f32)
+    let az = sw_fract_f32(vx * 0.0973f32)
+    let d = ax * (ay + 33.33f32) + ay * (az + 33.33f32) + az * (ax + 33.33f32)
+    sw_fract_f32(((ax + d) + (ay + d)) * (az + d))
+}
+
+priv fn sw_noise_cpu(px: f32, py: f32) -> f32 {
+    let cx = std.f32.floor(px); let cy = std.f32.floor(py)
+    let tx = px - cx; let ty = py - cy
+    let ux = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let uy = ty * ty * (3.0f32 - 2.0f32 * ty)
+    let a = sw_hash2_cpu(cx, cy)
+    let b = sw_hash2_cpu(cx + 1.0f32, cy)
+    let c = sw_hash2_cpu(cx, cy + 1.0f32)
+    let d = sw_hash2_cpu(cx + 1.0f32, cy + 1.0f32)
+    let top = a + (b - a) * ux
+    let bot = c + (d - c) * ux
+    top + (bot - top) * uy
+}
+
+priv fn sw_fbm_cpu(px: f32, py: f32) -> f32 {
+    let bx = 1.6f32 * px - 1.2f32 * py + 3.11f32
+    let by = 1.2f32 * px + 1.6f32 * py + 3.11f32
+    let cx = 1.6f32 * bx - 1.2f32 * by - 2.25f32
+    let cy = 1.2f32 * bx + 1.6f32 * by - 2.25f32
+    let dx = 1.6f32 * cx - 1.2f32 * cy
+    let dy = 1.2f32 * cx + 1.6f32 * cy
+    sw_noise_cpu(px, py) * 0.52f32
+        + sw_noise_cpu(bx, by) * 0.27f32
+        + sw_noise_cpu(cx, cy) * 0.144f32
+        + sw_noise_cpu(dx, dy) * 0.066f32
+}
+
+/// Deterministic CPU mirror of `vis_raster.wgsl::sw_sample_height_alpha` (bilinear wrap sample).
+@deterministic
+pub fn eval_sw_height_alpha_sample(field: [u32], gw: u32, gh: u32, uv: pe_math.Vec2) -> (f32, f32) {
+    if gw == 0u32 || gh == 0u32 || field.is_empty() { return (0.5f32, 1.0f32) }
+    let tcx = sw_fract_f32(uv.x) * gw.to_f32() - 0.5f32
+    let tcy = sw_fract_f32(uv.y) * gh.to_f32() - 0.5f32
+    let bx = std.f32.floor(tcx); let by = std.f32.floor(tcy)
+    let fx = tcx - bx; let fy = tcy - by
+    let gwi = gw.to_i32(); let ghi = gh.to_i32()
+    let x0 = (((bx.to_i32() % gwi) + gwi) % gwi).to_u32()
+    let y0 = (((by.to_i32() % ghi) + ghi) % ghi).to_u32()
+    let x1 = (x0 + 1u32) % gw
+    let y1 = (y0 + 1u32) % gh
+    let max_i = field.len() - 1u64
+    let (h00, a00) = vis_unpack_height_alpha(field[std.num.min((y0 * gw + x0).to_u64(), max_i)])
+    let (h10, a10) = vis_unpack_height_alpha(field[std.num.min((y0 * gw + x1).to_u64(), max_i)])
+    let (h01, a01) = vis_unpack_height_alpha(field[std.num.min((y1 * gw + x0).to_u64(), max_i)])
+    let (h11, a11) = vis_unpack_height_alpha(field[std.num.min((y1 * gw + x1).to_u64(), max_i)])
+    let ht = h00 + (h10 - h00) * fx
+    let hb = h01 + (h11 - h01) * fx
+    let at = a00 + (a10 - a00) * fx
+    let ab = a01 + (a11 - a01) * fx
+    (ht + (hb - ht) * fy, at + (ab - at) * fy)
+}
+
+/// Deterministic CPU mirror of `vis_raster.wgsl::sw_eval_micro_disp`.
+/// Strictly returns `Vec3.zero()` when `cfg.params[0] == 0.0` or `cfg.grid_meta[2] == SW_DISP_OFF`.
+@deterministic
+pub fn eval_sw_micro_displacement(
+    world_p: pe_math.Vec3,
+    world_n: pe_math.Vec3,
+    uv: pe_math.Vec2,
+    cfg: SwMicroDispConfigGpu,
+    field: [u32],
+) -> pe_math.Vec3 {
+    let pr = std.simd.f32x4.to_array(cfg.params)
+    let gm = std.simd.u32x4.to_array(cfg.grid_meta)
+    let os = std.simd.f32x4.to_array(cfg.origin_scale)
+    let scale = pr[0u64]
+    let mode = gm[2u64]
+    if scale == 0.0f32 || mode == SW_DISP_OFF { return pe_math.Vec3.zero() }
+    let tile_uv = pe_math.Vec2.new(uv.x * pr[2u64], uv.y * pr[3u64])
+    let wf = pe_math.f32_max(os[2u64], 1.0e-4f32)
+    let hw = sw_fbm_cpu((world_p.x - os[0u64]) * wf, (world_p.z - os[1u64]) * wf)
+    let hu = sw_fbm_cpu(tile_uv.x, tile_uv.y)
+    let sb = pe_math.f32_clamp(os[3u64], 0.0f32, 1.0f32)
+    let h_analytic = pe_math.f32_clamp(hw + (hu - hw) * sb, 0.0f32, 1.0f32)
+    let h = if mode == SW_DISP_HEIGHTMAP_UV {
+        let (hs, _) = eval_sw_height_alpha_sample(field, gm[0u64], gm[1u64], tile_uv)
+        hs
+    } else if mode == SW_DISP_ANALYTIC_WORLD_UV {
+        h_analytic
+    } else {
+        let (hs, _) = eval_sw_height_alpha_sample(field, gm[0u64], gm[1u64], tile_uv)
+        pe_math.f32_clamp(hs + (h_analytic - 0.5f32) * 0.25f32, 0.0f32, 1.0f32)
+    }
+    world_n.normalize().scale((h - pr[1u64]) * scale)
+}
+
+/// Deterministic CPU mirror of `vis_raster.wgsl::sw_eval_wind_core` (override mode).
+@deterministic
+pub fn eval_sw_wind_sway(
+    rest_p: pe_math.Vec3,
+    root: pe_math.Vec3,
+    bend_weight: f32,
+    amp: f32,
+    phase: f32,
+    freq: f32,
+    time_s: f32,
+    weather_wind: f32,
+) -> pe_math.Vec3 {
+    let w = pe_math.f32_max(0.0f32, bend_weight)
+    if w <= 0.0f32 || amp <= 0.0f32 { return pe_math.Vec3.zero() }
+    let wind = if weather_wind == 0.0f32 { 1.0f32 } else { weather_wind }
+    let abs_w = std.f32.abs(wind)
+    let w_mag = pe_math.f32_min(abs_w, 3.0f32 + 0.25f32 * pe_math.f32_max(0.0f32, abs_w - 3.0f32))
+    let w_eff = if wind < 0.0f32 { -w_mag } else { w_mag }
+    let tau_t = time_s * pe_math.f32_max(freq, 0.25f32) + phase
+    let gx = 0.9325048f32; let gz = 0.3611576f32
+    let cx = -0.3611576f32; let cz = 0.9325048f32
+    let root_phase = root.x * 0.27f32 + root.z * 0.19f32
+    let front = (root.x * gx + root.z * gz) * 0.09f32
+    let primary = std.f32.sin(tau_t * 1.45f32 - front + root_phase)
+        + 0.42f32 * std.f32.sin(tau_t * 2.73f32 - front * 1.6f32 + root_phase * 1.7f32)
+    let lateral = 0.35f32 * std.f32.sin(tau_t * 1.91f32 + root_phase * 2.3f32 + rest_p.y * 0.25f32)
+    let lean = 0.35f32 + 0.65f32 * primary
+    let scale = amp * w * w_eff
+    let xzx = (gx * lean + cx * lateral) * scale
+    let xzz = (gz * lean + cz * lateral) * scale
+    let droop = -0.18f32 * std.f32.sqrt(xzx * xzx + xzz * xzz)
+    let f_phase = rest_p.x * 2.31f32 + rest_p.y * 1.77f32 - rest_p.z * 1.93f32 + root_phase
+    let f_scale = amp * 0.25f32 * w * w_mag
+    pe_math.Vec3.new(
+        xzx + std.f32.sin(tau_t * 4.6f32 + f_phase) * f_scale,
+        droop + 0.55f32 * std.f32.cos(tau_t * 5.3f32 + f_phase * 1.3f32) * f_scale,
+        xzz + std.f32.cos(tau_t * 4.1f32 - f_phase * 0.8f32) * f_scale,
+    )
+}
+
+/// Deterministic CPU mirror of `vis_raster.wgsl::voxel_directional_coverage`.
+@deterministic
+pub fn eval_sw_voxel_coverage(brick: FoliageVoxelBrickGpu, local_view_dir: pe_math.Vec3) -> f32 {
+    let d = local_view_dir.normalize()
+    let ax = std.f32.abs(d.x); let ay = std.f32.abs(d.y); let az = std.f32.abs(d.z)
+    let l1 = pe_math.f32_max(ax + ay + az, 1.0e-5f32)
+    let ma = std.simd.u32x4.to_array(brick.info)
+    let ab = std.simd.f32x4.to_array(brick.aabb_min_area)
+    let da = ma[0u64]
+    let rx = (da & 255u32).to_f32() / 255.0f32
+    let ry = ((da >> 8u32) & 255u32).to_f32() / 255.0f32
+    let rz = ((da >> 16u32) & 255u32).to_f32() / 255.0f32
+    let diag_gain = (((da >> 24u32) & 255u32).to_f32() / 255.0f32) * 2.0f32
+    let cardinal = (ax * rx + ay * ry + az * rz) / l1
+    let iso = pe_math.f32_clamp((l1 - 1.0f32) / 0.7320508f32, 0.0f32, 1.0f32)
+    let gain = 1.0f32 + (diag_gain - 1.0f32) * iso
+    pe_math.f32_clamp(cardinal * ab[3u64] * gain, 0.0f32, 1.0f32)
 }
 
 /// Classifies whether a clustered patch is eligible for compute SW visbuffer rasterization
@@ -283,6 +623,12 @@ pub fn vis_raster_shader_wgsl() -> str fails { ShaderError } {
     linked_text(WGSL_VIS_RASTER, TextOptions {})?
 }
 
+/// Links `vis_raster.wgsl` with optional `FEAT_SUBGROUPS` (`enable subgroups;`) hardware prefix scans
+/// or the portable 3-barrier 2-level tiled shared-memory fallback (`subgroups = false`).
+pub fn vis_raster_shader_wgsl_for(subgroups: bool) -> str fails { ShaderError } {
+    linked_text(WGSL_VIS_RASTER, TextOptions { subgroups })?
+}
+
 /// Links the real `main.wgsl` forward material shader containing `@fragment fn vis_resolve`
 /// (zero stand-in WGSL).
 pub fn vis_resolve_shader_wgsl() -> str fails { ShaderError } {
@@ -294,8 +640,13 @@ pub fn vis_resolve_shader_wgsl() -> str fails { ShaderError } {
 pub struct VisBufferPipelines {
     pub width: u32
     pub height: u32
+    pub subgroups_enabled: bool
     pub frame_buf: pe_gpu_abi.Buffer
     pub sw_queue_buf: pe_gpu_abi.Buffer
+    pub sw_cfg_buf: pe_gpu_abi.Buffer
+    pub sw_packets_buf: pe_gpu_abi.Buffer
+    pub sw_height_alpha_buf: pe_gpu_abi.Buffer
+    pub foliage_voxels_buf: pe_gpu_abi.Buffer
     pub depth_buf: pe_gpu_abi.Buffer
     pub payload_buf: pe_gpu_abi.Buffer
     pub resolve_args_buf: pe_gpu_abi.Buffer
@@ -342,11 +693,23 @@ pub struct VisBufferPipelines {
     pub resolve_module: pe_gpu_abi.ShaderModule
     pub depth_bg: pe_gpu_abi.BindGroup
     pub payload_bg: pe_gpu_abi.BindGroup
+    pub depth_cached_bg: pe_gpu_abi.BindGroup
+    pub payload_cached_bg: pe_gpu_abi.BindGroup
+    pub foliage_voxels_bg: pe_gpu_abi.BindGroup
+    pub foliage_voxels_payload_bg: pe_gpu_abi.BindGroup
     pub unpack_bg: pe_gpu_abi.BindGroup
+    pub unpack_displaced_bg: pe_gpu_abi.BindGroup
+    pub unpack_voxels_bg: pe_gpu_abi.BindGroup
     pub resolve_bg: pe_gpu_abi.BindGroup
     pub raster_depth_pipe: pe_gpu_abi.ComputePipeline
     pub raster_payload_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_depth_cached_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_payload_cached_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_foliage_voxels_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_foliage_voxels_payload_pipe: pe_gpu_abi.ComputePipeline
     pub unpack_pipe: pe_gpu_abi.ComputePipeline
+    pub unpack_displaced_pipe: pe_gpu_abi.ComputePipeline
+    pub unpack_voxels_pipe: pe_gpu_abi.ComputePipeline
     pub resolve_pipe: pe_gpu_abi.RenderPipeline
     pub buffer_bytes: u64
 }
@@ -362,6 +725,11 @@ pub fn VisBufferPipelines.create(
     let h = if height > 0u32 { height } else { 1u32 }
     let pixels = w.to_u64() * h.to_u64()
     let sw_bytes = 16u64 + max_clusters.to_u64() * 16u64
+    let max_pkts = std.num.max(max_clusters.to_u64() * 64u64, 4096u64)
+    let pkt_bytes = 16u64 + max_pkts * std.Pod.pod_size<SwTriPacketGpu>()
+    let voxel_cap = std.num.max(max_clusters.to_u64(), 16u64)
+    let voxel_bytes = 16u64 + voxel_cap * std.Pod.pod_size<FoliageVoxelBrickGpu>()
+    let subgroups_enabled = device.has_subgroups()
     let global_frame = if frame_buf.size >= GLOBAL_FRAME_BYTES {
         frame_buf
     } else {
@@ -373,6 +741,22 @@ pub fn VisBufferPipelines.create(
 
     let sw_queue_buf = device.create_buffer("visbuffer_sw_queue", gpu.BufferDesc {
         size: sw_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let sw_cfg_buf = device.create_buffer("visbuffer_sw_cfg", gpu.BufferDesc {
+        size: std.Pod.pod_size<SwMicroDispConfigGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let sw_packets_buf = device.create_buffer("visbuffer_sw_packets", gpu.BufferDesc {
+        size: pkt_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)
+    })?
+    let sw_height_alpha_buf = device.create_buffer("visbuffer_sw_height_alpha", gpu.BufferDesc {
+        size: 64u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let foliage_voxels_buf = device.create_buffer("visbuffer_foliage_voxels", gpu.BufferDesc {
+        size: voxel_bytes
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
     let depth_buf = device.create_buffer("visbuffer_depth_u32", gpu.BufferDesc {
@@ -488,14 +872,20 @@ pub fn VisBufferPipelines.create(
         wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
     })?
 
-    let raster_wgsl = vis_raster_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let raster_wgsl = vis_raster_shader_wgsl_for(subgroups_enabled) catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
     let raster_module = device.create_shader_module("pe_vis_raster", raster_wgsl)?
     let resolve_wgsl = vis_resolve_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
     let resolve_module = device.create_shader_module("pe_vis_resolve", resolve_wgsl)?
 
     let raster_depth_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_depth", false)?
     let raster_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload", false)?
+    let raster_depth_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_depth_cached", false)?
+    let raster_payload_cached_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload_cached", false)?
+    let raster_foliage_voxels_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_foliage_voxels", false)?
+    let raster_foliage_voxels_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_foliage_voxels_payload", false)?
     let unpack_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_unpack", false)?
+    let unpack_displaced_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_unpack_displaced", false)?
+    let unpack_voxels_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_unpack_voxels", false)?
     let resolve_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "vis_resolve"
         vertex: resolve_module
@@ -513,7 +903,7 @@ pub fn VisBufferPipelines.create(
         })
     })?
 
-    // Exact per-pass auto-layout bind groups matching `origin/main:crates/render/src/visbuffer.rs`
+    // Exact per-pass auto-layout bind groups (every compute entry point stays <= 8 storage buffers!)
     let depth_bg = device.create_bind_group(raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
         whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf), whole(60u32, vertices_buf),
@@ -523,10 +913,38 @@ pub fn VisBufferPipelines.create(
         whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
         whole(7u32, payload_buf), whole(16u32, resolve_args_buf), whole(60u32, vertices_buf),
     ])?
+    let depth_cached_bg = device.create_bind_group(raster_depth_cached_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(17u32, sw_cfg_buf), whole(18u32, sw_packets_buf), whole(19u32, sw_height_alpha_buf), whole(60u32, vertices_buf),
+    ])?
+    let payload_cached_bg = device.create_bind_group(raster_payload_cached_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(6u32, depth_buf), whole(7u32, payload_buf),
+        whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(18u32, sw_packets_buf), whole(19u32, sw_height_alpha_buf),
+    ])?
+    let foliage_voxels_bg = device.create_bind_group(raster_foliage_voxels_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(4u32, instances_buf), whole(6u32, depth_buf),
+        whole(17u32, sw_cfg_buf), whole(20u32, foliage_voxels_buf),
+    ])?
+    let foliage_voxels_payload_bg = device.create_bind_group(raster_foliage_voxels_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(4u32, instances_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), whole(16u32, resolve_args_buf), whole(17u32, sw_cfg_buf), whole(20u32, foliage_voxels_buf),
+    ])?
     let unpack_bg = device.create_bind_group(unpack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
         whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
         whole(7u32, payload_buf), view(8u32, gbuf0_view), view(9u32, gbuf1_view), whole(60u32, vertices_buf),
+    ])?
+    let unpack_displaced_bg = device.create_bind_group(unpack_displaced_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), view(8u32, gbuf0_view), view(9u32, gbuf1_view),
+        whole(17u32, sw_cfg_buf), whole(19u32, sw_height_alpha_buf), whole(60u32, vertices_buf),
+    ])?
+    let unpack_voxels_bg = device.create_bind_group(unpack_voxels_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(4u32, instances_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), view(8u32, gbuf0_view), view(9u32, gbuf1_view),
+        whole(17u32, sw_cfg_buf), whole(20u32, foliage_voxels_buf),
     ])?
     // Exact 25 bindings of `main.wgsl::vis_resolve` (matching `origin/main:crates/render/src/render.rs::vis_resolve_groups`)
     let resolve_bg = device.create_bind_group(resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
@@ -540,10 +958,11 @@ pub fn VisBufferPipelines.create(
         whole(46u32, lamp_tables_buf), view(47u32, clouds_view), view(50u32, gbuf0_view), view(51u32, gbuf1_view),
     ])?
 
-    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes + 28u64
+    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes + 28u64 + pkt_bytes + voxel_bytes + 128u64
     VisBufferPipelines {
-        width: w, height: h, frame_buf: global_frame
-        sw_queue_buf, depth_buf, payload_buf, resolve_args_buf
+        width: w, height: h, subgroups_enabled, frame_buf: global_frame
+        sw_queue_buf, sw_cfg_buf, sw_packets_buf, sw_height_alpha_buf, foliage_voxels_buf
+        depth_buf, payload_buf, resolve_args_buf
         vertices_buf, indices_buf, instances_buf, joints_buf
         probes_buf, surfaces_buf, nodes_buf, lamps_buf, cells_buf, shadow_book_buf, lamp_tables_buf
         gbuf0_img, gbuf0_view, gbuf1_img, gbuf1_view, motion_img, motion_view
@@ -552,8 +971,12 @@ pub fn VisBufferPipelines.create(
         sun_wide_img, sun_wide_view, sun_pair_img, sun_pair_view
         profiles_img, profiles_view, clouds_img, clouds_view
         nearer_sampler, tile_sampler, raster_module, resolve_module
-        depth_bg, payload_bg, unpack_bg, resolve_bg
-        raster_depth_pipe, raster_payload_pipe, unpack_pipe, resolve_pipe, buffer_bytes
+        depth_bg, payload_bg, depth_cached_bg, payload_cached_bg
+        foliage_voxels_bg, foliage_voxels_payload_bg
+        unpack_bg, unpack_displaced_bg, unpack_voxels_bg, resolve_bg
+        raster_depth_pipe, raster_payload_pipe, raster_depth_cached_pipe, raster_payload_cached_pipe
+        raster_foliage_voxels_pipe, raster_foliage_voxels_payload_pipe
+        unpack_pipe, unpack_displaced_pipe, unpack_voxels_pipe, resolve_pipe, buffer_bytes
     }
 }
 
@@ -577,6 +1000,57 @@ pub fn encode_visbuffer_compute(
     run_over(mut enc, "visbuffer_raster_depth", vis.raster_depth_pipe, vis.depth_bg, wg, 1u32)
     run_over(mut enc, "visbuffer_raster_payload", vis.raster_payload_pipe, vis.payload_bg, wg, 1u32)
     run_over(mut enc, "visbuffer_unpack", vis.unpack_pipe, vis.unpack_bg, (vis.width + 7u32) / 8u32, (vis.height + 7u32) / 8u32)
+}
+
+/// Encodes the Nanite 2.0 single-transform compacted-packet + area-preserving micro-voxel foliage
+/// compute visibility pipeline (`vis_raster_depth_cached` + `vis_raster_foliage_voxels` ->
+/// `vis_raster_payload_cached` + `vis_raster_foliage_voxels_payload` -> `vis_unpack_displaced` +
+/// `vis_unpack_voxels`) onto `pe-gpu-abi`.
+pub fn encode_visbuffer_nanite2_compute(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cluster_count: u32,
+    voxel_brick_count: u32,
+) {
+    let tri_wg: u32 = if cluster_count == 0u32 {
+        0u32
+    } else if cluster_count > VIS_RASTER_WORKGROUPS {
+        VIS_RASTER_WORKGROUPS
+    } else {
+        cluster_count
+    }
+    let vox_wg: u32 = if voxel_brick_count == 0u32 {
+        0u32
+    } else if voxel_brick_count > VIS_RASTER_WORKGROUPS {
+        VIS_RASTER_WORKGROUPS
+    } else {
+        voxel_brick_count
+    }
+    enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
+    enc.clear_buffer(vis.payload_buf, 0u32, vis.payload_buf.size.to_u32())
+    // Clear the 16-byte `SwPacketBuffer` header (dispatch_x/y/z + atomic count).
+    enc.clear_buffer(vis.sw_packets_buf, 0u32, 16u32)
+
+    if tri_wg > 0u32 {
+        run_over(mut enc, "visbuffer_raster_depth_cached", vis.raster_depth_cached_pipe, vis.depth_cached_bg, tri_wg, 1u32)
+    }
+    if vox_wg > 0u32 {
+        run_over(mut enc, "visbuffer_raster_foliage_voxels", vis.raster_foliage_voxels_pipe, vis.foliage_voxels_bg, vox_wg, 1u32)
+    }
+    if tri_wg > 0u32 {
+        run_over(mut enc, "visbuffer_raster_payload_cached", vis.raster_payload_cached_pipe, vis.payload_cached_bg, VIS_RASTER_WORKGROUPS, 1u32)
+    }
+    if vox_wg > 0u32 {
+        run_over(mut enc, "visbuffer_raster_foliage_voxels_payload", vis.raster_foliage_voxels_payload_pipe, vis.foliage_voxels_payload_bg, vox_wg, 1u32)
+    }
+    let ux = (vis.width + 7u32) / 8u32
+    let uy = (vis.height + 7u32) / 8u32
+    if tri_wg > 0u32 {
+        run_over(mut enc, "visbuffer_unpack_displaced", vis.unpack_displaced_pipe, vis.unpack_displaced_bg, ux, uy)
+    }
+    if vox_wg > 0u32 {
+        run_over(mut enc, "visbuffer_unpack_voxels", vis.unpack_voxels_pipe, vis.unpack_voxels_bg, ux, uy)
+    }
 }
 
 /// Encodes the fullscreen material resolve pass (`main.wgsl::vis_resolve`) over the HDR + motion targets.

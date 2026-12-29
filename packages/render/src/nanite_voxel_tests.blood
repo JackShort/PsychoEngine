@@ -1,0 +1,153 @@
+/// Nanite 2.0 Micro-Voxel Foliage + Single-Transform Compute SW Rasterizer + Heightmap
+/// Micro-Displacement unit & WGSL layout/lint/pipeline tests (`vis_raster.wgsl` + `visbuffer.blood`).
+namespace pe_render
+
+test "nanite2 voxel & sw raster: WGSL struct layouts lockstep with @pod @gpu_layout (<104B)" {
+    assert std.GpuLayout.gpu_size<SwMicroDispConfigGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<SwTriPacketGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<SwPacketQueueHeader>() == 16u64
+    assert std.GpuLayout.gpu_size<FoliageVoxelBrickGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<FoliageVoxelQueueHeader>() == 16u64
+
+    assert_wgsl_struct_size(WGSL_VIS_RASTER, "SwMicroDispConfig", std.GpuLayout.gpu_size<SwMicroDispConfigGpu>())
+    assert_wgsl_struct_size(WGSL_VIS_RASTER, "SwTriPacket", std.GpuLayout.gpu_size<SwTriPacketGpu>())
+    assert_wgsl_struct_size(WGSL_VIS_RASTER, "FoliageVoxelBrick", std.GpuLayout.gpu_size<FoliageVoxelBrickGpu>())
+}
+
+test "nanite2 voxel & sw raster: portable and FEAT_SUBGROUPS vis_raster.wgsl pass all browser WGSL lints" {
+    let portable = vis_raster_shader_wgsl_for(false) catch { _ => { assert false; return } }
+    let subgroups = vis_raster_shader_wgsl_for(true) catch { _ => { assert false; return } }
+
+    // Portable fallback uses 2-level tiled shared memory scan with zero WGSL extensions
+    assert !portable.contains("enable subgroups;")
+    assert portable.contains("scan_tiles")
+    assert portable.contains("fn vis_scan64(")
+    // Subgroups fast-path activates `enable subgroups;` and hardware subgroup scans
+    assert subgroups.contains("enable subgroups;")
+    assert subgroups.contains("subgroupExclusiveAdd(")
+    assert subgroups.contains("subgroupAdd(")
+    assert !subgroups.contains("/*OE_SG_")
+
+    let entries: [str; 12] = [
+        "vis_raster_depth", "vis_raster_payload",
+        "vis_raster_depth_cached", "vis_raster_payload_cached",
+        "vis_raster_foliage_voxels", "vis_raster_foliage_voxels_payload",
+        "vis_unpack", "vis_unpack_displaced", "vis_unpack_voxels",
+        "pose_skinned_nodes", "pose_walked_nodes", "pose_skinned_floors",
+    ]
+    verify_linked_wgsl_module("vis_raster_portable", portable, entries)
+    verify_linked_wgsl_module("vis_raster_subgroups", subgroups, entries)
+
+    assert find_wgsl_hidden_builtins(WGSL_VIS_RASTER).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_VIS_RASTER).is_empty()
+    assert find_wgsl_lost_stores(WGSL_VIS_RASTER).is_empty()
+}
+
+test "nanite2 voxel & sw raster: payload encoding keeps triangles and micro-voxels strictly disjoint" {
+    for c in [0u32, 1u32, 42u32, 1999u32, 65535u32] {
+        for t in [0u32, 1u32, 255u32, 511u32] {
+            let p = vis_pack_payload(c, t)
+            assert p != 0u32 && !vis_is_voxel_payload(p)
+            assert vis_unpack_payload(p) == .Some((c, t))
+            assert vis_unpack_voxel_payload(p).is_none()
+        }
+    }
+    for b in [0u32, 1u32, 1999u32, 100000u32] {
+        for cell in [0u32, 17u32, 31u32, 63u32] {
+            let vp = vis_pack_voxel_payload(b, cell)
+            assert vp != 0u32 && vis_is_voxel_payload(vp)
+            assert vis_unpack_voxel_payload(vp) == .Some((b, cell))
+            assert vis_unpack_payload(vp).is_none()
+        }
+    }
+}
+
+test "nanite2 voxel & sw raster: heightmap micro-displacement is exact 0 delta when disabled and deterministic when active" {
+    let p = pe_math.Vec3.new(2.5f32, 1.25f32, -3.75f32)
+    let n = pe_math.Vec3.new(0.2f32, 0.96f32, -0.18f32).normalize()
+    let uv = pe_math.Vec2.new(0.37f32, 0.62f32)
+
+    // Build a 4x4 height + alpha field (height ramp + alpha cutout disk)
+    let field = Vec.with_capacity<u32>(16u64)
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let h = (x.to_f32() + y.to_f32() * 4.0f32) / 15.0f32
+            let dx = (x.to_f32() + 0.5f32) / 4.0f32 - 0.5f32
+            let dy = (y.to_f32() + 0.5f32) / 4.0f32 - 0.5f32
+            let a = if dx * dx + dy * dy <= 0.14f32 { 1.0f32 } else { 0.0f32 }
+            field.push(vis_pack_height_alpha(h, a))
+        }
+    }
+
+    // 1. Disabled config (`disp_scale == 0` OR `mode == SW_DISP_OFF`) -> STRICTLY 0.0 bit-for-bit!
+    let off_cfg = SwMicroDispConfigGpu.disabled()
+    let d0 = eval_sw_micro_displacement(p, n, uv, off_cfg, field.view_of())
+    assert d0.x == 0.0f32 && d0.y == 0.0f32 && d0.z == 0.0f32
+
+    let zero_scale_cfg = SwMicroDispConfigGpu.heightmap_uv(0.0f32, 0.5f32, 4u32, 4u32, pe_math.Vec2.new(1.0f32, 1.0f32))
+    let d1 = eval_sw_micro_displacement(p, n, uv, zero_scale_cfg, field.view_of())
+    assert d1.x == 0.0f32 && d1.y == 0.0f32 && d1.z == 0.0f32
+
+    // 2. Heightmap UV mode displaces strictly along world normal with magnitude proportional to scale
+    let hm_cfg = SwMicroDispConfigGpu.heightmap_uv(0.08f32, 0.0f32, 4u32, 4u32, pe_math.Vec2.new(1.0f32, 1.0f32))
+    let d_hm = eval_sw_micro_displacement(p, n, uv, hm_cfg, field.view_of())
+    assert d_hm.length() > 0.005f32 && d_hm.length() <= 0.081f32
+    assert d_hm.normalize().dot(n) > 0.9999f32
+
+    // 3. Analytic world/UV mode is deterministic, non-zero, and seam-invariant when seam_blend == 0
+    let an_cfg = SwMicroDispConfigGpu.analytic_world_uv(0.05f32, 0.0f32, 2.0f32, 0.0f32, pe_math.Vec2.new(1.0f32, 1.0f32))
+    let d_an_a = eval_sw_micro_displacement(p, n, pe_math.Vec2.new(0.1f32, 0.2f32), an_cfg, field.view_of())
+    let d_an_b = eval_sw_micro_displacement(p, n, pe_math.Vec2.new(0.9f32, 0.8f32), an_cfg, field.view_of())
+    assert d_an_a.length() > 0.001f32
+    assert std.f32.abs(d_an_a.x - d_an_b.x) < 1.0e-6f32 && std.f32.abs(d_an_a.y - d_an_b.y) < 1.0e-6f32
+
+    // 4. Alpha cutout map center vs corner
+    let (_, a_center) = eval_sw_height_alpha_sample(field.view_of(), 4u32, 4u32, pe_math.Vec2.new(0.5f32, 0.5f32))
+    let (_, a_corner) = eval_sw_height_alpha_sample(field.view_of(), 4u32, 4u32, pe_math.Vec2.new(0.05f32, 0.05f32))
+    assert a_center > 0.7f32 && a_corner < 0.3f32
+
+    // 5. Procedural wind sway is exact zero at anchored root (`bend_weight == 0`) and active at flexible tip
+    let root = pe_math.Vec3.new(1.0f32, 0.0f32, -2.0f32)
+    let w_root = eval_sw_wind_sway(p, root, 0.0f32, 0.25f32, 0.5f32, 1.0f32, 1.2f32, 1.5f32)
+    let w_tip = eval_sw_wind_sway(p, root, 1.0f32, 0.25f32, 0.5f32, 1.0f32, 1.2f32, 1.5f32)
+    assert w_root.x == 0.0f32 && w_root.y == 0.0f32 && w_root.z == 0.0f32
+    assert w_tip.length() > 0.01f32 && w_tip.y != 0.0f32
+}
+
+test "nanite2 voxel & sw raster: VisBufferPipelines wires FEAT_SUBGROUPS and encodes cached + voxel compute passes" {
+    let dev_sg = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 77u64)
+    dev_sg.set_features(pe_gpu_abi.FEAT_SUBGROUPS)
+    let frame_buf = dev_sg.create_buffer("frame", gpu.BufferDesc {
+        size: GLOBAL_FRAME_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => { assert false; return } }
+    let vis = VisBufferPipelines.create(mut dev_sg, frame_buf, 320u32, 180u32, 256u32) catch { _ => { assert false; return } }
+    assert vis.subgroups_enabled
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    encode_visbuffer_nanite2_compute(vis, mut enc, 128u32, 32u32)
+    let _ = dev_sg.submit_hidden(enc) catch { _ => { assert false; return } }
+    // 6 compute dispatches: depth_cached, foliage_voxels, payload_cached, foliage_voxels_payload, unpack_displaced, unpack_voxels
+    assert dev_sg.stream.compute_dispatches == 6u32
+
+    // Also verify art.FoliageVoxelBrick -> FoliageVoxelBrickGpu directional coverage parity
+    let art_brick = art.FoliageVoxelBrick {
+        node_index: 0u32
+        occ_lo: 0xffff_ffffu32
+        occ_hi: 0x0000_ffffu32
+        min: [-0.5f32, -0.5f32, -0.5f32]
+        max: [0.5f32, 0.5f32, 0.5f32]
+        normal_oct: art.voxel_oct_encode(pe_math.Vec3.unit_y())
+        normal_cone_cos: 0.7f32
+        albedo_alpha: 0xff60_b040u32
+        dir_area: 0x80cc_ff99u32
+        area_scale: 0.72f32
+        source_tris: 512u32
+    }
+    let gpu_brick = FoliageVoxelBrickGpu.from_art(art_brick, 5u32, 12u32, VIS_FOLIAGE_DENSE_BIT)
+    for d in [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32)] {
+        let a_cov = art_brick.directional_coverage(d)
+        let g_cov = eval_sw_voxel_coverage(gpu_brick, d)
+        assert std.f32.abs(a_cov - g_cov) < 1.0e-5f32
+    }
+}
