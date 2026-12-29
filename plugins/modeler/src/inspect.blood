@@ -141,8 +141,28 @@ fn cached_inspect_model(
         return out.text()
     }
 
+    // Pre-fetch scene records needed by `what == "place"` before evaluating the recipe,
+    // avoiding `PluginError.Waiting` retries that would re-run recipe evaluation.
+    if what == "place" {
+        let game_txt = ctx.record("game.json")? ?? "{}"
+        let game_v = place_value(game_txt)?
+        let scene_name = text_arg(game_v, "scene") ?? "main"
+        let _ = ctx.record("scenes/${scene_name}.scene.json")?
+    }
+
+    // Only synthesize procedural textures when pictures, reference comparison, or layer/mask inspection need them.
+    let want_views = match args.get_view("views") { .Some(.List { items }) => items.len() > 0u64, _ => true }
+    let will_draw = (pictured || what == "pictures" || what == "section") && (
+        args.get_view("reference") is .Some(_)
+        || args.get_view("poses") is .Some(_)
+        || want_views
+    )
+    let needs_finish = only_layer is .Some(_)
+        || (what == "compare" && want_views)
+        || will_draw
+
     // Everything else rebuilds the model from its stored recipe.
-    let rebuilt = cached_rebuild(mut cache, mut ctx, rec, only_layer)?
+    let rebuilt = cached_rebuild(mut cache, mut ctx, rec, only_layer, needs_finish)?
     if !rebuilt.missing.is_empty() { out.put("findings", [f.to_json() for f in rebuilt.missing]) }
     let notices = rebuilt.notices.clone()
     if (pictured || what == "pictures" || what == "section") && style.look == "quick" && !rec.shared.is_empty() {
@@ -312,7 +332,7 @@ fn cached_inspect_model(
         }
         return out.text()
     } else if what == "place" {
-        let (_, _, fits_by_part) = build_model_facts(model)
+        let (_, _, fits_by_part, _) = model_facts_with_history(model, .Some(rec.clone()))
         let parg = match args.get_view("place") { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
         let previous=place_child(place_child(loaded.asset_json,"settings"),"modelerPlacement")
         let placed = build_placement(mut ctx,id,model,rec,fits_by_part.view_of(),parg,previous)?

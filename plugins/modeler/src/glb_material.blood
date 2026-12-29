@@ -11,35 +11,53 @@ priv struct GlbPaint {
     colour_only:bool = false
 }
 
-priv fn glb_png(mut out:GlbArchive,name:str,src:[u8],n:u64,rgba:bool,limit:u64)->u64 {
-    let edge=std.num.min(n,limit)
-    let png=Vec.new<u8>()
-    if n==edge {
-        png=if rgba {kernel.finish.rgba(n,src)} else {kernel.finish.rgb(n,src)}
+priv struct EncodedGlbPng {
+    name: str
+    edge: u64
+    png: Vec<u8>
+    smaller: Option<str>
+}
+
+priv fn glb_encode_png_one(name: str, src: [u8], n: u64, rgba: bool, limit: u64) -> EncodedGlbPng {
+    let edge = std.num.min(n, limit)
+    let png = Vec.new<u8>()
+    let smaller: Option<str> = .None
+    if n == edge {
+        png = if rgba { kernel.finish.rgba(n, src) } else { kernel.finish.rgb(n, src) }
     } else {
-        let pixels=Vec.with_capacity<u8>(n*n*4)
-        if rgba {glb_add(mut pixels,src)} else {
-            for i in 0..n*n {
-                pixels.push(src[i*3]);pixels.push(src[i*3+1]);pixels.push(src[i*3+2]);pixels.push(255u8)
+        let pixels = Vec.with_capacity<u8>(n * n * 4)
+        if rgba { glb_add(mut pixels, src) } else {
+            for i in 0..n * n {
+                pixels.push(src[i * 3]); pixels.push(src[i * 3 + 1]); pixels.push(src[i * 3 + 2]); pixels.push(255u8)
             }
         }
-        let small=art.vt_resize_rgba_triangle(pixels,n.to_u32(),n.to_u32(),edge.to_u32(),edge.to_u32())
-        if rgba {png=kernel.finish.rgba(edge,small)}
+        let small = art.vt_resize_rgba_triangle(pixels, n.to_u32(), n.to_u32(), edge.to_u32(), edge.to_u32())
+        if rgba { png = kernel.finish.rgba(edge, small) }
         else {
-            let rgb=Vec.with_capacity<u8>(edge*edge*3)
-            for i in 0..edge*edge {rgb.push(small[i*4]);rgb.push(small[i*4+1]);rgb.push(small[i*4+2])}
-            png=kernel.finish.rgb(edge,rgb)
+            let rgb = Vec.with_capacity<u8>(edge * edge * 3)
+            for i in 0..edge * edge { rgb.push(small[i * 4]); rgb.push(small[i * 4 + 1]); rgb.push(small[i * 4 + 2]) }
+            png = kernel.finish.rgb(edge, rgb)
         }
-        let entry=Fields.new()
-        entry.put("name",name)
-        entry.put("from",[n,n])
-        entry.put("to",[edge,edge])
-        out.smaller.push(entry.text())
+        let entry = Fields.new()
+        entry.put("name", name)
+        entry.put("from", [n, n])
+        entry.put("to", [edge, edge])
+        smaller = .Some(entry.text())
     }
-    let index=out.images.len()
-    out.images.push(GlbImage{name:name.clone(),size:[edge,edge],png:move png})
+    EncodedGlbPng { name: name.clone(), edge, png: move png, smaller }
+}
+
+priv fn glb_push_encoded_png(mut out: GlbArchive, move enc: EncodedGlbPng) -> u64 {
+    let EncodedGlbPng { name, edge, png, smaller } = move enc
+    if smaller is .Some(s) { out.smaller.push(move s) }
+    let index = out.images.len()
+    out.images.push(GlbImage { name: move name, size: [edge, edge], png: move png })
     out.textures.push("{\"source\":$index}")
     index
+}
+
+priv fn glb_png(mut out:GlbArchive,name:str,src:[u8],n:u64,rgba:bool,limit:u64)->u64 {
+    glb_push_encoded_png(mut out, move glb_encode_png_one(name, src, n, rgba, limit))
 }
 
 priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limit:u64)->Vec<GlbPaint> fails { pe_plugin.PluginError } {
@@ -47,10 +65,27 @@ priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limi
     if model is .Some(m) {
         if m.finish is .Some(f) {
             let edge=f.image.size()
-            let color=glb_png(mut out,"baseColor",f.image.bytes(.Color),edge,false,limit)
-            let normal=glb_png(mut out,"normal",f.image.bytes(.Normal),edge,false,limit)
-            let orm=glb_png(mut out,"metallicRoughness",f.image.bytes(.Orm),edge,false,limit)
-            let glow:Option<u64> = if f.image.glows() {.Some(glb_png(mut out,"emissive",f.image.bytes(.Glow),edge,false,limit))} else {.None}
+            let has_glow = f.image.glows()
+            let n_maps = if has_glow { 4u64 } else { 3u64 }
+            let encoded = kernel.check.each<EncodedGlbPng>(n_maps, 1u64, |k: u64| -> EncodedGlbPng {
+                if k == 0u64 { glb_encode_png_one("baseColor", f.image.bytes(.Color), edge, false, limit) }
+                else if k == 1u64 { glb_encode_png_one("normal", f.image.bytes(.Normal), edge, false, limit) }
+                else if k == 2u64 { glb_encode_png_one("metallicRoughness", f.image.bytes(.Orm), edge, false, limit) }
+                else { glb_encode_png_one("emissive", f.image.bytes(.Glow), edge, false, limit) }
+            })
+            let color = 0u64
+            let normal = 0u64
+            let orm = 0u64
+            let glow: Option<u64> = .None
+            let ei = 0u64
+            for enc in move encoded {
+                let idx = glb_push_encoded_png(mut out, move enc)
+                if ei == 0u64 { color = idx }
+                else if ei == 1u64 { normal = idx }
+                else if ei == 2u64 { orm = idx }
+                else { glow = .Some(idx) }
+                ei += 1u64
+            }
             pages.push(GlbPaint{slot:0u32,color,normal,orm,glow})
         }
         for p in set.pieces {
@@ -81,9 +116,22 @@ priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limi
             normals.push(x);normals.push(y);normals.push(std.f32.round((z+1.0f32)*127.5f32).to_u8())
             masks.push(255u8);masks.push(tile.response[i*4+2]);masks.push(tile.response[i*4+3])
         }
-        let color=glb_png(mut out,"baseColor",tile.color,edge,true,limit)
-        let normal=glb_png(mut out,"normal",normals,edge,false,limit)
-        let orm=glb_png(mut out,"metallicRoughness",masks,edge,false,limit)
+        let encoded = kernel.check.each<EncodedGlbPng>(3u64, 1u64, |k: u64| -> EncodedGlbPng {
+            if k == 0u64 { glb_encode_png_one("baseColor", tile.color, edge, true, limit) }
+            else if k == 1u64 { glb_encode_png_one("normal", normals, edge, false, limit) }
+            else { glb_encode_png_one("metallicRoughness", masks, edge, false, limit) }
+        })
+        let color = 0u64
+        let normal = 0u64
+        let orm = 0u64
+        let ei = 0u64
+        for enc in move encoded {
+            let idx = glb_push_encoded_png(mut out, move enc)
+            if ei == 0u64 { color = idx }
+            else if ei == 1u64 { normal = idx }
+            else { orm = idx }
+            ei += 1u64
+        }
         pages.push(GlbPaint{slot:span.slot,color,normal,orm})
     }
     pages

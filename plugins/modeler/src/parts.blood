@@ -277,20 +277,63 @@ priv fn parts_rank(entry:LibraryEntry,words:[str]) -> Option<u64> {
     .Some(score)
 }
 
+priv struct PreparedPartTile {
+    model: kernel.Model
+    scene: StudioScene
+    visibility: Visibility
+}
+
 priv fn parts_grid(mut ctx:pe_plugin.AuthorCtx,available:Map<str,PartLibrary>,rows:[CatalogRow])
     -> Picture fails {pe_plugin.PluginError} {
     let cols=std.num.min(rows.len(),6u64)
     let across=cols.to_u32()*168u32
     let down=((rows.len()+cols-1)/cols).to_u32()*168u32
     let sheet=Picture.blank(across,down,[255u8;4])
-    for i in 0..rows.len() {
-        let row=rows[i]
-        let .Some(book)=available.get_view(row.id) else {continue}
-        let (_,model,_)=sample_part(mut ctx,available,book,row.key,Map.new<str,std.json.Value>())?
-        let shot=PreviewShot.named("hero")
-        shot.label=row.key.clone()
-        let tile=render_model_tile(model,shot,168,168,[])
-        sheet.place((i%cols).to_u32()*168u32,(i/cols).to_u32()*168u32,tile)
+    let n = rows.len()
+    // Stage 1: build stock geometry, scene shading, and 4x MSAA visibility in parallel across all cores
+    // (small memory footprint: ~1-2 MiB per tile).
+    let pre_models: Vec<Option<kernel.Model>> = [Option<kernel.Model>.None for _ in 0u64..n]
+    let is_stock: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let row = rows[i]
+        let .Some(book) = available.get_view(row.id) else { continue }
+        if book.id == "stock" && book.source == STOCK_SOURCE {
+            is_stock[i] = true
+        } else {
+            let (_, model, _) = sample_part(mut ctx, available, book, row.key, Map.new<str, std.json.Value>())?
+            pre_models[i] = .Some(move model)
+        }
+    }
+    let prepared = kernel.check.each<Result<Option<PreparedPartTile>, pe_plugin.PluginError>>(n, 1u64, |i: u64| -> Result<Option<PreparedPartTile>, pe_plugin.PluginError> {
+        let row = rows[i]
+        let shot = PreviewShot.named("hero")
+        shot.label = row.key.clone()
+        if is_stock[i] {
+            let (_, model) = match (try build_stock_entry(row.key, Map.new<str, std.json.Value>())) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(move e)
+            }
+            let scene = studio_scene(model, shot, [168, 168])
+            let visibility = studio_visibility(scene, true)
+            return .Ok(.Some(PreparedPartTile { model: move model, scene: move scene, visibility: move visibility }))
+        }
+        if pre_models[i] is .Some(model) {
+            let scene = studio_scene(model, shot, [168, 168])
+            let visibility = studio_visibility(scene, true)
+            return .Ok(.Some(PreparedPartTile { model: model.clone(), scene: move scene, visibility: move visibility }))
+        }
+        .Ok(.None)
+    })
+    // Stage 2: light & shade one tile at a time across ALL cores (`make_studio_light` + `studio_beauty_from`),
+    // keeping peak RSS to a single 60 MiB shadow-map rig instead of `N_cores * 60 MiB`!
+    let ti = 0u64
+    for res in move prepared {
+        let opt_prep = res?
+        if opt_prep is .Some(prep) {
+            let tile = studio_beauty_from(prep.model, prep.scene, prep.visibility, false, [])
+            sheet.place((ti % cols).to_u32() * 168u32, (ti / cols).to_u32() * 168u32, tile)
+        }
+        ti += 1u64
     }
     sheet
 }

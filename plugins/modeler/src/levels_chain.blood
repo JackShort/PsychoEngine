@@ -8,15 +8,20 @@ priv struct LevelCut {
     row:LodRow
 }
 
-priv fn level_measure(high:MeshSet,low:MeshSet,number:u64,baked:bool,shell:bool)->LodRow {
+priv fn level_measure_with_ground(high:MeshSet,a:CompareGround,low:MeshSet,number:u64,baked:bool,shell:bool)->LodRow {
     let target=mesh_rest(low)
     if shell {for i in 0..target.pieces.len() {target.pieces[i].material_name=""}}
-    let report=measure_mesh_comparison(high,target,10000,0.0,0x5eedu64,baked)
+    let report=measure_mesh_comparison_with_ground(high,a,target,10000,0.0,0x5eedu64,baked)
     let off=if shell {report.visible_max} else {report.max_err}
     LodRow{level:number,triangles:low.triangle_count(),vertices:low.vertex_count(),bytes:mesh_bytes(low),
            error:kernel.round(off*100000.0)/100000.0,good_to:report.good_to,
            lost:if shell && report.outline_lost>0.0 {.Some(bake_metres(report.outline_lost))} else {.None},
            verdict:report.verdict.clone(),way:if shell {"shell"} else {"reduced"}}
+}
+
+priv fn level_measure(high:MeshSet,low:MeshSet,number:u64,baked:bool,shell:bool)->LodRow {
+    let a=compare_ground(high)
+    level_measure_with_ground(high,a,low,number,baked,shell)
 }
 
 priv fn level_shape_kind(want:LevelWant,middle:bool,morphs:bool)->u64 {
@@ -25,6 +30,7 @@ priv fn level_shape_kind(want:LevelWant,middle:bool,morphs:bool)->u64 {
 
 priv fn level_plain(set:MeshSet,high:MeshSet,wants:[LevelWant])->Vec<Option<LevelCut>> {
     let made=[Option<LevelCut>.None for _ in 0..wants.len()]
+    let high_ground=compare_ground(high)
     let morphs=for p in set.pieces {if !p.morphs.is_empty() && level_open(p,false) {break true}} else {false}
     for kind in 0..3 {
         let mine=Vec.new<u64>()
@@ -54,7 +60,7 @@ priv fn level_plain(set:MeshSet,high:MeshSet,wants:[LevelWant])->Vec<Option<Leve
                 let spent=level_continue(mut trial,mut pending,rest,w.triangles ?? 0u64,limit)
                 let (mesh,nearest,_)=trial.to_mesh()
                 let cut=level_cut(source,mesh,nearest,original)
-                let row=level_measure(high,cut,i+1,level_baked(w),false)
+                let row=level_measure_with_ground(high,high_ground,cut,i+1,level_baked(w),false)
                 if w.error is .Some(tolerance) && row.error>tolerance && turn<5 {
                     limit=if turn==4 {0.0} else {kernel.min(limit,spent)*kernel.clamp(tolerance/row.error,0.3,0.9)}
                     continue

@@ -1382,3 +1382,31 @@ test "W7-D3 modeler parity: multi-material GLB open=0 & coarsest material, build
     assert surf.get_view("mean") is .None && surf.get_view("max") is .None && surf.get_view("worstAt") is .None
     assert surf.get_view("chamfer") is .Some(_) && surf.get_view("hausdorff") is .Some(_)
 }
+
+test "W7-M1 modeler SimPool 1T == 2T == 4T bit-exact determinism (build, finish, export, inspect, parts)" {
+    let run_once = |threads: u64| -> (str, str, str, str) {
+        std.sync.SimPool.with_threads<(str, str, str, str)>(threads, || -> (str, str, str, str) {
+            let lab = ModelerLab.new()
+            let built = lab.call_json("model.build", r#"{"id":"crate","source":"LAYERED_STEEL","views":[]}"#)
+            let model_dig = lab.asset_digest("crate")
+            let exp = lab.call_json("model.export", r#"{"id":"crate","path":"dist/crate.glb"}"#)
+            let glb_dig = j_str(exp, "digest")
+            let ipart = lab.call_json("model.inspect", r#"{"id":"crate","what":"part","part":"block"}"#)
+            let isurf = lab.call_json("model.inspect", r#"{"id":"crate","what":"surfaces","part":"block"}"#)
+            let iwalls = lab.call_json("model.inspect", r#"{"id":"crate","what":"walls"}"#)
+            let isec = lab.call_json("model.inspect", r#"{"id":"crate","what":"section","section":{"axis":"y","at":0.25},"views":[]}"#)
+            let iplace = lab.call_json("model.inspect", r#"{"id":"crate","what":"place"}"#)
+            let insp_sig = pe_codec.digest_str("${ipart.encode()}|${isurf.encode()}|${iwalls.encode()}|${isec.encode()}|${iplace.encode()}|${j_str(built, "digest")}")
+            let parts_res = lab.call_json("model.parts", r#"{"limit":6}"#)
+            let parts_sig = pe_codec.digest_str(parts_res.encode())
+            (model_dig, glb_dig, insp_sig, parts_sig)
+        })
+    }
+    let ref1 = run_once(1u64)
+    let got2 = run_once(2u64)
+    let got4 = run_once(4u64)
+    assert got2.0 == ref1.0 && got4.0 == ref1.0
+    assert got2.1 == ref1.1 && got4.1 == ref1.1
+    assert got2.2 == ref1.2 && got4.2 == ref1.2
+    assert got2.3 == ref1.3 && got4.3 == ref1.3
+}
