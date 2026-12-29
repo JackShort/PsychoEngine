@@ -1185,6 +1185,23 @@ pub fn record_session_failure(
     session.run = .Some(move run)
 }
 
+/// Window text arrives separately from a physical key. Send the same text
+/// event to a focused editor, while leaving type-ahead on a select as a key.
+priv fn script_key_event(ui: PlayerUi, step: std.json.Value, code: str, mods: world.Modifiers, repeated: bool) -> std.json.Value {
+    let key = script_event("key", mods)
+    key = interface.j_set(key, "key", interface.j_str(code))
+    key = interface.j_set(key, "repeat", interface.j_bool(repeated))
+    let .Some(text) = interface.j_get_str(step, "typed") else { return key }
+    let field = ui.focused_editable()
+    if field.is_empty() { return interface.j_set(key, "text", interface.j_str(text)) }
+    if text.is_empty() || mods.overlaps(world.Modifiers.flags(false, true, true, true))
+        || world.editor_key(code, false, false, false) is .Some(_) { return key }
+    for c in std.text.chars(text) {
+        if interface.is_unicode_control(c) { return key }
+    }
+    interface.j_obj_kv([("type", interface.j_str("text")), ("node", interface.j_str(field)), ("text", interface.j_str(text))])
+}
+
 /// Advances all ready `--script` steps for the current frame.
 /// Returns `.Ok(true)` to keep running, `.Ok(false)` on clean `{"exit": true}` or script end,
 /// or `.Err(reason)` on step timeout or error.
@@ -1293,12 +1310,7 @@ pub fn step_desktop_script(
             if session.game_input() && devices.input.is_bound(code,mods) {
                 if !repeated { devices.key_press(code,mods,now_ns) }
             } else {
-                let key = script_event("key",mods)
-                key = interface.j_set(key,"key",interface.j_str(code))
-                key = interface.j_set(key,"repeat",interface.j_bool(repeated))
-                if interface.j_get_str(step,"typed") is .Some(text) {
-                    key = interface.j_set(key,"text",interface.j_str(text))
-                }
+                let key = script_key_event(session.ui, step, code, mods, repeated)
                 let cmds = session.route_ui(key,game_model)
                 session.ui.sync_input(mut devices, mut hold, window.id)
                 for ci in 0u64..cmds.len() {
