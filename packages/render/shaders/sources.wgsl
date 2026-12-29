@@ -381,6 +381,7 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
         least=1./(d+2.*HAIR_SPREAD);most=1./max(.5*d,d-2.*HAIR_SPREAD);
         along=length(q-origin)*inverse;
     }
+    let expanded=hair&&disk>reach;
     var lit=0.;
     turn=start;per=1./f32(taps);
     for(var k=0u;k<taps;k++){
@@ -388,7 +389,18 @@ fn lamp_soft(index:u32,view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f3
         turn=golden_turn(turn);
         let c=ndc+o;
         var tap=vec3f(middle+o*stride,1.);
-        if !whole{tap=lamp_tap(view.rect.xyz,.5*unit,beside,c);}
+        // Hair can expand beyond the capped search, even past the opposite
+        // side of the tile. Pick that tap's neighbour using lamp_tap's tie rule.
+        let border=expanded&&any(abs(c)>vec2f(1.-.5*unit));
+        if !whole||border{
+            var faces=beside;
+            if border&&!spot&&any(abs(c)>vec2f(1.)){
+                let x=abs(c.x)>=abs(c.y);
+                let out=normalize(select(sy,sx,x))*sign(select(c.y,c.x,x));
+                faces=vec2u(lamp_beside(index,axis,out,normalize(select(sx,sy,x))));
+            }
+            tap=lamp_tap(view.rect.xyz,.5*unit,faces,c);
+        }
         let edge=max(clamp(dot(plane,vec3f(c,1.)),least,most),inverse+max(0.,length(o)-free)*cone);
         if hair{
             let first=1./((1.-textureLoad(local_depth,vec2i(tap.xy*side),0,0)*per_depth)*per_near*tap.z);
