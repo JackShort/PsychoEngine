@@ -92,6 +92,16 @@ pub struct VegetationState {
     pub gpu_instances_generation: u64
     pub gpu_bend_sources: Vec<GpuBendSource>
     pub provisional: bool
+
+    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
+    pub tables_omitted: bool = false
+    pub book_omitted: bool = false
+    pub book_dirty: bool = false
+    pub gpu_omitted: bool = false
+    pub anchor_epoch: u64 = 0u64
+    pub tables_frame: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub unshifted_roster_pos: Option<Vec<[f32; 3]>> = .None
+    pub unshifted_stand_origins: Option<Vec<pe_math.Vec3>> = .None
 }
 
 pub fn VegetationState.default() -> VegetationState {
@@ -309,6 +319,247 @@ pub fn VegetationState.sync_world_anchor(mut s: VegetationState) {
             s.world_anchor.body_prev_positions.push(std.WorldPos.new(xz[0u64].to_f64(), 0.0, xz[1u64].to_f64()))
         }
     }
+    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
+}
+
+/// Copies only mutable per-tick simulation state, omitting immutable `config`, `terrain_snapshot`,
+/// `roster`, `stand_entities`, unmodified `book`, derived `gpu_instances`, and derived
+/// `world_anchor` so `receive_tables` can transfer them in O(1) via swap.
+pub fn VegetationState.copy_for_step(src: VegetationState) -> VegetationState {
+    let omit_book = !src.book_dirty
+    let plants = if src.plants.is_empty() {
+        Vec.new<Plant>()
+    } else {
+        let ps = Vec.with_capacity<Plant>(src.plants.len())
+        for i in 0u64..src.plants.len() { ps.push(src.plants[i].clone_val()) }
+        ps
+    }
+    let dormant = if src.dormant.is_empty() {
+        Vec.new<Plant>()
+    } else {
+        let ds = Vec.with_capacity<Plant>(src.dormant.len())
+        for i in 0u64..src.dormant.len() { ds.push(src.dormant[i].clone_val()) }
+        ds
+    }
+    let retired = if src.retired.is_empty() {
+        Vec.new<[u32; 3]>()
+    } else {
+        let rs = Vec.with_capacity<[u32; 3]>(src.retired.len())
+        rs.append_copy(src.retired)
+        rs
+    }
+    let tramplers = if src.tramplers.is_empty() {
+        pe_codec.SortedMap.new<TramplerRegistration>()
+    } else {
+        let tm = pe_codec.SortedMap.with_capacity<TramplerRegistration>(src.tramplers.len())
+        for i in 0u64..src.tramplers.len() {
+            if src.tramplers.key_at(i) is .Some(k) && src.tramplers.val_at_view(i) is .Some(v) {
+                let _ = tm.insert(k.to_owned(), v.clone_val())
+            }
+        }
+        tm
+    }
+    let body_prev_xz = if src.body_prev_xz.is_empty() {
+        pe_codec.SortedMap.new<[f32; 2]>()
+    } else {
+        let bm = pe_codec.SortedMap.with_capacity<[f32; 2]>(src.body_prev_xz.len())
+        for i in 0u64..src.body_prev_xz.len() {
+            if src.body_prev_xz.key_at(i) is .Some(k) && src.body_prev_xz.val_at_view(i) is .Some(v) {
+                let _ = bm.insert(k.to_owned(), [v[0u64], v[1u64]])
+            }
+        }
+        bm
+    }
+    let contacts = if src.contacts.is_empty() {
+        Vec.new<BendContact>()
+    } else {
+        let cs = Vec.with_capacity<BendContact>(src.contacts.len())
+        cs.append_copy(src.contacts)
+        cs
+    }
+    let gpu_bend_sources = if src.gpu_bend_sources.is_empty() {
+        Vec.new<GpuBendSource>()
+    } else {
+        let bs = Vec.with_capacity<GpuBendSource>(src.gpu_bend_sources.len())
+        bs.append_copy(src.gpu_bend_sources)
+        bs
+    }
+    VegetationState {
+        tick: src.tick
+        world_seed: src.world_seed
+        water_y: src.water_y
+        config: VegetationConfig.default()
+        climate: src.climate.clone_val()
+        day: src.day
+        year: src.year
+        interval: src.interval
+        days: src.days
+        last: src.last
+        steps: src.steps
+        dirty: src.dirty
+        losses: src.losses
+        recruits: src.recruits
+        edits: src.edits
+        elapsed: src.elapsed
+        visits: src.visits
+        deferred: src.deferred
+        epoch: src.epoch
+        book: if omit_book { SpeciesBook.new() } else { src.book.clone_val() }
+        roster: pe_codec.SortedMap.new<PlotRegistration>()
+        plants: move plants
+        dormant: move dormant
+        retired: move retired
+        tramplers: move tramplers
+        body_prev_xz: move body_prev_xz
+        contacts: move contacts
+        resolved_wind: src.resolved_wind
+        resolved_wetness: src.resolved_wetness
+        resolved_snow: src.resolved_snow
+        frame: src.frame
+        front: src.front
+        world_anchor: VegetationWorldAnchor.zero()
+        stand_entities: Vec.new<StandEntityEntry>()
+        terrain_snapshot: VegTerrain.flat()
+        gpu_instances: Vec.new<GpuFoliageInstance>()
+        gpu_instances_generation: src.gpu_instances_generation
+        gpu_bend_sources: move gpu_bend_sources
+        provisional: src.provisional
+        tables_omitted: true
+        book_omitted: omit_book
+        book_dirty: src.book_dirty
+        gpu_omitted: true
+        anchor_epoch: src.anchor_epoch
+        tables_frame: src.tables_frame
+        unshifted_roster_pos: .None
+        unshifted_stand_origins: .None
+    }
+}
+
+priv fn rebuild_book_from_config(cfg: VegetationConfig) -> SpeciesBook {
+    let book = SpeciesBook.new()
+    for i in 0u64..cfg.species.len() {
+        let sp = cfg.species[i]
+        if Traits.from_profile(sp) is .Some(t) {
+            book.insert(sp.slot, move t)
+        }
+    }
+    book
+}
+
+/// Transfers immutable/clean vegetation tables (`config`, `terrain_snapshot`, `roster`,
+/// `stand_entities`, clean `book`), derived `gpu_instances`, and `world_anchor` in O(1) via swap,
+/// recovering bit-exact coordinates and derived tables across failed-tick rollbacks and seeks.
+pub fn VegetationState.receive_tables(mut dst: VegetationState, mut src: VegetationState) {
+    if dst.tables_omitted {
+        std.mem.swap(mut dst.config, mut src.config)
+        std.mem.swap(mut dst.terrain_snapshot, mut src.terrain_snapshot)
+        std.mem.swap(mut dst.roster, mut src.roster)
+        std.mem.swap(mut dst.stand_entities, mut src.stand_entities)
+        std.mem.swap(mut dst.world_anchor, mut src.world_anchor)
+        let src_tf = src.tables_frame
+        dst.tables_frame = src_tf
+        std.mem.swap(mut dst.unshifted_roster_pos, mut src.unshifted_roster_pos)
+        std.mem.swap(mut dst.unshifted_stand_origins, mut src.unshifted_stand_origins)
+        dst.tables_omitted = false
+        src.tables_omitted = true
+
+        // Reconcile shifted authored coordinates only if rollback/seek crossed a `shift_frame` rebase.
+        if dst.frame[0u64] != dst.tables_frame[0u64]
+            || dst.frame[1u64] != dst.tables_frame[1u64]
+            || dst.frame[2u64] != dst.tables_frame[2u64]
+        {
+            let rkeys = dst.roster.keys_cloned()
+            match dst.unshifted_roster_pos {
+                .Some(orig) => {
+                    for i in 0u64..rkeys.len() {
+                        if i < orig.len() {
+                            if dst.roster.get_view(rkeys[i]) is .Some(reg) {
+                                let r2 = reg.clone_val()
+                                r2.authored_pos = [
+                                    orig[i][0u64] + dst.frame[0u64],
+                                    orig[i][1u64] + dst.frame[1u64],
+                                    orig[i][2u64] + dst.frame[2u64],
+                                ]
+                                let _ = dst.roster.insert(rkeys[i].clone(), move r2)
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    let df: [f32; 3] = [
+                        dst.frame[0u64] - dst.tables_frame[0u64],
+                        dst.frame[1u64] - dst.tables_frame[1u64],
+                        dst.frame[2u64] - dst.tables_frame[2u64],
+                    ]
+                    for i in 0u64..rkeys.len() {
+                        if dst.roster.get_view(rkeys[i]) is .Some(reg) {
+                            let r2 = reg.clone_val()
+                            r2.authored_pos = [
+                                r2.authored_pos[0u64] + df[0u64],
+                                r2.authored_pos[1u64] + df[1u64],
+                                r2.authored_pos[2u64] + df[2u64],
+                            ]
+                            let _ = dst.roster.insert(rkeys[i].clone(), move r2)
+                        }
+                    }
+                }
+            }
+            match dst.unshifted_stand_origins {
+                .Some(orig_s) => {
+                    let fv = pe_math.Vec3.new(dst.frame[0u64], dst.frame[1u64], dst.frame[2u64])
+                    for i in 0u64..dst.stand_entities.len() {
+                        if i < orig_s.len() {
+                            dst.stand_entities[i].origin = orig_s[i].add(fv)
+                        }
+                    }
+                }
+                .None => {
+                    let dfv = pe_math.Vec3.new(
+                        dst.frame[0u64] - dst.tables_frame[0u64],
+                        dst.frame[1u64] - dst.tables_frame[1u64],
+                        dst.frame[2u64] - dst.tables_frame[2u64],
+                    )
+                    for i in 0u64..dst.stand_entities.len() {
+                        dst.stand_entities[i].origin = dst.stand_entities[i].origin.add(dfv)
+                    }
+                }
+            }
+            dst.tables_frame = dst.frame
+        }
+    }
+    if dst.book_omitted {
+        if !src.book_omitted && !src.book_dirty {
+            std.mem.swap(mut dst.book, mut src.book)
+            src.book_omitted = true
+        } else {
+            dst.book = rebuild_book_from_config(dst.config)
+        }
+        dst.book_omitted = false
+    }
+    if dst.gpu_omitted {
+        std.mem.swap(mut dst.gpu_instances, mut src.gpu_instances)
+        dst.gpu_omitted = false
+        src.gpu_omitted = true
+        if dst.gpu_instances_generation != src.gpu_instances_generation {
+            dst.gpu_instances = build_gpu_instances_with_water<NoWaterField>(
+                dst.config,
+                dst.frame,
+                dst.world_seed,
+                dst.terrain_snapshot,
+                Option<NoWaterField>.None,
+                dst.water_y,
+                dst.day,
+                dst.stand_entities.view_of(),
+                dst.plants.view_of(),
+                dst.book,
+            )
+        }
+    }
+    if dst.anchor_epoch != src.anchor_epoch {
+        let saved_ae = dst.anchor_epoch
+        dst.sync_world_anchor()
+        dst.anchor_epoch = saved_ae
+    }
 }
 
 pub fn VegetationState.rebuild_derived_with_water<W: pe_plugin.WaterField>(
@@ -401,6 +652,31 @@ pub fn VegetationState.shift(mut s: VegetationState, delta: [f32; 3]) {
     )
     s.climate.water = s.climate.water + delta[1u64]
 
+    if s.unshifted_roster_pos is .None {
+        let orig_r = Vec.with_capacity<[f32; 3]>(s.roster.len())
+        for i in 0u64..s.roster.len() {
+            if s.roster.val_at_view(i) is .Some(reg) {
+                orig_r.push([
+                    reg.authored_pos[0u64] - s.tables_frame[0u64],
+                    reg.authored_pos[1u64] - s.tables_frame[1u64],
+                    reg.authored_pos[2u64] - s.tables_frame[2u64],
+                ])
+            }
+        }
+        s.unshifted_roster_pos = .Some(move orig_r)
+    }
+    if s.unshifted_stand_origins is .None {
+        let tfv = pe_math.Vec3.new(s.tables_frame[0u64], s.tables_frame[1u64], s.tables_frame[2u64])
+        let orig_s = Vec.with_capacity<pe_math.Vec3>(s.stand_entities.len())
+        for i in 0u64..s.stand_entities.len() {
+            orig_s.push(s.stand_entities[i].origin.sub(tfv))
+        }
+        s.unshifted_stand_origins = .Some(move orig_s)
+    }
+    s.tables_frame[0u64] = s.tables_frame[0u64] + delta[0u64]
+    s.tables_frame[1u64] = s.tables_frame[1u64] + delta[1u64]
+    s.tables_frame[2u64] = s.tables_frame[2u64] + delta[2u64]
+
     let rkeys = s.roster.keys_cloned()
     for i in 0u64..rkeys.len() {
         if s.roster.get_view(rkeys[i]) is .Some(reg) {
@@ -456,6 +732,7 @@ pub fn VegetationState.shift(mut s: VegetationState, delta: [f32; 3]) {
         src.shift_xz(delta)
         s.gpu_bend_sources[i] = src
     }
+    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
 }
 
 @inline
@@ -678,7 +955,6 @@ pub fn VegetationState.pulse_with_samplers(
 ) -> bool fails { VegError } {
     s.tick = tick
     s.world_seed = seed
-    s.terrain_snapshot = stage.terrain.clone_val()
     s.water_y = stage.water_y
 
     let reset = s.steps == 0u32 || s.dirty == 2u32
@@ -693,16 +969,10 @@ pub fn VegetationState.pulse_with_samplers(
         fail veg_err("vegetation plot limit exceeded (status 21)")
     }
 
-    let roster_list = Vec.with_capacity<PlotRegistration>(n)
-    for i in 0u64..n {
-        if s.roster.val_at_view(i) is .Some(r) {
-            roster_list.push(r.clone_val())
-        }
-    }
-
     let same_roster: bool = if n == s.plants.len() {
         for i in 0u64..n {
-            if roster_list[i].entity_id != s.plants[i].entity_id || roster_list[i].input.stable != s.plants[i].stable {
+            let .Some(reg) = s.roster.val_at_view(i) else { break false }
+            if reg.entity_id != s.plants[i].entity_id || reg.input.stable != s.plants[i].stable {
                 break false
             }
         } else { true }
@@ -710,6 +980,14 @@ pub fn VegetationState.pulse_with_samplers(
 
     if s.dirty == 0u32 && !due && same_roster {
         return s.provisional
+    }
+
+    s.terrain_snapshot = stage.terrain.clone_val()
+    let roster_list = Vec.with_capacity<PlotRegistration>(n)
+    for i in 0u64..n {
+        if s.roster.val_at_view(i) is .Some(r) {
+            roster_list.push(r.clone_val())
+        }
     }
 
     let days = if due { s.days } else { 0u32 }
@@ -1150,6 +1428,7 @@ priv fn VegetationState.cmd_species(mut s: VegetationState, args: std.json.Value
         let unique = !s.book.has_species_in_other_slot(slot, traits.species)
         if unique && (current.species == 0u32 || (current.species == traits.species && current.guild == traits.guild)) {
             s.book.insert(slot, move traits)
+            s.book_dirty = true
             if s.dirty < 1u32 { s.dirty = 1u32 }
             accepted = true
         }
@@ -2305,6 +2584,13 @@ pub fn VegetationState.restore_bytes(mut s: VegetationState, bytes: [u8]) fails 
     }
     s.frame = frame
     s.front = front
+    s.tables_omitted = false
+    s.book_omitted = false
+    s.book_dirty = false
+    s.gpu_omitted = false
+    s.tables_frame = frame
+    s.unshifted_roster_pos = .None
+    s.unshifted_stand_origins = .None
     s.rebuild_derived_plain()
     s.sync_world_anchor()
     s.provisional = true

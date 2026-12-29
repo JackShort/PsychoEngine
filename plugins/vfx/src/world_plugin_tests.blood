@@ -36,6 +36,14 @@ impl world.PluginSet for OneVfx {
         OneVfx { vfx: match s.vfx { .Some(st) => .Some(st.duplicate()), .None => .None } }
     }
 
+    fn copy_without_tables(s: OneVfx) -> OneVfx {
+        OneVfx { vfx: match s.vfx { .Some(st) => world.PluginServices.without_tables(st), .None => .None } }
+    }
+
+    fn move_tables(mut s: OneVfx, mut from: OneVfx) {
+        world.hand_tables(mut s.vfx, mut from.vfx)
+    }
+
     fn methods(s: OneVfx) -> Vec<world.PluginMethods> {
         let out = Vec.new<world.PluginMethods>()
         if s.vfx is .Some(_) {
@@ -843,4 +851,101 @@ test "wgpu_all_vfx_pipelines_bind_groups_growth_bank_upload_and_resize" {
     let _ = dev.finish_frame()
     let rep_dec = inst.report_json()
     assert jget_or_null(rep_dec, "hasSurfaces").as_bool().unwrap_or(false)
+}
+
+/// Builds a VFX `SimState` with compiled `Plan`, `GraphicsBank` atlas/forms payload, `n` scene
+/// entity keys & initial transforms, and `n` `world.AirVolume` entries.
+priv fn vfx_state_with_tables(n: u64) -> SimState fails { VfxError } {
+    let pv = VfxProjectView.default()
+    pv.plugin_config_raw = .Some(parse_json_str("{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"scale_fx\",\"seed\":7,\"emitters\":[{\"id\":\"sparks\",\"capacity\":64,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":8}]},\"init\":{\"life\":2.0,\"width\":0.1},\"render\":[{\"type\":\"sprite\"}]}]},\"instances\":[{}]}")?)
+    let bundle = compile_project_vfx(pv)?
+    let ids = Vec.with_capacity<str>(n)
+    for i in 0u64..n { ids.push("vfx_authored_scene_entity_emitter_target_${i}") }
+    let vfx = VfxState.from_bundle(move bundle, 7u32, ids.view_of())
+    for i in 0u64..n {
+        vfx.register_entity("vfx_authored_scene_entity_emitter_target_${i}", EntityTransform {
+            translation: [i.to_f32(), 0.0f32, 0.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+    }
+    vfx.bank.atlas = Vec.filled<u8>(n * 256u64, 42u8)
+    vfx.bank.forms = Vec.filled<u8>(n * 64u64, 7u8)
+    let e_empty = EmptyEnv {}
+    vfx.step_tick_env(1u32, mut e_empty) catch { _ => fail vfx_err("step_tick_env failed") }
+    let vols = Vec.with_capacity<world.AirVolume>(n)
+    for i in 0u64..n {
+        vols.push(world.AirVolume {
+            id: "vfx_authored_world_air_volume_zone_${i}"
+            center: [i.to_f32() * 5.0f32, 2.0f32, 0.0f32]
+            radii: [4.0f32, 4.0f32, 4.0f32]
+            velocity: [1.0f32, 0.0f32, 0.0f32]
+            density: 0.5f32
+        })
+    }
+    SimState { vfx: move vfx, air_volumes: move vols }
+}
+
+test "vfx without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let clone_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let .Ok(base) = try vfx_state_with_tables(n) else { assert false; return }
+        let before_clone = std.perf.heap_allocs()
+        let full = base.duplicate()
+        clone_allocs.push(std.perf.heap_allocs() - before_clone)
+        assert full.air_volumes.len() == n
+        assert full.vfx.entity_keys.len() == n
+        assert full.vfx.entity_transforms.len() == n
+        assert full.vfx.bank.atlas.len() == n * 256u64
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.air_volumes.len() == n
+        assert staged.vfx.entity_keys.len() == n
+        assert staged.vfx.entity_transforms.len() == n
+        assert staged.vfx.bank.atlas.len() == n * 256u64
+        assert staged.vfx.packed_rows.len() == 8u64
+
+        // Rollback hands Plan, GraphicsBank, entity tables, air_volumes, and GPU buffers back in O(1)!
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.air_volumes.len() == n
+        assert base.vfx.entity_keys.len() == n
+        assert base.vfx.bank.atlas.len() == n * 256u64
+    }
+    std.test.assert_eq("vfx O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert clone_allocs[1u64] > clone_allocs[0u64] + 500u64
+
+    // Rollback after step + shift_frame restores exact air_volumes centers, GPU rows, and PEVX snapshot!
+    let .Ok(base) = try vfx_state_with_tables(12u64) else { assert false; return }
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let baseline_vol0 = base.air_volumes[0u64].center
+    let baseline_rows = base.vfx.packed_rows.clone()
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    let e_empty = EmptyEnv {}
+    staged.vfx.step_tick_env(2u32, mut e_empty)?
+    let plugin: Sim<OneVfx> = Sim {}
+    world.WorldPlugin.shift_frame(plugin, mut staged, [55.25f32, -2.5f32, 13.75f32])?
+    assert staged.air_volumes[0u64].center != baseline_vol0
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+    assert base.air_volumes[0u64].center == baseline_vol0
+    assert base.vfx.packed_rows == baseline_rows
+
+    // Seek + replay determinism through `world.Run`
+    let game_json = r#"{"schema":1,"id":"vfx_rb","name":"VfxRB","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vfx":{"enabled":true,"effect":{"schema":1,"id":"rb_fx","seed":7,"emitters":[{"id":"sparks","capacity":64,"spawn":{"rate":12},"init":{"life":1.5,"width":0.1},"render":[{"type":"sprite"}]}]},"instances":[{}]}}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = make_world_project(game_json, scene_json)
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj, "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_a.step_n(10u32) is .Ok(_)
+    assert run_a.seek(4u32) is .Ok(_)
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_b.step_n(10u32) is .Ok(_)
+    std.test.assert_eq("vfx seek+replay digest", run_a.digest(), run_b.digest())
 }

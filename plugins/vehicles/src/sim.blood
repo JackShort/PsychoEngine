@@ -44,6 +44,10 @@ pub struct VehiclesState {
     pub cached_parts: u64
     pub cached_probes: u64
     pub cached_fuel: u64
+
+    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
+    priv tables_omitted: bool = false
+    priv anchor_epoch: u64 = 0u64
 }
 
 pub fn VehiclesState.default() -> VehiclesState {
@@ -291,6 +295,159 @@ pub fn VehiclesState.sync_world_anchor(mut s: VehiclesState) {
                 }
             }
         }
+    }
+    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
+}
+
+/// Direct in-memory deep copy of `VehiclesState` (replacing the old `snapshot` + JSON + `restore`
+/// roundtrip). Preserves `tables_omitted` so duplicating a checkpoint keeps omitted tables empty
+/// until `receive_tables` transfers them.
+pub fn VehiclesState.clone_state(s: VehiclesState) -> VehiclesState {
+    let roads = if s.tables_omitted || s.roads.is_empty() {
+        pe_codec.SortedMap.new<RoadComponent>()
+    } else {
+        let rm = pe_codec.SortedMap.with_capacity<RoadComponent>(s.roads.len())
+        for i in 0u64..s.roads.len() {
+            if s.roads.key_at(i) is .Some(k) && s.roads.val_at_view(i) is .Some(v) {
+                let _ = rm.insert(k.to_owned(), RoadComponent {
+                    grip: v.grip, rolling: v.rolling, belt: v.belt, reaction: v.reaction, material: v.material,
+                })
+            }
+        }
+        rm
+    }
+    let vehicles = if s.vehicles.is_empty() {
+        pe_codec.SortedMap.new<VehicleEntry>()
+    } else {
+        let vm = pe_codec.SortedMap.with_capacity<VehicleEntry>(s.vehicles.len())
+        for i in 0u64..s.vehicles.len() {
+            if s.vehicles.key_at(i) is .Some(k) && s.vehicles.val_at_view(i) is .Some(v) {
+                let _ = vm.insert(k.to_owned(), v.clone_entry())
+            }
+        }
+        vm
+    }
+    let anchor = if s.tables_omitted {
+        VehiclesWorldAnchor {
+            frame: s.world_anchor.frame
+            wheel_contacts: Vec.new<std.WorldPos>()
+            part_points: Vec.new<std.WorldPos>()
+            water_heights: Vec.new<std.WorldPos>()
+        }
+    } else {
+        let wc = if s.world_anchor.wheel_contacts.is_empty() {
+            Vec.new<std.WorldPos>()
+        } else {
+            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.wheel_contacts.len())
+            for i in 0u64..s.world_anchor.wheel_contacts.len() { out.push(s.world_anchor.wheel_contacts[i]) }
+            out
+        }
+        let pp = if s.world_anchor.part_points.is_empty() {
+            Vec.new<std.WorldPos>()
+        } else {
+            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.part_points.len())
+            for i in 0u64..s.world_anchor.part_points.len() { out.push(s.world_anchor.part_points[i]) }
+            out
+        }
+        let wh = if s.world_anchor.water_heights.is_empty() {
+            Vec.new<std.WorldPos>()
+        } else {
+            let out = Vec.with_capacity<std.WorldPos>(s.world_anchor.water_heights.len())
+            for i in 0u64..s.world_anchor.water_heights.len() { out.push(s.world_anchor.water_heights[i]) }
+            out
+        }
+        VehiclesWorldAnchor {
+            frame: s.world_anchor.frame
+            wheel_contacts: move wc
+            part_points: move pp
+            water_heights: move wh
+        }
+    }
+    VehiclesState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config: if s.tables_omitted { VehiclesConfig.default() } else { s.config.clone_cfg() }
+        roads: move roads
+        vehicles: move vehicles
+        world_anchor: move anchor
+        physics: if s.physics.entries.is_empty() && s.physics.joints.is_empty() {
+            VehiclePhysicsWorld.new()
+        } else {
+            s.physics.clone_world()
+        }
+        stage: s.stage.clone_stage()
+        atmo: s.atmo
+        water: s.water
+        use_parallel_fleet: s.use_parallel_fleet
+        cached_wheels: s.cached_wheels
+        cached_parts: s.cached_parts
+        cached_probes: s.cached_probes
+        cached_fuel: s.cached_fuel
+        tables_omitted: s.tables_omitted
+        anchor_epoch: s.anchor_epoch
+    }
+}
+
+/// Copies only live mutable vehicle entries for a staged/worker tick, omitting immutable
+/// `config` (`surfaces`, authored `vehicles` specs, `roads`), immutable `roads`, and derived
+/// `world_anchor` coordinate vectors so `receive_tables` can swap them in O(1).
+pub fn VehiclesState.copy_for_step(s: VehiclesState) -> VehiclesState {
+    let vehicles = if s.vehicles.is_empty() {
+        pe_codec.SortedMap.new<VehicleEntry>()
+    } else {
+        let vm = pe_codec.SortedMap.with_capacity<VehicleEntry>(s.vehicles.len())
+        for i in 0u64..s.vehicles.len() {
+            if s.vehicles.key_at(i) is .Some(k) && s.vehicles.val_at_view(i) is .Some(v) {
+                let _ = vm.insert(k.to_owned(), v.clone_entry())
+            }
+        }
+        vm
+    }
+    VehiclesState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config: VehiclesConfig.default()
+        roads: pe_codec.SortedMap.new<RoadComponent>()
+        vehicles: move vehicles
+        world_anchor: VehiclesWorldAnchor {
+            frame: s.world_anchor.frame
+            wheel_contacts: Vec.new<std.WorldPos>()
+            part_points: Vec.new<std.WorldPos>()
+            water_heights: Vec.new<std.WorldPos>()
+        }
+        physics: if s.physics.entries.is_empty() && s.physics.joints.is_empty() {
+            VehiclePhysicsWorld.new()
+        } else {
+            s.physics.clone_world()
+        }
+        stage: s.stage.clone_stage()
+        atmo: s.atmo
+        water: s.water
+        use_parallel_fleet: s.use_parallel_fleet
+        cached_wheels: s.cached_wheels
+        cached_parts: s.cached_parts
+        cached_probes: s.cached_probes
+        cached_fuel: s.cached_fuel
+        tables_omitted: true
+        anchor_epoch: s.anchor_epoch
+    }
+}
+
+/// Transfers immutable `config`, immutable `roads`, and derived `world_anchor` vectors
+/// in O(1) via swap, rebuilding `world_anchor` only if rollback/seek crossed an anchor mutation.
+pub fn VehiclesState.receive_tables(mut dst: VehiclesState, mut src: VehiclesState) {
+    if !dst.tables_omitted { return }
+    std.mem.swap(mut dst.config, mut src.config)
+    std.mem.swap(mut dst.roads, mut src.roads)
+    std.mem.swap(mut dst.world_anchor.wheel_contacts, mut src.world_anchor.wheel_contacts)
+    std.mem.swap(mut dst.world_anchor.part_points, mut src.world_anchor.part_points)
+    std.mem.swap(mut dst.world_anchor.water_heights, mut src.world_anchor.water_heights)
+    dst.tables_omitted = false
+    src.tables_omitted = true
+    if dst.anchor_epoch != src.anchor_epoch {
+        let saved_ae = dst.anchor_epoch
+        dst.sync_world_anchor()
+        dst.anchor_epoch = saved_ae
     }
 }
 
@@ -1076,6 +1233,7 @@ impl pe_plugin.PluginState for VehiclesState {
         s.config = move config
         s.roads = move roads
         s.vehicles = move vehicles
+        s.tables_omitted = false
         s.rebuild_derived()
         s.sync_world_anchor()
     }

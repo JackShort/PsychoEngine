@@ -53,6 +53,10 @@ impl world.PluginSet for OneSea {
 
     fn duplicate(s: OneSea) -> OneSea { OneSea { sea: s.sea.clone() } }
 
+    fn copy_without_tables(s: OneSea) -> OneSea { OneSea { sea: world.state_without_tables(s.sea) } }
+
+    fn move_tables(mut s: OneSea, mut from: OneSea) { world.hand_tables(mut s.sea, mut from.sea) }
+
     fn run(
         mut s: OneSea, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -596,4 +600,104 @@ test "ships and crates of convex solids float as on main" {
     assert run.step_n(32u32) is .Ok(_)
     sea_is(run, "sea of tick 40", "14546f34dcc1550ee5f6755e81cfaa9a")
     std.test.assert_eq("tick 40", run.digest(), "e80283cf57e61351f1e4d5244dfefe6862b988dbdf05c9f06ace575e273f19b9")
+}
+
+/// Builds an ocean `SimState` with `n` authored lakes/rivers/waves, `n` dry decks, `n` scheduled
+/// ripples, `n` multi-part buoyancy `PiecePartsComponent` tables, and a brushed `world.Terrain`.
+priv fn ocean_state_with_tables(n: u64) -> SimState fails { OceanError } {
+    let terrain = world.Terrain.flat(-12.0f32)
+    for i in 0u64..n {
+        terrain.brushes.push(world.Brush {
+            center: [i.to_f32() * 10.0f32, 0.0f32], radius: 4.0f32, core: 1.0f32, add: 1.5f32, level: .None
+        })
+    }
+    let cfg = OceanConfig.default()
+    cfg.spectral = .Some(SpectralConfig.default())
+    for i in 0u64..n {
+        let waves = Vec.with_capacity<HarmonicWave>(2u64)
+        waves.push(HarmonicWave { amplitude: 0.15f32, direction: [1.0f32, 0.0f32], wavelength: 8.0f32, speed: .None, phase: 0.0f32 })
+        waves.push(HarmonicWave { amplitude: 0.08f32, direction: [0.0f32, 1.0f32], wavelength: 5.0f32, speed: .None, phase: 0.5f32 })
+        cfg.bodies.push(WaterBody {
+            id: "authored_ocean_water_body_lake_zone_${i}"
+            flow: [0.2f32, 0.0f32], density: 1.0f32, drag: 1.0f32, shore_foam: 0.5f32
+            waves: move waves
+            shape: .Lake { height: .Some(0.0f32), center: [i.to_f32() * 40.0f32, 0.0f32], radius: [12.0f32, 12.0f32], yaw: 0.0f32 }
+        })
+        cfg.dry.push(DryDeck {
+            center: [i.to_f32() * 40.0f32, 1.0f32, 5.0f32], size: [2.0f32, 2.0f32, 2.0f32], yaw: 0.0f32, follow: .None
+        })
+        cfg.ripples.push(ScheduledRipple {
+            tick: (i + 500u64).to_u32(), point: [i.to_f32(), 0.0f32], amplitude: 0.1f32, radius: 2.0f32
+        })
+    }
+    let ocean = OceanState.new(TerrainSurface.of_land(terrain), cfg, 11u32, 0.0f32, .None)?
+    for i in 0u64..n {
+        let pp = PiecePartsComponent {
+            count: 2u32
+            orientations: [[0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]]
+            columns: [[0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32, 1.0f32]]
+            half_extents: [[0.5f32, 0.5f32, 0.5f32], [0.5f32, 0.5f32, 0.5f32]]
+        }
+        let _ = ocean.piece_parts.insert("authored_buoyancy_piece_hull_table_${i}", move pp)
+    }
+    SimState { ocean: move ocean }
+}
+
+test "ocean without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let clone_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let .Ok(base) = try ocean_state_with_tables(n) else { assert false; return }
+        let before_clone = std.perf.heap_allocs()
+        let full = base.clone()
+        clone_allocs.push(std.perf.heap_allocs() - before_clone)
+        assert full.ocean.config.bodies.len() == n
+        assert full.ocean.piece_parts.len() == n
+        assert full.ocean.compiled_hydrology.patches.len() == n
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.ocean.config.bodies.len() == n
+        assert staged.ocean.piece_parts.len() == n
+        assert staged.ocean.compiled_hydrology.patches.len() == n
+        assert staged.ocean.modes_packet.len() == MODE_PACKET_WORDS
+
+        // Rollback returns every table losslessly in O(1)
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.ocean.config.bodies.len() == n
+        assert base.ocean.piece_parts.len() == n
+        assert base.ocean.compiled_hydrology.patches.len() == n
+    }
+    // Static table growth from N=4 to N=200 causes ZERO extra heap allocations per tick!
+    std.test.assert_eq("ocean O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert clone_allocs[1u64] > clone_allocs[0u64] + 1000u64
+
+    // Tick + configure mutation + rollback + replay bit-exact determinism
+    let .Ok(base) = try ocean_state_with_tables(16u64) else { assert false; return }
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    let _ = staged.ocean.script_command(
+        "configure", r#"{"bodies":[{"id":"override","kind":"lake","center":[0,0],"radius":[5,5]}],"dry":[]}"#,
+        1u32, world.TickWeather {}, |_p, _s| .None,
+    ) catch { _ => { assert false; "" } }
+    assert staged.ocean.config.bodies.len() == 1u64
+    // Rollback failed tick -> restores original 16 bodies and bit-exact snapshot
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert base.ocean.config.bodies.len() == 16u64
+    assert base.ocean.compiled_hydrology.patches.len() == 16u64
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+
+    // Replay with `world.Run` (seek + replay) matches clean run bit-for-bit
+    let .Ok(run_a) = world.Run.start_with(water_project(SOLIDS_GAME, SOLIDS_SCENE), "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(water_project(SOLIDS_GAME, SOLIDS_SCENE), "", world.StillModule.new(), OneSea.new(), 11u32) else { assert false; return }
+    assert run_a.step_n(10u32) is .Ok(_)
+    assert run_a.seek(4u32) is .Ok(_)
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_b.step_n(10u32) is .Ok(_)
+    std.test.assert_eq("ocean seek+replay digest", run_a.digest(), run_b.digest())
 }

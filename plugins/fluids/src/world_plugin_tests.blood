@@ -35,6 +35,14 @@ impl world.PluginSet for OneFluids {
         OneFluids { fluids: match s.fluids { .Some(st) => .Some(st.clone()), .None => .None } }
     }
 
+    fn copy_without_tables(s: OneFluids) -> OneFluids {
+        OneFluids { fluids: world.state_without_tables(s.fluids) }
+    }
+
+    fn move_tables(mut s: OneFluids, mut from: OneFluids) {
+        world.hand_tables(mut s.fluids, mut from.fluids)
+    }
+
     fn run(
         mut s: OneFluids, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -426,4 +434,81 @@ test "world_plugin: script commands, queries, shift_frame, validation issues, an
     assert issues.len() == 2u64
     assert issues[0u64].path == "game.pluginConfigs.fluids.regions[0].emitters[0].target"
     assert issues[1u64].path == "scene.entities.w.components.PluginData.fluids.Watcher"
+}
+
+/// Builds a fluids `SimState` with one live gas region plus `n` authored materials and `n`
+/// authored shared fields in `FluidsConfig` (plus warm `Work` scratch buffers and GPU display caches).
+priv fn fluids_state_with_tables(n: u64) -> SimState {
+    let cfg = FluidsConfig.default()
+    for i in 0u64..n {
+        let ov = MaterialOverride.default()
+        ov.density = .Some(1.0f32 + i.to_f32() * 0.01f32)
+        let _ = cfg.materials.insert("authored_fluid_material_override_slot_${i}", ov)
+        let fc = FieldConfig.default()
+        fc.id = IdSpec.Name { name: "authored_fluid_shared_field_volume_${i}" }
+        fc.center = [i.to_f32() * 2.0f32, 1.0f32, 0.0f32]
+        cfg.shared_fields.push(move fc)
+    }
+    let proj = FluidsProjectView.default()
+    let .Ok(st) = try FluidsState.from_project(proj, cfg, 41u32) else {
+        assert false
+        return SimState { fluids: FluidsState.default() }
+    }
+    let create_args = parse_json_str(r#"{"region":1,"solver":2,"mode":3,"size":[4,4,4],"resolution":[4,4,4],"center":[2,2,0],"initialConcentration":0.7,"initialHeat":0.9,"maxSubsteps":2}"#) catch { _ => jnull() }
+    let _ = st.execute_command("create", create_args, 0u32, .None)
+    st.step_post_physics(1u32, .None)
+    SimState { fluids: move st }
+}
+
+test "fluids without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let clone_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let base = fluids_state_with_tables(n)
+        let before_clone = std.perf.heap_allocs()
+        let full = base.clone()
+        clone_allocs.push(std.perf.heap_allocs() - before_clone)
+        assert full.fluids.config.materials.len() == n
+        assert full.fluids.config.shared_fields.len() == n
+        assert full.fluids.gpu_flow.len() >= GPU_SLOTS
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.fluids.config.materials.len() == n
+        assert staged.fluids.config.shared_fields.len() == n
+        assert staged.fluids.gpu_flow.len() >= GPU_SLOTS
+
+        // Rollback hands config, scratch work buffers, and GPU caches back with ZERO allocs!
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.fluids.config.materials.len() == n
+        assert base.fluids.config.shared_fields.len() == n
+    }
+    std.test.assert_eq("fluids O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert clone_allocs[1u64] > clone_allocs[0u64] + 300u64
+
+    // Tick + rollback recovers exact snapshot and GPU display packet
+    let base = fluids_state_with_tables(16u64)
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let baseline_row3 = base.fluids.gpu_flow[0u64].rows[3u64]
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    staged.fluids.step_post_physics(2u32, .None)
+    assert pe_plugin.PluginState.snapshot(staged) != baseline_snap
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+    assert base.fluids.gpu_flow[0u64].rows[3u64] == baseline_row3
+
+    // Seek + replay bit-exact determinism through `world.Run`
+    let game_json = "{\"schema\":1,\"id\":\"fl_rb\",\"name\":\"FlRB\",\"scene\":\"main\",\"seed\":41,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"fluids\":${PRESET_CAMPFIRE_JSON}}}"
+    let .Ok(run_a) = world.Run.start_with(make_world_project(game_json, EMPTY_SCENE), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(make_world_project(game_json, EMPTY_SCENE), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run_a.step_n(10u32) is .Ok(_)
+    assert run_a.seek(4u32) is .Ok(_)
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_b.step_n(10u32) is .Ok(_)
+    std.test.assert_eq("fluids seek+replay digest", run_a.digest(), run_b.digest())
 }

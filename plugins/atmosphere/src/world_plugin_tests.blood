@@ -43,6 +43,14 @@ impl world.PluginSet for OneAtmosphere {
         OneAtmosphere { atmo: match s.atmo { .Some(st) => .Some(st.clone()), .None => .None } }
     }
 
+    fn copy_without_tables(s: OneAtmosphere) -> OneAtmosphere {
+        OneAtmosphere { atmo: world.state_without_tables(s.atmo) }
+    }
+
+    fn move_tables(mut s: OneAtmosphere, mut from: OneAtmosphere) {
+        world.hand_tables(mut s.atmo, mut from.atmo)
+    }
+
     fn run(
         mut s: OneAtmosphere, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -490,4 +498,94 @@ test "world_plugin_validate_project_catches_invalid_config_and_missing_attach" {
     let .Err(issues) = move started else { assert false; return }
     assert !issues.is_empty()
     assert issues[0u64].message.contains("ghost_actor")
+}
+
+/// Builds an atmosphere `SimState` with `n` authored attached weather regions, populated 3D grid,
+/// and warm precomputed `SkySolver` transmittance + radiance LUTs.
+priv fn atmosphere_state_with_tables(n: u64) -> SimState {
+    let cfg = AtmosphereConfig.default()
+    cfg.active = true
+    cfg.resolution = if n > 10u64 { [16u32, 8u32, 16u32] } else { [4u32, 4u32, 4u32] }
+    for i in 0u64..n {
+        let rc = RegionConfig.default()
+        rc.id = (i + 1u64).to_u32()
+        rc.center = [i.to_f32() * 12.0f32, 10.0f32, 0.0f32]
+        rc.radii = [8.0f32, 8.0f32, 8.0f32]
+        rc.wind = .Some([6.0f32, 0.0f32, 1.0f32])
+        rc.rain = .Some(0.4f32)
+        rc.attach = .Some("atmosphere_attached_weather_zone_entity_${i}")
+        cfg.regions.push(move rc)
+    }
+    let proj = AtmosphereProjectView.default()
+    let .Ok(st) = try AtmosphereState.from_project(proj, cfg) else {
+        assert false
+        return SimState { atmosphere: AtmosphereState.default() }
+    }
+    let optics = world.AtmosphereOptics.default()
+    let air = Air.new(optics)
+    let src = SkySource.evaluate(optics, world.Weather.default(), 10.0f32, 0.0f32, 0.0f32)
+    let lk = SkyLookup.integrate(optics, src, .Compact, .Some(Air.new(optics)))
+    st.sky_solver.air = .Some(move air)
+    st.sky_solver.lookup = .Some(move lk)
+    st.sky_solver.cached_optics = .Some(optics)
+    st.sky_solver.cached_source = .Some(src)
+    SimState { atmosphere: move st }
+}
+
+test "atmosphere without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let clone_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let base = atmosphere_state_with_tables(n)
+        let before_clone = std.perf.heap_allocs()
+        let full = base.clone()
+        clone_allocs.push(std.perf.heap_allocs() - before_clone)
+        assert full.atmosphere.links0.len() == n
+        assert full.atmosphere.sky_solver.air is .Some(_)
+        assert full.atmosphere.sky_solver.lookup is .Some(_)
+        assert full.atmosphere.grid_len > 12u64
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.atmosphere.links0.len() == n
+        assert staged.atmosphere.sky_solver.air is .Some(_)
+        assert staged.atmosphere.sky_solver.lookup is .Some(_)
+        assert staged.atmosphere.grid_len > 12u64
+
+        // Rollback hands LUTs, 3D grid, anchor, and links back with ZERO allocs!
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.atmosphere.links0.len() == n
+        assert base.atmosphere.sky_solver.air is .Some(_)
+    }
+    std.test.assert_eq("atmosphere O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert clone_allocs[1u64] > clone_allocs[0u64] + 150u64
+
+    // Rollback after grid rebuild + attach mutation recovers bit-exact grid & snapshot
+    let base = atmosphere_state_with_tables(12u64)
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let baseline_grid = base.atmosphere.grid.clone()
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    staged.atmosphere.detach(0u64, 1u32)
+    let w = world.Weather.default()
+    w.rain = 0.9f32
+    staged.atmosphere.step_tick(1u32, w, PoseTable.new())
+    // Rollback!
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+    assert base.atmosphere.grid == baseline_grid
+
+    // Seek + replay determinism through `world.Run`
+    let game_json = r#"{"schema":1,"id":"atmo_rb","name":"AtmoRB","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{"active":true,"global":{"wind":[8,0,3],"rain":0.4}}}}"#
+    let .Ok(run_a) = world.Run.start_with(make_atmo_world_project(game_json, EMPTY_ATMO_SCENE), "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(make_atmo_world_project(game_json, EMPTY_ATMO_SCENE), "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+    assert run_a.step_n(12u32) is .Ok(_)
+    assert run_a.seek(5u32) is .Ok(_)
+    assert run_a.step_n(7u32) is .Ok(_)
+    assert run_b.step_n(12u32) is .Ok(_)
+    std.test.assert_eq("atmosphere seek+replay digest", run_a.digest(), run_b.digest())
 }

@@ -15,11 +15,16 @@ pub struct SimState {
 
 pub fn SimState.clone_state(s: SimState) -> SimState {
     let src = s.vegetation
-    let roster = pe_codec.SortedMap.new<PlotRegistration>()
-    for i in 0u64..src.roster.len() {
-        if src.roster.key_at(i) is .Some(k) && src.roster.val_at_view(i) is .Some(v) {
-            let _ = roster.insert(k.to_owned(), v.clone_val())
+    let roster = if src.tables_omitted || src.roster.is_empty() {
+        pe_codec.SortedMap.new<PlotRegistration>()
+    } else {
+        let rm = pe_codec.SortedMap.with_capacity<PlotRegistration>(src.roster.len())
+        for i in 0u64..src.roster.len() {
+            if src.roster.key_at(i) is .Some(k) && src.roster.val_at_view(i) is .Some(v) {
+                let _ = rm.insert(k.to_owned(), v.clone_val())
+            }
         }
+        rm
     }
     let plants = Vec.with_capacity<Plant>(src.plants.len())
     for i in 0u64..src.plants.len() { plants.push(src.plants[i].clone_val()) }
@@ -27,13 +32,13 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
     for i in 0u64..src.dormant.len() { dormant.push(src.dormant[i].clone_val()) }
     let retired = Vec.with_capacity<[u32; 3]>(src.retired.len())
     retired.append_copy(src.retired)
-    let tramplers = pe_codec.SortedMap.new<TramplerRegistration>()
+    let tramplers = pe_codec.SortedMap.with_capacity<TramplerRegistration>(src.tramplers.len())
     for i in 0u64..src.tramplers.len() {
         if src.tramplers.key_at(i) is .Some(k) && src.tramplers.val_at_view(i) is .Some(v) {
             let _ = tramplers.insert(k.to_owned(), v.clone_val())
         }
     }
-    let body_prev_xz = pe_codec.SortedMap.new<[f32; 2]>()
+    let body_prev_xz = pe_codec.SortedMap.with_capacity<[f32; 2]>(src.body_prev_xz.len())
     for i in 0u64..src.body_prev_xz.len() {
         if src.body_prev_xz.key_at(i) is .Some(k) && src.body_prev_xz.val_at_view(i) is .Some(v) {
             let _ = body_prev_xz.insert(k.to_owned(), [v[0u64], v[1u64]])
@@ -41,10 +46,20 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
     }
     let contacts = Vec.with_capacity<BendContact>(src.contacts.len())
     contacts.append_copy(src.contacts)
-    let stand_entities = Vec.with_capacity<StandEntityEntry>(src.stand_entities.len())
-    for i in 0u64..src.stand_entities.len() { stand_entities.push(src.stand_entities[i].clone_val()) }
-    let gpu_instances = Vec.with_capacity<GpuFoliageInstance>(src.gpu_instances.len())
-    gpu_instances.append_copy(src.gpu_instances)
+    let stand_entities = if src.tables_omitted || src.stand_entities.is_empty() {
+        Vec.new<StandEntityEntry>()
+    } else {
+        let se = Vec.with_capacity<StandEntityEntry>(src.stand_entities.len())
+        for i in 0u64..src.stand_entities.len() { se.push(src.stand_entities[i].clone_val()) }
+        se
+    }
+    let gpu_instances = if src.gpu_omitted || src.gpu_instances.is_empty() {
+        Vec.new<GpuFoliageInstance>()
+    } else {
+        let gi = Vec.with_capacity<GpuFoliageInstance>(src.gpu_instances.len())
+        gi.append_copy(src.gpu_instances)
+        gi
+    }
     let gpu_bend_sources = Vec.with_capacity<GpuBendSource>(src.gpu_bend_sources.len())
     gpu_bend_sources.append_copy(src.gpu_bend_sources)
 
@@ -52,7 +67,7 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
         tick: src.tick
         world_seed: src.world_seed
         water_y: src.water_y
-        config: src.config.clone_val()
+        config: if src.tables_omitted { VegetationConfig.default() } else { src.config.clone_val() }
         climate: src.climate.clone_val()
         day: src.day
         year: src.year
@@ -68,7 +83,7 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
         visits: src.visits
         deferred: src.deferred
         epoch: src.epoch
-        book: src.book.clone_val()
+        book: if src.book_omitted { SpeciesBook.new() } else { src.book.clone_val() }
         roster: move roster
         plants: move plants
         dormant: move dormant
@@ -83,13 +98,25 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
         front: src.front
         world_anchor: VegetationWorldAnchor.zero()
         stand_entities: move stand_entities
-        terrain_snapshot: src.terrain_snapshot.clone_val()
+        terrain_snapshot: if src.tables_omitted { VegTerrain.flat() } else { src.terrain_snapshot.clone_val() }
         gpu_instances: move gpu_instances
         gpu_instances_generation: src.gpu_instances_generation
         gpu_bend_sources: move gpu_bend_sources
         provisional: src.provisional
+        tables_omitted: src.tables_omitted
+        book_omitted: src.book_omitted
+        book_dirty: src.book_dirty
+        gpu_omitted: src.gpu_omitted
+        anchor_epoch: src.anchor_epoch
+        tables_frame: src.tables_frame
+        unshifted_roster_pos: match src.unshifted_roster_pos { .Some(v) => .Some(v.clone()), .None => .None }
+        unshifted_stand_origins: match src.unshifted_stand_origins { .Some(v) => .Some(v.clone()), .None => .None }
     }
-    out.sync_world_anchor()
+    if !out.tables_omitted {
+        let saved_ae = out.anchor_epoch
+        out.sync_world_anchor()
+        out.anchor_epoch = saved_ae
+    }
     SimState { vegetation: move out }
 }
 
@@ -485,7 +512,15 @@ impl pe_plugin.PluginState for SimState {
     }
 }
 
-impl world.PluginServices for SimState {}
+impl world.PluginServices for SimState {
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState { vegetation: s.vegetation.copy_for_step() })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) {
+        s.vegetation.receive_tables(mut from.vegetation)
+    }
+}
 
 priv fn veg_refused(e: VegError) -> pe_plugin.PluginError {
     .ValidationFailed { reason: e.message.clone() }

@@ -37,6 +37,14 @@ impl world.PluginSet for OneVegetation {
         OneVegetation { veg: match s.veg { .Some(st) => .Some(st.clone_state()), .None => .None } }
     }
 
+    fn copy_without_tables(s: OneVegetation) -> OneVegetation {
+        OneVegetation { veg: match s.veg { .Some(st) => world.PluginServices.without_tables(st), .None => .None } }
+    }
+
+    fn move_tables(mut s: OneVegetation, mut from: OneVegetation) {
+        world.hand_tables(mut s.veg, mut from.veg)
+    }
+
     fn run(
         mut s: OneVegetation, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -594,4 +602,107 @@ test "world_plugin_full_ecosystem_atmosphere_and_ocean_drive_vegetation_live" {
     let d12 = run_a.digest()
     assert run_a.step_n(6u32) is .Ok(_)
     assert run_a.seek(12u32) == .Ok(d12)
+}
+
+/// Builds a vegetation `SimState` with `n` authored plot registrations in `roster`, `n` authored
+/// `StandEntityEntry` stands, `n` stands/canopies/species in `VegetationConfig`, a brushed
+/// `world.Terrain`, and scattered `gpu_instances`.
+priv fn vegetation_state_with_tables(n: u64) -> SimState fails { VegError } {
+    let terrain = world.Terrain.flat(0.0f32)
+    for i in 0u64..n {
+        terrain.brushes.push(world.Brush {
+            center: [i.to_f32() * 6.0f32, 0.0f32], radius: 3.0f32, core: 1.0f32, add: 1.0f32, level: .None
+        })
+    }
+    let cfg = VegetationConfig.default()
+    cfg.active = true
+    cfg.calendar.interval = 60u32
+    cfg.budgets.max_plots = 512u32
+    cfg.budgets.max_gpu_instances = 512u32
+    for i in 0u64..n {
+        let sc = StandConfig.default()
+        sc.id = "authored_vegetation_stand_region_id_${i}"
+        sc.bounds = [i.to_f32() * 5.0f32, 0.0f32, i.to_f32() * 5.0f32 + 4.0f32, 4.0f32]
+        cfg.stands.push(move sc)
+        let cc = CanopyConfig.default()
+        cc.id = "authored_vegetation_canopy_cluster_id_${i}"
+        cc.center = [i.to_f32() * 5.0f32, 0.0f32, 5.0f32]
+        cfg.canopies.push(move cc)
+    }
+    let proj = VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.with_capacity<VegEntity>(n)
+        terrain: VegTerrain.of_world(terrain)
+        water_y: -10.0f32
+        rain: 0.2f32
+        weather: VegStageWeather.default()
+        level_ids: Vec.new<str>()
+    }
+    for i in 0u64..n {
+        let ve = VegEntity.new("authored_vegetation_plot_entity_instance_${i}", [i.to_f32() * 4.0f32, 0.0f32, 0.0f32])
+        ve.with_component(COMP_PLOT, parse_json_str("{\"stable\":${i + 1u64},\"guild\":1,\"initial\":0.5}")?)
+        ve.with_component(COMP_STAND, parse_json_str("{\"radiusM\":3.0,\"density\":1.0}")?)
+        proj.entities.push(move ve)
+    }
+    let st = VegetationState.from_project(proj, move cfg, 73u32)?
+    SimState { vegetation: move st }
+}
+
+test "vegetation without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let clone_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let .Ok(base) = try vegetation_state_with_tables(n) else { assert false; return }
+        let before_clone = std.perf.heap_allocs()
+        let full = base.clone_state()
+        clone_allocs.push(std.perf.heap_allocs() - before_clone)
+        assert full.vegetation.roster.len() == n
+        assert full.vegetation.stand_entities.len() == n
+        assert full.vegetation.config.stands.len() == n
+        assert full.vegetation.config.canopies.len() == n
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.vegetation.roster.len() == n
+        assert staged.vegetation.stand_entities.len() == n
+        assert staged.vegetation.config.stands.len() == n
+        assert staged.vegetation.config.canopies.len() == n
+
+        // Rollback hands all tables back with ZERO heap allocations!
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.vegetation.roster.len() == n
+        assert base.vegetation.stand_entities.len() == n
+    }
+    std.test.assert_eq("vegetation O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert clone_allocs[1u64] > clone_allocs[0u64] + 700u64
+
+    // Rollback after `species` command + `shift` restores exact roster/stand coords & PEVG snapshot!
+    let .Ok(base) = try vegetation_state_with_tables(12u64) else { assert false; return }
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    let _ = staged.vegetation.execute_command(
+        "species",
+        parse_json_str(r#"{"slot":1,"species":9,"guild":1,"matureDays":30,"heightM":4.0,"radiusM":1.2,"winterCover":0.4,"leafOn":[60,110],"leafOff":[260,310],"flower":[120,160],"sizeAtQuarters":[0.2,0.5,0.8,1.0],"summerColor":[0.2,0.6,0.2],"fallColor":[0.8,0.4,0.1]}"#)?,
+        1u32,
+    )?
+    staged.vegetation.shift([125.5f32, -3.25f32, -48.75f32])
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+
+    // Seek + replay determinism through `world.Run`
+    let game_json = r#"{"schema":1,"id":"veg_rb","name":"VegRB","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"calendar":{"day":120,"interval":2,"days":1}}}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"p1","name":"p1","components":{"Transform":{"translation":[2,0,0]},"PluginData":{"vegetation.Plot":{"stable":11,"guild":1,"initial":0.5}}}}]}"#
+    let proj = make_veg_world_project(game_json, scene_json)
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVegetation.new(), 73u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVegetation.new(), 73u32) else { assert false; return }
+    assert run_a.step_n(10u32) is .Ok(_)
+    assert run_a.seek(4u32) is .Ok(_)
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_b.step_n(10u32) is .Ok(_)
+    std.test.assert_eq("vegetation seek+replay digest", run_a.digest(), run_b.digest())
 }

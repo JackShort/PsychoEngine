@@ -101,25 +101,46 @@ priv fn OceanState.configure(
     sp.spray_capacity = arg_tick(args, "configure", "sprayCapacity", sp.spray_capacity)?
     sp.validate()?
 
-    match args.get_view("bodies") {
+    let mutating_bodies = match args.get_view("bodies") { .Some(_) => true, .None => false }
+    let mutating_dry = match args.get_view("dry") { .Some(_) => true, .None => false }
+    let parsed_bodies: Option<Vec<WaterBody>> = match args.get_view("bodies") {
         .Some(.List { items }) => {
             let bodies = Vec.with_capacity<WaterBody>(items.len())
             for i in 0u64..items.len() { bodies.push(parse_body_json(items[i])?) }
-            s.config.bodies = move bodies
-            s.bodies_frame = [0.0f32, 0.0f32, 0.0f32]
+            .Some(move bodies)
         }
         .Some(_) => fail ocean_err("ocean.configure.bodies: needs a list")
-        .None => {}
+        .None => .None
     }
-    match args.get_view("dry") {
+    let parsed_dry: Option<Vec<DryDeck>> = match args.get_view("dry") {
         .Some(.List { items }) => {
             let dry = Vec.with_capacity<DryDeck>(items.len())
             for i in 0u64..items.len() { dry.push(parse_dry_json(items[i])?) }
-            s.config.dry = move dry
-            s.dry_frame = [0.0f32, 0.0f32, 0.0f32]
+            .Some(move dry)
         }
         .Some(_) => fail ocean_err("ocean.configure.dry: needs a list")
-        .None => {}
+        .None => .None
+    }
+    if (mutating_bodies || mutating_dry) && !s.hydro_dirty {
+        if parsed_bodies is .Some(_) {
+            s.initial_hydro_bodies = .Some(std.mem.replace(mut s.config.bodies, Vec.new<WaterBody>()))
+        } else {
+            s.initial_hydro_bodies = .Some(s.config.bodies.clone())
+        }
+        if parsed_dry is .Some(_) {
+            s.initial_hydro_dry = .Some(std.mem.replace(mut s.config.dry, Vec.new<DryDeck>()))
+        } else {
+            s.initial_hydro_dry = .Some(s.config.dry.clone())
+        }
+        s.hydro_dirty = true
+    }
+    if parsed_bodies is .Some(bodies) {
+        s.config.bodies = move bodies
+        s.bodies_frame = [0.0f32, 0.0f32, 0.0f32]
+    }
+    if parsed_dry is .Some(dry) {
+        s.config.dry = move dry
+        s.dry_frame = [0.0f32, 0.0f32, 0.0f32]
     }
     s.config.spectral = .Some(sp)
     s.config.validate()?

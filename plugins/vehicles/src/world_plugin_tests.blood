@@ -97,6 +97,26 @@ impl world.PluginSet for OneVehicles {
         }
     }
 
+    fn copy_without_tables(s: OneVehicles) -> OneVehicles {
+        let light: Option<SimState> = match s.vehicles {
+            .Some(v) => world.PluginServices.without_tables(v)
+            .None => .None
+        }
+        OneVehicles {
+            vehicles: move light
+            water_on: s.water_on
+            water_height: s.water_height
+            water_vel: s.water_vel
+            air_on: s.air_on
+            air_wind: s.air_wind
+            air_wetness: s.air_wetness
+        }
+    }
+
+    fn move_tables(mut s: OneVehicles, mut from: OneVehicles) {
+        world.hand_tables(mut s.vehicles, mut from.vehicles)
+    }
+
     fn run(
         mut s: OneVehicles, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
@@ -748,4 +768,112 @@ test "world_composite_mass_separation_and_drivetrain_gearbox" {
     assert sspd_r < -0.5f32
     let bud = w_query(run2, "budget", "{}")
     assert jget(bud, "vehicles") is .Some(_)
+}
+
+/// Builds a vehicles `SimState` with one live car plus `n` authored surface grip entries,
+/// `n` authored `VehicleDefinition` specs (chassis/wheel/engine torque curves/suspension),
+/// `n` `RoadComponent` entries, and `n` `world_anchor.water_heights` records.
+priv fn vehicles_state_with_tables(n: u64) -> SimState {
+    let cfg = VehiclesConfig.default()
+    let roads = pe_codec.SortedMap.new<RoadComponent>()
+    for i in 0u64..n {
+        let _ = cfg.surfaces.insert("surf_${i}", SurfaceGrip {
+            grip: 0.9f32, rolling: 0.015f32, wet_loss: .Some(0.2f32), material: i.to_u32()
+        })
+        let def = VehicleDefinition.default()
+        def.drive = .Some(DriveComponent.default())
+        def.ground = .Some(GroundComponent.default())
+        let _ = cfg.vehicles.insert("spec_${i}", move def)
+        let _ = roads.insert("road_${i}", RoadComponent {
+            grip: 1.0f32, rolling: 0.01f32, belt: [0.0f32, 0.0f32, 0.0f32], reaction: false, material: i.to_u32()
+        })
+    }
+    let live = pe_codec.SortedMap.new<VehicleEntry>()
+    let _ = live.insert("car", VehicleEntry.new(
+        VehicleComponent.default(),
+        .Some(GroundComponent.default()),
+        .Some(DriveComponent.default()),
+        .None,
+        .None,
+    ))
+    let anchor = VehiclesWorldAnchor.zero()
+    for i in 0u64..n {
+        anchor.water_heights.push(std.WorldPos.new(0.0, i.to_f64() * 0.1, 0.0))
+    }
+    let vs = VehiclesState {
+        tick: 1u32
+        world_seed: 42u32
+        config: move cfg
+        roads: move roads
+        vehicles: move live
+        world_anchor: move anchor
+        physics: VehiclePhysicsWorld.new()
+        stage: StageView.default()
+        atmo: UniformAtmoField.none()
+        water: UniformWaterField.none()
+        use_parallel_fleet: false
+        cached_wheels: 4u64
+        cached_parts: 0u64
+        cached_probes: 4u64
+        cached_fuel: 72500u64
+    }
+    SimState { state: move vs }
+}
+
+test "vehicles without_tables and take_tables scale O(1) in static tables with exact rollback and replay" {
+    let step_allocs = Vec.new<u64>()
+    let dup_allocs = Vec.new<u64>()
+    for n in [4u64, 200u64] {
+        let base = vehicles_state_with_tables(n)
+        let before_dup = std.perf.heap_allocs()
+        let full = base.duplicate()
+        dup_allocs.push(std.perf.heap_allocs() - before_dup)
+        assert full.state.config.surfaces.len() == n
+        assert full.state.config.vehicles.len() == n
+        assert full.state.roads.len() == n
+        assert full.state.world_anchor.water_heights.len() == n
+
+        let before_step = std.perf.heap_allocs()
+        let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+        world.PluginServices.take_tables(mut staged, mut base)
+        step_allocs.push(std.perf.heap_allocs() - before_step)
+        assert staged.state.config.surfaces.len() == n
+        assert staged.state.config.vehicles.len() == n
+        assert staged.state.roads.len() == n
+        assert staged.state.world_anchor.water_heights.len() == n
+
+        // Rollback returns config, roads, and anchor vectors with ZERO heap allocations!
+        let before_rb = std.perf.heap_allocs()
+        world.PluginServices.take_tables(mut base, mut staged)
+        assert std.perf.heap_allocs() - before_rb == 0u64
+        assert base.state.config.surfaces.len() == n
+        assert base.state.roads.len() == n
+    }
+    std.test.assert_eq("vehicles O(1) tick-copy heap allocs", step_allocs[0u64], step_allocs[1u64])
+    assert dup_allocs[1u64] > dup_allocs[0u64] + 2000u64
+
+    // Rollback after command mutation restores bit-exact PEVH snapshot and tables
+    let base = vehicles_state_with_tables(16u64)
+    let baseline_snap = pe_plugin.PluginState.snapshot(base)
+    let .Some(staged) = world.PluginServices.without_tables(base) else { assert false; return }
+    world.PluginServices.take_tables(mut staged, mut base)
+    let _ = handle_vehicles_command(mut staged.state, "drive", std.json.Value.parse("{\"target\":\"car\",\"throttle\":1.0,\"steer\":0.25,\"brake\":0.0,\"park\":0.0}") catch { _ => jnull() }, 2u32) catch { _ => jnull() }
+    assert pe_plugin.PluginState.snapshot(staged) != baseline_snap
+    world.PluginServices.take_tables(mut base, mut staged)
+    assert pe_plugin.PluginState.snapshot(base) == baseline_snap
+
+    // Seek + replay determinism through `world.Run`
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{\"controls\":[0.8,0.1,0,0]}")
+    let _ = car_pd.insert("vehicles.Drive", "{\"automatic\":true}")
+    let ents_a = Vec.new<world.Entity>()
+    ents_a.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+    let proj = w_project(w_flat_terrain(), move ents_a, .Some("{}"))
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVehicles.new(), 42u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 42u32) else { assert false; return }
+    assert run_a.step_n(12u32) is .Ok(_)
+    assert run_a.seek(5u32) is .Ok(_)
+    assert run_a.step_n(7u32) is .Ok(_)
+    assert run_b.step_n(12u32) is .Ok(_)
+    std.test.assert_eq("vehicles seek+replay digest", run_a.digest(), run_b.digest())
 }

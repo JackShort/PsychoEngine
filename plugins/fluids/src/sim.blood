@@ -30,6 +30,11 @@ pub struct FluidsState {
     pub gpu_slot_region_ids: Vec<u32>
     pub world_anchor: FluidsWorldAnchor
     priv work: Work
+
+    // --- Transient table-sharing flags for `without_tables` / `take_tables` (not serialized) ---
+    priv tables_omitted: bool = false
+    priv cache_epoch: u64 = 0u64
+    priv anchor_epoch: u64 = 0u64
 }
 
 pub fn FluidsState.default() -> FluidsState {
@@ -79,9 +84,80 @@ pub fn FluidsState.clone_state(s: FluidsState) -> FluidsState {
         gpu_slot_region_ids: move slot_ids
         world_anchor: FluidsWorldAnchor.zero()
         work: Work.default()
+        tables_omitted: s.tables_omitted
+        cache_epoch: s.cache_epoch
+        anchor_epoch: s.anchor_epoch
     }
-    out.sync_world_anchor()
+    if !out.tables_omitted {
+        let saved_ae = out.anchor_epoch
+        out.sync_world_anchor()
+        out.anchor_epoch = saved_ae
+    }
     out
+}
+
+/// Copies only mutable per-tick simulation state, omitting immutable `config`, transient
+/// scratch `work` (16 cell-sized Vecs), derived GPU display caches (`gpu_flow`, `gpu_detail`,
+/// `gpu_slot_region_ids`), and derived `world_anchor` so `receive_tables` can swap them in O(1).
+pub fn FluidsState.copy_for_step(s: FluidsState) -> FluidsState {
+    let regions = if s.regions.is_empty() {
+        Vec.new<FluidRegion>()
+    } else {
+        let rs = Vec.with_capacity<FluidRegion>(s.regions.len())
+        for i in 0u64..s.regions.len() { rs.push(s.regions[i].clone_val()) }
+        rs
+    }
+    let transfers = if s.transfers.is_empty() {
+        Vec.new<TransferRecord>()
+    } else {
+        let ts = Vec.with_capacity<TransferRecord>(s.transfers.len())
+        for i in 0u64..s.transfers.len() { ts.push(s.transfers[i]) }
+        ts
+    }
+    FluidsState {
+        tick: s.tick
+        seq: s.seq
+        world_seed: s.world_seed
+        detailed: s.detailed
+        config: FluidsConfig.default()
+        regions: move regions
+        transfers: move transfers
+        active: s.active
+        gpu_flow: Vec.new<GpuDisplaySlot>()
+        gpu_detail: .None
+        has_coarse_visible: s.has_coarse_visible
+        has_detail_active: s.has_detail_active
+        gpu_slot_region_ids: Vec.new<u32>()
+        world_anchor: FluidsWorldAnchor.zero()
+        work: Work.default()
+        tables_omitted: true
+        cache_epoch: s.cache_epoch
+        anchor_epoch: s.anchor_epoch
+    }
+}
+
+/// Transfers immutable `config`, reusable scratch `work`, and derived GPU/anchor tables
+/// in O(1) via swap, rebuilding derived GPU caches only on rollback/seek across cache mutations.
+pub fn FluidsState.receive_tables(mut dst: FluidsState, mut src: FluidsState) {
+    if !dst.tables_omitted { return }
+    std.mem.swap(mut dst.config, mut src.config)
+    std.mem.swap(mut dst.work, mut src.work)
+    std.mem.swap(mut dst.gpu_flow, mut src.gpu_flow)
+    std.mem.swap(mut dst.gpu_detail, mut src.gpu_detail)
+    std.mem.swap(mut dst.gpu_slot_region_ids, mut src.gpu_slot_region_ids)
+    std.mem.swap(mut dst.world_anchor, mut src.world_anchor)
+    dst.tables_omitted = false
+    src.tables_omitted = true
+    if dst.cache_epoch != src.cache_epoch {
+        let saved_ce = dst.cache_epoch
+        dst.refresh_gpu_caches_readonly()
+        dst.cache_epoch = saved_ce
+    }
+    if dst.anchor_epoch != src.anchor_epoch {
+        let saved_ae = dst.anchor_epoch
+        dst.sync_world_anchor()
+        dst.anchor_epoch = saved_ae
+    }
 }
 
 pub fn FluidsState.slot(s: FluidsState, id: u32) -> Option<u64> {
@@ -168,6 +244,7 @@ pub fn FluidsState.sync_world_anchor(mut s: FluidsState) {
             s.world_anchor.prev_light_positions.push(std.WorldPos.new(l.previous_position.x.to_f64(), l.previous_position.y.to_f64(), l.previous_position.z.to_f64()))
         }
     }
+    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
 }
 
 /// Construct a fresh `FluidsState` from `project`, `config`, and deterministic `seed`.
@@ -880,6 +957,23 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
     }
 
     s.gpu_detail = move packets_opt
+    s.cache_epoch = s.cache_epoch.wrapping_add(1u64)
+}
+
+/// Rebuilds `gpu_flow` and `gpu_detail` for rollback/seek recovery without mutating region
+/// `detail.ground` flags (preserving any previously sampled ground rows in `gpu_detail`).
+@deterministic
+@overflow(wrap)
+priv fn FluidsState.refresh_gpu_caches_readonly(mut s: FluidsState) {
+    let saved_ground = Vec.with_capacity<u32>(s.regions.len())
+    for i in 0u64..s.regions.len() {
+        saved_ground.push(s.regions[i].detail.ground)
+        if s.regions[i].detail.ground == 1u32 { s.regions[i].detail.ground = 0u32 }
+    }
+    s.refresh_gpu_caches(.None)
+    for i in 0u64..saved_ground.len() {
+        s.regions[i].detail.ground = saved_ground[i]
+    }
 }
 
 /// Move every world-space place in regions, inputs, lights, GPU packets, and `@world_coord` anchor by `delta`.
@@ -941,6 +1035,8 @@ pub fn FluidsState.shift(mut s: FluidsState, delta: [f32; 3]) {
     }
     // Compiler-checked floating-origin rebase on `@world_coord` anchor
     std.WorldCoord.shift_frame(mut s.world_anchor, std.WorldPos.new(delta[0u64].to_f64(), delta[1u64].to_f64(), delta[2u64].to_f64()))
+    s.cache_epoch = s.cache_epoch.wrapping_add(1u64)
+    s.anchor_epoch = s.anchor_epoch.wrapping_add(1u64)
 }
 
 // ============================================================================
@@ -1706,6 +1802,7 @@ impl pe_plugin.PluginState for FluidsState {
         s.config.detail_particles = cfg_detail_particles
         s.regions = move regions
         s.transfers = move transfers
+        s.tables_omitted = false
         s.refresh_gpu_caches(.None)
         s.sync_world_anchor()
     }

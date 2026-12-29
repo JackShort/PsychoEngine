@@ -142,6 +142,15 @@ pub struct OceanState {
     pub compiled_hydrology: CompiledHydrology
     pub terrain_snapshot: TerrainSurface
     pub terrain_digest: str
+
+    // Transient table-sharing flags for `without_tables` / `take_tables` (not serialized in PEOC).
+    priv tables_omitted: bool = false
+    priv hydro_tables_omitted: bool = false
+    priv hydro_dirty: bool = false
+    priv modes_omitted: bool = false
+    priv modes_epoch: u64 = 0u64
+    priv initial_hydro_bodies: Option<Vec<WaterBody>> = .None
+    priv initial_hydro_dry: Option<Vec<DryDeck>> = .None
 }
 
 /// Zero-cost dormancy check matching `OceanPlugin::is_active` in `sim.rs` and `render.rs`.
@@ -347,7 +356,156 @@ pub fn OceanState.rebuild_derived(mut s: OceanState, world: Option<HydroWorld>) 
     } else {
         s.basis = WaveModes.empty()
         s.sea_packet = empty_sea()
-        s.modes_packet = Vec.filled<[f32; 4]>(MODE_PACKET_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        if s.modes_packet.len() != MODE_PACKET_WORDS {
+            s.modes_packet = Vec.filled<[f32; 4]>(MODE_PACKET_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        } else {
+            for i in 0u64..MODE_PACKET_WORDS {
+                s.modes_packet[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+        }
+    }
+    s.modes_epoch = s.modes_epoch.wrapping_add(1u64)
+}
+
+/// Copies only mutable per-tick simulation state, omitting immutable `terrain_snapshot`,
+/// `terrain_digest`, `piece_parts`, `config.ripples`, derived `modes_packet`, and unmodified
+/// `config.{bodies, dry}` + `compiled_hydrology.{patches, waves, dry_defs}` so `receive_tables`
+/// can transfer them in O(1) via swap.
+pub fn OceanState.copy_for_step(s: OceanState) -> OceanState {
+    let omit_hydro = !s.hydro_dirty
+    let cfg_bodies = if omit_hydro || s.config.bodies.is_empty() {
+        Vec.new<WaterBody>()
+    } else {
+        s.config.bodies.clone()
+    }
+    let cfg_dry = if omit_hydro || s.config.dry.is_empty() {
+        Vec.new<DryDeck>()
+    } else {
+        s.config.dry.clone()
+    }
+    let hydro = CompiledHydrology {
+        level: s.compiled_hydrology.level
+        configured: s.compiled_hydrology.configured
+        patches: if omit_hydro || s.compiled_hydrology.patches.is_empty() { Vec.new<Patch>() } else { s.compiled_hydrology.patches.clone() }
+        waves: if omit_hydro || s.compiled_hydrology.waves.is_empty() { Vec.new<CompiledHarmonic>() } else { s.compiled_hydrology.waves.clone() }
+        dry: if s.compiled_hydrology.dry.is_empty() { Vec.new<Exclusion>() } else { s.compiled_hydrology.dry.clone() }
+        dry_defs: if omit_hydro || s.compiled_hydrology.dry_defs.is_empty() { Vec.new<DryDeck>() } else { s.compiled_hydrology.dry_defs.clone() }
+        wakes: if s.compiled_hydrology.wakes.is_empty() { Vec.new<HydroWake>() } else { s.compiled_hydrology.wakes.clone() }
+    }
+    OceanState {
+        tick: s.tick
+        world_seed: s.world_seed
+        water_y: s.water_y
+        config: OceanConfig {
+            spectral: s.config.spectral
+            bodies: move cfg_bodies
+            dry: move cfg_dry
+            ripples: Vec.new<ScheduledRipple>()
+        }
+        spectral_active: s.spectral_active
+        spectral: s.spectral
+        air: s.air
+        impulses: if s.impulses.is_empty() { Vec.new<RippleImpulse>() } else { s.impulses.clone() }
+        trail: if s.trail.packets.is_empty() && s.trail.oldest.is_empty() { TrailState.empty() } else { s.trail.clone() }
+        hulls: if s.hulls.is_empty() { pe_codec.SortedMap.new<HullEntry>() } else { s.hulls.clone() }
+        pieces: if s.pieces.is_empty() { pe_codec.SortedMap.new<PieceEntry>() } else { s.pieces.clone() }
+        piece_parts: pe_codec.SortedMap.new<PiecePartsComponent>()
+        rocks: if s.rocks.is_empty() { pe_codec.SortedMap.new<RockEntry>() } else { s.rocks.clone() }
+        anchor: s.anchor.clone()
+        frame: s.frame
+        bodies_frame: s.bodies_frame
+        dry_frame: s.dry_frame
+        coast: s.coast
+        shores: s.shores.clone()
+        basis: s.basis.clone()
+        sea_packet: s.sea_packet.clone()
+        modes_packet: Vec.new<[f32; 4]>()
+        hull_packet: if s.hull_packet.is_empty() { Vec.new<[f32; 4]>() } else { s.hull_packet.clone() }
+        hull_owners: if s.hull_owners.is_empty() { Vec.new<str>() } else { s.hull_owners.clone() }
+        compiled_hydrology: move hydro
+        terrain_snapshot: TerrainSurface.void_dry()
+        terrain_digest: ""
+        tables_omitted: true
+        hydro_tables_omitted: omit_hydro
+        hydro_dirty: s.hydro_dirty
+        modes_omitted: true
+        modes_epoch: s.modes_epoch
+        initial_hydro_bodies: .None
+        initial_hydro_dry: .None
+    }
+}
+
+/// Transfers immutable/clean ocean tables and reusable `modes_packet` in O(1) via swap,
+/// recovering cleanly on both failed-tick rollback and arbitrary checkpoint seeks.
+pub fn OceanState.receive_tables(mut dst: OceanState, mut src: OceanState) {
+    if dst.tables_omitted {
+        std.mem.swap(mut dst.terrain_snapshot, mut src.terrain_snapshot)
+        std.mem.swap(mut dst.terrain_digest, mut src.terrain_digest)
+        std.mem.swap(mut dst.piece_parts, mut src.piece_parts)
+        std.mem.swap(mut dst.config.ripples, mut src.config.ripples)
+        std.mem.swap(mut dst.initial_hydro_bodies, mut src.initial_hydro_bodies)
+        std.mem.swap(mut dst.initial_hydro_dry, mut src.initial_hydro_dry)
+        dst.tables_omitted = false
+        src.tables_omitted = true
+    }
+    if dst.hydro_tables_omitted {
+        if !src.hydro_tables_omitted && !src.hydro_dirty {
+            std.mem.swap(mut dst.config.bodies, mut src.config.bodies)
+            std.mem.swap(mut dst.config.dry, mut src.config.dry)
+            if src.bodies_frame == dst.bodies_frame
+                && src.dry_frame == dst.dry_frame
+                && src.water_y == dst.water_y
+            {
+                std.mem.swap(mut dst.compiled_hydrology.patches, mut src.compiled_hydrology.patches)
+                std.mem.swap(mut dst.compiled_hydrology.waves, mut src.compiled_hydrology.waves)
+                std.mem.swap(mut dst.compiled_hydrology.dry_defs, mut src.compiled_hydrology.dry_defs)
+                dst.compiled_hydrology.configured = src.compiled_hydrology.configured
+                dst.compiled_hydrology.level = src.compiled_hydrology.level
+            } else {
+                let saved_dry = std.mem.replace(mut dst.compiled_hydrology.dry, Vec.new<Exclusion>())
+                let saved_wakes = std.mem.replace(mut dst.compiled_hydrology.wakes, Vec.new<HydroWake>())
+                dst.compile_hydrology(.None)
+                dst.compiled_hydrology.dry = move saved_dry
+                dst.compiled_hydrology.wakes = move saved_wakes
+            }
+            src.hydro_tables_omitted = true
+        } else {
+            // Rollback or seek of a clean state from a configure-mutated state: recover authored bodies/dry.
+            if dst.initial_hydro_bodies.take() is .Some(orig_b) {
+                dst.config.bodies = move orig_b
+            }
+            if dst.initial_hydro_dry.take() is .Some(orig_d) {
+                dst.config.dry = move orig_d
+            }
+            let saved_dry = std.mem.replace(mut dst.compiled_hydrology.dry, Vec.new<Exclusion>())
+            let saved_wakes = std.mem.replace(mut dst.compiled_hydrology.wakes, Vec.new<HydroWake>())
+            dst.compile_hydrology(.None)
+            dst.compiled_hydrology.dry = move saved_dry
+            dst.compiled_hydrology.wakes = move saved_wakes
+        }
+        dst.hydro_tables_omitted = false
+    } else if dst.hydro_dirty && !src.hydro_dirty && !src.hydro_tables_omitted && (dst.initial_hydro_bodies is .None) {
+        // Seeking from a clean live state to a post-configure checkpoint: preserve authored bodies/dry
+        // in `initial_hydro_*` so a later seek back to a pre-configure checkpoint remains lossless.
+        dst.initial_hydro_bodies = .Some(std.mem.replace(mut src.config.bodies, Vec.new<WaterBody>()))
+        dst.initial_hydro_dry = .Some(std.mem.replace(mut src.config.dry, Vec.new<DryDeck>()))
+        src.hydro_tables_omitted = true
+    }
+    if dst.modes_omitted {
+        std.mem.swap(mut dst.modes_packet, mut src.modes_packet)
+        dst.modes_omitted = false
+        src.modes_omitted = true
+        if dst.modes_epoch != src.modes_epoch {
+            if dst.spectral_active {
+                waves_pack_modes_into(mut dst.basis, mut dst.modes_packet)
+            } else if dst.modes_packet.len() != MODE_PACKET_WORDS {
+                dst.modes_packet = Vec.filled<[f32; 4]>(MODE_PACKET_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            } else {
+                for i in 0u64..MODE_PACKET_WORDS {
+                    dst.modes_packet[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                }
+            }
+        }
     }
 }
 
@@ -868,6 +1026,7 @@ pub fn OceanState.wind_to_waves(mut s: OceanState) {
 pub fn OceanState.make_waves(mut s: OceanState) {
     waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
     waves_pack_modes_into(mut s.basis, mut s.modes_packet)
+    s.modes_epoch = s.modes_epoch.wrapping_add(1u64)
 }
 
 /// Full physics + ocean simulation tick (`pre_physics` -> `world.step_all` -> `post_physics`).
@@ -1553,6 +1712,12 @@ pub impl pe_plugin.PluginState for OceanState {
         s.dry_frame = dry_frame
         s.coast = coast
         s.shores = move shores
+        s.tables_omitted = false
+        s.hydro_tables_omitted = false
+        s.hydro_dirty = false
+        s.modes_omitted = false
+        s.initial_hydro_bodies = .None
+        s.initial_hydro_dry = .None
         s.rebuild_derived(.None)
     }
 }
