@@ -321,12 +321,17 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
         defer { b.close() }
         assert b.has_wgpu_native && b.wgpu_ctx != 0u64
 
-        // Confirm real Apple Silicon Metal capabilities (Subgroups, Bindless, MetalFX Spatial & Temporal)
+        // Confirm real hardware GPU capabilities (Subgroups, Bindless, Spatial + Temporal/FSR3)
+        let is_metal = b.gpu_backend == "wgpu-metal"
         let k = b.open_keeper(out_w, out_h, pe_render.PoolLimits.shared(768u64 << 20u64))
         assert k.dev.has_subgroups()
         assert k.dev.has_bindless_textures()
         assert k.dev.has_upscale_spatial()
-        assert k.dev.has_upscale_temporal()
+        if is_metal {
+            assert k.dev.has_upscale_temporal()
+        } else {
+            assert k.dev.has_upscale_fsr3()
+        }
         assert k.dev.leases.live_count() == 0u64
 
         // 1. Render a legacy baseline at matching 256x128 output size for visual delta verification.
@@ -412,14 +417,15 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
         let .Some(ms) = painter.mega_lights_stats() else { assert false; return }
         assert ms.subgroups_enabled && ms.light_count >= 2u32 && ms.bvh_rebuilds == 1u32
 
-        // Verify real Apple Silicon MTLFXTemporalScaler executed inside Painter.draw (`provider == 2`, 2 dispatches)!
+        // Verify hardware/portable upscaler executed inside Painter.draw (`provider == 2` on MetalFX Temporal, `3` on Windows/Linux Lanczos+RCAS)!
         let tp_id = painter.upscaler_handle_id()
-        assert tp_id > 0u32 && painter.upscaler_kind() == .MetalFxTemporal && painter.upscaler_dispatches() == 2u64
+        let want_tp_kind = if is_metal { pe_gpu_abi.UpscalerKind.MetalFxTemporal } else { pe_gpu_abi.UpscalerKind.MetalFxSpatial }
+        assert tp_id > 0u32 && painter.upscaler_kind() == want_tp_kind && painter.upscaler_dispatches() == 2u64
         let tp_provider = 0u32
         let tp_gpu_ns = 0u64
         let tp_dispatches = 0u32
         assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, tp_id, mut tp_provider, mut tp_gpu_ns, mut tp_dispatches) == 0i32
-        assert tp_provider == 2u32
+        assert tp_provider == (if is_metal { 2u32 } else { 3u32 })
         assert tp_dispatches == 2u32
 
         // Verify non-black rendered readback & visibly distinct photorealistic output vs legacy baseline!
@@ -459,8 +465,8 @@ test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with
         let sp_gpu_ns = 0u64
         let sp_dispatches = 0u32
         assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, sp_id, mut sp_provider, mut sp_gpu_ns, mut sp_dispatches) == 0i32
-        assert sp_provider == 1u32
-        assert sp_dispatches == 1u32
+        assert sp_provider == (if is_metal { 1u32 } else { 3u32 })
+        assert sp_dispatches == (if is_metal { 1u32 } else { 3u32 })
 
         let rgba_orbit = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
             .Ok(px) => move px
