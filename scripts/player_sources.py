@@ -26,6 +26,9 @@ WEB_PLAYER = "player-web"
 # packages/world/src/player_sources.blood holds these texts with 64 zeros behind each. A program
 # has a place for a mark if it reads it: the engine for both, a player for its own.
 PREFIXES = {PLAYER: b"pe-player-sources:", WEB_PLAYER: b"pe-web-player-sources:"}
+# A linker lets a text share the end of a longer one. Only a text that ends with these words could
+# share the zeros in front of them, so writing a mark changes no other text of the program.
+CLOSING = b":end-of-player-sources"
 NO_DIGEST = "0" * 64
 DIGEST = re.compile(r"[0-9a-f]{64}")
 # The folders that hold packages. Everything else in a checkout is content or tools.
@@ -127,7 +130,7 @@ def from_text(text):
 
 def empty(package=PLAYER):
     """The place for a mark, as the compiler leaves it."""
-    return PREFIXES[package] + NO_DIGEST.encode()
+    return PREFIXES[package] + NO_DIGEST.encode() + CLOSING
 
 
 def found(data, package):
@@ -154,7 +157,7 @@ def mark(program, sources, root=ROOT):
         require(DIGEST.fullmatch(said) and said != NO_DIGEST, f"Not a source digest: {said!r}")
         require(empty(package) in data, f"{program.name} has no place for its source mark of {package}")
         require(root is None or digest(root, package) == said, "The player's source changed during the build. Run it again")
-        data = data.replace(empty(package), PREFIXES[package] + said.encode())
+        data = data.replace(empty(package), PREFIXES[package] + said.encode() + CLOSING)
     # The compiler may share its output with its cache, so the marked program is a new file.
     fresh = program.with_name(program.name + ".marked")
     fresh.write_bytes(data)

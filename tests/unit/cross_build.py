@@ -446,7 +446,7 @@ record.write_text(str(root))
 (db / name).write_text(str(Path.cwd()))
 while name == "first" and not (db / "proceed").exists():
     time.sleep(.01)
-out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes() + b" pe-web-player-sources:" + b"0" * 64)
+out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes() + b" pe-web-player-sources:" + b"0" * 64 + b":end-of-player-sources")
 """)
 
     def launch(self, name):

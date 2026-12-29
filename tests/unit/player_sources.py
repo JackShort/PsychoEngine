@@ -152,6 +152,16 @@ class PlayerSources(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Not the digests"):
             sources.from_text(now[sources.PLAYER])
 
+    def test_a_text_at_the_end_of_the_program_texts_is_kept(self):
+        # Texts end with a zero byte, and "00000000" can share the end of a longer text.
+        now = sources.digests(self.root, [sources.PLAYER])
+        with self.assertRaisesRegex(ValueError, "no place for its source mark of player-desktop"):
+            sources.mark(self.program("shared", sources.PREFIXES[sources.PLAYER] + b"0" * 64 + b"\0"), now, self.root)
+        program = self.program("closed", sources.empty() + b"\0" + b"00000000\0")
+        sources.mark(program, now, self.root)
+        self.assertEqual(sources.read(program), now[sources.PLAYER])
+        self.assertIn(sources.CLOSING + b"\0" + b"00000000\0", program.read_bytes())
+
     def test_the_compiler_cache_keeps_its_own_copy(self):
         cached = self.program("cached")
         out = self.root / "engine"
