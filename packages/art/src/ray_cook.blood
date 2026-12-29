@@ -262,15 +262,27 @@ priv fn RayLarge.within(m: RayLarge, model: RaySource, stream: VisualStream, bou
     if out.triangles + out.triangles / 16u64 < m.triangles { move out } else { RayVersion { triangles: m.triangles } }
 }
 
-priv fn ray_versions(models: [RayLarge], sources: [RaySource], stream: VisualStream, bound: f32) -> (u64, Vec<RayVersion>) {
+// A model's runs depend on min(bound, limit) and its scale, not on the
+// other models. Rust's coarse shelf keys by these same effective bounds.
+// During the search the selected bound is always the larger one. Reuse
+// clipped runs in place and ignore the corresponding trial slots.
+priv fn ray_versions(
+    models: [RayLarge], sources: [RaySource], stream: VisualStream, bound: f32,
+    held: [RayVersion], mut trial: [RayVersion]
+) -> u64 {
     let n = models.len()
-    let versions = [RayVersion {} for _ in 0u64..n]
-    std.sync.SimPool.par_chunks_mut<RayVersion>(mut versions.items.slice_mut(0u64, n), 1u64, |i: u64, mut chunk: [RayVersion]| {
-        chunk[0u64] = models[i].within(sources[models[i].slot], stream, bound)
+    let first = held.is_empty()
+    std.sync.SimPool.par_chunks_mut<RayVersion>(mut trial, 1u64, |i: u64, mut chunk: [RayVersion]| {
+        if first || models[i].limit > bound {
+            chunk[0u64] = models[i].within(sources[models[i].slot], stream, bound)
+        }
     })
     let total = 0u64
-    for i in 0u64..n { total += models[i].rows(versions[i].triangles) }
-    (total, move versions)
+    for i in 0u64..n {
+        let count = if first || models[i].limit > bound { trial[i].triangles } else { held[i].triangles }
+        total += models[i].rows(count)
+    }
+    total
 }
 
 priv fn drawn_closed(model: RaySource, piece: u64, stream: VisualStream) -> bool {
@@ -313,18 +325,28 @@ priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: 
     if rows <= spare { return [] }
     let lo = 0u64
     let hi = RAY_BOUNDS.len() - 1u64
-    let best = ray_versions(models.view_of(), sources, stream, RAY_BOUNDS[hi])
+    let n = models.len()
+    let versions = [RayVersion {} for _ in 0u64..n]
+    let trial = [RayVersion {} for _ in 0u64..n]
+    let total = ray_versions(models.view_of(), sources, stream, RAY_BOUNDS[hi], [], mut versions.items.slice_mut(0u64, n))
+    let missed = RAY_BOUNDS.len()
     while lo < hi {
         let mid = (lo + hi) / 2u64
-        let next = ray_versions(models.view_of(), sources, stream, RAY_BOUNDS[mid])
-        if next.0 <= spare {
-            best = move next
+        let bound = RAY_BOUNDS[mid]
+        let next = ray_versions(models.view_of(), sources, stream, bound, versions.view_of(), mut trial.items.slice_mut(0u64, n))
+        if next <= spare {
+            for i in 0u64..n {
+                if models[i].limit > bound { versions[i] = std.mem.replace(mut trial[i], RayVersion {}) }
+            }
+            total = next
+            missed = RAY_BOUNDS.len()
             hi = mid
         } else {
+            missed = mid
             lo = mid + 1u64
         }
     }
-    let (total, versions) = move best
+    if missed == RAY_BOUNDS.len() { trial.clear() }
     let room = spare - std.num.min(spare, total)
     let order = [(models[i].rows(versions[i].triangles), i) for i in 0u64..models.len()]
     order.sort_by(|a,b| if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
@@ -340,7 +362,11 @@ priv fn fit_ray_models(sources: [RaySource], mut stream: VisualStream, choices: 
         let step = hi
         while step > 0u64 {
             step -= 1u64
-            let finer = m.within(sources[m.slot], stream, RAY_BOUNDS[step])
+            if m.limit <= RAY_BOUNDS[step] { continue }
+            // If the last trial just missed the total budget we still have
+            // the exact per-model answers, in their original slot order.
+            let finer = if step == missed { std.mem.replace(mut trial[k], RayVersion {}) }
+                else { m.within(sources[m.slot], stream, RAY_BOUNDS[step]) }
             let after = m.rows(finer.triangles)
             let more = after - std.num.min(after, m.rows(versions[k].triangles))
             if more > room { break }
