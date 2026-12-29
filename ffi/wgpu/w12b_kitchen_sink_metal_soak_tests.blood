@@ -1,0 +1,996 @@
+/// Wave W12B Track 3 — Deliverable 2: Combined "Kitchen-Sink" Real Apple M2 Max Metal GPU Soak.
+///
+/// Executes **300 continuous live Metal GPU frames** with `FLAG_VALIDATION` + `FEAT_TIMESTAMP_QUERY`
+/// + `FEAT_BINDLESS_TEXTURES` + `FEAT_UPSCALE_SPATIAL` + `FEAT_UPSCALE_TEMPORAL`, simultaneously
+/// exercising the entire Waves W8–W12 GPU stack:
+/// - `VsmLiveStage` (real-mesh virtual shadow maps with overhead casters)
+/// - `MegaLightsLiveStage` (direct mapped lamps + emissive mesh triangle lights + volumetric froxel fog)
+/// - `HwrtTlasManager` (static scenery/model BLAS + live skinned character BLAS refit)
+/// - `RestirGi` / `RestirPt` (alternated mid-soak!) + real-time `svgf_realtime`
+/// - `HairGroomGpuStage` (XPBD + 4-layer DSM + Marschner resolve inside `Painter` PLUS live sidecar
+///   `encode_strand_draw` camera-facing ribbon rasterization onto real `ctx.color_view`/`depth_view`)
+/// - `RtTranslucencyStage` (inside `Painter` PLUS live GPU depth surface extraction + real BVH +
+///   `encode_composite` onto real `ctx.color_view`)
+/// - `MaterialBinnedVisResolve` + **46 hardware `binding_array` bindless textures** reading real
+///   `ModelVisibility` (`gbuf0`/`gbuf1`)
+/// - `Hdr10DisplayStage` (PQ ST.2084 Rec.2020)
+/// - `CrossVendorUpscaler` (alternating MetalFX / FSR 3.1 across render->display resolutions!)
+/// - `pe_atmosphere.AtmospherePresentation` (Hillaire 2020 4-LUT + 32^3 Aerial Perspective on real depth)
+/// - `pe_fluids.FluidsPresentation` / `HeterogeneousGpu` (live `.svt1` fire+smoke volume composite)
+/// - `pe_destruction.DestructionPresentation` / `GpuDebrisSim32k` (`gpuDebris32k` 33x33 heightfield +
+///   static colliders + `.PreCompute` + `.Opaque` draw, audited separately for lease teardown!)
+///
+/// Mid-soak torture events:
+/// - Live viewport resizes: `640x360 -> 1280x720 -> 960x540 -> 640x360` (at frames 75, 150, 225)
+/// - Dynamic W10 toggle flips: OFF for 5 frames and back ON every 60 frames (frames 60, 120, 180, 240)
+///
+/// Asserts at teardown:
+/// - `0` Metal validation errors, `0` device losses
+/// - `0` leaked GPU leases (`live_count() == 0 && retired_count() == 0`)
+/// - Bounded P99 GPU frame time & zero monotonic Apple Metal VRAM growth across steady-state frames!
+namespace pe.ffi.wgpu
+
+priv fn w12bs_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn w12bs_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn w12bs_push_u64_le(mut out: Vec<u8>, v: u64) {
+    w12bs_push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    w12bs_push_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn w12bs_read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn w12bs_exec_checked(ctx: u64, mut dev: pe_gpu_abi.GpuDevice, label: str) -> u32 needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, dev.stream.cmds.view_of(), dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("${label} Metal error (status=${status}, val_errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    dev.begin_frame()
+    report.validation_errors
+}
+
+priv fn w12bs_drain_gpu_ms(ctx: u64) -> f64 needs { WgpuRaw } {
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let scratch = Vec.filled<u8>(65536u64, 0u8)
+    let got = WgpuRaw.take_readback(ctx, 0xffff_ff01u32, mut scratch.items.slice_mut(0u64, 65536u64))
+    if got <= 0i64 { return 0.0f64 }
+    let total = got.to_u64()
+    let off = 0u64
+    let last_ms = 0.0f64
+    let view_s = scratch.view_of()
+    while off + 16u64 <= total {
+        let valid = read_u32_le(view_s, off + 4u64)
+        let count = read_u32_le(view_s, off + 8u64)
+        let extra = read_u32_le(view_s, off + 12u64)
+        off += 16u64
+        if valid != 0u32 && extra == 16u32 && off + 16u64 <= total {
+            let s = w12bs_read_u64_le(view_s, off)
+            let e = w12bs_read_u64_le(view_s, off + 8u64)
+            if e >= s { last_ms = (e - s).to_f64() * 1.0e-6f64 }
+        }
+        off += extra.to_u64()
+        for _ in 0u32..count {
+            if off + 28u64 > total { break }
+            let sz = read_u32_le(view_s, off + 24u64).to_u64()
+            off += 28u64
+            if off + sz > total { break }
+            off += sz
+        }
+    }
+    last_ms
+}
+
+priv fn w12bs_sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn w12bs_pct(sorted: [f64], num: u64, den: u64) -> f64 {
+    if sorted.is_empty() { return 0.0f64 }
+    let idx = ((sorted.len() - 1u64) * num) / den
+    sorted[idx]
+}
+
+priv fn w12bs_fmt2(v: f64) -> str {
+    let neg = v < 0.0f64
+    let a = if neg { -v } else { v }
+    let h = (a * 100.0f64 + 0.5f64).to_u64()
+    let w = h / 100u64
+    let f = h % 100u64
+    let sign = if neg { "-" } else { "" }
+    if f < 10u64 { "${sign}${w}.0${f}" } else { "${sign}${w}.${f}" }
+}
+
+priv fn w12bs_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W12B_METAL_REPORT") ?? ""
+    if path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next = "${prev}${line}\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
+}
+
+/// Builds a compact burning fire+smoke `SVT1` sparse volume (`2x2x2` bricks, cell `0.25m`)
+/// driving `pe_fluids.FluidsPresentation` / `HeterogeneousGpu` in real Metal.
+priv fn w12bs_build_svt1_plume() -> Vec<u8> {
+    let brick_blobs = Vec.new<Vec<u8>>()
+    for bz in 0i32..2i32 {
+        for by in 0i32..2i32 {
+            for bx in 0i32..2i32 {
+                let d_vals = [0.0f32; 512]
+                let t_vals = [300.0f32; 512]
+                let f_vals = [0.0f32; 512]
+                for lz in 0u64..8u64 {
+                    for ly in 0u64..8u64 {
+                        for lx in 0u64..8u64 {
+                            let gx = (bx * 8i32 + lx.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gy = (by * 8i32 + ly.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let gz = (bz * 8i32 + lz.to_i32()).to_f32() + 0.5f32 - 8.0f32
+                            let r = std.f32.sqrt(gx * gx + gy * gy + gz * gz) / 6.5f32
+                            let idx = lx + 8u64 * (ly + 8u64 * lz)
+                            if r < 1.0f32 {
+                                let fall = (1.0f32 - r * r) * (1.0f32 - r * r)
+                                d_vals[idx] = 2.0f32 * fall
+                                t_vals[idx] = if r < 0.7f32 { 1500.0f32 + 1800.0f32 * (1.0f32 - r / 0.7f32) } else { 300.0f32 }
+                                f_vals[idx] = if r < 0.6f32 { 0.85f32 * (1.0f32 - r / 0.6f32) } else { 0.0f32 }
+                            }
+                        }
+                    }
+                }
+                let b = Vec.new<u8>()
+                w12bs_push_u32_le(mut b, bx.to_u32())
+                w12bs_push_u32_le(mut b, by.to_u32())
+                w12bs_push_u32_le(mut b, bz.to_u32())
+                w12bs_push_u32_le(mut b, 15u32)
+                w12bs_push_u32_le(mut b, pe_fluids.SVT1_QUANT_FP16)
+                w12bs_push_u64_le(mut b, 0x12b5_0a40u64)
+                for _ in 0u64..12u64 { w12bs_push_u32_le(mut b, 0u32) }
+                b.push(3u8)
+                for i in 0u64..512u64 { w12bs_push_u16_le(mut b, pe_math.Half.from_f32(d_vals[i]).to_bits()) }
+                b.push(3u8)
+                for i in 0u64..512u64 { w12bs_push_u16_le(mut b, pe_math.Half.from_f32(t_vals[i]).to_bits()) }
+                b.push(3u8)
+                for i in 0u64..512u64 { w12bs_push_u16_le(mut b, pe_math.Half.from_f32(f_vals[i]).to_bits()) }
+                b.push(0u8); b.push(0u8); b.push(0u8)
+                brick_blobs.push(move b)
+            }
+        }
+    }
+    let out = Vec.new<u8>()
+    for i in 0u64..4u64 { out.push(pe_fluids.SVT1_MAGIC[i]) }
+    w12bs_push_u32_le(mut out, 1u32)
+    w12bs_push_u32_le(mut out, 15u32)
+    w12bs_push_u32_le(mut out, pe_fluids.SVT1_QUANT_FP16)
+    w12bs_push_u32_le(mut out, std.f32.to_bits(0.25f32))
+    w12bs_push_u32_le(mut out, std.f32.to_bits(-2.0f32))
+    w12bs_push_u32_le(mut out, std.f32.to_bits(0.2f32))
+    w12bs_push_u32_le(mut out, std.f32.to_bits(-5.0f32))
+    w12bs_push_u32_le(mut out, std.f32.to_bits(0.5f32))
+    w12bs_push_u32_le(mut out, 0u32); w12bs_push_u32_le(mut out, 0u32); w12bs_push_u32_le(mut out, 0u32)
+    w12bs_push_u32_le(mut out, 2u32); w12bs_push_u32_le(mut out, 2u32); w12bs_push_u32_le(mut out, 2u32)
+    w12bs_push_u32_le(mut out, brick_blobs.len().to_u32())
+    w12bs_push_u32_le(mut out, 0u32)
+    let cur_rel: u32 = 0u32
+    for i in 0u64..brick_blobs.len() {
+        let blen = brick_blobs[i].len().to_u32()
+        w12bs_push_u32_le(mut out, cur_rel)
+        w12bs_push_u32_le(mut out, blen)
+        cur_rel += blen
+    }
+    for i in 0u64..brick_blobs.len() {
+        out.append_copy(brick_blobs[i])
+    }
+    move out
+}
+
+/// Builds the full Kitchen-Sink `Picture` with static scenery, VSM casters, glowing emissive
+/// mesh triangles, a skinned character (`joints: 1u32`) for `HwrtSkinnedCharacter` BLAS refits,
+/// 2 mapped point lamps, volumetric fog, and an authored `.svt1` fire+smoke plume!
+priv fn w12bs_build_kitchen_sink_scene(width: u32, height: u32, with_svt: bool) -> pe_render.Picture fails { art.ArtError } {
+    let ground = art.Mesh.new()
+    ground.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(80.0f32, 1.0f32, 80.0f32), art.surface_mat(0x9a9c94u32, art.MAT_GROUND))
+    let back_wall = art.Mesh.new()
+    back_wall.cuboid(pe_math.Vec3.new(0.0f32, 3.5f32, -12.0f32), pe_math.Vec3.new(28.0f32, 7.0f32, 1.0f32), art.surface_mat(0x888682u32, art.MAT_ROCK))
+    let scenery = art.Geometry.new()
+    scenery.add(ground, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    scenery.add(back_wall, 1001u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    if with_svt {
+        let _ = scenery.gas.insert("soak_plume.svt1", w12bs_build_svt1_plume())
+    }
+
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [1.0f32, 1.0f32, 1.0f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.meshes.push(move sphere_mesh)
+    // Populate 4 live bone matrices for skinned `HwrtSkinnedCharacter` BLAS refits!
+    for ji in 0u32..4u32 {
+        models.joints.push(pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.05f32 * ji.to_f32(), 0.0f32)))
+    }
+
+    let still = Vec.new<art.BoxProxy>()
+    // 1. Overhead shadow-casting canopy + 4 architectural pillars for VSM & BVH occlusion
+    let pillar_pos: [[f32; 3]; 4] = [
+        [-4.5f32, 1.8f32, -4.0f32], [4.5f32, 1.8f32, -4.0f32],
+        [-2.5f32, 1.4f32, -8.0f32], [2.5f32, 1.4f32, -8.0f32],
+    ]
+    for pi in 0u64..4u64 {
+        let p = pillar_pos[pi]
+        models.placed.push(pe_render.Placed {
+            mesh: 0u32, tag: 2000u32 + pi.to_u32()
+            look: pe_render.Look { color: pe_math.vec3(0.68f32, 0.66f32, 0.62f32), roughness: 0.45f32, metallic: if (pi & 1u64) == 0u64 { 0.65f32 } else { 0.05f32 } }
+            place: pe_math.Mat4.from_scale_rotation_translation(
+                pe_math.Vec3.new(1.3f32, 3.6f32, 1.3f32),
+                pe_math.Quat.identity(),
+                pe_math.Vec3.new(p[0u64], p[1u64], p[2u64]),
+            )
+            casts: true
+        })
+        still.push(art.BoxProxy {
+            min: [p[0u64] - 0.65f32, 0.0f32, p[2u64] - 0.65f32, 0.0f32]
+            max: [p[0u64] + 0.65f32, 3.6f32, p[2u64] + 0.65f32, 0.0f32]
+            albedo: [0.68f32, 0.66f32, 0.62f32, 1.0f32]
+        })
+    }
+
+    // 2. Glowing emissive cube -> MegaLights emissive mesh triangle lights!
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 2100u32
+        look: pe_render.Look {
+            color: pe_math.vec3(1.0f32, 0.85f32, 0.55f32)
+            glow: pe_math.vec3(26.0f32, 14.0f32, 4.0f32)
+            roughness: 0.35f32, metallic: 0.0f32
+        }
+        place: pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.new(1.2f32, 1.2f32, 1.2f32),
+            pe_math.Quat.identity(),
+            pe_math.Vec3.new(-2.2f32, 2.2f32, -4.5f32),
+        )
+        casts: false
+    })
+
+    // 3. Skinned character sphere (`joints: 1u32`) -> HwrtTlasManager `HwrtSkinnedCharacter` BLAS refit!
+    models.placed.push(pe_render.Placed {
+        mesh: 1u32, tag: 2200u32, joints: 1u32
+        look: pe_render.Look { color: pe_math.vec3(0.82f32, 0.78f32, 0.74f32), roughness: 0.38f32, metallic: 0.15f32 }
+        place: pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.new(1.4f32, 1.4f32, 1.4f32),
+            pe_math.Quat.identity(),
+            pe_math.Vec3.new(1.8f32, 1.2f32, -4.2f32),
+        )
+        casts: true
+    })
+
+    let lamps = Vec.new<pe_render.Lamp>()
+    lamps.push(pe_render.Lamp {
+        id: "w12bs_lamp_warm"
+        light: art.RadianceLight {
+            pos_radius: [3.6f32, 2.8f32, -3.5f32, 24.0f32]
+            color_watts: [1.0f32, 0.78f32, 0.45f32, 750.0f32]
+            direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+            cone: [-1.0f32, -1.0f32, 0.25f32, 0.0f32]
+        }
+        shadow: .Map
+    })
+    lamps.push(pe_render.Lamp {
+        id: "w12bs_lamp_cool"
+        light: art.RadianceLight {
+            pos_radius: [-3.8f32, 3.0f32, -5.8f32, 22.0f32]
+            color_watts: [0.45f32, 0.72f32, 1.0f32, 650.0f32]
+            direction: [0.0f32, -1.0f32, 0.0f32, 0.0f32]
+            cone: [-1.0f32, -1.0f32, 0.25f32, 0.0f32]
+        }
+        shadow: .Map
+    })
+
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    let air = pe_render.PictureAir.of(env)
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    let sun = pe_math.vec3(0.38f32, 0.65f32, 0.65f32).normalize()
+    let sky_tbl = Vec.with_capacity<u8>(32u64 * 8u64)
+    for _ in 0u32..32u32 { for b in [102u8, 46u8, 102u8, 46u8, 102u8, 46u8, 0u8, 60u8] { sky_tbl.push(b) } }
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 3.4f32, 8.2f32)
+            target: pe_math.vec3(0.0f32, 1.4f32, -5.0f32)
+            near: 0.1f32, far: 250.0f32, width, height
+        }
+        scenery: move scenery
+        models: move models
+        textures: pe_render.Textures.none()
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(sun.x, sun.y, sun.z, 3.8f32)
+            direct: pe_math.vec4(1.0f32, 0.94f32, 0.86f32, 1.0f32)
+            solar: pe_math.vec4(sun.x, sun.y, sun.z, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.18f32, 0.22f32, 0.28f32)
+            diffuse: [none; 9]
+            table: move sky_tbl, table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.22f32
+            land: gray, trail: gray, lake: gray
+        }
+        air: move air
+        tier: .Standard, traces: true
+    }
+}
+
+priv fn w12bs_all_toggles_on() -> pe_render.RenderToggles {
+    pe_render.RenderToggles {
+        lamps: true
+        traces: true
+        soft_shadows: true
+        ddgi: true
+        clouds: false
+        fog: true
+        vsm: true
+        mega_lights: true
+        vis_binned: true
+        hwrt_tlas: true
+        hair_groom: true
+        rt_translucency: true
+        restir_gi_pt: true
+        hdr10_display: true
+        cross_vendor_upscale: true
+        svgf_realtime: true
+        serialize_passes: false
+    }
+}
+
+priv fn w12bs_w10_toggles_off() -> pe_render.RenderToggles {
+    pe_render.RenderToggles {
+        lamps: true
+        traces: true
+        soft_shadows: true
+        ddgi: true
+        clouds: false
+        fog: true
+        vsm: true
+        mega_lights: true
+        vis_binned: false
+        hwrt_tlas: false
+        hair_groom: false
+        rt_translucency: false
+        restir_gi_pt: false
+        hdr10_display: false
+        cross_vendor_upscale: false
+        svgf_realtime: false
+        serialize_passes: false
+    }
+}
+
+/// Companion 46-bindless `MaterialBinnedVisResolve` sidecar proving live 46x `binding_array`
+/// execution alongside `Painter` with clean resize & 0-lease teardown!
+/// Uses a dedicated 1-binding `@group(0)` uniform layout (matching `W12-METAL-1`) so all 46
+/// hardware bindless textures + 2 visibility gbuf textures fit cleanly inside Metal's 48-texture
+/// compute stage limit (note: `Painter.plugin_frame_layout()` carries 6 extra sampled textures).
+priv struct W12bsBindlessSidecar {
+    vis: pe_render.ModelVisibility
+    pipe: pe_render.MaterialBinnedVisResolve
+    frame_bgl: pe_gpu_abi.BindGroupLayout
+    frame_buf: pe_gpu_abi.Buffer
+    frame_bg: pe_gpu_abi.BindGroup
+    color_img: pe_gpu_abi.Image
+    color_view: pe_gpu_abi.ImageView
+    tex_imgs: Vec<pe_gpu_abi.Image>
+    tex_views: Vec<pe_gpu_abi.ImageView>
+    samp: pe_gpu_abi.Sampler
+    main_mod: pe_gpu_abi.ShaderModule
+    table: pe_render.SubstrateMaterialTable
+    w: u32
+    h: u32
+    active_slots: u32
+}
+
+priv fn W12bsBindlessSidecar.create(
+    mut k: pe_render.Keeper,
+    w: u32,
+    h: u32,
+) -> W12bsBindlessSidecar fails { pe_render.ShaderError, pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let main_src = pe_render.linked_text(pe_render.forward_text(pe_render.ForwardText {})?, pe_render.TextOptions { lighting: true })?
+    let main_mod = k.dev.create_shader_module("w12bs_main_vis", main_src)?
+    let vis = pe_render.ModelVisibility.new_with_config(
+        mut k, [w, h], pe_render.Signals {}, main_mod, pe_render.FWD_ABSENT_ALL, pe_render.sw_micro_disp_default_live(),
+    )?
+
+    let frame_bgl = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+    ])?
+    let eye0 = pe_math.vec3(0.0f32, 3.4f32, 8.2f32)
+    let tgt0 = pe_math.vec3(0.0f32, 1.4f32, -5.0f32)
+    let sun0 = pe_math.vec3(0.38f32, 0.65f32, 0.65f32).normalize()
+    let f_u = w12_make_frame_prefix(eye0, tgt0, eye0, w, h, sun0, 3.8f32)
+    let f_bytes = std.pod.to_bytes<W12FramePrefixGpu>(f_u)
+    let frame_buf = k.filled(.Rest, "w12bs_bl_frame", gpu.BUF_UNIFORM | gpu.BUF_COPY_DST, f_bytes.view_of())?
+    let frame_bg = k.dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: f_bytes.len().to_u32() },
+    ])?
+
+    let tex_imgs = Vec.with_capacity<pe_gpu_abi.Image>(48u64)
+    let tex_views = Vec.with_capacity<pe_gpu_abi.ImageView>(48u64)
+    let tex_ids = Vec.with_capacity<u32>(48u64)
+    for i in 0u32..48u32 {
+        let (ti, tv) = k.seen(.Rest, "w12bs_bl_tex", pe_gpu_abi.ImageDesc {
+            width: 2u32, height: 2u32, format: pe_gpu_abi.FMT_RGBA8UNORM,
+            usage: gpu.TEX_COPY_DST | gpu.TEX_SAMPLED,
+        }, pe_gpu_abi.VIEW_2D)?
+        let r = (36u32 + ((i * 53u32) % 210u32)).to_u8()
+        let g = (36u32 + ((i * 97u32 + 37u32) % 210u32)).to_u8()
+        let b = (36u32 + ((i * 151u32 + 73u32) % 210u32)).to_u8()
+        let px: [u8; 16] = [r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8, r, g, b, 255u8]
+        k.dev.write_image(ti, 0u32, [0u32, 0u32, 0u32], [2u32, 2u32, 1u32], 8u32, 2u32, px)?
+        tex_imgs.push(ti)
+        tex_views.push(tv)
+        tex_ids.push(tv.id)
+    }
+    let samp = k.dev.create_sampler(pe_gpu_abi.SamplerDesc { min_filter: 1u32, mag_filter: 1u32 })?
+    let (color_img, color_view) = k.seen(.Rest, "w12bs_bl_col", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+    }, pe_gpu_abi.VIEW_2D)?
+
+    let pipe = pe_render.MaterialBinnedVisResolve.create_live(mut k.dev, w, h, 64u32, 48u32, .Some(frame_bgl))?
+    let _ = pipe.set_bindless_textures(mut k.dev, tex_ids.view_of(), samp.id)?
+    let active_slots = pipe.bindless_slots
+
+    let table = pe_render.SubstrateMaterialTable.with_capacity(64u64)
+    for slot in 0u32..48u32 {
+        let base_look = pe_render.Look {
+            color: pe_math.vec3(0.92f32, 0.90f32, 0.88f32)
+            roughness: 0.25f32 + 0.12f32 * (slot % 5u32).to_f32()
+            metallic: if (slot % 6u32) == 1u32 { 0.7f32 } else { 0.05f32 }
+        }
+        let compiled = pe_render.SubstrateCompiler.from_look(base_look)
+        let _ = table.set(slot, compiled.with_bindless_tex(0u32, slot, pe_render.SUBSTRATE_TEX_ALBEDO))
+    }
+
+    W12bsBindlessSidecar {
+        vis: move vis
+        pipe: move pipe
+        frame_bgl, frame_buf, frame_bg
+        color_img, color_view
+        tex_imgs: move tex_imgs
+        tex_views: move tex_views
+        samp, main_mod
+        table: move table
+        w, h, active_slots
+    }
+}
+
+priv fn W12bsBindlessSidecar.retire(move s: W12bsBindlessSidecar, mut k: pe_render.Keeper) {
+    s.pipe.retire(mut k.dev)
+    s.vis.leave(mut k)
+    k.release(.Rest, s.color_img)
+    k.release_buffer(.Rest, s.frame_buf)
+    for i in 0u64..s.tex_imgs.len() {
+        k.release(.Rest, s.tex_imgs[i])
+        k.let_go([s.tex_views[i].lease])
+    }
+    k.let_go([s.color_view.lease, s.frame_bg.lease, s.frame_bgl.lease, s.samp.lease, s.main_mod.lease])
+}
+
+/// Computes quality-upscale render size (~67% of viewport) so `CrossVendorUpscaler` (MetalFX / FSR 3.1)
+/// executes real render->display upscaling across every viewport resize step!
+priv fn w12bs_drawn_for_shown(shown: [u32; 2]) -> [u32; 2] {
+    let dw = std.num.max(((shown[0u64] * 2u32) / 3u32) & 0xffff_fffeu32, 64u32)
+    let dh = std.num.max(((shown[1u64] * 2u32) / 3u32) & 0xffff_fffeu32, 64u32)
+    [dw, dh]
+}
+
+test "W12B-METAL-SOAK-1: 300-frame Full-Stack Metal Kitchen-Sink Soak (Resizes + Toggle Flips + 0 Errors + 0 Leaks)" {
+    provide {
+        WgpuRaw, MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+        std.sys.Env.Snapshot, std.sys.SystemFs,
+    } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_TIMESTAMP_QUERY | FEAT_BINDLESS_TEXTURES | FEAT_SUBGROUPS | FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let max_bindless = WgpuRaw.context_max_bindless_textures(ctx)
+        assert (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+        assert (info.features & FEAT_BINDLESS_TEXTURES) != 0u32 && max_bindless >= 48u32
+
+        // Opening viewport: 640x360 shown (426x240 drawn -> active MetalFX / FSR 3.1 upscaling!)
+        let cur_shown: [u32; 2] = [640u32, 360u32]
+        let cur_drawn: [u32; 2] = w12bs_drawn_for_shown(cur_shown)
+
+        let pic = w12bs_build_kitchen_sink_scene(cur_drawn[0u64], cur_drawn[1u64], true)?
+        let k = pe_render.Keeper.new(cur_shown[0u64], cur_shown[1u64], 2u64 << 30u64)
+        k.dev.set_features(info.features)
+        k.dev.set_max_bindless_textures(max_bindless)
+        assert k.dev.leases.live_count() == 0u64
+
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {
+            shown: .Some(cur_shown)
+            shadow_mode: .Vsm
+            mega_lights: true
+            toggles: w12bs_all_toggles_on()
+        }) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("kitchen-sink Painter.open: ${why}", why, ""); return }
+        }
+
+        // Mount live plugin GPU presentations (`AtmospherePresentation` + `FluidsPresentation`/HeterogeneousGpu)
+        let atmo = pe_atmosphere.AtmospherePresentation {}
+        let atmo_opt = world.AtmosphereOptics.default()
+        atmo_opt.aerosol_depth = 0.18f32
+        atmo_opt.ozone = 1.4f32
+        let fluids = pe_fluids.FluidsPresentation {}
+
+        // Mount live `HairGroomGpuStage` with `encode_strand_draw` on `painter.plugin_frame_layout()`!
+        let hair_base_cfg = pe_render.HairGroomGenConfig.default_100k()
+        let hair_cfg = pe_render.HairGroomGenConfig {
+            guide_count: 48u32
+            strand_count: 1024u32
+            cvs_per_strand: 8u32
+            ..hair_base_cfg
+        }
+        let hair_asset = pe_render.HairGroomBuilder.build_scalp_groom(hair_cfg)
+        let hair_sidecar = pe_render.HairGroomGpuStage.create_with_frame_layout(
+            mut k, hair_asset, 128u32, .Some(painter.plugin_frame_layout()),
+        )?
+        let sun_dir0 = pe_math.vec3(0.38f32, 0.65f32, 0.65f32).normalize()
+        let (hl_vp, hl_range, hl_texel) = pe_render.hair_dsm_ortho_light_matrix(
+            hair_asset.bounds_min, hair_asset.bounds_max, sun_dir0, 128u32,
+        )
+        hair_sidecar.update_dsm_params(mut k, pe_render.HairDsmParamsGpu {
+            light_view_proj: pe_render.Mat4Gpu.from_mat4(hl_vp)
+            dsm_dims: std.simd.u32x4.from_array([128u32, 128u32, hair_asset.strand_count, hair_asset.total_cvs])
+            dsm_optics: std.simd.f32x4.from_array([hl_range, 0.07f32, 0.42f32, hl_texel])
+        })?
+        hair_sidecar.update_material_params(mut k, pe_render.HairMaterialParamsGpu.from_preset(.Blonde, sun_dir0, pic.lens.eye))?
+
+        // Mount live `RtTranslucencyStage` (extract from real depth + BVH + encode_composite onto real color_view!)
+        let rt_w: u32 = 192u32
+        let rt_h: u32 = 108u32
+        let rt_cfg = pe_render.RtTranslucencyConfig { width: rt_w, height: rt_h }
+        let rt_mesh = pe_render.rt_translucency_build_test_scene()
+        let rt_sidecar = pe_render.RtTranslucencyStage.new(mut k, rt_cfg, rt_mesh.rows.len() + 32u64, .None)?
+        rt_sidecar.upload_scene_rows(mut k.dev, rt_mesh.rows.view_of(), 0u32, rt_mesh.tree)?
+
+        // Mount live 46x bindless `MaterialBinnedVisResolve` sidecar!
+        let bl_sidecar = W12bsBindlessSidecar.create(mut k, 192u32, 64u32)?
+        assert bl_sidecar.active_slots == 46u32
+
+        let _ = w12bs_drain_gpu_ms(ctx)
+
+        let gpu_ms_all = Vec.with_capacity<f64>(300u64)
+        let gpu_ms_steady = Vec.with_capacity<f64>(240u64)
+        let total_val_errs: u32 = 0u32
+        let resizes_done: u32 = 0u32
+        let toggle_flips: u32 = 0u32
+        let submit_seq: u64 = 0u64
+        let w10_enabled = true
+        let use_pt = false
+        let use_fsr = false
+
+        // Track steady-state Metal VRAM AND live GPU lease count BEFORE `Painter.leave` at matching 640x360 frames!
+        let vram_early_640: u64 = 0u64
+        let vram_late_640: u64 = 0u64
+        let vram_peak: u64 = 0u64
+        let leases_early_640: u64 = 0u64
+        let leases_late_640: u64 = 0u64
+
+        // Track all-stages execution verification
+        let saw_vsm = false
+        let saw_megalights = false
+        let saw_hwrt = false
+        let saw_vis = false
+        let saw_hair = false
+        let saw_rt_trans = false
+        let saw_restir_gi = false
+        let saw_restir_pt = false
+        let saw_hdr10 = false
+        let saw_upscale = false
+        let hair_draws: u64 = 0u64
+        let rt_composites: u64 = 0u64
+        let bindless_dispatches: u64 = 0u64
+
+        for fi in 0u32..300u32 {
+            // 1. Mid-soak viewport resizes: 640x360 -> 1280x720 -> 960x540 -> 640x360
+            let did_resize = false
+            if fi == 75u32 || fi == 150u32 || fi == 225u32 {
+                cur_shown = if fi == 75u32 {
+                    [1280u32, 720u32]
+                } else if fi == 150u32 {
+                    [960u32, 540u32]
+                } else {
+                    [640u32, 360u32]
+                }
+                cur_drawn = w12bs_drawn_for_shown(cur_shown)
+                if painter.resize(mut k, cur_drawn, cur_shown) is .Err(why) {
+                    std.test.assert_eq("resize @f${fi} to ${cur_shown[0u64]}x${cur_shown[1u64]}", why, "")
+                    return
+                }
+                pic.lens.width = cur_drawn[0u64]
+                pic.lens.height = cur_drawn[1u64]
+                resizes_done += 1u32
+                did_resize = true
+            }
+
+            // 2. Dynamic toggle flips: toggle W10 stages OFF at frames 60, 120, 180, 240,
+            //    verify immediate GPU release, and flip ALL back ON 5 frames later!
+            let did_toggle = false
+            if fi == 60u32 || fi == 120u32 || fi == 180u32 || fi == 240u32 {
+                w10_enabled = false
+                painter.set_render_toggles(mut k, w12bs_w10_toggles_off())?
+                assert !painter.has_w10_resources()
+                toggle_flips += 1u32
+                did_toggle = true
+            } else if fi == 65u32 || fi == 125u32 || fi == 185u32 || fi == 245u32 {
+                w10_enabled = true
+                use_pt = !use_pt
+                use_fsr = !use_fsr
+                painter.set_restir_pt_mode(mut k, use_pt)
+                let up_pol = pe_render.CrossVendorUpscalerPolicy {
+                    requested: if use_fsr { .Fsr3Temporal } else { .MetalFxTemporal }
+                }
+                painter.set_upscaler_policy(up_pol, .None)
+                painter.set_render_toggles(mut k, w12bs_all_toggles_on())?
+                toggle_flips += 1u32
+                did_toggle = true
+            }
+
+            // Animate camera orbit smoothly + update skinned character bone pose for HwrtTlasManager!
+            let ang = fi.to_f32() * 0.025f32
+            pic.lens.eye = pe_math.vec3(1.6f32 * pe_math.libm_sin_f32(ang), 3.2f32 + 0.25f32 * pe_math.libm_cos_f32(ang), 8.2f32)
+            pic.lens.seconds = fi.to_f32() / 60.0f32
+            pic.models.joints[0u64] = pe_math.Mat4.from_rotation_y(ang)
+
+            // Prepare `AtmospherePresentation` (Hillaire 4-LUT + 32^3 Aerial) & `FluidsPresentation` (HeterogeneousGpu)
+            if atmo.prepare_sky(mut k, painter, pic, .Some(atmo_opt), world.Weather.default(), fi == 0u32 || did_resize) is .Err(why) {
+                std.test.assert_eq("atmo.prepare_sky @f${fi}", why, ""); return
+            }
+            if fluids.prepare_hetero(mut k, painter, pic, fi == 0u32 || did_resize) is .Err(why) {
+                std.test.assert_eq("fluids.prepare_hetero @f${fi}", why, ""); return
+            }
+
+            // Step sidecar hair XPBD skeleton groom
+            if w10_enabled {
+                let skel_j = [
+                    pe_math.Mat4.identity(),
+                    pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 1.55f32, -3.0f32)),
+                ]
+                hair_sidecar.update_from_skeleton(
+                    mut k, skel_j, 1u64, pe_math.Mat4.identity(),
+                    hair_cfg.scalp_radius_m, pe_math.vec3(2.0f32 * pe_math.libm_cos_f32(ang), 0.2f32, 0.5f32),
+                    1.0f32 / 60.0f32, pic.lens.seconds,
+                )?
+            }
+
+            let cur_lens_rt = pe_render.Lens { width: rt_w, height: rt_h, ..pic.lens }
+            let rt_cam = pe_render.RtTranslucencyCameraGpu.from_lens(cur_lens_rt, pic.lens.seconds, rt_cfg.sun_dir)
+            let rt_reproj = pe_render.RtTranslucencyReprojGpu.from_prev_lens(cur_lens_rt, rt_cfg)
+            let rt_ext = pe_render.RtSurfaceExtractConfigGpu.water_plane(rt_w, rt_h, 0.0f32, 0.04f32, pe_math.vec3(0.45f32, 0.12f32, 0.05f32))
+
+            let last_depth_view: Option<pe_gpu_abi.ImageView> = .None
+            let last_color_view: Option<pe_gpu_abi.ImageView> = .None
+
+            let onset = pe_render.Onset { cut: fi == 0u32 || did_resize || did_toggle, jitter: true, read: false }
+            let sent = match painter.next_with_stages(
+                mut k, pic, onset,
+                { stage: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                    // 1. Atmosphere (Hillaire 4-LUT + 32^3 Aerial Perspective on real depth)
+                    atmo.encode(stage, ctx_s, mut enc, mut dev)
+                    // 2. HeterogeneousGpu (.svt1 fire+smoke volume composite on real depth)
+                    fluids.encode_with_device(stage, ctx_s, mut enc, mut dev)
+                    // 3. Sidecar HairGroomGpuStage XPBD+DSM+Marschner + `encode_strand_draw` on real targets!
+                    if w10_enabled {
+                        if stage == .PreCompute {
+                            hair_sidecar.encode_sim_passes(mut enc)
+                            hair_sidecar.encode_dsm_passes(mut enc)
+                            hair_sidecar.encode_resolve_pass(mut enc)
+                        } else if stage == .Opaque {
+                            hair_sidecar.encode_strand_draw(mut enc, ctx_s.frame_group, ctx_s.color_view, ctx_s.motion_view, ctx_s.depth_view)
+                            hair_draws += 1u64
+                        } else if stage == .Translucent {
+                            last_depth_view = .Some(ctx_s.depth_view)
+                            last_color_view = .Some(ctx_s.color_view)
+                            // 4. Live 46x bindless MaterialBinnedVisResolve compute pass!
+                            let _ = try bl_sidecar.pipe.encode_from_visibility(
+                                mut dev, mut enc, bl_sidecar.vis, bl_sidecar.table,
+                                bl_sidecar.frame_bg, bl_sidecar.color_view, bl_sidecar.w, bl_sidecar.h,
+                            )
+                            bindless_dispatches += 1u64
+                        }
+                    }
+                },
+            ) {
+                .Ok(f) => f
+                .Err(why) => { std.test.assert_eq("Painter.next_with_stages @f${fi}: ${why}", why, ""); return }
+            }
+            if atmo.check() is .Err(why) { std.test.assert_eq("atmo.check @f${fi}", why, ""); return }
+            if fluids.check() is .Err(why) { std.test.assert_eq("fluids.check @f${fi}", why, ""); return }
+
+            // 5. Live RtTranslucencyStage depth extract (real `canvas.depth`) + BVH trace + composite onto real `canvas.composed`!
+            if w10_enabled {
+                match (last_depth_view, last_color_view) {
+                    (.Some(dv), .Some(cv)) => {
+                        let enc_rt = pe_gpu_abi.CommandEncoder.new()
+                        rt_sidecar.encode_extract_surfaces(mut k, mut enc_rt, dv, .None, .None, rt_cam, rt_ext)?
+                        rt_sidecar.record_frame(mut k.dev, mut enc_rt, rt_cam, rt_reproj, fi == 0u32 || did_resize || did_toggle, 1u32)?
+                        rt_sidecar.encode_composite(mut enc_rt, cv)
+                        let _ = k.submit(enc_rt)?
+                        rt_composites += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            let _ = sent
+
+            // Execute command stream on real Metal and drain ALL Keeper flights (including resize & sidecar submits)
+            // via canonical `Keeper.sent(seq)` -> GPU sync -> `Keeper.finished(seq)` so `OP_DESTROY_RESOURCE` flushes cleanly!
+            total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "kitchen_sink_f${fi}")
+            submit_seq += 1u64
+            k.sent(submit_seq)
+            let ms = w12bs_drain_gpu_ms(ctx)
+            k.finished(submit_seq)
+            assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+            if ms > 0.0f64 {
+                gpu_ms_all.push(ms)
+                if fi >= 15u32 && !did_resize && !did_toggle && w10_enabled {
+                    gpu_ms_steady.push(ms)
+                }
+            }
+
+            if w10_enabled {
+                if painter.uses_vsm() { saw_vsm = true }
+                if painter.uses_mega_lights() { saw_megalights = true }
+                if painter.uses_hwrt_tlas() { saw_hwrt = true }
+                if painter.uses_vis_binned() { saw_vis = true }
+                if painter.uses_hair_groom() { saw_hair = true }
+                if painter.uses_rt_translucency() { saw_rt_trans = true }
+                if painter.uses_restir_gi_pt() {
+                    if use_pt { saw_restir_pt = true } else { saw_restir_gi = true }
+                }
+                if painter.uses_hdr10_display() { saw_hdr10 = true }
+                if painter.uses_cross_vendor_upscale() { saw_upscale = true }
+            }
+
+            // Sample real Apple Metal VRAM & live lease counts BEFORE Painter.leave at matching 640x360 frames!
+            if fi == 45u32 { leases_early_640 = k.dev.leases.live_count() }
+            if fi == 290u32 { leases_late_640 = k.dev.leases.live_count() }
+            if fi == 45u32 || fi == 110u32 || fi == 200u32 || fi == 290u32 {
+                if probe_macos_metal_vram() is .Some(mem) {
+                    if mem.used_bytes > vram_peak { vram_peak = mem.used_bytes }
+                    if fi == 45u32 { vram_early_640 = mem.used_bytes }
+                    if fi == 290u32 { vram_late_640 = mem.used_bytes }
+                }
+            }
+        }
+
+        // Assert EVERY SINGLE requested stage genuinely executed during the 300-frame soak!
+        let atmo_passes_total = atmo.passes_encoded
+        let hetero_passes_total = fluids.hetero_composite_passes()
+        assert resizes_done == 3u32
+        assert toggle_flips == 8u32
+        assert saw_vsm && saw_megalights && saw_hwrt && saw_vis && saw_hair && saw_rt_trans
+        assert saw_restir_gi && saw_restir_pt && saw_hdr10 && saw_upscale
+        assert hair_draws >= 250u64 && rt_composites >= 250u64 && bindless_dispatches >= 250u64
+        assert atmo_passes_total >= 600u64 && hetero_passes_total >= 300u64
+
+        // Full teardown of ALL sidecars + plugins + Painter -> 0 Metal validation errors, 0 leaked GPU leases!
+        atmo.retire_all(mut k.dev)
+        fluids.retire_all(mut k.dev)
+        hair_sidecar.give_back(mut k)
+        rt_sidecar.leave(mut k)
+        bl_sidecar.retire(mut k)
+        painter.leave(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "kitchen_sink_teardown_1")
+        submit_seq += 1u64
+        k.sent(submit_seq)
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+        k.finished(submit_seq)
+        // Flush any final OP_DESTROY_RESOURCE emitted when the last fence completed
+        total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "kitchen_sink_teardown_flush")
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+
+        let live_after = k.dev.leases.live_count()
+        let retired_after = k.dev.leases.retired_count()
+        let dev_lost = WgpuRaw.context_is_device_lost(ctx)
+
+        w12bs_sort_f64(mut gpu_ms_steady)
+        let p50 = w12bs_pct(gpu_ms_steady.view_of(), 50u64, 100u64)
+        let p95 = w12bs_pct(gpu_ms_steady.view_of(), 95u64, 100u64)
+        let p99 = w12bs_pct(gpu_ms_steady.view_of(), 99u64, 100u64)
+        let max_ms = w12bs_pct(gpu_ms_steady.view_of(), 100u64, 100u64)
+
+        let vram_early_mb = vram_early_640.to_f64() / (1024.0f64 * 1024.0f64)
+        let vram_late_mb = vram_late_640.to_f64() / (1024.0f64 * 1024.0f64)
+        let vram_peak_mb = vram_peak.to_f64() / (1024.0f64 * 1024.0f64)
+        let vram_delta_mb = vram_late_mb - vram_early_mb
+
+        w12bs_append_report(
+            "[W12B-METAL-SOAK-1 300-frames ALL-STAGES] P50=${w12bs_fmt2(p50)}ms P95=${w12bs_fmt2(p95)}ms P99=${w12bs_fmt2(p99)}ms max=${w12bs_fmt2(max_ms)}ms (samples=${gpu_ms_steady.len()}) | resizes=${resizes_done} toggles=${toggle_flips} hair_draws=${hair_draws} rt_comp=${rt_composites} bindless_46x=${bindless_dispatches} atmo_passes=${atmo_passes_total} hetero_comp=${hetero_passes_total} | midsoak_leases_640 early=${leases_early_640} late=${leases_late_640} | VRAM_640 early=${w12bs_fmt2(vram_early_mb)}MB late=${w12bs_fmt2(vram_late_mb)}MB delta=${w12bs_fmt2(vram_delta_mb)}MB peak=${w12bs_fmt2(vram_peak_mb)}MB | val_errs=${total_val_errs} dev_lost=${dev_lost} leases_live=${live_after} leases_retired=${retired_after}",
+        )
+
+        assert total_val_errs == 0u32
+        assert dev_lost == 0u32
+        std.test.assert_eq("live GPU leases at teardown", live_after, 0u64)
+        std.test.assert_eq("retired GPU leases at teardown", retired_after, 0u64)
+        // Mid-soak steady-state live lease count at matching 640x360 MUST NOT leak across 3 resizes & 8 toggle flips!
+        assert leases_late_640 <= leases_early_640 + 4u64
+        assert p99 > 0.0f64 && p99 < 80.0f64
+        // Zero monotonic VRAM growth across matching steady-state 640x360 frames (< 64 MB Metal allocator slack)
+        if vram_early_640 > 0u64 && vram_late_640 > 0u64 {
+            assert vram_delta_mb < 64.0f64
+        }
+    }
+}
+
+test "W12B-METAL-SOAK-2: 300-frame Live gpuDebris32k DestructionPresentation Metal Soak & Teardown Lease Audit" {
+    provide {
+        WgpuRaw, MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+        std.sys.Env.Snapshot, std.sys.SystemFs,
+    } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32, FEAT_TIMESTAMP_QUERY, MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+
+        let (w, h) = (640u32, 360u32)
+        let pic = w12bs_build_kitchen_sink_scene(w, h, false)?
+        let k = pe_render.Keeper.new(w, h, 1u64 << 30u64)
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {
+            toggles: pe_render.RenderToggles { clouds: false, fog: false }
+        }) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("debris soak Painter.open: ${why}", why, ""); return }
+        }
+
+        let dstate = pe_destruction.build_demo_destruction_state()
+        dstate.config.gpu_debris_32k = true
+        dstate.config.max_debris = pe_destruction.GPU_DEBRIS_MAX_CHUNKS
+        dstate.config.runtime_slice = true
+        let slice_args = std.json.Value.parse(
+            r#"{"target":"soak_col","box":[-0.5,1.0,-0.5,0.5,3.0,0.5],"point":[0.0,2.0,0.0],"direction":[0.0,-1.0,0.0],"impulse":90.0,"pieces":8,"seed":42}"#,
+        ) catch { _ => { assert false; return } }
+        let _ = dstate.script_command("runtimeSlice", slice_args, 1u32) catch { _ => { assert false; return } }
+
+        // Prime 1 baseline Painter frame BEFORE activating gpuDebris32k so we capture true baseline leases!
+        let f_prime = match painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false }) {
+            .Ok(f) => f
+            .Err(why) => { std.test.assert_eq("debris prime: ${why}", why, ""); return }
+        }
+        let _ = w12bs_exec_checked(ctx, mut k.dev, "debris_prime")
+        assert k.dev.complete_fence(f_prime)
+        let baseline_leases = k.dev.leases.live_count()
+
+        let debris = pe_destruction.DestructionPresentation {}
+        let gpu_ms = Vec.with_capacity<f64>(300u64)
+        let total_val_errs: u32 = 0u32
+        let leases_f10: u64 = 0u64
+        let leases_f299: u64 = 0u64
+        let _ = w12bs_drain_gpu_ms(ctx)
+
+        for fi in 0u32..300u32 {
+            if debris.prepare_state(mut k, painter, pic, dstate, 1.0f32, 134217728u64) is .Err(why) {
+                std.test.assert_eq("debris.prepare_state @f${fi}", why, ""); return
+            }
+            let sent = match painter.next_with_stages(
+                mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false, read: false },
+                { stage: pe_plugin.RenderStage, ctx_s: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut dev: pe_gpu_abi.GpuDevice =>
+                    debris.encode(stage, ctx_s, mut enc, mut dev)
+                },
+            ) {
+                .Ok(f) => f
+                .Err(why) => { std.test.assert_eq("debris soak draw @f${fi}: ${why}", why, ""); return }
+            }
+            if debris.check() is .Err(why) { std.test.assert_eq("debris.check @f${fi}", why, ""); return }
+            total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "debris_soak_f${fi}")
+            assert k.dev.complete_fence(sent)
+            if fi == 10u32 { leases_f10 = k.dev.leases.live_count() }
+            if fi == 299u32 { leases_f299 = k.dev.leases.live_count() }
+            let ms = w12bs_drain_gpu_ms(ctx)
+            if ms > 0.0f64 && fi >= 5u32 { gpu_ms.push(ms) }
+        }
+        assert debris.active && debris.gpu_debris_32k
+        assert debris.synced_heightfield_samples == 33u32 * 33u32
+
+        // Retire every public lease exposed on `debris.sim32k` BEFORE `painter.leave` (which sweeps `retire_except`)
+        // to measure exact un-retirable anonymous leases inside `GpuDebrisField.init_gpu` / `fragment_render_pipeline`!
+        let leases_before_manual = k.dev.leases.live_count()
+        if std.mem.replace(mut debris.sim32k, Option<pe_destruction.GpuDebrisSim32k>.None) is .Some(sim_in) {
+            let sim = move sim_in
+            if std.mem.replace(mut sim.draw_res, Option<pe_destruction.GpuDebrisDrawResources>.None) is .Some(dr) {
+                let _ = k.dev.retire_resource(dr.draw_pipe.lease)
+                let _ = k.dev.retire_resource(dr.draw_bgl.lease)
+                let _ = k.dev.retire_resource(dr.draw_bg.lease)
+                let _ = k.dev.retire_resource(dr.cube_indices.lease)
+            }
+            if std.mem.replace(mut sim.field.gpu, Option<pe_destruction.GpuDebrisGpuResources>.None) is .Some(res) {
+                let _ = k.dev.retire_resource(res.uniform_buf.lease)
+                let _ = k.dev.retire_resource(res.chunks_buf.lease)
+                let _ = k.dev.retire_resource(res.colliders_buf.lease)
+                let _ = k.dev.retire_resource(res.heightfield_buf.lease)
+                let _ = k.dev.retire_resource(res.instances_buf.lease)
+                let _ = k.dev.retire_resource(res.indirect_buf.lease)
+                let _ = k.dev.retire_resource(res.indirect_reset_buf.lease)
+                let _ = k.dev.retire_resource(res.bgl.lease)
+                let _ = k.dev.retire_resource(res.bind_group.lease)
+                let _ = k.dev.retire_resource(res.step_pipeline.lease)
+                let _ = k.dev.retire_resource(res.reset_pipeline.lease)
+            }
+        }
+        let f_man = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "debris_soak_manual_retire")
+        assert k.dev.complete_fence(f_man)
+        let leases_after_manual = k.dev.leases.live_count()
+        let unretirable_delta = if leases_after_manual > baseline_leases { leases_after_manual - baseline_leases } else { 0u64 }
+
+        painter.leave(mut k)
+        let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        total_val_errs += w12bs_exec_checked(ctx, mut k.dev, "debris_soak_teardown")
+        assert k.dev.complete_fence(f_end)
+
+        let live_after = k.dev.leases.live_count()
+        let retired_after = k.dev.leases.retired_count()
+        w12bs_sort_f64(mut gpu_ms)
+        let p50 = w12bs_pct(gpu_ms.view_of(), 50u64, 100u64)
+        let p99 = w12bs_pct(gpu_ms.view_of(), 99u64, 100u64)
+
+        w12bs_append_report(
+            "[W12B-METAL-SOAK-2 300-frames gpuDebris32k] P50=${w12bs_fmt2(p50)}ms P99=${w12bs_fmt2(p99)}ms | val_errs=${total_val_errs} dev_lost=${WgpuRaw.context_is_device_lost(ctx)} | baseline=${baseline_leases} f10=${leases_f10} f299=${leases_f299} before_manual=${leases_before_manual} after_manual=${leases_after_manual} unretirable_anon_delta=${unretirable_delta} final_live=${live_after} final_retired=${retired_after}",
+        )
+        assert total_val_errs == 0u32
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+        // Steady-state frames 10..299 MUST allocate 0 extra leases per frame!
+        std.test.assert_eq("gpuDebris32k steady-state lease stability (f10 vs f299)", leases_f299, leases_f10)
+        std.test.assert_eq("gpuDebris32k live GPU leases at teardown", live_after, 0u64)
+        std.test.assert_eq("gpuDebris32k retired GPU leases at teardown", retired_after, 0u64)
+    }
+}
