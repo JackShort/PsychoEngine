@@ -3010,6 +3010,21 @@ priv fn pwe_prepare_scene(
     })
 }
 
+/// Whether a capture view is completely static across settle and warmup iterations
+/// (no particles, gas, living/cloth actors, render targets, split views, or post-grade overrides),
+/// allowing frames 2..N of the same view to reuse the sampled picture & lamp state directly.
+fn pwe_static_still_ok(rs: pe_stage.RunningScene, a: world.Arcade) -> bool {
+    rs.painter.particles.is_empty()
+        && rs.painter.gas.is_empty()
+        && rs.picture.targets.is_empty()
+        && rs.directives.actors is .None
+        && a.runtime.view_count() == 0u32
+        && a.camera.grade is .None
+        && a.camera.optics is .None
+        && a.runtime.post_grade is .None
+        && (rs.painter.scene.is_empty() || rs.painter.scene[0u64].living.is_empty())
+}
+
 fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let report = send_and_wait(ctx, mut k)?
     for (request, size) in rs.awaits() {
@@ -3019,6 +3034,19 @@ fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.Runnin
             got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
             if got == -3i64 { let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32) }
         }
+        if got == size.to_i64() { rs.hear(request, bytes) } else { rs.hear(request, []) }
+    }
+    .Ok(report)
+}
+
+/// Sends the picture and drains any already-completed async feedback readbacks without
+/// stalling the GPU pipeline, matching desktop `GamePicture.pass_answers` and Rust `Renderer::pump`.
+fn pwe_sent_and_poll(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in rs.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 { continue }
         if got == size.to_i64() { rs.hear(request, bytes) } else { rs.hear(request, []) }
     }
     .Ok(report)
@@ -3727,13 +3755,34 @@ priv fn pwe_render_stage_views_once(
 
         // Let bounced light (and any remaining textures/sky) settle before visible draws.
         let need_light = rs.is_loading(pack_files) || still.warmup >= LIGHT_WARMUP
+        let static_ok = !paged && prep.stream_root is .None && prep.fluids is .None
+            && prep.ocean.is_empty() && prep.debris.packets.is_empty()
+            && pwe_static_still_ok(rs, a)
+        let sampled_view = false
         if need_light {
             for shown in 1u32..LIGHT_PICTURES + 1u32 {
-                if !paged && rs.is_loading(pack_files) {
+                let loading = rs.is_loading(pack_files)
+                if !paged && loading {
                     rs.stream(mut keeper, mut pack_files)?
                 }
-                let _ = rs.settle(mut keeper, a)?
-                let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                if static_ok && !loading && sampled_view {
+                    rs.painter.extras.lamps.sampled_this_frame = true
+                    let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                        cut: false
+                        jitter: rs.options.jitter
+                        read: false
+                        unseen: true
+                        draws_overlay: false
+                    })?
+                } else {
+                    let _ = rs.settle(mut keeper, a)?
+                    if !loading { sampled_view = true }
+                }
+                if !paged && !loading {
+                    let _ = pwe_sent_and_poll(ctx, mut keeper, mut rs)?
+                } else {
+                    let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+                }
                 let map = maps_reader.step()
                 let _ = read_wanted(tiles_reader)
                 if map || rs.is_loading(pack_files) { continue }
@@ -3779,15 +3828,43 @@ priv fn pwe_render_stage_views_once(
             })
         }
         let warm = StillWarmup {}
+        let has_cuts = pwe_has_cuts(rs)
         while warm.more(still.warmup) {
-            let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
-            let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+            if static_ok && sampled_view {
+                rs.painter.extras.lamps.sampled_this_frame = true
+                let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                    cut: warm.count == 0u32
+                    jitter: rs.options.jitter
+                    read: false
+                    unseen: false
+                    draws_overlay: true
+                })?
+            } else {
+                let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+                sampled_view = true
+            }
+            if has_cuts {
+                let _ = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
+            } else {
+                let _ = pwe_sent_and_poll(ctx, mut keeper, mut rs)?
+            }
             warm.heard(rs.painter.detail_settling())
         }
-        rs.options.read = true
-        let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+        if static_ok && sampled_view {
+            rs.painter.extras.lamps.sampled_this_frame = true
+            let _ = rs.painter.next(mut keeper, rs.picture, pe_render.Onset {
+                cut: still.warmup == 0u32
+                jitter: rs.options.jitter
+                read: true
+                unseen: false
+                draws_overlay: true
+            })?
+        } else {
+            rs.options.read = true
+            let _ = pwe_draw_with_effects(mut rs, mut keeper, a, prep, mut fluids, mut lead, mut water, mut debris)?
+            rs.options.read = false
+        }
         let report = pwe_sent_and_heard(ctx, mut keeper, mut rs)?
-        rs.options.read = false
         let rgba = picture_rows(ctx, size)?
         if views.len() == 1u64 && !passes.is_empty() {
             frame_meta = .Some(pwe_frame_camera(rs.painter))
