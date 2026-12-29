@@ -66,7 +66,7 @@ pub fn try_apply_erosion_gpu(
     let cols = field.cols;
     let rows = field.rows;
     let len = cols * rows;
-    if len == 0 {
+    if len == 0 || cols < 2 || rows < 2 {
         return Ok(None);
     }
 
@@ -82,14 +82,14 @@ pub fn try_apply_erosion_gpu(
     let heights_in = work_dir.join("heights_in.bin");
     write_f32_le(&heights_in, &field.heights)?;
 
-    let region_mask_path = if let Some(region_id) = modifier.region.as_deref()
-        && let Some(region) = spec.region(region_id)
-    {
+    let region_mask_path = if let Some(region_id) = modifier.region.as_deref() {
         let mut mask = vec![0.0f32; len];
-        for iz in 0..rows {
-            for ix in 0..cols {
-                let [wx, wz] = field.cell_world_xz(ix, iz);
-                mask[iz * cols + ix] = region_mask(region, wx, wz);
+        if let Some(region) = spec.region(region_id) {
+            for iz in 0..rows {
+                for ix in 0..cols {
+                    let [wx, wz] = field.cell_world_xz(ix, iz);
+                    mask[iz * cols + ix] = region_mask(region, wx, wz);
+                }
             }
         }
         let p = work_dir.join("region_mask.bin");
@@ -106,6 +106,7 @@ pub fn try_apply_erosion_gpu(
         "mode": "terrain_erode",
         "cols": cols as u32,
         "rows": rows as u32,
+        "seed": spec.seed,
         "stepX": field.step_x,
         "stepZ": field.step_z,
         "minY": field.bounds.min_y,
@@ -148,12 +149,15 @@ pub fn try_apply_erosion_gpu(
     let mut talus_raw = read_f32_le(&out_dir.join("talus.bin"), len)?;
     let flux_raw = read_f32_le(&out_dir.join("flux.bin"), len)?;
 
-    let total_eroded: f64 = wear_raw.iter().map(|&v| f64::from(v.max(0.0))).sum();
-    let total_deposited: f64 = sed_raw.iter().map(|&v| f64::from(v.max(0.0))).sum();
-    let total_talus_moved: f64 = talus_raw.iter().map(|&v| f64::from(v.max(0.0))).sum();
-    let max_wear = wear_raw.iter().copied().fold(0.0f32, f32::max);
-    let max_sediment = sed_raw.iter().copied().fold(0.0f32, f32::max);
-    let max_talus = talus_raw.iter().copied().fold(0.0f32, f32::max);
+    let step_x = field.step_x.max(1e-3);
+    let step_z = field.step_z.max(1e-3);
+    let cell_area = f64::from(step_x) * f64::from(step_z);
+    let total_eroded: f64 =
+        wear_raw.iter().map(|&v| f64::from(v.max(0.0))).sum::<f64>() * cell_area;
+    let total_deposited: f64 =
+        sed_raw.iter().map(|&v| f64::from(v.max(0.0))).sum::<f64>() * cell_area;
+    let total_talus_moved: f64 =
+        talus_raw.iter().map(|&v| f64::from(v.max(0.0))).sum::<f64>() * cell_area;
 
     for (dst, src) in field.heights.iter_mut().zip(new_heights.iter()) {
         *dst = src.clamp(field.bounds.min_y, field.bounds.max_y);
@@ -164,13 +168,24 @@ pub fn try_apply_erosion_gpu(
     normalize_mask_percentile(&mut talus_raw);
     for i in 0..len {
         // Screen-blend so sequential erosion passes accumulate cleanly in [0, 1].
-        field.wear[i] = 1.0 - (1.0 - field.wear[i]) * (1.0 - wear_raw[i]);
-        field.sediment[i] = 1.0 - (1.0 - field.sediment[i]) * (1.0 - sed_raw[i]);
-        field.talus[i] = 1.0 - (1.0 - field.talus[i]) * (1.0 - talus_raw[i]);
+        let wa = field.wear[i].clamp(0.0, 1.0);
+        let wb = wear_raw[i].clamp(0.0, 1.0);
+        field.wear[i] = (wa + wb - wa * wb).clamp(0.0, 1.0);
+        let sa = field.sediment[i].clamp(0.0, 1.0);
+        let sb = sed_raw[i].clamp(0.0, 1.0);
+        field.sediment[i] = (sa + sb - sa * sb).clamp(0.0, 1.0);
+        let ta = field.talus[i].clamp(0.0, 1.0);
+        let tb = talus_raw[i].clamp(0.0, 1.0);
+        field.talus[i] = (ta + tb - ta * tb).clamp(0.0, 1.0);
     }
 
     field.recompute_derivatives();
-    derive_physical_masks(field, Some(&flux_raw));
+    let flux_opt = modifier.hydraulic.enabled.then_some(flux_raw.as_slice());
+    derive_physical_masks(field, flux_opt);
+
+    let max_wear = field.wear.iter().copied().fold(0.0_f32, f32::max);
+    let max_sediment = field.sediment.iter().copied().fold(0.0_f32, f32::max);
+    let max_talus = field.talus.iter().copied().fold(0.0_f32, f32::max);
 
     Ok(Some(ErosionStats {
         backend: "gpu",

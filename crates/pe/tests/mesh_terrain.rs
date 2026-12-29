@@ -1195,3 +1195,156 @@ fn coastal_island_constraints_pcg_coupling_and_topo_inspect() {
         "Phase 4 island capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
     );
 }
+
+#[test]
+fn bench_alpine_gpu_erosion_matches_canonical_cpu_and_sample3d() {
+    let tmp = TempDir::new("bench-alpine-parity");
+    let player = player_bin();
+
+    let bench_alpine_spec = json!({
+        "id": "bench_alpine",
+        "seed": 17,
+        "bounds": { "min": [-128, -128], "max": [128, 128], "minY": -20, "maxY": 80 },
+        "partitionSize": 64,
+        "resolution": "author",
+        "materials": [
+            { "id": "meadow", "color": "#4f7a3d", "roughness": 0.9, "triplanarMeters": 4.0, "walkable": true },
+            { "id": "cliff_rock", "color": "#6d6860", "roughness": 0.84, "triplanarMeters": 6.0, "walkable": false },
+            { "id": "scree", "color": "#8b8375", "roughness": 0.92, "triplanarMeters": 3.5, "walkable": true },
+            { "id": "snow", "color": "#dde4ec", "roughness": 0.65, "triplanarMeters": 5.0, "walkable": true }
+        ],
+        "regions": [
+            { "id": "camp_pad", "shape": { "type": "circle", "center": [-20, 18], "radius": 12 }, "falloff": 6 }
+        ],
+        "modifiers": [
+            { "kind": "landform", "primitive": "fbm", "amplitude": 16, "wavelength": 72, "octaves": 4, "offsetY": 6 },
+            { "kind": "landform", "primitive": "ridged", "blend": "add", "amplitude": 18, "wavelength": 56, "octaves": 4 },
+            { "kind": "erosion", "iterations": 48 },
+            { "kind": "pad", "id": "village_pad", "region": "camp_pad" },
+            {
+                "kind": "weights",
+                "rules": [
+                    { "material": "meadow", "strength": 1.0, "maxSlopeDeg": 28 },
+                    { "material": "scree", "strength": 0.9, "minSlopeDeg": 24, "maxSlopeDeg": 42 },
+                    { "material": "cliff_rock", "strength": 1.0, "minSlopeDeg": 36 },
+                    { "material": "snow", "strength": 0.95, "minElevation": 20, "maxSlopeDeg": 48 }
+                ]
+            }
+        ]
+    });
+
+    let run_build = |tag: &str, force_cpu: bool| -> Value {
+        let state_root = tmp.0.join(format!("state_{tag}"));
+        let project_dir = tmp.0.join(format!("proj_{tag}"));
+        fs::create_dir_all(&state_root).unwrap();
+
+        let created = call_ok(
+            &state_root,
+            &player,
+            None,
+            "project.create",
+            json!({ "path": project_dir, "template": "blank", "requestKey": format!("create-{tag}") }),
+        );
+        let rev0 = created["revision"].as_str().unwrap().to_string();
+        let opened = call_ok(
+            &state_root,
+            &player,
+            None,
+            "session.open",
+            json!({ "project": project_dir, "requestKey": format!("open-{tag}") }),
+        );
+        let sid = opened["session"].as_str().unwrap().to_string();
+        let _guard = SessionGuard {
+            state_root: state_root.clone(),
+            player_bin: player.clone(),
+            session: sid.clone(),
+        };
+
+        let mut cmd = pe_cmd(&state_root, &player, Some(&sid));
+        if force_cpu {
+            cmd.env("PSYCHOENGINE_TERRAIN_CPU_EROSION", "1");
+        } else {
+            cmd.env_remove("PSYCHOENGINE_TERRAIN_CPU_EROSION");
+        }
+        let args = json!({
+            "base": rev0,
+            "requestKey": format!("build-{tag}"),
+            "spec": bench_alpine_spec
+        });
+        let out = cmd.arg("terrain.build").arg(args.to_string()).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "terrain.build ({tag}) failed: stdout={stdout}\nstderr={stderr}"
+        );
+        let built: Value = serde_json::from_str(&stdout).unwrap();
+        let rev1 = built["revision"].as_str().unwrap().to_string();
+
+        // Also confirm `terrain.sample3d` succeeds cleanly against the built terrain.
+        let sampled = call_ok(
+            &state_root,
+            &player,
+            Some(&sid),
+            "terrain.sample3d",
+            json!({
+                "revision": rev1,
+                "id": "bench_alpine",
+                "points": [[-80, -80], [-20, 18], [0, 0], [48, -32], [80, 80]]
+            }),
+        );
+        assert_eq!(sampled["samples"].as_array().unwrap().len(), 5);
+        built
+    };
+
+    let gpu_built = run_build("gpu", false);
+    let cpu_built = run_build("cpu", true);
+
+    let gd = &gpu_built["details"];
+    let cd = &cpu_built["details"];
+    assert_eq!(gd["erosionBackend"], json!("gpu"), "expected GPU erosion: {gd}");
+    assert_eq!(cd["erosionBackend"], json!("cpu"), "expected CPU erosion: {cd}");
+
+    let gp = &gd["erosionPasses"][0];
+    let cp = &cd["erosionPasses"][0];
+
+    let g_eroded = gp["totalEroded"].as_f64().unwrap();
+    let c_eroded = cp["totalEroded"].as_f64().unwrap();
+    let g_dep = gp["totalDeposited"].as_f64().unwrap();
+    let c_dep = cp["totalDeposited"].as_f64().unwrap();
+    let g_talus = gp["totalTalusMoved"].as_f64().unwrap();
+    let c_talus = cp["totalTalusMoved"].as_f64().unwrap();
+    let g_tris = gd["totalTriangles"].as_u64().unwrap();
+    let c_tris = cd["totalTriangles"].as_u64().unwrap();
+
+    let rel = |g: f64, c: f64| -> f64 { (g - c).abs() / c.abs().max(1e-6) };
+    let er_rel = rel(g_eroded, c_eroded);
+    let dep_rel = rel(g_dep, c_dep);
+    let tal_rel = rel(g_talus, c_talus);
+    let tri_rel = (g_tris as f64 - c_tris as f64).abs() / (c_tris as f64).max(1.0);
+
+    // Compare per-partition cooked anchor Y elevations (exact geometric height check!).
+    let g_parts = gd["partitions"].as_array().unwrap();
+    let c_parts = cd["partitions"].as_array().unwrap();
+    assert_eq!(g_parts.len(), 16);
+    assert_eq!(c_parts.len(), 16);
+    let mut max_anchor_y_diff = 0.0_f64;
+    for (gp_part, cp_part) in g_parts.iter().zip(c_parts.iter()) {
+        let gy = gp_part["anchor"][1].as_f64().unwrap();
+        let cy = cp_part["anchor"][1].as_f64().unwrap();
+        max_anchor_y_diff = max_anchor_y_diff.max((gy - cy).abs());
+    }
+
+    eprintln!(
+        "bench_alpine GPU vs CPU: eroded gpu={g_eroded:.6} cpu={c_eroded:.6} (rel={er_rel:.2e}) | dep gpu={g_dep:.6} cpu={c_dep:.6} (rel={dep_rel:.2e}) | talus gpu={g_talus:.6} cpu={c_talus:.6} (rel={tal_rel:.2e}) | tris gpu={g_tris} cpu={c_tris} (rel={tri_rel:.2e}) | max_anchor_y_diff={max_anchor_y_diff:.2e}"
+    );
+
+    assert!(er_rel < 1e-3, "bench_alpine eroded diverged: gpu={g_eroded} cpu={c_eroded}");
+    assert!(dep_rel < 1e-3, "bench_alpine deposited diverged: gpu={g_dep} cpu={c_dep}");
+    assert!(tal_rel < 1e-3, "bench_alpine talus diverged: gpu={g_talus} cpu={c_talus}");
+    assert!(tri_rel < 0.01, "bench_alpine triangles diverged: gpu={g_tris} cpu={c_tris}");
+    assert!(
+        max_anchor_y_diff < 1e-3,
+        "bench_alpine partition anchor Y diverged: max_anchor_y_diff={max_anchor_y_diff}"
+    );
+}
