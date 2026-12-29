@@ -46,6 +46,7 @@ pub struct DesktopCli {
     pub headless: bool
     pub self_test: bool
     pub preview_worker_dir: Option<str>
+    pub preview_worker_listen: bool = false
     pub screenshot_path: Option<str>
     /// A project's folder, to draw its opening picture and nothing else
     pub project: Option<str>
@@ -217,6 +218,9 @@ pub fn parse_cli(args: [str]) -> DesktopCli {
             cli.headless = true
             cli.preview_worker_dir = .Some(args[i + 1u64].clone())
             i += 1u64
+        } else if a == "--listen" {
+            cli.headless = true
+            cli.preview_worker_listen = true
         } else if a == "--screenshot" && i + 1u64 < n {
             cli.screenshot_path = .Some(args[i + 1u64].clone())
             i += 1u64
@@ -950,7 +954,7 @@ priv fn pwe_parse_resolution(req: std.json.Value, def_w: u32, def_h: u32) -> (u3
     (std.num.max(w, 8u32), std.num.max(h, 8u32))
 }
 
-priv fn pwe_err_json(msg: str) -> str {
+fn pwe_err_json(msg: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", false)
@@ -1099,6 +1103,7 @@ priv struct PwePreparedScene {
     film_rays: u32 = 16u32
     film_shadows: u32 = 2048u32
     prior: Option<std.Box<PweFilmPrevious>> = .None
+    base_camera: Option<pe_render.OpeningCamera> = .None
     camera: Option<pe_render.OpeningCamera>
     scenery_root: Option<str>
     stream_root: Option<str>
@@ -1130,7 +1135,7 @@ priv const PAGE_SETTLE_LIMIT: u32 = 2048u32
 priv const PAGE_SETTLE_CALM: u32 = 18u32
 
 @derive(Copy, Eq, Show)
-priv struct PweViewLens {
+struct PweViewLens {
     eye: [f32; 3]
     target: [f32; 3]
     fov: f32
@@ -1140,7 +1145,7 @@ priv struct PweViewLens {
 }
 
 @derive(Copy, Eq, Show)
-priv struct PweGeometryPagesRow {
+struct PweGeometryPagesRow {
     frames: u32
     pages: u64
     resident_pages: u64
@@ -1149,7 +1154,7 @@ priv struct PweGeometryPagesRow {
     settled: bool
 }
 
-priv struct PweStageRenderOut {
+struct PweStageRenderOut {
     separate: Vec<Vec<u8>> = []
     frame: Option<PweGpuFrame> = .None
     missing_cells: Vec<u64> = []
@@ -2914,6 +2919,7 @@ priv fn pwe_prepare_scene(
         if eff_cam is .Some(c) { film = pe_render.FilmCamera.read(c, true)? }
         else { film = .Some(pe_render.FilmCamera {}) }
     }
+    let base_camera = camera
     camera = pwe_camera_override(proj, eff_cam, camera)
     pwe_apply_environment(mut proj, eff_cam)
     pwe_apply_environment(mut proj_stage, eff_cam)
@@ -2972,6 +2978,7 @@ priv fn pwe_prepare_scene(
     let .Some(library) = move resolved_materials else { return .Err("missing project materials") }
     .Ok(PwePreparedScene {
         alpha
+        base_camera
         camera
         film
         film_data: move eff_cam
@@ -3002,7 +3009,7 @@ priv fn pwe_prepare_scene(
     })
 }
 
-priv fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.RunningScene) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let report = send_and_wait(ctx, mut k)?
     for (request, size) in rs.awaits() {
         let bytes = Vec.filled<u8>(size, 0u8)
@@ -3018,7 +3025,7 @@ priv fn pwe_sent_and_heard(ctx: u64, mut k: pe_render.Keeper, mut rs: pe_stage.R
 
 /// Composites 1..N equal-sized RGBA8 view tiles into a tight `ceil(sqrt(N))`-column grid
 /// with no footer (`origin/main:crates/desktop/src/preview_worker/image_io.rs::compose_grid`).
-priv fn pwe_compose_grid_rgba8(tiles: [Vec<u8>], tw: u32, th: u32) -> Result<(u32, u32, Vec<u8>), str> {
+fn pwe_compose_grid_rgba8(tiles: [Vec<u8>], tw: u32, th: u32) -> Result<(u32, u32, Vec<u8>), str> {
     let n = tiles.len()
     if n == 0u64 { return .Err("No tiles to compose") }
     if n == 1u64 {
@@ -3173,7 +3180,7 @@ priv fn pwe_has_cuts(rs: pe_stage.RunningScene) -> bool {
     !rs.painter.scene.is_empty() && !rs.painter.scene[0u64].cuts.is_empty()
 }
 
-priv fn pwe_cut_afresh(mut rs: pe_stage.RunningScene) {
+fn pwe_cut_afresh(mut rs: pe_stage.RunningScene) {
     if pwe_has_cuts(rs) {
         rs.painter.scene[0u64].cuts[0u64].cut.afresh()
     }
@@ -3515,6 +3522,8 @@ priv fn pwe_render_stage_views_once(
     views: [PweViewLens],
     still: StillOptions,
     passes: [str],
+    warm_key: Option<str>,
+    mut warm_out: Vec<PweWarmStage>,
 ) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return .Err("there is no graphics card to draw with") }
     if views.is_empty() { return .Err("capture requires at least one view") }
@@ -3564,6 +3573,7 @@ priv fn pwe_render_stage_views_once(
     let pack_prefix = pack.prefix.clone()
     let pack_files = art.PackFiles.new(move manifest)
     defer { art.PackFiles.close(move pack_files) }
+    let keep_warm_gpu = false
 
     let a: world.Arcade = match prep.sim_state_opt {
         .Some(st) => st.clone_state().play
@@ -3583,7 +3593,7 @@ priv fn pwe_render_stage_views_once(
     let fluids = lead.start_picture(ctx, mut keeper, detailed)
     let water = pe_ocean.OceanPresentation {}
     let debris = pe_destruction.DestructionPresentation {}
-    defer { if lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
+    defer { if !keep_warm_gpu && lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(prep.picture.tier.is_compact(), move shoreline)
     let rs = pe_stage.RunningScene.open(mut keeper, move pack, a, pe_stage.SceneOptions {
@@ -3798,9 +3808,32 @@ priv fn pwe_render_stage_views_once(
     let separate = prep.candidate is .Some(_)
     let (out_w, out_h, out_rgba) = if separate {
         (size[0u64],size[1u64],Vec.new<u8>())
+    } else if view_images.len() == 1u64 {
+        let single_img = view_images.pop() catch { _ => Vec.new<u8>() }
+        (size[0u64], size[1u64], move single_img)
     } else { pwe_compose_grid_rgba8(view_images.view_of(), size[0u64], size[1u64])? }
     let card_bytes = keeper.total()
-    lead.end_picture(ctx, move keeper, move fluids)?
+    let can_cache_warm = !paged && !rs.is_loading(pack_files) && !separate && !prep.motion && prep.film is .None
+        && prep.stream_root is .None && prep.fluids is .None && prep.ocean.is_empty()
+        && prep.debris.packets.is_empty() && lead.saved.is_empty() && passes.is_empty()
+    if can_cache_warm && warm_key is .Some(wkey) {
+        keep_warm_gpu = true
+        warm_out.push(PweWarmStage {
+            cache_key: wkey.clone()
+            wgpu_ctx: ctx
+            size
+            rs: move rs
+            keeper: move keeper
+            arcade: move a
+            proj_stage: move proj
+            base_camera: prep.base_camera
+            digest: prep.digest.clone()
+            tick: prep.tick
+            alpha: prep.alpha
+        })
+    } else {
+        lead.end_picture(ctx, move keeper, move fluids)?
+    }
     .Ok(PweStageRenderOut {
         separate: if separate { move view_images } else { [] }
         frame: frame_meta
@@ -3823,27 +3856,40 @@ priv fn pwe_render_stage_views_with_retry(
     views: [PweViewLens],
     still: StillOptions,
     passes: [str],
+    warm_key: Option<str> = .None,
 ) -> Result<PweStageRenderOut, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
     let pretend = pwe_backend_pretend_mib(s.backend)
     for _attempt in 0u32..BROKEN_OFF_TRIES {
         if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
+            s.clear_warm_stage()
             s.backend.close()
             s.backend = NativeGpuBackend.open_headless(prep.picture.lens.width, prep.picture.lens.height, pretend)
         }
-        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes)
+        let warm_slot = Vec.new<PweWarmStage>()
+        let res = pwe_render_stage_views_once(mut s.backend, mut s.fluid_lead, prep, views, still, passes, warm_key.clone(), mut warm_slot)
         let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
         if wr.completed_whole(losses_now, false) {
+            if !warm_slot.is_empty() {
+                s.clear_warm_stage()
+                if (try warm_slot.pop()) is .Ok(st) { s.warm_stage.push(move st) }
+            }
+            while !warm_slot.is_empty() {
+                if (try warm_slot.pop()) is .Ok(st) { st.release(s.backend.wgpu_ctx) } else { break }
+            }
             // A failed stage is a failed capture. Retrying a different scene
             // can appear successful while silently losing its live assets.
             return res
+        }
+        while !warm_slot.is_empty() {
+            if (try warm_slot.pop()) is .Ok(st) { st.release(s.backend.wgpu_ctx) } else { break }
         }
         s.broken_off_losses += 1u32
     }
     .Err(wr.exhausted_error())
 }
 
-priv fn pwe_write_lenses_json(mut jb: sound.SoundJson, lenses: [PweViewLens]) {
+fn pwe_write_lenses_json(mut jb: sound.SoundJson, lenses: [PweViewLens]) {
     jb.byte(91u8)
     for i in 0u64..lenses.len() {
         if i > 0u64 { jb.byte(44u8) }
@@ -5456,6 +5502,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         .Some(_) => true
     }
     if has_pt || frames > 1u32 {
+        s.clear_warm_stage()
         if frames == 0u32 { return pwe_err_json("A capture needs at least one frame") }
         let cancel_opt = pwe_j_str(req, "cancelFile")
         let pt: Option<pe_render.PathTraceRequest> = if has_pt {
@@ -5634,6 +5681,79 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         return jb.into_str()
     }
 
+    // 2. Warm GPU stage fast path: reuse resident RunningScene + compiled WGSL pipelines + cooked assets
+    let fast_report = pwe_j_bool(req, "fastReport", false)
+    let warm_key_opt = pwe_warm_cache_key(req, s.backend.wgpu_ctx, width, height, jitter, frames, debug_draw, iface_mode, passes.view_of())
+    if warm_key_opt is .Some(wkey) {
+        if !s.warm_stage.is_empty() && s.warm_stage[0u64].cache_key == wkey && s.warm_stage[0u64].wgpu_ctx == s.backend.wgpu_ctx {
+            if (try s.warm_stage.pop()) is .Ok(stage) {
+                let losses_before = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+                let warm_res = pwe_render_warm_stage(s.backend, mut stage, req, StillOptions { warmup, jitter })
+                let losses_after = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+                if losses_after == losses_before {
+                    let stage_digest = stage.digest.clone()
+                    let stage_tick = stage.tick
+                    s.warm_stage.push(move stage)
+                    match move warm_res {
+                        .Ok(seen) => {
+                            let png = match encode_rgba8_png(seen.width, seen.height, seen.rgba.view_of()) {
+                                .Ok(b) => move b
+                                .Err(e) => return pwe_err_json(e)
+                            }
+                            if (try std.sys.Fs.write_atomic(out_png_path, png.view_of())).is_err() {
+                                return pwe_err_json("failed writing '${out_png_path}'")
+                            }
+                            let b3 = ""
+                            let non_black = 0u32
+                            let uniq = 0u32
+                            if !fast_report {
+                                let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, seen.width, seen.height, move seen.rgba, 3u32, true)
+                                b3 = rep.blake3_hex.clone()
+                                non_black = rep.non_black_pixels
+                                uniq = rep.unique_colors
+                                s.last_report = move rep
+                            }
+                            s.last_digest = stage_digest.clone()
+                            s.last_tick = stage_tick
+                            s.last_draws = seen.draws
+                            s.requests_handled += 1u32
+
+                            let jb = sound.SoundJson.with_capacity(512u64)
+                            jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+                            jb.raw(",\"reloaded\":\"none\"")
+                            jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
+                            jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
+                            jb.raw(",\"image\":"); jb.str_val(out_png_path)
+                            jb.raw(",\"width\":"); jb.u64_val(seen.width.to_u64())
+                            jb.raw(",\"height\":"); jb.u64_val(seen.height.to_u64())
+                            jb.raw(",\"tick\":"); jb.u64_val(stage_tick.to_u64())
+                            jb.raw(",\"draws\":"); jb.u64_val(seen.draws.to_u64())
+                            jb.raw(",\"nonBlackPixels\":"); jb.u64_val(non_black.to_u64())
+                            jb.raw(",\"uniqueColors\":"); jb.u64_val(uniq.to_u64())
+                            jb.raw(",\"digest\":"); jb.str_val(stage_digest)
+                            jb.raw(",\"blake3\":"); jb.str_val(b3)
+                            if !seen.lenses.is_empty() {
+                                jb.raw(",\"lenses\":")
+                                pwe_write_lenses_json(mut jb, seen.lenses.view_of())
+                            }
+                            jb.byte(125u8)
+                            return jb.into_str()
+                        }
+                        .Err(e) => return pwe_err_json(e)
+                    }
+                } else {
+                    stage.release(s.backend.wgpu_ctx)
+                    let pretend = pwe_backend_pretend_mib(s.backend)
+                    s.backend.close()
+                    s.backend = NativeGpuBackend.open_headless(width, height, pretend)
+                    s.broken_off_losses += 1u32
+                    warm_key_opt = pwe_warm_cache_key(req, s.backend.wgpu_ctx, width, height, jitter, frames, debug_draw, iface_mode, passes.view_of())
+                }
+            }
+        }
+    }
+    s.clear_warm_stage()
+
     // 3. Single-frame real-time GPU capture (supports multi-view `views` grid, `"geometryPages"`,
     //    optional exact diagnostic passes, debug-draw & interface)
     let prep = match pwe_prepare_scene(proj_root, req, s.backend, mut s.fluid_lead, width, height, .None, .None, .None, false) {
@@ -5661,7 +5781,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
     let out_cells = Vec.new<u64>()
     let frame_meta: Option<PweGpuFrame> = .None
     let gpu_views = Vec.new<(str, Vec<u8>)>()
-    let seen = match pwe_render_stage_views_with_retry(mut s, prep, capture_views.view_of(), StillOptions { warmup, jitter }, read_passes.view_of()) {
+    let seen = match pwe_render_stage_views_with_retry(mut s, prep, capture_views.view_of(), StillOptions { warmup, jitter }, read_passes.view_of(), warm_key_opt) {
         .Ok(sv) => move sv
         .Err(e) => return pwe_err_json(e)
     }
@@ -5736,13 +5856,8 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         .Ok(b) => move b
         .Err(e) => return pwe_err_json(e)
     }
-    if (try std.sys.Fs.write(out_png_path, png)).is_err() {
+    if (try std.sys.Fs.write_atomic(out_png_path, png.view_of())).is_err() {
         return pwe_err_json("failed writing '${out_png_path}'")
-    }
-    let metal_copy = "${s.worker_dir}/metal_render.png"
-    if metal_copy != out_png_path {
-        let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
-        let _ = try std.sys.Fs.write(metal_copy, png)
     }
 
     let frame_json_path = ""
@@ -5758,11 +5873,16 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         }
     }
 
-    let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, out_w, out_h, move rgba, 3u32, true)
-    let b3 = rep.blake3_hex.clone()
-    let non_black = rep.non_black_pixels
-    let uniq = rep.unique_colors
-    s.last_report = move rep
+    let b3 = ""
+    let non_black = 0u32
+    let uniq = 0u32
+    if !fast_report {
+        let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, out_w, out_h, move rgba, 3u32, true)
+        b3 = rep.blake3_hex.clone()
+        non_black = rep.non_black_pixels
+        uniq = rep.unique_colors
+        s.last_report = move rep
+    }
     s.last_digest = prep.digest.clone()
     s.last_tick = prep.tick
     s.last_draws = seen_draws
@@ -5770,6 +5890,7 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
 
     let jb = sound.SoundJson.with_capacity(512u64)
     jb.raw("{\"ok\":true,\"op\":"); jb.str_val(op)
+    jb.raw(",\"reloaded\":\"full\"")
     jb.raw(",\"backend\":"); jb.str_val(s.backend.gpu_backend)
     jb.raw(",\"adapter\":"); jb.str_val(s.backend.gpu_adapter)
     jb.raw(",\"image\":"); jb.str_val(out_png_path)
@@ -5909,7 +6030,11 @@ fn bake_game_views(
         views.push(PweViewLens { eye: c.eye, target: c.target, fov: c.fov, roll_radians: 0.0f32 })
     }
     let lead = PweFluidLead {}
-    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [])?
+    let unused_warm = Vec.new<PweWarmStage>()
+    let rendered = pwe_render_stage_views_once(mut card, mut lead, prepared, views.view_of(), StillOptions {}, [], .None, mut unused_warm)?
+    while !unused_warm.is_empty() {
+        if (try unused_warm.pop()) is .Ok(st) { st.release(card.wgpu_ctx) } else { break }
+    }
     if rendered.separate.len() != views.len() { return .Err("missing candidate lighting comparison view") }
     .Ok(move rendered.separate)
 }
@@ -5961,7 +6086,7 @@ priv fn pwe_handle_light_bake_compare(
     }
 }
 
-priv fn pwe_dispatch_with_bake(
+fn pwe_dispatch_with_bake(
     mut s: PreviewWorkerSession,
     mut bake_host: Option<GpuBakeHostSession>,
     raw_json: str,
@@ -5976,20 +6101,23 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         return (pwe_err_json("preview worker request must be a JSON object"), false)
     }
     if pwe_j_bool(val, "close", false) {
+        s.clear_warm_stage()
         if bake_host is .Some(old) { gpu_bake_host_close(old) }
         bake_host = .None
         return ("{\"ok\":true,\"closed\":true}", true)
     }
     let op = pwe_j_str(val, "op") ?? (pwe_j_str(val, "cmd") ?? (pwe_j_str(val, "kind") ?? "capture"))
     if op == "close" {
+        s.clear_warm_stage()
         if bake_host is .Some(old) { gpu_bake_host_close(old) }
         bake_host = .None
         return ("{\"ok\":true,\"closed\":true}", true)
     }
-    if op == "light-bake-init" { return (pwe_handle_light_bake_init(mut s, mut bake_host, val), false) }
-    if op == "light-bake-chunk" { return (pwe_handle_light_bake_chunk(mut s, mut bake_host, val), false) }
-    if op == "light-bake-compare" { return (pwe_handle_light_bake_compare(mut s, mut bake_host, val), false) }
+    if op == "light-bake-init" { s.clear_warm_stage(); return (pwe_handle_light_bake_init(mut s, mut bake_host, val), false) }
+    if op == "light-bake-chunk" { s.clear_warm_stage(); return (pwe_handle_light_bake_chunk(mut s, mut bake_host, val), false) }
+    if op == "light-bake-compare" { s.clear_warm_stage(); return (pwe_handle_light_bake_compare(mut s, mut bake_host, val), false) }
     if op == "light-bake-close" {
+        s.clear_warm_stage()
         if bake_host is .Some(old) { gpu_bake_host_close(old) }
         bake_host = .None
         return ("{\"ok\":true,\"op\":\"light-bake-close\"}", false)
@@ -5999,12 +6127,13 @@ needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.F
         gpu_bake_host_close(old)
         bake_host = .None
     }
-    if op == "sweep" { return (pwe_handle_sweep(mut s, val), false) }
-    if op == "diagnose" { return (handle_gpu_view_diagnose(mut s, val), false) }
+    if op == "sweep" { s.clear_warm_stage(); return (pwe_handle_sweep(mut s, val), false) }
+    if op == "diagnose" { s.clear_warm_stage(); return (handle_gpu_view_diagnose(mut s, val), false) }
     if op == "capture" || op == "frame" || op == "debug-draw" {
         defer { s.fluid_lead.close() }
         return (pwe_handle_capture(mut s, val, op), false)
     }
+    s.clear_warm_stage()
     s.handle_request_json(trimmed)
 }
 

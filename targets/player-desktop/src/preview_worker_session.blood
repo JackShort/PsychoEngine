@@ -6,6 +6,7 @@ namespace pe_player_desktop
 
 pub struct PreviewWorkerSession {
     fluid_lead: PweFluidLead = PweFluidLead {}
+    warm_stage: Vec<PweWarmStage> = []
     pub worker_dir: str
     pub backend: NativeGpuBackend
     pub active_path: Option<PwPathTracer>
@@ -45,7 +46,18 @@ pub fn PreviewWorkerSession.open(
     }
 }
 
+pub fn PreviewWorkerSession.clear_warm_stage(mut s: PreviewWorkerSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    while !s.warm_stage.is_empty() {
+        if (try s.warm_stage.pop()) is .Ok(stage) {
+            stage.release(s.backend.wgpu_ctx)
+        } else {
+            break
+        }
+    }
+}
+
 pub fn PreviewWorkerSession.close(mut s: PreviewWorkerSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    s.clear_warm_stage()
     s.fluid_lead.close()
     s.active_path = .None
     s.active_bake = .None
@@ -461,11 +473,6 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc
             }
             if (try std.sys.Fs.write(out_png_path, png)).is_err() {
                 return pws_err_json("failed writing '${out_png_path}'")
-            }
-            let metal_copy = "${s.worker_dir}/metal_render.png"
-            if metal_copy != out_png_path {
-                let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
-                let _ = try std.sys.Fs.write(metal_copy, png)
             }
 
             // Optional diagnostic passes + raw buffers + `frame.json`

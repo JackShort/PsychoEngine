@@ -1636,6 +1636,18 @@ pub fn Painter.release_hdr_region_readback(mut t: Painter, mut k: Keeper) {
     let _ = try k.submit(e)
 }
 
+/// Resets per-capture temporal, bounced-light, and shadow-cache state so a warm reused
+/// `Painter` renders a fresh deterministic capture matching a newly opened one.
+pub fn Painter.reset_capture(mut t: Painter) {
+    t.settled = 0u32
+    t.lit = 0u32
+    t.count = 0u32
+    t.last = FrameBlock.new()
+    t.last_shown_turn = 0u64
+    t.light.bounced.reset_capture()
+    t.invalidate_shadow_maps()
+}
+
 /// `Painter.new` with its failure in words.
 pub fn Painter.open(mut k: Keeper, p: Picture, options: PainterOptions) -> Result<Painter, str> { Painter.opened(mut k, p, options, p.traced()) }
 
@@ -1971,4 +1983,30 @@ test "er238: ThinSurfaces builds eagerly on wear_scene_materials for deferred ma
     t.attach_lamps(mut k, SceneLamps.new([], ProfileSet.none(), true), [], .Standard, true)?
     assert (t.surfaces.absent & (FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH)) == 0u32
     assert !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].baker is .Some(_)
+}
+
+test "Painter.reset_capture resets frame, temporal, and bounced-light settle state" {
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [box] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.settled = 7u32
+    t.lit = 12u32
+    t.count = 19u32
+    t.last_shown_turn = 5u64
+    t.reset_capture()
+    assert t.settled == 0u32
+    assert t.lit == 0u32
+    assert t.count == 0u32
+    assert t.last_shown_turn == 0u64
+    assert t.light.bounced.lamps.is_empty()
 }
