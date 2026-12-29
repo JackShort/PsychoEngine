@@ -149,7 +149,7 @@ priv fn w12_align256(n: u32) -> u32 {
     (n + 255u32) & 0xffff_ff00u32
 }
 
-priv fn w12_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+priv fn w12_vb_append_report(line: str) needs { std.sys.Env, std.sys.Fs } {
     let path = std.sys.Env.var("PE_W12_REPORT") ?? ""
     if path.is_empty() { return }
     let prev = std.sys.Fs.read_text(path) catch { _ => "" }
@@ -182,7 +182,7 @@ priv fn w12_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { 
     out
 }
 
-priv fn w12_read_u64_le(b: [u8], off: u64) -> u64 {
+priv fn w12_vb_read_u64_le(b: [u8], off: u64) -> u64 {
     read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
 }
 
@@ -495,7 +495,7 @@ test "W12-METAL-1: Live MaterialBinnedVisResolve + 48 Bindless Textures + 2560x1
         w12_exec_checked(ctx, mut ka.dev)
         assert ka.dev.complete_fence(fa_end)
         assert ka.dev.leases.live_count() == 0u64 && ka.dev.leases.retired_count() == 0u64
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-1A Live VisBuffer Bindless 192x64] bindless_distinct=${strip_hashes.len()}/${active_bl} (max_hw=${max_bindless}) sky_preserved=true leaks=0",
         )
     }
@@ -626,14 +626,14 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
             if has_ts {
                 let tb = w12_take_bytes(ctx, 1210u32 + it, 176u64)
                 if it >= 1u32 {
-                    let first_t0 = w12_read_u64_le(tb.view_of(), 0u64)
-                    let last_t1 = w12_read_u64_le(tb.view_of(), 21u64 * 8u64)
+                    let first_t0 = w12_vb_read_u64_le(tb.view_of(), 0u64)
+                    let last_t1 = w12_vb_read_u64_le(tb.view_of(), 21u64 * 8u64)
                     let last_comp_t1 = 0u64
                     let cls_ns = 0u64
                     let res_ns = 0u64
                     for p in 0u64..10u64 {
-                        let t0 = w12_read_u64_le(tb.view_of(), (p * 2u64) * 8u64)
-                        let t1 = w12_read_u64_le(tb.view_of(), (p * 2u64 + 1u64) * 8u64)
+                        let t0 = w12_vb_read_u64_le(tb.view_of(), (p * 2u64) * 8u64)
+                        let t1 = w12_vb_read_u64_le(tb.view_of(), (p * 2u64 + 1u64) * 8u64)
                         if t1 > last_comp_t1 { last_comp_t1 = t1 }
                         let dt = if t1 >= t0 { t1 - t0 } else { 0u64 }
                         if p < 3u64 { cls_ns += dt } else { res_ns += dt }
@@ -705,7 +705,7 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
         let vis_cmp_m = w10b_median(mut vis_comp_v)
         let mono_fwd_m = w10b_median(mut mono_fwd_v)
         let speedup = if vis_tot_m > 0.001f64 { mono_fwd_m / vis_tot_m } else { 0.0f64 }
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-1B 2560x1440 Benchmark] bindless=${active_bl} | vis_wall=${w10b_fmt_ms(vis_tot_m)}ms (classify=${w10b_fmt_ms(vis_cls_m)}ms resolve=${w10b_fmt_ms(vis_res_m)}ms comp_tail=${w10b_fmt_ms(vis_cmp_m)}ms) vs mono_main_fwd=${w10b_fmt_ms(mono_fwd_m)}ms (speedup=${w10b_fmt_ms(speedup)}x)",
         )
         assert WgpuRaw.context_is_device_lost(ctx) == 0u32
@@ -895,7 +895,7 @@ test "W12-METAL-2: HairGroomGpuStage.encode_strand_draw Reverse-Z occlusion + mo
         }
         assert occ_lit == 0u64
 
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-2 Hair Strand Raster] unocc_lit=${lit_px} px (max_luma=${w10b_fmt_ms(max_luma.to_f64())}) motion_px=${mot_px} | reverseZ_occluded_lit=${occ_lit} (has_ts=${has_ts})",
         )
 
@@ -1037,7 +1037,7 @@ test "W12-METAL-3: RtTranslucencyStage full-res 256x256 GPU extract + real BVH +
             }
         }
         assert water_changed > 10_000u64 && max_delta > 0.40f32
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-3 RT Translucency 256x256] bvh_rows=${stage.bvh_tree_rows} bindless=${req_bl} | sky_untouched=${sky_untouched}/${w} water_changed=${water_changed} max_delta=${w10b_fmt_ms(max_delta.to_f64())}",
         )
 
@@ -1178,7 +1178,7 @@ test "W12-METAL-4: GPU Dual-Quaternion Skinning vs LBS parity & zero candy-wrapp
             assert std.f32.abs(r_cdq - 1.0f32) < 1.0e-4f32
             assert std.f32.abs(nlen_cdq - 1.0f32) < 1.0e-4f32
         }
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-4 GPU DQ Skinning] single_err=${w10b_fmt_ms(single_err.to_f64())} | 180deg_twist: LBS_radius=${w10b_fmt_ms(max_lbs_r.to_f64())} (collapsed) vs DQ_radius=${w10b_fmt_ms(min_dq_r.to_f64())} (preserved, dq_vram=50%)",
         )
 
@@ -1293,7 +1293,7 @@ struct StubOut { @location(0) c: vec4f, @location(1) m: vec4f }
         w12_exec_checked(ctx, mut kc.dev)
         assert kc.dev.complete_fence(f0)
 
-        w12_append_report(
+        w12_vb_append_report(
             "[W12-METAL-5 Nanite 2.0] live_sw_disp_cap=${vis.sw_height_alpha_cap}B mode=HYBRID | prototype_foliage_voxels=${cuts.foliage_voxel_count}",
         )
 
