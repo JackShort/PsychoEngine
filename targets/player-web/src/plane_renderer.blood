@@ -5,6 +5,9 @@ namespace pe_player_web
 pub struct WebPlane {
     pub keeper: pe_render.Keeper
     pub paint: pe_render.PlanarRenderer
+    // #if pe-ui
+    pub ui_pipes: Option<pe_ui.UiOverlayPipelines> = .None
+    // #endif pe-ui
     pub sequence: u64 = 0u64
     pub picture: Option<pe_gpu_abi.Image> = .None
     pub target: Option<pe_gpu_abi.ImageView> = .None
@@ -54,8 +57,12 @@ fn WebPlane.execute(
     p.configure(width,height)?
     let .Some(view)=p.target else { return .Err("missing orthographic target") }
     let enc=pe_gpu_abi.CommandEncoder.new()
-    let _=pe_render.encode_planar_interface(
-        mut p.keeper,mut enc,mut p.paint.ui_pipes,surf,mut atlas,view.id,[width,height],plane)?
+    let _ = surf
+    let _ = plane
+    // #if pe-ui
+    let _=pe_ui.encode_planar_interface(
+        mut p.keeper,mut enc,mut p.ui_pipes,surf,mut atlas,view.id,[width,height],plane)?
+    // #endif pe-ui
     if copy { read_ui_target(mut p.keeper,mut enc,p.picture,p.copy,mut p.readback)? }
     if display {
         let blit=match p.present.take() {
@@ -85,25 +92,25 @@ fn WebPlane.execute(
 /// Report the same retained surface and last GPU view used for drawing. A
 /// freshly decoded package has no nodes yet, so its load-time count is stale.
 fn WebUiSession.write_graphics(
-    ui: WebUiSession, mut w: std.json.Writer, pass: str, pipes: Option<pe_render.UiOverlayPipelines>,
-    view: pe_render.UiOverlayView,
+    ui: WebUiSession, mut w: std.json.Writer, pass: str, gpu_bytes: u64,
+    vp: [f32; 16], depth_offset: [f32; 2],
 ) {
     w.begin_object()
     w.field_bool("loaded",ui.loaded)
     w.field_str("backend","wgpu")
     if ui.loaded {
         w.field_str("pass",pass)
-        w.field_u64("gpuBytes",match pipes { .Some(q)=>q.memory_bytes, .None=>0u64 })
+        w.field_u64("gpuBytes",gpu_bytes)
         if ui.atlas is .Some(atlas) { w.field("draw",atlas.report()) }
         if ui.surface is .Some(surf) {
             w.field_str("package",surf.package.digest)
             w.field_u64("nodes",surf.tree.nodes.len())
         }
         w.key("projection");w.begin_array()
-        for i in 0u64..16u64 { w.f32(view.vp[i]) }
+        for i in 0u64..16u64 { w.f32(vp[i]) }
         w.end_array()
         w.key("sceneDepthOffset");w.begin_array()
-        w.f32(view.depth_offset[0u64]);w.f32(view.depth_offset[1u64]);w.end_array()
+        w.f32(depth_offset[0u64]);w.f32(depth_offset[1u64]);w.end_array()
         w.key("timing");w.begin_object()
         w.field("gpu",std.json.Value.Null)
         w.field_str("reason","No resolved timestamp sample")
@@ -127,11 +134,14 @@ fn WebPlane.report(p: WebPlane,ui: WebUiSession,gpu_fault: str = "") -> str {
         for i in 0u64..16u64 { w.f32(batch.clip[i]) }
         w.end_array()
     }
-    let primary=pe_render.UiOverlayView.screen_default(p.paint.width,p.paint.height,0u32)
-    if ui.plane is .Some(batch) { primary.vp = batch.clip }
+    let primary_vp = pe_math.Mat4.identity().to_cols_array()
+    if ui.plane is .Some(batch) { primary_vp = batch.clip }
+    let bytes = 0u64
+    // #if pe-ui
+    bytes = match p.ui_pipes { .Some(q) => q.memory_bytes, .None => 0u64 }
+    // #endif pe-ui
     w.key("interface")
-    ui.write_graphics(mut w,"sprites and interface",p.paint.ui_pipes,primary)
-    let bytes=match p.paint.ui_pipes { .Some(q)=>q.memory_bytes, .None=>0u64 }
+    ui.write_graphics(mut w,"sprites and interface",bytes,primary_vp,[0.0f32, 0.0f32])
     let color=p.paint.width.to_u64()*p.paint.height.to_u64()*4u64
     let capture=match p.copy { .Some(c)=>if p.readback is .Some(_) { c.stripe_bytes } else { 0u64 }, .None=>0u64 }
     w.field_u64("memoryEstimate",bytes+color+capture+4u64)

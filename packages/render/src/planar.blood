@@ -1,6 +1,5 @@
-/// Lightweight 2D orthographic & interface-only `PlanarRenderer` sharing `pe-gpu-abi`,
-/// `UiOverlayPipelines`, 1x1 dummy depth binding, and frame-graph inspection matching
-/// `crates/render/src/planar.rs` (`f51dca77f`).
+/// Lightweight 2D orthographic planar renderer metadata, projection, and frame-graph inspection
+/// matching `crates/render/src/planar.rs` (`f51dca77f`). GPU UI quad drawing lives in `plugins/ui`.
 namespace pe_render
 
 /// 2D orthographic projection mapping logical `[0..width] x [0..height]` (top-left origin)
@@ -17,7 +16,7 @@ pub fn planar_ortho_projection(width: u32, height: u32) -> pe_math.Mat4 {
     }
 }
 
-/// Complete 2D planar renderer for orthographic worlds and UI-only titles (`planar.rs::PlanarRenderer`).
+/// Complete 2D planar renderer state for orthographic worlds and UI-only titles (`planar.rs::PlanarRenderer`).
 pub struct PlanarRenderer {
     pub width: u32
     pub height: u32
@@ -28,7 +27,6 @@ pub struct PlanarRenderer {
     pub projection: pe_math.Mat4
     pub dummy_depth_tex: Option<pe_gpu_abi.Texture>
     pub dummy_depth_view: Option<pe_gpu_abi.TextureView>
-    pub ui_pipes: Option<UiOverlayPipelines>
 }
 
 pub fn PlanarRenderer.new(width: u32, height: u32, compact: bool) -> PlanarRenderer {
@@ -44,7 +42,6 @@ pub fn PlanarRenderer.new(width: u32, height: u32, compact: bool) -> PlanarRende
         projection: planar_ortho_projection(w, h)
         dummy_depth_tex: .None
         dummy_depth_view: .None
-        ui_pipes: .None
     }
 }
 
@@ -59,7 +56,8 @@ pub fn PlanarRenderer.resize(mut pr: PlanarRenderer, width: u32, height: u32) {
     }
 }
 
-priv fn PlanarRenderer.ensure_gpu(mut pr: PlanarRenderer, mut device: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+/// Ensures the 1x1 dummy depth texture & surface configuration exist on `device`.
+pub fn PlanarRenderer.ensure_depth(mut pr: PlanarRenderer, mut device: pe_gpu_abi.GpuDevice) -> u32 fails { pe_gpu_abi.AbiError } {
     if pr.dummy_depth_tex is .None {
         device.configure_surface(pr.width, pr.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
         let dt = device.create_texture(gpu.TextureDesc {
@@ -70,43 +68,7 @@ priv fn PlanarRenderer.ensure_gpu(mut pr: PlanarRenderer, mut device: pe_gpu_abi
         pr.dummy_depth_tex = .Some(dt)
         pr.dummy_depth_view = .Some(dv)
     }
-    if pr.ui_pipes is .None {
-        let up = UiOverlayPipelines.create(mut device, 256u32, 256u32, 1u32, 512u64)?
-        pr.ui_pipes = .Some(move up)
-    }
-}
-
-/// Executes one planar 2D frame over `pe-gpu-abi`, rendering `quads` directly to the swapchain.
-pub fn PlanarRenderer.draw_frame(
-    mut pr: PlanarRenderer,
-    mut device: pe_gpu_abi.GpuDevice,
-    quads: [interface.UiDraw],
-    tick: u32,
-) -> pe_gpu_abi.FrameHeader fails { pe_gpu_abi.AbiError } {
-    device.begin_frame()
-    pr.ensure_gpu(mut device)?
-
-    let depth_id = match pr.dummy_depth_view { .Some(v) => v.id, .None => 0u32 }
-    let view = UiOverlayView.screen_default(pr.width, pr.height, depth_id)
-    let taken_ui = std.mem.replace(mut pr.ui_pipes, Option<UiOverlayPipelines>.None)
-    let .Some(ui) = taken_ui else { fail .InvalidPassState }
-
-    let enc = pe_gpu_abi.CommandEncoder.new()
-    let empty_panels: [interface.UiDraw; 0] = []
-    let enc_res = try encode_ui_overlay(ui, mut device, mut enc, 0u32, view, quads, empty_panels, true, true)
-    pr.ui_pipes = .Some(move ui)
-    match enc_res {
-        .Ok(_) => {}
-        .Err(e) => { fail e }
-    }
-
-    let q = device.queue()
-    let fence = q.submit(mut device, enc)?
-    let _ = device.complete_fence(fence)
-    pr.frames += 1u32
-    pr.last_tick = tick
-    pr.presented = true
-    device.finish_frame()
+    match pr.dummy_depth_view { .Some(v) => v.id, .None => 0u32 }
 }
 
 pub fn PlanarRenderer.frame_graph_json(pr: PlanarRenderer) -> str {
@@ -119,9 +81,9 @@ pub fn PlanarRenderer.frame_graph_json(pr: PlanarRenderer) -> str {
     graph.stage("spritesAndInterface","render",[],["display"],["interface","sprites"])
     let json=graph.finish(pr.frames,pr.last_tick,"null","[]") catch { _ => return no_frame_report() }
     let value=std.json.Value.parse(json) catch { _ => return no_frame_report() }
-    let summary=interface.j_set(value,"mode",interface.j_str("planar"))
-    summary=interface.j_set(summary,"available",interface.j_bool(true))
-    interface.j_set(summary,"extent",interface.j_u32_arr2([pr.width,pr.height])).encode()
+    let summary=rj_set(value,"mode",rj_str("planar"))
+    summary=rj_set(summary,"available",rj_bool(true))
+    rj_set(summary,"extent",rj_u32_arr2([pr.width,pr.height])).encode()
 }
 
 /// Formats one named GPU timing row for a planar UI frame (`planar.rs::gpu_parts`, `8cb8a1e02`).

@@ -1,8 +1,8 @@
 /// Portable UI GPU overlay & 3D world-space/diegetic panel renderer bridging
 /// `packages/interface/` (`UiDraw`, `UiDisplayUniform`, `Diegetic`, `ATLAS_EDGE`,
 /// `GLYPH_PAGE`) directly onto `pe-gpu-abi`, matching `crates/render/src/ui.rs` and
-/// `shaders/{ui,ui-surface}.wgsl` (`f51dca77f`).
-namespace pe_render
+/// `plugins/ui/shaders/{ui,ui-surface}.wgsl` (`f51dca77f`).
+namespace pe_ui
 
 pub const UI_DISPLAY_BYTES: u64 = 32u64
 
@@ -22,7 +22,7 @@ pub fn grow_ui_quad_capacity(current: u64, needed: u64, max_cap: u64) -> u64 {
 
 /// View projection & viewport context for drawing screen-space and 3D world-panel UI
 /// (`crates/render/src/ui.rs::OverlayView`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct UiOverlayView {
     pub vp: [f32; 16]
     pub port: [u32; 4]
@@ -30,6 +30,17 @@ pub struct UiOverlayView {
     pub depth_offset: [f32; 2]
     pub logical_size: Option<[f32; 2]> = .None
     pub clear_alpha: f32 = 1.0f32
+}
+
+pub fn UiOverlayView.clone_view(v: UiOverlayView) -> UiOverlayView {
+    UiOverlayView {
+        vp: v.vp
+        port: v.port
+        depth_view_id: v.depth_view_id
+        depth_offset: v.depth_offset
+        logical_size: v.logical_size
+        clear_alpha: v.clear_alpha
+    }
 }
 
 pub fn UiOverlayView.screen_default(width: u32, height: u32, depth_view_id: u32) -> UiOverlayView {
@@ -41,26 +52,26 @@ pub fn UiOverlayView.screen_default(width: u32, height: u32, depth_view_id: u32)
     }
 }
 
-/// Links the real `packages/render/shaders/ui.wgsl` (and optional `ui-surface.wgsl`) with the
+/// Links the real `plugins/ui/shaders/ui.wgsl` (and optional `ui-surface.wgsl`) with the
 /// `@group(0) @binding(6) var colorGlyphs: texture_2d_array<f32>;` RGBA bitmap color emoji array
 /// binding (`CBDT`/`CBLC`/`sbix` `ColorPatch` quads encoded as `DRAW_KIND_IMAGE` with signed
 /// `page = -(spot.page as f32)`, preserving regular RGBA atlas sprites at `+0.0` and `COLR` v0/v1
 /// tinted vector layers on `@binding(5) glyphs`). Zero stand-in WGSL!
-pub fn ui_shader_wgsl(with_surface: bool) -> str fails { ShaderError } {
-    let base = put_code(
+pub fn ui_shader_wgsl(with_surface: bool) -> str fails { pe_render.ShaderError } {
+    let base = pe_render.put_code(
         WGSL_UI,
         "@group(0) @binding(5) var glyphs: texture_2d_array<f32>;",
         "@group(0) @binding(5) var glyphs: texture_2d_array<f32>;\n@group(0) @binding(6) var colorGlyphs: texture_2d_array<f32>;",
         1u64,
     )?
-    let with_emoji = put_code(
+    let with_emoji = pe_render.put_code(
         base,
         "}else if(kind>0.5){c*=textureSampleLevel(atlas,linearClamp,d.sprite.xy+p.coord*d.sprite.zw,0.);}",
         "}else if(kind>0.5){let uv=d.sprite.xy+p.coord*d.sprite.zw;if((bitcast<u32>(d.shape.w)&0x80000000u)!=0u){c*=textureSampleLevel(colorGlyphs,linearClamp,uv,i32(-d.shape.w),0.);}else{c*=textureSampleLevel(atlas,linearClamp,uv,0.);}}",
         1u64,
     )?
     if with_surface {
-        join_text([with_emoji, WGSL_UI_SURFACE])
+        pe_render.join_text([with_emoji, WGSL_UI_SURFACE])
     } else {
         move with_emoji
     }
@@ -124,15 +135,15 @@ priv fn make_ui_bind_group(
     color_glyph_view: pe_gpu_abi.ImageView,
 ) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     device.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, quad_buf),
-        view(1u32, atlas_view),
-        sampler(2u32, samp),
-        whole(3u32, screen_buf),
+        pe_render.whole(0u32, quad_buf),
+        pe_render.view(1u32, atlas_view),
+        pe_render.sampler(2u32, samp),
+        pe_render.whole(3u32, screen_buf),
         pe_gpu_abi.BindGroupEntry {
             binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32
         },
-        view(5u32, glyph_view),
-        view(6u32, color_glyph_view),
+        pe_render.view(5u32, glyph_view),
+        pe_render.view(6u32, color_glyph_view),
     ])?
 }
 
@@ -234,6 +245,27 @@ pub fn UiOverlayPipelines.create(
     }
     out.memory_bytes = ui_recompute_bytes(out)
     out
+}
+
+/// Retires every GPU lease owned by `ui` (zero GPU leaks on teardown).
+pub fn UiOverlayPipelines.retire(move ui: UiOverlayPipelines, mut device: pe_gpu_abi.GpuDevice) {
+    let _ = device.retire_resource(ui.bg.lease)
+    let _ = device.retire_resource(ui.surface_bg.lease)
+    let _ = device.retire_resource(ui.ui_pipe.lease)
+    let _ = device.retire_resource(ui.surface_pipe.lease)
+    let _ = device.retire_resource(ui.ui_module.lease)
+    let _ = device.retire_resource(ui.surface_module.lease)
+    let _ = device.retire_resource(ui.sampler.lease)
+    let _ = device.retire_resource(ui.dummy_depth_view.lease)
+    let _ = device.retire_resource(ui.dummy_depth_img.lease)
+    let _ = device.retire_resource(ui.color_glyph_view.lease)
+    let _ = device.retire_resource(ui.color_glyph_img.lease)
+    let _ = device.retire_resource(ui.glyph_view.lease)
+    let _ = device.retire_resource(ui.glyph_img.lease)
+    let _ = device.retire_resource(ui.atlas_view.lease)
+    let _ = device.retire_resource(ui.atlas_img.lease)
+    let _ = device.retire_resource(ui.screen_buf.lease)
+    let _ = device.retire_resource(ui.quad_buf.lease)
 }
 
 priv fn UiOverlayPipelines.rebind_all(mut ui: UiOverlayPipelines, mut device: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
@@ -536,7 +568,7 @@ pub fn encode_ui_atlas_overlay(
     }
     // Keep the render viewport in physical pixels. Quad coordinates use the
     // logical size of the surface that produced this particular draw list.
-    let shown = view
+    let shown = view.clone_view()
     if shown.logical_size is .None { shown.logical_size = atlas.logical_size }
     encode_ui_overlay(
         ui, mut device, mut enc, target_view_id, shown,
@@ -544,16 +576,16 @@ pub fn encode_ui_atlas_overlay(
     )?
 }
 
-/// Resolves the live GPU video `ImageView` ID routed to UI widget `widget_id` via `VideoSurfaceRegistry.ui_panel_view`.
-pub fn resolve_ui_video_panel_view(reg: VideoSurfaceRegistry, widget_id: str) -> Option<u32> {
+/// Resolves the live GPU video `ImageView` ID routed to UI widget `widget_id` via `pe_render.VideoSurfaceRegistry.ui_panel_view`.
+pub fn resolve_ui_video_panel_view(reg: pe_render.VideoSurfaceRegistry, widget_id: str) -> Option<u32> {
     reg.ui_panel_view(widget_id)
 }
 
 /// Composites all active `CutsceneVideoTarget.UiPanel` video surfaces from `reg` onto the UI render
 /// target using `reg.ui_panel_view(widget_id)` lookup and normalized `[x, y, w, h]` widget rects.
 pub fn encode_ui_video_panels(
-    mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut reg: pe_render.VideoSurfaceRegistry,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     target_view_id: u32,
     view: UiOverlayView,
@@ -575,7 +607,7 @@ pub fn encode_ui_video_panels(
                 break
             }
         }
-        let presented = reg.encode_present(mut k, mut enc, track_id, VideoPresentOptions {
+        let presented = reg.encode_present(mut k, mut enc, track_id, pe_render.VideoPresentOptions {
             dst_view_id: target_view_id
             dst_width: std.num.max(view.port[2u64], 1u32)
             dst_height: std.num.max(view.port[3u64], 1u32)
@@ -594,8 +626,8 @@ pub fn encode_ui_video_panels(
 /// Full atlas-backed UI overlay pass plus live `UiPanel` video surface compositing.
 pub fn encode_ui_atlas_with_videos(
     mut ui: UiOverlayPipelines,
-    mut reg: VideoSurfaceRegistry,
-    mut k: Keeper,
+    mut reg: pe_render.VideoSurfaceRegistry,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     target_view_id: u32,
     view: UiOverlayView,
@@ -610,6 +642,43 @@ pub fn encode_ui_atlas_with_videos(
     )?
     let videos = encode_ui_video_panels(mut reg, mut k, mut enc, target_view_id, view, widget_rects, target_format)?
     (quads, videos)
+}
+
+/// Executes one planar 2D UI frame over `pe-gpu-abi` on a `pe_render.PlanarRenderer`,
+/// rendering `quads` directly to the swapchain using `UiOverlayPipelines`.
+pub fn draw_planar_ui_frame(
+    mut pr: pe_render.PlanarRenderer,
+    mut ui_pipes: Option<UiOverlayPipelines>,
+    mut device: pe_gpu_abi.GpuDevice,
+    quads: [interface.UiDraw],
+    tick: u32,
+) -> pe_gpu_abi.FrameHeader fails { pe_gpu_abi.AbiError } {
+    device.begin_frame()
+    let depth_id = pr.ensure_depth(mut device)?
+    if ui_pipes is .None {
+        let up = UiOverlayPipelines.create(mut device, 256u32, 256u32, 1u32, 512u64)?
+        ui_pipes = .Some(move up)
+    }
+    let view = UiOverlayView.screen_default(pr.width, pr.height, depth_id)
+    let taken_ui = std.mem.replace(mut ui_pipes, Option<UiOverlayPipelines>.None)
+    let .Some(ui) = taken_ui else { fail .InvalidPassState }
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let empty_panels: [interface.UiDraw; 0] = []
+    let enc_res = try encode_ui_overlay(ui, mut device, mut enc, 0u32, view, quads, empty_panels, true, true)
+    ui_pipes = .Some(move ui)
+    match enc_res {
+        .Ok(_) => {}
+        .Err(e) => { fail e }
+    }
+
+    let q = device.queue()
+    let fence = q.submit(mut device, enc)?
+    let _ = device.complete_fence(fence)
+    pr.frames += 1u32
+    pr.last_tick = tick
+    pr.presented = true
+    device.finish_frame()
 }
 
 test "ui_pass: glyph page growth and depth rebind leak zero flights or leases" {

@@ -1074,19 +1074,24 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         ]
     }
 
-    // Stage 0 / SpineSlot.PreCompute: plugin compute (e.g. `pe-hair` XPBD/DSM, `pe-photoreal` RVT) + nanite tessellation
+    // Stage 0 / SpineSlot.PreCompute: plugin compute (e.g. `pe-hair` XPBD/DSM, `pe-photoreal` RVT, `pe-nanite-ext` tessellation/assemblies)
     let before_pre_leases = k.dev.leases.live_count().to_i64()
     let before_pre_disp = e.stream.compute_dispatches
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
     on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !secondary && !how.unseen && !p.tiles_only {
         let pre_disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_pre_disp)
+        let pre_lease_delta = k.dev.leases.live_count().to_i64() - before_pre_leases
         if toggles.hair_groom && pre_disp > 0u32 {
-            t.extras.spine.record_executed(.PreCompute, "hair_groom_sim_dsm", "plugin", "hair_groom", true, k.dev.leases.live_count().to_i64() - before_pre_leases, pre_disp, 0u32)
+            t.extras.spine.record_executed(.PreCompute, "hair_groom_sim_dsm", "plugin", "hair_groom", true, pre_lease_delta, pre_disp, 0u32)
         } else {
             t.extras.spine.record_skipped(.PreCompute, "hair_groom_sim_dsm", if toggles.hair_groom { "no_provider" } else { "toggle_off" }, "toggle", "hair_groom", toggles.hair_groom)
         }
-        t.record_w13_nanite_tessellation(mut k, mut e, p)?
+        if toggles.nanite_tessellation && pre_disp > 0u32 {
+            t.extras.spine.record_executed(.PreCompute, "nanite_tessellation", "plugin", "nanite_tessellation", true, pre_lease_delta, pre_disp, 0u32)
+        } else {
+            t.extras.spine.record_skipped(.PreCompute, "nanite_tessellation", if toggles.nanite_tessellation { "no_provider" } else { "toggle_off" }, "toggle", "nanite_tessellation", toggles.nanite_tessellation)
+        }
     }
     // Stage 1: VertexDeform (cloth/hair/deformer compute plugins — writes SKIN_REPLACED banks once per picture)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
@@ -1218,11 +1223,6 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     }
     if !secondary && !ids && !how.unseen {
         let _ = t.try_record_ext_lighting(mut k, mut e, p, f, turn, ext_ctx, lamp_rows.len().to_u32(), toggles, active_ext_mask, mut ext)?
-    }
-    // W13 Live World-Surface Shading Composite (Nanite 2.0 Reverse-Z Resolve)
-    // runs directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
-    if !secondary && !ids && !how.unseen && !p.tiles_only {
-        t.record_w13_nanite_composite(mut k, mut e)?
     }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
@@ -1827,7 +1827,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     let shown = [std.num.max(shown_in[0u64], 1u32), std.num.max(shown_in[1u64], 1u32)]
     if t.drawn == drawn && t.shown == shown { return }
     let drawn_changed = t.drawn != drawn
-    let shown_changed = t.shown != shown
     if drawn_changed {
         t.release_visibility(mut k)
         t.release_mega_fog(mut k)
@@ -1844,8 +1843,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     t.rdg_aliased_glossy_hits = false
     t.rdg_aliased_ssgi_trace = false
     t.extras.w10.on_resize(mut k, drawn_changed)
-    let w13_rmask = (if drawn_changed { 1u32 } else { 0u32 }) | (if shown_changed { 2u32 } else { 0u32 })
-    t.extras.on_resize_w13(mut k, w13_rmask)
     t.release_ext_present(mut k)
 
     t.release_hdr_region_readback(mut k)

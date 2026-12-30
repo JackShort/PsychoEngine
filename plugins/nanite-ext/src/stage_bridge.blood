@@ -1,0 +1,599 @@
+/// Live `pe-stage` <-> `pe-nanite-ext` Authored Micro-Displacement Discovery & Staging Bridge
+/// (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+///
+/// Extracted cleanly out of core `packages/pe-stage/src/{opening,running}.blood` so core `pe-stage`
+/// carries ZERO micro-displacement discovery, JSON parsing, or relief-map extraction code:
+///   1. `discover_authored_micro_disp` — strictly O(M_assets) pre-indexed `asset.settings` cursor check
+///      (ZERO per-entity JSON parses on 1,000-unit crowds; Guard 10 compliant!).
+///   2. `NaniteMicroDispBridge` — installs discovered or explicit micro-displacement specs & RGBA8
+///      height/alpha relief maps onto `Painter`'s `ModelVisibility` and re-ensures them cleanly
+///      after target/visibility recreation (`0` allocations when dormant).
+namespace pe_nanite_ext
+
+// ---------------------------------------------------------------------------
+// 1. Authored Micro-Displacement Spec & Live Stage Bridge State
+// ---------------------------------------------------------------------------
+
+/// Authored Nanite 2.0 micro-displacement specification discovered from scene materials,
+/// relief maps, or displacement heightmap textures and applied to `Painter`'s `ModelVisibility`.
+pub struct StageMicroDispSpec {
+    pub scale_m: f32 = 0.0f32
+    pub bias: f32 = 0.5f32
+    pub world_freq: f32 = 4.0f32
+    pub uv_tile: pe_math.Vec2 = pe_math.Vec2.new(1.0f32, 1.0f32)
+    pub alpha_cutoff: f32 = 0.0f32
+    pub hybrid: bool = false
+    pub height_w: u32 = 0u32
+    pub height_h: u32 = 0u32
+    pub height_rgba8: Vec<u8> = []
+}
+
+/// Host-mounted stage bridge linking authored scene material/relief micro-displacement
+/// onto `Painter`'s `ModelVisibility` (`0` allocations & O(1) return when dormant).
+pub struct NaniteMicroDispBridge {
+    pub spec: Option<StageMicroDispSpec> = .None
+}
+
+pub fn NaniteMicroDispBridge.new() -> NaniteMicroDispBridge {
+    NaniteMicroDispBridge {}
+}
+
+@inline
+pub fn NaniteMicroDispBridge.is_empty(b: view NaniteMicroDispBridge) -> bool {
+    b.spec is .None
+}
+
+@inline
+pub fn NaniteMicroDispBridge.has_authored_micro_disp(b: view NaniteMicroDispBridge) -> bool {
+    match b.spec {
+        .Some(md) => md.scale_m > 0.0f32
+        .None => false
+    }
+}
+
+pub fn NaniteMicroDispBridge.clear(mut b: NaniteMicroDispBridge) {
+    b.spec = .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSON & Relief-Map Packet Helpers (O(M_assets) Pre-Indexed, Zero Per-Entity JSON Parse)
+// ---------------------------------------------------------------------------
+
+priv fn disp_json_f32(v: view std.json.Value, key: str) -> Option<f32> {
+    let .Some(val) = v.get_view(key) else { return .None }
+    match val.as_f64() {
+        .Some(x) => .Some(x.to_f32())
+        .None => match val.as_i64() {
+            .Some(n) => .Some(n.to_f32())
+            .None => .None
+        }
+    }
+}
+
+/// Fast top-level cursor pre-check for `asset.settings` displacement keys (0 JSON DOM allocations).
+priv fn asset_settings_has_disp_key(settings: str) -> bool fails { std.json.Bad } {
+    let bytes: [u8] = settings
+    let c = std.json.Cursor.new(bytes)
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("scale") || f.key_eq("scaleM") || f.key_eq("displacementScale")
+            || f.key_eq("bias") || f.key_eq("frequency") || f.key_eq("displacementFrequency")
+            || f.key_eq("alphaCutoff") || f.key_eq("uvTile") || f.key_eq("hybrid")
+            || f.key_eq("microDisplacement") || f.key_eq("displacement")
+            || f.key_eq("heightMap") || f.key_eq("heightmap")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts uncompressed RGBA8 height+alpha texels (`R = height`, `A = alpha`) from a prepared
+/// `MLV1` or `MLB1` relief/height texture packet (`relief_texel` stores height in alpha channel `3`).
+priv fn stage_extract_height_rgba8_from_packet(packet: [u8], is_relief_channel_a: bool) -> (u32, u32, Vec<u8>) {
+    if packet.len() < 20u64 { return (0u32, 0u32, []) }
+    let b0 = packet[0u64]; let b1 = packet[1u64]; let b2 = packet[2u64]; let b3 = packet[3u64]
+    let edge = packet[8u64].to_u32() | (packet[9u64].to_u32() << 8u32) | (packet[10u64].to_u32() << 16u32) | (packet[11u64].to_u32() << 24u32)
+    if edge == 0u32 || edge > 2048u32 { return (0u32, 0u32, []) }
+    let is_mlv1 = b0 == 77u8 && b1 == 76u8 && b2 == 86u8 && b3 == 49u8
+    let is_mlb1 = b0 == 77u8 && b1 == 76u8 && b2 == 66u8 && b3 == 49u8
+    let side = 0u32
+    let src_off = 0u64
+    if is_mlv1 {
+        let cap_side = std.num.min(edge, 64u32)
+        if edge <= 64u32 && 16u64 + edge.to_u64() * edge.to_u64() * 4u64 <= packet.len() {
+            side = edge
+            src_off = 16u64
+        } else if 16u64 + cap_side.to_u64() * cap_side.to_u64() * 4u64 <= packet.len() {
+            let cur = edge
+            let off = 16u64
+            while cur > 64u32 && off + cur.to_u64() * cur.to_u64() * 4u64 <= packet.len() {
+                off += cur.to_u64() * cur.to_u64() * 4u64
+                cur = cur / 2u32
+            }
+            if cur > 0u32 && off + cur.to_u64() * cur.to_u64() * 4u64 <= packet.len() {
+                side = cur
+                src_off = off
+            }
+        }
+    } else if is_mlb1 {
+        // `MLB1` appends an uncompressed RGBA8 `min(edge, ALBEDO_EDGE)` mip at the end of the packet.
+        let s = std.num.min(edge, art.ALBEDO_EDGE)
+        let bytes = s.to_u64() * s.to_u64() * 4u64
+        if packet.len() >= 20u64 + bytes {
+            side = s
+            src_off = packet.len() - bytes
+        }
+    }
+    if side == 0u32 { return (0u32, 0u32, []) }
+    let count = side.to_u64() * side.to_u64()
+    let out = Vec.with_capacity<u8>(count * 4u64)
+    for i in 0u64..count {
+        let base = src_off + i * 4u64
+        let h = if is_relief_channel_a { packet[base + 3u64] } else { packet[base] }
+        let a = if is_relief_channel_a { 255u8 } else { packet[base + 3u64] }
+        out.push(h); out.push(h); out.push(h); out.push(a)
+    }
+    (side, side, move out)
+}
+
+priv fn stage_apply_disp_json(mut spec: StageMicroDispSpec, node: view std.json.Value) {
+    if disp_json_f32(node, "scale") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if disp_json_f32(node, "scaleM") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if disp_json_f32(node, "displacementScale") is .Some(s) && s > spec.scale_m { spec.scale_m = pe_math.f32_clamp(s, 0.0f32, world.MAX_DISPLACEMENT_M) }
+    if disp_json_f32(node, "bias") is .Some(b) { spec.bias = pe_math.f32_clamp(b, 0.0f32, 1.0f32) }
+    if disp_json_f32(node, "frequency") is .Some(f) { spec.world_freq = pe_math.f32_clamp(f, 0.5f32, 32.0f32) }
+    if disp_json_f32(node, "displacementFrequency") is .Some(f) { spec.world_freq = pe_math.f32_clamp(f, 0.5f32, 32.0f32) }
+    if disp_json_f32(node, "alphaCutoff") is .Some(a) { spec.alpha_cutoff = pe_math.f32_clamp(a, 0.0f32, 1.0f32) }
+    if disp_json_f32(node, "uvTile") is .Some(t) && t > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(t, t) }
+    if node.get_view("hybrid") is .Some(hv) && hv.as_bool() == .Some(true) { spec.hybrid = true }
+}
+
+priv fn stage_collect_visual_disp(v: view world.VisualSpec, mut spec: StageMicroDispSpec) {
+    if v.shading is .Some(s) {
+        let sc = s.displacement_scale ?? 0.0f32
+        if sc > spec.scale_m {
+            spec.scale_m = pe_math.f32_clamp(sc, 0.0f32, world.MAX_DISPLACEMENT_M)
+            if s.displacement_frequency is .Some(freq) {
+                spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32)
+            }
+        }
+    }
+    for i in 0u64..v.parts.len() {
+        stage_collect_visual_disp(v.parts[i], mut spec)
+    }
+}
+
+/// Discovers authored material displacement & heightmap/relief textures across scene models,
+/// materials, entities, and assets so `Painter`'s `ModelVisibility` gets real `scale_m > 0`.
+/// Preserves O(M_assets) pre-indexed `asset.settings` scanning (ZERO per-entity JSON parses).
+pub fn discover_authored_micro_disp(
+    project: view world.Project,
+    catalogue: view art.Catalogue,
+    library: view world.MaterialLibrary,
+    textures: view pe_render.Textures,
+) -> Option<StageMicroDispSpec> {
+    let spec = StageMicroDispSpec {}
+    let relief_slot_found: Option<u32> = .None
+    let height_tex_slot: Option<u32> = .None
+
+    // 1. Model pieces (`relief_map` + `height` + `shading.displacement_scale`).
+    for mi in 0u64..catalogue.models.len() {
+        let m: view art.Model = catalogue.models[mi]
+        for pi in 0u64..m.pieces.len() {
+            let f: view art.Finish = m.pieces[pi].material
+            if f.height > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(f.height, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if f.repeat > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(f.repeat, f.repeat) }
+                if f.cutoff > 0.0f32 { spec.alpha_cutoff = f.cutoff }
+                if f.relief_map is .Some(rs) { relief_slot_found = .Some(rs) }
+            }
+            if f.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                    if f.repeat > 0.0f32 { spec.uv_tile = pe_math.Vec2.new(f.repeat, f.repeat) }
+                    if f.cutoff > 0.0f32 { spec.alpha_cutoff = f.cutoff }
+                }
+            }
+        }
+    }
+
+    // 2. Scene material layers (`layer.relief` + `layer.height`).
+    for li in 0u64..catalogue.scene.materials.len() {
+        let layer: view art.MaterialLayer = catalogue.scene.materials[li]
+        let lh = layer.height ?? 0.0f32
+        if lh > spec.scale_m {
+            spec.scale_m = pe_math.f32_clamp(lh, 0.0f32, world.MAX_DISPLACEMENT_M)
+            if layer.relief is .Some(rs) { relief_slot_found = .Some(rs) }
+            if (layer.flags & art.MAT_FLAG_CUTOUT) != 0u32 { spec.alpha_cutoff = art.mat_cutoff(layer.flags) }
+        } else if relief_slot_found is .None && layer.relief is .Some(rs) && lh > 0.0f32 {
+            relief_slot_found = .Some(rs)
+        }
+    }
+
+    // 3. Programmed / authored `MaterialLibrary` masters & instances.
+    for i in 0u64..library.masters.len() {
+        if library.masters.val_at_view(i) is .Some(m) {
+            let md = m.max_displacement ?? 0.0f32
+            if md > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(md, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if m.cutoff is .Some(co) { spec.alpha_cutoff = co }
+            }
+            if m.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                }
+            }
+        }
+    }
+    for i in 0u64..library.instances.len() {
+        if library.instances.val_at_view(i) is .Some(inst) {
+            let md = inst.max_displacement ?? 0.0f32
+            if md > spec.scale_m {
+                spec.scale_m = pe_math.f32_clamp(md, 0.0f32, world.MAX_DISPLACEMENT_M)
+                if inst.cutoff is .Some(co) { spec.alpha_cutoff = co }
+            }
+            if inst.shading is .Some(s) {
+                let ds = s.displacement_scale ?? 0.0f32
+                if ds > spec.scale_m {
+                    spec.scale_m = pe_math.f32_clamp(ds, 0.0f32, world.MAX_DISPLACEMENT_M)
+                    if s.displacement_frequency is .Some(freq) { spec.world_freq = pe_math.f32_clamp(freq, 0.5f32, 32.0f32) }
+                }
+            }
+        }
+    }
+
+    // 4. Entities (`visual.shading.displacement_scale` and explicit `custom_json` displacement/heightmap config).
+    for ei in 0u64..project.scene.entities.len() {
+        let e: view world.Entity = project.scene.entities[ei]
+        if e.visual is .Some(v) { stage_collect_visual_disp(v, mut spec) }
+        if !e.custom_json.is_empty() {
+            for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(v) {
+                        stage_apply_disp_json(mut spec, v)
+                        if v.get_view("surface") is .Some(sv) {
+                            if sv.as_str() is .Some(sid) {
+                                if project.assets.get_view(sid) is .Some(a) {
+                                    if a.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Asset settings JSON (`O(M_assets)` pre-checked via zero-alloc `std.json.Cursor` — ZERO per-entity JSON parses!).
+    for ai in 0u64..project.assets.len() {
+        if project.assets.val_at_view(ai) is .Some(asset) {
+            if asset.settings.is_empty() { continue }
+            if !((try asset_settings_has_disp_key(asset.settings)) is .Ok(true)) { continue }
+            if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                stage_apply_disp_json(mut spec, v)
+                for key in ["microDisplacement", "displacement", "heightMap", "heightmap"] {
+                    if v.get_view(key) is .Some(sub) {
+                        stage_apply_disp_json(mut spec, sub)
+                        if spec.scale_m <= 0.0f32 && sub.as_bool() == .Some(true) {
+                            spec.scale_m = 0.04f32
+                        }
+                        if asset.surface is .Some(ss) { height_tex_slot = .Some(ss.slot) }
+                    }
+                }
+            }
+        }
+    }
+
+    if spec.scale_m <= 0.0f32 { return .None }
+
+    // 6. If a relief map or explicit heightmap texture slot exists in `textures.all`, extract its RGBA8 heightmap.
+    let target_slot: Option<u32> = if relief_slot_found is .Some(rs) { .Some(rs) } else { height_tex_slot }
+    let is_relief = relief_slot_found is .Some(_)
+    if target_slot is .Some(slot_id) {
+        for ti in 0u64..textures.all.len() {
+            if textures.all[ti].layer.slot == slot_id {
+                let (w, h, rgba) = stage_extract_height_rgba8_from_packet(textures.all[ti].packet.view_of(), is_relief)
+                if w > 0u32 && h > 0u32 && !rgba.is_empty() {
+                    spec.height_w = w
+                    spec.height_h = h
+                    spec.height_rgba8 = move rgba
+                }
+                break
+            }
+        }
+    }
+    .Some(move spec)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live `ModelVisibility` Micro-Displacement Staging Methods
+// ---------------------------------------------------------------------------
+
+priv fn apply_micro_disp_spec(
+    disp: view StageMicroDispSpec,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+) -> Result<bool, str> {
+    if disp.scale_m <= 0.0f32 { return .Ok(false) }
+    let vis_ok = painter.ensure_visibility(mut k) catch {
+        pe_render.ShaderError.Mark { mark, found } => return .Err("micro-displacement shader mark error: ${mark} (found=${found})")
+        pe_render.KeepError.Full { label, .. } => return .Err("micro-displacement GPU budget full: ${label}")
+        pe_render.KeepError.Format { label, .. } => return .Err("micro-displacement unsupported format: ${label}")
+        err => return .Err("micro-displacement visibility error: ${err}")
+    }
+    if !vis_ok { return .Ok(false) }
+    if disp.height_w > 0u32 && disp.height_h > 0u32 && !disp.height_rgba8.is_empty() {
+        let applied = painter.upload_vis_height_alpha_rgba8(
+            mut k,
+            disp.height_w,
+            disp.height_h,
+            disp.height_rgba8.view_of(),
+            disp.scale_m,
+            disp.bias,
+            disp.uv_tile,
+            disp.alpha_cutoff,
+            disp.hybrid,
+        ) catch {
+            pe_render.KeepError.Full { label, .. } => return .Err("micro-displacement heightmap budget full: ${label}")
+            pe_render.KeepError.Format { label, .. } => return .Err("micro-displacement heightmap format error: ${label}")
+            err => return .Err("micro-displacement heightmap upload error: ${err}")
+        }
+        return .Ok(applied)
+    }
+    let cfg = pe_render.SwMicroDispConfigGpu.analytic_world_uv(
+        disp.scale_m,
+        disp.bias,
+        disp.world_freq,
+        0.5f32,
+        disp.uv_tile,
+    )
+    if disp.alpha_cutoff > 0.0f32 {
+        cfg = cfg.with_alpha_cutout(disp.alpha_cutoff, false, 0u32, 0u32)
+    }
+    let applied = painter.set_vis_micro_disp_config(mut k, cfg) catch {
+        err => return .Err("micro-displacement config upload error: ${err}")
+    }
+    .Ok(applied)
+}
+
+/// Installs a pre-discovered `StageMicroDispSpec` onto `Painter`'s `ModelVisibility` and caches it
+/// for O(1) re-sync across visibility target recreations.
+pub fn NaniteMicroDispBridge.install_spec(
+    mut b: NaniteMicroDispBridge,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+    move spec: StageMicroDispSpec,
+) -> Result<bool, str> {
+    if spec.scale_m <= 0.0f32 {
+        b.spec = .None
+        return .Ok(false)
+    }
+    let ok = apply_micro_disp_spec(spec, mut k, mut painter)?
+    if ok {
+        b.spec = .Some(move spec)
+    } else {
+        b.spec = .None
+    }
+    .Ok(ok)
+}
+
+/// Discovers authored scene micro-displacement in O(M_assets) and installs it onto `Painter`'s
+/// `ModelVisibility` when present (`0` GPU allocs when no authored displacement exists).
+pub fn NaniteMicroDispBridge.discover_and_install(
+    mut b: NaniteMicroDispBridge,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+    project: view world.Project,
+    catalogue: view art.Catalogue,
+    library: view world.MaterialLibrary,
+    textures: view pe_render.Textures,
+) -> Result<bool, str> {
+    match discover_authored_micro_disp(project, catalogue, library, textures) {
+        .Some(spec) => b.install_spec(mut k, mut painter, move spec)
+        .None => {
+            b.spec = .None
+            .Ok(false)
+        }
+    }
+}
+
+/// Re-ensures authored Nanite 2.0 micro-displacement remains active on `Painter`'s `ModelVisibility`.
+/// Strictly O(1) with `0` allocations when dormant OR already active on `painter`.
+pub fn NaniteMicroDispBridge.ensure_active(
+    mut b: NaniteMicroDispBridge,
+    mut k: pe_render.Keeper,
+    mut painter: pe_render.Painter,
+) {
+    if b.spec is .None { return }
+    if painter.vis_micro_disp_scale_m() > 0.0f32 { return }
+    if std.mem.replace(mut b.spec, Option<StageMicroDispSpec>.None) is .Some(md_in) {
+        let md = move md_in
+        if md.scale_m > 0.0f32 {
+            let applied = apply_micro_disp_spec(md, mut k, mut painter)
+            if applied is .Err(_) || applied == .Ok(false) {
+                md.scale_m = 0.0f32
+            }
+        }
+        b.spec = .Some(move md)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Stage Bridge Tests (O(M_assets) 1,000-Unit Crowd & Live Stage Activation)
+// ---------------------------------------------------------------------------
+
+test "B0-2 P0-3: discover_authored_micro_disp pre-indexes assets O(M) with 0 per-entity JSON parses on 1000-unit crowd" {
+    let make_crowd = |count: u64| -> world.Project {
+        let scene = world.SceneData.new("crowd")
+        for i in 0u64..count {
+            let e = world.Entity.new("unit_${i}", "Unit ${i}")
+            let v = world.VisualSpec.default()
+            v.kind = "model"
+            v.asset = .Some("soldier")
+            e.visual = .Some(move v)
+            e.transform.translation = [(i % 32u64).to_f32() * 1.5f32, 0.0f32, (i / 32u64).to_f32() * 1.5f32]
+            scene.entities.push(move e)
+        }
+        let p = world.Project.new(world.Game.default("b02_crowd", "B0-2 Crowd"), move scene)
+        // Non-empty JSON settings shared by every entity — must NOT be re-parsed per entity!
+        let _ = p.assets.insert("soldier", world.Asset {
+            digest: "0000000000000000000000000000000000000000000000000000000000000001"
+            format: "model"
+            source: "soldier.glb"
+            license: "CC0"
+            author: "test"
+            distribute: true
+            bytes: 64u64
+            settings: r#"{"liveCloth":false,"rig":"humanoid","lodBias":0.5,"tags":["infantry","lbs","crowd"]}"#
+            surface: .None
+        })
+        move p
+    }
+
+    let p_small = make_crowd(10u64)
+    let p_large = make_crowd(1000u64)
+    let empty_cat = art.Catalogue.new()
+    let empty_lib = world.MaterialLibrary {}
+    let empty_tex = pe_render.Textures.none()
+
+    assert discover_authored_micro_disp(p_small, empty_cat, empty_lib, empty_tex) is .None
+    let d0 = std.perf.heap_allocs()
+    assert discover_authored_micro_disp(p_small, empty_cat, empty_lib, empty_tex) is .None
+    let disp_allocs_10 = std.perf.heap_allocs() - d0
+
+    let d1 = std.perf.heap_allocs()
+    assert discover_authored_micro_disp(p_large, empty_cat, empty_lib, empty_tex) is .None
+    let disp_allocs_1000 = std.perf.heap_allocs() - d1
+    std.test.assert_eq("micro_disp discovery allocs must be independent of entity count", disp_allocs_1000, disp_allocs_10)
+
+    let _ = p_large.assets.insert("hero_model", world.Asset {
+        digest: "0000000000000000000000000000000000000000000000000000000000000002"
+        format: "model"
+        source: "hero.glb"
+        license: "CC0"
+        author: "test"
+        distribute: true
+        bytes: 64u64
+        settings: r#"{"microDisplacement":{"scaleM":0.06}}"#
+        surface: .None
+    })
+    let hero = world.Entity.new("hero_1000", "Hero")
+    let hv = world.VisualSpec.default()
+    hv.kind = "model"
+    hv.asset = .Some("hero_model")
+    hero.visual = .Some(move hv)
+    p_large.scene.entities.push(move hero)
+
+    let .Some(dspec) = discover_authored_micro_disp(p_large, empty_cat, empty_lib, empty_tex) else {
+        assert false; return
+    }
+    assert dspec.scale_m > 0.05f32 && dspec.scale_m < 0.07f32
+}
+
+priv fn nanite_bridge_make_skinned_model() -> Vec<u8> {
+    let verts = Vec.new<art.ModelVertex>()
+    let p0 = art.ModelVertex.new(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32))
+    p0.joints = [0u16, 0u16, 0u16, 0u16]
+    p0.weights = [255u8, 0u8, 0u8, 0u8]
+    let p1 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32))
+    p1.joints = [0u16, 1u16, 0u16, 0u16]
+    p1.weights = [128u8, 127u8, 0u8, 0u8]
+    let p2 = art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32))
+    p2.joints = [1u16, 0u16, 0u16, 0u16]
+    p2.weights = [255u8, 0u8, 0u8, 0u8]
+    verts.push(p0); verts.push(p1); verts.push(p2)
+
+    let stream = art.VisualStream.new()
+    stream.vertices = move verts
+    stream.indices = [0u32, 1u32, 2u32]
+
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    rig.nodes.push(world.RigNode { name: "head", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    rig.skins.push(world.RigSkin {
+        joints: [0u64, 1u64]
+        inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()]
+    })
+
+    let model = art.Model.none()
+    model.source = "hero_skin.model"
+    model.rig = move rig
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32
+        min: [0.0f32, 0.0f32, 0.0f32], max: [1.0f32, 1.0f32, 1.0f32]
+        skin: .Some(0u64)
+    })
+    art.ModelFile {
+        model: move model, stream: move stream, detail: art.VisualStream.new(), maps: []
+    }.write()
+}
+
+test "W12C-4: NaniteMicroDispBridge discovers authored micro-displacement and preserves scale across RunningScene.draw" {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("hero", "Hero")
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some("hero")
+    let sh = world.Shading.default()
+    sh.displacement_scale = .Some(0.06f32)
+    sh.displacement_frequency = .Some(5.0f32)
+    v.shading = .Some(sh)
+    e.visual = .Some(move v)
+    e.transform.translation = [0.0f32, 1.5f32, -3.0f32]
+    scene.entities.push(move e)
+    let p = world.Project.new(world.Game.default("bridges", "Bridges"), move scene)
+    let raw = nanite_bridge_make_skinned_model()
+    let _ = p.assets.insert("hero", world.Asset {
+        digest: pe_codec.digest(raw.view_of())
+        format: "model"
+        source: "hero_skin.model"
+        license: "CC0"
+        author: "test"
+        distribute: true
+        bytes: raw.len()
+        settings: ""
+        surface: .None
+    })
+    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = inputs.insert("hero", .Ok(move raw))
+    let cooked = art_cook.cook_scene(p, inputs)?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = pe_stage.ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let discovered = discover_authored_micro_disp(pack.project, pack.catalogue, pack.library, pack.textures)
+        let .Some(disp_spec) = move discovered else { assert false; return }
+        assert std.f32.abs(disp_spec.scale_m - 0.06f32) < 1.0e-5f32
+
+        let options = pe_stage.SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let .Ok(boxed) = pe_stage.RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
+        let stage = boxed.view_of_mut()
+
+        let bridge = NaniteMicroDispBridge.new()
+        assert bridge.is_empty() && !bridge.has_authored_micro_disp()
+        assert bridge.install_spec(mut k, mut stage[0u64].painter, move disp_spec) == .Ok(true)
+        assert !bridge.is_empty() && bridge.has_authored_micro_disp()
+        assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.06f32) < 1.0e-5f32
+
+        // Drawing + ensure_active preserves micro-displacement scale cleanly with 0 allocs!
+        bridge.ensure_active(mut k, mut stage[0u64].painter)
+        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.06f32) < 1.0e-5f32
+
+        // Direct heightmap RGBA8 upload via `Painter.upload_vis_height_alpha_rgba8` updates GPU map & scale!
+        let rgba = Vec.filled<u8>(4u64 * 4u64 * 4u64, 200u8)
+        assert stage[0u64].painter.upload_vis_height_alpha_rgba8(
+            mut k, 4u32, 4u32, rgba.view_of(), 0.09f32, 0.5f32, pe_math.Vec2.new(2.0f32, 2.0f32), 0.5f32, true,
+        )?
+        assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.09f32) < 1.0e-5f32
+        assert stage[0u64].painter.visibility[0u64].sw_height_alpha_w == 4u32
+        assert stage[0u64].painter.visibility[0u64].sw_height_alpha_h == 4u32
+    }
+}

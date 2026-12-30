@@ -1,0 +1,1167 @@
+/// Wave W16-3: SMPTE ST 12-1 Timecode & nDisplay / Multi-Node Genlock Sync Clock
+/// inside `pe-cinema` — pure `@deterministic` `f64`/`u64`, `caps: []`, zero `std.Unsafe`, zero FFI.
+///
+/// Features:
+/// - Exact SMPTE ST 12-1 frame rates:
+///   `23.976` (`24000/1001`), `24`, `25`, `29.97` NDF, **exact `29.97` Drop-Frame**
+///   (drops frames `00` and `01` on every minute except every 10th minute -> `2,589,408`
+///   frames per 24h), `30`, `50`, `59.94` NDF, **exact `59.94` Drop-Frame** (drops
+///   frames `00..03` on every non-10th minute -> `5,178,816` frames per 24h), and `60`.
+/// - Lossless bijective `SmpteTimecode <-> frame_number` conversion, wrap-safe arithmetic
+///   (`add_frames`, `diff_frames`), exact rational seconds conversion, and strict
+///   canonical formatting/parsing (`HH:MM:SS:FF` NDF and `HH:MM:SS;FF` DF with range &
+///   drop-slot validation).
+/// - nDisplay / Multi-Node Genlock Sync Clock (`GenlockCluster`):
+///   deterministic leader/follower barrier frame lock, proportional-integral fractional
+///   drift PLL estimator, configurable dropped-frame resync policies (`SnapImmediate`,
+///   `SlewPll`, `HoldBarrier`), floating-origin-independent monotonic 64-bit master frame
+///   index, O(1) zero-cost dormancy, and `std.Cow`-ready binary snapshot/restore/digest.
+namespace pe_cinema
+
+pub const GENLOCK_SNAP_MAGIC: [u8; 4] = [71u8, 76u8, 75u8, 49u8] // "GLK1"
+pub const GENLOCK_SNAP_VERSION: u8 = 1u8
+priv const GENLOCK_MAX_NODES: u64 = 4096u64
+priv const GENLOCK_MAX_NODE_ID_BYTES: u64 = 1024u64
+priv const GENLOCK_U32_MAX: u32 = 4294967295u32
+priv const GENLOCK_U64_MAX: u64 = 18446744073709551615u64
+
+@deterministic
+@inline
+priv fn glk_sat_add_u32(a: u32, b: u32) -> u32 {
+    if a <= GENLOCK_U32_MAX - b { a + b } else { GENLOCK_U32_MAX }
+}
+
+@deterministic
+@inline
+priv fn glk_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a <= GENLOCK_U64_MAX - b { a + b } else { GENLOCK_U64_MAX }
+}
+
+// ============================================================================
+// 1. SMPTE ST 12-1 Frame Rates & Timecode
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SmpteFrameRate {
+    Fps23976
+    Fps24
+    Fps25
+    Fps2997Ndf
+    Fps2997Df
+    Fps30
+    Fps50
+    Fps5994Ndf
+    Fps5994Df
+    Fps60
+}
+
+@deterministic
+pub fn SmpteFrameRate.to_u8(r: SmpteFrameRate) -> u8 {
+    match r {
+        .Fps23976 => 0u8
+        .Fps24 => 1u8
+        .Fps25 => 2u8
+        .Fps2997Ndf => 3u8
+        .Fps2997Df => 4u8
+        .Fps30 => 5u8
+        .Fps50 => 6u8
+        .Fps5994Ndf => 7u8
+        .Fps5994Df => 8u8
+        .Fps60 => 9u8
+    }
+}
+
+@deterministic
+pub fn SmpteFrameRate.from_u8(v: u8) -> SmpteFrameRate fails { CinemaError } {
+    match v {
+        0u8 => .Fps23976
+        1u8 => .Fps24
+        2u8 => .Fps25
+        3u8 => .Fps2997Ndf
+        4u8 => .Fps2997Df
+        5u8 => .Fps30
+        6u8 => .Fps50
+        7u8 => .Fps5994Ndf
+        8u8 => .Fps5994Df
+        9u8 => .Fps60
+        _ => fail cin_err("invalid SmpteFrameRate code")
+    }
+}
+
+/// Exact rational frame rate `[numerator, denominator]` (e.g., `[30000, 1001]` for 29.97).
+@deterministic
+pub fn SmpteFrameRate.fps_rational(r: SmpteFrameRate) -> [u32; 2] {
+    match r {
+        .Fps23976 => [24000u32, 1001u32]
+        .Fps24 => [24u32, 1u32]
+        .Fps25 => [25u32, 1u32]
+        .Fps2997Ndf => [30000u32, 1001u32]
+        .Fps2997Df => [30000u32, 1001u32]
+        .Fps30 => [30u32, 1u32]
+        .Fps50 => [50u32, 1u32]
+        .Fps5994Ndf => [60000u32, 1001u32]
+        .Fps5994Df => [60000u32, 1001u32]
+        .Fps60 => [60u32, 1u32]
+    }
+}
+
+/// Nominal integer timebase used for the `FF` field (`24`, `25`, `30`, `50`, or `60`).
+@deterministic
+pub fn SmpteFrameRate.nominal_fps(r: SmpteFrameRate) -> u32 {
+    match r {
+        .Fps23976 => 24u32
+        .Fps24 => 24u32
+        .Fps25 => 25u32
+        .Fps2997Ndf => 30u32
+        .Fps2997Df => 30u32
+        .Fps30 => 30u32
+        .Fps50 => 50u32
+        .Fps5994Ndf => 60u32
+        .Fps5994Df => 60u32
+        .Fps60 => 60u32
+    }
+}
+
+/// Returns `true` for SMPTE Drop-Frame rates (`29.97 DF`, `59.94 DF`).
+@deterministic
+pub fn SmpteFrameRate.is_drop_frame(r: SmpteFrameRate) -> bool {
+    match r {
+        .Fps2997Df => true
+        .Fps5994Df => true
+        _ => false
+    }
+}
+
+/// Number of frame labels dropped at the start of every minute except every 10th minute.
+/// (`2` for `29.97 DF`, `4` for `59.94 DF`, `0` for all NDF rates.)
+@deterministic
+pub fn SmpteFrameRate.drop_frames_per_minute(r: SmpteFrameRate) -> u64 {
+    match r {
+        .Fps2997Df => 2u64
+        .Fps5994Df => 4u64
+        _ => 0u64
+    }
+}
+
+/// Exact number of unique valid frames in a 24-hour SMPTE cycle.
+/// - `29.97 DF`: `2,589,408` (`24 * 6 * (18000 - 18)`)
+/// - `59.94 DF`: `5,178,816` (`24 * 6 * (36000 - 36)`)
+/// - NDF rates: `24 * 3600 * nominal_fps`
+@deterministic
+pub fn SmpteFrameRate.frames_per_24h(r: SmpteFrameRate) -> u64 {
+    let n = r.nominal_fps().to_u64()
+    let d = r.drop_frames_per_minute()
+    if d == 0u64 {
+        24u64 * 3600u64 * n
+    } else {
+        // 10-minute block has `10 * 60 * n - 9 * d` frames; 24 hours = 144 blocks of 10 minutes.
+        let frames_per_10min = 10u64 * 60u64 * n - 9u64 * d
+        144u64 * frames_per_10min
+    }
+}
+
+/// Exact duration of a single frame in seconds (`denominator / numerator`).
+@deterministic
+pub fn SmpteFrameRate.frame_duration_sec(r: SmpteFrameRate) -> f64 {
+    let rat = r.fps_rational()
+    rat[1u64].to_f64() / rat[0u64].to_f64()
+}
+
+/// Exact frame rate in frames per second (`numerator / denominator`).
+@deterministic
+pub fn SmpteFrameRate.fps_f64(r: SmpteFrameRate) -> f64 {
+    let rat = r.fps_rational()
+    rat[0u64].to_f64() / rat[1u64].to_f64()
+}
+
+@deterministic
+pub fn SmpteFrameRate.name(r: SmpteFrameRate) -> str {
+    match r {
+        .Fps23976 => "23.976"
+        .Fps24 => "24"
+        .Fps25 => "25"
+        .Fps2997Ndf => "29.97 NDF"
+        .Fps2997Df => "29.97 DF"
+        .Fps30 => "30"
+        .Fps50 => "50"
+        .Fps5994Ndf => "59.94 NDF"
+        .Fps5994Df => "59.94 DF"
+        .Fps60 => "60"
+    }
+}
+
+/// SMPTE ST 12-1 24-hour timecode (`HH:MM:SS:FF` NDF or `HH:MM:SS;FF` DF, <= 16 B).
+@derive(Copy, Eq, Show)
+pub struct SmpteTimecode {
+    pub hours: u8
+    pub minutes: u8
+    pub seconds: u8
+    pub frames: u8
+    pub rate: SmpteFrameRate
+}
+
+@deterministic
+pub fn SmpteTimecode.zero(rate: SmpteFrameRate) -> SmpteTimecode {
+    SmpteTimecode { hours: 0u8, minutes: 0u8, seconds: 0u8, frames: 0u8, rate }
+}
+
+/// Validates component ranges AND SMPTE Drop-Frame forbidden slot rules.
+@deterministic
+pub fn SmpteTimecode.is_valid(tc: SmpteTimecode) -> bool {
+    if tc.hours >= 24u8 || tc.minutes >= 60u8 || tc.seconds >= 60u8 {
+        return false
+    }
+    let nom = tc.rate.nominal_fps()
+    if tc.frames.to_u32() >= nom {
+        return false
+    }
+    let d = tc.rate.drop_frames_per_minute()
+    if d > 0u64 && tc.seconds == 0u8 && (tc.minutes % 10u8) != 0u8 && tc.frames.to_u64() < d {
+        return false
+    }
+    true
+}
+
+/// Constructs a strictly validated `SmpteTimecode`, rejecting out-of-range fields and
+/// non-existent Drop-Frame slots (e.g., `00:01:00;00` and `00:01:00;01` at `29.97 DF`).
+@deterministic
+pub fn SmpteTimecode.new(
+    hours: u8,
+    minutes: u8,
+    seconds: u8,
+    frames: u8,
+    rate: SmpteFrameRate,
+) -> SmpteTimecode fails { CinemaError } {
+    let tc = SmpteTimecode { hours, minutes, seconds, frames, rate }
+    if !tc.is_valid() {
+        fail cin_err("invalid SMPTE timecode components for frame rate")
+    }
+    tc
+}
+
+/// Lossless SMPTE ST 12-1 `Timecode -> frame_number` conversion (`0 .. frames_per_24h`).
+@deterministic
+pub fn SmpteTimecode.to_frame_number(tc: SmpteTimecode) -> u64 {
+    let n = tc.rate.nominal_fps().to_u64()
+    let d = tc.rate.drop_frames_per_minute()
+    let hh = tc.hours.to_u64()
+    let mm = tc.minutes.to_u64()
+    let ss = tc.seconds.to_u64()
+    let ff = tc.frames.to_u64()
+    let total_minutes = hh * 60u64 + mm
+    let nominal = ((hh * 3600u64 + mm * 60u64 + ss) * n) + ff
+    if d == 0u64 {
+        nominal
+    } else {
+        let dropped_minutes = total_minutes - (total_minutes / 10u64)
+        let dropped = dropped_minutes * d
+        if nominal >= dropped { nominal - dropped } else { 0u64 }
+    }
+}
+
+/// Lossless SMPTE ST 12-1 `frame_number -> Timecode` conversion (wraps cleanly modulo 24h).
+@deterministic
+pub fn SmpteTimecode.from_frame_number(frame_in: u64, rate: SmpteFrameRate) -> SmpteTimecode {
+    let day_frames = rate.frames_per_24h()
+    let f = frame_in % day_frames
+    let n = rate.nominal_fps().to_u64()
+    let d = rate.drop_frames_per_minute()
+
+    let adj = if d == 0u64 {
+        f
+    } else {
+        let frames_per_min_nom = 60u64 * n
+        let frames_per_min_drop = frames_per_min_nom - d
+        let frames_per_10min = 10u64 * frames_per_min_nom - 9u64 * d
+        let ten_min_blocks = f / frames_per_10min
+        let rem = f % frames_per_10min
+        let block_drops = 9u64 * d * ten_min_blocks
+        let intra_drops = if rem < frames_per_min_nom {
+            0u64
+        } else {
+            let extra_min = 1u64 + ((rem - frames_per_min_nom) / frames_per_min_drop)
+            extra_min * d
+        }
+        f + block_drops + intra_drops
+    }
+
+    let ff = adj % n
+    let total_sec = adj / n
+    let ss = total_sec % 60u64
+    let total_min = total_sec / 60u64
+    let mm = total_min % 60u64
+    let hh = (total_min / 60u64) % 24u64
+    SmpteTimecode {
+        hours: hh.to_u8()
+        minutes: mm.to_u8()
+        seconds: ss.to_u8()
+        frames: ff.to_u8()
+        rate
+    }
+}
+
+/// Strict `frame_number -> Timecode` conversion rejecting values `>= frames_per_24h`.
+@deterministic
+pub fn SmpteTimecode.from_frame_number_checked(
+    frame: u64,
+    rate: SmpteFrameRate,
+) -> SmpteTimecode fails { CinemaError } {
+    if frame >= rate.frames_per_24h() {
+        fail cin_err("SMPTE frame number exceeds 24-hour cycle")
+    }
+    SmpteTimecode.from_frame_number(frame, rate)
+}
+
+/// Adds signed `delta` frames with exact Euclidean 24-hour modulo wrap.
+@deterministic
+pub fn SmpteTimecode.add_frames(tc: SmpteTimecode, delta: i64) -> SmpteTimecode {
+    let day_i64 = tc.rate.frames_per_24h().to_i64()
+    let cur = tc.to_frame_number().to_i64()
+    let rem = delta % day_i64
+    let sum = cur + rem
+    let wrapped = if sum < 0i64 {
+        sum + day_i64
+    } else if sum >= day_i64 {
+        sum - day_i64
+    } else {
+        sum
+    }
+    SmpteTimecode.from_frame_number(wrapped.to_u64(), tc.rate)
+}
+
+/// Signed frame difference `a - b` (requires matching `SmpteFrameRate`).
+@deterministic
+pub fn SmpteTimecode.diff_frames(a: SmpteTimecode, b: SmpteTimecode) -> i64 fails { CinemaError } {
+    if a.rate != b.rate {
+        fail cin_err("cannot diff SMPTE timecodes with mismatched frame rates")
+    }
+    a.to_frame_number().to_i64() - b.to_frame_number().to_i64()
+}
+
+/// Exact elapsed time in seconds corresponding to `tc` at its exact rational frame rate.
+@deterministic
+pub fn SmpteTimecode.to_seconds(tc: SmpteTimecode) -> f64 {
+    let f = tc.to_frame_number().to_f64()
+    let rat = tc.rate.fps_rational()
+    (f * rat[1u64].to_f64()) / rat[0u64].to_f64()
+}
+
+/// Converts elapsed seconds into a `SmpteTimecode` (finite inputs rounded deterministically
+/// and wrapped modulo 24h; non-finite inputs clamp cleanly to `00:00:00:00`).
+@deterministic
+pub fn SmpteTimecode.from_seconds(seconds: f64, rate: SmpteFrameRate) -> SmpteTimecode {
+    if !std.f64.is_finite(seconds) {
+        return SmpteTimecode.zero(rate)
+    }
+    let rat = rate.fps_rational()
+    let raw_frames = std.f64.round((seconds * rat[0u64].to_f64()) / rat[1u64].to_f64())
+    let day_u64 = rate.frames_per_24h()
+    let day = day_u64.to_f64()
+    // Euclidean float modulo into [0, day) to safely handle huge or negative timestamps.
+    let wrapped_f = raw_frames - std.f64.floor(raw_frames / day) * day
+    let idx = pe_math.f64_clamp(std.f64.round(wrapped_f), 0.0, day).to_u64() % day_u64
+    SmpteTimecode.from_frame_number(idx, rate)
+}
+
+/// Converts a timecode to another `SmpteFrameRate` preserving elapsed rational time.
+@deterministic
+pub fn SmpteTimecode.convert_rate(tc: SmpteTimecode, target_rate: SmpteFrameRate) -> SmpteTimecode {
+    if tc.rate == target_rate { return tc }
+    SmpteTimecode.from_seconds(tc.to_seconds(), target_rate)
+}
+
+@deterministic
+priv fn smpte_push_2digits(mut out: std.bytes.Bytes, v: u8) {
+    let hi = (v / 10u8) + 48u8
+    let lo = (v % 10u8) + 48u8
+    out.push_byte(hi)
+    out.push_byte(lo)
+}
+
+/// Canonical SMPTE string formatting: `HH:MM:SS:FF` for NDF, `HH:MM:SS;FF` for DF.
+@deterministic
+pub fn SmpteTimecode.format(tc: SmpteTimecode) -> str {
+    let out = std.bytes.Bytes.with_capacity(11u64)
+    smpte_push_2digits(mut out, tc.hours)
+    out.push_byte(58u8) // ':'
+    smpte_push_2digits(mut out, tc.minutes)
+    out.push_byte(58u8) // ':'
+    smpte_push_2digits(mut out, tc.seconds)
+    out.push_byte(if tc.rate.is_drop_frame() { 59u8 } else { 58u8 }) // ';' or ':'
+    smpte_push_2digits(mut out, tc.frames)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@deterministic
+priv fn smpte_parse_2digits(bs: [u8], off: u64) -> u8 fails { CinemaError } {
+    let a = bs[off]
+    let b = bs[off + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 {
+        fail cin_err("invalid ASCII digit in SMPTE timecode")
+    }
+    (a - 48u8) * 10u8 + (b - 48u8)
+}
+
+/// Strict SMPTE timecode parser (`HH:MM:SS:FF` NDF or `HH:MM:SS;FF` DF).
+/// Enforces exact 11-byte format, DF/NDF separator agreement, valid bounds, and DF drop-slot rules.
+@deterministic
+pub fn SmpteTimecode.parse(text: str, rate: SmpteFrameRate) -> SmpteTimecode fails { CinemaError } {
+    let bs: [u8] = text
+    if bs.len() != 11u64 {
+        fail cin_err("SMPTE timecode must be exactly 11 characters (HH:MM:SS:FF or HH:MM:SS;FF)")
+    }
+    if bs[2u64] != 58u8 || bs[5u64] != 58u8 {
+        fail cin_err("SMPTE timecode requires ':' separators between HH, MM, and SS")
+    }
+    let expected_sep = if rate.is_drop_frame() { 59u8 } else { 58u8 }
+    if bs[8u64] != expected_sep {
+        fail cin_err("SMPTE timecode frame separator mismatches Drop-Frame / Non-Drop-Frame rate")
+    }
+    let hh = smpte_parse_2digits(bs, 0u64)?
+    let mm = smpte_parse_2digits(bs, 3u64)?
+    let ss = smpte_parse_2digits(bs, 6u64)?
+    let ff = smpte_parse_2digits(bs, 9u64)?
+    SmpteTimecode.new(hh, mm, ss, ff, rate)?
+}
+
+// ============================================================================
+// 2. nDisplay / Multi-Node Genlock Sync Clock (`GenlockCluster`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum GenlockRole {
+    Leader
+    Follower
+}
+
+@deterministic
+pub fn GenlockRole.to_u8(r: GenlockRole) -> u8 {
+    match r {
+        .Leader => 0u8
+        .Follower => 1u8
+    }
+}
+
+@deterministic
+pub fn GenlockRole.from_u8(v: u8) -> GenlockRole fails { CinemaError } {
+    match v {
+        0u8 => .Leader
+        1u8 => .Follower
+        _ => fail cin_err("invalid GenlockRole discriminant")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GenlockResyncPolicy {
+    /// Immediately snaps lagging/drifted followers to `master_frame` and releases the barrier.
+    SnapImmediate
+    /// Absorbs phase drift via the PI PLL estimator; snaps only if gap exceeds `resync_threshold_frames`.
+    SlewPll
+    /// Holds the cluster barrier until all online followers reach `master_frame` (up to `max_barrier_wait_steps`).
+    HoldBarrier
+}
+
+@deterministic
+pub fn GenlockResyncPolicy.to_u8(p: GenlockResyncPolicy) -> u8 {
+    match p {
+        .SnapImmediate => 0u8
+        .SlewPll => 1u8
+        .HoldBarrier => 2u8
+    }
+}
+
+@deterministic
+pub fn GenlockResyncPolicy.from_u8(v: u8) -> GenlockResyncPolicy fails { CinemaError } {
+    match v {
+        0u8 => .SnapImmediate
+        1u8 => .SlewPll
+        2u8 => .HoldBarrier
+        _ => fail cin_err("invalid GenlockResyncPolicy discriminant")
+    }
+}
+
+/// Proportional-integral fractional drift PLL & barrier resync configuration (48 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct GenlockPllConfig {
+    pub kp: f64
+    pub ki: f64
+    pub max_drift_ppm: f64
+    pub resync_threshold_frames: u64
+    pub max_barrier_wait_steps: u32
+    pub policy: GenlockResyncPolicy
+}
+
+@deterministic
+pub fn GenlockPllConfig.default() -> GenlockPllConfig {
+    GenlockPllConfig {
+        kp: 0.30
+        ki: 0.25
+        max_drift_ppm: 5000.0
+        resync_threshold_frames: 2u64
+        max_barrier_wait_steps: 4u32
+        policy: .SlewPll
+    }
+}
+
+/// Outcome of a single deterministic cluster barrier lock step (56 B < 104 B).
+@derive(Copy, Eq, Show)
+pub struct GenlockBarrierResult {
+    pub locked: bool
+    pub master_frame: u64
+    pub timecode: SmpteTimecode
+    pub max_phase_error_sec: f64
+    pub worst_drift_ppm: f64
+    pub resynced_nodes: u32
+    pub pending_nodes: u32
+}
+
+/// Per-node genlock synchronization telemetry and PLL filter state (move-only).
+pub struct GenlockNodeState {
+    pub node_id: str
+    pub role: GenlockRole
+    pub reported_frame: u64
+    pub ready_for_barrier: bool
+    pub has_clock_sample: bool
+    pub local_clock_sec: f64
+    pub prev_clock_sec: f64
+    pub prev_master_sec: f64
+    pub phase_error_sec: f64
+    pub smoothed_phase_sec: f64
+    pub pll_integrator_ppm: f64
+    pub freq_drift_ppm: f64
+    pub dropped_frames: u64
+    pub resync_count: u64
+    pub online: bool
+    pub missed_barriers: u32
+}
+
+@deterministic
+pub fn GenlockNodeState.new(node_id: str, role: GenlockRole, initial_frame: u64) -> GenlockNodeState {
+    GenlockNodeState {
+        node_id: node_id.clone()
+        role
+        reported_frame: initial_frame
+        ready_for_barrier: false
+        has_clock_sample: false
+        local_clock_sec: 0.0
+        prev_clock_sec: 0.0
+        prev_master_sec: 0.0
+        phase_error_sec: 0.0
+        smoothed_phase_sec: 0.0
+        pll_integrator_ppm: 0.0
+        freq_drift_ppm: 0.0
+        dropped_frames: 0u64
+        resync_count: 0u64
+        online: true
+        missed_barriers: 0u32
+    }
+}
+
+@deterministic
+pub fn GenlockNodeState.clone_node(n: GenlockNodeState) -> GenlockNodeState {
+    GenlockNodeState {
+        node_id: n.node_id.clone()
+        role: n.role
+        reported_frame: n.reported_frame
+        ready_for_barrier: n.ready_for_barrier
+        has_clock_sample: n.has_clock_sample
+        local_clock_sec: n.local_clock_sec
+        prev_clock_sec: n.prev_clock_sec
+        prev_master_sec: n.prev_master_sec
+        phase_error_sec: n.phase_error_sec
+        smoothed_phase_sec: n.smoothed_phase_sec
+        pll_integrator_ppm: n.pll_integrator_ppm
+        freq_drift_ppm: n.freq_drift_ppm
+        dropped_frames: n.dropped_frames
+        resync_count: n.resync_count
+        online: n.online
+        missed_barriers: n.missed_barriers
+    }
+}
+
+/// Recommended local frame duration for this node compensating for its estimated clock drift.
+@deterministic
+pub fn GenlockNodeState.compensated_frame_duration_sec(n: GenlockNodeState, rate: SmpteFrameRate) -> f64 {
+    let nominal_dt = rate.frame_duration_sec()
+    let scale = pe_math.f64_clamp(1.0 - n.freq_drift_ppm * 1e-6, 0.95, 1.05)
+    nominal_dt * scale
+}
+
+/// Deterministic nDisplay / Multi-Node Genlock Cluster Sync Clock.
+/// Strictly O(1) dormant when `!enabled || nodes.is_empty()` (0 allocs, 0 scans).
+pub struct GenlockCluster {
+    pub enabled: bool
+    pub rate: SmpteFrameRate
+    pub start_timecode: SmpteTimecode
+    /// Strictly monotonic master frame index, completely invariant to floating-origin shifts.
+    pub master_frame: u64
+    pub master_time_sec: f64
+    pub barrier_wait_steps: u32
+    pub pll: GenlockPllConfig
+    pub nodes: Vec<GenlockNodeState>
+}
+
+@deterministic
+pub fn GenlockCluster.dormant(rate: SmpteFrameRate) -> GenlockCluster {
+    GenlockCluster {
+        enabled: false
+        rate
+        start_timecode: SmpteTimecode.zero(rate)
+        master_frame: 0u64
+        master_time_sec: 0.0
+        barrier_wait_steps: 0u32
+        pll: GenlockPllConfig.default()
+        nodes: Vec.new<GenlockNodeState>()
+    }
+}
+
+@deterministic
+pub fn GenlockCluster.new(
+    rate: SmpteFrameRate,
+    start_timecode: SmpteTimecode,
+    pll: GenlockPllConfig,
+) -> GenlockCluster {
+    let aligned_tc = if start_timecode.rate == rate && start_timecode.is_valid() {
+        start_timecode
+    } else {
+        SmpteTimecode.zero(rate)
+    }
+    GenlockCluster {
+        enabled: true
+        rate
+        start_timecode: aligned_tc
+        master_frame: 0u64
+        master_time_sec: 0.0
+        barrier_wait_steps: 0u32
+        pll
+        nodes: Vec.new<GenlockNodeState>()
+    }
+}
+
+@deterministic
+pub fn GenlockCluster.clone_cluster(c: GenlockCluster) -> GenlockCluster {
+    let ns = Vec.with_capacity<GenlockNodeState>(c.nodes.len())
+    for i in 0u64..c.nodes.len() {
+        ns.push(c.nodes[i].clone_node())
+    }
+    GenlockCluster {
+        enabled: c.enabled
+        rate: c.rate
+        start_timecode: c.start_timecode
+        master_frame: c.master_frame
+        master_time_sec: c.master_time_sec
+        barrier_wait_steps: c.barrier_wait_steps
+        pll: c.pll
+        nodes: move ns
+    }
+}
+
+@deterministic
+@inline
+pub fn GenlockCluster.is_dormant(c: GenlockCluster) -> bool {
+    !c.enabled || c.nodes.is_empty()
+}
+
+/// Floating-origin invariance hook: `master_frame` and `SmpteTimecode` never change on origin shift.
+@deterministic
+@inline
+pub fn GenlockCluster.shift_frame(mut _c: GenlockCluster, _delta: pe_math.Vec3) {}
+
+/// Current SMPTE timecode of the cluster (`start_timecode + (master_frame % frames_per_24h)`).
+@deterministic
+pub fn GenlockCluster.current_timecode(c: GenlockCluster) -> SmpteTimecode {
+    let day = c.rate.frames_per_24h()
+    let offset = (c.master_frame % day).to_i64()
+    c.start_timecode.add_frames(offset)
+}
+
+/// Registers (or updates role/online status of) a render node in the genlock cluster.
+/// Enforces `node_id` byte length in `1..=1024` and unique `node_id`s.
+@deterministic
+pub fn GenlockCluster.register_node(mut c: GenlockCluster, node_id: str, role: GenlockRole) -> bool {
+    let id_bs: [u8] = node_id
+    if id_bs.is_empty() || id_bs.len() > GENLOCK_MAX_NODE_ID_BYTES { return false }
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].node_id == node_id {
+            c.nodes[i].role = role
+            c.nodes[i].online = true
+            return true
+        }
+    }
+    if c.nodes.len() >= GENLOCK_MAX_NODES { return false }
+    c.nodes.push(GenlockNodeState.new(node_id, role, c.master_frame))
+    true
+}
+
+/// Removes a node from the genlock cluster using O(1) swap-remove (no `remove(0)` shifts).
+@deterministic
+pub fn GenlockCluster.remove_node(mut c: GenlockCluster, node_id: str) -> bool {
+    let n = c.nodes.len()
+    for i in 0u64..n {
+        if c.nodes[i].node_id == node_id {
+            let last_node = c.nodes.pop() catch { std.NotFound { .. } => return false }
+            if i + 1u64 < n {
+                c.nodes[i] = move last_node
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Sets a node's online status (offline nodes do not block the cluster barrier).
+@deterministic
+pub fn GenlockCluster.set_node_online(mut c: GenlockCluster, node_id: str, online: bool) -> bool {
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].node_id == node_id {
+            c.nodes[i].online = online
+            if !online { c.nodes[i].ready_for_barrier = false }
+            return true
+        }
+    }
+    false
+}
+
+/// Reports that `node_id` has completed `node_frame` at local clock timestamp `node_clock_sec`,
+/// updating its deterministic PI fractional drift PLL estimator.
+@deterministic
+pub fn GenlockCluster.report_node_ready(
+    mut c: GenlockCluster,
+    node_id: str,
+    node_frame: u64,
+    node_clock_sec: f64,
+) -> bool {
+    if c.is_dormant() { return false }
+    let clean_clock = if std.f64.is_finite(node_clock_sec) { node_clock_sec } else { c.master_time_sec }
+    let max_ppm = pe_math.f64_max(std.f64.abs(c.pll.max_drift_ppm), 1.0)
+    let kp = pe_math.f64_clamp(c.pll.kp, 0.0, 1.0)
+    let ki = pe_math.f64_clamp(c.pll.ki, 0.0, 1.0)
+
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].node_id == node_id {
+            if !c.nodes[i].online { return false }
+            let phase_err = clean_clock - c.master_time_sec
+            if c.nodes[i].has_clock_sample {
+                let dt_master = c.master_time_sec - c.nodes[i].prev_master_sec
+                if dt_master > 1e-9 {
+                    let dt_node = clean_clock - c.nodes[i].prev_clock_sec
+                    let inst_ppm_raw = ((dt_node - dt_master) / dt_master) * 1_000_000.0
+                    let inst_ppm = pe_math.f64_clamp(inst_ppm_raw, -max_ppm, max_ppm)
+                    let integ = pe_math.f64_clamp(
+                        c.nodes[i].pll_integrator_ppm + ki * (inst_ppm - c.nodes[i].pll_integrator_ppm),
+                        -max_ppm,
+                        max_ppm,
+                    )
+                    let est = pe_math.f64_clamp(integ + kp * (inst_ppm - integ), -max_ppm, max_ppm)
+                    c.nodes[i].pll_integrator_ppm = integ
+                    c.nodes[i].freq_drift_ppm = est
+                }
+                c.nodes[i].smoothed_phase_sec = c.nodes[i].smoothed_phase_sec + kp * (phase_err - c.nodes[i].smoothed_phase_sec)
+            } else {
+                c.nodes[i].smoothed_phase_sec = phase_err
+                c.nodes[i].has_clock_sample = true
+            }
+            c.nodes[i].prev_clock_sec = clean_clock
+            c.nodes[i].prev_master_sec = c.master_time_sec
+            c.nodes[i].local_clock_sec = clean_clock
+            c.nodes[i].phase_error_sec = phase_err
+            c.nodes[i].reported_frame = node_frame
+            c.nodes[i].ready_for_barrier = true
+            c.nodes[i].missed_barriers = 0u32
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates the leader/follower barrier and advances `master_frame` when all required nodes
+/// lock (applying `GenlockResyncPolicy` on frame drops or stalled followers).
+/// Strictly O(1) zero-alloc when dormant!
+@deterministic
+pub fn GenlockCluster.try_advance_barrier(mut c: GenlockCluster) -> GenlockBarrierResult {
+    if c.is_dormant() {
+        return GenlockBarrierResult {
+            locked: false
+            master_frame: c.master_frame
+            timecode: c.current_timecode()
+            max_phase_error_sec: 0.0
+            worst_drift_ppm: 0.0
+            resynced_nodes: 0u32
+            pending_nodes: 0u32
+        }
+    }
+
+    let has_online_leader = false
+    let leader_ready = false
+    let online_count: u32 = 0u32
+    let pending_count: u32 = 0u32
+    let max_phase = 0.0
+    let worst_ppm = 0.0
+
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].online { continue }
+        online_count += 1u32
+        if c.nodes[i].role == .Leader {
+            has_online_leader = true
+            if c.nodes[i].ready_for_barrier { leader_ready = true }
+        }
+        let abs_ph = std.f64.abs(c.nodes[i].phase_error_sec)
+        if abs_ph > max_phase { max_phase = abs_ph }
+        let abs_ppm = std.f64.abs(c.nodes[i].freq_drift_ppm)
+        if abs_ppm > worst_ppm { worst_ppm = abs_ppm }
+        if !c.nodes[i].ready_for_barrier { pending_count += 1u32 }
+    }
+
+    if online_count == 0u32 || (has_online_leader && !leader_ready) {
+        return GenlockBarrierResult {
+            locked: false
+            master_frame: c.master_frame
+            timecode: c.current_timecode()
+            max_phase_error_sec: max_phase
+            worst_drift_ppm: worst_ppm
+            resynced_nodes: 0u32
+            pending_nodes: pending_count
+        }
+    }
+
+    // Check frame alignment & dropped-frame resync policy across online nodes.
+    let resynced: u32 = 0u32
+    let blocking_pending: u32 = 0u32
+    let thresh = if c.pll.resync_threshold_frames == 0u64 { 1u64 } else { c.pll.resync_threshold_frames }
+
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].online { continue }
+        let frame_gap = if c.nodes[i].reported_frame >= c.master_frame {
+            c.nodes[i].reported_frame - c.master_frame
+        } else {
+            c.master_frame - c.nodes[i].reported_frame
+        }
+
+        if !c.nodes[i].ready_for_barrier {
+            c.nodes[i].missed_barriers = glk_sat_add_u32(c.nodes[i].missed_barriers, 1u32)
+            match c.pll.policy {
+                .SnapImmediate => {
+                    c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
+                    c.nodes[i].reported_frame = c.master_frame
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                    resynced += 1u32
+                }
+                .SlewPll => {
+                    if c.nodes[i].missed_barriers >= c.pll.max_barrier_wait_steps || frame_gap >= thresh {
+                        c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
+                        c.nodes[i].reported_frame = c.master_frame
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                        resynced += 1u32
+                    } else {
+                        blocking_pending += 1u32
+                    }
+                }
+                .HoldBarrier => {
+                    if c.barrier_wait_steps >= c.pll.max_barrier_wait_steps {
+                        // Break deadlock after timeout via deterministic recovery resync.
+                        c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, 1u64)
+                        c.nodes[i].reported_frame = c.master_frame
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                        resynced += 1u32
+                    } else {
+                        blocking_pending += 1u32
+                    }
+                }
+            }
+        } else if frame_gap >= thresh {
+            // Node checked in, but its frame index slipped beyond tolerance.
+            c.nodes[i].dropped_frames = glk_sat_add_u64(c.nodes[i].dropped_frames, frame_gap)
+            match c.pll.policy {
+                .SnapImmediate => {
+                    c.nodes[i].reported_frame = c.master_frame
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                    resynced += 1u32
+                }
+                .SlewPll => {
+                    // Snap coarse frame gap while preserving PLL frequency lock.
+                    c.nodes[i].reported_frame = c.master_frame
+                    c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                    resynced += 1u32
+                }
+                .HoldBarrier => {
+                    if c.barrier_wait_steps >= c.pll.max_barrier_wait_steps {
+                        c.nodes[i].reported_frame = c.master_frame
+                        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+                        resynced += 1u32
+                    } else {
+                        blocking_pending += 1u32
+                    }
+                }
+            }
+        }
+    }
+
+    if blocking_pending > 0u32 {
+        c.barrier_wait_steps = glk_sat_add_u32(c.barrier_wait_steps, 1u32)
+        return GenlockBarrierResult {
+            locked: false
+            master_frame: c.master_frame
+            timecode: c.current_timecode()
+            max_phase_error_sec: max_phase
+            worst_drift_ppm: worst_ppm
+            resynced_nodes: resynced
+            pending_nodes: blocking_pending
+        }
+    }
+
+    // Barrier locked: advance saturating monotonic master frame & reset ready latches.
+    c.master_frame = glk_sat_add_u64(c.master_frame, 1u64)
+    c.master_time_sec = c.master_frame.to_f64() * c.rate.frame_duration_sec()
+    c.barrier_wait_steps = 0u32
+    for i in 0u64..c.nodes.len() {
+        c.nodes[i].ready_for_barrier = false
+    }
+
+    GenlockBarrierResult {
+        locked: true
+        master_frame: c.master_frame
+        timecode: c.current_timecode()
+        max_phase_error_sec: max_phase
+        worst_drift_ppm: worst_ppm
+        resynced_nodes: resynced
+        pending_nodes: 0u32
+    }
+}
+
+/// Immediately snaps all online followers to `c.master_frame` and clears accumulated phase error.
+@deterministic
+pub fn GenlockCluster.force_resync_all(mut c: GenlockCluster) {
+    if c.is_dormant() { return }
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].online { continue }
+        c.nodes[i].reported_frame = c.master_frame
+        c.nodes[i].phase_error_sec = 0.0
+        c.nodes[i].smoothed_phase_sec = 0.0
+        c.nodes[i].missed_barriers = 0u32
+        c.nodes[i].resync_count = glk_sat_add_u64(c.nodes[i].resync_count, 1u64)
+    }
+    c.barrier_wait_steps = 0u32
+}
+
+// ============================================================================
+// 3. Canonical Binary Snapshot / Restore / Digest (`GLK1`, Bounds-Checked)
+// ============================================================================
+
+@deterministic
+priv fn glk_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn glk_put_u64(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+@deterministic
+priv fn glk_put_f64(mut out: Vec<u8>, v: f64) {
+    glk_put_u64(mut out, std.f64.to_bits(v))
+}
+
+@deterministic
+priv fn glk_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    glk_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+@deterministic
+priv fn glk_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("GLK1 truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+@deterministic
+priv fn glk_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("GLK1 truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+@deterministic
+priv fn glk_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = glk_get_u32(bs, mut off)?.to_u64()
+    let hi = glk_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+@deterministic
+priv fn glk_get_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    let v = std.f64.from_bits(glk_get_u64(bs, mut off)?)
+    if !std.f64.is_finite(v) { fail cin_err("GLK1 non-finite f64") }
+    v
+}
+
+@deterministic
+priv fn glk_get_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    let len = glk_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len == 0u64 || len > GENLOCK_MAX_NODE_ID_BYTES || len > rem {
+        fail cin_err("GLK1 node_id length must be 1..=1024 and fit in remaining bytes")
+    }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+/// Encodes `GenlockCluster` deterministically into `GLK1` binary format.
+@deterministic
+pub fn GenlockCluster.encode_snapshot(c: GenlockCluster, mut out: Vec<u8>) {
+    for i in 0u64..4u64 { out.push(GENLOCK_SNAP_MAGIC[i]) }
+    out.push(GENLOCK_SNAP_VERSION)
+    out.push(if c.enabled { 1u8 } else { 0u8 })
+    out.push(c.rate.to_u8())
+    out.push(c.start_timecode.hours)
+    out.push(c.start_timecode.minutes)
+    out.push(c.start_timecode.seconds)
+    out.push(c.start_timecode.frames)
+    glk_put_u64(mut out, c.master_frame)
+    glk_put_f64(mut out, c.master_time_sec)
+    glk_put_u32(mut out, c.barrier_wait_steps)
+    glk_put_f64(mut out, c.pll.kp)
+    glk_put_f64(mut out, c.pll.ki)
+    glk_put_f64(mut out, c.pll.max_drift_ppm)
+    glk_put_u64(mut out, c.pll.resync_threshold_frames)
+    glk_put_u32(mut out, c.pll.max_barrier_wait_steps)
+    out.push(c.pll.policy.to_u8())
+    glk_put_u32(mut out, c.nodes.len().to_u32())
+    for i in 0u64..c.nodes.len() {
+        let n = c.nodes[i]
+        glk_put_str(mut out, n.node_id)
+        out.push(n.role.to_u8())
+        glk_put_u64(mut out, n.reported_frame)
+        let flags: u8 = (if n.ready_for_barrier { 1u8 } else { 0u8 })
+            | (if n.has_clock_sample { 2u8 } else { 0u8 })
+            | (if n.online { 4u8 } else { 0u8 })
+        out.push(flags)
+        glk_put_f64(mut out, n.local_clock_sec)
+        glk_put_f64(mut out, n.prev_clock_sec)
+        glk_put_f64(mut out, n.prev_master_sec)
+        glk_put_f64(mut out, n.phase_error_sec)
+        glk_put_f64(mut out, n.smoothed_phase_sec)
+        glk_put_f64(mut out, n.pll_integrator_ppm)
+        glk_put_f64(mut out, n.freq_drift_ppm)
+        glk_put_u64(mut out, n.dropped_frames)
+        glk_put_u64(mut out, n.resync_count)
+        glk_put_u32(mut out, n.missed_barriers)
+    }
+}
+
+/// Bounds-checked `GLK1` decoder (validates node count against remaining bytes BEFORE allocation).
+@deterministic
+pub fn GenlockCluster.decode_snapshot(bs: [u8], mut off: u64) -> GenlockCluster fails { CinemaError } {
+    if off + 5u64 > bs.len() { fail cin_err("GLK1 buffer too short") }
+    for i in 0u64..4u64 {
+        if bs[off + i] != GENLOCK_SNAP_MAGIC[i] { fail cin_err("invalid GLK1 magic") }
+    }
+    off += 4u64
+    let ver = glk_get_u8(bs, mut off)?
+    if ver != GENLOCK_SNAP_VERSION { fail cin_err("unsupported GLK1 version") }
+    let enabled = glk_get_u8(bs, mut off)? != 0u8
+    let rate = SmpteFrameRate.from_u8(glk_get_u8(bs, mut off)?)?
+    let tc_h = glk_get_u8(bs, mut off)?
+    let tc_m = glk_get_u8(bs, mut off)?
+    let tc_s = glk_get_u8(bs, mut off)?
+    let tc_f = glk_get_u8(bs, mut off)?
+    let start_tc = SmpteTimecode.new(tc_h, tc_m, tc_s, tc_f, rate)?
+    let master_frame = glk_get_u64(bs, mut off)?
+    let master_time_sec = glk_get_f64(bs, mut off)?
+    let barrier_wait_steps = glk_get_u32(bs, mut off)?
+    let kp = glk_get_f64(bs, mut off)?
+    let ki = glk_get_f64(bs, mut off)?
+    let max_drift_ppm = glk_get_f64(bs, mut off)?
+    let resync_threshold_frames = glk_get_u64(bs, mut off)?
+    let max_barrier_wait_steps = glk_get_u32(bs, mut off)?
+    let policy = GenlockResyncPolicy.from_u8(glk_get_u8(bs, mut off)?)?
+
+    // Minimum bytes per node: 4 (id len) + 1 (min 1B id) + 1 (role) + 8 + 1 + 7*8 + 2*8 + 4 = 91 bytes
+    let node_count = glk_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if node_count > GENLOCK_MAX_NODES || node_count > rem / 91u64 {
+        fail cin_err("GLK1 node_count exceeds limit or remaining payload bytes")
+    }
+    let seen_ids = Vec.with_capacity<str>(node_count)
+    let nodes = Vec.with_capacity<GenlockNodeState>(node_count)
+    for _ in 0u64..node_count {
+        let node_id = glk_get_str(bs, mut off)?
+        seen_ids.push(node_id.clone())
+        let role = GenlockRole.from_u8(glk_get_u8(bs, mut off)?)?
+        let reported_frame = glk_get_u64(bs, mut off)?
+        let flags = glk_get_u8(bs, mut off)?
+        let local_clock_sec = glk_get_f64(bs, mut off)?
+        let prev_clock_sec = glk_get_f64(bs, mut off)?
+        let prev_master_sec = glk_get_f64(bs, mut off)?
+        let phase_error_sec = glk_get_f64(bs, mut off)?
+        let smoothed_phase_sec = glk_get_f64(bs, mut off)?
+        let pll_integrator_ppm = glk_get_f64(bs, mut off)?
+        let freq_drift_ppm = glk_get_f64(bs, mut off)?
+        let dropped_frames = glk_get_u64(bs, mut off)?
+        let resync_count = glk_get_u64(bs, mut off)?
+        let missed_barriers = glk_get_u32(bs, mut off)?
+        nodes.push(GenlockNodeState {
+            node_id: move node_id
+            role
+            reported_frame
+            ready_for_barrier: (flags & 1u8) != 0u8
+            has_clock_sample: (flags & 2u8) != 0u8
+            local_clock_sec
+            prev_clock_sec
+            prev_master_sec
+            phase_error_sec
+            smoothed_phase_sec
+            pll_integrator_ppm
+            freq_drift_ppm
+            dropped_frames
+            resync_count
+            online: (flags & 4u8) != 0u8
+            missed_barriers
+        })
+    }
+    if seen_ids.len() > 1u64 {
+        pe_codec.sort_strings(mut seen_ids)
+        for si in 1u64..seen_ids.len() {
+            if seen_ids[si] == seen_ids[si - 1u64] {
+                fail cin_err("GLK1 duplicate node_id")
+            }
+        }
+    }
+
+    GenlockCluster {
+        enabled
+        rate
+        start_timecode: start_tc
+        master_frame
+        master_time_sec
+        barrier_wait_steps
+        pll: GenlockPllConfig {
+            kp
+            ki
+            max_drift_ppm
+            resync_threshold_frames
+            max_barrier_wait_steps
+            policy
+        }
+        nodes: move nodes
+    }
+}
+
+/// Deterministic 64-char hex BLAKE3 digest of `GenlockCluster` state.
+@deterministic
+pub fn GenlockCluster.digest(c: GenlockCluster) -> str {
+    let buf = Vec.with_capacity<u8>(128u64)
+    c.encode_snapshot(mut buf)
+    pe_codec.digest(buf.view_of())
+}

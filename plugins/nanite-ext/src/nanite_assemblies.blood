@@ -12,7 +12,7 @@
 ///    - `nanite_skinned_cluster_cull` performs dynamic union-OBB frustum + Hi-Z + LOD culling.
 ///    - `nanite_skinned_sw_raster` skins & single-pass SW-rasterizes surviving clusters straight
 ///      into the VisBuffer (`vis_depth` + `vis_payload`).
-namespace pe_render
+namespace pe_nanite_ext
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -144,7 +144,7 @@ pub struct VisibleClusterGpu {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct AssemblyCullConfigGpu {
-    pub view_proj: Mat4Gpu
+    pub view_proj: pe_render.Mat4Gpu
     pub screen_focal: simd<f32, 4> // (width, height, focal_px, near_plane)
     pub hiz_info: simd<f32, 4>     // (hiz_w, hiz_h, hiz_max_mip, hiz_bias)
     pub counts: simd<u32, 4>       // (root_count, node_count, part_count, max_visible)
@@ -169,7 +169,7 @@ pub fn AssemblyCullConfigGpu.make(
 ) -> AssemblyCullConfigGpu {
     let max_mip = if hiz_mips > 0u32 { (hiz_mips - 1u32).to_f32() } else { 0.0f32 }
     AssemblyCullConfigGpu {
-        view_proj: Mat4Gpu.from_mat4(view_proj)
+        view_proj: pe_render.Mat4Gpu.from_mat4(view_proj)
         screen_focal: f32x4(width.to_f32(), height.to_f32(), pe_math.f32_max(focal_px, 1.0f32), pe_math.f32_max(near_plane, 1.0e-4f32))
         hiz_info: f32x4(hiz_w.to_f32(), hiz_h.to_f32(), max_mip, hiz_bias)
         counts: u32x4(root_count, node_count, part_count, max_visible)
@@ -843,14 +843,14 @@ pub fn NaniteAssemblyStage.visible_clusters_buffer(s: view NaniteAssemblyStage) 
 
 pub fn NaniteAssemblyStage.upload_dag(
     mut s: NaniteAssemblyStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     parts: [AssemblyPartDesc],
     nodes: [AssemblyNodeInstance],
     roots: [AssemblyRootInstance],
     part_verts: [TessCoarseVertGpu],
     part_indices: [u32],
     max_visible: u32,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     if parts.is_empty() || nodes.is_empty() || roots.is_empty() {
         s.part_count = 0u32
         s.node_count = 0u32
@@ -909,22 +909,20 @@ pub fn NaniteAssemblyStage.upload_dag(
     k.dev.queue_write_buffer(g.nodes_buf, 0u32, std.pod.slice_to_bytes<AssemblyNodeInstance>(nodes).view_of())?
     k.dev.queue_write_buffer(g.roots_buf, 0u32, std.pod.slice_to_bytes<AssemblyRootInstance>(roots).view_of())?
     k.dev.queue_write_buffer(g.part_verts_buf, 0u32, std.pod.slice_to_bytes<TessCoarseVertGpu>(part_verts).view_of())?
-    let ipod = Vec.with_capacity<VisBinWordGpu>(part_indices.len())
-    for i in 0u64..part_indices.len() { ipod.push(VisBinWordGpu { word: part_indices[i] }) }
-    k.dev.queue_write_buffer(g.part_indices_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(ipod))?
+    let ipod = Vec.with_capacity<pe_render.VisBinWordGpu>(part_indices.len())
+    for i in 0u64..part_indices.len() { ipod.push(pe_render.VisBinWordGpu { word: part_indices[i] }) }
+    k.dev.queue_write_buffer(g.part_indices_buf, 0u32, std.pod.vec_as_bytes<pe_render.VisBinWordGpu>(ipod))?
     s.part_count = parts.len().to_u32()
     s.node_count = nodes.len().to_u32()
     s.root_count = roots.len().to_u32()
     s.max_visible = mv_cap
 }
 
-/// Runs GPU workgroup cull+expand (`nanite_assembly_cull_expand`) followed by tear-free 2-pass SW
-/// rasterization (`nanite_assembly_sw_raster_depth` -> `nanite_assembly_sw_raster_payload`)
-/// directly into `(vis_depth, vis_payload)`.
-pub fn NaniteAssemblyStage.encode_cull_and_raster(
+/// Uploads per-frame assembly cull uniforms, resets counters, and caches bind groups for
+/// `(hiz_view, vis_depth, vis_payload)` so `encode_cull_and_raster_prepared` needs no device access.
+pub fn NaniteAssemblyStage.prepare_cull_and_raster(
     mut s: NaniteAssemblyStage,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
+    mut k: pe_render.Keeper,
     cfg: AssemblyCullConfigGpu,
     hiz_view: pe_gpu_abi.ImageView,
     vis_depth: pe_gpu_abi.Buffer,
@@ -936,13 +934,13 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
     if g.cull_bg is .None || g.bound_hiz_id != hiz_view.id {
         if g.cull_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         let bg = k.dev.create_bind_group(g.cull_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(1u32, g.parts_buf),
-            whole(2u32, g.nodes_buf),
-            whole(3u32, g.roots_buf),
-            whole(4u32, g.visible_buf),
-            whole(5u32, g.stats_buf),
-            view(6u32, hiz_view),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(1u32, g.parts_buf),
+            pe_render.whole(2u32, g.nodes_buf),
+            pe_render.whole(3u32, g.roots_buf),
+            pe_render.whole(4u32, g.visible_buf),
+            pe_render.whole(5u32, g.stats_buf),
+            pe_render.view(6u32, hiz_view),
         ])?
         g.cull_bg = .Some(bg)
         g.bound_hiz_id = hiz_view.id
@@ -954,21 +952,21 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
         if g.raster_depth_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         if g.raster_payload_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         let dbg = k.dev.create_bind_group(g.raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(4u32, g.visible_buf),
-            whole(5u32, g.stats_buf),
-            whole(7u32, g.part_verts_buf),
-            whole(8u32, g.part_indices_buf),
-            whole(9u32, vis_depth),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(4u32, g.visible_buf),
+            pe_render.whole(5u32, g.stats_buf),
+            pe_render.whole(7u32, g.part_verts_buf),
+            pe_render.whole(8u32, g.part_indices_buf),
+            pe_render.whole(9u32, vis_depth),
         ])?
         let pbg = k.dev.create_bind_group(g.raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(4u32, g.visible_buf),
-            whole(5u32, g.stats_buf),
-            whole(7u32, g.part_verts_buf),
-            whole(8u32, g.part_indices_buf),
-            whole(9u32, vis_depth),
-            whole(10u32, vis_payload),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(4u32, g.visible_buf),
+            pe_render.whole(5u32, g.stats_buf),
+            pe_render.whole(7u32, g.part_verts_buf),
+            pe_render.whole(8u32, g.part_indices_buf),
+            pe_render.whole(9u32, vis_depth),
+            pe_render.whole(10u32, vis_payload),
         ])?
         g.raster_depth_bg = .Some(dbg)
         g.raster_payload_bg = .Some(pbg)
@@ -980,36 +978,60 @@ pub fn NaniteAssemblyStage.encode_cull_and_raster(
     k.dev.queue_write_buffer(g.cfg_buf, 0u32, cfg_bytes.view_of())?
     let z_st: Vec<AssemblyCullStatsGpu> = [AssemblyCullStatsGpu.zero()]
     k.dev.queue_write_buffer(g.stats_buf, 0u32, std.pod.vec_as_bytes<AssemblyCullStatsGpu>(z_st))?
+    s.gpu = .Some(g)
+}
 
-    let cull_wg = std.num.min(s.root_count, VIS_RASTER_WORKGROUPS)
-    let rast_wg = std.num.min(s.max_visible, VIS_RASTER_WORKGROUPS)
+/// Records the prepared assembly cull+expand and tear-free 2-pass SW raster passes (pure encoder).
+pub fn NaniteAssemblyStage.encode_cull_and_raster_prepared(
+    s: view NaniteAssemblyStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if s.root_count == 0u32 { return }
+    let .Some(g) = s.gpu else { return }
+    let cull_wg = std.num.min(s.root_count, pe_render.VIS_RASTER_WORKGROUPS)
+    let rast_wg = std.num.min(s.max_visible, pe_render.VIS_RASTER_WORKGROUPS)
     if g.cull_bg is .Some(cbg) {
-        run_over(mut enc, "nanite_assembly_cull_expand", g.cull_pipe, cbg, cull_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_assembly_cull_expand", g.cull_pipe, cbg, cull_wg, 1u32)
     }
     if g.raster_depth_bg is .Some(dbg) {
-        run_over(mut enc, "nanite_assembly_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_assembly_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
     }
     if g.raster_payload_bg is .Some(pbg) {
-        run_over(mut enc, "nanite_assembly_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_assembly_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
     }
-    s.gpu = .Some(g)
+}
+
+/// Runs GPU workgroup cull+expand (`nanite_assembly_cull_expand`) followed by tear-free 2-pass SW
+/// rasterization (`nanite_assembly_sw_raster_depth` -> `nanite_assembly_sw_raster_payload`)
+/// directly into `(vis_depth, vis_payload)`.
+pub fn NaniteAssemblyStage.encode_cull_and_raster(
+    mut s: NaniteAssemblyStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: AssemblyCullConfigGpu,
+    hiz_view: pe_gpu_abi.ImageView,
+    vis_depth: pe_gpu_abi.Buffer,
+    vis_payload: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    s.prepare_cull_and_raster(mut k, cfg, hiz_view, vis_depth, vis_payload)?
+    s.encode_cull_and_raster_prepared(mut enc)
 }
 
 /// Runs Nanite Assembly cull+expand + tear-free 2-pass SW raster straight into `ModelVisibility`'s
 /// live `(vis_depth, vis_payload)` buffers (`0` leaks).
 pub fn NaniteAssemblyStage.encode_cull_and_raster_into_vis(
     mut s: NaniteAssemblyStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     cfg: AssemblyCullConfigGpu,
     hiz_view: pe_gpu_abi.ImageView,
-    vis: view ModelVisibility,
+    vis: view pe_render.ModelVisibility,
 ) fails { pe_gpu_abi.AbiError } {
     let (vd, vp) = vis.vis_buffers()
     s.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, vd, vp)?
 }
 
-pub fn NaniteAssemblyStage.leave(mut s: NaniteAssemblyStage, mut k: Keeper) {
+pub fn NaniteAssemblyStage.leave(mut s: NaniteAssemblyStage, mut k: pe_render.Keeper) {
     if s.gpu is .Some(g) {
         if g.cull_bg is .Some(bg) { k.let_go([bg.lease]) }
         if g.raster_depth_bg is .Some(bg) { k.let_go([bg.lease]) }
@@ -1122,7 +1144,7 @@ pub struct VisibleSkinnedClusterGpu {
 @gpu_layout(std140)
 @derive(abi.C, abi.Wgsl)
 pub struct SkinnedCullConfigGpu {
-    pub view_proj: Mat4Gpu
+    pub view_proj: pe_render.Mat4Gpu
     pub screen_focal: simd<f32, 4> // (width, height, focal_px, near_plane)
     pub hiz_info: simd<f32, 4>     // (hiz_w, hiz_h, hiz_max_mip, hiz_bias)
     pub counts: simd<u32, 4>       // (cluster_count, max_visible, enable_frustum, enable_hiz)
@@ -1145,7 +1167,7 @@ pub fn SkinnedCullConfigGpu.make(
 ) -> SkinnedCullConfigGpu {
     let max_mip = if hiz_mips > 0u32 { (hiz_mips - 1u32).to_f32() } else { 0.0f32 }
     SkinnedCullConfigGpu {
-        view_proj: Mat4Gpu.from_mat4(view_proj)
+        view_proj: pe_render.Mat4Gpu.from_mat4(view_proj)
         screen_focal: f32x4(width.to_f32(), height.to_f32(), pe_math.f32_max(focal_px, 1.0f32), pe_math.f32_max(near_plane, 1.0e-4f32))
         hiz_info: f32x4(hiz_w.to_f32(), hiz_h.to_f32(), max_mip, hiz_bias)
         counts: u32x4(cluster_count, max_visible, cull_flags & 1u32, (cull_flags >> 1u32) & 1u32)
@@ -1181,7 +1203,7 @@ pub fn SkinnedCullStatsGpu.zero() -> SkinnedCullStatsGpu {
 @deterministic
 pub fn skinned_cluster_posed_aabb_cpu(
     bound: SkinnedClusterBoundGpu,
-    dq_palette: [SkinDqJointGpu],
+    dq_palette: [pe_render.SkinDqJointGpu],
 ) -> (pe_math.Vec3, pe_math.Vec3) {
     let c_arr = std.simd.f32x4.to_array(bound.rest_center_err)
     let e_arr = std.simd.f32x4.to_array(bound.rest_extents_lod)
@@ -1198,8 +1220,8 @@ pub fn skinned_cluster_posed_aabb_cpu(
         if bw[b] <= 0.0f32 { continue }
         let j_idx = (base + bi[b]).to_u64()
         if j_idx >= dq_palette.len() { continue }
-        let dq = DualQuatGpu { real: dq_palette[j_idx].cur_real, dual: dq_palette[j_idx].cur_dual }
-        let m = DualQuatGpu.to_mat4(dq)
+        let dq = pe_render.DualQuatGpu { real: dq_palette[j_idx].cur_real, dual: dq_palette[j_idx].cur_dual }
+        let m = pe_render.DualQuatGpu.to_mat4(dq)
         let center4 = m.mul_vec4(pe_math.vec4(rest_c.x, rest_c.y, rest_c.z, 1.0f32))
         let center = center4.truncate()
         let ex = std.f32.abs(m.x_axis.x) * rest_e.x + std.f32.abs(m.y_axis.x) * rest_e.y + std.f32.abs(m.z_axis.x) * rest_e.z
@@ -1802,12 +1824,12 @@ pub fn NaniteSkinnedStage.visible_clusters_buffer(s: view NaniteSkinnedStage) ->
 
 pub fn NaniteSkinnedStage.upload_mesh(
     mut s: NaniteSkinnedStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     bounds: [SkinnedClusterBoundGpu],
     verts: [SkinnedClusterVertGpu],
     indices: [u32],
     max_joints: u32,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     if bounds.is_empty() || verts.is_empty() || indices.is_empty() {
         s.cluster_count = 0u32
         return
@@ -1825,7 +1847,7 @@ pub fn NaniteSkinnedStage.upload_mesh(
         s.leave(mut k)
         let cfg_b = std.Pod.pod_size<SkinnedCullConfigGpu>()
         let b_b = mc.to_u64() * std.Pod.pod_size<SkinnedClusterBoundGpu>()
-        let dq_b = mj.to_u64() * std.Pod.pod_size<SkinDqJointGpu>()
+        let dq_b = mj.to_u64() * std.Pod.pod_size<pe_render.SkinDqJointGpu>()
         let vis_b = mc.to_u64() * std.Pod.pod_size<VisibleSkinnedClusterGpu>()
         let st_b = std.Pod.pod_size<SkinnedCullStatsGpu>()
         let v_b = mv.to_u64() * std.Pod.pod_size<SkinnedClusterVertGpu>()
@@ -1857,33 +1879,32 @@ pub fn NaniteSkinnedStage.upload_mesh(
     let .Some(g) = s.gpu else { return }
     k.dev.queue_write_buffer(g.bounds_buf, 0u32, std.pod.slice_to_bytes<SkinnedClusterBoundGpu>(bounds).view_of())?
     k.dev.queue_write_buffer(g.verts_buf, 0u32, std.pod.slice_to_bytes<SkinnedClusterVertGpu>(verts).view_of())?
-    let ipod = Vec.with_capacity<VisBinWordGpu>(indices.len())
-    for i in 0u64..indices.len() { ipod.push(VisBinWordGpu { word: indices[i] }) }
-    k.dev.queue_write_buffer(g.indices_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(ipod))?
+    let ipod = Vec.with_capacity<pe_render.VisBinWordGpu>(indices.len())
+    for i in 0u64..indices.len() { ipod.push(pe_render.VisBinWordGpu { word: indices[i] }) }
+    k.dev.queue_write_buffer(g.indices_buf, 0u32, std.pod.vec_as_bytes<pe_render.VisBinWordGpu>(ipod))?
     s.cluster_count = bounds.len().to_u32()
 }
 
 /// Uploads live compact 64-byte `SkinDqJointGpu` joint palette (50% VRAM vs 128 B 4x4 LBS).
 pub fn NaniteSkinnedStage.update_dq_palette(
     mut s: NaniteSkinnedStage,
-    mut k: Keeper,
-    dq_joints: [SkinDqJointGpu],
+    mut k: pe_render.Keeper,
+    dq_joints: [pe_render.SkinDqJointGpu],
 ) -> u64 fails { pe_gpu_abi.AbiError } {
     if dq_joints.is_empty() { return 0u64 }
     let .Some(g) = s.gpu else { return 0u64 }
     let n = std.num.min(dq_joints.len(), g.max_joints.to_u64())
-    let bytes = std.pod.slice_to_bytes<SkinDqJointGpu>(dq_joints[0u64..n])
+    let bytes = std.pod.slice_to_bytes<pe_render.SkinDqJointGpu>(dq_joints[0u64..n])
     k.dev.queue_write_buffer(g.dq_joints_buf, 0u32, bytes.view_of())?
     s.joint_count = n.to_u32()
     bytes.len()
 }
 
-/// Runs live DQ dynamic-bound cull (`nanite_skinned_cluster_cull`) + tear-free 2-pass DQ SW raster
-/// (`nanite_skinned_sw_raster_depth` -> `nanite_skinned_sw_raster_payload`) directly into `(vis_depth, vis_payload)`.
-pub fn NaniteSkinnedStage.encode_cull_and_raster(
+/// Uploads per-frame skinned cull uniforms, resets counters, and caches bind groups for
+/// `(hiz_view, vis_depth, vis_payload)` so `encode_cull_and_raster_prepared` needs no device access.
+pub fn NaniteSkinnedStage.prepare_cull_and_raster(
     mut s: NaniteSkinnedStage,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
+    mut k: pe_render.Keeper,
     cfg: SkinnedCullConfigGpu,
     hiz_view: pe_gpu_abi.ImageView,
     vis_depth: pe_gpu_abi.Buffer,
@@ -1895,12 +1916,12 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
     if g.cull_bg is .None || g.bound_hiz_id != hiz_view.id {
         if g.cull_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         let bg = k.dev.create_bind_group(g.cull_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(1u32, g.bounds_buf),
-            whole(2u32, g.dq_joints_buf),
-            whole(3u32, g.visible_buf),
-            whole(4u32, g.stats_buf),
-            view(5u32, hiz_view),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(1u32, g.bounds_buf),
+            pe_render.whole(2u32, g.dq_joints_buf),
+            pe_render.whole(3u32, g.visible_buf),
+            pe_render.whole(4u32, g.stats_buf),
+            pe_render.view(5u32, hiz_view),
         ])?
         g.cull_bg = .Some(bg)
         g.bound_hiz_id = hiz_view.id
@@ -1912,23 +1933,23 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
         if g.raster_depth_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         if g.raster_payload_bg is .Some(old_bg) { k.let_go([old_bg.lease]) }
         let dbg = k.dev.create_bind_group(g.raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(2u32, g.dq_joints_buf),
-            whole(3u32, g.visible_buf),
-            whole(4u32, g.stats_buf),
-            whole(6u32, g.verts_buf),
-            whole(7u32, g.indices_buf),
-            whole(8u32, vis_depth),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(2u32, g.dq_joints_buf),
+            pe_render.whole(3u32, g.visible_buf),
+            pe_render.whole(4u32, g.stats_buf),
+            pe_render.whole(6u32, g.verts_buf),
+            pe_render.whole(7u32, g.indices_buf),
+            pe_render.whole(8u32, vis_depth),
         ])?
         let pbg = k.dev.create_bind_group(g.raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, g.cfg_buf),
-            whole(2u32, g.dq_joints_buf),
-            whole(3u32, g.visible_buf),
-            whole(4u32, g.stats_buf),
-            whole(6u32, g.verts_buf),
-            whole(7u32, g.indices_buf),
-            whole(8u32, vis_depth),
-            whole(9u32, vis_payload),
+            pe_render.whole(0u32, g.cfg_buf),
+            pe_render.whole(2u32, g.dq_joints_buf),
+            pe_render.whole(3u32, g.visible_buf),
+            pe_render.whole(4u32, g.stats_buf),
+            pe_render.whole(6u32, g.verts_buf),
+            pe_render.whole(7u32, g.indices_buf),
+            pe_render.whole(8u32, vis_depth),
+            pe_render.whole(9u32, vis_payload),
         ])?
         g.raster_depth_bg = .Some(dbg)
         g.raster_payload_bg = .Some(pbg)
@@ -1940,36 +1961,59 @@ pub fn NaniteSkinnedStage.encode_cull_and_raster(
     k.dev.queue_write_buffer(g.cfg_buf, 0u32, cfg_bytes.view_of())?
     let z_st: Vec<SkinnedCullStatsGpu> = [SkinnedCullStatsGpu.zero()]
     k.dev.queue_write_buffer(g.stats_buf, 0u32, std.pod.vec_as_bytes<SkinnedCullStatsGpu>(z_st))?
+    s.gpu = .Some(g)
+}
 
+/// Records the prepared skinned DQ cull and tear-free 2-pass SW raster passes (pure encoder).
+pub fn NaniteSkinnedStage.encode_cull_and_raster_prepared(
+    s: view NaniteSkinnedStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if s.cluster_count == 0u32 { return }
+    let .Some(g) = s.gpu else { return }
     let cull_wg = (s.cluster_count + 63u32) / 64u32
-    let rast_wg = std.num.min(s.cluster_count, VIS_RASTER_WORKGROUPS)
+    let rast_wg = std.num.min(s.cluster_count, pe_render.VIS_RASTER_WORKGROUPS)
     if g.cull_bg is .Some(cbg) {
-        run_over(mut enc, "nanite_skinned_cluster_cull", g.cull_pipe, cbg, cull_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_skinned_cluster_cull", g.cull_pipe, cbg, cull_wg, 1u32)
     }
     if g.raster_depth_bg is .Some(dbg) {
-        run_over(mut enc, "nanite_skinned_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_skinned_sw_raster_depth", g.raster_depth_pipe, dbg, rast_wg, 1u32)
     }
     if g.raster_payload_bg is .Some(pbg) {
-        run_over(mut enc, "nanite_skinned_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
+        nanite_run_over(mut enc, "nanite_skinned_sw_raster_payload", g.raster_payload_pipe, pbg, rast_wg, 1u32)
     }
-    s.gpu = .Some(g)
+}
+
+/// Runs live DQ dynamic-bound cull (`nanite_skinned_cluster_cull`) + tear-free 2-pass DQ SW raster
+/// (`nanite_skinned_sw_raster_depth` -> `nanite_skinned_sw_raster_payload`) directly into `(vis_depth, vis_payload)`.
+pub fn NaniteSkinnedStage.encode_cull_and_raster(
+    mut s: NaniteSkinnedStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cfg: SkinnedCullConfigGpu,
+    hiz_view: pe_gpu_abi.ImageView,
+    vis_depth: pe_gpu_abi.Buffer,
+    vis_payload: pe_gpu_abi.Buffer,
+) fails { pe_gpu_abi.AbiError } {
+    s.prepare_cull_and_raster(mut k, cfg, hiz_view, vis_depth, vis_payload)?
+    s.encode_cull_and_raster_prepared(mut enc)
 }
 
 /// Runs Nanite Skinned DQ cull + tear-free 2-pass SW raster straight into `ModelVisibility`'s
 /// live `(vis_depth, vis_payload)` buffers (`0` leaks).
 pub fn NaniteSkinnedStage.encode_cull_and_raster_into_vis(
     mut s: NaniteSkinnedStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     cfg: SkinnedCullConfigGpu,
     hiz_view: pe_gpu_abi.ImageView,
-    vis: view ModelVisibility,
+    vis: view pe_render.ModelVisibility,
 ) fails { pe_gpu_abi.AbiError } {
     let (vd, vp) = vis.vis_buffers()
     s.encode_cull_and_raster(mut k, mut enc, cfg, hiz_view, vd, vp)?
 }
 
-pub fn NaniteSkinnedStage.leave(mut s: NaniteSkinnedStage, mut k: Keeper) {
+pub fn NaniteSkinnedStage.leave(mut s: NaniteSkinnedStage, mut k: pe_render.Keeper) {
     if s.gpu is .Some(g) {
         if g.cull_bg is .Some(bg) { k.let_go([bg.lease]) }
         if g.raster_depth_bg is .Some(bg) { k.let_go([bg.lease]) }

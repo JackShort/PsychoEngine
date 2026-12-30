@@ -1,0 +1,1745 @@
+/// Wave W16-1 Comprehensive Verification & Adversarial Hardening Suite for the
+/// EOS-Equivalent Online Subsystem in `plugins/network`:
+/// 1. Multi-provider `AccountId` (all 9 platforms), cross-play `IdentityGraph` linking/merge,
+///    HS256 JWT validation (`alg: none` rejection, bounds checks, key rotation, expiry, replay
+///    guard), rate-limited `TokenRefreshMachine` + reuse detection, and RBAC scopes.
+/// 2. Exact Mark Glickman Glicko-2 reference paper verification (`< 0.05` rating accuracy),
+///    inactivity RD inflation, NaN/Inf/extreme outlier hardening, and team match updates.
+/// 3. Party-preserving balanced `MatchmakingQueue` (`party_splits == 0`), regional ping matrix,
+///    expanding search windows, blocklist isolation, and backfill.
+/// 4. Bidirectional friends, rich presence, blocklist propagation, typed stats (`Sum`/`Max`/`Min`/
+///    `Latest`), and multi-condition incremental achievements.
+/// 5. Cloud saves 3-way conflict detection (`Clean`/`FastForward`/`Conflict`), all 5 resolution
+///    policies, and adversarial `CLSV` OOM/corruption rejection.
+/// 6. Server-authoritative Anti-Cheat validator (0 false positives on lag-compensated valid play,
+///    accurate detection of speed-hack, teleport, rapid-fire, cooldown, and economy attacks).
+/// 7. Idempotent durable/consumable `EntitlementLedger` (double-spend, replay, parameter tamper,
+///    and canonical chained BLAKE3 digest verification).
+/// 8. O(1) zero-cost dormancy, `std.Cow` rollback safety, and baseline `PENT` / 27-command parity.
+namespace pe_network
+
+priv fn mk_pings(pairs: [(str, u32)]) -> pe_codec.SortedMap<u32> {
+    let m = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..pairs.len() {
+        let (reg, ms) = pairs[i]
+        let _ = m.insert(reg.clone(), ms)
+    }
+    m
+}
+
+priv fn mk_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    push_bytes(mut out, src)
+    out
+}
+
+// ============================================================================
+// Test 1: Auth, Cross-Play Identity Graph, HS256 JWT, Replay, Refresh & RBAC
+// ============================================================================
+
+test "w16_online_identity_crossplay_jwt_replay_refresh_and_rbac" {
+    let graph = IdentityGraph.new(1337u32)
+    assert graph.is_empty()
+
+    // 1. Exercise all 9 PlatformKind variants & canonical key roundtrip
+    let all_plats: [PlatformKind; 9] = [
+        .Native, .Steam, .Epic, .PlayStation, .Xbox, .Nintendo, .Apple, .Google, .WebOAuth
+    ]
+    for i in 0u64..9u64 {
+        let p = all_plats[i]
+        assert PlatformKind.from_u8(p.to_u8()) == .Some(p)
+        assert PlatformKind.parse(p.as_str())? == p
+        let acc = AccountId.new(p, "user_${i}")?
+        let parsed = AccountId.parse_canonical(acc.canonical_key())?
+        assert parsed == acc
+    }
+    // Reject injection / delimiter / empty external IDs
+    assert (try AccountId.new(.Steam, "")).is_err()
+    assert (try AccountId.new(.Steam, "bad:colon")).is_err()
+    assert (try AccountId.new(.Steam, "bad space")).is_err()
+    assert (try AccountId.new(.Steam, "bad\"quote")).is_err()
+
+    // 2. Cross-play linking, anti-hijack, anti-orphan, and atomic PUID merge
+    let steam_a = AccountId.new(.Steam, "76561198000000001")?
+    let psn_a = AccountId.new(.PlayStation, "psn_alice_99")?
+    let xbox_a = AccountId.new(.Xbox, "xuid_alice_01")?
+    let epic_b = AccountId.new(.Epic, "epic_bob_42")?
+    let steam_other = AccountId.new(.Steam, "76561198000000002")?
+
+    let puid_a = graph.register_or_get(steam_a, "Alice", 1000u64)?
+    assert graph.register_or_get(steam_a, "AliceDup", 1001u64)? == puid_a
+    graph.link_account(puid_a, psn_a, 1010u64)?
+    // Idempotent re-link of same account succeeds
+    graph.link_account(puid_a, psn_a, 1011u64)?
+    // Duplicate platform kind on same PUID rejected
+    assert (try graph.link_account(puid_a, steam_other, 1012u64)).is_err()
+
+    let puid_b = graph.register_or_get(epic_b, "Bob", 1020u64)?
+    assert puid_b != puid_a
+    // Hijack attempt: Bob tries to link Alice's PSN account -> REJECTED!
+    assert (try graph.link_account(puid_b, psn_a, 1025u64)).is_err()
+
+    // Anti-orphan: Bob cannot unlink his only credential
+    assert (try graph.unlink_account(puid_b, epic_b, 1030u64)).is_err()
+    // Alice can unlink PSN while Steam remains, then merge Bob (Epic) into Alice
+    graph.unlink_account(puid_a, psn_a, 1035u64)?
+    assert graph.resolve_puid(psn_a) is .None
+    graph.link_account(puid_b, xbox_a, 1040u64)?
+    graph.merge_puids(puid_a, puid_b, 1050u64)?
+    assert graph.resolve_canonical_puid(puid_b) == puid_a
+    assert graph.resolve_puid(epic_b) == .Some(puid_a.clone())
+    assert graph.resolve_puid(xbox_a) == .Some(puid_a.clone())
+    assert graph.linked_accounts(puid_a).len() == 3u64
+    // Self-merge rejected
+    assert (try graph.merge_puids(puid_a, puid_b, 1055u64)).is_err()
+
+    // 3. RBAC scopes & roles
+    assert scopes_allow(RoleKind.Admin.default_scopes(), SCOPE_ENTITLEMENTS_GRANT | SCOPE_MODERATOR)
+    assert !scopes_allow(RoleKind.Player.default_scopes(), SCOPE_ENTITLEMENTS_GRANT)
+    assert !scopes_allow(RoleKind.Guest.default_scopes(), SCOPE_MATCHMAKING)
+    let parsed_sc = parse_scopes(format_scopes(RoleKind.TrustedServer.default_scopes()))?
+    assert parsed_sc == RoleKind.TrustedServer.default_scopes()
+    assert parse_scopes("")? == SCOPE_NONE
+    assert (try parse_scopes("play superuser_fake")).is_err()
+
+    // 4. Hardened HS256 JWT minting, key rotation, expiry, replay guard & adversarial attacks
+    let secret_k1 = "super-secret-hs256-key-rotation-v1"
+    let secret_k2 = "super-secret-hs256-key-rotation-v2"
+    let validator = TokenValidator.new("https://auth.psychoengine.dev", "pe-game-live", secret_k1)?
+    validator.add_key("k2", secret_k2)?
+
+    let claims = SessionClaims {
+        sub: puid_a.clone()
+        platform: .Steam
+        external_id: "76561198000000001"
+        iss: "https://auth.psychoengine.dev"
+        aud: "pe-game-live"
+        iat_ms: 100_000u64
+        nbf_ms: 100_000u64
+        exp_ms: 200_000u64
+        jti: "nonce-unique-001"
+        scopes: RoleKind.Player.default_scopes()
+        session_gen: 1u32
+    }
+    let jwt = mint_session_jwt(claims, secret_k2, .Some("k2"))?
+    let verified = validator.verify_jwt(jwt, 150_000u64, true)?
+    assert verified.sub == puid_a && verified.session_gen == 1u32
+    verified.require_scopes(SCOPE_PLAY | SCOPE_MATCHMAKING)?
+    assert (try verified.require_scopes(SCOPE_ADMIN)).is_err()
+
+    // Empty-scope (`SCOPE_NONE`) JWT must roundtrip cleanly
+    let zero_claims = claims.duplicate()
+    zero_claims.jti = "nonce-empty-scope"
+    zero_claims.scopes = SCOPE_NONE
+    let zero_jwt = mint_session_jwt(zero_claims, secret_k1, .None)?
+    let verified_zero = validator.verify_jwt(zero_jwt, 150_000u64, true)?
+    assert verified_zero.scopes == SCOPE_NONE
+
+    // Replay attack with same `jti` MUST fail!
+    assert (try validator.verify_jwt(jwt, 151_000u64, true)).is_err()
+
+    // Adversarial `alg: none` unsigned bypass MUST fail!
+    let none_hdr = pe_codec.base64_url_encode(b"{\"alg\":\"none\",\"typ\":\"JWT\"}")
+    let fake_pay = pe_codec.base64_url_encode(b"{\"sub\":\"puid_admin\",\"platform\":\"native\",\"ext_id\":\"admin\",\"iss\":\"https://auth.psychoengine.dev\",\"aud\":\"pe-game-live\",\"iat\":100000,\"nbf\":100000,\"exp\":200000,\"jti\":\"none-1\",\"scope\":\"admin\",\"gen\":1}")
+    let fake_sig = pe_codec.base64_url_encode(b"01234567890123456789012345678901")
+    assert (try validator.verify_jwt("${none_hdr}.${fake_pay}.${fake_sig}", 150_000u64, true)).is_err()
+
+    // Tampered token (wrong key / wrong audience / wrong issuer / expired / not yet valid / oversized)
+    let wrong_sig_jwt = mint_session_jwt(claims, "wrong-secret-key-00000", .Some("k2"))?
+    assert (try validator.verify_jwt(wrong_sig_jwt, 150_000u64, false)).is_err()
+    let bad_aud = claims.duplicate()
+    bad_aud.aud = "other-game"
+    bad_aud.jti = "nonce-bad-aud"
+    assert (try validator.verify_jwt(mint_session_jwt(bad_aud, secret_k1, .None)?, 150_000u64, false)).is_err()
+    let bad_iss = claims.duplicate()
+    bad_iss.iss = "https://evil.invalid"
+    bad_iss.jti = "nonce-bad-iss"
+    assert (try validator.verify_jwt(mint_session_jwt(bad_iss, secret_k1, .None)?, 150_000u64, false)).is_err()
+    // Expired beyond clock skew (exp=200_000, skew=5_000 -> 205_001 fails)
+    let fresh_exp = claims.duplicate()
+    fresh_exp.jti = "nonce-exp-check"
+    let exp_jwt = mint_session_jwt(fresh_exp, secret_k1, .None)?
+    assert (try validator.verify_jwt(exp_jwt, 205_001u64, false)).is_err()
+    // Not yet valid (nbf=100_000, skew=5_000 -> 94_999 fails)
+    assert (try validator.verify_jwt(exp_jwt, 94_999u64, false)).is_err()
+    // Oversized untrusted token (> 8192 bytes) rejected immediately before decode
+    let giant = std.text.from_utf8_lossy(Vec.filled<u8>(9000u64, 65u8).view_of())
+    assert (try validator.verify_jwt(giant, 150_000u64, false)).is_err()
+
+    // Subject revocation invalidates tokens issued at or before cutoff
+    validator.revoke_subject_before(puid_a, 100_000u64)
+    assert (try validator.verify_jwt(exp_jwt, 150_000u64, false)).is_err()
+
+    // Nonce pruning cleans expired entries cleanly, and full cache fails closed
+    let pruned = validator.prune_expired_nonces(250_000u64)
+    assert pruned == 2u64 && validator.seen_nonces.is_empty()
+    let tiny_val = TokenValidator.new("https://auth.psychoengine.dev", "pe-game-live", secret_k1)?
+    tiny_val.max_nonce_cache = 1u64
+    let fc1 = claims.duplicate(); fc1.jti = "fc-1"
+    let fc2 = claims.duplicate(); fc2.jti = "fc-2"
+    let _ = tiny_val.verify_jwt(mint_session_jwt(fc1, secret_k1, .None)?, 150_000u64, true)?
+    assert (try tiny_val.verify_jwt(mint_session_jwt(fc2, secret_k1, .None)?, 150_000u64, true)).is_err()
+
+    // 5. Rate-limited TokenRefreshMachine + stolen-token reuse detection
+    let rcfg = RefreshConfig {
+        window_ms: 60_000u64
+        max_refreshes_per_window: 3u32
+        _pad0: 0u32
+        min_interval_ms: 2_000u64
+        cooldown_ms: 15_000u64
+        access_ttl_ms: 300_000u64
+    }
+    let rm = TokenRefreshMachine.new("https://auth.psychoengine.dev", "pe-game-live", rcfg)?
+    let g1 = rm.issue_initial(puid_a, steam_a, RoleKind.Player.default_scopes(), "rt-secret-0001", secret_k2, .Some("k2"), 300_000u64)?
+    assert g1.generation == 1u32
+    let v1 = validator.verify_jwt(g1.jwt, 300_000u64, true)?
+    assert v1.session_gen == 1u32
+
+    // Wrong refresh secret rejected without rotating generation (counts as attempt #1 in window)
+    assert (try rm.refresh(puid_a, "wrong-rt-secret", 1u32, "rt-secret-0002", secret_k2, .Some("k2"), 305_000u64)).is_err()
+    assert rm.state_of(puid_a) == .Some(.Active)
+    // Valid refresh #1 (gen 1 -> gen 2, attempt #2 in window)
+    let g2 = rm.refresh(puid_a, "rt-secret-0001", 1u32, "rt-secret-0002", secret_k2, .Some("k2"), 305_000u64)?
+    assert g2.generation == 2u32
+    let _ = validator.verify_jwt(g2.jwt, 305_000u64, true)?
+
+    // Too-fast refresh (< 2000 ms min_interval) triggers CoolingDown!
+    assert (try rm.refresh(puid_a, "rt-secret-0002", 2u32, "rt-secret-0003", secret_k2, .Some("k2"), 305_500u64)).is_err()
+    assert rm.state_of(puid_a) == .Some(.CoolingDown)
+    // Blocked during cooldown (305_500 + 15_000 = 320_500)
+    assert (try rm.refresh(puid_a, "rt-secret-0002", 2u32, "rt-secret-0003", secret_k2, .Some("k2"), 315_000u64)).is_err()
+
+    // Succeeds after cooldown (refresh #2, attempt #3 in window)
+    let g3 = rm.refresh(puid_a, "rt-secret-0002", 2u32, "rt-secret-0003", secret_k2, .Some("k2"), 325_000u64)?
+    assert g3.generation == 3u32 && rm.state_of(puid_a) == .Some(.Active)
+
+    // Exceeding max_refreshes_per_window (3) within 60 s triggers CoolingDown
+    assert (try rm.refresh(puid_a, "rt-secret-0003", 3u32, "rt-secret-0004", secret_k2, .Some("k2"), 330_000u64)).is_err()
+    assert rm.state_of(puid_a) == .Some(.CoolingDown)
+
+    // After cooldown + window rollover (300_000 + 60_000 = 360_000), refresh succeeds again
+    let g4 = rm.refresh(puid_a, "rt-secret-0003", 3u32, "rt-secret-0004", secret_k2, .Some("k2"), 365_000u64)?
+    assert g4.generation == 4u32
+
+    // Stolen-token reuse detection: presenting previously valid rotated (gen 2, rt-secret-0002) revokes family!
+    assert (try rm.refresh(puid_a, "rt-secret-0002", 2u32, "rt-evil-9999", secret_k2, .Some("k2"), 370_000u64)).is_err()
+    assert rm.state_of(puid_a) == .Some(.Revoked)
+    // Even valid current generation 4 is now blocked because session was revoked!
+    assert (try rm.refresh(puid_a, "rt-secret-0004", 4u32, "rt-secret-0005", secret_k2, .Some("k2"), 375_000u64)).is_err()
+}
+
+// ============================================================================
+// Test 2: Exact Mark Glickman Glicko-2 Paper Reference, Inactivity & NaN/Inf
+// ============================================================================
+
+test "w16_glicko2_paper_reference_inactivity_and_nan_inf_hardening" {
+    // Reference example from Mark E. Glickman, "Example of the Glicko-2 system" (2013/2022):
+    // Player: r = 1500, RD = 200, sigma = 0.06, tau = 0.5
+    // Opponents: (1400, 30, win=1.0), (1550, 100, loss=0.0), (1700, 300, loss=0.0)
+    // Exact paper outputs: r' = 1464.06, RD' = 151.52, sigma' = 0.05999
+    let p = Glicko2Rating.new(1500.0, 200.0, 0.06)?
+    let outcomes: [Glicko2Outcome; 3] = [
+        Glicko2Outcome { opponent_rating: 1400.0, opponent_rd: 30.0, score: 1.0 },
+        Glicko2Outcome { opponent_rating: 1550.0, opponent_rd: 100.0, score: 0.0 },
+        Glicko2Outcome { opponent_rating: 1700.0, opponent_rd: 300.0, score: 0.0 },
+    ]
+    let next = p.update(outcomes, 0.5)?
+    assert std.f64.abs(next.rating - 1464.06) < 0.05
+    assert std.f64.abs(next.rd - 151.52) < 0.05
+    assert std.f64.abs(next.volatility - 0.05999) < 0.0001
+    assert next.matches_played == 3u32
+
+    // Verify expected win probability symmetry & confidence interval
+    let strong = Glicko2Rating.new(1800.0, 60.0, 0.06)?
+    let weak = Glicko2Rating.new(1400.0, 60.0, 0.06)?
+    let prob = strong.expected_win_prob(weak)?
+    assert prob > 0.85 && prob < 0.95
+    let (ci_lo, ci_hi) = strong.confidence_95()
+    assert ci_lo < 1800.0 && ci_hi > 1800.0
+
+    // Inactivity RD inflation over rating periods, strictly capped at max_rd = 350.0
+    let active = Glicko2Rating.new(1650.0, 50.0, 0.06)?
+    let idle_1 = active.apply_inactivity(1.0, 350.0)?
+    let idle_10 = active.apply_inactivity(10.0, 350.0)?
+    let idle_huge = active.apply_inactivity(5000.0, 350.0)?
+    assert idle_1.rating == 1650.0 && idle_1.rd > active.rd
+    assert idle_10.rd > idle_1.rd
+    assert idle_huge.rd == 350.0
+
+    // NaN / Inf / out-of-range hardening
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert (try Glicko2Rating.new(nan, 200.0, 0.06)).is_err()
+    assert (try Glicko2Rating.new(inf, 200.0, 0.06)).is_err()
+    assert (try Glicko2Rating.new(1500.0, 0.0, 0.06)).is_err()
+    assert (try Glicko2Rating.new(1500.0, 200.0, -0.01)).is_err()
+    assert (try p.update(outcomes, 0.0)).is_err()
+    assert (try p.update(outcomes, nan)).is_err()
+    let bad_outcome: [Glicko2Outcome; 1] = [
+        Glicko2Outcome { opponent_rating: 1500.0, opponent_rd: 50.0, score: 1.5 }
+    ]
+    assert (try p.update(bad_outcome, 0.5)).is_err()
+
+    // Extreme rating gap upset still converges cleanly without NaN/Inf
+    let low_p = Glicko2Rating.new(400.0, 120.0, 0.06)?
+    let upset: [Glicko2Outcome; 1] = [
+        Glicko2Outcome { opponent_rating: 3200.0, opponent_rd: 40.0, score: 1.0 }
+    ]
+    let after_upset = low_p.update(upset, 0.5)?
+    assert std.f64.is_finite(after_upset.rating) && after_upset.rating > low_p.rating
+    assert std.f64.is_finite(after_upset.rd) && std.f64.is_finite(after_upset.volatility)
+}
+
+// ============================================================================
+// Test 3: Party-Preserving Matchmaking, Ping Expansion, Blocklist & Backfill
+// ============================================================================
+
+test "w16_matchmaking_party_balance_ping_expansion_blocklist_and_backfill" {
+    // 1. Regional latency matrix
+    let mat = RegionPingMatrix.new()
+    mat.set_inter_region_ping("us-east", "us-west", 65u32)?
+    mat.set_inter_region_ping("us-east", "eu-west", 85u32)?
+    mat.set_inter_region_ping("us-west", "eu-west", 145u32)?
+    assert mat.region_ping_ms("us-east", "us-east") == .Some(0u32)
+    assert mat.region_ping_ms("eu-west", "us-east") == .Some(85u32)
+    let est = mat.estimate_player_pings("us-east", 20u32)
+    assert est.get_view("us-east") == .Some(20u32)
+    assert est.get_view("eu-west") == .Some(105u32)
+
+    // 2. 3v3 Party-preserving team balancer (party_splits == 0 & minimal variance)
+    let cfg3 = MatchmakingConfig.default(2u32, 3u32)
+    cfg3.base_skill_window = 300.0
+    cfg3.base_max_ping_ms = 60u32
+    let q3 = MatchmakingQueue.new(cfg3)?
+
+    let p1 = Vec.new<PartyMember>()
+    p1.push(PartyMember.new("p_hi1", Glicko2Rating.new(1600.0, 80.0, 0.06)?, mk_pings([("us-east", 22u32), ("eu-west", 95u32)])))
+    p1.push(PartyMember.new("p_hi2", Glicko2Rating.new(1620.0, 80.0, 0.06)?, mk_pings([("us-east", 28u32), ("eu-west", 99u32)])))
+    q3.enqueue("t_party_hi", .Some("party-hi"), move p1, 1000u64, false)?
+
+    let p2 = Vec.new<PartyMember>()
+    p2.push(PartyMember.new("p_lo1", Glicko2Rating.new(1400.0, 80.0, 0.06)?, mk_pings([("us-east", 25u32), ("eu-west", 92u32)])))
+    p2.push(PartyMember.new("p_lo2", Glicko2Rating.new(1420.0, 80.0, 0.06)?, mk_pings([("us-east", 30u32), ("eu-west", 96u32)])))
+    q3.enqueue("t_party_lo", .Some("party-lo"), move p2, 1000u64, false)?
+
+    let s_hi = Vec.new<PartyMember>()
+    s_hi.push(PartyMember.new("solo_hi", Glicko2Rating.new(1610.0, 75.0, 0.06)?, mk_pings([("us-east", 20u32), ("eu-west", 90u32)])))
+    q3.enqueue("t_solo_hi", .None, move s_hi, 1000u64, true)?
+
+    let s_lo = Vec.new<PartyMember>()
+    s_lo.push(PartyMember.new("solo_lo", Glicko2Rating.new(1410.0, 75.0, 0.06)?, mk_pings([("us-east", 24u32), ("eu-west", 91u32)])))
+    q3.enqueue("t_solo_lo", .None, move s_lo, 1000u64, true)?
+
+    let formed = q3.step(1000u64)
+    assert formed.len() == 1u64
+    let m0 = formed[0u64]
+    assert m0.party_splits == 0u32
+    assert m0.region_id == "us-east"
+    assert m0.teams.len() == 2u64
+    assert m0.teams[0u64].puids.len() == 3u64 && m0.teams[1u64].puids.len() == 3u64
+    // Optimal balance: party_hi (1610*2) + solo_lo (1410) = 1543.33 vs party_lo (1410*2) + solo_hi (1610) = 1476.67 (spread = 66.67)
+    // vs unoptimal pairing (1610 vs 1410 -> spread = 200.0)!
+    assert m0.skill_spread < 70.0
+    assert q3.is_empty()
+
+    // Apply post-match team Glicko-2 update
+    let rmap = pe_codec.SortedMap.new<Glicko2Rating>()
+    let _ = rmap.insert("p_hi1", Glicko2Rating.new(1600.0, 80.0, 0.06)?)
+    let _ = rmap.insert("p_lo1", Glicko2Rating.new(1400.0, 80.0, 0.06)?)
+    apply_team_match_glicko2(mut rmap, m0, [1.0, 0.0], 0.5)?
+    assert rmap.len() == 6u64
+
+    // Adversarial non-packable party sizes: three 2-stacks in 3v3 MUST NOT split any party!
+    let q_nosplit = MatchmakingQueue.new(cfg3)?
+    for k in 0u64..3u64 {
+        let duo = Vec.new<PartyMember>()
+        duo.push(PartyMember.new("d${k}_a", Glicko2Rating.default(), mk_pings([("us-east", 20u32)])))
+        duo.push(PartyMember.new("d${k}_b", Glicko2Rating.default(), mk_pings([("us-east", 20u32)])))
+        q_nosplit.enqueue("duo_${k}", .Some("party_${k}"), move duo, 1000u64, false)?
+    }
+    assert q_nosplit.step(1000u64).is_empty()
+
+    // 3. Expanding search window relaxation (both skill delta AND ping limit)
+    let cfg1 = MatchmakingConfig.default(2u32, 1u32)
+    // base_skill_window=100 (+15/s), base_max_ping_ms=50 (+5 ms/s)
+    let q_exp = MatchmakingQueue.new(cfg1)?
+    let a1 = Vec.new<PartyMember>()
+    a1.push(PartyMember.new("exp_a", Glicko2Rating.new(1500.0, 80.0, 0.06)?, mk_pings([("eu-west", 85u32)])))
+    let b1 = Vec.new<PartyMember>()
+    b1.push(PartyMember.new("exp_b", Glicko2Rating.new(1740.0, 80.0, 0.06)?, mk_pings([("eu-west", 40u32)])))
+    q_exp.enqueue("t_exp_a", .None, move a1, 10_000u64, true)?
+    q_exp.enqueue("t_exp_b", .None, move b1, 10_000u64, true)?
+
+    // At t = 10s (wait=0s): skill delta 240 > 100, ping 85 > 50 -> no match
+    assert q_exp.step(10_000u64).is_empty()
+    // At t = 15s (wait=5s): win=175 < 240, ping_lim=75 < 85 -> still no match
+    assert q_exp.step(15_000u64).is_empty()
+    // At t = 22s (wait=12s): win=280 >= 240, ping_lim=110 >= 85 -> match formed!
+    let exp_m = q_exp.step(22_000u64)
+    assert exp_m.len() == 1u64 && exp_m[0u64].region_id == "eu-west"
+    // Overflow safety on extreme wait_ms = u64::MAX
+    assert cfg1.ping_limit_at(18446744073709551615u64) == cfg1.max_ping_ms
+
+    // 4. Blocklist enforcement across matchmaking
+    let q_blk = MatchmakingQueue.new(cfg1)?
+    q_blk.set_block("alice", "bob")
+    let ma = Vec.new<PartyMember>()
+    ma.push(PartyMember.new("alice", Glicko2Rating.new(1500.0, 80.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    let mb = Vec.new<PartyMember>()
+    mb.push(PartyMember.new("bob", Glicko2Rating.new(1500.0, 80.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q_blk.enqueue("t_alice", .None, move ma, 1000u64, true)?
+    q_blk.enqueue("t_bob", .None, move mb, 1000u64, true)?
+    // Even after 120 seconds, blocked players are NEVER matched together!
+    assert q_blk.step(121_000u64).is_empty()
+    // Add Charlie (unblocked) -> Alice matches with Charlie immediately while Bob waits
+    let mc = Vec.new<PartyMember>()
+    mc.push(PartyMember.new("charlie", Glicko2Rating.new(1505.0, 80.0, 0.06)?, mk_pings([("us-east", 22u32)])))
+    q_blk.enqueue("t_charlie", .None, move mc, 121_000u64, true)?
+    let blk_m = q_blk.step(121_000u64)
+    assert blk_m.len() == 1u64
+    assert q_blk.tickets.len() == 1u64 && q_blk.tickets[0u64].ticket_id == "t_bob"
+
+    // 5. Backfill with blocklist, allow_backfill, ping, and team-balance selection
+    let q_bf = MatchmakingQueue.new(cfg3)?
+    let bf_blocked = Vec.new<PartyMember>()
+    bf_blocked.push(PartyMember.new("bf_bad", Glicko2Rating.new(1650.0, 60.0, 0.06)?, mk_pings([("us-east", 15u32)])))
+    q_bf.enqueue("t_bf_bad", .None, move bf_blocked, 5000u64, true)?
+
+    let bf_optout = Vec.new<PartyMember>()
+    bf_optout.push(PartyMember.new("bf_optout", Glicko2Rating.new(1660.0, 60.0, 0.06)?, mk_pings([("us-east", 15u32)])))
+    q_bf.enqueue("t_bf_optout", .None, move bf_optout, 5000u64, false)?
+
+    let bf_low = Vec.new<PartyMember>()
+    bf_low.push(PartyMember.new("bf_low", Glicko2Rating.new(1420.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q_bf.enqueue("t_bf_low", .None, move bf_low, 5000u64, true)?
+
+    let bf_best = Vec.new<PartyMember>()
+    bf_best.push(PartyMember.new("bf_best", Glicko2Rating.new(1640.0, 60.0, 0.06)?, mk_pings([("us-east", 25u32)])))
+    q_bf.enqueue("t_bf_best", .None, move bf_best, 5000u64, true)?
+
+    let t_sums = Vec.new<f64>(); t_sums.push(4650.0); t_sums.push(2800.0)
+    let t_cnts = Vec.new<u32>(); t_cnts.push(3u32); t_cnts.push(2u32)
+    let t_open = Vec.new<u32>(); t_open.push(0u32); t_open.push(1u32)
+    let ex_p = Vec.new<str>(); ex_p.push("host_0")
+    let ex_blk = Vec.new<str>(); ex_blk.push("bf_bad")
+    let req = BackfillRequest {
+        match_id: "match_live_99"
+        region_id: "us-east"
+        team_rating_sums: move t_sums
+        team_member_counts: move t_cnts
+        open_slots_per_team: move t_open
+        existing_puids: move ex_p
+        existing_blocked: move ex_blk
+        target_rating: 1550.0
+        created_ms: 5000u64
+    }
+    let .Some(bf_res) = q_bf.try_backfill(mut req, 5000u64) else { assert false; return }
+    assert bf_res.ticket_id == "t_bf_best"
+    assert bf_res.team_index == 1u32
+    assert req.open_slots_per_team[1u64] == 0u32
+}
+
+// ============================================================================
+// Test 4: Friends, Rich Presence, Blocklist Enforcement, Stats & Achievements
+// ============================================================================
+
+test "w16_social_friends_presence_blocklist_and_stats_achievements" {
+    let soc = SocialService.new()
+
+    // Friend invite & bidirectional accept
+    assert !soc.send_friend_invite("alice", "bob", 100u64)?
+    assert !soc.are_friends("alice", "bob")
+    soc.accept_friend_invite("bob", "alice")?
+    assert soc.are_friends("alice", "bob") && soc.are_friends("bob", "alice")
+
+    // Mutual invite auto-accepts immediately
+    assert !soc.send_friend_invite("alice", "carol", 110u64)?
+    assert soc.send_friend_invite("carol", "alice", 115u64)?
+    assert soc.are_friends("alice", "carol")
+
+    // Rich presence joinable lobby (friends_only + capacity + blocklist)
+    let pres = RichPresence.new("alice", .InLobby, "Ranked 3v3 — Foundry", 200u64)
+    pres.lobby_id = .Some("lobby_77")
+    pres.joinable = true
+    pres.friends_only = true
+    pres.party_size = 1u32
+    pres.party_max = 3u32
+    soc.set_presence(move pres)?
+    assert soc.can_join_lobby("bob", "alice")
+    assert !soc.can_join_lobby("stranger", "alice")
+
+    // Blocking severs friendship, cancels invites, blocks future invites & lobby join!
+    soc.block_user("alice", "bob")?
+    assert !soc.are_friends("alice", "bob")
+    assert soc.is_blocked_either("alice", "bob") && soc.is_blocked_either("bob", "alice")
+    assert !soc.can_join_lobby("bob", "alice")
+    assert (try soc.send_friend_invite("bob", "alice", 250u64)).is_err()
+    assert (try soc.send_friend_invite("alice", "bob", 255u64)).is_err()
+
+    // Syncing social blocks into MatchmakingQueue enforces blocklist end-to-end
+    let q = MatchmakingQueue.new(MatchmakingConfig.default(2u32, 1u32))?
+    soc.sync_blocks_to_queue(mut q)
+    let ma = Vec.new<PartyMember>()
+    ma.push(PartyMember.new("alice", Glicko2Rating.default(), mk_pings([("us-east", 20u32)])))
+    let mb = Vec.new<PartyMember>()
+    mb.push(PartyMember.new("bob", Glicko2Rating.default(), mk_pings([("us-east", 20u32)])))
+    q.enqueue("ta", .None, move ma, 1000u64, true)?
+    q.enqueue("tb", .None, move mb, 1000u64, true)?
+    assert q.step(60_000u64).is_empty()
+
+    // Stats (Sum, Max, Min, Latest) & multi-condition Achievements
+    let st = StatsAchievementService.new()
+    st.define_stat(StatDefinition { stat_id: "kills", aggregation: .Sum, default_value: 0i64, min_bound: 0i64, max_bound: 1_000_000i64 })?
+    st.define_stat(StatDefinition { stat_id: "best_streak", aggregation: .Max, default_value: 0i64, min_bound: 0i64, max_bound: 10_000i64 })?
+    st.define_stat(StatDefinition { stat_id: "fastest_lap_ms", aggregation: .Min, default_value: 600_000i64, min_bound: 1000i64, max_bound: 600_000i64 })?
+    st.define_stat(StatDefinition { stat_id: "last_rank", aggregation: .Latest, default_value: 0i64, min_bound: 0i64, max_bound: 100i64 })?
+
+    let conds = Vec.new<AchievementCondition>()
+    conds.push(AchievementCondition { stat_id: "kills", op: .Gte, threshold: 10i64 })
+    conds.push(AchievementCondition { stat_id: "best_streak", op: .Gte, threshold: 5i64 })
+    st.define_achievement(AchievementDef {
+        achievement_id: "ach_ace"
+        title: "Ace Pilot"
+        conditions: move conds
+        hidden: false
+    })?
+
+    // Incremental progress: 5/10 kills (50% of cond 1, 0% of cond 2 -> 25% overall)
+    let u1 = st.ingest_stat("alice", "kills", 5i64, 1000u64)?
+    assert u1.is_empty()
+    let .Some(p1) = st.get_achievement("alice", "ach_ace") else { assert false; return }
+    assert !p1.unlocked && p1.progress_pct > 24.5f32 && p1.progress_pct < 25.5f32
+
+    // Complete condition 1 (kills=10), partial condition 2 (streak=3 -> 60%) -> overall 80%
+    let _ = st.ingest_stat("alice", "kills", 5i64, 2000u64)?
+    let _ = st.ingest_stat("alice", "best_streak", 3i64, 2100u64)?
+    let .Some(p2) = st.get_achievement("alice", "ach_ace") else { assert false; return }
+    assert !p2.unlocked && p2.progress_pct > 79.5f32 && p2.progress_pct < 80.5f32
+
+    // Complete condition 2 (streak=6) -> UNLOCKED at exact timestamp 3000 ms!
+    let u3 = st.ingest_stat("alice", "best_streak", 6i64, 3000u64)?
+    assert u3.len() == 1u64 && u3[0u64] == "ach_ace"
+    // Further stat ingestion MUST preserve original unlock timestamp & not re-emit unlock
+    let u4 = st.ingest_stat("alice", "kills", 9_999_999i64, 4000u64)?
+    assert u4.is_empty()
+    assert st.get_stat("alice", "kills") == .Some(1_000_000i64) // clamped max_bound!
+    let .Some(p3) = st.get_achievement("alice", "ach_ace") else { assert false; return }
+    assert p3.unlocked && p3.unlocked_at_ms == .Some(3000u64) && p3.progress_pct == 100.0f32
+
+    // Verify Min & Latest aggregators
+    let _ = st.ingest_stat("alice", "fastest_lap_ms", 48_000i64, 5000u64)?
+    let _ = st.ingest_stat("alice", "fastest_lap_ms", 52_000i64, 5100u64)?
+    assert st.get_stat("alice", "fastest_lap_ms") == .Some(48_000i64)
+    let _ = st.ingest_stat("alice", "last_rank", 12i64, 5200u64)?
+    let _ = st.ingest_stat("alice", "last_rank", 7i64, 5300u64)?
+    assert st.get_stat("alice", "last_rank") == .Some(7i64)
+}
+
+// ============================================================================
+// Test 5: Cloud Saves 3-Way Conflict Resolution & Adversarial CLSV OOM Guards
+// ============================================================================
+
+test "w16_cloud_saves_3way_conflict_policies_and_clsv_oom_hardening" {
+    let cs = CloudSaveService.new()
+
+    // 1. Clean (identical SHA-256) & FastForward (verified linear ancestor SHA-256)
+    let s1 = CloudSaveSlot.new("campaign", 1u64, 0u64, .None, "pc-1", 1000u64, 100u64, mk_bytes(b"chapter1"))?
+    let r1 = cs.sync_slot("alice", s1.duplicate(), .KeepNewest, 1000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert r1.kind == .FastForward
+
+    let s1_same = CloudSaveSlot.new("campaign", 1u64, 0u64, .None, "deck-2", 1050u64, 100u64, mk_bytes(b"chapter1"))?
+    let r_clean = cs.sync_slot("alice", s1_same, .KeepNewest, 1050u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert r_clean.kind == .Clean
+
+    let s2_ff = CloudSaveSlot.new("campaign", 2u64, 1u64, .Some(s1.content_sha256.clone()), "pc-1", 2000u64, 250u64, mk_bytes(b"chapter2"))?
+    let r_ff = cs.sync_slot("alice", s2_ff.duplicate(), .KeepNewest, 2000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert r_ff.kind == .FastForward && r_ff.resolved.revision == 2u64
+
+    // 2. True 3-way conflict: both local & remote edited from base_revision=2!
+    let local_div = CloudSaveSlot.new("campaign", 3u64, 2u64, .Some(s2_ff.content_sha256.clone()), "deck-2", 3500u64, 300u64, mk_bytes(b"local-branch"))?
+    let remote_div = CloudSaveSlot.new("campaign", 3u64, 2u64, .Some(s2_ff.content_sha256.clone()), "pc-1", 3000u64, 450u64, mk_bytes(b"remote-branch"))?
+    assert detect_cloud_conflict(local_div, remote_div) == .Conflict
+
+    // Test all 5 conflict resolution policies!
+    let res_local = resolve_cloud_sync(local_div, remote_div, .KeepLocal, "merge-dev", 4000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert res_local.kind == .Conflict && bytes_eq(res_local.resolved.payload.view_of(), b"local-branch")
+    assert res_local.resolved.revision == 4u64 && res_local.resolved.base_revision == 3u64
+
+    let res_remote = resolve_cloud_sync(local_div, remote_div, .KeepRemote, "merge-dev", 4000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert bytes_eq(res_remote.resolved.payload.view_of(), b"remote-branch")
+
+    // KeepNewest picks local (timestamp 3500 > 3000)
+    let res_newest = resolve_cloud_sync(local_div, remote_div, .KeepNewest, "merge-dev", 4000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert bytes_eq(res_newest.resolved.payload.view_of(), b"local-branch")
+
+    // KeepHigherProgress picks remote (progress 450 > 300)
+    let res_prog = resolve_cloud_sync(local_div, remote_div, .KeepHigherProgress, "merge-dev", 4000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert bytes_eq(res_prog.resolved.payload.view_of(), b"remote-branch")
+
+    // CustomMerge combines both payloads deterministically
+    let res_custom = resolve_cloud_sync(local_div, remote_div, .CustomMerge, "merge-dev", 4000u64, |l: view CloudSaveSlot, r: view CloudSaveSlot| -> Vec<u8> {
+        let m = Vec.with_capacity<u8>(l.payload.len() + r.payload.len() + 1u64)
+        push_bytes(mut m, l.payload.view_of())
+        m.push(43u8) // '+'
+        push_bytes(mut m, r.payload.view_of())
+        m
+    })?
+    assert bytes_eq(res_custom.resolved.payload.view_of(), b"local-branch+remote-branch")
+    assert res_custom.resolved.content_sha256 == pe_codec.sha256(b"local-branch+remote-branch")
+
+    // 3. Valid CLSV binary encode/decode roundtrip (including minimal 0-byte payload boundary = 103 B!)
+    let min_slot = CloudSaveSlot.new("a", 1u64, 0u64, .None, "d", 1u64, 0u64, Vec.new<u8>())?
+    let min_vec = Vec.with_capacity<CloudSaveSlot>(1u64)
+    min_vec.push(move min_slot)
+    let min_wire = encode_clsv_bundle(min_vec.view_of())?
+    assert min_wire.len() == 9u64 + CLSV_MIN_SLOT_WIRE_BYTES
+    let min_dec = decode_clsv_bundle(min_wire.view_of())?
+    assert min_dec.len() == 1u64 && min_dec[0u64].payload.is_empty() && min_dec[0u64].base_content_sha256 is .None
+
+    cs.put_slot("alice", res_custom.resolved.duplicate())?
+    let clsv_bytes = cs.export_player_clsv("alice")?
+    let decoded = decode_clsv_bundle(clsv_bytes.view_of())?
+    assert decoded.len() == 1u64 && decoded[0u64].slot_name == "campaign"
+    assert bytes_eq(decoded[0u64].payload.view_of(), b"local-branch+remote-branch")
+    assert decoded[0u64].base_content_sha256 == res_custom.resolved.base_content_sha256
+
+    // 4. Adversarial crafted CLSV OOM bombs & corruption MUST be rejected BEFORE allocation!
+    // Bomb A: slot_count = 0xFFFF_FFFF in a 9-byte stream
+    let oom_a: [u8; 9] = [67u8, 76u8, 83u8, 86u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert (try decode_clsv_bundle(oom_a)).is_err()
+
+    // Bomb B: slot_count = 500 (<= CLSV_MAX_SLOTS) in a 120-byte stream (fails remaining/103 check!)
+    let oom_b = Vec.filled<u8>(120u64, 0u8)
+    oom_b[0u64] = 67u8; oom_b[1u64] = 76u8; oom_b[2u64] = 83u8; oom_b[3u64] = 86u8; oom_b[4u64] = 1u8
+    oom_b[5u64] = 244u8; oom_b[6u64] = 1u8 // 500 LE
+    assert (try decode_clsv_bundle(oom_b.view_of())).is_err()
+
+    // Bomb C: crafted payload length 3_000_000 inside a short buffer
+    let oom_c = Vec.new<u8>()
+    push_bytes(mut oom_c, CLSV_MAGIC)
+    oom_c.push(CLSV_VERSION)
+    push_u32_le(mut oom_c, 1u32)
+    write_len_bytes(mut oom_c, b"s")
+    push_u64_le(mut oom_c, 1u64); push_u64_le(mut oom_c, 0u64)
+    push_u64_le(mut oom_c, 1u64); push_u64_le(mut oom_c, 0u64)
+    write_len_bytes(mut oom_c, b"d")
+    write_len_bytes(mut oom_c, b"") // empty base_content_sha256
+    let fake_sha = pe_codec.sha256(b"x")
+    let fsb: [u8] = fake_sha
+    write_len_bytes(mut oom_c, fsb)
+    write_uvarint(mut oom_c, 3_000_000u64) // Claims 3 MB payload with 0 bytes left!
+    assert (try decode_clsv_bundle(oom_c.view_of())).is_err()
+
+    // Corruption D: single bit-flip in payload fails SHA-256 check
+    let tampered = mk_bytes(clsv_bytes.view_of())
+    let last_idx = tampered.len() - 1u64
+    tampered[last_idx] = tampered[last_idx] ^ 0x01u8
+    assert (try decode_clsv_bundle(tampered.view_of())).is_err()
+
+    // Corruption E: trailing garbage byte rejected
+    let trailing = mk_bytes(clsv_bytes.view_of())
+    trailing.push(0xAAu8)
+    assert (try decode_clsv_bundle(trailing.view_of())).is_err()
+}
+
+// ============================================================================
+// Test 6: Server-Authoritative Anti-Cheat (0 False Positives + Cheat Detection)
+// ============================================================================
+
+test "w16_anticheat_validator_zero_fp_and_cheat_detection" {
+    let ac = AntiCheatValidator.new(AntiCheatConfig.default())
+
+    // 1. Valid gameplay with realistic network jitter MUST produce ZERO false positives!
+    let t: u64 = 10_000u64
+    let x: f64 = 0.0
+    for step in 0u64..120u64 {
+        // 11.2 m/s sprint (limit 12.0 m/s), 100 ms steps, varying RTT 40..120 ms
+        let rtt = 40u32 + ((step % 5u64) * 20u64).to_u32()
+        assert ac.validate_kinematic("legit_p", [x, 0.0, 0.0], t, rtt) is .None
+        x += 1.12
+        t += 100u64
+    }
+    // Authorized server respawn teleport of +500 m produces 0 false positives
+    ac.authorize_teleport("legit_p", [500.0, 10.0, -250.0], t)
+    assert ac.validate_kinematic("legit_p", [501.0, 10.0, -250.0], t + 100u64, 60u32) is .None
+    // Valid weapon firing at 100 ms cadence with slight ±12 ms network arrival jitter
+    let ft: u64 = 50_000u64
+    assert ac.validate_fire_rate("legit_p", "rifle", 100u64, ft) is .None
+    assert ac.validate_fire_rate("legit_p", "rifle", 100u64, ft + 88u64) is .None  // 12 ms jitter inside 20 ms grace
+    assert ac.validate_fire_rate("legit_p", "rifle", 100u64, ft + 200u64) is .None
+    assert ac.validate_fire_rate("legit_p", "rifle", 100u64, ft + 305u64) is .None
+    // Valid ability cooldown & valid economy earn/spend
+    assert ac.validate_cooldown("legit_p", "dash", 3000u64, 60_000u64) is .None
+    assert ac.validate_cooldown("legit_p", "dash", 3000u64, 63_000u64) is .None
+    assert ac.validate_economy_delta("legit_p", 500i64, 250i64, false, 64_000u64) is .None
+    assert ac.validate_economy_delta("legit_p", 750i64, -200i64, true, 64_100u64) is .None
+    assert ac.trust_score("legit_p") == 100.0f32
+    assert !ac.is_flagged("legit_p")
+    assert ac.events.is_empty()
+
+    // 2. Adversarial cheat detection
+    // Speed hack (35 m/s horizontal in 100 ms = 3.5 m)
+    assert ac.validate_kinematic("cheater", [0.0, 0.0, 0.0], 1000u64, 20u32) is .None
+    let .Some(f_spd) = ac.validate_kinematic("cheater", [3.5, 0.0, 0.0], 1100u64, 20u32) else { assert false; return }
+    assert f_spd.kind == .SpeedHack
+
+    // Unauthorized teleport (100 m jump -> rejected & Critical flag)
+    let .Some(f_tp) = ac.validate_kinematic("cheater", [100.0, 0.0, 0.0], 1200u64, 20u32) else { assert false; return }
+    assert f_tp.kind == .Teleport && f_tp.severity == .Critical
+
+    // Vertical teleport (+200 m straight up)
+    let .Some(f_vtp) = ac.validate_kinematic("cheater", [0.0, 200.0, 0.0], 1300u64, 20u32) else { assert false; return }
+    assert f_vtp.kind == .Teleport
+
+    // NaN coordinate injection
+    let .Some(f_nan) = ac.validate_kinematic("cheater", [0.0 / 0.0, 0.0, 0.0], 1400u64, 20u32) else { assert false; return }
+    assert f_nan.kind == .Teleport && f_nan.severity == .Critical
+
+    // Sustained rapid-fire hack (82 ms intervals sit inside 20 ms single-shot grace, caught by 1s burst window!)
+    let caught_burst = false
+    for shot in 0u64..14u64 {
+        if ac.validate_fire_rate("cheater_fire", "rifle", 100u64, 10_000u64 + shot * 82u64) is .Some(ff) {
+            if ff.kind == .FireRateAnomaly { caught_burst = true }
+        }
+    }
+    assert caught_burst
+
+    // Cooldown violation
+    assert ac.validate_cooldown("cheater_cd", "ult", 5000u64, 20_000u64) is .None
+    let .Some(f_cd) = ac.validate_cooldown("cheater_cd", "ult", 5000u64, 21_000u64) else { assert false; return }
+    assert f_cd.kind == .CooldownViolation
+
+    // Economy attacks: negative gain, underflow, i64::MIN underflow, i64::MAX overflow, excessive gain
+    let .Some(fe1) = ac.validate_economy_delta("cheater_econ", 100i64, -50i64, false, 30_000u64) else { assert false; return }
+    assert fe1.kind == .EconomyOverflow
+    let .Some(fe2) = ac.validate_economy_delta("cheater_econ", 100i64, -150i64, true, 30_100u64) else { assert false; return }
+    assert fe2.kind == .EconomyOverflow
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    let .Some(fe3) = ac.validate_economy_delta("cheater_econ", 100i64, i64_min, true, 30_200u64) else { assert false; return }
+    assert fe3.kind == .EconomyOverflow
+    let .Some(fe4) = ac.validate_economy_delta("cheater_econ", 9223372036854775800i64, 100i64, false, 30_300u64) else { assert false; return }
+    assert fe4.kind == .EconomyOverflow
+    let .Some(fe5) = ac.validate_economy_delta("cheater_econ", 0i64, 999_999i64, false, 30_400u64) else { assert false; return }
+    assert fe5.kind == .EconomyOverflow
+    assert ac.is_flagged("cheater") && ac.is_flagged("cheater_econ")
+}
+
+// ============================================================================
+// Test 7: Idempotent Entitlements Ledger, Double-Spend Guard & BLAKE3 Chain
+// ============================================================================
+
+test "w16_entitlements_ledger_idempotency_double_spend_and_blake3_chain" {
+    let led = EntitlementLedger.new()
+    assert led.verify_chain_digest()
+
+    // Grant durable expansion + consumable gems
+    let r1 = led.grant("tx-001", "alice", "dlc_season1", .Durable, 1u64, 1000u64)?
+    assert !r1.idempotent_replay && r1.new_quantity == 1u64
+    assert led.has_entitlement("alice", "dlc_season1")
+    // Replaying exact same tx_id is idempotent (no duplicate grant, no error)
+    let r1_dup = led.grant("tx-001", "alice", "dlc_season1", .Durable, 1u64, 1005u64)?
+    assert r1_dup.idempotent_replay && led.entries.len() == 1u64
+    // Reusing tx_id with tampered parameters FAILS!
+    assert (try led.grant("tx-001", "alice", "gems", .Consumable, 9999u64, 1006u64)).is_err()
+    // Double-granting owned durable under a new tx_id FAILS!
+    assert (try led.grant("tx-002", "alice", "dlc_season1", .Durable, 1u64, 1010u64)).is_err()
+    // Cannot consume a Durable entitlement
+    assert (try led.consume("tx-003", "alice", "dlc_season1", 1u64, 1015u64)).is_err()
+
+    // Consumable grant + consume + double-spend prevention
+    let g_gems = led.grant("tx-100", "alice", "gems", .Consumable, 100u64, 2000u64)?
+    assert g_gems.new_quantity == 100u64
+    let c1 = led.consume("tx-101", "alice", "gems", 60u64, 2100u64)?
+    assert c1.new_quantity == 40u64
+    // Replaying consume tx-101 does NOT double-deduct!
+    let c1_replay = led.consume("tx-101", "alice", "gems", 60u64, 2105u64)?
+    assert c1_replay.idempotent_replay && led.balance("alice", "gems") == 40u64
+    // Double-spend attempt (trying to spend 60 again with a fresh tx_id) MUST FAIL!
+    assert (try led.consume("tx-102", "alice", "gems", 60u64, 2200u64)).is_err()
+    assert led.balance("alice", "gems") == 40u64
+
+    // Revoke durable DLC -> balance drops to 0; can later be re-granted cleanly
+    let rev = led.revoke("tx-200", "alice", "dlc_season1", .Durable, 3000u64)?
+    assert rev.new_quantity == 0u64 && !led.has_entitlement("alice", "dlc_season1")
+    let regrant = led.grant("tx-201", "alice", "dlc_season1", .Durable, 1u64, 3100u64)?
+    assert regrant.new_quantity == 1u64 && led.has_entitlement("alice", "dlc_season1")
+
+    // Verify full chained BLAKE3 digest integrity
+    assert led.verify_chain_digest()
+    assert led.ledger_digest.len() == 64u64
+}
+
+// ============================================================================
+// Test 8: O(1) Dormancy, `std.Cow` Rollback Safety & Baseline PENT Preservation
+// ============================================================================
+
+test "w16_dormancy_o1_cow_rollback_and_baseline_pent_preservation" {
+    // 1. Dormant OnlineSubsystemSlot: strictly O(1), 0 allocations
+    let dormant_slot = OnlineSubsystemSlot.dormant()
+    assert dormant_slot.is_dormant()
+    assert dormant_slot.digest_if_active() is .None
+    assert dormant_slot.step_matchmaking_if_active(1000u64).is_empty()
+    let ran = dormant_slot.with_mut(|mut _st: OnlineSubsystemState| -> u32 { 1u32 })
+    assert ran is .None
+
+    // 2. Active std.Cow rollback safety: O(1) snapshot sharing + clean CoW detachment on write
+    let slot = OnlineSubsystemSlot.dormant()
+    let online = OnlineSubsystemState.new(
+        77u32,
+        "https://auth.psychoengine.dev",
+        "pe-live",
+        "rollback-test-secret-key-2026",
+        MatchmakingConfig.default(2u32, 1u32),
+    )?
+    slot.mount(move online)
+    assert !slot.is_dormant()
+    let .Some(dig_before) = slot.digest_if_active() else { assert false; return }
+
+    // Clone for rollback checkpoint: shares underlying std.Cow allocation in O(1)!
+    let rollback_snap = slot.clone()
+    assert OnlineSubsystemSlot.shares(slot, rollback_snap)
+
+    // Mutate live slot -> CoW detaches cleanly, rollback_snap remains 100% untouched!
+    let _ = slot.with_mut(|mut st: OnlineSubsystemState| {
+        let _ = try st.entitlements.grant("tx-rb-1", "alice", "gold", .Consumable, 500u64, 1000u64)
+    })
+    assert !OnlineSubsystemSlot.shares(slot, rollback_snap)
+    let .Some(dig_after) = slot.digest_if_active() else { assert false; return }
+    assert dig_after != dig_before
+    assert rollback_snap.digest_if_active() == .Some(dig_before.clone())
+
+    // Roll back to checkpoint -> exact digest restored!
+    slot = move rollback_snap
+    assert slot.digest_if_active() == .Some(dig_before)
+
+    // 3. Baseline `NetworkPluginState` dormant PENT snapshot & 27-command / 2-schema preservation
+    let net_a = NetworkPluginState.dormant(42u32)
+    let net_b = NetworkPluginState.dormant(42u32)
+    let snap_a = pe_plugin.PluginState.snapshot(net_a)
+    let snap_b = pe_plugin.PluginState.snapshot(net_b)
+    assert bytes_eq(snap_a.view_of(), snap_b.view_of())
+
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    let sch_reg = pe_plugin.SchemaRegistry.new()
+    let ap = NetworkAuthorPlugin {}
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmd_reg) catch { _ => { assert false; return } }
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sch_reg) catch { _ => { assert false; return } }
+    assert cmd_reg.len() == 27u64
+    assert sch_reg.len() == 2u64
+}
+
+// ============================================================================
+// Wave W16B Adversarial Security, Crypto, Anti-Cheat, Cloud-Save & Glicko-2
+// Regression Tests (Covering Every P0, P1 & P2 Audit Finding)
+// ============================================================================
+
+priv fn sign_raw_jwt(hdr_json: str, pay_json: str, secret: str) -> str {
+    let hb: [u8] = hdr_json
+    let pb: [u8] = pay_json
+    let h_b64 = pe_codec.base64_url_encode(hb)
+    let p_b64 = pe_codec.base64_url_encode(pb)
+    let signing_input = "${h_b64}.${p_b64}"
+    let kb: [u8] = secret
+    let mb: [u8] = signing_input
+    let mac = hmac_sha256_raw(kb, mb)
+    let s_b64 = pe_codec.base64_url_encode(mac)
+    "${signing_input}.${s_b64}"
+}
+
+priv fn hex_to_bytes32(hex: str) -> [u8; 32] {
+    let b: [u8] = hex
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let hi_c = b[i * 2u64]
+        let lo_c = b[i * 2u64 + 1u64]
+        let hi = if hi_c >= 97u8 { hi_c - 87u8 } else { hi_c - 48u8 }
+        let lo = if lo_c >= 97u8 { lo_c - 87u8 } else { lo_c - 48u8 }
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+// Audit Fix 1 (P0): Victim Session-Revocation DoS & Missing Brute-Force Rate Limit
+test "w16b_p0_refresh_victim_dos_prior_replay_during_cooldown_and_bruteforce_limit" {
+    let rcfg = RefreshConfig {
+        window_ms: 60_000u64
+        max_refreshes_per_window: 3u32
+        _pad0: 0u32
+        min_interval_ms: 2_000u64
+        cooldown_ms: 20_000u64
+        access_ttl_ms: 300_000u64
+    }
+    let rm = TokenRefreshMachine.new("https://auth.pe.dev", "pe-game", rcfg)?
+    let acc = AccountId.new(.Steam, "victim_steam_1")?
+    let sign_k = "signing-key-refresh-audit-001"
+
+    let g1 = rm.issue_initial("puid_victim", acc, RoleKind.Player.default_scopes(), "rt-valid-gen1", sign_k, .None, 100_000u64)?
+    assert g1.generation == 1u32
+    assert rm.state_of("puid_victim") == .Some(.Active)
+
+    // (a) Unauthenticated attacker sends `gen=0` + garbage secret -> MUST NOT revoke victim!
+    assert (try rm.refresh("puid_victim", "garbage-secret-00", 0u32, "rt-attacker-next", sign_k, .None, 100_100u64)).is_err()
+    assert rm.state_of("puid_victim") == .Some(.Active)
+    // Victim can still rotate cleanly to generation 2!
+    let g2 = rm.refresh("puid_victim", "rt-valid-gen1", 1u32, "rt-valid-gen2", sign_k, .None, 103_000u64)?
+    assert g2.generation == 2u32 && rm.state_of("puid_victim") == .Some(.Active)
+
+    // (a2) Attacker sends stale gen=1 with WRONG secret -> MUST NOT revoke victim!
+    assert (try rm.refresh("puid_victim", "wrong-secret-for-g1", 1u32, "rt-attacker-next", sign_k, .None, 103_100u64)).is_err()
+    assert rm.state_of("puid_victim") == .Some(.Active)
+
+    // (c) Repeated wrong secrets hit rate limit / cooldown (attempt #4 > max_refreshes_per_window=3)!
+    assert (try rm.refresh("puid_victim", "brute-force-guess-1", 2u32, "rt-attacker-next", sign_k, .None, 103_200u64)).is_err()
+    assert rm.state_of("puid_victim") == .Some(.CoolingDown)
+    // Further brute-force guesses during cooldown stay blocked (never revoking victim)
+    assert (try rm.refresh("puid_victim", "brute-force-guess-2", 2u32, "rt-attacker-next", sign_k, .None, 105_000u64)).is_err()
+    assert rm.state_of("puid_victim") == .Some(.CoolingDown)
+
+    // (b) Genuine replay of prior rotated valid `(gen=1, "rt-valid-gen1")` IMMEDIATELY revokes
+    //     the session family EVEN WHILE `.CoolingDown`!
+    assert (try rm.refresh("puid_victim", "rt-valid-gen1", 1u32, "rt-evil-stolen", sign_k, .None, 106_000u64)).is_err()
+    assert rm.state_of("puid_victim") == .Some(.Revoked)
+    // Victim's current gen=2 token is now permanently revoked even after cooldown expires
+    assert (try rm.refresh("puid_victim", "rt-valid-gen2", 2u32, "rt-valid-gen3", sign_k, .None, 200_000u64)).is_err()
+
+    // Verify bounded 8-entry prior secret history across 10 rotations
+    let rcfg_hist = RefreshConfig {
+        window_ms: 1000u64
+        max_refreshes_per_window: 20u32
+        _pad0: 0u32
+        min_interval_ms: 10u64
+        cooldown_ms: 5000u64
+        access_ttl_ms: 60_000u64
+    }
+    let rm2 = TokenRefreshMachine.new("https://auth.pe.dev", "pe-game", rcfg_hist)?
+    let _ = rm2.issue_initial("puid_hist", acc, RoleKind.Player.default_scopes(), "hist-secret-01", sign_k, .None, 1000u64)?
+    let cur_sec = "hist-secret-01"
+    let t_h: u64 = 1000u64
+    for k in 1u32..11u32 {
+        t_h += 50u64
+        let nxt_sec = "hist-secret-${k + 1u32}_pad"
+        let gr = rm2.refresh("puid_hist", cur_sec, k, nxt_sec, sign_k, .None, t_h)?
+        assert gr.generation == k + 1u32
+        cur_sec = move nxt_sec
+    }
+    // Session is now at gen 11; history holds last 8 rotated gens (3..=10).
+    if rm2.sessions.get_view("puid_hist") is .Some(sv) {
+        assert sv.prior_secrets.len() == ONLINE_MAX_REFRESH_HISTORY
+    } else {
+        assert false
+    }
+    // Gen 1 (evicted > 8 rotations ago) fails as invalid without revoking; gen 3 (in history) revokes!
+    assert (try rm2.refresh("puid_hist", "hist-secret-01", 1u32, "hist-next-99", sign_k, .None, t_h + 50u64)).is_err()
+    assert rm2.state_of("puid_hist") == .Some(.Active)
+    assert (try rm2.refresh("puid_hist", "hist-secret-3_pad", 3u32, "hist-next-99", sign_k, .None, t_h + 100u64)).is_err()
+    assert rm2.state_of("puid_hist") == .Some(.Revoked)
+}
+
+// Audit Fix 2 (P0): `dt == 0` / Per-Packet Lag-Slack Teleport Bypass & `u64::MAX` Overflow
+test "w16b_p0_anticheat_zero_dt_leaky_bucket_u64_max_and_120hz_jitter" {
+    let ac = AntiCheatValidator.new(AntiCheatConfig.default())
+
+    // (a) 1,000 packets at dt=0 moving 0.24 m/pkt at rtt=0 -> immediate flags, trust=0, last_pos unchanged!
+    assert ac.validate_kinematic("tp_zero_rtt0", [0.0, 0.0, 0.0], 10_000u64, 0u32) is .None
+    let flags_rtt0: u64 = 0u64
+    let x0: f64 = 0.0
+    for _ in 0u64..1000u64 {
+        x0 += 0.24
+        if ac.validate_kinematic("tp_zero_rtt0", [x0, 0.0, 0.0], 10_000u64, 0u32) is .Some(f) {
+            assert f.kind == .Teleport
+            flags_rtt0 += 1u64
+        }
+    }
+    assert flags_rtt0 == 1000u64
+    assert ac.is_flagged("tp_zero_rtt0") && ac.trust_score("tp_zero_rtt0") == 0.0f32
+    if ac.players.get_view("tp_zero_rtt0") is .Some(ps) {
+        assert ps.last_pos[0u64] == 0.0
+    } else {
+        assert false
+    }
+
+    // (b) 1,000 packets at dt=0 moving 2.32 m/pkt at rtt=300 -> immediate flags, trust=0, last_pos unchanged!
+    assert ac.validate_kinematic("tp_zero_rtt300", [0.0, 0.0, 0.0], 10_000u64, 300u32) is .None
+    let flags_rtt300: u64 = 0u64
+    let x300: f64 = 0.0
+    for _ in 0u64..1000u64 {
+        x300 += 2.32
+        if ac.validate_kinematic("tp_zero_rtt300", [x300, 0.0, 0.0], 10_000u64, 300u32) is .Some(f) {
+            assert f.kind == .Teleport
+            flags_rtt300 += 1u64
+        }
+    }
+    assert flags_rtt300 == 1000u64
+    assert ac.is_flagged("tp_zero_rtt300") && ac.trust_score("tp_zero_rtt300") == 0.0f32
+    if ac.players.get_view("tp_zero_rtt300") is .Some(ps) {
+        assert ps.last_pos[0u64] == 0.0
+    } else {
+        assert false
+    }
+
+    // (c) 1,000 packets at dt=1 ms moving 0.24 m/pkt (rtt=0) -> leaky bucket caps total excess at 1 burst!
+    assert ac.validate_kinematic("tp_1ms_flood", [0.0, 0.0, 0.0], 20_000u64, 0u32) is .None
+    let flags_1ms: u64 = 0u64
+    let x1: f64 = 0.0
+    let t1: u64 = 20_000u64
+    for _ in 0u64..1000u64 {
+        t1 += 1u64
+        x1 += 0.24
+        if ac.validate_kinematic("tp_1ms_flood", [x1, 0.0, 0.0], t1, 0u32) is .Some(_) {
+            flags_1ms += 1u64
+        }
+    }
+    assert flags_1ms > 980u64
+    assert ac.is_flagged("tp_1ms_flood") && ac.trust_score("tp_1ms_flood") == 0.0f32
+    if ac.players.get_view("tp_1ms_flood") is .Some(ps) {
+        // Could NEVER accumulate > 1 single burst (~2.2 m), nowhere near 240 m!
+        assert ps.last_pos[0u64] < 3.0
+    } else {
+        assert false
+    }
+
+    // (c2) 1,000 packets at dt=1 ms moving 0.50 m/pkt at rtt=300 -> leaky bucket caps total excess at 1 burst!
+    assert ac.validate_kinematic("tp_1ms_rtt300", [0.0, 0.0, 0.0], 20_000u64, 300u32) is .None
+    let flags_1ms_300: u64 = 0u64
+    let x1_300: f64 = 0.0
+    let t1_300: u64 = 20_000u64
+    for _ in 0u64..1000u64 {
+        t1_300 += 1u64
+        x1_300 += 0.50
+        if ac.validate_kinematic("tp_1ms_rtt300", [x1_300, 0.0, 0.0], t1_300, 300u32) is .Some(_) {
+            flags_1ms_300 += 1u64
+        }
+    }
+    assert flags_1ms_300 > 990u64
+    assert ac.is_flagged("tp_1ms_rtt300") && ac.trust_score("tp_1ms_rtt300") == 0.0f32
+    if ac.players.get_view("tp_1ms_rtt300") is .Some(ps) {
+        assert ps.last_pos[0u64] < 3.0
+    } else {
+        assert false
+    }
+
+    // Huge finite coordinates (dx*dx -> +Inf) fail closed as Teleport!
+    assert ac.validate_kinematic("tp_huge", [0.0, 0.0, 0.0], 1000u64, 20u32) is .None
+    let .Some(f_huge) = ac.validate_kinematic("tp_huge", [1.0e200, 0.0, 0.0], 1100u64, 20u32) else { assert false; return }
+    assert f_huge.kind == .Teleport
+
+    // (d) `now_ms == u64::MAX` MUST NOT panic (saturating_add on dt_ms + lag_bonus_ms)!
+    let u64_max: u64 = 18446744073709551615u64
+    assert ac.validate_kinematic("edge_u64", [0.0, 0.0, 0.0], 0u64, 300u32) is .None
+    assert ac.validate_kinematic("edge_u64", [10.0, 0.0, 0.0], u64_max, 300u32) is .None
+    // Another packet at u64::MAX with non-zero displacement flags cleanly (dt == 0)
+    assert ac.validate_kinematic("edge_u64", [11.0, 0.0, 0.0], u64_max, 300u32) is .Some(_)
+    // Near u64::MAX small step also safe
+    assert ac.validate_kinematic("edge_u64_b", [0.0, 0.0, 0.0], u64_max - 100u64, 300u32) is .None
+    assert ac.validate_kinematic("edge_u64_b", [1.0, 0.0, 0.0], u64_max, 300u32) is .None
+
+    // (e) Normal 120-tick (120 Hz) gameplay with timing jitter & RTT variance -> 0 false positives!
+    let t120: u64 = 50_000u64
+    let x120: f64 = 0.0
+    assert ac.validate_kinematic("legit_120hz", [x120, 0.0, 0.0], t120, 60u32) is .None
+    for tick in 0u64..120u64 {
+        // Alternate 4 ms and 13 ms arrival intervals (~118 Hz avg) at 11.2 m/s with varying RTT 40..120 ms
+        let dt = if (tick % 2u64) == 0u64 { 4u64 } else { 13u64 }
+        t120 += dt
+        x120 += 0.095 // ~11.18 m/s average across 8.5 ms mean tick
+        let rtt = 40u32 + ((tick % 5u64) * 20u64).to_u32()
+        assert ac.validate_kinematic("legit_120hz", [x120, 0.0, 0.0], t120, rtt) is .None
+    }
+    assert ac.trust_score("legit_120hz") == 100.0f32 && !ac.is_flagged("legit_120hz")
+}
+
+// Audit Fix 3 (P1): JWT Duplicate-Key Claim Smuggling, RFC 7515 `crit`, Header Cap <= 512 B & RFC 4231
+test "w16b_p1_jwt_duplicate_keys_crit_header_cap_and_rfc4231_hmac" {
+    let secret = "super-secret-jwt-audit-key-2026"
+    let val = TokenValidator.new("https://auth.pe.dev", "pe-game", secret)?
+    let valid_hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let valid_pay = "{\"sub\":\"puid_1\",\"platform\":\"steam\",\"ext_id\":\"s1\",\"iss\":\"https://auth.pe.dev\",\"aud\":\"pe-game\",\"iat\":100000,\"nbf\":100000,\"exp\":200000,\"jti\":\"jti-ok\",\"scope\":\"play\",\"gen\":1}"
+    let ok_tok = sign_raw_jwt(valid_hdr, valid_pay, secret)
+    let ok_c = val.verify_jwt(ok_tok, 150_000u64, false)?
+    assert ok_c.sub == "puid_1"
+
+    // 1. Duplicate `"sub"` key in payload -> strictly rejected!
+    let dup_sub_pay = "{\"sub\":\"puid_admin\",\"sub\":\"puid_1\",\"platform\":\"steam\",\"ext_id\":\"s1\",\"iss\":\"https://auth.pe.dev\",\"aud\":\"pe-game\",\"iat\":100000,\"nbf\":100000,\"exp\":200000,\"jti\":\"jti-d1\",\"scope\":\"play\",\"gen\":1}"
+    assert (try val.verify_jwt(sign_raw_jwt(valid_hdr, dup_sub_pay, secret), 150_000u64, false)).is_err()
+
+    // 2. Duplicate `"exp"` key in payload -> strictly rejected!
+    let dup_exp_pay = "{\"sub\":\"puid_1\",\"platform\":\"steam\",\"ext_id\":\"s1\",\"iss\":\"https://auth.pe.dev\",\"aud\":\"pe-game\",\"iat\":100000,\"nbf\":100000,\"exp\":200000,\"exp\":100001,\"jti\":\"jti-d2\",\"scope\":\"play\",\"gen\":1}"
+    assert (try val.verify_jwt(sign_raw_jwt(valid_hdr, dup_exp_pay, secret), 150_000u64, false)).is_err()
+
+    // 3. Unicode-escaped duplicate `"\u0073ub"` vs `"sub"` -> strictly rejected!
+    let esc_sub_pay = "{\"sub\":\"puid_1\",\"\\u0073ub\":\"puid_evil\",\"platform\":\"steam\",\"ext_id\":\"s1\",\"iss\":\"https://auth.pe.dev\",\"aud\":\"pe-game\",\"iat\":100000,\"nbf\":100000,\"exp\":200000,\"jti\":\"jti-d3\",\"scope\":\"play\",\"gen\":1}"
+    assert (try val.verify_jwt(sign_raw_jwt(valid_hdr, esc_sub_pay, secret), 150_000u64, false)).is_err()
+
+    // 4. Duplicate `"alg"` key in header -> strictly rejected!
+    let dup_alg_hdr = "{\"alg\":\"HS256\",\"alg\":\"none\",\"typ\":\"JWT\"}"
+    assert (try val.verify_jwt(sign_raw_jwt(dup_alg_hdr, valid_pay, secret), 150_000u64, false)).is_err()
+
+    // 5. RFC 7515 `"crit":["b64"]` header extension -> strictly rejected!
+    let crit_hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"crit\":[\"b64\"]}"
+    assert (try val.verify_jwt(sign_raw_jwt(crit_hdr, valid_pay, secret), 150_000u64, false)).is_err()
+
+    // 6. Oversized header segment > 512 B rejected prior to HMAC!
+    let pad_bytes = Vec.filled<u8>(420u64, 97u8) // 420 'a' -> JSON > 440 B -> Base64URL > 580 B > 512 B
+    let pad_str = std.text.from_utf8_lossy(pad_bytes.view_of())
+    let big_hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"x\":\"${pad_str}\"}"
+    let big_tok = sign_raw_jwt(big_hdr, valid_pay, secret)
+    assert (try val.verify_jwt(big_tok, 150_000u64, false)).is_err()
+
+    // 7. RFC 4231 HMAC-SHA256 official test vectors (including `key.len() == 131 > 64 B`!)
+    // Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let tc2 = hmac_sha256_raw(b"Jefe", b"what do ya want for nothing?")
+    let exp2 = hex_to_bytes32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert bytes_eq(tc2, exp2)
+
+    // Test Case 6: key = 0xaa * 131 (> 64 B block size, exercises SHA-256 key hashing!)
+    let key131 = Vec.filled<u8>(131u64, 0xAAu8)
+    let tc6 = hmac_sha256_raw(key131.view_of(), b"Test Using Larger Than Block-Size Key - Hash Key First")
+    let exp6 = hex_to_bytes32("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert bytes_eq(tc6, exp6)
+
+    // Test Case 7: key = 0xaa * 131 (> 64 B) AND data = 152 B (> 64 B)
+    let tc7 = hmac_sha256_raw(
+        key131.view_of(),
+        b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+    )
+    let exp7 = hex_to_bytes32("9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+    assert bytes_eq(tc7, exp7)
+}
+
+// Audit Fix 4 (P1): 2-Device Offline Fork Silent Data Loss in Cloud Saves
+test "w16b_p1_cloud_save_2device_offline_fork_conflict_and_clsv" {
+    // Common synced ancestor: rev=1 ("root")
+    let root = CloudSaveSlot.new("story", 1u64, 0u64, .None, "pc-a", 1000u64, 10u64, mk_bytes(b"root"))?
+
+    // Device A offline edits once: rev=2 "A" (base=rev 1, sha=root)
+    let dev_a = CloudSaveSlot.new("story", 2u64, 1u64, .Some(root.content_sha256.clone()), "pc-a", 2000u64, 500u64, mk_bytes(b"A"))?
+
+    // Device B offline edits twice: rev=2 "B" -> rev=3 "C" (base=rev 2, sha=B != sha=A!)
+    let dev_b1 = CloudSaveSlot.new("story", 2u64, 1u64, .Some(root.content_sha256.clone()), "deck-b", 1500u64, 200u64, mk_bytes(b"B"))?
+    let dev_b2 = CloudSaveSlot.new("story", 3u64, 2u64, .Some(dev_b1.content_sha256.clone()), "deck-b", 2500u64, 250u64, mk_bytes(b"C"))?
+
+    // CRITICAL: Must classify `.Conflict` (NEVER `.FastForward`), preserving Device A's save!
+    assert detect_cloud_conflict(dev_a, dev_b2) == .Conflict
+    assert detect_cloud_conflict(dev_b2, dev_a) == .Conflict
+
+    // Conflict policy (.KeepHigherProgress) preserves Device A's save ("A", progress 500 > 250)!
+    let res = resolve_cloud_sync(dev_a, dev_b2, .KeepHigherProgress, "pc-a", 3000u64, |_l: view CloudSaveSlot, _r: view CloudSaveSlot| -> Vec<u8> { Vec.new<u8>() })?
+    assert res.kind == .Conflict && res.policy_applied == .Some(.KeepHigherProgress)
+    assert bytes_eq(res.resolved.payload.view_of(), b"A")
+    assert res.resolved.revision == 4u64 && res.resolved.base_revision == 3u64
+    assert res.resolved.base_content_sha256 == .Some(dev_b2.content_sha256.clone())
+    // Syncing the resolved merge over Device B's rev=3 now legitimately FastForwards!
+    assert detect_cloud_conflict(res.resolved, dev_b2) == .FastForward
+
+    // Slot with missing base_content_sha256 fails closed to `.Conflict` (never unverified FF)
+    let unverified = CloudSaveSlot.new("story", 4u64, 3u64, .None, "rogue", 3100u64, 1u64, mk_bytes(b"rogue"))?
+    assert detect_cloud_conflict(unverified, dev_b2) == .Conflict
+
+    // CLSV v1 roundtrip preserves `base_content_sha256` and rejects invalid base SHA-256
+    assert (try CloudSaveSlot.new("story", 2u64, 1u64, .Some("not-a-sha256"), "pc-a", 1000u64, 1u64, mk_bytes(b"x"))).is_err()
+    let bundle = Vec.with_capacity<CloudSaveSlot>(2u64)
+    bundle.push(root.duplicate())
+    bundle.push(dev_b2.duplicate())
+    let wire = encode_clsv_bundle(bundle.view_of())?
+    let dec = decode_clsv_bundle(wire.view_of())?
+    assert dec.len() == 2u64
+    assert dec[0u64].base_content_sha256 is .None
+    assert dec[1u64].base_content_sha256 == .Some(dev_b1.content_sha256.clone())
+}
+
+// Audit Fix 5 (P1): Glicko-2 Illinois Volatility Bracketing & Rating Clamp
+test "w16b_p1_glicko2_extreme_upset_bracketing_and_rating_clamp" {
+    // Exact audit extreme upset: (r=500, rd=350, vol=0.06) beats (7000, 30) at tau=0.5
+    let p = Glicko2Rating.new(500.0, 350.0, 0.06)?
+    let opp = Glicko2Outcome { opponent_rating: 7000.0, opponent_rd: 30.0, score: 1.0 }
+
+    // Directly verify root bracketing `f_a * f_b <= 0.0` at Illinois bracket endpoints
+    let mu = (p.rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+    let phi = p.rd / GLICKO2_SCALE
+    let mu_j = (opp.opponent_rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+    let phi_j = opp.opponent_rd / GLICKO2_SCALE
+    let g_j = glicko2_g(phi_j)
+    let e_j = glicko2_expected(mu, mu_j, phi_j)
+    let v = 1.0 / (g_j * g_j * e_j * (1.0 - e_j))
+    let delta = v * g_j * (1.0 - e_j)
+    let phi_sq = phi * phi
+    let delta_sq = delta * delta
+    let a = std.f64.ln(p.volatility * p.volatility)
+    let b_pt = std.f64.ln(delta_sq - phi_sq - v)
+    let f_a = glicko2_vol_f(a, delta_sq, phi_sq, v, a, 0.25)
+    let f_b = glicko2_vol_f(b_pt, delta_sq, phi_sq, v, a, 0.25)
+    assert std.f64.is_finite(f_a) && std.f64.is_finite(f_b)
+    assert f_a > 0.0 && f_b < 0.0 && f_a * f_b <= 0.0
+
+    let next = p.update([opp], 0.5)?
+    next.validate()?
+    assert next.volatility > 0.06
+    assert next.rating > 500.0
+
+    // Out-of-range opponent_rating rejected consistently with [-10000, 10000]
+    assert (try p.update([Glicko2Outcome { opponent_rating: 15_000.0, opponent_rd: 50.0, score: 1.0 }], 0.5)).is_err()
+    assert (try p.update([Glicko2Outcome { opponent_rating: -15_000.0, opponent_rd: 50.0, score: 0.0 }], 0.5)).is_err()
+
+    // Extreme high-rating win streak clamps `next.rating <= 10000.0` so `.validate()` always passes!
+    let top = Glicko2Rating.new(9950.0, 350.0, 0.06)?
+    let wins = Vec.with_capacity<Glicko2Outcome>(20u64)
+    for _ in 0u64..20u64 {
+        wins.push(Glicko2Outcome { opponent_rating: 10_000.0, opponent_rd: 30.0, score: 1.0 })
+    }
+    let after_top = top.update(wins.view_of(), 0.5)?
+    after_top.validate()?
+    assert after_top.rating <= GLICKO2_MAX_RATING && after_top.rating >= GLICKO2_MIN_RATING
+}
+
+// Audit Fix 6 (P1 & P2): Social Caps & Atomicity, Length-Prefixed Digests, Substantive State Digest,
+// Backfill Finite Checks, `party_skill_bonus` Alignment & `IdentityGraph.merge_puids` Hardening
+test "w16b_p1_p2_social_digests_backfill_party_bonus_and_merge_hardening" {
+    // 1. Per-sender pending-invite cap (32) prevents spammer DoS on other players (global cap 4096)
+    let soc = SocialService.new()
+    for i in 0u64..SOCIAL_MAX_INVITES_PER_SENDER {
+        assert !soc.send_friend_invite("spammer", "target_${i}", 1000u64 + i)?
+    }
+    // 33rd invite from spammer REJECTED!
+    assert (try soc.send_friend_invite("spammer", "target_overflow", 2000u64)).is_err()
+    // Honest player can still send invites freely!
+    assert !soc.send_friend_invite("honest_alice", "honest_bob", 2001u64)?
+
+    // 2. Atomic bidirectional capacity pre-check in `accept_friend_invite`
+    let soc_cap = SocialService.new()
+    // Send invite from `full_user` to `fresh_acceptor` first
+    assert !soc_cap.send_friend_invite("full_user", "fresh_acceptor", 100u64)?
+    // Fill `full_user` to exact `SOCIAL_MAX_FRIENDS` (512)
+    for i in 0u64..SOCIAL_MAX_FRIENDS {
+        let f_id = "f_${i}"
+        assert !soc_cap.send_friend_invite(f_id, "full_user", 200u64 + i)?
+        soc_cap.accept_friend_invite("full_user", f_id)?
+    }
+    // Accepting when `full_user` is at 512 friends MUST FAIL atomically:
+    // `fresh_acceptor` MUST remain with 0 friends (NO half-mutated one-way friendship!)
+    assert (try soc_cap.accept_friend_invite("fresh_acceptor", "full_user")).is_err()
+    assert soc_cap.friends_of("fresh_acceptor").is_empty()
+    assert !soc_cap.are_friends("fresh_acceptor", "full_user")
+
+    // 3. Length-prefixed digests prevent delimiter-shift collisions in `EntitlementLedger` & `IdentityGraph`
+    let led_a = EntitlementLedger.new()
+    let led_b = EntitlementLedger.new()
+    let _ = led_a.grant("a|b", "c", "item", .Consumable, 1u64, 100u64)?
+    let _ = led_b.grant("a", "b|c", "item", .Consumable, 1u64, 100u64)?
+    assert led_a.ledger_digest != led_b.ledger_digest
+    assert led_a.verify_chain_digest() && led_b.verify_chain_digest()
+
+    let g_a = IdentityGraph.new(1u32)
+    let g_b = IdentityGraph.new(1u32)
+    let _ = g_a.register_or_get(AccountId.new(.Native, "u1")?, "Al|ice", 100u64)?
+    let _ = g_b.register_or_get(AccountId.new(.Native, "u1")?, "Ali|ce", 100u64)?
+    assert g_a.canonical_digest() != g_b.canonical_digest()
+
+    // 4. `OnlineSubsystemState.canonical_digest` hashes substantive state across subsystems
+    let st = OnlineSubsystemState.new(
+        99u32, "https://auth.pe.dev", "pe-live", "substantive-digest-secret",
+        MatchmakingConfig.default(2u32, 1u32),
+    )?
+    let d0 = st.canonical_digest()
+    // Cloud save overwrite (same slot count = 1, different content!) MUST change digest
+    let sl1 = CloudSaveSlot.new("slot1", 1u64, 0u64, .None, "pc", 100u64, 10u64, mk_bytes(b"v1"))?
+    st.cloud_saves.put_slot("p1", move sl1)?
+    let d1 = st.canonical_digest()
+    assert d1 != d0
+    let sl2 = CloudSaveSlot.new("slot1", 2u64, 1u64, .None, "pc", 200u64, 20u64, mk_bytes(b"v2"))?
+    st.cloud_saves.put_slot("p1", move sl2)?
+    let d2 = st.canonical_digest()
+    assert d2 != d1
+    // Stats value mutation (same player count = 1!) MUST change digest
+    st.stats.define_stat(StatDefinition { stat_id: "wins", aggregation: .Sum, default_value: 0i64, min_bound: 0i64, max_bound: 1000i64 })?
+    let _ = st.stats.ingest_stat("p1", "wins", 1i64, 300u64)?
+    let d3 = st.canonical_digest()
+    assert d3 != d2
+    let _ = st.stats.ingest_stat("p1", "wins", 1i64, 400u64)?
+    let d4 = st.canonical_digest()
+    assert d4 != d3
+    // Rich presence update (same player count!) MUST change digest
+    st.social.set_presence(RichPresence.new("p1", .Online, "Lobby A", 500u64))?
+    let d5 = st.canonical_digest()
+    assert d5 != d4
+    st.social.set_presence(RichPresence.new("p1", .InMatch, "Arena B", 600u64))?
+    let d6 = st.canonical_digest()
+    assert d6 != d5
+
+    // 5. `BackfillRequest` rejects NaN / Inf floats AND aligns `party_skill_bonus`
+    let mm_cfg = MatchmakingConfig.default(2u32, 2u32)
+    mm_cfg.base_skill_window = 500.0
+    mm_cfg.party_skill_bonus = 80.0
+    let q = MatchmakingQueue.new(mm_cfg)?
+
+    // Duo party (avg raw = 1500, effective = 1580) vs 2 solos (1600, 1560)
+    let duo = Vec.new<PartyMember>()
+    duo.push(PartyMember.new("du1", Glicko2Rating.new(1500.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    duo.push(PartyMember.new("du2", Glicko2Rating.new(1500.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q.enqueue("t_duo", .Some("party-1"), move duo, 1000u64, true)?
+    let so1 = Vec.new<PartyMember>()
+    so1.push(PartyMember.new("s1", Glicko2Rating.new(1600.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q.enqueue("t_s1", .None, move so1, 1000u64, true)?
+    let so2 = Vec.new<PartyMember>()
+    so2.push(PartyMember.new("s2", Glicko2Rating.new(1560.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q.enqueue("t_s2", .None, move so2, 1000u64, true)?
+
+    let formed = q.step(1000u64)
+    assert formed.len() == 1u64
+    let m = formed[0u64]
+    // Both teams have mean_rating == 1580.0 (duo includes +80 party_skill_bonus, matching skill_spread == 0.0!)
+    assert std.f64.abs(m.teams[0u64].mean_rating - 1580.0) < 1.0e-6
+    assert std.f64.abs(m.teams[1u64].mean_rating - 1580.0) < 1.0e-6
+    assert std.f64.abs(std.f64.abs(m.teams[0u64].mean_rating - m.teams[1u64].mean_rating) - m.skill_spread) < 1.0e-6
+
+    // Backfill with NaN target_rating or Inf team_rating_sums MUST return .None!
+    let duo_bf = Vec.new<PartyMember>()
+    duo_bf.push(PartyMember.new("bf1", Glicko2Rating.new(1500.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    duo_bf.push(PartyMember.new("bf2", Glicko2Rating.new(1500.0, 60.0, 0.06)?, mk_pings([("us-east", 20u32)])))
+    q.enqueue("t_bf_duo", .Some("party-bf"), move duo_bf, 2000u64, true)?
+
+    let nan_req = BackfillRequest {
+        match_id: "m_nan", region_id: "us-east",
+        team_rating_sums: mk_f64_vec([3160.0, 0.0]),
+        team_member_counts: mk_u32_vec([2u32, 0u32]),
+        open_slots_per_team: mk_u32_vec([0u32, 2u32]),
+        existing_puids: Vec.new<str>(), existing_blocked: Vec.new<str>(),
+        target_rating: 0.0 / 0.0, created_ms: 2000u64,
+    }
+    assert q.try_backfill(mut nan_req, 2000u64) is .None
+
+    let inf_req = BackfillRequest {
+        match_id: "m_inf", region_id: "us-east",
+        team_rating_sums: mk_f64_vec([1.0 / 0.0, 0.0]),
+        team_member_counts: mk_u32_vec([2u32, 0u32]),
+        open_slots_per_team: mk_u32_vec([0u32, 2u32]),
+        existing_puids: Vec.new<str>(), existing_blocked: Vec.new<str>(),
+        target_rating: 1580.0, created_ms: 2000u64,
+    }
+    assert q.try_backfill(mut inf_req, 2000u64) is .None
+
+    // Valid backfill with party_skill_bonus updates `team_rating_sums` consistently with effective_rating!
+    let ok_req = BackfillRequest {
+        match_id: "m_ok", region_id: "us-east",
+        team_rating_sums: mk_f64_vec([3160.0, 0.0]),
+        team_member_counts: mk_u32_vec([2u32, 0u32]),
+        open_slots_per_team: mk_u32_vec([0u32, 2u32]),
+        existing_puids: Vec.new<str>(), existing_blocked: Vec.new<str>(),
+        target_rating: 1580.0, created_ms: 2000u64,
+    }
+    let .Some(bf_out) = q.try_backfill(mut ok_req, 2000u64) else { assert false; return }
+    assert bf_out.team_index == 1u32
+    assert std.f64.abs(bf_out.resulting_spread) < 1.0e-6
+    // Effective sum = (1500 + 80) * 2 = 3160.0 (NOT raw 3000.0!)
+    assert std.f64.abs(ok_req.team_rating_sums[1u64] - 3160.0) < 1.0e-6
+
+    // 6. `IdentityGraph.merge_puids`: path compression over 20 chained merges + scope intersection!
+    let g_chain = IdentityGraph.new(42u32)
+    // Register 21 PUIDs (using Native accounts; unlink won't apply — alternate platforms per merge by unlinking first?
+    // Even simpler: keep each PUID on a distinct platform? There are 9 platforms, so for 20 chained merges
+    // create 20 PUIDs and after each merge unlink the absorbed account so we can chain 20+ merges cleanly!)
+    let plats: [PlatformKind; 2] = [.Steam, .Epic]
+    let p_cur = g_chain.register_or_get(AccountId.new(.Native, "chain_root")?, "Root", 100u64)?
+    let p_first = p_cur.clone()
+    for step in 0u64..20u64 {
+        let p_next = g_chain.register_or_get(AccountId.new(plats[step % 2u64], "chain_${step}")?, "N${step}", 101u64 + step)?
+        // Merge `p_cur` INTO `p_next` -> chain grows: p_first -> ... -> p_next!
+        let cur_acc_list = g_chain.linked_accounts(p_cur)
+        g_chain.merge_puids(p_next, p_cur, 200u64 + step)?
+        // Unlink old credentials on `p_next` so platform slots remain free for next iteration
+        for ci in 0u64..cur_acc_list.len() {
+            g_chain.unlink_account(p_next, cur_acc_list[ci], 200u64 + step)?
+        }
+        p_cur = p_next
+    }
+    // Despite 20 chained merges (> 16 hop cap!), path compression resolves `p_first` in 1 hop!
+    assert g_chain.resolve_canonical_puid(p_first) == p_cur
+    assert g_chain.merged_aliases.get_view(p_first) == .Some(p_cur.clone())
+
+    // Scope intersection on merge: revoked scope MUST NOT be restored by merging with a fresh alt!
+    let g_sc = IdentityGraph.new(7u32)
+    let p_ban = g_sc.register_or_get(AccountId.new(.Steam, "banned_u")?, "Banned", 100u64)?
+    let p_alt = g_sc.register_or_get(AccountId.new(.Epic, "fresh_alt")?, "Alt", 101u64)?
+    g_sc.revoke_scope(p_ban, SCOPE_MATCHMAKING | SCOPE_FRIENDS, 102u64)?
+    g_sc.merge_puids(p_ban, p_alt, 103u64)?
+    let .Some(merged_prof) = g_sc.profile_view(p_ban) else { assert false; return }
+    assert !scopes_allow(merged_prof.scopes, SCOPE_MATCHMAKING)
+    assert !scopes_allow(merged_prof.scopes, SCOPE_FRIENDS)
+    assert scopes_allow(merged_prof.scopes, SCOPE_PLAY)
+}
+
+priv fn mk_f64_vec(xs: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn mk_u32_vec(xs: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn w16c_run_author_cmd(
+    plugin: NetworkAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    mut records: pe_codec.SortedMap<str>,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_w16c")
+    for _ in 0u64..32u64 {
+        let step = try pe_plugin.dispatch_author_command<NetworkAuthorPlugin>(plugin, reg, mut ctx, cmd, args_json)
+        match move step {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let c = ctx.changed[ci]
+                    match c.text {
+                        .Some(txt) => { let _ = records.insert(c.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(c.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without open ask" }
+                }
+                let ans = match ask {
+                    .Record { path } => match records.get_view(path) {
+                        .Some(txt) => pe_plugin.Answer.Text { text: txt.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "author command exceeded ask budget" }
+}
+
+priv fn w16c_enqueue_and_flush(
+    plugin: NetworkAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    mut records: pe_codec.SortedMap<str>,
+    space: str,
+    op_id: str,
+    change_json: str,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let enq_args = "{\"space\":${json_str_lit(space)},\"operation\":${json_str_lit(op_id)},\"change\":${change_json},\"requestKey\":\"req_${op_id}_enq\"}"
+    let enq_out = w16c_run_author_cmd(plugin, reg, mut records, "network.enqueue", enq_args)?
+    let enq_v = std.json.Value.parse(enq_out) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed enqueue response" }
+    }
+    assert json_str_field(enq_v, "status") == .Some("pending")
+
+    let fl_args = "{\"space\":${json_str_lit(space)},\"operation\":${json_str_lit(op_id)},\"requestKey\":\"req_${op_id}_fl\"}"
+    let fl_out = w16c_run_author_cmd(plugin, reg, mut records, "network.flush", fl_args)?
+    std.json.Value.parse(fl_out) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed flush response" }
+    }
+}
+
+// ============================================================================
+// Wave W16C-LIVE-WIRING: End-to-End Runtime, PENT+W16O, CoW Rollback & Author Dispatch
+// ============================================================================
+
+test "w16c_live_online_wiring_dormancy_pent_author_dispatch_and_cow_rollback" {
+    let sim = NetworkSimPlugin {}
+
+    // 1. Prove strictly O(1) 0-alloc dormancy across 30 ticks + byte-identical dormant PENT snapshot
+    let dorm = NetworkPluginState.dormant(77u32)
+    assert !dorm.has_online() && dorm.online.is_dormant()
+    let dorm_snap0 = pe_plugin.PluginState.snapshot(dorm)
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=30u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 77u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut dorm, ctx) catch { _ => { assert false; return } }
+        let matched = dorm.step_online_matchmaking(t.to_u64() * 16u64)
+        assert matched.is_empty()
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 - alloc0 == 0u64
+    let dorm_snap1 = pe_plugin.PluginState.snapshot(dorm)
+    assert bytes_eq(dorm_snap0.view_of(), dorm_snap1.view_of())
+    // Verify no W16O trailer magic appears in dormant PENT snapshot
+    assert dorm_snap0.len() >= 47u64
+    let has_w16o = false
+    if dorm_snap0.len() >= 4u64 {
+        for i in 0u64..(dorm_snap0.len() - 3u64) {
+            if dorm_snap0[i] == W16O_TRAILER_MAGIC[0u64]
+                && dorm_snap0[i + 1u64] == W16O_TRAILER_MAGIC[1u64]
+                && dorm_snap0[i + 2u64] == W16O_TRAILER_MAGIC[2u64]
+                && dorm_snap0[i + 3u64] == W16O_TRAILER_MAGIC[3u64]
+            {
+                has_w16o = true
+            }
+        }
+    }
+    assert !has_w16o
+
+    // 2. Mount OnlineSubsystemState onto NetworkPluginState via SimPlugin.init config, populate all domains,
+    //    verify lossless PENT+W16O snapshot/restore, stale-state clearing on rollback to dormant,
+    //    adversarial W16O trailer rejection, floating-origin shift, and O(1) CoW carry isolation!
+    let live = pe_plugin.SimPlugin.init(
+        sim, 101u32,
+        "{\"active\":true,\"mode\":\"projected\",\"online\":{\"seed\":101,\"issuer\":\"https://auth.pe.dev\",\"audience\":\"pe-live\",\"signingSecret\":\"w16c-live-secret-key-01\",\"teamCount\":2,\"teamSize\":1}}",
+    ) catch { _ => { assert false; return } }
+    assert live.active && live.has_online()
+
+    let _ = live.online.with_mut(|mut st: OnlineSubsystemState| {
+        let steam = AccountId.new(.Steam, "76561198160000001") catch { _ => return }
+        let puid = st.identity.register_or_get(steam, "Commander", 1000u64) catch { _ => return }
+        let _ = try st.social.set_presence(RichPresence.new(puid, .InLobby, "Staging", 1100u64))
+        let _ = try st.stats.define_stat(StatDefinition { stat_id: "score", aggregation: .Sum, default_value: 0i64, min_bound: 0i64, max_bound: 100_000i64 })
+        let _ = try st.stats.ingest_stat(puid, "score", 250i64, 1200u64)
+        let sl = CloudSaveSlot.new("main", 1u64, 0u64, .None, "pc", 1300u64, 100u64, mk_bytes(b"save-v1")) catch { _ => return }
+        let _ = try st.cloud_saves.put_slot(puid, move sl)
+        let _ = st.anti_cheat.validate_kinematic(puid, [10.0, 0.0, 20.0], 1400u64, 30u32)
+        let _ = try st.entitlements.grant("tx_live_1", puid, "pass_s1", .Durable, 1u64, 1500u64)
+    })
+
+    // Lossless PENT+W16O snapshot & restore roundtrip
+    let live_snap = pe_plugin.PluginState.snapshot(live)
+    assert live_snap.len() > dorm_snap0.len()
+    let restored = NetworkPluginState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut restored, live_snap.view_of()) catch { _ => { assert false; return } }
+    assert restored.has_online()
+    assert restored.online == live.online
+    assert restored.online.digest_if_active() == live.online.digest_if_active()
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(live)
+
+    // Rollback to dormant PENT snapshot MUST clear `restored.online` cleanly (zero stale state!)
+    pe_plugin.PluginState.restore(mut restored, dorm_snap0.view_of()) catch { _ => { assert false; return } }
+    assert !restored.has_online() && restored.online.is_dormant()
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(dorm)
+
+    // Adversarial truncated / OOM W16O trailer MUST fail cleanly with RestoreFailed!
+    let bad_pent = Vec.with_capacity<u8>(dorm_snap0.len() + 32u64)
+    push_bytes(mut bad_pent, dorm_snap0.view_of())
+    push_bytes(mut bad_pent, W16O_TRAILER_MAGIC)
+    bad_pent.push(W16O_TRAILER_VERSION)
+    push_u32_le(mut bad_pent, 1u32) // seed
+    push_u64_le(mut bad_pent, 1u64) // next_seq
+    push_u32_le(mut bad_pent, 0x7FFF_FFFFu32) // malicious profile count!
+    let bad_target = NetworkPluginState.dormant(0u32)
+    let bad_failed = false
+    pe_plugin.PluginState.restore(mut bad_target, bad_pent.view_of()) catch { _ => { bad_failed = true } }
+    assert bad_failed
+
+    // Floating-origin shift rebases tracked anti-cheat position cleanly (zero false teleport flag!)
+    let shift_snap_state = NetworkPluginState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut shift_snap_state, live_snap.view_of()) catch { _ => { assert false; return } }
+    pe_plugin.SimPlugin.shift_frame(sim, mut shift_snap_state, pe_math.Vec3 { x: -1000.0f32, y: 0.0f32, z: -2000.0f32 }) catch { _ => { assert false; return } }
+    let shifted_flag = shift_snap_state.online.with_mut(|mut st: OnlineSubsystemState| -> bool {
+        let steam = AccountId.new(.Steam, "76561198160000001") catch { _ => return true }
+        let .Some(puid) = st.identity.resolve_puid(steam) else { return true }
+        // Player moves 1 m in the shifted frame -> [-989, 0, -1980] must NOT trigger teleport!
+        st.anti_cheat.validate_kinematic(puid, [-989.0, 0.0, -1980.0], 1900u64, 30u32) is .Some(_)
+    })
+    assert shifted_flag == .Some(false)
+
+    // Independent `std.Cow` rollback isolation via `NetworkSimPlugin.carry`
+    let carried = NetworkPluginState.active_with_world(101u32, .Projected, SimWorld.new(101u32, MAX_TICKS))
+    let cinfo = pe_plugin.CarryInfo { from_level: "lvl_a", to_level: "lvl_b", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, live, mut carried, cinfo) catch { _ => { assert false; return } }
+    assert OnlineSubsystemSlot.shares(live.online, carried.online)
+    let live_dig_before = live.online.digest_if_active()
+    // Mutate `carried.online`: must detach CoW without mutating `live.online`!
+    let _ = carried.online.with_mut(|mut st: OnlineSubsystemState| {
+        let _ = try st.social.block_user("puid_a", "puid_evil")
+    })
+    assert !OnlineSubsystemSlot.shares(live.online, carried.online)
+    assert live.online.digest_if_active() == live_dig_before
+    assert carried.online.digest_if_active() != live_dig_before
+
+    // 3. Live `NetworkAuthorPlugin` dispatch keeping EXACT 27 commands & 2 schemas:
+    //    identity -> JWT -> social -> Glicko-2 matchmaking -> cloud-save conflict -> anti-cheat -> entitlements!
+    let author = NetworkAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(author, mut reg) catch { _ => { assert false; return } }
+    pe_plugin.AuthorPlugin.register_schemas(author, mut sreg) catch { _ => { assert false; return } }
+    assert reg.len() == 27u64
+    assert sreg.len() == 2u64
+
+    let records = pe_codec.SortedMap.new<str>()
+    let sp = "eos_live"
+
+    // Dormant online.summary query returns mounted=false before init
+    let sum0_txt = w16c_run_author_cmd(author, reg, mut records, "network.services", "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.summary\"}}") catch { _ => { assert false; return } }
+    assert sum0_txt.contains("\"mounted\":false")
+
+    // Step 3a: Initialize Online Subsystem for space `eos_live`
+    let init_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_init",
+        "{\"kind\":\"online.init\",\"seed\":7,\"issuer\":\"https://auth.pe.dev\",\"audience\":\"pe-live\",\"signingSecret\":\"w16c-author-secret-key-2026\",\"teamCount\":2,\"teamSize\":1,\"baseSkillWindow\":300,\"baseMaxPingMs\":80}",
+    ) catch { _ => { assert false; return } }
+    assert json_str_field(init_r, "status") == .Some("committed")
+
+    // Step 3b: Identity register + cross-play link + HS256 JWT mint & verify (+ replay block!)
+    let id_a = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_reg_a",
+        "{\"kind\":\"online.identity.register\",\"platform\":\"steam\",\"externalId\":\"76561198001\",\"displayName\":\"Alice\",\"nowMs\":1000}",
+    ) catch { _ => { assert false; return } }
+    let puid_a = match id_a.get_view("result") {
+        .Some(rv) => json_str_field(rv, "puid").unwrap_or("")
+        .None => ""
+    }
+    assert !puid_a.is_empty()
+
+    let id_b = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_reg_b",
+        "{\"kind\":\"online.identity.register\",\"platform\":\"epic\",\"externalId\":\"epic_bob_01\",\"displayName\":\"Bob\",\"nowMs\":1001}",
+    ) catch { _ => { assert false; return } }
+    let puid_b = match id_b.get_view("result") {
+        .Some(rv) => json_str_field(rv, "puid").unwrap_or("")
+        .None => ""
+    }
+    assert !puid_b.is_empty() && puid_b != puid_a
+
+    let lnk_a = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_link_a",
+        "{\"kind\":\"online.identity.link\",\"puid\":${json_str_lit(puid_a)},\"platform\":\"playstation\",\"externalId\":\"psn_alice\",\"nowMs\":1002}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(lnk_a).contains("\"linkedCount\":2")
+
+    let mint_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_mint",
+        "{\"kind\":\"online.jwt.mint\",\"puid\":${json_str_lit(puid_a)},\"platform\":\"steam\",\"externalId\":\"76561198001\",\"jti\":\"jti-live-01\",\"iatMs\":10000,\"expMs\":50000,\"scopes\":\"play matchmaking cloud_save:read cloud_save:write entitlements:read\"}",
+    ) catch { _ => { assert false; return } }
+    let jwt_tok = match mint_r.get_view("result") {
+        .Some(rv) => json_str_field(rv, "jwt").unwrap_or("")
+        .None => ""
+    }
+    assert !jwt_tok.is_empty()
+
+    let ver_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_ver1",
+        "{\"kind\":\"online.jwt.verify\",\"jwt\":${json_str_lit(jwt_tok)},\"nowMs\":20000,\"checkReplay\":true,\"requiredScopes\":\"play matchmaking\"}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ver_r).contains("\"valid\":true")
+    // Replaying exact same JWT with `checkReplay: true` MUST fail!
+    let replay_res = try w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_replay",
+        "{\"kind\":\"online.jwt.verify\",\"jwt\":${json_str_lit(jwt_tok)},\"nowMs\":20001,\"checkReplay\":true}",
+    )
+    assert replay_res.is_err()
+
+    // Step 3c: Social friends + rich presence
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_inv",
+        "{\"kind\":\"online.social.invite\",\"fromPuid\":${json_str_lit(puid_a)},\"toPuid\":${json_str_lit(puid_b)},\"nowMs\":21000}",
+    ) catch { _ => { assert false; return } }
+    let soc_acc = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_acc",
+        "{\"kind\":\"online.social.accept\",\"acceptorPuid\":${json_str_lit(puid_b)},\"fromPuid\":${json_str_lit(puid_a)}}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(soc_acc).contains("\"areFriends\":true")
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_pres",
+        "{\"kind\":\"online.social.presence\",\"puid\":${json_str_lit(puid_a)},\"status\":\"in_lobby\",\"activity\":\"Ranked 1v1\",\"lobbyId\":\"lob_1\",\"joinable\":true,\"friendsOnly\":true,\"partySize\":1,\"partyMax\":2,\"nowMs\":22000}",
+    ) catch { _ => { assert false; return } }
+    let soc_q = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.social\",\"puid\":${json_str_lit(puid_b)},\"canJoinTarget\":${json_str_lit(puid_a)}}}",
+    ) catch { _ => { assert false; return } }
+    assert soc_q.contains("\"canJoinTarget\":true")
+
+    // Step 3d: Glicko-2 matchmaking enqueue -> tick -> Glicko-2 post-match update
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_a",
+        "{\"kind\":\"online.matchmaking.enqueue\",\"ticketId\":\"tk_a\",\"members\":[{\"puid\":${json_str_lit(puid_a)},\"rating\":1500,\"rd\":200,\"volatility\":0.06,\"pings\":{\"us-east\":25}}],\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_b",
+        "{\"kind\":\"online.matchmaking.enqueue\",\"ticketId\":\"tk_b\",\"members\":[{\"puid\":${json_str_lit(puid_b)},\"rating\":1540,\"rd\":120,\"volatility\":0.06,\"pings\":{\"us-east\":30}}],\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let mm_tick = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_tick",
+        "{\"kind\":\"online.matchmaking.tick\",\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let mm_tick_s = std.json.encode<std.json.Value>(mm_tick)
+    assert mm_tick_s.contains("\"matchCount\":1") && mm_tick_s.contains("\"regionId\":\"us-east\"") && mm_tick_s.contains("\"partySplits\":0")
+
+    let glk_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_glicko2",
+        "{\"kind\":\"online.matchmaking.glicko2\",\"rating\":1500,\"rd\":200,\"volatility\":0.06,\"tau\":0.5,\"outcomes\":[{\"opponentRating\":1400,\"opponentRd\":30,\"score\":1.0},{\"opponentRating\":1550,\"opponentRd\":100,\"score\":0.0},{\"opponentRating\":1700,\"opponentRd\":300,\"score\":0.0}]}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(glk_r).contains("\"matchesPlayed\":3")
+
+    // Step 3e: 3-way cloud-save conflict detection & resolution (`keepHigherProgress`)
+    let cs1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_1",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":1,\"baseRevision\":0,\"deviceId\":\"pc\",\"timestampMs\":40000,\"progressScore\":100,\"payload\":\"chapter-1\"}",
+    ) catch { _ => { assert false; return } }
+    let sha1 = match cs1.get_view("result") {
+        .Some(rv) => json_str_field(rv, "contentSha256").unwrap_or("")
+        .None => ""
+    }
+    assert sha1.len() == 64u64
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_2",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":2,\"baseRevision\":1,\"baseContentSha256\":${json_str_lit(sha1)},\"deviceId\":\"pc\",\"timestampMs\":41000,\"progressScore\":250,\"payload\":\"chapter-2-pc\"}",
+    ) catch { _ => { assert false; return } }
+    // Divergent offline deck edit based on rev=1 with higher progressScore=600 -> triggers Conflict, resolved cleanly!
+    let cs_conf = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_3",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":2,\"baseRevision\":1,\"baseContentSha256\":${json_str_lit(sha1)},\"deviceId\":\"deck\",\"timestampMs\":42000,\"progressScore\":600,\"payload\":\"chapter-5-deck\",\"policy\":\"keepHigherProgress\"}",
+    ) catch { _ => { assert false; return } }
+    let cs_conf_s = std.json.encode<std.json.Value>(cs_conf)
+    assert cs_conf_s.contains("\"syncKind\":\"conflict\"")
+    assert cs_conf_s.contains("\"policyApplied\":\"keepHigherProgress\"")
+    assert cs_conf_s.contains("\"payload\":\"chapter-5-deck\"")
+    assert cs_conf_s.contains("\"revision\":3")
+
+    // Step 3f: Anti-cheat kinematic & economy validation
+    let ac1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_k1",
+        "{\"kind\":\"online.anticheat.kinematic\",\"puid\":${json_str_lit(puid_a)},\"pos\":[0,0,0],\"nowMs\":50000,\"rttMs\":40}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ac1).contains("\"flagged\":false")
+    let ac2 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_k2",
+        "{\"kind\":\"online.anticheat.kinematic\",\"puid\":${json_str_lit(puid_a)},\"pos\":[500,0,0],\"nowMs\":50100,\"rttMs\":40}",
+    ) catch { _ => { assert false; return } }
+    let ac2_s = std.json.encode<std.json.Value>(ac2)
+    assert ac2_s.contains("\"flagged\":true") && ac2_s.contains("\"flagKind\":\"teleport\"")
+    let ac3 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_e1",
+        "{\"kind\":\"online.anticheat.economy\",\"puid\":${json_str_lit(puid_a)},\"balance\":100,\"delta\":9999999,\"allowSpend\":false,\"nowMs\":50200}",
+    ) catch { _ => { assert false; return } }
+    let ac3_s = std.json.encode<std.json.Value>(ac3)
+    assert ac3_s.contains("\"flagged\":true") && ac3_s.contains("\"flagKind\":\"economy_overflow\"") && ac3_s.contains("\"kickRecommended\":true")
+
+    // Step 3g: Entitlements grant + idempotent replay + consume + chain audit query
+    let ent_g1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_g1",
+        "{\"kind\":\"online.entitlements.grant\",\"txId\":\"tx_gems_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"entitlementKind\":\"consumable\",\"quantity\":500,\"nowMs\":60000}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ent_g1).contains("\"newQuantity\":500")
+    let ent_g1_rep = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_g1_dup",
+        "{\"kind\":\"online.entitlements.grant\",\"txId\":\"tx_gems_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"entitlementKind\":\"consumable\",\"quantity\":500,\"nowMs\":60001}",
+    ) catch { _ => { assert false; return } }
+    let rep_s = std.json.encode<std.json.Value>(ent_g1_rep)
+    assert rep_s.contains("\"idempotentReplay\":true") && rep_s.contains("\"newQuantity\":500")
+    let ent_c1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_c1",
+        "{\"kind\":\"online.entitlements.consume\",\"txId\":\"tx_gems_spend_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"quantity\":150,\"nowMs\":60002}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ent_c1).contains("\"newQuantity\":350")
+
+    // Final read-only queries via `network.services` verifying persisted state
+    let ent_q = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.entitlements\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\"}}",
+    ) catch { _ => { assert false; return } }
+    assert ent_q.contains("\"balance\":350") && ent_q.contains("\"chainValid\":true")
+    let sum1_txt = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.summary\"}}",
+    ) catch { _ => { assert false; return } }
+    assert sum1_txt.contains("\"mounted\":true") && sum1_txt.contains("\"profiles\":2") && sum1_txt.contains("\"ledgerEntries\":2")
+}

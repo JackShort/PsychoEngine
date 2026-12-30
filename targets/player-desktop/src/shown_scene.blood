@@ -288,7 +288,7 @@ fn desktop_forward_ue6_character_state(
 
 /// Live scene bridge backing both `pe_stage.RunningScene` (full dynamic actors, skins, lamps,
 /// particles, streamed pages/textures) and direct `pe_render.Painter` fallback, plus optional
-/// `pe_render.UiOverlayPipelines` for compositing `packages/interface` HUD, pause menu & settings.
+/// GPU UI overlay compositing for `packages/interface` HUD, pause menu & settings.
 struct ShownScene {
     pub planar: bool = false
     display_lens: Option<world.Lens> = .None
@@ -298,8 +298,10 @@ struct ShownScene {
     /// Active when opened via `ShownScene.open` (length 0 or 1).
     picture: Vec<pe_render.Picture>
     painter: Vec<pe_render.Painter>
-    /// Lazily created UI overlay pipeline (`packages/render/src/ui_pass.blood`, real `ui.wgsl`).
-    ui_pipe: Option<pe_render.UiOverlayPipelines>
+    // #if pe-ui
+    /// Lazily created UI overlay pipeline (`plugins/ui/src/ui_pass.blood`, real `ui.wgsl`).
+    ui_pipe: Option<pe_ui.UiOverlayPipelines> = .None
+    // #endif pe-ui
     /// Offscreen `FMT_BGRA8UNORM` UI layer & alpha-composite pass onto `FMT_RGBA8UNORM` scene picture.
     ui_blit: Option<UiBlitPass>
     /// Live frame/tick telemetry.
@@ -458,6 +460,9 @@ pub fn ShownScene.open_stage(
     // #if pe-hair
     let discovered_hair = pe_hair.discover_authored_hair_groom(pack.project, pack.catalogue, hair_assets, compact)
     // #endif pe-hair
+    // #if pe-nanite-ext
+    let discovered_disp = pe_nanite_ext.discover_authored_micro_disp(pack.project, pack.catalogue, pack.library, pack.textures)
+    // #endif pe-nanite-ext
     let _ = hair_assets
     // #if pe-cloth
     let cloth_host = pe_cloth.LiveClothHost.new()
@@ -497,6 +502,11 @@ pub fn ShownScene.open_stage(
         )?
     }
     // #endif pe-hair
+    // #if pe-nanite-ext
+    if move discovered_disp is .Some(disp_spec) {
+        let _ = effects.nanite_disp_bridge.install_spec(mut k, mut running.painter, move disp_spec)?
+    }
+    // #endif pe-nanite-ext
     let _ = gpu_cloth
     // #if pe-atmosphere
     effects.init_sky(open_env, compact)
@@ -530,7 +540,6 @@ pub fn ShownScene.open_stage(
         effects: move effects
         picture: Vec.new<pe_render.Picture>()
         painter: Vec.new<pe_render.Painter>()
-        ui_pipe: .None
         ui_blit: .None
         ticks: 0u32
         frames_drawn: 0u32
@@ -552,7 +561,7 @@ pub fn ShownScene.open_stage(
 fn ShownScene.open_plane() -> ShownScene {
     ShownScene {
         planar:true, swapchain_present:true
-        stage:[], picture:[], painter:[], ui_pipe:.None, ui_blit:.None
+        stage:[], picture:[], painter:[], ui_blit:.None
         ticks:0u32, frames_drawn:0u32, ui_quads_drawn:0u32
         last_eye:[0.0f32;3], last_target:[0.0f32;3], last_fov:0.0f32
         fresh:true, jumped:.None
@@ -583,7 +592,6 @@ fn ShownScene.open(
                 stage: Vec.new<pe_stage.RunningScene>()
                 picture: move pics
                 painter: move pnts
-                ui_pipe: .None
                 ui_blit: .None
                 ticks: 0u32
                 frames_drawn: 0u32
@@ -892,7 +900,7 @@ pub fn ShownScene.has_active_fullscreen_video(s: ShownScene) -> bool {
 }
 
 /// Composites the live `packages/interface` UI draw list (`atlas`) onto the finished frame image
-/// using the real `ui.wgsl` pipeline (`pe_render.UiOverlayPipelines`).
+/// using the optional `ui.wgsl` overlay pipeline when linked.
 pub fn ShownScene.draw_ui(
     mut s: ShownScene,
     mut k: pe_render.Keeper,
@@ -901,18 +909,19 @@ pub fn ShownScene.draw_ui(
     shown_size: [u32; 2],
     plane: Option<view interface.PlaneBatch> = .None,
 ) -> Result<u32, str> {
+    s.ui_quads_drawn = 0u32
+    // #if pe-ui
     // The glyph atlas and composite layer follow the window across levels.
     let owner = k.dev.set_allocation_group(0u32)
     defer { let _ = k.dev.set_allocation_group(owner) }
     let preserve_fullscreen_video = s.has_active_fullscreen_video()
     s.fullscreen_video_presented = false
-    let views = if s.planar { Vec.new<pe_render.UiOverlayView>() }
-        else if !s.stage.is_empty() { s.stage[0u64].painter.interface_views(shown_size) }
-        else if !s.painter.is_empty() { s.painter[0u64].interface_views(shown_size) }
-        else { Vec.new<pe_render.UiOverlayView>() }
-    if !views.is_empty() { pe_render.project_interface(mut surf, views[0u64].vp, false)? }
+    let views = if s.planar { Vec.new<pe_ui.UiOverlayView>() }
+        else if !s.stage.is_empty() { pe_ui.interface_views(s.stage[0u64].painter, shown_size) }
+        else if !s.painter.is_empty() { pe_ui.interface_views(s.painter[0u64], shown_size) }
+        else { Vec.new<pe_ui.UiOverlayView>() }
+    if !views.is_empty() { pe_menu.project_interface(mut surf, views[0u64].vp, false)? }
     s.sync_video_ui_rects(surf, shown_size)
-    s.ui_quads_drawn = 0u32
     if !s.planar && atlas.quads.is_empty() && !surf.tree.has_spatial() && s.video_ui_rects.is_empty() { return .Ok(0u32) }
     let target_format = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
     let target_view_id = if s.swapchain_present { 0u32 } else { s.seen().id }
@@ -935,10 +944,10 @@ pub fn ShownScene.draw_ui(
     defer { s.ui_blit = .Some(move blit) }
     let enc = pe_gpu_abi.CommandEncoder.new()
     let n = if plane is .Some(sample) {
-        pe_render.encode_planar_interface(
+        pe_ui.encode_planar_interface(
             mut k,mut enc,mut s.ui_pipe,surf,mut atlas,blit.target_view.id,[need_w,need_h],sample)?
     } else {
-        pe_render.encode_interface_views(
+        pe_ui.encode_interface_views(
             mut k, mut enc, mut s.ui_pipe, surf, mut atlas, blit.target_view.id,
             [need_w, need_h], views.view_of(), false, false,
         )?
@@ -946,7 +955,7 @@ pub fn ShownScene.draw_ui(
     if n == 0u32 && s.video_ui_rects.is_empty() { return .Ok(0u32) }
     let ui_video_count = 0u32
     if !s.video_ui_rects.is_empty() {
-        let ov = pe_render.UiOverlayView {
+        let ov = pe_ui.UiOverlayView {
             vp: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
             port: [0u32, 0u32, need_w, need_h]
             depth_view_id: 0u32
@@ -955,7 +964,7 @@ pub fn ShownScene.draw_ui(
         if !s.stage.is_empty() {
             if std.mem.replace(mut s.stage[0u64].painter.extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
                 let reg = move reg_in
-                let vc_res = try pe_render.encode_ui_video_panels(
+                let vc_res = try pe_ui.encode_ui_video_panels(
                     mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
                 )
                 s.stage[0u64].painter.extras.video = .Some(move reg)
@@ -964,7 +973,7 @@ pub fn ShownScene.draw_ui(
         } else if !s.painter.is_empty() {
             if std.mem.replace(mut s.painter[0u64].extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
                 let reg = move reg_in
-                let vc_res = try pe_render.encode_ui_video_panels(
+                let vc_res = try pe_ui.encode_ui_video_panels(
                     mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
                 )
                 s.painter[0u64].extras.video = .Some(move reg)
@@ -973,7 +982,7 @@ pub fn ShownScene.draw_ui(
         }
         if std.mem.replace(mut s.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
             let reg = move reg_in
-            let vc_res = try pe_render.encode_ui_video_panels(
+            let vc_res = try pe_ui.encode_ui_video_panels(
                 mut reg, mut k, mut enc, blit.target_view.id, ov, s.video_ui_rects.view_of(), pe_gpu_abi.FMT_BGRA8UNORM,
             )
             s.video_registry = .Some(move reg)
@@ -1004,7 +1013,14 @@ pub fn ShownScene.draw_ui(
     let drawn = encoded?
     s.ui_quads_drawn = drawn
     if s.planar { s.frames_drawn += 1u32; s.fresh=false }
-    .Ok(drawn)
+    return .Ok(drawn)
+    // #endif pe-ui
+    let _ = k
+    let _ = surf
+    let _ = atlas
+    let _ = shown_size
+    let _ = plane
+    .Ok(0u32)
 }
 
 /// Whether the scene is presenting via live `Hdr10DisplayStage.encode_to_swapchain` directly

@@ -32,7 +32,6 @@ pub struct FullPipelineResources {
     pub particles: ParticlePipelines
     pub post: PostProcessPipelines
     pub debug: DebugDrawPipelines
-    pub ui: UiOverlayPipelines
 }
 
 pub fn FullPipelineResources.create(
@@ -54,10 +53,9 @@ pub fn FullPipelineResources.create(
     let particles = ParticlePipelines.create(mut device, pipes.frame_buf, 256u32)?
     let post = PostProcessPipelines.create(mut device, pipes.frame_buf)?
     let debug = DebugDrawPipelines.create(mut device, 256u32)?
-    let ui = UiOverlayPipelines.create(mut device, 256u32, 256u32, 1u32, 256u64)?
     FullPipelineResources {
         vis, refinement, scene_order, skin, shadows, probes, glossy, medium
-        particles, post, debug, ui
+        particles, post, debug
     }
 }
 
@@ -139,11 +137,11 @@ priv fn digest_command_stream_words(words: [u32]) -> str {
     pe_codec.digest(bytes.view_of())
 }
 
-/// Executes ONE complete Wave 3A 9-stage frame exercising EVERY renderer subsystem
+/// Executes ONE complete Wave 3A 9-stage frame exercising EVERY core renderer subsystem
 /// (frustum/Hi-Z culling, VisBuffer, refinement cut, scene order compaction, skinning + SSS,
 /// 5-cascade texel-snapped sun shadows, 3D froxel light clusters, toroidal GI probes,
 /// glossy reflections, volumetric medium, particles, SSAO/bloom/exposure/DoF/TSR/tonemap,
-/// 3D debug draw, portable `interface` UI overlay, and 256B headless readback) onto `pe-gpu-abi`!
+/// 3D debug draw, UI overlay stage marker, and 256B headless readback) onto `pe-gpu-abi`!
 ///
 /// Never fabricates synthetic pixels: `readback_blake3` is populated strictly from real hardware
 /// GPU bytes decoded via `decode_gpu_readback_rgba8` (use `execute_full_frame_with_readback` or
@@ -154,13 +152,12 @@ pub fn FullRenderer.execute_full_frame(
     mut camera: CameraState,
     candidates: [CullCandidate],
     lights: [FroxelLight],
-    ui_quads: [interface.UiDraw],
     time_seconds: f32,
     dt: f32,
     tick: u32,
     camera_cut: bool,
 ) -> FullFrameDigest fails { pe_gpu_abi.AbiError } {
-    fr.execute_full_frame_with_readback(mut device, mut camera, candidates, lights, ui_quads, time_seconds, dt, tick, camera_cut, .None)?
+    fr.execute_full_frame_with_readback(mut device, mut camera, candidates, lights, time_seconds, dt, tick, camera_cut, .None)?
 }
 
 /// Decodes real hardware GPU 256B-strided RGBA8 readback bytes from the last frame using
@@ -199,7 +196,6 @@ pub fn FullRenderer.execute_full_frame_with_readback(
     mut camera: CameraState,
     candidates: [CullCandidate],
     lights: [FroxelLight],
-    ui_quads: [interface.UiDraw],
     time_seconds: f32,
     dt: f32,
     tick: u32,
@@ -374,15 +370,12 @@ pub fn FullRenderer.execute_full_frame_with_readback(
     encode_debug_draw(res.debug, mut enc, dbg_n, present_view_id, w, h)
     fr.graph.journal.record_stage(GraphStage.Overlay.name())
 
-    // Stage 8: Portable `interface` UI Overlay
-    let ui_view = UiOverlayView.screen_default(w, h, tgts.depth_view.id)
-    let empty_panels: [interface.UiDraw; 0] = []
-    let ui_res = try encode_ui_overlay(res.ui, mut device, mut enc, present_view_id, ui_view, ui_quads, empty_panels, false, false)
+    // Stage 8: UI Overlay stage marker (GPU UI rendering is owned by opt-in `plugins/ui`)
     fr.graph.journal.record_stage(GraphStage.Ui.name())
 
     // Optional Headless 256B-aligned readback copy + map request (strictly real GPU bytes, never fake pixels!)
     let rb_hex: str = ""
-    if ui_res.is_ok() && fr.graph.config.headless_readback {
+    if fr.graph.config.headless_readback {
         if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
             let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
             enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
@@ -404,7 +397,6 @@ pub fn FullRenderer.execute_full_frame_with_readback(
     fr.graph.pipelines = .Some(move pipes)
     fr.graph.targets = .Some(move tgts)
 
-    if ui_res is .Err(e) { fail e }
     let fence = q.submit(mut device, enc)?
     let _ = device.complete_fence(fence)
     fr.graph.frames_executed = next_frame

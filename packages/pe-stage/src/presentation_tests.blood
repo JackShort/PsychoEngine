@@ -348,16 +348,12 @@ test "W12C-4: unopted LBS crowds allocate 0 deformer opt-ins while opted-in hero
     }
 }
 
-test "W12C-4: authored micro-displacement and upscaler adapter bridges activate automatically" {
+test "W12C-4: upscaler adapter bridge activates automatically and generic Painter heightmap seam stays dormant until configured" {
     let scene = world.SceneData.new("main")
     let e = world.Entity.new("hero", "Hero")
     let v = world.VisualSpec.default()
     v.kind = "model"
     v.asset = .Some("hero")
-    let sh = world.Shading.default()
-    sh.displacement_scale = .Some(0.06f32)
-    sh.displacement_frequency = .Some(5.0f32)
-    v.shading = .Some(sh)
     e.visual = .Some(move v)
     e.transform.translation = [0.0f32, 1.5f32, -3.0f32]
     scene.entities.push(move e)
@@ -379,10 +375,8 @@ test "W12C-4: authored micro-displacement and upscaler adapter bridges activate 
         let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
         let stage = boxed.view_of_mut()
 
-        // 1. Micro-displacement bridge installed real authored scale_m > 0 on ModelVisibility!
-        assert stage[0u64].has_authored_micro_disp()
-        let scale_m = stage[0u64].painter.vis_micro_disp_scale_m()
-        assert std.f32.abs(scale_m - 0.06f32) < 1.0e-5f32
+        // 1. Core `pe-stage` leaves ModelVisibility micro-displacement dormant until `pe-nanite-ext` installs one!
+        assert stage[0u64].painter.vis_micro_disp_scale_m() == 0.0f32
 
         // 2. Opening auto-seeded real NVIDIA vendor adapter profile from Dawn DLSS feature bit!
         if stage[0u64].painter.extras.w10.upscaler_adapter is .Some(prof) {
@@ -405,11 +399,8 @@ test "W12C-4: authored micro-displacement and upscaler adapter bridges activate 
             assert false
         }
 
-        // 3. Drawing preserves micro-displacement scale!
-        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.06f32) < 1.0e-5f32
-
-        // 4. Direct heightmap RGBA8 upload via `Painter.upload_vis_height_alpha_rgba8` updates GPU map & scale!
+        // 3. Direct heightmap RGBA8 upload via generic `Painter.ensure_visibility` + `upload_vis_height_alpha_rgba8` works cleanly!
+        assert stage[0u64].painter.ensure_visibility(mut k)?
         let rgba = Vec.filled<u8>(4u64 * 4u64 * 4u64, 200u8)
         assert stage[0u64].painter.upload_vis_height_alpha_rgba8(
             mut k, 4u32, 4u32, rgba.view_of(), 0.09f32, 0.5f32, pe_math.Vec2.new(2.0f32, 2.0f32), 0.5f32, true,
@@ -417,6 +408,8 @@ test "W12C-4: authored micro-displacement and upscaler adapter bridges activate 
         assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.09f32) < 1.0e-5f32
         assert stage[0u64].painter.visibility[0u64].sw_height_alpha_w == 4u32
         assert stage[0u64].painter.visibility[0u64].sw_height_alpha_h == 4u32
+        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
+        assert std.f32.abs(stage[0u64].painter.vis_micro_disp_scale_m() - 0.09f32) < 1.0e-5f32
     }
 }
 

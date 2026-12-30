@@ -1,0 +1,258 @@
+/// Migrated GPU UI Overlay Pass tests (`ui_pass`, `ui_views`, `ui_pick`, `ui*.wgsl`):
+/// - Real `ui.wgsl` + `ui-surface.wgsl` + `@binding(6) colorGlyphs` browser WGSL lints & struct lockstep
+/// - Zero stand-in WGSL checks on `ui_pass.blood` and `render.blood`
+/// - RGBA8 bitmap color emoji (`ColorPatch`) multi-page growth, `COLR` layers, and atlas draw encoding
+/// - `PlanarRenderer` + `draw_planar_ui_frame` planar frame rendering
+/// - `StereoRig` + `place_diegetic` + `place_xr_event` world-space XR placement
+/// - `Painter.overlay_camera_views` -> `pe_ui.interface_views` + `encode_ui_atlas_overlay`
+/// - `UiOverlayPipelines.retire` & `UiRenderInst.retire` zero-leak teardown + O(1) dormancy check
+namespace pe_ui
+
+priv fn count_ui_stream_op(d: pe_gpu_abi.GpuDevice, target_op: u32) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        if (head & 0xffffu32) == target_op { n += 1u32 }
+        at += (head >> 16u32).to_u64()
+    }
+    n
+}
+
+priv fn collect_ui_stream_shaders(d: pe_gpu_abi.GpuDevice) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let words = (head >> 16u32).to_u64()
+        if (head & 0xffffu32) == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+            let code_off = d.stream.cmds[at + 2u64].to_u64()
+            let code_len = d.stream.cmds[at + 3u64].to_u64()
+            let lbl_off = d.stream.cmds[at + 4u64].to_u64()
+            let lbl_len = d.stream.cmds[at + 5u64].to_u64()
+            let code = std.text.from_utf8_lossy(d.stream.payload.items.slice(code_off, code_off + code_len))
+            let lbl = std.text.from_utf8_lossy(d.stream.payload.items.slice(lbl_off, lbl_off + lbl_len))
+            out.push((move lbl, move code))
+        }
+        at += words
+    }
+    out
+}
+
+priv fn find_ui_shader_by_label(mods: [(str, str)], label: str) -> Option<str> {
+    for i in 0u64..mods.len() {
+        if mods[i].0 == label { return .Some(mods[i].1.clone()) }
+    }
+    .None
+}
+
+test "ui_pass: WGSL struct layout lockstep and browser lints for ui.wgsl + ui-surface.wgsl" {
+    // 1. Struct layout lockstep against real embedded `plugins/ui/shaders/ui.wgsl`
+    let .Some(draw_layout) = pe_render.wgsl_struct_layout(WGSL_UI, "Draw") else { assert false; return }
+    assert draw_layout.size == std.GpuLayout.gpu_size<interface.UiDraw>()
+    assert draw_layout.size == 128u64
+
+    let .Some(disp_layout) = pe_render.wgsl_struct_layout(WGSL_UI, "Display") else { assert false; return }
+    assert disp_layout.size == std.GpuLayout.gpu_size<interface.UiDisplayUniform>()
+    assert disp_layout.size == 32u64
+
+    // 2. Linked UI shaders (`ui.wgsl` + `ui-surface.wgsl` + `@binding(6) colorGlyphs`) pass all 3 browser WGSL lints
+    let .Ok(ui_wgsl) = (try ui_shader_wgsl(false)) else { assert false; return }
+    let .Ok(surf_wgsl) = (try ui_shader_wgsl(true)) else { assert false; return }
+    assert ui_wgsl.contains("fn uiVertex(") && ui_wgsl.contains("fn uiFragment(")
+    assert ui_wgsl.contains("fn paintElement(") && ui_wgsl.contains("@group(0) @binding(6) var colorGlyphs: texture_2d_array<f32>;")
+    assert surf_wgsl.contains("fn surfaceVertex(") && surf_wgsl.contains("fn surfaceFragment(") && surf_wgsl.contains("colorGlyphs")
+    assert pe_render.find_wgsl_hidden_builtins(ui_wgsl).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(ui_wgsl).is_empty()
+    assert pe_render.find_wgsl_lost_stores(ui_wgsl).is_empty()
+    assert pe_render.find_wgsl_hidden_builtins(surf_wgsl).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(surf_wgsl).is_empty()
+    assert pe_render.find_wgsl_lost_stores(surf_wgsl).is_empty()
+
+    // 3. Real GPU stream receives linked WGSL modules (zero stand-in stubs)
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.whole_programs = true
+    dev.begin_frame()
+    let .Ok(ui) = (try UiOverlayPipelines.create(mut dev, 128u32, 128u32, 1u32, 64u64)) else { assert false; return }
+    let mods = collect_ui_stream_shaders(dev)
+    let .Some(ui_src) = find_ui_shader_by_label(mods.view_of(), "pe_portable_ui") else { assert false; return }
+    assert ui_src.contains("fn paintElement(") && ui_src.contains("colorGlyphs")
+    let .Some(surf_src) = find_ui_shader_by_label(mods.view_of(), "pe_portable_ui_surface") else { assert false; return }
+    assert surf_src.contains("fn surfaceVertex(") && surf_src.contains("fn surfaceFragment(")
+    ui.retire(mut dev)
+    assert dev.leases.live_count() == 0u64
+}
+
+test "ui_pass: RGBA bitmap color emoji (ColorPatch) upload, multi-page growth, COLR layers & draw encoding" {
+    // 1. IEEE-754 sign-bit contract separating regular image (+0.0) from page-0 color emoji (-0.0) & page-N (-N)
+    assert std.f32.to_bits(0.0f32) == 0x0000_0000u32
+    assert std.f32.to_bits(-(0u64.to_f32())) == 0x8000_0000u32
+    assert (std.f32.to_bits(-(2u64.to_f32())) & 0x8000_0000u32) != 0u32
+
+    // 2. Create UiOverlayPipelines & upload image + R8/COLR glyph + multi-page RGBA8 ColorPatch tiles
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    dev.begin_frame()
+    let .Ok(ui) = (try UiOverlayPipelines.create(mut dev, 128u32, 128u32, 1u32, 64u64)) else { assert false; return }
+    assert ui.color_glyph_pages == 1u32 && ui.glyph_pages == 1u32
+
+    let atlas = interface.Atlas.empty()
+    atlas.size = [128u32, 128u32]
+    let img_px = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xAAu8)
+    atlas.patches.push(interface.Patch { page: .None, origin: [2u32, 2u32], size: [4u32, 4u32], pixels: move img_px })
+    let mask_px = Vec.filled<u8>(8u64 * 8u64, 0xF0u8)
+    atlas.patches.push(interface.Patch { page: .Some(1u64), origin: [0u32, 0u32], size: [8u32, 8u32], pixels: move mask_px })
+
+    let emoji0_px = Vec.filled<u8>(6u64 * 6u64 * 4u64, 0u8)
+    for k in 0u64..(6u64 * 6u64) {
+        emoji0_px[k * 4u64] = 255u8; emoji0_px[k * 4u64 + 1u64] = 210u8; emoji0_px[k * 4u64 + 2u64] = 40u8; emoji0_px[k * 4u64 + 3u64] = 255u8
+    }
+    let emoji2_px = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    for k in 0u64..(8u64 * 8u64) {
+        emoji2_px[k * 4u64] = 40u8; emoji2_px[k * 4u64 + 1u64] = 180u8; emoji2_px[k * 4u64 + 2u64] = 255u8; emoji2_px[k * 4u64 + 3u64] = 255u8
+    }
+    atlas.color_patches.push(interface.ColorPatch { page: 0u64, origin: [10u32, 12u32], size: [6u32, 6u32], pixels: move emoji0_px })
+    atlas.color_patches.push(interface.ColorPatch { page: 2u64, origin: [20u32, 24u32], size: [8u32, 8u32], pixels: move emoji2_px })
+
+    let mk_quad = |x: f32, kind: f32, page: f32, r: f32, g: f32, b: f32| -> interface.UiDraw {
+        interface.UiDraw.from_rows([
+            [x, 16.0f32, 32.0f32, 32.0f32],
+            [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 640.0f32, 360.0f32],
+            [0.005f32, 0.005f32, 0.015f32, 0.015f32],
+            [r, g, b, 1.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, kind, page],
+        ])
+    }
+    atlas.quads.push(mk_quad(8.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32))
+    atlas.quads.push(mk_quad(48.0f32, 4.0f32, -(1u64.to_f32()), 0.95f32, 0.25f32, 0.15f32))
+    atlas.quads.push(mk_quad(88.0f32, 1.0f32, -(0u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))
+    atlas.quads.push(mk_quad(128.0f32, 1.0f32, -(2u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let view = UiOverlayView.screen_default(640u32, 360u32, 0u32)
+    let .Ok(drawn) = (try encode_ui_atlas_overlay(mut ui, mut dev, mut enc, 0u32, view, mut atlas, false, true)) else {
+        assert false
+        return
+    }
+    assert drawn == 4u32
+    assert atlas.patches.is_empty() && atlas.color_patches.is_empty()
+    assert ui.glyph_pages == 2u32 && ui.color_glyph_pages == 3u32
+    assert ui.uploaded_patches == 2u64 && ui.uploaded_color_patches == 2u64
+    let q = dev.queue()
+    let fence = q.submit(mut dev, enc)?
+    let _ = dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.draw_calls == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(hdr.cmd_count)
+    assert count_ui_stream_op(dev, pe_gpu_abi.OP_WIDE_WRITE_TEXTURE) == 4u32
+    assert count_ui_stream_op(dev, pe_gpu_abi.OP_IMAGE_TO_IMAGE) == 2u32
+    ui.retire(mut dev)
+    assert dev.leases.live_count() == 0u64
+}
+
+test "ui_pass: PlanarRenderer draw_planar_ui_frame and StereoRig XR diegetic/ray placement" {
+    let pdev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let pr = pe_render.PlanarRenderer.new(640u32, 360u32, false)
+    let ui_pipes: Option<UiOverlayPipelines> = .None
+    let q0 = interface.UiDraw.from_rows([
+        [10.0f32, 10.0f32, 120.0f32, 40.0f32],
+        [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 640.0f32, 360.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+        [0.2f32, 0.6f32, 0.9f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [4.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ])
+    let quads: [interface.UiDraw; 1] = [q0]
+    let .Ok(phdr) = (try draw_planar_ui_frame(mut pr, mut ui_pipes, mut pdev, quads, 1u32)) else { assert false; return }
+    assert phdr.draw_calls == 1u32
+    assert pr.frame_graph_json().contains("\"mode\":\"planar\"")
+    if ui_pipes.take() is .Some(up) { up.retire(mut pdev) }
+
+    // Stereo XR rig + `interface.Diegetic` world placement + XR pointer ray placement
+    let .Some(rig) = pe_render.StereoRig.from_camera(pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.6f32, -5.0f32), 0.0f32) else { assert false; return }
+    let xr_panel = interface.Diegetic.planar([0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.2f32, 0.8f32)
+    xr_panel.space = "xr"
+    let world_panel = place_diegetic(rig, xr_panel)
+    assert world_panel.space == "world" && std.f32.abs(world_panel.center[1u64] - 1.6f32) < 1.0e-5f32
+
+    let ray_ev = std.json.Value.parse("{\"type\":\"pointermove\",\"xrRay\":{\"space\":\"xr\",\"origin\":[0,0,0],\"direction\":[0,0,-1]}}") catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    let placed_ev = place_xr_event(rig, ray_ev)
+    let .Some(ray) = placed_ev.get_view("xrRay") else { assert false; return }
+    assert interface.j_get_str(ray, "space") == .Some("world")
+}
+
+test "ui_pass: Painter.overlay_camera_views -> interface_views and UiRenderInst zero-leak retire" {
+    let k = pe_render.Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let sky = pe_render.SkyLight {
+        sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+        table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+    }
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
+        target: pe_math.Vec3.zero()
+        near: 0.1f32, far: 100.0f32
+        width: 64u32, height: 32u32
+    }
+    let now = pe_render.Conditions {
+        exposure: 1.0f32
+        display: [pe_math.Vec4.zero(); 5]
+        weather: pe_math.Vec4.zero()
+        fog: 0.0f32
+        land: pe_math.Vec4.zero()
+        trail: pe_math.Vec4.zero()
+        lake: pe_math.Vec4.zero()
+    }
+    let pic = pe_render.Picture.empty(lens, move sky, now)
+    let .Ok(painter) = pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) else { assert false; return }
+    let views = interface_views(painter, [64u32, 32u32])
+    assert views.len() == 1u64
+    assert views[0u64].port == [0u32, 0u32, 64u32, 32u32]
+
+    // Encode atlas with RGBA8 color emoji directly using `views[0u64]` onto `painter.picture_view()`
+    let .Ok(ui) = (try UiOverlayPipelines.create(mut k.dev, 128u32, 128u32, 1u32, 64u64)) else { assert false; return }
+    let atlas = interface.Atlas.empty()
+    atlas.size = [128u32, 128u32]
+    atlas.color_patches.push(interface.ColorPatch {
+        page: 0u64, origin: [0u32, 0u32], size: [2u32, 2u32]
+        pixels: Vec.filled<u8>(16u64, 255u8)
+    })
+    atlas.quads.push(interface.UiDraw.from_rows([
+        [4.0f32, 4.0f32, 16.0f32, 16.0f32],
+        [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 64.0f32, 32.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ]))
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let drawn_q = encode_ui_atlas_overlay(mut ui, mut k.dev, mut enc, painter.picture_view().id, views[0u64], mut atlas, false, false)?
+    let _ = k.submit(enc)?
+    assert drawn_q == 1u32
+    let before_retire = k.dev.leases.live_count()
+    ui.retire(mut k.dev)
+    assert k.dev.leases.live_count() < before_retire
+
+    // UiRenderInst allocate + retire leaks 0 GPU leases and stays O(1) dormant when empty
+    let dev2 = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    let rp = UiRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev2)?
+    assert dev2.leases.live_count() == 0u64 && inst.gpu_bytes() == 0u64
+    let sess = build_sample_menu_session(320.0f32, 180.0f32, 7u32)?
+    let a = sess.atlas.edit()
+    dev2.begin_frame()
+    inst.prepare_atlas(mut dev2, sess.sim, mut a[0u64], pe_plugin.FrameView.default(), 1.0f32, false)?
+    assert dev2.leases.live_count() > 0u64
+    inst.retire(mut dev2)
+    assert dev2.leases.live_count() == 0u64
+    inst.retire(mut dev2) // idempotent!
+    assert dev2.leases.live_count() == 0u64
+}

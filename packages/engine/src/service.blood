@@ -1193,6 +1193,82 @@ pub fn EngineService.poll_live_data_tables(mut svc: EngineService) -> Vec<TableR
     move events
 }
 
+/// Enforces `EngineService.scope` folder confinement on OFPA root paths when `svc.scope` is non-empty.
+/// Strictly O(1) no-op when `svc.scope` is empty.
+priv fn EngineService.check_ofpa_scope(svc: EngineService, ofpa_root: str) -> Result<(), EngineFault> {
+    if svc.scope.is_empty() { return .Ok(()) }
+    if ofpa_root == svc.scope { return .Ok(()) }
+    let prefix = if svc.scope.ends_with("/") { svc.scope.clone() } else { "${svc.scope}/" }
+    if !ofpa_root.starts_with(prefix) || ofpa_root.contains("/../") || ofpa_root.ends_with("/..") {
+        return .Err(EngineFault.new("ofpa_scope_denied", "OFPA root '${ofpa_root}' is outside EngineService scope '${svc.scope}'"))
+    }
+    .Ok(())
+}
+
+/// Explodes a scene JSON (or the current `main` head scene from `svc.store` when `scene_json` is empty)
+/// into a deterministic sharded OFPA directory tree on disk (`level.ofpa.json` + `__external_actors__`).
+/// Strictly O(1) dormant on `EngineService` when unused (zero extra service state or per-tick cost).
+pub fn EngineService.explode_scene_to_ofpa(
+    svc: EngineService,
+    ofpa_root: str,
+    level_slug: str,
+    scene_json: str = "",
+    grid_cell_size: f64 = OFPA_DEFAULT_CELL_SIZE,
+    move data_layers: Vec<DataLayerDef> = Vec.new<DataLayerDef>(),
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    let effective_scene = if scene_json.trim().is_empty() {
+        let head = svc.store.branch_head("main")?
+        let proj = svc.store.read_revision(head)?
+        proj.scene.to_json()
+    } else {
+        scene_json.clone()
+    }
+    explode_scene_to_ofpa(ofpa_root, level_slug, effective_scene, grid_cell_size, move data_layers)
+}
+
+/// Reassembles an OFPA directory tree back into a canonically sorted, bit-exact `scene.json`.
+pub fn EngineService.reassemble_scene_from_ofpa(
+    svc: EngineService,
+    ofpa_root: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    reassemble_scene_from_ofpa(ofpa_root)
+}
+
+/// Computes a structured semantic diff between two OFPA trees on disk (reading only changed actor files).
+pub fn EngineService.diff_ofpa_trees(
+    svc: EngineService,
+    before_root: str,
+    after_root: str,
+) -> Result<OfpaDiff, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(before_root)?
+    svc.check_ofpa_scope(after_root)?
+    diff_ofpa_trees(before_root, after_root)
+}
+
+/// Performs a 3-way semantic OFPA merge (`base`, `ours`, `theirs`) across actors, components, and Data Layers.
+pub fn EngineService.three_way_merge_ofpa(
+    svc: EngineService,
+    base_root: str,
+    ours_root: str,
+    theirs_root: str,
+) -> Result<OfpaMergeResult, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(base_root)?
+    svc.check_ofpa_scope(ours_root)?
+    svc.check_ofpa_scope(theirs_root)?
+    three_way_merge_ofpa(base_root, ours_root, theirs_root)
+}
+
+/// Opens an existing OFPA workspace on disk reading ONLY `level.ofpa.json` (0 actor files read eagerly).
+pub fn EngineService.open_ofpa_workspace(
+    svc: EngineService,
+    ofpa_root: str,
+) -> Result<OfpaWorkspace, EngineFault> needs { std.sys.Fs } {
+    svc.check_ofpa_scope(ofpa_root)?
+    OfpaWorkspace.open(ofpa_root)
+}
+
 /// Unified host-enabled dispatcher routing `material.bake`, `export.web`, `export.native`,
 /// `export.zip`, and `route.play` to the real filesystem/process/codec handlers and all remaining core ops to `call`.
 pub fn EngineService.call_with_host(

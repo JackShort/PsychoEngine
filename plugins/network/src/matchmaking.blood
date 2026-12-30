@@ -1,0 +1,1487 @@
+/// Wave W16-1: Mark Glickman Glicko-2 Skill Rating Engine, Regional Ping Matrix,
+/// Party-Preserving Skill Matchmaking Queue with Expanding Search Windows,
+/// Zero-Split Team-Balance Partitioner, Blocklist Enforcement, and Backfill.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+// ============================================================================
+// 1. Mark Glickman Glicko-2 Rating Algorithm (Exact Illinois Solver)
+// ============================================================================
+
+pub const GLICKO2_SCALE: f64              = 173.7178
+pub const GLICKO2_PI: f64                 = 3.14159265358979323846
+pub const GLICKO2_DEFAULT_RATING: f64     = 1500.0
+pub const GLICKO2_MIN_RATING: f64         = -10_000.0
+pub const GLICKO2_MAX_RATING: f64         = 10_000.0
+pub const GLICKO2_DEFAULT_RD: f64         = 350.0
+pub const GLICKO2_DEFAULT_VOLATILITY: f64 = 0.06
+pub const GLICKO2_DEFAULT_TAU: f64        = 0.5
+pub const GLICKO2_EPSILON: f64            = 0.000001
+pub const GLICKO2_MIN_RD: f64             = 10.0
+pub const GLICKO2_MAX_RD: f64             = 350.0
+pub const GLICKO2_MAX_SOLVER_ITERS: u32   = 256u32
+pub const GLICKO2_MAX_BRACKET_K: u32      = 1024u32
+
+/// Glicko-2 player rating state (32 bytes, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct Glicko2Rating {
+    pub rating: f64
+    pub rd: f64
+    pub volatility: f64
+    pub matches_played: u32
+    pub _pad: u32
+}
+
+/// One opponent outcome inside a Glicko-2 rating period (24 bytes, Copy-safe).
+/// `score` is `1.0` for win, `0.5` for draw, `0.0` for loss (continuous `[0.0, 1.0]` supported).
+@derive(Copy, Eq, Show)
+pub struct Glicko2Outcome {
+    pub opponent_rating: f64
+    pub opponent_rd: f64
+    pub score: f64
+}
+
+@deterministic
+pub fn Glicko2Rating.default() -> Glicko2Rating {
+    Glicko2Rating {
+        rating: GLICKO2_DEFAULT_RATING
+        rd: GLICKO2_DEFAULT_RD
+        volatility: GLICKO2_DEFAULT_VOLATILITY
+        matches_played: 0u32
+        _pad: 0u32
+    }
+}
+
+@deterministic
+pub fn Glicko2Rating.new(rating: f64, rd: f64, volatility: f64) -> Glicko2Rating fails { NetworkError } {
+    let r = Glicko2Rating { rating, rd, volatility, matches_played: 0u32, _pad: 0u32 }
+    r.validate()?
+    r
+}
+
+@deterministic
+pub fn Glicko2Rating.validate(r: Glicko2Rating) fails { NetworkError } {
+    if !std.f64.is_finite(r.rating) || r.rating < GLICKO2_MIN_RATING || r.rating > GLICKO2_MAX_RATING {
+        fail net_fault("invalid_rating", "Glicko-2 rating must be finite and within [-10000, 10000]")
+    }
+    if !std.f64.is_finite(r.rd) || r.rd <= 0.0 || r.rd > 2000.0 {
+        fail net_fault("invalid_rating", "Glicko-2 RD must be finite and in (0, 2000]")
+    }
+    if !std.f64.is_finite(r.volatility) || r.volatility <= 0.0 || r.volatility > 10.0 {
+        fail net_fault("invalid_rating", "Glicko-2 volatility must be finite and in (0, 10]")
+    }
+}
+
+@inline
+@deterministic
+priv fn safe_exp_f64(x: f64) -> f64 {
+    let clamped = pe_math.f64_clamp(x, -300.0, 300.0)
+    std.f64.exp(clamped)
+}
+
+/// Glicko-2 RD dampening factor `g(phi) = 1 / sqrt(1 + 3*phi^2 / pi^2)`.
+@inline
+@deterministic
+pub fn glicko2_g(phi: f64) -> f64 {
+    1.0 / std.f64.sqrt(1.0 + (3.0 * phi * phi) / (GLICKO2_PI * GLICKO2_PI))
+}
+
+/// Glicko-2 expected score `E(mu, mu_j, phi_j) = 1 / (1 + exp(-g(phi_j) * (mu - mu_j)))`.
+@inline
+@deterministic
+pub fn glicko2_expected(mu: f64, mu_j: f64, phi_j: f64) -> f64 {
+    let exponent = -glicko2_g(phi_j) * (mu - mu_j)
+    1.0 / (1.0 + safe_exp_f64(exponent))
+}
+
+/// Expected win probability of `a` against `b` directly in standard rating scale.
+@deterministic
+pub fn Glicko2Rating.expected_win_prob(a: Glicko2Rating, b: Glicko2Rating) -> f64 fails { NetworkError } {
+    a.validate()?
+    b.validate()?
+    let mu_a = (a.rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+    let mu_b = (b.rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+    let phi_b = b.rd / GLICKO2_SCALE
+    glicko2_expected(mu_a, mu_b, phi_b)
+}
+
+/// 95% confidence interval `(r - 1.96*RD, r + 1.96*RD)` for display / skill banding.
+@deterministic
+pub fn Glicko2Rating.confidence_95(r: Glicko2Rating) -> (f64, f64) {
+    (r.rating - 1.96 * r.rd, r.rating + 1.96 * r.rd)
+}
+
+/// Step 6 inactivity RD inflation when a player does not compete for `periods` rating periods.
+/// `phi' = sqrt(phi^2 + periods * sigma^2)`, capped at `max_rd`.
+@deterministic
+pub fn Glicko2Rating.apply_inactivity(
+    r: Glicko2Rating,
+    periods: f64,
+    max_rd: f64,
+) -> Glicko2Rating fails { NetworkError } {
+    r.validate()?
+    if !std.f64.is_finite(periods) || periods < 0.0 || periods > 100_000.0 {
+        fail net_fault("invalid_inactivity", "inactivity periods must be finite and in [0, 100000]")
+    }
+    if !std.f64.is_finite(max_rd) || max_rd <= 0.0 || max_rd > 2000.0 {
+        fail net_fault("invalid_inactivity", "max_rd must be finite and in (0, 2000]")
+    }
+    if periods == 0.0 {
+        return r
+    }
+    let phi = r.rd / GLICKO2_SCALE
+    let phi_star = std.f64.sqrt(phi * phi + periods * r.volatility * r.volatility)
+    let next_rd = pe_math.f64_min(phi_star * GLICKO2_SCALE, max_rd)
+    Glicko2Rating {
+        rating: r.rating
+        rd: next_rd
+        volatility: r.volatility
+        matches_played: r.matches_played
+        _pad: 0u32
+    }
+}
+
+/// Glicko-2 Illinois volatility objective `f(x)` with finite `[-300, 300]` exponent clamp
+/// (`2 * exp(300)^2 < f64::MAX`, preserving exact root bracketing even on extreme upsets).
+@inline
+@deterministic
+pub fn glicko2_vol_f(x: f64, delta_sq: f64, phi_sq: f64, v: f64, a: f64, tau_sq: f64) -> f64 {
+    let ex = std.f64.exp(pe_math.f64_clamp(x, -300.0, 300.0))
+    let denom_base = phi_sq + v + ex
+    let term1 = (ex * (delta_sq - phi_sq - v - ex)) / (2.0 * denom_base * denom_base)
+    let term2 = (x - a) / tau_sq
+    term1 - term2
+}
+
+/// Full Mark Glickman Glicko-2 rating period update (Steps 1–8) using the exact
+/// Illinois iterative volatility solver converging to `< 1e-6`.
+/// NaN/Inf-safe and strictly deterministic under `--fp-strict`.
+@deterministic
+pub fn Glicko2Rating.update(
+    r: Glicko2Rating,
+    outcomes: [Glicko2Outcome],
+    tau: f64,
+) -> Glicko2Rating fails { NetworkError } {
+    r.validate()?
+    if !std.f64.is_finite(tau) || tau <= 0.0 || tau > 2.0 {
+        fail net_fault("invalid_tau", "Glicko-2 system constant tau must be finite and in (0, 2]")
+    }
+    // Step 6-only when player played 0 games in the rating period.
+    if outcomes.is_empty() {
+        return r.apply_inactivity(1.0, GLICKO2_MAX_RD)?
+    }
+
+    // Step 2: Convert to Glicko-2 scale
+    let mu = (r.rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+    let phi = r.rd / GLICKO2_SCALE
+    let sigma = r.volatility
+
+    // Steps 3 & 4: Compute estimated variance `v` and estimated improvement `delta`
+    let inv_v: f64 = 0.0
+    let perf_sum: f64 = 0.0
+    for i in 0u64..outcomes.len() {
+        let o = outcomes[i]
+        if !std.f64.is_finite(o.opponent_rating)
+            || o.opponent_rating < GLICKO2_MIN_RATING || o.opponent_rating > GLICKO2_MAX_RATING
+            || !std.f64.is_finite(o.opponent_rd) || o.opponent_rd <= 0.0 || o.opponent_rd > 2000.0
+            || !std.f64.is_finite(o.score) || o.score < 0.0 || o.score > 1.0
+        {
+            fail net_fault("invalid_outcome", "Glicko-2 match outcome contains non-finite or out-of-range value")
+        }
+        let mu_j = (o.opponent_rating - GLICKO2_DEFAULT_RATING) / GLICKO2_SCALE
+        let phi_j = o.opponent_rd / GLICKO2_SCALE
+        let g_j = glicko2_g(phi_j)
+        let e_j = glicko2_expected(mu, mu_j, phi_j)
+        // Guard against extreme rating difference underflowing e_j*(1-e_j) to 0.
+        let var_term = g_j * g_j * e_j * (1.0 - e_j)
+        inv_v += var_term
+        perf_sum += g_j * (o.score - e_j)
+    }
+    if !std.f64.is_finite(inv_v) || inv_v <= 1.0e-18 {
+        // Extreme degenerate mismatch: inflate RD minimally, keep finite state.
+        return r.apply_inactivity(1.0, GLICKO2_MAX_RD)?
+    }
+    let v = 1.0 / inv_v
+    let delta = v * perf_sum
+
+    // Step 5: Determine new volatility `sigma'` via Illinois algorithm
+    let phi_sq = phi * phi
+    let delta_sq = delta * delta
+    let tau_sq = tau * tau
+    let a = std.f64.ln(sigma * sigma)
+
+    let a_pt = a
+    let b_pt: f64 = 0.0
+    if delta_sq > phi_sq + v {
+        b_pt = std.f64.ln(delta_sq - phi_sq - v)
+    } else {
+        let k: u32 = 1u32
+        while k <= GLICKO2_MAX_BRACKET_K {
+            let cand = a - k.to_f64() * tau
+            if glicko2_vol_f(cand, delta_sq, phi_sq, v, a, tau_sq) >= 0.0 {
+                b_pt = cand
+                break
+            }
+            k += 1u32
+        }
+        if k > GLICKO2_MAX_BRACKET_K {
+            b_pt = a - GLICKO2_MAX_BRACKET_K.to_f64() * tau
+        }
+    }
+
+    let f_a = glicko2_vol_f(a_pt, delta_sq, phi_sq, v, a, tau_sq)
+    let f_b = glicko2_vol_f(b_pt, delta_sq, phi_sq, v, a, tau_sq)
+
+    let iter: u32 = 0u32
+    while std.f64.abs(b_pt - a_pt) > GLICKO2_EPSILON && iter < GLICKO2_MAX_SOLVER_ITERS {
+        let denom = f_b - f_a
+        let c_pt = if std.f64.abs(denom) < 1.0e-30 || !std.f64.is_finite(denom) {
+            (a_pt + b_pt) * 0.5
+        } else {
+            a_pt + (a_pt - b_pt) * f_a / denom
+        }
+        let f_c = glicko2_vol_f(c_pt, delta_sq, phi_sq, v, a, tau_sq)
+        if !std.f64.is_finite(f_c) { break }
+        if f_c * f_b <= 0.0 {
+            a_pt = b_pt
+            f_a = f_b
+        } else {
+            f_a = f_a * 0.5
+        }
+        b_pt = c_pt
+        f_b = f_c
+        iter += 1u32
+    }
+
+    let sigma_prime = safe_exp_f64(a_pt * 0.5)
+    let sigma_safe = pe_math.f64_clamp(sigma_prime, 1.0e-5, 2.0)
+
+    // Step 6: Update RD to pre-rating period value `phi*`
+    let phi_star = std.f64.sqrt(phi_sq + sigma_safe * sigma_safe)
+
+    // Step 7: Update rating and RD to new values `mu'`, `phi'`
+    let phi_prime = 1.0 / std.f64.sqrt((1.0 / (phi_star * phi_star)) + (1.0 / v))
+    let mu_prime = mu + phi_prime * phi_prime * perf_sum
+
+    // Step 8: Convert back to original Glicko scale (clamped consistently to [-10000, 10000])
+    let raw_next_rating = GLICKO2_SCALE * mu_prime + GLICKO2_DEFAULT_RATING
+    if !std.f64.is_finite(raw_next_rating) || !std.f64.is_finite(phi_prime) {
+        fail net_fault("numeric_error", "Glicko-2 update produced non-finite rating")
+    }
+    let next_rating = pe_math.f64_clamp(raw_next_rating, GLICKO2_MIN_RATING, GLICKO2_MAX_RATING)
+    let next_rd = pe_math.f64_clamp(GLICKO2_SCALE * phi_prime, GLICKO2_MIN_RD, GLICKO2_MAX_RD)
+    let next_played = if r.matches_played.to_u64() + outcomes.len() > 0xFFFF_FFFFu64 {
+        0xFFFF_FFFFu32
+    } else {
+        r.matches_played + outcomes.len().to_u32()
+    }
+    Glicko2Rating {
+        rating: next_rating
+        rd: next_rd
+        volatility: sigma_safe
+        matches_played: next_played
+        _pad: 0u32
+    }
+}
+
+// ============================================================================
+// 2. Regional Latency Matrix (`RegionPingMatrix`)
+// ============================================================================
+
+pub const MM_MAX_REGIONS: u64       = 32u64
+pub const MM_MAX_PARTY_SIZE: u64    = 16u64
+pub const MM_MAX_TEAMS: u32         = 8u32
+pub const MM_MAX_QUEUE_TICKETS: u64 = 4096u64
+pub const MM_MAX_PING_CAP_MS: u32   = 5000u32
+
+@deterministic
+priv fn region_pair_key(a: str, b: str) -> str {
+    if pe_codec.cmp_str_bytes(a, b) is .Greater {
+        "${b}|${a}"
+    } else {
+        "${a}|${b}"
+    }
+}
+
+/// Deterministic regional datacenter latency matrix used to score candidate match regions.
+@derive(Eq)
+pub struct RegionPingMatrix {
+    pub regions: Vec<str>
+    pub inter_region_ms: pe_codec.SortedMap<u32>
+}
+
+@deterministic
+pub fn RegionPingMatrix.new() -> RegionPingMatrix {
+    RegionPingMatrix {
+        regions: Vec.new<str>()
+        inter_region_ms: pe_codec.SortedMap.new<u32>()
+    }
+}
+
+@deterministic
+pub fn RegionPingMatrix.add_region(mut m: RegionPingMatrix, region_id: str) fails { NetworkError } {
+    let r = region_id.trim()
+    if r.is_empty() || r.len() > 32u64 {
+        fail net_fault("invalid_region", "region identifier must be 1..32 bytes")
+    }
+    for i in 0u64..m.regions.len() {
+        if m.regions[i] == r { return }
+    }
+    if m.regions.len() >= MM_MAX_REGIONS {
+        fail net_fault("region_limit", "too many matchmaking regions registered")
+    }
+    m.regions.push(r)
+    pe_codec.sort_strings(mut m.regions)
+}
+
+@deterministic
+pub fn RegionPingMatrix.set_inter_region_ping(
+    mut m: RegionPingMatrix,
+    a: str,
+    b: str,
+    ping_ms: u32,
+) fails { NetworkError } {
+    if ping_ms > MM_MAX_PING_CAP_MS {
+        fail net_fault("invalid_ping", "ping_ms exceeds cap")
+    }
+    m.add_region(a)?
+    m.add_region(b)?
+    if a == b { return }
+    let _ = m.inter_region_ms.insert(region_pair_key(a, b), ping_ms)
+}
+
+@deterministic
+pub fn RegionPingMatrix.region_ping_ms(m: RegionPingMatrix, from_region: str, to_region: str) -> Option<u32> {
+    if from_region == to_region { return .Some(0u32) }
+    match m.inter_region_ms.get_view(region_pair_key(from_region, to_region)) {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Estimates a player's per-region ping map given their `home_region` and `home_ping_ms`.
+@deterministic
+pub fn RegionPingMatrix.estimate_player_pings(
+    m: RegionPingMatrix,
+    home_region: str,
+    home_ping_ms: u32,
+) -> pe_codec.SortedMap<u32> {
+    let out = pe_codec.SortedMap.new<u32>()
+    let _ = out.insert(home_region.clone(), home_ping_ms)
+    for i in 0u64..m.regions.len() {
+        let reg = m.regions[i]
+        if reg == home_region { continue }
+        if m.region_ping_ms(home_region, reg) is .Some(inter) {
+            let sum = u32_min(home_ping_ms + inter, MM_MAX_PING_CAP_MS)
+            let _ = out.insert(reg.clone(), sum)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 3. Party Tickets, Expanding Search Windows & Matchmaking Queue
+// ============================================================================
+
+/// Matchmaking queue policy configuration (64 bytes, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct MatchmakingConfig {
+    pub team_count: u32
+    pub team_size: u32
+    pub base_skill_window: f64
+    pub skill_expand_per_sec: f64
+    pub max_skill_window: f64
+    pub base_max_ping_ms: u32
+    pub ping_expand_per_sec_ms: u32
+    pub max_ping_ms: u32
+    pub _pad0: u32
+    pub party_skill_bonus: f64
+}
+
+@deterministic
+pub fn MatchmakingConfig.default(team_count: u32, team_size: u32) -> MatchmakingConfig {
+    MatchmakingConfig {
+        team_count
+        team_size
+        base_skill_window: 100.0
+        skill_expand_per_sec: 15.0
+        max_skill_window: 800.0
+        base_max_ping_ms: 50u32
+        ping_expand_per_sec_ms: 5u32
+        max_ping_ms: 220u32
+        _pad0: 0u32
+        party_skill_bonus: 0.0
+    }
+}
+
+@deterministic
+pub fn MatchmakingConfig.validate(c: MatchmakingConfig) fails { NetworkError } {
+    if c.team_count < 2u32 || c.team_count > MM_MAX_TEAMS {
+        fail net_fault("invalid_config", "team_count must be in 2..=8")
+    }
+    if c.team_size < 1u32 || c.team_size.to_u64() > MM_MAX_PARTY_SIZE {
+        fail net_fault("invalid_config", "team_size must be in 1..=16")
+    }
+    if !std.f64.is_finite(c.base_skill_window) || c.base_skill_window < 0.0
+        || !std.f64.is_finite(c.skill_expand_per_sec) || c.skill_expand_per_sec < 0.0
+        || !std.f64.is_finite(c.max_skill_window) || c.max_skill_window < c.base_skill_window
+        || !std.f64.is_finite(c.party_skill_bonus)
+    {
+        fail net_fault("invalid_config", "non-finite or invalid skill window parameters")
+    }
+    if c.max_ping_ms < c.base_max_ping_ms || c.max_ping_ms > MM_MAX_PING_CAP_MS {
+        fail net_fault("invalid_config", "invalid ping window bounds")
+    }
+}
+
+/// Computes the deterministically expanded skill window for a ticket that has waited `wait_ms`.
+@deterministic
+pub fn MatchmakingConfig.skill_window_at(c: MatchmakingConfig, wait_ms: u64) -> f64 {
+    let wait_sec = wait_ms.to_f64() / 1000.0
+    let expanded = c.base_skill_window + wait_sec * c.skill_expand_per_sec
+    pe_math.f64_min(expanded, c.max_skill_window)
+}
+
+/// Computes the deterministically expanded maximum ping limit (ms) for `wait_ms` (overflow-safe).
+@deterministic
+pub fn MatchmakingConfig.ping_limit_at(c: MatchmakingConfig, wait_ms: u64) -> u32 {
+    if c.ping_expand_per_sec_ms == 0u32 || c.max_ping_ms <= c.base_max_ping_ms {
+        return c.base_max_ping_ms
+    }
+    let wait_sec = wait_ms / 1000u64
+    let headroom = (c.max_ping_ms - c.base_max_ping_ms).to_u64()
+    let rate = c.ping_expand_per_sec_ms.to_u64()
+    if wait_sec >= (headroom / rate) + 1u64 {
+        return c.max_ping_ms
+    }
+    let total64 = c.base_max_ping_ms.to_u64() + wait_sec * rate
+    if total64 >= c.max_ping_ms.to_u64() { c.max_ping_ms } else { total64.to_u32() }
+}
+
+/// Individual player entry inside a solo or multi-player party ticket.
+@derive(Eq)
+pub struct PartyMember {
+    pub puid: str
+    pub rating: Glicko2Rating
+    pub region_pings: pe_codec.SortedMap<u32>
+    pub blocked_puids: Vec<str>
+}
+
+@deterministic
+pub fn PartyMember.new(
+    puid: str,
+    rating: Glicko2Rating,
+    move region_pings: pe_codec.SortedMap<u32>,
+) -> PartyMember {
+    PartyMember {
+        puid: puid.clone()
+        rating
+        region_pings: move region_pings
+        blocked_puids: Vec.new<str>()
+    }
+}
+
+@deterministic
+pub fn PartyMember.duplicate(m: PartyMember) -> PartyMember {
+    let pings = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..m.region_pings.len() {
+        if m.region_pings.key_at(i) is .Some(k) && m.region_pings.val_at_view(i) is .Some(v) {
+            let _ = pings.insert(k.to_owned(), v)
+        }
+    }
+    let blocked = Vec.with_capacity<str>(m.blocked_puids.len())
+    for i in 0u64..m.blocked_puids.len() {
+        blocked.push(m.blocked_puids[i].clone())
+    }
+    PartyMember {
+        puid: m.puid.clone()
+        rating: m.rating
+        region_pings: move pings
+        blocked_puids: move blocked
+    }
+}
+
+/// Queued solo or multi-player party matchmaking ticket.
+@derive(Eq)
+pub struct MatchTicket {
+    pub ticket_id: str
+    pub party_id: Option<str>
+    pub members: Vec<PartyMember>
+    pub enqueued_ms: u64
+    pub effective_rating: f64
+    pub effective_rd: f64
+    pub effective_region_pings: pe_codec.SortedMap<u32>
+    pub allow_backfill: bool
+}
+
+@deterministic
+pub fn MatchTicket.duplicate(t: MatchTicket) -> MatchTicket {
+    let members = Vec.with_capacity<PartyMember>(t.members.len())
+    for i in 0u64..t.members.len() {
+        members.push(t.members[i].duplicate())
+    }
+    let pings = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..t.effective_region_pings.len() {
+        if t.effective_region_pings.key_at(i) is .Some(k) && t.effective_region_pings.val_at_view(i) is .Some(v) {
+            let _ = pings.insert(k.to_owned(), v)
+        }
+    }
+    MatchTicket {
+        ticket_id: t.ticket_id.clone()
+        party_id: match t.party_id { .Some(p) => .Some(p.clone()), .None => .None }
+        members: move members
+        enqueued_ms: t.enqueued_ms
+        effective_rating: t.effective_rating
+        effective_rd: t.effective_rd
+        effective_region_pings: move pings
+        allow_backfill: t.allow_backfill
+    }
+}
+
+@derive(Eq, Show)
+pub struct TeamAssignment {
+    pub team_index: u32
+    pub ticket_ids: Vec<str>
+    pub puids: Vec<str>
+    pub mean_rating: f64
+    pub max_ping_ms: u32
+}
+
+@derive(Eq, Show)
+pub struct MatchAssignment {
+    pub match_id: str
+    pub region_id: str
+    pub teams: Vec<TeamAssignment>
+    pub skill_spread: f64
+    pub team_variance: f64
+    pub party_splits: u32
+    pub formed_at_ms: u64
+}
+
+/// Request to backfill open slot(s) of an active match from queued backfill-eligible tickets.
+@derive(Eq)
+pub struct BackfillRequest {
+    pub match_id: str
+    pub region_id: str
+    pub team_rating_sums: Vec<f64>
+    pub team_member_counts: Vec<u32>
+    pub open_slots_per_team: Vec<u32>
+    pub existing_puids: Vec<str>
+    pub existing_blocked: Vec<str>
+    pub target_rating: f64
+    pub created_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct BackfillAssignment {
+    pub match_id: str
+    pub team_index: u32
+    pub ticket_id: str
+    pub puids: Vec<str>
+    pub region_id: str
+    pub max_ping_ms: u32
+    pub resulting_spread: f64
+}
+
+/// Deterministic EOS-equivalent skill matchmaking queue supporting solo & party tickets,
+/// regional ping optimization, expanding search windows, blocklist isolation, zero-split
+/// optimal team balancing, and backfill.
+@derive(Eq)
+pub struct MatchmakingQueue {
+    pub config: MatchmakingConfig
+    pub region_matrix: RegionPingMatrix
+    pub tickets: Vec<MatchTicket>
+    pub queued_puids: pe_codec.SortedMap<str>
+    pub blocked_by: pe_codec.SortedMap<Vec<str>>
+    pub next_match_seq: u64
+}
+
+@deterministic
+pub fn MatchmakingQueue.new(config: MatchmakingConfig) -> MatchmakingQueue fails { NetworkError } {
+    config.validate()?
+    MatchmakingQueue {
+        config
+        region_matrix: RegionPingMatrix.new()
+        tickets: Vec.new<MatchTicket>()
+        queued_puids: pe_codec.SortedMap.new<str>()
+        blocked_by: pe_codec.SortedMap.new<Vec<str>>()
+        next_match_seq: 1u64
+    }
+}
+
+@deterministic
+pub fn MatchmakingQueue.is_empty(q: MatchmakingQueue) -> bool {
+    q.tickets.is_empty()
+}
+
+/// Registers a directed block (`blocker` blocks `blocked`) enforced symmetrically during matchmaking.
+@deterministic
+pub fn MatchmakingQueue.set_block(mut q: MatchmakingQueue, blocker: str, blocked: str) {
+    if blocker == blocked || blocker.is_empty() || blocked.is_empty() { return }
+    if q.blocked_by.index_of(blocker) is .Some(idx) {
+        let target = blocked.clone()
+        q.blocked_by.with_val_mut_arg(idx, move target, |mut list: Vec<str>, move b: str| {
+            for i in 0u64..list.len() {
+                if list[i] == b { return }
+            }
+            list.push(move b)
+            pe_codec.sort_strings(mut list)
+        })
+    } else {
+        let list = Vec.with_capacity<str>(1u64)
+        list.push(blocked.clone())
+        let _ = q.blocked_by.insert(blocker.clone(), move list)
+    }
+}
+
+@deterministic
+pub fn MatchmakingQueue.clear_block(mut q: MatchmakingQueue, blocker: str, blocked: str) {
+    if q.blocked_by.index_of(blocker) is .Some(idx) {
+        let target = blocked.clone()
+        q.blocked_by.with_val_mut_arg(idx, move target, |mut list: Vec<str>, move b: str| {
+            let kept = Vec.with_capacity<str>(list.len())
+            for i in 0u64..list.len() {
+                if list[i] != b { kept.push(list[i].clone()) }
+            }
+            list = move kept
+        })
+    }
+}
+
+@deterministic
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn queue_blocks_pair(q: MatchmakingQueue, a: str, b: str) -> bool {
+    if q.blocked_by.get_view(a) is .Some(list_a) {
+        if str_vec_contains(list_a.view_of(), b) { return true }
+    }
+    if q.blocked_by.get_view(b) is .Some(list_b) {
+        if str_vec_contains(list_b.view_of(), a) { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn tickets_have_block_conflict(q: MatchmakingQueue, a: view MatchTicket, b: view MatchTicket) -> bool {
+    for i in 0u64..a.members.len() {
+        let pa = a.members[i].puid
+        for j in 0u64..b.members.len() {
+            let pb = b.members[j].puid
+            if pa == pb { return true }
+            if str_vec_contains(a.members[i].blocked_puids.view_of(), pb) { return true }
+            if str_vec_contains(b.members[j].blocked_puids.view_of(), pa) { return true }
+            if queue_blocks_pair(q, pa, pb) { return true }
+        }
+    }
+    false
+}
+
+/// Computes party composite per-region pings as the intersection of all members'
+/// reachable regions, taking the WORST (max) member ping for each region.
+@deterministic
+priv fn compute_party_region_pings(members: [PartyMember]) -> pe_codec.SortedMap<u32> {
+    let out = pe_codec.SortedMap.new<u32>()
+    if members.is_empty() { return out }
+    for i in 0u64..members[0u64].region_pings.len() {
+        let .Some(rk) = members[0u64].region_pings.key_at(i) else { continue }
+        let .Some(first_p) = members[0u64].region_pings.val_at_view(i) else { continue }
+        let reg = rk.to_owned()
+        let max_p = first_p
+        let all_have = for m in 1u64..members.len() {
+            if members[m].region_pings.get_view(reg) is .Some(mp) {
+                if mp > max_p { max_p = mp }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_have {
+            let _ = out.insert(move reg, max_p)
+        }
+    }
+    out
+}
+
+/// Enqueues a solo or multi-player party ticket after strict validation.
+@deterministic
+pub fn MatchmakingQueue.enqueue(
+    mut q: MatchmakingQueue,
+    ticket_id: str,
+    party_id: Option<str>,
+    move members: Vec<PartyMember>,
+    enqueued_ms: u64,
+    allow_backfill: bool,
+) fails { NetworkError } {
+    if ticket_id.is_empty() || ticket_id.len() > 64u64 {
+        fail net_fault("invalid_ticket", "ticket_id must be 1..64 bytes")
+    }
+    if q.tickets.len() >= MM_MAX_QUEUE_TICKETS {
+        fail net_fault("queue_full", "matchmaking queue at capacity")
+    }
+    if members.is_empty() || members.len() > q.config.team_size.to_u64() {
+        fail net_fault("invalid_party_size", "party size must be 1..=team_size")
+    }
+    for i in 0u64..q.tickets.len() {
+        if q.tickets[i].ticket_id == ticket_id {
+            fail net_fault("duplicate_ticket", "ticket_id already in queue")
+        }
+    }
+    // Validate members, check duplicate PUIDs inside party or already in queue, and intra-party blocks.
+    let rating_sum: f64 = 0.0
+    let rd_sq_sum: f64 = 0.0
+    for i in 0u64..members.len() {
+        if members[i].puid.is_empty() || members[i].puid.len() > ONLINE_MAX_PUID_BYTES {
+            fail net_fault("invalid_member", "member puid invalid")
+        }
+        members[i].rating.validate()?
+        if members[i].region_pings.is_empty() {
+            fail net_fault("invalid_pings", "member must supply at least one region ping")
+        }
+        if q.queued_puids.contains(members[i].puid) {
+            fail net_fault("already_queued", "player '${members[i].puid}' is already in matchmaking queue")
+        }
+        for j in (i + 1u64)..members.len() {
+            if members[i].puid == members[j].puid {
+                fail net_fault("duplicate_member", "duplicate player inside party ticket")
+            }
+            if str_vec_contains(members[i].blocked_puids.view_of(), members[j].puid)
+                || str_vec_contains(members[j].blocked_puids.view_of(), members[i].puid)
+                || queue_blocks_pair(q, members[i].puid, members[j].puid)
+            {
+                fail net_fault("blocked_party_member", "party contains mutually blocked players")
+            }
+        }
+        rating_sum += members[i].rating.rating
+        rd_sq_sum += members[i].rating.rd * members[i].rating.rd
+    }
+    let party_pings = compute_party_region_pings(members.view_of())
+    if party_pings.is_empty() {
+        fail net_fault("no_common_region", "party members share no common matchmaking region")
+    }
+    let n_f = members.len().to_f64()
+    let bonus = if members.len() > 1u64 { q.config.party_skill_bonus } else { 0.0 }
+    let eff_rating = (rating_sum / n_f) + bonus
+    let eff_rd = std.f64.sqrt(rd_sq_sum / n_f)
+
+    for i in 0u64..members.len() {
+        let _ = q.queued_puids.insert(members[i].puid.clone(), ticket_id.clone())
+    }
+    q.tickets.push(MatchTicket {
+        ticket_id: ticket_id.clone()
+        party_id: match party_id { .Some(p) => .Some(p.clone()), .None => .None }
+        members: move members
+        enqueued_ms
+        effective_rating: eff_rating
+        effective_rd: eff_rd
+        effective_region_pings: move party_pings
+        allow_backfill
+    })
+}
+
+/// Cancels and removes a queued ticket by ID.
+@deterministic
+pub fn MatchmakingQueue.cancel_ticket(mut q: MatchmakingQueue, ticket_id: str) -> bool {
+    let found = false
+    let kept = Vec.with_capacity<MatchTicket>(q.tickets.len())
+    for i in 0u64..q.tickets.len() {
+        if q.tickets[i].ticket_id == ticket_id {
+            found = true
+            for m in 0u64..q.tickets[i].members.len() {
+                let _ = q.queued_puids.remove(q.tickets[i].members[m].puid)
+            }
+        } else {
+            kept.push(q.tickets[i].duplicate())
+        }
+    }
+    if found {
+        q.tickets = move kept
+    }
+    found
+}
+
+/// Checks if two tickets have compatible skill windows, at least one shared region
+/// within BOTH tickets' current expanded ping limits, and zero blocklist conflicts.
+@deterministic
+priv fn tickets_pair_compatible(
+    q: MatchmakingQueue,
+    a: view MatchTicket,
+    b: view MatchTicket,
+    now_ms: u64,
+) -> bool {
+    if tickets_have_block_conflict(q, a, b) { return false }
+    let wait_a = if now_ms >= a.enqueued_ms { now_ms - a.enqueued_ms } else { 0u64 }
+    let wait_b = if now_ms >= b.enqueued_ms { now_ms - b.enqueued_ms } else { 0u64 }
+    let win_a = q.config.skill_window_at(wait_a)
+    let win_b = q.config.skill_window_at(wait_b)
+    let allowed_delta = pe_math.f64_min(win_a, win_b)
+    if std.f64.abs(a.effective_rating - b.effective_rating) > allowed_delta {
+        return false
+    }
+    let ping_lim_a = q.config.ping_limit_at(wait_a)
+    let ping_lim_b = q.config.ping_limit_at(wait_b)
+    for i in 0u64..a.effective_region_pings.len() {
+        if a.effective_region_pings.key_at(i) is .Some(rk) && a.effective_region_pings.val_at_view(i) is .Some(pa) {
+            if pa > ping_lim_a { continue }
+            let reg = rk.to_owned()
+            if b.effective_region_pings.get_view(reg) is .Some(pb) {
+                if pb <= ping_lim_b { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Finds the best common region for a complete set of ticket indices `sel`,
+/// satisfying EVERY selected ticket's current expanded ping limit.
+/// Returns `.Some((region, max_ping_ms))`.
+@deterministic
+priv fn select_best_common_region(
+    q: MatchmakingQueue,
+    sel: [u64],
+    now_ms: u64,
+) -> Option<(str, u32)> {
+    if sel.is_empty() { return .None }
+    let first_t = sel[0u64]
+    let best_reg: Option<str> = .None
+    let best_max_ping: u32 = 0xFFFF_FFFFu32
+    let best_sum_ping: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+    let first_n = q.tickets[first_t].effective_region_pings.len()
+    for r_idx in 0u64..first_n {
+        let .Some(rk) = q.tickets[first_t].effective_region_pings.key_at(r_idx) else { continue }
+        let reg = rk.to_owned()
+        let ok = true
+        let cur_max: u32 = 0u32
+        let cur_sum: u64 = 0u64
+        for s_i in 0u64..sel.len() {
+            let ti = sel[s_i]
+            let wait_ms = if now_ms >= q.tickets[ti].enqueued_ms { now_ms - q.tickets[ti].enqueued_ms } else { 0u64 }
+            let lim = q.config.ping_limit_at(wait_ms)
+            if q.tickets[ti].effective_region_pings.get_view(reg) is .Some(p) {
+                if p > lim {
+                    ok = false
+                    break
+                }
+                if p > cur_max { cur_max = p }
+                cur_sum += p.to_u64()
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let better = match best_reg {
+                .None => true
+                .Some(br) => {
+                    if cur_max != best_max_ping { cur_max < best_max_ping }
+                    else if cur_sum != best_sum_ping { cur_sum < best_sum_ping }
+                    else { pe_codec.cmp_str_bytes(reg, br) is .Less }
+                }
+            }
+            if better {
+                best_reg = .Some(move reg)
+                best_max_ping = cur_max
+                best_sum_ping = cur_sum
+            }
+        }
+    }
+    match best_reg {
+        .Some(r) => .Some((move r, best_max_ping))
+        .None => .None
+    }
+}
+
+/// Exact bounded branch-and-bound team-balance partitioner.
+/// Assigns each ticket (party) atomically to a single team (`party_splits == 0` guaranteed!)
+/// so every team has exactly `team_size` players and team skill variance is minimized.
+@deterministic
+priv fn partition_tickets_into_teams(
+    q: MatchmakingQueue,
+    sel: [u64],
+) -> Option<(Vec<u32>, f64, f64)> {
+    let k_teams = q.config.team_count.to_u64()
+    let t_size = q.config.team_size.to_u64()
+    let n = sel.len()
+    if n == 0u64 { return .None }
+
+    // Order selected items by (member_count DESC, rating_sum DESC, ticket_id ASC) for fast pruning.
+    let order = Vec.with_capacity<u64>(n)
+    let sizes = Vec.with_capacity<u64>(n)
+    let rsums = Vec.with_capacity<f64>(n)
+    let total_rating: f64 = 0.0
+    for i in 0u64..n {
+        order.push(i)
+        let ti = sel[i]
+        let sz = q.tickets[ti].members.len()
+        let rs = q.tickets[ti].effective_rating * sz.to_f64()
+        sizes.push(sz)
+        rsums.push(rs)
+        total_rating += rs
+    }
+    let overall_mean = total_rating / (k_teams * t_size).to_f64()
+
+    // Deterministic insertion sort on `order`.
+    let a: u64 = 1u64
+    while a < n {
+        let b = a
+        while b > 0u64 {
+            let lhs = order[b - 1u64]
+            let rhs = order[b]
+            let swap_it = if sizes[lhs] != sizes[rhs] {
+                sizes[lhs] < sizes[rhs]
+            } else if rsums[lhs] != rsums[rhs] {
+                rsums[lhs] < rsums[rhs]
+            } else {
+                pe_codec.cmp_str_bytes(q.tickets[sel[lhs]].ticket_id, q.tickets[sel[rhs]].ticket_id) is .Greater
+            }
+            if swap_it {
+                order.swap(b - 1u64, b)
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        a += 1u64
+    }
+
+    let cur_assign = Vec.filled<u32>(n, 0u32)
+    let best_assign = Vec.filled<u32>(n, 0u32)
+    let team_counts = Vec.filled<u64>(k_teams, 0u64)
+    let team_rsums = Vec.filled<f64>(k_teams, 0.0)
+    let found_best = false
+    let best_var: f64 = 1.0e30
+    let best_spread: f64 = 1.0e30
+    let budget: u32 = 8192u32
+
+    partition_dfs(
+        0u64, n, k_teams, t_size, overall_mean,
+        order.view_of(), sizes.view_of(), rsums.view_of(),
+        mut team_counts, mut team_rsums, mut cur_assign,
+        mut found_best, mut best_var, mut best_spread, mut best_assign, mut budget,
+    )
+    if !found_best { return .None }
+    .Some((move best_assign, best_spread, best_var))
+}
+
+@deterministic
+priv fn partition_dfs(
+    depth: u64,
+    n: u64,
+    k_teams: u64,
+    t_size: u64,
+    overall_mean: f64,
+    order: [u64],
+    sizes: [u64],
+    rsums: [f64],
+    mut team_counts: Vec<u64>,
+    mut team_rsums: Vec<f64>,
+    mut cur_assign: Vec<u32>,
+    mut found_best: bool,
+    mut best_var: f64,
+    mut best_spread: f64,
+    mut best_assign: Vec<u32>,
+    mut budget: u32,
+) {
+    if budget == 0u32 { return }
+    budget -= 1u32
+    if depth == n {
+        let min_m: f64 = 1.0e30
+        let max_m: f64 = -1.0e30
+        let var_sum: f64 = 0.0
+        for t in 0u64..k_teams {
+            if team_counts[t] != t_size { return }
+            let m = team_rsums[t] / t_size.to_f64()
+            if m < min_m { min_m = m }
+            if m > max_m { max_m = m }
+            let d = m - overall_mean
+            var_sum += d * d
+        }
+        let variance = var_sum / k_teams.to_f64()
+        let spread = max_m - min_m
+        if !found_best || variance + 1.0e-9 < best_var || (std.f64.abs(variance - best_var) <= 1.0e-9 && spread < best_spread) {
+            found_best = true
+            best_var = variance
+            best_spread = spread
+            for i in 0u64..n { best_assign[i] = cur_assign[i] }
+        }
+        return
+    }
+
+    let item = order[depth]
+    let sz = sizes[item]
+    let rs = rsums[item]
+    let tried_empty = false
+    for t in 0u64..k_teams {
+        if team_counts[t] + sz > t_size { continue }
+        // Symmetry breaking: identical empty teams are equivalent.
+        if team_counts[t] == 0u64 {
+            if tried_empty { continue }
+            tried_empty = true
+        }
+        team_counts[t] += sz
+        team_rsums[t] += rs
+        cur_assign[item] = t.to_u32()
+        partition_dfs(
+            depth + 1u64, n, k_teams, t_size, overall_mean,
+            order, sizes, rsums,
+            mut team_counts, mut team_rsums, mut cur_assign,
+            mut found_best, mut best_var, mut best_spread, mut best_assign, mut budget,
+        )
+        team_counts[t] -= sz
+        team_rsums[t] -= rs
+    }
+}
+
+/// Deterministic subset builder finding a set of mutually compatible tickets starting from
+/// `anchor_idx` whose total player count equals `target_players` and admits a zero-split team partition.
+@deterministic
+priv fn find_match_subset(
+    q: MatchmakingQueue,
+    candidates: [u64],
+    anchor_idx: u64,
+    target_players: u64,
+    now_ms: u64,
+) -> Option<(Vec<u64>, str, Vec<u32>, f64, f64)> {
+    let chosen = Vec.with_capacity<u64>(target_players)
+    chosen.push(anchor_idx)
+    let cur_players = q.tickets[anchor_idx].members.len()
+    let best_sel = Vec.new<u64>()
+    let best_reg = ""
+    let best_assign = Vec.new<u32>()
+    let best_spread: f64 = 1.0e30
+    let best_var: f64 = 1.0e30
+    let found = false
+    let budget: u32 = 4096u32
+
+    subset_dfs(
+        q, candidates, 0u64, target_players, cur_players, now_ms,
+        mut chosen, mut found, mut best_sel, mut best_reg, mut best_assign,
+        mut best_spread, mut best_var, mut budget,
+    )
+    if !found { return .None }
+    .Some((move best_sel, move best_reg, move best_assign, best_spread, best_var))
+}
+
+@deterministic
+priv fn subset_dfs(
+    q: MatchmakingQueue,
+    candidates: [u64],
+    start: u64,
+    target_players: u64,
+    cur_players: u64,
+    now_ms: u64,
+    mut chosen: Vec<u64>,
+    mut found: bool,
+    mut best_sel: Vec<u64>,
+    mut best_reg: str,
+    mut best_assign: Vec<u32>,
+    mut best_spread: f64,
+    mut best_var: f64,
+    mut budget: u32,
+) {
+    if budget == 0u32 { return }
+    budget -= 1u32
+    if cur_players == target_players {
+        let .Some((reg, _mp)) = select_best_common_region(q, chosen.view_of(), now_ms) else {
+            return
+        }
+        let .Some((assign, spread, variance)) = partition_tickets_into_teams(q, chosen.view_of()) else {
+            return
+        }
+        if !found || variance + 1.0e-9 < best_var {
+            found = true
+            best_var = variance
+            best_spread = spread
+            best_reg = move reg
+            best_sel = Vec.with_capacity<u64>(chosen.len())
+            for i in 0u64..chosen.len() { best_sel.push(chosen[i]) }
+            best_assign = move assign
+        }
+        return
+    }
+    for i in start..candidates.len() {
+        let ti = candidates[i]
+        let sz = q.tickets[ti].members.len()
+        if cur_players + sz > target_players { continue }
+        // Pairwise compatibility against every already-chosen ticket!
+        let compat = for c in 0u64..chosen.len() {
+            let prev = chosen[c]
+            if !tickets_pair_compatible(q, q.tickets[prev], q.tickets[ti], now_ms) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !compat { continue }
+        chosen.push(ti)
+        subset_dfs(
+            q, candidates, i + 1u64, target_players, cur_players + sz, now_ms,
+            mut chosen, mut found, mut best_sel, mut best_reg, mut best_assign,
+            mut best_spread, mut best_var, mut budget,
+        )
+        let _ = chosen.pop() catch { _ => 0u64 }
+        // Stop early once we found a tight-variance match to keep step O(fast).
+        if found && best_var < 25.0 { return }
+    }
+}
+
+/// Runs one deterministic matchmaking cycle at `now_ms`, forming all valid balanced matches
+/// with zero party splits, regional ping enforcement, expanding windows, and blocklist isolation.
+@deterministic
+pub fn MatchmakingQueue.step(mut q: MatchmakingQueue, now_ms: u64) -> Vec<MatchAssignment> {
+    let matches = Vec.new<MatchAssignment>()
+    let target_players = q.config.team_count.to_u64() * q.config.team_size.to_u64()
+    if q.tickets.is_empty() { return matches }
+
+    loop {
+        let n = q.tickets.len()
+        if n == 0u64 { break }
+        // Order ticket indices deterministically by (enqueued_ms ASC, ticket_id ASC)
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { order.push(i) }
+        let a: u64 = 1u64
+        while a < n {
+            let b = a
+            while b > 0u64 {
+                let lhs = order[b - 1u64]
+                let rhs = order[b]
+                let swap_it = if q.tickets[lhs].enqueued_ms != q.tickets[rhs].enqueued_ms {
+                    q.tickets[lhs].enqueued_ms > q.tickets[rhs].enqueued_ms
+                } else {
+                    pe_codec.cmp_str_bytes(q.tickets[lhs].ticket_id, q.tickets[rhs].ticket_id) is .Greater
+                }
+                if swap_it {
+                    order.swap(b - 1u64, b)
+                    b -= 1u64
+                } else {
+                    break
+                }
+            }
+            a += 1u64
+        }
+
+        let formed_any = for oi in 0u64..n {
+            let anchor = order[oi]
+            // Gather compatible candidate tickets ordered by closest skill to anchor, then wait time.
+            let cands = Vec.new<u64>()
+            for oj in 0u64..n {
+                let other = order[oj]
+                if other == anchor { continue }
+                if tickets_pair_compatible(q, q.tickets[anchor], q.tickets[other], now_ms) {
+                    cands.push(other)
+                }
+            }
+            // Sort candidates by skill proximity to anchor for tightest match quality first.
+            let anchor_r = q.tickets[anchor].effective_rating
+            let ca: u64 = 1u64
+            while ca < cands.len() {
+                let cb = ca
+                while cb > 0u64 {
+                    let dl = std.f64.abs(q.tickets[cands[cb - 1u64]].effective_rating - anchor_r)
+                    let dr = std.f64.abs(q.tickets[cands[cb]].effective_rating - anchor_r)
+                    let swap_it = if dl != dr {
+                        dl > dr
+                    } else {
+                        pe_codec.cmp_str_bytes(q.tickets[cands[cb - 1u64]].ticket_id, q.tickets[cands[cb]].ticket_id) is .Greater
+                    }
+                    if swap_it {
+                        cands.swap(cb - 1u64, cb)
+                        cb -= 1u64
+                    } else {
+                        break
+                    }
+                }
+                ca += 1u64
+            }
+
+            if find_match_subset(q, cands.view_of(), anchor, target_players, now_ms) is .Some((sel, reg, assign, spread, variance)) {
+                let k_teams = q.config.team_count.to_u64()
+                let teams = Vec.with_capacity<TeamAssignment>(k_teams)
+                for t in 0u64..k_teams {
+                    let t_tids = Vec.new<str>()
+                    let t_puids = Vec.new<str>()
+                    let r_sum: f64 = 0.0
+                    let t_max_ping: u32 = 0u32
+                    for si in 0u64..sel.len() {
+                        if assign[si].to_u64() == t {
+                            let ti = sel[si]
+                            t_tids.push(q.tickets[ti].ticket_id.clone())
+                            if q.tickets[ti].effective_region_pings.get_view(reg) is .Some(tp) {
+                                if tp > t_max_ping { t_max_ping = tp }
+                            }
+                            for mi in 0u64..q.tickets[ti].members.len() {
+                                t_puids.push(q.tickets[ti].members[mi].puid.clone())
+                            }
+                            r_sum += q.tickets[ti].effective_rating * q.tickets[ti].members.len().to_f64()
+                        }
+                    }
+                    let mean_r = if t_puids.is_empty() { 0.0 } else { r_sum / t_puids.len().to_f64() }
+                    teams.push(TeamAssignment {
+                        team_index: t.to_u32()
+                        ticket_ids: move t_tids
+                        puids: move t_puids
+                        mean_rating: mean_r
+                        max_ping_ms: t_max_ping
+                    })
+                }
+
+                // Deterministic match ID derived from sequence + participating tickets.
+                let h = pe_codec.Blake3Hasher.new()
+                h.update_str("pe:match:v1:")
+                h.update_u64_le(q.next_match_seq)
+                h.update_str(reg)
+                for si in 0u64..sel.len() {
+                    h.update_str(q.tickets[sel[si]].ticket_id)
+                }
+                let m_id = "match_${q.next_match_seq}_${str_slice_range(h.finish_hex(), 0u64, 8u64)}"
+                q.next_match_seq += 1u64
+
+                matches.push(MatchAssignment {
+                    match_id: move m_id
+                    region_id: move reg
+                    teams: move teams
+                    skill_spread: spread
+                    team_variance: variance
+                    party_splits: 0u32
+                    formed_at_ms: now_ms
+                })
+
+                // Remove matched tickets from queue (rebuild without `remove(0)`).
+                let matched_flags = Vec.filled<bool>(n, false)
+                for si in 0u64..sel.len() {
+                    let ti = sel[si]
+                    matched_flags[ti] = true
+                    for mi in 0u64..q.tickets[ti].members.len() {
+                        let _ = q.queued_puids.remove(q.tickets[ti].members[mi].puid)
+                    }
+                }
+                let remaining = Vec.with_capacity<MatchTicket>(n - sel.len())
+                for ti in 0u64..n {
+                    if !matched_flags[ti] {
+                        remaining.push(q.tickets[ti].duplicate())
+                    }
+                }
+                q.tickets = move remaining
+                break true
+            }
+        } else {
+            false
+        }
+        if !formed_any { break }
+    }
+    matches
+}
+
+/// Attempts to fill an open team slot in an in-progress match (`req`) using the best
+/// backfill-eligible queued ticket respecting skill window, region ping, and blocklists.
+@deterministic
+pub fn MatchmakingQueue.try_backfill(
+    mut q: MatchmakingQueue,
+    mut req: BackfillRequest,
+    now_ms: u64,
+) -> Option<BackfillAssignment> {
+    let k_teams = req.open_slots_per_team.len()
+    if k_teams == 0u64 || req.team_rating_sums.len() != k_teams || req.team_member_counts.len() != k_teams {
+        return .None
+    }
+    if !std.f64.is_finite(req.target_rating) {
+        return .None
+    }
+    for i in 0u64..k_teams {
+        if !std.f64.is_finite(req.team_rating_sums[i]) {
+            return .None
+        }
+    }
+    let req_wait = if now_ms >= req.created_ms { now_ms - req.created_ms } else { 0u64 }
+    let req_win = q.config.skill_window_at(req_wait)
+
+    let best_ti: Option<u64> = .None
+    let best_team: u32 = 0u32
+    let best_spread: f64 = 1.0e30
+    let best_ping: u32 = 0xFFFF_FFFFu32
+
+    for ti in 0u64..q.tickets.len() {
+        if !q.tickets[ti].allow_backfill { continue }
+        let party_len = q.tickets[ti].members.len().to_u32()
+        let t_wait = if now_ms >= q.tickets[ti].enqueued_ms { now_ms - q.tickets[ti].enqueued_ms } else { 0u64 }
+        let t_win = q.config.skill_window_at(t_wait)
+        let allowed_delta = pe_math.f64_min(req_win, t_win)
+        if std.f64.abs(q.tickets[ti].effective_rating - req.target_rating) > allowed_delta {
+            continue
+        }
+        let .Some(t_ping) = q.tickets[ti].effective_region_pings.get_view(req.region_id) else {
+            continue
+        }
+        if t_ping > q.config.ping_limit_at(t_wait) { continue }
+
+        // Blocklist check against all existing match players!
+        let blocked = false
+        for mi in 0u64..q.tickets[ti].members.len() {
+            let mp = q.tickets[ti].members[mi].puid
+            if str_vec_contains(req.existing_puids.view_of(), mp)
+                || str_vec_contains(req.existing_blocked.view_of(), mp)
+            {
+                blocked = true
+                break
+            }
+            for ei in 0u64..req.existing_puids.len() {
+                let ep = req.existing_puids[ei]
+                if str_vec_contains(q.tickets[ti].members[mi].blocked_puids.view_of(), ep)
+                    || queue_blocks_pair(q, mp, ep)
+                {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked { break }
+        }
+        if blocked { continue }
+
+        // Evaluate every team with sufficient open slots.
+        let added_rsum = q.tickets[ti].effective_rating * party_len.to_f64()
+        for team in 0u64..k_teams {
+            if req.open_slots_per_team[team] < party_len { continue }
+            let min_m: f64 = 1.0e30
+            let max_m: f64 = -1.0e30
+            for j in 0u64..k_teams {
+                let cnt = req.team_member_counts[j] + (if j == team { party_len } else { 0u32 })
+                let rsum = req.team_rating_sums[j] + (if j == team { added_rsum } else { 0.0 })
+                if cnt > 0u32 {
+                    let mean = rsum / cnt.to_f64()
+                    if mean < min_m { min_m = mean }
+                    if mean > max_m { max_m = mean }
+                }
+            }
+            let spread = if max_m >= min_m { max_m - min_m } else { 0.0 }
+            if !std.f64.is_finite(spread) { continue }
+            let better = match best_ti {
+                .None => true
+                .Some(prev_ti) => {
+                    if spread + 1.0e-9 < best_spread { true }
+                    else if std.f64.abs(spread - best_spread) <= 1.0e-9 {
+                        if t_ping != best_ping { t_ping < best_ping }
+                        else { pe_codec.cmp_str_bytes(q.tickets[ti].ticket_id, q.tickets[prev_ti].ticket_id) is .Less }
+                    } else { false }
+                }
+            }
+            if better {
+                best_ti = .Some(ti)
+                best_team = team.to_u32()
+                best_spread = spread
+                best_ping = t_ping
+            }
+        }
+    }
+
+    let .Some(chosen_ti) = best_ti else { return .None }
+    let tid = q.tickets[chosen_ti].ticket_id.clone()
+    let puids = Vec.with_capacity<str>(q.tickets[chosen_ti].members.len())
+    let added_sum = q.tickets[chosen_ti].effective_rating * q.tickets[chosen_ti].members.len().to_f64()
+    for mi in 0u64..q.tickets[chosen_ti].members.len() {
+        let p = q.tickets[chosen_ti].members[mi].puid.clone()
+        req.existing_puids.push(p.clone())
+        for bi in 0u64..q.tickets[chosen_ti].members[mi].blocked_puids.len() {
+            req.existing_blocked.push(q.tickets[chosen_ti].members[mi].blocked_puids[bi].clone())
+        }
+        let _ = q.queued_puids.remove(p)
+        puids.push(move p)
+    }
+    let b_idx = best_team.to_u64()
+    req.team_rating_sums[b_idx] += added_sum
+    req.team_member_counts[b_idx] += puids.len().to_u32()
+    req.open_slots_per_team[b_idx] -= puids.len().to_u32()
+
+    // Remove chosen ticket without `remove(0)`.
+    let kept = Vec.with_capacity<MatchTicket>(q.tickets.len() - 1u64)
+    for ti in 0u64..q.tickets.len() {
+        if ti != chosen_ti {
+            kept.push(q.tickets[ti].duplicate())
+        }
+    }
+    q.tickets = move kept
+
+    .Some(BackfillAssignment {
+        match_id: req.match_id.clone()
+        team_index: best_team
+        ticket_id: move tid
+        puids: move puids
+        region_id: req.region_id.clone()
+        max_ping_ms: best_ping
+        resulting_spread: best_spread
+    })
+}
+
+/// Applies deterministic team-vs-team Glicko-2 rating updates for every player in `match_res`.
+/// `team_scores[t]` is team `t`'s match score in `[0.0, 1.0]` (e.g., `[1.0, 0.0]` for Team 0 win,
+/// `[0.5, 0.5]` for draw). Missing players in `ratings` start from `Glicko2Rating.default()`.
+@deterministic
+pub fn apply_team_match_glicko2(
+    mut ratings: pe_codec.SortedMap<Glicko2Rating>,
+    match_res: MatchAssignment,
+    team_scores: [f64],
+    tau: f64,
+) fails { NetworkError } {
+    let k = match_res.teams.len()
+    if k < 2u64 || team_scores.len() != k {
+        fail net_fault("invalid_match_result", "team_scores length must match match_res.teams length")
+    }
+    // Precompute each team's composite (mean rating, RMS RD) from pre-match ratings.
+    let team_mean_r = Vec.with_capacity<f64>(k)
+    let team_rms_rd = Vec.with_capacity<f64>(k)
+    for t in 0u64..k {
+        let n_p = match_res.teams[t].puids.len()
+        if n_p == 0u64 {
+            fail net_fault("invalid_match_result", "match team cannot be empty")
+        }
+        let r_sum: f64 = 0.0
+        let rd_sq_sum: f64 = 0.0
+        for pi in 0u64..n_p {
+            let puid = match_res.teams[t].puids[pi]
+            let r: Glicko2Rating = match ratings.get_view(puid) {
+                .Some(rv) => rv.to_owned()
+                .None => Glicko2Rating.default()
+            }
+            r_sum += r.rating
+            rd_sq_sum += r.rd * r.rd
+        }
+        team_mean_r.push(r_sum / n_p.to_f64())
+        team_rms_rd.push(std.f64.sqrt(rd_sq_sum / n_p.to_f64()))
+    }
+
+    // Compute updated ratings synchronously from pre-match snapshot, then commit.
+    let updated_puids = Vec.new<str>()
+    let updated_vals = Vec.new<Glicko2Rating>()
+    for t in 0u64..k {
+        let my_score = team_scores[t]
+        let outcomes = Vec.with_capacity<Glicko2Outcome>(k - 1u64)
+        for opp in 0u64..k {
+            if opp == t { continue }
+            outcomes.push(Glicko2Outcome {
+                opponent_rating: team_mean_r[opp]
+                opponent_rd: team_rms_rd[opp]
+                score: my_score
+            })
+        }
+        for pi in 0u64..match_res.teams[t].puids.len() {
+            let puid = match_res.teams[t].puids[pi]
+            let cur: Glicko2Rating = match ratings.get_view(puid) {
+                .Some(rv) => rv.to_owned()
+                .None => Glicko2Rating.default()
+            }
+            let next = cur.update(outcomes.view_of(), tau)?
+            updated_puids.push(puid.clone())
+            updated_vals.push(next)
+        }
+    }
+    for i in 0u64..updated_puids.len() {
+        let _ = ratings.insert(updated_puids[i].clone(), updated_vals[i])
+    }
+}

@@ -300,13 +300,11 @@ test "Wave 3A: all 26 GPU structs locked byte-for-byte against crates/render/src
     assert std.GpuLayout.gpu_size<ProbeGpu>() == 64u64
     assert std.GpuLayout.gpu_size<DecalRowGpu>() == 96u64
 
-    // screen.wgsl, particles, debug_draw.wgsl, ui.wgsl, path_*.wgsl
+    // screen.wgsl, particles, debug_draw.wgsl
     assert std.GpuLayout.gpu_size<ExposureReadGpu>() == 272u64
     assert std.GpuLayout.gpu_size<ParticleGpu>() == 64u64
     assert std.GpuLayout.gpu_size<DebugSceneGpu>() == 96u64
     assert std.GpuLayout.gpu_size<DebugMarkGpu>() == 64u64
-    assert std.GpuLayout.gpu_size<interface.UiDraw>() == 128u64
-    assert std.GpuLayout.gpu_size<interface.UiDisplayUniform>() == 32u64
 
     // Verify abi.Wgsl declaration generation on newly added structs
     let p_probe: Option<ProbeGpu> = .None
@@ -588,25 +586,17 @@ test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer,
     assert opt.coc_px(2.0f32, 1080.0f32) > 1.0f32
     assert std.f32.abs(planet_altitude(pe_math.Vec3.new(0.0f32, 1500.0f32, 0.0f32), 6371000.0f32, 0.0f32) - 1500.0f32) < 0.05f32
 
-    // 4. PlanarRenderer + portable `interface.UiDraw`
+    // 4. PlanarRenderer projection, depth binding & frame-graph report (UI quad pass tested in `plugins/ui`)
     let pdev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
     let pr = PlanarRenderer.new(640u32, 360u32, false)
-    let q0 = interface.UiDraw.from_rows([
-        [10.0f32, 10.0f32, 120.0f32, 40.0f32],
-        [1.0f32, 0.0f32, 0.0f32, -1.0f32],
-        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 640.0f32, 360.0f32],
-        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
-        [0.2f32, 0.6f32, 0.9f32, 1.0f32],
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-        [4.0f32, 0.0f32, 0.0f32, 0.0f32],
-    ])
-    let quads: [interface.UiDraw; 1] = [q0]
-    let .Ok(phdr) = (try pr.draw_frame(mut pdev, quads, 1u32)) else { assert false; return }
-    assert phdr.draw_calls == 1u32
+    let .Ok(depth_id) = (try pr.ensure_depth(mut pdev)) else { assert false; return }
+    assert depth_id != 0u32
+    pr.frames = 1u32
+    pr.last_tick = 1u32
+    pr.presented = true
     assert pr.frame_graph_json().contains("\"mode\":\"planar\"")
 
-    // 5. Stereo XR rig + `interface.Diegetic` world placement
+    // 5. Stereo XR rig eye placement & point/orientation transforms
     let ipd = 0.064f32
     let eyes: [StereoEye; 2] = [
         StereoEye { position: pe_math.Vec3.new(-ipd * 0.5f32, 0.0f32, 0.0f32), orientation: pe_math.Quat.identity(), tangents: [-1.0f32, 0.8f32, -0.9f32, 0.9f32], rect: [0.0f32, 0.0f32, 0.5f32, 1.0f32], floor_offset: 0.0f32 },
@@ -618,10 +608,8 @@ test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer,
     assert std.f32.abs(lenses[0u64].eye.z - ipd * 0.5f32) < 1.0e-5f32
     assert std.f32.abs(lenses[1u64].eye.z + ipd * 0.5f32) < 1.0e-5f32
     let .Some(rig) = StereoRig.from_camera(pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.6f32, -5.0f32), 0.0f32) else { assert false; return }
-    let xr_panel = interface.Diegetic.planar([0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.2f32, 0.8f32)
-    xr_panel.space = "xr"
-    let world_panel = rig.place_diegetic(xr_panel)
-    assert world_panel.space == "world" && std.f32.abs(world_panel.center[1u64] - 1.6f32) < 1.0e-5f32
+    let world_pt = rig.place_point(pe_math.Vec3.new(0.0f32, 0.0f32, -1.5f32))
+    assert std.f32.abs(world_pt.y - 1.6f32) < 1.0e-5f32 && std.f32.abs(world_pt.z + 1.5f32) < 1.0e-5f32
 
     // 6. Collision-aware CameraArm with causal look-ahead pull-in & subject framing
     let arm_state = ArmForecastState.new()
@@ -717,17 +705,7 @@ test "Wave 3A: FullRenderer encodes real linked WGSL shaders, responds to scene 
             FroxelLight { x: light_x, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
             FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
         ]
-        let ui_q: [interface.UiDraw; 1] = [interface.UiDraw.from_rows([
-            [8.0f32, 8.0f32, 80.0f32, 24.0f32],
-            [1.0f32, 0.0f32, 0.0f32, -1.0f32],
-            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
-            [0.0f32, 0.0f32, 320.0f32, 180.0f32],
-            [0.0f32, 0.0f32, 1.0f32, 1.0f32],
-            [1.0f32, 1.0f32, 1.0f32, 0.9f32],
-            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-            [2.0f32, 0.0f32, 0.0f32, 0.0f32],
-        ])]
-        let .Ok(d) = (try fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_q, 0.016f32, 0.016f32, 1u32, true)) else {
+        let .Ok(d) = (try fr.execute_full_frame(mut dev, mut cam, cands, lights, 0.016f32, 0.016f32, 1u32, true)) else {
             assert false
             return (
                 FullFrameDigest {
@@ -752,7 +730,7 @@ test "Wave 3A: FullRenderer encodes real linked WGSL shaders, responds to scene 
 
     assert d1.frame == 1u32
     assert d1.compute_dispatches >= 22u32 // includes real contact_half, contact_filter, histogram_build, histogram_adapt, vel_tile_max, vel_neighbor_max, dof_near_dilate, update_probes, vis_raster_depth/payload/unpack
-    assert d1.draw_calls >= 12u32
+    assert d1.draw_calls >= 11u32
     assert d1.readback_count == 1u32 && copy_n == 1u32 && rb_n == 1u32
     assert d1.stages_json.contains("\"preCompute\",\"shadow\",\"prepass\",\"opaque\",\"water\",\"transparent\",\"postProcess\",\"overlay\",\"ui\"")
     // Determinism on identical inputs
@@ -790,94 +768,6 @@ test "Wave 3A: FullRenderer encodes real linked WGSL shaders, responds to scene 
     let .Some(resolve_src) = find_shader_by_label(mods1.view_of(), "pe_vis_resolve") else { assert false; return }
     assert resolve_src.len > 100000u64
     assert resolve_src.contains("@fragment fn vis_resolve(") && resolve_src.contains("vis_gbuf0") && resolve_src.contains("vis_gbuf1")
-
-    let .Some(ui_src) = find_shader_by_label(mods1.view_of(), "pe_portable_ui") else { assert false; return }
-    assert ui_src.contains("fn paintElement(") && ui_src.contains("@group(0) @binding(6) var colorGlyphs: texture_2d_array<f32>;")
-    assert ui_src.contains("fn uiVertex(") && ui_src.contains("fn uiFragment(")
-
-    let .Some(ui_surf_src) = find_shader_by_label(mods1.view_of(), "pe_portable_ui_surface") else { assert false; return }
-    assert ui_surf_src.contains("fn surfaceVertex(") && ui_surf_src.contains("fn surfaceFragment(") && ui_surf_src.contains("colorGlyphs")
-}
-
-test "Wave 3A: UI RGBA bitmap color emoji (ColorPatch) upload, multi-page growth, COLR layers & draw encoding" {
-    // 1. Verify IEEE-754 sign-bit contract separating regular image (+0.0) from page-0 color emoji (-0.0) & page-N (-N)
-    assert std.f32.to_bits(0.0f32) == 0x0000_0000u32
-    assert std.f32.to_bits(-(0u64.to_f32())) == 0x8000_0000u32
-    assert (std.f32.to_bits(-(2u64.to_f32())) & 0x8000_0000u32) != 0u32
-
-    // 2. Verify real linked UI shaders (`ui.wgsl` + `ui-surface.wgsl` + `@binding(6) colorGlyphs`) pass all 3 browser lints
-    let .Ok(ui_wgsl) = (try ui_shader_wgsl(false)) else { assert false; return }
-    let .Ok(surf_wgsl) = (try ui_shader_wgsl(true)) else { assert false; return }
-    assert find_wgsl_hidden_builtins(ui_wgsl).is_empty()
-    assert find_wgsl_unclear_operators(ui_wgsl).is_empty()
-    assert find_wgsl_lost_stores(ui_wgsl).is_empty()
-    assert find_wgsl_hidden_builtins(surf_wgsl).is_empty()
-    assert find_wgsl_unclear_operators(surf_wgsl).is_empty()
-    assert find_wgsl_lost_stores(surf_wgsl).is_empty()
-
-    // 3. Create UiOverlayPipelines & upload image + R8/COLR glyph + multi-page RGBA8 ColorPatch tiles
-    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
-    dev.begin_frame()
-    let .Ok(ui) = (try UiOverlayPipelines.create(mut dev, 128u32, 128u32, 1u32, 64u64)) else { assert false; return }
-    assert ui.color_glyph_pages == 1u32 && ui.glyph_pages == 1u32
-
-    let atlas = interface.Atlas.empty()
-    atlas.size = [128u32, 128u32]
-    // Image patch (4 B/texel RGBA8)
-    let img_px = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xAAu8)
-    atlas.patches.push(interface.Patch { page: .None, origin: [2u32, 2u32], size: [4u32, 4u32], pixels: move img_px })
-    // R8 glyph mask patch (Arabic/Hindi/COLR layer on glyph page 1 -> grows glyph array to 2 pages)
-    let mask_px = Vec.filled<u8>(8u64 * 8u64, 0xF0u8)
-    atlas.patches.push(interface.Patch { page: .Some(1u64), origin: [0u32, 0u32], size: [8u32, 8u32], pixels: move mask_px })
-    // RGBA8 bitmap color emoji patches (`CBDT`/`CBLC`/`sbix`): page 0 AND page 2 -> grows color array to 3 pages!
-    let emoji0_px = Vec.filled<u8>(6u64 * 6u64 * 4u64, 0u8)
-    for k in 0u64..(6u64 * 6u64) {
-        emoji0_px[k * 4u64] = 255u8; emoji0_px[k * 4u64 + 1u64] = 210u8; emoji0_px[k * 4u64 + 2u64] = 40u8; emoji0_px[k * 4u64 + 3u64] = 255u8
-    }
-    let emoji2_px = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
-    for k in 0u64..(8u64 * 8u64) {
-        emoji2_px[k * 4u64] = 40u8; emoji2_px[k * 4u64 + 1u64] = 180u8; emoji2_px[k * 4u64 + 2u64] = 255u8; emoji2_px[k * 4u64 + 3u64] = 255u8
-    }
-    atlas.color_patches.push(interface.ColorPatch { page: 0u64, origin: [10u32, 12u32], size: [6u32, 6u32], pixels: move emoji0_px })
-    atlas.color_patches.push(interface.ColorPatch { page: 2u64, origin: [20u32, 24u32], size: [8u32, 8u32], pixels: move emoji2_px })
-
-    // Mix regular sprite, COLR v0/v1 tinted glyph, page-0 color emoji, and page-2 color emoji in one batch
-    let mk_quad = |x: f32, kind: f32, page: f32, r: f32, g: f32, b: f32| -> interface.UiDraw {
-        interface.UiDraw.from_rows([
-            [x, 16.0f32, 32.0f32, 32.0f32],
-            [1.0f32, 0.0f32, 0.0f32, -1.0f32],
-            [0.0f32, 1.0f32, 0.0f32, 1.0f32],
-            [0.0f32, 0.0f32, 640.0f32, 360.0f32],
-            [0.005f32, 0.005f32, 0.015f32, 0.015f32],
-            [r, g, b, 1.0f32],
-            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-            [0.0f32, 0.0f32, kind, page],
-        ])
-    }
-    atlas.quads.push(mk_quad(8.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32))                  // regular RGBA atlas sprite
-    atlas.quads.push(mk_quad(48.0f32, 4.0f32, -(1u64.to_f32()), 0.95f32, 0.25f32, 0.15f32))    // COLR/glyph tinted mask on page 1
-    atlas.quads.push(mk_quad(88.0f32, 1.0f32, -(0u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))       // RGBA bitmap emoji on page 0 (-0.0)
-    atlas.quads.push(mk_quad(128.0f32, 1.0f32, -(2u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))      // RGBA bitmap emoji on page 2 (-2.0)
-
-    let enc = pe_gpu_abi.CommandEncoder.new()
-    let view = UiOverlayView.screen_default(640u32, 360u32, 0u32)
-    let .Ok(drawn) = (try encode_ui_atlas_overlay(mut ui, mut dev, mut enc, 0u32, view, mut atlas, false, true)) else {
-        assert false
-        return
-    }
-    assert drawn == 4u32
-    assert atlas.patches.is_empty() && atlas.color_patches.is_empty()
-    assert ui.glyph_pages == 2u32 && ui.color_glyph_pages == 3u32
-    assert ui.uploaded_patches == 2u64 && ui.uploaded_color_patches == 2u64
-    let q = dev.queue()
-    let fence = q.submit(mut dev, enc)?
-    let _ = dev.complete_fence(fence)
-    let hdr = dev.finish_frame()
-    assert hdr.draw_calls == 1u32
-    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(hdr.cmd_count)
-    // 4 texture writes (1 atlas + 1 glyph + 2 color emoji) + 2 array growth copies (glyphs + colorGlyphs)
-    assert count_stream_op(dev, pe_gpu_abi.OP_WIDE_WRITE_TEXTURE) == 4u32
-    assert count_stream_op(dev, pe_gpu_abi.OP_IMAGE_TO_IMAGE) == 2u32
 }
 
 // ===========================================================================
@@ -1594,10 +1484,6 @@ test "Real WGSL linking, entry points, @group/@binding integrity, @pod/@gpu_layo
         verify_linked_wgsl_module("virtual_gather", WGSL_VIRTUAL_GATHER, ["gather"])
         verify_linked_wgsl_module("loading", WGSL_LOADING, ["cover", "picture"])
         verify_linked_wgsl_module("sun_tiles", WGSL_SUN_TILES, ["part", "restore", "moved", "shift"])
-        let ui_wgsl = ui_shader_wgsl(false) catch { _ => { assert false; return } }
-        verify_linked_wgsl_module("ui", ui_wgsl, ["uiVertex", "uiFragment"])
-        let ui_surf_wgsl = ui_shader_wgsl(true) catch { _ => { assert false; return } }
-        verify_linked_wgsl_module("ui+surface", ui_surf_wgsl, ["uiVertex", "uiFragment", "surfaceVertex", "surfaceFragment"])
 
         // Forward shader with ALL optional features linked (detail + virtual tiles + RTT pictures + streamed + baked)
         let fwd_all = forward_text(ForwardText { detail: true, tiles: true, pictures: true }) catch { _ => { assert false; return } }
@@ -1613,13 +1499,12 @@ test "Real WGSL linking, entry points, @group/@binding integrity, @pod/@gpu_layo
         let fwd_live = linked_text(forward_text(ForwardText {}) catch { _ => { assert false; return } }, with_lit) catch { _ => { assert false; return } }
         assert fwd_live.contains("/*OE_BAKED_AIR*/") && fwd_live.contains("/*OE_BAKED_AIR_PAIR*/")
 
-        // 4. Verify ZERO stand-in WGSL strings remain in post_process.blood, probes.blood, visbuffer.blood, ui_pass.blood
-        for fname in ["post_process.blood", "probes.blood", "visbuffer.blood", "ui_pass.blood"] {
+        // 4. Verify ZERO stand-in WGSL strings remain in post_process.blood, probes.blood, visbuffer.blood
+        for fname in ["post_process.blood", "probes.blood", "visbuffer.blood"] {
             let bsrc = std.sys.Fs.read_text("${render_src}/${fname}") catch { _ => { assert false; return } }
             assert !bsrc.contains("POST_COMPUTE_BODY_WGSL")
             assert !bsrc.contains("PROBES_UPDATE_BODY_WGSL")
             assert !bsrc.contains("VIS_RASTER_BODY_WGSL")
-            assert !bsrc.contains("UI_OVERLAY_BODY_WGSL")
             assert !bsrc.contains("let _x = id.")
         }
 
@@ -1654,8 +1539,6 @@ test "Real WGSL linking, entry points, @group/@binding integrity, @pod/@gpu_layo
         assert_wgsl_struct_size(WGSL_LIGHT, "Probe", std.GpuLayout.gpu_size<ProbeGpu>())
         assert_wgsl_struct_size(WGSL_SCREEN, "ExposureRead", std.GpuLayout.gpu_size<ExposureReadGpu>())
         assert_wgsl_struct_size(WGSL_SCREEN, "SSRProbe", std.GpuLayout.gpu_size<ProbeGpu>())
-        assert_wgsl_struct_size(WGSL_UI, "Draw", std.GpuLayout.gpu_size<interface.UiDraw>())
-        assert_wgsl_struct_size(WGSL_UI, "Display", std.GpuLayout.gpu_size<interface.UiDisplayUniform>())
         assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Scene", std.GpuLayout.gpu_size<DebugSceneGpu>())
         assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Mark", std.GpuLayout.gpu_size<DebugMarkGpu>())
 

@@ -1,0 +1,150 @@
+/// Planar scenes sample the same interpolated transforms as the 3D player.
+/// Entities untouched by simulation retain their authored transforms.
+/// Shared pure-CPU `interface + world` helpers used by authoring (`engine`),
+/// desktop/web runtimes, and `plugins/ui` (`pe-ui`).
+namespace pe_menu
+
+priv fn planar_entity(project: world.Project, id: str) -> Result<u64,str> {
+    let .Some(index) = project.find_entity(id) else { return .Err("unknown sprite or camera anchor $id") }
+    if project.scene.entities[index].parent is .Some(_) { return .Err("plane needs a root transform for $id") }
+    .Ok(index)
+}
+
+pub fn validate_plane(plane: interface.PlaneConfig, project: world.Project) -> Result<(),str> {
+    let scripted = project.game.play is .Some(play) && play.levels is .None
+    if !scripted || project.game.gpu is .Some(_) {
+        return .Err("planar rendering requires a scripted scene without 3D postprocessing or streamed 3D levels")
+    }
+    for sprite in plane.sprites { let _ = planar_entity(project,sprite.id)? }
+    if plane.follow is .Some(anchor) { let _ = planar_entity(project,anchor)? }
+    .Ok(())
+}
+
+priv fn plane_pose(
+    project: world.Project, state: world.SimState, id: str, alpha: f32,
+) -> Result<interface.PlaneEntityPose,str> {
+    let out = interface.PlaneEntityPose.identity(id)
+    if state.presentation(id,alpha) is .Some(pose) {
+        out.translation = pose.at.translation
+        out.rotation = pose.at.rotation
+        out.scale = pose.at.scale
+        out.visible = pose.look.visible
+        out.opacity = pose.look.opacity
+        out.tint = [pose.look.tint[0u64],pose.look.tint[1u64],pose.look.tint[2u64],1.0f32]
+    } else {
+        let entity = project.scene.entities[planar_entity(project,id)?]
+        out.translation = entity.transform.translation
+        out.rotation = entity.transform.rotation
+        out.scale = entity.transform.scale
+    }
+    .Ok(move out)
+}
+
+pub fn plane_poses(
+    plane: interface.PlaneConfig, project: world.Project, state: world.SimState, alpha: f32,
+) -> Result<Vec<interface.PlaneEntityPose>,str> {
+    let poses = Vec.with_capacity<interface.PlaneEntityPose>(plane.sprites.len()+1u64)
+    for sprite in plane.sprites { poses.push(plane_pose(project,state,sprite.id,alpha)?) }
+    if plane.follow is .Some(anchor) { poses.push(plane_pose(project,state,anchor,alpha)?) }
+    .Ok(move poses)
+}
+
+pub fn sample_plane(
+    pkg: interface.Package, project: world.Project, state: world.SimState,
+    alpha: f32, viewport: interface.Viewport,
+) -> Result<Option<interface.PlaneBatch>,str> {
+    let .Some(plane) = pkg.config.plane else { return .Ok(.None) }
+    let poses = plane_poses(plane,project,state,alpha)?
+    let sizes = pkg.inline_image_dims()
+    let batch = plane.sample(poses.view_of(),state.tick.to_u64(),alpha,viewport,sizes.view_of()) catch { e => return .Err(e.message()) }
+    .Ok(.Some(move batch))
+}
+
+/// Headless input without a run can still hit the project's authored ground.
+pub fn route_ground_event(
+    mut surface: interface.Surface, event: std.json.Value, terrain: world.Terrain,
+) -> bool fails { interface.UiError } {
+    surface.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> {
+            if terrain.form == .Void { return .None }
+            interface.pick_ground_with(p, d, |x: f32, z: f32| -> f32 { terrain.height(x,z) },
+                |x: f32, z: f32| -> bool { terrain.hole(x,z) })
+        },
+        |_o: [f32;3], _d: [f32;3], _dist: f32, _mask: u32, _ignore: Option<str>| -> Option<interface.PhysicsRayHit> { .None },
+    )?
+}
+
+/// The same surface routes XR laser pointers, world hits and pointer events on
+/// desktop and browser. Query the committed simulation without copying it.
+pub fn route_game_event(
+    mut surface: interface.Surface, event: std.json.Value, a: world.Arcade,
+) -> bool fails { interface.UiError } {
+    surface.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> {
+            if a.terrain.form == .Void { return .None }
+            interface.pick_ground_with(p, d, |x: f32, z: f32| -> f32 { a.terrain.height(x, z) },
+                |x: f32, z: f32| -> bool { a.terrain.hole(x, z) })
+        },
+        |o: [f32; 3], d: [f32; 3], dist: f32, mask: u32, ignore: Option<str>| -> Option<interface.PhysicsRayHit> {
+            ui_body_hit(a, o, d, dist, mask, ignore)
+        },
+    )?
+}
+
+priv fn ui_body_hit(
+    a: world.Arcade, origin: [f32; 3], direction: [f32; 3],
+    distance: f32, mask: u32, ignore: Option<str>,
+) -> Option<interface.PhysicsRayHit> {
+    let filter = world.QueryFilter.default()
+    filter.terrain = false
+    filter.limit = 1u64
+    filter.mask = mask
+    if ignore is .Some(id) { filter.ignore = .Some(id.clone()) }
+    let .Ok(hits) = a.physics.query(a.terrain, .Ray { origin, direction, distance, filter: move filter }) else { return .None }
+    if hits.is_empty() { return .None }
+    .Some(interface.PhysicsRayHit { id: hits[0u64].id.clone(), point: hits[0u64].point, distance: hits[0u64].distance })
+}
+
+/// Bring hit testing and accessibility bounds to the same camera as the
+/// projected draw list. The game has already run its UI handler this tick.
+pub fn project_interface(mut surf: interface.Surface, vp: [f32; 16], changed: bool) -> Result<(), str> {
+    if !changed && (!surf.tree.has_spatial() || surf.last_matrix == .Some(vp)) {
+        surf.last_matrix = .Some(vp)
+        return .Ok(())
+    }
+    let roots = Vec.with_capacity<interface.Piece>(surf.roots.len())
+    for i in 0u64..surf.roots.len() { roots.push(surf.roots[i].clone_piece()) }
+    let view = surf.requested_view.clone_vp()
+    let time = surf.last_ms
+    surf.update_pieces(move roots, view, time, .Some(vp)) catch { e => return .Err(e.message()) }
+    .Ok(())
+}
+
+/// Transforms an XR-space `interface.Diegetic` curved/planar 3D UI panel into world space
+/// given a rigid XR reference space `(origin, turn)`.
+pub fn place_diegetic_at(origin: pe_math.Vec3, turn: pe_math.Quat, spec: interface.Diegetic) -> interface.Diegetic {
+    if spec.space != "xr" { return spec.clone_d() }
+    let out = spec.clone_d()
+    out.space = "world"
+    let c = origin.add(turn.mul_vec3(pe_math.Vec3.from_array(spec.center)))
+    let q = turn.mul_quat(pe_math.Quat.from_array(spec.orientation).normalize()).normalize()
+    out.center = c.to_array()
+    out.orientation = q.to_array()
+    out
+}
+
+/// Places an XR-space pointer event ray into world space given a rigid XR reference space `(origin, turn)`.
+pub fn place_xr_event_at(origin: pe_math.Vec3, turn: pe_math.Quat, event: std.json.Value) -> std.json.Value {
+    let .Some(ray) = event.get_view("xrRay") else { return event.clone() }
+    if interface.j_get_str(ray, "space") != .Some("xr") { return event.clone() }
+    // Invalid rays are kept intact so the input validator reports them.
+    let .Some((ray_origin, ray_dir)) = interface.parse_xr_ray(ray) else { return event.clone() }
+    let world_origin = origin.add(turn.mul_vec3(ray_origin))
+    let rot_dir = turn.mul_vec3(ray_dir)
+    let len = rot_dir.length()
+    let world_dir = if len > 1.0e-6f32 { rot_dir.scale(1.0f32 / len) } else { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let located = interface.j_set(ray, "origin", interface.j_f32_arr3(world_origin.to_array()))
+    located = interface.j_set(located, "direction", interface.j_f32_arr3(world_dir.to_array()))
+    located = interface.j_set(located, "space", interface.j_str("world"))
+    interface.j_set(event, "xrRay", located)
+}
