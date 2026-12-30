@@ -135,6 +135,7 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 | `enabled` | Boolean | Disable or re-enable the body. Disabling clears pending drives and forces. |
 | `collisionFilter` | `{"layer":2,"mask":7,"group":4}` (all optional) | Update collision layer (nonzero), mask, and/or non-colliding group at runtime. |
 | `bodyScale` | Three positive numbers | Set absolute XYZ factors for a 3D collision shape about its local origin. |
+| `collisionShape` | A solid shape or `null` | Replace the collision geometry of a dynamic 3D body or restore its original geometry. |
 | `wake` | Omit `value` | Clear the sleep timer |
 
 `play.actors` exposes the authoritative position, rotation, velocities, `enabled`, `sleeping`, `grounded` and `support`. Static bodies participate in contacts and queries but default to exclusion from the gameplay input map. Set `Driver.receive` to true to read one every tick.
@@ -142,6 +143,14 @@ For precise ordering, supply an `actions` array. The host applies explicit trans
 `play.inspect.contacts` and the next script frame’s `contacts` contain one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
+
+### Change a collider while retaining its joints
+
+Send `{"type":"collisionShape","value":{"type":"box","halfExtents":[0.1,0.2,0.3]}}` in `actions`. Use a `compound` of closed convex solids for a concave boundary or an opening. Use unscaled body-local metres. The current `bodyScale` applies to the supplied shape and the original alike. Send `{"type":"collisionShape","value":null}` to restore the original at the current scale. Repeating an unchanged selection leaves the body asleep if it was asleep.
+
+The action preserves the body ID, parent joints, local origin, mass, center of mass, inertia and motion. Automatic inertia follows the original solid through future mass and scale edits. Sweeps, contacts and scene queries use the selected solid. Checkpoints retain both shapes. Apply matching visual changes in the same tick.
+
+The body must be a mutable dynamic 3D body. The usual solid shape checks apply, including outward closed triangles and disjoint interiors for compound parts. If the body specifies `partSurfaces`, every replacement must have the same number of parts in the same surface order. An unsupported shape or scale fails the edit before it changes the body.
 
 ### Resize a 3D body in Venom
 

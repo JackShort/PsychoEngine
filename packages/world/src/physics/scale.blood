@@ -9,6 +9,9 @@ const BODY_UNIT_SCALE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
 @derive(Eq)
 struct ScaleBasis {
     shape: std.Cow<Shape>
+    /// During a collision override the original unscaled shape remains the
+    /// source of automatic inertia and the shape to restore on a null edit.
+    mass_shape: Option<std.Cow<Shape>> = .None
     scale: [f32; 3]
     mass: ScaleMass
 }
@@ -30,7 +33,7 @@ fn BodyEntry.rebase_scaled_mass(mut e: BodyEntry) {
     let .Some(saved) = e.scale_basis.take() else { return }
     let shared = move saved
     let scale = shared.view().scale
-    if scale == BODY_UNIT_SCALE { return }
+    if scale == BODY_UNIT_SCALE && shared.view().mass_shape is .None { return }
     let basis = shared.edit()
     basis[0u64].mass = ScaleMass.of(e.body.view(), scale)
     e.scale_basis = .Some(move shared)
@@ -180,7 +183,7 @@ priv fn BodyEntry.save_scale(mut e: BodyEntry, old: Body, scale: [f32; 3]) {
     if e.scale_basis.take() is .Some(saved) {
         let shared = move saved
         let basis = shared.edit()
-        if scale == BODY_UNIT_SCALE && basis[0u64].mass.at == BODY_UNIT_SCALE { return }
+        if scale == BODY_UNIT_SCALE && basis[0u64].mass.at == BODY_UNIT_SCALE && basis[0u64].mass_shape is .None { return }
         basis[0u64].scale = scale
         e.scale_basis = .Some(move shared)
     } else {
@@ -211,7 +214,7 @@ fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool
         if next.separate_sections { let _ = next.solid_runs()? }
         built = Built.of_body(next)
     }
-    let (moments, principal) = next.mass_frame(built)
+    let (moments, principal) = edited_mass_frame(next, built, w.entries[idx].view().scale_basis, scale)?
     let (velocity, spin, torque) = w.entries[idx].view().motion_for_mass(next, moments, principal, .Velocity, w.config.plane)?
     let own = w.entries[idx].edit()
     let old = std.mem.replace(mut own[0u64].body, std.Cow.new(move next))
@@ -230,13 +233,106 @@ fn Physics.resize_body(mut w: Physics, idx: u64, scale: [f32; 3]) -> Result<bool
     .Ok(true)
 }
 
-/// Add checkpoint data only for bodies with a scale history. Earlier snapshots
-/// therefore keep their original bytes and resume at an implicit unit scale.
+/// Use the original solid on mass edits, scale edits and checkpoint reload.
+/// This is off the simulation hot path. Merely changing collision keeps the
+/// full precision moments, principal axes and velocities in the live entry.
+fn edited_mass_frame(
+    body: Body, built: Built, basis: Option<std.Cow<ScaleBasis>>, scale: [f32; 3],
+) -> Result<(pe_math.DVec3, Option<[f32; 4]>), str> {
+    if basis is .Some(saved) {
+        let entry: view ScaleBasis = saved.view()
+        if entry.mass_shape is .Some(original) {
+            if !(body.kind is .Dynamic) { return .Err("collisionShape requires a dynamic body") }
+            let (shape, original_built) = original.view().built_stretch(scale)?
+            let source = body.with_shape(move shape)
+            source.check_around()?
+            source.check_solids(original_built)?
+            return .Ok(source.mass_frame(original_built))
+        }
+    }
+    .Ok(body.mass_frame(built))
+}
+
+priv struct CollisionEdit {
+    body: Body
+    built: Built
+    basis: Option<std.Cow<ScaleBasis>>
+}
+
+/// Prepare every fallible step before touching the entry, contact cache or
+/// connected joints. Always edit the unscaled source, even on a scaled body.
+priv fn BodyEntry.collision_edit(e: BodyEntry, requested: Option<std.Cow<Shape>>) -> Result<Option<CollisionEdit>, str> {
+    let old = e.body.view()
+    if !(old.kind is .Dynamic) { return .Err("collisionShape requires a dynamic body") }
+    let basis = if e.scale_basis is .Some(saved) {
+        let source = saved.view()
+        ScaleBasis {
+            shape: source.shape.clone()
+            mass_shape: source.mass_shape.clone()
+            scale: source.scale
+            mass: source.mass
+        }
+    } else {
+        if requested is .None { return .Ok(.None) }
+        ScaleBasis {
+            shape: std.Cow.new(old.shape.clone_shape())
+            scale: BODY_UNIT_SCALE
+            mass: ScaleMass.of(old, BODY_UNIT_SCALE)
+        }
+    }
+    if requested is .Some(candidate) {
+        let solid = candidate.view()
+        if solid is .Mesh { .. } { return .Err("collisionShape requires a solid shape") }
+        if solid == basis.shape.view() { return .Ok(.None) }
+        // A scaled replacement must also be valid at unit scale for restoration
+        // and checkpointing. At unit scale built_stretch checks it once below.
+        if basis.scale != BODY_UNIT_SCALE { solid.validate()? }
+        let previous = std.mem.replace(mut basis.shape, std.Cow.new(solid.canonical()))
+        if basis.mass_shape is .None { basis.mass_shape = .Some(move previous) }
+    } else {
+        let .Some(original) = basis.mass_shape.take() else { return .Ok(.None) }
+        basis.shape = move original
+    }
+    let (shape, built) = basis.shape.view().built_stretch(basis.scale)?
+    let body = old.with_shape(move shape)
+    body.check_around()?
+    body.check_solids(built)?
+    let keep: Option<std.Cow<ScaleBasis>> = if basis.mass_shape is .None &&
+        basis.scale == BODY_UNIT_SCALE && basis.mass.at == BODY_UNIT_SCALE {
+        .None
+    } else {
+        .Some(std.Cow.new(move basis))
+    }
+    .Ok(.Some(CollisionEdit { body: move body, built: move built, basis: move keep }))
+}
+
+fn Physics.change_collision(mut w: Physics, idx: u64, requested: Option<std.Cow<Shape>>) -> Result<bool, str> {
+    let edit = w.entries[idx].view().collision_edit(requested)?
+    let .Some(change) = move edit else { return .Ok(false) }
+    let CollisionEdit { body, built, basis } = move change
+    let own = w.entries[idx].edit()
+    own[0u64].body = std.Cow.new(move body)
+    own[0u64].built = std.Cow.new(move built)
+    own[0u64].scale_basis = move basis
+    own[0u64].pose.grounded = false
+    own[0u64].pose.support = .None
+    own[0u64].pose.movement = .None
+    own[0u64].pose.wheels.clear()
+    w.resized(idx)
+    .Ok(true)
+}
+
+/// Only bodies with a scale history or an active collider edit need a basis.
+/// Earlier snapshots keep their original bytes and implicit unit scale.
 fn ScaleBasis.push_basis(source: ScaleBasis, mut jb: JsonBuf) {
     jb.push_raw(",\"bodyScale\":{\"scale\":")
     jb.push_f32_3(source.scale)
     jb.push_raw(",\"shape\":")
     push_shape_json(mut jb, source.shape.view())
+    if source.mass_shape is .Some(original) {
+        jb.push_raw(",\"massShape\":")
+        push_shape_json(mut jb, original.view())
+    }
     jb.push_raw(",\"massAt\":")
     jb.push_f32_3(source.mass.at)
     jb.push_raw(",\"mass\":")
@@ -272,6 +368,13 @@ fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Optio
         .Some(v) => Shape.from_json(move v, "${f.path}.shape", mut f.found)
         .None => .None
     }
+    let mass_shape: Option<std.Cow<Shape>> = match f.take("massShape") {
+        .Some(v) => match Shape.from_json(move v, "${f.path}.massShape", mut f.found) {
+            .Some(original) => .Some(std.Cow.new(move original))
+            .None => .None
+        }
+        .None => .None
+    }
     let sample = Body.default()
     sample.kind = body.kind
     mass.apply_to(mut sample, mass.at)
@@ -300,5 +403,5 @@ fn read_scale_basis(move f: Fields, body: Body, mut issues: Vec<Issue>) -> Optio
     f.end([], mut issues)
     if issues.len() > before { return .None }
     let .Some(source) = move shape else { return .None }
-    .Some(std.Cow.new(ScaleBasis { shape: std.Cow.new(move source), scale, mass }))
+    .Some(std.Cow.new(ScaleBasis { shape: std.Cow.new(move source), mass_shape: move mass_shape, scale, mass }))
 }
