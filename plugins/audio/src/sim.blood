@@ -1009,14 +1009,17 @@ pub fn AudioState.execute_step(
     mut bus: CommandBus,
 ) fails { AudioError } {
     let now = tick.to_u64() * TICK_SAMPLES
-    if s.config.view().music is .Some(mc) {
-        let sc = match std.mem.take(mut s.score) {
-            .Some(cur) => move cur
-            .None => ScoreRuntime.from_config(mc)
+    {
+        let cfg = s.config.view()
+        if cfg.music is .Some(mc) {
+            let sc = match std.mem.take(mut s.score) {
+                .Some(cur) => move cur
+                .None => ScoreRuntime.from_config(mc)
+            }
+            let step_res = try sc.step(mc, score_req, now, mut bus)
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
         }
-        let step_res = try sc.step(mc, score_req, now, mut bus)
-        s.score = .Some(move sc)
-        if step_res is .Err(e) { fail e }
     }
     if !s.emitters.is_empty() {
         let ac = s.acoustics_settings()
@@ -1085,14 +1088,17 @@ pub fn AudioState.execute_step_world(
     mut bus: CommandBus,
 ) fails { AudioError } {
     let now = tick.to_u64() * TICK_SAMPLES
-    if s.config.view().music is .Some(mc) {
-        let sc = match std.mem.take(mut s.score) {
-            .Some(cur) => move cur
-            .None => ScoreRuntime.from_config(mc)
+    {
+        let cfg = s.config.view()
+        if cfg.music is .Some(mc) {
+            let sc = match std.mem.take(mut s.score) {
+                .Some(cur) => move cur
+                .None => ScoreRuntime.from_config(mc)
+            }
+            let step_res = try sc.step(mc, score_req, now, mut bus)
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
         }
-        let step_res = try sc.step(mc, score_req, now, mut bus)
-        s.score = .Some(move sc)
-        if step_res is .Err(e) { fail e }
     }
     if !s.emitters.is_empty() {
         let ac = s.acoustics_settings()
@@ -1594,19 +1600,23 @@ priv fn AudioState.script_command_no_scene(mut s: AudioState, method: str, args:
         return .Some(accepted_json())
     }
     if method == "setSection" {
-        let .Some(mc) = s.config.view().music else { fail audio_err("audio.setSection requires configured music score") }
-        let req = ScoreStepRequest {
-            music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
-            section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
-            quantize_beats: parse_opt_quantize_beats(args, "audio.setSection")?,
+        let (bus, snap) = {
+            let cfg = s.config.view()
+            let .Some(mc) = cfg.music else { fail audio_err("audio.setSection requires configured music score") }
+            let req = ScoreStepRequest {
+                music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
+                section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
+                quantize_beats: parse_opt_quantize_beats(args, "audio.setSection")?,
+            }
+            let bus = CommandBus.new(cfg.mix.command_budget, s.next_start_id)
+            let now = tick.to_u64() * TICK_SAMPLES
+            let sc = match std.mem.take(mut s.score) { .Some(cur) => move cur, .None => ScoreRuntime.from_config(mc) }
+            let step_res = try sc.step(mc, req, now, mut bus)
+            let snap = sc.to_json()
+            s.score = .Some(move sc)
+            if step_res is .Err(e) { fail e }
+            (move bus, move snap)
         }
-        let bus = CommandBus.new(s.config.view().mix.command_budget, s.next_start_id)
-        let now = tick.to_u64() * TICK_SAMPLES
-        let sc = match std.mem.take(mut s.score) { .Some(cur) => move cur, .None => ScoreRuntime.from_config(mc) }
-        let step_res = try sc.step(mc, req, now, mut bus)
-        let snap = sc.to_json()
-        s.score = .Some(move sc)
-        if step_res is .Err(e) { fail e }
         s.commit_bus(move bus)
         return .Some(move snap)
     }
@@ -2450,8 +2460,12 @@ pub fn AudioState.carry_with_extensions(
         if extensions[i] == AUDIO_PLUGIN_ID { break true }
     } else { false }
     if carry_audio_ext {
-        if prev.config.view().music is .Some(om) && next.config.view().music is .Some(nm) && MusicConfig.eq_music(om, nm) {
-            next.score = match prev.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+        {
+            let prev_cfg = prev.config.view()
+            let next_cfg = next.config.view()
+            if prev_cfg.music is .Some(om) && next_cfg.music is .Some(nm) && MusicConfig.eq_music(om, nm) {
+                next.score = match prev.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+            }
         }
         let params = pe_codec.SortedMap.with_capacity<f32>(prev.parameters.len())
         for i in 0u64..prev.parameters.len() {

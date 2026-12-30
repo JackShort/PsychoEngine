@@ -42,15 +42,18 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
     if op == "run.forget" { return host.forget_snapshot(session_id, j_req_str(args, "snapshot")?) }
     let id = j_req_str(args, "run")?
     let .Some(idx) = host.runs.index_of(id) else { return .Err(no_such_run(id)) }
-    if host.runs.val(idx).session_id != session_id { return .Err(no_such_run(id)) }
-    let now = host.runs.val(idx).run.state.tick
-    let expected = tick_of(args, "expectedTick", now)?
-    if expected != now {
-        return .Err(EngineFault.with_detail(
-            "tick_conflict",
-            "Read the current run tick before sending another input",
-            "{\"tick\":${now},\"digest\":\"${host.runs.val(idx).run.digest()}\"}",
-        ))
+    {
+        let mr = host.runs.val(idx)
+        if mr.session_id != session_id { return .Err(no_such_run(id)) }
+        let now = mr.run.state.tick
+        let expected = tick_of(args, "expectedTick", now)?
+        if expected != now {
+            return .Err(EngineFault.with_detail(
+                "tick_conflict",
+                "Read the current run tick before sending another input",
+                "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}",
+            ))
+        }
     }
     if op == "run.stop" {
         let out = with_members(host.runs.val(idx).info(), ",\"stopped\":true")
@@ -97,26 +100,23 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
             .Some(h) => h.call_clone_session(host.snapshots[at].plugin_handle)
             .None => 0u64
         }
-        let cur_id = host.runs.val(idx).id.clone()
-        let cur_sess = host.runs.val(idx).session_id.clone()
-        let cur_origin: Option<str> = match host.runs.val(idx).origin {
-            .Some(o) => .Some(o.clone())
-            .None => .None
-        }
-        let cur_exp = host.runs.val(idx).experiment || exp
-        let cur_ver = host.runs.val(idx).version + 1u32
-        let cur_stream = host.runs.val(idx).stream + 1u32
-        let old_handle = host.runs.val(idx).plugin_handle
-        let restored = ManagedRun {
-            id: move cur_id
-            session_id: move cur_sess
-            revision: move rev
-            origin: move cur_origin
-            experiment: cur_exp
-            run: move kept
-            version: cur_ver
-            stream: cur_stream
-            plugin_handle: restored_handle
+        let (restored, old_handle) = {
+            let cur = host.runs.val(idx)
+            let cur_origin: Option<str> = match cur.origin {
+                .Some(o) => .Some(o.clone())
+                .None => .None
+            }
+            (ManagedRun {
+                id: cur.id.clone()
+                session_id: cur.session_id.clone()
+                revision: move rev
+                origin: move cur_origin
+                experiment: cur.experiment || exp
+                run: move kept
+                version: cur.version + 1u32
+                stream: cur.stream + 1u32
+                plugin_handle: restored_handle
+            }, cur.plugin_handle)
         }
         let out = with_members(restored.info(), ",\"restored\":\"${wanted}\"")
         let _ = host.runs.insert(move id, move restored)
@@ -124,8 +124,11 @@ fn RunnerHost.change<M: world.GameplayModule + std.Storable>(mut host: RunnerHos
         return .Ok(out)
     }
     if op == "run.input" {
-        if host.runs.val(idx).run.paused_error is .Some(_) {
-            return .Err(EngineFault.new("sim_error", "run paused after script error, seek first"))
+        {
+            let mr = host.runs.val(idx)
+            if mr.run.paused_error is .Some(_) {
+                return .Err(EngineFault.new("sim_error", "run paused after script error, seek first"))
+            }
         }
         let cmd_src: std.json.Value = match args.get_view("command") {
             .Some(cv) => {

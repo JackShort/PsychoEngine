@@ -1258,3 +1258,241 @@ test "W10-G1: Real Metal GPU HwrtPathTracer renders smooth normals, NEE shadows,
         assert k.dev.leases.retired_count() == 0u64
     }
 }
+
+@derive(abi.C)
+priv shareable extern service W10HostRaw {
+    fn upscaler_vendor_features(ctx_id: u64) -> u32 = "pe_wgpu_dawn_upscaler_vendor_features"
+    fn surface_query_hdr(ctx_id: u64, mut out: PeWgpuSurfaceInfo) -> i32 = "pe_wgpu_surface_query_hdr"
+}
+
+test "W10-G1/G6/G7: Hardware RT caps & native VA, HDR10 display query, vendor upscaler loader & GPU FSR 3.1 Temporal" {
+    provide { WgpuRaw, HwrtRaw, W10HostRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_UPSCALE_SPATIAL | FEAT_UPSCALE_TEMPORAL,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+
+        // 1. Hardware RT capabilities (Metal HWRT=1 on Apple Silicon, D3D12 DXR 1.1=2 on DX12 RT GPUs)
+        let (rt_sup, rt_be, rt_max, rt_refit) = (0u32, 0u32, 0u32, 0u32)
+        assert HwrtRaw.rt_caps(ctx, mut rt_sup, mut rt_be, mut rt_max, mut rt_refit) == 0i32
+        if info.backend == BACKEND_METAL {
+            assert rt_sup == 1u32 && rt_be == 1u32 && rt_refit == 1u32 && rt_max >= 65536u32
+        } else if info.backend == BACKEND_DX12 && rt_sup == 1u32 {
+            assert rt_be == 2u32 && rt_refit == 1u32 && rt_max >= 65536u32
+        }
+
+        // Build minimal BLAS + TLAS and verify native acceleration structure handle on DXR 1.1 / Metal HWRT
+        let rt_dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 120u64)
+        let tri_v: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32]
+        let vb_bytes = Vec.with_capacity<u8>(36u64)
+        for v in tri_v { vb_bytes.push_u32_le(std.f32.to_bits(v)) }
+        let vb = rt_dev.create_buffer("w10_rt_vb", gpu.BufferDesc {
+            size: 36u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_BLAS_INPUT | gpu.BUF_COPY_DST),
+        })?
+        rt_dev.queue_write_buffer(vb, 0u32, vb_bytes.view_of())?
+        let blas = rt_dev.create_blas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, [
+            pe_gpu_abi.TreePart { vertex_format: pe_gpu_abi.ATTR_FLOAT32X3, vertices: 3u32, indices: 0u32, opaque: true },
+        ])?
+        let tlas = rt_dev.create_tlas(pe_gpu_abi.TREE_ALLOW_UPDATE | pe_gpu_abi.TREE_FAST_TRACE, 4u32)?
+        let rt_enc = pe_gpu_abi.CommandEncoder.new()
+        rt_enc.build_blas(blas, [pe_gpu_abi.TreeTriangles { vertices: vb, first_vertex: 0u32, stride: 12u32, indices: .None, first_index: 0u32 }])
+        rt_enc.place_in_tree(tlas, 0u32, [pe_gpu_abi.TreeInstance {
+            blas, custom: 7u32, mask: 0xffu32,
+            rows: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        }])
+        rt_enc.build_tlas(tlas, 1u32)
+        let _ = rt_dev.submit_hidden(rt_enc)?
+        exec_device_stream(ctx, mut rt_dev)
+
+        let (b_act, b_be, b_tris, b_hdl) = (0u32, 0u32, 0u32, 0u64)
+        assert HwrtRaw.rt_info(ctx, blas.id, mut b_act, mut b_be, mut b_tris, mut b_hdl) == 0i32
+        let (t_act, t_be, t_tris, t_hdl) = (0u32, 0u32, 0u32, 0u64)
+        assert HwrtRaw.rt_info(ctx, tlas.id, mut t_act, mut t_be, mut t_tris, mut t_hdl) == 0i32
+        assert b_tris == 1u32 && t_tris == 1u32
+        if rt_sup == 1u32 {
+            assert b_act == 1u32 && b_be == rt_be && b_hdl != 0u64
+            assert t_act == 1u32 && t_be == rt_be && t_hdl != 0u64
+        }
+
+        // 2. HDR10 / DXGI / EDR display capability probe
+        let hdr = PeWgpuSurfaceInfo {}
+        let hdr_rc = W10HostRaw.surface_query_hdr(ctx, mut hdr)
+        assert hdr_rc == 0i32
+        assert hdr.extended != 0u32
+
+        // 3. Dynamic vendor upscaler probe + real GPU FSR 3.1 Temporal (provider == 4) 640x360 -> 1280x720 HDR!
+        let vendor_feats = W10HostRaw.upscaler_vendor_features(ctx)
+        assert (vendor_feats & pe_gpu_abi.FEAT_UPSCALE_FSR3) != 0u32
+        assert (info.features & pe_gpu_abi.FEAT_UPSCALE_FSR3) != 0u32
+
+        let (in_w, in_h) = (640u32, 360u32)
+        let (out_w, out_h) = (1280u32, 720u32)
+        let dev = pe_gpu_abi.GpuDevice.new(out_w, out_h, 121u64)
+        dev.set_features(info.features)
+        assert dev.has_upscale_fsr3()
+
+        let hdr_col = dev.create_image("fsr3_col", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+        let hdr_col_v = dev.create_image_view(hdr_col, pe_gpu_abi.ViewDesc {})?
+        let hdr_dep = dev.create_image("fsr3_dep", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED,
+        })?
+        let hdr_dep_v = dev.create_image_view(hdr_dep, pe_gpu_abi.ViewDesc {})?
+        let hdr_mot = dev.create_image("fsr3_mot", pe_gpu_abi.ImageDesc {
+            width: in_w, height: in_h, format: pe_gpu_abi.FMT_RG16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+        let hdr_mot_v = dev.create_image_view(hdr_mot, pe_gpu_abi.ViewDesc {})?
+        let hdr_out = dev.create_image("fsr3_out", pe_gpu_abi.ImageDesc {
+            width: out_w, height: out_h, format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED,
+        })?
+
+        let gen_wgsl = """
+struct FOut { @location(0) col: vec4f, @location(1) mot: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(uv * 2.0 - vec2f(1.0), 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> FOut {
+    let u = p.x / 640.0;
+    let v = p.y / 360.0;
+    let chk = select(0.15, 2.2, (((u32(p.x) / 16u) + (u32(p.y) / 16u)) & 1u) == 0u);
+    return FOut(vec4f(0.1 + 1.4 * u, 0.1 + 1.4 * v, chk, 1.0), vec4f(0.0, 0.0, 0.0, 0.0));
+}
+"""
+        let sm = dev.create_shader_module("fsr3_gen", gen_wgsl)?
+        let gen_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "fsr3_gen", vertex: sm, vertex_entry: "vs",
+            fragment: .Some(sm), fragment_entry: "fs",
+            targets: [
+                pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+                pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT },
+            ],
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS }),
+        })?
+
+        let fsr3 = dev.create_upscaler(pe_gpu_abi.UpscalerDesc {
+            input_width: in_w, input_height: in_h,
+            output_width: out_w, output_height: out_h,
+            color_format: pe_gpu_abi.FMT_RGBA16FLOAT,
+            depth_format: pe_gpu_abi.FMT_DEPTH32FLOAT,
+            motion_format: pe_gpu_abi.FMT_RG16FLOAT,
+            mode: pe_gpu_abi.UPSCALE_MODE_HDR,
+            kind: .Fsr3Temporal,
+        })?
+
+        let rb_bytes = (out_w * out_h * 8u32).to_u64() // RGBA16Float = 8 bytes/px
+        let rb = dev.create_buffer("fsr3_rb", gpu.BufferDesc {
+            size: rb_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        })?
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        enc.begin_wide_pass(
+            "fsr3_gen_pass",
+            [pe_gpu_abi.PassColor { view: hdr_col_v.id }, pe_gpu_abi.PassColor { view: hdr_mot_v.id }],
+            .Some(pe_gpu_abi.PassDepth { view: hdr_dep_v.id, clear: 0.5f32 }),
+            pe_gpu_abi.PassExtra {},
+        )
+        enc.set_render_pipeline(gen_pipe)
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+
+        let jitters: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.25f32, -0.25f32], [-0.25f32, 0.25f32]]
+        for fi in 0u64..3u64 {
+            enc.dispatch_upscaler(fsr3, pe_gpu_abi.UpscalerDispatchDesc {
+                color_tex: hdr_col.id,
+                depth_tex: hdr_dep.id,
+                motion_tex: hdr_mot.id,
+                output_tex: hdr_out.id,
+                jitter_x: jitters[fi][0u64],
+                jitter_y: jitters[fi][1u64],
+                reset: fi == 0u64,
+                sharpness: 0.4f32,
+            })
+        }
+        enc.copy_image(
+            .Image { image: hdr_out.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Texels { buffer: rb.id, offset: 0u32, row_bytes: out_w * 8u32, rows: out_h },
+            [out_w, out_h, 1u32],
+        )
+        enc.read_later(970u32, rb, 0u32, rb_bytes.to_u32())
+        let fence = dev.submit_hidden(enc)?
+        exec_device_stream(ctx, mut dev)
+
+        let (provider, gpu_ns, dispatches) = (0u32, 0u64, 0u32)
+        assert WgpuRaw.dawn_upscaler_stats(ctx, fsr3.id, mut provider, mut gpu_ns, mut dispatches) == 0i32
+        assert provider == 4u32 // GPU FSR 3.1 Temporal!
+        assert dispatches == 3u32
+        assert gpu_ns > 0u64 && gpu_ns < 50_000_000u64
+
+        // Read back 1280x720 RGBA16Float pixels and verify non-zero finite HDR output
+        let out_px = Vec.filled<u8>(rb_bytes, 0u8)
+        let got_n = -3i64
+        for _ in 0..5000 {
+            got_n = WgpuRaw.take_readback(ctx, 970u32, mut out_px.items.slice_mut(0u64, rb_bytes))
+            if got_n != -3i64 { break }
+            let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+        }
+        assert got_n == rb_bytes.to_i64()
+        let nz = 0u64
+        for i in 0u64..1024u64 { if out_px[i] != 0u8 { nz += 1u64 } }
+        assert nz > 256u64
+
+        if std.sys.Env.var("PE_WIN_HW_REPORT_PATH") is .Some(rpath) && rpath.len > 0u64 {
+            let gpu_name_len = std.num.min(info.name_len.to_u64(), 96u64)
+            let gpu_name = std.text.from_utf8_lossy(info.name[0u64..gpu_name_len])
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("gpu_name", gpu_name)
+            w.field_u64("backend", info.backend.to_u64())
+            w.field_u64("vendor_id", info.vendor_id.to_u64())
+            w.field_u64("device_id", info.device_id.to_u64())
+            w.field_u64("adapter_features", info.features.to_u64())
+            w.field_u64("rt_supported", rt_sup.to_u64())
+            w.field_u64("rt_backend", rt_be.to_u64())
+            w.field_u64("rt_max_instances", rt_max.to_u64())
+            w.field_u64("rt_supports_refit", rt_refit.to_u64())
+            w.field_u64("blas_hwrt_active", b_act.to_u64())
+            w.field_u64("blas_backend", b_be.to_u64())
+            w.field_u64("blas_handle_nonzero", if b_hdl != 0u64 { 1u64 } else { 0u64 })
+            w.field_u64("tlas_hwrt_active", t_act.to_u64())
+            w.field_u64("tlas_backend", t_be.to_u64())
+            w.field_u64("tlas_handle_nonzero", if t_hdl != 0u64 { 1u64 } else { 0u64 })
+            w.field_u64("hdr_present", hdr.present.to_u64())
+            w.field_u64("hdr_extended", hdr.extended.to_u64())
+            w.field_u64("hdr_coarse", hdr.coarse.to_u64())
+            w.field_f64("hdr_white_nits", hdr.white.to_f64())
+            w.field_f64("hdr_peak_nits", hdr.peak.to_f64())
+            w.field_f64("hdr_headroom", hdr.headroom.to_f64())
+            w.field_u64("upscaler_vendor_features", vendor_feats.to_u64())
+            w.field_bool("has_fsr3", (vendor_feats & pe_gpu_abi.FEAT_UPSCALE_FSR3) != 0u32)
+            w.field_bool("has_dlss4", (vendor_feats & pe_gpu_abi.FEAT_UPSCALE_DLSS) != 0u32)
+            w.field_bool("has_xess2", (vendor_feats & pe_gpu_abi.FEAT_UPSCALE_XESS) != 0u32)
+            w.field_u64("fsr3_provider", provider.to_u64())
+            w.field_u64("fsr3_dispatches", dispatches.to_u64())
+            w.field_f64("fsr3_last_gpu_ms", gpu_ns.to_f64() / 1.0e6)
+            w.end_object()
+            let _ = std.sys.Fs.write(rpath, std.bytes.of_str(w.finish())) catch { _ => () }
+        }
+
+        assert dev.destroy_upscaler(fsr3)
+        assert dev.complete_fence(fence)
+        exec_device_stream(ctx, mut dev)
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+    }
+}

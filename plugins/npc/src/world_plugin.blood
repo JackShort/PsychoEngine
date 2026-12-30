@@ -2030,7 +2030,11 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let res = smart_release_slot(state.tables.view().smart_catalog, mut held[0u64], aid, oid, sid, at.tick)
             return res.to_json_str()
         }
-        let .Some(plan) = state.tables.view().plan else {
+        let has_plan = {
+            let tables = state.tables.view()
+            tables.plan is .Some(_)
+        }
+        if !has_plan {
             fail pe_plugin.PluginError.InvalidCommand { reason: "npc.${method}: NPC AI runtime is not configured in this project" }
         }
         if method == "claimSpot" {
@@ -2076,10 +2080,22 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let walk_view = world.PluginServices.current_walk(others)
             let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
-            let scene = build_live_npc_scene(
-                state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
-            )
-            let res = try st.commit_world(plan, scene, batch, physics, terrain, walk_ref, false)
+            let res_opt: Option<Result<(), NpcError>> = {
+                let tables = state.tables.view()
+                match tables.plan {
+                    .Some(plan) => {
+                        let scene = build_live_npc_scene(
+                            state.world_id, state.has_levels, tables, at, terrain, others, physics, poses, true, true,
+                        )
+                        .Some(try st.commit_world(plan, scene, batch, physics, terrain, walk_ref, false))
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(res) = move res_opt else {
+                state.storage = .Some(move st)
+                fail pe_plugin.PluginError.InvalidCommand { reason: "npc.${method}: NPC AI runtime is not configured in this project" }
+            }
             if res is .Err(e) {
                 state.storage = .Some(move st)
                 fail npc_bad_cmd(e)
@@ -2151,22 +2167,34 @@ pub fn sense_frame<O: world.PluginServices>(
     mut st: SimState, at: world.PluginTick, play: world.Arcade, others: O,
 ) -> Result<str, str> {
     if !st.npc.enabled { return .Ok("") }
-    let .Some(plan) = st.tables.view().plan else { return .Ok("") }
+    let has_plan = {
+        let tables = st.tables.view()
+        tables.plan is .Some(_)
+    }
+    if !has_plan { return .Ok("") }
     let .Some(stor) = st.storage.take() else { return .Err("Missing NPC state") }
     let walk_view = world.PluginServices.current_walk(others)
     let walk_ref: Option<view pe_walk.NavMesh> = match walk_view { .Some(wv) => .Some(wv.keeper.mesh()), .None => .None }
-    let scene = build_live_npc_scene(
-        st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses, true, true,
-    )
-    let result = match try stor.sense_world(plan, scene, at.tick, play.physics, play.terrain, walk_ref) {
-        .Ok(_) => {
-            if !st.tables.view().state_trees.is_empty() && !st.state_tree_agents.view().is_empty() {
-                let bound = st.state_tree_agents.edit()
-                let _ = stor.evaluate_state_trees(st.tables.view().state_trees, mut bound[0u64], scene, plan.config.trace_depth)
+    let result: Result<str, str> = {
+        let tables = st.tables.view()
+        match tables.plan {
+            .Some(plan) => {
+                let scene = build_live_npc_scene(
+                    st.world_id, st.has_levels, tables, at, play.terrain, others, play.physics, play.poses, true, true,
+                )
+                match try stor.sense_world(plan, scene, at.tick, play.physics, play.terrain, walk_ref) {
+                    .Ok(_) => {
+                        if !tables.state_trees.is_empty() && !st.state_tree_agents.view().is_empty() {
+                            let bound = st.state_tree_agents.edit()
+                            let _ = stor.evaluate_state_trees(tables.state_trees, mut bound[0u64], scene, plan.config.trace_depth)
+                        }
+                        .Ok(stor.frame_with_spots_json(plan, scene, walk_ref))
+                    }
+                    .Err(e) => .Err(e.message)
+                }
             }
-            .Ok(stor.frame_with_spots_json(plan, scene, walk_ref))
+            .None => .Ok("")
         }
-        .Err(e) => .Err(e.message)
     }
     st.storage = .Some(move stor)
     result
@@ -2222,9 +2250,19 @@ pub fn npc_headless_commit_and_queries(
     } else {
         NpcChanges.default()
     }
-    if st.tables.view().plan is .Some(plan) {
+    let has_plan = {
+        let tables = st.tables.view()
+        tables.plan is .Some(_)
+    }
+    if has_plan {
         if st.storage.take() is .Some(stor) {
-            let cres = try stor.commit(plan, scene, batch)
+            let cres: Result<(), NpcError> = {
+                let tables = st.tables.view()
+                match tables.plan {
+                    .Some(plan) => try stor.commit(plan, scene, batch)
+                    .None => .Ok(())
+                }
+            }
             st.storage = .Some(move stor)
             if cres is .Err(e) { return .Err(e.message) }
         }
@@ -2246,9 +2284,10 @@ pub fn npc_headless_commit_and_queries(
                     let sq = SpotsQuery.from_json(qv) catch {
                         e => return .Err("requests.${qk}: ${e.message}")
                     }
+                    let tables = st.tables.view()
                     let report = run_spots_query(
                         scene,
-                        match st.tables.view().plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
+                        tables.plan,
                         st.storage.clone(),
                         sq,
                     ) catch {
@@ -2308,9 +2347,10 @@ pub fn npc_headless_live_spots(
     let scene = build_live_npc_scene(
         st.world_id, st.has_levels, st.tables.view(), at, play.terrain, others, play.physics, play.poses,
     )
+    let tables = st.tables.view()
     let report = run_spots_query(
         scene,
-        match st.tables.view().plan { .Some(p) => .Some(p.clone_plan()), .None => .None },
+        tables.plan,
         st.storage.clone(),
         query,
     ) catch { e => return .Err(e.message) }

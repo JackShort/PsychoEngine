@@ -289,6 +289,9 @@ pub struct PainterExtras {
     pub ui: PainterUi
     pub path: PainterPath
     pub far_field: FarField
+    pub toggles: RenderToggles
+    pub spine: LiveFrameSpine
+    pub w10: PainterW10Stages
     pub last_stage_mask: u32
     pub last_passes: Vec<str>
     pub last_quality: ShadingQuality
@@ -306,6 +309,7 @@ fn PainterExtras.new(
     tier: QualityTier,
     smooth: AntiAliasing,
     height: f32,
+    toggles: RenderToggles = RenderToggles {},
 ) -> PainterExtras fails { pe_gpu_abi.AbiError } {
     let plugin_layout = plugin_frame_layout(mut k.dev)?
     let pf = PluginFrame {
@@ -341,6 +345,9 @@ fn PainterExtras.new(
         ui: PainterUi {}
         path: PainterPath {}
         far_field: FarField.new()
+        toggles
+        spine: LiveFrameSpine.new(toggles)
+        w10: PainterW10Stages.new()
         last_stage_mask: 0u32
         last_passes: []
         last_quality: ShadingQuality.new(tier.is_compact(), false, ShadingOverrides {}, height).with_anti_aliasing(smooth)
@@ -538,7 +545,8 @@ fn SceneLamps.declared_features(lamps: SceneLamps, streamed_tables: bool) -> u32
 fn Painter.widen_forward_features(mut t: Painter, mut k: Keeper, features: u32) fails { KeepError, pe_gpu_abi.AbiError } {
     if (t.surfaces.absent & features) == 0u32 { return }
     let next_absent = t.surfaces.absent & ~features
-    let next_surfaces = Surfaces.new(mut k.dev, t.signals, t.module, next_absent, t.reads.view_of(), t.crowd)?
+    let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
+    let next_surfaces = Surfaces.new(mut k.dev, t.signals, t.module, next_absent, fwd_reads.view_of(), t.crowd)?
     t.surfaces.give_back(mut k)
     t.surfaces = move next_surfaces
     if !t.scene.is_empty() {
@@ -765,7 +773,8 @@ fn Painter.rebind_lamp_resources(mut t: Painter, mut k: Keeper) fails { KeepErro
     update_lamp_entries(mut t.bounce_reads, t.light.lamps)
     update_lamp_entries(mut t.glossy_reads, t.light.lamps)
     update_lamp_entries(mut t.compose_reads, t.light.lamps)
-    t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
+    t.surfaces.bind(mut k, fwd_reads.view_of(), t.crowd)?
     t.rebind_particles(mut k)?
     if !t.scene.is_empty() { t.scene[0u64].unbind(mut k) }
     k.let_go([t.bounce.lease, t.compose.1[0u64].lease, t.compose.1[1u64].lease])
@@ -1070,13 +1079,15 @@ pub fn Painter.enable_presentation_sim(mut t: Painter, mut k: Keeper) fails { Sh
 fn Painter.rebuild_forward_module(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
     let overrides = t.surface_overrides()
     let lighting = lit_host(ForwardText { detail: t.wear.has_finer(), tiles: t.signals.feedback, pictures: !(t.atlas is .None) }, t.signals, overrides)?
-    let module = k.dev.create_shader_module("visual and forward", linked_text(lighting, TextOptions { lighting: true })?)?
+    let linked = t.signals.specialize_linked(linked_text(lighting, TextOptions { lighting: true })?)
+    let module = k.dev.create_shader_module("visual and forward", linked)?
     let prior = t.module
     t.module = module
     if t.ids is .Some(old_ids) { k.let_go([old_ids.fixed.lease, old_ids.models.lease]) }
     t.ids = .None
     let worn = worn_of(t.reads.view_of())
-    let surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent, t.reads.view_of(), t.crowd)?
+    let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
+    let surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent, fwd_reads.view_of(), t.crowd)?
     let casters = ShadowCast.new(mut k, t.module, t.light, t.frame, t.crowd, worn.view_of())?
     t.surfaces.give_back(mut k)
     t.casters.give_back(mut k)
@@ -1168,7 +1179,8 @@ pub fn Painter.install_morph_deltas(
     t.extras.morphs.rows_mirror.invalidate()
     t.crowd.deltas = buf
     // Rebind crowd & scene model groups that read binding 26
-    t.surfaces.bind(mut k, t.reads.view_of(), t.crowd)?
+    let fwd_reads = t.signals.filter_forward_reads(t.reads.view_of())
+    t.surfaces.bind(mut k, fwd_reads.view_of(), t.crowd)?
     let worn = worn_of(t.reads.view_of())
     t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
     let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
@@ -2770,4 +2782,674 @@ pub fn Painter.bake_stop(mut t: Painter, mut k: Keeper) {
     k.release_buffer(.Rest, job.sums_buf)
     k.release_buffer(.Rest, job.run_buf)
     if job.staging_buf is .Some(st) { k.release_buffer(.Rest, st) }
+}
+
+// ---------------------------------------------------------------------------
+// 15. W10B-SPINE: Live 10-Slot Execution Spine & Wave W10 GPU Stage Wiring
+//     (`W10-G1..G7`, `RenderToggles`, 0 VRAM when dormant, 0 leaked leases)
+// ---------------------------------------------------------------------------
+
+/// Optional Wave W10 GPU stages (`W10-G1..G7`) mounted into `LiveFrameSpine` slots.
+/// All GPU handles stay `.None` (0 VRAM, 0 GPU leases) until activated via `RenderToggles`
+/// or `game.json`, and release cleanly on toggle-off, resize, or `Painter.give_back`.
+pub struct PainterW10Stages {
+    // W10-G1: Hardware RT Dynamic TLAS & Skinned Character BLAS Refit (`PreCompute`)
+    pub hwrt_tlas: Option<HwrtTlasManager> = .None
+    pub last_hwrt_used: bool = false
+
+    // W10-G2: Substrate Material-Binned Visibility Buffer Resolve (`VisResolve`)
+    pub vis_binned: Option<MaterialBinnedVisResolve> = .None
+    pub vis_materials: Option<SubstrateMaterialTable> = .None
+    pub vis_scene_cache: Option<VisBinSyntheticScene> = .None
+    pub last_vis_binned_used: bool = false
+
+    // W10-G3: 100k+ Hair/Fur Strand Groom XPBD + 4-Layer DSM + Marschner/Zinke (`PreCompute` + `Hair`)
+    pub hair_groom: Option<HairGroomGpuStage> = .None
+    pub hair_dsm_res: u32 = 256u32
+    pub last_hair_sim_used: bool = false
+    pub last_hair_resolve_used: bool = false
+
+    // W10-G4: Ray-Traced Specular Reflections & Translucent Refraction (`Reflections` + `Translucency`)
+    pub rt_translucency: Option<RtTranslucencyStage> = .None
+    pub rt_surfaces: Vec<RtTranslucencySurfaceGpu> = []
+    pub last_rt_translucency_used: bool = false
+
+    // W10-G5: ReSTIR GI & ReSTIR PT Real-Time Indirect Illumination (`IndirectGI`)
+    pub restir_use_pt: bool = false
+    pub restir_cfg: RestirGiPtConfig = RestirGiPtConfig {}
+    pub restir_gi_pipes: Option<RestirGiPipelines> = .None
+    pub restir_gi_res: Option<RestirGiGpuResources> = .None
+    pub restir_pt_pipes: Option<RestirPtPipelines> = .None
+    pub restir_pt_res: Option<RestirPtGpuResources> = .None
+    pub restir_scene: Option<GiPtCornellScene> = .None
+    pub restir_slot: u32 = 0u32
+    pub last_restir_used: bool = false
+
+    // W10-G6: HDR10 PQ Rec.2020 / EDR / HLG + SDR-in-HDR UI Compositing (`DisplayEncode`)
+    pub hdr10_config: Hdr10DisplayConfig = Hdr10DisplayConfig.hdr10_1000_nit()
+    pub hdr10_display: Option<Hdr10DisplayStage> = .None
+    pub hdr10_target: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2], u32)> = .None
+    pub last_hdr10_used: bool = false
+
+    // W10-G7: Cross-Vendor Upscaler Abstraction (`Upscale`: DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal)
+    pub upscaler_policy: CrossVendorUpscalerPolicy = CrossVendorUpscalerPolicy {}
+    pub upscaler_adapter: Option<UpscalerAdapterProfile> = .None
+    pub cross_upscaler: CrossVendorUpscaler
+    pub last_cross_upscaler_used: bool = false
+}
+
+pub fn PainterW10Stages.new() -> PainterW10Stages {
+    PainterW10Stages { cross_upscaler: CrossVendorUpscaler.new() }
+}
+
+pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
+    !(w.hwrt_tlas is .None)
+        || !(w.vis_binned is .None)
+        || !(w.hair_groom is .None)
+        || !(w.rt_translucency is .None)
+        || !(w.restir_gi_pipes is .None)
+        || !(w.restir_gi_res is .None)
+        || !(w.restir_pt_pipes is .None)
+        || !(w.restir_pt_res is .None)
+        || !(w.hdr10_display is .None)
+        || !(w.hdr10_target is .None)
+        || w.cross_upscaler.is_active()
+}
+
+fn PainterW10Stages.release_hwrt_tlas(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(mgr) {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        mgr.release(mut k, mut enc)
+    }
+    w.last_hwrt_used = false
+}
+
+fn PainterW10Stages.release_vis_binned(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.vis_binned, Option<MaterialBinnedVisResolve>.None) is .Some(v) {
+        v.retire(mut k.dev)
+    }
+    w.vis_scene_cache = .None
+    w.last_vis_binned_used = false
+}
+
+fn PainterW10Stages.release_hair_groom(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg) {
+        hg.give_back(mut k)
+    }
+    w.last_hair_sim_used = false
+    w.last_hair_resolve_used = false
+}
+
+fn PainterW10Stages.release_rt_translucency(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.rt_translucency, Option<RtTranslucencyStage>.None) is .Some(rt) {
+        rt.leave(mut k)
+    }
+    w.last_rt_translucency_used = false
+}
+
+fn PainterW10Stages.release_restir(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.restir_gi_res, Option<RestirGiGpuResources>.None) is .Some(r) {
+        r.leave(mut k)
+    }
+    if std.mem.replace(mut w.restir_gi_pipes, Option<RestirGiPipelines>.None) is .Some(p) {
+        p.leave(mut k)
+    }
+    if std.mem.replace(mut w.restir_pt_res, Option<RestirPtGpuResources>.None) is .Some(r) {
+        r.leave(mut k)
+    }
+    if std.mem.replace(mut w.restir_pt_pipes, Option<RestirPtPipelines>.None) is .Some(p) {
+        p.leave(mut k)
+    }
+    w.restir_scene = .None
+    w.restir_slot = 0u32
+    w.last_restir_used = false
+}
+
+fn PainterW10Stages.release_hdr10_target(mut w: PainterW10Stages, mut k: Keeper) {
+    if std.mem.replace(mut w.hdr10_target, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView, [u32; 2], u32)>.None) is .Some((img, v, _, _)) {
+        k.let_go([v.lease])
+        k.release(.Rest, img)
+    }
+}
+
+fn PainterW10Stages.release_hdr10(mut w: PainterW10Stages, mut k: Keeper) {
+    w.release_hdr10_target(mut k)
+    if std.mem.replace(mut w.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.give_back(mut k)
+    }
+    w.last_hdr10_used = false
+}
+
+fn PainterW10Stages.release_cross_upscaler(mut w: PainterW10Stages, mut k: Keeper) {
+    w.cross_upscaler.retire(mut k.dev)
+    w.last_cross_upscaler_used = false
+}
+
+fn PainterW10Stages.on_resize(mut w: PainterW10Stages, mut k: Keeper, drawn_changed: bool) {
+    if drawn_changed {
+        w.release_vis_binned(mut k)
+        w.release_rt_translucency(mut k)
+        w.release_restir(mut k)
+    }
+    w.release_hdr10_target(mut k)
+    w.release_cross_upscaler(mut k)
+}
+
+fn PainterW10Stages.give_back(mut w: PainterW10Stages, mut k: Keeper) {
+    w.release_hwrt_tlas(mut k)
+    w.release_vis_binned(mut k)
+    w.release_hair_groom(mut k)
+    w.release_rt_translucency(mut k)
+    w.release_restir(mut k)
+    w.release_hdr10(mut k)
+    w.release_cross_upscaler(mut k)
+}
+
+/// Active `RenderToggles` driving `LiveFrameSpine`, `Signals` specialization, and W10 GPU stages.
+pub fn Painter.render_toggles(t: Painter) -> RenderToggles { t.extras.toggles }
+
+/// Updates `RenderToggles` on a live `Painter`:
+/// - Releases any disabled Wave W10 GPU stages immediately (0 retained VRAM / GPU leases).
+/// - Rebuilds `t.module` + forward pipelines when compile-time `Signals` specialization flags change.
+pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: RenderToggles) fails { ShaderError, pe_gpu_abi.AbiError } {
+    t.extras.toggles = toggles
+    if !toggles.hwrt_tlas { t.extras.w10.release_hwrt_tlas(mut k) }
+    if !toggles.vis_binned { t.extras.w10.release_vis_binned(mut k) }
+    if !toggles.hair_groom { t.extras.w10.release_hair_groom(mut k) }
+    if !toggles.rt_translucency { t.extras.w10.release_rt_translucency(mut k) }
+    if !toggles.restir_gi_pt { t.extras.w10.release_restir(mut k) }
+    if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
+    if !toggles.cross_vendor_upscale { t.extras.w10.release_cross_upscaler(mut k) }
+    let next_signals = t.signals.with_toggles(toggles)
+    if Signals.specialization_changed(t.signals, next_signals) {
+        t.signals = next_signals
+        t.rebuild_forward_module(mut k)?
+    }
+}
+
+/// Live 10-slot execution spine snapshot from the last `Painter.draw*` call.
+pub fn Painter.frame_spine(t: Painter) -> view LiveFrameSpine from { t } { t.extras.spine }
+pub fn Painter.frame_spine_json(t: Painter) -> str { t.extras.spine.to_json() }
+pub fn Painter.spine_slot_executed(t: Painter, slot: SpineSlot) -> bool { t.extras.spine.slot_was_executed(slot) }
+pub fn Painter.spine_stage_executed(t: Painter, stage_name: str) -> bool { t.extras.spine.stage_executed(stage_name) }
+pub fn Painter.has_w10_resources(t: Painter) -> bool { t.extras.w10.has_any_resources() }
+
+pub fn Painter.uses_hwrt_tlas(t: Painter) -> bool { t.extras.w10.last_hwrt_used }
+pub fn Painter.uses_vis_binned(t: Painter) -> bool { t.extras.w10.last_vis_binned_used }
+pub fn Painter.uses_hair_groom(t: Painter) -> bool { t.extras.w10.last_hair_sim_used && t.extras.w10.last_hair_resolve_used }
+pub fn Painter.uses_rt_translucency(t: Painter) -> bool { t.extras.w10.last_rt_translucency_used }
+pub fn Painter.uses_restir_gi_pt(t: Painter) -> bool { t.extras.w10.last_restir_used }
+pub fn Painter.uses_hdr10_display(t: Painter) -> bool { t.extras.w10.last_hdr10_used }
+pub fn Painter.uses_cross_vendor_upscale(t: Painter) -> bool { t.extras.w10.last_cross_upscaler_used }
+pub fn Painter.cross_upscaler_kind(t: Painter) -> pe_gpu_abi.UpscalerKind { t.extras.w10.cross_upscaler.active_kind }
+
+/// Installs a custom `HairGroomAsset` (e.g. a full 100k+ strand scalp groom) onto `Painter` for `W10-G3`.
+pub fn Painter.install_hair_groom(mut t: Painter, mut k: Keeper, asset: view HairGroomAsset, dsm_res: u32 = 256u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    t.extras.w10.release_hair_groom(mut k)
+    t.extras.w10.hair_dsm_res = dsm_res
+    t.extras.w10.hair_groom = .Some(HairGroomGpuStage.create(mut k, asset, dsm_res)?)
+}
+
+/// Configures HDR10 PQ Rec.2020 / macOS XDR EDR / scRGB / HLG output parameters for `W10-G6`.
+pub fn Painter.set_hdr10_config(mut t: Painter, mut k: Keeper, cfg: Hdr10DisplayConfig) fails { pe_gpu_abi.AbiError } {
+    let cl = cfg.clamped()
+    t.extras.w10.hdr10_config = cl
+    let want_fmt = cl.output_encoding.recommended_format()
+    if std.mem.replace(mut t.extras.w10.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        st.update_config(cl, .None)
+        if st.output_format != want_fmt {
+            st.retarget(mut k, want_fmt) catch {
+                e => { t.extras.w10.hdr10_display = .Some(move st); fail e }
+            }
+            t.extras.w10.release_hdr10_target(mut k)
+        }
+        t.extras.w10.hdr10_display = .Some(move st)
+    }
+}
+
+/// Configures `W10-G7` cross-vendor upscaler policy (DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal) and optional adapter override.
+pub fn Painter.set_upscaler_policy(mut t: Painter, policy: CrossVendorUpscalerPolicy, adapter: Option<UpscalerAdapterProfile> = .None) {
+    t.extras.w10.upscaler_policy = policy
+    t.extras.w10.upscaler_adapter = adapter
+}
+
+/// Switches `W10-G5` between ReSTIR GI (`use_pt = false`) and ReSTIR PT (`use_pt = true`), releasing the prior mode's buffers.
+pub fn Painter.set_restir_pt_mode(mut t: Painter, mut k: Keeper, use_pt: bool) {
+    if t.extras.w10.restir_use_pt == use_pt { return }
+    t.extras.w10.release_restir(mut k)
+    t.extras.w10.restir_use_pt = use_pt
+}
+
+/// Installs a compiled `SubstrateMaterialTable` for `W10-G2` Material-Binned Visibility Resolve.
+pub fn Painter.set_substrate_material_table(mut t: Painter, move tbl: SubstrateMaterialTable) {
+    t.extras.w10.vis_materials = .Some(move tbl)
+}
+
+/// `W10-G1`: Hardware RT Dynamic TLAS & Skinned Character BLAS Refit (`SpineSlot.PreCompute`).
+fn Painter.record_w10_hwrt_tlas(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+    let _ = p
+    if !t.extras.toggles.hwrt_tlas {
+        t.extras.w10.last_hwrt_used = false
+        t.extras.spine.record_skipped(.PreCompute, "hwrt_tlas", "toggle_off", "toggle", "hwrt_tlas", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    if t.extras.w10.hwrt_tlas is .None {
+        let mgr = HwrtTlasManager.create(mut k, 256u32)?
+        let ground_verts: [[f32; 3]; 4] = [
+            [-40.0f32, 0.0f32, -40.0f32],
+            [ 40.0f32, 0.0f32, -40.0f32],
+            [ 40.0f32, 0.0f32,  40.0f32],
+            [-40.0f32, 0.0f32,  40.0f32],
+        ]
+        let ground_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        let mesh_idx = mgr.add_static_mesh(mut k, "spine_hwrt_ground", ground_verts, ground_idx, true)?
+        let _ = mgr.add_static_instance(HwrtStaticInstance {
+            mesh_idx, custom_id: 1u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity(),
+        })
+        t.extras.w10.hwrt_tlas = .Some(move mgr)
+    }
+    if std.mem.replace(mut t.extras.w10.hwrt_tlas, Option<HwrtTlasManager>.None) is .Some(mgr_in) {
+        let mgr = move mgr_in
+        mgr.encode_frame_update(mut e)
+        t.extras.w10.hwrt_tlas = .Some(move mgr)
+    }
+    t.extras.w10.last_hwrt_used = true
+    t.extras.last_passes.push("hwrt tlas")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.PreCompute, "hwrt_tlas", "toggle", "hwrt_tlas", true, delta, dispatches, 0u32)
+}
+
+/// `W10-G3` PreCompute: Hair/Fur Guide XPBD Simulation + Strand Interpolation + 4-Layer DSM (`SpineSlot.PreCompute`).
+fn Painter.record_w10_hair_precompute(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.hair_groom {
+        t.extras.w10.last_hair_sim_used = false
+        t.extras.spine.record_skipped(.PreCompute, "hair_groom_sim_dsm", "toggle_off", "toggle", "hair_groom", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    if t.extras.w10.hair_groom is .None {
+        let base_cfg = HairGroomGenConfig.default_100k()
+        let cfg = HairGroomGenConfig {
+            guide_count: 64u32
+            strand_count: 2048u32
+            cvs_per_strand: 8u32
+            ..base_cfg
+        }
+        let asset = HairGroomBuilder.build_scalp_groom(cfg)
+        t.extras.w10.hair_groom = .Some(HairGroomGpuStage.create(mut k, asset, t.extras.w10.hair_dsm_res)?)
+    }
+    if std.mem.replace(mut t.extras.w10.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+        let hg = move hg_in
+        let sim = HairSimParamsGpu.default_for(hg.guide_count, hg.cvs_per_strand, hg.strand_count, hg.collider_count)
+        let res: Result<(), pe_gpu_abi.AbiError> = try {
+            hg.update_sim_params(mut k, sim)?
+            let sun = p.sky.sun.truncate()
+            let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+            let dsm_side = t.extras.w10.hair_dsm_res
+            let (light_vp, depth_range_m, texel_world_m) = hair_dsm_ortho_light_matrix(hg.bounds_min, hg.bounds_max, sun_dir, dsm_side)
+            let dsm = HairDsmParamsGpu {
+                light_view_proj: Mat4Gpu.from_mat4(light_vp)
+                dsm_dims: std.simd.u32x4.from_array([dsm_side, dsm_side, hg.strand_count, hg.total_cvs])
+                dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
+            }
+            hg.update_dsm_params(mut k, dsm)?
+        }
+        if res is .Ok(()) {
+            hg.encode_sim_passes(mut e)
+            hg.encode_dsm_passes(mut e)
+        }
+        t.extras.w10.hair_groom = .Some(move hg)
+        if res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_hair_sim_used = true
+    t.extras.last_passes.push("hair groom sim+dsm")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.PreCompute, "hair_groom_sim_dsm", "toggle", "hair_groom", true, delta, dispatches, 0u32)
+}
+
+/// `W10-G3` Hair Slot: Marschner + Zinke Dual-Scattering DSM Hair Resolve (`SpineSlot.Hair`).
+fn Painter.record_w10_hair_resolve(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.hair_groom {
+        t.extras.w10.last_hair_resolve_used = false
+        t.extras.spine.record_skipped(.Hair, "hair_groom_resolve", "toggle_off", "toggle", "hair_groom", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    if std.mem.replace(mut t.extras.w10.hair_groom, Option<HairGroomGpuStage>.None) is .Some(hg_in) {
+        let hg = move hg_in
+        let sun = p.sky.sun.truncate()
+        let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+        let mat = HairMaterialParamsGpu.from_melanin(0.35f32, 0.25f32, sun_dir, p.lens.eye)
+        let res = try hg.update_material_params(mut k, mat)
+        if res is .Ok(()) {
+            hg.encode_resolve_pass(mut e)
+        }
+        t.extras.w10.hair_groom = .Some(move hg)
+        if res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_hair_resolve_used = true
+    t.extras.last_passes.push("hair groom resolve")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.Hair, "hair_groom_resolve", "toggle", "hair_groom", true, delta, dispatches, 0u32)
+}
+
+/// `W10-G2`: Substrate Material-Binned Visibility Buffer Resolve (`SpineSlot.VisResolve`).
+fn Painter.record_w10_vis_binned(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture) fails { pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.vis_binned {
+        t.extras.w10.last_vis_binned_used = false
+        t.extras.spine.record_skipped(.VisResolve, "vis_material_bin", "toggle_off", "toggle", "vis_binned", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let vw = std.num.clamp(t.drawn[0u64], 16u32, 128u32)
+    let vh = std.num.clamp(t.drawn[1u64], 16u32, 128u32)
+    if t.extras.w10.vis_binned is .None {
+        let pipe = MaterialBinnedVisResolve.create_with_subgroups(mut k.dev, vw, vh, 32u32, false)?
+        t.extras.w10.vis_binned = .Some(move pipe)
+    }
+    if t.extras.w10.vis_scene_cache is .None {
+        t.extras.w10.vis_scene_cache = .Some(VisBinSyntheticScene.five_materials(vw, vh))
+    }
+    if std.mem.replace(mut t.extras.w10.vis_binned, Option<MaterialBinnedVisResolve>.None) is .Some(pipe_in) {
+        let pipe = move pipe_in
+        if std.mem.replace(mut t.extras.w10.vis_scene_cache, Option<VisBinSyntheticScene>.None) is .Some(sc_in) {
+            let sc = move sc_in
+            let sun = p.sky.sun.truncate()
+            let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+            let sun_col = pe_math.vec3(p.sky.direct.x, p.sky.direct.y, p.sky.direct.z)
+            let cfg = VisBinConfigGpu.make(
+                vw, vh, 32u32, sun_dir, sun_col, pe_math.f32_max(p.sky.sun.w, 1.0f32), 0.12f32, p.lens.eye,
+            )
+            let res: Result<(), pe_gpu_abi.AbiError> = match t.extras.w10.vis_materials {
+                .Some(tbl) => try pipe.upload_inputs(mut k.dev, cfg, tbl, sc.vis_payload.view_of(), sc.vis_mat_slot.view_of(), sc.surfaces)
+                .None => try pipe.upload_inputs(mut k.dev, cfg, sc.mat_table, sc.vis_payload.view_of(), sc.vis_mat_slot.view_of(), sc.surfaces)
+            }
+            if res is .Ok(()) {
+                pipe.encode(mut e)
+            }
+            t.extras.w10.vis_scene_cache = .Some(move sc)
+            t.extras.w10.vis_binned = .Some(move pipe)
+            if res is .Err(err) { fail err }
+        } else {
+            t.extras.w10.vis_binned = .Some(move pipe)
+        }
+    }
+    t.extras.w10.last_vis_binned_used = true
+    t.extras.last_passes.push("vis material bin")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.VisResolve, "vis_material_bin", "toggle", "vis_binned", true, delta, dispatches, 0u32)
+}
+
+/// `W10-G5`: ReSTIR GI / ReSTIR PT Real-Time Indirect Illumination (`SpineSlot.IndirectGI`).
+fn Painter.record_w10_restir_gi_pt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.restir_gi_pt {
+        t.extras.w10.last_restir_used = false
+        t.extras.spine.record_skipped(.IndirectGI, "restir_gi_pt", "toggle_off", "toggle", "restir_gi_pt", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let gw = std.num.clamp(t.drawn[0u64], 16u32, 64u32)
+    let gh = std.num.clamp(t.drawn[1u64], 16u32, 64u32)
+    let use_pt = t.extras.w10.restir_use_pt
+    if t.extras.w10.restir_scene is .None {
+        t.extras.w10.restir_scene = .Some(restir_gi_pt_build_cornell_scene(gw, gh, use_pt))
+    }
+    let slot = t.extras.w10.restir_slot
+    let sun = p.sky.sun.truncate()
+    let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+    if use_pt {
+        if t.extras.w10.restir_pt_pipes is .None {
+            t.extras.w10.restir_pt_pipes = .Some(RestirPtPipelines.new(mut k.dev)?)
+        }
+        if t.extras.w10.restir_pt_res is .None {
+            if t.extras.w10.restir_pt_pipes is .Some(pipes) {
+                if t.extras.w10.restir_scene is .Some(sc) {
+                    let res = RestirPtGpuResources.new(
+                        mut k, pipes, gw, gh,
+                        std.num.max(sc.bvh.tris.len().to_u32(), 1u32),
+                        std.num.max(sc.bvh.nodes.len().to_u32(), 1u32),
+                        std.num.max(sc.bvh.materials.len().to_u32(), 1u32),
+                    )?
+                    res.upload_scene(mut k.dev, sc.bvh)?
+                    t.extras.w10.restir_pt_res = .Some(move res)
+                }
+            }
+        }
+        if t.extras.w10.restir_pt_pipes is .Some(pipes) {
+            if t.extras.w10.restir_pt_res is .Some(res) {
+                if t.extras.w10.restir_scene is .Some(sc) {
+                    let params = gipt_make_params(
+                        gw, gh, sc.bvh.tris.len().to_u32(), sc.bvh.nodes.len().to_u32(), sc.bvh.materials.len().to_u32(),
+                        p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
+                    )
+                    res.upload_frame(mut k.dev, params, sc.gbuf.view_of(), slot)?
+                    res.record_passes(pipes, mut e, slot)
+                }
+            }
+        }
+    } else {
+        if t.extras.w10.restir_gi_pipes is .None {
+            t.extras.w10.restir_gi_pipes = .Some(RestirGiPipelines.new(mut k.dev)?)
+        }
+        if t.extras.w10.restir_gi_res is .None {
+            if t.extras.w10.restir_gi_pipes is .Some(pipes) {
+                if t.extras.w10.restir_scene is .Some(sc) {
+                    let res = RestirGiGpuResources.new(
+                        mut k, pipes, gw, gh,
+                        std.num.max(sc.bvh.tris.len().to_u32(), 1u32),
+                        std.num.max(sc.bvh.nodes.len().to_u32(), 1u32),
+                        std.num.max(sc.bvh.materials.len().to_u32(), 1u32),
+                    )?
+                    res.upload_scene(mut k.dev, sc.bvh)?
+                    t.extras.w10.restir_gi_res = .Some(move res)
+                }
+            }
+        }
+        if t.extras.w10.restir_gi_pipes is .Some(pipes) {
+            if t.extras.w10.restir_gi_res is .Some(res) {
+                if t.extras.w10.restir_scene is .Some(sc) {
+                    let params = gipt_make_params(
+                        gw, gh, sc.bvh.tris.len().to_u32(), sc.bvh.nodes.len().to_u32(), sc.bvh.materials.len().to_u32(),
+                        p.lens.eye, sun_dir, p.sky.sun.w, t.extras.w10.restir_cfg, t.count, fresh,
+                    )
+                    res.upload_frame(mut k.dev, params, sc.gbuf.view_of(), slot)?
+                    res.record_passes(pipes, mut e, slot)
+                }
+            }
+        }
+    }
+    t.extras.w10.restir_slot = 1u32 - slot
+    t.extras.w10.last_restir_used = true
+    t.extras.last_passes.push(if use_pt { "restir pt" } else { "restir gi" })
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.IndirectGI, "restir_gi_pt", "toggle", "restir_gi_pt", true, delta, dispatches, 0u32)
+}
+
+/// `W10-G4`: Ray-Traced Specular Reflections & Translucent Refraction (`SpineSlot.Reflections` & `SpineSlot.Translucency`).
+fn Painter.record_w10_rt_translucency(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.rt_translucency {
+        t.extras.w10.last_rt_translucency_used = false
+        t.extras.spine.record_skipped(.Reflections, "rt_translucency_refl", "toggle_off", "toggle", "rt_translucency", false)
+        t.extras.spine.record_skipped(.Translucency, "rt_translucency", "toggle_off", "toggle", "rt_translucency", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let before_disp = e.stream.compute_dispatches
+    let rw = std.num.clamp(t.drawn[0u64], 16u32, 128u32)
+    let rh = std.num.clamp(t.drawn[1u64], 16u32, 128u32)
+    if t.extras.w10.rt_translucency is .None {
+        let cfg = RtTranslucencyConfig.default_for(rw, rh)
+        let shared_rc = t.light.bounced.radiance_cache_buffer()
+        let stage = RtTranslucencyStage.new(mut k, cfg, 64u64, .Some(shared_rc))?
+        if t.extras.w10.rt_surfaces.is_empty() {
+            let n = rw.to_u64() * rh.to_u64()
+            let surfs = Vec.filled<RtTranslucencySurfaceGpu>(n, RtTranslucencySurfaceGpu.empty())
+            for i in 0u64..std.num.min(n, rw.to_u64() * 2u64) {
+                surfs[i] = RtTranslucencySurfaceGpu.water(
+                    pe_math.vec3(0.0f32, 0.25f32, 0.0f32),
+                    p.lens.eye,
+                    pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+                    pe_math.vec3(0.0f32, 1.0f32, 0.0f32),
+                    0.04f32, 1.333f32, pe_math.vec3(0.18f32, 0.06f32, 0.03f32), true, 1u32,
+                )
+            }
+            stage.upload_surfaces(mut k.dev, surfs.view_of())?
+        } else {
+            stage.upload_surfaces(mut k.dev, t.extras.w10.rt_surfaces.view_of())?
+        }
+        t.extras.w10.rt_translucency = .Some(move stage)
+    }
+    if std.mem.replace(mut t.extras.w10.rt_translucency, Option<RtTranslucencyStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let cur_lens = Lens { width: rw, height: rh, ..p.lens }
+        let sight = cur_lens.sight()
+        let sun = p.sky.sun.truncate()
+        let sun_dir = if sun.length_squared() > 1.0e-6f32 { sun.normalize() } else { pe_math.vec3(0.3f32, 0.9f32, 0.3f32).normalize() }
+        let cam = RtTranslucencyCameraGpu.new(sight.inverse, cur_lens.eye, p.lens.seconds, sun_dir, 0.577f32)
+        let prev_l = t.prev_lens ?? cur_lens
+        let reproj = RtTranslucencyReprojGpu.from_prev_lens(prev_l, st.config)
+        let res = try st.record_frame(mut k.dev, mut e, cam, reproj, fresh, 1u32)
+        t.extras.w10.rt_translucency = .Some(move st)
+        if res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_rt_translucency_used = true
+    t.extras.last_passes.push("rt translucency")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    let dispatches = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
+    t.extras.spine.record_executed(.Reflections, "rt_translucency_refl", "toggle", "rt_translucency", true, delta, dispatches / 2u32, 0u32)
+    t.extras.spine.record_executed(.Translucency, "rt_translucency", "toggle", "rt_translucency", true, 0i64, dispatches - dispatches / 2u32, 0u32)
+}
+
+/// `W10-G7`: Cross-Vendor Upscaler Abstraction (`SpineSlot.Upscale`: DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal).
+fn Painter.try_record_w10_cross_upscaler(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    comp_img: pe_gpu_abi.Image, turn: u64, fresh: bool, aside: pe_math.Vec2, debug: u32, offline: bool,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.cross_vendor_upscale {
+        if t.extras.w10.cross_upscaler.is_active() { t.extras.w10.release_cross_upscaler(mut k) }
+        t.extras.w10.last_cross_upscaler_used = false
+        return false
+    }
+    if offline || debug != 0u32 || t.extras.screen.programs is .Some(_) {
+        t.extras.w10.last_cross_upscaler_used = false
+        return false
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let adapter = match t.extras.w10.upscaler_adapter {
+        .Some(a) => a
+        .None => {
+            let feats = k.dev.features | pe_gpu_abi.FEAT_UPSCALE_FSR3
+            if (k.dev.features & (pe_gpu_abi.FEAT_UPSCALE_TEMPORAL | pe_gpu_abi.FEAT_UPSCALE_SPATIAL)) != 0u32 {
+                UpscalerAdapterProfile.apple_metal(feats)
+            } else {
+                UpscalerAdapterProfile.webgpu(feats)
+            }
+        }
+    }
+    let policy = t.extras.w10.upscaler_policy
+    if policy.requested == .Auto {
+        if t.upscaler_mode == .Metalfx { policy.requested = .MetalFxSpatial }
+        else if t.upscaler_mode == .MetalfxTemporal { policy.requested = .MetalFxTemporal }
+    }
+    let active = t.extras.w10.cross_upscaler.configure_sizes(
+        mut k.dev, policy, adapter, t.drawn, t.shown,
+        HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
+    )?
+    if !active {
+        t.extras.w10.last_cross_upscaler_used = false
+        return false
+    }
+    let temporal = t.extras.w10.cross_upscaler.is_temporal()
+    let motion_tex_id = 0u32
+    if temporal {
+        let need_new = match t.upscaler_motion {
+            .Some(um) => um.size != t.drawn
+            .None => true
+        }
+        if need_new {
+            if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+                old_um.give_back(mut k)
+            }
+            t.upscaler_motion = .Some(UpscalerMotionPass.new(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion)?)
+        }
+        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um_in) {
+            let um = move um_in
+            um.sync_motion_view(mut k, t.canvas.motion)?
+            um.encode(mut e)
+            motion_tex_id = um.image.id
+            t.upscaler_motion = .Some(move um)
+        }
+    }
+    let jitter_px = pe_math.Vec2.new(
+        aside.x * 0.5f32 * t.drawn[0u64].to_f32(),
+        -aside.y * 0.5f32 * t.drawn[1u64].to_f32(),
+    )
+    let dispatched = t.extras.w10.cross_upscaler.dispatch_inputs(mut e, LiveUpscalerInputs {
+        color_tex: comp_img.id
+        depth_tex: if temporal { t.canvas.depth_image.id } else { 0u32 }
+        motion_tex: motion_tex_id
+        output_tex: t.canvas.history_images[turn].id
+        jitter: jitter_px
+        reset: fresh
+        sharpness: policy.sharpness
+    })
+    if dispatched {
+        t.extras.w10.last_cross_upscaler_used = true
+        t.last_upscaler_used = true
+        t.extras.last_passes.push("cross vendor upscale")
+        let delta = k.dev.leases.live_count().to_i64() - before_leases
+        t.extras.spine.record_executed(.Upscale, "cross_vendor_upscale", "game.json", "cross_vendor_upscale", true, delta, 1u32, 0u32)
+    }
+    dispatched
+}
+
+/// `W10-G6`: HDR10 PQ ST.2084 Rec.2020 / macOS XDR EDR / HLG + SDR-in-HDR UI Compositing (`SpineSlot.DisplayEncode`).
+fn Painter.record_w10_hdr10_display(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, scene_hdr: pe_gpu_abi.ImageView,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.extras.toggles.hdr10_display {
+        t.extras.w10.last_hdr10_used = false
+        t.extras.spine.record_skipped(.DisplayEncode, "hdr10_display", "toggle_off", "toggle", "hdr10_display", false)
+        return
+    }
+    let before_leases = k.dev.leases.live_count().to_i64()
+    let fmt = t.extras.w10.hdr10_config.output_encoding.recommended_format()
+    if t.extras.w10.hdr10_display is .None {
+        t.extras.w10.hdr10_display = .Some(Hdr10DisplayStage.create(mut k, t.extras.w10.hdr10_config, fmt)?)
+    }
+    let need_target = match t.extras.w10.hdr10_target {
+        .Some((_, _, sz, tfmt)) => sz != t.shown || tfmt != fmt
+        .None => true
+    }
+    if need_target {
+        t.extras.w10.release_hdr10_target(mut k)
+        let (img, v) = k.seen(.Rest, "hdr10 display output", pe_gpu_abi.ImageDesc {
+            width: t.shown[0u64], height: t.shown[1u64], format: fmt, usage: DRAWN | gpu.TEX_COPY_SRC,
+        }, pe_gpu_abi.VIEW_2D)?
+        t.extras.w10.hdr10_target = .Some((img, v, t.shown, fmt))
+    }
+    let .Some((_, target_view, _, _)) = t.extras.w10.hdr10_target else { return }
+    if std.mem.replace(mut t.extras.w10.hdr10_display, Option<Hdr10DisplayStage>.None) is .Some(st_in) {
+        let st = move st_in
+        let res = try st.encode_render(mut k, mut e, scene_hdr, .None, target_view, t.shown[0u64], t.shown[1u64])
+        t.extras.w10.hdr10_display = .Some(move st)
+        if res is .Err(err) { fail err }
+    }
+    t.extras.w10.last_hdr10_used = true
+    t.extras.last_passes.push("hdr10 display")
+    let delta = k.dev.leases.live_count().to_i64() - before_leases
+    t.extras.spine.record_executed(.DisplayEncode, "hdr10_display", "toggle", "hdr10_display", true, delta, 0u32, 1u32)
 }

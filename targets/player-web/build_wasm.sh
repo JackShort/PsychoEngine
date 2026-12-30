@@ -8,8 +8,8 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"
 OUT_WASM="${1:-$DIR/player_web.wasm}"
-VENOM_BIN="${VENOM_BIN:-$HOME/.blood/toolchains/venom-v13/venom}"
-export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$HOME/.blood/toolchains/venom-v13/std-store}"
+VENOM_BIN="${VENOM_BIN:-$HOME/.blood/toolchains/venom-v14/venom}"
+export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$HOME/.blood/toolchains/venom-v14/std-store}"
 DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm}"
 
 WASM_LD_DIR=""

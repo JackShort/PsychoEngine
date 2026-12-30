@@ -578,3 +578,521 @@ pub fn FrameGraph.describe_json(g: FrameGraph) -> str {
     let h = g.config.height
     "{\"frame\":$fr,\"extent\":[$w,$h],\"stages\":$stages_json,\"pluginCalls\":$plugins_json}"
 }
+
+// ---------------------------------------------------------------------------
+// W10B-SPINE: Live 10-Slot Execution Spine (`SpineSlot`, `RenderToggles`,
+// `RenderStage`, `SpineStageRecord`, `LiveFrameSpine`, GPU Dissection Report)
+// ---------------------------------------------------------------------------
+
+/// Canonical 10-slot live execution spine mirroring UE5/UE6 `FRDGBuilder` /
+/// `FSceneViewExtension` pass ordering across all Wave W9 & W10 GPU systems.
+@derive(Copy, Eq, Show)
+pub enum SpineSlot {
+    PreCompute
+    VisResolve
+    DirectLight
+    IndirectGI
+    Reflections
+    Hair
+    Translucency
+    PostToneMap
+    Upscale
+    DisplayEncode
+}
+
+pub fn SpineSlot.all() -> [SpineSlot; 10] {
+    [
+        SpineSlot.PreCompute,
+        SpineSlot.VisResolve,
+        SpineSlot.DirectLight,
+        SpineSlot.IndirectGI,
+        SpineSlot.Reflections,
+        SpineSlot.Hair,
+        SpineSlot.Translucency,
+        SpineSlot.PostToneMap,
+        SpineSlot.Upscale,
+        SpineSlot.DisplayEncode,
+    ]
+}
+
+@inline
+@deterministic
+pub fn SpineSlot.ordinal(s: SpineSlot) -> u32 {
+    match s {
+        .PreCompute    => 0u32
+        .VisResolve    => 1u32
+        .DirectLight   => 2u32
+        .IndirectGI    => 3u32
+        .Reflections   => 4u32
+        .Hair          => 5u32
+        .Translucency  => 6u32
+        .PostToneMap   => 7u32
+        .Upscale       => 8u32
+        .DisplayEncode => 9u32
+    }
+}
+
+pub fn SpineSlot.name(s: SpineSlot) -> str {
+    match s {
+        .PreCompute    => "preCompute"
+        .VisResolve    => "visResolve"
+        .DirectLight   => "directLight"
+        .IndirectGI    => "indirectGI"
+        .Reflections   => "reflections"
+        .Hair          => "hair"
+        .Translucency  => "translucency"
+        .PostToneMap   => "postToneMap"
+        .Upscale       => "upscale"
+        .DisplayEncode => "displayEncode"
+    }
+}
+
+pub fn SpineSlot.from_name(name: str) -> Option<SpineSlot> {
+    match name {
+        "preCompute"    => .Some(.PreCompute)
+        "visResolve"    => .Some(.VisResolve)
+        "directLight"   => .Some(.DirectLight)
+        "indirectGI"    => .Some(.IndirectGI)
+        "reflections"   => .Some(.Reflections)
+        "hair"          => .Some(.Hair)
+        "translucency"  => .Some(.Translucency)
+        "postToneMap"   => .Some(.PostToneMap)
+        "upscale"       => .Some(.Upscale)
+        "displayEncode" => .Some(.DisplayEncode)
+        _ => .None
+    }
+}
+
+/// Compact per-frame render & Wave W10 GPU stage toggles (`14 B`, `< 64 B`, UE5 `ShowFlags` analog).
+/// Drives shader permutation specialization (`Signals`), pass gating (`Painter.draw`),
+/// W10 stage activation (`W10-G1..G7`), and `pe profile.gpu --dissect` ablations.
+@derive(Copy, Eq, Show)
+pub struct RenderToggles {
+    pub lamps: bool = true
+    pub traces: bool = true
+    pub soft_shadows: bool = true
+    pub ddgi: bool = true
+    pub clouds: bool = true
+    pub fog: bool = true
+    pub vis_binned: bool = false
+    pub hwrt_tlas: bool = false
+    pub hair_groom: bool = false
+    pub rt_translucency: bool = false
+    pub restir_gi_pt: bool = false
+    pub hdr10_display: bool = false
+    pub cross_vendor_upscale: bool = false
+    pub serialize_passes: bool = false
+}
+
+pub fn RenderToggles.default() -> RenderToggles { RenderToggles {} }
+
+/// Convenience preset enabling all 7 Wave W10 GPU stages simultaneously alongside core passes.
+pub fn RenderToggles.all_w10_enabled() -> RenderToggles {
+    RenderToggles {
+        vis_binned: true
+        hwrt_tlas: true
+        hair_groom: true
+        rt_translucency: true
+        restir_gi_pt: true
+        hdr10_display: true
+        cross_vendor_upscale: true
+    }
+}
+
+/// Derives `RenderToggles` defaults from `game.json` / `world.Environment` configuration.
+pub fn RenderToggles.from_environment(env: world.Environment) -> RenderToggles {
+    let out = RenderToggles {}
+    if env.upscaler != .Tsr { out.cross_vendor_upscale = true }
+    out
+}
+
+/// Canonical 8-case ablation suite for `pe profile.gpu --dissect` (UE5 `ProfileGPU` / `ShowFlags` analog).
+pub fn RenderToggles.dissect_cases() -> Vec<(str, RenderToggles)> {
+    [
+        ("full", RenderToggles {}),
+        ("no_lamps", RenderToggles { lamps: false }),
+        ("no_traces", RenderToggles { traces: false }),
+        ("no_soft_shadows", RenderToggles { soft_shadows: false }),
+        ("no_ddgi", RenderToggles { ddgi: false }),
+        ("no_clouds", RenderToggles { clouds: false }),
+        ("no_fog", RenderToggles { fog: false }),
+        ("base_only", RenderToggles {
+            lamps: false, traces: false, soft_shadows: false, ddgi: false, clouds: false, fog: false,
+        }),
+    ]
+}
+
+/// Canonical ablation suite preserving any extra W10/serialization flags from `base`.
+pub fn RenderToggles.dissect_cases_from(base: RenderToggles) -> Vec<(str, RenderToggles)> {
+    let cases = RenderToggles.dissect_cases()
+    let out = Vec.with_capacity<(str, RenderToggles)>(cases.len())
+    for i in 0u64..cases.len() {
+        let (label, c) = cases[i]
+        out.push((label.clone(), RenderToggles {
+            lamps: c.lamps && base.lamps
+            traces: c.traces && base.traces
+            soft_shadows: c.soft_shadows && base.soft_shadows
+            ddgi: c.ddgi && base.ddgi
+            clouds: c.clouds && base.clouds
+            fog: c.fog && base.fog
+            vis_binned: base.vis_binned
+            hwrt_tlas: base.hwrt_tlas
+            hair_groom: base.hair_groom
+            rt_translucency: base.rt_translucency
+            restir_gi_pt: base.restir_gi_pt
+            hdr10_display: base.hdr10_display
+            cross_vendor_upscale: base.cross_vendor_upscale
+            serialize_passes: base.serialize_passes
+        }))
+    }
+    out
+}
+
+/// Whether any opt-in Wave W10 GPU stage (`W10-G1..G7`) is activated.
+@inline
+pub fn RenderToggles.has_any_w10_stage(t: RenderToggles) -> bool {
+    t.vis_binned || t.hwrt_tlas || t.hair_groom || t.rt_translucency
+        || t.restir_gi_pt || t.hdr10_display || t.cross_vendor_upscale
+}
+
+/// Maps `RenderToggles` onto compile-time `Signals` WGSL specialization flags
+/// `(strip_lamps, strip_traces, strip_soft_shadows)`.
+@inline
+pub fn RenderToggles.shader_specialization(t: RenderToggles) -> (bool, bool, bool) {
+    (!t.lamps, !t.traces, !t.soft_shadows)
+}
+
+/// Serializes `RenderToggles` to canonical camelCase JSON.
+pub fn RenderToggles.to_json(t: RenderToggles) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("lamps", t.lamps)
+    w.field_bool("traces", t.traces)
+    w.field_bool("softShadows", t.soft_shadows)
+    w.field_bool("ddgi", t.ddgi)
+    w.field_bool("clouds", t.clouds)
+    w.field_bool("fog", t.fog)
+    w.field_bool("visBinned", t.vis_binned)
+    w.field_bool("hwrtTlas", t.hwrt_tlas)
+    w.field_bool("hairGroom", t.hair_groom)
+    w.field_bool("rtTranslucency", t.rt_translucency)
+    w.field_bool("restirGiPt", t.restir_gi_pt)
+    w.field_bool("hdr10Display", t.hdr10_display)
+    w.field_bool("crossVendorUpscale", t.cross_vendor_upscale)
+    w.field_bool("serializePasses", t.serialize_passes)
+    w.end_object()
+    w.finish()
+}
+
+/// Declarative descriptor for a pluggable render stage hosted inside one `SpineSlot`.
+pub struct RenderStage {
+    pub slot: SpineSlot
+    pub name: str
+    pub toggle_name: str
+    pub activation_source: str
+    pub enabled: bool = false
+}
+
+pub fn RenderStage.new(slot: SpineSlot, name: str, toggle_name: str, activation_source: str, enabled: bool) -> RenderStage {
+    RenderStage {
+        slot
+        name: name.clone()
+        toggle_name: toggle_name.clone()
+        activation_source: activation_source.clone()
+        enabled
+    }
+}
+
+/// Per-frame audit record captured for every evaluated stage in `LiveFrameSpine`.
+pub struct SpineStageRecord {
+    pub slot: SpineSlot
+    pub stage_name: str
+    pub enabled: bool
+    pub executed: bool
+    pub skip_reason: str
+    pub activation_source: str
+    pub toggle_name: str
+    pub toggle_state: bool
+    pub lease_delta: i64
+    pub dispatches: u32
+    pub draw_calls: u32
+}
+
+/// Live 10-slot execution spine (`FrameGraphSpine`) owned by `PainterExtras` and populated on
+/// every `Painter.draw` with slot status, skip reasons, `game.json`/toggle activation provenance,
+/// and GPU lease deltas.
+pub struct LiveFrameSpine {
+    pub frame_index: u32 = 0u32
+    pub toggles: RenderToggles = RenderToggles {}
+    pub stages: Vec<RenderStage> = []
+    pub records: Vec<SpineStageRecord> = []
+    pub slot_executed: [bool; 10] = [false; 10]
+    pub total_lease_delta: i64 = 0i64
+    pub serialized_barriers: u32 = 0u32
+}
+
+pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFrameSpine {
+    let stages: Vec<RenderStage> = [
+        RenderStage.new(.PreCompute, "hwrt_tlas", "hwrt_tlas", "toggle", toggles.hwrt_tlas),
+        RenderStage.new(.PreCompute, "hair_groom_sim_dsm", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.VisResolve, "vis_material_bin", "vis_binned", "toggle", toggles.vis_binned),
+        RenderStage.new(.DirectLight, "vsm_shadows", "shadow_mode", "game.json", false),
+        RenderStage.new(.DirectLight, "forward_direct", "lamps", "default", toggles.lamps),
+        RenderStage.new(.DirectLight, "megalights_restir_di", "mega_lights", "game.json", false),
+        RenderStage.new(.IndirectGI, "gi10_ddgi", "ddgi", "default", toggles.ddgi),
+        RenderStage.new(.IndirectGI, "restir_gi_pt", "restir_gi_pt", "toggle", toggles.restir_gi_pt),
+        RenderStage.new(.Reflections, "glossy_reflections", "traces", "default", toggles.traces),
+        RenderStage.new(.Reflections, "rt_translucency_refl", "rt_translucency", "toggle", toggles.rt_translucency),
+        RenderStage.new(.Hair, "hair_groom_resolve", "hair_groom", "toggle", toggles.hair_groom),
+        RenderStage.new(.Translucency, "rt_translucency", "rt_translucency", "toggle", toggles.rt_translucency),
+        RenderStage.new(.Translucency, "atmosphere_fog_clouds", "clouds", "default", toggles.clouds || toggles.fog),
+        RenderStage.new(.PostToneMap, "aces2_agx_lut_optics", "post_tonemap", "default", true),
+        RenderStage.new(.Upscale, "cross_vendor_upscale", "cross_vendor_upscale", "game.json", toggles.cross_vendor_upscale),
+        RenderStage.new(.DisplayEncode, "hdr10_display", "hdr10_display", "toggle", toggles.hdr10_display),
+    ]
+    LiveFrameSpine {
+        frame_index: 0u32
+        toggles
+        stages: move stages
+        records: Vec.with_capacity<SpineStageRecord>(20u64)
+        slot_executed: [false; 10]
+        total_lease_delta: 0i64
+        serialized_barriers: 0u32
+    }
+}
+
+pub fn LiveFrameSpine.register_stage(mut s: LiveFrameSpine, move stage: RenderStage) {
+    for i in 0u64..s.stages.len() {
+        if s.stages[i].name == stage.name && s.stages[i].slot == stage.slot {
+            s.stages[i] = move stage
+            return
+        }
+    }
+    s.stages.push(move stage)
+}
+
+pub fn LiveFrameSpine.begin_frame(mut s: LiveFrameSpine, frame_index: u32, toggles: RenderToggles) {
+    s.frame_index = frame_index
+    s.toggles = toggles
+    s.records.clear()
+    s.slot_executed = [false; 10]
+    s.total_lease_delta = 0i64
+    s.serialized_barriers = 0u32
+}
+
+pub fn LiveFrameSpine.record_executed(
+    mut s: LiveFrameSpine,
+    slot: SpineSlot,
+    stage_name: str,
+    activation_source: str,
+    toggle_name: str,
+    toggle_state: bool,
+    lease_delta: i64,
+    dispatches: u32,
+    draw_calls: u32,
+) {
+    let idx = slot.ordinal().to_u64()
+    if idx < 10u64 { s.slot_executed[idx] = true }
+    s.total_lease_delta += lease_delta
+    if s.toggles.serialize_passes { s.serialized_barriers += 1u32 }
+    s.records.push(SpineStageRecord {
+        slot
+        stage_name: stage_name.clone()
+        enabled: true
+        executed: true
+        skip_reason: ""
+        activation_source: activation_source.clone()
+        toggle_name: toggle_name.clone()
+        toggle_state
+        lease_delta
+        dispatches
+        draw_calls
+    })
+}
+
+pub fn LiveFrameSpine.record_skipped(
+    mut s: LiveFrameSpine,
+    slot: SpineSlot,
+    stage_name: str,
+    skip_reason: str,
+    activation_source: str,
+    toggle_name: str,
+    toggle_state: bool,
+) {
+    s.records.push(SpineStageRecord {
+        slot
+        stage_name: stage_name.clone()
+        enabled: toggle_state
+        executed: false
+        skip_reason: skip_reason.clone()
+        activation_source: activation_source.clone()
+        toggle_name: toggle_name.clone()
+        toggle_state
+        lease_delta: 0i64
+        dispatches: 0u32
+        draw_calls: 0u32
+    })
+}
+
+pub fn LiveFrameSpine.executed_count(s: LiveFrameSpine) -> u32 {
+    let n = 0u32
+    for i in 0u64..s.records.len() { if s.records[i].executed { n += 1u32 } }
+    n
+}
+
+pub fn LiveFrameSpine.skipped_count(s: LiveFrameSpine) -> u32 {
+    let n = 0u32
+    for i in 0u64..s.records.len() { if !s.records[i].executed { n += 1u32 } }
+    n
+}
+
+pub fn LiveFrameSpine.slot_was_executed(s: LiveFrameSpine, slot: SpineSlot) -> bool {
+    let idx = slot.ordinal().to_u64()
+    idx < 10u64 && s.slot_executed[idx]
+}
+
+pub fn LiveFrameSpine.stage_executed(s: LiveFrameSpine, stage_name: str) -> bool {
+    for i in 0u64..s.records.len() {
+        if s.records[i].stage_name == stage_name && s.records[i].executed { return true }
+    }
+    false
+}
+
+pub fn LiveFrameSpine.find_record(s: LiveFrameSpine, stage_name: str) -> Option<SpineStageRecord> {
+    for i in 0u64..s.records.len() {
+        if s.records[i].stage_name == stage_name {
+            let r: view SpineStageRecord = s.records[i]
+            return .Some(SpineStageRecord {
+                slot: r.slot
+                stage_name: r.stage_name.clone()
+                enabled: r.enabled
+                executed: r.executed
+                skip_reason: r.skip_reason.clone()
+                activation_source: r.activation_source.clone()
+                toggle_name: r.toggle_name.clone()
+                toggle_state: r.toggle_state
+                lease_delta: r.lease_delta
+                dispatches: r.dispatches
+                draw_calls: r.draw_calls
+            })
+        }
+    }
+    .None
+}
+
+/// Serializes the live 10-slot execution spine snapshot as structured JSON.
+pub fn LiveFrameSpine.to_json(s: LiveFrameSpine) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("frame", s.frame_index.to_u64())
+    w.field_u64("executedStages", s.executed_count().to_u64())
+    w.field_u64("skippedStages", s.skipped_count().to_u64())
+    w.field_i64("totalLeaseDelta", s.total_lease_delta)
+    w.field_u64("serializedBarriers", s.serialized_barriers.to_u64())
+    w.key("slots")
+    w.begin_array()
+    let all_slots = SpineSlot.all()
+    for si in 0u64..10u64 {
+        let sl = all_slots[si]
+        w.begin_object()
+        w.field_str("slot", sl.name())
+        w.field_u64("ordinal", sl.ordinal().to_u64())
+        w.field_bool("executed", s.slot_executed[si])
+        w.key("stages")
+        w.begin_array()
+        for ri in 0u64..s.records.len() {
+            let r: view SpineStageRecord = s.records[ri]
+            if r.slot != sl { continue }
+            w.begin_object()
+            w.field_str("name", r.stage_name)
+            w.field_bool("enabled", r.enabled)
+            w.field_bool("executed", r.executed)
+            if r.skip_reason.is_empty() {
+                w.key("skipReason"); w.null()
+            } else {
+                w.field_str("skipReason", r.skip_reason)
+            }
+            w.field_str("source", r.activation_source)
+            w.field_str("toggle", r.toggle_name)
+            w.field_bool("toggleState", r.toggle_state)
+            w.field_i64("leaseDelta", r.lease_delta)
+            w.field_u64("dispatches", r.dispatches.to_u64())
+            w.field_u64("drawCalls", r.draw_calls.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Measured timing + spine record for one `RenderToggles` case in `pe profile.gpu --dissect`.
+pub struct GpuDissectSample {
+    pub case_name: str
+    pub toggles: RenderToggles
+    pub ms: f64
+    pub forward_ms: f64
+    pub dispatches: u64
+    pub draw_calls: u64
+    pub leaked_leases: u64
+    pub spine_json: str
+}
+
+/// Formats a structured JSON dissection report with per-ablation `deltaMs` / `deltaPct`
+/// against the `"full"` (first) case and complete 10-slot `LiveFrameSpine` breakdowns.
+pub fn format_gpu_dissect_json(
+    extent: [u32; 2],
+    frames_per_case: u32,
+    mode: str,
+    requested_toggles: RenderToggles,
+    samples: [GpuDissectSample],
+) -> str {
+    let base_ms = if !samples.is_empty() { samples[0u64].ms } else { 0.0f64 }
+    let base_fwd = if !samples.is_empty() { samples[0u64].forward_ms } else { 0.0f64 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("operation", "profile.gpu")
+    w.field_str("mode", mode)
+    w.key("extent"); w.begin_array()
+    w.u64(extent[0u64].to_u64()); w.u64(extent[1u64].to_u64())
+    w.end_array()
+    w.field_u64("framesPerCase", frames_per_case.to_u64())
+    w.field_bool("serializePasses", requested_toggles.serialize_passes)
+    jw_field_json(mut w, "requestedToggles", requested_toggles.to_json())
+    w.key("spineSlots"); w.begin_array()
+    for sl in SpineSlot.all() { w.str(sl.name()) }
+    w.end_array()
+    w.field_f64("baselineMs", base_ms)
+    w.field_f64("baselineForwardMs", base_fwd)
+    w.key("ablations"); w.begin_array()
+    for i in 0u64..samples.len() {
+        let s: view GpuDissectSample = samples[i]
+        let delta_ms = s.ms - base_ms
+        let delta_pct = if base_ms > 1.0e-6f64 { (delta_ms / base_ms) * 100.0f64 } else { 0.0f64 }
+        let fwd_delta_ms = s.forward_ms - base_fwd
+        let (sl_lamps, sl_traces, sl_soft) = s.toggles.shader_specialization()
+        w.begin_object()
+        w.field_str("case", s.case_name)
+        jw_field_json(mut w, "toggles", s.toggles.to_json())
+        w.key("specialization"); w.begin_object()
+        w.field_bool("stripLamps", sl_lamps)
+        w.field_bool("stripTraces", sl_traces)
+        w.field_bool("stripSoftShadows", sl_soft)
+        w.end_object()
+        w.field_f64("ms", s.ms)
+        w.field_f64("deltaMs", delta_ms)
+        w.field_f64("deltaPct", delta_pct)
+        w.field_f64("forwardMs", s.forward_ms)
+        w.field_f64("forwardDeltaMs", fwd_delta_ms)
+        w.field_u64("dispatches", s.dispatches)
+        w.field_u64("drawCalls", s.draw_calls)
+        w.field_u64("leakedLeases", s.leaked_leases)
+        jw_field_json(mut w, "spine", s.spine_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

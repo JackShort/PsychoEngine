@@ -265,8 +265,11 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule + std.Storable>(
     let .Some(idx) = host.runs.index_of(base_run_id) else {
         return .Err(EngineFault.new("unknown_run", "unknown base run '${base_run_id}'"))
     }
-    if host.runs.val(idx).session_id != session_id {
-        return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
+    {
+        let mr = host.runs.val(idx)
+        if mr.session_id != session_id {
+            return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
+        }
     }
 
     let hooks = host.world_hooks.clone()
@@ -457,9 +460,13 @@ fn hydrate_project_sdk(proj: world.Project, mut play: world.Arcade) {
                         .None => move def_s_val
                     }
                     let init_state = std.json.encode<std.json.Value>(state_val)
-                    let exists = false
-                    for ei in 0u64..play.sdk.actor(ai).bindings.len() {
-                        if play.sdk.actor(ai).bindings[ei].name == bname { exists = true; break }
+                    let exists = {
+                        let actor = play.sdk.actor(ai)
+                        for ei in 0u64..actor.bindings.len() {
+                            if actor.bindings[ei].name == bname { break true }
+                        } else {
+                            false
+                        }
                     }
                     if !exists {
                         let own = play.sdk.edit_actor(ai)
@@ -2119,7 +2126,10 @@ priv fn step_project_behaviors(proj: world.Project, tick: u32, mut play: world.A
         if !play.sdk.actor(ai).active { continue }
         let nb = play.sdk.actor(ai).bindings.len()
         for bi in 0u64..nb {
-            let mod_name = play.sdk.actor(ai).bindings[bi].module.clone()
+            let mod_name = {
+                let actor = play.sdk.actor(ai)
+                actor.bindings[bi].module.clone()
+            }
             let script_id = beh_scripts.get_cloned(mod_name) ?? mod_name.clone()
             if proj.scripts.get_view(script_id) is .Some(src_view) {
                 let src = src_view.to_owned()
@@ -2190,12 +2200,16 @@ priv fn step_pe_frame_on_tick(
     }
     let structs = beh_parse_structs(cleaned)
 
-    let raw_params = std.json.Value.parse(play.sdk.actor(ai).bindings[bi].params_json) catch { _ => empty_object() }
+    let (raw_params, raw_state, actor_id, binding_name) = {
+        let actor = play.sdk.actor(ai)
+        let rp = std.json.Value.parse(actor.bindings[bi].params_json) catch { _ => empty_object() }
+        let rs = std.json.Value.parse(actor.bindings[bi].state_json) catch { _ => empty_object() }
+        (move rp, move rs, actor.id.clone(), actor.bindings[bi].name.clone())
+    }
     let params = match structs.get_view("Params") {
         .Some(def_p) => beh_merge_objects(def_p.to_owned(), raw_params)
         .None => move raw_params
     }
-    let raw_state = std.json.Value.parse(play.sdk.actor(ai).bindings[bi].state_json) catch { _ => empty_object() }
     let state = match structs.get_view("State") {
         .Some(def_s) => beh_merge_objects(def_s.to_owned(), raw_state)
         .None => move raw_state
@@ -2205,8 +2219,8 @@ priv fn step_pe_frame_on_tick(
         own_var
         frame_var
         actor_idx: ai
-        actor_id: play.sdk.actor(ai).id.clone()
-        binding_name: play.sdk.actor(ai).bindings[bi].name.clone()
+        actor_id: move actor_id
+        binding_name: move binding_name
         tick
         state: move state
         params: move params
@@ -3595,15 +3609,15 @@ priv fn beh_call_frame_method(
             return .Ok(move parsed)
         }
         if comp == "Emitter" {
-            let tid = play.sdk.actor(ti).id
-            if play.poses.get_view(tid) is .Some(ep) && ep.look.emitter is .Some(em_b) {
+            let actor = play.sdk.actor(ti)
+            if play.poses.get_view(actor.id) is .Some(ep) && ep.look.emitter is .Some(em_b) {
                 let em = em_b.view()
                 let eo = empty_object()
                 set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
                 set_member(mut eo, "color", text_value(em.color))
                 return .Ok(move eo)
             }
-            if proj.find_entity(tid) is .Some(ei) && proj.scene.entities[ei].emitter is .Some(em) {
+            if proj.find_entity(actor.id) is .Some(ei) && proj.scene.entities[ei].emitter is .Some(em) {
                 let eo = empty_object()
                 set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
                 set_member(mut eo, "color", text_value(em.color))
@@ -3715,16 +3729,23 @@ priv fn beh_call_frame_method(
             for ti in 0u64..play.sdk.actor_count() {
                 if !play.sdk.actor(ti).active { continue }
                 for bi in 0u64..play.sdk.actor(ti).bindings.len() {
-                    let tmod = play.sdk.actor(ti).bindings[bi].module
-                    if env.beh_subscribe.get_view(tmod) is .Some(subs) && subs.contains(topic) {
-                        play.sdk.inbox.push(world.SdkMessage {
-                            from_actor: env.actor_id.clone()
-                            from_gen
-                            to_actor: play.sdk.actor(ti).id.clone()
-                            to_binding: play.sdk.actor(ti).bindings[bi].name.clone()
-                            name: topic.clone()
-                            data_json: data_json.clone()
-                        })
+                    let msg_opt: Option<world.SdkMessage> = {
+                        let actor = play.sdk.actor(ti)
+                        if env.beh_subscribe.get_view(actor.bindings[bi].module) is .Some(subs) && subs.contains(topic) {
+                            .Some(world.SdkMessage {
+                                from_actor: env.actor_id.clone()
+                                from_gen
+                                to_actor: actor.id.clone()
+                                to_binding: actor.bindings[bi].name.clone()
+                                name: topic.clone()
+                                data_json: data_json.clone()
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                    if msg_opt is .Some(msg) {
+                        play.sdk.inbox.push(move msg)
                     }
                 }
             }

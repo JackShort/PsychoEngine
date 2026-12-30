@@ -89,21 +89,12 @@ def lock_runtime(ir):
         """set_hdr:
   %np = inttoptr i32 %end to ptr
   %nt = load i32, ptr %np, align 4
-  %clr = and i32 %nt, -3
   %set = or i32 %nt, 2
-  %is_used = icmp eq i32 %free_blk, 0
-  %nt2 = select i1 %is_used, i32 %set, i32 %clr
-  store i32 %nt2, ptr %np, align 4
+  store i32 %set, ptr %np, align 4
   ret void""",
         """set_hdr:
   %np = inttoptr i32 %end to ptr
-  %is_used = icmp eq i32 %free_blk, 0
-  br i1 %is_used, label %set_pu, label %clr_pu
-set_pu:
   %pu_old0 = atomicrmw or ptr %np, i32 2 monotonic, align 4
-  ret void
-clr_pu:
-  %pu_old1 = atomicrmw and ptr %np, i32 -3 monotonic, align 4
   ret void""",
     )
     ir = checked_once(

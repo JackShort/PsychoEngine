@@ -35,6 +35,134 @@ pub struct Signals {
     pub glossy: bool = false
     /// Light that a bake left on parts that stand still. It needs no target.
     pub baked: bool = false
+    /// Aggressive compile-time WGSL specialization (`FPermutationDomain` analog):
+    /// strips monolithic local lamp loops so 0-lamp scenes avoid the Apple Silicon VGPR occupancy cliff.
+    pub strip_lamps: bool = false
+    /// Replaces `traced_proxy_visibility`, `mesh_enabled`, and `mesh_trace` with lean direct paths.
+    pub strip_traces: bool = false
+    /// Replaces PCSS `lamp_soft` / `sun_soft` with lean direct PCF (`lamp_pcf` / `sun_four`).
+    pub strip_soft_shadows: bool = false
+}
+
+/// Applies compile-time shader specialization flags from `RenderToggles` onto `Signals`.
+pub fn Signals.with_toggles(s: Signals, t: RenderToggles) -> Signals {
+    let out = s
+    out.strip_lamps = !t.lamps
+    out.strip_traces = !t.traces
+    out.strip_soft_shadows = !t.soft_shadows
+    out
+}
+
+/// Whether any compile-time WGSL feature stripping flag is active.
+@inline
+pub fn Signals.is_specialized(s: Signals) -> bool {
+    s.strip_lamps || s.strip_traces || s.strip_soft_shadows
+}
+
+/// Whether two `Signals` differ in compile-time WGSL specialization flags.
+@inline
+pub fn Signals.specialization_changed(a: Signals, b: Signals) -> bool {
+    a.strip_lamps != b.strip_lamps
+        || a.strip_traces != b.strip_traces
+        || a.strip_soft_shadows != b.strip_soft_shadows
+}
+
+/// Whether `@group(0) @binding(b)` becomes statically unreferenced in the forward shader module
+/// under these specialization flags (so `BG_LAYOUT_RENDER_AUTO` stays 100% validation-clean).
+@inline
+pub fn Signals.omits_binding(s: Signals, binding: u32) -> bool {
+    if s.strip_lamps && (binding == 33u32 || binding == 34u32 || binding == 44u32 || binding == 45u32 || binding == 46u32) {
+        return true
+    }
+    if s.strip_traces && binding == 13u32 {
+        return true
+    }
+    false
+}
+
+/// Filters a forward `@group(0)` bind group entry list for `BG_LAYOUT_RENDER_AUTO` when
+/// compile-time WGSL specialization stripped lamp or trace bindings.
+pub fn Signals.filter_forward_reads(s: Signals, reads: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry> {
+    let out = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(reads.len())
+    for i in 0u64..reads.len() {
+        if !s.omits_binding(reads[i].binding) { out.push(reads[i]) }
+    }
+    out
+}
+
+/// Replaces the brace-delimited body of the first WGSL function matching `fn_prefix` with
+/// `{${new_body}}`. Returns `text` unchanged if `fn_prefix` is absent.
+priv fn replace_wgsl_fn_body(text: str, fn_prefix: str, new_body: str) -> str {
+    let .Some(start) = place(text, fn_prefix) else { return text.clone() }
+    let len = text.len
+    let i = start + fn_prefix.len
+    while i < len && text.byte(i) != 123u8 { i += 1u64 }
+    if i >= len { return text.clone() }
+    let open_brace = i
+    let depth = 0i32
+    let in_line_comment = false
+    while i < len {
+        let b = text.byte(i)
+        if in_line_comment {
+            if b == 10u8 { in_line_comment = false }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < len && text.byte(i + 1u64) == 47u8 {
+            in_line_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 123u8 {
+            depth += 1i32
+        } else if b == 125u8 {
+            depth -= 1i32
+            if depth == 0i32 {
+                let close_brace = i
+                let out = std.bytes.Bytes.with_capacity(open_brace + 2u64 + new_body.len + (len - close_brace))
+                out.push_str(text[0u64..open_brace + 1u64])
+                out.push_str(new_body)
+                out.push_str(text[close_brace..len])
+                return out.into_str_lossy()
+            }
+        }
+        i += 1u64
+    }
+    text.clone()
+}
+
+/// Applies compile-time WGSL permutation specialization (`strip_lamps`, `strip_traces`,
+/// `strip_soft_shadows`) across both forward surface code (`main.wgsl`) and linked light/trace
+/// modules (`sources.wgsl`, `light.wgsl`, `trace_walk.wgsl`). Bit-exact no-op when all flags are false.
+pub fn Signals.specialize_linked(s: Signals, source: str) -> str {
+    if !s.is_specialized() { return source.clone() }
+    let text = source.clone()
+    if s.strip_soft_shadows {
+        text = replace_wgsl_fn_body(text, "fn sun_soft(", "return sun_four(i,uv,z);")
+        if !s.strip_lamps {
+            text = replace_wgsl_fn_body(
+                text,
+                "fn lamp_soft(",
+                "return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,lamp_clip_depth(view,d));",
+            )
+        }
+    }
+    if s.strip_traces {
+        text = replace_wgsl_fn_body(text, "fn traced_proxy_visibility(", "return 1.;")
+        text = replace_wgsl_fn_body(text, "fn mesh_enabled(", "return false;")
+        text = replace_wgsl_fn_body(text, "fn mesh_trace(", "return MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));")
+    }
+    if s.strip_lamps {
+        text = replace_wgsl_fn_body(text, "fn lamp_light_plain(", "var lit:Reflections;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamp_light_coated(", "var lit:CoatLamps;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamp_light(", "var lit:Tress;return lit;")
+        text = replace_wgsl_fn_body(text, "fn lamps(", "return vec3f(0.);")
+        text = replace_wgsl_fn_body(text, "fn lamp_sample_at(", "var empty:Incident;return empty;")
+        text = replace_wgsl_fn_body(text, "fn lamp_visibility(", "return 1.;")
+        text = replace_wgsl_fn_body(text, "fn lamp_unshaded(", "return 1.;")
+        text = replace_wgsl_fn_body(text, "fn lamp_soft(", "return 1.;")
+    }
+    text
 }
 
 /// A card without raised limits gives one sample this many bytes over all its targets.
@@ -162,5 +290,6 @@ pub fn Signals.link(s: Signals, source: str) -> str fails { ShaderError } {
     text = put_code(text, "/*OE_GLOSSY_DITHER*/", packed, 1u64)?
     text = put_code(text, "/*OE_GLOSSY_OUT*/", if s.notes_apart() { "o.glossyNote=bitcast<i32>(glossy_note);" } else { "" }, 1u64)?
     text = put_code(text, "/*OE_INDIRECT_OUT*/", if s.indirect { "o.indirect=indirect_packed;" } else { "" }, 1u64)?
-    put_code(text, "/*OE_VIS_SIGNALS*/", out.handed.into_str_lossy(), 1u64)?
+    text = put_code(text, "/*OE_VIS_SIGNALS*/", out.handed.into_str_lossy(), 1u64)?
+    s.specialize_linked(text)
 }
