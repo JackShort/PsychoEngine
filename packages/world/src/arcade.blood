@@ -2432,8 +2432,14 @@ priv fn arcade_run_behavior_tick<M: GameplayModule>(
         a.record_hook(mod_name,tick,"tick",1u64,label,hook_start,budget,ctx.budget)
     }
     budget = ctx.budget
-    let own = a.sdk.edit_actor(ai)
-    own[0u64].bindings[bi].state_json = st
+    let state_changed = {
+        let act = a.sdk.actor(ai)
+        act.bindings[bi].state_json != st
+    }
+    if state_changed {
+        let own = a.sdk.edit_actor(ai)
+        own[0u64].bindings[bi].state_json = st
+    }
     arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
 }
 
@@ -2722,27 +2728,34 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
         }
     }
 
-    // 4. Behavior `onTick` hooks on active non-batch actors.
-    let na = a.sdk.actor_count()
-    for ai in 0u64..na {
-        let (active, nb) = {
-            let act = a.sdk.actor(ai)
-            (act.active, act.bindings.len())
-        }
-        if !active { continue }
-        for bi in 0u64..nb {
-            let is_batch = {
+    // 4. Behavior `onTick` hooks on active non-batch actors (O(1) skip when no ticks apply).
+    if GameplayModule.has_any_behavior_ticks(module) {
+        let na = a.sdk.actor_count()
+        for ai in 0u64..na {
+            let (active, nb) = {
                 let act = a.sdk.actor(ai)
-                let mod_name: view str = act.bindings[bi].module
-                let b = false
-                for k in 0u64..a.sdk.behaviors.len() {
-                    if a.sdk.behaviors[k].name == mod_name && a.sdk.behaviors[k].batch { b = true; break }
-                }
-                b
+                (act.active, act.bindings.len())
             }
-            if !is_batch {
-                if arcade_run_behavior_tick(mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out) is .Err(e) {
-                    return .Err(e.message())
+            if !active { continue }
+            for bi in 0u64..nb {
+                let should_run = {
+                    let act = a.sdk.actor(ai)
+                    let mod_name: view str = act.bindings[bi].module
+                    if !GameplayModule.has_behavior_tick(module, mod_name, tick) {
+                        false
+                    } else {
+                        let is_batch = for k in 0u64..a.sdk.behaviors.len() {
+                            if a.sdk.behaviors[k].name == mod_name && a.sdk.behaviors[k].batch { break true }
+                        } else {
+                            false
+                        }
+                        !is_batch
+                    }
+                }
+                if should_run {
+                    if arcade_run_behavior_tick(mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out) is .Err(e) {
+                        return .Err(e.message())
+                    }
                 }
             }
         }
