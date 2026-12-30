@@ -1,0 +1,1983 @@
+/// Wave W16-1: EOS-Equivalent Online Services:
+/// - Friends & Rich Presence (bidirectional graph, invites, blocklists, joinable lobbies)
+/// - Typed Stats Aggregators & Multi-Condition Achievements with incremental progress %
+/// - Cloud Saves with 3-Way Conflict Detection, Pluggable Resolution & Hardened `CLSV` Codec
+/// - Server-Authoritative Anti-Cheat Sanity Validator (kinematic, cadence, cooldown, economy)
+/// - Idempotent Durable/Consumable Entitlements Inventory Ledger with Canonical BLAKE3 Digest
+/// - O(1) Zero-Cost Dormant, `std.Cow` Rollback-Safe `OnlineSubsystemSlot`
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+// ============================================================================
+// 1. Friends & Rich Presence (`SocialService`)
+// ============================================================================
+
+pub const SOCIAL_MAX_FRIENDS: u64        = 512u64
+pub const SOCIAL_MAX_BLOCKS: u64         = 1024u64
+pub const SOCIAL_MAX_INVITES: u64        = 256u64
+pub const SOCIAL_MAX_ACTIVITY_BYTES: u64 = 128u64
+pub const SOCIAL_MAX_META_KEYS: u64      = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum PresenceStatus {
+    Offline
+    Online
+    Away
+    InLobby
+    InMatch
+}
+
+@deterministic
+pub fn PresenceStatus.as_str(s: PresenceStatus) -> str {
+    match s {
+        .Offline => "offline"
+        .Online => "online"
+        .Away => "away"
+        .InLobby => "in_lobby"
+        .InMatch => "in_match"
+    }
+}
+
+@derive(Eq)
+pub struct RichPresence {
+    pub puid: str
+    pub status: PresenceStatus
+    pub activity: str
+    pub lobby_id: Option<str>
+    pub joinable: bool
+    pub friends_only: bool
+    pub party_size: u32
+    pub party_max: u32
+    pub updated_at_ms: u64
+    pub metadata: pe_codec.SortedMap<str>
+}
+
+@deterministic
+pub fn RichPresence.new(puid: str, status: PresenceStatus, activity: str, now_ms: u64) -> RichPresence {
+    RichPresence {
+        puid: puid.clone()
+        status
+        activity: activity.clone()
+        lobby_id: .None
+        joinable: false
+        friends_only: true
+        party_size: 1u32
+        party_max: 1u32
+        updated_at_ms: now_ms
+        metadata: pe_codec.SortedMap.new<str>()
+    }
+}
+
+@deterministic
+pub fn RichPresence.validate(p: RichPresence) fails { NetworkError } {
+    if p.puid.is_empty() || p.puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_presence", "presence puid invalid")
+    }
+    if p.activity.len() > SOCIAL_MAX_ACTIVITY_BYTES {
+        fail net_fault("invalid_presence", "presence activity exceeds length limit")
+    }
+    if p.lobby_id is .Some(lid) {
+        if lid.is_empty() || lid.len() > 64u64 {
+            fail net_fault("invalid_presence", "presence lobby_id invalid length")
+        }
+    }
+    if p.party_max > 0u32 && p.party_size > p.party_max {
+        fail net_fault("invalid_presence", "party_size cannot exceed party_max")
+    }
+    if p.metadata.len() > SOCIAL_MAX_META_KEYS {
+        fail net_fault("invalid_presence", "too many presence metadata keys")
+    }
+}
+
+@derive(Eq, Show)
+pub struct FriendInvite {
+    pub from_puid: str
+    pub to_puid: str
+    pub sent_at_ms: u64
+}
+
+@deterministic
+pub fn FriendInvite.duplicate(inv: FriendInvite) -> FriendInvite {
+    FriendInvite {
+        from_puid: inv.from_puid.clone()
+        to_puid: inv.to_puid.clone()
+        sent_at_ms: inv.sent_at_ms
+    }
+}
+
+/// Deterministic bidirectional friends, pending invites, blocklist, and rich presence store.
+@derive(Eq)
+pub struct SocialService {
+    pub friends: pe_codec.SortedMap<Vec<str>>
+    pub pending_invites: Vec<FriendInvite>
+    pub blocks: pe_codec.SortedMap<Vec<str>>
+    pub presences: pe_codec.SortedMap<RichPresence>
+}
+
+@deterministic
+pub fn SocialService.new() -> SocialService {
+    SocialService {
+        friends: pe_codec.SortedMap.new<Vec<str>>()
+        pending_invites: Vec.new<FriendInvite>()
+        blocks: pe_codec.SortedMap.new<Vec<str>>()
+        presences: pe_codec.SortedMap.new<RichPresence>()
+    }
+}
+
+@deterministic
+priv fn map_vec_contains(m: pe_codec.SortedMap<Vec<str>>, key: str, value: str) -> bool {
+    let .Some(list) = m.get_view(key) else { return false }
+    for i in 0u64..list.len() {
+        if list[i] == value { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn map_vec_insert_sorted(mut m: pe_codec.SortedMap<Vec<str>>, key: str, value: str, cap: u64) fails { NetworkError } {
+    if m.index_of(key) is .Some(idx) {
+        if m.val_at_view(idx) is .Some(lv) {
+            for i in 0u64..lv.len() {
+                if lv[i] == value { return }
+            }
+            if lv.len() >= cap {
+                fail net_fault("capacity_reached", "social relation list at capacity")
+            }
+        }
+        let val_copy = value.clone()
+        m.with_val_mut_arg(idx, move val_copy, |mut list: Vec<str>, move v: str| {
+            list.push(move v)
+            pe_codec.sort_strings(mut list)
+        })
+    } else {
+        let list = Vec.with_capacity<str>(1u64)
+        list.push(value.clone())
+        let _ = m.insert(key.clone(), move list)
+    }
+}
+
+@deterministic
+priv fn map_vec_remove(mut m: pe_codec.SortedMap<Vec<str>>, key: str, value: str) -> bool {
+    let .Some(idx) = m.index_of(key) else { return false }
+    let target = value.clone()
+    let removed = m.with_val_mut_arg(idx, move target, |mut list: Vec<str>, move v: str| -> bool {
+        let found = false
+        let kept = Vec.with_capacity<str>(list.len())
+        for i in 0u64..list.len() {
+            if list[i] == v { found = true } else { kept.push(list[i].clone()) }
+        }
+        if found { list = move kept }
+        found
+    })
+    removed
+}
+
+/// Returns true if `a` has blocked `b` OR `b` has blocked `a`.
+@deterministic
+pub fn SocialService.is_blocked_either(s: SocialService, a: str, b: str) -> bool {
+    map_vec_contains(s.blocks, a, b) || map_vec_contains(s.blocks, b, a)
+}
+
+@deterministic
+pub fn SocialService.are_friends(s: SocialService, a: str, b: str) -> bool {
+    map_vec_contains(s.friends, a, b) && map_vec_contains(s.friends, b, a)
+}
+
+@deterministic
+pub fn SocialService.friends_of(s: SocialService, puid: str) -> Vec<str> {
+    let .Some(list) = s.friends.get_view(puid) else { return Vec.new<str>() }
+    let out = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+@deterministic
+pub fn SocialService.blocked_by(s: SocialService, puid: str) -> Vec<str> {
+    let .Some(list) = s.blocks.get_view(puid) else { return Vec.new<str>() }
+    let out = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+/// Blocks `target` for `blocker`: immediately severs any existing friendship and
+/// cancels all pending friend invites in either direction.
+@deterministic
+pub fn SocialService.block_user(mut s: SocialService, blocker: str, target: str) fails { NetworkError } {
+    if blocker.is_empty() || target.is_empty() || blocker == target {
+        fail net_fault("invalid_block", "blocker and target must be distinct non-empty PUIDs")
+    }
+    map_vec_insert_sorted(mut s.blocks, blocker, target, SOCIAL_MAX_BLOCKS)?
+    let _ = map_vec_remove(mut s.friends, blocker, target)
+    let _ = map_vec_remove(mut s.friends, target, blocker)
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        let drop_it = (inv.from_puid == blocker && inv.to_puid == target)
+            || (inv.from_puid == target && inv.to_puid == blocker)
+        if !drop_it {
+            kept.push(inv.duplicate())
+        }
+    }
+    s.pending_invites = move kept
+}
+
+@deterministic
+pub fn SocialService.unblock_user(mut s: SocialService, blocker: str, target: str) -> bool {
+    map_vec_remove(mut s.blocks, blocker, target)
+}
+
+/// Sends a friend invite (auto-accepts into bidirectional friendship if reverse invite exists).
+/// Enforces blocklist in BOTH directions.
+@deterministic
+pub fn SocialService.send_friend_invite(
+    mut s: SocialService,
+    from_puid: str,
+    to_puid: str,
+    now_ms: u64,
+) -> bool fails { NetworkError } {
+    if from_puid.is_empty() || to_puid.is_empty() || from_puid == to_puid {
+        fail net_fault("invalid_invite", "cannot invite self or empty PUID")
+    }
+    if s.is_blocked_either(from_puid, to_puid) {
+        fail net_fault("blocked", "friend invite refused due to blocklist")
+    }
+    if s.are_friends(from_puid, to_puid) {
+        fail net_fault("already_friends", "users are already friends")
+    }
+    // Check duplicate or reciprocal pending invite.
+    let reciprocal_found = false
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == to_puid {
+            return false // Idempotent pending invite
+        }
+        if inv.from_puid == to_puid && inv.to_puid == from_puid {
+            reciprocal_found = true
+        }
+    }
+    if reciprocal_found {
+        s.accept_friend_invite(from_puid, to_puid)?
+        return true // Auto-accepted into friendship!
+    }
+    if s.pending_invites.len() >= SOCIAL_MAX_INVITES {
+        fail net_fault("invite_limit", "pending friend invite cap reached")
+    }
+    s.pending_invites.push(FriendInvite {
+        from_puid: from_puid.clone()
+        to_puid: to_puid.clone()
+        sent_at_ms: now_ms
+    })
+    false
+}
+
+/// Accepts a pending friend invite, creating a symmetric bidirectional friendship.
+@deterministic
+pub fn SocialService.accept_friend_invite(
+    mut s: SocialService,
+    acceptor_puid: str,
+    from_puid: str,
+) fails { NetworkError } {
+    if s.is_blocked_either(acceptor_puid, from_puid) {
+        fail net_fault("blocked", "cannot accept invite from or to a blocked user")
+    }
+    let found = false
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == acceptor_puid {
+            found = true
+        } else {
+            kept.push(inv.duplicate())
+        }
+    }
+    if !found {
+        fail net_fault("invite_not_found", "no pending friend invite from '${from_puid}'")
+    }
+    map_vec_insert_sorted(mut s.friends, acceptor_puid, from_puid, SOCIAL_MAX_FRIENDS)?
+    map_vec_insert_sorted(mut s.friends, from_puid, acceptor_puid, SOCIAL_MAX_FRIENDS)?
+    s.pending_invites = move kept
+}
+
+@deterministic
+pub fn SocialService.decline_friend_invite(mut s: SocialService, decliner_puid: str, from_puid: str) -> bool {
+    let found = false
+    let kept = Vec.with_capacity<FriendInvite>(s.pending_invites.len())
+    for i in 0u64..s.pending_invites.len() {
+        let inv = s.pending_invites[i]
+        if inv.from_puid == from_puid && inv.to_puid == decliner_puid {
+            found = true
+        } else {
+            kept.push(inv.duplicate())
+        }
+    }
+    if found { s.pending_invites = move kept }
+    found
+}
+
+@deterministic
+pub fn SocialService.remove_friend(mut s: SocialService, a: str, b: str) -> bool {
+    let r1 = map_vec_remove(mut s.friends, a, b)
+    let r2 = map_vec_remove(mut s.friends, b, a)
+    r1 || r2
+}
+
+@deterministic
+pub fn SocialService.set_presence(mut s: SocialService, move presence: RichPresence) fails { NetworkError } {
+    presence.validate()?
+    let puid = presence.puid.clone()
+    let _ = s.presences.insert(move puid, move presence)
+}
+
+@deterministic
+pub fn SocialService.presence_view(s: SocialService, puid: str) -> Option<view RichPresence> {
+    s.presences.get_view(puid)
+}
+
+/// Checks whether `requester` may join `target`'s advertised lobby presence, enforcing
+/// bidirectional blocklist, joinability, open party capacity, and friends-only visibility.
+@deterministic
+pub fn SocialService.can_join_lobby(s: SocialService, requester: str, target: str) -> bool {
+    if requester == target || s.is_blocked_either(requester, target) { return false }
+    let .Some(p) = s.presences.get_view(target) else { return false }
+    if !p.joinable { return false }
+    if p.status != .InLobby && p.status != .InMatch { return false }
+    if p.lobby_id is .None { return false }
+    if p.party_max > 0u32 && p.party_size >= p.party_max { return false }
+    if p.friends_only && !s.are_friends(requester, target) { return false }
+    true
+}
+
+/// Synchronizes all active social blocks into a `MatchmakingQueue` so blocked players
+/// can never be placed into the same match or backfill slot.
+@deterministic
+pub fn SocialService.sync_blocks_to_queue(s: SocialService, mut q: MatchmakingQueue) {
+    q.blocked_by = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..s.blocks.len() {
+        if s.blocks.key_at(i) is .Some(bk) && s.blocks.val_at_view(i) is .Some(bv) {
+            let blocker = bk.to_owned()
+            for j in 0u64..bv.len() {
+                q.set_block(blocker, bv[j])
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Typed Stats Aggregators & Multi-Condition Achievements
+// ============================================================================
+
+pub const STATS_MAX_DEFINITIONS: u64 = 512u64
+pub const ACHIEVEMENT_MAX_CONDS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum StatAggregation {
+    Sum
+    Max
+    Min
+    Latest
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComparisonOp {
+    Gte
+    Gt
+    Lte
+    Lt
+    Eq
+}
+
+@derive(Eq, Show)
+pub struct StatDefinition {
+    pub stat_id: str
+    pub aggregation: StatAggregation
+    pub default_value: i64
+    pub min_bound: i64
+    pub max_bound: i64
+}
+
+@derive(Eq, Show)
+pub struct AchievementCondition {
+    pub stat_id: str
+    pub op: ComparisonOp
+    pub threshold: i64
+}
+
+@derive(Eq, Show)
+pub struct AchievementDef {
+    pub achievement_id: str
+    pub title: str
+    pub conditions: Vec<AchievementCondition>
+    pub hidden: bool
+}
+
+@derive(Eq, Show)
+pub struct AchievementProgress {
+    pub achievement_id: str
+    pub unlocked: bool
+    pub unlocked_at_ms: Option<u64>
+    pub progress_pct: f32
+}
+
+@derive(Eq)
+pub struct PlayerStatRecord {
+    pub values: pe_codec.SortedMap<i64>
+    pub achievements: pe_codec.SortedMap<AchievementProgress>
+}
+
+@deterministic
+priv fn PlayerStatRecord.new() -> PlayerStatRecord {
+    PlayerStatRecord {
+        values: pe_codec.SortedMap.new<i64>()
+        achievements: pe_codec.SortedMap.new<AchievementProgress>()
+    }
+}
+
+/// Deterministic stats & achievements evaluator with saturating aggregation and
+/// monotonic multi-condition unlock evaluation.
+@derive(Eq)
+pub struct StatsAchievementService {
+    pub stat_defs: pe_codec.SortedMap<StatDefinition>
+    pub achievement_defs: pe_codec.SortedMap<AchievementDef>
+    pub players: pe_codec.SortedMap<PlayerStatRecord>
+}
+
+@deterministic
+pub fn StatsAchievementService.new() -> StatsAchievementService {
+    StatsAchievementService {
+        stat_defs: pe_codec.SortedMap.new<StatDefinition>()
+        achievement_defs: pe_codec.SortedMap.new<AchievementDef>()
+        players: pe_codec.SortedMap.new<PlayerStatRecord>()
+    }
+}
+
+@deterministic
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@deterministic
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if b > 0i64 && a > i64_max - b { return i64_max }
+    if b < 0i64 && a < i64_min - b { return i64_min }
+    a + b
+}
+
+@deterministic
+pub fn StatsAchievementService.define_stat(mut s: StatsAchievementService, move def: StatDefinition) fails { NetworkError } {
+    if def.stat_id.is_empty() || def.stat_id.len() > 64u64 {
+        fail net_fault("invalid_stat", "stat_id must be 1..64 bytes")
+    }
+    if def.min_bound > def.max_bound || def.default_value < def.min_bound || def.default_value > def.max_bound {
+        fail net_fault("invalid_stat", "stat bounds/default inconsistent")
+    }
+    if s.stat_defs.len() >= STATS_MAX_DEFINITIONS && !s.stat_defs.contains(def.stat_id) {
+        fail net_fault("stat_limit", "maximum stat definitions reached")
+    }
+    let key = def.stat_id.clone()
+    let _ = s.stat_defs.insert(move key, move def)
+}
+
+@deterministic
+pub fn StatsAchievementService.define_achievement(mut s: StatsAchievementService, move def: AchievementDef) fails { NetworkError } {
+    if def.achievement_id.is_empty() || def.achievement_id.len() > 64u64 {
+        fail net_fault("invalid_achievement", "achievement_id must be 1..64 bytes")
+    }
+    if def.conditions.is_empty() || def.conditions.len() > ACHIEVEMENT_MAX_CONDS {
+        fail net_fault("invalid_achievement", "achievement must have 1..16 conditions")
+    }
+    for i in 0u64..def.conditions.len() {
+        if !s.stat_defs.contains(def.conditions[i].stat_id) {
+            fail net_fault("unknown_stat", "achievement references undefined stat '${def.conditions[i].stat_id}'")
+        }
+    }
+    let key = def.achievement_id.clone()
+    let _ = s.achievement_defs.insert(move key, move def)
+}
+
+@deterministic
+priv fn condition_satisfied(val: i64, cond: AchievementCondition) -> bool {
+    match cond.op {
+        .Gte => val >= cond.threshold
+        .Gt => val > cond.threshold
+        .Lte => val <= cond.threshold
+        .Lt => val < cond.threshold
+        .Eq => val == cond.threshold
+    }
+}
+
+@deterministic
+priv fn condition_progress_fraction(val: i64, default_v: i64, cond: AchievementCondition) -> f64 {
+    if condition_satisfied(val, cond) { return 1.0 }
+    match cond.op {
+        .Gte | .Gt => {
+            let target = if cond.op == .Gt { saturating_add_i64(cond.threshold, 1i64) } else { cond.threshold }
+            let span = target.to_f64() - default_v.to_f64()
+            if span <= 0.0 || !std.f64.is_finite(span) { return 0.0 }
+            pe_math.f64_clamp((val.to_f64() - default_v.to_f64()) / span, 0.0, 1.0)
+        }
+        .Lte | .Lt => {
+            let target = if cond.op == .Lt { saturating_add_i64(cond.threshold, -1i64) } else { cond.threshold }
+            let span = default_v.to_f64() - target.to_f64()
+            if span <= 0.0 || !std.f64.is_finite(span) { return 0.0 }
+            pe_math.f64_clamp((default_v.to_f64() - val.to_f64()) / span, 0.0, 1.0)
+        }
+        .Eq => 0.0
+    }
+}
+
+/// Ingests one stat sample for `puid`, applies the configured aggregation (`Sum`/`Max`/`Min`/`Latest`),
+/// re-evaluates all achievements deterministically, and returns any newly unlocked achievement IDs.
+@deterministic
+pub fn StatsAchievementService.ingest_stat(
+    mut s: StatsAchievementService,
+    puid: str,
+    stat_id: str,
+    sample: i64,
+    now_ms: u64,
+) -> Vec<str> fails { NetworkError } {
+    if puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_puid", "puid invalid")
+    }
+    let .Some(def_v) = s.stat_defs.get_view(stat_id) else {
+        fail net_fault("unknown_stat", "stat '${stat_id}' is not defined")
+    }
+    let agg = def_v.aggregation
+    let def_val = def_v.default_value
+    let lo = def_v.min_bound
+    let hi = def_v.max_bound
+
+    if !s.players.contains(puid) {
+        let _ = s.players.insert(puid.clone(), PlayerStatRecord.new())
+    }
+    let .Some(p_idx) = s.players.index_of(puid) else {
+        fail net_fault("internal_error", "player stat record missing")
+    }
+
+    // Update aggregated stat value.
+    let sid_copy = stat_id.clone()
+    s.players.with_val_mut_arg(p_idx, move sid_copy, |mut rec: PlayerStatRecord, move k: str| {
+        let cur = match rec.values.get_view(k) {
+            .Some(v) => v
+            .None => def_val
+        }
+        let next = match agg {
+            .Sum => clamp_i64(saturating_add_i64(cur, sample), lo, hi)
+            .Max => clamp_i64(if sample > cur { sample } else { cur }, lo, hi)
+            .Min => clamp_i64(if sample < cur { sample } else { cur }, lo, hi)
+            .Latest => clamp_i64(sample, lo, hi)
+        }
+        let _ = rec.values.insert(move k, next)
+    })
+
+    // Evaluate all achievements in sorted canonical order.
+    let newly_unlocked = Vec.new<str>()
+    let updates = Vec.new<AchievementProgress>()
+    let .Some(rec_v) = s.players.val_at_view(p_idx) else { return newly_unlocked }
+    for ai in 0u64..s.achievement_defs.len() {
+        let .Some(adef) = s.achievement_defs.val_at_view(ai) else { continue }
+        let already_unlocked = match rec_v.achievements.get_view(adef.achievement_id) {
+            .Some(prev) => prev.unlocked
+            .None => false
+        }
+        if already_unlocked { continue }
+
+        let all_met = true
+        let frac_sum: f64 = 0.0
+        for ci in 0u64..adef.conditions.len() {
+            let cond = adef.conditions[ci]
+            let sdef_def = match s.stat_defs.get_view(cond.stat_id) {
+                .Some(sd) => sd.default_value
+                .None => 0i64
+            }
+            let cur_v = match rec_v.values.get_view(cond.stat_id) {
+                .Some(v) => v
+                .None => sdef_def
+            }
+            if !condition_satisfied(cur_v, cond) { all_met = false }
+            frac_sum += condition_progress_fraction(cur_v, sdef_def, cond)
+        }
+        let pct = if all_met {
+            100.0f32
+        } else {
+            pe_math.f32_clamp(((frac_sum / adef.conditions.len().to_f64()) * 100.0).to_f32(), 0.0f32, 99.99f32)
+        }
+        if all_met {
+            newly_unlocked.push(adef.achievement_id.clone())
+        }
+        updates.push(AchievementProgress {
+            achievement_id: adef.achievement_id.clone()
+            unlocked: all_met
+            unlocked_at_ms: if all_met { .Some(now_ms) } else { .None }
+            progress_pct: pct
+        })
+    }
+
+    s.players.with_val_mut_arg(p_idx, move updates, |mut rec: PlayerStatRecord, move upds: Vec<AchievementProgress>| {
+        for i in 0u64..upds.len() {
+            let u = upds[i]
+            let aid = u.achievement_id.clone()
+            let _ = rec.achievements.insert(move aid, AchievementProgress {
+                achievement_id: u.achievement_id.clone()
+                unlocked: u.unlocked
+                unlocked_at_ms: u.unlocked_at_ms
+                progress_pct: u.progress_pct
+            })
+        }
+    })
+    newly_unlocked
+}
+
+@deterministic
+pub fn StatsAchievementService.get_stat(s: StatsAchievementService, puid: str, stat_id: str) -> Option<i64> {
+    let .Some(def_v) = s.stat_defs.get_view(stat_id) else { return .None }
+    match s.players.get_view(puid) {
+        .Some(rec) => match rec.values.get_view(stat_id) {
+            .Some(v) => .Some(v)
+            .None => .Some(def_v.default_value)
+        }
+        .None => .Some(def_v.default_value)
+    }
+}
+
+@deterministic
+pub fn StatsAchievementService.get_achievement(
+    s: StatsAchievementService,
+    puid: str,
+    achievement_id: str,
+) -> Option<AchievementProgress> {
+    let .Some(rec) = s.players.get_view(puid) else { return .None }
+    let .Some(p) = rec.achievements.get_view(achievement_id) else { return .None }
+    .Some(AchievementProgress {
+        achievement_id: p.achievement_id.clone()
+        unlocked: p.unlocked
+        unlocked_at_ms: p.unlocked_at_ms
+        progress_pct: p.progress_pct
+    })
+}
+
+// ============================================================================
+// 3. Cloud Saves with 3-Way Conflict Resolution & Hardened `CLSV` Binary Codec
+// ============================================================================
+
+pub const CLSV_MAGIC: [u8; 4]            = [67u8, 76u8, 83u8, 86u8] // "CLSV"
+pub const CLSV_VERSION: u8               = 1u8
+pub const CLSV_MAX_SLOTS: u64            = 1024u64
+pub const CLSV_MAX_ID_BYTES: u64         = 128u64
+pub const CLSV_MAX_PAYLOAD_BYTES: u64    = 4u64 * 1024u64 * 1024u64
+/// Minimum wire bytes for a single valid `CLSV` slot entry:
+/// 1 (slot_name varint) + 1 (min char) + 8 (rev) + 8 (base_rev) + 8 (ts) + 8 (progress)
+/// + 1 (device varint) + 1 (min char) + 1 (sha varint) + 64 (sha hex) + 1 (payload varint) = 102 B.
+pub const CLSV_MIN_SLOT_WIRE_BYTES: u64  = 102u64
+
+@derive(Copy, Eq, Show)
+pub enum ConflictKind {
+    Clean
+    FastForward
+    Conflict
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConflictPolicy {
+    KeepLocal
+    KeepRemote
+    KeepNewest
+    KeepHigherProgress
+    CustomMerge
+}
+
+@derive(Eq)
+pub struct CloudSaveSlot {
+    pub slot_name: str
+    pub revision: u64
+    pub base_revision: u64
+    pub content_sha256: str
+    pub device_id: str
+    pub timestamp_ms: u64
+    pub progress_score: u64
+    pub payload: Vec<u8>
+}
+
+@deterministic
+pub fn CloudSaveSlot.new(
+    slot_name: str,
+    revision: u64,
+    base_revision: u64,
+    device_id: str,
+    timestamp_ms: u64,
+    progress_score: u64,
+    move payload: Vec<u8>,
+) -> CloudSaveSlot fails { NetworkError } {
+    if slot_name.is_empty() || slot_name.len() > CLSV_MAX_ID_BYTES {
+        fail net_fault("invalid_slot", "slot_name must be 1..128 bytes")
+    }
+    if device_id.is_empty() || device_id.len() > CLSV_MAX_ID_BYTES {
+        fail net_fault("invalid_slot", "device_id must be 1..128 bytes")
+    }
+    if payload.len() > CLSV_MAX_PAYLOAD_BYTES {
+        fail net_fault("payload_too_large", "cloud save payload exceeds 4 MiB limit")
+    }
+    if base_revision > revision {
+        fail net_fault("invalid_revision", "base_revision cannot exceed revision")
+    }
+    let sha = pe_codec.sha256(payload.view_of())
+    CloudSaveSlot {
+        slot_name: slot_name.clone()
+        revision
+        base_revision
+        content_sha256: move sha
+        device_id: device_id.clone()
+        timestamp_ms
+        progress_score
+        payload: move payload
+    }
+}
+
+@deterministic
+pub fn CloudSaveSlot.duplicate(s: CloudSaveSlot) -> CloudSaveSlot {
+    let p = Vec.with_capacity<u8>(s.payload.len())
+    push_bytes(mut p, s.payload.view_of())
+    CloudSaveSlot {
+        slot_name: s.slot_name.clone()
+        revision: s.revision
+        base_revision: s.base_revision
+        content_sha256: s.content_sha256.clone()
+        device_id: s.device_id.clone()
+        timestamp_ms: s.timestamp_ms
+        progress_score: s.progress_score
+        payload: move p
+    }
+}
+
+@derive(Eq)
+pub struct CloudSyncOutcome {
+    pub kind: ConflictKind
+    pub resolved: CloudSaveSlot
+    pub policy_applied: Option<ConflictPolicy>
+}
+
+/// Deterministic 3-way conflict classifier comparing a local save slot and a remote save slot.
+@deterministic
+pub fn detect_cloud_conflict(local: view CloudSaveSlot, remote: view CloudSaveSlot) -> ConflictKind {
+    if local.content_sha256 == remote.content_sha256 {
+        return .Clean
+    }
+    // Linear fast-forward: one side's ancestor base_revision equals or exceeds the other's revision.
+    if remote.base_revision >= local.revision && remote.revision > local.revision {
+        return .FastForward
+    }
+    if local.base_revision >= remote.revision && local.revision > remote.revision {
+        return .FastForward
+    }
+    .Conflict
+}
+
+/// Resolves a cloud save sync between `local` and `remote` using `policy` (and optional `custom_merge`
+/// closure for `.CustomMerge`). Returns the canonical resolved slot with updated revision & SHA-256.
+@deterministic
+pub fn resolve_cloud_sync(
+    local: view CloudSaveSlot,
+    remote: view CloudSaveSlot,
+    policy: ConflictPolicy,
+    merged_device_id: str,
+    now_ms: u64,
+    custom_merge: |view CloudSaveSlot, view CloudSaveSlot| -> Vec<u8> from {},
+) -> CloudSyncOutcome fails { NetworkError } {
+    if local.slot_name != remote.slot_name {
+        fail net_fault("slot_mismatch", "cannot sync cloud save slots with different names")
+    }
+    let kind = detect_cloud_conflict(local, remote)
+    match kind {
+        .Clean => {
+            // Identical content: adopt the higher revision metadata deterministically.
+            let win = if remote.revision > local.revision { remote } else { local }
+            return CloudSyncOutcome {
+                kind: .Clean
+                resolved: win.duplicate()
+                policy_applied: .None
+            }
+        }
+        .FastForward => {
+            let win = if remote.revision > local.revision { remote } else { local }
+            return CloudSyncOutcome {
+                kind: .FastForward
+                resolved: win.duplicate()
+                policy_applied: .None
+            }
+        }
+        .Conflict => {}
+    }
+
+    let next_base = u64_max(local.revision, remote.revision)
+    if next_base == 18446744073709551615u64 {
+        fail net_fault("revision_overflow", "cloud save revision overflow")
+    }
+    let next_rev = next_base + 1u64
+    let chosen_payload = Vec.new<u8>()
+    let chosen_progress: u64 = u64_max(local.progress_score, remote.progress_score)
+    let chosen_device = merged_device_id.clone()
+    let chosen_ts = u64_max(now_ms, u64_max(local.timestamp_ms, remote.timestamp_ms))
+
+    match policy {
+        .KeepLocal => {
+            push_bytes(mut chosen_payload, local.payload.view_of())
+            chosen_progress = local.progress_score
+            chosen_device = local.device_id.clone()
+        }
+        .KeepRemote => {
+            push_bytes(mut chosen_payload, remote.payload.view_of())
+            chosen_progress = remote.progress_score
+            chosen_device = remote.device_id.clone()
+        }
+        .KeepNewest => {
+            let pick_remote = if remote.timestamp_ms != local.timestamp_ms {
+                remote.timestamp_ms > local.timestamp_ms
+            } else if remote.revision != local.revision {
+                remote.revision > local.revision
+            } else {
+                pe_codec.cmp_str_bytes(remote.content_sha256, local.content_sha256) is .Greater
+            }
+            if pick_remote {
+                push_bytes(mut chosen_payload, remote.payload.view_of())
+                chosen_progress = remote.progress_score
+                chosen_device = remote.device_id.clone()
+            } else {
+                push_bytes(mut chosen_payload, local.payload.view_of())
+                chosen_progress = local.progress_score
+                chosen_device = local.device_id.clone()
+            }
+        }
+        .KeepHigherProgress => {
+            let pick_remote = if remote.progress_score != local.progress_score {
+                remote.progress_score > local.progress_score
+            } else if remote.timestamp_ms != local.timestamp_ms {
+                remote.timestamp_ms > local.timestamp_ms
+            } else {
+                pe_codec.cmp_str_bytes(remote.content_sha256, local.content_sha256) is .Greater
+            }
+            if pick_remote {
+                push_bytes(mut chosen_payload, remote.payload.view_of())
+                chosen_progress = remote.progress_score
+                chosen_device = remote.device_id.clone()
+            } else {
+                push_bytes(mut chosen_payload, local.payload.view_of())
+                chosen_progress = local.progress_score
+                chosen_device = local.device_id.clone()
+            }
+        }
+        .CustomMerge => {
+            chosen_payload = custom_merge(local, remote)
+        }
+    }
+
+    let resolved = CloudSaveSlot.new(
+        local.slot_name, next_rev, next_base, chosen_device,
+        chosen_ts, chosen_progress, move chosen_payload,
+    )?
+    CloudSyncOutcome {
+        kind: .Conflict
+        resolved: move resolved
+        policy_applied: .Some(policy)
+    }
+}
+
+/// Encodes a slice of `CloudSaveSlot`s into the canonical `CLSV` v1 binary container.
+@deterministic
+pub fn encode_clsv_bundle(slots: [CloudSaveSlot]) -> Vec<u8> fails { NetworkError } {
+    if slots.len() > CLSV_MAX_SLOTS {
+        fail net_fault("slot_limit", "CLSV bundle exceeds maximum slot count")
+    }
+    let out = Vec.with_capacity<u8>(16u64 + slots.len() * 128u64)
+    push_bytes(mut out, CLSV_MAGIC)
+    out.push(CLSV_VERSION)
+    push_u32_le(mut out, slots.len().to_u32())
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        if s.slot_name.is_empty() || s.slot_name.len() > CLSV_MAX_ID_BYTES
+            || s.device_id.is_empty() || s.device_id.len() > CLSV_MAX_ID_BYTES
+            || s.content_sha256.len() != 64u64
+            || s.payload.len() > CLSV_MAX_PAYLOAD_BYTES
+        {
+            fail net_fault("invalid_slot", "CLSV slot fails encode invariants")
+        }
+        let sn: [u8] = s.slot_name
+        write_len_bytes(mut out, sn)
+        push_u64_le(mut out, s.revision)
+        push_u64_le(mut out, s.base_revision)
+        push_u64_le(mut out, s.timestamp_ms)
+        push_u64_le(mut out, s.progress_score)
+        let dev: [u8] = s.device_id
+        write_len_bytes(mut out, dev)
+        let sha: [u8] = s.content_sha256
+        write_len_bytes(mut out, sha)
+        write_len_bytes(mut out, s.payload.view_of())
+    }
+    out
+}
+
+/// Strictly bounds-checked `CLSV` v1 binary decoder:
+/// Validates EVERY count and length against remaining bytes BEFORE `Vec.with_capacity`,
+/// verifies every slot's SHA-256 content digest, and rejects trailing bytes.
+@deterministic
+pub fn decode_clsv_bundle(raw: [u8]) -> Vec<CloudSaveSlot> fails { NetworkError } {
+    if raw.len() < 9u64
+        || raw[0u64] != CLSV_MAGIC[0u64]
+        || raw[1u64] != CLSV_MAGIC[1u64]
+        || raw[2u64] != CLSV_MAGIC[2u64]
+        || raw[3u64] != CLSV_MAGIC[3u64]
+    {
+        fail net_fault("invalid_clsv", "invalid CLSV magic header or truncated stream")
+    }
+    if raw[4u64] != CLSV_VERSION {
+        fail net_fault("unsupported_clsv", "unsupported CLSV binary version")
+    }
+    let pos: u64 = 5u64
+    let slot_count = read_u32_le(raw, mut pos)?.to_u64()
+    let remaining = raw.len() - pos
+    // CRITICAL OOM GUARD: validate count against BOTH hard cap AND minimum encoded bytes per slot
+    // BEFORE calling `Vec.with_capacity`!
+    if slot_count > CLSV_MAX_SLOTS || slot_count > remaining / CLSV_MIN_SLOT_WIRE_BYTES {
+        fail net_fault("invalid_clsv_count", "CLSV slot count exceeds remaining payload bounds")
+    }
+    let out = Vec.with_capacity<CloudSaveSlot>(slot_count)
+    for _ in 0u64..slot_count {
+        let slot_name = read_len_str(raw, mut pos, CLSV_MAX_ID_BYTES)?
+        if slot_name.is_empty() {
+            fail net_fault("invalid_clsv", "empty slot_name in CLSV stream")
+        }
+        let revision = read_u64_le(raw, mut pos)?
+        let base_revision = read_u64_le(raw, mut pos)?
+        if base_revision > revision {
+            fail net_fault("invalid_clsv", "CLSV base_revision exceeds revision")
+        }
+        let timestamp_ms = read_u64_le(raw, mut pos)?
+        let progress_score = read_u64_le(raw, mut pos)?
+        let device_id = read_len_str(raw, mut pos, CLSV_MAX_ID_BYTES)?
+        if device_id.is_empty() {
+            fail net_fault("invalid_clsv", "empty device_id in CLSV stream")
+        }
+        let claimed_sha = read_len_str(raw, mut pos, 64u64)?
+        if claimed_sha.len() != 64u64 {
+            fail net_fault("invalid_clsv", "CLSV content_sha256 must be 64 hex characters")
+        }
+        let payload = read_len_bytes(raw, mut pos, CLSV_MAX_PAYLOAD_BYTES)?
+        let actual_sha = pe_codec.sha256(payload.view_of())
+        if actual_sha != claimed_sha {
+            fail net_fault("clsv_checksum_mismatch", "CLSV payload SHA-256 checksum mismatch")
+        }
+        out.push(CloudSaveSlot {
+            slot_name: move slot_name
+            revision
+            base_revision
+            content_sha256: move claimed_sha
+            device_id: move device_id
+            timestamp_ms
+            progress_score
+            payload: move payload
+        })
+    }
+    if pos != raw.len() {
+        fail net_fault("invalid_clsv", "trailing garbage bytes in CLSV stream")
+    }
+    out
+}
+
+/// Per-player cloud save store supporting 3-way conflict detection & `CLSV` serialization.
+@derive(Eq)
+pub struct CloudSaveService {
+    pub player_slots: pe_codec.SortedMap<pe_codec.SortedMap<CloudSaveSlot>>
+}
+
+@deterministic
+pub fn CloudSaveService.new() -> CloudSaveService {
+    CloudSaveService { player_slots: pe_codec.SortedMap.new<pe_codec.SortedMap<CloudSaveSlot>>() }
+}
+
+@deterministic
+pub fn CloudSaveService.get_slot(s: CloudSaveService, puid: str, slot_name: str) -> Option<CloudSaveSlot> {
+    let .Some(slots) = s.player_slots.get_view(puid) else { return .None }
+    let .Some(slot) = slots.get_view(slot_name) else { return .None }
+    .Some(slot.duplicate())
+}
+
+@deterministic
+pub fn CloudSaveService.put_slot(mut s: CloudSaveService, puid: str, move slot: CloudSaveSlot) fails { NetworkError } {
+    if puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES {
+        fail net_fault("invalid_puid", "puid invalid")
+    }
+    if !s.player_slots.contains(puid) {
+        let _ = s.player_slots.insert(puid.clone(), pe_codec.SortedMap.new<CloudSaveSlot>())
+    }
+    let .Some(idx) = s.player_slots.index_of(puid) else {
+        fail net_fault("internal_error", "player cloud save map missing")
+    }
+    if s.player_slots.val_at_view(idx) is .Some(sv) {
+        if sv.len() >= CLSV_MAX_SLOTS && !sv.contains(slot.slot_name) {
+            fail net_fault("slot_limit", "player reached maximum cloud save slots")
+        }
+    }
+    s.player_slots.with_val_mut_arg(idx, move slot, |mut m: pe_codec.SortedMap<CloudSaveSlot>, move sl: CloudSaveSlot| {
+        let k = sl.slot_name.clone()
+        let _ = m.insert(move k, move sl)
+    })
+}
+
+/// Syncs `local_slot` against the cloud slot stored for `(puid, local_slot.slot_name)` using `policy`.
+@deterministic
+pub fn CloudSaveService.sync_slot(
+    mut s: CloudSaveService,
+    puid: str,
+    local_slot: CloudSaveSlot,
+    policy: ConflictPolicy,
+    now_ms: u64,
+    custom_merge: |view CloudSaveSlot, view CloudSaveSlot| -> Vec<u8> from {},
+) -> CloudSyncOutcome fails { NetworkError } {
+    let existing_opt = s.get_slot(puid, local_slot.slot_name)
+    let .Some(remote_slot) = move existing_opt else {
+        let stored = local_slot.duplicate()
+        s.put_slot(puid, local_slot.duplicate())?
+        return CloudSyncOutcome {
+            kind: .FastForward
+            resolved: move stored
+            policy_applied: .None
+        }
+    }
+    let outcome = resolve_cloud_sync(local_slot, remote_slot, policy, local_slot.device_id, now_ms, custom_merge)?
+    s.put_slot(puid, outcome.resolved.duplicate())?
+    outcome
+}
+
+@deterministic
+pub fn CloudSaveService.export_player_clsv(s: CloudSaveService, puid: str) -> Vec<u8> fails { NetworkError } {
+    let .Some(m) = s.player_slots.get_view(puid) else {
+        let empty = Vec.new<CloudSaveSlot>()
+        return encode_clsv_bundle(empty.view_of())?
+    }
+    let slots = Vec.with_capacity<CloudSaveSlot>(m.len())
+    for i in 0u64..m.len() {
+        if m.val_at_view(i) is .Some(sl) {
+            slots.push(sl.duplicate())
+        }
+    }
+    encode_clsv_bundle(slots.view_of())?
+}
+
+// ============================================================================
+// 4. Server-Authoritative Anti-Cheat Sanity Validator (`AntiCheatValidator`)
+// ============================================================================
+
+pub const ANTICHEAT_MAX_AUDIT_EVENTS: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum AntiCheatFlagKind {
+    SpeedHack
+    Teleport
+    FireRateAnomaly
+    CooldownViolation
+    EconomyOverflow
+    TimestampTamper
+}
+
+@derive(Copy, Eq, Show)
+pub enum AntiCheatSeverity {
+    Low
+    Medium
+    High
+    Critical
+}
+
+@derive(Eq, Show)
+pub struct AntiCheatFlag {
+    pub puid: str
+    pub kind: AntiCheatFlagKind
+    pub severity: AntiCheatSeverity
+    pub weight: f32
+    pub timestamp_ms: u64
+    pub measured: f64
+    pub limit: f64
+    pub detail: str
+}
+
+/// Anti-cheat tolerances & thresholds (move/borrow struct; non-Copy to stay <= 64 B copy budget).
+@derive(Eq, Show)
+pub struct AntiCheatConfig {
+    pub max_speed_mps: f64
+    pub max_vertical_speed_mps: f64
+    pub teleport_threshold_m: f64
+    pub speed_slack_ratio: f64
+    pub lag_comp_tolerance_ms: u64
+    pub min_fire_interval_ms: u64
+    pub fire_jitter_grace_ms: u64
+    pub max_resource_gain_per_event: i64
+    pub kick_trust_threshold: f32
+    pub trust_recovery_per_sec: f32
+}
+
+@deterministic
+pub fn AntiCheatConfig.default() -> AntiCheatConfig {
+    AntiCheatConfig {
+        max_speed_mps: 12.0
+        max_vertical_speed_mps: 25.0
+        teleport_threshold_m: 15.0
+        speed_slack_ratio: 1.15
+        lag_comp_tolerance_ms: 150u64
+        min_fire_interval_ms: 100u64
+        fire_jitter_grace_ms: 20u64
+        max_resource_gain_per_event: 100_000i64
+        kick_trust_threshold: 50.0f32
+        trust_recovery_per_sec: 0.5f32
+    }
+}
+
+@derive(Eq)
+pub struct PlayerAntiCheatState {
+    pub has_pos: bool
+    pub last_pos: [f64; 3]
+    pub last_move_ms: u64
+    pub authorized_teleport_pos: Option<[f64; 3]>
+    pub last_action_ms: pe_codec.SortedMap<u64>
+    pub action_window_start_ms: pe_codec.SortedMap<u64>
+    pub action_window_count: pe_codec.SortedMap<u32>
+    pub cooldown_ready_ms: pe_codec.SortedMap<u64>
+    pub trust_score: f32
+    pub flag_count: u32
+}
+
+@deterministic
+priv fn PlayerAntiCheatState.new() -> PlayerAntiCheatState {
+    PlayerAntiCheatState {
+        has_pos: false
+        last_pos: [0.0, 0.0, 0.0]
+        last_move_ms: 0u64
+        authorized_teleport_pos: .None
+        last_action_ms: pe_codec.SortedMap.new<u64>()
+        action_window_start_ms: pe_codec.SortedMap.new<u64>()
+        action_window_count: pe_codec.SortedMap.new<u32>()
+        cooldown_ready_ms: pe_codec.SortedMap.new<u64>()
+        trust_score: 100.0f32
+        flag_count: 0u32
+    }
+}
+
+/// Deterministic server-authoritative anomaly detector with lag compensation,
+/// weighted trust scoring, and structured audit trail.
+@derive(Eq)
+pub struct AntiCheatValidator {
+    pub config: AntiCheatConfig
+    pub players: pe_codec.SortedMap<PlayerAntiCheatState>
+    pub events: Vec<AntiCheatFlag>
+}
+
+@deterministic
+pub fn AntiCheatValidator.new(move config: AntiCheatConfig) -> AntiCheatValidator {
+    AntiCheatValidator {
+        config: move config
+        players: pe_codec.SortedMap.new<PlayerAntiCheatState>()
+        events: Vec.new<AntiCheatFlag>()
+    }
+}
+
+@deterministic
+priv fn AntiCheatValidator.ensure_player(mut ac: AntiCheatValidator, puid: str) -> u64 {
+    if !ac.players.contains(puid) {
+        let _ = ac.players.insert(puid.clone(), PlayerAntiCheatState.new())
+    }
+    match ac.players.index_of(puid) {
+        .Some(idx) => idx
+        .None => 0u64
+    }
+}
+
+@deterministic
+priv fn AntiCheatValidator.record_flag(
+    mut ac: AntiCheatValidator,
+    p_idx: u64,
+    puid: str,
+    kind: AntiCheatFlagKind,
+    severity: AntiCheatSeverity,
+    weight: f32,
+    now_ms: u64,
+    measured: f64,
+    limit: f64,
+    detail: str,
+) -> AntiCheatFlag {
+    ac.players.with_val_mut(p_idx, |mut ps: PlayerAntiCheatState| {
+        ps.trust_score = pe_math.f32_max(0.0f32, ps.trust_score - weight)
+        ps.flag_count += 1u32
+    })
+    let flag = AntiCheatFlag {
+        puid: puid.clone()
+        kind
+        severity
+        weight
+        timestamp_ms: now_ms
+        measured
+        limit
+        detail: detail.clone()
+    }
+    if ac.events.len() < ANTICHEAT_MAX_AUDIT_EVENTS {
+        ac.events.push(AntiCheatFlag {
+            puid: flag.puid.clone()
+            kind: flag.kind
+            severity: flag.severity
+            weight: flag.weight
+            timestamp_ms: flag.timestamp_ms
+            measured: flag.measured
+            limit: flag.limit
+            detail: flag.detail.clone()
+        })
+    }
+    flag
+}
+
+/// Authorizes an intentional server teleport/respawn for `puid` so the next movement sample
+/// to `dest_pos` incurs zero false positives.
+@deterministic
+pub fn AntiCheatValidator.authorize_teleport(mut ac: AntiCheatValidator, puid: str, dest_pos: [f64; 3], now_ms: u64) {
+    let idx = ac.ensure_player(puid)
+    ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+        ps.has_pos = true
+        ps.last_pos = dest_pos
+        ps.last_move_ms = now_ms
+        ps.authorized_teleport_pos = .Some(dest_pos)
+    })
+}
+
+/// Validates a player's reported world position against speed-hack and teleport bounds
+/// with lag-compensation tolerance (`rtt_ms` clamped to `lag_comp_tolerance_ms`).
+@deterministic
+pub fn AntiCheatValidator.validate_kinematic(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    pos: [f64; 3],
+    now_ms: u64,
+    rtt_ms: u32,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    if !std.f64.is_finite(pos[0u64]) || !std.f64.is_finite(pos[1u64]) || !std.f64.is_finite(pos[2u64]) {
+        return .Some(ac.record_flag(
+            idx, puid, .Teleport, .Critical, 50.0f32, now_ms, 0.0, ac.config.teleport_threshold_m,
+            "non-finite player coordinates",
+        ))
+    }
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+    if !ps_v.has_pos {
+        ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+            ps.has_pos = true
+            ps.last_pos = pos
+            ps.last_move_ms = now_ms
+        })
+        return .None
+    }
+    if now_ms < ps_v.last_move_ms {
+        return .Some(ac.record_flag(
+            idx, puid, .TimestampTamper, .High, 20.0f32, now_ms,
+            now_ms.to_f64(), ps_v.last_move_ms.to_f64(),
+            "non-monotonic movement timestamp",
+        ))
+    }
+
+    let dx = pos[0u64] - ps_v.last_pos[0u64]
+    let dy = pos[1u64] - ps_v.last_pos[1u64]
+    let dz = pos[2u64] - ps_v.last_pos[2u64]
+    let horiz_dist = std.f64.sqrt(dx * dx + dz * dz)
+    let vert_dist = std.f64.abs(dy)
+    let dist_3d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let dt_ms = now_ms - ps_v.last_move_ms
+    let dt_s = dt_ms.to_f64() / 1000.0
+    let lag_bonus_ms = u64_min(rtt_ms.to_u64() / 2u64, ac.config.lag_comp_tolerance_ms)
+    let eff_dt_s = (dt_ms + lag_bonus_ms).to_f64() / 1000.0
+
+    let max_horiz = ac.config.max_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.25
+    let max_vert = ac.config.max_vertical_speed_mps * eff_dt_s * ac.config.speed_slack_ratio + 0.50
+    let teleport_limit = pe_math.f64_max(ac.config.teleport_threshold_m, pe_math.f64_max(max_horiz, max_vert) * 2.5)
+
+    // Update authoritative tracked position on clean step (reject snap-forwarding on teleport!).
+    if dist_3d > teleport_limit {
+        return .Some(ac.record_flag(
+            idx, puid, .Teleport, .Critical, 40.0f32, now_ms,
+            dist_3d, teleport_limit,
+            "unauthorized instantaneous teleport displacement",
+        ))
+    }
+    if horiz_dist > max_horiz {
+        let meas_speed = if dt_s > 1.0e-4 { horiz_dist / dt_s } else { horiz_dist * 1000.0 }
+        return .Some(ac.record_flag(
+            idx, puid, .SpeedHack, .High, 25.0f32, now_ms,
+            meas_speed, ac.config.max_speed_mps,
+            "horizontal movement displacement exceeded lag-compensated speed bound",
+        ))
+    }
+    if vert_dist > max_vert {
+        let meas_vspeed = if dt_s > 1.0e-4 { vert_dist / dt_s } else { vert_dist * 1000.0 }
+        return .Some(ac.record_flag(
+            idx, puid, .SpeedHack, .Medium, 15.0f32, now_ms,
+            meas_vspeed, ac.config.max_vertical_speed_mps,
+            "vertical movement displacement exceeded speed bound",
+        ))
+    }
+
+    // Clean movement: commit position and apply small trust recovery.
+    let rec_add = (dt_s * ac.config.trust_recovery_per_sec.to_f64()).to_f32()
+    ac.players.with_val_mut(idx, |mut ps: PlayerAntiCheatState| {
+        ps.last_pos = pos
+        ps.last_move_ms = now_ms
+        ps.authorized_teleport_pos = .None
+        ps.trust_score = pe_math.f32_min(100.0f32, ps.trust_score + rec_add)
+    })
+    .None
+}
+
+/// Validates weapon fire-rate / action cadence with single-packet jitter grace AND
+/// sustained 1-second sliding-window burst enforcement.
+@deterministic
+pub fn AntiCheatValidator.validate_fire_rate(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    action_id: str,
+    min_interval_ms: u64,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let min_iv = if min_interval_ms > 0u64 { min_interval_ms } else { ac.config.min_fire_interval_ms }
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+
+    if ps_v.last_action_ms.get_view(action_id) is .Some(prev_ms) {
+        if now_ms < prev_ms {
+            return .Some(ac.record_flag(
+                idx, puid, .TimestampTamper, .High, 20.0f32, now_ms,
+                now_ms.to_f64(), prev_ms.to_f64(),
+                "action timestamp regressed",
+            ))
+        }
+        let delta = now_ms - prev_ms
+        let hard_min = if min_iv > ac.config.fire_jitter_grace_ms {
+            min_iv - ac.config.fire_jitter_grace_ms
+        } else {
+            1u64
+        }
+        if delta < hard_min {
+            return .Some(ac.record_flag(
+                idx, puid, .FireRateAnomaly, .High, 20.0f32, now_ms,
+                delta.to_f64(), hard_min.to_f64(),
+                "action interval below jitter-compensated minimum",
+            ))
+        }
+    }
+
+    // 1-second sustained burst check: catches sustained rapid-fire sitting inside jitter grace.
+    let win_start = match ps_v.action_window_start_ms.get_view(action_id) {
+        .Some(ws) => ws
+        .None => now_ms
+    }
+    let prev_cnt = match ps_v.action_window_count.get_view(action_id) {
+        .Some(c) => c
+        .None => 0u32
+    }
+    let in_window = (now_ms >= win_start) && (now_ms - win_start < 1000u64)
+    let next_start = if in_window { win_start } else { now_ms }
+    let next_cnt = if in_window { prev_cnt + 1u32 } else { 1u32 }
+    // Allowable events in a 1000 ms window: floor(1000 / min_iv) + 1 (fencepost tolerance).
+    let max_per_sec = ((1000u64 / u64_max(min_iv, 1u64)) + 1u64).to_u32()
+
+    let aid_copy = action_id.clone()
+    ac.players.with_val_mut_arg(idx, move aid_copy, |mut ps: PlayerAntiCheatState, move aid: str| {
+        let _ = ps.last_action_ms.insert(aid.clone(), now_ms)
+        let _ = ps.action_window_start_ms.insert(aid.clone(), next_start)
+        let _ = ps.action_window_count.insert(move aid, next_cnt)
+    })
+
+    if next_cnt > max_per_sec {
+        return .Some(ac.record_flag(
+            idx, puid, .FireRateAnomaly, .High, 25.0f32, now_ms,
+            next_cnt.to_f64(), max_per_sec.to_f64(),
+            "sustained fire-rate exceeded 1-second burst ceiling",
+        ))
+    }
+    .None
+}
+
+/// Validates ability cooldown adherence (with small lag-compensation grace).
+@deterministic
+pub fn AntiCheatValidator.validate_cooldown(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    ability_id: str,
+    cooldown_ms: u64,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let .Some(ps_v) = ac.players.val_at_view(idx) else { return .None }
+    if ps_v.cooldown_ready_ms.get_view(ability_id) is .Some(ready_ms) {
+        let grace = u64_min(ac.config.fire_jitter_grace_ms, cooldown_ms / 4u64)
+        let eff_now = if now_ms > 18446744073709551615u64 - grace { 18446744073709551615u64 } else { now_ms + grace }
+        if eff_now < ready_ms {
+            let remaining = (ready_ms - now_ms).to_f64()
+            return .Some(ac.record_flag(
+                idx, puid, .CooldownViolation, .Medium, 15.0f32, now_ms,
+                remaining, 0.0,
+                "ability triggered before server cooldown expired",
+            ))
+        }
+    }
+    let ab_copy = ability_id.clone()
+    let next_ready = if now_ms > 18446744073709551615u64 - cooldown_ms { 18446744073709551615u64 } else { now_ms + cooldown_ms }
+    ac.players.with_val_mut_arg(idx, move ab_copy, |mut ps: PlayerAntiCheatState, move ab: str| {
+        let _ = ps.cooldown_ready_ms.insert(move ab, next_ready)
+    })
+    .None
+}
+
+/// Validates economy/resource delta against negative injection, underflow, i64 overflow,
+/// and excessive single-event gain.
+@deterministic
+pub fn AntiCheatValidator.validate_economy_delta(
+    mut ac: AntiCheatValidator,
+    puid: str,
+    current_balance: i64,
+    delta: i64,
+    allow_spend: bool,
+    now_ms: u64,
+) -> Option<AntiCheatFlag> {
+    let idx = ac.ensure_player(puid)
+    let i64_max: i64 = 9223372036854775807i64
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if current_balance < 0i64 {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 40.0f32, now_ms,
+            current_balance.to_f64(), 0.0,
+            "negative current economy balance",
+        ))
+    }
+    if delta < 0i64 {
+        if !allow_spend {
+            return .Some(ac.record_flag(
+                idx, puid, .EconomyOverflow, .High, 30.0f32, now_ms,
+                delta.to_f64(), 0.0,
+                "negative delta attempted on gain-only economy event",
+            ))
+        }
+        // Safe underflow check (handles delta == i64_min without unary negation overflow)
+        let underflows = if delta == i64_min { true } else { current_balance < -delta }
+        if underflows {
+            return .Some(ac.record_flag(
+                idx, puid, .EconomyOverflow, .High, 30.0f32, now_ms,
+                delta.to_f64(), current_balance.to_f64(),
+                "economy spend exceeds available balance (underflow attempt)",
+            ))
+        }
+        return .None
+    }
+    if delta > ac.config.max_resource_gain_per_event {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 45.0f32, now_ms,
+            delta.to_f64(), ac.config.max_resource_gain_per_event.to_f64(),
+            "resource gain exceeds single-event ceiling",
+        ))
+    }
+    if current_balance > i64_max - delta {
+        return .Some(ac.record_flag(
+            idx, puid, .EconomyOverflow, .Critical, 50.0f32, now_ms,
+            delta.to_f64(), (i64_max - current_balance).to_f64(),
+            "economy addition would overflow i64",
+        ))
+    }
+    .None
+}
+
+@deterministic
+pub fn AntiCheatValidator.trust_score(ac: AntiCheatValidator, puid: str) -> f32 {
+    match ac.players.get_view(puid) {
+        .Some(ps) => ps.trust_score
+        .None => 100.0f32
+    }
+}
+
+@deterministic
+pub fn AntiCheatValidator.is_flagged(ac: AntiCheatValidator, puid: str) -> bool {
+    ac.trust_score(puid) < ac.config.kick_trust_threshold
+}
+
+// ============================================================================
+// 5. Idempotent Entitlements & Inventory Ledger (`EntitlementLedger`)
+// ============================================================================
+
+pub const LEDGER_MAX_ID_BYTES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum EntitlementKind {
+    Durable
+    Consumable
+}
+
+@deterministic
+pub fn EntitlementKind.to_u8(k: EntitlementKind) -> u8 {
+    match k { .Durable => 1u8, .Consumable => 2u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LedgerOpKind {
+    Grant
+    Consume
+    Revoke
+}
+
+@deterministic
+pub fn LedgerOpKind.to_u8(o: LedgerOpKind) -> u8 {
+    match o { .Grant => 1u8, .Consume => 2u8, .Revoke => 3u8 }
+}
+
+@derive(Eq, Show)
+pub struct LedgerEntry {
+    pub seq: u64
+    pub tx_id: str
+    pub puid: str
+    pub item_id: str
+    pub kind: EntitlementKind
+    pub op: LedgerOpKind
+    pub quantity: u64
+    pub timestamp_ms: u64
+    pub chain_digest: str
+}
+
+@derive(Eq, Show)
+pub struct InventoryItem {
+    pub item_id: str
+    pub kind: EntitlementKind
+    pub quantity: u64
+    pub revoked: bool
+}
+
+@derive(Eq, Show)
+pub struct LedgerReceipt {
+    pub seq: u64
+    pub tx_id: str
+    pub idempotent_replay: bool
+    pub new_quantity: u64
+    pub ledger_digest: str
+}
+
+/// Deterministic idempotent inventory & entitlement ledger preventing double-spend,
+/// transaction replay, and parameter tampering, anchored by a chained BLAKE3 digest.
+@derive(Eq)
+pub struct EntitlementLedger {
+    pub entries: Vec<LedgerEntry>
+    pub tx_index: pe_codec.SortedMap<u64>
+    pub inventories: pe_codec.SortedMap<pe_codec.SortedMap<InventoryItem>>
+    pub ledger_digest: str
+}
+
+@deterministic
+priv fn ledger_genesis_digest() -> str {
+    pe_codec.digest_str("pe:entitlement-ledger:v1:genesis")
+}
+
+@deterministic
+priv fn chain_entry_digest(
+    prev_digest: str,
+    seq: u64,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    op: LedgerOpKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe:ledger-entry:v1:")
+    h.update_str(prev_digest)
+    h.update_u64_le(seq)
+    h.update_str("|")
+    h.update_str(tx_id)
+    h.update_str("|")
+    h.update_str(puid)
+    h.update_str("|")
+    h.update_str(item_id)
+    h.update_u32_le(kind.to_u8().to_u32())
+    h.update_u32_le(op.to_u8().to_u32())
+    h.update_u64_le(quantity)
+    h.update_u64_le(timestamp_ms)
+    h.finish_hex()
+}
+
+@deterministic
+pub fn EntitlementLedger.new() -> EntitlementLedger {
+    EntitlementLedger {
+        entries: Vec.new<LedgerEntry>()
+        tx_index: pe_codec.SortedMap.new<u64>()
+        inventories: pe_codec.SortedMap.new<pe_codec.SortedMap<InventoryItem>>()
+        ledger_digest: ledger_genesis_digest()
+    }
+}
+
+@deterministic
+pub fn EntitlementLedger.balance(l: EntitlementLedger, puid: str, item_id: str) -> u64 {
+    let .Some(inv) = l.inventories.get_view(puid) else { return 0u64 }
+    let .Some(item) = inv.get_view(item_id) else { return 0u64 }
+    if item.revoked { 0u64 } else { item.quantity }
+}
+
+@deterministic
+pub fn EntitlementLedger.has_entitlement(l: EntitlementLedger, puid: str, item_id: str) -> bool {
+    l.balance(puid, item_id) > 0u64
+}
+
+@deterministic
+priv fn EntitlementLedger.apply_op(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    op: LedgerOpKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    if tx_id.is_empty() || tx_id.len() > LEDGER_MAX_ID_BYTES
+        || puid.is_empty() || puid.len() > ONLINE_MAX_PUID_BYTES
+        || item_id.is_empty() || item_id.len() > LEDGER_MAX_ID_BYTES
+    {
+        fail net_fault("invalid_ledger_op", "tx_id, puid, and item_id must be non-empty and within bounds")
+    }
+    if op != .Revoke && quantity == 0u64 {
+        fail net_fault("invalid_quantity", "grant/consume quantity must be > 0")
+    }
+    if kind == .Durable && op == .Grant && quantity != 1u64 {
+        fail net_fault("invalid_quantity", "durable entitlement grant quantity must be 1")
+    }
+    if kind == .Durable && op == .Consume {
+        fail net_fault("durable_not_consumable", "durable entitlements cannot be consumed; use revoke")
+    }
+
+    // 1. Idempotency & anti-tamper replay guard on `tx_id`!
+    if l.tx_index.get_view(tx_id) is .Some(existing_idx) {
+        let e = l.entries[existing_idx]
+        if e.puid == puid
+            && e.item_id == item_id
+            && e.kind == kind
+            && e.op == op
+            && e.quantity == quantity
+        {
+            return LedgerReceipt {
+                seq: e.seq
+                tx_id: e.tx_id.clone()
+                idempotent_replay: true
+                new_quantity: l.balance(puid, item_id)
+                ledger_digest: l.ledger_digest.clone()
+            }
+        }
+        fail net_fault("tx_id_conflict", "tx_id '${tx_id}' already committed with different parameters")
+    }
+
+    // 2. Validate state transition against current inventory before mutating.
+    let cur_opt: Option<InventoryItem> = match l.inventories.get_view(puid) {
+        .Some(inv) => match inv.get_view(item_id) {
+            .Some(it) => .Some(InventoryItem {
+                item_id: it.item_id.clone()
+                kind: it.kind
+                quantity: it.quantity
+                revoked: it.revoked
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    if cur_opt is .Some(existing_item) {
+        if existing_item.kind != kind {
+            fail net_fault("kind_mismatch", "item '${item_id}' kind mismatch in inventory")
+        }
+    }
+
+    let next_qty: u64 = 0u64
+    let next_revoked = false
+    match op {
+        .Grant => {
+            match cur_opt {
+                .Some(cur) => {
+                    if kind == .Durable {
+                        if !cur.revoked && cur.quantity > 0u64 {
+                            fail net_fault("durable_already_owned", "durable entitlement '${item_id}' already owned")
+                        }
+                        next_qty = 1u64
+                        next_revoked = false
+                    } else {
+                        let base_q = if cur.revoked { 0u64 } else { cur.quantity }
+                        if base_q > 18446744073709551615u64 - quantity {
+                            fail net_fault("quantity_overflow", "consumable inventory quantity overflow")
+                        }
+                        next_qty = base_q + quantity
+                        next_revoked = false
+                    }
+                }
+                .None => {
+                    next_qty = quantity
+                    next_revoked = false
+                }
+            }
+        }
+        .Consume => {
+            let .Some(cur) = cur_opt else {
+                fail net_fault("insufficient_balance", "cannot consume unowned item '${item_id}'")
+            }
+            if cur.revoked || cur.quantity < quantity {
+                fail net_fault("insufficient_balance", "insufficient balance to consume '${item_id}'")
+            }
+            next_qty = cur.quantity - quantity
+            next_revoked = false
+        }
+        .Revoke => {
+            let .Some(_cur) = cur_opt else {
+                fail net_fault("not_owned", "cannot revoke unowned item '${item_id}'")
+            }
+            next_qty = 0u64
+            next_revoked = true
+        }
+    }
+
+    // 3. Commit atomically into inventory + append-only chained BLAKE3 ledger.
+    if !l.inventories.contains(puid) {
+        let _ = l.inventories.insert(puid.clone(), pe_codec.SortedMap.new<InventoryItem>())
+    }
+    let .Some(p_idx) = l.inventories.index_of(puid) else {
+        fail net_fault("internal_error", "inventory slot missing")
+    }
+    let new_item = InventoryItem {
+        item_id: item_id.clone()
+        kind
+        quantity: next_qty
+        revoked: next_revoked
+    }
+    l.inventories.with_val_mut_arg(p_idx, move new_item, |mut inv: pe_codec.SortedMap<InventoryItem>, move it: InventoryItem| {
+        let k = it.item_id.clone()
+        let _ = inv.insert(move k, move it)
+    })
+
+    let seq = l.entries.len() + 1u64
+    let next_dig = chain_entry_digest(l.ledger_digest, seq, tx_id, puid, item_id, kind, op, quantity, timestamp_ms)
+    let entry_idx = l.entries.len()
+    l.entries.push(LedgerEntry {
+        seq
+        tx_id: tx_id.clone()
+        puid: puid.clone()
+        item_id: item_id.clone()
+        kind
+        op
+        quantity
+        timestamp_ms
+        chain_digest: next_dig.clone()
+    })
+    let _ = l.tx_index.insert(tx_id.clone(), entry_idx)
+    l.ledger_digest = next_dig.clone()
+
+    LedgerReceipt {
+        seq
+        tx_id: tx_id.clone()
+        idempotent_replay: false
+        new_quantity: if next_revoked { 0u64 } else { next_qty }
+        ledger_digest: move next_dig
+    }
+}
+
+@deterministic
+pub fn EntitlementLedger.grant(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, kind, .Grant, quantity, timestamp_ms)?
+}
+
+@deterministic
+pub fn EntitlementLedger.consume(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    quantity: u64,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, .Consumable, .Consume, quantity, timestamp_ms)?
+}
+
+@deterministic
+pub fn EntitlementLedger.revoke(
+    mut l: EntitlementLedger,
+    tx_id: str,
+    puid: str,
+    item_id: str,
+    kind: EntitlementKind,
+    timestamp_ms: u64,
+) -> LedgerReceipt fails { NetworkError } {
+    l.apply_op(tx_id, puid, item_id, kind, .Revoke, 0u64, timestamp_ms)?
+}
+
+/// Recomputes the full chained BLAKE3 digest across all ledger entries to audit integrity.
+@deterministic
+pub fn EntitlementLedger.verify_chain_digest(l: EntitlementLedger) -> bool {
+    let acc = ledger_genesis_digest()
+    for i in 0u64..l.entries.len() {
+        let e = l.entries[i]
+        acc = chain_entry_digest(acc, e.seq, e.tx_id, e.puid, e.item_id, e.kind, e.op, e.quantity, e.timestamp_ms)
+        if acc != e.chain_digest { return false }
+    }
+    acc == l.ledger_digest
+}
+
+// ============================================================================
+// 6. Rollback-Safe `OnlineSubsystemState` & O(1) Zero-Cost Dormant `OnlineSubsystemSlot`
+// ============================================================================
+
+/// Complete EOS-equivalent Online Subsystem runtime state container.
+@derive(Eq)
+pub struct OnlineSubsystemState {
+    pub identity: IdentityGraph
+    pub tokens: TokenValidator
+    pub refresh: TokenRefreshMachine
+    pub matchmaking: MatchmakingQueue
+    pub social: SocialService
+    pub stats: StatsAchievementService
+    pub cloud_saves: CloudSaveService
+    pub anti_cheat: AntiCheatValidator
+    pub entitlements: EntitlementLedger
+}
+
+@deterministic
+pub fn OnlineSubsystemState.new(
+    seed: u32,
+    issuer: str,
+    audience: str,
+    signing_secret: str,
+    mm_config: MatchmakingConfig,
+) -> OnlineSubsystemState fails { NetworkError } {
+    OnlineSubsystemState {
+        identity: IdentityGraph.new(seed)
+        tokens: TokenValidator.new(issuer, audience, signing_secret)?
+        refresh: TokenRefreshMachine.new(issuer, audience, RefreshConfig.default())?
+        matchmaking: MatchmakingQueue.new(mm_config)?
+        social: SocialService.new()
+        stats: StatsAchievementService.new()
+        cloud_saves: CloudSaveService.new()
+        anti_cheat: AntiCheatValidator.new(AntiCheatConfig.default())
+        entitlements: EntitlementLedger.new()
+    }
+}
+
+/// Computes a canonical 64-char hex BLAKE3 state digest across all online subsystem domains.
+@deterministic
+pub fn OnlineSubsystemState.canonical_digest(st: OnlineSubsystemState) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe:eos-online:v1:")
+    h.update_str(st.identity.canonical_digest())
+    h.update_u64_le(st.tokens.seen_nonces.len())
+    h.update_u64_le(st.refresh.sessions.len())
+    h.update_u64_le(st.matchmaking.tickets.len())
+    h.update_u64_le(st.matchmaking.next_match_seq)
+    h.update_u64_le(st.social.friends.len())
+    h.update_u64_le(st.social.blocks.len())
+    h.update_u64_le(st.stats.players.len())
+    h.update_u64_le(st.cloud_saves.player_slots.len())
+    h.update_u64_le(st.anti_cheat.events.len())
+    h.update_str(st.entitlements.ledger_digest)
+    h.finish_hex()
+}
+
+/// Independent, O(1) zero-cost dormant, Copy-on-Write (`std.Cow`) rollback-safe holder
+/// for `OnlineSubsystemState`.
+///
+/// When dormant (`state == .None`):
+/// - **0 heap allocations**
+/// - **O(1) CPU** on every tick / check / snapshot query
+/// - **0 extra bytes** emitted into baseline network snapshots.
+///
+/// When mounted (`state == .Some(std.Cow<OnlineSubsystemState>)`):
+/// - Cloning for rollback snapshots is an **O(1) `std.Cow` refcount bump** (`shares() == true`).
+/// - First mutation via `with_mut` detaches cleanly via Copy-on-Write without affecting snapshots.
+@derive(Eq)
+pub struct OnlineSubsystemSlot {
+    pub state: Option<std.Cow<OnlineSubsystemState>> = .None
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.dormant() -> OnlineSubsystemSlot {
+    OnlineSubsystemSlot { state: .None }
+}
+
+@inline
+@deterministic
+pub fn OnlineSubsystemSlot.is_dormant(slot: OnlineSubsystemSlot) -> bool {
+    slot.state is .None
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.mount(mut slot: OnlineSubsystemSlot, move st: OnlineSubsystemState) {
+    slot.state = .Some(std.Cow.new(move st))
+}
+
+@deterministic
+pub fn OnlineSubsystemSlot.unmount(mut slot: OnlineSubsystemSlot) {
+    slot.state = .None
+}
+
+/// Returns true iff both slots share the same underlying `std.Cow` allocation (O(1) rollback copy).
+@deterministic
+pub fn OnlineSubsystemSlot.shares(a: OnlineSubsystemSlot, b: OnlineSubsystemSlot) -> bool {
+    match (a.state, b.state) {
+        (.Some(ca), .Some(cb)) => ca.shares(cb)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Runs a deterministic read-only query against the mounted state, returning `.None` in O(1) when dormant.
+@deterministic
+pub fn OnlineSubsystemSlot.digest_if_active(slot: OnlineSubsystemSlot) -> Option<str> {
+    let .Some(cow) = slot.state else { return .None }
+    let v: view OnlineSubsystemState = cow.view()
+    .Some(v.canonical_digest())
+}
+
+/// Mutates the mounted `OnlineSubsystemState` in place using `std.Cow.edit()` (detaching cleanly
+/// from any shared rollback snapshot). Returns `.None` in O(1) with 0 allocations when dormant!
+@deterministic
+pub fn OnlineSubsystemSlot.with_mut<R>(
+    mut slot: OnlineSubsystemSlot,
+    f: |mut OnlineSubsystemState| -> R from {},
+) -> Option<R> from {} {
+    if slot.state is .None { return .None }
+    if std.mem.replace(mut slot.state, Option<std.Cow<OnlineSubsystemState>>.None) is .Some(s_in) {
+        let cow = move s_in
+        let res = {
+            let own = cow.edit()
+            f(mut own[0u64])
+        }
+        slot.state = .Some(move cow)
+        return .Some(move res)
+    }
+    .None
+}
+
+/// O(1) dormant matchmaking step wrapper: immediately returns an empty `Vec` when dormant,
+/// otherwise syncs social blocks and steps matchmaking via `std.Cow.edit()`.
+@deterministic
+pub fn OnlineSubsystemSlot.step_matchmaking_if_active(
+    mut slot: OnlineSubsystemSlot,
+    now_ms: u64,
+) -> Vec<MatchAssignment> {
+    if slot.state is .None { return Vec.new<MatchAssignment>() }
+    let res = slot.with_mut(|mut st: OnlineSubsystemState| -> Vec<MatchAssignment> {
+        if st.matchmaking.is_empty() { return Vec.new<MatchAssignment>() }
+        st.social.sync_blocks_to_queue(mut st.matchmaking)
+        st.matchmaking.step(now_ms)
+    })
+    match res {
+        .Some(v) => move v
+        .None => Vec.new<MatchAssignment>()
+    }
+}

@@ -1,0 +1,1533 @@
+/// Wave W16-1: EOS-Equivalent Online Identity, Cross-Play Account Linking,
+/// Hardened HS256 JWT Session Token Validation, Replay Protection, Rate-Limited
+/// Token Refresh State Machine, and RBAC Permission Scopes.
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+// ============================================================================
+// 1. Constants & Strict Adversarial Bounds
+// ============================================================================
+
+pub const ONLINE_MAX_EXT_ID_BYTES: u64       = 128u64
+pub const ONLINE_MAX_DISPLAY_NAME_BYTES: u64 = 64u64
+pub const ONLINE_MAX_PUID_BYTES: u64         = 96u64
+pub const ONLINE_MAX_LINKED_ACCOUNTS: u64    = 16u64
+pub const ONLINE_MAX_JWT_BYTES: u64          = 8192u64
+pub const ONLINE_MAX_JWT_SEG_BYTES: u64      = 4096u64
+pub const ONLINE_MAX_CLAIM_STR_BYTES: u64    = 256u64
+pub const ONLINE_MAX_NONCE_BYTES: u64        = 128u64
+pub const ONLINE_DEFAULT_NONCE_CACHE: u64    = 8192u64
+pub const ONLINE_MIN_HMAC_SECRET_BYTES: u64  = 8u64
+pub const ONLINE_MAX_HMAC_SECRET_BYTES: u64  = 512u64
+pub const ONLINE_DEFAULT_CLOCK_SKEW_MS: u64  = 5_000u64
+
+// ============================================================================
+// 2. RBAC Permission Scopes & Roles
+// ============================================================================
+
+pub const SCOPE_NONE: u32               = 0u32
+pub const SCOPE_PLAY: u32               = 1u32 << 0u32
+pub const SCOPE_MATCHMAKING: u32        = 1u32 << 1u32
+pub const SCOPE_FRIENDS: u32            = 1u32 << 2u32
+pub const SCOPE_CLOUD_SAVE_READ: u32    = 1u32 << 3u32
+pub const SCOPE_CLOUD_SAVE_WRITE: u32   = 1u32 << 4u32
+pub const SCOPE_STATS_WRITE: u32        = 1u32 << 5u32
+pub const SCOPE_ENTITLEMENTS_READ: u32  = 1u32 << 6u32
+pub const SCOPE_ENTITLEMENTS_GRANT: u32 = 1u32 << 7u32
+pub const SCOPE_MODERATOR: u32          = 1u32 << 8u32
+pub const SCOPE_DEDICATED_SERVER: u32   = 1u32 << 9u32
+pub const SCOPE_ADMIN: u32              = 1u32 << 10u32
+pub const SCOPE_ALL_VALID_MASK: u32     = (1u32 << 11u32) - 1u32
+
+/// Predefined RBAC role templates mapping deterministically to permission bitmasks.
+@derive(Copy, Eq, Show)
+pub enum RoleKind {
+    Guest
+    Player
+    TrustedServer
+    Moderator
+    Admin
+}
+
+@deterministic
+pub fn RoleKind.default_scopes(r: RoleKind) -> u32 {
+    match r {
+        .Guest => SCOPE_PLAY
+        .Player => SCOPE_PLAY
+            | SCOPE_MATCHMAKING
+            | SCOPE_FRIENDS
+            | SCOPE_CLOUD_SAVE_READ
+            | SCOPE_CLOUD_SAVE_WRITE
+            | SCOPE_ENTITLEMENTS_READ
+        .TrustedServer => SCOPE_PLAY
+            | SCOPE_MATCHMAKING
+            | SCOPE_STATS_WRITE
+            | SCOPE_ENTITLEMENTS_READ
+            | SCOPE_ENTITLEMENTS_GRANT
+            | SCOPE_DEDICATED_SERVER
+        .Moderator => SCOPE_PLAY
+            | SCOPE_MATCHMAKING
+            | SCOPE_FRIENDS
+            | SCOPE_CLOUD_SAVE_READ
+            | SCOPE_ENTITLEMENTS_READ
+            | SCOPE_MODERATOR
+        .Admin => SCOPE_ALL_VALID_MASK
+    }
+}
+
+/// Checks whether `granted` contains all bits required by `required` (no implicit wildcards).
+@inline
+@deterministic
+pub fn scopes_allow(granted: u32, required: u32) -> bool {
+    if (required & (SCOPE_ALL_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return false
+    }
+    (granted & required) == required
+}
+
+/// Formats a permission scope bitmask into a canonical space-separated scope string.
+@deterministic
+pub fn format_scopes(mask: u32) -> str {
+    let out = Vec.new<u8>()
+    let pairs: [(u32, str); 11] = [
+        (SCOPE_PLAY, "play"),
+        (SCOPE_MATCHMAKING, "matchmaking"),
+        (SCOPE_FRIENDS, "friends"),
+        (SCOPE_CLOUD_SAVE_READ, "cloud_save:read"),
+        (SCOPE_CLOUD_SAVE_WRITE, "cloud_save:write"),
+        (SCOPE_STATS_WRITE, "stats:write"),
+        (SCOPE_ENTITLEMENTS_READ, "entitlements:read"),
+        (SCOPE_ENTITLEMENTS_GRANT, "entitlements:grant"),
+        (SCOPE_MODERATOR, "moderator"),
+        (SCOPE_DEDICATED_SERVER, "dedicated_server"),
+        (SCOPE_ADMIN, "admin"),
+    ]
+    let first = true
+    for i in 0u64..11u64 {
+        let (bit, name) = pairs[i]
+        if (mask & bit) != 0u32 {
+            if !first { out.push(32u8) }
+            first = false
+            let nb: [u8] = name
+            push_bytes(mut out, nb)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses a space-separated RBAC scope list, rejecting any unknown or malformed scope token.
+@deterministic
+pub fn parse_scopes(raw: str) -> u32 fails { NetworkError } {
+    let b: [u8] = raw
+    if b.len() > ONLINE_MAX_CLAIM_STR_BYTES {
+        fail net_fault("invalid_scope", "scope string exceeds length limit")
+    }
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && b[i] == 32u8 { i += 1u64 }
+        if i >= b.len() { break }
+        let start = i
+        while i < b.len() && b[i] != 32u8 { i += 1u64 }
+        let tok = str_slice_range(raw, start, i)
+        if tok == "play" { mask = mask | SCOPE_PLAY }
+        else if tok == "matchmaking" { mask = mask | SCOPE_MATCHMAKING }
+        else if tok == "friends" { mask = mask | SCOPE_FRIENDS }
+        else if tok == "cloud_save:read" { mask = mask | SCOPE_CLOUD_SAVE_READ }
+        else if tok == "cloud_save:write" { mask = mask | SCOPE_CLOUD_SAVE_WRITE }
+        else if tok == "stats:write" { mask = mask | SCOPE_STATS_WRITE }
+        else if tok == "entitlements:read" { mask = mask | SCOPE_ENTITLEMENTS_READ }
+        else if tok == "entitlements:grant" { mask = mask | SCOPE_ENTITLEMENTS_GRANT }
+        else if tok == "moderator" { mask = mask | SCOPE_MODERATOR }
+        else if tok == "dedicated_server" { mask = mask | SCOPE_DEDICATED_SERVER }
+        else if tok == "admin" { mask = mask | SCOPE_ADMIN }
+        else {
+            fail net_fault("invalid_scope", "unknown RBAC permission scope '${tok}'")
+        }
+    }
+    mask
+}
+
+// ============================================================================
+// 3. Multi-Provider Identity (`PlatformKind` & `AccountId`)
+// ============================================================================
+
+/// Supported identity providers for EOS-equivalent cross-play authentication.
+@derive(Copy, Eq, Show)
+pub enum PlatformKind {
+    Native
+    Steam
+    Epic
+    PlayStation
+    Xbox
+    Nintendo
+    Apple
+    Google
+    WebOAuth
+}
+
+@deterministic
+pub fn PlatformKind.as_str(p: PlatformKind) -> str {
+    match p {
+        .Native => "native"
+        .Steam => "steam"
+        .Epic => "epic"
+        .PlayStation => "playstation"
+        .Xbox => "xbox"
+        .Nintendo => "nintendo"
+        .Apple => "apple"
+        .Google => "google"
+        .WebOAuth => "weboauth"
+    }
+}
+
+@deterministic
+pub fn PlatformKind.to_u8(p: PlatformKind) -> u8 {
+    match p {
+        .Native => 0u8
+        .Steam => 1u8
+        .Epic => 2u8
+        .PlayStation => 3u8
+        .Xbox => 4u8
+        .Nintendo => 5u8
+        .Apple => 6u8
+        .Google => 7u8
+        .WebOAuth => 8u8
+    }
+}
+
+@deterministic
+pub fn PlatformKind.from_u8(v: u8) -> Option<PlatformKind> {
+    if v == 0u8 { return .Some(.Native) }
+    if v == 1u8 { return .Some(.Steam) }
+    if v == 2u8 { return .Some(.Epic) }
+    if v == 3u8 { return .Some(.PlayStation) }
+    if v == 4u8 { return .Some(.Xbox) }
+    if v == 5u8 { return .Some(.Nintendo) }
+    if v == 6u8 { return .Some(.Apple) }
+    if v == 7u8 { return .Some(.Google) }
+    if v == 8u8 { return .Some(.WebOAuth) }
+    .None
+}
+
+@deterministic
+pub fn PlatformKind.parse(raw: str) -> PlatformKind fails { NetworkError } {
+    let lower = online_ascii_lower(raw.trim())
+    if lower == "native" { return .Native }
+    if lower == "steam" { return .Steam }
+    if lower == "epic" { return .Epic }
+    if lower == "playstation" || lower == "psn" { return .PlayStation }
+    if lower == "xbox" || lower == "xbl" { return .Xbox }
+    if lower == "nintendo" || lower == "nsa" { return .Nintendo }
+    if lower == "apple" { return .Apple }
+    if lower == "google" { return .Google }
+    if lower == "weboauth" || lower == "web_oauth" || lower == "oauth" { return .WebOAuth }
+    fail net_fault("invalid_platform", "unsupported platform kind '${raw}'")
+}
+
+/// Canonical external platform account identifier.
+@derive(Eq, Show)
+pub struct AccountId {
+    pub platform: PlatformKind
+    pub external_id: str
+}
+
+@deterministic
+pub fn AccountId.new(platform: PlatformKind, external_id: str) -> AccountId fails { NetworkError } {
+    let acc = AccountId { platform, external_id: external_id.clone() }
+    acc.validate()?
+    acc
+}
+
+@deterministic
+pub fn AccountId.validate(a: AccountId) fails { NetworkError } {
+    let b: [u8] = a.external_id
+    if b.is_empty() || b.len() > ONLINE_MAX_EXT_ID_BYTES {
+        fail net_fault("invalid_account_id", "external_id must be 1..128 bytes")
+    }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        // Printable non-whitespace ASCII, excluding ':' (canonical delimiter), '"', and '\\'.
+        if c < 33u8 || c > 126u8 || c == 58u8 || c == 34u8 || c == 92u8 {
+            fail net_fault("invalid_account_id", "external_id contains forbidden character")
+        }
+    }
+}
+
+@deterministic
+pub fn AccountId.canonical_key(a: AccountId) -> str {
+    "${a.platform.as_str()}:${a.external_id}"
+}
+
+@deterministic
+pub fn AccountId.parse_canonical(raw: str) -> AccountId fails { NetworkError } {
+    let b: [u8] = raw
+    if b.len() < 3u64 || b.len() > ONLINE_MAX_EXT_ID_BYTES + 16u64 {
+        fail net_fault("invalid_account_id", "malformed canonical account key length")
+    }
+    let colon: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == 58u8 {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = colon else {
+        fail net_fault("invalid_account_id", "canonical account key missing ':' separator")
+    }
+    let plat_s = str_slice_range(raw, 0u64, idx)
+    let ext_s = str_slice_range(raw, idx + 1u64, b.len())
+    let plat = PlatformKind.parse(plat_s)?
+    AccountId.new(plat, ext_s)?
+}
+
+@deterministic
+pub fn AccountId.duplicate(a: AccountId) -> AccountId {
+    AccountId { platform: a.platform, external_id: a.external_id.clone() }
+}
+
+// ============================================================================
+// 4. Cross-Play Account Linking Graph (`IdentityGraph`)
+// ============================================================================
+
+/// Cross-play unified player profile keyed by canonical Product User ID (`puid`).
+@derive(Eq, Show)
+pub struct AccountProfile {
+    pub puid: str
+    pub display_name: str
+    pub linked: Vec<AccountId>
+    pub scopes: u32
+    pub created_at_ms: u64
+    pub updated_at_ms: u64
+    pub disabled: bool
+}
+
+@deterministic
+pub fn AccountProfile.duplicate(p: AccountProfile) -> AccountProfile {
+    let linked = Vec.with_capacity<AccountId>(p.linked.len())
+    for i in 0u64..p.linked.len() {
+        linked.push(p.linked[i].duplicate())
+    }
+    AccountProfile {
+        puid: p.puid.clone()
+        display_name: p.display_name.clone()
+        linked: move linked
+        scopes: p.scopes
+        created_at_ms: p.created_at_ms
+        updated_at_ms: p.updated_at_ms
+        disabled: p.disabled
+    }
+}
+
+/// Deterministic cross-play identity linking graph mapping multiple platform accounts
+/// (Steam, Epic, PlayStation, Xbox, Nintendo, Apple, Google, WebOAuth, Native) onto
+/// unified Product User IDs (`puid`) with hijack prevention and merge tracking.
+@derive(Eq)
+pub struct IdentityGraph {
+    pub seed: u32
+    pub next_seq: u64
+    pub profiles: pe_codec.SortedMap<AccountProfile>
+    pub account_to_puid: pe_codec.SortedMap<str>
+    pub merged_aliases: pe_codec.SortedMap<str>
+}
+
+@deterministic
+pub fn IdentityGraph.new(seed: u32) -> IdentityGraph {
+    IdentityGraph {
+        seed
+        next_seq: 1u64
+        profiles: pe_codec.SortedMap.new<AccountProfile>()
+        account_to_puid: pe_codec.SortedMap.new<str>()
+        merged_aliases: pe_codec.SortedMap.new<str>()
+    }
+}
+
+@deterministic
+pub fn IdentityGraph.is_empty(g: IdentityGraph) -> bool {
+    g.profiles.is_empty()
+}
+
+@deterministic
+priv fn validate_display_name(name: str) -> str fails { NetworkError } {
+    let trimmed = name.trim()
+    let b: [u8] = trimmed
+    if b.is_empty() || b.len() > ONLINE_MAX_DISPLAY_NAME_BYTES {
+        fail net_fault("invalid_display_name", "display_name must be 1..64 bytes")
+    }
+    for i in 0u64..b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            fail net_fault("invalid_display_name", "display_name contains control character")
+        }
+    }
+    trimmed
+}
+
+@deterministic
+priv fn derive_puid(seed: u32, seq: u64, key: str) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe:puid:v1:")
+    h.update_u32_le(seed)
+    h.update_u64_le(seq)
+    h.update_str(key)
+    let hex = h.finish_hex()
+    "puid_${str_slice_range(hex, 0u64, 16u64)}"
+}
+
+/// Resolves any merged legacy PUID alias to its active canonical PUID (bounded hops).
+@deterministic
+pub fn IdentityGraph.resolve_canonical_puid(g: IdentityGraph, puid: str) -> str {
+    let cur = puid.clone()
+    for _ in 0u64..16u64 {
+        let .Some(next) = g.merged_aliases.get_view(cur) else {
+            return cur
+        }
+        cur = next.to_owned()
+    }
+    cur
+}
+
+/// Looks up the canonical PUID linked to `account`, if registered.
+@deterministic
+pub fn IdentityGraph.resolve_puid(g: IdentityGraph, account: AccountId) -> Option<str> {
+    let key = account.canonical_key()
+    let .Some(raw_puid) = g.account_to_puid.get_view(key) else {
+        return .None
+    }
+    .Some(g.resolve_canonical_puid(raw_puid.to_owned()))
+}
+
+/// Registers a new cross-play profile for `account`, or returns the existing canonical PUID.
+@deterministic
+pub fn IdentityGraph.register_or_get(
+    mut g: IdentityGraph,
+    account: AccountId,
+    display_name: str,
+    now_ms: u64,
+) -> str fails { NetworkError } {
+    account.validate()?
+    let key = account.canonical_key()
+    if g.account_to_puid.get_view(key) is .Some(existing) {
+        return g.resolve_canonical_puid(existing.to_owned())
+    }
+    let clean_name = validate_display_name(display_name)?
+    let puid = derive_puid(g.seed, g.next_seq, key)
+    g.next_seq += 1u64
+    let linked = Vec.with_capacity<AccountId>(1u64)
+    linked.push(account.duplicate())
+    let prof = AccountProfile {
+        puid: puid.clone()
+        display_name: move clean_name
+        linked: move linked
+        scopes: RoleKind.Player.default_scopes()
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+        disabled: false
+    }
+    let _ = g.profiles.insert(puid.clone(), move prof)
+    let _ = g.account_to_puid.insert(move key, puid.clone())
+    puid
+}
+
+/// Links a secondary platform account to an existing PUID.
+/// Enforces anti-hijack ownership check (account cannot belong to another PUID)
+/// and at most one credential per `PlatformKind` per PUID.
+@deterministic
+pub fn IdentityGraph.link_account(
+    mut g: IdentityGraph,
+    puid: str,
+    secondary: AccountId,
+    now_ms: u64,
+) fails { NetworkError } {
+    secondary.validate()?
+    let canon_puid = g.resolve_canonical_puid(puid)
+    let .Some(prof_idx) = g.profiles.index_of(canon_puid) else {
+        fail net_fault("unknown_puid", "target PUID does not exist")
+    }
+    let sec_key = secondary.canonical_key()
+    if g.account_to_puid.get_view(sec_key) is .Some(owner) {
+        let owner_canon = g.resolve_canonical_puid(owner.to_owned())
+        if owner_canon == canon_puid {
+            // Idempotent re-link of same account to same PUID.
+            return
+        }
+        fail net_fault("account_already_linked", "platform account is already linked to another PUID")
+    }
+    // Check platform uniqueness & max linked cap before mutating.
+    let .Some(existing_v) = g.profiles.val_at_view(prof_idx) else {
+        fail net_fault("unknown_puid", "target PUID disappeared")
+    }
+    if existing_v.disabled {
+        fail net_fault("account_disabled", "cannot link credentials to a disabled PUID")
+    }
+    if existing_v.linked.len() >= ONLINE_MAX_LINKED_ACCOUNTS {
+        fail net_fault("link_limit", "maximum linked accounts reached")
+    }
+    for i in 0u64..existing_v.linked.len() {
+        if existing_v.linked[i].platform == secondary.platform {
+            fail net_fault("platform_already_linked", "PUID already has a linked account on this platform")
+        }
+    }
+    let sec_copy = secondary.duplicate()
+    g.profiles.with_val_mut_arg(prof_idx, move sec_copy, |mut prof: AccountProfile, move acc: AccountId| {
+        prof.linked.push(move acc)
+        // Maintain canonical sorted order by platform byte then external_id.
+        let n = prof.linked.len()
+        let j = n - 1u64
+        while j > 0u64 {
+            let prev_k = prof.linked[j - 1u64].canonical_key()
+            let cur_k = prof.linked[j].canonical_key()
+            if pe_codec.cmp_str_bytes(prev_k, cur_k) is .Greater {
+                prof.linked.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        prof.updated_at_ms = now_ms
+    })
+    let _ = g.account_to_puid.insert(move sec_key, canon_puid)
+}
+
+/// Unlinks a platform credential from `puid`, refusing to orphan the last credential.
+@deterministic
+pub fn IdentityGraph.unlink_account(
+    mut g: IdentityGraph,
+    puid: str,
+    account: AccountId,
+    now_ms: u64,
+) fails { NetworkError } {
+    account.validate()?
+    let canon_puid = g.resolve_canonical_puid(puid)
+    let .Some(prof_idx) = g.profiles.index_of(canon_puid) else {
+        fail net_fault("unknown_puid", "target PUID does not exist")
+    }
+    let key = account.canonical_key()
+    let .Some(owner) = g.account_to_puid.get_view(key) else {
+        fail net_fault("not_linked", "account is not linked")
+    }
+    if g.resolve_canonical_puid(owner.to_owned()) != canon_puid {
+        fail net_fault("not_linked", "account belongs to a different PUID")
+    }
+    let .Some(pv) = g.profiles.val_at_view(prof_idx) else {
+        fail net_fault("unknown_puid", "target PUID disappeared")
+    }
+    if pv.linked.len() <= 1u64 {
+        fail net_fault("cannot_orphan", "cannot unlink the last platform credential from a PUID")
+    }
+    let key_copy = key.clone()
+    g.profiles.with_val_mut_arg(prof_idx, move key_copy, |mut prof: AccountProfile, move target_key: str| {
+        let kept = Vec.with_capacity<AccountId>(prof.linked.len() - 1u64)
+        for i in 0u64..prof.linked.len() {
+            if prof.linked[i].canonical_key() != target_key {
+                kept.push(prof.linked[i].duplicate())
+            }
+        }
+        prof.linked = move kept
+        prof.updated_at_ms = now_ms
+    })
+    let _ = g.account_to_puid.remove(key)
+}
+
+/// Atomically merges `source_puid` into `target_puid`, moving all linked credentials and
+/// recording an alias redirect. Rejects self-merge and platform collisions.
+@deterministic
+pub fn IdentityGraph.merge_puids(
+    mut g: IdentityGraph,
+    target_puid: str,
+    source_puid: str,
+    now_ms: u64,
+) fails { NetworkError } {
+    let dst = g.resolve_canonical_puid(target_puid)
+    let src = g.resolve_canonical_puid(source_puid)
+    if dst == src {
+        fail net_fault("self_merge", "cannot merge a PUID into itself")
+    }
+    let .Some(dst_idx) = g.profiles.index_of(dst) else {
+        fail net_fault("unknown_puid", "target PUID does not exist")
+    }
+    let .Some(src_idx) = g.profiles.index_of(src) else {
+        fail net_fault("unknown_puid", "source PUID does not exist")
+    }
+    let .Some(dst_v) = g.profiles.val_at_view(dst_idx) else {
+        fail net_fault("unknown_puid", "target PUID missing")
+    }
+    let .Some(src_v) = g.profiles.val_at_view(src_idx) else {
+        fail net_fault("unknown_puid", "source PUID missing")
+    }
+    if dst_v.disabled || src_v.disabled {
+        fail net_fault("account_disabled", "cannot merge disabled PUIDs")
+    }
+    if dst_v.linked.len() + src_v.linked.len() > ONLINE_MAX_LINKED_ACCOUNTS {
+        fail net_fault("link_limit", "merged account would exceed linked credential cap")
+    }
+    // Check platform uniqueness before mutating anything.
+    for i in 0u64..src_v.linked.len() {
+        let sp = src_v.linked[i].platform
+        for j in 0u64..dst_v.linked.len() {
+            if dst_v.linked[j].platform == sp {
+                fail net_fault("platform_conflict", "both PUIDs already have credentials on platform '${sp.as_str()}'")
+            }
+        }
+    }
+    // Extract source linked list and union scopes cleanly.
+    let moved = Vec.with_capacity<AccountId>(src_v.linked.len())
+    for i in 0u64..src_v.linked.len() {
+        moved.push(src_v.linked[i].duplicate())
+    }
+    let src_scopes = src_v.scopes
+    // Re-point every source account key to `dst`.
+    for i in 0u64..moved.len() {
+        let _ = g.account_to_puid.insert(moved[i].canonical_key(), dst.clone())
+    }
+    // Append moved credentials into target profile in sorted canonical order.
+    let dst_idx2 = match g.profiles.index_of(dst) {
+        .Some(idx) => idx
+        .None => fail net_fault("unknown_puid", "target PUID missing")
+    }
+    g.profiles.with_val_mut_arg(dst_idx2, move moved, |mut prof: AccountProfile, move incoming: Vec<AccountId>| {
+        for i in 0u64..incoming.len() {
+            prof.linked.push(incoming[i].duplicate())
+        }
+        // Deterministic insertion sort by canonical_key.
+        let n = prof.linked.len()
+        let a: u64 = 1u64
+        while a < n {
+            let b = a
+            while b > 0u64 && pe_codec.cmp_str_bytes(prof.linked[b - 1u64].canonical_key(), prof.linked[b].canonical_key()) is .Greater {
+                prof.linked.swap(b - 1u64, b)
+                b -= 1u64
+            }
+            a += 1u64
+        }
+        prof.scopes = prof.scopes | src_scopes
+        prof.updated_at_ms = now_ms
+    })
+    let _ = g.profiles.remove(src)
+    let _ = g.merged_aliases.insert(src, dst)
+}
+
+@deterministic
+pub fn IdentityGraph.set_scopes(mut g: IdentityGraph, puid: str, scopes: u32, now_ms: u64) fails { NetworkError } {
+    if (scopes & (SCOPE_ALL_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail net_fault("invalid_scope", "unknown scope bits set")
+    }
+    let canon = g.resolve_canonical_puid(puid)
+    let .Some(idx) = g.profiles.index_of(canon) else {
+        fail net_fault("unknown_puid", "PUID does not exist")
+    }
+    g.profiles.with_val_mut(idx, |mut p: AccountProfile| {
+        p.scopes = scopes
+        p.updated_at_ms = now_ms
+    })
+}
+
+@deterministic
+pub fn IdentityGraph.grant_scope(mut g: IdentityGraph, puid: str, scope_bits: u32, now_ms: u64) fails { NetworkError } {
+    if (scope_bits & (SCOPE_ALL_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail net_fault("invalid_scope", "unknown scope bits set")
+    }
+    let canon = g.resolve_canonical_puid(puid)
+    let .Some(idx) = g.profiles.index_of(canon) else {
+        fail net_fault("unknown_puid", "PUID does not exist")
+    }
+    g.profiles.with_val_mut(idx, |mut p: AccountProfile| {
+        p.scopes = p.scopes | scope_bits
+        p.updated_at_ms = now_ms
+    })
+}
+
+@deterministic
+pub fn IdentityGraph.revoke_scope(mut g: IdentityGraph, puid: str, scope_bits: u32, now_ms: u64) fails { NetworkError } {
+    let canon = g.resolve_canonical_puid(puid)
+    let .Some(idx) = g.profiles.index_of(canon) else {
+        fail net_fault("unknown_puid", "PUID does not exist")
+    }
+    g.profiles.with_val_mut(idx, |mut p: AccountProfile| {
+        p.scopes = p.scopes & (scope_bits ^ 0xFFFF_FFFFu32)
+        p.updated_at_ms = now_ms
+    })
+}
+
+@deterministic
+pub fn IdentityGraph.set_disabled(mut g: IdentityGraph, puid: str, disabled: bool, now_ms: u64) fails { NetworkError } {
+    let canon = g.resolve_canonical_puid(puid)
+    let .Some(idx) = g.profiles.index_of(canon) else {
+        fail net_fault("unknown_puid", "PUID does not exist")
+    }
+    g.profiles.with_val_mut(idx, |mut p: AccountProfile| {
+        p.disabled = disabled
+        p.updated_at_ms = now_ms
+    })
+}
+
+@deterministic
+pub fn IdentityGraph.profile_view(g: IdentityGraph, puid: str) -> Option<view AccountProfile> {
+    let canon = g.resolve_canonical_puid(puid)
+    g.profiles.get_view(canon)
+}
+
+@deterministic
+pub fn IdentityGraph.linked_accounts(g: IdentityGraph, puid: str) -> Vec<AccountId> {
+    let canon = g.resolve_canonical_puid(puid)
+    let .Some(pv) = g.profiles.get_view(canon) else {
+        return Vec.new<AccountId>()
+    }
+    let out = Vec.with_capacity<AccountId>(pv.linked.len())
+    for i in 0u64..pv.linked.len() {
+        out.push(pv.linked[i].duplicate())
+    }
+    out
+}
+
+/// Canonical 64-char hex BLAKE3 digest of the entire `IdentityGraph`.
+@deterministic
+pub fn IdentityGraph.canonical_digest(g: IdentityGraph) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("pe:idgraph:v1:")
+    h.update_u32_le(g.seed)
+    h.update_u64_le(g.next_seq)
+    h.update_u64_le(g.profiles.len())
+    for i in 0u64..g.profiles.len() {
+        if g.profiles.val_at_view(i) is .Some(p) {
+            h.update_str(p.puid)
+            h.update_str("|")
+            h.update_str(p.display_name)
+            h.update_u32_le(p.scopes)
+            h.update_u64_le(p.created_at_ms)
+            h.update_u64_le(p.updated_at_ms)
+            h.update_u32_le(if p.disabled { 1u32 } else { 0u32 })
+            h.update_u64_le(p.linked.len())
+            for j in 0u64..p.linked.len() {
+                h.update_str(p.linked[j].canonical_key())
+                h.update_str(";")
+            }
+        }
+    }
+    h.update_u64_le(g.merged_aliases.len())
+    for i in 0u64..g.merged_aliases.len() {
+        if g.merged_aliases.key_at(i) is .Some(k) && g.merged_aliases.val_at_view(i) is .Some(v) {
+            h.update_str(k.to_owned())
+            h.update_str("->")
+            h.update_str(v.to_owned())
+        }
+    }
+    h.finish_hex()
+}
+
+// ============================================================================
+// 5. Pure-Venom RFC 2104 Raw HMAC-SHA256 & Strict HS256 JWT Session Tokens
+// ============================================================================
+
+/// Standard RFC 2104 HMAC-SHA256 returning the raw 32-byte authentication tag.
+@deterministic
+pub fn hmac_sha256_raw(key: [u8], message: [u8]) -> [u8; 32] {
+    let k: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh = pe_codec.sha256_bytes(key)
+        for i in 0u64..32u64 { k[i] = kh[i] }
+    } else {
+        for i in 0u64..key.len() { k[i] = key[i] }
+    }
+    let ipad: [u8; 64] = [0x36u8; 64]
+    let opad: [u8; 64] = [0x5Cu8; 64]
+    for i in 0u64..64u64 {
+        ipad[i] = ipad[i] ^ k[i]
+        opad[i] = opad[i] ^ k[i]
+    }
+    let inner = pe_codec.Sha256Hasher.new()
+    inner.update(ipad)
+    inner.update(message)
+    let ih = inner.finish_bytes()
+
+    let outer = pe_codec.Sha256Hasher.new()
+    outer.update(opad)
+    outer.update(ih)
+    outer.finish_bytes()
+}
+
+/// Verified claims payload of an HS256 signed online session JWT.
+@derive(Eq, Show)
+pub struct SessionClaims {
+    pub sub: str
+    pub platform: PlatformKind
+    pub external_id: str
+    pub iss: str
+    pub aud: str
+    pub iat_ms: u64
+    pub nbf_ms: u64
+    pub exp_ms: u64
+    pub jti: str
+    pub scopes: u32
+    pub session_gen: u32
+}
+
+@deterministic
+pub fn SessionClaims.duplicate(c: SessionClaims) -> SessionClaims {
+    SessionClaims {
+        sub: c.sub.clone()
+        platform: c.platform
+        external_id: c.external_id.clone()
+        iss: c.iss.clone()
+        aud: c.aud.clone()
+        iat_ms: c.iat_ms
+        nbf_ms: c.nbf_ms
+        exp_ms: c.exp_ms
+        jti: c.jti.clone()
+        scopes: c.scopes
+        session_gen: c.session_gen
+    }
+}
+
+@deterministic
+pub fn SessionClaims.has_scopes(c: SessionClaims, required: u32) -> bool {
+    scopes_allow(c.scopes, required)
+}
+
+@deterministic
+pub fn SessionClaims.require_scopes(c: SessionClaims, required: u32) fails { NetworkError } {
+    if !scopes_allow(c.scopes, required) {
+        fail net_fault("forbidden_scope", "session token lacks required RBAC permission scope")
+    }
+}
+
+@deterministic
+priv fn validate_claim_str(s: str, max_len: u64, field: str) fails { NetworkError } {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > max_len {
+        fail net_fault("invalid_claims", "JWT claim '${field}' has invalid length")
+    }
+    for i in 0u64..b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 {
+            fail net_fault("invalid_claims", "JWT claim '${field}' contains control byte")
+        }
+    }
+}
+
+@deterministic
+priv fn validate_hmac_secret(secret: str) fails { NetworkError } {
+    let b: [u8] = secret
+    if b.len() < ONLINE_MIN_HMAC_SECRET_BYTES || b.len() > ONLINE_MAX_HMAC_SECRET_BYTES {
+        fail net_fault("invalid_secret", "HMAC signing secret must be 8..512 bytes")
+    }
+}
+
+@deterministic
+priv fn online_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@deterministic
+priv fn online_parse_u64_strict(raw: str) -> u64 fails { NetworkError } {
+    let b: [u8] = raw
+    if b.is_empty() || b.len() > 20u64 {
+        fail net_fault("invalid_number", "expected unsigned 64-bit integer")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            fail net_fault("invalid_number", "non-digit in unsigned integer")
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            fail net_fault("invalid_number", "unsigned 64-bit integer overflow")
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+@deterministic
+priv fn online_push_u64_dec(mut out: Vec<u8>, v_in: u64) {
+    if v_in == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = v_in
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(digits[n])
+    }
+}
+
+/// Mints a deterministic RFC 7519 HS256 JWT signed with `secret` and optional `kid`.
+@deterministic
+pub fn mint_session_jwt(claims: SessionClaims, secret: str, kid: Option<str>) -> str fails { NetworkError } {
+    validate_hmac_secret(secret)?
+    validate_claim_str(claims.sub, ONLINE_MAX_PUID_BYTES, "sub")?
+    validate_claim_str(claims.iss, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(claims.aud, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    validate_claim_str(claims.jti, ONLINE_MAX_NONCE_BYTES, "jti")?
+    let acc = AccountId { platform: claims.platform, external_id: claims.external_id.clone() }
+    acc.validate()?
+    if claims.exp_ms <= claims.iat_ms {
+        fail net_fault("invalid_claims", "JWT exp_ms must exceed iat_ms")
+    }
+    if claims.nbf_ms > claims.exp_ms {
+        fail net_fault("invalid_claims", "JWT nbf_ms cannot exceed exp_ms")
+    }
+    if (claims.scopes & (SCOPE_ALL_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail net_fault("invalid_scope", "unknown scope bits in JWT claims")
+    }
+
+    // Build canonical header JSON
+    let hdr = Vec.with_capacity<u8>(64u64)
+    push_bytes(mut hdr, b"{\"alg\":\"HS256\",\"typ\":\"JWT\"")
+    if kid is .Some(k) {
+        validate_claim_str(k, 64u64, "kid")?
+        push_bytes(mut hdr, b",\"kid\":")
+        append_json_escaped_str(mut hdr, k)
+    }
+    hdr.push(125u8)
+
+    // Build canonical payload JSON
+    let pay = Vec.with_capacity<u8>(256u64)
+    push_bytes(mut pay, b"{\"sub\":")
+    append_json_escaped_str(mut pay, claims.sub)
+    push_bytes(mut pay, b",\"platform\":")
+    append_json_escaped_str(mut pay, claims.platform.as_str())
+    push_bytes(mut pay, b",\"ext_id\":")
+    append_json_escaped_str(mut pay, claims.external_id)
+    push_bytes(mut pay, b",\"iss\":")
+    append_json_escaped_str(mut pay, claims.iss)
+    push_bytes(mut pay, b",\"aud\":")
+    append_json_escaped_str(mut pay, claims.aud)
+    push_bytes(mut pay, b",\"iat\":")
+    online_push_u64_dec(mut pay, claims.iat_ms)
+    push_bytes(mut pay, b",\"nbf\":")
+    online_push_u64_dec(mut pay, claims.nbf_ms)
+    push_bytes(mut pay, b",\"exp\":")
+    online_push_u64_dec(mut pay, claims.exp_ms)
+    push_bytes(mut pay, b",\"jti\":")
+    append_json_escaped_str(mut pay, claims.jti)
+    push_bytes(mut pay, b",\"scope\":")
+    append_json_escaped_str(mut pay, format_scopes(claims.scopes))
+    push_bytes(mut pay, b",\"gen\":")
+    online_push_u64_dec(mut pay, claims.session_gen.to_u64())
+    pay.push(125u8)
+
+    let h_b64 = pe_codec.base64_url_encode(hdr.view_of())
+    let p_b64 = pe_codec.base64_url_encode(pay.view_of())
+    let signing_input = "${h_b64}.${p_b64}"
+    let kb: [u8] = secret
+    let mb: [u8] = signing_input
+    let mac = hmac_sha256_raw(kb, mb)
+    let s_b64 = pe_codec.base64_url_encode(mac)
+    "${signing_input}.${s_b64}"
+}
+
+/// Stateful, replay-hardened HS256 JWT validator supporting key rotation (`kid`),
+/// audience/issuer binding, expiry/nbf checks, subject revocation, and bounded nonce tracking.
+@derive(Eq)
+pub struct TokenValidator {
+    pub expected_issuer: str
+    pub expected_audience: str
+    pub clock_skew_ms: u64
+    pub keys: pe_codec.SortedMap<str>
+    pub revoked_before_ms: pe_codec.SortedMap<u64>
+    pub seen_nonces: pe_codec.SortedMap<u64>
+    pub max_nonce_cache: u64
+}
+
+@deterministic
+pub fn TokenValidator.new(issuer: str, audience: str, default_secret: str) -> TokenValidator fails { NetworkError } {
+    validate_claim_str(issuer, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(audience, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    validate_hmac_secret(default_secret)?
+    let keys = pe_codec.SortedMap.new<str>()
+    let _ = keys.insert("default", default_secret.clone())
+    TokenValidator {
+        expected_issuer: issuer.clone()
+        expected_audience: audience.clone()
+        clock_skew_ms: ONLINE_DEFAULT_CLOCK_SKEW_MS
+        keys: move keys
+        revoked_before_ms: pe_codec.SortedMap.new<u64>()
+        seen_nonces: pe_codec.SortedMap.new<u64>()
+        max_nonce_cache: ONLINE_DEFAULT_NONCE_CACHE
+    }
+}
+
+@deterministic
+pub fn TokenValidator.add_key(mut v: TokenValidator, kid: str, secret: str) fails { NetworkError } {
+    validate_claim_str(kid, 64u64, "kid")?
+    validate_hmac_secret(secret)?
+    let _ = v.keys.insert(kid.clone(), secret.clone())
+}
+
+@deterministic
+pub fn TokenValidator.remove_key(mut v: TokenValidator, kid: str) -> bool {
+    v.keys.remove(kid) is .Some(_)
+}
+
+/// Revokes all tokens for `puid` issued at or before `cutoff_ms`.
+@deterministic
+pub fn TokenValidator.revoke_subject_before(mut v: TokenValidator, puid: str, cutoff_ms: u64) {
+    let prev = match v.revoked_before_ms.get_view(puid) {
+        .Some(t) => t
+        .None => 0u64
+    }
+    let next = u64_max(prev, cutoff_ms)
+    let _ = v.revoked_before_ms.insert(puid.clone(), next)
+}
+
+/// Deterministically prunes expired nonces from the replay guard cache.
+@deterministic
+pub fn TokenValidator.prune_expired_nonces(mut v: TokenValidator, now_ms: u64) -> u64 {
+    if v.seen_nonces.is_empty() { return 0u64 }
+    let removed: u64 = 0u64
+    let fresh = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..v.seen_nonces.len() {
+        if v.seen_nonces.key_at(i) is .Some(k) && v.seen_nonces.val_at_view(i) is .Some(exp_ms) {
+            let keep_until = if exp_ms > 18446744073709551615u64 - v.clock_skew_ms {
+                18446744073709551615u64
+            } else {
+                exp_ms + v.clock_skew_ms
+            }
+            if keep_until >= now_ms {
+                let _ = fresh.insert(k.to_owned(), exp_ms)
+            } else {
+                removed += 1u64
+            }
+        }
+    }
+    v.seen_nonces = move fresh
+    removed
+}
+
+@deterministic
+priv fn jwt_obj_req_str(obj: std.json.Value, key: str, max_len: u64) -> str fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                validate_claim_str(value, max_len, key)?
+                return value.clone()
+            }
+            fail net_fault("invalid_jwt", "JWT field '${key}' must be a string")
+        }
+    }
+    fail net_fault("invalid_jwt", "JWT missing required field '${key}'")
+}
+
+@deterministic
+priv fn jwt_obj_opt_str(obj: std.json.Value, key: str, max_len: u64) -> Option<str> fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                validate_claim_str(value, max_len, key)?
+                return .Some(value.clone())
+            }
+            fail net_fault("invalid_jwt", "JWT optional field '${key}' must be a string")
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn jwt_obj_opt_scope_str(obj: std.json.Value, key: str, max_len: u64) -> Option<str> fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Str { value } {
+                let b: [u8] = value
+                if b.len() > max_len {
+                    fail net_fault("invalid_claims", "JWT claim '${key}' exceeds length limit")
+                }
+                for j in 0u64..b.len() {
+                    if b[j] < 32u8 || b[j] == 127u8 {
+                        fail net_fault("invalid_claims", "JWT claim '${key}' contains control byte")
+                    }
+                }
+                return .Some(value.clone())
+            }
+            fail net_fault("invalid_jwt", "JWT optional field '${key}' must be a string")
+        }
+    }
+    .None
+}
+@deterministic
+priv fn jwt_obj_req_u64(obj: std.json.Value, key: str) -> u64 fails { NetworkError } {
+    let .Object { keys, values } = obj else {
+        fail net_fault("invalid_jwt", "JWT segment must decode to a JSON object")
+    }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            if values[i] is .Number { value } {
+                return online_parse_u64_strict(value.text)?
+            }
+            fail net_fault("invalid_jwt", "JWT field '${key}' must be an unsigned integer")
+        }
+    }
+    fail net_fault("invalid_jwt", "JWT missing required integer field '${key}'")
+}
+
+/// Strictly validates an untrusted HS256 JWT:
+/// 1. Bounds-checks raw token and segment lengths BEFORE decoding/allocating.
+/// 2. Enforces `alg == "HS256"` (rejecting `alg: "none"` or unknown algorithms).
+/// 3. Constant-time verifies HMAC-SHA256 signature BEFORE trusting payload claims.
+/// 4. Enforces `iss`, `aud`, `exp`, `nbf`, `iat`, subject revocation, and `jti` replay guard.
+@deterministic
+pub fn TokenValidator.verify_jwt(
+    mut v: TokenValidator,
+    token: str,
+    now_ms: u64,
+    consume_nonce: bool,
+) -> SessionClaims fails { NetworkError } {
+    let raw: [u8] = token
+    if raw.is_empty() || raw.len() > ONLINE_MAX_JWT_BYTES {
+        fail net_fault("invalid_jwt", "JWT exceeds maximum byte length or is empty")
+    }
+    // Locate exact 2 '.' separators without allocating.
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 46u8 { // '.'
+            if dot1 is .None { dot1 = .Some(i) }
+            else if dot2 is .None { dot2 = .Some(i) }
+            else { fail net_fault("invalid_jwt", "JWT must contain exactly 3 dot-separated segments") }
+        }
+    }
+    let (.Some(d1), .Some(d2)) = (dot1, dot2) else {
+        fail net_fault("invalid_jwt", "JWT must contain 3 dot-separated segments")
+    }
+    let h_len = d1
+    let p_len = d2 - d1 - 1u64
+    let s_len = raw.len() - d2 - 1u64
+    if h_len == 0u64 || p_len == 0u64 || s_len == 0u64
+        || h_len > ONLINE_MAX_JWT_SEG_BYTES
+        || p_len > ONLINE_MAX_JWT_SEG_BYTES
+        || s_len > 128u64
+    {
+        fail net_fault("invalid_jwt", "JWT segment length out of strict bounds")
+    }
+
+    let h_b64 = str_slice_range(token, 0u64, d1)
+    let p_b64 = str_slice_range(token, d1 + 1u64, d2)
+    let s_b64 = str_slice_range(token, d2 + 1u64, raw.len())
+
+    // Decode header & enforce HS256 before trusting payload.
+    let hdr_bytes = pe_codec.base64_url_decode(h_b64) catch {
+        _ => fail net_fault("invalid_jwt", "invalid Base64URL in JWT header")
+    }
+    let hdr_text = std.text.from_utf8(hdr_bytes) catch {
+        _ => fail net_fault("invalid_jwt", "JWT header is not valid UTF-8")
+    }
+    let hdr_json = std.json.Value.parse(hdr_text) catch {
+        _ => fail net_fault("invalid_jwt", "malformed JWT header JSON")
+    }
+    let alg = jwt_obj_req_str(hdr_json, "alg", 16u64)?
+    if alg != "HS256" {
+        fail net_fault("unsupported_alg", "JWT alg must be HS256 (got '${alg}')")
+    }
+    if jwt_obj_opt_str(hdr_json, "typ", 16u64)? is .Some(typ) {
+        if typ != "JWT" {
+            fail net_fault("invalid_jwt", "JWT typ must be 'JWT'")
+        }
+    }
+    let key_id = match jwt_obj_opt_str(hdr_json, "kid", 64u64)? {
+        .Some(k) => move k
+        .None => "default"
+    }
+    let .Some(secret_v) = v.keys.get_view(key_id) else {
+        fail net_fault("unknown_kid", "signing key '${key_id}' not found")
+    }
+
+    // Constant-time HMAC-SHA256 verification BEFORE parsing payload.
+    let sig_bytes = pe_codec.base64_url_decode(s_b64) catch {
+        _ => fail net_fault("invalid_signature", "invalid Base64URL in JWT signature")
+    }
+    if sig_bytes.len() != 32u64 {
+        fail net_fault("invalid_signature", "HS256 signature must be exactly 32 bytes")
+    }
+    let signing_slice = raw[0u64..d2]
+    let secret_str = secret_v.to_owned()
+    let secret_bytes: [u8] = secret_str
+    let expected_mac = hmac_sha256_raw(secret_bytes, signing_slice)
+    if !ct_eq(sig_bytes.view_of(), expected_mac) {
+        fail net_fault("invalid_signature", "JWT HMAC-SHA256 signature mismatch")
+    }
+
+    // Decode & strictly validate payload claims.
+    let pay_bytes = pe_codec.base64_url_decode(p_b64) catch {
+        _ => fail net_fault("invalid_jwt", "invalid Base64URL in JWT payload")
+    }
+    let pay_text = std.text.from_utf8(pay_bytes) catch {
+        _ => fail net_fault("invalid_jwt", "JWT payload is not valid UTF-8")
+    }
+    let pay_json = std.json.Value.parse(pay_text) catch {
+        _ => fail net_fault("invalid_jwt", "malformed JWT payload JSON")
+    }
+
+    let sub = jwt_obj_req_str(pay_json, "sub", ONLINE_MAX_PUID_BYTES)?
+    let plat_s = jwt_obj_req_str(pay_json, "platform", 32u64)?
+    let platform = PlatformKind.parse(plat_s)?
+    let external_id = jwt_obj_req_str(pay_json, "ext_id", ONLINE_MAX_EXT_ID_BYTES)?
+    let acc_chk = AccountId { platform, external_id: external_id.clone() }
+    acc_chk.validate()?
+    let iss = jwt_obj_req_str(pay_json, "iss", ONLINE_MAX_CLAIM_STR_BYTES)?
+    let aud = jwt_obj_req_str(pay_json, "aud", ONLINE_MAX_CLAIM_STR_BYTES)?
+    let jti = jwt_obj_req_str(pay_json, "jti", ONLINE_MAX_NONCE_BYTES)?
+    let iat_ms = jwt_obj_req_u64(pay_json, "iat")?
+    let nbf_ms = jwt_obj_req_u64(pay_json, "nbf")?
+    let exp_ms = jwt_obj_req_u64(pay_json, "exp")?
+    let scope_s = match jwt_obj_opt_scope_str(pay_json, "scope", ONLINE_MAX_CLAIM_STR_BYTES)? {
+        .Some(sc) => move sc
+        .None => ""
+    }
+    let scopes = parse_scopes(scope_s)?
+    let gen64 = jwt_obj_req_u64(pay_json, "gen")?
+    if gen64 > 0xFFFF_FFFFu64 {
+        fail net_fault("invalid_jwt", "JWT gen exceeds u32 range")
+    }
+
+    // Issuer & audience enforcement
+    if iss != v.expected_issuer {
+        fail net_fault("invalid_issuer", "JWT issuer mismatch")
+    }
+    if aud != v.expected_audience {
+        fail net_fault("invalid_audience", "JWT audience mismatch")
+    }
+    // Temporal validity enforcement (overflow-safe)
+    if exp_ms <= iat_ms || nbf_ms > exp_ms {
+        fail net_fault("invalid_jwt", "inconsistent JWT iat/nbf/exp timestamps")
+    }
+    let exp_limit = if exp_ms > 18446744073709551615u64 - v.clock_skew_ms {
+        18446744073709551615u64
+    } else {
+        exp_ms + v.clock_skew_ms
+    }
+    if now_ms > exp_limit {
+        fail net_fault("token_expired", "JWT has expired")
+    }
+    let now_plus_skew = if now_ms > 18446744073709551615u64 - v.clock_skew_ms {
+        18446744073709551615u64
+    } else {
+        now_ms + v.clock_skew_ms
+    }
+    if now_plus_skew < nbf_ms {
+        fail net_fault("token_not_yet_valid", "JWT nbf is in the future")
+    }
+    if iat_ms > now_plus_skew {
+        fail net_fault("invalid_iat", "JWT iat is in the future beyond clock skew")
+    }
+
+    // Subject revocation enforcement
+    if v.revoked_before_ms.get_view(sub) is .Some(cutoff) {
+        if iat_ms <= cutoff {
+            fail net_fault("token_revoked", "session token was revoked for subject")
+        }
+    }
+
+    // Nonce (`jti`) replay guard
+    if v.seen_nonces.contains(jti) {
+        fail net_fault("token_replay", "JWT nonce (jti) has already been used")
+    }
+    if consume_nonce {
+        if v.seen_nonces.len() >= v.max_nonce_cache {
+            let _ = v.prune_expired_nonces(now_ms)
+            if v.seen_nonces.len() >= v.max_nonce_cache {
+                fail net_fault("nonce_cache_full", "replay guard cache full; failing closed")
+            }
+        }
+        let _ = v.seen_nonces.insert(jti.clone(), exp_ms)
+    }
+
+    SessionClaims {
+        sub: move sub
+        platform
+        external_id: move external_id
+        iss: move iss
+        aud: move aud
+        iat_ms
+        nbf_ms
+        exp_ms
+        jti: move jti
+        scopes
+        session_gen: gen64.to_u32()
+    }
+}
+
+// ============================================================================
+// 6. Rate-Limited Token Refresh State Machine (`TokenRefreshMachine`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RefreshState {
+    Active
+    CoolingDown
+    Revoked
+}
+
+/// Rate-limiting and token-lifetime policy for `TokenRefreshMachine` (48 B, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct RefreshConfig {
+    pub window_ms: u64
+    pub max_refreshes_per_window: u32
+    pub _pad0: u32
+    pub min_interval_ms: u64
+    pub cooldown_ms: u64
+    pub access_ttl_ms: u64
+}
+
+@deterministic
+pub fn RefreshConfig.default() -> RefreshConfig {
+    RefreshConfig {
+        window_ms: 60_000u64
+        max_refreshes_per_window: 5u32
+        _pad0: 0u32
+        min_interval_ms: 2_000u64
+        cooldown_ms: 30_000u64
+        access_ttl_ms: 900_000u64
+    }
+}
+
+@derive(Eq, Show)
+pub struct RefreshSession {
+    pub puid: str
+    pub platform: PlatformKind
+    pub external_id: str
+    pub scopes: u32
+    pub state: RefreshState
+    pub generation: u32
+    pub refresh_secret_sha256: str
+    pub window_start_ms: u64
+    pub attempts_in_window: u32
+    pub last_refresh_ms: u64
+    pub cooldown_until_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct RefreshGrant {
+    pub jwt: str
+    pub generation: u32
+    pub expires_at_ms: u64
+}
+
+/// Deterministic rate-limited refresh token rotation state machine with
+/// stolen-token reuse detection (stale generation triggers immediate revocation).
+@derive(Eq)
+pub struct TokenRefreshMachine {
+    pub config: RefreshConfig
+    pub issuer: str
+    pub audience: str
+    pub sessions: pe_codec.SortedMap<RefreshSession>
+}
+
+@deterministic
+pub fn TokenRefreshMachine.new(issuer: str, audience: str, config: RefreshConfig) -> TokenRefreshMachine fails { NetworkError } {
+    validate_claim_str(issuer, ONLINE_MAX_CLAIM_STR_BYTES, "iss")?
+    validate_claim_str(audience, ONLINE_MAX_CLAIM_STR_BYTES, "aud")?
+    if config.window_ms == 0u64 || config.max_refreshes_per_window == 0u32 || config.access_ttl_ms == 0u64 {
+        fail net_fault("invalid_config", "RefreshConfig window_ms, max_refreshes_per_window, and access_ttl_ms must be > 0")
+    }
+    TokenRefreshMachine {
+        config
+        issuer: issuer.clone()
+        audience: audience.clone()
+        sessions: pe_codec.SortedMap.new<RefreshSession>()
+    }
+}
+
+/// Issues generation 1 access JWT + binds hashed initial refresh secret for `puid`.
+@deterministic
+pub fn TokenRefreshMachine.issue_initial(
+    mut m: TokenRefreshMachine,
+    puid: str,
+    account: AccountId,
+    scopes: u32,
+    initial_refresh_secret: str,
+    signing_secret: str,
+    kid: Option<str>,
+    now_ms: u64,
+) -> RefreshGrant fails { NetworkError } {
+    validate_claim_str(puid, ONLINE_MAX_PUID_BYTES, "sub")?
+    account.validate()?
+    validate_hmac_secret(initial_refresh_secret)?
+    validate_hmac_secret(signing_secret)?
+    if now_ms > 18446744073709551615u64 - m.config.access_ttl_ms {
+        fail net_fault("timestamp_overflow", "access token expiry timestamp overflow")
+    }
+    let gen: u32 = 1u32
+    let exp_ms = now_ms + m.config.access_ttl_ms
+    let jti = "rf_${puid}_g${gen}_${now_ms}"
+    let claims = SessionClaims {
+        sub: puid.clone()
+        platform: account.platform
+        external_id: account.external_id.clone()
+        iss: m.issuer.clone()
+        aud: m.audience.clone()
+        iat_ms: now_ms
+        nbf_ms: now_ms
+        exp_ms
+        jti: move jti
+        scopes
+        session_gen: gen
+    }
+    let jwt = mint_session_jwt(claims, signing_secret, kid)?
+    let sess = RefreshSession {
+        puid: puid.clone()
+        platform: account.platform
+        external_id: account.external_id.clone()
+        scopes
+        state: .Active
+        generation: gen
+        refresh_secret_sha256: pe_codec.sha256_str(initial_refresh_secret)
+        window_start_ms: now_ms
+        attempts_in_window: 0u32
+        last_refresh_ms: now_ms
+        cooldown_until_ms: 0u64
+    }
+    let _ = m.sessions.insert(puid.clone(), move sess)
+    RefreshGrant { jwt: move jwt, generation: gen, expires_at_ms: exp_ms }
+}
+
+/// Rotates a refresh token into the next generation under strict rate limits and reuse detection.
+@deterministic
+pub fn TokenRefreshMachine.refresh(
+    mut m: TokenRefreshMachine,
+    puid: str,
+    presented_refresh_secret: str,
+    presented_generation: u32,
+    next_refresh_secret: str,
+    signing_secret: str,
+    kid: Option<str>,
+    now_ms: u64,
+) -> RefreshGrant fails { NetworkError } {
+    validate_hmac_secret(next_refresh_secret)?
+    validate_hmac_secret(signing_secret)?
+    let .Some(idx) = m.sessions.index_of(puid) else {
+        fail net_fault("unknown_session", "no active refresh session for subject")
+    }
+    let .Some(sv) = m.sessions.val_at_view(idx) else {
+        fail net_fault("unknown_session", "refresh session missing")
+    }
+    if sv.state == .Revoked {
+        fail net_fault("session_revoked", "refresh session has been revoked")
+    }
+    // Check cooldown window first
+    if sv.state == .CoolingDown {
+        if now_ms < sv.cooldown_until_ms {
+            fail net_fault("rate_limited", "refresh session is in cooldown")
+        }
+    }
+    // Stolen-token / replay reuse detection: stale generation immediately revokes the family!
+    if presented_generation != sv.generation {
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .Revoked
+        })
+        fail net_fault("refresh_reuse_detected", "stale refresh token generation presented; session family revoked")
+    }
+    // Constant-time secret hash check
+    let presented_hash = pe_codec.sha256_str(presented_refresh_secret)
+    let pb: [u8] = presented_hash
+    let eb_str = sv.refresh_secret_sha256.clone()
+    let eb: [u8] = eb_str
+    if !ct_eq(pb, eb) {
+        fail net_fault("invalid_refresh_secret", "refresh token secret mismatch")
+    }
+    // Enforce monotonic clock and minimum refresh interval
+    if now_ms < sv.last_refresh_ms {
+        fail net_fault("clock_regression", "refresh timestamp regressed")
+    }
+    if now_ms - sv.last_refresh_ms < m.config.min_interval_ms {
+        let cool_until = if now_ms > 18446744073709551615u64 - m.config.cooldown_ms {
+            18446744073709551615u64
+        } else {
+            now_ms + m.config.cooldown_ms
+        }
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .CoolingDown
+            s.cooldown_until_ms = cool_until
+        })
+        fail net_fault("rate_limited", "refresh attempted faster than min_interval_ms; entering cooldown")
+    }
+    // Sliding window budget check
+    let reset_window = (now_ms >= sv.window_start_ms) && (now_ms - sv.window_start_ms >= m.config.window_ms)
+    let next_attempts = if reset_window { 1u32 } else { sv.attempts_in_window + 1u32 }
+    if next_attempts > m.config.max_refreshes_per_window {
+        let cool_until = if now_ms > 18446744073709551615u64 - m.config.cooldown_ms {
+            18446744073709551615u64
+        } else {
+            now_ms + m.config.cooldown_ms
+        }
+        m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+            s.state = .CoolingDown
+            s.cooldown_until_ms = cool_until
+        })
+        fail net_fault("rate_limited", "exceeded max_refreshes_per_window; entering cooldown")
+    }
+
+    if sv.generation == 0xFFFF_FFFFu32 {
+        fail net_fault("generation_exhausted", "refresh session generation limit reached")
+    }
+    if now_ms > 18446744073709551615u64 - m.config.access_ttl_ms {
+        fail net_fault("timestamp_overflow", "access token expiry timestamp overflow")
+    }
+    let next_gen = sv.generation + 1u32
+    let exp_ms = now_ms + m.config.access_ttl_ms
+    let jti = "rf_${puid}_g${next_gen}_${now_ms}"
+    let claims = SessionClaims {
+        sub: puid.clone()
+        platform: sv.platform
+        external_id: sv.external_id.clone()
+        iss: m.issuer.clone()
+        aud: m.audience.clone()
+        iat_ms: now_ms
+        nbf_ms: now_ms
+        exp_ms
+        jti: move jti
+        scopes: sv.scopes
+        session_gen: next_gen
+    }
+    let jwt = mint_session_jwt(claims, signing_secret, kid)?
+    let next_hash = pe_codec.sha256_str(next_refresh_secret)
+    let next_win_start = if reset_window { now_ms } else { sv.window_start_ms }
+    m.sessions.with_val_mut_arg(idx, move next_hash, |mut s: RefreshSession, move h: str| {
+        s.state = .Active
+        s.generation = next_gen
+        s.refresh_secret_sha256 = move h
+        s.window_start_ms = next_win_start
+        s.attempts_in_window = next_attempts
+        s.last_refresh_ms = now_ms
+        s.cooldown_until_ms = 0u64
+    })
+    RefreshGrant { jwt: move jwt, generation: next_gen, expires_at_ms: exp_ms }
+}
+
+@deterministic
+pub fn TokenRefreshMachine.revoke(mut m: TokenRefreshMachine, puid: str) -> bool {
+    let .Some(idx) = m.sessions.index_of(puid) else { return false }
+    m.sessions.with_val_mut(idx, |mut s: RefreshSession| {
+        s.state = .Revoked
+    })
+    true
+}
+
+@deterministic
+pub fn TokenRefreshMachine.state_of(m: TokenRefreshMachine, puid: str) -> Option<RefreshState> {
+    match m.sessions.get_view(puid) {
+        .Some(s) => .Some(s.state)
+        .None => .None
+    }
+}
