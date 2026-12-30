@@ -57,6 +57,9 @@ priv const T_NUMBER: u8 = 2u8
 /// The name behind a point.
 priv const T_MEMBER: u8 = 3u8
 
+/// In `blocks`: what stands before the body of a loop with a counter.
+priv const OF_LOOP: u64 = 0x8000_0000_0000_0000u64
+
 // Signs, as their characters from the lowest byte on.
 priv const S_OPEN: u32 = 40u32
 priv const S_CLOSE: u32 = 41u32
@@ -164,6 +167,10 @@ pub struct Programs {
     // While a declaration is read or written.
     priv look: u32 = 0u32
     priv seen: Vec<u32> = []
+    /// How many locals of the declaration hide a name just now, those names, and where each block began in them.
+    priv hides: Vec<u32> = []
+    priv hidden: Vec<u32> = []
+    priv blocks: Vec<u64> = []
     priv locals: Vec<Local> = []
     priv base: u64 = 0u64
     priv deep: u32 = 0u32
@@ -330,6 +337,7 @@ priv fn Programs.name(mut p: Programs, at: u64, end: u64) -> u32 {
     p.decides.push(Note { turn: 0u32, v: 0u32 })
     p.senses.push(Sense { turn: 0u32, v: 0u64 })
     p.seen.push(0u32)
+    p.hides.push(0u32)
     id
 }
 
@@ -473,37 +481,99 @@ priv fn Programs.read(mut p: Programs, id: u32, label: str, text: [u8]) {
     p.sources.push(Source { id, label: label.clone(), list: move list, whole, settable })
 }
 
-/// Notes the names that a declaration uses.
+/// Notes the names that a declaration uses of the text around it, as a card finds them: a member, a
+/// parameter or a local is not the function that has the same name.
 priv fn Programs.learn(mut p: Programs, piece: u32) -> Span {
     let had = p.pieces[piece.to_u64()].uses
     if had.at != NONE { return had }
     let from = p.uses.len().to_u32()
     p.look += 1u32
     let span = p.texts[piece.to_u64()]
+    let kind = p.pieces[piece.to_u64()].kind
     let i = span.at.to_u64()
     let end = span.end.to_u64()
+    let code = kind == IS_FN || kind == IS_ENTRY
+    let members = says(p.pool.view_of()[i..word_end(p.pool.view_of(), i)], "struct")
+    // A local is there from the end of its statement on, until the end of its block.
+    let declares = false
+    let coming = NONE
+    p.hidden.clear()
+    p.blocks.clear()
     while i < end {
         let c = p.pool[i]
         if starts_word(c) {
             let b = i + 1u64
             while b < end && in_word(p.pool[b]) { b += 1u64 }
-            if i == span.at.to_u64() || p.pool[i - 1u64] != 46u8 {
-                let name = p.name(i, b)
-                if p.seen[name.to_u64()] != p.look {
-                    p.seen[name.to_u64()] = p.look
-                    p.uses.push(name)
+            let name = p.name(i, b)
+            let member = i > span.at.to_u64() && p.pool[i - 1u64] == 46u8
+            i = b
+            if member { continue }
+            if name < WORDS.len().to_u32() {
+                if !code || p.blocks.is_empty() { continue }
+                if name == W_FOR { p.blocks.push(p.hidden.len() | OF_LOOP) }
+                if name == W_LET || name == W_VAR || name == W_CONST {
+                    declares = true
+                    let place = past_space(p.pool.view_of()[0u64..end], b)
+                    if place < end && p.pool[place] == 60u8 { while i < end && p.pool[i] != 62u8 { i += 1u64 } }
+                }
+                continue
+            }
+            if declares {
+                declares = false
+                coming = name
+                continue
+            }
+            if members || (code && p.blocks.is_empty()) {
+                let sign = past_space(p.pool.view_of()[0u64..end], b)
+                if sign < end && p.pool[sign] == 58u8 {
+                    if code { p.hidden.push(name) }
+                    continue
                 }
             }
-            i = b
+            if p.hides[name.to_u64()] == 0u32 && p.seen[name.to_u64()] != p.look {
+                p.seen[name.to_u64()] = p.look
+                p.uses.push(name)
+            }
         } else if is_digit(c) {
             while i < end && (in_word(p.pool[i]) || p.pool[i] == 46u8) { i += 1u64 }
         } else {
             i += 1u64
+            if c == 64u8 {
+                // An attribute. Some have words of their own behind them.
+                let all = p.pool.view_of()[0u64..end]
+                let word = past_space(all, i)
+                i = word_end(all, word)
+                let own = says(all[word..i], "builtin") || says(all[word..i], "interpolate") || says(all[word..i], "diagnostic")
+                let open = past_space(all, i)
+                if own && open < end && all[open] == 40u8 { i = past_brackets(all, open) }
+            } else if !code {
+                continue
+            } else if c == 123u8 {
+                // The parameters are there in the body.
+                if p.blocks.is_empty() { for k in 0u64..p.hidden.len() { p.hides[p.hidden[k].to_u64()] += 1u32 } }
+                p.blocks.push(p.hidden.len())
+            } else if c == 125u8 {
+                p.leave_block()
+                if p.blocks.len() > 0u64 && p.blocks[p.blocks.len() - 1u64] & OF_LOOP != 0u64 { p.leave_block() }
+            } else if c == 59u8 && coming != NONE {
+                p.hides[coming.to_u64()] += 1u32
+                p.hidden.push(coming)
+                coming = NONE
+            }
         }
     }
+    for k in 0u64..p.hidden.len() { p.hides[p.hidden[k].to_u64()] = 0u32 }
     let uses = Span { at: from, end: p.uses.len().to_u32() }
     p.pieces[piece.to_u64()].uses = uses
     uses
+}
+
+/// The locals of the last block are gone.
+priv fn Programs.leave_block(mut p: Programs) {
+    let .Some(at) = p.blocks.try_pop() else { return }
+    let left = at & ~OF_LOOP
+    for k in left..p.hidden.len() { p.hides[p.hidden[k].to_u64()] -= 1u32 }
+    p.hidden.truncate(left)
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,8 +1508,6 @@ priv fn Programs.reach(mut p: Programs, s: u64, decide: bool) {
         for i in uses.at.to_u64()..uses.end.to_u64() {
             let seat = p.seat(p.uses[i])
             if seat == NONE || p.got[seat.to_u64()].turn == p.walk { continue }
-            // Nothing can call an entry point. A local may have its name.
-            if p.pieces[p.sources[s].list[seat.to_u64()].to_u64()].kind == IS_ENTRY { continue }
             p.todo.push(seat)
         }
     }
@@ -1512,7 +1580,6 @@ priv fn Programs.hold_bindings(mut p: Programs, s: u64, entry: u32) {
             let seat = p.seat(p.uses[i])
             if seat == NONE || p.got[seat.to_u64()].turn == p.walk { continue }
             let piece = p.sources[s].list[seat.to_u64()]
-            if p.pieces[piece.to_u64()].kind == IS_ENTRY { continue }
             p.got[seat.to_u64()] = Note { turn: p.walk, v: if p.pieces[piece.to_u64()].kind == IS_OVERRIDE { p.settled(piece) } else { piece } }
             p.todo.push(seat)
         }

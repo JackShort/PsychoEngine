@@ -109,6 +109,28 @@ test "a layout taken from the text keeps the bindings of what was decided" {
     assert !bare.contains("shade") && !bare.contains("Frame")
 }
 
+test "a member, a parameter or a local is not the function of the same name" {
+    let has = |code: str| given("${BASE}${code}", "main", 0u32, []).contains("fn light")
+    let main = |body: str| "@compute @workgroup_size(1) fn main() { ${body} }"
+    assert has(main("out[0] = light(1.0);"))
+    assert !has("struct Lamp { light: f32, @align(16) far: f32 }\n${main("var one: Lamp; out[0] = one.light;")}")
+    assert !has("fn half(light: f32, by: f32) -> f32 { return light * by; }\n${main("out[0] = half(1.0, 0.5);")}")
+    assert !has(main("var<function> light = 1.0; light += 1.0; out[0] = light;"))
+    assert !has(main("for (var light = 0u; light < 4u; light++) { out[light] = f32(light); }"))
+    // Before its statement ends, and behind its block, the name is the function again.
+    assert has(main("let light = light(1.0); out[0] = light;"))
+    assert has(main("{ let light = 1.0; out[0] = light; } out[1] = light(2.0);"))
+    assert has(main("for (var light = 0u; light < 4u; light++) { if light > 2u { out[1] = 0.0; } } out[1] = light(2.0);"))
+    assert has("fn half(light: f32) -> f32 { return light * 0.5; }\n${main("out[0] = half(light(1.0));")}")
+}
+
+test "a function that only a member is named after keeps no binding from being held" {
+    // The frame of the renderer has a member `refraction`, and so has the renderer a function.
+    let text = "${BASE}struct Way { light: f32 }\n@compute @workgroup_size(1) fn main() { var way: Way; if has(LIT) { way.light = light(1.0); } out[0] = way.light; }"
+    let kept = given(text, "main", 0u32, [Constant { name: "absent", value: 256.0 }])
+    assert kept.contains("{_=shade;") && !kept.contains("fn light")
+}
+
 test "a text with a mistake goes to the card as it is" {
     let twice = "fn a() -> f32 { return 1.0; }\nfn a() -> f32 { return 2.0; }\n@compute @workgroup_size(1) fn main() { let x = a(); }"
     assert given(twice, "main", 0u32, []).contains("return 2.0")
