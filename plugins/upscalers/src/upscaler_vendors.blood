@@ -7,8 +7,8 @@
 ///     AMD (FSR 3.1 Temporal), Intel (XeSS 2), and WebGPU (FSR 3.1 Temporal / Spatial fallback)
 ///   - `CrossVendorUpscaler` zero-allocation steady-state live wrapper over `pe_gpu_abi.Upscaler`
 ///
-/// Pure Venom (`caps: []`, zero `std.Unsafe`, Wasm32 clean). Every `@derive(Copy)` struct `< 104 B`.
-namespace pe_render
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32 clean). Every `@derive(Copy)` struct `< 104 B`.
+namespace pe_upscalers
 
 pub const UPSCALER_VENDOR_UNKNOWN: u32 = 0u32
 pub const UPSCALER_VENDOR_AMD: u32     = 0x1002u32
@@ -78,6 +78,20 @@ pub fn UpscalerQualityPreset.parse(s: str) -> Option<UpscalerQualityPreset> {
     }
 }
 
+/// Converts a core `pe_render.UpscalerQualityPreset` value into `pe_upscalers.UpscalerQualityPreset`.
+@deterministic
+@inline
+pub fn UpscalerQualityPreset.from_render(p: pe_render.UpscalerQualityPreset) -> UpscalerQualityPreset {
+    match p {
+        .UltraPerformance => .UltraPerformance
+        .Performance      => .Performance
+        .Balanced         => .Balanced
+        .Quality          => .Quality
+        .UltraQuality     => .UltraQuality
+        .NativeAA         => .NativeAA
+    }
+}
+
 /// Computes internal render resolution `(in_w, in_h)` from display target `(out_w, out_h)`.
 @deterministic
 pub fn UpscalerQualityPreset.render_dimensions(p: UpscalerQualityPreset, out_size: [u32; 2]) -> [u32; 2] {
@@ -117,8 +131,8 @@ pub fn upscaler_halton_jitter_px(frame_index: u32, scale_factor: f32) -> pe_math
     let phases = upscaler_jitter_phase_count(scale_factor)
     let idx = (frame_index % phases) + 1u32
     pe_math.Vec2.new(
-        halton_radical_inverse(idx, 2u32) - 0.5f32,
-        halton_radical_inverse(idx, 3u32) - 0.5f32,
+        pe_render.halton_radical_inverse(idx, 2u32) - 0.5f32,
+        pe_render.halton_radical_inverse(idx, 3u32) - 0.5f32,
     )
 }
 
@@ -154,6 +168,10 @@ pub struct UpscalerAdapterProfile {
     pub vendor_id: u32 = UPSCALER_VENDOR_UNKNOWN
     pub backend: u32 = UPSCALER_BACKEND_WEBGPU
     pub features: u32 = 0u32
+}
+
+pub fn UpscalerAdapterProfile.from_render(a: pe_render.UpscalerAdapterProfile) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: a.vendor_id, backend: a.backend, features: a.features }
 }
 
 pub fn UpscalerAdapterProfile.apple_metal(features: u32) -> UpscalerAdapterProfile {
@@ -268,9 +286,6 @@ priv fn adapter_supports_dlss4(a: UpscalerAdapterProfile) -> bool {
     if a.vendor_id == UPSCALER_VENDOR_NVIDIA {
         return a.backend == UPSCALER_BACKEND_DX12 || a.backend == UPSCALER_BACKEND_VULKAN
     }
-    // Dawn sets FEAT_UPSCALE_DLSS only after verifying NVIDIA vendor_id + DX12/Vulkan + NGX DLL/SO.
-    // Permit hardware-verified DLSS 4 when caller left vendor_id=0 (webgpu default) or mis-tagged
-    // Windows/Linux spatial-fallback bit as apple_metal without MetalFX Temporal.
     (a.vendor_id == UPSCALER_VENDOR_UNKNOWN && a.backend == UPSCALER_BACKEND_WEBGPU)
         || (a.vendor_id == UPSCALER_VENDOR_APPLE && !a.has_temporal())
 }
@@ -281,7 +296,6 @@ priv fn adapter_supports_xess2(a: UpscalerAdapterProfile) -> bool {
     if a.vendor_id == UPSCALER_VENDOR_INTEL {
         return a.backend == UPSCALER_BACKEND_DX12 || a.backend == UPSCALER_BACKEND_VULKAN
     }
-    // Dawn sets FEAT_UPSCALE_XESS only after verifying Intel vendor_id + DX12/Vulkan + libxess.
     (a.vendor_id == UPSCALER_VENDOR_UNKNOWN && a.backend == UPSCALER_BACKEND_WEBGPU)
         || (a.vendor_id == UPSCALER_VENDOR_APPLE && !a.has_temporal())
 }
@@ -307,6 +321,16 @@ pub struct CrossVendorUpscalerPolicy {
     pub sharpness: f32 = 0.5f32
     pub color_mode: u32 = pe_gpu_abi.UPSCALE_MODE_HDR
     pub allow_spatial_fallback: bool = true
+}
+
+pub fn CrossVendorUpscalerPolicy.from_render(p: pe_render.UpscalerPolicy) -> CrossVendorUpscalerPolicy {
+    CrossVendorUpscalerPolicy {
+        requested: p.requested
+        preset: UpscalerQualityPreset.from_render(p.preset)
+        sharpness: p.sharpness
+        color_mode: p.color_mode
+        allow_spatial_fallback: p.allow_spatial_fallback
+    }
 }
 
 @deterministic
@@ -639,7 +663,7 @@ pub fn CrossVendorUpscaler.dispatch_inputs(
 /// upscales post-`ScreenPrograms` HDR output directly instead of bailing to TSR.
 pub fn CrossVendorUpscaler.resolve_color_tex(
     comp_img: pe_gpu_abi.Image,
-    programs: Option<view ScreenPrograms>,
+    programs: Option<view pe_render.ScreenPrograms>,
 ) -> u32 {
     LiveUpscaler.resolve_color_tex(comp_img, programs)
 }
@@ -654,59 +678,9 @@ pub fn CrossVendorUpscaler.dispatch_screen_programs(
     mut u: CrossVendorUpscaler,
     mut enc: pe_gpu_abi.CommandEncoder,
     comp_img: pe_gpu_abi.Image,
-    programs: Option<view ScreenPrograms>,
+    programs: Option<view pe_render.ScreenPrograms>,
     inputs: LiveUpscalerInputs,
 ) -> bool {
     let src_tex = CrossVendorUpscaler.resolve_color_tex(comp_img, programs)
     u.dispatch_inputs(mut enc, LiveUpscalerInputs { color_tex: src_tex, ..inputs })
-}
-
-test "W12C-4: UpscalerAdapterProfile populates real vendor_id/backend and activates DLSS 4 / XeSS 2 on Windows & Linux" {
-    let f_sp = pe_gpu_abi.FEAT_UPSCALE_SPATIAL
-    let f_fsr = pe_gpu_abi.FEAT_UPSCALE_FSR3
-    let f_dlss = pe_gpu_abi.FEAT_UPSCALE_DLSS
-    let f_xess = pe_gpu_abi.FEAT_UPSCALE_XESS
-    let pol_auto = CrossVendorUpscalerPolicy { requested: .Auto }
-
-    // 1. Explicit Dawn AdapterInfo preserves exact hardware vendor_id and backend
-    let nv_dx12 = UpscalerAdapterProfile.from_adapter_info(UPSCALER_VENDOR_NVIDIA, UPSCALER_BACKEND_DX12, f_sp | f_fsr | f_dlss)
-    assert nv_dx12.vendor_id == UPSCALER_VENDOR_NVIDIA && nv_dx12.backend == UPSCALER_BACKEND_DX12
-    assert pol_auto.select_provider(nv_dx12, true) == .Dlss4
-
-    let intel_vk = UpscalerAdapterProfile.from_adapter_info(UPSCALER_VENDOR_INTEL, UPSCALER_BACKEND_VULKAN, f_sp | f_fsr | f_xess)
-    assert intel_vk.vendor_id == UPSCALER_VENDOR_INTEL && intel_vk.backend == UPSCALER_BACKEND_VULKAN
-    assert pol_auto.select_provider(intel_vk, true) == .Xess2
-
-    // 2. Hardware-verified feature inference never drops to vendor_id=0 when MetalFX bits are absent
-    let inferred_nv = UpscalerAdapterProfile.from_features(f_sp | f_fsr | f_dlss)
-    assert inferred_nv.vendor_id == UPSCALER_VENDOR_NVIDIA
-    assert inferred_nv.backend == UPSCALER_BACKEND_VULKAN || inferred_nv.backend == UPSCALER_BACKEND_DX12
-    assert pol_auto.select_provider(inferred_nv, true) == .Dlss4
-
-    let inferred_intel = UpscalerAdapterProfile.from_features(f_sp | f_fsr | f_xess)
-    assert inferred_intel.vendor_id == UPSCALER_VENDOR_INTEL
-    assert pol_auto.select_provider(inferred_intel, true) == .Xess2
-
-    // 3. Default webgpu(feats) and spatial-bit mis-tagged Windows/Linux profiles still enable DLSS 4 / XeSS 2
-    assert pol_auto.select_provider(UpscalerAdapterProfile.webgpu(f_fsr | f_dlss), true) == .Dlss4
-    assert pol_auto.select_provider(UpscalerAdapterProfile.webgpu(f_fsr | f_xess), true) == .Xess2
-    let win_mistag_nv = UpscalerAdapterProfile.apple_metal(f_sp | f_fsr | f_dlss)
-    assert pol_auto.select_provider(win_mistag_nv, true) == .Dlss4
-    assert pol_auto.select_provider(win_mistag_nv, false) == .Fsr
-
-    // 4. Explicit non-NVIDIA vendor (AMD) still rejects DLSS 4 and selects FSR 3.1 Temporal
-    let amd_vk = UpscalerAdapterProfile.amd(UPSCALER_BACKEND_VULKAN, f_sp | f_fsr | f_dlss)
-    assert pol_auto.select_provider(amd_vk, true) == .Fsr3Temporal
-
-    // 5. CrossVendorUpscaler.configure_sizes repairs webgpu(0) profile from live GpuDevice.features
-    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 11u64)
-    dev.set_features(f_sp | f_fsr | f_dlss)
-    let up = CrossVendorUpscaler.new(pol_auto, UpscalerAdapterProfile.webgpu(f_fsr))
-    assert up.configure(
-        mut dev, pol_auto, UpscalerAdapterProfile.webgpu(f_fsr), [1280u32, 720u32],
-        pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
-    )?
-    assert up.active_kind == .Dlss4
-    assert up.adapter.vendor_id == UPSCALER_VENDOR_NVIDIA
-    up.retire(mut dev)
 }

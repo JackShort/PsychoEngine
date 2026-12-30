@@ -1,16 +1,159 @@
 /// Engine-owned UE5/6 render extension & swap seam helpers on `Painter`:
 /// - `Painter.build_scene_render_view` / `Painter.scene_render_view` (0 heap allocations!)
-/// - `Painter.draw_with_extensions` / `Painter.next_with_extensions` / `Painter.next_views_with_extensions`
+/// - `Painter.draw_with_extensions` / `Painter.next_with_extensions` / `Painter.next_with_stages_and_extensions`
 /// - Narrow O(1)-dormant dispatch helpers for `UpscalerProvider`, `ShadowProvider`,
-///   `BloomExtension`, `SubsurfaceExtension`, and `LightingExtension`.
+///   `BloomExtension`, `SubsurfaceExtension`, and `LightingExtension`
+/// - Tiny POD adapter/policy metadata (`UpscalerQualityPreset`, `UpscalerAdapterProfile`, `UpscalerPolicy`)
+///   carrying ZERO vendor upscaler GPU/dispatch code (live vendor upscalers live in `plugins/upscalers`).
 ///
 /// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, strictly O(1) dormant).
 namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Core POD Upscaler Adapter & Policy Metadata (0 GPU Resources, 0 Vendor Code)
+// ---------------------------------------------------------------------------
+
+pub const UPSCALER_VENDOR_UNKNOWN: u32 = 0u32
+pub const UPSCALER_VENDOR_AMD: u32     = 0x1002u32
+pub const UPSCALER_VENDOR_APPLE: u32   = 0x106Bu32
+pub const UPSCALER_VENDOR_NVIDIA: u32  = 0x10DEu32
+pub const UPSCALER_VENDOR_INTEL: u32   = 0x8086u32
+
+pub const UPSCALER_BACKEND_WEBGPU: u32 = 0u32
+pub const UPSCALER_BACKEND_VULKAN: u32 = 1u32
+pub const UPSCALER_BACKEND_METAL: u32  = 2u32
+pub const UPSCALER_BACKEND_DX12: u32   = 4u32
+
+/// Super-resolution quality preset metadata (`1 B`).
+@derive(Copy, Eq, Show)
+pub enum UpscalerQualityPreset {
+    UltraPerformance
+    Performance
+    Balanced
+    Quality
+    UltraQuality
+    NativeAA
+}
+
+/// Compact GPU adapter identity + upscaler capability bitmask (`12 B`, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct UpscalerAdapterProfile {
+    pub vendor_id: u32 = UPSCALER_VENDOR_UNKNOWN
+    pub backend: u32 = UPSCALER_BACKEND_WEBGPU
+    pub features: u32 = 0u32
+}
+
+pub fn UpscalerAdapterProfile.apple_metal(features: u32) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: UPSCALER_VENDOR_APPLE, backend: UPSCALER_BACKEND_METAL, features }
+}
+
+pub fn UpscalerAdapterProfile.nvidia(backend: u32, features: u32) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: UPSCALER_VENDOR_NVIDIA, backend, features }
+}
+
+pub fn UpscalerAdapterProfile.amd(backend: u32, features: u32) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: UPSCALER_VENDOR_AMD, backend, features }
+}
+
+pub fn UpscalerAdapterProfile.intel(backend: u32, features: u32) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: UPSCALER_VENDOR_INTEL, backend, features }
+}
+
+pub fn UpscalerAdapterProfile.webgpu(features: u32) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile { vendor_id: UPSCALER_VENDOR_UNKNOWN, backend: UPSCALER_BACKEND_WEBGPU, features }
+}
+
+pub fn UpscalerAdapterProfile.from_adapter_info(
+    vendor_id: u32,
+    backend: u32,
+    features: u32,
+) -> UpscalerAdapterProfile {
+    if vendor_id != UPSCALER_VENDOR_UNKNOWN || backend != UPSCALER_BACKEND_WEBGPU {
+        return UpscalerAdapterProfile { vendor_id, backend, features }
+    }
+    UpscalerAdapterProfile.from_features(features)
+}
+
+pub fn UpscalerAdapterProfile.from_features(features: u32) -> UpscalerAdapterProfile {
+    if (features & pe_gpu_abi.FEAT_UPSCALE_DLSS) != 0u32 {
+        return UpscalerAdapterProfile {
+            vendor_id: UPSCALER_VENDOR_NVIDIA
+            backend: UPSCALER_BACKEND_VULKAN
+            features
+        }
+    }
+    if (features & pe_gpu_abi.FEAT_UPSCALE_XESS) != 0u32 {
+        return UpscalerAdapterProfile {
+            vendor_id: UPSCALER_VENDOR_INTEL
+            backend: UPSCALER_BACKEND_VULKAN
+            features
+        }
+    }
+    if (features & pe_gpu_abi.FEAT_UPSCALE_TEMPORAL) != 0u32 {
+        return UpscalerAdapterProfile.apple_metal(features)
+    }
+    UpscalerAdapterProfile.webgpu(features)
+}
+
+pub fn UpscalerAdapterProfile.from_device(
+    dev: pe_gpu_abi.GpuDevice,
+    vendor_id: u32,
+    backend: u32,
+) -> UpscalerAdapterProfile {
+    UpscalerAdapterProfile.from_adapter_info(vendor_id, backend, dev.features)
+}
+
+@inline
+pub fn UpscalerAdapterProfile.has_spatial(a: UpscalerAdapterProfile) -> bool {
+    (a.features & pe_gpu_abi.FEAT_UPSCALE_SPATIAL) != 0u32
+}
+
+@inline
+pub fn UpscalerAdapterProfile.has_temporal(a: UpscalerAdapterProfile) -> bool {
+    (a.features & pe_gpu_abi.FEAT_UPSCALE_TEMPORAL) != 0u32
+}
+
+@inline
+pub fn UpscalerAdapterProfile.has_dlss(a: UpscalerAdapterProfile) -> bool {
+    (a.features & pe_gpu_abi.FEAT_UPSCALE_DLSS) != 0u32
+}
+
+@inline
+pub fn UpscalerAdapterProfile.has_fsr3(a: UpscalerAdapterProfile) -> bool {
+    (a.features & pe_gpu_abi.FEAT_UPSCALE_FSR3) != 0u32
+}
+
+@inline
+pub fn UpscalerAdapterProfile.has_xess(a: UpscalerAdapterProfile) -> bool {
+    (a.features & pe_gpu_abi.FEAT_UPSCALE_XESS) != 0u32
+}
+
+/// Pure POD upscaler preference metadata (`20 B`, `< 104 B`) forwarded to external `UpscalerProvider`s.
+@derive(Copy, Eq, Show)
+pub struct UpscalerPolicy {
+    pub requested: pe_gpu_abi.UpscalerKind = .Auto
+    pub preset: UpscalerQualityPreset = .Quality
+    pub sharpness: f32 = 0.5f32
+    pub color_mode: u32 = pe_gpu_abi.UPSCALE_MODE_HDR
+    pub allow_spatial_fallback: bool = true
+}
 
 /// Whether any external render extension slot was active on the last frame (`O(1)` integer check).
 @inline
 pub fn Painter.has_extensions(t: view Painter) -> bool {
     t.ext_mask != pe_plugin.EXT_NONE
+}
+
+/// Whether an external `pe_plugin.UpscalerProvider` handled the upscale slot on the last draw.
+@inline
+pub fn Painter.uses_ext_upscaler(t: Painter) -> bool {
+    t.last_upscaler_used
+}
+
+/// Authored upscaler preference mode on `Painter` (`.Tsr` core baseline or opt-in vendor hint).
+@inline
+pub fn Painter.upscaler_mode(t: Painter) -> world.UpscalerMode {
+    t.upscaler_mode
 }
 
 /// Assembles a read-only POD `pe_plugin.SceneRenderView` snapshot from `Painter` and `Picture`
@@ -173,6 +316,25 @@ pub fn Painter.next_with_extensions<E: pe_plugin.RenderExtensions>(
         p,
         how.with_overlay(false),
         { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => },
+        { mut _l: LivingModels, mut _k: Keeper => true },
+        mut ext,
+    )
+}
+
+/// `Painter.draw_with_stages_and_extensions` (no custom deformer) with human-readable error strings.
+pub fn Painter.next_with_stages_and_extensions<E: pe_plugin.RenderExtensions>(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    how: Onset,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder, mut pe_gpu_abi.GpuDevice| -> (),
+    mut ext: E,
+) -> Result<gpu.Fence, str> {
+    t.next_deformed_with_extensions(
+        mut k,
+        p,
+        how,
+        on_stage,
         { mut _l: LivingModels, mut _k: Keeper => true },
         mut ext,
     )
@@ -712,9 +874,7 @@ test "B1-3: Mock UpscalerProvider Handled cleanly bypasses built-in TSR without 
     assert ext_handled.upscaler.last_input.cut && ext_handled.upscaler.last_input.reset
     assert ext_count_pass_labels(k.dev, "motion reprojection and upscale") == 0u32
     assert ext_count_pass_labels(k.dev, "spatial resolve") == 0u32
-    // Core PainterExtras upscaler state remains completely untouched!
-    assert !t.has_upscaler_resources()
-    assert !t.extras.w10.last_cross_upscaler_used
+    assert t.uses_ext_upscaler()
     assert k.dev.complete_fence(f0)
 
     // 2. Mock UpscalerProvider returns .FallbackTsr -> built-in TSR executes normally!
@@ -722,6 +882,7 @@ test "B1-3: Mock UpscalerProvider Handled cleanly bypasses built-in TSR without 
     k.dev.begin_frame()
     let f1 = t.draw_with_extensions(mut k, p, Onset { cut: false, jitter: true }, mut ext_fallback)?
     assert ext_fallback.upscaler.calls == 1u32
+    assert !t.uses_ext_upscaler()
     assert ext_count_pass_labels(k.dev, "motion reprojection and upscale") == 1u32
     assert k.dev.complete_fence(f1)
 

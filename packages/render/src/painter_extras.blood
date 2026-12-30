@@ -1832,15 +1832,13 @@ pub struct PainterW10Stages {
     pub hdr10_ui_overlay: Option<pe_gpu_abi.ImageView> = .None
     pub last_hdr10_used: bool = false
 
-    // W10-G7: Cross-Vendor Upscaler Abstraction (`Upscale`: DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal)
-    pub upscaler_policy: CrossVendorUpscalerPolicy = CrossVendorUpscalerPolicy {}
+    // Upscaler preference metadata forwarded to external `pe_plugin.UpscalerProvider`s (0 GPU resources in core).
+    pub upscaler_policy: UpscalerPolicy = UpscalerPolicy {}
     pub upscaler_adapter: Option<UpscalerAdapterProfile> = .None
-    pub cross_upscaler: CrossVendorUpscaler
-    pub last_cross_upscaler_used: bool = false
 }
 
 pub fn PainterW10Stages.new() -> PainterW10Stages {
-    PainterW10Stages { cross_upscaler: CrossVendorUpscaler.new() }
+    PainterW10Stages {}
 }
 
 pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
@@ -1855,7 +1853,6 @@ pub fn PainterW10Stages.has_any_resources(w: PainterW10Stages) -> bool {
         || !(w.restir_bridge is .None)
         || !(w.hdr10_display is .None)
         || !(w.hdr10_target is .None)
-        || w.cross_upscaler.is_active()
 }
 
 fn PainterW10Stages.release_hwrt_tlas(mut w: PainterW10Stages, mut k: Keeper) {
@@ -1933,11 +1930,6 @@ fn PainterW10Stages.release_hdr10(mut w: PainterW10Stages, mut k: Keeper) {
     w.last_hdr10_used = false
 }
 
-fn PainterW10Stages.release_cross_upscaler(mut w: PainterW10Stages, mut k: Keeper) {
-    w.cross_upscaler.retire(mut k.dev)
-    w.last_cross_upscaler_used = false
-}
-
 fn PainterW10Stages.on_resize(mut w: PainterW10Stages, mut k: Keeper, drawn_changed: bool) {
     if drawn_changed {
         w.release_vis_binned(mut k)
@@ -1945,7 +1937,6 @@ fn PainterW10Stages.on_resize(mut w: PainterW10Stages, mut k: Keeper, drawn_chan
         w.release_restir(mut k)
     }
     w.release_hdr10_target(mut k)
-    w.release_cross_upscaler(mut k)
 }
 
 fn PainterW10Stages.give_back(mut w: PainterW10Stages, mut k: Keeper) {
@@ -1955,7 +1946,6 @@ fn PainterW10Stages.give_back(mut w: PainterW10Stages, mut k: Keeper) {
     w.release_rt_translucency(mut k)
     w.release_restir(mut k)
     w.release_hdr10(mut k)
-    w.release_cross_upscaler(mut k)
 }
 
 /// Active `RenderToggles` driving `LiveFrameSpine`, `Signals` specialization, and W10 GPU stages.
@@ -1982,7 +1972,6 @@ pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: Render
         if !t.mega_lights_enabled { t.release_w12_compose(mut k) }
     }
     if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
-    if !toggles.cross_vendor_upscale { t.extras.w10.release_cross_upscaler(mut k) }
     if !toggles.rvt { t.extras.release_rvt(mut k) }
     if !toggles.sss_profiles { t.extras.release_sss_profiles(mut k) }
     if !toggles.fft_bloom { t.extras.release_fft_bloom(mut k) }
@@ -2032,8 +2021,6 @@ pub fn Painter.uses_hair_groom(t: Painter) -> bool { t.extras.w10.last_hair_sim_
 pub fn Painter.uses_rt_translucency(t: Painter) -> bool { t.extras.w10.last_rt_translucency_used }
 pub fn Painter.uses_restir_gi_pt(t: Painter) -> bool { t.extras.w10.last_restir_used }
 pub fn Painter.uses_hdr10_display(t: Painter) -> bool { t.extras.w10.last_hdr10_used }
-pub fn Painter.uses_cross_vendor_upscale(t: Painter) -> bool { t.extras.w10.last_cross_upscaler_used }
-pub fn Painter.cross_upscaler_kind(t: Painter) -> pe_gpu_abi.UpscalerKind { t.extras.w10.cross_upscaler.active_kind }
 
 /// Installs a custom `HairGroomAsset` (e.g. a full 100k+ strand scalp groom) onto `Painter` for `W10-G3`.
 pub fn Painter.install_hair_groom(mut t: Painter, mut k: Keeper, asset: view HairGroomAsset, dsm_res: u32 = 256u32) fails { KeepError, pe_gpu_abi.AbiError } {
@@ -2235,8 +2222,8 @@ pub fn Painter.set_hdr10_config(mut t: Painter, mut k: Keeper, cfg: Hdr10Display
     }
 }
 
-/// Configures `W10-G7` cross-vendor upscaler policy (DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal) and optional adapter override.
-pub fn Painter.set_upscaler_policy(mut t: Painter, policy: CrossVendorUpscalerPolicy, adapter: Option<UpscalerAdapterProfile> = .None) {
+/// Records upscaler policy metadata & optional hardware adapter profile forwarded to external `UpscalerProvider`s.
+pub fn Painter.set_upscaler_policy(mut t: Painter, policy: UpscalerPolicy, adapter: Option<UpscalerAdapterProfile> = .None) {
     t.extras.w10.upscaler_policy = policy
     t.extras.w10.upscaler_adapter = adapter
 }
@@ -3765,89 +3752,6 @@ fn Painter.record_w10_rt_translucency(mut t: Painter, mut k: Keeper, mut e: pe_g
     let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
     t.extras.spine.record_executed(.Reflections, "rt_translucency_refl", "toggle", "rt_translucency", true, delta, dispatches / 2u32, 0u32)
     t.extras.spine.record_executed(.Translucency, "rt_translucency", "toggle", "rt_translucency", true, 0i64, dispatches - dispatches / 2u32, draws)
-}
-
-/// `W10-G7`: Cross-Vendor Upscaler Abstraction (`SpineSlot.Upscale`: DLSS 4 / MetalFX / XeSS 2 / GPU FSR 3.1 Temporal).
-fn Painter.try_record_w10_cross_upscaler(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
-    comp_img: pe_gpu_abi.Image, turn: u64, fresh: bool, aside: pe_math.Vec2, debug: u32, offline: bool,
-) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    if !t.extras.toggles.cross_vendor_upscale {
-        if t.extras.w10.cross_upscaler.is_active() { t.extras.w10.release_cross_upscaler(mut k) }
-        t.extras.w10.last_cross_upscaler_used = false
-        return false
-    }
-    if offline || debug != 0u32 || t.extras.screen.programs is .Some(_) {
-        t.extras.w10.last_cross_upscaler_used = false
-        return false
-    }
-    let before_leases = k.dev.leases.live_count().to_i64()
-    let adapter = match t.extras.w10.upscaler_adapter {
-        .Some(a) => a
-        .None => {
-            let feats = k.dev.features | pe_gpu_abi.FEAT_UPSCALE_FSR3
-            if (k.dev.features & (pe_gpu_abi.FEAT_UPSCALE_TEMPORAL | pe_gpu_abi.FEAT_UPSCALE_SPATIAL)) != 0u32 {
-                UpscalerAdapterProfile.apple_metal(feats)
-            } else {
-                UpscalerAdapterProfile.webgpu(feats)
-            }
-        }
-    }
-    let policy = t.extras.w10.upscaler_policy
-    if policy.requested == .Auto {
-        if t.upscaler_mode == .Metalfx { policy.requested = .MetalFxSpatial }
-        else if t.upscaler_mode == .MetalfxTemporal { policy.requested = .MetalFxTemporal }
-    }
-    let active = t.extras.w10.cross_upscaler.configure_sizes(
-        mut k.dev, policy, adapter, t.drawn, t.shown,
-        HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
-    )?
-    if !active {
-        t.extras.w10.last_cross_upscaler_used = false
-        return false
-    }
-    let temporal = t.extras.w10.cross_upscaler.is_temporal()
-    let motion_tex_id = 0u32
-    if temporal {
-        let need_new = match t.upscaler_motion {
-            .Some(um) => um.size != t.drawn
-            .None => true
-        }
-        if need_new {
-            if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-                old_um.give_back(mut k)
-            }
-            t.upscaler_motion = .Some(UpscalerMotionPass.new(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion)?)
-        }
-        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um_in) {
-            let um = move um_in
-            um.sync_motion_view(mut k, t.canvas.motion)?
-            um.encode(mut e)
-            motion_tex_id = um.image.id
-            t.upscaler_motion = .Some(move um)
-        }
-    }
-    let jitter_px = pe_math.Vec2.new(
-        aside.x * 0.5f32 * t.drawn[0u64].to_f32(),
-        -aside.y * 0.5f32 * t.drawn[1u64].to_f32(),
-    )
-    let dispatched = t.extras.w10.cross_upscaler.dispatch_inputs(mut e, LiveUpscalerInputs {
-        color_tex: comp_img.id
-        depth_tex: if temporal { t.canvas.depth_image.id } else { 0u32 }
-        motion_tex: motion_tex_id
-        output_tex: t.canvas.history_images[turn].id
-        jitter: jitter_px
-        reset: fresh
-        sharpness: policy.sharpness
-    })
-    if dispatched {
-        t.extras.w10.last_cross_upscaler_used = true
-        t.last_upscaler_used = true
-        t.extras.last_passes.push("cross vendor upscale")
-        let delta = k.dev.leases.live_count().to_i64() - before_leases
-        t.extras.spine.record_executed(.Upscale, "cross_vendor_upscale", "game.json", "cross_vendor_upscale", true, delta, 1u32, 0u32)
-    }
-    dispatched
 }
 
 /// `W10-G6`: HDR10 PQ ST.2084 Rec.2020 / macOS XDR EDR / HLG + SDR-in-HDR UI + 32^3 3D LUT (`SpineSlot.DisplayEncode`).

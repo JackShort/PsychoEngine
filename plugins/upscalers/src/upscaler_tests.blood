@@ -1,0 +1,508 @@
+/// Comprehensive verification suite for `plugins/upscalers` (`pe-upscalers`):
+///   1. `LiveUpscaler` capability selection, spatial degradation, steady-state zero-command no-op,
+///      and deferred retirement on `.Tsr`.
+///   2. `CrossVendorUpscalerPolicy` quality presets (`UltraPerformance 3.0x` .. `NativeAA 1.0x`),
+///      Halton(2, 3) jitter schedule (`ceil(8 * scale^2)`), MIP bias (`-log2(scale) - 1.0`),
+///      and deterministic cross-vendor provider matrix (Apple MetalFX, NVIDIA DLSS 4, AMD FSR 3.1,
+///      Intel XeSS 2, WebGPU).
+///   3. `CrossVendorUpscaler` 4-frame jittered lifecycle, resize, reset, and zero leaked leases.
+///   4. `VendorUpscalerProvider` implementing `pe_plugin.UpscalerProvider` end-to-end with
+///      `pe_render.Painter.draw_with_extensions`:
+///      - Strictly O(1) dormant when `.Tsr` (0 GPU allocs, core TSR executes untouched)
+///      - MetalFX Temporal & Spatial dispatch, motion-vector conversion, resize reconfiguration,
+///        history reset, unsupported-device TSR fallback, and dynamic toggle-off with 0 leaked GPU leases!
+namespace pe_upscalers
+
+priv fn uv_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn uv_count_op(d: pe_gpu_abi.GpuDevice, wanted_op: u32) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == wanted_op { n += 1u32 }
+        at += words
+    }
+    n
+}
+
+priv fn uv_count_pass_labels(d: pe_gpu_abi.GpuDevice, exact: str) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    let cmds = d.stream.cmds.view_of()
+    let pay = d.stream.payload.view_of()
+    while at < cmds.len() {
+        let head = cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && at + 2u64 < cmds.len() {
+            let off = cmds[at + 1u64].to_u64()
+            let sz = cmds[at + 2u64].to_u64()
+            if off + sz <= pay.len() {
+                let label = std.text.from_utf8_lossy(pay[off..off + sz])
+                if label == exact { n += 1u32 }
+            }
+        }
+        at += words
+    }
+    n
+}
+
+priv fn uv_test_picture(width: u32, height: u32) -> pe_render.Picture fails { art.ArtError } {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.5f32, 1.5f32, 1.5f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(pe_render.Placed {
+        mesh: 0u32, tag: 2001u32
+        look: pe_render.Look { color: pe_math.vec3(0.65f32, 0.58f32, 0.52f32), roughness: 0.4f32 }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, 0.75f32, -2.5f32))
+    })
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 2.0f32, 5.5f32)
+            target: pe_math.vec3(0.0f32, 0.75f32, -2.5f32)
+            near: 0.1f32, far: 250.0f32, width, height
+        }
+        scenery: art.Geometry.new()
+        models: move models
+        textures: pe_render.Textures.none()
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 3.2f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+            solar: pe_math.vec4(0.32f32, 0.86f32, 0.39f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.vec3(0.3f32, 0.35f32, 0.45f32)
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(8u64 * 4u64 * 8u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: [none; 5]
+            weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32
+            land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard, traces: false
+    }
+}
+
+test "LiveUpscaler selects MetalFX Spatial/Temporal by capability and falls back cleanly to TSR" {
+    assert std.mem.size_of<LiveUpscalerInputs>() < 104u64
+
+    // 1. Device with no upscaler features always falls back to TSR
+    let dev_plain = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 2u64)
+    let up = LiveUpscaler.new(.MetalfxTemporal)
+    assert !up.configure(mut dev_plain, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], pe_gpu_abi.FMT_RGBA16FLOAT)?
+    assert !up.is_active() && up.active_kind == .None
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    assert !up.dispatch(mut enc0, LiveUpscalerInputs { color_tex: 1u32, output_tex: 2u32 })
+
+    // 2. Spatial-only device degrades .MetalfxTemporal gracefully to .MetalFxSpatial
+    let dev_spatial = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 2u64)
+    dev_spatial.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL)
+    assert up.configure(mut dev_spatial, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
+    assert up.is_active() && up.active_kind == .MetalFxSpatial
+    assert up.depth_format == pe_gpu_abi.FMT_NONE && up.motion_format == pe_gpu_abi.FMT_NONE
+    let before_cmds = dev_spatial.stream.cmd_count
+    assert up.configure(mut dev_spatial, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
+    assert dev_spatial.stream.cmd_count == before_cmds
+
+    // 3. Full MetalFX device activates .MetalFxTemporal, dispatches, resizes, and retires cleanly on .Tsr
+    let dev_full = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 3u64)
+    dev_full.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL)
+    let up2 = LiveUpscaler.new(.MetalfxTemporal)
+    assert up2.configure(mut dev_full, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
+    assert up2.is_active() && up2.active_kind == .MetalFxTemporal
+    let first_id = match up2.handle { .Some(h) => h.id, .None => 0u32 }
+    assert first_id != 0u32
+
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    assert up2.dispatch(mut enc1, LiveUpscalerInputs {
+        color_tex: 10u32, depth_tex: 11u32, motion_tex: 12u32, output_tex: 13u32,
+        jitter: pe_math.Vec2.new(0.25f32, -0.25f32), reset: true, sharpness: 0.6f32,
+    })
+    assert up2.dispatches == 1u64
+    let fence = dev_full.queue_submit(enc1)?
+
+    assert !up2.configure(mut dev_full, .Tsr, [640u32, 360u32], [1280u32, 720u32], pe_gpu_abi.FMT_RGBA16FLOAT)?
+    assert !up2.is_active() && up2.handle is .None
+    assert dev_full.complete_fence(fence)
+    assert pe_gpu_abi.validate_command_words(dev_full.stream.cmds.view_of()) == .Some(dev_full.stream.cmd_count)
+}
+
+test "W10-G7: UpscalerQualityPreset dimensions, Halton(2,3) 8*scale^2 jitter schedule, and MIP bias" {
+    assert std.mem.size_of<UpscalerAdapterProfile>() < 104u64
+    assert std.mem.size_of<CrossVendorUpscalerPolicy>() < 104u64
+
+    let presets: [UpscalerQualityPreset; 6] = [
+        .UltraPerformance, .Performance, .Balanced, .Quality, .UltraQuality, .NativeAA,
+    ]
+    let expected_scales: [f32; 6] = [3.0f32, 2.0f32, 1.7f32, 1.5f32, 1.3f32, 1.0f32]
+    let expected_phases: [u32; 6] = [72u32, 32u32, 24u32, 18u32, 14u32, 8u32]
+
+    for i in 0u64..6u64 {
+        let p = presets[i]
+        assert uv_abs(p.scale_factor() - expected_scales[i]) < 1.0e-5f32
+        assert uv_abs(p.render_scale() * p.scale_factor() - 1.0f32) < 1.0e-5f32
+        assert UpscalerQualityPreset.parse(p.name()) == .Some(p)
+        assert upscaler_jitter_phase_count(p.scale_factor()) == expected_phases[i]
+    }
+    assert UpscalerQualityPreset.parse("unknown") == .None
+
+    assert UpscalerQualityPreset.UltraPerformance.render_dimensions([1920u32, 1080u32]) == [640u32, 360u32]
+    assert UpscalerQualityPreset.Performance.render_dimensions([1920u32, 1080u32]) == [960u32, 540u32]
+    assert UpscalerQualityPreset.Quality.render_dimensions([1920u32, 1080u32]) == [1280u32, 720u32]
+    assert UpscalerQualityPreset.NativeAA.render_dimensions([1920u32, 1080u32]) == [1920u32, 1080u32]
+    assert UpscalerQualityPreset.Performance.render_dimensions([1280u32, 720u32]) == [640u32, 360u32]
+    let bal = UpscalerQualityPreset.Balanced.render_dimensions([1920u32, 1080u32])
+    assert bal[0u64] >= 1128u32 && bal[0u64] <= 1131u32 && bal[1u64] >= 634u32 && bal[1u64] <= 636u32
+    let uq = UpscalerQualityPreset.UltraQuality.render_dimensions([1920u32, 1080u32])
+    assert uq[0u64] >= 1476u32 && uq[0u64] <= 1478u32 && uq[1u64] >= 830u32 && uq[1u64] <= 832u32
+
+    assert uv_abs(upscaler_mip_bias(1.0f32) - (-1.0f32)) < 1.0e-5f32
+    assert uv_abs(upscaler_mip_bias(2.0f32) - (-2.0f32)) < 1.0e-5f32
+    assert uv_abs(upscaler_mip_bias(1.5f32) - (-1.5849625f32)) < 1.0e-4f32
+    assert uv_abs(upscaler_mip_bias(3.0f32) - (-2.5849625f32)) < 1.0e-4f32
+    assert upscaler_mip_bias(3.0f32) < upscaler_mip_bias(2.0f32)
+    assert upscaler_mip_bias(2.0f32) < upscaler_mip_bias(1.5f32)
+    assert upscaler_mip_bias(1.5f32) < upscaler_mip_bias(1.0f32)
+
+    let scale = 2.0f32
+    let phases = upscaler_jitter_phase_count(scale)
+    assert phases == 32u32
+    let j0 = upscaler_halton_jitter_px(0u32, scale)
+    assert upscaler_halton_jitter_px(phases, scale) == j0
+    let (q_nn, q_pn, q_np, q_pp) = (0u32, 0u32, 0u32, 0u32)
+    for f in 0u32..phases {
+        let j = upscaler_halton_jitter_px(f, scale)
+        assert j.x >= -0.5f32 && j.x <= 0.5f32
+        assert j.y >= -0.5f32 && j.y <= 0.5f32
+        if j.x < 0.0f32 && j.y < 0.0f32 { q_nn += 1u32 }
+        else if j.x >= 0.0f32 && j.y < 0.0f32 { q_pn += 1u32 }
+        else if j.x < 0.0f32 && j.y >= 0.0f32 { q_np += 1u32 }
+        else { q_pp += 1u32 }
+    }
+    assert q_nn >= 6u32 && q_pn >= 6u32 && q_np >= 6u32 && q_pp >= 6u32
+
+    let ndc0 = upscaler_halton_jitter_ndc(0u32, 640u32, 360u32, 2.0f32)
+    assert uv_abs(ndc0.x - (2.0f32 * j0.x / 640.0f32)) < 1.0e-6f32
+    assert uv_abs(ndc0.y - (-2.0f32 * j0.y / 360.0f32)) < 1.0e-6f32
+}
+
+test "W10-G7: deterministic cross-vendor provider selection across Apple, NVIDIA, AMD, Intel, and WebGPU" {
+    let f_spatial = pe_gpu_abi.FEAT_UPSCALE_SPATIAL
+    let f_mfx_t   = pe_gpu_abi.FEAT_UPSCALE_TEMPORAL
+    let f_dlss    = pe_gpu_abi.FEAT_UPSCALE_DLSS
+    let f_fsr3    = pe_gpu_abi.FEAT_UPSCALE_FSR3
+    let f_xess    = pe_gpu_abi.FEAT_UPSCALE_XESS
+
+    let apple_m2  = UpscalerAdapterProfile.apple_metal(f_spatial | f_mfx_t | f_fsr3)
+    let nv_dlss   = UpscalerAdapterProfile.nvidia(UPSCALER_BACKEND_DX12, f_spatial | f_fsr3 | f_dlss)
+    let nv_nodll  = UpscalerAdapterProfile.nvidia(UPSCALER_BACKEND_VULKAN, f_spatial | f_fsr3)
+    let amd_vk    = UpscalerAdapterProfile.amd(UPSCALER_BACKEND_VULKAN, f_spatial | f_fsr3)
+    let intel_dll = UpscalerAdapterProfile.intel(UPSCALER_BACKEND_DX12, f_spatial | f_fsr3 | f_xess)
+    let intel_no  = UpscalerAdapterProfile.intel(UPSCALER_BACKEND_DX12, f_spatial | f_fsr3)
+    let web_fsr3  = UpscalerAdapterProfile.webgpu(f_spatial | f_fsr3)
+    let web_sp    = UpscalerAdapterProfile.webgpu(f_spatial)
+    let web_none  = UpscalerAdapterProfile.webgpu(0u32)
+
+    let auto_pol = CrossVendorUpscalerPolicy { requested: .Auto }
+
+    assert auto_pol.select_provider(apple_m2, true) == .MetalFxTemporal
+    assert auto_pol.select_provider(nv_dlss, true) == .Dlss4
+    assert auto_pol.select_provider(nv_nodll, true) == .Fsr3Temporal
+    assert auto_pol.select_provider(amd_vk, true) == .Fsr3Temporal
+    assert auto_pol.select_provider(intel_dll, true) == .Xess2
+    assert auto_pol.select_provider(intel_no, true) == .Fsr3Temporal
+    assert auto_pol.select_provider(web_fsr3, true) == .Fsr3Temporal
+    assert auto_pol.select_provider(web_sp, true) == .Fsr
+    assert auto_pol.select_provider(web_none, true) == .None
+
+    assert auto_pol.select_provider(apple_m2, false) == .MetalFxSpatial
+    assert auto_pol.select_provider(nv_dlss, false) == .Fsr
+    assert auto_pol.select_provider(amd_vk, false) == .Fsr
+
+    let pol_dlss = CrossVendorUpscalerPolicy { requested: .Dlss4 }
+    assert pol_dlss.select_provider(nv_dlss, true) == .Dlss4
+    assert pol_dlss.select_provider(apple_m2, true) == .Fsr3Temporal
+    assert pol_dlss.select_provider(amd_vk, true) == .Fsr3Temporal
+
+    let pol_xess = CrossVendorUpscalerPolicy { requested: .Xess2 }
+    assert pol_xess.select_provider(intel_dll, true) == .Xess2
+    assert pol_xess.select_provider(apple_m2, true) == .Fsr3Temporal
+    assert pol_xess.select_provider(nv_nodll, true) == .Fsr3Temporal
+
+    let pol_fsr3 = CrossVendorUpscalerPolicy { requested: .Fsr3Temporal }
+    assert pol_fsr3.select_provider(apple_m2, true) == .Fsr3Temporal
+    assert pol_fsr3.select_provider(nv_dlss, true) == .Fsr3Temporal
+    assert pol_fsr3.select_provider(amd_vk, true) == .Fsr3Temporal
+
+    let pol_mfx = CrossVendorUpscalerPolicy { requested: .MetalFxTemporal }
+    assert pol_mfx.select_provider(apple_m2, true) == .MetalFxTemporal
+    assert pol_mfx.select_provider(amd_vk, true) == .Fsr3Temporal
+
+    let pol_none = CrossVendorUpscalerPolicy { requested: .None }
+    assert pol_none.select_provider(apple_m2, true) == .None
+    assert pol_none.select_provider(nv_dlss, true) == .None
+}
+
+test "W12C-4: UpscalerAdapterProfile populates real vendor_id/backend and activates DLSS 4 / XeSS 2 on Windows & Linux" {
+    let f_sp = pe_gpu_abi.FEAT_UPSCALE_SPATIAL
+    let f_fsr = pe_gpu_abi.FEAT_UPSCALE_FSR3
+    let f_dlss = pe_gpu_abi.FEAT_UPSCALE_DLSS
+    let f_xess = pe_gpu_abi.FEAT_UPSCALE_XESS
+    let pol_auto = CrossVendorUpscalerPolicy { requested: .Auto }
+
+    let nv_dx12 = UpscalerAdapterProfile.from_adapter_info(UPSCALER_VENDOR_NVIDIA, UPSCALER_BACKEND_DX12, f_sp | f_fsr | f_dlss)
+    assert nv_dx12.vendor_id == UPSCALER_VENDOR_NVIDIA && nv_dx12.backend == UPSCALER_BACKEND_DX12
+    assert pol_auto.select_provider(nv_dx12, true) == .Dlss4
+
+    let intel_vk = UpscalerAdapterProfile.from_adapter_info(UPSCALER_VENDOR_INTEL, UPSCALER_BACKEND_VULKAN, f_sp | f_fsr | f_xess)
+    assert intel_vk.vendor_id == UPSCALER_VENDOR_INTEL && intel_vk.backend == UPSCALER_BACKEND_VULKAN
+    assert pol_auto.select_provider(intel_vk, true) == .Xess2
+
+    let inferred_nv = UpscalerAdapterProfile.from_features(f_sp | f_fsr | f_dlss)
+    assert inferred_nv.vendor_id == UPSCALER_VENDOR_NVIDIA
+    assert inferred_nv.backend == UPSCALER_BACKEND_VULKAN || inferred_nv.backend == UPSCALER_BACKEND_DX12
+    assert pol_auto.select_provider(inferred_nv, true) == .Dlss4
+
+    let inferred_intel = UpscalerAdapterProfile.from_features(f_sp | f_fsr | f_xess)
+    assert inferred_intel.vendor_id == UPSCALER_VENDOR_INTEL
+    assert pol_auto.select_provider(inferred_intel, true) == .Xess2
+
+    assert pol_auto.select_provider(UpscalerAdapterProfile.webgpu(f_fsr | f_dlss), true) == .Dlss4
+    assert pol_auto.select_provider(UpscalerAdapterProfile.webgpu(f_fsr | f_xess), true) == .Xess2
+    let win_mistag_nv = UpscalerAdapterProfile.apple_metal(f_sp | f_fsr | f_dlss)
+    assert pol_auto.select_provider(win_mistag_nv, true) == .Dlss4
+    assert pol_auto.select_provider(win_mistag_nv, false) == .Fsr
+
+    let amd_vk = UpscalerAdapterProfile.amd(UPSCALER_BACKEND_VULKAN, f_sp | f_fsr | f_dlss)
+    assert pol_auto.select_provider(amd_vk, true) == .Fsr3Temporal
+
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 11u64)
+    dev.set_features(f_sp | f_fsr | f_dlss)
+    let up = CrossVendorUpscaler.new(pol_auto, UpscalerAdapterProfile.webgpu(f_fsr))
+    assert up.configure(
+        mut dev, pol_auto, UpscalerAdapterProfile.webgpu(f_fsr), [1280u32, 720u32],
+        pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
+    )?
+    assert up.active_kind == .Dlss4
+    assert up.adapter.vendor_id == UPSCALER_VENDOR_NVIDIA
+    up.retire(mut dev)
+}
+
+test "W10-G7: CrossVendorUpscaler 4-frame jittered lifecycle, steady-state no-op, resize, and zero leaked leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 7u64)
+    dev.set_features(
+        pe_gpu_abi.FEAT_UPSCALE_SPATIAL
+            | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL
+            | pe_gpu_abi.FEAT_UPSCALE_FSR3
+    )
+    let apple = UpscalerAdapterProfile.from_device(dev, UPSCALER_VENDOR_APPLE, UPSCALER_BACKEND_METAL)
+    let pol = CrossVendorUpscalerPolicy {
+        requested: .Fsr3Temporal
+        preset: .Performance
+        sharpness: 0.6f32
+        color_mode: pe_gpu_abi.UPSCALE_MODE_HDR
+    }
+
+    let up = CrossVendorUpscaler.new(pol, apple)
+    assert up.configure(
+        mut dev, pol, apple, [1280u32, 720u32],
+        pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
+    )?
+    assert up.is_active() && up.is_temporal()
+    assert up.active_kind == .Fsr3Temporal
+    assert up.in_size == [640u32, 360u32] && up.out_size == [1280u32, 720u32]
+    assert uv_abs(up.mip_bias() - (-2.0f32)) < 1.0e-5f32
+
+    let cmds_after_create = dev.stream.cmd_count
+    assert up.configure(
+        mut dev, pol, apple, [1280u32, 720u32],
+        pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
+    )?
+    assert dev.stream.cmd_count == cmds_after_create
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let prev_jit = pe_math.Vec2.new(99.0f32, 99.0f32)
+    for _ in 0u32..4u32 {
+        let jit = up.current_jitter_px()
+        assert jit != prev_jit
+        prev_jit = jit
+        assert up.dispatch(mut enc, 10u32, 11u32, 12u32, 0u32, 13u32, false)
+    }
+    assert up.frame_index == 4u32 && up.dispatches == 4u64
+    assert up.dispatch(mut enc, 10u32, 11u32, 12u32, 0u32, 13u32, true)
+    assert up.frame_index == 1u32 && up.dispatches == 5u64
+    let fence1 = dev.queue_submit(enc)?
+
+    let pol_auto = CrossVendorUpscalerPolicy {
+        requested: .Auto
+        preset: .Quality
+        sharpness: 0.5f32
+        color_mode: pe_gpu_abi.UPSCALE_MODE_HDR
+    }
+    assert up.configure(
+        mut dev, pol_auto, apple, [1920u32, 1080u32],
+        pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT,
+    )?
+    assert up.active_kind == .MetalFxTemporal
+    assert up.in_size == [1280u32, 720u32] && up.out_size == [1920u32, 1080u32]
+    assert up.frame_index == 0u32
+
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    assert up.dispatch_inputs(mut enc2, LiveUpscalerInputs {
+        color_tex: 20u32, depth_tex: 21u32, motion_tex: 22u32, output_tex: 23u32,
+        jitter: up.current_jitter_px(), reset: true, sharpness: 0.5f32,
+    })
+    let fence2 = dev.queue_submit(enc2)?
+
+    up.retire(mut dev)
+    assert !up.is_active()
+    assert dev.complete_fence(fence1)
+    assert dev.complete_fence(fence2)
+    assert dev.leases.live_count() == 0u64
+    assert dev.leases.retired_count() == 0u64
+    assert uv_count_op(dev, pe_gpu_abi.OP_CREATE_UPSCALER) == 2u32
+    assert uv_count_op(dev, pe_gpu_abi.OP_DISPATCH_UPSCALER) == 6u32
+    assert uv_count_op(dev, pe_gpu_abi.OP_DESTROY_UPSCALER) == 2u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(dev.stream.cmd_count)
+}
+
+test "Wave B4-UPSCALERS: VendorUpscalerProvider O(1) dormancy, MetalFX Temporal/Spatial via Painter.draw_with_extensions, resize, and 0 leaks" {
+    let k = pe_render.Keeper.new(128u32, 64u32, 1u64 << 30u64)
+    k.dev.set_features(
+        pe_gpu_abi.FEAT_UPSCALE_SPATIAL
+            | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL
+            | pe_gpu_abi.FEAT_UPSCALE_FSR3,
+    )
+    let pic = uv_test_picture(64u32, 32u32)?
+    let painter = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions { shown: .Some([128u32, 64u32]) })?
+
+    // 1. Dormant (.Tsr) VendorUpscalerProvider -> slot_mask == 0, 0 GPU allocations, core TSR runs untouched!
+    let dormant_ext = pe_plugin.render_extensions_upscaler(VendorUpscalerProvider.dormant())
+    assert !pe_plugin.UpscalerProvider.is_active(dormant_ext.upscaler)
+    assert pe_plugin.RenderExtensions.slot_mask(dormant_ext) == pe_plugin.EXT_NONE
+    k.dev.begin_frame()
+    let f0 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut dormant_ext)?
+    assert painter.ext_mask == pe_plugin.EXT_NONE
+    assert !painter.uses_ext_upscaler()
+    assert !dormant_ext.upscaler.has_gpu_resources() && dormant_ext.upscaler.dispatches() == 0u64
+    assert uv_count_op(k.dev, pe_gpu_abi.OP_DISPATCH_UPSCALER) == 0u32
+    assert uv_count_pass_labels(k.dev, "motion reprojection and upscale") == 1u32
+    assert k.dev.complete_fence(f0)
+
+    // 2. Active .MetalfxTemporal VendorUpscalerProvider -> motion-convert + MetalFX Temporal bypasses TSR!
+    let ext = pe_plugin.render_extensions_upscaler(VendorUpscalerProvider.from_mode(.MetalfxTemporal))
+    assert pe_plugin.UpscalerProvider.is_active(ext.upscaler)
+    assert pe_plugin.RenderExtensions.slot_mask(ext) == pe_plugin.EXT_UPSCALER
+    k.dev.begin_frame()
+    let f1 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut ext)?
+    assert painter.uses_ext_upscaler()
+    assert ext.upscaler.active_kind() == .MetalFxTemporal
+    assert ext.upscaler.handle_id() > 0u32
+    assert ext.upscaler.dispatches() == 1u64
+    assert ext.upscaler.has_gpu_resources()
+    assert uv_abs(ext.upscaler.scale_factor() - 2.0f32) < 1.0e-5f32
+    assert uv_abs(ext.upscaler.mip_bias() - (-2.0f32)) < 1.0e-5f32
+    assert uv_count_op(k.dev, pe_gpu_abi.OP_DISPATCH_UPSCALER) == 1u32
+    assert uv_count_pass_labels(k.dev, "upscaler motion convert") == 1u32
+    assert uv_count_pass_labels(k.dev, "motion reprojection and upscale") == 0u32
+    assert k.dev.complete_fence(f1)
+
+    // 3. Steady-state frame 2 reuses existing scaler & motion pass without reallocating!
+    let leases_steady = k.dev.leases.live_count()
+    let h1 = ext.upscaler.handle_id()
+    k.dev.begin_frame()
+    let f2 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: false, jitter: true }, mut ext)?
+    assert ext.upscaler.handle_id() == h1 && ext.upscaler.dispatches() == 2u64
+    assert k.dev.leases.live_count() == leases_steady
+    assert k.dev.complete_fence(f2)
+
+    // 4. Resize (64x32 -> 80x40, shown 160x80) reconfigures scaler & motion pass cleanly!
+    pic.lens.width = 80u32
+    pic.lens.height = 40u32
+    painter.resize_targets(mut k, [80u32, 40u32], [160u32, 80u32])?
+    k.dev.begin_frame()
+    let f3 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut ext)?
+    assert ext.upscaler.active_kind() == .MetalFxTemporal && ext.upscaler.dispatches() == 3u64
+    assert k.dev.complete_fence(f3)
+
+    // 5. Switch to .Metalfx (Spatial) retires motion-convert pass and runs MetalFX Spatial!
+    ext.upscaler.set_mode(mut k.dev, .Metalfx)
+    k.dev.begin_frame()
+    let f4 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: false }, mut ext)?
+    assert ext.upscaler.active_kind() == .MetalFxSpatial && ext.upscaler.dispatches() == 4u64
+    assert uv_count_pass_labels(k.dev, "upscaler motion convert") == 0u32
+    assert k.dev.complete_fence(f4)
+
+    // 6. Switch to CrossVendorUpscalerPolicy (.Fsr3Temporal) -> allocates FSR 3.1 Temporal!
+    ext.upscaler.set_policy(mut k.dev, CrossVendorUpscalerPolicy { requested: .Fsr3Temporal }, .None)
+    k.dev.begin_frame()
+    let f5 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut ext)?
+    assert ext.upscaler.active_kind() == .Fsr3Temporal && ext.upscaler.dispatches() == 5u64
+    assert uv_count_pass_labels(k.dev, "upscaler motion convert") == 1u32
+    assert k.dev.complete_fence(f5)
+
+    // 7. Switch back to .Tsr retires ALL vendor GPU resources and restores built-in core TSR!
+    ext.upscaler.set_mode(mut k.dev, .Tsr)
+    assert !ext.upscaler.has_gpu_resources()
+    assert pe_plugin.RenderExtensions.slot_mask(ext) == pe_plugin.EXT_NONE
+    k.dev.begin_frame()
+    let f6 = painter.draw_with_extensions(mut k, pic, pe_render.Onset { cut: true, jitter: true }, mut ext)?
+    assert !painter.uses_ext_upscaler()
+    assert uv_count_pass_labels(k.dev, "motion reprojection and upscale") == 1u32
+    assert k.dev.complete_fence(f6)
+
+    // 8. Full teardown -> 0 leaked GPU leases!
+    pe_plugin.RenderExtensions.retire(mut ext, mut k.dev)
+    painter.give_back(mut k)
+    let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fd)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "Wave B4-UPSCALERS: VendorUpscalerProvider falls back cleanly to core TSR on unsupported GPU and degrades Temporal to Spatial" {
+    // 1. Plain device (no upscaler capability): .MetalfxTemporal returns .FallbackTsr -> built-in TSR executes!
+    let k1 = pe_render.Keeper.new(128u32, 64u32, 512u64 << 20u64)
+    let pic1 = uv_test_picture(64u32, 32u32)?
+    let p1 = pe_render.Painter.new(mut k1, pic1, pe_render.PainterOptions { shown: .Some([128u32, 64u32]) })?
+    let ext1 = pe_plugin.render_extensions_upscaler(VendorUpscalerProvider.from_mode(.MetalfxTemporal))
+    k1.dev.begin_frame()
+    let f1 = p1.draw_with_extensions(mut k1, pic1, pe_render.Onset { cut: true, jitter: true }, mut ext1)?
+    assert !p1.uses_ext_upscaler()
+    assert !ext1.upscaler.has_gpu_resources() && ext1.upscaler.dispatches() == 0u64
+    assert uv_count_pass_labels(k1.dev, "motion reprojection and upscale") == 1u32
+    assert k1.dev.complete_fence(f1)
+    pe_plugin.RenderExtensions.retire(mut ext1, mut k1.dev)
+    p1.give_back(mut k1)
+    let f1d = k1.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k1.dev.complete_fence(f1d) && k1.dev.leases.live_count() == 0u64
+
+    // 2. Spatial-only device: .MetalfxTemporal degrades gracefully to .MetalFxSpatial (0 motion-convert pass!)
+    let k2 = pe_render.Keeper.new(128u32, 64u32, 512u64 << 20u64)
+    k2.dev.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL)
+    let pic2 = uv_test_picture(64u32, 32u32)?
+    let p2 = pe_render.Painter.new(mut k2, pic2, pe_render.PainterOptions { shown: .Some([128u32, 64u32]) })?
+    let ext2 = pe_plugin.render_extensions_upscaler(VendorUpscalerProvider.from_mode(.MetalfxTemporal))
+    k2.dev.begin_frame()
+    let f2 = p2.draw_with_extensions(mut k2, pic2, pe_render.Onset { cut: true, jitter: true }, mut ext2)?
+    assert p2.uses_ext_upscaler()
+    assert ext2.upscaler.active_kind() == .MetalFxSpatial && ext2.upscaler.dispatches() == 1u64
+    assert uv_count_pass_labels(k2.dev, "upscaler motion convert") == 0u32
+    assert k2.dev.complete_fence(f2)
+    pe_plugin.RenderExtensions.retire(mut ext2, mut k2.dev)
+    p2.give_back(mut k2)
+    let f2d = k2.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k2.dev.complete_fence(f2d) && k2.dev.leases.live_count() == 0u64
+}

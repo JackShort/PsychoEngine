@@ -1,12 +1,11 @@
 /// Live hardware/native upscaler stage wrapping `pe_gpu_abi` `create_upscaler` /
 /// `dispatch_upscaler` / `destroy_upscaler` (Apple MetalFX Spatial & Temporal when
 /// `world.UpscalerMode` selects `.Metalfx` / `.MetalfxTemporal` and the backend exposes
-/// `FEAT_UPSCALE_SPATIAL` / `FEAT_UPSCALE_TEMPORAL`, falling back cleanly to native TSR
+/// `FEAT_UPSCALE_SPATIAL` / `FEAT_UPSCALE_TEMPORAL`, falling back cleanly to core TSR
 /// otherwise).
 ///
-/// Pure Venom (`caps: []`, zero `std.Unsafe`, Wasm32 clean). Ready for a 5-line hookup in
-/// `Painter.draw` during Wave W9-B1.
-namespace pe_render
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, strictly O(1) dormant).
+namespace pe_upscalers
 
 /// Per-frame texture & temporal inputs for `LiveUpscaler.dispatch` (36 bytes, `< 104 B`).
 @derive(Copy, Eq, Show)
@@ -21,9 +20,9 @@ pub struct LiveUpscalerInputs {
     pub sharpness: f32 = 0.5f32
 }
 
-/// Live hardware/provider upscaler stage owned by a renderer/painter.
+/// Live hardware/provider upscaler stage owned by `VendorUpscalerProvider` or desktop hosts.
 /// Manages deferred resource retirement via `pe_gpu_abi.GpuDevice.destroy_upscaler`,
-/// zero-allocation steady-state `configure`, and automatic TSR fallback.
+/// zero-allocation steady-state `configure`, and automatic core TSR fallback.
 pub struct LiveUpscaler {
     pub requested: world.UpscalerMode = .Tsr
     pub active_kind: pe_gpu_abi.UpscalerKind = .None
@@ -43,7 +42,7 @@ pub fn LiveUpscaler.new(requested: world.UpscalerMode = .Tsr) -> LiveUpscaler {
 
 /// Resolves which `pe_gpu_abi.UpscalerKind` should execute for `requested` on `dev`.
 /// Returns `.None` whenever `requested == .Tsr`, dimensions are invalid, or the active GPU
-/// device lacks the required upscaler capability bit — instructing the caller to run TSR.
+/// device lacks the required upscaler capability bit — instructing the caller to run core TSR.
 @deterministic
 pub fn LiveUpscaler.select_kind(
     requested: world.UpscalerMode,
@@ -85,7 +84,7 @@ pub fn LiveUpscaler.select_kind(
 /// final output texture when a screen graph is active instead of bailing to TSR.
 pub fn LiveUpscaler.resolve_color_tex(
     comp_img: pe_gpu_abi.Image,
-    programs: Option<view ScreenPrograms>,
+    programs: Option<view pe_render.ScreenPrograms>,
 ) -> u32 {
     if programs is .Some(sp) {
         if sp.plan is .Some(plan) && !plan.resources.is_empty() {
@@ -102,7 +101,7 @@ pub fn LiveUpscaler.resolve_color_tex(
 @inline
 pub fn LiveUpscaler.supports_screen_programs(_u: LiveUpscaler) -> bool { true }
 
-/// Whether a live hardware/native upscaler handle is active (false => run native TSR).
+/// Whether a live hardware/native upscaler handle is active (false => run core TSR).
 @inline
 pub fn LiveUpscaler.is_active(u: LiveUpscaler) -> bool {
     u.handle is .Some(_) && u.active_kind != .None
@@ -123,7 +122,7 @@ pub fn LiveUpscaler.retire(mut u: LiveUpscaler, mut dev: pe_gpu_abi.GpuDevice) {
 
 /// Ensures the underlying `pe_gpu_abi.Upscaler` matches `(requested, in_size, out_size, formats)`.
 /// Returns `true` when hardware/native upscaling is ready to dispatch, or `false` when the
-/// caller should run the native TSR resolve path instead.
+/// caller should run the built-in core TSR resolve path instead.
 pub fn LiveUpscaler.configure(
     mut u: LiveUpscaler,
     mut dev: pe_gpu_abi.GpuDevice,
@@ -177,14 +176,14 @@ pub fn LiveUpscaler.configure(
     true
 }
 
-/// Convenience `Keeper` wrapper around `LiveUpscaler.configure` for `Painter.draw`.
+/// Convenience `pe_render.Keeper` wrapper around `LiveUpscaler.configure`.
 pub fn LiveUpscaler.configure_keeper(
     mut u: LiveUpscaler,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     requested: world.UpscalerMode,
     in_size: [u32; 2],
     out_size: [u32; 2],
-    color_format: u32 = HDR,
+    color_format: u32 = pe_gpu_abi.FMT_RGBA16FLOAT,
     depth_format: u32 = pe_gpu_abi.FMT_DEPTH32FLOAT,
     motion_format: u32 = pe_gpu_abi.FMT_RG16FLOAT,
     color_mode: u32 = pe_gpu_abi.UPSCALE_MODE_HDR,
@@ -192,13 +191,13 @@ pub fn LiveUpscaler.configure_keeper(
     u.configure(mut k.dev, requested, in_size, out_size, color_format, depth_format, motion_format, color_mode)?
 }
 
-/// Convenience `Keeper` wrapper around `LiveUpscaler.retire`.
-pub fn LiveUpscaler.retire_keeper(mut u: LiveUpscaler, mut k: Keeper) {
+/// Convenience `pe_render.Keeper` wrapper around `LiveUpscaler.retire`.
+pub fn LiveUpscaler.retire_keeper(mut u: LiveUpscaler, mut k: pe_render.Keeper) {
     u.retire(mut k.dev)
 }
 
 /// Encodes `OP_DISPATCH_UPSCALER` outside active render/compute passes when active.
-/// Returns `true` if dispatched, or `false` when inactive (signaling native TSR fallback).
+/// Returns `true` if dispatched, or `false` when inactive (signaling core TSR fallback).
 pub fn LiveUpscaler.dispatch(
     mut u: LiveUpscaler,
     mut enc: pe_gpu_abi.CommandEncoder,
@@ -227,55 +226,9 @@ pub fn LiveUpscaler.dispatch_screen_programs(
     mut u: LiveUpscaler,
     mut enc: pe_gpu_abi.CommandEncoder,
     comp_img: pe_gpu_abi.Image,
-    programs: Option<view ScreenPrograms>,
+    programs: Option<view pe_render.ScreenPrograms>,
     inputs: LiveUpscalerInputs,
 ) -> bool {
     let src_tex = LiveUpscaler.resolve_color_tex(comp_img, programs)
     u.dispatch(mut enc, LiveUpscalerInputs { color_tex: src_tex, ..inputs })
-}
-
-test "LiveUpscaler selects MetalFX Spatial/Temporal by capability and falls back cleanly to TSR" {
-    assert std.mem.size_of<LiveUpscalerInputs>() < 104u64
-
-    // 1. Device with no upscaler features always falls back to TSR
-    let dev_plain = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 2u64)
-    let up = LiveUpscaler.new(.MetalfxTemporal)
-    assert !up.configure(mut dev_plain, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], HDR)?
-    assert !up.is_active() && up.active_kind == .None
-    let enc0 = pe_gpu_abi.CommandEncoder.new()
-    assert !up.dispatch(mut enc0, LiveUpscalerInputs { color_tex: 1u32, output_tex: 2u32 })
-
-    // 2. Spatial-only device degrades .MetalfxTemporal gracefully to .MetalFxSpatial
-    let dev_spatial = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 2u64)
-    dev_spatial.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL)
-    assert up.configure(mut dev_spatial, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
-    assert up.is_active() && up.active_kind == .MetalFxSpatial
-    assert up.depth_format == pe_gpu_abi.FMT_NONE && up.motion_format == pe_gpu_abi.FMT_NONE
-    let before_cmds = dev_spatial.stream.cmd_count
-    // Steady-state configure is a zero-command no-op
-    assert up.configure(mut dev_spatial, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
-    assert dev_spatial.stream.cmd_count == before_cmds
-
-    // 3. Full MetalFX device activates .MetalFxTemporal, dispatches, resizes, and retires cleanly on .Tsr
-    let dev_full = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 3u64)
-    dev_full.set_features(pe_gpu_abi.FEAT_UPSCALE_SPATIAL | pe_gpu_abi.FEAT_UPSCALE_TEMPORAL)
-    let up2 = LiveUpscaler.new(.MetalfxTemporal)
-    assert up2.configure(mut dev_full, .MetalfxTemporal, [640u32, 360u32], [1280u32, 720u32], HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT)?
-    assert up2.is_active() && up2.active_kind == .MetalFxTemporal
-    let first_id = match up2.handle { .Some(h) => h.id, .None => 0u32 }
-    assert first_id != 0u32
-
-    let enc1 = pe_gpu_abi.CommandEncoder.new()
-    assert up2.dispatch(mut enc1, LiveUpscalerInputs {
-        color_tex: 10u32, depth_tex: 11u32, motion_tex: 12u32, output_tex: 13u32,
-        jitter: pe_math.Vec2.new(0.25f32, -0.25f32), reset: true, sharpness: 0.6f32,
-    })
-    assert up2.dispatches == 1u64
-    let fence = dev_full.queue_submit(enc1)?
-
-    // Switching back to .Tsr retires the upscaler cleanly (deferred until fence finishes)
-    assert !up2.configure(mut dev_full, .Tsr, [640u32, 360u32], [1280u32, 720u32], HDR)?
-    assert !up2.is_active() && up2.handle is .None
-    assert dev_full.complete_fence(fence)
-    assert pe_gpu_abi.validate_command_words(dev_full.stream.cmds.view_of()) == .Some(dev_full.stream.cmd_count)
 }

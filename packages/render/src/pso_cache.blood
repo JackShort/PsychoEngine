@@ -1238,19 +1238,6 @@ priv fn painter_hdr_readback_recipe() -> PsoComputeRecipe {
     }
 }
 
-priv fn painter_upscaler_motion_recipe() -> PsoWideRenderRecipe {
-    let tgt = PsoTargetKey { color_format: pe_gpu_abi.FMT_RG16FLOAT, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
-    let key = PsoKey.from_state(.Render, PSO_STAGE_UPSCALE, Signals {}, RenderToggles.default(), tgt, pso_fnv1a64(WGSL_UPSCALER_MOTION))
-    PsoWideRenderRecipe {
-        key
-        label: "painter_metalfx_motion_convert"
-        wgsl: WGSL_UPSCALER_MOTION
-        vs_entry: "vs_motion"
-        fs_entry: "fs_motion"
-        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
-    }
-}
-
 priv fn painter_hdr10_render_recipe(signals: Signals, toggles: RenderToggles, fmt: u32) -> PsoWideRenderRecipe {
     let wgsl = hdr10_display_render_wgsl()
     let tgt = PsoTargetKey { color_format: fmt, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
@@ -1331,11 +1318,16 @@ priv fn painter_present_key(signals: Signals, format: u32, half_floats: bool) ->
     PsoKey.from_state(.Render, PSO_STAGE_POST_TONEMAP, signals, RenderToggles.default(), tgt, painter_screen_tag("present", half_floats))
 }
 
+priv fn painter_present_lut_key(signals: Signals, format: u32, half_floats: bool) -> PsoKey {
+    let tgt = PsoTargetKey { color_format: format, depth_format: pe_gpu_abi.FMT_NONE, target_count: 1u32 }
+    PsoKey.from_state(.Render, PSO_STAGE_POST_TONEMAP, signals, RenderToggles.default(), tgt, painter_screen_tag("present_lut", half_floats))
+}
+
 /// Lazily initializes `Painter`'s `PsoPrewarmCache`, seeds the canonical `LiveFrameSpine`
 /// manifest for the active `(Signals, RenderToggles)` permutation, registers live `Painter`
 /// steady-state pipelines (`compose_lit`, `spatial_resolve`, `temporal`, `present`) under their
 /// exact canonical `PsoKey`s, and pre-compiles lazy live `Painter` passes (`compose_lit_w12`,
-/// `integrate_medium_megalights`, `hdr_region_readback`, `upscaler_motion`, and HDR10 passes)
+/// `integrate_medium_megalights`, `present_lut`, `hdr_region_readback`, and HDR10 passes)
 /// upfront before Frame 1 so `Painter.draw_deformed` serves real cached GPU handles with 0 hitches.
 pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fails { pe_gpu_abi.AbiError } {
     if t.pso_cache is .None {
@@ -1359,7 +1351,7 @@ pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fail
     let present_fmt = t.finish.present_format
 
     let compute_batch: Vec<PsoComputeRecipe> = [painter_hdr_readback_recipe()]
-    let wide_batch: Vec<PsoWideRenderRecipe> = [painter_upscaler_motion_recipe()]
+    let wide_batch: Vec<PsoWideRenderRecipe> = []
     if toggles.hdr10_display || t.finish.hdr10_direct {
         compute_batch.push(painter_hdr10_compute_recipe(sig, toggles))
         wide_batch.push(painter_hdr10_render_recipe(sig, toggles, hdr_fmt))
@@ -1379,7 +1371,7 @@ pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fail
 
     let res: Result<PsoCacheStats, pe_gpu_abi.AbiError> = try {
         // Pre-compile lazy live Painter passes directly on `t.screen` + standalone shaders so
-        // first activation of MegaLights compose/fog, MetalFX motion, HDR readback, and HDR10
+        // first activation of MegaLights compose/fog, 3D color LUT present, HDR readback, and HDR10
         // compiles ZERO pipelines mid-frame!
         let _ = cache.get_or_compile_wide_render_with_module(
             mut k, painter_compose_lit_w12_key(sig, hf), "painter_compose_lit_w12",
@@ -1388,6 +1380,10 @@ pub fn Painter.prewarm_psos(mut t: Painter, mut k: Keeper) -> PsoCacheStats fail
         let _ = cache.get_or_compile_compute_with_module(
             mut k, painter_mega_fog_key(sig, hf), "painter_integrate_medium_megalights",
             screen_mod, "integrate_medium_megalights", 0u32, .Prewarm,
+        )?
+        let _ = cache.get_or_compile_wide_render_with_module(
+            mut k, painter_present_lut_key(sig, present_fmt, hf), "painter_present_lut",
+            screen_mod, "fullscreen", "present_lut", [pe_gpu_abi.Target { format: present_fmt }], .Prewarm,
         )?
         let _ = cache.prewarm_compute_batch(mut k, compute_batch.view_of())?
         let _ = cache.prewarm_wide_render_batch(mut k, wide_batch.view_of())?
@@ -1504,24 +1500,6 @@ fn Painter.lookup_or_compile_mega_fog_pso(
     let res = try cache.get_or_compile_compute_with_module(
         mut k, key, "painter_integrate_medium_megalights", screen_mod, "integrate_medium_megalights", 0u32, phase,
     )
-    t.pso_cache = .Some(move cache)
-    match res {
-        .Ok(p) => .Some(p)
-        .Err(err) => fail err
-    }
-}
-
-/// Fetches (or compiles on miss) `painter_metalfx_motion_convert` through `t.pso_cache` when active.
-fn Painter.lookup_or_compile_upscaler_motion_pso(
-    mut t: Painter, mut k: Keeper,
-) -> Option<pe_gpu_abi.RenderPipeline> fails { pe_gpu_abi.AbiError } {
-    if t.pso_cache is .None { return .None }
-    let recipe = painter_upscaler_motion_recipe()
-    let phase = if t.count <= 1u32 { PsoLookupPhase.FirstFrame } else { PsoLookupPhase.SteadyFrame }
-    let taken = std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None)
-    let .Some(cache_in) = taken else { return .None }
-    let cache = move cache_in
-    let res = try cache.get_or_compile_wide_render(mut k, recipe, phase)
     t.pso_cache = .Some(move cache)
     match res {
         .Ok(p) => .Some(p)

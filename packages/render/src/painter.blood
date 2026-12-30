@@ -257,10 +257,8 @@ pub struct Painter {
     mega_fog_dims_buf: Option<pe_gpu_abi.Buffer> = .None
     mega_fog_params_buf: Option<pe_gpu_abi.Buffer> = .None
     mega_fog_bound_buf_id: u32 = 0u32
-    /// W9-B1 opt-in live Apple MetalFX / native upscaler (`UE6-T2-I`) — inactive by default (0 extra GPU bytes).
+    /// Authored upscaler preference mode (`.Tsr` core baseline; vendor upscalers plug in via `pe_plugin.UpscalerProvider`).
     upscaler_mode: world.UpscalerMode = .Tsr
-    upscaler: LiveUpscaler = LiveUpscaler.new(.Tsr)
-    upscaler_motion: Option<UpscalerMotionPass> = .None
     last_upscaler_used: bool = false
     /// Last applied 32^3 3D Color Grading LUT config (`UE6-T1-C`).
     last_color_lut: Option<world.ColorLutConfig> = .None
@@ -292,71 +290,6 @@ pub struct Painter {
 pub const HDR_REGION_READBACK_ID: u32 = 0x4844_5252u32
 
 const WGSL_HDR_REGION_READBACK: str = "struct ReadParams { x: u32, y: u32, w: u32, h: u32 }\n@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> dst_rgb: array<f32>;\n@group(0) @binding(2) var<uniform> params: ReadParams;\n@compute @workgroup_size(8, 8)\nfn read_hdr_rgb(@builtin(global_invocation_id) gid: vec3u) {\n    if (gid.x >= params.w || gid.y >= params.h) { return; }\n    let c = textureLoad(src_tex, vec2i(i32(params.x + gid.x), i32(params.y + gid.y)), 0);\n    let base = (gid.y * params.w + gid.x) * 3u;\n    dst_rgb[base] = c.r;\n    dst_rgb[base + 1u] = c.g;\n    dst_rgb[base + 2u] = c.b;\n}\n"
-
-/// Converts `Canvas.motion` (`RGBA16Float`, UV-space `cur - prev`) into `RG16Float` pixel-space
-/// motion vectors (`CopySrc` compatible) for `MTLFXTemporalScaler`. Lazily allocated ONLY when
-/// `.MetalfxTemporal` activates on a temporal-capable device (0 extra bytes in default/spatial/TSR frames).
-const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture_2d<f32>;\n@vertex fn vs_motion(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(uv * 2.0 - vec2f(1.0), 0.0, 1.0);\n}\n@fragment fn fs_motion(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    let dim = textureDimensions(src_motion, 0);\n    let xy = clamp(vec2i(p.xy), vec2i(0), vec2i(dim) - vec2i(1));\n    let mv = textureLoad(src_motion, xy, 0).xy;\n    return vec4f(-mv * vec2f(dim), 0.0, 0.0);\n}\n"
-
-struct UpscalerMotionPass {
-    pipeline: pe_gpu_abi.RenderPipeline
-    pipeline_from_cache: bool = false
-    bg: pe_gpu_abi.BindGroup
-    motion_view_id: u32
-    image: pe_gpu_abi.Image
-    view: pe_gpu_abi.ImageView
-    size: [u32; 2]
-}
-
-fn UpscalerMotionPass.new_with_pso(
-    mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView, cached_pipe: Option<pe_gpu_abi.RenderPipeline>,
-) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
-    let (pipeline, pipeline_from_cache) = match cached_pipe {
-        .Some(p) => (p, true)
-        .None => {
-            let sh = k.dev.create_shader_module("metalfx motion convert", WGSL_UPSCALER_MOTION)?
-            let p = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
-                label: "metalfx_motion_convert"
-                vertex: sh
-                vertex_entry: "vs_motion"
-                fragment: .Some(sh)
-                fragment_entry: "fs_motion"
-                targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
-            })?
-            k.let_go([sh.lease])
-            (p, false)
-        }
-    }
-    let bg = drawing(mut k.dev, pipeline, 0u32, [view(0u32, motion_view)])?
-    let (image, seen) = k.seen(.Rest, "metalfx motion rg16f", pe_gpu_abi.ImageDesc {
-        width, height, format: pe_gpu_abi.FMT_RG16FLOAT, usage: DRAWN | gpu.TEX_COPY_SRC
-    }, pe_gpu_abi.VIEW_2D)?
-    UpscalerMotionPass { pipeline, pipeline_from_cache, bg, motion_view_id: motion_view.id, image, view: seen, size: [width, height] }
-}
-
-fn UpscalerMotionPass.new(mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
-    UpscalerMotionPass.new_with_pso(mut k, width, height, motion_view, .None)?
-}
-
-fn UpscalerMotionPass.sync_motion_view(mut u: UpscalerMotionPass, mut k: Keeper, motion_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
-    if u.motion_view_id == motion_view.id { return }
-    k.let_go([u.bg.lease])
-    u.bg = drawing(mut k.dev, u.pipeline, 0u32, [view(0u32, motion_view)])?
-    u.motion_view_id = motion_view.id
-}
-
-fn UpscalerMotionPass.encode(u: UpscalerMotionPass, mut e: pe_gpu_abi.CommandEncoder) {
-    cover(mut e, "metalfx motion convert", u.pipeline, [u.bg], u.view)
-}
-
-fn UpscalerMotionPass.give_back(u: UpscalerMotionPass, mut k: Keeper) {
-    k.release(.Rest, u.image)
-    if u.pipeline_from_cache {
-        k.let_go([u.view.lease, u.bg.lease])
-    } else {
-        k.let_go([u.view.lease, u.bg.lease, u.pipeline.lease])
-    }
-}
 
 fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     d.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, at, entries)?
@@ -747,7 +680,6 @@ pub fn Painter.over(
         vsm_forward_bound
         mega_lights_enabled: eff_mega_lights
         upscaler_mode: options.upscaler
-        upscaler: LiveUpscaler.new(options.upscaler)
         half_floats: options.half_floats
     }
     // Only lists know the order in which see-through pieces draw, and who wears a material with a program.
@@ -1460,12 +1392,6 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         t.last_upscaler_used = true
         t.extras.last_passes.push("ext upscaler")
         t.extras.spine.record_executed(.Upscale, "ext_upscaler", "plugin", "upscaler_provider", true, 0i64, 1u32, 0u32)
-    } else if t.try_record_w10_cross_upscaler(mut k, mut e, comp_img, turn, fresh, aside, p.debug, q.offline)? {
-        t.journal.add(if t.extras.w10.cross_upscaler.is_temporal() { .Temporal } else { .Spatial })
-    } else if t.try_record_live_upscaler(mut k, mut e, comp_img, turn, fresh, aside, p.debug, q.offline)? {
-        t.journal.add(if t.upscaler.active_kind == .MetalFxTemporal { .Temporal } else { .Spatial })
-        t.extras.spine.record_skipped(.Upscale, "cross_vendor_upscale", "toggle_off", "toggle", "cross_vendor_upscale", false)
-        t.extras.spine.record_executed(.Upscale, "metalfx_upscale", "game.json", "upscaler", true, 0i64, 1u32, 0u32)
     } else if apart {
         let (together, history) = t.together
         let is_upscaling = (t.drawn[0u64].to_f32() / t.shown[0u64].to_f32()) < 0.99f32
@@ -1473,14 +1399,12 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         let together_live = t.lookup_live_resolve_pso(rkind, together)
         t.journal.add(.Temporal)
         cover(mut e, "motion reprojection and upscale", together_live, [history[turn]], t.canvas.history[turn])
-        t.extras.spine.record_skipped(.Upscale, "cross_vendor_upscale", if toggles.cross_vendor_upscale { "fallback_tsr" } else { "toggle_off" }, "toggle", "cross_vendor_upscale", toggles.cross_vendor_upscale)
         t.extras.spine.record_executed(.Upscale, "tsr_resolve", "default", "temporal", true, 0i64, 0u32, 1u32)
     } else {
         let (alone, group) = t.alone
         let alone_live = t.lookup_live_resolve_pso(.Spatial, alone)
         t.journal.add(.Spatial)
         cover(mut e, "spatial resolve", alone_live, [group], t.canvas.history[turn])
-        t.extras.spine.record_skipped(.Upscale, "cross_vendor_upscale", if toggles.cross_vendor_upscale { "fallback_spatial" } else { "toggle_off" }, "toggle", "cross_vendor_upscale", toggles.cross_vendor_upscale)
         t.extras.spine.record_executed(.Upscale, "spatial_resolve", "default", "spatial", true, 0i64, 0u32, 1u32)
     }
     // Particles can join transfer only if no earlier consumer needs the
@@ -1932,10 +1856,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     t.rdg_aliased_scatter_idx = .None
     t.rdg_aliased_glossy_hits = false
     t.rdg_aliased_ssgi_trace = false
-    t.upscaler.retire_keeper(mut k)
-    if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-        old_um.give_back(mut k)
-    }
     t.extras.w10.on_resize(mut k, drawn_changed)
     let w13_rmask = (if drawn_changed { 1u32 } else { 0u32 }) | (if shown_changed { 2u32 } else { 0u32 })
     t.extras.on_resize_w13(mut k, w13_rmask)
@@ -2274,7 +2194,7 @@ pub fn Painter.reset_capture(mut t: Painter) {
 
 // ---------------------------------------------------------------------------
 // W9-B1 Live Realism Stages: Hillaire Sky, 16k^2 VSM, MegaLights ReSTIR DI,
-// Apple MetalFX LiveUpscaler, Telemetry Getters, and Full `Painter.give_back`
+// Telemetry Getters, and Full `Painter.give_back`
 // ---------------------------------------------------------------------------
 
 /// Updates `t.air.own[0]` via Hillaire 2020 4-LUT multi-scattering when `t.sky_model == .Hillaire`
@@ -2725,76 +2645,6 @@ fn Painter.release_mega_fog(mut t: Painter, mut k: Keeper) {
     t.last_mega_fog_used = false
 }
 
-/// Configures and dispatches `LiveUpscaler` (Apple MetalFX Spatial or Temporal) outside active
-/// passes when enabled and supported; returns `false` to seamlessly fall back to native TSR/spatial.
-priv fn Painter.try_record_live_upscaler(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
-    comp_img: pe_gpu_abi.Image, turn: u64, fresh: bool, aside: pe_math.Vec2, debug: u32, offline: bool,
-) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
-    if t.upscaler_mode == .Tsr {
-        if t.upscaler.is_active() { t.upscaler.retire_keeper(mut k) }
-        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-            old_um.give_back(mut k)
-        }
-        return false
-    }
-    if offline || debug != 0u32 || t.extras.screen.programs is .Some(_) {
-        return false
-    }
-    let active = t.upscaler.configure_keeper(
-        mut k, t.upscaler_mode, t.drawn, t.shown,
-        HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT, pe_gpu_abi.UPSCALE_MODE_HDR,
-    )?
-    if !active {
-        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-            old_um.give_back(mut k)
-        }
-        return false
-    }
-    let temporal = t.upscaler.active_kind == .MetalFxTemporal
-    let motion_tex_id = 0u32
-    if temporal {
-        let need_new = match t.upscaler_motion {
-            .Some(um) => um.size != t.drawn
-            .None => true
-        }
-        if need_new {
-            if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-                old_um.give_back(mut k)
-            }
-            let cached_um = t.lookup_or_compile_upscaler_motion_pso(mut k)?
-            t.upscaler_motion = .Some(UpscalerMotionPass.new_with_pso(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion, cached_um)?)
-        }
-        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um_in) {
-            let um = move um_in
-            um.sync_motion_view(mut k, t.canvas.motion)?
-            um.encode(mut e)
-            motion_tex_id = um.image.id
-            t.upscaler_motion = .Some(move um)
-        }
-    } else if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-        old_um.give_back(mut k)
-    }
-    let jitter_px = pe_math.Vec2.new(
-        aside.x * 0.5f32 * t.drawn[0u64].to_f32(),
-        -aside.y * 0.5f32 * t.drawn[1u64].to_f32(),
-    )
-    let dispatched = t.upscaler.dispatch(mut e, LiveUpscalerInputs {
-        color_tex: comp_img.id
-        depth_tex: if temporal { t.canvas.depth_image.id } else { 0u32 }
-        motion_tex: motion_tex_id
-        output_tex: t.canvas.history_images[turn].id
-        jitter: jitter_px
-        reset: fresh
-        sharpness: 0.5f32
-    })
-    if dispatched {
-        t.last_upscaler_used = true
-        t.extras.last_passes.push(if temporal { "metalfx temporal" } else { "metalfx spatial" })
-    }
-    dispatched
-}
-
 /// Switches the atmospheric sky scattering model (`.Legacy` vs `.Hillaire`).
 /// Switching back to `.Legacy` releases any Hillaire-only `SkyPicture` allocation immediately.
 pub fn Painter.set_sky_model(mut t: Painter, mut k: Keeper, model: world.SkyModel) {
@@ -2868,17 +2718,13 @@ pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
 /// Number of times `record_mega_lights_stage` uploaded the scene triangle BVH to GPU.
 pub fn Painter.mega_lights_bvh_uploads(t: Painter) -> u32 { t.mega_bvh_uploads }
 
-/// Switches the live frame upscaler mode (`.Tsr`, `.Metalfx`, `.MetalfxTemporal`).
-/// Switching back to `.Tsr` retires any native MetalFX scaler and motion-convert target immediately.
-pub fn Painter.set_upscaler(mut t: Painter, mut k: Keeper, mode: world.UpscalerMode) {
+/// Updates the authored upscaler preference mode (`.Tsr` core baseline or vendor hint).
+/// External vendor upscalers plug into `Painter.draw_with_extensions` via `pe_plugin.UpscalerProvider`.
+pub fn Painter.set_upscaler(mut t: Painter, mut _k: Keeper, mode: world.UpscalerMode) {
     if t.upscaler_mode == mode { return }
     t.upscaler_mode = mode
     t.settled = 0u32
     if mode == .Tsr {
-        t.upscaler.retire_keeper(mut k)
-        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
-            old_um.give_back(mut k)
-        }
         t.last_upscaler_used = false
     }
 }
@@ -2961,11 +2807,6 @@ pub fn Painter.uses_mega_lights(t: Painter) -> bool {
     t.mega_lights_enabled && t.mega_lights is .Some(_) && t.last_mega_lights_used
 }
 
-/// Whether a live hardware/native upscaler (Apple MetalFX Spatial or Temporal) ran on the last draw.
-pub fn Painter.uses_metalfx(t: Painter) -> bool {
-    t.upscaler.is_active() && t.last_upscaler_used
-}
-
 /// Whether the 32^3 3D Color Grading LUT (`present_lut`) ran on the last draw.
 pub fn Painter.uses_color_lut(t: Painter) -> bool {
     t.finish.uses_lut() && t.finish.has_lut_pipeline()
@@ -2975,7 +2816,6 @@ pub fn Painter.uses_color_lut(t: Painter) -> bool {
 pub fn Painter.has_vsm_resources(t: Painter) -> bool { t.vsm is .Some(_) }
 pub fn Painter.has_mega_lights_resources(t: Painter) -> bool { t.mega_lights is .Some(_) }
 pub fn Painter.has_color_lut_resources(t: Painter) -> bool { t.finish.has_lut_pipeline() }
-pub fn Painter.has_upscaler_resources(t: Painter) -> bool { t.upscaler.is_active() || t.upscaler_motion is .Some(_) }
 
 /// Latest per-frame 16k² VSM telemetry snapshot when VSM is resident.
 pub fn Painter.vsm_stats(t: Painter) -> Option<VsmLiveStats> {
@@ -2987,20 +2827,13 @@ pub fn Painter.mega_lights_stats(t: Painter) -> Option<MegaLightsStats> {
     match t.mega_lights { .Some(m) => .Some(m.stats()), .None => .None }
 }
 
-/// Active native upscaler wire ID (`0` when TSR fallback), kind, and total dispatch count.
-pub fn Painter.upscaler_handle_id(t: Painter) -> u32 {
-    match t.upscaler.handle { .Some(h) => h.id, .None => 0u32 }
-}
-pub fn Painter.upscaler_kind(t: Painter) -> pe_gpu_abi.UpscalerKind { t.upscaler.active_kind }
-pub fn Painter.upscaler_dispatches(t: Painter) -> u64 { t.upscaler.dispatches }
-
-/// Releases EVERY GPU resource, buffer, texture, view, pipeline, upscaler, and optional realism
+/// Releases EVERY GPU resource, buffer, texture, view, pipeline, and optional realism
 /// stage owned by `Painter` with 0 leaked GPU leases on `k.dev.leases` (idempotent).
 pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     if t.given_back { return }
     t.given_back = true
 
-    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, LiveUpscaler, W10-G1..G7,
+    // 1. Optional W9-B1 & W10/W12 realism stages (VSM, MegaLights, W10-G1..G6,
     //    W12 compose/fog, Video, PsoPrewarmCache, RdgAliasedPool)
     if std.mem.replace(mut t.pso_cache, Option<PsoPrewarmCache>.None) is .Some(pc_in) {
         let pc = move pc_in
@@ -3031,10 +2864,6 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
     t.mega_bvh_digest = 0u64
     t.mega_bvh_uploaded = false
     t.hdr10_swapchain_frame = 0u32
-    t.upscaler.retire_keeper(mut k)
-    if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um) {
-        um.give_back(mut k)
-    }
     t.vsm_forward_bound = false
     t.last_vsm_used = false
     t.last_mega_lights_used = false
