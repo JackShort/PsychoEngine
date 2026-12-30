@@ -1,14 +1,34 @@
-/// Live Insights Profiler UI Model & Panel:
+/// Live Insights Profiler UI Model & Panel (`pe-insights` diagnostic plugin):
 /// - Opt-in (`enabled: bool`, default `false` -> O(1) dormant, 0 heap allocations when off)
 /// - Fixed-capacity ring buffer capturing per-frame CPU/render/GPU timings, draw calls,
 ///   heap allocations, and scoped `FlameSpan` trees
 /// - Rolling statistics (`avg`, `p50`, `p95`, `p99`, `max`), hitch/budget-spike detector,
 ///   and top-N allocation hotspot aggregator
-/// - Chrome/Perfetto Trace Event Format JSON export (`export_trace_json`) & lossless import (`import_trace_json`)
+/// - Chrome/Perfetto Trace Event Format JSON export (`export_trace_json`) & lossless import
+///   (`import_trace_json`, cleanly merging span events that precede their `"frame"` event)
 /// - Structured UI panel model (`InsightsPanelModel`), JSON layout (`build_insights_panel_json`),
 ///   and retained `interface.Piece` widget tree (`build_insights_panel_piece`).
+///
+/// Diagnostic-only plugin (`AGENTS.md` §1 Rule 3): NEVER linked into shipped players.
 /// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
-namespace pe_ui
+namespace pe_insights
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less }
+    else if ab.len() > bb.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn fmt_f32_compact(v: f32) -> str {
+    interface.j_f32(v).encode()
+}
 
 // ============================================================================
 // Profiler Frame & Flamegraph Data Types
@@ -454,7 +474,7 @@ pub fn InsightsProfiler.top_alloc_hotspots(p: InsightsProfiler, top_n: u64) -> V
         else if a.total_bytes < b.total_bytes { .Greater }
         else if a.total_allocs > b.total_allocs { .Less }
         else if a.total_allocs < b.total_allocs { .Greater }
-        else { pe_codec.cmp_str_bytes(a.category, b.category) }
+        else { cmp_str_bytes(a.category, b.category) }
     })
 
     while acc.len() > top_n {
@@ -546,6 +566,8 @@ pub fn export_trace_json(p: InsightsProfiler) -> str {
 }
 
 /// Imports Chrome / Perfetto Trace Event JSON back into an enabled `InsightsProfiler`.
+/// Cleanly merges span events that appear BEFORE their corresponding `"frame"` summary event
+/// into the exact same `InsightsFrame` without duplicating frames.
 @deterministic
 pub fn import_trace_json(raw: str) -> InsightsProfiler fails { pe_plugin.PluginError } {
     let root = std.json.Value.parse(raw) catch {
@@ -578,23 +600,54 @@ pub fn import_trace_json(raw: str) -> InsightsProfiler fails { pe_plugin.PluginE
     }
 
     let frames = Vec.new<InsightsFrame>()
-    // First pass: collect frame events; second pass (or inline when ordered): attach spans by tick.
+    let has_frame_meta = Vec.new<bool>()
+
     for i in 0u64..items.len() {
         let ev = items.get(i)
         let cat = interface.j_get_str(ev, "cat") ?? ""
         let name = interface.j_get_str(ev, "name") ?? ""
         let args = interface.j_get(ev, "args")
-        let tick = interface.j_get_u64(args, "tick") ?? frames.len()
 
         if cat == "frame" && name == "frame" {
+            let tick = interface.j_get_u64(args, "tick") ?? frames.len()
             let cpu_ms = (interface.j_get_f64(args, "cpuTickMs") ?? 0.0).to_f32()
             let prep_ms = (interface.j_get_f64(args, "renderPrepareMs") ?? 0.0).to_f32()
             let gpu_ms = (interface.j_get_f64(args, "gpuMs") ?? 0.0).to_f32()
             let draw_calls = (interface.j_get_u64(args, "drawCalls") ?? 0u64).to_u32()
             let heap_allocs = (interface.j_get_u64(args, "heapAllocs") ?? 0u64).to_u32()
             let heap_bytes = interface.j_get_u64(args, "heapBytes") ?? 0u64
-            frames.push(InsightsFrame.new(tick, cpu_ms, prep_ms, gpu_ms, draw_calls, heap_allocs, heap_bytes))
+
+            // If span events for this `tick` arrived BEFORE this `"frame"` event, merge metadata
+            // directly into that existing frame instead of pushing a duplicate!
+            let merge_idx: Option<u64> = .None
+            let j = frames.len()
+            while j > 0u64 {
+                j -= 1u64
+                if frames[j].tick == tick && !has_frame_meta[j] {
+                    merge_idx = .Some(j)
+                    break
+                }
+            }
+            match merge_idx {
+                .Some(fi) => {
+                    frames[fi].cpu_tick_ms = cpu_ms
+                    frames[fi].render_prepare_ms = prep_ms
+                    frames[fi].gpu_ms = gpu_ms
+                    frames[fi].draw_calls = draw_calls
+                    frames[fi].heap_allocs = heap_allocs
+                    frames[fi].heap_bytes = heap_bytes
+                    has_frame_meta[fi] = true
+                }
+                .None => {
+                    frames.push(InsightsFrame.new(tick, cpu_ms, prep_ms, gpu_ms, draw_calls, heap_allocs, heap_bytes))
+                    has_frame_meta.push(true)
+                }
+            }
         } else {
+            let tick = match interface.j_get_u64(args, "tick") {
+                .Some(t) => t
+                .None => if !frames.is_empty() { frames[frames.len() - 1u64].tick } else { 0u64 }
+            }
             let dur_us = interface.j_get_u64(ev, "dur") ?? 0u64
             let rel_start = match interface.j_get_u64(args, "relStartUs") {
                 .Some(s) => s
@@ -626,6 +679,7 @@ pub fn import_trace_json(raw: str) -> InsightsProfiler fails { pe_plugin.PluginE
                     let nf = InsightsFrame.new(tick, (dur_us.to_f64() / 1000.0).to_f32(), 0.0f32, 0.0f32, 0u32, alloc_cnt, alloc_bytes)
                     nf.spans.push(move sp)
                     frames.push(move nf)
+                    has_frame_meta.push(false)
                 }
             }
         }
@@ -807,7 +861,7 @@ pub fn InsightsPanelModel.to_json(m: InsightsPanelModel) -> std.json.Value {
     o.finish()
 }
 
-/// Generates a structured Insights UI panel JSON payload ready for `plugins/ui` rendering.
+/// Generates a structured Insights UI panel JSON payload ready for UI rendering.
 @deterministic
 pub fn build_insights_panel_json(p: InsightsProfiler, top_hotspots: u64) -> str {
     let model = build_insights_panel_model(p, top_hotspots)
@@ -821,7 +875,7 @@ pub fn build_insights_panel_piece(m: InsightsPanelModel) -> interface.Piece {
     let p_hdr = std.json.object()
     p_hdr.push("id", interface.j_str("insights-header"))
     p_hdr.push("role", interface.j_str("status"))
-    let summary_txt = "avg=${pe_codec.fmt_f32_shortest(m.stats.avg_ms)}ms p95=${pe_codec.fmt_f32_shortest(m.stats.p95_ms)}ms p99=${pe_codec.fmt_f32_shortest(m.stats.p99_ms)}ms hitches=${interface.fmt_u64(m.stats.hitch_count)}"
+    let summary_txt = "avg=${fmt_f32_compact(m.stats.avg_ms)}ms p95=${fmt_f32_compact(m.stats.p95_ms)}ms p99=${fmt_f32_compact(m.stats.p99_ms)}ms hitches=${interface.fmt_u64(m.stats.hitch_count)}"
     let header_piece = interface.Piece.element("text", p_hdr.finish(), summary_txt, Vec.new<interface.Piece>())
 
     let bar_kids = Vec.with_capacity<interface.Piece>(m.bars.len())

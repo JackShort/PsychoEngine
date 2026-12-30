@@ -653,3 +653,466 @@ test "w14_synesthesia_all_fft_sizes_windows_and_sofa_cartesian_json" {
     assert ds.itd_samples[1u64] < -2.5f32
     assert std.f32.abs(ds.itd_samples[2u64]) < 0.05f32
 }
+
+// ============================================================================
+// 7. W14B Audit Regressions: PEAU Snapshot/Restore/Carry, HDF5 v4 Fixed-Array,
+//    0x0015 Dense Attrs, Convolver Tail Zeroing & 30..300 BPM Range
+// ============================================================================
+
+test "w14_audio_snapshot_restore_carry_synesthesia_sofa_and_dormant_sim" {
+    let sim = AudioSimPlugin {}
+    assert audio_world_methods().len() == 18u64
+
+    // 1. Baseline dormant PEAU v1 snapshot has ZERO extra trailer bytes
+    let dormant = pe_plugin.SimPlugin.init(sim, 77u32, "") catch { _ => { assert false; return } }
+    let base_bytes = pe_plugin.PluginState.snapshot(dormant)
+    assert dormant.synesthesia is .None && dormant.sofa_hrtf is .None
+
+    // 2. Mount both Synesthesia (with live PCM history!) and SOFA HRTF (2 datasets + active selection)
+    let active = dormant.clone()
+    let cfg = SynesthesiaConfig.default_48k()
+    cfg.fft_size = 512u64
+    assert (try active.enable_synesthesia(cfg)).is_ok()
+    let kick = synth_kick_track(124.0, 1.0, RATE_F64)
+    let hops1 = active.feed_synesthesia_mono(kick.view_of()[0u64..24000u64])
+    assert hops1 > 10u64
+
+    let kemar = SofaHrtfDataset.kemar_reference()
+    active.mount_sofa_dataset("kemar_main", kemar.clone_dataset())
+    active.mount_sofa_dataset("kemar_alt", move kemar)
+    assert active.set_active_sofa("kemar_alt")
+    assert active.sofa_dataset_count() == 2u64
+
+    // 3. `is_sim_dormant()` stays true when Synesthesia/SOFA are mounted without active sim emitters/zones!
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=20u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 77u32, origin: pe_math.Vec3.zero() }
+        assert (try pe_plugin.SimPlugin.post_physics(sim, mut active, ctx)).is_ok()
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // 4. Snapshot/restore roundtrip preserves BOTH Synesthesia streaming state AND SOFA catalog bit-exact!
+    let active_bytes = pe_plugin.PluginState.snapshot(active)
+    assert active_bytes.len() > base_bytes.len()
+
+    let restored = pe_plugin.SimPlugin.init(sim, 0u32, "") catch { _ => { assert false; return } }
+    assert (try pe_plugin.PluginState.restore(mut restored, active_bytes.view_of())).is_ok()
+    assert restored.synesthesia is .Some(_)
+    assert restored.sofa_dataset_count() == 2u64
+    match restored.sofa_hrtf {
+        .Some(sc) => assert sc.view().active_id == .Some("kemar_alt")
+        .None => assert false
+    }
+    // Feeding identical next PCM slice to `active` and `restored` yields bit-exact identical frames!
+    let _ = active.feed_synesthesia_mono(kick.view_of()[24000u64..36000u64])
+    let _ = restored.feed_synesthesia_mono(kick.view_of()[24000u64..36000u64])
+    assert active.synesthesia_frame() == restored.synesthesia_frame()
+
+    // 5. Restoring baseline snapshot (no SYNA/SOFA trailer) cleanly resets both back to `.None`!
+    assert (try pe_plugin.PluginState.restore(mut restored, base_bytes.view_of())).is_ok()
+    assert restored.synesthesia is .None
+    assert restored.sofa_hrtf is .None
+    assert pe_plugin.PluginState.snapshot(restored) == base_bytes
+
+    // 6. `SimPlugin.carry` propagates both Synesthesia & SOFA HRTF via O(1) CoW sharing!
+    let next_lvl = pe_plugin.SimPlugin.init(sim, 78u32, "") catch { _ => { assert false; return } }
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    assert (try pe_plugin.SimPlugin.carry(sim, active, mut next_lvl, info)).is_ok()
+    assert next_lvl.synesthesia is .Some(_)
+    assert next_lvl.sofa_dataset_count() == 2u64
+    match (active.synesthesia, next_lvl.synesthesia) {
+        (.Some(a_c), .Some(n_c)) => assert a_c.shares(n_c)
+        _ => assert false
+    }
+    match (active.sofa_hrtf, next_lvl.sofa_hrtf) {
+        (.Some(a_c), .Some(n_c)) => assert a_c.shares(n_c)
+        _ => assert false
+    }
+}
+
+/// Helper: emits a spec-compliant HDF5 v2 `.sofa` file using:
+/// - HDF5 v4 Fixed-Array chunked layout (`idx_type == 3`, `FAHD` + unpaged OR paged `FADB`) on `Data.IR`
+/// - `0x0015` Attribute Info dense attribute storage (`FRHP` + `FHDB` + `BTHD` + `BTLF`) with 10 global
+///   attributes on the root group AND dense `"Type"="cartesian"` attribute on `SourcePosition`!
+priv fn build_hdf5_v4_fixed_array_and_dense_attrs_sofa(ds: SofaHrtfDataset, paged: bool) -> Vec<u8> {
+    let f = BinWriter.with_capacity(8192u64)
+    // Superblock v2 (48 bytes)
+    f.push_u8(0x89u8); f.push_u8(0x48u8); f.push_u8(0x44u8); f.push_u8(0x46u8)
+    f.push_u8(0x0du8); f.push_u8(0x0au8); f.push_u8(0x1au8); f.push_u8(0x0au8)
+    f.push_u8(2u8); f.push_u8(8u8); f.push_u8(8u8); f.push_u8(0u8)
+    f.push_u64_le(0u64) // base
+    f.push_u64_le(0xffff_ffff_ffff_ffffu64) // ext
+    let eof_patch = f.data.len(); f.push_u64_le(0u64)
+    let root_patch = f.data.len(); f.push_u64_le(0u64)
+    let csum_patch = f.data.len(); f.push_u32_le(0u32)
+
+    // Helper: emit a Fractal Heap (FRHP + single FHDB) + v2 B-Tree (BTHD + BTLF, type 8) for dense attributes
+    let emit_dense_attrs = |mut fw: BinWriter, kvs: [[str; 2]]| -> (u64, u64) {
+        let off_width: u64 = 4u64 // max_heap_bits = 32
+        let hdr_len: u64 = 5u64 + 8u64 + off_width + 4u64 // FHDB header incl checksum = 21 bytes
+        let attr_msgs = Vec.with_capacity<Vec<u8>>(kvs.len())
+        let total_payload: u64 = 0u64
+        for i in 0u64..kvs.len() {
+            let msg = h5w_attr_str_payload(kvs[i][0u64], kvs[i][1u64])
+            total_payload += msg.len()
+            attr_msgs.push(move msg)
+        }
+        let blk_sz: u64 = 2048u64
+        while blk_sz < hdr_len + total_payload + 64u64 { blk_sz = blk_sz << 1u64 }
+
+        // Reserve FRHP first so FHDB can point back to it
+        let frhp_addr = fw.data.len()
+        // FRHP layout: sig(4)+ver(1)+id_len(2)+io_flt(2)+flags(1)+max_man(4)=14 + 12*8 + 3*8 + 8 = 142 bytes + 4 csum
+        let frhp_start = fw.data.len()
+        fw.push_u8(0x46u8); fw.push_u8(0x52u8); fw.push_u8(0x48u8); fw.push_u8(0x50u8) // "FRHP"
+        fw.push_u8(0u8) // version
+        fw.push_u16_le(7u16) // heap_id_len = 1 + 4(off) + 2(len)
+        fw.push_u16_le(0u16) // io_filters_len
+        fw.push_u8(0x02u8) // flags: checksummed direct blocks
+        fw.push_u32_le(65535u32) // max_managed_obj_sz (2-byte len)
+        fw.push_u64_le(0u64) // next_huge_id
+        fw.push_u64_le(0xffff_ffff_ffff_ffffu64) // huge btree
+        fw.push_u64_le(0u64) // free space
+        fw.push_u64_le(0xffff_ffff_ffff_ffffu64) // free mgr
+        for _ in 0u64..8u64 { fw.push_u64_le(0u64) } // 8 counters
+        fw.push_u16_le(4u16) // table_width
+        fw.push_u64_le(blk_sz) // start_blk_sz
+        fw.push_u64_le(65536u64) // max_direct_sz
+        fw.push_u16_le(32u16) // max_heap_bits -> off_width = 4
+        fw.push_u16_le(1u16) // start_root_rows
+        let root_blk_patch = fw.data.len()
+        fw.push_u64_le(0u64) // root_blk_addr (patched to FHDB!)
+        fw.push_u16_le(0u16) // cur_root_rows = 0 -> root is direct block FHDB!
+        let frhp_csum_patch = fw.data.len()
+        fw.push_u32_le(0u32)
+
+        // Emit FHDB containing all dense attribute messages
+        let fhdb_addr = fw.data.len()
+        fw.push_u8(0x46u8); fw.push_u8(0x48u8); fw.push_u8(0x44u8); fw.push_u8(0x42u8) // "FHDB"
+        fw.push_u8(0u8) // version
+        fw.push_u64_le(frhp_addr) // heap header addr
+        fw.push_u32_le(0u32) // block_offset (4 bytes = off_width)
+        fw.push_u32_le(0u32) // checksum placeholder
+        let heap_ids = Vec.with_capacity<[u8; 7]>(attr_msgs.len())
+        for i in 0u64..attr_msgs.len() {
+            let rel_off = (fw.data.len() - fhdb_addr).to_u32()
+            let mlen = attr_msgs[i].len().to_u16()
+            fw.push_bytes(attr_msgs[i].view_of())
+            heap_ids.push([
+                0x00u8, // version=0, type=0 (managed)
+                (rel_off & 0xffu32).to_u8(),
+                ((rel_off >> 8u32) & 0xffu32).to_u8(),
+                ((rel_off >> 16u32) & 0xffu32).to_u8(),
+                ((rel_off >> 24u32) & 0xffu32).to_u8(),
+                (mlen & 0xffu16).to_u8(),
+                ((mlen >> 8u16) & 0xffu16).to_u8(),
+            ])
+        }
+        // Pad FHDB to exact `blk_sz`
+        while fw.data.len() - fhdb_addr < blk_sz { fw.push_u8(0u8) }
+
+        // Patch FRHP root_blk_addr and checksum
+        let cur_len = fw.data.len()
+        h5w_patch_u64_le(mut fw.data.items.slice_mut(0u64, cur_len), root_blk_patch, fhdb_addr)
+        let fc = h5_lookup3_checksum(fw.data.view_of()[frhp_start..frhp_csum_patch])
+        h5w_patch_u32_le(mut fw.data.items.slice_mut(0u64, cur_len), frhp_csum_patch, fc)
+
+        // Emit v2 B-Tree Leaf Node ("BTLF", type 8) with 16-byte records (`heap_id(7) + flags(1) + corder(4) + hash(4)`)
+        let btlf_addr = fw.data.len()
+        fw.push_u8(0x42u8); fw.push_u8(0x54u8); fw.push_u8(0x4cu8); fw.push_u8(0x46u8) // "BTLF"
+        fw.push_u8(0u8) // version
+        fw.push_u8(8u8) // type 8 = dense attributes indexed by name
+        for i in 0u64..heap_ids.len() {
+            let hid = heap_ids[i]
+            for k in 0u64..7u64 { fw.push_u8(hid[k]) }
+            fw.push_u8(0u8) // msg_flags
+            fw.push_u32_le(i.to_u32()) // creation_order
+            fw.push_u32_le(0x1234_0000u32 + i.to_u32()) // name hash
+        }
+        fw.push_u32_le(0u32) // leaf checksum
+
+        // Emit v2 B-Tree Header ("BTHD", depth = 0)
+        let bthd_addr = fw.data.len()
+        fw.push_u8(0x42u8); fw.push_u8(0x54u8); fw.push_u8(0x48u8); fw.push_u8(0x44u8) // "BTHD"
+        fw.push_u8(0u8) // version
+        fw.push_u8(8u8) // type 8
+        fw.push_u32_le(512u32) // node_size
+        fw.push_u16_le(16u16) // rec_size
+        fw.push_u16_le(0u16) // depth = 0 (leaf root)
+        fw.push_u8(100u8); fw.push_u8(40u8) // split/merge pct
+        fw.push_u64_le(btlf_addr) // root_node_addr
+        fw.push_u16_le(heap_ids.len().to_u16()) // num_rec_root
+        fw.push_u64_le(heap_ids.len()) // total_rec_num
+        fw.push_u32_le(0u32) // bthd checksum
+
+        (frhp_addr, bthd_addr)
+    }
+
+    let emit_attr_info_msg = |fh_addr: u64, bt_addr: u64| -> Vec<u8> {
+        let w = BinWriter.with_capacity(24u64)
+        w.push_u8(0u8) // version 0
+        w.push_u8(0u8) // flags = 0 (no creation order tracking)
+        w.push_u64_le(fh_addr)
+        w.push_u64_le(bt_addr)
+        move w.data
+    }
+
+    // 1. Data.SamplingRate [1]
+    let sr_addr = f.data.len()
+    f.push_f64_le(ds.sample_rate)
+    let sr_body = BinWriter.with_capacity(96u64)
+    let sr_dims: [u64; 1] = [1u64]
+    h5w_push_msg(mut sr_body, 0x01u8, h5w_dataspace_payload(sr_dims).view_of())
+    h5w_push_msg(mut sr_body, 0x03u8, h5w_datatype_f64_le().view_of())
+    let sr_lay = BinWriter.with_capacity(20u64)
+    sr_lay.push_u8(3u8); sr_lay.push_u8(1u8); sr_lay.push_u64_le(sr_addr); sr_lay.push_u64_le(8u64)
+    h5w_push_msg(mut sr_body, 0x08u8, sr_lay.data.view_of())
+    let sr_ohdr = h5w_emit_ohdr(mut f, sr_body.data.view_of())
+
+    // 2. SourcePosition [M, 3] stored in CARTESIAN coords with Type="cartesian" inside 0x0015 dense attributes!
+    let m = ds.num_measurements
+    let n = ds.ir_length
+    let sp_data_addr = f.data.len()
+    for mi in 0u64..m {
+        let p = ds.positions[mi]
+        f.push_f64_le((p.unit[0u64] * p.dist_m).to_f64())
+        f.push_f64_le((p.unit[1u64] * p.dist_m).to_f64())
+        f.push_f64_le((p.unit[2u64] * p.dist_m).to_f64())
+    }
+    let sp_dense_kvs: [[str; 2]; 2] = [["Type", "cartesian"], ["Units", "metre"]]
+    let (sp_fh, sp_bt) = emit_dense_attrs(mut f, sp_dense_kvs)
+    let sp_body = BinWriter.with_capacity(128u64)
+    let sp_dims: [u64; 2] = [m, 3u64]
+    h5w_push_msg(mut sp_body, 0x01u8, h5w_dataspace_payload(sp_dims).view_of())
+    h5w_push_msg(mut sp_body, 0x03u8, h5w_datatype_f64_le().view_of())
+    let sp_lay = BinWriter.with_capacity(20u64)
+    sp_lay.push_u8(3u8); sp_lay.push_u8(1u8); sp_lay.push_u64_le(sp_data_addr); sp_lay.push_u64_le(m * 24u64)
+    h5w_push_msg(mut sp_body, 0x08u8, sp_lay.data.view_of())
+    h5w_push_msg(mut sp_body, 0x15u8, emit_attr_info_msg(sp_fh, sp_bt).view_of())
+    let sp_ohdr = h5w_emit_ohdr(mut f, sp_body.data.view_of())
+
+    // 3. Data.IR [M, 2, N] using HDF5 v4 Fixed-Array (`idx_type == 3`, `FAHD` + `FADB`)!
+    let cm: u64 = 2u64
+    let num_chunks = (m + cm - 1u64) / cm
+    let chunk_addrs = Vec.with_capacity<u64>(num_chunks)
+    for ci in 0u64..num_chunks {
+        chunk_addrs.push(f.data.len())
+        let m0 = ci * cm
+        for dm in 0u64..cm {
+            let mi = m0 + dm
+            if mi < m {
+                let base = mi * n
+                for k in 0u64..n { f.push_f32_le(ds.raw_ir_left[base + k]) }
+                for k in 0u64..n { f.push_f32_le(ds.raw_ir_right[base + k]) }
+            } else {
+                for _ in 0u64..(2u64 * n) { f.push_f32_le(0.0f32) }
+            }
+        }
+    }
+
+    // Reserve FAHD first, then write FADB (unpaged or paged with 2 entries/page -> page_bits = 1)
+    let page_bits: u8 = if paged { 1u8 } else { 10u8 } // 2 entries/page when paged (6 chunks = 3 pages!)
+    let fahd_addr = f.data.len()
+    f.push_u8(0x46u8); f.push_u8(0x41u8); f.push_u8(0x48u8); f.push_u8(0x44u8) // "FAHD"
+    f.push_u8(0u8) // version 0
+    f.push_u8(0u8) // client_id = 0 (non-filtered)
+    f.push_u8(8u8) // entry_size = 8 bytes (off_sz)
+    f.push_u8(page_bits)
+    f.push_u64_le(num_chunks) // max_nelmts
+    let fadb_patch = f.data.len(); f.push_u64_le(0u64) // dblk_addr
+    f.push_u32_le(0u32) // checksum
+
+    let fadb_addr = f.data.len()
+    f.push_u8(0x46u8); f.push_u8(0x41u8); f.push_u8(0x44u8); f.push_u8(0x42u8) // "FADB"
+    f.push_u8(0u8) // version 0
+    f.push_u8(0u8) // client_id = 0
+    f.push_u64_le(fahd_addr) // header addr
+    if !paged {
+        for ci in 0u64..num_chunks { f.push_u64_le(chunk_addrs[ci]) }
+        f.push_u32_le(0u32) // checksum
+    } else {
+        let page_nelmts: u64 = 1u64 << page_bits.to_u64()
+        let npages = (num_chunks + page_nelmts - 1u64) / page_nelmts
+        let bbytes = (npages + 7u64) / 8u64
+        for _ in 0u64..bbytes { f.push_u8(0xffu8) } // all pages initialized
+        f.push_u32_le(0u32) // header+bitmap checksum
+        for p in 0u64..npages {
+            let start_c = p * page_nelmts
+            for k in 0u64..page_nelmts {
+                let ci = start_c + k
+                if ci < num_chunks { f.push_u64_le(chunk_addrs[ci]) }
+            }
+            f.push_u32_le(0u32) // page checksum
+        }
+    }
+    let f_len1 = f.data.len()
+    h5w_patch_u64_le(mut f.data.items.slice_mut(0u64, f_len1), fadb_patch, fadb_addr)
+
+    let ir_dims: [u64; 3] = [m, 2u64, n]
+    let ir_body = BinWriter.with_capacity(128u64)
+    h5w_push_msg(mut ir_body, 0x01u8, h5w_dataspace_payload(ir_dims).view_of())
+    h5w_push_msg(mut ir_body, 0x03u8, h5w_datatype_f32_le().view_of())
+    // Version 4 chunked layout with Fixed Array index (`idx_type == 3`)
+    let ir_lay = BinWriter.with_capacity(32u64)
+    ir_lay.push_u8(4u8) // layout version 4
+    ir_lay.push_u8(2u8) // class = chunked
+    ir_lay.push_u8(0u8) // flags
+    ir_lay.push_u8(3u8) // rank = 3
+    ir_lay.push_u8(4u8) // dim_enc_len = 4 bytes
+    ir_lay.push_u32_le(cm.to_u32())
+    ir_lay.push_u32_le(2u32)
+    ir_lay.push_u32_le(n.to_u32())
+    ir_lay.push_u8(3u8) // idx_type = 3 (Fixed Array)
+    ir_lay.push_u8(page_bits)
+    ir_lay.push_u64_le(fahd_addr)
+    h5w_push_msg(mut ir_body, 0x08u8, ir_lay.data.view_of())
+    let ir_ohdr = h5w_emit_ohdr(mut f, ir_body.data.view_of())
+
+    // 4. Root group with 10 global attributes stored densely via `0x0015` (simulating real NetCDF-4 >8 attrs!)
+    let root_attrs: [[str; 2]; 10] = [
+        ["Conventions", "SOFA"],
+        ["Version", "2.0"],
+        ["SOFAConventions", ds.convention.clone()],
+        ["SOFAConventionsVersion", ds.version.clone()],
+        ["DataType", "FIR"],
+        ["RoomType", "free field"],
+        ["Title", ds.title.clone()],
+        ["DateCreated", "2026-12-30"],
+        ["AuthorContact", "audio@psychoengine.dev"],
+        ["License", "CC-BY-4.0"],
+    ]
+    let (r_fh, r_bt) = emit_dense_attrs(mut f, root_attrs)
+    let root_body = BinWriter.with_capacity(256u64)
+    h5w_push_msg(mut root_body, 0x15u8, emit_attr_info_msg(r_fh, r_bt).view_of())
+    h5w_push_msg(mut root_body, 0x06u8, h5w_link_payload("Data.SamplingRate", sr_ohdr).view_of())
+    h5w_push_msg(mut root_body, 0x06u8, h5w_link_payload("SourcePosition", sp_ohdr).view_of())
+    h5w_push_msg(mut root_body, 0x06u8, h5w_link_payload("Data.IR", ir_ohdr).view_of())
+    let root_ohdr = h5w_emit_ohdr(mut f, root_body.data.view_of())
+
+    let eof = f.data.len()
+    h5w_patch_u64_le(mut f.data.items.slice_mut(0u64, eof), eof_patch, eof)
+    h5w_patch_u64_le(mut f.data.items.slice_mut(0u64, eof), root_patch, root_ohdr)
+    let sb_csum = h5_lookup3_checksum(f.data.view_of()[0u64..csum_patch])
+    h5w_patch_u32_le(mut f.data.items.slice_mut(0u64, eof), csum_patch, sb_csum)
+    move f.data
+}
+
+test "w14_sofa_hdf5_v4_fixed_array_unpaged_and_paged_plus_dense_attrs_0x0015" {
+    let kemar = SofaHrtfDataset.kemar_reference()
+    let sub_pos = Vec.with_capacity<SofaSourcePos>(12u64)
+    let sub_l = Vec.with_capacity<f32>(12u64 * 128u64)
+    let sub_r = Vec.with_capacity<f32>(12u64 * 128u64)
+    for m in 0u64..kemar.num_measurements {
+        let p = kemar.positions[m]
+        if std.f32.abs(p.elev_deg) < 0.1f32 && ((std.f32.round(p.azim_deg).to_i64() % 30i64) == 0i64) {
+            sub_pos.push(p)
+            let b = m * 128u64
+            for k in 0u64..128u64 {
+                sub_l.push(kemar.raw_ir_left[b + k])
+                sub_r.push(kemar.raw_ir_right[b + k])
+            }
+        }
+    }
+    let src_ds = SofaHrtfDataset.from_raw(
+        "SimpleFreeFieldHRIR", "2.0", "NetCDF4 Dense+FixedArray", 48_000.0,
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32],
+        move sub_pos, 128u64, move sub_l, move sub_r,
+    ) catch { _ => { assert false; return } }
+
+    // Test BOTH unpaged Fixed-Array AND paged Fixed-Array alongside 10-attribute 0x0015 dense storage!
+    for mode_i in 0u64..2u64 {
+        let paged = mode_i == 1u64
+        let h5_bytes = build_hdf5_v4_fixed_array_and_dense_attrs_sofa(src_ds, paged)
+        let info = inspect_sofa_hdf5(h5_bytes.view_of()) catch { _ => { assert false; return } }
+        assert info.convention == "SimpleFreeFieldHRIR"
+        assert info.sofa_version == "2.0"
+        assert info.title == "NetCDF4 Dense+FixedArray"
+
+        let parsed = SofaHrtfDataset.parse_sofa_hdf5(h5_bytes.view_of()) catch { _ => { assert false; return } }
+        assert parsed.title == "NetCDF4 Dense+FixedArray"
+        assert parsed.num_measurements == 12u64
+        assert parsed.ir_length == 128u64
+        // Verify cartesian SourcePosition dense attr (`Type="cartesian"`) decoded azimuths accurately!
+        for mi in 0u64..12u64 {
+            let dp = dot3_f64(parsed.positions[mi].unit, src_ds.positions[mi].unit)
+            assert dp > 0.9999
+        }
+        // Verify EVERY Fixed-Array chunked IR sample matches bit-exact!
+        for i in 0u64..src_ds.raw_ir_left.len() {
+            assert std.f32.to_bits(parsed.raw_ir_left[i]) == std.f32.to_bits(src_ds.raw_ir_left[i])
+            assert std.f32.to_bits(parsed.raw_ir_right[i]) == std.f32.to_bits(src_ds.raw_ir_right[i])
+        }
+    }
+}
+
+test "w14_sofa_convolver_zeros_tail_taps_on_shorter_ir_swap" {
+    // 1. Long 128-tap dataset with strong energy at tap 96!
+    let long_pos = Vec.new<SofaSourcePos>()
+    long_pos.push(SofaSourcePos.from_spherical(0.0f32, 0.0f32, 1.0f32))
+    let long_l = Vec.filled<f32>(128u64, 0.0f32)
+    let long_r = Vec.filled<f32>(128u64, 0.0f32)
+    long_l[0u64] = 0.5f32; long_l[96u64] = 0.8f32
+    long_r[0u64] = 0.5f32; long_r[96u64] = 0.8f32
+    let ds_long = SofaHrtfDataset.from_raw(
+        "SimpleFreeFieldHRIR", "2.0", "Long 128", 48_000.0,
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32],
+        move long_pos, 128u64, move long_l, move long_r,
+    ) catch { _ => { assert false; return } }
+
+    // 2. Short 32-tap dataset (pure impulse at tap 0)
+    let short_pos = Vec.new<SofaSourcePos>()
+    short_pos.push(SofaSourcePos.from_spherical(0.0f32, 0.0f32, 1.0f32))
+    let short_l = Vec.filled<f32>(32u64, 0.0f32)
+    let short_r = Vec.filled<f32>(32u64, 0.0f32)
+    short_l[0u64] = 1.0f32; short_r[0u64] = 1.0f32
+    let ds_short = SofaHrtfDataset.from_raw(
+        "SimpleFreeFieldHRIR", "2.0", "Short 32", 48_000.0,
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32],
+        move short_pos, 32u64, move short_l, move short_r,
+    ) catch { _ => { assert false; return } }
+
+    let conv = SofaHrtfConvolver.new(128u64)
+    conv.set_direction(ds_long, 0.0f32, 0.0f32, 1.0f32)
+    // Verify long dataset populated non-zero tail taps in 32..128
+    let had_tail = false
+    for i in 32u64..128u64 {
+        if std.f32.abs(conv.ir_l[i]) > 1.0e-3f32 { had_tail = true }
+    }
+    assert had_tail
+
+    // Swap to shorter 32-tap dataset -> ALL tail taps 32..128 MUST be strictly zeroed!
+    conv.set_direction(ds_short, 0.0f32, 0.0f32, 1.0f32)
+    for i in 32u64..128u64 {
+        assert conv.ir_l[i] == 0.0f32
+        assert conv.ir_r[i] == 0.0f32
+    }
+}
+
+test "w14_synesthesia_extended_bpm_range_48bpm_and_230bpm" {
+    // 1. Slow 48 BPM track (below old hardcoded 60 BPM floor!)
+    let track_slow = synth_kick_track(48.0, 14.0, RATE_F64)
+    let cfg_slow = SynesthesiaConfig.default_48k()
+    cfg_slow.min_bpm = 40.0f32
+    cfg_slow.max_bpm = 90.0f32
+    let a_slow = SynesthesiaAnalyzer.new(cfg_slow) catch { _ => { assert false; return } }
+    let alloc0 = std.perf.heap_allocs()
+    let _ = a_slow.push_block(track_slow.view_of())
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+    let f_slow = a_slow.latest_frame()
+    assert std.f32.abs(f_slow.beat.bpm - 48.0f32) <= 2.0f32
+    assert f_slow.beat.confidence > 0.5f32
+
+    // 2. Fast 230 BPM track (above old hardcoded 200 BPM ceiling!)
+    let track_fast = synth_kick_track(230.0, 8.0, RATE_F64)
+    let cfg_fast = SynesthesiaConfig.default_48k()
+    cfg_fast.min_bpm = 180.0f32
+    cfg_fast.max_bpm = 280.0f32
+    cfg_fast.refractory_ms = 120.0f32
+    let a_fast = SynesthesiaAnalyzer.new(cfg_fast) catch { _ => { assert false; return } }
+    let alloc1 = std.perf.heap_allocs()
+    let _ = a_fast.push_block(track_fast.view_of())
+    assert std.perf.heap_allocs() - alloc1 == 0u64
+    let f_fast = a_fast.latest_frame()
+    assert std.f32.abs(f_fast.beat.bpm - 230.0f32) <= 2.5f32
+    assert f_fast.beat.confidence > 0.5f32
+}

@@ -62,13 +62,22 @@ pub struct DataTableHotReloader {
     pub watches: Vec<TableWatchEntry>
     /// Diagnostic counter of file reads performed (0 when dormant or stat-unchanged).
     pub total_reads: u64
+    /// When `true`, always read & verify BLAKE3 content hash regardless of `(size, mtime_ns)`.
+    /// Also automatically bypassed on coarse 1-second-granularity filesystems so same-length edits
+    /// within the same second are never missed.
+    pub always_hash: bool = false
 }
 
 pub fn DataTableHotReloader.new() -> DataTableHotReloader {
     DataTableHotReloader {
         watches: Vec.new<TableWatchEntry>()
         total_reads: 0u64
+        always_hash: false
     }
+}
+
+pub fn DataTableHotReloader.set_always_hash(mut r: DataTableHotReloader, enabled: bool) {
+    r.always_hash = enabled
 }
 
 @inline
@@ -374,10 +383,12 @@ pub fn DataTableHotReloader.poll_reload(
             continue
         }
 
-        // Fast O(1) stat skip: avoid reading file when size & nanosecond mtime are unchanged
+        // Fast O(1) stat skip: avoid reading file when size & nanosecond mtime are unchanged,
+        // unless `always_hash` is enabled or the filesystem has coarse 1-second mtime granularity.
         let cur_size = st.len
         let cur_mtime = st.modified.ns
-        if cur_mtime != 0i64 {
+        let coarse_mtime = (cur_mtime % 1_000_000_000i64) == 0i64
+        if !r.always_hash && cur_mtime != 0i64 && !coarse_mtime {
             if r.watches[i].has_failed {
                 if cur_size == r.watches[i].last_failed_size && cur_mtime == r.watches[i].last_failed_mtime_ns {
                     continue
@@ -495,6 +506,14 @@ pub fn DataTableHotReloader.poll_reload(
                 .Ok(dt) => move dt
                 .Err(err) => {
                     events.push(reload_reject_entry(mut r.watches[i], hash, cur_size, cur_mtime, move err))
+                    continue
+                }
+            }
+            // Validate composite layer schema compatibility BEFORE mutating the live registry!
+            if registry is .Some(reg_cow_chk) {
+                let reg_chk = reg_cow_chk.view()
+                if reg_chk.validate_data_table_for_composites(name, candidate) is .Err(comp_err) {
+                    events.push(reload_reject_entry(mut r.watches[i], hash, cur_size, cur_mtime, move comp_err))
                     continue
                 }
             }

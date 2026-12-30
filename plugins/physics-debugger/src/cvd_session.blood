@@ -379,7 +379,8 @@ priv fn extract_trajectory_sample(fr: world.PhysicsDebugFrame, body_id: str) -> 
     })
 }
 
-/// Extracts the full trajectory of `body_id` across all recorded frames with `start_tick <= tick <= end_tick`.
+/// Extracts the full trajectory of `body_id` across all recorded frames with `start_tick <= tick <= end_tick`,
+/// jumping directly to the governing keyframe `<= start_tick` in O(log N) instead of replaying from frame 0.
 pub fn CvdSession.query_body_trajectory(
     s: CvdSession,
     body_id: str,
@@ -390,18 +391,34 @@ pub fn CvdSession.query_body_trajectory(
     let n = s.archive.frames.len()
     if n == 0u64 || start_tick > end_tick { return out }
 
+    // Locate the first frame index whose tick >= start_tick via binary search (monotonic ticks).
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.archive.frames[mid].tick < start_tick {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n || s.archive.frames[lo].tick > end_tick {
+        return out
+    }
+
+    // Jump directly to the governing keyframe for `lo` (never replaying earlier keyframe intervals).
+    let kf_idx = s.archive.frames[lo].keyframe_index.to_u64()
+    if kf_idx > lo || !s.archive.frames[kf_idx].is_keyframe {
+        kf_idx = lo
+        while kf_idx > 0u64 && !s.archive.frames[kf_idx].is_keyframe {
+            kf_idx -= 1u64
+        }
+    }
+
     let running: Option<world.PhysicsDebugFrame> = .None
-    for i in 0u64..n {
+    for i in kf_idx..n {
         let tick = s.archive.frames[i].tick
         if tick > end_tick { break }
-        if running is .None && tick < start_tick {
-            // Skip keyframes completely before `start_tick` when next keyframe is still <= start_tick
-            if i + 1u64 < n && s.archive.frames[i + 1u64].is_keyframe && s.archive.frames[i + 1u64].tick <= start_tick {
-                continue
-            }
-            // Start reconstructing from the keyframe governing `start_tick`
-            if !s.archive.frames[i].is_keyframe { continue }
-        }
         let step_res = reconstruct_step(running, s.archive.frames[i])
         let .Ok(fr) = move step_res else { break }
         if tick >= start_tick && tick <= end_tick {

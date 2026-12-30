@@ -1384,11 +1384,14 @@ pub fn DataTable.from_json_with_schema(text: str) -> Result<DataTable, TableErro
 
 /// Ordered stack of `std.Cow<DataTable>` layers (base + DLC / mod / balance patches).
 /// Later layers override matching rows/columns without copying or mutating lower layers.
+/// Optional per-layer registry table names (`layer_names`) allow `DataTableRegistry` to
+/// automatically propagate hot-reloaded tables to every referencing composite in O(1) CoW share.
 @derive(Eq)
 pub struct CompositeDataTable {
     pub name: str
     pub revision: u64
     priv layers: Vec<std.Cow<DataTable>>
+    priv layer_names: Vec<str>
 }
 
 @deterministic
@@ -1397,6 +1400,7 @@ pub fn CompositeDataTable.new(name: str) -> CompositeDataTable {
         name: name.clone()
         revision: 0u64
         layers: Vec.new<std.Cow<DataTable>>()
+        layer_names: Vec.new<str>()
     }
 }
 
@@ -1404,10 +1408,29 @@ pub fn CompositeDataTable.new(name: str) -> CompositeDataTable {
 pub fn CompositeDataTable.from_base(name: str, base: std.Cow<DataTable>) -> CompositeDataTable {
     let layers = Vec.with_capacity<std.Cow<DataTable>>(2u64)
     layers.push(base.clone())
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("")
     CompositeDataTable {
         name: name.clone()
         revision: 1u64
         layers: move layers
+        layer_names: move names
+    }
+}
+
+/// Constructs a `CompositeDataTable` whose base layer tracks registry table `base_name`
+/// for automatic hot-reload propagation.
+@deterministic
+pub fn CompositeDataTable.from_named_base(name: str, base_name: str, base: std.Cow<DataTable>) -> CompositeDataTable {
+    let layers = Vec.with_capacity<std.Cow<DataTable>>(2u64)
+    layers.push(base.clone())
+    let names = Vec.with_capacity<str>(2u64)
+    names.push(base_name.clone())
+    CompositeDataTable {
+        name: name.clone()
+        revision: 1u64
+        layers: move layers
+        layer_names: move names
     }
 }
 
@@ -1420,6 +1443,28 @@ pub fn CompositeDataTable.layer_count(c: CompositeDataTable) -> u64 {
 pub fn CompositeDataTable.layer_at(c: CompositeDataTable, idx: u64) -> Option<std.Cow<DataTable>> {
     if idx >= c.layers.len() { return .None }
     .Some(c.layers[idx].clone())
+}
+
+@deterministic
+pub fn CompositeDataTable.layer_name_at(c: CompositeDataTable, idx: u64) -> Option<str> {
+    if idx >= c.layer_names.len() || c.layer_names[idx].is_empty() { return .None }
+    .Some(c.layer_names[idx].clone())
+}
+
+@deterministic
+pub fn CompositeDataTable.set_layer_name(mut c: CompositeDataTable, idx: u64, table_name: str) -> bool {
+    if idx >= c.layer_names.len() { return false }
+    c.layer_names[idx] = table_name.clone()
+    true
+}
+
+@deterministic
+pub fn CompositeDataTable.references_table(c: CompositeDataTable, table_name: str) -> bool {
+    if table_name.is_empty() { return false }
+    for i in 0u64..c.layer_names.len() {
+        if c.layer_names[i] == table_name { return true }
+    }
+    false
 }
 
 @deterministic
@@ -1449,6 +1494,22 @@ priv fn validate_composite_layer_compat(layers: [std.Cow<DataTable>], skip_idx: 
 pub fn CompositeDataTable.push_layer(mut c: CompositeDataTable, layer: std.Cow<DataTable>) -> Result<(), TableError> {
     validate_composite_layer_compat(c.layers.view_of(), .None, layer.view())?
     c.layers.push(layer.clone())
+    c.layer_names.push("")
+    c.revision += 1u64
+    .Ok(())
+}
+
+/// Pushes a named override layer onto the top of the stack so hot-reloading `table_name` in
+/// `DataTableRegistry` automatically updates this layer via O(1) CoW sharing.
+@deterministic
+pub fn CompositeDataTable.push_named_layer(
+    mut c: CompositeDataTable,
+    table_name: str,
+    layer: std.Cow<DataTable>,
+) -> Result<(), TableError> {
+    validate_composite_layer_compat(c.layers.view_of(), .None, layer.view())?
+    c.layers.push(layer.clone())
+    c.layer_names.push(table_name.clone())
     c.revision += 1u64
     .Ok(())
 }
@@ -1465,11 +1526,62 @@ pub fn CompositeDataTable.replace_layer(mut c: CompositeDataTable, idx: u64, lay
     .Ok(())
 }
 
+/// Validates that replacing all layers referencing `table_name` with `candidate` preserves schema compatibility.
+@deterministic
+pub fn CompositeDataTable.validate_named_layer_compat(
+    c: CompositeDataTable,
+    table_name: str,
+    candidate: DataTable,
+) -> Result<(), TableError> {
+    if table_name.is_empty() { return .Ok(()) }
+    for li in 0u64..c.layers.len() {
+        if li < c.layer_names.len() && c.layer_names[li] == table_name { continue }
+        let existing = c.layers[li].view()
+        for ci in 0u64..candidate.schema.columns.len() {
+            let col = candidate.schema.columns[ci]
+            if existing.schema.column_kind(col.name) is .Some(ekind) {
+                if ekind != col.kind {
+                    return .Err(TableError.new(
+                        0u64,
+                        col.name,
+                        "",
+                        "composite '${c.name}' layer '${table_name}' column '${col.name}' has type ${col.kind.as_str()}, conflicting with existing layer type ${ekind.as_str()}",
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Atomically replaces all layers referencing `table_name` with `layer`, returning the count replaced.
+@deterministic
+pub fn CompositeDataTable.replace_named_layer(
+    mut c: CompositeDataTable,
+    table_name: str,
+    layer: std.Cow<DataTable>,
+) -> Result<u64, TableError> {
+    if table_name.is_empty() { return .Ok(0u64) }
+    c.validate_named_layer_compat(table_name, layer.view())?
+    let replaced: u64 = 0u64
+    for i in 0u64..c.layer_names.len() {
+        if c.layer_names[i] == table_name {
+            c.layers[i] = layer.clone()
+            replaced += 1u64
+        }
+    }
+    if replaced > 0u64 {
+        c.revision += 1u64
+    }
+    .Ok(replaced)
+}
+
 /// Removes the top layer if present.
 @deterministic
 pub fn CompositeDataTable.pop_layer(mut c: CompositeDataTable) -> Option<std.Cow<DataTable>> {
     if c.layers.is_empty() { return .None }
     let popped = c.layers.pop() catch { _ => return .None }
+    let _ = c.layer_names.pop() catch { _ => "" }
     c.revision += 1u64
     .Some(move popped)
 }
@@ -2428,18 +2540,84 @@ pub fn DataTableRegistry.is_empty(r: DataTableRegistry) -> bool {
     r.data_tables.is_empty() && r.composites.is_empty() && r.curve_tables.is_empty()
 }
 
+/// Validates that updating DataTable `table_name` to `candidate` is schema-compatible with every
+/// mounted `CompositeDataTable` that references `table_name`.
+@deterministic
+pub fn DataTableRegistry.validate_data_table_for_composites(
+    r: DataTableRegistry,
+    table_name: str,
+    candidate: DataTable,
+) -> Result<(), TableError> {
+    let cp_vals = r.composites.vals_view()
+    for i in 0u64..cp_vals.len() {
+        let cp = cp_vals[i].view()
+        if cp.references_table(table_name) {
+            cp.validate_named_layer_compat(table_name, candidate)?
+        }
+    }
+    .Ok(())
+}
+
+@deterministic
+priv fn DataTableRegistry.propagate_data_table_update(
+    mut r: DataTableRegistry,
+    table_name: str,
+    updated: std.Cow<DataTable>,
+) {
+    let n = r.composites.len()
+    for i in 0u64..n {
+        let refs = match r.composites.val_at_view(i) {
+            .Some(cp_cow) => cp_cow.view().references_table(table_name)
+            .None => false
+        }
+        if !refs { continue }
+        r.composites.with_val_mut(i, |mut cp_cow: std.Cow<CompositeDataTable>| {
+            let own = cp_cow.edit()
+            let _ = own[0u64].replace_named_layer(table_name, updated.clone())
+        })
+    }
+}
+
+/// Mounts `table` under `name` and automatically propagates the shared `std.Cow<DataTable>`
+/// to every registered `CompositeDataTable` referencing `name`.
 @deterministic
 pub fn DataTableRegistry.mount_data_table(mut r: DataTableRegistry, move name: str, move table: DataTable) -> u64 {
-    let _ = r.data_tables.insert(move name, std.Cow.new(move table))
+    let shared = std.Cow.new(move table)
+    let key_copy = name.clone()
+    let _ = r.data_tables.insert(move name, shared.clone())
+    r.propagate_data_table_update(key_copy, shared)
     r.revision += 1u64
     r.revision
 }
 
+/// Mounts a shared `std.Cow<DataTable>` under `name` and automatically propagates it
+/// to every registered `CompositeDataTable` referencing `name`.
 @deterministic
 pub fn DataTableRegistry.mount_shared_data_table(mut r: DataTableRegistry, move name: str, table: std.Cow<DataTable>) -> u64 {
+    let key_copy = name.clone()
     let _ = r.data_tables.insert(move name, table.clone())
+    r.propagate_data_table_update(key_copy, table)
     r.revision += 1u64
     r.revision
+}
+
+/// Builds and mounts a `CompositeDataTable` from ordered registry table names `[base, dlc1, patch2, ...]`.
+/// Future hot-reloads of any referenced table automatically update this composite via CoW sharing.
+@deterministic
+pub fn DataTableRegistry.mount_composite_from_names(
+    mut r: DataTableRegistry,
+    move name: str,
+    layer_names: [str],
+) -> Result<u64, TableError> {
+    let comp = CompositeDataTable.new(name)
+    for i in 0u64..layer_names.len() {
+        let lname = layer_names[i]
+        let .Some(dt_cow) = r.data_tables.get_cloned(lname) else {
+            return .Err(TableError.simple("composite '${name}' references unknown DataTable '${lname}'"))
+        }
+        comp.push_named_layer(lname, dt_cow)?
+    }
+    .Ok(r.mount_composite(move name, move comp))
 }
 
 @deterministic
@@ -2529,9 +2707,10 @@ pub fn DataTableRegistry.curve_eval_derivative(r: DataTableRegistry, table_name:
     ct.eval_derivative(curve_name, x)
 }
 
+/// Content-addressed canonical digest of all mounted tables (independent of mutable reload count `r.revision`).
 @deterministic
 pub fn DataTableRegistry.digest_u64(r: DataTableRegistry) -> u64 {
-    let h = dt_hash_u64(DT_FNV_OFFSET, r.revision)
+    let h = DT_FNV_OFFSET
     let dt_keys = r.data_tables.keys_view()
     let dt_vals = r.data_tables.vals_view()
     h = dt_hash_u64(h, dt_keys.len())

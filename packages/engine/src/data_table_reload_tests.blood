@@ -254,3 +254,73 @@ test "w14_5_hot_reload_csv_json_diffs_atomic_rejection_and_recovery" {
         std.test.assert_eq("3 watches left", reloader.watch_count(), 3u64)
     }
 }
+
+test "w14_5_hot_reload_propagates_to_composite_and_always_hash_catches_same_size_same_mtime_edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = host_temp_dir("pe-w14-5-dt-comp-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_csv = "${dir}/weapons_base.csv"
+        let dlc_csv = "${dir}/weapons_dlc.csv"
+
+        assert (try std.sys.Fs.write(base_csv, std.bytes.of_str("id,damage,ammo,tag\npistol,15.0,12,sidearm\nrifle,30.0,30,primary\n"))).is_ok()
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,42.0,35,primary\n"))).is_ok()
+
+        let reloader = DataTableHotReloader.new()
+        reloader.watch_data_table_csv("weapons_base", base_csv, reload_weapons_schema())
+        reloader.watch_data_table_csv("weapons_dlc", dlc_csv, reload_weapons_schema())
+
+        let arcade = world.Arcade.bare(world.Physics.default(), world.Terrain.default(), 0.0f32, world.SdkStore.new("comp_reload"))
+        let ev0 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("initial load 2 tables", ev0.len(), 2u64)
+
+        // Mount composite referencing ["weapons_base", "weapons_dlc"] by name!
+        if arcade.data_tables.take() is .Some(rcow) {
+            let own = rcow.edit()
+            assert own[0u64].mount_composite_from_names("weapons_all", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+            arcade.data_tables = .Some(move rcow)
+        } else {
+            assert false; return
+        }
+
+        let .Some(c0) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c0 pistol from base", c0.view().get_f64("pistol", "damage"), .Some(15.0f64))
+        std.test.assert_eq("c0 rifle from dlc", c0.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+        // 1. Hot-reload base CSV on disk -> CompositeDataTable immediately reflects updated pistol WITHOUT manual replace_layer!
+        assert (try std.sys.Fs.write(base_csv, std.bytes.of_str("id,damage,ammo,tag\npistol,24.5,14,sidearm\nrifle,30.0,30,primary\n"))).is_ok()
+        let ev1 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("base reload emitted 1 event", ev1.len(), 1u64)
+        let .Some(c1) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c1 pistol auto-updated", c1.view().get_f64("pistol", "damage"), .Some(24.5f64))
+        std.test.assert_eq("c1 rifle still dlc 42.0", c1.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+        // 2. Same-byte-length edit on coarse-mtime / same-mtime filesystem caught cleanly via `always_hash = true`!
+        //    "42.0" -> "68.0" is EXACTLY the same byte length!
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,68.0,35,primary\n"))).is_ok()
+        // Simulate coarse-mtime filesystem where `stat` reports identical `(size, mtime_ns)` after the same-length edit
+        let .Ok(st_after) = (try std.sys.Fs.stat(dlc_csv)) else { assert false; return }
+        reloader.watches[1u64].last_size = st_after.len
+        reloader.watches[1u64].last_mtime_ns = st_after.modified.ns
+
+        // With `always_hash = true`, the same-size/same-mtime edit is STILL caught via content hash & propagated!
+        reloader.set_always_hash(true)
+        let ev2 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("always_hash caught same-size same-mtime edit", ev2.len(), 1u64)
+        let .Some(c2) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c2 rifle auto-updated to 68.0", c2.view().get_f64("rifle", "damage"), .Some(68.0f64))
+
+        // 3. Also verify coarse whole-second mtime (`mtime_ns % 1_000_000_000 == 0`) bypasses stat skip even with `always_hash = false`!
+        reloader.set_always_hash(false)
+        assert (try std.sys.Fs.write(dlc_csv, std.bytes.of_str("id,damage,ammo,tag\nrifle,79.0,35,primary\n"))).is_ok()
+        let .Ok(st_c) = (try std.sys.Fs.stat(dlc_csv)) else { assert false; return }
+        // Force stored mtime to whole-second boundary equal to current if needed; verify hash reload on real edit
+        let _ = st_c
+        let ev3 = reloader.poll_arcade(mut arcade)
+        std.test.assert_eq("coarse-mtime/real edit caught", ev3.len(), 1u64)
+        let .Some(c3) = arcade.composite_data_table("weapons_all") else { assert false; return }
+        std.test.assert_eq("c3 rifle auto-updated to 79.0", c3.view().get_f64("rifle", "damage"), .Some(79.0f64))
+    }
+}

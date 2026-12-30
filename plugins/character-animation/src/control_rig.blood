@@ -371,12 +371,17 @@ priv fn solve_look_at_node(parents: [i32], node: LookAtNode, mut pose: RigPose) 
     let r_comp = dot3(dir_par, right_local)
     let u_comp = dot3(dir_par, up_ortho)
 
-    let yaw = pe_math.libm_atan2_f32(r_comp, pe_math.f32_max(f_comp, 1.0e-4f32))
-    if f_comp < 0.0f32 {
-        yaw = if r_comp >= 0.0f32 { PI_F32 } else { -PI_F32 }
+    let yaw = if std.f32.abs(r_comp) <= 1.0e-6f32 && std.f32.abs(f_comp) <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        pe_math.libm_atan2_f32(r_comp, f_comp)
     }
     let horiz = hypot_f32(r_comp, f_comp)
-    let pitch = pe_math.libm_atan2_f32(u_comp, pe_math.f32_max(horiz, 1.0e-4f32))
+    let pitch = if std.f32.abs(u_comp) <= 1.0e-6f32 && horiz <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        pe_math.libm_atan2_f32(u_comp, horiz)
+    }
 
     let max_y = if node.max_yaw_rad > 0.0f32 { node.max_yaw_rad } else { PI_F32 }
     let max_p = if node.max_pitch_rad > 0.0f32 { node.max_pitch_rad } else { FRAC_PI_2_F32 }
@@ -780,9 +785,29 @@ pub fn solve_full_body_pbik(
             if rot_stiff[i] > 1.0e-4f32 && p >= 0i32 && p.to_u64() < i {
                 let pu = p.to_u64()
                 let orig_off = sub3(orig_pos[i], orig_pos[pu])
-                let cur_off = sub3(pos[i], pos[pu])
-                let target_p = add3(pos[pu], orig_off)
-                let _ = cur_off
+                let target_off = orig_off
+                let gp = parents[pu]
+                if gp >= 0i32 && gp.to_u64() < pu {
+                    let gpu = gp.to_u64()
+                    let orig_pdir = sub3(orig_pos[pu], orig_pos[gpu])
+                    let cur_pdir = sub3(pos[pu], pos[gpu])
+                    if len_sq3(orig_pdir) > 1.0e-8f32 && len_sq3(cur_pdir) > 1.0e-8f32 {
+                        let q_par_delta = turn(orig_pdir, cur_pdir)
+                        target_off = rot3(q_par_delta, orig_off)
+                    }
+                } else if pu == root_idx && node.allow_root_rotation {
+                    let pc = primary_child[pu]
+                    if pc >= 0i32 && pc.to_u64() != i {
+                        let pcu = pc.to_u64()
+                        let orig_pdir = sub3(orig_pos[pcu], orig_pos[pu])
+                        let cur_pdir = sub3(pos[pcu], pos[pu])
+                        if len_sq3(orig_pdir) > 1.0e-8f32 && len_sq3(cur_pdir) > 1.0e-8f32 {
+                            let q_root_delta = turn(orig_pdir, cur_pdir)
+                            target_off = rot3(q_root_delta, orig_off)
+                        }
+                    }
+                }
+                let target_p = add3(pos[pu], target_off)
                 pos[i] = lerp3(pos[i], target_p, rot_stiff[i] * 0.10f32 * decay)
             }
             if use_pref[i] && p >= 0i32 && primary_child[i] >= 0i32 {
@@ -1480,6 +1505,29 @@ pub fn W14AnimationRuntime.is_empty(rt: view W14AnimationRuntime) -> bool {
     rt.motion_warps.is_empty() && rt.pose_warps.is_empty() && rt.control_rigs.is_empty()
 }
 
+/// Read-only CoW guard returning `true` iff at least one mounted W14 entry is enabled and runnable.
+@deterministic
+pub fn W14AnimationRuntime.has_enabled_work(rt: view W14AnimationRuntime) -> bool {
+    for i in 0u64..rt.motion_warps.len() {
+        if rt.motion_warps.val_at_view(i) is .Some(tr) {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
+                return true
+            }
+        }
+    }
+    for i in 0u64..rt.pose_warps.len() {
+        if rt.pose_warps.val_at_view(i) is .Some(pw) && pw.enabled {
+            return true
+        }
+    }
+    for i in 0u64..rt.control_rigs.len() {
+        if rt.control_rigs.val_at_view(i) is .Some(cr) && cr.enabled {
+            return true
+        }
+    }
+    false
+}
+
 /// Deterministic floating-origin `shift_frame(delta)` across all world-space W14 coordinates.
 @deterministic
 pub fn W14AnimationRuntime.shift_frame(mut rt: W14AnimationRuntime, delta: [f32; 3]) {
@@ -1503,11 +1551,11 @@ pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
 ) {
     rt.tick = tick
 
-    // 1. Motion Warping tracks
+    // 1. Motion Warping tracks (supports curve-less `FixedWindow` tracks as well as curve-driven tracks)
     let nmw = rt.motion_warps.len()
     for i in 0u64..nmw {
         rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| {
-            if tr.enabled && tr.curve.is_some() {
+            if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
                 let _ = tr.step_curve_api<T, P, S>(tick, dt, physics, poses)
             }
         })

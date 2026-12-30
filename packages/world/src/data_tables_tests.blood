@@ -385,3 +385,46 @@ test "w14_5_arcade_dormant_zero_overhead_and_live_cow_rollback" {
     std.test.assert_eq("rollback snapshot preserves hp=100", saved_bal.view().get_i64("hero", "hp"), .Some(100i64))
     std.test.assert_eq("rollback snapshot rev", saved.data_tables_revision(), 2u64)
 }
+
+test "w14_5_registry_content_digest_ignores_reload_count_and_composite_auto_propagation" {
+    let s = TableSchema.new("weapons")
+    assert s.add_column("damage", .Float) is .Ok(_)
+    let .Ok(base_v1) = DataTable.from_csv(s.clone(), "id,damage\npistol,15.0\nrifle,30.0\n") else { assert false; return }
+    let .Ok(base_v2) = DataTable.from_csv(s.clone(), "id,damage\npistol,22.0\nrifle,30.0\n") else { assert false; return }
+    let .Ok(dlc_v1) = DataTable.from_csv(s.clone(), "id,damage\nrifle,42.0\n") else { assert false; return }
+    let .Ok(dlc_v2) = DataTable.from_csv(s.clone(), "id,damage\nrifle,55.0\n") else { assert false; return }
+
+    // 1. Registry A mounts final tables directly (revision = 2 + 1 = 3).
+    //    Registry B mounts v1 tables first, then reloads both to v2 (revision = 5).
+    //    Identical final table contents MUST produce IDENTICAL `digest_u64()`!
+    let reg_a = DataTableRegistry.new()
+    let _ = reg_a.mount_data_table("weapons_base", base_v2.clone())
+    let _ = reg_a.mount_data_table("weapons_dlc", dlc_v2.clone())
+    assert reg_a.mount_composite_from_names("weapons", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+
+    let reg_b = DataTableRegistry.new()
+    let _ = reg_b.mount_data_table("weapons_base", move base_v1)
+    let _ = reg_b.mount_data_table("weapons_dlc", move dlc_v1)
+    assert reg_b.mount_composite_from_names("weapons", ["weapons_base", "weapons_dlc"]) is .Ok(_)
+
+    // Before reload: composite sees base pistol=15.0 and dlc rifle=42.0
+    let .Some(cb0) = reg_b.composite("weapons") else { assert false; return }
+    std.test.assert_eq("b0 pistol", cb0.view().get_f64("pistol", "damage"), .Some(15.0f64))
+    std.test.assert_eq("b0 rifle", cb0.view().get_f64("rifle", "damage"), .Some(42.0f64))
+
+    // Reload base & dlc on `reg_b` WITHOUT manual `replace_layer`: composite updates automatically!
+    let _ = reg_b.mount_data_table("weapons_base", move base_v2)
+    let _ = reg_b.mount_data_table("weapons_dlc", move dlc_v2)
+    assert reg_b.revision != reg_a.revision
+
+    let .Some(cb1) = reg_b.composite("weapons") else { assert false; return }
+    std.test.assert_eq("b1 pistol auto-propagated", cb1.view().get_f64("pistol", "damage"), .Some(22.0f64))
+    std.test.assert_eq("b1 rifle auto-propagated", cb1.view().get_f64("rifle", "damage"), .Some(55.0f64))
+    // Verify O(1) CoW pointer sharing between registry DataTable and composite layer!
+    let .Some(live_dlc) = reg_b.data_table("weapons_dlc") else { assert false; return }
+    let .Some(layer_dlc) = cb1.view().layer_at(1u64) else { assert false; return }
+    assert live_dlc.shares(layer_dlc)
+
+    // Content-addressed digests match bit-for-bit despite different reload counts (`reg_a.revision != reg_b.revision`)!
+    std.test.assert_eq("identical contents -> identical registry digest", reg_a.digest_u64(), reg_b.digest_u64())
+}

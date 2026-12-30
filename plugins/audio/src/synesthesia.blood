@@ -12,7 +12,9 @@ pub const SYNESTHESIA_MAX_LOG_BANDS: u64 = 128u64
 pub const SYNESTHESIA_FLUX_HISTORY: u64 = 48u64
 pub const SYNESTHESIA_ODF_RING: u64 = 512u64
 pub const SYNESTHESIA_MAX_ONSETS: u64 = 32u64
-pub const SYNESTHESIA_BPM_BINS: u64 = 281u64 // 60.0..=200.0 BPM in 0.5 BPM steps
+pub const SYNESTHESIA_MIN_BPM_LIMIT: f64 = 30.0
+pub const SYNESTHESIA_MAX_BPM_LIMIT: f64 = 300.0
+pub const SYNESTHESIA_BPM_BINS: u64 = 541u64 // 30.0..=300.0 BPM in 0.5 BPM steps
 pub const SYNESTHESIA_DB_FLOOR: f32 = -120.0f32
 
 // ============================================================================
@@ -831,18 +833,18 @@ priv fn compute_flux_median_and_mad(mut a: SynesthesiaAnalyzer) -> (f64, f64) {
     (median, mad_sum / n.to_f64())
 }
 
-/// Adds a Gaussian-smoothed vote around `bpm` into `a.bpm_hist` (`60..200` BPM at `0.5` BPM steps).
+/// Adds a Gaussian-smoothed vote around `bpm` into `a.bpm_hist` (`30..300` BPM at `0.5` BPM steps).
 @deterministic
 priv fn vote_bpm_hist(mut a: SynesthesiaAnalyzer, bpm: f64, weight: f64, min_bpm: f64, max_bpm: f64) {
     if bpm < min_bpm || bpm > max_bpm || weight <= 0.0 { return }
-    let pos = (bpm - 60.0) * 2.0
+    let pos = (bpm - SYNESTHESIA_MIN_BPM_LIMIT) * 2.0
     let center = std.f64.round(pos).to_i64()
     let lo_i: i64 = if center - 6i64 < 0i64 { 0i64 } else { center - 6i64 }
     let hi_i: i64 = if center + 6i64 >= SYNESTHESIA_BPM_BINS.to_i64() { SYNESTHESIA_BPM_BINS.to_i64() - 1i64 } else { center + 6i64 }
     let inv_two_sig2 = 1.0 / (2.0 * 1.25 * 1.25) // sigma = 1.25 BPM
     let idx = lo_i
     while idx <= hi_i {
-        let bin_bpm = 60.0 + idx.to_f64() * 0.5
+        let bin_bpm = SYNESTHESIA_MIN_BPM_LIMIT + idx.to_f64() * 0.5
         if bin_bpm >= min_bpm && bin_bpm <= max_bpm {
             let d = bin_bpm - bpm
             let g = pe_math.libm_exp(-d * d * inv_two_sig2)
@@ -853,12 +855,12 @@ priv fn vote_bpm_hist(mut a: SynesthesiaAnalyzer, bpm: f64, weight: f64, min_bpm
     }
 }
 
-/// Updates tempo (`60..200 BPM`) & confidence `[0, 1]` using fused IOI histogram + ODF autocorrelation.
-/// Performs 0 heap allocations.
+/// Updates tempo (`[config.min_bpm, config.max_bpm]` within `30..300 BPM`) & confidence `[0, 1]`
+/// using fused IOI histogram + ODF autocorrelation. Performs 0 heap allocations.
 @deterministic
 priv fn update_tempo_estimate(mut a: SynesthesiaAnalyzer) {
-    let min_bpm = pe_math.f64_max(a.config.min_bpm.to_f64(), 60.0)
-    let max_bpm = pe_math.f64_min(a.config.max_bpm.to_f64(), 200.0)
+    let min_bpm = pe_math.f64_clamp(a.config.min_bpm.to_f64(), SYNESTHESIA_MIN_BPM_LIMIT, SYNESTHESIA_MAX_BPM_LIMIT)
+    let max_bpm = pe_math.f64_clamp(a.config.max_bpm.to_f64(), min_bpm, SYNESTHESIA_MAX_BPM_LIMIT)
     for i in 0u64..SYNESTHESIA_BPM_BINS { a.bpm_hist[i] = 0.0f32 }
 
     let m = a.onset_len
@@ -878,7 +880,7 @@ priv fn update_tempo_estimate(mut a: SynesthesiaAnalyzer) {
             if i >= 2u64 {
                 let t_p2 = a.onset_times[(start_idx + i - 2u64) % SYNESTHESIA_MAX_ONSETS]
                 let dt_avg2 = (t_cur - t_p2) * 0.5
-                if dt_avg2 > 0.15 && dt_avg2 < 1.5 && dt1 > 0.08 && std.f64.abs(dt1 - dt_avg2) <= 0.25 * dt_avg2 {
+                if dt_avg2 > 0.12 && dt_avg2 < 2.1 && dt1 > 0.08 && std.f64.abs(dt1 - dt_avg2) <= 0.25 * dt_avg2 {
                     let b2 = fold_bpm_into_range(60.0 / dt_avg2, min_bpm, max_bpm)
                     vote_bpm_hist(mut a, b2, 0.75 * recency, min_bpm, max_bpm)
                 }
@@ -886,7 +888,7 @@ priv fn update_tempo_estimate(mut a: SynesthesiaAnalyzer) {
             if i >= 3u64 {
                 let t_p3 = a.onset_times[(start_idx + i - 3u64) % SYNESTHESIA_MAX_ONSETS]
                 let dt_avg3 = (t_cur - t_p3) / 3.0
-                if dt_avg3 > 0.15 && dt_avg3 < 1.5 && dt1 > 0.08 && std.f64.abs(dt1 - dt_avg3) <= 0.22 * dt_avg3 {
+                if dt_avg3 > 0.12 && dt_avg3 < 2.1 && dt1 > 0.08 && std.f64.abs(dt1 - dt_avg3) <= 0.22 * dt_avg3 {
                     let b3 = fold_bpm_into_range(60.0 / dt_avg3, min_bpm, max_bpm)
                     vote_bpm_hist(mut a, b3, 0.55 * recency, min_bpm, max_bpm)
                 }
@@ -972,7 +974,7 @@ priv fn update_tempo_estimate(mut a: SynesthesiaAnalyzer) {
     let best_bin: u64 = 0u64
     let best_val: f64 = 0.0
     for i in 0u64..SYNESTHESIA_BPM_BINS {
-        let bin_bpm = 60.0 + i.to_f64() * 0.5
+        let bin_bpm = SYNESTHESIA_MIN_BPM_LIMIT + i.to_f64() * 0.5
         if bin_bpm < min_bpm || bin_bpm > max_bpm { continue }
         let v = a.bpm_hist[i].to_f64() * tempo_octave_prior(bin_bpm)
         if v > best_val {
@@ -984,7 +986,7 @@ priv fn update_tempo_estimate(mut a: SynesthesiaAnalyzer) {
         a.tempo_confidence = a.tempo_confidence * 0.9
         return
     }
-    let coarse_bpm = 60.0 + best_bin.to_f64() * 0.5
+    let coarse_bpm = SYNESTHESIA_MIN_BPM_LIMIT + best_bin.to_f64() * 0.5
 
     // 4. Refine period directly from matching consecutive IOIs within +/-8% of coarse peak
     let matched_wsum: f64 = 0.0
@@ -1454,4 +1456,183 @@ pub fn AudioState.synesthesia_frame(s: AudioState) -> Option<SynesthesiaFrame> {
         return .Some(cow.view().analyzer.latest_frame())
     }
     .None
+}
+
+/// Lossless canonical binary encoder for `SynesthesiaState` (used by `AudioState` `PEAU` `"SYNA"` trailer).
+@deterministic
+pub fn SynesthesiaState.encode_bin(st: view SynesthesiaState, mut w: BinWriter) {
+    let a = st.analyzer
+    let cfg = a.config
+    w.push_u64_le(cfg.fft_size)
+    w.push_f64_le(cfg.sample_rate)
+    w.push_u8(match cfg.window { .Hann => 0u8, .BlackmanHarris => 1u8, .Rectangular => 2u8 })
+    w.push_u8(match cfg.overlap { .Overlap50 => 0u8, .Overlap75 => 1u8 })
+    w.push_u64_le(cfg.num_log_bands)
+    w.push_f32_le(cfg.min_hz)
+    w.push_f32_le(cfg.max_hz)
+    w.push_f32_le(cfg.min_bpm)
+    w.push_f32_le(cfg.max_bpm)
+    w.push_f32_le(cfg.onset_sensitivity)
+    w.push_f32_le(cfg.onset_floor)
+    w.push_f32_le(cfg.refractory_ms)
+
+    w.push_u64_le(a.ring_pos)
+    w.push_u64_le(a.samples_since_hop)
+    w.push_u64_le(a.total_samples)
+    w.push_u64_le(a.frames_analyzed)
+    for i in 0u64..a.ring.len() { w.push_f32_le(a.ring[i]) }
+    for i in 0u64..a.magnitudes.len() { w.push_f32_le(a.magnitudes[i]) }
+    for i in 0u64..a.prev_magnitudes.len() { w.push_f32_le(a.prev_magnitudes[i]) }
+    for i in 0u64..a.log_band_energies.len() { w.push_f32_le(a.log_band_energies[i]) }
+    for i in 0u64..a.log_band_db.len() { w.push_f32_le(a.log_band_db[i]) }
+
+    for i in 0u64..SYNESTHESIA_FLUX_HISTORY { w.push_f32_le(a.flux_hist[i]) }
+    w.push_u64_le(a.flux_hist_head)
+    w.push_u64_le(a.flux_hist_len)
+    w.push_f64_le(a.flux_ema)
+    w.push_f64_le(a.flux_prev2)
+    w.push_f64_le(a.flux_prev)
+    w.push_f64_le(a.thresh_prev)
+    w.push_u64_le(a.prev_frame_idx)
+
+    for i in 0u64..SYNESTHESIA_ODF_RING { w.push_f32_le(a.odf_ring[i]) }
+    w.push_u64_le(a.odf_head)
+    w.push_u64_le(a.odf_len)
+
+    for i in 0u64..SYNESTHESIA_MAX_ONSETS { w.push_f64_le(a.onset_times[i]) }
+    w.push_u64_le(a.onset_head)
+    w.push_u64_le(a.onset_len)
+    w.push_bool(a.has_last_onset)
+    w.push_f64_le(a.last_onset_s)
+
+    w.push_f64_le(a.estimated_bpm)
+    w.push_f64_le(a.tempo_confidence)
+    w.push_f64_le(a.beat_phase)
+    w.push_f64_le(a.last_beat_s)
+    w.push_bool(a.has_last_beat)
+    w.push_u64_le(a.beat_count)
+    w.push_u64_le(a.onset_count)
+
+    let fr = a.latest
+    w.push_u64_le(fr.frame_index)
+    w.push_u64_le(fr.sample_position)
+    w.push_f32_le(fr.bands.sub_bass); w.push_f32_le(fr.bands.bass); w.push_f32_le(fr.bands.low_mid)
+    w.push_f32_le(fr.bands.mid); w.push_f32_le(fr.bands.upper_mid); w.push_f32_le(fr.bands.presence)
+    w.push_f32_le(fr.bands.brilliance)
+    w.push_f32_le(fr.features.centroid_hz); w.push_f32_le(fr.features.flux); w.push_f32_le(fr.features.flatness)
+    w.push_f32_le(fr.features.rms); w.push_f32_le(fr.features.rms_dbfs); w.push_f32_le(fr.features.peak)
+    w.push_f32_le(fr.features.peak_dbfs); w.push_f32_le(fr.features.zcr)
+    w.push_bool(fr.beat.onset_detected); w.push_bool(fr.beat.beat_triggered)
+    w.push_f32_le(fr.beat.bpm); w.push_f32_le(fr.beat.confidence); w.push_f32_le(fr.beat.beat_phase)
+    w.push_f32_le(fr.beat.onset_strength); w.push_f32_le(fr.beat.adaptive_threshold)
+    w.push_u64_le(fr.beat.beat_count); w.push_u64_le(fr.beat.onset_count)
+}
+
+/// Lossless canonical binary decoder for `SynesthesiaState` (`"SYNA"` trailer in `PEAU` snapshots).
+@deterministic
+pub fn SynesthesiaState.decode_bin(mut r: BinReader, bytes: [u8]) -> SynesthesiaState fails { AudioError } {
+    let fft_size = r.u64_le(bytes)?
+    let sample_rate = r.f64_le(bytes)?
+    let win_tag = r.u8(bytes)?
+    let window: SynesthesiaWindowKind = match win_tag {
+        0u8 => .Hann
+        1u8 => .BlackmanHarris
+        2u8 => .Rectangular
+        _ => fail audio_err("invalid SynesthesiaWindowKind tag in snapshot")
+    }
+    let ov_tag = r.u8(bytes)?
+    let overlap: SynesthesiaOverlap = match ov_tag {
+        0u8 => .Overlap50
+        1u8 => .Overlap75
+        _ => fail audio_err("invalid SynesthesiaOverlap tag in snapshot")
+    }
+    let num_log_bands = r.u64_le(bytes)?
+    let min_hz = r.f32_le(bytes)?
+    let max_hz = r.f32_le(bytes)?
+    let min_bpm = r.f32_le(bytes)?
+    let max_bpm = r.f32_le(bytes)?
+    let onset_sensitivity = r.f32_le(bytes)?
+    let onset_floor = r.f32_le(bytes)?
+    let refractory_ms = r.f32_le(bytes)?
+
+    let cfg = SynesthesiaConfig {
+        fft_size, sample_rate, window, overlap, num_log_bands,
+        min_hz, max_hz, min_bpm, max_bpm, onset_sensitivity, onset_floor, refractory_ms,
+    }
+    let a = SynesthesiaAnalyzer.new(cfg)?
+
+    let ring_pos = r.u64_le(bytes)?
+    if ring_pos >= a.config.fft_size { fail audio_err("synesthesia ring_pos out of bounds in snapshot") }
+    a.ring_pos = ring_pos
+    a.samples_since_hop = r.u64_le(bytes)?
+    a.total_samples = r.u64_le(bytes)?
+    a.frames_analyzed = r.u64_le(bytes)?
+    for i in 0u64..a.ring.len() { a.ring[i] = r.f32_le(bytes)? }
+    for i in 0u64..a.magnitudes.len() { a.magnitudes[i] = r.f32_le(bytes)? }
+    for i in 0u64..a.prev_magnitudes.len() { a.prev_magnitudes[i] = r.f32_le(bytes)? }
+    for i in 0u64..a.log_band_energies.len() { a.log_band_energies[i] = r.f32_le(bytes)? }
+    for i in 0u64..a.log_band_db.len() { a.log_band_db[i] = r.f32_le(bytes)? }
+
+    for i in 0u64..SYNESTHESIA_FLUX_HISTORY { a.flux_hist[i] = r.f32_le(bytes)? }
+    let fhead = r.u64_le(bytes)?
+    let flen = r.u64_le(bytes)?
+    if fhead >= SYNESTHESIA_FLUX_HISTORY || flen > SYNESTHESIA_FLUX_HISTORY {
+        fail audio_err("synesthesia flux_hist bounds invalid in snapshot")
+    }
+    a.flux_hist_head = fhead
+    a.flux_hist_len = flen
+    a.flux_ema = r.f64_le(bytes)?
+    a.flux_prev2 = r.f64_le(bytes)?
+    a.flux_prev = r.f64_le(bytes)?
+    a.thresh_prev = r.f64_le(bytes)?
+    a.prev_frame_idx = r.u64_le(bytes)?
+
+    for i in 0u64..SYNESTHESIA_ODF_RING { a.odf_ring[i] = r.f32_le(bytes)? }
+    let ohead = r.u64_le(bytes)?
+    let olen = r.u64_le(bytes)?
+    if ohead >= SYNESTHESIA_ODF_RING || olen > SYNESTHESIA_ODF_RING {
+        fail audio_err("synesthesia odf_ring bounds invalid in snapshot")
+    }
+    a.odf_head = ohead
+    a.odf_len = olen
+
+    for i in 0u64..SYNESTHESIA_MAX_ONSETS { a.onset_times[i] = r.f64_le(bytes)? }
+    let nhead = r.u64_le(bytes)?
+    let nlen = r.u64_le(bytes)?
+    if nhead >= SYNESTHESIA_MAX_ONSETS || nlen > SYNESTHESIA_MAX_ONSETS {
+        fail audio_err("synesthesia onset_times bounds invalid in snapshot")
+    }
+    a.onset_head = nhead
+    a.onset_len = nlen
+    a.has_last_onset = r.bool(bytes)?
+    a.last_onset_s = r.f64_le(bytes)?
+
+    a.estimated_bpm = r.f64_le(bytes)?
+    a.tempo_confidence = r.f64_le(bytes)?
+    a.beat_phase = r.f64_le(bytes)?
+    a.last_beat_s = r.f64_le(bytes)?
+    a.has_last_beat = r.bool(bytes)?
+    a.beat_count = r.u64_le(bytes)?
+    a.onset_count = r.u64_le(bytes)?
+
+    let frame_index = r.u64_le(bytes)?
+    let sample_position = r.u64_le(bytes)?
+    let bands = SevenBandSpectrum {
+        sub_bass: r.f32_le(bytes)?, bass: r.f32_le(bytes)?, low_mid: r.f32_le(bytes)?,
+        mid: r.f32_le(bytes)?, upper_mid: r.f32_le(bytes)?, presence: r.f32_le(bytes)?,
+        brilliance: r.f32_le(bytes)?,
+    }
+    let features = SpectralFeatures {
+        centroid_hz: r.f32_le(bytes)?, flux: r.f32_le(bytes)?, flatness: r.f32_le(bytes)?,
+        rms: r.f32_le(bytes)?, rms_dbfs: r.f32_le(bytes)?, peak: r.f32_le(bytes)?,
+        peak_dbfs: r.f32_le(bytes)?, zcr: r.f32_le(bytes)?,
+    }
+    let beat = BeatState {
+        onset_detected: r.bool(bytes)?, beat_triggered: r.bool(bytes)?,
+        bpm: r.f32_le(bytes)?, confidence: r.f32_le(bytes)?, beat_phase: r.f32_le(bytes)?,
+        onset_strength: r.f32_le(bytes)?, adaptive_threshold: r.f32_le(bytes)?,
+        beat_count: r.u64_le(bytes)?, onset_count: r.u64_le(bytes)?,
+    }
+    a.latest = SynesthesiaFrame { frame_index, sample_position, bands, features, beat }
+    SynesthesiaState { analyzer: move a }
 }

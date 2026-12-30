@@ -188,6 +188,28 @@ pub fn FieldShape.canonical(s: FieldShape) -> FieldShape {
     }
 }
 
+/// Translates all absolute world-space anchor points of a `FieldShape` by `offset` (used by `Physics.shift_frame`).
+@deterministic
+pub fn FieldShape.shift_frame(s: FieldShape, offset: [f32; 3]) -> FieldShape {
+    let shift_pt = |p: [f32; 3]| -> [f32; 3] {
+        zero3([p[0u64] + offset[0u64], p[1u64] + offset[1u64], p[2u64] + offset[2u64]])
+    }
+    match s {
+        .Sphere { center, radius } => .Sphere { center: shift_pt(center), radius }
+        .OrientedBox { center, half_extents, rotation } => .OrientedBox {
+            center: shift_pt(center), half_extents, rotation
+        }
+        .Cylinder { center, axis, radius, half_height } => .Cylinder {
+            center: shift_pt(center), axis, radius, half_height
+        }
+        .Cone { apex, axis, length, cos_half_angle } => .Cone {
+            apex: shift_pt(apex), axis, length, cos_half_angle
+        }
+        .HalfSpace { point, normal } => .HalfSpace { point: shift_pt(point), normal }
+        .Global => .Global
+    }
+}
+
 @deterministic
 pub fn FieldFalloff.validate(fo: FieldFalloff) -> Result<(), str> {
     match fo {
@@ -541,26 +563,58 @@ pub fn PhysicsFieldStore.set_enabled(mut s: PhysicsFieldStore, id: u32, enabled:
     true
 }
 
-/// Evaluates all enabled fields matching `layer_mask` at `(pos, vel)`, scaling acceleration-based
-/// ops (`Vortex`) by `mass` (pass `1.0f32` for unit-mass / cross-domain queries).
+/// Translates all non-`Global` field shapes by `offset` (`-delta` on floating-origin rebase).
 @deterministic
-pub fn PhysicsFieldStore.eval_at_for_mass(
+pub fn PhysicsFieldStore.shift_frame(mut s: PhysicsFieldStore, offset: [f32; 3]) {
+    for i in 0u64..s.fields.len() {
+        s.fields[i].shape = s.fields[i].shape.shift_frame(offset)
+    }
+}
+
+/// Detailed field evaluation preserving unscaled target `gravity_override` and its clamped `[0, 1]`
+/// falloff blend weight so callers with `world_gravity` compute `lerp(world_gravity, target, weight)`.
+@derive(Eq, Show)
+pub struct FieldEvalDetailed {
+    pub sample: pe_plugin.FieldEvalSample
+    pub gravity_blend_weight: f32
+}
+
+/// Blends `world_gravity` smoothly toward `d.sample.gravity_override` using `d.gravity_blend_weight`.
+@deterministic
+pub fn FieldEvalDetailed.effective_gravity(d: FieldEvalDetailed, world_gravity: [f32; 3]) -> [f32; 3] {
+    if !d.sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) || d.gravity_blend_weight <= 0.0f32 {
+        return zero3(world_gravity)
+    }
+    let w = pe_math.f64_clamp(d.gravity_blend_weight.to_f64(), 0.0, 1.0)
+    let gw = vec3_d(world_gravity)
+    let gt = vec3_d(d.sample.gravity_override)
+    arr_f32(gw.add(gt.sub(gw).scale(w)))
+}
+
+/// Evaluates all enabled fields matching `layer_mask` at `(pos, vel)`, returning both the
+/// aggregated `FieldEvalSample` (with unscaled target `gravity_override`) and the clamped
+/// `[0, 1]` `gravity_blend_weight` for smooth rim falloff blending.
+@deterministic
+pub fn PhysicsFieldStore.eval_at_detailed(
     s: PhysicsFieldStore,
     pos: [f32; 3],
-    vel: [f32; 3],
+    _vel: [f32; 3],
     layer_mask: u32,
     mass: f32,
-) -> pe_plugin.FieldEvalSample {
-    let _ = vel
+) -> FieldEvalDetailed {
     if s.fields.is_empty() || layer_mask == 0u32 {
-        return pe_plugin.FieldEvalSample.zero()
+        return FieldEvalDetailed {
+            sample: pe_plugin.FieldEvalSample.zero()
+            gravity_blend_weight: 0.0f32
+        }
     }
     let p = vec3_d(pos)
     let m_d = mass.to_f64()
     let force_acc = pe_math.DVec3.zero()
     let impulse_acc = pe_math.DVec3.zero()
     let vel_ovr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-    let grav_ovr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let grav_weighted = pe_math.DVec3.zero()
+    let grav_weight_sum: f64 = 0.0
     let strain_acc: f64 = 0.0
     let drag_acc: f64 = 0.0
     let sleep_cmd: i8 = pe_plugin.FIELD_SLEEP_NONE
@@ -640,25 +694,49 @@ pub fn PhysicsFieldStore.eval_at_for_mass(
                 mask = mask | pe_plugin.FIELD_MASK_DRAG
             }
             .GravityOverride { gravity } => {
-                grav_ovr = arr_f32(vec3_d(gravity).scale(weight))
+                grav_weighted = grav_weighted.add(vec3_d(gravity).scale(weight))
+                grav_weight_sum = grav_weight_sum + weight
                 mask = mask | pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE
             }
         }
     }
 
-    pe_plugin.FieldEvalSample {
-        force: arr_f32(force_acc)
-        impulse: arr_f32(impulse_acc)
-        velocity_override: vel_ovr
-        gravity_override: grav_ovr
-        strain: zero_f32(strain_acc.to_f32())
-        drag: zero_f32(drag_acc.to_f32())
-        sleep_cmd: sleep_cmd
-        anchor: anchor
-        disable: disable
-        enable: enable
-        active_mask: mask
+    let grav_ovr: [f32; 3] = if grav_weight_sum > 0.0 {
+        arr_f32(grav_weighted.scale(1.0 / grav_weight_sum))
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
     }
+    let grav_blend = zero_f32(pe_math.f64_clamp(grav_weight_sum, 0.0, 1.0).to_f32())
+
+    FieldEvalDetailed {
+        sample: pe_plugin.FieldEvalSample {
+            force: arr_f32(force_acc)
+            impulse: arr_f32(impulse_acc)
+            velocity_override: vel_ovr
+            gravity_override: grav_ovr
+            strain: zero_f32(strain_acc.to_f32())
+            drag: zero_f32(drag_acc.to_f32())
+            sleep_cmd: sleep_cmd
+            anchor: anchor
+            disable: disable
+            enable: enable
+            active_mask: mask
+        }
+        gravity_blend_weight: grav_blend
+    }
+}
+
+/// Evaluates all enabled fields matching `layer_mask` at `(pos, vel)`, scaling acceleration-based
+/// ops (`Vortex`) by `mass` (pass `1.0f32` for unit-mass / cross-domain queries).
+@deterministic
+pub fn PhysicsFieldStore.eval_at_for_mass(
+    s: PhysicsFieldStore,
+    pos: [f32; 3],
+    vel: [f32; 3],
+    layer_mask: u32,
+    mass: f32,
+) -> pe_plugin.FieldEvalSample {
+    s.eval_at_detailed(pos, vel, layer_mask, mass).sample
 }
 
 /// Evaluates all enabled fields matching `layer_mask` at `(pos, vel)` (unit mass `1.0` for cross-domain callers).
@@ -672,23 +750,28 @@ pub fn PhysicsFieldStore.eval_at(
     s.eval_at_for_mass(pos, vel, layer_mask, 1.0f32)
 }
 
-/// Decrements all finite `lifetime_ticks` by 1 and compacts out expired fields in O(N) without `remove(0)`.
-/// Returns the number of expired fields removed.
+/// Decrements finite `lifetime_ticks` by 1 on ENABLED fields only and compacts out expired
+/// fields in O(N) without `remove(0)`. Disabled fields (`!f.enabled`) retain their remaining
+/// lifetime untouched. Returns the number of expired fields removed.
 @deterministic
 pub fn PhysicsFieldStore.tick_lifetimes(mut s: PhysicsFieldStore) -> u64 {
     let n = s.fields.len()
     let write: u64 = 0u64
     let expired: u64 = 0u64
     for read in 0u64..n {
-        let keep = match s.fields[read].lifetime_ticks {
-            .None => true
-            .Some(rem) => {
-                if rem <= 1u32 {
-                    expired += 1u64
-                    false
-                } else {
-                    s.fields[read].lifetime_ticks = .Some(rem - 1u32)
-                    true
+        let keep = if !s.fields[read].enabled {
+            true
+        } else {
+            match s.fields[read].lifetime_ticks {
+                .None => true
+                .Some(rem) => {
+                    if rem <= 1u32 {
+                        expired += 1u64
+                        false
+                    } else {
+                        s.fields[read].lifetime_ticks = .Some(rem - 1u32)
+                        true
+                    }
                 }
             }
         }
@@ -995,7 +1078,8 @@ pub fn Physics.has_active_fields(w: Physics) -> bool {
     }
 }
 
-/// Evaluates all active fields on `w` at `(pos, vel)` for `layer_mask`.
+/// Evaluates all active fields on `w` at `(pos, vel)` for `layer_mask`, blending any
+/// `GravityOverride` field smoothly against `w.config.effective_gravity()`.
 /// Strictly O(1) with 0 allocations when `w.fields` is `.None`.
 @deterministic
 pub fn Physics.eval_fields_at(
@@ -1005,7 +1089,12 @@ pub fn Physics.eval_fields_at(
     layer_mask: u32,
 ) -> pe_plugin.FieldEvalSample {
     let .Some(fs) = w.fields else { return pe_plugin.FieldEvalSample.zero() }
-    fs.view().eval_at(pos, vel, layer_mask)
+    let detail = fs.view().eval_at_detailed(pos, vel, layer_mask, 1.0f32)
+    let sample = detail.sample
+    if sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) {
+        sample.gravity_override = detail.effective_gravity(w.config.effective_gravity())
+    }
+    sample
 }
 
 impl pe_plugin.PhysicsFieldSampler for Physics {
@@ -1120,7 +1209,7 @@ fn Physics.apply_fields_pre_step(mut w: Physics) -> Result<FieldStepState, str> 
     let has_expiring = false
     for fi in 0u64..store.fields.len() {
         let f: view PhysicsField = store.fields[fi]
-        if f.lifetime_ticks is .Some(_) { has_expiring = true }
+        if f.enabled && f.lifetime_ticks is .Some(_) { has_expiring = true }
         if f.enabled && f.lifetime_ticks != .Some(0u32) { any_active = true }
     }
     if !any_active {
@@ -1160,7 +1249,8 @@ fn Physics.apply_fields_pre_step(mut w: Physics) -> Result<FieldStepState, str> 
         }
         if is_cell { continue }
 
-        let sample = store.eval_at_for_mass(pos, vel, layer, mass)
+        let detail = store.eval_at_detailed(pos, vel, layer, mass)
+        let sample = detail.sample
         if sample.is_empty() { continue }
 
         // 1. Enable / Disable transitions (apply to any body kind)
@@ -1286,7 +1376,9 @@ fn Physics.apply_fields_pre_step(mut w: Physics) -> Result<FieldStepState, str> 
             let g_target = vec3_d(g_ovr)
             if pl is .Some(axis) { g_target = axis.project(g_target) }
             let g_current = eff_grav.scale(grav_scale.to_f64())
-            let g_delta = g_target.sub(g_current).scale(mass.to_f64())
+            let w_blend = pe_math.f64_clamp(detail.gravity_blend_weight.to_f64(), 0.0, 1.0)
+            let g_blended = g_current.add(g_target.sub(g_current).scale(w_blend))
+            let g_delta = g_blended.sub(g_current).scale(mass.to_f64())
             if !dvec3_is_zero(g_delta) {
                 net_force = net_force.add(g_delta)
                 has_net_force = true

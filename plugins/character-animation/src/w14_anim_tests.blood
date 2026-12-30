@@ -637,3 +637,140 @@ test "W14-1: PluginState snapshot/rollback bit-exactness, CoW sharing & 0 dorman
     assert st.detach_control_rig("hero")
     assert st.anim.w14 is .None
 }
+
+// ============================================================================
+// TEST 5: W14B Audit Regressions (FixedWindow Curve-Less, LookAt >90deg, PBIK rot_stiff, CoW Disabled)
+// ============================================================================
+
+test "W14-1: Curve-less FixedWindow step_api, smooth LookAt >90deg, PBIK parent-rotated rot_stiff & disabled CoW" {
+    let sim = Sim<W14NoServices> {}
+    assert world.WorldPlugin.methods(sim).len() == 52u64
+
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+
+    // 1. Curve-less `FixedWindow` track stepped via `W14AnimationRuntime.step_api` MUST reach target!
+    let rt = W14AnimationRuntime.new()
+    let fw_track = MotionWarpTrack.new(ZERO_V3, IDENTITY, 0.5f32) // 30 ticks @ 60 Hz, curve == .None!
+    let fw_goal: [f32; 3] = [1.8f32, 0.6f32, 2.4f32]
+    let fw_rot = axis_angle_quat(UP, 0.9f32)
+    fw_track.add_or_update_target(WarpTarget.new("LedgeGrab", fw_goal, fw_rot, 0.0f32, 1.0f32, .FixedWindow))
+    assert fw_track.curve is .None
+    let _ = rt.motion_warps.insert("climber", move fw_track)
+
+    let pcache = pe_codec.SortedMap.new<ActorJointCache>()
+    for t in 1u32..=30u32 {
+        rt.step_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, AnimTerrain.flat(0.0f32), poses, mut pcache,
+        )
+    }
+    let .Some(climber_tr) = rt.motion_warps.get_view("climber") else { assert false; return }
+    assert climber_tr.last_output.active
+    assert length3(sub3(climber_tr.current_pos, fw_goal)) < 0.001f32
+    assert quat_angle(qmul(fw_rot, qinv(climber_tr.current_rot))) < 0.002f32
+
+    // 2. `solve_look_at_node` is continuous across `f_comp < 0` when `max_yaw_rad > PI/2` (no snap to PI!)
+    let h_look = RigHierarchy.new(Vec.new<str>(), Vec.new<i32>(), Vec.new<[f32; 3]>(), Vec.new<[f32; 4]>())
+    let _ = h_look.add_bone("root", -1i32, ZERO_V3, IDENTITY)
+    let _ = h_look.add_bone("head", 0i32, [0.0f32, 1.6f32, 0.0f32], IDENTITY)
+    let g_look_95 = ControlRigGraph.new("look95", h_look.clone_hierarchy())
+    let rad_95 = 95.0f32 * PI_F32 / 180.0f32
+    let (s95, c95) = pe_math.libm_sin_cos_f32(rad_95)
+    g_look_95.add_node(.LookAt {
+        node: LookAtNode {
+            bone: 1u32, forward_axis: FORWARD, up_axis: UP,
+            target_pos: [s95 * 4.0f32, 1.6f32, c95 * 4.0f32], // 95 deg right -> f_comp < 0!
+            weight: 1.0f32,
+            max_yaw_rad: 130.0f32 * PI_F32 / 180.0f32,
+            max_pitch_rad: 45.0f32 * PI_F32 / 180.0f32,
+            clamp_cone_rad: 0.0f32,
+        }
+    })
+    let st_l95 = ControlRigRuntimeState.for_graph(g_look_95)
+    let p_l95 = RigPose.from_rest(h_look)
+    g_look_95.evaluate(mut st_l95, mut p_l95, DT_60HZ)
+    let head_fwd_95 = rot3(p_l95.global_rot[1u64], FORWARD)
+    let want_95 = normalized3([s95, 0.0f32, c95], FORWARD)
+    // Must smoothly point at 95 deg (dot > 0.999), NOT jump to 130 deg clamp!
+    assert dot3(head_fwd_95, want_95) > 0.999f32
+
+    // 3. PBIK `rot_stiff` pulls child toward parent-rotated local rest offset (not unrotated world vertical!)
+    let h_chain = RigHierarchy.new(Vec.new<str>(), Vec.new<i32>(), Vec.new<[f32; 3]>(), Vec.new<[f32; 4]>())
+    let _ = h_chain.add_bone("root", -1i32, ZERO_V3, IDENTITY)
+    let _ = h_chain.add_bone("mid", 0i32, [0.0f32, 1.0f32, 0.0f32], IDENTITY)
+    let _ = h_chain.add_bone("tip", 1i32, [0.0f32, 1.0f32, 0.0f32], IDENTITY)
+    let rad_60 = 60.0f32 * PI_F32 / 180.0f32
+    let (s60, c60) = pe_math.libm_sin_cos_f32(rad_60)
+
+    // (3a) Starting vertical with `mid` pinned at 60 deg: `rot_stiff = 1.0` actively rotates `tip`
+    //      toward parent-rotated `seg1_dir` (dot > 0.92, vastly better than unrotated world UP `0.50`
+    //      and strictly closer than `rot_stiff = 0.0`!).
+    let pb_stiff = FullBodyPbikNode.new(0u32, 24u32)
+    pb_stiff.allow_root_translation = false
+    pb_stiff.allow_root_rotation = true
+    pb_stiff.effectors.push(PbikEffector.pin(1u32, [0.0f32, c60, s60]))
+    let st_tip = PbikBoneSetting.default_for(2u32)
+    st_tip.rotation_stiffness = 1.0f32
+    pb_stiff.bone_settings.push(st_tip)
+    let p_ch = RigPose.from_rest(h_chain)
+    let _ = solve_full_body_pbik(h_chain, pb_stiff, mut p_ch)
+    let seg1_dir = normalized3(sub3(p_ch.global_pos[1u64], p_ch.global_pos[0u64]), UP)
+    let seg2_dir = normalized3(sub3(p_ch.global_pos[2u64], p_ch.global_pos[1u64]), UP)
+    let dot_stiff = dot3(seg1_dir, seg2_dir)
+
+    let pb_free = FullBodyPbikNode.new(0u32, 24u32)
+    pb_free.allow_root_translation = false
+    pb_free.allow_root_rotation = true
+    pb_free.effectors.push(PbikEffector.pin(1u32, [0.0f32, c60, s60]))
+    let p_free = RigPose.from_rest(h_chain)
+    let _ = solve_full_body_pbik(h_chain, pb_free, mut p_free)
+    let dot_free = dot3(
+        normalized3(sub3(p_free.global_pos[1u64], p_free.global_pos[0u64]), UP),
+        normalized3(sub3(p_free.global_pos[2u64], p_free.global_pos[1u64]), UP),
+    )
+    assert dot_stiff > 0.92f32
+    assert dot_stiff > dot_free + 0.15f32
+
+    // (3b) Starting ALREADY rigidly rotated 60 deg (zero local bend at `mid`): `rot_stiff = 1.0`
+    //      MUST NOT bend `tip` back toward unrotated world vertical!
+    let p_rigid = RigPose.from_rest(h_chain)
+    p_rigid.local_rot[0u64] = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], rad_60)
+    p_rigid.recompute_fk(h_chain.parents.view_of())
+    let _ = solve_full_body_pbik(h_chain, pb_stiff, mut p_rigid)
+    let r_seg1 = normalized3(sub3(p_rigid.global_pos[1u64], p_rigid.global_pos[0u64]), UP)
+    let r_seg2 = normalized3(sub3(p_rigid.global_pos[2u64], p_rigid.global_pos[1u64]), UP)
+    assert dot3(r_seg1, r_seg2) > 0.999f32
+
+    // 4. Disabled mounted W14 entries MUST NOT call `wc.edit()` in `step_w14_runtime_api` (preserves CoW sharing!)
+    let anim = AnimationState.default()
+    let dis_tr = MotionWarpTrack.new(ZERO_V3, IDENTITY, 1.0f32)
+    dis_tr.enabled = false
+    dis_tr.add_or_update_target(WarpTarget.new("Off", [1.0f32, 0.0f32, 0.0f32], IDENTITY, 0.0f32, 1.0f32, .FixedWindow))
+    anim.attach_motion_warp("npc", move dis_tr)
+
+    let dis_pw = PoseWarpActorState.humanoid_22()
+    dis_pw.enabled = false
+    anim.attach_pose_warp("npc", move dis_pw)
+
+    let dis_graph = ControlRigGraph.new("off_rig", RigHierarchy.humanoid_22())
+    anim.attach_control_rig("npc", move dis_graph, false)
+    if std.mem.replace(mut anim.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+        let wc = move wc_in
+        let own = wc.edit()
+        if own[0u64].control_rigs.index_of("npc") is .Some(idx) {
+            own[0u64].control_rigs.with_val_mut(idx, |mut cr: ActorControlRigState| { cr.enabled = false })
+        }
+        anim.w14 = .Some(move wc)
+    }
+
+    let anim_clone = anim.clone()
+    for t in 1u32..=10u32 {
+        anim.step_w14_runtime_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(
+            t, DT_60HZ, phys, AnimTerrain.flat(0.0f32), poses,
+        )
+    }
+    match (anim.w14, anim_clone.w14) {
+        (.Some(a_cow), .Some(b_cow)) => assert a_cow.shares(b_cow)
+        _ => assert false
+    }
+}

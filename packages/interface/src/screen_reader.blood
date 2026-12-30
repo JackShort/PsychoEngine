@@ -874,19 +874,50 @@ priv fn element_to_at_spi_leaf(el: Element, focused_id: str) -> AtSpiNode {
 }
 
 // ============================================================================
-// Hierarchical Tree Reconstruction (Parent -> Children)
+// Hierarchical Tree Reconstruction (O(N) Children Index + Cycle Guard)
 // ============================================================================
+
+priv struct ChildrenIndex {
+    pub first_child: Vec<i64>
+    pub next_sibling: Vec<i64>
+}
+
+priv fn build_children_index(parents: [Option<u64>]) -> ChildrenIndex {
+    let n = parents.len()
+    let first_child = Vec.filled<i64>(n, -1i64)
+    let last_child = Vec.filled<i64>(n, -1i64)
+    let next_sibling = Vec.filled<i64>(n, -1i64)
+    for c in 0u64..n {
+        if parents[c] is .Some(p) && p < n {
+            let ci = c.to_i64()
+            if first_child[p] < 0i64 {
+                first_child[p] = ci
+                last_child[p] = ci
+            } else {
+                let prev_last = last_child[p].to_u64()
+                next_sibling[prev_last] = ci
+                last_child[p] = ci
+            }
+        }
+    }
+    ChildrenIndex { first_child: move first_child, next_sibling: move next_sibling }
+}
 
 priv fn attach_uia_children(
     idx: u64,
     elements: [Element],
-    parent_idx: [Option<u64>],
+    children: ChildrenIndex,
     focused_id: str,
+    mut visited: Vec<bool>,
 ) -> UiaNode {
+    visited[idx] = true
     let node = element_to_uia_leaf(elements[idx], focused_id)
-    for c in 0u64..elements.len() {
-        if parent_idx[c] == .Some(idx) {
-            node.children.push(attach_uia_children(c, elements, parent_idx, focused_id))
+    let cur = children.first_child[idx]
+    while cur >= 0i64 {
+        let c = cur.to_u64()
+        cur = children.next_sibling[c]
+        if !visited[c] {
+            node.children.push(attach_uia_children(c, elements, children, focused_id, mut visited))
         }
     }
     node
@@ -895,13 +926,18 @@ priv fn attach_uia_children(
 priv fn attach_at_spi_children(
     idx: u64,
     elements: [Element],
-    parent_idx: [Option<u64>],
+    children: ChildrenIndex,
     focused_id: str,
+    mut visited: Vec<bool>,
 ) -> AtSpiNode {
+    visited[idx] = true
     let node = element_to_at_spi_leaf(elements[idx], focused_id)
-    for c in 0u64..elements.len() {
-        if parent_idx[c] == .Some(idx) {
-            node.children.push(attach_at_spi_children(c, elements, parent_idx, focused_id))
+    let cur = children.first_child[idx]
+    while cur >= 0i64 {
+        let c = cur.to_u64()
+        cur = children.next_sibling[c]
+        if !visited[c] {
+            node.children.push(attach_at_spi_children(c, elements, children, focused_id, mut visited))
         }
     }
     node
@@ -929,29 +965,47 @@ priv fn compute_parent_indices(elements: [Element]) -> Vec<Option<u64>> {
     parents
 }
 
-/// Builds a deterministic hierarchical Windows UI Automation tree from `interface.Element` snapshots.
+/// Builds a deterministic hierarchical Windows UI Automation tree from `interface.Element` snapshots
+/// in O(N) time with visited-node cycle protection so 2+-node parent cycles never loop or drop nodes.
 @deterministic
 pub fn build_uia_tree(elements: [Element], focused_id: str) -> Vec<UiaNode> {
+    let n = elements.len()
     let parents = compute_parent_indices(elements)
-    let pview = parents.view_of()
+    let children = build_children_index(parents.view_of())
+    let visited = Vec.filled<bool>(n, false)
     let roots = Vec.new<UiaNode>()
-    for i in 0u64..elements.len() {
-        if pview[i] is .None {
-            roots.push(attach_uia_children(i, elements, pview, focused_id))
+    for i in 0u64..n {
+        if parents[i] is .None && !visited[i] {
+            roots.push(attach_uia_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    // Recover any nodes trapped inside 2+-node parent cycles cleanly without infinite recursion
+    for i in 0u64..n {
+        if !visited[i] {
+            roots.push(attach_uia_children(i, elements, children, focused_id, mut visited))
         }
     }
     roots
 }
 
-/// Builds a deterministic hierarchical Linux AT-SPI2 tree from `interface.Element` snapshots.
+/// Builds a deterministic hierarchical Linux AT-SPI2 tree from `interface.Element` snapshots
+/// in O(N) time with visited-node cycle protection so 2+-node parent cycles never loop or drop nodes.
 @deterministic
 pub fn build_at_spi_tree(elements: [Element], focused_id: str) -> Vec<AtSpiNode> {
+    let n = elements.len()
     let parents = compute_parent_indices(elements)
-    let pview = parents.view_of()
+    let children = build_children_index(parents.view_of())
+    let visited = Vec.filled<bool>(n, false)
     let roots = Vec.new<AtSpiNode>()
-    for i in 0u64..elements.len() {
-        if pview[i] is .None {
-            roots.push(attach_at_spi_children(i, elements, pview, focused_id))
+    for i in 0u64..n {
+        if parents[i] is .None && !visited[i] {
+            roots.push(attach_at_spi_children(i, elements, children, focused_id, mut visited))
+        }
+    }
+    // Recover any nodes trapped inside 2+-node parent cycles cleanly without infinite recursion
+    for i in 0u64..n {
+        if !visited[i] {
+            roots.push(attach_at_spi_children(i, elements, children, focused_id, mut visited))
         }
     }
     roots

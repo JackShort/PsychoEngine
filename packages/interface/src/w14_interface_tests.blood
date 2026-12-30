@@ -598,3 +598,118 @@ test "w14_live_interface_tree_to_uia_and_at_spi_payload" {
     let payload2 = tree.to_at_spi_payload("play_btn", mut tracker)
     std.test.assert_eq("unchanged live emits 0", payload2.announcements.len(), 0u64)
 }
+
+// ============================================================================
+// 7. W14B Audit Regressions: ICU pound_text/quote, Hardened XLIFF, O(N) Cycle-Safe Trees
+// ============================================================================
+
+test "w14_icu_select_inside_plural_forwards_pound_and_non_plural_apostrophe_hash" {
+    // 1. `plural` -> nested `select` MUST forward `pound_text` (`#`)!
+    let pat_pf = "{n, plural, one{{g, select, f{# girl} other{# person}}} other{{g, select, f{# girls} other{# people}}}}"
+    let args = MessageArgs.new()
+    args.set_int("n", 1i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural->select 1 girl", format_icu(pat_pf, "en", args)?, "1 girl")
+    args.set_str("g", "m")
+    std.test.assert_eq("plural->select 1 person", format_icu(pat_pf, "en", args)?, "1 person")
+    args.set_int("n", 4i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural->select 4 girls", format_icu(pat_pf, "en", args)?, "4 girls")
+
+    // With `offset:1`, nested `select` receives the offset-adjusted `#` value!
+    let pat_off = "{n, plural, offset:1 =1{Only {g, select, f{her} other{them}}} one{{g, select, f{# other girl} other{# other person}}} other{{g, select, f{# other girls} other{# other people}}}}"
+    args.set_int("n", 2i64)
+    args.set_str("g", "f")
+    std.test.assert_eq("plural offset->select", format_icu(pat_off, "en", args)?, "1 other girl")
+
+    // 2. Outside `plural`/`selectordinal`, `'#` MUST NOT enter quote mode!
+    let pat_sel_hash = "{g, select, other{item '#1 {name}}}"
+    let a2 = MessageArgs.new()
+    a2.set_str("g", "x")
+    a2.set_str("name", "Excalibur")
+    std.test.assert_eq("select '#1 literal + var", format_icu(pat_sel_hash, "en", a2)?, "item '#1 Excalibur")
+
+    // Inside `plural`, `'#` DOES quote `#` cleanly when closed with `'`, while still interpolating `{name}`!
+    let pat_pl_quote = "{n, plural, one{item '#1' has # {name}} other{items '#1' have # {name}}}"
+    let a3 = MessageArgs.new()
+    a3.set_int("n", 1i64)
+    a3.set_str("name", "slot")
+    std.test.assert_eq("plural quoted '#1' + live #", format_icu(pat_pl_quote, "en", a3)?, "item #1 has 1 slot")
+}
+
+test "w14_xliff_hardened_comments_cdata_quoted_gt_inline_tags_and_multi_segment" {
+    // 1. XLIFF 1.2 with XML comments (including commented-out trans-unit), `>` in quoted attrs,
+    //    inline `<g>`, `<x/>`, `<ph>` tags, and `<![CDATA[...]]>`!
+    let xliff12 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- <trans-unit id=\"commented_out\"><source>NO</source><target>NO</target></trans-unit> -->\n<xliff version=\"1.2\"><file source-language=\"en\" target-language=\"fr\"><body>\n  <trans-unit id=\"a>b\" resname=\"ctx > 0\">\n    <!-- inline comment inside unit -->\n    <source>Press <x id=\"1\" equiv-text=\"a>b\"/> to <g id=\"2\">open</g> <ph id=\"3\">{item}</ph></source>\n    <target>Appuyez <!-- mid -->sur <x id=\"1\"/> pour <g id=\"2\" ctype=\"x-bold\">ouvrir</g> <ph id=\"3\">{item}</ph></target>\n    <note><![CDATA[Literal <tag> & &lt;not_unescaped&gt; > ok]]></note>\n  </trans-unit>\n  <trans-unit id=\"cdata_val\">\n    <source>Formula</source>\n    <target><![CDATA[x < y && y > z </target>]]></target>\n  </trans-unit>\n</body></file></xliff>"
+
+    let t12 = parse_xliff(xliff12)?
+    std.test.assert_eq("commented unit skipped -> 2 entries", t12.len(), 2u64)
+    assert t12.get_entry(.None, "commented_out") is .None
+    let .Some(e1) = t12.get_entry(.Some("ctx > 0"), "a>b") else { assert false; return }
+    std.test.assert_eq("inline tags stripped cleanly", e1.translation, "Appuyez sur  pour ouvrir {item}")
+    std.test.assert_eq("CDATA note preserved verbatim", e1.note, .Some("Literal <tag> & &lt;not_unescaped&gt; > ok"))
+    let .Some(e2) = t12.get_entry(.None, "cdata_val") else { assert false; return }
+    std.test.assert_eq("CDATA target with </target> verbatim", e2.translation, "x < y && y > z </target>")
+
+    // 2. XLIFF 2.0 multi-segment `<unit>` (including `<ignorable>`, partial missing `<target>`, inline `<g>` & `<ph>`)
+    let xliff20 = "<xliff version=\"2.0\" srcLang=\"en\" trgLang=\"de\"><file id=\"f1\">\n  <unit id=\"multi_seg\" resname=\"story\">\n    <notes><note>Multi-sentence dialogue</note></notes>\n    <segment id=\"s1\"><source>Hello <g id=\"1\">world</g>.</source><target>Hallo <g id=\"1\">Welt</g>.</target></segment>\n    <ignorable><source> </source></ignorable>\n    <segment id=\"s2\"><source>Welcome <ph id=\"2\">{hero}</ph>!</source><target>Willkommen <ph id=\"2\">{hero}</ph>!</target></segment>\n    <ignorable><source> </source></ignorable>\n    <segment id=\"s3\"><source>Ready?</source></segment>\n  </unit>\n</file></xliff>"
+
+    let t20 = parse_xliff(xliff20)?
+    std.test.assert_eq("xliff 2.0 locale", t20.locale, "de")
+    std.test.assert_eq("xliff 2.0 unit count", t20.len(), 1u64)
+    let .Some(em) = t20.get_entry(.Some("story"), "multi_seg") else { assert false; return }
+    std.test.assert_eq("all 3 segments joined with ignorable spaces & fallback", em.translation, "Hallo Welt. Willkommen {hero}! Ready?")
+    std.test.assert_eq("unit note preserved", em.note, .Some("Multi-sentence dialogue"))
+}
+
+priv fn count_uia_nodes(nodes: [UiaNode]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..nodes.len() {
+        total += 1u64 + count_uia_nodes(nodes[i].children.view_of())
+    }
+    total
+}
+
+priv fn count_at_spi_nodes(nodes: [AtSpiNode]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..nodes.len() {
+        total += 1u64 + count_at_spi_nodes(nodes[i].children.view_of())
+    }
+    total
+}
+
+test "w14_screen_reader_on_children_index_and_multi_node_cycle_guard" {
+    // Construct a 2-node parent cycle (`a` <-> `b`) with child `c` under `b`, plus a 3-node cycle
+    // (`x` -> `y` -> `z` -> `x`) and a normal root `r` with child `r_child`.
+    let make_el = |id: str, parent: Option<str>| -> Element {
+        let ab = About.default()
+        ab.id = id.clone()
+        ab.role = "panel"
+        ab.name = id.clone()
+        ab.parent = match parent {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+        Element { about: move ab, bounds: [0.0f32, 0.0f32, 10.0f32, 10.0f32], outside: false, scroll: .None, lines: .None }
+    }
+
+    let els = Vec.new<Element>()
+    els.push(make_el("r", .None))
+    els.push(make_el("r_child", .Some("r")))
+    els.push(make_el("a", .Some("b")))
+    els.push(make_el("b", .Some("a")))
+    els.push(make_el("c", .Some("b")))
+    els.push(make_el("x", .Some("z")))
+    els.push(make_el("y", .Some("x")))
+    els.push(make_el("z", .Some("y")))
+
+    let uia_roots = build_uia_tree(els.view_of(), "r_child")
+    let spi_roots = build_at_spi_tree(els.view_of(), "r_child")
+
+    // Zero infinite recursion AND zero silently dropped nodes (all 8 elements accounted for exactly once)!
+    std.test.assert_eq("all 8 UIA nodes preserved without cycles/drops", count_uia_nodes(uia_roots.view_of()), 8u64)
+    std.test.assert_eq("all 8 AT-SPI nodes preserved without cycles/drops", count_at_spi_nodes(spi_roots.view_of()), 8u64)
+    std.test.assert_eq("normal root first", uia_roots[0u64].automation_id, "r")
+    std.test.assert_eq("normal root child attached", uia_roots[0u64].children.len(), 1u64)
+    std.test.assert_eq("at-spi normal root first", spi_roots[0u64].id, "r")
+}

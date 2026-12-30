@@ -466,3 +466,238 @@ test "w14_fields_checkpoint_and_cow_rollback_determinism" {
     assert w.fingerprint() == w_cow.fingerprint()
     assert w.digest_u64() == w_cow.digest_u64()
 }
+
+test "w14_fields_shift_frame_preserves_forces_and_o1_dormancy" {
+    // 1. Dormant `shift_frame` keeps `w.fields is .None` in O(1)
+    let w_dormant = Physics.default()
+    assert w_dormant.fields is .None
+    assert w_dormant.shift_frame([-128.0f32, 16.0f32, 256.0f32]) is .Ok(_)
+    assert w_dormant.fields is .None
+
+    // 2. All 5 spatial shapes (Sphere, OrientedBox, Cylinder, Cone, HalfSpace) + Global
+    //    must produce identical forces/samples after `shift_frame`!
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let .Ok(w_ref) = Physics.new(cfg.clone_config()) else { assert false; return }
+    let .Ok(w_sh) = Physics.new(move cfg) else { assert false; return }
+    let terrain = w14_void_terrain()
+
+    let q45 = pe_math.Quat.from_rotation_y(0.785398163f32).to_array()
+    let f_sphere = PhysicsField {
+        id: 1u32, enabled: true, lifetime_ticks: .None, layer_mask: 1u32
+        shape: .Sphere { center: [10.0f32, 2.0f32, -5.0f32], radius: 8.0f32 }
+        falloff: .Linear, op: .RadialForce { magnitude: 60.0f32 }
+    }
+    let f_box = PhysicsField {
+        id: 2u32, enabled: true, lifetime_ticks: .None, layer_mask: 2u32
+        shape: .OrientedBox { center: [30.0f32, 4.0f32, 6.0f32], half_extents: [4.0f32, 3.0f32, 2.0f32], rotation: q45 }
+        falloff: .Quadratic, op: .DirectionalForce { force: [12.0f32, -4.0f32, 8.0f32] }
+    }
+    let f_cyl = PhysicsField {
+        id: 3u32, enabled: true, lifetime_ticks: .None, layer_mask: 4u32
+        shape: .Cylinder { center: [-12.0f32, 3.0f32, 8.0f32], axis: [0.0f32, 1.0f32, 0.0f32], radius: 6.0f32, half_height: 4.0f32 }
+        falloff: .Constant, op: .Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 24.0f32, centripetal_accel: 6.0f32 }
+    }
+    let f_cone = PhysicsField {
+        id: 4u32, enabled: true, lifetime_ticks: .None, layer_mask: 8u32
+        shape: .Cone { apex: [0.0f32, 10.0f32, 0.0f32], axis: [1.0f32, 0.0f32, 0.0f32], length: 12.0f32, cos_half_angle: 0.8660254f32 }
+        falloff: .InverseSquare { min_dist: 2.0f32 }, op: .RadialForce { magnitude: 80.0f32 }
+    }
+    let f_plane = PhysicsField {
+        id: 5u32, enabled: true, lifetime_ticks: .None, layer_mask: 16u32
+        shape: .HalfSpace { point: [0.0f32, 5.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32] }
+        falloff: .Constant, op: .DirectionalForce { force: [0.0f32, 15.0f32, 0.0f32] }
+    }
+    let f_global = PhysicsField {
+        id: 6u32, enabled: true, lifetime_ticks: .None, layer_mask: 32u32
+        shape: .Global, falloff: .Constant, op: .DirectionalForce { force: [1.0f32, 2.0f32, 3.0f32] }
+    }
+
+    assert w_ref.add_field(f_sphere.clone_field()) is .Ok(_)
+    assert w_ref.add_field(f_box.clone_field()) is .Ok(_)
+    assert w_ref.add_field(f_cyl.clone_field()) is .Ok(_)
+    assert w_ref.add_field(f_cone.clone_field()) is .Ok(_)
+    assert w_ref.add_field(f_plane.clone_field()) is .Ok(_)
+    assert w_ref.add_field(f_global.clone_field()) is .Ok(_)
+
+    assert w_sh.add_field(move f_sphere) is .Ok(_)
+    assert w_sh.add_field(move f_box) is .Ok(_)
+    assert w_sh.add_field(move f_cyl) is .Ok(_)
+    assert w_sh.add_field(move f_cone) is .Ok(_)
+    assert w_sh.add_field(move f_plane) is .Ok(_)
+    assert w_sh.add_field(move f_global) is .Ok(_)
+
+    // Place live bodies inside each spatial field
+    let b1 = w14_dyn_sphere(0.4f32, 2.0f32); b1.layer = 1u32
+    let b2 = w14_dyn_sphere(0.4f32, 2.0f32); b2.layer = 2u32
+    let b3 = w14_dyn_sphere(0.4f32, 2.0f32); b3.layer = 4u32
+    let b4 = w14_dyn_sphere(0.4f32, 2.0f32); b4.layer = 8u32
+    let b5 = w14_dyn_sphere(0.4f32, 2.0f32); b5.layer = 16u32
+    let p1: [f32; 3] = [13.0f32, 2.0f32, -5.0f32]
+    let p2: [f32; 3] = [31.0f32, 4.5f32, 5.5f32]
+    let p3: [f32; 3] = [-9.0f32, 3.0f32, 8.0f32]
+    let p4: [f32; 3] = [5.0f32, 10.0f32, 0.0f32]
+    let p5: [f32; 3] = [2.0f32, 3.0f32, -4.0f32]
+
+    assert w_ref.insert("b_sph", b1.clone_body(), p1, IDENTITY_QUAT) is .Ok(_)
+    assert w_ref.insert("b_box", b2.clone_body(), p2, IDENTITY_QUAT) is .Ok(_)
+    assert w_ref.insert("b_cyl", b3.clone_body(), p3, IDENTITY_QUAT) is .Ok(_)
+    assert w_ref.insert("b_con", b4.clone_body(), p4, IDENTITY_QUAT) is .Ok(_)
+    assert w_ref.insert("b_pln", b5.clone_body(), p5, IDENTITY_QUAT) is .Ok(_)
+
+    assert w_sh.insert("b_sph", b1, p1, IDENTITY_QUAT) is .Ok(_)
+    assert w_sh.insert("b_box", b2, p2, IDENTITY_QUAT) is .Ok(_)
+    assert w_sh.insert("b_cyl", b3, p3, IDENTITY_QUAT) is .Ok(_)
+    assert w_sh.insert("b_con", b4, p4, IDENTITY_QUAT) is .Ok(_)
+    assert w_sh.insert("b_pln", b5, p5, IDENTITY_QUAT) is .Ok(_)
+
+    // Shift floating origin by delta=(128, -32, -256) -> offset = -delta = (-128, 32, 256)
+    let offset: [f32; 3] = [-128.0f32, 32.0f32, 256.0f32]
+    assert w_sh.shift_frame(offset) is .Ok(_)
+
+    // Direct field evaluation at shifted points matches unshifted reference identically!
+    let probes: [[f32; 3]; 5] = [p1, p2, p3, p4, p5]
+    let masks: [u32; 5] = [1u32, 2u32, 4u32, 8u32, 16u32]
+    for k in 0u64..5u64 {
+        let p = probes[k]
+        let ps: [f32; 3] = [p[0u64] + offset[0u64], p[1u64] + offset[1u64], p[2u64] + offset[2u64]]
+        let sr = w_ref.eval_fields_at(p, [0.0f32, 0.0f32, 0.0f32], masks[k])
+        let ss = w_sh.eval_fields_at(ps, [0.0f32, 0.0f32, 0.0f32], masks[k])
+        assert !sr.is_empty()
+        for ax in 0u64..3u64 {
+            assert std.f32.abs(sr.force[ax] - ss.force[ax]) < 1.0e-3f32
+        }
+    }
+
+    // Live stepped physics produces identical velocities across all 5 shifted bodies!
+    assert w_ref.step(terrain, -1000.0f32) is .Ok(_)
+    assert w_sh.step(terrain, -1000.0f32) is .Ok(_)
+    let names: [str; 5] = ["b_sph", "b_box", "b_cyl", "b_con", "b_pln"]
+    for k in 0u64..5u64 {
+        let .Some(pr) = w_ref.pose(names[k]) else { assert false; return }
+        let .Some(ps) = w_sh.pose(names[k]) else { assert false; return }
+        let speed_r = std.f32.abs(pr.velocity[0u64]) + std.f32.abs(pr.velocity[1u64]) + std.f32.abs(pr.velocity[2u64])
+        assert speed_r > 0.02f32
+        for ax in 0u64..3u64 {
+            assert std.f32.abs(pr.velocity[ax] - ps.velocity[ax]) < 1.0e-3f32
+        }
+    }
+}
+
+test "w14_fields_gravity_override_linear_falloff_moon_and_zerog_rim_blending" {
+    let w = Physics.default() // Earth gravity: [0, -9.81, 0]
+    let terrain = w14_void_terrain()
+    let g_earth = w.config.effective_gravity()[1u64] // -9.81
+    let g_moon = -1.62f32
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Moon-gravity linear-falloff bubble centered at (0, 20, 0), radius 10
+    assert w.add_field(PhysicsField {
+        id: 201u32, enabled: true, lifetime_ticks: .None, layer_mask: 1u32
+        shape: .Sphere { center: [0.0f32, 20.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Linear
+        op: .GravityOverride { gravity: [0.0f32, g_moon, 0.0f32] }
+    }) is .Ok(_)
+
+    // 2. Zero-G linear-falloff bubble centered at (40, 20, 0), radius 10
+    assert w.add_field(PhysicsField {
+        id: 202u32, enabled: true, lifetime_ticks: .None, layer_mask: 2u32
+        shape: .Sphere { center: [40.0f32, 20.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Linear
+        op: .GravityOverride { gravity: [0.0f32, 0.0f32, 0.0f32] }
+    }) is .Ok(_)
+
+    // Verify smooth `eval_fields_at` interpolation at center (w=1), mid (w=0.5), near-rim (w=0.05)
+    let sm_center = w.eval_fields_at([0.0f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    let sm_mid = w.eval_fields_at([5.0f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    let sm_rim = w.eval_fields_at([9.5f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    assert std.f32.abs(sm_center.gravity_override[1u64] - g_moon) < 1.0e-3f32
+    assert std.f32.abs(sm_mid.gravity_override[1u64] - (g_earth + (g_moon - g_earth) * 0.5f32)) < 1.0e-3f32
+    assert std.f32.abs(sm_rim.gravity_override[1u64] - (g_earth + (g_moon - g_earth) * 0.05f32)) < 1.0e-3f32
+
+    let sz_center = w.eval_fields_at([40.0f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    let sz_mid = w.eval_fields_at([45.0f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    let sz_rim = w.eval_fields_at([49.5f32, 20.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    assert std.f32.abs(sz_center.gravity_override[1u64] - 0.0f32) < 1.0e-4f32
+    assert std.f32.abs(sz_mid.gravity_override[1u64] - (g_earth * 0.5f32)) < 1.0e-3f32
+    assert std.f32.abs(sz_rim.gravity_override[1u64] - (g_earth * 0.95f32)) < 1.0e-3f32
+
+    // Verify live solver accelerations on bodies across center, mid, rim, and outside!
+    let make_b = |layer: u32| -> Body {
+        let b = w14_dyn_sphere(0.25f32, 2.0f32)
+        b.layer = layer
+        b.linear_damping = 0.0f32
+        b
+    }
+    assert w.insert("m_center", make_b(1u32), [0.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("m_mid", make_b(1u32), [5.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("m_rim", make_b(1u32), [9.5f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("m_out", make_b(1u32), [12.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    assert w.insert("z_center", make_b(2u32), [40.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("z_mid", make_b(2u32), [45.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("z_rim", make_b(2u32), [49.5f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("z_out", make_b(2u32), [52.0f32, 20.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+
+    let .Some(pmc) = w.pose("m_center") else { assert false; return }
+    let .Some(pmm) = w.pose("m_mid") else { assert false; return }
+    let .Some(pmr) = w.pose("m_rim") else { assert false; return }
+    let .Some(pmo) = w.pose("m_out") else { assert false; return }
+    assert std.f32.abs(pmc.velocity[1u64] - g_moon * dt) < 1.0e-3f32
+    assert std.f32.abs(pmm.velocity[1u64] - (g_earth + (g_moon - g_earth) * 0.5f32) * dt) < 1.0e-3f32
+    assert std.f32.abs(pmr.velocity[1u64] - (g_earth + (g_moon - g_earth) * 0.05f32) * dt) < 1.0e-3f32
+    assert std.f32.abs(pmo.velocity[1u64] - g_earth * dt) < 1.0e-3f32
+    // Monotonic smooth transition from moon center -> mid -> rim -> earth outside!
+    assert pmc.velocity[1u64] > pmm.velocity[1u64]
+    assert pmm.velocity[1u64] > pmr.velocity[1u64]
+    assert pmr.velocity[1u64] > pmo.velocity[1u64]
+
+    let .Some(pzc) = w.pose("z_center") else { assert false; return }
+    let .Some(pzm) = w.pose("z_mid") else { assert false; return }
+    let .Some(pzr) = w.pose("z_rim") else { assert false; return }
+    let .Some(pzo) = w.pose("z_out") else { assert false; return }
+    assert std.f32.abs(pzc.velocity[1u64]) < 1.0e-4f32
+    assert std.f32.abs(pzm.velocity[1u64] - (g_earth * 0.5f32) * dt) < 1.0e-3f32
+    assert std.f32.abs(pzr.velocity[1u64] - (g_earth * 0.95f32) * dt) < 1.0e-3f32
+    assert std.f32.abs(pzo.velocity[1u64] - g_earth * dt) < 1.0e-3f32
+    assert pzc.velocity[1u64] > pzm.velocity[1u64]
+    assert pzm.velocity[1u64] > pzr.velocity[1u64]
+    assert pzr.velocity[1u64] > pzo.velocity[1u64]
+}
+
+test "w14_fields_disabled_lifetime_not_decremented_or_expired" {
+    let w = Physics.default()
+    let terrain = w14_void_terrain()
+    assert w.add_field(PhysicsField {
+        id: 301u32, enabled: false, lifetime_ticks: .Some(2u32), layer_mask: 0xffffffffu32
+        shape: .Global, falloff: .Constant, op: .DirectionalForce { force: [10.0f32, 0.0f32, 0.0f32] }
+    }) is .Ok(_)
+
+    // Clone CoW store before stepping to verify disabled expiring fields trigger ZERO CoW edits!
+    let snap_fields = w.fields.clone()
+    for _ in 0u64..8u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    assert w.field_count() == 1u64
+    match (w.fields, snap_fields) {
+        (.Some(cur), .Some(old)) => {
+            assert cur.shares(old)
+            assert cur.view().fields[0u64].lifetime_ticks == .Some(2u32)
+        }
+        _ => assert false
+    }
+
+    // Now enable the field: it must live for exactly 2 ticks then expire cleanly!
+    assert w.set_field_enabled(301u32, true)
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert w.field_count() == 1u64
+    match w.fields {
+        .Some(cur) => assert cur.view().fields[0u64].lifetime_ticks == .Some(1u32)
+        .None => assert false
+    }
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert w.field_count() == 0u64
+    assert w.fields is .None
+}

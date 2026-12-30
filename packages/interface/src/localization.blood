@@ -543,9 +543,38 @@ priv fn icu_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
     p
 }
 
-/// Finds the matching `}` for an opening `{` at `open_pos`, respecting ICU single-quote escaping.
-priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64) -> Option<u64> {
+/// Returns `true` iff the `{ ... }` placeholder starting at `brace_pos` is a `plural` or `selectordinal` block.
+priv fn icu_brace_starts_plural(b: [u8], brace_pos: u64, end: u64) -> bool {
+    let p = brace_pos + 1u64
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    while p < end {
+        let ch = b[p]
+        if ch == 123u8 || ch == 125u8 { break }
+        if ch == 44u8 {
+            if c1 is .None { c1 = .Some(p) }
+            else { c2 = .Some(p); break }
+        }
+        p += 1u64
+    }
+    let .Some(comma1) = c1 else { return false }
+    let kind_end = match c2 {
+        .Some(pos) => pos
+        .None => return false
+    }
+    let ks = icu_skip_ws(b, comma1 + 1u64, kind_end)
+    let ke = kind_end
+    while ke > ks && std.text.is_ascii_space(b[ke - 1u64]) { ke -= 1u64 }
+    let klen = ke - ks
+    (klen == 6u64 && bytes_starts_with_ascii(b, ks, ke, "plural"))
+        || (klen == 13u64 && bytes_starts_with_ascii(b, ks, ke, "selectordinal"))
+}
+
+/// Finds the matching `}` for an opening `{` at `open_pos`, respecting ICU single-quote escaping
+/// where `'#` only enters quote mode inside a `plural`/`selectordinal` context (matching `eval_icu_slice`).
+priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64, in_plural: bool) -> Option<u64> {
     let depth: u64 = 0u64
+    let plural_mask: u64 = 0u64
     let p = open_pos
     let in_quote = false
     while p < end {
@@ -566,7 +595,13 @@ priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64) -> Option<u64>
                 p += 2u64
                 continue
             }
-            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || b[p + 1u64] == 35u8) {
+            let cur_in_plural = if depth == 0u64 {
+                in_plural
+            } else {
+                let bit = if depth <= 64u64 { depth - 1u64 } else { 63u64 }
+                ((plural_mask >> bit) & 1u64) != 0u64
+            }
+            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || (b[p + 1u64] == 35u8 && cur_in_plural)) {
                 in_quote = true
                 p += 1u64
                 continue
@@ -575,6 +610,20 @@ priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64) -> Option<u64>
             continue
         }
         if c == 123u8 { // '{'
+            let parent_pl = if depth == 0u64 {
+                in_plural
+            } else {
+                let pbit = if depth <= 64u64 { depth - 1u64 } else { 63u64 }
+                ((plural_mask >> pbit) & 1u64) != 0u64
+            }
+            let child_pl = parent_pl || icu_brace_starts_plural(b, p, end)
+            if depth < 64u64 {
+                if child_pl {
+                    plural_mask = plural_mask | (1u64 << depth)
+                } else {
+                    plural_mask = plural_mask & ~(1u64 << depth)
+                }
+            }
             depth += 1u64
         } else if c == 125u8 { // '}'
             if depth == 0u64 { return .None }
@@ -610,6 +659,7 @@ priv fn eval_icu_placeholder(
     inner_end: u64,
     locale: str,
     args: MessageArgs,
+    pound_text: Option<str>,
     depth: u32,
     mut out: std.bytes.Bytes,
 ) fails { UiError } {
@@ -694,6 +744,7 @@ priv fn eval_icu_placeholder(
         cursor = icu_skip_ws(b, cursor, inner_end)
     }
 
+    let branch_in_plural = (pound_text is .Some(_)) || kind == "plural" || kind == "selectordinal"
     let branches = Vec.new<IcuBranch>()
     while cursor < inner_end {
         cursor = icu_skip_ws(b, cursor, inner_end)
@@ -710,7 +761,7 @@ priv fn eval_icu_placeholder(
         if cursor >= inner_end || b[cursor] != 123u8 {
             fail UiError.Invalid("expected '{' after ICU selector '${selector}'")
         }
-        let .Some(close_pos) = icu_find_matching_brace(b, cursor, inner_end) else {
+        let .Some(close_pos) = icu_find_matching_brace(b, cursor, inner_end, branch_in_plural) else {
             fail UiError.Invalid("unclosed '{' in ICU selector '${selector}'")
         }
         branches.push(IcuBranch {
@@ -748,7 +799,7 @@ priv fn eval_icu_placeholder(
                 .None => fail UiError.Invalid("ICU select missing 'other' branch")
             }
         }
-        eval_icu_slice(pattern, b, branches[idx].body_start, branches[idx].body_end, locale, args, .None, depth + 1u32, mut out)?
+        eval_icu_slice(pattern, b, branches[idx].body_start, branches[idx].body_end, locale, args, pound_text, depth + 1u32, mut out)?
         return
     }
 
@@ -895,10 +946,10 @@ priv fn eval_icu_slice(
             continue
         }
         if c == 123u8 { // '{'
-            let .Some(close_pos) = icu_find_matching_brace(b, p, end) else {
+            let .Some(close_pos) = icu_find_matching_brace(b, p, end, pound_text is .Some(_)) else {
                 fail UiError.Invalid("unmatched '{' in ICU MessageFormat")
             }
-            eval_icu_placeholder(pattern, b, p + 1u64, close_pos, locale, args, depth, mut out)?
+            eval_icu_placeholder(pattern, b, p + 1u64, close_pos, locale, args, pound_text, depth, mut out)?
             p = close_pos + 1u64
             continue
         }
@@ -1574,60 +1625,287 @@ pub fn xml_unescape(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Extracts an XML attribute value `attr="value"` or `attr='value'` from an opening tag header.
+/// Finds the closing `>` of an XML tag starting after `<`, ignoring `>` inside `"..."` / `'...'` attributes.
+priv fn xml_find_tag_end(b: [u8], start: u64, end: u64) -> Option<u64> {
+    let p = start
+    let quote: u8 = 0u8
+    while p < end {
+        let c = b[p]
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 62u8 { // '>'
+            return .Some(p)
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Strips XML `<!-- ... -->` comments while preserving `<![CDATA[...]]>` and quoted tag attributes verbatim.
+priv fn xml_strip_comments(xml: str) -> str fails { UiError } {
+    let b: [u8] = xml
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let p: u64 = 0u64
+    while p < n {
+        if bytes_starts_with_ascii(b, p, n, "<![CDATA[") {
+            let .Some(close) = str_find_from(xml, p + 9u64, "]]>") else {
+                fail UiError.Invalid("unclosed XML CDATA section")
+            }
+            out.push_bytes(b[p..(close + 3u64)])
+            p = close + 3u64
+            continue
+        }
+        if bytes_starts_with_ascii(b, p, n, "<!--") {
+            let .Some(close) = str_find_from(xml, p + 4u64, "-->") else {
+                fail UiError.Invalid("unclosed XML comment")
+            }
+            p = close + 3u64
+            continue
+        }
+        if b[p] == 60u8 { // '<'
+            if xml_find_tag_end(b, p + 1u64, n) is .Some(gt) {
+                out.push_bytes(b[p..(gt + 1u64)])
+                p = gt + 1u64
+                continue
+            }
+        }
+        out.push_byte(b[p])
+        p += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts an XML attribute value `attr="value"` or `attr='value'` from an opening tag header,
+/// skipping quoted attribute values properly so `attr=` inside another attribute is never matched.
 priv fn xml_tag_attr(tag_header: str, attr: str) -> Option<str> {
     let b: [u8] = tag_header
     let n = b.len()
-    let needle = "${attr}="
-    let search_from: u64 = 0u64
-    while search_from < n {
-        let .Some(hit) = str_find_from(tag_header, search_from, needle) else { return .None }
-        if hit > 0u64 && !std.text.is_ascii_space(b[hit - 1u64]) {
-            search_from = hit + 1u64
-            continue
+    let p: u64 = 0u64
+    // Skip leading `<tagName`
+    if p < n && b[p] == 60u8 { p += 1u64 }
+    while p < n && !std.text.is_ascii_space(b[p]) && b[p] != 47u8 && b[p] != 62u8 { p += 1u64 }
+    while p < n {
+        while p < n && std.text.is_ascii_space(b[p]) { p += 1u64 }
+        if p >= n || b[p] == 47u8 || b[p] == 62u8 { break }
+        let name_start = p
+        while p < n && !std.text.is_ascii_space(b[p]) && b[p] != 61u8 && b[p] != 47u8 && b[p] != 62u8 {
+            p += 1u64
         }
-        let qpos = hit + needle.len()
-        if qpos >= n { return .None }
-        let quote = b[qpos]
-        if quote != 34u8 && quote != 39u8 { return .None }
-        let .Some(end_q) = str_find_byte_from(tag_header, qpos + 1u64, quote) else { return .None }
-        return .Some(xml_unescape(tag_header[(qpos + 1u64)..end_q].clone()))
+        let name_end = p
+        while p < n && std.text.is_ascii_space(b[p]) { p += 1u64 }
+        if p >= n || b[p] != 61u8 { continue }
+        p += 1u64
+        while p < n && std.text.is_ascii_space(b[p]) { p += 1u64 }
+        if p >= n { break }
+        let quote = b[p]
+        if quote != 34u8 && quote != 39u8 { continue }
+        p += 1u64
+        let val_start = p
+        while p < n && b[p] != quote { p += 1u64 }
+        if p >= n { return .None }
+        let val_end = p
+        p += 1u64
+        if tag_header[name_start..name_end] == attr {
+            return .Some(xml_unescape(tag_header[val_start..val_end].clone()))
+        }
     }
     .None
 }
 
-/// Finds inner text of the first `<tag ...>INNER</tag>` inside `xml[from..end]`.
-priv fn xml_extract_element(xml: str, tag: str, from: u64, end: u64) -> Option<str> {
-    let open_pat = "<${tag}"
-    let close_pat = "</${tag}>"
+/// Finds the matching `</tag>` for an already-opened `<tag ...>` starting at `from` within `xml[..end]`,
+/// skipping `<![CDATA[...]]>`, quoted attributes, and nested `<tag>...</tag>` elements.
+priv fn xml_find_matching_close(xml: str, b: [u8], tag: str, from: u64, end: u64) -> Option<u64> {
+    let p = from
+    let depth: u64 = 1u64
+    let tlen = tag.len()
+    while p < end {
+        if bytes_starts_with_ascii(b, p, end, "<![CDATA[") {
+            let .Some(cd_end) = str_find_from(xml, p + 9u64, "]]>") else { return .None }
+            if cd_end + 3u64 > end { return .None }
+            p = cd_end + 3u64
+            continue
+        }
+        if b[p] == 60u8 { // '<'
+            if p + 1u64 < end && b[p + 1u64] == 47u8 { // '</'
+                let ns = p + 2u64
+                if bytes_starts_with_ascii(b, ns, end, tag) {
+                    let after = ns + tlen
+                    if after < end && (b[after] == 62u8 || std.text.is_ascii_space(b[after])) {
+                        let .Some(gt) = xml_find_tag_end(b, after, end) else { return .None }
+                        depth -= 1u64
+                        if depth == 0u64 { return .Some(p) }
+                        p = gt + 1u64
+                        continue
+                    }
+                }
+            } else if bytes_starts_with_ascii(b, p + 1u64, end, tag) {
+                let after = p + 1u64 + tlen
+                if after < end && (b[after] == 62u8 || b[after] == 47u8 || std.text.is_ascii_space(b[after])) {
+                    let .Some(gt) = xml_find_tag_end(b, after, end) else { return .None }
+                    if gt > p && b[gt - 1u64] != 47u8 {
+                        depth += 1u64
+                    }
+                    p = gt + 1u64
+                    continue
+                }
+            }
+            let .Some(gt) = xml_find_tag_end(b, p + 1u64, end) else { return .None }
+            p = gt + 1u64
+            continue
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Extracts plain text across `<![CDATA[...]]>` sections and XLIFF inline markup tags
+/// (`<g>`, `</g>`, `<x/>`, `<ph>`, `</ph>`, `<pc>`, `<mrk>`, etc.), unescaping XML entities
+/// ONLY in regular text nodes while keeping CDATA payloads verbatim.
+priv fn xml_extract_inline_text(raw: str) -> str fails { UiError } {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let p: u64 = 0u64
+    while p < n {
+        if bytes_starts_with_ascii(b, p, n, "<![CDATA[") {
+            let .Some(cd_end) = str_find_from(raw, p + 9u64, "]]>") else {
+                fail UiError.Invalid("unclosed XML CDATA section")
+            }
+            out.push_bytes(b[(p + 9u64)..cd_end])
+            p = cd_end + 3u64
+            continue
+        }
+        if b[p] == 60u8 { // '<' inline opening, closing, or self-closing tag
+            let .Some(gt) = xml_find_tag_end(b, p + 1u64, n) else {
+                fail UiError.Invalid("unclosed inline XML tag in XLIFF element")
+            }
+            p = gt + 1u64
+            continue
+        }
+        let text_start = p
+        while p < n && b[p] != 60u8 { p += 1u64 }
+        out.push_str(xml_unescape(raw[text_start..p].clone()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Finds the next opening `<tag ...>` at or after `from` inside `xml[..end]`, skipping CDATA & quoted attrs.
+/// Returns `(tag_start, gt_pos, is_self_closing)`.
+priv fn xml_find_open_tag(xml: str, b: [u8], tag: str, from: u64, end: u64) -> Option<(u64, u64, bool)> {
+    let p = from
+    let tlen = tag.len()
+    while p < end {
+        if bytes_starts_with_ascii(b, p, end, "<![CDATA[") {
+            let .Some(cd_end) = str_find_from(xml, p + 9u64, "]]>") else { return .None }
+            if cd_end + 3u64 > end { return .None }
+            p = cd_end + 3u64
+            continue
+        }
+        if b[p] == 60u8 {
+            if bytes_starts_with_ascii(b, p + 1u64, end, tag) {
+                let after = p + 1u64 + tlen
+                if after < end && (b[after] == 62u8 || b[after] == 47u8 || std.text.is_ascii_space(b[after])) {
+                    let .Some(gt) = xml_find_tag_end(b, after, end) else { return .None }
+                    let self_close = gt > p && b[gt - 1u64] == 47u8
+                    return .Some((p, gt, self_close))
+                }
+            }
+            let .Some(gt) = xml_find_tag_end(b, p + 1u64, end) else { return .None }
+            p = gt + 1u64
+            continue
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Finds inner text of the first `<tag ...>INNER</tag>` inside `xml[from..end]`,
+/// properly handling CDATA, quoted `>` attributes, and inline markup tags (`<g>`, `<x/>`, `<ph>`).
+priv fn xml_extract_element(xml: str, tag: str, from: u64, end: u64) -> Option<str> fails { UiError } {
     let b: [u8] = xml
-    let cur = from
-    while cur < end {
-        let .Some(start) = str_find_from(xml, cur, open_pat) else { return .None }
-        if start >= end { return .None }
-        let after = start + open_pat.len()
-        if after < end && b[after] != 62u8 && b[after] != 47u8 && !std.text.is_ascii_space(b[after]) {
-            cur = after
-            continue
-        }
-        let .Some(gt) = str_find_byte_from(xml, after, 62u8) else { return .None }
-        if gt >= end { return .None }
-        if gt > start && b[gt - 1u64] == 47u8 { return .Some("") } // self-closing
-        let .Some(close) = str_find_from(xml, gt + 1u64, close_pat) else { return .None }
-        if close > end { return .None }
-        return .Some(xml_unescape(xml[(gt + 1u64)..close].clone()))
-    }
-    .None
+    let .Some((_, gt, self_close)) = xml_find_open_tag(xml, b, tag, from, end) else { return .None }
+    if self_close { return .Some("") }
+    let .Some(close) = xml_find_matching_close(xml, b, tag, gt + 1u64, end) else { return .None }
+    .Some(xml_extract_inline_text(xml[(gt + 1u64)..close].clone())?)
 }
 
-/// Parses an XLIFF 1.2 (`<trans-unit>`) or XLIFF 2.0 (`<unit>`) document into a `LocaleTable`.
-@deterministic
-pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
-    let .Some(xliff_start) = str_find_from(xml, 0u64, "<xliff") else {
-        fail UiError.Invalid("missing <xliff> root element")
+/// Extracts combined `(source, target)` across ALL `<segment>` and `<ignorable>` children of an XLIFF 2.0 `<unit>`.
+priv fn xml_extract_v2_unit_segments(xml: str, b: [u8], from: u64, end: u64) -> (bool, str, str) fails { UiError } {
+    let src_out = std.bytes.Bytes.new()
+    let trg_out = std.bytes.Bytes.new()
+    let seg_count: u64 = 0u64
+    let p = from
+    while p < end {
+        if bytes_starts_with_ascii(b, p, end, "<![CDATA[") {
+            let .Some(cd_end) = str_find_from(xml, p + 9u64, "]]>") else { break }
+            p = cd_end + 3u64
+            continue
+        }
+        if b[p] == 60u8 {
+            let is_seg = bytes_starts_with_ascii(b, p + 1u64, end, "segment")
+                && (p + 8u64 < end && (b[p + 8u64] == 62u8 || b[p + 8u64] == 47u8 || std.text.is_ascii_space(b[p + 8u64])))
+            let is_ign = !is_seg && bytes_starts_with_ascii(b, p + 1u64, end, "ignorable")
+                && (p + 10u64 < end && (b[p + 10u64] == 62u8 || b[p + 10u64] == 47u8 || std.text.is_ascii_space(b[p + 10u64])))
+            if is_seg || is_ign {
+                let tag = if is_seg { "segment" } else { "ignorable" }
+                let after = p + 1u64 + tag.len()
+                let .Some(gt) = xml_find_tag_end(b, after, end) else {
+                    fail UiError.Invalid("unclosed <${tag}> tag in XLIFF 2.0 unit")
+                }
+                if gt > p && b[gt - 1u64] == 47u8 {
+                    if is_seg { seg_count += 1u64 }
+                    p = gt + 1u64
+                    continue
+                }
+                let .Some(close) = xml_find_matching_close(xml, b, tag, gt + 1u64, end) else {
+                    fail UiError.Invalid("missing </${tag}> closing tag in XLIFF 2.0 unit")
+                }
+                let s_txt = match xml_extract_element(xml, "source", gt + 1u64, close)? {
+                    .Some(s) => s
+                    .None => ""
+                }
+                let t_txt = match xml_extract_element(xml, "target", gt + 1u64, close)? {
+                    .Some(t) => t
+                    .None => s_txt.clone()
+                }
+                src_out.push_str(s_txt)
+                trg_out.push_str(t_txt)
+                if is_seg { seg_count += 1u64 }
+                let close_gt = match xml_find_tag_end(b, close + 2u64, end) {
+                    .Some(cg) => cg + 1u64
+                    .None => close + 3u64 + tag.len()
+                }
+                p = close_gt
+                continue
+            }
+            let .Some(gt) = xml_find_tag_end(b, p + 1u64, end) else { break }
+            p = gt + 1u64
+            continue
+        }
+        p += 1u64
     }
-    let .Some(xliff_gt) = str_find_byte_from(xml, xliff_start, 62u8) else {
-        fail UiError.Invalid("unclosed <xliff> opening tag")
+    (
+        seg_count > 0u64,
+        std.text.from_utf8_lossy(src_out.view_of()),
+        std.text.from_utf8_lossy(trg_out.view_of()),
+    )
+}
+
+/// Parses an XLIFF 1.2 (`<trans-unit>`) or XLIFF 2.0 (`<unit>`) document into a `LocaleTable`,
+/// stripping XML comments, preserving `<![CDATA[...]]>`, ignoring `>` in quoted attributes,
+/// extracting text cleanly across inline tags (`<g>`, `<x/>`, `<ph>`), and joining all `<segment>`
+/// children in multi-segment XLIFF 2.0 `<unit>` elements.
+@deterministic
+pub fn parse_xliff(raw_xml: str) -> LocaleTable fails { UiError } {
+    let xml = xml_strip_comments(raw_xml)?
+    let b: [u8] = xml
+    let n = b.len()
+
+    let .Some((xliff_start, xliff_gt, _)) = xml_find_open_tag(xml, b, "xliff", 0u64, n) else {
+        fail UiError.Invalid("missing <xliff> root element")
     }
     let root_hdr = xml[xliff_start..xliff_gt].clone()
     let ver_str = match xml_tag_attr(root_hdr, "version") {
@@ -1639,19 +1917,16 @@ pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
     let target_locale = match xml_tag_attr(root_hdr, "trgLang") {
         .Some(l) => l
         .None => {
-            match str_find_from(xml, xliff_gt, "<file") {
-                .Some(fs) => match str_find_byte_from(xml, fs, 62u8) {
-                    .Some(fgt) => {
-                        let fhdr = xml[fs..fgt].clone()
-                        match xml_tag_attr(fhdr, "target-language") {
-                            .Some(tl) => tl
-                            .None => match xml_tag_attr(fhdr, "source-language") {
-                                .Some(sl) => sl
-                                .None => "en"
-                            }
+            match xml_find_open_tag(xml, b, "file", xliff_gt + 1u64, n) {
+                .Some((fs, fgt, _)) => {
+                    let fhdr = xml[fs..fgt].clone()
+                    match xml_tag_attr(fhdr, "target-language") {
+                        .Some(tl) => tl
+                        .None => match xml_tag_attr(fhdr, "source-language") {
+                            .Some(sl) => sl
+                            .None => "en"
                         }
                     }
-                    .None => "en"
                 }
                 .None => match xml_tag_attr(root_hdr, "srcLang") {
                     .Some(sl) => sl
@@ -1663,23 +1938,15 @@ pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
 
     let table = LocaleTable.new(target_locale)
     let unit_tag = if is_v2 { "unit" } else { "trans-unit" }
-    let open_pat = "<${unit_tag}"
-    let close_pat = "</${unit_tag}>"
-    let b: [u8] = xml
-    let n = b.len()
     let cur = xliff_gt + 1u64
 
     while cur < n {
-        let .Some(u_start) = str_find_from(xml, cur, open_pat) else { break }
-        let after = u_start + open_pat.len()
-        if after < n && b[after] != 62u8 && !std.text.is_ascii_space(b[after]) {
-            cur = after
+        let .Some((u_start, u_gt, self_close)) = xml_find_open_tag(xml, b, unit_tag, cur, n) else { break }
+        if self_close {
+            cur = u_gt + 1u64
             continue
         }
-        let .Some(u_gt) = str_find_byte_from(xml, after, 62u8) else {
-            fail UiError.Invalid("unclosed <${unit_tag}> tag")
-        }
-        let .Some(u_close) = str_find_from(xml, u_gt + 1u64, close_pat) else {
+        let .Some(u_close) = xml_find_matching_close(xml, b, unit_tag, u_gt + 1u64, n) else {
             fail UiError.Invalid("missing </${unit_tag}> closing tag")
         }
         let u_hdr = xml[u_start..u_gt].clone()
@@ -1688,15 +1955,35 @@ pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
             .None => fail UiError.Invalid("<${unit_tag}> missing id attribute")
         }
         let ctx = xml_tag_attr(u_hdr, "resname")
-        let source_txt = match xml_extract_element(xml, "source", u_gt + 1u64, u_close) {
-            .Some(s) => s
-            .None => ""
+
+        let source_txt = ""
+        let target_txt = ""
+        if is_v2 {
+            let (has_segs, seg_src, seg_trg) = xml_extract_v2_unit_segments(xml, b, u_gt + 1u64, u_close)?
+            if has_segs {
+                source_txt = move seg_src
+                target_txt = move seg_trg
+            } else {
+                source_txt = match xml_extract_element(xml, "source", u_gt + 1u64, u_close)? {
+                    .Some(s) => s
+                    .None => ""
+                }
+                target_txt = match xml_extract_element(xml, "target", u_gt + 1u64, u_close)? {
+                    .Some(t) => t
+                    .None => source_txt.clone()
+                }
+            }
+        } else {
+            source_txt = match xml_extract_element(xml, "source", u_gt + 1u64, u_close)? {
+                .Some(s) => s
+                .None => ""
+            }
+            target_txt = match xml_extract_element(xml, "target", u_gt + 1u64, u_close)? {
+                .Some(t) => t
+                .None => source_txt.clone()
+            }
         }
-        let target_txt = match xml_extract_element(xml, "target", u_gt + 1u64, u_close) {
-            .Some(t) => t
-            .None => source_txt.clone()
-        }
-        let note_txt = xml_extract_element(xml, "note", u_gt + 1u64, u_close)
+        let note_txt = xml_extract_element(xml, "note", u_gt + 1u64, u_close)?
 
         let entry_id = if unit_id.len() > 0u64 { unit_id } else { source_txt }
         table.insert(LocalizationEntry {
@@ -1707,7 +1994,10 @@ pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
             plurals: Vec.new<str>()
             note: note_txt
         })
-        cur = u_close + close_pat.len()
+        cur = match xml_find_tag_end(b, u_close + 2u64, n) {
+            .Some(cg) => cg + 1u64
+            .None => u_close + 3u64 + unit_tag.len()
+        }
     }
     table
 }

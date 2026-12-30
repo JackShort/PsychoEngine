@@ -1,0 +1,144 @@
+/// Verification suite for diagnostic plugin `plugins/insights` (`pe-insights`):
+/// - Ring buffer capacity eviction, rolling percentiles (`p50`/`p95`/`p99`/`max`),
+///   hitch/budget-spike detection, top-N allocation hotspot aggregation
+/// - Chrome / Perfetto Trace Event JSON export & lossless roundtrip
+/// - Regression test: span events appearing BEFORE their `"frame"` summary event merge into
+///   the exact same frame without duplicating frames
+/// - Structured panel model, JSON payload & retained `interface.Piece` widget tree
+/// - Strictly O(1) zero-allocation dormancy when `enabled == false`.
+namespace pe_insights
+
+priv fn insights_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "w14_insights_profiler_ring_buffer_percentiles_hitches_hotspots_and_trace_roundtrip" {
+    let prof = InsightsProfiler.with_config(true, 100u64, 16.666666f32)
+
+    // Push 120 frames into a 100-frame ring buffer (ticks 0..19 evicted, ticks 20..119 kept!)
+    for t in 0u64..120u64 {
+        let cpu = 4.0f32 + ((t % 5u64).to_f32() * 0.5f32)
+        let prep = 2.0f32
+        let gpu = 5.5f32 + ((t % 4u64).to_f32() * 0.5f32)
+        let dc: u32 = 180u32 + (t % 20u64).to_u32()
+        let h_allocs: u32 = 12u32
+        let h_bytes: u64 = 4096u64
+
+        // Inject 3 deterministic hitches inside the retained 20..119 window:
+        if t == 50u64 { gpu = 28.5f32 }          // GPU hitch
+        else if t == 80u64 { cpu = 22.0f32 }     // CPU tick hitch
+        else if t == 110u64 { prep = 18.0f32 }   // Render prepare hitch
+
+        let f = InsightsFrame.new(t, cpu, prep, gpu, dc, h_allocs, h_bytes)
+        f.spans.push(FlameSpan.with_allocs("physics_step", "physics", 0u16, 0u64, (cpu * 600.0f32).to_u64(), 3u32, 1024u64))
+        f.spans.push(FlameSpan.with_allocs("ui_layout", "ui", 1u16, 1200u64, (prep * 800.0f32).to_u64(), 4u32, 2048u64))
+        if t == 50u64 {
+            f.spans.push(FlameSpan.with_allocs("gpu_volumetric_clouds", "vfx", 0u16, 2000u64, 26_000u64, 20u32, 65_536u64))
+        }
+        assert prof.record_frame(move f)
+    }
+
+    std.test.assert_eq("ring buffer capped at 100", prof.len(), 100u64)
+    std.test.assert_eq("total_recorded 120", prof.total_recorded, 120u64)
+
+    let order = prof.chronological_indices()
+    std.test.assert_eq("oldest tick is 20", prof.frames[order[0u64]].tick, 20u64)
+    std.test.assert_eq("newest tick is 119", prof.frames[order[99u64]].tick, 119u64)
+
+    // Rolling stats invariants
+    let stats = prof.compute_stats()
+    std.test.assert_eq("samples", stats.sample_count, 100u64)
+    std.test.assert_eq("hitch count", stats.hitch_count, 3u64)
+    assert stats.avg_ms > 5.0f32 && stats.avg_ms < 12.0f32
+    assert stats.p50_ms <= stats.p95_ms
+    assert stats.p95_ms <= stats.p99_ms
+    assert stats.p99_ms <= stats.max_ms
+    assert insights_approx(stats.max_ms, 28.5f32, 1.0e-3f32)
+    assert stats.p99_ms >= 22.0f32
+
+    // Hitch detector identifies exact ticks, culprit stages & top spans
+    let hitches = prof.detect_hitches()
+    std.test.assert_eq("3 hitches", hitches.len(), 3u64)
+    std.test.assert_eq("h0 tick", hitches[0u64].tick, 50u64)
+    std.test.assert_eq("h0 culprit", hitches[0u64].culprit_stage, "gpu")
+    std.test.assert_eq("h0 top span", hitches[0u64].top_span, "gpu_volumetric_clouds")
+    std.test.assert_eq("h1 tick", hitches[1u64].tick, 80u64)
+    std.test.assert_eq("h1 culprit", hitches[1u64].culprit_stage, "cpu_tick")
+    std.test.assert_eq("h2 tick", hitches[2u64].tick, 110u64)
+    std.test.assert_eq("h2 culprit", hitches[2u64].culprit_stage, "render_prepare")
+
+    // Allocation hotspots sorted descending by total_bytes
+    let hotspots = prof.top_alloc_hotspots(3u64)
+    std.test.assert_eq("top 3 hotspots", hotspots.len(), 3u64)
+    std.test.assert_eq("top 0 category", hotspots[0u64].category, "ui")
+    std.test.assert_eq("top 0 bytes", hotspots[0u64].total_bytes, 204_800u64)
+    assert hotspots[0u64].total_bytes >= hotspots[1u64].total_bytes
+    assert hotspots[1u64].total_bytes >= hotspots[2u64].total_bytes
+
+    // Chrome / Perfetto Trace Event JSON export & lossless import roundtrip!
+    let trace_json = export_trace_json(prof)
+    assert interface.str_contains(trace_json, "\"traceEvents\"")
+    assert interface.str_contains(trace_json, "\"gpu_volumetric_clouds\"")
+
+    let imported = import_trace_json(trace_json)?
+    std.test.assert_eq("roundtrip frames", imported.len(), 100u64)
+    let imp_stats = imported.compute_stats()
+    std.test.assert_eq("roundtrip hitches", imp_stats.hitch_count, 3u64)
+    assert insights_approx(imp_stats.max_ms, stats.max_ms, 1.0e-3f32)
+    assert insights_approx(imp_stats.p95_ms, stats.p95_ms, 1.0e-3f32)
+    assert insights_approx(imp_stats.p99_ms, stats.p99_ms, 1.0e-3f32)
+
+    let imp_hitches = imported.detect_hitches()
+    std.test.assert_eq("roundtrip h0 span", imp_hitches[0u64].top_span, "gpu_volumetric_clouds")
+    let imp_hs = imported.top_alloc_hotspots(2u64)
+    std.test.assert_eq("roundtrip top hotspot", imp_hs[0u64].category, "ui")
+    std.test.assert_eq("roundtrip top bytes", imp_hs[0u64].total_bytes, 204_800u64)
+
+    // Structured UI Panel Model + JSON + Retained `interface.Piece` Tree
+    let panel_model = build_insights_panel_model(prof, 4u64)
+    assert panel_model.enabled
+    std.test.assert_eq("100 bars", panel_model.bars.len(), 100u64)
+    std.test.assert_eq("2 flame rows on latest frame", panel_model.flame_rows.len(), 2u64)
+    let panel_json = build_insights_panel_json(prof, 4u64)
+    assert interface.str_contains(panel_json, "\"flamegraph\"") && interface.str_contains(panel_json, "\"hotspots\"")
+
+    let piece = build_insights_panel_piece(panel_model)
+    std.test.assert_eq("panel piece children", piece.children.len(), 4u64)
+    std.test.assert_eq("panel bars count", piece.children[1u64].children.len(), 100u64)
+}
+
+test "w14_insights_import_trace_merges_spans_preceding_frame_event" {
+    // Standard Chrome/Perfetto trace where scoped spans flush BEFORE the enclosing `"frame"` summary!
+    let raw = "{\"otherData\":{\"budgetMs\":16.666666,\"capacity\":64},\"traceEvents\":[{\"name\":\"physics_step\",\"cat\":\"physics\",\"ph\":\"X\",\"ts\":100,\"dur\":3500,\"pid\":1,\"tid\":2,\"args\":{\"tick\":42,\"depth\":0,\"relStartUs\":100,\"allocCount\":2,\"allocBytes\":1024}},{\"name\":\"gpu_shadows\",\"cat\":\"render\",\"ph\":\"X\",\"ts\":4000,\"dur\":21000,\"pid\":1,\"tid\":3,\"args\":{\"tick\":42,\"depth\":1,\"relStartUs\":4000,\"allocCount\":5,\"allocBytes\":8192}},{\"name\":\"frame\",\"cat\":\"frame\",\"ph\":\"X\",\"ts\":0,\"dur\":25000,\"pid\":1,\"tid\":1,\"args\":{\"tick\":42,\"cpuTickMs\":4.5,\"renderPrepareMs\":2.5,\"gpuMs\":25.0,\"drawCalls\":310,\"heapAllocs\":10,\"heapBytes\":12288}},{\"name\":\"ai_tick\",\"cat\":\"ai\",\"ph\":\"X\",\"ts\":26000,\"dur\":1200,\"pid\":1,\"tid\":2,\"args\":{\"tick\":43,\"depth\":0,\"relStartUs\":200,\"allocCount\":1,\"allocBytes\":512}},{\"name\":\"frame\",\"cat\":\"frame\",\"ph\":\"X\",\"ts\":25000,\"dur\":8000,\"pid\":1,\"tid\":1,\"args\":{\"tick\":43,\"cpuTickMs\":3.0,\"renderPrepareMs\":1.5,\"gpuMs\":8.0,\"drawCalls\":150,\"heapAllocs\":3,\"heapBytes\":2048}}]}"
+
+    let prof = import_trace_json(raw)?
+    // Must be EXACTLY 2 frames (tick 42 and tick 43), NOT 4 duplicated frames!
+    std.test.assert_eq("exactly 2 merged frames", prof.len(), 2u64)
+    std.test.assert_eq("frame 0 tick", prof.frames[0u64].tick, 42u64)
+    std.test.assert_eq("frame 0 spans preserved", prof.frames[0u64].spans.len(), 2u64)
+    std.test.assert_eq("frame 0 draw calls merged", prof.frames[0u64].draw_calls, 310u32)
+    assert insights_approx(prof.frames[0u64].gpu_ms, 25.0f32, 1.0e-3f32)
+    assert insights_approx(prof.frames[0u64].cpu_tick_ms, 4.5f32, 1.0e-3f32)
+    std.test.assert_eq("frame 1 tick", prof.frames[1u64].tick, 43u64)
+    std.test.assert_eq("frame 1 spans preserved", prof.frames[1u64].spans.len(), 1u64)
+    std.test.assert_eq("frame 1 draw calls merged", prof.frames[1u64].draw_calls, 150u32)
+
+    let hitches = prof.detect_hitches()
+    std.test.assert_eq("1 hitch at tick 42", hitches.len(), 1u64)
+    std.test.assert_eq("hitch culprit gpu", hitches[0u64].culprit_stage, "gpu")
+    std.test.assert_eq("hitch top span gpu_shadows", hitches[0u64].top_span, "gpu_shadows")
+}
+
+test "w14_insights_disabled_dormant_zero_allocs" {
+    let off_prof = InsightsProfiler.new()
+    assert !off_prof.enabled
+    let alloc0 = std.perf.heap_allocs()
+    for tick in 0u64..60u64 {
+        assert !off_prof.record_metrics(tick, 6.0f32, 2.0f32, 7.0f32, 120u32, 4u32, 512u64)
+    }
+    std.test.assert_eq("0 allocs when disabled", std.perf.heap_allocs() - alloc0, 0u64)
+    std.test.assert_eq("disabled profiler has 0 frames", off_prof.len(), 0u64)
+    std.test.assert_eq("disabled profiler recorded 0", off_prof.total_recorded, 0u64)
+    let off_model = build_insights_panel_model(off_prof, 5u64)
+    assert !off_model.enabled && off_model.bars.is_empty()
+}

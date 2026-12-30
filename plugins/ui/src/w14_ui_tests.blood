@@ -2,9 +2,9 @@
 /// - CommonUI auto input-device prompt switching with stick-drift deadzone rejection & debounce
 /// - ActionPromptRegistry per-device glyph, chord badge & hold-progress resolution
 /// - ActivatableLayerStack priority layers (Game/GameMenu/Menu/Modal), focus save/restore & handle_back() chain
-/// - Live Insights Profiler ring buffer, p50/p95/p99/max stats, hitch detection, allocation hotspots,
-///   Chrome/Perfetto Trace Event JSON roundtrip & structured UI panel generation
+/// - Lossless `PEUI` v1 + opt-in `CU01` snapshot/restore/carry rollback fidelity
 /// - Strictly O(1) zero-allocation dormancy proof across 60 ticks on CoW-mounted `UiPluginState`.
+/// (Live Insights profiler now lives strictly in diagnostic plugin `plugins/insights` -> 0 bytes in players!)
 namespace pe_ui
 
 priv fn w14_ui_approx(a: f32, b: f32, eps: f32) -> bool {
@@ -181,102 +181,90 @@ test "w14_common_ui_activatable_layer_stack_focus_restore_and_back_chain" {
 }
 
 // ============================================================================
-// 4. Live Insights Profiler: Ring Buffer, Percentiles, Hitches, Hotspots, Trace JSON & Panel
+// 4. CommonUI Rollback Purity (`snapshot` / `restore` / `carry` & Baseline PEUI)
 // ============================================================================
 
-test "w14_insights_profiler_ring_buffer_percentiles_hitches_hotspots_and_trace_roundtrip" {
-    let prof = InsightsProfiler.with_config(true, 100u64, 16.666666f32)
+test "w14_common_ui_snapshot_restore_carry_and_baseline_peui_byte_identity" {
+    let sim = UiSimPlugin {}
 
-    // Push 120 frames into a 100-frame ring buffer (ticks 0..19 evicted, ticks 20..119 kept!)
-    for t in 0u64..120u64 {
-        let cpu = 4.0f32 + ((t % 5u64).to_f32() * 0.5f32)
-        let prep = 2.0f32
-        let gpu = 5.5f32 + ((t % 4u64).to_f32() * 0.5f32)
-        let dc: u32 = 180u32 + (t % 20u64).to_u32()
-        let h_allocs: u32 = 12u32
-        let h_bytes: u64 = 4096u64
+    // 1. Dormant `UiPluginState` (`common_ui == .None`) emits exact baseline `PEUI` v1 bytes (NO `CU01` trailer!)
+    let baseline = UiPluginState.default()
+    baseline.tick = 12u32
+    baseline.seed = 99u32
+    baseline.revision = 4u64
+    baseline.has_ui = true
+    baseline.active_screen = "menu"
+    baseline.update_count = 12u64
+    let base_bytes = pe_plugin.PluginState.snapshot(baseline)
+    // Verify no CU01 trailer bytes at tail
+    assert base_bytes.len() >= 4u64
+    assert !(base_bytes[base_bytes.len() - 4u64] == 67u8
+        && base_bytes[base_bytes.len() - 3u64] == 85u8
+        && base_bytes[base_bytes.len() - 2u64] == 48u8
+        && base_bytes[base_bytes.len() - 1u64] == 49u8)
 
-        // Inject 3 deterministic hitches inside the retained 20..119 window:
-        if t == 50u64 { gpu = 28.5f32 }          // GPU hitch
-        else if t == 80u64 { cpu = 22.0f32 }     // CPU tick hitch
-        else if t == 110u64 { prep = 18.0f32 }   // Render prepare hitch
+    // 2. Mount rich CommonUI state (tracker switches/pending/lock, hold progress, custom prompt, priority layers)
+    let active = baseline.clone()
+    let rt = CommonUiRuntime.with_standard_prompts()
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.10f32, 1u32)) // jitter count = 1
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 2u32))
+    assert !rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 3u32))
+    assert rt.observe_input(InputSignal.analog(.XboxGamepad, 0.85f32, 4u32)) // active = XboxGamepad
+    assert !rt.observe_input(InputSignal.digital(.DualSenseGamepad, 5u32))  // pending = DualSense
+    rt.prompts.set_hold_progress("heavy_attack", 0.42f32)
+    rt.prompts.bind_device_glyph("parry", "Parry", DeviceGlyph.chord(.XboxGamepad, "LB", "xbox_lb", ["RT"], 250u32))
+    let _ = rt.layers.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    let _ = rt.layers.push(ActivatableWidget.new("inv", .GameMenu, .GameAndUi, "slot_2"))
+    rt.layers.set_focus("slot_9")
+    let _ = rt.layers.push(ActivatableWidget.new("confirm", .Modal, .UiOnly, "btn_no"))
+    active.mount_common_ui(move rt)
 
-        let f = InsightsFrame.new(t, cpu, prep, gpu, dc, h_allocs, h_bytes)
-        f.spans.push(FlameSpan.with_allocs("physics_step", "physics", 0u16, 0u64, (cpu * 600.0f32).to_u64(), 3u32, 1024u64))
-        f.spans.push(FlameSpan.with_allocs("ui_layout", "ui", 1u16, 1200u64, (prep * 800.0f32).to_u64(), 4u32, 2048u64))
-        if t == 50u64 {
-            f.spans.push(FlameSpan.with_allocs("gpu_volumetric_clouds", "vfx", 0u16, 2000u64, 26_000u64, 20u32, 65_536u64))
+    let active_bytes = pe_plugin.PluginState.snapshot(active)
+    assert active_bytes.len() > base_bytes.len()
+    assert pe_plugin.PluginState.digest(active) != pe_plugin.PluginState.digest(baseline)
+
+    // 3. Lossless restore onto a fresh default state matches bit-for-bit!
+    let restored = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut restored, active_bytes.view_of())?
+    assert restored == active
+    assert pe_plugin.PluginState.snapshot(restored) == active_bytes
+    match restored.common_ui {
+        .Some(rcow) => {
+            let rv = rcow.view()
+            std.test.assert_eq("restored device", rv.tracker.active, InputDeviceKind.XboxGamepad)
+            std.test.assert_eq("restored pending", rv.tracker.pending, .Some(InputDeviceKind.DualSenseGamepad))
+            std.test.assert_eq("restored jitter", rv.tracker.ignored_jitter_count, 1u64)
+            std.test.assert_eq("restored top modal", rv.layers.top_widget_id(), .Some("confirm"))
+            std.test.assert_eq("restored focus", rv.layers.active_focus_id, "btn_no")
+            let .Some(hp) = rv.resolve_prompt("heavy_attack") else { assert false; return }
+            assert w14_ui_approx(hp.hold_progress, 0.42f32, 1.0e-5f32)
+            let .Some(pp) = rv.resolve_prompt("parry") else { assert false; return }
+            std.test.assert_eq("restored custom prompt", pp.glyph, "LB")
         }
-        assert prof.record_frame(move f)
+        .None => assert false
     }
 
-    std.test.assert_eq("ring buffer capped at 100", prof.len(), 100u64)
-    std.test.assert_eq("total_recorded 120", prof.total_recorded, 120u64)
+    // 4. Restoring a baseline snapshot (NO `CU01` trailer) onto an active state resets `common_ui` to `.None`!
+    pe_plugin.PluginState.restore(mut restored, base_bytes.view_of())?
+    assert restored.common_ui is .None
+    assert !restored.has_common_ui()
+    assert pe_plugin.PluginState.snapshot(restored) == base_bytes
 
-    let order = prof.chronological_indices()
-    std.test.assert_eq("oldest tick is 20", prof.frames[order[0u64]].tick, 20u64)
-    std.test.assert_eq("newest tick is 119", prof.frames[order[99u64]].tick, 119u64)
+    // 5. Corrupt trailing bytes fail atomically without modifying live state!
+    let bad = base_bytes.clone()
+    bad.push(1u8); bad.push(2u8); bad.push(3u8); bad.push(4u8)
+    assert (try pe_plugin.PluginState.restore(mut active, bad.view_of())).is_err()
+    assert active.has_common_ui()
 
-    // Rolling stats invariants
-    let stats = prof.compute_stats()
-    std.test.assert_eq("samples", stats.sample_count, 100u64)
-    std.test.assert_eq("hitch count", stats.hitch_count, 3u64)
-    assert stats.avg_ms > 5.0f32 && stats.avg_ms < 12.0f32
-    assert stats.p50_ms <= stats.p95_ms
-    assert stats.p95_ms <= stats.p99_ms
-    assert stats.p99_ms <= stats.max_ms
-    assert w14_ui_approx(stats.max_ms, 28.5f32, 1.0e-3f32)
-    assert stats.p99_ms >= 22.0f32
-
-    // Hitch detector identifies exact ticks, culprit stages & top spans
-    let hitches = prof.detect_hitches()
-    std.test.assert_eq("3 hitches", hitches.len(), 3u64)
-    std.test.assert_eq("h0 tick", hitches[0u64].tick, 50u64)
-    std.test.assert_eq("h0 culprit", hitches[0u64].culprit_stage, "gpu")
-    std.test.assert_eq("h0 top span", hitches[0u64].top_span, "gpu_volumetric_clouds")
-    std.test.assert_eq("h1 tick", hitches[1u64].tick, 80u64)
-    std.test.assert_eq("h1 culprit", hitches[1u64].culprit_stage, "cpu_tick")
-    std.test.assert_eq("h2 tick", hitches[2u64].tick, 110u64)
-    std.test.assert_eq("h2 culprit", hitches[2u64].culprit_stage, "render_prepare")
-
-    // Allocation hotspots sorted descending by total_bytes: ui (204,800 B) > physics (102,400 B) > unattributed (101,376 B) > vfx (65,536 B)
-    let hotspots = prof.top_alloc_hotspots(3u64)
-    std.test.assert_eq("top 3 hotspots", hotspots.len(), 3u64)
-    std.test.assert_eq("top 0 category", hotspots[0u64].category, "ui")
-    std.test.assert_eq("top 0 bytes", hotspots[0u64].total_bytes, 204_800u64)
-    assert hotspots[0u64].total_bytes >= hotspots[1u64].total_bytes
-    assert hotspots[1u64].total_bytes >= hotspots[2u64].total_bytes
-
-    // Chrome / Perfetto Trace Event JSON export & lossless import roundtrip!
-    let trace_json = export_trace_json(prof)
-    assert interface.str_contains(trace_json, "\"traceEvents\"")
-    assert interface.str_contains(trace_json, "\"gpu_volumetric_clouds\"")
-
-    let imported = import_trace_json(trace_json)?
-    std.test.assert_eq("roundtrip frames", imported.len(), 100u64)
-    let imp_stats = imported.compute_stats()
-    std.test.assert_eq("roundtrip hitches", imp_stats.hitch_count, 3u64)
-    assert w14_ui_approx(imp_stats.max_ms, stats.max_ms, 1.0e-3f32)
-    assert w14_ui_approx(imp_stats.p95_ms, stats.p95_ms, 1.0e-3f32)
-    assert w14_ui_approx(imp_stats.p99_ms, stats.p99_ms, 1.0e-3f32)
-
-    let imp_hitches = imported.detect_hitches()
-    std.test.assert_eq("roundtrip h0 span", imp_hitches[0u64].top_span, "gpu_volumetric_clouds")
-    let imp_hs = imported.top_alloc_hotspots(2u64)
-    std.test.assert_eq("roundtrip top hotspot", imp_hs[0u64].category, "ui")
-    std.test.assert_eq("roundtrip top bytes", imp_hs[0u64].total_bytes, 204_800u64)
-
-    // Structured UI Panel Model + JSON + Retained `interface.Piece` Tree
-    let panel_model = build_insights_panel_model(prof, 4u64)
-    assert panel_model.enabled
-    std.test.assert_eq("100 bars", panel_model.bars.len(), 100u64)
-    std.test.assert_eq("2 flame rows on latest frame", panel_model.flame_rows.len(), 2u64)
-    let panel_json = build_insights_panel_json(prof, 4u64)
-    assert interface.str_contains(panel_json, "\"flamegraph\"") && interface.str_contains(panel_json, "\"hotspots\"")
-
-    let piece = build_insights_panel_piece(panel_model)
-    std.test.assert_eq("panel piece children", piece.children.len(), 4u64)
-    std.test.assert_eq("panel bars count", piece.children[1u64].children.len(), 100u64)
+    // 6. `UiSimPlugin.carry` propagates `common_ui` with zero-copy CoW sharing!
+    let carried = UiPluginState.default()
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, active, mut carried, info)?
+    assert carried.has_common_ui()
+    match (active.common_ui, carried.common_ui) {
+        (.Some(a_cow), .Some(c_cow)) => assert a_cow.shares(c_cow)
+        _ => assert false
+    }
 }
 
 // ============================================================================
@@ -284,40 +272,26 @@ test "w14_insights_profiler_ring_buffer_percentiles_hitches_hotspots_and_trace_r
 // ============================================================================
 
 test "w14_dormant_o1_zero_alloc_proof_across_60_ticks_and_cow_sharing" {
-    // 1. Default `UiPluginState` mounts neither CommonUI nor Insights -> strictly `.None`!
+    // 1. Default `UiPluginState` has `common_ui == .None` -> strictly O(1) dormant!
     let dormant = UiPluginState.default()
     assert !dormant.has_common_ui()
-    assert !dormant.is_insights_enabled()
     assert dormant.common_ui is .None
-    assert dormant.insights is .None
 
     // Baseline `PEUI` v1 snapshot & digest before running dormant ticks
     let sim = UiSimPlugin {}
     let ref_state = UiPluginState.default()
+    let alloc0 = std.perf.heap_allocs()
     for tick in 1u32..=60u32 {
         let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
         pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx)?
         pe_plugin.SimPlugin.post_physics(sim, mut ref_state, ctx)?
-        // Attempt to record into dormant Insights -> O(1) false, 0 allocations!
-        assert !dormant.record_insights_frame(InsightsFrame.new(tick.to_u64(), 5.0f32, 2.0f32, 6.0f32, 100u32, 0u32, 0u64))
     }
+    std.test.assert_eq("0 allocs on 60 dormant UI ticks", std.perf.heap_allocs() - alloc0, 0u64)
     assert dormant.common_ui is .None
-    assert dormant.insights is .None
     std.test.assert_eq("60 ticks run", dormant.update_count, 60u64)
     std.test.assert_eq("exact PEUI digest preserved", pe_plugin.PluginState.digest(dormant), pe_plugin.PluginState.digest(ref_state))
 
-    // 2. Opt-in disabled `InsightsProfiler.new()` performs 0 allocations across 60 frames!
-    let off_prof = InsightsProfiler.new()
-    assert !off_prof.enabled
-    for tick in 0u64..60u64 {
-        assert !off_prof.record_metrics(tick, 6.0f32, 2.0f32, 7.0f32, 120u32, 4u32, 512u64)
-    }
-    std.test.assert_eq("disabled profiler has 0 frames", off_prof.len(), 0u64)
-    std.test.assert_eq("disabled profiler recorded 0", off_prof.total_recorded, 0u64)
-    let off_model = build_insights_panel_model(off_prof, 5u64)
-    assert !off_model.enabled && off_model.bars.is_empty()
-
-    // 3. CoW sharing proof when CommonUI IS mounted: cloning `UiPluginState` across 60 idle ticks
+    // 2. CoW sharing proof when CommonUI IS mounted: cloning `UiPluginState` across 60 idle ticks
     //    never triggers a deep copy of `CommonUiRuntime`!
     let active = UiPluginState.default()
     active.mount_common_ui(CommonUiRuntime.with_standard_prompts())
@@ -333,15 +307,6 @@ test "w14_dormant_o1_zero_alloc_proof_across_60_ticks_and_cow_sharing" {
         _ => assert false
     }
 
-    // Enabling Insights on `UiPluginState` records frames cleanly through CoW
-    active.mount_insights(InsightsProfiler.with_config(true, 32u64, 16.666666f32))
-    assert active.is_insights_enabled()
-    assert active.record_insights_frame(InsightsFrame.new(1u64, 4.0f32, 1.5f32, 5.0f32, 90u32, 2u32, 256u64))
-    match active.insights {
-        .Some(icow) => std.test.assert_eq("1 frame recorded on state", icow.view().len(), 1u64)
-        .None => assert false
-    }
-    active.unmount_insights()
     active.unmount_common_ui()
-    assert !active.has_common_ui() && !active.is_insights_enabled()
+    assert !active.has_common_ui()
 }

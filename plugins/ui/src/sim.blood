@@ -7,10 +7,13 @@ namespace pe_ui
 
 pub const UI_PLUGIN_ID: str = "ui"
 pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 85u8, 73u8] // "PEUI"
+pub const SNAPSHOT_COMMON_UI_MAGIC: [u8; 4] = [67u8, 85u8, 48u8, 49u8] // "CU01"
 pub const SNAPSHOT_VERSION: u32 = 1u32
 pub const MAX_SCREEN_LEN: u64 = 2048u64
 pub const MAX_DIGEST_LEN: u64 = 256u64
 pub const MAX_REPLAY_INPUTS: u64 = 4096u64
+pub const MAX_COMMON_UI_ACTIONS: u64 = 1024u64
+pub const MAX_COMMON_UI_WIDGETS: u64 = 512u64
 
 // ---------------------------------------------------------------------------
 // Project View & Zero-Overhead Dormancy Check
@@ -112,9 +115,6 @@ pub struct UiPluginState {
     /// Opt-in CommonUI input-device prompt tracker & activatable focus layer stack.
     /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocations when unused.
     pub common_ui: Option<std.Cow<CommonUiRuntime>> = .None
-    /// Opt-in Live Insights profiler UI ring buffer.
-    /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocations when unused.
-    pub insights: Option<std.Cow<InsightsProfiler>> = .None
 }
 
 pub fn UiPluginState.default() -> UiPluginState {
@@ -127,7 +127,6 @@ pub fn UiPluginState.default() -> UiPluginState {
         source_digest: ""
         update_count: 0u64
         common_ui: .None
-        insights: .None
     }
 }
 
@@ -164,7 +163,6 @@ pub fn UiPluginState.from_init(project: UiProjectView, config_json: str, seed: u
         source_digest: move source_digest
         update_count: 0u64
         common_ui: .None
-        insights: .None
     }
 }
 
@@ -184,41 +182,6 @@ pub fn UiPluginState.mount_common_ui(mut s: UiPluginState, move rt: CommonUiRunt
 @deterministic
 pub fn UiPluginState.unmount_common_ui(mut s: UiPluginState) {
     s.common_ui = .None
-}
-
-/// Returns `true` when optional Live Insights profiler is mounted and enabled (O(1)).
-@deterministic
-pub fn UiPluginState.is_insights_enabled(s: UiPluginState) -> bool {
-    match s.insights {
-        .Some(cow) => cow.view().enabled
-        .None => false
-    }
-}
-
-/// Mounts an opt-in `InsightsProfiler` via Copy-on-Write (`std.Cow`).
-@deterministic
-pub fn UiPluginState.mount_insights(mut s: UiPluginState, move prof: InsightsProfiler) {
-    s.insights = .Some(std.Cow.new(move prof))
-}
-
-/// Unmounts `InsightsProfiler`, returning to O(1) zero-allocation dormancy.
-@deterministic
-pub fn UiPluginState.unmount_insights(mut s: UiPluginState) {
-    s.insights = .None
-}
-
-/// Records an `InsightsFrame` iff Insights is mounted AND enabled (O(1) zero-alloc when dormant).
-@deterministic
-pub fn UiPluginState.record_insights_frame(mut s: UiPluginState, move frame: InsightsFrame) -> bool {
-    if !s.is_insights_enabled() { return false }
-    let recorded = false
-    if std.mem.replace(mut s.insights, Option<std.Cow<InsightsProfiler>>.None) is .Some(cow_p) {
-        let own = move cow_p
-        let ed = own.edit()
-        recorded = ed[0u64].record_frame(move frame)
-        s.insights = .Some(move own)
-    }
-    recorded
 }
 
 @deterministic
@@ -263,6 +226,138 @@ priv fn write_str_le(mut out: Vec<u8>, s: str) {
     let b: [u8] = s
     write_u32_le(mut out, b.len().to_u32())
     for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+priv fn write_f32_le(mut out: Vec<u8>, v: f32) {
+    let clean = if v == 0.0f32 { 0.0f32 } else { v }
+    write_u32_le(mut out, std.f32.to_bits(clean))
+}
+
+priv fn device_kind_to_u8(d: InputDeviceKind) -> u8 {
+    match d {
+        .KeyboardMouse => 0u8
+        .XboxGamepad => 1u8
+        .DualSenseGamepad => 2u8
+        .SwitchGamepad => 3u8
+        .Touch => 4u8
+    }
+}
+
+priv fn device_kind_from_u8(tag: u8) -> InputDeviceKind fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .KeyboardMouse
+        1u8 => .XboxGamepad
+        2u8 => .DualSenseGamepad
+        3u8 => .SwitchGamepad
+        4u8 => .Touch
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid InputDeviceKind tag in ui snapshot" }
+    }
+}
+
+priv fn write_opt_device_kind(mut out: Vec<u8>, d: Option<InputDeviceKind>) {
+    match d {
+        .None => out.push(0u8)
+        .Some(k) => {
+            out.push(1u8)
+            out.push(device_kind_to_u8(k))
+        }
+    }
+}
+
+priv fn layer_kind_to_u8(l: UiLayerKind) -> u8 {
+    match l {
+        .Game => 0u8
+        .GameMenu => 1u8
+        .Menu => 2u8
+        .Modal => 3u8
+    }
+}
+
+priv fn layer_kind_from_u8(tag: u8) -> UiLayerKind fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .Game
+        1u8 => .GameMenu
+        2u8 => .Menu
+        3u8 => .Modal
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid UiLayerKind tag in ui snapshot" }
+    }
+}
+
+priv fn routing_mode_to_u8(m: InputRoutingMode) -> u8 {
+    match m {
+        .GameOnly => 0u8
+        .UiOnly => 1u8
+        .GameAndUi => 2u8
+    }
+}
+
+priv fn routing_mode_from_u8(tag: u8) -> InputRoutingMode fails { pe_plugin.PluginError } {
+    match tag {
+        0u8 => .GameOnly
+        1u8 => .UiOnly
+        2u8 => .GameAndUi
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid InputRoutingMode tag in ui snapshot" }
+    }
+}
+
+priv fn write_common_ui_trailer(mut out: Vec<u8>, rt: view CommonUiRuntime) {
+    for i in 0u64..4u64 { out.push(SNAPSHOT_COMMON_UI_MAGIC[i]) }
+    // 1. InputDeviceTracker
+    let tr = rt.tracker
+    out.push(device_kind_to_u8(tr.active))
+    write_opt_device_kind(mut out, tr.pending)
+    write_u32_le(mut out, tr.pending_ticks)
+    write_u32_le(mut out, tr.pending_last_tick)
+    write_u32_le(mut out, tr.last_switch_tick)
+    write_f32_le(mut out, tr.deadzone)
+    write_u32_le(mut out, tr.debounce_ticks)
+    write_u64_le(mut out, tr.switch_count)
+    write_u64_le(mut out, tr.ignored_jitter_count)
+    write_opt_device_kind(mut out, tr.locked)
+    // 2. ActionPromptRegistry
+    write_u32_le(mut out, rt.prompts.actions.len().to_u32())
+    for ai in 0u64..rt.prompts.actions.len() {
+        let def: view ActionPromptDef = rt.prompts.actions[ai]
+        write_str_le(mut out, def.action_id)
+        write_str_le(mut out, def.label)
+        write_u32_le(mut out, def.glyphs.len().to_u32())
+        for gi in 0u64..def.glyphs.len() {
+            let g: view DeviceGlyph = def.glyphs[gi]
+            out.push(device_kind_to_u8(g.device))
+            write_str_le(mut out, g.glyph)
+            write_str_le(mut out, g.icon_id)
+            write_u32_le(mut out, g.modifiers.len().to_u32())
+            for mi in 0u64..g.modifiers.len() {
+                write_str_le(mut out, g.modifiers[mi])
+            }
+            write_u32_le(mut out, g.hold_duration_ms)
+        }
+    }
+    write_u32_le(mut out, rt.prompts.hold_states.len().to_u32())
+    for hi in 0u64..rt.prompts.hold_states.len() {
+        write_str_le(mut out, rt.prompts.hold_states[hi].action_id)
+        write_f32_le(mut out, rt.prompts.hold_states[hi].progress)
+    }
+    // 3. ActivatableLayerStack
+    write_u32_le(mut out, rt.layers.widgets.len().to_u32())
+    for wi in 0u64..rt.layers.widgets.len() {
+        let w: view ActivatableWidget = rt.layers.widgets[wi]
+        write_str_le(mut out, w.widget_id)
+        out.push(layer_kind_to_u8(w.layer))
+        out.push(routing_mode_to_u8(w.routing))
+        write_str_le(mut out, w.desired_focus_id)
+        write_str_le(mut out, w.current_focus_id)
+        write_str_le(mut out, w.saved_prev_focus_id)
+        out.push(if w.handles_back { 1u8 } else { 0u8 })
+        out.push(if w.close_on_back { 1u8 } else { 0u8 })
+        write_str_le(mut out, w.back_action)
+        write_u64_le(mut out, w.order_seq)
+    }
+    write_str_le(mut out, rt.layers.active_focus_id)
+    out.push(routing_mode_to_u8(rt.layers.base_routing))
+    write_u64_le(mut out, rt.layers.next_seq)
+    // 4. Runtime tick
+    write_u32_le(mut out, rt.tick)
 }
 
 @derive(Copy)
@@ -330,6 +425,124 @@ priv fn SnapReader.take_str(mut r: SnapReader, data: [u8], max_len: u64) -> str 
     parsed
 }
 
+priv fn SnapReader.take_f32(mut r: SnapReader, data: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let bits = r.take_u32(data)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite f32 in ui snapshot" }
+    }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn SnapReader.take_opt_device_kind(mut r: SnapReader, data: [u8]) -> Option<InputDeviceKind> fails { pe_plugin.PluginError } {
+    if r.take_bool(data)? {
+        .Some(device_kind_from_u8(r.take_u8(data)?)?)
+    } else {
+        .None
+    }
+}
+
+priv fn read_common_ui_trailer(mut r: SnapReader, bytes: [u8]) -> CommonUiRuntime fails { pe_plugin.PluginError } {
+    // 1. InputDeviceTracker
+    let active = device_kind_from_u8(r.take_u8(bytes)?)?
+    let pending = r.take_opt_device_kind(bytes)?
+    let pending_ticks = r.take_u32(bytes)?
+    let pending_last_tick = r.take_u32(bytes)?
+    let last_switch_tick = r.take_u32(bytes)?
+    let deadzone = r.take_f32(bytes)?
+    let debounce_ticks = r.take_u32(bytes)?
+    let switch_count = r.take_u64(bytes)?
+    let ignored_jitter_count = r.take_u64(bytes)?
+    let locked = r.take_opt_device_kind(bytes)?
+    let tracker = InputDeviceTracker {
+        active, pending, pending_ticks, pending_last_tick, last_switch_tick,
+        deadzone, debounce_ticks, switch_count, ignored_jitter_count, locked,
+    }
+
+    // 2. ActionPromptRegistry
+    let action_count = r.take_u32(bytes)?.to_u64()
+    if action_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui action count exceeds limit" }
+    }
+    let actions = Vec.with_capacity<ActionPromptDef>(action_count)
+    for _ in 0u64..action_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let label = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let g_count = r.take_u32(bytes)?.to_u64()
+        if g_count > 32u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui glyph count exceeds limit" }
+        }
+        let glyphs = Vec.with_capacity<DeviceGlyph>(g_count)
+        for _ in 0u64..g_count {
+            let device = device_kind_from_u8(r.take_u8(bytes)?)?
+            let glyph = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let icon_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+            let m_count = r.take_u32(bytes)?.to_u64()
+            if m_count > 16u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui modifier count exceeds limit" }
+            }
+            let modifiers = Vec.with_capacity<str>(m_count)
+            for _ in 0u64..m_count {
+                modifiers.push(r.take_str(bytes, MAX_SCREEN_LEN)?)
+            }
+            let hold_duration_ms = r.take_u32(bytes)?
+            glyphs.push(DeviceGlyph {
+                device, glyph: move glyph, icon_id: move icon_id,
+                modifiers: move modifiers, hold_duration_ms,
+            })
+        }
+        actions.push(ActionPromptDef {
+            action_id: move action_id, label: move label, glyphs: move glyphs,
+        })
+    }
+    let hold_count = r.take_u32(bytes)?.to_u64()
+    if hold_count > MAX_COMMON_UI_ACTIONS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui hold_states count exceeds limit" }
+    }
+    let hold_states = Vec.with_capacity<ActionHoldState>(hold_count)
+    for _ in 0u64..hold_count {
+        let action_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let progress = r.take_f32(bytes)?
+        hold_states.push(ActionHoldState { action_id: move action_id, progress })
+    }
+    let prompts = ActionPromptRegistry { actions: move actions, hold_states: move hold_states }
+
+    // 3. ActivatableLayerStack
+    let w_count = r.take_u32(bytes)?.to_u64()
+    if w_count > MAX_COMMON_UI_WIDGETS {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "common_ui widget count exceeds limit" }
+    }
+    let widgets = Vec.with_capacity<ActivatableWidget>(w_count)
+    for _ in 0u64..w_count {
+        let widget_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let layer = layer_kind_from_u8(r.take_u8(bytes)?)?
+        let routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+        let desired_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let current_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let saved_prev_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let handles_back = r.take_bool(bytes)?
+        let close_on_back = r.take_bool(bytes)?
+        let back_action = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let order_seq = r.take_u64(bytes)?
+        widgets.push(ActivatableWidget {
+            widget_id: move widget_id, layer, routing,
+            desired_focus_id: move desired_focus_id,
+            current_focus_id: move current_focus_id,
+            saved_prev_focus_id: move saved_prev_focus_id,
+            handles_back, close_on_back, back_action: move back_action, order_seq,
+        })
+    }
+    let active_focus_id = r.take_str(bytes, MAX_SCREEN_LEN)?
+    let base_routing = routing_mode_from_u8(r.take_u8(bytes)?)?
+    let next_seq = r.take_u64(bytes)?
+    let layers = ActivatableLayerStack {
+        widgets: move widgets, active_focus_id: move active_focus_id,
+        base_routing, next_seq,
+    }
+    let tick = r.take_u32(bytes)?
+    CommonUiRuntime { tracker, prompts: move prompts, layers: move layers, tick }
+}
+
 impl pe_plugin.PluginState for UiPluginState {
     fn snapshot(s: Self) -> Vec<u8> {
         let out = Vec.with_capacity<u8>(128u64)
@@ -342,6 +555,11 @@ impl pe_plugin.PluginState for UiPluginState {
         write_str_le(mut out, s.active_screen)
         write_str_le(mut out, s.source_digest)
         write_u64_le(mut out, s.update_count)
+        // Opt-in CU01 trailer omitted completely when `common_ui` is `.None`
+        // so baseline `PEUI` v1 snapshots remain 100% byte-identical!
+        if s.common_ui is .Some(cow_rt) {
+            write_common_ui_trailer(mut out, cow_rt.view())
+        }
         out
     }
 
@@ -367,10 +585,25 @@ impl pe_plugin.PluginState for UiPluginState {
         let active_screen = r.take_str(bytes, MAX_SCREEN_LEN)?
         let source_digest = r.take_str(bytes, MAX_DIGEST_LEN)?
         let update_count = r.take_u64(bytes)?
+
+        let common_ui: Option<std.Cow<CommonUiRuntime>> = .None
+        if r.pos < bytes.len() {
+            if bytes.len() - r.pos < 4u64
+                || bytes[r.pos] != SNAPSHOT_COMMON_UI_MAGIC[0u64]
+                || bytes[r.pos + 1u64] != SNAPSHOT_COMMON_UI_MAGIC[1u64]
+                || bytes[r.pos + 2u64] != SNAPSHOT_COMMON_UI_MAGIC[2u64]
+                || bytes[r.pos + 3u64] != SNAPSHOT_COMMON_UI_MAGIC[3u64]
+            {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
+            }
+            r.pos += 4u64
+            let rt = read_common_ui_trailer(mut r, bytes)?
+            common_ui = .Some(std.Cow.new(move rt))
+        }
         if r.pos != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
         }
-        // Atomic commit only after full validation succeeds.
+        // Atomic commit only after full validation succeeds (resets `common_ui` to `.None` when absent).
         s.tick = tick
         s.seed = seed
         s.revision = revision
@@ -378,6 +611,7 @@ impl pe_plugin.PluginState for UiPluginState {
         s.active_screen = move active_screen
         s.source_digest = move source_digest
         s.update_count = update_count
+        s.common_ui = move common_ui
     }
 }
 
@@ -419,6 +653,10 @@ impl pe_plugin.SimPlugin<UiPluginState> for UiSimPlugin {
     fn carry(_p: Self, prev: UiPluginState, mut next: UiPluginState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
         next.active_screen = prev.active_screen.clone()
         next.revision = prev.revision
+        next.common_ui = match prev.common_ui {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
     }
 }
 
