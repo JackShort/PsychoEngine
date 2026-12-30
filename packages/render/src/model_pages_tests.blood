@@ -262,6 +262,44 @@ test "model_pages: wanted_with prioritizes missing child pages ahead of lower-id
     assert rep.observed_frame == 5u64
 }
 
+test "a view is complete once a picture drawn after its last page lacks nothing" {
+    let (k, cat, cuts, pages) = test_pooled_setup()?
+    for list in ([cuts.reading.needed, cuts.reading.seen, cuts.reading.missed]) { assert list.is_empty() }
+    cuts.reading.needed = Vec.filled<u64>(35u64, 0u64)
+    cuts.reading.seen = Vec.filled<u64>(35u64, 0u64)
+    cuts.reading.missed = Vec.filled<u64>(35u64, 0u64)
+    let lacks: Vec<u32> = []
+    // The card has not said anything yet.
+    assert !pages.lacking(cuts, mut lacks)
+    let keys = Vec.filled<u32>(35u64, 0u32)
+    keys[32u64] = CUT_SPARE
+    keys[33u64] = CUT_LACKS | std.f32.to_bits(2.0f32)
+    keys[34u64] = CUT_LACKS | std.f32.to_bits(8.0f32)
+    cuts.reading.note_requests(keys.view_of(), 35u64, 5u64)
+    cuts.reading.frame = 5u64
+    assert pages.lacking(cuts, mut lacks) && lacks == [34u32, 33u32]
+    // Both come while the seventh picture is the newest. The answers of older ones do not count.
+    cuts.frame = 7u64
+    let held: Option<Cuts> = .Some(move cuts)
+    for page in [34u32, 33u32] {
+        pages.take(test_cluster_arrival(page))
+        assert pages.install_next(mut k, cat, mut held)?
+    }
+    let .Some(cut) = move held else { fail PagesRefused { why: "lost cuts" } }
+    assert !pages.lacking(cut, mut lacks) && lacks.is_empty()
+    keys[33u64] = 0u32
+    keys[34u64] = 0u32
+    cut.reading.note_requests(keys.view_of(), 35u64, 8u64)
+    cut.reading.frame = 8u64
+    assert pages.lacking(cut, mut lacks) && lacks.is_empty()
+    // What may as well be there does not hold up a view.
+    held = .Some(move cut)
+    pages.take(test_cluster_arrival(32u32))
+    assert pages.install_next(mut k, cat, mut held)?
+    let .Some(last) = move held else { fail PagesRefused { why: "lost cuts" } }
+    assert pages.lacking(last, mut lacks) && lacks.is_empty()
+}
+
 test "output restore: diagnostic set_limit keeps pool crowd zero so CutValve returns cleanly to 1.0" {
     // 3 pages of 1 vertex block + 4 indices each inside a generous profile budget.
     let sizes = [[1u32, 4u32], [1u32, 4u32], [1u32, 4u32]]

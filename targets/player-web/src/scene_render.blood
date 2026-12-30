@@ -814,6 +814,7 @@ priv struct WebDrawOptsCache {
     gpu_budget_mib: Option<u32> = .None
     cluster_error_scale: f32 = 1.0f32
     settle_ovr: bool = false
+    hurry_ovr: bool = false
     jitter_ovr: bool = true
     cluster_error_ovr: Option<f32> = .None
     cluster_depth_ovr: bool = true
@@ -1817,6 +1818,7 @@ fn WebScenePainter.prepare_picture(
     let gpu_budget_mib: Option<u32> = .None
     let cluster_error_scale = 1.0f32
     let settle_ovr = false
+    let hurry_ovr = false
     let jitter_ovr = true
     let cluster_error_ovr: Option<f32> = .None
     let cluster_depth_ovr = true
@@ -1877,6 +1879,7 @@ fn WebScenePainter.prepare_picture(
         gpu_budget_mib = c.gpu_budget_mib
         cluster_error_scale = c.cluster_error_scale
         settle_ovr = c.settle_ovr
+        hurry_ovr = c.hurry_ovr
         jitter_ovr = c.jitter_ovr
         cluster_error_ovr = c.cluster_error_ovr
         cluster_depth_ovr = c.cluster_depth_ovr
@@ -1968,6 +1971,8 @@ fn WebScenePainter.prepare_picture(
                         directives.tiles_only = only
                     } else if k == "settle" {
                         settle_ovr = v.as_bool() ?? false
+                    } else if k == "hurry" {
+                        hurry_ovr = v.as_bool() ?? false
                     } else if k == "jitter" {
                         jitter_ovr = v.as_bool() ?? true
                     } else if k == "clusterError" {
@@ -2128,7 +2133,7 @@ fn WebScenePainter.prepare_picture(
                 has_custom_cam, eye_ovr, target_ovr, fov_ovr, roll_ovr, cut_ovr
                 film_path, film_advance, film_keep, film_camera, rays, focus
                 clear_gi_ovr, live_ovr, audit_ovr, shadow_attribution, freeze_shadow_attribution
-                shadow_cache_mib, gpu_budget_mib, cluster_error_scale, settle_ovr, jitter_ovr
+                shadow_cache_mib, gpu_budget_mib, cluster_error_scale, settle_ovr, hurry_ovr, jitter_ovr
                 cluster_error_ovr, cluster_depth_ovr, sec_ovr, grade_ovr, optics_ovr
                 exposure_ovr, fog_ovr, sun_ovr, strength_ovr, clouds_ovr, rain_ovr, wind_ovr
                 gi_ovr, effects_ovr, debug_ovr, look_preview, primary, probe_override
@@ -2257,6 +2262,7 @@ fn WebScenePainter.prepare_picture(
     sp.last_debug = debug_ovr
     {
         let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.hurried = hurry_ovr && !offline
         rsl[0u64].picture.debug = debug_ovr
         rsl[0u64].picture.shading = shading_ov
         rsl[0u64].picture.traces = (shading_ov.mesh_tracing ?? true) && !sp.compact
@@ -3067,6 +3073,20 @@ pub fn WebScenePainter.requests(mut sp: WebScenePainter) -> Vec<u32> {
     }
     scene_pages_wanted(mut rsl[0u64].painter.scene[0u64], mut out)
     out
+}
+
+/// Notes the pages without which the last picture is coarser than it should be. Answers with whether
+/// the card has told of a picture since the last of them came. See `ModelPages.lacking`.
+pub fn WebScenePainter.lacking(mut sp: WebScenePainter, mut out: Vec<u32>) -> bool {
+    let rsl = sp.running.view_of_mut()
+    if rsl[0u64].painter.scene.is_empty() { return true }
+    let scene = rsl[0u64].painter.scene.view_of_mut()
+    if scene[0u64].pages.is_empty() { return true }
+    if scene[0u64].cuts.is_empty() {
+        scene[0u64].pages[0u64].pages.lacking_models(mut out)
+        return true
+    }
+    scene[0u64].pages[0u64].pages.lacking(scene[0u64].cuts[0u64].cut, mut out)
 }
 
 // ---------------------------------------------------------------------------

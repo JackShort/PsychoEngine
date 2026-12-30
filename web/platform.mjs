@@ -131,7 +131,9 @@ const cursor=new PlayCursor(surface,{
 // The worker's player decides who owns input. Polling, DOM focus and
 // transient activation stay synchronous on the device's event loop.
 function deviceState(fields){
-  return intent('actions',{mode:'session',phase,ready,focused,hidden:document.hidden,opening:!!loads.now,
+  return intent('actions',{mode:'session',phase,ready,focused,hidden:document.hidden,
+    // The game stands still while a save opens and behind the curtain.
+    opening:!!loads.now||(!playable&&!!firstView?.waiting),
     modal:!!feedback.modal,editing:!!feedback.editing,listening:!!bindingState.listening,
     locked:cursor.locked,panel:xrDiegeticConfig.mode,...fields})
 }
@@ -142,7 +144,7 @@ const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[]
 // Keep only the last batch in the Performance timeline. A passive observer
 // can collect longer traces without a development endpoint or a readback.
 let timings=[],lastDisplay=0,firstMenuAt
-let startupGate,playable=false
+let startupGate,firstView,playable=false
 // The portable loading screen runs on the opening camera, with no gameplay
 // ticks. Its clock begins on the first presented frame, after pipeline setup.
 function materialGate(config,initial){
@@ -160,6 +162,26 @@ function materialGate(config,initial){
       const elapsedMs=arrival-first
       decision=poll(counts,elapsedMs)
       this.status={...counts,elapsedMs,timedOut:decision===-1}
+    }
+  }
+}
+// The curtain stays until the first view is whole. The pictures behind it are
+// drawn all the same, as they tell what is still missing: models that show
+// coarser than they should, textures and light. A slow connection does not
+// hold the menu up for longer than the project allows.
+function viewGate(config){
+  const gpu=playerBindings().GpuPolicy
+  const timeout=typeof config?.viewTimeoutMs==='number'?config.viewTimeoutMs:NaN
+  let first,decision=gpu.view(-1,0,false,0,timeout)
+  if(decision===-2)return
+  return {
+    status:{pages:-1,maps:0,light:false,elapsedMs:0,timedOut:false},
+    get waiting(){return decision>0},
+    update(seen,arrival){
+      first??=arrival
+      const view=seen||{pages:0,maps:0,light:false},elapsedMs=arrival-first
+      decision=gpu.view(view.pages,view.maps,view.light,elapsedMs,timeout)
+      this.status={...view,elapsedMs,timedOut:decision===-1}
     }
   }
 }
@@ -307,7 +329,7 @@ async function setWindowMode(mode,list){
   }
 }
 function route(event,gesture){
-  if(!ready||(startupGate&&!playable))return
+  if(!ready||((startupGate||firstView)&&!playable))return
   const last=events.at(-1)
   // A queued object may carry a trusted activation in windowGestures.
   // Keep its identity on this side of the engine boundary.
@@ -920,6 +942,7 @@ function receive({data:d}){
       renderFeatures=d.renderFeatures||{}
       startupGate=materialGate(presentation.startup,d.earlyMaterials)
       if(startupGate?.waiting)phase='loading'
+      firstView=viewGate(presentation.startup)
       ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed})
       if(document.hidden)loadUnseen();break
    case 'recovered':
@@ -1040,15 +1063,17 @@ function receive({data:d}){
         // Replace the HTML boot indicator with the game's portable loading UI.
         // Publish menu readiness only after a subsequent menu frame has drawn.
         startup.hidden=true
-        startupGate.update(d.earlyMaterials,arrival)
-        if(!startupGate.waiting)phase='menu'
+        if(startupGate.waiting)startupGate.update(d.earlyMaterials,arrival)
+        else firstView?.update(d.view,arrival)
+        if(!startupGate.waiting&&!firstView?.waiting)phase='menu'
       }else if(!playable){
         firstMenuAt??=arrival
+        if(firstView?.waiting)firstView.update(d.view,arrival)
         // Keep the initial loading indicator until animated autofocus can
         // receive the first key. An invisible button cannot strand a player.
-        if(paint.playable){
+        if(paint.playable&&!firstView?.waiting){
           playable=startup.hidden=true;surface.focus({preventScroll:true})
-          mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending})
+          mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending,...(firstView&&{view:firstView.status})})
           audio?.preload().catch(e=>sample(errors,e.message))
         }
       }
@@ -1121,7 +1146,10 @@ function step(time,eyes,after=false){
  const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:state.elapsed,
     ...(state.game&&{liveIntervalMs:ms}),
-    speed:state.speed,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
+    speed:state.speed,cut,rebuild:cut,time:time*.001,sequence,menu,
+    // Behind the curtain all goes into the first view. Only the maps that a
+    // project marks go before it.
+    ...(!playable&&firstView&&!(loading&&startupGate.waiting)?{curtain:true}:{deferDetail:!playable&&!loading,earlyOnly:loading}),
     interface:uiPacket,...(loads.now&&{opening:true}),
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),
@@ -1314,6 +1342,7 @@ export function inspect(){
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
     display:{...windowDisplay(),...graphicsDisplay(),profile,quality:qualityChoice,resolution:resolution.mode,scale:view?.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'}},
     ...(startupGate&&{startup:{...startupGate.status}}),
+    ...(firstView&&{firstView:{...firstView.status}}),
     persistence,progress:progress?.progress.status,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),

@@ -104,6 +104,8 @@ pub struct ModelPages {
     wishes: PageWishes = PageWishes {}
     /// Pages that were wanted, not there and not refused by the disk when they were last counted
     missing: u64 = 0u64
+    /// The newest cut when the last page came that a picture lacked
+    came: u64 = 0u64
 }
 
 /// The largest budget for pages up to `requested` whose pool the shaders can read, behind so many
@@ -571,6 +573,7 @@ priv fn ModelPages.install_pooled(mut p: ModelPages, mut k: Keeper, c: art.Catal
     if std.mem.take(mut cuts) is .Some(own) {
         let cut = move own
         defer { cuts = .Some(move cut) }
+        if cut.reading.lacks(page) { p.came = cut.frame }
         cut.tell_clumps(mut k, page, card.stream.vertices, card.stream.indices)?
         cut.install(mut k, page, first.to_u32() + card.starts.len().to_u32(), triangles)?
     }
@@ -637,6 +640,21 @@ pub fn ModelPages.wanted_with(mut p: ModelPages, cuts: Cuts, mut out: Vec<u32>) 
     wishes.cuts.append_copy(p.elsewhere)
     cuts.append_demand(mut wishes.cuts)
     p.sort_wanted(move wishes, mut out)
+}
+
+/// The pages without which the last picture is coarser than it should be, as far as there is room for
+/// them. What only comes in time for a later picture is not among them. Answers with whether the card
+/// has told of a picture since the last such page came. Until then more may turn out to be missing.
+pub fn ModelPages.lacking(mut p: ModelPages, cuts: Cuts, mut out: Vec<u32>) -> bool {
+    p.wanted_with(cuts, mut out)
+    out.truncate(p.order.lacking)
+    cuts.reading.frame > p.came
+}
+
+/// The same for a scene without clusters.
+pub fn ModelPages.lacking_models(mut p: ModelPages, mut out: Vec<u32>) {
+    p.wanted(.None, mut out)
+    out.truncate(p.order.lacking)
 }
 
 /// Asks for the pages that are wanted most, up to `PLAY_PAGES` that are read or wait at a time.

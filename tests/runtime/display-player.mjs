@@ -13,7 +13,7 @@ const client = process.env.PE_DISPLAY_PLAYER
   : new URL('../../target/client/', import.meta.url)
 export const bindings = await import(new URL('player.js', client))
 export const wasm = bindings.initSync({module: readFileSync(new URL('player_bg.wasm', client))})
-for (const name of ['delay','materials','connection','recover','second','later','hold']) {
+for (const name of ['delay','materials','view','connection','recover','second','later','hold']) {
   assert.equal(typeof bindings.GpuPolicy?.[name], 'function', 'Missing compiled GpuPolicy.' + name)
 }
 import {connect} from '../../web/input.mjs'

@@ -88,6 +88,18 @@ The marked layers go on loading while nobody can see the window or the browser t
 
 Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
+### The first view
+
+The browser player keeps its opening screen up until the first view is whole, so nobody watches models and textures sharpen in a menu. It draws the opening camera behind the screen all the same, because only a picture tells what is missing. The view is whole when
+
+* no model in it shows coarser than its detail limit for want of a page,
+* every texture in it has its base map (512 on Standard, 256 on Compact),
+* bounced light has come to rest. Behind the screen it takes eight times the usual rays.
+
+Finer 1K and 2K pyramids and virtual tiles come later, as always. Gameplay stands still and takes no input meanwhile. A slow connection does not hold the player up for long: the screen goes after 3,000 ms at the latest and the rest streams in as before. `presentation.startup.viewTimeoutMs` sets another limit from 0 to 60,000 ms. With 0 the first picture shows at once. A project that also waits for marked materials loads those first.
+
+`firstView` in the web player's `inspect()` result tells how long it took (`elapsedMs`), whether time ran out (`timedOut`) and what was still missing then (`pages`, `maps`, `light`).
+
 ## Sharper scattering and cavity on skin
 
 Skin's `scattering` and `cavity` maps share a relief map beside its colour map, and `textureEdge` does not raise it: it stops at 512 however sharp the colour is. Set `skinMapEdge` to 1024 or 2048 to add one more packet to that relief map. The default is 512, which cooks exactly the bytes it did before. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.

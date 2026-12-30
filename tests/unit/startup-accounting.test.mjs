@@ -31,10 +31,10 @@ function player(config,initial={ready:0,total:2}){
     block('function intent(','function command('),block('function feedbackReceived(','// Counts are callback'),';({receive,route})'
   ].join('\n'),ctx)
   api.receive({data:{type:'ready',earlyMaterials:initial}})
-  const frame=(time,earlyMaterials,commands=[])=>{
+  const frame=(time,earlyMaterials,commands=[],view)=>{
     ctx.time=time
     ctx.frame={phase:ctx.phase,sequence:1,tick:0,events:[]}
-    api.receive({data:{type:'frame',sequence:1,tick:0,breakdown:[],earlyMaterials,interface:{commands}}})
+    api.receive({data:{type:'frame',sequence:1,tick:0,breakdown:[],earlyMaterials,interface:{commands},...(view&&{view})}})
     return ctx.document.body.dataset.phase
   }
   return {ctx,frame,route:api.route}
@@ -49,6 +49,9 @@ test('early materials hold input and menu readiness through the last loading fra
   assert.equal(ctx.commands.length,0)
   assert.equal(frame(5120,{ready:2,total:2}),'loading')
   assert.deepEqual({...ctx.startupGate.status},{ready:2,total:2,elapsedMs:120,timedOut:false})
+  // The maps that a project marks come first and the rest of the view next.
+  assert.equal(frame(5130,undefined,[],{pages:2,maps:1,light:true}),'loading')
+  assert.equal(frame(5140),'loading')
   route({type:'key',key:'Enter'})
   assert.equal(ctx.events.length,0)
   assert.equal(frame(5150),'menu')
@@ -63,7 +66,8 @@ test('early loading is optional, has no minimum duration and falls back on failu
   assert.equal(player(config,{ready:2,total:2}).frame(0),'menu')
   const lost=player(config)
   lost.frame(0,{ready:1,total:2,failed:1})
-  assert.equal(lost.frame(16),'menu')
+  lost.frame(16)
+  assert.equal(lost.frame(32),'menu')
   assert.equal(lost.ctx.startupGate.status.timedOut,false)
   for(const [timeoutMs,limit] of [[undefined,12000],[5,100],[1300,1300],[90000,60000]]){
     const {ctx,frame}=player({...config,timeoutMs})
@@ -73,8 +77,36 @@ test('early loading is optional, has no minimum duration and falls back on failu
     assert.equal(ctx.phase,'loading')
     frame(4000+limit,partial)
     assert.equal(ctx.startupGate.status.timedOut,true)
-    assert.equal(frame(4016+limit),'menu')
+    frame(4016+limit)
+    assert.equal(frame(4032+limit),'menu')
   }
+})
+
+test('the first view stays covered until it is whole or the time is up',()=>{
+  const lacks={pages:-1,maps:0,light:true}
+  const {ctx,frame,route}=player()
+  assert.equal(frame(2000,undefined,[],lacks),'loading')
+  for(const view of [{pages:3,maps:0,light:false},{pages:0,maps:2,light:false},{pages:0,maps:0,light:true}]){
+    assert.equal(frame(2500,undefined,[],view),'loading')
+    route({type:'key',key:'Enter'})
+  }
+  assert.equal(ctx.startup.hidden,false)
+  assert.equal(ctx.events.length,0)
+  assert.equal(frame(2600,undefined,[],{pages:0,maps:0,light:false}),'menu')
+  assert.equal(ctx.startup.hidden,true)
+  assert.deepEqual({...ctx.firstView.status},{pages:0,maps:0,light:false,elapsedMs:600,timedOut:false})
+  route({type:'key',key:'Enter'})
+  assert.equal(ctx.events.length,1)
+  for(const [viewTimeoutMs,limit] of [[undefined,3000],[700,700],[90000,60000]]){
+    const slow=player({viewTimeoutMs})
+    slow.frame(1000,undefined,[],lacks)
+    assert.equal(slow.frame(999+limit,undefined,[],lacks),'loading')
+    assert.equal(slow.frame(1000+limit,undefined,[],lacks),'menu')
+    assert.equal(slow.ctx.firstView.status.timedOut,true)
+  }
+  const off=player({viewTimeoutMs:0})
+  assert.equal(off.frame(0,undefined,[],lacks),'menu')
+  assert.equal(off.ctx.firstView,undefined)
 })
 
 test('sidecars count only on the routes where the server sent them',()=>{

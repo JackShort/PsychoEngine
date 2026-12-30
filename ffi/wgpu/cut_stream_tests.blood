@@ -154,6 +154,53 @@ test "what is there stands in for what is still to come" {
     }
 }
 
+/// A root over one middle node over four leaves. Each of the three levels has a page of its own.
+fn deep_group() -> art.ClusterGroup {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let nodes: Vec<art.ClusterNode> = [
+        plain_node(lo, hi, 0.05f32, [PIECE_ROOT, 0u32, 300u32], [1u32, 1u32])
+        plain_node(lo, hi, 0.005f32, [PIECE_FINE, 0u32, 240u32], [2u32, 4u32])
+    ]
+    for i in 0u32..4u32 { nodes.push(plain_node(lo, hi, 0.0f32, [PIECE_LEAVES, i * 150u32, 150u32], [0u32, 0u32])) }
+    art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.0f32, nodes: move nodes
+        apex: [plain_level(0u32, 6u32, 30u32, 0.4f32)]
+    }
+}
+
+test "every level that is missing is asked for at once, the coarser ones first" {
+    provide { WgpuRaw } {
+        let .Some(p) = PieceRig.of(deep_group())? else { return }
+        defer { WgpuRaw.context_destroy(p.r.ctx) }
+        for again in ([false, true]) {
+            p.empty()?
+            p.load(PIECE_ROOT)?
+            let l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(8u32, 100u32) && l.feedback[7u64] == 0u32
+            // The leaves are due as soon as the middle is there. Nobody waits for that to ask.
+            assert l.asked(PIECE_LEAVES) >= PIECE_MISSING && l.asked(PIECE_FINE) > l.asked(PIECE_LEAVES)
+            // They may come first. They then stay without being drawn.
+            p.load(PIECE_LEAVES)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(8u32, 100u32) && l.held(PIECE_LEAVES)
+            assert l.asked(PIECE_LEAVES) == 0u32 && l.asked(PIECE_FINE) >= PIECE_MISSING
+            p.load(PIECE_FINE)?
+            l = p.look(0.0f32, 4.0f32, again, false)?
+            assert l.drawn == page_corners(7u32, 200u32) && l.feedback[7u64] == 0u32
+            // From where the middle is good enough, the root asks for that alone.
+            p.empty()?
+            p.load(PIECE_ROOT)?
+            l = p.look(0.0f32, 20.0f32, again, false)?
+            assert l.drawn == page_corners(8u32, 100u32)
+            assert l.asked(PIECE_FINE) >= PIECE_MISSING && l.asked(PIECE_LEAVES) == 0u32
+            // Out of sight nothing is due.
+            l = p.look(0.0f32, -30.0f32, again, false)?
+            assert l.drawn.is_empty() && l.asked(PIECE_FINE) == 0u32 && l.asked(PIECE_LEAVES) == 0u32
+        }
+    }
+}
+
 test "a level that is not there leaves the finer picture as it is" {
     provide { WgpuRaw } {
         let .Some(p) = PieceRig.of(piece_group(300u32, 0.01f32))? else { return }

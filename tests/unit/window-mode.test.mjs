@@ -119,7 +119,7 @@ function player(){
   let resolve,reject
   const transition=new Promise((ok,fail)=>{resolve=ok;reject=fail})
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
-  const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
+  const ctx={ready:true,phase:'menu',startupGate:null,firstView:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
     composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:new InputRules(),now:()=>320,releasedAt:0,lastEditor:null,lastTickTimeMs:0,
     input:null,inGame:()=>false,keyFlags,pointerFlags,systemKey,

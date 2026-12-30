@@ -16579,7 +16579,8 @@ fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) l
 
 
 
-  if (flags&IN_VIEW)!=0u&&choices[i].reason<=4u&&obscured(pressed_box(world_box(node,placement),placement)){
+  let reason=choices[i].reason;
+  if (flags&IN_VIEW)!=0u&&(reason<=4u||reason==DUE)&&obscured(pressed_box(world_box(node,placement),placement)){
     choices[i].flags=flags|OCCLUDED;
   }
 }
@@ -16587,14 +16588,22 @@ fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) l
 
 
 
+const DUE:u32=9u;
+
+
+
 fn classification(i:u32,flags:u32)->u32{
   if (flags&ACTIVE)==0u{return 8u;}
   var p=nodes[i].tree.x;
-  let open=IN_VIEW|WANTS_DETAIL|AVAILABLE;
+  let open=IN_VIEW|WANTS_DETAIL;
+  var arrived=AVAILABLE;
   for(var level=0u;level<13u&&p!=0xffffffffu;level++){
-    if (choices[p].flags&(open|OCCLUDED))!=open{return 7u;}
+    let above=choices[p].flags;
+    if (above&(open|OCCLUDED))!=open{return 7u;}
+    arrived&=above;
     p=nodes[p].tree.x;
   }
+  if arrived==0u{return select(7u,DUE,(flags&(open|OCCLUDED))==open);}
   if (flags&IN_VIEW)==0u{return 5u;}
   if (flags&OCCLUDED)!=0u{return 6u;}
   if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
@@ -17212,6 +17221,17 @@ fn settle(i:u32,lane:u32){
         atomicMax(&feedback[FIELDS+node.mesh.w],SPARE);
       }
     }
+  }else if reason==DUE{
+
+
+    if !level_only{
+      if (flags&AVAILABLE)!=0u{atomicOr(&feedback[marks+node.mesh.w],1u);}
+      else{
+        atomicMax(&feedback[FIELDS+node.mesh.w],0x80000000u|max(1u,error));
+        count(11u,1u);
+      }
+    }
+    count(5u,1u);
   }else{
     count(select(reason-2u,1u,reason==4u),1u);
   }

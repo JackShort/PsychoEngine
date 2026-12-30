@@ -631,6 +631,9 @@ export class GpuPolicy {
   static materials(enabled, ready, total, failed, elapsed, timeout) {
     return requireWasm().exports.pe_gpu_materials_wait(enabled,ready,total,failed,elapsed,timeout)
   }
+  static view(pages, maps, light, elapsed, timeout) {
+    return requireWasm().exports.pe_gpu_view_wait(pages,maps,light,elapsed,timeout)
+  }
   static connection(age, lossAge, opened, report) {
     return requireWasm().exports.pe_gpu_connection(age, lossAge, opened, report)
   }
@@ -5161,6 +5164,18 @@ export class Renderer {
       return new Uint32Array(0)
     }
     return callOutU32(e, 'pe_gpu_requests', this._handle, [], 128)
+  }
+
+  // What the last picture lacks. `known` is false until the card has told of
+  // a picture since the last page came, `light` true while bounced light of
+  // pictures drawn with `hurry` still changes.
+  viewLacks() {
+    const e = activeWasm?.exports
+    if (!this._scenePainter || !e || typeof e.pe_gpu_view_lacks !== 'function' || !this._handle) {
+      return { known: true, light: false, pages: [] }
+    }
+    const [marks = 0, ...pages] = callOutU32(e, 'pe_gpu_view_lacks', this._handle, [], 256)
+    return { known: !(marks & 1), light: !!(marks & 2), pages }
   }
 
   released() {

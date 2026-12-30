@@ -472,24 +472,33 @@ fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) l
   let placement=placements[node.tree.y];
   let flags=choices[i].flags;
   // The frustum cut's reason is still here. A node it left under a closed
-  // ancestor stays culled whatever its own depth, so only the nodes it drew
-  // or opened pay for the tile test.
-  if (flags&IN_VIEW)!=0u&&choices[i].reason<=4u&&obscured(pressed_box(world_box(node,placement),placement)){
+  // ancestor stays culled whatever its own depth, so only the nodes it drew,
+  // opened or asks pages for pay for the tile test.
+  let reason=choices[i].reason;
+  if (flags&IN_VIEW)!=0u&&(reason<=4u||reason==DUE)&&obscured(pressed_box(world_box(node,placement),placement)){
     choices[i].flags=flags|OCCLUDED;
   }
 }
 
+// A node that opens as soon as the pages above it are there. It draws nothing
+// yet and asks for its children all the same. A view then sharpens as fast as
+// pages arrive, not by one level for every answer that the CPU reads back.
+const DUE:u32=9u;
 // For every root-to-leaf path exactly one node emits, unless an enclosing
 // bound was culled. Availability is read from the same immutable page table
 // used for the fetch. No CPU decision can race this command buffer.
 fn classification(i:u32,flags:u32)->u32{
   if (flags&ACTIVE)==0u{return 8u;}
   var p=nodes[i].tree.x;
-  let open=IN_VIEW|WANTS_DETAIL|AVAILABLE;
+  let open=IN_VIEW|WANTS_DETAIL;
+  var arrived=AVAILABLE;
   for(var level=0u;level<13u&&p!=0xffffffffu;level++){
-    if (choices[p].flags&(open|OCCLUDED))!=open{return 7u;}
+    let above=choices[p].flags;
+    if (above&(open|OCCLUDED))!=open{return 7u;}
+    arrived&=above;
     p=nodes[p].tree.x;
   }
+  if arrived==0u{return select(7u,DUE,(flags&(open|OCCLUDED))==open);}
   if (flags&IN_VIEW)==0u{return 5u;}
   if (flags&OCCLUDED)!=0u{return 6u;}
   if (flags&WANTS_DETAIL)!=0u{return select(2u,4u,(flags&AVAILABLE)!=0u);}
@@ -1107,6 +1116,17 @@ fn settle(i:u32,lane:u32){
         atomicMax(&feedback[FIELDS+node.mesh.w],SPARE);
       }
     }
+  }else if reason==DUE{
+    // Its pages are of no use before those above it. They have the larger error
+    // and so come first. What is there already stays for the same reason.
+    if !level_only{
+      if (flags&AVAILABLE)!=0u{atomicOr(&feedback[marks+node.mesh.w],1u);}
+      else{
+        atomicMax(&feedback[FIELDS+node.mesh.w],0x80000000u|max(1u,error));
+        count(11u,1u);
+      }
+    }
+    count(5u,1u);
   }else{
     count(select(reason-2u,1u,reason==4u),1u);
   }

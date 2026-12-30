@@ -667,6 +667,18 @@ function earlyMaterials(){
   return streamPolicy.readiness(reduced(),scenery.materials||[],
     renderer.residentMaterials?.(),renderer.materialGoals?.(),failedDetails)
 }
+// What the picture behind the opening curtain lacks: pages of models (below
+// zero while the card has not told), textures in sight that are on their way,
+// and light. Files that failed are not waited for.
+function openingView(){
+  const lacks=renderer.viewLacks?.()??{known:true,light:false,pages:[]}
+  const demand=renderer.materialDemand?.()??[],seen=slot=>demand[slot]>0
+  const pages=lacks.pages.filter(id=>!failed.has(id)).length
+  const maps=materialRequests.filter(l=>!l.extra&&seen(l.slot)).length+
+    reading.filter(l=>l.edge<=512&&seen(l.slot)).length+
+    complete.filter(i=>i.id<0&&i.edge<=512&&seen(-1-i.id)).length
+  return {pages:lacks.known||pages?pages:-1,maps,light:lacks.light}
+}
 function awaitingVisibleBase(){
   return materialRequests.length>0&&streamPolicy.material(materialRequests,renderer.materialDemand?.(),false,false,null,true)>=0
 }
@@ -992,7 +1004,9 @@ async function fetchPages({files,decoder,direct,store}){
     delete manifest.files[url]
   }
 }
-function stream(earlyOnly=false) {
+// `opening` while the curtain is up. Nobody sees or plays the pictures behind
+// it, so uploads need not leave room for them.
+function stream(earlyOnly=false,opening=false) {
   // Leave bandwidth and memory to the maps the menu waits for, then use the
   // normal camera-driven stream.
   if(earlyOnly){
@@ -1017,14 +1031,14 @@ function stream(earlyOnly=false) {
       }
     }
   }
-  const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
-  const budget=streamPolicy.e.pe_stream_upload_ms(false,!!(pageWorker&&complete.length&&isPage(complete[0])))
+  const copy=item=>opening||isPage(item)||!item.background&&encoded(item.bytes)
+  const budget=streamPolicy.e.pe_stream_upload_ms(opening,!!(pageWorker&&complete.length&&isPage(complete[0])))
   while(upload()&&now()-begin<budget&&complete.length&&copy(complete[0]));
   followGoals()
   const blocks=blockFormat()!==0,staged=complete.filter(i=>!isPage(i)).length
   for(let started=0;materialRequests.length;started++){
     const detail=reading.filter(r=>r.edge>512).length
-    const lane=streamPolicy.e.pe_stream_read(blocks,activeLoads,activePages,staged,complete.length,detail,started)
+    const lane=streamPolicy.e.pe_stream_read(blocks,activeLoads,activePages,staged,complete.length,detail,started,opening)
     if(lane<0)break
     const bases=blocks?[...reading.filter(r=>r.edge<=512).map(r=>r.slot),
       ...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)]:[]
@@ -1253,6 +1267,8 @@ async function render(data) {
   const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
      ...camera,clearGi:data.rebuild||rebuildLevel,live:true}
   if(hold)opts.tilesOnly=true
+  // Light comes to rest behind the curtain, with all the rays the card can take.
+  if(data.curtain)opts.hurry=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isFinite(data.clusterErrorScale))opts.clusterErrorScale=data.clusterErrorScale
@@ -1323,7 +1339,7 @@ async function render(data) {
   // so this frame cannot claim detail while applying or requesting more work.
   const settled=()=>!materialRequests.length&&!activeLoads&&!activePages&&!complete.length&&!backgroundRequest
   const detail=!data.deferDetail&&settled()
-  if(!data.deferDetail)stream(data.earlyOnly)
+  if(!data.deferDetail)stream(data.earlyOnly,!!data.curtain)
   const streamed=now()
   if(!batch)state(false,cameraArm?.resolved)
   const refreshed=mustRefresh
@@ -1352,6 +1368,7 @@ async function render(data) {
   completeLater()
   send('frame',{matrix,...(pictureState&&{pictureState}),frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:pictureTick,simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
+      ...(data.curtain&&{view:openingView()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
       detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),
