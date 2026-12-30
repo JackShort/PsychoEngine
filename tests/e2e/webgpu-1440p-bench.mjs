@@ -1095,40 +1095,66 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
       if (l.includes('shadow') || l.includes('cascade')) return 'shadows'
       if (l.includes('ddgi') || l.includes('radiance cache') || l.includes('probe') || l.includes('ssgi') || l.includes('near-field gi')) return 'gi'
       if (l.includes('cloud') || l.includes('volumetric')) return 'clouds'
-      if (l.includes('sky and forward') || l.includes('visbuffer') || l.includes('vis_material')) return 'forward'
+      if (l.includes('sky and forward') || l.includes('visbuffer') || l.includes('vis_') || l.includes('scenery_gbuf') || l.includes('deferred_')) return 'forward'
       if (l.includes('contact, atmosphere') || l.includes('motion reprojection') || l.includes('spatial resolve') || l.includes('glossy') || l.includes('contact shadow') || l.includes('occlusion filter')) return 'compose'
-      if (l.includes('bloom') || l.includes('present') || l.includes('transfer') || l.includes('ui')) return 'post'
+      if (l.includes('bloom') || l.includes('present') || l.includes('transfer') || l.includes('histogram') || l.includes('exposure') || l.includes('dof') || l.includes('motion blur') || l.includes('velocity') || l.includes('ui')) return 'post'
       return 'other'
     }
     let sweepSummary = null
     if (Array.isArray(raw.sweepSamples) && raw.sweepSamples.length > 0) {
       const byBucket = { depth: [], shadows: [], gi: [], forward: [], clouds: [], compose: [], post: [], other: [] }
+      const byBucketEndDelta = { depth: [], shadows: [], gi: [], forward: [], clouds: [], compose: [], post: [], other: [] }
       const byLabelAttr = new Map()
       const byLabelRaw = new Map()
+      const byLabelBegin = new Map()
+      const byLabelEnd = new Map()
+      const byLabelExcl = new Map()
+      const byLabelEndDelta = new Map()
       const overlapRatios = []
       const unionMsArr = []
+      const pushMap = (m, k, v) => {
+        let arr = m.get(k)
+        if (!arr) { arr = []; m.set(k, arr) }
+        arr.push(v)
+      }
       for (const s of raw.sweepSamples) {
         overlapRatios.push(s.overlapRatio)
         unionMsArr.push(s.unionMs)
         const frameSum = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
+        const frameEndDelta = { depth: 0, shadows: 0, gi: 0, forward: 0, clouds: 0, compose: 0, post: 0, other: 0 }
+        const byEnd = [...s.passes].sort((a, b) => (a.endMs - b.endMs) || (a.beginMs - b.beginMs))
+        let prevEnd = 0
+        for (const p of byEnd) {
+          const b = classifyPassBucket(p.label)
+          const delta = Math.max(0, p.endMs - Math.max(prevEnd, p.beginMs))
+          prevEnd = Math.max(prevEnd, p.endMs)
+          frameEndDelta[b] += delta
+          pushMap(byLabelEndDelta, p.label, delta)
+        }
         for (const p of s.passes) {
           const b = classifyPassBucket(p.label)
           frameSum[b] += p.attributedMs
-          let la = byLabelAttr.get(p.label)
-          if (!la) { la = []; byLabelAttr.set(p.label, la) }
-          la.push(p.attributedMs)
-          let lr = byLabelRaw.get(p.label)
-          if (!lr) { lr = []; byLabelRaw.set(p.label, lr) }
-          lr.push(p.rawMs)
+          pushMap(byLabelAttr, p.label, p.attributedMs)
+          pushMap(byLabelRaw, p.label, p.rawMs)
+          pushMap(byLabelBegin, p.label, p.beginMs)
+          pushMap(byLabelEnd, p.label, p.endMs)
+          pushMap(byLabelExcl, p.label, p.exclusiveMs)
         }
-        for (const k of Object.keys(frameSum)) byBucket[k].push(frameSum[k])
+        for (const k of Object.keys(frameSum)) {
+          byBucket[k].push(frameSum[k])
+          byBucketEndDelta[k].push(frameEndDelta[k])
+        }
       }
       const perPass = Array.from(byLabelAttr.keys()).map(label => ({
         label,
         bucket: classifyPassBucket(label),
         attributed_p50_ms: summarizeStats(byLabelAttr.get(label)).p50,
+        end_delta_p50_ms: summarizeStats(byLabelEndDelta.get(label) || []).p50,
+        exclusive_p50_ms: summarizeStats(byLabelExcl.get(label) || []).p50,
+        begin_p50_ms: summarizeStats(byLabelBegin.get(label) || []).p50,
+        end_p50_ms: summarizeStats(byLabelEnd.get(label) || []).p50,
         raw_p50_ms: summarizeStats(byLabelRaw.get(label)).p50,
-      })).sort((a, b) => (b.attributed_p50_ms ?? 0) - (a.attributed_p50_ms ?? 0))
+      })).sort((a, b) => (b.end_delta_p50_ms ?? 0) - (a.end_delta_p50_ms ?? 0))
       sweepSummary = {
         samples: raw.sweepSamples.length,
         union_gpu_p50_ms: summarizeStats(unionMsArr).p50,
@@ -1136,11 +1162,15 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         buckets_attributed_p50_ms: Object.fromEntries(
           Object.entries(byBucket).map(([k, arr]) => [k, summarizeStats(arr).p50])
         ),
+        buckets_end_delta_p50_ms: Object.fromEntries(
+          Object.entries(byBucketEndDelta).map(([k, arr]) => [k, summarizeStats(arr).p50])
+        ),
         per_pass: perPass,
       }
     }
 
-    const cloudStageMs = sweepSummary?.buckets_attributed_p50_ms?.clouds
+    const cloudStageMs = sweepSummary?.buckets_end_delta_p50_ms?.clouds
+      ?? sweepSummary?.buckets_attributed_p50_ms?.clouds
       ?? raw.rawStages['volumetric cloud shadows and sky dome']
       ?? raw.rawStages['volumetric inject']
       ?? volInjectStats.p50
@@ -1212,14 +1242,14 @@ async function runSceneInBrowser(browser, serverUrl, cfg, opts) {
         total_gpu_ms: totalGpuStats.p50,
         total_gpu_p95_ms: totalGpuStats.p95,
         total_gpu_p99_ms: totalGpuStats.p99,
-        depth: sweepSummary?.buckets_attributed_p50_ms?.depth ?? depthStats.p50,
-        forward: sweepSummary?.buckets_attributed_p50_ms?.forward ?? forwardStats.p50,
+        depth: sweepSummary?.buckets_end_delta_p50_ms?.depth ?? depthStats.p50,
+        forward: sweepSummary?.buckets_end_delta_p50_ms?.forward ?? forwardStats.p50,
         clouds: cloudStageMs != null ? Math.round(cloudStageMs * 1000) / 1000 : null,
-        compose: sweepSummary?.buckets_attributed_p50_ms?.compose ?? reconstructStats.p50 ?? atmosphereStats.p50,
-        post: sweepSummary?.buckets_attributed_p50_ms?.post ?? postStats.p50,
-        shadows: sweepSummary?.buckets_attributed_p50_ms?.shadows ?? shadowNearStats.p50,
-        gi: sweepSummary?.buckets_attributed_p50_ms?.gi ?? giStats.p50,
-        attribution_mode: sweepSummary ? 'sweep-line-tbdr' : 'raw-pass-interval',
+        compose: sweepSummary?.buckets_end_delta_p50_ms?.compose ?? reconstructStats.p50 ?? atmosphereStats.p50,
+        post: sweepSummary?.buckets_end_delta_p50_ms?.post ?? postStats.p50,
+        shadows: sweepSummary?.buckets_end_delta_p50_ms?.shadows ?? shadowNearStats.p50,
+        gi: sweepSummary?.buckets_end_delta_p50_ms?.gi ?? giStats.p50,
+        attribution_mode: sweepSummary ? 'sweep-line-end-delta' : 'raw-pass-interval',
         ...(sweepSummary ? { sweep_line: sweepSummary } : {}),
         breakdown: {
           culling: cullingStats,
