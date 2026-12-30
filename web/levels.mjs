@@ -24,7 +24,7 @@ export async function readFoundation(files,prefix,read){
 // Keep only the bytes already paid for by a completed visit. The active
 // foundation belongs to the worker. Charge its extra metadata and at most
 // two outgoing packages. A small view must never pin a larger backing store.
-const maxLevelBytes=152*1024*1024
+const maxLevelBytes=168*1024*1024
 const whole=b=>b instanceof Uint8Array && b.byteLength>0 && b.buffer instanceof ArrayBuffer &&
   !b.buffer.resizable && b.byteLength===b.buffer.byteLength
 class LevelBytes {

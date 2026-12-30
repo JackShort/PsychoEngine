@@ -134,6 +134,10 @@ test('detached or oversized backing stores miss safely and cancellation skips fa
 })
 
 test('two cold slots charge actual bytes and active metadata, eviction drops the oldest',async()=>{
+  // Production opts in on high-memory desktops only. A caller can reduce
+  // this budget, never raise it by requesting a larger private cache.
+  assert.equal(fixture().levels.bundles.limit,168*1024*1024)
+  assert.equal(fixture({limit:Infinity}).levels.bundles.limit,168*1024*1024)
   const {visit}=fixture({ids:'abcd'})
   for(const id of ['b','c','d'])assert(!await visit(id))
   assert(!await visit('a'))
