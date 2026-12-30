@@ -131,6 +131,10 @@ def build(root, database, output, threaded, compiler):
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)
+        # player.js imports this sibling directly, even for a headless
+        # display-policy test that never opens a video.
+        video = pending / "video.mjs"
+        shutil.copyfile(root / "web/video.mjs", video)
         # Compile the bootstrap before configuring an atomics-only toolchain.
         # The transfer module has to run even when shared memory is unavailable.
         from transfer import build as build_transfer
@@ -154,12 +158,12 @@ def build(root, database, output, threaded, compiler):
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
         if link:
             link.verify_player(wasm)
+        files = [decoder, wasm, video, adapter]
         if os.name == "nt":
-            windows_build.publish([decoder, wasm, adapter], output)
+            windows_build.publish(files, output)
             return windows_build.private_copy(output / wasm.name)
-        os.replace(decoder, output / decoder.name)
-        os.replace(wasm, output / wasm.name)
-        os.replace(adapter, output / adapter.name)
+        for file in files:
+            os.replace(file, output / file.name)
         # The analyzer holds exactly the inode we installed. Later builds can
         # publish immediately, even while Brotli is still reading this build.
         return (output / wasm.name).open("rb")

@@ -440,7 +440,8 @@ class WasmCheckout(unittest.TestCase):
         for name in ["wasm_profile.py", "release_env.py", "wasm_threads.ll"]:
             (self.base / "scripts" / name).write_text("")
         (self.base / "targets/player-web/package.blood").write_text('Package { name: "player-web", deps: [] }')
-        (self.base / "web/player.mjs").write_text("adapter")
+        (self.base / "web/player.mjs").write_text("import './video.mjs'")
+        (self.base / "web/video.mjs").write_text("export const video = true")
         self.compiler = self.base / "compiler.py"
         self.compiler.write_text("""
 from pathlib import Path
@@ -548,6 +549,7 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         for name in ("first", "second"):
             self.assertEqual((self.base / name / "player_bg.wasm").read_text().split()[0], name)
             self.assertEqual((self.base / name / "transfer.wasm").read_text(), "reader-" + name)
+            self.assertEqual((self.base / name / "video.mjs").read_bytes(), (self.base / "web/video.mjs").read_bytes())
         # Each is marked with what it was compiled from, also when that was edited meanwhile
         marks = [player_sources.read(self.base / name / "player_bg.wasm", player_sources.WEB_PLAYER) for name in ("first", "second")]
         self.assertTrue(all(marks) and marks[0] != marks[1])
