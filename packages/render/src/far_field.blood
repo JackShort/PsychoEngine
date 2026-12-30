@@ -328,6 +328,7 @@ pub struct FarField {
     hlod_mesh_ranges: Vec<FarHlodDrawRange> = []
     hlod_imp_ranges: Vec<FarHlodDrawRange> = []
     hlod_asset_seq: u64 = 0u64
+    evicted_hlod_dirty: bool = false
     gpu: Option<FarFieldGpu>
     pipes: Option<FarFieldPipelines>
     signature: u64
@@ -421,6 +422,9 @@ pub fn FarField.invalidate(mut f: FarField) {
     f.hlod_proxy_box_fallbacks = 0u64
     f.hlod_mesh_ranges.clear()
     f.hlod_imp_ranges.clear()
+    if !f.hlod_meshes.is_empty() || !f.hlod_impostors.is_empty() || !f.hlod_meshes_gpu.is_empty() || !f.hlod_impostors_gpu.is_empty() {
+        f.evicted_hlod_dirty = true
+    }
     f.model_visuals = 0u64
     f.ground_verts = 0u64
     f.ground_tris = 0u64
@@ -706,6 +710,110 @@ pub fn FarField.retire_hlod_gpu(mut f: FarField, mut k: Keeper) {
         g.hlod_imp_instances_cap = 0u64
         f.gpu = .Some(move g)
     }
+}
+
+/// Returns deduplicated cooked HLOD `.vmd1` / `.imp` asset keys referenced by currently
+/// installed cell packs that are not yet attached on `FarField`.
+pub fn FarField.wanted_hlod_assets(f: FarField) -> Vec<str> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    let out = Vec.new<str>()
+    for i in 0u64..f.packs.len() {
+        let .Some(pack) = f.packs.val_at_view(i) else { continue }
+        for ci in 0u64..pack.hlod.len() {
+            let c: view FarHlodCluster = pack.hlod[ci]
+            if c.hlod1_asset is .Some(mk) && !mk.is_empty() && !f.hlod_meshes.contains(mk) && !seen.contains(mk) {
+                let _ = seen.insert(mk.clone(), true)
+                out.push(mk.clone())
+            }
+            if c.impostor_asset is .Some(ik) && !ik.is_empty() && !f.hlod_impostors.contains(ik) && !seen.contains(ik) {
+                let _ = seen.insert(ik.clone(), true)
+                out.push(ik.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Attaches a cooked HLOD asset (`.vmd1` QEM mesh or `.imp` octahedral impostor) by extension/magic.
+pub fn FarField.attach_hlod_asset(mut f: FarField, asset_key: str, bytes: [u8]) -> Result<(), str> {
+    if asset_key.is_empty() { return .Err("hlod asset key cannot be empty") }
+    let is_imp = asset_key.ends_with(".imp")
+        || (bytes.len() >= 4u64 && art.read_u32_le(bytes, 0u64) == FAR_IMP_MAGIC)
+    if is_imp {
+        f.attach_impostor_imp(asset_key, bytes)
+    } else {
+        f.attach_hlod_mesh(asset_key, bytes)
+    }
+}
+
+/// Detaches one cooked HLOD mesh or octahedral impostor asset by key and retires its GPU leases.
+pub fn FarField.detach_hlod_asset(mut f: FarField, mut k: Keeper, asset_key: str) -> bool {
+    let removed = false
+    if f.hlod_meshes.remove(asset_key) is .Some(_) { removed = true }
+    if f.hlod_meshes_gpu.remove(asset_key) is .Some(mg) {
+        k.release_buffer(.Geometry, mg.vb)
+        k.release_buffer(.Geometry, mg.ib)
+        removed = true
+    }
+    if f.hlod_impostors.remove(asset_key) is .Some(_) { removed = true }
+    if f.hlod_impostors_gpu.remove(asset_key) is .Some(ig) {
+        k.let_go([ig.bind_group.lease, ig.albedo_view.lease, ig.normal_view.lease])
+        k.release(.Rest, ig.albedo_tex)
+        k.release(.Rest, ig.normal_tex)
+        removed = true
+    }
+    if removed && f.hlod_meshes.is_empty() && f.hlod_impostors.is_empty() {
+        f.retire_hlod_gpu(mut k)
+        f.hlod_mesh_ranges.clear()
+        f.hlod_imp_ranges.clear()
+    }
+    removed
+}
+
+/// Detaches and retires GPU resources for any cooked HLOD meshes/impostors no longer referenced
+/// by any resident cell pack in `f.packs` (0 leaked GPU leases on cell eviction).
+pub fn FarField.prune_unused_hlod_assets(mut f: FarField, mut k: Keeper) -> u64 {
+    f.evicted_hlod_dirty = false
+    if f.hlod_meshes.is_empty() && f.hlod_impostors.is_empty()
+        && f.hlod_meshes_gpu.is_empty() && f.hlod_impostors_gpu.is_empty()
+    {
+        return 0u64
+    }
+    let keep = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..f.packs.len() {
+        let .Some(pack) = f.packs.val_at_view(i) else { continue }
+        for ci in 0u64..pack.hlod.len() {
+            let c: view FarHlodCluster = pack.hlod[ci]
+            if c.hlod1_asset is .Some(mk) && !mk.is_empty() { let _ = keep.insert(mk.clone(), true) }
+            if c.impostor_asset is .Some(ik) && !ik.is_empty() { let _ = keep.insert(ik.clone(), true) }
+        }
+    }
+    let drop_keys = Vec.new<str>()
+    for i in 0u64..f.hlod_meshes.len() {
+        if f.hlod_meshes.key_at(i) is .Some(key) && !keep.contains(key) {
+            drop_keys.push(key.to_owned())
+        }
+    }
+    for i in 0u64..f.hlod_impostors.len() {
+        if f.hlod_impostors.key_at(i) is .Some(key) && !keep.contains(key) {
+            drop_keys.push(key.to_owned())
+        }
+    }
+    let detached: u64 = 0u64
+    for i in 0u64..drop_keys.len() {
+        if f.detach_hlod_asset(mut k, drop_keys[i]) { detached += 1u64 }
+    }
+    detached
+}
+
+/// Clears all attached cooked HLOD CPU payloads & GPU buffers/textures/pipelines cleanly.
+pub fn FarField.clear_hlod_assets(mut f: FarField, mut k: Keeper) {
+    f.retire_hlod_gpu(mut k)
+    f.hlod_meshes = pe_codec.SortedMap.new<CookedHlodMeshPayload>()
+    f.hlod_impostors = pe_codec.SortedMap.new<CookedImpostorPayload>()
+    f.hlod_mesh_ranges.clear()
+    f.hlod_imp_ranges.clear()
+    f.evicted_hlod_dirty = false
 }
 
 /// Returns cloned `FarHlodCluster` metadata installed for `cell` (including cooked PCG HLOD
@@ -1727,6 +1835,9 @@ pub fn FarField.cell_wants_from(
         }
     }
     for i in 0u64..drop_packs.len() { let _ = f.packs.remove(drop_packs[i]) }
+    if !drop_packs.is_empty() && (!f.hlod_meshes.is_empty() || !f.hlod_impostors.is_empty()) {
+        f.evicted_hlod_dirty = true
+    }
 
     let page_paths = Vec.new<str>()
     for i in 0u64..pages.len() {
@@ -1756,6 +1867,7 @@ pub fn FarField.cell_wants_from(
         }
     }
 
+    let hlod_paths = f.wanted_hlod_assets()
     f.wanting = .Some(!page_paths.is_empty() || !cell_paths.is_empty() || !manifest_paths.is_empty() || !bundle_paths.is_empty())
     let jw = std.json.Writer.new()
     jw.begin_object()
@@ -1775,6 +1887,10 @@ pub fn FarField.cell_wants_from(
     jw.key("bundles")
     jw.begin_array()
     for i in 0u64..bundle_paths.len() { jw.str(bundle_paths[i]) }
+    jw.end_array()
+    jw.key("hlodAssets")
+    jw.begin_array()
+    for i in 0u64..hlod_paths.len() { jw.str(hlod_paths[i]) }
     jw.end_array()
     jw.key("stats")
     jw.begin_object()
@@ -3303,6 +3419,9 @@ priv fn FarField.prepare_stream(
     }
 
     // 2. Assemble instanced batches: live static visuals, moving actors, cooked HLOD meshes/impostors, and far stand-ins.
+    if f.evicted_hlod_dirty {
+        let _ = f.prune_unused_hlod_assets(mut k)
+    }
     if !f.hlod_meshes.is_empty() {
         f.sync_hlod_meshes_gpu(mut k)?
     }
@@ -3990,6 +4109,31 @@ pub fn Painter.far_field_attach_impostor_imp(mut t: Painter, asset_key: str, imp
     t.extras.far_field.attach_impostor_imp(asset_key, imp_bytes)
 }
 
+/// Attaches a cooked HLOD `.vmd1` mesh or `.imp` octahedral impostor by extension/magic to `Painter`'s `FarField`.
+pub fn Painter.far_field_attach_hlod_asset(mut t: Painter, asset_key: str, bytes: [u8]) -> Result<(), str> {
+    t.extras.far_field.attach_hlod_asset(asset_key, bytes)
+}
+
+/// Returns missing cooked HLOD `.vmd1`/`.imp` asset paths needed by currently resident streamed cells.
+pub fn Painter.far_field_wanted_hlod_assets(t: Painter) -> Vec<str> {
+    t.extras.far_field.wanted_hlod_assets()
+}
+
+/// Detaches one cooked HLOD asset from `Painter`'s `FarField` and retires its GPU resources.
+pub fn Painter.far_field_detach_hlod_asset(mut t: Painter, mut k: Keeper, asset_key: str) -> bool {
+    t.extras.far_field.detach_hlod_asset(mut k, asset_key)
+}
+
+/// Detaches and retires GPU resources for HLOD assets no longer referenced by resident cells.
+pub fn Painter.far_field_prune_hlod_assets(mut t: Painter, mut k: Keeper) -> u64 {
+    t.extras.far_field.prune_unused_hlod_assets(mut k)
+}
+
+/// Clears all attached cooked HLOD CPU & GPU resources on `Painter`'s `FarField`.
+pub fn Painter.far_field_clear_hlod_assets(mut t: Painter, mut k: Keeper) {
+    t.extras.far_field.clear_hlod_assets(mut k)
+}
+
 /// Installs streamed cell data (`stream/pages`, `manifests`, `bundles`, `cells`) on `Painter`.
 pub fn Painter.far_field_install(mut t: Painter, text: str) -> Result<(), str> {
     t.extras.far_field.install_data(text)
@@ -4229,5 +4373,67 @@ test "w12c5 FarField cooked HLOD .vmd1 mesh & .imp octahedral impostor shaders, 
     let f_ret = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
     let _ = k.dev.complete_fence(f_ret)
     assert k.dev.leases.live_count() < before_ret
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+test "w12d2 FarField wanted_hlod_assets, attach_hlod_asset, and eviction prune retire GPU leases with 0 leaks" {
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(10i32, 0i32, 4i32) })
+    cfg.far.cells = 8u32
+    cfg.far.standins = 64u32
+
+    let pack_json = r##"{"cell":[2,0,0],"name":"far_cluster","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"roots":{},"entities":0,"visuals":[],"hlod":{"clusters":[{"boundsMin":[-4,0,-4],"boundsMax":[4,8,4],"dominantColor":"#cc3322","roughness":0.55,"metallic":0.1,"hlod1Asset":"hlod/demo/spire.vmd1","hlod1Triangles":4,"impostorAsset":"hlod/demo/spire.imp","impostorCardCount":3,"octahedralGridSize":4}]}}"##
+    let ff = FarField.new()
+    assert ff.install_data(pack_json) is .Ok(_)
+
+    // 1. Installed cell pack advertises both missing cooked HLOD assets in `wanted_hlod_assets` & `cell_wants_from` JSON.
+    let wanted0 = ff.wanted_hlod_assets()
+    assert wanted0.len() == 2u64
+    let w_json = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], [[0.0f32, 5.0f32, 0.0f32]])
+    assert w_json.contains("\"hlodAssets\":[\"hlod/demo/spire.vmd1\",\"hlod/demo/spire.imp\"]")
+
+    // 2. Attach both via `attach_hlod_asset` dispatcher -> `wanted_hlod_assets` drops to 0.
+    let vs = Vec.new<art.ModelVertex>()
+    vs.push(art.ModelVertex { pos: [0.0f32, 8.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.5f32, 1.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [-4.0f32, 0.0f32, -4.0f32], normal: [-90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    vs.push(art.ModelVertex { pos: [4.0f32, 0.0f32, -4.0f32], normal: [90i8, 90i8, -90i8, 0i8], color: [220u8, 40u8, 30u8, 255u8], joints: [0u16; 4], uv: [1.0f32, 0.0f32], weights: [255u8, 0u8, 0u8, 0u8], tangent: [0i8; 4] })
+    let model = art.Model.none()
+    model.pieces.push(art.Piece {
+        first: 0u32, count: 3u32, min: [-4.0f32, 0.0f32, -4.0f32], max: [4.0f32, 8.0f32, 0.0f32]
+        material: art.Finish { color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], roughness: 0.55f32, metallic: 0.1f32, average: [0.8f32, 0.2f32, 0.15f32] }
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices = move vs
+    stream.indices = [0u32, 1u32, 2u32]
+    let vmd = art.ModelFile.write(art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] })
+
+    let imp = Vec.new<u8>()
+    far_push_u32_le(mut imp, FAR_IMP_MAGIC)
+    far_push_u32_le(mut imp, 8u32); far_push_u32_le(mut imp, 8u32); far_push_u32_le(mut imp, 2u32); far_push_u32_le(mut imp, 0u32)
+    for _ in 0u64..64u64 { imp.push(30u8); imp.push(210u8); imp.push(70u8); imp.push(255u8) }
+
+    assert ff.attach_hlod_asset("hlod/demo/spire.vmd1", vmd.view_of()) is .Ok(_)
+    assert ff.attach_hlod_asset("hlod/demo/spire.imp", imp.view_of()) is .Ok(_)
+    assert ff.wanted_hlod_assets().is_empty()
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let poses = world.Poses.new()
+    let prep0: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.zero()], pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert prep0 is .Some(_)
+    assert ff.cooked_hlod_mesh_draws_count() == 1u64 && ff.hlod_proxy_box_fallbacks_count() == 0u64
+    let leases_with_hlod = k.dev.leases.live_count()
+
+    // 3. Camera moves far away (cell [8,0,0]) -> `cell_wants_from` evicts `c2_0_0`, and next `prepare_cells`
+    //    automatically prunes & retires all unreferenced HLOD GPU buffers/textures with 0 leaks!
+    let _ = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), [world.CellCoord.new(8i32, 0i32, 0i32)], [[512.0f32, 5.0f32, 0.0f32]])
+    assert ff.packs_loaded() == 0u64
+    let prep1: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), [world.CellCoord.new(8i32, 0i32, 0i32)], pe_math.Vec3.new(512.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert prep1 is .Some(_)
+    let f_evict = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = k.dev.complete_fence(f_evict)
+    assert ff.attached_hlod_meshes() == 0u64 && ff.attached_impostor_atlases() == 0u64
+    assert k.dev.leases.live_count() < leases_with_hlod
     assert k.dev.leases.retired_count() == 0u64
 }

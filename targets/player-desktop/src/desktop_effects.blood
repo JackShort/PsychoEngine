@@ -101,6 +101,22 @@ fn DesktopEffects.has_destruction(project: world.Project) -> bool {
     active
 }
 
+fn DesktopEffects.has_pcg_recipes(project: world.Project) -> bool {
+    let active = false
+    // #if pe-pcg
+    let recs = project.scene.recipes
+    for i in 0u64..recs.len() {
+        let .Some(k) = recs.key_at(i) else { continue }
+        let .Some(r) = recs.val_at_view(i) else { continue }
+        if pcg_recipe_is_scatter_candidate(k, r) {
+            active = true
+            break
+        }
+    }
+    // #endif pe-pcg
+    active
+}
+
 fn DesktopEffects.precompile(
     mut fx: DesktopEffects, mut k: pe_render.Keeper, painter: pe_render.Painter,
     picture: pe_render.Picture, destruction: bool,
@@ -212,8 +228,8 @@ fn DesktopEffects.prepare(
     if project is .Some(proj) {
         let _ = e.sync_project_pcg(proj, .Some(picture.terrain))?
     }
-    if e.pcg.has_pending() {
-        e.pcg.prepare(mut k.dev)?
+    if e.pcg.has_pending() || e.pcg.has_gpu() {
+        e.pcg.prepare(mut k.dev, .Some(painter.plugin_frame_layout()))?
     }
     if e.pcg.active { e.active = true }
     // #endif pe-pcg
@@ -225,7 +241,7 @@ fn DesktopEffects.encode(
     mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
     // #if pe-pcg
-    e.pcg.encode(stage, mut enc)
+    e.pcg.encode(stage, mut enc, .Some(ctx.pass_ctx), .Some(ctx.frame_group), ctx.path_shown)
     // #endif pe-pcg
     // #if pe-terrain
     e.terrain.encode(stage, ctx.pass_ctx, mut enc, ctx.path_shown)
@@ -538,7 +554,10 @@ priv fn desktop_sync_recipes_pcg(
     water_y: f32,
 ) -> Result<u64, str> {
     if recipes.is_empty() {
-        last_digest = ""
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
         return .Ok(0u64)
     }
     let matched_keys = Vec.new<str>()
@@ -561,7 +580,10 @@ priv fn desktop_sync_recipes_pcg(
         matched_raws.push(move rs)
     }
     if matched_keys.is_empty() {
-        last_digest = ""
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
         return .Ok(0u64)
     }
     let digest = h.finish_hex()
@@ -1003,3 +1025,99 @@ test "w12c5 Metal GPU: FarField renders real cooked .vmd1 HLOD mesh and .imp oct
         assert k.dev.leases.retired_count() == 0u64
     }
 }
+
+// #if pe-pcg
+test "w12d2 Metal GPU: DesktopEffects live PCG recipe auto-queues compute scatter AND renders visible .Opaque indirect pixel delta with 0 errors and 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let (w, h) = (160u32, 96u32)
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let game = world.Game.default("w12d2_pcg_draw", "W12D2 Live PCG Draw")
+        let void_g = world.Terrain.default()
+        void_g.form = .Void
+        void_g.water = .Dry
+        game.terrain = .Some(move void_g)
+        game.environment.vegetation = 0.0f32
+        game.environment.clouds = 0.0f32
+        game.environment.fog = 0.0f32
+        game.environment.sun = [0.4f32, 0.8f32, 0.45f32]
+        game.environment.sun_strength = 3.2f32
+        let proj = world.Project.new(move game, world.SceneData.new("main"))
+
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 9.0f32, 18.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        pic.lens.near = 0.25f32
+        pic.lens.far = 200.0f32
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("w12d2 pcg Painter.open", why, ""); return }
+        }
+
+        // 1. Baseline with NO PCG scatter recipes: 0 PCG GPU allocations, 0 dispatches, 0 draws!
+        let fx = DesktopEffects {}
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg baseline draw", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg baseline exec", why, ""); return }
+        assert !fx.pcg.has_gpu() && !fx.pcg.has_draw_gpu() && fx.pcg.dispatched_count == 0u64 && fx.pcg.draws_encoded == 0u64
+        let px_empty = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg baseline readback", why, ""); return }
+        }
+
+        // 2. Insert a live `pcg.monoliths` scatter recipe -> auto-queues, runs `.PreCompute`, AND draws `.Opaque` via `draw_indexed_indirect`!
+        let _ = proj.scene.recipes.insert("pcg.monoliths",
+            r##"{"seed":314,"bounds":[-10,-10,10,10],"gridNx":8,"gridNz":8,"density":0.95,"scaleRange":[1.1,1.6],"meshId":3,"materialId":0}"##)
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg live draw 1", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg live exec 1", why, ""); return }
+        assert fx.pcg.has_gpu() && fx.pcg.has_draw_gpu()
+        assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 1u64
+        let px_pcg1 = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg readback 1", why, ""); return }
+        }
+        let diff_pcg = w12c5_mean_diff(px_empty.view_of(), px_pcg1.view_of())
+        std.sys.Stdio.eprintln("[W12D2-METAL-PCG-DRAW] dispatched=${fx.pcg.dispatched_count} draws=${fx.pcg.draws_encoded} diff_pcg=${diff_pcg}")
+        assert diff_pcg > 2.0f32
+
+        // 3. Steady frame 2 (unchanged recipe): compute does NOT re-dispatch, `.Opaque` STILL renders the scattered props!
+        if fx.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }, 1.0f32, .None, .Some(proj)) is .Err(why) {
+            std.test.assert_eq("w12d2 pcg live draw 2", why, ""); return
+        }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg live exec 2", why, ""); return }
+        assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 2u64
+        let px_pcg2 = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("w12d2 pcg readback 2", why, ""); return }
+        }
+        let diff_pcg2 = w12c5_mean_diff(px_empty.view_of(), px_pcg2.view_of())
+        assert diff_pcg2 > 2.0f32
+
+        // 4. Clean teardown -> 0 Metal validation errors & 0 leaked GPU leases!
+        fx.retire_all(mut k.dev)
+        painter.give_back(mut k)
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+        if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg teardown exec", why, ""); return }
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+        hear_from_card(b.wgpu_ctx, mut k)
+        if !k.dev.stream.cmds.is_empty() {
+            if w12c5_exec_check(b.wgpu_ctx, mut k) is .Err(why) { std.test.assert_eq("w12d2 pcg teardown drain", why, ""); return }
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, 0u64, 5000u32)
+            hear_from_card(b.wgpu_ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+// #endif pe-pcg

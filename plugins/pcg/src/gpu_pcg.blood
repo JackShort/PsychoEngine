@@ -1073,6 +1073,301 @@ pub fn GpuPcgDevicePipeline.retire_all(pipe: GpuPcgDevicePipeline, mut d: pe_gpu
     let _ = d.retire_resource(pipe.instances_buf.lease)
 }
 
+// ============================================================================
+// Live `.Opaque` Instanced Indirect Render Pass (`WGSL_PCG_SCATTER_DRAW`)
+// ============================================================================
+
+/// Portable WebGPU instanced `.Opaque` render shader reading `cam_u.clip` / `cam_u.eye` /
+/// `cam_u.sun` from `plugin_frame_layout()` at `@group(0) @binding(0)` and compacted 64-byte
+/// `GpuPcgInstance` transforms at `@group(1) @binding(0)` via `DrawIndexedIndirect`.
+pub const WGSL_PCG_SCATTER_DRAW: str = r#"struct PcgFrameUniform {
+    clip: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    inv_clip: mat4x4<f32>,
+    sun_near: mat4x4<f32>,
+    sun_far: mat4x4<f32>,
+    eye: vec4f,
+    view_dir: vec4f,
+    sun: vec4f,
+}
+
+struct GpuPcgInstance {
+    pos_scale: vec4f,
+    rot_quat: vec4f,
+    normal_mask: vec4f,
+    ids: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> cam_u: PcgFrameUniform;
+@group(1) @binding(0) var<storage, read> pcg_instances: array<GpuPcgInstance>;
+
+struct PcgDrawVertIn {
+    @location(0) pos: vec3f,
+    @location(1) norm: vec3f,
+}
+
+struct PcgDrawVertOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) world_norm: vec3f,
+    @location(2) albedo: vec3f,
+}
+
+fn pcg_draw_quat_rot(q: vec4f, v: vec3f) -> vec3f {
+    let t_vec = 2.0 * cross(q.xyz, v);
+    return v + q.w * t_vec + cross(q.xyz, t_vec);
+}
+
+fn pcg_draw_hash(v_in: u32) -> f32 {
+    let s0 = v_in * 747796405u + 2891336453u;
+    let w0 = ((s0 >> ((s0 >> 28u) + 4u)) ^ s0) * 277803737u;
+    let h0 = (w0 >> 22u) ^ w0;
+    return f32(h0 & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+@vertex fn vs_pcg_draw(
+    v: PcgDrawVertIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> PcgDrawVertOut {
+    let inst = pcg_instances[inst_idx];
+    let q = inst.rot_quat;
+    let local_p = v.pos * max(inst.pos_scale.w, 0.05);
+    let world_pos = inst.pos_scale.xyz + pcg_draw_quat_rot(q, local_p);
+    let rn = pcg_draw_quat_rot(q, v.norm);
+    let rn_len = sqrt(max(dot(rn, rn), 1.0e-8));
+    let world_n = rn * (1.0 / rn_len);
+
+    var palette = array<vec3f, 6>(
+        vec3f(0.18, 0.52, 0.22),
+        vec3f(0.58, 0.44, 0.28),
+        vec3f(0.46, 0.48, 0.52),
+        vec3f(0.72, 0.34, 0.16),
+        vec3f(0.24, 0.42, 0.32),
+        vec3f(0.64, 0.56, 0.36),
+    );
+    let p_idx = (inst.ids.z + inst.ids.w) % 6u;
+    let shade_var = 0.80 + 0.38 * pcg_draw_hash(inst.ids.y ^ (inst.ids.x * 131u));
+    let vert_grad = 0.72 + 0.36 * clamp(v.pos.y * 0.45, 0.0, 1.0);
+    let base_rgb = palette[p_idx] * shade_var * vert_grad;
+
+    var out: PcgDrawVertOut;
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_norm = world_n;
+    out.albedo = base_rgb;
+    return out;
+}
+
+@fragment fn fs_pcg_draw(in: PcgDrawVertOut) -> @location(0) vec4f {
+    let n_len = sqrt(max(dot(in.world_norm, in.world_norm), 1.0e-8));
+    let n_vec = in.world_norm * (1.0 / n_len);
+    let sun_raw = cam_u.sun.xyz;
+    let sun_l2 = dot(sun_raw, sun_raw);
+    var sun_dir = vec3f(0.38, 0.82, 0.43);
+    if (sun_l2 > 1.0e-5) {
+        sun_dir = sun_raw * inverseSqrt(sun_l2);
+    }
+    let sun_str = select(2.6, clamp(cam_u.sun.w, 0.6, 8.0), cam_u.sun.w > 0.05);
+    let ndotl = max(dot(n_vec, sun_dir), 0.0);
+
+    let to_eye = cam_u.eye.xyz - in.world_pos;
+    let eye_l2 = dot(to_eye, to_eye);
+    let view_vec = select(vec3f(0.0, 0.0, 1.0), to_eye * inverseSqrt(eye_l2), eye_l2 > 1.0e-6);
+    let h_raw = sun_dir + view_vec;
+    let h_l2 = dot(h_raw, h_raw);
+    let half_vec = select(n_vec, h_raw * inverseSqrt(h_l2), h_l2 > 1.0e-6);
+    let ndoth = max(dot(n_vec, half_vec), 0.0);
+    let spec_term = pow(ndoth, 28.0) * 0.14 * ndotl * sun_str;
+
+    let hemi = clamp(n_vec.y * 0.5 + 0.5, 0.0, 1.0);
+    let sky_amb = mix(vec3f(0.14, 0.13, 0.11), vec3f(0.32, 0.39, 0.48), hemi);
+    let lit_rgb = in.albedo * (sky_amb + vec3f(ndotl * sun_str * 0.85)) + vec3f(spec_term);
+    return vec4f(lit_rgb, 1.0);
+}
+"#
+
+/// Static structural contract check for `WGSL_PCG_SCATTER_DRAW`.
+pub fn validate_pcg_draw_wgsl_contract(src: str) -> bool {
+    src.contains("struct PcgFrameUniform")
+        && src.contains("cam_u.clip")
+        && src.contains("@group(0) @binding(0)")
+        && src.contains("@group(1) @binding(0)")
+        && src.contains("fn vs_pcg_draw(")
+        && src.contains("fn fs_pcg_draw(")
+}
+
+priv const PCG_PROP_INDICES: [u16; 36] = [
+     0u16,  1u16,  2u16,   0u16,  2u16,  3u16,
+     4u16,  5u16,  6u16,   4u16,  6u16,  7u16,
+     8u16,  9u16, 10u16,   8u16, 10u16, 11u16,
+    12u16, 13u16, 14u16,  12u16, 14u16, 15u16,
+    16u16, 17u16, 18u16,  16u16, 18u16, 19u16,
+    20u16, 21u16, 22u16,  20u16, 22u16, 23u16,
+]
+
+priv fn pcg_push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+    out.push(((bits >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn pcg_push_vert(mut out: Vec<u8>, p: [f32; 3], n: [f32; 3]) {
+    pcg_push_f32_le(mut out, p[0u64]); pcg_push_f32_le(mut out, p[1u64]); pcg_push_f32_le(mut out, p[2u64])
+    pcg_push_f32_le(mut out, n[0u64]); pcg_push_f32_le(mut out, n[1u64]); pcg_push_f32_le(mut out, n[2u64])
+}
+
+/// Builds a 24-vertex (576 B) tapered 3D monolith/boulder prop mesh standing `y in [0.0, 2.2]`.
+priv fn pcg_build_prop_vb_bytes() -> Vec<u8> {
+    let b = 0.68f32
+    let t = 0.42f32
+    let h = 2.20f32
+    let out = Vec.with_capacity<u8>(24u64 * 24u64)
+    let sn_x = 0.993f32
+    let sn_y = 0.117f32
+    // +Z front face
+    pcg_push_vert(mut out, [-b, 0.0f32,  b], [0.0f32, sn_y,  sn_x])
+    pcg_push_vert(mut out, [ b, 0.0f32,  b], [0.0f32, sn_y,  sn_x])
+    pcg_push_vert(mut out, [ t, h,       t], [0.0f32, sn_y,  sn_x])
+    pcg_push_vert(mut out, [-t, h,       t], [0.0f32, sn_y,  sn_x])
+    // -Z back face
+    pcg_push_vert(mut out, [ b, 0.0f32, -b], [0.0f32, sn_y, -sn_x])
+    pcg_push_vert(mut out, [-b, 0.0f32, -b], [0.0f32, sn_y, -sn_x])
+    pcg_push_vert(mut out, [-t, h,      -t], [0.0f32, sn_y, -sn_x])
+    pcg_push_vert(mut out, [ t, h,      -t], [0.0f32, sn_y, -sn_x])
+    // +X right face
+    pcg_push_vert(mut out, [ b, 0.0f32,  b], [ sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [ b, 0.0f32, -b], [ sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [ t, h,      -t], [ sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [ t, h,       t], [ sn_x, sn_y, 0.0f32])
+    // -X left face
+    pcg_push_vert(mut out, [-b, 0.0f32, -b], [-sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [-b, 0.0f32,  b], [-sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [-t, h,       t], [-sn_x, sn_y, 0.0f32])
+    pcg_push_vert(mut out, [-t, h,      -t], [-sn_x, sn_y, 0.0f32])
+    // +Y top cap
+    pcg_push_vert(mut out, [-t, h,       t], [0.0f32, 1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [ t, h,       t], [0.0f32, 1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [ t, h,      -t], [0.0f32, 1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [-t, h,      -t], [0.0f32, 1.0f32, 0.0f32])
+    // -Y bottom cap
+    pcg_push_vert(mut out, [-b, 0.0f32, -b], [0.0f32, -1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [ b, 0.0f32, -b], [0.0f32, -1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [ b, 0.0f32,  b], [0.0f32, -1.0f32, 0.0f32])
+    pcg_push_vert(mut out, [-b, 0.0f32,  b], [0.0f32, -1.0f32, 0.0f32])
+    out
+}
+
+/// GPU `.Opaque` instanced indirect render resources owned by `PcgScatterPresentation`.
+pub struct GpuPcgDrawResources {
+    pub draw_bgl: pe_gpu_abi.BindGroupLayout
+    pub draw_pipe_layout: pe_gpu_abi.PipelineLayout
+    pub draw_shader: pe_gpu_abi.ShaderModule
+    pub draw_pipe: pe_gpu_abi.RenderPipeline
+    pub draw_bg: pe_gpu_abi.BindGroup
+    pub vb: pe_gpu_abi.Buffer
+    pub ib: pe_gpu_abi.Buffer
+    pub vb_bytes: u32
+    pub ib_bytes: u32
+    pub frame_id: u32
+    pub frame_lease: gpu.ResourceId
+    pub device_gen: u64
+}
+
+priv fn GpuPcgDrawResources.is_live(
+    dr: GpuPcgDrawResources, d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
+) -> bool {
+    dr.device_gen == d.device_gen
+        && dr.frame_id == frame.id
+        && dr.frame_lease == frame.lease
+        && d.leases.is_live(frame.lease)
+        && d.leases.is_live(dr.draw_pipe.lease)
+        && d.leases.is_live(dr.draw_bgl.lease)
+        && d.leases.is_live(dr.draw_bg.lease)
+        && d.leases.is_live(dr.vb.lease)
+        && d.leases.is_live(dr.ib.lease)
+}
+
+priv fn GpuPcgDrawResources.create(
+    mut d: pe_gpu_abi.GpuDevice,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
+    instances_buf: pe_gpu_abi.Buffer,
+    plan: GpuPcgPlan,
+) -> GpuPcgDrawResources fails { pe_gpu_abi.AbiError } {
+    let draw_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX, pe_gpu_abi.BIND_READ_STORAGE),
+    ])?
+    let draw_pipe_layout = d.create_pipeline_layout([frame_layout, draw_bgl])?
+    let draw_shader = d.create_shader_module("pe-pcg.scatter_draw", WGSL_PCG_SCATTER_DRAW)?
+    let draw_pipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe-pcg.scatter_opaque"
+        layout: draw_pipe_layout.id
+        vertex: draw_shader
+        vertex_entry: "vs_pcg_draw"
+        buffers: [pe_gpu_abi.VertexLayout {
+            stride: 24u32
+            step: pe_gpu_abi.STEP_VERTEX
+            attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 12u32, location: 1u32 }
+            ]
+        }]
+        fragment: .Some(draw_shader)
+        fragment_entry: "fs_pcg_draw"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: true
+            compare: pe_gpu_abi.CMP_GREATER_EQUAL
+        })
+        cull: pe_gpu_abi.CULL_NONE
+    })?
+    let draw_bg = d.create_bind_group(draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        gpu_pcg_entry(0u32, instances_buf),
+    ])?
+
+    let vb_data = pcg_build_prop_vb_bytes()
+    let vb = gpu_pcg_buf(mut d, "prop_vb", vb_data.len(), gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?
+    d.queue_write_buffer(vb, 0u32, vb_data.view_of())?
+
+    let lims = std.simd.u32x4.to_array(plan.field.draw_limits)
+    let first_idx = lims[2u64].to_u64()
+    let req_count = lims[1u64].to_u64()
+    let total_idx = max_u64(first_idx + req_count, 36u64)
+    let raw_ib_bytes = ((total_idx * 2u64 + 3u64) / 4u64) * 4u64
+    let ib_data = Vec.filled<u8>(raw_ib_bytes, 0u8)
+    let write_n = min_u64(36u64, if req_count > 0u64 { req_count } else { 36u64 })
+    for i in 0u64..write_n {
+        let off = (first_idx + i) * 2u64
+        if off + 1u64 < ib_data.len() {
+            ib_data[off] = (PCG_PROP_INDICES[i] & 0xffu16).to_u8()
+            ib_data[off + 1u64] = (PCG_PROP_INDICES[i] >> 8u16).to_u8()
+        }
+    }
+    let ib = gpu_pcg_buf(mut d, "prop_ib", ib_data.len(), gpu.BUF_INDEX | gpu.BUF_COPY_DST)?
+    d.queue_write_buffer(ib, 0u32, ib_data.view_of())?
+
+    GpuPcgDrawResources {
+        draw_bgl, draw_pipe_layout, draw_shader, draw_pipe, draw_bg, vb, ib
+        vb_bytes: vb_data.len().to_u32()
+        ib_bytes: ib_data.len().to_u32()
+        frame_id: frame_layout.id
+        frame_lease: frame_layout.lease
+        device_gen: d.device_gen
+    }
+}
+
+pub fn GpuPcgDrawResources.retire_all(dr: GpuPcgDrawResources, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(dr.draw_bg.lease)
+    let _ = d.retire_resource(dr.draw_pipe.lease)
+    let _ = d.retire_resource(dr.draw_shader.lease)
+    let _ = d.retire_resource(dr.draw_pipe_layout.lease)
+    let _ = d.retire_resource(dr.draw_bgl.lease)
+    let _ = d.retire_resource(dr.vb.lease)
+    let _ = d.retire_resource(dr.ib.lease)
+}
+
 /// Queued GPU compute PCG scatter dispatch request consumed by `PcgScatterPresentation`
 /// inside `DesktopEffects` and `WebEffects`.
 pub struct PcgScatterRequest {
@@ -1080,23 +1375,30 @@ pub struct PcgScatterRequest {
     pub plan: GpuPcgPlan
 }
 
-/// Lazy, zero-allocation-when-idle GPU compute PCG scatter host mounted in `DesktopEffects`
-/// and `WebEffects`. Allocates 0 GPU resources until a scatter request is queued, then
-/// dispatches `WGSL_PCG_SCATTER` (`cs_scatter_eval` -> `cs_prefix_blocks` -> `cs_compact_emit`)
-/// during `.PreCompute`.
+/// Lazy, zero-allocation-when-idle GPU compute PCG scatter + `.Opaque` instanced indirect
+/// draw host mounted in `DesktopEffects` and `WebEffects`. Allocates 0 GPU resources until
+/// a scatter request is queued, dispatches `WGSL_PCG_SCATTER` (`cs_scatter_eval` ->
+/// `cs_prefix_blocks` -> `cs_compact_emit`) during `.PreCompute`, and draws compacted
+/// instances via `DrawIndexedIndirect` during `.Opaque`.
 pub struct PcgScatterPresentation {
     queued: Vec<PcgScatterRequest> = []
     active_plan: Option<GpuPcgPlan> = .None
     active_id: str = ""
     pipeline: Option<GpuPcgDevicePipeline> = .None
+    draw_res: Option<GpuPcgDrawResources> = .None
     device_gen: u64 = 0u64
+    needs_compute: bool = false
+    has_scattered: bool = false
+    pending_clear: bool = false
     pub active: bool = false
     pub dispatched_count: u64 = 0u64
+    pub draws_encoded: u64 = 0u64
     fault: Option<str> = .None
 }
 
 /// Queues a compiled `GpuPcgPlan` for GPU compute dispatch on the next `.PreCompute` stage.
 pub fn PcgScatterPresentation.queue_plan(mut p: PcgScatterPresentation, id: str, move plan: GpuPcgPlan) {
+    p.pending_clear = false
     p.queued.push(PcgScatterRequest { id: id.clone(), plan: move plan })
 }
 
@@ -1117,9 +1419,18 @@ pub fn PcgScatterPresentation.queue_graph(
     .Ok(())
 }
 
+/// Marks active PCG scatter resources for retirement on the next `prepare` when all scatter
+/// recipes have been removed from the project.
+pub fn PcgScatterPresentation.clear_pending_recipes(mut p: PcgScatterPresentation) {
+    p.queued.clear()
+    if p.pipeline is .Some(_) || p.draw_res is .Some(_) {
+        p.pending_clear = true
+    }
+}
+
 /// Whether at least one PCG GPU scatter request is queued and awaiting preparation.
 pub fn PcgScatterPresentation.has_pending(p: PcgScatterPresentation) -> bool {
-    !p.queued.is_empty()
+    !p.queued.is_empty() || p.pending_clear
 }
 
 /// Whether GPU pipeline/buffer resources are currently allocated.
@@ -1127,66 +1438,149 @@ pub fn PcgScatterPresentation.has_gpu(p: PcgScatterPresentation) -> bool {
     p.pipeline is .Some(_)
 }
 
-/// Allocates/uploads `GpuPcgDevicePipeline` ONLY when a scatter request is queued.
-/// Performs zero GPU allocations when idle.
+/// Whether the `.Opaque` instanced indirect render pipeline is currently allocated.
+pub fn PcgScatterPresentation.has_draw_gpu(p: PcgScatterPresentation) -> bool {
+    p.draw_res is .Some(_)
+}
+
+/// Allocates/uploads `GpuPcgDevicePipeline` (and optional `.Opaque` `GpuPcgDrawResources`
+/// bound to `frame_layout`) ONLY when a scatter request is queued or draw pipelines need
+/// refresh. Performs zero GPU allocations when idle.
 pub fn PcgScatterPresentation.prepare(
     mut p: PcgScatterPresentation,
     mut d: pe_gpu_abi.GpuDevice,
+    frame_layout: Option<pe_gpu_abi.BindGroupLayout> = .None,
 ) -> Result<(), str> {
     p.fault = .None
-    if p.queued.is_empty() {
+    if p.pending_clear && p.queued.is_empty() {
+        p.retire_all(mut d)
         return .Ok(())
     }
-    let taken_q = std.mem.replace(mut p.queued, Vec.new<PcgScatterRequest>())
-    let req_opt: Option<PcgScatterRequest> = .None
-    let rest = Vec.with_capacity<PcgScatterRequest>(if taken_q.len() > 1u64 { taken_q.len() - 1u64 } else { 0u64 })
-    let idx: u64 = 0u64
-    for item in move taken_q {
-        if idx == 0u64 {
-            req_opt = .Some(move item)
-        } else {
-            rest.push(move item)
+    if !p.queued.is_empty() {
+        let taken_q = std.mem.replace(mut p.queued, Vec.new<PcgScatterRequest>())
+        let req_opt: Option<PcgScatterRequest> = .None
+        let rest = Vec.with_capacity<PcgScatterRequest>(if taken_q.len() > 1u64 { taken_q.len() - 1u64 } else { 0u64 })
+        let idx: u64 = 0u64
+        for item in move taken_q {
+            if idx == 0u64 {
+                req_opt = .Some(move item)
+            } else {
+                rest.push(move item)
+            }
+            idx += 1u64
         }
-        idx += 1u64
-    }
-    p.queued = move rest
-    let .Some(req) = move req_opt else { return .Ok(()) }
+        p.queued = move rest
+        let .Some(req) = move req_opt else { return .Ok(()) }
 
-    if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(old_pipe) {
-        old_pipe.retire_all(mut d)
-    }
-    let pipe = GpuPcgDevicePipeline.create_for_plan(mut d, req.plan) catch {
-        why => {
-            p.fault = .Some("create pcg gpu scatter '${req.id}': ${why}")
-            return .Err("create pcg gpu scatter '${req.id}': ${why}")
+        if std.mem.replace(mut p.draw_res, Option<GpuPcgDrawResources>.None) is .Some(old_dr) {
+            old_dr.retire_all(mut d)
         }
+        if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(old_pipe) {
+            old_pipe.retire_all(mut d)
+        }
+        let pipe = GpuPcgDevicePipeline.create_for_plan(mut d, req.plan) catch {
+            why => {
+                p.fault = .Some("create pcg gpu scatter '${req.id}': ${why}")
+                return .Err("create pcg gpu scatter '${req.id}': ${why}")
+            }
+        }
+        let dr_opt: Option<GpuPcgDrawResources> = match frame_layout {
+            .Some(fl) => {
+                let dr = GpuPcgDrawResources.create(mut d, fl, pipe.instances_buf, req.plan) catch {
+                    why => {
+                        pipe.retire_all(mut d)
+                        p.fault = .Some("create pcg gpu draw '${req.id}': ${why}")
+                        return .Err("create pcg gpu draw '${req.id}': ${why}")
+                    }
+                }
+                .Some(move dr)
+            }
+            .None => .None
+        }
+        p.pipeline = .Some(move pipe)
+        p.draw_res = move dr_opt
+        p.active_plan = .Some(move req.plan)
+        p.active_id = move req.id
+        p.device_gen = d.device_gen
+        p.needs_compute = true
+        p.has_scattered = false
+        p.active = true
+        return .Ok(())
     }
-    p.pipeline = .Some(move pipe)
-    p.active_plan = .Some(move req.plan)
-    p.active_id = move req.id
-    p.device_gen = d.device_gen
-    p.active = true
+
+    if p.pipeline is .Some(pipe) {
+        if frame_layout is .Some(fl) {
+            let draw_ok = match p.draw_res {
+                .Some(dr) => dr.is_live(d, fl)
+                .None => false
+            }
+            if !draw_ok {
+                if std.mem.replace(mut p.draw_res, Option<GpuPcgDrawResources>.None) is .Some(old_dr) {
+                    old_dr.retire_all(mut d)
+                }
+                if p.active_plan is .Some(plan) {
+                    let dr = GpuPcgDrawResources.create(mut d, fl, pipe.instances_buf, plan) catch {
+                        why => {
+                            p.fault = .Some("refresh pcg gpu draw '${p.active_id}': ${why}")
+                            return .Err("refresh pcg gpu draw '${p.active_id}': ${why}")
+                        }
+                    }
+                    p.draw_res = .Some(move dr)
+                }
+            }
+        }
+        p.active = p.needs_compute || p.has_scattered
+    }
     .Ok(())
 }
 
 /// Dispatches `WGSL_PCG_SCATTER` (`cs_scatter_eval` -> `cs_prefix_blocks` -> `cs_compact_emit`)
-/// on `.PreCompute` whenever a queued PCG scatter request is active.
+/// on `.PreCompute`, and draws the compacted instances via `DrawIndexedIndirect` onto
+/// `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` during `.Opaque`.
 pub fn PcgScatterPresentation.encode(
     mut p: PcgScatterPresentation,
     stage: pe_plugin.RenderStage,
     mut enc: pe_gpu_abi.CommandEncoder,
+    pass_ctx: Option<pe_plugin.RenderPassCtx> = .None,
+    frame_group: Option<pe_gpu_abi.BindGroup> = .None,
+    path_shown: bool = false,
 ) {
-    if stage != .PreCompute || !p.active || p.fault is .Some(_) { return }
-    if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(pipe) {
-        let live = move pipe
-        if std.mem.replace(mut p.active_plan, Option<GpuPcgPlan>.None) is .Some(plan) {
-            live.encode_compute(mut enc, plan)
-            p.dispatched_count += 1u64
-            p.active_plan = .Some(move plan)
+    if !p.active || p.fault is .Some(_) { return }
+    if stage == .PreCompute {
+        if !p.needs_compute { return }
+        if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(pipe) {
+            let live = move pipe
+            if std.mem.replace(mut p.active_plan, Option<GpuPcgPlan>.None) is .Some(plan) {
+                live.encode_compute(mut enc, plan)
+                p.dispatched_count += 1u64
+                p.needs_compute = false
+                p.has_scattered = true
+                p.active_plan = .Some(move plan)
+            }
+            p.pipeline = .Some(move live)
         }
-        p.pipeline = .Some(move live)
+        return
     }
-    p.active = false
+    if stage != .Opaque || !p.has_scattered || path_shown { return }
+    let .Some(pctx) = pass_ctx else { return }
+    if pctx.color_view_id == 0u32 || pctx.depth_view_id == 0u32 { return }
+    let .Some(fg) = frame_group else { return }
+    let .Some(dr) = p.draw_res else { return }
+    let .Some(pipe) = p.pipeline else { return }
+    let colors: [pe_gpu_abi.PassColor; 1] = [
+        pe_gpu_abi.PassColor { view: pctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP },
+    ]
+    let depth = pe_gpu_abi.PassDepth { view: pctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
+    let dyn_off: [u32; 0] = []
+    enc.begin_wide_pass("pe-pcg.scatter_opaque", colors, .Some(depth), pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(dr.draw_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, fg, dyn_off)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, dr.draw_bg, dyn_off)
+    enc.set_vertex_buffer(0u32, dr.vb, 0u32, dr.vb_bytes)
+    enc.set_index_buffer(dr.ib, .U16, 0u32, dr.ib_bytes)
+    enc.draw_indexed_indirect(pipe.indirect_buf, 0u32)
+    enc.end_render_pass()
+    p.draws_encoded += 1u64
 }
 
 pub fn PcgScatterPresentation.instances_buffer(p: PcgScatterPresentation) -> Option<pe_gpu_abi.Buffer> {
@@ -1208,12 +1602,18 @@ pub fn PcgScatterPresentation.check(p: PcgScatterPresentation) -> Result<(), str
 
 /// Retires all GPU buffers, layouts, shader modules, and pipelines held by `PcgScatterPresentation`.
 pub fn PcgScatterPresentation.retire_all(mut p: PcgScatterPresentation, mut d: pe_gpu_abi.GpuDevice) {
+    if std.mem.replace(mut p.draw_res, Option<GpuPcgDrawResources>.None) is .Some(dr) {
+        dr.retire_all(mut d)
+    }
     if std.mem.replace(mut p.pipeline, Option<GpuPcgDevicePipeline>.None) is .Some(pipe) {
         pipe.retire_all(mut d)
     }
     p.active_plan = .None
     p.queued.clear()
     p.active = false
+    p.needs_compute = false
+    p.has_scattered = false
+    p.pending_clear = false
     p.active_id = ""
 }
 
@@ -1221,8 +1621,10 @@ pub fn PcgScatterPresentation.report_json(p: PcgScatterPresentation) -> std.json
     let o = JObj.new()
     o.put("active", jbool(p.active))
     o.put("allocated", jbool(p.pipeline is .Some(_)))
+    o.put("hasDrawPipeline", jbool(p.draw_res is .Some(_)))
     o.put("queued", ju64(p.queued.len()))
     o.put("dispatchedCount", ju64(p.dispatched_count))
+    o.put("drawsEncoded", ju64(p.draws_encoded))
     o.put("activeId", jstr(p.active_id))
     o.build()
 }
@@ -1686,4 +2088,74 @@ pub fn evaluate_gpu_pcg_cpu_parallel(plan: GpuPcgPlan) -> GpuPcgEvalResult {
     }
 
     GpuPcgEvalResult { indirect, instances: move instances, rejected: rej }
+}
+
+test "w12d2 PcgScatterPresentation encodes .PreCompute + .Opaque indirect draw with 0 leaked GPU leases" {
+    assert validate_pcg_wgsl_contract(WGSL_PCG_SCATTER)
+    assert validate_pcg_draw_wgsl_contract(WGSL_PCG_SCATTER_DRAW)
+
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+    ]) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("test_frame_u", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let frame_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let pres = PcgScatterPresentation {}
+    // 1. Idle prepare allocates 0 GPU leases!
+    assert pres.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    assert !pres.has_gpu() && !pres.has_draw_gpu() && dev.leases.live_count() == base_leases
+
+    // 2. Queue graph -> prepare allocates compute + opaque indirect draw pipelines!
+    let g = GpuPcgGraph.default(42u32, [-8.0f32, -8.0f32, 8.0f32, 8.0f32], 6u32, 6u32)
+    g.mesh_index_count = 72u32
+    g.first_index = 6u32
+    assert pres.queue_graph("w12d2_test", g) is .Ok(())
+    assert pres.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    assert pres.has_gpu() && pres.has_draw_gpu() && pres.active
+
+    // 3. Frame 1 encodes BOTH .PreCompute (3 dispatches) and .Opaque (DrawIndexedIndirect)!
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 11u32, depth_view_id: 12u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+    pres.encode(.PreCompute, mut enc1, .Some(pctx), .Some(frame_bg), false)
+    assert pres.dispatched_count == 1u64
+    pres.encode(.Opaque, mut enc1, .Some(pctx), .Some(frame_bg), false)
+    assert pres.draws_encoded == 1u64
+    assert enc1.stream.compute_dispatches == 3u32
+    assert enc1.stream.draw_calls == 1u32
+    let f1 = dev.queue_submit(enc1) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    // 4. Frame 2 (no new queue): does NOT re-run compute, STILL draws .Opaque via indirect!
+    assert pres.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    pres.encode(.PreCompute, mut enc2, .Some(pctx), .Some(frame_bg), false)
+    pres.encode(.Opaque, mut enc2, .Some(pctx), .Some(frame_bg), false)
+    assert pres.dispatched_count == 1u64
+    assert pres.draws_encoded == 2u64
+    assert enc2.stream.compute_dispatches == 0u32
+    assert enc2.stream.draw_calls == 1u32
+    let f2 = dev.queue_submit(enc2) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+
+    // 5. Retire all -> 0 leaked PCG GPU leases!
+    pres.retire_all(mut dev)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
+    assert dev.leases.live_count() == base_leases
+    assert dev.leases.retired_count() == 0u64
+
+    let _ = dev.retire_resource(frame_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f4 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f4)
+    assert dev.leases.live_count() == 0u64
 }

@@ -245,6 +245,10 @@ struct ShownScene {
     video_tracks: Vec<DesktopVideoTrack> = Vec.new<DesktopVideoTrack>()
     video_ui_rects: Vec<(str, [f32; 4])> = Vec.new<(str, [f32; 4])>()
     video_failed_tracks: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    /// True when a fullscreen cutscene video was already presented on the current frame before `draw_ui`.
+    fullscreen_video_presented: bool = false
+    /// Lightweight project recipe snapshot captured when the scene has PCG scatter recipes (`.None` when idle).
+    pcg_project: Option<world.Project> = .None
     cells: StreamedCellFeed = StreamedCellFeed {}
     streaming: bool = false
     last_shown: [u32; 2] = [0u32, 0u32]
@@ -319,6 +323,23 @@ pub fn count_arcade_views(a: world.Arcade) -> u64 {
     a.runtime.view_count().to_u64()
 }
 
+/// Captures a lightweight `world.Project` carrying ONLY terrain, water level, and PCG recipes
+/// when `project` contains scatter recipes; returns `.None` with zero allocations otherwise.
+priv fn shown_pcg_project_snapshot(project: world.Project) -> Option<world.Project> {
+    if !DesktopEffects.has_pcg_recipes(project) { return .None }
+    let g = world.Game.default(project.game.id, project.game.name)
+    g.terrain = .Some(project.game.terrain_or_default())
+    g.environment.water_y = project.game.environment.water_y
+    let sc = world.SceneData.new(project.scene.scene)
+    let recs = project.scene.recipes
+    for i in 0u64..recs.len() {
+        let .Some(k) = recs.key_at(i) else { continue }
+        let .Some(v) = recs.val_at_view(i) else { continue }
+        let _ = sc.recipes.insert(k.to_owned(), v.to_owned())
+    }
+    .Some(world.Project.new(move g, move sc))
+}
+
 /// Opens a live `pe_stage.RunningScene` backed by a cooked `ScenePack`,
 /// giving every tick dynamic actor poses, interpolated cameras, dynamic lamps, sky, and particles.
 /// Caller owns the linear `art.PackFiles` / readers and passes `files` into `ShownScene.stream_stage`.
@@ -332,6 +353,7 @@ pub fn ShownScene.open_stage(
     let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     options.retain_arm = true
     let destruction = DesktopEffects.has_destruction(pack.project)
+    let pcg_project = shown_pcg_project_snapshot(pack.project)
     let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
     pack.terrain_in_water(options.tier.is_compact(), move shoreline)
     let running = pe_stage.RunningScene.open(mut k, move pack, a, move options)?
@@ -343,7 +365,11 @@ pub fn ShownScene.open_stage(
         e => return .Err("opening scene surfaces could not be prepared: ${e}")
     }
     let effects = DesktopEffects {}
-    effects.precompile(mut k, running.painter, running.picture, destruction, plugins)?
+    let pcg_view: Option<view world.Project> = match pcg_project {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    effects.precompile(mut k, running.painter, running.picture, destruction, plugins, pcg_view)?
     // Clear initial `options.pages` once `ModelPages` has opened so `SceneModels.stream` does not
     // re-invoke `retarget()` on every subsequent frame.
     running.options.pages = .None
@@ -372,6 +398,7 @@ pub fn ShownScene.open_stage(
         active_cloth
         active_grooms
         gpu_features
+        pcg_project: move pcg_project
     })
 }
 
@@ -387,7 +414,15 @@ fn ShownScene.open_plane() -> ShownScene {
     }
 }
 
-fn ShownScene.open(mut k: pe_render.Keeper, move picture: pe_render.Picture) -> Result<ShownScene, str> {
+fn ShownScene.open(
+    mut k: pe_render.Keeper,
+    move picture: pe_render.Picture,
+    project: Option<view world.Project> = .None,
+) -> Result<ShownScene, str> {
+    let pcg_project: Option<world.Project> = match project {
+        .Some(p) => shown_pcg_project_snapshot(p)
+        .None => .None
+    }
     picture.live = true
     let eye = picture.lens.eye
     let target = picture.lens.target
@@ -414,6 +449,7 @@ fn ShownScene.open(mut k: pe_render.Keeper, move picture: pe_render.Picture) -> 
                 fresh: true
                 jumped: .None
                 gpu_features
+                pcg_project: move pcg_project
             })
         }
         .Err(why) => .Err("the picture could not be prepared: ${why}")
@@ -457,10 +493,25 @@ fn ShownScene.relocate(mut s: ShownScene, a: world.Arcade, tick: u32) {
     s.last_fov = a.camera.fov
     s.cells.last_cells.clear()
     s.cells.models.clear()
+    s.cells.hlod_aliases.clear()
+    s.cells.hlod_meshes_loaded = 0u64
+    s.cells.hlod_impostors_loaded = 0u64
     s.cells.wanted = std.json.Value.Null
     s.cells.resident = 0u64
     s.cells.loading_models = false
     s.cells.waiting = true
+}
+
+/// Detaches and retires all cooked HLOD `.vmd1`/`.imp` GPU assets held by the active `FarField`.
+pub fn ShownScene.release_hlod(mut s: ShownScene, mut k: pe_render.Keeper) {
+    if !s.stage.is_empty() {
+        s.stage[0u64].painter.far_field_clear_hlod_assets(mut k)
+    } else if !s.painter.is_empty() {
+        s.painter[0u64].far_field_clear_hlod_assets(mut k)
+    }
+    s.cells.hlod_aliases.clear()
+    s.cells.hlod_meshes_loaded = 0u64
+    s.cells.hlod_impostors_loaded = 0u64
 }
 
 /// The world has gone on by a tick: advances living actor pose histories and particle emitters.
@@ -513,7 +564,15 @@ fn ShownScene.draw(
     mut s: ShownScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
     look: DesktopLook = DesktopLook {}, reduced_motion: bool = false,
     plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
+    let eff_project: Option<view world.Project> = match project {
+        .Some(p) => .Some(p)
+        .None => match s.pcg_project {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+    }
     let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
     let requested = s.display_lens ?? a.camera.interpolated(a.previous_camera, t)
     s.frames_drawn += 1u32
@@ -579,7 +638,7 @@ fn ShownScene.draw(
             if !dqs.is_empty() { s.stage[0u64].set_dq_palettes(move dqs) }
         }
         s.stage[0u64].picture.lens.look_preview=preview
-        let _ = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins)?
+        let _ = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins, eff_project)?
         if s.hdr10_direct_active() {
             let _ = s.present_hdr10_to_swapchain(mut k, .None)?
         }
@@ -604,7 +663,7 @@ fn ShownScene.draw(
         s.picture[0u64].lens.seconds = seconds.to_f32()
         pe_stage.apply_conditions(mut s.picture[0u64], a.weather.current(), a.water_y)
         s.fresh = false
-        match s.effects.draw_picture(mut s.painter[0u64], mut k, s.picture[0u64], pe_render.Onset { cut }, t, plugins) {
+        match s.effects.draw_picture(mut s.painter[0u64], mut k, s.picture[0u64], pe_render.Onset { cut }, t, plugins, eff_project) {
             .Ok(_) => {
                 if s.hdr10_direct_active() {
                     let _ = s.present_hdr10_to_swapchain(mut k, .None)?
@@ -650,6 +709,24 @@ fn ShownScene.keep_interface_depth(mut s: ShownScene, keep: bool) {
     else if !s.painter.is_empty() { s.painter[0u64].ui_needs_depth = keep }
 }
 
+/// Whether a fullscreen cutscene video is active or was already presented on the current frame.
+pub fn ShownScene.has_active_fullscreen_video(s: ShownScene) -> bool {
+    if s.fullscreen_video_presented { return true }
+    for i in 0u64..s.video_tracks.len() {
+        if s.video_tracks[i].target is .Fullscreen { .. } && !(s.video_tracks[i].eof && !s.video_tracks[i].looping) {
+            return true
+        }
+    }
+    if !s.stage.is_empty() {
+        if s.stage[0u64].painter.extras.video is .Some(reg) && !reg.fullscreen_tracks().is_empty() { return true }
+    } else if !s.painter.is_empty() {
+        if s.painter[0u64].extras.video is .Some(reg) && !reg.fullscreen_tracks().is_empty() { return true }
+    } else if s.video_registry is .Some(reg) && !reg.fullscreen_tracks().is_empty() {
+        return true
+    }
+    false
+}
+
 /// Composites the live `packages/interface` UI draw list (`atlas`) onto the finished frame image
 /// using the real `ui.wgsl` pipeline (`pe_render.UiOverlayPipelines`).
 pub fn ShownScene.draw_ui(
@@ -660,6 +737,8 @@ pub fn ShownScene.draw_ui(
     shown_size: [u32; 2],
     plane: Option<view interface.PlaneBatch> = .None,
 ) -> Result<u32, str> {
+    let preserve_fullscreen_video = s.has_active_fullscreen_video()
+    s.fullscreen_video_presented = false
     let views = if s.planar { Vec.new<pe_render.UiOverlayView>() }
         else if !s.stage.is_empty() { s.stage[0u64].painter.interface_views(shown_size) }
         else if !s.painter.is_empty() { s.painter[0u64].interface_views(shown_size) }
@@ -744,7 +823,7 @@ pub fn ShownScene.draw_ui(
         return .Ok(n + ui_video_count)
     }
     let encoded = try {
-        let load=if s.planar { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+        let load = if s.planar && !preserve_fullscreen_video { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
         enc.begin_wide_pass("ui_over_scene", [pe_gpu_abi.PassColor { view: target_view_id, load }], .None, pe_gpu_abi.PassExtra {})
         enc.set_render_pipeline(blit.pipeline)
         enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, blit.group, [])
@@ -1223,6 +1302,7 @@ pub fn ShownScene.present_video_overlay(
     }
     if presented > 0u32 {
         let _ = k.submit(enc) catch { e => return .Err("video overlay submit failed: ${e}") }
+        s.fullscreen_video_presented = true
     }
     .Ok(presented)
 }
@@ -1274,6 +1354,7 @@ pub fn ShownScene.tick_and_present_videos(
 
     let enc = pe_gpu_abi.CommandEncoder.new()
     let did_work = false
+    let fs_presented: u32 = 0u32
     if !s.stage.is_empty() {
         if std.mem.replace(mut s.stage[0u64].painter.extras.video, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg_in) {
             let reg = move reg_in
@@ -1288,7 +1369,7 @@ pub fn ShownScene.tick_and_present_videos(
             let sync_res: Result<u32, str> = match sw_res {
                 .Ok(sw) => if present_fullscreen {
                     match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
-                        .Ok(fs) => .Ok(sw + fs)
+                        .Ok(fs) => { fs_presented += fs; .Ok(sw + fs) }
                         .Err(why) => .Err(why)
                     }
                 } else { .Ok(sw) }
@@ -1311,7 +1392,7 @@ pub fn ShownScene.tick_and_present_videos(
             let sync_res: Result<u32, str> = match sw_res {
                 .Ok(sw) => if present_fullscreen {
                     match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
-                        .Ok(fs) => .Ok(sw + fs)
+                        .Ok(fs) => { fs_presented += fs; .Ok(sw + fs) }
                         .Err(why) => .Err(why)
                     }
                 } else { .Ok(sw) }
@@ -1326,7 +1407,10 @@ pub fn ShownScene.tick_and_present_videos(
             let _ = reg.note_frame(note_updates[ni].0, note_updates[ni].1)
         }
         let sync_res: Result<u32, str> = if present_fullscreen {
-            s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size)
+            match s.encode_fullscreen_videos_from(mut reg, mut k, mut enc, shown_size) {
+                .Ok(fs) => { fs_presented += fs; .Ok(fs) }
+                .Err(why) => .Err(why)
+            }
         } else {
             .Ok(0u32)
         }
@@ -1342,6 +1426,9 @@ pub fn ShownScene.tick_and_present_videos(
     if s.video_tracks.is_empty() && !eof_tracks.is_empty() {
         s.close_all_videos(mut k)
     }
+    if fs_presented > 0u32 {
+        s.fullscreen_video_presented = true
+    }
     .Ok(decoded)
 }
 
@@ -1355,6 +1442,7 @@ pub fn ShownScene.close_all_videos(mut s: ShownScene, mut k: pe_render.Keeper) n
     s.video_tracks.clear()
     s.video_ui_rects.clear()
     s.video_failed_tracks.clear()
+    s.fullscreen_video_presented = false
     if !s.stage.is_empty() {
         s.stage[0u64].painter.release_video_registry(mut k)
     }
@@ -1745,3 +1833,138 @@ test "w12c6_desktop_arcade_cutscene_video_auto_open_tick_ui_rects_and_close" {
         assert !scene.painter[0u64].has_video_resources()
     }
 }
+
+priv fn w12d2_last_wide_pass_clear(stream: pe_gpu_abi.CommandStream, pass_name: str) -> Option<bool> {
+    let found: Option<bool> = .None
+    let pos: u64 = 0u64
+    let n = stream.cmds.len()
+    while pos < n {
+        let hdr = stream.cmds[pos]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        if words == 0u64 || pos + words > n { break }
+        if op == pe_gpu_abi.OP_WIDE_RENDER_PASS && words >= 7u64 {
+            let off = stream.cmds[pos + 1u64].to_u64()
+            let len = stream.cmds[pos + 2u64].to_u64()
+            let colors = stream.cmds[pos + 3u64]
+            if colors >= 1u32 && off + len <= stream.payload.len() {
+                let lbl = std.text.from_utf8_lossy(stream.payload[off..(off + len)])
+                if lbl == pass_name {
+                    found = .Some(stream.cmds[pos + 6u64] != 0u32)
+                }
+            }
+        }
+        pos += words
+    }
+    found
+}
+
+test "w12d2_desktop_planar_draw_ui_uses_load_keep_when_fullscreen_video_active_and_load_clear_when_idle" {
+    let (w, h) = (128u32, 72u32)
+    let k = pe_render.Keeper.new(w, h, 1u64 << 28u64)
+    let scene = ShownScene.open_plane()
+    assert scene.planar && scene.swapchain_present && !scene.has_active_fullscreen_video()
+
+    let pkg = interface.Package.empty()
+    let .Ok(sheet) = (try interface.Sheet.parse("screen{width:128px;height:72px;position:relative}#vid-box{position:absolute;left:8px;top:8px;width:48px;height:24px;background:#33aa55}")) else {
+        assert false; return
+    }
+    pkg.sheet = std.Cow.new(move sheet)
+    let surf = interface.Surface.new(move pkg)
+    let prog = W12C6VideoHudProg {}
+    let vp = interface.Viewport.default()
+    vp.size = [128.0f32, 72.0f32]
+    assert (try surf.step_program(mut prog, interface.j_empty_obj(), vp, 16.0f32, .None)) is .Ok(_)
+    let atlas = interface.Atlas.from_package(surf.package) catch { _ => { assert false; return } }
+    atlas.prepare_tree(surf.package, surf.tree, .None, .All) catch { _ => { assert false; return } }
+
+    // 1. Planar frame WITHOUT fullscreen video: `ui_over_scene` uses `LOAD_CLEAR` (clear == true).
+    k.dev.begin_frame()
+    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q1) && q1 >= 1u32
+    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(true)
+    let _ = k.dev.finish_frame()
+
+    // 2. Register & present a fullscreen cutscene video on the planar scene before `draw_ui`:
+    //    `has_active_fullscreen_video()` is true -> `ui_over_scene` MUST use `LOAD_KEEP` (clear == false) so video is NOT clobbered!
+    let reg = match try pe_render.VideoSurfaceRegistry.create(mut k, scene.surface_format) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let tex_opt: Option<u32> = try reg.register_surface(mut k, "cutscene_fs", .Fullscreen { letterbox: false }, 32u32, 32u32)
+    assert tex_opt is .Some(_)
+    scene.video_registry = .Some(move reg)
+    k.dev.begin_frame()
+    assert scene.present_video_overlay(mut k, [w, h]) is .Ok(1u32)
+    assert scene.has_active_fullscreen_video()
+    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q2) && q2 >= 1u32
+    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(false)
+    let _ = k.dev.finish_frame()
+
+    // 3. Unregister fullscreen video -> planar mode returns cleanly to `LOAD_CLEAR` (clear == true).
+    if std.mem.replace(mut scene.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(old_reg) {
+        old_reg.give_back(mut k)
+    }
+    assert !scene.has_active_fullscreen_video()
+    k.dev.begin_frame()
+    assert scene.draw_ui(mut k, mut surf, mut atlas, [w, h]) is .Ok(q3) && q3 >= 1u32
+    assert w12d2_last_wide_pass_clear(k.dev.stream, "ui_over_scene") == .Some(true)
+    let _ = k.dev.finish_frame()
+
+    // 4. Retire UI blit cleanly and drain all submitted frames/fences.
+    if scene.ui_blit.take() is .Some(b) { b.retire(mut k.dev) }
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    k.sent(1u64)
+    k.finished(1u64)
+    let _ = k.dev.complete_fence(f_end)
+    assert k.dev.leases.retired_count() == 0u64
+}
+
+// #if pe-pcg
+test "w12d2_shown_scene_draw_forwards_project_to_pcg_with_zero_idle_alloc_and_live_opaque_draw" {
+    let (w, h) = (128u32, 72u32)
+    let game = world.Game.default("w12d2_shown_pcg", "W12D2 Shown PCG")
+    game.play = .Some(world.Play.default())
+    let ground = world.Terrain.default()
+    ground.form = .Flat
+    ground.water = .Dry
+    game.terrain = .Some(move ground)
+    let sc_data = world.SceneData.new("main")
+    let cam = world.Entity.new("camera", "Camera")
+    cam.transform.translation = [0.0f32, 8.0f32, 16.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    sc_data.entities.push(move cam)
+    let proj_idle = world.Project.new(move game, move sc_data)
+    let proj_run_idle = proj_idle.clone_project()
+    let .Ok(run_idle) = world.Run.start(proj_run_idle, "", world.StillModule.new(), 1u32) else { assert false; return }
+
+    // 1. Project with NO scatter recipes -> ShownScene.open + draw keeps PCG 100% idle (0 GPU allocs)!
+    let (pic0, _) = project_picture(proj_idle, pe_render.Library.none(), w, h)
+    let k0 = pe_render.Keeper.new(w, h, 1u64 << 28u64)
+    let .Ok(s0) = ShownScene.open(mut k0, move pic0, .Some(proj_idle)) else { assert false; return }
+    assert s0.pcg_project is .None
+    assert s0.draw(mut k0, run_idle.state.play, 0.0f32) is .Ok(())
+    assert !s0.effects.pcg.has_gpu() && s0.effects.pcg.dispatched_count == 0u64 && s0.effects.pcg.draws_encoded == 0u64
+
+    // 2. Project WITH a `pcg.pillars` recipe -> ShownScene.open captures snapshot and ShownScene.draw
+    //    (even with default `project = .None`!) auto-queues, dispatches `.PreCompute`, AND encodes `.Opaque` indirect draw!
+    let proj_pcg = proj_idle.clone_project()
+    let _ = proj_pcg.scene.recipes.insert("pcg.pillars", r##"{"seed":7,"bounds":[-8,-8,8,8],"gridNx":6,"gridNz":6,"density":0.9}"##)
+    let (pic1, _) = project_picture(proj_pcg, pe_render.Library.none(), w, h)
+    let k1 = pe_render.Keeper.new(w, h, 1u64 << 28u64)
+    let .Ok(s1) = ShownScene.open(mut k1, move pic1, .Some(proj_pcg)) else { assert false; return }
+    assert s1.pcg_project is .Some(_)
+    assert s1.draw(mut k1, run_idle.state.play, 0.0f32) is .Ok(())
+    assert s1.effects.pcg.has_gpu() && s1.effects.pcg.has_draw_gpu()
+    assert s1.effects.pcg.dispatched_count == 1u64 && s1.effects.pcg.draws_encoded == 1u64
+
+    // Frame 2 without edit: compute stays at 1, indirect draw increments to 2!
+    assert s1.draw(mut k1, run_idle.state.play, 0.0f32) is .Ok(())
+    assert s1.effects.pcg.dispatched_count == 1u64 && s1.effects.pcg.draws_encoded == 2u64
+
+    s1.effects.retire_all(mut k1.dev)
+    s1.painter[0u64].give_back(mut k1)
+    let f_end = k1.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = k1.dev.complete_fence(f_end)
+    assert k1.dev.leases.live_count() == 0u64
+}
+// #endif pe-pcg

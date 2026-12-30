@@ -91,12 +91,19 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
 
 fn WebEffects.precompile(
     mut fx: WebEffects, mut k: pe_render.Keeper, painter: pe_render.Painter, plugins: WebPluginSet,
+    project: Option<view world.Project> = .None,
 ) -> Result<(), str> {
+    let _ = project
     // #if pe-destruction
     if !plugins.slots.is_empty() && plugins.slots[0u64].destruction is .Some(_) {
         fx.debris.precompile(mut k.dev, painter.plugin_frame_layout())?
     }
     // #endif pe-destruction
+    // #if pe-pcg
+    if project is .Some(proj) {
+        let _ = fx.sync_project_pcg(proj, .None)?
+    }
+    // #endif pe-pcg
     .Ok(())
 }
 
@@ -163,8 +170,8 @@ fn WebEffects.prepare(
     if project is .Some(proj) {
         let _ = fx.sync_project_pcg(proj, .Some(rs.picture.terrain))?
     }
-    if fx.pcg.has_pending() {
-        fx.pcg.prepare(mut k.dev)?
+    if fx.pcg.has_pending() || fx.pcg.has_gpu() {
+        fx.pcg.prepare(mut k.dev, .Some(rs.painter.plugin_frame_layout()))?
     }
     // #endif pe-pcg
     fx.ready = true
@@ -176,7 +183,7 @@ fn WebEffects.encode(
     mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) {
     // #if pe-pcg
-    fx.pcg.encode(point, mut e)
+    fx.pcg.encode(point, mut e, .Some(ctx.pass_ctx), .Some(ctx.frame_group), ctx.path_shown)
     // #endif pe-pcg
     // #if pe-terrain
     fx.terrain.encode(point, ctx.pass_ctx, mut e, ctx.path_shown)
@@ -419,7 +426,10 @@ priv fn web_sync_recipes_pcg(
     water_y: f32,
 ) -> Result<u64, str> {
     if recipes.is_empty() {
-        last_digest = ""
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
         return .Ok(0u64)
     }
     let matched_keys = Vec.new<str>()
@@ -442,7 +452,10 @@ priv fn web_sync_recipes_pcg(
         matched_raws.push(move rs)
     }
     if matched_keys.is_empty() {
-        last_digest = ""
+        if !last_digest.is_empty() {
+            last_digest = ""
+            pcg.clear_pending_recipes()
+        }
         return .Ok(0u64)
     }
     let digest = h.finish_hex()
@@ -519,5 +532,48 @@ test "w12c5 WebEffects mounts TerrainPresentation live crater sync and PCG auto-
     fx.retire_all(mut dev)
     let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
     let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == 0u64
+}
+
+test "w12d2 WebEffects encodes PCG .PreCompute + .Opaque indirect draw with 0 leaked GPU leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    let frame_bgl = pe_render.plugin_frame_layout(mut dev) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("web_pcg_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    }) catch { _ => { assert false; return } }
+    let dummy_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 512u32 },
+    ]) catch { _ => { assert false; return } }
+
+    let base_leases = dev.leases.live_count()
+    let fx = WebEffects {}
+    let game = world.Game.default("w12d2_web_pcg", "W12D2 Web PCG")
+    let proj = world.Project.new(move game, world.SceneData.new("main"))
+    let _ = proj.scene.recipes.insert("geometry.scatter.rocks", r##"{"seed":55,"bounds":[-12,-12,12,12],"gridNx":6,"gridNz":6,"density":0.9}"##)
+    assert fx.sync_project_pcg(proj) == .Ok(1u64)
+    assert fx.pcg.prepare(mut dev, .Some(frame_bgl)) is .Ok(())
+    assert fx.pcg.has_gpu() && fx.pcg.has_draw_gpu()
+
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 21u32, depth_view_id: 22u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    fx.pcg.encode(.PreCompute, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    fx.pcg.encode(.Opaque, mut enc, .Some(pctx), .Some(dummy_bg), false)
+    assert fx.pcg.dispatched_count == 1u64 && fx.pcg.draws_encoded == 1u64
+    assert enc.stream.compute_dispatches == 3u32 && enc.stream.draw_calls == 1u32
+    let f1 = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f1)
+
+    fx.retire_all(mut dev)
+    let f2 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f2)
+    assert dev.leases.live_count() == base_leases
+
+    let _ = dev.retire_resource(dummy_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    let f3 = dev.queue_submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(f3)
     assert dev.leases.live_count() == 0u64
 }
