@@ -20261,10 +20261,21 @@ const RESTIR_LIGHT_RECT: u32 = 2u;
 const RESTIR_LIGHT_TUBE: u32 = 3u;
 const RESTIR_LIGHT_SPHERE: u32 = 4u;
 const RESTIR_LIGHT_TRIANGLE: u32 = 5u;
+const RESTIR_LIGHT_DISK: u32 = 6u;
 
 const RESTIR_LMETA_TWO_SIDED: u32 = 16u;
 const RESTIR_LMETA_CASTS_SHADOW: u32 = 32u;
 const RESTIR_LMETA_VOLUMETRIC: u32 = 64u;
+const RESTIR_LMETA_EMISSIVE_MESH: u32 = 256u;
+
+const RESTIR_SURFACE_OPAQUE: u32 = 0u;
+const RESTIR_SURFACE_HAIR: u32 = 1u;
+const RESTIR_SURFACE_FOLIAGE_TWOSIDED: u32 = 2u;
+const RESTIR_SURFACE_TRANSLUCENT: u32 = 3u;
+
+const RESTIR_RECV_OPAQUE: u32 = 0u;
+const RESTIR_RECV_OMNI_SURF: u32 = 1u;
+const RESTIR_RECV_VOLUMETRIC: u32 = 2u;
 
 const RESTIR_RFLAG_VALID: u32 = 1u;
 const RESTIR_RFLAG_VIS_TESTED: u32 = 2u;
@@ -20279,9 +20290,11 @@ const RESTIR_PFLAG_USE_SHADOW_RAYS: u32 = 8u;
 const RESTIR_PFLAG_FORCE_FINAL_VIS: u32 = 16u;
 const RESTIR_PFLAG_USE_SCENE_BVH: u32 = 32u;
 const RESTIR_PFLAG_USE_HWRT_TLAS: u32 = 64u;
+const RESTIR_PFLAG_USE_EMISSIVE_CDF: u32 = 128u;
 const RESTIR_BVH_LEAF_BIT: u32 = 0x80000000u;
 const RESTIR_HWRT_TLAS_MAGIC: u32 = 0x53414c54u;
 const RESTIR_HWRT_TBVH_MAGIC: u32 = 0x54425648u;
+const RESTIR_EMISSIVE_CDF_MAGIC: u32 = 0x45434446u;
 
 
 struct RestirParams {
@@ -20461,6 +20474,18 @@ fn restir_owen_pair(idx: u32, seed0: u32, seed1: u32) -> vec2f {
     );
 }
 
+
+
+fn restir_blue_noise_pair(px: u32, py: u32, frame_idx: u32, sample_idx: u32, seed0: u32, seed1: u32) -> vec2f {
+    let qmc = restir_owen_pair(sample_idx, seed0, seed1);
+    let ign0 = fract(52.9829189 * fract(dot(vec2f(f32(px), f32(py)), vec2f(0.06711056, 0.00583715))));
+    let ign1 = fract(52.9829189 * fract(dot(vec2f(f32(px) + 5.588238, f32(py) + 5.588238), vec2f(0.06711056, 0.00583715))));
+    let f_f = f32(frame_idx & 1023u);
+    let r2_x = fract(ign0 + (f_f * 0.7548776662));
+    let r2_y = fract(ign1 + (f_f * 0.5698402910));
+    return fract(qmc + vec2f(r2_x, r2_y));
+}
+
 fn restir_luma(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
@@ -20501,9 +20526,31 @@ fn restir_surface_id(s: RestirSurface) -> u32 {
     return bitcast<u32>(s.motion_id.z);
 }
 
+fn restir_surface_meta(s: RestirSurface) -> u32 {
+    return bitcast<u32>(s.motion_id.w);
+}
+
+fn restir_surface_class(s: RestirSurface) -> u32 {
+    return restir_surface_meta(s) & 3u;
+}
+
+fn restir_surface_aux_u6(s: RestirSurface) -> u32 {
+    return (restir_surface_meta(s) >> 2u) & 63u;
+}
+
+fn restir_surface_tint24(s: RestirSurface) -> vec3f {
+    let bits = (restir_surface_meta(s) >> 8u) & 0xffffffu;
+    return vec3f(
+        f32(bits & 255u) * (1.0 / 255.0),
+        f32((bits >> 8u) & 255u) * (1.0 / 255.0),
+        f32((bits >> 16u) & 255u) * (1.0 / 255.0),
+    );
+}
+
 fn restir_surface_valid(s: RestirSurface) -> bool {
     return s.pos_depth.w > 0.0;
 }
+
 
 
 
@@ -20546,6 +20593,175 @@ fn restir_eval_brdf(
     let f_spec = fresnel * (ndf * vis);
     let f_diff = ((vec3f(1.0) - fresnel) * (1.0 - clamp(metallic, 0.0, 1.0))) * (albedo * RESTIR_INV_PI);
     return f_diff + f_spec;
+}
+
+fn restir_hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - (2.0 * g * cos_theta), 1e-4);
+    return ((1.0 - g2) * RESTIR_INV_FOUR_PI) * inverseSqrt(denom * denom * denom);
+}
+
+fn restir_hair_lobe(x: f32, width: f32) -> f32 {
+    return exp(-(x * x) / max(8.0 * width * width, 1e-6)) / max(5.01326 * width, 1e-6);
+}
+
+fn restir_hair_ring(kappa: f32, c: f32) -> f32 {
+    return exp(kappa * (c - 1.0)) * sqrt(max(kappa * 0.159155, 1e-6));
+}
+
+
+
+fn restir_eval_hair_bsdf(
+    t_in: vec3f,
+    v_dir: vec3f,
+    l_dir: vec3f,
+    pigment: vec3f,
+    rough_in: f32,
+    thinness: f32,
+) -> vec3f {
+    let t_len = length(t_in);
+    let t_dir = select(vec3f(0.0, 1.0, 0.0), t_in / t_len, t_len > 1e-6);
+    let si = clamp(dot(t_dir, l_dir), -0.9999, 0.9999);
+    let so = clamp(dot(t_dir, v_dir), -0.9999, 0.9999);
+    let ci = sqrt(max(0.0, 1.0 - (si * si)));
+    let co = sqrt(max(0.0, 1.0 - (so * so)));
+    let cd = sqrt(clamp(0.5 + (0.5 * ((ci * co) + (si * so))), 0.0, 1.0));
+    let azim = clamp((dot(l_dir, v_dir) - (si * so)) / max(1e-4, ci * co), -1.0, 1.0);
+    let mid = sqrt(max(0.0, 0.5 + (0.5 * azim)));
+    let s_sum = si + so;
+
+    let rough = clamp(rough_in, 0.06, 1.0);
+    let width = mix(0.06, 0.22, rough * rough);
+    let tilt = 0.07;
+    let f0 = 0.046;
+    let dye = clamp(pigment, vec3f(0.005), vec3f(1.0));
+    let depth_k = 1.0 / max(0.25, cd);
+
+
+    let om_r = clamp(1.0 - (cd * mid), 0.0, 1.0);
+    let om_r2 = om_r * om_r;
+    let fr = f0 + ((1.0 - f0) * (om_r2 * om_r2 * om_r));
+    let lobe_r = vec3f(restir_hair_lobe(s_sum + (2.0 * tilt), width) * 0.25 * mid * fr);
+
+
+    let om_i = clamp(1.0 - (0.5 * cd), 0.0, 1.0);
+    let om_i2 = om_i * om_i;
+    let fi = f0 + ((1.0 - f0) * (om_i2 * om_i2 * om_i));
+    let trt_att = pow(dye, vec3f(0.8 * depth_k));
+    let one_m_fi = 1.0 - fi;
+    let lobe_trt = trt_att * (restir_hair_lobe(s_sum - (3.0 * tilt), 2.0 * width) * restir_hair_ring(mix(18.0, 5.0, rough), azim) * (one_m_fi * one_m_fi) * fi);
+
+
+    let om_t = clamp(1.0 - cd, 0.0, 1.0);
+    let om_t2 = om_t * om_t;
+    let ft = f0 + ((1.0 - f0) * (om_t2 * om_t2 * om_t));
+    let tt_att = pow(dye, vec3f(0.5 * depth_k));
+    let one_m_ft = 1.0 - ft;
+    let thin = clamp(thinness, 0.2, 1.0);
+    let lobe_tt = tt_att * (restir_hair_lobe(s_sum - tilt, 0.5 * width) * restir_hair_ring(mix(6.0, 2.5, rough), -azim) * (one_m_ft * one_m_ft) * thin);
+
+    let spread = ci / max(0.09, cd * cd);
+    let dual_body = dye * (ci * 0.16 * RESTIR_INV_PI);
+    return ((lobe_r + lobe_trt + lobe_tt) * spread) + dual_body;
+}
+
+
+
+fn restir_eval_foliage_bsdf(
+    n_dir: vec3f,
+    v_dir: vec3f,
+    l_dir: vec3f,
+    albedo: vec3f,
+    rough_in: f32,
+    sss_weight: f32,
+    tint_in: vec3f,
+    wrap_in: f32,
+) -> vec3f {
+    let ndl_raw = dot(n_dir, l_dir);
+    var front = vec3f(0.0);
+    if ndl_raw > 0.0 {
+        front = restir_eval_brdf(n_dir, v_dir, l_dir, albedo, rough_in, 0.0) * ndl_raw;
+    }
+    let wrap = clamp(wrap_in, 0.0, 0.5);
+    let back_cos = max(-ndl_raw, 0.0);
+    let back_wrap = clamp((-ndl_raw + wrap) / (1.0 + wrap), 0.0, 1.0);
+    let trans_cos = max(back_cos, 0.35 * back_wrap);
+    let view_fwd = max(dot(v_dir, -l_dir), 0.0);
+    let view_boost = 0.45 + (0.55 * view_fwd * view_fwd);
+    let sss = select(0.65, clamp(sss_weight, 0.05, 1.0), sss_weight > 0.0);
+    let back = (tint_in * RESTIR_INV_PI) * (sss * trans_cos * view_boost);
+    return front + back;
+}
+
+
+
+fn restir_eval_translucent_bsdf(
+    n_dir: vec3f,
+    v_dir: vec3f,
+    l_dir: vec3f,
+    albedo: vec3f,
+    rough_in: f32,
+    phase_g: f32,
+    density: f32,
+    glass_spec: f32,
+) -> vec3f {
+    let cos_sc = clamp(dot(-v_dir, l_dir), -1.0, 1.0);
+    let phase = restir_hg_phase(cos_sc, clamp(phase_g, -0.92, 0.92));
+    var out_c = albedo * (phase * max(density, 0.05));
+    if (glass_spec > 0.01) && (dot(n_dir, l_dir) > 0.0) {
+        let spec_col = restir_eval_brdf(n_dir, v_dir, l_dir, vec3f(0.0), clamp(rough_in, 0.04, 0.6), 0.0);
+        out_c = out_c + (spec_col * (glass_spec * max(dot(n_dir, l_dir), 0.0)));
+    }
+    return out_c;
+}
+
+fn restir_eval_surface_bsdf(
+    surf: RestirSurface,
+    n_dir: vec3f,
+    v_dir: vec3f,
+    l_dir: vec3f,
+) -> vec3f {
+    let sclass = restir_surface_class(surf);
+    if sclass == RESTIR_SURFACE_OPAQUE {
+        return restir_eval_brdf(n_dir, v_dir, l_dir, surf.albedo_metal.xyz, surf.norm_rough.w, surf.albedo_metal.w);
+    }
+    let aux_q = restir_surface_aux_u6(surf);
+    let has_tint = ((restir_surface_meta(surf) >> 8u) & 0xffffffu) != 0u;
+    let tint24 = restir_surface_tint24(surf);
+    if sclass == RESTIR_SURFACE_HAIR {
+        let thin = select(0.65, clamp(surf.albedo_metal.w, 0.15, 1.0), surf.albedo_metal.w > 0.0);
+        let pig = select(surf.albedo_metal.xyz, mix(surf.albedo_metal.xyz, tint24, 0.35), has_tint);
+        return restir_eval_hair_bsdf(n_dir, v_dir, l_dir, pig, surf.norm_rough.w, thin);
+    }
+    if sclass == RESTIR_SURFACE_FOLIAGE_TWOSIDED {
+        let wrap = select(0.25, f32(aux_q) * (0.5 / 63.0), aux_q != 0u);
+        let leaf_tint = select(surf.albedo_metal.xyz * vec3f(0.85, 1.0, 0.35), tint24, has_tint);
+        return restir_eval_foliage_bsdf(n_dir, v_dir, l_dir, surf.albedo_metal.xyz, surf.norm_rough.w, surf.albedo_metal.w, leaf_tint, wrap);
+    }
+
+    let phase_g = clamp((surf.albedo_metal.w * 2.0) - 1.0, -0.92, 0.92);
+    let dens = select(1.0, f32(aux_q) * (2.0 / 63.0), aux_q != 0u);
+    let glass_s = select(0.0, tint24.x, has_tint);
+    return restir_eval_translucent_bsdf(n_dir, v_dir, l_dir, surf.albedo_metal.xyz, surf.norm_rough.w, phase_g, dens, glass_s);
+}
+
+
+fn restir_concentric_disk(uv: vec2f) -> vec2f {
+    let sx = (2.0 * uv.x) - 1.0;
+    let sy = (2.0 * uv.y) - 1.0;
+    if (abs(sx) <= 1e-7) && (abs(sy) <= 1e-7) {
+        return vec2f(0.0, 0.0);
+    }
+    var rad = 0.0;
+    var theta = 0.0;
+    if abs(sx) > abs(sy) {
+        rad = sx;
+        theta = (0.25 * RESTIR_PI) * (sy / sx);
+    } else {
+        rad = sy;
+        theta = (0.5 * RESTIR_PI) - ((0.25 * RESTIR_PI) * (sx / sy));
+    }
+    return vec2f(rad * cos(theta), rad * sin(theta));
 }
 
 struct LightPointEval {
@@ -20600,13 +20816,15 @@ fn restir_sample_light_point(
     uv: vec2f,
     recv_pos: vec3f,
     recv_norm: vec3f,
-    is_vol: bool,
+    recv_mode: u32,
 ) -> LightPointEval {
     var ev = LightPointEval(vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0), 0.0, 1.0, vec3f(0.0), 0.0, 0u);
     let lmeta = restir_light_meta(lt);
     let kind = lmeta & 15u;
     let two_sided = (lmeta & RESTIR_LMETA_TWO_SIDED) != 0u;
     let range_m = max(lt.pos_range.w, 1e-3);
+    let is_opaque_recv = recv_mode == RESTIR_RECV_OPAQUE;
+    let is_vol = recv_mode == RESTIR_RECV_VOLUMETRIC;
 
     var l_pos = lt.pos_range.xyz;
     var l_norm = vec3f(0.0, 1.0, 0.0);
@@ -20657,6 +20875,16 @@ fn restir_sample_light_point(
         let cr_len = length(cr);
         area_val = max(0.5 * cr_len, 1e-6);
         l_norm = select(vec3f(0.0, -1.0, 0.0), cr / cr_len, cr_len > 1e-8);
+    } else if kind == RESTIR_LIGHT_DISK {
+        let rad = max(lt.axis_u_param.w, 1e-3);
+        let tu = lt.axis_u_param.xyz;
+        let tv = lt.axis_v_meta.xyz;
+        let dk = restir_concentric_disk(uv);
+        l_pos = lt.pos_range.xyz + (tu * (dk.x * rad)) + (tv * (dk.y * rad));
+        let cr = cross(tu, tv);
+        let cr_len = length(cr);
+        area_val = max(RESTIR_PI * rad * rad, 1e-6);
+        l_norm = select(vec3f(0.0, -1.0, 0.0), cr / cr_len, cr_len > 1e-8);
     }
 
     let delta = l_pos - recv_pos;
@@ -20666,8 +20894,8 @@ fn restir_sample_light_point(
     }
     let dist_val = sqrt(d2);
     let wi = delta / dist_val;
-    let ndl = select(max(dot(recv_norm, wi), 0.0), 1.0, is_vol);
-    if (!is_vol) && (ndl <= 0.0) {
+    let ndl = select(1.0, max(dot(recv_norm, wi), 0.0), is_opaque_recv);
+    if is_opaque_recv && (ndl <= 0.0) {
         return ev;
     }
 
@@ -20687,7 +20915,7 @@ fn restir_sample_light_point(
         let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 1e-4), 0.0, 1.0);
         emit_factor = cone_t * cone_t;
         cos_l = max(cd, 0.0);
-    } else if (kind == RESTIR_LIGHT_RECT) || (kind == RESTIR_LIGHT_TUBE) || (kind == RESTIR_LIGHT_SPHERE) || (kind == RESTIR_LIGHT_TRIANGLE) {
+    } else if kind >= RESTIR_LIGHT_RECT {
         let raw_cos = dot(l_norm, -wi);
         cos_l = select(max(raw_cos, 0.0), abs(raw_cos), two_sided);
         emit_factor = cos_l;
@@ -20706,6 +20934,249 @@ fn restir_sample_light_point(
     ev.cos_l = cos_l;
     ev.valid = 1u;
     return ev;
+}
+
+
+
+
+
+struct AreaEmitterDraw {
+    uv_packed: u32,
+    param: f32,
+    pdf_mode: u32,
+}
+
+fn restir_sample_emitter_surface(lt: RestirLight, xi: vec2f, recv_pos: vec3f) -> AreaEmitterDraw {
+    let lmeta = restir_light_meta(lt);
+    let kind = lmeta & 15u;
+    let two_sided = (lmeta & RESTIR_LMETA_TWO_SIDED) != 0u;
+
+    if kind == RESTIR_LIGHT_SPHERE {
+        let rad = max(lt.axis_u_param.w, 1e-3);
+        let c_pos = lt.pos_range.xyz;
+        let to_c = c_pos - recv_pos;
+        let d_c2 = dot(to_c, to_c);
+        let d_c = sqrt(max(d_c2, 1e-12));
+        if d_c > (rad * 1.002) {
+            let sin2_max = clamp((rad * rad) / d_c2, 0.0, 0.999999);
+            let cos_max = sqrt(max(0.0, 1.0 - sin2_max));
+            let one_m_cos = sin2_max / (1.0 + cos_max);
+            let omega = RESTIR_TAU * one_m_cos;
+            if omega > 1e-8 {
+                let w_c = to_c / d_c;
+                let ref_v = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(w_c.y) > 0.9);
+                let tx = normalize(cross(ref_v, w_c));
+                let ty = cross(w_c, tx);
+                let cos_t = 1.0 - (xi.x * one_m_cos);
+                let sin_t = sqrt(max(0.0, 1.0 - (cos_t * cos_t)));
+                let phi = xi.y * RESTIR_TAU;
+                let wi = (tx * (sin_t * cos(phi))) + (ty * (sin_t * sin(phi))) + (w_c * cos_t);
+                let b_proj = d_c * cos_t;
+                let disc = max(0.0, (rad * rad) - (d_c2 - (b_proj * b_proj)));
+                let t_hit = b_proj - sqrt(disc);
+                let x_hit = recv_pos + (wi * t_hit);
+                let ln = normalize(x_hit - c_pos);
+                let u_s = clamp(0.5 * (1.0 - ln.z), 0.0, 1.0);
+                let v_s = fract(atan2(ln.y, ln.x) * (1.0 / RESTIR_TAU));
+                return AreaEmitterDraw(restir_pack_uv(vec2f(u_s, v_s)), omega, 1u);
+            }
+        }
+        let uv_f = restir_orient_sample_uv(lt, xi, recv_pos);
+        return AreaEmitterDraw(restir_pack_uv(uv_f), 0.0, 0u);
+    }
+
+    if kind == RESTIR_LIGHT_RECT {
+        let hu = lt.axis_u_param.xyz;
+        let hv = lt.axis_v_meta.xyz;
+        let ex = hu * 2.0;
+        let ey = hv * 2.0;
+        let ex_len = length(ex);
+        let ey_len = length(ey);
+        if (ex_len > 1e-4) && (ey_len > 1e-4) {
+            let x_ax = ex / ex_len;
+            let y_ax = ey / ey_len;
+            if abs(dot(x_ax, y_ax)) < 1e-2 {
+                var z_ax = cross(x_ax, y_ax);
+                let s_corner = (lt.pos_range.xyz - hu) - hv;
+                let d_vec = s_corner - recv_pos;
+                var z0 = dot(d_vec, z_ax);
+                if z0 > 0.0 {
+                    z_ax = -z_ax;
+                    z0 = -z0;
+                }
+                if abs(z0) > 1e-4 {
+                    let x0 = dot(d_vec, x_ax);
+                    let x1 = x0 + ex_len;
+                    let y0 = dot(d_vec, y_ax);
+                    let y1 = y0 + ey_len;
+                    let v00 = vec3f(x0, y0, z0);
+                    let v10 = vec3f(x1, y0, z0);
+                    let v11 = vec3f(x1, y1, z0);
+                    let v01 = vec3f(x0, y1, z0);
+                    let n0 = normalize(cross(v00, v10));
+                    let n1 = normalize(cross(v10, v11));
+                    let n2 = normalize(cross(v11, v01));
+                    let n3 = normalize(cross(v01, v00));
+                    let g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0));
+                    let g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
+                    let g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0));
+                    let g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
+                    let solid_s = ((g0 + g1) + (g2 + g3)) - RESTIR_TAU;
+                    if solid_s > 1e-3 {
+                        let b0 = n0.z;
+                        let b1 = n2.z;
+                        let k_ang = (RESTIR_TAU - g2) - g3;
+                        let au = (xi.x * solid_s) + k_ang;
+                        let num = (cos(au) * b0) - b1;
+                        let sa = sin(au);
+                        let fu_d = sqrt((num * num) + ((sa * b0) * (sa * b0)));
+                        let sgn_n = select(-1.0, 1.0, num >= 0.0);
+                        let cu = clamp((sgn_n * sa) / max(fu_d, 1e-12), -0.999999, 0.999999);
+                        let xu = clamp(-(cu * z0) / sqrt(max(1.0 - (cu * cu), 1e-12)), x0, x1);
+                        let dd = sqrt((xu * xu) + (z0 * z0));
+                        let h0 = y0 / sqrt((dd * dd) + (y0 * y0));
+                        let h1 = y1 / sqrt((dd * dd) + (y1 * y1));
+                        let hv_c = h0 + (xi.y * (h1 - h0));
+                        let hv2 = hv_c * hv_c;
+                        let yv = clamp(select(y1, (hv_c * dd) / sqrt(max(1.0 - hv2, 1e-12)), hv2 < 0.999999), y0, y1);
+                        let u_s = clamp((xu - x0) / ex_len, 0.0, 1.0);
+                        let v_s = clamp((yv - y0) / ey_len, 0.0, 1.0);
+                        return AreaEmitterDraw(restir_pack_uv(vec2f(u_s, v_s)), solid_s, 1u);
+                    }
+                }
+            }
+        }
+        return AreaEmitterDraw(restir_pack_uv(xi), 0.0, 0u);
+    }
+
+    if (kind == RESTIR_LIGHT_TUBE) && (!two_sided) {
+        let half_ax = lt.axis_u_param.xyz;
+        let rad = max(lt.axis_u_param.w, 1e-3);
+        let half_len = length(half_ax);
+        if half_len > 1e-4 {
+            let ax_dir = half_ax / half_len;
+            let p_rel = recv_pos - lt.pos_range.xyz;
+            let t_proj = dot(p_rel, ax_dir);
+            let perp_v = p_rel - (ax_dir * t_proj);
+            let perp_len2 = dot(perp_v, perp_v);
+            let perp_len = sqrt(max(perp_len2, 1e-12));
+            if perp_len > (rad * 1.005) {
+                let h2 = max(perp_len2, (rad * rad) + 1e-4);
+                let h_val = sqrt(h2);
+                let th_a = atan2(-half_len - t_proj, h_val);
+                let th_b = atan2(half_len - t_proj, h_val);
+                let d_th = th_b - th_a;
+                if d_th > 1e-4 {
+                    let th = th_a + (xi.x * d_th);
+                    let t_rel = h_val * tan(th);
+                    let t_seg = clamp(t_proj + t_rel, -half_len, half_len);
+                    let u_s = clamp(0.5 * ((t_seg / half_len) + 1.0), 0.0, 1.0);
+                    let alpha_max = acos(clamp(rad / perp_len, 0.0, 0.9995));
+                    if alpha_max > 1e-3 {
+                        let to_p = perp_v / perp_len;
+                        let binorm = cross(ax_dir, to_p);
+                        let alpha = ((xi.y * 2.0) - 1.0) * alpha_max;
+                        let rad_d = (to_p * cos(alpha)) + (binorm * sin(alpha));
+                        let ref_u = lt.axis_v_meta.xyz;
+                        let ref_v = cross(ax_dir, ref_u);
+                        let v_s = fract(atan2(dot(rad_d, ref_v), dot(rad_d, ref_u)) * (1.0 / RESTIR_TAU));
+                        let pdf_a = h_val / max(d_th * ((t_rel * t_rel) + h2) * (2.0 * alpha_max) * rad, 1e-12);
+                        return AreaEmitterDraw(restir_pack_uv(vec2f(u_s, v_s)), pdf_a, 2u);
+                    }
+                }
+            }
+        }
+        let uv_t = restir_orient_sample_uv(lt, xi, recv_pos);
+        return AreaEmitterDraw(restir_pack_uv(uv_t), 0.0, 0u);
+    }
+
+    let uv_def = restir_orient_sample_uv(lt, xi, recv_pos);
+    return AreaEmitterDraw(restir_pack_uv(uv_def), 0.0, 0u);
+}
+
+fn restir_emitter_draw_pdf_area(lt: RestirLight, draw: AreaEmitterDraw, ev: LightPointEval) -> f32 {
+    if draw.pdf_mode == 1u {
+        return ev.cos_l / max(draw.param * ev.dist_val * ev.dist_val, 1e-12);
+    }
+    if draw.pdf_mode == 2u {
+        return draw.param;
+    }
+    return 1.0 / max(restir_sample_area_measure(lt, ev.area), 1e-6);
+}
+
+
+
+fn restir_area_rep_dir(lt: RestirLight, recv_pos: vec3f, refl_d: vec3f, fallback_dir: vec3f) -> vec3f {
+    let kind = restir_light_kind(lt);
+    let c_rel = lt.pos_range.xyz - recv_pos;
+    if kind == RESTIR_LIGHT_SPHERE {
+        let rad = max(lt.axis_u_param.w, 1e-3);
+        let c_to_ray = (dot(c_rel, refl_d) * refl_d) - c_rel;
+        let cl = length(c_to_ray);
+        let pt = c_rel + (c_to_ray * clamp(rad / max(cl, 1e-6), 0.0, 1.0));
+        let pl = length(pt);
+        return select(fallback_dir, pt / pl, pl > 1e-6);
+    }
+    if kind == RESTIR_LIGHT_RECT {
+        let hu = lt.axis_u_param.xyz;
+        let hv = lt.axis_v_meta.xyz;
+        let cr = cross(hu, hv);
+        let cl = length(cr);
+        if cl > 1e-6 {
+            let ln = cr / cl;
+            let denom = dot(refl_d, ln);
+            if abs(denom) > 1e-4 {
+                let t_pl = dot(c_rel, ln) / denom;
+                if t_pl > 0.0 {
+                    let hit = (refl_d * t_pl) - c_rel;
+                    let hu2 = max(dot(hu, hu), 1e-6);
+                    let hv2 = max(dot(hv, hv), 1e-6);
+                    let u_c = clamp(dot(hit, hu) / hu2, -1.0, 1.0);
+                    let v_c = clamp(dot(hit, hv) / hv2, -1.0, 1.0);
+                    let pt = c_rel + (hu * u_c) + (hv * v_c);
+                    let pl = length(pt);
+                    return select(fallback_dir, pt / pl, pl > 1e-6);
+                }
+            }
+        }
+    }
+    if kind == RESTIR_LIGHT_DISK {
+        let rad = max(lt.axis_u_param.w, 1e-3);
+        let tu = lt.axis_u_param.xyz;
+        let tv = lt.axis_v_meta.xyz;
+        let cr = cross(tu, tv);
+        let cl = length(cr);
+        if cl > 1e-6 {
+            let ln = cr / cl;
+            let denom = dot(refl_d, ln);
+            if abs(denom) > 1e-4 {
+                let t_pl = dot(c_rel, ln) / denom;
+                if t_pl > 0.0 {
+                    let hit = (refl_d * t_pl) - c_rel;
+                    let u_d = dot(hit, tu);
+                    let v_d = dot(hit, tv);
+                    let rl = sqrt((u_d * u_d) + (v_d * v_d));
+                    let sc = select(1.0, rad / rl, rl > rad);
+                    let pt = c_rel + (tu * (u_d * sc)) + (tv * (v_d * sc));
+                    let pl = length(pt);
+                    return select(fallback_dir, pt / pl, pl > 1e-6);
+                }
+            }
+        }
+    }
+    if kind == RESTIR_LIGHT_TUBE {
+        let ha = lt.axis_u_param.xyz;
+        let l0 = c_rel - ha;
+        let ld = ha * 2.0;
+        let r_dot_ld = dot(refl_d, ld);
+        let num_t = (dot(refl_d, l0) * r_dot_ld) - dot(l0, ld);
+        let den_t = dot(ld, ld) - (r_dot_ld * r_dot_ld);
+        let t_seg = clamp(num_t / max(den_t, 1e-6), 0.0, 1.0);
+        let pt = l0 + (ld * t_seg);
+        let pl = length(pt);
+        return select(fallback_dir, pt / pl, pl > 1e-6);
+    }
+    return fallback_dir;
 }
 
 
@@ -20747,23 +21218,19 @@ fn restir_eval_surface_radiance(
     let uv = restir_unpack_uv(sample_uv_packed);
     let p = surf.pos_depth.xyz;
     let n = surf.norm_rough.xyz;
-    let ev = restir_sample_light_point(lt, uv, p, n, false);
+    let sclass = restir_surface_class(surf);
+    let rmode = select(RESTIR_RECV_OMNI_SURF, RESTIR_RECV_OPAQUE, sclass == RESTIR_SURFACE_OPAQUE);
+    let ev = restir_sample_light_point(lt, uv, p, n, rmode);
     if ev.valid == 0u {
         return vec4f(0.0);
     }
     let v_raw = restir_params.camera_pos_radius.xyz - p;
     let v_len = length(v_raw);
     let v_dir = select(n, v_raw / v_len, v_len > 1e-6);
-    let brdf = restir_eval_brdf(n, v_dir, ev.wi, surf.albedo_metal.xyz, surf.norm_rough.w, surf.albedo_metal.w);
-    let contrib = brdf * ev.radiance_g;
+    let bsdf = restir_eval_surface_bsdf(surf, n, v_dir, ev.wi);
+    let contrib = bsdf * ev.radiance_g;
     let pdf = restir_luma(contrib);
     return vec4f(contrib, pdf);
-}
-
-fn restir_hg_phase(cos_theta: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    let denom = max(1.0 + g2 - (2.0 * g * cos_theta), 1e-4);
-    return ((1.0 - g2) * RESTIR_INV_FOUR_PI) * inverseSqrt(denom * denom * denom);
 }
 
 fn restir_eval_volumetric_radiance(
@@ -20778,7 +21245,7 @@ fn restir_eval_volumetric_radiance(
     }
     let lt = restir_lights[light_id];
     let uv = restir_unpack_uv(sample_uv_packed);
-    let ev = restir_sample_light_point(lt, uv, vol_pos, vec3f(0.0, 1.0, 0.0), true);
+    let ev = restir_sample_light_point(lt, uv, vol_pos, vec3f(0.0, 1.0, 0.0), RESTIR_RECV_VOLUMETRIC);
     if ev.valid == 0u {
         return vec4f(0.0);
     }
@@ -21005,6 +21472,7 @@ fn restir_trace_visibility(
     n: vec3f,
     light_id: u32,
     sample_uv_packed: u32,
+    surf_class: u32,
     is_vol: bool,
 ) -> f32 {
     if (restir_pflags() & RESTIR_PFLAG_USE_SHADOW_RAYS) == 0u {
@@ -21025,12 +21493,23 @@ fn restir_trace_visibility(
         return 1.0;
     }
     let uv = restir_unpack_uv(sample_uv_packed);
-    let ev = restir_sample_light_point(lt, uv, p, n, is_vol);
+    let rmode = select(
+        select(RESTIR_RECV_OMNI_SURF, RESTIR_RECV_OPAQUE, surf_class == RESTIR_SURFACE_OPAQUE),
+        RESTIR_RECV_VOLUMETRIC,
+        is_vol,
+    );
+    let ev = restir_sample_light_point(lt, uv, p, n, rmode);
     if ev.valid == 0u {
         return 0.0;
     }
     let bias_n = select(1e-3, 5e-3, use_scene_bvh || use_hwrt_tlas);
-    let orig = select(p + (n * bias_n), p, is_vol);
+    var bias_dir = n;
+    if surf_class == RESTIR_SURFACE_FOLIAGE_TWOSIDED {
+        bias_dir = select(-n, n, dot(n, ev.wi) >= 0.0);
+    } else if (surf_class == RESTIR_SURFACE_HAIR) || (surf_class == RESTIR_SURFACE_TRANSLUCENT) {
+        bias_dir = ev.wi;
+    }
+    let orig = select(p + (bias_dir * bias_n), p, is_vol);
     let seg = ev.pos - orig;
     let seg_len = length(seg);
     if seg_len <= (2.0 * bias_n) {
@@ -21291,7 +21770,7 @@ fn restir_leaf_light_importance(lt: RestirLight, ctx: BvhQueryCtx) -> f32 {
         light_rad = length(lt.axis_u_param.xyz) + length(lt.axis_v_meta.xyz);
     } else if kind == RESTIR_LIGHT_TUBE {
         light_rad = length(lt.axis_u_param.xyz) + max(lt.axis_u_param.w, 0.0);
-    } else if kind == RESTIR_LIGHT_SPHERE {
+    } else if (kind == RESTIR_LIGHT_SPHERE) || (kind == RESTIR_LIGHT_DISK) {
         light_rad = max(lt.axis_u_param.w, 0.0);
     } else if is_tri {
         light_rad = 0.67 * max(length(lt.axis_u_param.xyz), length(lt.axis_v_meta.xyz));
@@ -21322,9 +21801,10 @@ fn restir_leaf_light_importance(lt: RestirLight, ctx: BvhQueryCtx) -> f32 {
             ndl = max((proj_n + pad_rad) / max(d_eff + pad_rad, 1e-3), 0.05);
         }
         let rough_eff = sqrt(min(ctx.r2_c + (0.18 * pad_rad / max(d_eff, 0.25)), 1.0));
+        let eval_wi = select(wi, restir_area_rep_dir(lt, ctx.p, ctx.refl_d, wi), (kind >= RESTIR_LIGHT_RECT) && ctx.is_flat);
         let brdf_s = select(
             ctx.diff_c + (ctx.f_scale * 0.25),
-            restir_leaf_brdf_scalar(ctx.n, ctx.v_dir, wi, rough_eff, ctx.m_c, ctx.diff_c),
+            restir_leaf_brdf_scalar(ctx.n, ctx.v_dir, eval_wi, rough_eff, ctx.m_c, ctx.diff_c),
             ctx.is_flat,
         );
         brdf_w = max(brdf_s, 0.02) * max(ndl, 0.05);
@@ -21353,7 +21833,7 @@ fn restir_leaf_light_importance(lt: RestirLight, ctx: BvhQueryCtx) -> f32 {
         let ci = lt.axis_v_meta.x;
         let ct = clamp((cd_bound - co) / max(ci - co, 1e-4), 0.05, 1.0);
         emit_w = ct * ct;
-    } else if ((kind == RESTIR_LIGHT_RECT) || is_tri) && ((restir_light_meta(lt) & RESTIR_LMETA_TWO_SIDED) == 0u) {
+    } else if ((kind == RESTIR_LIGHT_RECT) || is_tri || (kind == RESTIR_LIGHT_DISK)) && ((restir_light_meta(lt) & RESTIR_LMETA_TWO_SIDED) == 0u) {
         let ln_raw = cross(lt.axis_u_param.xyz, lt.axis_v_meta.xyz);
         let ln_len2 = dot(ln_raw, ln_raw);
         if ln_len2 > 1e-16 {
@@ -21461,8 +21941,142 @@ fn restir_bvh_sample(
 
 
 
+
+fn restir_bvh_word_f32(node_base: u32, widx: u32) -> f32 {
+    let nd = restir_bvh[node_base + (widx >> 4u)];
+    let lane = widx & 15u;
+    if lane < 4u {
+        if lane == 0u { return nd.bmin_flux.x; }
+        if lane == 1u { return nd.bmin_flux.y; }
+        if lane == 2u { return nd.bmin_flux.z; }
+        return nd.bmin_flux.w;
+    }
+    if lane < 8u {
+        if lane == 4u { return nd.bmax_cos_o.x; }
+        if lane == 5u { return nd.bmax_cos_o.y; }
+        if lane == 6u { return nd.bmax_cos_o.z; }
+        return nd.bmax_cos_o.w;
+    }
+    if lane < 12u {
+        if lane == 8u { return nd.axis_cos_e.x; }
+        if lane == 9u { return nd.axis_cos_e.y; }
+        if lane == 10u { return nd.axis_cos_e.z; }
+        return nd.axis_cos_e.w;
+    }
+    if lane == 12u { return bitcast<f32>(nd.children_meta.x); }
+    if lane == 13u { return bitcast<f32>(nd.children_meta.y); }
+    if lane == 14u { return bitcast<f32>(nd.children_meta.z); }
+    return bitcast<f32>(nd.children_meta.w);
+}
+
+fn restir_bvh_word_u32(node_base: u32, widx: u32) -> u32 {
+    return bitcast<u32>(restir_bvh_word_f32(node_base, widx));
+}
+
+fn restir_has_emissive_cdf() -> bool {
+    if (restir_pflags() & RESTIR_PFLAG_USE_EMISSIVE_CDF) == 0u {
+        return false;
+    }
+    let hdr_idx = restir_params.screen_dims.w;
+    if hdr_idx >= arrayLength(&restir_bvh) {
+        return false;
+    }
+    let hdr = restir_bvh[hdr_idx];
+    return (hdr.children_meta.x == RESTIR_EMISSIVE_CDF_MAGIC) && (hdr.children_meta.y > 0u);
+}
+
+
+fn restir_sample_emissive_alias(hdr_idx: u32, u1: f32, u2: f32) -> BvhPick {
+    let hdr = restir_bvh[hdr_idx];
+    let em_cnt = hdr.children_meta.y;
+    let em_off = hdr.children_meta.z;
+    let alias_off = hdr.children_meta.w;
+    let tot_pow = hdr.bmin_flux.x;
+    if (em_cnt == 0u) || (tot_pow <= 0.0) {
+        return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
+    }
+    let idx = min(u32(clamp(u1, 0.0, 0.9999999) * f32(em_cnt)), em_cnt - 1u);
+    let prob = restir_bvh_word_f32(alias_off, idx * 2u);
+    let alt = restir_bvh_word_u32(alias_off, (idx * 2u) + 1u);
+    let local_pick = select(alt, idx, u2 < prob);
+    let lid = em_off + min(local_pick, em_cnt - 1u);
+    if lid >= restir_params.screen_dims.z {
+        return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
+    }
+    let pmf = max(restir_lights[lid].color_flux.w, 0.0) / max(tot_pow, 1e-12);
+    return BvhPick(lid, pmf);
+}
+
+
+fn restir_sample_emissive_cdf(hdr_idx: u32, u_val: f32) -> BvhPick {
+    let hdr = restir_bvh[hdr_idx];
+    let em_cnt = hdr.children_meta.y;
+    let em_off = hdr.children_meta.z;
+    let cdf_off = bitcast<u32>(hdr.bmin_flux.z);
+    let tot_pow = hdr.bmin_flux.x;
+    if (em_cnt == 0u) || (tot_pow <= 0.0) {
+        return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
+    }
+    let u_q = clamp(u_val, 0.0, 0.9999999);
+    var lo = 0u;
+    var hi = em_cnt - 1u;
+    for (var it = 0u; it < 18u; it = it + 1u) {
+        if lo >= hi {
+            break;
+        }
+        let mid = (lo + hi) >> 1u;
+        let c_mid = restir_bvh_word_f32(cdf_off, mid);
+        if c_mid < u_q {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    let lid = em_off + min(lo, em_cnt - 1u);
+    if lid >= restir_params.screen_dims.z {
+        return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
+    }
+    let pmf = max(restir_lights[lid].color_flux.w, 0.0) / max(tot_pow, 1e-12);
+    return BvhPick(lid, pmf);
+}
+
+
+fn restir_sample_light_unified(
+    ctx: BvhQueryCtx,
+    u_strat: f32,
+    rng: ptr<function, u32>,
+) -> BvhPick {
+    if restir_has_emissive_cdf() {
+        let hdr_idx = restir_params.screen_dims.w;
+        let hdr = restir_bvh[hdr_idx];
+        let p_em = clamp(hdr.bmin_flux.w, 0.0, 1.0);
+        let has_bvh = (hdr_idx > 0u) && (p_em < 0.9999);
+        if !has_bvh {
+            let u2 = restir_next_f32(rng);
+            return restir_sample_emissive_alias(hdr_idx, u_strat, u2);
+        }
+        if u_strat < p_em {
+            let u_em = clamp(u_strat / max(p_em, 1e-6), 0.0, 0.9999999);
+            let pick_e = restir_sample_emissive_cdf(hdr_idx, u_em);
+            return BvhPick(pick_e.light_id, pick_e.pmf * p_em);
+        }
+        let p_bvh = max(1.0 - p_em, 1e-6);
+        let u_b = clamp((u_strat - p_em) / p_bvh, 0.0, 0.9999999);
+        let pick_b = restir_bvh_sample(ctx, u_b, rng);
+        return BvhPick(pick_b.light_id, pick_b.pmf * p_bvh);
+    }
+    return restir_bvh_sample(ctx, u_strat, rng);
+}
+
+
+
+
+
 fn restir_geo_similar(a: RestirSurface, b: RestirSurface) -> bool {
     if (!restir_surface_valid(a)) || (!restir_surface_valid(b)) {
+        return false;
+    }
+    if restir_surface_class(a) != restir_surface_class(b) {
         return false;
     }
     let id_a = restir_surface_id(a);
@@ -21506,10 +22120,14 @@ fn restir_di_initial(
     let valid_px = in_bounds && restir_surface_valid(surf) && (restir_params.screen_dims.z > 0u);
 
 
+
+
+    let sclass = restir_surface_class(surf);
+    let is_opaque_px = valid_px && (sclass == RESTIR_SURFACE_OPAQUE);
     let p_in = surf.pos_depth.xyz;
     let p_min_l = select(vec4f(1e20, 1e20, 1e20, 0.0), vec4f(p_in, 0.0), valid_px);
     let p_max_l = select(vec4f(-1e20, -1e20, -1e20, 0.0), vec4f(p_in, 0.0), valid_px);
-    let n_sum_l = select(vec4f(0.0), vec4f(surf.norm_rough.xyz, 1.0), valid_px);
+    let n_sum_l = select(vec4f(0.0), vec4f(surf.norm_rough.xyz, 1.0), is_opaque_px);
     let mat_l = select(
         vec4f(1.0, 1.0, 0.0, 0.0),
         vec4f(clamp(surf.norm_rough.w, 0.04, 1.0), clamp(surf.albedo_metal.w, 0.0, 1.0), clamp(surf.albedo_metal.w, 0.0, 1.0), 1.0),
@@ -21548,13 +22166,13 @@ fn restir_di_initial(
         let inv_pool = 1.0 / f32(pool_sz);
         let idx0 = select(local_idx, local_idx << 1u, two_per_lane);
         let s0 = f32(restir_pcg(tile_hash ^ (idx0 * 0x9e3779b9u)) >> 8u) * (1.0 / 16777216.0);
-        let pick0 = restir_bvh_sample(tile_ctx, (f32(idx0) + fract(s0 + frame_phi)) * inv_pool, &tile_rng);
+        let pick0 = restir_sample_light_unified(tile_ctx, (f32(idx0) + fract(s0 + frame_phi)) * inv_pool, &tile_rng);
         cand_id0 = pick0.light_id;
         cand_pmf0 = pick0.pmf;
         if two_per_lane {
             let idx1 = idx0 + 1u;
             let s1 = f32(restir_pcg(tile_hash ^ (idx1 * 0x9e3779b9u)) >> 8u) * (1.0 / 16777216.0);
-            let pick1 = restir_bvh_sample(tile_ctx, (f32(idx1) + fract(s1 + frame_phi)) * inv_pool, &tile_rng);
+            let pick1 = restir_sample_light_unified(tile_ctx, (f32(idx1) + fract(s1 + frame_phi)) * inv_pool, &tile_rng);
             cand_id1 = pick1.light_id;
             cand_pmf1 = pick1.pmf;
         }
@@ -21572,6 +22190,7 @@ fn restir_di_initial(
 
     let p = surf.pos_depth.xyz;
     let n = surf.norm_rough.xyz;
+    let rmode = select(RESTIR_RECV_OMNI_SURF, RESTIR_RECV_OPAQUE, sclass == RESTIR_SURFACE_OPAQUE);
     let v_raw0 = restir_params.camera_pos_radius.xyz - p;
     let v_len0 = length(v_raw0);
     let v_dir0 = select(n, v_raw0 / v_len0, v_len0 > 1e-6);
@@ -21602,20 +22221,25 @@ fn restir_di_initial(
             continue;
         }
         let lt = restir_lights[lid];
-        let uv_raw = restir_orient_sample_uv(lt, restir_owen_pair((frame_idx * m_init) + ci, owen_s0, owen_s1), p);
-        let uv_packed = restir_pack_uv(uv_raw);
+        let xi_bn = restir_blue_noise_pair(gid.x, gid.y, frame_idx, (frame_idx * m_init) + ci, owen_s0, owen_s1);
+        let draw = restir_sample_emitter_surface(lt, xi_bn, p);
+        let uv_packed = draw.uv_packed;
         let uv_q = restir_unpack_uv(uv_packed);
-        let ev = restir_sample_light_point(lt, uv_q, p, n, false);
+        let ev = restir_sample_light_point(lt, uv_q, p, n, rmode);
         if ev.valid == 0u {
             continue;
         }
-        let brdf = restir_eval_brdf(n, v_dir0, ev.wi, surf.albedo_metal.xyz, surf.norm_rough.w, surf.albedo_metal.w);
-        let target_pdf = restir_luma(brdf * ev.radiance_g);
+        let bsdf = restir_eval_surface_bsdf(surf, n, v_dir0, ev.wi);
+        let target_pdf = restir_luma(bsdf * ev.radiance_g);
         if target_pdf <= 0.0 {
             continue;
         }
-        let p_source = lpmf / max(restir_sample_area_measure(lt, ev.area), 1e-6);
-        let ris_w = target_pdf / max(p_source, 1e-12);
+        let pdf_area = restir_emitter_draw_pdf_area(lt, draw, ev);
+        let p_source = lpmf * pdf_area;
+        if p_source <= 1e-15 {
+            continue;
+        }
+        let ris_w = target_pdf / p_source;
         res.w_sum = res.w_sum + ris_w;
         if (restir_next_f32(&rng) * res.w_sum) < ris_w {
             res.light_id = lid;
@@ -21628,7 +22252,7 @@ fn restir_di_initial(
     if (res.light_id != RESTIR_INVALID_LIGHT) && (res.target_pdf > 0.0) && (res.w_sum > 0.0) {
         res.W = res.w_sum / (f32(valid_m) * res.target_pdf);
 
-        let vis = restir_trace_visibility(p, n, res.light_id, res.sample_uv_packed, false);
+        let vis = restir_trace_visibility(p, n, res.light_id, res.sample_uv_packed, sclass, false);
         if vis <= 0.0 {
 
             res.W = 0.0;
@@ -21693,6 +22317,8 @@ fn restir_di_temporal(@builtin(global_invocation_id) gid: vec3u) {
     let j_lim = max(restir_params.thresholds.z, 2.0);
     var rng = restir_seed(gid.x, gid.y, restir_params.frame_cfg.x, 202u);
 
+    let sclass_t = restir_surface_class(surf);
+    let rmode_t = select(RESTIR_RECV_OMNI_SURF, RESTIR_RECV_OPAQUE, sclass_t == RESTIR_SURFACE_OPAQUE);
 
 
     var w_curr = 0.0;
@@ -21703,7 +22329,7 @@ fn restir_di_temporal(@builtin(global_invocation_id) gid: vec3u) {
             let lkind_c = restir_light_kind(lt_c);
             let is_area_c = lkind_c >= RESTIR_LIGHT_RECT;
             let two_s_c = (restir_light_meta(lt_c) & RESTIR_LMETA_TWO_SIDED) != 0u;
-            let ev_lc = restir_sample_light_point(lt_c, restir_unpack_uv(curr.sample_uv_packed), prev_surf.pos_depth.xyz, prev_surf.norm_rough.xyz, false);
+            let ev_lc = restir_sample_light_point(lt_c, restir_unpack_uv(curr.sample_uv_packed), prev_surf.pos_depth.xyz, prev_surf.norm_rough.xyz, rmode_t);
             let jac_c = restir_area_jacobian(surf.pos_depth.xyz, prev_surf.pos_depth.xyz, ev_lc.pos, ev_lc.l_norm, is_area_c, two_s_c);
             if (jac_c <= (1.0 / j_lim)) || (jac_c >= j_lim) {
                 p_at_prev = 0.0;
@@ -21724,7 +22350,7 @@ fn restir_di_temporal(@builtin(global_invocation_id) gid: vec3u) {
             let lkind = restir_light_kind(lt_p);
             let is_area = lkind >= RESTIR_LIGHT_RECT;
             let two_s = (restir_light_meta(lt_p) & RESTIR_LMETA_TWO_SIDED) != 0u;
-            let ev_lp = restir_sample_light_point(lt_p, restir_unpack_uv(prev.sample_uv_packed), surf.pos_depth.xyz, surf.norm_rough.xyz, false);
+            let ev_lp = restir_sample_light_point(lt_p, restir_unpack_uv(prev.sample_uv_packed), surf.pos_depth.xyz, surf.norm_rough.xyz, rmode_t);
             let jac = restir_area_jacobian(prev_surf.pos_depth.xyz, surf.pos_depth.xyz, ev_lp.pos, ev_lp.l_norm, is_area, two_s);
             if (jac > (1.0 / j_lim)) && (jac < j_lim) {
                 let denom_p = (c_curr * p_prev_at_curr) + (c_prev * prev.target_pdf);
@@ -21961,7 +22587,8 @@ fn restir_di_spatial(
 
             if do_neigh_branch {
 
-                let vis_r = restir_trace_visibility(surf.pos_depth.xyz, surf.norm_rough.xyz, n_light, n_uv, false);
+                let sclass_r = restir_surface_class(surf);
+                let vis_r = restir_trace_visibility(surf.pos_depth.xyz, surf.norm_rough.xyz, n_light, n_uv, sclass_r, false);
                 let b_w = w_neigh / max(p_n, 1e-6);
                 let a_w = max(w_tot - b_w, 0.0);
                 if vis_r > 0.5 {
@@ -22014,7 +22641,8 @@ fn restir_di_spatial(
                     let ns = restir_gbuf[slot_idx[j_star]];
                     let p_c_at_j = restir_eval_surface_radiance(ns, canon.light_id, canon.sample_uv_packed).w;
                     if p_c_at_j > 0.0 {
-                        let vis_j = restir_trace_visibility(ns.pos_depth.xyz, ns.norm_rough.xyz, canon.light_id, canon.sample_uv_packed, false);
+                        let sclass_j = restir_surface_class(ns);
+                        let vis_j = restir_trace_visibility(ns.pos_depth.xyz, ns.norm_rough.xyz, canon.light_id, canon.sample_uv_packed, sclass_j, false);
                         if vis_j < 0.5 {
                             let denom_ju = (ac_canon * canon.target_pdf) + (c_neighbors * p_c_at_j);
                             let m_cj_unsh = select(1.0, (ac_canon * canon.target_pdf) / denom_ju, denom_ju > 0.0);
@@ -22072,7 +22700,8 @@ fn restir_di_shade(@builtin(global_invocation_id) gid: vec3u) {
     let already_lit = ((res.flags & RESTIR_RFLAG_VIS_TESTED) != 0u) && ((res.flags & RESTIR_RFLAG_VIS_LIT) != 0u);
     let force_vis = (restir_pflags() & RESTIR_PFLAG_FORCE_FINAL_VIS) != 0u;
     if force_vis || (!already_lit) {
-        vis = restir_trace_visibility(surf.pos_depth.xyz, surf.norm_rough.xyz, res.light_id, res.sample_uv_packed, false);
+        let sclass_sh = restir_surface_class(surf);
+        vis = restir_trace_visibility(surf.pos_depth.xyz, surf.norm_rough.xyz, res.light_id, res.sample_uv_packed, sclass_sh, false);
     }
     let ev = restir_eval_surface_radiance(surf, res.light_id, res.sample_uv_packed);
     let lit = ev.xyz * (res.W * vis);
@@ -22142,7 +22771,7 @@ fn restir_di_volumetric(
         var brick_rng = restir_seed((wid.x * 31u) ^ (local_idx * 13u), (wid.y * 17u) ^ (wid.z << 8u), frame_idx, 421u);
         let s_base = f32(restir_pcg(brick_hash ^ (local_idx * 0x9e3779b9u)) >> 8u) * (1.0 / 16777216.0);
         let u_strat = (f32(local_idx) + fract(s_base + frame_phi)) * (1.0 / 64.0);
-        let pick = restir_bvh_sample(vol_ctx, u_strat, &brick_rng);
+        let pick = restir_sample_light_unified(vol_ctx, u_strat, &brick_rng);
         cand_id = pick.light_id;
         cand_pmf = pick.pmf;
     }
@@ -22191,9 +22820,10 @@ fn restir_di_volumetric(
                 continue;
             }
             let lt = restir_lights[lid];
-            let uv_raw = restir_orient_sample_uv(lt, restir_owen_pair((frame_idx * m_init) + ci, owen_s0, owen_s1), vol_pos);
-            let uv_packed = restir_pack_uv(uv_raw);
-            let ev_l = restir_sample_light_point(lt, restir_unpack_uv(uv_packed), vol_pos, vec3f(0.0, 1.0, 0.0), true);
+            let xi_v = restir_owen_pair((frame_idx * m_init) + ci, owen_s0, owen_s1);
+            let draw_v = restir_sample_emitter_surface(lt, xi_v, vol_pos);
+            let uv_packed = draw_v.uv_packed;
+            let ev_l = restir_sample_light_point(lt, restir_unpack_uv(uv_packed), vol_pos, vec3f(0.0, 1.0, 0.0), RESTIR_RECV_VOLUMETRIC);
             if ev_l.valid == 0u {
                 continue;
             }
@@ -22202,8 +22832,11 @@ fn restir_di_volumetric(
             if tpdf <= 0.0 {
                 continue;
             }
-            let p_src = lpmf / max(restir_sample_area_measure(lt, ev_l.area), 1e-6);
-            let rw = tpdf / max(p_src, 1e-12);
+            let p_src = lpmf * restir_emitter_draw_pdf_area(lt, draw_v, ev_l);
+            if p_src <= 1e-15 {
+                continue;
+            }
+            let rw = tpdf / p_src;
             sub.w_sum = sub.w_sum + rw;
             if (restir_next_f32(&rng) * sub.w_sum) < rw {
                 sub.light_id = lid;
@@ -22212,7 +22845,7 @@ fn restir_di_volumetric(
             }
         }
         if (sub.light_id != RESTIR_INVALID_LIGHT) && (sub.target_pdf > 0.0) && (sub.w_sum > 0.0) {
-            let vis = restir_trace_visibility(vol_pos, vec3f(0.0, 1.0, 0.0), sub.light_id, sub.sample_uv_packed, true);
+            let vis = restir_trace_visibility(vol_pos, vec3f(0.0, 1.0, 0.0), sub.light_id, sub.sample_uv_packed, RESTIR_SURFACE_OPAQUE, true);
             if vis > 0.0 {
                 let sw = 0.5 * (sub.w_sum / f32(m_half));
                 w_pair_sum = w_pair_sum + sw;

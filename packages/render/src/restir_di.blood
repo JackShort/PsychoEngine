@@ -36,11 +36,22 @@ pub const RESTIR_LIGHT_RECT: u32           = 2u32
 pub const RESTIR_LIGHT_TUBE: u32           = 3u32
 pub const RESTIR_LIGHT_SPHERE: u32         = 4u32
 pub const RESTIR_LIGHT_TRIANGLE: u32       = 5u32
+pub const RESTIR_LIGHT_DISK: u32           = 6u32
 
 pub const RESTIR_LMETA_TWO_SIDED: u32      = 16u32
 pub const RESTIR_LMETA_CASTS_SHADOW: u32   = 32u32
 pub const RESTIR_LMETA_VOLUMETRIC: u32     = 64u32
 pub const RESTIR_LMETA_DYNAMIC: u32        = 128u32
+pub const RESTIR_LMETA_EMISSIVE_MESH: u32  = 256u32
+
+pub const RESTIR_SURFACE_OPAQUE: u32           = 0u32
+pub const RESTIR_SURFACE_HAIR: u32             = 1u32
+pub const RESTIR_SURFACE_FOLIAGE_TWOSIDED: u32 = 2u32
+pub const RESTIR_SURFACE_TRANSLUCENT: u32      = 3u32
+
+pub const RESTIR_RECV_OPAQUE: u32          = 0u32
+pub const RESTIR_RECV_OMNI_SURF: u32       = 1u32
+pub const RESTIR_RECV_VOLUMETRIC: u32      = 2u32
 
 pub const RESTIR_RFLAG_VALID: u32          = 1u32
 pub const RESTIR_RFLAG_VIS_TESTED: u32     = 2u32
@@ -55,6 +66,8 @@ pub const RESTIR_PFLAG_USE_SHADOW_RAYS: u32  = 8u32
 pub const RESTIR_PFLAG_FORCE_FINAL_VIS: u32  = 16u32
 pub const RESTIR_PFLAG_USE_SCENE_BVH: u32    = 32u32
 pub const RESTIR_PFLAG_USE_HWRT_TLAS: u32    = 64u32
+pub const RESTIR_PFLAG_USE_EMISSIVE_CDF: u32 = 128u32
+pub const RESTIR_EMISSIVE_CDF_MAGIC: u32     = 0x4543_4446u32
 
 // ---------------------------------------------------------------------------
 // GPU Structs (ALL <= 96 B < 104 B, 100% Byte-Locked to `restir_di.wgsl`)
@@ -543,6 +556,67 @@ pub fn RestirLight.triangle(
     }
 }
 
+/// Creates a dynamic disk area light (`normal` points in emission direction, `flags` uses `AREA_FLAG_*`).
+pub fn RestirLight.disk(
+    center: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    radius: f32,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    flags: u32,
+) -> RestirLight {
+    let n = normal.normalize()
+    let tu = restir_ortho_axis(n)
+    // Ensure cross(tu, tv) == n! Since cross(tu, n) is perpendicular to both, cross(tu, cross(n, tu)) == n!
+    let tv = n.cross(tu).normalize()
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let area = pe_math.f32_max(RESTIR_PI * rad * rad, 1.0e-6f32)
+    let peak_i = pe_math.f32_max(area * restir_luma(radiance), 0.0f32)
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let casts_shadow = (flags & AREA_FLAG_CASTS_SHADOW) != 0u32
+    RestirLight {
+        pos_range: f32x4(center.x, center.y, center.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        color_flux: f32x4(radiance.x, radiance.y, radiance.z, peak_i)
+        axis_u_param: f32x4(tu.x, tu.y, tu.z, rad)
+        axis_v_meta: f32x4(tv.x, tv.y, tv.z, restir_pack_meta(RESTIR_LIGHT_DISK, two_sided, casts_shadow, true, 0u32))
+    }
+}
+
+/// Creates a capsule/tube area light from segment endpoints `(p0, p1)` and `radius` (`flags` uses `AREA_FLAG_*`).
+pub fn RestirLight.capsule(
+    p0: pe_math.Vec3,
+    p1: pe_math.Vec3,
+    radius: f32,
+    range_m: f32,
+    radiance: pe_math.Vec3,
+    flags: u32,
+) -> RestirLight {
+    let center = p0.add(p1).scale(0.5f32)
+    let half_axis = p1.sub(p0).scale(0.5f32)
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let casts_shadow = (flags & AREA_FLAG_CASTS_SHADOW) != 0u32
+    RestirLight.tube(center, half_axis, radius, range_m, radiance, two_sided, casts_shadow)
+}
+
+/// Extracts the packed 2-bit `SURFACE_*` class tag from `RestirSurface.motion_id.w`.
+@inline @deterministic
+pub fn RestirSurface.surface_class(s: RestirSurface) -> u32 {
+    std.f32.to_bits(restir_f4(s.motion_id)[3u64]) & 3u32
+}
+
+/// Returns a copy of `s` tagged with packed `(surface_class, aux_u6, tint)` metadata in `motion_id.w`.
+@inline @deterministic
+pub fn RestirSurface.with_class_meta(s: RestirSurface, surface_class: u32, aux_u6: u32, tint: pe_math.Vec3) -> RestirSurface {
+    let mi = restir_f4(s.motion_id)
+    let meta = mega_pack_surface_meta(surface_class, aux_u6, tint)
+    RestirSurface {
+        pos_depth: s.pos_depth
+        norm_rough: s.norm_rough
+        albedo_metal: s.albedo_metal
+        motion_id: f32x4(mi[0u64], mi[1u64], mi[2u64], std.f32.from_bits(meta))
+    }
+}
+
 /// Converts an existing engine `art.RadianceLight` (`OESceneLamp`) into a 64-byte `RestirLight`.
 pub fn RestirLight.from_radiance_light(rl: art.RadianceLight) -> RestirLight {
     let pos = pe_math.vec3(rl.pos_radius[0u64], rl.pos_radius[1u64], rl.pos_radius[2u64])
@@ -575,6 +649,10 @@ pub fn RestirLight.from_radiance_light(rl: art.RadianceLight) -> RestirLight {
         let rad = pe_math.f32_max(rl.cone[3u64], 0.01f32)
         let area = 4.0f32 * RESTIR_PI * rad * rad
         return RestirLight.sphere(pos, rad, range_m, intensity.scale(1.0f32 / pe_math.f32_max(area, 1.0e-5f32)), true)
+    } else if shape_kind == 4u32 {
+        let rad = pe_math.f32_max(rl.cone[3u64], 0.01f32)
+        let area = RESTIR_PI * rad * rad
+        return RestirLight.disk(pos, dir, rad, range_m, intensity.scale(1.0f32 / pe_math.f32_max(area * RESTIR_INV_PI, 1.0e-5f32)), AREA_FLAG_CASTS_SHADOW)
     } else if rl.cone[0u64] > 0.0f32 {
         return RestirLight.spot(pos, dir, range_m, intensity, rl.cone[0u64], rl.direction[3u64], true)
     }
@@ -707,6 +785,20 @@ priv fn restir_light_bounds(lt: RestirLight) -> LightBoundInfo {
         let ext = pe_math.vec3(rad, rad, rad)
         bmin = p.sub(ext)
         bmax = p.add(ext)
+    } else if kind == RESTIR_LIGHT_DISK {
+        let rad = pe_math.f32_max(restir_f4(lt.axis_u_param)[3u64], 1.0e-3f32)
+        let ext = pe_math.vec3(rad, rad, rad)
+        bmin = p.sub(ext)
+        bmax = p.add(ext)
+        if !two_sided {
+            let cr = lt.axis_u().cross(lt.axis_v())
+            let cl = cr.length()
+            if cl > 1.0e-8f32 {
+                axis = cr.scale(1.0f32 / cl)
+                cos_o = 1.0f32
+                cos_e = 0.0f32
+            }
+        }
     } else if kind == RESTIR_LIGHT_TRIANGLE {
         let v1 = p.add(lt.axis_u())
         let v2 = p.add(lt.axis_v())
@@ -1278,6 +1370,301 @@ pub fn RestirLightBvh.sample_alias(bvh: view RestirLightBvh, u1: f32, u2: f32) -
 }
 
 // ---------------------------------------------------------------------------
+// Emissive Triangle Mesh Lights (`EmissiveMeshCdf`) — O(1) Alias Table + O(log N) CDF
+// ---------------------------------------------------------------------------
+
+/// 64-byte GPU-friendly emissive scene triangle record (`v0, e1, e2, normal, HDR radiance, area, power`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct EmissiveTriangleGpu {
+    pub v0_range: simd<f32, 4>     // xyz = v0, w = range_m
+    pub e1_area: simd<f32, 4>      // xyz = v1 - v0, w = area
+    pub e2_power: simd<f32, 4>     // xyz = v2 - v0, w = power_weight (area * luma(radiance))
+    pub rad_flags: simd<f32, 4>    // xyz = HDR emitted radiance, w = bitcast<f32>(meta_flags)
+}
+
+@deterministic
+pub fn EmissiveTriangleGpu.new(
+    v0: pe_math.Vec3,
+    v1: pe_math.Vec3,
+    v2: pe_math.Vec3,
+    radiance: pe_math.Vec3,
+    range_m: f32,
+    flags: u32,
+) -> EmissiveTriangleGpu {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let area = pe_math.f32_max(0.5f32 * e1.cross(e2).length(), 1.0e-6f32)
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let casts_shadow = (flags & AREA_FLAG_CASTS_SHADOW) != 0u32
+    let power = pe_math.f32_max(area * restir_luma(radiance), 0.0f32)
+    let meta = (RESTIR_LIGHT_TRIANGLE & 15u32)
+        | (if two_sided { RESTIR_LMETA_TWO_SIDED } else { 0u32 })
+        | (if casts_shadow { RESTIR_LMETA_CASTS_SHADOW } else { 0u32 })
+        | RESTIR_LMETA_VOLUMETRIC
+        | RESTIR_LMETA_EMISSIVE_MESH
+    EmissiveTriangleGpu {
+        v0_range: f32x4(v0.x, v0.y, v0.z, pe_math.f32_max(range_m, 1.0e-3f32))
+        e1_area: f32x4(e1.x, e1.y, e1.z, area)
+        e2_power: f32x4(e2.x, e2.y, e2.z, power)
+        rad_flags: f32x4(radiance.x, radiance.y, radiance.z, std.f32.from_bits(meta))
+    }
+}
+
+@inline @deterministic
+pub fn EmissiveTriangleGpu.area(t: EmissiveTriangleGpu) -> f32 { restir_f4(t.e1_area)[3u64] }
+
+@inline @deterministic
+pub fn EmissiveTriangleGpu.power_weight(t: EmissiveTriangleGpu) -> f32 { restir_f4(t.e2_power)[3u64] }
+
+@inline @deterministic
+pub fn EmissiveTriangleGpu.normal(t: EmissiveTriangleGpu) -> pe_math.Vec3 {
+    let e1a = restir_f4(t.e1_area)
+    let e2p = restir_f4(t.e2_power)
+    let cr = pe_math.vec3(e1a[0u64], e1a[1u64], e1a[2u64]).cross(pe_math.vec3(e2p[0u64], e2p[1u64], e2p[2u64]))
+    let cl = cr.length()
+    if cl > 1.0e-8f32 { cr.scale(1.0f32 / cl) } else { pe_math.Vec3.unit_y() }
+}
+
+@inline @deterministic
+pub fn EmissiveTriangleGpu.to_restir_light(t: EmissiveTriangleGpu) -> RestirLight {
+    let e2p = restir_f4(t.e2_power)
+    let rf = restir_f4(t.rad_flags)
+    RestirLight {
+        pos_range: t.v0_range
+        color_flux: f32x4(rf[0u64], rf[1u64], rf[2u64], e2p[3u64])
+        axis_u_param: t.e1_area
+        axis_v_meta: f32x4(e2p[0u64], e2p[1u64], e2p[2u64], rf[3u64])
+    }
+}
+
+/// GPU-friendly power-weighted Alias Table + Binary-Search CDF over emissive scene triangles
+/// (neon signs, lava, fireflies, glowing windows, screens) for O(1) MegaLights ReSTIR DI sampling!
+pub struct EmissiveMeshCdf {
+    pub triangles: Vec<EmissiveTriangleGpu>
+    pub alias_table: Vec<RestirAliasEntry>
+    pub cdf: Vec<f32>
+    pub total_power: f32
+    pub total_area: f32
+}
+
+pub fn EmissiveMeshCdf.new() -> EmissiveMeshCdf {
+    EmissiveMeshCdf {
+        triangles: []
+        alias_table: []
+        cdf: []
+        total_power: 0.0f32
+        total_area: 0.0f32
+    }
+}
+
+pub fn EmissiveMeshCdf.push_triangle(
+    mut em: EmissiveMeshCdf,
+    v0: pe_math.Vec3,
+    v1: pe_math.Vec3,
+    v2: pe_math.Vec3,
+    radiance: pe_math.Vec3,
+    range_m: f32,
+    flags: u32,
+) {
+    let tri = EmissiveTriangleGpu.new(v0, v1, v2, radiance, range_m, flags)
+    if tri.power_weight() > 1.0e-7f32 {
+        em.triangles.push(tri)
+    }
+}
+
+/// Appends an emissive quad split into 2 triangles `(v0, v1, v2)` and `(v0, v2, v3)`.
+pub fn EmissiveMeshCdf.push_quad(
+    mut em: EmissiveMeshCdf,
+    v0: pe_math.Vec3,
+    v1: pe_math.Vec3,
+    v2: pe_math.Vec3,
+    v3: pe_math.Vec3,
+    radiance: pe_math.Vec3,
+    range_m: f32,
+    flags: u32,
+) {
+    em.push_triangle(v0, v1, v2, radiance, range_m, flags)
+    em.push_triangle(v0, v2, v3, radiance, range_m, flags)
+}
+
+/// Extracts all triangles from an `art.PrimitiveMesh` transformed by `world_xf` with HDR `radiance`.
+pub fn EmissiveMeshCdf.push_primitive_mesh(
+    mut em: EmissiveMeshCdf,
+    mesh: view art.PrimitiveMesh,
+    world_xf: pe_math.Mat4,
+    radiance: pe_math.Vec3,
+    range_m: f32,
+    flags: u32,
+) {
+    let verts: view Vec<art.ModelVertex> = mesh.vertices
+    let idxs: view Vec<u32> = mesh.indices
+    let tri_n = idxs.len() / 3u64
+    for ti in 0u64..tri_n {
+        let i0 = idxs[ti * 3u64].to_u64()
+        let i1 = idxs[ti * 3u64 + 1u64].to_u64()
+        let i2 = idxs[ti * 3u64 + 2u64].to_u64()
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() { continue }
+        let p0 = world_xf.transform_point3(pe_math.Vec3.from_array(verts[i0].pos))
+        let p1 = world_xf.transform_point3(pe_math.Vec3.from_array(verts[i1].pos))
+        let p2 = world_xf.transform_point3(pe_math.Vec3.from_array(verts[i2].pos))
+        em.push_triangle(p0, p1, p2, radiance, range_m, flags)
+    }
+}
+
+/// Builds the O(N) power-weighted Vose Alias Table and normalized binary-search CDF in-place.
+@deterministic
+pub fn EmissiveMeshCdf.build(mut em: EmissiveMeshCdf) {
+    let n = em.triangles.len()
+    em.alias_table = Vec.new<RestirAliasEntry>()
+    em.cdf = Vec.new<f32>()
+    em.total_power = 0.0f32
+    em.total_area = 0.0f32
+    if n == 0u64 { return }
+
+    let tot_p = 0.0f64
+    let tot_a = 0.0f64
+    let lights = Vec.with_capacity<RestirLight>(n)
+    for i in 0u64..n {
+        let tri = em.triangles[i]
+        tot_p += pe_math.f32_max(tri.power_weight(), 0.0f32).to_f64()
+        tot_a += pe_math.f32_max(tri.area(), 0.0f32).to_f64()
+        lights.push(tri.to_restir_light())
+    }
+    let (alias_tbl, _) = restir_build_alias_table(lights.view_of())
+    let cdf_v = Vec.with_capacity<f32>(n)
+    let acc = 0.0f64
+    let inv_p = if tot_p > 1.0e-12 { 1.0 / tot_p } else { 1.0 / n.to_f64() }
+    for i in 0u64..n {
+        let w = if tot_p > 1.0e-12 { pe_math.f32_max(em.triangles[i].power_weight(), 0.0f32).to_f64() } else { 1.0 }
+        acc += w
+        let v = if i + 1u64 == n { 1.0f32 } else { pe_math.f32_clamp((acc * inv_p).to_f32(), 0.0f32, 1.0f32) }
+        cdf_v.push(v)
+    }
+    em.alias_table = move alias_tbl
+    em.cdf = move cdf_v
+    em.total_power = tot_p.to_f32()
+    em.total_area = tot_a.to_f32()
+}
+
+/// O(1) power-weighted emissive triangle draw via Vose Alias Table. Returns `(tri_idx, pmf)`.
+@inline @deterministic
+pub fn EmissiveMeshCdf.sample_alias(em: view EmissiveMeshCdf, u1: f32, u2: f32) -> (u32, f32) {
+    let n = em.alias_table.len()
+    if n == 0u64 || em.total_power <= 0.0f32 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+    let idx = std.num.min<u64>((pe_math.f32_clamp(u1, 0.0f32, 0.9999999f32) * n.to_f32()).to_u64(), n - 1u64)
+    let entry = em.alias_table[idx]
+    let picked = if u2 < entry.prob { idx.to_u32() } else { entry.alt_id }
+    let pmf = pe_math.f32_max(em.triangles[picked.to_u64()].power_weight(), 0.0f32) / em.total_power
+    (picked, pmf)
+}
+
+/// O(log N) power-weighted emissive triangle draw via binary search on `em.cdf`. Returns `(tri_idx, pmf)`.
+@deterministic
+pub fn EmissiveMeshCdf.sample_cdf(em: view EmissiveMeshCdf, u_val: f32) -> (u32, f32) {
+    let n = em.cdf.len()
+    if n == 0u64 || em.total_power <= 0.0f32 { return (RESTIR_INVALID_LIGHT, 0.0f32) }
+    let uq = pe_math.f32_clamp(u_val, 0.0f32, 0.9999999f32)
+    let lo = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        if em.cdf[mid] < uq { lo = mid + 1u64 } else { hi = mid }
+    }
+    let pmf = pe_math.f32_max(em.triangles[lo].power_weight(), 0.0f32) / em.total_power
+    (lo.to_u32(), pmf)
+}
+
+/// Converts all emissive triangles into `RestirLight` records (`RESTIR_LIGHT_TRIANGLE | RESTIR_LMETA_EMISSIVE_MESH`).
+pub fn EmissiveMeshCdf.to_restir_lights(em: view EmissiveMeshCdf) -> Vec<RestirLight> {
+    let n = em.triangles.len()
+    let out = Vec.with_capacity<RestirLight>(n)
+    for i in 0u64..n {
+        out.push(em.triangles[i].to_restir_light())
+    }
+    move out
+}
+
+priv fn restir_node_from_words(w: [u32; 16]) -> RestirLightNode {
+    RestirLightNode {
+        bmin_flux: f32x4(
+            std.f32.from_bits(w[0u64]), std.f32.from_bits(w[1u64]),
+            std.f32.from_bits(w[2u64]), std.f32.from_bits(w[3u64]),
+        )
+        bmax_cos_o: f32x4(
+            std.f32.from_bits(w[4u64]), std.f32.from_bits(w[5u64]),
+            std.f32.from_bits(w[6u64]), std.f32.from_bits(w[7u64]),
+        )
+        axis_cos_e: f32x4(
+            std.f32.from_bits(w[8u64]), std.f32.from_bits(w[9u64]),
+            std.f32.from_bits(w[10u64]), std.f32.from_bits(w[11u64]),
+        )
+        children_meta: u32x4(w[12u64], w[13u64], w[14u64], w[15u64])
+    }
+}
+
+/// Packs the Emissive Mesh Alias Table + Binary-Search CDF into `RestirLightNode` records
+/// appended directly after `bvh.nodes[0..bvh_node_count)` in `restir_bvh` (zero extra storage buffers!).
+pub fn EmissiveMeshCdf.pack_gpu_tail_nodes(
+    em: view EmissiveMeshCdf,
+    bvh_node_count: u32,
+    emissive_light_offset: u32,
+    bvh_total_flux: f32,
+) -> Vec<RestirLightNode> {
+    let n = em.triangles.len()
+    if n == 0u64 || em.alias_table.len() != n || em.cdf.len() != n {
+        return Vec.new<RestirLightNode>()
+    }
+    let alias_nodes = (n + 7u64) / 8u64
+    let cdf_nodes = (n + 15u64) / 16u64
+    let alias_off = bvh_node_count + 1u32
+    let cdf_off = alias_off + alias_nodes.to_u32()
+    let p_em = if bvh_node_count == 0u32 || bvh_total_flux <= 1.0e-8f32 {
+        1.0f32
+    } else {
+        pe_math.f32_clamp(em.total_power / (em.total_power + bvh_total_flux), 0.15f32, 0.85f32)
+    }
+
+    let out = Vec.with_capacity<RestirLightNode>(1u64 + alias_nodes + cdf_nodes)
+    // Header node at index `bvh_node_count`
+    out.push(RestirLightNode {
+        bmin_flux: f32x4(em.total_power, bvh_total_flux, std.f32.from_bits(cdf_off), p_em)
+        bmax_cos_o: f32x4(em.total_area, 0.0f32, 0.0f32, 0.0f32)
+        axis_cos_e: f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        children_meta: u32x4(RESTIR_EMISSIVE_CDF_MAGIC, n.to_u32(), emissive_light_offset, alias_off)
+    })
+
+    // Alias Table packed 8 entries (16 u32 words) per 64-byte node
+    for ni in 0u64..alias_nodes {
+        let words: [u32; 16] = [0u32; 16]
+        for k in 0u64..8u64 {
+            let idx = ni * 8u64 + k
+            if idx < n {
+                let e = em.alias_table[idx]
+                words[k * 2u64] = std.f32.to_bits(e.prob)
+                words[k * 2u64 + 1u64] = e.alt_id
+            }
+        }
+        out.push(restir_node_from_words(words))
+    }
+
+    // Binary-Search CDF packed 16 f32s per 64-byte node
+    for ni in 0u64..cdf_nodes {
+        let words: [u32; 16] = [0u32; 16]
+        for k in 0u64..16u64 {
+            let idx = ni * 16u64 + k
+            let val = if idx < n { em.cdf[idx] } else { 1.0f32 }
+            words[k] = std.f32.to_bits(val)
+        }
+        out.push(restir_node_from_words(words))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
 // 1:1 `@deterministic` CPU Reference Oracle (`RestirDiCpu`)
 // ---------------------------------------------------------------------------
 
@@ -1387,15 +1774,16 @@ pub fn restir_eval_brdf_cpu(
     f_diff.add(f_spec)
 }
 
-/// Evaluates canonical sample `(u, v)` on any of the 6 `RestirLight` shapes (1:1 with WGSL).
+/// Evaluates canonical sample `(u, v)` on any `RestirLight` shape with explicit receiver mode
+/// (`RESTIR_RECV_OPAQUE`, `RESTIR_RECV_OMNI_SURF`, `RESTIR_RECV_VOLUMETRIC`, 1:1 with WGSL).
 @deterministic
-pub fn restir_sample_light_point_cpu(
+pub fn restir_sample_light_point_mode_cpu(
     lt: RestirLight,
     u: f32,
     v: f32,
     recv_pos: pe_math.Vec3,
     recv_norm: pe_math.Vec3,
-    is_vol: bool,
+    recv_mode: u32,
 ) -> RestirLightPointEval {
     let invalid = RestirLightPointEval {
         pos: pe_math.Vec3.zero(), l_norm: pe_math.Vec3.unit_y(), wi: pe_math.Vec3.unit_y()
@@ -1408,6 +1796,8 @@ pub fn restir_sample_light_point_cpu(
     let au = restir_f4(lt.axis_u_param)
     let av = restir_f4(lt.axis_v_meta)
     let range_m = pe_math.f32_max(pr[3u64], 1.0e-3f32)
+    let is_opaque_recv = recv_mode == RESTIR_RECV_OPAQUE
+    let is_vol = recv_mode == RESTIR_RECV_VOLUMETRIC
 
     let l_pos = lt.pos()
     let l_norm = pe_math.Vec3.unit_y()
@@ -1458,6 +1848,16 @@ pub fn restir_sample_light_point_cpu(
         let cr_len = cr.length()
         area_val = pe_math.f32_max(0.5f32 * cr_len, 1.0e-6f32)
         l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+    } else if kind == RESTIR_LIGHT_DISK {
+        let rad = pe_math.f32_max(au[3u64], 1.0e-3f32)
+        let tu = lt.axis_u()
+        let tv = lt.axis_v()
+        let (dx, dy) = area_concentric_disk(u, v)
+        l_pos = l_pos.add(tu.scale(dx * rad)).add(tv.scale(dy * rad))
+        let cr = tu.cross(tv)
+        let cr_len = cr.length()
+        area_val = pe_math.f32_max(RESTIR_PI * rad * rad, 1.0e-6f32)
+        l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
     }
 
     let delta = l_pos.sub(recv_pos)
@@ -1465,12 +1865,11 @@ pub fn restir_sample_light_point_cpu(
     if d2 >= range_m * range_m || d2 <= 1.0e-8f32 { return invalid }
     let dist_val = std.f32.sqrt(d2)
     let wi = delta.scale(1.0f32 / dist_val)
-    let ndl = if is_vol { 1.0f32 } else { pe_math.f32_max(recv_norm.dot(wi), 0.0f32) }
-    if !is_vol && ndl <= 0.0f32 { return invalid }
+    let ndl = if is_opaque_recv { pe_math.f32_max(recv_norm.dot(wi), 0.0f32) } else { 1.0f32 }
+    if is_opaque_recv && ndl <= 0.0f32 { return invalid }
 
     let ratio2 = d2 / (range_m * range_m)
     let win_t = pe_math.f32_clamp(1.0f32 - ratio2, 0.0f32, 1.0f32)
-    // Volumetric froxels integrate over a finite cell volume (~0.5 m radius), avoiding 1/0 poles.
     let min_d2 = if is_vol { 0.25f32 } else { 1.0e-4f32 }
     let atten = (win_t * win_t) / pe_math.f32_max(d2, min_d2)
 
@@ -1493,6 +1892,19 @@ pub fn restir_sample_light_point_cpu(
     if emit_factor <= 0.0f32 { return invalid }
     let rad_g = lt.color().scale(atten * ndl * emit_factor)
     RestirLightPointEval { pos: l_pos, l_norm, wi, dist_val, area: area_val, radiance_g: rad_g, cos_l, valid: true }
+}
+
+/// Evaluates canonical sample `(u, v)` on any `RestirLight` shape (legacy signature wrapper).
+@deterministic
+pub fn restir_sample_light_point_cpu(
+    lt: RestirLight,
+    u: f32,
+    v: f32,
+    recv_pos: pe_math.Vec3,
+    recv_norm: pe_math.Vec3,
+    is_vol: bool,
+) -> RestirLightPointEval {
+    restir_sample_light_point_mode_cpu(lt, u, v, recv_pos, recv_norm, if is_vol { RESTIR_RECV_VOLUMETRIC } else { RESTIR_RECV_OPAQUE })
 }
 
 /// Solid-angle shift Jacobian determinant `|J_{src -> dst}|` for area-light reuse (1:1 with WGSL).
@@ -1525,6 +1937,161 @@ pub fn restir_hg_phase_cpu(cos_theta: f32, g: f32) -> f32 {
     ((1.0f32 - g2) * RESTIR_INV_FOUR_PI) / (denom * std.f32.sqrt(denom))
 }
 
+@inline @deterministic
+priv fn restir_hair_lobe_cpu(x: f32, width: f32) -> f32 {
+    std.f32.exp(-(x * x) / pe_math.f32_max(8.0f32 * width * width, 1.0e-6f32)) / pe_math.f32_max(5.01326f32 * width, 1.0e-6f32)
+}
+
+@inline @deterministic
+priv fn restir_hair_ring_cpu(kappa: f32, c: f32) -> f32 {
+    std.f32.exp(kappa * (c - 1.0f32)) * std.f32.sqrt(pe_math.f32_max(kappa * 0.159155f32, 1.0e-6f32))
+}
+
+/// 1:1 CPU Marschner dual-scatter hair BSDF (`R + TT + TRT` + body) matching `restir_di.wgsl`.
+@deterministic
+pub fn restir_eval_hair_bsdf_cpu(
+    t_in: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+    pigment: pe_math.Vec3,
+    rough_in: f32,
+    thinness: f32,
+) -> pe_math.Vec3 {
+    let t_len = t_in.length()
+    let t_dir = if t_len > 1.0e-6f32 { t_in.scale(1.0f32 / t_len) } else { pe_math.Vec3.unit_y() }
+    let si = pe_math.f32_clamp(t_dir.dot(l_dir), -0.9999f32, 0.9999f32)
+    let so = pe_math.f32_clamp(t_dir.dot(v_dir), -0.9999f32, 0.9999f32)
+    let ci = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - si * si))
+    let co = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - so * so))
+    let cd = std.f32.sqrt(pe_math.f32_clamp(0.5f32 + 0.5f32 * (ci * co + si * so), 0.0f32, 1.0f32))
+    let azim = pe_math.f32_clamp((l_dir.dot(v_dir) - si * so) / pe_math.f32_max(1.0e-4f32, ci * co), -1.0f32, 1.0f32)
+    let mid = std.f32.sqrt(pe_math.f32_max(0.0f32, 0.5f32 + 0.5f32 * azim))
+    let s_sum = si + so
+
+    let rough = pe_math.f32_clamp(rough_in, 0.06f32, 1.0f32)
+    let width = 0.06f32 + (0.22f32 - 0.06f32) * (rough * rough)
+    let tilt = 0.07f32
+    let f0 = 0.046f32
+    let dx = pe_math.f32_clamp(pigment.x, 0.005f32, 1.0f32)
+    let dy = pe_math.f32_clamp(pigment.y, 0.005f32, 1.0f32)
+    let dz = pe_math.f32_clamp(pigment.z, 0.005f32, 1.0f32)
+    let depth_k = 1.0f32 / pe_math.f32_max(0.25f32, cd)
+
+    let om_r = pe_math.f32_clamp(1.0f32 - cd * mid, 0.0f32, 1.0f32)
+    let fr = f0 + (1.0f32 - f0) * (om_r * om_r * om_r * om_r * om_r)
+    let r_val = restir_hair_lobe_cpu(s_sum + 2.0f32 * tilt, width) * 0.25f32 * mid * fr
+
+    let om_i = pe_math.f32_clamp(1.0f32 - 0.5f32 * cd, 0.0f32, 1.0f32)
+    let fi = f0 + (1.0f32 - f0) * (om_i * om_i * om_i * om_i * om_i)
+    let trt_w = restir_hair_lobe_cpu(s_sum - 3.0f32 * tilt, 2.0f32 * width) * restir_hair_ring_cpu(18.0f32 - 13.0f32 * rough, azim) * ((1.0f32 - fi) * (1.0f32 - fi)) * fi
+    let trt_x = std.f32.pow(dx, 0.8f32 * depth_k) * trt_w
+    let trt_y = std.f32.pow(dy, 0.8f32 * depth_k) * trt_w
+    let trt_z = std.f32.pow(dz, 0.8f32 * depth_k) * trt_w
+
+    let om_t = pe_math.f32_clamp(1.0f32 - cd, 0.0f32, 1.0f32)
+    let ft = f0 + (1.0f32 - f0) * (om_t * om_t * om_t * om_t * om_t)
+    let thin = pe_math.f32_clamp(thinness, 0.2f32, 1.0f32)
+    let tt_w = restir_hair_lobe_cpu(s_sum - tilt, 0.5f32 * width) * restir_hair_ring_cpu(6.0f32 - 3.5f32 * rough, -azim) * ((1.0f32 - ft) * (1.0f32 - ft)) * thin
+    let tt_x = std.f32.pow(dx, 0.5f32 * depth_k) * tt_w
+    let tt_y = std.f32.pow(dy, 0.5f32 * depth_k) * tt_w
+    let tt_z = std.f32.pow(dz, 0.5f32 * depth_k) * tt_w
+
+    let spread = ci / pe_math.f32_max(0.09f32, cd * cd)
+    let body_k = ci * 0.16f32 * RESTIR_INV_PI
+    pe_math.vec3(
+        (r_val + trt_x + tt_x) * spread + dx * body_k,
+        (r_val + trt_y + tt_y) * spread + dy * body_k,
+        (r_val + trt_z + tt_z) * spread + dz * body_k,
+    )
+}
+
+/// 1:1 CPU Two-Sided Foliage BSDF (front GGX+Lambert + backlit wrapped SSS transmission).
+@deterministic
+pub fn restir_eval_foliage_bsdf_cpu(
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+    albedo: pe_math.Vec3,
+    rough_in: f32,
+    sss_weight: f32,
+    tint_in: pe_math.Vec3,
+    wrap_in: f32,
+) -> pe_math.Vec3 {
+    let ndl_raw = n_dir.dot(l_dir)
+    let front = if ndl_raw > 0.0f32 {
+        restir_eval_brdf_cpu(n_dir, v_dir, l_dir, albedo, rough_in, 0.0f32).scale(ndl_raw)
+    } else {
+        pe_math.Vec3.zero()
+    }
+    let wrap = pe_math.f32_clamp(wrap_in, 0.0f32, 0.5f32)
+    let back_cos = pe_math.f32_max(-ndl_raw, 0.0f32)
+    let back_wrap = pe_math.f32_clamp((-ndl_raw + wrap) / (1.0f32 + wrap), 0.0f32, 1.0f32)
+    let trans_cos = pe_math.f32_max(back_cos, 0.35f32 * back_wrap)
+    let view_fwd = pe_math.f32_max(v_dir.dot(l_dir.scale(-1.0f32)), 0.0f32)
+    let view_boost = 0.45f32 + 0.55f32 * view_fwd * view_fwd
+    let sss = if sss_weight > 0.0f32 { pe_math.f32_clamp(sss_weight, 0.05f32, 1.0f32) } else { 0.65f32 }
+    front.add(tint_in.scale(RESTIR_INV_PI * sss * trans_cos * view_boost))
+}
+
+/// 1:1 CPU Translucent / Media BSDF (Henyey-Greenstein phase + optional dielectric specular).
+@deterministic
+pub fn restir_eval_translucent_bsdf_cpu(
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+    albedo: pe_math.Vec3,
+    rough_in: f32,
+    phase_g: f32,
+    density: f32,
+    glass_spec: f32,
+) -> pe_math.Vec3 {
+    let cos_sc = pe_math.f32_clamp(v_dir.scale(-1.0f32).dot(l_dir), -1.0f32, 1.0f32)
+    let phase = restir_hg_phase_cpu(cos_sc, pe_math.f32_clamp(phase_g, -0.92f32, 0.92f32))
+    let out_c = albedo.scale(phase * pe_math.f32_max(density, 0.05f32))
+    let ndl = n_dir.dot(l_dir)
+    if glass_spec > 0.01f32 && ndl > 0.0f32 {
+        let sp = restir_eval_brdf_cpu(n_dir, v_dir, l_dir, pe_math.Vec3.zero(), pe_math.f32_clamp(rough_in, 0.04f32, 0.6f32), 0.0f32)
+        return out_c.add(sp.scale(glass_spec * ndl))
+    }
+    out_c
+}
+
+/// Unified 1:1 CPU BSDF evaluator across all 4 `SURFACE_*` classes (`restir_di.wgsl::restir_eval_surface_bsdf`).
+@deterministic
+pub fn restir_eval_surface_bsdf_cpu(
+    surf: RestirSurface,
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    l_dir: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let sn = restir_f4(surf.norm_rough)
+    let sa = restir_f4(surf.albedo_metal)
+    let mi = restir_f4(surf.motion_id)
+    let meta = std.f32.to_bits(mi[3u64])
+    let sclass = meta & 3u32
+    let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
+    if sclass == RESTIR_SURFACE_OPAQUE {
+        return restir_eval_brdf_cpu(n_dir, v_dir, l_dir, alb, sn[3u64], sa[3u64])
+    }
+    let aux_q = (meta >> 2u32) & 63u32
+    let has_tint = ((meta >> 8u32) & 0xff_ffffu32) != 0u32
+    let tint24 = mega_unpack_surface_tint(meta)
+    if sclass == RESTIR_SURFACE_HAIR {
+        let thin = if sa[3u64] > 0.0f32 { pe_math.f32_clamp(sa[3u64], 0.15f32, 1.0f32) } else { 0.65f32 }
+        let pig = if has_tint { alb.scale(0.65f32).add(tint24.scale(0.35f32)) } else { alb }
+        return restir_eval_hair_bsdf_cpu(n_dir, v_dir, l_dir, pig, sn[3u64], thin)
+    }
+    if sclass == RESTIR_SURFACE_FOLIAGE_TWOSIDED {
+        let wrap = if aux_q != 0u32 { aux_q.to_f32() * (0.5f32 / 63.0f32) } else { 0.25f32 }
+        let leaf_tint = if has_tint { tint24 } else { pe_math.vec3(alb.x * 0.85f32, alb.y, alb.z * 0.35f32) }
+        return restir_eval_foliage_bsdf_cpu(n_dir, v_dir, l_dir, alb, sn[3u64], sa[3u64], leaf_tint, wrap)
+    }
+    let phase_g = pe_math.f32_clamp(sa[3u64] * 2.0f32 - 1.0f32, -0.92f32, 0.92f32)
+    let dens = if aux_q != 0u32 { aux_q.to_f32() * (2.0f32 / 63.0f32) } else { 1.0f32 }
+    let glass_s = if has_tint { tint24.x } else { 0.0f32 }
+    restir_eval_translucent_bsdf_cpu(n_dir, v_dir, l_dir, alb, sn[3u64], phase_g, dens, glass_s)
+}
+
 @deterministic
 pub fn restir_eval_surface_radiance_cpu(
     lights: [RestirLight],
@@ -1538,19 +2105,19 @@ pub fn restir_eval_surface_radiance_cpu(
         return (pe_math.Vec3.zero(), 0.0f32)
     }
     let sn = restir_f4(surf.norm_rough)
-    let sa = restir_f4(surf.albedo_metal)
     let lt = lights[light_id.to_u64()]
     let (u, v) = restir_unpack_uv(sample_uv_packed)
     let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
     let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
-    let ev = restir_sample_light_point_cpu(lt, u, v, p, n, false)
+    let sclass = surf.surface_class()
+    let rmode = if sclass == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
+    let ev = restir_sample_light_point_mode_cpu(lt, u, v, p, n, rmode)
     if !ev.valid { return (pe_math.Vec3.zero(), 0.0f32) }
     let v_raw = eye.sub(p)
     let v_len = v_raw.length()
     let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
-    let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
-    let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
-    let contrib = pe_math.vec3(brdf.x * ev.radiance_g.x, brdf.y * ev.radiance_g.y, brdf.z * ev.radiance_g.z)
+    let bsdf = restir_eval_surface_bsdf_cpu(surf, n, v_dir, ev.wi)
+    let contrib = pe_math.vec3(bsdf.x * ev.radiance_g.x, bsdf.y * ev.radiance_g.y, bsdf.z * ev.radiance_g.z)
     (contrib, restir_luma(contrib))
 }
 
@@ -1593,7 +2160,7 @@ pub fn restir_ray_hits_aabb_cpu(
 }
 
 @deterministic
-pub fn restir_trace_visibility_cpu(
+pub fn restir_trace_visibility_class_cpu(
     lights: [RestirLight],
     occluders: [RestirOccluder],
     use_shadow_rays: bool,
@@ -1601,16 +2168,24 @@ pub fn restir_trace_visibility_cpu(
     n: pe_math.Vec3,
     light_id: u32,
     sample_uv_packed: u32,
-    is_vol: bool,
+    surf_class: u32,
+    recv_mode: u32,
 ) -> f32 {
     if !use_shadow_rays || occluders.is_empty() { return 1.0f32 }
     if light_id.to_u64() >= lights.len() { return 0.0f32 }
     let lt = lights[light_id.to_u64()]
     if (lt.meta() & RESTIR_LMETA_CASTS_SHADOW) == 0u32 { return 1.0f32 }
     let (u, v) = restir_unpack_uv(sample_uv_packed)
-    let ev = restir_sample_light_point_cpu(lt, u, v, p, n, is_vol)
+    let ev = restir_sample_light_point_mode_cpu(lt, u, v, p, n, recv_mode)
     if !ev.valid { return 0.0f32 }
-    let orig = if is_vol { p } else { p.add(n.scale(1.0e-3f32)) }
+    let bias_dir = if surf_class == RESTIR_SURFACE_FOLIAGE_TWOSIDED {
+        if n.dot(ev.wi) >= 0.0f32 { n } else { n.scale(-1.0f32) }
+    } else if surf_class == RESTIR_SURFACE_HAIR || surf_class == RESTIR_SURFACE_TRANSLUCENT {
+        ev.wi
+    } else {
+        n
+    }
+    let orig = if recv_mode == RESTIR_RECV_VOLUMETRIC { p } else { p.add(bias_dir.scale(1.0e-3f32)) }
     let seg = ev.pos.sub(orig)
     let seg_len = seg.length()
     if seg_len <= 2.0e-3f32 { return 1.0f32 }
@@ -1631,6 +2206,23 @@ pub fn restir_trace_visibility_cpu(
         }
     }
     1.0f32
+}
+
+@deterministic
+pub fn restir_trace_visibility_cpu(
+    lights: [RestirLight],
+    occluders: [RestirOccluder],
+    use_shadow_rays: bool,
+    p: pe_math.Vec3,
+    n: pe_math.Vec3,
+    light_id: u32,
+    sample_uv_packed: u32,
+    is_vol: bool,
+) -> f32 {
+    restir_trace_visibility_class_cpu(
+        lights, occluders, use_shadow_rays, p, n, light_id, sample_uv_packed,
+        RESTIR_SURFACE_OPAQUE, if is_vol { RESTIR_RECV_VOLUMETRIC } else { RESTIR_RECV_OPAQUE },
+    )
 }
 
 /// Exact CPU BRDF/Specular + Volumetric-Phase Aware Light BVH node importance metric
@@ -1784,7 +2376,7 @@ priv fn restir_leaf_light_importance_cpu(
         light_rad = lt.axis_u().length() + lt.axis_v().length()
     } else if kind == RESTIR_LIGHT_TUBE {
         light_rad = lt.axis_u().length() + pe_math.f32_max(au[3u64], 0.0f32)
-    } else if kind == RESTIR_LIGHT_SPHERE {
+    } else if kind == RESTIR_LIGHT_SPHERE || kind == RESTIR_LIGHT_DISK {
         light_rad = pe_math.f32_max(au[3u64], 0.0f32)
     } else if kind == RESTIR_LIGHT_TRIANGLE {
         c_pos = c_pos.add(lt.axis_u().add(lt.axis_v()).scale(0.33333334f32))
@@ -1828,7 +2420,7 @@ priv fn restir_leaf_light_importance_cpu(
         let ci = restir_f4(lt.axis_v_meta)[0u64]
         let ct = pe_math.f32_clamp((cd - co) / pe_math.f32_max(ci - co, 1.0e-4f32), 0.05f32, 1.0f32)
         emit_w = ct * ct
-    } else if (kind == RESTIR_LIGHT_RECT || kind == RESTIR_LIGHT_TRIANGLE) && ((lt.meta() & RESTIR_LMETA_TWO_SIDED) == 0u32) {
+    } else if (kind == RESTIR_LIGHT_RECT || kind == RESTIR_LIGHT_TRIANGLE || kind == RESTIR_LIGHT_DISK) && ((lt.meta() & RESTIR_LMETA_TWO_SIDED) == 0u32) {
         let ln_raw = lt.axis_u().cross(lt.axis_v())
         let ln_len = ln_raw.length()
         if ln_len > 1.0e-8f32 {
@@ -1933,6 +2525,7 @@ pub fn restir_geo_similar_cpu(a: RestirSurface, b: RestirSurface, normal_dot_min
     let ap = restir_f4(a.pos_depth)
     let bp = restir_f4(b.pos_depth)
     if ap[3u64] <= 0.0f32 || bp[3u64] <= 0.0f32 { return false }
+    if a.surface_class() != b.surface_class() { return false }
     let am = restir_f4(a.motion_id)
     let bm = restir_f4(b.motion_id)
     let id_a = std.f32.to_bits(am[2u64])
@@ -2054,6 +2647,8 @@ pub fn RestirDiCpu.step_frame(
             let sa = restir_f4(surf.albedo_metal)
             let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
             let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+            let sclass = surf.surface_class()
+            let rmode = if sclass == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
             let rng = restir_seed(px, py, frame_idx, 101u32)
             let px_hash = restir_seed(px, py, 0u32, 109u32)
             let owen_s0 = restir_pcg(rng ^ 0x243f_6a88u32)
@@ -2061,8 +2656,8 @@ pub fn RestirDiCpu.step_frame(
             let v_raw = eye.sub(p)
             let v_len = v_raw.length()
             let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
-            let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
             let frame_phi = frame_idx.to_f32() * 0.6180339887f32
+            let bvh_is_omni = sclass != RESTIR_SURFACE_OPAQUE
 
             let res = DiReservoir.empty()
             for ci in 0u32..m_init {
@@ -2070,20 +2665,29 @@ pub fn RestirDiCpu.step_frame(
                 let s_base = (restir_pcg(px_hash ^ ci.wrapping_mul(0x9e37_79b9u32)) >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
                 let sh = s_base + frame_phi
                 let u_strat = (ci.to_f32() + (sh - std.f32.floor(sh))) / m_init.to_f32()
-                let (lid, pmf) = restir_bvh_sample_cpu(bvh, p, n, v_dir, sn[3u64], sa[3u64], cfg.phase_g, cfg.sigma_t, false, u_strat, mut rng)
+                let (lid, pmf) = restir_bvh_sample_cpu(bvh, p, n, v_dir, sn[3u64], sa[3u64], cfg.phase_g, cfg.sigma_t, bvh_is_omni, u_strat, mut rng)
                 if lid == RESTIR_INVALID_LIGHT || pmf <= 0.0f32 { continue }
                 let lt = lights[lid.to_u64()]
-                let (u_raw0, v_raw0) = restir_owen_pair(frame_idx * m_init + ci, owen_s0, owen_s1)
-                let (u_raw, v_raw_uv) = restir_orient_sample_uv_cpu(lt, u_raw0, v_raw0, p)
-                let uv_packed = restir_pack_uv(u_raw, v_raw_uv)
+                let (xi_u, xi_v) = area_blue_noise_pair(px, py, frame_idx, frame_idx * m_init + ci, owen_s0, owen_s1)
+                let draw = area_sample_light_stochastic(lt, p, xi_u, xi_v)
+                if !draw.valid { continue }
+                let uv_packed = restir_pack_uv(draw.u_s, draw.v_s)
                 let (uq, vq) = restir_unpack_uv(uv_packed)
-                let ev = restir_sample_light_point_cpu(lt, uq, vq, p, n, false)
+                let ev = restir_sample_light_point_mode_cpu(lt, uq, vq, p, n, rmode)
                 if !ev.valid { continue }
-                let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
-                let target_pdf = restir_luma(pe_math.vec3(brdf.x * ev.radiance_g.x, brdf.y * ev.radiance_g.y, brdf.z * ev.radiance_g.z))
+                let bsdf = restir_eval_surface_bsdf_cpu(surf, n, v_dir, ev.wi)
+                let target_pdf = restir_luma(pe_math.vec3(bsdf.x * ev.radiance_g.x, bsdf.y * ev.radiance_g.y, bsdf.z * ev.radiance_g.z))
                 if target_pdf <= 0.0f32 { continue }
-                let p_source = pmf / pe_math.f32_max(restir_sample_area_measure_cpu(lt, ev.area), 1.0e-6f32)
-                let ris_w = target_pdf / pe_math.f32_max(p_source, 1.0e-12f32)
+                let pdf_area = if draw.pdf_mode == AREA_PDF_SOLID_ANGLE {
+                    ev.cos_l / pe_math.f32_max(draw.solid_angle * ev.dist_val * ev.dist_val, 1.0e-12f32)
+                } else if draw.pdf_mode == AREA_PDF_EXPLICIT {
+                    draw.pdf_area
+                } else {
+                    1.0f32 / pe_math.f32_max(restir_sample_area_measure_cpu(lt, ev.area), 1.0e-6f32)
+                }
+                let p_source = pmf * pdf_area
+                if p_source <= 1.0e-15f32 { continue }
+                let ris_w = target_pdf / p_source
                 res.w_sum += ris_w
                 if restir_next_f32(mut rng) * res.w_sum < ris_w {
                     res.light_id = lid
@@ -2096,7 +2700,7 @@ pub fn RestirDiCpu.step_frame(
             if res.light_id != RESTIR_INVALID_LIGHT && res.target_pdf > 0.0f32 && res.w_sum > 0.0f32 {
                 res.W = res.w_sum / (m_init.to_f32() * res.target_pdf)
                 stats.initial_shadow_rays += 1u64
-                let vis = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, p, n, res.light_id, res.sample_uv_packed, false)
+                let vis = restir_trace_visibility_class_cpu(lights, occluders, cfg.use_shadow_rays, p, n, res.light_id, res.sample_uv_packed, sclass, rmode)
                 if vis <= 0.0f32 {
                     res.W = 0.0f32
                     res.w_sum = 0.0f32
@@ -2144,6 +2748,7 @@ pub fn RestirDiCpu.step_frame(
                 let pp_arr = restir_f4(prev_surf.pos_depth)
                 let p_curr = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
                 let p_prev = pe_math.vec3(pp_arr[0u64], pp_arr[1u64], pp_arr[2u64])
+                let rmode_t = if surf.surface_class() == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
 
                 let w_curr = 0.0f32
                 if curr.W > 0.0f32 && curr.target_pdf > 0.0f32 && curr.light_id != RESTIR_INVALID_LIGHT {
@@ -2155,7 +2760,7 @@ pub fn RestirDiCpu.step_frame(
                         let (uc, vc) = restir_unpack_uv(curr.sample_uv_packed)
                         let pn_arr = restir_f4(prev_surf.norm_rough)
                         let pn = pe_math.vec3(pn_arr[0u64], pn_arr[1u64], pn_arr[2u64])
-                        let ev_lc = restir_sample_light_point_cpu(lt_c, uc, vc, p_prev, pn, false)
+                        let ev_lc = restir_sample_light_point_mode_cpu(lt_c, uc, vc, p_prev, pn, rmode_t)
                         let jac_c = restir_area_jacobian_cpu(p_curr, p_prev, ev_lc.pos, ev_lc.l_norm, is_area_c, two_s_c)
                         if jac_c <= (1.0f32 / j_lim) || jac_c >= j_lim { p_at_prev = 0.0f32 }
                     }
@@ -2176,7 +2781,7 @@ pub fn RestirDiCpu.step_frame(
                         let (up, vp) = restir_unpack_uv(prev.sample_uv_packed)
                         let cn_arr = restir_f4(surf.norm_rough)
                         let cn = pe_math.vec3(cn_arr[0u64], cn_arr[1u64], cn_arr[2u64])
-                        let ev_lp = restir_sample_light_point_cpu(lt_p, up, vp, p_curr, cn, false)
+                        let ev_lp = restir_sample_light_point_mode_cpu(lt_p, up, vp, p_curr, cn, rmode_t)
                         let jac = restir_area_jacobian_cpu(p_prev, p_curr, ev_lp.pos, ev_lp.l_norm, is_area, two_s)
                         if jac > (1.0f32 / j_lim) && jac < j_lim {
                             let denom_p = c_curr * p_prev_at_curr + c_prev * prev.target_pdf
@@ -2356,7 +2961,9 @@ pub fn RestirDiCpu.step_frame(
                         let sn_arr = restir_f4(surf.norm_rough)
                         let sp = pe_math.vec3(sp_arr[0u64], sp_arr[1u64], sp_arr[2u64])
                         let sn = pe_math.vec3(sn_arr[0u64], sn_arr[1u64], sn_arr[2u64])
-                        let vis_r = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, sp, sn, n_light, n_uv, false)
+                        let sc_r = surf.surface_class()
+                        let rm_r = if sc_r == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
+                        let vis_r = restir_trace_visibility_class_cpu(lights, occluders, cfg.use_shadow_rays, sp, sn, n_light, n_uv, sc_r, rm_r)
                         let b_w = w_neigh / pe_math.f32_max(p_n, 1.0e-6f32)
                         let a_w = pe_math.f32_max(w_tot - b_w, 0.0f32)
                         if vis_r > 0.5f32 {
@@ -2411,7 +3018,9 @@ pub fn RestirDiCpu.step_frame(
                                 let nsn_a = restir_f4(ns.norm_rough)
                                 let nsp = pe_math.vec3(nsp_a[0u64], nsp_a[1u64], nsp_a[2u64])
                                 let nsn = pe_math.vec3(nsn_a[0u64], nsn_a[1u64], nsn_a[2u64])
-                                let vis_j = restir_trace_visibility_cpu(lights, occluders, cfg.use_shadow_rays, nsp, nsn, canon.light_id, canon.sample_uv_packed, false)
+                                let sc_j = ns.surface_class()
+                                let rm_j = if sc_j == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
+                                let vis_j = restir_trace_visibility_class_cpu(lights, occluders, cfg.use_shadow_rays, nsp, nsn, canon.light_id, canon.sample_uv_packed, sc_j, rm_j)
                                 if vis_j < 0.5f32 {
                                     let denom_ju = ac_canon * canon.target_pdf + c_neighbors * p_c_at_j
                                     let m_cj_unsh = if denom_ju > 0.0f32 { (ac_canon * canon.target_pdf) / denom_ju } else { 1.0f32 }
@@ -2638,13 +3247,13 @@ pub fn restir_brute_force_surface_cpu(
     let sp = restir_f4(surf.pos_depth)
     if sp[3u64] <= 0.0f32 { return (pe_math.Vec3.zero(), 0u64) }
     let sn = restir_f4(surf.norm_rough)
-    let sa = restir_f4(surf.albedo_metal)
     let p = pe_math.vec3(sp[0u64], sp[1u64], sp[2u64])
     let n = pe_math.vec3(sn[0u64], sn[1u64], sn[2u64])
+    let sclass = surf.surface_class()
+    let rmode = if sclass == RESTIR_SURFACE_OPAQUE { RESTIR_RECV_OPAQUE } else { RESTIR_RECV_OMNI_SURF }
     let v_raw = eye.sub(p)
     let v_len = v_raw.length()
     let v_dir = if v_len > 1.0e-6f32 { v_raw.scale(1.0f32 / v_len) } else { n }
-    let alb = pe_math.vec3(sa[0u64], sa[1u64], sa[2u64])
     let ag = std.num.max<u32>(area_grid, 1u32)
     let inv_ag = 1.0f32 / ag.to_f32()
     let inv_samples = 1.0f32 / (ag * ag).to_f32()
@@ -2655,12 +3264,12 @@ pub fn restir_brute_force_surface_cpu(
         let lt = lights[li]
         let kind = lt.kind()
         if kind < RESTIR_LIGHT_RECT {
-            let ev = restir_sample_light_point_cpu(lt, 0.5f32, 0.5f32, p, n, false)
+            let ev = restir_sample_light_point_mode_cpu(lt, 0.5f32, 0.5f32, p, n, rmode)
             if !ev.valid { continue }
             rays += 1u64
-            let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), restir_pack_uv(0.5f32, 0.5f32), false)
+            let vis = restir_trace_visibility_class_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), restir_pack_uv(0.5f32, 0.5f32), sclass, rmode)
             if vis <= 0.0f32 { continue }
-            let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+            let brdf = restir_eval_surface_bsdf_cpu(surf, n, v_dir, ev.wi)
             sum_r += (brdf.x * ev.radiance_g.x * vis).to_f64()
             sum_g += (brdf.y * ev.radiance_g.y * vis).to_f64()
             sum_b += (brdf.z * ev.radiance_g.z * vis).to_f64()
@@ -2671,12 +3280,12 @@ pub fn restir_brute_force_surface_cpu(
                     let su = (sx.to_f32() + 0.5f32) * inv_ag
                     let uv_p = restir_pack_uv(su, sv)
                     let (uq, vq) = restir_unpack_uv(uv_p)
-                    let ev = restir_sample_light_point_cpu(lt, uq, vq, p, n, false)
+                    let ev = restir_sample_light_point_mode_cpu(lt, uq, vq, p, n, rmode)
                     if !ev.valid { continue }
                     rays += 1u64
-                    let vis = restir_trace_visibility_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), uv_p, false)
+                    let vis = restir_trace_visibility_class_cpu(lights, occluders, use_shadow_rays, p, n, li.to_u32(), uv_p, sclass, rmode)
                     if vis <= 0.0f32 { continue }
-                    let brdf = restir_eval_brdf_cpu(n, v_dir, ev.wi, alb, sn[3u64], sa[3u64])
+                    let brdf = restir_eval_surface_bsdf_cpu(surf, n, v_dir, ev.wi)
                     let w_area = ev.area * inv_samples * vis
                     sum_r += (brdf.x * ev.radiance_g.x * w_area).to_f64()
                     sum_g += (brdf.y * ev.radiance_g.y * w_area).to_f64()
@@ -3613,8 +4222,9 @@ fn mega_svgf_temporal(@builtin(global_invocation_id) gid: vec3u) {
     let cur_d = surf.pos_depth.w;
     let cur_n = surf.norm_rough.xyz;
     let d_dims = max(vec2i(textureDimensions(svgf_depth, 0)), vec2i(1));
+    let has_depth_tex = (d_dims.x > 1) || (d_dims.y > 1);
     let d_px = clamp(vec2i(gid.xy), vec2i(0), d_dims - vec2i(1));
-    let z_raw = textureLoad(svgf_depth, d_px, 0);
+    let z_raw = select(1.0, textureLoad(svgf_depth, d_px, 0), has_depth_tex);
     if (cur_d <= 0.0) || (z_raw <= 1.0e-6) {
         svgf_hist_curr[idx] = MegaSvgfHist(vec4f(0.0), vec4f(0.0));
         svgf_out[idx] = vec4f(cur_rgb, 0.0);
@@ -3702,6 +4312,7 @@ fn msvgf_atrous_eval(gid_xy: vec2u, w: u32, h: u32, step_sz: i32) -> vec4f {
         return vec4f(max(c_val.rgb, vec3f(0.0)), 0.0);
     }
     let c_n = c_surf.norm_rough.xyz;
+    let c_class = bitcast<u32>(c_surf.motion_id.w) & 3u;
     let c_lum = msvgf_luma(c_val.rgb);
     let iw = i32(w);
     let ih = i32(h);
@@ -3740,7 +4351,7 @@ fn msvgf_atrous_eval(gid_xy: vec2u, w: u32, h: u32, step_sz: i32) -> vec4f {
             var wt = kw;
             if (ox != 0) || (oy != 0) {
                 let q_surf = svgf_gbuf[nidx];
-                if q_surf.pos_depth.w <= 0.0 { continue; }
+                if (q_surf.pos_depth.w <= 0.0) || ((bitcast<u32>(q_surf.motion_id.w) & 3u) != c_class) { continue; }
                 let w_n = pow(max(dot(c_n, q_surf.norm_rough.xyz), 0.0), phi_n);
                 let w_z = exp(-abs(c_d - q_surf.pos_depth.w) / denom_z);
                 let w_l = exp(-abs(c_lum - msvgf_luma(q_val.rgb)) / denom_l);
@@ -3831,6 +4442,8 @@ pub struct MegaLightsLiveStage {
     pub svgf_pong_buf: pe_gpu_abi.Buffer
     pub dummy_motion_tex: pe_gpu_abi.Image
     pub dummy_motion_view: pe_gpu_abi.ImageView
+    pub dummy_depth_tex: pe_gpu_abi.Image
+    pub dummy_depth_view: pe_gpu_abi.ImageView
     pub resolved_radiance_tex: pe_gpu_abi.Image
     pub resolved_radiance_view: pe_gpu_abi.ImageView
     pub copy_bg: pe_gpu_abi.BindGroup
@@ -3871,6 +4484,9 @@ pub struct MegaLightsLiveStage {
     pub occluder_count: u32
     pub has_prev_frame: bool
     pub gbuf_rebinds: u32
+    pub emissive_cdf_active: bool
+    pub emissive_bvh_node_count: u32
+    pub emissive_total_lights: u32
     pub last_stats: MegaLightsStats
 }
 
@@ -3927,6 +4543,9 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
     let (dummy_motion_tex, dummy_motion_view) = k.seen(.Rest, "megalights dummy motion", pe_gpu_abi.ImageDesc {
         width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
     }, pe_gpu_abi.VIEW_2D)?
+    let (dummy_depth_tex, dummy_depth_view) = k.seen(.Rest, "megalights dummy depth", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }, pe_gpu_abi.VIEW_2D)?
     let rad_desc = pe_gpu_abi.ImageDesc {
         width: w, height: h
         format: pe_gpu_abi.FMT_RGBA16FLOAT
@@ -3967,6 +4586,7 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
         svgf_u_temp, svgf_u_at1, svgf_u_at2, svgf_u_at4
         svgf_hist_a, svgf_hist_b, svgf_ping_buf, svgf_pong_buf
         dummy_motion_tex, dummy_motion_view
+        dummy_depth_tex, dummy_depth_view
         resolved_radiance_tex, resolved_radiance_view, copy_bg
         svgf_at1_bg_0, svgf_at1_bg_1, svgf_at2_bg_0, svgf_at2_bg_1, svgf_at4_bg_0, svgf_at4_bg_1
         svgf_temp_bg_0: .None, svgf_temp_bg_1: .None
@@ -3980,6 +4600,7 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
         slot: 0u32, last_written_slot: 0u32, frame_index: 0u32
         lamps_digest: 0u64, bvh_rebuilds: 0u32, occluder_count: 0u32
         has_prev_frame: false, gbuf_rebinds: 0u32
+        emissive_cdf_active: false, emissive_bvh_node_count: 0u32, emissive_total_lights: 0u32
         last_stats: stats
     }
 }
@@ -4053,10 +4674,90 @@ pub fn MegaLightsLiveStage.update_lamps_and_extras(
     s.last_stats.bvh_node_count = bvh.nodes.len().to_u32()
     s.last_stats.blas_count = bvh.blas_count
     s.bvh = move bvh
+    s.emissive_cdf_active = false
+    s.emissive_bvh_node_count = 0u32
+    s.emissive_total_lights = 0u32
     s.lamps_digest = digest
     s.bvh_rebuilds += 1u32
     s.last_stats.bvh_rebuilds = s.bvh_rebuilds
     true
+}
+
+/// Uploads analytical lights (`reg_lights`) alongside an `EmissiveMeshCdf` power-weighted Alias Table
+/// + Binary-Search CDF packed into `bvh_buf`'s tail (zero extra storage buffers, O(1) GPU emissive sampling!).
+pub fn MegaLightsLiveStage.update_lights_and_emissive_cdf(
+    mut s: MegaLightsLiveStage,
+    mut k: Keeper,
+    reg_lights: [RestirLight],
+    em_cdf: view EmissiveMeshCdf,
+    frame_idx: u32,
+) fails { pe_gpu_abi.AbiError } {
+    s.frame_index = frame_idx
+    let cap_l = s.gpu.max_lights.to_u64()
+    let reg_cap = std.num.min<u64>(reg_lights.len(), cap_l)
+    let bvh = if reg_cap > 0u64 {
+        RestirLightBvh.build(reg_lights[0u64..reg_cap])
+    } else {
+        RestirLightBvh.empty()
+    }
+    let reg_n = bvh.lights.len()
+    let em_lights = em_cdf.to_restir_lights()
+    let em_take = std.num.min<u64>(em_lights.len(), if cap_l > reg_n { cap_l - reg_n } else { 0u64 })
+    let all_lights = Vec.with_capacity<RestirLight>(reg_n + em_take)
+    for i in 0u64..reg_n { all_lights.push(bvh.lights[i]) }
+    for i in 0u64..em_take { all_lights.push(em_lights[i]) }
+
+    let bvh_n = bvh.nodes.len().to_u32()
+    let tail = if em_take > 0u64 {
+        em_cdf.pack_gpu_tail_nodes(bvh_n, reg_n.to_u32(), bvh.total_flux)
+    } else {
+        Vec.new<RestirLightNode>()
+    }
+    let cap_n = s.gpu.max_nodes.to_u64()
+    let total_n = std.num.min<u64>(bvh.nodes.len() + tail.len(), cap_n)
+    let all_nodes = Vec.with_capacity<RestirLightNode>(total_n)
+    for i in 0u64..std.num.min<u64>(bvh.nodes.len(), total_n) { all_nodes.push(bvh.nodes[i]) }
+    let tail_room = if total_n > all_nodes.len() { total_n - all_nodes.len() } else { 0u64 }
+    let tail_fits = !tail.is_empty() && tail.len() <= tail_room
+    if tail_fits {
+        for i in 0u64..tail.len() { all_nodes.push(tail[i]) }
+    }
+
+    if !all_lights.is_empty() {
+        let l_bytes = std.pod.slice_to_bytes<RestirLight>(all_lights.view_of())
+        k.dev.queue_write_buffer(s.gpu.lights_buf, 0u32, l_bytes.view_of())?
+    }
+    if !all_nodes.is_empty() {
+        let n_bytes = std.pod.slice_to_bytes<RestirLightNode>(all_nodes.view_of())
+        k.dev.queue_write_buffer(s.gpu.bvh_buf, 0u32, n_bytes.view_of())?
+    }
+    s.emissive_cdf_active = tail_fits
+    s.emissive_bvh_node_count = bvh_n
+    s.emissive_total_lights = all_lights.len().to_u32()
+    s.last_stats.frame_index = frame_idx
+    s.last_stats.light_count = reg_n.to_u32()
+    s.last_stats.extra_light_count = em_take.to_u32()
+    s.last_stats.total_light_count = all_lights.len().to_u32()
+    s.last_stats.bvh_node_count = bvh_n
+    s.last_stats.blas_count = bvh.blas_count
+    s.bvh = move bvh
+    s.lamps_digest = 0u64
+    s.bvh_rebuilds += 1u32
+    s.last_stats.bvh_rebuilds = s.bvh_rebuilds
+}
+
+/// Enables or disables the 4-pass Motion-Reprojected À-Trous SVGF denoiser on `MegaLightsLiveStage`.
+pub fn MegaLightsLiveStage.set_svgf_realtime(mut s: MegaLightsLiveStage, enabled: bool) {
+    s.svgf_realtime = enabled
+}
+
+priv fn MegaLightsLiveStage.patch_emissive_params(s: view MegaLightsLiveStage, mut params: RestirParamsGpu) {
+    if s.emissive_cdf_active {
+        let sd = restir_u4(params.screen_dims)
+        let fd = restir_u4(params.froxel_dims)
+        params.screen_dims = u32x4(sd[0u64], sd[1u64], s.emissive_total_lights, s.emissive_bvh_node_count)
+        params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_EMISSIVE_CDF)
+    }
 }
 
 /// Binds a live `HwrtTlasManager.tlas` (`RES_TLAS`) as the hardware shadow ray visibility backend.
@@ -4300,6 +5001,7 @@ pub fn MegaLightsLiveStage.encode_passes(
         let fd = restir_u4(params.froxel_dims)
         params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
     }
+    s.patch_emissive_params(mut params)
     let cam_u = mega_camera_uniform(camera, sight)
     let ginfo = MegaGbufInfoGpu {
         inv_clip: Mat4Gpu.from_mat4(sight.inverse)
@@ -4392,6 +5094,7 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
         let fd = restir_u4(params.froxel_dims)
         params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
     }
+    s.patch_emissive_params(mut params)
     let cam_u = mega_camera_uniform(camera, sight)
     let eff_normal_mode = if use_deferred_gbuf { 3u32 } else { s.normal_mode }
     let ginfo = MegaGbufInfoGpu {
@@ -4474,6 +5177,7 @@ pub fn MegaLightsLiveStage.encode_passes_with_gbuf(
         let fd = restir_u4(params.froxel_dims)
         params.froxel_dims = u32x4(fd[0u64], fd[1u64], fd[2u64], fd[3u64] | RESTIR_PFLAG_USE_SCENE_BVH)
     }
+    s.patch_emissive_params(mut params)
     let cam_u = mega_camera_uniform(camera, sight)
     let p_bytes = std.pod.to_bytes<RestirParamsGpu>(params)
     let c_bytes = std.pod.to_bytes<RestirCameraGpu>(cam_u)
@@ -4485,14 +5189,8 @@ pub fn MegaLightsLiveStage.encode_passes_with_gbuf(
         k.dev.queue_write_buffer(target_g, 0u32, gb_bytes.view_of())?
     }
 
-    let gx = (s.gpu.width + 7u32) / 8u32
-    let gy = (s.gpu.height + 7u32) / 8u32
     s.gpu.record_surface_passes(s.pipes, mut enc, s.slot, false)
-    enc.begin_wide_compute("megalights_radiance_to_tex", .None)
-    enc.set_compute_pipeline(s.copy_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.copy_bg, [])
-    enc.dispatch_workgroups(gx, gy, 1u32)
-    enc.end_compute_pass()
+    s.encode_resolve_svgf(mut k, mut enc, s.dummy_depth_view, do_reset)?
     if run_volumetric {
         s.gpu.record_volumetric_pass(s.pipes, mut enc, s.slot)
     }
@@ -4530,6 +5228,7 @@ pub fn MegaLightsLiveStage.stats(s: view MegaLightsLiveStage) -> MegaLightsStats
 pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: Keeper) {
     k.release(.Rest, s.resolved_radiance_tex)
     k.release(.Rest, s.dummy_motion_tex)
+    k.release(.Rest, s.dummy_depth_tex)
     k.release_buffer(.Rest, s.gbuf_info_buf)
     k.release_buffer(.Rest, s.prev_clip_buf)
     k.release_buffer(.Rest, s.copy_dims_buf)
@@ -4551,6 +5250,7 @@ pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: Keeper) {
     leases.push(s.svgf_atrous_pipe.lease)
     leases.push(s.svgf_final_pipe.lease)
     leases.push(s.dummy_motion_view.lease)
+    leases.push(s.dummy_depth_view.lease)
     leases.push(s.resolved_radiance_view.lease)
     leases.push(s.copy_bg.lease)
     leases.push(s.svgf_at1_bg_0.lease)
@@ -4592,4 +5292,94 @@ test "W12C-3: MegaLights HWRT TLAS, Deferred G-Buffer normals/roughness & Motion
     assert find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
     assert find_wgsl_unclear_operators(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
     assert find_wgsl_lost_stores(WGSL_MEGALIGHTS_RADIANCE_COPY).is_empty()
+}
+
+test "W13-5: EmissiveMeshCdf O(1) Alias/CDF + Full Surface Coverage (Hair/Foliage/Translucent) & Disk/Capsule audit" {
+    // 1. WGSL symbols & linters (both portable and subgroups)
+    let di_port = restir_di_shader_wgsl(false)?
+    let di_sg = restir_di_shader_wgsl(true)?
+    assert count_marks(di_port, "var<storage,") == 8u64
+    for src in [di_port, di_sg] {
+        assert !(place(src, "fn restir_sample_emitter_surface(") is .None)
+        assert !(place(src, "fn restir_sample_emissive_alias(") is .None)
+        assert !(place(src, "fn restir_sample_emissive_cdf(") is .None)
+        assert !(place(src, "fn restir_eval_hair_bsdf(") is .None)
+        assert !(place(src, "fn restir_eval_foliage_bsdf(") is .None)
+        assert !(place(src, "fn restir_eval_translucent_bsdf(") is .None)
+        assert !(place(src, "RESTIR_LIGHT_DISK") is .None)
+        assert find_wgsl_hidden_builtins(src).is_empty()
+        assert find_wgsl_unclear_operators(src).is_empty()
+        assert find_wgsl_lost_stores(src).is_empty()
+    }
+    assert std.GpuLayout.gpu_size<EmissiveTriangleGpu>() == 64u64
+
+    // 2. EmissiveMeshCdf power-weighted O(1) Alias Table + O(log N) CDF accuracy
+    let cdf = EmissiveMeshCdf.new()
+    // Bright red neon quad (power ~ 10x) + dim blue quad (power ~ 1x)
+    cdf.push_quad(
+        pe_math.vec3(-1.0f32, 3.0f32, -1.0f32), pe_math.vec3(1.0f32, 3.0f32, -1.0f32),
+        pe_math.vec3(1.0f32, 3.0f32, 1.0f32), pe_math.vec3(-1.0f32, 3.0f32, 1.0f32),
+        pe_math.vec3(50.0f32, 10.0f32, 4.0f32), 25.0f32, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+    )
+    cdf.push_quad(
+        pe_math.vec3(3.0f32, 3.0f32, -0.5f32), pe_math.vec3(4.0f32, 3.0f32, -0.5f32),
+        pe_math.vec3(4.0f32, 3.0f32, 0.5f32), pe_math.vec3(3.0f32, 3.0f32, 0.5f32),
+        pe_math.vec3(2.0f32, 8.0f32, 20.0f32), 25.0f32, AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+    )
+    cdf.build()
+    assert cdf.triangles.len() == 4u64
+    assert cdf.alias_table.len() == 4u64
+    assert cdf.cdf.len() == 4u64
+    assert std.f32.abs(cdf.cdf[3u64] - 1.0f32) < 1.0e-5f32
+    assert cdf.total_power > 0.0f32
+
+    // Verify empirical Alias Table & Binary-Search CDF frequencies match exact triangle power weights
+    let hits_alias: [u32; 4] = [0u32; 4]
+    let hits_cdf: [u32; 4] = [0u32; 4]
+    let rng = 0xcafe_babeu32
+    let draws = 20000u32
+    for _ in 0u32..draws {
+        let u1 = restir_next_f32(mut rng)
+        let u2 = restir_next_f32(mut rng)
+        let (ia, pmf_a) = cdf.sample_alias(u1, u2)
+        let (ic, pmf_c) = cdf.sample_cdf(u1)
+        assert ia < 4u32 && pmf_a > 0.0f32
+        assert ic < 4u32 && pmf_c > 0.0f32
+        hits_alias[ia.to_u64()] += 1u32
+        hits_cdf[ic.to_u64()] += 1u32
+    }
+    for ti in 0u64..4u64 {
+        let expected = cdf.triangles[ti].power_weight() / cdf.total_power
+        let fa = hits_alias[ti].to_f32() / draws.to_f32()
+        let fc = hits_cdf[ti].to_f32() / draws.to_f32()
+        assert std.f32.abs(fa - expected) < 0.02f32
+        assert std.f32.abs(fc - expected) < 0.02f32
+    }
+    let tail = cdf.pack_gpu_tail_nodes(0u32, 0u32, 0.0f32)
+    assert tail.len() == 3u64 // 1 header + 1 alias node + 1 cdf node
+    assert restir_u4(tail[0u64].children_meta)[0u64] == RESTIR_EMISSIVE_CDF_MAGIC
+
+    // 3. Full Surface Coverage BSDF contrast under BACKLIGHTING (L behind -N!)
+    let n_front = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+    let v_front = pe_math.vec3(0.0f32, 0.1f32, 1.0f32).normalize()
+    let l_back = pe_math.vec3(0.0f32, 0.15f32, -1.0f32).normalize()
+
+    let s_op = MegaLightSurface.opaque(pe_math.Vec3.zero(), 4.0f32, n_front, 0.5f32, pe_math.vec3(0.7f32, 0.7f32, 0.7f32), 0.0f32, 0.5f32, 0.5f32, 1u32).to_restir_surface()
+    let s_hr = MegaLightSurface.hair(pe_math.Vec3.zero(), 4.0f32, pe_math.Vec3.unit_y(), 0.25f32, pe_math.vec3(0.55f32, 0.25f32, 0.08f32), 0.85f32, 0.5f32, 0.5f32, 2u32).to_restir_surface()
+    let s_fg = MegaLightSurface.foliage(pe_math.Vec3.zero(), 4.0f32, n_front, 0.5f32, pe_math.vec3(0.15f32, 0.40f32, 0.10f32), 0.90f32, pe_math.vec3(0.55f32, 0.95f32, 0.18f32), 0.25f32, 0.5f32, 0.5f32, 3u32).to_restir_surface()
+    let s_tr = MegaLightSurface.translucent(pe_math.Vec3.zero(), 4.0f32, n_front, 0.2f32, pe_math.vec3(0.8f32, 0.9f32, 1.0f32), 0.70f32, 1.0f32, 0.0f32, 0.5f32, 0.5f32, 4u32).to_restir_surface()
+
+    let b_op = restir_eval_surface_bsdf_cpu(s_op, n_front, v_front, l_back)
+    let b_hr = restir_eval_surface_bsdf_cpu(s_hr, pe_math.Vec3.unit_y(), v_front, l_back)
+    let b_fg = restir_eval_surface_bsdf_cpu(s_fg, n_front, v_front, l_back)
+    let b_tr_fwd = restir_eval_surface_bsdf_cpu(s_tr, n_front, v_front, l_back)
+    let b_tr_bck = restir_eval_surface_bsdf_cpu(s_tr, n_front, v_front, l_back.scale(-1.0f32))
+
+    assert restir_luma(b_op) == 0.0f32
+    assert restir_luma(b_hr) > 0.05f32 && b_hr.x > b_hr.z // warm copper/brown TT transmission!
+    assert restir_luma(b_fg) > 0.05f32 && b_fg.y > b_fg.x && b_fg.y > b_fg.z // backlit green leaf glow!
+    assert restir_luma(b_tr_fwd) > restir_luma(b_tr_bck) * 5.0f32 // forward-scattering g=+0.7 HG peak!
+    // Cross-class similarity must strictly reject mixing Hair / Foliage / Translucent / Opaque!
+    assert !restir_geo_similar_cpu(s_op, s_fg, 0.5f32, 0.5f32)
+    assert !restir_geo_similar_cpu(s_hr, s_tr, 0.5f32, 0.5f32)
 }

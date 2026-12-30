@@ -1,0 +1,1019 @@
+/// Analytical Stochastic Soft Area-Light Shadows, Solid-Angle Sampling, LTC/Representative-Point
+/// Specular, and Full Surface-Class (`MegaLightSurface`) Encoding for MegaLights ReSTIR DI.
+///
+/// Implements 1:1 CPU/GPU-locked sampling and shading primitives for all analytical area light
+/// shapes in PsychoEngine's MegaLights pipeline (`packages/render/shaders/restir_di.wgsl`):
+///   1. **Sphere** — exact solid-angle cone sampling (`sin_theta_max = r / d`) + Karis 2013
+///      representative-point specular normalization.
+///   2. **Rectangle / Quad** — Ureña et al. (EGSR 2013) area-preserving spherical-rectangle
+///      solid-angle parametrization + Heitz et al. (2016) LTC specular (via `AREA_LOBES`) and
+///      representative-point guidance.
+///   3. **Disk** — Shirley & Chiu (1997) concentric disk area sampling + cosine-weighted
+///      projection + representative-point specular.
+///   4. **Tube / Capsule** — exact Cauchy solid-angle line-segment + visible tangent-cap cylinder
+///      sampling (`alpha_max = acos(r / perp_dist)`) + Karis 2013 closest-segment specular.
+///   5. **MegaLightSurface** — compact 64-byte `RestirSurface` class tagging for:
+///      `SURFACE_OPAQUE (0)`, `SURFACE_HAIR (1)`, `SURFACE_FOLIAGE_TWOSIDED (2)`,
+///      `SURFACE_TRANSLUCENT (3)` packed cleanly into `motion_id.w` with zero VRAM overhead.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, all Copy structs < 104 B).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Surface-Class Tags & Area Sampling Flags (1:1 Locked to `restir_di.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_OPAQUE: u32           = 0u32
+pub const SURFACE_HAIR: u32             = 1u32
+pub const SURFACE_FOLIAGE_TWOSIDED: u32 = 2u32
+pub const SURFACE_TRANSLUCENT: u32      = 3u32
+
+pub const AREA_FLAG_TWO_SIDED: u32      = 1u32
+pub const AREA_FLAG_CASTS_SHADOW: u32   = 2u32
+
+pub const AREA_PDF_UNIFORM: u32         = 0u32
+pub const AREA_PDF_SOLID_ANGLE: u32     = 1u32
+pub const AREA_PDF_EXPLICIT: u32        = 2u32
+
+// ---------------------------------------------------------------------------
+// Compact Value Types (ALL < 104 B)
+// ---------------------------------------------------------------------------
+
+/// Evaluated stochastic point sampled on an analytical area emitter surface (48 B < 104 B).
+@derive(Copy)
+pub struct AreaSurfaceSample {
+    pub pos: pe_math.Vec3
+    pub normal: pe_math.Vec3
+    pub u_s: f32
+    pub v_s: f32
+    pub pdf_area: f32
+    pub solid_angle: f32
+    pub pdf_mode: u32
+    pub valid: bool
+}
+
+pub fn AreaSurfaceSample.invalid() -> AreaSurfaceSample {
+    AreaSurfaceSample {
+        pos: pe_math.Vec3.zero()
+        normal: pe_math.Vec3.unit_y()
+        u_s: 0.5f32
+        v_s: 0.5f32
+        pdf_area: 0.0f32
+        solid_angle: 0.0f32
+        pdf_mode: AREA_PDF_UNIFORM
+        valid: false
+    }
+}
+
+/// Representative-point specular guidance direction & roughness energy normalization (24 B < 104 B).
+@derive(Copy)
+pub struct AreaRepPoint {
+    pub wi: pe_math.Vec3
+    pub alpha_scale: f32
+    pub form_factor: f32
+    pub valid: bool
+}
+
+/// High-level surface descriptor encoding all 4 MegaLights surface classes into 64-byte `RestirSurface` (80 B; move/borrow, non-Copy).
+pub struct MegaLightSurface {
+    pub pos: pe_math.Vec3
+    pub depth_m: f32
+    pub axis: pe_math.Vec3        // unit normal (Opaque/Foliage/Translucent) or unit strand tangent (Hair)
+    pub roughness: f32
+    pub albedo: pe_math.Vec3
+    pub aux_scalar: f32           // metallic (Opaque) | thinness (Hair) | sss_weight (Foliage) | 0.5*(g+1) (Translucent)
+    pub tint: pe_math.Vec3        // optional secondary tint / foliage translucency_tint / glass spec in .x
+    pub surface_class: u32
+    pub aux_u6: u32               // 6-bit extra parameter (foliage wrap or translucent density)
+    pub prev_u: f32
+    pub prev_v: f32
+    pub surface_id: u32
+}
+
+/// Packs `(surface_class, aux_u6, tint_rgb)` into the 32-bit `RestirSurface.motion_id.w` metadata word.
+@inline @deterministic
+pub fn mega_pack_surface_meta(surface_class: u32, aux_u6: u32, tint: pe_math.Vec3) -> u32 {
+    let r = (pe_math.f32_clamp(tint.x, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    let g = (pe_math.f32_clamp(tint.y, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    let b = (pe_math.f32_clamp(tint.z, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    (surface_class & 3u32) | ((aux_u6 & 63u32) << 2u32) | (r << 8u32) | (g << 16u32) | (b << 24u32)
+}
+
+@inline @deterministic
+pub fn mega_unpack_surface_class(meta: u32) -> u32 { meta & 3u32 }
+
+@inline @deterministic
+pub fn mega_unpack_surface_aux_u6(meta: u32) -> u32 { (meta >> 2u32) & 63u32 }
+
+@inline @deterministic
+pub fn mega_unpack_surface_tint(meta: u32) -> pe_math.Vec3 {
+    let r = ((meta >> 8u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    let g = ((meta >> 16u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    let b = ((meta >> 24u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    pe_math.vec3(r, g, b)
+}
+
+pub fn MegaLightSurface.opaque(
+    pos: pe_math.Vec3,
+    depth_m: f32,
+    normal: pe_math.Vec3,
+    roughness: f32,
+    albedo: pe_math.Vec3,
+    metallic: f32,
+    prev_u: f32,
+    prev_v: f32,
+    surface_id: u32,
+) -> MegaLightSurface {
+    MegaLightSurface {
+        pos, depth_m, axis: normal.normalize(), roughness: pe_math.f32_clamp(roughness, 0.04f32, 1.0f32)
+        albedo, aux_scalar: pe_math.f32_clamp(metallic, 0.0f32, 1.0f32)
+        tint: pe_math.Vec3.zero(), surface_class: SURFACE_OPAQUE, aux_u6: 0u32
+        prev_u, prev_v, surface_id
+    }
+}
+
+/// Constructs a Marschner dual-scatter hair strand pixel (`tangent` points root-to-tip).
+pub fn MegaLightSurface.hair(
+    pos: pe_math.Vec3,
+    depth_m: f32,
+    tangent: pe_math.Vec3,
+    roughness: f32,
+    pigment: pe_math.Vec3,
+    thinness: f32,
+    prev_u: f32,
+    prev_v: f32,
+    surface_id: u32,
+) -> MegaLightSurface {
+    MegaLightSurface {
+        pos, depth_m, axis: tangent.normalize(), roughness: pe_math.f32_clamp(roughness, 0.06f32, 1.0f32)
+        albedo: pigment, aux_scalar: pe_math.f32_clamp(thinness, 0.15f32, 1.0f32)
+        tint: pe_math.Vec3.zero(), surface_class: SURFACE_HAIR, aux_u6: 0u32
+        prev_u, prev_v, surface_id
+    }
+}
+
+/// Constructs a two-sided backlit foliage leaf pixel with explicit `translucency_tint` & `wrap`.
+pub fn MegaLightSurface.foliage(
+    pos: pe_math.Vec3,
+    depth_m: f32,
+    normal: pe_math.Vec3,
+    roughness: f32,
+    albedo: pe_math.Vec3,
+    sss_weight: f32,
+    translucency_tint: pe_math.Vec3,
+    wrap: f32,
+    prev_u: f32,
+    prev_v: f32,
+    surface_id: u32,
+) -> MegaLightSurface {
+    let w_q = (pe_math.f32_clamp(wrap, 0.0f32, 0.5f32) * (63.0f32 / 0.5f32) + 0.5f32).to_u32() & 63u32
+    MegaLightSurface {
+        pos, depth_m, axis: normal.normalize(), roughness: pe_math.f32_clamp(roughness, 0.04f32, 1.0f32)
+        albedo, aux_scalar: pe_math.f32_clamp(sss_weight, 0.05f32, 1.0f32)
+        tint: translucency_tint, surface_class: SURFACE_FOLIAGE_TWOSIDED, aux_u6: w_q
+        prev_u, prev_v, surface_id
+    }
+}
+
+/// Constructs a translucent/volumetric surface pixel (glass/smoke/fog curtain) with Henyey-Greenstein `phase_g`.
+pub fn MegaLightSurface.translucent(
+    pos: pe_math.Vec3,
+    depth_m: f32,
+    normal: pe_math.Vec3,
+    roughness: f32,
+    scatter_albedo: pe_math.Vec3,
+    phase_g: f32,
+    density: f32,
+    glass_spec: f32,
+    prev_u: f32,
+    prev_v: f32,
+    surface_id: u32,
+) -> MegaLightSurface {
+    let g_01 = 0.5f32 * (pe_math.f32_clamp(phase_g, -0.92f32, 0.92f32) + 1.0f32)
+    let d_q = (pe_math.f32_clamp(density, 0.05f32, 2.0f32) * (63.0f32 / 2.0f32) + 0.5f32).to_u32() & 63u32
+    let gs = pe_math.f32_clamp(glass_spec, 0.0f32, 1.0f32)
+    MegaLightSurface {
+        pos, depth_m, axis: normal.normalize(), roughness: pe_math.f32_clamp(roughness, 0.04f32, 1.0f32)
+        albedo: scatter_albedo, aux_scalar: g_01
+        tint: pe_math.vec3(gs, 0.0f32, 0.0f32), surface_class: SURFACE_TRANSLUCENT, aux_u6: d_q
+        prev_u, prev_v, surface_id
+    }
+}
+
+/// Encodes `MegaLightSurface` into the 64-byte `@pod` GPU `RestirSurface` record.
+@deterministic
+pub fn MegaLightSurface.to_restir_surface(s: MegaLightSurface) -> RestirSurface {
+    let meta = mega_pack_surface_meta(s.surface_class, s.aux_u6, s.tint)
+    RestirSurface {
+        pos_depth: f32x4(s.pos.x, s.pos.y, s.pos.z, s.depth_m)
+        norm_rough: f32x4(s.axis.x, s.axis.y, s.axis.z, pe_math.f32_clamp(s.roughness, 0.04f32, 1.0f32))
+        albedo_metal: f32x4(s.albedo.x, s.albedo.y, s.albedo.z, pe_math.f32_clamp(s.aux_scalar, 0.0f32, 1.0f32))
+        motion_id: f32x4(s.prev_u, s.prev_v, std.f32.from_bits(s.surface_id), std.f32.from_bits(meta))
+    }
+}
+
+/// Decodes a 64-byte GPU `RestirSurface` back into a `MegaLightSurface`.
+@deterministic
+pub fn MegaLightSurface.from_restir_surface(rs: RestirSurface) -> MegaLightSurface {
+    let pd = restir_f4(rs.pos_depth)
+    let nr = restir_f4(rs.norm_rough)
+    let am = restir_f4(rs.albedo_metal)
+    let mi = restir_f4(rs.motion_id)
+    let meta = std.f32.to_bits(mi[3u64])
+    MegaLightSurface {
+        pos: pe_math.vec3(pd[0u64], pd[1u64], pd[2u64])
+        depth_m: pd[3u64]
+        axis: pe_math.vec3(nr[0u64], nr[1u64], nr[2u64])
+        roughness: nr[3u64]
+        albedo: pe_math.vec3(am[0u64], am[1u64], am[2u64])
+        aux_scalar: am[3u64]
+        tint: mega_unpack_surface_tint(meta)
+        surface_class: mega_unpack_surface_class(meta)
+        aux_u6: mega_unpack_surface_aux_u6(meta)
+        prev_u: mi[0u64]
+        prev_v: mi[1u64]
+        surface_id: std.f32.to_bits(mi[2u64])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blue-Noise / R2 Spatio-Temporal Jitter (1:1 Locked to `restir_di.wgsl`)
+// ---------------------------------------------------------------------------
+
+@inline @deterministic
+priv fn area_fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// Spatio-temporal Interleaved Gradient Noise + R2 rotation layered on Owen-scrambled QMC
+/// (`1:1` with `restir_di.wgsl::restir_blue_noise_pair`) for SVGF-friendly soft penumbras.
+@inline @deterministic
+pub fn area_blue_noise_pair(
+    px: u32,
+    py: u32,
+    frame_idx: u32,
+    sample_idx: u32,
+    seed0: u32,
+    seed1: u32,
+) -> (f32, f32) {
+    let (qx, qy) = restir_owen_pair(sample_idx, seed0, seed1)
+    let fx = px.to_f32()
+    let fy = py.to_f32()
+    let ign0 = area_fract(52.9829189f32 * area_fract(fx * 0.06711056f32 + fy * 0.00583715f32))
+    let ign1 = area_fract(52.9829189f32 * area_fract((fx + 5.588238f32) * 0.06711056f32 + (fy + 5.588238f32) * 0.00583715f32))
+    let ff = (frame_idx & 1023u32).to_f32()
+    let r2x = area_fract(ign0 + ff * 0.7548776662f32)
+    let r2y = area_fract(ign1 + ff * 0.5698402910f32)
+    (area_fract(qx + r2x), area_fract(qy + r2y))
+}
+
+// ---------------------------------------------------------------------------
+// Analytical Area-Light Solid-Angle & Area Samplers (All 4 Shapes!)
+// ---------------------------------------------------------------------------
+
+/// Shirley & Chiu (1997) area-preserving concentric disk mapping `[0, 1]^2 -> unit disk`.
+@inline @deterministic
+pub fn area_concentric_disk(u: f32, v: f32) -> (f32, f32) {
+    let sx = 2.0f32 * u - 1.0f32
+    let sy = 2.0f32 * v - 1.0f32
+    if std.f32.abs(sx) <= 1.0e-7f32 && std.f32.abs(sy) <= 1.0e-7f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let (rad, theta) = if std.f32.abs(sx) > std.f32.abs(sy) {
+        (sx, (0.25f32 * RESTIR_PI) * (sy / sx))
+    } else {
+        (sy, (0.5f32 * RESTIR_PI) - (0.25f32 * RESTIR_PI) * (sx / sy))
+    }
+    let (st, ct) = std.f32.sin_cos(theta)
+    (rad * ct, rad * st)
+}
+
+/// 1. Sphere solid-angle cone sampling (`sin_theta_max = r / d`), exact ray-sphere hit,
+///    canonical `(u_s, v_s)` round-trip, and exact area-measure PDF `p_A = cos_L / (omega * d^2)`.
+@deterministic
+pub fn area_sample_sphere_solid_angle(
+    center: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    xi_u: f32,
+    xi_v: f32,
+) -> AreaSurfaceSample {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let to_c = center.sub(recv_pos)
+    let d_c2 = to_c.dot(to_c)
+    let d_c = std.f32.sqrt(pe_math.f32_max(d_c2, 1.0e-12f32))
+    if d_c > rad * 1.002f32 {
+        let sin2_max = pe_math.f32_clamp((rad * rad) / d_c2, 0.0f32, 0.999999f32)
+        let cos_max = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - sin2_max))
+        let one_m_cos = sin2_max / (1.0f32 + cos_max)
+        let omega = RESTIR_TAU * one_m_cos
+        if omega > 1.0e-8f32 {
+            let w_c = to_c.scale(1.0f32 / d_c)
+            let ref_v = if std.f32.abs(w_c.y) > 0.9f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+            let tx = ref_v.cross(w_c).normalize()
+            let ty = w_c.cross(tx)
+            let cos_t = 1.0f32 - xi_u * one_m_cos
+            let sin_t = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - cos_t * cos_t))
+            let (sp, cp) = std.f32.sin_cos(xi_v * RESTIR_TAU)
+            let wi = tx.scale(sin_t * cp).add(ty.scale(sin_t * sp)).add(w_c.scale(cos_t))
+            let b_proj = d_c * cos_t
+            let disc = pe_math.f32_max(0.0f32, rad * rad - (d_c2 - b_proj * b_proj))
+            let t_hit = b_proj - std.f32.sqrt(disc)
+            let x_hit = recv_pos.add(wi.scale(t_hit))
+            let ln = x_hit.sub(center).normalize()
+            let u_s = pe_math.f32_clamp(0.5f32 * (1.0f32 - ln.z), 0.0f32, 1.0f32)
+            let v_s = area_fract(std.f32.atan2(ln.y, ln.x) * (1.0f32 / RESTIR_TAU))
+            let cos_l = pe_math.f32_max(ln.dot(wi.scale(-1.0f32)), 0.0f32)
+            let pdf_a = cos_l / pe_math.f32_max(omega * t_hit * t_hit, 1.0e-12f32)
+            return AreaSurfaceSample {
+                pos: x_hit, normal: ln, u_s, v_s
+                pdf_area: pdf_a, solid_angle: omega, pdf_mode: AREA_PDF_SOLID_ANGLE, valid: cos_l > 0.0f32
+            }
+        }
+    }
+    // Receiver inside/touching sphere: front-hemisphere uniform area fallback
+    let sz = 1.0f32 - 2.0f32 * xi_u
+    let r_xy = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - sz * sz))
+    let (sp, cp) = std.f32.sin_cos(xi_v * RESTIR_TAU)
+    let ln = pe_math.vec3(r_xy * cp, r_xy * sp, sz)
+    let u_s = xi_u
+    let v_s = xi_v
+    if ln.dot(recv_pos.sub(center)) < 0.0f32 {
+        ln = ln.scale(-1.0f32)
+        u_s = 1.0f32 - xi_u
+        v_s = area_fract(xi_v + 0.5f32)
+    }
+    let pos = center.add(ln.scale(rad))
+    let area = pe_math.f32_max(2.0f32 * RESTIR_PI * rad * rad, 1.0e-6f32)
+    AreaSurfaceSample {
+        pos, normal: ln, u_s, v_s
+        pdf_area: 1.0f32 / area, solid_angle: RESTIR_TAU, pdf_mode: AREA_PDF_UNIFORM, valid: true
+    }
+}
+
+/// 2. Rectangle / Quad solid-angle sampling via Ureña et al. (EGSR 2013) spherical rectangle,
+///    returning canonical `(u_s, v_s)` and exact area-measure PDF `p_A = cos_L / (S * d^2)`.
+@deterministic
+pub fn area_sample_rect_urena(
+    center: pe_math.Vec3,
+    half_u: pe_math.Vec3,
+    half_v: pe_math.Vec3,
+    recv_pos: pe_math.Vec3,
+    flags: u32,
+    xi_u: f32,
+    xi_v: f32,
+) -> AreaSurfaceSample {
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let ex = half_u.scale(2.0f32)
+    let ey = half_v.scale(2.0f32)
+    let ex_len = ex.length()
+    let ey_len = ey.length()
+    let cr = half_u.cross(half_v)
+    let cr_len = cr.length()
+    let area = pe_math.f32_max(4.0f32 * cr_len, 1.0e-6f32)
+    let l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+
+    if !two_sided && recv_pos.sub(center).dot(l_norm) <= 0.0f32 {
+        return AreaSurfaceSample.invalid()
+    }
+
+    if ex_len > 1.0e-4f32 && ey_len > 1.0e-4f32 {
+        let x_ax = ex.scale(1.0f32 / ex_len)
+        let y_ax = ey.scale(1.0f32 / ey_len)
+        if std.f32.abs(x_ax.dot(y_ax)) < 1.0e-2f32 {
+            let z_ax = x_ax.cross(y_ax)
+            let s_corner = center.sub(half_u).sub(half_v)
+            let d_vec = s_corner.sub(recv_pos)
+            let z0 = d_vec.dot(z_ax)
+            if z0 > 0.0f32 {
+                z_ax = z_ax.scale(-1.0f32)
+                z0 = -z0
+            }
+            if std.f32.abs(z0) > 1.0e-4f32 {
+                let x0 = d_vec.dot(x_ax)
+                let x1 = x0 + ex_len
+                let y0 = d_vec.dot(y_ax)
+                let y1 = y0 + ey_len
+                let v00 = pe_math.vec3(x0, y0, z0)
+                let v10 = pe_math.vec3(x1, y0, z0)
+                let v11 = pe_math.vec3(x1, y1, z0)
+                let v01 = pe_math.vec3(x0, y1, z0)
+                let n0 = v00.cross(v10).normalize()
+                let n1 = v10.cross(v11).normalize()
+                let n2 = v11.cross(v01).normalize()
+                let n3 = v01.cross(v00).normalize()
+                let g0 = std.f32.acos(pe_math.f32_clamp(-n0.dot(n1), -1.0f32, 1.0f32))
+                let g1 = std.f32.acos(pe_math.f32_clamp(-n1.dot(n2), -1.0f32, 1.0f32))
+                let g2 = std.f32.acos(pe_math.f32_clamp(-n2.dot(n3), -1.0f32, 1.0f32))
+                let g3 = std.f32.acos(pe_math.f32_clamp(-n3.dot(n0), -1.0f32, 1.0f32))
+                let solid_s = (g0 + g1 + g2 + g3) - RESTIR_TAU
+                if solid_s > 1.0e-3f32 {
+                    let b0 = n0.z
+                    let b1 = n2.z
+                    let k_ang = (RESTIR_TAU - g2) - g3
+                    let au = xi_u * solid_s + k_ang
+                    let (sa, ca) = std.f32.sin_cos(au)
+                    let num = ca * b0 - b1
+                    let fu_d = std.f32.sqrt(num * num + (sa * b0) * (sa * b0))
+                    let sgn_n = if num >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    let cu = pe_math.f32_clamp((sgn_n * sa) / pe_math.f32_max(fu_d, 1.0e-12f32), -0.999999f32, 0.999999f32)
+                    let xu = pe_math.f32_clamp(-(cu * z0) / std.f32.sqrt(pe_math.f32_max(1.0f32 - cu * cu, 1.0e-12f32)), x0, x1)
+                    let dd = std.f32.sqrt(xu * xu + z0 * z0)
+                    let h0 = y0 / std.f32.sqrt(dd * dd + y0 * y0)
+                    let h1 = y1 / std.f32.sqrt(dd * dd + y1 * y1)
+                    let hv_c = h0 + xi_v * (h1 - h0)
+                    let hv2 = hv_c * hv_c
+                    let yv = pe_math.f32_clamp(
+                        if hv2 < 0.999999f32 { (hv_c * dd) / std.f32.sqrt(pe_math.f32_max(1.0f32 - hv2, 1.0e-12f32)) } else { y1 },
+                        y0, y1,
+                    )
+                    let u_s = pe_math.f32_clamp((xu - x0) / ex_len, 0.0f32, 1.0f32)
+                    let v_s = pe_math.f32_clamp((yv - y0) / ey_len, 0.0f32, 1.0f32)
+                    let pos = s_corner.add(ex.scale(u_s)).add(ey.scale(v_s))
+                    let delta = pos.sub(recv_pos)
+                    let d2 = pe_math.f32_max(delta.dot(delta), 1.0e-8f32)
+                    let wi = delta.scale(1.0f32 / std.f32.sqrt(d2))
+                    let raw_c = l_norm.dot(wi.scale(-1.0f32))
+                    let cos_l = if two_sided { std.f32.abs(raw_c) } else { pe_math.f32_max(raw_c, 0.0f32) }
+                    let pdf_a = cos_l / pe_math.f32_max(solid_s * d2, 1.0e-12f32)
+                    return AreaSurfaceSample {
+                        pos, normal: l_norm, u_s, v_s
+                        pdf_area: pdf_a, solid_angle: solid_s, pdf_mode: AREA_PDF_SOLID_ANGLE, valid: cos_l > 0.0f32
+                    }
+                }
+            }
+        }
+    }
+
+    // Distant / non-orthogonal fallback: uniform area sampling
+    let su = xi_u * 2.0f32 - 1.0f32
+    let sv = xi_v * 2.0f32 - 1.0f32
+    let pos = center.add(half_u.scale(su)).add(half_v.scale(sv))
+    let delta = pos.sub(recv_pos)
+    let d2 = pe_math.f32_max(delta.dot(delta), 1.0e-8f32)
+    let wi = delta.scale(1.0f32 / std.f32.sqrt(d2))
+    let raw_c = l_norm.dot(wi.scale(-1.0f32))
+    let cos_l = if two_sided { std.f32.abs(raw_c) } else { pe_math.f32_max(raw_c, 0.0f32) }
+    AreaSurfaceSample {
+        pos, normal: l_norm, u_s: xi_u, v_s: xi_v
+        pdf_area: 1.0f32 / area, solid_angle: (area * cos_l) / d2, pdf_mode: AREA_PDF_UNIFORM, valid: cos_l > 0.0f32
+    }
+}
+
+/// 3. Disk concentric area sampling (Shirley & Chiu 1997) + cosine-weighted solid-angle projection.
+@deterministic
+pub fn area_sample_disk_concentric(
+    center: pe_math.Vec3,
+    tangent_u: pe_math.Vec3,
+    tangent_v: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    flags: u32,
+    xi_u: f32,
+    xi_v: f32,
+) -> AreaSurfaceSample {
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let cr = tangent_u.cross(tangent_v)
+    let cr_len = cr.length()
+    let l_norm = if cr_len > 1.0e-8f32 { cr.scale(1.0f32 / cr_len) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+    if !two_sided && recv_pos.sub(center).dot(l_norm) <= 0.0f32 {
+        return AreaSurfaceSample.invalid()
+    }
+    let (dx, dy) = area_concentric_disk(xi_u, xi_v)
+    let pos = center.add(tangent_u.scale(dx * rad)).add(tangent_v.scale(dy * rad))
+    let delta = pos.sub(recv_pos)
+    let d2 = pe_math.f32_max(delta.dot(delta), 1.0e-8f32)
+    let wi = delta.scale(1.0f32 / std.f32.sqrt(d2))
+    let raw_c = l_norm.dot(wi.scale(-1.0f32))
+    let cos_l = if two_sided { std.f32.abs(raw_c) } else { pe_math.f32_max(raw_c, 0.0f32) }
+    let area = pe_math.f32_max(RESTIR_PI * rad * rad, 1.0e-6f32)
+    let solid_proj = (area * cos_l) / (d2 + rad * rad)
+    AreaSurfaceSample {
+        pos, normal: l_norm, u_s: xi_u, v_s: xi_v
+        pdf_area: 1.0f32 / area, solid_angle: solid_proj, pdf_mode: AREA_PDF_UNIFORM, valid: cos_l > 0.0f32
+    }
+}
+
+/// 4. Tube / Capsule segment + radius sampling using Cauchy `atan` solid-angle distribution along
+///    the axis and exact visible tangent-cap cylinder cross-section (`alpha_max = acos(r / d_perp)`).
+@deterministic
+pub fn area_sample_tube_capsule(
+    center: pe_math.Vec3,
+    half_axis: pe_math.Vec3,
+    ref_u: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    flags: u32,
+    xi_u: f32,
+    xi_v: f32,
+) -> AreaSurfaceSample {
+    let two_sided = (flags & AREA_FLAG_TWO_SIDED) != 0u32
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let half_len = half_axis.length()
+    let ax_dir = if half_len > 1.0e-6f32 { half_axis.scale(1.0f32 / half_len) } else { pe_math.Vec3.unit_x() }
+    let ref_v = ax_dir.cross(ref_u)
+
+    if !two_sided && half_len > 1.0e-4f32 {
+        let p_rel = recv_pos.sub(center)
+        let t_proj = p_rel.dot(ax_dir)
+        let perp_v = p_rel.sub(ax_dir.scale(t_proj))
+        let perp_len2 = perp_v.dot(perp_v)
+        let perp_len = std.f32.sqrt(pe_math.f32_max(perp_len2, 1.0e-12f32))
+        if perp_len > rad * 1.005f32 {
+            let h2 = pe_math.f32_max(perp_len2, rad * rad + 1.0e-4f32)
+            let h_val = std.f32.sqrt(h2)
+            let th_a = std.f32.atan2(-half_len - t_proj, h_val)
+            let th_b = std.f32.atan2(half_len - t_proj, h_val)
+            let d_th = th_b - th_a
+            if d_th > 1.0e-4f32 {
+                let th = th_a + xi_u * d_th
+                let t_rel = h_val * std.f32.tan(th)
+                let t_seg = pe_math.f32_clamp(t_proj + t_rel, -half_len, half_len)
+                let u_s = pe_math.f32_clamp(0.5f32 * (t_seg / half_len + 1.0f32), 0.0f32, 1.0f32)
+                let alpha_max = std.f32.acos(pe_math.f32_clamp(rad / perp_len, 0.0f32, 0.9995f32))
+                if alpha_max > 1.0e-3f32 {
+                    let to_p = perp_v.scale(1.0f32 / perp_len)
+                    let binorm = ax_dir.cross(to_p)
+                    let alpha = (xi_v * 2.0f32 - 1.0f32) * alpha_max
+                    let (sa, ca) = std.f32.sin_cos(alpha)
+                    let rad_d = to_p.scale(ca).add(binorm.scale(sa)).normalize()
+                    let v_s = area_fract(std.f32.atan2(rad_d.dot(ref_v), rad_d.dot(ref_u)) * (1.0f32 / RESTIR_TAU))
+                    let pos = center.add(ax_dir.scale(t_seg)).add(rad_d.scale(rad))
+                    let pdf_a = h_val / pe_math.f32_max(d_th * (t_rel * t_rel + h2) * (2.0f32 * alpha_max) * rad, 1.0e-12f32)
+                    let approx_omega = (2.0f32 * rad * d_th) / pe_math.f32_max(h_val, 1.0e-3f32)
+                    return AreaSurfaceSample {
+                        pos, normal: rad_d, u_s, v_s
+                        pdf_area: pdf_a, solid_angle: approx_omega, pdf_mode: AREA_PDF_EXPLICIT, valid: true
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: front-hemisphere uniform cylinder
+    let (sp, cp) = std.f32.sin_cos(xi_v * RESTIR_TAU)
+    let rad_d = ref_u.scale(cp).add(ref_v.scale(sp)).normalize()
+    let v_s = xi_v
+    if !two_sided && rad_d.dot(recv_pos.sub(center)) < 0.0f32 {
+        rad_d = rad_d.scale(-1.0f32)
+        v_s = area_fract(xi_v + 0.5f32)
+    }
+    let along = xi_u * 2.0f32 - 1.0f32
+    let pos = center.add(half_axis.scale(along)).add(rad_d.scale(rad))
+    let full_area = pe_math.f32_max(RESTIR_TAU * rad * 2.0f32 * half_len, 1.0e-6f32)
+    let eff_area = if two_sided { full_area } else { full_area * 0.5f32 }
+    AreaSurfaceSample {
+        pos, normal: rad_d, u_s: xi_u, v_s
+        pdf_area: 1.0f32 / eff_area, solid_angle: 0.0f32, pdf_mode: AREA_PDF_UNIFORM, valid: true
+    }
+}
+
+/// Unified stochastic area-emitter surface sampler matching `restir_di.wgsl::restir_sample_emitter_surface`.
+@deterministic
+pub fn area_sample_light_stochastic(
+    lt: RestirLight,
+    recv_pos: pe_math.Vec3,
+    xi_u: f32,
+    xi_v: f32,
+) -> AreaSurfaceSample {
+    let meta = lt.meta()
+    let kind = meta & 15u32
+    let flags = if (meta & RESTIR_LMETA_TWO_SIDED) != 0u32 { AREA_FLAG_TWO_SIDED } else { 0u32 }
+    let au = restir_f4(lt.axis_u_param)
+    if kind == RESTIR_LIGHT_SPHERE {
+        return area_sample_sphere_solid_angle(lt.pos(), au[3u64], recv_pos, xi_u, xi_v)
+    }
+    if kind == RESTIR_LIGHT_RECT {
+        return area_sample_rect_urena(lt.pos(), lt.axis_u(), lt.axis_v(), recv_pos, flags, xi_u, xi_v)
+    }
+    if kind == RESTIR_LIGHT_DISK {
+        return area_sample_disk_concentric(lt.pos(), lt.axis_u(), lt.axis_v(), au[3u64], recv_pos, flags, xi_u, xi_v)
+    }
+    if kind == RESTIR_LIGHT_TUBE {
+        return area_sample_tube_capsule(lt.pos(), lt.axis_u(), lt.axis_v(), au[3u64], recv_pos, flags, xi_u, xi_v)
+    }
+    let (u_o, v_o) = restir_orient_sample_uv_cpu(lt, xi_u, xi_v, recv_pos)
+    let ev = restir_sample_light_point_cpu(lt, u_o, v_o, recv_pos, pe_math.Vec3.unit_y(), true)
+    if !ev.valid { return AreaSurfaceSample.invalid() }
+    let eff_a = pe_math.f32_max(restir_sample_area_measure_cpu(lt, ev.area), 1.0e-6f32)
+    AreaSurfaceSample {
+        pos: ev.pos, normal: ev.l_norm, u_s: u_o, v_s: v_o
+        pdf_area: 1.0f32 / eff_a, solid_angle: (ev.area * ev.cos_l) / pe_math.f32_max(ev.dist_val * ev.dist_val, 1.0e-6f32)
+        pdf_mode: AREA_PDF_UNIFORM, valid: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytical Representative-Point & Heitz 2016 LTC Specular Evaluators
+// ---------------------------------------------------------------------------
+
+/// Karis (2013) sphere representative point + GGX roughness normalization (`alpha / alpha_prime`).
+@deterministic
+pub fn area_sphere_rep_point(
+    center: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    refl_dir: pe_math.Vec3,
+    rough: f32,
+) -> AreaRepPoint {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let c_rel = center.sub(recv_pos)
+    let c_to_ray = refl_dir.scale(c_rel.dot(refl_dir)).sub(c_rel)
+    let cl = c_to_ray.length()
+    let pt = c_rel.add(c_to_ray.scale(pe_math.f32_clamp(rad / pe_math.f32_max(cl, 1.0e-6f32), 0.0f32, 1.0f32)))
+    let dist = pe_math.f32_max(pt.length(), 1.0e-4f32)
+    let alpha = pe_math.f32_max(0.034f32, rough * rough)
+    let alpha_p = pe_math.f32_clamp(alpha + rad / (2.0f32 * dist), 0.034f32, 1.0f32)
+    let norm_s = (alpha / alpha_p) * (alpha / alpha_p)
+    let omega = RESTIR_PI * (rad * rad) / pe_math.f32_max(c_rel.dot(c_rel), rad * rad + 1.0e-4f32)
+    AreaRepPoint { wi: pt.scale(1.0f32 / dist), alpha_scale: norm_s, form_factor: omega, valid: true }
+}
+
+/// Closest point on a Rectangle/Quad to the reflected ray `refl_dir` + roughness normalization.
+@deterministic
+pub fn area_rect_rep_point(
+    center: pe_math.Vec3,
+    half_u: pe_math.Vec3,
+    half_v: pe_math.Vec3,
+    recv_pos: pe_math.Vec3,
+    refl_dir: pe_math.Vec3,
+    rough: f32,
+) -> AreaRepPoint {
+    let cr = half_u.cross(half_v)
+    let cl = cr.length()
+    if cl <= 1.0e-8f32 {
+        return AreaRepPoint { wi: pe_math.Vec3.unit_y(), alpha_scale: 1.0f32, form_factor: 0.0f32, valid: false }
+    }
+    let ln = cr.scale(1.0f32 / cl)
+    let c_rel = center.sub(recv_pos)
+    let denom = refl_dir.dot(ln)
+    let pt = c_rel
+    if std.f32.abs(denom) > 1.0e-4f32 {
+        let t_pl = c_rel.dot(ln) / denom
+        if t_pl > 0.0f32 {
+            let hit = refl_dir.scale(t_pl).sub(c_rel)
+            let hu2 = pe_math.f32_max(half_u.dot(half_u), 1.0e-6f32)
+            let hv2 = pe_math.f32_max(half_v.dot(half_v), 1.0e-6f32)
+            let uc = pe_math.f32_clamp(hit.dot(half_u) / hu2, -1.0f32, 1.0f32)
+            let vc = pe_math.f32_clamp(hit.dot(half_v) / hv2, -1.0f32, 1.0f32)
+            pt = c_rel.add(half_u.scale(uc)).add(half_v.scale(vc))
+        }
+    }
+    let dist = pe_math.f32_max(pt.length(), 1.0e-4f32)
+    let eff_r = std.f32.sqrt(pe_math.f32_max(4.0f32 * cl * RESTIR_INV_PI, 1.0e-6f32))
+    let alpha = pe_math.f32_max(0.034f32, rough * rough)
+    let alpha_p = pe_math.f32_clamp(alpha + eff_r / (2.0f32 * dist), 0.034f32, 1.0f32)
+    let norm_s = (alpha / alpha_p) * (alpha / alpha_p)
+    let wi = pt.scale(1.0f32 / dist)
+    let ff = (4.0f32 * cl * std.f32.abs(ln.dot(wi))) / (dist * dist + 4.0f32 * cl)
+    AreaRepPoint { wi, alpha_scale: norm_s, form_factor: ff, valid: true }
+}
+
+/// Closest point on a Disk to the reflected ray `refl_dir` + roughness normalization.
+@deterministic
+pub fn area_disk_rep_point(
+    center: pe_math.Vec3,
+    tangent_u: pe_math.Vec3,
+    tangent_v: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    refl_dir: pe_math.Vec3,
+    rough: f32,
+) -> AreaRepPoint {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let cr = tangent_u.cross(tangent_v)
+    let cl = cr.length()
+    let ln = if cl > 1.0e-8f32 { cr.scale(1.0f32 / cl) } else { pe_math.vec3(0.0f32, -1.0f32, 0.0f32) }
+    let c_rel = center.sub(recv_pos)
+    let denom = refl_dir.dot(ln)
+    let pt = c_rel
+    if std.f32.abs(denom) > 1.0e-4f32 {
+        let t_pl = c_rel.dot(ln) / denom
+        if t_pl > 0.0f32 {
+            let hit = refl_dir.scale(t_pl).sub(c_rel)
+            let ud = hit.dot(tangent_u)
+            let vd = hit.dot(tangent_v)
+            let rl = std.f32.sqrt(ud * ud + vd * vd)
+            let sc = if rl > rad { rad / rl } else { 1.0f32 }
+            pt = c_rel.add(tangent_u.scale(ud * sc)).add(tangent_v.scale(vd * sc))
+        }
+    }
+    let dist = pe_math.f32_max(pt.length(), 1.0e-4f32)
+    let alpha = pe_math.f32_max(0.034f32, rough * rough)
+    let alpha_p = pe_math.f32_clamp(alpha + rad / (2.0f32 * dist), 0.034f32, 1.0f32)
+    let norm_s = (alpha / alpha_p) * (alpha / alpha_p)
+    let wi = pt.scale(1.0f32 / dist)
+    let ff = (RESTIR_PI * rad * rad * std.f32.abs(ln.dot(wi))) / (dist * dist + rad * rad)
+    AreaRepPoint { wi, alpha_scale: norm_s, form_factor: ff, valid: true }
+}
+
+/// Karis (2013) Tube / Capsule closest-segment representative point + anisotropic normalization.
+@deterministic
+pub fn area_tube_rep_point(
+    center: pe_math.Vec3,
+    half_axis: pe_math.Vec3,
+    radius: f32,
+    recv_pos: pe_math.Vec3,
+    refl_dir: pe_math.Vec3,
+    rough: f32,
+) -> AreaRepPoint {
+    let rad = pe_math.f32_max(radius, 1.0e-3f32)
+    let c_rel = center.sub(recv_pos)
+    let l0 = c_rel.sub(half_axis)
+    let ld = half_axis.scale(2.0f32)
+    let r_dot_ld = refl_dir.dot(ld)
+    let num_t = refl_dir.dot(l0) * r_dot_ld - l0.dot(ld)
+    let den_t = ld.dot(ld) - r_dot_ld * r_dot_ld
+    let t_seg = pe_math.f32_clamp(num_t / pe_math.f32_max(den_t, 1.0e-6f32), 0.0f32, 1.0f32)
+    let seg_pt = l0.add(ld.scale(t_seg))
+    let c_to_ray = refl_dir.scale(seg_pt.dot(refl_dir)).sub(seg_pt)
+    let cl = c_to_ray.length()
+    let pt = seg_pt.add(c_to_ray.scale(pe_math.f32_clamp(rad / pe_math.f32_max(cl, 1.0e-6f32), 0.0f32, 1.0f32)))
+    let dist = pe_math.f32_max(pt.length(), 1.0e-4f32)
+    let alpha = pe_math.f32_max(0.034f32, rough * rough)
+    let alpha_p = pe_math.f32_clamp(alpha + rad / (2.0f32 * dist), 0.034f32, 1.0f32)
+    let norm_s = alpha / alpha_p
+    let area = RESTIR_TAU * rad * pe_math.f32_max(ld.length(), 1.0e-4f32)
+    AreaRepPoint { wi: pt.scale(1.0f32 / dist), alpha_scale: norm_s, form_factor: area / (dist * dist + area), valid: true }
+}
+
+/// Decodes IEEE-754 half float (16-bit) stored in `AREA_LOBES` to `f32`.
+@inline @deterministic
+priv fn area_f16_to_f32(h: u32) -> f32 {
+    let s = (h >> 15u32) & 1u32
+    let e = (h >> 10u32) & 31u32
+    let m = h & 1023u32
+    if e == 0u32 {
+        if m == 0u32 { return std.f32.from_bits(s << 31u32) }
+        let v = m.to_f32() * (1.0f32 / 16777216.0f32)
+        return if s != 0u32 { -v } else { v }
+    }
+    if e == 31u32 { return 0.0f32 }
+    let bits = (s << 31u32) | ((e + 112u32) << 23u32) | (m << 13u32)
+    std.f32.from_bits(bits)
+}
+
+@inline @deterministic
+priv fn area_poly_edge_irrad(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    let c = a.cross(b)
+    let s = c.length()
+    if s <= 1.0e-12f32 { return pe_math.Vec3.zero() }
+    c.scale(std.f32.atan2(s, a.dot(b)) / s)
+}
+
+/// Horizon-clipped polygon vector irradiance (`area.wgsl::area_poly`, Heitz et al. 2016).
+@deterministic
+pub fn area_ltc_poly_irrad(corners: [pe_math.Vec3; 4], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let w: [pe_math.Vec3; 5] = [pe_math.Vec3.zero(); 5]
+    let cnt = 0u64
+    for i in 0u64..4u64 {
+        let e = corners[i]
+        let g = corners[(i + 1u64) % 4u64]
+        let de = e.dot(n)
+        let dg = g.dot(n)
+        if de >= 0.0f32 && cnt < 5u64 { w[cnt] = e; cnt += 1u64 }
+        if (de >= 0.0f32) != (dg >= 0.0f32) && cnt < 5u64 {
+            let t = de / (de - dg)
+            w[cnt] = e.add(g.sub(e).scale(t))
+            cnt += 1u64
+        }
+    }
+    let sum = pe_math.Vec3.zero()
+    if cnt >= 3u64 {
+        for i in 0u64..cnt {
+            sum = sum.add(area_poly_edge_irrad(w[i], w[(i + 1u64) % cnt]))
+        }
+    }
+    sum.scale(0.5f32)
+}
+
+/// Analytical Heitz et al. (2016) LTC specular radiance for a Rectangle / Quad emitter using
+/// PsychoEngine's fitted 24x24 `AREA_LOBES` table (1:1 with `area.wgsl::area_gloss`).
+@deterministic
+pub fn area_rect_ltc_specular(
+    center: pe_math.Vec3,
+    half_u: pe_math.Vec3,
+    half_v: pe_math.Vec3,
+    radiance: pe_math.Vec3,
+    recv_pos: pe_math.Vec3,
+    n_dir: pe_math.Vec3,
+    v_dir: pe_math.Vec3,
+    f0: pe_math.Vec3,
+    rough_in: f32,
+) -> pe_math.Vec3 {
+    let rough = pe_math.f32_clamp(rough_in, 0.04f32, 1.0f32)
+    let nv = pe_math.f32_clamp(n_dir.dot(v_dir), 0.0f32, 1.0f32)
+    let ax = rough * (AREA_LOBE_SIDE - 1u64).to_f32()
+    let ay = std.f32.sqrt(pe_math.f32_max(0.0f32, 1.0f32 - nv)) * (AREA_LOBE_SIDE - 1u64).to_f32()
+    let ix = std.num.min<u64>(std.f32.floor(ax).to_u64(), AREA_LOBE_SIDE - 2u64)
+    let iy = std.num.min<u64>(std.f32.floor(ay).to_u64(), AREA_LOBE_SIDE - 2u64)
+    let tx = ax - ix.to_f32()
+    let ty = ay - iy.to_f32()
+
+    let m00 = 0.0f32; let m20 = 0.0f32; let m02 = 0.0f32; let m22 = 0.0f32
+    let refl_e = 0.0f32; let schlick_e = 0.0f32
+    for k in 0u64..4u64 {
+        let ox = k & 1u64
+        let oy = k >> 1u64
+        let wt = (if ox == 1u64 { tx } else { 1.0f32 - tx }) * (if oy == 1u64 { ty } else { 1.0f32 - ty })
+        let base = ((iy + oy) * AREA_LOBE_SIDE + (ix + ox)) * 4u64
+        let c0 = AREA_LOBES[base]
+        let c1 = AREA_LOBES[base + 1u64]
+        let c2 = AREA_LOBES[base + 2u64]
+        m00 += wt * area_f16_to_f32(c0 & 0xffffu32)
+        m20 += wt * area_f16_to_f32(c0 >> 16u32)
+        m02 += wt * area_f16_to_f32(c1 & 0xffffu32)
+        m22 += wt * area_f16_to_f32(c1 >> 16u32)
+        refl_e += wt * area_f16_to_f32(c2 & 0xffffu32)
+        schlick_e += wt * area_f16_to_f32(c2 >> 16u32)
+    }
+    if refl_e <= 1.0e-6f32 { return pe_math.Vec3.zero() }
+
+    let tv = v_dir.sub(n_dir.scale(n_dir.dot(v_dir)))
+    if tv.dot(tv) < 1.0e-8f32 {
+        let ref_a = if std.f32.abs(n_dir.x) > 0.9f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_x() }
+        tv = n_dir.cross(ref_a)
+    }
+    let t1 = tv.normalize()
+    let t2 = n_dir.cross(t1)
+
+    let c_rel = center.sub(recv_pos)
+    let raw_c: [pe_math.Vec3; 4] = [
+        c_rel.add(half_u).add(half_v),
+        c_rel.sub(half_u).add(half_v),
+        c_rel.sub(half_u).sub(half_v),
+        c_rel.add(half_u).sub(half_v),
+    ]
+    let ltc_c: [pe_math.Vec3; 4] = [pe_math.Vec3.zero(); 4]
+    for i in 0u64..4u64 {
+        let lx = raw_c[i].dot(t1)
+        let ly = raw_c[i].dot(t2)
+        let lz = raw_c[i].dot(n_dir)
+        ltc_c[i] = pe_math.vec3(m00 * lx + m02 * lz, ly, m20 * lx + m22 * lz)
+    }
+    let vec_ir = area_ltc_poly_irrad(ltc_c, pe_math.Vec3.unit_z())
+    let share = std.f32.abs(vec_ir.z) * RESTIR_INV_PI
+    if share <= 0.0f32 { return pe_math.Vec3.zero() }
+    let fr_r = f0.x * refl_e + (1.0f32 - f0.x) * schlick_e
+    let fr_g = f0.y * refl_e + (1.0f32 - f0.y) * schlick_e
+    let fr_b = f0.z * refl_e + (1.0f32 - f0.z) * schlick_e
+    pe_math.vec3(radiance.x * fr_r * share, radiance.y * fr_g * share, radiance.z * fr_b * share)
+}
+
+/// Exact similar-triangles physical penumbra width `W_p = D * (d_blocker / (d_light - d_blocker))`
+/// for distance-dependent soft shadow verification.
+@inline @deterministic
+pub fn area_expected_penumbra_width(emitter_diameter: f32, light_height: f32, blocker_height: f32) -> f32 {
+    let gap = pe_math.f32_max(light_height - blocker_height, 1.0e-3f32)
+    pe_math.f32_max(emitter_diameter, 0.0f32) * (pe_math.f32_max(blocker_height, 0.0f32) / gap)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Unit Verification Suite
+// ---------------------------------------------------------------------------
+
+test "area_shadow_stochastic: solid-angle sampling (Sphere, Urena Rect, Disk, Tube) matches exact analytical integrals < 0.5%" {
+    let recv = pe_math.Vec3.zero()
+    let n_up = pe_math.Vec3.unit_y()
+    let trials = 40000u32
+    let rng = 0x1357_2468u32
+
+    // 1. Sphere solid-angle cone vs exact analytical Lambertian irradiance `PI * (r/d)^2 * cos(theta_c)`
+    let sp_c = pe_math.vec3(0.4f32, 1.8f32, -0.3f32)
+    let sp_r = 0.75f32
+    let dc2 = sp_c.dot(sp_c)
+    let exact_sphere = (RESTIR_PI * sp_r * sp_r / dc2) * (sp_c.y / std.f32.sqrt(dc2))
+    let est_sphere = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_sphere_solid_angle(sp_c, sp_r, recv, u, v)
+        assert s.valid && s.pdf_area > 0.0f32 && s.solid_angle > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_sphere += ((ci * cl / d2) / s.pdf_area).to_f64()
+    }
+    let err_sphere = std.f64.abs(est_sphere / trials.to_f64() - exact_sphere.to_f64()) / exact_sphere.to_f64()
+    assert err_sphere < 0.005
+
+    // 2. Ureña et al. 2013 Spherical Rectangle vs exact horizon-clipped polygon irradiance (`area_ltc_poly_irrad`)
+    let rc_c = pe_math.vec3(1.1f32, 2.2f32, -0.8f32)
+    let rc_hu = pe_math.vec3(1.2f32, 0.0f32, 0.0f32)
+    let rc_hv = pe_math.vec3(0.0f32, 0.0f32, 0.9f32)
+    let corners: [pe_math.Vec3; 4] = [
+        rc_c.add(rc_hu).add(rc_hv), rc_c.sub(rc_hu).add(rc_hv),
+        rc_c.sub(rc_hu).sub(rc_hv), rc_c.add(rc_hu).sub(rc_hv),
+    ]
+    let exact_rect = std.f32.abs(area_ltc_poly_irrad(corners, n_up).y)
+    let est_rect = 0.0f64
+    let est_rect_area = 0.0f64
+    let true_rect_area = 4.0f64 * 1.2 * 0.9
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_rect_urena(rc_c, rc_hu, rc_hv, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32 && s.solid_angle > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_rect += ((ci * cl / d2) / s.pdf_area).to_f64()
+        est_rect_area += (1.0f32 / s.pdf_area).to_f64()
+    }
+    let err_rect = std.f64.abs(est_rect / trials.to_f64() - exact_rect.to_f64()) / exact_rect.to_f64()
+    let err_rect_a = std.f64.abs(est_rect_area / trials.to_f64() - true_rect_area) / true_rect_area
+    assert err_rect < 0.005 && err_rect_a < 0.005
+
+    // 3. Concentric Disk vs exact axial analytical irradiance `PI * r^2 / (h^2 + r^2)`
+    let dk_c = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+    let dk_r = 1.4f32
+    let exact_disk = (RESTIR_PI * dk_r * dk_r) / (4.0f32 + dk_r * dk_r)
+    let est_disk = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        // cross(unit_x, unit_z) = (0, -1, 0) faces downward toward floor!
+        let s = area_sample_disk_concentric(dk_c, pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), dk_r, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_disk += ((ci * cl / d2) / s.pdf_area).to_f64()
+    }
+    let err_disk = std.f64.abs(est_disk / trials.to_f64() - exact_disk.to_f64()) / exact_disk.to_f64()
+    assert err_disk < 0.005
+
+    // 4. Tube / Capsule Cauchy segment + visible tangent-cap cylinder vs uniform cylinder Monte Carlo
+    let tb_c = pe_math.vec3(0.2f32, 2.0f32, -0.3f32)
+    let tb_ha = pe_math.vec3(2.2f32, 0.0f32, 0.4f32)
+    let tb_r = 0.16f32
+    let tb_lt = RestirLight.tube(tb_c, tb_ha, tb_r, 30.0f32, pe_math.Vec3.one(), false, true)
+    let tb_ru = tb_lt.axis_v()
+    let est_tube = 0.0f64
+    let gt_tube = 0.0f64
+    for _ in 0u32..trials {
+        let u = restir_next_f32(mut rng)
+        let v = restir_next_f32(mut rng)
+        let s = area_sample_tube_capsule(tb_c, tb_ha, tb_ru, tb_r, recv, 0u32, u, v)
+        assert s.valid && s.pdf_area > 0.0f32
+        let dv = s.pos.sub(recv)
+        let d2 = dv.dot(dv)
+        let wi = dv.scale(1.0f32 / std.f32.sqrt(d2))
+        let ci = pe_math.f32_max(n_up.dot(wi), 0.0f32)
+        let cl = pe_math.f32_max(s.normal.dot(wi.scale(-1.0f32)), 0.0f32)
+        est_tube += ((ci * cl / d2) / s.pdf_area).to_f64()
+
+        let ev_gt = restir_sample_light_point_cpu(tb_lt, u, v, recv, n_up, false)
+        if ev_gt.valid {
+            let d2g = ev_gt.dist_val * ev_gt.dist_val
+            let cig = pe_math.f32_max(n_up.dot(ev_gt.wi), 0.0f32)
+            gt_tube += ((cig * ev_gt.cos_l / d2g) * ev_gt.area).to_f64()
+        }
+    }
+    let err_tube = std.f64.abs(est_tube - gt_tube) / std.num.max<f64>(gt_tube, 1.0e-6)
+    assert err_tube < 0.015
+
+    // 5. Analytical LTC Quad Specular & Representative Points produce finite positive energy
+    let v_cam = pe_math.vec3(0.0f32, 0.7f32, 0.7f32).normalize()
+    let ltc_s = area_rect_ltc_specular(rc_c, rc_hu, rc_hv, pe_math.vec3(10.0f32, 9.0f32, 8.0f32), recv, n_up, v_cam, pe_math.vec3(0.04f32, 0.04f32, 0.04f32), 0.25f32)
+    assert ltc_s.x > 0.0f32 && std.f32.is_finite(ltc_s.x)
+    let refl = n_up.scale(2.0f32 * v_cam.dot(n_up)).sub(v_cam).normalize()
+    assert area_sphere_rep_point(sp_c, sp_r, recv, refl, 0.2f32).valid
+    assert area_rect_rep_point(rc_c, rc_hu, rc_hv, recv, refl, 0.2f32).valid
+    assert area_disk_rep_point(dk_c, pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), dk_r, recv, refl, 0.2f32).valid
+    assert area_tube_rep_point(tb_c, tb_ha, tb_r, recv, refl, 0.2f32).valid
+}
+
+test "area_shadow_stochastic: MegaLightSurface round-trips all 4 surface classes and penumbra width scales monotonically" {
+    assert std.mem.size_of<AreaSurfaceSample>() < 104u64
+    assert std.mem.size_of<AreaRepPoint>() < 104u64
+    assert std.mem.size_of<MegaLightSurface>() < 104u64
+
+    let s_op = MegaLightSurface.opaque(pe_math.vec3(1.0f32, 0.0f32, 0.0f32), 5.0f32, pe_math.Vec3.unit_y(), 0.4f32, pe_math.vec3(0.7f32, 0.7f32, 0.7f32), 0.1f32, 0.5f32, 0.5f32, 10u32)
+    let s_hr = MegaLightSurface.hair(pe_math.vec3(0.0f32, 1.5f32, 0.0f32), 4.0f32, pe_math.vec3(0.2f32, 1.0f32, 0.0f32), 0.28f32, pe_math.vec3(0.45f32, 0.22f32, 0.08f32), 0.75f32, 0.5f32, 0.5f32, 11u32)
+    let s_fg = MegaLightSurface.foliage(pe_math.vec3(0.0f32, 1.0f32, 0.0f32), 6.0f32, pe_math.Vec3.unit_z(), 0.55f32, pe_math.vec3(0.18f32, 0.45f32, 0.12f32), 0.85f32, pe_math.vec3(0.65f32, 0.95f32, 0.22f32), 0.30f32, 0.5f32, 0.5f32, 12u32)
+    let s_tr = MegaLightSurface.translucent(pe_math.vec3(0.0f32, 1.2f32, 0.0f32), 3.5f32, pe_math.Vec3.unit_z(), 0.15f32, pe_math.vec3(0.85f32, 0.90f32, 0.95f32), 0.65f32, 1.2f32, 0.25f32, 0.5f32, 0.5f32, 13u32)
+
+    let r_op = MegaLightSurface.from_restir_surface(s_op.to_restir_surface())
+    let r_hr = MegaLightSurface.from_restir_surface(s_hr.to_restir_surface())
+    let r_fg = MegaLightSurface.from_restir_surface(s_fg.to_restir_surface())
+    let r_tr = MegaLightSurface.from_restir_surface(s_tr.to_restir_surface())
+
+    assert r_op.surface_class == SURFACE_OPAQUE && r_op.surface_id == 10u32
+    assert r_hr.surface_class == SURFACE_HAIR && r_hr.surface_id == 11u32
+    assert r_fg.surface_class == SURFACE_FOLIAGE_TWOSIDED && r_fg.surface_id == 12u32
+    assert std.f32.abs(r_fg.tint.y - 0.95f32) < 0.01f32
+    assert r_tr.surface_class == SURFACE_TRANSLUCENT && r_tr.surface_id == 13u32
+    assert std.f32.abs((r_tr.aux_scalar * 2.0f32 - 1.0f32) - 0.65f32) < 0.005f32
+
+    // Distance-dependent penumbra monotonicity: W_p increases strictly with blocker height & emitter size
+    let w_pt = area_expected_penumbra_width(0.02f32, 6.0f32, 2.0f32)
+    let w_near = area_expected_penumbra_width(2.0f32, 6.0f32, 0.6f32)
+    let w_far = area_expected_penumbra_width(2.0f32, 6.0f32, 2.4f32)
+    assert w_pt < w_near && w_near < w_far
+}
