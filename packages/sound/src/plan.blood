@@ -57,6 +57,11 @@ pub struct EventSound {
 
 pub struct SoundPlan {
     pub graph_source: str = ""
+    /// Raw `play.audio` JSON preserved whenever spatialization or audio graphs are authored.
+    pub audio_config_json: str = ""
+    /// Explicit opt-in `SpatialMode` parsed from `play.audio` (`spatialMode`, `graphMix.spatial`, etc.),
+    /// preserved even when the project declares 0 custom audio graphs.
+    pub spatial_mode: Option<SpatialMode> = .None
     pub cues: Vec<Cue>
     pub events: Vec<EventSound>
     pub ambient: Vec<Lasting>
@@ -407,9 +412,68 @@ pub fn SoundPlan.read(text: str) -> Result<SoundPlan, str> {
     let limits = sound_part(v, "voiceLimits")
     p.voices = within(sound_number(limits, "active") ?? 44.0f64, 1.0f64, MAX_VOICES.to_f64()).to_u64()
     p.tracked = within(sound_number(limits, "tracked") ?? 32.0f64, 1.0f64, MAX_VOICES.to_f64()).to_u64()
-    if !p.graph_plans.is_empty() { p.graph_source = text.clone() }
+    let parsed_spatial = extract_audio_spatial_mode(text)
+    p.spatial_mode = parsed_spatial
+    if !p.graph_plans.is_empty() {
+        p.graph_source = text.clone()
+        p.audio_config_json = text.clone()
+    } else if parsed_spatial is .Some(sm) {
+        p.audio_config_json = text.clone()
+        p.graph_source = if parse_audio_spatial_mode(text) is .Some(_) {
+            text.clone()
+        } else {
+            "{\"spatialMode\":\"${sm.as_str()}\"}"
+        }
+    }
     p.reverb = within(sound_number(v, "reverb") ?? 0.19f64, 0.0f64, 1.0f64)
     .Ok(move p)
+}
+
+/// Parses a `play.audio` `spatialMode` identifier, supporting canonical `SpatialMode` names plus
+/// `"ambisonics"` and `"rayAcoustics"` / `"ray_acoustics"` aliases (which engage FOA Ambisonics).
+pub fn parse_spatial_mode_compat(s: str) -> Option<SpatialMode> {
+    if SpatialMode.parse(s) is .Ok(m) { return .Some(m) }
+    if s == "ambisonics" || s == "rayAcoustics" || s == "ray_acoustics" {
+        return .Some(.AmbisonicsFoa)
+    }
+    .None
+}
+
+/// Extracts an opt-in `SpatialMode` from raw `play.audio` JSON (`spatialMode`, `spatial_mode`,
+/// `graphMix.spatialMode`, `graphMix.spatial.spatialMode`, `graphMix.spatial.panning`),
+/// recognizing `"ambisonics"` and `"rayAcoustics"` aliases in addition to canonical names.
+pub fn extract_audio_spatial_mode(audio_json: str) -> Option<SpatialMode> {
+    if audio_json.trim().is_empty() { return .None }
+    let v = std.json.Value.parse(audio_json) catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object { .. }) { return .None }
+    if sound_text(v, "spatialMode") is .Some(s) {
+        if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+    }
+    if sound_text(v, "spatial_mode") is .Some(s) {
+        if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+    }
+    let gm = sound_part(v, "graphMix")
+    if gm is .Object { .. } {
+        if sound_text(gm, "spatialMode") is .Some(s) {
+            if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+        }
+        if sound_text(gm, "spatial_mode") is .Some(s) {
+            if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+        }
+        let sp = sound_part(gm, "spatial")
+        if sp is .Object { .. } {
+            if sound_text(sp, "spatialMode") is .Some(s) {
+                if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+            }
+            if sound_text(sp, "spatial_mode") is .Some(s) {
+                if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+            }
+            if sound_text(sp, "panning") is .Some(s) {
+                if parse_spatial_mode_compat(s) is .Some(m) { return .Some(m) }
+            }
+        }
+    }
+    .None
 }
 
 pub fn SoundPlan.find_graph_plan(p: SoundPlan, name: str) -> Option<u64> {
@@ -454,4 +518,37 @@ pub fn SoundPlan.tones(p: SoundPlan, name: str) -> Vec<Layer> {
     let out = Vec.with_capacity<Layer>(p.cues[i].layers.len())
     for k in 0u64..p.cues[i].layers.len() { out.push(p.cues[i].layers[k]) }
     out
+}
+
+test "w12d3_sound_plan_preserves_spatial_mode_without_graphs" {
+    let .Ok(ray_plan) = SoundPlan.read(r##"{"reverb":0.1,"spatialMode":"rayAcoustics","cues":{"ping":{"wave":"sine","hz":440,"seconds":0.2}}}"##) else {
+        assert false; return
+    }
+    assert ray_plan.graph_plans.is_empty()
+    assert ray_plan.spatial_mode == .Some(.AmbisonicsFoa)
+    assert plan_spatial_mode(ray_plan) == .Some(.AmbisonicsFoa)
+    assert !ray_plan.graph_source.is_empty()
+    assert ray_plan.audio_config_json.contains("rayAcoustics")
+
+    let .Ok(ambi_plan) = SoundPlan.read(r##"{"reverb":0.1,"spatialMode":"ambisonics"}"##) else {
+        assert false; return
+    }
+    assert ambi_plan.graph_plans.is_empty()
+    assert ambi_plan.spatial_mode == .Some(.AmbisonicsFoa)
+    assert plan_spatial_mode(ambi_plan) == .Some(.AmbisonicsFoa)
+
+    let .Ok(soa_plan) = SoundPlan.read(r##"{"reverb":0.1,"spatialMode":"ambisonicsSoa"}"##) else {
+        assert false; return
+    }
+    assert soa_plan.graph_plans.is_empty()
+    assert soa_plan.spatial_mode == .Some(.AmbisonicsSoa)
+    assert plan_spatial_mode(soa_plan) == .Some(.AmbisonicsSoa)
+
+    let .Ok(plain_plan) = SoundPlan.read(r##"{"reverb":0.2}"##) else {
+        assert false; return
+    }
+    assert plain_plan.graph_plans.is_empty()
+    assert plain_plan.spatial_mode is .None
+    assert plain_plan.graph_source.is_empty()
+    assert plain_plan.audio_config_json.is_empty()
 }

@@ -100,7 +100,7 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
     let hz = if found == 0u32 { 48000u32 } else { found }
     let rate = hz.to_f64()
     let now = std.perf.now_ns()
-    let init_spatial = sound.plan_spatial_mode(plan)
+    let init_spatial: Option<sound.SpatialMode> = if plan.spatial_mode is .Some(m) { .Some(m) } else { sound.plan_spatial_mode(plan) }
     let mixer = sound.Mixer.new(rate, plan.reverb.to_f32())
     if init_spatial is .Some(sm) {
         mixer.set_spatial_mode(sm)
@@ -136,7 +136,7 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
         thread: move thread, here: move here, tape: sound.Tape.new(now), ended: Vec.new<u64>()
         connected: false, paused: false, unsure: false, retry_at: .None, calls: 0u64, called_at: now
     }
-    if !s.conductor.plan.graph_source.is_empty() {
+    if !s.conductor.plan.graph_source.is_empty() && !s.conductor.plan.graph_plans.is_empty() {
         match move sound.GraphBank.compile(s.conductor.plan.graph_source) {
             .Ok(bank) => {
                 if init_spatial is .None {
@@ -163,7 +163,7 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
 /// Parses and applies an opt-in `spatialMode` (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`,
 /// `.AmbisonicsSoa`) from raw `game.json` `play.audio` JSON directly into `SoundOutput.set_spatial_mode`.
 pub fn SoundOutput.apply_audio_config(mut s: SoundOutput, audio_json: str) -> Option<sound.SpatialMode> needs { pe.ffi.sdl3.Sdl3Raw } {
-    if sound.parse_audio_spatial_mode(audio_json) is .Some(sm) {
+    if sound.extract_audio_spatial_mode(audio_json) is .Some(sm) {
         s.set_spatial_mode(sm)
         return .Some(sm)
     }
@@ -704,5 +704,53 @@ test "w12c_7_desktop_sound_output_auto_spatial_mode_from_game_json_without_ray_a
         out_leg.close()
         out_soa.close()
         out_graph.close()
+    }
+}
+
+test "w12d3_desktop_sound_output_graphless_ray_acoustics_and_ambisonics_spatial_mode" {
+    provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let cfg_leg = r##"{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+        let cfg_ray = r##"{"reverb":0.1,"spatialMode":"rayAcoustics","cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+        let cfg_ambi = r##"{"reverb":0.1,"spatialMode":"ambisonics","cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+
+        let .Ok(plan_leg) = sound.SoundPlan.read(cfg_leg) else { assert false; return }
+        let .Ok(plan_ray) = sound.SoundPlan.read(cfg_ray) else { assert false; return }
+        let .Ok(plan_ambi) = sound.SoundPlan.read(cfg_ambi) else { assert false; return }
+        assert plan_ray.graph_plans.is_empty() && plan_ambi.graph_plans.is_empty()
+
+        let out_leg = SoundOutput.open(.File, move plan_leg, sound.SoundPrefs.new())
+        let out_ray = SoundOutput.open(.File, move plan_ray, sound.SoundPrefs.new())
+        let out_ambi = SoundOutput.open(.File, move plan_ambi, sound.SoundPrefs.new())
+
+        assert out_leg.here[0u64].mixer.spatial_mode == .Legacy
+        assert out_ray.here[0u64].mixer.spatial_mode == .AmbisonicsFoa
+        assert out_ambi.here[0u64].mixer.spatial_mode == .AmbisonicsFoa
+        assert out_ray.state == "silent"
+
+        let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
+        let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
+        let news = [sound.SoundNews { tick: 1i64, kind: "audio", detail: "{\"cue\":\"ping\",\"at\":[3.0,1.7,0.0]}" }]
+
+        out_leg.phase(.Playing, 0u32)
+        out_ray.phase(.Playing, 0u32)
+        out_leg.tick(1u32, scene, news, false)
+        out_ray.tick(1u32, scene, news, false)
+
+        let now_t = std.perf.now_ns() + 80_000_000u64
+        out_leg.tend(now_t)
+        out_ray.tend(now_t)
+
+        let n = std.num.min(out_leg.tape.samples.len(), out_ray.tape.samples.len())
+        assert n >= 2048u64
+        let diff: f64 = 0.0
+        for i in 0u64..n {
+            assert std.f32.is_finite(out_leg.tape.samples[i]) && std.f32.is_finite(out_ray.tape.samples[i])
+            diff += std.f32.abs(out_leg.tape.samples[i] - out_ray.tape.samples[i]).to_f64()
+        }
+        assert diff > 1.0
+
+        out_leg.close()
+        out_ray.close()
+        out_ambi.close()
     }
 }

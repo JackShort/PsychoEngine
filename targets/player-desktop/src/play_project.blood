@@ -44,9 +44,86 @@ fn play_title(name: str, stops: [str]) -> str {
     "${own} - not playable: ${stops[0u64]}${more}"
 }
 
-/// The controls that the project asks for
+/// The controls that the project asks for (including standalone `game.inputContexts` physical sources).
 fn controls_of(p: world.Project) -> world.ControlPlan {
-    match p.game.play { .Some(play) => play.controls.clone_plan(), .None => world.ControlPlan.none() }
+    let base = match p.game.play { .Some(play) => play.controls.clone_plan(), .None => world.ControlPlan.none() }
+    if !p.game.input_contexts.is_empty() {
+        return base.with_input_context_sources(p.game.input_contexts.view_of())
+    }
+    move base
+}
+
+/// Resolves the desktop `ControlPlan` from `layout` (`presentation.controls` / `play.controls`) and
+/// augments it with standalone `project.game.input_contexts` physical key/mouse/gamepad sources.
+pub fn resolve_desktop_control_plan(layout: str, project: world.Project) -> world.ControlPlan {
+    if layout == "null" || layout.is_empty() {
+        return match world.resolve_project_controls(project, "{}") {
+            .Ok(valid) => move valid
+            .Err(_) => controls_of(project)
+        }
+    }
+    match world.ControlPlan.resolve(layout, "{}") {
+        .Ok(valid) => {
+            if !project.game.input_contexts.is_empty() {
+                valid.with_input_context_sources(project.game.input_contexts.view_of())
+            } else {
+                move valid
+            }
+        }
+        .Err(_) => controls_of(project)
+    }
+}
+
+/// Opens desktop `DeviceInput` for `project`, resolving `play.controls` + standalone `inputContexts`,
+/// loading persisted bindings, and mounting `EnhancedInputSeats` when authored.
+pub fn open_desktop_device_input(
+    root: str,
+    project: world.Project,
+    data_dir: str,
+    game_id: str,
+    initial_focused: bool,
+) -> DeviceInput needs { std.sys.Fs } {
+    let layout = desktop_control_layout(root, desktop_presentation(root, project))
+    let plan = resolve_desktop_control_plan(layout, project)
+    let devices = DeviceInput.new(move plan, initial_focused)
+    devices.layout = layout
+    let _ = devices.load_bindings(SaveFolder.new(data_dir), game_id)
+    if !project.game.input_contexts.is_empty() {
+        devices.bind_enhanced_contexts(project.game.input_contexts.view_of())
+    }
+    move devices
+}
+
+/// Re-synchronizes desktop `DeviceInput` controls & standalone `inputContexts` after a live reload
+/// when the authored control layout, base bindings, or `inputContexts` changed.
+pub fn sync_desktop_device_controls(
+    mut devices: DeviceInput,
+    root: str,
+    project: world.Project,
+) needs { std.sys.Fs } {
+    let layout = desktop_control_layout(root, desktop_presentation(root, project))
+    let plan = resolve_desktop_control_plan(layout, project)
+    let changed = layout != devices.layout || plan != devices.base_plan
+    if changed {
+        devices.layout = layout
+        devices.base_plan = plan.clone_plan()
+        if devices.remap.is_object() {
+            let req = interface.j_set(interface.j_empty_obj(), "remap", devices.remap)
+            if devices.change_controls(req) is .Err(_) {
+                devices.input.bind(move plan)
+            }
+        } else {
+            devices.input.bind(move plan)
+        }
+    }
+    if changed || (!project.game.input_contexts.is_empty() && devices.enhanced is .None) {
+        if !project.game.input_contexts.is_empty() {
+            devices.bind_enhanced_contexts(project.game.input_contexts.view_of())
+        } else {
+            devices.enhanced = .None
+            devices.enhanced_tick = 0u32
+        }
+    }
 }
 
 /// What the project sounds like. Without `play.audio` nothing is heard.
@@ -1802,6 +1879,31 @@ pub fn desktop_multiplayer_target(project: world.Project) -> Option<(str, u16, s
     .Some((move host, seat, move entity, cfg))
 }
 
+/// Returns true when live SDL3 microphone capture should be opened for multiplayer VOIP
+/// (`PE_VOIP_MIC=1` env var or `play.network.voip: true` / `voipMic: true`).
+pub fn desktop_voip_mic_wanted(project: world.Project) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("PE_VOIP_MIC") is .Some(ev) {
+        let low = ev.trim()
+        if low == "0" || low == "false" || low == "off" || low == "FALSE" || low == "OFF" {
+            return false
+        }
+        if low == "1" || low == "true" || low == "on" || low == "TRUE" || low == "ON" {
+            return true
+        }
+    }
+    if project.game.play is .Some(play) && play.network_json is .Some(nj) {
+        if (try std.json.Value.parse(nj)) is .Ok(v) && v.is_object() {
+            if v.get_view("voip") is .Some(.Bool { value }) { return value }
+            if v.get_view("voip") is .Some(vo) && vo.is_object() {
+                if vo.get_view("enabled") is .Some(.Bool { value }) { return value }
+                if vo.get_view("mic") is .Some(.Bool { value }) { return value }
+            }
+            if v.get_view("voipMic") is .Some(.Bool { value }) { return value }
+        }
+    }
+    false
+}
+
 /// Live desktop multiplayer client rollback predictor + RFC 9221 QUIC / `NetSession` transport
 /// + 48 kHz Opus Spatial VOIP bridge.
 /// Lives strictly outside `world.SimState` so network/VOIP transport never enters deterministic digests!
@@ -1959,6 +2061,12 @@ pub struct PlaySession {
     pub audio_errors: Vec<str>
     /// Opt-in desktop multiplayer client rollback predictor + 48 kHz Opus Spatial VOIP state.
     pub multiplayer: Option<DesktopMultiplayerClient> = .None
+    /// Optional live SDL3 48 kHz mono microphone capture handle for multiplayer VOIP (`.None` when off/headless).
+    pub voip_mic: Option<pe.ffi.sdl3.AudioMic> = .None
+    /// True when live SDL3 microphone capture is enabled for this multiplayer session.
+    pub voip_mic_enabled: bool = false
+    /// Tracks whether lazy `AudioMic.open_48k()` was already attempted for this session.
+    voip_mic_tried: bool = false
 }
 
 /// Opens a project session with disk saves, progress store, crash journal recovery, and settings.
@@ -2647,6 +2755,61 @@ pub fn PlaySession.queue_voip_mic_pcm(mut s: PlaySession, pcm: [f32]) -> bool {
     true
 }
 
+/// Enables live SDL3 48 kHz mono microphone capture for this multiplayer session and attempts a
+/// lazy headless-safe `AudioMic.open_48k()`. Zero overhead/allocs when multiplayer is inactive.
+pub fn PlaySession.enable_voip_mic(mut s: PlaySession) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.voip_mic_enabled = true
+    if s.multiplayer is .None { return false }
+    s.ensure_voip_mic_open()
+}
+
+/// Lazily opens the SDL3 48 kHz recording stream once per enabled multiplayer session.
+/// Returns `false` gracefully in headless environments or when no physical mic exists.
+pub fn PlaySession.ensure_voip_mic_open(mut s: PlaySession) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.voip_mic_enabled || s.multiplayer is .None { return false }
+    if s.voip_mic is .Some(_) { return true }
+    if s.voip_mic_tried { return false }
+    s.voip_mic_tried = true
+    match pe.ffi.sdl3.AudioMic.open_48k() {
+        .Some(mic) => {
+            s.voip_mic = .Some(mic)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Drains captured 48 kHz mono PCM samples from the live SDL3 `AudioMic` into `queue_voip_mic_pcm`
+/// without heap allocation per poll. No-op returning `0` when multiplayer/VOIP mic is off or headless.
+pub fn PlaySession.poll_voip_mic(mut s: PlaySession) -> u64 needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.voip_mic_enabled || s.multiplayer is .None { return 0u64 }
+    if s.voip_mic is .None && !s.voip_mic_tried {
+        let _ = s.ensure_voip_mic_open()
+    }
+    let .Some(mic) = s.voip_mic else { return 0u64 }
+    let buf: [f32; 960] = [0.0f32; 960]
+    let drained: u64 = 0u64
+    for _ in 0u32..4u32 {
+        let n = mic.read_samples(mut buf)
+        if n == 0u64 { break }
+        let count = std.num.min<u64>(n, 960u64)
+        if s.queue_voip_mic_pcm(buf[0u64..count]) {
+            drained += count
+        }
+        if count < 960u64 { break }
+    }
+    drained
+}
+
+/// Closes any open SDL3 `AudioMic` capture stream and resets VOIP mic flags cleanly.
+pub fn PlaySession.close_voip_mic(mut s: PlaySession) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if std.mem.replace(mut s.voip_mic, .None) is .Some(mic) {
+        mic.close()
+    }
+    s.voip_mic_enabled = false
+    s.voip_mic_tried = false
+}
+
 priv fn desktop_encode_mp_input_wire(seq: u64, tick: u32, seat_id: u16, input_json: str) -> Vec<u8> {
     let clean = if input_json.trim().is_empty() { "{}" } else { input_json }
     let txt = "{\"type\":\"input\",\"seq\":${seq},\"tick\":${tick},\"seat\":${seat_id},\"input\":${clean}}"
@@ -2701,6 +2864,28 @@ priv fn desktop_parse_authority_json(
                 rot[3u64] = (items[3u64].as_f64() ?? 1.0).to_f32()
             }
             let _ = poses.insert(keys[i].clone(), pe_network.ActorPose { at, rotation: rot })
+        }
+    }
+    if v.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ev = items[i]
+            if !ev.is_object() { continue }
+            let eid = match ev.get_view("id") { .Some(.Str { value }) => value.clone(), _ => "" }
+            if eid.is_empty() || poses.contains(eid) { continue }
+            let at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            if ev.get_view("at") is .Some(.List { items: a }) && a.len() >= 3u64 {
+                at[0u64] = (a[0u64].as_f64() ?? 0.0).to_f32()
+                at[1u64] = (a[1u64].as_f64() ?? 0.0).to_f32()
+                at[2u64] = (a[2u64].as_f64() ?? 0.0).to_f32()
+            }
+            let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            if ev.get_view("rotation") is .Some(.List { items: r }) && r.len() >= 4u64 {
+                rot[0u64] = (r[0u64].as_f64() ?? 0.0).to_f32()
+                rot[1u64] = (r[1u64].as_f64() ?? 0.0).to_f32()
+                rot[2u64] = (r[2u64].as_f64() ?? 0.0).to_f32()
+                rot[3u64] = (r[3u64].as_f64() ?? 1.0).to_f32()
+            }
+            let _ = poses.insert(move eid, pe_network.ActorPose { at, rotation: rot })
         }
     }
     let remote_cmds = match v.get_view("remoteCommands") {
@@ -2811,7 +2996,7 @@ priv fn PlaySession.handle_multiplayer_payload(
         let text = std.text.from_utf8_lossy(raw)
         if (try std.json.Value.parse(text)) is .Ok(v) && v.is_object() {
             let kind = match v.get_view("type") { .Some(.Str { value }) => value.clone(), _ => "" }
-            if kind == "authority" || v.get_view("digest") is .Some(_) || v.get_view("serverDigest") is .Some(_) || v.get_view("poses") is .Some(_) {
+            if kind == "authority" || kind == "state" || v.get_view("digest") is .Some(_) || v.get_view("serverDigest") is .Some(_) || v.get_view("poses") is .Some(_) || v.get_view("entities") is .Some(_) {
                 let seat_u8 = match s.multiplayer { .Some(mp) => mp.seat_id.to_u8(), .None => 0u8 }
                 if desktop_parse_authority_json(v, seat_u8) is .Some(auth) {
                     if s.reconcile_multiplayer_authority(move auth) is .Ok(_) {
@@ -2859,6 +3044,9 @@ pub fn PlaySession.pump_multiplayer_transport(
     now_ms: u32,
 ) -> Result<u32, str> needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
     if s.multiplayer is .None { return .Ok(0u32) }
+    if s.voip_mic_enabled {
+        let _ = s.poll_voip_mic()
+    }
 
     // 1. Drain complete 960-sample (20 ms @ 48 kHz) mic frames through `push_voip_mic_pcm`.
     let mic_frames = Vec.new<Vec<f32>>()
@@ -3100,7 +3288,8 @@ pub fn PlaySession.receive_voip_wire_to_speaker(
     .Ok(decoded_ok)
 }
 
-pub fn PlaySession.close_multiplayer_client(mut s: PlaySession) needs { pe.ffi.net_tls.NetTlsRaw } {
+pub fn PlaySession.close_multiplayer_client(mut s: PlaySession) needs { pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+    s.close_voip_mic()
     if std.mem.replace(mut s.multiplayer, .None) is .Some(mp) {
         mp.destroy()
     }
@@ -3351,6 +3540,9 @@ pub fn load_session_audio_files(
     project: world.Project,
     mut session: PlaySession,
 ) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if project.game.play is .Some(play) && !play.audio_json.is_empty() {
+        let _ = speaker.apply_audio_config(play.audio_json)
+    }
     let wanted = Vec.new<str>()
     for i in 0u64..speaker.conductor.plan.files.len() {
         let name = speaker.conductor.plan.files[i]
@@ -3476,6 +3668,7 @@ fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
 /// Clean shutdown: flushes pending progress, saves settings and custom keybindings, clears crash
 /// journal, marks recovery seen when played, and silences rumble motors.
 pub fn PlaySession.close(mut s: PlaySession, mut devices: DeviceInput, now_ns: u64) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    s.close_voip_mic()
     s.leave_opening()
     close_desktop_guests(mut s.old_guests)
     s.close_compiled_bridge()
@@ -4708,17 +4901,7 @@ needs {
     }
 
     let initial_focused = (cli.script is .Some(_)) || (window.seen.flags & pe.ffi.sdl3.SEEN_FOCUSED != 0u32)
-    let layout=desktop_control_layout(root,desktop_presentation(root,project_copy))
-    let plan=match world.ControlPlan.resolve(layout,"{}") {
-        .Ok(valid)=>move valid
-        .Err(_)=>controls_of(project_copy)
-    }
-    let devices = DeviceInput.new(move plan, initial_focused)
-    devices.layout=layout
-    let _ = devices.load_bindings(SaveFolder.new(session.data_dir), session.game_id)
-    if !project_copy.game.input_contexts.is_empty() {
-        devices.bind_enhanced_contexts(project_copy.game.input_contexts.view_of())
-    }
+    let devices = open_desktop_device_input(root, project_copy, session.data_dir, session.game_id, initial_focused)
     let hold=MouseHold.new(devices.input.plan.cursor)
     if session.settings.cursor_preference is .Some(mode) {let _=hold.set_mode(mode)}
     let sound_mode = if cli.audio_dump is .Some(_) {
@@ -4740,6 +4923,8 @@ needs {
         if session.connect_multiplayer(mp_host, mp_seat, mut speaker, mp_entity, mp_cfg) is .Err(why) {
             std.sys.Stdio.eprintln("player-desktop: multiplayer connect (${mp_host}): ${why}")
             session.ui.notice = "Multiplayer unavailable: ${why}"
+        } else if desktop_voip_mic_wanted(project_copy) {
+            let _ = session.enable_voip_mic()
         }
     }
 
@@ -5277,6 +5462,9 @@ needs {
                 let _ = hold.sync(window.id,false)
                 return .Ok(1u8)
             }
+            if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                sync_desktop_device_controls(mut devices, session.root, rp)
+            }
             ed.reply_live(reply)
         }
 
@@ -5287,6 +5475,9 @@ needs {
                 if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
                 match session.poll_dev_reload() {
                     .Ok(true) => {
+                        if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                            sync_desktop_device_controls(mut devices, session.root, rp)
+                        }
                         session.ui.notice = "Hot-reloaded Venom scripts"
                     }
                     .Ok(false) => {}
@@ -5490,6 +5681,9 @@ needs {
                 record_session_failure(mut session,mut devices,"Live picture failed: ${why}",pictures,step_now)
                 let _ = hold.sync(window.id,false)
                 return .Ok(1u8)
+            }
+            if session.run is .Some(rr) && rr.template() is .Some(rp) {
+                sync_desktop_device_controls(mut devices, session.root, rp)
             }
         }
         if scripted {
@@ -5742,5 +5936,351 @@ test "w12c6_desktop_multiplayer_live_quic_rollback_and_voip_roundtrip" {
 
         session.close_multiplayer_client()
         assert session.multiplayer is .None
+    }
+}
+
+test "w12d3_desktop_standalone_input_contexts_without_play_controls_and_remap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-w12d3-standalone-ic"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${dir}/data") catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        // Authored with standalone `"inputContexts"` and ZERO legacy `play.controls`!
+        let game_json = r##"{
+            "schema": 1,
+            "id": "w12d3-standalone-ic",
+            "name": "W12D3 Standalone InputContexts",
+            "scene": "main",
+            "seed": 7,
+            "tickLimit": 120,
+            "rules": "game",
+            "environment": {},
+            "terrain": { "form": "flat" },
+            "play": { "state": {} },
+            "inputContexts": [
+                {
+                    "id": "standalone_play",
+                    "priority": 0,
+                    "autoEnable": true,
+                    "actions": [
+                        { "name": "Move", "valueKind": "axis2d" },
+                        { "name": "Jump", "valueKind": "digital", "triggers": ["pressed"] },
+                        { "name": "Fire", "valueKind": "digital", "triggers": ["pressed"] }
+                    ],
+                    "mappings": [
+                        { "action": "Move", "source": "KeyW", "modifiers": ["swizzleYXZ"] },
+                        { "action": "Move", "source": "KeyS", "modifiers": ["swizzleYXZ", "negate"] },
+                        { "action": "Move", "source": "KeyD" },
+                        { "action": "Move", "source": "KeyA", "modifiers": ["negate"] },
+                        { "action": "Jump", "source": "Space" },
+                        { "action": "Fire", "source": "Mouse0" }
+                    ]
+                }
+            ]
+        }"##
+        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+        let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
+"##
+        std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
+
+        let read = read_folder(dir)
+        assert read.issues.is_empty()
+        assert read.project.game.input_contexts.len() == 1u64
+        // Confirm `desktop_control_layout` sees no legacy `play.controls` (`"null"`).
+        assert desktop_control_layout(dir, desktop_presentation(dir, read.project)) == "null"
+
+        let proj_copy = read.project.clone_project()
+        let session = PlaySession.open(dir, read, "${dir}/data", "w12d3-ic", 1_000_000_000u64)
+        assert session.has_started()
+
+        let devices = open_desktop_device_input(dir, proj_copy, "${dir}/data", session.game_id, true)
+        assert devices.layout == "null"
+        assert devices.input.plan.bindings.len() >= 6u64
+        assert devices.enhanced is .Some(_)
+
+        // Remapping a standalone inputContext key AND resetting MUST preserve all standalone bindings!
+        let remap_req = std.json.object()
+        remap_req.push("ref", interface.j_str("Space+"))
+        remap_req.push("key", interface.j_str("KeyF"))
+        assert devices.change_controls(remap_req.finish()) is .Ok(())
+        assert devices.input.plan.bindings.len() >= 6u64
+        assert devices.input.plan.mapping_json().contains("KeyF")
+        let reset_req = interface.j_set(interface.j_empty_obj(), "reset", interface.j_bool(true))
+        assert devices.change_controls(reset_req) is .Ok(())
+        assert devices.input.plan.bindings.len() >= 6u64
+        assert devices.input.plan.mapping_json().contains("Space")
+
+        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        session.begin_sound(mut speaker)
+
+        // Press physical KeyW + Space + Mouse0 -> drives DeviceInput + EnhancedInputSeats + Arcade!
+        let one_tick_ns: u64 = 16_666_667u64
+        devices.input.key_down("KeyW", world.Modifiers.none())
+        devices.input.key_down("Space", world.Modifiers.none())
+        devices.input.button_down(0u32, world.Modifiers.none())
+
+        let n1 = session.step_turn(one_tick_ns, mut devices, false, mut speaker, 1_020_000_000u64)
+        assert n1 == 1u32
+        assert devices.action_triggered(0u32, "Jump")
+        assert devices.action_triggered(0u32, "Fire")
+        let dev_mv = devices.action_value(0u32, "Move").as_axis2d()
+        assert dev_mv.y > 0.9f32 && std.f32.abs(dev_mv.x) < 1e-4f32
+
+        // Verify `world.Arcade.enhanced_input` inside `session.run` ALSO received the same physical input!
+        let .Some(run) = session.run else { assert false; return }
+        let .Some(arc_ei) = run.state.play.enhanced_input else { assert false; return }
+        let .Some(arc_s0) = arc_ei.view().get(0u32) else { assert false; return }
+        assert arc_s0.triggered("Jump")
+        assert arc_s0.triggered("Fire")
+        let arc_mv = arc_s0.value("Move").as_axis2d()
+        assert arc_mv.y > 0.9f32 && std.f32.abs(arc_mv.x) < 1e-4f32
+
+        session.close(mut devices, 1_050_000_000u64)
+    }
+}
+
+test "w12d3_desktop_play_session_voip_mic_headless_safe_lifecycle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+        let root = "tests/fixtures/first-game"
+        let read = read_folder(root)
+        let data_dir = "/tmp/pe-w12d3-voip-mic"
+        let _ = try std.sys.Fs.remove_tree(data_dir)
+        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(data_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+
+        // Verify `desktop_voip_mic_wanted` honors `play.network.voip: true`.
+        let voip_game = r##"{"schema":1,"id":"w12d3-voip-cfg","name":"W12D3 Voip","scene":"main","seed":1,"tickLimit":60,"rules":"","environment":{},"terrain":{"form":"flat"},"play":{"network":{"host":"127.0.0.1:9000","voip":true}}}"##
+        let voip_texts = world.ProjectTexts.new(voip_game)
+        let _ = voip_texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[]}"##)
+        let proj_voip = world.read_project_playable(voip_texts).project
+        if std.sys.Env.var("PE_VOIP_MIC") is .None {
+            assert desktop_voip_mic_wanted(proj_voip)
+        }
+
+        let session = PlaySession.open(root, read, data_dir, "w12d3-mic", 2_000_000_000u64)
+        assert session.has_started()
+        // Zero overhead when multiplayer is inactive.
+        assert !session.voip_mic_enabled && session.voip_mic is .None
+        assert session.poll_voip_mic() == 0u64
+        assert session.voip_mic is .None
+
+        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
+        ) else { assert false; return }
+        defer { srv.close() }
+
+        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        session.begin_sound(mut speaker)
+
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
+        defer { session.close_multiplayer_client() }
+
+        // Headless-safe lazy mic open: never crashes when SDL audio isn't initialized or no mic exists.
+        let opened = session.enable_voip_mic()
+        assert session.voip_mic_enabled && session.voip_mic_tried
+        if !opened { assert session.voip_mic is .None }
+
+        // Polling mic + queueing explicit PCM -> pumps cleanly over QUIC!
+        let _ = session.poll_voip_mic()
+        let pcm: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            pcm[i] = 0.25f32 * std.f32.sin(6.2831853f32 * 440.0f32 * i.to_f32() / 48000.0f32)
+        }
+        assert session.queue_voip_mic_pcm(pcm)
+        let saw_voip = false
+        for _ in 0u32..500u32 {
+            let _ = srv.poll(16u32)
+            let _ = session.pump_multiplayer_transport(mut speaker, 20u32)
+            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let d = rx.data.view_of()
+                if d.len() >= 16u64 && d[0u64] == pe_network.VOIP_MAGIC_0 && d[1u64] == pe_network.VOIP_MAGIC_1 && d[2u64] == pe_network.VOIP_MAGIC_2 && d[3u64] == pe_network.VOIP_MAGIC_3 {
+                    saw_voip = true
+                }
+            }
+            if saw_voip { break }
+        }
+        assert saw_voip
+
+        // Clean shutdown closes any open AudioMic handle and resets VOIP mic state.
+        session.close_multiplayer_client()
+        assert session.multiplayer is .None
+        assert session.voip_mic is .None && !session.voip_mic_enabled && !session.voip_mic_tried
+    }
+}
+
+test "w12d3_desktop_graphless_project_ray_acoustics_spatial_mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-w12d3-ray-audio"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all("${dir}/data") catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let game_json = r##"{
+            "schema": 1,
+            "id": "w12d3-ray-audio",
+            "name": "W12D3 RayAcoustics Graphless",
+            "scene": "main",
+            "seed": 1,
+            "tickLimit": 60,
+            "rules": "game",
+            "environment": {},
+            "terrain": { "form": "flat" },
+            "play": {
+                "audio": {
+                    "reverb": 0.12,
+                    "spatialMode": "rayAcoustics",
+                    "cues": {
+                        "ping": { "wave": "sine", "hz": 520, "seconds": 0.2, "gain": 0.5, "bus": "effects" }
+                    }
+                }
+            }
+        }"##
+        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+        let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }
+"##
+        std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
+
+        let read = read_folder(dir)
+        assert read.issues.is_empty()
+        let proj_copy = read.project.clone_project()
+        let session = PlaySession.open(dir, read, "${dir}/data", "w12d3-audio", 1_000_000_000u64)
+        let plan = sounds_of_game(proj_copy)
+        assert plan.graph_plans.is_empty()
+        assert plan.spatial_mode == .Some(.AmbisonicsFoa)
+
+        let speaker = SoundOutput.open(.File, move plan, session.settings.sound)
+        defer { SoundOutput.close(move speaker) }
+        load_session_audio_files(mut speaker, dir, proj_copy, mut session)
+        assert speaker.here[0u64].mixer.spatial_mode != .Legacy
+        assert speaker.here[0u64].mixer.spatial_mode == .AmbisonicsFoa
+    }
+}
+
+test "w12d3_desktop_play_session_quic_input_to_room_host_state_reconcile_loopback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw, pe.ffi.net_tls.NetTlsRaw } {
+        let .Ok(srv) = pe.ffi.net_tls.QuicEndpoint.open_server_self_signed(
+            pe.ffi.net_tls.loopback_v4(0u16), "localhost", "h3", 1200u32, 0u32,
+        ) else { assert false; return }
+        defer { srv.close() }
+
+        // Build a real `pe_network.RoomHostRuntime` mirroring `HostNetworkListener`'s `type:"input"` -> `type:"state"` protocol.
+        let s0 = pe_network.SeatConfig.default()
+        s0.axes.push("moveX")
+        s0.axes.push("moveY")
+        s0.entities.push("crate")
+        let cfg = pe_network.RoomConfig.default_with_seats([move s0], 1u32)
+        let sim = pe_network.SimWorld.new(1u32, pe_network.MAX_TICKS)
+        sim.add_entity(pe_network.SimEntity.new("crate", [0.0f32, 2.0f32, 0.0f32], .Some(0u64)))
+        let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move sim)
+        let rt = pe_network.RoomHostRuntime.new("w12d3-loop", move room, pe_network.Lobby.new(false, .None, 0u64, 0u64), .None, "k-w12d3")
+
+        let root = "tests/fixtures/first-game"
+        let read = read_folder(root)
+        let data_dir = "/tmp/pe-w12d3-mp-loop"
+        let _ = try std.sys.Fs.remove_tree(data_dir)
+        std.sys.Fs.make_dir_all(data_dir) catch { _ => { assert false; return } }
+        defer {
+            match try std.sys.Fs.remove_tree(data_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let session = PlaySession.open(root, read, data_dir, "w12d3-loop", 3_000_000_000u64)
+        assert session.has_started()
+        let speaker = SoundOutput.open(.File, sound.SoundPlan.new(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        session.begin_sound(mut speaker)
+
+        assert session.connect_multiplayer("127.0.0.1:${srv.local_port}", 0u16, mut speaker, "crate") is .Ok(())
+        defer { session.close_multiplayer_client() }
+
+        // Complete QUIC handshake and accept client's hello.
+        let got_hello = false
+        for _ in 0u32..800u32 {
+            let _ = srv.poll(16u32)
+            let _ = session.pump_multiplayer_transport(mut speaker, 10u32)
+            if srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"type\":\"hello\"") {
+                    let _ = try rt.room.join("quic_seat_0", 0u64, pe_network.Impairment.default(), pe_network.Interest.default())
+                    let rep_b: [u8] = "{\"type\":\"hello\",\"bound\":true,\"ok\":true,\"transport\":\"quic-wt\",\"network\":\"w12d3-loop\"}"
+                    let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, rep_b)
+                    got_hello = true
+                    break
+                }
+            }
+        }
+        assert got_hello
+
+        // Predict ticks 1 & 2 on Desktop -> send `type:"input"` -> RoomHostRuntime steps & replies `type:"state"` with `"entities"`!
+        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(1u32)
+        assert session.predict_multiplayer_tick("{\"moveX\":1.0}", mut speaker) is .Ok(2u32)
+
+        let host_inputs: u64 = 0u64
+        let reconciled: u64 = 0u64
+        for step in 0u32..800u32 {
+            let _ = session.pump_multiplayer_transport(mut speaker, 20u32 + step)
+            let _ = srv.poll(16u32)
+            while srv.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if (try std.json.Value.parse(txt)) is .Ok(v) && v.is_object() {
+                    if interface.j_get_str(v, "type") == .Some("input") {
+                        let seq_n = interface.j_get_u64(v, "seq") ?? 1u64
+                        let tick_n = (interface.j_get_u64(v, "tick") ?? (rt.room.tick().to_u64() + 1u64)).to_u32()
+                        let axes = pe_codec.SortedMap.new<i16>()
+                        if v.get_view("input") is .Some(iv) {
+                            if interface.j_get_f64(iv, "moveX") is .Some(mx) {
+                                let _ = axes.insert("moveX", std.f64.round(mx * 1000.0).to_i16())
+                            }
+                        }
+                        if (try rt.room.submit_input("quic_seat_0", tick_n, 0u32, move axes, .None, "{\"moveX\":1.0}")).is_ok() {
+                            let _ = try rt.room.advance(1u32, true)
+                            host_inputs += 1u64
+                            let ent = rt.room.server.world.entities[0u64]
+                            let state_j = "{\"type\":\"state\",\"tick\":${rt.room.tick()},\"ack\":${seq_n},\"digest\":\"${rt.room.server.world.digest()}\",\"entities\":[{\"id\":\"crate\",\"at\":[${pe_codec.fmt_f32_shortest(ent.translation[0u64])},${pe_codec.fmt_f32_shortest(ent.translation[1u64])},${pe_codec.fmt_f32_shortest(ent.translation[2u64])}],\"rotation\":[0,0,0,1]}]}"
+                            let sb: [u8] = state_j
+                            let _ = srv.send_datagram_wt(rx.conn_id, rx.quarter_stream_id, sb)
+                        }
+                    }
+                }
+            }
+            if session.multiplayer is .Some(mp) {
+                reconciled = mp.authority_frames_reconciled
+            }
+            if host_inputs >= 2u64 && reconciled >= 2u64 { break }
+        }
+        assert host_inputs == 2u64
+        assert rt.room.tick() == 2u32
+        assert rt.room.server.world.entities[0u64].translation[0u64] > 0.0f32
+        assert reconciled >= 2u64
+        let .Some(mp_end) = session.multiplayer else { assert false; return }
+        let .Some(last_rec) = mp_end.last_reconcile else { assert false; return }
+        assert last_rec.ack_tick == 2u32 && last_rec.ack_seq == 2u64
+
+        session.close_multiplayer_client()
     }
 }
