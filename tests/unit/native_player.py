@@ -290,7 +290,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.assertEqual(Path(out["player"]), self.root / "target/client/player_bg.wasm")
 
     def test_a_player_with_the_path_tracer_does_not_ship(self):
-        shader = (ROOT / "packages/render/shaders/path_trace.wgsl").read_bytes()
+        shader = (ROOT / "plugins/path-tracer/shaders/path_trace.wgsl").read_bytes()
         self.assertIn(player.release_env.TRACER, shader)
         with self.assertRaisesRegex(ValueError, "holds the path tracer"):
             self.build("macos-arm64", "macos-arm64", payload=b"player" + shader)

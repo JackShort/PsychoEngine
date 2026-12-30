@@ -62,7 +62,7 @@ def written():
 if __name__ == "__main__":
     for path, text in written().items():
         if "--check" in sys.argv[1:]:
-            if not path.exists() or path.read_text(encoding="utf-8") != text:
+            if not path.exists() or path.read_bytes() != text.encode("utf-8"):
                 sys.exit(f"{path.relative_to(ROOT)} is old: run python3 scripts/cloud_text.py")
         else:
             path.write_bytes(text.encode("utf-8"))

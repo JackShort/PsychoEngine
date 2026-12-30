@@ -106,7 +106,14 @@ def digest(root=ROOT, package=PLAYER):
     """SHA-256 over the path and content of each source. Times, line ends and rebuilds do not count."""
     state = hashlib.sha256()
     for name in names(root, package):
-        content = hashlib.sha256((Path(root) / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        raw = (Path(root) / name).read_bytes()
+        # The compiler preserves CRLF inside raw strings. A player built from
+        # a converted shader table cannot specialize the same multiline marks
+        # as its LF counterpart. Reject it before giving it the same stamp.
+        if name.endswith(("/shader_files.blood", "/particle_shader_files.blood",
+                          "/cloud_text.blood", "/storm_text.blood", "/game_material_texts.blood")):
+            require(b"\r\n" not in raw, f"{name} contains CRLF. Restore LF line endings in generated shaders before building.")
+        content = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
         state.update(f"{name}\0{content}\n".encode())
     return state.hexdigest()
 
