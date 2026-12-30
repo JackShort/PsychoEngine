@@ -852,6 +852,16 @@ fn desktop_ui_pixel_ratio(seen: pe.ffi.sdl3.PeSdlWindowState) -> f32 {
     1.0f32
 }
 
+/// Both UI layouts use SDL window units. Mouse and wheel positions already
+/// use those units. Fingers use fractions of the window. Drawable density
+/// belongs to rasterization and page_scale to gameplay look sensitivity.
+fn desktop_ui_point(seen: pe.ffi.sdl3.PeSdlWindowState, x: f64, y: f64, touch: bool) -> (f64, f64) {
+    if !touch { return (x, y) }
+    let w = if seen.logical_w > 0u32 { seen.logical_w } else { seen.pixel_w }
+    let h = if seen.logical_h > 0u32 { seen.logical_h } else { seen.pixel_h }
+    (x * w.to_f64(), y * h.to_f64())
+}
+
 /// Evaluates the packaged `interface.pui` `view(u)` in logical points and returns commands emitted by `view(u)`.
 priv fn PlayerUi.scripted_viewport(
     ui: PlayerUi, settings: PlayerSettings, logical_w: u32, logical_h: u32, pixel_ratio: f32,
@@ -1332,19 +1342,19 @@ pub fn PlayerUi.hear(
     // 4. Pointer & navigation events while menu is open.
     let consumed = false
     if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION {
-        let k = page_scale(seen)
+        let (x, y) = desktop_ui_point(seen, ev.x, ev.y, false)
         let pe_ev = interface.j_empty_obj()
         pe_ev = interface.j_set(pe_ev, "type", interface.j_str("pointermove"))
-        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(ev.x * k))
-        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(ev.y * k))
+        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(x))
+        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(y))
         let _ = try ui.surface.event(pe_ev)
         consumed = true
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
-        let k = page_scale(seen)
+        let (x, y) = desktop_ui_point(seen, ev.x, ev.y, false)
         let pe_ev = interface.j_empty_obj()
         pe_ev = interface.j_set(pe_ev, "type", interface.j_str(if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN { "pointerdown" } else { "pointerup" }))
-        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(ev.x * k))
-        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(ev.y * k))
+        pe_ev = interface.j_set(pe_ev, "x", interface.j_f64(x))
+        pe_ev = interface.j_set(pe_ev, "y", interface.j_f64(y))
         pe_ev = interface.j_set(pe_ev, "button", interface.j_i64(ev.id_b))
         let _ = try ui.surface.event(pe_ev)
         consumed = true
@@ -5403,13 +5413,12 @@ needs {
             if !game_owns && window.takes(ev, now) { continue }
             if session.ui.script_rt.active {
                 let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
-                let k = page_scale(window.seen)
                 let is_mouse_ev = ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION || ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_MOUSE_UP
                 let drag_routed = false
                 if is_mouse_ev {
                     let mkind = if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION { "pointermove" } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN { "pointerdown" } else { "pointerup" }
                     let mbtn = if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION { -1i64 } else { ev.id_b }
-                    hold.observe(mkind, mbtn, ev.id_a, ev.x * k, ev.y * k, .Some(event_flags(ev)))
+                    hold.observe(mkind, mbtn, ev.id_a, ev.x, ev.y, .Some(event_flags(ev)))
                     if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
                         let (end_opt, end_sdl) = hold.end_drag(ev.id_b)
                         let _ = hold.apply_mode(window.id, end_sdl)
@@ -5423,7 +5432,7 @@ needs {
                             continue
                         }
                     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION && hold.locked && session.game_input() {
-                        if hold.drag_by(ev.dx * k, ev.dy * k) is .Some(d) {
+                        if hold.drag_by(ev.dx, ev.dy) is .Some(d) {
                             let packet = script_event("pointermove", d.mods, .Some(d))
                             let cmds = session.route_ui(packet, model_now)
                             session.ui.sync_input(mut devices, mut hold, window.id)
@@ -6028,11 +6037,9 @@ fn PlayerUi.script_input(
         o.push("key",interface.j_str(code))
         return (true,.Some(o.finish()))
     }
-    let k = page_scale(seen)
     let touch = ev.kind == pe.ffi.sdl3.EV_FINGER_DOWN || ev.kind == pe.ffi.sdl3.EV_FINGER_MOTION
         || ev.kind == pe.ffi.sdl3.EV_FINGER_UP || ev.kind == pe.ffi.sdl3.EV_FINGER_CANCEL
-    let x = ev.x * k * if touch { seen.logical_w.to_f64() } else { 1.0 }
-    let y = ev.y * k * if touch { seen.logical_h.to_f64() } else { 1.0 }
+    let (x, y) = desktop_ui_point(seen, ev.x, ev.y, touch)
     o.push("x",interface.j_f64(x))
     o.push("y",interface.j_f64(y))
     if ev.kind == pe.ffi.sdl3.EV_MOUSE_WHEEL {
