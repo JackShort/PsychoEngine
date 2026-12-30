@@ -224,12 +224,13 @@ test('live displayControl applies session-scoped settings without polluting loca
   assert.equal(saved.size, 0)
   assert.deepEqual(sent.at(-1), { op: 'quality', quality: 'high' })
 
-  // resetAll returns every display and graphics preference to Auto without persisting.
+  // Reset restores fixed rendering while leaving automatic quality and cadence independent.
   const reset = api.ctrl.apply({ resetAll: true })
   assert.equal(reset.display.quality, 'auto')
   assert.equal(reset.display.profile, 'standard')
   assert.equal(reset.display.antiAliasing, 'tsr')
-  assert.equal(reset.display.resolution, 'auto')
+  assert.equal(reset.display.resolution, 1)
+  assert.equal(reset.display.scale, 1)
   assert.equal(reset.display.frameLimit, 'auto')
   assert.equal(reset.display.shadowCacheMiB, 'auto')
   assert.equal(reset.display.graphics.customized, false)
@@ -275,6 +276,21 @@ test('the outer sun cascade is optional across storage, relief and reset', () =>
   assert.equal(g.compile({outerSunCascade:true}).shading.outerSunCascade, false)
   g.applyPatch({reset:true})
   assert.equal(g.compile().shading, null)
+})
+
+test('only a chosen dynamic scale survives a fresh web session and Reset returns to fixed', () => {
+  const saved=new Map()
+  const {api}=makeHost(saved)
+  assert.equal(api.ctrl.read().resolution,1)
+  assert.equal(api.ctrl.read().scale,1)
+  api.ctrl.apply({resolution:'auto'},{persist:true})
+  assert.equal(saved.get('game.renderer.resolution'),'auto')
+  const restored=makeHost(saved).api
+  assert.equal(restored.ctrl.read().resolution,'auto')
+  assert.equal(restored.ctrl.read().scale,.88)
+  restored.ctrl.apply({resetAll:true},{persist:true})
+  assert.equal(saved.has('game.renderer.resolution'),false)
+  assert.equal(makeHost(saved).api.ctrl.read().resolution,1)
 })
 
 test('a resize during startup changes the viewport without splitting the worker and page profiles', () => {

@@ -165,7 +165,7 @@ test('live runtime.graphics reads, gates read-only attachments, mutates GPU shad
     assert.equal(restored.display.quality, 'auto')
     assert.equal(restored.display.profile, 'standard')
     assert.equal(restored.display.antiAliasing, 'tsr')
-    assert.equal(restored.display.resolution, 'auto')
+    assert.equal(restored.display.resolution, 1)
     assert.equal(restored.graphics.customized, false)
     assert.equal(restored.shading.ambientOcclusion.enabled, true)
     assert.equal(restored.shading.ambientOcclusion.depthTaps, 24)

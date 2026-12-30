@@ -17,6 +17,7 @@ function preference(key){
 }
 const shadowKey='game.renderer.shadowCacheMiB'
 const graphicsKey='game.renderer.graphics'
+const savedResolution=preference('game.renderer.resolution')
 // Keep one raw snapshot for the worker and the page. A resize while the
 // worker starts changes the viewport, never the profile it connected with.
 const displayInputs={
@@ -24,7 +25,7 @@ const displayInputs={
   mobile:phone(),cores:navigator.hardwareConcurrency,
   preferences:{
     quality:preference('game.renderer.profile'),
-    resolution:Number(preference('game.renderer.resolution')),
+    resolution:savedResolution==='auto'?'auto':Number(savedResolution),
     outputResolution:preference('game.renderer.outputResolution'),
     antiAliasing:preference('game.renderer.antiAliasing'),
     frameLimit:Number(preference('game.renderer.cadence')),
@@ -1227,9 +1228,9 @@ export function displayControl(){
        }
        if(patch.outputResolution===undefined&&setGraphics('outputResolution','auto',persist))applied.push('outputResolution')
        if(patch.antiAliasing===undefined&&setGraphics('antiAliasing','tsr',persist))applied.push('antiAliasing')
-       if(patch.resolution===undefined&&resolution.configure('auto',currentFrame())){
+       if(patch.resolution===undefined&&resolution.configure(displayPreferences({}).resolution,currentFrame())){
          view.scale=resolution.scale;reportDisplay=true
-         if(persist)try{localStorage.setItem('game.renderer.resolution','auto')}catch{}
+         if(persist)try{localStorage.removeItem('game.renderer.resolution')}catch{}
          applied.push('resolution')
        }
        if(patch.frameLimit===undefined&&cadence.configure('auto',currentFrame())){

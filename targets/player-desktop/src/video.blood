@@ -12,7 +12,8 @@ pub struct DesktopVideo {
     pub graphics: pe_render.GraphicsSettings = pe_render.GraphicsSettings {}
     pub aa: pe_render.AntiAliasing = .Tsr
     pub output: str = "auto"
-    pub scale: Option<f64> = .None
+    /// None is an explicit request for dynamic resolution.
+    pub scale: Option<f64> = .Some(pe_render.DISPLAY_DEFAULT_SCALE)
     pub tier: pe_render.QualityTier = .Standard
     pacing: pe_render.DisplayResolution = pe_render.DisplayResolution.new()
     cadence: pe_render.DisplayCadence = pe_render.DisplayCadence.new()
@@ -78,7 +79,13 @@ fn DesktopVideo.restore(mut v: DesktopVideo, stored: std.json.Value) {
         let _ = v.choose_output(mode, [pe_render.DISPLAY_CAP, pe_render.DISPLAY_CAP])
     }
     if stored.get_view("frameLimit") is .Some(value) && value.as_f64() is .Some(limit) && limit >= 20.0f64 && limit <= 1000.0f64 { v.cadence.configure(v.tier.is_compact(), .Some(limit), v.frame) }
-    if stored.get_view("resolution") is .Some(sc) { v.configure(sc) }
+    if stored.get_view("resolution") is .Some(sc) {
+        // Earlier players wrote "auto" on every exit, even if the player
+        // never touched a setting. Only restore an unambiguous opt-in.
+        if sc.as_str() == .Some("auto") && interface.j_get_bool(stored, "dynamicResolution") != .Some(true) {
+            v.configure(interface.j_f64(pe_render.DISPLAY_DEFAULT_SCALE))
+        } else { v.configure(sc) }
+    }
 }
 
 fn DesktopVideo.saved(v: DesktopVideo) -> std.json.Value {
@@ -93,6 +100,7 @@ fn DesktopVideo.saved(v: DesktopVideo) -> std.json.Value {
     fields.push("antiAliasing", interface.j_str(v.aa.name()))
     fields.push("outputResolution", interface.j_str(v.output))
     fields.push("resolution", match v.scale { .Some(s) => interface.j_f64(s), .None => interface.j_str("auto") })
+    if v.scale is .None { fields.push("dynamicResolution", interface.j_bool(true)) }
     fields.finish()
 }
 
@@ -158,7 +166,7 @@ fn ShownScene.video(mut s: ShownScene, mut k: pe_render.Keeper, mut settings: De
         settings.cadence.configure(tier.is_compact(), limit, settings.frame)
     }
     let full = settings.resolve(physical, factor)
-    settings.pacing.fit(full, settings.output == "auto")
+    settings.pacing.fit(full, settings.scale is .None && settings.output == "auto")
     let shown = settings.pacing.size()
     let drawn = settings.drawn(shown)
     if s.last_drawn != drawn || s.last_shown != shown {
