@@ -1350,6 +1350,7 @@ async function start(data) {
     const policy=bindings.levelPolicy()
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{policy,
       asset,send,publish:publishLevel,now,
+      sealed:fixedProducts&&navigator.deviceMemory>=8&&!navigator.userAgentData?.mobile?{meta,checked}:null,
       resident:()=>({prefix:levelPrefix,scenery,base,materials:coarseMaterials,sky:skyMap})
     })
     const catalog=source.game.play.levels,entries=Object.keys(catalog.scenes)

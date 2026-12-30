@@ -21,8 +21,74 @@ export async function readFoundation(files,prefix,read){
   return out
 }
 
+// Keep only the bytes already paid for by a completed visit. The active
+// foundation belongs to the worker. Charge its extra metadata and at most
+// two outgoing packages. A small view must never pin a larger backing store.
+const maxLevelBytes=152*1024*1024
+const whole=b=>b instanceof Uint8Array && b.byteLength>0 && b.buffer instanceof ArrayBuffer &&
+  !b.buffer.resizable && b.byteLength===b.buffer.byteLength
+class LevelBytes {
+  constructor({meta,checked,limit=maxLevelBytes}){
+    this.limit=Math.min(limit,maxLevelBytes)
+    this.checked=checked
+    this.previous=new Map()
+    this.prefix=''
+    this.meta=whole(meta)&&meta.byteLength<=this.limit?meta:null
+  }
+  clear(){this.meta=null;this.previous.clear()}
+  // Called after publication. Rejection leaves the displayed and parked
+  // packages untouched. Keep no parsed models, game state or renderer.
+  published(before,next){
+    const {prefix,base,materials,sky}=before
+    this.previous.delete(next.prefix)
+    this.previous.delete(prefix)
+    if(prefix===this.prefix && prefix!==next.prefix && whole(this.meta) && whole(base) &&
+       (materials==null||whole(materials)) && (sky==null||whole(sky))){
+      const bytes=this.meta.byteLength+base.byteLength+(materials?.byteLength||0)+(sky?.byteLength||0)
+      if(bytes<=this.limit)this.previous.set(prefix,{meta:this.meta,base,materials,sky,bytes})
+    }
+    this.prefix=next.prefix
+    this.meta=whole(next.meta)&&next.meta.byteLength<=this.limit?next.meta:null
+    let used=this.meta?.byteLength||0
+    for(const old of this.previous.values())used+=old.bytes
+    for(const [id,old] of this.previous){
+      if(this.previous.size<=2 && used<=this.limit)break
+      this.previous.delete(id)
+      used-=old.bytes
+    }
+  }
+  async verified(files,prefix,signal){
+    const held=this.previous.get(prefix)
+    if(!held)return null
+    const {meta,base,materials,sky}=held
+    try{
+      // Recheck each part, in the same order used by readFoundation. A
+      // changed part, detached view or new manifest falls back to asset().
+      const check=async(name,bytes)=>{
+        if(signal.aborted)throw Error('Level request cancelled')
+        if(bytes==null && !files[name])return
+        await this.checked(name,bytes,files[name])
+      }
+      await check(prefix+'scenery.json',meta)
+      let end=0
+      for(const name of foundationFiles(files,prefix)){
+        const part=base.subarray(end,end+=files[name].bytes)
+        await check(name,part)
+      }
+      if(end!==base.byteLength)throw Error('Foundation layout changed')
+      await check(prefix+'materials/coarse.mat',materials)
+      await check(prefix+'world.sky',sky)
+      return [meta,base,materials,sky]
+    }catch(error){
+      if(signal.aborted)throw error
+      this.previous.delete(prefix)
+      return null
+    }
+  }
+}
+
 export class LevelStream {
-  constructor(index,files,{asset,send,publish,now,resident,policy,timeoutMs}){
+  constructor(index,files,{asset,send,publish,now,resident,policy,timeoutMs,sealed}){
     const folders=Object.values(index?.scenes||{})
     if(index?.version!==1 || !folders.length || folders.length>4096 ||
        !Object.hasOwn(index.scenes,index.initial) || index.scenes[index.initial]!=='' ||
@@ -34,6 +100,9 @@ export class LevelStream {
     this.files=files
     this.asset=asset
     this.resident=resident
+    if(sealed && folders.length>1 && !index.stream && !index.cells && resident){
+      this.bundles=new LevelBytes(sealed)
+    }
     this.send=send
     this.publish=publish
     this.now=now
@@ -42,7 +111,7 @@ export class LevelStream {
     this.warm=null
     this.job=null
   }
-  async fetch(id,controller,job){
+  async fetch(id,controller,job,opening=false){
     const started=this.now()
     // A streamed world has one shell for every cell. Cells arrive separately.
     const shell=!!this.index.stream && !Object.hasOwn(this.index.scenes,id) && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(id)
@@ -73,7 +142,9 @@ export class LevelStream {
       return optional && !this.files[key]?null:this.asset(key,false,controller.signal)
     }
     try{
-      const [meta,base,materials,sky]=await Promise.all([
+      const saved=opening&&this.bundles?await this.bundles.verified(this.files,prefix,controller.signal):null
+      if(controller.signal.aborted)throw Error('Level request cancelled')
+      const [meta,base,materials,sky]=saved??await Promise.all([
         get('scenery.json'),readFoundation(this.files,prefix,(key,into)=>this.asset(key,false,controller.signal,null,undefined,into)),get('materials/coarse.mat',true),get('world.sky',true)
       ])
       if(controller.signal.aborted)throw Error('Level request timed out')
@@ -81,11 +152,12 @@ export class LevelStream {
       const raw=text(meta)
       const scenery=JSON.parse(raw)
       if(job){
+        if(saved)job.reused=true
         job.fetchMs=received-started
         job.decodeMs=this.now()-received
         job.bytes=meta.byteLength+base.byteLength+(materials?.byteLength||0)+(sky?.byteLength||0)
       }
-      return {id,prefix,raw,scenery,base,materials,sky}
+      return {id,prefix,raw,scenery,base,materials,sky,...(opening&&this.bundles?{meta}:{})}
     }catch(error){
       if(controller.signal.aborted)throw Error('Level request timed out or cancelled')
       controller.abort()
@@ -292,6 +364,7 @@ export class LevelStream {
           kept=!!renderer.commitLevel(game,resource)
         }
         this.publish(job.ready,game,kept)
+        if(!kept)this.bundles?.clear()
         job.commitMs=this.now()-commit
         this.report(job,'loaded')
         this.discard()
@@ -332,9 +405,9 @@ export class LevelStream {
         const start=this.now()
         job={from,to:status.id,at:next.tick(),start,attempt:1,wait:start}
         this.report(job,'restoring')
-        bundle=await this.fetch(status.id,new AbortController(),job)
-        const prepare=this.now()
         const direct=!this.index.stream&&next!==game&&opening===status.id&&!status.pending&&job.at===0
+        bundle=await this.fetch(status.id,new AbortController(),job,direct)
+        const prepare=this.now()
         staged=await this.prepare(renderer,next,bundle,direct)
         job.prepareMs=this.now()-prepare
       }
@@ -348,7 +421,10 @@ export class LevelStream {
         kept=!!(admitted?.then?await admitted:admitted)
       }
       this.discard()
+      const before=bundle?.meta&&!kept&&this.bundles?this.resident():null
       this.publish(bundle,next,kept)
+      if(before)this.bundles.published(before,bundle)
+      else if(bundle&&!kept)this.bundles?.clear()
       if(job){job.commitMs=this.now()-commit;this.report(job,'restored')}
       this.observe(next,status)
       game.free()
