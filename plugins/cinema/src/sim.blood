@@ -13,6 +13,7 @@ pub const W15C_TRAILER_VERSION: u32 = 2u32
 priv const W15C_FLAG_CAMERAS: u8 = 0x01u8
 priv const W15C_FLAG_ANIM_MIXER: u8 = 0x02u8
 priv const W15C_FLAG_TAKE_RECORDER: u8 = 0x04u8
+priv const W15C_FLAG_VP: u8 = 0x08u8
 
 /// Activation configuration for live runtime cinema playback.
 @derive(Copy, Eq, Show)
@@ -58,6 +59,8 @@ pub struct CinemaSimState {
     pub anim_mixer: Option<std.Cow<AnimMixerEvaluator>> = .None
     /// Opt-in Wave W15-2 Live Deterministic Take Recorder (independent CoW; `.None` = O(1) dormant, 0 bytes).
     pub take_recorder: Option<std.Cow<TakeRecorder>> = .None
+    /// Opt-in Wave W16-3 Virtual Production session (independent CoW; `.None` = O(1) dormant, 0 bytes).
+    pub vp: Option<std.Cow<VirtualProductionSession>> = .None
     /// Transient per-tick gameplay camera input & live follow/mixer bindings (not serialized in dormant PECN).
     pub live_camera_input: Option<GameplayCameraInput> = .None
     pub camera_follow_entity: Option<str> = .None
@@ -83,6 +86,7 @@ pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
         gameplay_cameras: .None
         anim_mixer: .None
         take_recorder: .None
+        vp: .None
         live_camera_input: .None
         camera_follow_entity: .None
         last_anim_pose: .None
@@ -112,6 +116,87 @@ pub fn CinemaSimState.ensure_take_recorder(mut s: CinemaSimState) {
     if s.take_recorder is .None {
         s.take_recorder = .Some(std.Cow.new(TakeRecorder.dormant(s.seed)))
     }
+}
+
+/// Ensures the opt-in Virtual Production session CoW is mounted (no-op if already present).
+@deterministic
+pub fn CinemaSimState.ensure_vp(mut s: CinemaSimState) {
+    if s.vp is .None {
+        s.vp = .Some(std.Cow.new(VirtualProductionSession.dormant()))
+    }
+}
+
+/// Mounts a configured `VirtualProductionSession` onto `s.vp` (independent CoW).
+@deterministic
+pub fn CinemaSimState.mount_vp(mut s: CinemaSimState, move session: VirtualProductionSession) {
+    s.vp = .Some(std.Cow.new(move session))
+}
+
+/// Detaches the opt-in Virtual Production session CoW, returning to O(1) 0-byte dormancy.
+@deterministic
+pub fn CinemaSimState.clear_vp(mut s: CinemaSimState) {
+    s.vp = .None
+}
+
+@deterministic
+@inline
+pub fn CinemaSimState.has_vp(s: CinemaSimState) -> bool {
+    s.vp is .Some(_)
+}
+
+/// Strictly O(1) read-only check: returns `true` iff `vp` has an active LiveLink `TransformRole`
+/// subject driving `actor_id` (uses explicit `view` bindings with zero clones).
+@deterministic
+priv fn vp_has_livelink_transform(vp: Option<std.Cow<VirtualProductionSession>>, actor_id: str) -> bool {
+    let .Some(vp_c) = vp else { return false }
+    let vpv: view VirtualProductionSession = vp_c.view()
+    let .Some(ll_c) = vpv.livelink else { return false }
+    let llv: view LiveLinkHub = ll_c.view()
+    llv.has_subject_with_role(actor_id, .TransformRole)
+}
+
+/// Strictly O(1) liveness check for the mounted Virtual Production session (`false` when `.None` or dormant).
+@deterministic
+@inline
+pub fn CinemaSimState.has_vp_live_work(s: CinemaSimState) -> bool {
+    if s.vp is .Some(vp_c) {
+        let vpv = vp_c.view()
+        if !vpv.is_dormant() { return true }
+    }
+    false
+}
+
+/// Decodes and ingests a raw `LLK1` binary LiveLink packet directly into `s.vp.livelink`
+/// (lazily mounting `s.vp` and `LiveLinkHub` on first packet without touching W15 CoWs!).
+@deterministic
+pub fn CinemaSimState.ingest_vp_livelink_packet(
+    mut s: CinemaSimState,
+    bytes: [u8],
+    arrival_sec: f64,
+) -> bool fails { CinemaError } {
+    s.ensure_vp()
+    let accepted = false
+    if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+        let vp_c = move vp_in
+        let vp_own = vp_c.edit()
+        if vp_own[0u64].livelink is .None {
+            vp_own[0u64].mount_livelink(LiveLinkHub.new())
+        }
+        if std.mem.replace(mut vp_own[0u64].livelink, Option<std.Cow<LiveLinkHub>>.None) is .Some(ll_in) {
+            let ll_c = move ll_in
+            let ll_own = ll_c.edit()
+            let res = try ll_own[0u64].ingest_packet_bytes(bytes, arrival_sec)
+            vp_own[0u64].livelink = .Some(move ll_c)
+            s.vp = .Some(move vp_c)
+            match res {
+                .Ok(ok) => { accepted = ok }
+                .Err(e) => fail e
+            }
+        } else {
+            s.vp = .Some(move vp_c)
+        }
+    }
+    accepted
 }
 
 /// Convenience helper mounting all 3 opt-in Wave W15-2 independent CoW subsystems.
@@ -220,13 +305,31 @@ priv fn w15_focal_mm_from_fov_y(fov_deg: f64) -> f64 {
 }
 
 /// Live per-tick step for mounted opt-in W15 subsystems (`gameplay_cameras`, `anim_mixer`,
-/// `take_recorder`), sampling `s.scene.entities` for actors and active `gameplay_cameras.last_pose`.
-/// Strictly O(1) zero-alloc when all 3 CoWs are `.None` or dormant!
+/// `take_recorder`) and Wave W16-3 Virtual Production (`vp`: `GenlockCluster`, `MidiRouter`,
+/// `LiveLinkHub`), sampling `s.scene.entities` for actors and active `gameplay_cameras.last_pose`.
+/// Strictly O(1) zero-alloc when all CoWs are `.None` or dormant!
 @deterministic
 pub fn CinemaSimState.step_w15_tick(mut s: CinemaSimState, tick: u32, dt: f32) {
-    if !s.has_w15_live_work() { return }
+    if !s.has_w15_live_work() && !s.has_vp_live_work() { return }
     s.tick = tick
     let dt_f64 = pe_math.f64_max(dt.to_f64(), 0.0)
+
+    // 0. Virtual Production session tick (independent CoW: Genlock barrier + MIDI smoothing;
+    //    strictly O(1) skip when `.None` or when only LiveLink/DMX are mounted!)
+    if s.vp is .Some(_) {
+        let needs_vp_step = match s.vp {
+            .Some(vp_c) => vp_c.view().has_tick_step_work()
+            .None => false
+        }
+        if needs_vp_step {
+            if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+                let vp_c = move vp_in
+                let own = vp_c.edit()
+                own[0u64].step_live_tick(dt_f64)
+                s.vp = .Some(move vp_c)
+            }
+        }
+    }
 
     // 1. Gameplay Cameras stack (independent CoW: never touches anim_mixer or take_recorder)
     if s.gameplay_cameras is .Some(_) {
@@ -326,10 +429,11 @@ pub fn CinemaSimState.step_w15_tick(mut s: CinemaSimState, tick: u32, dt: f32) {
                     )
                 }
                 // Capture live scene actor transforms directly (0 intermediate Vec allocations);
-                // skip scene camera entities since cameras are captured in `camera_tracks`.
+                // skip scene camera entities and actors currently driven authoritatively by LiveLinkHub.
                 for ei in 0u64..s.scene.entities.len() {
                     let ent = s.scene.entities[ei]
                     if ent.camera is .Some(_) { continue }
+                    if vp_has_livelink_transform(s.vp, ent.id) { continue }
                     let t = ent.translation
                     let r = ent.rotation
                     let sc = ent.scale
@@ -350,21 +454,51 @@ pub fn CinemaSimState.step_w15_tick(mut s: CinemaSimState, tick: u32, dt: f32) {
                         own[0u64].record_skeleton(tick, sk_id, ap.bones.view_of(), [], [])
                     }
                 }
+                // Forward live Virtual Production LiveLinkHub samples (Camera/Transform/Animation/BlendShape)
+                if s.vp is .Some(vp_c) {
+                    let vpv = vp_c.view()
+                    if vpv.livelink is .Some(ll_c) {
+                        let llv = ll_c.view()
+                        if !llv.is_dormant() {
+                            let eval_sec = vpv.eval_clock_sec(tick.to_f64() * dt_f64)
+                            let _ = llv.record_subjects_into_take_recorder_at_seconds(
+                                mut own[0u64], tick, eval_sec, eval_sec,
+                            )
+                        }
+                    }
+                }
                 s.take_recorder = .Some(move tc)
             }
         }
     }
 }
 
-/// Live per-tick step for mounted opt-in W15 subsystems wired to live `world.Poses`
+/// Live per-tick step for mounted opt-in W15 subsystems & Virtual Production wired to live `world.Poses`
 /// (called from `WorldPlugin.post_physics`). Automatically reads live actor transforms
-/// from `poses` (falling back to `s.scene.entities` if `poses` is empty) and active
-/// `gameplay_cameras.last_pose`. Strictly O(1) zero-alloc when all 3 CoWs are `.None` or dormant!
+/// from `poses` (falling back to `s.scene.entities` if `poses` is empty), advances active VP
+/// `GenlockCluster`/`MidiRouter`, forwards live `LiveLinkHub` subjects into `TakeRecorder`, and captures
+/// active `gameplay_cameras.last_pose`. Strictly O(1) zero-alloc when all CoWs are `.None` or dormant!
 @deterministic
 pub fn CinemaSimState.step_w15_tick_with_poses(mut s: CinemaSimState, tick: u32, dt: f32, poses: world.Poses) {
-    if !s.has_w15_live_work() { return }
+    if !s.has_w15_live_work() && !s.has_vp_live_work() { return }
     s.tick = tick
     let dt_f64 = pe_math.f64_max(dt.to_f64(), 0.0)
+
+    // 0. Virtual Production session tick (independent CoW: Genlock barrier + MIDI smoothing)
+    if s.vp is .Some(_) {
+        let needs_vp_step = match s.vp {
+            .Some(vp_c) => vp_c.view().has_tick_step_work()
+            .None => false
+        }
+        if needs_vp_step {
+            if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+                let vp_c = move vp_in
+                let own = vp_c.edit()
+                own[0u64].step_live_tick(dt_f64)
+                s.vp = .Some(move vp_c)
+            }
+        }
+    }
 
     // 1. Gameplay Cameras stack (independent CoW)
     if s.gameplay_cameras is .Some(_) {
@@ -455,11 +589,13 @@ pub fn CinemaSimState.step_w15_tick_with_poses(mut s: CinemaSimState, tick: u32,
                 if n_poses > 0u64 {
                     for pi in 0u64..n_poses {
                         if poses.key_at(pi) is .Some(aid) && poses.val_at_view(pi) is .Some(ap) {
+                            let aid_s = aid.to_owned()
+                            if vp_has_livelink_transform(s.vp, aid_s) { continue }
                             let t = ap.at.translation
                             let r = ap.at.rotation
                             let sc = ap.at.scale
                             own[0u64].record_actor(
-                                tick, aid.to_owned(),
+                                tick, aid_s,
                                 pe_math.DVec3 { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() },
                                 pe_math.DQuat { x: r[0u64].to_f64(), y: r[1u64].to_f64(), z: r[2u64].to_f64(), w: r[3u64].to_f64() },
                                 pe_math.DVec3 { x: sc[0u64].to_f64(), y: sc[1u64].to_f64(), z: sc[2u64].to_f64() },
@@ -470,6 +606,7 @@ pub fn CinemaSimState.step_w15_tick_with_poses(mut s: CinemaSimState, tick: u32,
                     for ei in 0u64..s.scene.entities.len() {
                         let ent = s.scene.entities[ei]
                         if ent.camera is .Some(_) { continue }
+                        if vp_has_livelink_transform(s.vp, ent.id) { continue }
                         let t = ent.translation
                         let r = ent.rotation
                         let sc = ent.scale
@@ -488,6 +625,18 @@ pub fn CinemaSimState.step_w15_tick_with_poses(mut s: CinemaSimState, tick: u32,
                             .None => "anim_mixer"
                         }
                         own[0u64].record_skeleton(tick, sk_id, ap.bones.view_of(), [], [])
+                    }
+                }
+                if s.vp is .Some(vp_c) {
+                    let vpv = vp_c.view()
+                    if vpv.livelink is .Some(ll_c) {
+                        let llv = ll_c.view()
+                        if !llv.is_dormant() {
+                            let eval_sec = vpv.eval_clock_sec(tick.to_f64() * dt_f64)
+                            let _ = llv.record_subjects_into_take_recorder_at_seconds(
+                                mut own[0u64], tick, eval_sec, eval_sec,
+                            )
+                        }
                     }
                 }
                 s.take_recorder = .Some(move tc)
@@ -841,6 +990,20 @@ pub fn CinemaSimState.shift_origin(mut s: CinemaSimState, delta: pe_math.Vec3) {
             s.take_recorder = .Some(move tc)
         }
     }
+    if s.vp is .Some(_) {
+        let needs_vp_shift = match s.vp {
+            .Some(vp_c) => vp_c.view().has_active_livelink()
+            .None => false
+        }
+        if needs_vp_shift {
+            if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+                let vp_c = move vp_in
+                let own = vp_c.edit()
+                own[0u64].shift_frame(delta)
+                s.vp = .Some(move vp_c)
+            }
+        }
+    }
     s.sync_anchor()
 }
 
@@ -918,11 +1081,13 @@ priv fn push_w15_trailer(
     cameras: Option<std.Cow<GameplayCameraStack>>,
     mixer: Option<std.Cow<AnimMixerEvaluator>>,
     recorder: Option<std.Cow<TakeRecorder>>,
+    vp: Option<std.Cow<VirtualProductionSession>>,
 ) {
     let flags: u8 = 0u8
     if cameras is .Some(_) { flags = flags | W15C_FLAG_CAMERAS }
     if mixer is .Some(_) { flags = flags | W15C_FLAG_ANIM_MIXER }
     if recorder is .Some(_) { flags = flags | W15C_FLAG_TAKE_RECORDER }
+    if vp is .Some(_) { flags = flags | W15C_FLAG_VP }
     if flags == 0u8 { return }
     for i in 0u64..4u64 { out.push(W15C_TRAILER_MAGIC[i]) }
     push_u32_le(mut out, W15C_TRAILER_VERSION)
@@ -936,18 +1101,26 @@ priv fn push_w15_trailer(
     if recorder is .Some(tr) {
         tr.view().encode_snapshot(mut out)
     }
+    if vp is .Some(vp_c) {
+        vp_c.view().encode_snapshot(mut out)
+    }
 }
 
 priv fn take_w15_trailer(
     bytes: [u8],
     mut off: u64,
-) -> (Option<std.Cow<GameplayCameraStack>>, Option<std.Cow<AnimMixerEvaluator>>, Option<std.Cow<TakeRecorder>>) fails { pe_plugin.PluginError } {
+) -> (
+    Option<std.Cow<GameplayCameraStack>>,
+    Option<std.Cow<AnimMixerEvaluator>>,
+    Option<std.Cow<TakeRecorder>>,
+    Option<std.Cow<VirtualProductionSession>>,
+) fails { pe_plugin.PluginError } {
     let ver = take_u32(bytes, mut off)?
     if ver != W15C_TRAILER_VERSION {
         fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported W15C trailer version" }
     }
     let flags = take_u8(bytes, mut off)?
-    if flags == 0u8 || (flags & 0xF8u8) != 0u8 {
+    if flags == 0u8 || (flags & 0xF0u8) != 0u8 {
         fail pe_plugin.PluginError.RestoreFailed { reason: "invalid W15C trailer flags" }
     }
     let cam_opt: Option<std.Cow<GameplayCameraStack>> = if (flags & W15C_FLAG_CAMERAS) != 0u8 {
@@ -974,7 +1147,15 @@ priv fn take_w15_trailer(
     } else {
         .None
     }
-    (move cam_opt, move mix_opt, move rec_opt)
+    let vp_opt: Option<std.Cow<VirtualProductionSession>> = if (flags & W15C_FLAG_VP) != 0u8 {
+        let vp_s = VirtualProductionSession.decode_snapshot(bytes, mut off) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+        .Some(std.Cow.new(move vp_s))
+    } else {
+        .None
+    }
+    (move cam_opt, move mix_opt, move rec_opt, move vp_opt)
 }
 
 impl pe_plugin.PluginState for CinemaSimState {
@@ -1027,10 +1208,10 @@ impl pe_plugin.PluginState for CinemaSimState {
             push_u32_le(mut out, s.fired_events[i].frame)
             push_str_bin(mut out, s.fired_events[i].label)
         }
-        // Opt-in W15C trailer omitted completely when all 3 independent CoWs are `.None`
+        // Opt-in W15C trailer omitted completely when all independent CoWs are `.None`
         // so baseline `PECN` v1 snapshots remain 100% byte-identical!
-        if s.has_w15_runtime() {
-            push_w15_trailer(mut out, s.gameplay_cameras, s.anim_mixer, s.take_recorder)
+        if s.has_w15_runtime() || s.has_vp() {
+            push_w15_trailer(mut out, s.gameplay_cameras, s.anim_mixer, s.take_recorder, s.vp)
         }
         out
     }
@@ -1102,12 +1283,14 @@ impl pe_plugin.PluginState for CinemaSimState {
         let cam_opt: Option<std.Cow<GameplayCameraStack>> = .None
         let mix_opt: Option<std.Cow<AnimMixerEvaluator>> = .None
         let rec_opt: Option<std.Cow<TakeRecorder>> = .None
+        let vp_opt: Option<std.Cow<VirtualProductionSession>> = .None
         if off < bytes.len() && match_w15c_magic(bytes, off) {
             off += 4u64
-            let (c_dec, m_dec, r_dec) = take_w15_trailer(bytes, mut off)?
+            let (c_dec, m_dec, r_dec, vp_dec) = take_w15_trailer(bytes, mut off)?
             cam_opt = move c_dec
             mix_opt = move m_dec
             rec_opt = move r_dec
+            vp_opt = move vp_dec
         }
         if off != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECN snapshot" }
@@ -1131,6 +1314,7 @@ impl pe_plugin.PluginState for CinemaSimState {
         s.gameplay_cameras = move cam_opt
         s.anim_mixer = move mix_opt
         s.take_recorder = move rec_opt
+        s.vp = move vp_opt
         s.live_camera_input = .None
         s.camera_follow_entity = .None
         s.last_anim_pose = .None
@@ -1184,13 +1368,13 @@ impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
     }
 
     fn post_physics(_p: CinemaSimPlugin, mut state: CinemaSimState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
-        if !state.active && !state.has_w15_runtime() { return }
+        if !state.active && !state.has_w15_runtime() && !state.has_vp() { return }
         if state.active {
             state.step(ctx.tick, ctx.dt) catch {
                 CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
         }
-        if state.has_w15_live_work() {
+        if state.has_w15_live_work() || state.has_vp_live_work() {
             state.step_w15_tick(ctx.tick, ctx.dt)
         }
     }
@@ -1213,6 +1397,10 @@ impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
             .None => .None
         }
         next.take_recorder = match prev.take_recorder {
+            .Some(cow) => .Some(cow.clone())
+            .None => .None
+        }
+        next.vp = match prev.vp {
             .Some(cow) => .Some(cow.clone())
             .None => .None
         }

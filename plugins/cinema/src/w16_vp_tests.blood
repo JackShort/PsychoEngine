@@ -1235,3 +1235,317 @@ test "w16_audit_livelink_role_mismatch_preserves_subject_metadata" {
     std.test.assert_eq("original blendshape_names preserved", hub.subjects[1u64].blendshape_names.len(), 1u64)
     std.test.assert_eq("original blendshape_names[0]", hub.subjects[1u64].blendshape_names[0u64], "jawOpen")
 }
+
+// ============================================================================
+// Wave W16C-LIVE-WIRING: Live `CinemaSimPlugin` & `WorldPlugin` VP Integration
+// ============================================================================
+
+priv fn w16c_make_llk_cam_packet(subject: str, frame_idx: u32, rate: SmpteFrameRate) -> Vec<u8> fails { CinemaError } {
+    let tc = SmpteTimecode.zero(rate).add_frames(frame_idx.to_i64())
+    let t = frame_idx.to_f64()
+    let cam = LiveLinkCameraData {
+        transform: LiveLinkTransformData {
+            translation: pe_math.DVec3 { x: t * 0.35, y: 1.65 + t * 0.02, z: 6.0 - t * 0.15 }
+            rotation: dquat_from_rotation_y(t * 0.03)
+            scale: pe_math.DVec3.one()
+        }
+        fov_deg: 42.0 - t * 0.25
+        focal_length_mm: 35.0 + t * 0.5
+        aperture: 2.8
+        focus_distance_m: 4.5 + t * 0.1
+        filmback_width_mm: 36.0
+        filmback_height_mm: 20.25
+    }
+    let pkt = LiveLinkPacket {
+        subject_name: subject.clone()
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, tc.to_seconds(), .Camera { data: move cam })
+        skeleton_meta: .None
+        blendshape_names: .None
+    }
+    encode_livelink_packet(pkt)?
+}
+
+priv fn w16c_make_llk_prop_packet(subject: str, frame_idx: u32, rate: SmpteFrameRate) -> Vec<u8> fails { CinemaError } {
+    let tc = SmpteTimecode.zero(rate).add_frames(frame_idx.to_i64())
+    let t = frame_idx.to_f64()
+    let tr = LiveLinkTransformData {
+        translation: pe_math.DVec3 { x: -2.0 + t * 0.2, y: 0.5, z: t * 0.1 }
+        rotation: pe_math.DQuat.identity()
+        scale: pe_math.DVec3.one()
+    }
+    let pkt = LiveLinkPacket {
+        subject_name: subject.clone()
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, tc.to_seconds(), .Transform { data: move tr })
+        skeleton_meta: .None
+        blendshape_names: .None
+    }
+    encode_livelink_packet(pkt)?
+}
+
+priv fn w16c_make_llk_skel_packet(subject: str, frame_idx: u32, rate: SmpteFrameRate) -> Vec<u8> fails { CinemaError } {
+    let tc = SmpteTimecode.zero(rate).add_frames(frame_idx.to_i64())
+    let t = frame_idx.to_f64()
+    let bones = Vec.with_capacity<AnimBoneTransform>(2u64)
+    bones.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one()))
+    bones.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.9 + t * 0.02, z: 0.0 }, dquat_from_rotation_y(t * 0.04), pe_math.DVec3.one()))
+    let bnames = Vec.with_capacity<str>(2u64)
+    bnames.push("root"); bnames.push("spine")
+    let bparents = Vec.with_capacity<i32>(2u64)
+    bparents.push(-1i32); bparents.push(0i32)
+    let pkt = LiveLinkPacket {
+        subject_name: subject.clone()
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, tc.to_seconds(), .Animation { data: LiveLinkAnimationData { bones: move bones } })
+        skeleton_meta: .Some(LiveLinkSkeletonMeta { bone_names: move bnames, bone_parents: move bparents })
+        blendshape_names: .None
+    }
+    encode_livelink_packet(pkt)?
+}
+
+priv fn w16c_report_vp_genlock_ready(mut s: CinemaSimState, frame_idx: u64) {
+    if std.mem.replace(mut s.vp, Option<std.Cow<VirtualProductionSession>>.None) is .Some(vp_in) {
+        let vp_c = move vp_in
+        let vp_own = vp_c.edit()
+        if std.mem.replace(mut vp_own[0u64].genlock, Option<std.Cow<GenlockCluster>>.None) is .Some(g_in) {
+            let g_c = move g_in
+            let g_own = g_c.edit()
+            let t_sec = frame_idx.to_f64() * g_own[0u64].rate.frame_duration_sec()
+            let _ = g_own[0u64].report_node_ready("stage_leader", frame_idx, t_sec)
+            let _ = g_own[0u64].report_node_ready("led_wall_a", frame_idx, t_sec + 0.00001)
+            vp_own[0u64].genlock = .Some(move g_c)
+        }
+        s.vp = .Some(move vp_c)
+    }
+}
+
+test "w16c_live_vp_wiring_dormancy_livelink_take_recorder_and_rollback" {
+    let plugin = CinemaSimPlugin {}
+    let m_info = world.methods_of<SimState, world.NoPlugins, CinemaSimPlugin>(plugin)
+    std.test.assert_eq("WorldPlugin method count strictly 7", m_info.methods.len(), 7u64)
+
+    // 1. Prove strictly 0-alloc O(1) dormancy across 30 ticks when `vp is .None`
+    //    AND byte-identical dormant `PECN` & `PECS` snapshots!
+    let dorm_sim = CinemaSimState.dormant(19u32)
+    let dorm_world = SimState.dormant(19u32)
+    assert !dorm_sim.has_vp() && !dorm_sim.has_vp_live_work()
+    let pecn_dorm0 = pe_plugin.PluginState.snapshot(dorm_sim)
+    let pecs_dorm0 = pe_plugin.PluginState.snapshot(dorm_world)
+    let terrain = world.Terrain.default()
+    let physics = world.Physics.default()
+    let empty_poses = world.Poses.new()
+
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=30u32 {
+        let sctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 19u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(plugin, mut dorm_sim, sctx) catch { _ => { assert false; return } }
+        let wctx = world.PluginTick.at(t, 19u32, -10.0f32)
+        world.WorldPlugin.post_physics(plugin, mut dorm_world, wctx, terrain, world.NoPlugins {}, mut physics, mut empty_poses) catch { _ => { assert false; return } }
+    }
+    let alloc1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs across 30 dormant VP SimPlugin+WorldPlugin ticks", alloc1 - alloc0, 0u64)
+    assert pe_plugin.PluginState.snapshot(dorm_sim) == pecn_dorm0
+    assert pe_plugin.PluginState.snapshot(dorm_world) == pecs_dorm0
+
+    // 2. Live 20-tick `CinemaSimPlugin.post_physics` driving GenlockCluster + MidiRouter + LiveLinkHub + DmxUniverse
+    //    and auto-forwarding real `LLK1` LiveLink camera/transform/skeleton packets into `TakeRecorder`!
+    let live = CinemaSimState.dormant(42u32)
+    let prop_ent = SceneEntity.default_entity("mocap_prop")
+    prop_ent.has_driver = true
+    live.scene.entities.push(move prop_ent)
+    let hero_ent = SceneEntity.default_entity("mocap_hero")
+    hero_ent.has_driver = true
+    live.scene.entities.push(move hero_ent)
+
+    let rate = SmpteFrameRate.Fps60
+    let vp_sess = VirtualProductionSession.dormant()
+    let glk = GenlockCluster.new(rate, SmpteTimecode.zero(rate), GenlockPllConfig.default())
+    assert glk.register_node("stage_leader", .Leader)
+    assert glk.register_node("led_wall_a", .Follower)
+    vp_sess.mount_genlock(move glk)
+
+    let ll_hub = LiveLinkHub.new()
+    ll_hub.default_eval_offset_sec = 0.0
+    vp_sess.mount_livelink(move ll_hub)
+
+    let dmx = DmxUniverse.new(0u8, 0u8, 1u8)
+    assert dmx.set_channel(1u16, 200u8)
+    vp_sess.mount_dmx(move dmx)
+
+    let midi = MidiRouter.new(true)
+    midi.bind("iris", .ControlChange7 { channel: 0u8, controller: 7u8 }, 0.08, 1.4, 16.0, 0.0)
+    midi.ingest_message(.ControlChange { group: 0u8, channel: 0u8, controller: 7u8, value: 127u8, value32: 0u32, is_midi2: false })?
+    vp_sess.mount_midi(move midi)
+
+    live.mount_vp(move vp_sess)
+    live.ensure_take_recorder()
+    if std.mem.replace(mut live.take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+        let tc = move tc_in
+        let own = tc.edit()
+        own[0u64].start("vp_livelink_take", 1u32, [60u32, 1u32], TakeCompressionConfig.default())
+        live.take_recorder = .Some(move tc)
+    }
+
+    let snap_tick10 = Vec.new<u8>()
+    let carried_tick10 = CinemaSimState.dormant(42u32)
+
+    for step in 0u32..20u32 {
+        let tick = 1u32 + step
+        let cam_pkt = w16c_make_llk_cam_packet("vp_cam_a", tick, rate)?
+        let prop_pkt = w16c_make_llk_prop_packet("mocap_prop", tick, rate)?
+        let skel_pkt = w16c_make_llk_skel_packet("mocap_hero", tick, rate)?
+        let arr = tick.to_f64() * rate.frame_duration_sec()
+        assert live.ingest_vp_livelink_packet(cam_pkt.view_of(), arr)?
+        assert live.ingest_vp_livelink_packet(prop_pkt.view_of(), arr)?
+        assert live.ingest_vp_livelink_packet(skel_pkt.view_of(), arr)?
+        w16c_report_vp_genlock_ready(mut live, step.to_u64())
+
+        let sctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(plugin, mut live, sctx) catch { _ => { assert false; return } }
+
+        if tick == 10u32 {
+            snap_tick10 = pe_plugin.PluginState.snapshot(live)
+            let cinfo = pe_plugin.CarryInfo { from_level: "stage_a", to_level: "stage_b", carried_entities: Vec.new<str>() }
+            pe_plugin.SimPlugin.carry(plugin, live, mut carried_tick10, cinfo) catch { _ => { assert false; return } }
+            // Verify independent CoW sharing right after `carry`!
+            match (live.vp, carried_tick10.vp) {
+                (.Some(va), .Some(vb)) => assert va.shares(vb)
+                _ => assert false
+            }
+        }
+    }
+
+    // Verify Genlock advanced 20 frames, MIDI smoothing converged, DMX persisted, and `carried_tick10.vp` remained isolated!
+    if live.vp is .Some(vp_c) {
+        let vpv = vp_c.view()
+        if vpv.genlock is .Some(gc) {
+            std.test.assert_eq("genlock master_frame == 20", gc.view().master_frame, 20u64)
+        } else { assert false }
+        if vpv.midi is .Some(mc) {
+            let .Some(iris_n) = mc.view().get_normalized("iris") else { assert false; return }
+            assert iris_n > 0.95 && iris_n <= 1.0
+        } else { assert false }
+        if vpv.dmx is .Some(dc) {
+            std.test.assert_eq("dmx channel 1 preserved", dc.view().get_channel(1u16), 200u8)
+        } else { assert false }
+    } else { assert false }
+
+    if carried_tick10.vp is .Some(cvp) {
+        if cvp.view().genlock is .Some(cgc) {
+            std.test.assert_eq("carried CoW snapshot stayed at frame 10", cgc.view().master_frame, 10u64)
+        } else { assert false }
+    } else { assert false }
+
+    let live_end_digest = pe_plugin.PluginState.digest(live)
+    let live_vp_digest = match live.vp { .Some(vc) => vc.view().digest(), .None => "" }
+
+    // Finalize TakeRecorder -> validated `pe_cinema.Sequence` JSON!
+    let .Some(take) = live.stop_w15_take() else { assert false; return }
+    std.test.assert_eq("VP LiveLink take recorded 20 ticks", take.total_recorded_ticks, 20u32)
+    std.test.assert_eq("captured 1 LiveLink camera track", take.camera_tracks.len(), 1u64)
+    std.test.assert_eq("camera track id == vp_cam_a", take.camera_tracks[0u64].camera_id, "vp_cam_a")
+    assert take.camera_tracks[0u64].keyframes.len() >= 10u64
+    assert take.actor_tracks.len() >= 1u64
+    std.test.assert_eq("captured 1 LiveLink skeleton track", take.skeleton_tracks.len(), 1u64)
+    std.test.assert_eq("skeleton track actor == mocap_hero", take.skeleton_tracks[0u64].actor_id, "mocap_hero")
+
+    let seq_json = export_cinema_sequence_json(take)
+    let parsed_seq = parse_json_str(seq_json)?
+    let seq = Sequence.from_json(parsed_seq)?
+    std.test.assert_eq("exported VP sequence title", seq.title, "vp_livelink_take")
+    assert seq.shots.len() == 1u64
+    assert seq.shots[0u64].tracks.contains("eye")
+    assert seq.shots[0u64].tracks.contains("rotation")
+    assert seq.shots[0u64].tracks.contains("focalMm")
+    assert seq.shots[0u64].actors.contains("mocap_prop")
+    assert seq.shots[0u64].actors.contains("mocap_hero")
+    seq.validate(live.scene, false)?
+    seq.validate(live.scene, true)?
+
+    // 3. Rollback parity: restore tick-10 `PECN`+`W15C(0x08)` snapshot into a blank `CinemaSimState`,
+    //    replay ticks 11..=20 identically -> bit-exact digest AND Sequence JSON parity!
+    let restored = CinemaSimState.dormant(0u32)
+    restored.scene = live.scene.clone_scene()
+    pe_plugin.PluginState.restore(mut restored, snap_tick10.view_of()) catch { _ => { assert false; return } }
+    assert restored.has_vp() && restored.has_take_recorder()
+    for step in 10u32..20u32 {
+        let tick = 1u32 + step
+        let cam_pkt = w16c_make_llk_cam_packet("vp_cam_a", tick, rate)?
+        let prop_pkt = w16c_make_llk_prop_packet("mocap_prop", tick, rate)?
+        let skel_pkt = w16c_make_llk_skel_packet("mocap_hero", tick, rate)?
+        let arr = tick.to_f64() * rate.frame_duration_sec()
+        assert restored.ingest_vp_livelink_packet(cam_pkt.view_of(), arr)?
+        assert restored.ingest_vp_livelink_packet(prop_pkt.view_of(), arr)?
+        assert restored.ingest_vp_livelink_packet(skel_pkt.view_of(), arr)?
+        w16c_report_vp_genlock_ready(mut restored, step.to_u64())
+        let sctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(plugin, mut restored, sctx) catch { _ => { assert false; return } }
+    }
+    std.test.assert_eq("W15C(0x08) rollback parity PECN digest exact", pe_plugin.PluginState.digest(restored), live_end_digest)
+    let rest_vp_digest = match restored.vp { .Some(vc) => vc.view().digest(), .None => "" }
+    std.test.assert_eq("W15C(0x08) rollback parity VP digest exact", rest_vp_digest, live_vp_digest)
+    let .Some(rest_take) = restored.stop_w15_take() else { assert false; return }
+    std.test.assert_eq("W15C(0x08) rollback parity Sequence JSON bit-exact", export_cinema_sequence_json(rest_take), seq_json)
+
+    // Rollback onto dormant PECN MUST clear `restored.vp` cleanly (zero stale VP state!)
+    pe_plugin.PluginState.restore(mut restored, pecn_dorm0.view_of()) catch { _ => { assert false; return } }
+    assert !restored.has_vp() && !restored.has_w15_runtime()
+    assert pe_plugin.PluginState.snapshot(restored) == pecn_dorm0
+
+    // Adversarial malformed W15C 0x08 VP trailer -> clean RestoreFailed (zero OOM!)
+    let bad_vp_pecn = Vec.with_capacity<u8>(pecn_dorm0.len() + 32u64)
+    for i in 0u64..pecn_dorm0.len() { bad_vp_pecn.push(pecn_dorm0[i]) }
+    for i in 0u64..4u64 { bad_vp_pecn.push(W15C_TRAILER_MAGIC[i]) }
+    // W15C version = 2 LE
+    bad_vp_pecn.push(2u8); bad_vp_pecn.push(0u8); bad_vp_pecn.push(0u8); bad_vp_pecn.push(0u8)
+    bad_vp_pecn.push(0x08u8) // W15C_FLAG_VP
+    for i in 0u64..4u64 { bad_vp_pecn.push(VPS1_SNAP_MAGIC[i]) }
+    bad_vp_pecn.push(VPS1_SNAP_VERSION)
+    bad_vp_pecn.push(0x02u8) // VPS1_FLAG_LIVELINK
+    for i in 0u64..4u64 { bad_vp_pecn.push(LLH1_SNAP_MAGIC[i]) }
+    bad_vp_pecn.push(LLH1_SNAP_VERSION)
+    // default_capacity = 64, eval_offset = 0.0, stale = 0.5, malicious subject_count = 0x7FFFFFFF
+    for _ in 0u64..24u64 { bad_vp_pecn.push(0u8) }
+    bad_vp_pecn.push(0xFFu8); bad_vp_pecn.push(0xFFu8); bad_vp_pecn.push(0xFFu8); bad_vp_pecn.push(0x7Fu8)
+    let bad_res = CinemaSimState.dormant(0u32)
+    let vp_err = false
+    pe_plugin.PluginState.restore(mut bad_res, bad_vp_pecn.view_of()) catch { _ => { vp_err = true } }
+    assert vp_err
+
+    // 4. Verify `world.WorldPlugin.post_physics` (`SimState` / `PECS`) with live VP + LiveLink -> TakeRecorder!
+    let w_state = SimState.dormant(88u32)
+    {
+        let sm_box = w_state.sim.edit()
+        let w_vp = VirtualProductionSession.dormant()
+        let w_ll = LiveLinkHub.new()
+        w_ll.default_eval_offset_sec = 0.0
+        w_vp.mount_livelink(move w_ll)
+        sm_box[0u64].mount_vp(move w_vp)
+        sm_box[0u64].ensure_take_recorder()
+        if std.mem.replace(mut sm_box[0u64].take_recorder, Option<std.Cow<TakeRecorder>>.None) is .Some(tc_in) {
+            let tc = move tc_in
+            let own = tc.edit()
+            own[0u64].start("world_vp_take", 1u32, [60u32, 1u32], TakeCompressionConfig.default())
+            sm_box[0u64].take_recorder = .Some(move tc)
+        }
+    }
+    let w_poses = world.Poses.new()
+    for step in 0u32..10u32 {
+        let tick = 1u32 + step
+        let cam_pkt = w16c_make_llk_cam_packet("world_vp_cam", tick, rate)?
+        let arr = tick.to_f64() * rate.frame_duration_sec()
+        {
+            let sm_box = w_state.sim.edit()
+            assert sm_box[0u64].ingest_vp_livelink_packet(cam_pkt.view_of(), arr)?
+        }
+        let wctx = world.PluginTick.at(tick, 88u32, -10.0f32)
+        world.WorldPlugin.post_physics(plugin, mut w_state, wctx, terrain, world.NoPlugins {}, mut physics, mut w_poses) catch { _ => { assert false; return } }
+    }
+    let pecs_vp = pe_plugin.PluginState.snapshot(w_state)
+    let w_restored = SimState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut w_restored, pecs_vp.view_of()) catch { _ => { assert false; return } }
+    std.test.assert_eq("PECS+W15C(0x08) roundtrip digest exact", pe_plugin.PluginState.digest(w_restored), pe_plugin.PluginState.digest(w_state))
+    let sm_done = w_restored.sim.edit()
+    let .Some(w_take) = sm_done[0u64].stop_w15_take() else { assert false; return }
+    std.test.assert_eq("WorldPlugin VP recorded 10 ticks", w_take.total_recorded_ticks, 10u32)
+    std.test.assert_eq("WorldPlugin VP captured LiveLink camera", w_take.camera_tracks.len(), 1u64)
+    std.test.assert_eq("WorldPlugin VP camera id", w_take.camera_tracks[0u64].camera_id, "world_vp_cam")
+}

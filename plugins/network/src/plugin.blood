@@ -21,6 +21,8 @@ pub struct NetworkPluginState {
     pub slab: TickSlab
     pub pacer: RatePacer
     pub services: LocalGameServices
+    /// Opt-in Wave W16-1 EOS-equivalent Online Subsystem slot (independent CoW; `.None` = O(1) dormant, 0 bytes).
+    pub online: OnlineSubsystemSlot = OnlineSubsystemSlot.dormant()
 }
 
 pub fn NetworkPluginState.dormant(seed: u32) -> NetworkPluginState {
@@ -34,6 +36,7 @@ pub fn NetworkPluginState.dormant(seed: u32) -> NetworkPluginState {
         slab: TickSlab.new()
         pacer: RatePacer.new(65536.0f32, 8192.0f32, 1_048_576.0f32)
         services: LocalGameServices.new()
+        online: OnlineSubsystemSlot.dormant()
     }
 }
 
@@ -56,10 +59,38 @@ pub fn NetworkPluginState.active_with_world(seed: u32, mode: ReplicationMode, mo
         slab: move slab
         pacer: RatePacer.new(65536.0f32, 8192.0f32, 1_048_576.0f32)
         services: LocalGameServices.new()
+        online: OnlineSubsystemSlot.dormant()
     }
 }
 
+/// Returns `true` iff the opt-in Online Subsystem CoW is mounted.
+@inline
+@deterministic
+pub fn NetworkPluginState.has_online(s: NetworkPluginState) -> bool {
+    !s.online.is_dormant()
+}
+
+/// Mounts an initialized `OnlineSubsystemState` into `s.online`.
+@deterministic
+pub fn NetworkPluginState.mount_online(mut s: NetworkPluginState, move st: OnlineSubsystemState) {
+    s.online.mount(move st)
+}
+
+/// Unmounts `s.online`, returning to strictly O(1) zero-cost dormancy.
+@deterministic
+pub fn NetworkPluginState.unmount_online(mut s: NetworkPluginState) {
+    s.online.unmount()
+}
+
+/// O(1)-dormant matchmaking tick helper forwarding into `s.online.step_matchmaking_if_active(now_ms)`.
+@deterministic
+pub fn NetworkPluginState.step_online_matchmaking(mut s: NetworkPluginState, now_ms: u64) -> Vec<MatchAssignment> {
+    s.online.step_matchmaking_if_active(now_ms)
+}
+
 /// Canonical deterministic `b"PENT"` v1 binary snapshot & restore for checkpoints and BLAKE3 replay.
+/// Preserves 100% byte-identical baseline `PENT` snapshots when `s.online.is_dormant()`; appends
+/// opt-in bounds-checked `W16O` v1 trailer ONLY when `s.online` is mounted.
 impl pe_plugin.PluginState for NetworkPluginState {
     fn snapshot(s: NetworkPluginState) -> Vec<u8> {
         let out = Vec.with_capacity<u8>(128u64)
@@ -76,6 +107,9 @@ impl pe_plugin.PluginState for NetworkPluginState {
         push_f32_le(mut out, s.pacer.srtt_ms)
         let wbytes = s.world.snapshot_bytes()
         write_len_bytes(mut out, wbytes.view_of())
+        if !s.online.is_dormant() {
+            s.online.encode_trailer(mut out)
+        }
         out
     }
 
@@ -106,8 +140,21 @@ impl pe_plugin.PluginState for NetworkPluginState {
         let wraw = read_len_bytes(bytes, mut pos, 16u64 * 1024u64 * 1024u64) catch {
             _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated world snapshot" }
         }
-        if pos != bytes.len() {
-            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PENT snapshot" }
+        let online_slot = OnlineSubsystemSlot.dormant()
+        if pos < bytes.len() {
+            if pos + 5u64 <= bytes.len()
+                && bytes[pos] == W16O_TRAILER_MAGIC[0u64]
+                && bytes[pos + 1u64] == W16O_TRAILER_MAGIC[1u64]
+                && bytes[pos + 2u64] == W16O_TRAILER_MAGIC[2u64]
+                && bytes[pos + 3u64] == W16O_TRAILER_MAGIC[3u64]
+            {
+                online_slot = OnlineSubsystemSlot.decode_trailer(bytes, mut pos) catch {
+                    e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message }
+                }
+            }
+            if pos != bytes.len() {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PENT snapshot" }
+            }
         }
 
         // Decode embedded PESW world snapshot
@@ -133,6 +180,7 @@ impl pe_plugin.PluginState for NetworkPluginState {
         s.slab = move slab
         s.pacer.bytes_per_sec = bps
         s.pacer.srtt_ms = srtt
+        s.online = move online_slot
     }
 }
 
@@ -250,6 +298,7 @@ impl pe_plugin.SimPlugin<NetworkPluginState> for NetworkSimPlugin {
         }
         let active: bool = true
         let mode = ReplicationMode.Projected
+        let online_cfg: Option<std.json.Value> = .None
         match parsed {
             .Object { keys, values } => {
                 for i in 0u64..keys.len() {
@@ -261,15 +310,29 @@ impl pe_plugin.SimPlugin<NetworkPluginState> for NetworkSimPlugin {
                             else if value == "projected" { mode = .Projected }
                             else { fail pe_plugin.PluginError.ValidationFailed { reason: "mode must be lockstep or projected" } }
                         }
+                    } else if keys[i] == "online" {
+                        if values[i] is .Object { .. } {
+                            online_cfg = .Some(values[i].clone())
+                        } else if !(values[i] is .Null) {
+                            fail pe_plugin.PluginError.ValidationFailed { reason: "online config must be an object or null" }
+                        }
                     }
                 }
             }
             _ => fail pe_plugin.PluginError.ValidationFailed { reason: "network config must be an object" }
         }
-        if !active {
-            return NetworkPluginState.dormant(seed)
+        let out = if active {
+            NetworkPluginState.active_with_world(seed, mode, SimWorld.new(seed, MAX_TICKS))
+        } else {
+            NetworkPluginState.dormant(seed)
         }
-        NetworkPluginState.active_with_world(seed, mode, SimWorld.new(seed, MAX_TICKS))
+        if online_cfg is .Some(ov) {
+            let st = online_state_from_config_json(ov, seed) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            out.mount_online(move st)
+        }
+        out
     }
 
     fn post_physics(_p: NetworkSimPlugin, mut state: NetworkPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
@@ -287,6 +350,10 @@ impl pe_plugin.SimPlugin<NetworkPluginState> for NetworkSimPlugin {
         mut next: NetworkPluginState,
         info: pe_plugin.CarryInfo,
     ) fails { pe_plugin.PluginError } {
+        // Carry opt-in OnlineSubsystemSlot cleanly via O(1) std.Cow refcount bump (0 allocs when dormant).
+        if !prev.online.is_dormant() {
+            next.online = prev.online.cow_clone()
+        }
         if !prev.active || !next.active { return }
         // Carry listed entities across level transitions preserving deterministic state
         for i in 0u64..info.carried_entities.len() {
@@ -302,13 +369,18 @@ impl pe_plugin.SimPlugin<NetworkPluginState> for NetworkSimPlugin {
     }
 
     fn shift_frame(_p: NetworkSimPlugin, mut state: NetworkPluginState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
-        if !state.active { return }
-        // `std.WorldCoord.shift_frame(x, d)` subtracts `d` from every `WorldPos`;
-        // negate `delta` so all world-space positions shift by `+delta` uniformly.
-        let neg_delta = std.WorldPos { x: -delta.x.to_f64(), y: -delta.y.to_f64(), z: -delta.z.to_f64() }
-        std.WorldCoord.shift_frame(mut state.world_anchor, neg_delta)
-        state.world.shift_frame(delta)
-        state.slab.shift_frame(delta)
+        if !state.active && state.online.is_dormant() { return }
+        if state.active {
+            // `std.WorldCoord.shift_frame(x, d)` subtracts `d` from every `WorldPos`;
+            // negate `delta` so all world-space positions shift by `+delta` uniformly.
+            let neg_delta = std.WorldPos { x: -delta.x.to_f64(), y: -delta.y.to_f64(), z: -delta.z.to_f64() }
+            std.WorldCoord.shift_frame(mut state.world_anchor, neg_delta)
+            state.world.shift_frame(delta)
+            state.slab.shift_frame(delta)
+        }
+        if !state.online.is_dormant() {
+            state.online.shift_frame(delta)
+        }
     }
 }
 

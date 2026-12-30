@@ -1378,3 +1378,368 @@ priv fn mk_u32_vec(xs: [u32]) -> Vec<u32> {
     for i in 0u64..xs.len() { out.push(xs[i]) }
     out
 }
+
+priv fn w16c_run_author_cmd(
+    plugin: NetworkAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    mut records: pe_codec.SortedMap<str>,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_w16c")
+    for _ in 0u64..32u64 {
+        let step = try pe_plugin.dispatch_author_command<NetworkAuthorPlugin>(plugin, reg, mut ctx, cmd, args_json)
+        match move step {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let c = ctx.changed[ci]
+                    match c.text {
+                        .Some(txt) => { let _ = records.insert(c.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(c.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without open ask" }
+                }
+                let ans = match ask {
+                    .Record { path } => match records.get_view(path) {
+                        .Some(txt) => pe_plugin.Answer.Text { text: txt.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "author command exceeded ask budget" }
+}
+
+priv fn w16c_enqueue_and_flush(
+    plugin: NetworkAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    mut records: pe_codec.SortedMap<str>,
+    space: str,
+    op_id: str,
+    change_json: str,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let enq_args = "{\"space\":${json_str_lit(space)},\"operation\":${json_str_lit(op_id)},\"change\":${change_json},\"requestKey\":\"req_${op_id}_enq\"}"
+    let enq_out = w16c_run_author_cmd(plugin, reg, mut records, "network.enqueue", enq_args)?
+    let enq_v = std.json.Value.parse(enq_out) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed enqueue response" }
+    }
+    assert json_str_field(enq_v, "status") == .Some("pending")
+
+    let fl_args = "{\"space\":${json_str_lit(space)},\"operation\":${json_str_lit(op_id)},\"requestKey\":\"req_${op_id}_fl\"}"
+    let fl_out = w16c_run_author_cmd(plugin, reg, mut records, "network.flush", fl_args)?
+    std.json.Value.parse(fl_out) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed flush response" }
+    }
+}
+
+// ============================================================================
+// Wave W16C-LIVE-WIRING: End-to-End Runtime, PENT+W16O, CoW Rollback & Author Dispatch
+// ============================================================================
+
+test "w16c_live_online_wiring_dormancy_pent_author_dispatch_and_cow_rollback" {
+    let sim = NetworkSimPlugin {}
+
+    // 1. Prove strictly O(1) 0-alloc dormancy across 30 ticks + byte-identical dormant PENT snapshot
+    let dorm = NetworkPluginState.dormant(77u32)
+    assert !dorm.has_online() && dorm.online.is_dormant()
+    let dorm_snap0 = pe_plugin.PluginState.snapshot(dorm)
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=30u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 77u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut dorm, ctx) catch { _ => { assert false; return } }
+        let matched = dorm.step_online_matchmaking(t.to_u64() * 16u64)
+        assert matched.is_empty()
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 - alloc0 == 0u64
+    let dorm_snap1 = pe_plugin.PluginState.snapshot(dorm)
+    assert bytes_eq(dorm_snap0.view_of(), dorm_snap1.view_of())
+    // Verify no W16O trailer magic appears in dormant PENT snapshot
+    assert dorm_snap0.len() >= 47u64
+    let has_w16o = false
+    if dorm_snap0.len() >= 4u64 {
+        for i in 0u64..(dorm_snap0.len() - 3u64) {
+            if dorm_snap0[i] == W16O_TRAILER_MAGIC[0u64]
+                && dorm_snap0[i + 1u64] == W16O_TRAILER_MAGIC[1u64]
+                && dorm_snap0[i + 2u64] == W16O_TRAILER_MAGIC[2u64]
+                && dorm_snap0[i + 3u64] == W16O_TRAILER_MAGIC[3u64]
+            {
+                has_w16o = true
+            }
+        }
+    }
+    assert !has_w16o
+
+    // 2. Mount OnlineSubsystemState onto NetworkPluginState via SimPlugin.init config, populate all domains,
+    //    verify lossless PENT+W16O snapshot/restore, stale-state clearing on rollback to dormant,
+    //    adversarial W16O trailer rejection, floating-origin shift, and O(1) CoW carry isolation!
+    let live = pe_plugin.SimPlugin.init(
+        sim, 101u32,
+        "{\"active\":true,\"mode\":\"projected\",\"online\":{\"seed\":101,\"issuer\":\"https://auth.pe.dev\",\"audience\":\"pe-live\",\"signingSecret\":\"w16c-live-secret-key-01\",\"teamCount\":2,\"teamSize\":1}}",
+    ) catch { _ => { assert false; return } }
+    assert live.active && live.has_online()
+
+    let _ = live.online.with_mut(|mut st: OnlineSubsystemState| {
+        let steam = AccountId.new(.Steam, "76561198160000001") catch { _ => return }
+        let puid = st.identity.register_or_get(steam, "Commander", 1000u64) catch { _ => return }
+        let _ = try st.social.set_presence(RichPresence.new(puid, .InLobby, "Staging", 1100u64))
+        let _ = try st.stats.define_stat(StatDefinition { stat_id: "score", aggregation: .Sum, default_value: 0i64, min_bound: 0i64, max_bound: 100_000i64 })
+        let _ = try st.stats.ingest_stat(puid, "score", 250i64, 1200u64)
+        let sl = CloudSaveSlot.new("main", 1u64, 0u64, .None, "pc", 1300u64, 100u64, mk_bytes(b"save-v1")) catch { _ => return }
+        let _ = try st.cloud_saves.put_slot(puid, move sl)
+        let _ = st.anti_cheat.validate_kinematic(puid, [10.0, 0.0, 20.0], 1400u64, 30u32)
+        let _ = try st.entitlements.grant("tx_live_1", puid, "pass_s1", .Durable, 1u64, 1500u64)
+    })
+
+    // Lossless PENT+W16O snapshot & restore roundtrip
+    let live_snap = pe_plugin.PluginState.snapshot(live)
+    assert live_snap.len() > dorm_snap0.len()
+    let restored = NetworkPluginState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut restored, live_snap.view_of()) catch { _ => { assert false; return } }
+    assert restored.has_online()
+    assert restored.online == live.online
+    assert restored.online.digest_if_active() == live.online.digest_if_active()
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(live)
+
+    // Rollback to dormant PENT snapshot MUST clear `restored.online` cleanly (zero stale state!)
+    pe_plugin.PluginState.restore(mut restored, dorm_snap0.view_of()) catch { _ => { assert false; return } }
+    assert !restored.has_online() && restored.online.is_dormant()
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(dorm)
+
+    // Adversarial truncated / OOM W16O trailer MUST fail cleanly with RestoreFailed!
+    let bad_pent = Vec.with_capacity<u8>(dorm_snap0.len() + 32u64)
+    push_bytes(mut bad_pent, dorm_snap0.view_of())
+    push_bytes(mut bad_pent, W16O_TRAILER_MAGIC)
+    bad_pent.push(W16O_TRAILER_VERSION)
+    push_u32_le(mut bad_pent, 1u32) // seed
+    push_u64_le(mut bad_pent, 1u64) // next_seq
+    push_u32_le(mut bad_pent, 0x7FFF_FFFFu32) // malicious profile count!
+    let bad_target = NetworkPluginState.dormant(0u32)
+    let bad_failed = false
+    pe_plugin.PluginState.restore(mut bad_target, bad_pent.view_of()) catch { _ => { bad_failed = true } }
+    assert bad_failed
+
+    // Floating-origin shift rebases tracked anti-cheat position cleanly (zero false teleport flag!)
+    let shift_snap_state = NetworkPluginState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut shift_snap_state, live_snap.view_of()) catch { _ => { assert false; return } }
+    pe_plugin.SimPlugin.shift_frame(sim, mut shift_snap_state, pe_math.Vec3 { x: -1000.0f32, y: 0.0f32, z: -2000.0f32 }) catch { _ => { assert false; return } }
+    let shifted_flag = shift_snap_state.online.with_mut(|mut st: OnlineSubsystemState| -> bool {
+        let steam = AccountId.new(.Steam, "76561198160000001") catch { _ => return true }
+        let .Some(puid) = st.identity.resolve_puid(steam) else { return true }
+        // Player moves 1 m in the shifted frame -> [-989, 0, -1980] must NOT trigger teleport!
+        st.anti_cheat.validate_kinematic(puid, [-989.0, 0.0, -1980.0], 1900u64, 30u32) is .Some(_)
+    })
+    assert shifted_flag == .Some(false)
+
+    // Independent `std.Cow` rollback isolation via `NetworkSimPlugin.carry`
+    let carried = NetworkPluginState.active_with_world(101u32, .Projected, SimWorld.new(101u32, MAX_TICKS))
+    let cinfo = pe_plugin.CarryInfo { from_level: "lvl_a", to_level: "lvl_b", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, live, mut carried, cinfo) catch { _ => { assert false; return } }
+    assert OnlineSubsystemSlot.shares(live.online, carried.online)
+    let live_dig_before = live.online.digest_if_active()
+    // Mutate `carried.online`: must detach CoW without mutating `live.online`!
+    let _ = carried.online.with_mut(|mut st: OnlineSubsystemState| {
+        let _ = try st.social.block_user("puid_a", "puid_evil")
+    })
+    assert !OnlineSubsystemSlot.shares(live.online, carried.online)
+    assert live.online.digest_if_active() == live_dig_before
+    assert carried.online.digest_if_active() != live_dig_before
+
+    // 3. Live `NetworkAuthorPlugin` dispatch keeping EXACT 27 commands & 2 schemas:
+    //    identity -> JWT -> social -> Glicko-2 matchmaking -> cloud-save conflict -> anti-cheat -> entitlements!
+    let author = NetworkAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(author, mut reg) catch { _ => { assert false; return } }
+    pe_plugin.AuthorPlugin.register_schemas(author, mut sreg) catch { _ => { assert false; return } }
+    assert reg.len() == 27u64
+    assert sreg.len() == 2u64
+
+    let records = pe_codec.SortedMap.new<str>()
+    let sp = "eos_live"
+
+    // Dormant online.summary query returns mounted=false before init
+    let sum0_txt = w16c_run_author_cmd(author, reg, mut records, "network.services", "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.summary\"}}") catch { _ => { assert false; return } }
+    assert sum0_txt.contains("\"mounted\":false")
+
+    // Step 3a: Initialize Online Subsystem for space `eos_live`
+    let init_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_init",
+        "{\"kind\":\"online.init\",\"seed\":7,\"issuer\":\"https://auth.pe.dev\",\"audience\":\"pe-live\",\"signingSecret\":\"w16c-author-secret-key-2026\",\"teamCount\":2,\"teamSize\":1,\"baseSkillWindow\":300,\"baseMaxPingMs\":80}",
+    ) catch { _ => { assert false; return } }
+    assert json_str_field(init_r, "status") == .Some("committed")
+
+    // Step 3b: Identity register + cross-play link + HS256 JWT mint & verify (+ replay block!)
+    let id_a = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_reg_a",
+        "{\"kind\":\"online.identity.register\",\"platform\":\"steam\",\"externalId\":\"76561198001\",\"displayName\":\"Alice\",\"nowMs\":1000}",
+    ) catch { _ => { assert false; return } }
+    let puid_a = match id_a.get_view("result") {
+        .Some(rv) => json_str_field(rv, "puid").unwrap_or("")
+        .None => ""
+    }
+    assert !puid_a.is_empty()
+
+    let id_b = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_reg_b",
+        "{\"kind\":\"online.identity.register\",\"platform\":\"epic\",\"externalId\":\"epic_bob_01\",\"displayName\":\"Bob\",\"nowMs\":1001}",
+    ) catch { _ => { assert false; return } }
+    let puid_b = match id_b.get_view("result") {
+        .Some(rv) => json_str_field(rv, "puid").unwrap_or("")
+        .None => ""
+    }
+    assert !puid_b.is_empty() && puid_b != puid_a
+
+    let lnk_a = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_link_a",
+        "{\"kind\":\"online.identity.link\",\"puid\":${json_str_lit(puid_a)},\"platform\":\"playstation\",\"externalId\":\"psn_alice\",\"nowMs\":1002}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(lnk_a).contains("\"linkedCount\":2")
+
+    let mint_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_mint",
+        "{\"kind\":\"online.jwt.mint\",\"puid\":${json_str_lit(puid_a)},\"platform\":\"steam\",\"externalId\":\"76561198001\",\"jti\":\"jti-live-01\",\"iatMs\":10000,\"expMs\":50000,\"scopes\":\"play matchmaking cloud_save:read cloud_save:write entitlements:read\"}",
+    ) catch { _ => { assert false; return } }
+    let jwt_tok = match mint_r.get_view("result") {
+        .Some(rv) => json_str_field(rv, "jwt").unwrap_or("")
+        .None => ""
+    }
+    assert !jwt_tok.is_empty()
+
+    let ver_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_ver1",
+        "{\"kind\":\"online.jwt.verify\",\"jwt\":${json_str_lit(jwt_tok)},\"nowMs\":20000,\"checkReplay\":true,\"requiredScopes\":\"play matchmaking\"}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ver_r).contains("\"valid\":true")
+    // Replaying exact same JWT with `checkReplay: true` MUST fail!
+    let replay_res = try w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_jwt_replay",
+        "{\"kind\":\"online.jwt.verify\",\"jwt\":${json_str_lit(jwt_tok)},\"nowMs\":20001,\"checkReplay\":true}",
+    )
+    assert replay_res.is_err()
+
+    // Step 3c: Social friends + rich presence
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_inv",
+        "{\"kind\":\"online.social.invite\",\"fromPuid\":${json_str_lit(puid_a)},\"toPuid\":${json_str_lit(puid_b)},\"nowMs\":21000}",
+    ) catch { _ => { assert false; return } }
+    let soc_acc = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_acc",
+        "{\"kind\":\"online.social.accept\",\"acceptorPuid\":${json_str_lit(puid_b)},\"fromPuid\":${json_str_lit(puid_a)}}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(soc_acc).contains("\"areFriends\":true")
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_soc_pres",
+        "{\"kind\":\"online.social.presence\",\"puid\":${json_str_lit(puid_a)},\"status\":\"in_lobby\",\"activity\":\"Ranked 1v1\",\"lobbyId\":\"lob_1\",\"joinable\":true,\"friendsOnly\":true,\"partySize\":1,\"partyMax\":2,\"nowMs\":22000}",
+    ) catch { _ => { assert false; return } }
+    let soc_q = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.social\",\"puid\":${json_str_lit(puid_b)},\"canJoinTarget\":${json_str_lit(puid_a)}}}",
+    ) catch { _ => { assert false; return } }
+    assert soc_q.contains("\"canJoinTarget\":true")
+
+    // Step 3d: Glicko-2 matchmaking enqueue -> tick -> Glicko-2 post-match update
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_a",
+        "{\"kind\":\"online.matchmaking.enqueue\",\"ticketId\":\"tk_a\",\"members\":[{\"puid\":${json_str_lit(puid_a)},\"rating\":1500,\"rd\":200,\"volatility\":0.06,\"pings\":{\"us-east\":25}}],\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_b",
+        "{\"kind\":\"online.matchmaking.enqueue\",\"ticketId\":\"tk_b\",\"members\":[{\"puid\":${json_str_lit(puid_b)},\"rating\":1540,\"rd\":120,\"volatility\":0.06,\"pings\":{\"us-east\":30}}],\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let mm_tick = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_tick",
+        "{\"kind\":\"online.matchmaking.tick\",\"nowMs\":30000}",
+    ) catch { _ => { assert false; return } }
+    let mm_tick_s = std.json.encode<std.json.Value>(mm_tick)
+    assert mm_tick_s.contains("\"matchCount\":1") && mm_tick_s.contains("\"regionId\":\"us-east\"") && mm_tick_s.contains("\"partySplits\":0")
+
+    let glk_r = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_mm_glicko2",
+        "{\"kind\":\"online.matchmaking.glicko2\",\"rating\":1500,\"rd\":200,\"volatility\":0.06,\"tau\":0.5,\"outcomes\":[{\"opponentRating\":1400,\"opponentRd\":30,\"score\":1.0},{\"opponentRating\":1550,\"opponentRd\":100,\"score\":0.0},{\"opponentRating\":1700,\"opponentRd\":300,\"score\":0.0}]}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(glk_r).contains("\"matchesPlayed\":3")
+
+    // Step 3e: 3-way cloud-save conflict detection & resolution (`keepHigherProgress`)
+    let cs1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_1",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":1,\"baseRevision\":0,\"deviceId\":\"pc\",\"timestampMs\":40000,\"progressScore\":100,\"payload\":\"chapter-1\"}",
+    ) catch { _ => { assert false; return } }
+    let sha1 = match cs1.get_view("result") {
+        .Some(rv) => json_str_field(rv, "contentSha256").unwrap_or("")
+        .None => ""
+    }
+    assert sha1.len() == 64u64
+    let _ = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_2",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":2,\"baseRevision\":1,\"baseContentSha256\":${json_str_lit(sha1)},\"deviceId\":\"pc\",\"timestampMs\":41000,\"progressScore\":250,\"payload\":\"chapter-2-pc\"}",
+    ) catch { _ => { assert false; return } }
+    // Divergent offline deck edit based on rev=1 with higher progressScore=600 -> triggers Conflict, resolved cleanly!
+    let cs_conf = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_cs_3",
+        "{\"kind\":\"online.cloud_save.sync\",\"puid\":${json_str_lit(puid_a)},\"slot\":\"campaign\",\"revision\":2,\"baseRevision\":1,\"baseContentSha256\":${json_str_lit(sha1)},\"deviceId\":\"deck\",\"timestampMs\":42000,\"progressScore\":600,\"payload\":\"chapter-5-deck\",\"policy\":\"keepHigherProgress\"}",
+    ) catch { _ => { assert false; return } }
+    let cs_conf_s = std.json.encode<std.json.Value>(cs_conf)
+    assert cs_conf_s.contains("\"syncKind\":\"conflict\"")
+    assert cs_conf_s.contains("\"policyApplied\":\"keepHigherProgress\"")
+    assert cs_conf_s.contains("\"payload\":\"chapter-5-deck\"")
+    assert cs_conf_s.contains("\"revision\":3")
+
+    // Step 3f: Anti-cheat kinematic & economy validation
+    let ac1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_k1",
+        "{\"kind\":\"online.anticheat.kinematic\",\"puid\":${json_str_lit(puid_a)},\"pos\":[0,0,0],\"nowMs\":50000,\"rttMs\":40}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ac1).contains("\"flagged\":false")
+    let ac2 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_k2",
+        "{\"kind\":\"online.anticheat.kinematic\",\"puid\":${json_str_lit(puid_a)},\"pos\":[500,0,0],\"nowMs\":50100,\"rttMs\":40}",
+    ) catch { _ => { assert false; return } }
+    let ac2_s = std.json.encode<std.json.Value>(ac2)
+    assert ac2_s.contains("\"flagged\":true") && ac2_s.contains("\"flagKind\":\"teleport\"")
+    let ac3 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ac_e1",
+        "{\"kind\":\"online.anticheat.economy\",\"puid\":${json_str_lit(puid_a)},\"balance\":100,\"delta\":9999999,\"allowSpend\":false,\"nowMs\":50200}",
+    ) catch { _ => { assert false; return } }
+    let ac3_s = std.json.encode<std.json.Value>(ac3)
+    assert ac3_s.contains("\"flagged\":true") && ac3_s.contains("\"flagKind\":\"economy_overflow\"") && ac3_s.contains("\"kickRecommended\":true")
+
+    // Step 3g: Entitlements grant + idempotent replay + consume + chain audit query
+    let ent_g1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_g1",
+        "{\"kind\":\"online.entitlements.grant\",\"txId\":\"tx_gems_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"entitlementKind\":\"consumable\",\"quantity\":500,\"nowMs\":60000}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ent_g1).contains("\"newQuantity\":500")
+    let ent_g1_rep = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_g1_dup",
+        "{\"kind\":\"online.entitlements.grant\",\"txId\":\"tx_gems_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"entitlementKind\":\"consumable\",\"quantity\":500,\"nowMs\":60001}",
+    ) catch { _ => { assert false; return } }
+    let rep_s = std.json.encode<std.json.Value>(ent_g1_rep)
+    assert rep_s.contains("\"idempotentReplay\":true") && rep_s.contains("\"newQuantity\":500")
+    let ent_c1 = w16c_enqueue_and_flush(
+        author, reg, mut records, sp, "op_ent_c1",
+        "{\"kind\":\"online.entitlements.consume\",\"txId\":\"tx_gems_spend_1\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\",\"quantity\":150,\"nowMs\":60002}",
+    ) catch { _ => { assert false; return } }
+    assert std.json.encode<std.json.Value>(ent_c1).contains("\"newQuantity\":350")
+
+    // Final read-only queries via `network.services` verifying persisted state
+    let ent_q = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.entitlements\",\"puid\":${json_str_lit(puid_a)},\"itemId\":\"gems\"}}",
+    ) catch { _ => { assert false; return } }
+    assert ent_q.contains("\"balance\":350") && ent_q.contains("\"chainValid\":true")
+    let sum1_txt = w16c_run_author_cmd(
+        author, reg, mut records, "network.services",
+        "{\"space\":\"${sp}\",\"query\":{\"kind\":\"online.summary\"}}",
+    ) catch { _ => { assert false; return } }
+    assert sum1_txt.contains("\"mounted\":true") && sum1_txt.contains("\"profiles\":2") && sum1_txt.contains("\"ledgerEntries\":2")
+}

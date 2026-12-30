@@ -2165,3 +2165,358 @@ pub fn VirtualProductionSession.digest(s: VirtualProductionSession) -> str {
     } else { buf.push(0u8) }
     pe_codec.digest(buf.view_of())
 }
+
+/// Strictly O(1) read-only check: `true` iff `genlock` or `midi` requires per-tick state stepping.
+@deterministic
+@inline
+pub fn VirtualProductionSession.has_tick_step_work(s: VirtualProductionSession) -> bool {
+    if s.genlock is .Some(g) {
+        if !g.view().is_dormant() { return true }
+    }
+    if s.midi is .Some(m) {
+        if !m.view().is_dormant() { return true }
+    }
+    false
+}
+
+/// Strictly O(1) read-only check: `true` iff `livelink` is mounted and has buffered subjects.
+@deterministic
+@inline
+pub fn VirtualProductionSession.has_active_livelink(s: VirtualProductionSession) -> bool {
+    if s.livelink is .Some(l) {
+        return !l.view().is_dormant()
+    }
+    false
+}
+
+/// Returns the deterministic evaluation clock seconds for this VP session:
+/// prefers active `GenlockCluster.current_timecode().to_seconds()`, then `MidiRouter.last_mtc`, else `fallback_sec`.
+@deterministic
+pub fn VirtualProductionSession.eval_clock_sec(s: VirtualProductionSession, fallback_sec: f64) -> f64 {
+    if s.genlock is .Some(g) {
+        let gv = g.view()
+        if !gv.is_dormant() {
+            return gv.current_timecode().to_seconds()
+        }
+    }
+    if s.midi is .Some(m) {
+        let mv = m.view()
+        if mv.last_mtc is .Some(tc) {
+            return tc.to_seconds()
+        }
+    }
+    fallback_sec
+}
+
+/// Deterministically advances active mounted `GenlockCluster` barrier and `MidiRouter` smoothing.
+/// Strictly O(1) zero-alloc when dormant; never detaches `livelink` or `dmx` CoWs!
+@deterministic
+pub fn VirtualProductionSession.step_live_tick(mut s: VirtualProductionSession, dt_sec: f64) {
+    if !s.has_tick_step_work() { return }
+    if s.genlock is .Some(_) {
+        let step_g = match s.genlock {
+            .Some(g) => !g.view().is_dormant()
+            .None => false
+        }
+        if step_g {
+            if std.mem.replace(mut s.genlock, Option<std.Cow<GenlockCluster>>.None) is .Some(g_in) {
+                let g = move g_in
+                let own = g.edit()
+                let _ = own[0u64].try_advance_barrier()
+                s.genlock = .Some(move g)
+            }
+        }
+    }
+    if s.midi is .Some(_) {
+        let step_m = match s.midi {
+            .Some(m) => !m.view().is_dormant()
+            .None => false
+        }
+        if step_m {
+            if std.mem.replace(mut s.midi, Option<std.Cow<MidiRouter>>.None) is .Some(m_in) {
+                let m = move m_in
+                let own = m.edit()
+                own[0u64].step_smoothing(dt_sec)
+                s.midi = .Some(move m)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Lossless Bounds-Checked Binary Snapshot / Restore (`DMX1`, `MDR1`, `VPS1`)
+// ============================================================================
+
+pub const DMX1_SNAP_MAGIC: [u8; 4] = [68u8, 77u8, 88u8, 49u8] // "DMX1"
+pub const MDR1_SNAP_MAGIC: [u8; 4] = [77u8, 68u8, 82u8, 49u8] // "MDR1"
+pub const VPS1_SNAP_MAGIC: [u8; 4] = [86u8, 80u8, 83u8, 49u8] // "VPS1"
+pub const VPS1_SNAP_VERSION: u8 = 1u8
+priv const VPS1_FLAG_GENLOCK: u8 = 0x01u8
+priv const VPS1_FLAG_LIVELINK: u8 = 0x02u8
+priv const VPS1_FLAG_DMX: u8 = 0x04u8
+priv const VPS1_FLAG_MIDI: u8 = 0x08u8
+priv const MDR1_MAX_BINDINGS: u64 = 4096u64
+priv const MDR1_MAX_TARGET_ID: u64 = 256u64
+
+@deterministic
+priv fn vp_get_u8_snap(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("VP snapshot truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+@deterministic
+priv fn vp_get_bool_snap(bs: [u8], mut off: u64) -> bool fails { CinemaError } {
+    let b = vp_get_u8_snap(bs, mut off)?
+    if b > 1u8 { fail cin_err("VP snapshot invalid bool byte") }
+    b != 0u8
+}
+
+@deterministic
+priv fn vp_get_finite_f64_be(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    let v = std.f64.from_bits(vp_get_u64_be(bs, mut off)?)
+    if !std.f64.is_finite(v) { fail cin_err("VP snapshot non-finite f64") }
+    v
+}
+
+@deterministic
+pub fn DmxUniverse.encode_snapshot(u: DmxUniverse, mut out: Vec<u8>) {
+    for i in 0u64..4u64 { out.push(DMX1_SNAP_MAGIC[i]) }
+    out.push(VPS1_SNAP_VERSION)
+    out.push(u.net)
+    out.push(u.subnet)
+    out.push(u.universe)
+    for i in 0u64..DMX_CHANNEL_COUNT {
+        out.push(if i < u.channels.len() { u.channels[i] } else { 0u8 })
+    }
+}
+
+@deterministic
+pub fn DmxUniverse.decode_snapshot(bytes: [u8], mut off: u64) -> DmxUniverse fails { CinemaError } {
+    if off + 8u64 + DMX_CHANNEL_COUNT > bytes.len() {
+        fail cin_err("DMX1 buffer too short")
+    }
+    for i in 0u64..4u64 {
+        if bytes[off + i] != DMX1_SNAP_MAGIC[i] { fail cin_err("invalid DMX1 magic") }
+    }
+    off += 4u64
+    let ver = vp_get_u8_snap(bytes, mut off)?
+    if ver != VPS1_SNAP_VERSION { fail cin_err("unsupported DMX1 version") }
+    let net = vp_get_u8_snap(bytes, mut off)?
+    let subnet = vp_get_u8_snap(bytes, mut off)?
+    let universe = vp_get_u8_snap(bytes, mut off)?
+    let ch = Vec.with_capacity<u8>(DMX_CHANNEL_COUNT)
+    for _ in 0u64..DMX_CHANNEL_COUNT {
+        ch.push(bytes[off])
+        off += 1u64
+    }
+    DmxUniverse {
+        net: net & 0x7fu8
+        subnet: subnet & 0x0fu8
+        universe: universe & 0x0fu8
+        channels: move ch
+    }
+}
+
+@deterministic
+pub fn MidiRouter.encode_snapshot(r: MidiRouter, mut out: Vec<u8>) {
+    for i in 0u64..4u64 { out.push(MDR1_SNAP_MAGIC[i]) }
+    out.push(VPS1_SNAP_VERSION)
+    vp_put_u64_be(mut out, r.messages_processed)
+    // MtcQuarterFrameDecoder state
+    out.push(r.mtc_decoder.frames_lo)
+    out.push(r.mtc_decoder.frames_hi)
+    out.push(r.mtc_decoder.seconds_lo)
+    out.push(r.mtc_decoder.seconds_hi)
+    out.push(r.mtc_decoder.minutes_lo)
+    out.push(r.mtc_decoder.minutes_hi)
+    out.push(r.mtc_decoder.hours_lo)
+    out.push(r.mtc_decoder.hours_hi)
+    out.push(r.mtc_decoder.rate_code)
+    out.push(r.mtc_decoder.received_mask)
+    out.push(r.mtc_decoder.last_piece)
+    out.push(if r.mtc_decoder.has_last_piece { 1u8 } else { 0u8 })
+    out.push(r.mtc_decoder.direction.to_u8())
+    out.push(if r.mtc_decoder.compensate_two_frame_delay { 1u8 } else { 0u8 })
+    match r.last_mtc {
+        .Some(tc) => {
+            out.push(1u8)
+            out.push(tc.hours); out.push(tc.minutes); out.push(tc.seconds); out.push(tc.frames)
+            out.push(tc.rate.to_u8())
+        }
+        .None => { out.push(0u8) }
+    }
+    vp_put_u32_be(mut out, r.bindings.len().to_u32())
+    for i in 0u64..r.bindings.len() {
+        let b = r.bindings[i]
+        let tb: [u8] = b.target_id
+        vp_put_u32_be(mut out, tb.len().to_u32())
+        for k in 0u64..tb.len() { out.push(tb[k]) }
+        match b.kind {
+            .ControlChange7 { channel, controller } => { out.push(0u8); out.push(channel); out.push(controller) }
+            .ControlChange14 { channel, cc_msb } => { out.push(1u8); out.push(channel); out.push(cc_msb) }
+            .NoteVelocity { channel, note } => { out.push(2u8); out.push(channel); out.push(note) }
+            .NoteToggle { channel, note } => { out.push(3u8); out.push(channel); out.push(note) }
+            .PitchBend { channel } => { out.push(4u8); out.push(channel); out.push(0u8) }
+            .PolyAftertouch { channel, note } => { out.push(5u8); out.push(channel); out.push(note) }
+            .ChannelAftertouch { channel } => { out.push(6u8); out.push(channel); out.push(0u8) }
+        }
+        vp_put_u64_be(mut out, std.f64.to_bits(b.smoothing_tau_sec))
+        vp_put_u64_be(mut out, std.f64.to_bits(b.target_norm))
+        vp_put_u64_be(mut out, std.f64.to_bits(b.smoothed_norm))
+        vp_put_u64_be(mut out, std.f64.to_bits(b.out_min))
+        vp_put_u64_be(mut out, std.f64.to_bits(b.out_max))
+        out.push(b.raw_msb)
+        out.push(if b.toggle_state { 1u8 } else { 0u8 })
+    }
+}
+
+@deterministic
+pub fn MidiRouter.decode_snapshot(bytes: [u8], mut off: u64) -> MidiRouter fails { CinemaError } {
+    if off + 32u64 > bytes.len() { fail cin_err("MDR1 buffer too short") }
+    for i in 0u64..4u64 {
+        if bytes[off + i] != MDR1_SNAP_MAGIC[i] { fail cin_err("invalid MDR1 magic") }
+    }
+    off += 4u64
+    let ver = vp_get_u8_snap(bytes, mut off)?
+    if ver != VPS1_SNAP_VERSION { fail cin_err("unsupported MDR1 version") }
+    let messages_processed = vp_get_u64_be(bytes, mut off)?
+    let frames_lo = vp_get_u8_snap(bytes, mut off)?
+    let frames_hi = vp_get_u8_snap(bytes, mut off)?
+    let seconds_lo = vp_get_u8_snap(bytes, mut off)?
+    let seconds_hi = vp_get_u8_snap(bytes, mut off)?
+    let minutes_lo = vp_get_u8_snap(bytes, mut off)?
+    let minutes_hi = vp_get_u8_snap(bytes, mut off)?
+    let hours_lo = vp_get_u8_snap(bytes, mut off)?
+    let hours_hi = vp_get_u8_snap(bytes, mut off)?
+    let rate_code = vp_get_u8_snap(bytes, mut off)?
+    let received_mask = vp_get_u8_snap(bytes, mut off)?
+    let last_piece = vp_get_u8_snap(bytes, mut off)?
+    let has_last_piece = vp_get_bool_snap(bytes, mut off)?
+    let direction = vp_get_u8_snap(bytes, mut off)?.to_i8()
+    let compensate = vp_get_bool_snap(bytes, mut off)?
+    let mtc_decoder = MtcQuarterFrameDecoder {
+        frames_lo, frames_hi, seconds_lo, seconds_hi,
+        minutes_lo, minutes_hi, hours_lo, hours_hi,
+        rate_code, received_mask, last_piece, has_last_piece,
+        direction, compensate_two_frame_delay: compensate
+    }
+    let has_mtc = vp_get_bool_snap(bytes, mut off)?
+    let last_mtc: Option<SmpteTimecode> = if has_mtc {
+        let th = vp_get_u8_snap(bytes, mut off)?
+        let tm = vp_get_u8_snap(bytes, mut off)?
+        let ts = vp_get_u8_snap(bytes, mut off)?
+        let tf = vp_get_u8_snap(bytes, mut off)?
+        let rate = SmpteFrameRate.from_u8(vp_get_u8_snap(bytes, mut off)?)?
+        .Some(SmpteTimecode.new(th, tm, ts, tf, rate)?)
+    } else {
+        .None
+    }
+    // Minimum per binding: 4 (id len) + 3 (kind) + 40 (5 f64) + 2 = 49 B
+    let bcount = vp_get_u32_be(bytes, mut off)?.to_u64()
+    let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+    if bcount > MDR1_MAX_BINDINGS || bcount > rem / 49u64 {
+        fail cin_err("MDR1 bindings count exceeds cap or remaining bytes")
+    }
+    let bindings = Vec.with_capacity<MidiRouteBinding>(bcount)
+    for _ in 0u64..bcount {
+        let id_len = vp_get_u32_be(bytes, mut off)?.to_u64()
+        let r2 = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+        if id_len > MDR1_MAX_TARGET_ID || id_len > r2 {
+            fail cin_err("MDR1 target_id exceeds cap or remaining bytes")
+        }
+        let target_id = std.text.from_utf8_lossy(bytes[off..(off + id_len)])
+        off += id_len
+        let ktag = vp_get_u8_snap(bytes, mut off)?
+        let ka = vp_get_u8_snap(bytes, mut off)?
+        let kb = vp_get_u8_snap(bytes, mut off)?
+        let kind: MidiBindingKind = match ktag {
+            0u8 => .ControlChange7 { channel: ka, controller: kb }
+            1u8 => .ControlChange14 { channel: ka, cc_msb: kb }
+            2u8 => .NoteVelocity { channel: ka, note: kb }
+            3u8 => .NoteToggle { channel: ka, note: kb }
+            4u8 => .PitchBend { channel: ka }
+            5u8 => .PolyAftertouch { channel: ka, note: kb }
+            6u8 => .ChannelAftertouch { channel: ka }
+            _ => fail cin_err("MDR1 invalid MidiBindingKind tag")
+        }
+        let smoothing_tau_sec = vp_get_finite_f64_be(bytes, mut off)?
+        let target_norm = vp_get_finite_f64_be(bytes, mut off)?
+        let smoothed_norm = vp_get_finite_f64_be(bytes, mut off)?
+        let out_min = vp_get_finite_f64_be(bytes, mut off)?
+        let out_max = vp_get_finite_f64_be(bytes, mut off)?
+        let raw_msb = vp_get_u8_snap(bytes, mut off)?
+        let toggle_state = vp_get_bool_snap(bytes, mut off)?
+        bindings.push(MidiRouteBinding {
+            target_id: move target_id
+            kind
+            smoothing_tau_sec
+            target_norm
+            smoothed_norm
+            out_min
+            out_max
+            raw_msb
+            toggle_state
+        })
+    }
+    MidiRouter {
+        bindings: move bindings
+        mtc_decoder
+        last_mtc
+        messages_processed
+    }
+}
+
+/// Losslessly encodes `VirtualProductionSession` (`VPS1` v1) for `W15C` (`0x08`) rollback snapshots.
+@deterministic
+pub fn VirtualProductionSession.encode_snapshot(s: VirtualProductionSession, mut out: Vec<u8>) {
+    for i in 0u64..4u64 { out.push(VPS1_SNAP_MAGIC[i]) }
+    out.push(VPS1_SNAP_VERSION)
+    let flags: u8 = 0u8
+    if s.genlock is .Some(_) { flags = flags | VPS1_FLAG_GENLOCK }
+    if s.livelink is .Some(_) { flags = flags | VPS1_FLAG_LIVELINK }
+    if s.dmx is .Some(_) { flags = flags | VPS1_FLAG_DMX }
+    if s.midi is .Some(_) { flags = flags | VPS1_FLAG_MIDI }
+    out.push(flags)
+    if s.genlock is .Some(g) { g.view().encode_snapshot(mut out) }
+    if s.livelink is .Some(l) { l.view().encode_snapshot(mut out) }
+    if s.dmx is .Some(d) { d.view().encode_snapshot(mut out) }
+    if s.midi is .Some(m) { m.view().encode_snapshot(mut out) }
+}
+
+/// Strictly bounds-checked `VPS1` v1 decoder for `VirtualProductionSession`.
+@deterministic
+pub fn VirtualProductionSession.decode_snapshot(bytes: [u8], mut off: u64) -> VirtualProductionSession fails { CinemaError } {
+    if off + 6u64 > bytes.len() { fail cin_err("VPS1 buffer too short") }
+    for i in 0u64..4u64 {
+        if bytes[off + i] != VPS1_SNAP_MAGIC[i] { fail cin_err("invalid VPS1 magic") }
+    }
+    off += 4u64
+    let ver = vp_get_u8_snap(bytes, mut off)?
+    if ver != VPS1_SNAP_VERSION { fail cin_err("unsupported VPS1 version") }
+    let flags = vp_get_u8_snap(bytes, mut off)?
+    if (flags & 0xF0u8) != 0u8 { fail cin_err("invalid VPS1 sub-flags") }
+    let genlock: Option<std.Cow<GenlockCluster>> = if (flags & VPS1_FLAG_GENLOCK) != 0u8 {
+        let g = GenlockCluster.decode_snapshot(bytes, mut off)?
+        .Some(std.Cow.new(move g))
+    } else { .None }
+    let livelink: Option<std.Cow<LiveLinkHub>> = if (flags & VPS1_FLAG_LIVELINK) != 0u8 {
+        let l = LiveLinkHub.decode_snapshot(bytes, mut off)?
+        .Some(std.Cow.new(move l))
+    } else { .None }
+    let dmx: Option<std.Cow<DmxUniverse>> = if (flags & VPS1_FLAG_DMX) != 0u8 {
+        let d = DmxUniverse.decode_snapshot(bytes, mut off)?
+        .Some(std.Cow.new(move d))
+    } else { .None }
+    let midi: Option<std.Cow<MidiRouter>> = if (flags & VPS1_FLAG_MIDI) != 0u8 {
+        let m = MidiRouter.decode_snapshot(bytes, mut off)?
+        .Some(std.Cow.new(move m))
+    } else { .None }
+    VirtualProductionSession {
+        genlock: move genlock
+        livelink: move livelink
+        dmx: move dmx
+        midi: move midi
+    }
+}

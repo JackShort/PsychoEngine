@@ -1101,3 +1101,125 @@ test "w16_2_ofpa_audit_datalayer_cycle_missing_parent_and_component_datalayers_s
         std.test.assert_eq("add[1]", cdl_res.merged_manifest.actors[add_idx].data_layers[1u64], "quest_a")
     }
 }
+
+// ============================================================================
+// Wave W16C-LIVE-WIRING: End-to-End `EngineService` OFPA Integration Proof
+// ============================================================================
+
+test "w16c_live_engine_service_ofpa_explode_dirty_diff_3way_merge_and_reassemble" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = host_temp_dir("pe-w16c-service-ofpa-${std.sys.Process.pid()}")
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let proj = Project.blank("w16c-ofpa-svc", "W16C OFPA Service")
+        let svc = EngineService.local(root, proj)
+        svc.scope = root.clone()
+
+        // Scope confinement check: path outside `svc.scope` MUST be refused!
+        assert svc.open_ofpa_workspace("/tmp/outside-ofpa-scope-dir").is_err()
+
+        // 1. Explode the live `EngineService` project's own head scene (`scene_json = ""`) directly!
+        let head_dir = "${root}/head_ofpa"
+        let .Ok(head_ws) = svc.explode_scene_to_ofpa(head_dir, "main_head", "", 64.0, Vec.new<DataLayerDef>()) else {
+            assert false; return
+        }
+        let .Ok(head_back) = svc.reassemble_scene_from_ofpa(head_dir) else { assert false; return }
+        let .Ok(head_rev) = svc.store.branch_head("main") else { assert false; return }
+        let .Ok(head_proj) = svc.store.read_revision(head_rev) else { assert false; return }
+        let .Ok(head_canon) = canonicalize_scene_json(head_proj.scene.to_json()) else { assert false; return }
+        std.test.assert_eq("EngineService head scene OFPA roundtrip bit-exact", head_back, head_canon)
+        assert head_ws.manifest.level_slug == "main_head"
+
+        // 2. Full team workflow driven exclusively through `EngineService`:
+        //    explode base -> dirty 1-actor edit on `ours` -> disjoint edit on `theirs` -> diff -> 3-way merge -> reassemble!
+        let base_layers: [str; 1] = ["world_base"]
+        let base_actors = Vec.with_capacity<str>(12u64)
+        for i in 0u64..12u64 {
+            let aid = ofpa_pad_id("actor", i)
+            let x = (i.to_f64() - 6.0) * 40.0
+            let z = ((i % 4u64).to_f64() - 1.5) * 40.0
+            base_actors.push(ofpa_make_actor_json(aid, "Actor ${i}", x, 0.0, z, 2.0, 2.0, 2.0, "#808080", base_layers))
+        }
+        let base_scene = ofpa_wrap_scene_json("canyon_world", base_actors.view_of(), "")
+        let dls_b = Vec.new<DataLayerDef>()
+        dls_b.push(DataLayerDef.new("world_base", .Activated, true, .None))
+        let dls_o = Vec.new<DataLayerDef>()
+        dls_o.push(DataLayerDef.new("world_base", .Activated, true, .None))
+        let dls_t = Vec.new<DataLayerDef>()
+        dls_t.push(DataLayerDef.new("world_base", .Activated, true, .None))
+
+        let base_dir = "${root}/ofpa_base"
+        let ours_dir = "${root}/ofpa_ours"
+        let theirs_dir = "${root}/ofpa_theirs"
+        let merged_dir = "${root}/ofpa_merged"
+
+        let .Ok(_) = svc.explode_scene_to_ofpa(base_dir, "canyon", base_scene, 128.0, move dls_b) else { assert false; return }
+        let .Ok(_) = svc.explode_scene_to_ofpa(ours_dir, "canyon", base_scene, 128.0, move dls_o) else { assert false; return }
+        let .Ok(_) = svc.explode_scene_to_ofpa(theirs_dir, "canyon", base_scene, 128.0, move dls_t) else { assert false; return }
+
+        // Open `ours` workspace via `svc.open_ofpa_workspace` and apply a dirty 1-actor edit (`actor_0003`)
+        let .Ok(ours_ws) = svc.open_ofpa_workspace(ours_dir) else { assert false; return }
+        std.test.assert_eq("open_ofpa_workspace reads 0 actor files eagerly", ours_ws.actors.len(), 0u64)
+        let ours_actors = Vec.with_capacity<str>(12u64)
+        for i in 0u64..12u64 {
+            if i == 3u64 {
+                ours_actors.push(ofpa_make_actor_json("actor_0003", "Hero Watchtower", 260.0, 8.0, 140.0, 4.0, 12.0, 4.0, "#ffaa00", base_layers))
+            } else {
+                ours_actors.push(base_actors[i].clone())
+            }
+        }
+        let ours_scene = ofpa_wrap_scene_json("canyon_world", ours_actors.view_of(), "")
+        let .Ok(save_rep) = ours_ws.save_dirty_actors(ours_scene) else { assert false; return }
+        std.test.assert_eq("dirty edit wrote exactly 1 actor", save_rep.written_actor_ids.len(), 1u64)
+        std.test.assert_eq("dirty edit actor id", save_rep.written_actor_ids[0u64], "actor_0003")
+        std.test.assert_eq("dirty edit skipped 11 untouched actors", save_rep.unchanged_actor_count, 11u64)
+
+        // Open `theirs` workspace via `svc.open_ofpa_workspace` and edit a disjoint actor (`actor_0009`) + add `actor_0012`
+        let .Ok(theirs_ws) = svc.open_ofpa_workspace(theirs_dir) else { assert false; return }
+        let theirs_actors = Vec.with_capacity<str>(13u64)
+        for i in 0u64..12u64 {
+            if i == 9u64 {
+                theirs_actors.push(ofpa_make_actor_json("actor_0009", "Bridge Pillar", -180.0, 2.0, -90.0, 3.0, 6.0, 3.0, "#2299ff", base_layers))
+            } else {
+                theirs_actors.push(base_actors[i].clone())
+            }
+        }
+        theirs_actors.push(ofpa_make_actor_json("actor_0012", "Campfire Beacon", 12.0, 0.5, 18.0, 1.0, 1.0, 1.0, "#ff4400", base_layers))
+        let theirs_scene = ofpa_wrap_scene_json("canyon_world", theirs_actors.view_of(), "")
+        let .Ok(theirs_rep) = theirs_ws.save_dirty_actors(theirs_scene) else { assert false; return }
+        std.test.assert_eq("theirs wrote 2 actors (1 edited + 1 added)", theirs_rep.written_actor_ids.len(), 2u64)
+
+        // Diff `base` -> `ours` via `svc.diff_ofpa_trees` (must read ONLY the 2 files for `actor_0003`!)
+        let .Ok(diff) = svc.diff_ofpa_trees(base_dir, ours_dir) else { assert false; return }
+        std.test.assert_eq("diff read only 2 files for 1 changed actor", diff.actor_files_read, 2u64)
+        assert diff.changes.len() >= 2u64 // CellMoved + Modified for actor_0003
+
+        // 3-way merge via `svc.three_way_merge_ofpa` -> clean merge combining BOTH branches!
+        let .Ok(merged) = svc.three_way_merge_ofpa(base_dir, ours_dir, theirs_dir) else { assert false; return }
+        assert merged.clean
+        std.test.assert_eq("0 merge conflicts", merged.conflicts.len(), 0u64)
+        std.test.assert_eq("merged actor count == 13", merged.merged_manifest.actors.len(), 13u64)
+        std.test.assert_eq("added_from_theirs == 1", merged.added_from_theirs.len(), 1u64)
+        let .Ok(write_rep) = merged.write_to_dir(merged_dir) else { assert false; return }
+        std.test.assert_eq("merged write emitted 13 actors", write_rep.written_actor_ids.len(), 13u64)
+
+        // Reassemble via `svc.reassemble_scene_from_ofpa` and verify bit-exact canonical equivalence!
+        let expected_actors = Vec.with_capacity<str>(13u64)
+        for i in 0u64..12u64 {
+            if i == 3u64 {
+                expected_actors.push(ours_actors[3u64].clone())
+            } else if i == 9u64 {
+                expected_actors.push(theirs_actors[9u64].clone())
+            } else {
+                expected_actors.push(base_actors[i].clone())
+            }
+        }
+        expected_actors.push(theirs_actors[12u64].clone())
+        let expected_scene = ofpa_wrap_scene_json("canyon_world", expected_actors.view_of(), "")
+        let .Ok(expected_canon) = canonicalize_scene_json(expected_scene) else { assert false; return }
+        let .Ok(reassembled) = svc.reassemble_scene_from_ofpa(merged_dir) else { assert false; return }
+        std.test.assert_eq("EngineService merged OFPA reassembly bit-exact", reassembled, expected_canon)
+        std.test.assert_eq("EngineService merged OFPA digest bit-exact", pe_codec.digest_str(reassembled), pe_codec.digest_str(expected_canon))
+    }
+}
