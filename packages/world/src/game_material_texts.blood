@@ -8,7 +8,7 @@ namespace world
 pub const MATERIAL_STDLIB: str = r#"// PsychoEngine Programmable Material Standard Library (pure WGSL, zero globals).
 // All helper symbols are prefixed with `oe_` to avoid colliding with `global.wgsl`
 // or `main.wgsl`. Fragment-only helpers (`oe_bump_height`, `oe_sample`,
-// `oe_triplanar`, `oe_depth_fade`, `oe_bend_scene`) are injected by the host shader wrapper for fragment stages.
+// `oe_triplanar`, `oe_depth_fade`, `oe_near_fade`, `oe_bend_scene`) are injected by the host shader wrapper for fragment stages.
 
 struct MaterialInput {
     base: vec3f,
@@ -415,10 +415,18 @@ fn oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OE
 /// `transparent` sets it if the material asks. Any other pass keeps the far value.
 priv const SCENE_GAP: str = r#"   if textureDimensions(scene_depth).x>1u{oe_scene_gap=camera_axial(textureLoad(scene_depth,vec2i(v.pos.xy),0))-1./v.pos.w;}"#
 
+/// Metres along the view axis from the lens to the surface, for the entry point `transparent` if the
+/// material asks. Any other pass, which looks from a light, keeps the far value.
+priv const LENS_GAP: str = r#"   oe_lens_gap=1./v.pos.w;"#
+
 priv const DEPTH_FADE: str = r#"
 var<private> oe_scene_gap: f32 = 1e9;
 fn oe_depth_fade(metres: f32) -> f32 {
     return clamp(oe_scene_gap / max(metres, 1e-4), 0.0, 1.0);
+}
+var<private> oe_lens_gap: f32 = 1e9;
+fn oe_near_fade(metres: f32) -> f32 {
+    return smoothstep(0.0, max(metres, 1e-4), oe_lens_gap);
 }
 var<private> oe_scene_bend: vec2f = vec2f(0.0);
 fn oe_bend_scene(metres: vec2f) {
@@ -482,6 +490,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 /// A baked surface has no scene behind it.
 priv const SAMPLE_BAKE: str = r#"
 fn oe_depth_fade(metres: f32) -> f32 {
+    return 1.0;
+}
+fn oe_near_fade(metres: f32) -> f32 {
     return 1.0;
 }
 fn oe_bend_scene(metres: vec2f) {}
