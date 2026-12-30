@@ -22,19 +22,39 @@ enum {
     PE_NET_ERR_UNAVAILABLE    = -10,
 };
 
-#define PE_TLS_BACKEND_NONE       0u
-#define PE_TLS_BACKEND_OPENSSL    1u
-#define PE_TLS_BACKEND_BORINGSSL  2u
+#define PE_TLS_BACKEND_NONE         0u
+#define PE_TLS_BACKEND_OPENSSL      1u
+#define PE_TLS_BACKEND_BORINGSSL    2u
 
-#define PE_QUIC_BACKEND_NONE      0u
-#define PE_QUIC_BACKEND_MSQUIC    1u
-#define PE_QUIC_BACKEND_QUICHE    2u
+#define PE_QUIC_BACKEND_NONE        0u
+#define PE_QUIC_BACKEND_MSQUIC      1u
+#define PE_QUIC_BACKEND_QUICHE      2u
+#define PE_QUIC_BACKEND_BUILTIN_UDP 3u
 
-#define PE_NET_FAMILY_IPV4        4u
-#define PE_NET_FAMILY_IPV6        6u
+#define PE_RTC_BACKEND_NONE         0u
+#define PE_RTC_BACKEND_LIBDC        1u
+#define PE_RTC_BACKEND_LOOPBACK_UDP 2u
 
-#define PE_TLS_VER_1_2            0x0303u
-#define PE_TLS_VER_1_3            0x0304u
+#define PE_OPUS_BACKEND_NONE        0u
+#define PE_OPUS_BACKEND_LIBOPUS     1u
+#define PE_OPUS_BACKEND_ADPCM       2u
+
+#define PE_QUIC_FLAG_PACING         1u
+#define PE_QUIC_FLAG_STRICT_PACING  2u
+
+#define PE_RTC_POLICY_ALL           0u
+#define PE_RTC_POLICY_RELAY         1u
+#define PE_RTC_FLAG_FORCE_LOOPBACK  1u
+
+#define PE_OPUS_FLAG_DTX            1u
+#define PE_OPUS_FLAG_FEC            2u
+#define PE_OPUS_FLAG_FORCE_FALLBACK 4u
+
+#define PE_NET_FAMILY_IPV4          4u
+#define PE_NET_FAMILY_IPV6          6u
+
+#define PE_TLS_VER_1_2              0x0303u
+#define PE_TLS_VER_1_3              0x0304u
 
 typedef struct PeNetCaps {
     uint32_t tls_backend;
@@ -103,6 +123,52 @@ typedef struct PeNetQuicConfig {
 _Static_assert(sizeof(PeNetQuicConfig) == 32, "PeNetQuicConfig size mismatch");
 _Static_assert(_Alignof(PeNetQuicConfig) == 4, "PeNetQuicConfig align mismatch");
 
+typedef struct PeNetQuicStats {
+    uint64_t packets_sent;
+    uint64_t packets_recv;
+    uint64_t bytes_sent;
+    uint64_t bytes_recv;
+    uint64_t dropped_mtu;
+    uint64_t dropped_pacing;
+    uint64_t dropped_queue_full;
+    uint64_t last_rx_conn_id;
+    uint32_t handshakes_completed;
+    uint32_t active_conns;
+    uint32_t max_payload_bytes;
+    uint32_t backend;
+} PeNetQuicStats;
+_Static_assert(sizeof(PeNetQuicStats) == 80, "PeNetQuicStats size mismatch");
+_Static_assert(_Alignof(PeNetQuicStats) == 8, "PeNetQuicStats align mismatch");
+
+typedef struct PeNetRtcStats {
+    uint64_t messages_sent;
+    uint64_t messages_recv;
+    uint64_t bytes_sent;
+    uint64_t bytes_recv;
+    uint64_t dropped;
+    uint32_t backend;
+    uint32_t state;
+    uint32_t open_channels;
+    uint32_t local_candidates;
+    uint32_t remote_candidates;
+    uint32_t local_udp_port;
+} PeNetRtcStats;
+_Static_assert(sizeof(PeNetRtcStats) == 64, "PeNetRtcStats size mismatch");
+_Static_assert(_Alignof(PeNetRtcStats) == 8, "PeNetRtcStats align mismatch");
+
+typedef struct PeNetOpusInfo {
+    uint32_t backend;
+    uint32_t sample_rate;
+    uint32_t frame_samples;
+    uint32_t min_bitrate_bps;
+    uint32_t max_bitrate_bps;
+    uint32_t supports_dtx;
+    uint32_t supports_fec;
+    uint32_t flags;
+} PeNetOpusInfo;
+_Static_assert(sizeof(PeNetOpusInfo) == 32, "PeNetOpusInfo size mismatch");
+_Static_assert(_Alignof(PeNetOpusInfo) == 4, "PeNetOpusInfo align mismatch");
+
 typedef struct PeNetLayoutReport {
     uint32_t caps_size;
     uint32_t caps_align;
@@ -118,8 +184,14 @@ typedef struct PeNetLayoutReport {
     uint32_t quic_cfg_align;
     uint32_t report_size;
     uint32_t report_align;
+    uint32_t quic_stats_size;
+    uint32_t quic_stats_align;
+    uint32_t rtc_stats_size;
+    uint32_t rtc_stats_align;
+    uint32_t opus_info_size;
+    uint32_t opus_info_align;
 } PeNetLayoutReport;
-_Static_assert(sizeof(PeNetLayoutReport) == 56, "PeNetLayoutReport size mismatch");
+_Static_assert(sizeof(PeNetLayoutReport) == 80, "PeNetLayoutReport size mismatch");
 _Static_assert(_Alignof(PeNetLayoutReport) == 4, "PeNetLayoutReport align mismatch");
 
 /* Capability & ABI layout lockstep */
@@ -184,7 +256,7 @@ void     pe_net_tls_peer_cert_hashes(uint64_t ssl_handle, PeNetCertHashes *out);
 uint32_t pe_net_tls_protocol_version(uint64_t ssl_handle);
 void     pe_net_tls_close(uint64_t ssl_handle);
 
-/* Audited QUIC / WebTransport (msquic / quiche via __has_include) */
+/* Real RFC 9221 QUIC / WebTransport Datagram Endpoint (msquic / quiche / built-in UDP wire) */
 uint64_t pe_net_quic_endpoint_open(
     const PeNetQuicConfig *cfg,
     const PeNetAddr *bind_addr,
@@ -193,9 +265,24 @@ uint64_t pe_net_quic_endpoint_open(
     const uint8_t *alpn_ptr,     uint64_t alpn_len,
     PeNetIoResult *out
 );
+int32_t  pe_net_quic_local_addr(uint64_t ep_handle, PeNetAddr *out_local);
+uint64_t pe_net_quic_connect(
+    uint64_t ep_handle,
+    const PeNetAddr *remote_addr,
+    const uint8_t *sni_ptr, uint64_t sni_len,
+    PeNetIoResult *out
+);
+void     pe_net_quic_poll(uint64_t ep_handle, uint32_t max_events, PeNetIoResult *out);
 void     pe_net_quic_send_datagram(
     uint64_t ep_handle,
     uint64_t conn_id,
+    const uint8_t *data_ptr, uint64_t data_len,
+    PeNetIoResult *out
+);
+void     pe_net_quic_send_datagram_wt(
+    uint64_t ep_handle,
+    uint64_t conn_id,
+    uint64_t quarter_stream_id,
     const uint8_t *data_ptr, uint64_t data_len,
     PeNetIoResult *out
 );
@@ -204,7 +291,97 @@ void     pe_net_quic_recv_datagram(
     uint8_t *buf_ptr, uint64_t buf_len,
     PeNetIoResult *out
 );
+void     pe_net_quic_recv_datagram_ex(
+    uint64_t ep_handle,
+    uint64_t *out_conn_id,
+    uint64_t *out_quarter_stream_id,
+    uint8_t *buf_ptr, uint64_t buf_len,
+    PeNetIoResult *out
+);
+void     pe_net_quic_stats(uint64_t ep_handle, PeNetQuicStats *out);
 void     pe_net_quic_endpoint_close(uint64_t ep_handle);
+
+/* Dynamic runtime WebRTC DataChannels (libdatachannel via dlopen/LoadLibraryW + UDP loopback) */
+uint32_t pe_net_rtc_backend_mode(void);
+uint64_t pe_net_rtc_peer_create(
+    const uint8_t *ice_csv_ptr, uint64_t ice_csv_len,
+    uint32_t ice_policy,
+    uint32_t flags
+);
+void     pe_net_rtc_peer_destroy(uint64_t pc_handle);
+int32_t  pe_net_rtc_set_local_description(
+    uint64_t pc_handle,
+    const uint8_t *type_ptr, uint64_t type_len
+);
+int32_t  pe_net_rtc_set_remote_description(
+    uint64_t pc_handle,
+    const uint8_t *sdp_ptr, uint64_t sdp_len,
+    const uint8_t *type_ptr, uint64_t type_len
+);
+int32_t  pe_net_rtc_add_remote_candidate(
+    uint64_t pc_handle,
+    const uint8_t *cand_ptr, uint64_t cand_len,
+    const uint8_t *mid_ptr, uint64_t mid_len
+);
+void     pe_net_rtc_pop_local_sdp(
+    uint64_t pc_handle,
+    uint8_t *out_sdp_ptr, uint64_t out_sdp_cap,
+    uint8_t *out_type_ptr, uint64_t out_type_cap,
+    PeNetIoResult *out
+);
+void     pe_net_rtc_pop_local_candidate(
+    uint64_t pc_handle,
+    uint8_t *out_cand_ptr, uint64_t out_cand_cap,
+    PeNetIoResult *out
+);
+uint64_t pe_net_rtc_dc_create(
+    uint64_t pc_handle,
+    const uint8_t *label_ptr, uint64_t label_len,
+    uint32_t ordered,
+    int32_t max_retransmits
+);
+void     pe_net_rtc_dc_send(
+    uint64_t dc_handle,
+    const uint8_t *data_ptr, uint64_t data_len,
+    PeNetIoResult *out
+);
+void     pe_net_rtc_dc_recv(
+    uint64_t dc_handle,
+    uint8_t *buf_ptr, uint64_t buf_len,
+    PeNetIoResult *out
+);
+void     pe_net_rtc_dc_close(uint64_t dc_handle);
+void     pe_net_rtc_poll(uint64_t pc_handle, PeNetIoResult *out);
+void     pe_net_rtc_stats(uint64_t pc_handle, PeNetRtcStats *out);
+
+/* Dynamic runtime 48 kHz Opus VOIP codec (libopus via dlopen/LoadLibraryW + 48 kHz IMA-ADPCM fallback) */
+void     pe_net_opus_info(PeNetOpusInfo *out);
+uint64_t pe_net_opus_encoder_create(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t bitrate_bps,
+    uint32_t flags
+);
+void     pe_net_opus_encoder_destroy(uint64_t enc_handle);
+void     pe_net_opus_encode_f32(
+    uint64_t enc_handle,
+    const float *pcm_ptr, uint64_t pcm_samples,
+    uint8_t *out_ptr, uint64_t out_cap,
+    PeNetIoResult *out
+);
+uint64_t pe_net_opus_decoder_create(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t flags
+);
+void     pe_net_opus_decoder_destroy(uint64_t dec_handle);
+void     pe_net_opus_decode_f32(
+    uint64_t dec_handle,
+    const uint8_t *pkt_ptr, uint64_t pkt_len,
+    float *out_pcm_ptr, uint64_t out_pcm_cap,
+    uint32_t decode_fec,
+    PeNetIoResult *out
+);
 
 #ifdef __cplusplus
 }

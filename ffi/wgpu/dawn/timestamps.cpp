@@ -3,8 +3,10 @@ using namespace pe;
 namespace {
 constexpr U kFrameSamples = 0xffffff01u;
 constexpr U kStageSamples = 0xffffff04u;
+constexpr U kStageIntervals = 0xffffff05u;
 constexpr U kPairs = 144;
 constexpr U kInFlight = 16;
+constexpr Q kMaxValidPassNs = 10'000'000'000ULL;
 template <typename T> void append(Bytes &data, T value) {
     auto bytes = reinterpret_cast<const uint8_t *>(&value);
     data.insert(data.end(), bytes, bytes + sizeof(T));
@@ -17,6 +19,15 @@ extern "C" PE_WGPU_EXPORT U pe_wgpu_context_measure_gpu(Q id, U on) {
         return 0;
     std::lock_guard guard(c->lock);
     c->detailed = on != 0;
+    return 1;
+}
+
+extern "C" PE_WGPU_EXPORT U pe_wgpu_context_serialize_passes(Q id, U on) {
+    auto c = find(id);
+    if (!c || !(c->info.features & 1))
+        return 0;
+    std::lock_guard guard(c->lock);
+    c->serializePasses = on != 0;
     return 1;
 }
 DRIVER(profile_state, U *frame) {
@@ -72,6 +83,68 @@ static bool markBoundary(Job &j, bool first) {
     return true;
 }
 
+static bool ensureSerializeBarrier(Context &c) {
+    if (c.serializeBarrierPipe && c.serializeBarrierBuf && c.serializeBarrierGroup)
+        return true;
+    if (!c.serializeBarrierBuf) {
+        BufferDescriptor bd{};
+        bd.label = "GPU pass serialize barrier";
+        bd.size = 16;
+        bd.usage = BufferUsage::Storage;
+        c.serializeBarrierBuf = c.device.CreateBuffer(&bd);
+        if (!c.serializeBarrierBuf)
+            return false;
+    }
+    if (!c.serializeBarrierPipe) {
+        ShaderSourceWGSL source{};
+        source.code = "@group(0) @binding(0) var<storage, read_write> sync: array<u32, 4>;\n"
+                      "@compute @workgroup_size(1) fn barrier() { sync[0] = sync[0] + 1u; }";
+        ShaderModuleDescriptor shader{};
+        shader.nextInChain = &source;
+        ComputePipelineDescriptor program{};
+        program.label = "GPU pass serialize barrier";
+        program.compute.module = c.device.CreateShaderModule(&shader);
+        program.compute.entryPoint = "barrier";
+        c.serializeBarrierPipe = c.device.CreateComputePipeline(&program);
+        if (!c.serializeBarrierPipe)
+            return false;
+    }
+    if (!c.serializeBarrierGroup) {
+        BindGroupEntry entry{};
+        entry.binding = 0;
+        entry.buffer = c.serializeBarrierBuf;
+        entry.offset = 0;
+        entry.size = 16;
+        BindGroupDescriptor bg{};
+        bg.label = "GPU pass serialize barrier";
+        bg.layout = c.serializeBarrierPipe.GetBindGroupLayout(0);
+        bg.entryCount = 1;
+        bg.entries = &entry;
+        c.serializeBarrierGroup = c.device.CreateBindGroup(&bg);
+        if (!c.serializeBarrierGroup)
+            return false;
+    }
+    return true;
+}
+
+static bool emitSerializeBarrier(Job &j) {
+    auto &c = j.c;
+    if (j.render || j.compute)
+        return false;
+    if (!ensureSerializeBarrier(c))
+        return false;
+    ComputePassDescriptor desc{};
+    desc.label = "GPU pass serialize barrier";
+    auto pass = j.commands().BeginComputePass(&desc);
+    if (!pass)
+        return false;
+    pass.SetPipeline(c.serializeBarrierPipe);
+    pass.SetBindGroup(0, c.serializeBarrierGroup);
+    pass.DispatchWorkgroups(1);
+    pass.End();
+    return true;
+}
+
 void Job::beginTimes() {
     if ((c.info.features & 1) && c.signals->pendingTimes < kInFlight && ensureClock(c)) {
         bounded = markBoundary(*this, true);
@@ -101,6 +174,20 @@ DRIVER(profile, U part, U flags, U group, U stage, U sample, const uint8_t *labe
         return 0;
     if (!ensureClock(c))
         return j.fail("could not allocate timestamp queries");
+    if (c.serializePasses && !j.render && !j.compute && j.endMarker == UINT32_MAX) {
+        j.serialized = true;
+        if (!emitSerializeBarrier(j))
+            return j.fail("could not emit pass serialization barrier");
+        // On Apple Metal / TBDR & async-compute GPUs, independent encoders in
+        // a single command buffer can overlap on hardware unless the prior pass
+        // has retired on the queue. Flush and drain the preceding encoder before
+        // opening the next timestamped pass for exact isolated per-pass timing.
+        if (!j.markers.empty()) {
+            const Q seq = j.send();
+            if (seq)
+                c.check(seq, 5000);
+        }
+    }
     j.stamp.querySet = c.clock;
     j.stamp.beginningOfPassWriteIndex = U(2 * (j.markers.size() + 1));
     U last = j.stamp.beginningOfPassWriteIndex + 1;
@@ -116,13 +203,17 @@ Buffer Job::resolveTimes() {
     endMarker = UINT32_MAX;
     if (!std::exchange(frame, false)) {
         markers.clear();
+        serialized = false;
         return nullptr;
     }
     ++c.nextFrame;
     if (!encoder || markers.empty()) {
         markers.clear();
+        serialized = false;
         return nullptr;
     }
+    if (serialized && !render && !compute)
+        emitSerializeBarrier(*this);
     if (bounded)
         bounded = markBoundary(*this, false);
     const auto pairs = markers.size() + size_t(bounded);
@@ -165,11 +256,12 @@ void Job::mapTimes(const Buffer &data) {
     auto signals = c.signals;
     auto samples = std::move(markers);
     markers.clear();
+    const bool frameSerialized = std::exchange(serialized, false);
     auto bytes = (samples.size() + size_t(bounded)) * 16;
     ++signals->pendingTimes;
     data.MapAsync(MapMode::Read, 0, bytes, CallbackMode::AllowProcessEvents,
-                  [data, signals, frameNo = c.nextFrame, whole = bounded, samples = std::move(samples),
-                   bytes](MapAsyncStatus status, StringView) {
+                  [data, signals, frameNo = c.nextFrame, whole = bounded, frameSerialized,
+                   samples = std::move(samples), bytes](MapAsyncStatus status, StringView) {
                       --signals->pendingTimes;
                       if (status != MapAsyncStatus::Success)
                           return;
@@ -183,15 +275,20 @@ void Job::mapTimes(const Buffer &data) {
                               out.clear();
                           append(out, frameNo);
                           const bool valid = whole && ticks[0] != 0 && ticks[1] > ticks[0];
+                          const Q rawFrameStart = valid ? ticks[0] : 0u;
+                          const Q rawFrameEnd = valid ? ticks[1] : 0u;
                           append(out, U(valid));
                           append(out, U(samples.size()));
                           append(out, U(valid ? 16 : 0));
                           if (valid) {
-                              append(out, ticks[0]);
-                              append(out, ticks[1]);
+                              append(out, rawFrameStart);
+                              append(out, rawFrameEnd);
                           }
                           if (whole)
                               ticks += 2;
+                          Q frameStart = valid ? rawFrameStart : UINT64_MAX;
+                          Q frameEnd = valid ? rawFrameEnd : 0u;
+                          U validIntervals = 0;
                           for (size_t i = 0; i < samples.size(); i++) {
                               const auto &tag = samples[i];
                               auto start = ticks[2 * i], end = ticks[2 * i + 1];
@@ -210,6 +307,46 @@ void Job::mapTimes(const Buffer &data) {
                                   append(screen.data, tag.stage);
                                   append(screen.data, frameNo);
                                   append(screen.data, float(double(end - start) * 1e-6));
+                              }
+                              if (start > 0 && end >= start && (end - start) <= kMaxValidPassNs) {
+                                  if (start < frameStart)
+                                      frameStart = start;
+                                  if (end > frameEnd)
+                                      frameEnd = end;
+                                  ++validIntervals;
+                              }
+                          }
+                          if (validIntervals > 0 && frameStart != UINT64_MAX && frameEnd >= frameStart) {
+                              auto &intervals = signals->answers[kStageIntervals];
+                              intervals.ok = true;
+                              auto &ivOut = intervals.data;
+                              if (ivOut.size() > 1024 * 1024)
+                                  ivOut.clear();
+                              const U hdrFlags = (valid ? 1u : 0u) | (frameSerialized ? 2u : 0u);
+                              append(ivOut, frameNo);
+                              append(ivOut, hdrFlags);
+                              append(ivOut, validIntervals);
+                              append(ivOut, U(0));
+                              append(ivOut, frameStart);
+                              append(ivOut, frameEnd);
+                              for (size_t i = 0; i < samples.size(); i++) {
+                                  const auto &tag = samples[i];
+                                  const Q start = ticks[2 * i];
+                                  const Q end = ticks[2 * i + 1];
+                                  if (start == 0 || end < start || (end - start) > kMaxValidPassNs)
+                                      continue;
+                                  const Q relStart = start - frameStart;
+                                  const Q relEnd = end - frameStart;
+                                  const Q duration = end - start;
+                                  append(ivOut, tag.part);
+                                  append(ivOut, tag.flags);
+                                  append(ivOut, tag.group);
+                                  append(ivOut, tag.stage);
+                                  append(ivOut, relStart);
+                                  append(ivOut, relEnd);
+                                  append(ivOut, duration);
+                                  append(ivOut, U(tag.label.size()));
+                                  ivOut.insert(ivOut.end(), tag.label.begin(), tag.label.end());
                               }
                           }
                       }

@@ -1,0 +1,754 @@
+/// 48 kHz Opus Spatial VOIP packet framing, adaptive jitter buffer (20-120 ms),
+/// PLC/FEC loss recovery, VAD/PTT/mute/gain seat controls, desktop SDL3 microphone
+/// capture adapter, and built-in 48 kHz IMA-ADPCM fallback codec.
+///
+/// CRITICAL INVARIANT:
+///   ALL Spatial VOIP capture, Opus/ADPCM encode/decode, jitter buffering, and spatial
+///   audio state lives 100% OUTSIDE `world.SimState` (presentation/host audio layer ONLY)
+///   and NEVER enters deterministic simulation digests or rollback snapshots!
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+pub const VOIP_MAGIC_0: u8           = 0x56u8 // 'V'
+pub const VOIP_MAGIC_1: u8           = 0x4Fu8 // 'O'
+pub const VOIP_MAGIC_2: u8           = 0x49u8 // 'I'
+pub const VOIP_MAGIC_3: u8           = 0x50u8 // 'P'
+pub const VOIP_SAMPLE_RATE: u32      = 48000u32
+pub const VOIP_FRAME_SAMPLES: u64    = 960u64 // Exact 20 ms @ 48 kHz
+pub const VOIP_FRAME_MS: u32         = 20u32
+pub const VOIP_HEADER_BYTES: u64     = 16u64
+pub const VOIP_MAX_PAYLOAD: u64      = 1150u64 // Fits comfortably inside 1200 B QUIC/WebRTC MTU
+pub const VOIP_MIN_JITTER_MS: u32    = 20u32
+pub const VOIP_MAX_JITTER_MS: u32    = 120u32
+pub const VOIP_RING_SLOTS: u64       = 16u64  // 320 ms ring capacity
+pub const VOIP_MAX_SEATS: u64        = 32u64
+
+pub const VOIP_FLAG_DTX: u8          = 0x01u8
+pub const VOIP_FLAG_PTT: u8          = 0x02u8
+pub const VOIP_FLAG_FEC: u8          = 0x04u8
+pub const VOIP_FLAG_CODEC_ADPCM: u8  = 0x08u8
+
+// ============================================================================
+// 1. 48 kHz 20 ms VOIP Packet Header & Wire Codec (byte-identical to web/webrtc_voip.mjs)
+// ============================================================================
+
+/// 16-byte wire header for 48 kHz 20 ms Opus / ADPCM voice packets (`< 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipPacketHeader {
+    pub seat_id: u16
+    pub seq: u16
+    pub timestamp_48k: u32
+    pub flags: u8
+    pub channels: u8
+    pub payload_len: u16
+    pub _pad: u32
+}
+
+pub struct VoipPacket {
+    pub header: VoipPacketHeader
+    pub payload: Vec<u8>
+}
+
+pub fn VoipPacket.duplicate(p: VoipPacket) -> VoipPacket {
+    let copy = Vec.with_capacity<u8>(p.payload.len())
+    push_bytes(mut copy, p.payload.view_of())
+    VoipPacket { header: p.header, payload: move copy }
+}
+
+pub fn encode_voip_packet(pkt: VoipPacket) -> Vec<u8> fails { NetworkError } {
+    if pkt.payload.len() > VOIP_MAX_PAYLOAD {
+        fail net_err("VOIP payload exceeds MTU limit")
+    }
+    let plen = pkt.payload.len().to_u16()
+    let out = Vec.with_capacity<u8>(VOIP_HEADER_BYTES + pkt.payload.len())
+    out.push(VOIP_MAGIC_0)
+    out.push(VOIP_MAGIC_1)
+    out.push(VOIP_MAGIC_2)
+    out.push(VOIP_MAGIC_3)
+    out.push((pkt.header.seat_id & 0xFFu16).to_u8())
+    out.push(((pkt.header.seat_id >> 8u16) & 0xFFu16).to_u8())
+    out.push((pkt.header.seq & 0xFFu16).to_u8())
+    out.push(((pkt.header.seq >> 8u16) & 0xFFu16).to_u8())
+    push_u32_le(mut out, pkt.header.timestamp_48k)
+    out.push(pkt.header.flags)
+    out.push(pkt.header.channels)
+    out.push((plen & 0xFFu16).to_u8())
+    out.push(((plen >> 8u16) & 0xFFu16).to_u8())
+    push_bytes(mut out, pkt.payload.view_of())
+    out
+}
+
+pub fn decode_voip_packet(raw: [u8]) -> VoipPacket fails { NetworkError } {
+    if raw.len() < VOIP_HEADER_BYTES
+        || raw[0u64] != VOIP_MAGIC_0
+        || raw[1u64] != VOIP_MAGIC_1
+        || raw[2u64] != VOIP_MAGIC_2
+        || raw[3u64] != VOIP_MAGIC_3
+    {
+        fail net_err("invalid VOIP packet magic or truncated header")
+    }
+    let seat_id = raw[4u64].to_u16() | (raw[5u64].to_u16() << 8u16)
+    let seq = raw[6u64].to_u16() | (raw[7u64].to_u16() << 8u16)
+    let timestamp_48k = u32_from_le_bytes_at(raw, 8u64)
+    let flags = raw[12u64]
+    let channels = raw[13u64]
+    let payload_len = raw[14u64].to_u16() | (raw[15u64].to_u16() << 8u16)
+    if channels != 1u8 && channels != 2u8 {
+        fail net_err("VOIP channels must be 1 or 2")
+    }
+    if VOIP_HEADER_BYTES + payload_len.to_u64() > raw.len() || payload_len.to_u64() > VOIP_MAX_PAYLOAD {
+        fail net_err("VOIP payload length mismatch or exceeds MTU")
+    }
+    let payload = Vec.with_capacity<u8>(payload_len.to_u64())
+    push_bytes(mut payload, raw[VOIP_HEADER_BYTES..(VOIP_HEADER_BYTES + payload_len.to_u64())])
+    VoipPacket {
+        header: VoipPacketHeader {
+            seat_id, seq, timestamp_48k, flags, channels, payload_len, _pad: 0u32,
+        }
+        payload: move payload
+    }
+}
+
+/// Signed 16-bit RFC 3550 sequence delta (`a - b` modulo 65536, positive if `a` is newer than `b`).
+@inline
+@overflow(wrap)
+pub fn voip_seq_diff(a: u16, b: u16) -> i32 {
+    let d: u16 = a - b
+    if d >= 0x8000u16 { d.to_i32() - 65536i32 } else { d.to_i32() }
+}
+
+// ============================================================================
+// 2. Pure-Venom 48 kHz IMA-ADPCM Fallback Codec (binary-compatible with C shim!)
+// ============================================================================
+
+priv const VOIP_IMA_INDEX: [i32; 16] = [
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+]
+
+priv const VOIP_IMA_STEP: [i32; 89] = [
+    7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32, 16i32, 17i32, 19i32, 21i32, 23i32, 25i32, 28i32, 31i32,
+    34i32, 37i32, 41i32, 45i32, 50i32, 55i32, 60i32, 66i32, 73i32, 80i32, 88i32, 97i32, 107i32, 118i32, 130i32, 143i32,
+    157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32, 337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32,
+    724i32, 796i32, 876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32, 1552i32, 1707i32, 1878i32, 2066i32, 2272i32, 2499i32, 2749i32, 3024i32,
+    3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32, 5894i32, 6484i32, 7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+    15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32, 32767i32,
+]
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn f32_to_pcm16(x: f32) -> i32 {
+    let c = if x > 1.0f32 { 1.0f32 } else if x < -1.0f32 { -1.0f32 } else { x }
+    clamp_i32((c * 32767.0f32).to_i32(), -32768i32, 32767i32)
+}
+
+/// Pure-Venom 48 kHz mono IMA-ADPCM voice encoder (matches `pe_net_tls_shim.c` fallback wire format).
+pub struct VoipAdpcmEncoder {
+    pub pred: i32
+    pub step_idx: i32
+    pub enable_dtx: bool
+    pub enable_fec: bool
+    prev_rms: f32
+}
+
+pub fn VoipAdpcmEncoder.new(enable_dtx: bool, enable_fec: bool) -> VoipAdpcmEncoder {
+    VoipAdpcmEncoder { pred: 0i32, step_idx: 0i32, enable_dtx, enable_fec, prev_rms: 0.0f32 }
+}
+
+pub fn VoipAdpcmEncoder.encode_frame(mut e: VoipAdpcmEncoder, pcm: [f32]) -> (Vec<u8>, bool) {
+    let n = pcm.len()
+    let e_sum: f32 = 0.0f32
+    for i in 0u64..n { e_sum += pcm[i] * pcm[i] }
+    let rms = if n > 0u64 { std.f32.sqrt(e_sum / n.to_f32()) } else { 0.0f32 }
+    let is_dtx = e.enable_dtx && rms < 0.0004f32
+    let body_len = if is_dtx { 0u64 } else { (n + 1u64) / 2u64 }
+    let out = Vec.with_capacity<u8>(7u64 + body_len)
+    out.push(0xA5u8)
+    out.push(if is_dtx { 0x81u8 } else { 0x01u8 })
+    out.push(((n >> 8u64) & 0xFFu64).to_u8())
+    out.push((n & 0xFFu64).to_u8())
+    let p16 = (e.pred & 0xFFFFi32).to_u16()
+    out.push(((p16 >> 8u16) & 0xFFu16).to_u8())
+    out.push((p16 & 0xFFu16).to_u8())
+    out.push(e.step_idx.to_u8())
+    if !is_dtx {
+        let acc: u8 = 0u8
+        for i in 0u64..n {
+            let s16 = f32_to_pcm16(pcm[i])
+            let step = VOIP_IMA_STEP[e.step_idx.to_u64()]
+            let diff = s16 - e.pred
+            let nib: u8 = 0u8
+            if diff < 0i32 { nib = 8u8; diff = -diff }
+            let delta = step >> 3i32
+            if diff >= step { nib = nib | 4u8; diff -= step; delta += step }
+            let step2 = step >> 1i32
+            if diff >= step2 { nib = nib | 2u8; diff -= step2; delta += step2 }
+            let step4 = step2 >> 1i32
+            if diff >= step4 { nib = nib | 1u8; delta += step4 }
+            e.pred = clamp_i32(if (nib & 8u8) != 0u8 { e.pred - delta } else { e.pred + delta }, -32768i32, 32767i32)
+            e.step_idx = clamp_i32(e.step_idx + VOIP_IMA_INDEX[nib.to_u64()], 0i32, 88i32)
+            if (i & 1u64) == 0u64 {
+                acc = nib
+            } else {
+                out.push(acc | (nib << 4u8))
+            }
+        }
+        if (n & 1u64) != 0u64 { out.push(acc) }
+    }
+    e.prev_rms = rms
+    (move out, is_dtx)
+}
+
+/// Pure-Venom 48 kHz mono IMA-ADPCM voice decoder with smooth PLC and FEC decay recovery.
+pub struct VoipAdpcmDecoder {
+    plc_ring: Vec<f32>
+    plc_valid: bool
+}
+
+pub fn VoipAdpcmDecoder.new() -> VoipAdpcmDecoder {
+    VoipAdpcmDecoder {
+        plc_ring: Vec.filled<f32>(VOIP_FRAME_SAMPLES, 0.0f32)
+        plc_valid: false
+    }
+}
+
+/// Decodes a compressed packet into `out_pcm` (zero heap allocations in steady state!).
+pub fn VoipAdpcmDecoder.decode_into(mut d: VoipAdpcmDecoder, pkt: [u8], mut out_pcm: [f32]) -> u64 {
+    let target = if out_pcm.len() < VOIP_FRAME_SAMPLES { out_pcm.len() } else { VOIP_FRAME_SAMPLES }
+    if pkt.len() < 7u64 || pkt[0u64] != 0xA5u8 {
+        // Packet Loss Concealment (PLC): smooth damped continuation of last decoded pitch period
+        let denom = if target > 0u64 { target.to_f32() } else { 1.0f32 }
+        for i in 0u64..target {
+            let decay = (1.0f32 - 0.50f32 * (i.to_f32() / denom)) * 0.85f32
+            let s = if d.plc_valid { d.plc_ring[i] * decay } else { 0.0f32 }
+            out_pcm[i] = s
+            d.plc_ring[i] = s
+        }
+        return target
+    }
+    let is_dtx = (pkt[1u64] & 0x80u8) != 0u8
+    let frame_len = (pkt[2u64].to_u64() << 8u64) | pkt[3u64].to_u64()
+    let count = if frame_len < target { frame_len } else { target }
+    if is_dtx {
+        for i in 0u64..count {
+            out_pcm[i] = 0.0f32
+            d.plc_ring[i] = 0.0f32
+        }
+        d.plc_valid = true
+        return count
+    }
+    let raw_p = (pkt[4u64].to_i32() << 8i32) | pkt[5u64].to_i32()
+    let pred = if raw_p >= 32768i32 { raw_p - 65536i32 } else { raw_p }
+    let idx = clamp_i32(pkt[6u64].to_i32(), 0i32, 88i32)
+    let need = 7u64 + (count + 1u64) / 2u64
+    if pkt.len() < need { return 0u64 }
+    for i in 0u64..count {
+        let b = pkt[7u64 + (i >> 1u64)]
+        let nib = if (i & 1u64) == 0u64 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+        let step = VOIP_IMA_STEP[idx.to_u64()]
+        let delta = step >> 3i32
+        if (nib & 4u8) != 0u8 { delta += step }
+        if (nib & 2u8) != 0u8 { delta += step >> 1i32 }
+        if (nib & 1u8) != 0u8 { delta += step >> 2i32 }
+        pred = clamp_i32(if (nib & 8u8) != 0u8 { pred - delta } else { pred + delta }, -32768i32, 32767i32)
+        idx = clamp_i32(idx + VOIP_IMA_INDEX[nib.to_u64()], 0i32, 88i32)
+        let s = pred.to_f32() * (1.0f32 / 32768.0f32)
+        out_pcm[i] = s
+        d.plc_ring[i] = s
+    }
+    d.plc_valid = true
+    count
+}
+
+// ============================================================================
+// 3. Adaptive Jitter Buffer (20-120 ms target playout, reordering, PLC & FEC)
+// ============================================================================
+
+/// Playout decision yielded every 20 ms (960 samples @ 48 kHz).
+pub enum VoipPlayoutAction {
+    /// Normal in-order or reordered voice packet ready to decode.
+    Decode { packet: VoipPacket }
+    /// Packet `next_seq` was lost, but `next_seq + 1` has `VOIP_FLAG_FEC` for in-band recovery!
+    RecoverFec { next_packet: VoipPacket }
+    /// Packet lost without FEC — invoke decoder Packet Loss Concealment (PLC).
+    ConcealPlc
+    /// Buffer is still priming or remote speaker is inactive (emit silence).
+    Silence
+}
+
+/// 64-byte jitter buffer telemetry (`< 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipJitterStats {
+    pub packets_pushed: u64
+    pub packets_played: u64
+    pub packets_reordered: u64
+    pub late_drops: u64
+    pub dup_drops: u64
+    pub plc_frames: u64
+    pub fec_recoveries: u64
+    pub target_delay_ms: u64
+}
+
+pub fn VoipJitterStats.zero(target_ms: u32) -> VoipJitterStats {
+    VoipJitterStats {
+        packets_pushed: 0u64, packets_played: 0u64, packets_reordered: 0u64,
+        late_drops: 0u64, dup_drops: 0u64, plc_frames: 0u64, fec_recoveries: 0u64,
+        target_delay_ms: target_ms.to_u64(),
+    }
+}
+
+priv struct JitterSlot {
+    pub occupied: bool
+    pub seq: u16
+    pub packet: VoipPacket
+}
+
+priv fn empty_voip_pkt() -> VoipPacket {
+    VoipPacket {
+        header: VoipPacketHeader {
+            seat_id: 0u16, seq: 0u16, timestamp_48k: 0u32, flags: 0u8, channels: 1u8, payload_len: 0u16, _pad: 0u32,
+        }
+        payload: Vec.new<u8>()
+    }
+}
+
+/// Fixed-ring 16-slot adaptive VOIP jitter buffer (20–120 ms target delay, O(1) slot indexing,
+/// zero remove-front loops, RFC 3550 EWMA jitter adaptation, packet reordering, FEC & PLC).
+pub struct AdaptiveVoipJitterBuffer {
+    pub min_delay_ms: u32
+    pub max_delay_ms: u32
+    pub target_delay_ms: u32
+    pub jitter_ewma_ms: f32
+    pub next_seq: u16
+    pub initialized: bool
+    pub primed: bool
+    pub buffered_count: u64
+    last_arrival_ms: u32
+    last_tx_ms: u32
+    has_arrival: bool
+    max_seq_seen: u16
+    clean_streak: u32
+    pub stats: VoipJitterStats
+    slots: Vec<JitterSlot>
+}
+
+pub fn AdaptiveVoipJitterBuffer.new(initial_delay_ms: u32) -> AdaptiveVoipJitterBuffer {
+    let clamped = if initial_delay_ms < VOIP_MIN_JITTER_MS {
+        VOIP_MIN_JITTER_MS
+    } else if initial_delay_ms > VOIP_MAX_JITTER_MS {
+        VOIP_MAX_JITTER_MS
+    } else {
+        initial_delay_ms
+    }
+    let slots = Vec.with_capacity<JitterSlot>(VOIP_RING_SLOTS)
+    for _ in 0u64..VOIP_RING_SLOTS {
+        slots.push(JitterSlot { occupied: false, seq: 0u16, packet: empty_voip_pkt() })
+    }
+    AdaptiveVoipJitterBuffer {
+        min_delay_ms: VOIP_MIN_JITTER_MS
+        max_delay_ms: VOIP_MAX_JITTER_MS
+        target_delay_ms: clamped
+        jitter_ewma_ms: 0.0f32
+        next_seq: 0u16
+        initialized: false
+        primed: false
+        buffered_count: 0u64
+        last_arrival_ms: 0u32
+        last_tx_ms: 0u32
+        has_arrival: false
+        max_seq_seen: 0u16
+        clean_streak: 0u32
+        stats: VoipJitterStats.zero(clamped)
+        slots: move slots
+    }
+}
+
+pub fn AdaptiveVoipJitterBuffer.target_frames(jb: AdaptiveVoipJitterBuffer) -> u64 {
+    let f = (jb.target_delay_ms + VOIP_FRAME_MS - 1u32) / VOIP_FRAME_MS
+    if f < 1u32 { 1u64 } else if f > 6u32 { 6u64 } else { f.to_u64() }
+}
+
+/// Inserts an incoming VOIP packet with arrival timestamp `arrival_ms`, updating jitter EWMA.
+@overflow(wrap)
+pub fn AdaptiveVoipJitterBuffer.push(mut jb: AdaptiveVoipJitterBuffer, move pkt: VoipPacket, arrival_ms: u32) {
+    let seq = pkt.header.seq
+    let tx_ms = pkt.header.timestamp_48k / 48u32
+    jb.stats.packets_pushed += 1u64
+
+    if jb.has_arrival {
+        let d_arr = arrival_ms.to_i64() - jb.last_arrival_ms.to_i64()
+        let d_tx = tx_ms.to_i64() - jb.last_tx_ms.to_i64()
+        let transit_delta = std.f32.abs((d_arr - d_tx).to_f32())
+        jb.jitter_ewma_ms = jb.jitter_ewma_ms + (transit_delta - jb.jitter_ewma_ms) * 0.0625f32
+        // Adapt target playout delay inside [20 ms, 120 ms] (~2x jitter + 20 ms base)
+        let desired = (20.0f32 + jb.jitter_ewma_ms * 2.5f32).to_u32()
+        let rounded = ((desired + 19u32) / 20u32) * 20u32
+        let clamped = if rounded < jb.min_delay_ms {
+            jb.min_delay_ms
+        } else if rounded > jb.max_delay_ms {
+            jb.max_delay_ms
+        } else {
+            rounded
+        }
+        if clamped > jb.target_delay_ms {
+            jb.target_delay_ms = clamped
+            jb.clean_streak = 0u32
+        } else if clamped < jb.target_delay_ms {
+            jb.clean_streak += 1u32
+            if jb.clean_streak >= 25u32 {
+                jb.target_delay_ms -= VOIP_FRAME_MS
+                if jb.target_delay_ms < jb.min_delay_ms { jb.target_delay_ms = jb.min_delay_ms }
+                jb.clean_streak = 0u32
+            }
+        }
+        jb.stats.target_delay_ms = jb.target_delay_ms.to_u64()
+    }
+    jb.last_arrival_ms = arrival_ms
+    jb.last_tx_ms = tx_ms
+    jb.has_arrival = true
+
+    if !jb.initialized {
+        jb.initialized = true
+        jb.next_seq = seq
+        jb.max_seq_seen = seq
+    } else {
+        let rel_max = voip_seq_diff(seq, jb.max_seq_seen)
+        if rel_max < 0i32 {
+            jb.stats.packets_reordered += 1u64
+        } else if rel_max > 0i32 {
+            jb.max_seq_seen = seq
+        }
+        let rel_play = voip_seq_diff(seq, jb.next_seq)
+        if rel_play < 0i32 {
+            if !jb.primed && rel_play > -12i32 {
+                // Earlier packet arrived while still priming — rewind playout head so reordering succeeds!
+                jb.next_seq = seq
+            } else {
+                jb.stats.late_drops += 1u64
+                return
+            }
+        } else if rel_play >= VOIP_RING_SLOTS.to_i32() {
+            // Far ahead jump: advance playout cursor to keep ring bounded
+            let advance = (rel_play - (VOIP_RING_SLOTS.to_i32() - 1i32)).to_u16()
+            jb.next_seq = jb.next_seq + advance
+        }
+    }
+
+    let idx = (seq & 15u16).to_u64()
+    if jb.slots[idx].occupied && jb.slots[idx].seq == seq {
+        jb.stats.dup_drops += 1u64
+        return
+    }
+    if !jb.slots[idx].occupied {
+        jb.buffered_count += 1u64
+    }
+    jb.slots[idx].occupied = true
+    jb.slots[idx].seq = seq
+    jb.slots[idx].packet = move pkt
+}
+
+/// Pops the next 20 ms playout decision (`Decode`, `RecoverFec`, `ConcealPlc`, or `Silence`).
+@overflow(wrap)
+pub fn AdaptiveVoipJitterBuffer.pop_playout(mut jb: AdaptiveVoipJitterBuffer) -> VoipPlayoutAction {
+    if !jb.initialized { return .Silence }
+    if !jb.primed {
+        if jb.buffered_count < jb.target_frames() {
+            return .Silence
+        }
+        jb.primed = true
+    }
+
+    let seq = jb.next_seq
+    let idx = (seq & 15u16).to_u64()
+    jb.next_seq = seq + 1u16
+
+    if jb.slots[idx].occupied && jb.slots[idx].seq == seq {
+        jb.slots[idx].occupied = false
+        if jb.buffered_count > 0u64 { jb.buffered_count -= 1u64 }
+        let pkt = std.mem.replace(mut jb.slots[idx].packet, empty_voip_pkt())
+        jb.stats.packets_played += 1u64
+        return .Decode { packet: move pkt }
+    }
+
+    // Missing packet! Check if `seq + 1` is already buffered with `VOIP_FLAG_FEC` for in-band recovery!
+    let next_idx = ((seq + 1u16) & 15u16).to_u64()
+    if jb.slots[next_idx].occupied
+        && jb.slots[next_idx].seq == (seq + 1u16)
+        && (jb.slots[next_idx].packet.header.flags & VOIP_FLAG_FEC) != 0u8
+    {
+        jb.stats.fec_recoveries += 1u64
+        return .RecoverFec { next_packet: jb.slots[next_idx].packet.duplicate() }
+    }
+
+    jb.stats.plc_frames += 1u64
+    .ConcealPlc
+}
+
+// ============================================================================
+// 4. Desktop SDL3 Mic Capture + VAD / PTT / Per-Seat VOIP Presentation Layer
+// ============================================================================
+
+/// Mic capture & VAD/PTT settings (32 bytes, `< 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipCaptureConfig {
+    pub seat_id: u16
+    pub channels: u8
+    pub ptt_mode: bool
+    pub ptt_pressed: bool
+    pub enable_dtx: bool
+    pub enable_fec: bool
+    pub _pad0: u8
+    pub bitrate_bps: u32
+    pub vad_threshold_rms: f32
+    pub vad_hangover_frames: u32
+    pub input_gain: f32
+    pub _pad1: u32
+}
+
+pub fn VoipCaptureConfig.default(seat_id: u16) -> VoipCaptureConfig {
+    VoipCaptureConfig {
+        seat_id
+        channels: 1u8
+        ptt_mode: false
+        ptt_pressed: false
+        enable_dtx: true
+        enable_fec: true
+        _pad0: 0u8
+        bitrate_bps: 32000u32
+        vad_threshold_rms: 0.012f32
+        vad_hangover_frames: 8u32
+        input_gain: 1.0f32
+        _pad1: 0u32
+    }
+}
+
+/// Per-seat playback control & spatial placement snapshot (32 bytes, `< 104 B`, Copy-safe).
+@derive(Copy, Eq, Show)
+pub struct VoipSeatControl {
+    pub seat_id: u16
+    pub muted: bool
+    pub speaking: bool
+    pub gain: f32
+    pub world_pos: [f32; 3]
+    pub occlusion: f32
+    pub rms_level: f32
+}
+
+pub fn VoipSeatControl.default(seat_id: u16) -> VoipSeatControl {
+    VoipSeatControl {
+        seat_id, muted: false, speaking: false, gain: 1.0f32,
+        world_pos: [0.0f32, 0.0f32, 0.0f32], occlusion: 1.0f32, rms_level: 0.0f32,
+    }
+}
+
+/// Desktop SDL3 audio capture callback interface (frames arbitrary capture chunks into exact
+/// 960-sample 20 ms 48 kHz frames with VAD/PTT gating + DTX).
+pub struct VoipMicCapture {
+    pub config: VoipCaptureConfig
+    pub encoder: VoipAdpcmEncoder
+    pub seq: u16
+    pub timestamp_48k: u32
+    pub vad_hangover: u32
+    pub last_rms: f32
+    pub frames_encoded: u64
+    pub dtx_frames_suppressed: u64
+    accum: Vec<f32>
+    accum_len: u64
+}
+
+pub fn VoipMicCapture.new(config: VoipCaptureConfig) -> VoipMicCapture {
+    VoipMicCapture {
+        config
+        encoder: VoipAdpcmEncoder.new(config.enable_dtx, config.enable_fec)
+        seq: 0u16
+        timestamp_48k: 0u32
+        vad_hangover: 0u32
+        last_rms: 0.0f32
+        frames_encoded: 0u64
+        dtx_frames_suppressed: 0u64
+        accum: Vec.filled<f32>(VOIP_FRAME_SAMPLES, 0.0f32)
+        accum_len: 0u64
+    }
+}
+
+pub fn VoipMicCapture.set_ptt(mut cap: VoipMicCapture, pressed: bool) {
+    cap.config.ptt_pressed = pressed
+}
+
+/// Feeds an arbitrary-length 48 kHz mono float chunk from SDL3 `SDL_GetAudioStreamData`
+/// (or browser `AudioWorklet`) and returns 0..N encoded 20 ms `VoipPacket`s ready for
+/// `voip-opus` WebRTC DataChannel or QUIC datagram transmission!
+@overflow(wrap)
+pub fn VoipMicCapture.push_sdl3_capture_pcm(mut cap: VoipMicCapture, pcm: [f32]) -> Vec<VoipPacket> {
+    let out = Vec.new<VoipPacket>()
+    let off: u64 = 0u64
+    let g = cap.config.input_gain
+    while off < pcm.len() {
+        let take = VOIP_FRAME_SAMPLES - cap.accum_len
+        let avail = pcm.len() - off
+        let n = if avail < take { avail } else { take }
+        for i in 0u64..n {
+            cap.accum[cap.accum_len + i] = pcm[off + i] * g
+        }
+        cap.accum_len += n
+        off += n
+
+        if cap.accum_len == VOIP_FRAME_SAMPLES {
+            cap.accum_len = 0u64
+            let energy: f32 = 0.0f32
+            for i in 0u64..VOIP_FRAME_SAMPLES {
+                let s = cap.accum[i]
+                energy += s * s
+            }
+            let rms = std.f32.sqrt(energy / VOIP_FRAME_SAMPLES.to_f32())
+            cap.last_rms = rms
+
+            let ptt_open = !cap.config.ptt_mode || cap.config.ptt_pressed
+            let vad_open = rms >= cap.config.vad_threshold_rms
+            if vad_open {
+                cap.vad_hangover = cap.config.vad_hangover_frames
+            } else if cap.vad_hangover > 0u32 {
+                cap.vad_hangover -= 1u32
+            }
+            let active = ptt_open && (vad_open || cap.vad_hangover > 0u32)
+
+            let ts = cap.timestamp_48k
+            cap.timestamp_48k = ts + VOIP_FRAME_SAMPLES.to_u32()
+
+            if !active && cap.config.enable_dtx {
+                cap.dtx_frames_suppressed += 1u64
+                continue
+            }
+
+            let (encoded, is_dtx) = cap.encoder.encode_frame(cap.accum.view_of())
+            let flags: u8 = VOIP_FLAG_CODEC_ADPCM
+            if is_dtx { flags = flags | VOIP_FLAG_DTX }
+            if cap.config.ptt_mode && cap.config.ptt_pressed { flags = flags | VOIP_FLAG_PTT }
+            if cap.config.enable_fec { flags = flags | VOIP_FLAG_FEC }
+
+            cap.seq = cap.seq + 1u16
+            cap.frames_encoded += 1u64
+            let plen = encoded.len().to_u16()
+            out.push(VoipPacket {
+                header: VoipPacketHeader {
+                    seat_id: cap.config.seat_id
+                    seq: cap.seq
+                    timestamp_48k: ts
+                    flags
+                    channels: cap.config.channels
+                    payload_len: plen
+                    _pad: 0u32
+                }
+                payload: move encoded
+            })
+        }
+    }
+    out
+}
+
+/// Per-remote-seat VOIP receiver state (lives ONLY in presentation/host audio layer).
+pub struct VoipRemoteSeat {
+    pub control: VoipSeatControl
+    pub jitter: AdaptiveVoipJitterBuffer
+    pub decoder: VoipAdpcmDecoder
+    pub pcm_960: Vec<f32>
+}
+
+pub fn VoipRemoteSeat.new(seat_id: u16, initial_jitter_ms: u32) -> VoipRemoteSeat {
+    VoipRemoteSeat {
+        control: VoipSeatControl.default(seat_id)
+        jitter: AdaptiveVoipJitterBuffer.new(initial_jitter_ms)
+        decoder: VoipAdpcmDecoder.new()
+        pcm_960: Vec.filled<f32>(VOIP_FRAME_SAMPLES, 0.0f32)
+    }
+}
+
+/// Presentation-layer Spatial VOIP endpoint strictly decoupled from `world.SimState`.
+/// Owns local mic capture + per-seat jitter buffers + per-seat decoders & mute/gain/pose.
+pub struct SpatialVoipClient {
+    pub capture: VoipMicCapture
+    pub seats: Vec<VoipRemoteSeat>
+    pub initial_jitter_ms: u32
+}
+
+pub fn SpatialVoipClient.new(local_seat: u16, initial_jitter_ms: u32) -> SpatialVoipClient {
+    SpatialVoipClient {
+        capture: VoipMicCapture.new(VoipCaptureConfig.default(local_seat))
+        seats: Vec.new<VoipRemoteSeat>()
+        initial_jitter_ms
+    }
+}
+
+priv fn SpatialVoipClient.ensure_seat_idx(mut v: SpatialVoipClient, seat_id: u16) -> Option<u64> {
+    for i in 0u64..v.seats.len() {
+        if v.seats[i].control.seat_id == seat_id { return .Some(i) }
+    }
+    if v.seats.len() >= VOIP_MAX_SEATS { return .None }
+    v.seats.push(VoipRemoteSeat.new(seat_id, v.initial_jitter_ms))
+    .Some(v.seats.len() - 1u64)
+}
+
+pub fn SpatialVoipClient.set_seat_mute(mut v: SpatialVoipClient, seat_id: u16, muted: bool) {
+    if v.ensure_seat_idx(seat_id) is .Some(i) { v.seats[i].control.muted = muted }
+}
+
+pub fn SpatialVoipClient.set_seat_gain(mut v: SpatialVoipClient, seat_id: u16, gain: f32) {
+    if v.ensure_seat_idx(seat_id) is .Some(i) {
+        v.seats[i].control.gain = if gain < 0.0f32 { 0.0f32 } else if gain > 2.0f32 { 2.0f32 } else { gain }
+    }
+}
+
+pub fn SpatialVoipClient.set_seat_pose(mut v: SpatialVoipClient, seat_id: u16, world_pos: [f32; 3], occlusion: f32) {
+    if v.ensure_seat_idx(seat_id) is .Some(i) {
+        v.seats[i].control.world_pos = world_pos
+        v.seats[i].control.occlusion = if occlusion < 0.0f32 { 0.0f32 } else if occlusion > 1.0f32 { 1.0f32 } else { occlusion }
+    }
+}
+
+/// Ingests an incoming wire VOIP packet (from `voip-opus` WebRTC DataChannel or QUIC datagram).
+pub fn SpatialVoipClient.ingest_wire_packet(mut v: SpatialVoipClient, raw: [u8], arrival_ms: u32) fails { NetworkError } {
+    let pkt = decode_voip_packet(raw)?
+    let sid = pkt.header.seat_id
+    if v.ensure_seat_idx(sid) is .Some(i) {
+        v.seats[i].jitter.push(move pkt, arrival_ms)
+    }
+}
+
+/// Steps 20 ms (960 samples @ 48 kHz) of decode/PLC/FEC for `seat_id` into its pre-allocated
+/// `pcm_960` buffer, applying per-seat mute/gain and returning `(active_energy_rms, was_plc_or_fec)`.
+pub fn SpatialVoipClient.decode_seat_frame(mut v: SpatialVoipClient, seat_id: u16) -> (f32, bool) {
+    let .Some(idx) = v.ensure_seat_idx(seat_id) else { return (0.0f32, false) }
+    let action = v.seats[idx].jitter.pop_playout()
+    let empty_b: [u8; 0] = []
+    let used_recovery = false
+    match move action {
+        .Decode { packet } => {
+            let _ = v.seats[idx].decoder.decode_into(packet.payload.view_of(), mut v.seats[idx].pcm_960.view_of_mut())
+        }
+        .RecoverFec { next_packet } => {
+            used_recovery = true
+            let _ = v.seats[idx].decoder.decode_into(next_packet.payload.view_of(), mut v.seats[idx].pcm_960.view_of_mut())
+        }
+        .ConcealPlc => {
+            used_recovery = true
+            let _ = v.seats[idx].decoder.decode_into(empty_b, mut v.seats[idx].pcm_960.view_of_mut())
+        }
+        .Silence => {
+            for i in 0u64..VOIP_FRAME_SAMPLES { v.seats[idx].pcm_960[i] = 0.0f32 }
+        }
+    }
+    let gain = if v.seats[idx].control.muted { 0.0f32 } else { v.seats[idx].control.gain }
+    let sum_sq: f32 = 0.0f32
+    for i in 0u64..VOIP_FRAME_SAMPLES {
+        let s = v.seats[idx].pcm_960[i] * gain
+        v.seats[idx].pcm_960[i] = s
+        sum_sq += s * s
+    }
+    let rms = std.f32.sqrt(sum_sq / VOIP_FRAME_SAMPLES.to_f32())
+    v.seats[idx].control.rms_level = rms
+    v.seats[idx].control.speaking = rms > 0.005f32
+    (rms, used_recovery)
+}

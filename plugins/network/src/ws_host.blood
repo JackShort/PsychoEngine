@@ -551,6 +551,20 @@ priv fn handle_ws_text_frame_shared(
                 let _ = st.enqueue_conn(conn_id, .Binary { data: move bin })
             }
         })
+    } else if kind == "rtc.offer" || kind == "rtc.answer" || kind == "rtc.ice" || kind == "rtc.ice_servers" {
+        let id = json_u32_field(val, "id").unwrap_or(0u32)
+        let invitation = json_str_field(val, "invitation").unwrap_or("")
+        let body = Vec.with_capacity<u8>(payload.len())
+        push_bytes(mut body, payload)
+        let ticket = WsTicket.WsJson { id, conn_id, invitation: invitation.clone(), datagram: false }
+        let pending = WsPending { ticket: move ticket, request: .Message { invitation: move invitation, body: move body } }
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            if !st.push_incoming(move pending) {
+                let _ = st.enqueue_conn(conn_id, .Text {
+                    text: "{\"type\":\"res\",\"id\":${id},\"status\":503,\"body\":{\"message\":\"The game host is busy.\"}}"
+                })
+            }
+        })
     } else if kind == "datagrams" && json_bool_field(val, "on") == .Some(false) {
         let invitation = json_str_field(val, "invitation").unwrap_or("")
         std.sync.Shared.with_mutex(shared, |mut st| {
@@ -1811,7 +1825,13 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
         .Message { invitation, body } => {
             let text = utf8_from_slice(body.view_of()) catch { _ => return HostReply.json(400u16, "{\"message\":\"invalid utf8\"}") }
             let val = std.json.Value.parse(text) catch { _ => return HostReply.json(400u16, "{\"message\":\"invalid json\"}") }
-            let op = json_str_field(val, "op").unwrap_or("")
+            let op = match json_str_field(val, "op") {
+                .Some(s) => s
+                .None => {
+                    let ty = json_str_field(val, "type").unwrap_or("")
+                    if ty.starts_with("rtc.") { ty } else { "" }
+                }
+            }
 
             // 1. Lobby operations (`lobby_info`, `lobby_claim`, `lobby.join`, `lobby_spectate`, `leave_spectator`)
             if op == "lobby_info" {
@@ -2106,10 +2126,86 @@ pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest,
                 let pid = json_str_field(val, "patchId").unwrap_or("")
                 let ver = json_u32_field(val, "version").unwrap_or(1u32)
                 return HostReply.json(200u16, "{\"recorded\":true,\"ok\":${ok_flag},\"patchId\":${json_str_lit(pid)},\"version\":${ver},\"acks\":${rt.room.hotpatches.peer_acks}}")
+            } else if op == "rtc.ice_servers" {
+                if val is .Object { keys, values } {
+                    let updated_servers: Option<Vec<IceServerConfig>> = .None
+                    let next_policy = rt.lobby.rtc_ice_policy
+                    for ki in 0u64..keys.len() {
+                        if keys[ki] == "iceServers" {
+                            match try ice_servers_from_json(values[ki]) {
+                                .Ok(list) => { updated_servers = .Some(move list) }
+                                .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                            }
+                        } else if keys[ki] == "iceTransportPolicy" {
+                            if values[ki] is .Str { value } {
+                                match try IceTransportPolicy.parse(value) {
+                                    .Ok(p) => { next_policy = p }
+                                    .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                                }
+                            }
+                        }
+                    }
+                    if updated_servers is .Some(list) {
+                        if (try rt.lobby.set_ice_servers(move list, next_policy)) is .Err(e) {
+                            return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                        }
+                    }
+                }
+                return HostReply.json(200u16, rt.lobby.ice_servers_json())
+            } else if op == "rtc.offer" || op == "rtc.answer" || op == "rtc.ice" {
+                let sig = WebRtcSignalMessage.from_json(val, .Some(seat)) catch { e =>
+                    return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                }
+                let to_seat = sig.to_seat
+                if to_seat >= rt.room.config.seats.len() {
+                    return HostReply.json(404u16, "{\"message\":\"unknown target WebRTC seat\"}")
+                }
+                if (try rt.lobby.route_rtc_signal(move sig)) is .Err(e) {
+                    return HostReply.json(429u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
+                }
+                return HostReply.json(200u16, "{\"ok\":true,\"routed\":true,\"op\":${json_str_lit(op)},\"fromSeat\":${seat},\"toSeat\":${to_seat}}")
+            } else if op == "rtc.poll" {
+                let drained = rt.lobby.drain_rtc_signals_for(seat)
+                let arr = Vec.new<u8>()
+                arr.push(91u8)
+                for di in 0u64..drained.len() {
+                    if di > 0u64 { arr.push(44u8) }
+                    let sj = drained[di].to_json()
+                    let sb: [u8] = sj
+                    push_bytes(mut arr, sb)
+                }
+                arr.push(93u8)
+                return HostReply.json(200u16, "{\"ok\":true,\"seat\":${seat},\"signals\":${std.text.from_utf8_lossy(arr.view_of())}}")
             }
             HostReply.json(400u16, "{\"message\":\"unknown peer op\"}")
         }
     }
+}
+
+/// Pushes any pending WebRTC signaling envelopes (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`)
+/// from `rt.lobby` to subscribed WebSocket peers by seat!
+pub fn RoomHostRuntime.push_rtc_signals(mut rt: RoomHostRuntime, host: WsHostHandle) -> u64 {
+    let sent: u64 = 0u64
+    let remaining = Vec.new<WebRtcSignalMessage>()
+    let queued = std.mem.replace(mut rt.lobby.rtc_signals, Vec.new<WebRtcSignalMessage>())
+    for qi in 0u64..queued.len() {
+        let to_seat = queued[qi].to_seat
+        let delivered = false
+        for ii in 0u64..rt.invitations.len() {
+            if rt.invitations[ii].seat == to_seat && rt.invitations[ii].active(rt.room) {
+                let key = rt.invitations[ii].key
+                if host.has_subscriber(key) && host.push(key, HostReply.json(200u16, queued[qi].to_json())) {
+                    delivered = true
+                    sent += 1u64
+                }
+            }
+        }
+        if !delivered {
+            remaining.push(queued[qi].duplicate())
+        }
+    }
+    rt.lobby.rtc_signals = move remaining
+    sent
 }
 
 /// Pushes any pending live hot-patch / rollback broadcasts (`kind: "hotpatch"` / `"hotpatch_rollback"`)

@@ -1,0 +1,870 @@
+/// Comprehensive unit, integration, trigger-reentrancy, `std.Cow` O(1) clone/rollback
+/// proof (`docs/shared-state.md`), and `pkg/verify` property-based tests for the
+/// Lean Venom Ability & Hierarchical Dot-Tag Kit in `packages/pe-kits/src/actions.blood`.
+namespace pe_kits
+
+// ---------------------------------------------------------------------------
+// Helpers for inspecting emitted `AbilityEvent` logs
+// ---------------------------------------------------------------------------
+
+priv fn events_has_tag_added(evs: [AbilityEvent], tag: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] is .TagAdded { tag: t, .. } {
+            if t == tag { return true }
+        }
+    }
+    false
+}
+
+priv fn events_has_tag_removed(evs: [AbilityEvent], tag: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] is .TagRemoved { tag: t, .. } {
+            if t == tag { return true }
+        }
+    }
+    false
+}
+
+priv fn events_has_gameplay(evs: [AbilityEvent], event_tag: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] is .GameplayEvent { event_tag: t, .. } {
+            if t == event_tag { return true }
+        }
+    }
+    false
+}
+
+priv fn events_count_periodic(evs: [AbilityEvent], effect_id: str) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..evs.len() {
+        if evs[i] is .PeriodicTick { effect_id: id, .. } {
+            if id == effect_id { n += 1u32 }
+        }
+    }
+    n
+}
+
+priv fn events_has_ability_cancelled(evs: [AbilityEvent], ability_id: str) -> bool {
+    for i in 0u64..evs.len() {
+        if evs[i] is .AbilityCancelled { ability_id: id, .. } {
+            if id == ability_id { return true }
+        }
+    }
+    false
+}
+
+priv fn events_count_depth_limit(evs: [AbilityEvent]) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..evs.len() {
+        if evs[i] is .TriggerDepthLimitHit { .. } { n += 1u32 }
+    }
+    n
+}
+
+priv fn events_max_trigger_depth(evs: [AbilityEvent]) -> u32 {
+    let mx: u32 = 0u32
+    for i in 0u64..evs.len() {
+        if evs[i] is .TriggerFired { depth, .. } {
+            if depth > mx { mx = depth }
+        }
+    }
+    mx
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hierarchical Dot-Tags, Ref-Counted TagContainer, TagQuery & ActionCondition
+// ---------------------------------------------------------------------------
+
+test "ability_tags: hierarchical dot-boundary matching, GameplayTag, and ref-counted TagContainer" {
+    // Validation & GameplayTag helpers
+    assert is_valid_gameplay_tag("state.debuff.stunned")
+    assert is_valid_gameplay_tag("ability.attack.melee.heavy")
+    assert is_valid_gameplay_tag("grounded")
+    assert !is_valid_gameplay_tag("")
+    assert !is_valid_gameplay_tag(".leading")
+    assert !is_valid_gameplay_tag("trailing.")
+    assert !is_valid_gameplay_tag("state..debuff")
+    assert !is_valid_gameplay_tag("state.bad tag")
+
+    let parsed = match GameplayTag.parse("  state.debuff.stunned  ") {
+        .Ok(t) => move t
+        .Err(_) => { assert false; return }
+    }
+    assert parsed.path == "state.debuff.stunned"
+    assert parsed.depth() == 3u32
+    assert parsed.matches_str("state")
+    assert parsed.matches_str("state.debuff")
+    assert parsed.matches_str("state.debuff.stunned")
+    assert !parsed.matches_str("state.debuffed")
+    assert !parsed.matches_str("state.deb")
+    let p1 = match parsed.parent() { .Some(p) => move p, .None => { assert false; return } }
+    assert p1.path == "state.debuff" && p1.depth() == 2u32
+    let p2 = match p1.parent() { .Some(p) => move p, .None => { assert false; return } }
+    assert p2.path == "state" && p2.depth() == 1u32
+    assert p2.parent() is .None
+
+    // Strict dot-boundary check including ASCII '-' (45) < '.' (46) < 'e' (101) neighbors!
+    let tc = TagContainer.new()
+    assert tc.add_tag("state.debuff-alt")
+    assert tc.add_tag("state.debuffed")
+    assert !tc.has_tag("state.debuff")
+    assert !tc.has_tag_exact("state.debuff")
+
+    // Overlapping ref-counted grants of "state.debuff.stunned"
+    assert tc.add_tag("state.debuff.stunned")   // 0 -> 1 (newly added!)
+    assert !tc.add_tag("state.debuff.stunned")  // 1 -> 2 (already present!)
+    assert tc.count_exact("state.debuff.stunned") == 2u32
+    assert tc.has_tag("state.debuff")
+    assert tc.has_tag("state")
+    assert tc.has_tag("state.debuff.stunned")
+    assert !tc.has_tag_exact("state.debuff")
+    assert tc.has_tag_exact("state.debuff.stunned")
+
+    // Removing once decrements 2 -> 1 (STILL stunned!)
+    assert !tc.remove_tag("state.debuff.stunned")
+    assert tc.count_exact("state.debuff.stunned") == 1u32
+    assert tc.has_tag("state.debuff")
+    assert tc.has_tag_exact("state.debuff.stunned")
+
+    // Removing second time drops 1 -> 0 and removes tag cleanly
+    assert tc.remove_tag("state.debuff.stunned")
+    assert tc.count_exact("state.debuff.stunned") == 0u32
+    assert !tc.has_tag("state.debuff")
+    assert !tc.has_tag_exact("state.debuff.stunned")
+
+    // Removing an absent tag MUST NOT copy the Cow map!
+    let snap_tc = tc.clone()
+    assert snap_tc.shares(tc)
+    assert !tc.remove_tag("state.nonexistent")
+    assert snap_tc.shares(tc)
+}
+
+test "ability_tags: TagQuery and seamless ActionCondition hierarchical tag integration" {
+    let tc = TagContainer.new()
+    let _ = tc.add_tag("state.movement.grounded")
+    let _ = tc.add_tag("weapon.melee.sword")
+    let _ = tc.add_tag("state.debuffed") // Must NOT trigger forbid "state.debuff"!
+
+    let q = TagQuery.empty()
+    q.require("state.movement")
+    q.require_one_of("weapon.melee")
+    q.require_one_of("weapon.ranged")
+    q.forbid("state.debuff")
+    assert q.matches(tc)
+
+    // Adding "state.debuff.frozen" immediately blocks via hierarchical forbid "state.debuff"!
+    let _ = tc.add_tag("state.debuff.frozen")
+    match q.check(tc) {
+        .Err(e) => assert e.reason == "tag_forbidden" && e.id == "state.debuff"
+        .Ok(()) => assert false
+    }
+    let _ = tc.remove_tag("state.debuff.frozen")
+    assert q.matches(tc)
+
+    // Integrate seamlessly into legacy `ActionCondition` & `ActionBook` / `ActionState`!
+    let book = ActionBook.new()
+    let heavy = ActionDef.new()
+    heavy.when.require_tags.push("state.grounded")
+    heavy.when.forbid_tags.push("state.debuff")
+    let _ = book.actions.insert("ability.attack.melee.heavy", move heavy)
+
+    let st = act_initial(book)
+    let _ = st.tags.insert("state.grounded.stone", true)
+    let _ = st.tags.insert("state.debuffed", true) // not a child of "state.debuff"
+    let _ = st.tags.insert("state.debuff.frozen", false) // explicitly false must not block
+    assert act_execute(book, mut st, "ability.attack.melee.heavy", ActionCtx.at(1u32)) is .Ok(())
+
+    // Setting "state.debuff.stunned" = true blocks via hierarchical forbid "state.debuff"!
+    let _ = st.tags.insert("state.debuff.stunned", true)
+    match act_execute(book, mut st, "ability.attack.melee.heavy", ActionCtx.at(2u32)) {
+        .Err(e) => assert e.reason == "tag_forbidden" && e.id == "state.debuff"
+        .Ok(()) => assert false
+    }
+    assert act_check_tag_query(st, q) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Typed `AttributeSet` Aggregation Math & Dynamic `max_health` Clamping
+// ---------------------------------------------------------------------------
+
+test "ability_tags: AttributeSet fixed-order aggregation (Override, AddFlat, MultiplyPct, MultiplyFactor, AddPost) and dynamic clamping" {
+    let attrs = AttributeSet.new()
+    attrs.define_simple("damage", 100.0)
+    attrs.define_attribute("max_health", 100.0, .Some(1.0), .None, .None)
+    attrs.define_vital("health", 100.0, "max_health")
+
+    // Verify typed AttributeId accessors
+    let dmg_id = AttributeId.new("damage")
+    assert dmg_id.is_valid()
+    assert attrs.get_base_id(dmg_id) == .Some(100.0)
+    assert attrs.get_current_id(dmg_id) == .Some(100.0)
+
+    // Pipeline: ((100 + 20 + 5) * (1 + 0.20 + 0.30) * (1.2 * 0.5)) + (7.5 + 10.0)
+    // = (125 * 1.5 * 0.6) + 17.5 = 112.5 + 17.5 = 130.0
+    let mods_a = [
+        AttributeModifier.add_flat("damage", 20.0),
+        AttributeModifier.mul_pct("damage", 0.20),
+        AttributeModifier.mul_factor("damage", 1.2),
+        AttributeModifier.add_post("damage", 7.5),
+        AttributeModifier.add_flat("damage", 5.0),
+        AttributeModifier.mul_pct("damage", 0.30),
+        AttributeModifier.mul_factor("damage", 0.5),
+        AttributeModifier.add_post("damage", 10.0),
+    ]
+    // Permuted order MUST yield the exact same deterministic value!
+    let mods_b = [
+        AttributeModifier.add_post("damage", 10.0),
+        AttributeModifier.mul_factor("damage", 0.5),
+        AttributeModifier.mul_pct("damage", 0.30),
+        AttributeModifier.add_flat("damage", 5.0),
+        AttributeModifier.add_post("damage", 7.5),
+        AttributeModifier.mul_factor("damage", 1.2),
+        AttributeModifier.mul_pct("damage", 0.20),
+        AttributeModifier.add_flat("damage", 20.0),
+    ]
+
+    let ch1 = attrs.recalculate(mods_a)
+    assert ch1.len() == 1u64
+    let dmg_a = attrs.get_current_or("damage", -1.0)
+    assert std.f64.abs(dmg_a - 130.0) < 1e-12
+
+    // Re-running with identical result MUST NOT mutate or copy Cow!
+    let snap_attrs = attrs.clone()
+    let ch_noop = attrs.recalculate(mods_b)
+    assert ch_noop.is_empty()
+    assert snap_attrs.shares(attrs)
+
+    // Override precedence: highest priority wins; ties broken by latest modifier!
+    let mods_ov = [
+        AttributeModifier.add_flat("damage", 500.0),
+        AttributeModifier.override_val("damage", 50.0, 1i32),
+        AttributeModifier.override_val("damage", 12.0, 5i32),
+        AttributeModifier.override_val("damage", 77.0, 2i32), // lower priority than 5
+    ]
+    let _ = attrs.recalculate(mods_ov)
+    assert attrs.get_current_or("damage", -1.0) == 12.0
+
+    let mods_ov_tie = [
+        AttributeModifier.override_val("damage", 12.0, 5i32),
+        AttributeModifier.override_val("damage", 99.0, 5i32), // same priority, later wins!
+    ]
+    let _ = attrs.recalculate(mods_ov_tie)
+    assert attrs.get_current_or("damage", -1.0) == 99.0
+
+    // Removing overrides restores exact 130.0
+    let _ = attrs.recalculate(mods_a)
+    assert std.f64.abs(attrs.get_current_or("damage", -1.0) - 130.0) < 1e-12
+
+    // Dynamic `max_attribute` clamping: "health" <= current("max_health") even though "health" < "max_health" alphabetically!
+    assert attrs.modify_base("health", 50.0) is .Ok((_, v1)) && v1 == 100.0 // clamped to max_health=100
+    assert attrs.modify_base("health", -250.0) is .Ok((_, v2)) && v2 == 0.0 // clamped to min_bound=0
+    assert attrs.set_base("health", 80.0) is .Ok((_, v3)) && v3 == 80.0
+
+    // Buff max_health +50 -> max_health.current = 150, then buff health +60 -> health.current = 140 (<= 150!)
+    let mh_buff = [
+        AttributeModifier.add_flat("max_health", 50.0),
+        AttributeModifier.add_flat("health", 60.0),
+    ]
+    let _ = attrs.recalculate(mh_buff)
+    assert attrs.get_current_or("max_health", -1.0) == 150.0
+    assert attrs.get_current_or("health", -1.0) == 140.0
+
+    // Remove max_health buff while keeping health +60 -> health.current clamps down to 100.0!
+    let only_hp = [AttributeModifier.add_flat("health", 60.0)]
+    let _ = attrs.recalculate(only_hp)
+    assert attrs.get_current_or("max_health", -1.0) == 100.0
+    assert attrs.get_current_or("health", -1.0) == 100.0
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stacking Policies, Instant Damage, Periodic DoT/HoT, Expiry & Cleanse
+// ---------------------------------------------------------------------------
+
+test "ability_tags: stacking policies, Instant damage, Periodic poison DoT, immunity, and Cleanse" {
+    let sys = AbilitySystem.new()
+    sys.define_attribute("max_health", 100.0, .Some(1.0), .None, .None)
+    sys.define_vital_attribute("health", 100.0, "max_health")
+    sys.define_simple_attribute("damage", 100.0)
+    sys.define_simple_attribute("speed", 10.0)
+
+    // A. `StackAdd { max_stacks: 3 }` scales AddFlat and MultiplyFactor (`factor^stacks`) and caps at 3!
+    let fury = EffectSpec.timed("effect.buff.fury", 4u32, .StackAdd { max_stacks: 3u32 })
+    fury.modifiers.push(AttributeModifier.add_flat("damage", 10.0))
+    fury.grant_tags.push("state.buff.fury")
+
+    let r1 = match sys.apply_effect(fury, 1u32) { .Ok((r, _)) => r, .Err(_) => { assert false; return } }
+    assert r1.applied && !r1.refreshed && r1.stacks == 1u32 && sys.get_current_or("damage", 0.0) == 110.0
+    assert sys.tag_count("state.buff.fury") == 1u32
+
+    let r2 = match sys.apply_effect(fury, 2u32) { .Ok((r, _)) => r, .Err(_) => { assert false; return } }
+    assert r2.applied && r2.refreshed && r2.stacks == 2u32 && sys.get_current_or("damage", 0.0) == 120.0
+    assert sys.tag_count("state.buff.fury") == 1u32 // Single stacked instance holds 1 tag ref
+
+    let r3 = match sys.apply_effect(fury, 3u32) { .Ok((r, _)) => r, .Err(_) => { assert false; return } }
+    let r4 = match sys.apply_effect(fury, 4u32) { .Ok((r, _)) => r, .Err(_) => { assert false; return } }
+    assert r3.stacks == 3u32 && r4.stacks == 3u32 // Capped at max_stacks=3!
+    assert sys.get_current_or("damage", 0.0) == 130.0
+    assert sys.active_effect_count() == 1u64
+
+    // MultiplyFactor stacking: 0.9^2 = 0.81
+    let chill = EffectSpec.timed("effect.debuff.chill", 5u32, .StackAdd { max_stacks: 3u32 })
+    chill.modifiers.push(AttributeModifier.mul_factor("speed", 0.9))
+    chill.grant_tags.push("state.debuff.chilled")
+    assert sys.apply_effect(chill, 4u32) is .Ok(_)
+    assert sys.apply_effect(chill, 4u32) is .Ok(_)
+    assert std.f64.abs(sys.get_current_or("speed", 0.0) - 8.1) < 1e-12
+
+    // B. `RefreshDuration` resets remaining ticks without increasing instance count
+    let haste = EffectSpec.timed("effect.buff.haste", 3u32, .RefreshDuration)
+    haste.modifiers.push(AttributeModifier.add_post("speed", 2.0))
+    haste.grant_tags.push("state.buff.haste")
+    assert sys.apply_effect(haste, 4u32) is .Ok(_)
+    let _ = sys.step_tick(5u32)
+    let _ = sys.step_tick(6u32) // 1 tick left on haste
+    assert sys.has_tag("state.buff.haste")
+    let ref_res = match sys.apply_effect(haste, 6u32) { .Ok((r, _)) => r, .Err(_) => { assert false; return } }
+    assert ref_res.applied && ref_res.refreshed
+    let _ = sys.step_tick(7u32)
+    let _ = sys.step_tick(8u32) // Would have expired at tick 7 if not refreshed!
+    assert sys.has_tag("state.buff.haste")
+    // Fury applied at tick 4 (4 ticks) expired at tick 8!
+    assert !sys.has_tag("state.buff.fury")
+    assert sys.get_current_or("damage", 0.0) == 100.0
+
+    // C. `ReplaceIfStronger`: weaker ignored, stronger replaces without flickering shared tags!
+    let shield_weak = EffectSpec.timed("effect.buff.might", 10u32, .ReplaceIfStronger)
+    shield_weak.modifiers.push(AttributeModifier.add_flat("damage", 15.0))
+    shield_weak.grant_tags.push("state.buff.might")
+    let shield_strong = EffectSpec.timed("effect.buff.might", 10u32, .ReplaceIfStronger)
+    shield_strong.modifiers.push(AttributeModifier.add_flat("damage", 40.0))
+    shield_strong.grant_tags.push("state.buff.might")
+
+    assert sys.apply_effect(shield_strong, 8u32) is .Ok(_)
+    assert sys.get_current_or("damage", 0.0) == 140.0
+    let (wk_res, _) = match sys.apply_effect(shield_weak, 8u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert !wk_res.applied && sys.get_current_or("damage", 0.0) == 140.0
+
+    let shield_mega = EffectSpec.timed("effect.buff.might", 10u32, .ReplaceIfStronger)
+    shield_mega.modifiers.push(AttributeModifier.add_flat("damage", 60.0))
+    shield_mega.grant_tags.push("state.buff.might")
+    let (mg_res, mg_evs) = match sys.apply_effect(shield_mega, 8u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert mg_res.applied && sys.get_current_or("damage", 0.0) == 160.0
+    // Shared tag "state.buff.might" did NOT flicker off and back on!
+    assert !events_has_tag_removed(mg_evs.view_of(), "state.buff.might")
+    assert sys.tag_count("state.buff.might") == 1u32
+
+    // D. `IgnoreIfPresent`
+    let aura = EffectSpec.infinite("effect.aura.ward", .IgnoreIfPresent)
+    aura.grant_tags.push("state.buff.ward")
+    let (a1, _) = match sys.apply_effect(aura, 8u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    let (a2, _) = match sys.apply_effect(aura, 8u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert a1.applied && !a2.applied && sys.tag_count("state.buff.ward") == 1u32
+
+    // E. `Instant` damage permanently reduces `health.base`, and immunity blocks `application_query`!
+    let fire_hit = EffectSpec.instant("effect.damage.fire")
+    fire_hit.modifiers.push(AttributeModifier.add_flat("health", -20.0))
+    fire_hit.application_query.forbid("state.immune.fire")
+    assert sys.apply_effect(fire_hit, 8u32) is .Ok(_)
+    assert sys.get_base_or("health", 0.0) == 80.0 && sys.get_current_or("health", 0.0) == 80.0
+
+    let _ = sys.add_tag("state.immune.fire", 8u32)
+    match sys.apply_effect(fire_hit, 8u32) {
+        .Err(e) => assert e.reason == "tag_forbidden" && e.id == "state.immune.fire"
+        .Ok(_) => assert false
+    }
+    assert sys.get_base_or("health", 0.0) == 80.0
+
+    // F. `Periodic` poison DoT: 6 ticks, period 2, execute_on_apply=false -> pulses at ticks 10, 12, 14 (-15 hp total) + revokes tag!
+    let poison = EffectSpec.periodic("effect.debuff.poison", 6u32, 2u32, false)
+    poison.modifiers.push(AttributeModifier.add_flat("health", -5.0))
+    poison.grant_tags.push("state.debuff.poison")
+    assert sys.apply_effect(poison, 8u32) is .Ok(_)
+    assert sys.has_tag("state.debuff.poison")
+    assert sys.get_current_or("health", 0.0) == 80.0 // execute_on_apply=false
+
+    let total_pulses: u32 = 0u32
+    for tk in 9u32..15u32 {
+        let evs = sys.step_tick(tk)
+        total_pulses += events_count_periodic(evs.view_of(), "effect.debuff.poison")
+    }
+    assert total_pulses == 3u32
+    assert sys.get_base_or("health", 0.0) == 65.0
+    assert !sys.has_tag("state.debuff.poison") // Tag revoked automatically on expiry!
+
+    // G. Cleanse cancels all active `"state.debuff"` effects while preserving `"state.buff"` & `"state.debuffed"`!
+    let p2 = EffectSpec.periodic("effect.debuff.poison", 10u32, 2u32, false)
+    p2.modifiers.push(AttributeModifier.add_flat("health", -5.0))
+    p2.grant_tags.push("state.debuff.poison")
+    let slow2 = EffectSpec.timed("effect.debuff.slow", 10u32, .AggregateIndependent)
+    slow2.modifiers.push(AttributeModifier.mul_factor("speed", 0.5))
+    slow2.grant_tags.push("state.debuff.slow")
+    let fake_debuffed = EffectSpec.infinite("effect.misc.debuffed", .AggregateIndependent)
+    fake_debuffed.grant_tags.push("state.debuffed")
+
+    assert sys.apply_effect(p2, 15u32) is .Ok(_)
+    assert sys.apply_effect(slow2, 15u32) is .Ok(_)
+    assert sys.apply_effect(fake_debuffed, 15u32) is .Ok(_)
+    assert sys.has_tag("state.debuff") && sys.has_tag("state.buff.ward") && sys.has_tag("state.debuffed")
+
+    let cleanse = EffectSpec.instant("effect.spell.cleanse")
+    cleanse.cancel_effects_with_tags.push("state.debuff")
+    assert sys.apply_effect(cleanse, 15u32) is .Ok(_)
+    assert !sys.has_tag("state.debuff")
+    assert !sys.has_active_effect("effect.debuff.poison")
+    assert !sys.has_active_effect("effect.debuff.slow")
+    assert sys.has_tag("state.buff.ward")     // Buff preserved!
+    assert sys.has_tag("state.debuffed")      // Non-child tag preserved!
+    assert sys.get_current_or("speed", 0.0) == 10.0 // Slow modifier cleanly revoked!
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Trigger Hooks & Bounded Re-Entrancy Depth Cap (`MAX_TRIGGER_DEPTH = 8`)
+// ---------------------------------------------------------------------------
+
+test "ability_tags: OnAttributeBelow triggers Enrage (+30% damage) and OnTagAdded(stunned) cancels channeled ability" {
+    let sys = AbilitySystem.new()
+    sys.define_attribute("max_health", 100.0, .Some(1.0), .None, .None)
+    sys.define_vital_attribute("health", 100.0, "max_health")
+    sys.define_simple_attribute("damage", 100.0)
+
+    // Register passive Enrage ability granting "state.buff.enraged" + +30% damage
+    let enrage_fx = EffectSpec.timed("effect.buff.enraged", 20u32, .IgnoreIfPresent)
+    enrage_fx.modifiers.push(AttributeModifier.mul_pct("damage", 0.30))
+    enrage_fx.grant_tags.push("state.buff.enraged")
+
+    let enrage_ab = AbilityDef.new("ability.passive.enrage")
+    enrage_ab.ability_tags.push("ability.passive")
+    enrage_ab.apply_effects.push(move enrage_fx)
+    sys.register_ability(move enrage_ab)
+
+    // Register channeled beam ability ("ability.channel.beam")
+    let beam_ab = AbilityDef.new("ability.channel.beam")
+    beam_ab.ability_tags.push("ability.channel")
+    beam_ab.activation_query.forbid("state.debuff")
+    beam_ab.duration_ticks = 10u32
+    beam_ab.grant_tags_while_active.push("state.channeling")
+    sys.register_ability(move beam_ab)
+
+    // Hook 1: OnAttributeBelow("health", 25.0) -> auto-trigger "ability.passive.enrage"
+    let _ = sys.register_hook(
+        "passive_enrage",
+        .OnAttributeBelow { attribute: "health", threshold: 25.0 },
+        .TriggerAbility { ability_id: "ability.passive.enrage" },
+    )
+    // Hook 2: OnTagAdded("state.buff.enraged") -> emit gameplay event "event.vfx.enrage_aura"
+    let _ = sys.register_hook(
+        "enrage_vfx",
+        .OnTagAdded { tag: "state.buff.enraged" },
+        .EmitGameplayEvent { event_tag: "event.vfx.enrage_aura" },
+    )
+    // Hook 3: OnTagAdded("state.debuff.stunned") -> cancel active channeled abilities!
+    let _ = sys.register_hook(
+        "stun_interrupts_channel",
+        .OnTagAdded { tag: "state.debuff.stunned" },
+        .CancelAbilitiesWithTag { tag: "ability.channel" },
+    )
+
+    // 1. Start channeling beam at tick 1
+    assert sys.activate_ability("ability.channel.beam", 1u32) is .Ok(_)
+    assert sys.is_ability_active("ability.channel.beam")
+    assert sys.has_tag("state.channeling")
+
+    // 2. Apply stun effect at tick 2 -> Hook 3 automatically cancels "ability.channel.beam" & revokes "state.channeling"!
+    let stun_fx = EffectSpec.timed("effect.debuff.stun", 3u32, .RefreshDuration)
+    stun_fx.grant_tags.push("state.debuff.stunned")
+    let (_, stun_evs) = match sys.apply_effect(stun_fx, 2u32) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    assert events_has_ability_cancelled(stun_evs.view_of(), "ability.channel.beam")
+    assert !sys.is_ability_active("ability.channel.beam")
+    assert !sys.has_tag("state.channeling")
+    assert sys.has_tag("state.debuff.stunned")
+
+    // While stunned, re-activating beam is blocked by hierarchical forbid "state.debuff"!
+    match sys.activate_ability("ability.channel.beam", 3u32) {
+        .Err(e) => assert e.reason == "tag_forbidden" && e.id == "state.debuff"
+        .Ok(_) => assert false
+    }
+
+    // 3. Drop health to 30 (still >= 25 -> Enrage does NOT fire yet)
+    assert sys.modify_attribute_base("health", -70.0, 3u32) is .Ok(_)
+    assert sys.get_current_or("health", 0.0) == 30.0
+    assert !sys.has_tag("state.buff.enraged")
+    assert sys.get_current_or("damage", 0.0) == 100.0
+
+    // 4. Apply a periodic poison DoT (-6 hp every 2 ticks): at tick 5 during `step_tick`,
+    //    health drops 30 -> 24 (< 25) -> Enrage auto-triggers AND cascades to emit VFX event!
+    let poison = EffectSpec.periodic("effect.debuff.poison", 4u32, 2u32, false)
+    poison.modifiers.push(AttributeModifier.add_flat("health", -6.0))
+    poison.grant_tags.push("state.debuff.poison")
+    assert sys.apply_effect(poison, 3u32) is .Ok(_)
+
+    let _ = sys.step_tick(4u32)
+    assert !sys.has_tag("state.buff.enraged")
+
+    let tick5_evs = sys.step_tick(5u32)
+    assert sys.get_current_or("health", 0.0) == 24.0
+    assert sys.has_tag("state.buff.enraged")
+    assert std.f64.abs(sys.get_current_or("damage", 0.0) - 130.0) < 1e-12
+    assert events_has_tag_added(tick5_evs.view_of(), "state.buff.enraged")
+    assert events_has_gameplay(tick5_evs.view_of(), "event.vfx.enrage_aura")
+    assert events_max_trigger_depth(tick5_evs.view_of()) == 2u32
+}
+
+test "ability_tags: all 8 trigger kinds and bounded MAX_TRIGGER_DEPTH = 8 loop guard" {
+    let sys = AbilitySystem.new()
+    sys.define_simple_attribute("hp", 100.0)
+
+    // Verify OnEffectApplied, OnPeriodicTick, OnEffectExpired, OnTagRemoved, OnAttributeChanged
+    let _ = sys.register_hook("on_applied", .OnEffectApplied { effect_id: "effect.dot" }, .EmitGameplayEvent { event_tag: "ev.applied" })
+    let _ = sys.register_hook("on_periodic", .OnPeriodicTick { effect_id: "effect.dot" }, .EmitGameplayEvent { event_tag: "ev.periodic" })
+    let _ = sys.register_hook("on_expired", .OnEffectExpired { effect_id: "effect.dot" }, .EmitGameplayEvent { event_tag: "ev.expired" })
+    let _ = sys.register_hook("on_tag_rem", .OnTagRemoved { tag: "state.dot" }, .EmitGameplayEvent { event_tag: "ev.tag_removed" })
+    let _ = sys.register_hook("on_attr_chg", .OnAttributeChanged { attribute: "hp" }, .EmitGameplayEvent { event_tag: "ev.hp_changed" })
+
+    let dot = EffectSpec.periodic("effect.dot.bleed", 2u32, 1u32, false)
+    dot.modifiers.push(AttributeModifier.add_flat("hp", -10.0))
+    dot.grant_tags.push("state.dot.bleed")
+
+    let (_, apply_evs) = match sys.apply_effect(dot, 1u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert events_has_gameplay(apply_evs.view_of(), "ev.applied")
+
+    let t2 = sys.step_tick(2u32)
+    assert events_has_gameplay(t2.view_of(), "ev.periodic")
+    assert events_has_gameplay(t2.view_of(), "ev.hp_changed")
+    assert !events_has_gameplay(t2.view_of(), "ev.expired")
+
+    let t3 = sys.step_tick(3u32)
+    assert events_has_gameplay(t3.view_of(), "ev.periodic")
+    assert events_has_gameplay(t3.view_of(), "ev.expired")
+    assert events_has_gameplay(t3.view_of(), "ev.tag_removed")
+
+    // Infinite mutual trigger loop: ping <-> pong MUST stop cleanly at MAX_TRIGGER_DEPTH (8)!
+    let ping = AbilityDef.new("ability.loop.ping")
+    let pong = AbilityDef.new("ability.loop.pong")
+    sys.register_ability(move ping)
+    sys.register_ability(move pong)
+    let _ = sys.register_hook("ping_to_pong", .OnAbilityActivated { ability_tag: "ability.loop.ping" }, .TriggerAbility { ability_id: "ability.loop.pong" })
+    let _ = sys.register_hook("pong_to_ping", .OnAbilityActivated { ability_tag: "ability.loop.pong" }, .TriggerAbility { ability_id: "ability.loop.ping" })
+
+    let loop_evs = match sys.activate_ability("ability.loop.ping", 10u32) {
+        .Ok(evs) => move evs
+        .Err(_) => { assert false; return }
+    }
+    assert events_max_trigger_depth(loop_evs.view_of()) == MAX_TRIGGER_DEPTH
+    assert events_count_depth_limit(loop_evs.view_of()) == 1u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. `std.Cow` O(1) Clone & Bit-Exact Rollback Proof (`docs/shared-state.md`)
+// ---------------------------------------------------------------------------
+
+priv fn build_scaled_ability_system(n: u64) -> AbilitySystem {
+    let sys = AbilitySystem.new()
+    sys.define_attribute("max_health", 1000.0, .Some(1.0), .None, .None)
+    sys.define_vital_attribute("health", 1000.0, "max_health")
+    sys.define_simple_attribute("damage", 100.0)
+
+    for i in 0u64..n {
+        let aname = "attr.stat_${i}"
+        sys.define_simple_attribute(aname, 10.0 + i.to_f64())
+        let _ = sys.tags.add_tag("state.bulk.tag_${i}")
+
+        let fx = EffectSpec.timed("effect.bulk_${i}", 20u32, .AggregateIndependent)
+        fx.modifiers.push(AttributeModifier.add_flat(aname, 2.0))
+        fx.grant_tags.push("state.fx.f_${i}")
+        let _ = sys.apply_effect(fx, 0u32)
+
+        let ab = AbilityDef.new("ability.bulk_${i}")
+        ab.cooldown_ticks = 10u32
+        sys.register_ability(move ab)
+        let _ = sys.activate_ability("ability.bulk_${i}", 0u32)
+
+        let _ = sys.register_hook(
+            "hook_${i}",
+            .OnTagAdded { tag: "state.never_triggered_${i}" },
+            .EmitGameplayEvent { event_tag: "ev.never_${i}" },
+        )
+    }
+    // Add one live poison DoT + Enrage hook so stepping forward actually mutates state!
+    let dot = EffectSpec.periodic("effect.debuff.poison", 10u32, 2u32, false)
+    dot.modifiers.push(AttributeModifier.add_flat("health", -25.0))
+    dot.grant_tags.push("state.debuff.poison")
+    let _ = sys.apply_effect(dot, 0u32)
+    sys
+}
+
+test "ability_tags: std.Cow O(1) clone (5 vs 500 entries equal heap allocs) and bit-exact rollback" {
+    let small = build_scaled_ability_system(5u64)
+    let large = build_scaled_ability_system(500u64)
+
+    assert small.attributes.len() == 8u64 && large.attributes.len() == 503u64
+    assert large.active_effect_count() == 501u64
+
+    // Measure heap allocations for `.clone()` on small (5-entry) vs large (500-entry) AbilitySystem!
+    let a0 = std.perf.heap_allocs()
+    let saved_small = small.clone()
+    let allocs_small = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let saved_large = large.clone()
+    let allocs_large = std.perf.heap_allocs() - a1
+
+    // O(1) Cow clone: constant (zero) heap allocations regardless of 5 vs 500 entries!
+    std.test.assert_eq("AbilitySystem clone heap allocs (5 vs 500)", allocs_small, allocs_large)
+    assert allocs_large == 0u64
+    assert saved_small.shares_all(small)
+    assert saved_large.shares_all(large)
+
+    // Snapshot original digest before mutating & stepping forward
+    let orig_hex = large.digest_hex()
+    let orig_u64 = large.digest_u64()
+    let backup = saved_large.clone()
+
+    // Mutate and step forward 12 ticks (periodic damage, poison expiry, new tags, attribute changes)
+    let _ = large.add_tag("state.combat.in_fight", 1u32)
+    let _ = large.modify_attribute_base("health", -100.0, 1u32)
+    for tk in 1u32..13u32 {
+        let _ = large.step_tick(tk)
+    }
+    let after_forward_hex = large.digest_hex()
+    assert after_forward_hex != orig_hex
+    assert large.get_current_or("health", 0.0) == 775.0 // 1000 - 100 - 5*25
+
+    // Unmodified tables (`abilities`, `cooldowns`, `hooks`) stayed shared across the mutation!
+    assert saved_large.abilities.shares(large.abilities)
+    assert saved_large.cooldowns.shares(large.cooldowns)
+    assert saved_large.hooks.shares(large.hooks)
+
+    // Cloned state was completely isolated from forward mutations!
+    assert saved_large.digest_hex() == orig_hex
+    assert saved_large.get_current_or("health", 0.0) == 1000.0
+    assert saved_large.has_tag("state.debuff.poison")
+
+    // Roll back via `large = move saved_large` -> bit-exact original state & digest!
+    large = move saved_large
+    assert large.digest_hex() == orig_hex
+    assert large.digest_u64() == orig_u64
+    assert large == backup
+
+    // Re-running the identical sequence after rollback yields the exact same digest!
+    let _ = large.add_tag("state.combat.in_fight", 1u32)
+    let _ = large.modify_attribute_base("health", -100.0, 1u32)
+    for tk in 1u32..13u32 {
+        let _ = large.step_tick(tk)
+    }
+    assert large.digest_hex() == after_forward_hex
+}
+
+// ---------------------------------------------------------------------------
+// 6. Seeded `pkg/verify` Property-Based Tests
+// ---------------------------------------------------------------------------
+
+test "verify_pbt: hierarchical tag dot-boundary and refcount symmetry invariants" {
+    let roots: [str; 4] = ["state", "ability", "damage", "weapon"]
+    let mids: [str; 4] = ["debuff", "buff", "melee", "fire"]
+    let leaves: [str; 4] = ["stunned", "frozen", "heavy", "burn"]
+
+    verify.property(seed: 20261105u64, trials: 128u64) { mut t =>
+        let tc = TagContainer.new()
+        let added = Vec.new<str>()
+        for _ in 0u64..12u64 {
+            let r = roots[t.uint_span(0u64, 3u64)]
+            let m = mids[t.uint_span(0u64, 3u64)]
+            let l = leaves[t.uint_span(0u64, 3u64)]
+            let full = "${r}.${m}.${l}"
+            let parent = "${r}.${m}"
+            let false_sibling = "${r}.${m}ed"
+
+            let _ = tc.add_tag(full)
+            added.push(full.clone())
+
+            // Exact & hierarchical parent MUST match; non-dot suffix MUST NOT match parent!
+            if !tc.has_tag_exact(full) { return false }
+            if !tc.has_tag(parent) || !tc.has_tag(r) { return false }
+            if tag_matches(false_sibling, parent) { return false }
+        }
+        // Removing every added tag once must drop the container back to completely empty!
+        for i in 0u64..added.len() {
+            let _ = tc.remove_tag(added[i])
+        }
+        tc.is_empty() && tc.total_count() == 0u64
+    }
+}
+
+test "verify_pbt: AttributeSet bounds invariance and Cow rollback determinism" {
+    verify.property(seed: 20261106u64, trials: 100u64) { mut t =>
+        let sys = AbilitySystem.new()
+        let mh = 50.0 + t.uint_span(1u64, 200u64).to_f64()
+        sys.define_attribute("max_health", mh, .Some(1.0), .None, .None)
+        sys.define_vital_attribute("health", mh, "max_health")
+        sys.define_simple_attribute("power", 50.0)
+
+        let saved = sys.clone()
+        let d0 = sys.digest_hex()
+
+        for step in 1u32..10u32 {
+            let kind = t.uint_span(0u64, 3u64)
+            if kind == 0u64 {
+                let delta = t.int_span(-80i64, 80i64).to_f64()
+                let _ = sys.modify_attribute_base("health", delta, step)
+            } else if kind == 1u64 {
+                let bonus = t.int_span(-20i64, 50i64).to_f64()
+                let fx = EffectSpec.timed("effect.mh_${step}", 3u32, .AggregateIndependent)
+                fx.modifiers.push(AttributeModifier.add_flat("max_health", bonus))
+                let _ = sys.apply_effect(fx, step)
+            } else if kind == 2u64 {
+                let fx = EffectSpec.timed("effect.pwr", 4u32, .StackAdd { max_stacks: 4u32 })
+                fx.modifiers.push(AttributeModifier.mul_pct("power", 0.15))
+                let _ = sys.apply_effect(fx, step)
+            } else {
+                let _ = sys.step_tick(step)
+            }
+            let cur_hp = sys.get_current_or("health", -1.0)
+            let cur_mh = sys.get_current_or("max_health", -1.0)
+            if cur_hp < 0.0 || cur_hp > cur_mh { return false }
+        }
+
+        // Rollback MUST restore exact initial digest!
+        sys = move saved
+        sys.digest_hex() == d0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Additional Edge-Case Coverage: Costs, Cooldowns, Stacked Periodic,
+//    AggregateIndependent Overlapping Tags, Hook Controls, and `std.fuel`
+// ---------------------------------------------------------------------------
+
+test "ability_tags: execute_on_apply periodic, stacked DoT, infinite HoT, and AggregateIndependent tag refs" {
+    let sys = AbilitySystem.new()
+    sys.define_attribute("max_health", 100.0, .Some(1.0), .None, .None)
+    sys.define_vital_attribute("health", 100.0, "max_health")
+
+    // 1. Periodic with execute_on_apply=true and StackAdd { max_stacks: 3 }
+    let bleed = EffectSpec.periodic("effect.debuff.bleed", 4u32, 2u32, true)
+    bleed.stack_policy = .StackAdd { max_stacks: 3u32 }
+    bleed.modifiers.push(AttributeModifier.add_flat("health", -5.0))
+    bleed.grant_tags.push("state.debuff.bleeding")
+
+    // Apply #1 -> immediate -5 (hp=95)
+    assert sys.apply_effect(bleed, 1u32) is .Ok(_)
+    assert sys.get_current_or("health", 0.0) == 95.0
+    // Apply #2 -> stacks=2, immediate -10 (hp=85)
+    assert sys.apply_effect(bleed, 1u32) is .Ok(_)
+    assert sys.effect_stacks("effect.debuff.bleed") == 2u32
+    assert sys.get_current_or("health", 0.0) == 85.0
+    // Step 2 ticks -> tick 3 pulses 2 stacks (-10 -> hp=75)
+    let _ = sys.step_tick(2u32)
+    assert sys.get_current_or("health", 0.0) == 85.0
+    let _ = sys.step_tick(3u32)
+    assert sys.get_current_or("health", 0.0) == 75.0
+    // Step to tick 5 -> final pulse (-10 -> hp=65) + expiry revokes tag
+    let _ = sys.step_tick(4u32)
+    let _ = sys.step_tick(5u32)
+    assert sys.get_current_or("health", 0.0) == 65.0
+    assert !sys.has_tag("state.debuff.bleeding")
+
+    // 2. Infinite periodic HoT (`duration_ticks: 0`) ticks until explicitly removed!
+    let regen = EffectSpec.periodic("effect.buff.regen", 0u32, 2u32, false)
+    regen.modifiers.push(AttributeModifier.add_flat("health", 10.0))
+    regen.grant_tags.push("state.buff.regen")
+    let (reg_res, _) = match sys.apply_effect(regen, 5u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    for tk in 6u32..12u32 { let _ = sys.step_tick(tk) } // 3 pulses at ticks 7, 9, 11 -> +30 hp = 95
+    assert sys.get_current_or("health", 0.0) == 95.0
+    assert sys.has_tag("state.buff.regen")
+    let _ = sys.remove_effect(reg_res.instance_id, 12u32)
+    assert !sys.has_tag("state.buff.regen") && sys.active_effect_count() == 0u64
+
+    // 3. AggregateIndependent overlapping grants of "state.debuff.stunned":
+    //    short stun (2 ticks) expires at tick 14 while long stun (5 ticks) keeps actor stunned until tick 17!
+    let stun_short = EffectSpec.timed("effect.debuff.stun_short", 2u32, .AggregateIndependent)
+    stun_short.grant_tags.push("state.debuff.stunned")
+    let stun_long = EffectSpec.timed("effect.debuff.stun_long", 5u32, .AggregateIndependent)
+    stun_long.grant_tags.push("state.debuff.stunned")
+    assert sys.apply_effect(stun_short, 12u32) is .Ok(_)
+    assert sys.apply_effect(stun_long, 12u32) is .Ok(_)
+    assert sys.tag_count("state.debuff.stunned") == 2u32
+
+    let _ = sys.step_tick(13u32)
+    let ev14 = sys.step_tick(14u32)
+    assert sys.tag_count("state.debuff.stunned") == 1u32
+    assert sys.has_tag("state.debuff.stunned")
+    assert !events_has_tag_removed(ev14.view_of(), "state.debuff.stunned")
+
+    let _ = sys.step_tick(15u32)
+    let _ = sys.step_tick(16u32)
+    let ev17 = sys.step_tick(17u32)
+    assert sys.tag_count("state.debuff.stunned") == 0u32
+    assert !sys.has_tag("state.debuff.stunned")
+    assert events_has_tag_removed(ev17.view_of(), "state.debuff.stunned")
+}
+
+test "ability_tags: ability costs, cooldowns, rejection invariance, hook once/cooldown/remove, and std.fuel" {
+    let sys = AbilitySystem.new()
+    sys.define_attribute("max_health", 100.0, .Some(1.0), .None, .None)
+    sys.define_vital_attribute("health", 100.0, "max_health")
+    sys.define_attribute("max_mana", 50.0, .Some(0.0), .None, .None)
+    sys.define_vital_attribute("mana", 40.0, "max_mana")
+
+    let fireball = AbilityDef.new("ability.spell.fireball")
+    fireball.cost_attribute = .Some("mana")
+    fireball.cost_amount = 30.0
+    fireball.cooldown_ticks = 5u32
+    sys.register_ability(move fireball)
+
+    // Activate at tick 1 -> mana 40 -> 10, cooldown until tick 6
+    assert sys.activate_ability("ability.spell.fireball", 1u32) is .Ok(_)
+    assert sys.get_current_or("mana", -1.0) == 10.0
+    assert sys.is_on_cooldown("ability.spell.fireball", 3u32)
+    assert sys.cooldown_remaining("ability.spell.fireball", 3u32) == 3u32
+
+    // Rejected while on cooldown -> digest bit-exact unchanged!
+    let d_before = sys.digest_hex()
+    match sys.activate_ability("ability.spell.fireball", 3u32) {
+        .Err(e) => assert e.reason == "cooldown" && e.id == "ability.spell.fireball"
+        .Ok(_) => assert false
+    }
+    assert sys.digest_hex() == d_before
+
+    // Off cooldown at tick 6, but insufficient mana (10 < 30) -> rejected with zero mutation!
+    match sys.activate_ability("ability.spell.fireball", 6u32) {
+        .Err(e) => assert e.reason == "cost" && e.id == "mana"
+        .Ok(_) => assert false
+    }
+    assert sys.digest_hex() == d_before
+
+    // OnAttributeBelow does NOT fire on healing while below threshold, and `once` + `remove_hook` work cleanly!
+    let h_once = sys.register_hook_full(
+        "low_hp_once",
+        .OnAttributeBelow { attribute: "health", threshold: 50.0 },
+        TagQuery.empty(),
+        .EmitGameplayEvent { event_tag: "ev.low_hp" },
+        0u32,
+        true,
+    )
+    let e_drop = match sys.modify_attribute_base("health", -60.0, 7u32) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert events_has_gameplay(e_drop.view_of(), "ev.low_hp")
+    // Healing 40 -> 45 (still < 50) does NOT fire OnAttributeBelow
+    let e_heal = match sys.modify_attribute_base("health", 5.0, 8u32) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert !events_has_gameplay(e_heal.view_of(), "ev.low_hp")
+    // Dropping again 45 -> 30 does NOT fire because `once == true`!
+    let e_drop2 = match sys.modify_attribute_base("health", -15.0, 9u32) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert !events_has_gameplay(e_drop2.view_of(), "ev.low_hp")
+    assert sys.remove_hook(h_once) && !sys.remove_hook(h_once)
+
+    // Verify deterministic std.fuel metering works cleanly on AbilitySystem operations
+    std.fuel.disable()
+    let fuel_res = std.fuel.run_metered<u64>(5000u64, || -> u64 {
+        let local = AbilitySystem.new()
+        local.define_simple_attribute("hp", 100.0)
+        let fx = EffectSpec.timed("fx.a", 3u32, .RefreshDuration)
+        fx.modifiers.push(AttributeModifier.add_flat("hp", 10.0))
+        let _ = local.apply_effect(fx, 1u32)
+        let _ = local.step_tick(2u32)
+        local.digest_u64()
+    })
+    assert fuel_res is .Ok(_) && std.fuel.consumed() > 0u64
+    std.fuel.disable()
+}

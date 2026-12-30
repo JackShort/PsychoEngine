@@ -1,0 +1,171 @@
+/// Unit tests for deterministic pre-rendered cutscene & runtime video sync (`cutscene_video.blood`):
+/// tick-to-PTS precision, looping/clamping, pause/resume invariance, multi-seat skip voting
+/// (`one`, `majority`, `all`, custom rational, seat-leave pruning, empty room guard),
+/// `std.Cow` O(1) rollback snapshots, multi-target routing (`Fullscreen`, `UiPanel`, `WorldSurface`),
+/// and deterministic `PEV0` binary container encoding.
+namespace world
+
+priv fn sample_intro_track() -> CutsceneVideoTrack {
+    CutsceneVideoTrack {
+        track_id: "intro_cinematic"
+        asset_path: "assets/cutscenes/intro.mp4"
+        target: .Fullscreen { letterbox: true }
+        start_tick: 10u32
+        duration_ticks: 120u32
+        fps_num: 30u32
+        fps_den: 1u32
+        width: 1920u32
+        height: 1080u32
+        looping: false
+        skippable: true
+        hold_input: true
+    }
+}
+
+test "cutscene_video: deterministic tick-to-PTS, frame index, clamping, and looping" {
+    assert std.mem.size_of<CutsceneVideoTickSample>() < 104u64
+    std.test.assert_eq("0 ticks -> 0 ns", cutscene_tick_to_pts_ns(0u32, 60u32), 0u64)
+    std.test.assert_eq("60 ticks @ 60Hz -> 1s", cutscene_tick_to_pts_ns(60u32, 60u32), 1_000_000_000u64)
+    std.test.assert_eq("30 ticks @ 60Hz -> 0.5s", cutscene_tick_to_pts_ns(30u32, 60u32), 500_000_000u64)
+    std.test.assert_eq("24fps @ 1s -> frame 24", cutscene_pts_ns_to_frame(1_000_000_000u64, 24u32, 1u32), 24u64)
+    std.test.assert_eq("23.976fps @ 1001s -> 24000", cutscene_pts_ns_to_frame(1001_000_000_000u64, 24000u32, 1001u32), 24000u64)
+
+    let st = CutscenePlaybackState.start(sample_intro_track(), 10u32, 60u32)
+    assert st.phase(5u32) == .Pending
+    assert st.target_pts_ns(5u32) == 0u64
+    assert st.phase(10u32) == .Playing
+    std.test.assert_eq("tick 70 (elapsed 60) -> 1s", st.target_pts_ns(70u32), 1_000_000_000u64)
+    std.test.assert_eq("tick 70 -> frame 30 @ 30fps", st.target_frame_index(70u32), 30u64)
+    // Past duration (tick 10 + 120 = 130) clamps cleanly to duration_ns and reports Finished.
+    assert st.phase(130u32) == .Finished
+    assert st.is_done(130u32)
+    std.test.assert_eq("clamped end pts", st.target_pts_ns(500u32), 2_000_000_000u64)
+
+    // Looping in-world TV screen wraps deterministically modulo duration_ticks.
+    let tv_track = CutsceneVideoTrack {
+        track_id: "lobby_tv"
+        asset_path: "assets/videos/news.mp4"
+        target: .WorldSurface { entity_id: "monitor_01", material_slot: 2u32 }
+        start_tick: 0u32
+        duration_ticks: 60u32
+        fps_num: 60u32
+        fps_den: 1u32
+        looping: true
+        skippable: false
+        hold_input: false
+    }
+    let tv = CutscenePlaybackState.start(move tv_track, 0u32, 60u32)
+    assert tv.phase(150u32) == .Playing
+    std.test.assert_eq("loop wrap tick 150 -> elapsed 30 -> 0.5s", tv.target_pts_ns(150u32), 500_000_000u64)
+    assert !tv.vote_skip(0u32, 1u32, 150u32)
+}
+
+test "cutscene_video: multi-seat skip voting (all, majority, rational, roster pruning, empty room)" {
+    // 1. skipBy = "all" across 2 seats
+    let st = CutscenePlaybackState.start(sample_intro_track(), 10u32, 60u32)
+    st.with_skip_by("all")
+    std.test.assert_eq("empty room needs 1", st.votes_needed(0u32), 1u32)
+    assert !st.vote_skip(0u32, 0u32, 20u32) // empty room never skips
+    std.test.assert_eq("2 seats all -> needs 2", st.votes_needed(2u32), 2u32)
+    assert !st.vote_skip(0u32, 2u32, 20u32)
+    std.test.assert_eq("1 vote cast", st.vote_count(), 1u32)
+    assert st.skipped_at_tick is .None
+    // Duplicate vote from seat 0 does not double-count!
+    assert !st.vote_skip(0u32, 2u32, 21u32)
+    std.test.assert_eq("still 1 vote cast", st.vote_count(), 1u32)
+    // Seat 1 votes -> 2 of 2 reached -> Skipped immediately and PTS jumps to end!
+    assert st.vote_skip(1u32, 2u32, 25u32)
+    assert st.skipped_at_tick == .Some(25u32)
+    assert st.phase(25u32) == .Skipped
+    std.test.assert_eq("skipped jumps to duration_ns", st.target_pts_ns(25u32), 2_000_000_000u64)
+
+    // 2. skipBy = "majority" across 3 seats + seat departure pruning
+    let maj = CutscenePlaybackState.start(sample_intro_track(), 10u32, 60u32)
+    maj.with_skip_by("majority")
+    std.test.assert_eq("3 seats majority -> needs 2", maj.votes_needed(3u32), 2u32)
+    assert !maj.vote_skip(1u32, 3u32, 15u32)
+    std.test.assert_eq("seat 1 voted", maj.vote_count(), 1u32)
+    // Seat 1 leaves -> remaining roster [0, 2] prunes seat 1's vote!
+    assert !maj.prune_roster([0u32, 2u32], 16u32)
+    std.test.assert_eq("seat 1 pruned", maj.vote_count(), 0u32)
+    // Seat 0 votes (1 of 2, majority of 2 needs 2)
+    assert !maj.vote_skip(0u32, 2u32, 17u32)
+    // Seat 2 leaves -> remaining roster [0] has 1 of 1 votes -> immediately skips!
+    assert maj.prune_roster([0u32], 18u32)
+    assert maj.skipped_at_tick == .Some(18u32)
+
+    // 3. Custom rational threshold 2/3 across 4 seats (ceil(8/3) = 3 votes needed)
+    let rat = CutscenePlaybackState.start(sample_intro_track(), 10u32, 60u32)
+    rat.with_skip_threshold(2u32, 3u32, false)
+    std.test.assert_eq("4 seats @ 2/3 -> needs 3", rat.votes_needed(4u32), 3u32)
+    assert !rat.vote_skip(0u32, 4u32, 20u32)
+    assert !rat.vote_skip(1u32, 4u32, 21u32)
+    assert rat.vote_skip(2u32, 4u32, 22u32)
+}
+
+test "cutscene_video: pause/resume continuity and std.Cow O(1) rollback determinism" {
+    let st = CutscenePlaybackState.start(sample_intro_track(), 10u32, 60u32)
+    st.with_skip_by("all")
+
+    // Snapshot at tick 40 (elapsed 30 ticks = 0.5s); shares Cow backing storage until written!
+    let snap = st.snapshot()
+    assert CutscenePlaybackState.shares_storage(st, snap)
+    let digest_before = snap.digest(40u32)
+
+    // Mutate live state: pause at tick 40, resume at tick 100, vote skip at tick 110
+    st.pause(40u32)
+    assert st.phase(80u32) == .Paused
+    std.test.assert_eq("paused stays at 0.5s", st.target_pts_ns(80u32), 500_000_000u64)
+    st.resume(100u32)
+    assert st.phase(100u32) == .Playing
+    std.test.assert_eq("resume continues smoothly at 0.5s", st.target_pts_ns(100u32), 500_000_000u64)
+    std.test.assert_eq("30 ticks after resume -> 1.0s", st.target_pts_ns(130u32), 1_000_000_000u64)
+    assert st.vote_skip(0u32, 1u32, 131u32)
+    assert st.skipped_at_tick == .Some(131u32)
+
+    // Rollback to `snap`: completely unaffected and bit-exact identical digest!
+    assert snap.skipped_at_tick is .None
+    assert snap.vote_count() == 0u32
+    std.test.assert_eq("rollback digest bit-exact", snap.digest(40u32), digest_before)
+}
+
+test "cutscene_video: director multi-target routing and PEV0 deterministic clip encoding" {
+    let dir = CutsceneVideoDirector.new()
+    dir.play(sample_intro_track(), 10u32, 60u32)
+    dir.play(CutsceneVideoTrack {
+        track_id: "comms_pip"
+        asset_path: "assets/ui/comms.mp4"
+        target: .UiPanel { widget_id: "hud_comms_box" }
+        start_tick: 10u32
+        duration_ticks: 180u32
+        hold_input: false
+    }, 10u32, 60u32)
+    dir.play(CutsceneVideoTrack {
+        track_id: "billboard"
+        asset_path: "assets/world/ad.mp4"
+        target: .WorldSurface { entity_id: "neon_sign", material_slot: 0u32 }
+        start_tick: 0u32
+        duration_ticks: 300u32
+        looping: true
+        skippable: false
+        hold_input: false
+    }, 10u32, 60u32)
+
+    assert dir.is_holding_input(20u32)
+    let snap = dir.snapshot()
+    assert dir.vote_skip("intro_cinematic", 0u32, 1u32, 25u32)
+    assert !dir.is_holding_input(25u32)
+    // Rollback director restores held input state!
+    assert snap.is_holding_input(25u32)
+
+    // Verify PEV0 binary container encoding (solid + RLE split)
+    let solid = pev0_encode_solid_clip(16u32, 16u32, 30u32, 1u32, [
+        [255u8, 0u8, 0u8, 255u8],
+        [0u8, 255u8, 0u8, 255u8],
+    ])
+    std.test.assert_eq("PEV0 solid size", solid.len(), 24u64 + 2u64 * 17u64)
+    assert solid[0u64] == 80u8 && solid[1u64] == 69u8 && solid[2u64] == 86u8 && solid[3u64] == 48u8
+
+    let split = pev0_encode_split_clip(16u32, 16u32, 30u32, 1u32, [[255u8, 0u8, 0u8, 255u8]], [[0u8, 0u8, 255u8, 255u8]])
+    std.test.assert_eq("PEV0 split size", split.len(), 24u64 + 33u64)
+}

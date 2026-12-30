@@ -1,0 +1,567 @@
+/// Pure-Venom Runtime Video & Pre-rendered Cutscene Surface Router (`caps: []`, zero `std.Unsafe`).
+///
+/// Manages GPU-resident video target textures, shared `WGSL_VIDEO_SURFACE` blit + sRGB/HDR-PQ
+/// transfer pipelines, and clean `Keeper` lease teardown across all three presentation modes:
+///   1. `Fullscreen` (aspect-preserving letterbox / pillarbox present pass)
+///   2. `UiPanel { widget_id }` (UI quad bindable `ImageView` + sub-rect overlay draw)
+///   3. `WorldSurface { entity_id, material_slot }` (in-world PBR albedo/emissive texture override)
+namespace pe_render
+
+pub const VIDEO_TRANSFER_PASSTHROUGH: u32    = 0u32
+pub const VIDEO_TRANSFER_SRGB_TO_LINEAR: u32 = 1u32
+pub const VIDEO_TRANSFER_PQ_TO_LINEAR: u32   = 2u32
+pub const VIDEO_TRANSFER_LINEAR_TO_SRGB: u32 = 3u32
+
+priv const VIDEO_PARAMS_STRIDE: u32 = 256u32
+priv const VIDEO_PARAMS_SLOTS: u32  = 4u32
+
+/// Fullscreen / letterbox / UI-quad / in-world UV-mapped video surface blit & sRGB/HDR-PQ shader.
+pub const WGSL_VIDEO_SURFACE: str = r#"
+struct VideoSurfaceParams {
+    viewport_rect: vec4<f32>,
+    uv_rect: vec4<f32>,
+    border_color: vec4<f32>,
+    color_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: VideoSurfaceParams;
+@group(0) @binding(1) var video_tex: texture_2d<f32>;
+@group(0) @binding(2) var video_samp: sampler;
+
+struct VideoVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) screen_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_video_surface(@builtin(vertex_index) vi: u32) -> VideoVsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = pts[vi];
+    var out: VideoVsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.screen_uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn pq_to_linear_ch(n: f32, max_nits: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let np = pow(clamp(n, 0.0, 1.0), 1.0 / m2);
+    let num = max(np - c1, 0.0);
+    let den = max(c2 - c3 * np, 1e-6);
+    let l_norm = pow(num / den, 1.0 / m1);
+    return l_norm * (max_nits / 203.0);
+}
+
+@fragment
+fn fs_video_surface(in: VideoVsOut) -> @location(0) vec4<f32> {
+    let vr = params.viewport_rect;
+    let local_uv = (in.screen_uv - vr.xy) / max(vr.zw, vec2<f32>(1e-6, 1e-6));
+    let inside = local_uv.x >= 0.0 && local_uv.x <= 1.0 && local_uv.y >= 0.0 && local_uv.y <= 1.0;
+    let clamped_uv = clamp(local_uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    let sample_uv = params.uv_rect.xy + clamped_uv * params.uv_rect.zw;
+    let raw = textureSampleLevel(video_tex, video_samp, sample_uv, 0.0);
+    if (!inside) {
+        if (params.border_color.a < 0.0) {
+            discard;
+        }
+        return params.border_color;
+    }
+    let mode = u32(params.color_params.w + 0.5);
+    var rgb = raw.rgb;
+    if (mode == 1u) {
+        rgb = vec3<f32>(
+            srgb_to_linear_ch(rgb.r),
+            srgb_to_linear_ch(rgb.g),
+            srgb_to_linear_ch(rgb.b),
+        );
+    } else if (mode == 2u) {
+        let max_nits = max(params.color_params.z, 203.0);
+        rgb = vec3<f32>(
+            pq_to_linear_ch(rgb.r, max_nits),
+            pq_to_linear_ch(rgb.g, max_nits),
+            pq_to_linear_ch(rgb.b, max_nits),
+        );
+    } else if (mode == 3u) {
+        rgb = vec3<f32>(
+            linear_to_srgb_ch(rgb.r),
+            linear_to_srgb_ch(rgb.g),
+            linear_to_srgb_ch(rgb.b),
+        );
+    }
+    let exposure = params.color_params.x;
+    let opacity = clamp(params.color_params.y, 0.0, 1.0);
+    return vec4<f32>(rgb * exposure, raw.a * opacity);
+}
+"#
+
+/// Exact 64-byte `std140` uniform buffer matching `WGSL_VIDEO_SURFACE::VideoSurfaceParams` (`< 104 B`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, abi.C, abi.Wgsl)
+pub struct VideoSurfaceParamsGpu {
+    pub viewport_rect: simd<f32, 4>
+    pub uv_rect: simd<f32, 4>
+    pub border_color: simd<f32, 4>
+    pub color_params: simd<f32, 4>
+}
+
+/// Computes normalized `[x0, y0, width, height]` letterbox/pillarbox destination rectangle.
+@deterministic
+pub fn compute_video_letterbox_rect(
+    video_w: u32,
+    video_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> [f32; 4] {
+    if video_w == 0u32 || video_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    }
+    let va = video_w.to_f32() / video_h.to_f32()
+    let da = dst_w.to_f32() / dst_h.to_f32()
+    if std.f32.abs(va - da) < 1.0e-4f32 {
+        return [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    }
+    if da > va {
+        // Destination is wider than video -> pillarbox (left/right bars)
+        let w = va / da
+        [(1.0f32 - w) * 0.5f32, 0.0f32, w, 1.0f32]
+    } else {
+        // Destination is taller than video -> letterbox (top/bottom bars)
+        let h = da / va
+        [0.0f32, (1.0f32 - h) * 0.5f32, 1.0f32, h]
+    }
+}
+
+/// Builds `VideoSurfaceParamsGpu` for fullscreen letterbox, UI quad overlay, or in-world UV blit.
+@deterministic
+pub fn VideoSurfaceParamsGpu.build(
+    viewport_rect: [f32; 4],
+    uv_rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+    border_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    exposure: f32 = 1.0f32,
+    opacity: f32 = 1.0f32,
+    pq_max_nits: f32 = 1000.0f32,
+    transfer_mode: u32 = VIDEO_TRANSFER_PASSTHROUGH,
+) -> VideoSurfaceParamsGpu {
+    VideoSurfaceParamsGpu {
+        viewport_rect: f32x4(viewport_rect[0u64], viewport_rect[1u64], viewport_rect[2u64], viewport_rect[3u64])
+        uv_rect: f32x4(uv_rect[0u64], uv_rect[1u64], uv_rect[2u64], uv_rect[3u64])
+        border_color: f32x4(border_color[0u64], border_color[1u64], border_color[2u64], border_color[3u64])
+        color_params: f32x4(exposure, opacity, pq_max_nits, transfer_mode.to_f32())
+    }
+}
+
+/// Presentation configuration passed to `VideoSurfaceRegistry.encode_present` (borrowed by default).
+@derive(Eq, Show)
+pub struct VideoPresentOptions {
+    pub dst_view_id: u32
+    pub dst_width: u32
+    pub dst_height: u32
+    pub dst_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM
+    pub clear_target: bool = true
+    pub letterbox: bool = true
+    pub use_custom_rect: bool = false
+    pub discard_outside: bool = false
+    pub custom_rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    pub uv_rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    pub exposure: f32 = 1.0f32
+    pub opacity: f32 = 1.0f32
+    pub pq_max_nits: f32 = 1000.0f32
+    pub transfer_mode: u32 = VIDEO_TRANSFER_PASSTHROUGH
+}
+
+/// Cached `RenderPipeline` keyed by destination `TextureFormat` + alpha blend state.
+@derive(Copy, Eq, Show)
+priv struct VideoFormatPipeline {
+    format: u32
+    alpha_blend: bool
+    pipe: pe_gpu_abi.RenderPipeline
+}
+
+/// One uniquely-owned runtime video surface managed by `VideoSurfaceRegistry`.
+pub struct VideoSurfaceEntry {
+    pub track_id: str
+    pub target: world.CutsceneVideoTarget
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub video_tex: pe_gpu_abi.Image
+    pub video_view: pe_gpu_abi.ImageView
+    pub params_buf: pe_gpu_abi.Buffer
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub last_pts_ns: u64
+    pub frames_presented: u64
+}
+
+/// Renderer-side video surface manager routing decoded OS-native / WebGPU video textures across
+/// `Fullscreen`, `UiPanel`, and `WorldSurface` targets with zero leaked GPU leases.
+pub struct VideoSurfaceRegistry {
+    pub shader: pe_gpu_abi.ShaderModule
+    pub sampler: pe_gpu_abi.Sampler
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pipelines: Vec<VideoFormatPipeline>
+    pub surfaces: Vec<VideoSurfaceEntry>
+    pub retired: bool
+}
+
+priv fn make_video_pipeline(
+    mut dev: pe_gpu_abi.GpuDevice,
+    pipe_layout: pe_gpu_abi.PipelineLayout,
+    shader: pe_gpu_abi.ShaderModule,
+    target_format: u32,
+    alpha_blend: bool,
+) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    let blend_opt: Option<pe_gpu_abi.Blend> = if alpha_blend {
+        .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart {
+                src: pe_gpu_abi.FACTOR_SRC_ALPHA
+                dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+                op: pe_gpu_abi.BLEND_ADD
+            }
+            alpha: pe_gpu_abi.BlendPart {
+                src: pe_gpu_abi.FACTOR_ONE
+                dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+                op: pe_gpu_abi.BLEND_ADD
+            }
+        })
+    } else {
+        .None
+    }
+    let targets = Vec.new<pe_gpu_abi.Target>()
+    targets.push(pe_gpu_abi.Target { format: target_format, write: pe_gpu_abi.WRITE_ALL, blend: blend_opt })
+    dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe_video_surface"
+        layout: pipe_layout.id
+        vertex: shader
+        vertex_entry: "vs_video_surface"
+        fragment: .Some(shader)
+        fragment_entry: "fs_video_surface"
+        targets: move targets
+        depth: .None
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+        clockwise: false
+        samples: 1u32
+    })?
+}
+
+/// Initializes shared WGSL shader, sampler, bind-group layout, and default target pipeline.
+pub fn VideoSurfaceRegistry.create(
+    mut k: Keeper,
+    default_target_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
+) -> VideoSurfaceRegistry fails { pe_gpu_abi.AbiError } {
+    let shader = k.dev.create_shader_module("pe_video_surface", WGSL_VIDEO_SURFACE)?
+    let sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        wrap: [pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP]
+        mag: pe_gpu_abi.LINEAR
+        min: pe_gpu_abi.LINEAR
+        mip: pe_gpu_abi.LINEAR
+    })?
+    let slots = [
+        pe_gpu_abi.Slot.moving_buffer(
+            0u32,
+            pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT,
+            pe_gpu_abi.BIND_UNIFORM,
+            std.Pod.pod_size<VideoSurfaceParamsGpu>().to_u32(),
+        ),
+        pe_gpu_abi.Slot.texture(1u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(2u32, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.SAMPLER_FILTERING),
+    ]
+    let bgl = k.dev.create_layout(slots)?
+    let pipe_layout = k.dev.create_pipeline_layout([bgl])?
+    let default_pipe = make_video_pipeline(mut k.dev, pipe_layout, shader, default_target_format, false)?
+    let pipelines = Vec.new<VideoFormatPipeline>()
+    pipelines.push(VideoFormatPipeline { format: default_target_format, alpha_blend: false, pipe: default_pipe })
+    VideoSurfaceRegistry {
+        shader
+        sampler
+        bgl
+        pipe_layout
+        pipelines: move pipelines
+        surfaces: Vec.new<VideoSurfaceEntry>()
+        retired: false
+    }
+}
+
+priv fn VideoSurfaceRegistry.find_index(reg: VideoSurfaceRegistry, track_id: str) -> Option<u64> {
+    for i in 0u64..reg.surfaces.len() {
+        if reg.surfaces[i].track_id == track_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn VideoSurfaceRegistry.pipeline_for(
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    target_format: u32,
+    alpha_blend: bool,
+) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    for i in 0u64..reg.pipelines.len() {
+        let p = reg.pipelines[i]
+        if p.format == target_format && p.alpha_blend == alpha_blend {
+            return p.pipe
+        }
+    }
+    let created = make_video_pipeline(mut k.dev, reg.pipe_layout, reg.shader, target_format, alpha_blend)?
+    reg.pipelines.push(VideoFormatPipeline { format: target_format, alpha_blend, pipe: created })
+    created
+}
+
+priv fn release_surface_gpu(mut k: Keeper, entry: VideoSurfaceEntry) {
+    k.let_go([entry.bind_group.lease, entry.video_view.lease])
+    k.release(.Textures, entry.video_tex)
+    k.release_buffer(.Rest, entry.params_buf)
+}
+
+/// Allocates (or replaces) a GPU video target texture (`TEX_SAMPLED | TEX_COPY_DST | TEX_COPY_SRC |
+/// TEX_RENDER_ATTACHMENT`) and returns `video_tex.id` for `pe_wgpu_video_open` / `open_mem`.
+pub fn VideoSurfaceRegistry.register_surface(
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    move track_id: str,
+    move target: world.CutsceneVideoTarget,
+    width: u32,
+    height: u32,
+    video_format: u32 = pe_gpu_abi.FMT_RGBA8UNORM,
+) -> u32 fails { KeepError, pe_gpu_abi.AbiError } {
+    assert !reg.retired
+    let w = if width == 0u32 { 2u32 } else { width }
+    let h = if height == 0u32 { 2u32 } else { height }
+    // Replace existing registration cleanly without leaking GPU leases.
+    if reg.find_index(track_id) is .Some(old_idx) {
+        let last = reg.surfaces.len() - 1u64
+        if old_idx != last {
+            reg.surfaces.swap(old_idx, last)
+        }
+        if reg.surfaces.try_pop() is .Some(old_entry) {
+            release_surface_gpu(mut k, old_entry)
+        }
+    }
+
+    let tex_usage = gpu.TEX_SAMPLED | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC | gpu.TEX_RENDER_ATTACHMENT
+    let (video_tex, video_view) = k.seen(
+        .Textures,
+        "video_surface_${track_id}",
+        pe_gpu_abi.ImageDesc { width: w, height: h, format: video_format, usage: tex_usage },
+        pe_gpu_abi.VIEW_2D,
+    )?
+    let params_size = std.Pod.pod_size<VideoSurfaceParamsGpu>().to_u32()
+    let params_buf = k.buffer(
+        .Rest,
+        "video_params_${track_id}",
+        VIDEO_PARAMS_STRIDE.to_u64() * VIDEO_PARAMS_SLOTS.to_u64(),
+        gpu.BUF_UNIFORM,
+    )?
+    let init_params = VideoSurfaceParamsGpu.build([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let init_bytes = std.pod.to_bytes<VideoSurfaceParamsGpu>(init_params)
+    k.dev.queue_write_buffer(params_buf, 0u32, init_bytes.view_of())?
+    let bind_group = k.dev.create_bind_group(reg.bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_BUFFER
+            res_id: params_buf.id
+            offset: 0u32
+            size: params_size
+        },
+        view(1u32, video_view),
+        sampler(2u32, reg.sampler),
+    ])?
+    let tex_id = video_tex.id
+    reg.surfaces.push(VideoSurfaceEntry {
+        track_id: move track_id
+        target: move target
+        width: w
+        height: h
+        format: video_format
+        video_tex
+        video_view
+        params_buf
+        bind_group
+        last_pts_ns: 0u64
+        frames_presented: 0u64
+    })
+    tex_id
+}
+
+/// Unregisters a single video surface and retires all of its GPU resources cleanly via `Keeper`.
+pub fn VideoSurfaceRegistry.unregister_surface(
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    track_id: str,
+) -> bool {
+    let .Some(idx) = reg.find_index(track_id) else { return false }
+    let last = reg.surfaces.len() - 1u64
+    if idx != last {
+        reg.surfaces.swap(idx, last)
+    }
+    if reg.surfaces.try_pop() is .Some(entry) {
+        release_surface_gpu(mut k, entry)
+        return true
+    }
+    false
+}
+
+/// Returns the Dawn/WebGPU texture ID for `track_id` (pass to `pe_wgpu_video_open`).
+pub fn VideoSurfaceRegistry.texture_id_of(reg: VideoSurfaceRegistry, track_id: str) -> Option<u32> {
+    let .Some(idx) = reg.find_index(track_id) else { return .None }
+    .Some(reg.surfaces[idx].video_tex.id)
+}
+
+/// Returns the `ImageView` ID for `track_id` (bindable directly in shaders / UI / PBR materials).
+pub fn VideoSurfaceRegistry.view_id_of(reg: VideoSurfaceRegistry, track_id: str) -> Option<u32> {
+    let .Some(idx) = reg.find_index(track_id) else { return .None }
+    .Some(reg.surfaces[idx].video_view.id)
+}
+
+/// Looks up the active `ImageView` ID routed to a UI widget (`CutsceneVideoTarget.UiPanel`).
+pub fn VideoSurfaceRegistry.ui_panel_view(reg: VideoSurfaceRegistry, widget_id: str) -> Option<u32> {
+    for i in 0u64..reg.surfaces.len() {
+        if reg.surfaces[i].target is .UiPanel { widget_id: w } && w == widget_id {
+            return .Some(reg.surfaces[i].video_view.id)
+        }
+    }
+    .None
+}
+
+/// Looks up the active `ImageView` ID overriding an in-world PBR material texture slot
+/// (`CutsceneVideoTarget.WorldSurface`).
+pub fn VideoSurfaceRegistry.world_material_override(
+    reg: VideoSurfaceRegistry,
+    entity_id: str,
+    material_slot: u32,
+) -> Option<u32> {
+    for i in 0u64..reg.surfaces.len() {
+        if reg.surfaces[i].target is .WorldSurface { entity_id: eid, material_slot: slot }
+            && eid == entity_id
+            && slot == material_slot
+        {
+            return .Some(reg.surfaces[i].video_view.id)
+        }
+    }
+    .None
+}
+
+/// Updates deterministic presentation metadata (`last_pts_ns`) for a registered surface.
+pub fn VideoSurfaceRegistry.note_frame(
+    mut reg: VideoSurfaceRegistry,
+    track_id: str,
+    pts_ns: u64,
+) -> bool {
+    let .Some(idx) = reg.find_index(track_id) else { return false }
+    reg.surfaces[idx].last_pts_ns = pts_ns
+    true
+}
+
+/// Encodes a `WGSL_VIDEO_SURFACE` blit pass presenting `track_id` into `opts.dst_view_id`.
+/// Automatically computes aspect-preserving letterbox/pillarbox for `Fullscreen` targets,
+/// sub-rectangle overlay with alpha blend for `UiPanel` targets, or full-UV blit for `WorldSurface`.
+pub fn VideoSurfaceRegistry.encode_present(
+    mut reg: VideoSurfaceRegistry,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    track_id: str,
+    opts: VideoPresentOptions,
+) -> bool fails { pe_gpu_abi.AbiError } {
+    let .Some(idx) = reg.find_index(track_id) else { return false }
+    let vid_w = reg.surfaces[idx].width
+    let vid_h = reg.surfaces[idx].height
+    let params_buf = reg.surfaces[idx].params_buf
+    let bg = reg.surfaces[idx].bind_group
+    let is_ui = reg.surfaces[idx].target is .UiPanel { .. }
+
+    let vp_rect = if opts.use_custom_rect {
+        opts.custom_rect
+    } else if opts.letterbox && !is_ui {
+        compute_video_letterbox_rect(vid_w, vid_h, opts.dst_width, opts.dst_height)
+    } else {
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    }
+    let border = if opts.discard_outside || is_ui {
+        [0.0f32, 0.0f32, 0.0f32, -1.0f32]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let gpu_params = VideoSurfaceParamsGpu.build(
+        vp_rect,
+        opts.uv_rect,
+        border,
+        opts.exposure,
+        opts.opacity,
+        opts.pq_max_nits,
+        opts.transfer_mode,
+    )
+    let dyn_slot = (reg.surfaces[idx].frames_presented % VIDEO_PARAMS_SLOTS.to_u64()).to_u32()
+    let dyn_off = dyn_slot * VIDEO_PARAMS_STRIDE
+    let bytes = std.pod.to_bytes<VideoSurfaceParamsGpu>(gpu_params)
+    k.dev.queue_write_buffer(params_buf, dyn_off, bytes.view_of())?
+
+    let use_blend = is_ui || opts.opacity < 0.999f32
+    let pipe = reg.pipeline_for(mut k, opts.dst_format, use_blend)?
+    let dyn_offs: [u32; 1] = [dyn_off]
+    let color = pe_gpu_abi.PassColor {
+        view: opts.dst_view_id
+        load: if opts.clear_target { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+        store: pe_gpu_abi.STORE_KEEP
+        clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    enc.begin_wide_pass("pe_video_surface_present", [color], .None, pe_gpu_abi.PassExtra {})
+    enc.set_render_pipeline(pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, dyn_offs)
+    enc.set_viewport(0.0f32, 0.0f32, opts.dst_width.to_f32(), opts.dst_height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+
+    reg.surfaces[idx].frames_presented += 1u64
+    true
+}
+
+/// Releases EVERY video surface, cached pipeline, layout, sampler, and shader module via `Keeper`.
+/// Guarantees `0` leaked GPU leases once submitted fences complete.
+pub fn VideoSurfaceRegistry.give_back(mut reg: VideoSurfaceRegistry, mut k: Keeper) {
+    if reg.retired {
+        return
+    }
+    while reg.surfaces.try_pop() is .Some(entry) {
+        release_surface_gpu(mut k, entry)
+    }
+    let leases = Vec.with_capacity<gpu.ResourceId>(reg.pipelines.len() + 4u64)
+    for i in 0u64..reg.pipelines.len() {
+        leases.push(reg.pipelines[i].pipe.lease)
+    }
+    reg.pipelines.clear()
+    leases.push(reg.pipe_layout.lease)
+    leases.push(reg.bgl.lease)
+    leases.push(reg.sampler.lease)
+    leases.push(reg.shader.lease)
+    k.let_go(leases.view_of())
+    reg.retired = true
+}

@@ -271,6 +271,9 @@ struct Context {
     QuerySet clock;
     Buffer clockResult;
     ComputePipeline boundary;
+    Buffer serializeBarrierBuf;
+    BindGroup serializeBarrierGroup;
+    ComputePipeline serializeBarrierPipe;
     bool hasSharedIOSurface = false;
     bool hasSizedBindingArray = false;
     std::shared_ptr<void> metalUpscalerQueue;
@@ -285,6 +288,7 @@ struct Context {
     std::shared_ptr<void> nativeRt;
     U nextFrame = 0;
     bool detailed = false;
+    bool serializePasses = false;
     Q nextList = 1;
     bool configured = false, deferPresent = false, capture = false;
     U width = 0, height = 0;
@@ -382,6 +386,7 @@ struct Job {
     PassTimestampWrites stamp{};
     bool frame = false;
     bool bounded = false;
+    bool serialized = false;
     void beginTimes();
     U endMarker = UINT32_MAX;
     Buffer resolveTimes();

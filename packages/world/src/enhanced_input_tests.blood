@@ -1,0 +1,864 @@
+/// Comprehensive deterministic tests for Enhanced Input (`enhanced_input.blood` + `controls.blood` bridges):
+/// - Typed `InputValue` (`Digital`, `Axis1D`, `Axis2D`, `Axis3D`) & actuation helpers
+/// - All 8 `InputModifier`s (`DeadZone` axial & radial, `Negate`, `Swizzle`, `Scale`, `Scalar`, `ResponseCurve`, `Clamp`, `Smooth`)
+/// - All 9 fixed-tick `InputTrigger`s (`Pressed`, `Released`, `Down`, `Hold`, `HoldAndRelease`, `Tap`, `DoubleTap`, `Pulse`, `Chord`)
+/// - Stackable priority `InputMappingContext`s, deterministic tie-breaking, `consume_input` vs passthrough,
+///   `block_lower_contexts`, and clean mid-hold cancellation on dynamic `push_context` / `remove_context` / `clear_contexts`
+/// - Bridges over `world.ControlsState`, `world.Command`, and multi-seat `SeatAxes`
+/// - Bit-exact `std.Cow` rollback determinism (clone at tick 10 mid-Hold & mid-DoubleTap, replay ticks 11..20)
+///   and O(1) heap-allocation equality proof matching `docs/shared-state.md`.
+namespace world
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_frame_1(tick: u32, key: str, val: f32) -> EnhancedInputFrame {
+    let f = EnhancedInputFrame.new(tick, 0u32)
+    f.set(key, val)
+    f
+}
+
+priv fn make_frame_2(tick: u32, k1: str, v1: f32, k2: str, v2: f32) -> EnhancedInputFrame {
+    let f = EnhancedInputFrame.new(tick, 0u32)
+    f.set(k1, v1)
+    f.set(k2, v2)
+    f
+}
+
+// ============================================================================
+// 1. Typed Action Values (`InputValue`) & Actuation Helpers
+// ============================================================================
+
+test "enhanced_input: InputValue types, magnitude, actuation threshold and canonicalization" {
+    assert InputValue.zero(.Digital) == .Digital(false)
+    assert InputValue.zero(.Axis1D) == .Axis1D(0.0f32)
+    assert InputValue.zero(.Axis2D) == .Axis2D(pe_math.Vec2.zero())
+    assert InputValue.zero(.Axis3D) == .Axis3D(pe_math.Vec3.zero())
+
+    let d_true = InputValue.Digital(true)
+    let d_false = InputValue.Digital(false)
+    assert d_true.magnitude() == 1.0f32 && d_false.magnitude() == 0.0f32
+    assert d_true.is_actuated(0.5f32) && !d_false.is_actuated(0.5f32)
+    assert d_true.as_bool() && !d_false.as_bool()
+
+    let a1 = InputValue.Axis1D(-0.75f32)
+    assert approx_eq(a1.magnitude(), 0.75f32, 1e-6f32)
+    assert a1.is_actuated(0.5f32) && !a1.is_actuated(0.8f32)
+    assert a1.as_axis1d() == -0.75f32
+
+    let a2 = InputValue.Axis2D(pe_math.Vec2.new(0.6f32, 0.8f32))
+    assert approx_eq(a2.magnitude_sq(), 1.0f32, 1e-6f32)
+    assert approx_eq(a2.magnitude(), 1.0f32, 1e-6f32)
+    assert a2.is_actuated(0.99f32)
+
+    let a3 = InputValue.Axis3D(pe_math.Vec3.new(0.3f32, 0.4f32, 1.2f32))
+    assert approx_eq(a3.magnitude(), 1.3f32, 1e-5f32)
+    assert a3.as_axis3d() == pe_math.Vec3.new(0.3f32, 0.4f32, 1.2f32)
+
+    // Canonicalization eliminates -0.0f32 for bit-exact hashing/equality.
+    let neg_zero = InputValue.Axis1D(-0.0f32).canonical()
+    assert std.f32.to_bits(neg_zero.as_axis1d()) == 0u32
+
+    // Deterministic seconds-to-ticks at fixed 60 Hz.
+    assert enhanced_seconds_to_ticks(0.0f32) == 0u32
+    assert enhanced_seconds_to_ticks(0.5f32) == 30u32
+    assert enhanced_seconds_to_ticks(1.0f32) == 60u32
+}
+
+// ============================================================================
+// 2. All Composable Modifiers
+// ============================================================================
+
+test "enhanced_input: DeadZone axial and radial exact remap and zero floor" {
+    let axial = InputModifier.DeadZone { lower: 0.2f32, upper: 1.0f32, radial: false }
+    // Below / at lower -> exact 0.0f32
+    assert axial.apply(.Axis1D(0.19f32)) == .Axis1D(0.0f32)
+    assert axial.apply(.Axis1D(-0.2f32)) == .Axis1D(0.0f32)
+    // Midpoint (0.6 - 0.2) / 0.8 = 0.5, preserving sign
+    let mid_pos = axial.apply(.Axis1D(0.6f32)).as_axis1d()
+    let mid_neg = axial.apply(.Axis1D(-0.6f32)).as_axis1d()
+    assert approx_eq(mid_pos, 0.5f32, 1e-6f32)
+    assert approx_eq(mid_neg, -0.5f32, 1e-6f32)
+    // Independent axial evaluation on Axis2D: X inside deadzone -> 0, Y remapped -> 0.5
+    let ax2 = axial.apply(.Axis2D(pe_math.Vec2.new(0.15f32, 0.6f32))).as_axis2d()
+    assert ax2.x == 0.0f32 && approx_eq(ax2.y, 0.5f32, 1e-6f32)
+
+    let radial = InputModifier.DeadZone { lower: 0.2f32, upper: 1.0f32, radial: true }
+    // Radius sqrt(0.1^2 + 0.1^2) ~= 0.1414 <= 0.2 -> exact (0, 0)
+    assert radial.apply(.Axis2D(pe_math.Vec2.new(0.1f32, -0.1f32))) == .Axis2D(pe_math.Vec2.zero())
+    // (0.3, 0.4) has radius 0.5 -> remapped radius (0.5 - 0.2) / 0.8 = 0.375 along (0.6, 0.8) -> (0.225, 0.3)
+    let r2 = radial.apply(.Axis2D(pe_math.Vec2.new(0.3f32, 0.4f32))).as_axis2d()
+    assert approx_eq(r2.x, 0.225f32, 1e-5f32) && approx_eq(r2.y, 0.3f32, 1e-5f32)
+    // Saturated above upper: (1.0, 1.0) -> unit diagonal (0.70710677, 0.70710677)
+    let r_sat = radial.apply(.Axis2D(pe_math.Vec2.new(1.0f32, 1.0f32))).as_axis2d()
+    assert approx_eq(r_sat.length(), 1.0f32, 1e-5f32)
+    assert approx_eq(r_sat.x, r_sat.y, 1e-6f32)
+
+    // Upper < 1.0 saturates smoothly at upper
+    let tight = InputModifier.DeadZone { lower: 0.1f32, upper: 0.9f32, radial: true }
+    let sat = tight.apply(.Axis2D(pe_math.Vec2.new(0.9f32, 0.0f32))).as_axis2d()
+    assert approx_eq(sat.x, 1.0f32, 1e-6f32) && sat.y == 0.0f32
+}
+
+test "enhanced_input: Negate, Swizzle (all orders + WASD), Scale, Scalar, ResponseCurve, Clamp" {
+    let base3 = InputValue.Axis3D(pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32))
+    assert InputModifier.Swizzle { order: .XYZ }.apply(base3).as_axis3d() == pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    assert InputModifier.Swizzle { order: .XZY }.apply(base3).as_axis3d() == pe_math.Vec3.new(1.0f32, 3.0f32, 2.0f32)
+    assert InputModifier.Swizzle { order: .YXZ }.apply(base3).as_axis3d() == pe_math.Vec3.new(2.0f32, 1.0f32, 3.0f32)
+    assert InputModifier.Swizzle { order: .YZX }.apply(base3).as_axis3d() == pe_math.Vec3.new(2.0f32, 3.0f32, 1.0f32)
+    assert InputModifier.Swizzle { order: .ZXY }.apply(base3).as_axis3d() == pe_math.Vec3.new(3.0f32, 1.0f32, 2.0f32)
+    assert InputModifier.Swizzle { order: .ZYX }.apply(base3).as_axis3d() == pe_math.Vec3.new(3.0f32, 2.0f32, 1.0f32)
+
+    assert InputModifier.Negate { x: true, y: false, z: true }.apply(base3).as_axis3d()
+        == pe_math.Vec3.new(-1.0f32, 2.0f32, -3.0f32)
+    assert InputModifier.Scale { factor: [2.0f32, -0.5f32, 0.25f32] }.apply(base3).as_axis3d()
+        == pe_math.Vec3.new(2.0f32, -1.0f32, 0.75f32)
+    assert InputModifier.Scalar { gain: 0.5f32 }.apply(base3).as_axis3d()
+        == pe_math.Vec3.new(0.5f32, 1.0f32, 1.5f32)
+
+    // ResponseCurve preserves sign deterministically via pe_math.libm_pow_f32
+    let gamma2 = InputModifier.ResponseCurve { exponent: 2.0f32 }
+    let curved = gamma2.apply(.Axis2D(pe_math.Vec2.new(-0.5f32, 0.5f32))).as_axis2d()
+    assert approx_eq(curved.x, -0.25f32, 1e-6f32) && approx_eq(curved.y, 0.25f32, 1e-6f32)
+    let gamma_aim = InputModifier.ResponseCurve { exponent: 2.2f32 }
+    let aim_neg = gamma_aim.apply(.Axis1D(-0.5f32)).as_axis1d()
+    let aim_pos = gamma_aim.apply(.Axis1D(0.5f32)).as_axis1d()
+    assert aim_neg < 0.0f32 && approx_eq(-aim_neg, aim_pos, 1e-7f32)
+    assert approx_eq(aim_pos, pe_math.libm_pow_f32(0.5f32, 2.2f32), 1e-7f32)
+
+    // Clamp bounds active channels cleanly
+    let clamped = InputModifier.Clamp { min: -0.5f32, max: 0.75f32 }.apply(.Axis2D(pe_math.Vec2.new(-1.5f32, 2.0f32))).as_axis2d()
+    assert clamped.x == -0.5f32 && clamped.y == 0.75f32
+
+    // Full WASD -> Axis2D "Move" mapping using Swizzle(.YXZ) + Negate + radial DeadZone
+    let ctx = InputMappingContext.new("wasd")
+        .with_action(
+            InputAction.axis2d("Move")
+                .with_modifier(.DeadZone { lower: 0.1f32, upper: 1.0f32, radial: true })
+        )
+        .with_mapping(InputMapping.key("Move", "KeyD"))
+        .with_mapping(InputMapping.key("Move", "KeyA").with_modifier(.Negate { x: true, y: false, z: false }))
+        .with_mapping(InputMapping.key("Move", "KeyW").with_modifier(.Swizzle { order: .YXZ }))
+        .with_mapping(
+            InputMapping.key("Move", "KeyS")
+                .with_modifier(.Swizzle { order: .YXZ })
+                .with_modifier(.Negate { x: false, y: true, z: false })
+        )
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // W only -> (0, 1)
+    st.step(make_frame_1(1u32, "KeyW", 1.0f32))
+    let mv_w = st.value("Move").as_axis2d()
+    assert approx_eq(mv_w.x, 0.0f32, 1e-6f32) && approx_eq(mv_w.y, 1.0f32, 1e-6f32)
+
+    // W + A diagonal -> normalized (-0.7071, +0.7071)
+    st.step(make_frame_2(2u32, "KeyW", 1.0f32, "KeyA", 1.0f32))
+    let mv_wa = st.value("Move").as_axis2d()
+    assert mv_wa.x < -0.7f32 && mv_wa.y > 0.7f32 && approx_eq(mv_wa.length(), 1.0f32, 1e-5f32)
+
+    // W + S opposing -> exact (0, 0)
+    st.step(make_frame_2(3u32, "KeyW", 1.0f32, "KeyS", 1.0f32))
+    assert st.value("Move").as_axis2d() == pe_math.Vec2.zero()
+}
+
+test "enhanced_input: Smooth modifier deterministic per-action exponential smoothing" {
+    let ctx = InputMappingContext.new("smooth_ctx")
+        .with_action(
+            InputAction.axis1d("Throttle")
+                .with_threshold(0.1f32)
+                .with_modifier(.Smooth { alpha: 0.25f32 })
+        )
+        .with_mapping(InputMapping.axis1d("Throttle", "RT"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Step to 1.0 with alpha = 0.25 -> exact geometric approach: 0.25, 0.4375, 0.578125
+    st.step(make_frame_1(1u32, "RT", 1.0f32))
+    assert approx_eq(st.value("Throttle").as_axis1d(), 0.25f32, 1e-6f32)
+    st.step(make_frame_1(2u32, "RT", 1.0f32))
+    assert approx_eq(st.value("Throttle").as_axis1d(), 0.4375f32, 1e-6f32)
+    st.step(make_frame_1(3u32, "RT", 1.0f32))
+    assert approx_eq(st.value("Throttle").as_axis1d(), 0.578125f32, 1e-6f32)
+
+    // Release back to 0.0 -> decays deterministically: 0.578125 * 0.75 = 0.43359375
+    st.step(EnhancedInputFrame.new(4u32, 0u32))
+    assert approx_eq(st.value("Throttle").as_axis1d(), 0.43359375f32, 1e-6f32)
+}
+
+// ============================================================================
+// 3. All 9 Fixed-Tick Deterministic Triggers
+// ============================================================================
+
+test "enhanced_input: Pressed, Released and Down triggers" {
+    let ctx = InputMappingContext.new("basic_triggers")
+        .with_action(InputAction.digital("ActPressed").with_trigger(.Pressed))
+        .with_action(InputAction.digital("ActReleased").with_trigger(.Released))
+        .with_action(InputAction.digital("ActDown").with_trigger(.Down))
+        .with_mapping(InputMapping.key("ActPressed", "BtnA"))
+        .with_mapping(InputMapping.key("ActReleased", "BtnA"))
+        .with_mapping(InputMapping.key("ActDown", "BtnA"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Tick 1: press BtnA
+    st.step(make_frame_1(1u32, "BtnA", 1.0f32))
+    assert st.event("ActPressed") == .Triggered
+    assert st.event("ActReleased") == .Started
+    assert st.event("ActDown") == .Triggered && st.sample("ActDown").held_ticks == 1u32
+
+    // Tick 2: still held
+    st.step(make_frame_1(2u32, "BtnA", 1.0f32))
+    assert st.event("ActPressed") == .None
+    assert st.event("ActReleased") == .Ongoing
+    assert st.event("ActDown") == .Triggered && st.sample("ActDown").held_ticks == 2u32
+
+    // Tick 3: release BtnA
+    st.step(EnhancedInputFrame.new(3u32, 0u32))
+    assert st.event("ActPressed") == .None
+    assert st.event("ActReleased") == .Triggered
+    assert st.event("ActDown") == .Completed
+
+    // Tick 4: idle
+    st.step(EnhancedInputFrame.new(4u32, 0u32))
+    assert st.event("ActPressed") == .None
+    assert st.event("ActReleased") == .None
+    assert st.event("ActDown") == .None
+}
+
+test "enhanced_input: Hold trigger complete (one_shot & continuous) and early cancel" {
+    let ctx = InputMappingContext.new("hold_triggers")
+        .with_action(InputAction.digital("HoldOneShot").with_trigger(.Hold { hold_ticks: 4u32, one_shot: true }))
+        .with_action(InputAction.digital("HoldCont").with_trigger(.Hold { hold_ticks: 4u32, one_shot: false }))
+        .with_mapping(InputMapping.key("HoldOneShot", "KeyH"))
+        .with_mapping(InputMapping.key("HoldCont", "KeyH"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Early release after 2 ticks (< 4) -> Started, Ongoing, Canceled!
+    st.step(make_frame_1(1u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Started && approx_eq(st.progress("HoldOneShot"), 0.25f32, 1e-6f32)
+    st.step(make_frame_1(2u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Ongoing && approx_eq(st.progress("HoldOneShot"), 0.5f32, 1e-6f32)
+    st.step(EnhancedInputFrame.new(3u32, 0u32))
+    assert st.event("HoldOneShot") == .Canceled
+    assert st.event("HoldCont") == .Canceled
+
+    // Complete hold across 5 held ticks + release:
+    st.step(make_frame_1(4u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Started && approx_eq(st.progress("HoldOneShot"), 0.25f32, 1e-6f32)
+    st.step(make_frame_1(5u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Ongoing && approx_eq(st.progress("HoldOneShot"), 0.5f32, 1e-6f32)
+    st.step(make_frame_1(6u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Ongoing && approx_eq(st.progress("HoldOneShot"), 0.75f32, 1e-6f32)
+    st.step(make_frame_1(7u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Triggered && approx_eq(st.progress("HoldOneShot"), 1.0f32, 1e-6f32)
+    assert st.event("HoldCont") == .Triggered
+    // Tick 5 of hold: one_shot completes & stops re-firing; continuous keeps triggering!
+    st.step(make_frame_1(8u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .Completed
+    assert st.event("HoldCont") == .Triggered
+    st.step(make_frame_1(9u32, "KeyH", 1.0f32))
+    assert st.event("HoldOneShot") == .None
+    assert st.event("HoldCont") == .Triggered
+    // Release: continuous completes cleanly, one_shot stays None.
+    st.step(EnhancedInputFrame.new(10u32, 0u32))
+    assert st.event("HoldOneShot") == .None
+    assert st.event("HoldCont") == .Completed
+}
+
+test "enhanced_input: HoldAndRelease trigger exact threshold and early cancel" {
+    let ctx = InputMappingContext.new("har_ctx")
+        .with_action(InputAction.digital("ChargeShot").with_trigger(.HoldAndRelease { hold_ticks: 3u32 }))
+        .with_mapping(InputMapping.key("ChargeShot", "Fire"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Held only 2 ticks (< 3) -> Canceled on release
+    st.step(make_frame_1(1u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Started
+    st.step(make_frame_1(2u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Ongoing
+    st.step(EnhancedInputFrame.new(3u32, 0u32))
+    assert st.event("ChargeShot") == .Canceled
+
+    // Held 4 ticks (>= 3) -> stays Ongoing until release, then Triggered on release!
+    st.step(make_frame_1(4u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Started
+    st.step(make_frame_1(5u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Ongoing
+    st.step(make_frame_1(6u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Ongoing && approx_eq(st.progress("ChargeShot"), 1.0f32, 1e-6f32)
+    st.step(make_frame_1(7u32, "Fire", 1.0f32))
+    assert st.event("ChargeShot") == .Ongoing
+    st.step(EnhancedInputFrame.new(8u32, 0u32))
+    assert st.event("ChargeShot") == .Triggered
+    st.step(EnhancedInputFrame.new(9u32, 0u32))
+    assert st.event("ChargeShot") == .None
+}
+
+test "enhanced_input: Tap trigger valid release and over-held cancel" {
+    let ctx = InputMappingContext.new("tap_ctx")
+        .with_action(InputAction.digital("QuickDodge").with_trigger(.Tap { max_ticks: 3u32 }))
+        .with_mapping(InputMapping.key("QuickDodge", "Dodge"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Valid tap held exactly 3 ticks -> Triggered on tick 4 release
+    st.step(make_frame_1(1u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Started
+    st.step(make_frame_1(2u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Ongoing
+    st.step(make_frame_1(3u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Ongoing
+    st.step(EnhancedInputFrame.new(4u32, 0u32))
+    assert st.event("QuickDodge") == .Triggered
+
+    // Over-held 4 ticks (> 3) -> Canceled on tick 4, stays None while held and on release
+    st.step(make_frame_1(5u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Started
+    st.step(make_frame_1(6u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Ongoing
+    st.step(make_frame_1(7u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Ongoing
+    st.step(make_frame_1(8u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .Canceled
+    st.step(make_frame_1(9u32, "Dodge", 1.0f32))
+    assert st.event("QuickDodge") == .None
+    st.step(EnhancedInputFrame.new(10u32, 0u32))
+    assert st.event("QuickDodge") == .None
+}
+
+test "enhanced_input: DoubleTap trigger valid sequence, exact gap boundary, and deterministic timeout" {
+    let ctx = InputMappingContext.new("dtap_ctx")
+        .with_action(InputAction.digital("Dash").with_trigger(.DoubleTap { max_tap_ticks: 2u32, max_gap_ticks: 3u32 }))
+        .with_mapping(InputMapping.key("Dash", "KeyW"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // 1. Valid double-tap at exact max_gap_ticks = 3 boundary:
+    // Tap 1 (ticks 1-2), gap (ticks 3, 4, 5), Tap 2 (tick 6), release (tick 7 -> Triggered!)
+    st.step(make_frame_1(1u32, "KeyW", 1.0f32))
+    assert st.event("Dash") == .Started
+    st.step(make_frame_1(2u32, "KeyW", 1.0f32))
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(3u32, 0u32)) // gap tick 1
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(4u32, 0u32)) // gap tick 2
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(5u32, 0u32)) // gap tick 3 (at limit)
+    assert st.event("Dash") == .Ongoing
+    st.step(make_frame_1(6u32, "KeyW", 1.0f32)) // second tap down
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(7u32, 0u32)) // second tap released -> Triggered!
+    assert st.event("Dash") == .Triggered
+
+    // 2. Expired gap (4 unactuated ticks > max_gap_ticks=3) -> deterministic timeout Canceled!
+    st.step(make_frame_1(8u32, "KeyW", 1.0f32))
+    assert st.event("Dash") == .Started
+    st.step(EnhancedInputFrame.new(9u32, 0u32))  // gap 1
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(10u32, 0u32)) // gap 2
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(11u32, 0u32)) // gap 3
+    assert st.event("Dash") == .Ongoing
+    st.step(EnhancedInputFrame.new(12u32, 0u32)) // gap 4 > 3 -> Canceled!
+    assert st.event("Dash") == .Canceled
+    // Next tap starts fresh instead of completing expired sequence
+    st.step(make_frame_1(13u32, "KeyW", 1.0f32))
+    assert st.event("Dash") == .Started
+    st.step(EnhancedInputFrame.new(14u32, 0u32))
+    assert st.event("Dash") == .Ongoing
+}
+
+test "enhanced_input: Pulse auto-repeat trigger (trigger_on_start, interval, max_pulses, early cancel)" {
+    let ctx = InputMappingContext.new("pulse_ctx")
+        .with_action(
+            InputAction.digital("Burst")
+                .with_trigger(.Pulse { interval_ticks: 3u32, trigger_on_start: true, max_pulses: 2u32 })
+        )
+        .with_action(
+            InputAction.digital("DelayedAuto")
+                .with_trigger(.Pulse { interval_ticks: 2u32, trigger_on_start: false, max_pulses: 0u32 })
+        )
+        .with_mapping(InputMapping.key("Burst", "KeyR"))
+        .with_mapping(InputMapping.key("DelayedAuto", "KeyR"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // Tick 1: Burst triggers immediately (pulse 1); DelayedAuto Starts (elapsed 1/2)
+    st.step(make_frame_1(1u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .Triggered && st.sample("Burst").pulse_count == 1u32
+    assert st.event("DelayedAuto") == .Started
+    // Tick 2: Burst Ongoing (1/3); DelayedAuto triggers (pulse 1)
+    st.step(make_frame_1(2u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .Ongoing
+    assert st.event("DelayedAuto") == .Triggered && st.sample("DelayedAuto").pulse_count == 1u32
+    // Tick 3: Burst Ongoing (2/3); DelayedAuto Ongoing (1/2)
+    st.step(make_frame_1(3u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .Ongoing
+    assert st.event("DelayedAuto") == .Ongoing
+    // Tick 4: Burst triggers (pulse 2 == max_pulses); DelayedAuto triggers (pulse 2)
+    st.step(make_frame_1(4u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .Triggered && st.sample("Burst").pulse_count == 2u32
+    assert st.event("DelayedAuto") == .Triggered && st.sample("DelayedAuto").pulse_count == 2u32
+    // Tick 5: Burst hits max_pulses -> Completed; DelayedAuto continues unlimited
+    st.step(make_frame_1(5u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .Completed
+    assert st.event("DelayedAuto") == .Ongoing
+    // Tick 6: Burst None; DelayedAuto triggers pulse 3
+    st.step(make_frame_1(6u32, "KeyR", 1.0f32))
+    assert st.event("Burst") == .None
+    assert st.event("DelayedAuto") == .Triggered && st.sample("DelayedAuto").pulse_count == 3u32
+    // Tick 7: release -> DelayedAuto Completed
+    st.step(EnhancedInputFrame.new(7u32, 0u32))
+    assert st.event("DelayedAuto") == .Completed
+
+    // Early release on DelayedAuto before first pulse -> Canceled!
+    st.step(make_frame_1(8u32, "KeyR", 1.0f32))
+    assert st.event("DelayedAuto") == .Started
+    st.step(EnhancedInputFrame.new(9u32, 0u32))
+    assert st.event("DelayedAuto") == .Canceled
+}
+
+test "enhanced_input: Chord trigger (LB + X) with consumption, inactive passthrough, and mid-hold chord break" {
+    let ctx = InputMappingContext.new("combat_chords")
+        .with_action(InputAction.digital("ChordLB").with_trigger(.Down))
+        .with_action(
+            InputAction.digital("SpecialAttack")
+                .with_trigger(.Pressed)
+                .with_trigger(.Chord { required_action: "ChordLB" })
+        )
+        .with_action(
+            InputAction.digital("HeavyCharge")
+                .with_trigger(.Hold { hold_ticks: 4u32, one_shot: true })
+                .with_trigger(.Chord { required_action: "ChordLB" })
+        )
+        .with_action(InputAction.digital("BasicAttack").with_trigger(.Pressed))
+        .with_mapping(InputMapping.key("ChordLB", "PadLB"))
+        .with_mapping(InputMapping.key("SpecialAttack", "PadX").with_consume(true))
+        .with_mapping(InputMapping.key("HeavyCharge", "PadY").with_consume(true))
+        .with_mapping(InputMapping.key("BasicAttack", "PadX"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move ctx, 0i32)
+
+    // 1. PadX alone (ChordLB inactive) -> SpecialAttack does NOT trigger and does NOT consume PadX -> BasicAttack fires!
+    st.step(make_frame_1(1u32, "PadX", 1.0f32))
+    assert st.event("SpecialAttack") == .None
+    assert st.event("BasicAttack") == .Triggered
+    st.step(EnhancedInputFrame.new(2u32, 0u32))
+
+    // 2. PadLB held + PadX pressed -> SpecialAttack fires AND consumes PadX so BasicAttack does NOT fire!
+    st.step(make_frame_1(3u32, "PadLB", 1.0f32))
+    assert st.event("ChordLB") == .Triggered
+    st.step(make_frame_2(4u32, "PadLB", 1.0f32, "PadX", 1.0f32))
+    assert st.event("SpecialAttack") == .Triggered
+    assert st.event("BasicAttack") == .None
+
+    // 3. Chorded Hold interrupted by releasing PadLB mid-hold -> cleanly emits Canceled!
+    st.step(make_frame_2(5u32, "PadLB", 1.0f32, "PadY", 1.0f32))
+    assert st.event("HeavyCharge") == .Started
+    st.step(make_frame_2(6u32, "PadLB", 1.0f32, "PadY", 1.0f32))
+    assert st.event("HeavyCharge") == .Ongoing
+    // Release PadLB while PadY stays held -> chord broken -> Canceled!
+    st.step(make_frame_1(7u32, "PadY", 1.0f32))
+    assert st.event("HeavyCharge") == .Canceled
+}
+
+// ============================================================================
+// 4. Stackable Priority Input Mapping Contexts & Dynamic Push/Pop Mid-Hold
+// ============================================================================
+
+test "enhanced_input: stackable priority contexts, tie-breaking, consume vs passthrough, block_lower and mid-hold cancel" {
+    let gameplay = InputMappingContext.new("gameplay")
+        .with_action(InputAction.digital("Jump").with_trigger(.Hold { hold_ticks: 5u32, one_shot: true }))
+        .with_action(InputAction.digital("Inventory").with_trigger(.Pressed))
+        .with_action(InputAction.axis1d("WalkFwd").with_trigger(.Down))
+        .with_action(InputAction.digital("QuickTap").with_trigger(.Tap { max_ticks: 4u32 }))
+        .with_mapping(InputMapping.key("Jump", "Space"))
+        .with_mapping(InputMapping.key("Inventory", "KeyI"))
+        .with_mapping(InputMapping.axis1d("WalkFwd", "KeyW"))
+        .with_mapping(InputMapping.key("QuickTap", "KeyF"))
+
+    // Vehicle (prio 10): consumes KeyW (Throttle), passes through Space (Handbrake consume=false) and unbound KeyI!
+    let vehicle = InputMappingContext.new("vehicle")
+        .with_action(InputAction.axis1d("Throttle").with_trigger(.Down))
+        .with_action(InputAction.digital("Handbrake").with_consume(false).with_trigger(.Down))
+        .with_action(InputAction.digital("NitroCharge").with_trigger(.Hold { hold_ticks: 5u32, one_shot: true }))
+        .with_mapping(InputMapping.axis1d("Throttle", "KeyW").with_consume(true))
+        .with_mapping(InputMapping.key("Handbrake", "Space").with_consume(false))
+        .with_mapping(InputMapping.key("NitroCharge", "KeyN"))
+
+    // PauseMenu (prio 100): consumes Space for MenuConfirm; starts with block_lower_contexts=false, later tested with true!
+    let pause_partial = InputMappingContext.new("pause_menu")
+        .with_block_lower(false)
+        .with_action(InputAction.digital("MenuConfirm").with_trigger(.Pressed))
+        .with_mapping(InputMapping.key("MenuConfirm", "Space").with_consume(true))
+        .with_mapping(InputMapping.key("MenuConfirm", "KeyF").with_consume(true))
+
+    let st = EnhancedInputState.new(0u32)
+    // Push out of priority order to verify deterministic sort `(priority DESC, id ASC)`
+    st.push_context(move gameplay, 0i32)
+    st.push_context(move vehicle, 10i32)
+    assert st.stack.ordered_ids() == ["vehicle", "gameplay"]
+
+    // Deterministic tie-breaking at equal priority (10): "alpha" always precedes "zeta" regardless of push order
+    let tie_z = InputMappingContext.new("zeta")
+    let tie_a = InputMappingContext.new("alpha")
+    st.push_context(move tie_z, 10i32)
+    st.push_context(move tie_a, 10i32)
+    assert st.stack.ordered_ids() == ["alpha", "vehicle", "zeta", "gameplay"]
+    assert st.remove_context("alpha")
+    assert st.remove_context("zeta")
+
+    // Tick 1: KeyW consumed by Vehicle (Throttle fires, Gameplay WalkFwd does NOT); KeyI passes through to Gameplay!
+    let f1 = EnhancedInputFrame.new(1u32, 0u32)
+    f1.set("KeyW", 1.0f32)
+    f1.set("KeyI", 1.0f32)
+    f1.set("Space", 1.0f32)
+    f1.set("KeyF", 1.0f32)
+    f1.set("KeyN", 1.0f32)
+    st.step(f1)
+    assert st.event("Throttle") == .Triggered
+    assert st.event("WalkFwd") == .None // Consumed by Vehicle!
+    assert st.event("Inventory") == .Triggered // Unbound in Vehicle -> passed through!
+    assert st.event("Handbrake") == .Triggered // Vehicle Space (consume=false)
+    assert st.event("Jump") == .Started // Space passed through Vehicle into Gameplay!
+    assert st.event("QuickTap") == .Started
+    assert st.event("NitroCharge") == .Started
+
+    // Tick 2: continue holding Space, KeyF, KeyN
+    let f2 = EnhancedInputFrame.new(2u32, 0u32)
+    f2.set("Space", 1.0f32)
+    f2.set("KeyF", 1.0f32)
+    f2.set("KeyN", 1.0f32)
+    st.step(f2)
+    assert st.event("Jump") == .Ongoing
+    assert st.event("QuickTap") == .Ongoing
+    assert st.event("NitroCharge") == .Ongoing
+
+    // Dynamic PUSH mid-hold: push PauseMenu (prio 100) consuming Space and KeyF!
+    // Gameplay's mid-hold Jump AND mid-tap QuickTap MUST cleanly emit Canceled (NOT falsely Trigger QuickTap!).
+    st.push_context(move pause_partial, 100i32)
+    assert st.stack.ordered_ids() == ["pause_menu", "vehicle", "gameplay"]
+    let f3 = EnhancedInputFrame.new(3u32, 0u32)
+    f3.set("Space", 1.0f32)
+    f3.set("KeyF", 1.0f32)
+    f3.set("KeyN", 1.0f32)
+    st.step(f3)
+    assert st.event("MenuConfirm") == .Triggered
+    assert st.event("Jump") == .Canceled
+    assert st.event("QuickTap") == .Canceled
+    assert st.event("NitroCharge") == .Ongoing // KeyN still unblocked because pause_partial has block_lower=false
+
+    // Dynamic REMOVE mid-hold: remove Vehicle while NitroCharge is mid-hold -> emits Canceled cleanly!
+    assert st.remove_context("vehicle")
+    st.step(make_frame_1(4u32, "KeyN", 1.0f32))
+    assert st.event("NitroCharge") == .Canceled
+    // Next tick orphaned NitroCharge is pruned
+    st.step(EnhancedInputFrame.new(5u32, 0u32))
+    assert st.event("NitroCharge") == .None
+
+    // Replace PauseMenu with modal `block_lower_contexts: true` -> blocks ALL lower keys, even unbound KeyI!
+    let modal = InputMappingContext.new("pause_menu")
+        .with_block_lower(true)
+        .with_action(InputAction.digital("MenuConfirm").with_trigger(.Pressed))
+        .with_mapping(InputMapping.key("MenuConfirm", "Space"))
+    st.push_context(move modal, 100i32)
+    st.step(make_frame_1(6u32, "KeyI", 1.0f32))
+    assert st.event("Inventory") == .None // Completely blocked by modal PauseMenu!
+
+    // Pop PauseMenu -> KeyI works in Gameplay again!
+    assert st.remove_context("pause_menu")
+    st.step(make_frame_1(7u32, "KeyI", 1.0f32))
+    assert st.event("Inventory") == .Triggered
+}
+
+// ============================================================================
+// 5. Bridges over `world.ControlsState`, `world.Command`, and `SeatAxes`
+// ============================================================================
+
+test "enhanced_input: bridge from ControlsState, Command, subtick, and multi-seat SeatAxes" {
+    let shared_ctx = std.Cow.new(
+        InputMappingContext.new("arena")
+            .with_action(
+                InputAction.axis2d("Move")
+                    .with_modifier(.DeadZone { lower: 0.1f32, upper: 1.0f32, radial: true })
+            )
+            .with_action(InputAction.digital("Fire").with_trigger(.Pressed))
+            .with_mapping(InputMapping.axis2d("Move", "moveX", "moveY"))
+            .with_mapping(InputMapping.key("Fire", "fire"))
+    )
+
+    // 1. Flat ControlsState + subtick bridge
+    let ctrl = ControlsState.default()
+    ctrl.begin_tick()
+    assert ctrl.apply(r#"{"moveX":0.6,"moveY":-0.8,"fire":1,"subtick":{"fire":0.25}}"#) is .Ok(_)
+    let f_flat = ctrl.enhanced_frame(1u32, 0u32)
+    assert f_flat.subtick_of("fire") == .Some(0.25f32)
+    let st = EnhancedInputState.new(0u32)
+    st.push_shared_context(shared_ctx, 0i32)
+    ctrl.step_enhanced(mut st, 1u32)
+    let mv = st.value("Move").as_axis2d()
+    assert approx_eq(mv.x, 0.6f32, 1e-4f32) && approx_eq(mv.y, -0.8f32, 1e-4f32)
+    assert st.event("Fire") == .Triggered
+
+    // 2. Command.input bridge validates input JSON identically to ControlsState
+    let .Ok(cmd_frame) = EnhancedInputFrame.from_command(Command.input("c1", 2u32, 0u8, r#"{"fire":1,"moveX":-0.5}"#)) else {
+        assert false; return
+    }
+    assert cmd_frame.tick == 2u32 && cmd_frame.seat == 0u32 && cmd_frame.get("moveX") == -0.5f32
+    assert EnhancedInputFrame.from_command(Command.input("bad", 2u32, 0u8, r#"{"moveX":2.5}"#)) is .Err(_)
+
+    // 3. Multi-seat compact v2 ControlsState -> EnhancedInputSeats sharing one Cow<InputMappingContext>
+    let seats = EnhancedInputSeats.new()
+    seats.push_shared_context(0u32, shared_ctx, 0i32)
+    seats.push_shared_context(2u32, shared_ctx, 0i32)
+
+    let mctrl = ControlsState.default()
+    mctrl.begin_tick()
+    assert mctrl.apply(r#"{"v":2,"seats":{"0":{"fire":1,"moveX":1},"2":{"moveY":-1}}}"#) is .Ok(_)
+    mctrl.step_enhanced_seats(mut seats, 1u32)
+    let .Some(s0) = seats.get(0u32) else { assert false; return }
+    let .Some(s2) = seats.get(2u32) else { assert false; return }
+    assert s0.event("Fire") == .Triggered && approx_eq(s0.value("Move").as_axis2d().x, 1.0f32, 1e-5f32)
+    assert s2.event("Fire") == .None && approx_eq(s2.value("Move").as_axis2d().y, -1.0f32, 1e-5f32)
+
+    // Tick 2: seat 0 drops out of compact packet -> step_enhanced_seats still advances seat 0 with resting frame!
+    mctrl.begin_tick()
+    assert mctrl.apply(r#"{"v":2,"seats":{"2":{"fire":1}}}"#) is .Ok(_)
+    mctrl.step_enhanced_seats(mut seats, 2u32)
+    let .Some(s0_t2) = seats.get(0u32) else { assert false; return }
+    let .Some(s2_t2) = seats.get(2u32) else { assert false; return }
+    assert s0_t2.tick == 2u32 && s0_t2.value("Move").as_axis2d() == pe_math.Vec2.zero()
+    assert s2_t2.event("Fire") == .Triggered
+}
+
+// ============================================================================
+// 6. std.Cow Rollback Determinism & O(1) Heap-Alloc Proof (`docs/shared-state.md`)
+// ============================================================================
+
+priv fn make_rollback_script_frame(tick: u32) -> EnhancedInputFrame {
+    let f = EnhancedInputFrame.new(tick, 0u32)
+    // HoldAction (hold_ticks=6): held ticks 8..15 (mid-Hold at tick 10, triggers at tick 13!)
+    if tick >= 8u32 && tick <= 15u32 { f.set("BtnHold", 1.0f32) }
+    // DoubleTapAction (max_tap=2, max_gap=3): tap1 ticks 9..9, gap ticks 10..11, tap2 tick 12, release tick 13!
+    if tick == 9u32 || tick == 12u32 { f.set("BtnDash", 1.0f32) }
+    // PulseAction (interval=3): held ticks 5..18
+    if tick >= 5u32 && tick <= 18u32 { f.set("BtnPulse", 1.0f32) }
+    // SmoothAxis: ramps across ticks 1..20
+    if tick >= 6u32 && tick <= 16u32 { f.set("StickX", 0.8f32) }
+    // Chord: LB held ticks 11..16, PadX pressed tick 14
+    if tick >= 11u32 && tick <= 16u32 { f.set("PadLB", 1.0f32) }
+    if tick == 14u32 { f.set("PadX", 1.0f32) }
+    f
+}
+
+test "enhanced_input: std.Cow rollback determinism at tick 10 (mid-Hold & mid-DoubleTap) is bit-exact" {
+    let ctx = InputMappingContext.new("rollback_ctx")
+        .with_action(InputAction.digital("HoldAct").with_trigger(.Hold { hold_ticks: 6u32, one_shot: true }))
+        .with_action(InputAction.digital("DashAct").with_trigger(.DoubleTap { max_tap_ticks: 2u32, max_gap_ticks: 3u32 }))
+        .with_action(InputAction.digital("PulseAct").with_trigger(.Pulse { interval_ticks: 3u32, trigger_on_start: true, max_pulses: 0u32 }))
+        .with_action(InputAction.axis1d("SmoothAct").with_modifier(.Smooth { alpha: 0.25f32 }))
+        .with_action(InputAction.digital("ChordMod").with_trigger(.Down))
+        .with_action(
+            InputAction.digital("ChordAct")
+                .with_trigger(.Pressed)
+                .with_trigger(.Chord { required_action: "ChordMod" })
+        )
+        .with_mapping(InputMapping.key("HoldAct", "BtnHold"))
+        .with_mapping(InputMapping.key("DashAct", "BtnDash"))
+        .with_mapping(InputMapping.key("PulseAct", "BtnPulse"))
+        .with_mapping(InputMapping.axis1d("SmoothAct", "StickX"))
+        .with_mapping(InputMapping.key("ChordMod", "PadLB"))
+        .with_mapping(InputMapping.key("ChordAct", "PadX"))
+
+    let state = EnhancedInputState.new(0u32)
+    state.push_context(move ctx, 0i32)
+
+    // Advance ticks 1..10
+    for t in 1u32..11u32 {
+        state.step(make_rollback_script_frame(t))
+    }
+    // Confirm we are genuinely mid-Hold (held 3/6) AND mid-DoubleTap (WaitingGap)!
+    assert state.event("HoldAct") == .Ongoing && state.sample("HoldAct").held_ticks == 3u32
+    assert state.event("DashAct") == .Ongoing
+
+    // Snapshot via O(1) std.Cow clone at tick 10!
+    let snap10 = state.clone()
+    let digest10 = snap10.digest_blake3()
+    assert state.shares_contexts(snap10) && state.shares_runtime(snap10)
+
+    // Continue original state through ticks 11..20 and record every tick's digest & events
+    let digests_a = Vec.with_capacity<str>(10u64)
+    let events_a = Vec.with_capacity<Vec<ActionEvent>>(10u64)
+    let hold_fired = false
+    let dash_fired = false
+    let chord_fired = false
+    for t in 11u32..21u32 {
+        state.step(make_rollback_script_frame(t))
+        if state.event("HoldAct") == .Triggered { hold_fired = true }
+        if state.event("DashAct") == .Triggered { dash_fired = true }
+        if state.event("ChordAct") == .Triggered { chord_fired = true }
+        digests_a.push(state.digest_blake3())
+        events_a.push(state.events.get())
+    }
+    assert hold_fired && dash_fired && chord_fired
+    // Stepping the forward branch left immutable contexts shared and tick-10 clone completely untouched!
+    assert state.shares_contexts(snap10)
+    assert snap10.digest_blake3() == digest10
+
+    // Roll back to tick 10 clone and replay ticks 11..20 -> bit-exact match on EVERY tick!
+    let replayed = snap10.clone()
+    for idx in 0u64..10u64 {
+        let t = 11u32 + idx.to_u32()
+        replayed.step(make_rollback_script_frame(t))
+        assert replayed.digest_blake3() == digests_a[idx]
+        assert replayed.events.get() == events_a[idx]
+    }
+    assert snap10.digest_blake3() == digest10
+}
+
+priv fn build_scaled_enhanced_state(num_contexts: u32, actions_per_ctx: u32) -> EnhancedInputState {
+    let st = EnhancedInputState.new(0u32)
+    for c in 0u32..num_contexts {
+        let ctx = InputMappingContext.new("ctx_${c}")
+        for a in 0u32..actions_per_ctx {
+            let aname = "act_${c}_${a}"
+            let kname = "key_${c}_${a}"
+            ctx.add_action(
+                InputAction.axis1d(aname)
+                    .with_modifier(.DeadZone { lower: 0.1f32, upper: 1.0f32, radial: false })
+                    .with_trigger(.Hold { hold_ticks: 4u32, one_shot: true })
+            )
+            ctx.add_mapping(InputMapping.axis1d(aname, kname))
+        }
+        st.push_context(move ctx, c.to_i32())
+    }
+    // Step twice so runtime/sample/event tables are populated at full scale.
+    let f = EnhancedInputFrame.new(1u32, 0u32)
+    f.set("key_0_0", 1.0f32)
+    st.step(f)
+    st.step(make_frame_1(2u32, "key_0_0", 1.0f32))
+    st
+}
+
+test "enhanced_input: docs/shared-state.md O(1) heap-alloc equality proof for small vs large states & seats" {
+    let small = build_scaled_enhanced_state(1u32, 2u32)
+    let large = build_scaled_enhanced_state(16u32, 16u32)
+    assert large.stack.len() == 16u64 && small.stack.len() == 1u64
+
+    let a0 = std.perf.heap_allocs()
+    let small_copy = small.clone()
+    let small_allocs = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let large_copy = large.clone()
+    let large_allocs = std.perf.heap_allocs() - a1
+
+    // Exact O(1) heap-alloc equality regardless of context/mapping/action table size!
+    std.test.assert_eq("enhanced input state copy allocs", large_allocs, small_allocs)
+    std.test.assert_eq("enhanced input state copy allocs == 0", large_allocs, 0u64)
+    assert small_copy.shares_contexts(small) && small_copy.shares_runtime(small)
+    assert large_copy.shares_contexts(large) && large_copy.shares_runtime(large)
+
+    // Stepping the copy leaves original state bit-exact and immutable contexts shared!
+    let orig_digest = large.digest_blake3()
+    large_copy.step(make_frame_1(3u32, "key_0_0", 1.0f32))
+    assert large.digest_blake3() == orig_digest
+    assert large_copy.digest_blake3() != orig_digest
+    assert large_copy.shares_contexts(large)
+
+    // Multi-seat `EnhancedInputSeats` O(1) clone proof: 2 seats vs 64 seats!
+    let shared_ctx = std.Cow.new(
+        InputMappingContext.new("seat_ctx")
+            .with_action(InputAction.digital("Jump").with_trigger(.Pressed))
+            .with_mapping(InputMapping.key("Jump", "Space"))
+    )
+    let seats_small = EnhancedInputSeats.new()
+    for s in 0u32..2u32 { seats_small.push_shared_context(s, shared_ctx, 0i32) }
+    let seats_large = EnhancedInputSeats.new()
+    for s in 0u32..64u32 { seats_large.push_shared_context(s, shared_ctx, 0i32) }
+
+    let s0 = std.perf.heap_allocs()
+    let seats_small_copy = seats_small.clone()
+    let seats_small_allocs = std.perf.heap_allocs() - s0
+
+    let s1 = std.perf.heap_allocs()
+    let seats_large_copy = seats_large.clone()
+    let seats_large_allocs = std.perf.heap_allocs() - s1
+
+    std.test.assert_eq("enhanced input seats copy allocs", seats_large_allocs, seats_small_allocs)
+    std.test.assert_eq("enhanced input seats copy allocs == 0", seats_large_allocs, 0u64)
+    assert seats_small_copy.shares(seats_small) && seats_large_copy.shares(seats_large)
+}
+
+test "enhanced_input: Axis3D end-to-end, CombatAim override, cross-context Chord, and clear_contexts mid-hold" {
+    // 1. Axis3D mapping with Scale + Clamp + radial DeadZone
+    let flight = InputMappingContext.new("flight")
+        .with_action(
+            InputAction.axis3d("Fly")
+                .with_modifier(.DeadZone { lower: 0.1f32, upper: 1.0f32, radial: true })
+                .with_modifier(.Scale { factor: [1.0f32, 0.5f32, 2.0f32] })
+                .with_modifier(.Clamp { min: -1.0f32, max: 1.0f32 })
+        )
+        .with_action(InputAction.digital("ShiftMod").with_trigger(.Down))
+        .with_action(InputAction.axis2d("Look").with_modifier(.Scalar { gain: 1.0f32 }))
+        .with_mapping(InputMapping.axis3d("Fly", ["moveX", "moveY", "moveZ"]))
+        .with_mapping(InputMapping.key("ShiftMod", "Shift"))
+        .with_mapping(InputMapping.axis2d("Look", "lookX", "lookY"))
+
+    // CombatAim (prio 20): slows Look sensitivity to 0.35x and binds cross-context Chord Shift+E (passthrough=false)
+    let combat_aim = InputMappingContext.new("combat_aim")
+        .with_action(InputAction.axis2d("Look").with_modifier(.Scalar { gain: 0.35f32 }))
+        .with_action(
+            InputAction.digital("TacticalPing")
+                .with_trigger(.Pressed)
+                .with_trigger(.Chord { required_action: "ShiftMod" })
+        )
+        .with_action(InputAction.digital("ChargeAim").with_trigger(.Hold { hold_ticks: 5u32, one_shot: true }))
+        .with_mapping(InputMapping.axis2d("Look", "lookX", "lookY").with_consume(true))
+        .with_mapping(InputMapping.key("TacticalPing", "KeyE").with_consume(true))
+        .with_mapping(InputMapping.key("ChargeAim", "Mouse1"))
+
+    let st = EnhancedInputState.new(0u32)
+    st.push_context(move flight, 0i32)
+    st.push_context(move combat_aim, 20i32)
+
+    let f1 = EnhancedInputFrame.new(1u32, 0u32)
+    f1.set("moveX", 0.0f32)
+    f1.set("moveY", 0.0f32)
+    f1.set("moveZ", 1.0f32)
+    f1.set("lookX", 0.8f32)
+    f1.set("lookY", -0.4f32)
+    f1.set("Shift", 1.0f32)
+    f1.set("KeyE", 1.0f32)
+    f1.set("Mouse1", 1.0f32)
+    st.step(f1)
+
+    // Axis3D: Z=1.0 -> radial deadzone 1.0 -> Scale(*2.0)=2.0 -> Clamp(1.0)=1.0
+    let fly_v = st.value("Fly").as_axis3d()
+    assert fly_v.x == 0.0f32 && fly_v.y == 0.0f32 && approx_eq(fly_v.z, 1.0f32, 1e-6f32)
+    // CombatAim overrides Look sensitivity to 0.35x
+    let look_v = st.value("Look").as_axis2d()
+    assert approx_eq(look_v.x, 0.28f32, 1e-5f32) && approx_eq(look_v.y, -0.14f32, 1e-5f32)
+    // Cross-context Chord: CombatAim (prio 20) TacticalPing reads ShiftMod from Flight (prio 0)!
+    assert st.event("TacticalPing") == .Triggered
+    assert st.event("ChargeAim") == .Started
+
+    // clear_contexts() mid-hold emits clean Canceled for active ChargeAim!
+    st.clear_contexts()
+    assert st.stack.is_empty()
+    st.step(make_frame_1(2u32, "Mouse1", 1.0f32))
+    assert st.event("ChargeAim") == .Canceled
+}

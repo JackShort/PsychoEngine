@@ -1,6 +1,6 @@
 /// Low-level C-ABI structs & `extern service NetTlsRaw` for `pe.ffi.net-tls`.
-/// Every struct carries `@repr(C, nopad) @derive(Copy, ..., abi.C)` and is triple-locked
-/// against `c/pe_net_tls_shim.h` via C23 `_Static_assert` and live `pe_net_layout_report`.
+/// Every struct carries `@repr(C, nopad) @derive(Copy, ..., abi.C)` (all < 104 B!) and is
+/// triple-locked against `c/pe_net_tls_shim.h` via C23 `_Static_assert` and live `pe_net_layout_report`.
 namespace pe.ffi.net_tls
 
 pub const NET_OK: i32                = 0i32
@@ -15,19 +15,39 @@ pub const NET_ERR_BUF_TOO_SMALL: i32 = -8i32
 pub const NET_ERR_ADDR: i32          = -9i32
 pub const NET_ERR_UNAVAILABLE: i32   = -10i32
 
-pub const TLS_BACKEND_NONE: u32      = 0u32
-pub const TLS_BACKEND_OPENSSL: u32   = 1u32
-pub const TLS_BACKEND_BORINGSSL: u32 = 2u32
+pub const TLS_BACKEND_NONE: u32        = 0u32
+pub const TLS_BACKEND_OPENSSL: u32     = 1u32
+pub const TLS_BACKEND_BORINGSSL: u32   = 2u32
 
-pub const QUIC_BACKEND_NONE: u32     = 0u32
-pub const QUIC_BACKEND_MSQUIC: u32   = 1u32
-pub const QUIC_BACKEND_QUICHE: u32   = 2u32
+pub const QUIC_BACKEND_NONE: u32        = 0u32
+pub const QUIC_BACKEND_MSQUIC: u32      = 1u32
+pub const QUIC_BACKEND_QUICHE: u32      = 2u32
+pub const QUIC_BACKEND_BUILTIN_UDP: u32 = 3u32
 
-pub const NET_FAMILY_IPV4: u16       = 4u16
-pub const NET_FAMILY_IPV6: u16       = 6u16
+pub const RTC_BACKEND_NONE: u32         = 0u32
+pub const RTC_BACKEND_LIBDC: u32        = 1u32
+pub const RTC_BACKEND_LOOPBACK_UDP: u32 = 2u32
 
-pub const TLS_VER_1_2: u32           = 0x0303u32
-pub const TLS_VER_1_3: u32           = 0x0304u32
+pub const OPUS_BACKEND_NONE: u32        = 0u32
+pub const OPUS_BACKEND_LIBOPUS: u32     = 1u32
+pub const OPUS_BACKEND_ADPCM: u32       = 2u32
+
+pub const QUIC_FLAG_PACING: u32         = 1u32
+pub const QUIC_FLAG_STRICT_PACING: u32  = 2u32
+
+pub const RTC_POLICY_ALL: u32           = 0u32
+pub const RTC_POLICY_RELAY: u32         = 1u32
+pub const RTC_FLAG_FORCE_LOOPBACK: u32  = 1u32
+
+pub const OPUS_FLAG_DTX: u32            = 1u32
+pub const OPUS_FLAG_FEC: u32            = 2u32
+pub const OPUS_FLAG_FORCE_FALLBACK: u32 = 4u32
+
+pub const NET_FAMILY_IPV4: u16          = 4u16
+pub const NET_FAMILY_IPV6: u16          = 6u16
+
+pub const TLS_VER_1_2: u32              = 0x0303u32
+pub const TLS_VER_1_3: u32              = 0x0304u32
 
 @repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
 pub struct PeNetCaps {
@@ -91,6 +111,49 @@ pub struct PeNetQuicConfig {
 }
 
 @repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetQuicStats {
+    pub packets_sent: u64
+    pub packets_recv: u64
+    pub bytes_sent: u64
+    pub bytes_recv: u64
+    pub dropped_mtu: u64
+    pub dropped_pacing: u64
+    pub dropped_queue_full: u64
+    pub last_rx_conn_id: u64
+    pub handshakes_completed: u32
+    pub active_conns: u32
+    pub max_payload_bytes: u32
+    pub backend: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetRtcStats {
+    pub messages_sent: u64
+    pub messages_recv: u64
+    pub bytes_sent: u64
+    pub bytes_recv: u64
+    pub dropped: u64
+    pub backend: u32
+    pub state: u32
+    pub open_channels: u32
+    pub local_candidates: u32
+    pub remote_candidates: u32
+    pub local_udp_port: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetOpusInfo {
+    pub backend: u32
+    pub sample_rate: u32
+    pub frame_samples: u32
+    pub min_bitrate_bps: u32
+    pub max_bitrate_bps: u32
+    pub supports_dtx: u32
+    pub supports_fec: u32
+    pub flags: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
 pub struct PeNetLayoutReport {
     pub caps_size: u32
     pub caps_align: u32
@@ -106,6 +169,12 @@ pub struct PeNetLayoutReport {
     pub quic_cfg_align: u32
     pub report_size: u32
     pub report_align: u32
+    pub quic_stats_size: u32
+    pub quic_stats_align: u32
+    pub rtc_stats_size: u32
+    pub rtc_stats_align: u32
+    pub opus_info_size: u32
+    pub opus_info_align: u32
 }
 
 @derive(abi.C)
@@ -153,7 +222,7 @@ pub extern service NetTlsRaw {
     fn tls_protocol_version(ssl_handle: u64) -> u32 = "pe_net_tls_protocol_version"
     fn tls_close(ssl_handle: u64) = "pe_net_tls_close"
 
-    // Audited QUIC / WebTransport (msquic / quiche)
+    // Real RFC 9221 QUIC / WebTransport Datagrams
     fn quic_endpoint_open(
         cfg: PeNetQuicConfig,
         bind_addr: PeNetAddr,
@@ -162,9 +231,51 @@ pub extern service NetTlsRaw {
         alpn: [u8],
         mut out: PeNetIoResult,
     ) -> u64 = "pe_net_quic_endpoint_open"
+    fn quic_local_addr(ep_handle: u64, mut out_local: PeNetAddr) -> i32 = "pe_net_quic_local_addr"
+    fn quic_connect(
+        ep_handle: u64,
+        remote_addr: PeNetAddr,
+        sni: [u8],
+        mut out: PeNetIoResult,
+    ) -> u64 = "pe_net_quic_connect"
+    fn quic_poll(ep_handle: u64, max_events: u32, mut out: PeNetIoResult) = "pe_net_quic_poll"
     fn quic_send_datagram(ep_handle: u64, conn_id: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_quic_send_datagram"
+    fn quic_send_datagram_wt(ep_handle: u64, conn_id: u64, quarter_stream_id: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_quic_send_datagram_wt"
     fn quic_recv_datagram(ep_handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_quic_recv_datagram"
+    fn quic_recv_datagram_ex(
+        ep_handle: u64,
+        mut out_conn_id: u64,
+        mut out_qsid: u64,
+        mut buf: [u8],
+        mut out: PeNetIoResult,
+    ) = "pe_net_quic_recv_datagram_ex"
+    fn quic_stats(ep_handle: u64, mut out: PeNetQuicStats) = "pe_net_quic_stats"
     fn quic_endpoint_close(ep_handle: u64) = "pe_net_quic_endpoint_close"
+
+    // Dynamic WebRTC DataChannels (libdatachannel + UDP loopback)
+    fn rtc_backend_mode() -> u32 = "pe_net_rtc_backend_mode"
+    fn rtc_peer_create(ice_csv: [u8], ice_policy: u32, flags: u32) -> u64 = "pe_net_rtc_peer_create"
+    fn rtc_peer_destroy(pc_handle: u64) = "pe_net_rtc_peer_destroy"
+    fn rtc_set_local_description(pc_handle: u64, desc_type: [u8]) -> i32 = "pe_net_rtc_set_local_description"
+    fn rtc_set_remote_description(pc_handle: u64, sdp: [u8], desc_type: [u8]) -> i32 = "pe_net_rtc_set_remote_description"
+    fn rtc_add_remote_candidate(pc_handle: u64, cand: [u8], mid: [u8]) -> i32 = "pe_net_rtc_add_remote_candidate"
+    fn rtc_pop_local_sdp(pc_handle: u64, mut out_sdp: [u8], mut out_type: [u8], mut out: PeNetIoResult) = "pe_net_rtc_pop_local_sdp"
+    fn rtc_pop_local_candidate(pc_handle: u64, mut out_cand: [u8], mut out: PeNetIoResult) = "pe_net_rtc_pop_local_candidate"
+    fn rtc_dc_create(pc_handle: u64, label: [u8], ordered: u32, max_retransmits: i32) -> u64 = "pe_net_rtc_dc_create"
+    fn rtc_dc_send(dc_handle: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_rtc_dc_send"
+    fn rtc_dc_recv(dc_handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_rtc_dc_recv"
+    fn rtc_dc_close(dc_handle: u64) = "pe_net_rtc_dc_close"
+    fn rtc_poll(pc_handle: u64, mut out: PeNetIoResult) = "pe_net_rtc_poll"
+    fn rtc_stats(pc_handle: u64, mut out: PeNetRtcStats) = "pe_net_rtc_stats"
+
+    // Dynamic 48 kHz Opus VOIP codec (libopus + IMA-ADPCM fallback)
+    fn opus_info(mut out: PeNetOpusInfo) = "pe_net_opus_info"
+    fn opus_encoder_create(sample_rate: u32, channels: u32, bitrate_bps: u32, flags: u32) -> u64 = "pe_net_opus_encoder_create"
+    fn opus_encoder_destroy(enc_handle: u64) = "pe_net_opus_encoder_destroy"
+    fn opus_encode_f32(enc_handle: u64, pcm: [f32], mut out_pkt: [u8], mut out: PeNetIoResult) = "pe_net_opus_encode_f32"
+    fn opus_decoder_create(sample_rate: u32, channels: u32, flags: u32) -> u64 = "pe_net_opus_decoder_create"
+    fn opus_decoder_destroy(dec_handle: u64) = "pe_net_opus_decoder_destroy"
+    fn opus_decode_f32(dec_handle: u64, pkt: [u8], mut out_pcm: [f32], decode_fec: u32, mut out: PeNetIoResult) = "pe_net_opus_decode_f32"
 }
 
 /// Generates C11 struct declarations for all `pe.ffi.net-tls` ABI structs via `@derive(abi.C)`.
@@ -176,6 +287,9 @@ pub fn net_tls_abi_header() -> str {
     let s4: Option<PeNetCertHashes> = .None
     let s5: Option<PeNetQuicConfig> = .None
     let s6: Option<PeNetLayoutReport> = .None
+    let s7: Option<PeNetQuicStats> = .None
+    let s8: Option<PeNetRtcStats> = .None
+    let s9: Option<PeNetOpusInfo> = .None
     abi.c_header("PE_NET_TLS_GEN_H", [
         abi.C.c_decl(s0),
         abi.C.c_decl(s1),
@@ -184,5 +298,8 @@ pub fn net_tls_abi_header() -> str {
         abi.C.c_decl(s4),
         abi.C.c_decl(s5),
         abi.C.c_decl(s6),
+        abi.C.c_decl(s7),
+        abi.C.c_decl(s8),
+        abi.C.c_decl(s9),
     ])
 }

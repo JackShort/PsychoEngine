@@ -402,6 +402,99 @@ pub fn MotionClip.clone_clip(c: MotionClip) -> MotionClip {
     }
 }
 
+/// Deterministically samples the 3D root translation curve (`MotionClip.root`) at `seconds`.
+/// Wraps across cycle boundaries when `looping` is true and clamps to `[0, seconds]` otherwise.
+@deterministic
+pub fn MotionClip.sample_root_position(c: MotionClip, seconds: f32, looping: bool) -> pe_math.Vec3 {
+    let n = c.root.len()
+    if n < 2u64 || !std.f32.is_finite(c.seconds) || c.seconds <= 1.0e-6f32 || !std.f32.is_finite(seconds) {
+        return pe_math.Vec3.zero()
+    }
+    let end = n - 1u64
+    let u = seconds / c.seconds
+    let cycles = if looping { std.f32.floor(u) } else { 0.0f32 }
+    let frac_u = pe_math.f32_clamp(u - cycles, 0.0f32, 1.0f32)
+    let f = frac_u * end.to_f32()
+    let i = f.to_u64()
+    if i > end - 1u64 { i = end - 1u64 }
+    let alpha = f - i.to_f32()
+    let p0 = pe_math.Vec3.from_array(c.root[i])
+    let p1 = pe_math.Vec3.from_array(c.root[i + 1u64])
+    let local = p0.lerp(p1, alpha)
+    if cycles == 0.0f32 { return local }
+    let cycle_disp = pe_math.Vec3.from_array(c.root[end])
+    local.add(cycle_disp.scale(cycles))
+}
+
+@deterministic
+priv fn gait_track_path_at(track: GaitTrack, seconds: f32, duration: f32) -> pe_math.Vec3 {
+    let n = track.samples.len()
+    if n < 2u64 || duration <= 1.0e-6f32 { return pe_math.Vec3.zero() }
+    let end = n - 1u64
+    let u = seconds / duration
+    let cycles: u64 = if track.looping {
+        let fl = std.f32.floor(u)
+        if fl > 0.0f32 { fl.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let f = pe_math.f32_clamp(u - cycles.to_f32(), 0.0f32, 1.0f32) * end.to_f32()
+    let i = f.to_u64()
+    if i > end - 1u64 { i = end - 1u64 }
+    let a = track.samples[i].path
+    let b = track.samples[i + 1u64].path
+    let pa = pe_math.Vec3.new(a[0u64].to_f32() * 0.001f32, a[1u64].to_f32() * 0.001f32, a[2u64].to_f32() * 0.001f32)
+    let pb = pe_math.Vec3.new(b[0u64].to_f32() * 0.001f32, b[1u64].to_f32() * 0.001f32, b[2u64].to_f32() * 0.001f32)
+    let p = pa.lerp(pb, f - i.to_f32())
+    if cycles == 0u64 { return p }
+    let last = track.samples[end].path
+    let delta = pe_math.Vec3.new(last[0u64].to_f32() * 0.001f32, last[1u64].to_f32() * 0.001f32, last[2u64].to_f32() * 0.001f32)
+    if delta.z == 0.0f32 { return p.add(delta.scale(cycles.to_f32())) }
+    let rem = cycles
+    while rem > 0u64 {
+        if (rem & 1u64) == 1u64 { p = loco_compose_planar(delta, p) }
+        rem >>= 1u64
+        if rem > 0u64 { delta = loco_compose_planar(delta, delta) }
+    }
+    p
+}
+
+/// Extracts deterministic local-space `(delta_translation, delta_yaw)` between `from_seconds`
+/// and `to_seconds` from `MotionClip.root` and/or `MotionClip.locomotion` curves.
+@deterministic
+pub fn MotionClip.sample_root_delta(
+    c: MotionClip,
+    from_seconds: f32,
+    to_seconds: f32,
+    looping: bool,
+) -> RootMotionDelta {
+    if !std.f32.is_finite(c.seconds) || c.seconds <= 1.0e-6f32
+        || !std.f32.is_finite(from_seconds) || !std.f32.is_finite(to_seconds)
+    {
+        return RootMotionDelta.none()
+    }
+    let has_root = c.root.len() >= 2u64
+    let delta_yaw = 0.0f32
+    let planar_disp = pe_math.Vec3.zero()
+    let has_gait = false
+    if c.locomotion is .Some(track) && track.samples.len() >= 2u64 {
+        let p0 = gait_track_path_at(track, pe_math.f32_max(from_seconds, 0.0f32), c.seconds)
+        let p1 = gait_track_path_at(track, pe_math.f32_max(to_seconds, 0.0f32), c.seconds)
+        let rot = loco_rotate(pe_math.Vec2.new(p1.x - p0.x, p1.y - p0.y), -p0.z)
+        planar_disp = pe_math.Vec3.new(rot.x, 0.0f32, rot.y)
+        delta_yaw = loco_wrap(p1.z - p0.z)
+        has_gait = true
+    }
+    if has_root {
+        let d = c.sample_root_position(to_seconds, looping).sub(c.sample_root_position(from_seconds, looping))
+        return RootMotionDelta.new(d.to_array(), delta_yaw)
+    }
+    if has_gait {
+        return RootMotionDelta.new(planar_disp.to_array(), delta_yaw)
+    }
+    RootMotionDelta.none()
+}
+
 @derive(Eq, Show)
 pub struct LocomotionRequest {
     pub enabled: bool = true
@@ -712,6 +805,22 @@ pub fn Locomotion.interpolate(mut l: Locomotion, previous: Locomotion, t: f32) {
         p.weight = old.weight + (p.weight - old.weight) * t
         l.feet[i] = move p
     }
+}
+
+/// Synchronizes `world.Locomotion` request fields (velocity, facing, grounded, foot-plant weight)
+/// directly from a Mover 2.0 `MoverStepOutput`.
+@deterministic
+pub fn Locomotion.sync_from_mover(mut l: Locomotion, out: MoverStepOutput) {
+    l.request.velocity = .Some(out.desired_linear_vel)
+    let (s, c) = std.f32.sin_cos(out.facing_yaw)
+    l.request.facing = .Some([s, c])
+    l.request.grounded = out.grounded
+    l.request.plant = match out.mode {
+        .Walking | .Crouching => 1.0f32
+        .RootMotionLocked => if out.grounded { 1.0f32 } else { 0.0f32 }
+        .Falling | .Mantling | .Vaulting | .Swimming | .Climbing => 0.0f32
+    }
+    l.velocity = out.desired_linear_vel
 }
 
 // ============================================================================
@@ -1510,6 +1619,48 @@ pub fn IndexedMotionClip.sole(c: IndexedMotionClip, foot: u64, seconds: f32) -> 
     let fr = c.frame(seconds)
     let on = (c.samples[fr].contacts.to_u32() & (1u32 << foot.to_u32())) != 0u32
     (p0.lerp(p1, frac), on)
+}
+
+/// Extracts deterministic local-space per-tick root displacement and yaw delta directly from
+/// an indexed locomotion clip's curved or linear stride curve.
+@deterministic
+pub fn IndexedMotionClip.sample_root_delta(
+    c: IndexedMotionClip,
+    from_seconds: f32,
+    to_seconds: f32,
+) -> RootMotionDelta {
+    if !std.f32.is_finite(c.seconds) || c.seconds <= 1.0e-6f32
+        || !std.f32.is_finite(from_seconds) || !std.f32.is_finite(to_seconds)
+    {
+        return RootMotionDelta.none()
+    }
+    match c.curved {
+        .Some(pts) => {
+            let p0 = loco_path_at_vec(pe_math.f32_max(from_seconds, 0.0f32), c.seconds, c.looping, pts.view_of())
+            let p1 = loco_path_at_vec(pe_math.f32_max(to_seconds, 0.0f32), c.seconds, c.looping, pts.view_of())
+            let rot = loco_rotate(pe_math.Vec2.new(p1.x - p0.x, p1.y - p0.y), -p0.z)
+            RootMotionDelta.new([rot.x, 0.0f32, rot.y], loco_wrap(p1.z - p0.z))
+        }
+        .None => {
+            let t0 = if c.looping { from_seconds } else { pe_math.f32_clamp(from_seconds, 0.0f32, c.seconds) }
+            let t1 = if c.looping { to_seconds } else { pe_math.f32_clamp(to_seconds, 0.0f32, c.seconds) }
+            let dt = t1 - t0
+            RootMotionDelta.new([c.stride.x * dt, 0.0f32, c.stride.y * dt], (c.yaw / c.seconds) * dt)
+        }
+    }
+}
+
+/// Extracts local-space root motion delta for a named clip in `MotionIndex`.
+@deterministic
+pub fn MotionIndex.sample_root_delta(
+    idx: MotionIndex,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+) -> Option<RootMotionDelta> {
+    let .Some(ci) = idx.clips.index_of(clip_name) else { return .None }
+    let .Some(c) = idx.clips.val_at_view(ci) else { return .None }
+    .Some(c.sample_root_delta(from_seconds, to_seconds))
 }
 
 @derive(Copy)
@@ -2438,6 +2589,66 @@ pub fn Timelines.require_locomotion(t: Timelines, id: str) -> Result<(), str> {
         return .Err("model ${binding.asset} needs settings.locomotion")
     }
     .Ok(())
+}
+
+/// Extracts deterministic per-tick `(delta_translation, delta_yaw)` for `(asset_id, clip_name)`
+/// from `Timelines.clips` (3D `MotionClip.root` curves) and/or `Timelines.indexes` (`MotionIndex`
+/// stride & heading curves).
+@deterministic
+pub fn Timelines.sample_clip_root_delta(
+    t: Timelines,
+    asset_id: str,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+    looping: bool,
+) -> RootMotionDelta {
+    let clip_delta = RootMotionDelta.none()
+    if t.clips.get_view(asset_id) is .Some(clip_map) {
+        if clip_map.get_view(clip_name) is .Some(mc) {
+            clip_delta = mc.sample_root_delta(from_seconds, to_seconds, looping)
+        }
+    }
+    let idx_delta = RootMotionDelta.none()
+    if t.indexes.get_view(asset_id) is .Some(idx) {
+        if idx.sample_root_delta(clip_name, from_seconds, to_seconds) is .Some(d) {
+            idx_delta = d
+        }
+    }
+    if clip_delta.valid {
+        let yaw = if clip_delta.delta_yaw != 0.0f32 { clip_delta.delta_yaw } else if idx_delta.valid { idx_delta.delta_yaw } else { 0.0f32 }
+        return RootMotionDelta.new(clip_delta.translation, yaw)
+    }
+    idx_delta
+}
+
+/// Extracts deterministic per-tick root motion for a bound actor in `Timelines.actors`,
+/// applying the actor visual's playback speed, scale, and local visual rotation.
+@deterministic
+pub fn Timelines.sample_actor_root_delta(
+    t: Timelines,
+    actor_id: str,
+    clip_name: str,
+    from_seconds: f32,
+    to_seconds: f32,
+    looping: bool,
+) -> RootMotionDelta {
+    let .Some(binding) = t.actors.get_view(actor_id) else { return RootMotionDelta.none() }
+    let raw = t.sample_clip_root_delta(
+        binding.asset,
+        clip_name,
+        from_seconds * binding.speed,
+        to_seconds * binding.speed,
+        looping,
+    )
+    if !raw.valid { return raw }
+    let scaled = pe_math.Vec3.new(
+        raw.translation[0u64] * binding.scale[0u64],
+        raw.translation[1u64] * binding.scale[1u64],
+        raw.translation[2u64] * binding.scale[2u64],
+    )
+    let rotated = pe_math.Quat.from_array(binding.rotation).normalize().mul_vec3(scaled)
+    RootMotionDelta.new(rotated.to_array(), raw.delta_yaw)
 }
 
 /// Runs fixed-tick motion matching and foot-plant support raycasts for every actor with

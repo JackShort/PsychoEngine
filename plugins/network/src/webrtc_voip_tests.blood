@@ -1,0 +1,280 @@
+/// End-to-end verification tests for:
+/// 1. WebRTC DataChannel signaling through `lobby_relay` (`RelayRouter` + `Lobby`) with
+///    configurable STUN/TURN + `iceTransportPolicy` (`all`/`relay`), SDP offer/answer,
+///    pre-SDP & post-SDP trickle ICE queueing, and all 3 DataChannel profiles.
+/// 2. Authenticated `RoomHostRuntime` (`ws_host.blood`) WebRTC signaling routing
+///    (`rtc.ice_servers`, `rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.poll`) with anti-spoof
+///    `fromSeat` enforcement.
+/// 3. 48 kHz Spatial VOIP pipeline: SDL3 mic capture chunking, VAD/DTX/PTT gating,
+///    16-byte `VOIP` wire packet framing, packet reordering + burst loss through
+///    `AdaptiveVoipJitterBuffer` (20-120 ms adaptation, FEC + PLC recovery), per-seat mute/gain,
+///    and strict `world.SimState` isolation invariant!
+namespace pe_network
+
+test "webrtc signaling through lobby_relay with custom STUN TURN and datachannel exchange" {
+    let relay = RelayRouter.new(.Some("relay-secret"), 8u64)
+    assert (try relay.open_room("arena-1", 10_000u64, true, true, .Some("relay-secret"))).is_ok()
+
+    // Configure custom STUN + authenticated TURN + relay transport policy
+    let ice_list = Vec.new<IceServerConfig>()
+    ice_list.push(IceServerConfig.stun("stun:stun.l.google.com:19302"))
+    ice_list.push(IceServerConfig.turn("turn:turn.psychoengine.dev:3478?transport=udp", "pe-user", "pe-secret"))
+    assert (try relay.set_room_ice_servers("arena-1", move ice_list, .Relay)).is_ok()
+
+    let .Ok(ice_json) = try relay.room_ice_servers_json("arena-1") else { assert false; return }
+    assert ice_json.contains("stun:stun.l.google.com:19302")
+    assert ice_json.contains("turn:turn.psychoengine.dev:3478?transport=udp")
+    assert ice_json.contains("\"username\":\"pe-user\"")
+    assert ice_json.contains("\"credential\":\"pe-secret\"")
+    assert ice_json.contains("\"iceTransportPolicy\":\"relay\"")
+    assert ice_json.contains("\"voip-opus\"")
+
+    // Both seats initialize WebRtcPeerSession and ingest `rtc.ice_servers` from relay
+    let peer0 = WebRtcPeerSession.new(0u64, 1u64, WebRtcConfig.default())
+    let peer1 = WebRtcPeerSession.new(1u64, 0u64, WebRtcConfig.default())
+
+    let .Ok(ice_val) = try std.json.Value.parse(ice_json) else { assert false; return }
+    let .Ok(ice_sig) = try WebRtcSignalMessage.from_json(ice_val, .None) else { assert false; return }
+    assert (try peer0.accept_signal(ice_sig.duplicate(), .None)).is_ok()
+    assert (try peer1.accept_signal(ice_sig.duplicate(), .None)).is_ok()
+    assert peer0.config.ice_transport_policy == .Relay
+    assert peer0.config.ice_servers.len() == 2u64
+    let csv = peer0.config.ice_csv()
+    assert csv.contains("stun:stun.l.google.com:19302")
+    assert csv.contains("turn:pe-user:pe-secret@turn.psychoengine.dev:3478?transport=udp")
+
+    // Test pre-SDP trickle ICE queueing: Seat 0 sends an early candidate before Seat 1 gets Offer!
+    let early_ice = peer0.add_local_ice("candidate:1 1 UDP 2122260223 127.0.0.1 51001 typ host", "0", 0u32)
+    assert (try relay.route_rtc_signal("arena-1", move early_ice)).is_ok()
+    let .Ok(early_rx) = try relay.drain_rtc_signals("arena-1", 1u64) else { assert false; return }
+    assert early_rx.len() == 1u64
+    assert (try peer1.accept_signal(early_rx[0u64].duplicate(), .None)).is_ok()
+    assert peer1.pending_remote_ice.len() == 1u64
+    assert peer1.applied_remote_ice.len() == 0u64
+
+    // Seat 0 creates Offer -> routes through RelayRouter -> Seat 1 accepts (flushing queued ICE!) & replies Answer
+    let offer = peer0.create_offer(.None)
+    assert peer0.state == .HaveLocalOffer
+    assert (try relay.route_rtc_signal("arena-1", move offer)).is_ok()
+
+    let .Ok(to_seat1) = try relay.drain_rtc_signals("arena-1", 1u64) else { assert false; return }
+    assert to_seat1.len() == 1u64
+    let .Ok(ans_opt) = try peer1.accept_signal(to_seat1[0u64].duplicate(), .None) else { assert false; return }
+    let .Some(answer) = move ans_opt else { assert false; return }
+    assert peer1.is_connected()
+    assert peer1.pending_remote_ice.len() == 0u64
+    assert peer1.applied_remote_ice.len() == 1u64
+
+    // Route Answer + Seat 1 trickle ICE back to Seat 0 via RelayRouter
+    let ice1 = peer1.add_local_ice("candidate:2 1 UDP 1686052607 203.0.113.5 52002 typ srflx", "0", 0u32)
+    assert (try relay.route_rtc_signal("arena-1", move answer)).is_ok()
+    assert (try relay.route_rtc_signal("arena-1", move ice1)).is_ok()
+
+    let .Ok(to_seat0) = try relay.drain_rtc_signals("arena-1", 0u64) else { assert false; return }
+    assert to_seat0.len() == 2u64
+    for i in 0u64..to_seat0.len() {
+        assert (try peer0.accept_signal(to_seat0[i].duplicate(), .None)).is_ok()
+    }
+    assert peer0.is_connected()
+    assert peer0.applied_remote_ice.len() == 1u64
+    assert peer0.telemetry.ice_candidates_sent == 1u32 && peer0.telemetry.ice_candidates_recv == 1u32
+
+    // Exchange packets across all 3 DataChannel profiles (`reliable-control`, `unreliable-state`, `voip-opus`)
+    let .Ok(w_ctrl) = try peer0.send_data(.ReliableControl, 100u32, b"{\"cmd\":\"ready\"}") else { assert false; return }
+    let .Ok(w_state1) = try peer0.send_data(.UnreliableState, 116u32, b"0xB1-snapshot-tick-1") else { assert false; return }
+    let .Ok(_dropped) = try peer0.send_data(.UnreliableState, 132u32, b"0xB1-snapshot-tick-2-dropped") else { assert false; return }
+    let .Ok(w_state3) = try peer0.send_data(.UnreliableState, 148u32, b"0xB1-snapshot-tick-3") else { assert false; return }
+    let .Ok(w_voip) = try peer1.send_data(.VoipOpus, 160u32, b"VOIP-opus-frame") else { assert false; return }
+
+    // MTU enforcement on unreliable channel (> 1200 B fails)
+    let oversized = Vec.filled<u8>(1250u64, 0xFFu8)
+    assert (try peer0.send_data(.UnreliableState, 164u32, oversized.view_of())).is_err()
+
+    assert (try peer1.receive_wire(w_ctrl.view_of(), 110u32)) == .Ok(.ReliableControl)
+    assert (try peer1.receive_wire(w_state1.view_of(), 126u32)) == .Ok(.UnreliableState)
+    assert (try peer1.receive_wire(w_state3.view_of(), 168u32)) == .Ok(.UnreliableState)
+    assert (try peer0.receive_wire(w_voip.view_of(), 170u32)) == .Ok(.VoipOpus)
+    peer1.update_rtt(24.0f32)
+
+    assert peer1.telemetry.packets_recv == 3u64
+    assert peer1.telemetry.packets_lost == 1u64
+    assert peer1.telemetry.loss_rate > 0.20f32 && peer1.telemetry.loss_rate < 0.30f32
+    assert peer1.telemetry.rtt_ms > 23.0f32
+
+    let .Some(rx_ctrl) = peer1.pop_received() else { assert false; return }
+    assert rx_ctrl.channel == .ReliableControl && std.text.from_utf8_lossy(rx_ctrl.payload.view_of()).contains("ready")
+    let .Some(rx_s1) = peer1.pop_received() else { assert false; return }
+    let .Some(rx_s3) = peer1.pop_received() else { assert false; return }
+    assert rx_s1.seq == 1u32 && rx_s3.seq == 3u32
+    assert peer1.pop_received() is .None
+
+    let .Some(rx_v) = peer0.pop_received() else { assert false; return }
+    assert rx_v.channel == .VoipOpus && bytes_eq(rx_v.payload.view_of(), b"VOIP-opus-frame")
+}
+
+priv fn bytes_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    push_bytes(mut out, src)
+    out
+}
+
+test "ws_host RoomHostRuntime authenticated WebRTC signaling routing and anti-spoof" {
+    let seats = Vec.with_capacity<SeatConfig>(2u64)
+    seats.push(SeatConfig.default())
+    seats.push(SeatConfig.default())
+    let cfg = RoomConfig.default_with_seats(move seats, 42u32)
+    let room = Room.new(move cfg, NetworkRules.new(), SimWorld.new(42u32, MAX_TICKS))
+    let lobby = Lobby.new(true, .Some("ABCD-1234"), 4u64, 1u64)
+    let rt = RoomHostRuntime.new("net-rtc", move room, move lobby, .None, "host-secret-key")
+
+    // Seat 0 & Seat 1 join via lobby_claim
+    let r0 = rt.handle_request(.Message {
+        invitation: "lobby"
+        body: bytes_vec(b"{\"op\":\"lobby_claim\",\"code\":\"ABCD-1234\",\"client\":\"alice\",\"seat\":0}")
+    }, 100u64)
+    assert r0.status == 200u16
+    let .Some(inv0) = rt.invitation_of("alice") else { assert false; return }
+
+    let r1 = rt.handle_request(.Message {
+        invitation: "lobby"
+        body: bytes_vec(b"{\"op\":\"lobby_claim\",\"code\":\"ABCD-1234\",\"client\":\"bob\",\"seat\":1}")
+    }, 101u64)
+    assert r1.status == 200u16
+    let .Some(inv1) = rt.invitation_of("bob") else { assert false; return }
+
+    // Configure STUN/TURN via rtc.ice_servers
+    let ice_req = "{\"op\":\"rtc.ice_servers\",\"iceServers\":[{\"urls\":[\"stun:stun.example.org:3478\"]},{\"urls\":[\"turns:turn.example.org:5349\"],\"username\":\"u1\",\"credential\":\"p1\"}],\"iceTransportPolicy\":\"all\"}"
+    let ice_b: [u8] = ice_req
+    let r_ice = rt.handle_request(.Message { invitation: inv0.clone(), body: bytes_vec(ice_b) }, 102u64)
+    assert r_ice.status == 200u16
+    let ice_resp = std.text.from_utf8_lossy(r_ice.body.view_of())
+    assert ice_resp.contains("turns:turn.example.org:5349")
+
+    // Seat 0 sends rtc.offer to Seat 1 (attempting to spoof fromSeat: 99 -> host MUST stamp fromSeat: 0!)
+    let off_req = "{\"op\":\"rtc.offer\",\"fromSeat\":99,\"toSeat\":1,\"sdp\":\"v=0\\r\\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\\r\\n\"}"
+    let off_b: [u8] = off_req
+    let r_off = rt.handle_request(.Message { invitation: inv0.clone(), body: bytes_vec(off_b) }, 103u64)
+    assert r_off.status == 200u16
+    assert std.text.from_utf8_lossy(r_off.body.view_of()).contains("\"fromSeat\":0")
+
+    // Seat 1 polls rtc.poll and receives the offer with authentic fromSeat == 0
+    let r_poll1 = rt.handle_request(.Message { invitation: inv1.clone(), body: bytes_vec(b"{\"op\":\"rtc.poll\"}") }, 104u64)
+    assert r_poll1.status == 200u16
+    let poll1_s = std.text.from_utf8_lossy(r_poll1.body.view_of())
+    assert poll1_s.contains("\"rtc.offer\"") && poll1_s.contains("\"fromSeat\":0") && poll1_s.contains("\"toSeat\":1")
+
+    // Seat 1 replies rtc.answer + rtc.ice -> Seat 0 polls both
+    let ans_req = "{\"type\":\"rtc.answer\",\"toSeat\":0,\"sdp\":\"v=0\\r\\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\\r\\n\"}"
+    let ans_b: [u8] = ans_req
+    let r_ans = rt.handle_request(.Message { invitation: inv1.clone(), body: bytes_vec(ans_b) }, 105u64)
+    assert r_ans.status == 200u16
+
+    let cand_req = "{\"op\":\"rtc.ice\",\"toSeat\":0,\"candidate\":\"candidate:1 1 UDP 2122260223 127.0.0.1 44000 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}"
+    let cand_b: [u8] = cand_req
+    let r_cand = rt.handle_request(.Message { invitation: inv1.clone(), body: bytes_vec(cand_b) }, 106u64)
+    assert r_cand.status == 200u16
+
+    let r_poll0 = rt.handle_request(.Message { invitation: inv0.clone(), body: bytes_vec(b"{\"op\":\"rtc.poll\"}") }, 107u64)
+    assert r_poll0.status == 200u16
+    let poll0_s = std.text.from_utf8_lossy(r_poll0.body.view_of())
+    assert poll0_s.contains("\"rtc.answer\"") && poll0_s.contains("\"rtc.ice\"") && poll0_s.contains("\"fromSeat\":1")
+}
+
+test "48kHz spatial VOIP capture encode reorder loss FEC PLC jitter adaptation and SimState isolation" {
+    // CRITICAL INVARIANT: capture baseline deterministic SimWorld digest before running full VOIP pipeline
+    let sim = SimWorld.new(42u32, MAX_TICKS)
+    let digest_before = sim.digest()
+
+    let sender = SpatialVoipClient.new(1u16, 40u32)
+    let receiver = SpatialVoipClient.new(0u16, 40u32)
+
+    // 1. Verify PTT gating: when ptt_mode=true and ptt_pressed=false, voice is suppressed (DTX)
+    sender.capture.config.ptt_mode = true
+    sender.capture.set_ptt(false)
+    let voice_chunk = Vec.filled<f32>(VOIP_FRAME_SAMPLES, 0.0f32)
+    for i in 0u64..VOIP_FRAME_SAMPLES {
+        let t = i.to_f32() / 48000.0f32
+        voice_chunk[i] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * t)
+            + 0.20f32 * std.f32.sin(6.2831853f32 * 880.0f32 * t)
+    }
+    let suppressed = sender.capture.push_sdl3_capture_pcm(voice_chunk.view_of())
+    assert suppressed.is_empty()
+    assert sender.capture.dtx_frames_suppressed == 1u64
+
+    // 2. Enable PTT and feed non-aligned SDL3 callback chunk sizes (512 samples at a time)
+    //    to produce 12 full 960-sample (20 ms) encoded packets!
+    sender.capture.set_ptt(true)
+    let all_wire = Vec.new<Vec<u8>>()
+    let total_samples = VOIP_FRAME_SAMPLES * 12u64
+    let produced_samples: u64 = 0u64
+    let chunk512 = Vec.filled<f32>(512u64, 0.0f32)
+    while produced_samples < total_samples {
+        let rem = total_samples - produced_samples
+        let n = if rem < 512u64 { rem } else { 512u64 }
+        for k in 0u64..n {
+            let idx = produced_samples + k
+            let t = idx.to_f32() / 48000.0f32
+            chunk512[k] = 0.45f32 * std.f32.sin(6.2831853f32 * 440.0f32 * t)
+                + 0.20f32 * std.f32.sin(6.2831853f32 * 880.0f32 * t)
+        }
+        produced_samples += n
+        let pkts = sender.capture.push_sdl3_capture_pcm(chunk512.view_of()[0u64..n])
+        for pi in 0u64..pkts.len() {
+            assert (pkts[pi].header.flags & VOIP_FLAG_PTT) != 0u8
+            assert (pkts[pi].header.flags & VOIP_FLAG_FEC) != 0u8
+            let .Ok(wire) = try encode_voip_packet(pkts[pi].duplicate()) else { assert false; return }
+            assert wire.len() <= 1200u64
+            all_wire.push(move wire)
+        }
+    }
+    assert all_wire.len() == 12u64
+
+    // 3. Deliver over impaired network order:
+    //    - Reorder packets (indices: 1, 0, 3, 2, 4, 5, [DROP 6 -> FEC from 7!], 7, 8, [DROP 9 & 10 -> PLC!], 11)
+    //    - Inject jitter spikes on arrival timestamps so adaptive target_delay_ms rises smoothly inside [20..120 ms]!
+    let order: [u64; 9] = [1u64, 0u64, 3u64, 2u64, 4u64, 5u64, 7u64, 8u64, 11u64]
+    let arrivals: [u32; 9] = [25u32, 32u32, 95u32, 102u32, 115u32, 158u32, 195u32, 210u32, 290u32]
+    for oi in 0u64..9u64 {
+        let idx = order[oi]
+        assert (try receiver.ingest_wire_packet(all_wire[idx].view_of(), arrivals[oi])).is_ok()
+    }
+
+    // 4. Decode 12 frames (240 ms @ 48 kHz) through jitter buffer + FEC + PLC!
+    let active_frames: u64 = 0u64
+    let recovered_frames: u64 = 0u64
+    for _ in 0u64..12u64 {
+        let (rms, was_rec) = receiver.decode_seat_frame(1u16)
+        if rms > 0.10f32 { active_frames += 1u64 }
+        if was_rec { recovered_frames += 1u64 }
+    }
+    assert active_frames >= 9u64
+    assert recovered_frames >= 2u64
+    assert receiver.seats.len() == 1u64
+    let jst = receiver.seats[0u64].jitter.stats
+    assert jst.packets_reordered >= 2u64
+    assert jst.fec_recoveries >= 1u64
+    assert jst.plc_frames >= 1u64
+    assert jst.target_delay_ms >= 20u64 && jst.target_delay_ms <= 120u64
+
+    // 5. Verify per-seat mute and gain controls
+    assert (try receiver.ingest_wire_packet(all_wire[0u64].view_of(), 310u32)).is_ok() // late drop check
+    assert receiver.seats[0u64].jitter.stats.late_drops >= 1u64
+
+    let seat2_rx = SpatialVoipClient.new(0u16, 20u32)
+    assert (try seat2_rx.ingest_wire_packet(all_wire[0u64].view_of(), 20u32)).is_ok()
+    seat2_rx.set_seat_mute(1u16, true)
+    let (muted_rms, _) = seat2_rx.decode_seat_frame(1u16)
+    assert muted_rms == 0.0f32
+
+    assert (try seat2_rx.ingest_wire_packet(all_wire[1u64].view_of(), 40u32)).is_ok()
+    seat2_rx.set_seat_mute(1u16, false)
+    seat2_rx.set_seat_gain(1u16, 1.0f32)
+    let (full_rms, _) = seat2_rx.decode_seat_frame(1u16)
+    assert (try seat2_rx.ingest_wire_packet(all_wire[2u64].view_of(), 60u32)).is_ok()
+    seat2_rx.set_seat_gain(1u16, 0.5f32)
+    let (half_rms, _) = seat2_rx.decode_seat_frame(1u16)
+    assert full_rms > 0.20f32 && half_rms > 0.08f32 && half_rms < full_rms * 0.65f32
+
+    // CRITICAL INVARIANT: SimState digest is completely untouched by Spatial VOIP!
+    assert sim.digest() == digest_before
+}

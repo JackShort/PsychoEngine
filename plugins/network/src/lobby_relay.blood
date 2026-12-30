@@ -153,6 +153,9 @@ pub struct Lobby {
     pub next_spec: u32
     priv bad_code_times: Vec<u64>
     pub successor: Option<StandbySuccessor>
+    pub rtc_ice_servers: Vec<IceServerConfig>
+    pub rtc_ice_policy: IceTransportPolicy
+    pub rtc_signals: Vec<WebRtcSignalMessage>
 }
 
 pub fn Lobby.new(enabled: bool, join_code: Option<str>, max_spectators: u64, min_ready: u64) -> Lobby {
@@ -169,6 +172,9 @@ pub fn Lobby.new(enabled: bool, join_code: Option<str>, max_spectators: u64, min
         next_spec: 1u32
         bad_code_times: Vec.new<u64>()
         successor: .None
+        rtc_ice_servers: Vec.new<IceServerConfig>()
+        rtc_ice_policy: .All
+        rtc_signals: Vec.new<WebRtcSignalMessage>()
     }
 }
 
@@ -231,6 +237,53 @@ pub fn Lobby.add_spectator(mut l: Lobby, name: str, key: str, now_sec: u64) -> s
 pub fn Lobby.set_successor(mut l: Lobby, url: str, ws_url: str, now_sec: u64) {
     l.successor = .Some(StandbySuccessor { url: url.clone(), ws_url: ws_url.clone(), last_seen_sec: now_sec })
     l.revision += 1u64
+}
+
+/// Configures STUN/TURN ICE servers and transport policy (`all`/`relay`) advertised to room seats.
+pub fn Lobby.set_ice_servers(
+    mut l: Lobby,
+    move servers: Vec<IceServerConfig>,
+    policy: IceTransportPolicy,
+) fails { NetworkError } {
+    if servers.len() > WEBRTC_MAX_ICE_SERVERS {
+        fail net_err("too many ICE servers configured for lobby")
+    }
+    for i in 0u64..servers.len() {
+        servers[i].validate()?
+    }
+    l.rtc_ice_servers = move servers
+    l.rtc_ice_policy = policy
+    l.revision += 1u64
+}
+
+pub fn Lobby.ice_servers_json(l: Lobby) -> str {
+    "{\"op\":\"rtc.ice_servers\",\"type\":\"rtc.ice_servers\",\"iceServers\":${ice_servers_to_json(l.rtc_ice_servers.view_of())},\"iceTransportPolicy\":${json_str_lit(l.rtc_ice_policy.as_str())},\"channels\":[\"reliable-control\",\"unreliable-state\",\"voip-opus\"]}"
+}
+
+/// Routes a validated WebRTC signaling message (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`)
+/// from `sig.from_seat` to `sig.to_seat` inside the lobby signaling queue.
+pub fn Lobby.route_rtc_signal(mut l: Lobby, move sig: WebRtcSignalMessage) fails { NetworkError } {
+    sig.validate()?
+    if l.rtc_signals.len() >= WEBRTC_MAX_SIGNAL_QUEUE {
+        fail net_fault("signal_queue_full", "WebRTC signaling queue full")
+    }
+    l.rtc_signals.push(move sig)
+}
+
+/// Drains all pending WebRTC signaling messages addressed to `seat` (single-pass O(n) compaction).
+pub fn Lobby.drain_rtc_signals_for(mut l: Lobby, seat: u64) -> Vec<WebRtcSignalMessage> {
+    let delivered = Vec.new<WebRtcSignalMessage>()
+    let kept = Vec.with_capacity<WebRtcSignalMessage>(l.rtc_signals.len())
+    let prev = std.mem.replace(mut l.rtc_signals, Vec.new<WebRtcSignalMessage>())
+    for i in 0u64..prev.len() {
+        if prev[i].to_seat == seat {
+            delivered.push(prev[i].duplicate())
+        } else {
+            kept.push(prev[i].duplicate())
+        }
+    }
+    l.rtc_signals = move kept
+    delivered
 }
 
 // ============================================================================
@@ -363,6 +416,9 @@ pub struct RelayRoomEntry {
     pub peer_ids: Vec<u32>
     pub to_host: Vec<RelayFrame>
     pub to_peers: Vec<RelayFrame>
+    pub rtc_ice_servers: Vec<IceServerConfig>
+    pub rtc_ice_policy: IceTransportPolicy
+    pub rtc_signals: Vec<WebRtcSignalMessage>
 }
 
 pub struct RelayRouter {
@@ -415,6 +471,9 @@ pub fn RelayRouter.open_room(
         peer_ids: Vec.new<u32>()
         to_host: Vec.new<RelayFrame>()
         to_peers: Vec.new<RelayFrame>()
+        rtc_ice_servers: Vec.new<IceServerConfig>()
+        rtc_ice_policy: .All
+        rtc_signals: Vec.new<WebRtcSignalMessage>()
     })
 }
 
@@ -456,6 +515,83 @@ pub fn RelayRouter.forward_host_to_peer(mut r: RelayRouter, room_id: str, peer_i
             r.forwarded_frames += 1u64
             r.forwarded_bytes += data.len()
             return
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+/// Configures STUN/TURN ICE servers + transport policy for a relayed room.
+pub fn RelayRouter.set_room_ice_servers(
+    mut r: RelayRouter,
+    room_id: str,
+    move servers: Vec<IceServerConfig>,
+    policy: IceTransportPolicy,
+) fails { NetworkError } {
+    if servers.len() > WEBRTC_MAX_ICE_SERVERS { fail net_err("too many ICE servers") }
+    for j in 0u64..servers.len() { servers[j].validate()? }
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            r.rooms[i].rtc_ice_servers = move servers
+            r.rooms[i].rtc_ice_policy = policy
+            return
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+/// Queries the JSON `rtc.ice_servers` response for a relayed room.
+pub fn RelayRouter.room_ice_servers_json(r: RelayRouter, room_id: str) -> str fails { NetworkError } {
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            return "{\"op\":\"rtc.ice_servers\",\"type\":\"rtc.ice_servers\",\"room\":${json_str_lit(room_id)},\"iceServers\":${ice_servers_to_json(r.rooms[i].rtc_ice_servers.view_of())},\"iceTransportPolicy\":${json_str_lit(r.rooms[i].rtc_ice_policy.as_str())},\"channels\":[\"reliable-control\",\"unreliable-state\",\"voip-opus\"]}"
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+/// Routes a WebRTC signaling message (`rtc.offer`, `rtc.answer`, `rtc.ice`, `rtc.ice_servers`)
+/// between seats inside a relayed room.
+pub fn RelayRouter.route_rtc_signal(
+    mut r: RelayRouter,
+    room_id: str,
+    move sig: WebRtcSignalMessage,
+) fails { NetworkError } {
+    sig.validate()?
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            if r.rooms[i].rtc_signals.len() >= WEBRTC_MAX_SIGNAL_QUEUE {
+                fail net_fault("signal_queue_full", "relay WebRTC signaling queue full")
+            }
+            let wire_len = sig.to_json().len()
+            r.rooms[i].rtc_signals.push(move sig)
+            r.forwarded_frames += 1u64
+            r.forwarded_bytes += wire_len
+            return
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+/// Drains queued WebRTC signaling messages addressed to `seat` in `room_id`.
+pub fn RelayRouter.drain_rtc_signals(
+    mut r: RelayRouter,
+    room_id: str,
+    seat: u64,
+) -> Vec<WebRtcSignalMessage> fails { NetworkError } {
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            let delivered = Vec.new<WebRtcSignalMessage>()
+            let kept = Vec.with_capacity<WebRtcSignalMessage>(r.rooms[i].rtc_signals.len())
+            let prev = std.mem.replace(mut r.rooms[i].rtc_signals, Vec.new<WebRtcSignalMessage>())
+            for k in 0u64..prev.len() {
+                if prev[k].to_seat == seat {
+                    delivered.push(prev[k].duplicate())
+                } else {
+                    kept.push(prev[k].duplicate())
+                }
+            }
+            r.rooms[i].rtc_signals = move kept
+            return delivered
         }
     }
     fail net_fault("not_found", "unknown relay room")

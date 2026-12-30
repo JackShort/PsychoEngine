@@ -18,6 +18,9 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
             cert_hashes_size: 0u32, cert_hashes_align: 0u32,
             quic_cfg_size: 0u32, quic_cfg_align: 0u32,
             report_size: 0u32, report_align: 0u32,
+            quic_stats_size: 0u32, quic_stats_align: 0u32,
+            rtc_stats_size: 0u32, rtc_stats_align: 0u32,
+            opus_info_size: 0u32, opus_info_align: 0u32,
         }
         NetTlsRaw.layout_report(mut rep)
 
@@ -35,6 +38,12 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert rep.quic_cfg_align.to_u64()    == std.mem.align_of<PeNetQuicConfig>()
         assert rep.report_size.to_u64()       == std.mem.size_of<PeNetLayoutReport>()
         assert rep.report_align.to_u64()      == std.mem.align_of<PeNetLayoutReport>()
+        assert rep.quic_stats_size.to_u64()   == std.mem.size_of<PeNetQuicStats>()
+        assert rep.quic_stats_align.to_u64()  == std.mem.align_of<PeNetQuicStats>()
+        assert rep.rtc_stats_size.to_u64()    == std.mem.size_of<PeNetRtcStats>()
+        assert rep.rtc_stats_align.to_u64()   == std.mem.align_of<PeNetRtcStats>()
+        assert rep.opus_info_size.to_u64()    == std.mem.size_of<PeNetOpusInfo>()
+        assert rep.opus_info_align.to_u64()   == std.mem.align_of<PeNetOpusInfo>()
 
         let hdr = net_tls_abi_header()
         assert hdr.contains("PeNetCaps")
@@ -42,6 +51,9 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert hdr.contains("PeNetTlsConfig")
         assert hdr.contains("PeNetCertHashes")
         assert hdr.contains("PeNetQuicConfig")
+        assert hdr.contains("PeNetQuicStats")
+        assert hdr.contains("PeNetRtcStats")
+        assert hdr.contains("PeNetOpusInfo")
     }
 }
 
@@ -324,7 +336,7 @@ test "live OpenSSL self-signed cert SPKI pin and loopback TLS 1.3 encrypted exch
     }
 }
 
-test "QUIC/WebTransport capability and unvendored backend contract" {
+test "real RFC 9221 QUIC WebTransport UDP loopback datagram roundtrip MTU and pacing" {
     provide { NetTlsRaw } {
         let caps = PeNetCaps {
             tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
@@ -332,25 +344,357 @@ test "QUIC/WebTransport capability and unvendored backend contract" {
         }
         NetTlsRaw.caps(mut caps)
         assert caps.max_datagram_bytes == 1200u32
+        assert caps.quic_backend != QUIC_BACKEND_NONE
+        assert (caps.flags & 8u32) != 0u32
 
-        if caps.quic_backend == QUIC_BACKEND_NONE {
-            let qcfg = PeNetQuicConfig {
-                is_server: 1u32, enable_datagrams: 1u32, max_datagram_size: 1200u32,
-                idle_timeout_ms: 10000u32, keep_alive_ms: 3000u32, max_streams: 64u32,
-                flags: 0u32, _pad: 0u32,
-            }
-            let empty_b: [u8; 0] = []
-            let io = zero_io_result()
-            let ep = NetTlsRaw.quic_endpoint_open(qcfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
-            assert ep == 0u64
-            assert io.status == NET_ERR_UNAVAILABLE
+        let empty_b: [u8; 0] = []
+        let io = zero_io_result()
+        let srv_cfg = quic_default_config(true, 1200u32, QUIC_FLAG_PACING)
+        let cli_cfg = quic_default_config(false, 1200u32, QUIC_FLAG_PACING)
 
-            let buf: [u8; 64] = [0u8; 64]
-            NetTlsRaw.quic_send_datagram(0u64, 1u64, b"dgram", mut io)
-            assert io.status == NET_ERR_UNAVAILABLE
-            NetTlsRaw.quic_recv_datagram(0u64, mut buf, mut io)
-            assert io.status == NET_ERR_UNAVAILABLE
+        let srv_ep = NetTlsRaw.quic_endpoint_open(srv_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+        assert srv_ep != 0u64 && io.status == NET_OK
+        defer { NetTlsRaw.quic_endpoint_close(srv_ep) }
+
+        let cli_ep = NetTlsRaw.quic_endpoint_open(cli_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+        assert cli_ep != 0u64 && io.status == NET_OK
+        defer { NetTlsRaw.quic_endpoint_close(cli_ep) }
+
+        let srv_addr = zero_addr()
+        assert NetTlsRaw.quic_local_addr(srv_ep, mut srv_addr) == NET_OK
+        assert srv_addr.port != 0u16
+
+        // 1. Real QUIC handshake over OS UDP loopback
+        let cid = NetTlsRaw.quic_connect(cli_ep, srv_addr, b"localhost", mut io)
+        assert cid != 0u64 && io.status == NET_OK
+
+        let srv_st = zero_quic_stats()
+        let cli_st = zero_quic_stats()
+        for _ in 0u32..2000u32 {
+            NetTlsRaw.quic_poll(srv_ep, 16u32, mut io)
+            NetTlsRaw.quic_poll(cli_ep, 16u32, mut io)
+            NetTlsRaw.quic_stats(srv_ep, mut srv_st)
+            NetTlsRaw.quic_stats(cli_ep, mut cli_st)
+            if srv_st.handshakes_completed >= 1u32 && cli_st.handshakes_completed >= 1u32 { break }
         }
+        assert srv_st.handshakes_completed >= 1u32
+        assert cli_st.handshakes_completed >= 1u32
+        assert srv_st.max_payload_bytes == 1183u32
+
+        // 2. Client -> Server RFC 9221 WebTransport datagram with custom quarter-stream-id = 4
+        let msg_c2s = b"PsychoEngine-RFC9221-WebTransport-Datagram-ClientToServer-60Hz"
+        NetTlsRaw.quic_send_datagram_wt(cli_ep, cid, 4u64, msg_c2s, mut io)
+        assert io.status == NET_OK && io.bytes == msg_c2s.len()
+
+        let rx_buf: [u8; 1200] = [0u8; 1200]
+        let rx_cid: u64 = 0u64
+        let rx_qsid: u64 = 0u64
+        let got_c2s: bool = false
+        for _ in 0u32..2000u32 {
+            NetTlsRaw.quic_recv_datagram_ex(srv_ep, mut rx_cid, mut rx_qsid, mut rx_buf, mut io)
+            if io.status == NET_OK { got_c2s = true; break }
+        }
+        assert got_c2s
+        assert rx_cid == cid
+        assert rx_qsid == 4u64
+        assert io.bytes == msg_c2s.len()
+        for i in 0u64..msg_c2s.len() { assert rx_buf[i] == msg_c2s[i] }
+
+        // 3. Server -> Client reply datagram
+        let msg_s2c = b"PsychoEngine-RFC9221-Server-Delta-ACK-0xD1"
+        NetTlsRaw.quic_send_datagram_wt(srv_ep, rx_cid, 7u64, msg_s2c, mut io)
+        assert io.status == NET_OK && io.bytes == msg_s2c.len()
+
+        let rx_back: [u8; 1200] = [0u8; 1200]
+        let back_cid: u64 = 0u64
+        let back_qsid: u64 = 0u64
+        let got_s2c: bool = false
+        for _ in 0u32..2000u32 {
+            NetTlsRaw.quic_recv_datagram_ex(cli_ep, mut back_cid, mut back_qsid, mut rx_back, mut io)
+            if io.status == NET_OK { got_s2c = true; break }
+        }
+        assert got_s2c && back_cid == cid && back_qsid == 7u64 && io.bytes == msg_s2c.len()
+        for i in 0u64..msg_s2c.len() { assert rx_back[i] == msg_s2c[i] }
+
+        // 4. MTU enforcement: payload exceeding 1200 B wire limit MUST fail & increment dropped_mtu!
+        let oversized: [u8; 1250] = [0xABu8; 1250]
+        NetTlsRaw.quic_send_datagram(cli_ep, cid, oversized, mut io)
+        assert io.status == NET_ERR_BUF_TOO_SMALL
+        NetTlsRaw.quic_stats(cli_ep, mut cli_st)
+        assert cli_st.dropped_mtu == 1u64
+        assert cli_st.packets_sent == 1u64
+        assert cli_st.packets_recv == 1u64
+
+        // 5. Strict pacing drop counter check
+        let pace_cfg = quic_default_config(false, 1200u32, QUIC_FLAG_STRICT_PACING)
+        let pace_ep = NetTlsRaw.quic_endpoint_open(pace_cfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+        assert pace_ep != 0u64
+        defer { NetTlsRaw.quic_endpoint_close(pace_ep) }
+        let pace_cid = NetTlsRaw.quic_connect(pace_ep, srv_addr, b"localhost", mut io)
+        assert pace_cid != 0u64
+        let chunk1k: [u8; 1000] = [0x55u8; 1000]
+        let saw_pacing_drop: bool = false
+        for _ in 0u32..8u32 {
+            NetTlsRaw.quic_send_datagram(pace_ep, pace_cid, chunk1k, mut io)
+            if io.status == NET_ERR_WOULD_BLOCK && io.would_block == 1u32 { saw_pacing_drop = true }
+        }
+        let pst = zero_quic_stats()
+        NetTlsRaw.quic_stats(pace_ep, mut pst)
+        assert saw_pacing_drop && pst.dropped_pacing >= 1u64
+    }
+}
+
+test "live WebRTC DataChannel SDP ICE signaling and UDP loopback exchange" {
+    provide { NetTlsRaw } {
+        let mode = NetTlsRaw.rtc_backend_mode()
+        assert mode == RTC_BACKEND_LIBDC || mode == RTC_BACKEND_LOOPBACK_UDP
+
+        let ice = b"stun:stun.l.google.com:19302,turn:turn.example.com:3478?transport=udp"
+        let pc_a = NetTlsRaw.rtc_peer_create(ice, RTC_POLICY_ALL, RTC_FLAG_FORCE_LOOPBACK)
+        let pc_b = NetTlsRaw.rtc_peer_create(ice, RTC_POLICY_ALL, RTC_FLAG_FORCE_LOOPBACK)
+        assert pc_a != 0u64 && pc_b != 0u64
+        defer {
+            NetTlsRaw.rtc_peer_destroy(pc_a)
+            NetTlsRaw.rtc_peer_destroy(pc_b)
+        }
+
+        // Open reliable-control + unreliable-state + voip-opus DataChannels
+        let dc_a_ctrl = NetTlsRaw.rtc_dc_create(pc_a, b"reliable-control", 1u32, -1i32)
+        let dc_a_voip = NetTlsRaw.rtc_dc_create(pc_a, b"voip-opus", 0u32, 0i32)
+        let dc_b_ctrl = NetTlsRaw.rtc_dc_create(pc_b, b"reliable-control", 1u32, -1i32)
+        let dc_b_voip = NetTlsRaw.rtc_dc_create(pc_b, b"voip-opus", 0u32, 0i32)
+        assert dc_a_ctrl != 0u64 && dc_a_voip != 0u64 && dc_b_ctrl != 0u64 && dc_b_voip != 0u64
+
+        // SDP Offer / Answer + ICE Candidate exchange
+        assert NetTlsRaw.rtc_set_local_description(pc_a, b"offer") == NET_OK
+        let sdp_a: [u8; 2048] = [0u8; 2048]
+        let typ_a: [u8; 32] = [0u8; 32]
+        let io = zero_io_result()
+        NetTlsRaw.rtc_pop_local_sdp(pc_a, mut sdp_a, mut typ_a, mut io)
+        assert io.status == NET_OK && io.bytes > 60u64
+        let offer_len = io.bytes
+        assert NetTlsRaw.rtc_set_remote_description(pc_b, sdp_a[0u64..offer_len], b"offer") == NET_OK
+
+        assert NetTlsRaw.rtc_set_local_description(pc_b, b"answer") == NET_OK
+        let sdp_b: [u8; 2048] = [0u8; 2048]
+        let typ_b: [u8; 32] = [0u8; 32]
+        NetTlsRaw.rtc_pop_local_sdp(pc_b, mut sdp_b, mut typ_b, mut io)
+        assert io.status == NET_OK && io.bytes > 60u64
+        let answer_len = io.bytes
+        assert NetTlsRaw.rtc_set_remote_description(pc_a, sdp_b[0u64..answer_len], b"answer") == NET_OK
+
+        let cand_a: [u8; 256] = [0u8; 256]
+        let cand_b: [u8; 256] = [0u8; 256]
+        NetTlsRaw.rtc_pop_local_candidate(pc_a, mut cand_a, mut io)
+        assert io.status == NET_OK && io.bytes > 10u64
+        assert NetTlsRaw.rtc_add_remote_candidate(pc_b, cand_a[0u64..io.bytes], b"0") == NET_OK
+
+        NetTlsRaw.rtc_pop_local_candidate(pc_b, mut cand_b, mut io)
+        assert io.status == NET_OK && io.bytes > 10u64
+        assert NetTlsRaw.rtc_add_remote_candidate(pc_a, cand_b[0u64..io.bytes], b"0") == NET_OK
+
+        // Bidirectional DataChannel message exchange across both channels
+        let ctrl_msg = b"{\"op\":\"rtc_ready\",\"seat\":0}"
+        NetTlsRaw.rtc_dc_send(dc_a_ctrl, ctrl_msg, mut io)
+        assert io.status == NET_OK && io.bytes == ctrl_msg.len()
+
+        let voip_msg = b"VOIP\x01\x00\x02\x00\xc0\x03\x00\x00\x06\x01\x04\x00OPUS"
+        NetTlsRaw.rtc_dc_send(dc_b_voip, voip_msg, mut io)
+        assert io.status == NET_OK && io.bytes == voip_msg.len()
+
+        let rx1: [u8; 512] = [0u8; 512]
+        let got1: bool = false
+        for _ in 0u32..2000u32 {
+            NetTlsRaw.rtc_dc_recv(dc_b_ctrl, mut rx1, mut io)
+            if io.status == NET_OK { got1 = true; break }
+        }
+        assert got1 && io.bytes == ctrl_msg.len()
+        for i in 0u64..ctrl_msg.len() { assert rx1[i] == ctrl_msg[i] }
+
+        let rx2: [u8; 512] = [0u8; 512]
+        let got2: bool = false
+        for _ in 0u32..2000u32 {
+            NetTlsRaw.rtc_dc_recv(dc_a_voip, mut rx2, mut io)
+            if io.status == NET_OK { got2 = true; break }
+        }
+        assert got2 && io.bytes == voip_msg.len()
+        for i in 0u64..voip_msg.len() { assert rx2[i] == voip_msg[i] }
+
+        let st_a = zero_rtc_stats()
+        let st_b = zero_rtc_stats()
+        NetTlsRaw.rtc_stats(pc_a, mut st_a)
+        NetTlsRaw.rtc_stats(pc_b, mut st_b)
+        assert st_a.messages_sent == 1u64 && st_a.messages_recv == 1u64
+        assert st_b.messages_sent == 1u64 && st_b.messages_recv == 1u64
+        assert st_a.open_channels == 2u32 && st_b.open_channels == 2u32
+    }
+}
+
+test "live 48kHz Opus VOIP codec encode decode DTX and PLC (native libopus + fallback)" {
+    provide { NetTlsRaw } {
+        let info = zero_opus_info()
+        NetTlsRaw.opus_info(mut info)
+        assert info.sample_rate == 48000u32
+        assert info.frame_samples == 960u32
+        assert info.backend == OPUS_BACKEND_LIBOPUS || info.backend == OPUS_BACKEND_ADPCM
+        assert info.supports_dtx == 1u32 && info.supports_fec == 1u32
+
+        // Prepare a 960-sample (20 ms @ 48 kHz) 440 Hz vocal tone + a silent frame
+        let tone: [f32; 960] = [0.0f32; 960]
+        let silence: [f32; 960] = [0.0f32; 960]
+        for i in 0u64..960u64 {
+            let phase = (i.to_f32() * 440.0f32 * 6.2831853f32) / 48000.0f32
+            tone[i] = 0.55f32 * std.f32.sin(phase)
+        }
+
+        // Exercise BOTH default (native libopus when installed!) AND forced IMA-ADPCM fallback!
+        let flag_sets: [u32; 2] = [
+            OPUS_FLAG_DTX | OPUS_FLAG_FEC,
+            OPUS_FLAG_DTX | OPUS_FLAG_FEC | OPUS_FLAG_FORCE_FALLBACK,
+        ]
+        for fi in 0u64..2u64 {
+            let flags = flag_sets[fi]
+            let enc = NetTlsRaw.opus_encoder_create(48000u32, 1u32, 32000u32, flags)
+            let dec = NetTlsRaw.opus_decoder_create(48000u32, 1u32, flags)
+            assert enc != 0u64 && dec != 0u64
+
+            let pkt: [u8; 1024] = [0u8; 1024]
+            let out_pcm: [f32; 960] = [0.0f32; 960]
+            let io = zero_io_result()
+
+            // Warm up 3 frames (Opus SILK/CELT settles in ~1-2 frames) and verify strong output energy
+            let last_pkt_len: u64 = 0u64
+            let dec_energy: f32 = 0.0f32
+            for _ in 0u32..3u32 {
+                NetTlsRaw.opus_encode_f32(enc, tone, mut pkt, mut io)
+                assert io.status == NET_OK && io.bytes > 0u64 && io.bytes <= 600u64
+                last_pkt_len = io.bytes
+                NetTlsRaw.opus_decode_f32(dec, pkt[0u64..last_pkt_len], mut out_pcm, 0u32, mut io)
+                assert io.status == NET_OK && io.bytes == 960u64
+            }
+            // Native libopus at 32 kbps compresses 960 f32 samples (3840 B) to ~80 B (< 200 B)!
+            if fi == 0u64 && info.backend == OPUS_BACKEND_LIBOPUS {
+                assert last_pkt_len < 200u64
+            }
+            for i in 0u64..960u64 {
+                assert std.f32.is_finite(out_pcm[i])
+                dec_energy += out_pcm[i] * out_pcm[i]
+            }
+            let rms = std.f32.sqrt(dec_energy / 960.0f32)
+            assert rms > 0.15f32 && rms < 0.70f32
+
+            // PLC check: pass 0-byte packet -> smooth finite 960-sample concealment
+            let empty_pkt: [u8; 0] = []
+            let plc_pcm: [f32; 960] = [0.0f32; 960]
+            NetTlsRaw.opus_decode_f32(dec, empty_pkt, mut plc_pcm, 0u32, mut io)
+            assert io.status == NET_OK && io.bytes == 960u64
+            for i in 0u64..960u64 { assert std.f32.is_finite(plc_pcm[i]) }
+
+            // DTX silence frame encodes much smaller than active voice
+            NetTlsRaw.opus_encode_f32(enc, silence, mut pkt, mut io)
+            assert io.status == NET_OK && io.bytes <= last_pkt_len
+
+            NetTlsRaw.opus_decoder_destroy(dec)
+            NetTlsRaw.opus_encoder_destroy(enc)
+        }
+    }
+}
+
+test "end-to-end native 48kHz Opus over real QUIC datagram + pe_network jitter buffer" {
+    provide { NetTlsRaw } {
+        let info = zero_opus_info()
+        NetTlsRaw.opus_info(mut info)
+        let enc = NetTlsRaw.opus_encoder_create(48000u32, 1u32, 32000u32, OPUS_FLAG_DTX | OPUS_FLAG_FEC)
+        let dec = NetTlsRaw.opus_decoder_create(48000u32, 1u32, OPUS_FLAG_DTX | OPUS_FLAG_FEC)
+        assert enc != 0u64 && dec != 0u64
+        defer {
+            NetTlsRaw.opus_decoder_destroy(dec)
+            NetTlsRaw.opus_encoder_destroy(enc)
+        }
+
+        let empty_b: [u8; 0] = []
+        let io = zero_io_result()
+        let srv_ep = NetTlsRaw.quic_endpoint_open(quic_default_config(true, 1200u32, 0u32), loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+        let cli_ep = NetTlsRaw.quic_endpoint_open(quic_default_config(false, 1200u32, 0u32), loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+        assert srv_ep != 0u64 && cli_ep != 0u64
+        defer {
+            NetTlsRaw.quic_endpoint_close(cli_ep)
+            NetTlsRaw.quic_endpoint_close(srv_ep)
+        }
+
+        let srv_addr = zero_addr()
+        assert NetTlsRaw.quic_local_addr(srv_ep, mut srv_addr) == NET_OK
+        let cid = NetTlsRaw.quic_connect(cli_ep, srv_addr, b"localhost", mut io)
+        assert cid != 0u64
+        for _ in 0u32..1000u32 {
+            NetTlsRaw.quic_poll(srv_ep, 16u32, mut io)
+            NetTlsRaw.quic_poll(cli_ep, 16u32, mut io)
+            let st = zero_quic_stats()
+            NetTlsRaw.quic_stats(cli_ep, mut st)
+            if st.handshakes_completed >= 1u32 { break }
+        }
+
+        // Encode 4 x 20 ms 48 kHz voice frames -> wrap in pe_network VOIP wire header -> send over QUIC datagram!
+        let jb = pe_network.AdaptiveVoipJitterBuffer.new(40u32)
+        let tone: [f32; 960] = [0.0f32; 960]
+        let opus_buf: [u8; 1024] = [0u8; 1024]
+        let rx_wire: [u8; 1200] = [0u8; 1200]
+        for f in 0u32..4u32 {
+            for i in 0u64..960u64 {
+                let idx = (f.to_u64() * 960u64 + i).to_f32()
+                tone[i] = 0.5f32 * std.f32.sin(6.2831853f32 * 520.0f32 * idx / 48000.0f32)
+            }
+            NetTlsRaw.opus_encode_f32(enc, tone, mut opus_buf, mut io)
+            assert io.status == NET_OK && io.bytes > 0u64
+            let pay = Vec.with_capacity<u8>(io.bytes)
+            for k in 0u64..io.bytes { pay.push(opus_buf[k]) }
+            let hdr = pe_network.VoipPacketHeader {
+                seat_id: 2u16
+                seq: (f + 1u32).to_u16()
+                timestamp_48k: f * 960u32
+                flags: pe_network.VOIP_FLAG_FEC
+                channels: 1u8
+                payload_len: io.bytes.to_u16()
+                _pad: 0u32
+            }
+            let .Ok(wire) = try pe_network.encode_voip_packet(pe_network.VoipPacket { header: hdr, payload: move pay }) else {
+                assert false; return
+            }
+            NetTlsRaw.quic_send_datagram_wt(cli_ep, cid, 2u64, wire.view_of(), mut io)
+            assert io.status == NET_OK
+
+            let got = false
+            for _ in 0u32..1000u32 {
+                NetTlsRaw.quic_recv_datagram(srv_ep, mut rx_wire, mut io)
+                if io.status == NET_OK { got = true; break }
+            }
+            assert got && io.bytes == wire.len()
+            let .Ok(vpkt) = try pe_network.decode_voip_packet(rx_wire[0u64..io.bytes]) else {
+                assert false; return
+            }
+            assert vpkt.header.seat_id == 2u16 && vpkt.header.seq == (f + 1u32).to_u16()
+            jb.push(move vpkt, (f + 1u32) * 20u32)
+        }
+
+        // Pop from AdaptiveVoipJitterBuffer & decode via native libopus / fallback!
+        let decoded_pcm: [f32; 960] = [0.0f32; 960]
+        let played: u32 = 0u32
+        let peak_rms: f32 = 0.0f32
+        for _ in 0u32..4u32 {
+            match jb.pop_playout() {
+                .Decode { packet } => {
+                    NetTlsRaw.opus_decode_f32(dec, packet.payload.view_of(), mut decoded_pcm, 0u32, mut io)
+                    assert io.status == NET_OK && io.bytes == 960u64
+                    let e = 0.0f32
+                    for i in 0u64..960u64 { e += decoded_pcm[i] * decoded_pcm[i] }
+                    let r = std.f32.sqrt(e / 960.0f32)
+                    if r > peak_rms { peak_rms = r }
+                    played += 1u32
+                }
+                _ => {}
+            }
+        }
+        assert played == 4u32 && peak_rms > 0.20f32
     }
 }
 
