@@ -1713,7 +1713,11 @@ fn restir_bvh_sample(
 // ---------------------------------------------------------------------------
 
 fn restir_bvh_word_f32(node_base: u32, widx: u32) -> f32 {
-    let nd = restir_bvh[node_base + (widx >> 4u)];
+    let n_idx = node_base + (widx >> 4u);
+    if n_idx >= arrayLength(&restir_bvh) {
+        return 0.0;
+    }
+    let nd = restir_bvh[n_idx];
     let lane = widx & 15u;
     if lane < 4u {
         if lane == 0u { return nd.bmin_flux.x; }
@@ -1762,15 +1766,18 @@ fn restir_sample_emissive_alias(hdr_idx: u32, u1: f32, u2: f32) -> BvhPick {
     let em_off = hdr.children_meta.z;
     let alias_off = hdr.children_meta.w;
     let tot_pow = hdr.bmin_flux.x;
-    if (em_cnt == 0u) || (tot_pow <= 0.0) {
+    let light_lim = min(restir_params.screen_dims.z, arrayLength(&restir_lights));
+    let max_em = select(0u, light_lim - em_off, light_lim > em_off);
+    let eff_cnt = min(em_cnt, max_em);
+    if (eff_cnt == 0u) || (tot_pow <= 0.0) {
         return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
     }
-    let idx = min(u32(clamp(u1, 0.0, 0.9999999) * f32(em_cnt)), em_cnt - 1u);
+    let idx = min(u32(clamp(u1, 0.0, 0.9999999) * f32(eff_cnt)), eff_cnt - 1u);
     let prob = restir_bvh_word_f32(alias_off, idx * 2u);
     let alt = restir_bvh_word_u32(alias_off, (idx * 2u) + 1u);
     let local_pick = select(alt, idx, u2 < prob);
-    let lid = em_off + min(local_pick, em_cnt - 1u);
-    if lid >= restir_params.screen_dims.z {
+    let lid = em_off + min(local_pick, eff_cnt - 1u);
+    if lid >= light_lim {
         return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
     }
     let pmf = max(restir_lights[lid].color_flux.w, 0.0) / max(tot_pow, 1e-12);
@@ -1784,12 +1791,15 @@ fn restir_sample_emissive_cdf(hdr_idx: u32, u_val: f32) -> BvhPick {
     let em_off = hdr.children_meta.z;
     let cdf_off = bitcast<u32>(hdr.bmin_flux.z);
     let tot_pow = hdr.bmin_flux.x;
-    if (em_cnt == 0u) || (tot_pow <= 0.0) {
+    let light_lim = min(restir_params.screen_dims.z, arrayLength(&restir_lights));
+    let max_em = select(0u, light_lim - em_off, light_lim > em_off);
+    let eff_cnt = min(em_cnt, max_em);
+    if (eff_cnt == 0u) || (tot_pow <= 0.0) {
         return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
     }
     let u_q = clamp(u_val, 0.0, 0.9999999);
     var lo = 0u;
-    var hi = em_cnt - 1u;
+    var hi = eff_cnt - 1u;
     for (var it = 0u; it < 18u; it = it + 1u) {
         if lo >= hi {
             break;
@@ -1802,8 +1812,8 @@ fn restir_sample_emissive_cdf(hdr_idx: u32, u_val: f32) -> BvhPick {
             hi = mid;
         }
     }
-    let lid = em_off + min(lo, em_cnt - 1u);
-    if lid >= restir_params.screen_dims.z {
+    let lid = em_off + min(lo, eff_cnt - 1u);
+    if lid >= light_lim {
         return BvhPick(RESTIR_INVALID_LIGHT, 0.0);
     }
     let pmf = max(restir_lights[lid].color_flux.w, 0.0) / max(tot_pow, 1e-12);

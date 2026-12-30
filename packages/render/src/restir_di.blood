@@ -49,6 +49,12 @@ pub const RESTIR_SURFACE_HAIR: u32             = 1u32
 pub const RESTIR_SURFACE_FOLIAGE_TWOSIDED: u32 = 2u32
 pub const RESTIR_SURFACE_TRANSLUCENT: u32      = 3u32
 
+pub const MEGA_GBUF_FLAG_USE_ALBEDO: u32       = 1u32
+pub const MEGA_GBUF_FLAG_CLASS_SHIFT: u32      = 1u32
+pub const MEGA_GBUF_FLAG_FORCE_CLASS: u32      = 8u32
+pub const MEGA_GBUF_FLAG_HAS_CLASS_MASK: u32   = 16u32
+pub const MEGA_GBUF_FLAG_DEFERRED_EXTRA: u32   = 32u32
+
 pub const RESTIR_RECV_OPAQUE: u32          = 0u32
 pub const RESTIR_RECV_OMNI_SURF: u32       = 1u32
 pub const RESTIR_RECV_VOLUMETRIC: u32      = 2u32
@@ -1548,6 +1554,42 @@ pub fn EmissiveMeshCdf.build(mut em: EmissiveMeshCdf) {
     em.cdf = move cdf_v
     em.total_power = tot_p.to_f32()
     em.total_area = tot_a.to_f32()
+}
+
+/// Returns a clamped, rebuilt `EmissiveMeshCdf` containing at most `max_triangles` triangles so its
+/// Vose Alias Table, normalized CDF, and `total_power` match the exact uploaded light subset!
+@deterministic
+pub fn EmissiveMeshCdf.clamped(em: view EmissiveMeshCdf, max_triangles: u64) -> EmissiveMeshCdf {
+    let take = std.num.min<u64>(em.triangles.len(), max_triangles)
+    let sub = EmissiveMeshCdf.new()
+    for i in 0u64..take {
+        sub.triangles.push(em.triangles[i])
+    }
+    sub.build()
+    move sub
+}
+
+/// Computes the largest emissive triangle count fitting BOTH the remaining light buffer slots
+/// (`max_lights_rem`) AND the remaining BVH tail node slots (`max_bvh_nodes - bvh_nodes_used`).
+@deterministic
+pub fn EmissiveMeshCdf.max_fit_triangles(
+    max_lights_rem: u64,
+    bvh_nodes_used: u64,
+    max_bvh_nodes: u64,
+) -> u64 {
+    if max_lights_rem == 0u64 || max_bvh_nodes <= bvh_nodes_used + 1u64 {
+        return 0u64
+    }
+    let tail_room = max_bvh_nodes - bvh_nodes_used
+    let fit = max_lights_rem
+    while fit > 0u64 {
+        let need = 1u64 + ((fit + 7u64) / 8u64) + ((fit + 15u64) / 16u64)
+        if need <= tail_room {
+            break
+        }
+        fit -= 1u64
+    }
+    fit
 }
 
 /// O(1) power-weighted emissive triangle draw via Vose Alias Table. Returns `(tri_idx, pmf)`.
@@ -3905,8 +3947,23 @@ pub struct MegaLightsStats {
 }
 
 /// Inline WGSL GPU G-buffer bridge: packs Reverse-Z depth + true Deferred G-Buffer (`n_mode == 3`)
-/// or forward `sceneNormal` + `canvas.motion` + albedo/`indirect_gbuf` directly into `RestirSurface`.
+/// or forward `sceneNormal` + `canvas.motion` + albedo/`indirect_gbuf` + real surface-class tags
+/// (`SURFACE_OPAQUE`/`HAIR`/`FOLIAGE_TWOSIDED`/`TRANSLUCENT`) directly into `RestirSurface`.
 priv const WGSL_MEGALIGHTS_GBUF_PACK: str = r#"
+const RESTIR_SURFACE_OPAQUE: u32           = 0u;
+const RESTIR_SURFACE_HAIR: u32             = 1u;
+const RESTIR_SURFACE_FOLIAGE_TWOSIDED: u32 = 2u;
+const RESTIR_SURFACE_TRANSLUCENT: u32      = 3u;
+
+const MEGA_GBUF_FLAG_USE_ALBEDO: u32       = 1u;
+const MEGA_GBUF_FLAG_FORCE_CLASS: u32      = 8u;
+const MEGA_GBUF_FLAG_HAS_CLASS_MASK: u32   = 16u;
+const MEGA_GBUF_FLAG_DEFERRED_EXTRA: u32   = 32u;
+
+const MEGA_DF_GBUF_CANOPY: u32             = 256u;
+const MEGA_DF_GBUF_ORGANIC: u32            = 512u;
+const MEGA_DF_GBUF_CLOTH: u32              = 1024u;
+
 struct MegaGbufInfo {
     inv_clip: mat4x4f,
     dims_flags: vec4u,
@@ -3924,6 +3981,11 @@ struct RestirSurface {
     motion_id: vec4f,
 };
 
+struct MegaSurfaceClassOut {
+    aux_scalar: f32,
+    meta_u32: u32,
+};
+
 @group(0) @binding(0) var<uniform> mega_cam: MegaGbufInfo;
 @group(0) @binding(1) var<uniform> mega_prev: MegaPrevClip;
 @group(0) @binding(2) var mega_depth: texture_depth_2d;
@@ -3932,10 +3994,139 @@ struct RestirSurface {
 @group(0) @binding(5) var<storage, read_write> mega_gbuf: array<RestirSurface>;
 @group(0) @binding(6) var mega_indirect_gbuf: texture_2d<u32>;
 @group(0) @binding(7) var mega_motion: texture_2d<f32>;
+@group(0) @binding(8) var mega_class_mask: texture_2d<u32>;
 
 fn mega_unpack_rgb11(bits: u32) -> vec3f {
     let s = vec3f(f32(bits & 15u) * (1.0 / 15.0), f32((bits >> 4u) & 15u) * (1.0 / 15.0), f32((bits >> 8u) & 7u) * (1.0 / 7.0));
     return s * s;
+}
+
+fn mega_pack_meta_u32(sclass: u32, aux_u6: u32, tint: vec3f) -> u32 {
+    let r8 = u32((clamp(tint.x, 0.0, 1.0) * 255.0) + 0.5) & 255u;
+    let g8 = u32((clamp(tint.y, 0.0, 1.0) * 255.0) + 0.5) & 255u;
+    let b8 = u32((clamp(tint.z, 0.0, 1.0) * 255.0) + 0.5) & 255u;
+    return (((sclass & 3u) | ((aux_u6 & 63u) << 2u)) | (r8 << 8u)) | ((g8 << 16u) | (b8 << 24u));
+}
+
+fn mega_apply_class_defaults(
+    sclass: u32,
+    raw_meta: u32,
+    alb: vec3f,
+    metal_in: f32,
+    motion_w: f32,
+    spec_l: f32,
+) -> MegaSurfaceClassOut {
+    if (sclass == RESTIR_SURFACE_OPAQUE) {
+        return MegaSurfaceClassOut(clamp(metal_in, 0.0, 1.0), 0u);
+    }
+    if (sclass == RESTIR_SURFACE_HAIR) {
+        let thin_m = select(0.75, clamp(motion_w, 0.15, 1.0), motion_w >= 0.10);
+        let thin = select(thin_m, clamp(metal_in, 0.15, 1.0), metal_in > 0.05);
+        let m_out = select(mega_pack_meta_u32(RESTIR_SURFACE_HAIR, 0u, vec3f(0.0)), raw_meta, raw_meta > 3u);
+        return MegaSurfaceClassOut(thin, m_out);
+    }
+    if (sclass == RESTIR_SURFACE_FOLIAGE_TWOSIDED) {
+        let sss_w = select(0.85, clamp(metal_in, 0.15, 1.0), metal_in > 0.05);
+        let leaf_tint = clamp(alb * vec3f(0.85, 1.0, 0.35), vec3f(0.01), vec3f(1.0));
+        let m_out = select(mega_pack_meta_u32(RESTIR_SURFACE_FOLIAGE_TWOSIDED, 32u, leaf_tint), raw_meta, raw_meta > 3u);
+        return MegaSurfaceClassOut(sss_w, m_out);
+    }
+    let g01 = select(0.80, clamp(metal_in, 0.04, 0.96), metal_in > 0.05);
+    let neg_refl = select(0.0, (-motion_w) - 1.0, motion_w < -1.0);
+    let g_spec = clamp(max(spec_l, neg_refl), 0.0, 1.0);
+    let m_out = select(mega_pack_meta_u32(RESTIR_SURFACE_TRANSLUCENT, 32u, vec3f(g_spec, 0.0, 0.0)), raw_meta, raw_meta > 3u);
+    return MegaSurfaceClassOut(g01, m_out);
+}
+
+fn mega_classify_surface(
+    gid_xy: vec2u,
+    p_flags: u32,
+    alb: vec3f,
+    metal_in: f32,
+    raw_alpha: f32,
+    has_raw_alpha: bool,
+    rough: f32,
+    reactive: f32,
+    motion_w: f32,
+    valid_ind: bool,
+    gi_ok: bool,
+    dt: vec3f,
+    spec_l: f32,
+) -> MegaSurfaceClassOut {
+    let mk_dims = max(vec2i(textureDimensions(mega_class_mask, 0)), vec2i(1));
+    let mk_px = clamp(vec2i(gid_xy), vec2i(0), mk_dims - vec2i(1));
+    let mk_raw = textureLoad(mega_class_mask, mk_px, 0);
+
+    // 1a. Active Deferred G-Buffer `gbuf_extra` exact material flags (`DF_GBUF_CANOPY` / `ORGANIC` / `CLOTH`)
+    if ((p_flags & MEGA_GBUF_FLAG_DEFERRED_EXTRA) != 0u) {
+        let df_fl = mk_raw.y;
+        let is_canopy = (df_fl & MEGA_DF_GBUF_CANOPY) != 0u;
+        let is_organic = (df_fl & MEGA_DF_GBUF_ORGANIC) != 0u;
+        if (is_canopy || is_organic) {
+            let leaf_tint = clamp(alb * vec3f(0.85, 1.0, 0.35), vec3f(0.01), vec3f(1.0));
+            let wrap_q = select(24u, 32u, is_canopy);
+            let sss_w = select(0.65, 0.85, is_canopy);
+            return MegaSurfaceClassOut(sss_w, mega_pack_meta_u32(RESTIR_SURFACE_FOLIAGE_TWOSIDED, wrap_q, leaf_tint));
+        }
+        if ((df_fl & MEGA_DF_GBUF_CLOTH) != 0u) {
+            return MegaSurfaceClassOut(0.70, mega_pack_meta_u32(RESTIR_SURFACE_TRANSLUCENT, 24u, vec3f(0.0)));
+        }
+    }
+
+    // 1b. Explicit per-pixel surface-class mask texture (`0=opaque, 1=hair, 2=foliage, 3=translucent` or packed meta32)
+    if ((p_flags & MEGA_GBUF_FLAG_HAS_CLASS_MASK) != 0u) {
+        let mk_cls = mk_raw.x & 3u;
+        if (mk_cls != RESTIR_SURFACE_OPAQUE) {
+            return mega_apply_class_defaults(mk_cls, mk_raw.x, alb, metal_in, motion_w, spec_l);
+        }
+    }
+
+    // 2. Forced pass-level class hint (e.g. post-hair or post-translucent MegaLights pass)
+    if ((p_flags & MEGA_GBUF_FLAG_FORCE_CLASS) != 0u) {
+        let f_cls = (p_flags >> 1u) & 3u;
+        if (f_cls != RESTIR_SURFACE_OPAQUE) {
+            return mega_apply_class_defaults(f_cls, f_cls, alb, metal_in, motion_w, spec_l);
+        }
+    }
+
+    // 3. Extended `rgba16float` `gbuf_albedo.a` class channel (metallic stays in [0..1] for opaque!)
+    if (has_raw_alpha) {
+        if ((raw_alpha >= 1.5) && (raw_alpha < 2.5)) {
+            return MegaSurfaceClassOut(clamp(raw_alpha - 1.5, 0.15, 1.0), mega_pack_meta_u32(RESTIR_SURFACE_HAIR, 0u, vec3f(0.0)));
+        }
+        if ((raw_alpha >= 2.5) && (raw_alpha < 3.5)) {
+            let leaf_tint = clamp(alb * vec3f(0.85, 1.0, 0.35), vec3f(0.01), vec3f(1.0));
+            return MegaSurfaceClassOut(clamp(raw_alpha - 2.5, 0.05, 1.0), mega_pack_meta_u32(RESTIR_SURFACE_FOLIAGE_TWOSIDED, 32u, leaf_tint));
+        }
+        if ((raw_alpha >= 3.5) || (raw_alpha < -0.25)) {
+            let g01 = select(clamp(raw_alpha - 3.5, 0.04, 0.96), clamp((-raw_alpha) - 0.25, 0.04, 0.96), raw_alpha < -0.25);
+            return MegaSurfaceClassOut(g01, mega_pack_meta_u32(RESTIR_SURFACE_TRANSLUCENT, 32u, vec3f(0.25, 0.0, 0.0)));
+        }
+    }
+
+    // 4. Live `HairGroomGpuStage` (`hair_strand_fs`) motion signature: reactive == 0.25 & alpha >= 0.10
+    if ((abs(reactive - 0.25) < 0.015) && (motion_w >= 0.10)) {
+        return MegaSurfaceClassOut(clamp(motion_w, 0.15, 1.0), mega_pack_meta_u32(RESTIR_SURFACE_HAIR, 0u, vec3f(0.0)));
+    }
+
+    // 5. Live forward `indirect_gbuf` glass/translucent (`layer.family == 2u` clears `gi_ok` with specular Fresnel)
+    if (valid_ind && (!gi_ok) && (spec_l > 0.02) && (dot(dt, vec3f(1.0)) < 0.45) && (reactive < 0.55)) {
+        return MegaSurfaceClassOut(0.80, mega_pack_meta_u32(RESTIR_SURFACE_TRANSLUCENT, 32u, vec3f(clamp(spec_l, 0.20, 1.0), 0.0, 0.0)));
+    }
+
+    // 6. Live deferred negative `motion.w` smooth glass (`motion.w = -1.0 - reflection`, non-emissive)
+    if ((motion_w < -1.05) && (metal_in < 0.15) && (rough < 0.30) && (reactive < 0.55)) {
+        let g_spec = clamp((-motion_w) - 1.0, 0.15, 1.0);
+        return MegaSurfaceClassOut(0.78, mega_pack_meta_u32(RESTIR_SURFACE_TRANSLUCENT, 32u, vec3f(g_spec, 0.0, 0.0)));
+    }
+
+    // 7. Live `canopy` / `THIN_BOTH` two-sided foliage (`reactive >= 0.58`, dielectric chlorophyll albedo)
+    if ((reactive >= 0.58) && (metal_in < 0.15) && (alb.g > (alb.b * 1.05)) && (alb.g >= (alb.r * 0.85))) {
+        let leaf_tint = clamp(alb * vec3f(0.85, 1.0, 0.35), vec3f(0.01), vec3f(1.0));
+        return MegaSurfaceClassOut(0.85, mega_pack_meta_u32(RESTIR_SURFACE_FOLIAGE_TWOSIDED, 32u, leaf_tint));
+    }
+
+    return MegaSurfaceClassOut(clamp(metal_in, 0.0, 1.0), 0u);
 }
 
 fn mega_oct_decode(e: vec2f) -> vec3f {
@@ -3956,7 +4147,7 @@ fn mega_world_at(px: vec2i, dims: vec2i) -> vec4f {
         return vec4f(0.0, 0.0, 0.0, 0.0);
     }
     let uv = (vec2f(cpx) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
-    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ndc = vec2f((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0));
     let wh = mega_cam.inv_clip * vec4f(ndc, z, 1.0);
     if (abs(wh.w) <= 1.0e-7) {
         return vec4f(0.0, 0.0, 0.0, 0.0);
@@ -3969,25 +4160,26 @@ fn mega_world_at(px: vec2i, dims: vec2i) -> vec4f {
 fn mega_decode_normal_rough(px: vec2i, d_dims: vec2i, wp: vec3f, n_px: vec2i, n_mode: u32, motion_w: f32, metal: f32) -> vec4f {
     var n = vec3f(0.0, 1.0, 0.0);
     var rough = 0.45;
+    let refl_w = select(motion_w, max((-motion_w) - 1.0, 0.0), motion_w < -0.5);
     let ns = textureLoad(mega_normal, n_px, 0);
     var use_deriv = (n_mode == 0u);
     if (n_mode == 3u) {
         let oct_n = mega_oct_decode(ns.xy);
-        if (ns.z > 0.001) || (abs(ns.x) + abs(ns.y) > 1.0e-4) {
+        if (ns.z > 0.001) || ((abs(ns.x) + abs(ns.y)) > 1.0e-4) {
             n = oct_n;
             rough = clamp(ns.z, 0.04, 1.0);
         } else {
             use_deriv = true;
         }
     } else if (!use_deriv) {
-        let raw_n = select(ns.xyz * 2.0 - vec3f(1.0), ns.xyz, n_mode == 1u);
+        let raw_n = select((ns.xyz * 2.0) - vec3f(1.0), ns.xyz, n_mode == 1u);
         let nl = length(raw_n);
         if (nl > 0.05) {
             n = raw_n / nl;
             if (ns.w > 0.001) && (ns.w < 0.995) {
                 rough = clamp(ns.w, 0.04, 1.0);
-            } else if (motion_w > 0.01) {
-                rough = clamp((0.71 + (metal * 0.24)) - motion_w, 0.04, 0.95);
+            } else if (refl_w > 0.01) {
+                rough = clamp((0.71 + (metal * 0.24)) - refl_w, 0.04, 0.95);
             } else {
                 rough = 0.45;
             }
@@ -4008,30 +4200,28 @@ fn mega_decode_normal_rough(px: vec2i, d_dims: vec2i, wp: vec3f, n_px: vec2i, n_
             let cand = cr / cl;
             n = select(-cand, cand, dot(cand, mega_cam.eye_near.xyz - wp) >= 0.0);
         }
-        if (motion_w > 0.01) {
-            rough = clamp((0.71 + (metal * 0.24)) - motion_w, 0.04, 0.95);
+        if (refl_w > 0.01) {
+            rough = clamp((0.71 + (metal * 0.24)) - refl_w, 0.04, 0.95);
         }
     }
     return vec4f(n, rough);
 }
 
-fn mega_compute_prev_uv(gid_xy: vec2u, w: u32, h: u32, wp: vec3f) -> vec3f {
+fn mega_compute_prev_uv(gid_xy: vec2u, w: u32, h: u32, wp: vec3f) -> vec4f {
     let cur_uv = (vec2f(gid_xy) + vec2f(0.5)) / max(vec2f(f32(w), f32(h)), vec2f(1.0));
     let m_dims = vec2i(textureDimensions(mega_motion, 0));
-    var motion_w = 0.0;
     if (m_dims.x > 1) || (m_dims.y > 1) {
         let m_px = clamp(vec2i(cur_uv * vec2f(m_dims)), vec2i(0), m_dims - vec2i(1));
         let ms = textureLoad(mega_motion, m_px, 0);
-        motion_w = ms.w;
-        return vec3f(cur_uv.x - ms.x, cur_uv.y - ms.y, motion_w);
+        return vec4f(cur_uv.x - ms.x, cur_uv.y - ms.y, ms.z, ms.w);
     }
     var prev_uv = vec2f(-1.0, -1.0);
     let prev_h = mega_prev.prev_clip * vec4f(wp, 1.0);
     if (prev_h.w > 1.0e-6) {
         let pndc = prev_h.xy / prev_h.w;
-        prev_uv = vec2f(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+        prev_uv = vec2f((pndc.x * 0.5) + 0.5, 0.5 - (pndc.y * 0.5));
     }
-    return vec3f(prev_uv.x, prev_uv.y, motion_w);
+    return vec4f(prev_uv.x, prev_uv.y, 0.0, 0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -4041,7 +4231,7 @@ fn mega_pack_gbuf(@builtin(global_invocation_id) gid: vec3u) {
     if (gid.x >= w) || (gid.y >= h) {
         return;
     }
-    let idx = gid.y * w + gid.x;
+    let idx = (gid.y * w) + gid.x;
     let d_dims = max(vec2i(textureDimensions(mega_depth, 0)), vec2i(1));
     let px = clamp(vec2i(gid.xy), vec2i(0), d_dims - vec2i(1));
     let wp4 = mega_world_at(px, d_dims);
@@ -4059,29 +4249,38 @@ fn mega_pack_gbuf(@builtin(global_invocation_id) gid: vec3u) {
     let a_dims = max(vec2i(textureDimensions(mega_albedo, 0)), vec2i(1));
     let n_px = clamp(vec2i(gid.xy), vec2i(0), n_dims - vec2i(1));
     let a_px = clamp(vec2i(gid.xy), vec2i(0), a_dims - vec2i(1));
+    let p_flags = mega_cam.dims_flags.w;
 
     var alb = vec3f(0.75, 0.75, 0.75);
     var metal = 0.0;
-    if (mega_cam.dims_flags.w != 0u) {
+    var raw_alpha = 0.0;
+    var has_raw_alpha = false;
+    if ((p_flags & MEGA_GBUF_FLAG_USE_ALBEDO) != 0u) {
         let asmp = textureLoad(mega_albedo, a_px, 0);
         if (dot(asmp.rgb, vec3f(1.0)) > 1.0e-4) || (mega_cam.dims_flags.z == 3u) {
             alb = clamp(asmp.rgb, vec3f(0.01), vec3f(1.0));
             metal = clamp(asmp.a, 0.0, 1.0);
+            raw_alpha = asmp.a;
+            has_raw_alpha = true;
         }
     }
     let prev_m = mega_compute_prev_uv(gid.xy, w, h, wp);
-    let nr = mega_decode_normal_rough(px, d_dims, wp, n_px, mega_cam.dims_flags.z, prev_m.z, metal);
+    let nr = mega_decode_normal_rough(px, d_dims, wp, n_px, mega_cam.dims_flags.z, prev_m.w, metal);
+    let cls = mega_classify_surface(
+        gid.xy, p_flags, alb, metal, raw_alpha, has_raw_alpha,
+        nr.w, prev_m.z, prev_m.w, false, true, alb, 0.0,
+    );
 
     mega_gbuf[idx] = RestirSurface(
         wp4,
         nr,
-        vec4f(alb, metal),
-        vec4f(prev_m.x, prev_m.y, bitcast<f32>(0u), 0.0),
+        vec4f(alb, cls.aux_scalar),
+        vec4f(prev_m.x, prev_m.y, bitcast<f32>(0u), bitcast<f32>(cls.meta_u32)),
     );
 }
 
 // W12-WIRE-1 True Surface Albedo G-Buffer Pack: unpacks `indirect_gbuf` (`FMT_RGBA16UINT`,
-// `diffuse_tint` + `spec_weight`) + `canvas.motion` when Deferred G-Buffer is inactive.
+// `diffuse_tint` + `spec_weight` + `gi_ok`) + `canvas.motion` + real surface-class tags when Deferred G-Buffer is inactive.
 @compute @workgroup_size(8, 8, 1)
 fn mega_pack_gbuf_indirect(@builtin(global_invocation_id) gid: vec3u) {
     let w = mega_cam.dims_flags.x;
@@ -4089,7 +4288,7 @@ fn mega_pack_gbuf_indirect(@builtin(global_invocation_id) gid: vec3u) {
     if (gid.x >= w) || (gid.y >= h) {
         return;
     }
-    let idx = gid.y * w + gid.x;
+    let idx = (gid.y * w) + gid.x;
     let d_dims = max(vec2i(textureDimensions(mega_depth, 0)), vec2i(1));
     let px = clamp(vec2i(gid.xy), vec2i(0), d_dims - vec2i(1));
     let wp4 = mega_world_at(px, d_dims);
@@ -4105,29 +4304,40 @@ fn mega_pack_gbuf_indirect(@builtin(global_invocation_id) gid: vec3u) {
     let wp = wp4.xyz;
     let n_dims = max(vec2i(textureDimensions(mega_normal, 0)), vec2i(1));
     let n_px = clamp(vec2i(gid.xy), vec2i(0), n_dims - vec2i(1));
+    let p_flags = mega_cam.dims_flags.w;
 
     var alb = vec3f(0.65, 0.65, 0.65);
     var metal = 0.0;
+    var valid_ind = false;
+    var gi_ok = true;
+    var dt = alb;
+    var spec_l = 0.0;
     let g_dims = vec2i(textureDimensions(mega_indirect_gbuf, 0));
-    if (mega_cam.dims_flags.w != 0u) && (g_dims.x > 1 || g_dims.y > 1) {
+    if (((p_flags & MEGA_GBUF_FLAG_USE_ALBEDO) != 0u) && ((g_dims.x > 1) || (g_dims.y > 1))) {
         let g_px = clamp(vec2i(gid.xy), vec2i(0), g_dims - vec2i(1));
         let raw = textureLoad(mega_indirect_gbuf, g_px, 0);
-        if (raw.w & 0x8000u) != 0u {
-            let dt = mega_unpack_rgb11((raw.w >> 3u) & 2047u);
+        if ((raw.w & 0x8000u) != 0u) {
+            valid_ind = true;
+            gi_ok = (raw.w & 0x4000u) != 0u;
+            dt = mega_unpack_rgb11((raw.w >> 3u) & 2047u);
             let sw = mega_unpack_rgb11(((raw.z >> 8u) & 255u) | ((raw.w & 7u) << 8u));
-            let spec_l = max(sw.r, max(sw.g, sw.b));
+            spec_l = max(sw.r, max(sw.g, sw.b));
             metal = clamp((spec_l - 0.08) * 1.4, 0.0, 1.0);
             alb = clamp(mix(dt, max(dt, sw), metal), vec3f(0.01), vec3f(1.0));
         }
     }
     let prev_m = mega_compute_prev_uv(gid.xy, w, h, wp);
-    let nr = mega_decode_normal_rough(px, d_dims, wp, n_px, mega_cam.dims_flags.z, prev_m.z, metal);
+    let nr = mega_decode_normal_rough(px, d_dims, wp, n_px, mega_cam.dims_flags.z, prev_m.w, metal);
+    let cls = mega_classify_surface(
+        gid.xy, p_flags, alb, metal, 0.0, false,
+        nr.w, prev_m.z, prev_m.w, valid_ind, gi_ok, dt, spec_l,
+    );
 
     mega_gbuf[idx] = RestirSurface(
         wp4,
         nr,
-        vec4f(alb, metal),
-        vec4f(prev_m.x, prev_m.y, bitcast<f32>(0u), 0.0),
+        vec4f(alb, cls.aux_scalar),
+        vec4f(prev_m.x, prev_m.y, bitcast<f32>(0u), bitcast<f32>(cls.meta_u32)),
     );
 }
 "#
@@ -4444,6 +4654,8 @@ pub struct MegaLightsLiveStage {
     pub dummy_motion_view: pe_gpu_abi.ImageView
     pub dummy_depth_tex: pe_gpu_abi.Image
     pub dummy_depth_view: pe_gpu_abi.ImageView
+    pub dummy_class_mask_tex: pe_gpu_abi.Image
+    pub dummy_class_mask_view: pe_gpu_abi.ImageView
     pub resolved_radiance_tex: pe_gpu_abi.Image
     pub resolved_radiance_view: pe_gpu_abi.ImageView
     pub copy_bg: pe_gpu_abi.BindGroup
@@ -4465,13 +4677,19 @@ pub struct MegaLightsLiveStage {
     pub bound_normal_id: u32
     pub bound_albedo_id: u32
     pub bound_motion_id: u32
+    pub bound_mask_id: u32
     pub bound_ind_depth_id: u32
     pub bound_ind_normal_id: u32
     pub bound_ind_gbuf_id: u32
     pub bound_ind_motion_id: u32
+    pub bound_ind_mask_id: u32
     pub motion_view: Option<pe_gpu_abi.ImageView>
     pub deferred_normal_view: Option<pe_gpu_abi.ImageView>
     pub deferred_albedo_view: Option<pe_gpu_abi.ImageView>
+    pub deferred_extra_view: Option<pe_gpu_abi.ImageView>
+    pub surface_class_view: Option<pe_gpu_abi.ImageView>
+    pub surface_class_hint: u32
+    pub force_surface_class: bool
     pub normal_mode: u32
     pub use_albedo: bool
     pub svgf_realtime: bool
@@ -4546,6 +4764,9 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
     let (dummy_depth_tex, dummy_depth_view) = k.seen(.Rest, "megalights dummy depth", pe_gpu_abi.ImageDesc {
         width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
     }, pe_gpu_abi.VIEW_2D)?
+    let (dummy_class_mask_tex, dummy_class_mask_view) = k.seen(.Rest, "megalights dummy class mask", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_2D)?
     let rad_desc = pe_gpu_abi.ImageDesc {
         width: w, height: h
         format: pe_gpu_abi.FMT_RGBA16FLOAT
@@ -4587,15 +4808,18 @@ pub fn MegaLightsLiveStage.create_with_subgroups(
         svgf_hist_a, svgf_hist_b, svgf_ping_buf, svgf_pong_buf
         dummy_motion_tex, dummy_motion_view
         dummy_depth_tex, dummy_depth_view
+        dummy_class_mask_tex, dummy_class_mask_view
         resolved_radiance_tex, resolved_radiance_view, copy_bg
         svgf_at1_bg_0, svgf_at1_bg_1, svgf_at2_bg_0, svgf_at2_bg_1, svgf_at4_bg_0, svgf_at4_bg_1
         svgf_temp_bg_0: .None, svgf_temp_bg_1: .None
         svgf_bound_depth_id: 0u32, svgf_bound_motion_id: 0u32
         pack_bg_0: .None, pack_bg_1: .None
         pack_ind_bg_0: .None, pack_ind_bg_1: .None
-        bound_depth_id: 0u32, bound_normal_id: 0u32, bound_albedo_id: 0u32, bound_motion_id: 0u32
-        bound_ind_depth_id: 0u32, bound_ind_normal_id: 0u32, bound_ind_gbuf_id: 0u32, bound_ind_motion_id: 0u32
+        bound_depth_id: 0u32, bound_normal_id: 0u32, bound_albedo_id: 0u32, bound_motion_id: 0u32, bound_mask_id: 0u32
+        bound_ind_depth_id: 0u32, bound_ind_normal_id: 0u32, bound_ind_gbuf_id: 0u32, bound_ind_motion_id: 0u32, bound_ind_mask_id: 0u32
         motion_view: .None, deferred_normal_view: .None, deferred_albedo_view: .None
+        deferred_extra_view: .None, surface_class_view: .None
+        surface_class_hint: RESTIR_SURFACE_OPAQUE, force_surface_class: false
         normal_mode: 1u32, use_albedo: true, svgf_realtime: false, svgf_slot: 0u32
         slot: 0u32, last_written_slot: 0u32, frame_index: 0u32
         lamps_digest: 0u64, bvh_rebuilds: 0u32, occluder_count: 0u32
@@ -4701,19 +4925,33 @@ pub fn MegaLightsLiveStage.update_lights_and_emissive_cdf(
         RestirLightBvh.empty()
     }
     let reg_n = bvh.lights.len()
-    let em_lights = em_cdf.to_restir_lights()
-    let em_take = std.num.min<u64>(em_lights.len(), if cap_l > reg_n { cap_l - reg_n } else { 0u64 })
+    let cap_n = s.gpu.max_nodes.to_u64()
+    let rem_l = if cap_l > reg_n { cap_l - reg_n } else { 0u64 }
+    let em_fit = EmissiveMeshCdf.max_fit_triangles(rem_l, bvh.nodes.len(), cap_n)
+    let em_take = std.num.min<u64>(em_cdf.triangles.len(), em_fit)
+    let bvh_n = bvh.nodes.len().to_u32()
+
+    // Clamp & rebuild the Alias+CDF tables over the exact kept emissive triangle subset BEFORE packing
+    // GPU tail nodes so `restir_sample_emissive_{alias,cdf}` NEVER returns an out-of-range `lid >= screen_dims.z`!
     let all_lights = Vec.with_capacity<RestirLight>(reg_n + em_take)
     for i in 0u64..reg_n { all_lights.push(bvh.lights[i]) }
-    for i in 0u64..em_take { all_lights.push(em_lights[i]) }
-
-    let bvh_n = bvh.nodes.len().to_u32()
-    let tail = if em_take > 0u64 {
-        em_cdf.pack_gpu_tail_nodes(bvh_n, reg_n.to_u32(), bvh.total_flux)
-    } else {
+    let tail = if em_take == 0u64 {
         Vec.new<RestirLightNode>()
+    } else if em_take < em_cdf.triangles.len()
+        || em_cdf.alias_table.len() != em_cdf.triangles.len()
+        || em_cdf.cdf.len() != em_cdf.triangles.len()
+    {
+        let sub_cdf = em_cdf.clamped(em_take)
+        for i in 0u64..sub_cdf.triangles.len() {
+            all_lights.push(sub_cdf.triangles[i].to_restir_light())
+        }
+        sub_cdf.pack_gpu_tail_nodes(bvh_n, reg_n.to_u32(), bvh.total_flux)
+    } else {
+        for i in 0u64..em_take {
+            all_lights.push(em_cdf.triangles[i].to_restir_light())
+        }
+        em_cdf.pack_gpu_tail_nodes(bvh_n, reg_n.to_u32(), bvh.total_flux)
     }
-    let cap_n = s.gpu.max_nodes.to_u64()
     let total_n = std.num.min<u64>(bvh.nodes.len() + tail.len(), cap_n)
     let all_nodes = Vec.with_capacity<RestirLightNode>(total_n)
     for i in 0u64..std.num.min<u64>(bvh.nodes.len(), total_n) { all_nodes.push(bvh.nodes[i]) }
@@ -4749,6 +4987,41 @@ pub fn MegaLightsLiveStage.update_lights_and_emissive_cdf(
 /// Enables or disables the 4-pass Motion-Reprojected À-Trous SVGF denoiser on `MegaLightsLiveStage`.
 pub fn MegaLightsLiveStage.set_svgf_realtime(mut s: MegaLightsLiveStage, enabled: bool) {
     s.svgf_realtime = enabled
+}
+
+/// Binds an optional per-pixel `R32Uint`/`Rgba16Uint` surface-class mask (`SURFACE_OPAQUE`/`HAIR`/`FOLIAGE_TWOSIDED`/`TRANSLUCENT`).
+pub fn MegaLightsLiveStage.set_surface_class_mask(mut s: MegaLightsLiveStage, mask_view: Option<pe_gpu_abi.ImageView>) {
+    s.surface_class_view = mask_view
+}
+
+/// Binds an optional Deferred G-Buffer `gbuf_extra_view` (`FMT_RGBA16UINT`) for exact `DF_GBUF_CANOPY`/`ORGANIC`/`CLOTH` flags.
+pub fn MegaLightsLiveStage.set_deferred_extra_view(mut s: MegaLightsLiveStage, extra_view: Option<pe_gpu_abi.ImageView>) {
+    s.deferred_extra_view = extra_view
+}
+
+/// Sets an optional pass-level surface-class hint (`force = true` overrides automatic classification when mask is 0).
+pub fn MegaLightsLiveStage.set_surface_class_hint(mut s: MegaLightsLiveStage, surface_class: u32, force: bool) {
+    s.surface_class_hint = surface_class & 3u32
+    s.force_surface_class = force
+}
+
+priv fn MegaLightsLiveStage.active_class_mask_view(s: view MegaLightsLiveStage, use_deferred_extra: bool) -> (pe_gpu_abi.ImageView, u32) {
+    if s.surface_class_view is .Some(mv) {
+        return (mv, MEGA_GBUF_FLAG_HAS_CLASS_MASK)
+    }
+    if use_deferred_extra {
+        if s.deferred_extra_view is .Some(ev) {
+            return (ev, MEGA_GBUF_FLAG_DEFERRED_EXTRA)
+        }
+    }
+    (s.dummy_class_mask_view, 0u32)
+}
+
+priv fn MegaLightsLiveStage.pack_gbuf_flags(s: view MegaLightsLiveStage, use_albedo: bool, mask_flag: u32) -> u32 {
+    (if use_albedo { MEGA_GBUF_FLAG_USE_ALBEDO } else { 0u32 })
+        | ((s.surface_class_hint & 3u32) << MEGA_GBUF_FLAG_CLASS_SHIFT)
+        | (if s.force_surface_class { MEGA_GBUF_FLAG_FORCE_CLASS } else { 0u32 })
+        | mask_flag
 }
 
 priv fn MegaLightsLiveStage.patch_emissive_params(s: view MegaLightsLiveStage, mut params: RestirParamsGpu) {
@@ -4815,6 +5088,7 @@ priv fn MegaLightsLiveStage.sync_gbuf_views(
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     albedo_view: pe_gpu_abi.ImageView,
+    mask_view: pe_gpu_abi.ImageView,
 ) fails { pe_gpu_abi.AbiError } {
     let mview = s.motion_view ?? s.dummy_motion_view
     if s.pack_bg_0 is .Some(_)
@@ -4822,6 +5096,7 @@ priv fn MegaLightsLiveStage.sync_gbuf_views(
         && s.bound_normal_id == normal_view.id
         && s.bound_albedo_id == albedo_view.id
         && s.bound_motion_id == mview.id
+        && s.bound_mask_id == mask_view.id
     {
         return
     }
@@ -4830,12 +5105,12 @@ priv fn MegaLightsLiveStage.sync_gbuf_views(
     let bg0 = k.dev.create_bind_group(s.pack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, s.gbuf_info_buf), whole(1u32, s.prev_clip_buf),
         view(2u32, depth_view), view(3u32, normal_view), view(4u32, albedo_view),
-        whole(5u32, s.gpu.gbuf_a), view(7u32, mview),
+        whole(5u32, s.gpu.gbuf_a), view(7u32, mview), view(8u32, mask_view),
     ])?
     let bg1 = k.dev.create_bind_group(s.pack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, s.gbuf_info_buf), whole(1u32, s.prev_clip_buf),
         view(2u32, depth_view), view(3u32, normal_view), view(4u32, albedo_view),
-        whole(5u32, s.gpu.gbuf_b), view(7u32, mview),
+        whole(5u32, s.gpu.gbuf_b), view(7u32, mview), view(8u32, mask_view),
     ])?
     s.pack_bg_0 = .Some(bg0)
     s.pack_bg_1 = .Some(bg1)
@@ -4843,6 +5118,7 @@ priv fn MegaLightsLiveStage.sync_gbuf_views(
     s.bound_normal_id = normal_view.id
     s.bound_albedo_id = albedo_view.id
     s.bound_motion_id = mview.id
+    s.bound_mask_id = mask_view.id
     s.gbuf_rebinds += 1u32
     s.last_stats.gbuf_rebinds = s.gbuf_rebinds
 }
@@ -4853,6 +5129,7 @@ priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
     depth_view: pe_gpu_abi.ImageView,
     normal_view: pe_gpu_abi.ImageView,
     indirect_gbuf_view: pe_gpu_abi.ImageView,
+    mask_view: pe_gpu_abi.ImageView,
 ) fails { pe_gpu_abi.AbiError } {
     let mview = s.motion_view ?? s.dummy_motion_view
     if s.pack_ind_bg_0 is .Some(_)
@@ -4860,6 +5137,7 @@ priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
         && s.bound_ind_normal_id == normal_view.id
         && s.bound_ind_gbuf_id == indirect_gbuf_view.id
         && s.bound_ind_motion_id == mview.id
+        && s.bound_ind_mask_id == mask_view.id
     {
         return
     }
@@ -4868,12 +5146,12 @@ priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
     let bg0 = k.dev.create_bind_group(s.pack_indirect_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, s.gbuf_info_buf), whole(1u32, s.prev_clip_buf),
         view(2u32, depth_view), view(3u32, normal_view), view(6u32, indirect_gbuf_view),
-        whole(5u32, s.gpu.gbuf_a), view(7u32, mview),
+        whole(5u32, s.gpu.gbuf_a), view(7u32, mview), view(8u32, mask_view),
     ])?
     let bg1 = k.dev.create_bind_group(s.pack_indirect_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
         whole(0u32, s.gbuf_info_buf), whole(1u32, s.prev_clip_buf),
         view(2u32, depth_view), view(3u32, normal_view), view(6u32, indirect_gbuf_view),
-        whole(5u32, s.gpu.gbuf_b), view(7u32, mview),
+        whole(5u32, s.gpu.gbuf_b), view(7u32, mview), view(8u32, mask_view),
     ])?
     s.pack_ind_bg_0 = .Some(bg0)
     s.pack_ind_bg_1 = .Some(bg1)
@@ -4881,6 +5159,7 @@ priv fn MegaLightsLiveStage.sync_indirect_gbuf_views(
     s.bound_ind_normal_id = normal_view.id
     s.bound_ind_gbuf_id = indirect_gbuf_view.id
     s.bound_ind_motion_id = mview.id
+    s.bound_ind_mask_id = mask_view.id
     s.gbuf_rebinds += 1u32
     s.last_stats.gbuf_rebinds = s.gbuf_rebinds
 }
@@ -4984,7 +5263,8 @@ pub fn MegaLightsLiveStage.encode_passes(
     temporal_reset: bool = false,
     run_volumetric: bool = true,
 ) fails { pe_gpu_abi.AbiError } {
-    s.sync_gbuf_views(mut k, depth_view, normal_view, albedo_view)?
+    let (mask_view, mask_flag) = s.active_class_mask_view(s.normal_mode == 3u32)
+    s.sync_gbuf_views(mut k, depth_view, normal_view, albedo_view, mask_view)?
 
     let sight = camera.sight()
     let prev_sight = prev_camera.sight()
@@ -5003,10 +5283,11 @@ pub fn MegaLightsLiveStage.encode_passes(
     }
     s.patch_emissive_params(mut params)
     let cam_u = mega_camera_uniform(camera, sight)
+    let pack_flags = s.pack_gbuf_flags(s.use_albedo, mask_flag)
     let ginfo = MegaGbufInfoGpu {
         inv_clip: Mat4Gpu.from_mat4(sight.inverse)
         dims_flags: std.simd.u32x4.from_array([
-            s.gpu.width, s.gpu.height, s.normal_mode, if s.use_albedo { 1u32 } else { 0u32 },
+            s.gpu.width, s.gpu.height, s.normal_mode, pack_flags,
         ])
         eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
     }
@@ -5071,12 +5352,13 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
     run_volumetric: bool = true,
 ) fails { pe_gpu_abi.AbiError } {
     let use_deferred_gbuf = (s.deferred_normal_view is .Some(_)) && (s.deferred_albedo_view is .Some(_))
+    let (mask_view, mask_flag) = s.active_class_mask_view(use_deferred_gbuf)
     if use_deferred_gbuf {
         let dn = s.deferred_normal_view ?? normal_view
         let da = s.deferred_albedo_view ?? normal_view
-        s.sync_gbuf_views(mut k, depth_view, dn, da)?
+        s.sync_gbuf_views(mut k, depth_view, dn, da, mask_view)?
     } else {
-        s.sync_indirect_gbuf_views(mut k, depth_view, normal_view, indirect_gbuf_view)?
+        s.sync_indirect_gbuf_views(mut k, depth_view, normal_view, indirect_gbuf_view, mask_view)?
     }
 
     let sight = camera.sight()
@@ -5097,10 +5379,11 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
     s.patch_emissive_params(mut params)
     let cam_u = mega_camera_uniform(camera, sight)
     let eff_normal_mode = if use_deferred_gbuf { 3u32 } else { s.normal_mode }
+    let pack_flags = s.pack_gbuf_flags(s.use_albedo || use_deferred_gbuf, mask_flag)
     let ginfo = MegaGbufInfoGpu {
         inv_clip: Mat4Gpu.from_mat4(sight.inverse)
         dims_flags: std.simd.u32x4.from_array([
-            s.gpu.width, s.gpu.height, eff_normal_mode, if s.use_albedo || use_deferred_gbuf { 1u32 } else { 0u32 },
+            s.gpu.width, s.gpu.height, eff_normal_mode, pack_flags,
         ])
         eye_near: std.simd.f32x4.from_array([camera.eye.x, camera.eye.y, camera.eye.z, camera.near])
     }
@@ -5151,6 +5434,47 @@ pub fn MegaLightsLiveStage.encode_passes_indirect(
     s.has_prev_frame = true
     s.last_stats.frame_index = s.frame_index
     s.last_stats.volumetric_ran = run_volumetric
+}
+
+/// Evaluates MegaLights ReSTIR DI for post-hair / post-translucent overlays (Marschner Hair strands,
+/// two-sided backlit foliage, and Henyey-Greenstein translucent surfaces) using an explicit per-pixel
+/// `surface_class_mask_view` (or `default_class` hint when `surface_class_mask_view` is omitted).
+pub fn MegaLightsLiveStage.encode_post_hair_translucent_pass(
+    mut s: MegaLightsLiveStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    depth_view: pe_gpu_abi.ImageView,
+    normal_view: pe_gpu_abi.ImageView,
+    albedo_view: pe_gpu_abi.ImageView,
+    surface_class_mask_view: Option<pe_gpu_abi.ImageView>,
+    camera: Lens,
+    prev_camera: Lens,
+    default_class: u32 = RESTIR_SURFACE_HAIR,
+    temporal_reset: bool = false,
+) fails { pe_gpu_abi.AbiError } {
+    let prev_mask = s.surface_class_view
+    let prev_hint = s.surface_class_hint
+    let prev_force = s.force_surface_class
+    match surface_class_mask_view {
+        .Some(mv) => {
+            s.surface_class_view = .Some(mv)
+            s.surface_class_hint = default_class & 3u32
+            s.force_surface_class = false
+        }
+        .None => {
+            s.surface_class_view = .None
+            s.surface_class_hint = default_class & 3u32
+            s.force_surface_class = (default_class & 3u32) != RESTIR_SURFACE_OPAQUE
+        }
+    }
+    let res = try s.encode_passes(
+        mut k, mut enc, depth_view, normal_view, albedo_view,
+        camera, prev_camera, temporal_reset, false,
+    )
+    s.surface_class_view = prev_mask
+    s.surface_class_hint = prev_hint
+    s.force_surface_class = prev_force
+    if res is .Err(err) { fail err }
 }
 
 /// Alternate entry point accepting a pre-packed `[RestirSurface]` CPU G-buffer slice directly.
@@ -5229,6 +5553,7 @@ pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: Keeper) {
     k.release(.Rest, s.resolved_radiance_tex)
     k.release(.Rest, s.dummy_motion_tex)
     k.release(.Rest, s.dummy_depth_tex)
+    k.release(.Rest, s.dummy_class_mask_tex)
     k.release_buffer(.Rest, s.gbuf_info_buf)
     k.release_buffer(.Rest, s.prev_clip_buf)
     k.release_buffer(.Rest, s.copy_dims_buf)
@@ -5251,6 +5576,7 @@ pub fn MegaLightsLiveStage.give_back(s: MegaLightsLiveStage, mut k: Keeper) {
     leases.push(s.svgf_final_pipe.lease)
     leases.push(s.dummy_motion_view.lease)
     leases.push(s.dummy_depth_view.lease)
+    leases.push(s.dummy_class_mask_view.lease)
     leases.push(s.resolved_radiance_view.lease)
     leases.push(s.copy_bg.lease)
     leases.push(s.svgf_at1_bg_0.lease)
@@ -5382,4 +5708,82 @@ test "W13-5: EmissiveMeshCdf O(1) Alias/CDF + Full Surface Coverage (Hair/Foliag
     // Cross-class similarity must strictly reject mixing Hair / Foliage / Translucent / Opaque!
     assert !restir_geo_similar_cpu(s_op, s_fg, 0.5f32, 0.5f32)
     assert !restir_geo_similar_cpu(s_hr, s_tr, 0.5f32, 0.5f32)
+}
+
+test "W13B-4: EmissiveMeshCdf cap_l=4096 overflow clamp (reg_n=4090, em_n=32 -> 6 tris, all lid < 4096) & live surface-class packers" {
+    // 1. Live G-buffer packer WGSL audit: real surface-class tagging in BOTH deferred & indirect packers!
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "fn mega_classify_surface(") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_HAIR") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_FOLIAGE_TWOSIDED") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "RESTIR_SURFACE_TRANSLUCENT") is .None)
+    assert !(place(WGSL_MEGALIGHTS_GBUF_PACK, "bitcast<f32>(cls.meta_u32)") is .None)
+    assert find_wgsl_hidden_builtins(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert find_wgsl_unclear_operators(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+    assert find_wgsl_lost_stores(WGSL_MEGALIGHTS_GBUF_PACK).is_empty()
+
+    // 2. EmissiveMeshCdf overflow clamp: reg_n = 4090, em_n = 32, cap_l = 4096 -> clamps cleanly to 6 tris!
+    let cap_l = 4096u32
+    let reg_n = 4090u32
+    let em_n = 32u32
+    let reg_lights = Vec.with_capacity<RestirLight>(reg_n.to_u64())
+    for i in 0u32..reg_n {
+        let fx = (i & 63u32).to_f32() * 0.5f32 - 16.0f32
+        let fz = ((i >> 6u32) & 63u32).to_f32() * 0.5f32 - 16.0f32
+        reg_lights.push(RestirLight.point(pe_math.vec3(fx, 3.0f32, fz), 12.0f32, pe_math.vec3(1.0f32, 0.9f32, 0.8f32), false))
+    }
+    let em_cdf = EmissiveMeshCdf.new()
+    for ti in 0u32..em_n {
+        let x0 = ti.to_f32() * 0.5f32
+        let power_boost = (ti + 1u32).to_f32() * 2.0f32
+        em_cdf.push_triangle(
+            pe_math.vec3(x0, 2.5f32, 0.0f32),
+            pe_math.vec3(x0 + 0.4f32, 2.5f32, 0.0f32),
+            pe_math.vec3(x0 + 0.2f32, 2.5f32, 0.4f32),
+            pe_math.vec3(power_boost, power_boost * 0.5f32, 1.0f32),
+            20.0f32,
+            AREA_FLAG_TWO_SIDED | AREA_FLAG_CASTS_SHADOW,
+        )
+    }
+    em_cdf.build()
+    assert em_cdf.triangles.len() == 32u64
+
+    // Direct clamped CDF verification: 6 triangles kept, every Alias + CDF sample lid < 4096!
+    let rem = (cap_l - reg_n).to_u64()
+    assert rem == 6u64
+    let sub = em_cdf.clamped(rem)
+    assert sub.triangles.len() == 6u64
+    assert sub.alias_table.len() == 6u64
+    assert sub.cdf.len() == 6u64
+    assert std.f32.abs(sub.cdf[5u64] - 1.0f32) < 1.0e-5f32
+    let tail = sub.pack_gpu_tail_nodes(2048u32, reg_n, 100.0f32)
+    assert !tail.is_empty()
+    let hdr_meta = restir_u4(tail[0u64].children_meta)
+    assert hdr_meta[0u64] == RESTIR_EMISSIVE_CDF_MAGIC
+    assert hdr_meta[1u64] == 6u32
+    assert hdr_meta[2u64] == reg_n
+    let rng = 0x1337_beefu32
+    for _ in 0u32..4096u32 {
+        let u1 = restir_next_f32(mut rng)
+        let u2 = restir_next_f32(mut rng)
+        let (ia, pmf_a) = sub.sample_alias(u1, u2)
+        let (ic, pmf_c) = sub.sample_cdf(u1)
+        assert ia < 6u32 && (reg_n + ia) < cap_l && pmf_a > 0.0f32
+        assert ic < 6u32 && (reg_n + ic) < cap_l && pmf_c > 0.0f32
+    }
+
+    // Live MegaLightsLiveStage.update_lights_and_emissive_cdf verification with cap_l = 4096 & 0 leaks!
+    let k = Keeper.new(32u32, 16u32, 256u64 << 20u64)
+    let live0 = k.dev.leases.live_count()
+    let stage = MegaLightsLiveStage.create_with_subgroups(mut k, 32u32, 16u32, false, RestirDiConfig.default(), cap_l, 64u32, [8u32, 8u32, 8u32])?
+    stage.update_lights_and_emissive_cdf(mut k, reg_lights.view_of(), em_cdf, 1u32)?
+    assert stage.emissive_cdf_active
+    assert stage.emissive_total_lights == 4096u32
+    assert stage.stats().light_count == 4090u32
+    assert stage.stats().extra_light_count == 6u32
+    assert stage.stats().total_light_count == 4096u32
+    stage.give_back(mut k)
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.live_count() == live0
+    assert k.total() == 0u64
 }

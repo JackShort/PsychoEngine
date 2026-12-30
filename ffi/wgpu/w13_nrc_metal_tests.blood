@@ -897,3 +897,386 @@ test "W13-NRC-METAL-3: CPU/Metal exact parity, quick-adapt lighting-flip recover
         )
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 4 (W13B-4): NRC Dimming Decay (Zero `max()` Ratchet), Primary/Secondary
+// Consistency + Analytical Lamps & Outdoor Sky, and ReSTIR PT Energy Bounds
+// ---------------------------------------------------------------------------
+
+priv fn w13_6_build_cornell_scaled(
+    width: u32,
+    height: u32,
+    emit_scale: f32,
+    open_ceiling: bool,
+) -> (pe_render.GiPtBvh, Vec<pe_render.GiPtSurfaceGpu>, pe_math.Vec3) {
+    let mats: [pe_render.GiPtMaterialGpu; 6] = [
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.78f32, 0.78f32, 0.78f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.90f32, 0.10f32, 0.08f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.10f32, 0.88f32, 0.14f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(pe_math.vec3(0.82f32, 0.78f32, 0.70f32), 0.85f32, pe_math.Vec3.zero(), 0.0f32),
+        pe_render.GiPtMaterialGpu.new(
+            pe_math.vec3(0.95f32, 0.95f32, 0.95f32), 0.85f32,
+            pe_math.vec3(24.0f32 * emit_scale, 23.0f32 * emit_scale, 21.0f32 * emit_scale), 0.0f32,
+        ),
+    ]
+    let tris = Vec.with_capacity<pe_render.GiPtTriangleGpu>(16u64)
+    // Floor
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(-2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 0.0f32, 2.0f32), 0u32, false))
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 0.0f32, -2.0f32), 0u32, false))
+    // Ceiling (omitted when open_ceiling == true for sky-lit scenes!)
+    if !open_ceiling {
+        tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 3.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), 1u32, false))
+        tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 3.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), pe_math.vec3(-2.0f32, 3.0f32, 2.0f32), 1u32, false))
+    }
+    // Red Left Wall
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(-2.0f32, 3.0f32, -2.0f32), pe_math.vec3(-2.0f32, 3.0f32, 2.0f32), 2u32, false))
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(-2.0f32, 3.0f32, 2.0f32), pe_math.vec3(-2.0f32, 0.0f32, 2.0f32), 2u32, false))
+    // Green Right Wall
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), 3u32, false))
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), pe_math.vec3(2.0f32, 3.0f32, -2.0f32), 3u32, false))
+    // Back Wall
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, -2.0f32), 4u32, false))
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, -2.0f32), pe_math.vec3(2.0f32, 3.0f32, -2.0f32), pe_math.vec3(-2.0f32, 3.0f32, -2.0f32), 4u32, false))
+    // Front Wall
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, 2.0f32), pe_math.vec3(-2.0f32, 3.0f32, 2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), 1u32, false))
+    tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-2.0f32, 0.0f32, 2.0f32), pe_math.vec3(2.0f32, 3.0f32, 2.0f32), pe_math.vec3(2.0f32, 0.0f32, 2.0f32), 1u32, false))
+    // Overhead Emissive Panel (only when closed ceiling & positive emit_scale!)
+    if !open_ceiling && emit_scale > 0.0f32 {
+        tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-0.95f32, 2.98f32, -0.95f32), pe_math.vec3(0.95f32, 2.98f32, -0.95f32), pe_math.vec3(0.95f32, 2.98f32, 0.95f32), 5u32, false))
+        tris.push(pe_render.GiPtTriangleGpu.new(pe_math.vec3(-0.95f32, 2.98f32, -0.95f32), pe_math.vec3(0.95f32, 2.98f32, 0.95f32), pe_math.vec3(-0.95f32, 2.98f32, 0.95f32), 5u32, false))
+    }
+
+    let bvh = pe_render.GiPtBvh.build(tris.view_of(), mats)
+    let eye = pe_math.vec3(0.0f32, 2.2f32, 1.9f32)
+    let gbuf = Vec.with_capacity<pe_render.GiPtSurfaceGpu>((width * height).to_u64())
+    for py in 0u32..height {
+        let fv = (py.to_f32() + 0.5f32) / height.to_f32()
+        let wz = -1.75f32 + fv * 3.5f32
+        for px in 0u32..width {
+            let fu = (px.to_f32() + 0.5f32) / width.to_f32()
+            let wx = -1.85f32 + fu * 3.7f32
+            let pos = pe_math.vec3(wx, 0.0f32, wz)
+            let depth = pos.sub(eye).length()
+            gbuf.push(pe_render.GiPtSurfaceGpu.new(
+                pos, depth, pe_math.Vec3.unit_y(), 0.85f32,
+                pe_math.vec3(0.82f32, 0.82f32, 0.82f32), 0.0f32, fu, fv, 1u32, 0u32,
+            ))
+        }
+    }
+    (move bvh, move gbuf, eye)
+}
+
+priv fn w13_6_mean_rgb_luma(pix: [[f32; 4]]) -> (f64, f64, f64, f64, u64) {
+    let sr = 0.0f64; let sg = 0.0f64; let sb = 0.0f64
+    let bad = 0u64
+    for i in 0u64..pix.len() {
+        let p = pix[i]
+        for c in 0u64..3u64 {
+            if !std.f32.is_finite(p[c]) || p[c] < -1.0e-5f32 { bad += 1u64 }
+        }
+        sr += p[0u64].to_f64()
+        sg += p[1u64].to_f64()
+        sb += p[2u64].to_f64()
+    }
+    let nf = std.num.max<u64>(pix.len(), 1u64).to_f64()
+    let r = sr / nf; let g = sg / nf; let b = sb / nf
+    (r, g, b, 0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b, bad)
+}
+
+test "W13-NRC-METAL-4: Dimming 100%->10% decays cleanly (no ratchet), primary/secondary consistency + lamps/sky, and ReSTIR PT energy bounds" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let ctx = w13_6_open_metal_ctx()
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let (w, h) = (64u32, 32u32)
+        let n_px = (w * h).to_u64()
+        let rad_bytes = n_px * 16u64
+        let k = pe_render.Keeper.new(w, h, 512u64 << 20u64)
+
+        let (bvh_100, gbuf, eye) = w13_6_build_cornell_scaled(w, h, 1.0f32, false)
+        let (bvh_10, _, _) = w13_6_build_cornell_scaled(w, h, 0.1f32, false)
+        let (bvh_dark, _, _) = w13_6_build_cornell_scaled(w, h, 0.0f32, false)
+        let (bvh_sky, _, _) = w13_6_build_cornell_scaled(w, h, 0.0f32, true)
+
+        let gi_pipes = pe_render.RestirGiPipelines.new(mut k.dev)?
+        let gi_res = pe_render.RestirGiGpuResources.new(
+            mut k, gi_pipes, w, h,
+            bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
+        )?
+        let bridge = pe_render.RestirGiPtLiveBridge.create(mut k, w, h)?
+        let nrc_cfg = pe_render.NrcConfig {
+            world_min: [-2.2f32, -0.2f32, -2.2f32]
+            world_max: [2.2f32, 3.2f32, 2.2f32]
+            learning_rate: 0.018f32
+            quick_adapt_lr: 0.032f32
+            ema_decay: 0.80f32
+            max_train_records: 2048u32
+            train_steps_per_frame: 2u32
+            quick_adapt_frames: 4u32
+            use_relative_l2: true
+            ..pe_render.NrcConfig {}
+        }
+        bridge.enable_nrc(mut k, nrc_cfg)?
+        let stg_rad = k.buffer(.Rest, "w13b4 stg rad", rad_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+
+        let gi_cfg = pe_render.RestirGiPtConfig {
+            m_max: pe_render.RESTIR_GI_MAX_M
+            spatial_neighbors: 4u32
+            spatial_radius_px: 5.0f32
+            max_bounces: 1u32
+            vis_check_spatial: true
+        }
+        let sun = pe_math.Vec3.unit_y()
+
+        // ===================================================================
+        // Part A: Lighting Dimming (100% -> 10% WITHOUT resetting weights!)
+        // Proves unbiased Bellman self-bootstrapping decays cleanly downward
+        // (zero `max(tail_l, boot_l)` positive-bias ratchet lock!).
+        // ===================================================================
+        gi_res.upload_scene(mut k.dev, bvh_100)?
+        for fi in 0u32..16u32 {
+            let slot = fi & 1u32
+            let p = pe_render.gipt_make_params(
+                w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
+                eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
+            )
+            gi_res.upload_frame(mut k.dev, p, gbuf.view_of(), slot)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            gi_res.record_passes(gi_pipes, mut enc, slot)
+            bridge.encode_nrc_gi_step(mut k, mut enc, gi_res, slot)?
+            if fi == 15u32 {
+                let .Some(ib) = bridge.nrc_infer_buffer() else { assert false; return }
+                enc.copy_buffer_to_buffer(ib, 0u32, stg_rad, 0u32, rad_bytes.to_u32())
+                enc.request_readback(0x4340u32, stg_rad, 0u32, rad_bytes.to_u32())
+            }
+            let f = k.submit(enc)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_dim100_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let pix_100 = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4340u32, rad_bytes).view_of())
+        let (_, _, _, luma_100, bad_100) = w13_6_mean_rgb_luma(pix_100.view_of())
+        assert bad_100 == 0u64 && luma_100 > 0.25f64
+
+        // Dim ceiling emitter from 100% -> 10% WITHOUT calling reset_nrc!
+        gi_res.upload_scene(mut k.dev, bvh_10)?
+        for fi in 16u32..48u32 {
+            let slot = fi & 1u32
+            let p = pe_render.gipt_make_params(
+                w, h, bvh_10.tris.len().to_u32(), bvh_10.nodes.len().to_u32(), bvh_10.materials.len().to_u32(),
+                eye, sun, 0.0f32, gi_cfg, fi, false, 1u32, 0u32,
+            )
+            gi_res.upload_frame(mut k.dev, p, gbuf.view_of(), slot)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            gi_res.record_passes(gi_pipes, mut enc, slot)
+            bridge.encode_nrc_gi_step(mut k, mut enc, gi_res, slot)?
+            if fi == 47u32 {
+                let .Some(ib) = bridge.nrc_infer_buffer() else { assert false; return }
+                enc.copy_buffer_to_buffer(ib, 0u32, stg_rad, 0u32, rad_bytes.to_u32())
+                enc.request_readback(0x4341u32, stg_rad, 0u32, rad_bytes.to_u32())
+            }
+            let f = k.submit(enc)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_dim10_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let pix_10 = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4341u32, rad_bytes).view_of())
+        let (_, _, _, luma_10, bad_10) = w13_6_mean_rgb_luma(pix_10.view_of())
+        assert bad_10 == 0u64
+        assert luma_10 < luma_100 * 0.35f64 && luma_10 > 0.01f64
+
+        // ===================================================================
+        // Part B1: Analytical `Picture.lamps` Lamp-Only Room (0 emitters, 0 sun)
+        // + Primary/Secondary Hit Radiance Consistency!
+        // ===================================================================
+        gi_res.upload_scene(mut k.dev, bvh_dark)?
+        bridge.reset_nrc(mut k)?
+        let lamp = pe_render.RestirLight.point(
+            pe_math.vec3(0.0f32, 2.55f32, 0.0f32), 14.0f32,
+            pe_math.vec3(45.0f32, 42.0f32, 36.0f32), true,
+        )
+        bridge.update_nrc_lights(mut k, [lamp])?
+        for fi in 0u32..18u32 {
+            let slot = fi & 1u32
+            let p = pe_render.gipt_make_params(
+                w, h, bvh_dark.tris.len().to_u32(), bvh_dark.nodes.len().to_u32(), bvh_dark.materials.len().to_u32(),
+                eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
+            )
+            gi_res.upload_frame(mut k.dev, p, gbuf.view_of(), slot)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            gi_res.record_passes(gi_pipes, mut enc, slot)
+            bridge.encode_nrc_gi_step(mut k, mut enc, gi_res, slot)?
+            let f = k.submit(enc)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_lamp_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+
+        // Probe NRC directly at 32 primary floor points (camera-visible) AND 32 secondary back-wall points!
+        // Both are directly illuminated by the analytical overhead lamp; proves primary hits are NOT
+        // dragged down by conflicting indirect-only `xv` training targets!
+        let n_probe = 64u32
+        let probes = Vec.with_capacity<pe_render.NrcQueryGpu>(n_probe.to_u64())
+        for i in 0u32..32u32 {
+            let fx = -0.9f32 + (i % 8u32).to_f32() * 0.25f32
+            let fz = -0.6f32 + (i / 8u32).to_f32() * 0.40f32
+            let pos = pe_math.vec3(fx, 0.01f32, fz)
+            let wo = eye.sub(pos).normalize()
+            probes.push(pe_render.NrcQueryGpu.new(pos, pe_math.Vec3.unit_y(), wo, 0.85f32, pe_math.vec3(0.82f32, 0.82f32, 0.82f32)))
+        }
+        for i in 0u32..32u32 {
+            let fx = -0.9f32 + (i % 8u32).to_f32() * 0.25f32
+            let fy = 0.8f32 + (i / 8u32).to_f32() * 0.45f32
+            let pos = pe_math.vec3(fx, fy, -1.98f32)
+            let wo = pe_math.vec3(0.0f32, 0.0f32, 1.0f32)
+            probes.push(pe_render.NrcQueryGpu.new(pos, pe_math.vec3(0.0f32, 0.0f32, 1.0f32), wo, 0.85f32, pe_math.vec3(0.82f32, 0.78f32, 0.70f32)))
+        }
+        let pq_bytes = n_probe.to_u64() * std.GpuLayout.gpu_size<pe_render.NrcQueryGpu>()
+        let po_bytes = n_probe.to_u64() * 16u64
+        let pq_buf = k.buffer(.Rest, "w13b4 probe q", pq_bytes, gpu.BUF_STORAGE)?
+        let po_buf = k.buffer(.Rest, "w13b4 probe out", po_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        let ps_buf = k.buffer(.Rest, "w13b4 probe stg", po_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+        let pqb = std.pod.slice_to_bytes<pe_render.NrcQueryGpu>(probes.view_of())
+        k.dev.queue_write_buffer(pq_buf, 0u32, pqb.view_of())?
+
+        if std.mem.replace(mut bridge.nrc, Option<pe_render.NeuralRadianceCacheStage>.None) is .Some(st_in) {
+            let st = move st_in
+            let enc_pr = pe_gpu_abi.CommandEncoder.new()
+            let ir = try st.record_infer_batch(mut k, mut enc_pr, pq_buf, po_buf, n_probe)
+            bridge.nrc = .Some(move st)
+            if ir is .Err(err) { fail err }
+            enc_pr.copy_buffer_to_buffer(po_buf, 0u32, ps_buf, 0u32, po_bytes.to_u32())
+            enc_pr.request_readback(0x4342u32, ps_buf, 0u32, po_bytes.to_u32())
+            let f_pr = k.submit(enc_pr)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_lamp_probe")
+            assert k.dev.complete_fence(f_pr)
+        } else {
+            assert false
+            return
+        }
+        let probe_pix = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4342u32, po_bytes).view_of())
+        let (_, _, _, lamp_floor_luma, bad_pf) = w13_6_mean_rgb_luma(probe_pix.view_of()[0u64..32u64])
+        let (_, _, _, lamp_wall_luma, bad_pw) = w13_6_mean_rgb_luma(probe_pix.view_of()[32u64..64u64])
+        assert bad_pf == 0u64 && bad_pw == 0u64
+        // Floor directly beneath overhead lamp (d=2.54m) receives strong consistent total L_o > wall!
+        assert lamp_floor_luma > 0.35f64 && lamp_wall_luma > 0.15f64
+        assert lamp_floor_luma > lamp_wall_luma * 0.70f64
+
+        // ===================================================================
+        // Part B2: Outdoor Sky-Only Open-Ceiling Room (`sky_col`, 0 emitters, 0 lamps, 0 sun)
+        // ===================================================================
+        gi_res.upload_scene(mut k.dev, bvh_sky)?
+        bridge.update_nrc_lights(mut k, [])?
+        bridge.set_nrc_sky_color(pe_math.vec3(1.2f32, 1.8f32, 3.0f32))
+        bridge.reset_nrc(mut k)?
+        for fi in 0u32..14u32 {
+            let slot = fi & 1u32
+            let p = pe_render.gipt_make_params(
+                w, h, bvh_sky.tris.len().to_u32(), bvh_sky.nodes.len().to_u32(), bvh_sky.materials.len().to_u32(),
+                eye, sun, 0.0f32, gi_cfg, fi, fi == 0u32, 1u32, 0u32,
+            )
+            gi_res.upload_frame(mut k.dev, p, gbuf.view_of(), slot)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            gi_res.record_passes(gi_pipes, mut enc, slot)
+            bridge.encode_nrc_gi_step(mut k, mut enc, gi_res, slot)?
+            if fi == 13u32 {
+                let .Some(ib) = bridge.nrc_infer_buffer() else { assert false; return }
+                enc.copy_buffer_to_buffer(ib, 0u32, stg_rad, 0u32, rad_bytes.to_u32())
+                enc.request_readback(0x4343u32, stg_rad, 0u32, rad_bytes.to_u32())
+            }
+            let f = k.submit(enc)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_sky_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let sky_pix = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4343u32, rad_bytes).view_of())
+        let (sky_r, _, sky_b, sky_luma, bad_sky) = w13_6_mean_rgb_luma(sky_pix.view_of())
+        assert bad_sky == 0u64 && sky_luma > 0.10f64 && sky_b > sky_r
+
+        // ===================================================================
+        // Part C: ReSTIR PT (`max_bounces = 3`) + NRC Energy Conservation!
+        // Proves zero bounce 2 & 3 double-counting blowup against 64-SPP 6-bounce GT!
+        // ===================================================================
+        bridge.clear_nrc_sky_color()
+        bridge.reset_nrc(mut k)?
+        let pt_pipes = pe_render.RestirPtPipelines.new(mut k.dev)?
+        let pt_res = pe_render.RestirPtGpuResources.new(
+            mut k, pt_pipes, w, h,
+            bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
+        )?
+        pt_res.upload_scene(mut k.dev, bvh_100)?
+
+        // 1. 64-SPP 6-bounce ground-truth reference (`restir_pt_reference`)
+        let pt_gt_cfg = pe_render.RestirGiPtConfig { max_bounces: 6u32, ..pe_render.RestirGiPtConfig {} }
+        let p_gt = pe_render.gipt_make_params(
+            w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
+            eye, sun, 0.0f32, pt_gt_cfg, 0u32, true, 64u32, 0u32,
+        )
+        pt_res.upload_frame(mut k.dev, p_gt, gbuf.view_of(), 0u32)?
+        let enc_gt = pe_gpu_abi.CommandEncoder.new()
+        pt_res.record_reference(pt_pipes, mut enc_gt, 0u32)
+        enc_gt.copy_buffer_to_buffer(pt_res.radiance_buf, 0u32, stg_rad, 0u32, rad_bytes.to_u32())
+        enc_gt.request_readback(0x4344u32, stg_rad, 0u32, rad_bytes.to_u32())
+        let f_gt = k.submit(enc_gt)?
+        w13_6_send_checked(ctx, mut k.dev, "w13b4_pt_gt6b")
+        assert k.dev.complete_fence(f_gt)
+        let gt_pix = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4344u32, rad_bytes).view_of())
+        let (_, _, _, luma_gt_6b, bad_gt) = w13_6_mean_rgb_luma(gt_pix.view_of())
+        assert bad_gt == 0u64 && luma_gt_6b > 0.5f64
+
+        // 2. 16 frames of ReSTIR PT (`max_bounces = 3`) + NRC (`encode_nrc_pt_step`)
+        // Read back BOTH 3-bounce `pt_res.radiance_buf` AND combined `bridge.nrc_radiance_buffer()`!
+        let pt_3b_cfg = pe_render.RestirGiPtConfig { max_bounces: 3u32, ..pe_render.RestirGiPtConfig {} }
+        let stg_pt_base = k.buffer(.Rest, "w13b4 stg pt base", rad_bytes, gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)?
+        for fi in 0u32..16u32 {
+            let slot = fi & 1u32
+            let p_pt = pe_render.gipt_make_params(
+                w, h, bvh_100.tris.len().to_u32(), bvh_100.nodes.len().to_u32(), bvh_100.materials.len().to_u32(),
+                eye, sun, 0.0f32, pt_3b_cfg, fi, fi == 0u32, 1u32, 0u32,
+            )
+            pt_res.upload_frame(mut k.dev, p_pt, gbuf.view_of(), slot)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            pt_res.record_passes(pt_pipes, mut enc, slot)
+            bridge.encode_nrc_pt_step(mut k, mut enc, pt_res, slot)?
+            if fi == 15u32 {
+                let .Some(cb) = bridge.nrc_radiance_buffer() else { assert false; return }
+                enc.copy_buffer_to_buffer(pt_res.radiance_buf, 0u32, stg_pt_base, 0u32, rad_bytes.to_u32())
+                enc.request_readback(0x4345u32, stg_pt_base, 0u32, rad_bytes.to_u32())
+                enc.copy_buffer_to_buffer(cb, 0u32, stg_rad, 0u32, rad_bytes.to_u32())
+                enc.request_readback(0x4346u32, stg_rad, 0u32, rad_bytes.to_u32())
+            }
+            let f = k.submit(enc)?
+            w13_6_send_checked(ctx, mut k.dev, "w13b4_pt_nrc_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let pt3_pix = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4345u32, rad_bytes).view_of())
+        let ptnrc_pix = w13_6_bytes_to_vec4f(w13_6_wait_readback_bytes(ctx, 0x4346u32, rad_bytes).view_of())
+        let (_, _, _, luma_pt_3b, bad_pt3) = w13_6_mean_rgb_luma(pt3_pix.view_of())
+        let (_, _, _, luma_pt_nrc, bad_ptnrc) = w13_6_mean_rgb_luma(ptnrc_pix.view_of())
+        assert bad_pt3 == 0u64 && bad_ptnrc == 0u64
+        // Energy stays tightly bounded near 6-bounce GT (zero bounce 2 & 3 double-counting blowup!)
+        assert luma_pt_nrc >= luma_pt_3b * 0.95f64
+        assert luma_pt_nrc < luma_gt_6b * 1.30f64
+
+        w13_6_append_report(
+            "[W13-NRC-METAL-4 DIM+LAMPS+SKY+PT_ENERGY] dim(100%=${w13_6_fmt4(luma_100)}->10%=${w13_6_fmt4(luma_10)},ratio=${w13_6_fmt2(luma_10 / luma_100)}) | lamp_only(floor=${w13_6_fmt4(lamp_floor_luma)},wall=${w13_6_fmt4(lamp_wall_luma)}) | sky_only(luma=${w13_6_fmt4(sky_luma)},r=${w13_6_fmt2(sky_r)},b=${w13_6_fmt2(sky_b)}) | PT_energy(gt6b=${w13_6_fmt4(luma_gt_6b)},pt3b=${w13_6_fmt4(luma_pt_3b)},pt3b+nrc=${w13_6_fmt4(luma_pt_nrc)},ratio_gt=${w13_6_fmt2(luma_pt_nrc / luma_gt_6b)}) | val_errs=0 leaked=0",
+        )
+
+        // Full 0-leak teardown!
+        k.release_buffer(.Rest, stg_rad)
+        k.release_buffer(.Rest, stg_pt_base)
+        k.release_buffer(.Rest, pq_buf)
+        k.release_buffer(.Rest, po_buf)
+        k.release_buffer(.Rest, ps_buf)
+        pt_res.leave(mut k)
+        pt_pipes.leave(mut k)
+        gi_res.leave(mut k)
+        gi_pipes.leave(mut k)
+        bridge.give_back(mut k)
+        let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w13_6_send_checked(ctx, mut k.dev, "w13b4_leave")
+        assert k.dev.complete_fence(f_end)
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+        assert k.total() == 0u64
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+    }
+}

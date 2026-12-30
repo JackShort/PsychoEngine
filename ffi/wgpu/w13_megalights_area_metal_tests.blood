@@ -700,3 +700,336 @@ test "W13-5-METAL-3: MegaLights Full Surface Coverage (Hair Marschner, Backlit F
         }
     }
 }
+
+// ===========================================================================
+// TEST 4 (W13B-4): Live MegaLights G-Buffer Packers (`mega_pack_gbuf` Deferred
+//         + `encode_post_hair_translucent_pass` + `mega_pack_gbuf_indirect`
+//         Forward Indirect) Surface-Class Tags & `em_cdf` cap_l=4096 Clamp!
+// ===========================================================================
+
+priv fn w13_5_f32_to_f16(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    let sign = (bits >> 16u32) & 0x8000u32
+    let exp = ((bits >> 23u32) & 0xffu32).to_i32() - 127i32
+    let mant = bits & 0x007f_ffffu32
+    if exp > 15i32 { return sign | 0x7c00u32 }
+    if exp < -14i32 { return sign }
+    sign | (((exp + 15i32).to_u32() & 0x1fu32) << 10u32) | ((mant >> 13u32) & 0x03ffu32)
+}
+
+priv fn w13_5_write_u16_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+}
+
+priv fn w13_5_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn w13_5_write_rgba16f(mut buf: Vec<u8>, px_idx: u64, r: f32, g: f32, b: f32, a: f32) {
+    let off = px_idx * 8u64
+    w13_5_write_u16_le(mut buf, off, w13_5_f32_to_f16(r))
+    w13_5_write_u16_le(mut buf, off + 2u64, w13_5_f32_to_f16(g))
+    w13_5_write_u16_le(mut buf, off + 4u64, w13_5_f32_to_f16(b))
+    w13_5_write_u16_le(mut buf, off + 6u64, w13_5_f32_to_f16(a))
+}
+
+priv fn w13_5_pack_rgb11(r: f32, g: f32, b: f32) -> u32 {
+    let rq = (pe_math.f32_clamp(std.f32.sqrt(pe_math.f32_max(r, 0.0f32)), 0.0f32, 1.0f32) * 15.0f32 + 0.5f32).to_u32() & 15u32
+    let gq = (pe_math.f32_clamp(std.f32.sqrt(pe_math.f32_max(g, 0.0f32)), 0.0f32, 1.0f32) * 15.0f32 + 0.5f32).to_u32() & 15u32
+    let bq = (pe_math.f32_clamp(std.f32.sqrt(pe_math.f32_max(b, 0.0f32)), 0.0f32, 1.0f32) * 7.0f32 + 0.5f32).to_u32() & 7u32
+    rq | (gq << 4u32) | (bq << 8u32)
+}
+
+priv fn w13_5_write_indirect_gbuf_px(mut buf: Vec<u8>, px_idx: u64, gi_ok: bool, dt: pe_math.Vec3, sw: pe_math.Vec3) {
+    let dt11 = w13_5_pack_rgb11(dt.x, dt.y, dt.z)
+    let sw11 = w13_5_pack_rgb11(sw.x, sw.y, sw.z)
+    let w_val = 0x8000u32 | (if gi_ok { 0x4000u32 } else { 0u32 }) | ((dt11 & 2047u32) << 3u32) | ((sw11 >> 8u32) & 7u32)
+    let z_val = (sw11 & 255u32) << 8u32
+    let off = px_idx * 8u64
+    w13_5_write_u16_le(mut buf, off, 0u32)
+    w13_5_write_u16_le(mut buf, off + 2u64, 0u32)
+    w13_5_write_u16_le(mut buf, off + 4u64, z_val)
+    w13_5_write_u16_le(mut buf, off + 6u64, w_val)
+}
+
+test "W13-5-METAL-4: Live MegaLights packers (mega_pack_gbuf + mega_pack_gbuf_indirect) emit real surface-class tags & clamp em_cdf at cap_l=4096" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let (ctx, _) = w13_5_open_metal_ctx()
+        defer { WgpuRaw.context_destroy(ctx) }
+        WgpuRaw.clear_resources(ctx)
+        assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+
+        let (w, h) = (128u32, 64u32)
+        let n_px = (w * h).to_u64()
+        let eye = pe_math.vec3(0.0f32, 2.0f32, 7.0f32)
+        let tgt = pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+        let cam = pe_render.Lens { eye, target: tgt, fov: 45.0f32, near: 0.1f32, far: 100.0f32, width: w, height: h }
+        let p_clip = cam.sight().clip.mul_vec4(pe_math.Vec4.new(0.0f32, 2.0f32, 0.0f32, 1.0f32))
+        let wall_ndc_z = p_clip.z / p_clip.w
+        assert wall_ndc_z > 0.001f32 && wall_ndc_z < 0.999f32
+
+        let k = pe_render.Keeper.new(w, h, 256u64 << 20u64)
+        let live_base = k.dev.leases.live_count()
+
+        // Create real GPU G-buffer textures matching live Painter deferred + forward-indirect passes
+        let (rt_img, rt_view) = k.seen(.Rest, "w13b4 rt", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT
+        }, pe_gpu_abi.VIEW_2D)?
+        let (depth_img, depth_view) = k.seen(.Rest, "w13b4 depth", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        }, pe_gpu_abi.VIEW_2D)?
+        let (norm_img, norm_view) = k.seen(.Rest, "w13b4 norm", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+        let (alb_img, alb_view) = k.seen(.Rest, "w13b4 alb", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+        let (mask_img, mask_view) = k.seen(.Rest, "w13b4 mask", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_R32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+        let (ind_img, ind_view) = k.seen(.Rest, "w13b4 ind", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+        let (mot_img, mot_view) = k.seen(.Rest, "w13b4 mot", pe_gpu_abi.ImageDesc {
+            width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        }, pe_gpu_abi.VIEW_2D)?
+
+        // Populate 4 quadrants across the wall: Q0 Opaque, Q1 Hair, Q2 Two-Sided Foliage, Q3 Translucent
+        let norm_bytes = Vec.filled<u8>(n_px * 8u64, 0u8)
+        let alb_bytes = Vec.filled<u8>(n_px * 8u64, 0u8)
+        let mask_bytes = Vec.filled<u8>(n_px * 4u64, 0u8)
+        let ind_bytes = Vec.filled<u8>(n_px * 8u64, 0u8)
+        let mot_bytes = Vec.filled<u8>(n_px * 8u64, 0u8)
+        let half_w = w / 2u32
+        let half_h = h / 2u32
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let idx = (py * w + px).to_u64()
+                if py < half_h && px < half_w {
+                    // Q0: Opaque
+                    w13_5_write_rgba16f(mut norm_bytes, idx, 0.0f32, 0.0f32, 1.0f32, 0.55f32)
+                    w13_5_write_rgba16f(mut alb_bytes, idx, 0.75f32, 0.75f32, 0.75f32, 0.0f32)
+                    w13_5_write_u32_le(mut mask_bytes, idx * 4u64, pe_render.RESTIR_SURFACE_OPAQUE)
+                    w13_5_write_indirect_gbuf_px(mut ind_bytes, idx, true, pe_math.vec3(0.75f32, 0.75f32, 0.75f32), pe_math.vec3(0.04f32, 0.04f32, 0.04f32))
+                    w13_5_write_rgba16f(mut mot_bytes, idx, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                } else if py < half_h && px >= half_w {
+                    // Q1: Hair (Marschner tangent +Y, warm copper, live hair_strand_fs reactive=0.25 alpha=0.88)
+                    w13_5_write_rgba16f(mut norm_bytes, idx, 0.0f32, 1.0f32, 0.0f32, 0.28f32)
+                    w13_5_write_rgba16f(mut alb_bytes, idx, 0.62f32, 0.26f32, 0.08f32, 0.90f32)
+                    w13_5_write_u32_le(mut mask_bytes, idx * 4u64, pe_render.RESTIR_SURFACE_HAIR)
+                    w13_5_write_indirect_gbuf_px(mut ind_bytes, idx, true, pe_math.vec3(0.62f32, 0.26f32, 0.08f32), pe_math.vec3(0.04f32, 0.04f32, 0.04f32))
+                    w13_5_write_rgba16f(mut mot_bytes, idx, 0.0f32, 0.0f32, 0.25f32, 0.88f32)
+                } else if py >= half_h && px < half_w {
+                    // Q2: Two-Sided Foliage (chlorophyll green, live canopy reactive=0.64)
+                    w13_5_write_rgba16f(mut norm_bytes, idx, 0.0f32, 0.0f32, 1.0f32, 0.50f32)
+                    w13_5_write_rgba16f(mut alb_bytes, idx, 0.14f32, 0.56f32, 0.10f32, 0.92f32)
+                    w13_5_write_u32_le(mut mask_bytes, idx * 4u64, pe_render.RESTIR_SURFACE_FOLIAGE_TWOSIDED)
+                    w13_5_write_indirect_gbuf_px(mut ind_bytes, idx, true, pe_math.vec3(0.14f32, 0.56f32, 0.10f32), pe_math.vec3(0.04f32, 0.04f32, 0.04f32))
+                    w13_5_write_rgba16f(mut mot_bytes, idx, 0.0f32, 0.0f32, 0.64f32, 0.0f32)
+                } else {
+                    // Q3: Translucent / Glass (cool blue-cyan, live indirect_gbuf gi_ok=false + high Fresnel spec)
+                    w13_5_write_rgba16f(mut norm_bytes, idx, 0.0f32, 0.0f32, 1.0f32, 0.20f32)
+                    w13_5_write_rgba16f(mut alb_bytes, idx, 0.72f32, 0.88f32, 1.0f32, 0.84f32)
+                    w13_5_write_u32_le(mut mask_bytes, idx * 4u64, pe_render.RESTIR_SURFACE_TRANSLUCENT)
+                    w13_5_write_indirect_gbuf_px(mut ind_bytes, idx, false, pe_math.vec3(0.04f32, 0.04f32, 0.04f32), pe_math.vec3(0.65f32, 0.80f32, 0.95f32))
+                    w13_5_write_rgba16f(mut mot_bytes, idx, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+            }
+        }
+        k.dev.write_image(norm_img, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], w * 8u32, h, norm_bytes.view_of())?
+        k.dev.write_image(alb_img, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], w * 8u32, h, alb_bytes.view_of())?
+        k.dev.write_image(mask_img, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], w * 4u32, h, mask_bytes.view_of())?
+        k.dev.write_image(ind_img, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], w * 8u32, h, ind_bytes.view_of())?
+        k.dev.write_image(mot_img, 0u32, [0u32, 0u32, 0u32], [w, h, 1u32], w * 8u32, h, mot_bytes.view_of())?
+
+        // Clear depth texture to exact z=0 wall depth via hardware render pass
+        let enc_clr = pe_gpu_abi.CommandEncoder.new()
+        enc_clr.begin_render_pass("w13b4_depth_clear", pe_gpu_abi.RenderPassDesc {
+            color_view: rt_view.id, color_load: .Clear
+            depth_view: depth_view.id, depth_load: .Clear, depth_clear: wall_ndc_z
+        })
+        enc_clr.end_render_pass()
+        let f_clr = k.submit(enc_clr)?
+        w13_5_send_checked(ctx, mut k.dev, "w13b4_depth_clear")
+        assert k.dev.complete_fence(f_clr)
+
+        let cfg = pe_render.RestirDiConfig {
+            m_init: 16u32, m_max_temporal: 20u32, spatial_neighbors: 4u32
+            spatial_radius_px: 4.0f32, normal_dot_min: 0.85f32, depth_rel_max: 0.15f32
+            jacobian_max: 10.0f32, phase_g: 0.45f32, sigma_t: 0.025f32
+            froxel_near_m: 0.5f32, froxel_far_m: 40.0f32
+            unbiased_vis_mis: true, use_shadow_rays: true
+        }
+        // Full cap_l = 4096 live MegaLightsLiveStage!
+        let stage = pe_render.MegaLightsLiveStage.create_with_subgroups(mut k, w, h, false, cfg, 4096u32, 64u32, [16u32, 8u32, 8u32])?
+        stage.set_svgf_realtime(false)
+
+        let back_lights = [
+            pe_render.RestirLight.rect(
+                pe_math.vec3(-1.5f32, 2.0f32, -3.2f32),
+                pe_math.vec3(1.2f32, 0.0f32, 0.0f32),
+                pe_math.vec3(0.0f32, 1.2f32, 0.0f32),
+                24.0f32, pe_math.vec3(40.0f32, 38.0f32, 34.0f32), true, true,
+            ),
+            pe_render.RestirLight.sphere(
+                pe_math.vec3(1.5f32, 2.0f32, -3.2f32),
+                0.75f32, 24.0f32, pe_math.vec3(60.0f32, 56.0f32, 52.0f32), true,
+            ),
+        ]
+        let empty_cdf = pe_render.EmissiveMeshCdf.new()
+        stage.update_lights_and_emissive_cdf(mut k, back_lights, empty_cdf, 0u32)?
+
+        let .Some(tex_layout) = gpu.RowLayout.new(w, h, 8u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+        let aligned_bpr = tex_layout.aligned_bpr_u32() ?? (w * 8u32)
+        let tex_bytes = aligned_bpr.to_u64() * h.to_u64()
+        let rb_tex = k.buffer(.Rest, "w13b4 rb tex", tex_bytes, gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)?
+
+        // Part A: Live Deferred Packer (`mega_pack_gbuf`) via `encode_post_hair_translucent_pass` + mask!
+        for fi in 0u32..4u32 {
+            stage.frame_index = fi
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_post_hair_translucent_pass(
+                mut k, mut enc, depth_view, norm_view, alb_view, .Some(mask_view),
+                cam, cam, pe_render.RESTIR_SURFACE_OPAQUE, fi == 0u32,
+            )?
+            if fi == 3u32 {
+                let rad_img = stage.resolved_radiance_image()
+                enc.copy_image(
+                    pe_gpu_abi.CopySide.Image { image: rad_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    pe_gpu_abi.CopySide.Texels { buffer: rb_tex.id, offset: 0u32, row_bytes: aligned_bpr, rows: h },
+                    [w, h, 1u32],
+                )
+                enc.request_readback(0x5210u32, rb_tex, 0u32, tex_bytes.to_u32())
+            }
+            let f = k.dev.submit_hidden(enc)?
+            w13_5_send_checked(ctx, mut k.dev, "w13b4_def_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let def_pix = w13_5_decode_rgba16f(w13_5_wait_readback_bytes(ctx, 0x5210u32, tex_bytes).view_of(), w, h, aligned_bpr)
+        assert w13_5_count_non_finite(def_pix.view_of()) == 0u64
+        let (_, _, _, def_op) = w13_5_quad_rgb(def_pix.view_of(), w, 8u32, 56u32, 6u32, 26u32)
+        let (dh_r, _, dh_b, def_hr) = w13_5_quad_rgb(def_pix.view_of(), w, 72u32, 120u32, 6u32, 26u32)
+        let (df_r, df_g, df_b, def_fg) = w13_5_quad_rgb(def_pix.view_of(), w, 8u32, 56u32, 38u32, 58u32)
+        let (dt_r, _, dt_b, def_tr) = w13_5_quad_rgb(def_pix.view_of(), w, 72u32, 120u32, 38u32, 58u32)
+        assert def_op < 1.0e-3f64
+        assert def_hr > 0.05f64 && dh_r > dh_b
+        assert def_fg > 0.06f64 && df_g > df_r && df_g > df_b
+        assert def_tr > 0.06f64 && dt_b > dt_r
+
+        // Part B: Live Forward Indirect Packer (`mega_pack_gbuf_indirect`) with NO explicit class mask
+        // — proves real live `hair_strand_fs` motion, `canopy` reactive, and `indirect_gbuf` glass tags!
+        stage.set_surface_class_mask(.None)
+        stage.motion_view = .Some(mot_view)
+        for fi in 0u32..4u32 {
+            stage.frame_index = 10u32 + fi
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_passes_indirect(
+                mut k, mut enc, depth_view, norm_view, ind_view, cam, cam, fi == 0u32, false,
+            )?
+            if fi == 3u32 {
+                let rad_img = stage.resolved_radiance_image()
+                enc.copy_image(
+                    pe_gpu_abi.CopySide.Image { image: rad_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    pe_gpu_abi.CopySide.Texels { buffer: rb_tex.id, offset: 0u32, row_bytes: aligned_bpr, rows: h },
+                    [w, h, 1u32],
+                )
+                enc.request_readback(0x5211u32, rb_tex, 0u32, tex_bytes.to_u32())
+            }
+            let f = k.dev.submit_hidden(enc)?
+            w13_5_send_checked(ctx, mut k.dev, "w13b4_ind_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let ind_pix = w13_5_decode_rgba16f(w13_5_wait_readback_bytes(ctx, 0x5211u32, tex_bytes).view_of(), w, h, aligned_bpr)
+        assert w13_5_count_non_finite(ind_pix.view_of()) == 0u64
+        let (_, _, _, ind_op) = w13_5_quad_rgb(ind_pix.view_of(), w, 8u32, 56u32, 6u32, 26u32)
+        let (ih_r, _, ih_b, ind_hr) = w13_5_quad_rgb(ind_pix.view_of(), w, 72u32, 120u32, 6u32, 26u32)
+        let (if_r, if_g, if_b, ind_fg) = w13_5_quad_rgb(ind_pix.view_of(), w, 8u32, 56u32, 38u32, 58u32)
+        let (it_r, _, it_b, ind_tr) = w13_5_quad_rgb(ind_pix.view_of(), w, 72u32, 120u32, 38u32, 58u32)
+        assert ind_op < 1.0e-3f64
+        assert ind_hr > 0.05f64 && ih_r > ih_b
+        assert ind_fg > 0.06f64 && if_g > if_r && if_g > if_b
+        assert ind_tr > 0.05f64 && it_b > it_r
+
+        // Part C: `em_cdf` cap_l=4096 overflow clamp (reg_n=4090, em_n=32 -> exactly 6 emissive tris, all lid < 4096)!
+        let reg_4090 = Vec.with_capacity<pe_render.RestirLight>(4090u64)
+        for li in 0u32..4090u32 {
+            let fx = -4.0f32 + ((li % 64u32).to_f32() * 0.125f32)
+            let fy = 1.0f32 + ((li / 64u32).to_f32() * 0.05f32)
+            reg_4090.push(pe_render.RestirLight.point(
+                pe_math.vec3(fx, fy, -3.0f32), 16.0f32, pe_math.vec3(0.15f32, 0.14f32, 0.12f32), false,
+            ))
+        }
+        let em_32 = pe_render.EmissiveMeshCdf.new()
+        for qi in 0u32..16u32 {
+            let qx = -3.0f32 + qi.to_f32() * 0.38f32
+            em_32.push_quad(
+                pe_math.vec3(qx, 1.4f32, -3.2f32), pe_math.vec3(qx + 0.32f32, 1.4f32, -3.2f32),
+                pe_math.vec3(qx + 0.32f32, 2.6f32, -3.2f32), pe_math.vec3(qx, 2.6f32, -3.2f32),
+                pe_math.vec3(28.0f32, 20.0f32, 14.0f32), 20.0f32, pe_render.AREA_FLAG_TWO_SIDED,
+            )
+        }
+        em_32.build()
+        assert em_32.triangles.len() == 32u64
+        stage.update_lights_and_emissive_cdf(mut k, reg_4090.view_of(), em_32, 20u32)?
+        let st_clamp = stage.stats()
+        assert st_clamp.light_count == 4090u32
+        assert st_clamp.extra_light_count == 6u32
+        assert st_clamp.total_light_count == 4096u32
+        assert stage.emissive_cdf_active
+
+        // Dispatch 2 Metal frames with clamped 4090+6=4096 light buffer + EmissiveMeshCdf tail!
+        for fi in 0u32..2u32 {
+            stage.frame_index = 20u32 + fi
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_passes_indirect(
+                mut k, mut enc, depth_view, norm_view, ind_view, cam, cam, fi == 0u32, false,
+            )?
+            if fi == 1u32 {
+                let rad_img = stage.resolved_radiance_image()
+                enc.copy_image(
+                    pe_gpu_abi.CopySide.Image { image: rad_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+                    pe_gpu_abi.CopySide.Texels { buffer: rb_tex.id, offset: 0u32, row_bytes: aligned_bpr, rows: h },
+                    [w, h, 1u32],
+                )
+                enc.request_readback(0x5212u32, rb_tex, 0u32, tex_bytes.to_u32())
+            }
+            let f = k.dev.submit_hidden(enc)?
+            w13_5_send_checked(ctx, mut k.dev, "w13b4_clamp_f${fi}")
+            assert k.dev.complete_fence(f)
+        }
+        let clamp_pix = w13_5_decode_rgba16f(w13_5_wait_readback_bytes(ctx, 0x5212u32, tex_bytes).view_of(), w, h, aligned_bpr)
+        assert w13_5_count_non_finite(clamp_pix.view_of()) == 0u64
+        let (_, _, _, clamp_hr) = w13_5_quad_rgb(clamp_pix.view_of(), w, 72u32, 120u32, 6u32, 26u32)
+        assert clamp_hr > 0.01f64
+
+        w13_5_append_report(
+            "[W13-5-METAL-4 LIVE_PACKERS+CLAMP] deferred(op=${w13_5_fmt4(def_op)},hr=${w13_5_fmt4(def_hr)},fg=${w13_5_fmt4(def_fg)},tr=${w13_5_fmt4(def_tr)}) | indirect(op=${w13_5_fmt4(ind_op)},hr=${w13_5_fmt4(ind_hr)},fg=${w13_5_fmt4(ind_fg)},tr=${w13_5_fmt4(ind_tr)}) | clamp(4090+32->4090+6=4096,hr=${w13_5_fmt4(clamp_hr)}) | nans=0 val_errs=0 leaked=0",
+        )
+
+        // Full 0-leak teardown!
+        k.release_buffer(.Rest, rb_tex)
+        k.release(.Rest, rt_img)
+        k.release(.Rest, depth_img)
+        k.release(.Rest, norm_img)
+        k.release(.Rest, alb_img)
+        k.release(.Rest, mask_img)
+        k.release(.Rest, ind_img)
+        k.release(.Rest, mot_img)
+        k.let_go([
+            rt_view.lease, depth_view.lease, norm_view.lease, alb_view.lease,
+            mask_view.lease, ind_view.lease, mot_view.lease,
+        ])
+        stage.give_back(mut k)
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        w13_5_send_checked(ctx, mut k.dev, "w13b4_leave")
+        assert k.dev.complete_fence(f_done)
+        assert k.dev.leases.live_count() == live_base
+        assert k.dev.leases.retired_count() == 0u64
+        assert k.total() == 0u64
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+    }
+}
