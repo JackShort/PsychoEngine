@@ -717,6 +717,14 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     // that asks for them, and that is most of this program.
     let texel=gid.x-lanes;
     let single=!probe_thread&&texel<f.reflection_counts.z;
+    // A sparse rotating diffuse pass can sample a narrow solar aureole
+    // with a single ray. Projecting that spike into the low-order lobes
+    // makes surfaces on the opposite side pulse as the rays rotate.
+    // Bound one procedural sky miss by half the expected batch energy.
+    // This follows the scene's irradiance and preserves the ray's hue.
+    let sky=sky_ambient();
+    let sparse_sky=!single&&f.sky.x<.5&&f.trace.y<=16u&&total<=16u;
+    let sky_cap=max(1e-5,.5*f32(total)*max(sky.r,max(sky.g,sky.b)));
     let footprint=select(rig_footprint(step_size.x),0.,single);
     var own:TexelRay;
     if single{own=texel_ray(texel);}
@@ -734,6 +742,9 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        let seen=!single||(hit.d<own.reach&&hit.d>.004);
        var c=vec3f(0.);
        if seen{c=ray_color(begin,ray,hit,ground);}
+       if sparse_sky&&hit.d>=ground{
+           c*=min(1.,sky_cap/max(1e-6,max(c.r,max(c.g,c.b))));
+       }
        if single{
           textureStore(local_radiance,own.at,own.layer,vec4f(c,select(0.,1.,seen)));
           break;
