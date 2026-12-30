@@ -53,6 +53,39 @@ priv fn reported(m: TraceMesh, rows: u64, compact: bool, name: str) -> Option<u6
     found.as_u64()
 }
 
+test "probe mover metadata survives both instance trees and respects light and size changes" {
+    let l = TraceLibrary.new(256u64)
+    let model = kept_model(mut l, traced_cube(at3(0.7f32, 0.3f32, 0.1f32)))
+    let base = 32u32
+    let start = moved_to(0.0f32, 0.0f32, -2.0f32)
+    let unit = pe_math.Vec3.one()
+    let inst = TraceInstance {
+        model, world: start, tint: unit, emission: 0.0f32, tag: 720u32
+        dynamic: true, active: true, roams: true, probe_mover: true
+    }
+    assert l.place(inst) == .Some(0u32)
+    let marker = |m: TraceMesh| -> f32 {
+        for row in m.tree_rows() { if row.hi[3] == 720.0f32 { return row.hi[2] } }
+        -1.0f32
+    }
+    for kept in [false, true] {
+        let m = assemble_trace([l], base)
+        if kept { m.keep_places(base) }
+        assert marker(m) == 1.0f32
+        let row = TraceUpdate { slot: 0u32, world: start, tint: unit, emission: 1.0f32, active: true }
+        assert m.refit_instances(base, [row]) && marker(m) == 0.0f32
+        row.emission = 0.0f32
+        row.world = turned()
+        assert m.refit_instances(base, [row]) && marker(m) == 0.0f32
+        row.world = start
+        assert m.refit_instances(base, [row]) && marker(m) == 1.0f32
+        // General-purpose ray hits and the tag still see the prop.
+        let rows = rows_behind(base, m.rows)
+        let .Some(hit) = meets(m, rows, base, pe_math.Vec3.zero(), at3(0.0f32, 0.0f32, -1.0f32)) else { assert false; return }
+        assert hit.tag == 720u32 && std.f32.abs(hit.t - 1.5f32) < 1e-4f32
+    }
+}
+
 test "assembled rows trace every instance at its offset" {
     let l = TraceLibrary.new(1000u64)
     let red = kept_model(mut l, traced_cube(at3(0.8f32, 0.1f32, 0.1f32)))

@@ -384,7 +384,7 @@ pub fn trace_parts(
             }
         }
         let .Some(tree) = tree else { continue }
-        place_wish(mut l, mut found[w.root][w.part], roots[w.root], part, w, tree)
+        place_wish(mut l, mut found[w.root][w.part], roots[w.root], part, model, w, tree)
     }
     // Broken models wait with instances that nothing meets, which cost no ray until they break.
     let joints: std.Map<Vec<u32>, Vec<[u32; 2]>> = std.Map.new<Vec<u32>, Vec<[u32; 2]>>()
@@ -495,14 +495,28 @@ priv fn TracePart.make_joints(
 }
 
 /// Places a tree for the part that wished for it, if there is room.
-priv fn place_wish(mut l: TraceLibrary, mut found: TracedPart, root: TraceRoot, part: TracePart, w: TraceWish, tree: u32) {
+priv fn place_wish(mut l: TraceLibrary, mut found: TracedPart, root: TraceRoot, part: TracePart, model: art.RaySource, w: TraceWish, tree: u32) {
     let sections = 0u32
     for i in 0u64..std.num.min(w.pieces.len(), 32u64) { if w.pieces[i] { sections |= 1u32 << i.to_u32() } }
     // The first frame says where a node is.
     let active = root.visible && !found.on_nodes && part.section_mask & sections == sections
+    // A static imported model may have transform nodes, too. Only the actual
+    // actor's mobility counts. A glowing piece protects the whole instance.
+    let mover = root.movable && !model.skinned && !part.broken && part.emission <= 0.0f32
+    if mover && part.imported {
+        for j in 0u64..w.pieces.len() {
+            if !w.pieces[j] { continue }
+            let material = model.pieces[j].material
+            if material.emissive_map is .Some(_) || pe_math.Vec3.from_array(material.glow).max_element() > 0.0f32 {
+                mover = false
+                break
+            }
+        }
+    }
     let i = TraceInstance {
         model: tree, world: w.world, tint: part.tint(pe_math.Vec3.one()), emission: part.emission, tag: root.tag
         dynamic: root.movable || root.breaks || found.on_nodes, active, roams: root.movable || found.on_nodes
+        probe_mover: mover
     }
     let .Some(slot) = l.place(i) else { return }
     let .Some(piece) = w.pieces.find_index(|on| on) else { return }

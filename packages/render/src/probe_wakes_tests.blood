@@ -15,6 +15,33 @@ priv fn grey_box(lo: f32, tag: u32, power: f32) -> art.BoxProxy {
     art.BoxProxy.bounds(pe_math.Vec3.splat(lo), pe_math.Vec3.splat(lo + 1.0f32), pe_math.Vec3.splat(0.5f32), tag, power)
 }
 
+test "probe mover coverage is confined to diffuse rays and preserves packed albedo" {
+    assert compact_probe_mover(true, pe_math.Vec3.one(), 0.0f32)
+    assert !compact_probe_mover(false, pe_math.Vec3.one(), 0.0f32)
+    assert !compact_probe_mover(true, pe_math.Vec3.one(), 0.001f32)
+    assert !compact_probe_mover(true, pe_math.Vec3.splat(1.5f32), 0.0f32)
+    let boxes = [grey_box(0.25f32, 1u32, 0.0f32), grey_box(0.75f32, 2u32, 0.0f32), grey_box(1.25f32, 3u32, 0.0f32)]
+    let blue = 0.073f32
+    boxes[0].albedo[2] = probe_mover_blue(blue)
+    boxes[1].albedo[2] = probe_mover_blue(0.0f32)
+    let rows: Vec<art.BoxProxy> = []
+    art.flatten_boxes(mut rows, boxes, 0u64)
+    let count = 0u64
+    for row in rows {
+        if (std.f32.to_bits(row.albedo[2]) & 0x8000_0000u32) != 0u32 {
+            let expected = if row.min[0] == 0.25f32 { blue } else { 0.0f32 }
+            assert row.max[3] > 0.0f32 && std.f32.to_bits(std.f32.abs(row.albedo[2])) == std.f32.to_bits(expected)
+            assert row.albedo[0] == 0.5f32 && row.albedo[1] == 0.5f32
+            count += 1u64
+        }
+    }
+    assert count == 2u64
+    assert WGSL_PROBES.contains("bitcast<u32>(node.reflectance.z)&0x80000000u")
+    assert WGSL_PROBES.contains("box_probe_mover(a)||husk_holds(husk,a)")
+    assert WGSL_PROBES.contains("probe_mover_near=0.;")
+    assert WGSL_TRACE_WALK.contains("entry<probe_mover_near && nodes[i+2u].hi.z>0.")
+}
+
 test "a probe filters close rig envelopes without losing lamps or reflections" {
     // A moving bone and a rigid surface occupy the same space. Only the
     // non-luminous envelope may lose coverage. Exercise the actual BVH packing,
