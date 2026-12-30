@@ -75,8 +75,8 @@ exports:
 # Names accepted in the pinned Venom K2 store. Do not ship compiler caches,
 # user files, or additional toolchains from the machine assembling a release.
 STORE_ITEM = re.compile(
-    r"(?:std\.(?:names|pack|paths|sources)|genesis\.k2|backing\.pack"
-    r"|proofs/[a-f0-9]{72}/(?:behavior-[0-9]+|intern\.pack|memo\.pack|std\.front|std\.proof)"
+    r"(?:std\.(?:catalog(?:\.index)?|names|pack|paths|sources)|genesis\.k2|backing\.pack"
+    r"|proofs/[a-f0-9]{72,78}/(?:behavior-[0-9]+|intern\.pack|memo\.pack|std\.front|std\.proof)"
     r"|std-archive/arm64-apple-macosx[0-9.]+/[a-f0-9]{64}/(?:libblood_std-[a-f0-9]{64}\.a|index\.pack))"
 )
 

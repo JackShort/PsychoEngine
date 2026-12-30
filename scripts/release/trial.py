@@ -34,6 +34,7 @@ def prepare(folder, version="0.1.0-rc.1", root=ROOT):
     for rel in (
         "workspace.blood",
         "LICENSE",
+        "pe",
         "pkg",
         "packages",
         "ffi",
@@ -41,7 +42,9 @@ def prepare(folder, version="0.1.0-rc.1", root=ROOT):
         "targets",
         "web",
         "tools/live",
+        "tools/transfer",
         "tools/preview.mjs",
+        "assets/fonts",
         "scripts",
         "licenses",
         "kits",

@@ -29,6 +29,7 @@ import driver as d
 import product
 import release_licenses
 import signing
+import stage_host
 import tasks
 import trial
 
@@ -208,6 +209,7 @@ class PureVenomStaticGuardTests(unittest.TestCase):
             ROOT / "scripts/release/product.py",
             ROOT / "scripts/release/assemble.py",
             ROOT / "scripts/release/signing.py",
+            ROOT / "scripts/release/stage_host.py",
             ROOT / "scripts/release/trial.py",
             ROOT / "scripts/release/install.sh.in",
             ROOT / "scripts/release/install.ps1.in",
@@ -632,6 +634,180 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
             self.assertEqual(rb1, {"active": "0.1.0", "previous": "0.2.0"})
             rb2 = json.loads(subprocess.check_output([str(exe), "rollback"], cwd=fake_home, env=run_env, text=True))
             self.assertEqual(rb2, {"active": "0.2.0", "previous": "0.1.0"})
+
+
+class MultiHostStageAndWindowsPackagingTests(unittest.TestCase):
+    """Verify multi-host stage bundles, tamper refusal, and native Windows MSVC packaging."""
+
+    @staticmethod
+    def _make_signed_pe_dll(*, version=(14, 42, 34438, 0), extra=b""):
+        pe = 64
+        opt = pe + 24
+        cert_off = 512
+        cert_blob = b"Microsoft Corporation\x00" + extra
+        ver_off = cert_off + len(cert_blob) + 16
+        ver_blob = struct.pack(
+            "<IIII",
+            0xFEEF04BD,
+            0x00010000,
+            (version[0] << 16) | version[1],
+            (version[2] << 16) | version[3],
+        )
+        body = bytearray(ver_off + len(ver_blob) + 32)
+        body[:2] = b"MZ"
+        struct.pack_into("<I", body, 0x3C, pe)
+        body[pe:pe + 4] = b"PE\0\0"
+        struct.pack_into("<H", body, pe + 4, 0x8664)
+        struct.pack_into("<H", body, pe + 6, 0)
+        struct.pack_into("<H", body, pe + 20, 240)
+        struct.pack_into("<H", body, pe + 22, 0x2002)
+        struct.pack_into("<H", body, opt, 0x20B)
+        struct.pack_into("<I", body, opt + 108, 16)
+        struct.pack_into("<II", body, opt + 112 + 4 * 8, cert_off, len(cert_blob))
+        body[cert_off:cert_off + len(cert_blob)] = cert_blob
+        body[ver_off:ver_off + len(ver_blob)] = ver_blob
+        return bytes(body)
+
+    def test_prebuilt_target_and_partial_target_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td) / "win.zip"
+            parsed = d.options([
+                "engine", "0.5.0",
+                "--target", "macos-arm64",
+                "--target", "windows-x64",
+                "--allow-partial-targets",
+                "--prebuilt-target", f"windows-x64={stage}",
+            ])
+            self.assertEqual(parsed.targets, ["macos-arm64", "windows-x64"])
+            self.assertTrue(parsed.allow_partial_targets)
+            self.assertEqual(parsed.prebuilt_targets["windows-x64"], stage.absolute())
+
+            # Partial release without --allow-partial-targets or --dry-run remains refused.
+            with self.assertRaises(SystemExit):
+                d.options(["engine", "0.5.0", "--target", "macos-arm64"])
+
+    def test_host_stage_zip_verification_and_windows_msvc_assembly(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            stage_src = base / "win-stage-src"
+            (stage_src / "bin").mkdir(parents=True)
+            (stage_src / "native/authoring").mkdir(parents=True)
+
+            pe_bytes = make_pe32_plus_x64()
+            player_bytes = make_pe32_plus_x64()
+            vc_bytes = self._make_signed_pe_dll()
+            sdl_bytes = self._make_signed_pe_dll(version=(3, 4, 22, 0))
+            (stage_src / "bin/pe.exe").write_bytes(pe_bytes)
+            (stage_src / "bin/vcruntime140.dll").write_bytes(vc_bytes)
+            (stage_src / "native/psychoengine-player.exe").write_bytes(player_bytes)
+            (stage_src / "native/vcruntime140.dll").write_bytes(vc_bytes)
+            (stage_src / "native/SDL3.dll").write_bytes(sdl_bytes)
+            (stage_src / "native/authoring/psychoengine-player.exe").write_bytes(player_bytes)
+            (stage_src / "native/authoring/SDL3.dll").write_bytes(sdl_bytes)
+            (stage_src / "native/authoring/vcruntime140.dll").write_bytes(vc_bytes)
+
+            book = release_licenses.collect("x86_64-pc-windows-msvc")
+            base_notice = book.files["native/NATIVE-THIRD-PARTY-NOTICES.txt"].decode("utf-8")
+            full_notice = (base_notice.rstrip("\n") + "\n\nMicrosoft Visual C++ Redistributable Runtime\n").encode("utf-8")
+            (stage_src / "native/NATIVE-THIRD-PARTY-NOTICES.txt").write_bytes(full_notice)
+            receipt = {
+                "schema": 1,
+                "toolchain": "venom",
+                "target": "windows-x64",
+                "triple": "x86_64-pc-windows-msvc",
+                "version": "0.5.0",
+                "bytes": len(player_bytes),
+                "sha256": hashlib.sha256(player_bytes).hexdigest(),
+                "noticesSha256": hashlib.sha256(full_notice).hexdigest(),
+                "runtimeDlls": {"vcruntime140.dll": hashlib.sha256(vc_bytes).hexdigest()},
+            }
+            (stage_src / "native/psychoengine-player.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+            files = {}
+            for p in sorted(stage_src.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(stage_src).as_posix()
+                    files[rel] = {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+            ws_sha = product.workspace_digest(ROOT)
+            meta = {
+                "schema": stage_host.SCHEMA,
+                "toolchain": "venom",
+                "target": "windows-x64",
+                "triple": "x86_64-pc-windows-msvc",
+                "version": "0.5.0",
+                "revision": "a" * 40,
+                "dirty": False,
+                "workspaceSha256": ws_sha,
+                "files": files,
+            }
+            (stage_src / "host-stage.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+
+            stage_zip = base / "psychoengine-0.5.0-windows-x64-stage.zip"
+            stage_host._write_stage_zip(stage_src, stage_zip)
+
+            loaded, unpacked = stage_host.load_and_verify_stage(
+                stage_zip,
+                base / "unpacked",
+                expected_target="windows-x64",
+                expected_version="0.5.0",
+                expected_revision="a" * 40,
+                expected_workspace_sha=ws_sha,
+            )
+            self.assertEqual(loaded["triple"], "x86_64-pc-windows-msvc")
+
+            # Wrong revision must be rejected.
+            with self.assertRaisesRegex(ValueError, "revision"):
+                stage_host.load_and_verify_stage(
+                    stage_zip,
+                    base / "bad-rev",
+                    expected_target="windows-x64",
+                    expected_version="0.5.0",
+                    expected_revision="b" * 40,
+                )
+
+            # Assemble a fixture windows-x64 zip with native MSVC triple and verify all companion DLLs + authoring worker enter it.
+            (base / "keys").mkdir()
+            key = signing.fixture_key(base / "keys")
+            work = base / "inputs"
+            player_dir = work / "client"
+            player_dir.mkdir(parents=True)
+            (player_dir / "player_bg.wasm").write_bytes(make_wasm_module(import_count=0))
+            (player_dir / "transfer.wasm").write_bytes(b"\0asm\1\0\0\0")
+            (player_dir / "player.js").write_text("export function boot() { return 0; }\n", encoding="utf-8")
+            (player_dir / "video.mjs").write_text("export default class VideoSurfaceManager {}\n", encoding="utf-8")
+            native_cli = make_fake_pe_script(work / "host/pe", "0.5.0")
+
+            assets_dir = base / "releases/v0.5.0"
+            assemble.build_assets(
+                ROOT,
+                assets_dir,
+                "0.5.0",
+                native_cli,
+                player_dir,
+                {"windows-x64": unpacked / "bin/pe.exe"},
+                key,
+                fixture=True,
+                desktop_players={"windows-x64": unpacked / "native/psychoengine-player.exe"},
+                triples={"windows-x64": "x86_64-pc-windows-msvc"},
+            )
+            win_zip = assets_dir / "psychoengine-0.5.0-windows-x64.zip"
+            with zipfile.ZipFile(win_zip, "r") as zf:
+                znames = set(zf.namelist())
+                for req in (
+                    "psychoengine/bin/pe.exe",
+                    "psychoengine/bin/vcruntime140.dll",
+                    "psychoengine/target/native/psychoengine-player.exe",
+                    "psychoengine/target/native/SDL3.dll",
+                    "psychoengine/target/native/vcruntime140.dll",
+                    "psychoengine/target/native/psychoengine-player.json",
+                    "psychoengine/target/native/NATIVE-THIRD-PARTY-NOTICES.txt",
+                    "psychoengine/target/native/authoring/psychoengine-player.exe",
+                    "psychoengine/target/native/authoring/SDL3.dll",
+                    "psychoengine/target/native/authoring/vcruntime140.dll",
+                ):
+                    self.assertIn(req, znames, f"missing {req} in {win_zip.name}")
+                lic_manifest = json.loads(zf.read("psychoengine/licenses/manifest.json"))
+                self.assertEqual(lic_manifest["target"], "x86_64-pc-windows-msvc")
 
 
 if __name__ == "__main__":

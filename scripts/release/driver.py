@@ -16,8 +16,21 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from assemble import build_assets
-from product import ROOT, TRIPLES, encode, require, sha, venom_pin, verify_wasm_zero_imports, write
+from product import (
+    ACCEPTED_TRIPLES,
+    MAC_DYLIB_RE,
+    ROOT,
+    TRIPLES,
+    encode,
+    require,
+    sha,
+    venom_pin,
+    verify_wasm_zero_imports,
+    workspace_digest,
+    write,
+)
 from signing import check, fixture_key, openssl
+import stage_host
 import trial
 
 REPO = "JackShort/PsychoEngine"
@@ -119,7 +132,19 @@ def _add_engine_flags(parser):
         "--target",
         choices=tuple(TRIPLES),
         action="append",
-        help="Limit a rehearsal to specified target(s) from the locked matrix (macos-arm64, linux-x64, windows-x64)",
+        help="Limit packaging to specified target(s) from the locked matrix (macos-arm64, linux-x64, windows-x64)",
+    )
+    parser.add_argument(
+        "--allow-partial-targets",
+        action="store_true",
+        help="Explicitly authorize publishing a verified subset of targets (e.g. macos-arm64 + windows-x64)",
+    )
+    parser.add_argument(
+        "--prebuilt-target",
+        action="append",
+        default=[],
+        metavar="TARGET=PATH",
+        help="Supply a verified host-native stage folder or .zip built on another platform (e.g. windows-x64=/path/stage.zip)",
     )
     parser.add_argument("--output", type=Path, help="New folder for artifacts and local evidence")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=2)
@@ -167,11 +192,25 @@ def options(argv):
             validate_version_text(args.version, prerelease=args.prerelease)
         except ValueError as err:
             cli.error(str(err))
-    if args.target and not args.dry_run:
-        cli.error("Single-platform packaging is for --dry-run only")
+    if args.target and not args.dry_run and not args.allow_partial_targets:
+        cli.error("Single-platform packaging is for --dry-run only (pass --allow-partial-targets for an explicit multi-host subset)")
     if args.use_prebuilt and not args.dry_run:
         cli.error("--use-prebuilt is for --dry-run rehearsals only")
+    prebuilt = {}
+    for spec in args.prebuilt_target:
+        if "=" not in spec:
+            cli.error(f"Expected TARGET=PATH for --prebuilt-target, got {spec!r}")
+        tgt, raw_path = spec.split("=", 1)
+        if tgt not in TRIPLES or not raw_path.strip():
+            cli.error(f"Invalid --prebuilt-target {spec!r}")
+        if tgt in prebuilt:
+            cli.error(f"Duplicate --prebuilt-target for {tgt}")
+        prebuilt[tgt] = Path(raw_path).expanduser().absolute()
+    args.prebuilt_targets = prebuilt
     args.targets = sorted(set(args.target or TRIPLES))
+    for tgt in prebuilt:
+        if tgt not in args.targets:
+            cli.error(f"--prebuilt-target {tgt} is not included in selected targets {args.targets}")
     args.tag = ("v" + args.version) if args.version is not None else None
     return args
 
@@ -384,8 +423,9 @@ def publication_commands(tag, assets, destination, prerelease, repo=REPO):
 def publish(args, revision, assets, expected):
     """The only mutating remote engine release path. Dry runs never enter this function."""
     repo = getattr(args, "repo", REPO)
+    partial_ok = bool(getattr(args, "allow_partial_targets", False)) and bool(args.targets) and set(args.targets) <= set(TRIPLES)
     require(
-        not args.dry_run and set(args.targets) == set(TRIPLES) and args.version and args.tag,
+        not args.dry_run and (set(args.targets) == set(TRIPLES) or partial_ok) and args.version and args.tag,
         "Ineligible for release",
     )
     require(validate_source(repo=repo) == revision, "Source changed during build")
@@ -421,9 +461,12 @@ def tests(out, build_env=None):
     run(venom, "check", "--all-errors", "--db", str(db_dir), "packages/", "plugins/", "ffi/", "targets/", env=env)
     run(
         venom, "test", "--release", "--db", str(db_dir),
-        "packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop",
+        "--timeout", "360",
+        "--timeout=pe.every recipe gives the document that it always gave=400",
+        "packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop", "targets/author-worker",
         env=env,
     )
+    run(*PY, "scripts/run-tests.py", "--prepare-player", env=env)
     suite = json.loads((ROOT / "package.json").read_bytes())["scripts"]["test"].split()
     require(suite[:2] == ["node", "--test"], "Review the web test command")
     run(*suite, env=env)
@@ -461,14 +504,17 @@ def compile_targets(out, args, host, build_env=None):
     elif args.dry_run and args.version != workspace_version():
         # Stamp the dry-run version in an isolated workspace copy without mutating ROOT.
         build_root = trial.prepare(out / "staged-source", version=args.version, root=ROOT)
+        staged_db = out / "venom-db-staged"
+        staged_db.mkdir(parents=True, exist_ok=True)
+        staged_env = dict(env, ENGINE_HOME=str(build_root), VENOM_DB=str(staged_db))
         native = build_root / "target/release/engine"
         native.parent.mkdir(parents=True, exist_ok=True)
-        run("sh", str(build_root / "scripts/build.sh"), env=dict(env, ENGINE_HOME=str(build_root)), root=build_root)
+        run("sh", str(build_root / "scripts/build.sh"), env=staged_env, root=build_root)
         player_dir = build_root / "target/client"
         native_desktop = None
         if host in args.targets:
             run("sh", str(ROOT / "scripts/wgpu.sh"), env=env, root=ROOT)
-            run("sh", str(build_root / "scripts/native.sh"), env=dict(env, ENGINE_HOME=str(build_root)), root=build_root)
+            run("sh", str(build_root / "scripts/native.sh"), env=staged_env, root=build_root)
             native_desktop = build_root / "target/native/psychoengine-player"
     else:
         run("sh", "scripts/build.sh", env=env)
@@ -484,9 +530,41 @@ def compile_targets(out, args, host, build_env=None):
     binaries = {}
     desktop_players = {}
     inspections = {}
+    triples = {}
+    prebuilt_targets = getattr(args, "prebuilt_targets", {}) or {}
+    expected_revision = None if args.dry_run else read("git", "rev-parse", "HEAD")
+    expected_ws_sha = workspace_digest(ROOT)
     for target in args.targets:
         binary = out / "bin" / target / ("pe.exe" if target == "windows-x64" else "pe")
         binary.parent.mkdir(parents=True)
+        if target in prebuilt_targets:
+            stage_meta, stage_dir = stage_host.load_and_verify_stage(
+                prebuilt_targets[target],
+                out / "prebuilt-stage" / target,
+                expected_target=target,
+                expected_version=args.version,
+                expected_revision=expected_revision,
+                expected_workspace_sha=expected_ws_sha,
+                allow_dirty=args.dry_run,
+            )
+            triples[target] = stage_meta["triple"]
+            src_bin_dir = stage_dir / "bin"
+            for entry in sorted(src_bin_dir.iterdir()):
+                if entry.is_file() and not entry.is_symlink():
+                    shutil.copy2(entry, binary.parent / entry.name)
+            info = json.loads(read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(binary)))
+            info["ran"] = False
+            info["prebuiltStage"] = str(prebuilt_targets[target])
+            info["triple"] = stage_meta["triple"]
+            player_bin = out / "player" / target / ("psychoengine-player.exe" if target == "windows-x64" else "psychoengine-player")
+            shutil.copytree(stage_dir / "native", player_bin.parent)
+            desktop_players[target] = player_bin
+            info["desktopPlayer"] = json.loads(
+                read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(player_bin))
+            )
+            inspections[target] = info
+            binaries[target] = binary
+            continue
         if target == host:
             shutil.copy2(native, binary)
         else:
@@ -498,9 +576,10 @@ def compile_targets(out, args, host, build_env=None):
                 cmd.append("--bootstrap")
             result = json.loads(sp.check_output(cmd, cwd=build_root, text=True, env=env).strip())
             require(
-                result["sha256"] == sha(binary) and result["triple"] == TRIPLES[target],
+                result["sha256"] == sha(binary) and result["triple"] in ACCEPTED_TRIPLES[target],
                 "Cross-build receipt and native file disagree",
             )
+            triples[target] = result["triple"]
         info = json.loads(read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(binary)))
         info["ran"] = target == host
         if info["ran"]:
@@ -511,6 +590,23 @@ def compile_targets(out, args, host, build_env=None):
         if target == host and native_desktop is not None and native_desktop.is_file():
             player_bin.parent.mkdir(parents=True)
             shutil.copy2(native_desktop, player_bin)
+            receipt_src = native_desktop.parent / "psychoengine-player.json"
+            if receipt_src.is_file() and not receipt_src.is_symlink():
+                shutil.copy2(receipt_src, player_bin.parent / receipt_src.name)
+                receipt_data = json.loads(receipt_src.read_bytes())
+                for lib_name in (receipt_data.get("dylibs") or {}):
+                    lib_src = native_desktop.parent / lib_name
+                    if lib_src.is_file() and not lib_src.is_symlink():
+                        shutil.copy2(lib_src, player_bin.parent / lib_name)
+            auth_src_dir = native_desktop.parent / "authoring"
+            auth_src_bin = auth_src_dir / player_bin.name
+            if auth_src_bin.is_file() and not auth_src_bin.is_symlink():
+                auth_dst_dir = player_bin.parent / "authoring"
+                auth_dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(auth_src_bin, auth_dst_dir / auth_src_bin.name)
+                for p in sorted(auth_src_dir.iterdir()):
+                    if p.is_file() and not p.is_symlink() and MAC_DYLIB_RE.fullmatch(p.name):
+                        shutil.copy2(p, auth_dst_dir / p.name)
             desktop_players[target] = player_bin
             info["desktopPlayer"] = json.loads(
                 read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(player_bin))
@@ -523,7 +619,7 @@ def compile_targets(out, args, host, build_env=None):
             ]
             presult = json.loads(sp.check_output(pcmd, cwd=build_root, text=True, env=env).strip())
             require(
-                presult["sha256"] == sha(player_bin) and presult["triple"] == TRIPLES[target],
+                presult["sha256"] == sha(player_bin) and presult["triple"] in ACCEPTED_TRIPLES[target],
                 "Desktop player cross-build receipt and file disagree",
             )
             desktop_players[target] = player_bin
@@ -533,7 +629,7 @@ def compile_targets(out, args, host, build_env=None):
         inspections[target] = info
         binaries[target] = binary
     write(out / "binaries.json", encode(inspections))
-    return native, binaries, inspections, desktop_players, player_dir
+    return native, binaries, inspections, desktop_players, player_dir, triples
 
 
 def install_local(assets, version, out):
@@ -629,6 +725,10 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
                 args.tag,
             )
         if version_info["needsBump"]:
+            require(
+                not getattr(args, "prebuilt_targets", None),
+                "Bump and push ENGINE_VERSION before building --prebuilt-target host stages",
+            )
             revision = bump_workspace_version(args.version)
 
     out = out_override if out_override is not None else make_output_dir(
@@ -660,7 +760,10 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
     if not getattr(args, "use_prebuilt", False):
         tests(out, build_env=build_env)
     compiled = compile_targets(out, args, host, build_env=build_env)
-    if len(compiled) == 5:
+    triples = None
+    if len(compiled) == 6:
+        native, binaries, inspected, desktop_players, player_dir, triples = compiled
+    elif len(compiled) == 5:
         native, binaries, inspected, desktop_players, player_dir = compiled
     else:
         native, binaries, inspected = compiled
@@ -672,6 +775,8 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
         build_kwargs = dict(fixture=args.dry_run, include_runtime=True)
         if desktop_players:
             build_kwargs["desktop_players"] = desktop_players
+        if triples:
+            build_kwargs["triples"] = triples
         receipt = build_assets(
             ROOT, assets, args.version, native, player_dir,
             binaries, key, **build_kwargs,

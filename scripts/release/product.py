@@ -30,6 +30,12 @@ TRIPLES = {
     "linux-x64": "x86_64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-gnu",
 }
+ACCEPTED_TRIPLES = {
+    "macos-arm64": ("aarch64-apple-darwin",),
+    "linux-x64": ("x86_64-unknown-linux-gnu",),
+    "windows-x64": ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
+}
+MAC_DYLIB_RE = re.compile(r"lib(?:SDL3|crypto|ssl|brotli(?:dec|enc|common))(?:\.[0-9]+)*\.dylib")
 SCHEMA = "psychoengine.distribution.v1"
 RUNTIME = (
     "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure shots profile "
@@ -439,22 +445,93 @@ def inspect_payload(path):
     privacy.payload(path.name, path)
 
 
-def package(out, source, binary, resources, licenses, target, version, *, desktop_player=None, include_runtime=False):
+def _is_valid_x64_pe_dll(path):
+    raw = Path(path).read_bytes()
+    if len(raw) < 0x80 or raw[:2] != b"MZ":
+        return False
+    pe = int.from_bytes(raw[0x3C:0x40], "little")
+    if pe + 26 > len(raw):
+        return False
+    hdr = raw[pe:pe + 26]
+    return (
+        hdr[:6] == b"PE\x00\x00\x64\x86"
+        and hdr[24:] == b"\x0b\x02"
+        and (int.from_bytes(hdr[22:24], "little") & 0x2002) == 0x2002
+    )
+
+
+def _stage_windows_dlls(src_dir, dst_dir, *, allow_sdl=False, allow_dxc=False, expected_vc=None, fixture=False):
+    import shader_compiler
+    import vc_runtime
+
+    reviewed_dxc = {
+        f["sha256"]
+        for f in json.loads(shader_compiler.RECORD.read_text(encoding="utf-8"))["files"]
+        if f.get("distribute")
+    }
+    staged = set()
+    for entry in sorted(src_dir.iterdir()):
+        if not entry.is_file() or entry.is_symlink() or entry.suffix.lower() != ".dll":
+            continue
+        low = entry.name.lower()
+        if low in vc_runtime.ALLOWED_DLLS:
+            info = vc_runtime.inspect(entry, "x64", verify_signature=False)
+            if expected_vc is not None:
+                require(low in {k.lower() for k in expected_vc}, f"Unexpected VC++ runtime DLL {entry.name}")
+                exp_sha = next(v for k, v in expected_vc.items() if k.lower() == low)
+                require(info["sha256"] == exp_sha, f"Modified VC++ runtime DLL {entry.name}")
+            write(dst_dir / entry.name, entry.read_bytes())
+            staged.add(low)
+        elif allow_sdl and low == "sdl3.dll":
+            require(_is_valid_x64_pe_dll(entry), "Invalid SDL3.dll")
+            write(dst_dir / entry.name, entry.read_bytes())
+            staged.add(low)
+        elif allow_dxc and low == "dxcompiler.dll":
+            info = shader_compiler.inspect(entry, "x64")
+            require(shader_compiler.usable(entry), "dxcompiler.dll is too old for Dawn D3D12")
+            if not fixture:
+                require(info["sha256"] in reviewed_dxc,
+                        "dxcompiler.dll is not cleared for distribution in licenses/shader-compiler.json")
+            write(dst_dir / entry.name, entry.read_bytes())
+            staged.add(low)
+        else:
+            raise ValueError(f"Unreviewed Windows runtime DLL {entry.name}")
+    if expected_vc:
+        missing = {k.lower() for k in expected_vc} - staged
+        require(not missing, f"Missing expected VC++ runtime DLL(s): {', '.join(sorted(missing))}")
+    return staged
+
+
+def package(
+    out,
+    source,
+    binary,
+    resources,
+    licenses,
+    target,
+    version,
+    *,
+    desktop_player=None,
+    include_runtime=False,
+    triple=None,
+):
     source = source.resolve()
     require(target in TRIPLES and not out.exists() and not out.is_symlink(),
             "Choose a new distribution destination and target")
+    effective_triple = triple or TRIPLES[target]
+    require(effective_triple in ACCEPTED_TRIPLES[target], f"Unsupported triple {effective_triple} for {target}")
     build = json.loads(safe_source(resources, "build.json").read_bytes())
     lock = workspace_digest(source)
     require(build["engine"] == version and build["sources"] == lock, "Resources from a different build")
     license_data = json.loads(safe_source(licenses, "manifest.json").read_bytes())
     require(
-        license_data["target"] == TRIPLES[target] and license_data["lockSha256"] == lock,
+        license_data["target"] == effective_triple and license_data["lockSha256"] == lock,
         "License target or workspace digest changed",
     )
     require(build["fixture"] or not license_data["blockers"], "License review required before release")
     verify_cmd = [
         sys.executable, "-B", source / "scripts/release_licenses.py",
-        "--verify", "--target", TRIPLES[target], "--binary", binary.resolve(),
+        "--verify", "--target", effective_triple, "--binary", binary.resolve(),
     ]
     if not build["fixture"]:
         verify_cmd.append("--check-browser")
@@ -475,6 +552,8 @@ def package(out, source, binary, resources, licenses, target, version, *, deskto
         write(home / "PLATFORM", (target + "\n").encode())
         launcher = home / "bin" / ("pe.exe" if target == "windows-x64" else "pe")
         write(launcher, binary.read_bytes(), True)
+        if target == "windows-x64":
+            _stage_windows_dlls(binary.parent, home / "bin", fixture=build["fixture"])
         native_mac = target == "macos-arm64" and (include_runtime or not build["fixture"])
         if native_mac:
             import macos_runtime
@@ -486,26 +565,71 @@ def package(out, source, binary, resources, licenses, target, version, *, deskto
             player_name = "psychoengine-player.exe" if target == "windows-x64" else "psychoengine-player"
             write(home / "target/native" / player_name, desktop_player.read_bytes(), True)
             native_notice = licenses / "native/NATIVE-THIRD-PARTY-NOTICES.txt"
-            if native_notice.is_file() and not native_notice.is_symlink():
-                write(home / "target/native/NATIVE-THIRD-PARTY-NOTICES.txt", native_notice.read_bytes())
+            staged_notice = desktop_player.parent / "NATIVE-THIRD-PARTY-NOTICES.txt"
             receipt_file = desktop_player.parent / "psychoengine-player.json"
+            receipt = json.loads(receipt_file.read_bytes()) if (receipt_file.is_file() and not receipt_file.is_symlink()) else None
+            if target == "windows-x64" and receipt is not None and staged_notice.is_file() and not staged_notice.is_symlink():
+                # Native Windows builds append verified VC++ Runtime and DXC sections to NATIVE-THIRD-PARTY-NOTICES.txt.
+                base_notice_text = native_notice.read_text(encoding="utf-8").rstrip("\n")
+                staged_notice_bytes = privacy.payload("NATIVE-THIRD-PARTY-NOTICES.txt", staged_notice)
+                require(
+                    staged_notice_bytes.decode("utf-8").startswith(base_notice_text)
+                    and receipt.get("noticesSha256") == hashlib.sha256(staged_notice_bytes).hexdigest(),
+                    "Windows desktop player notices do not match the base inventory and receipt",
+                )
+                write(home / "target/native/NATIVE-THIRD-PARTY-NOTICES.txt", staged_notice_bytes)
+            elif native_notice.is_file() and not native_notice.is_symlink():
+                write(home / "target/native/NATIVE-THIRD-PARTY-NOTICES.txt", native_notice.read_bytes())
             if native_mac:
-                require(receipt_file.is_file() and not receipt_file.is_symlink(), "Missing native receipt")
-                receipt = json.loads(receipt_file.read_bytes())
+                require(receipt is not None, "Missing native receipt")
                 require(receipt.get("sha256") == sha(desktop_player)
                         and receipt.get("noticesSha256") == sha(native_notice),
                         "Desktop player or notices do not match the native receipt")
                 libraries = receipt.get("dylibs", {})
                 require(isinstance(libraries, dict) and libraries, "Missing player library receipts")
                 for name, digest in libraries.items():
-                    require(re.fullmatch(r"lib(?:SDL3|crypto|ssl|brotli(?:dec|enc|common))(?:\.[0-9]+)*\.dylib", name),
-                            "Unreviewed player library")
+                    require(MAC_DYLIB_RE.fullmatch(name), "Unreviewed player library")
                     lib = safe_source(desktop_player.parent, name)
                     require(sha(lib) == digest, f"Modified player library {name}")
                     write(home / "target/native" / name, lib.read_bytes(), True)
                 macos_runtime.check_local(home / "target/native" / player_name, set(libraries))
+            elif target == "windows-x64":
+                expected_vc = None
+                if receipt is not None:
+                    require(receipt.get("sha256") == sha(desktop_player),
+                            "Windows desktop player does not match psychoengine-player.json")
+                    expected_vc = receipt.get("runtimeDlls") or {}
+                _stage_windows_dlls(
+                    desktop_player.parent,
+                    home / "target/native",
+                    allow_sdl=True,
+                    allow_dxc=True,
+                    expected_vc=expected_vc,
+                    fixture=build["fixture"],
+                )
             if receipt_file.is_file() and not receipt_file.is_symlink():
                 write(home / "target/native/psychoengine-player.json", receipt_file.read_bytes())
+            # Stage authoring GPU worker (`target/native/authoring/psychoengine-player(.exe)`) when present.
+            auth_dir = desktop_player.parent / "authoring"
+            auth_bin = auth_dir / player_name
+            if auth_bin.is_file() and not auth_bin.is_symlink():
+                release_env.verify(auth_bin)
+                write(home / "target/native/authoring" / player_name, auth_bin.read_bytes(), True)
+                if native_mac:
+                    auth_libs = set()
+                    for lib in sorted(auth_dir.iterdir()):
+                        if lib.is_file() and not lib.is_symlink() and MAC_DYLIB_RE.fullmatch(lib.name):
+                            write(home / "target/native/authoring" / lib.name, lib.read_bytes(), True)
+                            auth_libs.add(lib.name)
+                    macos_runtime.check_local(home / "target/native/authoring" / player_name, auth_libs)
+                elif target == "windows-x64":
+                    _stage_windows_dlls(
+                        auth_dir,
+                        home / "target/native/authoring",
+                        allow_sdl=True,
+                        allow_dxc=True,
+                        fixture=build["fixture"],
+                    )
         for key, p in entries(resources):
             require(allow_common(key), "Unexpected shared resource " + key)
             write(home / key, p.read_bytes(), key == "scripts/install.sh")

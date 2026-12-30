@@ -45,12 +45,14 @@ def check_package(artifact, manifest, verified):
 
 
 def build_assets(root, folder, version, native, player, binaries, private, *, fixture, desktop_players=None,
-                 include_runtime=False):
+                 include_runtime=False, triples=None):
     root = root.resolve()
     folder = folder.absolute()
     require(binaries and binaries.keys() <= TRIPLES.keys(), "Unknown or missing release target")
     if desktop_players is not None:
         require(desktop_players.keys() <= TRIPLES.keys(), "Unknown desktop player target")
+    if triples is not None:
+        require(triples.keys() <= TRIPLES.keys(), "Unknown target triple override")
     require(folder.name == "v" + version and not folder.exists() and not folder.is_symlink(),
             "Expected a new vVERSION folder")
     folder.mkdir(parents=True)
@@ -60,13 +62,14 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
     packages = {}
     for target, binary in sorted(binaries.items()):
         print("Packaging", version, target, flush=True)
+        effective_triple = (triples or {}).get(target, TRIPLES[target])
         staging = folder.parent / ("staging-" + version) / target
         staging.mkdir(parents=True)
         licenses = staging / "notices"
         out = staging / "psychoengine"
         notices = as_json(
             root, "release_licenses.py", licenses,
-            "--target", TRIPLES[target],
+            "--target", effective_triple,
             "--binary", binary.resolve(),
             *([] if fixture else ["--strict"]),
         )
@@ -75,6 +78,7 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
             out, root, binary.resolve(), shared, licenses, target, version,
             desktop_player=desktop_bin.resolve() if desktop_bin else None,
             include_runtime=include_runtime,
+            triple=effective_triple,
         )
         verified = verify_product(out, built["sha256"])
         require(verified == built, "Package changed between generation and verification")
