@@ -57,6 +57,7 @@
 @pe_inside = private thread_local global i32 0, align 4
 @pe_owned = private thread_local global ptr null, align 4
 @pe_claimed = private thread_local global ptr null, align 4
+@pe_helper_warm = private thread_local global i32 0, align 4
 ; Work beside the caller's own, see @pe_thread_post. One lane for drawing at 0 and
 ; one for the simulation at 16, each like those in @pe_cpu.
 @pe_side = private global [32 x i32] zeroinitializer, align 128
@@ -1194,7 +1195,7 @@ join:
   %released = icmp eq i32 %remaining, 0
   br i1 %released, label %joined, label %check_spin
 check_spin:
-  %keep_spinning = icmp ult i32 %spins, 256
+  %keep_spinning = icmp ult i32 %spins, 4096
   br i1 %keep_spinning, label %spin, label %wait
 spin:
   %next_spins = add i32 %spins, 1
@@ -1357,6 +1358,8 @@ retry:
 
 define i32 @pe_prepare_help() "wasm-export-name"="pe_prepare_help" {
 entry:
+  br label %try_lanes
+try_lanes:
   %beside = call i32 @pe_side_join(ptr @pe_side)
   %none = icmp eq i32 %beside, 0
   br i1 %none, label %lanes, label %yes
@@ -1370,9 +1373,40 @@ spare:
   br i1 %unasked, label %last, label %yes
 last:
   %tick = call i32 @pe_join(ptr getelementptr (i32, ptr @pe_cpu, i32 32))
-  ret i32 %tick
+  %did_tick = icmp ne i32 %tick, 0
+  br i1 %did_tick, label %yes, label %check_warm
+check_warm:
+  %warm = load i32, ptr @pe_helper_warm, align 4
+  %is_warm = icmp ne i32 %warm, 0
+  br i1 %is_warm, label %warm_start, label %sleep
+warm_start:
+  store i32 0, ptr @pe_helper_warm, align 4
+  br label %warm_poll
+warm_poll:
+  %iter = phi i32 [ 0, %warm_start ], [ %niter, %warm_next ]
+  %stop = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 2) monotonic, align 4
+  %stopping = icmp ne i32 %stop, 0
+  br i1 %stopping, label %sleep, label %warm_check
+warm_check:
+  %w0 = load atomic i32, ptr @pe_side monotonic, align 4
+  %w1 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 16) monotonic, align 4
+  %w2 = load atomic i32, ptr getelementptr (i32, ptr @pe_side, i32 16) monotonic, align 4
+  %w3 = load atomic i32, ptr getelementptr (i32, ptr @pe_cpu, i32 32) monotonic, align 4
+  %o01 = or i32 %w0, %w1
+  %o23 = or i32 %w2, %w3
+  %oall = or i32 %o01, %o23
+  %any_open = and i32 %oall, 1
+  %has_work = icmp ne i32 %any_open, 0
+  br i1 %has_work, label %try_lanes, label %warm_next
+warm_next:
+  %niter = add nuw i32 %iter, 1
+  %keep = icmp ult i32 %niter, 32768
+  br i1 %keep, label %warm_poll, label %sleep
 yes:
+  store i32 1, ptr @pe_helper_warm, align 4
   ret i32 1
+sleep:
+  ret i32 0
 }
 
 ; Takes a lane back from the helpers after its owner failed.

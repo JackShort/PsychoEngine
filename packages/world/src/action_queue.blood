@@ -62,8 +62,34 @@ priv struct WaitingControl {
     confirmed: f64
     levels: Vec<f64>
     stamps: Vec<Option<u16>> = []
+    head: u64 = 0u64
     /// What the last sample offered, until a tick takes it
     offered: Option<f64>
+}
+
+priv fn WaitingControl.pending(c: WaitingControl) -> u64 { c.levels.len() - c.head }
+
+priv fn WaitingControl.has_pending(c: WaitingControl) -> bool { c.head < c.levels.len() }
+
+priv fn WaitingControl.pop_front(mut c: WaitingControl) {
+    c.head += 1u64
+    if c.head >= c.levels.len() {
+        c.levels.clear()
+        c.stamps.clear()
+        c.head = 0u64
+    }
+}
+
+priv fn WaitingControl.compact(mut c: WaitingControl) {
+    if c.head == 0u64 { return }
+    let live = c.levels.len() - c.head
+    for i in 0u64..live {
+        c.levels[i] = c.levels[c.head + i]
+        c.stamps[i] = c.stamps[c.head + i]
+    }
+    c.levels.truncate(live)
+    c.stamps.truncate(live)
+    c.head = 0u64
 }
 
 pub struct InputChange {
@@ -147,16 +173,31 @@ priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool, source:
     if q.controls[at].value == value { return }
     q.controls[at].value = value
     // Who turns round at once wants no tick of standing in between.
-    let n = q.controls[at].levels.len()
+    let n = q.controls[at].pending()
     if !is_action && n > 0u64 {
-        let prior = if n >= 2u64 { q.controls[at].levels[n - 2u64] } else { q.controls[at].confirmed }
-        if value * prior < 0.0 && q.controls[at].levels[n - 1u64] == 0.0 { q.controls[at].levels.truncate(n - 1u64); q.controls[at].stamps.truncate(n - 1u64) }
+        let len = q.controls[at].levels.len()
+        let prior = if n >= 2u64 { q.controls[at].levels[len - 2u64] } else { q.controls[at].confirmed }
+        if value * prior < 0.0 && q.controls[at].levels[len - 1u64] == 0.0 {
+            q.controls[at].levels.truncate(len - 1u64)
+            q.controls[at].stamps.truncate(len - 1u64)
+            if q.controls[at].head >= q.controls[at].levels.len() {
+                q.controls[at].levels.clear()
+                q.controls[at].stamps.clear()
+                q.controls[at].head = 0u64
+            }
+        }
     }
-    if q.controls[at].levels.len() >= MOST_WAITING {
+    if q.controls[at].pending() >= MOST_WAITING {
         // A press and its release, so that nothing stays held. The first one was offered already.
-        for _ in 0u32..2u32 {
-            let _ = q.controls[at].levels.remove(1u64) catch { _ => return }
-            let _ = q.controls[at].stamps.remove(1u64) catch { _ => return }
+        q.controls[at].compact()
+        let len = q.controls[at].levels.len()
+        if len > 2u64 {
+            for k in 3u64..len {
+                q.controls[at].levels[k - 2u64] = q.controls[at].levels[k]
+                q.controls[at].stamps[k - 2u64] = q.controls[at].stamps[k]
+            }
+            q.controls[at].levels.truncate(len - 2u64)
+            q.controls[at].stamps.truncate(len - 2u64)
         }
         q.dropped += 2u32
     }
@@ -168,8 +209,8 @@ priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool, source:
 pub fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe_codec.SortedMap<f64> {
     let sums = levels.clone_map()
     for i in 0u64..q.controls.len() {
-        let waits = !q.controls[i].levels.is_empty()
-        let v = if waits { q.controls[i].levels[0u64] } else { q.controls[i].value }
+        let waits = q.controls[i].has_pending()
+        let v = if waits { q.controls[i].levels[q.controls[i].head] } else { q.controls[i].value }
         q.controls[i].offered = if waits { .Some(v) } else { .None }
         let id = q.controls[i].id.clone()
         let sum = control_level((sums.get_cloned(id) ?? 0.0) + v)
@@ -190,9 +231,8 @@ fn ActionQueue.commit(mut q: ActionQueue) {
         let .Some(v) = q.controls[i].offered else { continue }
         q.controls[i].offered = .None
         q.controls[i].confirmed = v
-        if !q.controls[i].levels.is_empty() && q.controls[i].levels[0u64] == v {
-            let _ = q.controls[i].levels.remove(0u64) catch { _ => return }
-            let _ = q.controls[i].stamps.remove(0u64) catch { _ => return }
+        if q.controls[i].has_pending() && q.controls[i].levels[q.controls[i].head] == v {
+            q.controls[i].pop_front()
         }
     }
 }
@@ -231,7 +271,7 @@ pub fn ActionQueue.subticks(q: ActionQueue) -> pe_codec.SortedMap<f64> {
     let stamps = pe_codec.SortedMap.new<f64>()
     for i in 0u64..q.controls.len() {
         let key = q.controls[i]
-        if !key.levels.is_empty() && key.levels[0u64] != 0.0 && key.stamps[0u64] is .Some(stamp) {
+        if key.has_pending() && key.levels[key.head] != 0.0 && key.stamps[key.head] is .Some(stamp) {
             let _ = stamps.insert(key.id.clone(), stamp.to_f64() / 1000.0)
         }
     }

@@ -1,0 +1,342 @@
+/// Wave W12B Track 1 Pure-Blood Unit & Integration Test Suite:
+///   1. Full 10-slot `LiveFrameSpine` RDG transient aliasing @ 2560x1440 (1440p):
+///      exact `[first_slot, last_slot]` liveness, optimal interval-graph texture coloring,
+///      best-fit buffer bin-packing, >= 40% VRAM reduction, 0 aliasing hazards, valid JSON.
+///   2. Live `RdgAliasedPool` allocation on `Keeper`: proves actual `Keeper.total()` matches
+///      aliased physical bytes (NOT unaliased sum), O(1) virtual->physical handle resolution,
+///      rollback on `KeepError.Full` with 0 leaks, and idempotent `give_back` leaving 0 leaks.
+///   3. Aliasing safety invariants: persistent resources NEVER alias, concurrent `AsyncScheduleWave`
+///      resources NEVER alias, and `BUF_MAP_READ` buffers NEVER mix with `BUF_STORAGE`.
+///   4. `AsyncComputeSchedule` DAG dependency analysis & `compare_async_overlap` against
+///      `W10B-TIMESTAMPS` (`analyze_gpu_intervals`) comparing `serialize_passes=true` vs `false`.
+///   5. `PsoPrewarmCache`: bijective `Signals`/`RenderToggles` bit-packing, deterministic 48B
+///      `PsoKey`, shader module deduplication, batch pre-warming (100% Frame 1 hit rate, 0 misses),
+///      bit-identical `pso_manifest.json` round-trip, and `give_back` leaving 0 leaked GPU leases.
+namespace pe_render
+
+priv const W12B_TEST_COMPUTE_WGSL: str = "
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+    out_buf[gid.x] = gid.x * 3u + 1u;
+}
+"
+
+priv const W12B_TEST_RENDER_WGSL: str = "
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(vi & 2u) * 2.0 - 1.0;
+    return vec4f(x, y, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4f {
+    return vec4f(0.25, 0.5, 0.75, 1.0);
+}
+"
+
+test "w12b_rdg_1440p_full_spine_aliasing_savings_and_zero_hazards" {
+    // Compact Copy descriptors stay strictly under the 64-byte guard limit.
+    assert std.mem.size_of<RdgTextureSpec>() < 64u64
+    assert std.mem.size_of<RdgBufferSpec>() < 64u64
+    assert std.mem.size_of<RdgLiveness>() < 64u64
+    assert std.mem.size_of<PsoKey>() < 64u64
+    assert std.mem.size_of<PsoTargetKey>() < 64u64
+
+    let (g, h) = build_w12_spine_rdg(2560u32, 1440u32, RenderToggles.all_w10_enabled())
+    let plan = g.compile()
+
+    // Zero aliasing hazards & zero async-wave dependency hazards!
+    assert plan.metrics.hazard_count == 0u32
+    assert plan.async_schedule.hazard_count == 0u32
+
+    // Exact [first_slot, last_slot] liveness intervals across all 10 SpineSlots (0..=9).
+    let depth_lv = plan.liveness[h.scene_depth.to_u64()]
+    assert depth_lv.used && depth_lv.first_slot == 0u32 && depth_lv.last_slot == 8u32
+    let hdr_lv = plan.liveness[h.hdr_scene_color.to_u64()]
+    assert hdr_lv.used && hdr_lv.first_slot == 2u32 && hdr_lv.last_slot == 7u32
+    let disp_lv = plan.liveness[h.display_pq_out.to_u64()]
+    assert disp_lv.used && disp_lv.first_slot == 9u32 && disp_lv.last_slot == 9u32
+
+    // Substantial real VRAM reduction (40-70%+) across full 1440p W10/W12 spine!
+    assert plan.metrics.virtual_textures > plan.metrics.physical_textures
+    assert plan.metrics.virtual_buffers > plan.metrics.physical_buffers
+    assert plan.metrics.aliased_reuses >= 15u32
+    assert plan.metrics.savings_pct >= 45.0f64
+    assert plan.metrics.aliased_total_bytes() < plan.metrics.unaliased_total_bytes()
+    assert plan.metrics.saved_bytes() > 250u64 << 20u64 // > 250 MiB saved at 1440p!
+
+    // JSON report parses cleanly via std.json.Value.
+    let json = plan.to_json()
+    let parsed = std.json.Value.parse(json) catch { _ => { assert false; return } }
+    assert parsed.get_view("savingsPct") is .Some(_)
+    assert parsed.get_view("asyncSchedule") is .Some(_)
+    assert json.contains("\"hazardCount\":0")
+}
+
+test "w12b_rdg_aliased_pool_live_keeper_allocation_and_zero_leaks" {
+    let (g, h) = build_w12_spine_rdg(2560u32, 1440u32, RenderToggles.all_w10_enabled())
+    let plan = g.compile()
+    assert plan.metrics.hazard_count == 0u32
+
+    // Allocate ONLY the aliased physical backing resources on Keeper!
+    let k = Keeper.new(2560u32, 1440u32, 2u64 << 30u64)
+    let pool = RdgAliasedPool.allocate(mut k, plan)?
+    assert pool.allocated_bytes == plan.metrics.aliased_total_bytes()
+    assert k.total() == plan.metrics.aliased_total_bytes()
+    assert pool.allocated_bytes < pool.unaliased_bytes
+    assert pool.saved_pct() >= 45.0f64
+
+    // Every virtual texture/buffer resolves in O(1) to a valid physical GPU handle.
+    assert pool.image_for(h.scene_depth) is .Some(_)
+    assert pool.view_for(h.hdr_scene_color) is .Some(_)
+    assert pool.view_for(h.display_pq_out) is .Some(_)
+    assert pool.buffer_for(h.hair_xpbd_buf) is .Some(_)
+    assert pool.buffer_for(h.hwrt_tlas_scratch) is .Some(_)
+
+    // Upscaled HDR (slot 8..9) aliases an earlier RGBA16F slot (e.g. hdr_scene_color or post scratch)
+    // and never collides with scene_depth (different format)!
+    let .Some(depth_img) = pool.image_for(h.scene_depth) else { assert false; return }
+    let .Some(hdr_img) = pool.image_for(h.hdr_scene_color) else { assert false; return }
+    assert depth_img.id != hdr_img.id
+
+    // Physical texture count on Keeper equals plan.physical_textures.len(), NOT virtual count!
+    assert pool.physical_images.len() == plan.physical_textures.len()
+    assert pool.physical_buffers.len() == plan.physical_buffers.len()
+
+    // Idempotent give_back + submit + fence completion leaves 0 bytes and 0 leaked GPU leases!
+    pool.give_back(mut k)
+    pool.give_back(mut k)
+    let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fence)
+    assert k.total() == 0u64
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+
+    // Rollback check: tiny Keeper budget rejects cleanly with ZERO leaked leases!
+    let k_tiny = Keeper.new(2560u32, 1440u32, 64u64 << 20u64)
+    let failed = false
+    let _ = RdgAliasedPool.allocate(mut k_tiny, plan) catch {
+        _ => {
+            failed = true
+            RdgAliasedPool {
+                physical_images: [], physical_views: [], physical_image_pools: []
+                physical_buffers: [], physical_buffer_pools: []
+                virtual_kinds: [], virtual_to_physical: []
+                unaliased_bytes: 0u64, allocated_bytes: 0u64, released: true
+            }
+        }
+    }
+    assert failed
+    let f_tiny = k_tiny.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k_tiny.dev.complete_fence(f_tiny)
+    assert k_tiny.total() == 0u64
+    assert k_tiny.dev.leases.live_count() == 0u64
+}
+
+test "w12b_rdg_persistent_async_wave_and_map_class_never_alias" {
+    let g = RdgGraph.new(1280u32, 720u32)
+    let spec = RdgTextureSpec { width: 1280u32, height: 720u32, format: pe_gpu_abi.FMT_RGBA16FLOAT }
+
+    // 1. Persistent history texture in slot 0 vs transient texture in slot 5 -> must NOT alias!
+    let pers = g.declare_persistent_texture("temporal_history", .Rest, spec)
+    let tr_late = g.declare_transient_texture("late_scratch", .Rest, spec)
+
+    // 2. Concurrent Wave 0 graphics tex vs async-compute tex -> must NOT alias!
+    let gfx_tex = g.declare_transient_texture("wave0_gfx_tex", .Rest, spec)
+    let async_tex = g.declare_transient_texture("wave0_async_tex", .Rest, spec)
+
+    // 3. Disjoint transient textures in slot 2 and slot 6 -> MUST alias onto 1 physical texture!
+    let tr_early = g.declare_transient_texture("slot2_scratch", .Rest, spec)
+    let tr_mid = g.declare_transient_texture("slot6_scratch", .Rest, spec)
+
+    // 4. MAP_READ buffer in slot 0 vs STORAGE buffer in slot 5 -> must NOT alias (map class)!
+    let staging = g.declare_transient_buffer("readback_staging", .Rest, RdgBufferSpec {
+        size: 65536u64, usage: gpu.BUF_MAP_READ | gpu.BUF_COPY_DST
+    })
+    let dev_buf = g.declare_transient_buffer("gpu_storage_buf", .Rest, RdgBufferSpec {
+        size: 65536u64, usage: gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST
+    })
+
+    let p0 = g.add_pass("p0_gfx", .PreCompute, .Graphics, 500u32)
+    g.use_resource(p0, pers, .ReadWrite)
+    g.use_resource(p0, gfx_tex, .Write)
+    g.use_resource(p0, staging, .Write)
+
+    let p1 = g.add_pass("p1_async", .PreCompute, .AsyncCompute, 400u32)
+    g.use_resource(p1, async_tex, .Write)
+
+    let p2 = g.add_pass("p2_direct", .DirectLight, .Graphics, 600u32)
+    g.use_resource(p2, gfx_tex, .Read)
+    g.use_resource(p2, tr_early, .Write)
+
+    let p3 = g.add_pass("p3_hair", .Hair, .Graphics, 300u32)
+    g.use_resource(p3, tr_late, .Write)
+    g.use_resource(p3, dev_buf, .Write)
+
+    let p4 = g.add_pass("p4_trans", .Translucency, .Graphics, 300u32)
+    g.use_resource(p4, tr_mid, .Write)
+
+    let plan = g.compile()
+    assert plan.metrics.hazard_count == 0u32
+    // Persistent NEVER shares with any transient.
+    assert plan.virtual_to_physical[pers.to_u64()] != plan.virtual_to_physical[tr_late.to_u64()]
+    assert plan.virtual_to_physical[pers.to_u64()] != plan.virtual_to_physical[tr_early.to_u64()]
+    // Concurrent Wave 0 graphics & async compute NEVER share.
+    assert plan.virtual_to_physical[gfx_tex.to_u64()] != plan.virtual_to_physical[async_tex.to_u64()]
+    // Disjoint slot 2 and slot 6 transients DO alias (reusing same physical slot as early or async)!
+    let p_early = plan.virtual_to_physical[tr_early.to_u64()]
+    let p_mid = plan.virtual_to_physical[tr_mid.to_u64()]
+    assert p_mid == p_early || p_mid == plan.virtual_to_physical[gfx_tex.to_u64()] || p_mid == plan.virtual_to_physical[async_tex.to_u64()]
+    // MAP_READ staging and STORAGE gpu buffer NEVER share!
+    assert plan.virtual_to_physical[staging.to_u64()] != plan.virtual_to_physical[dev_buf.to_u64()]
+}
+
+test "w12b_async_compute_dag_schedule_and_interval_overlap_comparison" {
+    let (g, _) = build_w12_spine_rdg(2560u32, 1440u32, RenderToggles.all_w10_enabled())
+    let sched = build_async_compute_schedule(g)
+
+    assert sched.hazard_count == 0u32
+    assert sched.overlapping_wave_count >= 1u32
+    assert sched.overlapped_compute_passes >= 5u32
+    assert sched.estimated_saved_us > 1000u64
+    assert sched.fences.len() >= 4u64
+
+    // Wave 0 overlaps depth_vis_prepass (Graphics) with all 5 PreCompute async compute workloads!
+    let w0: view AsyncScheduleWave = sched.waves[0u64]
+    assert w0.graphics_passes.len() == 1u64
+    assert w0.async_compute_passes.len() == 5u64
+    assert w0.saved_us > 0u64
+
+    // Compare serialized vs overlapped W10B-TIMESTAMPS intervals cleanly!
+    let ms = 1_000_000u64
+    let ser_passes = [
+        GpuStageInterval.new("gfx:depth_vis_prepass", 0u64, 3u64 * ms)
+        GpuStageInterval.new("async:hair_xpbd_sim", 3u64 * ms, 5u64 * ms)
+        GpuStageInterval.new("async:hwrt_tlas_refit", 5u64 * ms, 6u64 * ms)
+        GpuStageInterval.new("async:froxel_light_cluster", 6u64 * ms, 7u64 * ms)
+    ]
+    let ov_passes = [
+        GpuStageInterval.new("gfx:depth_vis_prepass", 0u64, 3u64 * ms)
+        GpuStageInterval.new("async:hair_xpbd_sim", 0u64, 2u64 * ms)
+        GpuStageInterval.new("async:hwrt_tlas_refit", 0u64, 1u64 * ms)
+        GpuStageInterval.new("async:froxel_light_cluster", 2u64 * ms, 3u64 * ms)
+    ]
+    let ser_sum = analyze_gpu_intervals(1u32, 0u64, 7u64 * ms, ser_passes, STAGE_INTERVAL_FLAG_WHOLE | STAGE_INTERVAL_FLAG_SERIALIZED)
+    let ov_sum = analyze_gpu_intervals(2u32, 0u64, 3u64 * ms, ov_passes, STAGE_INTERVAL_FLAG_WHOLE)
+    let cmp = compare_async_overlap(ser_sum, ov_sum)
+    assert cmp.has_hardware_overlap
+    assert cmp.serialized_max_concurrency == 1u32
+    assert cmp.overlapped_max_concurrency == 3u32
+    assert cmp.gpu_ms_saved > 3.9f64 && cmp.gpu_ms_saved < 4.1f64
+    assert cmp.overlap_ratio > 2.3f64
+    let cmp_json = cmp.to_json()
+    let _ = std.json.Value.parse(cmp_json) catch { _ => { assert false; return } }
+    assert cmp_json.contains("\"hasHardwareOverlap\":true")
+}
+
+test "w12b_pso_cache_keys_prewarm_manifest_roundtrip_and_zero_leaks" {
+    // 1. Bijective bit-packing for Signals (12 flags) & RenderToggles (17 flags).
+    let sig = Signals {
+        normals: true, ids: true, material_ids: false, presentation_sim: true
+        scatter: true, feedback: true, indirect: true, glossy: false
+        baked: true, strip_lamps: true, strip_traces: false, strip_soft_shadows: true
+    }
+    assert bits_to_signals(signals_to_bits(sig)) == sig
+
+    let tog = RenderToggles.all_w10_enabled()
+    tog.vsm = true
+    tog.mega_lights = true
+    tog.svgf_realtime = true
+    assert bits_to_toggles(toggles_to_bits(tog)) == tog
+
+    // 2. serialize_passes does NOT bust the PSO key; sample_count / bindless_count / format DO!
+    let t_ser = RenderToggles { serialize_passes: true, ..tog }
+    let tgt1 = PsoTargetKey { color_format: pe_gpu_abi.FMT_RGBA16FLOAT, depth_format: pe_gpu_abi.FMT_DEPTH32FLOAT, sample_count: 1u32, bindless_count: 48u32 }
+    let tgt4 = PsoTargetKey { sample_count: 4u32, ..tgt1 }
+    let tgt16 = PsoTargetKey { bindless_count: 16u32, ..tgt1 }
+    let h_c = pso_fnv1a64(W12B_TEST_COMPUTE_WGSL)
+    let h_r = pso_fnv1a64(W12B_TEST_RENDER_WGSL)
+
+    let k_a = PsoKey.from_state(.Render, PSO_STAGE_FORWARD_OPAQUE, sig, tog, tgt1, h_r)
+    let k_b = PsoKey.from_state(.Render, PSO_STAGE_FORWARD_OPAQUE, sig, t_ser, tgt1, h_r)
+    let k_msaa = PsoKey.from_state(.Render, PSO_STAGE_FORWARD_OPAQUE, sig, tog, tgt4, h_r)
+    let k_bl = PsoKey.from_state(.Render, PSO_STAGE_FORWARD_OPAQUE, sig, tog, tgt16, h_r)
+    assert k_a == k_b && k_a.canonical_id() == k_b.canonical_id()
+    assert k_a != k_msaa && k_a != k_bl
+    assert k_a.fingerprint_u64() == k_b.fingerprint_u64()
+
+    // 3. Batch pre-warm compute + render pipelines -> 100% Frame 1 hits, 0 misses, shader dedup!
+    let k = Keeper.new(1280u32, 720u32, 256u64 << 20u64)
+    let cache = PsoPrewarmCache.new()
+    let seeded = cache.seed_spine_manifest(sig, tog, tgt1)
+    assert seeded >= 12u64
+
+    let c_key1 = PsoKey.from_state(.Compute, PSO_STAGE_HAIR_XPBD, sig, tog, PsoTargetKey { color_format: pe_gpu_abi.FMT_NONE, depth_format: pe_gpu_abi.FMT_NONE }, h_c)
+    let c_key2 = PsoKey.from_state(.Compute, PSO_STAGE_FROXEL_CLUSTER, sig, tog, PsoTargetKey { color_format: pe_gpu_abi.FMT_NONE, depth_format: pe_gpu_abi.FMT_NONE }, h_c)
+    let comp_recipes = [
+        PsoComputeRecipe { key: c_key1, label: "hair_xpbd", wgsl: W12B_TEST_COMPUTE_WGSL, entry: "main" }
+        PsoComputeRecipe { key: c_key2, label: "froxel_cluster", wgsl: W12B_TEST_COMPUTE_WGSL, entry: "main" }
+    ]
+    let r_desc = gpu.RenderPipelineDesc {
+        color_format: .Rgba16Float
+        depth_format: .None
+        depth_write: false
+        depth_compare: .Always
+        cull: .None
+        alpha_blend: false
+        vertex_stride: 0u32
+        samples: 1u32
+    }
+    let rend_recipes = [
+        PsoRenderRecipe { key: k_a, label: "forward_opaque_48bl", wgsl: W12B_TEST_RENDER_WGSL, vs_entry: "vs_main", fs_entry: "fs_main", desc: r_desc }
+        PsoRenderRecipe { key: k_bl, label: "forward_opaque_16bl", wgsl: W12B_TEST_RENDER_WGSL, vs_entry: "vs_main", fs_entry: "fs_main", desc: r_desc }
+    ]
+
+    assert cache.prewarm_compute_batch(mut k, comp_recipes)? == 2u64
+    assert cache.prewarm_render_batch(mut k, rend_recipes)? == 2u64
+    assert cache.prewarm_compiled == 4u64
+    assert cache.cache_misses == 0u64
+
+    // Frame 1 lookups hit 100% of pre-warmed entries with ZERO misses & ZERO first-frame hitch!
+    let p_c1 = cache.get_or_compile_compute(mut k, comp_recipes[0u64], .FirstFrame)?
+    let p_c2 = cache.get_or_compile_compute(mut k, comp_recipes[1u64], .FirstFrame)?
+    let p_r1 = cache.get_or_compile_render(mut k, rend_recipes[0u64], .FirstFrame)?
+    let p_r2 = cache.get_or_compile_render(mut k, rend_recipes[1u64], .FirstFrame)?
+    assert p_c1.id != p_c2.id && p_r1.id != p_r2.id
+    let st = cache.stats()
+    assert st.cache_hits == 4u64 && st.cache_misses == 0u64
+    assert st.hit_rate_pct() == 100.0f64
+    assert st.first_frame_hitch_ms == 0.0f64
+
+    // 4. Deterministic pso_manifest.json export & reload into fresh PsoPrewarmCache!
+    let json1 = cache.to_manifest_json()
+    let json2 = cache.to_manifest_json()
+    assert json1 == json2
+    assert json1.contains("\"schema\":\"pe.pso_manifest.v1\"")
+    assert json1.contains("\"cacheHits\":4")
+    assert json1.contains("\"cacheMisses\":0")
+
+    let reloaded = PsoPrewarmCache.new()
+    let n_loaded = reloaded.load_manifest_json(json1)?
+    assert n_loaded == cache.manifest_entries.len()
+    assert reloaded.in_manifest(k_a)
+    assert reloaded.in_manifest(k_bl)
+    assert reloaded.in_manifest(c_key1)
+    assert reloaded.in_manifest(c_key2)
+
+    // Invalid schema is cleanly rejected!
+    let bad_rejected = false
+    let _ = reloaded.load_manifest_json("{\"schema\":\"wrong.v0\",\"entries\":[]}") catch {
+        _ => { bad_rejected = true; 0u64 }
+    }
+    assert bad_rejected
+
+    // 5. Idempotent give_back retires every pipeline + deduplicated shader module -> 0 leaked leases!
+    cache.give_back(mut k)
+    cache.give_back(mut k)
+    let fence = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(fence)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}

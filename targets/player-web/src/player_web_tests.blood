@@ -3576,13 +3576,71 @@ priv fn web_scale_ui(n: u64) -> Option<pe_ui.SimState> {
     }
 }
 
+priv fn web_scale_terrain(n: u64) -> Option<pe_terrain.SimState> {
+    let game = r#"{"schema":1,"id":"web-trn","name":"Terrain","scene":"main","seed":19,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"terrain":{"enabled":true,"id":"scale_trn"}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = web_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin: pe_terrain.Sim<world.NoPlugins> = pe_terrain.Sim {}
+    let .Ok(st) = try world.WorldPlugin.start(plugin, proj, "{\"enabled\":true,\"id\":\"scale_trn\"}", 19u32, terrain) else {
+        assert false
+        return .None
+    }
+    let ids = Vec.with_capacity<str>(n)
+    for i in 0u64..n { ids.push("web_trn_part_${i}") }
+    st.authored_ids = std.Cow.new(move ids)
+    .Some(move st)
+}
+
+priv fn web_scale_cinema(n: u64) -> Option<pe_cinema.SimState> {
+    let game = r#"{"schema":1,"id":"web-cin","name":"Cinema","scene":"main","seed":23,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"cinema":{"enabled":true}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+    let proj = web_scale_project(game, scene, "")
+    let terrain = proj.game.terrain_or_default()
+    let plugin = pe_cinema.CinemaSimPlugin {}
+    let issues = Vec.new<world.Issue>()
+    let .Some(st) = world.start_plugin<pe_cinema.SimState, world.NoPlugins, pe_cinema.CinemaSimPlugin>(plugin, proj, 23u32, terrain, mut issues) else {
+        assert false
+        return .None
+    }
+    let rigs = Vec.with_capacity<std.Cow<pe_cinema.LiveCameraRigEntry>>(n)
+    let spec_v = pe_cinema.parse_json_str("{\"kind\":\"dolly\",\"name\":\"web_rig\",\"rail\":{\"mode\":\"catmullRom\",\"waypoints\":[{\"position\":[0,2,6]},{\"position\":[4,2,6]}]}}") catch { _ => std.json.Value.Null }
+    let .Ok(spec) = try pe_cinema.ShotRigSpec.from_json(spec_v) else { assert false; return .None }
+    for i in 0u64..n {
+        let eid = "web_cam_rig_${i}"
+        let rig = spec.build_camera_rig(eid, 4.0, 35.0, 2.8, 36.0, 20.25, pe_math.DVec3.zero())
+        rigs.push(std.Cow.new(pe_cinema.LiveCameraRigEntry {
+            entity_id: move eid
+            actor_id: .None
+            kind: spec.kind
+            spec: spec.clone_rig_spec()
+            rig: move rig
+            follow_target: .None
+            focus_target: .None
+            focus_distance: .None
+            active: true
+            last_eye: [0.0, 2.0, 6.0]
+            last_target: [0.0, 0.0, 0.0]
+            last_rotation: [0.0, 0.0, 0.0, 1.0]
+            last_focus_m: 5.0
+            last_focal_mm: 35.0
+            last_fov_y_deg: 37.8
+            last_trauma: 0.0
+            last_rail_s: 0.0
+            step_count: 0u64
+        }))
+    }
+    st.rigs = std.Cow.new(move rigs)
+    .Some(move st)
+}
+
 priv fn share_state<S>(move state: Option<S>) -> Option<std.Cow<S>> {
     match move state { .Some(s) => .Some(std.Cow.new(move s)), .None => .None }
 }
 
-priv fn build_web_all14_set(n: u64) -> WebPluginSet {
+priv fn build_web_all16_set(n: u64) -> WebPluginSet {
     let set = WebPluginSet.new()
-    for idx in 0u64..14u64 { set.order.push(idx) }
+    for idx in 0u64..16u64 { set.order.push(idx) }
     set.slots.push(WebPluginSlots {
         ocean: share_state(web_scale_ocean(n))
         destruction: .Some(std.Cow.new(web_scale_destruction(n)))
@@ -3598,12 +3656,14 @@ priv fn build_web_all14_set(n: u64) -> WebPluginSet {
         animation: .Some(std.Cow.new(web_scale_animation(n)))
         audio: .Some(std.Cow.new(web_scale_audio(n)))
         ui: share_state(web_scale_ui(n))
+        terrain: share_state(web_scale_terrain(n))
+        cinema: share_state(web_scale_cinema(n))
     })
-    assert set.active_names().len() == 14u64
+    assert set.active_names().len() == 16u64
     move set
 }
 
-priv fn assert_web_all14_tables_present(s: WebPluginSet, n: u64) {
+priv fn assert_web_all16_tables_present(s: WebPluginSet, n: u64) {
     assert !s.slots.is_empty()
     let .Some(oc_b) = s.slots[0u64].ocean else { assert false; return }
     assert oc_b.view().ocean.config.view().bodies.len() == n && oc_b.view().ocean.piece_parts.len() == n
@@ -3639,10 +3699,14 @@ priv fn assert_web_all14_tables_present(s: WebPluginSet, n: u64) {
     assert !ui_b.view().source_json.is_empty()
     let .Some(sess) = ui_b.view().session else { assert false; return }
     assert sess.tree.view().nodes.len() >= n && sess.atlas.view().quads.len() >= n
+    let .Some(tr_b) = s.slots[0u64].terrain else { assert false; return }
+    assert tr_b.view().authored_ids.view().len() == n
+    let .Some(ci_b) = s.slots[0u64].cinema else { assert false; return }
+    assert ci_b.view().rigs.view().len() == n
 }
 
 /// What the first change of a tick costs in every plugin: its state becomes the set's own.
-priv fn change_all_14(mut s: WebPluginSet) {
+priv fn change_all_16(mut s: WebPluginSet) {
     if s.slots[0u64].ocean.take() is .Some(shared) {
         let _ = shared.edit()
         s.slots[0u64].ocean = .Some(move shared)
@@ -3699,23 +3763,57 @@ priv fn change_all_14(mut s: WebPluginSet) {
         let _ = shared.edit()
         s.slots[0u64].ui = .Some(move shared)
     }
+    if s.slots[0u64].terrain.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].terrain = .Some(move shared)
+    }
+    if s.slots[0u64].cinema.take() is .Some(shared) {
+        let _ = shared.edit()
+        s.slots[0u64].cinema = .Some(move shared)
+    }
 }
 
-test "WebPluginSet: a changed copy of all 14 plugins costs the same for small and large tables" {
+test "WebPluginSet: a changed copy of all 16 plugins costs the same for small and large tables" {
     let copies = Vec.new<u64>()
     let changes = Vec.new<u64>()
     for n in [4u64, 100u64] {
-        let base = build_web_all14_set(n)
-        assert_web_all14_tables_present(base, n)
+        let base = build_web_all16_set(n)
+        assert_web_all16_tables_present(base, n)
         let before = std.perf.heap_allocs()
         let copy = world.PluginSet.duplicate(base)
         copies.push(std.perf.heap_allocs() - before)
         let shared = std.perf.heap_allocs()
-        change_all_14(mut copy)
+        change_all_16(mut copy)
         changes.push(std.perf.heap_allocs() - shared)
-        assert_web_all14_tables_present(copy, n)
-        assert_web_all14_tables_present(base, n)
+        assert_web_all16_tables_present(copy, n)
+        assert_web_all16_tables_present(base, n)
     }
     std.test.assert_eq("WebPluginSet copy allocs", copies[1u64], copies[0u64])
     std.test.assert_eq("WebPluginSet first change allocs", changes[1u64], changes[0u64])
+}
+
+test "WebPluginSet mounts live terrain collider sync and cinema CameraRig ticking" {
+    let game = r#"{"schema":1,"id":"web-tc","name":"TerrainCinema","scene":"main","seed":53,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"terrain":{"enabled":true,"id":"web_valley","spec":{"id":"web_valley","seed":53,"bounds":{"min":[-32,-32],"max":[32,32],"minY":-32,"maxY":128},"partitionSize":32,"resolution":"draft","modifiers":[{"kind":"landform","primitive":"flat","offsetY":2.0}]}},"cinema":{"enabled":true}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[-6,3,8]},"Camera":{"target":[0,1,0],"fov":50},"PluginData":{"cinema.CameraRig":{"kind":"dolly","name":"web_dolly","durationSec":2.0,"lookTarget":[0,1,0],"rail":{"mode":"catmullRom","waypoints":[{"position":[-6,3,8]},{"position":[6,3,8]}]}}}}}]}"#
+    let proj = web_scale_project(game, scene, "")
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), WebPluginSet.new(), 53u32) else {
+        assert false
+        return
+    }
+    let names = run.plugins.active_names()
+    assert names.contains("terrain") && names.contains("cinema")
+    assert run.step_n(10u32) is .Ok(_)
+    let at = world.PluginTick.at(10u32, 53u32, -10.0f32)
+    let pose_res = world.PluginSet.query(
+        run.plugins, "cinema", "cameraPose", "{\"entity\":\"camera\"}", at,
+        run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+    )
+    let .Ok(pose_json) = pose_res else { assert false; return }
+    assert pose_json.contains("\"found\":true") && pose_json.contains("\"stepCount\":10")
+    let crater_res = world.PluginSet.command(
+        mut run.plugins, "terrain", "crater", "{\"x\":0,\"z\":0,\"radius\":6,\"depth\":3}", at,
+        run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    let .Ok(crater_json) = crater_res else { assert false; return }
+    assert crater_json.contains("\"syncedColliders\":") && !crater_json.contains("\"syncedColliders\":0")
 }

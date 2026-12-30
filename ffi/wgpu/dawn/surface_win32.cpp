@@ -237,9 +237,21 @@ ComPtr<IDXGIAdapter3> findDxgiAdapter(const Context &c) {
     }
     return nullptr;
 }
+// Canonical cross-platform CS_* color-space enum (shared 1:1 with ffi/wgpu/raw.blood):
+//   0 = CS_SRGB                 (SDR sRGB Rec.709 G22 P709)
+//   1 = CS_DISPLAY_P3           (Extended Display-P3 / scRGB G10 P709)
+//   2 = CS_EXTENDED_SRGB_LINEAR (Extended Linear sRGB / scRGB G10 P709)
+//   3 = CS_HDR10_PQ_REC2020     (HDR10 Rec.2020 PQ ST.2084 G2084 P2020)
+//   4 = CS_HLG_REC2020          (ITU-R BT.2100 HLG Rec.2020)
+constexpr U kCsSrgb = 0u;
+constexpr U kCsDisplayP3 = 1u;
+constexpr U kCsExtendedSrgbLinear = 2u;
+constexpr U kCsHdr10PqRec2020 = 3u;
+constexpr U kCsHlgRec2020 = 4u;
+
 struct Win32SurfaceState {
     HWND hwnd = nullptr;
-    U space = 0; // 0 = sRGB SDR, 1 = scRGB extended linear (G10 P709), 2 = HDR10 Rec.2020 PQ ST.2084 (G2084 P2020)
+    U space = kCsSrgb;
     float minNits = 0.001f;
     float maxNits = 1000.0f;
     float maxCll = 1000.0f;
@@ -349,9 +361,11 @@ bool applyDxgiSwapChainHdr(IDXGISwapChain4 *swapChain, U space, const DXGI_HDR_M
                            std::string &error) {
     if (!swapChain)
         return true;
-    const DXGI_COLOR_SPACE_TYPE cs = space == 2u   ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                                     : space == 1u ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    const bool isHdr10OrHlg = (space == kCsHdr10PqRec2020 || space == kCsHlgRec2020);
+    const bool isExtendedLinear = (space == kCsDisplayP3 || space == kCsExtendedSrgbLinear);
+    const DXGI_COLOR_SPACE_TYPE cs = isHdr10OrHlg       ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                     : isExtendedLinear ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                        : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     UINT support = 0u;
     if (FAILED(swapChain->CheckColorSpaceSupport(cs, &support)) ||
         !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
@@ -362,13 +376,13 @@ bool applyDxgiSwapChainHdr(IDXGISwapChain4 *swapChain, U space, const DXGI_HDR_M
         error = "IDXGISwapChain4::SetColorSpace1 failed";
         return false;
     }
-    if (space == 2u) {
+    if (isHdr10OrHlg) {
         DXGI_HDR_METADATA_HDR10 copy = meta;
         if (FAILED(swapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(copy), &copy))) {
             error = "IDXGISwapChain4::SetHDRMetaData(HDR10) failed";
             return false;
         }
-    } else if (space == 1u) {
+    } else if (isExtendedLinear) {
         DXGI_HDR_METADATA_HDR10 copy = meta;
         (void)swapChain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(copy), &copy);
     } else {
@@ -464,7 +478,7 @@ int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
         if (supportsRgba16f)
             out->extended |= 1u | 2u;
         if (supportsRgb10a2)
-            out->extended |= 4u;
+            out->extended |= 4u | 8u;
         out->coarse = 0u;
         return 0;
     }
@@ -477,9 +491,9 @@ int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
 
     const bool isHdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
     if (supportsRgba16f)
-        out->extended |= 1u | 2u; // Extended sRGB + scRGB G10 P709
+        out->extended |= 1u | 2u; // Extended Display-P3 + scRGB G10 P709 (CS_DISPLAY_P3 / CS_EXTENDED_SRGB_LINEAR)
     if (supportsRgb10a2 || isHdr)
-        out->extended |= 4u; // HDR10 Rec.2020 PQ G2084 P2020
+        out->extended |= 4u | 8u; // HDR10 Rec.2020 PQ (CS_HDR10_PQ_REC2020) + HLG (CS_HLG_REC2020)
 
     out->coarse = isHdr ? 2u : 1u;
     const float reportedWhite = queryWindowsSdrWhiteNits(desc1.DeviceName);
@@ -505,10 +519,11 @@ int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
     }
 
     TextureFormat requested = pe::format(cfg.format, c.format);
-    if (cfg.space == 1u && requested != TextureFormat::RGBA16Float)
+    if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+        requested != TextureFormat::RGBA16Float)
         requested = TextureFormat::RGBA16Float;
-    else if (cfg.space == 2u && requested != TextureFormat::RGB10A2Unorm &&
-             requested != TextureFormat::RGBA16Float)
+    else if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+             requested != TextureFormat::RGB10A2Unorm && requested != TextureFormat::RGBA16Float)
         requested = TextureFormat::RGB10A2Unorm;
     if (requested == TextureFormat::Undefined) {
         error = "unsupported surface format";
@@ -543,9 +558,11 @@ int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
                    caps.formats + caps.formatCount;
         };
         if (!hasFmt(selected)) {
-            if (cfg.space == 2u && hasFmt(TextureFormat::RGBA16Float))
+            if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+                hasFmt(TextureFormat::RGBA16Float))
                 selected = TextureFormat::RGBA16Float;
-            else if (cfg.space == 1u && hasFmt(TextureFormat::RGBA16Float))
+            else if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+                     hasFmt(TextureFormat::RGBA16Float))
                 selected = TextureFormat::RGBA16Float;
             else
                 selected = caps.formats[0];

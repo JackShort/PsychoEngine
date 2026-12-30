@@ -37,7 +37,17 @@ fn SurfaceOutput.duplicate(o: SurfaceOutput) -> SurfaceOutput {
         display_range: o.display_range, white: o.white, headroom: o.headroom, target: o.target, source: o.source.clone() }
 }
 
-fn SurfaceOutput.hdr(o: SurfaceOutput) -> bool { o.format==pe_gpu_abi.FMT_RGBA16FLOAT }
+fn SurfaceOutput.hdr(o: SurfaceOutput) -> bool {
+    o.format == pe_gpu_abi.FMT_RGBA16FLOAT || o.format == pe_gpu_abi.FMT_RGB10A2UNORM
+}
+
+fn SurfaceOutput.is_hdr10_pq(o: SurfaceOutput) -> bool {
+    o.format == pe_gpu_abi.FMT_RGB10A2UNORM && o.space == pe.ffi.wgpu.CS_HDR10_PQ_REC2020
+}
+
+fn SurfaceOutput.is_hlg(o: SurfaceOutput) -> bool {
+    o.format == pe_gpu_abi.FMT_RGB10A2UNORM && o.space == pe.ffi.wgpu.CS_HLG_REC2020
+}
 
 fn SurfaceOutput.shader_white(o: SurfaceOutput) -> f32 {
     if o.space==pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR { o.white } else { 0.0f32 }
@@ -53,10 +63,13 @@ priv fn SurfaceOutput.brightness(mut o: SurfaceOutput, info: pe.ffi.wgpu.PeWgpuS
     }
 }
 
-fn SurfaceOutput.choose(request: str, info: pe.ffi.wgpu.PeWgpuSurfaceInfo, prefer_linear: bool) -> SurfaceOutput {
+fn SurfaceOutput.choose_mode(request: str, info: pe.ffi.wgpu.PeWgpuSurfaceInfo, encoding: str) -> SurfaceOutput {
     let out = SurfaceOutput { requested: request.clone() }
     if request=="sdr" { return out }
-    if info.extended==0u32 {
+    let want_hdr10_pq = request=="hdr10" || encoding=="hdr10" || encoding=="HDR10" || encoding=="pq" || encoding=="PQ"
+    let want_hlg = request=="hlg" || encoding=="hlg" || encoding=="HLG"
+    let prefer_linear = encoding=="linear" || encoding=="LINEAR"
+    if info.extended==0u32 && !want_hdr10_pq && !want_hlg {
         out.reason = "the surface has no extended-range format"
         return out
     }
@@ -69,14 +82,26 @@ fn SurfaceOutput.choose(request: str, info: pe.ffi.wgpu.PeWgpuSurfaceInfo, prefe
         }
         if out.display_range != .Some(true) { return out }
     }
-    out.format = pe_gpu_abi.FMT_RGBA16FLOAT
-    let linear = (info.extended & 2u32)!=0u32 && ((info.extended & 1u32)==0u32 || prefer_linear)
-    out.space = if linear { pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR } else { pe.ffi.wgpu.CS_EXTENDED_SRGB }
+    if want_hdr10_pq {
+        out.format = pe_gpu_abi.FMT_RGB10A2UNORM
+        out.space = pe.ffi.wgpu.CS_HDR10_PQ_REC2020
+    } else if want_hlg {
+        out.format = pe_gpu_abi.FMT_RGB10A2UNORM
+        out.space = pe.ffi.wgpu.CS_HLG_REC2020
+    } else {
+        out.format = pe_gpu_abi.FMT_RGBA16FLOAT
+        let linear = (info.extended & 2u32)!=0u32 && ((info.extended & 1u32)==0u32 || prefer_linear)
+        out.space = if linear { pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR } else { pe.ffi.wgpu.CS_DISPLAY_P3 }
+    }
     out.target = 3.0f32
     out.source = "assumed"
     out.brightness(info)
     out.headroom = out.target
     out
+}
+
+fn SurfaceOutput.choose(request: str, info: pe.ffi.wgpu.PeWgpuSurfaceInfo, prefer_linear: bool) -> SurfaceOutput {
+    SurfaceOutput.choose_mode(request, info, if prefer_linear { "linear" } else { "" })
 }
 
 fn SurfaceOutput.follow(mut o: SurfaceOutput) {
@@ -87,13 +112,21 @@ fn SurfaceOutput.follow(mut o: SurfaceOutput) {
 fn SurfaceOutput.report(o: SurfaceOutput) -> std.json.Value {
     let out = std.json.object()
     out.push("requested",interface.j_str(o.requested))
-    out.push("mode",interface.j_str(if o.hdr() { "hdr" } else { "sdr" }))
+    out.push("mode",interface.j_str(if o.is_hdr10_pq() { "hdr10" } else if o.is_hlg() { "hlg" } else if o.hdr() { "hdr" } else { "sdr" }))
     out.push("reason",interface.j_str(o.reason))
     out.push("displayRange",interface.j_str(match o.display_range {
         .Some(true) => "high", .Some(false) => "standard", .None => "unknown"
     }))
-    out.push("format",interface.j_str(if o.hdr() { "Rgba16Float" } else { "Bgra8Unorm" }))
-    out.push("colorSpace",interface.j_str(if !o.hdr() { "srgb" } else if o.shader_white()>0.0f32 { "extended-srgb-linear" } else { "extended-srgb" }))
+    let fmt_name = if o.format == pe_gpu_abi.FMT_RGB10A2UNORM { "Rgb10a2Unorm" }
+        else if o.format == pe_gpu_abi.FMT_RGBA16FLOAT { "Rgba16Float" }
+        else { "Bgra8Unorm" }
+    let space_name = if o.space == pe.ffi.wgpu.CS_HDR10_PQ_REC2020 { "hdr10-pq-rec2020" }
+        else if o.space == pe.ffi.wgpu.CS_HLG_REC2020 { "hlg-rec2020" }
+        else if o.space == pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR { "extended-srgb-linear" }
+        else if o.space == pe.ffi.wgpu.CS_DISPLAY_P3 { "display-p3" }
+        else { "srgb" }
+    out.push("format",interface.j_str(fmt_name))
+    out.push("colorSpace",interface.j_str(space_name))
     out.push("surfaceWhite",interface.j_f64(o.white.to_f64()))
     out.push("headroom",interface.j_f64(o.headroom.to_f64()))
     out.push("targetHeadroom",interface.j_f64(o.target.to_f64()))
@@ -114,7 +147,9 @@ fn DesktopVideo.request_display(mut v: DesktopVideo, name: str, value: std.json.
         }
         v.vsync = mode.clone()
     } else if name=="output" {
-        if mode!="auto" && mode!="sdr" && mode!="hdr" { return .Err("Expected output auto, sdr or hdr") }
+        if mode!="auto" && mode!="sdr" && mode!="hdr" && mode!="hdr10" && mode!="hlg" {
+            return .Err("Expected output auto, sdr, hdr, hdr10 or hlg")
+        }
         v.requested_output = mode.clone()
     }
     .Ok(())
@@ -144,8 +179,7 @@ fn NativeGpuBackend.configure_display(mut b: NativeGpuBackend, mut video: Deskto
         video.present_modes = b.present_modes
         if surface_present_mode(b.present_modes,video.vsync) is .None { video.vsync="on" }
         let requested = std.sys.Env.var("PSYCHOENGINE_HDR_ENCODING") ?? ""
-        let linear = requested=="linear" || requested=="LINEAR"
-        b.display = SurfaceOutput.choose(video.requested_output,info,linear)
+        b.display = SurfaceOutput.choose_mode(video.requested_output, info, requested)
         b.display_age = 0u32
     } else if b.display.hdr() {
         b.display_age += 1u32
@@ -164,6 +198,13 @@ fn NativeGpuBackend.configure_display(mut b: NativeGpuBackend, mut video: Deskto
         let width=b.width
         let height=b.height
         if !b.configure_swapchain(width,height) { return .Err("Could not configure the requested presentation mode") }
+        if b.display.hdr() {
+            let peak_nits = std.f32.clamp(b.display.target * pe_render.HDR10_ITU_PAPER_WHITE_NITS, 400.0f32, pe_render.HDR10_MAX_PEAK_NITS)
+            let max_fall = std.f32.clamp(peak_nits * 0.4f32, 100.0f32, peak_nits)
+            let _ = pe.ffi.wgpu.WgpuRaw.surface_set_hdr10_metadata(
+                b.wgpu_ctx, 0.005f32, peak_nits, peak_nits, max_fall, pe_render.HDR10_ITU_PAPER_WHITE_NITS,
+            )
+        }
     }
     video.surface = b.display.duplicate()
     .Ok(())
@@ -202,4 +243,12 @@ test "desktop output uses reported modes, display range and measured headroom" {
     let roundtrip=DesktopVideo {}
     roundtrip.restore(v.saved())
     assert roundtrip.vsync=="adaptive" && roundtrip.requested_output=="hdr" && roundtrip.shadow_cache==.Some(128u32)
+    // Canonical HDR10 PQ Rec.2020 & HLG Rec.2020 selection (no CS_* enum collision!)
+    let pq = SurfaceOutput.choose_mode("hdr10", info, "")
+    assert pq.hdr() && pq.is_hdr10_pq() && pq.format == pe_gpu_abi.FMT_RGB10A2UNORM
+    assert pq.space == pe.ffi.wgpu.CS_HDR10_PQ_REC2020 && pq.space == 3u32
+    let hlg = SurfaceOutput.choose_mode("hlg", info, "")
+    assert hlg.hdr() && hlg.is_hlg() && hlg.format == pe_gpu_abi.FMT_RGB10A2UNORM
+    assert hlg.space == pe.ffi.wgpu.CS_HLG_REC2020 && hlg.space == 4u32
+    assert pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR == 2u32
 }

@@ -71,33 +71,17 @@ SCAN_ROOTS = ("packages", "plugins", "ffi", "targets")
 LARGE_COPY_LIMIT_BYTES = 104
 
 # Exact legacy `(file, def_name) -> count` baseline for `remove_front_in_loop`
-# outside `targets/`. Any new site anywhere in {packages,plugins,ffi,targets}
-# fails immediately; fixing legacy sites lowers the count and always passes.
-LEGACY_REMOVE_FRONT_IN_LOOP: dict[tuple[str, str], int] = {
-    ("packages/art/src/pack_files.blood", "art.Lane.take"): 1,
-    ("packages/engine/src/draft_files.blood", "engine.SqliteProjectStore.save_drafts"): 2,
-    ("packages/engine/src/live_draft.blood", "engine.DraftStore.tidy"): 1,
-    ("packages/render/src/path_tracer_bake.blood", "pe_render.BakeAgain.fill"): 1,
-    ("packages/render/src/path_tracer_bake.blood", "pe_render.BakeAgain.new"): 2,
-    ("packages/render/src/path_tracer_bake.blood", "pe_render.BakeAgain.settle"): 1,
-    ("packages/render/src/path_tracer_bake.blood", "pe_render.BakeState.absorb"): 2,
-    ("packages/render/src/path_tracer_bake.blood", "pe_render.BakeState.fill"): 1,
-    ("packages/world/src/action_queue.blood", "world.ActionQueue.commit"): 2,
-    ("plugins/cloth/src/live_detail.blood", "pe_cloth.LiveSurfaces.fit_fine"): 1,
-    ("plugins/network/src/client_session.blood", "pe_network.PatchJournal.advance"): 1,
-    ("plugins/network/src/predict.blood", "pe_network.ReplicaPredictor.advance"): 1,
-    ("plugins/network/src/predict.blood", "pe_network.ReplicaPredictor.reconcile"): 1,
-}
+# outside `targets/`. Burned down to 0/0 workspace-wide in W12.
+LEGACY_REMOVE_FRONT_IN_LOOP: dict[tuple[str, str], int] = {}
 
 # Frozen per-package ceilings for `large_copy_struct >= 104 B`.
-# Any package NOT listed here (including ALL `targets/*`, `packages/pe-stock`,
-# `ffi/*`, `plugins/audio`, `plugins/navigation`, `plugins/npc`, `plugins/ui`,
-# etc.) has a hard ceiling of 0.
+# Any package NOT listed here (including ALL `targets/*`, `packages/art`,
+# `packages/kernel`, `packages/pe-stock`, `ffi/*`, `plugins/audio`,
+# `plugins/modeler`, `plugins/navigation`, `plugins/npc`, `plugins/ui`,
+# `plugins/vfx`, etc.) has a hard ceiling of 0.
 LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
-    "packages/art": 14,
     "packages/engine": 1,
     "packages/interface": 1,
-    "packages/kernel": 22,
     "packages/pe-gpu-abi": 1,
     "packages/pe-play": 2,
     "packages/pe-plugin": 1,
@@ -117,11 +101,9 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "plugins/fluids": 7,
     "plugins/importers": 1,
     "plugins/light-baker": 3,
-    "plugins/modeler": 12,
     "plugins/ocean": 6,
     "plugins/pcg": 3,
     "plugins/vehicles": 3,
-    "plugins/vfx": 14,
 }
 
 # Pre-W6-1/W6-2 known plugin duplicate violations (only exempted when caller
@@ -208,21 +190,14 @@ TEMP_VIEW_SCALAR_METHODS = frozenset({
 # `packages/interface` and every file NOT listed here have a hard ceiling of 0.
 # Fixing any legacy site lowers its count and always passes; any new site fails immediately.
 LEGACY_TEMP_VIEW_INDEX_BY_FILE: dict[str, int] = {
-    "packages/render/src/scene_decals.blood": 1,
-    "packages/world/src/emitter_births.blood": 17,
-    "packages/world/src/emitter_book.blood": 1,
     "plugins/audio/src/sim.blood": 8,
     "plugins/crowds/src/world_plugin.blood": 1,
     "plugins/destruction/src/schema.blood": 2,
-    "plugins/destruction/src/sim.blood": 2,
     "plugins/destruction/src/wreck_cache.blood": 1,
-    "plugins/destruction/src/wreck_fall.blood": 1,
     "plugins/fluids/src/observe.blood": 1,
     "plugins/fluids/src/sim.blood": 2,
-    "plugins/navigation/src/sim.blood": 3,
     "plugins/ocean/src/hydrology.blood": 1,
     "plugins/terrain/src/render.blood": 2,
-    "plugins/vegetation/src/sim.blood": 2,
 }
 
 TEMP_VIEW_INDEX_PROJ_RE = re.compile(

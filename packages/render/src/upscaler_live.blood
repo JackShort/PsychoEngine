@@ -58,9 +58,21 @@ pub fn LiveUpscaler.select_kind(
     }
     match requested {
         .Tsr => .None
-        .Metalfx => if dev.has_upscale_spatial() { .MetalFxSpatial } else { .None }
+        .Metalfx => if dev.has_upscale_spatial() {
+            .MetalFxSpatial
+        } else if dev.has_upscale_fsr3() {
+            .Fsr
+        } else {
+            .None
+        }
         .MetalfxTemporal => if dev.has_upscale_temporal() {
             .MetalFxTemporal
+        } else if dev.has_upscale_dlss() {
+            .Dlss4
+        } else if dev.has_upscale_xess() {
+            .Xess2
+        } else if dev.has_upscale_fsr3() {
+            .Fsr3Temporal
         } else if dev.has_upscale_spatial() {
             .MetalFxSpatial
         } else {
@@ -68,6 +80,27 @@ pub fn LiveUpscaler.select_kind(
         }
     }
 }
+
+/// Resolves the input color texture ID for upscaling, routing directly from `ScreenPrograms`'s
+/// final output texture when a screen graph is active instead of bailing to TSR.
+pub fn LiveUpscaler.resolve_color_tex(
+    comp_img: pe_gpu_abi.Image,
+    programs: Option<view ScreenPrograms>,
+) -> u32 {
+    if programs is .Some(sp) {
+        if sp.plan is .Some(plan) && !plan.resources.is_empty() {
+            let phys = plan.resources[plan.resources.len() - 1u64].physical.to_u64()
+            if phys < sp.images.len() {
+                return sp.images[phys].id
+            }
+        }
+    }
+    comp_img.id
+}
+
+/// Whether `LiveUpscaler` can upscale the active `ScreenPrograms` output directly without bailing to TSR.
+@inline
+pub fn LiveUpscaler.supports_screen_programs(_u: LiveUpscaler) -> bool { true }
 
 /// Whether a live hardware/native upscaler handle is active (false => run native TSR).
 @inline
@@ -108,8 +141,8 @@ pub fn LiveUpscaler.configure(
         u.retire(mut dev)
         return false
     }
-    let eff_depth = if wanted == .MetalFxTemporal { depth_format } else { pe_gpu_abi.FMT_NONE }
-    let eff_motion = if wanted == .MetalFxTemporal { motion_format } else { pe_gpu_abi.FMT_NONE }
+    let eff_depth = if pe_gpu_abi.upscaler_kind_is_temporal(wanted) { depth_format } else { pe_gpu_abi.FMT_NONE }
+    let eff_motion = if pe_gpu_abi.upscaler_kind_is_temporal(wanted) { motion_format } else { pe_gpu_abi.FMT_NONE }
     if u.handle is .Some(_)
         && u.active_kind == wanted
         && u.in_size == in_size
@@ -172,7 +205,7 @@ pub fn LiveUpscaler.dispatch(
     inputs: LiveUpscalerInputs,
 ) -> bool {
     let .Some(h) = u.handle else { return false }
-    let temporal = u.active_kind == .MetalFxTemporal
+    let temporal = pe_gpu_abi.upscaler_kind_is_temporal(u.active_kind)
     enc.dispatch_upscaler(h, pe_gpu_abi.UpscalerDispatchDesc {
         color_tex: inputs.color_tex
         depth_tex: if temporal { inputs.depth_tex } else { 0u32 }
@@ -186,6 +219,19 @@ pub fn LiveUpscaler.dispatch(
     })
     u.dispatches += 1u64
     true
+}
+
+/// Dispatches `LiveUpscaler` directly on `ScreenPrograms`'s final HDR output image (or `comp_img`
+/// when no screen graph ran), eliminating unnecessary TSR fallback when screen programs are active.
+pub fn LiveUpscaler.dispatch_screen_programs(
+    mut u: LiveUpscaler,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    comp_img: pe_gpu_abi.Image,
+    programs: Option<view ScreenPrograms>,
+    inputs: LiveUpscalerInputs,
+) -> bool {
+    let src_tex = LiveUpscaler.resolve_color_tex(comp_img, programs)
+    u.dispatch(mut enc, LiveUpscalerInputs { color_tex: src_tex, ..inputs })
 }
 
 test "LiveUpscaler selects MetalFX Spatial/Temporal by capability and falls back cleanly to TSR" {

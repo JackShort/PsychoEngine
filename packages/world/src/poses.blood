@@ -716,6 +716,46 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
     if animation_locked { return }
     let picks = locks is .Some(l) && !l.actors.is_empty()
     let n = p.len()
+    let any_runs = false
+    let any_plays = false
+    if !picks {
+        let paces: view Vec<Pace> = p.pace.view()
+        for place in 0u64..n {
+            if paces[place].runs { any_runs = true; break }
+            if paces[place].plays { any_plays = true }
+        }
+    }
+    if !picks && !any_runs {
+        let old_clocks: view Vec<f32> = p.clocks.view()
+        let paces: view Vec<Pace> = p.pace.view()
+        if n >= 2048u64 && pe_codec.PreparePool.tick_workers() {
+            let out = Vec.filled<f32>(n, 0.0f32)
+            pe_codec.PreparePool.par_chunks_mut<f32>(mut out.slice_mut(0u64, n), 512u64, |part: u64, mut slots: [f32]| {
+                let base = part * 512u64
+                for i in 0u64..slots.len() {
+                    let place = base + i
+                    slots[i] = advance_seconds(old_clocks[place], paces[place].rate)
+                }
+            })
+            if any_plays {
+                for place in 0u64..n {
+                    if paces[place].plays && out[place] != old_clocks[place] { p.mark(place, WRITTEN) }
+                }
+            }
+            p.seconds = std.Cow.new(move out)
+            return
+        }
+        let clocks = Vec.with_capacity<f32>(n)
+        for place in 0u64..n {
+            let was = old_clocks[place]
+            let pace = paces[place]
+            let next = advance_seconds(was, pace.rate)
+            clocks.push(next)
+            if pace.plays && next != was { p.mark(place, WRITTEN) }
+        }
+        p.seconds = std.Cow.new(move clocks)
+        return
+    }
     let clocks = Vec.with_capacity<f32>(n)
     for place in 0u64..n {
         let was = p.clocks.view()[place]

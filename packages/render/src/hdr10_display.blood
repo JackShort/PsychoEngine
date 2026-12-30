@@ -24,15 +24,19 @@ pub const HDR10_MAX_PAPER_WHITE_NITS: f32 = 400.0f32
 pub const HDR10_MIN_BLACK_NITS: f32       = 0.0001f32
 pub const HDR10_MAX_BLACK_NITS: f32       = 0.05f32
 
-/// Native Dawn `SurfaceCfg.space` constants matching `surface_apple.mm` and `surface_win32.cpp`.
-pub const SURFACE_SPACE_SDR_SRGB: u32           = 0u32
-pub const SURFACE_SPACE_EDR_EXTENDED_LINEAR: u32 = 1u32
-pub const SURFACE_SPACE_HDR10_PQ_REC2020: u32   = 2u32
+/// Native Dawn `SurfaceCfg.space` constants matching `ffi/wgpu/raw.blood` (`CS_*`),
+/// `surface_apple.mm`, `surface_win32.cpp`, and `surface_linux.cpp` 1:1.
+pub const SURFACE_SPACE_SDR_SRGB: u32            = 0u32
+pub const SURFACE_SPACE_DISPLAY_P3: u32          = 1u32
+pub const SURFACE_SPACE_EDR_EXTENDED_LINEAR: u32 = 2u32
+pub const SURFACE_SPACE_HDR10_PQ_REC2020: u32    = 3u32
+pub const SURFACE_SPACE_HLG_REC2020: u32         = 4u32
 
 /// Flag bits packed into `Hdr10DisplayParamsGpu.dims_and_modes.w`.
 pub const HDR10_FLAG_HAS_UI_OVERLAY: u32  = 1u32
 pub const HDR10_FLAG_UI_SRGB_DECODE: u32  = 2u32
 pub const HDR10_FLAG_UI_PREMULTIPLIED: u32 = 4u32
+pub const HDR10_FLAG_HAS_LUT_3D: u32      = 8u32
 
 /// Scene working/input linear color space (all D65 white-point adapted).
 @derive(Copy, Eq, Show)
@@ -83,7 +87,7 @@ pub fn HdrTonemapMode.code(m: HdrTonemapMode) -> u32 {
 /// Display swapchain transfer & gamut output encoding.
 @derive(Copy, Eq, Show)
 pub enum HdrOutputEncoding {
-    /// HDR10 Rec.2020 SMPTE ST.2084 PQ (`RGB10A2Unorm` or `RGBA16Float`, `SurfaceCfg.space = 2`).
+    /// HDR10 Rec.2020 SMPTE ST.2084 PQ (`RGB10A2Unorm` or `RGBA16Float`, `SurfaceCfg.space = 3`).
     Hdr10PqRec2020
     /// Windows DXGI scRGB Extended Linear Rec.709 (`RGBA16Float`, `1.0 = 80 nits`, `SurfaceCfg.space = 1`).
     ScrgbExtendedLinear
@@ -118,14 +122,16 @@ pub fn HdrOutputEncoding.recommended_format(e: HdrOutputEncoding) -> u32 {
     }
 }
 
-/// Native Dawn `SurfaceCfg.space` value (`0 = sRGB`, `1 = EDR/scRGB`, `2 = HDR10 PQ Rec.2020`).
+/// Native Dawn `SurfaceCfg.space` value matching canonical `CS_*`:
+/// `0 = CS_SRGB`, `1 = CS_DISPLAY_P3`, `2 = CS_EXTENDED_SRGB_LINEAR`,
+/// `3 = CS_HDR10_PQ_REC2020`, `4 = CS_HLG_REC2020`.
 @deterministic
 pub fn HdrOutputEncoding.surface_space(e: HdrOutputEncoding) -> u32 {
     match e {
         .Hdr10PqRec2020      => SURFACE_SPACE_HDR10_PQ_REC2020
         .ScrgbExtendedLinear => SURFACE_SPACE_EDR_EXTENDED_LINEAR
         .EdrExtendedLinearP3 => SURFACE_SPACE_EDR_EXTENDED_LINEAR
-        .HlgRec2020          => SURFACE_SPACE_HDR10_PQ_REC2020
+        .HlgRec2020          => SURFACE_SPACE_HLG_REC2020
         .SdrSrgb             => SURFACE_SPACE_SDR_SRGB
     }
 }
@@ -1441,7 +1447,8 @@ fn hdr_display_encode_pixel(scene_rgb: vec3f, ui_rgba: vec4f, p: Hdr10DisplayPar
 """
 
 /// Fullscreen render WGSL shader encoding linear `RGBA16Float` scene HDR + optional SDR UI overlay
-/// into `RGB10A2Unorm` (HDR10 PQ / HLG Rec.2020), `RGBA16Float` (scRGB / EDR), or `BGRA8Unorm` (SDR).
+/// + optional 32^3 3D grading LUT into `RGB10A2Unorm` (HDR10 PQ / HLG Rec.2020), `RGBA16Float`
+/// (scRGB / EDR), or `BGRA8Unorm` (SDR).
 pub fn hdr10_display_render_wgsl() -> str {
     let s = HDR10_DISPLAY_COMMON_WGSL.clone()
     s.push("""
@@ -1449,6 +1456,7 @@ pub fn hdr10_display_render_wgsl() -> str {
 @group(0) @binding(1) var scene_hdr: texture_2d<f32>;
 @group(0) @binding(2) var ui_sdr: texture_2d<f32>;
 @group(0) @binding(3) var lin_sampler: sampler;
+@group(0) @binding(4) var lut_3d: texture_3d<f32>;
 
 struct HdrQuadOut {
     @builtin(position) pos: vec4f,
@@ -1467,7 +1475,16 @@ fn vs_hdr10_fullscreen(@builtin(vertex_index) vid: u32) -> HdrQuadOut {
 
 @fragment
 fn fs_hdr10_present(q: HdrQuadOut) -> @location(0) vec4f {
-    let scene_rgb = textureSampleLevel(scene_hdr, lin_sampler, q.uv, 0.0).rgb;
+    var scene_rgb = textureSampleLevel(scene_hdr, lin_sampler, q.uv, 0.0).rgb;
+    if (params.dims_and_modes.w & 8u) != 0u {
+        let clamped_hdr = max(scene_rgb, vec3f(0.0));
+        let reinhard = clamped_hdr / (vec3f(1.0) + clamped_hdr);
+        let uvw = hdr_srgb_oetf_vec3(reinhard);
+        let graded_srgb = textureSampleLevel(lut_3d, lin_sampler, uvw, 0.0).rgb;
+        let graded_reinhard = hdr_srgb_eotf_vec3(graded_srgb);
+        let ratio = graded_reinhard / max(reinhard, vec3f(1e-4));
+        scene_rgb = clamped_hdr * clamp(ratio, vec3f(0.25), vec3f(4.0));
+    }
     var ui_rgba = vec4f(0.0);
     if (params.dims_and_modes.w & 1u) != 0u {
         ui_rgba = textureSampleLevel(ui_sdr, lin_sampler, q.uv, 0.0);
@@ -1581,6 +1598,8 @@ pub struct Hdr10DisplayStage {
     params_buf: pe_gpu_abi.Buffer
     blank_ui_img: pe_gpu_abi.Image
     blank_ui_view: pe_gpu_abi.ImageView
+    blank_lut_img: pe_gpu_abi.Image
+    blank_lut_view: pe_gpu_abi.ImageView
     linear_sampler: pe_gpu_abi.Sampler
     render_mod: pe_gpu_abi.ShaderModule
     compute_mod: pe_gpu_abi.ShaderModule
@@ -1589,6 +1608,7 @@ pub struct Hdr10DisplayStage {
     render_bg: Option<pe_gpu_abi.BindGroup> = .None
     render_scene_id: u32 = 0u32
     render_ui_id: u32 = 0u32
+    render_lut_id: u32 = 0u32
     compute_bg: Option<pe_gpu_abi.BindGroup> = .None
     compute_scene_id: u32 = 0u32
     compute_ui_id: u32 = 0u32
@@ -1635,6 +1655,19 @@ pub fn Hdr10DisplayStage.create(
     )?
     let zero_px: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     k.dev.write_image(blank_ui_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, zero_px)?
+    let (blank_lut_img, blank_lut_view) = k.seen(
+        .Rest,
+        "hdr10_blank_lut3d",
+        pe_gpu_abi.ImageDesc {
+            width: 1u32, height: 1u32, layers: 1u32
+            format: pe_gpu_abi.FMT_RGBA8UNORM
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+            dimension: pe_gpu_abi.TEX_3D
+        },
+        pe_gpu_abi.VIEW_3D,
+    )?
+    let id_lut_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    k.dev.write_image(blank_lut_img, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, id_lut_px)?
     let linear_sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
         mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR,
     })?
@@ -1644,7 +1677,7 @@ pub fn Hdr10DisplayStage.create(
     let compute_pipe = k.dev.create_compute_pipeline(0u32, compute_mod, "cs_hdr10_encode", false)?
     Hdr10DisplayStage {
         config: cl, meta, output_format: fmt, width: 0u32, height: 0u32
-        params_buf, blank_ui_img, blank_ui_view, linear_sampler
+        params_buf, blank_ui_img, blank_ui_view, blank_lut_img, blank_lut_view, linear_sampler
         render_mod, compute_mod, render_pipe, compute_pipe
     }
 }
@@ -1669,8 +1702,76 @@ pub fn Hdr10DisplayStage.retarget(mut s: Hdr10DisplayStage, mut k: Keeper, outpu
     }
     s.render_scene_id = 0u32
     s.render_ui_id = 0u32
+    s.render_lut_id = 0u32
     s.output_format = output_format
     s.render_pipe = hdr10_make_render_pipeline(mut k.dev, s.render_mod, output_format)?
+}
+
+/// Encodes the fullscreen HDR10 / EDR / scRGB / HLG display presentation render pass directly
+/// into `swapchain_view` (targeting view `0` for direct swapchain present!), compositing optional
+/// linear SDR-in-HDR `ui_overlay_opt` and optional 32^3 3D grading LUT `lut_3d_opt`.
+pub fn Hdr10DisplayStage.encode_to_swapchain(
+    mut s: Hdr10DisplayStage,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    src_hdr: pe_gpu_abi.ImageView,
+    ui_overlay_opt: Option<pe_gpu_abi.ImageView>,
+    lut_3d_opt: Option<pe_gpu_abi.ImageView>,
+    swapchain_view: pe_gpu_abi.ImageView,
+    width: u32 = 0u32,
+    height: u32 = 0u32,
+) fails { pe_gpu_abi.AbiError } {
+    let w = if width > 0u32 { width } else if s.width > 0u32 { s.width } else { k.dev.width }
+    let h = if height > 0u32 { height } else if s.height > 0u32 { s.height } else { k.dev.height }
+    if s.released || w == 0u32 || h == 0u32 { return }
+    let (ui_view, has_ui) = match ui_overlay_opt {
+        .Some(v) => (v, true)
+        .None => (s.blank_ui_view, false)
+    }
+    let (lut_view, has_lut) = match lut_3d_opt {
+        .Some(v) => (v, true)
+        .None => (s.blank_lut_view, false)
+    }
+    let eff = Hdr10DisplayConfig { has_ui_overlay: has_ui, ..s.config }
+    let packed = eff.pack_gpu(w, h, s.meta)
+    if has_lut {
+        let dm = std.simd.u32x4.to_array(packed.dims_and_modes)
+        packed.dims_and_modes = u32x4(dm[0u64], dm[1u64], dm[2u64], dm[3u64] | HDR10_FLAG_HAS_LUT_3D)
+    }
+    let ubytes = packed.to_bytes()
+    k.dev.queue_write_buffer(s.params_buf, 0u32, ubytes.view_of())?
+    if s.render_bg is .None
+        || s.render_scene_id != src_hdr.id
+        || s.render_ui_id != ui_view.id
+        || s.render_lut_id != lut_view.id
+    {
+        if std.mem.replace(mut s.render_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
+            k.let_go([old_bg.lease])
+        }
+        let entries: [pe_gpu_abi.BindGroupEntry; 5] = [
+            whole(0u32, s.params_buf),
+            view(1u32, src_hdr),
+            view(2u32, ui_view),
+            sampler(3u32, s.linear_sampler),
+            view(4u32, lut_view),
+        ]
+        s.render_bg = .Some(k.dev.create_bind_group(s.render_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?)
+        s.render_scene_id = src_hdr.id
+        s.render_ui_id = ui_view.id
+        s.render_lut_id = lut_view.id
+        s.rebinds += 1u32
+    }
+    if s.render_bg is .Some(bg) {
+        enc.begin_wide_pass("hdr10_display_present", [pe_gpu_abi.PassColor { view: swapchain_view.id }], .None, pe_gpu_abi.PassExtra {})
+        enc.set_render_pipeline(s.render_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+        s.width = w
+        s.height = h
+        s.config.has_ui_overlay = has_ui
+        s.frames_encoded += 1u64
+    }
 }
 
 /// Encodes the fullscreen HDR10 / EDR / scRGB / HLG display presentation render pass into `target`.
@@ -1684,40 +1785,7 @@ pub fn Hdr10DisplayStage.encode_render(
     width: u32,
     height: u32,
 ) fails { pe_gpu_abi.AbiError } {
-    if s.released || width == 0u32 || height == 0u32 { return }
-    let (ui_view, has_ui) = match ui_overlay {
-        .Some(v) => (v, true)
-        .None => (s.blank_ui_view, false)
-    }
-    let eff = Hdr10DisplayConfig { has_ui_overlay: has_ui, ..s.config }
-    let ubytes = eff.pack_gpu(width, height, s.meta).to_bytes()
-    k.dev.queue_write_buffer(s.params_buf, 0u32, ubytes.view_of())?
-    if s.render_bg is .None || s.render_scene_id != scene_hdr.id || s.render_ui_id != ui_view.id {
-        if std.mem.replace(mut s.render_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
-            k.let_go([old_bg.lease])
-        }
-        let entries: [pe_gpu_abi.BindGroupEntry; 4] = [
-            whole(0u32, s.params_buf),
-            view(1u32, scene_hdr),
-            view(2u32, ui_view),
-            sampler(3u32, s.linear_sampler),
-        ]
-        s.render_bg = .Some(k.dev.create_bind_group(s.render_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?)
-        s.render_scene_id = scene_hdr.id
-        s.render_ui_id = ui_view.id
-        s.rebinds += 1u32
-    }
-    if s.render_bg is .Some(bg) {
-        e.begin_wide_pass("hdr10_display_present", [pe_gpu_abi.PassColor { view: target.id }], .None, pe_gpu_abi.PassExtra {})
-        e.set_render_pipeline(s.render_pipe)
-        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, bg, [])
-        e.draw(3u32, 1u32, 0u32, 0u32)
-        e.end_render_pass()
-        s.width = width
-        s.height = height
-        s.config.has_ui_overlay = has_ui
-        s.frames_encoded += 1u64
-    }
+    s.encode_to_swapchain(mut k, mut e, scene_hdr, ui_overlay, .None, target, width, height)?
 }
 
 /// Encodes the compute HDR10 / scRGB / EDR / HLG display pass into a `RGBA16Float` storage texture.
@@ -1791,8 +1859,10 @@ pub fn Hdr10DisplayStage.give_back(mut s: Hdr10DisplayStage, mut k: Keeper) {
     s.released = true
     k.release_buffer(.Rest, s.params_buf)
     k.release(.Rest, s.blank_ui_img)
+    k.release(.Rest, s.blank_lut_img)
     let leases = Vec.new<gpu.ResourceId>()
     leases.push(s.blank_ui_view.lease)
+    leases.push(s.blank_lut_view.lease)
     leases.push(s.linear_sampler.lease)
     leases.push(s.render_mod.lease)
     leases.push(s.compute_mod.lease)
@@ -1801,4 +1871,41 @@ pub fn Hdr10DisplayStage.give_back(mut s: Hdr10DisplayStage, mut k: Keeper) {
     if std.mem.replace(mut s.render_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) { leases.push(bg.lease) }
     if std.mem.replace(mut s.compute_bg, Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) { leases.push(bg.lease) }
     k.let_go(leases.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Live Painter <-> Swapchain HDR10 Direct Present Helpers
+// ---------------------------------------------------------------------------
+
+/// Enables or disables direct HDR10 swapchain presentation on `Painter`'s `Finish` stage.
+/// When enabled, `Finish.transfer` skips overwriting swapchain view `0` so `Hdr10DisplayStage.encode_to_swapchain`
+/// owns the final PQ/HLG/EDR swapchain write (with optional UI overlay & 3D color LUT).
+pub fn Painter.set_hdr10_direct_swapchain(mut t: Painter, enabled: bool) {
+    t.finish.set_hdr10_direct(enabled)
+}
+
+/// Returns the resolved linear HDR scene view produced by `Painter.next` (`canvas.history[last_shown_turn]`).
+pub fn Painter.resolved_hdr_view(t: Painter) -> pe_gpu_abi.ImageView {
+    t.canvas.history[t.last_shown_turn]
+}
+
+/// Returns the active 3D color grading LUT view when `Finish` has one built.
+pub fn Painter.color_lut_view(t: Painter) -> Option<pe_gpu_abi.ImageView> {
+    t.finish.lut_view_opt()
+}
+
+/// Encodes `Hdr10DisplayStage` directly from `Painter`'s resolved linear HDR scene + optional UI
+/// overlay + optional 3D color LUT into `swapchain_view_id` (`0u32` for direct swapchain present).
+pub fn Painter.encode_hdr10_to_swapchain(
+    mut t: Painter,
+    mut k: Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mut stage: Hdr10DisplayStage,
+    ui_overlay: Option<pe_gpu_abi.ImageView>,
+    swapchain_view_id: u32 = 0u32,
+) fails { pe_gpu_abi.AbiError } {
+    let src_hdr = t.canvas.history[t.last_shown_turn]
+    let lut_opt = t.finish.lut_view_opt()
+    let dst_view = pe_gpu_abi.ImageView { id: swapchain_view_id, lease: src_hdr.lease }
+    stage.encode_to_swapchain(mut k, mut enc, src_hdr, ui_overlay, lut_opt, dst_view, t.shown[0u64], t.shown[1u64])?
 }

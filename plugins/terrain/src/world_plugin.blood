@@ -12,6 +12,11 @@ pub struct SimState {
     pub terrain: TerrainSimState
     pub base_ground: std.Cow<world.Terrain>
     pub authored_ids: std.Cow<Vec<str>>
+    /// Per-chunk revision already synchronized into `world.Physics` static mesh colliders.
+    /// `std.u64.MAX` marks a chunk as pending initial physics collider sync.
+    pub synced_collider_revisions: std.Cow<Vec<u64>>
+    /// Total dirty-chunk collider updates committed to `world.Physics`.
+    pub collider_sync_count: u64
 }
 
 pub fn SimState.dormant() -> SimState {
@@ -19,7 +24,250 @@ pub fn SimState.dormant() -> SimState {
         terrain: TerrainSimState.dormant()
         base_ground: std.Cow.new(world.Terrain.default())
         authored_ids: std.Cow.new(Vec.new<str>())
+        synced_collider_revisions: std.Cow.new(Vec.new<u64>())
+        collider_sync_count: 0u64
     }
+}
+
+priv fn terrain_valid_surface(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 64u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 46u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn terrain_tri_area_sq(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
+    let abx = b[0u64].to_f64() - a[0u64].to_f64()
+    let aby = b[1u64].to_f64() - a[1u64].to_f64()
+    let abz = b[2u64].to_f64() - a[2u64].to_f64()
+    let acx = c[0u64].to_f64() - a[0u64].to_f64()
+    let acy = c[1u64].to_f64() - a[1u64].to_f64()
+    let acz = c[2u64].to_f64() - a[2u64].to_f64()
+    let cx = aby * acz - abz * acy
+    let cy = abz * acx - abx * acz
+    let cz = abx * acy - aby * acx
+    cx * cx + cy * cy + cz * cz
+}
+
+/// Builds a validated static `world.Body` (`Shape.Mesh`) from a dirty terrain partition collider delta.
+priv fn terrain_collider_body_from_patch(move col: DirtyChunkColliderPatch) -> Option<world.Body> {
+    let vlen = col.vertices.len()
+    if vlen < 3u64 || vlen > 65536u64 || col.triangles.is_empty() {
+        return .None
+    }
+    for i in 0u64..vlen {
+        let v = col.vertices[i]
+        for k in 0u64..3u64 {
+            let c = v[k]
+            if !std.f32.is_finite(c) || std.f32.abs(c) > 10000.0f32 { return .None }
+        }
+    }
+    let has_surfs = !col.surfaces.is_empty() && col.triangle_surfaces.len() == col.triangles.len()
+    let surfs_valid = has_surfs && col.surfaces.len() < world.NO_SURFACE.to_u64()
+    if surfs_valid {
+        for i in 0u64..col.surfaces.len() {
+            if !terrain_valid_surface(col.surfaces[i]) { surfs_valid = false; break }
+        }
+    }
+    let kept_tris = Vec.with_capacity<[u16; 3]>(col.triangles.len())
+    let kept_ts = if surfs_valid { Vec.with_capacity<u16>(col.triangles.len()) } else { Vec.new<u16>() }
+    for i in 0u64..col.triangles.len() {
+        let t = col.triangles[i]
+        let i0 = t[0u64].to_u64()
+        let i1 = t[1u64].to_u64()
+        let i2 = t[2u64].to_u64()
+        if i0 >= vlen || i1 >= vlen || i2 >= vlen { continue }
+        if terrain_tri_area_sq(col.vertices[i0], col.vertices[i1], col.vertices[i2]) < 1.0e-15 { continue }
+        kept_tris.push(t)
+        if surfs_valid {
+            let si = col.triangle_surfaces[i]
+            let safe_si = if si != world.NO_SURFACE && si.to_u64() < col.surfaces.len() { si } else { world.NO_SURFACE }
+            kept_ts.push(safe_si)
+        }
+        if kept_tris.len() >= 131072u64 { break }
+    }
+    if kept_tris.is_empty() { return .None }
+    let b = world.Body.default()
+    b.kind = .Static
+    b.terrain = false
+    b.shape = .Mesh { vertices: move col.vertices, triangles: move kept_tris }
+    if surfs_valid {
+        b.surfaces = move col.surfaces
+        b.triangle_surfaces = move kept_ts
+    }
+    .Some(move b)
+}
+
+/// Drains all terrain partition chunks whose geometry revision has not yet been synchronized into
+/// `world.Physics` colliders, returning ready-to-apply `DirtyChunkMeshPatch` records in deterministic
+/// ascending chunk order. Preserves `terrain.dirty_chunks` so live GPU renderers (`drain_gpu_chunk_patches`
+/// / `TerrainRenderPlugin.sync_from_sim`) still receive every dirty chunk independently!
+pub fn SimState.drain_dirty_chunk_patches(mut s: SimState) -> Vec<DirtyChunkMeshPatch> {
+    if !s.terrain.active { return Vec.new<DirtyChunkMeshPatch>() }
+    let n_chunks = s.terrain.chunks.view().len()
+    if n_chunks == 0u64 { return Vec.new<DirtyChunkMeshPatch>() }
+    let pending = Vec.new<(u64, u64)>()
+    {
+        let revs_v = s.terrain.chunk_revisions.view()
+        let synced_v = s.synced_collider_revisions.view()
+        for ci in 0u64..n_chunks {
+            let rev = if ci < revs_v.len() { revs_v[ci] } else { s.terrain.patch_revision }
+            let synced_rev = if ci < synced_v.len() { synced_v[ci] } else { std.u64.MAX }
+            if synced_rev != rev {
+                pending.push((ci, rev))
+            }
+        }
+    }
+    if pending.is_empty() { return Vec.new<DirtyChunkMeshPatch>() }
+    let patches = Vec.with_capacity<DirtyChunkMeshPatch>(pending.len())
+    for k in 0u64..pending.len() {
+        let ci = pending[k].0
+        if s.terrain.export_chunk_mesh_patch(ci) is .Some(patch) {
+            patches.push(move patch)
+        }
+    }
+    let synced_own = s.synced_collider_revisions.edit()
+    while synced_own[0u64].len() < n_chunks { synced_own[0u64].push(std.u64.MAX) }
+    for k in 0u64..pending.len() {
+        let ci = pending[k].0
+        let rev = pending[k].1
+        synced_own[0u64][ci] = rev
+    }
+    patches
+}
+
+/// Exposes and drains dirty chunk GPU mesh/normal/splat + heightfield patches for live GPU rendering.
+pub fn SimState.drain_gpu_chunk_patches(mut s: SimState) -> Vec<DirtyChunkMeshPatch> {
+    if !s.terrain.active { return Vec.new<DirtyChunkMeshPatch>() }
+    s.terrain.take_dirty_mesh_patches()
+}
+
+/// Drains pending dirty terrain partition patches and atomically updates/replaces their static
+/// `Shape.Mesh` colliders inside `mut physics` (`world.Physics.replace_own_solids`) deterministically.
+pub fn SimState.sync_dirty_colliders(
+    mut s: SimState,
+    mut physics: world.Physics,
+) -> u64 fails { pe_plugin.PluginError } {
+    if !s.terrain.active { return 0u64 }
+    let patches = s.drain_dirty_chunk_patches()
+    if patches.is_empty() { return 0u64 }
+    let terrain_id: str = match s.terrain.spec.view() {
+        .Some(sp) => if !sp.id.is_empty() { sp.id.clone() } else { "terrain" }
+        .None => "terrain"
+    }
+    let remains = Vec.with_capacity<world.Remains>(patches.len())
+    for patch in move patches {
+        let entity_id = safe_partition_id("terrain_part", terrain_id, patch.coord)
+        let anchor = patch.collider.anchor
+        let body_opt = terrain_collider_body_from_patch(move patch.collider)
+        if body_opt is .Some(_) || physics.find_body(entity_id).0 {
+            remains.push(world.Remains {
+                entity: move entity_id
+                body: move body_opt
+                translation: anchor
+                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            })
+        }
+    }
+    let synced = remains.len()
+    if synced > 0u64 {
+        if physics.replace_own_solids(move remains) is .Err(why) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "terrain collider sync failed: ${why}" }
+        }
+        s.collider_sync_count += synced
+    }
+    synced
+}
+
+pub fn terrain_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "height", command: false
+            about: r##"Sample live terrain height in meters at world (x, z)."##
+            args_json: r##"{"type":"object","properties":{"x":{"type":"number"},"z":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["height"],"properties":{"height":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "deformStats", command: false
+            about: r##"Inspect live terrain deformation stamps, SDF carves, dirty chunks, and field digest."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"stamps":{"type":"integer"},"sdfCarves":{"type":"integer"},"dirtyChunks":{"type":"integer"},"patchRevision":{"type":"integer"},"fieldDigest":{"type":"string"}}}"##
+        },
+        world.PluginMethod {
+            name: "dirtyChunkCount", command: false
+            about: r##"Read dirty partition chunk count, total chunks, and patch revision."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"dirtyChunks":{"type":"integer"},"totalChunks":{"type":"integer"},"patchRevision":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "dirtyChunkPatches", command: false
+            about: r##"Inspect currently dirty terrain partition patches (coords, bounds, revisions, vertex/triangle counts) for live GPU sync."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"patchRevision":{"type":"integer"},"patches":{"type":"array","items":{"type":"object"}}}}"##
+        },
+        world.PluginMethod {
+            name: "colliderSyncStats", command: false
+            about: r##"Inspect physics collider synchronization count, synced partition revisions, and pending collider deltas."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"active":{"type":"boolean"},"syncCount":{"type":"integer"},"syncedChunks":{"type":"integer"},"pendingColliderChunks":{"type":"integer"},"patchRevision":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "heightfieldPatch", command: false
+            about: r##"Sample a live heightfield sub-patch summary over world XZ bounds [minX..maxX, minZ..maxZ]."##
+            args_json: r##"{"type":"object","properties":{"minX":{"type":"number"},"minZ":{"type":"number"},"maxX":{"type":"number"},"maxZ":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["found"],"properties":{"found":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "dataLayerState", command: false
+            about: r##"Read the current streaming/activation state of a named terrain DataLayer."##
+            args_json: r##"{"type":"object","properties":{"name":{"type":"string"}}}"##
+            result_json: r##"{"type":"object","properties":{"name":{"type":"string"},"state":{"type":"string"}}}"##
+        },
+        world.PluginMethod {
+            name: "foliageMask", command: false
+            about: r##"Sample active DataLayer foliage suppression mask in [0, 1] at world (x, z)."##
+            args_json: r##"{"type":"object","properties":{"x":{"type":"number"},"z":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["mask"],"properties":{"mask":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "propMask", command: false
+            about: r##"Sample active DataLayer prop suppression mask in [0, 1] at world (x, z)."##
+            args_json: r##"{"type":"object","properties":{"x":{"type":"number"},"z":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["mask"],"properties":{"mask":{"type":"number"}}}"##
+        },
+        world.PluginMethod {
+            name: "crater", command: true
+            about: r##"Stamp a runtime crater deformation on the live terrain and immediately sync affected static mesh colliders in physics."##
+            args_json: r##"{"type":"object","properties":{"x":{"type":"number"},"z":{"type":"number"},"radius":{"type":"number"},"depth":{"type":"number"},"rimHeight":{"type":"number"},"rimWidth":{"type":"number"},"material":{"type":"integer"},"scorch":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"dirtyChunks":{"type":"integer"},"syncedColliders":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "deformUndo", command: true
+            about: r##"Undo the most recent runtime terrain deformation stamps and re-sync affected physics colliders."##
+            args_json: r##"{"type":"object","properties":{"count":{"type":"integer","minimum":0}}}"##
+            result_json: r##"{"type":"object","properties":{"undone":{"type":"integer"},"dirtyChunks":{"type":"integer"},"syncedColliders":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "dataLayerSet", command: true
+            about: r##"Transition a named terrain DataLayer (unloaded/loaded/activated) and re-sync affected physics colliders."##
+            args_json: r##"{"type":"object","required":["name","state"],"properties":{"name":{"type":"string"},"state":{"type":"string"}}}"##
+            result_json: r##"{"type":"object","properties":{"rebuiltTiles":{"type":"integer"},"dirtyChunks":{"type":"integer"},"syncedColliders":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "syncColliders", command: true
+            about: r##"Drain pending dirty terrain partition collider patches into world.Physics immediately."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"syncedColliders":{"type":"integer"},"totalSyncs":{"type":"integer"},"patchRevision":{"type":"integer"}}}"##
+        },
+    ]
 }
 
 impl pe_plugin.PluginState for SimState {
@@ -29,6 +277,8 @@ impl pe_plugin.PluginState for SimState {
 
     fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
         pe_plugin.PluginState.restore(mut s.terrain, bytes)?
+        let n_chunks = s.terrain.chunks.view().len()
+        s.synced_collider_revisions = std.Cow.new(Vec.filled<u64>(n_chunks, std.u64.MAX))
     }
 }
 
@@ -106,6 +356,10 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         issues
     }
 
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        terrain_world_methods()
+    }
+
     fn start(
         _p: Sim<O>,
         _project: world.Project,
@@ -122,10 +376,13 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
         }
         let inner = pe_plugin.SimPlugin.init(TerrainSimPlugin {}, seed, config_json)?
+        let n_chunks = inner.chunks.view().len()
         SimState {
             terrain: move inner
             base_ground: std.Cow.new(terrain.clone_terrain())
             authored_ids: std.Cow.new(move authored_ids)
+            synced_collider_revisions: std.Cow.new(Vec.filled<u64>(n_chunks, std.u64.MAX))
+            collider_sync_count: 0u64
         }
     }
 
@@ -135,11 +392,12 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         at: world.PluginTick,
         _terrain: world.Terrain,
         _others: O,
-        mut _physics: world.Physics,
+        mut physics: world.Physics,
         mut _poses: world.Poses,
     ) fails { pe_plugin.PluginError } {
         if !state.terrain.active { return }
         state.terrain.tick = at.tick
+        let _ = state.sync_dirty_colliders(mut physics)?
     }
 
     fn shift_frame(
@@ -193,6 +451,53 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
             jpush_kv(mut ks, mut vs, "totalChunks", ju64(state.terrain.chunks.view().len()))
+            jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "dirtyChunkPatches" {
+            let chunks_v = state.terrain.chunks.view()
+            let flags_v = state.terrain.dirty_chunks.view()
+            let revs_v = state.terrain.chunk_revisions.view()
+            let items = Vec.new<std.json.Value>()
+            for i in 0u64..chunks_v.len() {
+                let is_dirty = i < flags_v.len() && flags_v[i]
+                if !is_dirty { continue }
+                let ch: view RenderedChunkMesh = chunks_v[i].view()
+                let rev = if i < revs_v.len() { revs_v[i] } else { state.terrain.patch_revision }
+                let pks = Vec.new<str>(); let pvs = Vec.new<std.json.Value>()
+                jpush_kv(mut pks, mut pvs, "chunkIndex", ju64(i))
+                jpush_kv(mut pks, mut pvs, "coordX", ju32(ch.coord.x))
+                jpush_kv(mut pks, mut pvs, "coordZ", ju32(ch.coord.z))
+                jpush_kv(mut pks, mut pvs, "revision", ju64(rev))
+                jpush_kv(mut pks, mut pvs, "vertices", ju64(ch.vertices.len()))
+                jpush_kv(mut pks, mut pvs, "indices", ju64(ch.indices.len()))
+                jpush_kv(mut pks, mut pvs, "colliderTriangles", ju64(ch.collision_triangles.len()))
+                jpush_kv(mut pks, mut pvs, "anchor", jvec3(ch.anchor))
+                jpush_kv(mut pks, mut pvs, "min", jvec3(ch.min))
+                jpush_kv(mut pks, mut pvs, "max", jvec3(ch.max))
+                items.push(jobj(move pks, move pvs))
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
+            jpush_kv(mut ks, mut vs, "patches", jlist(move items))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "colliderSyncStats" {
+            let n_chunks = state.terrain.chunks.view().len()
+            let revs_v = state.terrain.chunk_revisions.view()
+            let synced_v = state.synced_collider_revisions.view()
+            let synced_cnt: u64 = 0u64
+            let pending_cnt: u64 = 0u64
+            for ci in 0u64..n_chunks {
+                let rev = if ci < revs_v.len() { revs_v[ci] } else { state.terrain.patch_revision }
+                let srev = if ci < synced_v.len() { synced_v[ci] } else { std.u64.MAX }
+                if srev == rev { synced_cnt += 1u64 } else { pending_cnt += 1u64 }
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "active", jbool(state.terrain.active))
+            jpush_kv(mut ks, mut vs, "syncCount", ju64(state.collider_sync_count))
+            jpush_kv(mut ks, mut vs, "syncedChunks", ju64(synced_cnt))
+            jpush_kv(mut ks, mut vs, "pendingColliderChunks", ju64(pending_cnt))
             jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
             return jencode(jobj(move ks, move vs))
         }
@@ -270,7 +575,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         at: world.PluginTick,
         _terrain: world.Terrain,
         _others: O,
-        mut _physics: world.Physics,
+        mut physics: world.Physics,
         mut _poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = std.json.Value.parse(args_json) catch {
@@ -289,17 +594,21 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let id = state.terrain.apply_deform_stamp(st) catch {
                 TerrainError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
             }
+            let synced = state.sync_dirty_colliders(mut physics)?
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "id", ju64(id))
             jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
+            jpush_kv(mut ks, mut vs, "syncedColliders", ju64(synced))
             return jencode(jobj(move ks, move vs))
         }
         if method == "deformUndo" {
             let count = (jget(args, "count") ?? ju64(1u64)).as_u64().unwrap_or(1u64)
             let undone = state.terrain.undo_deform(count)
+            let synced = state.sync_dirty_colliders(mut physics)?
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "undone", ju64(undone))
             jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
+            jpush_kv(mut ks, mut vs, "syncedColliders", ju64(synced))
             return jencode(jobj(move ks, move vs))
         }
         if method == "dataLayerSet" {
@@ -311,9 +620,19 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let rebuilt = state.terrain.set_data_layer_state(name, ls) catch {
                 TerrainError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
             }
+            let synced = state.sync_dirty_colliders(mut physics)?
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "rebuiltTiles", ju32(rebuilt))
             jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
+            jpush_kv(mut ks, mut vs, "syncedColliders", ju64(synced))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "syncColliders" {
+            let synced = state.sync_dirty_colliders(mut physics)?
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "syncedColliders", ju64(synced))
+            jpush_kv(mut ks, mut vs, "totalSyncs", ju64(state.collider_sync_count))
+            jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
             return jencode(jobj(move ks, move vs))
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }

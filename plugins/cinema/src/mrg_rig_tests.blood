@@ -626,3 +626,172 @@ test "e2e_declarative_shot_camera_rig_director_direct_sim_and_shift_origin" {
     let h4 = run_rig_frames(4u64)
     assert !h1.is_empty() && h1 == h4
 }
+
+// ============================================================================
+// 11. W12-WIRE-3B: Live MRG Halton Subframe Accumulation, Burn-In PNG Stamping,
+//     Multi-Layer OpenEXR 2.0 (All 6 AOVs) & Live `CinemaSimPlugin` WorldPlugin
+// ============================================================================
+
+test "w12_wire3b_mrg_live_halton_aov_burnin_and_multilayer_exr_roundtrip" {
+    // 1. Halton(2,3) subframe accumulation + linear ColorGrade + RGB8 burn-in pixel stamping
+    let samples = mrg_generate_frame_subframes(0u32, 3u32, 2u32, 180.0, .Centered, .Trapezoid, 42u32)
+    std.test.assert_eq("3x2 Halton subframes", samples.len(), 6u64)
+    let sub_bufs = Vec.with_capacity<Vec<[f32; 4]>>(6u64)
+    for si in 0u64..6u64 {
+        let v = (si + 1u64).to_f32() * 0.25f32
+        let buf = Vec.with_capacity<[f32; 4]>(64u64)
+        for _ in 0u64..64u64 { buf.push([v, 0.5f32, 0.25f32, 1.0f32]) }
+        sub_bufs.push(move buf)
+    }
+    let (acc, wsum, hdig) = mrg_accumulate_subframes(8u32, 8u32, sub_bufs.view_of(), samples.view_of())?
+    assert rig_approx(wsum, 1.0, 1e-9)
+    assert hdig.len() == 64u64
+    let expected_r = 0.0
+    for si in 0u64..6u64 { expected_r += ((si + 1u64).to_f64() * 0.25) * samples[si].weight }
+    assert rig_approx(acc[0u64][0u64].to_f64(), expected_r, 1e-5)
+
+    // Linear ColorGrade doubles exposure at +1.0 stops
+    let graded = Vec.with_capacity<[f32; 4]>(acc.len())
+    for i in 0u64..acc.len() { graded.push(acc[i]) }
+    mrg_apply_color_grade_linear(mut graded, 1.0, 1.0, 1.0)
+    assert rig_approx(graded[0u64][0u64].to_f64(), expected_r * 2.0, 1e-4)
+
+    // Burn-in overlay stamps visible dark bar + 5x7 glyph pixels onto bottom of RGB8 image
+    let raw_rgb = Vec.filled<u8>(64u64 * 32u64 * 3u64, 200u8)
+    let stamped_rgb = Vec.filled<u8>(64u64 * 32u64 * 3u64, 200u8)
+    mrg_stamp_burn_in_rgb8(mut stamped_rgb, 64u32, 32u32, "S1 | 00:00:00:00")
+    let diff_bottom: u64 = 0u64
+    for y in 20u64..32u64 {
+        for x in 0u64..64u64 {
+            let off = (y * 64u64 + x) * 3u64
+            if stamped_rgb[off] != raw_rgb[off] { diff_bottom += 1u64 }
+        }
+    }
+    assert diff_bottom > 200u64
+
+    // 2. End-to-end MRG `film.render` emits genuine multi-layer OpenEXR 2.0 with ALL 6 AOVs + stamped burn-ins + passes `film.verify`!
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+    let host = TestCinemaHost.with_sample_project()
+    let seq_tl = "{\"version\":1,\"title\":\"MRG EXR Live\",\"fps\":[24,1],\"aspect\":[16,9],\"shots\":[{\"id\":\"s1\",\"range\":[0,2],\"camera\":\"camera\"}]}"
+    let _ = host.call(plugin, reg, "sequence.create", "{\"sequence\":\"mrg_exr_seq\",\"timeline\":${seq_tl}}") catch { _ => { assert false; return } }
+    let mrg_spec = "{\"name\":\"mrg_exr_master\",\"warmupFrames\":2,\"temporalSamples\":2,\"spatialSamples\":2,\"shutterAngleDeg\":180,\"shutterMode\":\"centered\",\"shutterProfile\":\"trapezoid\",\"aovs\":[\"beauty\",\"depth\",\"normal\",\"motion\",\"albedo\",\"cryptomatte_object_id\"],\"colorGrade\":{\"enabled\":true,\"exposureStops\":0.5,\"contrast\":1.05,\"saturation\":1.0},\"burnIn\":{\"enabled\":true,\"template\":\"{shot} | {tc} | F{frame}\"},\"outputs\":[\"exr\",\"png\"]}"
+    let plan_r = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"mrg_exr_seq\",\"width\":128,\"height\":72,\"samplingSeed\":77,\"renderGraph\":${mrg_spec}}") catch { _ => { assert false; return } })?
+    let plan_id = jread_str(plan_r, "id", "", "plan_r")?
+
+    let rend_r = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${plan_id}\",\"requestKey\":\"rk_mrg_exr\"}") catch { _ => { assert false; return } })?
+    assert jread_str(rend_r, "state", "", "rr")? == "succeeded"
+    let .Some(rg_rep) = jget(rend_r, "renderGraph") else { assert false; return }
+    assert jread_str(rg_rep, "executionMode", "", "rg")? == "gpu_mrg_exr"
+    assert jread_u64(rg_rep, "aovsExtracted", 0u64, "rg")? == 12u64 // 2 frames * 6 AOVs!
+    assert jread_u64(rg_rep, "burnInsStamped", 0u64, "rg")? == 2u64
+    let .Some(ml_exrs) = jget(rg_rep, "multilayerExrs") else { assert false; return }
+    let .Some(exr0_meta) = jget(ml_exrs, "0") else { assert false; return }
+    let exr0_dig = jread_str(exr0_meta, "digest", "", "exr0")?
+    let .Some(exr0_bytes) = host.blobs.get_view(exr0_dig) else { assert false; return }
+
+    // Decode the actual emitted OpenEXR 2.0 multi-layer file and verify ALL 6 AOVs + MRG header attributes!
+    let dec = decode_mrg_multilayer_exr(exr0_bytes.view_of())?
+    std.test.assert_eq("decoded EXR width", dec.width, 128u32)
+    std.test.assert_eq("decoded EXR height", dec.height, 72u32)
+    std.test.assert_eq("decoded EXR frame", dec.film_frame, 0i32)
+    std.test.assert_eq("decoded MRG graph name", dec.graph_name, "mrg_exr_master")
+    assert dec.burn_in.contains("s1") && dec.burn_in.contains("00:00:00:00")
+    assert dec.halton_digest.len() == 64u64
+    std.test.assert_eq("decoded temporal samples", dec.temporal_samples, 2u32)
+    std.test.assert_eq("decoded spatial samples", dec.spatial_samples, 2u32)
+    std.test.assert_eq("decoded all 6 AOV layers", dec.layers.len(), 6u64)
+    std.test.assert_eq("decoded 17 OpenEXR channels (RGBA+Z+N.XYZ+V.XY+Albedo.RGB+Crypto.RGBA)", dec.channels.len(), 17u64)
+
+    // `film.verify` validates the entire rendered manifest + receipts cleanly!
+    let ver_r = parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(ver_r, "valid", false, "ver_r")?
+}
+
+test "w12_wire3b_cinema_sim_plugin_world_plugin_ticks_camera_rigs_and_snapshots" {
+    let plugin = CinemaSimPlugin {}
+    let m_info = world.methods_of<SimState, world.NoPlugins, CinemaSimPlugin>(plugin)
+    std.test.assert_eq("cinema world methods count", m_info.methods.len(), 7u64)
+
+    let game = world.Game.default("cin_rt", "Cinema Runtime")
+    let scene = world.SceneData.new("main")
+    let hero = world.Entity.new("hero", "Hero")
+    hero.transform.translation = [0.0f32, 1.5f32, 0.0f32]
+    scene.entities.push(move hero)
+
+    let cam_ent = world.Entity.new("cine_cam", "Cinema Camera")
+    cam_ent.transform.translation = [-6.0f32, 2.0f32, 8.0f32]
+    let rig_comp = "{\"kind\":\"dollyCrane\",\"name\":\"live_rig\",\"durationSec\":2.0,\"followTarget\":\"hero\",\"focusTarget\":\"hero\",\"rail\":{\"mode\":\"catmullRom\",\"waypoints\":[{\"position\":[-6,2,8]},{\"position\":[6,2,8]}]},\"crane\":{\"pivotOffset\":[0,1,0],\"armLengthM\":2.0},\"focusPuller\":{\"enabled\":true,\"initialFocusM\":2.0,\"stiffnessOmega\":14.0,\"dampingRatio\":1.0,\"focalMm\":50.0,\"fStop\":2.0},\"trauma\":{\"preset\":\"explosion\",\"initialTrauma\":0.3}}"
+    let _ = cam_ent.plugin_data.insert("cinema.CameraRig", rig_comp)
+    scene.entities.push(move cam_ent)
+
+    let proj = world.Project.new(move game, move scene)
+    // Auto-activates purely from authored `cinema.CameraRig` component even without `pluginConfigs.cinema`!
+    let issues = Vec.new<world.Issue>()
+    let roll = world.PluginRoll.new()
+    roll.enter<SimState, world.NoPlugins, CinemaSimPlugin>(plugin, proj, mut issues)
+    let order = roll.order(proj, mut issues)
+    assert issues.is_empty() && order.len() == 1u64
+
+    let terrain = world.Terrain.flat(0.0f32)
+    let .Some(st) = world.start_plugin<SimState, world.NoPlugins, CinemaSimPlugin>(plugin, proj, 99u32, terrain, mut issues) else {
+        assert false
+        return
+    }
+    assert issues.is_empty()
+    assert st.active && st.rigs.view().len() == 1u64
+
+    let physics = world.Physics.default()
+    let poses = world.Poses.new()
+    let hero_pose = world.ActorPose.new(world.Presentation {
+        translation: [0.0f32, 1.5f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    poses.set("hero", move hero_pose)
+    let cam_pose0 = world.ActorPose.new(world.Presentation {
+        translation: [-6.0f32, 2.0f32, 8.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    poses.set("cine_cam", move cam_pose0)
+
+    let rigs_v0 = st.rigs.view()
+    let eye_before = rigs_v0[0u64].view().last_eye
+    for ti in 1u32..=60u32 {
+        let at = world.PluginTick.at(ti, 99u32, -10.0f32)
+        world.WorldPlugin.post_physics(plugin, mut st, at, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => { assert false; return } }
+    }
+    let rigs_v1 = st.rigs.view()
+    let r_after = rigs_v1[0u64].view()
+    std.test.assert_eq("rig stepped 60 ticks", r_after.step_count, 60u64)
+    assert r_after.last_eye[0u64] > eye_before[0u64] + 2.0 // Moved along dolly rail!
+    assert r_after.last_focus_m > 4.0 // Focus puller tracked hero!
+    // Solved camera pose was written directly into `world.Poses`!
+    let .Some(live_cam) = poses.get_view("cine_cam") else { assert false; return }
+    assert rig_approx(live_cam.at.translation[0u64].to_f64(), r_after.last_eye[0u64], 1e-4)
+
+    // Script commands & queries (`addTrauma`, `setFocusTarget`, `cameraPose`, `rigs`, `status`)
+    let at30 = world.PluginTick.at(30u32, 99u32, -10.0f32)
+    let tr_res = parse_json_str(world.WorldPlugin.command(plugin, mut st, "addTrauma", "{\"entity\":\"cine_cam\",\"amount\":0.6}", at30, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" })?
+    assert jread_u64(tr_res, "updated", 0u64, "tr")? == 1u64
+    assert jread_f64(tr_res, "trauma", 0.0, "tr")? >= 0.6
+
+    // Floating-origin `shift_frame` rebases rig world coordinates cleanly
+    let rigs_v2 = st.rigs.view()
+    let pre_x = rigs_v2[0u64].view().last_eye[0u64]
+    let st_cow = std.Cow.new(move st)
+    assert world.shift_shared<SimState, world.NoPlugins, CinemaSimPlugin>(plugin, "cinema", mut st_cow, [100.0f32, 0.0f32, -50.0f32]) is .Ok(())
+    let st_shifted = st_cow.view()
+    let rigs_v3 = st_shifted.rigs.view()
+    assert rig_approx(rigs_v3[0u64].view().last_eye[0u64] - pre_x, 100.0, 1e-5)
+
+    // `PECS` v1 snapshot/restore round-trips rig state & digest bit-for-bit!
+    let snap1 = pe_plugin.PluginState.snapshot(st_shifted)
+    let restored = SimState.dormant(99u32)
+    pe_plugin.PluginState.restore(mut restored, snap1.view_of()) catch { _ => { assert false; return } }
+    let snap2 = pe_plugin.PluginState.snapshot(restored)
+    std.test.assert_eq("PECS snapshot round-trip identical", snap2.len(), snap1.len())
+    assert pe_codec.digest(snap1.view_of()) == pe_codec.digest(snap2.view_of())
+}

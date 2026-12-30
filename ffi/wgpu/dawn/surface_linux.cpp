@@ -1,7 +1,44 @@
 #include "device.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace pe::platform {
+
+namespace {
+
+// Canonical cross-platform CS_* color-space enum (shared 1:1 with ffi/wgpu/raw.blood):
+//   0 = CS_SRGB                 (SDR sRGB Rec.709)
+//   1 = CS_DISPLAY_P3           (Extended Display-P3)
+//   2 = CS_EXTENDED_SRGB_LINEAR (Extended Linear sRGB / scRGB)
+//   3 = CS_HDR10_PQ_REC2020     (HDR10 Rec.2020 PQ ST.2084)
+//   4 = CS_HLG_REC2020          (ITU-R BT.2100 HLG Rec.2020)
+constexpr U kCsSrgb = 0u;
+constexpr U kCsDisplayP3 = 1u;
+constexpr U kCsExtendedSrgbLinear = 2u;
+constexpr U kCsHdr10PqRec2020 = 3u;
+constexpr U kCsHlgRec2020 = 4u;
+
+struct LinuxSurfaceState {
+    U space = kCsSrgb;
+    float minNits = 0.001f;
+    float maxNits = 1000.0f;
+    float maxCll = 1000.0f;
+    float maxFall = 400.0f;
+    float paperWhiteNits = 203.0f;
+};
+
+std::mutex &linuxSurfaceRegistryLock() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<WGPUSurface, LinuxSurfaceState> &linuxSurfaceRegistry() {
+    static std::unordered_map<WGPUSurface, LinuxSurfaceState> map;
+    return map;
+}
+
+} // namespace
 
 void withAutoreleasePool(void (*fn)(void *), void *ctx) {
     fn(ctx);
@@ -99,14 +136,147 @@ int dx12RemoveDevice(const Context &) {
     return -2;
 }
 
-int querySurfaceHdr(const Context &, SurfaceHdr *out) {
+int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
     if (!out)
         return -1;
     *out = {};
-    return -2;
+    bool supportsRgba16f = false;
+    bool supportsRgb10a2 = false;
+    if (c.surface) {
+        SurfaceCapabilities caps{};
+        if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success)
+            return -2;
+        for (size_t i = 0; i < caps.presentModeCount; ++i) {
+            auto m = caps.presentModes[i];
+            out->present |= m == PresentMode::Fifo        ? 1u
+                            : m == PresentMode::Immediate ? 2u
+                            : m == PresentMode::Mailbox   ? 4u
+                                                          : 8u;
+        }
+        for (size_t i = 0; i < caps.formatCount; ++i) {
+            if (caps.formats[i] == TextureFormat::RGBA16Float)
+                supportsRgba16f = true;
+            if (caps.formats[i] == TextureFormat::RGB10A2Unorm)
+                supportsRgb10a2 = true;
+        }
+    } else {
+        out->present = 1u;
+        supportsRgba16f = true;
+        supportsRgb10a2 = true;
+    }
+    if (supportsRgba16f)
+        out->extended |= 1u | 2u;
+    if (supportsRgb10a2 || supportsRgba16f)
+        out->extended |= 4u | 8u;
+    out->coarse = (supportsRgb10a2 || supportsRgba16f) ? 1u : 0u;
+    out->white = 203.0f;
+    out->peak = 100.0f;
+    out->headroom = 1.0f;
+    out->potential = 1.0f;
+    out->current = 1.0f;
+    return 0;
 }
 
-int configureSurface(Context &, const SurfaceCfg &, std::string &) {
+int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
+    std::lock_guard guard(c.lock);
+    if (!cfg.width || !cfg.height || cfg.width > c.limits.maxTextureDimension2D ||
+        cfg.height > c.limits.maxTextureDimension2D) {
+        error = "surface dimensions exceed GPU capabilities";
+        return c.fail(error);
+    }
+
+    TextureFormat requested = pe::format(cfg.format, c.format);
+    if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+        requested != TextureFormat::RGBA16Float)
+        requested = TextureFormat::RGBA16Float;
+    else if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+             requested != TextureFormat::RGB10A2Unorm && requested != TextureFormat::RGBA16Float)
+        requested = TextureFormat::RGB10A2Unorm;
+    if (requested == TextureFormat::Undefined) {
+        error = "unsupported surface format";
+        return c.fail(error);
+    }
+
+    c.width = cfg.width;
+    c.height = cfg.height;
+    c.image = nullptr;
+    c.window = nullptr;
+    auto usage = TextureUsage(cfg.usage) | TextureUsage::RenderAttachment;
+    TextureFormat selected = requested;
+
+    if (!c.surface) {
+        TextureDescriptor d{};
+        d.label = "Headless screen";
+        d.format = selected;
+        d.size = {c.width, c.height, 1};
+        d.usage = usage | TextureUsage::CopySrc | TextureUsage::TextureBinding;
+        c.image = c.device.CreateTexture(&d);
+        if (c.image)
+            c.window = c.image.CreateView();
+        c.configured = bool(c.window);
+    } else {
+        SurfaceCapabilities caps{};
+        if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success || !caps.formatCount) {
+            error = "surface capabilities unavailable";
+            return c.fail(error);
+        }
+        auto hasFmt = [&](TextureFormat fmt) {
+            return std::find(caps.formats, caps.formats + caps.formatCount, fmt) !=
+                   caps.formats + caps.formatCount;
+        };
+        if (!hasFmt(selected)) {
+            if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+                hasFmt(TextureFormat::RGBA16Float))
+                selected = TextureFormat::RGBA16Float;
+            else if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+                     hasFmt(TextureFormat::RGBA16Float))
+                selected = TextureFormat::RGBA16Float;
+            else
+                selected = caps.formats[0];
+        }
+        SurfaceConfiguration sc{};
+        sc.width = c.width;
+        sc.height = c.height;
+        sc.device = c.device;
+        sc.format = selected;
+        sc.usage = usage | (caps.usages & TextureUsage::CopySrc);
+        auto mode = cfg.present == 1u   ? PresentMode::Immediate
+                    : cfg.present == 2u ? PresentMode::Mailbox
+                    : cfg.present == 3u ? PresentMode::FifoRelaxed
+                                        : PresentMode::Fifo;
+        if (std::find(caps.presentModes, caps.presentModes + caps.presentModeCount, mode) !=
+            caps.presentModes + caps.presentModeCount)
+            sc.presentMode = mode;
+        auto alpha = cfg.alpha == 1u   ? CompositeAlphaMode::Opaque
+                     : cfg.alpha == 2u ? CompositeAlphaMode::Premultiplied
+                                       : CompositeAlphaMode::Auto;
+        if (alpha != CompositeAlphaMode::Auto &&
+            std::find(caps.alphaModes, caps.alphaModes + caps.alphaModeCount, alpha) !=
+                caps.alphaModes + caps.alphaModeCount)
+            sc.alphaMode = alpha;
+        else
+            sc.alphaMode = CompositeAlphaMode::Auto;
+        c.surface.Configure(&sc);
+        c.configured = true;
+        Lock g(linuxSurfaceRegistryLock());
+        linuxSurfaceRegistry()[c.surface.Get()].space = cfg.space;
+    }
+
+    c.format = selected;
+    return c.configured ? 0 : c.fail("unable to configure screen");
+}
+
+int applyHdr10Metadata(const Context &c, float minNits, float maxNits, float maxCll, float maxFall,
+                       float paperWhiteNits) {
+    if (!c.surface)
+        return 0;
+    Lock g(linuxSurfaceRegistryLock());
+    auto &st = linuxSurfaceRegistry()[c.surface.Get()];
+    st.minNits = std::clamp(std::isfinite(minNits) ? minNits : 0.001f, 0.0001f, 5.0f);
+    st.maxNits = std::clamp(std::isfinite(maxNits) ? maxNits : 1000.0f, 100.0f, 10000.0f);
+    st.maxCll = std::clamp(std::isfinite(maxCll) ? maxCll : st.maxNits, 100.0f, 10000.0f);
+    st.maxFall = std::clamp(std::isfinite(maxFall) ? maxFall : 400.0f, 50.0f, st.maxCll);
+    st.paperWhiteNits = std::clamp(std::isfinite(paperWhiteNits) ? paperWhiteNits : 203.0f, 80.0f, 400.0f);
     return 0;
 }
 
@@ -156,9 +326,12 @@ PE_WGPU_EXPORT int pe_wgpu_surface_query_hdr(pe::Q id, pe::SurfaceHdr *out) {
     return pe::platform::querySurfaceHdr(*c, out);
 }
 
-PE_WGPU_EXPORT int pe_wgpu_surface_set_hdr10_metadata(pe::Q id, float, float, float, float, float) {
+PE_WGPU_EXPORT int pe_wgpu_surface_set_hdr10_metadata(pe::Q id, float minNits, float maxNits, float maxCll,
+                                                      float maxFall, float paperWhiteNits) {
     auto c = pe::find(id);
-    return c ? 0 : -1;
+    if (!c)
+        return -1;
+    return pe::platform::applyHdr10Metadata(*c, minNits, maxNits, maxCll, maxFall, paperWhiteNits);
 }
 
 } // extern "C"

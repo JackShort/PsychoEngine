@@ -613,3 +613,84 @@ test "anim_world_plugin_custom_inertia_and_zero_clone_scene_scaling" {
     }
     assert tick_allocs[0u64] == tick_allocs[1u64]
 }
+
+test "w12_wire3b_all_15_ue6_methods_registered_and_reachable_via_world_plugin" {
+    let plugin: Sim<AnimWithObserver> = Sim {}
+    let methods = world.WorldPlugin.methods(plugin)
+    std.test.assert_eq("32 legacy + 15 UE6 runtime methods", methods.len(), 47u64)
+
+    let ue6_queries: [str; 7] = [
+        "poseSearch", "poseSearchState", "evaluateChooser", "retarget",
+        "facsState", "skinning", "skinVertices",
+    ]
+    let ue6_commands: [str; 8] = [
+        "poseSearchConfig", "registerPoseDb", "registerChooser", "bindChooser",
+        "registerRetargeter", "bindRetarget", "facs", "skinningMode",
+    ]
+    for i in 0u64..ue6_queries.len() {
+        let found = false
+        for m in methods {
+            if m.name == ue6_queries[i] && !m.command { found = true; break }
+        }
+        assert found
+    }
+    for i in 0u64..ue6_commands.len() {
+        let found = false
+        for m in methods {
+            if m.name == ue6_commands[i] && m.command { found = true; break }
+        }
+        assert found
+    }
+
+    // Boot a live WorldPlugin SimState and dispatch EVERY SINGLE ONE of the 15 UE6 methods!
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true}}"
+    let proj = make_anim_world_project(flat, cfg, "")
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    let t0 = world.PluginTick.at(1u32, 1978u32, -10.0f32)
+    let .Some(st) = run.plugins.anim else { assert false; return }
+    let st_mut = st.clone()
+    let others = AnimWithObserver.new()
+
+    // Reach all 8 UE6 commands via WorldPlugin.command (must NEVER fail with UnknownMethod!)
+    let cmd_payloads: [(str, str); 8] = [
+        ("poseSearchConfig", "{\"mode\":\"kdtree\"}"),
+        ("registerPoseDb", "{\"id\":\"db1\",\"frames\":[{\"clipId\":0,\"frameInClip\":0,\"features\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}"),
+        ("registerChooser", "{\"id\":\"ch1\",\"entries\":[{\"asset\":\"idle\",\"weight\":1.0}]}"),
+        ("bindChooser", "{\"actor\":\"hero\",\"table\":\"ch1\"}"),
+        ("registerRetargeter", "{\"id\":\"rt1\",\"sourceRig\":\"src\",\"targetRig\":\"dst\",\"chains\":[]}"),
+        ("bindRetarget", "{\"actor\":\"hero\",\"retargeter\":\"rt1\"}"),
+        ("facs", "{\"actor\":\"hero\",\"au\":{\"jawDrop\":0.6}}"),
+        ("skinningMode", "{\"actor\":\"hero\",\"mode\":\"dualQuat\",\"dqBlend\":1.0}"),
+    ]
+    for i in 0u64..cmd_payloads.len() {
+        let (m, payload) = cmd_payloads[i]
+        let res = try world.WorldPlugin.command(plugin, mut st_mut, m, payload, t0, terrain, others, mut run.state.play.physics, mut run.state.play.poses)
+        match res {
+            .Err(pe_plugin.PluginError.UnknownMethod { .. }) => { std.test.assert_eq("UE6 command unknown", m, ""); return }
+            .Ok(j) => { assert (try std.json.Value.parse(j)) is .Ok(_) }
+            .Err(_) => {}
+        }
+    }
+
+    // Reach all 7 UE6 queries via WorldPlugin.query (must NEVER fail with UnknownMethod!)
+    let qry_payloads: [(str, str); 7] = [
+        ("poseSearch", "{\"db\":\"db1\",\"query\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"),
+        ("poseSearchState", "{\"actor\":\"hero\"}"),
+        ("evaluateChooser", "{\"actor\":\"hero\",\"table\":\"ch1\"}"),
+        ("retarget", "{\"actor\":\"hero\"}"),
+        ("facsState", "{\"actor\":\"hero\"}"),
+        ("skinning", "{\"actor\":\"hero\"}"),
+        ("skinVertices", "{\"actor\":\"hero\",\"vertices\":[{\"pos\":[0,1,0],\"nrm\":[0,1,0],\"joints\":[0,0,0,0],\"weights\":[1,0,0,0]}]}"),
+    ]
+    for i in 0u64..qry_payloads.len() {
+        let (m, payload) = qry_payloads[i]
+        let res = try world.WorldPlugin.query(plugin, st_mut, m, payload, t0, terrain, others, run.state.play.physics, run.state.play.poses)
+        match res {
+            .Err(pe_plugin.PluginError.UnknownMethod { .. }) => { std.test.assert_eq("UE6 query unknown", m, ""); return }
+            .Ok(j) => { assert (try std.json.Value.parse(j)) is .Ok(_) }
+            .Err(_) => {}
+        }
+    }
+}

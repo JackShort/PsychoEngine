@@ -33,9 +33,21 @@ std::vector<BackendType> preferredBackends(U mask, U software, std::string &erro
 
 namespace {
 
+// Canonical cross-platform CS_* color-space enum (shared 1:1 with ffi/wgpu/raw.blood):
+//   0 = CS_SRGB                 (SDR sRGB Rec.709)
+//   1 = CS_DISPLAY_P3           (Extended Display-P3 EDR)
+//   2 = CS_EXTENDED_SRGB_LINEAR (Extended Linear sRGB / scRGB EDR)
+//   3 = CS_HDR10_PQ_REC2020     (HDR10 Rec.2020 PQ ST.2084)
+//   4 = CS_HLG_REC2020          (ITU-R BT.2100 HLG Rec.2020)
+constexpr U kCsSrgb = 0u;
+constexpr U kCsDisplayP3 = 1u;
+constexpr U kCsExtendedSrgbLinear = 2u;
+constexpr U kCsHdr10PqRec2020 = 3u;
+constexpr U kCsHlgRec2020 = 4u;
+
 struct AppleSurfaceState {
     void *layerPtr = nullptr; // non-owning CAMetalLayer* owned by the host window
-    U space = 0;              // 0 = sRGB SDR, 1 = Extended Linear Display-P3 / scRGB EDR, 2 = HDR10 Rec.2020 PQ ST.2084
+    U space = kCsSrgb;
     float minNits = 0.001f;
     float maxNits = 1000.0f;
     float maxCll = 1000.0f;
@@ -70,7 +82,7 @@ void writeBE32(uint8_t *dst, uint32_t v) {
 // mastering luminances are in 0.0001 cd/m^2 units (nits * 10000).
 NSData *buildAppleHdr10DisplayInfo(U space, float minNits, float maxNits) {
     uint8_t mdcv[24]{};
-    if (space == 1u) {
+    if (space == kCsDisplayP3) {
         // Display-P3 D65 primaries (G, B, R)
         writeBE16(mdcv + 0, 13250u);  // Gx = 0.265
         writeBE16(mdcv + 2, 34500u);  // Gy = 0.690
@@ -78,6 +90,14 @@ NSData *buildAppleHdr10DisplayInfo(U space, float minNits, float maxNits) {
         writeBE16(mdcv + 6, 3000u);   // By = 0.060
         writeBE16(mdcv + 8, 34000u);  // Rx = 0.680
         writeBE16(mdcv + 10, 16000u); // Ry = 0.320
+    } else if (space == kCsExtendedSrgbLinear) {
+        // ITU-R BT.709 / sRGB D65 primaries (G, B, R)
+        writeBE16(mdcv + 0, 15000u);  // Gx = 0.300
+        writeBE16(mdcv + 2, 30000u);  // Gy = 0.600
+        writeBE16(mdcv + 4, 7500u);   // Bx = 0.150
+        writeBE16(mdcv + 6, 3000u);   // By = 0.060
+        writeBE16(mdcv + 8, 32000u);  // Rx = 0.640
+        writeBE16(mdcv + 10, 16500u); // Ry = 0.330
     } else {
         // ITU-R BT.2020 D65 primaries (G, B, R)
         writeBE16(mdcv + 0, 8500u);   // Gx = 0.170
@@ -126,8 +146,8 @@ NSScreen *resolveScreenForLayer(CAMetalLayer *layer) {
 void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U requestedFmt) {
     if (!layer)
         return;
-    if (st.space == 0u) {
-        // Space 0: SDR sRGB
+    if (st.space == kCsSrgb) {
+        // CS_SRGB (0): SDR sRGB
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (cs) {
             layer.colorspace = cs;
@@ -138,9 +158,12 @@ void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U
         return;
     }
 
-    if (st.space == 1u) {
-        // Space 1: Extended Linear Display-P3 / scRGB EDR
-        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+    if (st.space == kCsDisplayP3 || st.space == kCsExtendedSrgbLinear) {
+        // CS_DISPLAY_P3 (1): Extended Display-P3 EDR
+        // CS_EXTENDED_SRGB_LINEAR (2): Extended Linear sRGB / scRGB EDR
+        CFStringRef csName = (st.space == kCsDisplayP3) ? kCGColorSpaceExtendedDisplayP3
+                                                        : kCGColorSpaceExtendedLinearSRGB;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(csName);
         if (cs) {
             layer.colorspace = cs;
             CGColorSpaceRelease(cs);
@@ -155,7 +178,7 @@ void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U
             layer.pixelFormat = MTLPixelFormatRGBA16Float;
         }
         if ([CAEDRMetadata isAvailable]) {
-            NSData *mdcv = buildAppleHdr10DisplayInfo(1u, st.minNits, st.maxNits);
+            NSData *mdcv = buildAppleHdr10DisplayInfo(st.space, st.minNits, st.maxNits);
             NSData *clli = buildAppleHdr10ContentInfo(st.maxCll, st.maxFall);
             const float scale =
                 (std::isfinite(st.paperWhiteNits) && st.paperWhiteNits >= 80.0f) ? st.paperWhiteNits : 100.0f;
@@ -168,7 +191,29 @@ void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U
         return;
     }
 
-    // Space 2: HDR10 Rec.2020 PQ ST.2084
+    if (st.space == kCsHlgRec2020) {
+        // CS_HLG_REC2020 (4): ITU-R BT.2100 HLG Rec.2020
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_HLG);
+        if (cs) {
+            layer.colorspace = cs;
+            CGColorSpaceRelease(cs);
+        }
+        layer.wantsExtendedDynamicRangeContent = YES;
+        if (requestedFmt == 8u) {
+            layer.pixelFormat = MTLPixelFormatRGBA16Float;
+        } else if (layer.pixelFormat != MTLPixelFormatRGB10A2Unorm &&
+                   layer.pixelFormat != MTLPixelFormatRGBA16Float) {
+            layer.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        }
+        if ([CAEDRMetadata isAvailable]) {
+            layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
+        } else {
+            layer.EDRMetadata = nil;
+        }
+        return;
+    }
+
+    // CS_HDR10_PQ_REC2020 (3): HDR10 Rec.2020 PQ ST.2084
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
     if (cs) {
         layer.colorspace = cs;
@@ -182,7 +227,7 @@ void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U
         layer.pixelFormat = MTLPixelFormatRGB10A2Unorm;
     }
     if ([CAEDRMetadata isAvailable]) {
-        NSData *mdcv = buildAppleHdr10DisplayInfo(2u, st.minNits, st.maxNits);
+        NSData *mdcv = buildAppleHdr10DisplayInfo(kCsHdr10PqRec2020, st.minNits, st.maxNits);
         NSData *clli = buildAppleHdr10ContentInfo(st.maxCll, st.maxFall);
         // ST.2084 PQ normalized [0..1] encodes 0..10,000 cd/m^2 optical output.
         layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:mdcv
@@ -254,12 +299,12 @@ int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
             supportsRgb10a2 = true;
         }
 
-        // Bit 0: Extended sRGB / Display-P3 EDR; Bit 1: Extended Linear Display-P3 / scRGB;
-        // Bit 2: HDR10 Rec.2020 PQ ST.2084 (kCGColorSpaceITUR_2100_PQ + CAEDRMetadata).
+        // Bit 0: CS_DISPLAY_P3 (1); Bit 1: CS_EXTENDED_SRGB_LINEAR (2);
+        // Bit 2: CS_HDR10_PQ_REC2020 (3); Bit 3: CS_HLG_REC2020 (4).
         if (supportsRgba16f)
             out->extended |= 1u | 2u;
         if ((supportsRgb10a2 || supportsRgba16f) && [CAEDRMetadata isAvailable])
-            out->extended |= 4u;
+            out->extended |= 4u | 8u;
 
         NSScreen *screen = resolveScreenForLayer(layer);
         if (!screen) {
@@ -301,10 +346,11 @@ int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
         }
 
         TextureFormat requested = pe::format(cfg.format, c.format);
-        if (cfg.space == 1u && requested != TextureFormat::RGBA16Float)
+        if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+            requested != TextureFormat::RGBA16Float)
             requested = TextureFormat::RGBA16Float;
-        else if (cfg.space == 2u && requested != TextureFormat::RGB10A2Unorm &&
-                 requested != TextureFormat::RGBA16Float)
+        else if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+                 requested != TextureFormat::RGB10A2Unorm && requested != TextureFormat::RGBA16Float)
             requested = TextureFormat::RGB10A2Unorm;
         if (requested == TextureFormat::Undefined) {
             error = "unsupported surface format";
@@ -339,9 +385,11 @@ int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
                        caps.formats + caps.formatCount;
             };
             if (!hasFmt(selected)) {
-                if (cfg.space == 2u && hasFmt(TextureFormat::RGBA16Float))
+                if ((cfg.space == kCsHdr10PqRec2020 || cfg.space == kCsHlgRec2020) &&
+                    hasFmt(TextureFormat::RGBA16Float))
                     selected = TextureFormat::RGBA16Float;
-                else if (cfg.space == 1u && hasFmt(TextureFormat::RGBA16Float))
+                else if ((cfg.space == kCsDisplayP3 || cfg.space == kCsExtendedSrgbLinear) &&
+                         hasFmt(TextureFormat::RGBA16Float))
                     selected = TextureFormat::RGBA16Float;
                 else
                     selected = caps.formats[0];

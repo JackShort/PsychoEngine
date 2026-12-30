@@ -1,0 +1,719 @@
+/// Wave W12B Track 3 — Deliverable 3: Randomized Cross-Architecture Determinism Torture Fuzzer.
+///
+/// Runs a deterministic SplitMix64 PRNG-seeded fuzzer (`seeds = 1..=8`, `250` ticks per seed =
+/// `2,000` randomized torture ticks) generating:
+/// - Chaotic Enhanced Input sequences (Axis2D, Pressed, Hold, Tap, DoubleTap, Guard+Parry Chords,
+///   and random high-priority blocking context pushes/pops)
+/// - Random dynamic physics body spawns (`world.Physics.insert`) + rigid-body impulses (`.Impulse` /
+///   `.AngularImpulse`) + `ArchetypeEcs` mover batch spawns (with 24+ live colliding bodies so
+///   `SimPool` 4-thread parallel wide solver genuinely fans out!)
+/// - Random tetrahedral `SoftBody` impulses & random `pe_destruction` `runtimeSlice` fracture breaks
+/// - Random Mover 2.0 mode transitions (walk / crouch / mantle / swim / climb + `Locomotion.sync_from_mover`)
+/// - Random `pe_kits.AbilitySystem` activations, stacking `GameplayEffect`s, periodic DoTs & cleanses
+/// - Deterministic 48 kHz SOA `sound.VoipSpatialMixer` + `sound.Mixer` (`.AmbisonicsSoa`) +
+///   `pe_audio.RayAcoustics` audio mixing with canonical FNV-1a PCM digest
+/// - Random mid-sim `RunSnapshot` save -> fast-forward -> rollback/restore -> re-step!
+///
+/// Asserts **100% bit-exact state digest + audio PCM digest** across:
+///   1. Uninterrupted run vs Save+Restore+Continue run (at PRNG-selected mid-sim rollback checkpoints)
+///   2. `1T` vs `4T` deterministic `std.sync.SimPool` worker parallelism
+///   3. Fresh cold re-run with identical seed
+/// And formats a canonical cross-arch JSON golden digest table (`macOS arm64 == Windows x64 == Wasm32`).
+namespace pe_verify
+
+@derive(Copy)
+priv struct W12bFuzzModule {}
+
+impl world.GameplayModule for W12bFuzzModule {
+    fn abi_tag(_m: W12bFuzzModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("w12b.determinism.fuzzer", "1", world.SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: W12bFuzzModule) -> str { "w12b.determinism.fuzzer" }
+    fn clone_module(m: W12bFuzzModule) -> W12bFuzzModule { m }
+    fn snapshot_state_json(_m: W12bFuzzModule) -> str { "{}" }
+    fn restore_state_json(mut _m: W12bFuzzModule, _json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn step(mut _m: W12bFuzzModule, mut _ctx: world.HookCtx) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: W12bFuzzModule, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: W12bFuzzModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _hit: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: W12bFuzzModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+/// Pure deterministic SplitMix64 PRNG (bit-exact across arm64, x86_64, and wasm32).
+@derive(Copy, Eq)
+priv struct FuzzRng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn FuzzRng.from_seed(seed: u64) -> FuzzRng {
+    FuzzRng { state: seed ^ 0x9e37_79b9_7f4a_7c15u64 }
+}
+
+@overflow(wrap)
+priv fn FuzzRng.next_u64(mut r: FuzzRng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn FuzzRng.range_u64(mut r: FuzzRng, bound: u64) -> u64 {
+    if bound <= 1u64 { return 0u64 }
+    r.next_u64() % bound
+}
+
+priv fn FuzzRng.signed_f32(mut r: FuzzRng, scale: f32) -> f32 {
+    // Integer-quantized [-1, +1] range (exact dyadic /1024 fractions -> zero cross-arch rounding drift!)
+    let q = (r.range_u64(2049u64).to_i64() - 1024i64).to_f32() * (1.0f32 / 1024.0f32)
+    q * scale
+}
+
+@overflow(wrap)
+priv fn fuzz_fnv1a_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100_0000_01b3u64
+}
+
+@overflow(wrap)
+priv fn fuzz_fnv1a_f32_slice(h_in: u64, xs: [f32]) -> u64 {
+    let h = h_in
+    for i in 0u64..xs.len() {
+        let v = if xs[i] == 0.0f32 { 0.0f32 } else { xs[i] }
+        let bits = std.f32.to_bits(v)
+        h = (h ^ (bits & 0xffu32).to_u64()) * 0x100_0000_01b3u64
+        h = (h ^ ((bits >> 8u32) & 0xffu32).to_u64()) * 0x100_0000_01b3u64
+        h = (h ^ ((bits >> 16u32) & 0xffu32).to_u64()) * 0x100_0000_01b3u64
+        h = (h ^ ((bits >> 24u32) & 0xffu32).to_u64()) * 0x100_0000_01b3u64
+    }
+    h
+}
+
+priv fn fuzz_hex64(v: u64) -> str {
+    let hex: [u8; 16] = [48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,97u8,98u8,99u8,100u8,101u8,102u8]
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let k = 16u64
+    while k > 0u64 {
+        k -= 1u64
+        b.push_byte(hex[(v >> (k * 4u64)) & 15u64])
+    }
+    b.into_str_lossy()
+}
+
+/// Deterministic per-tick chaotic action script pre-generated from `seed` so uninterrupted,
+/// rollback-interrupted, 1T, 4T, and cold re-runs execute the EXACT same chaotic command stream!
+@derive(Copy)
+priv struct FuzzTickAction {
+    move_x_q: i32       // -100..100 -> /100
+    move_y_q: i32       // -100..100 -> /100
+    fire: bool
+    guard: bool
+    parry: bool
+    dodge: bool
+    toggle_vehicle_ctx: u8 // 0=none, 1=push, 2=pop
+    spawn_body: bool
+    body_impulse_x: f32
+    body_impulse_y: f32
+    body_impulse_z: f32
+    softbody_impulse_x: f32
+    softbody_impulse_y: f32
+    softbody_impulse_z: f32
+    do_softbody_impulse: bool
+    do_destruction_slice: bool
+    slice_y: f32
+    mover_mode_cmd: u8  // 0=walk, 1=crouch, 2=mantle, 3=swim, 4=climb
+    ability_op: u8      // 0=none, 1=fury, 2=poison, 3=haste, 4=might, 5=cleanse
+    ecs_spawn: bool
+}
+
+@overflow(wrap)
+priv fn fuzz_generate_script(seed: u64, ticks: u32) -> (Vec<FuzzTickAction>, u32, u32) {
+    let rng = FuzzRng.from_seed(seed * 0x517c_c1b7_2722_0a95u64 + 17u64)
+    let out = Vec.with_capacity<FuzzTickAction>(ticks.to_u64())
+    let veh_open = false
+    for tk in 0u32..ticks {
+        let mx = rng.range_u64(201u64).to_i32() - 100i32
+        let my = rng.range_u64(201u64).to_i32() - 100i32
+        let fire = rng.range_u64(5u64) == 0u64
+        let guard = rng.range_u64(3u64) != 0u64
+        let parry = guard && rng.range_u64(4u64) == 0u64
+        let dodge = rng.range_u64(7u64) == 0u64
+
+        let ctx_op: u8 = 0u8
+        if tk > 4u32 && rng.range_u64(23u64) == 0u64 {
+            if !veh_open { ctx_op = 1u8; veh_open = true }
+            else { ctx_op = 2u8; veh_open = false }
+        }
+        let spawn_body = tk < 120u32 && rng.range_u64(15u64) == 0u64
+        let bix = rng.signed_f32(18.0f32)
+        let biy = 4.0f32 + rng.range_u64(10u64).to_f32()
+        let biz = rng.signed_f32(18.0f32)
+        let do_sb = rng.range_u64(9u64) == 0u64
+        let sbx = rng.signed_f32(55.0f32)
+        let sby = 30.0f32 + rng.range_u64(60u64).to_f32()
+        let sbz = rng.signed_f32(55.0f32)
+        let do_slice = tk > 10u32 && rng.range_u64(35u64) == 0u64
+        let slice_y = 1.0f32 + (rng.range_u64(8u64).to_f32() * 0.25f32)
+        let mover_cmd = rng.range_u64(5u64).to_u8()
+        let ab_op = rng.range_u64(6u64).to_u8()
+        let ecs_sp = tk < 100u32 && rng.range_u64(20u64) == 0u64
+
+        out.push(FuzzTickAction {
+            move_x_q: mx, move_y_q: my, fire, guard, parry, dodge
+            toggle_vehicle_ctx: ctx_op
+            spawn_body
+            body_impulse_x: bix, body_impulse_y: biy, body_impulse_z: biz
+            softbody_impulse_x: sbx, softbody_impulse_y: sby, softbody_impulse_z: sbz
+            do_softbody_impulse: do_sb
+            do_destruction_slice: do_slice, slice_y
+            mover_mode_cmd: mover_cmd
+            ability_op: ab_op
+            ecs_spawn: ecs_sp
+        })
+    }
+    // Deterministic mid-sim rollback checkpoint tick (in 60..140) and rollback window length (15..45 ticks)
+    let rb_tick = 60u32 + rng.range_u64(80u64).to_u32()
+    let rb_len = 15u32 + rng.range_u64(31u64).to_u32()
+    (move out, rb_tick, rb_len)
+}
+
+priv fn fuzz_build_project(seed: u32) -> Result<world.Project, str> {
+    let game_head = r##"{
+        "schema": 1,
+        "id": "w12b-det-fuzzer",
+        "name": "W12B Determinism Fuzzer",
+        "scene": "main",
+        "seed": "##
+    let game_tail = r##",
+        "tickLimit": 1000,
+        "rules": "game",
+        "environment": { "waterY": -10 },
+        "terrain": { "form": "flat", "elevation": 0.0, "water": "dry" },
+        "videos": [
+            {
+                "id": "bg_feed",
+                "source": "videos/feed.pev0",
+                "target": { "mode": "world", "entity": "hero", "materialSlot": 0 },
+                "durationTicks": 60,
+                "looping": true,
+                "holdInput": false,
+                "autoPlay": true
+            }
+        ],
+        "inputContexts": [
+            {
+                "id": "gameplay",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    { "name": "move", "valueKind": "axis2d", "modifiers": [{ "type": "deadzone", "lower": 0.1, "upper": 1.0 }] },
+                    { "name": "fire", "valueKind": "digital", "triggers": ["pressed"] },
+                    { "name": "dodge", "valueKind": "digital", "triggers": [{ "type": "tap", "maxTicks": 4 }] },
+                    { "name": "guard", "valueKind": "digital", "triggers": ["down"] },
+                    { "name": "parry", "valueKind": "digital", "triggers": [{ "type": "chord", "requiredAction": "guard" }] }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "moveX", "sourceY": "moveY" },
+                    { "action": "fire", "source": "fire" },
+                    { "action": "dodge", "source": "dodge" },
+                    { "action": "guard", "source": "guard" },
+                    { "action": "parry", "source": "parryBtn" }
+                ]
+            },
+            {
+                "id": "vehicle",
+                "priority": 10,
+                "autoEnable": false,
+                "blockLowerContexts": true,
+                "actions": [
+                    { "name": "boost", "valueKind": "digital", "triggers": ["down"] }
+                ],
+                "mappings": [
+                    { "action": "boost", "source": "boost" }
+                ]
+            }
+        ],
+        "play": {
+            "state": {},
+            "controls": { "move": false },
+            "physics": { "gravity": [0, -9.81, 0] }
+        },
+        "pluginConfigs": {
+            "ocean": { "spectral": { "level": 0, "wind": [5, 1], "fetch": 15000, "seed": 7 } },
+            "destruction": { "runtimeSlice": true },
+            "fluids": {},
+            "vfx": {},
+            "atmosphere": {},
+            "vegetation": {},
+            "navigation": {},
+            "npc": {},
+            "crowds": {},
+            "vehicles": {},
+            "cloth": {},
+            "character-animation": {},
+            "audio": {},
+            "ui": { "enabled": true }
+        }
+    }"##
+    let game_json = "${game_head}${seed}${game_tail}"
+
+    // Populate a dense multi-body stack (24 dynamic rigid bodies + SoftBody + Mover + ECS) so
+    // `SimPool` 1T vs 4T parallel constraint solving actually executes multi-threaded wide batches!
+    let ent_buf = std.bytes.Bytes.with_capacity(4096u64)
+    ent_buf.push_str(r##"{"schema":1,"scene":"main","archetypeEcs":true,"entities":["##)
+    ent_buf.push_str(r##"{"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,6,14]},"Camera":{"target":[0,1,0],"fov":50}}},"##)
+    ent_buf.push_str(r##"{"id":"pad","name":"Pad","components":{"Transform":{"translation":[0,-0.5,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[40,0.5,40]}}}},"##)
+    ent_buf.push_str(r##"{"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0.9,0]},"Visual":{"kind":"capsule"},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6},"terrain":false},"Mover":{"standingHeight":1.8,"crouchHeight":1.1,"mantleHeight":2.0,"waterSwim":true,"climb":true,"rootMotionSync":"blended"}}},"##)
+    ent_buf.push_str(r##"{"id":"jelly","name":"Jelly","components":{"Transform":{"translation":[5.5,1.8,0]},"SoftBody":{"preset":"rubber","grid":[2,2,2],"size":[0.5,0.5,0.5],"substeps":4,"iterations":2}}}"##)
+    for bi in 0u32..24u32 {
+        let row = bi / 6u32
+        let col = bi % 6u32
+        let bx = -5.0f32 + col.to_f32() * 1.4f32
+        let by = 0.6f32 + row.to_f32() * 1.05f32
+        let bz = -3.0f32 + (row % 2u32).to_f32() * 0.25f32
+        ent_buf.push_str(",{\"id\":\"box_${bi}\",\"name\":\"Box${bi}\",\"components\":{\"Transform\":{\"translation\":[${bx},${by},${bz}]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.45,0.45,0.45]}}}}")
+    }
+    ent_buf.push_str("]}")
+    let scene_json = ent_buf.into_str_lossy()
+
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    texts.ui = "{\"jsx\":\"function view(u){return <screen id='hud'><text id='t'>fuzz</text></screen>}\",\"css\":\"screen{width:320px;height:180px}\"}"
+    let world.Reading { project, issues } = world.read_project_playable(texts)
+    if !issues.is_empty() {
+        return .Err("${issues[0u64].path}: ${issues[0u64].message}")
+    }
+    .Ok(move project)
+}
+
+priv struct FuzzRunOutcome {
+    world_digest: str
+    ability_digest: str
+    mover_digest: u64
+    audio_pcm_digest: u64
+    combined_digest: u64
+    spawned_bodies: u32
+    destruction_slices: u32
+    rollbacks_verified: u32
+}
+
+priv fn fuzz_make_ability_sys() -> pe_kits.AbilitySystem {
+    let sys = pe_kits.AbilitySystem.new()
+    sys.define_attribute("max_health", 250.0f64, .Some(1.0f64), .None, .None)
+    sys.define_vital_attribute("health", 250.0f64, "max_health")
+    sys.define_simple_attribute("damage", 40.0f64)
+    sys.define_simple_attribute("speed", 5.5f64)
+
+    let fury_fx = pe_kits.EffectSpec.timed("effect.buff.fury", 16u32, .StackAdd { max_stacks: 5u32 })
+    fury_fx.modifiers.push(pe_kits.AttributeModifier.add_flat("damage", 6.0f64))
+    fury_fx.grant_tags.push("state.buff.fury")
+    let fury_ab = pe_kits.AbilityDef.new("ability.combat.fury")
+    fury_ab.cooldown_ticks = 3u32
+    fury_ab.apply_effects.push(move fury_fx)
+    sys.register_ability(move fury_ab)
+    move sys
+}
+
+priv fn fuzz_apply_tick(
+    mut run: world.Run<W12bFuzzModule, pe_stock.DesktopPluginSet>,
+    mut ab: pe_kits.AbilitySystem,
+    mut mover: world.MoverState,
+    mut loco: world.Locomotion,
+    act: FuzzTickAction,
+    seed: u64,
+    tk: u32,
+    mut spawned_bodies: u32,
+    mut destruction_slices: u32,
+) -> Result<(), str> {
+    let sim_tick = run.state.tick + 1u32
+
+    // 1. Enhanced Input context push/pop + chaotic chords/taps
+    if act.toggle_vehicle_ctx == 1u8 {
+        run.push_input_context_by_id(0u32, "vehicle", .Some(10i32))?
+    } else if act.toggle_vehicle_ctx == 2u8 {
+        let _ = run.pop_input_context(0u32, "vehicle")
+    }
+    let mx = act.move_x_q.to_f32() * 0.01f32
+    let my = act.move_y_q.to_f32() * 0.01f32
+    let payload = "{\"moveX\":${mx},\"moveY\":${my},\"fire\":${if act.fire { 1u32 } else { 0u32 }},\"guard\":${if act.guard { 1u32 } else { 0u32 }},\"parryBtn\":${if act.parry { 1u32 } else { 0u32 }},\"dodge\":${if act.dodge { 1u32 } else { 0u32 }},\"boost\":${if act.fire { 1u32 } else { 0u32 }}}"
+    let _ = run.input(world.Command.input("fz_${seed}_${tk}", sim_tick, 0u32, payload))?
+
+    // 2. Random dynamic physics body spawn + rigid-body impulse
+    if act.spawn_body {
+        let bid = "dyn_${seed}_${spawned_bodies}"
+        let body = world.Body.default()
+        body.kind = .Dynamic
+        body.shape = if (spawned_bodies & 1u32) == 0u32 {
+            .Box { half_extents: [0.35f32, 0.35f32, 0.35f32] }
+        } else {
+            .Sphere { radius: 0.38f32 }
+        }
+        let px = -3.0f32 + (spawned_bodies % 7u32).to_f32() * 1.0f32
+        let py = 4.2f32 + (spawned_bodies % 3u32).to_f32() * 0.6f32
+        let pz = -2.0f32 + (spawned_bodies % 5u32).to_f32() * 0.7f32
+        let _ = run.state.play.physics.insert(bid, body, [px, py, pz], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        spawned_bodies += 1u32
+    }
+    let imp_target = "box_${tk % 24u32}"
+    let _ = run.state.play.physics.apply(imp_target, .Impulse { v: [act.body_impulse_x, act.body_impulse_y, act.body_impulse_z] })
+
+    // 3. Random ArchetypeEcs mover spawn
+    if act.ecs_spawn {
+        let fx = (tk % 11u32).to_f32() - 5.0f32
+        let _ = run.ecs_spawn_movers(
+            [world.EcsVec4.new(fx, 2.0f32, -1.0f32, 1.0f32)],
+            [world.EcsVec4.new(0.5f32, 0.0f32, 0.25f32, 0.0f32)],
+            [world.EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)],
+        )
+    }
+
+    // 4. Random SoftBody impulse
+    if act.do_softbody_impulse {
+        run.apply_softbody_impulse("jelly", [act.softbody_impulse_x, act.softbody_impulse_y, act.softbody_impulse_z])?
+    }
+
+    // 5. Random Destruction runtimeSlice fracture break!
+    if act.do_destruction_slice {
+        let slice_args = "{\"target\":\"pillar_${destruction_slices % 3u32}\",\"box\":[-0.5,0.0,-0.5,0.5,2.5,0.5],\"point\":[0.0,${act.slice_y},0.0],\"direction\":[0.0,-1.0,0.0],\"impulse\":65.0,\"pieces\":4,\"seed\":${seed.to_u32() * 100u32 + tk}}"
+        let at = world.PluginTick.at(sim_tick, seed.to_u32(), -10.0f32)
+        let _ = world.PluginSet.command(
+            mut run.plugins, "destruction", "runtimeSlice", slice_args, at,
+            run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses,
+        )
+        destruction_slices += 1u32
+    }
+
+    // 6. Live hero Mover 2.0 input + multi-mode MoverState transitions + Locomotion.sync_from_mover
+    let hero_in = world.MoverInput.default()
+    hero_in.move_dir = [mx, 0.0f32, my]
+    hero_in.crouch_held = act.mover_mode_cmd == 1u8
+    hero_in.sprint_held = act.mover_mode_cmd == 0u8 && act.guard
+    hero_in.jump_pressed = act.mover_mode_cmd == 2u8
+    run.set_mover_input("hero", hero_in)
+
+    let probe = world.MoverWorldProbe.empty()
+    let feet = mover.feet_position()
+    probe.ground = if act.mover_mode_cmd == 3u8 {
+        world.MoverGroundProbe.air(3.0f32)
+    } else {
+        world.MoverGroundProbe.flat(0.0f32, 3.0f32)
+    }
+    let m_in = world.MoverInput.default()
+    m_in.move_dir = [mx, 0.0f32, my]
+    if act.mover_mode_cmd == 1u8 {
+        m_in.crouch_held = true
+    } else if act.mover_mode_cmd == 2u8 {
+        m_in.jump_pressed = true
+        probe.ledge = world.MoverLedgeProbe {
+            detected: true, vaultable: false, landing_clear: true, top_headroom_ok: true
+            wall_point: [feet[0u64], feet[1u64] + 0.75f32, feet[2u64] + 0.45f32]
+            wall_normal: [0.0f32, 0.0f32, -1.0f32]
+            top_point: [feet[0u64], feet[1u64] + 1.25f32, feet[2u64] + 0.6f32]
+            top_normal: [0.0f32, 1.0f32, 0.0f32]
+            landing_point: [feet[0u64], feet[1u64] + 1.25f32, feet[2u64] + 0.95f32]
+            ledge_height: 1.25f32, obstacle_depth: 1.2f32
+        }
+    } else if act.mover_mode_cmd == 3u8 {
+        probe.water = world.MoverWaterProbe {
+            in_water: true, surface_y: feet[1u64] + 1.5f32, submersion_depth: 1.5f32
+            current_vel: [0.25f32, 0.0f32, -0.15f32], density: 1.0f32, drag_scale: 1.0f32
+        }
+    } else if act.mover_mode_cmd == 4u8 {
+        m_in.climb_grab = true
+        m_in.stick_xy = [mx, 0.75f32]
+        probe.climb = world.MoverClimbProbe {
+            detected: true, at_top_crest: false
+            wall_point: [feet[0u64], feet[1u64] + 0.9f32, feet[2u64] + 0.34f32]
+            wall_normal: [0.0f32, 0.0f32, -1.0f32], wall_distance: 0.34f32
+            crest_top_point: [feet[0u64], feet[1u64] + 5.0f32, feet[2u64] + 0.8f32]
+            grip_min_y: -10.0f32, grip_max_y: 20.0f32
+        }
+    }
+    let m_out = mover.step(m_in, probe, world.RootMotionDelta.none(), 1.0f32 / 60.0f32)
+    loco.sync_from_mover(m_out)
+
+    // 7. Step full world.Run (with all 14 DesktopPluginSet plugins + SoftBody + ArchetypeEcs + Physics!)
+    run.step()?
+
+    // 8. Random AbilitySystem activation / stacking GameplayEffect
+    if act.ability_op == 1u8 {
+        let _ = ab.activate_ability("ability.combat.fury", sim_tick)
+    } else if act.ability_op == 2u8 {
+        let p = pe_kits.EffectSpec.periodic("effect.debuff.poison", 10u32, 2u32, false)
+        p.modifiers.push(pe_kits.AttributeModifier.add_flat("health", -8.0f64))
+        p.grant_tags.push("state.debuff.poison")
+        let _ = ab.apply_effect(p, sim_tick)
+    } else if act.ability_op == 3u8 {
+        let h = pe_kits.EffectSpec.timed("effect.buff.haste", 8u32, .RefreshDuration)
+        h.modifiers.push(pe_kits.AttributeModifier.mul_factor("speed", 1.125f64))
+        h.grant_tags.push("state.buff.haste")
+        let _ = ab.apply_effect(h, sim_tick)
+    } else if act.ability_op == 4u8 {
+        let m = pe_kits.EffectSpec.timed("effect.buff.might", 12u32, .ReplaceIfStronger)
+        m.modifiers.push(pe_kits.AttributeModifier.add_flat("damage", 10.0f64 + (tk % 4u32).to_f64() * 4.0f64))
+        m.grant_tags.push("state.buff.might")
+        let _ = ab.apply_effect(m, sim_tick)
+    } else if act.ability_op == 5u8 {
+        let cl = pe_kits.EffectSpec.instant("effect.spell.cleanse")
+        cl.cancel_effects_with_tags.push("state.debuff")
+        cl.modifiers.push(pe_kits.AttributeModifier.add_flat("health", 35.0f64))
+        let _ = ab.apply_effect(cl, sim_tick)
+    }
+    let _ = ab.step_tick(sim_tick)
+    .Ok(())
+}
+
+/// Runs one full deterministic 250-tick fuzz scenario under `threads` (`1` or `4` SimPool workers),
+/// optionally exercising mid-sim `RunSnapshot` save -> fast-forward -> rollback/restore -> re-step!
+priv fn fuzz_execute_seed(
+    seed: u64,
+    script: [FuzzTickAction],
+    do_mid_rollback: bool,
+    rb_tick: u32,
+    rb_len: u32,
+    threads: u64,
+) -> Result<FuzzRunOutcome, str> {
+    std.sync.SimPool.with_threads<Result<FuzzRunOutcome, str>>(threads, || -> Result<FuzzRunOutcome, str> {
+        let project = fuzz_build_project(seed.to_u32())?
+        let run = match world.Run.start_with(project, "", W12bFuzzModule {}, pe_stock.DesktopPluginSet.new(), seed.to_u32()) {
+            .Ok(r) => move r
+            .Err(issues) => {
+                let why = if issues.is_empty() { "start failed" } else { "${issues[0u64].path}: ${issues[0u64].message}" }
+                return .Err(why)
+            }
+        }
+        let ab = fuzz_make_ability_sys()
+        let mover = world.MoverState.from_feet(world.MoverConfig {}, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+        let loco = world.Locomotion.default()
+
+        // Deterministic SOA Ambisonics + RayAcoustics audio digest companion
+        let sc = pe_audio.AcousticScene.new()
+        let mc = sc.material_index(.Concrete)
+        let _ = sc.add_room_box([-8.0f32, 0.0f32, -8.0f32], [8.0f32, 4.5f32, 8.0f32], mc, mc, [mc, mc, mc, mc])
+        let bvh = sc.build_bvh()
+        let probe = pe_audio.trace_acoustic_probe(bvh, [-2.0f32, 1.7f32, -2.5f32], [0.0f32, 1.7f32, 0.0f32], pe_audio.AcousticProbeConfig.default())
+        let voip = sound.VoipSpatialMixer.new(.Second, 4u64)
+        voip.set_listener([0.0f32, 1.7f32, 0.0f32], [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+        voip.set_seat_pose(0u16, [-2.0f32, 1.7f32, -2.5f32], 1.0f32, false)
+        voip.set_seat_ray_acoustics(0u16, probe)
+        let pcm_in = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let voip_l = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let voip_r = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let audio_h = 0xcbf2_9ce4_8422_2325u64
+
+        let spawned_bodies: u32 = 0u32
+        let destruction_slices: u32 = 0u32
+        let rollbacks_verified: u32 = 0u32
+        let n_ticks = script.len().to_u32()
+
+        let tk: u32 = 0u32
+        while tk < n_ticks {
+            // Mid-sim random save -> fast-forward -> rollback/restore -> re-step!
+            if do_mid_rollback && tk == rb_tick {
+                let snap = run.save_snapshot()
+                let snap_dig = run.digest()
+                let saved_ab = ab.clone()
+                let saved_mover = mover.clone()
+                let saved_loco = loco.clone()
+                let saved_sp = spawned_bodies
+                let saved_sl = destruction_slices
+
+                // Fast-forward `rb_len` ticks (clamped to end of script)
+                let ff_end = if rb_tick + rb_len < n_ticks { rb_tick + rb_len } else { n_ticks }
+                for ft in rb_tick..ff_end {
+                    fuzz_apply_tick(mut run, mut ab, mut mover, mut loco, script[ft.to_u64()], seed, ft, mut spawned_bodies, mut destruction_slices)?
+                }
+                let ff_digest = run.digest()
+                let ff_ab_digest = ab.digest_hex()
+                let ff_mover_digest = mover.digest_u64()
+
+                // Roll back to `rb_tick`!
+                let rest_dig = run.restore_snapshot(snap)?
+                if rest_dig != snap_dig {
+                    return .Err("seed ${seed}: restored digest mismatch at tick ${rb_tick}")
+                }
+                ab = move saved_ab
+                mover = move saved_mover
+                loco = move saved_loco
+                spawned_bodies = saved_sp
+                destruction_slices = saved_sl
+
+                // Re-step the exact fast-forward window and assert bit-exact match!
+                for ft in rb_tick..ff_end {
+                    fuzz_apply_tick(mut run, mut ab, mut mover, mut loco, script[ft.to_u64()], seed, ft, mut spawned_bodies, mut destruction_slices)?
+                }
+                if run.digest() != ff_digest {
+                    return .Err("seed ${seed}: world digest diverged after mid-sim rollback replay")
+                }
+                if ab.digest_hex() != ff_ab_digest {
+                    return .Err("seed ${seed}: ability digest diverged after mid-sim rollback replay")
+                }
+                if mover.digest_u64() != ff_mover_digest {
+                    return .Err("seed ${seed}: mover digest diverged after mid-sim rollback replay")
+                }
+
+                // Mix audio deterministically for ticks `rb_tick..ff_end` (matching uninterrupted path!)
+                for ft in rb_tick..ff_end {
+                    if ft % 25u32 == 0u32 {
+                        let base_ph = (seed * 960u64) + ft.to_u64() * 960u64
+                        for si in 0u64..sound.VOIP_MIX_FRAME {
+                            let tt = (base_ph + si).to_f32() / sound.VOIP_MIX_RATE
+                            pcm_in[si] = 0.25f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 440.0f32 * tt)
+                        }
+                        voip.submit_seat_pcm_960(0u16, pcm_in.view_of())
+                        voip.mix_frame_960(mut voip_l.view_of_mut(), mut voip_r.view_of_mut())
+                        audio_h = fuzz_fnv1a_f32_slice(audio_h, voip_l.view_of())
+                        audio_h = fuzz_fnv1a_f32_slice(audio_h, voip_r.view_of())
+                    }
+                }
+                rollbacks_verified += 1u32
+                tk = ff_end
+                continue
+            }
+
+            fuzz_apply_tick(mut run, mut ab, mut mover, mut loco, script[tk.to_u64()], seed, tk, mut spawned_bodies, mut destruction_slices)?
+
+            // Deterministic audio frame mix every 25 ticks (10 frames = 9,600 stereo samples per seed!)
+            if tk % 25u32 == 0u32 {
+                let base_ph = (seed * 960u64) + tk.to_u64() * 960u64
+                for si in 0u64..sound.VOIP_MIX_FRAME {
+                    let tt = (base_ph + si).to_f32() / sound.VOIP_MIX_RATE
+                    pcm_in[si] = 0.25f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 440.0f32 * tt)
+                }
+                voip.submit_seat_pcm_960(0u16, pcm_in.view_of())
+                voip.mix_frame_960(mut voip_l.view_of_mut(), mut voip_r.view_of_mut())
+                audio_h = fuzz_fnv1a_f32_slice(audio_h, voip_l.view_of())
+                audio_h = fuzz_fnv1a_f32_slice(audio_h, voip_r.view_of())
+            }
+            tk += 1u32
+        }
+
+        let w_dig = run.digest()
+        let ab_dig = ab.digest_hex()
+        let mv_dig = mover.digest_u64()
+        let comb = 0xcbf2_9ce4_8422_2325u64
+        comb = fuzz_fnv1a_u64(comb, run.digest_u64())
+        comb = fuzz_fnv1a_u64(comb, ab.digest_u64())
+        comb = fuzz_fnv1a_u64(comb, mv_dig)
+        comb = fuzz_fnv1a_u64(comb, audio_h)
+
+        .Ok(FuzzRunOutcome {
+            world_digest: move w_dig
+            ability_digest: move ab_dig
+            mover_digest: mv_dig
+            audio_pcm_digest: audio_h
+            combined_digest: comb
+            spawned_bodies
+            destruction_slices
+            rollbacks_verified
+        })
+    })
+}
+
+priv fn fuzz_write_golden_json(json: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W12B_FUZZ_GOLDEN_JSON") ?? ""
+    if path.is_empty() { return }
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(json))
+}
+
+test "W12B-FUZZ-1: 8-seed x 250-tick (2000 torture ticks) Cross-Arch Determinism Fuzzer (Uninterrupted == Rollback == 1T == 4T == Cold Re-run)" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("suite", "w12b_determinism_fuzzer_v1")
+        w.field_u64("seeds", 8u64)
+        w.field_u64("ticksPerSeed", 250u64)
+        w.field_u64("totalTicks", 2000u64)
+        w.key("entries")
+        w.begin_array()
+
+        let master_hash = 0xcbf2_9ce4_8422_2325u64
+        let total_ticks_fuzzed: u64 = 0u64
+        let total_spawns: u64 = 0u64
+        let total_slices: u64 = 0u64
+        let total_rollbacks: u64 = 0u64
+
+        for seed in 1u64..9u64 {
+            let (script, rb_tick, rb_len) = fuzz_generate_script(seed, 250u32)
+
+            // 1. Uninterrupted 1T baseline
+            let r_1t = match fuzz_execute_seed(seed, script.view_of(), false, rb_tick, rb_len, 1u64) {
+                .Ok(o) => move o
+                .Err(why) => { std.test.assert_eq("seed ${seed} 1T uninterrupted", why, ""); return }
+            }
+
+            // 2. Save+Restore+Continue mid-sim rollback torture (1T)
+            let r_rb = match fuzz_execute_seed(seed, script.view_of(), true, rb_tick, rb_len, 1u64) {
+                .Ok(o) => move o
+                .Err(why) => { std.test.assert_eq("seed ${seed} 1T rollback", why, ""); return }
+            }
+            assert r_rb.rollbacks_verified == 1u32
+            std.test.assert_eq("seed ${seed} uninterrupted vs rollback world digest", r_rb.world_digest, r_1t.world_digest)
+            std.test.assert_eq("seed ${seed} uninterrupted vs rollback ability digest", r_rb.ability_digest, r_1t.ability_digest)
+            std.test.assert_eq("seed ${seed} uninterrupted vs rollback mover digest", r_rb.mover_digest, r_1t.mover_digest)
+            std.test.assert_eq("seed ${seed} uninterrupted vs rollback audio PCM digest", r_rb.audio_pcm_digest, r_1t.audio_pcm_digest)
+            std.test.assert_eq("seed ${seed} uninterrupted vs rollback combined digest", r_rb.combined_digest, r_1t.combined_digest)
+
+            // 3. 4T deterministic SimPool worker parallelism
+            let r_4t = match fuzz_execute_seed(seed, script.view_of(), false, rb_tick, rb_len, 4u64) {
+                .Ok(o) => move o
+                .Err(why) => { std.test.assert_eq("seed ${seed} 4T SimPool", why, ""); return }
+            }
+            std.test.assert_eq("seed ${seed} 1T vs 4T world digest", r_4t.world_digest, r_1t.world_digest)
+            std.test.assert_eq("seed ${seed} 1T vs 4T ability digest", r_4t.ability_digest, r_1t.ability_digest)
+            std.test.assert_eq("seed ${seed} 1T vs 4T mover digest", r_4t.mover_digest, r_1t.mover_digest)
+            std.test.assert_eq("seed ${seed} 1T vs 4T audio PCM digest", r_4t.audio_pcm_digest, r_1t.audio_pcm_digest)
+            std.test.assert_eq("seed ${seed} 1T vs 4T combined digest", r_4t.combined_digest, r_1t.combined_digest)
+
+            // 4. Fresh cold re-run with identical seed (also 4T with mid-sim rollback!)
+            let r_cold = match fuzz_execute_seed(seed, script.view_of(), true, rb_tick, rb_len, 4u64) {
+                .Ok(o) => move o
+                .Err(why) => { std.test.assert_eq("seed ${seed} cold 4T+rollback", why, ""); return }
+            }
+            std.test.assert_eq("seed ${seed} cold re-run world digest", r_cold.world_digest, r_1t.world_digest)
+            std.test.assert_eq("seed ${seed} cold re-run ability digest", r_cold.ability_digest, r_1t.ability_digest)
+            std.test.assert_eq("seed ${seed} cold re-run mover digest", r_cold.mover_digest, r_1t.mover_digest)
+            std.test.assert_eq("seed ${seed} cold re-run audio PCM digest", r_cold.audio_pcm_digest, r_1t.audio_pcm_digest)
+            std.test.assert_eq("seed ${seed} cold re-run combined digest", r_cold.combined_digest, r_1t.combined_digest)
+
+            master_hash = fuzz_fnv1a_u64(master_hash, r_1t.combined_digest)
+            total_ticks_fuzzed += 250u64
+            total_spawns += r_1t.spawned_bodies.to_u64()
+            total_slices += r_1t.destruction_slices.to_u64()
+            total_rollbacks += (r_rb.rollbacks_verified + r_cold.rollbacks_verified).to_u64()
+
+            w.begin_object()
+            w.field_u64("seed", seed)
+            w.field_u64("ticks", 250u64)
+            w.field_u64("rollbackTick", rb_tick.to_u64())
+            w.field_u64("rollbackLen", rb_len.to_u64())
+            w.field_str("worldDigest", r_1t.world_digest)
+            w.field_str("abilityDigest", r_1t.ability_digest)
+            w.field_str("moverDigest", fuzz_hex64(r_1t.mover_digest))
+            w.field_str("audioPcmDigest", fuzz_hex64(r_1t.audio_pcm_digest))
+            w.field_str("combinedDigest", fuzz_hex64(r_1t.combined_digest))
+            w.end_object()
+        }
+
+        w.end_array()
+        w.field_str("masterGoldenDigest", fuzz_hex64(master_hash))
+        w.field_u64("totalSpawns", total_spawns)
+        w.field_u64("totalDestructionSlices", total_slices)
+        w.field_u64("totalRollbacksVerified", total_rollbacks)
+        w.end_object()
+
+        let golden_json = w.finish()
+        assert total_ticks_fuzzed == 2000u64
+        assert total_spawns >= 16u64
+        assert total_slices >= 8u64
+        assert total_rollbacks == 16u64
+        assert golden_json.contains("\"masterGoldenDigest\"")
+        fuzz_write_golden_json(golden_json)
+    }
+}

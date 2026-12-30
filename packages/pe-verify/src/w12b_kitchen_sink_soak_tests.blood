@@ -1,0 +1,975 @@
+/// Wave W12B Track 3 — Deliverable 1: Combined "Kitchen-Sink" Full-Stack CPU + Sim Soak Suite.
+///
+/// Activates ALL major Waves W8–W12 live simulation systems SIMULTANEOUSLY in ONE unified scene:
+/// - `W11-1` `CutsceneVideoDirector` (blocking fullscreen track + 2-seat majority skip voting +
+///   non-blocking looping world-surface track)
+/// - `W11-3` `EnhancedInputSeats` (stacked `"gameplay"` + blocking `"vehicle"` contexts with
+///   `Pressed`, `Hold`, `Tap`, `DoubleTap`, `Down`, and `Chord` triggers + `DeadZone` modifiers)
+/// - `W11-4` `Mover 2.0` (`MoverState` exercising crouch, mantle, swim, and climb transitions +
+///   live `Locomotion.sync_from_mover`)
+/// - `W11-5` `pe_kits.AbilitySystem` + `AttributeSet` + ref-counted hierarchical `TagContainer` +
+///   stacking `GameplayEffect`s (`StackAdd`, `RefreshDuration`, `ReplaceIfStronger`, `Periodic`,
+///   `Instant` cleanse) + reactive trigger hooks + O(1) `std.Cow` clone/rollback proof
+/// - `W9` `ArchetypeEcs` (32 auto-stepped movers bound to scene actors) + `SoftBody` tetrahedral
+///   XPBD physics + `pe_network.WorldRollbackPredictor<pe_stock.DesktopPluginSet>`
+/// - `W11-2` `sound.VoipSpatialMixer` (SOA) + `sound.Mixer` (`.AmbisonicsSoa` + mounted VOIP) +
+///   `pe_audio.RayAcoustics` early reflections with strict ZERO-ALLOC hot-loop verification
+///   (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` AND runtime `std.perf.heap_allocs() == 0`)
+/// - ALL 14 runtime `DesktopPluginSet` plugins active simultaneously (`ocean`, `destruction`,
+///   `atmosphere`, `vegetation`, `fluids`, `vfx`, `vehicles`, `cloth`, `navigation`, `npc`,
+///   `crowds`, `character-animation`, `audio`, `ui`) + `pe_network.WorldRollbackPredictor`.
+///
+/// Runs a **2,000-tick continuous soak** with periodic mid-soak events every 200 ticks:
+/// - `RunSnapshot` save + O(1) `std.Cow` sharing check + 10-tick forward advance + rollback/restore +
+///   re-simulate asserting **100% bit-exact digest parity**
+/// - Mid-soak `shift_origin` / streaming rebase + `Run.hot_reload` + `Run.swap_scene(.Preserve)`
+/// - Full per-tick latency percentiles (`P50`, `P95`, `P99`, `P99.9 ms`) and steady-state heap
+///   allocation growth check proving bounded memory & steady-state CoW reuse.
+namespace pe_verify
+
+@derive(Copy)
+priv struct W12bSoakModule {
+    version: u32
+}
+
+impl world.GameplayModule for W12bSoakModule {
+    fn abi_tag(_m: W12bSoakModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("w12b.kitchen_sink.soak", "layout_v1", world.SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: W12bSoakModule) -> str { "w12b.kitchen_sink.soak" }
+    fn clone_module(m: W12bSoakModule) -> W12bSoakModule { m }
+    fn snapshot_state_json(m: W12bSoakModule) -> str { "{\"v\":${m.version}}" }
+    fn restore_state_json(mut _m: W12bSoakModule, _json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn step(mut _m: W12bSoakModule, mut _ctx: world.HookCtx) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: W12bSoakModule, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: W12bSoakModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _hit: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: W12bSoakModule, _module_name: str, mut _ctx: world.HookCtx, mut _state_json: str, _params_json: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+priv fn w12b_soak_game_json(sun_strength: str) -> str {
+    let head = r##"{
+        "schema": 1,
+        "id": "w12b-kitchen-sink-soak",
+        "name": "W12B Kitchen-Sink Soak",
+        "scene": "main",
+        "seed": 12026,
+        "tickLimit": 4000,
+        "rules": "game",
+        "environment": {
+            "waterY": -10,
+            "sunStrength": "##
+    let tail = r##",
+            "renderToggles": {
+                "vsm": true,
+                "megaLights": true,
+                "hwrtTlas": true,
+                "visBinned": true,
+                "hairGroom": true,
+                "rtTranslucency": true,
+                "restirGiPt": true,
+                "hdr10Display": true,
+                "crossVendorUpscale": true
+            }
+        },
+        "terrain": { "form": "flat", "elevation": 0.0, "water": "dry" },
+        "videos": [
+            {
+                "id": "intro",
+                "source": "videos/intro.pev0",
+                "mode": "fullscreen",
+                "durationTicks": 120,
+                "holdInput": true,
+                "skippable": true,
+                "skipBy": "majority",
+                "autoPlay": true
+            },
+            {
+                "id": "jukebox",
+                "source": "videos/jukebox.pev0",
+                "target": { "mode": "world", "entity": "kiosk", "materialSlot": 0 },
+                "durationTicks": 90,
+                "looping": true,
+                "holdInput": false,
+                "autoPlay": false
+            }
+        ],
+        "inputContexts": [
+            {
+                "id": "gameplay",
+                "priority": 0,
+                "autoEnable": true,
+                "actions": [
+                    {
+                        "name": "move",
+                        "valueKind": "axis2d",
+                        "modifiers": [{ "type": "deadzone", "lower": 0.1, "upper": 1.0 }]
+                    },
+                    {
+                        "name": "fire",
+                        "valueKind": "digital",
+                        "triggers": ["pressed"]
+                    },
+                    {
+                        "name": "charge",
+                        "valueKind": "digital",
+                        "triggers": [{ "type": "hold", "holdTicks": 6, "oneShot": true }]
+                    },
+                    {
+                        "name": "dodge",
+                        "valueKind": "digital",
+                        "triggers": [{ "type": "tap", "maxTicks": 5 }]
+                    },
+                    {
+                        "name": "dash",
+                        "valueKind": "digital",
+                        "triggers": [{ "type": "doubleTap", "maxTapTicks": 5, "maxGapTicks": 8 }]
+                    },
+                    {
+                        "name": "guard",
+                        "valueKind": "digital",
+                        "triggers": ["down"]
+                    },
+                    {
+                        "name": "parry",
+                        "valueKind": "digital",
+                        "triggers": [{ "type": "chord", "requiredAction": "guard" }]
+                    }
+                ],
+                "mappings": [
+                    { "action": "move", "source": "moveX", "sourceY": "moveY" },
+                    { "action": "fire", "source": "fire" },
+                    { "action": "charge", "source": "charge" },
+                    { "action": "dodge", "source": "dodge" },
+                    { "action": "dash", "source": "dash" },
+                    { "action": "guard", "source": "guard" },
+                    { "action": "parry", "source": "parryBtn" }
+                ]
+            },
+            {
+                "id": "vehicle",
+                "priority": 10,
+                "autoEnable": false,
+                "blockLowerContexts": true,
+                "actions": [
+                    { "name": "boost", "valueKind": "digital", "triggers": ["down"] }
+                ],
+                "mappings": [
+                    { "action": "boost", "source": "boost" }
+                ]
+            }
+        ],
+        "play": {
+            "state": {},
+            "controls": { "move": false },
+            "physics": { "gravity": [0, -9.81, 0] }
+        },
+        "pluginConfigs": {
+            "ocean": { "spectral": { "level": 0, "wind": [6, 2], "fetch": 20000, "seed": 7 } },
+            "destruction": {},
+            "fluids": {},
+            "vfx": {},
+            "atmosphere": {},
+            "vegetation": {},
+            "navigation": {},
+            "npc": {},
+            "crowds": {},
+            "vehicles": {},
+            "cloth": {},
+            "character-animation": {},
+            "audio": {},
+            "ui": { "enabled": true }
+        }
+    }"##
+    "${head}${sun_strength}${tail}"
+}
+
+priv fn w12b_soak_scene_json() -> str {
+    r##"{
+        "schema": 1,
+        "scene": "main",
+        "archetypeEcs": true,
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Camera",
+                "components": {
+                    "Transform": { "translation": [0, 5, 12] },
+                    "Camera": { "target": [0, 1, 0], "fov": 50 }
+                }
+            },
+            {
+                "id": "pad",
+                "name": "GroundPad",
+                "components": {
+                    "Transform": { "translation": [0, -0.5, 0] },
+                    "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [40, 0.5, 40] } }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "components": {
+                    "Transform": { "translation": [0, 0.9, 0] },
+                    "Visual": { "kind": "capsule" },
+                    "Body": {
+                        "kind": "kinematic",
+                        "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
+                        "terrain": false
+                    },
+                    "Mover": {
+                        "standingHeight": 1.8,
+                        "crouchHeight": 1.1,
+                        "mantleHeight": 2.0,
+                        "waterSwim": true,
+                        "climb": true,
+                        "rootMotionSync": "blended"
+                    }
+                }
+            },
+            {
+                "id": "jelly",
+                "name": "SoftJelly",
+                "components": {
+                    "Transform": { "translation": [3.5, 1.8, 0] },
+                    "SoftBody": {
+                        "preset": "rubber",
+                        "grid": [2, 2, 2],
+                        "size": [0.5, 0.5, 0.5],
+                        "substeps": 4,
+                        "iterations": 2
+                    }
+                }
+            },
+            {
+                "id": "crate",
+                "name": "Crate",
+                "components": {
+                    "Transform": { "translation": [-2.5, 2.2, 0] },
+                    "Body": { "kind": "dynamic", "shape": { "type": "sphere", "radius": 0.45 }, "buoyancy": 1.1 }
+                }
+            },
+            {
+                "id": "drone_0",
+                "name": "Drone0",
+                "components": {
+                    "Transform": { "translation": [-4, 2.5, 0] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {}
+                }
+            },
+            {
+                "id": "drone_1",
+                "name": "Drone1",
+                "components": {
+                    "Transform": { "translation": [4, 2.5, -2] },
+                    "Visual": { "kind": "sphere" },
+                    "Driver": {}
+                }
+            },
+            {
+                "id": "kiosk",
+                "name": "Kiosk",
+                "components": {
+                    "Transform": { "translation": [0, 1.5, -6] },
+                    "Visual": { "kind": "box", "size": [2, 1.5, 0.2] }
+                }
+            }
+        ]
+    }"##
+}
+
+priv fn w12b_soak_ui_json() -> str {
+    "{\"jsx\":\"function view(u){return <screen id='hud'><text id='t'>w12b soak</text></screen>}\",\"css\":\"screen{width:400px;height:200px}\"}"
+}
+
+priv fn w12b_build_soak_project(sun_strength: str) -> Result<world.Project, str> {
+    let texts = world.ProjectTexts.new(w12b_soak_game_json(sun_strength))
+    let _ = texts.scenes.insert("main", w12b_soak_scene_json())
+    let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
+    texts.ui = w12b_soak_ui_json()
+    let world.Reading { project, issues } = world.read_project_playable(texts)
+    if !issues.is_empty() {
+        return .Err("${issues[0u64].path}: ${issues[0u64].message}")
+    }
+    .Ok(move project)
+}
+
+priv fn w12b_make_ability_system() -> pe_kits.AbilitySystem {
+    let sys = pe_kits.AbilitySystem.new()
+    sys.define_attribute("max_health", 200.0f64, .Some(1.0f64), .None, .None)
+    sys.define_vital_attribute("health", 200.0f64, "max_health")
+    sys.define_attribute("max_stamina", 100.0f64, .Some(1.0f64), .None, .None)
+    sys.define_vital_attribute("stamina", 100.0f64, "max_stamina")
+    sys.define_simple_attribute("damage", 50.0f64)
+    sys.define_simple_attribute("speed", 6.0f64)
+
+    let fury_fx = pe_kits.EffectSpec.timed("effect.buff.fury", 18u32, .StackAdd { max_stacks: 5u32 })
+    fury_fx.modifiers.push(pe_kits.AttributeModifier.add_flat("damage", 8.0f64))
+    fury_fx.grant_tags.push("state.buff.fury")
+    let fury_ab = pe_kits.AbilityDef.new("ability.combat.fury")
+    fury_ab.ability_tags.push("ability.combat")
+    fury_ab.cooldown_ticks = 4u32
+    fury_ab.apply_effects.push(move fury_fx)
+    sys.register_ability(move fury_ab)
+
+    let enrage_fx = pe_kits.EffectSpec.timed("effect.buff.enrage", 25u32, .IgnoreIfPresent)
+    enrage_fx.modifiers.push(pe_kits.AttributeModifier.mul_pct("damage", 0.25f64))
+    enrage_fx.grant_tags.push("state.buff.enraged")
+    let enrage_ab = pe_kits.AbilityDef.new("ability.passive.enrage")
+    enrage_ab.ability_tags.push("ability.passive")
+    enrage_ab.apply_effects.push(move enrage_fx)
+    sys.register_ability(move enrage_ab)
+
+    let _ = sys.register_hook(
+        "low_hp_enrage",
+        .OnAttributeBelow { attribute: "health", threshold: 110.0f64 },
+        .TriggerAbility { ability_id: "ability.passive.enrage" },
+    )
+    let _ = sys.register_hook(
+        "enrage_event",
+        .OnTagAdded { tag: "state.buff.enraged" },
+        .EmitGameplayEvent { event_tag: "event.combat.enraged" },
+    )
+    move sys
+}
+
+priv fn w12b_step_ability_tick(mut sys: pe_kits.AbilitySystem, tick: u32) {
+    let phase = tick % 40u32
+    if phase == 1u32 || phase == 7u32 || phase == 13u32 {
+        let _ = sys.activate_ability("ability.combat.fury", tick)
+    }
+    if phase == 5u32 {
+        let poison = pe_kits.EffectSpec.periodic("effect.debuff.poison", 12u32, 3u32, false)
+        poison.modifiers.push(pe_kits.AttributeModifier.add_flat("health", -12.0f64))
+        poison.grant_tags.push("state.debuff.poison")
+        let _ = sys.apply_effect(poison, tick)
+    }
+    if phase == 11u32 {
+        let haste = pe_kits.EffectSpec.timed("effect.buff.haste", 10u32, .RefreshDuration)
+        haste.modifiers.push(pe_kits.AttributeModifier.mul_factor("speed", 1.15f64))
+        haste.grant_tags.push("state.buff.haste")
+        let _ = sys.apply_effect(haste, tick)
+    }
+    if phase == 19u32 {
+        let might = pe_kits.EffectSpec.timed("effect.buff.might", 14u32, .ReplaceIfStronger)
+        might.modifiers.push(pe_kits.AttributeModifier.add_flat("damage", 15.0f64 + ((tick % 3u32) * 5u32).to_f64()))
+        might.grant_tags.push("state.buff.might")
+        let _ = sys.apply_effect(might, tick)
+    }
+    if phase == 29u32 {
+        let cleanse = pe_kits.EffectSpec.instant("effect.spell.cleanse_heal")
+        cleanse.cancel_effects_with_tags.push("state.debuff")
+        cleanse.modifiers.push(pe_kits.AttributeModifier.add_flat("health", 60.0f64))
+        let _ = sys.apply_effect(cleanse, tick)
+    }
+    let _ = sys.step_tick(tick)
+}
+
+/// Deterministic Mover 2.0 4-mode driver exercising crouch, mantle, swim, and climb transitions
+/// plus `Locomotion.sync_from_mover` with zero NaNs and exact state cycling.
+priv struct W12bMoverModesRig {
+    state: world.MoverState
+    loco: world.Locomotion
+    saw_crouch: bool
+    saw_mantle: bool
+    saw_swim: bool
+    saw_climb: bool
+}
+
+priv fn W12bMoverModesRig.new() -> W12bMoverModesRig {
+    let cfg = world.MoverConfig {}
+    W12bMoverModesRig {
+        state: world.MoverState.from_feet(cfg, [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+        loco: world.Locomotion.default()
+        saw_crouch: false
+        saw_mantle: false
+        saw_swim: false
+        saw_climb: false
+    }
+}
+
+priv fn W12bMoverModesRig.step(mut r: W12bMoverModesRig, tick: u32) {
+    let dt = 1.0f32 / 60.0f32
+    let phase = tick % 120u32
+    let input = world.MoverInput.default()
+    let probe = world.MoverWorldProbe.empty()
+    let feet = r.state.feet_position()
+    probe.ground = world.MoverGroundProbe.flat(0.0f32, 3.0f32)
+
+    if phase < 25u32 {
+        // Phase 0: Crouch walk
+        input.crouch_held = true
+        input.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        input.sync_mode = .BlendedRootMotion { weight: 0.35f32 }
+    } else if phase < 55u32 {
+        // Phase 1: Ledge mantle trigger -> cubic Hermite climb-up
+        input.move_dir = [0.0f32, 0.0f32, 1.0f32]
+        input.jump_pressed = phase == 26u32
+        input.jump_held = phase >= 26u32 && phase <= 30u32
+        probe.ledge = world.MoverLedgeProbe {
+            detected: phase == 26u32
+            vaultable: false
+            landing_clear: true
+            top_headroom_ok: true
+            wall_point: [feet[0u64], feet[1u64] + 0.8f32, feet[2u64] + 0.5f32]
+            wall_normal: [0.0f32, 0.0f32, -1.0f32]
+            top_point: [feet[0u64], feet[1u64] + 1.35f32, feet[2u64] + 0.65f32]
+            top_normal: [0.0f32, 1.0f32, 0.0f32]
+            landing_point: [feet[0u64], feet[1u64] + 1.35f32, feet[2u64] + 1.0f32]
+            ledge_height: 1.35f32
+            obstacle_depth: 1.4f32
+        }
+    } else if phase < 85u32 {
+        // Phase 2: Water-coupled 3D swim (submerged past swim_entry_depth)
+        probe.ground.grounded = false
+        probe.water = world.MoverWaterProbe {
+            in_water: true
+            surface_y: feet[1u64] + 1.55f32
+            submersion_depth: 1.55f32
+            current_vel: [0.4f32, 0.0f32, 0.1f32]
+            density: 1.0f32
+            drag_scale: 1.0f32
+        }
+        input.move_dir = [0.6f32, 0.0f32, 0.8f32]
+        input.look_pitch = 0.15f32
+    } else if phase < 115u32 {
+        // Phase 3: Climbable wall grab & ascend, then release at phase 112
+        probe.ground.grounded = phase < 86u32
+        probe.climb = world.MoverClimbProbe {
+            detected: phase < 112u32
+            at_top_crest: false
+            wall_point: [feet[0u64], feet[1u64] + 1.0f32, feet[2u64] + 0.34f32]
+            wall_normal: [0.0f32, 0.0f32, -1.0f32]
+            wall_distance: 0.34f32
+            crest_top_point: [feet[0u64], feet[1u64] + 6.0f32, feet[2u64] + 0.8f32]
+            grip_min_y: -10.0f32
+            grip_max_y: 20.0f32
+        }
+        input.climb_grab = phase >= 86u32 && phase < 112u32
+        input.climb_drop = phase >= 112u32
+        input.stick_xy = [0.15f32, 0.85f32]
+    } else {
+        // Phase 4: Settle back onto flat walkable ground
+        r.state.position = [0.0f32, r.state.config.view().standing_half_height + r.state.config.view().capsule_radius, 0.0f32]
+        r.state.velocity = [0.0f32, 0.0f32, 0.0f32]
+        r.state.mode = .Walking
+        r.state.grounded = true
+    }
+
+    let root_delta = world.RootMotionDelta.new([0.0f32, 0.0f32, 0.03f32], 0.005f32)
+    let out = r.state.step(input, probe, root_delta, dt)
+    r.loco.sync_from_mover(out)
+
+    match out.mode {
+        .Crouching => { r.saw_crouch = true }
+        .Mantling => { r.saw_mantle = true }
+        .Swimming => { r.saw_swim = true }
+        .Climbing => { r.saw_climb = true }
+        _ => {}
+    }
+}
+
+/// Strictly zero-allocation hot-loop wrapper for `sound.VoipSpatialMixer` + `sound.Mixer` SOA Ambisonics.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn w12b_audio_zero_alloc_step(
+    mut voip: sound.VoipSpatialMixer,
+    mut mixer: sound.Mixer,
+    pcm_clear: [f32],
+    pcm_occ: [f32],
+    mut voip_l: [f32],
+    mut voip_r: [f32],
+    mut mix_out: [f32],
+) {
+    voip.submit_seat_pcm_960(0u16, pcm_clear)
+    voip.submit_seat_pcm_960(1u16, pcm_occ)
+    voip.mix_frame_960(mut voip_l, mut voip_r)
+    mixer.voip_submit_seat_pcm(0u16, pcm_clear)
+    mixer.render(mut mix_out, 2u64)
+}
+
+priv fn w12b_make_voice_pcm_960(seed_phase: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+    for i in 0u64..sound.VOIP_MIX_FRAME {
+        let t = (seed_phase + i).to_f32() / sound.VOIP_MIX_RATE
+        out[i] = 0.28f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 440.0f32 * t)
+            + 0.22f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 1320.0f32 * t)
+    }
+    move out
+}
+
+priv fn w12b_setup_audio_stack() -> (sound.VoipSpatialMixer, sound.Mixer, pe_audio.RayAcousticsResult, pe_audio.RayAcousticsResult) {
+    // 1. Acoustic room + dividing concrete wall -> live BVH -> early reflections + occlusion
+    let sc = pe_audio.AcousticScene.new()
+    let m_conc = sc.material_index(.Concrete)
+    let _ = sc.add_room_box([-10.0f32, 0.0f32, -10.0f32], [10.0f32, 5.0f32, 10.0f32], m_conc, m_conc, [m_conc, m_conc, m_conc, m_conc])
+    let _ = sc.add_box([0.0f32, 2.2f32, -3.0f32], [4.0f32, 2.2f32, 0.25f32], m_conc, 10u32)
+    let bvh = sc.build_bvh()
+
+    let listener: [f32; 3] = [0.0f32, 1.7f32, 0.0f32]
+    let pos_clear: [f32; 3] = [-2.2f32, 1.7f32, -1.5f32]
+    let pos_occ: [f32; 3] = [1.8f32, 1.7f32, -5.0f32]
+    let probe_clear = pe_audio.trace_acoustic_probe(bvh, pos_clear, listener, pe_audio.AcousticProbeConfig.default())
+    let probe_occ = pe_audio.trace_acoustic_probe(bvh, pos_occ, listener, pe_audio.AcousticProbeConfig.default())
+
+    // 2. Standalone SOA VoipSpatialMixer with ray-traced early reflections & occlusion LPF
+    let voip = sound.VoipSpatialMixer.new(.Second, 8u64)
+    voip.set_listener(listener, [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    voip.set_seat_pose(0u16, pos_clear, 1.0f32, false)
+    voip.set_seat_ray_acoustics(0u16, probe_clear)
+    voip.set_seat_pose(1u16, pos_occ, 1.0f32, false)
+    voip.set_seat_ray_acoustics(1u16, probe_occ)
+
+    // 3. Full `sound.Mixer` in SOA Ambisonics mode + RayAcoustics early reflections + mounted SOA VOIP
+    let mixer = sound.Mixer.new(48000.0f64, 0.22f32)
+    mixer.set_spatial_mode(.AmbisonicsSoa)
+    mixer.set_listener_pose(listener, [0.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    mixer.set_ray_acoustics(pe_audio.trace_acoustic_probe(bvh, pos_clear, listener, pe_audio.AcousticProbeConfig.default()))
+    mixer.enable_voip(.Second, 8u64)
+    mixer.voip_set_seat_pose(0u16, pos_clear, 0.85f32, false)
+    mixer.voip_set_seat_ray_acoustics(0u16, probe_clear)
+
+    // Bind a looping spatial ambience clip into `mixer.stream`
+    let bank_res = sound.SoundBank.new(
+        "{\"graphs\":{\"bed\":{\"duration\":1.0,\"gain\":0.5,\"fade\":0,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"file\":\"hum\"}],\"spatial\":{\"doppler\":0,\"distance\":{\"model\":\"inverse\",\"min\":1,\"max\":200,\"rolloff\":1}}}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\",\"air\":0.2}}}",
+    )
+    if bank_res is .Ok(bank) {
+        mixer.stream = move bank.stream
+        let clip_data = Vec.with_capacity<f32>(4800u64)
+        for i in 0u64..4800u64 {
+            let v = 0.20f32 * pe_math.libm_sin_f32(pe_math.TAU_F32 * 220.0f32 * i.to_f32() / 48000.0f32)
+            clip_data.push(v)
+        }
+        mixer.stream.apply(.BindSample { name: "hum", clip: sound.Clip { channels: 1u64, rate: 48000.0f64, frames: 4800u64, data: move clip_data } })
+        mixer.stream.apply(.Listener { ear: sound.Ear.new([0.0f64, 1.7f64, 0.0f64], [0.0f64, 1.7f64, -1.0f64]), velocity: [0.0f32; 3], cut: false })
+        mixer.stream.apply(.Start {
+            graph: "bed", instance: "hum0", voice_name: "v0", bus: .Ambient
+            gain: 0.4f32, pitch: 1.0f32, priority: 1u8, range: 24.0f32
+            at: .Some([-2.0f64, 1.7f64, -3.0f64]), velocity: [0.0f32; 3], start_sample: 0u64, elapsed: 0u32
+        })
+    }
+
+    (move voip, move mixer, move probe_clear, move probe_occ)
+}
+
+priv fn w12b_drive_sim_tick(
+    mut run: world.Run<W12bSoakModule, pe_stock.DesktopPluginSet>,
+    mut ab: pe_kits.AbilitySystem,
+    tick: u32,
+) -> Result<(), str> {
+    let phase = tick % 60u32
+    // Drive Enhanced Input patterns covering Pressed, Hold (6 ticks), Tap (<=5 ticks),
+    // DoubleTap (2 short taps within gap), Guard+Parry Chord, and Axis2D deadzone!
+    let mx = if phase < 30u32 { "0.75" } else { "-0.65" }
+    let my = if (phase / 15u32) % 2u32 == 0u32 { "0.45" } else { "-0.35" }
+    let fire = if phase == 2u32 || phase == 32u32 { "1" } else { "0" }
+    let charge = if phase >= 4u32 && phase <= 11u32 { "1" } else { "0" }
+    let dodge = if phase >= 14u32 && phase <= 16u32 { "1" } else { "0" }
+    let dash = if (phase >= 20u32 && phase <= 22u32) || (phase >= 25u32 && phase <= 27u32) { "1" } else { "0" }
+    let guard = if phase >= 34u32 && phase <= 40u32 { "1" } else { "0" }
+    let parry = if phase == 36u32 || phase == 37u32 { "1" } else { "0" }
+    let boost = if phase >= 44u32 && phase <= 50u32 { "1" } else { "0" }
+
+    // Push/pop blocking higher-priority "vehicle" context cleanly on phases 42..52
+    if phase == 42u32 {
+        run.push_input_context_by_id(0u32, "vehicle", .Some(10i32))?
+    } else if phase == 52u32 {
+        let _ = run.pop_input_context(0u32, "vehicle")
+    }
+
+    let payload = "{\"moveX\":${mx},\"moveY\":${my},\"fire\":${fire},\"charge\":${charge},\"dodge\":${dodge},\"dash\":${dash},\"guard\":${guard},\"parryBtn\":${parry},\"boost\":${boost}}"
+    let _ = run.input(world.Command.input("soak_${tick}", tick, 0u32, payload))?
+
+    // Drive Mover 2.0 hero input (alternating walk, sprint, crouch + blended root motion)
+    let mi = world.MoverInput.default()
+    mi.move_dir = if phase < 30u32 { [0.2f32, 0.0f32, 0.9f32] } else { [-0.2f32, 0.0f32, -0.9f32] }
+    mi.crouch_held = phase >= 15u32 && phase < 30u32
+    mi.sprint_held = phase < 15u32
+    mi.sync_mode = .BlendedRootMotion { weight: 0.25f32 }
+    run.set_mover_input("hero", mi)
+    run.set_mover_root_delta("hero", world.RootMotionDelta.new([0.0f32, 0.0f32, 0.02f32], 0.002f32))
+
+    // Periodic SoftBody impulse every 25 ticks (gentle bounded impulse so zero tet inversion)
+    if tick % 25u32 == 5u32 {
+        let sx = if (tick / 25u32) % 2u32 == 0u32 { 45.0f32 } else { -45.0f32 }
+        run.apply_softbody_impulse("jelly", [sx, 120.0f32, 20.0f32])?
+    }
+
+    // Step world.Run (steps CutsceneVideo, EnhancedInput, Mover+Locomotion, SoftBody, ArchetypeEcs, Physics, all 14 DesktopPluginSet plugins!)
+    run.step()?
+
+    // Step W11-5 AbilitySystem in lockstep
+    w12b_step_ability_tick(mut ab, tick)
+    .Ok(())
+}
+
+priv fn w12b_sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    // Deterministic in-place Shell sort (O(N log^2 N), zero allocations, fast for N=2000)
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn w12b_percentile_ms(sorted_ns: [u64], num: u64, den: u64) -> f64 {
+    if sorted_ns.is_empty() { return 0.0f64 }
+    let idx = ((sorted_ns.len() - 1u64) * num) / den
+    sorted_ns[idx].to_f64() / 1_000_000.0f64
+}
+
+priv fn w12b_fmt3(v: f64) -> str {
+    let neg = v < 0.0f64
+    let a = if neg { -v } else { v }
+    let t = (a * 1000.0f64 + 0.5f64).to_u64()
+    let w = t / 1000u64
+    let f = t % 1000u64
+    let sign = if neg { "-" } else { "" }
+    let pad = if f < 10u64 { "00" } else if f < 100u64 { "0" } else { "" }
+    "${sign}${w}.${pad}${f}"
+}
+
+priv fn w12b_append_soak_report(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PE_W12B_SOAK_REPORT") ?? ""
+    if path.is_empty() { return }
+    let prev = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next = "${prev}${line}\n"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(next))
+}
+
+test "W12B-SOAK-1: 2000-tick Combined Kitchen-Sink Full-Stack CPU + Sim + Audio + All-14-Plugins Soak" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let project = match w12b_build_soak_project("3.2") {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("soak project build: ${why}", why, ""); return }
+        }
+
+        // Start full live Run with ALL 14 DesktopPluginSet plugins active!
+        let run = match world.Run.start_with(project.clone_project(), "", W12bSoakModule { version: 1u32 }, pe_stock.DesktopPluginSet.new(), 12026u32) {
+            .Ok(r) => move r
+            .Err(issues) => {
+                let why = if issues.is_empty() { "unknown" } else { "${issues[0u64].path}: ${issues[0u64].message}" }
+                std.test.assert_eq("Run.start_with all-14 DesktopPluginSet", why, "")
+                return
+            }
+        }
+        std.test.assert_eq("active DesktopPluginSet plugins", run.plugins.active_names().len(), 14u64)
+        assert run.softbody_count() == 1u64
+        assert run.mover_count() == 1u64
+        assert run.video_active("intro")
+        assert run.video_is_holding_input()
+        assert run.state.play.archetype_ecs is .Some(_) && run.state.play.ecs_auto_step
+
+        // Attach live Locomotion to "hero" so Mover 2.0 drives `Locomotion.sync_from_mover` every tick!
+        run.state.play.runtime.locks = .Some(world.ExperimentLocks { systems: ["animation"] })
+        if run.state.play.poses.ref_of("hero") is .Some(who) {
+            let _ = run.state.play.poses.edit(who, |mut look: world.ActorLook| -> () {
+                look.set_animation(.Some(world.Animation { locomotion: .Some(world.Locomotion.default()) }))
+            })
+        }
+
+        // Spawn 32 ArchetypeEcs movers & bind first 2 to scene actors ("drone_0", "drone_1")!
+        let ecs_pos = Vec.with_capacity<world.EcsVec4>(32u64)
+        let ecs_vel = Vec.with_capacity<world.EcsVec4>(32u64)
+        let ecs_acc = Vec.with_capacity<world.EcsVec4>(32u64)
+        for i in 0u64..32u64 {
+            let fi = i.to_f32()
+            ecs_pos.push(world.EcsVec4.new(-4.0f32 + fi * 0.25f32, 2.5f32, -0.1f32 * fi, 1.0f32))
+            ecs_vel.push(world.EcsVec4.new(0.4f32, 0.0f32, 0.15f32, 0.0f32))
+            ecs_acc.push(world.EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+        }
+        let ecs_ents = match run.ecs_spawn_movers(ecs_pos.view_of(), ecs_vel.view_of(), ecs_acc.view_of()) {
+            .Ok(es) => move es
+            .Err(why) => { std.test.assert_eq("ecs_spawn_movers", why, ""); return }
+        }
+        assert ecs_ents.len() == 32u64
+        run.ecs_bind_entity(ecs_ents[0u64], "drone_0")
+        run.ecs_bind_entity(ecs_ents[1u64], "drone_1")
+
+        // Initialize companion W11-5 AbilitySystem, 4-mode Mover 2.0 rig, W11-2 Audio stack,
+        // and W9 WorldRollbackPredictor<pe_stock.DesktopPluginSet>!
+        let ab = w12b_make_ability_system()
+        let mover_rig = W12bMoverModesRig.new()
+        let (voip, mixer, probe_clear, probe_occ) = w12b_setup_audio_stack()
+        assert probe_clear.direct_visible && !probe_occ.direct_visible
+        assert !probe_clear.early_taps.is_empty()
+
+        let voice_clear = w12b_make_voice_pcm_960(0u64)
+        let voice_occ = w12b_make_voice_pcm_960(480u64)
+        let voip_l = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let voip_r = Vec.filled<f32>(sound.VOIP_MIX_FRAME, 0.0f32)
+        let mix_out = Vec.filled<f32>(256u64 * 2u64, 0.0f32)
+
+        // Warm up audio pipeline (2 frames) so steady-state zero-alloc check measures pure hot-loop!
+        for _ in 0u32..2u32 {
+            w12b_audio_zero_alloc_step(
+                mut voip, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
+                mut voip_l.view_of_mut(), mut voip_r.view_of_mut(), mut mix_out.view_of_mut(),
+            )
+        }
+
+        // WorldRollbackPredictor<DesktopPluginSet> paired on a live twin prediction run
+        let pred_run = match world.Run.start_with(project.clone_project(), "", W12bSoakModule { version: 1u32 }, pe_stock.DesktopPluginSet.new(), 12026u32) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        let predictor = pe_network.WorldRollbackPredictor.new<pe_stock.DesktopPluginSet>(pe_network.WorldRollbackConfig.default())
+        predictor.seed_initial(pred_run)
+
+        // Phase 0 (ticks 1..3): Verify W11-1 CutsceneVideo blocking input-hold & 2-seat majority skip vote!
+        assert run.input(world.Command.input("held_fire", 1u32, 0u32, "{\"fire\":1,\"voters\":[0,1]}")) is .Ok(_)
+        assert run.step() is .Ok(_)
+        assert run.video_active("intro") && run.video_is_holding_input() && !run.action_triggered(0u32, "fire")
+        assert !run.vote_skip_video("intro", 0u32, 2u32)
+        assert run.video_active("intro")
+        assert run.vote_skip_video("intro", 1u32, 2u32)
+        assert !run.video_active("intro") && !run.video_is_holding_input()
+        // Activate looping non-blocking world-surface video "jukebox"
+        assert run.play_video_by_id("jukebox") is .Ok(_)
+        assert run.video_active("jukebox") && !run.video_is_holding_input()
+
+        // Track Enhanced Input trigger coverage across soak
+        let saw_fire = false
+        let saw_charge = false
+        let saw_dodge = false
+        let saw_dash = false
+        let saw_parry = false
+        let saw_boost = false
+
+        let tick_ns = Vec.with_capacity<u64>(2000u64)
+        let rollback_checks: u32 = 0u32
+        let rebase_checks: u32 = 0u32
+        let reload_checks: u32 = 0u32
+        let predictor_rollbacks: u64 = 0u64
+        let audio_zero_alloc_frames: u64 = 0u64
+        let audio_total_allocs: u64 = 0u64
+        let audio_total_copies: u64 = 0u64
+
+        // Steady-state heap alloc windows (pure stepping ticks, excluding checkpoint/reload ticks):
+        // Window A: ticks 220..380 (160 ticks) vs Window B: ticks 1620..1780 (160 ticks)
+        let win_a_allocs: u64 = 0u64
+        let win_b_allocs: u64 = 0u64
+        let win_a_ticks: u64 = 0u64
+        let win_b_ticks: u64 = 0u64
+
+        let total_ticks: u32 = 2000u32
+        for step_i in 1u32..(total_ticks + 1u32) {
+            let cur_tick = run.state.tick + 1u32
+            let in_win_a = step_i >= 220u32 && step_i < 380u32
+            let in_win_b = step_i >= 1620u32 && step_i < 1780u32
+            let alloc0 = std.perf.heap_allocs()
+            let t0 = std.perf.now_ns()
+
+            if w12b_drive_sim_tick(mut run, mut ab, cur_tick) is .Err(why) {
+                std.test.assert_eq("soak tick ${step_i}", why, "")
+                return
+            }
+
+            // Step 4-mode Mover 2.0 rig (crouch/mantle/swim/climb + Locomotion.sync_from_mover)
+            mover_rig.step(step_i)
+
+            // Zero-allocation audio hot-loop check every tick!
+            let aa0 = std.perf.heap_allocs()
+            let ac0 = std.perf.buffer_copies()
+            w12b_audio_zero_alloc_step(
+                mut voip, mut mixer, voice_clear.view_of(), voice_occ.view_of(),
+                mut voip_l.view_of_mut(), mut voip_r.view_of_mut(), mut mix_out.view_of_mut(),
+            )
+            audio_total_allocs += std.perf.heap_allocs() - aa0
+            audio_total_copies += std.perf.buffer_copies() - ac0
+            audio_zero_alloc_frames += 1u64
+
+            let dt_ns = std.perf.now_ns() - t0
+            let dt_allocs = std.perf.heap_allocs() - alloc0
+            tick_ns.push(dt_ns)
+            if in_win_a { win_a_allocs += dt_allocs; win_a_ticks += 1u64 }
+            if in_win_b { win_b_allocs += dt_allocs; win_b_ticks += 1u64 }
+
+            // Observe Enhanced Input triggers live!
+            if run.action_triggered(0u32, "fire") { saw_fire = true }
+            if run.action_triggered(0u32, "charge") { saw_charge = true }
+            if run.action_triggered(0u32, "dodge") { saw_dodge = true }
+            if run.action_triggered(0u32, "dash") { saw_dash = true }
+            if run.action_triggered(0u32, "parry") { saw_parry = true }
+            if run.action_triggered(0u32, "boost") { saw_boost = true }
+
+            // Drive WorldRollbackPredictor on a bounded 16-tick window around every 200-tick boundary
+            if step_i <= 40u32 || (step_i % 200u32 >= 1u32 && step_i % 200u32 <= 8u32) {
+                let pcmd = world.Command.input("pred_${step_i}", pred_run.state.tick + 1u32, 0u32, "{\"moveX\":0.5,\"moveY\":0.25}")
+                assert predictor.predict_tick(mut pred_run, step_i.to_u64(), [move pcmd]) is .Ok(_)
+                if step_i % 200u32 == 8u32 {
+                    let ack_tick = if pred_run.state.tick > 4u32 { pred_run.state.tick - 4u32 } else { 1u32 }
+                    // Inject a late remote command at ack_tick + 1 -> forces full WorldRollbackPredictor rollback + replay!
+                    let remote_cmd = world.Command.input("remote_${step_i}", ack_tick + 1u32, 1u32, "{\"fire\":1}")
+                    let auth = pe_network.ServerAuthorityFrame<pe_stock.DesktopPluginSet> {
+                        tick: ack_tick
+                        ack_seq: (step_i - 4u32).to_u64()
+                        server_digest: ""
+                        authoritative_snapshot: .None
+                        authoritative_poses: pe_codec.SortedMap.new<pe_network.ActorPose>()
+                        remote_commands: [move remote_cmd]
+                    }
+                    let rec_res = match predictor.reconcile(mut pred_run, move auth) {
+                        .Ok(rr) => rr
+                        .Err(why) => { std.test.assert_eq("WorldRollbackPredictor.reconcile", why, ""); return }
+                    }
+                    assert rec_res.diverged && rec_res.replayed_ticks == 4u32
+                    predictor_rollbacks += 1u64
+                }
+            }
+
+            // Periodic mid-soak events EVERY 200 TICKS!
+            if step_i % 200u32 == 0u32 {
+                // 1. RunSnapshot + AbilitySystem O(1) Cow clone -> advance 10 ticks -> rollback -> re-step -> 100% bit-exact match!
+                let snap_d0 = run.digest()
+                let ab_d0 = ab.digest_hex()
+                let ab_alloc0 = std.perf.heap_allocs()
+                let saved_ab = ab.clone()
+                let ab_clone_allocs = std.perf.heap_allocs() - ab_alloc0
+                std.test.assert_eq("AbilitySystem O(1) Cow clone allocs", ab_clone_allocs, 0u64)
+                assert saved_ab.shares_all(ab)
+
+                let snap = run.save_snapshot()
+                match (run.state.play.cutscene_video, snap.state.play.cutscene_video) {
+                    (.Some(a), .Some(b)) => assert a.shares(b)
+                    _ => assert false
+                }
+                match (run.state.play.enhanced_input, snap.state.play.enhanced_input) {
+                    (.Some(a), .Some(b)) => assert a.shares(b)
+                    _ => assert false
+                }
+                match (run.state.play.archetype_ecs, snap.state.play.archetype_ecs) {
+                    (.Some(a), .Some(b)) => assert a.shares(b)
+                    _ => assert false
+                }
+
+                // Step 10 ticks forward with live inputs + abilities
+                let base_tick = run.state.tick
+                for k in 1u32..11u32 {
+                    if w12b_drive_sim_tick(mut run, mut ab, base_tick + k) is .Err(why) {
+                        std.test.assert_eq("rollback fwd step ${step_i}+${k}", why, ""); return
+                    }
+                }
+                let fwd_digest = run.digest()
+                let fwd_ab_digest = ab.digest_hex()
+                assert fwd_digest != snap_d0
+
+                // Restore snapshot + AbilitySystem -> assert exact checkpoint digest!
+                let rest_d0 = match run.restore_snapshot(snap) {
+                    .Ok(d) => move d
+                    .Err(why) => { std.test.assert_eq("restore_snapshot @${step_i}", why, ""); return }
+                }
+                std.test.assert_eq("restored digest @${step_i}", rest_d0, snap_d0)
+                ab = move saved_ab
+                std.test.assert_eq("restored AbilitySystem digest @${step_i}", ab.digest_hex(), ab_d0)
+
+                // Re-step the exact same 10 ticks -> assert 100% bit-exact digest match!
+                for k in 1u32..11u32 {
+                    if w12b_drive_sim_tick(mut run, mut ab, base_tick + k) is .Err(why) {
+                        std.test.assert_eq("rollback replay step ${step_i}+${k}", why, ""); return
+                    }
+                }
+                std.test.assert_eq("rollback replay world digest @${step_i}", run.digest(), fwd_digest)
+                std.test.assert_eq("rollback replay AbilitySystem digest @${step_i}", ab.digest_hex(), fwd_ab_digest)
+                rollback_checks += 1u32
+
+                // SoftBody stability invariant: 0 inverted tets & finite positive volume ratio
+                assert run.softbody_inverted_tets("jelly") == .Some(0u64)
+                let .Some(vol_r) = run.softbody_volume_ratio("jelly") else { assert false; return }
+                assert std.f64.is_finite(vol_r) && vol_r > 0.25f64 && vol_r < 4.0f64
+
+                // 2. Mid-soak `shift_origin` / streaming rebase (ticks 400, 800, 1200, 1600)
+                if step_i == 400u32 || step_i == 800u32 || step_i == 1200u32 || step_i == 1600u32 {
+                    let sign = if (step_i / 400u32) % 2u32 == 1u32 { 1.0f32 } else { -1.0f32 }
+                    let .Some(h_before) = run.mover_state("hero") else { assert false; return }
+                    let x0 = h_before.view().position[0u64]
+                    let delta: [f32; 3] = [128.0f32 * sign, 0.0f32, -64.0f32 * sign]
+                    if run.shift_origin(delta) is .Err(why) {
+                        std.test.assert_eq("shift_origin @${step_i}", why, ""); return
+                    }
+                    let .Some(h_after) = run.mover_state("hero") else { assert false; return }
+                    let dx = h_after.view().position[0u64] - x0
+                    assert std.f32.abs(dx - delta[0u64]) < 0.01f32
+                    rebase_checks += 1u32
+                }
+
+                // 3. Mid-soak module + scene config hot-reload (ticks 600, 1200, 1800)
+                if step_i == 600u32 || step_i == 1200u32 || step_i == 1800u32 {
+                    let next_ver = (step_i / 600u32) + 1u32
+                    assert run.hot_reload(W12bSoakModule { version: next_ver }) is .Ok(())
+                    let next_sun = if next_ver == 2u32 { "3.8" } else if next_ver == 3u32 { "4.1" } else { "3.5" }
+                    let next_proj = match w12b_build_soak_project(next_sun) {
+                        .Ok(p) => move p
+                        .Err(why) => { std.test.assert_eq("hot-reload project", why, ""); return }
+                    }
+                    if run.swap_scene(next_proj, .Preserve) is .Err(why) {
+                        std.test.assert_eq("swap_scene hot-reload @${step_i}", why, ""); return
+                    }
+                    assert run.plugins.active_names().len() == 14u64
+                    reload_checks += 1u32
+                }
+            }
+        }
+
+        // Verify ALL systems genuinely executed & covered every required feature!
+        assert rollback_checks == 10u32
+        assert rebase_checks == 4u32
+        assert reload_checks == 3u32
+        assert predictor_rollbacks >= 10u64
+        assert saw_fire && saw_charge && saw_dodge && saw_dash && saw_parry && saw_boost
+        assert mover_rig.saw_crouch && mover_rig.saw_mantle && mover_rig.saw_swim && mover_rig.saw_climb
+        assert run.video_active("jukebox")
+        assert run.ecs_count() == 32u64
+        assert run.softbody_count() == 1u64
+        assert run.plugins.active_names().len() == 14u64
+
+        // Verify strict ZERO heap allocations & ZERO buffer copies across 2,000 live audio callbacks!
+        std.test.assert_eq("audio zero-alloc frames", audio_zero_alloc_frames, 2000u64)
+        std.test.assert_eq("audio steady-state heap allocs (VoipSpatialMixer+Mixer SOA+RayAcoustics)", audio_total_allocs, 0u64)
+        std.test.assert_eq("audio steady-state buffer copies", audio_total_copies, 0u64)
+
+        // Verify live audio output is non-silent & finite!
+        let audio_energy = 0.0f64
+        for i in 0u64..voip_l.len() {
+            assert std.f32.is_finite(voip_l[i]) && std.f32.is_finite(voip_r[i])
+            audio_energy += voip_l[i].to_f64() * voip_l[i].to_f64() + voip_r[i].to_f64() * voip_r[i].to_f64()
+        }
+        assert audio_energy > 0.01f64
+
+        // Verify bounded memory / zero unbounded steady-state heap allocation growth (late vs early window)!
+        assert win_a_ticks == 160u64 && win_b_ticks == 160u64
+        let allocs_per_tick_early = win_a_allocs.to_f64() / win_a_ticks.to_f64()
+        let allocs_per_tick_late = win_b_allocs.to_f64() / win_b_ticks.to_f64()
+        // Late steady-state per-tick allocations must NOT grow unboundedly relative to early steady-state!
+        assert allocs_per_tick_late <= allocs_per_tick_early * 1.35f64 + 16.0f64
+        assert predictor.snapshot_count() <= 65u64
+        assert ab.active_effect_count() <= 16u64
+
+        // Compute exact latency percentiles across all 2,000 ticks
+        w12b_sort_u64(mut tick_ns)
+        let p50 = w12b_percentile_ms(tick_ns.view_of(), 50u64, 100u64)
+        let p95 = w12b_percentile_ms(tick_ns.view_of(), 95u64, 100u64)
+        let p99 = w12b_percentile_ms(tick_ns.view_of(), 99u64, 100u64)
+        let p999 = w12b_percentile_ms(tick_ns.view_of(), 999u64, 1000u64)
+        let max_ms = w12b_percentile_ms(tick_ns.view_of(), 100u64, 100u64)
+
+        w12b_append_soak_report(
+            "[W12B-CPU-SOAK 2000-ticks all-14-plugins] P50=${w12b_fmt3(p50)}ms P95=${w12b_fmt3(p95)}ms P99=${w12b_fmt3(p99)}ms P99.9=${w12b_fmt3(p999)}ms max=${w12b_fmt3(max_ms)}ms | allocs/tick early=${w12b_fmt3(allocs_per_tick_early)} late=${w12b_fmt3(allocs_per_tick_late)} | audio_zero_allocs=${audio_total_allocs}/${audio_zero_alloc_frames}f | rollbacks=${rollback_checks} rebases=${rebase_checks} reloads=${reload_checks} net_rollbacks=${predictor_rollbacks} | final_digest=${run.digest()} ab_digest=${ab.digest_hex()}",
+        )
+    }
+}

@@ -926,9 +926,142 @@ pub struct WebScenePainter {
     pub slice_slot: u32
     pub slice_edge: u32
     pub slice_buf: Vec<u8>
+    /// Live W11-1 GPU video surface registry for fullscreen, UI panel, and in-world material video.
+    pub video_registry: Option<pe_render.VideoSurfaceRegistry> = .None
     priv opts_cache: WebDrawOptsCache = WebDrawOptsCache {}
     priv last_live_view_default: bool = true
     priv scratch_enc: Option<pe_gpu_abi.CommandEncoder> = .None
+}
+
+/// Extracts live `pe_animation` Dual-Quaternion skinning palettes (`dq_palettes`) from `WebPluginSet`
+/// into `Vec<pe_stage.StageDqPalette>` so `StageMotion.deform` uploads DQ skinning offsets on WebGPU.
+priv fn web_extract_dq_palettes(plugins: view WebPluginSet) -> Vec<pe_stage.StageDqPalette> {
+    let out = Vec.new<pe_stage.StageDqPalette>()
+    if plugins.slots.is_empty() { return out }
+    let .Some(anim_cow) = plugins.slots[0u64].animation else { return out }
+    let sim: view pe_animation.SimState = anim_cow.view()
+    let dq_map: view pe_codec.SortedMap<std.Cow<pe_animation.ActorDqPalette>> = sim.anim.dq_palettes
+    let n = dq_map.len()
+    for i in 0u64..n {
+        let .Some(key) = dq_map.key_at(i) else { continue }
+        let .Some(val_cow) = dq_map.val_at_view(i) else { continue }
+        let pal: view pe_animation.ActorDqPalette = val_cow.view()
+        if pal.dq_blend <= 0.0f32 || pal.current.is_empty() { continue }
+        let packed = Vec.with_capacity<[f32; 8]>(pal.current.len())
+        for j in 0u64..pal.current.len() {
+            let dq = pal.current[j]
+            packed.push([
+                dq.real[0u64], dq.real[1u64], dq.real[2u64], dq.real[3u64],
+                dq.dual[0u64], dq.dual[1u64], dq.dual[2u64], dq.dual[3u64],
+            ])
+        }
+        out.push(pe_stage.StageDqPalette {
+            entity_id: key.to_owned()
+            blend: pal.dq_blend
+            dual_quats: move packed
+        })
+    }
+    out
+}
+
+/// Registers a GPU-resident video surface texture (`Fullscreen`, `UiPanel`, or `WorldSurface`)
+/// whose texture ID can be written by `web/video.mjs` (`copyExternalImageToTexture` / `importExternalTexture`).
+pub fn WebScenePainter.register_video_surface(
+    mut sp: WebScenePainter,
+    track_id: str,
+    width: u32,
+    height: u32,
+    target: world.CutsceneVideoTarget,
+) -> Result<u32, str> {
+    if sp.video_registry is .None {
+        let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else { pe_gpu_abi.FMT_BGRA8UNORM }
+        let reg = pe_render.VideoSurfaceRegistry.create(mut sp.keeper, dst_fmt) catch {
+            e => return .Err("web video surface registry failed: ${e}")
+        }
+        sp.video_registry = .Some(move reg)
+    }
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
+        return .Err("web video surface registry unavailable")
+    }
+    let reg = move reg_in
+    let tex_opt: Option<u32> = try reg.register_surface(mut sp.keeper, track_id.clone(), target.clone(), width, height)
+    sp.video_registry = .Some(move reg)
+    match tex_opt {
+        .Some(tex_id) => .Ok(tex_id)
+        .None => .Err("web video surface registration failed")
+    }
+}
+
+/// Unregisters a web GPU video surface and retires all of its GPU leases cleanly.
+pub fn WebScenePainter.unregister_video_surface(mut sp: WebScenePainter, track_id: str) -> bool {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
+        return false
+    }
+    let reg = move reg_in
+    let removed = reg.unregister_surface(mut sp.keeper, track_id)
+    sp.video_registry = .Some(move reg)
+    removed
+}
+
+/// Records the latest presented timestamp for a browser video surface track.
+pub fn WebScenePainter.note_video_frame(mut sp: WebScenePainter, track_id: str, pts_ns: u64) -> bool {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
+        return false
+    }
+    let reg = move reg_in
+    let ok = reg.note_frame(track_id, pts_ns)
+    sp.video_registry = .Some(move reg)
+    ok
+}
+
+/// Syncs in-world `WorldSurface` video overrides into `Painter.wear` (`TextureStore`) and encodes
+/// any active `Fullscreen` video tracks onto the swapchain / scene view.
+pub fn WebScenePainter.sync_video_surfaces(mut sp: WebScenePainter) -> Result<u32, str> {
+    let .Some(reg_in) = std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) else {
+        return .Ok(0u32)
+    }
+    let reg = move reg_in
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let applied = 0u32
+    let rsl = sp.running.view_of_mut()
+    let res = try {
+        applied += rsl[0u64].painter.wear.sync_video_overrides(mut sp.keeper, mut enc, reg)?
+        let fs_tracks = reg.fullscreen_tracks()
+        if !fs_tracks.is_empty() {
+            let dst_view = if sp.has_surface { 0u32 } else { rsl[0u64].painter.picture_view().id }
+            let dst_fmt = if sp.output_hdr { pe_gpu_abi.FMT_RGBA16FLOAT } else if sp.has_surface { pe_gpu_abi.FMT_BGRA8UNORM } else { pe_gpu_abi.FMT_RGBA8UNORM }
+            let dw = std.num.max<u32>(sp.surface_width, 1u32)
+            let dh = std.num.max<u32>(sp.surface_height, 1u32)
+            for fi in 0u64..fs_tracks.len() {
+                let (tid, lb) = fs_tracks[fi]
+                if reg.encode_present(mut sp.keeper, mut enc, tid, pe_render.VideoPresentOptions {
+                    dst_view_id: dst_view
+                    dst_width: dw
+                    dst_height: dh
+                    dst_format: dst_fmt
+                    clear_target: true
+                    letterbox: lb
+                })? {
+                    applied += 1u32
+                }
+            }
+        }
+        if applied > 0u32 {
+            let _ = sp.keeper.submit(enc)?
+        }
+        Result<u32, str>.Ok(applied)
+    } catch {
+        e => Result<u32, str>.Err("web video surface sync failed: ${e}")
+    }
+    sp.video_registry = .Some(move reg)
+    res
+}
+
+/// Releases all GPU video surfaces & registry pipelines with 0 leaked GPU leases.
+pub fn WebScenePainter.close_video_surfaces(mut sp: WebScenePainter) {
+    if std.mem.replace(mut sp.video_registry, Option<pe_render.VideoSurfaceRegistry>.None) is .Some(reg) {
+        reg.give_back(mut sp.keeper)
+    }
 }
 
 priv fn web_display_limit(root: std.json.Value) -> u32 {
@@ -2207,6 +2340,8 @@ fn WebScenePainter.prepare_picture(
         let stage = sp.running.view_of_mut()
         let jump = game.run.state.play.poses.reordered() || stage[0u64].missed_camera_cut(game.run.state.play)
         stage[0u64].painter.sample_pieces(game.run.plugins, alpha, jump)
+        let dqs = web_extract_dq_palettes(game.run.plugins)
+        if !dqs.is_empty() { stage[0u64].set_dq_palettes(move dqs) }
     }
 
     // 2. Step `ModelPages.fit` / `before_cut` before `Painter` draws (for clustered residency & budget changes)
@@ -2441,6 +2576,11 @@ fn WebScenePainter.present_picture(
         )?
     } else if !sp.has_surface {
         sp.encode_present_blit()?
+    }
+
+    // 4b. Sync in-world video material overrides & fullscreen cutscene videos when registered
+    if sp.video_registry is .Some(_) {
+        let _ = sp.sync_video_surfaces()?
     }
 
     // 5. Composite portable `interface` UI overlay when loaded and not split apart
@@ -3081,12 +3221,7 @@ pub fn WebScenePainter.lacking(mut sp: WebScenePainter, mut out: Vec<u32>) -> bo
     let rsl = sp.running.view_of_mut()
     if rsl[0u64].painter.scene.is_empty() { return true }
     let scene = rsl[0u64].painter.scene.view_of_mut()
-    if scene[0u64].pages.is_empty() { return true }
-    if scene[0u64].cuts.is_empty() {
-        scene[0u64].pages[0u64].pages.lacking_models(mut out)
-        return true
-    }
-    scene[0u64].pages[0u64].pages.lacking(scene[0u64].cuts[0u64].cut, mut out)
+    scene[0u64].lacking(mut out)
 }
 
 // ---------------------------------------------------------------------------
