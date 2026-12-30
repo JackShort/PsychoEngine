@@ -50,6 +50,29 @@ test "without a device the mix goes on in its own thread, rests with the game an
     }
 }
 
+test "fixedStep WAV capture gives each presented picture one audio interval even after a long readback" {
+    provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let s = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        s.phase(.Playing, 0u32)
+        let start = std.perf.now_ns()
+        for i in 0u64..60u64 {
+            if i == 30u64 { s.play("click") }
+            s.tend(start + i * 730000000u64, 60u64)
+            assert s.health().frame == (i + 1u64) * 800u64
+        }
+        // Shutdown flush must not append the cost of the final readback.
+        s.tend(start + 50000000000u64)
+        let wav = s.wav()
+        assert wav.len() == 44u64 + 48000u64 * 4u64
+        let half = 44u64 + 24000u64 * 4u64
+        for i in 44u64..half { assert wav[i] == 0u8 }
+        let loud = false
+        for i in half..wav.len() { if wav[i] != 0u8 { loud = true } }
+        assert loud
+        SoundOutput.close(move s)
+    }
+}
+
 test "a run whose sound goes to a file needs no thread" {
     provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
         let s = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())

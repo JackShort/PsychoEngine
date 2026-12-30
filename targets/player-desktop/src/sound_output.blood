@@ -258,12 +258,19 @@ pub fn SoundOutput.hear(mut s: SoundOutput, ev: pe.ffi.sdl3.PeSdlEvent) needs { 
     if ev.kind == pe.ffi.sdl3.EV_AUDIO_DEV_ADDED && (s.unsure || !s.connected) { s.lose_device(std.perf.now_ns()) }
 }
 
-/// Looks after the device, once in every turn of the player's loop.
-pub fn SoundOutput.tend(mut s: SoundOutput, now: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+/// Looks after the device once per turn. For fixed-step file capture the
+/// caller supplies the picture rate once per successful presentation.
+pub fn SoundOutput.tend(mut s: SoundOutput, now: u64, file_hz: u64 = 0u64) needs { pe.ffi.sdl3.Sdl3Raw } {
     if s.mode == .File {
         s.look()
         s.send()
-        let _ = s.tape.advance(mut s.here[0u64].mixer, now)
+        if file_hz > 0u64 {
+            // File mode always opens at 48 kHz. Each 60 Hz picture owns
+            // exactly 800 stereo frames, regardless of readback time.
+            let _ = s.tape.step(mut s.here[0u64].mixer, s.rate.to_u64() / file_hz)
+        } else {
+            let _ = s.tape.advance(mut s.here[0u64].mixer, now)
+        }
         return
     }
     if s.mode != .Device || s.paused || s.thread is .None { return }

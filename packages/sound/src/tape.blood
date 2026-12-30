@@ -13,6 +13,8 @@ pub struct Tape {
     /// Nanoseconds that the run rested, and since when it rests now
     rested: u64
     rests: Option<u64>
+    /// Explicit frame counts have no wall-clock debt.
+    stepped: bool = false
 }
 
 pub fn Tape.new(now: u64) -> Tape { Tape { samples: Vec.new<f32>(), made: 0u64, started: now, rested: 0u64, rests: .None } }
@@ -20,16 +22,38 @@ pub fn Tape.new(now: u64) -> Tape { Tape { samples: Vec.new<f32>(), made: 0u64, 
 /// Mixes what is due at `now` and says how many frames that were. A computer that stalled owes no more than a
 /// second.
 pub fn Tape.advance(mut t: Tape, mut m: Mixer, now: u64) -> u64 {
+    if t.stepped {
+        // The first wall sample after a fixed sequence establishes a new
+        // origin. Never charge time spent reading pixels or writing files.
+        t.started = now
+        t.rested = 0u64
+        t.made = 0u64
+        if t.rests is .Some(_) { t.rests = .Some(now) }
+        t.stepped = false
+        return 0u64
+    }
     if t.rests is .Some(_) || now < t.started + t.rested { return 0u64 }
     let due = ((now - t.started - t.rested).to_f64() / 1000000000.0f64 * m.rate).to_u64()
     let second = m.rate.to_u64()
     let owed = if due > t.made { due - t.made } else { 0u64 }
     let frames = if owed < second { owed } else { second }
     if frames == 0u64 { return 0u64 }
-    let part = Vec.filled<f32>(frames * 2u64, 0.0f32)
-    m.render(mut part, 2u64)
     // What a stall skipped is not owed later.
     t.made = due
+    t.write_part(mut m, frames)
+}
+
+/// Record a block of stereo frames on a film timeline. As with advance,
+/// each call is bounded to one second. The next wall call reanchors time.
+pub fn Tape.step(mut t: Tape, mut m: Mixer, frames: u64) -> u64 {
+    t.stepped = true
+    if frames == 0u64 || t.rests is .Some(_) { return 0u64 }
+    t.write_part(mut m, std.num.min(frames, m.rate.to_u64()))
+}
+
+priv fn Tape.write_part(mut t: Tape, mut m: Mixer, frames: u64) -> u64 {
+    let part = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    m.render(mut part, 2u64)
     if t.samples.len() < TAPE_FRAMES * 2u64 { t.samples.append_move(move part) }
     frames
 }
