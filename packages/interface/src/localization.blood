@@ -1,0 +1,1787 @@
+/// Deterministic CLDR Pluralization, ICU MessageFormat, Locale Fallback Catalog,
+/// GNU gettext `.po` parser/emitter, and XLIFF 1.2 / 2.0 parser/emitter.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace interface
+
+// ============================================================================
+// CLDR Plural Categories & Operands
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PluralCategory {
+    Zero
+    One
+    Two
+    Few
+    Many
+    Other
+}
+
+@deterministic
+pub fn PluralCategory.as_str(c: PluralCategory) -> str {
+    match c {
+        .Zero => "zero"
+        .One => "one"
+        .Two => "two"
+        .Few => "few"
+        .Many => "many"
+        .Other => "other"
+    }
+}
+
+@deterministic
+pub fn PluralCategory.parse(s: str) -> Option<PluralCategory> {
+    if s == "zero" { .Some(.Zero) }
+    else if s == "one" { .Some(.One) }
+    else if s == "two" { .Some(.Two) }
+    else if s == "few" { .Some(.Few) }
+    else if s == "many" { .Some(.Many) }
+    else if s == "other" { .Some(.Other) }
+    else { .None }
+}
+
+/// Unicode CLDR plural operands (LDML Part 3, Section 5.1.1):
+/// - `n`: absolute value of the source number
+/// - `i`: integer digits of `n`
+/// - `v`: number of visible fraction digits in `n`, with trailing zeros
+/// - `w`: number of visible fraction digits in `n`, without trailing zeros
+/// - `f`: visible fractional digits in `n`, with trailing zeros
+/// - `t`: visible fractional digits in `n`, without trailing zeros
+@derive(Copy, Eq, Show)
+pub struct PluralOperands {
+    pub n: f64
+    pub i: u64
+    pub v: u32
+    pub w: u32
+    pub f: u64
+    pub t: u64
+}
+
+@deterministic
+pub fn PluralOperands.from_int(val: i64) -> PluralOperands {
+    let mag: u64 = if val < 0i64 {
+        if val == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 }
+        else { (-val).to_u64() }
+    } else {
+        val.to_u64()
+    }
+    PluralOperands { n: mag.to_f64(), i: mag, v: 0u32, w: 0u32, f: 0u64, t: 0u64 }
+}
+
+@deterministic
+pub fn PluralOperands.from_str(raw: str) -> Option<PluralOperands> {
+    let trimmed = str_trim(raw)
+    let b: [u8] = trimmed
+    let len = b.len()
+    if len == 0u64 { return .None }
+    let p: u64 = 0u64
+    if b[0u64] == 45u8 || b[0u64] == 43u8 { p = 1u64 }
+    if p >= len { return .None }
+
+    let int_part: u64 = 0u64
+    let int_digits: u64 = 0u64
+    while p < len && std.text.is_ascii_digit(b[p]) {
+        let d = (b[p] - 48u8).to_u64()
+        if int_part <= (std.u64.MAX - d) / 10u64 {
+            int_part = int_part * 10u64 + d
+        }
+        int_digits += 1u64
+        p += 1u64
+    }
+
+    let frac_val: u64 = 0u64
+    let v: u32 = 0u32
+    let w: u32 = 0u32
+    let t: u64 = 0u64
+    let frac_f64: f64 = 0.0
+    let scale: f64 = 0.1
+    if p < len && b[p] == 46u8 {
+        p += 1u64
+        let frac_start = p
+        while p < len && std.text.is_ascii_digit(b[p]) {
+            let d = (b[p] - 48u8).to_u64()
+            if frac_val <= (std.u64.MAX - d) / 10u64 {
+                frac_val = frac_val * 10u64 + d
+            }
+            frac_f64 = frac_f64 + d.to_f64() * scale
+            scale = scale * 0.1
+            v += 1u32
+            p += 1u64
+        }
+        if p == frac_start && int_digits == 0u64 { return .None }
+        // Trim trailing zeros for `w` and `t`
+        let end_nz = p
+        while end_nz > frac_start && b[end_nz - 1u64] == 48u8 {
+            end_nz -= 1u64
+        }
+        w = (end_nz - frac_start).to_u32()
+        let k = frac_start
+        while k < end_nz {
+            let d = (b[k] - 48u8).to_u64()
+            if t <= (std.u64.MAX - d) / 10u64 {
+                t = t * 10u64 + d
+            }
+            k += 1u64
+        }
+    }
+    if p != len || (int_digits == 0u64 && v == 0u32) { return .None }
+    .Some(PluralOperands {
+        n: int_part.to_f64() + frac_f64
+        i: int_part
+        v
+        w
+        f: frac_val
+        t
+    })
+}
+
+@deterministic
+pub fn PluralOperands.from_f64(val: f64) -> PluralOperands {
+    let abs_v = std.f64.abs(val)
+    if !std.f64.is_finite(abs_v) {
+        return PluralOperands { n: 0.0, i: 0u64, v: 0u32, w: 0u32, f: 0u64, t: 0u64 }
+    }
+    let txt = pe_codec.fmt_f64_shortest(abs_v)
+    match PluralOperands.from_str(txt) {
+        .Some(op) => op
+        .None => {
+            let iv = std.f64.floor(abs_v).to_u64()
+            PluralOperands { n: abs_v, i: iv, v: 0u32, w: 0u32, f: 0u64, t: 0u64 }
+        }
+    }
+}
+
+// ============================================================================
+// Locale Normalization & Fallback Chain
+// ============================================================================
+
+/// Normalizes a BCP-47 locale tag (`"fr_CA"` -> `"fr-CA"`, `"EN_us"` -> `"en-US"`).
+@deterministic
+pub fn normalize_locale(raw: str) -> str {
+    let trimmed = str_trim(raw)
+    if trimmed.len() == 0u64 { return "" }
+    let replaced = str_replace(trimmed, "_", "-")
+    let parts = str_split_byte(replaced, 45u8)
+    let out = std.bytes.Bytes.with_capacity(replaced.len())
+    let wrote: u64 = 0u64
+    for idx in 0u64..parts.len() {
+        let part = parts[idx]
+        if part.len() == 0u64 { continue }
+        if wrote > 0u64 { out.push_byte(45u8) }
+        if wrote == 0u64 {
+            out.push_str(std.text.lower(part))
+        } else if part.len() == 2u64 {
+            out.push_str(std.text.upper(part))
+        } else if part.len() == 4u64 {
+            let lo = std.text.lower(part)
+            let b: [u8] = lo
+            if b[0u64] >= 97u8 && b[0u64] <= 122u8 {
+                out.push_byte(b[0u64] - 32u8)
+                out.push_bytes(b[1u64..b.len()])
+            } else {
+                out.push_str(lo)
+            }
+        } else {
+            out.push_str(std.text.lower(part))
+        }
+        wrote += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts lowercase primary language subtag (`"fr-CA"` -> `"fr"`, `"zh_Hans_CN"` -> `"zh"`).
+@deterministic
+pub fn locale_primary_lang(locale: str) -> str {
+    let norm = normalize_locale(locale)
+    match str_split_once_byte(norm, 45u8) {
+        .Some((lang, _)) => std.text.lower(lang)
+        .None => std.text.lower(norm)
+    }
+}
+
+/// Builds deterministic locale fallback chain (e.g. `"fr-CA"` with default `"en"` -> `["fr-CA", "fr", "en"]`).
+@deterministic
+pub fn locale_fallback_chain(locale: str, default_locale: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = normalize_locale(locale)
+    while cur.len() > 0u64 {
+        let dup = for i in 0u64..out.len() {
+            if out[i] == cur { break true }
+        } else { false }
+        if !dup { out.push(cur.clone()) }
+        match str_rfind_byte(cur, 45u8) {
+            .Some(pos) => { cur = cur[0u64..pos].clone() }
+            .None => { break }
+        }
+    }
+    let def_norm = normalize_locale(default_locale)
+    if def_norm.len() > 0u64 {
+        let cur_def = def_norm
+        while cur_def.len() > 0u64 {
+            let dup = for i in 0u64..out.len() {
+                if out[i] == cur_def { break true }
+            } else { false }
+            if !dup { out.push(cur_def.clone()) }
+            match str_rfind_byte(cur_def, 45u8) {
+                .Some(pos) => { cur_def = cur_def[0u64..pos].clone() }
+                .None => { break }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// CLDR Cardinal & Ordinal Plural Rules
+// ============================================================================
+
+/// Full CLDR cardinal plural category evaluator supporting:
+/// `en`, `fr`, `de`/`nl`/`it`/`es`/`pt`, `ru`/`uk`/`sr`/`hr`, `pl`, `cs`/`sk`,
+/// `ar`, `he`, `ja`/`zh`/`ko`/`vi`/`tr`, `cy`.
+@deterministic
+pub fn cldr_cardinal_operands(locale: str, op: PluralOperands) -> PluralCategory {
+    let norm = std.text.lower(normalize_locale(locale))
+    let lang = locale_primary_lang(norm)
+    let i = op.i
+    let v = op.v
+    let f = op.f
+
+    // Always-Other family: ja, zh, ko, vi, tr
+    if lang == "ja" || lang == "zh" || lang == "ko" || lang == "vi" || lang == "tr" {
+        return .Other
+    }
+
+    // French: one = (i = 0, 1); many = exact millions; other
+    if lang == "fr" {
+        if i == 0u64 || i == 1u64 { return .One }
+        if v == 0u32 && i != 0u64 && (i % 1_000_000u64) == 0u64 { return .Many }
+        return .Other
+    }
+
+    // Portuguese: pt-PT uses i=1 && v=0, default pt (pt-BR) uses i=0..1; many = exact millions
+    if lang == "pt" {
+        if norm == "pt-pt" {
+            if i == 1u64 && v == 0u32 { return .One }
+        } else {
+            if i == 0u64 || i == 1u64 { return .One }
+        }
+        if v == 0u32 && i != 0u64 && (i % 1_000_000u64) == 0u64 { return .Many }
+        return .Other
+    }
+
+    // Spanish & Italian: one = (i = 1 and v = 0 for it; n = 1 for es); many = exact millions
+    if lang == "es" {
+        if i == 1u64 && f == 0u64 { return .One }
+        if v == 0u32 && i != 0u64 && (i % 1_000_000u64) == 0u64 { return .Many }
+        return .Other
+    }
+    if lang == "it" {
+        if i == 1u64 && v == 0u32 { return .One }
+        if v == 0u32 && i != 0u64 && (i % 1_000_000u64) == 0u64 { return .Many }
+        return .Other
+    }
+
+    // Germanic default: en, de, nl
+    if lang == "en" || lang == "de" || lang == "nl" {
+        if i == 1u64 && v == 0u32 { return .One }
+        return .Other
+    }
+
+    // East Slavic: ru, uk
+    if lang == "ru" || lang == "uk" {
+        if v == 0u32 {
+            let m10 = i % 10u64
+            let m100 = i % 100u64
+            if m10 == 1u64 && m100 != 11u64 { return .One }
+            if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) { return .Few }
+            if m10 == 0u64 || (m10 >= 5u64 && m10 <= 9u64) || (m100 >= 11u64 && m100 <= 14u64) {
+                return .Many
+            }
+        }
+        return .Other
+    }
+
+    // South Slavic: sr, hr, bs
+    if lang == "sr" || lang == "hr" || lang == "bs" {
+        let im10 = i % 10u64
+        let im100 = i % 100u64
+        let fm10 = f % 10u64
+        let fm100 = f % 100u64
+        if (v == 0u32 && im10 == 1u64 && im100 != 11u64) || (v > 0u32 && fm10 == 1u64 && fm100 != 11u64) {
+            return .One
+        }
+        if (v == 0u32 && im10 >= 2u64 && im10 <= 4u64 && !(im100 >= 12u64 && im100 <= 14u64))
+            || (v > 0u32 && fm10 >= 2u64 && fm10 <= 4u64 && !(fm100 >= 12u64 && fm100 <= 14u64))
+        {
+            return .Few
+        }
+        return .Other
+    }
+
+    // Polish: pl
+    if lang == "pl" {
+        if v == 0u32 {
+            if i == 1u64 { return .One }
+            let m10 = i % 10u64
+            let m100 = i % 100u64
+            if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) {
+                return .Few
+            }
+            if (i != 1u64 && (m10 == 0u64 || m10 == 1u64))
+                || (m10 >= 5u64 && m10 <= 9u64)
+                || (m100 >= 12u64 && m100 <= 14u64)
+            {
+                return .Many
+            }
+        }
+        return .Other
+    }
+
+    // West Slavic: cs, sk
+    if lang == "cs" || lang == "sk" {
+        if v == 0u32 {
+            if i == 1u64 { return .One }
+            if i >= 2u64 && i <= 4u64 { return .Few }
+            return .Other
+        }
+        return .Many
+    }
+
+    // Arabic: ar (all 6 CLDR plural categories!)
+    if lang == "ar" {
+        if f == 0u64 {
+            if i == 0u64 { return .Zero }
+            if i == 1u64 { return .One }
+            if i == 2u64 { return .Two }
+            let m100 = i % 100u64
+            if m100 >= 3u64 && m100 <= 10u64 { return .Few }
+            if m100 >= 11u64 && m100 <= 99u64 { return .Many }
+        }
+        return .Other
+    }
+
+    // Hebrew: he / iw
+    if lang == "he" || lang == "iw" {
+        if v == 0u32 {
+            if i == 1u64 { return .One }
+            if i == 2u64 { return .Two }
+        }
+        return .Other
+    }
+
+    // Welsh: cy (all 6 CLDR plural categories!)
+    if lang == "cy" {
+        if f == 0u64 {
+            if i == 0u64 { return .Zero }
+            if i == 1u64 { return .One }
+            if i == 2u64 { return .Two }
+            if i == 3u64 { return .Few }
+            if i == 6u64 { return .Many }
+        }
+        return .Other
+    }
+
+    // Fallback: English-like cardinal rule
+    if i == 1u64 && v == 0u32 { .One } else { .Other }
+}
+
+@deterministic
+pub fn cldr_cardinal(locale: str, n: i64) -> PluralCategory {
+    cldr_cardinal_operands(locale, PluralOperands.from_int(n))
+}
+
+@deterministic
+pub fn cldr_cardinal_f64(locale: str, n: f64) -> PluralCategory {
+    cldr_cardinal_operands(locale, PluralOperands.from_f64(n))
+}
+
+/// Full CLDR ordinal plural category evaluator (`selectordinal`).
+@deterministic
+pub fn cldr_ordinal(locale: str, n: i64) -> PluralCategory {
+    let lang = locale_primary_lang(locale)
+    let mag = PluralOperands.from_int(n).i
+
+    if lang == "en" {
+        let m10 = mag % 10u64
+        let m100 = mag % 100u64
+        if m10 == 1u64 && m100 != 11u64 { return .One }
+        if m10 == 2u64 && m100 != 12u64 { return .Two }
+        if m10 == 3u64 && m100 != 13u64 { return .Few }
+        return .Other
+    }
+    if lang == "fr" || lang == "vi" {
+        return if mag == 1u64 { .One } else { .Other }
+    }
+    if lang == "it" {
+        if mag == 8u64 || mag == 11u64 || mag == 80u64 || mag == 800u64 { return .Many }
+        return .Other
+    }
+    if lang == "uk" {
+        if (mag % 10u64) == 3u64 && (mag % 100u64) != 13u64 { return .Few }
+        return .Other
+    }
+    if lang == "cy" {
+        if mag == 0u64 || mag == 7u64 || mag == 8u64 || mag == 9u64 { return .Zero }
+        if mag == 1u64 { return .One }
+        if mag == 2u64 { return .Two }
+        if mag == 3u64 || mag == 4u64 { return .Few }
+        if mag == 5u64 || mag == 6u64 { return .Many }
+        return .Other
+    }
+    .Other
+}
+
+/// Maps a locale and integer count to the canonical GNU gettext `msgstr[idx]` slot.
+@deterministic
+pub fn gettext_plural_index(locale: str, n: i64) -> u64 {
+    let lang = locale_primary_lang(locale)
+    let cat = cldr_cardinal(locale, n)
+    if lang == "ja" || lang == "zh" || lang == "ko" || lang == "vi" || lang == "tr" {
+        return 0u64
+    }
+    if lang == "ru" || lang == "uk" || lang == "sr" || lang == "hr" || lang == "bs" || lang == "pl" {
+        return match cat {
+            .One => 0u64
+            .Few => 1u64
+            _ => 2u64
+        }
+    }
+    if lang == "cs" || lang == "sk" {
+        return match cat {
+            .One => 0u64
+            .Few => 1u64
+            _ => 2u64
+        }
+    }
+    if lang == "ar" || lang == "cy" {
+        return match cat {
+            .Zero => 0u64
+            .One => 1u64
+            .Two => 2u64
+            .Few => 3u64
+            .Many => 4u64
+            .Other => 5u64
+        }
+    }
+    if lang == "he" || lang == "iw" {
+        return match cat {
+            .One => 0u64
+            .Two => 1u64
+            _ => 2u64
+        }
+    }
+    match cat {
+        .One => 0u64
+        _ => 1u64
+    }
+}
+
+// ============================================================================
+// ICU MessageFormat Evaluator
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum MessageArg {
+    Text(str)
+    Int(i64)
+    Float(f64)
+}
+
+pub fn MessageArg.clone_arg(a: MessageArg) -> MessageArg {
+    match a {
+        .Text(s) => .Text(s.clone())
+        .Int(n) => .Int(n)
+        .Float(v) => .Float(v)
+    }
+}
+
+@deterministic
+pub fn MessageArg.format_str(a: MessageArg) -> str {
+    match a {
+        .Text(s) => s.clone()
+        .Int(n) => fmt_i64(n)
+        .Float(v) => pe_codec.fmt_f64_shortest(v)
+    }
+}
+
+pub struct MessageArgs {
+    pub map: pe_codec.SortedMap<MessageArg>
+}
+
+pub fn MessageArgs.new() -> MessageArgs {
+    MessageArgs { map: pe_codec.SortedMap.new<MessageArg>() }
+}
+
+@deterministic
+pub fn MessageArgs.set_str(mut m: MessageArgs, key: str, val: str) {
+    let _ = m.map.insert(key.clone(), .Text(val.clone()))
+}
+
+@deterministic
+pub fn MessageArgs.set_int(mut m: MessageArgs, key: str, val: i64) {
+    let _ = m.map.insert(key.clone(), .Int(val))
+}
+
+@deterministic
+pub fn MessageArgs.set_float(mut m: MessageArgs, key: str, val: f64) {
+    let _ = m.map.insert(key.clone(), .Float(val))
+}
+
+@deterministic
+pub fn MessageArgs.get_cloned(m: MessageArgs, key: str) -> Option<MessageArg> {
+    match m.map.get_view(key) {
+        .Some(v) => .Some(v.clone_arg())
+        .None => .None
+    }
+}
+
+priv const ICU_MAX_DEPTH: u32 = 32u32
+
+priv fn icu_skip_ws(b: [u8], pos: u64, end: u64) -> u64 {
+    let p = pos
+    while p < end && std.text.is_ascii_space(b[p]) { p += 1u64 }
+    p
+}
+
+/// Finds the matching `}` for an opening `{` at `open_pos`, respecting ICU single-quote escaping.
+priv fn icu_find_matching_brace(b: [u8], open_pos: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let p = open_pos
+    let in_quote = false
+    while p < end {
+        let c = b[p]
+        if in_quote {
+            if c == 39u8 { // '\''
+                if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                    p += 2u64
+                    continue
+                }
+                in_quote = false
+            }
+            p += 1u64
+            continue
+        }
+        if c == 39u8 {
+            if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                p += 2u64
+                continue
+            }
+            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || b[p + 1u64] == 35u8) {
+                in_quote = true
+                p += 1u64
+                continue
+            }
+            p += 1u64
+            continue
+        }
+        if c == 123u8 { // '{'
+            depth += 1u64
+        } else if c == 125u8 { // '}'
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 { return .Some(p) }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv struct IcuBranch {
+    selector: str
+    body_start: u64
+    body_end: u64
+}
+
+priv fn bytes_starts_with_ascii(b: [u8], pos: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos > end || end - pos < lb.len() { return false }
+    for i in 0u64..lb.len() {
+        if b[pos + i] != lb[i] { return false }
+    }
+    true
+}
+
+/// Parses `{arg, plural|selectordinal|select, [offset:N] sel{body} ...}` and evaluates selected branch.
+@deterministic
+priv fn eval_icu_placeholder(
+    pattern: str,
+    b: [u8],
+    inner_start: u64,
+    inner_end: u64,
+    locale: str,
+    args: MessageArgs,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) fails { UiError } {
+    if depth >= ICU_MAX_DEPTH {
+        fail UiError.LimitExceeded("ICU MessageFormat nesting depth exceeded")
+    }
+    // Split up to first two top-level commas: `name` [, `kind` [, `rest`]]
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    let p = inner_start
+    let brace_d: u64 = 0u64
+    while p < inner_end {
+        let ch = b[p]
+        if ch == 123u8 { brace_d += 1u64 }
+        else if ch == 125u8 && brace_d > 0u64 { brace_d -= 1u64 }
+        else if ch == 44u8 && brace_d == 0u64 {
+            if c1 is .None { c1 = .Some(p) }
+            else if c2 is .None { c2 = .Some(p); break }
+        }
+        p += 1u64
+    }
+
+    // Simple interpolation `{name}`
+    let .Some(comma1) = c1 else {
+        let name = str_trim(pattern[inner_start..inner_end].clone())
+        if name.len() == 0u64 {
+            fail UiError.Invalid("empty ICU placeholder")
+        }
+        match args.get_cloned(name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {
+                out.push_byte(123u8)
+                out.push_str(name)
+                out.push_byte(125u8)
+            }
+        }
+        return
+    }
+
+    let arg_name = str_trim(pattern[inner_start..comma1].clone())
+    if arg_name.len() == 0u64 {
+        fail UiError.Invalid("missing argument name in ICU placeholder")
+    }
+    let kind_end = match c2 {
+        .Some(pos) => pos
+        .None => inner_end
+    }
+    let kind = str_trim(pattern[(comma1 + 1u64)..kind_end].clone())
+    let .Some(comma2) = c2 else {
+        // `{name, number}` or unknown simple formatter
+        match args.get_cloned(arg_name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {}
+        }
+        return
+    }
+
+    if kind != "plural" && kind != "selectordinal" && kind != "select" {
+        // Simple fallback formatter
+        match args.get_cloned(arg_name) {
+            .Some(v) => out.push_str(v.format_str())
+            .None => {}
+        }
+        return
+    }
+
+    let cursor = icu_skip_ws(b, comma2 + 1u64, inner_end)
+    let offset: i64 = 0i64
+    if (kind == "plural" || kind == "selectordinal")
+        && bytes_starts_with_ascii(b, cursor, inner_end, "offset:")
+    {
+        cursor += 7u64
+        let num_start = cursor
+        while cursor < inner_end && !std.text.is_ascii_space(b[cursor]) && b[cursor] != 123u8 {
+            cursor += 1u64
+        }
+        let off_str = pattern[num_start..cursor].clone()
+        match parse_i64_strict(off_str) {
+            .Some(v) => { offset = v }
+            .None => fail UiError.Invalid("invalid ICU plural offset")
+        }
+        cursor = icu_skip_ws(b, cursor, inner_end)
+    }
+
+    let branches = Vec.new<IcuBranch>()
+    while cursor < inner_end {
+        cursor = icu_skip_ws(b, cursor, inner_end)
+        if cursor >= inner_end { break }
+        let sel_start = cursor
+        while cursor < inner_end && !std.text.is_ascii_space(b[cursor]) && b[cursor] != 123u8 {
+            cursor += 1u64
+        }
+        let selector = pattern[sel_start..cursor].clone()
+        if selector.len() == 0u64 {
+            fail UiError.Invalid("expected selector in ICU ${kind}")
+        }
+        cursor = icu_skip_ws(b, cursor, inner_end)
+        if cursor >= inner_end || b[cursor] != 123u8 {
+            fail UiError.Invalid("expected '{' after ICU selector '${selector}'")
+        }
+        let .Some(close_pos) = icu_find_matching_brace(b, cursor, inner_end) else {
+            fail UiError.Invalid("unclosed '{' in ICU selector '${selector}'")
+        }
+        branches.push(IcuBranch {
+            selector: move selector
+            body_start: cursor + 1u64
+            body_end: close_pos
+        })
+        cursor = close_pos + 1u64
+    }
+
+    if branches.is_empty() {
+        fail UiError.Invalid("ICU ${kind} has no branches")
+    }
+
+    if kind == "select" {
+        let key = match args.get_cloned(arg_name) {
+            .Some(v) => v.format_str()
+            .None => ""
+        }
+        let chosen: Option<u64> = .None
+        let fallback: Option<u64> = .None
+        for i in 0u64..branches.len() {
+            if branches[i].selector == key {
+                chosen = .Some(i)
+                break
+            }
+            if branches[i].selector == "other" {
+                fallback = .Some(i)
+            }
+        }
+        let idx = match chosen {
+            .Some(i) => i
+            .None => match fallback {
+                .Some(i) => i
+                .None => fail UiError.Invalid("ICU select missing 'other' branch")
+            }
+        }
+        eval_icu_slice(pattern, b, branches[idx].body_start, branches[idx].body_end, locale, args, .None, depth + 1u32, mut out)?
+        return
+    }
+
+    // `plural` or `selectordinal`
+    let raw_arg: MessageArg = match args.get_cloned(arg_name) {
+        .Some(v) => v
+        .None => MessageArg.Int(0i64)
+    }
+    let is_int = true
+    let raw_int: i64 = 0i64
+    let raw_f64: f64 = 0.0
+    match raw_arg {
+        .Int(n) => {
+            raw_int = n
+            raw_f64 = n.to_f64()
+        }
+        .Float(fv) => {
+            is_int = false
+            raw_f64 = fv
+            raw_int = fv.to_i64()
+        }
+        .Text(s) => {
+            match parse_i64_strict(s) {
+                .Some(n) => {
+                    raw_int = n
+                    raw_f64 = n.to_f64()
+                }
+                .None => {
+                    is_int = false
+                    match PluralOperands.from_str(s) {
+                        .Some(op) => { raw_f64 = op.n; raw_int = op.i.to_i64() }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact match (`=0`, `=1`, `=42`) checks the raw (pre-offset) value first!
+    let exact_key = if is_int {
+        "=${fmt_i64(raw_int)}"
+    } else {
+        "=${pe_codec.fmt_f64_shortest(raw_f64)}"
+    }
+    let eff_int = raw_int - offset
+    let eff_f64 = raw_f64 - offset.to_f64()
+    let eff_str = if is_int { fmt_i64(eff_int) } else { pe_codec.fmt_f64_shortest(eff_f64) }
+
+    let cat = if kind == "selectordinal" {
+        cldr_ordinal(locale, eff_int)
+    } else if is_int {
+        cldr_cardinal(locale, eff_int)
+    } else {
+        cldr_cardinal_f64(locale, eff_f64)
+    }
+    let cat_key = cat.as_str()
+
+    let exact_idx: Option<u64> = .None
+    let cat_idx: Option<u64> = .None
+    let other_idx: Option<u64> = .None
+    for i in 0u64..branches.len() {
+        let sel = branches[i].selector
+        if sel == exact_key { exact_idx = .Some(i) }
+        else if sel == cat_key { cat_idx = .Some(i) }
+        else if sel == "other" { other_idx = .Some(i) }
+    }
+    let picked = match exact_idx {
+        .Some(i) => i
+        .None => match cat_idx {
+            .Some(i) => i
+            .None => match other_idx {
+                .Some(i) => i
+                .None => fail UiError.Invalid("ICU ${kind} missing 'other' branch")
+            }
+        }
+    }
+
+    eval_icu_slice(
+        pattern,
+        b,
+        branches[picked].body_start,
+        branches[picked].body_end,
+        locale,
+        args,
+        .Some(eff_str),
+        depth + 1u32,
+        mut out,
+    )?
+}
+
+@deterministic
+priv fn eval_icu_slice(
+    pattern: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    locale: str,
+    args: MessageArgs,
+    pound_text: Option<str>,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) fails { UiError } {
+    let p = start
+    let in_quote = false
+    while p < end {
+        let c = b[p]
+        if in_quote {
+            if c == 39u8 {
+                if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                    out.push_byte(39u8)
+                    p += 2u64
+                } else {
+                    in_quote = false
+                    p += 1u64
+                }
+            } else {
+                out.push_byte(c)
+                p += 1u64
+            }
+            continue
+        }
+        if c == 39u8 {
+            if p + 1u64 < end && b[p + 1u64] == 39u8 {
+                out.push_byte(39u8)
+                p += 2u64
+                continue
+            }
+            if p + 1u64 < end && (b[p + 1u64] == 123u8 || b[p + 1u64] == 125u8 || (b[p + 1u64] == 35u8 && pound_text is .Some(_))) {
+                in_quote = true
+                p += 1u64
+                continue
+            }
+            out.push_byte(39u8)
+            p += 1u64
+            continue
+        }
+        if c == 35u8 { // '#'
+            if pound_text is .Some(pt) {
+                out.push_str(pt)
+            } else {
+                out.push_byte(35u8)
+            }
+            p += 1u64
+            continue
+        }
+        if c == 123u8 { // '{'
+            let .Some(close_pos) = icu_find_matching_brace(b, p, end) else {
+                fail UiError.Invalid("unmatched '{' in ICU MessageFormat")
+            }
+            eval_icu_placeholder(pattern, b, p + 1u64, close_pos, locale, args, depth, mut out)?
+            p = close_pos + 1u64
+            continue
+        }
+        if c == 125u8 { // '}'
+            fail UiError.Invalid("unmatched '}' in ICU MessageFormat")
+        }
+        out.push_byte(c)
+        p += 1u64
+    }
+}
+
+/// Evaluates an ICU MessageFormat pattern deterministically for `locale` and `args`.
+@deterministic
+pub fn format_icu(pattern: str, locale: str, args: MessageArgs) -> str fails { UiError } {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    eval_icu_slice(pattern, b, 0u64, b.len(), locale, args, .None, 0u32, mut out)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Localization Entry, LocaleTable & LocalizationCatalog
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct LocalizationEntry {
+    pub context: Option<str>
+    pub id: str
+    pub plural_id: Option<str>
+    pub translation: str
+    pub plurals: Vec<str>
+    pub note: Option<str>
+}
+
+pub fn LocalizationEntry.simple(id: str, translation: str) -> LocalizationEntry {
+    LocalizationEntry {
+        context: .None
+        id: id.clone()
+        plural_id: .None
+        translation: translation.clone()
+        plurals: Vec.new<str>()
+        note: .None
+    }
+}
+
+pub fn LocalizationEntry.with_context(context: str, id: str, translation: str) -> LocalizationEntry {
+    LocalizationEntry {
+        context: .Some(context.clone())
+        id: id.clone()
+        plural_id: .None
+        translation: translation.clone()
+        plurals: Vec.new<str>()
+        note: .None
+    }
+}
+
+pub fn LocalizationEntry.clone_entry(e: LocalizationEntry) -> LocalizationEntry {
+    let ps = Vec.with_capacity<str>(e.plurals.len())
+    for i in 0u64..e.plurals.len() { ps.push(e.plurals[i].clone()) }
+    LocalizationEntry {
+        context: match e.context { .Some(s) => .Some(s.clone()), .None => .None }
+        id: e.id.clone()
+        plural_id: match e.plural_id { .Some(s) => .Some(s.clone()), .None => .None }
+        translation: e.translation.clone()
+        plurals: move ps
+        note: match e.note { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Canonical lookup key separating optional context from message ID (matching gettext `\x04`).
+@deterministic
+pub fn localization_entry_key(context: Option<str>, id: str) -> str {
+    match context {
+        .Some(ctx) => {
+            if ctx.len() == 0u64 { return id.clone() }
+            let buf = std.bytes.Bytes.with_capacity(ctx.len() + 1u64 + id.len())
+            buf.push_str(ctx)
+            buf.push_byte(4u8)
+            buf.push_str(id)
+            std.text.from_utf8_lossy(buf.view_of())
+        }
+        .None => id.clone()
+    }
+}
+
+pub struct LocaleTable {
+    pub locale: str
+    pub header: Option<str>
+    pub entries: pe_codec.SortedMap<LocalizationEntry>
+}
+
+pub fn LocaleTable.new(locale: str) -> LocaleTable {
+    LocaleTable {
+        locale: normalize_locale(locale)
+        header: .None
+        entries: pe_codec.SortedMap.new<LocalizationEntry>()
+    }
+}
+
+pub fn LocaleTable.len(t: LocaleTable) -> u64 { t.entries.len() }
+
+pub fn LocaleTable.insert(mut t: LocaleTable, move entry: LocalizationEntry) {
+    let key = localization_entry_key(entry.context, entry.id)
+    let _ = t.entries.insert(move key, move entry)
+}
+
+pub fn LocaleTable.get_entry(t: LocaleTable, context: Option<str>, id: str) -> Option<LocalizationEntry> {
+    let key = localization_entry_key(context, id)
+    match t.entries.get_view(key) {
+        .Some(e) => .Some(e.clone_entry())
+        .None => .None
+    }
+}
+
+pub fn LocaleTable.clone_table(t: LocaleTable) -> LocaleTable {
+    let entries = pe_codec.SortedMap.with_capacity<LocalizationEntry>(t.entries.len())
+    for i in 0u64..t.entries.len() {
+        if t.entries.key_at(i) is .Some(k) {
+            if t.entries.val_at_view(i) is .Some(v) {
+                let _ = entries.insert(k.to_owned(), v.clone_entry())
+            }
+        }
+    }
+    LocaleTable {
+        locale: t.locale.clone()
+        header: match t.header { .Some(h) => .Some(h.clone()), .None => .None }
+        entries: move entries
+    }
+}
+
+/// Multi-locale string & message catalog with BCP-47 fallback chain resolution (`"fr-CA"` -> `"fr"` -> `"en"`).
+pub struct LocalizationCatalog {
+    pub default_locale: str
+    pub active_locale: str
+    pub tables: pe_codec.SortedMap<LocaleTable>
+}
+
+pub fn LocalizationCatalog.new(default_locale: str) -> LocalizationCatalog {
+    let norm = normalize_locale(default_locale)
+    LocalizationCatalog {
+        default_locale: norm.clone()
+        active_locale: norm
+        tables: pe_codec.SortedMap.new<LocaleTable>()
+    }
+}
+
+@deterministic
+pub fn LocalizationCatalog.set_active_locale(mut c: LocalizationCatalog, locale: str) {
+    c.active_locale = normalize_locale(locale)
+}
+
+@deterministic
+pub fn LocalizationCatalog.insert_table(mut c: LocalizationCatalog, move table: LocaleTable) {
+    let key = normalize_locale(table.locale)
+    let _ = c.tables.insert(move key, move table)
+}
+
+@deterministic
+pub fn LocalizationCatalog.insert_entry(mut c: LocalizationCatalog, locale: str, move entry: LocalizationEntry) {
+    let loc = normalize_locale(locale)
+    let tbl = match c.tables.remove(loc) {
+        .Some(existing) => move existing
+        .None => LocaleTable.new(loc)
+    }
+    tbl.insert(move entry)
+    let _ = c.tables.insert(move loc, move tbl)
+}
+
+@deterministic
+pub fn LocalizationCatalog.insert_string(mut c: LocalizationCatalog, locale: str, id: str, translation: str) {
+    c.insert_entry(locale, LocalizationEntry.simple(id, translation))
+}
+
+@deterministic
+pub fn LocalizationCatalog.insert_context_string(
+    mut c: LocalizationCatalog,
+    locale: str,
+    context: Option<str>,
+    id: str,
+    translation: str,
+) {
+    match context {
+        .Some(ctx) => c.insert_entry(locale, LocalizationEntry.with_context(ctx, id, translation))
+        .None => c.insert_entry(locale, LocalizationEntry.simple(id, translation))
+    }
+}
+
+@deterministic
+pub fn LocalizationCatalog.lookup_entry_in(
+    c: LocalizationCatalog,
+    locale: str,
+    context: Option<str>,
+    id: str,
+) -> Option<(str, LocalizationEntry)> {
+    let chain = locale_fallback_chain(locale, c.default_locale)
+    let key = localization_entry_key(context, id)
+    for i in 0u64..chain.len() {
+        let loc = chain[i]
+        if c.tables.get_view(loc) is .Some(tbl) {
+            if tbl.entries.get_view(key) is .Some(ent) {
+                if ent.translation.len() > 0u64 || !ent.plurals.is_empty() {
+                    return .Some((loc.clone(), ent.clone_entry()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn LocalizationCatalog.lookup_in(
+    c: LocalizationCatalog,
+    locale: str,
+    context: Option<str>,
+    id: str,
+) -> Option<str> {
+    match c.lookup_entry_in(locale, context, id) {
+        .Some((_, ent)) => {
+            if ent.translation.len() > 0u64 { .Some(ent.translation) }
+            else if !ent.plurals.is_empty() { .Some(ent.plurals[0u64].clone()) }
+            else { .None }
+        }
+        .None => .None
+    }
+}
+
+@deterministic
+pub fn LocalizationCatalog.lookup(c: LocalizationCatalog, id: str) -> Option<str> {
+    c.lookup_in(c.active_locale, .None, id)
+}
+
+@deterministic
+pub fn LocalizationCatalog.translate(c: LocalizationCatalog, id: str) -> str {
+    match c.lookup_in(c.active_locale, .None, id) {
+        .Some(t) => t
+        .None => id.clone()
+    }
+}
+
+@deterministic
+pub fn LocalizationCatalog.translate_ctx(c: LocalizationCatalog, context: str, id: str) -> str {
+    match c.lookup_in(c.active_locale, .Some(context.clone()), id) {
+        .Some(t) => t
+        .None => id.clone()
+    }
+}
+
+@deterministic
+pub fn LocalizationCatalog.translate_plural(
+    c: LocalizationCatalog,
+    context: Option<str>,
+    id: str,
+    plural_id: str,
+    count: i64,
+) -> str {
+    match c.lookup_entry_in(c.active_locale, context, id) {
+        .Some((resolved_loc, ent)) => {
+            if !ent.plurals.is_empty() {
+                let idx = gettext_plural_index(resolved_loc, count)
+                let chosen = if idx < ent.plurals.len() { idx } else { ent.plurals.len() - 1u64 }
+                return ent.plurals[chosen].clone()
+            }
+            if ent.translation.len() > 0u64 { return ent.translation }
+        }
+        .None => {}
+    }
+    if cldr_cardinal(c.active_locale, count) == .One { id.clone() } else { plural_id.clone() }
+}
+
+@deterministic
+pub fn LocalizationCatalog.format(
+    c: LocalizationCatalog,
+    id: str,
+    args: MessageArgs,
+) -> str fails { UiError } {
+    c.format_ctx(.None, id, args)?
+}
+
+@deterministic
+pub fn LocalizationCatalog.format_ctx(
+    c: LocalizationCatalog,
+    context: Option<str>,
+    id: str,
+    args: MessageArgs,
+) -> str fails { UiError } {
+    let (resolved_loc, pattern) = match c.lookup_entry_in(c.active_locale, context, id) {
+        .Some((loc, ent)) => (loc, ent.translation)
+        .None => (c.active_locale.clone(), id.clone())
+    }
+    format_icu(pattern, resolved_loc, args)?
+}
+
+// ============================================================================
+// GNU Gettext `.po` Parser & Emitter
+// ============================================================================
+
+priv fn po_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 92u8 { out.push_str("\\\\") }
+        else if c == 34u8 { out.push_str("\\\"") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn po_parse_quoted(raw: str) -> str fails { UiError } {
+    let trimmed = str_trim(raw)
+    let b: [u8] = trimmed
+    if b.len() < 2u64 || b[0u64] != 34u8 || b[b.len() - 1u64] != 34u8 {
+        fail UiError.Invalid("expected quoted string in .po file")
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 1u64
+    let end = b.len() - 1u64
+    while i < end {
+        let c = b[i]
+        if c == 92u8 {
+            if i + 1u64 >= end { fail UiError.Invalid("trailing backslash in .po string") }
+            let nxt = b[i + 1u64]
+            if nxt == 110u8 { out.push_byte(10u8) }       // \n
+            else if nxt == 114u8 { out.push_byte(13u8) }  // \r
+            else if nxt == 116u8 { out.push_byte(9u8) }   // \t
+            else if nxt == 34u8 { out.push_byte(34u8) }   // \"
+            else if nxt == 92u8 { out.push_byte(92u8) }   // \\
+            else if nxt == 97u8 { out.push_byte(7u8) }    // \a
+            else if nxt == 98u8 { out.push_byte(8u8) }    // \b
+            else if nxt == 102u8 { out.push_byte(12u8) }  // \f
+            else if nxt == 118u8 { out.push_byte(11u8) }  // \v
+            else { out.push_byte(nxt) }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Copy, Eq)
+priv enum PoField {
+    None
+    Ctx
+    Id
+    IdPlural
+    Str
+    StrPlural(u64)
+}
+
+priv fn po_flush_entry(
+    mut table: LocaleTable,
+    has_id: bool,
+    move ctx: Option<str>,
+    move id: str,
+    move plural_id: Option<str>,
+    move translation: str,
+    move plurals: Vec<str>,
+    move note: Option<str>,
+) {
+    if !has_id { return }
+    if id.len() == 0u64 && ctx is .None && plural_id is .None {
+        table.header = .Some(move translation)
+        return
+    }
+    let tr = if translation.len() > 0u64 {
+        move translation
+    } else if !plurals.is_empty() {
+        plurals[0u64].clone()
+    } else {
+        ""
+    }
+    table.insert(LocalizationEntry {
+        context: move ctx
+        id: move id
+        plural_id: move plural_id
+        translation: move tr
+        plurals
+        note: move note
+    })
+}
+
+/// Parses a GNU gettext `.po` document into a deterministic `LocaleTable`.
+/// Supports `msgctxt`, `msgid`, `msgid_plural`, `msgstr`, `msgstr[n]`, multiline quoted
+/// continuations, C escapes, and translator `#` comments.
+@deterministic
+pub fn parse_po(locale: str, text: str) -> LocaleTable fails { UiError } {
+    let table = LocaleTable.new(locale)
+    let lines = str_split_byte(text, 10u8)
+
+    let field: PoField = .None
+    let has_id = false
+    let cur_ctx: Option<str> = .None
+    let cur_id = ""
+    let cur_plural_id: Option<str> = .None
+    let cur_str = ""
+    let cur_plurals = Vec.new<str>()
+    let cur_note: Option<str> = .None
+
+    for li in 0u64..lines.len() {
+        let line = str_trim(lines[li])
+        if line.len() == 0u64 {
+            if has_id {
+                po_flush_entry(
+                    mut table,
+                    has_id,
+                    move cur_ctx,
+                    move cur_id,
+                    move cur_plural_id,
+                    move cur_str,
+                    move cur_plurals,
+                    move cur_note,
+                )
+                has_id = false
+                field = .None
+                cur_ctx = .None
+                cur_id = ""
+                cur_plural_id = .None
+                cur_str = ""
+                cur_plurals = Vec.new<str>()
+                cur_note = .None
+            }
+            continue
+        }
+        let lb: [u8] = line
+        if lb[0u64] == 35u8 { // '#' comment
+            if lb.len() >= 2u64 && lb[1u64] == 46u8 { // '#.' extracted comment
+                let comment_text = str_trim(line[2u64..line.len()].clone())
+                cur_note = match cur_note {
+                    .Some(prev) => .Some("${prev}\n${comment_text}")
+                    .None => .Some(comment_text)
+                }
+            }
+            continue
+        }
+        if lb[0u64] == 34u8 { // '"' multiline continuation
+            let chunk = po_parse_quoted(line)?
+            match field {
+                .Ctx => {
+                    let prev = match cur_ctx { .Some(s) => s, .None => "" }
+                    cur_ctx = .Some("${prev}${chunk}")
+                }
+                .Id => { cur_id.push(chunk) }
+                .IdPlural => {
+                    let prev = match cur_plural_id { .Some(s) => s, .None => "" }
+                    cur_plural_id = .Some("${prev}${chunk}")
+                }
+                .Str => { cur_str.push(chunk) }
+                .StrPlural(idx) => {
+                    let need = idx + 1u64
+                    if cur_plurals.len() < need {
+                        cur_plurals.reserve(need - cur_plurals.len())
+                        while cur_plurals.len() < need { cur_plurals.push("") }
+                    }
+                    cur_plurals[idx].push(chunk)
+                }
+                .None => fail UiError.Invalid("unexpected continuation string in .po")
+            }
+            continue
+        }
+
+        if str_strip_prefix(line, "msgctxt ") is .Some(rest) {
+            if has_id {
+                po_flush_entry(mut table, has_id, move cur_ctx, move cur_id, move cur_plural_id, move cur_str, move cur_plurals, move cur_note)
+                has_id = false
+                cur_id = ""
+                cur_plural_id = .None
+                cur_str = ""
+                cur_plurals = Vec.new<str>()
+                cur_note = .None
+            }
+            cur_ctx = .Some(po_parse_quoted(rest)?)
+            field = .Ctx
+        } else if str_strip_prefix(line, "msgid_plural ") is .Some(rest) {
+            cur_plural_id = .Some(po_parse_quoted(rest)?)
+            field = .IdPlural
+        } else if str_strip_prefix(line, "msgid ") is .Some(rest) {
+            if has_id {
+                po_flush_entry(mut table, has_id, move cur_ctx, move cur_id, move cur_plural_id, move cur_str, move cur_plurals, move cur_note)
+                cur_ctx = .None
+                cur_plural_id = .None
+                cur_str = ""
+                cur_plurals = Vec.new<str>()
+                cur_note = .None
+            }
+            has_id = true
+            cur_id = po_parse_quoted(rest)?
+            field = .Id
+        } else if str_strip_prefix(line, "msgstr[") is .Some(rest) {
+            let .Some((idx_s, after)) = str_split_once_byte(rest, 93u8) else {
+                fail UiError.Invalid("malformed msgstr[n] in .po")
+            }
+            let .Some(idx) = parse_u64_strict(idx_s) else {
+                fail UiError.Invalid("invalid plural index in msgstr[n]")
+            }
+            if idx >= 16u64 {
+                fail UiError.LimitExceeded("msgstr plural index exceeds 15")
+            }
+            let val = po_parse_quoted(after)?
+            let need = idx + 1u64
+            if cur_plurals.len() < need {
+                cur_plurals.reserve(need - cur_plurals.len())
+                while cur_plurals.len() < need { cur_plurals.push("") }
+            }
+            cur_plurals[idx] = val
+            field = .StrPlural(idx)
+        } else if str_strip_prefix(line, "msgstr ") is .Some(rest) {
+            cur_str = po_parse_quoted(rest)?
+            field = .Str
+        } else {
+            fail UiError.Invalid("unrecognized .po directive: ${line}")
+        }
+    }
+
+    if has_id {
+        po_flush_entry(mut table, has_id, move cur_ctx, move cur_id, move cur_plural_id, move cur_str, move cur_plurals, move cur_note)
+    }
+    table
+}
+
+priv fn emit_po_field(mut out: std.bytes.Bytes, prefix: str, value: str) {
+    out.push_str(prefix)
+    if str_contains(value, "\n") && !str_ends_with(value, "\n") {
+        out.push_str("\"\"\n")
+        let parts = str_split_byte(value, 10u8)
+        for i in 0u64..parts.len() {
+            out.push_byte(34u8)
+            out.push_str(po_escape(parts[i]))
+            if i + 1u64 < parts.len() { out.push_str("\\n") }
+            out.push_str("\"\n")
+        }
+    } else {
+        out.push_byte(34u8)
+        out.push_str(po_escape(value))
+        out.push_str("\"\n")
+    }
+}
+
+/// Emits a `LocaleTable` as a canonical GNU gettext `.po` document.
+@deterministic
+pub fn emit_po(table: LocaleTable) -> str {
+    let out = std.bytes.Bytes.with_capacity(table.entries.len() * 64u64 + 64u64)
+    if table.header is .Some(hdr) {
+        out.push_str("msgid \"\"\n")
+        emit_po_field(mut out, "msgstr ", hdr)
+        out.push_byte(10u8)
+    }
+    for i in 0u64..table.entries.len() {
+        let .Some(e) = table.entries.val_at_view(i) else { continue }
+        if i > 0u64 { out.push_byte(10u8) }
+        if e.note is .Some(note) {
+            let nlines = str_split_byte(note, 10u8)
+            for ni in 0u64..nlines.len() {
+                out.push_str("#. ")
+                out.push_str(nlines[ni])
+                out.push_byte(10u8)
+            }
+        }
+        if e.context is .Some(ctx) {
+            emit_po_field(mut out, "msgctxt ", ctx)
+        }
+        emit_po_field(mut out, "msgid ", e.id)
+        if e.plural_id is .Some(pid) {
+            emit_po_field(mut out, "msgid_plural ", pid)
+            for pi in 0u64..e.plurals.len() {
+                emit_po_field(mut out, "msgstr[${fmt_u64(pi)}] ", e.plurals[pi])
+            }
+        } else {
+            emit_po_field(mut out, "msgstr ", e.translation)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// XLIFF 1.2 & 2.0 Parser & Emitter
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum XliffVersion {
+    V12
+    V20
+}
+
+priv fn loc_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 8u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+@deterministic
+pub fn xml_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else if c == 34u8 { out.push_str("&quot;") }
+        else if c == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@deterministic
+pub fn xml_unescape(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 38u8 { // '&'
+            if str_find_byte_from(s, i + 1u64, 59u8) is .Some(semi) && semi - i <= 12u64 {
+                let ent = s[(i + 1u64)..semi].clone()
+                if ent == "amp" { out.push_byte(38u8); i = semi + 1u64; continue }
+                if ent == "lt" { out.push_byte(60u8); i = semi + 1u64; continue }
+                if ent == "gt" { out.push_byte(62u8); i = semi + 1u64; continue }
+                if ent == "quot" { out.push_byte(34u8); i = semi + 1u64; continue }
+                if ent == "apos" { out.push_byte(39u8); i = semi + 1u64; continue }
+                if str_starts_with(ent, "#x") || str_starts_with(ent, "#X") {
+                    if parse_hex_u32(ent[2u64..ent.len()].clone()) is .Some(cp) {
+                        loc_push_utf8_cp(mut out, cp)
+                        i = semi + 1u64
+                        continue
+                    }
+                } else if str_starts_with(ent, "#") {
+                    if parse_u64_strict(ent[1u64..ent.len()].clone()) is .Some(cp64) {
+                        if cp64 <= 0x10ffffu64 {
+                            loc_push_utf8_cp(mut out, cp64.to_u32())
+                            i = semi + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts an XML attribute value `attr="value"` or `attr='value'` from an opening tag header.
+priv fn xml_tag_attr(tag_header: str, attr: str) -> Option<str> {
+    let b: [u8] = tag_header
+    let n = b.len()
+    let needle = "${attr}="
+    let search_from: u64 = 0u64
+    while search_from < n {
+        let .Some(hit) = str_find_from(tag_header, search_from, needle) else { return .None }
+        if hit > 0u64 && !std.text.is_ascii_space(b[hit - 1u64]) {
+            search_from = hit + 1u64
+            continue
+        }
+        let qpos = hit + needle.len()
+        if qpos >= n { return .None }
+        let quote = b[qpos]
+        if quote != 34u8 && quote != 39u8 { return .None }
+        let .Some(end_q) = str_find_byte_from(tag_header, qpos + 1u64, quote) else { return .None }
+        return .Some(xml_unescape(tag_header[(qpos + 1u64)..end_q].clone()))
+    }
+    .None
+}
+
+/// Finds inner text of the first `<tag ...>INNER</tag>` inside `xml[from..end]`.
+priv fn xml_extract_element(xml: str, tag: str, from: u64, end: u64) -> Option<str> {
+    let open_pat = "<${tag}"
+    let close_pat = "</${tag}>"
+    let b: [u8] = xml
+    let cur = from
+    while cur < end {
+        let .Some(start) = str_find_from(xml, cur, open_pat) else { return .None }
+        if start >= end { return .None }
+        let after = start + open_pat.len()
+        if after < end && b[after] != 62u8 && b[after] != 47u8 && !std.text.is_ascii_space(b[after]) {
+            cur = after
+            continue
+        }
+        let .Some(gt) = str_find_byte_from(xml, after, 62u8) else { return .None }
+        if gt >= end { return .None }
+        if gt > start && b[gt - 1u64] == 47u8 { return .Some("") } // self-closing
+        let .Some(close) = str_find_from(xml, gt + 1u64, close_pat) else { return .None }
+        if close > end { return .None }
+        return .Some(xml_unescape(xml[(gt + 1u64)..close].clone()))
+    }
+    .None
+}
+
+/// Parses an XLIFF 1.2 (`<trans-unit>`) or XLIFF 2.0 (`<unit>`) document into a `LocaleTable`.
+@deterministic
+pub fn parse_xliff(xml: str) -> LocaleTable fails { UiError } {
+    let .Some(xliff_start) = str_find_from(xml, 0u64, "<xliff") else {
+        fail UiError.Invalid("missing <xliff> root element")
+    }
+    let .Some(xliff_gt) = str_find_byte_from(xml, xliff_start, 62u8) else {
+        fail UiError.Invalid("unclosed <xliff> opening tag")
+    }
+    let root_hdr = xml[xliff_start..xliff_gt].clone()
+    let ver_str = match xml_tag_attr(root_hdr, "version") {
+        .Some(v) => v
+        .None => "1.2"
+    }
+    let is_v2 = str_starts_with(ver_str, "2")
+
+    let target_locale = match xml_tag_attr(root_hdr, "trgLang") {
+        .Some(l) => l
+        .None => {
+            match str_find_from(xml, xliff_gt, "<file") {
+                .Some(fs) => match str_find_byte_from(xml, fs, 62u8) {
+                    .Some(fgt) => {
+                        let fhdr = xml[fs..fgt].clone()
+                        match xml_tag_attr(fhdr, "target-language") {
+                            .Some(tl) => tl
+                            .None => match xml_tag_attr(fhdr, "source-language") {
+                                .Some(sl) => sl
+                                .None => "en"
+                            }
+                        }
+                    }
+                    .None => "en"
+                }
+                .None => match xml_tag_attr(root_hdr, "srcLang") {
+                    .Some(sl) => sl
+                    .None => "en"
+                }
+            }
+        }
+    }
+
+    let table = LocaleTable.new(target_locale)
+    let unit_tag = if is_v2 { "unit" } else { "trans-unit" }
+    let open_pat = "<${unit_tag}"
+    let close_pat = "</${unit_tag}>"
+    let b: [u8] = xml
+    let n = b.len()
+    let cur = xliff_gt + 1u64
+
+    while cur < n {
+        let .Some(u_start) = str_find_from(xml, cur, open_pat) else { break }
+        let after = u_start + open_pat.len()
+        if after < n && b[after] != 62u8 && !std.text.is_ascii_space(b[after]) {
+            cur = after
+            continue
+        }
+        let .Some(u_gt) = str_find_byte_from(xml, after, 62u8) else {
+            fail UiError.Invalid("unclosed <${unit_tag}> tag")
+        }
+        let .Some(u_close) = str_find_from(xml, u_gt + 1u64, close_pat) else {
+            fail UiError.Invalid("missing </${unit_tag}> closing tag")
+        }
+        let u_hdr = xml[u_start..u_gt].clone()
+        let unit_id = match xml_tag_attr(u_hdr, "id") {
+            .Some(v) => v
+            .None => fail UiError.Invalid("<${unit_tag}> missing id attribute")
+        }
+        let ctx = xml_tag_attr(u_hdr, "resname")
+        let source_txt = match xml_extract_element(xml, "source", u_gt + 1u64, u_close) {
+            .Some(s) => s
+            .None => ""
+        }
+        let target_txt = match xml_extract_element(xml, "target", u_gt + 1u64, u_close) {
+            .Some(t) => t
+            .None => source_txt.clone()
+        }
+        let note_txt = xml_extract_element(xml, "note", u_gt + 1u64, u_close)
+
+        let entry_id = if unit_id.len() > 0u64 { unit_id } else { source_txt }
+        table.insert(LocalizationEntry {
+            context: ctx
+            id: entry_id
+            plural_id: .None
+            translation: target_txt
+            plurals: Vec.new<str>()
+            note: note_txt
+        })
+        cur = u_close + close_pat.len()
+    }
+    table
+}
+
+/// Emits a `LocaleTable` as canonical XLIFF 1.2 or XLIFF 2.0 XML with full entity escaping.
+@deterministic
+pub fn emit_xliff(table: LocaleTable, source_locale: str, version: XliffVersion) -> str {
+    let src_loc = normalize_locale(source_locale)
+    let trg_loc = if table.locale.len() > 0u64 { table.locale.clone() } else { src_loc.clone() }
+    let out = std.bytes.Bytes.with_capacity(table.entries.len() * 128u64 + 256u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+
+    match version {
+        .V12 => {
+            out.push_str("<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n")
+            out.push_str("  <file original=\"strings\" datatype=\"plaintext\" source-language=\"")
+            out.push_str(xml_escape(src_loc))
+            out.push_str("\" target-language=\"")
+            out.push_str(xml_escape(trg_loc))
+            out.push_str("\">\n    <body>\n")
+            for i in 0u64..table.entries.len() {
+                let .Some(e) = table.entries.val_at_view(i) else { continue }
+                out.push_str("      <trans-unit id=\"")
+                out.push_str(xml_escape(e.id))
+                out.push_byte(34u8)
+                if e.context is .Some(ctx) {
+                    out.push_str(" resname=\"")
+                    out.push_str(xml_escape(ctx))
+                    out.push_byte(34u8)
+                }
+                out.push_str(">\n        <source>")
+                out.push_str(xml_escape(e.id))
+                out.push_str("</source>\n        <target>")
+                out.push_str(xml_escape(e.translation))
+                out.push_str("</target>\n")
+                if e.note is .Some(note) {
+                    out.push_str("        <note>")
+                    out.push_str(xml_escape(note))
+                    out.push_str("</note>\n")
+                }
+                out.push_str("      </trans-unit>\n")
+            }
+            out.push_str("    </body>\n  </file>\n</xliff>\n")
+        }
+        .V20 => {
+            out.push_str("<xliff version=\"2.0\" xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" srcLang=\"")
+            out.push_str(xml_escape(src_loc))
+            out.push_str("\" trgLang=\"")
+            out.push_str(xml_escape(trg_loc))
+            out.push_str("\">\n  <file id=\"strings\">\n")
+            for i in 0u64..table.entries.len() {
+                let .Some(e) = table.entries.val_at_view(i) else { continue }
+                out.push_str("    <unit id=\"")
+                out.push_str(xml_escape(e.id))
+                out.push_byte(34u8)
+                if e.context is .Some(ctx) {
+                    out.push_str(" resname=\"")
+                    out.push_str(xml_escape(ctx))
+                    out.push_byte(34u8)
+                }
+                out.push_str(">\n")
+                if e.note is .Some(note) {
+                    out.push_str("      <notes><note>")
+                    out.push_str(xml_escape(note))
+                    out.push_str("</note></notes>\n")
+                }
+                out.push_str("      <segment>\n        <source>")
+                out.push_str(xml_escape(e.id))
+                out.push_str("</source>\n        <target>")
+                out.push_str(xml_escape(e.translation))
+                out.push_str("</target>\n      </segment>\n    </unit>\n")
+            }
+            out.push_str("  </file>\n</xliff>\n")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

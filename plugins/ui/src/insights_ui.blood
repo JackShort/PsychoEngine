@@ -1,0 +1,877 @@
+/// Live Insights Profiler UI Model & Panel:
+/// - Opt-in (`enabled: bool`, default `false` -> O(1) dormant, 0 heap allocations when off)
+/// - Fixed-capacity ring buffer capturing per-frame CPU/render/GPU timings, draw calls,
+///   heap allocations, and scoped `FlameSpan` trees
+/// - Rolling statistics (`avg`, `p50`, `p95`, `p99`, `max`), hitch/budget-spike detector,
+///   and top-N allocation hotspot aggregator
+/// - Chrome/Perfetto Trace Event Format JSON export (`export_trace_json`) & lossless import (`import_trace_json`)
+/// - Structured UI panel model (`InsightsPanelModel`), JSON layout (`build_insights_panel_json`),
+///   and retained `interface.Piece` widget tree (`build_insights_panel_piece`).
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_ui
+
+// ============================================================================
+// Profiler Frame & Flamegraph Data Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct FlameSpan {
+    pub name: str
+    pub category: str
+    pub depth: u16
+    pub start_us: u64
+    pub duration_us: u64
+    pub alloc_count: u32
+    pub alloc_bytes: u64
+}
+
+pub fn FlameSpan.new(
+    name: str,
+    category: str,
+    depth: u16,
+    start_us: u64,
+    duration_us: u64,
+) -> FlameSpan {
+    FlameSpan {
+        name: name.clone()
+        category: category.clone()
+        depth
+        start_us
+        duration_us
+        alloc_count: 0u32
+        alloc_bytes: 0u64
+    }
+}
+
+pub fn FlameSpan.with_allocs(
+    name: str,
+    category: str,
+    depth: u16,
+    start_us: u64,
+    duration_us: u64,
+    alloc_count: u32,
+    alloc_bytes: u64,
+) -> FlameSpan {
+    FlameSpan {
+        name: name.clone()
+        category: category.clone()
+        depth
+        start_us
+        duration_us
+        alloc_count
+        alloc_bytes
+    }
+}
+
+@derive(Eq, Show)
+pub struct InsightsFrame {
+    pub tick: u64
+    pub cpu_tick_ms: f32
+    pub render_prepare_ms: f32
+    pub gpu_ms: f32
+    pub draw_calls: u32
+    pub heap_allocs: u32
+    pub heap_bytes: u64
+    pub spans: Vec<FlameSpan>
+}
+
+pub fn InsightsFrame.new(
+    tick: u64,
+    cpu_tick_ms: f32,
+    render_prepare_ms: f32,
+    gpu_ms: f32,
+    draw_calls: u32,
+    heap_allocs: u32,
+    heap_bytes: u64,
+) -> InsightsFrame {
+    InsightsFrame {
+        tick
+        cpu_tick_ms
+        render_prepare_ms
+        gpu_ms
+        draw_calls
+        heap_allocs
+        heap_bytes
+        spans: Vec.new<FlameSpan>()
+    }
+}
+
+@deterministic
+pub fn InsightsFrame.cpu_total_ms(f: InsightsFrame) -> f32 {
+    f.cpu_tick_ms + f.render_prepare_ms
+}
+
+/// Effective frame time accounting for CPU/GPU pipeline overlap (`max(cpu_total, gpu)`).
+@deterministic
+pub fn InsightsFrame.frame_time_ms(f: InsightsFrame) -> f32 {
+    interface.f32_max(f.cpu_tick_ms + f.render_prepare_ms, f.gpu_ms)
+}
+
+/// Rolling frame-time statistics over the active ring buffer (40 bytes < 104 B).
+@derive(Copy, Eq, Show)
+pub struct RollingStats {
+    pub sample_count: u64
+    pub avg_ms: f32
+    pub p50_ms: f32
+    pub p95_ms: f32
+    pub p99_ms: f32
+    pub max_ms: f32
+    pub hitch_count: u64
+    pub avg_draw_calls: f32
+}
+
+pub fn RollingStats.empty() -> RollingStats {
+    RollingStats {
+        sample_count: 0u64
+        avg_ms: 0.0f32
+        p50_ms: 0.0f32
+        p95_ms: 0.0f32
+        p99_ms: 0.0f32
+        max_ms: 0.0f32
+        hitch_count: 0u64
+        avg_draw_calls: 0.0f32
+    }
+}
+
+@derive(Eq, Show)
+pub struct HitchEvent {
+    pub tick: u64
+    pub frame_ms: f32
+    pub budget_ms: f32
+    pub over_budget_ms: f32
+    pub culprit_stage: str
+    pub top_span: str
+}
+
+@derive(Eq, Show)
+pub struct AllocHotspot {
+    pub category: str
+    pub total_allocs: u64
+    pub total_bytes: u64
+    pub frame_hits: u64
+    pub peak_bytes: u64
+}
+
+/// Single normalized bar in the Insights frame-time bar chart (28 bytes < 104 B).
+@derive(Copy, Eq, Show)
+pub struct FrameBarModel {
+    pub tick: u64
+    pub total_ms: f32
+    pub cpu_ms: f32
+    pub gpu_ms: f32
+    pub height_norm: f32
+    pub is_hitch: bool
+}
+
+@derive(Eq, Show)
+pub struct FlameRowModel {
+    pub depth: u16
+    pub name: str
+    pub category: str
+    pub start_norm: f32
+    pub width_norm: f32
+    pub duration_us: u64
+}
+
+@derive(Eq, Show)
+pub struct InsightsPanelModel {
+    pub enabled: bool
+    pub budget_ms: f32
+    pub stats: RollingStats
+    pub bars: Vec<FrameBarModel>
+    pub flame_rows: Vec<FlameRowModel>
+    pub hotspots: Vec<AllocHotspot>
+    pub hitches: Vec<HitchEvent>
+}
+
+// ============================================================================
+// Opt-In Ring-Buffer Profiler (`InsightsProfiler`)
+// ============================================================================
+
+/// Opt-in ring-buffer frame profiler. Defaults to `enabled: false` with an empty `frames`
+/// `Vec` so dormant profiling incurs **0 heap allocations and O(1) CPU**.
+@derive(Eq, Show)
+pub struct InsightsProfiler {
+    pub enabled: bool
+    pub capacity: u64
+    pub budget_ms: f32
+    pub frames: Vec<InsightsFrame>
+    pub write_head: u64
+    pub total_recorded: u64
+}
+
+pub fn InsightsProfiler.new() -> InsightsProfiler {
+    InsightsProfiler {
+        enabled: false
+        capacity: 240u64
+        budget_ms: 16.666666f32
+        frames: Vec.new<InsightsFrame>()
+        write_head: 0u64
+        total_recorded: 0u64
+    }
+}
+
+pub fn InsightsProfiler.with_config(enabled: bool, capacity: u64, budget_ms: f32) -> InsightsProfiler {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    let bud = if budget_ms > 0.0f32 && std.f32.is_finite(budget_ms) { budget_ms } else { 16.666666f32 }
+    InsightsProfiler {
+        enabled
+        capacity: cap
+        budget_ms: bud
+        frames: Vec.new<InsightsFrame>()
+        write_head: 0u64
+        total_recorded: 0u64
+    }
+}
+
+@deterministic
+pub fn InsightsProfiler.set_enabled(mut p: InsightsProfiler, enabled: bool) {
+    p.enabled = enabled
+}
+
+@deterministic
+pub fn InsightsProfiler.clear(mut p: InsightsProfiler) {
+    p.frames.clear()
+    p.write_head = 0u64
+    p.total_recorded = 0u64
+}
+
+pub fn InsightsProfiler.len(p: InsightsProfiler) -> u64 { p.frames.len() }
+
+/// Records one complete `InsightsFrame` into the ring buffer.
+/// **Strictly O(1) no-op with 0 heap allocations when `p.enabled == false`.**
+@deterministic
+pub fn InsightsProfiler.record_frame(mut p: InsightsProfiler, move frame: InsightsFrame) -> bool {
+    if !p.enabled { return false }
+    if p.frames.len() < p.capacity {
+        p.frames.push(move frame)
+    } else {
+        p.frames[p.write_head] = move frame
+        p.write_head = (p.write_head + 1u64) % p.capacity
+    }
+    p.total_recorded += 1u64
+    true
+}
+
+/// Zero-allocation dormant fast path: returns immediately when `!p.enabled` without
+/// even building an `InsightsFrame` or span buffer.
+@deterministic
+pub fn InsightsProfiler.record_metrics(
+    mut p: InsightsProfiler,
+    tick: u64,
+    cpu_tick_ms: f32,
+    render_prepare_ms: f32,
+    gpu_ms: f32,
+    draw_calls: u32,
+    heap_allocs: u32,
+    heap_bytes: u64,
+) -> bool {
+    if !p.enabled { return false }
+    p.record_frame(InsightsFrame.new(
+        tick,
+        cpu_tick_ms,
+        render_prepare_ms,
+        gpu_ms,
+        draw_calls,
+        heap_allocs,
+        heap_bytes,
+    ))
+}
+
+/// Returns physical indices of stored frames in chronological (oldest -> newest) order.
+@deterministic
+pub fn InsightsProfiler.chronological_indices(p: InsightsProfiler) -> Vec<u64> {
+    let n = p.frames.len()
+    let out = Vec.with_capacity<u64>(n)
+    if n == 0u64 { return out }
+    if n < p.capacity || p.write_head == 0u64 {
+        for i in 0u64..n { out.push(i) }
+    } else {
+        for i in p.write_head..n { out.push(i) }
+        for i in 0u64..p.write_head { out.push(i) }
+    }
+    out
+}
+
+@deterministic
+priv fn percentile_sorted(sorted: [f32], pct: f64) -> f32 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0f32 }
+    if n == 1u64 { return sorted[0u64] }
+    let pos = interface.f64_clamp(pct, 0.0, 1.0) * (n - 1u64).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+    let frac = (pos - lo.to_f64()).to_f32()
+    sorted[lo] * (1.0f32 - frac) + sorted[hi] * frac
+}
+
+/// Computes rolling `avg`, `p50`, `p95`, `p99`, `max`, hitch count, and average draw calls.
+@deterministic
+pub fn InsightsProfiler.compute_stats(p: InsightsProfiler) -> RollingStats {
+    let n = p.frames.len()
+    if !p.enabled || n == 0u64 {
+        return RollingStats.empty()
+    }
+    let times = Vec.with_capacity<f32>(n)
+    let sum_ms: f64 = 0.0
+    let sum_dc: u64 = 0u64
+    let hitches: u64 = 0u64
+    let max_ms: f32 = 0.0f32
+
+    for i in 0u64..n {
+        let f = p.frames[i]
+        let ft = f.frame_time_ms()
+        times.push(ft)
+        sum_ms = sum_ms + ft.to_f64()
+        sum_dc += f.draw_calls.to_u64()
+        if ft > p.budget_ms { hitches += 1u64 }
+        if ft > max_ms { max_ms = ft }
+    }
+
+    times.sort_by(|a: f32, b: f32| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+
+    let view_t = times.view_of()
+    RollingStats {
+        sample_count: n
+        avg_ms: (sum_ms / n.to_f64()).to_f32()
+        p50_ms: percentile_sorted(view_t, 0.50)
+        p95_ms: percentile_sorted(view_t, 0.95)
+        p99_ms: percentile_sorted(view_t, 0.99)
+        max_ms
+        hitch_count: hitches
+        avg_draw_calls: (sum_dc.to_f64() / n.to_f64()).to_f32()
+    }
+}
+
+/// Detects all frames exceeding `p.budget_ms` in chronological order, identifying culprit stage & top span.
+@deterministic
+pub fn InsightsProfiler.detect_hitches(p: InsightsProfiler) -> Vec<HitchEvent> {
+    let out = Vec.new<HitchEvent>()
+    if !p.enabled || p.frames.is_empty() { return out }
+    let order = p.chronological_indices()
+    for oi in 0u64..order.len() {
+        let f = p.frames[order[oi]]
+        let ft = f.frame_time_ms()
+        if ft <= p.budget_ms { continue }
+        let culprit = if f.gpu_ms >= f.cpu_tick_ms + f.render_prepare_ms {
+            "gpu"
+        } else if f.cpu_tick_ms >= f.render_prepare_ms {
+            "cpu_tick"
+        } else {
+            "render_prepare"
+        }
+        let best_span = ""
+        let best_dur: u64 = 0u64
+        for si in 0u64..f.spans.len() {
+            if f.spans[si].duration_us >= best_dur {
+                best_dur = f.spans[si].duration_us
+                best_span = f.spans[si].name.clone()
+            }
+        }
+        out.push(HitchEvent {
+            tick: f.tick
+            frame_ms: ft
+            budget_ms: p.budget_ms
+            over_budget_ms: ft - p.budget_ms
+            culprit_stage: culprit
+            top_span: move best_span
+        })
+    }
+    out
+}
+
+/// Aggregates allocation counts and bytes by span category across all buffered frames,
+/// returning the top `top_n` hotspots sorted descending by `(total_bytes, total_allocs)`.
+@deterministic
+pub fn InsightsProfiler.top_alloc_hotspots(p: InsightsProfiler, top_n: u64) -> Vec<AllocHotspot> {
+    let acc = Vec.new<AllocHotspot>()
+    if !p.enabled || p.frames.is_empty() || top_n == 0u64 { return acc }
+
+    for fi in 0u64..p.frames.len() {
+        let f = p.frames[fi]
+        let span_alloc_total: u64 = 0u64
+        let span_bytes_total: u64 = 0u64
+        for si in 0u64..f.spans.len() {
+            let sp = f.spans[si]
+            if sp.alloc_count == 0u32 && sp.alloc_bytes == 0u64 { continue }
+            span_alloc_total += sp.alloc_count.to_u64()
+            span_bytes_total += sp.alloc_bytes
+            let cat = if sp.category.len() > 0u64 { sp.category } else { sp.name }
+            let idx_opt: Option<u64> = .None
+            for ai in 0u64..acc.len() {
+                if acc[ai].category == cat { idx_opt = .Some(ai); break }
+            }
+            match idx_opt {
+                .Some(ai) => {
+                    acc[ai].total_allocs += sp.alloc_count.to_u64()
+                    acc[ai].total_bytes += sp.alloc_bytes
+                    acc[ai].frame_hits += 1u64
+                    if sp.alloc_bytes > acc[ai].peak_bytes { acc[ai].peak_bytes = sp.alloc_bytes }
+                }
+                .None => {
+                    acc.push(AllocHotspot {
+                        category: cat.clone()
+                        total_allocs: sp.alloc_count.to_u64()
+                        total_bytes: sp.alloc_bytes
+                        frame_hits: 1u64
+                        peak_bytes: sp.alloc_bytes
+                    })
+                }
+            }
+        }
+        // Any remaining frame-level heap allocations not attributed to a span
+        let rem_allocs = if f.heap_allocs.to_u64() > span_alloc_total { f.heap_allocs.to_u64() - span_alloc_total } else { 0u64 }
+        let rem_bytes = if f.heap_bytes > span_bytes_total { f.heap_bytes - span_bytes_total } else { 0u64 }
+        if rem_allocs > 0u64 || rem_bytes > 0u64 {
+            let idx_opt: Option<u64> = .None
+            for ai in 0u64..acc.len() {
+                if acc[ai].category == "unattributed" { idx_opt = .Some(ai); break }
+            }
+            match idx_opt {
+                .Some(ai) => {
+                    acc[ai].total_allocs += rem_allocs
+                    acc[ai].total_bytes += rem_bytes
+                    acc[ai].frame_hits += 1u64
+                    if rem_bytes > acc[ai].peak_bytes { acc[ai].peak_bytes = rem_bytes }
+                }
+                .None => {
+                    acc.push(AllocHotspot {
+                        category: "unattributed"
+                        total_allocs: rem_allocs
+                        total_bytes: rem_bytes
+                        frame_hits: 1u64
+                        peak_bytes: rem_bytes
+                    })
+                }
+            }
+        }
+    }
+
+    acc.sort_by(|a: AllocHotspot, b: AllocHotspot| -> std.Ordering {
+        if a.total_bytes > b.total_bytes { .Less }
+        else if a.total_bytes < b.total_bytes { .Greater }
+        else if a.total_allocs > b.total_allocs { .Less }
+        else if a.total_allocs < b.total_allocs { .Greater }
+        else { pe_codec.cmp_str_bytes(a.category, b.category) }
+    })
+
+    while acc.len() > top_n {
+        match try acc.pop() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    acc
+}
+
+// ============================================================================
+// Chrome / Perfetto Trace Event JSON Export & Import
+// ============================================================================
+
+/// Exports buffered frames and `FlameSpan`s as Chrome / Perfetto Trace Event JSON (`"ph": "X"`).
+@deterministic
+pub fn export_trace_json(p: InsightsProfiler) -> str {
+    let order = p.chronological_indices()
+    let events = Vec.new<std.json.Value>()
+    let cursor_us: u64 = 0u64
+
+    for oi in 0u64..order.len() {
+        let f = p.frames[order[oi]]
+        let frame_dur_us = (f.frame_time_ms().to_f64() * 1000.0).to_u64()
+        let span_max_end: u64 = frame_dur_us
+        for si in 0u64..f.spans.len() {
+            let end_u = f.spans[si].start_us + f.spans[si].duration_us
+            if end_u > span_max_end { span_max_end = end_u }
+        }
+
+        // Frame summary event (`cat: "frame"`, `tid: 1`)
+        let fargs = std.json.object()
+        fargs.push("tick", interface.j_u64(f.tick))
+        fargs.push("cpuTickMs", interface.j_f32(f.cpu_tick_ms))
+        fargs.push("renderPrepareMs", interface.j_f32(f.render_prepare_ms))
+        fargs.push("gpuMs", interface.j_f32(f.gpu_ms))
+        fargs.push("drawCalls", interface.j_u64(f.draw_calls.to_u64()))
+        fargs.push("heapAllocs", interface.j_u64(f.heap_allocs.to_u64()))
+        fargs.push("heapBytes", interface.j_u64(f.heap_bytes))
+
+        let fev = std.json.object()
+        fev.push("name", interface.j_str("frame"))
+        fev.push("cat", interface.j_str("frame"))
+        fev.push("ph", interface.j_str("X"))
+        fev.push("ts", interface.j_u64(cursor_us))
+        fev.push("dur", interface.j_u64(frame_dur_us))
+        fev.push("pid", interface.j_u64(1u64))
+        fev.push("tid", interface.j_u64(1u64))
+        fev.push("args", fargs.finish())
+        events.push(fev.finish())
+
+        // Scoped flame spans (`tid: depth + 2`)
+        for si in 0u64..f.spans.len() {
+            let sp = f.spans[si]
+            let sargs = std.json.object()
+            sargs.push("tick", interface.j_u64(f.tick))
+            sargs.push("depth", interface.j_u64(sp.depth.to_u64()))
+            sargs.push("relStartUs", interface.j_u64(sp.start_us))
+            sargs.push("allocCount", interface.j_u64(sp.alloc_count.to_u64()))
+            sargs.push("allocBytes", interface.j_u64(sp.alloc_bytes))
+
+            let sev = std.json.object()
+            sev.push("name", interface.j_str(sp.name))
+            sev.push("cat", interface.j_str(sp.category))
+            sev.push("ph", interface.j_str("X"))
+            sev.push("ts", interface.j_u64(cursor_us + sp.start_us))
+            sev.push("dur", interface.j_u64(sp.duration_us))
+            sev.push("pid", interface.j_u64(1u64))
+            sev.push("tid", interface.j_u64(sp.depth.to_u64() + 2u64))
+            sev.push("args", sargs.finish())
+            events.push(sev.finish())
+        }
+
+        cursor_us += if span_max_end > 0u64 { span_max_end } else { 16_667u64 }
+    }
+
+    let meta = std.json.object()
+    meta.push("engine", interface.j_str("PsychoEngine"))
+    meta.push("budgetMs", interface.j_f32(p.budget_ms))
+    meta.push("capacity", interface.j_u64(p.capacity))
+    meta.push("frameCount", interface.j_u64(order.len()))
+
+    let root = std.json.object()
+    root.push("displayTimeUnit", interface.j_str("ms"))
+    root.push("otherData", meta.finish())
+    root.push("traceEvents", interface.j_list(events))
+    root.finish().encode()
+}
+
+/// Imports Chrome / Perfetto Trace Event JSON back into an enabled `InsightsProfiler`.
+@deterministic
+pub fn import_trace_json(raw: str) -> InsightsProfiler fails { pe_plugin.PluginError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid Chrome trace JSON" }
+    }
+
+    let budget_ms = 16.666666f32
+    let capacity = 240u64
+    let events_val = match root {
+        .List { .. } => root.clone()
+        .Object { .. } => {
+            if root.get_view("otherData") is .Some(od) {
+                if od.get_view("budgetMs") is .Some(bv) {
+                    if bv.as_f64() is .Some(b) { budget_ms = b.to_f32() }
+                }
+                if od.get_view("capacity") is .Some(cv) {
+                    if cv.as_u64() is .Some(c) && c > 0u64 { capacity = c }
+                }
+            }
+            match root.get_view("traceEvents") {
+                .Some(ev) => ev.to_owned()
+                .None => fail pe_plugin.PluginError.ValidationFailed { reason: "trace JSON missing traceEvents array" }
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "trace JSON must be object or array" }
+    }
+
+    let .List { items } = events_val else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "traceEvents must be a JSON array" }
+    }
+
+    let frames = Vec.new<InsightsFrame>()
+    // First pass: collect frame events; second pass (or inline when ordered): attach spans by tick.
+    for i in 0u64..items.len() {
+        let ev = items.get(i)
+        let cat = interface.j_get_str(ev, "cat") ?? ""
+        let name = interface.j_get_str(ev, "name") ?? ""
+        let args = interface.j_get(ev, "args")
+        let tick = interface.j_get_u64(args, "tick") ?? frames.len()
+
+        if cat == "frame" && name == "frame" {
+            let cpu_ms = (interface.j_get_f64(args, "cpuTickMs") ?? 0.0).to_f32()
+            let prep_ms = (interface.j_get_f64(args, "renderPrepareMs") ?? 0.0).to_f32()
+            let gpu_ms = (interface.j_get_f64(args, "gpuMs") ?? 0.0).to_f32()
+            let draw_calls = (interface.j_get_u64(args, "drawCalls") ?? 0u64).to_u32()
+            let heap_allocs = (interface.j_get_u64(args, "heapAllocs") ?? 0u64).to_u32()
+            let heap_bytes = interface.j_get_u64(args, "heapBytes") ?? 0u64
+            frames.push(InsightsFrame.new(tick, cpu_ms, prep_ms, gpu_ms, draw_calls, heap_allocs, heap_bytes))
+        } else {
+            let dur_us = interface.j_get_u64(ev, "dur") ?? 0u64
+            let rel_start = match interface.j_get_u64(args, "relStartUs") {
+                .Some(s) => s
+                .None => interface.j_get_u64(ev, "ts") ?? 0u64
+            }
+            let depth = match interface.j_get_u64(args, "depth") {
+                .Some(d) => d.to_u16()
+                .None => {
+                    let tid = interface.j_get_u64(ev, "tid") ?? 2u64
+                    if tid >= 2u64 { (tid - 2u64).to_u16() } else { 0u16 }
+                }
+            }
+            let alloc_cnt = (interface.j_get_u64(args, "allocCount") ?? 0u64).to_u32()
+            let alloc_bytes = interface.j_get_u64(args, "allocBytes") ?? 0u64
+            let sp = FlameSpan.with_allocs(name, cat, depth, rel_start, dur_us, alloc_cnt, alloc_bytes)
+
+            let target_idx: Option<u64> = .None
+            let j = frames.len()
+            while j > 0u64 {
+                j -= 1u64
+                if frames[j].tick == tick {
+                    target_idx = .Some(j)
+                    break
+                }
+            }
+            match target_idx {
+                .Some(fi) => frames[fi].spans.push(move sp)
+                .None => {
+                    let nf = InsightsFrame.new(tick, (dur_us.to_f64() / 1000.0).to_f32(), 0.0f32, 0.0f32, 0u32, alloc_cnt, alloc_bytes)
+                    nf.spans.push(move sp)
+                    frames.push(move nf)
+                }
+            }
+        }
+    }
+
+    let prof_cap = if frames.len() > capacity { frames.len() } else { capacity }
+    let prof = InsightsProfiler.with_config(true, prof_cap, budget_ms)
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        let spans_copy = Vec.with_capacity<FlameSpan>(f.spans.len())
+        for si in 0u64..f.spans.len() {
+            let sp = f.spans[si]
+            spans_copy.push(FlameSpan.with_allocs(sp.name, sp.category, sp.depth, sp.start_us, sp.duration_us, sp.alloc_count, sp.alloc_bytes))
+        }
+        let cloned = InsightsFrame {
+            tick: f.tick
+            cpu_tick_ms: f.cpu_tick_ms
+            render_prepare_ms: f.render_prepare_ms
+            gpu_ms: f.gpu_ms
+            draw_calls: f.draw_calls
+            heap_allocs: f.heap_allocs
+            heap_bytes: f.heap_bytes
+            spans: move spans_copy
+        }
+        let _ = prof.record_frame(move cloned)
+    }
+    prof
+}
+
+// ============================================================================
+// Structured UI Panel Model, JSON Layout & Retained `interface.Piece` Tree
+// ============================================================================
+
+/// Builds normalized flamegraph rows for a single frame's `FlameSpan` list.
+@deterministic
+pub fn build_flame_rows(frame: InsightsFrame) -> Vec<FlameRowModel> {
+    let out = Vec.with_capacity<FlameRowModel>(frame.spans.len())
+    if frame.spans.is_empty() { return out }
+    let frame_us = (frame.frame_time_ms().to_f64() * 1000.0).to_u64()
+    let total_us = if frame_us > 0u64 { frame_us } else { 1u64 }
+    for i in 0u64..frame.spans.len() {
+        let end_u = frame.spans[i].start_us + frame.spans[i].duration_us
+        if end_u > total_us { total_us = end_u }
+    }
+    let denom = total_us.to_f64()
+    for i in 0u64..frame.spans.len() {
+        let sp = frame.spans[i]
+        out.push(FlameRowModel {
+            depth: sp.depth
+            name: sp.name.clone()
+            category: sp.category.clone()
+            start_norm: interface.f32_clamp((sp.start_us.to_f64() / denom).to_f32(), 0.0f32, 1.0f32)
+            width_norm: interface.f32_clamp((sp.duration_us.to_f64() / denom).to_f32(), 0.0f32, 1.0f32)
+            duration_us: sp.duration_us
+        })
+    }
+    out
+}
+
+/// Builds the full `InsightsPanelModel` (O(1) empty model when dormant).
+@deterministic
+pub fn build_insights_panel_model(p: InsightsProfiler, top_hotspots: u64) -> InsightsPanelModel {
+    if !p.enabled || p.frames.is_empty() {
+        return InsightsPanelModel {
+            enabled: p.enabled
+            budget_ms: p.budget_ms
+            stats: RollingStats.empty()
+            bars: Vec.new<FrameBarModel>()
+            flame_rows: Vec.new<FlameRowModel>()
+            hotspots: Vec.new<AllocHotspot>()
+            hitches: Vec.new<HitchEvent>()
+        }
+    }
+
+    let stats = p.compute_stats()
+    let order = p.chronological_indices()
+    let scale_max = interface.f32_max(p.budget_ms * 2.0f32, stats.max_ms)
+    let safe_scale = if scale_max > 0.001f32 { scale_max } else { 16.666666f32 }
+
+    let bars = Vec.with_capacity<FrameBarModel>(order.len())
+    for oi in 0u64..order.len() {
+        let f = p.frames[order[oi]]
+        let tot = f.frame_time_ms()
+        bars.push(FrameBarModel {
+            tick: f.tick
+            total_ms: tot
+            cpu_ms: f.cpu_total_ms()
+            gpu_ms: f.gpu_ms
+            height_norm: interface.f32_clamp(tot / safe_scale, 0.0f32, 1.0f32)
+            is_hitch: tot > p.budget_ms
+        })
+    }
+
+    let latest_idx = order[order.len() - 1u64]
+    let flame_rows = build_flame_rows(p.frames[latest_idx])
+    let hotspots = p.top_alloc_hotspots(top_hotspots)
+    let hitches = p.detect_hitches()
+
+    InsightsPanelModel {
+        enabled: true
+        budget_ms: p.budget_ms
+        stats
+        bars: move bars
+        flame_rows: move flame_rows
+        hotspots: move hotspots
+        hitches: move hitches
+    }
+}
+
+pub fn InsightsPanelModel.to_json(m: InsightsPanelModel) -> std.json.Value {
+    let o = std.json.object()
+    o.push("enabled", interface.j_bool(m.enabled))
+    o.push("budgetMs", interface.j_f32(m.budget_ms))
+
+    let st = std.json.object()
+    st.push("samples", interface.j_u64(m.stats.sample_count))
+    st.push("avgMs", interface.j_f32(m.stats.avg_ms))
+    st.push("p50Ms", interface.j_f32(m.stats.p50_ms))
+    st.push("p95Ms", interface.j_f32(m.stats.p95_ms))
+    st.push("p99Ms", interface.j_f32(m.stats.p99_ms))
+    st.push("maxMs", interface.j_f32(m.stats.max_ms))
+    st.push("hitches", interface.j_u64(m.stats.hitch_count))
+    st.push("avgDrawCalls", interface.j_f32(m.stats.avg_draw_calls))
+    o.push("stats", st.finish())
+
+    let bars_j = Vec.with_capacity<std.json.Value>(m.bars.len())
+    for i in 0u64..m.bars.len() {
+        let b = m.bars[i]
+        let bo = std.json.object()
+        bo.push("tick", interface.j_u64(b.tick))
+        bo.push("totalMs", interface.j_f32(b.total_ms))
+        bo.push("cpuMs", interface.j_f32(b.cpu_ms))
+        bo.push("gpuMs", interface.j_f32(b.gpu_ms))
+        bo.push("heightNorm", interface.j_f32(b.height_norm))
+        bo.push("isHitch", interface.j_bool(b.is_hitch))
+        bars_j.push(bo.finish())
+    }
+    o.push("bars", interface.j_list(bars_j))
+
+    let fl_j = Vec.with_capacity<std.json.Value>(m.flame_rows.len())
+    for i in 0u64..m.flame_rows.len() {
+        let fr = m.flame_rows[i]
+        let fo = std.json.object()
+        fo.push("depth", interface.j_u64(fr.depth.to_u64()))
+        fo.push("name", interface.j_str(fr.name))
+        fo.push("category", interface.j_str(fr.category))
+        fo.push("startNorm", interface.j_f32(fr.start_norm))
+        fo.push("widthNorm", interface.j_f32(fr.width_norm))
+        fo.push("durationUs", interface.j_u64(fr.duration_us))
+        fl_j.push(fo.finish())
+    }
+    o.push("flamegraph", interface.j_list(fl_j))
+
+    let hs_j = Vec.with_capacity<std.json.Value>(m.hotspots.len())
+    for i in 0u64..m.hotspots.len() {
+        let h = m.hotspots[i]
+        let ho = std.json.object()
+        ho.push("category", interface.j_str(h.category))
+        ho.push("totalAllocs", interface.j_u64(h.total_allocs))
+        ho.push("totalBytes", interface.j_u64(h.total_bytes))
+        ho.push("frameHits", interface.j_u64(h.frame_hits))
+        ho.push("peakBytes", interface.j_u64(h.peak_bytes))
+        hs_j.push(ho.finish())
+    }
+    o.push("hotspots", interface.j_list(hs_j))
+
+    let hi_j = Vec.with_capacity<std.json.Value>(m.hitches.len())
+    for i in 0u64..m.hitches.len() {
+        let ev = m.hitches[i]
+        let eo = std.json.object()
+        eo.push("tick", interface.j_u64(ev.tick))
+        eo.push("frameMs", interface.j_f32(ev.frame_ms))
+        eo.push("overBudgetMs", interface.j_f32(ev.over_budget_ms))
+        eo.push("culpritStage", interface.j_str(ev.culprit_stage))
+        eo.push("topSpan", interface.j_str(ev.top_span))
+        hi_j.push(eo.finish())
+    }
+    o.push("hitches", interface.j_list(hi_j))
+    o.finish()
+}
+
+/// Generates a structured Insights UI panel JSON payload ready for `plugins/ui` rendering.
+@deterministic
+pub fn build_insights_panel_json(p: InsightsProfiler, top_hotspots: u64) -> str {
+    let model = build_insights_panel_model(p, top_hotspots)
+    model.to_json().encode()
+}
+
+/// Materializes an `InsightsPanelModel` directly into a retained `interface.Piece` widget tree
+/// containing the header summary, frame-time bar chart, flamegraph rows, and hotspot table.
+@deterministic
+pub fn build_insights_panel_piece(m: InsightsPanelModel) -> interface.Piece {
+    let p_hdr = std.json.object()
+    p_hdr.push("id", interface.j_str("insights-header"))
+    p_hdr.push("role", interface.j_str("status"))
+    let summary_txt = "avg=${pe_codec.fmt_f32_shortest(m.stats.avg_ms)}ms p95=${pe_codec.fmt_f32_shortest(m.stats.p95_ms)}ms p99=${pe_codec.fmt_f32_shortest(m.stats.p99_ms)}ms hitches=${interface.fmt_u64(m.stats.hitch_count)}"
+    let header_piece = interface.Piece.element("text", p_hdr.finish(), summary_txt, Vec.new<interface.Piece>())
+
+    let bar_kids = Vec.with_capacity<interface.Piece>(m.bars.len())
+    for i in 0u64..m.bars.len() {
+        let b = m.bars[i]
+        let bp = std.json.object()
+        bp.push("id", interface.j_str("insights-bar-${interface.fmt_u64(b.tick)}"))
+        bp.push("class", interface.j_str(if b.is_hitch { "insights-bar hitch" } else { "insights-bar" }))
+        bp.push("value", interface.j_f32(b.total_ms))
+        bar_kids.push(interface.Piece.element("panel", bp.finish(), "", Vec.new<interface.Piece>()))
+    }
+    let p_bars = std.json.object()
+    p_bars.push("id", interface.j_str("insights-bars"))
+    let bars_piece = interface.Piece.element("panel", p_bars.finish(), "", move bar_kids)
+
+    let flame_kids = Vec.with_capacity<interface.Piece>(m.flame_rows.len())
+    for i in 0u64..m.flame_rows.len() {
+        let fr = m.flame_rows[i]
+        let fp = std.json.object()
+        fp.push("id", interface.j_str("insights-flame-${interface.fmt_u64(i)}"))
+        fp.push("class", interface.j_str("insights-flame-row"))
+        let label = "${fr.name} (${interface.fmt_u64(fr.duration_us)}us)"
+        flame_kids.push(interface.Piece.element("panel", fp.finish(), label, Vec.new<interface.Piece>()))
+    }
+    let p_flame = std.json.object()
+    p_flame.push("id", interface.j_str("insights-flamegraph"))
+    let flame_piece = interface.Piece.element("panel", p_flame.finish(), "", move flame_kids)
+
+    let hs_kids = Vec.with_capacity<interface.Piece>(m.hotspots.len())
+    for i in 0u64..m.hotspots.len() {
+        let h = m.hotspots[i]
+        let hp = std.json.object()
+        hp.push("id", interface.j_str("insights-hotspot-${interface.fmt_u64(i)}"))
+        hp.push("class", interface.j_str("insights-hotspot-row"))
+        let txt = "${h.category}: ${interface.fmt_u64(h.total_allocs)} allocs / ${interface.fmt_u64(h.total_bytes)} B"
+        hs_kids.push(interface.Piece.element("text", hp.finish(), txt, Vec.new<interface.Piece>()))
+    }
+    let p_hs = std.json.object()
+    p_hs.push("id", interface.j_str("insights-hotspots"))
+    let hs_piece = interface.Piece.element("panel", p_hs.finish(), "", move hs_kids)
+
+    let root_kids = Vec.with_capacity<interface.Piece>(4u64)
+    root_kids.push(move header_piece)
+    root_kids.push(move bars_piece)
+    root_kids.push(move flame_piece)
+    root_kids.push(move hs_piece)
+
+    let p_root = std.json.object()
+    p_root.push("id", interface.j_str("insights-root"))
+    p_root.push("role", interface.j_str("region"))
+    p_root.push("aria-label", interface.j_str("Live Insights Profiler"))
+    interface.Piece.element("panel", p_root.finish(), "", move root_kids)
+}

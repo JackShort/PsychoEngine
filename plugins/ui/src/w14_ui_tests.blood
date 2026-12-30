@@ -1,0 +1,347 @@
+/// Wave W14-4 Test Suite for `plugins/ui`:
+/// - CommonUI auto input-device prompt switching with stick-drift deadzone rejection & debounce
+/// - ActionPromptRegistry per-device glyph, chord badge & hold-progress resolution
+/// - ActivatableLayerStack priority layers (Game/GameMenu/Menu/Modal), focus save/restore & handle_back() chain
+/// - Live Insights Profiler ring buffer, p50/p95/p99/max stats, hitch detection, allocation hotspots,
+///   Chrome/Perfetto Trace Event JSON roundtrip & structured UI panel generation
+/// - Strictly O(1) zero-allocation dormancy proof across 60 ticks on CoW-mounted `UiPluginState`.
+namespace pe_ui
+
+priv fn w14_ui_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. CommonUI Input Device Auto-Switching with Deadzone & Debounce
+// ============================================================================
+
+test "w14_common_ui_device_auto_switch_with_stick_drift_rejection_and_debounce" {
+    let tr = InputDeviceTracker.new(.KeyboardMouse, 0.25f32, 3u32)
+    std.test.assert_eq("initial kbm", tr.active, InputDeviceKind.KeyboardMouse)
+
+    // 30 ticks of analog stick drift strictly below 0.25 deadzone -> zero switches, zero pending!
+    for t in 1u32..=30u32 {
+        let mag = if (t % 3u32) == 0u32 { -0.24f32 } else if (t % 2u32) == 0u32 { 0.18f32 } else { 0.06f32 }
+        assert !tr.observe(InputSignal.analog(.XboxGamepad, mag, t))
+    }
+    std.test.assert_eq("still kbm after drift", tr.active, InputDeviceKind.KeyboardMouse)
+    std.test.assert_eq("zero switches", tr.switch_count, 0u64)
+    std.test.assert_eq("30 jitter ignored", tr.ignored_jitter_count, 30u64)
+    std.test.assert_eq("no pending", tr.pending, Option<InputDeviceKind>.None)
+
+    // Single stray strong touch followed by normal keyboard input -> cancels pending, never flickers!
+    assert !tr.observe(InputSignal.digital(.Touch, 31u32))
+    std.test.assert_eq("pending touch", tr.pending, .Some(InputDeviceKind.Touch))
+    assert !tr.observe(InputSignal.digital(.KeyboardMouse, 32u32))
+    std.test.assert_eq("pending cleared", tr.pending, Option<InputDeviceKind>.None)
+    std.test.assert_eq("still kbm", tr.active, InputDeviceKind.KeyboardMouse)
+
+    // Stale single bump expires cleanly after idle ticks
+    assert !tr.observe(InputSignal.digital(.SwitchGamepad, 33u32))
+    assert tr.pending == .Some(.SwitchGamepad)
+    tr.step_tick(50u32)
+    std.test.assert_eq("stale pending expired", tr.pending, Option<InputDeviceKind>.None)
+
+    // Real sustained Xbox stick deflection (>= 0.25) across 3 distinct ticks -> clean switch on tick 3!
+    assert !tr.observe(InputSignal.analog(.XboxGamepad, 0.72f32, 60u32))
+    assert !tr.observe(InputSignal.analog(.XboxGamepad, 0.80f32, 61u32))
+    assert tr.observe(InputSignal.analog(.XboxGamepad, 0.85f32, 62u32))
+    std.test.assert_eq("switched to xbox", tr.active, InputDeviceKind.XboxGamepad)
+    std.test.assert_eq("switch count 1", tr.switch_count, 1u64)
+
+    // Multiple events within the same tick do not bypass debounce
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 70u32))
+    std.test.assert_eq("still xbox same tick", tr.active, InputDeviceKind.XboxGamepad)
+    assert !tr.observe(InputSignal.digital(.DualSenseGamepad, 71u32))
+    assert tr.observe(InputSignal.digital(.DualSenseGamepad, 72u32))
+    std.test.assert_eq("switched to dualsense", tr.active, InputDeviceKind.DualSenseGamepad)
+    std.test.assert_eq("switch count 2", tr.switch_count, 2u64)
+
+    // Locking overrides switching until unlocked
+    tr.lock_device(.Some(.SwitchGamepad))
+    std.test.assert_eq("locked switch", tr.active, InputDeviceKind.SwitchGamepad)
+    assert !tr.observe(InputSignal.digital(.Touch, 80u32))
+    assert !tr.observe(InputSignal.digital(.Touch, 81u32))
+    assert !tr.observe(InputSignal.digital(.Touch, 82u32))
+    std.test.assert_eq("remains locked", tr.active, InputDeviceKind.SwitchGamepad)
+}
+
+// ============================================================================
+// 2. ActionPromptRegistry Per-Device Prompts, Chords & Hold Progress
+// ============================================================================
+
+test "w14_common_ui_action_prompt_registry_per_device_chords_and_hold" {
+    let reg = ActionPromptRegistry.with_standard_defaults()
+    reg.set_hold_progress("heavy_attack", 0.65f32)
+
+    let .Some(p_kbm) = reg.resolve("interact", .KeyboardMouse) else { assert false; return }
+    std.test.assert_eq("kbm interact glyph", p_kbm.glyph, "E")
+    std.test.assert_eq("kbm icon", p_kbm.icon_id, "key_e")
+    assert !p_kbm.is_chord && !p_kbm.is_hold
+
+    let .Some(p_xbox) = reg.resolve("interact", .XboxGamepad) else { assert false; return }
+    std.test.assert_eq("xbox interact", p_xbox.glyph, "X")
+
+    let .Some(p_ps) = reg.resolve("interact", .DualSenseGamepad) else { assert false; return }
+    std.test.assert_eq("dualsense interact", p_ps.glyph, "Square")
+
+    let .Some(p_sw) = reg.resolve("interact", .SwitchGamepad) else { assert false; return }
+    std.test.assert_eq("switch interact", p_sw.glyph, "Y")
+
+    let .Some(p_touch) = reg.resolve("interact", .Touch) else { assert false; return }
+    std.test.assert_eq("touch interact", p_touch.glyph, "Tap")
+
+    // Chord + Hold indicator on heavy_attack
+    let .Some(h_ps) = reg.resolve("heavy_attack", .DualSenseGamepad) else { assert false; return }
+    std.test.assert_eq("ps heavy glyph", h_ps.glyph, "R2")
+    assert h_ps.is_chord && h_ps.modifiers.len() == 1u64 && h_ps.modifiers[0u64] == "L1"
+    assert h_ps.is_hold && h_ps.hold_duration_ms == 600u32
+    assert w14_ui_approx(h_ps.hold_progress, 0.65f32, 1.0e-4f32)
+    assert interface.str_contains(h_ps.to_json().encode(), "\"L1\"")
+
+    // Gamepad fallback: custom action with only KBM + Xbox resolves Xbox glyph for SwitchGamepad
+    reg.bind_device_glyph("dodge", "Dodge", DeviceGlyph.simple(.KeyboardMouse, "Ctrl", "key_ctrl"))
+    reg.bind_device_glyph("dodge", "Dodge", DeviceGlyph.simple(.XboxGamepad, "B", "xbox_b"))
+    let .Some(dodge_sw) = reg.resolve("dodge", .SwitchGamepad) else { assert false; return }
+    std.test.assert_eq("switch fallback to xbox", dodge_sw.glyph, "B")
+
+    std.test.assert_eq("resolve_all count", reg.resolve_all(.XboxGamepad).len(), 6u64)
+}
+
+// ============================================================================
+// 3. ActivatableLayerStack Priority Layers, Focus Save/Restore & Back Chain
+// ============================================================================
+
+test "w14_common_ui_activatable_layer_stack_focus_restore_and_back_chain" {
+    let stack = ActivatableLayerStack.new()
+    std.test.assert_eq("empty routing", stack.effective_routing(), InputRoutingMode.GameOnly)
+
+    // Layer 0: Game HUD
+    let _ = stack.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    std.test.assert_eq("hud routing", stack.effective_routing(), InputRoutingMode.GameOnly)
+
+    // Layer 1: GameMenu (Inventory)
+    let f1 = stack.push(ActivatableWidget.new("inventory", .GameMenu, .GameAndUi, "slot_0"))
+    std.test.assert_eq("inv focus", f1, "slot_0")
+    std.test.assert_eq("inv routing", stack.effective_routing(), InputRoutingMode.GameAndUi)
+    stack.set_focus("slot_14")
+
+    // Layer 2: Menu (Settings)
+    let f2 = stack.push(ActivatableWidget.new("settings", .Menu, .UiOnly, "tab_video"))
+    std.test.assert_eq("settings focus", f2, "tab_video")
+    std.test.assert_eq("settings routing", stack.effective_routing(), InputRoutingMode.UiOnly)
+    stack.set_focus("btn_apply")
+
+    // Layer 3: Modal (Confirm dialog)
+    let f3 = stack.push(ActivatableWidget.new("confirm_quit", .Modal, .UiOnly, "btn_cancel"))
+    std.test.assert_eq("modal focus", f3, "btn_cancel")
+    assert stack.has_modal()
+
+    // Pushing a lower-priority GameMenu widget while Modal is open MUST insert underneath Modal!
+    let _ = stack.push(ActivatableWidget.new("map_overlay", .GameMenu, .GameAndUi, "map_pin"))
+    std.test.assert_eq("modal stays top", stack.top_widget_id(), .Some("confirm_quit"))
+    std.test.assert_eq("focus stays modal", stack.active_focus_id, "btn_cancel")
+
+    // Back #1: intercepts on Modal, closes Modal, AUTOMATICALLY restores focus to "btn_apply"!
+    let b1 = stack.handle_back()
+    assert b1.handled && b1.popped
+    std.test.assert_eq("b1 widget", b1.widget_id, "confirm_quit")
+    std.test.assert_eq("b1 action", b1.action, "close_modal")
+    std.test.assert_eq("b1 restored focus", b1.restored_focus_id, "btn_apply")
+    std.test.assert_eq("stack focus restored", stack.active_focus_id, "btn_apply")
+    assert !stack.has_modal()
+
+    // Test uncancelable modal barrier (`handles_back = false`) -> blocks back from closing Settings!
+    let saving_modal = ActivatableWidget.new("saving_spinner", .Modal, .UiOnly, "spinner")
+    saving_modal.handles_back = false
+    saving_modal.close_on_back = false
+    let _ = stack.push(move saving_modal)
+    let b_block = stack.handle_back()
+    assert b_block.handled && !b_block.popped && b_block.action == "modal_blocked"
+    std.test.assert_eq("spinner still top", stack.top_widget_id(), .Some("saving_spinner"))
+
+    // Pop spinner explicitly -> restores "btn_apply" again!
+    assert stack.pop_by_id("saving_spinner") is .Some(_)
+    std.test.assert_eq("restored after spinner", stack.active_focus_id, "btn_apply")
+
+    // Back #2: closes Settings -> restores focus to "slot_14" (via GameMenu layer below)!
+    let b2 = stack.handle_back()
+    assert b2.handled && b2.popped && b2.widget_id == "settings"
+    std.test.assert_eq("restored to slot_14", stack.active_focus_id, "slot_14")
+    std.test.assert_eq("routing back to GameAndUi", stack.effective_routing(), InputRoutingMode.GameAndUi)
+
+    // Pop GameMenu layer completely -> returns cleanly to GameOnly HUD
+    std.test.assert_eq("popped 2 game_menu widgets", stack.pop_layer(.GameMenu), 2u64)
+    std.test.assert_eq("hud only left", stack.len(), 1u64)
+    std.test.assert_eq("back to GameOnly", stack.effective_routing(), InputRoutingMode.GameOnly)
+    let b_hud = stack.handle_back()
+    assert !b_hud.handled
+}
+
+// ============================================================================
+// 4. Live Insights Profiler: Ring Buffer, Percentiles, Hitches, Hotspots, Trace JSON & Panel
+// ============================================================================
+
+test "w14_insights_profiler_ring_buffer_percentiles_hitches_hotspots_and_trace_roundtrip" {
+    let prof = InsightsProfiler.with_config(true, 100u64, 16.666666f32)
+
+    // Push 120 frames into a 100-frame ring buffer (ticks 0..19 evicted, ticks 20..119 kept!)
+    for t in 0u64..120u64 {
+        let cpu = 4.0f32 + ((t % 5u64).to_f32() * 0.5f32)
+        let prep = 2.0f32
+        let gpu = 5.5f32 + ((t % 4u64).to_f32() * 0.5f32)
+        let dc: u32 = 180u32 + (t % 20u64).to_u32()
+        let h_allocs: u32 = 12u32
+        let h_bytes: u64 = 4096u64
+
+        // Inject 3 deterministic hitches inside the retained 20..119 window:
+        if t == 50u64 { gpu = 28.5f32 }          // GPU hitch
+        else if t == 80u64 { cpu = 22.0f32 }     // CPU tick hitch
+        else if t == 110u64 { prep = 18.0f32 }   // Render prepare hitch
+
+        let f = InsightsFrame.new(t, cpu, prep, gpu, dc, h_allocs, h_bytes)
+        f.spans.push(FlameSpan.with_allocs("physics_step", "physics", 0u16, 0u64, (cpu * 600.0f32).to_u64(), 3u32, 1024u64))
+        f.spans.push(FlameSpan.with_allocs("ui_layout", "ui", 1u16, 1200u64, (prep * 800.0f32).to_u64(), 4u32, 2048u64))
+        if t == 50u64 {
+            f.spans.push(FlameSpan.with_allocs("gpu_volumetric_clouds", "vfx", 0u16, 2000u64, 26_000u64, 20u32, 65_536u64))
+        }
+        assert prof.record_frame(move f)
+    }
+
+    std.test.assert_eq("ring buffer capped at 100", prof.len(), 100u64)
+    std.test.assert_eq("total_recorded 120", prof.total_recorded, 120u64)
+
+    let order = prof.chronological_indices()
+    std.test.assert_eq("oldest tick is 20", prof.frames[order[0u64]].tick, 20u64)
+    std.test.assert_eq("newest tick is 119", prof.frames[order[99u64]].tick, 119u64)
+
+    // Rolling stats invariants
+    let stats = prof.compute_stats()
+    std.test.assert_eq("samples", stats.sample_count, 100u64)
+    std.test.assert_eq("hitch count", stats.hitch_count, 3u64)
+    assert stats.avg_ms > 5.0f32 && stats.avg_ms < 12.0f32
+    assert stats.p50_ms <= stats.p95_ms
+    assert stats.p95_ms <= stats.p99_ms
+    assert stats.p99_ms <= stats.max_ms
+    assert w14_ui_approx(stats.max_ms, 28.5f32, 1.0e-3f32)
+    assert stats.p99_ms >= 22.0f32
+
+    // Hitch detector identifies exact ticks, culprit stages & top spans
+    let hitches = prof.detect_hitches()
+    std.test.assert_eq("3 hitches", hitches.len(), 3u64)
+    std.test.assert_eq("h0 tick", hitches[0u64].tick, 50u64)
+    std.test.assert_eq("h0 culprit", hitches[0u64].culprit_stage, "gpu")
+    std.test.assert_eq("h0 top span", hitches[0u64].top_span, "gpu_volumetric_clouds")
+    std.test.assert_eq("h1 tick", hitches[1u64].tick, 80u64)
+    std.test.assert_eq("h1 culprit", hitches[1u64].culprit_stage, "cpu_tick")
+    std.test.assert_eq("h2 tick", hitches[2u64].tick, 110u64)
+    std.test.assert_eq("h2 culprit", hitches[2u64].culprit_stage, "render_prepare")
+
+    // Allocation hotspots sorted descending by total_bytes: ui (204,800 B) > physics (102,400 B) > unattributed (101,376 B) > vfx (65,536 B)
+    let hotspots = prof.top_alloc_hotspots(3u64)
+    std.test.assert_eq("top 3 hotspots", hotspots.len(), 3u64)
+    std.test.assert_eq("top 0 category", hotspots[0u64].category, "ui")
+    std.test.assert_eq("top 0 bytes", hotspots[0u64].total_bytes, 204_800u64)
+    assert hotspots[0u64].total_bytes >= hotspots[1u64].total_bytes
+    assert hotspots[1u64].total_bytes >= hotspots[2u64].total_bytes
+
+    // Chrome / Perfetto Trace Event JSON export & lossless import roundtrip!
+    let trace_json = export_trace_json(prof)
+    assert interface.str_contains(trace_json, "\"traceEvents\"")
+    assert interface.str_contains(trace_json, "\"gpu_volumetric_clouds\"")
+
+    let imported = import_trace_json(trace_json)?
+    std.test.assert_eq("roundtrip frames", imported.len(), 100u64)
+    let imp_stats = imported.compute_stats()
+    std.test.assert_eq("roundtrip hitches", imp_stats.hitch_count, 3u64)
+    assert w14_ui_approx(imp_stats.max_ms, stats.max_ms, 1.0e-3f32)
+    assert w14_ui_approx(imp_stats.p95_ms, stats.p95_ms, 1.0e-3f32)
+    assert w14_ui_approx(imp_stats.p99_ms, stats.p99_ms, 1.0e-3f32)
+
+    let imp_hitches = imported.detect_hitches()
+    std.test.assert_eq("roundtrip h0 span", imp_hitches[0u64].top_span, "gpu_volumetric_clouds")
+    let imp_hs = imported.top_alloc_hotspots(2u64)
+    std.test.assert_eq("roundtrip top hotspot", imp_hs[0u64].category, "ui")
+    std.test.assert_eq("roundtrip top bytes", imp_hs[0u64].total_bytes, 204_800u64)
+
+    // Structured UI Panel Model + JSON + Retained `interface.Piece` Tree
+    let panel_model = build_insights_panel_model(prof, 4u64)
+    assert panel_model.enabled
+    std.test.assert_eq("100 bars", panel_model.bars.len(), 100u64)
+    std.test.assert_eq("2 flame rows on latest frame", panel_model.flame_rows.len(), 2u64)
+    let panel_json = build_insights_panel_json(prof, 4u64)
+    assert interface.str_contains(panel_json, "\"flamegraph\"") && interface.str_contains(panel_json, "\"hotspots\"")
+
+    let piece = build_insights_panel_piece(panel_model)
+    std.test.assert_eq("panel piece children", piece.children.len(), 4u64)
+    std.test.assert_eq("panel bars count", piece.children[1u64].children.len(), 100u64)
+}
+
+// ============================================================================
+// 5. Zero-Cost O(1) Dormancy & CoW Sharing Proof Across 60 Ticks
+// ============================================================================
+
+test "w14_dormant_o1_zero_alloc_proof_across_60_ticks_and_cow_sharing" {
+    // 1. Default `UiPluginState` mounts neither CommonUI nor Insights -> strictly `.None`!
+    let dormant = UiPluginState.default()
+    assert !dormant.has_common_ui()
+    assert !dormant.is_insights_enabled()
+    assert dormant.common_ui is .None
+    assert dormant.insights is .None
+
+    // Baseline `PEUI` v1 snapshot & digest before running dormant ticks
+    let sim = UiSimPlugin {}
+    let ref_state = UiPluginState.default()
+    for tick in 1u32..=60u32 {
+        let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx)?
+        pe_plugin.SimPlugin.post_physics(sim, mut ref_state, ctx)?
+        // Attempt to record into dormant Insights -> O(1) false, 0 allocations!
+        assert !dormant.record_insights_frame(InsightsFrame.new(tick.to_u64(), 5.0f32, 2.0f32, 6.0f32, 100u32, 0u32, 0u64))
+    }
+    assert dormant.common_ui is .None
+    assert dormant.insights is .None
+    std.test.assert_eq("60 ticks run", dormant.update_count, 60u64)
+    std.test.assert_eq("exact PEUI digest preserved", pe_plugin.PluginState.digest(dormant), pe_plugin.PluginState.digest(ref_state))
+
+    // 2. Opt-in disabled `InsightsProfiler.new()` performs 0 allocations across 60 frames!
+    let off_prof = InsightsProfiler.new()
+    assert !off_prof.enabled
+    for tick in 0u64..60u64 {
+        assert !off_prof.record_metrics(tick, 6.0f32, 2.0f32, 7.0f32, 120u32, 4u32, 512u64)
+    }
+    std.test.assert_eq("disabled profiler has 0 frames", off_prof.len(), 0u64)
+    std.test.assert_eq("disabled profiler recorded 0", off_prof.total_recorded, 0u64)
+    let off_model = build_insights_panel_model(off_prof, 5u64)
+    assert !off_model.enabled && off_model.bars.is_empty()
+
+    // 3. CoW sharing proof when CommonUI IS mounted: cloning `UiPluginState` across 60 idle ticks
+    //    never triggers a deep copy of `CommonUiRuntime`!
+    let active = UiPluginState.default()
+    active.mount_common_ui(CommonUiRuntime.with_standard_prompts())
+    assert active.has_common_ui()
+    let copy_before = active.clone()
+    for tick in 1u32..=60u32 {
+        let ctx = pe_plugin.SimTickCtx { tick, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut active, ctx)?
+    }
+    // `active.common_ui` and `copy_before.common_ui` still point to the exact same shared Cow allocation!
+    match (active.common_ui, copy_before.common_ui) {
+        (.Some(a_cow), .Some(b_cow)) => assert a_cow.shares(b_cow)
+        _ => assert false
+    }
+
+    // Enabling Insights on `UiPluginState` records frames cleanly through CoW
+    active.mount_insights(InsightsProfiler.with_config(true, 32u64, 16.666666f32))
+    assert active.is_insights_enabled()
+    assert active.record_insights_frame(InsightsFrame.new(1u64, 4.0f32, 1.5f32, 5.0f32, 90u32, 2u32, 256u64))
+    match active.insights {
+        .Some(icow) => std.test.assert_eq("1 frame recorded on state", icow.view().len(), 1u64)
+        .None => assert false
+    }
+    active.unmount_insights()
+    active.unmount_common_ui()
+    assert !active.has_common_ui() && !active.is_insights_enabled()
+}

@@ -109,6 +109,12 @@ pub struct UiPluginState {
     pub active_screen: str
     pub source_digest: str
     pub update_count: u64
+    /// Opt-in CommonUI input-device prompt tracker & activatable focus layer stack.
+    /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocations when unused.
+    pub common_ui: Option<std.Cow<CommonUiRuntime>> = .None
+    /// Opt-in Live Insights profiler UI ring buffer.
+    /// Defaults to `.None` -> strictly O(1) dormant, 0 heap allocations when unused.
+    pub insights: Option<std.Cow<InsightsProfiler>> = .None
 }
 
 pub fn UiPluginState.default() -> UiPluginState {
@@ -120,6 +126,8 @@ pub fn UiPluginState.default() -> UiPluginState {
         active_screen: ""
         source_digest: ""
         update_count: 0u64
+        common_ui: .None
+        insights: .None
     }
 }
 
@@ -155,7 +163,62 @@ pub fn UiPluginState.from_init(project: UiProjectView, config_json: str, seed: u
         active_screen: move active_screen
         source_digest: move source_digest
         update_count: 0u64
+        common_ui: .None
+        insights: .None
     }
+}
+
+/// Returns `true` when optional CommonUI runtime is mounted on `UiPluginState` (O(1)).
+@deterministic
+pub fn UiPluginState.has_common_ui(s: UiPluginState) -> bool {
+    s.common_ui is .Some(_)
+}
+
+/// Mounts an opt-in `CommonUiRuntime` via Copy-on-Write (`std.Cow`).
+@deterministic
+pub fn UiPluginState.mount_common_ui(mut s: UiPluginState, move rt: CommonUiRuntime) {
+    s.common_ui = .Some(std.Cow.new(move rt))
+}
+
+/// Unmounts `CommonUiRuntime`, returning to O(1) zero-allocation dormancy.
+@deterministic
+pub fn UiPluginState.unmount_common_ui(mut s: UiPluginState) {
+    s.common_ui = .None
+}
+
+/// Returns `true` when optional Live Insights profiler is mounted and enabled (O(1)).
+@deterministic
+pub fn UiPluginState.is_insights_enabled(s: UiPluginState) -> bool {
+    match s.insights {
+        .Some(cow) => cow.view().enabled
+        .None => false
+    }
+}
+
+/// Mounts an opt-in `InsightsProfiler` via Copy-on-Write (`std.Cow`).
+@deterministic
+pub fn UiPluginState.mount_insights(mut s: UiPluginState, move prof: InsightsProfiler) {
+    s.insights = .Some(std.Cow.new(move prof))
+}
+
+/// Unmounts `InsightsProfiler`, returning to O(1) zero-allocation dormancy.
+@deterministic
+pub fn UiPluginState.unmount_insights(mut s: UiPluginState) {
+    s.insights = .None
+}
+
+/// Records an `InsightsFrame` iff Insights is mounted AND enabled (O(1) zero-alloc when dormant).
+@deterministic
+pub fn UiPluginState.record_insights_frame(mut s: UiPluginState, move frame: InsightsFrame) -> bool {
+    if !s.is_insights_enabled() { return false }
+    let recorded = false
+    if std.mem.replace(mut s.insights, Option<std.Cow<InsightsProfiler>>.None) is .Some(cow_p) {
+        let own = move cow_p
+        let ed = own.edit()
+        recorded = ed[0u64].record_frame(move frame)
+        s.insights = .Some(move own)
+    }
+    recorded
 }
 
 @deterministic
@@ -364,6 +427,16 @@ pub fn ui_sim_post_physics(mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) 
     state.tick = ctx.tick
     if state.update_count < std.u64.MAX {
         state.update_count += 1u64
+    }
+    // Strictly O(1) dormant check: zero allocations and zero CoW copies when unused or idle.
+    if std.mem.replace(mut state.common_ui, Option<std.Cow<CommonUiRuntime>>.None) is .Some(cow_rt) {
+        let own = move cow_rt
+        let rv: view CommonUiRuntime = own.view()
+        if rv.needs_tick_step(ctx.tick) {
+            let ed = own.edit()
+            ed[0u64].step_tick(ctx.tick)
+        }
+        state.common_ui = .Some(move own)
     }
 }
 
