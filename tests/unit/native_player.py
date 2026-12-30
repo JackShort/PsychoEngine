@@ -36,9 +36,15 @@ class NativePlayer(unittest.TestCase):
             ("packages/engine/src/lib.blood", 'pub const ENGINE_VERSION: str = "1.2.3"\n'),
             ("targets/player-desktop/package.blood",
              'Package { name: "player-desktop", deps: [Dep { name: "render", caps: [] }, Dep { name: "pe-cloth" }] }\n'),
+            ("targets/player-desktop-bin/package.blood",
+             'Package { name: "player-desktop-bin", deps: [Dep { name: "player-desktop" }] }\n'),
+            ("targets/author-worker/package.blood",
+             'Package { name: "author-worker", deps: [Dep { name: "player-desktop" }] }\n'),
+            ("targets/player-desktop-bin/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+            ("targets/author-worker/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
             ("packages/render/package.blood", 'Package { name: "render", deps: [] }\n'),
             ("plugins/cloth/package.blood", 'Package { name: "pe-cloth", deps: [] }\n'),
-            ("targets/player-desktop/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+            ("targets/player-desktop/src/main.blood", "pub fn run_desktop_entry() -> u8 { 0u8 }\n"),
             ("packages/render/shaders/a.wgsl", "@compute fn main() {}\n"),
             ("packages/render/tests/t.blood", "test \"ignored\" {}\n"),
             ("packages/render/.hidden", "ignored\n"),
@@ -101,6 +107,8 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
     def test_linked_compiler_uses_a_private_checkout_database(self):
         linked = ROOT / "tests/fixtures/linked-menu/binding.json"
         self.sources()
+        self.write("targets/player-desktop/package.blood",
+                   'Package { name: "player-desktop", deps: [Dep { name: "pe-linked" }, Dep { name: "pe-menu" }] }\n')
         for package in ("pe-linked", "pe-menu"):
             self.write(f"packages/{package}/package.blood", 'Package { name: "%s", deps: [] }' % package)
             self.write(f"packages/{package}/src/lib.blood", "")
@@ -113,6 +121,9 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             selected = Path(command[command.index("--db") + 1])
             self.assertNotEqual(selected, db)
             self.assertIn(cwd, selected.parents)
+            self.assertTrue((cwd / "targets/player-desktop-bin/src/main.blood").is_file())
+            self.assertTrue((cwd / "targets/player-desktop/src/main.blood").is_file())
+            self.assertFalse((cwd / "targets/author-worker").exists())
             self.assertIn("fixture-pilot", (cwd / "packages/pe-linked/src/source.blood").read_text())
             seen.append(selected)
             Path(command[command.index("-o") + 1]).write_bytes(b"stock image")
@@ -153,6 +164,22 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             "workspace.blood", "packages/art", "packages/art-cook", "packages/render",
             "plugins/cloth", "plugins/snow", "targets/player-desktop",
         ])
+
+    def test_separate_native_entrypoints_select_their_own_packages(self):
+        self.sources()
+        for entry, excluded in (("player-desktop-bin", "author-worker"), ("author-worker", "player-desktop-bin")):
+            folders = player.sources(self.root, entry)
+            self.assertIn("targets/player-desktop", folders)
+            self.assertIn("targets/" + entry, folders)
+            self.assertNotIn("targets/" + excluded, folders)
+
+    def test_desktop_source_mark_includes_the_shipping_entry(self):
+        self.sources()
+        first = player.source_digest(self.root)
+        self.write("targets/author-worker/src/main.blood", "editor-only change")
+        self.assertEqual(player.source_digest(self.root), first)
+        self.write("targets/player-desktop-bin/src/main.blood", "new shipping code")
+        self.assertNotEqual(player.source_digest(self.root), first)
 
     def test_both_players_are_marked_with_their_sources(self):
         self.sources()

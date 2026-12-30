@@ -22,6 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 PLAYER = "player-desktop"
+DESKTOP_ENTRY = "player-desktop-bin"
 WEB_PLAYER = "player-web"
 # packages/world/src/player_sources.blood holds these texts with 64 zeros behind each. A program
 # has a place for a mark if it reads it: the engine for both, a player for its own.
@@ -93,7 +94,11 @@ def linked(root=ROOT, package=PLAYER, tops=()):
 def names(root=ROOT, package=PLAYER):
     root = Path(root)
     found = {rel for rel in PINS.get(package, ()) if (root / rel).is_file()}
-    for top in linked(root, package):
+    # The compatibility mark still says player-desktop. A split checkout
+    # runs the shipping wrapper and its transitive dependencies too. Keep
+    # author-only code out of the game's identity.
+    entry = DESKTOP_ENTRY if package == PLAYER and (root / "targets" / DESKTOP_ENTRY / "package.blood").is_file() else package
+    for top in linked(root, entry):
         for folder, files in walk(top):
             found |= {
                 (folder / f).relative_to(root).as_posix()
