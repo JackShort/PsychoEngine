@@ -49,7 +49,10 @@ priv fn post(x: f32, y: f32, z: f32, half: f32, stamp: u64, step: f32) -> LampCa
 /// view projects its own axis to the tile centre.
 priv fn check_plan(p: LampPlan, lights: [art.RadianceLight]) needs { std.test.Asserts } {
     let tiles: Vec<LampTile> = []
-    for e in p.entries { if e.tile is .Some(t) { tiles.push(t) } }
+    for e in p.entries {
+        if e.tile is .Some(t) { tiles.push(t) }
+        if e.next is .Some(t) { tiles.push(t) }
+    }
     let used = 0u64
     let side = p.edge.to_u64()
     for i in 0u64..tiles.len() {
@@ -74,6 +77,14 @@ priv fn check_plan(p: LampPlan, lights: [art.RadianceLight]) needs { std.test.As
         assert view.tile == (t.x >> 4u32) | ((t.y >> 4u32) << 12u32) | (trailing_zeros_u32(p.edge) << 24u32) | (trailing_zeros_u32(t.size) << 28u32)
         assert view.near == e.near && view.far == e.range && view.tan_half == std.f32.tan(e.half)
         let at = lights[e.key.lamp.to_u64()].pos_radius
+        let .Some(shown) = e.shown else { assert false; continue }
+        // Depth from before the lamp went on is read with the view it was drawn with.
+        let (read, drawn): (Vec<Mat4Gpu>, Vec<Mat4Gpu>) = ([view.clip], [Mat4Gpu.from_mat4(shown.clip)])
+        assert std.slice.eq<u8>(std.pod.vec_as_bytes(read), std.pod.vec_as_bytes(drawn))
+        if shown.clip != e.key.clip {
+            assert e.state != .Cached && shown.stand.near(e.key.stand)
+            continue
+        }
         let q = e.key.clip.mul_vec4(pe_math.vec3(at[0u64], at[1u64], at[2u64]).add(e.axis).extend(1.0f32))
         assert std.f32.abs(q.x / q.w) < 1.0e-5f32 && std.f32.abs(q.y / q.w) < 1.0e-5f32
         assert q.z / q.w >= 0.0f32 && q.z / q.w < 1.0f32
@@ -154,6 +165,7 @@ test "depth survives a change of the frame but not a lamp that moved" {
 
 test "color changes retain depth and changed casters discard it" {
     let p = plan_of(mapped(1u64), .Standard)
+    p.budget.empty = 4u64
     let lights: [art.RadianceLight; 1] = [lamp_at(0.0f32)]
     let objects: [LampCaster; 1] = [post(0.0f32, 1.0f32, 0.0f32, 0.5f32, 3u64, 1.0f32)]
     run_plan(mut p, lights, objects, [])
@@ -431,6 +443,7 @@ test "swaying casters keep every face and all take turns" {
 
 test "a changed caster keeps its shadow until its turn" {
     let p = plan_of(mapped(3u64), .Standard)
+    p.budget.empty = 4u64
     let lights = bed_lights()
     let casters: [LampCaster; 2] = [bed_plants(), post(-2.0f32, 0.0f32, 0.0f32, 1.0f32, 1u64, 0.0f32)]
     for frame in 1u64..20u64 {
@@ -544,6 +557,7 @@ test "actors compose over held depth" {
 
 test "films hold no depth and a moved frame or atlas keeps it" {
     let p = plan_of(mapped(3u64), .Standard)
+    p.budget.empty = 4u64
     let lights = bed_lights()
     let plants: [LampCaster; 1] = [bed_plants()]
     for frame in 1u64..20u64 {
@@ -842,4 +856,92 @@ test "distinguish_tiles_waiting_for_depth_from_faces_without_a_tile" {
         }
         assert p.waiting_for_depth == 0u64
     }
+}
+
+/// Runs a frame and checks that no face loses the shadow that it had in the
+/// frame before while the camera still sees it.
+priv fn step_and_keep(mut p: LampPlan, lights: [art.RadianceLight], casters: [LampCaster], actors: [LampCaster], view: LampCamera) needs { std.test.Asserts } {
+    let had: Vec<(u32, u32)> = []
+    for e in p.entries { if e.valid { had.push((e.key.lamp, e.key.face)) } }
+    let _ = look_at(mut p, lights, casters, actors, view)
+    let lost = 0u64
+    for (lamp, face) in had {
+        for e in p.entries {
+            if e.key.lamp == lamp && e.key.face == face && e.seen == p.generation && !e.valid { lost += 1u64 }
+        }
+    }
+    assert lost == 0u64
+}
+
+test "a face keeps its shadow while its tile and the atlas change their size" {
+    for tier in [QualityTier.Compact, QualityTier.Standard] {
+        let p = plan_of(mapped(8u64), tier)
+        let lights: Vec<art.RadianceLight> = []
+        for i in 0u32..8u32 {
+            let l = lamp_at((i % 4u32).to_f32() * 5.0f32 - 7.5f32)
+            l.pos_radius[2u64] = if i < 4u32 { 0.0f32 } else { -8.0f32 }
+            l.pos_radius[3u64] = 6.0f32
+            lights.push(l)
+        }
+        let plants: [LampCaster; 1] = [bed_plants()]
+        let actor: [LampCaster; 1] = [post(-2.5f32, 1.0f32, 1.2f32, 0.4f32, 1u64, 0.03f32)]
+        let grown = 0u64
+        for frame in 0u64..900u64 {
+            // From afar to right among the lamps and back, twice.
+            let part = (frame % 450u64).to_f32() / 225.0f32
+            let away = if part < 1.0f32 { 1.0f32 - part } else { part - 1.0f32 }
+            let eye = pe_math.vec3(2.0f32, 1.5f32, 3.0f32 + 90.0f32 * away * away)
+            plants[0u64].sway = frame / 40u64
+            actor[0u64].stamp = frame + 1u64
+            let before = p.resizes
+            step_and_keep(mut p, lights, plants, actor, eye_at(eye, 1.4f32))
+            if p.resizes > before { grown += 1u64 }
+        }
+        assert grown >= 2u64
+        // Once all stands still every face has the size it wished for.
+        for _ in 0u64..LAMP_SHRINK_FRAMES.to_u64() * 2u64 {
+            step_and_keep(mut p, lights, plants, [], eye_at(pe_math.vec3(2.0f32, 1.5f32, 3.0f32), 1.4f32))
+        }
+        for e in p.entries {
+            assert e.next is .None
+            if e.seen == p.generation && e.tile is .Some(t) { assert t.level + 1u32 >= e.want && t.level <= e.want + 1u32 }
+        }
+        assert p.held == 0u64 && p.waiting == 0u64
+    }
+}
+
+test "a lamp that is carried or sways like a flame keeps its shadow" {
+    let p = plan_of(mapped(6u64), .Compact)
+    let lights: Vec<art.RadianceLight> = []
+    for i in 0u32..6u32 { lights.push(lamp_at((i % 3u32).to_f32() * 4.0f32 - 4.0f32)) }
+    let actors: [LampCaster; 1] = [post(0.0f32, 0.4f32, 0.6f32, 0.3f32, 1u64, 0.02f32)]
+    for _ in 0u64..30u64 { run_plan(mut p, lights, [], actors) }
+    let all = p.requested
+    assert p.views.len() == all && all > p.budget.empty
+    // Every lamp is at another place in every frame, and there are more faces
+    // than one frame draws.
+    let longest = 0u64
+    for frame in 1u64..200u64 {
+        for i in 0u64..6u64 {
+            let t = frame.to_f32() * 0.35f32 + i.to_f32()
+            lights[i].pos_radius[0u64] = (i % 3u64).to_f32() * 4.0f32 - 4.0f32 + 0.05f32 * std.f32.sin(t)
+            lights[i].pos_radius[1u64] = 1.0f32 + 0.05f32 * std.f32.cos(t)
+        }
+        actors[0u64].stamp = frame + 1u64
+        step_and_keep(mut p, lights, [], actors, room_camera())
+        assert p.views.len() == p.requested
+        for e in p.entries { if e.valid { longest = std.num.max(longest, p.generation - e.exact) } }
+    }
+    assert longest > 0u64 && longest <= 2u64 * all
+    // At rest all of them are soon right.
+    for _ in 0u64..all { step_and_keep(mut p, lights, [], actors, room_camera()) }
+    assert p.held == 0u64
+}
+
+test "faces that come into view get their shadow in the same picture" {
+    let p = plan_of(mapped(2u64), .Compact)
+    let lights: [art.RadianceLight; 2] = [lamp_at(-2.0f32), lamp_at(2.0f32)]
+    run_plan(mut p, lights, [], [])
+    assert p.requested > 2u64 && p.requested <= p.budget.empty
+    assert p.views.len() == p.requested && p.waiting_for_depth == 0u64
 }

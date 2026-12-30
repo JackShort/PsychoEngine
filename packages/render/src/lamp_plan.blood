@@ -40,6 +40,10 @@ pub const LAMP_SHRINK_FRAMES: u32 = 120u32
 /// Frames after which a face that shows older depth goes before all others that
 /// wait for the same reason, however small it is on screen.
 pub const LAMP_LATE: u64 = 8u64
+/// How far a lamp may get from where its depth was drawn, as a share of its
+/// range, and the cosine of how far it may turn, for that depth to stand in.
+priv const LAMP_STRAY: f32 = 0.08f32
+priv const LAMP_TURNED: f32 = 0.995f32
 /// How far moving casters get on screen, in pixels, before their shadow follows.
 priv const LAMP_STEP: f32 = 0.5f32
 /// Frames between two rounds of new detail while the camera moves. The
@@ -78,9 +82,9 @@ pub struct LampBudget {
 
 pub fn LampBudget.new(tier: QualityTier) -> LampBudget {
     match tier {
-        .Standard => LampBudget { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1.0, statics: 4, empty: 4, composed: 24, legacy_edge: 256, legacy_layers: 12 }
-        .Compact => LampBudget { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, empty: 2, composed: 8, legacy_edge: 128, legacy_layers: 6 }
-        .Mobile => LampBudget { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, empty: 1, composed: 4, legacy_edge: 128, legacy_layers: 6 }
+        .Standard => LampBudget { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1.0, statics: 4, empty: 24, composed: 24, legacy_edge: 256, legacy_layers: 12 }
+        .Compact => LampBudget { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, empty: 16, composed: 8, legacy_edge: 128, legacy_layers: 6 }
+        .Mobile => LampBudget { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, empty: 6, composed: 4, legacy_edge: 128, legacy_layers: 6 }
         .High => LampBudget { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 1.5, statics: 8, empty: 32, composed: 48, legacy_edge: 256, legacy_layers: 12 }
         .Ultra => LampBudget { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 2.0, statics: 12, empty: 48, composed: 64, legacy_edge: 256, legacy_layers: 12 }
     }
@@ -162,20 +166,41 @@ priv fn LampLook.outdated(l: LampLook, now: LampLook, rests: bool, gap: f32) -> 
         || !(zoom >= 0.8f32 && zoom < 1.25f32)
 }
 
+/// Where a face of a lamp looks from, and how.
+@derive(Copy, Eq, Show)
+pub struct LampStand {
+    pub origin: pe_math.Vec3
+    pub axis: pe_math.Vec3
+    pub range: f32
+    pub half: f32
+}
+
+/// Whether depth from here still shows about the same as from `now`. A lamp
+/// that is carried or that sways like a flame gets a step in a frame, and its
+/// shadow may follow a few frames behind. One that is lit somewhere else has
+/// nothing to show.
+fn LampStand.near(s: LampStand, now: LampStand) -> bool {
+    s.range == now.range && s.half == now.half
+        && s.origin.distance(now.origin) <= LAMP_STRAY * now.range
+        && s.axis.dot(now.axis) >= LAMP_TURNED
+}
+
 /// What a static draw must match to be reused.
 @derive(Copy, Eq, Show)
 pub struct LampKey {
     pub lamp: u32
     pub face: u32
     pub clip: pe_math.Mat4
+    pub stand: LampStand
     pub group: u64
     pub sway: u64
 }
 
 /// Whether depth drawn for this key can stand in for `now` until its turn:
-/// the lamp is where it was, and only casters around it have changed.
+/// casters around the lamp have changed, or it went a little way itself.
+/// Whoever reads the depth takes the view that it was drawn with.
 priv fn LampKey.serves(k: LampKey, now: LampKey) -> bool {
-    k.lamp == now.lamp && k.face == now.face && k.clip == now.clip
+    k.lamp == now.lamp && k.face == now.face && (k.clip == now.clip || k.stand.near(now.stand))
 }
 
 @derive(Copy, Eq, Show)
@@ -209,7 +234,13 @@ pub struct LampEntry {
     /// Pixels that a metre may take on screen where the lamp reaches.
     priv scale: f32
     pub want: u32
+    /// The tile that its depth is in.
     pub tile: Option<LampTile>
+    /// One of another size that takes over as soon as its depth is drawn.
+    /// Until then the face shows what it has.
+    pub next: Option<LampTile>
+    /// Its tile had to go for the new one, whose depth this frame must draw.
+    priv at_once: bool
     pub age: u32
     /// The shader reads this face's tile this frame.
     pub valid: bool
@@ -414,6 +445,25 @@ pub fn LampTiles.give(mut t: LampTiles, tile: LampTile) {
         y = py
     }
     let _ = t.free[level.to_u64()].insert(corner(x, y))
+}
+
+/// Whether there is room for a tile of `level` once this one is given back.
+priv fn LampTiles.holds(t: LampTiles, tile: LampTile, level: u32) -> bool {
+    for k in 0u32..level + 1u32 { if !t.free[k.to_u64()].is_empty() { return true } }
+    let at = tile.level
+    let (x, y) = (tile.x, tile.y)
+    while at > level {
+        let s = t.size(at)
+        let (px, py) = (x / (2u32 * s) * (2u32 * s), y / (2u32 * s) * (2u32 * s))
+        let four: [u64; 4] = [corner(px, py), corner(px + s, py), corner(px, py + s), corner(px + s, py + s)]
+        for b in four {
+            if b != corner(x, y) && !t.free[at.to_u64()].contains(b) { return false }
+        }
+        at -= 1u32
+        x = px
+        y = py
+    }
+    true
 }
 
 pub fn LampTiles.free_texels(t: LampTiles) -> u64 {
@@ -809,6 +859,7 @@ pub fn LampPlan.film(mut p: LampPlan) {
 pub fn LampPlan.clear(mut p: LampPlan) {
     for i in 0u64..p.entries.len() {
         if p.entries[i].tile is .Some(t) { p.tiles.give(t) }
+        if p.entries[i].next is .Some(t) { p.tiles.give(t) }
     }
     p.entries.clear()
     p.updates.clear()
@@ -901,7 +952,10 @@ pub fn LampPlan.plan(mut p: LampPlan, lamps: [art.RadianceLight], camera: LampCa
         p.measure(active.view_of(), lamps, camera)
         // No requests disturbed the order, newest faces first. Keep
         // their depths so that switching maps back on can use them.
-        park_entries(mut p.entries)
+        let all = std.mem.take(mut p.entries)
+        let _ = p.settle(mut all)
+        park_entries(mut all)
+        p.entries = move all
     }
     p.regrow = false
     if ask.plugins { p.export_layers() }
@@ -967,6 +1021,8 @@ pub fn LampPlan.apply_resize(mut p: LampPlan) -> Option<Vec<LampMove>> {
     let level: Vec<u32> = []
     for i in 0u64..p.entries.len() {
         level.push(match p.entries[i].tile { .Some(t) => t.level, .None => none })
+        // What waits to take over finds its place in the new one.
+        p.entries[i].next = .None
     }
     let requested = p.seen_now()
     let total = 0u64
@@ -1207,7 +1263,12 @@ priv fn LampPlan.ask_lamp(
     let ahead = camera.forward.scale(distance + range * 0.5f32).sub(delta).normalize_or_zero()
     for face in 0u64..6u64 {
         let .Some((axis, half)) = fp.seen[face] else { continue }
-        let key = LampKey { lamp: k.to_u32(), face: face.to_u32(), clip: lamp_projection(origin, axis, half, range), group: stamps[face], sway: sways[face] }
+        let key = LampKey {
+            lamp: k.to_u32(), face: face.to_u32()
+            clip: lamp_projection(origin, axis, half, range)
+            stand: LampStand { origin, axis, range, half }
+            group: stamps[face], sway: sways[face]
+        }
         let stays = 1.0f32
         if p.faces_at.get(key.lamp, key.face) is .Some(i) {
             if p.entries[i].seen + 1u64 == p.generation {
@@ -1260,8 +1321,8 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
             e.carried = false
             if e.origin.distance(r.origin) < LAMP_CARRIED && e.axis == r.axis && e.range == r.range && e.half == r.half {
                 let before = e.key.clip
-                if e.drawn is .Some(k) { if k.clip == before { e.drawn = .Some(LampKey { clip: r.key.clip, ..k }) } }
-                if e.shown is .Some(k) { if k.clip == before { e.shown = .Some(LampKey { clip: r.key.clip, ..k }) } }
+                if e.drawn is .Some(k) { if k.clip == before { e.drawn = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
+                if e.shown is .Some(k) { if k.clip == before { e.shown = .Some(LampKey { clip: r.key.clip, stand: r.key.stand, ..k }) } }
             }
         }
         e.origin = r.origin
@@ -1269,20 +1330,17 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
         // two levels too large shrinks. One two levels too small, which
         // a full atlas handed out, grows into free space or that of
         // parked faces, and one level too small grows too when the
-        // atlas just grew.
+        // atlas just grew. The face shows its old tile until the depth of
+        // the new one is drawn.
+        e.at_once = false
         if e.tile is .Some(t) {
-            if t.level + 1u32 < r.want {
-                p.tiles.give(t)
-                e.tile = .None
-            } else if t.level > r.want + 1u32 || (p.regrow && t.level > r.want) {
-                match p.tiles.take(r.want) {
-                    .Some(larger) => {
-                        p.tiles.give(t)
-                        e.tile = .Some(larger)
-                        e.forget()
-                    }
-                    .None => if t.level > r.want + 1u32 { grow.push(next.len()) }
-                }
+            if e.next is .Some(n) && n.level != r.want {
+                p.tiles.give(n)
+                e.next = .None
+            }
+            if e.next is .None && (t.level + 1u32 < r.want || t.level > r.want + 1u32 || (p.regrow && t.level > r.want)) {
+                e.next = p.tiles.take(r.want)
+                if e.next is .None && t.level > r.want + 1u32 { grow.push(next.len()) }
             }
         }
         if e.tile is .None { e.forget() }
@@ -1301,25 +1359,27 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
         next.push(move e)
     }
     // Parked faces keep their depth, the least recently seen first out.
+    p.settle(mut old)
     old.sort_by { a, b => b.seen.cmp(a.seen) }
+    let replaced = 0u64
     for i in grow {
         loop {
-            if p.tiles.take(next[i].want) is .Some(larger) {
-                if next[i].tile is .Some(t) { p.tiles.give(t) }
-                next[i].tile = .Some(larger)
-                next[i].forget()
-                break
-            }
+            next[i].next = p.tiles.take(next[i].want)
+            if next[i].next is .Some(_) { break }
             if !old.is_empty() {
                 p.drop_last(mut old)
                 continue
             }
             // Its own tile may stand where the larger one goes, as
-            // when a lone face wishes for the whole atlas.
+            // when a lone face wishes for the whole atlas. No more of them
+            // than this frame draws.
             let .Some(small) = next[i].tile else { break }
+            if replaced >= p.budget.empty || !p.tiles.holds(small, next[i].want) { break }
             p.tiles.give(small)
             next[i].tile = p.tiles.take(next[i].want)
-            if next[i].tile is .Some(_) { next[i].forget() } else { next[i].tile = p.tiles.take(small.level) }
+            next[i].forget()
+            next[i].at_once = true
+            replaced += 1u64
             break
         }
     }
@@ -1332,16 +1392,19 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
                 level += 1u32
             }
             if next[i].tile is .Some(_) { break }
-            // Free the space of a parked face, then of the least important request.
+            // Free the space of a parked face, then that of tiles which wait to
+            // take over, and then of the least important request.
             if !old.is_empty() {
                 p.drop_last(mut old)
                 continue
             }
+            if p.settle(mut next) || p.shrink_one(mut next) { continue }
             let j = next.len()
             while j > i + 1u64 && next[j - 1u64].tile is .None { j -= 1u64 }
             if j <= i + 1u64 { break }
             if next[j - 1u64].tile is .Some(t) { p.tiles.give(t) }
             next[j - 1u64].tile = .None
+            next[j - 1u64].at_once = false
             next[j - 1u64].forget()
             p.evicted += 1u64
         }
@@ -1349,6 +1412,35 @@ priv fn LampPlan.allocate(mut p: LampPlan, move requests: Vec<LampRequest>) {
     park_entries(mut old)
     for e in move old { next.push(move e) }
     p.entries = move next
+}
+
+/// Leaves these faces with the tiles whose depth they show, and tells
+/// whether that has freed any.
+priv fn LampPlan.settle(mut p: LampPlan, mut faces: Vec<LampEntry>) -> bool {
+    let any = false
+    for i in 0u64..faces.len() {
+        let .Some(n) = faces[i].next else { continue }
+        p.tiles.give(n)
+        faces[i].next = .None
+        any = true
+    }
+    any
+}
+
+/// Halves the tile of the least important face that has one two levels too
+/// large, without waiting for its turn, and tells whether there was one.
+priv fn LampPlan.shrink_one(mut p: LampPlan, mut faces: Vec<LampEntry>) -> bool {
+    let i = faces.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(t) = faces[i].tile else { continue }
+        if t.level + 1u32 >= faces[i].want { continue }
+        p.tiles.give(t)
+        faces[i].tile = p.tiles.take(faces[i].want)
+        faces[i].forget()
+        return true
+    }
+    false
 }
 
 /// Take the last of the parked faces out and free its tile.
@@ -1366,7 +1458,7 @@ priv fn LampPlan.new_entry(p: LampPlan, r: LampRequest) -> LampEntry {
         key: r.key, axis: r.axis, range: r.range, half: r.half
         near: 0.0f32, importance: 0.0f32, scale: 0.0f32
         want: r.want
-        tile: .None
+        tile: .None, next: .None, at_once: false
         age: 0u32
         valid: false
         actors: 0u64
@@ -1422,6 +1514,8 @@ priv struct LampTurns {
     due: Vec<LampTurn>
     /// How many draws are left for faces with nothing to show.
     empty: u64
+    /// Faces whose other tile is drawn with what those leave.
+    grown: Vec<u64>
     /// How many faces are left that wait for a change or for detail.
     later: u64
 }
@@ -1443,6 +1537,7 @@ priv fn LampPlan.turns(p: LampPlan, requested: u64) -> LampTurns {
     // The faces of one round share a cut.
     let round = p.detail.rests || p.generation >= p.refreshed_at + LAMP_ROUND
     let empty = 0u64
+    let grown: Vec<u64> = []
     let due: Vec<LampTurn> = []
     let left = LAMP_VIEWS
     for i in 0u64..requested {
@@ -1462,8 +1557,10 @@ priv fn LampPlan.turns(p: LampPlan, requested: u64) -> LampTurns {
             .None => if e.shows(now, p.hold) { due.push(rank) } else { empty += 1u64 }
             .Some(k) => {
                 if k != now {
-                    rank.changed = k.group != now.group
+                    rank.changed = k.group != now.group || k.clip != now.clip
                     due.push(rank)
+                } else if e.next is .Some(_) {
+                    grown.push(i)
                 } else if round && e.cut {
                     let gap = pe_math.f32_max(e.origin.distance(p.look.eye) - e.range, 0.0f32)
                     if e.look.outdated(p.look, p.detail.rests, gap) {
@@ -1491,7 +1588,11 @@ priv fn LampPlan.turns(p: LampPlan, requested: u64) -> LampTurns {
         if due[i].detail || due[i].changed { later += 1u64 }
     }
     due.truncate(take)
-    LampTurns { empty: std.num.min(empty, p.budget.empty - take), due, later }
+    let bare = std.num.min(empty, p.budget.empty - take)
+    let change = std.num.min(grown.len(), p.budget.empty - take - bare)
+    later += grown.len() - change
+    grown.truncate(change)
+    LampTurns { empty: bare, grown, due, later }
 }
 
 @derive(Copy)
@@ -1546,10 +1647,13 @@ priv fn LampPlan.schedule(mut p: LampPlan) {
         turn[t.at] = true
         detail[t.at] = t.detail
     }
-    let (movers, behind) = p.movers(count, turns.empty + turns.due.len(), turn.view_of())
+    for i in turns.grown { turn[i] = true }
+    let (movers, behind) = p.movers(count, turns.empty + turns.due.len() + turns.grown.len(), turn.view_of())
     for i in movers { moves[i] = true }
     p.waiting = turns.later + behind
+    // Those that gave their tile away come before all others that show nothing.
     let room = turns.empty
+    for i in 0u64..count { if p.entries[i].at_once { room = less_or_zero(room, 1u64) } }
     let slot = 0u64
     for i in 0u64..count {
         p.entries[i].valid = false
@@ -1559,9 +1663,17 @@ priv fn LampPlan.schedule(mut p: LampPlan) {
         let now = p.entries[i].wanted(tile)
         let kept = p.entries[i].kept(now, p.cache, p.hold)
         let shows = p.entries[i].shows(now, p.hold)
-        let first = kept is .None && !shows && room > 0u64
-        if first { room -= 1u64 }
+        let first = kept is .None && !shows && (p.entries[i].at_once || room > 0u64)
+        if first && !p.entries[i].at_once { room -= 1u64 }
         let fresh = turn[i] || first
+        if fresh && p.entries[i].next is .Some(other) {
+            p.tiles.give(tile)
+            tile = other
+            now = p.entries[i].wanted(tile)
+            p.entries[i].tile = .Some(tile)
+            p.entries[i].next = .None
+            p.entries[i].forget()
+        }
         let compose = p.cache && (fresh || moves[i])
         // It goes on with what its tile shows.
         let behind = !fresh && (kept is .None || (p.cache && !compose && (p.entries[i].actors != p.entries[i].shown_actors || p.entries[i].shown != kept)))
@@ -1572,6 +1684,8 @@ priv fn LampPlan.schedule(mut p: LampPlan) {
         }
         let key = p.entries[i].key
         let depth: Option<LampKey> = if fresh { .Some(now) } else if behind { p.entries[i].shown } else { kept }
+        // Older depth is read, and drawn over, from where it was drawn.
+        let from = depth ?? now
         if detail[i] {
             p.refreshed += 1u64
             p.refreshed_at = p.generation
@@ -1579,9 +1693,9 @@ priv fn LampPlan.schedule(mut p: LampPlan) {
         if fresh || compose {
             let draw = LampDraw {
                 slot, tile
-                clip: key.clip
-                axis: p.entries[i].axis
-                volume: LampVolume.new(key.clip, p.entries[i].origin, p.entries[i].range, p.entries[i].half)
+                clip: from.clip
+                axis: from.stand.axis
+                volume: LampVolume.new(from.clip, from.stand.origin, from.stand.range, from.stand.half)
             }
             if fresh {
                 p.updates.push(draw)
@@ -1612,7 +1726,7 @@ priv fn LampPlan.schedule(mut p: LampPlan) {
         p.face_words[index / 2u64] |= (p.views.len().to_u32() + 1u32) << (16u64 * (index % 2u64)).to_u32()
         if key.lamp.to_u64() >= LAMP_UNIFORM_LAMPS { p.overflow_faces_used = true }
         p.views.push(LampViewGpu.from_tile(
-            key.clip, ShadowTile { x: tile.x, y: tile.y, size: tile.size }, p.edge,
+            from.clip, ShadowTile { x: tile.x, y: tile.y, size: tile.size }, p.edge,
             p.entries[i].near, p.entries[i].range, p.entries[i].half,
         ))
     }
@@ -1647,7 +1761,7 @@ priv fn LampPlan.export_layers(mut p: LampPlan) {
     for layer in 0u64..p.legacy.len() {
         let .Some(held) = p.legacy[layer] else { continue }
         let .Some(i) = p.exported(held) else { continue }
-        let clip = p.entries[i].key.clip
+        let clip = match p.entries[i].shown { .Some(k) => k.clip, .None => p.entries[i].key.clip }
         p.legacy_matrices[layer] = clip
         p.legacy_slots[held.lamp.to_u64() * 6u64 + held.face.to_u64()] = layer.to_u8() + 1u8
         if fresh[layer] || !(p.entries[i].state is .Cached | .Held) {
