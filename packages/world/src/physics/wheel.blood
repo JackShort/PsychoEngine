@@ -23,6 +23,9 @@ pub struct Wheel {
     pub brake: f32
     /// Limit suspension contacts to a subset of the solid chassis mask.
     pub mask: u32 = std.u32.MAX
+    /// Optional approach distance in metres for a second wheel touching down.
+    /// Zero keeps discrete contact and the existing replay representation.
+    pub landing_window: f32 = 0.0f32
 }
 
 pub fn Wheel.default() -> Wheel {
@@ -51,6 +54,7 @@ pub fn Wheel.validate(w: Wheel) -> Result<(), str> {
         || std.f64.abs(axis.dot(forward)) > 0.001
         || !physics_within(w.radius, 0.01f32, 10.0f32)
         || !physics_within(w.rest_length, 0.01f32, 10.0f32)
+        || !physics_within(w.landing_window, 0.0f32, 0.05f32)
         || !physics_within(w.stiffness, 0.0f32, 1.0e7f32)
         || !physics_within(w.damping, 0.0f32, 1.0e6f32)
         || !physics_within(w.friction, 0.0f32, 8.0f32)
@@ -66,6 +70,7 @@ pub fn Wheel.canonicalize(mut w: Wheel) {
     w.mount = zero3(w.mount)
     w.axis = zero3(w.axis)
     w.forward = zero3(w.forward)
+    w.landing_window = zero_f32(w.landing_window)
     w.stiffness = zero_f32(w.stiffness)
     w.damping = zero_f32(w.damping)
     w.friction = zero_f32(w.friction)
@@ -218,6 +223,7 @@ priv fn Physics.wheel_contacts_at(
     let q = quat_d(entry.pose.rotation)
     let nw_f = wheels.len().to_f64()
     let contacts = Vec.with_capacity<WheelContact>(wheels.len())
+    let pending = 0u64
     for i in 0u64..wheels.len() {
         let wheel = wheels[i]
         wheel.validate()?
@@ -245,44 +251,147 @@ priv fn Physics.wheel_contacts_at(
             lateral_speed: 0.0f32
             force: [0.0f32, 0.0f32, 0.0f32]
         }
-        if c.hit is .Some(h) {
-            let point = vec3_d(h.point)
-            let n = vec3_d(h.normal).normalize()
-            let (has_surf, surf_idx) = w.find_body(h.id)
-            let hz = HZ.to_f64() / w.step_rate.to_f64()
-            let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx].view(), point, hz) } else { pe_math.DVec3.zero() }
-            let relative = wheel_entry_velocity(entry, point, hz).sub(surf_v)
-            let direction = q.mul_vec3(vec3_d(wheel.forward))
-            let forward = direction.sub(n.scale(direction.dot(n))).normalize()
-            let lateral = forward.cross(n)
-            c.center = arr_f32(p.add(axis.scale(h.distance.to_f64())))
-            c.forward_speed = zero_f32(relative.dot(forward).to_f32())
-            c.lateral_speed = zero_f32(relative.dot(lateral).to_f32())
-            let raw_comp = wheel.rest_length - h.distance + h.penetration
-            let max_comp = wheel.rest_length + wheel.radius
-            c.compression = if raw_comp < 0.0f32 { 0.0f32 } else if raw_comp > max_comp { max_comp } else { raw_comp }
-            let spring = wheel.stiffness.to_f64() * c.compression.to_f64()
-            let damper = wheel.damping.to_f64() * relative.dot(n)
-            let normal = pe_math.f64_max(spring - damper, 0.0)
-            let material = if has_surf { w.entries[surf_idx].view().body.view().friction } else { w.config.terrain_friction }
-            let grip = normal * std.f64.sqrt(material.to_f64() * wheel.friction.to_f64())
-            let inv_fwd = wheel_inverse_mass(entry, point, forward)
-                + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, forward) } else { 0.0 }
-            let res_fwd = -relative.dot(forward) * hz / (inv_fwd * nw_f)
-            let inv_lat = wheel_inverse_mass(entry, point, lateral)
-                + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, lateral) } else { 0.0 }
-            let res_lat = -relative.dot(lateral) * hz / (inv_lat * nw_f)
-            let brake = wheel.brake.to_f64()
-            let drive = wheel.drive.to_f64() + pe_math.f64_clamp(res_fwd, -brake, brake)
-            let tyre = forward.scale(drive).add(lateral.scale(res_lat))
-            c.force = arr_f32(n.scale(normal).add(clamp_length_max(tyre, grip)))
+        if c.hit is .None && wheel.landing_window > 0.0f32 {
+            pending = pending | (1u64 << i)
         }
+        w.resolve_wheel_force(entry, q, p, axis, wheel, nw_f, mut c)
         if !c.valid() {
             return .Err("Invalid wheel force on ${id}")
         }
         contacts.push(move c)
     }
+    // A free chassis must reach a surface normally. A second cast is only
+    // needed on opted-in misses after an ordinary wheel takes the load.
+    if pending != 0u64 && wheel_has_support(contacts.view_of()) {
+        for i in 0u64..wheels.len() {
+            if (pending & (1u64 << i)) == 0u64 { continue }
+            w.integrate_wheel_touch(x, terrain, place, wheels[i], nw_f, mut contacts[i])
+            if !contacts[i].valid() { return .Err("Invalid wheel force on ${id}") }
+        }
+    }
     .Ok(move contacts)
+}
+
+@inline
+priv fn Physics.resolve_wheel_force(
+    w: Physics, entry: BodyEntry, q: pe_math.DQuat, p: pe_math.DVec3, axis: pe_math.DVec3,
+    wheel: Wheel, nw_f: f64, mut c: WheelContact,
+) {
+    if c.hit is .Some(h) {
+        let point = vec3_d(h.point)
+        let n = vec3_d(h.normal).normalize()
+        let (has_surf, surf_idx) = w.find_body(h.id)
+        let hz = HZ.to_f64() / w.step_rate.to_f64()
+        let surf_v = if has_surf { wheel_entry_velocity(w.entries[surf_idx].view(), point, hz) } else { pe_math.DVec3.zero() }
+        let relative = wheel_entry_velocity(entry, point, hz).sub(surf_v)
+        let direction = q.mul_vec3(vec3_d(wheel.forward))
+        let forward = direction.sub(n.scale(direction.dot(n))).normalize()
+        let lateral = forward.cross(n)
+        c.center = arr_f32(p.add(axis.scale(h.distance.to_f64())))
+        c.forward_speed = zero_f32(relative.dot(forward).to_f32())
+        c.lateral_speed = zero_f32(relative.dot(lateral).to_f32())
+        let raw_comp = wheel.rest_length - h.distance + h.penetration
+        let max_comp = wheel.rest_length + wheel.radius
+        c.compression = if raw_comp < 0.0f32 { 0.0f32 } else if raw_comp > max_comp { max_comp } else { raw_comp }
+        let spring = wheel.stiffness.to_f64() * c.compression.to_f64()
+        let damper = wheel.damping.to_f64() * relative.dot(n)
+        let normal = pe_math.f64_max(spring - damper, 0.0)
+        let material = if has_surf { w.entries[surf_idx].view().body.view().friction } else { w.config.terrain_friction }
+        let grip = normal * std.f64.sqrt(material.to_f64() * wheel.friction.to_f64())
+        let inv_fwd = wheel_inverse_mass(entry, point, forward)
+            + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, forward) } else { 0.0 }
+        let res_fwd = -relative.dot(forward) * hz / (inv_fwd * nw_f)
+        let inv_lat = wheel_inverse_mass(entry, point, lateral)
+            + if has_surf { wheel_inverse_mass(w.entries[surf_idx].view(), point, lateral) } else { 0.0 }
+        let res_lat = -relative.dot(lateral) * hz / (inv_lat * nw_f)
+        let brake = wheel.brake.to_f64()
+        let drive = wheel.drive.to_f64() + pe_math.f64_clamp(res_fwd, -brake, brake)
+        let tyre = forward.scale(drive).add(lateral.scale(res_lat))
+        c.force = arr_f32(n.scale(normal).add(clamp_length_max(tyre, grip)))
+    }
+}
+
+priv fn wheel_has_support(contacts: [WheelContact]) -> bool {
+    for i in 0u64..contacts.len() {
+        if contacts[i].hit is .Some(h) && h.normal[1] > 0.65f32 && contacts[i].force[1] > 0.0f32 {
+            return true
+        }
+    }
+    false
+}
+
+/// The normal and both endpoints must belong to the interior of a single
+/// planar support. A ledge, wall, moving body or rounded edge cannot bridge
+/// the swept interval. A convex face contains the entire joining segment.
+@deterministic
+priv fn same_wheel_face(
+    support: BodyEntry, n: pe_math.DVec3, start: pe_math.DVec3, finish: pe_math.DVec3,
+) -> bool {
+    let body = support.body.view()
+    if !(body.kind is .Static) { return false }
+    let .Box { half_extents } = body.shape else { return false }
+    let inv = quat_d(support.pose.rotation).conjugate()
+    let local = inv.mul_vec3(n).abs()
+    let origin = vec3_d(support.pose.translation)
+    let a = inv.mul_vec3(start.sub(origin)).abs()
+    let b = inv.mul_vec3(finish.sub(origin)).abs()
+    let face = false
+    for i in 0u64..3u64 {
+        if dvec3_get(local, i) > 0.999999 {
+            face = true
+        } else {
+            let limit = half_extents[i].to_f64() - CAST_EPS
+            if dvec3_get(a, i) >= limit || dvec3_get(b, i) >= limit { return false }
+        }
+    }
+    face
+}
+
+/// A sphere just short of the road can still reach it during this step.
+/// Keep full extension, no spring preload, and integrate only the fraction
+/// of the step after contact. Fade the outer half of the search window so
+/// the distance bound cannot introduce a second discontinuity.
+priv fn Physics.integrate_wheel_touch(
+    w: Physics, x: QueryIndex, terrain: Terrain, place: u64, wheel: Wheel,
+    nw_f: f64, mut c: WheelContact,
+) {
+    let entry = w.entries[place].view()
+    let q = quat_d(entry.pose.rotation)
+    let p = vec3_d(entry.pose.translation).add(q.mul_vec3(vec3_d(wheel.mount)))
+    let axis = q.mul_vec3(vec3_d(wheel.axis)).normalize()
+    let center = p.add(axis.scale(wheel.rest_length.to_f64()))
+    let hz = HZ.to_f64() / w.step_rate.to_f64()
+    let speed = wheel_entry_velocity(entry, center, hz)
+    if axis.y >= -0.65 || speed.dot(axis) <= 0.0 { return }
+    let reach = wheel.landing_window.to_f64()
+    let ask = Asked.new_in(.Sphere { radius: wheel.radius }, std.Cow.new(Built.None),
+        center, q, axis.scale(reach), w.config.plane)
+    ask.layer = entry.body.view().layer
+    ask.mask = wheel.mask & entry.body.view().mask
+    ask.sensors = false
+    ask.ground = false
+    ask.left_out = [place, NO_PLACE]
+    let .Some(found) = x.first(w, terrain, ask) else { return }
+    if found.place >= w.entries.len() { return }
+    let n = found.normal().normalize()
+    let alignment = -n.dot(axis)
+    if n.y < 0.65 || alignment < 0.96 { return }
+    let travel = found.distance.to_f64()
+    let closing = -speed.dot(n)
+    if closing <= 0.0 || travel <= 0.0 || travel >= reach { return }
+    let time = travel * alignment / closing
+    if time * hz >= 1.0 { return }
+    let at = center.add(speed.scale(time)).sub(n.scale(wheel.radius.to_f64()))
+    if !same_wheel_face(w.entries[found.place].view(), n, center, at) { return }
+    let fade = pe_math.f64_max(0.0, 2.0 * travel / reach - 1.0)
+    let share = (1.0 - time * hz) * (1.0 - fade * fade * (3.0 - 2.0 * fade))
+    let h = found.hit(w.entries.view_of(), terrain, w.config.terrain_surface)
+    h.distance += wheel.rest_length
+    h.fraction = h.distance / (wheel.rest_length + wheel.landing_window)
+    c.hit = .Some(move h)
+    w.resolve_wheel_force(entry, q, p, axis, wheel, nw_f, mut c)
+    c.center = arr_f32(center)
+    c.force = arr_f32(vec3_d(c.force).scale(share))
 }
 
 /// Evaluates all queued wheel actions for active bodies before stepping.

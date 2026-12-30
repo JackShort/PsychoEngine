@@ -353,6 +353,122 @@ test "wheel mask excludes a rider from suspension without widening chassis conta
     assert wheel.mask == 1u32 && issues.is_empty()
 }
 
+priv fn wheel_drop_world(down: f32, forward: f32, length: f32, ground_kind: BodyKind) -> Physics {
+    let w = Physics.default()
+    let chassis = parity_box(.Dynamic, 0.1f32, 0.1f32, 0.3f32)
+    chassis.velocity = [0.0f32, -down, forward]
+    chassis.layer = 4u32
+    chassis.mask = 1u32
+    assert w.insert("frame", chassis, [0.0f32, 0.614f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let floor = parity_box(ground_kind, 2.0f32, 0.1f32, length)
+    floor.layer = 1u32
+    assert w.insert("slab", floor, [0.0f32, -0.1f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    move w
+}
+
+priv fn wheel_drop_sample() -> Wheel {
+    let wheel = Wheel.default()
+    wheel.mount = [0.0f32, 0.0f32, -0.50f32]
+    wheel.rest_length = 0.26f32
+    wheel.radius = 0.35f32
+    wheel.damping = 250.0f32
+    wheel.stiffness = 5000.0f32
+    wheel
+}
+
+test "landing window weights only the post-contact part of a missing suspension step" {
+    let terrain = parity_flat_terrain()
+    let w = wheel_drop_world(3.0f32, 0.0f32, 2.0f32, .Static)
+    let ordinary = wheel_drop_sample()
+    let extended = ordinary
+    extended.landing_window = 0.018f32
+    let front = ordinary
+    front.mount = [0.0f32, -0.012f32, 0.50f32]
+    let .Ok(before) = w.wheel_contacts(terrain, "frame", [ordinary, front]) else { assert false; return }
+    let .Ok(after) = w.wheel_contacts(terrain, "frame", [extended, front]) else { assert false; return }
+    let .Ok(reverse) = w.wheel_contacts(terrain, "frame", [front, extended]) else { assert false; return }
+    assert before[0u64].hit is .None
+    assert before[1u64].force == after[1u64].force
+    assert after[0u64].force == reverse[1u64].force
+    let .Some(hit) = after[0u64].hit else { assert false; return }
+    assert hit.id == "slab"
+    // 4 mm short at 3 m/s and 60 Hz gives 92% of the 750 N damper.
+    assert std.f32.abs(after[0u64].force[1] - 690.0f32) < 1.0f32
+    assert after[0u64].compression == 0.0f32
+    assert after[0u64].center == before[0u64].center
+    let .Ok(flying) = w.wheel_contacts(terrain, "frame", [extended]) else { assert false; return }
+    assert flying[0u64].hit is .None
+    let masked = extended
+    masked.mask = 2u32
+    let .Ok(excluded) = w.wheel_contacts(terrain, "frame", [masked, front]) else { assert false; return }
+    assert excluded[0u64].hit is .None
+}
+
+test "landing window ignores ledges, moving obstacles, separating motion and late arrivals" {
+    let terrain = parity_flat_terrain()
+    let rear = wheel_drop_sample()
+    rear.landing_window = 0.018f32
+    let front = wheel_drop_sample()
+    front.mount = [0.0f32, -0.04f32, 0.50f32]
+    for i in 0u64..4u64 {
+        let speed = [3.0f32, 3.0f32, -0.20f32, 0.08f32][i]
+        let w = wheel_drop_world(speed, -10.0f32, if i == 0u64 { 0.505f32 } else { 2.0f32 },
+            if i == 1u64 { .Kinematic } else { .Static })
+        let .Ok(c) = w.wheel_contacts(terrain, "frame", [rear, front]) else { assert false; return }
+        assert c[1u64].hit is .Some(_)
+        assert c[0u64].hit is .None
+        assert c[0u64].force == [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "landing window closes the damper discontinuity without changing established contact" {
+    let terrain = parity_flat_terrain()
+    let w = wheel_drop_world(3.0f32, 0.0f32, 2.0f32, .Static)
+    let front = wheel_drop_sample()
+    front.mount = [0.0f32, -0.012f32, 0.50f32]
+    let short = wheel_drop_sample()
+    short.mount[1] = -0.0039f32
+    short.landing_window = 0.018f32
+    let loaded = short
+    loaded.mount[1] = -0.0041f32
+    let old = loaded
+    old.landing_window = 0.0f32
+    let .Ok(a) = w.wheel_contacts(terrain, "frame", [short, front]) else { assert false; return }
+    let .Ok(b) = w.wheel_contacts(terrain, "frame", [loaded, front]) else { assert false; return }
+    let .Ok(c) = w.wheel_contacts(terrain, "frame", [old, front]) else { assert false; return }
+    assert a[0u64].force[1] > 745.0f32
+    assert std.f32.abs(a[0u64].force[1] - b[0u64].force[1]) < 4.0f32
+    assert b[0u64].force == c[0u64].force
+    assert b[0u64].compression == c[0u64].compression
+}
+
+test "landing window defaults preserve wheel replay bytes and reject invalid distances" {
+    let issues = Vec.new<Issue>()
+    let .Ok(v) = try std.json.Value.parse(r#"{"type":"wheel","value":{"landingWindow":0.018}}"#) else { assert false; return }
+    let .Some(.Wheel { wheel }) = BodyAction.from_json(move v, "wheel", mut issues) else { assert false; return }
+    assert issues.is_empty() && wheel.landing_window == 0.018f32
+    let bad = wheel
+    bad.landing_window = -0.001f32
+    assert bad.validate() is .Err(_)
+    bad.landing_window = 0.051f32
+    assert bad.validate() is .Err(_)
+    let .Ok(j) = try std.json.Value.parse(r#"{"type":"wheel","value":{"landingWindow":0.0}}"#) else { assert false; return }
+    let .Some(.Wheel { wheel: explicit }) = BodyAction.from_json(move j, "wheel", mut issues) else { assert false; return }
+    assert explicit == Wheel.default()
+    let a = wheel_drop_world(3.0f32, 0.0f32, 2.0f32, .Static)
+    let b = wheel_drop_world(3.0f32, 0.0f32, 2.0f32, .Static)
+    let c = wheel_drop_world(3.0f32, 0.0f32, 2.0f32, .Static)
+    assert a.apply("frame", .Wheel { wheel: Wheel.default() }) is .Ok(_)
+    assert b.apply("frame", .Wheel { wheel: explicit }) is .Ok(_)
+    assert c.apply("frame", .Wheel { wheel }) is .Ok(_)
+    assert a.snapshot_json() == b.snapshot_json()
+    assert !a.snapshot_json().contains("landingWindow")
+    assert c.snapshot_json().contains("landingWindow")
+    assert a.digest_u64() == b.digest_u64()
+    assert a.digest_u64() != c.digest_u64()
+}
+
+
 test "four-wheel vehicle settles on suspension, accelerates with drive and brakes" {
     let terrain = Terrain.flat(0.0f32)
     let w = Physics.default()
