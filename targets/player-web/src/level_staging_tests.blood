@@ -104,7 +104,7 @@ test "web private opening agrees with clone and reset and preserves the source j
     assert pe_game_advance(owner, 1u32) == 3i64
 }
 
-test "web private opening leaves live editions, guest modules and material programs to normal navigation" {
+test "web private opening leaves live editions, guest modules and instrumentation to normal navigation" {
     let .Ok(g) = WebGameSession.open(LEVEL_OPENING_WORLD, []) else { assert false; return }
     g.edition = "edited"
     assert g.opening_copy("b") is .Err(_)
@@ -114,10 +114,36 @@ test "web private opening leaves live editions, guest modules and material progr
     g.wasm_bridge.attached = false
     g.instrumented = true
     assert g.opening_copy("b") is .Err(_)
-    g.instrumented = false
-    let _ = g.material_library.masters.insert("m", world.MasterMaterial {})
-    assert g.opening_copy("b") is .Err(_)
     assert g.level_status_json().contains(r#""id":"a""#)
+}
+
+test "web private opening shares material definitions without sharing writes" {
+    let source = LEVEL_OPENING_WORLD.replace(r#""assets":{}"#, r#"
+      "assets":{"ripples":{"format":"surface","source":"","license":"Original",
+        "digest":"0000000000000000000000000000000000000000000000000000000000000000","settings":{"slot":7,"flags":32}}},
+      "materialFunctions":{"wave":{"returns":"f32","params":[{"name":"x","type":"f32"}],"body":"return abs(x);"}},
+      "materials":{"river":{"baseSurface":"ripples","functions":["wave"],
+        "surface":"var o = oe_surface(p); o.roughness = wave(p.uv.x); return o;"}},
+      "materialInstances":{"stream":{"parent":"river","wetness":0.8}}"#)
+    let .Ok(g) = WebGameSession.open(source, []) else { assert false; return }
+    assert g.material_library.programmed()
+    let before = g.run.digest()
+    assert g.opening_copy("missing") is .Err(_)
+    let .Ok(reference) = g.clone_boxed() else { assert false; return }
+    let .Ok(staged) = g.opening_copy("b") else { assert false; return }
+    let expected = reference.view_of_mut()
+    let next = staged.view_of_mut()
+    assert expected[0].reset(.None, .None, .Some("b")) is .Ok(_)
+    assert next[0].reset(.None, .None, .Some("b")) is .Ok(_)
+    assert next[0].run.digest() == expected[0].run.digest()
+    assert next[0].material_library.functions.shares(g.material_library.functions)
+    assert next[0].material_library.masters.shares(g.material_library.masters)
+    assert next[0].material_library.instances.shares(g.material_library.instances)
+    let .Some(look) = next[0].material_library.resolve("stream") else { assert false; return }
+    assert look.base_surface is .Some(id) && id == "ripples"
+    next[0].material_library.masters.clear()
+    assert next[0].material_library.resolve("stream") is .None
+    assert g.material_library.resolve("stream") is .Some(_) && g.run.digest() == before
 }
 
 priv const LEVEL_STAGE_WORLD: str = """
