@@ -230,16 +230,43 @@ priv fn WrapGrid.reach(g: WrapGrid, p: pe_math.Vec3, ring: i32) -> f32 {
 priv struct WrapBinder {
     pub triangles: Vec<[u32; 3]>
     pub corners: Vec<[pe_math.Vec3; 3]>
+    /// A sphere around every triangle, a little too large. The radius of a flat triangle is negative.
+    pub balls: Vec<(pe_math.Vec3, f32)>
     pub normals: Vec<pe_math.Vec3>
     pub grid: WrapGrid
-    pub seen: Vec<u32>
-    pub stamp: u32
-    pub found: Vec<u32>
 }
+
+/// A place on the fine surface that looks for its coarse triangle.
+priv struct WrapAsk {
+    place: u32
+    triangle: u32
+    at: pe_math.Vec3
+    facing: pe_math.Vec3
+}
+
+/// What a search writes. Several threads search the same triangles, each with a record of its own.
+priv struct WrapSearch {
+    asks: Vec<WrapAsk>
+    seen: Vec<u32>
+    stamp: u32
+    found: Vec<u32>
+}
+
+priv fn WrapSearch.over(triangles: u64) -> WrapSearch {
+    WrapSearch { asks: [], seen: Vec.filled<u32>(triangles, 0u32), stamp: 0u32, found: [] }
+}
+
+/// The least number of places and vertices that are worth a thread, and the most records of a search.
+priv const WRAP_ASKS: u64 = 48u64
+priv const WRAP_SEATS: u64 = 192u64
+priv const WRAP_SEARCHES: u64 = 16u64
+/// The mark of a place that is being looked up.
+priv const CLOTH_WRAP_ASKED: u32 = 0xffff_fffeu32
 
 @deterministic
 priv fn WrapBinder.new(rest: [pe_math.Vec3], move triangles: Vec<[u32; 3]>) -> Option<WrapBinder> {
     let corners = Vec.with_capacity<[pe_math.Vec3; 3]>(triangles.len())
+    let balls = Vec.with_capacity<(pe_math.Vec3, f32)>(triangles.len())
     let edges_sum: f32 = 0.0f32
     let any_nonflat = false
     for i in 0u64..triangles.len() {
@@ -248,7 +275,12 @@ priv fn WrapBinder.new(rest: [pe_math.Vec3], move triangles: Vec<[u32; 3]>) -> O
         let b = rest[t[1u64].to_u64()]
         let c = rest[t[2u64].to_u64()]
         let cs: [pe_math.Vec3; 3] = [a, b, c]
-        if !wrap_flat(cs) { any_nonflat = true }
+        if wrap_flat(cs) { balls.push((a, -1.0f32)) } else {
+            any_nonflat = true
+            let middle = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+            let reach = pe_math.f32_max(pe_math.f32_max(vec_len(a.sub(middle)), vec_len(b.sub(middle))), vec_len(c.sub(middle)))
+            balls.push((middle, reach * 1.0001f32))
+        }
         edges_sum = edges_sum + vec_len(a.sub(b)) + vec_len(b.sub(c)) + vec_len(c.sub(a))
         corners.push(cs)
     }
@@ -257,15 +289,12 @@ priv fn WrapBinder.new(rest: [pe_math.Vec3], move triangles: Vec<[u32; 3]>) -> O
     if !std.f32.is_finite(edge) || edge <= 0.0f32 || !any_nonflat { return .None }
     let grid = WrapGrid.new(corners.view_of(), edge)
     let normals = wrap_node_normals(rest, triangles.view_of(), |_i: u64| -> bool { true })
-    let seen = Vec.filled<u32>(triangles.len(), 0u32)
     .Some(WrapBinder {
         triangles: move triangles
         corners: move corners
+        balls: move balls
         normals: move normals
         grid: move grid
-        seen: move seen
-        stamp: 0u32
-        found: Vec.new<u32>()
     })
 }
 
@@ -277,26 +306,27 @@ priv fn WrapBinder.up(b: WrapBinder, tri: u32, foot: [f32; 2]) -> pe_math.Vec3 {
 }
 
 @deterministic
-priv fn WrapBinder.choose(mut b: WrapBinder, p: pe_math.Vec3, facing: pe_math.Vec3) -> u32 {
-    b.stamp += 1u32
+priv fn WrapBinder.choose(b: WrapBinder, mut s: WrapSearch, p: pe_math.Vec3, facing: pe_math.Vec3) -> u32 {
+    s.stamp += 1u32
     let best_d: f32 = 3.4028235e38f32
     let best_i: u32 = CLOTH_WRAP_NONE
-    b.found.clear()
-    for li in 0u64..b.grid.large.len() { b.found.push(b.grid.large[li]) }
+    s.found.clear()
+    for li in 0u64..b.grid.large.len() { s.found.push(b.grid.large[li]) }
     let ring: i32 = 0i32
     while ring <= WRAP_LAST_RING {
-        b.grid.shell(p, ring, mut b.found)
+        b.grid.shell(p, ring, mut s.found)
         if ring == WRAP_LAST_RING {
-            for ti in 0u64..b.triangles.len() { b.found.push(ti.to_u32()) }
+            for ti in 0u64..b.triangles.len() { s.found.push(ti.to_u32()) }
         }
-        for fi in 0u64..b.found.len() {
-            let idx = b.found[fi]
+        for fi in 0u64..s.found.len() {
+            let idx = s.found[fi]
             let iu = idx.to_u64()
-            if b.seen[iu] == b.stamp { continue }
-            b.seen[iu] = b.stamp
-            let cs = b.corners[iu]
-            if wrap_flat(cs) { continue }
-            let (foot, dist) = wrap_closest(p, cs)
+            if s.seen[iu] == s.stamp { continue }
+            s.seen[iu] = s.stamp
+            let (middle, reach) = b.balls[iu]
+            // The sphere tells for most triangles that they are too far away.
+            if reach < 0.0f32 || vec_len(p.sub(middle)) * 0.9999f32 - reach > best_d { continue }
+            let (foot, dist) = wrap_closest(p, b.corners[iu])
             if dist > best_d || (dist == best_d && idx >= best_i) { continue }
             let away = b.up(idx, foot).dot(facing) < 0.0f32
             let adj = dist + (if away { 2.0f32 * b.grid.cell } else { 0.0f32 })
@@ -305,7 +335,7 @@ priv fn WrapBinder.choose(mut b: WrapBinder, p: pe_math.Vec3, facing: pe_math.Ve
                 best_i = idx
             }
         }
-        b.found.clear()
+        s.found.clear()
         if b.grid.reach(p, ring) >= best_d { break }
         ring += 1i32
     }
@@ -347,6 +377,7 @@ struct WrapFitting {
     places: Vec<u32>
     shared_face: Vec<pe_math.Vec3>
     shared_tri: Vec<u32>
+    searches: Vec<WrapSearch>
     seats: Vec<ClothWrapSeat>
 }
 
@@ -391,7 +422,7 @@ fn WrapFitting.new(
     .Some(WrapFitting {
         binder: move binder, free: move free, points: move points
         at: std.Map.new<(i64,i64,i64),u32>(), places: Vec.with_capacity<u32>(count)
-        shared_face: [], shared_tri: [], seats: Vec.with_capacity<ClothWrapSeat>(count)
+        shared_face: [], shared_tri: [], searches: [], seats: Vec.with_capacity<ClothWrapSeat>(count)
     })
 }
 
@@ -432,19 +463,66 @@ fn WrapFitting.advance(mut f: WrapFitting, vertices: u64) -> bool {
     }
     let next = f.seats.len()
     let end = next + std.num.min(count-next,vertices)
-    for i in next..end {
-        if f.places[i] == CLOTH_WRAP_NONE {
-            f.seats.push(ClothWrapSeat { triangle: CLOTH_WRAP_NONE, foot: [0u16; 2], lift_normal: [0u16; 6] })
-            continue
-        }
-        let p = f.points[i].position
-        let pl = f.places[i].to_u64()
-        if f.shared_tri[pl] == CLOTH_WRAP_NONE {
-            f.shared_tri[pl] = f.binder.choose(p,f.shared_face[pl])
-        }
-        f.seats.push(f.binder.seat(f.shared_tri[pl],p,f.points[i].normal))
-    }
+    f.find_triangles(next,end)
+    f.take_seats(next,end)
     f.seats.len() == count
+}
+
+/// Look for the coarse triangle of every place whose first vertex is in this range. The places are shared
+/// out before the search, so neither the threads nor their number change what is found.
+@deterministic
+priv fn WrapFitting.find_triangles(mut f: WrapFitting, next: u64, end: u64) {
+    let width = std.num.max(WRAP_ASKS,(end-next+WRAP_SEARCHES-1u64)/WRAP_SEARCHES)
+    for s in 0u64..f.searches.len() { f.searches[s].asks.clear() }
+    let asked = 0u64
+    for i in next..end {
+        if f.places[i] == CLOTH_WRAP_NONE { continue }
+        let pl = f.places[i].to_u64()
+        if f.shared_tri[pl] != CLOTH_WRAP_NONE { continue }
+        f.shared_tri[pl] = CLOTH_WRAP_ASKED
+        let s = asked/width
+        if s == f.searches.len() { f.searches.push(WrapSearch.over(f.binder.triangles.len())) }
+        f.searches[s].asks.push(WrapAsk {
+            place: f.places[i], triangle: CLOTH_WRAP_NONE, at: f.points[i].position, facing: f.shared_face[pl]
+        })
+        asked += 1u64
+    }
+    if asked == 0u64 { return }
+    let used = (asked+width-1u64)/width
+    let binder: view WrapBinder = f.binder
+    pe_codec.PreparePool.par_chunks_mut<WrapSearch>(mut f.searches.slice_mut(0u64,used), 1u64, |_: u64, mut one: [WrapSearch]| {
+        for s in 0u64..one.len() {
+            for i in 0u64..one[s].asks.len() {
+                let at = one[s].asks[i].at
+                let facing = one[s].asks[i].facing
+                let found = binder.choose(mut one[s],at,facing)
+                one[s].asks[i].triangle = found
+            }
+        }
+    })
+    for s in 0u64..used {
+        for i in 0u64..f.searches[s].asks.len() {
+            let place = f.searches[s].asks[i].place.to_u64()
+            f.shared_tri[place] = f.searches[s].asks[i].triangle
+        }
+    }
+}
+
+@deterministic
+priv fn WrapFitting.take_seats(mut f: WrapFitting, next: u64, end: u64) {
+    let empty = ClothWrapSeat { triangle: CLOTH_WRAP_NONE, foot: [0u16; 2], lift_normal: [0u16; 6] }
+    let made = Vec.filled<ClothWrapSeat>(end-next,empty)
+    let own: view WrapFitting = f
+    pe_codec.PreparePool.par_chunks_mut<ClothWrapSeat>(mut made.slice_mut(0u64,end-next), WRAP_SEATS, |part: u64, mut seats: [ClothWrapSeat]| {
+        for k in 0u64..seats.len() {
+            let i = next+part*WRAP_SEATS+k
+            if own.places[i] == CLOTH_WRAP_NONE { continue }
+            let triangle = own.shared_tri[own.places[i].to_u64()]
+            if triangle == CLOTH_WRAP_NONE { continue }
+            seats[k] = own.binder.seat(triangle,own.points[i].position,own.points[i].normal)
+        }
+    })
+    for k in 0u64..made.len() { f.seats.push(made[k]) }
 }
 
 @deterministic
@@ -547,4 +625,73 @@ pub fn ClothWrap.topology(w: ClothWrap) -> (Vec<u32>, u32) {
         out.push(w.triangles[ti][2u64])
     }
     (move out, first)
+}
+
+/// The closest triangle by looking at every one, with the same preference for a side that faces the vertex.
+@deterministic
+priv fn WrapBinder.choose_slowly(b: WrapBinder, p: pe_math.Vec3, facing: pe_math.Vec3) -> u32 {
+    let best = CLOTH_WRAP_NONE
+    let least = 3.4028235e38f32
+    for i in 0u64..b.triangles.len() {
+        if wrap_flat(b.corners[i]) { continue }
+        let (foot, distance) = wrap_closest(p,b.corners[i])
+        let away = b.up(i.to_u32(),foot).dot(facing) < 0.0f32
+        let cost = distance + (if away { 2.0f32*b.grid.cell } else { 0.0f32 })
+        if cost < least { least = cost; best = i.to_u32() }
+    }
+    best
+}
+
+test "a fine surface finds the triangles that a search through all of them finds" {
+    // A waving sheet of 24 by 24 fields, and a fine one with two sides and split seams a little off it.
+    let rest = Vec.new<pe_math.Vec3>()
+    let triangles = Vec.new<[u32; 3]>()
+    let pinned = Vec.new<bool>()
+    let height = |x: f32, y: f32| -> f32 { 0.12f32*pe_math.f32_sin(x*4.1f32)*pe_math.f32_cos(y*3.3f32) }
+    for y in 0u32..25u32 {
+        for x in 0u32..25u32 {
+            let (u, v) = (x.to_f32()/12.0f32, y.to_f32()/12.0f32)
+            rest.push(pe_math.Vec3.new(u,v,height(u,v)))
+            pinned.push(y == 0u32)
+            if x < 24u32 && y < 24u32 {
+                let at = y*25u32+x
+                triangles.push([at,at+1u32,at+25u32])
+                triangles.push([at+1u32,at+26u32,at+25u32])
+            }
+        }
+    }
+    // Two triangles without a surface, which nothing may choose.
+    triangles.push([3u32,3u32,4u32])
+    triangles.push([7u32,8u32,8u32])
+    let points = Vec.new<pe_math.Vec3>()
+    let normals = Vec.new<pe_math.Vec3>()
+    let used = Vec.new<bool>()
+    for i in 0u32..3000u32 {
+        let k = i/2u32
+        let u = ((k*7919u32)%1009u32).to_f32()/1009.0f32*2.2f32-0.1f32
+        let v = ((k*6101u32)%997u32).to_f32()/997.0f32*2.2f32-0.1f32
+        let side = if k%2u32 == 0u32 { 1.0f32 } else { -1.0f32 }
+        points.push(pe_math.Vec3.new(u,v,height(u,v)+side*0.01f32*((k%9u32).to_f32())))
+        normals.push(pe_math.Vec3.new(if i%2u32 == 0u32 { 0.2f32 } else { -0.2f32 },0.1f32,side).normalize_or_zero())
+        used.push(i%11u32 != 5u32)
+    }
+    let .Some(whole) = ClothWrap.bind(rest,triangles,pinned,points,normals,used) else { assert false; return }
+    let .Some(some) = WrapFitting.new(rest,triangles,pinned,points,normals,used) else { assert false; return }
+    let rounds = 1u32
+    while !some.advance(500u64) { rounds += 1u32 }
+    assert rounds == 6u32
+    assert some.seats.len() == 3000u64 && whole.seats.len() == 3000u64
+    let sides = [0u32; 2]
+    for i in 0u64..3000u64 {
+        assert some.seats[i] == whole.seats[i]
+        if !used[i] { assert whole.seats[i].triangle == CLOTH_WRAP_NONE; continue }
+        let place = some.places[i].to_u64()
+        let slowly = some.binder.choose_slowly(points[i],some.shared_face[place])
+        assert whole.seats[i].triangle == slowly
+        let foot = [cloth_wrap_unpack_f16(whole.seats[i].foot[0u64]),cloth_wrap_unpack_f16(whole.seats[i].foot[1u64])]
+        let facing = some.binder.up(slowly,foot).dot(some.shared_face[place]) < 0.0f32
+        sides[if facing { 1u64 } else { 0u64 }] += 1u32
+    }
+    // The sheet has one side only, so half of the fine surface has to take a triangle that faces away.
+    assert sides[0u64] > 1000u32 && sides[1u64] > 1000u32
 }
