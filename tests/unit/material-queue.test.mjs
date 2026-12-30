@@ -175,6 +175,49 @@ test('decode worker pool scales with hardwareConcurrency up to 8 while compact/m
   assert.equal(run('ultra',16),8)
   assert.equal(run('ultra',32),8)
 })
+test('material reads keep their original format without borrowing a replacing renderer',async()=>{
+  const part=(a,b)=>{
+    const i=runtime.indexOf(a),j=runtime.indexOf(b,i)
+    assert(i>=0&&j>i)
+    return runtime.slice(i,j)
+  }
+  const pending=[],sent=[],errors=[],jobs=new Map()
+  const context={
+    activeLoads:0,reading:[],detailJobs:new Set(),complete:[],levelPrefix:'levels/a/',
+    streamAbort:{signal:{}},loadGeneration:1,nextTile:0,
+    blockFormat:()=>7,asset:()=>new Promise(done=>pending.push(done)),
+    message:String,recordDetailFailure:(key,failure)=>errors.push(failure.reason),
+    decoders:[{jobs,worker:{postMessage(data){
+      sent.push(data)
+      jobs.get(data.id).resolve(data.bytes)
+      jobs.delete(data.id)
+    }}}]
+  }
+  const {request,prepare}=vm.runInNewContext(
+    part('function prepare(bytes','// Virtual material pages')+
+    part('function loadMaterial(','const isPage=')+';({request:loadMaterial,prepare})',context)
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  request({slot:0,edge:256,file:512})
+  context.blockFormat=()=>{throw Error('level admission is in progress')}
+  pending.shift()(new Uint8Array(8))
+  await flush()
+  assert.deepEqual(errors,[])
+  assert.equal(sent[0].format,7)
+  assert.equal(sent[0].edge,256)
+  assert.equal(context.complete.length,1)
+  await prepare(new Uint8Array(4),true)
+  await prepare(new Uint8Array(4),false,{mask:1,format:2})
+  assert.equal(sent[2].virtual.format,2)
+  context.blockFormat=()=>3
+  request({slot:1,edge:256,extra:true})
+  context.loadGeneration++
+  pending.shift()(new Uint8Array(8))
+  await flush()
+  assert.equal(sent.length,3,'retired reads do not consume decode jobs')
+  assert.equal(context.complete.length,1)
+  assert.equal(context.activeLoads,0)
+  assert.equal(context.reading.length,0)
+})
 test('startup pipelines compile together and come back in creation order',async()=>{
   const pending=[],sync=[]
   const proto={

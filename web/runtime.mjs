@@ -659,7 +659,7 @@ function startDecoder(){
 function maxDecoders(){
    return streamPolicy.e.pe_stream_decoders(reduced(),globalThis.navigator?.hardwareConcurrency||4)
 }
-function prepare(bytes,background=false,virtual=null,edge=undefined,restore=undefined){
+function prepare(bytes,background=false,virtual=null,edge=undefined,restore=undefined,format=0){
    let decoder=decoders.find(d=>!d.jobs.size)
    if(!decoder&&decoders.length<maxDecoders()){
       try{decoder=startDecoder()}
@@ -670,7 +670,7 @@ function prepare(bytes,background=false,virtual=null,edge=undefined,restore=unde
       const id=++nextTile
       decoder.jobs.set(id,{resolve,reject,restore})
       try{
-        decoder.worker.postMessage({id,bytes,background,virtual,edge,format:blockFormat(),borrowed:!!restore},[bytes.buffer])
+        decoder.worker.postMessage({id,bytes,background,virtual,edge,format,borrowed:!!restore},[bytes.buffer])
       }catch(e){decoder.jobs.delete(id);reject(e)}
    })
 }
@@ -1460,12 +1460,16 @@ function upload() {
   return true
 }
 function loadMaterial({slot,edge,extra,file=edge}) {
-  const job=loadGeneration
+  // Capture the device format on the stream tick. The network callback
+  // can run during a level replacement, when the session is unavailable.
+  // Virtual pages already carry a format, and skies don't need one.
+  const job=loadGeneration,format=blockFormat()
   const map={slot,edge}
   activeLoads++;reading.push(map)
   if(extra)detailJobs.add(slot)
   const url=levelPrefix+'materials/'+slot+'-'+file+'.mat'
-  asset(url,false,streamAbort.signal).then(bytes=>prepare(bytes,false,null,edge<file?edge:undefined))
+  asset(url,false,streamAbort.signal)
+    .then(bytes=>job===loadGeneration?prepare(bytes,false,null,edge<file?edge:undefined,undefined,format):null)
     .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,file,extra,bytes})})
     .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
     .finally(()=>{activeLoads--;reading.splice(reading.indexOf(map),1)})
