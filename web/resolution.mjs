@@ -97,11 +97,11 @@ export function deviceProfile(choice,mobile,w,cores){
   if(!Policy)return choice
   return planGrid(w,48,1,MAX_CANVAS_DIMENSION,choice,mobile,cores,'auto',false,0).profile
 }
-export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed,preferences},descriptor){
+export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed=1,preferences},descriptor){
   connectDisplay(bindings,descriptor)
   if(preferences){
     const saved=displayPreferences(preferences)
-    const grid=planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,saved.quality,mobile,cores,saved.outputResolution,false,Number(saved.resolution))
+    const grid=planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,saved.quality,mobile,cores,saved.outputResolution,false,saved.resolution==='auto'?0:saved.resolution)
     return {...grid,antiAliasing:saved.antiAliasing}
   }
   return planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,choice,mobile,cores,mode,false,fixed)
@@ -165,7 +165,7 @@ export class QualityController {
 }
 
 export class Resolution {
-  constructor(profile='standard',mode='auto',options={}){
+  constructor(profile='standard',mode=1,options={}){
     this.history=[]
     this.mode=mode
     this.setResolveSize(options.resolveWidth,options.resolveHeight)

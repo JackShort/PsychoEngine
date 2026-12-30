@@ -17,6 +17,26 @@ test "GPU display checker marks the top of the texture and the cell indices" {
     assert diag_uv_checker_cell(0.3f32, 0.7f32) == diag_uv_checker_cell(2.3f32, -0.2999999f32)
 }
 
+test "GPU display binary16 capture exactly matches scalar transforms, coverage and screen metadata" {
+    let half = Vec.with_capacity<u8>(65539u64 * 8u64)
+    let full = Vec.with_capacity<u8>(65539u64 * 16u64)
+    for i in 0u64..65539u64 {
+        let x = (i % 65536u64).to_u16()
+        let m = if i == 65536u64 { 0u16 } else if i == 65537u64 { 0x8000u16 } else { 1u16 }
+        for sample in [x, 0x3800u16, 0x3c00u16, m] {
+            half.push((sample & 255u16).to_u8())
+            half.push((sample >> 8u16).to_u8())
+            diag_test_push(mut full, pe_math.f16_to_f32(sample))
+        }
+    }
+    for key in ["indirect", "normals", "albedo", "shadow", "history", "linear"] {
+        let quick = diag_render_preview_rgba(key, half.view_of(), 8u64, 1u32, 1.37f32, 0.1f32, 500.0f32, .None)
+        let reference = diag_render_preview_rgba(key, full.view_of(), 16u64, 1u32, 1.37f32, 0.1f32, 500.0f32, .None)
+        assert quick.len() == 65539u64 * 4u64 && quick == reference
+    }
+    assert diag_curve("velocity") is .None && diag_curve("uvChecker") is .None
+}
+
 test "GPU display checker filters subpixel cells without crossing a seam" {
     let raw = Vec.new<u8>()
     for i in 0u64..64u64 {

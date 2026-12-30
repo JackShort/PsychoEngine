@@ -5,7 +5,7 @@ import {bootDisplay,deviceProfile,Resolution,Cadence,QualityController,QUALITY_T
 
 test('missing GPU timestamps preserve the empty sample span and all output fields',()=>{
   const read=gpu=>{
-    const res=new Resolution('standard')
+    const res=new Resolution('standard','auto')
     for(const frame of [1,2,120,240]){
       res.update({frame,renderer:'spatial',bytes:4096,memoryBudgetMiB:256,
         device:{timestampsAvailable:false},gpu,resolveWidth:1920,resolveHeight:1080})
@@ -108,10 +108,36 @@ function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes
    }
    return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,memoryPools,device:{timestampsAvailable:cost!==null}},targetHz)
 }
+test('only explicit Auto opts into dynamic resolution at launch and under pressure',()=>{
+  const inputs={w:1920,h:1080,dpr:1,mobile:false,cores:8}
+  for(const resolution of [undefined,null,NaN,0,-1,3,true,'default','bogus']){
+    const initial=bootDisplay(bindings,{...inputs,preferences:{resolution}})
+    assert.equal(initial.scale,1)
+  }
+  assert.equal(bootDisplay(bindings,inputs).scale,1)
+  assert.equal(bootDisplay(bindings,{...inputs,preferences:{resolution:'auto'}}).scale,.88)
+  for(const tier of ['mobile','compact','standard','high','ultra']){
+    const r=new Resolution(tier)
+    assert.equal(r.mode,1)
+    for(let i=0;i<6;i++)window(r,i*32,56,{bytes:600e6,scalableTargetBytes:550e6,memoryBudgetMiB:256})
+    assert.equal(r.scale,1)
+    assert.equal(r.relief.active,false)
+    assert.equal(r.history.length,0)
+    assert.equal(r.configure('auto',192),true)
+    const before=r.scale
+    window(r,192,56)
+    assert(r.scale<before)
+    assert.equal(r.configure(1,224),true)
+    r.retarget('standard',225)
+    window(r,225,56)
+    assert.equal(r.scale,1)
+  }
+})
+
 test('promotion reclaims automatic depth but respects fixed cache and non-cache headroom',()=>{
   const mib=1048576
   for(const [mode,used,expected] of [['auto',16,.93],['fixed',16,.88],['auto',0,.88],['off',0,.88]]){
-    const r=new Resolution()
+    const r=new Resolution('standard','auto')
     const sunCascadeRefresh={staticCache:{mode,usedBytes:used*mib}}
     for(let i=0;i<6;i++)window(r,i*32,3,{bytes:383*mib,scalableTargetBytes:48*mib,sunCascadeRefresh})
     assert.equal(r.scale,expected,mode+' '+used)
@@ -121,7 +147,7 @@ test('promotion reclaims automatic depth but respects fixed cache and non-cache 
 test('full pools never lower the scale, only what is outside them does',()=>{
   const mib=1048576
   const run=(used,limit)=>{
-    const r=new Resolution()
+    const r=new Resolution('standard','auto')
     const memoryPools={textures:{limit:600*mib,used:600*mib},other:{limit:limit*mib,used:used*mib}}
     for(let i=0;i<6;i++)window(r,i*32,3,{bytes:(900+used)*mib,scalableTargetBytes:90*mib,memoryPools})
     return r
@@ -133,7 +159,7 @@ test('full pools never lower the scale, only what is outside them does',()=>{
 })
 
 test('sustained pressure backs off and delayed samples never drive a new scale',()=>{
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   assert.equal(window(r,0,16),undefined)
   const next=window(r,32,17)
   assert.equal(next.from,.88)
@@ -147,7 +173,7 @@ test('sustained pressure backs off and delayed samples never drive a new scale',
   assert.ok(r.scale>next.to)
 })
 test('missing timestamps use pacing with a slow-display exception',()=>{
-  const r=new Resolution('compact')
+  const r=new Resolution('compact','auto')
   for(let i=0;i<8;i++)window(r,i*32,null,{interval:52,refresh:51})
   assert.equal(r.scale,.73)
   for(let i=8;i<20;i++)window(r,i*32,null,{interval:52,refresh:16})
@@ -168,7 +194,7 @@ test('locked scale, planar UI and paused samples never adapt',()=>{
   assert.equal(r.history.length,1)
 })
 test('reserve time for the next pixel count when presenting faster than the default',()=>{
-  const regular=new Resolution(),high=new Resolution()
+  const regular=new Resolution('standard','auto'),high=new Resolution('standard','auto')
   for(let i=0;i<6;i++){
     window(regular,i*32,7.2,{targetHz:60})
     window(high,i*32,7.2,{targetHz:120})
@@ -186,13 +212,13 @@ test('reserve time for the next pixel count when presenting faster than the defa
   assert.equal(high.scale,.98)
 })
 test('Compact can still use full resolution on a fast display',()=>{
-  const r=new Resolution('compact')
+  const r=new Resolution('compact','auto')
   for(let i=0;i<36;i++)window(r,i*32,12,{targetHz:40})
   assert.equal(r.scale,1)
   assert.equal(r.history.length,6)
 })
 test('Mobile paces like Compact from a lower start and leaves the others unchanged',()=>{
-  const mobile=new Resolution('mobile'),compact=new Resolution('compact'),standard=new Resolution('standard')
+  const mobile=new Resolution('mobile','auto'),compact=new Resolution('compact','auto'),standard=new Resolution('standard','auto')
   assert.equal(mobile.scale,.66)
   assert.equal(compact.scale,.73)
   assert.equal(standard.scale,.88)
@@ -200,7 +226,7 @@ test('Mobile paces like Compact from a lower start and leaves the others unchang
   assert.deepEqual([new Cadence('mobile').base,new Cadence('compact').base,new Cadence().base],[30,30,60])
 })
 test('quality relief activates only at scale floor under severe sustained GPU pressure',()=>{
-  const r=new Resolution('standard')
+  const r=new Resolution('standard','auto')
   assert.equal(r.shading,null)
   assert.equal(r.report().relief.active,false)
   assert.equal(r.report().relief.tier,0)
@@ -266,14 +292,14 @@ test('fixed scale, light load, missing timestamps and compact ladder obey invari
   assert.equal(locked.shading,null)
   assert.equal(locked.relief.tier,0)
   // Light load (~10.9 ms, like dist/web) never touches floor or relief.
-  const light=new Resolution('standard')
+  const light=new Resolution('standard','auto')
   for(let i=0;i<12;i++)window(light,i*32,10.9)
   assert.equal(light.scale,.88)
   assert.equal(light.shading,null)
   assert.equal(light.relief.active,false)
   assert.equal(light.report().relief.history.length,0)
   // Compact ladder skips standard-only meshTracing/softShadows no-ops.
-  const compact=new Resolution('compact')
+  const compact=new Resolution('compact','auto')
   assert.equal(compact.relief.maxTier,QUALITY_TIERS.low.length-1)
   let frame=0
   const cstep=cost=>{const out=window(compact,frame,cost);frame+=32;return out}
@@ -297,7 +323,7 @@ test('fixed scale, light load, missing timestamps and compact ladder obey invari
   assert.equal(qc.tier,0)
 })
 test('memory pressure at floor scale does not starve per-frame GPU relief windows',()=>{
-  const r=new Resolution('compact')
+  const r=new Resolution('compact','auto')
   const overMem=r.memoryBudget+16*1048576
   let frame=0,demoted=null
   // Drive per-frame updates (1 GPU sample/frame) while simultaneously over memory budget.
@@ -316,7 +342,7 @@ test('memory pressure at floor scale does not starve per-frame GPU relief window
 // Render targets follow the pixel count, everything else stays put.
 const held=(r,fixed,targets)=>({bytes:(fixed+targets*r.scale**2)*1048576,scalableTargetBytes:targets*r.scale**2*1048576})
 test('memory that no scale can fit leaves the scale to the GPU',()=>{
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   let frame=0
   const run=(windows,cost)=>{for(let i=0;i<windows;i++){window(r,frame,cost*r.scale**2,held(r,510,115));frame+=32}}
   run(24,3)
@@ -331,30 +357,30 @@ test('memory that no scale can fit leaves the scale to the GPU',()=>{
   assert.ok(r.report().history.every(c=>c.reason!=='memory'))
 })
 test('memory lowers the scale until it fits and stays there on a fast GPU',()=>{
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   for(let i=0;i<60;i++)window(r,i*32,3,held(r,310,115))
   assert.deepEqual(r.report().history.map(c=>[c.to,c.reason]),[[.76,'memory']])
   assert.equal(r.last.fits,false)
   assert.equal(r.report().memory.over,false)
 })
 test('memory near the limit does not flap between fitting and not',()=>{
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   for(let i=0;i<200;i++)window(r,i*32,3,held(r,i%2?353:357,115))
   assert.equal(r.scale,1)
   assert.equal(r.history.filter(c=>c.reason==='memory').length,0)
 })
 test('the budget the renderer resolved for the game replaces the default',()=>{
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   for(let i=0;i<24;i++)window(r,i*32,3,{...held(r,510,115),memoryBudgetMiB:1024})
   assert.equal(r.scale,1)
   assert.equal(r.report().memory.over,false)
-  const tight=new Resolution()
+  const tight=new Resolution('standard','auto')
   window(tight,0,3,{...held(tight,510,115),memoryBudgetMiB:570})
   assert.equal(tight.history[0].reason,'memory')
 })
 test('Compact and Mobile still give up scale for memory that cannot fit',()=>{
   for(const profile of ['compact','mobile']){
-    const r=new Resolution(profile)
+    const r=new Resolution(profile,'auto')
     for(let i=0;i<30;i++)window(r,i*32,3,{...held(r,220,50),memoryBudgetMiB:192})
     assert.equal(r.scale,.58,profile)
     assert.equal(r.report().memory.scaleCanFit,false)
@@ -412,7 +438,7 @@ test('a scale goes down at once when far over, not for one long frame, and only 
     assert.deepEqual(r.history.map(c=>[c.frame,c.reason,c.from,c.to]),expected,name)
   }
   // Another scene or size starts without the old verdict.
-  const r=new Resolution()
+  const r=new Resolution('standard','auto')
   let frame=0
   for(let i=0;i<4;i++){window(r,frame,40);frame+=32}
   assert.deepEqual([r.scale,r.report().unhelpedMs],[.88,[40,40]])
@@ -440,11 +466,14 @@ test('asymmetric hysteresis dampens sawtooth scale chatter under oscillating bor
 test('worker boot and live surface use the compiled grid before any resize',()=>{
   const screen={w:1920,h:1080,dpr:3,choice:'auto',mobile:false,cores:0,mode:'auto',fixed:NaN}
   for(const [extra,profile,scale,rw,rh] of [
-    [{},'standard',0.88,3840,2160],
-    [{cores:4},'compact',0.73,1280,720],
-    [{mobile:true,cores:12},'mobile',0.66,1280,720],
+    [{},'standard',1,3840,2160],
+    [{fixed:0},'standard',0.88,3840,2160],
+    [{cores:4},'compact',1,1280,720],
+    [{cores:4,fixed:0},'compact',0.73,1280,720],
+    [{mobile:true,cores:12},'mobile',1,1280,720],
+    [{mobile:true,cores:12,fixed:0},'mobile',0.66,1280,720],
     [{choice:'ultra',mobile:true,cores:1,mode:'1080p',fixed:0.91},'ultra',0.91,1920,1080],
-    [{w:720,h:400,dpr:1.5,cores:16,mode:'4320p'},'compact',0.73,1080,600],
+    [{w:720,h:400,dpr:1.5,cores:16,mode:'4320p'},'compact',1,1080,600],
   ]){
     const raw={...screen,...extra}
     const {w,h,dpr,choice,mobile,cores,mode}=raw
@@ -520,7 +549,7 @@ test('stored display choices are decoded independently in the compiled player',a
 
 test('temporary headset grids and stale dimensions leave the page fallback intact',()=>{
   const r=new Resolution('high','auto',{resolveWidth:3840,resolveHeight:2160})
-  const direct=new Resolution('high')
+  const direct=new Resolution('high','auto')
   for(let tick=1;tick<=320;tick++){
     const observed=tick<64?[2064,2208]:tick<224?[NaN,0]:[Infinity,undefined]
     if(tick===224)r.setResolveSize(2560,1440)
