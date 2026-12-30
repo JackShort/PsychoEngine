@@ -191,7 +191,8 @@ function installMockWebGpu(width, height, { trackAttribution = true } = {}) {
   const noopEncoder = {
     beginRenderPass: () => noopRenderPass,
     beginComputePass: () => noopComputePass,
-    copyBufferToBuffer() {},
+    // The data of a picture comes in one buffer and is copied from there.
+    copyBufferToBuffer(from, _at, to, dstOff, len) { if (from?.label === 'uploads') attribute(to, dstOff, len) },
     copyBufferToTexture() {},
     copyTextureToBuffer() {},
     copyTextureToTexture() {},
@@ -222,6 +223,21 @@ function installMockWebGpu(width, height, { trackAttribution = true } = {}) {
     isFallbackAdapter: false,
   }
 
+  const attribute = (buf, dstOff, len) => {
+    frameState.totalWrites += 1
+    frameState.totalBytes += len
+    if (trackAttribution) {
+      const label = buf?.label || '<unlabeled>'
+      let rec = frameState.buffers.get(label)
+      if (!rec) {
+        rec = { writes: 0, bytes: 0, zeroOffsetBytes: 0 }
+        frameState.buffers.set(label, rec)
+      }
+      rec.writes += 1
+      rec.bytes += len
+      if ((dstOff | 0) === 0) rec.zeroOffsetBytes += len
+    }
+  }
   let nextBufId = 1
   const mockDevice = {
     features,
@@ -272,20 +288,7 @@ function installMockWebGpu(width, height, { trackAttribution = true } = {}) {
     destroy() {},
     queue: {
       writeBuffer(buf, dstOff, data, dataOff = 0, byteLen) {
-        const len = byteLen !== undefined ? Number(byteLen) : Math.max(0, (data?.byteLength ?? 0) - Number(dataOff || 0))
-        frameState.totalWrites += 1
-        frameState.totalBytes += len
-        if (trackAttribution) {
-          const label = buf?.label || '<unlabeled>'
-          let rec = frameState.buffers.get(label)
-          if (!rec) {
-            rec = { writes: 0, bytes: 0, zeroOffsetBytes: 0 }
-            frameState.buffers.set(label, rec)
-          }
-          rec.writes += 1
-          rec.bytes += len
-          if ((dstOff | 0) === 0) rec.zeroOffsetBytes += len
-        }
+        attribute(buf, dstOff, byteLen !== undefined ? Number(byteLen) : Math.max(0, (data?.byteLength ?? 0) - Number(dataOff || 0)))
       },
       writeTexture(_dest, data, _layout, _size) {
         const len = data?.byteLength ?? 0

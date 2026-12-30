@@ -27,17 +27,34 @@ function instrument(){
     presented.push([texture.width,texture.height])
     return texture
   }
+  // `bytes` go to the start of a buffer, by themselves or with all data of a picture.
+  const sent=(buffer,offset,bytes)=>{
+    if(offset||bytes.length<432||buffer.label!=='frame'&&buffer.label!=='view'||!(buffer.usage&GPUBufferUsage.UNIFORM))return
+    framesSent.push([...new Float32Array(bytes.slice(400,432).buffer)])
+  }
   const write=GPUQueue.prototype.writeBuffer
   GPUQueue.prototype.writeBuffer=function(buffer,offset,data,start=0,length){
-    if(!offset&&(buffer.label==='frame'||buffer.label==='view')&&(buffer.usage&GPUBufferUsage.UNIFORM)){
-      const unit=data.BYTES_PER_ELEMENT??1
-      const first=(data.byteOffset??0)+start*unit
-      if((length??(data.byteLength/unit-start))*unit>=432){
-        const frame=new Float32Array(data.buffer??data,first+400,8)
-        framesSent.push([...frame])
-      }
-    }
+    const unit=ArrayBuffer.isView(data)?data.BYTES_PER_ELEMENT??1:1
+    const size=(length??(data.byteLength/unit-start))*unit
+    sent(buffer,offset,new Uint8Array(data.buffer??data,(data.byteOffset??0)+start*unit,size))
     return write.apply(this,arguments)
+  }
+  const uploads=new WeakMap(),range=GPUBuffer.prototype.getMappedRange,unmap=GPUBuffer.prototype.unmap
+  GPUBuffer.prototype.getMappedRange=function(){
+    const got=range.apply(this,arguments)
+    if(this.label==='uploads')uploads.set(this,got)
+    return got
+  }
+  GPUBuffer.prototype.unmap=function(){
+    const got=uploads.get(this)
+    if(got)uploads.set(this,new Uint8Array(got.slice(0)))
+    return unmap.call(this)
+  }
+  const copy=GPUCommandEncoder.prototype.copyBufferToBuffer
+  GPUCommandEncoder.prototype.copyBufferToBuffer=function(from,at,to,offset,size){
+    const got=uploads.get(from)
+    if(got)sent(to,offset,got.subarray(at,at+size))
+    return copy.apply(this,arguments)
   }
   const create=GPUDevice.prototype.createTexture
   GPUDevice.prototype.createTexture=function(d){

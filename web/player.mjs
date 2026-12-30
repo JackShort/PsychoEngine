@@ -884,6 +884,108 @@ function bindMessagePort(port, onMsg, onErr) {
   }
 }
 
+// A picture sends hundreds of pieces of data. Every `writeBuffer` goes through the browser's queue to its
+// graphics process and blocks while that queue is full, so the pieces waited for one another and for all
+// the work before them. Now the data of a stream goes over at once, in memory that both sides
+// see, and the card copies each piece to its place in front of the commands that follow.
+const STAGE_LEAST = 65536
+const STAGE_MOST = 32 * 1048576
+const STAGE_STEP = 4 * 1048576
+const STAGES_KEPT = 4
+
+export function createUploads(device) {
+  const MAP_WRITE_COPY_SRC = 0x0006
+  const free = []
+  let data = null, stage = null, encoder = null, closed = false
+  // Whether a device can do this shows with the first stage
+  let able = typeof device?.createCommandEncoder === 'function'
+  // About the most that recent streams needed. A stage far beyond it, from loading, is not kept.
+  let usual = 0
+  // The copy that the next piece may continue
+  let to = null, toAt = 0, from = 0, size = 0
+  const waiting = new Set()
+
+  function take(need) {
+    usual = Math.max(need, usual * 0.98)
+    const at = free.findIndex(b => b.size >= need)
+    if (at >= 0) return free.splice(at, 1)[0]
+    // One that is too small makes room for a larger one.
+    free.shift()?.destroy()
+    return device.createBuffer({ label: 'uploads', size: Math.ceil(need / STAGE_STEP) * STAGE_STEP, usage: MAP_WRITE_COPY_SRC, mappedAtCreation: true })
+  }
+  function begin(bytes) {
+    data = bytes
+  }
+  function staged() {
+    if (stage) return true
+    if (!able || data.length < STAGE_LEAST || data.length > STAGE_MOST) return false
+    const buffer = take(data.length)
+    if (typeof buffer?.getMappedRange !== 'function') {
+      able = false
+      buffer?.destroy?.()
+      return false
+    }
+    new Uint8Array(buffer.getMappedRange(0, (data.length + 3) & ~3)).set(data)
+    buffer.unmap()
+    stage = buffer
+    return true
+  }
+  function emit() {
+    if (size) encoder.copyBufferToBuffer(stage, from, to, toAt, size)
+    size = 0
+  }
+  function write(id, buffer, at, offset, length) {
+    if (!length) return
+    if (!staged()) {
+      device.queue.writeBuffer(buffer, at, data, offset, length)
+      return
+    }
+    if (size && to === buffer && toAt + size === at && from + size === offset) {
+      size += length
+      return
+    }
+    encoder ??= device.createCommandEncoder({ label: 'uploads' })
+    emit()
+    to = buffer; toAt = at; from = offset; size = length
+    waiting.add(id)
+  }
+  // Data comes before all commands that are submitted after it was written.
+  function submit(commands) {
+    const list = commands ? [commands] : []
+    if (encoder) {
+      emit()
+      list.unshift(encoder.finish())
+      encoder = null
+      waiting.clear()
+    }
+    if (list.length) device.queue.submit(list)
+  }
+  function end() {
+    try { submit(null) } finally {
+      const used = stage
+      stage = data = to = encoder = null
+      size = 0
+      waiting.clear()
+      if (used) {
+        const gone = () => { try { used.destroy() } catch {} }
+        used.mapAsync(globalThis.GPUMapMode?.WRITE ?? 2).then(() => {
+          if (closed || free.length >= STAGES_KEPT || used.size > 2 * usual + STAGE_STEP) gone()
+          else free.push(used)
+        }, gone)
+      }
+    }
+  }
+  return {
+    begin, write, submit, end,
+    // A buffer that goes away takes its data first.
+    release(id) { if (waiting.has(id)) submit(null) },
+    close() {
+      closed = true
+      for (const b of free.splice(0)) try { b.destroy() } catch {}
+    },
+  }
+}
+
 /**
  * Shared pure-JS 36+wide-opcode WebGPU execution engine.
  * Used identically by both the in-thread `createGpuDriver` and the dedicated
@@ -955,6 +1057,7 @@ function createGpuExecutor(device, options = {}) {
   }
 
   const cache = getDeviceCache(device)
+  const uploads = createUploads(device)
   const resources = new Map()
   const destroyable = new Set()
   const isOwnedKind = options.isOwnedKindFn ?? isOwnedGpuKind
@@ -964,6 +1067,7 @@ function createGpuExecutor(device, options = {}) {
   }
   function releaseResource(id) {
     pendingPipelines.delete(id)
+    uploads.release(id)
     if (destroyable.delete(id)) resources.get(id)?.destroy()
     resources.delete(id)
     shaderKeyById.delete(id)
@@ -1463,6 +1567,15 @@ function createGpuExecutor(device, options = {}) {
   }
 
   function replayStream(cmds, f32, uploadU8, buf, payBase, started) {
+    uploads.begin(uploadU8)
+    try {
+      return replayCommands(cmds, f32, uploadU8, buf, payBase, started)
+    } finally {
+      uploads.end()
+    }
+  }
+
+  function replayCommands(cmds, f32, uploadU8, buf, payBase, started) {
     batchStart = null
     const isShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
     const objects = started ? new Map() : resources
@@ -1608,7 +1721,7 @@ function createGpuExecutor(device, options = {}) {
         }
         case OP.WRITE_BUFFER: {
           const bufId = cmds[ip + 1], dstOff = cmds[ip + 2], payOff = cmds[ip + 3], byteLen = cmds[ip + 4]
-          device.queue.writeBuffer(resources.get(bufId), dstOff, uploadU8, payOff, byteLen)
+          uploads.write(bufId, resources.get(bufId), dstOff, payOff, byteLen)
           break
         }
         case OP.WRITE_TEXTURE: {
@@ -1626,7 +1739,7 @@ function createGpuExecutor(device, options = {}) {
         }
         case OP.SUBMIT: {
           if (encoderObj) {
-            device.queue.submit([encoderObj.finish()])
+            uploads.submit(encoderObj.finish())
             encoderObj = null
           }
           break
@@ -1788,7 +1901,7 @@ function createGpuExecutor(device, options = {}) {
         default: {
           const passes = {
             encoder: () => (encoderObj ??= device.createCommandEncoder()), render: renderPass, compute: computePass,
-            submit: () => { if (encoderObj) device.queue.submit([encoderObj.finish()]); encoderObj = null },
+            submit: () => { if (encoderObj) uploads.submit(encoderObj.finish()); encoderObj = null },
           }
           wide(op, ip + 1, ip + words, cmds, f32, buf, payBase, uploadU8, passes)
           renderPass = passes.render
@@ -2028,6 +2141,7 @@ function createGpuExecutor(device, options = {}) {
     for (const id of destroyable) {
       try { releaseResource(id) } catch {}
     }
+    uploads.close()
     pendingPipelines.clear()
     pendingReadbacks.length = 0
     readbacksByToken.clear()
