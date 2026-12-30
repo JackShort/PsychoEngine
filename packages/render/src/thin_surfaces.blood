@@ -305,10 +305,20 @@ pub struct SurfaceNotes {
     /// Where the triangles of objects start, the indices of whole pieces, and the indices and draws of the cut
     parts: [pe_gpu_abi.Buffer; 4]
     depth: pe_gpu_abi.ImageView
-    /// Per master: for any model, and for a plain one
-    groups: Vec<(u32, [pe_gpu_abi.BindGroup; 2])>
+    /// Per master
+    groups: Vec<NoteGroups>
     /// Of the programs that the groups belong to
     generation: u64
+}
+
+/// What the programs of one master read beside the scene.
+@derive(Copy)
+struct NoteGroups {
+    master: u32
+    /// Those that note, in the first pass and in the late one
+    note: [pe_gpu_abi.BindGroup; 2]
+    /// Those that work out surfaces, of any model and of a plain one
+    fill: [pe_gpu_abi.BindGroup; 2]
 }
 
 /// `cut` are the indices and draws of the detailed models, if there are any.
@@ -342,7 +352,7 @@ pub fn SurfaceNotes.read(mut n: SurfaceNotes, mut k: Keeper, starts: pe_gpu_abi.
 
 priv fn SurfaceNotes.let_go(mut n: SurfaceNotes, mut k: Keeper) {
     let old = Vec.new<gpu.ResourceId>()
-    for (_, both) in n.groups { for g in both { old.push(g.lease) } }
+    for g in n.groups { for j in 0u64..2u64 { old.push(g.note[j].lease); old.push(g.fill[j].lease) } }
     k.let_go(old.view_of())
     n.groups.clear()
 }
@@ -359,25 +369,27 @@ pub fn SurfaceNotes.give_back(mut n: SurfaceNotes, mut k: Keeper) {
     k.release_buffer(.Rest, n.none)
 }
 
-/// Makes the groups of the masters in `fills`, each with its two programs that fill the images. Those
-/// of an older generation of programs go.
-pub fn SurfaceNotes.fit(mut n: SurfaceNotes, mut k: Keeper, generation: u64, fills: [(u32, [pe_gpu_abi.RenderPipeline; 2])]) fails { pe_gpu_abi.AbiError } {
+/// Makes the groups of these masters. Those of an older generation of programs go.
+pub fn SurfaceNotes.fit(mut n: SurfaceNotes, mut k: Keeper, generation: u64, masters: [NotedMaster]) fails { pe_gpu_abi.AbiError } {
     if n.generation != generation {
         n.let_go(mut k)
         n.generation = generation
     }
-    for i in 0u64..fills.len() {
-        let (master, programs) = fills[i]
-        if n.of(master) is .Some(_) { continue }
-        let entries = [view(0u32, n.notes), view(1u32, n.depth), whole(2u32, n.parts[0u64]), whole(3u32, n.parts[1u64]), whole(4u32, n.parts[2u64]), whole(5u32, n.parts[3u64])]
-        let any = k.dev.create_bind_group(programs[0u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, entries)?
-        let plain = k.dev.create_bind_group(programs[1u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, entries)?
-        n.groups.push((master, [any, plain]))
+    let where_from = [whole(2u32, n.parts[0u64]), whole(5u32, n.parts[3u64])]
+    let corners = [view(0u32, n.notes), view(1u32, n.depth), whole(3u32, n.parts[1u64]), whole(4u32, n.parts[2u64])]
+    for i in 0u64..masters.len() {
+        let m = masters[i]
+        if n.of(m.master) is .Some(_) { continue }
+        let early = k.dev.create_bind_group(m.note[0u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, where_from)?
+        let late = k.dev.create_bind_group(m.note[1u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, where_from)?
+        let any = k.dev.create_bind_group(m.fill[0u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, corners)?
+        let plain = k.dev.create_bind_group(m.fill[1u64].id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, corners)?
+        n.groups.push(NoteGroups { master: m.master, note: [early, late], fill: [any, plain] })
     }
 }
 
-fn SurfaceNotes.of(n: SurfaceNotes, master: u32) -> Option<[pe_gpu_abi.BindGroup; 2]> {
-    for (own, both) in n.groups { if own == master { return .Some(both) } }
+fn SurfaceNotes.of(n: SurfaceNotes, master: u32) -> Option<NoteGroups> {
+    for g in n.groups { if g.master == master { return .Some(g) } }
     .None
 }
 
@@ -389,9 +401,12 @@ pub fn SurfaceNotes.begin(n: SurfaceNotes, mut e: pe_gpu_abi.CommandEncoder, lat
     e.begin_wide_pass(label, [pe_gpu_abi.PassColor { view: n.notes.id, load }], .Some(pe_gpu_abi.PassDepth { view: n.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
 }
 
-/// The surfaces of one master that a note tells: its two programs, and their group for the model.
+/// A master that draws its geometry once: the programs that note in the first pass and in the late one,
+/// and the two that work out surfaces, with their group for the scene.
+@derive(Copy)
 pub struct NotedMaster {
     pub master: u32
+    pub note: [pe_gpu_abi.RenderPipeline; 2]
     pub fill: [pe_gpu_abi.RenderPipeline; 2]
     pub groups: [pe_gpu_abi.BindGroup; 2]
 }
@@ -413,7 +428,7 @@ pub fn SurfaceNotes.fill(n: SurfaceNotes, mut e: pe_gpu_abi.CommandEncoder, into
         for j in 0u64..2u64 {
             e.set_render_pipeline(m.fill[j])
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, m.groups[j], [])
-            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, own[j], [])
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, own.fill[j], [])
             // The number of the instance is the material that the program looks for.
             e.draw(3u32, 1u32, 0u32, m.master + if j == 1u64 { NOTE_PLAIN } else { 0u32 })
         }

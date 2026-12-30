@@ -366,10 +366,15 @@ pub const LAYER_FORMATS: [u32; 4] = [pe_gpu_abi.FMT_RGBA8UNORM_SRGB, pe_gpu_abi.
 /// Those of see-through surfaces: colour, motion, and what they hide at which distance
 priv const VEIL_FORMATS: [u32; 3] = [pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RGBA16FLOAT, pe_gpu_abi.FMT_RG16FLOAT]
 
-/// Object with master, then triangle
+/// Object with master, then where the corners of the triangle are listed
 priv const NOTE_FORMAT: u32 = pe_gpu_abi.FMT_RG32UINT
-/// Marks an object that a cut draws, and a triangle of the late pass
+/// Marks an object that a cut draws. Match notes.wgsl.
 const NOTE_CUT: u32 = 0x8000_0000u32
+/// The most storage buffers that one stage of a program binds that draws geometry once: a surface from
+/// notes reads the corners in two of them, beside those of any surface and one for streamed textures.
+pub const NOTE_TABLES: u32 = 9u32
+/// The most bytes that such a program writes per pixel: `THIN_FORMATS` and a tile of streamed textures
+pub const NOTE_BYTES: u32 = 36u32
 
 priv const OVER: pe_gpu_abi.BlendPart = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
 priv const ALPHA_OVER: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
@@ -492,8 +497,7 @@ fn MaterialPass.stages(p: MaterialPass, s: Signals) -> (str, str) {
 priv fn MaterialPass.constants(p: MaterialPass, e: MaterialEnv) -> Vec<pe_gpu_abi.Constant> {
     let absent = e.features.raw_mask() | (if p == .BlendUnlit { FWD_ABSENT_LIT } else { 0u32 })
     match p {
-        .Note => [pe_gpu_abi.Constant { name: "LATE", value: 0.0f64 }]
-        .NoteLate => [pe_gpu_abi.Constant { name: "LATE", value: NOTE_CUT.to_f64() }]
+        .NoteLate => [pe_gpu_abi.Constant { name: "LATE", value: 1.0f64 }]
         .FillPlain => [pe_gpu_abi.Constant { name: "PLAIN", value: 1.0f64 }]
         _ => if p.slot() >= FIRST_LIT { [pe_gpu_abi.Constant { name: "oe_forward_absent", value: absent.to_f64() }] } else { [] }
     }
@@ -502,9 +506,10 @@ priv fn MaterialPass.constants(p: MaterialPass, e: MaterialEnv) -> Vec<pe_gpu_ab
 priv fn MaterialPass.make(p: MaterialPass, mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, e: MaterialEnv) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
     let (vertex, fragment) = p.stages(e.signals)
     let screen = p == .Fill || p == .FillPlain
+    let noting = p == .Note || p == .NoteLate
     d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "game material ${vertex} ${fragment}", vertex: module, vertex_entry: vertex.clone()
-        vertex_constants: if screen { p.constants(e) } else { [] }
+        vertex_constants: if screen || noting { p.constants(e) } else { [] }
         buffers: if screen { [] } else if p == .Ground { scenery_layout() } else { crowd_layout() }
         fragment: if fragment.is_empty() { .None } else { .Some(module) }, fragment_entry: fragment.clone(), fragment_constants: p.constants(e)
         targets: p.targets(e.signals), depth: p.depth()

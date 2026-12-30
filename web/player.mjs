@@ -700,6 +700,7 @@ const GPU_CAP_FEATURE_KEYS = [
   'texture-compression-astc',
   'texture-compression-etc2',
   'timestamp-query',
+  'primitive-index',
 ]
 
 function gpuMasterOffset(label) {
@@ -3932,6 +3933,15 @@ function sizePresentationCanvas(canvas, width, height) {
   if (canvas.height !== height) canvas.height = height
 }
 
+// The family of the system, which says what drives the card below WebGPU.
+function gpuSystem() {
+  const nav = globalThis.navigator
+  const name = `${nav?.userAgentData?.platform ?? nav?.platform ?? ''}`
+  if (/mac|iphone|ipad|ios/i.test(name)) return 'apple'
+  if (/^win/i.test(name)) return 'windows'
+  return 'other'
+}
+
 function gpuDevicePlan(device, options, compact, preferredFormat, context, pages) {
   const e = requireWasm().exports
   const l = device.limits ?? {}
@@ -3945,10 +3955,11 @@ function gpuDevicePlan(device, options, compact, preferredFormat, context, pages
     maxStorageBuffersPerShaderStage: l.maxStorageBuffersPerShaderStage,
     maxSampledTexturesPerShaderStage: l.maxSampledTexturesPerShaderStage,
     maxColorAttachments: l.maxColorAttachments, maxBindGroups: l.maxBindGroups,
+    maxColorAttachmentBytesPerSample: l.maxColorAttachmentBytesPerSample, system: gpuSystem(),
     maxComputeWorkgroupStorageSize: l.maxComputeWorkgroupStorageSize,
     maxBufferSize: l.maxBufferSize, maxStorageBufferBindingSize: l.maxStorageBufferBindingSize,
   }
-  for (const f of ['shader-f16','texture-compression-bc','texture-compression-astc','texture-compression-etc2','timestamp-query']) {
+  for (const f of GPU_CAP_FEATURE_KEYS) {
     caps[f] = Boolean(device.features?.has?.(f))
   }
   const rows = new Uint32Array((pages?.length ?? 0) * 3)
@@ -4493,6 +4504,7 @@ export class Renderer {
       submitWorker: undefined,
       submitWorkerUrl: undefined,
       shaderF16: deviceReport.f16Enabled,
+      drawsOnce: plan.drawsOnce,
       tier: plan.tier,
       scale,
       output: plan.requested,

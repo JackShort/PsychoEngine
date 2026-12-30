@@ -62,6 +62,16 @@ priv fn gpu_surface(mut jw: std.json.Writer, opts: ParsedOpenOpts, fmt: str,
     jw.end_object()
 }
 
+/// Whether solid materials may draw their geometry once, see `MaterialSetup.notes`. A page does not
+/// learn what drives the card, only its system. Those that have neither Metal nor Direct3D use Vulkan,
+/// where slopes came out wrong with one driver.
+priv fn gpu_draws_once(caps: std.json.Value) -> bool {
+    let system = gpu_string(caps, "system", "")
+    gpu_has(caps, "primitive-index") && (system == "apple" || system == "windows")
+        && gpu_measured(caps, "maxStorageBuffersPerShaderStage", 8u64) >= pe_render.NOTE_TABLES.to_u64()
+        && gpu_measured(caps, "maxColorAttachmentBytesPerSample", 32u64) >= pe_render.NOTE_BYTES.to_u64()
+}
+
 priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
     let caps = std.json.Value.parse(input) catch { _ => return .Err("invalid WebGPU capabilities") }
     let compact = gpu_has(caps, "compact")
@@ -94,7 +104,9 @@ priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
     jw.key("requiredLimits")
     jw.begin_object()
     gpu_limit(mut jw, caps, "maxTextureArrayLayers", art.MAX_LAYERS)
-    gpu_limit(mut jw, caps, "maxStorageBuffersPerShaderStage", 8u64)
+    let once = gpu_draws_once(caps)
+    gpu_limit(mut jw, caps, "maxStorageBuffersPerShaderStage", if once { pe_render.NOTE_TABLES.to_u64() } else { 8u64 })
+    if once { gpu_limit(mut jw, caps, "maxColorAttachmentBytesPerSample", pe_render.NOTE_BYTES.to_u64()) }
     gpu_limit(mut jw, caps, "maxSampledTexturesPerShaderStage", 16u64)
     gpu_limit(mut jw, caps, "maxColorAttachments", 8u64)
     gpu_limit(mut jw, caps, "maxBindGroups", 4u64)
@@ -109,10 +121,12 @@ priv fn gpu_device_plan(input: str, pages: [u32]) -> Result<str, str> {
     if block == 2u64 { jw.str(astc) }
     if block == 3u64 { jw.str(etc2) }
     if gpu_has(caps, "timestamp-query") { jw.str("timestamp-query") }
+    if once { jw.str("primitive-index") }
     jw.end_array()
     jw.end_object()
     jw.field_u64("blockFormat", block)
     jw.field_u64("bindingLimit", binding)
+    jw.field_bool("drawsOnce", once)
     jw.field_u64("maxTextureDimension2D", gpu_measured(caps, "maxTextureDimension2D", 8192u64))
     jw.field_u64("maxTextureArrayLayers", gpu_measured(caps, "maxTextureArrayLayers", art.BROWSER_LAYERS))
     jw.field_bool("prewarm", gpu_has(caps, "asyncRender") && gpu_has(caps, "asyncCompute"))

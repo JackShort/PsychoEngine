@@ -8,33 +8,45 @@
 // notes.rs, which also writes the copies of `told_surface` that end in here.
 @group(1) @binding(0) var notes:texture_2d<u32>;
 @group(1) @binding(1) var noted_depth:texture_depth_2d;
+@group(1) @binding(3) var<storage,read> note_indices:array<u32>;
+// The indices of the cut that the depth pass drew.
+@group(1) @binding(4) var<storage,read> note_cut:array<u32>;
+// What only the pass that notes reads. The one over the screen has few places
+// left for tables, so each note already says where its corners are listed.
 // Per object: where its indices start, or with the top bit the placement whose
 // cut draws it.
 @group(1) @binding(2) var<storage,read> note_starts:array<u32>;
-@group(1) @binding(3) var<storage,read> note_indices:array<u32>;
-// The cut that the depth pass drew: its indices and the draws they belong to.
-@group(1) @binding(4) var<storage,read> note_cut:array<u32>;
+// The draws of that cut.
 @group(1) @binding(5) var<storage,read> note_draws:array<array<u32,5>>;
 const NOTE_CUT=0x80000000u;
 // A note is the object plus one, the material above it, in the top bit whether
-// it is a `plain_model`, and the triangle. Match notes.rs.
+// it is a `plain_model`, and the place of the first of its three corners among
+// the indices, with the top bit among those of the cut.
 const NOTE_OBJECT_BITS=22u;
 const NOTE_OBJECT=0x003fffffu;
 
 struct NotePoint{
     @invariant @builtin(position) pos:vec4f,
     @location(0) @interpolate(flat) note:u32,
-}
-@vertex fn visual_note(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->NotePoint{
-    let told=(model_instances[inst].custom_mat.x<<NOTE_OBJECT_BITS)|select(0u,0x80000000u,plain_model(model_instances[inst]));
-    return NotePoint(visual_depth(inst,corner).pos,(inst+1u)|told);
+    @location(1) @interpolate(flat) first:u32,
 }
 // Set while the pass draws what the depth of the last frame had hidden. The clumps
 // of a cut have draws of their own then, see clumps.wgsl.
 override LATE:u32=0u;
-const NOTE_LATE=0x80000000u;
+// Where the corners of an object's first triangle are listed.
+fn note_first(object:u32)->u32{
+    let start=note_starts[object];
+    if (start&NOTE_CUT)==0u{return start;}
+    // The late draws stand behind the others.
+    let row=(start&~NOTE_CUT)+select(0u,arrayLength(&note_draws)/2u,LATE!=0u);
+    return note_draws[row][2]|NOTE_CUT;
+}
+@vertex fn visual_note(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->NotePoint{
+    let told=(model_instances[inst].custom_mat.x<<NOTE_OBJECT_BITS)|select(0u,0x80000000u,plain_model(model_instances[inst]));
+    return NotePoint(visual_depth(inst,corner).pos,(inst+1u)|told,note_first(inst));
+}
 @fragment fn note(at:NotePoint,@builtin(primitive_index) triangle:u32)->@location(0) vec2u{
-    return vec2u(at.note,triangle|LATE);
+    return vec2u(at.note,at.first+triangle*3u);
 }
 
 // Covers the screen at the depth of one material, which `sort_notes` has given
@@ -44,16 +56,10 @@ const NOTE_LATE=0x80000000u;
     return vec4f(at,f32(master)/1024.,1.);
 }
 
-fn note_corners(object:u32,triangle:u32)->vec3u{
-    let start=note_starts[object];
-    let at=(triangle&~NOTE_LATE)*3u;
-    if (start&NOTE_CUT)!=0u{
-        // The late draws stand behind the others.
-        let row=(start&~NOTE_CUT)+select(0u,arrayLength(&note_draws)/2u,(triangle&NOTE_LATE)!=0u);
-        let first=note_draws[row][2]+at;
-        return vec3u(note_cut[first],note_cut[first+1u],note_cut[first+2u]);
-    }
-    return vec3u(note_indices[start+at],note_indices[start+at+1u],note_indices[start+at+2u]);
+fn note_corners(place:u32)->vec3u{
+    let at=place&~NOTE_CUT;
+    if (place&NOTE_CUT)!=0u{return vec3u(note_cut[at],note_cut[at+1u],note_cut[at+2u]);}
+    return vec3u(note_indices[at],note_indices[at+1u],note_indices[at+2u]);
 }
 
 fn note_cross(a:vec2f,b:vec2f)->f32{return a.x*b.y-a.y*b.x;}
@@ -184,7 +190,7 @@ struct NotedOut{
     // A pixel beside the material's edge runs along for its neighbour, and may
     // show nothing at all.
     let object=max(note.x&NOTE_OBJECT,1u)-1u;
-    let k=note_corners(object,note.y);
+    let k=note_corners(note.y);
     let ndc=vec2f(at.x/f.screen.x*2.-1.,1.-at.y/f.screen.y*2.);
     // The other pixels of the block of two by two, on the plane of this triangle.
     note_side=vec2f(1.)-2.*vec2f(px&vec2i(1));

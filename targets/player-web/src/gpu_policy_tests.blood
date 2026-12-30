@@ -101,6 +101,25 @@ test "GPU device sizes a packed scene and caps the adapter request" {
     assert forced.contains(r#""prewarm":false"#)
 }
 
+test "GPU device draws geometry once where it can number triangles and binds enough" {
+    let plan = |caps: str| -> str { match (gpu_device_plan(caps, [])) { .Ok(s) => s, .Err(why) => why } }
+    let able = plan(r#"{"system":"apple","primitive-index":true,"maxStorageBuffersPerShaderStage":10,"maxColorAttachmentBytesPerSample":128}"#)
+    assert able.contains(r#""drawsOnce":true"#) && able.contains(r#""requiredFeatures":["primitive-index"]"#)
+    assert able.contains(r#""maxStorageBuffersPerShaderStage":9"#) && able.contains(r#""maxColorAttachmentBytesPerSample":36"#)
+    // Without the feature, with too few tables, too little room per pixel, or over Vulkan
+    let not = [
+        r#"{"system":"apple","maxStorageBuffersPerShaderStage":10,"maxColorAttachmentBytesPerSample":128}"#
+        r#"{"system":"windows","primitive-index":true,"maxStorageBuffersPerShaderStage":8,"maxColorAttachmentBytesPerSample":128}"#
+        r#"{"system":"windows","primitive-index":true,"maxStorageBuffersPerShaderStage":10,"maxColorAttachmentBytesPerSample":32}"#
+        r#"{"system":"other","primitive-index":true,"maxStorageBuffersPerShaderStage":10,"maxColorAttachmentBytesPerSample":128}"#
+    ]
+    for i in 0u64..not.len() {
+        let plain = plan(not[i])
+        assert plain.contains(r#""drawsOnce":false"#) && plain.contains(r#""requiredFeatures":[]"#)
+        assert !plain.contains(r#""maxStorageBuffersPerShaderStage":9"#)
+    }
+}
+
 test "GPU device requests HDR with a readable surface and degrades to SDR" {
     let empty: Vec<u32> = []
     let plan = match (gpu_device_plan(r#"{"configurable":true,"output":"auto","displayRange":"high","preferredFormat":"rgba8unorm"}"#, empty.view_of())) { .Ok(s) => s, .Err(_) => "" }
