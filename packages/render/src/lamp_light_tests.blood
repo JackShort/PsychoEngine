@@ -93,6 +93,48 @@ test "a profile keeps its light at every size" {
     assert picture.sound() && picture.gain() == 1.0f32
 }
 
+test "changing illumination keeps complete cell lists and writes the live radiance" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let light = LampLight.new(mut k, [], [], .Standard, true)?
+    let focus = pe_math.Vec3.zero()
+    let pair = [bulb(1.0f32), bulb(3.0f32)]
+    light.assign(mut k, pair, focus)?
+    assert light.lists.overflow == 0u32
+    let words = light.lists.words.clone()
+    let sent = k.dev.stream.payload.len()
+    pair[0u64].color_watts[3u64] = 0.0f32
+    pair[1u64].color_watts[0u64] = 0.27f32
+    light.assign(mut k, pair, focus)?
+    assert k.dev.stream.payload.len() == sent + 2u64 * art.RADIANCE_BYTES
+    assert light.lists.words == words
+    assert !light.active[0u64] && light.active[1u64]
+    assert light.submitted[1u64].color_watts[0u64] == 0.27f32
+    sent = k.dev.stream.payload.len()
+    pair[0u64].pos_radius[0u64] += 4.0f32
+    light.assign(mut k, pair, focus)?
+    assert k.dev.stream.payload.len() > sent + 2u64 * art.RADIANCE_BYTES
+    sent = k.dev.stream.payload.len()
+    pair[1u64].pos_radius[3u64] *= 2.0f32
+    light.assign(mut k, pair, focus)?
+    assert k.dev.stream.payload.len() > sent + 2u64 * art.RADIANCE_BYTES
+}
+
+test "an overflowing cell reranks colocated lamps as brightness changes" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let light = LampLight.new(mut k, [], [], .Standard, true)?
+    light.layout.limit = 1u64
+    let pair = [bulb(1.0f32), bulb(1.0f32)]
+    pair[0u64].color_watts[3u64] = 200.0f32
+    light.assign(mut k, pair, pe_math.Vec3.zero())?
+    assert light.lists.overflow > 0u32
+    let original = light.lists.words.clone()
+    let sent = k.dev.stream.payload.len()
+    pair[1u64].color_watts[3u64] = 400.0f32
+    light.assign(mut k, pair, pe_math.Vec3.zero())?
+    assert light.lists.overflow > 0u32 && light.lists.words != original
+    assert k.dev.stream.payload.len() > sent + 2u64 * art.RADIANCE_BYTES
+}
+
 test "lamp clusters reuse only unchanged assignments and rebuild after crossing a cell or changing layout" {
     let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
     let light = LampLight.new(mut k, [], [], .Standard, true)?

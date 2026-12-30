@@ -144,6 +144,8 @@ priv struct OwnTree {
 pub struct BoxTree {
     /// Whether there is a last frame.
     priv made: bool = false
+    /// Prefer a few extra short queue writes over unchanged stretches.
+    priv short_uploads: bool = false
     priv items: Vec<BoxItem> = Vec.new<BoxItem>()
     /// The boxes of the last frame, and what was in the row of each, as one number. Those of the
     /// models follow.
@@ -178,16 +180,22 @@ pub struct BoxTree {
 
 pub fn BoxTree.new() -> BoxTree { BoxTree {} }
 
+/// For renderers that transfer each range into a submission packet.
+/// Tree rows and their order are independent of the transfer grouping.
+pub fn BoxTree.for_upload() -> BoxTree { BoxTree { short_uploads: true } }
+
 /// Make `out` the rows of `head`, followed by the tree of `boxes`. From call to call it has
 /// to stay as it was left, and `head` too unless `moved`. Answers with the rows that differ
 /// from those of the last call.
 ///
 /// While the boxes are the same ones, the tree keeps its cuts. So it depends on the calls
 /// before, unless `forget` came between. `models` names the owners of the first boxes.
-pub fn BoxTree.follow(mut t: BoxTree, mut out: Vec<BoxProxy>, head: [BoxProxy], moved: bool, boxes: [BoxProxy], planes: u64, models: [BoxModel]) -> Vec<RowRange> {
+/// A caller retaining the previous packed leaves may supply all ranges it
+/// wrote, in increasing order. The default compares every leaf.
+pub fn BoxTree.follow(mut t: BoxTree, mut out: Vec<BoxProxy>, head: [BoxProxy], moved: bool, boxes: [BoxProxy], planes: u64, models: [BoxModel], written: Option<[RowRange]> = .None) -> Vec<RowRange> {
     let known = t.made && out.len() == t.first + std.u64.saturating_sub(2u64 * t.boxes.len(), 1u64)
     if known && !moved && t.first == head.len() && t.boxes.len() == boxes.len() {
-        if t.fit(mut out, boxes, planes) is .Some(rows) {
+        if t.fit(mut out, boxes, planes, written) is .Some(rows) {
             t.order.clear()
             push_models(mut t.order, models)
             return rows
@@ -484,8 +492,8 @@ pub fn push_rows(mut to: Vec<BoxProxy>, rows: [BoxProxy]) {
 /// Put the boxes that changed into their rows and fit the rooms above them. `None` if it is
 /// time for new cuts.
 @overflow(wrap)
-priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64) -> Option<Vec<RowRange>> {
-    find_changed(mut t.changed, boxes, t.boxes.view_of())
+priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64, written: Option<[RowRange]>) -> Option<Vec<RowRange>> {
+    find_changed(mut t.changed, boxes, t.boxes.view_of(), written)
     if t.changed.is_empty() { return .Some([]) }
     if t.changed.len() > refit_limit(boxes.len()) { return .None }
     let first = t.first
@@ -557,14 +565,28 @@ priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], p
         t.sums[at] = 1u64
     }
     t.surface[0] = surface
-    .Some(runs_of_sorted(t.touched.view_of(), first))
+    let gap = if t.short_uploads { box_upload_gap(t.touched.view_of()) } else { (BOX_APART, 0u64) }
+    .Some(runs_of_sorted(t.touched.view_of(), first, gap))
 }
 
 /// The places at which two lists of the same length differ.
 @overflow(wrap)
-priv fn find_changed(mut to: Vec<u32>, a: [BoxProxy], b: [BoxProxy]) {
+priv fn find_changed(mut to: Vec<u32>, a: [BoxProxy], b: [BoxProxy], written: Option<[RowRange]> = .None) {
     to.clear()
     let n = std.num.min(a.len(), b.len())
+    if written is .Some(ranges) {
+        let end = 0u64
+        let valid = true
+        for r in ranges {
+            if r.from < end || r.from > r.to || r.to > n { valid = false; break }
+            end = r.to
+            for i in r.from..r.to {
+                if !same_row(a[i], b[i]) { to.push(i.to_u32()) }
+            }
+        }
+        if valid { return }
+        to.clear()
+    }
     for i in 0u64..n {
         if !same_row(a[i], b[i]) { to.push(i.to_u32()) }
     }
@@ -584,15 +606,42 @@ priv fn row_words(v: [f32; 4]) -> simd<u32, 4> {
     std.simd.u32x4.from_array([std.f32.to_bits(v[0]), std.f32.to_bits(v[1]), std.f32.to_bits(v[2]), std.f32.to_bits(v[3])])
 }
 
+/// Spend at most 16 additional writes on the longest clean gaps. The
+/// second value gives the number of ties to split at the cutoff. Large
+/// baseline breaks are always kept, even when this budget runs out.
+priv fn box_upload_gap(a: [u32]) -> (u64, u64) {
+    if a.len() < 2u64 || a[a.len() - 1u64].to_u64() <= a[0u64].to_u64() + 128u64 { return (BOX_APART, 0u64) }
+    let best = [128u64; 16]
+    for i in 1u64..a.len() {
+        let d = a[i].to_u64() - a[i - 1u64].to_u64()
+        if d > best[15u64] && d <= BOX_APART {
+            let at = 15u64
+            while at > 0u64 && best[at - 1u64] < d {
+                best[at] = best[at - 1u64]
+                at -= 1u64
+            }
+            best[at] = d
+        }
+    }
+    let cutoff = best[15u64]
+    let ties = 0u64
+    if cutoff > 128u64 {
+        for d in best { if d == cutoff { ties += 1u64 } }
+    }
+    (cutoff, ties)
+}
+
 /// The ranges that hold the rows of one sorted list, `first` rows on.
 @overflow(wrap)
-priv fn runs_of_sorted(a: [u32], first: u64) -> Vec<RowRange> {
+priv fn runs_of_sorted(a: [u32], first: u64, gap: (u64, u64)) -> Vec<RowRange> {
+    let ties = gap.1
     let runs: Vec<RowRange> = []
     let run = RowRange { from: 0u64, to: 0u64 }
     for row in a {
         let at = first + row.to_u64()
-        // Writing the rows between two that changed is cheaper than another write.
-        if run.to > 0u64 && at < run.to + BOX_APART {
+        let tied = run.to > 0u64 && ties > 0u64 && at + 1u64 == run.to + gap.0
+        if tied { ties -= 1u64 }
+        if run.to > 0u64 && at < run.to + gap.0 && !tied {
             run.to = at + 1u64
         } else {
             if run.to > 0u64 { runs.push(run) }
