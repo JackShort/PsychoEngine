@@ -70,6 +70,91 @@ function connect(line) {
   }
   flush()
 }
+const textEncoder=new TextEncoder()
+function withSpeakerU8(e,text,fn){
+  const bytes=typeof text==='string'?textEncoder.encode(text):text
+  if(!e?.memory||typeof e.blood_alloc!=='function'||typeof e.blood_free!=='function')return false
+  const cap=Math.max(1,bytes.byteLength)
+  const ptr=e.blood_alloc(cap,16)>>>0
+  if(!ptr)return false
+  try{
+    if(bytes.byteLength>0)new Uint8Array(e.memory.buffer,ptr,bytes.byteLength).set(bytes)
+    return Boolean(fn(ptr,bytes.byteLength))
+  }finally{e.blood_free(ptr,cap)}
+}
+function withSpeakerF32(e,pcm,fn){
+  const f32=pcm instanceof Float32Array?pcm:new Float32Array(pcm||0)
+  if(!e?.memory||typeof e.blood_alloc!=='function'||typeof e.blood_free!=='function')return false
+  const bytes=Math.max(4,f32.byteLength)
+  const ptr=e.blood_alloc(bytes,4)>>>0
+  if(!ptr)return false
+  try{
+    if(f32.length>0)new Float32Array(e.memory.buffer,ptr,f32.length).set(f32)
+    return Boolean(fn(ptr,f32.length))
+  }finally{e.blood_free(ptr,bytes)}
+}
+
+/**
+ * Handles `spatialMode`, `syncGameAcoustics`, and `voip{Enable,Seat,Submit}` directly
+ * against live WASM `pe_speaker_*` exports (falling back to `mixer.control(...)`).
+ */
+export function dispatchSpeakerOp(target,data){
+  if(!target||!data?.op)return false
+  const e=target.e??target.wasm??null
+  const h=target.h??target.speakerHandle??0n
+  if(data.op==='spatialMode'){
+    const mode=String(data.mode||'legacy')
+    if(h&&typeof e?.pe_speaker_set_spatial_mode==='function'){
+      if(withSpeakerU8(e,mode,(p,n)=>e.pe_speaker_set_spatial_mode(h,p,n)))return true
+    }
+    if(typeof target.control==='function'){target.control(JSON.stringify({op:'spatialMode',mode}));return true}
+    return false
+  }
+  if(data.op==='syncGameAcoustics'){
+    if(h&&data.gameHandle&&typeof e?.pe_speaker_sync_game_acoustics==='function'){
+      return Boolean(e.pe_speaker_sync_game_acoustics(h,BigInt(data.gameHandle)))
+    }
+    return false
+  }
+  if(data.op==='voipEnable'){
+    const order=(data.order===2||data.order==='second')?2:1
+    const maxSeats=Math.max(1,(data.maxSeats??16)>>>0)
+    if(h&&typeof e?.pe_speaker_voip_enable==='function'){
+      return Boolean(e.pe_speaker_voip_enable(h,order>>>0,maxSeats))
+    }
+    if(typeof target.control==='function'){target.control(JSON.stringify({op:'voipEnable',order,maxSeats}));return true}
+    return false
+  }
+  if(data.op==='voipSeat'){
+    const seatId=(data.seatId??0)>>>0
+    const pos=Array.isArray(data.worldPos)?data.worldPos:[0,0,-1]
+    const gain=Number(data.gain??1)
+    const muted=data.muted?1:0
+    if(h&&typeof e?.pe_speaker_voip_seat==='function'){
+      return Boolean(e.pe_speaker_voip_seat(h,seatId,Number(pos[0]??0),Number(pos[1]??0),Number(pos[2]??-1),gain,muted))
+    }
+    if(typeof target.control==='function'){
+      target.control(JSON.stringify({op:'voipSeat',seatId,worldPos:pos,gain,muted:Boolean(muted)}))
+      return true
+    }
+    return false
+  }
+  if(data.op==='voipSubmit'){
+    const seatId=(data.seatId??0)>>>0
+    const f32=data.pcm instanceof Float32Array?data.pcm:new Float32Array(data.pcm||0)
+    if(f32.length===0)return false
+    if(h&&typeof e?.pe_speaker_voip_submit==='function'){
+      if(withSpeakerF32(e,f32,(p,n)=>e.pe_speaker_voip_submit(h,seatId,p,n)))return true
+    }
+    if(typeof target.control==='function'){
+      target.control(JSON.stringify({op:'voipSubmit',seatId,pcm:Array.from(f32)}))
+      return true
+    }
+    return false
+  }
+  return false
+}
+
 async function open({module,build,options}) {
   initSync({module})
   const manifest=await (await request('manifest.json')).json()
@@ -82,7 +167,8 @@ async function open({module,build,options}) {
   const {probe}=JSON.parse(mixer.begin())
   postMessage({ready:true,probe,report:JSON.parse(mixer.inspect())})
 }
-onmessage=async({data})=>{
+if(typeof globalThis.postMessage==='function'){
+globalThis.onmessage=async({data})=>{
   try {
     if(data.module) {
       ready=open(data)
@@ -103,6 +189,10 @@ onmessage=async({data})=>{
     else if(data.line){taps=data.taps;connect(data.line)}
     else if(data.disconnect) {device?.close();device=null;deviceSample=undefined;wake()}
     else if(data.inspect)postMessage({report:JSON.parse(mixer.inspect())})
+    else if(data.op==='spatialMode'||data.op==='syncGameAcoustics'||data.op==='voipEnable'||data.op==='voipSeat'||data.op==='voipSubmit') {
+      dispatchSpeakerOp(mixer,data)
+      if(data.op==='spatialMode')postMessage({spatialMode:String(data.mode||'legacy')})
+    }
     else {
       const answer=mixer.control(JSON.stringify(data))
       if(answer) {
@@ -122,4 +212,5 @@ onmessage=async({data})=>{
     if(data.module||data.line||data.inspect)postMessage({failure:String(e?.message??e)})
     else fail(e)
   }
+}
 }

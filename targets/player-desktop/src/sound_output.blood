@@ -100,7 +100,12 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
     let hz = if found == 0u32 { 48000u32 } else { found }
     let rate = hz.to_f64()
     let now = std.perf.now_ns()
-    let booth = sound.Booth.new(sound.Mixer.new(rate, plan.reverb.to_f32()))
+    let init_spatial = sound.plan_spatial_mode(plan)
+    let mixer = sound.Mixer.new(rate, plan.reverb.to_f32())
+    if init_spatial is .Some(sm) {
+        mixer.set_spatial_mode(sm)
+    }
+    let booth = sound.Booth.new(move mixer)
     // Room for a second
     let ring = pe.ffi.sdl3.AudioRing.open_null(hz, 2u32, hz) ?? pe.ffi.sdl3.AudioRing { handle: 0u64, null_mode: true }
     let dial = std.sync.Shared.new(SoundDial {
@@ -133,7 +138,15 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
     }
     if !s.conductor.plan.graph_source.is_empty() {
         match move sound.GraphBank.compile(s.conductor.plan.graph_source) {
-            .Ok(bank) => { s.graph = .Some(move bank) }
+            .Ok(bank) => {
+                if init_spatial is .None {
+                    if bank.routing.spatial is .Some(sp) {
+                        let sm = sp.panning.spatial_mode()
+                        if sm != .Legacy { s.set_spatial_mode(sm) }
+                    }
+                }
+                s.graph = .Some(move bank)
+            }
             .Err(message) => { s.state = "unavailable: ${message}" }
         }
         match move sound.WorldHearing.open(s.conductor.plan.graph_source) {
@@ -142,8 +155,28 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
             .Err(message) => { s.state = "unavailable: ${message}" }
         }
     }
+    if !s.conductor.spatial_sync.is_empty() { s.send() }
     if mode == .Device && runs { s.connect(now) }
     move s
+}
+
+/// Parses and applies an opt-in `spatialMode` (`.Legacy`, `.Stereo`, `.Binaural`, `.AmbisonicsFoa`,
+/// `.AmbisonicsSoa`) from raw `game.json` `play.audio` JSON directly into `SoundOutput.set_spatial_mode`.
+pub fn SoundOutput.apply_audio_config(mut s: SoundOutput, audio_json: str) -> Option<sound.SpatialMode> needs { pe.ffi.sdl3.Sdl3Raw } {
+    if sound.parse_audio_spatial_mode(audio_json) is .Some(sm) {
+        s.set_spatial_mode(sm)
+        return .Some(sm)
+    }
+    .None
+}
+
+/// Opens `SoundOutput` directly from raw `game.json` `play.audio` JSON, automatically applying
+/// `spatialMode` (even without `graphs` or `pe_audio.ray_acoustics`).
+pub fn SoundOutput.open_audio_json(mode: SoundMode, audio_json: str, prefs: sound.SoundPrefs) -> Result<SoundOutput, str> needs { std.sys.Threads, pe.ffi.sdl3.Sdl3Raw } {
+    let plan = sound.SoundPlan.read(audio_json)?
+    let out = SoundOutput.open(mode, move plan, prefs)
+    let _ = out.apply_audio_config(audio_json)
+    .Ok(move out)
 }
 
 priv fn start_mixing(move job: SoundJob) -> Result<std.sys.Thread<()>, str> needs { std.sys.Threads, pe.ffi.sdl3.Sdl3Raw } {
@@ -473,6 +506,9 @@ pub fn SoundOutput.load_file(mut s: SoundOutput, name: str, bytes: [u8]) -> Resu
 /// Loads all recording files referenced by `plan.files` and `plan.sample_files` from `root`
 /// and `project.assets` into `s`. Returns one diagnostic line per asset that could not be loaded.
 pub fn SoundOutput.load_project_files(mut s: SoundOutput, root: str, project: world.Project) -> Vec<str> needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if project.game.play is .Some(play) && !play.audio_json.is_empty() {
+        let _ = s.apply_audio_config(play.audio_json)
+    }
     let wanted = Vec.new<str>()
     for i in 0u64..s.conductor.plan.files.len() {
         let name = s.conductor.plan.files[i]
@@ -626,5 +662,47 @@ test "w12_wire_6_desktop_sound_output_ray_acoustics_ambisonics_and_voip_pcm_delt
 
         out_leg.close()
         out_amb.close()
+    }
+}
+
+test "w12c_7_desktop_sound_output_auto_spatial_mode_from_game_json_without_ray_acoustics" {
+    provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let cfg_leg = r##"{"reverb":0.1,"spatialMode":"legacy","cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+        let cfg_soa = r##"{"reverb":0.1,"spatialMode":"ambisonicsSoa","cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+        let cfg_graph_soa = r##"{"reverb":0.1,"graphMix":{"spatial":{"spatialMode":"ambisonicsSoa"}},"graphs":{"tone":{"duration":0.15,"nodes":[{"id":"o","type":"oscillator","wave":"sine","hz":440}]}},"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+
+        let .Ok(out_leg) = SoundOutput.open_audio_json(.File, cfg_leg, sound.SoundPrefs.new()) else { assert false; return }
+        let .Ok(out_soa) = SoundOutput.open_audio_json(.File, cfg_soa, sound.SoundPrefs.new()) else { assert false; return }
+        let .Ok(plan_g) = sound.SoundPlan.read(cfg_graph_soa) else { assert false; return }
+        let out_graph = SoundOutput.open(.File, move plan_g, sound.SoundPrefs.new())
+
+        assert out_leg.here[0u64].mixer.spatial_mode == .Legacy
+        assert out_soa.here[0u64].mixer.spatial_mode == .AmbisonicsSoa
+        assert out_graph.here[0u64].mixer.spatial_mode == .AmbisonicsSoa
+
+        let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
+        let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
+        let news = [sound.SoundNews { tick: 1i64, kind: "audio", detail: "{\"cue\":\"ping\",\"at\":[3.0,1.7,0.0]}" }]
+
+        out_leg.phase(.Playing, 0u32)
+        out_soa.phase(.Playing, 0u32)
+        out_leg.tick(1u32, scene, news, false)
+        out_soa.tick(1u32, scene, news, false)
+
+        let now_t = std.perf.now_ns() + 80_000_000u64
+        out_leg.tend(now_t)
+        out_soa.tend(now_t)
+
+        let n = std.num.min(out_leg.tape.samples.len(), out_soa.tape.samples.len())
+        assert n >= 2048u64
+        let diff: f64 = 0.0
+        for i in 0u64..n {
+            assert std.f32.is_finite(out_leg.tape.samples[i]) && std.f32.is_finite(out_soa.tape.samples[i])
+            diff += std.f32.abs(out_leg.tape.samples[i] - out_soa.tape.samples[i]).to_f64()
+        }
+        assert diff > 1.0
+        out_leg.close()
+        out_soa.close()
+        out_graph.close()
     }
 }

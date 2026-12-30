@@ -468,8 +468,10 @@ export class BrowserSpatialVoip {
     pttMode = false,
     vadThreshold = 0.012,
     audioContext = null,
+    audioMixer = null,
     onEncodedPacket = null,
     onDecodedSeatFrame = null,
+    onRemoteSeatSpatial = null,
     onError = null,
   } = {}) {
     this.localSeat = localSeat
@@ -480,7 +482,11 @@ export class BrowserSpatialVoip {
     this.#ctx = audioContext
     this.onEncodedPacket = onEncodedPacket
     this.onDecodedSeatFrame = onDecodedSeatFrame
+    this.onRemoteSeatSpatial = onRemoteSeatSpatial
     this.onError = onError
+    if (audioMixer) {
+      this.attachAudioMixer(audioMixer)
+    }
     this.codecMode = 'none'
     this.stats = {
       encodedFrames: 0,
@@ -491,6 +497,19 @@ export class BrowserSpatialVoip {
 
   setPtt(pressed) {
     this.pttPressed = Boolean(pressed)
+  }
+
+  /**
+   * Binds `onDecodedSeatFrame` directly to `audioMixer.submitVoipPcm(seatId, pcm)` -> WASM `VoipSpatialMixer`.
+   */
+  attachAudioMixer(audioMixer) {
+    if (!audioMixer || typeof audioMixer.submitVoipPcm !== 'function') return this
+    const prevDecoded = typeof this.onDecodedSeatFrame === 'function' ? this.onDecodedSeatFrame : null
+    this.onDecodedSeatFrame = (seatId, pcm, seat) => {
+      audioMixer.submitVoipPcm(seatId, pcm)
+      prevDecoded?.(seatId, pcm, seat)
+    }
+    return this
   }
 
   /**
@@ -775,6 +794,7 @@ export class BrowserSpatialVoip {
     if (seat.gainNode) {
       seat.gainNode.gain.value = seat.muted ? 0 : Math.max(0, Math.min(2, gain * occlusionGain))
     }
+    this.onRemoteSeatSpatial?.(seatId, seat)
   }
 
   /**

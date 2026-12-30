@@ -1576,7 +1576,7 @@ pub fn spawn_network_host_listener_quic(
 ) -> Result<(HostNetworkListener, str), engine.EngineFault>
 needs { std.sys.Random, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
     let (listener, patched) = spawn_network_host_listener(cmd, args_json, plugin_reply_json, doc_json_opt)?
-    let want_dg = match engine.parse_json_obj(args_json) {
+    let want_dg = listener.datagram_port > 0u16 || match engine.parse_json_obj(args_json) {
         .Ok(av) => engine.j_opt_bool(av, "datagram", false)
         .Err(_) => false
     }
@@ -1927,6 +1927,16 @@ pub fn NetworkListenerHost.remove_network(mut h: NetworkListenerHost, net_id: st
     true
 }
 
+pub fn NetworkListenerHost.remove_network_quic(
+    mut h: NetworkListenerHost,
+    net_id: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    let .Some(idx) = h.find_index(net_id) else { return false }
+    let removed = h.listeners.swap_remove(idx) catch { _ => return false }
+    removed.close_quic()
+    true
+}
+
 /// Handles host-side lifecycle hooks after `NetworkAuthorPlugin` executes `network.listen`,
 /// `network.standby`, `network.play`, `network.pause`, or `network.close`.
 pub fn NetworkListenerHost.after_network_command(
@@ -1989,6 +1999,77 @@ pub fn NetworkListenerHost.after_network_command(
         if engine.parse_json_obj(args_json) is .Ok(av) {
             if engine.j_opt_str(av, "network") is .Some(net_id) {
                 let _ = h.remove_network(net_id)
+            }
+        }
+        return .Ok(reply_json.clone())
+    }
+    .Ok(reply_json.clone())
+}
+
+/// QUIC-enabled `NetworkListenerHost` lifecycle hook: binds live RFC 9221 QUIC/WebTransport
+/// endpoints via `spawn_network_host_listener_quic` (with clean UDP `0xD1` + WS fallback when
+/// QUIC fails to bind) and tears down QUIC endpoints cleanly on replace/close.
+pub fn NetworkListenerHost.after_network_command_quic(
+    mut h: NetworkListenerHost,
+    cmd: str,
+    args_json: str,
+    reply_json: str,
+    doc_json_opt: Option<str>,
+    svc: engine.EngineService,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Random, std.sys.Net, std.sys.Clock, pe.ffi.net_tls.NetTlsRaw } {
+    if cmd == "network.listen" || cmd == "network.standby" {
+        let (listener, patched) = spawn_network_host_listener_quic(cmd, args_json, reply_json, doc_json_opt)?
+        if !listener.is_standby {
+            let build = listener.rt.room.config.build.clone()
+            let .Some(seal) = svc.jobs.seals.get_view(build) else {
+                listener.close_quic()
+                return .Err(engine.EngineFault.new("unknown_build", "no sealed build '${build}' for this room"))
+            }
+            if seal.revision != listener.rt.room.config.revision || seal.manifest_sha256 != listener.rt.room.config.seal {
+                listener.close_quic()
+                return .Err(engine.EngineFault.new("build_mismatch", "room build no longer matches its sealed revision"))
+            }
+            let project = match svc.store.read_revision(seal.revision) {
+                .Ok(p) => move p
+                .Err(e) => { listener.close_quic(); return .Err(move e) }
+            }
+            match NetworkGame.open(project, mut listener.rt.room, network_source_only) {
+                .Ok(game) => listener.games.push(move game)
+                .Err(why) => {
+                    listener.close_quic()
+                    return .Err(engine.EngineFault.new("game_failed", why))
+                }
+            }
+        }
+        let _ = h.remove_network_quic(listener.network_id)
+        h.listeners.push(move listener)
+        return .Ok(patched)
+    }
+    if cmd == "network.play" {
+        let av = engine.parse_json_obj(args_json)?
+        let net_id = engine.j_opt_str(av, "network") ?? ""
+        let ticks = match engine.j_opt_u64(av, "ticks", 60u64) { .Ok(n) => n.to_u32(), .Err(_) => 60u32 }
+        if h.find_index(net_id) is .Some(idx) {
+            let now_tick = h.listeners[idx].play_ticks(ticks)?
+            let _ = now_tick
+        }
+        return .Ok(reply_json.clone())
+    }
+    if cmd == "network.pause" {
+        if engine.parse_json_obj(args_json) is .Ok(av) {
+            if engine.j_opt_str(av, "network") is .Some(net_id) {
+                if h.find_index(net_id) is .Some(idx) {
+                    h.listeners[idx].playing = false
+                }
+            }
+        }
+        return .Ok(reply_json.clone())
+    }
+    if cmd == "network.close" {
+        if engine.parse_json_obj(args_json) is .Ok(av) {
+            if engine.j_opt_str(av, "network") is .Some(net_id) {
+                let _ = h.remove_network_quic(net_id)
             }
         }
         return .Ok(reply_json.clone())
@@ -3481,5 +3562,54 @@ test "w12_wire_6_host_network_listener_live_quic_webtransport_datagram_and_voip_
         }
         assert got_voip
         listener.close_quic()
+    }
+}
+
+test "w12c_7_network_listener_host_live_quic_spawn_pump_and_close" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, pe.ffi.net_tls.NetTlsRaw } {
+        let host = NetworkListenerHost.new()
+        let svc = engine.EngineService.local("quic-host", engine.Project.blank("quic-host", "QuicHost"))
+        let args = "{\"network\":\"room-host-quic\",\"transport\":\"ws\",\"standby\":true,\"datagram\":true,\"ttlSeconds\":120}"
+        let reply = "{\"ok\":true,\"network\":\"room-host-quic\",\"listener\":\"lst-hq\",\"standby\":true,\"details\":{\"network\":\"room-host-quic\",\"listener\":\"lst-hq\",\"standby\":true}}"
+        let patched = match host.after_network_command_quic("network.standby", args, reply, .None, svc) {
+            .Ok(p) => p
+            .Err(_) => { host.close_all_quic(); assert false; return }
+        }
+        assert host.len() == 1u64
+        let qport = host.listeners[0u64].quic_port
+        let dg_port = host.listeners[0u64].datagram_port
+        assert qport > 0u16 && dg_port > 0u16
+        assert patched.contains("quic-wt-rfc9221")
+
+        let .Ok(cli) = pe.ffi.net_tls.QuicEndpoint.open_client(pe.ffi.net_tls.loopback_v4(0u16), "h3", 1200u32, 0u32) else {
+            host.close_all_quic(); assert false; return
+        }
+        defer { cli.close() }
+        let .Ok(cid) = cli.connect(pe.ffi.net_tls.loopback_v4(qport), "localhost") else {
+            host.close_all_quic(); assert false; return
+        }
+        for _ in 0u32..800u32 {
+            let _ = host.pump_all_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.stats().handshakes_completed >= 1u32 { break }
+        }
+        assert cli.stats().handshakes_completed >= 1u32
+
+        let ping_b: [u8] = "{\"type\":\"ping\",\"t\":42}"
+        assert cli.send_datagram_wt(cid, 5u64, ping_b) is .Ok(_)
+        let got_pong = false
+        for _ in 0u32..800u32 {
+            let _ = host.pump_all_quic(1u64)
+            let _ = cli.poll(16u32)
+            if cli.try_recv_datagram_ex() is .Ok(.Some(rx)) {
+                let txt = std.text.from_utf8_lossy(rx.data.view_of())
+                if txt.contains("\"pong\"") && txt.contains("quic-wt") && txt.contains("room-host-quic") {
+                    got_pong = true
+                    break
+                }
+            }
+        }
+        assert got_pong
+        host.close_all_quic()
     }
 }

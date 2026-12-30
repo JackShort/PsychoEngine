@@ -95,6 +95,9 @@ pub fn WebSoundBank.open(config_json: str) -> Result<WebSoundBank, str> {
     let raw = if config_json.trim().is_empty() { "{}" } else { config_json.clone() }
     let bank = sound.GraphBank.compile(raw)?
     let stream = sound.BankStream.new(bank)
+    if sound.parse_audio_spatial_mode(raw) is .Some(sm) {
+        stream.set_spatial_mode(sm)
+    }
     let conductor = sound.Conductor.new(sound.SoundPlan.new(), sound.SoundPrefs.new(), WEB_AUDIO_RATE)
     let mixer = sound.Mixer.dormant(WEB_AUDIO_RATE)
 
@@ -123,6 +126,14 @@ priv fn WebSoundBank.ensure_live(mut b: WebSoundBank) {
     b.plan_reverb = reverb
     b.conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE)
     b.mixer = sound.Mixer.new(WEB_AUDIO_RATE, reverb)
+    if sound.parse_audio_spatial_mode(b.config_json) is .Some(sm) {
+        b.conductor.set_spatial_mode(sm)
+        b.mixer.set_spatial_mode(sm)
+        b.stream.set_spatial_mode(sm)
+    }
+    if !b.conductor.spatial_sync.is_empty() {
+        b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+    }
     if b.live_samples {
         for i in 0u64..b.bank.sample_names.len() {
             let _ = b.conductor.load_bank_sample(b.bank.sample_names[i], b.bank.sample_assets[i])
@@ -277,11 +288,88 @@ pub fn WebSoundBank.feed_tick(
     }
 }
 
-/// Switches opt-in spatialization mode on the live `WebSoundBank` mixer.
+/// Switches opt-in spatialization mode on the live `WebSoundBank` mixer and `BankStream`.
 pub fn WebSoundBank.set_spatial_mode(mut b: WebSoundBank, mode: sound.SpatialMode) {
     b.ensure_live()
+    b.stream.set_spatial_mode(mode)
     b.conductor.set_spatial_mode(mode)
     b.mixer.apply_spatial_sync(b.conductor.take_spatial_sync())
+}
+
+/// Dispatches JSON control commands (`spatialMode`, `voipEnable`, `voipSeat`, `voipSubmit`)
+/// directly onto the live `WebSoundBank` `Mixer` and `BankStream`.
+pub fn WebSoundBank.control(mut b: WebSoundBank, command_json: str) -> Result<str, str> {
+    let v = std.json.Value.parse(command_json) catch {
+        std.json.Bad { .. } => {
+            b.last_err = "Invalid WebSoundBank control JSON"
+            return .Err("Invalid WebSoundBank control JSON")
+        }
+    }
+    let op = match v.get_view("op") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    if op == "spatialMode" {
+        let mode_str = match v.get_view("mode") {
+            .Some(.Str { value }) => value.clone()
+            _ => "legacy"
+        }
+        match sound.SpatialMode.parse(mode_str) {
+            .Ok(mode) => {
+                b.set_spatial_mode(mode)
+                let out = "{\"spatialMode\":\"${mode.as_str()}\"}"
+                b.last_out = out.clone()
+                b.last_err = ""
+                return .Ok(move out)
+            }
+            .Err(e) => {
+                b.last_err = e.clone()
+                return .Err(move e)
+            }
+        }
+    }
+    if op == "voipEnable" {
+        let order_n = j_f64_or(v, "order", 1.0).to_u32()
+        let max_seats = j_f64_or(v, "maxSeats", 16.0).to_u64()
+        let ord = if order_n == 2u32 { sound.AmbisonicOrder.Second } else { sound.AmbisonicOrder.First }
+        b.enable_voip(ord, max_seats)
+        let out = "{\"voipEnabled\":true,\"order\":${if order_n == 2u32 { 2u32 } else { 1u32 }}}"
+        b.last_out = out.clone()
+        b.last_err = ""
+        return .Ok(move out)
+    }
+    if op == "voipSeat" {
+        let seat_id = j_f64_or(v, "seatId", 0.0).to_u16()
+        let gain = j_f64_or(v, "gain", 1.0).to_f32()
+        let muted = j_bool_or(v, "muted", false)
+        let pos: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+        if v.get_view("worldPos") is .Some(.List { items }) && items.len() == 3u64 {
+            pos[0u64] = (items[0u64].as_f64() ?? 0.0).to_f32()
+            pos[1u64] = (items[1u64].as_f64() ?? 0.0).to_f32()
+            pos[2u64] = (items[2u64].as_f64() ?? -1.0).to_f32()
+        }
+        b.set_voip_seat_pose(seat_id, pos, gain, muted)
+        b.last_out = "{\"ok\":true}"
+        b.last_err = ""
+        return .Ok("{\"ok\":true}")
+    }
+    if op == "voipSubmit" {
+        let seat_id = j_f64_or(v, "seatId", 0.0).to_u16()
+        let pcm = Vec.new<f32>()
+        if v.get_view("pcm") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                pcm.push((items[i].as_f64() ?? 0.0).to_f32())
+            }
+        }
+        b.submit_voip_pcm_960(seat_id, pcm.view_of())
+        let out = "{\"ok\":true,\"samples\":${pcm.len()}}"
+        b.last_out = out.clone()
+        b.last_err = ""
+        return .Ok(move out)
+    }
+    let err = "Unsupported WebSoundBank control op '${op}'"
+    b.last_err = err.clone()
+    .Err(move err)
 }
 
 /// Feeds a live `pe_audio.RayAcousticsResult` directly into `WebSoundBank`'s Ambisonics mixer.
@@ -523,4 +611,34 @@ test "w12_wire_6_web_sound_bank_ray_acoustics_ambisonics_and_voip_pcm_delta" {
         diff += std.f32.abs(pcm_leg[i] - pcm_amb[i]).to_f64()
     }
     assert energy_amb > 1.0 && diff > 1.0
+}
+
+test "w12c_7_web_sound_bank_control_spatial_mode_and_voip" {
+    let cfg = r##"{"reverb":0.1,"cues":{"ping":{"wave":"sine","hz":520,"seconds":0.25,"gain":0.6,"bus":"effects"}}}"##
+    let .Ok(bank_leg) = WebSoundBank.open(cfg) else { assert false; return }
+    let .Ok(bank_ctl) = WebSoundBank.open(cfg) else { assert false; return }
+
+    let .Ok(resp) = bank_ctl.control("{\"op\":\"spatialMode\",\"mode\":\"ambisonicsSoa\"}") else { assert false; return }
+    assert resp.contains("ambisonicsSoa")
+    assert bank_ctl.mixer.spatial_mode == .AmbisonicsSoa
+    assert bank_ctl.stream.spatial_mode == .AmbisonicsSoa
+
+    assert bank_ctl.control("{\"op\":\"voipEnable\",\"order\":2,\"maxSeats\":8}") is .Ok(_)
+    assert bank_ctl.control("{\"op\":\"voipSeat\",\"seatId\":5,\"worldPos\":[2.0,0.0,0.0],\"gain\":1.0,\"muted\":false}") is .Ok(_)
+    assert bank_ctl.mixer.has_voip()
+
+    let ear = sound.Ear.new([0.0, 1.7, 0.0], [0.0, 1.7, -1.0])
+    let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0; 6], tension: 0.0 }
+    let news = [sound.SoundNews { tick: 1i64, kind: "audio", detail: "{\"cue\":\"ping\",\"at\":[3.0,1.7,0.0]}" }]
+    bank_leg.feed_tick(1u32, scene, news, Vec.new<sound.NamedSound>(), false)
+    bank_ctl.feed_tick(1u32, scene, news, Vec.new<sound.NamedSound>(), false)
+
+    let pcm_leg = bank_leg.render_stereo(4096u64)
+    let pcm_ctl = bank_ctl.render_stereo(4096u64)
+    let diff: f64 = 0.0
+    for i in 0u64..8192u64 {
+        assert std.f32.is_finite(pcm_leg[i]) && std.f32.is_finite(pcm_ctl[i])
+        diff += std.f32.abs(pcm_leg[i] - pcm_ctl[i]).to_f64()
+    }
+    assert diff > 1.0
 }
