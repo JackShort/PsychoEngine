@@ -1,0 +1,1190 @@
+/// UE 5.7 Procedural Vegetation Editor — Botanical Growth Graphs:
+/// Hybrid Runions space-colonization + phyllotactic recursive meristem growth engine
+/// supporting trunk -> primary -> secondary -> twig hierarchies, phototropism,
+/// gravitropism, prevailing wind lean, self-shading bud pruning, Leonardo da Vinci
+/// pipe-model radial tapering, deterministic age scaling (`0.1..1.0`: sapling -> mature ->
+/// ancient gnarled tree), watertight generalized-cylinder branch tubes with UV continuity
+/// & vertex-color wind-weight channels, oriented foliage leaf cards, and automatic
+/// 3-tier LOD generation (`LOD0 > LOD1 > LOD2`).
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const VEG_NO_PARENT: u32 = 0xffff_ffffu32
+pub const GOLDEN_ANGLE_DEG: f32 = 137.50776405003785f32
+
+// ============================================================================
+// Deterministic Botanical RNG & Vector Helpers
+// ============================================================================
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn veg_hash_u64(v_in: u64) -> u64 {
+    let x = (v_in ^ (v_in >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let y = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    y ^ (y >> 31u64)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn veg_rand_unit(seed: u32, a: u64, b: u64) -> f64 {
+    let h = veg_hash_u64(seed.to_u64() ^ (a * 0x9e37_79b9_7f4a_7c15u64) ^ (b * 0x517c_c1b7_2722_0a95u64))
+    (h >> 11u64).to_f64() * (1.0 / 9_007_199_254_740_992.0)
+}
+
+@deterministic
+priv fn veg_orthonormal_basis(dir_in: pe_math.DVec3) -> (pe_math.DVec3, pe_math.DVec3, pe_math.DVec3) {
+    let t = dir_in.normalize_or_zero()
+    let t_safe = if t.length_squared() < 1.0e-12 { pe_math.DVec3.unit_y() } else { t }
+    let ref_up = if std.f64.abs(t_safe.y) < 0.92 { pe_math.DVec3.unit_y() } else { pe_math.DVec3.unit_x() }
+    let right = t_safe.cross(ref_up).normalize_or_zero()
+    let right_safe = if right.length_squared() < 1.0e-12 { pe_math.DVec3.unit_z() } else { right }
+    let fwd = right_safe.cross(t_safe).normalize_or_zero()
+    (t_safe, right_safe, fwd)
+}
+
+/// Parallel-transport `prev_right` onto the plane perpendicular to `new_tangent` to prevent tube twist.
+@deterministic
+priv fn veg_transport_frame(
+    prev_tangent: pe_math.DVec3,
+    prev_right: pe_math.DVec3,
+    new_tangent: pe_math.DVec3,
+) -> (pe_math.DVec3, pe_math.DVec3) {
+    let dot_t = pe_math.f64_clamp(prev_tangent.dot(new_tangent), -1.0, 1.0)
+    let transported = if dot_t > 0.999999 {
+        prev_right
+    } else if dot_t < -0.999999 {
+        prev_right.neg()
+    } else {
+        let axis = prev_tangent.cross(new_tangent)
+        let al = axis.length()
+        if al > 1.0e-12 {
+            let ang = std.f64.acos(dot_t)
+            let q = pe_math.DQuat.from_axis_angle(axis.scale(1.0 / al), ang)
+            q.mul_vec3(prev_right)
+        } else {
+            prev_right
+        }
+    }
+    // Re-orthogonalize against new_tangent
+    let proj = transported.sub(new_tangent.scale(transported.dot(new_tangent)))
+    let right = if proj.length_squared() > 1.0e-12 {
+        proj.normalize()
+    } else {
+        let (_, r_fb, _) = veg_orthonormal_basis(new_tangent)
+        r_fb
+    }
+    let fwd = right.cross(new_tangent).normalize()
+    (right, fwd)
+}
+
+// ============================================================================
+// Botanical Species Parameters & Leaf Card Parameters
+// ============================================================================
+
+pub struct BotanicalSpeciesParams {
+    pub species_id: str
+    pub seed: u32
+    pub trunk_height_m: f32
+    pub trunk_radius_m: f32
+    pub trunk_taper: f32               // Da Vinci pipe exponent (e.g. 2.1..2.5)
+    pub apical_dominance: f32          // [0, 1]: high = spire/conifer, low = spreading deciduous
+    pub internode_length_m: f32
+    pub phyllotaxis_angle_deg: f32     // default 137.507764 deg (golden angle)
+    pub branch_angle_deg: f32          // lateral emergence pitch from parent
+    pub max_order: u8                  // 0=trunk, 1=primary, 2=secondary, 3=twigs
+    pub phototropism: f32              // upward +Y light-seeking weight
+    pub gravitropism: f32              // downward -Y weight droop on lateral limbs
+    pub wind_lean: [f32; 3]            // prevailing wind lean vector
+    pub self_shading_clearance_m: f32  // minimum bud clearance / self-shading pruning radius
+    pub crown_envelope_radius_m: f32
+    pub crown_base_ratio: f32          // height fraction where primary scaffold limbs start
+    pub attraction_point_count: u32    // space-colonization light-attractor cloud size
+    pub attraction_influence_m: f32
+    pub attraction_kill_m: f32
+    pub gnarl_strength: f32            // organic crook amplitude (scales up for ancient trees)
+}
+
+pub fn BotanicalSpeciesParams.oak(seed: u32) -> BotanicalSpeciesParams {
+    BotanicalSpeciesParams {
+        species_id: "quercus_oak"
+        seed
+        trunk_height_m: 11.0f32
+        trunk_radius_m: 0.45f32
+        trunk_taper: 2.25f32
+        apical_dominance: 0.38f32
+        internode_length_m: 0.85f32
+        phyllotaxis_angle_deg: GOLDEN_ANGLE_DEG
+        branch_angle_deg: 46.0f32
+        max_order: 3u8
+        phototropism: 0.28f32
+        gravitropism: 0.14f32
+        wind_lean: [0.06f32, 0.0f32, 0.02f32]
+        self_shading_clearance_m: 0.42f32
+        crown_envelope_radius_m: 4.8f32
+        crown_base_ratio: 0.28f32
+        attraction_point_count: 140u32
+        attraction_influence_m: 3.4f32
+        attraction_kill_m: 0.95f32
+        gnarl_strength: 0.22f32
+    }
+}
+
+pub fn BotanicalSpeciesParams.pine(seed: u32) -> BotanicalSpeciesParams {
+    BotanicalSpeciesParams {
+        species_id: "pinus_conifer"
+        seed
+        trunk_height_m: 14.0f32
+        trunk_radius_m: 0.36f32
+        trunk_taper: 2.35f32
+        apical_dominance: 0.88f32
+        internode_length_m: 0.90f32
+        phyllotaxis_angle_deg: GOLDEN_ANGLE_DEG
+        branch_angle_deg: 62.0f32
+        max_order: 3u8
+        phototropism: 0.22f32
+        gravitropism: 0.18f32
+        wind_lean: [0.03f32, 0.0f32, 0.01f32]
+        self_shading_clearance_m: 0.38f32
+        crown_envelope_radius_m: 3.2f32
+        crown_base_ratio: 0.22f32
+        attraction_point_count: 120u32
+        attraction_influence_m: 2.8f32
+        attraction_kill_m: 0.85f32
+        gnarl_strength: 0.10f32
+    }
+}
+
+pub fn BotanicalSpeciesParams.validate(p: BotanicalSpeciesParams) fails { PcgError } {
+    if p.species_id.is_empty() { fail pcg_err("BotanicalSpeciesParams requires non-empty species_id") }
+    if !std.f32.is_finite(p.trunk_height_m) || p.trunk_height_m < 0.5f32 || p.trunk_height_m > 120.0f32 {
+        fail pcg_err("BotanicalSpeciesParams.trunk_height_m must be finite in [0.5, 120]")
+    }
+    if !std.f32.is_finite(p.trunk_radius_m) || p.trunk_radius_m < 0.01f32 || p.trunk_radius_m > 10.0f32 {
+        fail pcg_err("BotanicalSpeciesParams.trunk_radius_m must be finite in [0.01, 10]")
+    }
+    if !std.f32.is_finite(p.internode_length_m) || p.internode_length_m < 0.05f32 || p.internode_length_m > 10.0f32 {
+        fail pcg_err("BotanicalSpeciesParams.internode_length_m must be finite in [0.05, 10]")
+    }
+    if p.max_order > 5u8 { fail pcg_err("BotanicalSpeciesParams.max_order must be <= 5") }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeafCardParams {
+    pub cluster_density: f32      // leaf cards per eligible twig/terminal node
+    pub card_width_m: f32
+    pub card_height_m: f32
+    pub droop_bias: f32           // [0, 1]: 0 = sun-facing upward, 1 = drooping
+    pub flutter_amplitude: f32    // [0, 1]: leaf tip flutter channel weight
+    pub min_branch_order: u8      // minimum branch order carrying leaf clusters
+}
+
+pub fn LeafCardParams.default() -> LeafCardParams {
+    LeafCardParams {
+        cluster_density: 3.0f32
+        card_width_m: 0.55f32
+        card_height_m: 0.65f32
+        droop_bias: 0.25f32
+        flutter_amplitude: 0.85f32
+        min_branch_order: 2u8
+    }
+}
+
+// ============================================================================
+// Hierarchical Botanical Skeleton & Space-Colonization Growth Graph
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SkeletonNode {
+    pub id: u32
+    pub parent: u32
+    pub pos: [f32; 3]
+    pub dir: [f32; 3]
+    pub radius: f32
+    pub order: u8
+    pub age: f32
+    pub distance_from_root: f32
+    pub wind_stiffness: f32
+    pub branch_phase: f32
+    pub is_terminal: bool
+}
+
+pub struct VegetationSkeleton {
+    pub species_id: str
+    pub seed: u32
+    pub age: f32
+    pub nodes: Vec<SkeletonNode>
+    pub max_order_reached: u8
+    pub pruned_buds: u32
+    pub attractors_consumed: u32
+}
+
+@derive(Copy)
+priv struct GrowthTip {
+    node_id: u32
+    order: u8
+    steps_taken: u32
+    max_steps: u32
+    bud_counter: u32
+    branch_phase: f32
+    active: bool
+}
+
+@derive(Copy)
+priv struct CrownAttractor {
+    pos: pe_math.DVec3
+    alive: bool
+}
+
+/// Deterministically grow a multi-order botanical skeleton across `age: 0.1..1.0`
+/// (sapling -> mature tree -> ancient gnarled tree) using Runions space-colonization
+/// combined with phyllotactic spiral lateral budding, phototropism, gravitropism,
+/// prevailing wind lean, self-shading bud pruning, and Leonardo da Vinci pipe-model tapering.
+@deterministic
+pub fn grow_vegetation_skeleton(params: BotanicalSpeciesParams, age_in: f32) -> VegetationSkeleton fails { PcgError } {
+    params.validate()?
+    let age = pe_math.f32_clamp(age_in, 0.05f32, 1.0f32)
+    let height_scale = 0.24f32 + 0.76f32 * pe_math.libm_pow(age.to_f64(), 0.72).to_f32()
+    let radius_scale = 0.16f32 + 0.84f32 * pe_math.libm_pow(age.to_f64(), 1.15).to_f32()
+    let crown_scale = 0.28f32 + 0.72f32 * pe_math.libm_pow(age.to_f64(), 0.85).to_f32()
+
+    let target_height = params.trunk_height_m * height_scale
+    let crown_radius = params.crown_envelope_radius_m * crown_scale
+    let crown_base_y = target_height * pe_math.f32_clamp(params.crown_base_ratio, 0.1f32, 0.75f32)
+    let crown_center_y = crown_base_y + (target_height - crown_base_y) * 0.56f32
+    let crown_half_h = pe_math.f32_max((target_height - crown_base_y) * 0.52f32, 0.4f32)
+    let eff_internode = pe_math.f32_max(params.internode_length_m * (0.55f32 + 0.45f32 * height_scale), 0.15f32)
+
+    // Effective branching order scales naturally with tree maturity:
+    // saplings focus on trunk + primary shoots; mature/ancient trees develop full twig crowns.
+    let age_order_cap: u8 = if age < 0.30f32 {
+        if params.max_order >= 1u8 { 1u8 } else { params.max_order }
+    } else if age < 0.55f32 {
+        if params.max_order >= 2u8 { 2u8 } else { params.max_order }
+    } else {
+        params.max_order
+    }
+
+    // 1. Seed deterministic crown light-attraction cloud for space colonization
+    let attr_count = pe_math.f32_max(12.0f32, params.attraction_point_count.to_f32() * crown_scale).to_u32()
+    let attractors = Vec.with_capacity<CrownAttractor>(attr_count.to_u64())
+    for ai in 0u32..attr_count {
+        let u0 = veg_rand_unit(params.seed, ai.to_u64(), 101u64)
+        let u1 = veg_rand_unit(params.seed, ai.to_u64(), 102u64)
+        let u2 = veg_rand_unit(params.seed, ai.to_u64(), 103u64)
+        let theta = u0 * pe_math.TAU_F64
+        let y_norm = u1 * 2.0 - 1.0 // [-1, 1] inside crown envelope
+        // Apical dominance tapers upper crown into a spire vs broad deciduous dome
+        let cone_profile = 1.0 - params.apical_dominance.to_f64() * 0.55 * (y_norm + 1.0) * 0.5
+        let ellip_r = std.f64.sqrt(pe_math.f64_max(1.0 - y_norm * y_norm * 0.72, 0.08))
+        let radial = pe_math.libm_pow(u2, 0.42) * crown_radius.to_f64() * ellip_r * cone_profile
+        let (st, ct) = pe_math.libm_sin_cos(theta)
+        let ax = ct * radial
+        let az = st * radial
+        let ay = crown_center_y.to_f64() + y_norm * crown_half_h.to_f64()
+        attractors.push(CrownAttractor {
+            pos: pe_math.DVec3.new(ax, pe_math.f64_max(ay, crown_base_y.to_f64() * 0.85), az)
+            alive: true
+        })
+    }
+
+    // 2. Initialize root node & apical trunk meristem
+    let nodes = Vec.with_capacity<SkeletonNode>(256u64)
+    nodes.push(SkeletonNode {
+        id: 0u32
+        parent: VEG_NO_PARENT
+        pos: [0.0f32, 0.0f32, 0.0f32]
+        dir: [0.0f32, 1.0f32, 0.0f32]
+        radius: params.trunk_radius_m * radius_scale
+        order: 0u8
+        age
+        distance_from_root: 0.0f32
+        wind_stiffness: 1.0f32
+        branch_phase: 0.0f32
+        is_terminal: false
+    })
+
+    let trunk_steps = pe_math.f32_max(4.0f32, std.f32.round(target_height / eff_internode)).to_u32()
+    let tips = Vec.new<GrowthTip>()
+    tips.push(GrowthTip {
+        node_id: 0u32
+        order: 0u8
+        steps_taken: 0u32
+        max_steps: trunk_steps
+        bud_counter: 0u32
+        branch_phase: 0.0f32
+        active: true
+    })
+
+    let influence_sq = (params.attraction_influence_m * crown_scale).to_f64()
+    let influence_r2 = pe_math.f64_max(influence_sq * influence_sq, 0.64)
+    let kill_r = pe_math.f64_max((params.attraction_kill_m * crown_scale).to_f64(), 0.25)
+    let kill_r2 = kill_r * kill_r
+    let wind_v = pe_math.DVec3.new(params.wind_lean[0u64].to_f64(), params.wind_lean[1u64].to_f64(), params.wind_lean[2u64].to_f64())
+    let gnarl_amp = (params.gnarl_strength * (0.25f32 + 1.15f32 * age * age)).to_f64()
+    let clearance_base = (params.self_shading_clearance_m * (0.5f32 + 0.5f32 * crown_scale)).to_f64()
+    let phy_rad = params.phyllotaxis_angle_deg.to_f64() * (pe_math.PI_F64 / 180.0)
+    let branch_rad = params.branch_angle_deg.to_f64() * (pe_math.PI_F64 / 180.0)
+
+    let pruned_buds: u32 = 0u32
+    let attractors_consumed: u32 = 0u32
+    let max_order_reached: u8 = 0u8
+    let max_nodes: u64 = 768u64
+    let max_iters = trunk_steps + 14u32
+
+    // 3. Iterative space-colonization + phyllotactic growth ticks
+    for iter in 0u32..max_iters {
+        let tip_count = tips.len()
+        if tip_count == 0u64 || nodes.len() >= max_nodes { break }
+
+        // Assign each alive attractor to its nearest active tip within influence radius
+        let pull_sum = Vec.filled<pe_math.DVec3>(tip_count, pe_math.DVec3.zero())
+        let pull_cnt = Vec.filled<u32>(tip_count, 0u32)
+        for ai in 0u64..attractors.len() {
+            if !attractors[ai].alive { continue }
+            let ap = attractors[ai].pos
+            let best_tip = tip_count
+            let best_d2 = influence_r2
+            for ti in 0u64..tip_count {
+                if !tips[ti].active { continue }
+                let nid = tips[ti].node_id.to_u64()
+                let np = vector(nodes[nid].pos)
+                let delta = ap.sub(np)
+                let d2 = delta.length_squared()
+                if d2 < best_d2 && d2 > 1.0e-12 {
+                    let nd = vector(nodes[nid].dir)
+                    // Forward-hemisphere light reception cone
+                    if delta.dot(nd) > -0.25 * std.f64.sqrt(d2) {
+                        best_d2 = d2
+                        best_tip = ti
+                    }
+                }
+            }
+            if best_tip < tip_count {
+                let nid = tips[best_tip].node_id.to_u64()
+                let delta = ap.sub(vector(nodes[nid].pos)).normalize_or_zero()
+                pull_sum[best_tip] = pull_sum[best_tip].add(delta)
+                pull_cnt[best_tip] = pull_cnt[best_tip] + 1u32
+            }
+        }
+
+        let any_active = false
+        for ti in 0u64..tip_count {
+            if !tips[ti].active || nodes.len() >= max_nodes { continue }
+            if tips[ti].steps_taken >= tips[ti].max_steps {
+                tips[ti].active = false
+                continue
+            }
+            any_active = true
+            let nid = tips[ti].node_id
+            let parent_node = nodes[nid.to_u64()]
+            let p_pos = vector(parent_node.pos)
+            let p_dir = vector(parent_node.dir)
+            let order = tips[ti].order
+
+            // Combine current growth direction, space-colonization pull, phototropism, gravitropism, wind & gnarl
+            let dir = p_dir
+            if pull_cnt[ti] > 0u32 {
+                let pull = pull_sum[ti].normalize_or_zero()
+                let pull_w = if order == 0u8 { 0.25 * (1.0 - params.apical_dominance.to_f64() * 0.6) } else { 0.52 }
+                dir = dir.add(pull.scale(pull_w))
+            }
+
+            let photo_w = if order == 0u8 {
+                params.phototropism.to_f64() * (0.6 + 0.6 * params.apical_dominance.to_f64())
+            } else {
+                params.phototropism.to_f64() * (0.55 / (1.0 + order.to_f64() * 0.35))
+            }
+            let grav_w = if order == 0u8 {
+                0.0
+            } else {
+                params.gravitropism.to_f64() * (0.45 + 0.35 * order.to_f64()) * (0.5 + 0.5 * (tips[ti].steps_taken.to_f64() / pe_math.f64_max(tips[ti].max_steps.to_f64(), 1.0)))
+            }
+            dir = dir.add(pe_math.DVec3.new(0.0, photo_w - grav_w, 0.0))
+            dir = dir.add(wind_v.scale(0.35 + 0.25 * order.to_f64()))
+
+            // Organic deterministic gnarl perturbation
+            let gx = (veg_rand_unit(params.seed, nid.to_u64(), iter.to_u64() * 3u64 + 1u64) - 0.5) * 2.0
+            let gy = (veg_rand_unit(params.seed, nid.to_u64(), iter.to_u64() * 3u64 + 2u64) - 0.5) * 0.8
+            let gz = (veg_rand_unit(params.seed, nid.to_u64(), iter.to_u64() * 3u64 + 3u64) - 0.5) * 2.0
+            let order_gnarl = gnarl_amp * (if order == 0u8 { 0.45 } else { 0.85 })
+            dir = dir.add(pe_math.DVec3.new(gx * order_gnarl, gy * order_gnarl, gz * order_gnarl))
+            let dir_n = dir.normalize_or_zero()
+            let next_dir = if dir_n.length_squared() < 1.0e-12 { p_dir } else { dir_n }
+
+            let order_step_scale = pe_math.libm_pow(0.76, order.to_f64())
+            let step_len = eff_internode.to_f64() * order_step_scale
+            let next_pos = p_pos.add(next_dir.scale(step_len))
+            // Keep branches above ground
+            if next_pos.y < 0.15 { next_pos.y = 0.15 }
+
+            // Self-shading / spatial clearance bud pruning for non-trunk limbs
+            let occluded = false
+            if order > 0u8 && tips[ti].steps_taken > 0u32 {
+                let clr = clearance_base * pe_math.libm_pow(0.72, (order - 1u8).to_f64())
+                let clr2 = clr * clr
+                let grand_parent = parent_node.parent
+                for ni in 0u64..nodes.len() {
+                    let existing = nodes[ni]
+                    if existing.id == nid || existing.id == grand_parent || existing.parent == nid { continue }
+                    let dd = vector(existing.pos).sub(next_pos).length_squared()
+                    if dd < clr2 {
+                        occluded = true
+                        break
+                    }
+                }
+            }
+            if occluded {
+                pruned_buds += 1u32
+                tips[ti].active = false
+                continue
+            }
+
+            let new_id = nodes.len().to_u32()
+            let new_dist = parent_node.distance_from_root + step_len.to_f32()
+            nodes.push(SkeletonNode {
+                id: new_id
+                parent: nid
+                pos: xyz(next_pos)
+                dir: xyz(next_dir)
+                radius: 0.01f32
+                order
+                age: pe_math.f32_clamp(age * (1.0f32 - 0.12f32 * order.to_f32()), 0.05f32, 1.0f32)
+                distance_from_root: new_dist
+                wind_stiffness: 0.5f32
+                branch_phase: tips[ti].branch_phase
+                is_terminal: true
+            })
+            nodes[nid.to_u64()].is_terminal = false
+            if order > max_order_reached { max_order_reached = order }
+
+            // Consume attractors reached by this newly grown tip
+            for ai in 0u64..attractors.len() {
+                if !attractors[ai].alive { continue }
+                if attractors[ai].pos.sub(next_pos).length_squared() <= kill_r2 {
+                    attractors[ai].alive = false
+                    attractors_consumed += 1u32
+                }
+            }
+
+            tips[ti].node_id = new_id
+            tips[ti].steps_taken = tips[ti].steps_taken + 1u32
+
+            // Phyllotactic lateral budding (golden angle spiral around parent tangent)
+            let can_branch = order < age_order_cap && nodes.len() + 2u64 < max_nodes
+            let above_crown_base = order > 0u8 || next_pos.y >= crown_base_y.to_f64()
+            let bud_stride: u32 = if order == 0u8 { 1u32 } else { 2u32 }
+            if can_branch && above_crown_base && (tips[ti].steps_taken % bud_stride == 0u32) {
+                let buds_here: u32 = if order == 0u8 && params.apical_dominance > 0.65f32 { 2u32 } else { 1u32 }
+                for _ in 0u32..buds_here {
+                    tips[ti].bud_counter = tips[ti].bud_counter + 1u32
+                    let bc = tips[ti].bud_counter
+                    let azimuth = bc.to_f64() * phy_rad + veg_rand_unit(params.seed, new_id.to_u64(), bc.to_u64() + 500u64) * 0.22
+                    let (t_ax, r_ax, f_ax) = veg_orthonormal_basis(next_dir)
+                    let (sa, ca) = pe_math.libm_sin_cos(azimuth)
+                    let radial_dir = r_ax.scale(ca).add(f_ax.scale(sa)).normalize_or_zero()
+                    let pitch = branch_rad * (0.82 + 0.36 * veg_rand_unit(params.seed, new_id.to_u64(), bc.to_u64() + 700u64))
+                    let (sp, cp) = pe_math.libm_sin_cos(pitch)
+                    let lat_dir = t_ax.scale(cp).add(radial_dir.scale(sp)).normalize_or_zero()
+
+                    let child_order = order + 1u8
+                    let height_frac = pe_math.f64_clamp((next_pos.y - crown_base_y.to_f64()) / pe_math.f64_max((target_height - crown_base_y).to_f64(), 0.5), 0.0, 1.0)
+                    let vigor = (1.0 - 0.45 * height_frac) * (1.0 - 0.22 * child_order.to_f64())
+                    let child_steps = pe_math.f64_max(2.0, std.f64.floor(trunk_steps.to_f64() * 0.58 * vigor)).to_u32()
+
+                    // Prune lateral bud if apical suppression or immediate neighbor crowding rejects it
+                    let bud_probe = next_pos.add(lat_dir.scale(eff_internode.to_f64() * 0.65))
+                    let bud_blocked = false
+                    let bud_clr = clearance_base * 0.72
+                    let bud_clr2 = bud_clr * bud_clr
+                    for ni in 0u64..nodes.len() {
+                        if nodes[ni].id == new_id || nodes[ni].id == nid { continue }
+                        if vector(nodes[ni].pos).sub(bud_probe).length_squared() < bud_clr2 {
+                            bud_blocked = true
+                            break
+                        }
+                    }
+                    if bud_blocked {
+                        pruned_buds += 1u32
+                    } else {
+                        let phase = if order == 0u8 {
+                            veg_rand_unit(params.seed, new_id.to_u64(), bc.to_u64() + 900u64).to_f32()
+                        } else {
+                            tips[ti].branch_phase
+                        }
+                        let lat_id = nodes.len().to_u32()
+                        let lat_step = eff_internode.to_f64() * pe_math.libm_pow(0.76, child_order.to_f64())
+                        let lat_pos = next_pos.add(lat_dir.scale(lat_step))
+                        if lat_pos.y < 0.2 { lat_pos.y = 0.2 }
+                        nodes.push(SkeletonNode {
+                            id: lat_id
+                            parent: new_id
+                            pos: xyz(lat_pos)
+                            dir: xyz(lat_dir)
+                            radius: 0.01f32
+                            order: child_order
+                            age: pe_math.f32_clamp(age * (1.0f32 - 0.14f32 * child_order.to_f32()), 0.05f32, 1.0f32)
+                            distance_from_root: new_dist + lat_step.to_f32()
+                            wind_stiffness: 0.5f32
+                            branch_phase: phase
+                            is_terminal: true
+                        })
+                        nodes[new_id.to_u64()].is_terminal = false
+                        if child_order > max_order_reached { max_order_reached = child_order }
+                        tips.push(GrowthTip {
+                            node_id: lat_id
+                            order: child_order
+                            steps_taken: 1u32
+                            max_steps: child_steps
+                            bud_counter: 0u32
+                            branch_phase: phase
+                            active: child_steps > 1u32
+                        })
+                    }
+                }
+            }
+        }
+        if !any_active { break }
+    }
+
+    // 4. Leonardo da Vinci pipe-model bottom-up radial sizing & wind stiffness calibration
+    let nn = nodes.len()
+    let pipe_exp = pe_math.f64_clamp(params.trunk_taper.to_f64(), 1.6, 3.0)
+    let inv_pipe = 1.0 / pipe_exp
+    let tip_r = pe_math.f64_max(0.012, (params.trunk_radius_m * radius_scale).to_f64() * 0.065)
+    let acc = Vec.filled<f64>(nn, 0.0)
+    let max_y: f64 = 0.5
+    for i in 0u64..nn {
+        let ny = nodes[i].pos[1u64].to_f64()
+        if ny > max_y { max_y = ny }
+    }
+
+    // Reverse topological pass (every child has id > parent)
+    let ri = nn
+    while ri > 0u64 {
+        ri -= 1u64
+        let own_r = if acc[ri] > 0.0 {
+            pe_math.libm_pow(acc[ri], inv_pipe)
+        } else {
+            tip_r * (1.0 + 0.25 * (age_order_cap.to_f64() - nodes[ri].order.to_f64()))
+        }
+        nodes[ri].radius = own_r.to_f32()
+        let p = nodes[ri].parent
+        if p != VEG_NO_PARENT {
+            acc[p.to_u64()] = acc[p.to_u64()] + pe_math.libm_pow(own_r, pipe_exp)
+        }
+    }
+
+    // Normalize pipe radii to match species target base trunk radius with realistic root flare
+    let raw_root_r = pe_math.f64_max(nodes[0u64].radius.to_f64(), 1.0e-4)
+    let target_root_r = (params.trunk_radius_m * radius_scale).to_f64()
+    let scale_r = target_root_r / raw_root_r
+    for i in 0u64..nn {
+        let flare = if nodes[i].order == 0u8 && nodes[i].distance_from_root < eff_internode * 1.6f32 {
+            let f = 1.0 - (nodes[i].distance_from_root / (eff_internode * 1.6f32)).to_f64()
+            1.0 + 0.28 * f * f
+        } else {
+            1.0
+        }
+        let r_scaled = pe_math.f64_max(nodes[i].radius.to_f64() * scale_r * flare, 0.008)
+        nodes[i].radius = r_scaled.to_f32()
+
+        let h_frac = pe_math.f64_clamp(nodes[i].pos[1u64].to_f64() / max_y, 0.0, 1.0)
+        let r_frac = pe_math.f64_clamp(r_scaled / pe_math.f64_max(target_root_r, 0.01), 0.0, 1.0)
+        let order_flex = pe_math.f64_clamp(1.0 - 0.18 * nodes[i].order.to_f64(), 0.2, 1.0)
+        let stiff = pe_math.f64_clamp(pe_math.libm_pow(r_frac, 0.55) * (1.0 - 0.52 * h_frac) * order_flex, 0.0, 1.0)
+        nodes[i].wind_stiffness = stiff.to_f32()
+    }
+    nodes[0u64].wind_stiffness = 1.0f32
+
+    VegetationSkeleton {
+        species_id: params.species_id.clone()
+        seed: params.seed
+        age
+        nodes: move nodes
+        max_order_reached
+        pruned_buds
+        attractors_consumed
+    }
+}
+
+// ============================================================================
+// Watertight Generalized-Cylinder Mesh + Foliage Leaf Cards + Multi-LOD
+// ============================================================================
+
+/// Rendered procedural vegetation mesh with vertex-color wind-weight channels:
+/// `wind_weights[v] = [trunk_stiffness, branch_phase, leaf_flutter, canopy_ao]` (all in `[0, 1]`).
+pub struct VegetationMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub wind_weights: Vec<[f32; 4]>
+    pub branch_indices: Vec<u32>
+    pub leaf_indices: Vec<u32>
+    pub lod_level: u8
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+}
+
+@inline
+pub fn VegetationMesh.branch_triangles(m: VegetationMesh) -> u64 {
+    m.branch_indices.len() / 3u64
+}
+
+@inline
+pub fn VegetationMesh.leaf_triangles(m: VegetationMesh) -> u64 {
+    m.leaf_indices.len() / 3u64
+}
+
+@inline
+pub fn VegetationMesh.total_triangles(m: VegetationMesh) -> u64 {
+    (m.branch_indices.len() + m.leaf_indices.len()) / 3u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BranchWatertightReport {
+    pub welded_vertices: u64
+    pub branch_triangles: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub signed_volume: f64
+    pub is_watertight: bool
+}
+
+/// Verify branch tube watertightness after welding UV seam vertices by quantized position.
+@deterministic
+pub fn VegetationMesh.check_branch_watertight(m: VegetationMesh) -> BranchWatertightReport {
+    let n_tris = m.branch_indices.len() / 3u64
+    if n_tris == 0u64 {
+        return BranchWatertightReport {
+            welded_vertices: 0u64, branch_triangles: 0u64, boundary_edges: 0u64,
+            non_manifold_edges: 0u64, signed_volume: 0.0, is_watertight: false,
+        }
+    }
+    // Quantize positions at 1e-4m to weld UV seam rings cleanly
+    let welded_pos = Vec.new<[f64; 3]>()
+    let v_remap = Vec.filled<u32>(m.positions.len(), 0u32)
+    let bucket_keys = Vec.new<u64>()
+    let bucket_vals = Vec.new<u32>()
+    for vi in 0u64..m.positions.len() {
+        let p = m.positions[vi]
+        let qx = std.f64.floor(p[0u64].to_f64() * 10_000.0 + 0.5).to_i64()
+        let qy = std.f64.floor(p[1u64].to_f64() * 10_000.0 + 0.5).to_i64()
+        let qz = std.f64.floor(p[2u64].to_f64() * 10_000.0 + 0.5).to_i64()
+        let key = ((qx.to_u64() & 0x1fffffu64) << 42u64) | ((qy.to_u64() & 0x1fffffu64) << 21u64) | (qz.to_u64() & 0x1fffffu64)
+        let found = for bi in 0u64..bucket_keys.len() {
+            if bucket_keys[bi] == key {
+                let wid = bucket_vals[bi]
+                let wp = welded_pos[wid.to_u64()]
+                let dx = p[0u64].to_f64() - wp[0u64]
+                let dy = p[1u64].to_f64() - wp[1u64]
+                let dz = p[2u64].to_f64() - wp[2u64]
+                if dx * dx + dy * dy + dz * dz < 1.0e-6 {
+                    v_remap[vi] = wid
+                    break true
+                }
+            }
+        } else { false }
+        if !found {
+            let wid = welded_pos.len().to_u32()
+            welded_pos.push([p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()])
+            bucket_keys.push(key)
+            bucket_vals.push(wid)
+            v_remap[vi] = wid
+        }
+    }
+
+    // Open-addressing edge count table over undirected edge key (min_v << 32 | max_v)
+    let cap: u64 = 16u64
+    while cap < n_tris * 6u64 { cap = cap * 2u64 }
+    let e_keys = Vec.filled<u64>(cap, 0xffff_ffff_ffff_ffffu64)
+    let e_cnts = Vec.filled<u32>(cap, 0u32)
+    let mask = cap - 1u64
+    let signed_vol = 0.0
+
+    for t in 0u64..n_tris {
+        let a = v_remap[m.branch_indices[t * 3u64].to_u64()]
+        let b = v_remap[m.branch_indices[t * 3u64 + 1u64].to_u64()]
+        let c = v_remap[m.branch_indices[t * 3u64 + 2u64].to_u64()]
+        if a == b || b == c || c == a { continue }
+        let pa = pe_math.DVec3.from_array(welded_pos[a.to_u64()])
+        let pb = pe_math.DVec3.from_array(welded_pos[b.to_u64()])
+        let pc = pe_math.DVec3.from_array(welded_pos[c.to_u64()])
+        signed_vol += pa.dot(pb.cross(pc)) / 6.0
+
+        let pairs: [[u32; 2]; 3] = [[a, b], [b, c], [c, a]]
+        for pi in 0u64..3u64 {
+            let u = pairs[pi][0u64]
+            let v = pairs[pi][1u64]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let ek = (lo.to_u64() << 32u64) | hi.to_u64()
+            let slot = veg_hash_u64(ek) & mask
+            while true {
+                if e_keys[slot] == 0xffff_ffff_ffff_ffffu64 {
+                    e_keys[slot] = ek
+                    e_cnts[slot] = 1u32
+                    break
+                }
+                if e_keys[slot] == ek {
+                    e_cnts[slot] = e_cnts[slot] + 1u32
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+
+    let boundary: u64 = 0u64
+    let non_manifold: u64 = 0u64
+    for s in 0u64..cap {
+        if e_keys[s] == 0xffff_ffff_ffff_ffffu64 { continue }
+        if e_cnts[s] == 1u32 { boundary += 1u64 }
+        else if e_cnts[s] > 2u32 { non_manifold += 1u64 }
+    }
+    BranchWatertightReport {
+        welded_vertices: welded_pos.len()
+        branch_triangles: n_tris
+        boundary_edges: boundary
+        non_manifold_edges: non_manifold
+        signed_volume: signed_vol
+        is_watertight: n_tris > 0u64 && boundary == 0u64 && non_manifold == 0u64 && signed_vol > 0.0
+    }
+}
+
+/// Decompose a skeleton into continuous branch chains up to `max_order_keep`.
+@deterministic
+priv fn extract_branch_chains(skel: VegetationSkeleton, max_order_keep: u8) -> Vec<Vec<u32>> {
+    let nn = skel.nodes.len()
+    let children = Vec.with_capacity<Vec<u32>>(nn)
+    for _ in 0u64..nn { children.push(Vec.new<u32>()) }
+    for i in 0u64..nn {
+        let n = skel.nodes[i]
+        if n.order > max_order_keep { continue }
+        if n.parent != VEG_NO_PARENT && skel.nodes[n.parent.to_u64()].order <= max_order_keep {
+            children[n.parent.to_u64()].push(n.id)
+        }
+    }
+
+    let visited = Vec.filled<bool>(nn, false)
+    let chains = Vec.new<Vec<u32>>()
+    for start in 0u64..nn {
+        if visited[start] || skel.nodes[start].order > max_order_keep { continue }
+        let chain = Vec.new<u32>()
+        // Include parent anchor so lateral branches seat cleanly inside their parent tube
+        let par = skel.nodes[start].parent
+        if par != VEG_NO_PARENT && skel.nodes[par.to_u64()].order <= max_order_keep {
+            chain.push(par)
+        }
+        let curr = start.to_u32()
+        while true {
+            visited[curr.to_u64()] = true
+            chain.push(curr)
+            // Continue along the thickest same-order (or thickest overall) unvisited child
+            let best_next = VEG_NO_PARENT
+            let best_score = -1.0f32
+            let ch = children[curr.to_u64()]
+            for ci in 0u64..ch.len() {
+                let cid = ch[ci]
+                if visited[cid.to_u64()] { continue }
+                let same_ord = if skel.nodes[cid.to_u64()].order == skel.nodes[curr.to_u64()].order { 10.0f32 } else { 0.0f32 }
+                let sc = same_ord + skel.nodes[cid.to_u64()].radius
+                if sc > best_score {
+                    best_score = sc
+                    best_next = cid
+                }
+            }
+            if best_next == VEG_NO_PARENT { break }
+            curr = best_next
+        }
+        if chain.len() >= 2u64 { chains.push(move chain) }
+    }
+    chains
+}
+
+@deterministic
+priv fn emit_watertight_branch_chain(
+    skel: VegetationSkeleton,
+    chain: [u32],
+    radial_segments: u32,
+    skip_stride: u32,
+    mut positions: Vec<[f32; 3]>,
+    mut normals: Vec<[f32; 3]>,
+    mut uvs: Vec<[f32; 2]>,
+    mut wind_weights: Vec<[f32; 4]>,
+    mut branch_indices: Vec<u32>,
+) {
+    let m_raw = chain.len()
+    if m_raw < 2u64 { return }
+
+    // Decimate intermediate stations for coarser LODs while preserving start and tip
+    let stations = Vec.with_capacity<u32>(m_raw)
+    stations.push(chain[0u64])
+    let stride = if skip_stride < 1u32 { 1u32 } else { skip_stride }.to_u64()
+    let idx: u64 = stride
+    while idx + 1u64 < m_raw {
+        stations.push(chain[idx])
+        idx += stride
+    }
+    stations.push(chain[m_raw - 1u64])
+
+    let m = stations.len()
+    let segs = if radial_segments < 3u32 { 3u32 } else { radial_segments }
+    let ring_verts = segs + 1u32 // S+1 vertices for continuous UV u in [0, 1]
+
+    // Compute smooth per-station tangents & parallel-transported Bishop frames
+    let tangents = Vec.with_capacity<pe_math.DVec3>(m)
+    for i in 0u64..m {
+        let p_prev = vector(skel.nodes[stations[if i > 0u64 { i - 1u64 } else { 0u64 }].to_u64()].pos)
+        let p_next = vector(skel.nodes[stations[if i + 1u64 < m { i + 1u64 } else { m - 1u64 }].to_u64()].pos)
+        let t = p_next.sub(p_prev).normalize_or_zero()
+        if t.length_squared() < 1.0e-12 {
+            tangents.push(vector(skel.nodes[stations[i].to_u64()].dir).normalize_or_zero())
+        } else {
+            tangents.push(t)
+        }
+    }
+
+    let (_, cur_right, cur_fwd) = veg_orthonormal_basis(tangents[0u64])
+    let base_ring_start = positions.len().to_u32()
+    let max_rad = pe_math.f64_max(skel.nodes[stations[0u64].to_u64()].radius.to_f64(), 0.02)
+    let uv_v_scale = 1.0 / (pe_math.TAU_F64 * max_rad)
+
+    for i in 0u64..m {
+        if i > 0u64 {
+            let (nr, nf) = veg_transport_frame(tangents[i - 1u64], cur_right, tangents[i])
+            cur_right = nr
+            cur_fwd = nf
+        }
+        let node = skel.nodes[stations[i].to_u64()]
+        // For lateral branch base anchored at parent center, use child's base radius cleanly
+        let r = if i == 0u64 && stations.len() >= 2u64 && skel.nodes[stations[1u64].to_u64()].order > node.order {
+            pe_math.f64_min(node.radius.to_f64() * 0.88, skel.nodes[stations[1u64].to_u64()].radius.to_f64() * 1.15)
+        } else if i + 1u64 == m {
+            pe_math.f64_max(node.radius.to_f64() * 0.45, 0.005)
+        } else {
+            pe_math.f64_max(node.radius.to_f64(), 0.006)
+        }
+        let center = vector(node.pos)
+        let v_coord = (node.distance_from_root.to_f64() * uv_v_scale).to_f32()
+        let ww: [f32; 4] = [
+            pe_math.f32_clamp(node.wind_stiffness, 0.0f32, 1.0f32),
+            pe_math.f32_clamp(node.branch_phase, 0.0f32, 1.0f32),
+            0.0f32,
+            1.0f32,
+        ]
+
+        for s in 0u32..ring_verts {
+            let u_frac = s.to_f64() / segs.to_f64()
+            let ang = if s == segs { 0.0 } else { u_frac * pe_math.TAU_F64 }
+            let (sa, ca) = pe_math.libm_sin_cos(ang)
+            let nrm = cur_right.scale(ca).add(cur_fwd.scale(sa)).normalize()
+            let pos = center.add(nrm.scale(r))
+            positions.push(xyz(pos))
+            normals.push(xyz(nrm))
+            uvs.push([u_frac.to_f32(), v_coord])
+            wind_weights.push(ww)
+        }
+    }
+
+    // Connect rings with outward-facing CCW triangles
+    // Note: right x fwd = -tangent (since fwd = right x tangent), so increasing angle s goes
+    // clockwise when viewed from +tangent -> (r0+s, r1+s, r0+s+1) faces strictly OUTWARD!
+    for i in 0u64..(m - 1u64) {
+        let r0 = base_ring_start + (i.to_u32() * ring_verts)
+        let r1 = r0 + ring_verts
+        for s in 0u32..segs {
+            let a0 = r0 + s
+            let a1 = r0 + s + 1u32
+            let b0 = r1 + s
+            let b1 = r1 + s + 1u32
+            branch_indices.push(a0); branch_indices.push(b0); branch_indices.push(a1)
+            branch_indices.push(a1); branch_indices.push(b0); branch_indices.push(b1)
+        }
+    }
+
+    // Watertight base cap fan (at station 0, facing -tangents[0])
+    let n0 = skel.nodes[stations[0u64].to_u64()]
+    let base_cap_center = positions.len().to_u32()
+    positions.push(n0.pos)
+    normals.push(xyz(tangents[0u64].neg()))
+    uvs.push([0.5f32, 0.0f32])
+    wind_weights.push([pe_math.f32_clamp(n0.wind_stiffness, 0.0f32, 1.0f32), pe_math.f32_clamp(n0.branch_phase, 0.0f32, 1.0f32), 0.0f32, 1.0f32])
+    for s in 0u32..segs {
+        branch_indices.push(base_cap_center)
+        branch_indices.push(base_ring_start + s)
+        branch_indices.push(base_ring_start + s + 1u32)
+    }
+
+    // Watertight tapered tip cap fan (extending slightly past last station along +tangents[m-1])
+    let n_last = skel.nodes[stations[m - 1u64].to_u64()]
+    let tip_ext = pe_math.f64_max(n_last.radius.to_f64() * 1.1, 0.015)
+    let tip_pos = vector(n_last.pos).add(tangents[m - 1u64].scale(tip_ext))
+    let tip_cap_center = positions.len().to_u32()
+    positions.push(xyz(tip_pos))
+    normals.push(xyz(tangents[m - 1u64]))
+    uvs.push([0.5f32, 1.0f32])
+    wind_weights.push([pe_math.f32_clamp(n_last.wind_stiffness, 0.0f32, 1.0f32), pe_math.f32_clamp(n_last.branch_phase, 0.0f32, 1.0f32), 0.0f32, 1.0f32])
+    let top_ring_start = base_ring_start + ((m - 1u64).to_u32() * ring_verts)
+    for s in 0u32..segs {
+        branch_indices.push(tip_cap_center)
+        branch_indices.push(top_ring_start + s + 1u32)
+        branch_indices.push(top_ring_start + s)
+    }
+}
+
+@deterministic
+priv fn emit_leaf_cards(
+    skel: VegetationSkeleton,
+    leaf_params: LeafCardParams,
+    density_scale: f32,
+    size_scale: f32,
+    mut positions: Vec<[f32; 3]>,
+    mut normals: Vec<[f32; 3]>,
+    mut uvs: Vec<[f32; 2]>,
+    mut wind_weights: Vec<[f32; 4]>,
+    mut leaf_indices: Vec<u32>,
+) {
+    let cards_per_node = std.f32.round(pe_math.f32_max(0.0f32, leaf_params.cluster_density * density_scale)).to_u32()
+    if cards_per_node == 0u32 { return }
+    let eff_min_order = if skel.max_order_reached < leaf_params.min_branch_order {
+        skel.max_order_reached
+    } else {
+        leaf_params.min_branch_order
+    }
+    let hw = (leaf_params.card_width_m * size_scale * (0.65f32 + 0.35f32 * skel.age) * 0.5f32).to_f64()
+    let ch = (leaf_params.card_height_m * size_scale * (0.65f32 + 0.35f32 * skel.age)).to_f64()
+    let flutter_tip = pe_math.f32_clamp(leaf_params.flutter_amplitude, 0.0f32, 1.0f32)
+    let droop = pe_math.f64_clamp(leaf_params.droop_bias.to_f64(), 0.0, 1.0)
+    let phy_rad = GOLDEN_ANGLE_DEG.to_f64() * (pe_math.PI_F64 / 180.0)
+
+    for ni in 0u64..skel.nodes.len() {
+        let node = skel.nodes[ni]
+        if node.order < eff_min_order && !node.is_terminal { continue }
+        if node.id == 0u32 { continue }
+        let base_pos = vector(node.pos)
+        let (t_ax, r_ax, f_ax) = veg_orthonormal_basis(vector(node.dir))
+        let stiff = pe_math.f32_clamp(node.wind_stiffness, 0.0f32, 1.0f32)
+        let phase = pe_math.f32_clamp(node.branch_phase, 0.0f32, 1.0f32)
+
+        for ci in 0u32..cards_per_node {
+            let az = ci.to_f64() * phy_rad + veg_rand_unit(skel.seed, node.id.to_u64(), ci.to_u64() + 1200u64) * 0.6
+            let (sa, ca) = pe_math.libm_sin_cos(az)
+            let radial = r_ax.scale(ca).add(f_ax.scale(sa)).normalize_or_zero()
+            let fwd_raw = t_ax.scale(0.55).add(radial.scale(0.85)).add(pe_math.DVec3.new(0.0, 0.25 - 0.65 * droop, 0.0))
+            let card_fwd = fwd_raw.normalize_or_zero()
+            let card_side = card_fwd.cross(pe_math.DVec3.unit_y()).normalize_or_zero()
+            let side_safe = if card_side.length_squared() < 1.0e-12 { radial } else { card_side }
+            let card_nrm = side_safe.cross(card_fwd).normalize_or_zero()
+            let nrm_safe = if card_nrm.length_squared() < 1.0e-12 { pe_math.DVec3.unit_y() } else { card_nrm }
+
+            let stem = base_pos.add(radial.scale(node.radius.to_f64() * 0.8))
+            let p0 = stem.sub(side_safe.scale(hw))
+            let p1 = stem.add(side_safe.scale(hw))
+            let p2 = stem.add(card_fwd.scale(ch)).add(side_safe.scale(hw * 0.85))
+            let p3 = stem.add(card_fwd.scale(ch)).sub(side_safe.scale(hw * 0.85))
+
+            let base_v = positions.len().to_u32()
+            let n_arr = xyz(nrm_safe)
+            let w_base: [f32; 4] = [stiff, phase, 0.0f32, 0.8f32]
+            let w_tip: [f32; 4] = [stiff, phase, flutter_tip, 1.0f32]
+
+            positions.push(xyz(p0)); normals.push(n_arr); uvs.push([0.0f32, 0.0f32]); wind_weights.push(w_base)
+            positions.push(xyz(p1)); normals.push(n_arr); uvs.push([1.0f32, 0.0f32]); wind_weights.push(w_base)
+            positions.push(xyz(p2)); normals.push(n_arr); uvs.push([1.0f32, 1.0f32]); wind_weights.push(w_tip)
+            positions.push(xyz(p3)); normals.push(n_arr); uvs.push([0.0f32, 1.0f32]); wind_weights.push(w_tip)
+
+            leaf_indices.push(base_v); leaf_indices.push(base_v + 1u32); leaf_indices.push(base_v + 2u32)
+            leaf_indices.push(base_v); leaf_indices.push(base_v + 2u32); leaf_indices.push(base_v + 3u32)
+        }
+    }
+}
+
+@deterministic
+priv fn finalize_veg_bounds(positions: [[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    if positions.is_empty() {
+        return ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    let lo = positions[0u64]
+    let hi = positions[0u64]
+    for i in 1u64..positions.len() {
+        let p = positions[i]
+        for ax in 0u64..3u64 {
+            lo[ax] = pe_math.f32_min(lo[ax], p[ax])
+            hi[ax] = pe_math.f32_max(hi[ax], p[ax])
+        }
+    }
+    (lo, hi)
+}
+
+/// Build a full-detail (`LOD0`) watertight generalized-cylinder + oriented leaf-card mesh
+/// from a `VegetationSkeleton`.
+@deterministic
+pub fn build_vegetation_mesh(
+    skel: VegetationSkeleton,
+    radial_segments: u32,
+    leaf_params: LeafCardParams,
+) -> VegetationMesh fails { PcgError } {
+    if skel.nodes.len() < 2u64 {
+        fail pcg_err("VegetationSkeleton requires at least 2 nodes to build geometry")
+    }
+    let segs = if radial_segments < 3u32 { 3u32 } else if radial_segments > 32u32 { 32u32 } else { radial_segments }
+    let positions = Vec.new<[f32; 3]>()
+    let normals = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let wind_weights = Vec.new<[f32; 4]>()
+    let branch_indices = Vec.new<u32>()
+    let leaf_indices = Vec.new<u32>()
+
+    let chains = extract_branch_chains(skel, skel.max_order_reached)
+    for ci in 0u64..chains.len() {
+        emit_watertight_branch_chain(
+            skel, chains[ci].view_of(), segs, 1u32,
+            mut positions, mut normals, mut uvs, mut wind_weights, mut branch_indices,
+        )
+    }
+    emit_leaf_cards(
+        skel, leaf_params, 1.0f32, 1.0f32,
+        mut positions, mut normals, mut uvs, mut wind_weights, mut leaf_indices,
+    )
+    let (bounds_min, bounds_max) = finalize_veg_bounds(positions.view_of())
+    VegetationMesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        wind_weights: move wind_weights
+        branch_indices: move branch_indices
+        leaf_indices: move leaf_indices
+        lod_level: 0u8
+        bounds_min
+        bounds_max
+    }
+}
+
+/// Automatic 3-tier botanical LOD set (`LOD0` full -> `LOD1` coarser tubes & merged cards ->
+/// `LOD2` billboard/card proxy).
+pub struct VegetationLodSet {
+    pub lod0: VegetationMesh
+    pub lod1: VegetationMesh
+    pub lod2: VegetationMesh
+}
+
+/// Build automatic 3-tier LODs (`LOD0 > LOD1 > LOD2`) from a `VegetationSkeleton`.
+@deterministic
+pub fn build_vegetation_lods(
+    skel: VegetationSkeleton,
+    base_radial_segments: u32,
+    leaf_params: LeafCardParams,
+) -> VegetationLodSet fails { PcgError } {
+    let seg0 = if base_radial_segments < 6u32 { 6u32 } else { base_radial_segments }
+    let lod0 = build_vegetation_mesh(skel, seg0, leaf_params)?
+
+    // LOD1: coarser radial segments, skipped intermediate stations, pruned finest twigs, fewer/larger cards
+    let seg1 = if seg0 / 2u32 < 4u32 { 4u32 } else { seg0 / 2u32 }
+    let max_ord1: u8 = if skel.max_order_reached >= 2u8 { skel.max_order_reached - 1u8 } else { skel.max_order_reached }
+    let p1 = Vec.new<[f32; 3]>()
+    let n1 = Vec.new<[f32; 3]>()
+    let u1 = Vec.new<[f32; 2]>()
+    let w1 = Vec.new<[f32; 4]>()
+    let bi1 = Vec.new<u32>()
+    let li1 = Vec.new<u32>()
+    let chains1 = extract_branch_chains(skel, max_ord1)
+    for ci in 0u64..chains1.len() {
+        emit_watertight_branch_chain(
+            skel, chains1[ci].view_of(), seg1, 2u32,
+            mut p1, mut n1, mut u1, mut w1, mut bi1,
+        )
+    }
+    let lod1_leaf = leaf_params
+    lod1_leaf.min_branch_order = if max_ord1 < lod1_leaf.min_branch_order { max_ord1 } else { lod1_leaf.min_branch_order }
+    emit_leaf_cards(skel, lod1_leaf, 0.45f32, 1.45f32, mut p1, mut n1, mut u1, mut w1, mut li1)
+    let (b1_min, b1_max) = finalize_veg_bounds(p1.view_of())
+    let lod1 = VegetationMesh {
+        positions: move p1, normals: move n1, uvs: move u1, wind_weights: move w1,
+        branch_indices: move bi1, leaf_indices: move li1, lod_level: 1u8,
+        bounds_min: b1_min, bounds_max: b1_max,
+    }
+
+    // LOD2: compact billboard / crossed-card canopy proxy + minimal 4-sided watertight trunk prism
+    let p2 = Vec.new<[f32; 3]>()
+    let n2 = Vec.new<[f32; 3]>()
+    let u2 = Vec.new<[f32; 2]>()
+    let w2 = Vec.new<[f32; 4]>()
+    let bi2 = Vec.new<u32>()
+    let li2 = Vec.new<u32>()
+
+    let lo = lod0.bounds_min
+    let hi = lod0.bounds_max
+    let cx = (lo[0u64] + hi[0u64]) * 0.5f32
+    let cz = (lo[2u64] + hi[2u64]) * 0.5f32
+    let total_h = pe_math.f32_max(hi[1u64] - lo[1u64], 0.5f32)
+    let half_w = pe_math.f32_max(pe_math.f32_max(hi[0u64] - lo[0u64], hi[2u64] - lo[2u64]) * 0.5f32, 0.35f32)
+
+    // Minimal 4-sided watertight trunk prism (base to 65% height)
+    let r_base = pe_math.f32_max(skel.nodes[0u64].radius, 0.04f32)
+    let r_top = r_base * 0.45f32
+    let trunk_top_y = lo[1u64] + total_h * 0.65f32
+    let trunk_base_v = p2.len().to_u32()
+    for ring in 0u32..2u32 {
+        let ry = if ring == 0u32 { lo[1u64] } else { trunk_top_y }
+        let rr = if ring == 0u32 { r_base } else { r_top }
+        let st = if ring == 0u32 { 1.0f32 } else { 0.45f32 }
+        for s in 0u32..5u32 {
+            let ang = if s == 4u32 { 0.0 } else { (s.to_f64() / 4.0) * pe_math.TAU_F64 }
+            let (sa, ca) = pe_math.libm_sin_cos(ang)
+            let nx = ca.to_f32()
+            let nz = sa.to_f32()
+            p2.push([cx + nx * rr, ry, cz + nz * rr])
+            n2.push([nx, 0.0f32, nz])
+            u2.push([s.to_f32() * 0.25f32, ring.to_f32()])
+            w2.push([st, 0.0f32, 0.0f32, 1.0f32])
+        }
+    }
+    for s in 0u32..4u32 {
+        let a0 = trunk_base_v + s
+        let a1 = trunk_base_v + s + 1u32
+        let b0 = trunk_base_v + 5u32 + s
+        let b1 = trunk_base_v + 5u32 + s + 1u32
+        bi2.push(a0); bi2.push(a1); bi2.push(b0)
+        bi2.push(a1); bi2.push(b1); bi2.push(b0)
+    }
+    let bot_c = p2.len().to_u32()
+    p2.push([cx, lo[1u64], cz]); n2.push([0.0f32, -1.0f32, 0.0f32]); u2.push([0.5f32, 0.0f32]); w2.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let top_c = p2.len().to_u32()
+    p2.push([cx, trunk_top_y, cz]); n2.push([0.0f32, 1.0f32, 0.0f32]); u2.push([0.5f32, 1.0f32]); w2.push([0.45f32, 0.0f32, 0.0f32, 1.0f32])
+    for s in 0u32..4u32 {
+        bi2.push(bot_c); bi2.push(trunk_base_v + s + 1u32); bi2.push(trunk_base_v + s)
+        bi2.push(top_c); bi2.push(trunk_base_v + 5u32 + s); bi2.push(trunk_base_v + 5u32 + s + 1u32)
+    }
+
+    // 3 crossed billboard canopy cards (6 triangles) spanning the crown silhouette
+    let canopy_y0 = lo[1u64] + total_h * 0.22f32
+    let canopy_y1 = hi[1u64]
+    let flutter = pe_math.f32_clamp(leaf_params.flutter_amplitude, 0.0f32, 1.0f32)
+    for plane in 0u32..3u32 {
+        let ang = (plane.to_f64() / 3.0) * pe_math.PI_F64
+        let (sa, ca) = pe_math.libm_sin_cos(ang)
+        let dx = (ca * half_w.to_f64()).to_f32()
+        let dz = (sa * half_w.to_f64()).to_f32()
+        let nx = (-sa).to_f32()
+        let nz = ca.to_f32()
+        let b = p2.len().to_u32()
+        p2.push([cx - dx, canopy_y0, cz - dz]); n2.push([nx, 0.0f32, nz]); u2.push([0.0f32, 0.0f32]); w2.push([0.45f32, 0.25f32, flutter * 0.4f32, 0.85f32])
+        p2.push([cx + dx, canopy_y0, cz + dz]); n2.push([nx, 0.0f32, nz]); u2.push([1.0f32, 0.0f32]); w2.push([0.45f32, 0.25f32, flutter * 0.4f32, 0.85f32])
+        p2.push([cx + dx, canopy_y1, cz + dz]); n2.push([nx, 0.0f32, nz]); u2.push([1.0f32, 1.0f32]); w2.push([0.15f32, 0.5f32, flutter, 1.0f32])
+        p2.push([cx - dx, canopy_y1, cz - dz]); n2.push([nx, 0.0f32, nz]); u2.push([0.0f32, 1.0f32]); w2.push([0.15f32, 0.5f32, flutter, 1.0f32])
+        li2.push(b); li2.push(b + 1u32); li2.push(b + 2u32)
+        li2.push(b); li2.push(b + 2u32); li2.push(b + 3u32)
+    }
+
+    let (b2_min, b2_max) = finalize_veg_bounds(p2.view_of())
+    let lod2 = VegetationMesh {
+        positions: move p2, normals: move n2, uvs: move u2, wind_weights: move w2,
+        branch_indices: move bi2, leaf_indices: move li2, lod_level: 2u8,
+        bounds_min: b2_min, bounds_max: b2_max,
+    }
+
+    VegetationLodSet { lod0: move lod0, lod1: move lod1, lod2: move lod2 }
+}

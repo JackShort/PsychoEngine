@@ -1,0 +1,379 @@
+/// Wave W15-3 Verification Tests:
+/// 1. PCG Biome Core (`biome_core.blood`):
+///    - Zero-cost dormancy & `std.Cow` rollback sharing
+///    - Exact bit-for-bit tile-order invariance (`[A, B, C, D] == [D, C, B, A]`)
+///    - Spline road corridor exclusion (`0` spawns inside road corridor) & polygon overrides
+///    - Strict elevation and slope band filtering across mountainous terrain
+///    - Global Poisson-disc min-spacing guarantee (intra-tile AND across tile borders)
+///    - Inter-species priority exclusion radii
+/// 2. UE 5.7 Procedural Vegetation Growth Graphs (`vegetation_growth.blood`):
+///    - Space-colonization + phyllotactic growth across `age = 0.25` (sapling) vs `age = 1.0` (mature)
+///    - Watertight generalized-cylinder branch tubes (`0` boundary edges, positive signed volume)
+///    - Valid finite unit normals, UVs, and wind-weight channels strictly in `[0, 1]`
+///    - Strictly decreasing 3-tier LOD triangle counts (`LOD0 > LOD1 > LOD2 > 0`)
+namespace pe_pcg
+
+priv fn make_w15_biome_terrain() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Hills
+    t.water = .Dry
+    t.seed = 9001u32
+    t.elevation = 4.0f32
+    t.relief = 14.0f32
+    t.wavelength = 42.0f32
+    // Add a steep peak + flat valley to exercise elevation & slope filtering
+    t.brushes.push(Brush { center: [24.0f32, 24.0f32], radius: 18.0f32, core: 0.15f32, add: 18.0f32, level: .None })
+    t.brushes.push(Brush { center: [-16.0f32, -16.0f32], radius: 22.0f32, core: 0.5f32, add: 0.0f32, level: .Some(2.0f32) })
+    t
+}
+
+priv fn make_w15_biome_config(with_road: bool) -> BiomeWorldConfig {
+    let terrain = make_w15_biome_terrain()
+    let cfg = BiomeWorldConfig.default(202607u32, 28.0f32, move terrain)
+    cfg.climate.moisture_noise_amplitude = 0.12f32
+    cfg.climate.temperature_noise_amplitude = 0.10f32
+
+    // Lowland temperate forest: elevation [-5, 10], slope [0, 22]
+    let forest = BiomeDefinition.default("temperate_forest", 10i32)
+    forest.elevation_band = [-5.0f32, 10.0f32]
+    forest.slope_band = [0.0f32, 22.0f32]
+    forest.moisture_range = [0.0f32, 1.0f32]
+    forest.temperature_range = [0.0f32, 1.0f32]
+    forest.blend_radius = 1.5f32
+
+    let oak = BiomeSpeciesRule.default("oak_tree", 4.5f32)
+    oak.density = 0.92f32
+    oak.priority = 20i32
+    oak.exclusion_radius_m = 2.4f32
+    oak.min_biome_weight = 0.15f32
+    oak.tags.push("canopy")
+    forest.species.push(move oak)
+
+    let fern = BiomeSpeciesRule.default("understory_fern", 2.2f32)
+    fern.density = 0.85f32
+    fern.priority = 5i32
+    fern.exclusion_radius_m = 0.0f32
+    fern.min_biome_weight = 0.15f32
+    fern.exclude_tags.push("canopy")
+    forest.species.push(move fern)
+    cfg.biomes.push(move forest)
+
+    // Highland alpine conifer belt: elevation [8.5, 35], slope [0, 26]
+    let alpine = BiomeDefinition.default("alpine_ridge", 20i32)
+    alpine.elevation_band = [8.5f32, 35.0f32]
+    alpine.slope_band = [0.0f32, 26.0f32]
+    alpine.moisture_range = [0.0f32, 1.0f32]
+    alpine.temperature_range = [0.0f32, 1.0f32]
+    alpine.blend_radius = 1.5f32
+
+    let spruce = BiomeSpeciesRule.default("alpine_spruce", 5.0f32)
+    spruce.density = 0.90f32
+    spruce.priority = 15i32
+    spruce.exclusion_radius_m = 2.0f32
+    spruce.min_biome_weight = 0.15f32
+    alpine.species.push(move spruce)
+    cfg.biomes.push(move alpine)
+
+    if with_road {
+        // Road spline ribbon bisecting tiles (-1..1, -1..1) with 4.5m half-width + 3.0m smooth falloff
+        let road_pts = Vec.new<[f32; 2]>()
+        road_pts.push([-40.0f32, -8.0f32])
+        road_pts.push([-10.0f32, 2.0f32])
+        road_pts.push([15.0f32, 6.0f32])
+        road_pts.push([45.0f32, 18.0f32])
+        let road = BiomeSplineVolume.from_catmull_rom(
+            "main_highway", "", .Subtract, 1000i32,
+            road_pts.view_of(), false, 6u32, 4.5f32, 3.0f32,
+        )
+        cfg.spline_volumes.push(move road)
+    }
+    cfg
+}
+
+test "w15_biome_core_dormant_and_cow_rollback" {
+    let dormant = BiomeEvaluator.dormant()
+    let s = dormant.sample_point(5.0f32, 5.0f32)
+    assert s.weights.is_empty()
+    assert s.dominant_biome_id is .None
+    let t = dormant.evaluate_tile(0i32, 0i32)?
+    assert t.instances.is_empty()
+
+    // CoW clone shares config cleanly and replays identically
+    let eval = BiomeEvaluator.new(make_w15_biome_config(true))?
+    let snap = eval.clone_evaluator()
+    let r0 = eval.evaluate_tile(0i32, 0i32)?
+    let r1 = snap.evaluate_tile(0i32, 0i32)?
+    assert r0.instances.len() == r1.instances.len()
+    assert r0.digest_hex == r1.digest_hex
+    assert r0.digest_hex.len() == 64u64
+}
+
+test "w15_biome_core_tile_order_invariance_road_exclusion_filters_and_poisson_spacing" {
+    let cfg = make_w15_biome_config(true)
+    let road_ref = cfg.spline_volumes[0u64].clone_volume()
+    let eval = BiomeEvaluator.new(move cfg)?
+
+    let order_a: [[i32; 2]; 4] = [[-1i32, -1i32], [0i32, -1i32], [-1i32, 0i32], [0i32, 0i32]]
+    let order_b: [[i32; 2]; 4] = [[0i32, 0i32], [-1i32, 0i32], [0i32, -1i32], [-1i32, -1i32]]
+
+    let batch_a = eval.evaluate_tiles(order_a)?
+    let batch_b = eval.evaluate_tiles(order_b)?
+
+    // 1. Exact bit-for-bit tile-order invariance across arbitrary evaluation order
+    assert batch_a.digest_hex == batch_b.digest_hex
+    assert batch_a.instances.len() == batch_b.instances.len()
+    assert batch_a.instances.len() > 25u64
+    for i in 0u64..batch_a.instances.len() {
+        assert batch_a.instances[i].biome_id == batch_b.instances[i].biome_id
+        assert batch_a.instances[i].species_id == batch_b.instances[i].species_id
+        assert batch_a.instances[i].transform == batch_b.instances[i].transform
+    }
+
+    // 2. Road exclusion guarantee: ZERO instances inside road corridor (signed_distance <= 0)
+    //    AND strict slope / elevation band filtering on every single instance!
+    let oak_pts = Vec.new<[f32; 2]>()
+    let fern_pts = Vec.new<[f32; 2]>()
+    let spruce_pts = Vec.new<[f32; 2]>()
+
+    for i in 0u64..batch_a.instances.len() {
+        let inst = batch_a.instances[i]
+        let wx = inst.transform.translation[0u64]
+        let wy = inst.transform.translation[1u64]
+        let wz = inst.transform.translation[2u64]
+
+        // Must NEVER spawn inside road corridor
+        let sd = road_ref.signed_distance(wx, wz)
+        assert sd > 0.0f32
+
+        // Must strictly obey biome elevation and slope bounds
+        if inst.biome_id == "temperate_forest" {
+            assert wy >= -5.01f32 && wy <= 10.01f32
+            assert inst.slope_deg >= 0.0f32 && inst.slope_deg <= 22.01f32
+        } else if inst.biome_id == "alpine_ridge" {
+            assert wy >= 8.49f32 && wy <= 35.01f32
+            assert inst.slope_deg >= 0.0f32 && inst.slope_deg <= 26.01f32
+        } else {
+            assert false
+        }
+
+        if inst.species_id == "oak_tree" { oak_pts.push([wx, wz]) }
+        else if inst.species_id == "understory_fern" { fern_pts.push([wx, wz]) }
+        else if inst.species_id == "alpine_spruce" { spruce_pts.push([wx, wz]) }
+    }
+    assert oak_pts.len() > 8u64
+    assert fern_pts.len() > 8u64
+
+    // 3. Global Poisson-disc minimum spacing guarantee across ALL 4 tiles (intra-tile + cross-seam!)
+    for i in 0u64..oak_pts.len() {
+        for j in (i + 1u64)..oak_pts.len() {
+            let dx = oak_pts[i][0u64] - oak_pts[j][0u64]
+            let dz = oak_pts[i][1u64] - oak_pts[j][1u64]
+            let dist = std.f32.sqrt(dx * dx + dz * dz)
+            assert dist >= 4.499f32
+        }
+    }
+    for i in 0u64..fern_pts.len() {
+        for j in (i + 1u64)..fern_pts.len() {
+            let dx = fern_pts[i][0u64] - fern_pts[j][0u64]
+            let dz = fern_pts[i][1u64] - fern_pts[j][1u64]
+            let dist = std.f32.sqrt(dx * dx + dz * dz)
+            assert dist >= 2.199f32
+        }
+    }
+
+    // 4. Inter-species exclusion guarantee: NO understory fern within 2.4m of any oak canopy tree!
+    for fi in 0u64..fern_pts.len() {
+        for oi in 0u64..oak_pts.len() {
+            let dx = fern_pts[fi][0u64] - oak_pts[oi][0u64]
+            let dz = fern_pts[fi][1u64] - oak_pts[oi][1u64]
+            let dist = std.f32.sqrt(dx * dx + dz * dz)
+            assert dist >= 2.399f32
+        }
+    }
+
+    // Verify smooth falloff transition just outside the road corridor
+    let on_road = eval.sample_point(0.0f32, 3.0f32)
+    assert on_road.exclusion_strength >= 0.99f32
+    assert on_road.weights.is_empty()
+}
+
+test "w15_biome_core_polygon_force_and_texture_mask_overrides" {
+    let flat = Terrain.default()
+    flat.form = .Flat
+    flat.elevation = 2.0f32
+    let cfg = BiomeWorldConfig.default(4242u32, 24.0f32, move flat)
+
+    let meadow = BiomeDefinition.default("meadow", 10i32)
+    meadow.elevation_band = [-10.0f32, 20.0f32]
+    meadow.slope_band = [0.0f32, 45.0f32]
+    let grass = BiomeSpeciesRule.default("wildflower", 3.0f32)
+    meadow.species.push(move grass)
+    cfg.biomes.push(move meadow)
+
+    let oasis = BiomeDefinition.default("oasis", 5i32)
+    oasis.elevation_band = [100.0f32, 200.0f32] // Naturally inactive at y=2 unless forced!
+    oasis.slope_band = [0.0f32, 45.0f32]
+    let palm = BiomeSpeciesRule.default("palm", 4.0f32)
+    oasis.species.push(move palm)
+    cfg.biomes.push(move oasis)
+
+    // Closed square polygon [0, 12] x [0, 12] forcing `oasis` with high priority + 4m falloff
+    let poly_pts = Vec.new<[f32; 2]>()
+    poly_pts.push([0.0f32, 0.0f32])
+    poly_pts.push([12.0f32, 0.0f32])
+    poly_pts.push([12.0f32, 12.0f32])
+    poly_pts.push([0.0f32, 12.0f32])
+    cfg.spline_volumes.push(BiomeSplineVolume.polygon("oasis_zone", "oasis", .Force, 500i32, move poly_pts, 4.0f32))
+
+    // Texture mask subtracting everything on x in [-12, -4], z in [0, 12]
+    let mvals = Vec.filled<f32>(9u64, 1.0f32)
+    cfg.texture_masks.push(BiomeTextureMask {
+        id: "plaza_cutout", target_biome_id: "", mode: .Subtract, priority: 900i32, strength: 1.0f32,
+        origin_x: -12.0f32, origin_z: 0.0f32, cell_size_x: 4.0f32, cell_size_z: 6.0f32,
+        cols: 3u32, rows: 3u32, values: move mvals, exclude_tags: Vec.new<str>(),
+    })
+
+    let eval = BiomeEvaluator.new(move cfg)?
+    // Inside polygon -> oasis dominates at 1.0
+    let s_in = eval.sample_point(6.0f32, 6.0f32)
+    assert s_in.dominant_biome_id == .Some("oasis")
+    assert s_in.weight_of("oasis") > 0.99f32
+    // In smooth falloff band (2m outside polygon) -> blended oasis + meadow
+    let s_edge = eval.sample_point(14.0f32, 6.0f32)
+    assert s_edge.weight_of("oasis") > 0.1f32 && s_edge.weight_of("oasis") < 0.9f32
+    assert s_edge.weight_of("meadow") > 0.1f32
+    // Far outside -> pure meadow
+    let s_out = eval.sample_point(22.0f32, 6.0f32)
+    assert s_out.dominant_biome_id == .Some("meadow")
+    assert s_out.weight_of("oasis") < 0.001f32
+    // Inside texture mask subtract region -> excluded
+    let s_mask = eval.sample_point(-8.0f32, 6.0f32)
+    assert s_mask.exclusion_strength > 0.99f32
+    assert s_mask.weights.is_empty()
+}
+
+// ============================================================================
+// UE 5.7 Procedural Vegetation Growth Graphs Tests
+// ============================================================================
+
+priv fn assert_valid_veg_mesh(m: VegetationMesh) {
+    assert !m.positions.is_empty()
+    assert m.normals.len() == m.positions.len()
+    assert m.uvs.len() == m.positions.len()
+    assert m.wind_weights.len() == m.positions.len()
+    assert m.total_triangles() > 0u64
+
+    // Positive non-degenerate bounds
+    assert m.bounds_max[0u64] > m.bounds_min[0u64]
+    assert m.bounds_max[1u64] > m.bounds_min[1u64]
+    assert m.bounds_max[2u64] > m.bounds_min[2u64]
+
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let uv = m.uvs[i]
+        let w = m.wind_weights[i]
+        for ax in 0u64..3u64 {
+            assert std.f32.is_finite(p[ax])
+            assert std.f32.is_finite(n[ax])
+        }
+        let nlen = std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+        assert std.f32.abs(nlen - 1.0f32) < 0.01f32
+        assert std.f32.is_finite(uv[0u64]) && std.f32.is_finite(uv[1u64])
+        for ch in 0u64..4u64 {
+            assert std.f32.is_finite(w[ch]) && w[ch] >= 0.0f32 && w[ch] <= 1.0f32
+        }
+    }
+    let nv = m.positions.len().to_u32()
+    for i in 0u64..m.branch_indices.len() { assert m.branch_indices[i] < nv }
+    for i in 0u64..m.leaf_indices.len() { assert m.leaf_indices[i] < nv }
+}
+
+test "w15_vegetation_growth_sapling_vs_mature_watertight_wind_and_lods" {
+    let oak = BotanicalSpeciesParams.oak(7777u32)
+    let leaf = LeafCardParams.default()
+
+    let sapling = grow_vegetation_skeleton(oak, 0.25f32)?
+    let mature = grow_vegetation_skeleton(oak, 1.0f32)?
+    let mature_replay = grow_vegetation_skeleton(oak, 1.0f32)?
+
+    // 1. Determinism check
+    assert mature.nodes.len() == mature_replay.nodes.len()
+    assert mature.attractors_consumed == mature_replay.attractors_consumed
+    for i in 0u64..mature.nodes.len() {
+        assert mature.nodes[i] == mature_replay.nodes[i]
+    }
+
+    // 2. Real multi-order space-colonization growth & sapling vs mature scaling
+    assert sapling.nodes.len() >= 6u64
+    assert mature.nodes.len() > sapling.nodes.len() * 2u64
+    assert mature.max_order_reached >= 2u8
+    assert mature.attractors_consumed > 0u32
+    assert mature.nodes[0u64].radius > sapling.nodes[0u64].radius
+
+    // Da Vinci pipe-model taper: trunk base radius strictly exceeds terminal twig radius
+    let root_r = mature.nodes[0u64].radius
+    let min_tip_r = root_r
+    for i in 1u64..mature.nodes.len() {
+        if mature.nodes[i].is_terminal && mature.nodes[i].radius < min_tip_r {
+            min_tip_r = mature.nodes[i].radius
+        }
+    }
+    assert root_r > min_tip_r * 2.5f32
+
+    // 3. Build full mesh & verify watertight tubes, bounds, normals, UVs, wind channels
+    let sapling_mesh = build_vegetation_mesh(sapling, 6u32, leaf)?
+    let lods = build_vegetation_lods(mature, 8u32, leaf)?
+    assert_valid_veg_mesh(sapling_mesh)
+    assert_valid_veg_mesh(lods.lod0)
+    assert_valid_veg_mesh(lods.lod1)
+    assert_valid_veg_mesh(lods.lod2)
+
+    // Mature tree is strictly taller and wider than sapling
+    let sap_h = sapling_mesh.bounds_max[1u64] - sapling_mesh.bounds_min[1u64]
+    let mat_h = lods.lod0.bounds_max[1u64] - lods.lod0.bounds_min[1u64]
+    assert mat_h > sap_h * 1.5f32
+
+    // Branch tubes are watertight closed manifolds with positive signed volume
+    let wt_sap = sapling_mesh.check_branch_watertight()
+    assert wt_sap.is_watertight
+    assert wt_sap.boundary_edges == 0u64
+    assert wt_sap.non_manifold_edges == 0u64
+    assert wt_sap.signed_volume > 0.0
+
+    let wt_mat = lods.lod0.check_branch_watertight()
+    assert wt_mat.is_watertight
+    assert wt_mat.boundary_edges == 0u64
+    assert wt_mat.non_manifold_edges == 0u64
+    assert wt_mat.signed_volume > wt_sap.signed_volume * 4.0
+
+    // Wind-weight channel sanity: both rigid trunk (stiffness > 0.85) and fluttering leaves (flutter > 0.5) exist
+    let has_rigid_trunk = false
+    let has_leaf_flutter = false
+    for i in 0u64..lods.lod0.wind_weights.len() {
+        let w = lods.lod0.wind_weights[i]
+        if w[0u64] > 0.85f32 && w[2u64] == 0.0f32 { has_rigid_trunk = true }
+        if w[2u64] > 0.5f32 { has_leaf_flutter = true }
+    }
+    assert has_rigid_trunk
+    assert has_leaf_flutter
+
+    // 4. Strictly decreasing triangle counts across automatic LODs: LOD0 > LOD1 > LOD2 > 0
+    assert lods.lod0.total_triangles() > lods.lod1.total_triangles()
+    assert lods.lod1.total_triangles() > lods.lod2.total_triangles()
+    assert lods.lod2.total_triangles() > 0u64
+    assert lods.lod0.branch_triangles() > lods.lod1.branch_triangles()
+    assert lods.lod1.branch_triangles() > lods.lod2.branch_triangles()
+    assert lods.lod0.leaf_triangles() > lods.lod1.leaf_triangles()
+    assert lods.lod1.leaf_triangles() > lods.lod2.leaf_triangles()
+
+    // 5. Pine conifer species grows taller and also builds watertight LODs
+    let pine = BotanicalSpeciesParams.pine(8888u32)
+    let pine_skel = grow_vegetation_skeleton(pine, 0.9f32)?
+    let pine_lods = build_vegetation_lods(pine_skel, 8u32, leaf)?
+    assert_valid_veg_mesh(pine_lods.lod0)
+    let wt_pine = pine_lods.lod0.check_branch_watertight()
+    assert wt_pine.is_watertight && wt_pine.signed_volume > 0.0
+    assert pine_lods.lod0.total_triangles() > pine_lods.lod1.total_triangles()
+    assert pine_lods.lod1.total_triangles() > pine_lods.lod2.total_triangles()
+}
