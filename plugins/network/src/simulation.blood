@@ -296,6 +296,7 @@ pub fn SimWorld.to_slab_sources(w: SimWorld) -> Vec<SlabSourceEntity> {
             parent_id: match e.parent_id { .Some(p) => .Some(p.clone()), .None => .None }
             components: e.components.duplicate()
             sleeping
+            owner_seat: e.owner_seat
         })
     }
     out
@@ -1701,6 +1702,9 @@ pub fn HotPatchRuntime.summary_json(r: HotPatchRuntime) -> str {
 // 5. Authoritative Multiplayer Room (`room.rs`)
 // ============================================================================
 
+/// Half the size of an actor in a room's history, before its own scale: a standing person.
+priv const ROOM_ACTOR_M: [f32; 3] = [0.5f32, 0.9f32, 0.5f32]
+
 pub struct Room {
     pub config: RoomConfig
     pub rules: NetworkRules
@@ -1730,7 +1734,7 @@ pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: S
     let grid = SpatialGrid.build(slab, cell_sz)
     let rw_cap = u64_max(lag.to_u64() + 2u64, DEFAULT_REWIND_CAPACITY)
     let hit_rewind = LagRewindHistory.new(rw_cap, SIM_HZ, u32_max(lag, DEFAULT_REWIND_WINDOW_TICKS))
-    hit_rewind.record_from_slab(slab, [0.5f32, 0.9f32, 0.5f32], REWIND_SHAPE_CAPSULE)
+    hit_rewind.record_from_slab(slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
     Room {
         config: move config
         rules: move rules
@@ -1969,7 +1973,7 @@ pub fn Room.advance_game<G: RoomGame>(mut r: Room, ticks: u32, settle: bool, mut
         // Quantize dirty entities ONCE per tick into the shared tick slab + compact hit-rewind ring.
         let srcs = r.server.world.to_slab_sources()
         r.slab.capture(r.tick(), srcs.view_of())
-        r.hit_rewind.record_from_slab(r.slab, [0.5f32, 0.9f32, 0.5f32], REWIND_SHAPE_CAPSULE)
+        r.hit_rewind.record_from_slab(r.slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
         if r.config.mode == .Projected {
             r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
         }
@@ -2036,6 +2040,8 @@ pub fn Room.shift_frame(mut r: Room, delta: pe_math.Vec3) {
         r.peers[i].confirmed_digest = r.peers[i].confirmed.digest()
     }
     r.slab.shift_frame(delta)
+    r.hit_rewind.shift_frame(delta)
+    for i in 0u64..r.server.rewind_ring.len() { r.server.rewind_ring[i].shift_frame(delta) }
     r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
 }
 
@@ -2046,6 +2052,9 @@ pub fn Room.refresh_game_projection(mut r: Room) {
     let srcs = w.to_slab_sources()
     r.slab = TickSlab.new()
     r.slab.capture(w.tick, srcs.view_of())
+    // The new slab numbers the actors anew, so the poses from before belong to nobody
+    r.hit_rewind.clear()
+    r.hit_rewind.record_from_slab(r.slab, ROOM_ACTOR_M, REWIND_SHAPE_CAPSULE)
     r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
     if !r.server.rewind_ring.is_empty() {
         r.server.rewind_ring[r.server.rewind_ring.len() - 1u64] = w.duplicate()

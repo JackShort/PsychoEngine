@@ -202,6 +202,8 @@ pub struct QuantizedEntity {
     pub sleeping: bool
     pub slab_offset: u32
     pub slab_len: u32
+    /// The seat of the player it belongs to. For the server's own use: neither the hash nor a delta has it.
+    pub owner_seat: Option<u32> = .None
 }
 
 pub fn QuantizedEntity.duplicate(e: QuantizedEntity) -> QuantizedEntity {
@@ -225,6 +227,7 @@ pub fn QuantizedEntity.duplicate(e: QuantizedEntity) -> QuantizedEntity {
         sleeping: e.sleeping
         slab_offset: e.slab_offset
         slab_len: e.slab_len
+        owner_seat: e.owner_seat
     }
 }
 
@@ -340,6 +343,7 @@ pub struct SlabSourceEntity {
     pub parent_id: Option<str>
     pub components: ComponentMap
     pub sleeping: bool
+    pub owner_seat: Option<u32> = .None
 }
 
 pub fn SlabSourceEntity.simple(id: str, translation: [f32; 3], rotation: [f32; 4]) -> SlabSourceEntity {
@@ -564,6 +568,7 @@ pub fn TickSlab.capture(mut s: TickSlab, tick: u32, sources: [SlabSourceEntity])
             sleeping: src.sleeping
             slab_offset: 0u32
             slab_len: 0u32
+            owner_seat: src.owner_seat
         }
         q_ent.state_hash = q_ent.compute_hash()
 
@@ -589,6 +594,8 @@ pub fn TickSlab.capture(mut s: TickSlab, tick: u32, sources: [SlabSourceEntity])
             s.current[idx].sleeping = src.sleeping
             s.current[idx].slab_offset = 0u32
             s.current[idx].slab_len = 0u32
+            // It may change hands without any other change
+            s.current[idx].owner_seat = src.owner_seat
         }
     }
 
@@ -668,17 +675,21 @@ pub fn TickSlab.is_dormant(s: TickSlab, net_id: u32, dormancy_ticks: u32) -> boo
     age >= dormancy_ticks
 }
 
+@deterministic
+priv fn shifted_mm(pos: [i32; 3], by: [i32; 3]) -> [i32; 3] {
+    let out = pos
+    for a in 0u64..3u64 {
+        let sum = pos[a].to_i64() + by[a].to_i64()
+        out[a] = (if sum < -2_000_000_000i64 { -2_000_000_000i64 } else if sum > 2_000_000_000i64 { 2_000_000_000i64 } else { sum }).to_i32()
+    }
+    out
+}
+
 /// Shifts every quantized entity position in `TickSlab` by floating-origin `delta` metres.
 pub fn TickSlab.shift_frame(mut s: TickSlab, delta: pe_math.Vec3) {
     let d_mm = quantize_pos(delta.to_array())
     for i in 0u64..s.current.len() {
-        for a in 0u64..3u64 {
-            let sum = s.current[i].pos[a].to_i64() + d_mm[a].to_i64()
-            let clamped = if sum < -2_000_000_000i64 { -2_000_000_000i64 }
-                else if sum > 2_000_000_000i64 { 2_000_000_000i64 }
-                else { sum }
-            s.current[i].pos[a] = clamped.to_i32()
-        }
+        s.current[i].pos = shifted_mm(s.current[i].pos, d_mm)
         s.current[i].state_hash = s.current[i].compute_hash()
     }
 }

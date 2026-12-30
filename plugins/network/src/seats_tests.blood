@@ -168,3 +168,53 @@ test "an actor keeps the seat of its player when another shard takes it" {
         assert back.bundle.seat == seat
     }
 }
+
+/// The owners that a ray through one of the room's bodies names, at a tick of the room's own history. It
+/// passes below the hands, which have the same owners.
+priv fn owners_on_ray(room: Room, seat: u32, tick: u32, without: u32) -> Vec<u32> {
+    let filter = RewindQueryFilter { exclude_net_id: 0u32, exclude_seat: without, exclude_team: 0u16 }
+    let from: [f32; 3] = [x_of(room, "body_${seat}"), -0.5f32, -5.0f32]
+    let hits = rewind_raycast_all(room.hit_rewind, tick.to_f32(), from, [0.0f32, 0.0f32, 1.0f32], 10.0f32, filter)
+    let owners = Vec.new<u32>()
+    for i in 0u64..hits.len() { owners.push(hits[i].owner_seat) }
+    owners
+}
+
+test "a room remembers whose actor stood where, and a shot leaves out the actors of the one who shoots" {
+    let room = full_room()?
+    let _ = room.advance(2u32, true)?
+    for i in 0u64..4u64 {
+        let seat = EDGE_SEATS[i]
+        let all = owners_on_ray(room, seat, room.tick(), world.PLAYER_NONE)
+        assert all.contains(seat) && !all.contains(world.PLAYER_NONE)
+        let others = owners_on_ray(room, seat, room.tick(), seat)
+        assert !others.contains(seat) && others.len() < all.len()
+    }
+    // An actor that stands still changes hands: from then on it belongs to the new seat, before that to the old
+    let .Some(at) = room.server.world.find_entity("body_256") else { assert false; return }
+    room.server.world.entities[at].owner_seat = .Some(3u32)
+    let given = room.tick() + 1u32
+    let _ = room.advance(1u32, true)?
+    assert owners_on_ray(room, 256u32, given, world.PLAYER_NONE).contains(3u32)
+    assert !owners_on_ray(room, 256u32, given, world.PLAYER_NONE).contains(256u32)
+    assert owners_on_ray(room, 256u32, given - 1u32, world.PLAYER_NONE).contains(256u32)
+}
+
+/// Whose actor a ray meets at the room's present tick, looking along z at this x.
+priv fn owner_met_at(room: Room, x: f32) -> Option<u32> {
+    let hit = rewind_raycast(room.hit_rewind, room.tick().to_f32(), [x, 0.0f32, -5.0f32], [0.0f32, 0.0f32, 1.0f32], 10.0f32, RewindQueryFilter.none())
+    match hit { .Some(h) => .Some(h.owner_seat), .None => .None }
+}
+
+test "a room's history knows how large an actor is, starts with the opening and moves with the ground" {
+    let room = full_room()?
+    let _ = room.advance(2u32, true)?
+    let .Some(at) = room.server.world.find_entity("body_7") else { assert false; return }
+    let x = x_of(room, "body_7")
+    assert owner_met_at(room, x) == .Some(7u32) && owner_met_at(room, x + 1.2f32) is .None
+    room.server.world.entities[at].scale = [3.0f32, 1.0f32, 3.0f32]
+    room.refresh_game_projection()
+    assert room.hit_rewind.len() == 1u64 && owner_met_at(room, x + 1.2f32) == .Some(7u32)
+    room.shift_frame(pe_math.Vec3.new(100.0f32, 0.0f32, 0.0f32))
+    assert owner_met_at(room, x + 100.0f32) == .Some(7u32) && owner_met_at(room, x + 1.2f32) != .Some(7u32)
+}

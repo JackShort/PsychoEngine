@@ -313,9 +313,7 @@ pub fn LagRewindHistory.record_frame(mut h: LagRewindHistory, tick: u32, move ac
         }
         if tick < last_tick {
             // Reset ring on non-monotonic timeline jump (e.g. match restart).
-            h.frames.clear()
-            h.head = 0u64
-            h.count = 0u64
+            h.clear()
         }
     }
     if h.frames.len() < h.capacity {
@@ -329,6 +327,23 @@ pub fn LagRewindHistory.record_frame(mut h: LagRewindHistory, tick: u32, move ac
     h.total_recorded += 1u64
 }
 
+/// Forgets everything, for a world that starts over.
+pub fn LagRewindHistory.clear(mut h: LagRewindHistory) {
+    h.frames.clear()
+    h.head = 0u64
+    h.count = 0u64
+}
+
+/// Moves every remembered pose by floating-origin `delta` metres, so that shots into the past still meet it.
+pub fn LagRewindHistory.shift_frame(mut h: LagRewindHistory, delta: pe_math.Vec3) {
+    let by = quantize_pos(delta.to_array())
+    for i in 0u64..h.frames.len() {
+        h.frames[i].min_mm = shifted_mm(h.frames[i].min_mm, by)
+        h.frames[i].max_mm = shifted_mm(h.frames[i].max_mm, by)
+        for k in 0u64..h.frames[i].actors.len() { h.frames[i].actors[k].pos_mm = shifted_mm(h.frames[i].actors[k].pos_mm, by) }
+    }
+}
+
 /// Captures one rewind frame directly from a shared `TickSlab` (already sorted by `net_id`).
 pub fn LagRewindHistory.record_from_slab(
     mut h: LagRewindHistory,
@@ -338,14 +353,13 @@ pub fn LagRewindHistory.record_from_slab(
 ) {
     let n = slab.current.len()
     let actors = Vec.with_capacity<RewindActorPose>(n)
-    let he_mm: [u16; 3] = [
-        quantize_extent_mm(default_half_extents_m[0u64]),
-        quantize_extent_mm(default_half_extents_m[1u64]),
-        quantize_extent_mm(default_half_extents_m[2u64]),
-    ]
     for i in 0u64..n {
-        let e = slab.current[i]
+        let e: view QuantizedEntity = slab.current[i]
         if !e.visible { continue }
+        let he_mm: [u16; 3] = [0u16, 0u16, 0u16]
+        for a in 0u64..3u64 {
+            he_mm[a] = quantize_extent_mm(default_half_extents_m[a] * pe_math.f32_max(e.scale[a].to_f32() / 1000.0f32, 0.01f32))
+        }
         actors.push(RewindActorPose {
             net_id: e.net_id
             pos_mm: e.pos
@@ -354,7 +368,7 @@ pub fn LagRewindHistory.record_from_slab(
             shape_kind
             flags: REWIND_FLAG_ACTIVE
             team_id: 0u16
-            owner_seat: world.PLAYER_NONE_U16
+            owner_seat: packed_seat(e.owner_seat)
         })
     }
     h.record_frame(slab.tick, move actors)

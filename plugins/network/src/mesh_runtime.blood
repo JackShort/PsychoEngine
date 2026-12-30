@@ -410,7 +410,8 @@ pub fn encode_mesh_binary_frame(msg: MeshMessage) -> Vec<u8> fails { NetworkErro
     out
 }
 
-priv fn decode_pmv1_json_as_mesh_message(text: str) -> MeshMessage fails { NetworkError } {
+/// Reads a JSON mesh message. Whoever takes one reads it here, so that all of them read the same.
+pub fn read_mesh_json(text: str) -> MeshMessage fails { NetworkError } {
     let val = std.json.Value.parse(text) catch { _ => fail net_err("malformed PMv1 JSON payload") }
     let ty = json_str_field(val, "type").unwrap_or("")
     if ty == "hello" {
@@ -498,7 +499,7 @@ pub fn decode_mesh_binary_frame(buf: [u8]) -> Option<(MeshMessage, u64)> fails {
 
     if ver == MESH_PROTOCOL_VERSION {
         let text = utf8_from_slice(buf[MESH_FRAME_HEADER..total])?
-        let msg = decode_pmv1_json_as_mesh_message(text)?
+        let msg = read_mesh_json(text)?
         return .Some((move msg, total))
     }
     if ver != MESH_PROTOCOL_BINARY_VERSION {
@@ -857,6 +858,11 @@ pub fn mesh_handoff_ack_json(
 ) -> str {
     let s_str = match seat { .Some(s) => "${s}", .None => "null" }
     "{\"type\":\"handoffAck\",\"handoffId\":${handoff_id},\"rootOriginShard\":${root_origin_shard},\"rootLocalId\":${root_local_id},\"newOwner\":${new_owner},\"newEpoch\":${new_epoch},\"acceptedTick\":${accepted_tick},\"seat\":${s_str}}"
+}
+
+/// Says that a shard does not take an actor, which then stays with the one that offered it.
+pub fn mesh_handoff_reject_json(handoff_id: u64, root: GlobalNetId, reason: str) -> str {
+    "{\"type\":\"handoffReject\",\"handoffId\":${handoff_id},\"rootOriginShard\":${root.origin_shard},\"rootLocalId\":${root.local_id},\"reason\":${json_str_lit(reason)}}"
 }
 
 pub fn mesh_slab_frame_json(frame: SlabFrame) -> str {
@@ -1361,6 +1367,33 @@ pub fn MeshShardNode.accept_handoff(
     }
     n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat })
     new_epoch
+}
+
+/// Takes the actor of a `HandoffOffer` as the offer describes it, where it is and with its player, and gives the
+/// `HandoffAck` for it. Fails with the reason when the offer is not for this shard or is out of date.
+pub fn MeshShardNode.receive_offer(mut n: MeshShardNode, move offer: MeshMessage) -> MeshMessage fails { NetworkError } {
+    let .HandoffOffer {
+        handoff_id, from_shard, to_shard, tick, root_global_id, root_id, authority_epoch, owner_seat, pos_mm, rot, vel_mm, component_slab, ..
+    } = move offer else { fail net_err("not a handoff offer") }
+    if to_shard != n.shard_id { fail net_err("the offer is for shard ${to_shard}, this is shard ${n.shard_id}") }
+    if from_shard == n.shard_id { fail net_err("a shard cannot take an actor from itself") }
+    if authority_epoch == 0xFFFF_FFFFu32 { fail net_err("the actor has changed hands too often") }
+    let packed = root_global_id.pack()
+    for i in 0u64..n.entities.len() {
+        if n.entities[i].entity.global_id.pack() != packed { continue }
+        let epoch = n.entities[i].entity.authority_epoch
+        match n.entities[i].ownership {
+            .Owned => if epoch >= authority_epoch { fail net_err("the actor is here already, at epoch ${epoch}") }
+            .Migrating { .. } => fail net_err("the actor is on its way to another shard")
+            .Ghost { .. } => if epoch > authority_epoch { fail net_err("the offer is out of date: the actor is at epoch ${epoch}") }
+        }
+    }
+    let new_epoch = n.accept_handoff(MeshEntity {
+        global_id: root_global_id, id: move root_id, owner_shard: from_shard, authority_epoch, authoritative: true
+        pos: pos_mm, rot, scale: [1000i32, 1000i32, 1000i32], visible: true
+        state_hash: authority_epoch.to_u64(), last_changed_tick: tick, vel: vel_mm, component_slab: move component_slab
+    }, owner_seat)
+    .HandoffAck { handoff_id, root_global_id, new_owner: n.shard_id, new_epoch, accepted_tick: n.tick, seat: owner_seat }
 }
 
 /// Completes a handoff on the source shard upon receiving `HandoffAck`: demotes entity to Ghost!

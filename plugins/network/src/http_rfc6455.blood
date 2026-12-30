@@ -29,6 +29,17 @@ pub fn parse_socket_addr(raw: str) -> std.sys.SocketAddr fails { NetworkError } 
     }
 }
 
+/// The address to show for a listener: this machine where it listens on every address.
+pub fn shown_address(bind_addr: str, port: u16) -> str {
+    let t = bind_addr.trim()
+    if t.starts_with("0.0.0.0:") || t.starts_with("localhost:") { return "127.0.0.1:${port}" }
+    if t.starts_with("[::]:") { return "[::1]:${port}" }
+    let b: [u8] = t
+    let colon = b.len()
+    while colon > 0u64 && b[colon - 1u64] != 58u8 { colon -= 1u64 }
+    if colon == 0u64 { "127.0.0.1:${port}" } else { "${str_slice_range(t, 0u64, colon)}${port}" }
+}
+
 pub fn format_socket_addr(addr: std.sys.SocketAddr) -> str {
     addr.text()
 }
@@ -220,34 +231,16 @@ priv fn parse_u64_decimal(raw: str) -> u64 fails { NetworkError } {
     acc
 }
 
-/// Parses one complete HTTP/1.1 request from a raw socket using non-blocking reads.
-/// Returns `(HttpRequest, leftover_bytes)` where `leftover_bytes` holds any bytes already
-/// received past the HTTP body (e.g. initial WebSocket frames!).
-pub fn read_http_request_fd(
-    fd: std.os.Fd,
-    timeout_ms: u64,
-) -> (HttpRequest, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
-    let raw = Vec.with_capacity<u8>(1024u64)
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let header_end: u64 = 0u64
-    loop {
-        if find_crlf_crlf(raw.view_of()) is .Some(pos) {
-            header_end = pos
-            break
-        }
-        if raw.len() > MAX_HTTP_HEADERS {
-            fail net_err("HTTP request headers exceed 16 KiB limit")
-        }
-        if std.sys.Clock.now() >= deadline {
-            fail net_err("HTTP request read timed out")
-        }
-        match net_try_recv(fd, 4096u64)? {
-            .Some(chunk) => push_bytes(mut raw, chunk.view_of())
-            .None => std.sys.Clock.sleep(std.time.millis(1i64))
-        }
+/// Reads one HTTP/1.1 request from the front of what a connection has sent so far, with the number of bytes it
+/// took: what follows it may already be the first WebSocket frames. `.None` while it is not complete.
+pub fn parse_http_request(raw: [u8]) -> Option<(HttpRequest, u64)> fails { NetworkError } {
+    let .Some(header_end) = find_crlf_crlf(raw) else {
+        if raw.len() > MAX_HTTP_HEADERS { fail net_err("HTTP request headers exceed 16 KiB limit") }
+        return .None
     }
+    if header_end > MAX_HTTP_HEADERS { fail net_err("HTTP request headers exceed 16 KiB limit") }
 
-    let head_str = utf8_from_slice(raw.view_of()[0u64..header_end])?
+    let head_str = utf8_from_slice(raw[0u64..header_end])?
     let lines = Vec.new<str>()
     let hb: [u8] = head_str
     let lstart: u64 = 0u64
@@ -296,27 +289,32 @@ pub fn read_http_request_fd(
     }
 
     let body_start = header_end + 4u64
-    let need_total = body_start + content_len
-    while raw.len() < need_total {
-        if std.sys.Clock.now() >= deadline {
-            fail net_err("HTTP request body timed out")
+    let end = body_start + content_len
+    if raw.len() < end { return .None }
+    let body = Vec.with_capacity<u8>(content_len)
+    push_bytes(mut body, raw[body_start..end])
+    .Some((HttpRequest { method: move method, path: move path, headers: move headers, body: move body }, end))
+}
+
+/// Reads one HTTP/1.1 request from a non-blocking socket, and gives it with the bytes that came after it.
+pub fn read_http_request_fd(
+    fd: std.os.Fd,
+    timeout_ms: u64,
+) -> (HttpRequest, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let raw = Vec.with_capacity<u8>(1024u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if parse_http_request(raw.view_of())? is .Some((request, used)) {
+            let leftover = Vec.with_capacity<u8>(raw.len() - used)
+            push_bytes(mut leftover, raw.view_of()[used..raw.len()])
+            return (move request, move leftover)
         }
-        let want = u64_min(need_total - raw.len(), 8192u64)
-        match net_try_recv(fd, want)? {
+        if std.sys.Clock.now() >= deadline { fail net_err("HTTP request read timed out") }
+        match net_try_recv(fd, 4096u64)? {
             .Some(chunk) => push_bytes(mut raw, chunk.view_of())
             .None => std.sys.Clock.sleep(std.time.millis(1i64))
         }
     }
-
-    let body = Vec.with_capacity<u8>(content_len)
-    if content_len > 0u64 {
-        push_bytes(mut body, raw.view_of()[body_start..need_total])
-    }
-    let leftover = Vec.with_capacity<u8>(raw.len() - need_total)
-    if raw.len() > need_total {
-        push_bytes(mut leftover, raw.view_of()[need_total..raw.len()])
-    }
-    (HttpRequest { method: move method, path: move path, headers: move headers, body: move body }, move leftover)
 }
 
 pub fn http_status_text(status: u16) -> str {

@@ -1,17 +1,18 @@
-/// Real zero-trust WebSocket Room Relay Server (`relay.rs`) and Host Relay Client
-/// (`relay_client.rs`) over capability-gated `std.sys.Net` + Blood `std.tasks`.
+/// Real zero-trust WebSocket Room Relay Server and Host Relay Client over capability-gated `std.sys.Net`.
 ///
 /// The relay forwards opaque peer/host WebSocket frames tagged by `cid` without ever
 /// decrypting room invitations, game state, or holding an authoring session.
+/// `pe relay` and `RelayServer` are the same `Relay`: one set of rules, one set of limits.
 /// Zero library capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
 namespace pe_network
 
 pub const RELAY_MAX_HOST_FRAME: u64 = 16u64 * 1024u64 * 1024u64
 pub const RELAY_MAX_PEER_FRAME: u64 = 65_536u64
-pub const RELAY_MAX_PEERS_PER_ROOM: u64 = 320u64
+/// How long a host that has connected may take to say what it wants.
+priv const RELAY_OPEN_NS: u64 = 5_000_000_000u64
 
 // ============================================================================
-// 1. Relay Server Shared State & Multiplexing (`relay.rs`)
+// 1. The relay
 // ============================================================================
 
 pub struct RelayConfig {
@@ -19,6 +20,10 @@ pub struct RelayConfig {
     pub token: Option<str>
     pub max_rooms: u64
     pub max_ttl_secs: u32
+    /// The address that others reach the relay under, `http://` or `https://`. Without one, that of the listener.
+    pub public_url: Option<str> = .None
+    /// Pages from these origins may join, besides the relay's own and those of this machine.
+    pub allow_origins: Vec<str> = Vec.new<str>()
 }
 
 pub fn RelayConfig.local(token: Option<str>) -> RelayConfig {
@@ -30,96 +35,337 @@ pub fn RelayConfig.local(token: Option<str>) -> RelayConfig {
     }
 }
 
-priv struct RelayPeerQueue {
-    pub cid: u32
-    pub out: Vec<WsOut>
-    pub closed: bool
+priv struct RelayRoom {
+    /// Counts up. Members refer to their room by it, the outside only knows `id`.
+    number: u64
+    id: str
+    lobby: bool
+    spectators: bool
+    host: u64
+    expires_ns: u64
+    next_cid: u32
+    /// `cid` to connection
+    peers: std.Map<u32, u64>
 }
 
-priv struct LiveRelayRoom {
-    pub room_id: str
-    pub lobby: bool
-    pub spectators: bool
-    pub expires_at_ns: u64
-    pub next_cid: u32
-    pub host_out: Vec<WsOut>
-    pub host_closed: bool
-    pub peers: Vec<RelayPeerQueue>
+/// What a WebSocket connection is to the relay. Room 0 for a host that has not opened one yet, `cid` 0 for a host.
+@derive(Copy, Eq, Show)
+priv struct RelayMember {
+    room: u64
+    cid: u32
 }
 
-priv struct RelayServerShared {
+/// A relay that its owner drives with `step`.
+pub struct Relay {
     pub base_http: str
     pub base_ws: str
-    pub token: Option<str>
     pub max_rooms: u64
     pub max_ttl_secs: u32
-    pub next_room_seq: u64
+    pub requests_served: u64
     pub forwarded_frames: u64
-    pub forwarded_bytes: u64
-    pub stop: bool
-    pub rooms: Vec<LiveRelayRoom>
+    /// The stop signal came
+    pub stop_asked: bool
+    /// Takes no more rooms and peers
+    pub draining: bool
+    priv sockets: SocketLoop
+    priv token: Option<str>
+    priv allow_origins: Vec<str>
+    /// Room ids come from it, so nobody can guess one
+    priv secret: str
+    priv rooms: Vec<RelayRoom>
+    /// The rooms that there have been
+    pub opened: u64
+    priv members: std.Map<u64, RelayMember>
+    /// Hosts that have not opened a room, and until when they may
+    priv opening: Vec<(u64, u64)>
+    priv events: Vec<SocketEvent>
 }
 
-priv fn RelayServerShared.token_matches(s: RelayServerShared, candidate: Option<str>) -> bool {
-    let .Some(exp) = s.token else { return true }
-    let .Some(got) = candidate else { return false }
-    let eb: [u8] = exp
-    let gb: [u8] = got
-    ct_eq(eb, gb)
-}
-
-priv fn RelayServerShared.find_room(s: RelayServerShared, room_id: str) -> Option<u64> {
-    for i in 0u64..s.rooms.len() {
-        if s.rooms[i].room_id == room_id { return .Some(i) }
+pub fn Relay.open(cfg: RelayConfig, stop: Option<std.os.BorrowedFd>) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetworkError } {
+    let secret = listener_random()?
+    let max_rooms = if cfg.max_rooms == 0u64 { 1u64 } else { cfg.max_rooms }
+    let sockets = SocketLoop.open(cfg.bind_addr, server_connections(max_rooms), stop)?
+    let base = "http://${shown_address(cfg.bind_addr, sockets.port)}"
+    if cfg.public_url is .Some(raw) {
+        base = raw.trim()
+        while base.ends_with("/") { base = str_slice_range(base, 0u64, base.len() - 1u64) }
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            sockets.close()
+            fail net_err("the public address of a relay starts with http:// or https://")
+        }
     }
+    let allow = Vec.with_capacity<str>(cfg.allow_origins.len())
+    for i in 0u64..cfg.allow_origins.len() { allow.push(cfg.allow_origins[i].clone()) }
+    Relay {
+        base_ws: "ws${str_slice_from(base, 4u64)}", base_http: base
+        max_rooms, max_ttl_secs: if cfg.max_ttl_secs < 5u32 { 5u32 } else { cfg.max_ttl_secs }
+        requests_served: 0u64, forwarded_frames: 0u64, stop_asked: false, draining: false
+        sockets: move sockets, token: match cfg.token { .Some(t) => .Some(t.clone()), .None => .None }
+        allow_origins: move allow, secret, rooms: Vec.new<RelayRoom>(), opened: 0u64
+        members: std.Map.new<u64, RelayMember>(), opening: Vec.new<(u64, u64)>(), events: Vec.new<SocketEvent>()
+    }
+}
+
+pub fn Relay.port(r: Relay) -> u16 { r.sockets.port }
+pub fn Relay.room_count(r: Relay) -> u64 { r.rooms.len() }
+pub fn Relay.wants_token(r: Relay) -> bool { r.token is .Some(_) }
+pub fn Relay.has_unsent(r: Relay) -> bool { r.sockets.has_unsent() }
+
+/// How many connections the relay holds at once, with every room it may have full.
+pub fn Relay.max_connections(r: Relay) -> u64 { r.sockets.max_connections }
+
+priv fn Relay.room_at(r: Relay, number: u64) -> Option<u64> {
+    for i in 0u64..r.rooms.len() { if r.rooms[i].number == number { return .Some(i) } }
     .None
 }
 
-priv fn RelayServerShared.enqueue_host(mut s: RelayServerShared, room_id: str, move msg: WsOut) -> bool {
-    let .Some(ri) = s.find_room(room_id) else { return false }
-    if s.rooms[ri].host_closed || s.rooms[ri].host_out.len() >= 256u64 { return false }
-    s.rooms[ri].host_out.push(move msg)
-    true
+priv fn Relay.room_named(r: Relay, id: str) -> Option<u64> {
+    for i in 0u64..r.rooms.len() { if r.rooms[i].id == id { return .Some(i) } }
+    .None
 }
 
-priv fn RelayServerShared.enqueue_peer(mut s: RelayServerShared, room_id: str, cid: u32, move msg: WsOut) -> bool {
-    let .Some(ri) = s.find_room(room_id) else { return false }
-    for pi in 0u64..s.rooms[ri].peers.len() {
-        if s.rooms[ri].peers[pi].cid == cid {
-            if s.rooms[ri].peers[pi].closed || s.rooms[ri].peers[pi].out.len() >= OUTBOUND_CAPACITY {
-                return false
-            }
-            s.rooms[ri].peers[pi].out.push(move msg)
-            return true
+/// Does what there is to do, and waits at most `timeout_ms` for it.
+pub fn Relay.step(mut r: Relay, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events = std.mem.replace(mut r.events, Vec.new<SocketEvent>())
+    r.sockets.turn(timeout_ms, mut events)
+    let now = std.sys.Clock.now()
+    for i in 0u64..events.len() {
+        match std.mem.replace(mut events[i], SocketEvent.Extra) {
+            .Request { conn, request } => r.answer(conn, request, now)
+            .Frame { conn, frame } => r.take(conn, move frame, now)
+            .Closed { conn } => r.leave(conn)
+            .Stop => r.stop_asked = true
+            .Extra => {}
         }
     }
-    false
-}
-
-priv fn RelayServerShared.remove_room(mut s: RelayServerShared, room_id: str) {
-    let .Some(ri) = s.find_room(room_id) else { return }
-    let last = s.rooms.len() - 1u64
-    if ri != last { s.rooms.swap(ri, last) }
-    s.rooms.truncate(last)
-}
-
-priv fn RelayServerShared.remove_peer(mut s: RelayServerShared, room_id: str, cid: u32) {
-    let .Some(ri) = s.find_room(room_id) else { return }
-    let pi: u64 = 0u64
-    while pi < s.rooms[ri].peers.len() {
-        if s.rooms[ri].peers[pi].cid == cid {
-            let last = s.rooms[ri].peers.len() - 1u64
-            if pi != last { s.rooms[ri].peers.swap(pi, last) }
-            s.rooms[ri].peers.truncate(last)
-            break
-        }
-        pi += 1u64
+    r.events = move events
+    let ri: u64 = 0u64
+    while ri < r.rooms.len() {
+        if now >= r.rooms[ri].expires_ns { r.end_room(ri, 1000u16) } else { ri += 1u64 }
     }
+    let oi: u64 = 0u64
+    while oi < r.opening.len() {
+        if now >= r.opening[oi].1 {
+            r.sockets.end(r.opening[oi].0, 1002u16)
+            let _ = try r.opening.swap_remove(oi)
+        } else {
+            oi += 1u64
+        }
+    }
+    r.sockets.flush()
+}
+
+/// Ends all rooms and takes no new ones.
+pub fn Relay.drain(mut r: Relay) needs { std.sys.Net, std.sys.Poll } {
+    r.draining = true
+    while !r.rooms.is_empty() { r.end_room(0u64, 1001u16) }
+    for i in 0u64..r.opening.len() { r.sockets.end(r.opening[i].0, 1001u16) }
+    r.opening.clear()
+    r.sockets.flush()
+}
+
+pub fn Relay.close(mut r: Relay) needs { std.sys.Net, std.sys.Poll } { r.sockets.close() }
+
+priv fn Relay.end_room(mut r: Relay, ri: u64, code: u16) {
+    let host = r.rooms[ri].host
+    let _ = r.members.remove(host)
+    r.sockets.end(host, code)
+    let peers = r.rooms[ri].peers.values()
+    for i in 0u64..peers.len() {
+        let _ = r.members.remove(peers[i])
+        // To a peer it is always the other side that went
+        r.sockets.end(peers[i], 1001u16)
+    }
+    let _ = try r.rooms.swap_remove(ri)
+}
+
+priv fn Relay.leave(mut r: Relay, conn: u64) {
+    r.opening.retain(|o| o.0 != conn)
+    let .Some(m) = r.members.remove(conn) else { return }
+    let .Some(ri) = r.room_at(m.room) else { return }
+    if m.cid == 0u32 { r.end_room(ri, 1000u16); return }
+    let _ = r.rooms[ri].peers.remove(m.cid)
+    let _ = r.sockets.send(r.rooms[ri].host, .Text { text: "{\"type\":\"peer_closed\",\"cid\":${m.cid}}" })
+}
+
+priv fn Relay.allowed_origin(r: Relay, request: HttpRequest) -> Option<str> {
+    let .Some(origin) = request.header("origin") else { return .None }
+    if request.header("host") is .Some(h) && (origin == "http://${h}" || origin == "https://${h}") { return .Some(origin) }
+    if is_loopback_origin(origin) || r.allow_origins.contains(origin) { return .Some(origin) }
+    .None
+}
+
+priv fn Relay.reply(mut r: Relay, conn: u64, status: u16, kind: str, cors: Option<str>, body: str) {
+    let bb: [u8] = body
+    r.sockets.respond(conn, encode_http_response(status, kind, security_headers(cors).view_of(), bb).view_of())
+}
+
+priv fn Relay.answer(mut r: Relay, conn: u64, request: HttpRequest, now: u64) {
+    r.requests_served += 1u64
+    let path = request.path_only()
+    let cors = r.allowed_origin(request)
+    if request.method == "OPTIONS" {
+        r.reply(conn, if cors is .Some(_) { 204u16 } else { 403u16 }, "text/plain", cors, "")
+        return
+    }
+    if path == "/host" && request.is_websocket_upgrade() && !r.draining {
+        r.sockets.upgrade(conn, request, RELAY_MAX_HOST_FRAME)
+        r.opening.push((conn, now + RELAY_OPEN_NS))
+        return
+    }
+    if path.starts_with("/r/") {
+        let rest = str_slice_from(path, 3u64)
+        if str_find_byte(rest, 47u8) is .Some(slash) && r.room_named(str_slice_range(rest, 0u64, slash)) is .Some(ri) {
+            r.answer_in_room(conn, request, ri, str_slice_from(rest, slash + 1u64), cors)
+            return
+        }
+    }
+    if request.method == "GET" && path == "/healthz" {
+        let status: u16 = if r.draining { 503u16 } else { 200u16 }
+        r.reply(conn, status, "application/json", cors, "{\"ok\":${!r.draining},\"rooms\":${r.rooms.len()},\"forwardedFrames\":${r.forwarded_frames},\"draining\":${r.draining}}")
+    } else if request.method == "GET" && path == "/rooms.json" {
+        r.reply(conn, 200u16, "application/json", cors, "{\"active\":${r.rooms.len()}}")
+    } else {
+        r.reply(conn, 404u16, "application/json", cors, "{\"message\":\"unknown relay room or route\"}")
+    }
+}
+
+priv fn Relay.answer_in_room(mut r: Relay, conn: u64, request: HttpRequest, ri: u64, rel: str, cors: Option<str>) {
+    if rel == "ws" && request.is_websocket_upgrade() {
+        if request.header("origin") is .Some(_) && cors is .None {
+            r.reply(conn, 403u16, "text/plain", .None, "origin rejected")
+        } else if r.rooms[ri].peers.len() >= MAX_ROOM_PEERS {
+            r.reply(conn, 503u16, "text/plain", cors, "room full")
+        } else {
+            let cid = r.rooms[ri].next_cid
+            r.rooms[ri].next_cid += 1u32
+            r.rooms[ri].peers.insert(cid, conn)
+            r.members.insert(conn, RelayMember { room: r.rooms[ri].number, cid })
+            r.sockets.upgrade(conn, request, RELAY_MAX_PEER_FRAME)
+            let _ = r.sockets.send(r.rooms[ri].host, .Text { text: "{\"type\":\"peer_join\",\"cid\":${cid}}" })
+        }
+    } else if request.method == "GET" && rel == "transport.json" {
+        let ws_url = "${r.base_ws}/r/${r.rooms[ri].id}/ws"
+        r.reply(conn, 200u16, "application/json", cors, "{\"transport\":\"ws\",\"relay\":true,\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${r.rooms[ri].lobby},\"spectators\":${r.rooms[ri].spectators}}")
+    } else {
+        r.reply(conn, 404u16, "application/json", cors, "{\"message\":\"unknown relay room or route\"}")
+    }
+}
+
+priv fn Relay.take(mut r: Relay, conn: u64, move frame: WsFrame, now: u64) {
+    for i in 0u64..r.opening.len() {
+        if r.opening[i].0 == conn {
+            let _ = try r.opening.swap_remove(i)
+            r.open_room(conn, move frame, now)
+            return
+        }
+    }
+    let .Some(m) = r.members.lookup(conn) else { return }
+    let .Some(ri) = r.room_at(m.room) else { return }
+    if m.cid == 0u32 { r.from_host(ri, move frame) } else { r.from_peer(ri, conn, m.cid, move frame) }
+}
+
+priv fn Relay.refuse_host(mut r: Relay, conn: u64, why: str, code: u16) {
+    let _ = r.sockets.send(conn, .Text { text: "{\"type\":\"host_error\",\"message\":${json_str_lit(why)}}" })
+    r.sockets.end(conn, code)
+}
+
+priv fn Relay.token_matches(r: Relay, got: Option<str>) -> bool {
+    let .Some(want) = r.token else { return true }
+    let .Some(given) = got else { return false }
+    let wb: [u8] = want
+    let gb: [u8] = given
+    ct_eq(wb, gb)
+}
+
+priv fn Relay.open_room(mut r: Relay, conn: u64, move frame: WsFrame, now: u64) {
+    let asked = std.json.Value.parse(std.text.from_utf8_lossy(frame.payload.view_of())) catch { _ => std.json.Value.Null }
+    if frame.opcode != .Text || json_str_field(asked, "type").unwrap_or("") != "host_open" {
+        r.refuse_host(conn, "expected host_open", 1002u16)
+        return
+    }
+    if !r.token_matches(json_str_field(asked, "token")) { r.refuse_host(conn, "invalid relay token", 1008u16); return }
+    if r.draining || r.rooms.len() >= r.max_rooms { r.refuse_host(conn, "relay room limit reached", 1013u16); return }
+    let wish = json_u32_field(asked, "ttlSeconds").unwrap_or(120u32)
+    let ttl = if wish < 5u32 { 5u32 } else if wish > r.max_ttl_secs { r.max_ttl_secs } else { wish }
+    r.opened += 1u64
+    let id = listener_token(r.secret, "rm", r.opened)
+    let ready = "{\"type\":\"host_ready\",\"room\":${json_str_lit(id)},\"url\":${json_str_lit("${r.base_http}/r/${id}/")},\"wsUrl\":${json_str_lit("${r.base_ws}/r/${id}/ws")},\"ttlSeconds\":${ttl}}"
+    r.rooms.push(RelayRoom {
+        number: r.opened, id
+        lobby: json_bool_field(asked, "lobby").unwrap_or(false)
+        spectators: json_bool_field(asked, "spectators").unwrap_or(false)
+        host: conn, expires_ns: now + ttl.to_u64() * 1_000_000_000u64, next_cid: 1u32, peers: std.Map.new<u32, u64>()
+    })
+    r.members.insert(conn, RelayMember { room: r.opened, cid: 0u32 })
+    let _ = r.sockets.send(conn, .Text { text: ready })
+}
+
+/// A frame of the host for the one peer that it names.
+priv fn Relay.from_host(mut r: Relay, ri: u64, move frame: WsFrame) {
+    if frame.opcode == .Binary {
+        // `[4B cid BE][opaque binary payload]`
+        if frame.payload.len() <= 4u64 { return }
+        let cid = u32_from_be_bytes_at(frame.payload.view_of(), 0u64)
+        let .Some(peer) = r.rooms[ri].peers.lookup(cid) else { return }
+        let wire = ws_write_frame(.Binary, frame.payload.view_of()[4u64..frame.payload.len()], false, [0u8, 0u8, 0u8, 0u8])
+        if r.sockets.send_wire(peer, wire.view_of()) { r.forwarded_frames += 1u64 }
+        return
+    }
+    let said = std.json.Value.parse(std.text.from_utf8_lossy(frame.payload.view_of())) catch { _ => return }
+    let kind = json_str_field(said, "type").unwrap_or("")
+    if kind == "ping" {
+        let _ = r.sockets.send(r.rooms[ri].host, .Text { text: "{\"type\":\"pong\",\"t\":${json_raw_field(said, "t").unwrap_or("null")}}" })
+    } else if kind == "res" || kind == "push" || kind == "pong" {
+        let .Some(cid) = json_u32_field(said, "cid") else { return }
+        let .Some(peer) = r.rooms[ri].peers.lookup(cid) else { return }
+        if r.sockets.send(peer, .Text { text: json_with_cid(said, .None) }) { r.forwarded_frames += 1u64 }
+    }
+}
+
+/// A frame of a peer for its host, with the peer's `cid` in place of any that it wrote itself.
+priv fn Relay.from_peer(mut r: Relay, ri: u64, conn: u64, cid: u32, move frame: WsFrame) {
+    if frame.opcode != .Text { r.sockets.end(conn, 1003u16); return }
+    let said = std.json.Value.parse(std.text.from_utf8_lossy(frame.payload.view_of())) catch { _ => return }
+    let kind = json_str_field(said, "type").unwrap_or("")
+    if kind != "req" && kind != "media" && kind != "ping" { return }
+    if r.sockets.send(r.rooms[ri].host, .Text { text: json_with_cid(said, .Some(cid)) }) {
+        r.forwarded_frames += 1u64
+    } else {
+        // The host does not keep up. A peer that lost a request would wait for the answer for ever.
+        r.sockets.end(conn, 1011u16)
+    }
+}
+
+/// The JSON object with this `cid` or none, whatever `cid` it had.
+priv fn json_with_cid(val: std.json.Value, cid: Option<u32>) -> str {
+    let .Object { keys, values } = val else { return "{}" }
+    let out = Vec.new<u8>()
+    out.push(123u8)
+    if cid is .Some(c) { push_bytes(mut out, ws_str_to_vec("\"cid\":${c}").view_of()) }
+    for i in 0u64..keys.len() {
+        if keys[i] == "cid" { continue }
+        if out.len() > 1u64 { out.push(44u8) }
+        append_json_escaped_str(mut out, keys[i])
+        out.push(58u8)
+        push_bytes(mut out, ws_str_to_vec(canonical_json_value(values[i])).view_of())
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// 2. The relay in a task of its own
+// ============================================================================
+
+priv struct RelayTask {
+    pub stop: bool
+    pub forwarded_frames: u64
 }
 
 pub linear struct RelayServer {
-    pub listener: std.os.Fd
-    pub shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>
+    pub relay: Relay
+    pub shared: std.sync.Shared<std.sync.Mutex<RelayTask>>
 }
 
 pub linear struct RelayServerHandle {
@@ -127,465 +373,50 @@ pub linear struct RelayServerHandle {
     pub base_ws: str
     pub host_ws_url: str
     pub port: u16
-    pub shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>
+    pub shared: std.sync.Shared<std.sync.Mutex<RelayTask>>
+    priv waker: std.sys.Waker
 }
 
-pub fn RelayServer.bind(cfg: RelayConfig) -> (RelayServer, RelayServerHandle) needs { std.sys.Net } fails { NetworkError } {
-    let addr = parse_socket_addr(cfg.bind_addr)?
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }) catch {
-        _ => fail net_err("cannot bind relay listener")
+pub fn RelayServer.bind(cfg: RelayConfig) -> (RelayServer, RelayServerHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetworkError } {
+    let relay = Relay.open(cfg, .None)?
+    let waker = relay.sockets.waker() catch { e => { relay.close(); fail e } }
+    let shared = std.sync.Shared.new_mutex<RelayTask>(RelayTask { stop: false, forwarded_frames: 0u64 })
+    let handle = RelayServerHandle {
+        base_http: relay.base_http.clone(), base_ws: relay.base_ws.clone(), host_ws_url: "${relay.base_ws}/host", port: relay.port()
+        shared: std.sync.Shared.share<std.sync.Mutex<RelayTask>>(shared), waker: move waker
     }
-    let nb = try std.sys.Net.set_nonblocking(listener, true)
-    if nb is .Err(_) {
-        std.sys.Net.close_quiet(move listener)
-        fail net_err("cannot set relay listener non-blocking")
-    }
-    let port = std.sys.Net.local_port(listener) catch {
-        _ => { std.sys.Net.close_quiet(move listener); fail net_err("relay local_port failed") }
-    }
-    let base_http = "http://127.0.0.1:${port}"
-    let base_ws = "ws://127.0.0.1:${port}"
-    let host_ws_url = "${base_ws}/host"
-    let sh = std.sync.Shared.new_mutex<RelayServerShared>(RelayServerShared {
-        base_http: base_http.clone()
-        base_ws: base_ws.clone()
-        token: match cfg.token { .Some(t) => .Some(t.clone()), .None => .None }
-        max_rooms: cfg.max_rooms
-        max_ttl_secs: cfg.max_ttl_secs
-        next_room_seq: 1u64
-        forwarded_frames: 0u64
-        forwarded_bytes: 0u64
-        stop: false
-        rooms: Vec.new<LiveRelayRoom>()
-    })
-    let sh2 = std.sync.Shared.share<std.sync.Mutex<RelayServerShared>>(sh)
-    (
-        RelayServer { listener: move listener, shared: move sh },
-        RelayServerHandle { base_http, base_ws, host_ws_url, port, shared: move sh2 },
-    )
+    (RelayServer { relay: move relay, shared: move shared }, move handle)
 }
 
-priv fn inject_cid_into_json_object(json_text: str, cid: u32) -> Option<str> {
-    let trimmed = json_text.trim()
-    if !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
-    let inner = str_slice_range(trimmed, 1u64, trimmed.len() - 1u64).trim()
-    if inner.is_empty() {
-        .Some("{\"cid\":${cid}}")
-    } else {
-        .Some("{\"cid\":${cid},${inner}}")
+/// Runs until the handle stops it.
+pub fn RelayServer.serve(move srv: RelayServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let RelayServer { relay, shared } = move srv
+    while !std.sync.Shared.with_mutex(shared, |mut t| { t.forwarded_frames = relay.forwarded_frames; t.stop }) {
+        relay.step(1000u64)
     }
-}
-
-priv fn strip_cid_from_json_object(val: std.json.Value) -> str {
-    match val {
-        .Object { keys, values } => {
-            let out = Vec.new<u8>()
-            out.push(123u8)
-            let first: bool = true
-            for i in 0u64..keys.len() {
-                if keys[i] == "cid" { continue }
-                if !first { out.push(44u8) }
-                first = false
-                append_json_escaped_str(mut out, keys[i])
-                out.push(58u8)
-                let vs = canonical_json_value(values[i])
-                let vb: [u8] = vs
-                push_bytes(mut out, vb)
-            }
-            out.push(125u8)
-            std.text.from_utf8_lossy(out.view_of())
-        }
-        _ => canonical_json_value(val)
-    }
-}
-
-priv fn serve_relay_host_ws(
-    move fd: std.os.Fd,
-    move leftover: Vec<u8>,
-    move shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>,
-) needs { std.sys.Net, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(move fd)
-    defer std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-
-    let parser = WsFrameParser.new(RELAY_MAX_HOST_FRAME, true)
-    if !leftover.is_empty() { parser.push(leftover.view_of()) }
-
-    // Wait for `host_open` handshake frame (up to 5s)
-    let open_deadline = std.sys.Clock.now() + 5_000_000_000u64
-    let open_frame: Option<WsFrame> = .None
-    while std.sys.Clock.now() < open_deadline {
-        if (try parser.next_frame()) is .Ok(.Some(f)) { open_frame = .Some(move f); break }
-        match try net_try_recv(fd, 8192u64) {
-            .Ok(.Some(chunk)) => parser.push(chunk.view_of())
-            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1i64))
-            .Err(_) => return
-        }
-    }
-    let .Some(first) = move open_frame else { return }
-    if first.opcode != .Text {
-        let _ = write_ws_out_fd(fd, .Close { code: 1002u16 })
-        return
-    }
-    let open_text = utf8_from_slice(first.payload.view_of()) catch { _ => return }
-    let open_val = std.json.Value.parse(open_text) catch { _ => return }
-    if json_str_field(open_val, "type").unwrap_or("") != "host_open" {
-        let _ = write_ws_out_fd(fd, .Text { text: "{\"type\":\"host_error\",\"message\":\"expected host_open\"}" })
-        let _ = write_ws_out_fd(fd, .Close { code: 1002u16 })
-        return
-    }
-    let token = json_str_field(open_val, "token")
-    let req_ttl = json_u32_field(open_val, "ttlSeconds").unwrap_or(120u32)
-    let lobby = json_bool_field(open_val, "lobby").unwrap_or(false)
-    let spectators = json_bool_field(open_val, "spectators").unwrap_or(false)
-    let now_ns = std.sys.Clock.now()
-
-    let created: Result<(str, str, str, u32), (str, u16)> = std.sync.Shared.with_mutex(shared, |mut st| {
-        if !st.token_matches(token) {
-            return .Err(("invalid relay token", 1008u16))
-        }
-        if st.rooms.len() >= st.max_rooms {
-            return .Err(("relay room limit reached", 1013u16))
-        }
-        let ttl = if req_ttl < 5u32 { 5u32 } else if req_ttl > st.max_ttl_secs { st.max_ttl_secs } else { req_ttl }
-        let seq = st.next_room_seq
-        st.next_room_seq += 1u64
-        let rid = "rm_${pe_codec.sha256_str("relay:${seq}:${now_ns}")[0u64..16u64]}"
-        let url = "${st.base_http}/r/${rid}/"
-        let ws_url = "${st.base_ws}/r/${rid}/ws"
-        st.rooms.push(LiveRelayRoom {
-            room_id: rid.clone()
-            lobby
-            spectators
-            expires_at_ns: now_ns + ttl.to_u64() * 1_000_000_000u64
-            next_cid: 1u32
-            host_out: Vec.new<WsOut>()
-            host_closed: false
-            peers: Vec.new<RelayPeerQueue>()
-        })
-        .Ok((move rid, move url, move ws_url, ttl))
-    })
-
-    let (room_id, room_url, room_ws_url, ttl) = match move created {
-        .Ok(tuple) => move tuple
-        .Err((msg, code)) => {
-            let _ = write_ws_out_fd(fd, .Text { text: "{\"type\":\"host_error\",\"message\":${json_str_lit(msg)}}" })
-            let _ = write_ws_out_fd(fd, .Close { code })
-            return
-        }
-    }
-    defer std.sync.Shared.with_mutex(shared, |mut st| {
-        st.remove_room(room_id)
-    })
-
-    let ready = "{\"type\":\"host_ready\",\"room\":${json_str_lit(room_id)},\"url\":${json_str_lit(room_url)},\"wsUrl\":${json_str_lit(room_ws_url)},\"ttlSeconds\":${ttl}}"
-    if !write_ws_out_fd(fd, .Text { text: move ready }) { return }
-
-    // Bidirectional relay pump for host connection
-    loop {
-        let (stopped, expired, out_batch) = std.sync.Shared.with_mutex(shared, |mut st| {
-            let .Some(ri) = st.find_room(room_id) else {
-                return (true, false, Vec.new<WsOut>())
-            }
-            let exp = std.sys.Clock.now() >= st.rooms[ri].expires_at_ns
-            let batch = std.mem.replace(mut st.rooms[ri].host_out, Vec.new<WsOut>())
-            (st.stop, exp, move batch)
-        })
-        let did_work: bool = false
-        for i in 0u64..out_batch.len() {
-            did_work = true
-            let item = std.mem.replace(mut out_batch[i], WsOut.Pong { data: Vec.new<u8>() })
-            if !write_ws_out_fd(fd, move item) { return }
-        }
-        if stopped || expired {
-            let _ = write_ws_out_fd(fd, .Close { code: 1000u16 })
-            return
-        }
-
-        match try net_try_recv(fd, 16384u64) {
-            .Ok(.Some(chunk)) => {
-                did_work = true
-                parser.push(chunk.view_of())
-                loop {
-                    match try parser.next_frame() {
-                        .Ok(.Some(frame)) => {
-                            if frame.opcode == .Close {
-                                let _ = write_ws_out_fd(fd, .Close { code: 1000u16 })
-                                return
-                            } else if frame.opcode == .Ping {
-                                if !write_ws_out_fd(fd, .Pong { data: move frame.payload }) { return }
-                            } else if frame.opcode == .Text {
-                                let ftxt = utf8_from_slice(frame.payload.view_of()) catch { _ => continue }
-                                let fval = std.json.Value.parse(ftxt) catch { _ => continue }
-                                let kind = json_str_field(fval, "type").unwrap_or("")
-                                if kind == "res" || kind == "push" || kind == "pong" {
-                                    if json_u32_field(fval, "cid") is .Some(cid) {
-                                        let stripped = strip_cid_from_json_object(fval)
-                                        let blen = stripped.len()
-                                        std.sync.Shared.with_mutex(shared, |mut st| {
-                                            if st.enqueue_peer(room_id, cid, .Text { text: move stripped }) {
-                                                st.forwarded_frames += 1u64
-                                                st.forwarded_bytes += blen
-                                            }
-                                        })
-                                    }
-                                }
-                            } else if frame.opcode == .Binary {
-                                // Tagged binary frame from host: `[4B cid BE][opaque binary payload]`
-                                if frame.payload.len() > 4u64 {
-                                    let cid = u32_from_be_bytes_at(frame.payload.view_of(), 0u64)
-                                    let body = Vec.with_capacity<u8>(frame.payload.len() - 4u64)
-                                    push_bytes(mut body, frame.payload.view_of()[4u64..frame.payload.len()])
-                                    let blen = body.len()
-                                    std.sync.Shared.with_mutex(shared, |mut st| {
-                                        if st.enqueue_peer(room_id, cid, .Binary { data: move body }) {
-                                            st.forwarded_frames += 1u64
-                                            st.forwarded_bytes += blen
-                                        }
-                                    })
-                                }
-                            }
-                        }
-                        .Ok(.None) => break
-                        .Err(_) => return
-                    }
-                }
-            }
-            .Ok(.None) => {}
-            .Err(_) => return
-        }
-        if !did_work { std.sys.Clock.sleep(std.time.millis(1i64)) }
-    }
-}
-
-priv fn serve_relay_peer_ws(
-    move fd: std.os.Fd,
-    move leftover: Vec<u8>,
-    room_id: str,
-    move shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>,
-) needs { std.sys.Net, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(move fd)
-    defer std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-
-    let cid_opt: Option<u32> = std.sync.Shared.with_mutex(shared, |mut st| {
-        let .Some(ri) = st.find_room(room_id) else { return Option<u32>.None }
-        if st.rooms[ri].peers.len() >= RELAY_MAX_PEERS_PER_ROOM { return Option<u32>.None }
-        let cid = st.rooms[ri].next_cid
-        st.rooms[ri].next_cid += 1u32
-        st.rooms[ri].peers.push(RelayPeerQueue { cid, out: Vec.new<WsOut>(), closed: false })
-        Option<u32>.Some(cid)
-    })
-    let .Some(cid) = cid_opt else {
-        let _ = write_ws_out_fd(fd, .Close { code: 1008u16 })
-        return
-    }
-    defer std.sync.Shared.with_mutex(shared, |mut st| {
-        st.remove_peer(room_id, cid)
-        let _ = st.enqueue_host(room_id, .Text { text: "{\"type\":\"peer_closed\",\"cid\":${cid}}" })
-    })
-
-    let parser = WsFrameParser.new(RELAY_MAX_PEER_FRAME, true)
-    if !leftover.is_empty() { parser.push(leftover.view_of()) }
-
-    loop {
-        let (alive, out_batch) = std.sync.Shared.with_mutex(shared, |mut st| {
-            if st.stop { return (false, Vec.new<WsOut>()) }
-            let .Some(ri) = st.find_room(room_id) else { return (false, Vec.new<WsOut>()) }
-            for pi in 0u64..st.rooms[ri].peers.len() {
-                if st.rooms[ri].peers[pi].cid == cid {
-                    let b = std.mem.replace(mut st.rooms[ri].peers[pi].out, Vec.new<WsOut>())
-                    return (!st.rooms[ri].peers[pi].closed, move b)
-                }
-            }
-            (false, Vec.new<WsOut>())
-        })
-        let did_work: bool = false
-        for i in 0u64..out_batch.len() {
-            did_work = true
-            let item = std.mem.replace(mut out_batch[i], WsOut.Pong { data: Vec.new<u8>() })
-            if !write_ws_out_fd(fd, move item) { return }
-        }
-        if !alive {
-            let _ = write_ws_out_fd(fd, .Close { code: 1000u16 })
-            return
-        }
-
-        match try net_try_recv(fd, 8192u64) {
-            .Ok(.Some(chunk)) => {
-                did_work = true
-                parser.push(chunk.view_of())
-                loop {
-                    match try parser.next_frame() {
-                        .Ok(.Some(frame)) => {
-                            if frame.opcode == .Close {
-                                let _ = write_ws_out_fd(fd, .Close { code: 1000u16 })
-                                return
-                            } else if frame.opcode == .Ping {
-                                if !write_ws_out_fd(fd, .Pong { data: move frame.payload }) { return }
-                            } else if frame.opcode == .Text {
-                                let txt = utf8_from_slice(frame.payload.view_of()) catch { _ => continue }
-                                if inject_cid_into_json_object(txt, cid) is .Some(tagged) {
-                                    let blen = tagged.len()
-                                    std.sync.Shared.with_mutex(shared, |mut st| {
-                                        if st.enqueue_host(room_id, .Text { text: move tagged }) {
-                                            st.forwarded_frames += 1u64
-                                            st.forwarded_bytes += blen
-                                        }
-                                    })
-                                }
-                            }
-                        }
-                        .Ok(.None) => break
-                        .Err(_) => return
-                    }
-                }
-            }
-            .Ok(.None) => {}
-            .Err(_) => return
-        }
-        if !did_work { std.sys.Clock.sleep(std.time.millis(1i64)) }
-    }
-}
-
-priv linear struct RelayConnJob {
-    pub fd: std.os.Fd
-    pub shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>
-}
-
-priv fn RelayConnJob.drop_unused(move j: RelayConnJob) needs { std.sys.Net } {
-    let RelayConnJob { fd, shared } = move j
-    std.sys.Net.close_quiet(move fd)
-    std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-}
-
-priv fn serve_relay_conn(
-    move fd: std.os.Fd,
-    move shared: std.sync.Shared<std.sync.Mutex<RelayServerShared>>,
-) needs { std.sys.Net, std.sys.Clock } {
-    let parsed = try read_http_request_fd(fd, HTTP_TIMEOUT_MS)
-    let .Ok((req, leftover)) = move parsed else {
-        std.sys.Net.close_quiet(move fd)
-        std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-        return
-    }
-    let path = req.path_only()
-
-    if req.method == "GET" && path == "/healthz" {
-        let count = std.sync.Shared.with_mutex(shared, |mut st| { st.rooms.len() })
-        let body = "{\"ok\":true,\"rooms\":${count}}"
-        let bb: [u8] = body
-        let resp = encode_http_response(200u16, "application/json", security_headers(.None).view_of(), bb)
-        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
-        std.sys.Net.close_quiet(move fd)
-        std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-        return
-    }
-
-    if path == "/host" && req.is_websocket_upgrade() {
-        let key = req.header("sec-websocket-key").unwrap_or("")
-        let upg = encode_ws_upgrade_response(key)
-        if (try net_write_all(fd, upg.view_of(), 5000u64)).is_ok() {
-            serve_relay_host_ws(move fd, move leftover, move shared)
-            return
-        }
-        std.sys.Net.close_quiet(move fd)
-        std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-        return
-    }
-
-    if path.starts_with("/r/") {
-        let rest = str_slice_from(path, 3u64)
-        if str_find_byte(rest, 47u8) is .Some(slash) {
-            let rid = str_slice_range(rest, 0u64, slash)
-            let rel = str_slice_from(rest, slash + 1u64)
-            if rel == "ws" && req.is_websocket_upgrade() {
-                let exists = std.sync.Shared.with_mutex(shared, |mut st| { st.find_room(rid) is .Some(_) })
-                if exists {
-                    let key = req.header("sec-websocket-key").unwrap_or("")
-                    let upg = encode_ws_upgrade_response(key)
-                    if (try net_write_all(fd, upg.view_of(), 5000u64)).is_ok() {
-                        serve_relay_peer_ws(move fd, move leftover, rid, move shared)
-                        return
-                    }
-                }
-            } else if req.method == "GET" && rel == "transport.json" {
-                let tj_opt: Option<str> = std.sync.Shared.with_mutex(shared, |mut st| {
-                    let .Some(ri) = st.find_room(rid) else { return Option<str>.None }
-                    let ws_u = "${st.base_ws}/r/${rid}/ws"
-                    Option<str>.Some("{\"transport\":\"ws\",\"relay\":true,\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_u)},\"push\":true,\"binaryDelta\":true,\"lobby\":${st.rooms[ri].lobby},\"spectators\":${st.rooms[ri].spectators}}")
-                })
-                if tj_opt is .Some(tj) {
-                    let tb: [u8] = tj
-                    let resp = encode_http_response(200u16, "application/json", security_headers(.None).view_of(), tb)
-                    let _ = try net_write_all(fd, resp.view_of(), 5000u64)
-                    std.sys.Net.close_quiet(move fd)
-                    std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-                    return
-                }
-            }
-        }
-    }
-
-    let resp = encode_http_response(404u16, "application/json", security_headers(.None).view_of(), b"{\"message\":\"relay route not found\"}")
-    let _ = try net_write_all(fd, resp.view_of(), 5000u64)
-    std.sys.Net.close_quiet(move fd)
-    std.sync.Shared.release_mutex<RelayServerShared>(move shared)
-}
-
-pub fn RelayServer.serve(move srv: RelayServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let RelayServer { listener, shared } = move srv
-    let jobs = std.sync.Channel.new<RelayConnJob>(128u64)
-    scope {
-        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        loop {
-            if std.sync.Shared.with_mutex(shared, |mut st| { st.stop }) { break }
-            match try std.sys.Net.accept_nonblocking(listener) {
-                .Ok(cfd) => {
-                    let s2 = std.sync.Shared.share<std.sync.Mutex<RelayServerShared>>(shared)
-                    match jobs.try_send(RelayConnJob { fd: move cfd, shared: move s2 }) {
-                        .Ok(_) => {
-                            let t = fork {
-                                match jobs.try_recv() {
-                                    .Ok(job) => {
-                                        let RelayConnJob { fd: jfd, shared: jsh } = move job
-                                        serve_relay_conn(move jfd, move jsh)
-                                    }
-                                    .Err(_) => {}
-                                }
-                            }
-                            workers.push_linear(move t)
-                        }
-                        .Err(back) => match move back {
-                            .Full { item } => RelayConnJob.drop_unused(move item)
-                            .Closed { item } => RelayConnJob.drop_unused(move item)
-                        }
-                    }
-                }
-                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
-            }
-        }
-        for task in move workers { task.join_ok() }
-    }
-    for rem in move std.sync.Channel.into_vec(move jobs) { RelayConnJob.drop_unused(move rem) }
-    std.sys.Net.close_quiet(move listener)
-    std.sync.Shared.release_mutex<RelayServerShared>(move shared)
+    relay.drain()
+    relay.close()
+    std.sync.Shared.release_mutex<RelayTask>(move shared)
 }
 
 pub fn RelayServerHandle.forwarded_frames(h: RelayServerHandle) -> u64 {
-    std.sync.Shared.with_mutex(h.shared, |mut st| { st.forwarded_frames })
+    std.sync.Shared.with_mutex(h.shared, |mut t| { t.forwarded_frames })
 }
 
 pub fn RelayServerHandle.stop(h: RelayServerHandle) {
-    std.sync.Shared.with_mutex(h.shared, |mut st| { st.stop = true })
+    std.sync.Shared.with_mutex(h.shared, |mut t| { t.stop = true })
+    h.waker.wake()
 }
 
 pub fn RelayServerHandle.release(move h: RelayServerHandle) {
-    let RelayServerHandle { base_http: _, base_ws: _, host_ws_url: _, port: _, shared } = move h
-    std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
-    std.sync.Shared.release_mutex<RelayServerShared>(move shared)
+    h.stop()
+    let RelayServerHandle { base_http: _, base_ws: _, host_ws_url: _, port: _, shared, waker } = move h
+    waker.release()
+    std.sync.Shared.release_mutex<RelayTask>(move shared)
 }
 
 // ============================================================================
-// 2. Real Host Relay Client (`relay_client.rs`)
+// 3. Real Host Relay Client (`relay_client.rs`)
 // ============================================================================
 
 pub enum RelayTicket {

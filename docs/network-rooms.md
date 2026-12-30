@@ -21,11 +21,13 @@ Every scaling bound moved together cleanly while keeping rooms of 1–8 seats an
 |---|---|---|---|---|
 | Seats in `network.open`, `network.listen`, `lobby` service, `pe host --min-ready` | 8 | 16 | 1,024 | Driven by `MAX_SEATS = 1024`. |
 | Client IDs a room remembers | 32 | 36 to 64 | 68 to 4,096 | 4 per seat (min 32) for reconnects & replacements. |
-| WebSocket peers (`ws` / `relay`) & WebTransport datagram sessions | 320 | 320 | 320 | What one listener admits at a time, players and spectators together. It bounds connections, not seats, so a larger room is not full over one listener. |
-| Live connections (`ws` / WebTransport) | 512 | 512 | 512 | Covers handshakes & short HTTP asset requests. |
+| WebSocket peers in one room (`ws`, `relay`, `pe host`) | 2,048 | 2,048 | 2,048 | Every seat and every spectator a room can have (`MAX_ROOM_PEERS`), so a listener never fills up before its room does. |
+| Live connections of a listener or relay | 2,305 | 2,305 | 2,305 | Per room: its peers and the connection of its host. 256 more (`TRANSIENT_CONNECTIONS`) cover handshakes and short HTTP requests. |
 | Control input record | v1 flat (≤ 48 fields) | v1 flat (≤ 48) or v2 compact | v2 per-seat compact (`{"v":2,"seats":{...}}`) | Removes the 48 shared-axis bottleneck (up to 32 axes/seat, 8,192 in a room) while keeping v1 recordings bit-identical. |
 | Host simulation stepping (`diagnostics`) | `all` (default) | `all` (default) | `off` (default; 1 sim/tick) | Optional host diagnostic replicas (`off`, `sampled`, `all`) avoid `2N + 1` host stepping on large rooms, projected rooms, and `pe host`. |
 | Journal storage | 8 MiB / 10,000 ops | 8 MiB / 20,000 ops | Checkpointed ring journal (`checkpointJournal: true`) | Periodic verified zlib state checkpoints + compacted tail survive indefinitely past 8 MiB without stalling; optional `retainRecording: true` archives tails in SQLite. |
+
+Each connection needs an open file of its own, so the system must allow the process as many: `ulimit -n` shows how many it may have, and `ulimit -n 4096` before the start allows a full room. A listener that runs out waits and takes the next connection when one ends.
 
 ### Quantize-once dirty tick slab & `0xB1` binary deltas
 

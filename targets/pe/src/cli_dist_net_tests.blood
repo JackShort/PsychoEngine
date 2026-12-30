@@ -461,7 +461,7 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
         std.sys.SystemProcess,
         std.sys.Clock.Live,
         std.sys.Net.Live,
-        std.sys.Poll.Live,
+        std.sys.Poll.Live, std.sys.Random.Live,
         pe.ffi.net_tls.NetTlsRaw,
     } {
         // 3a. Live zero-trust `pe relay` with token enforcement & host <-> peer forwarding
@@ -491,23 +491,35 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
         assert upg_h
         assert test_ws_send_text_stepped(host_fd, "{\"type\":\"host_open\",\"token\":\"sec-relay-42\",\"ttlSeconds\":60}", || -> bool { relay.step(2u64) })
         let hready = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
-        assert hready.contains("\"type\":\"host_ready\"") && hready.contains("\"roomId\":\"r1\"")
+        let .Ok(opened) = engine.parse_json_obj(hready) else { assert false; return }
+        let room = engine.j_opt_str(opened, "room") ?? ""
+        assert engine.j_opt_str(opened, "type") == .Some("host_ready") && room.len() > 16u64
+        assert (engine.j_opt_str(opened, "wsUrl") ?? "").ends_with("/r/${room}/ws")
+        // Whoever only knows the relay does not learn which rooms it has
+        assert !test_http_get_stepped(relay.port, "/rooms.json", || -> bool { relay.step(2u64) }).contains(room)
 
-        let (peer_fd, peer_p, upg_p) = test_ws_upgrade_stepped(relay.port, "/r/r1/ws", || -> bool { relay.step(2u64) })
+        let (peer_fd, peer_p, upg_p) = test_ws_upgrade_stepped(relay.port, "/r/${room}/ws", || -> bool { relay.step(2u64) })
         assert upg_p
         let pjoin = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
         assert pjoin.contains("\"type\":\"peer_join\"") && pjoin.contains("\"cid\":1")
 
-        assert test_ws_send_text_stepped(peer_fd, "{\"hello\":\"peer1\"}", || -> bool { relay.step(2u64) })
+        // The host learns who asks from the relay, whatever the peer says about itself
+        assert test_ws_send_text_stepped(peer_fd, "{\"type\":\"req\",\"cid\":7,\"id\":3,\"message\":{\"hello\":\"peer1\"}}", || -> bool { relay.step(2u64) })
         let fwd_to_host = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
-        assert fwd_to_host.contains("\"cid\":1") && fwd_to_host.contains("\"hello\":\"peer1\"")
+        assert fwd_to_host.contains("\"cid\":1") && !fwd_to_host.contains("\"cid\":7") && fwd_to_host.contains("\"hello\":\"peer1\"")
 
-        assert test_ws_send_text_stepped(host_fd, "{\"cid\":1,\"reply\":\"ok\"}", || -> bool { relay.step(2u64) })
+        assert test_ws_send_text_stepped(host_fd, "{\"type\":\"res\",\"cid\":1,\"id\":3,\"status\":200,\"body\":\"ok\"}", || -> bool { relay.step(2u64) })
         let fwd_to_peer = test_ws_recv_text_stepped(peer_fd, mut peer_p, || -> bool { relay.step(2u64) }) ?? ""
-        assert fwd_to_peer.contains("\"reply\":\"ok\"") && !fwd_to_peer.contains("\"cid\"")
+        assert fwd_to_peer.contains("\"body\":\"ok\"") && !fwd_to_peer.contains("\"cid\"")
 
+        // The host hears of a peer that leaves, and the room ends with its host
         std.sys.Net.close_quiet(move peer_fd)
+        let pgone = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
+        assert pgone.contains("\"type\":\"peer_closed\"") && pgone.contains("\"cid\":1")
+        assert relay.relay.room_count() == 1u64
         std.sys.Net.close_quiet(move host_fd)
+        for _ in 0u32..50u32 { if relay.relay.room_count() > 0u64 { let _ = relay.step(2u64) } }
+        assert relay.relay.room_count() == 0u64
         relay.trigger_drain("drained")
         let r_end = relay.finish()
         assert r_end.contains("\"ended\":true") && r_end.contains("\"forwardedFrames\":2")
@@ -599,6 +611,68 @@ test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
         assert verify_net_tls_pem_files(cert_p, key_p, .Some(cert_p.clone()), true).is_ok()
         assert validate_cli_net_tls_flags(["mesh", "coordinator", "--s2s-tls-cert", cert_p.clone(), "--s2s-tls-key", key_p.clone(), "--s2s-tls-ca", cert_p.clone()]).is_ok()
         assert validate_cli_net_tls_flags(["host", "--tls-cert", cert_p.clone()]).is_err()
+    }
+}
+
+test "a shard takes over an actor where it stands and with its player" {
+    provide { std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let shard = match MeshShardServerCli.start([
+            "shard", "--shard", "2", "--bounds", "4,0,0:7,0,3", "--bind", "127.0.0.1:0", "--token", "mesh-secret-2",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let fd = test_net_connect_nb(shard.port)
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let hello = pe_network.mesh_hello_json("shard-1", .Some(1u16), "mesh-secret-2")
+        assert (test_pm_roundtrip_stepped(fd, mut rx, hello, || -> bool { shard.step(2u64) }) ?? "").contains("\"welcome\"")
+        let offer = pe_network.mesh_handoff_offer_json(
+            7u64, 1u16, 2u16, 40u32, 1u16, 9u32, "hero", 3u32, .Some(1023u32), [260.5f32, 1.25f32, -3.0f32], 0u32,
+        )
+        let ack = test_pm_roundtrip_stepped(fd, mut rx, offer, || -> bool { shard.step(2u64) }) ?? ""
+        assert ack.contains("\"type\":\"handoffAck\"") && ack.contains("\"newEpoch\":4") && ack.contains("\"seat\":1023")
+        assert shard.node.entities.len() == 1u64
+        assert shard.node.entities[0u64].owner_seat == .Some(1023u32)
+        assert shard.node.entities[0u64].entity.pos == [260500i32, 1250i32, -3000i32]
+        std.sys.Net.close_quiet(move fd)
+        let _ = shard.finish()
+    }
+}
+
+/// The number behind a key of a flat JSON text.
+priv fn number_in(text: str, key: str) -> u64 {
+    let v = std.json.Value.parse(text) catch { _ => return 0u64 }
+    engine.j_opt_u64(v, key, 0u64) catch { _ => 0u64 }
+}
+
+test "a relay room takes as many peers as the relay says, and no more" {
+    provide { std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let relay = match RelayServerCli.start(["relay", "--bind", "127.0.0.1:0", "--token", "crowd-1"], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let says = number_in(relay.ready_json(), "maxPeersPerRoom")
+        assert says >= world.MAX_SEATS
+        let (host, host_p, up) = test_ws_upgrade_stepped(relay.port, "/host", || -> bool { relay.step(2u64) })
+        assert up && test_ws_send_text_stepped(host, "{\"type\":\"host_open\",\"token\":\"crowd-1\",\"ttlSeconds\":600}", || -> bool { relay.step(2u64) })
+        let ready = std.json.Value.parse(test_ws_recv_text_stepped(host, mut host_p, || -> bool { relay.step(2u64) }) ?? "{}") catch { _ => { assert false; return } }
+        let room = (engine.j_opt_str(ready, "wsUrl") ?? "").split("/r/")
+        assert room.len() == 2u64
+        let path = "/r/${room[1u64]}"
+        let crowd = Vec.new_linear<std.os.Fd>()
+        let taken: u64 = 0u64
+        for _ in 0u64..says {
+            let (peer, _, ok) = test_ws_upgrade_stepped(relay.port, path, || -> bool { relay.step(2u64) })
+            if ok { taken += 1u64 }
+            crowd.push_linear(move peer)
+        }
+        std.test.assert_eq("taken", taken, says)
+        let (late, _, too_many) = test_ws_upgrade_stepped(relay.port, path, || -> bool { relay.step(2u64) })
+        assert !too_many
+        std.sys.Net.close_quiet(move late)
+        for fd in move crowd { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.close_quiet(move host)
+        let _ = relay.finish()
     }
 }
 

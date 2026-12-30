@@ -1,0 +1,483 @@
+/// One poll loop that carries every connection of a server: its listener, HTTP requests and WebSocket
+/// frames. A connection costs a descriptor and its buffers, never a thread, so a server holds as many as it
+/// says it does. The relay and the room listeners run on it, and take their limits from here.
+/// Zero library capabilities (`caps: []`), zero `std.Unsafe`, zero FFI.
+namespace pe_network
+
+/// The connections of one room: one for every seat and one for every spectator it can have. Every
+/// server admits this many to a room, and what a server announces is this number.
+pub const MAX_ROOM_PEERS: u64 = world.MAX_SEATS + MAX_SPECTATORS_CAP
+/// The connections of a server besides those of its rooms: handshakes under way and short HTTP requests.
+pub const TRANSIENT_CONNECTIONS: u64 = 256u64
+/// What may wait for a connection that does not read. Further messages to it are refused.
+pub const MAX_UNSENT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// New connections that may wait for the next turn. The system may allow fewer.
+pub const LISTEN_BACKLOG: i32 = 1024i32
+
+/// A connection that has been silent this long is asked for a sign of life.
+priv const SILENT_NS: u64 = 25_000_000_000u64
+/// A connection that has been silent this long is gone: a dead one must not keep a player's place.
+priv const LOST_NS: u64 = 60_000_000_000u64
+/// How long new connections wait after the system had no descriptor left for one.
+priv const NO_DESCRIPTOR_REST_NS: u64 = 100_000_000u64
+priv const SWEEP_NS: u64 = 200_000_000u64
+priv const READ_BYTES: u64 = 16_384u64
+/// Reads for one connection in one turn, so that a fast sender leaves the others their share.
+priv const READS_PER_TURN: u32 = 32u32
+
+priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_STOP: u64 = 2u64
+priv const TOKEN_WAKE: u64 = 3u64
+priv const TOKEN_EXTRA: u64 = 4u64
+priv const FIRST_SLOT: u64 = 16u64
+priv const NO_WAIT_LIMIT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// The connections that a server with this many rooms holds at once: a host for each room (only a relay
+/// has one), everyone in the rooms, and the ones that only ask something.
+pub fn server_connections(rooms: u64) -> u64 {
+    rooms * (MAX_ROOM_PEERS + 1u64) + TRANSIENT_CONNECTIONS
+}
+
+@derive(Copy, Eq, Show)
+priv enum SocketStage {
+    /// Reads an HTTP request
+    Asks
+    /// Its request is with the server
+    Waits
+    /// Speaks WebSocket
+    Talks
+    /// Ends as soon as it has everything
+    Ends
+}
+
+priv struct SocketSlot {
+    /// 0 for a free slot
+    id: u64 = 0u64
+    /// How many connections had the slot before
+    uses: u64 = 0u64
+    fd: i32 = -1i32
+    stage: SocketStage = .Asks
+    rx: Vec<u8> = Vec.new<u8>()
+    parser: WsFrameParser = WsFrameParser.new(0u64, true)
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0u64
+    /// What the poll queue watches the descriptor for
+    watched: std.sys.Interest = std.sys.Interest.empty()
+    /// When a request must be complete, or an ending connection has taken what is left for it
+    until_ns: u64 = 0u64
+    heard_ns: u64 = 0u64
+    pinged: bool = false
+}
+
+pub enum SocketEvent {
+    /// Answer it with `respond` or `upgrade`
+    Request { conn: u64, request: HttpRequest }
+    /// Text or binary. Pings and closes are handled here.
+    Frame { conn: u64, frame: WsFrame }
+    /// The connection is gone, whoever ended it. Comes once for each.
+    Closed { conn: u64 }
+    /// The other descriptor that the loop watches has something
+    Extra
+    /// The stop signal came
+    Stop
+}
+
+pub struct SocketLoop {
+    pub port: u16
+    pub max_connections: u64
+    priv poller: std.sys.Poller
+    priv listener: i32
+    priv listening: bool
+    priv rest_until_ns: u64
+    priv slots: Vec<SocketSlot>
+    priv free: Vec<u64>
+    priv open: u64
+    priv now_ns: u64
+    priv sweep_ns: u64
+    priv ready: Vec<std.sys.PollEvent>
+    priv chunk: std.bytes.Bytes
+    /// Upgraded this turn, perhaps with frames behind the request
+    priv fresh: Vec<u64>
+    /// Have something to send
+    priv unflushed: Vec<u64>
+    priv gone: Vec<u64>
+}
+
+/// Binds a listener. `stop` is a descriptor that becomes readable when the process is asked to end.
+pub fn SocketLoop.open(bind_addr: str, max_connections: u64, stop: Option<std.os.BorrowedFd>) -> SocketLoop needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetworkError } {
+    let addr = parse_socket_addr(bind_addr)?
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: LISTEN_BACKLOG, v6_only: .None }) catch {
+        _ => fail net_err("cannot listen on '${bind_addr}'")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail net_err("cannot set the listener non-blocking")
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        _ => { std.sys.Net.close_quiet(move fd); fail net_err("cannot read the port of the listener") }
+    }
+    let poller = std.sys.Poll.open() catch {
+        _ => { std.sys.Net.close_quiet(move fd); fail net_err("cannot open a poll queue") }
+    }
+    let raw = std.os.into_raw(move fd)
+    let now = std.sys.Clock.now()
+    let l = SocketLoop {
+        port, max_connections, poller: move poller, listener: raw, listening: false, rest_until_ns: 0u64
+        slots: Vec.new<SocketSlot>(), free: Vec.new<u64>(), open: 0u64, now_ns: now, sweep_ns: now + SWEEP_NS
+        ready: Vec.with_capacity<std.sys.PollEvent>(256u64), chunk: std.bytes.Bytes.with_capacity(READ_BYTES)
+        fresh: Vec.new<u64>(), unflushed: Vec.new<u64>(), gone: Vec.new<u64>()
+    }
+    l.listen()
+    if !l.listening {
+        l.close()
+        fail net_err("cannot watch the listener")
+    }
+    if stop is .Some(sfd) {
+        let _ = try std.sys.Poll.register_fd(mut l.poller, sfd, std.sys.Token { raw: TOKEN_STOP }, std.sys.Interest.of(.Readable))
+    }
+    l
+}
+
+priv fn SocketLoop.listen(mut l: SocketLoop) needs { std.sys.Poll } {
+    l.listening = (try std.sys.Poll.register(mut l.poller, l.listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+/// Ends the wait of `turn` from another task.
+pub fn SocketLoop.waker(mut l: SocketLoop) -> std.sys.Waker fails { NetworkError } {
+    l.poller.waker(std.sys.Token { raw: TOKEN_WAKE }) catch { _ => fail net_err("cannot open a waker") }
+}
+
+/// Watches one more descriptor, which stays the caller's, for `SocketEvent.Extra`.
+pub fn SocketLoop.watch(mut l: SocketLoop, fd: std.os.BorrowedFd) needs { std.sys.Poll } fails { NetworkError } {
+    std.sys.Poll.register_fd(mut l.poller, fd, std.sys.Token { raw: TOKEN_EXTRA }, std.sys.Interest.of(.Readable)) catch {
+        _ => fail net_err("cannot watch a descriptor")
+    }
+}
+
+priv fn SocketLoop.find(l: SocketLoop, conn: u64) -> Option<u64> {
+    let low = conn & 0xFFFF_FFFFu64
+    if low < FIRST_SLOT { return .None }
+    let at = low - FIRST_SLOT
+    if at >= l.slots.len() || l.slots[at].id != conn { return .None }
+    .Some(at)
+}
+
+/// The bytes that still wait for a connection, 0 for one that is gone.
+pub fn SocketLoop.unsent(l: SocketLoop, conn: u64) -> u64 {
+    match l.find(conn) { .Some(at) => l.slots[at].tx.len() - l.slots[at].sent, .None => 0u64 }
+}
+
+pub fn SocketLoop.has_unsent(l: SocketLoop) -> bool {
+    for i in 0u64..l.slots.len() {
+        if l.slots[i].id != 0u64 && l.slots[i].sent < l.slots[i].tx.len() { return true }
+    }
+    false
+}
+
+/// Waits for something to happen, at most `timeout_ms`, and says what did.
+pub fn SocketLoop.turn(mut l: SocketLoop, timeout_ms: u64, mut out: Vec<SocketEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    out.clear()
+    l.flush()
+    let fresh = std.mem.replace(mut l.fresh, Vec.new<u64>())
+    for i in 0u64..fresh.len() {
+        if l.find(fresh[i]) is .Some(at) { l.take_frames(at, mut out) }
+    }
+    let wait_ns = if out.is_empty() && l.gone.is_empty() { timeout_ms * 1_000_000u64 } else { 0u64 }
+    if !l.listening && l.rest_until_ns > l.now_ns && l.rest_until_ns - l.now_ns < wait_ns { wait_ns = l.rest_until_ns - l.now_ns }
+    let ready = std.mem.replace(mut l.ready, Vec.new<std.sys.PollEvent>())
+    let n = std.sys.Poll.wait(mut l.poller, mut ready, .Some(wait_ns)) catch { _ => 0u64 }
+    l.now_ns = std.sys.Clock.now()
+    if !l.listening && l.now_ns >= l.rest_until_ns { l.listen() }
+    for i in 0u64..n {
+        let ev = ready[i]
+        let token = ev.token.raw
+        if token == TOKEN_LISTENER {
+            l.accept()
+        } else if token == TOKEN_STOP {
+            out.push(.Stop)
+        } else if token == TOKEN_EXTRA {
+            out.push(.Extra)
+        } else if l.find(token) is .Some(at) {
+            if ev.writable { l.flush_slot(at) }
+            if ev.readable && l.slots[at].id == token { l.read(at, mut out) }
+        }
+    }
+    l.ready = move ready
+    if l.now_ns >= l.sweep_ns { l.sweep() }
+    let gone = std.mem.replace(mut l.gone, Vec.new<u64>())
+    for i in 0u64..gone.len() { out.push(.Closed { conn: gone[i] }) }
+}
+
+priv fn SocketLoop.accept(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let listener = std.os.from_raw(l.listener)
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        match move got {
+            .Ok(cfd) => {
+                if l.open >= l.max_connections {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                l.take_in(move cfd)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                // The listener stays ready while no descriptor is left, so asking again at once would spin
+                let _ = try std.sys.Poll.deregister(mut l.poller, l.listener)
+                l.listening = false
+                l.rest_until_ns = l.now_ns + NO_DESCRIPTOR_REST_NS
+                return
+            }
+        }
+    }
+}
+
+priv fn SocketLoop.take_in(mut l: SocketLoop, move cfd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let at = match l.free.try_pop() {
+        .Some(i) => i
+        .None => { l.slots.push(SocketSlot {}); l.slots.len() - 1u64 }
+    }
+    // The upper half counts the uses of the slot, so a late event of its last connection finds nothing
+    let uses = l.slots[at].uses
+    let id = ((uses & 0xFFFF_FFFFu64) << 32u64) | (at + FIRST_SLOT)
+    l.slots[at] = SocketSlot {
+        id, uses: uses + 1u64, fd: std.os.into_raw(move cfd)
+        until_ns: l.now_ns + HTTP_TIMEOUT_MS * 1_000_000u64, heard_ns: l.now_ns
+    }
+    l.open += 1u64
+    l.watch_slot(at, std.sys.Interest.of(.Readable))
+}
+
+/// Tells the poll queue what to watch the connection for. One that cannot be watched ends.
+priv fn SocketLoop.watch_slot(mut l: SocketLoop, at: u64, want: std.sys.Interest) needs { std.sys.Net, std.sys.Poll } {
+    let had = l.slots[at].watched
+    if had == want { return }
+    let fd = l.slots[at].fd
+    let token = std.sys.Token { raw: l.slots[at].id }
+    l.slots[at].watched = want
+    let done = if want.is_empty() {
+        let _ = try std.sys.Poll.deregister(mut l.poller, fd)
+        true
+    } else if had.is_empty() {
+        (try std.sys.Poll.register(mut l.poller, fd, token, want)).is_ok()
+    } else {
+        (try std.sys.Poll.modify(mut l.poller, fd, token, want)).is_ok()
+    }
+    if !done { l.drop(at) }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn SocketLoop.drop(mut l: SocketLoop, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let id = l.slots[at].id
+    if id == 0u64 { return }
+    if !l.slots[at].watched.is_empty() { let _ = try std.sys.Poll.deregister(mut l.poller, l.slots[at].fd) }
+    close_raw_fd(l.slots[at].fd)
+    l.slots[at] = SocketSlot { uses: l.slots[at].uses }
+    l.free.push(at)
+    l.open -= 1u64
+    l.gone.push(id)
+}
+
+priv fn SocketLoop.read(mut l: SocketLoop, at: u64, mut out: Vec<SocketEvent>) needs { std.sys.Net, std.sys.Poll } {
+    let id = l.slots[at].id
+    let ended = false
+    let fd = std.os.from_raw(l.slots[at].fd)
+    for _ in 0u32..READS_PER_TURN {
+        l.chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut l.chunk, READ_BYTES) {
+            .Ok(n) => {
+                if n == 0u64 { ended = true; break }
+                l.slots[at].heard_ns = l.now_ns
+                l.slots[at].pinged = false
+                match l.slots[at].stage {
+                    .Asks => push_bytes(mut l.slots[at].rx, l.chunk.view_of())
+                    .Talks => l.slots[at].parser.push(l.chunk.view_of())
+                    // Nothing that comes after a request or a close is of interest
+                    .Waits => {}
+                    .Ends => {}
+                }
+                if n < READ_BYTES { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { ended = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if l.slots[at].stage == .Asks { l.take_request(at, mut out) }
+    if l.slots[at].id == id && l.slots[at].stage == .Talks { l.take_frames(at, mut out) }
+    if !ended || l.slots[at].id != id { return }
+    // Some ask, close their half and still wait for the answer
+    if l.slots[at].stage == .Waits || (l.slots[at].stage == .Ends && l.slots[at].sent < l.slots[at].tx.len()) {
+        l.watch_slot(at, if l.slots[at].sent < l.slots[at].tx.len() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.empty() })
+    } else {
+        l.drop(at)
+    }
+}
+
+priv fn SocketLoop.take_request(mut l: SocketLoop, at: u64, mut out: Vec<SocketEvent>) {
+    let conn = l.slots[at].id
+    match try parse_http_request(l.slots[at].rx.view_of()) {
+        .Ok(.Some((request, used))) => {
+            // What follows is the first of its frames, should the connection be upgraded
+            let rest = Vec.new<u8>()
+            push_bytes(mut rest, l.slots[at].rx.view_of()[used..l.slots[at].rx.len()])
+            l.slots[at].rx = move rest
+            l.slots[at].stage = .Waits
+            l.slots[at].until_ns = NO_WAIT_LIMIT
+            out.push(.Request { conn, request: move request })
+        }
+        .Ok(.None) => {}
+        .Err(e) => {
+            let body = "{\"message\":${json_str_lit(e.message)}}"
+            let bb: [u8] = body
+            l.respond(conn, encode_http_response(400u16, "application/json", security_headers(.None).view_of(), bb).view_of())
+        }
+    }
+}
+
+priv fn SocketLoop.take_frames(mut l: SocketLoop, at: u64, mut out: Vec<SocketEvent>) {
+    let conn = l.slots[at].id
+    while l.slots[at].stage == .Talks {
+        match try l.slots[at].parser.next_frame() {
+            .Ok(.Some(frame)) => {
+                if frame.opcode == .Close {
+                    l.end(conn, 1000u16)
+                } else if frame.opcode == .Ping {
+                    let _ = l.send(conn, .Pong { data: move frame.payload })
+                } else if frame.opcode != .Pong {
+                    out.push(.Frame { conn, frame: move frame })
+                }
+            }
+            .Ok(.None) => return
+            .Err(_) => l.end(conn, 1002u16)
+        }
+    }
+}
+
+/// Sends what waits, as far as the connection takes it, and ends one that has had its last.
+priv fn SocketLoop.flush_slot(mut l: SocketLoop, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    if l.slots[at].id == 0u64 { return }
+    let fd = std.os.from_raw(l.slots[at].fd)
+    let broken = false
+    while l.slots[at].sent < l.slots[at].tx.len() {
+        match try std.sys.Net.send_from(fd, l.slots[at].tx, l.slots[at].sent) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                l.slots[at].sent += n
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { broken = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    let all = l.slots[at].sent >= l.slots[at].tx.len()
+    if broken || (all && l.slots[at].stage == .Ends) { l.drop(at); return }
+    let reads = l.slots[at].watched.contains(.Readable)
+    if all {
+        l.slots[at].tx.clear()
+        l.slots[at].sent = 0u64
+        l.watch_slot(at, if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() })
+    } else {
+        l.watch_slot(at, if reads { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Writable) })
+    }
+}
+
+/// Sends everything that was handed over since the last turn. `turn` does so too, before it waits.
+pub fn SocketLoop.flush(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
+    let some = std.mem.replace(mut l.unflushed, Vec.new<u64>())
+    for i in 0u64..some.len() {
+        if l.find(some[i]) is .Some(at) { l.flush_slot(at) }
+    }
+}
+
+priv fn SocketLoop.queue(mut l: SocketLoop, at: u64, wire: [u8]) {
+    // A connection that already waits to be writable is flushed when it is
+    if l.slots[at].sent >= l.slots[at].tx.len() { l.unflushed.push(l.slots[at].id) }
+    l.slots[at].tx.push_bytes(wire)
+}
+
+/// A message to a WebSocket connection. False when it is gone, ends, or has too much waiting for it already.
+pub fn SocketLoop.send(mut l: SocketLoop, conn: u64, move msg: WsOut) -> bool {
+    if msg is .Close { code } { l.end(conn, code); return true }
+    l.send_wire(conn, encode_ws_out(move msg).view_of())
+}
+
+/// The same for a frame that is encoded already.
+pub fn SocketLoop.send_wire(mut l: SocketLoop, conn: u64, wire: [u8]) -> bool {
+    let .Some(at) = l.find(conn) else { return false }
+    if l.slots[at].stage != .Talks || l.slots[at].tx.len() - l.slots[at].sent >= MAX_UNSENT_BYTES { return false }
+    l.queue(at, wire)
+    true
+}
+
+/// The answer to a request, after which the connection ends.
+pub fn SocketLoop.respond(mut l: SocketLoop, conn: u64, wire: [u8]) {
+    let .Some(at) = l.find(conn) else { return }
+    if l.slots[at].stage == .Ends || l.slots[at].stage == .Talks { return }
+    l.queue(at, wire)
+    l.slots[at].stage = .Ends
+    l.slots[at].until_ns = l.now_ns + HTTP_TIMEOUT_MS * 1_000_000u64
+}
+
+/// Turns the connection of a request into a WebSocket, whose frames may have this many bytes.
+pub fn SocketLoop.upgrade(mut l: SocketLoop, conn: u64, request: HttpRequest, max_frame: u64) {
+    let .Some(at) = l.find(conn) else { return }
+    if l.slots[at].stage != .Waits { return }
+    l.queue(at, encode_ws_upgrade_response(request.header("sec-websocket-key").unwrap_or("").trim()).view_of())
+    l.slots[at].stage = .Talks
+    l.slots[at].parser = WsFrameParser.new(max_frame, true)
+    l.slots[at].parser.push(l.slots[at].rx.view_of())
+    l.slots[at].rx = Vec.new<u8>()
+    l.fresh.push(conn)
+}
+
+/// Ends a WebSocket connection, once it has what still waits for it.
+pub fn SocketLoop.end(mut l: SocketLoop, conn: u64, code: u16) {
+    let .Some(at) = l.find(conn) else { return }
+    if l.slots[at].stage != .Talks { return }
+    l.queue(at, encode_ws_out(.Close { code }).view_of())
+    l.slots[at].stage = .Ends
+    l.slots[at].until_ns = l.now_ns + HTTP_TIMEOUT_MS * 1_000_000u64
+}
+
+/// Lets go of the ones that are late with their request or gone without a word.
+priv fn SocketLoop.sweep(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
+    l.sweep_ns = l.now_ns + SWEEP_NS
+    for at in 0u64..l.slots.len() {
+        if l.slots[at].id == 0u64 { continue }
+        if l.slots[at].stage != .Talks {
+            if l.now_ns >= l.slots[at].until_ns { l.drop(at) }
+            continue
+        }
+        let silent = l.now_ns.saturating_sub(l.slots[at].heard_ns)
+        if silent >= LOST_NS {
+            l.drop(at)
+        } else if silent >= SILENT_NS && !l.slots[at].pinged {
+            l.slots[at].pinged = true
+            let ping = ws_write_frame(.Ping, b"", false, [0u8, 0u8, 0u8, 0u8])
+            l.queue(at, ping.view_of())
+        }
+    }
+}
+
+/// Ends every connection at once and lets go of the port.
+pub fn SocketLoop.close(mut l: SocketLoop) needs { std.sys.Net, std.sys.Poll } {
+    l.flush()
+    for at in 0u64..l.slots.len() { l.drop(at) }
+    if l.listener >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut l.poller, l.listener)
+        close_raw_fd(l.listener)
+        l.listener = -1i32
+    }
+    let _ = try std.sys.Poll.close(mut l.poller)
+}
