@@ -218,7 +218,10 @@ fn DesktopEffects.precompile(
     // #if pe-atmosphere
     if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
         fx.atmosphere.prepare(mut k, painter, picture, sim, 0.0f32, true)?
-        fx.atmosphere.active = false
+        fx.atmosphere.clear_frame_flags()
+    }
+    if picture.air.prewarm_storm || picture.now.weather.z > 0.0f32 || picture.air.weather.snow > 0.0f32 || picture.air.weather.lightning > 0.0f32 {
+        fx.atmosphere.precompile_storm(mut k, painter)?
     }
     // #endif pe-atmosphere
     // #if pe-ocean
@@ -275,11 +278,16 @@ fn DesktopEffects.prepare(
     e.active = false
     // #if pe-atmosphere
     let restart_atmo = !e.atmosphere.active
-    e.atmosphere.active = false
+    e.atmosphere.clear_frame_flags()
     if plugins is .Some(set) && desktop_visible_atmosphere(set) is .Some(sim) {
         e.atmosphere.prepare(mut k, painter, picture, sim, alpha, restart_atmo)?
-        if e.atmosphere.active { e.active = true }
     }
+    if painter.render_toggles().weather_surface {
+        e.atmosphere.prepare_weather_surface(mut k, painter, picture, restart_atmo)?
+    } else if e.atmosphere.has_weather_surface() {
+        e.atmosphere.release_weather_surface(mut k)
+    }
+    if e.atmosphere.active { e.active = true }
     // #endif pe-atmosphere
     // #if pe-ocean
     let restart_water = !e.ocean.active
@@ -512,6 +520,9 @@ fn DesktopEffects.draw_stage(
     e.resolve_sky_for_stage(mut stage, a.weather.current(), a.water_y, sky_eye, sky_sec, true)
     // #endif pe-atmosphere
     e.prepare(mut k, stage.painter, stage.picture, plugins, alpha, stage.options.binding, project)?
+    // #if pe-atmosphere
+    stage.painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
     // #if pe-deformer
     e.prepare_deformers(mut k, mut stage)?
     // #endif pe-deformer
@@ -551,6 +562,9 @@ fn DesktopEffects.draw_picture(
     project: Option<view world.Project> = .None,
 ) -> Result<gpu.Fence, str> {
     e.prepare(mut k, painter, picture, plugins, alpha, 134217728u64, project)?
+    // #if pe-atmosphere
+    painter.set_plugin_needs_mapped_lamp_shadows(e.atmosphere.uses_storm())
+    // #endif pe-atmosphere
     if !e.active { return painter.next(mut k, picture, onset) }
     let sent = painter.next_with_stages(mut k, picture, onset.with_overlay(false),
         { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>

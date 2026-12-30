@@ -197,7 +197,7 @@ pub struct Painter {
     layers: Vec<LayerPrograms> = []
     /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
     pub scene: Vec<SceneModels>
-    /// Complete pass wiring (plugin frame, storm, screen programs, skin, hair, morphs, lamps, decals, haze, path tracer)
+    /// Complete pass wiring (plugin frame, screen programs, skin, hair, morphs, lamps, decals, haze, display override)
     pub extras: PainterExtras
     /// When true, `Finish.record` presents directly to swapchain view `0` in its configured format
     /// (`Bgra8Unorm` SDR or `Rgba16Float` extended-range HDR), avoiding 8-bit clamping.
@@ -731,9 +731,6 @@ pub fn Painter.over(
     if signals.scatter { extras.skin.precompile(mut k.dev, frame, canvas.depth)? }
     extras.clear.precompile(mut k, screen)?
     extras.clear.ensure_scene(mut k)?
-    if p.air.wants_storm_programs(p.now) {
-        extras.storm.programs = .Some(StormPrograms.new(mut k.dev, extras.plugin_layout)?)
-    }
     extras.screen.programs = move installed
     let out = Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
@@ -1141,24 +1138,12 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
         ]
     }
 
-    // Stage 0 / SpineSlot.PreCompute: plugin compute + W10-G3 Hair XPBD/DSM + weather + nanite tessellation + storm clouds
+    // Stage 0 / SpineSlot.PreCompute: plugin compute + W10-G3 Hair XPBD/DSM + nanite tessellation
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
     on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !secondary && !how.unseen && !p.tiles_only {
         t.record_w10_hair_precompute(mut k, mut e, p)?
-        t.record_w13_weather_surface(mut k, mut e, p, fresh)?
         t.record_w13_nanite_tessellation(mut k, mut e, p)?
-    }
-    if !secondary && t.extras.storm.active {
-        if t.extras.storm.programs is .Some(sp) {
-            let taken_st = std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None)
-            if taken_st is .Some(st) {
-                st.record_clouds(mut e, sp, t.extras.plugin_group)
-                t.extras.storm.storm = .Some(move st)
-                t.extras.last_passes.push("storm clouds")
-                t.journal.add(.Plugin(GRAPH_STORM, .PreCompute))
-            }
-        }
     }
     // Stage 1: VertexDeform (cloth/hair/deformer compute plugins — writes SKIN_REPLACED banks once per picture)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
@@ -1302,11 +1287,10 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     if !ext_lighting_handled && !secondary && !ids {
         t.record_w10_restir_gi_pt(mut k, mut e, p, fresh)?
     }
-    // W13 Live World-Surface Shading Composites (RVT + VT decals, Interactive Weather Puddles/Ripples,
-    // and Nanite 2.0 Reverse-Z Resolve) run directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
+    // W13 Live World-Surface Shading Composites (RVT + VT decals and Nanite 2.0 Reverse-Z Resolve)
+    // run directly onto `canvas.color` + `canvas.depth` right after opaque lighting!
     if !secondary && !ids && !how.unseen && !p.tiles_only {
         t.record_w13_rvt(mut k, mut e, p)?
-        t.record_w13_weather_surface_composite(mut k, mut e, p)?
         t.record_w13_nanite_composite(mut k, mut e)?
     }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
@@ -1420,19 +1404,8 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
     e.end_render_pass()
 
-    let comp_img = match t.extras.storm.composed_img { .Some(pair) => pair.0, .None => t.canvas.composed_image }
-    // Stage 4: SkyAndAtmosphere (storm clouds/sky resolve + atmosphere plugins)
-    if !secondary && t.extras.storm.active {
-        if t.extras.storm.programs is .Some(sp) {
-            if t.extras.storm.storm is .Some(st) {
-                if t.extras.storm.composed_img is .Some(pair) {
-                    st.record_sky(mut e, sp, t.extras.plugin_group, pair)
-                    t.extras.last_passes.push("storm sky")
-                    t.journal.add(.Plugin(GRAPH_STORM, .SkyAndAtmosphere))
-                }
-            }
-        }
-    }
+    let comp_img = t.canvas.composed_image
+    // Stage 4: SkyAndAtmosphere (atmosphere / storm / interactive weather-surface plugins)
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.SkyAndAtmosphere.ordinal()
     on_stage(.SkyAndAtmosphere, t.make_stage_ctx(.SkyAndAtmosphere, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
@@ -1441,17 +1414,6 @@ pub fn Painter.draw_deformed_ext<E: pe_plugin.RenderExtensions>(
     on_stage(.Water, t.make_stage_ctx(.Water, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
     // Stage 6: Translucent (storm rain/snow/lightning drops + translucent plugins)
-    if !secondary && t.extras.storm.active {
-        if t.extras.storm.programs is .Some(sp) {
-            if t.extras.storm.storm is .Some(st) {
-                if t.extras.storm.composed_img is .Some(pair) {
-                    st.record_drops(mut e, sp, t.extras.plugin_group, pair, t.canvas.motion)
-                    t.extras.last_passes.push("storm drops")
-                    t.journal.add(.Plugin(GRAPH_STORM, .Translucent))
-                }
-            }
-        }
-    }
     t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Translucent.ordinal()
     on_stage(.Translucent, t.make_stage_ctx(.Translucent, comp_img, t.canvas.composed, t.drawn, turn), mut e, mut k.dev)
 
@@ -1674,7 +1636,7 @@ pub fn should_skip_mapped_lamp_shadows(t: Painter, p: Picture) -> bool {
     let has_water = p.now.weather.w > -5.0f32 || p.now.lake.w > 0.5f32
     let has_see_through = (!t.scene.is_empty() && t.scene[0u64].shows_clear())
         || any_clear(p.models.placed.view_of())
-    let has_vol_or_plugin = t.extras.storm.active
+    let has_vol_or_plugin = t.extras.plugin_needs_mapped_lamp_shadows
         || !t.gas.is_empty()
         || !t.particles.is_empty()
     !has_water && !has_see_through && !has_vol_or_plugin
@@ -1990,15 +1952,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         t.target_plan is .None && t.seats.screens.is_empty() &&
         t.canvas.history[0].id != t.canvas.composed_own.id
     let next_canvas = Canvas.new(mut k, t.signals, width, height, shown, true, !keep)?
-    if t.extras.storm.composed_img is .Some((old_img, old_view)) {
-        let pair = k.seen(.Rest, "composed for storm", pe_gpu_abi.ImageDesc {
-            width, height, format: HDR, usage: DRAWN | gpu.TEX_COPY_SRC
-        }, pe_gpu_abi.VIEW_2D)?
-        k.let_go([old_view.lease])
-        k.release(.Rest, old_img)
-        t.extras.storm.composed_img = .Some(pair)
-        next_canvas.composed = pair.1
-    }
 
     if keep { next_canvas.take_resolves(mut t.canvas) }
     let sv = signal_views(t.signals, next_canvas, t.blank)
@@ -2116,15 +2069,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
                 .Some((sl, bg))
             }
             .None => .None
-        }
-    }
-    if t.extras.storm.programs is .Some(sp) {
-        if std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None) is .Some(st_in) {
-            let st = move st_in
-            st.resize(mut k, sp, StormView { width, height, depth: t.canvas.depth }) catch {
-                e => { t.extras.storm.storm = .Some(move st); old_canvas.leave(mut k); fail e }
-            }
-            t.extras.storm.storm = .Some(move st)
         }
     }
 
@@ -3136,10 +3080,6 @@ pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
         let sp = move sp_in
         sp.give_back(mut k)
     }
-    if std.mem.replace(mut t.extras.storm.composed_img, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>.None) is .Some((img, v)) {
-        k.let_go([v.lease])
-        k.release(.Rest, img)
-    }
     while !t.aloft.is_empty() {
         if (try t.aloft.pop()) is .Ok(al) { al.leave(mut k) } else { break }
     }
@@ -3413,7 +3353,7 @@ priv fn er238_test_conditions(rain: f32) -> Conditions {
     }
 }
 
-test "er238: Painter.over precompiles skin, refractive blur, both temporal variants, LayerPrograms, storm, and clouds" {
+test "er238: Painter.over precompiles skin, refractive blur, both temporal variants, LayerPrograms, and clouds" {
     let env = world.Environment.default()
     env.clouds = 0.0f32
     env.rain = 0.5f32
@@ -3440,9 +3380,7 @@ test "er238: Painter.over precompiles skin, refractive blur, both temporal varia
     assert t.layers.len() == 1u64
     // 4. CloudPrograms precompiled from authored atmosphere.clouds even when initial coverage is 0.
     assert t.air.cloud_programs is .Some(_)
-    // 5. StormPrograms precompiled when weather/storm is active.
-    assert t.extras.storm.programs is .Some(_)
-    // 6. Both temporal scale variants precompiled and swapping scale on resize compiles zero pipelines.
+    // 5. Both temporal scale variants precompiled and swapping scale on resize compiles zero pipelines.
     assert t.temporal_variants[0u64].id != t.temporal_variants[1u64].id
     assert t.together.0.id == t.temporal_variants[0u64].id
     k.sent(1u64)
@@ -3457,7 +3395,7 @@ test "er238: Painter.over precompiles skin, refractive blur, both temporal varia
     assert t.together.0.id == t.temporal_variants[0u64].id
     assert count_pipeline_ops(k.dev) == before
 
-    // 7. When signals.scatter is false and weather/clouds are disabled, neither SkinLight nor StormPrograms nor CloudPrograms compile.
+    // 6. When signals.scatter is false and clouds are disabled, neither SkinLight nor CloudPrograms compile.
     let quiet = world.Environment.default()
     quiet.clouds = 0.0f32
     quiet.rain = 0.0f32
@@ -3470,7 +3408,6 @@ test "er238: Painter.over precompiles skin, refractive blur, both temporal varia
     let t2 = Painter.new(mut k2, pq, PainterOptions { skin: false })?
     assert !t2.signals.scatter && t2.extras.skin.pass is .None
     assert t2.air.cloud_programs is .None
-    assert t2.extras.storm.programs is .None
     assert t2.layers.len() == 1u64 && t2.extras.clear.blur is .Some(_)
 }
 
@@ -3930,12 +3867,12 @@ test "W12D-5: MegaLights skips mapped lamp shadows on dry opaque scenes and pres
         assert k.dev.complete_fence(fd) && k.dev.leases.live_count() == 0u64
     }
 
-    // 4. Storm plugin active (`t.extras.storm.active == true`): preserved!
+    // 4. External volumetric/translucent plugin active (`plugin_needs_mapped_lamp_shadows == true`): preserved!
     {
         let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
         let p = w12c1_test_picture(64u32, 32u32, true)?
         let t = Painter.new(mut k, p, PainterOptions { smooth: .Off, mega_lights: true, toggles: tog })?
-        t.extras.storm.active = true
+        t.set_plugin_needs_mapped_lamp_shadows(true)
         assert !should_skip_mapped_lamp_shadows(t, p)
         t.leave(mut k)
         let fd = k.submit(pe_gpu_abi.CommandEncoder.new())?

@@ -10,7 +10,6 @@
 /// - See-through pieces with BOTH built-in & custom game materials (`MaterialPass.Blend` / `BlendUnlit`,
 ///   `SceneMaterials.look_through`, refractive mip blur copies)
 /// - Shadow-casting smoke / soft shadows (`haze_shadow.blood` + `MaterialPass.Haze` + `take_clouds`)
-/// - Local storm clouds, rain/snow/lightning (`storm_passes.blood`)
 /// - Custom whole-picture screen programs (`screen_programs.blood`: `with_graph_surfaces`,
 ///   `write_graph_targets`, `ScreenPrograms.record`)
 /// - Portable `interface.Atlas` UI overlay hook (`ui_pass.blood`: `encode_ui_atlas_overlay`)
@@ -145,15 +144,6 @@ pub struct PainterHaze {
     pub last_active: bool = false
 }
 
-/// Local storm cloud, rain, snow, whirl & lightning pass state attached to `Painter`.
-pub struct PainterStorm {
-    pub programs: Option<StormPrograms> = .None
-    pub storm: Option<Storm> = .None
-    pub active: bool = false
-    /// Copy-source HDR composed target allocated lazily when Storm is enabled.
-    pub composed_img: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)> = .None
-}
-
 /// Custom whole-picture screen program state attached to `Painter`.
 pub struct PainterScreen {
     pub programs: Option<ScreenPrograms> = .None
@@ -193,7 +183,9 @@ pub struct PainterExtras {
     pub morphs: PainterMorphs
     clear: PainterClear
     pub haze: PainterHaze
-    pub storm: PainterStorm
+    /// Generic O(1)-dormant flag set by host render plugins (e.g. storm/volumetrics) that sample
+    /// mapped local lamp shadows under MegaLights (`false` by default; 0 allocs).
+    pub plugin_needs_mapped_lamp_shadows: bool = false
     pub screen: PainterScreen
     pub ui: PainterUi
     pub display_override: PainterDisplayOverride
@@ -202,7 +194,6 @@ pub struct PainterExtras {
     pub spine: LiveFrameSpine
     pub w10: PainterW10Stages
     pub rvt: Option<RvtStage> = .None
-    pub weather_surface: Option<WeatherSurfaceStage> = .None
     pub sss_profiles: Option<SssProfileStage> = .None
     pub eye_photoreal: Option<EyePhotorealStage> = .None
     pub fft_bloom: Option<FftBloomStage> = .None
@@ -259,7 +250,6 @@ fn PainterExtras.new(
         morphs: PainterMorphs {}
         clear: PainterClear {}
         haze: PainterHaze {}
-        storm: PainterStorm {}
         screen: PainterScreen.new()
         ui: PainterUi {}
         display_override: PainterDisplayOverride {}
@@ -306,6 +296,36 @@ pub fn Painter.plugin_frame_layout(t: Painter) -> pe_gpu_abi.BindGroupLayout { t
 
 /// Live `@group(0)` bind group updated automatically whenever sky, cloud/haze shadow, or lamp atlas changes.
 pub fn Painter.plugin_frame_group(t: Painter) -> pe_gpu_abi.BindGroup { t.extras.plugin_group }
+
+/// Narrow read-only accessors to live core targets for external `RenderPlugin` hosts (O(1), 0 allocs).
+pub fn Painter.depth_view(t: Painter) -> pe_gpu_abi.ImageView { t.canvas.depth }
+pub fn Painter.color_view(t: Painter) -> pe_gpu_abi.ImageView { t.canvas.color }
+pub fn Painter.composed_image(t: Painter) -> pe_gpu_abi.Image { t.canvas.composed_image }
+pub fn Painter.motion_view(t: Painter) -> pe_gpu_abi.ImageView { t.canvas.motion }
+
+/// Declares whether an active external render plugin samples `@group(0)` mapped local lamp shadows.
+pub fn Painter.set_plugin_needs_mapped_lamp_shadows(mut t: Painter, needs_shadows: bool) {
+    t.extras.plugin_needs_mapped_lamp_shadows = needs_shadows
+}
+
+/// Appends up to `limit` visible scene actor `(tag, x, z)` world coordinates into `out` for
+/// opt-in ground-interaction plugins (O(1) dormant: never called by core `Painter.draw`).
+pub fn Painter.collect_visible_actor_xz(t: view Painter, mut out: Vec<(u32, f32, f32)>, limit: u64) {
+    if t.scene.is_empty() || limit == 0u64 { return }
+    let sm: view SceneModels = t.scene[0u64]
+    let added = 0u64
+    for gi in 0u64..sm.lists.groups.len() {
+        let actors: view Vec<SceneActor> = sm.lists.groups[gi].actors
+        for ai in 0u64..actors.len() {
+            if added >= limit { return }
+            let a: view SceneActor = actors[ai]
+            if a.visible {
+                out.push((a.tag, a.last_parent.w_axis.x, a.last_parent.w_axis.z))
+                added += 1u64
+            }
+        }
+    }
+}
 
 /// Rebinds `@group(0)` `PluginFrame` after any resource it references was replaced.
 fn Painter.rebind_plugin_frame(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
@@ -1514,61 +1534,7 @@ fn Painter.record_haze(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder, f: Fram
 }
 
 // ---------------------------------------------------------------------------
-// 11. Storm (`storm_passes.blood`)
-// ---------------------------------------------------------------------------
-
-/// Precompiles the 10 `StormPrograms` shaders & pipelines during scene open without
-/// allocating runtime storm buffers or replacing `canvas.composed` until storm is active (ER-238).
-pub fn Painter.precompile_storm(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
-    if t.extras.storm.programs is .None {
-        t.extras.storm.programs = .Some(StormPrograms.new(mut k.dev, t.extras.plugin_layout)?)
-    }
-}
-
-/// Allocates `StormPrograms` (all 10 real WGSL storm shaders), `Storm` resources, and a copyable
-/// HDR composed target (`DRAWN | TEX_COPY_SRC`), rebinding downstream resolve & screen passes.
-pub fn Painter.enable_storm(mut t: Painter, mut k: Keeper, widest: u32) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    t.precompile_storm(mut k)?
-    if t.extras.storm.storm is .None {
-        t.extras.storm.storm = .Some(Storm.new(mut k, widest)?)
-    }
-    if t.extras.storm.composed_img is .None {
-        let pair = k.seen(.Rest, "composed for storm", pe_gpu_abi.ImageDesc {
-            width: t.drawn[0u64], height: t.drawn[1u64], format: HDR, usage: DRAWN | gpu.TEX_COPY_SRC
-        }, pe_gpu_abi.VIEW_2D)?
-        t.extras.storm.composed_img = .Some(pair)
-        t.canvas.composed = pair.1
-        t.rebind_composed_consumers(mut k)?
-    }
-}
-
-/// Uploads storm rows & travel arrays from `AtmosphereState` for the next `Painter.draw`,
-/// lazily enabling storm pipelines/resources if not yet created.
-pub fn Painter.prepare_storm(
-    mut t: Painter,
-    mut k: Keeper,
-    rows: [[f32; 4]],
-    travel: [[f32; 4]],
-    counts: StormCounts,
-    reset: bool,
-) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    t.enable_storm(mut k, 8192u32)?
-    let .Some(programs) = t.extras.storm.programs else { return }
-    let taken = std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None)
-    let .Some(storm) = taken else { return }
-    let seen = StormView { width: t.drawn[0u64], height: t.drawn[1u64], depth: t.canvas.depth }
-    storm.prepare(mut k, programs, seen, rows, travel, counts, reset) catch {
-        e => { t.extras.storm.storm = .Some(move storm); fail e }
-    }
-    t.extras.storm.storm = .Some(move storm)
-    t.extras.storm.active = true
-}
-
-/// Marks the storm dormant for subsequent frames (keeps allocated resources warm).
-pub fn Painter.clear_storm(mut t: Painter) { t.extras.storm.active = false }
-
-// ---------------------------------------------------------------------------
-// 12. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
+// 11. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
 // ---------------------------------------------------------------------------
 
 /// Installs a project's `world.ScreenGraph` onto `Painter`:
@@ -1732,6 +1698,10 @@ pub fn Painter.frame_buffer(t: Painter) -> pe_gpu_abi.Buffer { t.frame }
 pub fn Painter.frame_count(t: Painter) -> u32 { t.count }
 pub fn Painter.scene_reads(t: Painter) -> [pe_gpu_abi.BindGroupEntry] from { t } { t.reads.view_of() }
 pub fn Painter.signals_config(t: Painter) -> Signals { t.signals }
+/// Minimal empty `Picture` (no scenery, no models) for plugin/stage tests.
+pub fn Picture.empty(lens: Lens, move sky: SkyLight, now: Conditions) -> Picture {
+    Picture { lens, sky: move sky, now, scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL }
+}
 pub fn Painter.drawn_size(t: Painter) -> [u32; 2] { t.drawn }
 pub fn Painter.shown_size(t: Painter) -> [u32; 2] { t.shown }
 pub fn Painter.composed_view(t: Painter) -> pe_gpu_abi.ImageView { t.canvas.composed }
@@ -2014,7 +1984,6 @@ pub fn Painter.set_render_toggles(mut t: Painter, mut k: Keeper, toggles: Render
     if !toggles.hdr10_display { t.extras.w10.release_hdr10(mut k) }
     if !toggles.cross_vendor_upscale { t.extras.w10.release_cross_upscaler(mut k) }
     if !toggles.rvt { t.extras.release_rvt(mut k) }
-    if !toggles.weather_surface { t.extras.release_weather_surface(mut k) }
     if !toggles.sss_profiles { t.extras.release_sss_profiles(mut k) }
     if !toggles.fft_bloom { t.extras.release_fft_bloom(mut k) }
     if !toggles.eye_photoreal { t.extras.release_eye_photoreal(mut k) }
@@ -4490,14 +4459,6 @@ pub struct PainterW13State {
     pub last_rvt_used: bool = false
     pub last_rvt_baked_pages: u32 = 0u32
 
-    // Interactive Weather Surface
-    pub weather_config: WeatherSurfaceConfig = WeatherSurfaceConfig {}
-    pub weather_pending_impulses: Vec<WeatherImpulseGpu> = []
-    pub weather_pending_footprints: Vec<FootprintStampGpu> = []
-    pub weather_prev_time: Option<f32> = .None
-    pub weather_actor_pos: Vec<(u32, f32, f32)> = []
-    pub last_weather_surface_used: bool = false
-
     // Separable Burley SSS Profiles
     pub sss_config: SssStageConfig = SssStageConfig { depth_falloff_mm: 24.0f32, depth_discontinuity_mm: 80.0f32, normal_power: 2.0f32 }
     pub sss_catalog: Option<SssProfileCatalog> = .None
@@ -4618,16 +4579,6 @@ fn PainterExtras.release_rvt(mut ex: PainterExtras, mut k: Keeper) {
     ex.w13.last_rvt_baked_pages = 0u32
 }
 
-fn PainterExtras.release_weather_surface(mut ex: PainterExtras, mut k: Keeper) {
-    if std.mem.replace(mut ex.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
-        let st = move st_in
-        st.give_back(mut k)
-    }
-    ex.w13.weather_prev_time = .None
-    ex.w13.weather_actor_pos.clear()
-    ex.w13.last_weather_surface_used = false
-}
-
 fn PainterExtras.release_sss_profiles(mut ex: PainterExtras, mut k: Keeper) {
     if std.mem.replace(mut ex.sss_profiles, Option<SssProfileStage>.None) is .Some(st_in) {
         let st = move st_in
@@ -4715,7 +4666,6 @@ fn PainterExtras.on_resize_w13(mut ex: PainterExtras, mut k: Keeper, resize_mask
 pub fn PainterExtras.give_back(mut ex: PainterExtras, mut k: Keeper) {
     ex.w10.give_back(mut k)
     ex.release_rvt(mut k)
-    ex.release_weather_surface(mut k)
     ex.release_sss_profiles(mut k)
     ex.release_eye_photoreal(mut k)
     ex.release_fft_bloom(mut k)
@@ -4730,7 +4680,6 @@ pub fn PainterExtras.leave(mut ex: PainterExtras, mut k: Keeper) {
 // --- W13 Public Telemetry & Configuration APIs on `Painter` ---
 
 pub fn Painter.has_rvt(t: Painter) -> bool { !(t.extras.rvt is .None) }
-pub fn Painter.has_weather_surface(t: Painter) -> bool { !(t.extras.weather_surface is .None) }
 pub fn Painter.has_sss_profiles(t: Painter) -> bool { !(t.extras.sss_profiles is .None) || !(t.extras.w13.sss_helper is .None) }
 pub fn Painter.has_fft_bloom(t: Painter) -> bool { !(t.extras.fft_bloom is .None) }
 pub fn Painter.has_eye_photoreal(t: Painter) -> bool { !(t.extras.eye_photoreal is .None) || !(t.extras.w13.eye_target is .None) }
@@ -4749,14 +4698,13 @@ pub fn Painter.nrc_enabled(t: Painter) -> bool {
 }
 pub fn Painter.has_neural_radiance_cache(t: Painter) -> bool { t.nrc_enabled() }
 pub fn Painter.has_w13_resources(t: Painter) -> bool {
-    t.has_rvt() || t.has_weather_surface() || t.has_sss_profiles()
+    t.has_rvt() || t.has_sss_profiles()
         || t.has_fft_bloom() || t.has_eye_photoreal()
         || t.has_nanite_tessellation() || t.nrc_enabled()
 }
 
 pub fn Painter.has_frame_pass(t: Painter, pass: FramePass) -> bool { t.journal.has(pass) }
 pub fn Painter.uses_rvt(t: Painter) -> bool { t.extras.w13.last_rvt_used }
-pub fn Painter.uses_weather_surface(t: Painter) -> bool { t.extras.w13.last_weather_surface_used }
 pub fn Painter.uses_sss_profiles(t: Painter) -> bool { t.extras.w13.last_sss_profiles_used }
 pub fn Painter.uses_fft_bloom(t: Painter) -> bool { t.extras.w13.last_fft_bloom_used }
 pub fn Painter.uses_eye_photoreal(t: Painter) -> bool { t.extras.w13.last_eye_photoreal_used }
@@ -4767,9 +4715,6 @@ pub fn Painter.uses_nanite_tessellation(t: Painter) -> bool {
 
 pub fn Painter.rvt_stats(t: Painter) -> Option<RvtStats> {
     match t.extras.rvt { .Some(st) => .Some(st.stats()), .None => .None }
-}
-pub fn Painter.weather_surface_stats(t: Painter) -> Option<WeatherSurfaceStats> {
-    match t.extras.weather_surface { .Some(st) => .Some(st.stats()), .None => .None }
 }
 pub fn Painter.sss_profile_dispatches(t: Painter) -> u64 {
     match t.extras.sss_profiles { .Some(st) => st.dispatches, .None => 0u64 }
@@ -4807,19 +4752,6 @@ pub fn Painter.ingest_rvt_feedback_bytes(mut t: Painter, feedback_bytes: [u8]) -
         t.extras.rvt = .Some(move st)
     }
     out
-}
-
-pub fn Painter.set_weather_surface_config(mut t: Painter, mut k: Keeper, cfg: WeatherSurfaceConfig) {
-    t.extras.w13.weather_config = cfg.clamped()
-    t.extras.release_weather_surface(mut k)
-}
-pub fn Painter.push_weather_impulse(mut t: Painter, impulse: WeatherImpulseGpu) {
-    // Always queue on `PainterW13State` so impulses pushed before the first `draw()` are never dropped!
-    t.extras.w13.weather_pending_impulses.push(impulse)
-}
-pub fn Painter.push_weather_footprint(mut t: Painter, fp: FootprintStampGpu) {
-    // Always queue on `PainterW13State` so footprints pushed before the first `draw()` are never dropped!
-    t.extras.w13.weather_pending_footprints.push(fp)
 }
 
 pub fn Painter.set_sss_config(mut t: Painter, cfg: SssStageConfig) {
@@ -5263,150 +5195,6 @@ fn Painter.record_w13_rvt(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.Comma
     let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
     let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
     t.extras.spine.record_executed(.PreCompute, "rvt_virtual_texture", "toggle", "rvt", true, delta, disp, draws)
-}
-
-/// W13-3 Interactive Weather Surface: Lazily creates `WeatherSurfaceStage`, drains pre-draw queued
-/// impulses/footprints + moving actors, and runs `step_and_compose` every frame driven by `p.now.weather`.
-fn Painter.record_w13_weather_surface(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, fresh: bool,
-) fails { KeepError, pe_gpu_abi.AbiError } {
-    if !t.extras.toggles.weather_surface {
-        t.extras.w13.last_weather_surface_used = false
-        t.extras.spine.record_skipped(.PreCompute, "weather_surface_sim", "toggle_off", "toggle", "weather_surface", false)
-        return
-    }
-    let before_leases = k.dev.leases.live_count().to_i64()
-    let before_disp = e.stream.compute_dispatches
-    let before_draws = e.stream.draw_calls
-    let rain = pe_math.f32_clamp(p.now.weather.z, 0.0f32, 1.0f32)
-    if t.extras.weather_surface is .None {
-        let made = WeatherSurfaceStage.create(mut k, t.extras.w13.weather_config)?
-        // When a scene opens in active rain (`game.json` `rain > 0`), seed natural initial soaked wetness & puddles!
-        if rain > 0.05f32 {
-            made.wetness_level = pe_math.f32_clamp(rain * 0.45f32, 0.0f32, 0.85f32)
-            made.puddle_fill = pe_math.f32_clamp(rain * 0.42f32, 0.0f32, 0.85f32)
-        }
-        t.extras.weather_surface = .Some(move made)
-    }
-    let dt_sec = match t.extras.w13.weather_prev_time {
-        .Some(prev_t) => {
-            let d = p.lens.seconds - prev_t
-            if d > 1.0e-4f32 && d <= 0.1f32 { d } else { WEATHER_DEFAULT_DT_SEC }
-        }
-        .None => WEATHER_DEFAULT_DT_SEC
-    }
-    t.extras.w13.weather_prev_time = .Some(p.lens.seconds)
-
-    // Detect moving placed models / scene actors and emit boot footprints + wet splashes automatically.
-    let auto_fps = Vec.new<FootprintStampGpu>()
-    let auto_imps = Vec.new<WeatherImpulseGpu>()
-    let next_pos = Vec.new<(u32, f32, f32)>()
-    let record_actor = |tag: u32, ax: f32, az: f32| {
-        next_pos.push((tag, ax, az))
-        for pi in 0u64..t.extras.w13.weather_actor_pos.len() {
-            let (ptag, px, pz) = t.extras.w13.weather_actor_pos[pi]
-            if ptag == tag {
-                let dx = ax - px
-                let dz = az - pz
-                let dist2 = dx * dx + dz * dz
-                if dist2 >= 0.0025f32 && dist2 <= 64.0f32 && auto_fps.len() < 16u64 {
-                    let inv_d = 1.0f32 / std.f32.sqrt(dist2)
-                    let hx = ax - dx * inv_d * 0.12f32
-                    let hz = az - dz * inv_d * 0.12f32
-                    let tx = ax + dx * inv_d * 0.12f32
-                    let tz = az + dz * inv_d * 0.12f32
-                    let mat_k = if rain > 0.2f32 { WEATHER_FOOTPRINT_MUD } else { WEATHER_FOOTPRINT_SNOW }
-                    auto_fps.push(FootprintStampGpu.boot(hx, hz, tx, tz, 0.14f32, 0.08f32, 0.02f32, 0.08f32, mat_k))
-                    if rain > 0.05f32 && auto_imps.len() < 16u64 {
-                        auto_imps.push(WeatherImpulseGpu.splash(ax, az, 0.25f32, 0.65f32))
-                    }
-                }
-                break
-            }
-        }
-    }
-    let placed: view Vec<Placed> = p.models.placed
-    let pl_lim = std.num.min(placed.len(), 64u64)
-    for i in 0u64..pl_lim {
-        let one = placed[i]
-        record_actor(one.tag, one.place.w_axis.x, one.place.w_axis.z)
-    }
-    if !t.scene.is_empty() {
-        let sm: view SceneModels = t.scene[0u64]
-        for gi in 0u64..sm.lists.groups.len() {
-            let actors: view Vec<SceneActor> = sm.lists.groups[gi].actors
-            let alim = std.num.min(actors.len(), 64u64)
-            for ai in 0u64..alim {
-                let a: view SceneActor = actors[ai]
-                if a.visible {
-                    record_actor(a.tag, a.last_parent.w_axis.x, a.last_parent.w_axis.z)
-                }
-            }
-        }
-    }
-    t.extras.w13.weather_actor_pos = move next_pos
-
-    if std.mem.replace(mut t.extras.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
-        let st = move st_in
-        if !t.extras.w13.weather_pending_footprints.is_empty() {
-            st.push_footprints(t.extras.w13.weather_pending_footprints.view_of())
-            t.extras.w13.weather_pending_footprints.clear()
-        }
-        if !t.extras.w13.weather_pending_impulses.is_empty() {
-            st.push_impulses(t.extras.w13.weather_pending_impulses.view_of())
-            t.extras.w13.weather_pending_impulses.clear()
-        }
-        if !auto_fps.is_empty() { st.push_footprints(auto_fps.view_of()) }
-        if !auto_imps.is_empty() { st.push_impulses(auto_imps.view_of()) }
-        let step_p = WeatherStepParams {
-            focus_x: p.lens.eye.x
-            focus_z: p.lens.eye.z
-            dt_sec
-            rain_intensity: rain
-            reset: fresh && st.frame_index == 0u32
-        }
-        let r = try st.step_and_compose(mut k, mut e, step_p, .None)
-        t.extras.weather_surface = .Some(move st)
-        if r is .Err(err) { fail err }
-    }
-    t.extras.w13.last_weather_surface_used = true
-    t.extras.last_passes.push("weather surface")
-    let delta = k.dev.leases.live_count().to_i64() - before_leases
-    let disp = std.u32.saturating_sub(e.stream.compute_dispatches, before_disp)
-    let draws = std.u32.saturating_sub(e.stream.draw_calls, before_draws)
-    t.extras.spine.record_executed(.PreCompute, "weather_surface_sim", "toggle", "weather_surface", true, delta, disp, draws)
-}
-
-/// W13-3 Interactive Weather Surface Live Composite: shades puddles, porous wetness darkening,
-/// ripple-perturbed sky/sun reflections, and footprint troughs directly onto `t.canvas.color`!
-fn Painter.record_w13_weather_surface_composite(
-    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture,
-) fails { KeepError, pe_gpu_abi.AbiError } {
-    if !t.extras.toggles.weather_surface || !t.extras.w13.last_weather_surface_used { return }
-    let cur_lens = Lens { width: std.num.max(t.drawn[0u64], 1u32), height: std.num.max(t.drawn[1u64], 1u32), ..p.lens }
-    let sight = cur_lens.sight()
-    let amb_luma = pe_math.f32_max(
-        0.2126f32 * p.sky.ambient.x + 0.7152f32 * p.sky.ambient.y + 0.0722f32 * p.sky.ambient.z,
-        0.04f32,
-    ) * pe_math.f32_max(p.sky.ambient_gain, 0.1f32)
-    let sky_scale = pe_math.f32_clamp(0.45f32 + p.sky.sun.w * 0.25f32, 0.35f32, 2.2f32)
-    let comp_u = WeatherCompositeParamsGpu.make(
-        sight.inverse, cur_lens.eye, sky_scale, p.sky.sun.truncate(), p.sky.sun.w, amb_luma,
-    )
-    if std.mem.replace(mut t.extras.weather_surface, Option<WeatherSurfaceStage>.None) is .Some(st_in) {
-        let st = move st_in
-        let k_err: Option<KeepError> = .None
-        let a_err: Option<pe_gpu_abi.AbiError> = .None
-        st.encode_live_composite(mut k, mut e, comp_u, t.canvas.depth, t.canvas.color) catch {
-            KeepError.Full { label, wanted, left } => { k_err = .Some(KeepError.Full { label, wanted, left }) }
-            KeepError.Format { label, format } => { k_err = .Some(KeepError.Format { label, format }) }
-            err => { a_err = .Some(err) }
-        }
-        t.extras.weather_surface = .Some(move st)
-        if k_err is .Some(err) { fail err }
-        if a_err is .Some(err) { fail err }
-    }
-    t.extras.last_passes.push("weather surface composite")
 }
 
 priv fn w13_nanite_scene_digest(t: view Painter, p: Picture) -> u64 {

@@ -18,7 +18,7 @@
 ///     combines terrain micro-basin height depression + water pooling inside footprint troughs +
 ///     rain accumulation + analytical central-difference ripple normals `(dh/dx, dh/dz)` -> ready for
 ///     direct `Painter` roughness/albedo darkening and `RtTranslucency` puddle reflections!
-namespace pe_render
+namespace pe_atmosphere
 
 // ---------------------------------------------------------------------------
 // 1. Constants & Flags (Byte-Locked to Inline WGSL)
@@ -42,6 +42,9 @@ pub const WEATHER_FOOTPRINT_SNOW: u32            = 0u32
 pub const WEATHER_FOOTPRINT_MUD: u32             = 1u32
 pub const WEATHER_FOOTPRINT_SAND: u32            = 2u32
 pub const WEATHER_DEFAULT_DT_SEC: f32            = 0.016666668f32
+
+priv fn f32x4(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, w]) }
+priv fn u32x4(x: u32, y: u32, z: u32, w: u32) -> simd<u32, 4> { std.simd.u32x4.from_array([x, y, z, w]) }
 
 priv fn weather_clamp_pow2(val: u32, lo: u32, hi: u32) -> u32 {
     let clamped = std.num.clamp(val, lo, hi)
@@ -236,7 +239,7 @@ pub struct WeatherPbrProbeOutGpu {
 @derive(abi.C, abi.Wgsl)
 pub struct WeatherCompositeParamsGpu {
     /// Inverse view-projection matrix (`Sight.inverse`) unprojecting Reverse-Z scene depth into world space.
-    pub inv_view_proj: Mat4Gpu
+    pub inv_view_proj: pe_render.Mat4Gpu
     /// `(cam_x, cam_y, cam_z, sky_luma_scale)`
     pub cam_pos_sky: simd<f32, 4>
     /// `(sun_dir.x * sun_int, sun_dir.y * sun_int, sun_dir.z * sun_int, ambient_luma)`
@@ -258,7 +261,7 @@ pub fn WeatherCompositeParamsGpu.make(
     }
     let si = pe_math.f32_max(sun_intensity, 0.0f32)
     WeatherCompositeParamsGpu {
-        inv_view_proj: Mat4Gpu.from_mat4(inv_view_proj)
+        inv_view_proj: pe_render.Mat4Gpu.from_mat4(inv_view_proj)
         cam_pos_sky: f32x4(cam_pos.x, cam_pos.y, cam_pos.z, pe_math.f32_max(sky_luma_scale, 0.25f32))
         sun_rad_amb: f32x4(sd.x * si, sd.y * si, sd.z * si, pe_math.f32_max(ambient_luma, 0.02f32))
     }
@@ -1067,9 +1070,9 @@ priv fn weather_zero_uniforms(cfg: WeatherSurfaceConfig) -> WeatherUniformsGpu {
 /// Allocates all ping-pong ripple (`RG16FLOAT`), persistent footprint (`R16FLOAT`), and
 /// puddle/wetness (`RGBA8UNORM`) textures, fixed-capacity impulse/footprint buffers, and pipelines.
 pub fn WeatherSurfaceStage.create(
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     raw_cfg: WeatherSurfaceConfig,
-) -> WeatherSurfaceStage fails { KeepError, pe_gpu_abi.AbiError } {
+) -> WeatherSurfaceStage fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     let cfg = raw_cfg.clamped()
     let res = cfg.grid_res
 
@@ -1136,43 +1139,43 @@ pub fn WeatherSurfaceStage.create(
 
     // Pre-allocate ping-pong bind groups (0 per-frame bind group allocations!)
     let ripple_bg_0 = k.dev.create_bind_group(ripple_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, rip_view_0),
-        whole(2u32, impulses_buf),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, rip_view_0),
+        pe_render.whole(2u32, impulses_buf),
     ])?
     let ripple_bg_1 = k.dev.create_bind_group(ripple_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, rip_view_1),
-        whole(2u32, impulses_buf),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, rip_view_1),
+        pe_render.whole(2u32, impulses_buf),
     ])?
 
     let fp_bg_0 = k.dev.create_bind_group(footprint_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, fp_view_0),
-        whole(2u32, footprints_buf),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, fp_view_0),
+        pe_render.whole(2u32, footprints_buf),
     ])?
     let fp_bg_1 = k.dev.create_bind_group(footprint_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, fp_view_1),
-        whole(2u32, footprints_buf),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, fp_view_1),
+        pe_render.whole(2u32, footprints_buf),
     ])?
 
     let comp_bg_0 = k.dev.create_bind_group(compose_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, rip_view_0),
-        view(2u32, fp_view_0),
-        view(3u32, puddle_view),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, rip_view_0),
+        pe_render.view(2u32, fp_view_0),
+        pe_render.view(3u32, puddle_view),
     ])?
     let comp_bg_1 = k.dev.create_bind_group(compose_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-        whole(0u32, uniforms_buf),
-        view(1u32, rip_view_1),
-        view(2u32, fp_view_1),
-        view(3u32, puddle_view),
+        pe_render.whole(0u32, uniforms_buf),
+        pe_render.view(1u32, rip_view_1),
+        pe_render.view(2u32, fp_view_1),
+        pe_render.view(3u32, puddle_view),
     ])?
 
-    let rip_bytes = image_bytes(ripple_desc) ?? 0u64
-    let fp_bytes = image_bytes(fp_desc) ?? 0u64
-    let pud_bytes = image_bytes(puddle_desc) ?? 0u64
+    let rip_bytes = pe_render.image_bytes(ripple_desc) ?? 0u64
+    let fp_bytes = pe_render.image_bytes(fp_desc) ?? 0u64
+    let pud_bytes = pe_render.image_bytes(puddle_desc) ?? 0u64
     let total_gpu_bytes = rip_bytes * 2u64 + fp_bytes * 2u64 + pud_bytes
         + uniforms_buf.size + impulses_buf.size + footprints_buf.size + probe_in_buf.size
 
@@ -1234,14 +1237,15 @@ pub fn WeatherSurfaceStage.current_footprint_view(s: view WeatherSurfaceStage) -
     s.footprint_view[s.ping.to_u64()]
 }
 
-/// Advances the clipmap-centered toroidal interactive weather simulator by one GPU frame:
+/// Advances the clipmap-centered toroidal interactive weather simulator by one GPU frame
+/// directly against `pe_gpu_abi.GpuDevice` (callable from `RenderPlugin.encode` / `.PreCompute`):
 ///   1. Recenter toroidal world-texel origin around `(params.focus_x, params.focus_z)` (0 blur!).
 ///   2. Upload pending impulses & footprints and integrate rain/wetness/puddle accumulation.
 ///   3. Encode Pass 1 (`weather_ripple_step` -> `RG16FLOAT`), Pass 2 (`weather_footprint_step` -> `R16FLOAT`),
 ///      and Pass 3 (`weather_compose_puddles` -> `RGBA8UNORM`), flipping ping-pong slots.
-pub fn WeatherSurfaceStage.step_and_compose(
+pub fn WeatherSurfaceStage.step_and_compose_on_device(
     mut s: WeatherSurfaceStage,
-    mut k: Keeper,
+    mut d: pe_gpu_abi.GpuDevice,
     mut enc: pe_gpu_abi.CommandEncoder,
     params: WeatherStepParams,
     query_set_id: Option<u32> = .None,
@@ -1287,14 +1291,14 @@ pub fn WeatherSurfaceStage.step_and_compose(
     let imp_count = s.pending_impulses.len().to_u32()
     if imp_count > 0u32 {
         let ib = std.pod.slice_to_bytes<WeatherImpulseGpu>(s.pending_impulses.view_of())
-        k.dev.queue_write_buffer(s.impulses_buf, 0u32, ib.view_of())?
+        d.queue_write_buffer(s.impulses_buf, 0u32, ib.view_of())?
         s.total_impulses += imp_count.to_u64()
         s.pending_impulses.clear()
     }
     let fp_count = s.pending_footprints.len().to_u32()
     if fp_count > 0u32 {
         let fb = std.pod.slice_to_bytes<FootprintStampGpu>(s.pending_footprints.view_of())
-        k.dev.queue_write_buffer(s.footprints_buf, 0u32, fb.view_of())?
+        d.queue_write_buffer(s.footprints_buf, 0u32, fb.view_of())?
         s.total_footprints += fp_count.to_u64()
         s.pending_footprints.clear()
     }
@@ -1316,7 +1320,7 @@ pub fn WeatherSurfaceStage.step_and_compose(
         focus_flags: f32x4(params.focus_x, params.focus_z, flags.to_f32(), s.sim_time_sec)
     }
     let u_bytes = std.pod.to_bytes<WeatherUniformsGpu>(u)
-    k.dev.queue_write_buffer(s.uniforms_buf, 0u32, u_bytes.view_of())?
+    d.queue_write_buffer(s.uniforms_buf, 0u32, u_bytes.view_of())?
 
     let src_slot = s.ping.to_u64()
     let dst_slot = (1u32 - s.ping).to_u64()
@@ -1368,11 +1372,22 @@ pub fn WeatherSurfaceStage.step_and_compose(
     s.sim_time_sec += dt
 }
 
+/// Convenience `Keeper`-backed entry point for `WeatherSurfaceStage.step_and_compose_on_device`.
+pub fn WeatherSurfaceStage.step_and_compose(
+    mut s: WeatherSurfaceStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    params: WeatherStepParams,
+    query_set_id: Option<u32> = .None,
+) fails { pe_gpu_abi.AbiError } {
+    s.step_and_compose_on_device(mut k.dev, mut enc, params, query_set_id)?
+}
+
 /// Runs the real GPU `cs_weather_probe` compute shader executing `weather_sample_surface` +
 /// `weather_modulate_pbr` against the live puddle/wetness & footprint maps for up to 256 world probes.
 pub fn WeatherSurfaceStage.encode_pbr_probe(
     mut s: WeatherSurfaceStage,
-    mut k: Keeper,
+    mut k: pe_render.Keeper,
     mut enc: pe_gpu_abi.CommandEncoder,
     probes: [WeatherPbrProbeInGpu],
     out_buf: pe_gpu_abi.Buffer,
@@ -1392,12 +1407,12 @@ pub fn WeatherSurfaceStage.encode_pbr_probe(
     }
     if s.probe_bg[slot] is .None {
         s.probe_bg[slot] = .Some(k.dev.create_bind_group(s.probe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
-            whole(0u32, s.uniforms_buf),
-            view(1u32, s.puddle_view),
-            view(2u32, s.footprint_view[slot]),
-            sampler(3u32, s.repeat_sampler),
-            whole(4u32, s.probe_in_buf),
-            whole(5u32, out_buf),
+            pe_render.whole(0u32, s.uniforms_buf),
+            pe_render.view(1u32, s.puddle_view),
+            pe_render.view(2u32, s.footprint_view[slot]),
+            pe_render.sampler(3u32, s.repeat_sampler),
+            pe_render.whole(4u32, s.probe_in_buf),
+            pe_render.whole(5u32, out_buf),
         ])?)
     }
     if s.probe_bg[slot] is .Some(bg) {
@@ -1412,16 +1427,13 @@ pub fn WeatherSurfaceStage.encode_pbr_probe(
     }
 }
 
-/// Executes the live Weather Surface Puddle/Wetness/Ripple/Footprint Shading Pass directly
-/// onto `color_view` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`, hardware TBDR blend preserving `color_view.a`)!
-pub fn WeatherSurfaceStage.encode_live_composite(
+/// Lazily initializes the live composite uniform buffer and render pipeline via `Keeper`
+/// during `prepare` so `.SkyAndAtmosphere` encoding compiles 0 pipelines mid-pass.
+pub fn WeatherSurfaceStage.ensure_live_composite(
     mut s: WeatherSurfaceStage,
-    mut k: Keeper,
-    mut enc: pe_gpu_abi.CommandEncoder,
+    mut k: pe_render.Keeper,
     comp_u: WeatherCompositeParamsGpu,
-    depth_view: pe_gpu_abi.ImageView,
-    color_view: pe_gpu_abi.ImageView,
-) fails { KeepError, pe_gpu_abi.AbiError } {
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
     if s.released { return }
     if s.live_comp_pipe is .None {
         let ubytes = std.pod.to_bytes<WeatherCompositeParamsGpu>(comp_u)
@@ -1443,28 +1455,65 @@ pub fn WeatherSurfaceStage.encode_live_composite(
         s.live_comp_mod = .Some(cmod)
         s.live_comp_pipe = .Some(cpipe)
     }
+}
+
+/// Executes the live Weather Surface Puddle/Wetness/Ripple/Footprint Shading Pass directly
+/// against `pe_gpu_abi.GpuDevice` onto `color_view` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`, TBDR blend).
+pub fn WeatherSurfaceStage.encode_live_composite_on_device(
+    mut s: WeatherSurfaceStage,
+    mut d: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    comp_u: WeatherCompositeParamsGpu,
+    depth_view: pe_gpu_abi.ImageView,
+    color_view: pe_gpu_abi.ImageView,
+) fails { pe_gpu_abi.AbiError } {
+    if s.released { return }
+    if s.live_comp_pipe is .None {
+        let ubytes = std.pod.to_bytes<WeatherCompositeParamsGpu>(comp_u)
+        let ubuf = d.create_buffer("weather_live_comp_u", gpu.BufferDesc {
+            size: ubytes.len()
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        d.queue_write_buffer(ubuf, 0u32, ubytes.view_of())?
+        let cmod = d.create_shader_module("weather_live_comp_wgsl", weather_composite_wgsl())?
+        let blend = pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_SRC_ALPHA }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE }
+        }
+        let cpipe = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "weather_live_composite"
+            vertex: cmod
+            vertex_entry: "vs_weather_composite"
+            fragment: .Some(cmod)
+            fragment_entry: "fs_weather_composite"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(blend) }]
+        })?
+        s.live_comp_u_buf = .Some(ubuf)
+        s.live_comp_mod = .Some(cmod)
+        s.live_comp_pipe = .Some(cpipe)
+    }
     if s.live_comp_u_buf is .Some(ubuf) {
         let ubytes = std.pod.to_bytes<WeatherCompositeParamsGpu>(comp_u)
-        k.dev.queue_write_buffer(ubuf, 0u32, ubytes.view_of())?
+        d.queue_write_buffer(ubuf, 0u32, ubytes.view_of())?
     }
     let slot = s.ping.to_u64()
     if s.live_comp_depth_id != depth_view.id {
         for si in 0u64..2u64 {
             if std.mem.replace(mut s.live_comp_bg[si], Option<pe_gpu_abi.BindGroup>.None) is .Some(old_bg) {
-                k.let_go([old_bg.lease])
+                let _ = d.retire_resource(old_bg.lease)
             }
         }
         s.live_comp_depth_id = depth_view.id
     }
     if s.live_comp_pipe is .Some(cpipe) && s.live_comp_u_buf is .Some(ubuf) {
         if s.live_comp_bg[slot] is .None {
-            s.live_comp_bg[slot] = .Some(k.dev.create_bind_group(cpipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
-                whole(0u32, s.uniforms_buf),
-                whole(1u32, ubuf),
-                view(2u32, s.puddle_view),
-                view(3u32, s.footprint_view[slot]),
-                sampler(4u32, s.repeat_sampler),
-                view(5u32, depth_view),
+            s.live_comp_bg[slot] = .Some(d.create_bind_group(cpipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+                pe_render.whole(0u32, s.uniforms_buf),
+                pe_render.whole(1u32, ubuf),
+                pe_render.view(2u32, s.puddle_view),
+                pe_render.view(3u32, s.footprint_view[slot]),
+                pe_render.sampler(4u32, s.repeat_sampler),
+                pe_render.view(5u32, depth_view),
             ])?)
         }
         if s.live_comp_bg[slot] is .Some(bg) {
@@ -1486,6 +1535,20 @@ pub fn WeatherSurfaceStage.encode_live_composite(
     }
 }
 
+/// Executes the live Weather Surface Puddle/Wetness/Ripple/Footprint Shading Pass directly
+/// onto `color_view` (`FMT_RGBA16FLOAT`, `LOAD_KEEP`, hardware TBDR blend preserving `color_view.a`)!
+pub fn WeatherSurfaceStage.encode_live_composite(
+    mut s: WeatherSurfaceStage,
+    mut k: pe_render.Keeper,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    comp_u: WeatherCompositeParamsGpu,
+    depth_view: pe_gpu_abi.ImageView,
+    color_view: pe_gpu_abi.ImageView,
+) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    s.ensure_live_composite(mut k, comp_u)?
+    s.encode_live_composite_on_device(mut k.dev, mut enc, comp_u, depth_view, color_view)?
+}
+
 /// Returns the drop-in WGSL snippet (`WeatherUniforms`, `WeatherSurfaceSample`, `WeatherPbrMod`,
 /// `weather_sample_surface`, `weather_modulate_pbr`) ready for live `Painter` & `RtTranslucency` hookup!
 pub fn WeatherSurfaceStage.sample_wgsl() -> str {
@@ -1496,10 +1559,10 @@ pub fn WeatherSurfaceStage.sample_wgsl() -> str {
 /// starting at `base_binding` for direct `Painter` / `RtTranslucency` mounting.
 pub fn WeatherSurfaceStage.painter_entries(s: view WeatherSurfaceStage, base_binding: u32) -> [pe_gpu_abi.BindGroupEntry; 4] {
     [
-        whole(base_binding + 0u32, s.uniforms_buf),
-        view(base_binding + 1u32, s.puddle_view),
-        view(base_binding + 2u32, s.footprint_view[s.ping.to_u64()]),
-        sampler(base_binding + 3u32, s.repeat_sampler),
+        pe_render.whole(base_binding + 0u32, s.uniforms_buf),
+        pe_render.view(base_binding + 1u32, s.puddle_view),
+        pe_render.view(base_binding + 2u32, s.footprint_view[s.ping.to_u64()]),
+        pe_render.sampler(base_binding + 3u32, s.repeat_sampler),
     ]
 }
 
@@ -1520,8 +1583,8 @@ pub fn WeatherSurfaceStage.stats(s: view WeatherSurfaceStage) -> WeatherSurfaceS
 }
 
 /// Releases EVERY GPU buffer, texture, view, sampler, shader module, pipeline, and bind group
-/// with 0 leaked GPU leases (idempotent).
-pub fn WeatherSurfaceStage.give_back(mut s: WeatherSurfaceStage, mut k: Keeper) {
+/// with 0 leaked GPU leases via `Keeper` (idempotent).
+pub fn WeatherSurfaceStage.give_back(mut s: WeatherSurfaceStage, mut k: pe_render.Keeper) {
     if s.released { return }
     s.released = true
     k.release_buffer(.Rest, s.uniforms_buf)
@@ -1574,6 +1637,61 @@ pub fn WeatherSurfaceStage.give_back(mut s: WeatherSurfaceStage, mut k: Keeper) 
     k.let_go(leases.view_of())
 }
 
+/// Retires EVERY GPU buffer, texture, view, sampler, shader module, pipeline, and bind group
+/// directly on `pe_gpu_abi.GpuDevice` with 0 leaked GPU leases (idempotent).
+pub fn WeatherSurfaceStage.retire_all(mut s: WeatherSurfaceStage, mut d: pe_gpu_abi.GpuDevice) {
+    if s.released { return }
+    s.released = true
+    let leases = Vec.new<gpu.ResourceId>()
+    leases.push(s.uniforms_buf.lease)
+    leases.push(s.impulses_buf.lease)
+    leases.push(s.footprints_buf.lease)
+    leases.push(s.probe_in_buf.lease)
+    leases.push(s.ripple_view[0u64].lease)
+    leases.push(s.ripple_view[1u64].lease)
+    leases.push(s.ripple_img[0u64].lease)
+    leases.push(s.ripple_img[1u64].lease)
+    leases.push(s.footprint_view[0u64].lease)
+    leases.push(s.footprint_view[1u64].lease)
+    leases.push(s.footprint_img[0u64].lease)
+    leases.push(s.footprint_img[1u64].lease)
+    leases.push(s.puddle_view.lease)
+    leases.push(s.puddle_img.lease)
+    leases.push(s.repeat_sampler.lease)
+    leases.push(s.ripple_mod.lease)
+    leases.push(s.footprint_mod.lease)
+    leases.push(s.compose_mod.lease)
+    leases.push(s.probe_mod.lease)
+    leases.push(s.ripple_pipe.lease)
+    leases.push(s.footprint_pipe.lease)
+    leases.push(s.compose_pipe.lease)
+    leases.push(s.probe_pipe.lease)
+    leases.push(s.ripple_bg[0u64].lease)
+    leases.push(s.ripple_bg[1u64].lease)
+    leases.push(s.footprint_bg[0u64].lease)
+    leases.push(s.footprint_bg[1u64].lease)
+    leases.push(s.compose_bg[0u64].lease)
+    leases.push(s.compose_bg[1u64].lease)
+    for si in 0u64..2u64 {
+        if std.mem.replace(mut s.probe_bg[si], Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+            leases.push(bg.lease)
+        }
+        if std.mem.replace(mut s.live_comp_bg[si], Option<pe_gpu_abi.BindGroup>.None) is .Some(bg) {
+            leases.push(bg.lease)
+        }
+    }
+    if std.mem.replace(mut s.live_comp_pipe, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        leases.push(p.lease)
+    }
+    if std.mem.replace(mut s.live_comp_mod, Option<pe_gpu_abi.ShaderModule>.None) is .Some(m) {
+        leases.push(m.lease)
+    }
+    if std.mem.replace(mut s.live_comp_u_buf, Option<pe_gpu_abi.Buffer>.None) is .Some(b) {
+        leases.push(b.lease)
+    }
+    for i in 0u64..leases.len() { let _ = d.retire_resource(leases[i]) }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Pure-Venom Unit Tests (Wasm32-Clean, Zero FFI)
 // ---------------------------------------------------------------------------
@@ -1593,7 +1711,7 @@ test "W13-3 WeatherSurface: toroidal coordinate math across negative & multi-kil
 }
 
 test "W13-3 WeatherSurface: lifecycle, rain accumulation, painter_entries & 0 leaked GPU leases" {
-    let k = Keeper.new(512u32, 512u32, 128u64 << 20u64)
+    let k = pe_render.Keeper.new(512u32, 512u32, 128u64 << 20u64)
     assert k.dev.leases.live_count() == 0u64
     let stage = WeatherSurfaceStage.create(mut k, WeatherSurfaceConfig { grid_res: 128u32 })?
     let entries = stage.painter_entries(20u32)
