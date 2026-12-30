@@ -1278,7 +1278,7 @@ pub fn HwrtTlasManager.bind_deformed_blas_views(
 /// With no piece number on a BLAS, only a unique tag and size can
 /// identify a bank. An explicit view has priority over an automatic one.
 @budget(max_heap_allocs: 0)
-priv fn hwrt_skin_view(views: [pe_plugin.DeformedBlasView], tag: u32, count: u32) -> Option<pe_plugin.DeformedBlasView> {
+priv fn hwrt_skin_view(views: [pe_plugin.DeformedBlasView], tag: u32, count: u32, motion_buf_id: u32) -> Option<pe_plugin.DeformedBlasView> {
     let at = views.len()
     for i in 0u64..views.len() {
         if views[i].actor_tag != tag || views[i].vertex_count != count { continue }
@@ -1287,7 +1287,14 @@ priv fn hwrt_skin_view(views: [pe_plugin.DeformedBlasView], tag: u32, count: u32
     }
     if at == views.len() { return .None }
     let v = views[at]
-    if v.byte_stride < 12u32 || v.byte_stride % 4u32 != 0u32 || !v.buffer.usage.has(gpu.BUF_BLAS_INPUT) { return .None }
+    if v.byte_stride < 12u32 || v.byte_stride % 4u32 != 0u32 { return .None }
+    // Dawn's native acceleration builder consumes Storage | CopySrc
+    // (objects.cpp). It can share the current deformation bank even
+    // when the adapter lacks the separate shader ray-query feature.
+    // Unrelated buffers still need their explicit BLAS input usage.
+    if !v.buffer.usage.has(gpu.BUF_BLAS_INPUT) &&
+        (motion_buf_id == 0u32 || v.buffer.id != motion_buf_id ||
+         !v.buffer.usage.has(gpu.BUF_STORAGE) || !v.buffer.usage.has(gpu.BUF_COPY_SRC)) { return .None }
     if v.first_vertex.to_u64() + count.to_u64() > v.buffer.size / v.byte_stride.to_u64() { return .None }
     .Some(v)
 }
@@ -1308,13 +1315,13 @@ fn HwrtTlasManager.bind_frame_banks(
         let cid = mgr.skinned_characters[ci].custom_id
         let n = mgr.skinned_characters[ci].vertex_count
         if cid == 0u32 || n == 0u32 || !mgr.skinned_characters[ci].visible { continue }
-        let active = hwrt_skin_view(explicit, cid, n)
+        let active = hwrt_skin_view(explicit, cid, n, motion_buf_id)
         if active is .Some(given) && motion_buf_id != 0u32 && given.buffer.id == motion_buf_id {
             // An address in the rotating buffer is valid only for its frame.
-            active = hwrt_skin_view(current, cid, n)
+            active = hwrt_skin_view(current, cid, n, motion_buf_id)
         } else if active is .None {
             if mgr.skinned_characters[ci].external_deformed_vb is .Some(_) { continue }
-            active = hwrt_skin_view(current, cid, n)
+            active = hwrt_skin_view(current, cid, n, motion_buf_id)
         }
         let .Some(v) = active else { continue }
         let unique = true
