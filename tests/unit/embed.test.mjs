@@ -162,7 +162,8 @@ test('a match plays the ticks that were made ready behind its menu',async()=>{
     advance_live(){assert.fail('the interactive queue publishes')},queue_live:()=>3
   },{pe_cpu_async:()=>true})
   let sequence=0
-  const frame=menu=>worker.handle({op:'frame',sequence:++sequence,speed:1,elapsed:1/60,menu,
+  // The page stops the clock behind a menu.
+  const frame=menu=>worker.handle({op:'frame',sequence:++sequence,speed:menu?0:1,elapsed:1/60,menu,
     width:320,height:180,scale:1,camera:{fov:90},input:{}})
   await frame(true)
   await frame(true)
