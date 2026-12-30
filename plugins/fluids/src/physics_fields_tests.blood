@@ -1,0 +1,146 @@
+/// Cross-domain Unified Physics Field integration tests for `pe-fluids`.
+/// Verifies:
+/// 1. Strictly O(1) dormant fast path (`NoPhysicsFields` and disabled/empty `PhysicsFieldStore`)
+///    matches campfire & shallow-water digests bit-exact with `0` affected cells/parcels.
+/// 2. Live `world.Run.start_with` + `world.Physics.add_field` applies `Vortex` swirl,
+///    `RadialImpulse` explosion splash, `GravityOverride`, and `LinearDrag` deterministically.
+namespace pe_fluids
+
+priv fn fluids_pf(
+    id: u32,
+    shape: world.FieldShape,
+    falloff: world.FieldFalloff,
+    op: world.FieldOp,
+) -> world.PhysicsField {
+    world.PhysicsField {
+        id
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 4294967295u32
+        shape
+        falloff
+        op
+    }
+}
+
+priv fn make_shallow_basin_proj() -> world.Project needs { std.test.Asserts } {
+    let game_json = r#"{"schema":1,"id":"pf_basin","name":"PfBasin","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,8,12]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"pool","name":"pool","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"fluids.Domain":{"region":1,"solver":3,"size":[8,2,8],"resolution":[12,1,12],"initialVolume":12,"terrain":false}}}}
+    ]}"#
+    make_world_project(game_json, scene_json)
+}
+
+test "fluids_physics_fields_dormant_is_bit_exact" {
+    let game_json = "{\"schema\":1,\"id\":\"camp_pf\",\"name\":\"CampPf\",\"scene\":\"main\",\"seed\":41,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"fluids\":${PRESET_CAMPFIRE_JSON}}}"
+    let proj_a = make_world_project(game_json, EMPTY_SCENE)
+    let proj_b = make_world_project(game_json, EMPTY_SCENE)
+    let .Ok(run_a) = world.Run.start_with(proj_a, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj_b, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+
+    // Mount a disabled field on `run_b` -> `has_active_fields() == false` -> strictly O(1) dormant!
+    let off = fluids_pf(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 25.0f32, centripetal_accel: 5.0f32 },
+    )
+    off.enabled = false
+    assert run_b.state.play.physics.add_field(move off) is .Ok(())
+    assert !run_b.state.play.physics.has_active_fields()
+
+    assert run_a.step_n(15u32) is .Ok(_)
+    assert run_b.step_n(15u32) is .Ok(_)
+    let .Some(st_a) = run_a.plugins.fluids else { assert false; return }
+    let .Some(st_b) = run_b.plugins.fluids else { assert false; return }
+    std.test.assert_eq(
+        "dormant fluids digest matches campfire baseline bit-exact",
+        pe_plugin.PluginState.digest(st_b.fluids),
+        pe_plugin.PluginState.digest(st_a.fluids),
+    )
+
+    // Standalone `step_with_fields` with `NoPhysicsFields` returns 0 affected.
+    let fs = FluidsState.default()
+    let aff = fs.step_with_fields(1u32, .None, pe_plugin.NoPhysicsFields {})
+    std.test.assert_eq("NoPhysicsFields affected count", aff, 0u64)
+}
+
+test "fluids_physics_fields_vortex_explosion_drag_and_gravity_override" {
+    let .Ok(run_base) = world.Run.start_with(make_shallow_basin_proj(), "", world.StillModule.new(), OneFluids.new(), 17u32) else { assert false; return }
+    let .Ok(run_vortex) = world.Run.start_with(make_shallow_basin_proj(), "", world.StillModule.new(), OneFluids.new(), 17u32) else { assert false; return }
+    let .Ok(run_blast) = world.Run.start_with(make_shallow_basin_proj(), "", world.StillModule.new(), OneFluids.new(), 17u32) else { assert false; return }
+    let .Ok(run_drag) = world.Run.start_with(make_shallow_basin_proj(), "", world.StillModule.new(), OneFluids.new(), 17u32) else { assert false; return }
+
+    // 1. Vortex swirl on basin
+    assert run_vortex.state.play.physics.add_field(fluids_pf(
+        10u32,
+        world.FieldShape.Sphere { center: [0.0f32, 0.5f32, 0.0f32], radius: 6.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 18.0f32, centripetal_accel: 3.0f32 },
+    )) is .Ok(())
+
+    // 2. RadialImpulse explosion splash
+    assert run_blast.state.play.physics.add_field(fluids_pf(
+        11u32,
+        world.FieldShape.Sphere { center: [0.0f32, 0.2f32, 0.0f32], radius: 3.5f32 },
+        world.FieldFalloff.Linear,
+        world.FieldOp.RadialImpulse { magnitude: 4.0f32 },
+    )) is .Ok(())
+
+    // 3. Vortex + LinearDrag -> damped swirl kinetic energy
+    assert run_drag.state.play.physics.add_field(fluids_pf(
+        10u32,
+        world.FieldShape.Sphere { center: [0.0f32, 0.5f32, 0.0f32], radius: 6.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 18.0f32, centripetal_accel: 3.0f32 },
+    )) is .Ok(())
+    assert run_drag.state.play.physics.add_field(fluids_pf(
+        12u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.LinearDrag { coefficient: 15.0f32 },
+    )) is .Ok(())
+
+    assert run_base.step_n(12u32) is .Ok(_)
+    assert run_vortex.step_n(12u32) is .Ok(_)
+    assert run_blast.step_n(12u32) is .Ok(_)
+    assert run_drag.step_n(12u32) is .Ok(_)
+
+    let speed_sum = |run: world.Run<world.StillModule, OneFluids>| -> f32 {
+        let .Some(st) = run.plugins.fluids else { return 0.0f32 }
+        if st.fluids.regions.is_empty() { return 0.0f32 }
+        let reg = st.fluids.regions[0u64]
+        let sum: f32 = 0.0f32
+        for i in 0u64..reg.cells.len() {
+            let v = reg.cells[i].v
+            sum += std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+        }
+        sum
+    }
+
+    let ke_base = speed_sum(run_base)
+    let ke_vortex = speed_sum(run_vortex)
+    let ke_blast = speed_sum(run_blast)
+    let ke_drag = speed_sum(run_drag)
+
+    assert ke_vortex > ke_base + 5.0f32
+    assert ke_blast > ke_base + 5.0f32
+    assert ke_drag < ke_vortex * 0.75f32
+
+    // 4. GravityOverride on campfire gas solver shifts plume trajectory deterministically!
+    let camp_json = "{\"schema\":1,\"id\":\"camp_g\",\"name\":\"CampG\",\"scene\":\"main\",\"seed\":41,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"fluids\":${PRESET_CAMPFIRE_JSON}}}"
+    let .Ok(camp_base) = world.Run.start_with(make_world_project(camp_json, EMPTY_SCENE), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    let .Ok(camp_grav) = world.Run.start_with(make_world_project(camp_json, EMPTY_SCENE), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert camp_grav.state.play.physics.add_field(fluids_pf(
+        20u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.GravityOverride { gravity: [8.0f32, 4.0f32, 0.0f32] },
+    )) is .Ok(())
+    assert camp_base.step_n(10u32) is .Ok(_)
+    assert camp_grav.step_n(10u32) is .Ok(_)
+    let .Some(cb) = camp_base.plugins.fluids else { assert false; return }
+    let .Some(cg) = camp_grav.plugins.fluids else { assert false; return }
+    assert pe_plugin.PluginState.digest(cb.fluids) != pe_plugin.PluginState.digest(cg.fluids)
+}

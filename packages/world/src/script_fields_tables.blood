@@ -1,0 +1,790 @@
+/// Ergonomic, strictly O(1)-dormant gameplay script APIs for DataTables, CurveTables, and
+/// Unified Physics Fields on `world.Arcade`, `world.Run`, and live `pe.Frame` scripts.
+///
+/// Design invariants (`AGENTS.md`):
+/// - `@deterministic`, `caps: []`, zero `std.Unsafe`, zero FFI.
+/// - Strictly O(1) dormant: `0` allocations and immediate return when `a.data_tables is .None`
+///   or `a.physics.fields is .None`.
+/// - Live `pe.Frame` read queries flow through `f.scene(...)` (`"dataTable"`, `"curveTable"`,
+///   `"physicsField"`); transactional mutations flow through `"__pe.physics_field.*"` directives
+///   intercepted in `Arcade.consume_script_runtime_directives` BEFORE `PrePhysics` & `physics.step_at`,
+///   so a script-spawned explosion/vortex affects rigid bodies, destruction, cloth, fluids, and VFX
+///   on the exact same tick!
+namespace world
+
+// ============================================================================
+// 1. Direct Typed `Arcade` DataTable, CurveTable & PhysicsField APIs
+// ============================================================================
+
+/// Looks up `(table, row, col)` across mounted `CompositeDataTable`s first, then `DataTable`s.
+/// Strictly O(1) `.None` when `a.data_tables is .None`.
+@deterministic
+pub fn Arcade.data_table_cell(a: Arcade, table: str, row: str, col: str) -> Option<CellValue> {
+    let .Some(dt) = a.data_tables else { return .None }
+    let reg = dt.view()
+    if reg.composites.get_view(table) is .Some(cp_cow) {
+        let cp = cp_cow.view()
+        return cp.get_cell(row, col)
+    }
+    if reg.data_tables.get_view(table) is .Some(tb_cow) {
+        let tb = tb_cow.view()
+        return tb.get_cell(row, col)
+    }
+    .None
+}
+
+/// Typed `f64` lookup on `table[row][col]` (also accepts integer cells promoted to `f64`).
+/// Strictly O(1) `.None` when dormant.
+@deterministic
+pub fn Arcade.data_table_f64(a: Arcade, table: str, row: str, col: str) -> Option<f64> {
+    match a.data_table_cell(table, row, col) {
+        .Some(.Float(v)) => .Some(v)
+        .Some(.Int(n)) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+/// Typed `i64` lookup on `table[row][col]`. Strictly O(1) `.None` when dormant.
+@deterministic
+pub fn Arcade.data_table_i64(a: Arcade, table: str, row: str, col: str) -> Option<i64> {
+    match a.data_table_cell(table, row, col) {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+}
+
+/// Typed `str` lookup on `table[row][col]` (`Text`, `Tag`, or `AssetRef`). Strictly O(1) `.None` when dormant.
+@deterministic
+pub fn Arcade.data_table_str(a: Arcade, table: str, row: str, col: str) -> Option<str> {
+    match a.data_table_cell(table, row, col) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+/// Typed `bool` lookup on `table[row][col]`. Strictly O(1) `.None` when dormant.
+@deterministic
+pub fn Arcade.data_table_bool(a: Arcade, table: str, row: str, col: str) -> Option<bool> {
+    match a.data_table_cell(table, row, col) {
+        .Some(v) => v.as_bool()
+        .None => .None
+    }
+}
+
+/// Typed `[f64; 3]` lookup on `table[row][col]`. Strictly O(1) `.None` when dormant.
+@deterministic
+pub fn Arcade.data_table_vec3(a: Arcade, table: str, row: str, col: str) -> Option<[f64; 3]> {
+    match a.data_table_cell(table, row, col) {
+        .Some(v) => v.as_vec3()
+        .None => .None
+    }
+}
+
+/// Adds a deterministic `PhysicsField` to `a.physics` (lazily allocating the CoW store).
+pub fn Arcade.add_physics_field(mut a: Arcade, move field: PhysicsField) -> Result<(), str> {
+    a.physics.add_field(move field)
+}
+
+/// Inserts or replaces a `PhysicsField` by `id` on `a.physics`.
+pub fn Arcade.upsert_physics_field(mut a: Arcade, move field: PhysicsField) -> Result<(), str> {
+    a.physics.upsert_field(move field)
+}
+
+/// Removes `PhysicsField` `id` from `a.physics` (restoring `.None` dormancy when empty).
+pub fn Arcade.remove_physics_field(mut a: Arcade, id: u32) -> bool {
+    a.physics.remove_field(id)
+}
+
+/// Enables or disables `PhysicsField` `id` on `a.physics`.
+pub fn Arcade.set_physics_field_enabled(mut a: Arcade, id: u32, enabled: bool) -> bool {
+    a.physics.set_field_enabled(id, enabled)
+}
+
+/// Clears all physics fields from `a.physics` and restores `.None` dormancy.
+pub fn Arcade.clear_physics_fields(mut a: Arcade) {
+    a.physics.clear_fields()
+}
+
+/// Evaluates all active physics fields on `a.physics` at `pos` (strictly O(1) zero sample when dormant).
+@deterministic
+pub fn Arcade.eval_physics_field(
+    a: Arcade,
+    pos: [f32; 3],
+    vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    layer_mask: u32 = 4294967295u32,
+) -> pe_plugin.FieldEvalSample {
+    a.physics.eval_fields_at(pos, vel, layer_mask)
+}
+
+// ============================================================================
+// 2. Direct Typed `Run<M, P>` Delegators
+// ============================================================================
+
+@deterministic
+pub fn Run.data_table_f64<M, P>(r: Run<M, P>, table: str, row: str, col: str) -> Option<f64> {
+    r.state.play.data_table_f64(table, row, col)
+}
+
+@deterministic
+pub fn Run.data_table_i64<M, P>(r: Run<M, P>, table: str, row: str, col: str) -> Option<i64> {
+    r.state.play.data_table_i64(table, row, col)
+}
+
+@deterministic
+pub fn Run.data_table_str<M, P>(r: Run<M, P>, table: str, row: str, col: str) -> Option<str> {
+    r.state.play.data_table_str(table, row, col)
+}
+
+@deterministic
+pub fn Run.data_table_bool<M, P>(r: Run<M, P>, table: str, row: str, col: str) -> Option<bool> {
+    r.state.play.data_table_bool(table, row, col)
+}
+
+@deterministic
+pub fn Run.data_table_vec3<M, P>(r: Run<M, P>, table: str, row: str, col: str) -> Option<[f64; 3]> {
+    r.state.play.data_table_vec3(table, row, col)
+}
+
+@deterministic
+pub fn Run.curve_eval<M, P>(r: Run<M, P>, table: str, curve: str, x: f64) -> Option<f64> {
+    r.state.play.curve_eval(table, curve, x)
+}
+
+@deterministic
+pub fn Run.curve_eval_derivative<M, P>(r: Run<M, P>, table: str, curve: str, x: f64) -> Option<f64> {
+    r.state.play.curve_eval_derivative(table, curve, x)
+}
+
+@deterministic
+pub fn Run.mount_data_table<M, P>(mut r: Run<M, P>, move name: str, move table: DataTable) -> u64 {
+    r.state.play.mount_data_table(move name, move table)
+}
+
+@deterministic
+pub fn Run.mount_composite_data_table<M, P>(mut r: Run<M, P>, move name: str, move composite: CompositeDataTable) -> u64 {
+    r.state.play.mount_composite_data_table(move name, move composite)
+}
+
+@deterministic
+pub fn Run.mount_curve_table<M, P>(mut r: Run<M, P>, move name: str, move table: CurveTable) -> u64 {
+    r.state.play.mount_curve_table(move name, move table)
+}
+
+pub fn Run.add_physics_field<M, P>(mut r: Run<M, P>, move field: PhysicsField) -> Result<(), str> {
+    r.state.play.add_physics_field(move field)
+}
+
+pub fn Run.upsert_physics_field<M, P>(mut r: Run<M, P>, move field: PhysicsField) -> Result<(), str> {
+    r.state.play.upsert_physics_field(move field)
+}
+
+pub fn Run.remove_physics_field<M, P>(mut r: Run<M, P>, id: u32) -> bool {
+    r.state.play.remove_physics_field(id)
+}
+
+@deterministic
+pub fn Run.eval_physics_field<M, P>(
+    r: Run<M, P>,
+    pos: [f32; 3],
+    vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    layer_mask: u32 = 4294967295u32,
+) -> pe_plugin.FieldEvalSample {
+    r.state.play.eval_physics_field(pos, vel, layer_mask)
+}
+
+// ============================================================================
+// 3. `PhysicsField` Script JSON Codec (All 6 Shapes, 4 Falloffs, 13 Ops)
+// ============================================================================
+
+priv fn sft_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(jv) => jv.as_str()
+        .None => .None
+    }
+}
+
+priv fn sft_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+priv fn sft_u32(v: std.json.Value, key: str, fallback: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(jv) => match jv.as_u64() {
+            .Some(n) if n <= 4294967295u64 => n.to_u32()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn sft_f32(v: std.json.Value, key: str, fallback: f32) -> f32 {
+    match v.get_view(key) {
+        .Some(jv) => match jv.as_f64() {
+            .Some(x) if std.f64.is_finite(x) => x.to_f32()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn sft_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(jv) => match jv.as_f64() {
+            .Some(x) if std.f64.is_finite(x) => .Some(x)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn sft_f32_3(v: std.json.Value, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    match v.get_view(key) {
+        .Some(.List { items }) if items.len() >= 3u64 => [
+            match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[0u64] },
+            match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[1u64] },
+            match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[2u64] },
+        ]
+        _ => fallback
+    }
+}
+
+priv fn sft_f32_4(v: std.json.Value, key: str, fallback: [f32; 4]) -> [f32; 4] {
+    match v.get_view(key) {
+        .Some(.List { items }) if items.len() >= 4u64 => [
+            match items[0u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[0u64] },
+            match items[1u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[1u64] },
+            match items[2u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[2u64] },
+            match items[3u64].as_f64() { .Some(n) if std.f64.is_finite(n) => n.to_f32(), _ => fallback[3u64] },
+        ]
+        _ => fallback
+    }
+}
+
+/// Encodes `f` into canonical compact JSON understood by `__pe.physics_field.{add,upsert}`.
+@deterministic
+pub fn PhysicsField.to_script_json(f: PhysicsField) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"id\":"); jb.push_u64(f.id.to_u64())
+    jb.push_raw(",\"enabled\":"); jb.push_bool(f.enabled)
+    if f.lifetime_ticks is .Some(lt) {
+        jb.push_raw(",\"lifetimeTicks\":"); jb.push_u64(lt.to_u64())
+    }
+    jb.push_raw(",\"layerMask\":"); jb.push_u64(f.layer_mask.to_u64())
+    jb.push_raw(",\"shape\":")
+    match f.shape {
+        .Sphere { center, radius } => {
+            jb.push_raw("{\"type\":\"sphere\",\"center\":"); jb.push_f32_3(center)
+            jb.push_raw(",\"radius\":"); jb.push_f32(radius); jb.push_byte(125u8)
+        }
+        .OrientedBox { center, half_extents, rotation } => {
+            jb.push_raw("{\"type\":\"orientedBox\",\"center\":"); jb.push_f32_3(center)
+            jb.push_raw(",\"halfExtents\":"); jb.push_f32_3(half_extents)
+            jb.push_raw(",\"rotation\":"); jb.push_f32_4(rotation); jb.push_byte(125u8)
+        }
+        .Cylinder { center, axis, radius, half_height } => {
+            jb.push_raw("{\"type\":\"cylinder\",\"center\":"); jb.push_f32_3(center)
+            jb.push_raw(",\"axis\":"); jb.push_f32_3(axis)
+            jb.push_raw(",\"radius\":"); jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":"); jb.push_f32(half_height); jb.push_byte(125u8)
+        }
+        .Cone { apex, axis, length, cos_half_angle } => {
+            jb.push_raw("{\"type\":\"cone\",\"apex\":"); jb.push_f32_3(apex)
+            jb.push_raw(",\"axis\":"); jb.push_f32_3(axis)
+            jb.push_raw(",\"length\":"); jb.push_f32(length)
+            jb.push_raw(",\"cosHalfAngle\":"); jb.push_f32(cos_half_angle); jb.push_byte(125u8)
+        }
+        .HalfSpace { point, normal } => {
+            jb.push_raw("{\"type\":\"halfSpace\",\"point\":"); jb.push_f32_3(point)
+            jb.push_raw(",\"normal\":"); jb.push_f32_3(normal); jb.push_byte(125u8)
+        }
+        .Global => jb.push_raw("{\"type\":\"global\"}")
+    }
+    jb.push_raw(",\"falloff\":")
+    match f.falloff {
+        .Constant => jb.push_raw("{\"type\":\"constant\"}")
+        .Linear => jb.push_raw("{\"type\":\"linear\"}")
+        .Quadratic => jb.push_raw("{\"type\":\"quadratic\"}")
+        .InverseSquare { min_dist } => {
+            jb.push_raw("{\"type\":\"inverseSquare\",\"minDist\":"); jb.push_f32(min_dist); jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw(",\"op\":")
+    match f.op {
+        .RadialForce { magnitude } => {
+            jb.push_raw("{\"type\":\"radialForce\",\"magnitude\":"); jb.push_f32(magnitude); jb.push_byte(125u8)
+        }
+        .RadialImpulse { magnitude } => {
+            jb.push_raw("{\"type\":\"radialImpulse\",\"magnitude\":"); jb.push_f32(magnitude); jb.push_byte(125u8)
+        }
+        .DirectionalForce { force } => {
+            jb.push_raw("{\"type\":\"directionalForce\",\"force\":"); jb.push_f32_3(force); jb.push_byte(125u8)
+        }
+        .DirectionalImpulse { impulse } => {
+            jb.push_raw("{\"type\":\"directionalImpulse\",\"impulse\":"); jb.push_f32_3(impulse); jb.push_byte(125u8)
+        }
+        .Vortex { axis, tangential_accel, centripetal_accel } => {
+            jb.push_raw("{\"type\":\"vortex\",\"axis\":"); jb.push_f32_3(axis)
+            jb.push_raw(",\"tangentialAccel\":"); jb.push_f32(tangential_accel)
+            jb.push_raw(",\"centripetalAccel\":"); jb.push_f32(centripetal_accel); jb.push_byte(125u8)
+        }
+        .Strain { amount } => {
+            jb.push_raw("{\"type\":\"strain\",\"amount\":"); jb.push_f32(amount); jb.push_byte(125u8)
+        }
+        .Sleep => jb.push_raw("{\"type\":\"sleep\"}")
+        .Wake => jb.push_raw("{\"type\":\"wake\"}")
+        .Anchor => jb.push_raw("{\"type\":\"anchor\"}")
+        .Disable => jb.push_raw("{\"type\":\"disable\"}")
+        .Enable => jb.push_raw("{\"type\":\"enable\"}")
+        .LinearDrag { coefficient } => {
+            jb.push_raw("{\"type\":\"linearDrag\",\"coefficient\":"); jb.push_f32(coefficient); jb.push_byte(125u8)
+        }
+        .GravityOverride { gravity } => {
+            jb.push_raw("{\"type\":\"gravityOverride\",\"gravity\":"); jb.push_f32_3(gravity); jb.push_byte(125u8)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Parses a `PhysicsField` from script JSON (`shape`, `falloff`, `op`).
+pub fn physics_field_from_script_json(v: std.json.Value) -> Result<PhysicsField, str> {
+    let id = sft_u32(v, "id", 0u32)
+    let enabled = sft_bool(v, "enabled", true)
+    let lifetime_ticks: Option<u32> = match v.get_view("lifetimeTicks") {
+        .Some(lv) => match lv.as_u64() {
+            .Some(n) if n <= 4294967295u64 => .Some(n.to_u32())
+            _ => .None
+        }
+        .None => .None
+    }
+    let layer_mask = sft_u32(v, "layerMask", 4294967295u32)
+
+    let shape: FieldShape = match v.get_view("shape") {
+        .Some(sv) => {
+            let st = sft_str(sv, "type") ?? "global"
+            if st == "sphere" {
+                .Sphere { center: sft_f32_3(sv, "center", [0.0f32, 0.0f32, 0.0f32]), radius: sft_f32(sv, "radius", 1.0f32) }
+            } else if st == "orientedBox" || st == "box" {
+                .OrientedBox {
+                    center: sft_f32_3(sv, "center", [0.0f32, 0.0f32, 0.0f32])
+                    half_extents: sft_f32_3(sv, "halfExtents", [1.0f32, 1.0f32, 1.0f32])
+                    rotation: sft_f32_4(sv, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                }
+            } else if st == "cylinder" {
+                .Cylinder {
+                    center: sft_f32_3(sv, "center", [0.0f32, 0.0f32, 0.0f32])
+                    axis: sft_f32_3(sv, "axis", [0.0f32, 1.0f32, 0.0f32])
+                    radius: sft_f32(sv, "radius", 1.0f32)
+                    half_height: sft_f32(sv, "halfHeight", 1.0f32)
+                }
+            } else if st == "cone" {
+                .Cone {
+                    apex: sft_f32_3(sv, "apex", [0.0f32, 0.0f32, 0.0f32])
+                    axis: sft_f32_3(sv, "axis", [0.0f32, 1.0f32, 0.0f32])
+                    length: sft_f32(sv, "length", 1.0f32)
+                    cos_half_angle: sft_f32(sv, "cosHalfAngle", 0.5f32)
+                }
+            } else if st == "halfSpace" {
+                .HalfSpace {
+                    point: sft_f32_3(sv, "point", [0.0f32, 0.0f32, 0.0f32])
+                    normal: sft_f32_3(sv, "normal", [0.0f32, 1.0f32, 0.0f32])
+                }
+            } else if st == "global" {
+                .Global
+            } else {
+                return .Err("physicsField: unknown shape type '${st}'")
+            }
+        }
+        .None => .Global
+    }
+
+    let falloff: FieldFalloff = match v.get_view("falloff") {
+        .Some(fv) => {
+            if fv.as_str() is .Some(fs) {
+                if fs == "linear" { .Linear }
+                else if fs == "quadratic" { .Quadratic }
+                else { .Constant }
+            } else {
+                let ft = sft_str(fv, "type") ?? "constant"
+                if ft == "linear" { .Linear }
+                else if ft == "quadratic" { .Quadratic }
+                else if ft == "inverseSquare" { .InverseSquare { min_dist: sft_f32(fv, "minDist", 1.0f32) } }
+                else if ft == "constant" { .Constant }
+                else { return .Err("physicsField: unknown falloff type '${ft}'") }
+            }
+        }
+        .None => .Constant
+    }
+
+    let .Some(ov) = v.get_view("op") else { return .Err("physicsField: missing op object") }
+    let ot = sft_str(ov, "type") ?? ""
+    let op: FieldOp = if ot == "radialForce" {
+        .RadialForce { magnitude: sft_f32(ov, "magnitude", 0.0f32) }
+    } else if ot == "radialImpulse" {
+        .RadialImpulse { magnitude: sft_f32(ov, "magnitude", 0.0f32) }
+    } else if ot == "directionalForce" {
+        .DirectionalForce { force: sft_f32_3(ov, "force", [0.0f32, 0.0f32, 0.0f32]) }
+    } else if ot == "directionalImpulse" {
+        .DirectionalImpulse { impulse: sft_f32_3(ov, "impulse", [0.0f32, 0.0f32, 0.0f32]) }
+    } else if ot == "vortex" {
+        .Vortex {
+            axis: sft_f32_3(ov, "axis", [0.0f32, 1.0f32, 0.0f32])
+            tangential_accel: sft_f32(ov, "tangentialAccel", 0.0f32)
+            centripetal_accel: sft_f32(ov, "centripetalAccel", 0.0f32)
+        }
+    } else if ot == "strain" {
+        .Strain { amount: sft_f32(ov, "amount", 0.0f32) }
+    } else if ot == "sleep" {
+        .Sleep
+    } else if ot == "wake" {
+        .Wake
+    } else if ot == "anchor" {
+        .Anchor
+    } else if ot == "disable" {
+        .Disable
+    } else if ot == "enable" {
+        .Enable
+    } else if ot == "linearDrag" {
+        .LinearDrag { coefficient: sft_f32(ov, "coefficient", 0.0f32) }
+    } else if ot == "gravityOverride" {
+        .GravityOverride { gravity: sft_f32_3(ov, "gravity", [0.0f32, -9.81f32, 0.0f32]) }
+    } else {
+        return .Err("physicsField: unknown op type '${ot}'")
+    }
+
+    let field = PhysicsField { id, enabled, lifetime_ticks, layer_mask, shape, falloff, op }
+    field.validate()?
+    .Ok(move field)
+}
+
+// ============================================================================
+// 4. `SceneCasts.scene` Handlers & `Arcade` Runtime Directives
+// ============================================================================
+
+/// Handles `f.scene({ "type": "dataTable", "table": ..., "row": ..., "col": ... })`.
+/// Strictly O(1) fast path when `a.data_tables is .None`.
+fn Arcade.scene_data_table(a: Arcade, query: std.json.Value) -> Result<str, str> {
+    let .Some(table) = sft_str(query, "table") else { return .Err("dataTable needs a table name") }
+    let .Some(row) = sft_str(query, "row") else { return .Err("dataTable needs a row id") }
+    let .Some(col) = sft_str(query, "col") else { return .Err("dataTable needs a col name") }
+    if a.data_tables is .None {
+        return .Ok("{\"found\":false}")
+    }
+    let .Some(cell) = a.data_table_cell(table, row, col) else {
+        return .Ok("{\"found\":false}")
+    }
+    let jb = JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"found\":true,\"kind\":")
+    jb.push_str(cell.kind().as_str())
+    jb.push_raw(",\"value\":")
+    match cell {
+        .Bool(b) => jb.push_bool(b)
+        .Int(n) => jb.push_i64(n)
+        .Float(x) => jb.push_f64(x)
+        .Text(s) => jb.push_str(s)
+        .Tag(s) => jb.push_str(s)
+        .AssetRef(s) => jb.push_str(s)
+        .Vec3(v) => {
+            jb.push_byte(91u8)
+            jb.push_f64(v[0u64]); jb.push_byte(44u8)
+            jb.push_f64(v[1u64]); jb.push_byte(44u8)
+            jb.push_f64(v[2u64]); jb.push_byte(93u8)
+        }
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Handles `f.scene({ "type": "curveTable", "table": ..., "curve": ..., "x": ..., "derivative": false })`.
+/// Strictly O(1) fast path when `a.data_tables is .None`.
+fn Arcade.scene_curve_table(a: Arcade, query: std.json.Value) -> Result<str, str> {
+    let .Some(table) = sft_str(query, "table") else { return .Err("curveTable needs a table name") }
+    let .Some(curve) = sft_str(query, "curve") else { return .Err("curveTable needs a curve name") }
+    let .Some(x) = sft_f64(query, "x") else { return .Err("curveTable needs a finite numeric x") }
+    if a.data_tables is .None {
+        return .Ok("{\"found\":false}")
+    }
+    let deriv = sft_bool(query, "derivative", false)
+    let res = if deriv { a.curve_eval_derivative(table, curve, x) } else { a.curve_eval(table, curve, x) }
+    let .Some(val) = res else {
+        return .Ok("{\"found\":false}")
+    }
+    let jb = JsonBuf.with_capacity(64u64)
+    jb.push_raw("{\"found\":true,\"value\":")
+    jb.push_f64(val)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Handles `f.scene({ "type": "physicsField", "pos": [x,y,z], "vel": [vx,vy,vz], "layerMask": u32 })`.
+/// Strictly O(1) fast path when `a.physics.fields is .None`.
+fn Arcade.scene_physics_field(a: Arcade, query: std.json.Value) -> Result<str, str> {
+    let pos = sft_f32_3(query, "pos", [0.0f32, 0.0f32, 0.0f32])
+    let vel = sft_f32_3(query, "vel", [0.0f32, 0.0f32, 0.0f32])
+    let mask = sft_u32(query, "layerMask", 4294967295u32)
+    if a.physics.fields is .None {
+        return .Ok("{\"active\":false,\"active_mask\":0,\"force\":[0,0,0],\"impulse\":[0,0,0],\"velocity_override\":[0,0,0],\"gravity_override\":[0,0,0],\"strain\":0,\"drag\":0,\"sleep_cmd\":0,\"anchor\":false,\"disable\":false,\"enable\":false}")
+    }
+    let s = a.physics.eval_fields_at(pos, vel, mask)
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"active\":"); jb.push_bool(!s.is_empty())
+    jb.push_raw(",\"active_mask\":"); jb.push_u64(s.active_mask.to_u64())
+    jb.push_raw(",\"force\":"); jb.push_f32_3(s.force)
+    jb.push_raw(",\"impulse\":"); jb.push_f32_3(s.impulse)
+    jb.push_raw(",\"velocity_override\":"); jb.push_f32_3(s.velocity_override)
+    jb.push_raw(",\"gravity_override\":"); jb.push_f32_3(s.gravity_override)
+    jb.push_raw(",\"strain\":"); jb.push_f32(s.strain)
+    jb.push_raw(",\"drag\":"); jb.push_f32(s.drag)
+    jb.push_raw(",\"sleep_cmd\":"); jb.push_i64(s.sleep_cmd.to_i64())
+    jb.push_raw(",\"anchor\":"); jb.push_bool(s.anchor)
+    jb.push_raw(",\"disable\":"); jb.push_bool(s.disable)
+    jb.push_raw(",\"enable\":"); jb.push_bool(s.enable)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Handles `"__pe.physics_field.*"` directives inside `Arcade.consume_script_runtime_directives`.
+fn Arcade.consume_physics_field_directive(mut a: Arcade, kind: str, parsed: std.json.Value) -> Result<bool, str> {
+    if kind == "__pe.physics_field.add" {
+        let field = physics_field_from_script_json(parsed)?
+        if sft_bool(parsed, "upsert", false) {
+            a.physics.upsert_field(move field)?
+        } else {
+            a.physics.add_field(move field)?
+        }
+        return .Ok(true)
+    }
+    if kind == "__pe.physics_field.upsert" {
+        let field = physics_field_from_script_json(parsed)?
+        a.physics.upsert_field(move field)?
+        return .Ok(true)
+    }
+    if kind == "__pe.physics_field.remove" {
+        let id = sft_u32(parsed, "id", 0u32)
+        let _ = a.physics.remove_field(id)
+        return .Ok(true)
+    }
+    if kind == "__pe.physics_field.set_enabled" {
+        let id = sft_u32(parsed, "id", 0u32)
+        let en = sft_bool(parsed, "enabled", true)
+        let _ = a.physics.set_field_enabled(id, en)
+        return .Ok(true)
+    }
+    if kind == "__pe.physics_field.clear" {
+        a.physics.clear_fields()
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+// ============================================================================
+// 5. Ergonomic Typed `pe.Frame` Gameplay Script Helpers
+// ============================================================================
+
+@derive(std.Json)
+priv struct FrameDataTableReq {
+    type: str = "dataTable"
+    table: str = ""
+    row: str = ""
+    col: str = ""
+}
+
+@derive(std.Json)
+priv struct FrameCurveTableReq {
+    type: str = "curveTable"
+    table: str = ""
+    curve: str = ""
+    x: f64 = 0.0f64
+    derivative: bool = false
+}
+
+@derive(std.Json)
+priv struct FramePhysicsFieldReq {
+    type: str = "physicsField"
+    pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    layerMask: u32 = 4294967295u32
+}
+
+@derive(Copy, std.Json)
+priv struct FrameF64Res {
+    found: bool = false
+    value: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct FrameI64Res {
+    found: bool = false
+    value: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct FrameStrRes {
+    found: bool = false
+    value: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct FrameBoolRes {
+    found: bool = false
+    value: Option<bool> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct FrameVec3Res {
+    found: bool = false
+    value: Option<[f64; 3]> = .None
+}
+
+@derive(std.Json)
+priv struct FrameFieldSampleRes {
+    active: bool = false
+    active_mask: u32 = 0u32
+    force: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    impulse: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    velocity_override: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    gravity_override: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    strain: f32 = 0.0f32
+    drag: f32 = 0.0f32
+    sleep_cmd: i64 = 0i64
+    anchor: bool = false
+    disable: bool = false
+    enable: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct FrameFieldIdPayload {
+    id: u32 = 0u32
+}
+
+@derive(Copy, std.Json)
+priv struct FrameFieldEnablePayload {
+    id: u32 = 0u32
+    enabled: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct FrameEmptyPayload {}
+
+/// Reads a `f64` cell from `table[row][col]` inside a live `pe.Frame` script tick.
+pub fn frame_data_table_f64(mut f: pe.Frame, table: str, row: str, col: str) -> Option<f64> {
+    let req = FrameDataTableReq { type: "dataTable", table: table.clone(), row: row.clone(), col: col.clone() }
+    match f.scene<FrameDataTableReq, FrameF64Res>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Reads an `i64` cell from `table[row][col]` inside a live `pe.Frame` script tick.
+pub fn frame_data_table_i64(mut f: pe.Frame, table: str, row: str, col: str) -> Option<i64> {
+    let req = FrameDataTableReq { type: "dataTable", table: table.clone(), row: row.clone(), col: col.clone() }
+    match f.scene<FrameDataTableReq, FrameI64Res>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Reads a string (`Text`/`Tag`/`AssetRef`) cell from `table[row][col]` inside a live `pe.Frame` script tick.
+pub fn frame_data_table_str(mut f: pe.Frame, table: str, row: str, col: str) -> Option<str> {
+    let req = FrameDataTableReq { type: "dataTable", table: table.clone(), row: row.clone(), col: col.clone() }
+    match f.scene<FrameDataTableReq, FrameStrRes>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Reads a `bool` cell from `table[row][col]` inside a live `pe.Frame` script tick.
+pub fn frame_data_table_bool(mut f: pe.Frame, table: str, row: str, col: str) -> Option<bool> {
+    let req = FrameDataTableReq { type: "dataTable", table: table.clone(), row: row.clone(), col: col.clone() }
+    match f.scene<FrameDataTableReq, FrameBoolRes>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Reads a `[f64; 3]` cell from `table[row][col]` inside a live `pe.Frame` script tick.
+pub fn frame_data_table_vec3(mut f: pe.Frame, table: str, row: str, col: str) -> Option<[f64; 3]> {
+    let req = FrameDataTableReq { type: "dataTable", table: table.clone(), row: row.clone(), col: col.clone() }
+    match f.scene<FrameDataTableReq, FrameVec3Res>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Evaluates `curve` in `CurveTable` `table` at `x` inside a live `pe.Frame` script tick.
+pub fn frame_curve_eval(mut f: pe.Frame, table: str, curve: str, x: f64) -> Option<f64> {
+    let req = FrameCurveTableReq { type: "curveTable", table: table.clone(), curve: curve.clone(), x, derivative: false }
+    match f.scene<FrameCurveTableReq, FrameF64Res>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Evaluates analytical derivative `dv/dx` of `curve` in `CurveTable` `table` at `x`.
+pub fn frame_curve_eval_derivative(mut f: pe.Frame, table: str, curve: str, x: f64) -> Option<f64> {
+    let req = FrameCurveTableReq { type: "curveTable", table: table.clone(), curve: curve.clone(), x, derivative: true }
+    match f.scene<FrameCurveTableReq, FrameF64Res>(req) {
+        .Some(res) if res.found => res.value
+        _ => .None
+    }
+}
+
+/// Spawns (adds) a deterministic `PhysicsField` from a live `pe.Frame` script tick (takes effect
+/// before `PrePhysics` & `physics.step_at` on the SAME tick!).
+pub fn frame_add_physics_field(mut f: pe.Frame, field: PhysicsField) {
+    if json_parse(field.to_script_json()) is .Ok(v) {
+        f.event("__pe.physics_field.add", v)
+    }
+}
+
+/// Inserts or replaces a `PhysicsField` by `id` from a live `pe.Frame` script tick.
+pub fn frame_upsert_physics_field(mut f: pe.Frame, field: PhysicsField) {
+    if json_parse(field.to_script_json()) is .Ok(v) {
+        f.event("__pe.physics_field.upsert", v)
+    }
+}
+
+/// Removes `PhysicsField` `id` from a live `pe.Frame` script tick.
+pub fn frame_remove_physics_field(mut f: pe.Frame, id: u32) {
+    f.event("__pe.physics_field.remove", FrameFieldIdPayload { id })
+}
+
+/// Enables or disables `PhysicsField` `id` from a live `pe.Frame` script tick.
+pub fn frame_set_physics_field_enabled(mut f: pe.Frame, id: u32, enabled: bool) {
+    f.event("__pe.physics_field.set_enabled", FrameFieldEnablePayload { id, enabled })
+}
+
+/// Clears all active physics fields from a live `pe.Frame` script tick.
+pub fn frame_clear_physics_fields(mut f: pe.Frame) {
+    f.event("__pe.physics_field.clear", FrameEmptyPayload {})
+}
+
+/// Evaluates all active `PhysicsField`s at `pos` inside a live `pe.Frame` script tick.
+/// Returns `FieldEvalSample.zero()` in O(1) when dormant.
+pub fn frame_eval_physics_field(
+    mut f: pe.Frame,
+    pos: [f32; 3],
+    vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    layer_mask: u32 = 4294967295u32,
+) -> pe_plugin.FieldEvalSample {
+    let req = FramePhysicsFieldReq { type: "physicsField", pos, vel, layerMask: layer_mask }
+    let .Some(res) = f.scene<FramePhysicsFieldReq, FrameFieldSampleRes>(req) else {
+        return pe_plugin.FieldEvalSample.zero()
+    }
+    pe_plugin.FieldEvalSample {
+        force: res.force
+        impulse: res.impulse
+        velocity_override: res.velocity_override
+        gravity_override: res.gravity_override
+        strain: res.strain
+        drag: res.drag
+        sleep_cmd: res.sleep_cmd.to_i8()
+        anchor: res.anchor
+        disable: res.disable
+        enable: res.enable
+        active_mask: res.active_mask
+    }
+}

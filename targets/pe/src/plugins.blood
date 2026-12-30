@@ -30,8 +30,13 @@ pub const IDX_FLUID_STUDIO: u64        = 19u64
 pub const IDX_LIGHT_BAKER: u64         = 20u64
 pub const IDX_TERRAIN: u64             = 21u64
 
+// Authoring/Diagnostic-Only Plugin Indices (strictly `pe` CLI only; 0 B in shipped players)
+pub const IDX_PHYSICS_DEBUGGER: u64    = 22u64
+pub const IDX_INSIGHTS: u64            = 23u64
+pub const DIAG_PLUGIN_END: u64         = 24u64
+
 pub const CATALOG_COUNT: u64 = 22u64
-pub const COMPILED_PLUGIN_COUNT: u64 = 22u64
+pub const COMPILED_PLUGIN_COUNT: u64 = 24u64
 
 /// Target archetype for plugin filtering and native Venom manifest emission.
 @derive(Copy, Eq, Show)
@@ -162,6 +167,35 @@ pub fn lookup_catalog_index(id_or_alias: str) -> Option<u64> {
     .None
 }
 
+priv fn diagnostic_plugin_entry(idx: u64) -> Option<PluginCatalogEntry> {
+    if idx == IDX_PHYSICS_DEBUGGER {
+        return .Some(mk_entry(
+            IDX_PHYSICS_DEBUGGER, "physics-debugger", "cvd", false,
+            "pe-physics-debugger", "pe_physics_debugger", true,
+            "plugins/physics-debugger", true, [], [],
+        ))
+    }
+    if idx == IDX_INSIGHTS {
+        return .Some(mk_entry(
+            IDX_INSIGHTS, "insights", "profiler", false,
+            "pe-insights", "pe_insights", true,
+            "plugins/insights", true, [], [],
+        ))
+    }
+    .None
+}
+
+priv fn lookup_diagnostic_index(id_or_alias: str) -> Option<u64> {
+    let t = id_or_alias.trim()
+    if t == "physics-debugger" || t == "pe-physics-debugger" || t == "cvd" {
+        return .Some(IDX_PHYSICS_DEBUGGER)
+    }
+    if t == "insights" || t == "pe-insights" || t == "profiler" {
+        return .Some(IDX_INSIGHTS)
+    }
+    .None
+}
+
 pub fn known_plugin_ids_csv() -> str {
     let cat = plugin_catalog()
     let b = std.bytes.Bytes.with_capacity(256u64)
@@ -185,7 +219,7 @@ pub fn PluginFilter.none() -> PluginFilter {
     PluginFilter { bits: 0u64 }
 }
 
-/// Enables all 21 compiled first-party plugins (excluding uncompiled reserved slots).
+/// Enables all 24 compiled first-party plugins (22 stock catalog + 2 diagnostic CLI-only).
 pub fn PluginFilter.all_compiled() -> PluginFilter {
     let cat = plugin_catalog()
     let mask: u64 = 0u64
@@ -194,6 +228,7 @@ pub fn PluginFilter.all_compiled() -> PluginFilter {
             mask = mask | (1u64 << cat[i].index)
         }
     }
+    mask = mask | (1u64 << IDX_PHYSICS_DEBUGGER) | (1u64 << IDX_INSIGHTS)
     PluginFilter { bits: mask }
 }
 
@@ -221,7 +256,7 @@ pub fn PluginFilter.with_index(f: PluginFilter, idx: u64) -> PluginFilter {
 
 pub fn PluginFilter.count(f: PluginFilter) -> u64 {
     let n: u64 = 0u64
-    for i in 0u64..CATALOG_COUNT {
+    for i in 0u64..DIAG_PLUGIN_END {
         if f.has(i) { n += 1u64 }
     }
     n
@@ -247,6 +282,17 @@ pub fn PluginFilter.parse_csv(
     for i in 0u64..parts.len() {
         let tok = parts[i].trim()
         if tok.len() == 0u64 { continue }
+        if lookup_diagnostic_index(tok) is .Some(didx) {
+            let .Some(de) = diagnostic_plugin_entry(didx) else { continue }
+            if target != .Pe {
+                return .Err(engine.EngineFault.new(
+                    "unsupported_plugin_target",
+                    "plugin '${de.id}' is not supported on target '${target.as_str()}'",
+                ))
+            }
+            mask = mask | (1u64 << didx)
+            continue
+        }
         let .Some(idx) = lookup_catalog_index(tok) else {
             return .Err(engine.EngineFault.new(
                 "unknown_plugin",
@@ -307,6 +353,8 @@ pub fn PluginFilter.enabled_ids(f: PluginFilter) -> Vec<str> {
     for i in 0u64..cat.len() {
         if f.has(i) { out.push(cat[i].id.clone()) }
     }
+    if f.has(IDX_PHYSICS_DEBUGGER) { out.push("physics-debugger") }
+    if f.has(IDX_INSIGHTS) { out.push("insights") }
     out
 }
 
@@ -436,8 +484,100 @@ pub fn command_names_for_plugin(idx: u64) -> Vec<str> {
     } else if idx == IDX_TERRAIN {
         let defs = pe_terrain.terrain_command_defs()
         push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_PHYSICS_DEBUGGER {
+        push_literal_names(mut out, [
+            "physics.cvd.summary", "physics.cvd.diff",
+        ])
+    } else if idx == IDX_INSIGHTS {
+        push_literal_names(mut out, [
+            "insights.trace.summary", "insights.trace.panel",
+        ])
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Authoring/Diagnostic CLI `AuthorPlugin` Adapter for `pe-insights`
+// (strictly inside `targets/pe` — 0 bytes in shipped desktop/web players!)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InsightsAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for InsightsAuthorPlugin {
+    fn id(_p: InsightsAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("insights")
+    }
+
+    fn register_commands(_p: InsightsAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "insights.trace.summary"
+            domain: "insights"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "(trace_json: str, top_hotspots?: u64, budget_ms?: f32) -> json"
+            result: "json"
+            summary: "Import a Chrome/Perfetto trace JSON and return rolling frame stats, hitches, and top allocation hotspots."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "insights.trace.panel"
+            domain: "insights"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "(trace_json: str, top_hotspots?: u64, budget_ms?: f32) -> json"
+            result: "json"
+            summary: "Import a Chrome/Perfetto trace JSON and build the full structured Insights UI panel model JSON."
+        })?
+    }
+
+    fn execute_command(
+        _p: InsightsAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        ctx.require_grant(.Read, cmd)?
+        let parsed = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "expected JSON object args" }
+        }
+        let trace_json = match parsed.get_view("trace_json") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if trace_json.is_empty() {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "missing trace_json" }
+        }
+        let top_n: u64 = match parsed.get_view("top_hotspots") {
+            .Some(v) => v.as_u64() ?? 5u64
+            .None => 5u64
+        }
+        let prof = pe_insights.import_trace_json(trace_json)?
+        if parsed.get_view("budget_ms") is .Some(bv) {
+            if bv.as_f64() is .Some(bms) && std.f64.is_finite(bms) && bms > 0.0f64 {
+                prof.budget_ms = bms.to_f32()
+            }
+        }
+        if cmd == "insights.trace.panel" {
+            return pe_insights.build_insights_panel_json(prof, top_n)
+        }
+        if cmd == "insights.trace.summary" {
+            let stats = prof.compute_stats()
+            let hitches = prof.detect_hitches()
+            let hotspots = prof.top_alloc_hotspots(top_n)
+            let jb = engine.JsonOut.with_capacity(512u64)
+            jb.push_raw("{\"samples\":"); jb.push_u64(stats.sample_count)
+            jb.push_raw(",\"avgMs\":"); jb.push_f64(stats.avg_ms.to_f64())
+            jb.push_raw(",\"p50Ms\":"); jb.push_f64(stats.p50_ms.to_f64())
+            jb.push_raw(",\"p95Ms\":"); jb.push_f64(stats.p95_ms.to_f64())
+            jb.push_raw(",\"p99Ms\":"); jb.push_f64(stats.p99_ms.to_f64())
+            jb.push_raw(",\"maxMs\":"); jb.push_f64(stats.max_ms.to_f64())
+            jb.push_raw(",\"hitches\":"); jb.push_u64(hitches.len())
+            jb.push_raw(",\"hotspots\":"); jb.push_u64(hotspots.len())
+            jb.push_byte(125u8)
+            return jb.into_str()
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "insights", method: cmd.clone() }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +772,16 @@ pub fn register_stock_plugins(
         list.push(register_and_index_one(mut host, IDX_TERRAIN, cat[IDX_TERRAIN], pe_terrain.TerrainAuthorDesc {})?)
         host.terrain_reader = .Some(pe_plugin.TerrainReader { floors: pe_terrain.placement_floors })
     }
+    if filter.has(IDX_PHYSICS_DEBUGGER) {
+        if diagnostic_plugin_entry(IDX_PHYSICS_DEBUGGER) is .Some(de) {
+            list.push(register_and_index_one(mut host, IDX_PHYSICS_DEBUGGER, de, pe_physics_debugger.PhysicsDebuggerPlugin {})?)
+        }
+    }
+    if filter.has(IDX_INSIGHTS) {
+        if diagnostic_plugin_entry(IDX_INSIGHTS) is .Some(de) {
+            list.push(register_and_index_one(mut host, IDX_INSIGHTS, de, InsightsAuthorPlugin {})?)
+        }
+    }
 
     let total_plugins = list.len()
     let expected_selected = filter.count()
@@ -683,6 +833,8 @@ priv fn plugin_index_for_command(cmd: str) -> Option<u64> {
     if cmd.starts_with("fluid.") { return .Some(IDX_FLUID_STUDIO) }
     if cmd == "scene.bake" || cmd == "scene.bakes" { return .Some(IDX_LIGHT_BAKER) }
     if cmd.starts_with("terrain.") { return .Some(IDX_TERRAIN) }
+    if cmd.starts_with("physics.cvd.") { return .Some(IDX_PHYSICS_DEBUGGER) }
+    if cmd.starts_with("insights.") { return .Some(IDX_INSIGHTS) }
     .None
 }
 
@@ -743,6 +895,8 @@ impl pe_plugin.AuthorPlugin for StockPluginBundle {
         if p.filter.has(IDX_FLUID_STUDIO) { pe_plugin.AuthorPlugin.register_commands(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut reg)? }
         if p.filter.has(IDX_LIGHT_BAKER) { pe_plugin.AuthorPlugin.register_commands(pe_light_baker.LightBakerPlugin {}, mut reg)? }
         if p.filter.has(IDX_TERRAIN) { pe_plugin.AuthorPlugin.register_commands(pe_terrain.TerrainAuthorDesc {}, mut reg)? }
+        if p.filter.has(IDX_PHYSICS_DEBUGGER) { pe_plugin.AuthorPlugin.register_commands(pe_physics_debugger.PhysicsDebuggerPlugin {}, mut reg)? }
+        if p.filter.has(IDX_INSIGHTS) { pe_plugin.AuthorPlugin.register_commands(InsightsAuthorPlugin {}, mut reg)? }
     }
 
     fn register_schemas(p: StockPluginBundle, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
@@ -768,6 +922,8 @@ impl pe_plugin.AuthorPlugin for StockPluginBundle {
         if p.filter.has(IDX_FLUID_STUDIO) { pe_plugin.AuthorPlugin.register_schemas(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut reg)? }
         if p.filter.has(IDX_LIGHT_BAKER) { pe_plugin.AuthorPlugin.register_schemas(pe_light_baker.LightBakerPlugin {}, mut reg)? }
         if p.filter.has(IDX_TERRAIN) { pe_plugin.AuthorPlugin.register_schemas(pe_terrain.TerrainAuthorDesc {}, mut reg)? }
+        if p.filter.has(IDX_PHYSICS_DEBUGGER) { pe_plugin.AuthorPlugin.register_schemas(pe_physics_debugger.PhysicsDebuggerPlugin {}, mut reg)? }
+        if p.filter.has(IDX_INSIGHTS) { pe_plugin.AuthorPlugin.register_schemas(InsightsAuthorPlugin {}, mut reg)? }
     }
 
     fn enrich_input_schema(p: StockPluginBundle, name: str, schema: std.json.Value) -> std.json.Value {
@@ -816,6 +972,8 @@ impl pe_plugin.AuthorPlugin for StockPluginBundle {
         if idx == IDX_FLUID_STUDIO { return pe_plugin.AuthorPlugin.execute_command(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut ctx, cmd, clean_args)? }
         if idx == IDX_LIGHT_BAKER { return pe_plugin.AuthorPlugin.execute_command(pe_light_baker.LightBakerPlugin {}, mut ctx, cmd, clean_args)? }
         if idx == IDX_TERRAIN { return pe_plugin.AuthorPlugin.execute_command(pe_terrain.TerrainAuthorDesc {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_PHYSICS_DEBUGGER { return pe_plugin.AuthorPlugin.execute_command(pe_physics_debugger.PhysicsDebuggerPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_INSIGHTS { return pe_plugin.AuthorPlugin.execute_command(InsightsAuthorPlugin {}, mut ctx, cmd, clean_args)? }
         fail pe_plugin.PluginError.UnknownMethod { plugin: "pe-stock-bundle", method: cmd.clone() }
     }
 }

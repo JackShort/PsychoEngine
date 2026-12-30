@@ -1,0 +1,515 @@
+/// Cross-domain Unified Physics Field sampling for `pe-destruction` (`Wrecks` breakable models
+/// & `CollectionRuntime` assemblies) via `pe_plugin.PhysicsFieldSampler`.
+///
+/// Guarantees:
+/// - **Strictly O(1) dormant**: immediate return with 0 loops & 0 allocations whenever
+///   `!pe_plugin.PhysicsFieldSampler.has_active_fields(sampler)`.
+/// - **Strain & impulse fracture**: accumulates structural strain / impulse load on standing
+///   breakable chunks, cutting bonds and detaching debris with physical launch velocity + spin
+///   when a chunk reaches fracture threshold.
+/// - **Debris advection & vortex**: applies radial/directional impulses, continuous forces,
+///   vortex swirl, linear drag, and sleep/wake controls to loose debris lumps & rigid bodies.
+/// - **Anchor pinning**: pins standing chunks against strain/collapse and immobilizes loose
+///   chunks while inside an active `Anchor` field.
+/// - Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const DESTRUCTION_FIELD_CAUSE: u32 = 901u32
+priv const MAX_DEBRIS_FIELD_SPEED: f32 = 80.0f32
+
+@deterministic @inline
+priv fn clamp_speed_80(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let lsq = v.length_squared()
+    if lsq > MAX_DEBRIS_FIELD_SPEED * MAX_DEBRIS_FIELD_SPEED {
+        let len = sqrt_f32_safe(lsq)
+        pe_math.Vec3.new(
+            MAX_DEBRIS_FIELD_SPEED * (v.x / len),
+            MAX_DEBRIS_FIELD_SPEED * (v.y / len),
+            MAX_DEBRIS_FIELD_SPEED * (v.z / len),
+        )
+    } else {
+        v
+    }
+}
+
+@deterministic @inline
+priv fn pf_finite_v3(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64]) && std.f32.is_finite(a[2u64])
+}
+
+/// Evaluates `sampler` against every breakable model in `models` and active loose debris lump in `w`.
+/// Returns the number of chunks/lumps affected, or `0` in O(1) when dormant.
+pub fn Wrecks.apply_physics_fields<F: pe_plugin.PhysicsFieldSampler, B: WreckBodies, P: WreckStands, G: WreckLand>(
+    mut w: Wrecks,
+    models: WreckModels,
+    mut bodies: B,
+    stands: P,
+    land: G,
+    tick: u32,
+    dt_in: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> Result<u32, str> {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) {
+        return .Ok(0u32)
+    }
+    if w.clock.held() || w.clock.paused() || layer_mask == 0u32 {
+        return .Ok(0u32)
+    }
+    let dt = if std.f32.is_finite(dt_in) && dt_in > 0.0f32 { dt_in } else { 1.0f32 / 60.0f32 }
+    let eff_tick = w.clock.effective(tick)
+    let def_keys = models.defs.keys_cloned()
+    let total_affected: u32 = 0u32
+
+    for ti in 0u64..def_keys.len() {
+        let id = def_keys[ti].clone()
+        if w.playbacks.contains(id) { continue }
+        let .Some(def) = models.defs.get_view(id) else { continue }
+        let .Some(base) = WreckStands.stand(stands, id) else { continue }
+        let t = def.table
+        let n = t.parts.len()
+
+        // 1. Sample standing & resting chunks for Anchor, Strain, Impulse, and Wake.
+        let to_anchor = Vec.new<u32>()
+        let to_wake = Vec.new<u32>()
+        let strain_idx = Vec.new<u64>()
+        let strain_load = Vec.new<f32>()
+        let strain_launch = Vec.new<[f32; 3]>()
+
+        let existing_row = w.live.find(id)
+        for i in 0u64..n {
+            let p = t.parts[i]
+            let is_standing = match existing_row {
+                .Some(r) => w.live.at(r).place[i] is .Stands
+                .None => true
+            }
+            let is_resting = match existing_row {
+                .Some(r) => w.live.at(r).place[i] is .Rests
+                .None => false
+            }
+            if !is_standing && !is_resting { continue }
+            if is_standing && p.low { continue }
+
+            let wp: [f32; 3] = if is_standing {
+                base.at(p.center)
+            } else {
+                let .Some(r) = existing_row else { continue }
+                let m = motion_map_get(w.live.at(r).lies.view_of(), i.to_u32()) ?? Motion.still()
+                base.at(m.at(p.center))
+            }
+            let sample = pe_plugin.PhysicsFieldSampler.eval_field(sampler, wp, [0.0f32, 0.0f32, 0.0f32], layer_mask)
+            if sample.is_empty() { continue }
+
+            // Anchor field pins standing chunks and shields them from fracture while anchored.
+            if sample.anchor {
+                if is_standing {
+                    let already_anc = match existing_row {
+                        .Some(r) => w.live.at(r).is_anchored(t, i)
+                        .None => p.foot
+                    }
+                    if !already_anc {
+                        to_anchor.push(i.to_u32())
+                    }
+                }
+                continue
+            }
+
+            if is_resting && sample.has_mask(pe_plugin.FIELD_MASK_WAKE) {
+                to_wake.push(i.to_u32())
+            }
+
+            // Compute structural strain + impulse load on unanchored standing/resting parts.
+            let imp_v = if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && pf_finite_v3(sample.impulse) {
+                pe_math.Vec3.from_array(sample.impulse)
+            } else {
+                pe_math.Vec3.zero()
+            }
+            let force_v = if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && pf_finite_v3(sample.force) {
+                pe_math.Vec3.from_array(sample.force)
+            } else {
+                pe_math.Vec3.zero()
+            }
+            let imp_len = imp_v.length()
+            let strain_val = if sample.has_mask(pe_plugin.FIELD_MASK_STRAIN) && std.f32.is_finite(sample.strain) && sample.strain > 0.0f32 {
+                sample.strain
+            } else {
+                0.0f32
+            }
+            let load = strain_val + imp_len
+            if load > 0.0f32 {
+                let already_worn = match existing_row {
+                    .Some(r) => w.live.at(r).worn[i]
+                    .None => 0.0f32
+                }
+                if already_worn < 1.0f32 {
+                    let mass = pe_math.f32_max(t.mass[i], 0.1f32)
+                    let launch_v = clamp_speed_80(
+                        imp_v.scale(1.0f32 / pe_math.f32_max(mass, 1.0f32)).add(force_v.scale(dt)),
+                    )
+                    strain_idx.push(i)
+                    strain_load.push(load)
+                    strain_launch.push(launch_v.to_array())
+                }
+            }
+        }
+
+        // Apply anchor pins first so subsequent strain/detachment respects newly pinned chunks.
+        if !to_anchor.is_empty() {
+            let row = w.live.ensure(id, || Wreck.new(t))
+            let own = w.live.edit(row)
+            for ai in 0u64..to_anchor.len() {
+                bool_map_set(mut own[0u64].anchors, to_anchor[ai], true)
+            }
+            own[0u64].unsure = true
+            own[0u64].change()
+            existing_row = .Some(row)
+            total_affected += to_anchor.len().to_u32()
+        }
+
+        // Track pre-existing loose lump count so newly fractured lumps are not double-impulsed below.
+        let prior_group_count: u64 = match existing_row {
+            .Some(r) => w.live.at(r).groups.len()
+            .None => 0u64
+        }
+
+        // Apply structural strain / impulse fracture.
+        if !strain_idx.is_empty() {
+            let row = w.live.ensure(id, || Wreck.new(t))
+            existing_row = .Some(row)
+            let own = w.live.edit(row)
+            own[0u64].cause = DESTRUCTION_FIELD_CAUSE
+            let knocked = Vec.new<u64>()
+            let knocked_launch = Vec.new<[f32; 3]>()
+            let took = Vec.filled<f32>(n, 0.0f32)
+            let any_worn = false
+
+            for si in 0u64..strain_idx.len() {
+                let pi = strain_idx[si]
+                if own[0u64].worn[pi] >= 1.0f32 { continue }
+                let sh = pe_math.f32_max(t.share[pi], 1.0e-4f32)
+                let part_threshold = pe_math.f32_max(def.traits.health * sh, 1.0e-4f32)
+                let gets = pe_math.f32_min(strain_load[si] / part_threshold, 1.0f32 - own[0u64].worn[pi])
+                if gets <= 0.0f32 { continue }
+                own[0u64].worn[pi] = own[0u64].worn[pi] + gets
+                took[pi] = gets
+                any_worn = true
+                if own[0u64].worn[pi] >= 0.9999f32 {
+                    own[0u64].worn[pi] = 1.0f32
+                    knocked.push(pi)
+                    knocked_launch.push(strain_launch[si])
+                }
+            }
+
+            if any_worn && def.traits.propagation > 0.0f32 {
+                let extra = Vec.filled<f32>(n, 0.0f32)
+                for pi in 0u64..n {
+                    if took[pi] <= 1.0e-6f32 { continue }
+                    let adj = t.touch[pi]
+                    for k in 0u64..adj.len() {
+                        let ji = adj[k]
+                        if own[0u64].cut.has(ji) { continue }
+                        let other = t.joins[ji.to_u64()].other(pi)
+                        if own[0u64].stands(other) && !t.parts[other].low && !own[0u64].is_anchored(t, other) && own[0u64].worn[other] < 1.0f32 {
+                            let mult = cluster_multiplier(t, ji.to_u64(), def.traits.cluster_strength)
+                            extra[other] = extra[other] + (took[pi] * def.traits.propagation * 0.45f32) / mult
+                        }
+                    }
+                }
+                for pi in 0u64..n {
+                    if extra[pi] > 1.0e-6f32 && own[0u64].worn[pi] < 1.0f32 {
+                        own[0u64].worn[pi] = pe_math.f32_min(own[0u64].worn[pi] + extra[pi], 1.0f32)
+                        if own[0u64].worn[pi] >= 0.9999f32 {
+                            own[0u64].worn[pi] = 1.0f32
+                            knocked.push(pi)
+                            knocked_launch.push([0.0f32, 0.0f32, 0.0f32])
+                        }
+                    }
+                }
+            }
+
+            if any_worn {
+                own[0u64].unsure = true
+                for ki in 0u64..knocked.len() {
+                    let pi = knocked[ki]
+                    let adj = t.touch[pi]
+                    for k in 0u64..adj.len() { own[0u64].cut.insert(adj[k]) }
+                }
+                for ki in 0u64..knocked.len() {
+                    let pi = knocked[ki]
+                    let p = t.parts[pi]
+                    if own[0u64].place[pi] is .Rests {
+                        let at = motion_map_get(own[0u64].lies.view_of(), pi.to_u32()) ?? Motion.still()
+                        wreck_crumble(mut own[0u64], id, def, base, land, eff_tick, mut w.log, pi, at, 0.0f32)
+                        continue
+                    }
+                    let lv = pe_math.Vec3.from_array(knocked_launch[ki])
+                    let speed_vec = if lv.length_squared() > 1.0e-6f32 {
+                        lv
+                    } else {
+                        let outward = unit_or_up(pe_math.Vec3.from_array(p.center))
+                        outward.scale(2.5f32 + 2.5f32 * scene_roll(def.seed, pi, eff_tick, 3u32))
+                    }
+                    let max_h = pe_math.f32_max(pe_math.f32_max(p.half[0u64], pe_math.f32_max(p.half[1u64], p.half[2u64])), 0.3f32)
+                    let spin_s = pe_math.f32_min(speed_vec.length() / max_h, 3.0f32)
+                    let turn = [
+                        (scene_roll(def.seed, pi, eff_tick, 4u32) - 0.5f32) * spin_s,
+                        (scene_roll(def.seed, pi, eff_tick, 5u32) - 0.5f32) * spin_s,
+                        (scene_roll(def.seed, pi, eff_tick, 6u32) - 0.5f32) * spin_s,
+                    ]
+                    let single = Vec.with_capacity<u32>(1u64)
+                    single.push(pi.to_u32())
+                    wreck_release(mut own[0u64], id, def, base, land, eff_tick, mut w.log, move single, Motion.still(), speed_vec.to_array(), turn, false)
+                    let last_i = own[0u64].groups.len() - 1u64
+                    own[0u64].groups[last_i].thrown = true
+                }
+                if !knocked.is_empty() {
+                    own[0u64].change()
+                }
+                total_affected += (if !knocked.is_empty() { knocked.len() } else { strain_idx.len() }).to_u32()
+            }
+        }
+
+        // Wake resting chunks inside Wake fields.
+        if !to_wake.is_empty() {
+            if existing_row is .Some(row) {
+                let lumps = wreck_lumps(w.live.at(row), t, to_wake.view_of())
+                let own = w.live.edit(row)
+                for li in 0u64..lumps.len() {
+                    let lump = lumps[li].clone()
+                    let at = motion_map_get(own[0u64].lies.view_of(), lump[0u64]) ?? Motion.still()
+                    wreck_release(mut own[0u64], id, def, base, land, eff_tick, mut w.log, move lump, at, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], true)
+                    total_affected += 1u32
+                }
+                own[0u64].change()
+            }
+        }
+
+        // 2. Advect existing loose debris lumps via Force, Vortex, Impulse, Drag, Anchor, and Sleep.
+        if prior_group_count > 0u64 {
+            let .Some(row) = existing_row else { continue }
+            let slept_bodies = Vec.new<str>()
+            let any_sleep = false
+            for gi in 0u64..prior_group_count {
+                let (wp, vel, mass, is_solid, body_name) = {
+                    let wk = w.live.at(row)
+                    let g = wk.groups[gi]
+                    let m: f32 = 0.0f32
+                    for part in g.parts { m += t.mass[part.to_u64()] }
+                    (base.at(g.at.t), g.speed, pe_math.f32_max(m, 0.1f32), g.solid, g.body(id))
+                }
+                let sample = pe_plugin.PhysicsFieldSampler.eval_field(sampler, wp, vel, layer_mask)
+                if sample.is_empty() { continue }
+
+                if sample.has_mask(pe_plugin.FIELD_MASK_SLEEP) {
+                    any_sleep = true
+                    continue
+                }
+                if sample.anchor {
+                    let own = w.live.edit(row)
+                    own[0u64].groups[gi].speed = [0.0f32, 0.0f32, 0.0f32]
+                    own[0u64].groups[gi].spin = [0.0f32, 0.0f32, 0.0f32]
+                    if is_solid {
+                        WreckBodies.hold_piece(mut bodies, body_name)
+                    }
+                    total_affected += 1u32
+                    continue
+                }
+
+                let v_before = pe_math.Vec3.from_array(vel)
+                let v_next = v_before
+                if sample.has_mask(pe_plugin.FIELD_MASK_VELOCITY_OVERRIDE) && pf_finite_v3(sample.velocity_override) {
+                    v_next = pe_math.Vec3.from_array(sample.velocity_override)
+                } else {
+                    if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && pf_finite_v3(sample.force) {
+                        v_next = v_next.add(pe_math.Vec3.from_array(sample.force).scale(dt))
+                    }
+                    if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && pf_finite_v3(sample.impulse) {
+                        v_next = v_next.add(pe_math.Vec3.from_array(sample.impulse).scale(1.0f32 / pe_math.f32_max(mass, 1.0f32)))
+                    }
+                    if sample.has_mask(pe_plugin.FIELD_MASK_DRAG) && std.f32.is_finite(sample.drag) && sample.drag > 0.0f32 {
+                        v_next = v_next.scale(1.0f32 / (1.0f32 + sample.drag * dt))
+                    }
+                }
+                v_next = clamp_speed_80(v_next)
+                let dv = v_next.sub(v_before)
+                if dv.length_squared() > 1.0e-10f32 {
+                    let own = w.live.edit(row)
+                    own[0u64].groups[gi].speed = v_next.to_array()
+                    own[0u64].groups[gi].quiet = 0u32
+                    if is_solid {
+                        WreckBodies.push(mut bodies, body_name, dv.scale(mass).to_array())
+                    }
+                    total_affected += 1u32
+                }
+            }
+            if any_sleep {
+                let own = w.live.edit(row)
+                let old_groups = std.mem.replace(mut own[0u64].groups, Vec.new<LumpGroup>())
+                let kept = Vec.new<LumpGroup>()
+                for gi in 0u64..old_groups.len() {
+                    let g = old_groups[gi].clone()
+                    let should_sleep = if gi < prior_group_count {
+                        pe_plugin.PhysicsFieldSampler.eval_field(sampler, base.at(g.at.t), g.speed, layer_mask)
+                            .has_mask(pe_plugin.FIELD_MASK_SLEEP)
+                    } else {
+                        false
+                    }
+                    if should_sleep {
+                        if g.solid { str_set_insert(mut slept_bodies, g.body(id)) }
+                        wreck_rest(mut own[0u64], id, def, base, land, eff_tick, mut w.log, g)
+                        total_affected += 1u32
+                    } else {
+                        kept.push(move g)
+                    }
+                }
+                own[0u64].groups = move kept
+                own[0u64].change()
+                if !slept_bodies.is_empty() {
+                    WreckBodies.take_lumps(mut bodies, slept_bodies.view_of())?
+                }
+            }
+        }
+    }
+
+    .Ok(total_affected)
+}
+
+/// Evaluates `sampler` across authoritative assembly collections (`CollectionRuntime`) for
+/// bond strain fracture, part anchoring, and loose dynamic part impulses.
+/// Returns `0` in O(1) when dormant or no collections exist.
+pub fn apply_physics_fields_to_collections<F: pe_plugin.PhysicsFieldSampler, Bodies: AssemblyBodies>(
+    mut collections: pe_codec.SortedMap<std.Cow<CollectionRuntime>>,
+    tick: u32,
+    dt_in: f32,
+    mut physics: Bodies,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u32 {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || collections.is_empty() || layer_mask == 0u32 {
+        return 0u32
+    }
+    let dt = if std.f32.is_finite(dt_in) && dt_in > 0.0f32 { dt_in } else { 1.0f32 / 60.0f32 }
+    let affected: u32 = 0u32
+    let rows = collections.edit_vals()
+    for ci in 0u64..rows.len() {
+        if !rows[ci].view().has_collection() { continue }
+        let g = rows[ci].view().graph()
+        let gv = g.view()
+        let owners = gv.owners_from_names(rows[ci].view().dispatch.now.view_of())
+        let poses = PartPoses.read(rows[ci].view().collection, rows[ci].view().dispatch, gv, owners, physics)
+        let bond_centres = batch_bond_world_centres(poses, gv, rows[ci].view().links.centre.view_of())
+
+        // Collect bond breaks, anchor pins, and dynamic body impulses before mutating Cow.
+        let pin_parts = Vec.new<u64>()
+        let break_bonds = Vec.new<(u64, f32)>()
+        let impulse_bodies = Vec.new<(str, [f32; 3], [f32; 3])>()
+
+        for pi in 0u64..gv.n {
+            let local = if pi < rows[ci].view().collection.local.len() {
+                rows[ci].view().collection.local[pi]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            let wp = poses.world_point(pi, local)
+            let s = pe_plugin.PhysicsFieldSampler.eval_field(sampler, wp, [0.0f32, 0.0f32, 0.0f32], layer_mask)
+            if s.is_empty() { continue }
+            if s.anchor && !rows[ci].view().dispatch.goal_pins.has(pi) {
+                pin_parts.push(pi)
+            } else if !s.anchor {
+                let slot = owners.slot[pi]
+                if slot != NONE && owners.first_part(slot) == .Some(pi) {
+                    if gv.body_of(slot) is .Some(actor) {
+                        if AssemblyBodies.owner(physics, actor) is .Some(rec) && (rec.kind is .Dynamic) && rec.pose.enabled {
+                            let imp = pe_math.Vec3.zero()
+                            if s.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && pf_finite_v3(s.impulse) {
+                                imp = imp.add(pe_math.Vec3.from_array(s.impulse))
+                            }
+                            if s.has_mask(pe_plugin.FIELD_MASK_FORCE) && pf_finite_v3(s.force) {
+                                imp = imp.add(pe_math.Vec3.from_array(s.force).scale(dt))
+                            }
+                            if imp.length_squared() > 1.0e-10f32 {
+                                impulse_bodies.push((actor.clone(), imp.to_array(), wp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for bi in 0u64..gv.b {
+            if rows[ci].view().links.goal.has(bi) { continue }
+            let .Some(ends) = gv.edge[bi] else { continue }
+            let e0 = ends[0u64].to_u64()
+            let e1 = ends[1u64].to_u64()
+            if rows[ci].view().dispatch.goal_pins.has(e0) && rows[ci].view().dispatch.goal_pins.has(e1) { continue }
+            let bp = bond_centres[bi]
+            let s = pe_plugin.PhysicsFieldSampler.eval_field(sampler, bp, [0.0f32, 0.0f32, 0.0f32], layer_mask)
+            if s.is_empty() || s.anchor { continue }
+            let load = (if s.has_mask(pe_plugin.FIELD_MASK_STRAIN) && std.f32.is_finite(s.strain) && s.strain > 0.0f32 { s.strain } else { 0.0f32 })
+                + (if s.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && pf_finite_v3(s.impulse) { pe_math.Vec3.from_array(s.impulse).length() } else { 0.0f32 })
+            let thresh = if bi < rows[ci].view().links.threshold.len() { rows[ci].view().links.threshold[bi] } else { 1.0f32 }
+            if load >= pe_math.f32_max(thresh, 1.0e-4f32) {
+                break_bonds.push((bi, load))
+            }
+        }
+
+        if !pin_parts.is_empty() || !break_bonds.is_empty() {
+            let own = rows[ci].edit()
+            for pi in 0u64..pin_parts.len() {
+                let p = pin_parts[pi]
+                own[0u64].dispatch.goal_pins.mark(p, true)
+                if p < own[0u64].dispatch.pin_cause.len() {
+                    own[0u64].dispatch.pin_cause[p] = DESTRUCTION_FIELD_CAUSE
+                }
+                affected += 1u32
+            }
+            for bi in 0u64..break_bonds.len() {
+                let (k, load) = break_bonds[bi]
+                own[0u64].links.goal.mark(k, true)
+                if k < own[0u64].links.input.len() { own[0u64].links.input[k] = load }
+                if k < own[0u64].links.weight.len() { own[0u64].links.weight[k] = 1.0f32 }
+                if k < own[0u64].links.cause.len() { own[0u64].links.cause[k] = DESTRUCTION_FIELD_CAUSE }
+                if k < own[0u64].links.at.len() { own[0u64].links.at[k] = tick }
+                affected += 1u32
+            }
+        }
+        for ii in 0u64..impulse_bodies.len() {
+            let (actor, imp, pt) = impulse_bodies[ii]
+            if AssemblyBodies.impulse(mut physics, actor, imp, pt) {
+                affected += 1u32
+            }
+        }
+    }
+    affected
+}
+
+/// Convenience standalone step applying `sampler` to both breakable models and assemblies before
+/// advancing `Wrecks.before(...)` and `Wrecks.after_with_config(...)`.
+/// Strictly O(1) dormant (0 field work / 0 allocs) when `!has_active_fields(sampler)`.
+pub fn DestructionState.step_with_fields<
+    F: pe_plugin.PhysicsFieldSampler,
+    B: WreckBodies + AssemblyBodies,
+    P: WreckStands,
+    G: WreckLand + std.Shareable,
+>(
+    mut s: DestructionState,
+    mut bodies: B,
+    stands: P,
+    land: G,
+    tick: u32,
+    dt: f32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> Result<u32, str> {
+    s.tick = tick
+    let affected: u32 = 0u32
+    if pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) {
+        affected += apply_physics_fields_to_collections(mut s.collections, tick, dt, mut bodies, sampler, layer_mask)
+        affected += s.wrecks.apply_physics_fields(s.models, mut bodies, stands, land, tick, dt, sampler, layer_mask)?
+    }
+    let most = s.config.loose_bodies.to_u64()
+    s.wrecks.before(s.models, mut bodies, stands, land, tick, most)?
+    let no_water = |_p: pe_math.Vec3| -> Option<f32> { .None }
+    s.wrecks.after_with_config(s.models, mut bodies, stands, land, tick, dt, s.config.min_impact_floor, no_water)?
+    .Ok(affected)
+}

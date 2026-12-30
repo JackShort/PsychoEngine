@@ -1128,6 +1128,71 @@ pub fn EngineService.export_zip_with_host(
     handle_export_zip_op(svc.project_root_dir(), args)
 }
 
+/// Registers a watched RFC-4180 CSV `DataTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_data_table_csv(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    move schema: world.TableSchema,
+) {
+    svc.live.watch_data_table_csv(name, path, move schema)
+}
+
+/// Registers a watched JSON `DataTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_data_table_json(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    move schema: Option<world.TableSchema>,
+) {
+    svc.live.watch_data_table_json(name, path, move schema)
+}
+
+/// Registers a watched UE-compatible CSV `CurveTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_curve_table_csv(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+    default_interp: world.CurveInterpMode = .Linear,
+) {
+    svc.live.watch_curve_table_csv(name, path, default_interp)
+}
+
+/// Registers a watched JSON `CurveTable` file on `svc.live` for live hot-reload.
+pub fn EngineService.watch_curve_table_json(
+    mut svc: EngineService,
+    name: str,
+    path: str,
+) {
+    svc.live.watch_curve_table_json(name, path)
+}
+
+/// Stops watching table `name` on `svc.live`.
+pub fn EngineService.unwatch_data_table(mut svc: EngineService, name: str) -> bool {
+    svc.live.unwatch_data_table(name)
+}
+
+/// Propagates `svc.live.data_tables` into every active managed run via O(1) CoW refcount sharing.
+/// Strictly O(1) no-op when `svc.live.data_tables is .None`.
+pub fn EngineService.sync_live_data_tables_to_runs(mut svc: EngineService) {
+    let .Some(reg_cow) = svc.live.data_tables else { return }
+    for i in 0u64..svc.runner.runs.vals.len() {
+        svc.runner.runs.vals[i].run.state.play.data_tables = .Some(reg_cow.clone())
+    }
+}
+
+/// Polls watched `DataTable` & `CurveTable` files and atomically syncs updated CoW handles into
+/// all active managed runs on `svc.runner`.
+/// Strictly O(1) instant return (0 syscalls, 0 heap allocs, 0 run scans) when no tables are watched!
+pub fn EngineService.poll_live_data_tables(mut svc: EngineService) -> Vec<TableReloadEvent> needs { std.sys.Fs } {
+    if svc.live.data_table_reloader.is_empty() {
+        return Vec.new<TableReloadEvent>()
+    }
+    let events = svc.live.poll_data_tables()
+    svc.sync_live_data_tables_to_runs()
+    move events
+}
+
 /// Unified host-enabled dispatcher routing `material.bake`, `export.web`, `export.native`,
 /// `export.zip`, and `route.play` to the real filesystem/process/codec handlers and all remaining core ops to `call`.
 pub fn EngineService.call_with_host(
@@ -1135,13 +1200,20 @@ pub fn EngineService.call_with_host(
     op: str,
     args_json: str,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    if !svc.live.data_table_reloader.is_empty() && (op == "run.step" || op == "run.start") {
+        let _ = svc.poll_live_data_tables()
+    }
     if is_browser_measurement(op) { return svc.measure_with_host(op, args_json) }
     if op == "material.bake" { return svc.material_bake_with_host(args_json) }
     if op == "export.web" { return svc.export_web_with_host(args_json) }
     if op == "export.native" { return svc.export_native_with_host(args_json) }
     if op == "export.zip" { return svc.export_zip_with_host(args_json) }
     if op == "route.play" { return svc.route_play_with_host(discover_engine_home(.None), args_json) }
-    svc.call(op, args_json)
+    let res = svc.call(op, args_json)
+    if op == "run.start" && res is .Ok(_) && svc.live.data_tables is .Some(_) {
+        svc.sync_live_data_tables_to_runs()
+    }
+    res
 }
 
 /// Host-enabled codec-compressed web bundle export (`pack_project_bundle`).
@@ -6494,11 +6566,18 @@ pub fn EngineService.run_compiled_op_with_host(
     args_json: str,
 ) -> Result<str, EngineFault>
 needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if !svc.live.data_table_reloader.is_empty() && (op == "run.step" || op == "run.start") {
+        let _ = svc.poll_live_data_tables()
+    }
     if op == "route.play" {
         return svc.route_play_compiled_with_host(engine_home, args_json)
     }
     if op == "run.start" {
-        return svc.start_compiled_run_host(args_json)
+        let started = svc.start_compiled_run_host(args_json)
+        if started is .Ok(_) && svc.live.data_tables is .Some(_) {
+            svc.sync_live_data_tables_to_runs()
+        }
+        return started
     }
     let args = parse_json_obj(args_json)?
     if j_opt_str(args, "session") is .Some(sid) {

@@ -1,0 +1,105 @@
+/// Cross-domain Unified Physics Field advection for `pe-vfx` active particles
+/// via `pe_plugin.PhysicsFieldSampler`.
+///
+/// Guarantees:
+/// - **Strictly O(1) dormant**: immediate return with 0 loops & 0 allocations whenever
+///   `!pe_plugin.PhysicsFieldSampler.has_active_fields(sampler)`.
+/// - **Full field coverage**: applies continuous forces (radial, directional, vortex swirl),
+///   instantaneous impulses, local gravity overrides, explicit velocity overrides, linear drag,
+///   and anchor pinning to every active non-paused, non-stuck particle across all emitters.
+/// - Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+/// Samples `sampler` on every live non-paused, non-stuck particle across all active emitters,
+/// updating particle velocities before integration (`EngineState.advance`).
+/// Strictly O(1) with 0 allocations when `!has_active_fields(sampler)`.
+@deterministic
+pub fn EngineState.apply_physics_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: EngineState,
+    plan: Plan,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) -> u64 {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) || layer_mask == 0u32 {
+        return 0u64
+    }
+    let ec = plan.emitter_count.to_u64()
+    if ec == 0u64 { return 0u64 }
+    let affected: u64 = 0u64
+    for ei in 0u64..ec {
+        let live = s.emitters[ei].live
+        if live == 0u32 { continue }
+        let e = plan.emitters[ei]
+        let head = s.heads[ei]
+        for j in 0u32..live {
+            let slot = ring_slot(e, head, j)
+            let p = s.particles[slot]
+            if (p.flags & PFLAG_STUCK) != 0u32 { continue }
+            let ix = handle_index(p.handle)
+            if ix >= s.instances.len() || s.instances[ix].paused != 0u32 { continue }
+
+            let sample = pe_plugin.PhysicsFieldSampler.eval_field(sampler, p.body.position, p.body.velocity, layer_mask)
+            if sample.is_empty() { continue }
+
+            if sample.anchor {
+                s.particles[slot].body.velocity = [0.0f32, 0.0f32, 0.0f32]
+                affected += 1u64
+                continue
+            }
+
+            let v = p.body.velocity
+            if sample.has_mask(pe_plugin.FIELD_MASK_VELOCITY_OVERRIDE) && finite3(sample.velocity_override) {
+                v = sample.velocity_override
+            } else {
+                if sample.has_mask(pe_plugin.FIELD_MASK_FORCE) && finite3(sample.force) {
+                    v = v3_add(v, v3_scale(sample.force, VFX_DT))
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_IMPULSE) && finite3(sample.impulse) {
+                    v = v3_add(v, sample.impulse)
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_GRAVITY_OVERRIDE) && finite3(sample.gravity_override) {
+                    v = v3_add(v, v3_scale(sample.gravity_override, VFX_DT))
+                }
+                if sample.has_mask(pe_plugin.FIELD_MASK_DRAG) && std.f32.is_finite(sample.drag) && sample.drag > 0.0f32 {
+                    v = v3_scale(v, 1.0f32 / (1.0f32 + sample.drag * VFX_DT))
+                }
+            }
+            if finite3(v) {
+                s.particles[slot].body.velocity = v
+                affected += 1u64
+            }
+        }
+    }
+    affected
+}
+
+/// Steps `VfxState` for `tick` with a custom `VfxEnvironment` + `PhysicsFieldSampler`.
+/// Strictly O(1) zero-overhead when `!has_active_fields(sampler)`.
+pub fn VfxState.step_tick_env_ctx_with_fields<C, E: VfxEnvironment<C>, F: pe_plugin.PhysicsFieldSampler>(
+    mut s: VfxState,
+    tick: u32,
+    mut env: E,
+    ctx: C,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) fails { pe_plugin.PluginError } {
+    if pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) {
+        let _ = s.runtime.apply_physics_fields(s.plan.view(), sampler, layer_mask)
+    }
+    s.step_tick_env_ctx(tick, mut env, ctx)?
+}
+
+/// Standalone `VfxState` tick step coupled to any `pe_plugin.PhysicsFieldSampler` (e.g.
+/// `world.PhysicsFieldStore` or `pe_plugin.NoPhysicsFields`).
+pub fn VfxState.step_with_fields<F: pe_plugin.PhysicsFieldSampler>(
+    mut s: VfxState,
+    tick: u32,
+    sampler: F,
+    layer_mask: u32 = 4294967295u32,
+) fails { pe_plugin.PluginError } {
+    if pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) {
+        let _ = s.runtime.apply_physics_fields(s.plan.view(), sampler, layer_mask)
+    }
+    let env = VfxWorldEnv.from_state(s, tick)
+    s.step_tick_env(tick, mut env)?
+}

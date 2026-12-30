@@ -1,0 +1,139 @@
+/// Cross-domain Unified Physics Field advection tests for `pe-vfx`.
+/// Verifies:
+/// 1. Strictly O(1) dormant fast path (`NoPhysicsFields` and disabled/empty `PhysicsFieldStore`)
+///    matches baseline VFX digest bit-exact with `0` affected particles.
+/// 2. Live `world.Run.start_with` + `world.Physics.add_field` advects active emitter particles
+///    via `RadialForce`, `Vortex`, `LinearDrag`, and pins them via `Anchor` deterministically.
+namespace pe_vfx
+
+priv fn vfx_pf(
+    id: u32,
+    shape: world.FieldShape,
+    falloff: world.FieldFalloff,
+    op: world.FieldOp,
+) -> world.PhysicsField {
+    world.PhysicsField {
+        id
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 4294967295u32
+        shape
+        falloff
+        op
+    }
+}
+
+priv fn make_vfx_pf_project() -> world.Project needs { std.test.Asserts } {
+    let emitters = "[{\"id\":\"sparks\",\"capacity\":8,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[2.0,1.0,0.0]},\"init\":{\"life\":5.0,\"width\":0.1},\"update\":[],\"render\":[{\"type\":\"sprite\"}]}]"
+    let vfx_cfg = "{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"pf_sparks\",\"seed\":7,\"emitters\":${emitters}},\"instances\":[{}]}"
+    make_world_project(
+        base_game("{\"form\":\"void\",\"water\":\"dry\"}", "{\"waterY\":-50}", vfx_cfg),
+        base_scene(""),
+    )
+}
+
+priv fn first_vfx_particle_pos(run: world.Run<world.StillModule, OneVfx>) -> [f32; 3] {
+    let .Some(st) = run.plugins.vfx else { return [0.0f32, 0.0f32, 0.0f32] }
+    let rt = st.vfx.runtime
+    if rt.emitters.is_empty() || rt.emitters[0u64].live == 0u32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let e = st.vfx.plan.view().emitters[0u64]
+    let slot = ring_slot(e, rt.heads[0u64], 0u32)
+    rt.particles[slot].body.position
+}
+
+test "vfx_physics_fields_dormant_is_bit_exact" {
+    let .Ok(run_a) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+
+    let off = vfx_pf(
+        1u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.RadialForce { magnitude: 50.0f32 },
+    )
+    off.enabled = false
+    assert run_b.state.play.physics.add_field(move off) is .Ok(())
+    assert !run_b.state.play.physics.has_active_fields()
+
+    assert run_a.step_n(20u32) is .Ok(_)
+    assert run_b.step_n(20u32) is .Ok(_)
+    let .Some(st_a) = run_a.plugins.vfx else { assert false; return }
+    let .Some(st_b) = run_b.plugins.vfx else { assert false; return }
+    std.test.assert_eq(
+        "dormant VFX digest matches baseline bit-exact",
+        pe_plugin.PluginState.digest(st_b),
+        pe_plugin.PluginState.digest(st_a),
+    )
+
+    // Direct `apply_physics_fields` with `NoPhysicsFields` returns 0.
+    let rt_copy = st_a.vfx.runtime.clone()
+    let aff = rt_copy.apply_physics_fields(st_a.vfx.plan.view(), pe_plugin.NoPhysicsFields {})
+    std.test.assert_eq("NoPhysicsFields affected count", aff, 0u64)
+}
+
+test "vfx_physics_fields_radial_vortex_drag_and_anchor_advection" {
+    // 1. Outward RadialForce centered at origin pushes particle at [2, 1, 0] outward along +X!
+    let .Ok(run_radial) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_radial.state.play.physics.add_field(vfx_pf(
+        10u32,
+        world.FieldShape.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.RadialForce { magnitude: 24.0f32 },
+    )) is .Ok(())
+
+    // 2. RadialForce + LinearDrag damps outward travel distance!
+    let .Ok(run_drag) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_drag.state.play.physics.add_field(vfx_pf(
+        10u32,
+        world.FieldShape.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.RadialForce { magnitude: 24.0f32 },
+    )) is .Ok(())
+    assert run_drag.state.play.physics.add_field(vfx_pf(
+        11u32,
+        world.FieldShape.Global,
+        world.FieldFalloff.Constant,
+        world.FieldOp.LinearDrag { coefficient: 14.0f32 },
+    )) is .Ok(())
+
+    // 3. Vortex around +Y at origin swirls particle at [2, 1, 0] off the X-axis into Z!
+    let .Ok(run_vortex) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_vortex.state.play.physics.add_field(vfx_pf(
+        12u32,
+        world.FieldShape.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 25.0f32, centripetal_accel: 4.0f32 },
+    )) is .Ok(())
+
+    // 4. RadialForce + Anchor freezes particle at spawn [2, 1, 0]!
+    let .Ok(run_anchor) = world.Run.start_with(make_vfx_pf_project(), "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_anchor.state.play.physics.add_field(vfx_pf(
+        10u32,
+        world.FieldShape.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.RadialForce { magnitude: 24.0f32 },
+    )) is .Ok(())
+    assert run_anchor.state.play.physics.add_field(vfx_pf(
+        13u32,
+        world.FieldShape.Sphere { center: [2.0f32, 1.0f32, 0.0f32], radius: 1.0f32 },
+        world.FieldFalloff.Constant,
+        world.FieldOp.Anchor,
+    )) is .Ok(())
+
+    assert run_radial.step_n(20u32) is .Ok(_)
+    assert run_drag.step_n(20u32) is .Ok(_)
+    assert run_vortex.step_n(20u32) is .Ok(_)
+    assert run_anchor.step_n(20u32) is .Ok(_)
+
+    let p_rad = first_vfx_particle_pos(run_radial)
+    let p_drg = first_vfx_particle_pos(run_drag)
+    let p_vor = first_vfx_particle_pos(run_vortex)
+    let p_anc = first_vfx_particle_pos(run_anchor)
+
+    assert p_rad[0u64] > 2.5f32
+    assert p_drg[0u64] > 2.05f32 && p_drg[0u64] < p_rad[0u64] - 0.2f32
+    assert std.f32.abs(p_vor[2u64]) > 0.3f32
+    assert std.f32.abs(p_anc[0u64] - 2.0f32) < 1.0e-4f32 && std.f32.abs(p_anc[2u64]) < 1.0e-4f32
+}
