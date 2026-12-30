@@ -237,18 +237,21 @@ fn Arcade.carry_out_actors(mut a: Arcade, tick: u32 = 0u32) -> Result<(), str> {
 
 priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
     let wishes = std.mem.replace(mut a.wishes, TickWishes.new())
+    // The poses lie in the order of the names, so nobody compares names here.
     let order = Vec.with_capacity<u64>(wishes.actors.len())
-    let names = Vec.with_capacity<str>(wishes.actors.len())
     for i in 0u64..wishes.actors.len() {
-        order.push(i)
-        names.push(a.sdk.actor(wishes.actors[i]).id.clone())
+        let id = a.sdk.actor(wishes.actors[i]).id
+        let .Some(place) = a.poses.driver_place(wishes.actors[i], id) else { return .Err("actors.${id}: unknown driver ${id}") }
+        order.push((place << 32u64) | i)
     }
-    order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(names[x], names[y]) })
+    order.sort()
     let snapped = std.Set.new<str>()
     for k in 0u64..order.len() {
-        let i = order[k]
+        let (i, place) = (order[k] & 0xffffffffu64, order[k] >> 32u64)
+        let actor = wishes.actors[i]
         if a.runtime.locks is .Some(_) {
-            if a.runtime.frozen_actor(names[i]) || (a.runtime.frozen("physics") && a.physics.find_body_present(names[i]) is .Some(_)) { continue }
+            let id = a.sdk.actor(actor).id
+            if a.runtime.frozen_actor(id) || (a.runtime.frozen("physics") && a.physics.find_body_present(id) is .Some(_)) { continue }
             if a.runtime.frozen("animation") {
                 wishes.changes[i].animation_json = .None
                 wishes.changes[i].expression_rows = pe.Span.empty()
@@ -256,19 +259,20 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
                 wishes.changes[i].seconds = .None
             }
         }
-        if a.start_flight(names[i], tick, mut wishes.changes[i]) is .Err(why) {
-            return .Err("actors.${names[i]}: ${why}")
+        let id = a.sdk.actor(actor).id.clone()
+        if a.start_flight(id, place, tick, mut wishes.changes[i]) is .Err(why) {
+            return .Err("actors.${id}: ${why}")
         }
-        if !a.hierarchy.view().is_empty() && wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
+        if !a.hierarchy.view().is_empty() && wishes.changes[i].snap { let _ = snapped.insert(id.clone()) }
         let span = wishes.changes[i].expression_rows
         let edits = wishes.expressions.view_of()[span.from.to_u64()..span.to.to_u64()]
-        if a.change_actor(wishes.actors[i], wishes.changes[i], edits) is .Err(why) {
-            return .Err("actors.${names[i]}: ${why}")
+        if a.change_placed(actor, place, id, wishes.changes[i], edits) is .Err(why) {
+            return .Err("actors.${id}: ${why}")
         }
         let painted = wishes.changes[i].param_rows
         if painted.len() != 0u64 {
-            if edit_actor_params(mut a.runtime, names[i], wishes.params.view_of()[painted.from.to_u64()..painted.to.to_u64()]) is .Err(why) {
-                return .Err("actors.${names[i]}: ${why}")
+            if edit_actor_params(mut a.runtime, id, wishes.params.view_of()[painted.from.to_u64()..painted.to.to_u64()]) is .Err(why) {
+                return .Err("actors.${id}: ${why}")
             }
         }
     }
@@ -283,12 +287,23 @@ priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
     .Ok(())
 }
 
-/// Whether `id` has a parent in `a.hierarchy`.
-priv fn Arcade.has_parent(a: Arcade, id: str) -> bool {
-    for i in 0u64..a.hierarchy.view().len() {
-        if a.hierarchy.view()[i].child == id { return true }
+/// Who hangs on whom from now on, parents before their children
+fn Arcade.set_links(mut a: Arcade, move links: Vec<HierarchyLink>) {
+    let children = Vec.new<bool>()
+    if !links.is_empty() {
+        children = Vec.filled<bool>(a.poses.actor_count(), false)
+        for i in 0u64..links.len() {
+            if a.poses.id_of(links[i].child) is .Some(who) { children[who.index.to_u64()] = true }
+        }
     }
-    false
+    a.hierarchy = std.Cow.new(move links)
+    a.parented = std.Cow.new(move children)
+}
+
+/// Whether the actor with this number has a parent in `a.hierarchy`
+priv fn Arcade.has_parent(a: Arcade, number: u32) -> bool {
+    let children: view Vec<bool> = a.parented.view()
+    number.to_u64() < children.len() && children[number.to_u64()]
 }
 
 /// Propagates parent poses through `a.locals` into children in topological order
@@ -383,7 +398,15 @@ pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
 /// One actor: first how it looks (and local transform if parented), then its body.
 fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [NamedWeight] = []) -> Result<(), str> {
     let id = a.sdk.actor(actor).id.clone()
-    let parented = a.has_parent(id)
+    let .Some(place) = a.poses.driver_place(actor, id) else { return .Err("unknown driver ${id}") }
+    a.change_placed(actor, place, id, c, expressions)
+}
+
+/// The same for whoever knows where its pose is, and its name
+priv fn Arcade.change_placed(
+    mut a: Arcade, actor: u64, row: u64, id: str, c: ActorChange, expressions: [NamedWeight],
+) -> Result<(), str> {
+    let parented = a.has_parent(a.poses.number_at(row))
     if parented {
         let loc = match a.locals.get_view(id) {
             .Some(lt) => Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
@@ -407,8 +430,7 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [
         a.locals_revision += 1u64
     }
 
-    let .Some(row) = a.poses.driver_place(actor, id) else { return .Err("unknown driver ${id}") }
-    let .Some(shown) = a.poses.val_at_view(row) else { return .Err("unknown driver ${id}") }
+    let shown = a.poses.shown_at(row)
     let at: Presentation = shown.at
     // Whoever has a parent stands where its local place says
     if !parented { c.move_to(mut at)? }
@@ -463,7 +485,7 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange, expressions: [
     if c.impulse is .Some(v) { a.physics.apply(id, .Impulse { v: v })? }
     if c.force is .Some(v) { a.physics.apply(id, .Force { v: v })? }
     if c.torque is .Some(v) { a.physics.apply(id, .Torque { w: v })? }
-    if !parented && c.snap { a.poses.jump(id) }
+    if !parented && c.snap { a.poses.jump_at(row) }
     .Ok(())
 }
 

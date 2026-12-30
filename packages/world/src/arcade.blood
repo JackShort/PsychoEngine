@@ -154,6 +154,8 @@ pub struct Arcade {
     pub runtime: ArcadeRuntime
     /// Parent-before-child topological links for `propagate_transforms` & `sync_hierarchy_after_physics`.
     pub hierarchy: std.Cow<Vec<HierarchyLink>>
+    /// By the number of an actor (`Poses`): whether it is a child there. Empty when nobody is.
+    parented: std.Cow<Vec<bool>>
     /// Serialized `PluginStateStore.to_base64_json()` maintained by host-side `WorldPluginHooks`
     /// when `Arcade` runs under `world.NoPlugins` (`pe`), emitted in the exact `"nativeStates"` slot
     /// of `append_snapshot_json` so native `pe` and Wasm `WebPluginSet` digests match byte-for-byte.
@@ -199,6 +201,7 @@ pub fn Arcade.bare(
         last_steps_used: 0u64
         runtime: ArcadeRuntime.empty()
         hierarchy: std.Cow.new(Vec.new<HierarchyLink>())
+        parented: std.Cow.new(Vec.new<bool>())
         external_native_states_json: ""
         animated_catalog: AnimatedCatalog.empty()
         timelines: Timelines.empty()
@@ -933,7 +936,7 @@ priv fn arcade_of(project: Project, bodies: bool) -> Result<Arcade, str> {
     a.open_emitters(project, indices, 0u32)
     a.locals = move locals
     if !a.locals.is_empty() { a.locals_revision += 1u64 }
-    a.hierarchy = std.Cow.new(setup.roster.links(project, indices.view_of()))
+    a.set_links(setup.roster.links(project, indices.view_of()))
     check_hit_regions(project)?
     a.animated_catalog = AnimatedCatalog.from_project(project)
     a.timelines = Timelines.from_project_entities(project, indices.view_of())
@@ -1071,7 +1074,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     jb.push_raw(",\"previous\":")
     push_poses_before_json(mut jb, a.poses, .Some(a.runtime))
     if !a.locals.is_empty() { append_arcade_locals_snapshot(a, mut jb) }
-    if !a.runtime.flights.is_empty() { a.runtime.append_flights(mut jb) }
+    if !a.runtime.flights.is_empty() { a.append_flights(mut jb) }
     jb.push_raw(",\"hits\":")
     jb.push_raw(a.hits_json)
     if !a.params.specs.is_empty() || !a.params.triggers.is_empty() || !a.params.retired.is_empty() {
@@ -2560,7 +2563,6 @@ fn Arcade.step_pre_scripts_compiled(
     a.runtime.begin_material_tick()
     a.runtime.begin_camera_tick()
     a.runtime.queries_json = ""
-    a.sdk.dedup_bindings()
     a.controls.begin_tick()
     a.params.fired.clear()
     a.params.issued = 0u64
@@ -2922,13 +2924,14 @@ pub fn Arcade.switch_level(
     a.telemetry.limits = budgets.simulation
     if !setup.roster.legacy_view { a.telemetry.record_slots(slots) }
     let old_poses = std.mem.replace(mut a.poses, Poses.of(move names, move poses))
+    a.runtime.flights = a.runtime.flights.renumbered(old_poses, a.poses)
     for i in 0u64..carry_ids.len() { a.poses.carry_clock(old_poses, carry_ids[i]) }
     a.poses.jumped()
     a.open_plant_bends(project, indices)?
     a.open_emitters(project, indices, tick)
     a.locals = move locals
     a.locals_revision += 1u64
-    a.hierarchy = std.Cow.new(setup.roster.links(project, indices.view_of()))
+    a.set_links(setup.roster.links(project, indices.view_of()))
     check_hit_regions(project)?
     a.animated_catalog = AnimatedCatalog.from_project(project)
     a.timelines = Timelines.from_project_entities(project, indices.view_of())

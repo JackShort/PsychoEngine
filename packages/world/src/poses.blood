@@ -33,7 +33,7 @@ pub struct PoseRow {
     pub rotation: [f32; 4]
 }
 
-priv const NOWHERE: u32 = 4294967295u32
+const NOWHERE: u32 = 4294967295u32
 
 /// Written, but perhaps with what was there before
 priv const WRITTEN: u8 = 1u8
@@ -49,14 +49,17 @@ priv struct Pace {
     plays: bool
     /// Its layers or a fade have clocks of their own
     runs: bool
+    /// It walks by itself, so its feet are put on the ground every tick
+    walks: bool
 }
 
 priv fn Pace.of(look: ActorLook) -> Pace {
-    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false }
+    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false, walks: false }
     if look.animation is .Some(shared) {
         let a = shared.view()
         pace.rate = a.rate
         pace.runs = a.runs()
+        pace.walks = a.locomotion is .Some(_)
     }
     pace
 }
@@ -256,6 +259,15 @@ pub fn Poses.place_of(p: Poses, who: ActorId) -> Option<u64> {
     .Some(place.to_u64())
 }
 
+/// Where the pose of the actor with this number is, whichever life it is in
+@inline
+fn Poses.place_of_number(p: Poses, number: u32) -> Option<u64> {
+    let places: view Vec<u32> = p.places.view()
+    if number.to_u64() >= places.len() { return .None }
+    let place = places[number.to_u64()]
+    if place == NOWHERE { .None } else { .Some(place.to_u64()) }
+}
+
 /// Most SDK slots have the same number in the pose table. A hand-built
 /// world can use another order, so check its name before trusting the hint.
 fn Poses.driver_place(p: Poses, hint: u64, id: str) -> Option<u64> {
@@ -272,6 +284,20 @@ pub fn Poses.find(p: Poses, id: str) -> Option<u64> {
     let .Some(who) = p.ref_of(id) else { return .None }
     p.place_of(who)
 }
+
+/// Where the name of an actor stands in the order of all names
+fn Poses.name_row(p: Poses, number: u32) -> u32 {
+    let place = p.places.view()[number.to_u64()]
+    if place != NOWHERE { return p.rows.view()[place.to_u64()] }
+    for row in 0u64..p.names.len() { if p.names.val(row) == number { return row.to_u32() } }
+    NOWHERE
+}
+
+fn Poses.name_of(p: Poses, number: u32) -> view str from { p } { p.names.keys_view()[p.name_row(number).to_u64()] }
+
+/// The number of the actor whose pose is at a place that there is
+@inline
+fn Poses.number_at(p: Poses, place: u64) -> u32 { p.numbers.view()[place] }
 
 pub fn Poses.contains(p: Poses, id: str) -> bool { p.ref_of(id) is .Some(_) }
 
@@ -363,14 +389,19 @@ pub fn Poses.saved_before_at(p: Poses, place: u64) -> Option<PoseView> from { p 
     p.before_at(place)
 }
 
-/// Between adjacent script ticks, any write to a pose other than an
-/// ordinary clock advance has a saved previous pose. When the level changed
+/// Between two ticks, whether every pose still lies where it did a tick before. When the level changed
 /// or jumped, no prior mapping can be assumed.
 fn Poses.kept_order(p: Poses) -> bool { !p.reordered && !p.shifted && !p.moved_on }
 
+/// The places that somebody wrote to since the last tick was over. Of all others that `changed` does not
+/// have either, only the clocks went on.
+fn Poses.touched(p: Poses) -> [u32] { p.written.view_of() }
+
+/// Whether its feet are put on the ground every tick
 @inline
-fn Poses.clock_only(p: Poses, place: u64) -> bool {
-    p.marks[place] == 0u8 && p.stands(place)
+fn Poses.walks(p: Poses, place: u64) -> bool {
+    let paces: view Vec<Pace> = p.pace.view()
+    paces[place].walks
 }
 
 /// How the actor was shown a tick before
@@ -457,7 +488,10 @@ fn Poses.set_before(mut p: Poses, place: u64, at: Presentation, move look: std.C
 
 /// The actor jumped to where it is now, so no picture blends the way there.
 fn Poses.jump(mut p: Poses, id: str) {
-    let .Some(place) = p.find(id) else { return }
+    if p.find(id) is .Some(place) { p.jump_at(place) }
+}
+
+fn Poses.jump_at(mut p: Poses, place: u64) {
     p.set_before(place, p.ats.view()[place], p.looks.at(place).to_owned(), p.seconds_at(place))
 }
 
@@ -480,7 +514,7 @@ fn Poses.put_at(mut p: Poses, place: u64, at: Presentation) {
     ats[0u64][place] = at
 }
 
-priv fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation: [f32; 4]) {
+fn Poses.place_at(mut p: Poses, place: u64, translation: [f32; 3], rotation: [f32; 4]) {
     p.put_at(place, Presentation { translation, rotation, scale: p.ats.view()[place].scale })
 }
 
@@ -536,12 +570,16 @@ pub fn Poses.edit(mut p: Poses, who: ActorId, change: |mut ActorLook| -> ()) -> 
 /// The same with the clock of its clip
 pub fn Poses.edit_clock(mut p: Poses, who: ActorId, change: |mut ActorLook, mut f32| -> ()) -> bool {
     let .Some(place) = p.place_of(who) else { return false }
+    p.edit_clock_at(place, change)
+    true
+}
+
+fn Poses.edit_clock_at(mut p: Poses, place: u64, change: |mut ActorLook, mut f32| -> ()) {
     let seconds = p.seconds_at(place)
     let own = p.own_look(place)
     change(mut own[0u64], mut seconds)
     p.set_clock(place, seconds)
     p.keep_pace(place)
-    true
 }
 
 /// Something of an actor is shown differently that no field says: the pieces of a broken model.

@@ -154,27 +154,25 @@ fn Flight.pose(f: Flight, tick: u32, camera: Lens) -> ([f32; 3], [f32; 4]) {
     (place.to_array(), turn.normalize().to_array())
 }
 
-fn Arcade.start_flight(mut a: Arcade, id: str, tick: u32, mut change: ActorChange) -> Result<(), str> {
+/// `place` is that of its pose.
+fn Arcade.start_flight(mut a: Arcade, id: str, place: u64, tick: u32, mut change: ActorChange) -> Result<(), str> {
+    let who = a.poses.number_at(place)
     let .Some(raw) = change.flight_json.take() else {
-        if (change.translation is .Some(_) || change.navigate_json is .Some(_)) && !a.runtime.flights.is_empty() {
-            let _ = a.runtime.flights.remove(id)
-        }
+        if change.translation is .Some(_) || change.navigate_json is .Some(_) { let _ = a.runtime.flights.remove(who) }
         return .Ok(())
     }
-    if raw == "null" { let _ = a.runtime.flights.remove(id); return .Ok(()) }
+    if raw == "null" { let _ = a.runtime.flights.remove(who); return .Ok(()) }
     let order = FlightOrder.read(raw)?
     if order.curve is .None && order.velocity is .None && order.acceleration is .None
         && order.seconds is .None && order.at is .None && order.hold is .Some(hold) {
         // It may have ended while this command was on its way.
-        if a.runtime.flights.index_of(id) is .Some(slot) {
-            let f = a.runtime.flights.val(slot)
-            let age = f.age(tick)
-            a.runtime.flights.with_val_mut(slot, |mut old: Flight| -> () {
-                old.at = age
-                old.since = tick
-                old.hold = hold
-            })
-            let (translation, rotation) = a.runtime.flights.val(slot).pose(tick, a.camera)
+        if a.runtime.flights.find(who) is .Some(row) {
+            let f: Flight = a.runtime.flights.at(row)
+            f.at = f.age(tick)
+            f.since = tick
+            f.hold = hold
+            a.runtime.flights.set(who, f)
+            let (translation, rotation) = f.pose(tick, a.camera)
             change.translation = .Some(translation)
             change.rotation = .Some(rotation)
         }
@@ -184,10 +182,12 @@ fn Arcade.start_flight(mut a: Arcade, id: str, tick: u32, mut change: ActorChang
     if change.navigate_json is .Some(_) || (is_body && a.physics.entries[at_body].view().body.view().kind is .Dynamic) {
         return .Err("flight needs an actor that neither navigates nor has a dynamic Body")
     }
-    let .Some(pose) = a.poses.get_view(id) else { return .Err("unknown driver ${id}") }
     let (point, turn) = match a.locals.get_view(id) {
         .Some(local) => (local.translation, local.rotation)
-        .None => (pose.at.translation, pose.at.rotation)
+        .None => {
+            let at = a.poses.shown_at(place).at
+            (at.translation, at.rotation)
+        }
     }
     let q = pe_math.Quat.from_array(change.rotation ?? turn)
     if !q.is_finite() || q.length_squared() < 1.0e-6f32 { return .Err("degenerate quaternion") }
@@ -195,30 +195,29 @@ fn Arcade.start_flight(mut a: Arcade, id: str, tick: u32, mut change: ActorChang
     let (translation, rotation) = f.pose(tick, a.camera)
     change.translation = .Some(translation)
     change.rotation = .Some(rotation)
-    let _ = a.runtime.flights.insert(id.clone(), f)
+    a.runtime.flights.set(who, f)
     .Ok(())
 }
 
 fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
     if a.runtime.flights.is_empty() { return .Ok(()) }
-    let ended = Vec.new<str>()
+    let ended = Vec.new<u32>()
     let locked = a.runtime.frozen("physics")
     for i in 0u64..a.runtime.flights.len() {
-        let .Some(key) = a.runtime.flights.key_at(i) else { continue }
-        let .Some(who) = a.poses.ref_of(key) else { ended.push(key.to_owned()); continue }
-        let slot = who.index.to_u64()
-        let actor = if slot < a.sdk.actor_count() && a.sdk.actor(slot).id == key { slot }
-            else if a.sdk.find_actor(key) is .Some(ai) { ai }
-            else { ended.push(key.to_owned()); continue }
-        if a.sdk_on && !a.sdk.actor(actor).active { ended.push(key.to_owned()); continue }
+        let number = a.runtime.flights.owner(i)
+        let .Some(place) = a.poses.place_of_number(number) else { ended.push(number); continue }
+        let .Some(name) = a.poses.key_at(place) else { ended.push(number); continue }
+        let key = name.to_owned()
+        let .Some(actor) = a.sdk.actor_near(number.to_u64(), key) else { ended.push(number); continue }
+        if a.sdk_on && !a.sdk.actor(actor).active { ended.push(number); continue }
         let body = a.physics.find_body_present(key) is .Some(_)
         if a.runtime.frozen_actor(key) || (body && locked) { continue }
-        let f = a.runtime.flights.val(i)
+        let f: Flight = a.runtime.flights.at(i)
         let done = !f.hold && f.age(tick) >= f.seconds
-        if done { ended.push(key.to_owned()) }
+        if done { ended.push(number) }
         if f.since < tick && (!f.hold || f.face is .Some(.Camera)) {
             let (point, turn) = f.pose(tick, a.camera)
-            if body || a.locals.contains(key) {
+            if body || (!a.locals.is_empty() && a.locals.contains(key)) {
                 // A parented flight is expressed in local coordinates. A moving
                 // body needs the ordinary teleport or swept-target decision too.
                 let change = ActorChange.none()
@@ -228,14 +227,14 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
                     return .Err("actors.${a.sdk.actor(actor).id}: ${why}")
                 }
             } else {
-                let _ = a.poses.place(who, point, turn)
+                a.poses.place_at(place, point, turn)
                 let own = a.sdk.edit_spot(actor)
                 own[0u64].translation = point
                 own[0u64].rotation = turn
             }
         }
         if done && f.hide {
-            let _ = a.poses.edit(who, |mut pose: ActorLook| -> () {
+            a.poses.edit_clock_at(place, |mut pose: ActorLook, mut _: f32| -> () {
                 pose.visible = false
                 if pose.emitter.take() is .Some(eb) {
                     let bx = move eb
@@ -254,7 +253,7 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
             own[0u64].visible = false
         }
     }
-    for id in move ended { let _ = a.runtime.flights.remove(id) }
+    for i in 0u64..ended.len() { let _ = a.runtime.flights.remove(ended[i]) }
     .Ok(())
 }
 
@@ -262,24 +261,26 @@ fn Arcade.fly(mut a: Arcade, tick: u32) -> Result<(), str> {
 /// to the world change during a floating-origin rebase.
 fn Arcade.shift_flights(mut a: Arcade, delta: [f32; 3]) {
     for i in 0u64..a.runtime.flights.len() {
-        if a.runtime.flights.key_at(i) is .Some(id) && a.locals.contains(id) { continue }
-        a.runtime.flights.with_val_mut(i, |mut f: Flight| -> () {
-            for pt in 0u64..4u64 {
-                for axis in 0u64..3u64 { f.curve[pt][axis] += delta[axis] }
-            }
-        })
+        let number = a.runtime.flights.owner(i)
+        if a.locals.contains(a.poses.name_of(number)) { continue }
+        let f: Flight = a.runtime.flights.at(i)
+        for pt in 0u64..4u64 {
+            for axis in 0u64..3u64 { f.curve[pt][axis] += delta[axis] }
+        }
+        a.runtime.flights.set(number, f)
     }
 }
 
 @cold
-fn ArcadeRuntime.append_flights(rt: ArcadeRuntime, mut out: JsonBuf) {
-    if rt.flights.is_empty() { return }
+fn Arcade.append_flights(a: Arcade, mut out: JsonBuf) {
+    let flights: view ByActor<Flight> = a.runtime.flights
+    if flights.is_empty() { return }
     out.push_raw(",\"flights\":{")
-    for i in 0u64..rt.flights.len() {
-        let .Some(id) = rt.flights.key_at(i) else { continue }
-        let f = rt.flights.val(i)
+    let order = flights.in_order(a.poses)
+    for i in 0u64..order.len() {
+        let f: Flight = flights.at(order[i])
         if i != 0u64 { out.push_byte(44u8) }
-        out.push_key(id)
+        out.push_key(a.poses.name_of(flights.owner(order[i])))
         out.push_raw("{\"curve\":[")
         for j in 0u64..4u64 {
             if j != 0u64 { out.push_byte(44u8) }

@@ -256,6 +256,32 @@ struct ScriptPlaces {
     bodies: Vec<u32> = []
 }
 
+/// The actor whose pose is at `place`, as the script sees it in its row `i`
+priv fn Arcade.see_actor<S>(a: Arcade, mut run: ScriptRun<S>, place: u64, i: u64, mut seen: ScriptSeen) {
+    if i >= seen.poses.len() { return }
+    let p = a.poses.shown_at(place)
+    let parts = 0u32
+    // A scratch frame can come from another replay branch, a failed
+    // invocation or an earlier version of the program. Watch the two
+    // committed transforms of this world, independent of that cache.
+    if a.poses.before_at(place) is .Some(before) {
+        seen.stirs[i] = before.at.translation != p.at.translation
+            || before.at.rotation != p.at.rotation || before.at.scale != p.at.scale
+    }
+    seen.poses[i] = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
+    let clip_word: u32 = match p.look.clip {
+        .Some(cname) if !cname.is_empty() => run.term(cname)
+        _ => pe.NONE
+    }
+    seen.looks[i] = pe.Look {
+        tint: p.look.tint, emission: p.look.emission, opacity: p.look.opacity, sort_offset: p.look.sort_offset
+        seconds: a.poses.seconds_at(place), section_mask: p.look.section_mask, clip: clip_word, visible: p.look.visible
+    }
+    if !(p.look.light is .None) { parts |= pe.ACTOR_LIGHT }
+    if !(p.look.emitter is .None) { parts |= pe.ACTOR_EMITTER }
+    seen.parts[i] = parts
+}
+
 fn Arcade.read_script_frame<S>(
     a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen, adjacent: bool, mut places: ScriptPlaces,
 ) {
@@ -287,34 +313,16 @@ fn Arcade.read_script_frame<S>(
         seen.stirs[i] = false
         seen.parts[i] = if reuse { seen.parts[i] & (pe.ACTOR_LIGHT | pe.ACTOR_EMITTER) } else { 0u32 }
     }
-    for place in 0u64..a.poses.len() {
-        let i = places.poses[place].to_u64()
-        if i >= n { continue }
-        let .Some(p) = a.poses.val_at_view(place) else { continue }
-        if reuse && a.poses.clock_only(place) {
-            seen.looks[i].seconds = a.poses.seconds_at(place)
-            continue
+    if reuse {
+        // All clocks went on. Of the rest only what somebody wrote can be different.
+        for place in 0u64..a.poses.len() {
+            let i = places.poses[place].to_u64()
+            if i < n { seen.looks[i].seconds = a.poses.seconds_at(place) }
         }
-        seen.parts[i] = 0u32
-        let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
-        // A scratch frame can come from another replay branch, a failed
-        // invocation or an earlier version of the program. Watch the two
-        // committed transforms of this world, independent of that cache.
-        if a.poses.before_at(place) is .Some(before) {
-            seen.stirs[i] = before.at.translation != p.at.translation
-                || before.at.rotation != p.at.rotation || before.at.scale != p.at.scale
-        }
-        seen.poses[i] = next_pose
-        let clip_word: u32 = match p.look.clip {
-            .Some(cname) if !cname.is_empty() => run.term(cname)
-            _ => pe.NONE
-        }
-        seen.looks[i] = pe.Look {
-            tint: p.look.tint, emission: p.look.emission, opacity: p.look.opacity, sort_offset: p.look.sort_offset
-            seconds: a.poses.seconds_at(place), section_mask: p.look.section_mask, clip: clip_word, visible: p.look.visible
-        }
-        if !(p.look.light is .None) { seen.parts[i] |= pe.ACTOR_LIGHT }
-        if !(p.look.emitter is .None) { seen.parts[i] |= pe.ACTOR_EMITTER }
+        for place in a.poses.changed() { a.see_actor(mut run, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
+        for place in a.poses.touched() { a.see_actor(mut run, place.to_u64(), places.poses[place.to_u64()].to_u64(), mut seen) }
+    } else {
+        for place in 0u64..a.poses.len() { a.see_actor(mut run, place, places.poses[place].to_u64(), mut seen) }
     }
     // A static collider need not have a Driver or a presentation pose.
     // Plugins can reorder physics entries independently. Check the

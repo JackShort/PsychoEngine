@@ -1,0 +1,132 @@
+namespace world
+
+/// What only some of the actors have, such as a flight, by the number of the actor (`ActorId.index`). Whoever
+/// has the number finds the row without a search. Rows lie side by side in no order that means anything, so a
+/// text of them goes through `in_order`.
+@derive(Eq)
+pub struct ByActor<T> {
+    /// By the number of an actor: where its row is, or `NOWHERE`
+    seats: std.Cow<Vec<u32>>
+    /// By row: whose it is
+    owners: std.Cow<Vec<u32>>
+    rows: std.Cow<Vec<T>>
+}
+
+pub fn ByActor.new<T>() -> ByActor<T> {
+    ByActor { seats: std.Cow.new(Vec.new<u32>()), owners: std.Cow.new(Vec.new<u32>()), rows: std.Cow.new(Vec.new<T>()) }
+}
+
+@inline pub fn ByActor.len<T>(t: ByActor<T>) -> u64 { t.owners.view().len() }
+@inline pub fn ByActor.is_empty<T>(t: ByActor<T>) -> bool { t.owners.view().is_empty() }
+
+/// The row of an actor, if it has one
+@inline
+pub fn ByActor.find<T>(t: ByActor<T>, number: u32) -> Option<u64> {
+    let seats: view Vec<u32> = t.seats.view()
+    if number.to_u64() >= seats.len() { return .None }
+    let row = seats[number.to_u64()]
+    if row == NOWHERE { .None } else { .Some(row.to_u64()) }
+}
+
+@inline pub fn ByActor.contains<T>(t: ByActor<T>, number: u32) -> bool { t.find(number) is .Some(_) }
+
+/// Whose row it is
+@inline pub fn ByActor.owner<T>(t: ByActor<T>, row: u64) -> u32 { t.owners.view()[row] }
+
+@inline
+pub fn ByActor.at<T>(t: ByActor<T>, row: u64) -> view T from { t } {
+    let rows: view Vec<T> = t.rows.view()
+    rows[row]
+}
+
+pub fn ByActor.set<T: std.Clone + std.Portable + std.Shareable>(mut t: ByActor<T>, number: u32, move value: T) {
+    let held = t.find(number)
+    let rows = t.rows.edit()
+    if held is .Some(row) { rows[0u64][row] = move value; return }
+    let seats = t.seats.edit()
+    while seats[0u64].len() <= number.to_u64() { seats[0u64].push(NOWHERE) }
+    seats[0u64][number.to_u64()] = rows[0u64].len().to_u32()
+    rows[0u64].push(move value)
+    let owners = t.owners.edit()
+    owners[0u64].push(number)
+}
+
+/// Whether there was one
+pub fn ByActor.remove<T: std.Clone + std.Portable + std.Shareable>(mut t: ByActor<T>, number: u32) -> bool {
+    let .Some(row) = t.find(number) else { return false }
+    let seats = t.seats.edit()
+    let owners = t.owners.edit()
+    let rows = t.rows.edit()
+    seats[0u64][number.to_u64()] = NOWHERE
+    // The last row takes the free place.
+    let _ = owners[0u64].swap_remove(row) catch { _ => return true }
+    let _ = rows[0u64].swap_remove(row) catch { _ => return true }
+    if row < owners[0u64].len() { seats[0u64][owners[0u64][row].to_u64()] = row.to_u32() }
+    true
+}
+
+/// The rows in the order of the names of their actors
+fn ByActor.in_order<T>(t: ByActor<T>, poses: Poses) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(t.len())
+    for row in 0u64..t.len() { order.push((poses.name_row(t.owner(row)).to_u64() << 32u64) | row) }
+    order.sort()
+    for i in 0u64..order.len() { order[i] = order[i] & 0xffffffffu64 }
+    order
+}
+
+/// The same rows where the actors have other numbers. What belongs to one that is not there is gone.
+fn ByActor.renumbered<T: std.Clone + std.Portable + std.Shareable + std.Storable>(t: ByActor<T>, old: Poses, now: Poses) -> ByActor<T> {
+    let out = ByActor { seats: t.seats.clone(), owners: t.owners.clone(), rows: t.rows.clone() }
+    let numbers = Vec.filled<u32>(t.seats.view().len(), NOWHERE)
+    for row in 0u64..t.len() {
+        let number = t.owner(row)
+        if now.id_of(old.name_of(number)) is .Some(who) { numbers[number.to_u64()] = who.index } else { let _ = out.remove(number) }
+    }
+    let seats = Vec.new<u32>()
+    let owners = out.owners.edit()
+    for row in 0u64..owners[0u64].len() {
+        let number = numbers[owners[0u64][row].to_u64()]
+        owners[0u64][row] = number
+        while seats.len() <= number.to_u64() { seats.push(NOWHERE) }
+        seats[number.to_u64()] = row.to_u32()
+    }
+    out.seats = std.Cow.new(move seats)
+    out
+}
+
+test "rows by actor are found, replaced and removed by number" {
+    let t = ByActor.new<str>()
+    assert t.is_empty() && t.find(3u32) is .None && !t.remove(3u32)
+    t.set(5u32, "five")
+    t.set(2u32, "two")
+    t.set(9u32, "nine")
+    let kept = t.clone()
+    t.set(5u32, "FIVE")
+    assert t.len() == 3u64 && t.find(5u32) is .Some(five) && t.at(five) == "FIVE" && t.owner(five) == 5u32
+    assert t.remove(5u32) && !t.remove(5u32) && !t.contains(5u32) && !t.contains(4u32) && !t.contains(1000u32)
+    for (number, name) in [(2u32, "two"), (9u32, "nine")] {
+        assert t.find(number) is .Some(row) && t.at(row) == name && t.owner(row) == number
+    }
+    assert t.remove(9u32) && t.remove(2u32) && t.is_empty()
+    t.set(9u32, "again")
+    assert t.len() == 1u64 && t.find(9u32) == .Some(0u64)
+    // A copy from before is as it was.
+    assert kept.len() == 3u64 && kept.find(5u32) is .Some(old) && kept.at(old) == "five"
+}
+
+test "rows by actor go in the order of the names and follow new numbers" {
+    let pose = || -> Option<ActorPose> { .Some(ActorPose.new(Presentation.default())) }
+    let old = Poses.of(["tree", "ash", "rock"], [pose(), pose(), pose()])
+    let t = ByActor.new<u32>()
+    t.set(0u32, 10u32)
+    t.set(2u32, 12u32)
+    t.set(1u32, 11u32)
+    let order = t.in_order(old)
+    assert order.len() == 3u64
+    assert t.at(order[0u64]) == 11u32 && t.at(order[1u64]) == 12u32 && t.at(order[2u64]) == 10u32
+
+    let now = Poses.of(["new", "rock", "ash"], [pose(), pose(), pose()])
+    let moved = t.renumbered(old, now)
+    assert moved.len() == 2u64 && moved.find(1u32) is .Some(rock) && moved.at(rock) == 12u32
+    assert moved.find(2u32) is .Some(ash) && moved.at(ash) == 11u32 && !moved.contains(0u32)
+}
