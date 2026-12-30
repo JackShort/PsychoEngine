@@ -1,0 +1,2094 @@
+/// Wave W16-3: Virtual Production Binary Protocols — OSC 1.0, DMX512 / Art-Net 4,
+/// and MIDI 1.0 / MIDI 2.0 UMP / MTC Quarter-Frame Router inside `pe-cinema`.
+///
+/// Pure `@deterministic`, `caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean,
+/// adversarial bounds-checked against truncated, oversized, deeply nested, or crafted packets.
+///
+/// Contents:
+/// 1. **OSC 1.0 Binary Codec & Address Pattern Matcher**:
+///    - Exact 4-byte padded big-endian encoder/decoder for `OscMessage` & `OscBundle`
+///      (64-bit NTP timetag, `,i` int32, `,f` float32, `,s` string, `,b` blob,
+///      `,T`/`,F`/`,N` bool/nil, `,h` int64, `,d` float64, `,t` timetag).
+///    - Bounded-step OSC 1.0 address pattern matcher (`*`, `?`, `[a-z]`, `[!a-z]`, `{foo,bar}`).
+/// 2. **DMX512 & Art-Net 4 (`ArtDmx` OpCode `0x5000`)**:
+///    - 512-channel universe buffer + smooth deterministic crossfade.
+///    - Fixture patching: `RgbFixture`, `RgbwFixture`, `MovingHeadFixture` (16-bit pan/tilt +
+///      dimmer + RGBW + color temperature Kelvin + strobe).
+///    - Exact Art-Net 4 `ArtDmx` 18-byte header (`"Art-Net\0"`, little-endian OpCode `0x5000`,
+///      big-endian ProtVer `14`, Seq, Physical, SubUni, Net, big-endian Length) + payload codec.
+/// 3. **MIDI 1.0 + MIDI 2.0 UMP (Universal MIDI Packet) + MTC Quarter-Frame + `MidiRouter`**:
+///    - Full MIDI 1.0 Channel Voice + running-status stream decoder & encoder + 14-bit CC pairs.
+///    - MIDI 2.0 UMP (M2-104-UM) 32-bit/64-bit packet decoder & encoder (16-bit velocity,
+///      32-bit high-res CC / pitch bend / pressure!).
+///    - Exact MIDI Time Code (MTC) 8-piece Quarter-Frame reassembler -> `SmpteTimecode`
+///      (plus canonical encoder for round-trip verification).
+///    - Deterministic `MidiRouter` mapping CC/14-bit CC/MIDI 2.0 32-bit CC/Note/PitchBend
+///      into normalized `0..1` controls with exponential smoothing & O(1) dormancy.
+namespace pe_cinema
+
+priv const OSC_MAX_BUNDLE_DEPTH: u32 = 16u32
+priv const OSC_MAX_PACKET_BYTES: u64 = 1_048_576u64
+priv const OSC_MAX_MATCH_STEPS: u32 = 4096u32
+priv const OSC_BUNDLE_HEADER: [u8; 8] = [35u8, 98u8, 117u8, 110u8, 100u8, 108u8, 101u8, 0u8] // "#bundle\0"
+
+pub const ARTNET_ID: [u8; 8] = [65u8, 114u8, 116u8, 45u8, 78u8, 101u8, 116u8, 0u8] // "Art-Net\0"
+pub const ARTNET_OPCODE_DMX: u16 = 0x5000u16
+pub const ARTNET_PROT_VER: u16 = 14u16
+pub const DMX_CHANNEL_COUNT: u64 = 512u64
+
+// ============================================================================
+// Big-Endian Wire Helpers (Shared by OSC, Art-Net, MIDI 2.0 UMP)
+// ============================================================================
+
+@deterministic
+priv fn vp_put_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+@deterministic
+priv fn vp_put_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn vp_put_u64_be(mut out: Vec<u8>, v: u64) {
+    vp_put_u32_be(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+    vp_put_u32_be(mut out, (v & 0xffff_ffffu64).to_u32())
+}
+
+@deterministic
+priv fn vp_get_u16_be(bs: [u8], mut off: u64) -> u16 fails { CinemaError } {
+    if off + 2u64 > bs.len() { fail cin_err("VP truncated u16_be") }
+    let v = (bs[off].to_u16() << 8u16) | bs[off + 1u64].to_u16()
+    off += 2u64
+    v
+}
+
+@deterministic
+priv fn vp_get_u32_be(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("VP truncated u32_be") }
+    let v = (bs[off].to_u32() << 24u32)
+        | (bs[off + 1u64].to_u32() << 16u32)
+        | (bs[off + 2u64].to_u32() << 8u32)
+        | bs[off + 3u64].to_u32()
+    off += 4u64
+    v
+}
+
+@deterministic
+priv fn vp_get_u64_be(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let hi = vp_get_u32_be(bs, mut off)?.to_u64()
+    let lo = vp_get_u32_be(bs, mut off)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+// ============================================================================
+// 1. OSC 1.0 Binary Codec & Address Pattern Matcher
+// ============================================================================
+
+/// 64-bit NTP timetag used in OSC 1.0 bundles and `,t` arguments (8 B).
+@derive(Copy, Eq, Show)
+pub struct OscTimetag {
+    pub seconds: u32
+    pub fraction: u32
+}
+
+@deterministic
+pub fn OscTimetag.immediate() -> OscTimetag {
+    OscTimetag { seconds: 0u32, fraction: 1u32 }
+}
+
+@deterministic
+pub fn OscTimetag.from_seconds(sec: f64) -> OscTimetag {
+    if !std.f64.is_finite(sec) || sec <= 0.0 {
+        return OscTimetag.immediate()
+    }
+    let whole = std.f64.floor(sec)
+    let clamped_whole = pe_math.f64_clamp(whole, 0.0, 4294967295.0)
+    let frac = pe_math.f64_clamp(sec - whole, 0.0, 0.999999999767)
+    let frac_u32 = pe_math.f64_clamp(std.f64.round(frac * 4294967296.0), 0.0, 4294967295.0).to_u32()
+    OscTimetag { seconds: clamped_whole.to_u32(), fraction: frac_u32 }
+}
+
+@deterministic
+pub fn OscTimetag.to_seconds(t: OscTimetag) -> f64 {
+    t.seconds.to_f64() + (t.fraction.to_f64() / 4294967296.0)
+}
+
+/// Typed OSC 1.0 argument value.
+@derive(Eq, Show)
+pub enum OscArg {
+    Int32 { value: i32 }
+    Float32 { value: f32 }
+    Str { value: str }
+    Blob { data: Vec<u8> }
+    Bool { value: bool }
+    Nil
+    Int64 { value: i64 }
+    Float64 { value: f64 }
+    Timetag { value: OscTimetag }
+}
+
+@deterministic
+pub fn OscArg.clone_arg(a: OscArg) -> OscArg {
+    match a {
+        .Int32 { value } => .Int32 { value }
+        .Float32 { value } => .Float32 { value }
+        .Str { value } => .Str { value: value.clone() }
+        .Blob { data } => {
+            let cp = Vec.with_capacity<u8>(data.len())
+            for i in 0u64..data.len() { cp.push(data[i]) }
+            .Blob { data: move cp }
+        }
+        .Bool { value } => .Bool { value }
+        .Nil => .Nil
+        .Int64 { value } => .Int64 { value }
+        .Float64 { value } => .Float64 { value }
+        .Timetag { value } => .Timetag { value }
+    }
+}
+
+@deterministic
+pub fn OscArg.type_tag_byte(a: OscArg) -> u8 {
+    match a {
+        .Int32 { value: _ } => 105u8   // 'i'
+        .Float32 { value: _ } => 102u8 // 'f'
+        .Str { value: _ } => 115u8     // 's'
+        .Blob { data: _ } => 98u8      // 'b'
+        .Bool { value } => if value { 84u8 } else { 70u8 } // 'T' / 'F'
+        .Nil => 78u8                   // 'N'
+        .Int64 { value: _ } => 104u8   // 'h'
+        .Float64 { value: _ } => 100u8 // 'd'
+        .Timetag { value: _ } => 116u8 // 't'
+    }
+}
+
+/// Decoded/authored OSC 1.0 message (`address` + typed `args`).
+pub struct OscMessage {
+    pub address: str
+    pub args: Vec<OscArg>
+}
+
+@deterministic
+pub fn OscMessage.new(address: str) -> OscMessage {
+    OscMessage { address: address.clone(), args: Vec.new<OscArg>() }
+}
+
+@deterministic
+pub fn OscMessage.push_arg(mut m: OscMessage, move arg: OscArg) {
+    m.args.push(move arg)
+}
+
+@deterministic
+pub fn OscMessage.clone_msg(m: OscMessage) -> OscMessage {
+    let args = Vec.with_capacity<OscArg>(m.args.len())
+    for i in 0u64..m.args.len() { args.push(m.args[i].clone_arg()) }
+    OscMessage { address: m.address.clone(), args: move args }
+}
+
+/// Decoded/authored OSC 1.0 bundle (`timetag` + nested `OscPacket` elements).
+pub struct OscBundle {
+    pub timetag: OscTimetag
+    pub elements: Vec<OscPacket>
+}
+
+@deterministic
+pub fn OscBundle.new(timetag: OscTimetag) -> OscBundle {
+    OscBundle { timetag, elements: Vec.new<OscPacket>() }
+}
+
+@deterministic
+pub fn OscBundle.push_element(mut b: OscBundle, move pkt: OscPacket) {
+    b.elements.push(move pkt)
+}
+
+/// Top-level OSC 1.0 wire packet (`Message` or `Bundle`).
+pub enum OscPacket {
+    Message { msg: OscMessage }
+    Bundle { bundle: OscBundle }
+}
+
+@deterministic
+priv fn osc_put_padded_str(mut out: Vec<u8>, s: str) fails { CinemaError } {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        if bs[i] == 0u8 { fail cin_err("OSC string cannot contain embedded NUL byte") }
+        out.push(bs[i])
+    }
+    // OSC 1.0 requires at least 1 NUL terminator, padded to next 4-byte boundary.
+    out.push(0u8)
+    let rem = out.len() % 4u64
+    if rem != 0u64 {
+        let pad = 4u64 - rem
+        for _ in 0u64..pad { out.push(0u8) }
+    }
+}
+
+@deterministic
+priv fn osc_get_padded_str(bs: [u8], mut off: u64) -> str fails { CinemaError } {
+    if off >= bs.len() || (off % 4u64) != 0u64 {
+        fail cin_err("OSC string misaligned or truncated")
+    }
+    let start = off
+    let nul_pos: i64 = -1i64
+    let i = off
+    while i < bs.len() {
+        if bs[i] == 0u8 {
+            nul_pos = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if nul_pos < 0i64 { fail cin_err("OSC string missing NUL terminator") }
+    let end_u = nul_pos.to_u64()
+    // Advance past NUL + 0..3 zero padding bytes to next 4-byte boundary.
+    let next_off = ((end_u + 1u64) + 3u64) & (~3u64)
+    if next_off > bs.len() { fail cin_err("OSC string truncated padding") }
+    for p in (end_u + 1u64)..next_off {
+        if bs[p] != 0u8 { fail cin_err("OSC string non-zero padding byte") }
+    }
+    let s = std.text.from_utf8_lossy(bs[start..end_u])
+    off = next_off
+    s
+}
+
+/// Encodes an `OscMessage` into an exact 4-byte aligned OSC 1.0 binary datagram.
+@deterministic
+pub fn encode_osc_message(msg: OscMessage) -> Vec<u8> fails { CinemaError } {
+    let ab: [u8] = msg.address
+    if ab.is_empty() || ab[0u64] != 47u8 {
+        fail cin_err("OSC address must start with '/'")
+    }
+    let out = Vec.with_capacity<u8>(64u64)
+    osc_put_padded_str(mut out, msg.address)?
+
+    // Type tag string: ',' followed by 1 byte per arg, 4-byte NUL padded
+    let tags = std.bytes.Bytes.with_capacity(1u64 + msg.args.len())
+    tags.push_byte(44u8) // ','
+    for i in 0u64..msg.args.len() {
+        tags.push_byte(msg.args[i].type_tag_byte())
+    }
+    let tag_str = std.text.from_utf8_lossy(tags.view_of())
+    osc_put_padded_str(mut out, tag_str)?
+
+    // Big-endian aligned argument payloads
+    for i in 0u64..msg.args.len() {
+        match msg.args[i] {
+            .Int32 { value } => vp_put_u32_be(mut out, value.to_u32())
+            .Float32 { value } => vp_put_u32_be(mut out, std.f32.to_bits(value))
+            .Str { value } => osc_put_padded_str(mut out, value)?
+            .Blob { data } => {
+                if data.len() > OSC_MAX_PACKET_BYTES { fail cin_err("OSC blob exceeds size cap") }
+                vp_put_u32_be(mut out, data.len().to_u32())
+                for k in 0u64..data.len() { out.push(data[k]) }
+                let rem = data.len() % 4u64
+                if rem != 0u64 {
+                    let pad = 4u64 - rem
+                    for _ in 0u64..pad { out.push(0u8) }
+                }
+            }
+            .Bool { value: _ } => {}
+            .Nil => {}
+            .Int64 { value } => vp_put_u64_be(mut out, value.to_u64())
+            .Float64 { value } => vp_put_u64_be(mut out, std.f64.to_bits(value))
+            .Timetag { value } => {
+                vp_put_u32_be(mut out, value.seconds)
+                vp_put_u32_be(mut out, value.fraction)
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a bounds-checked OSC 1.0 binary message (validates 4-byte alignment,
+/// address prefix `'/'`, type tags, and blob lengths BEFORE allocation).
+@deterministic
+pub fn decode_osc_message(bytes: [u8]) -> OscMessage fails { CinemaError } {
+    if bytes.len() < 8u64 || (bytes.len() % 4u64) != 0u64 || bytes.len() > OSC_MAX_PACKET_BYTES {
+        fail cin_err("OSC message invalid length or non-4-byte alignment")
+    }
+    let off: u64 = 0u64
+    let address = osc_get_padded_str(bytes, mut off)?
+    let ab: [u8] = address
+    if ab.is_empty() || ab[0u64] != 47u8 {
+        fail cin_err("OSC decoded address must begin with '/'")
+    }
+    let tag_str = osc_get_padded_str(bytes, mut off)?
+    let tb: [u8] = tag_str
+    if tb.is_empty() || tb[0u64] != 44u8 {
+        fail cin_err("OSC type tag string must begin with ','")
+    }
+    let arg_count = tb.len() - 1u64
+    // Pre-validate every type tag and minimum payload bytes BEFORE allocating `args`.
+    let min_payload_bytes: u64 = 0u64
+    for ti in 1u64..tb.len() {
+        let tag = tb[ti]
+        if tag == 105u8 || tag == 102u8 || tag == 115u8 || tag == 98u8 {
+            min_payload_bytes += 4u64
+        } else if tag == 104u8 || tag == 100u8 || tag == 116u8 {
+            min_payload_bytes += 8u64
+        } else if tag == 84u8 || tag == 70u8 || tag == 78u8 {
+            // 0 payload bytes
+        } else {
+            fail cin_err("unsupported OSC type tag")
+        }
+    }
+    let rem_after_tags = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+    if min_payload_bytes > rem_after_tags {
+        fail cin_err("OSC payload shorter than required by type tag string")
+    }
+    let args = Vec.with_capacity<OscArg>(arg_count)
+
+    for ti in 1u64..tb.len() {
+        let tag = tb[ti]
+        if tag == 105u8 { // 'i'
+            let v = vp_get_u32_be(bytes, mut off)?.to_i32()
+            args.push(.Int32 { value: v })
+        } else if tag == 102u8 { // 'f'
+            let bits = vp_get_u32_be(bytes, mut off)?
+            args.push(.Float32 { value: std.f32.from_bits(bits) })
+        } else if tag == 115u8 { // 's'
+            let s = osc_get_padded_str(bytes, mut off)?
+            args.push(.Str { value: move s })
+        } else if tag == 98u8 { // 'b'
+            let blen_i = vp_get_u32_be(bytes, mut off)?.to_i32()
+            if blen_i < 0i32 { fail cin_err("OSC negative blob length") }
+            let blen = blen_i.to_u64()
+            let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+            let padded = (blen + 3u64) & (~3u64)
+            if blen > OSC_MAX_PACKET_BYTES || padded > rem {
+                fail cin_err("OSC blob length exceeds remaining packet bytes")
+            }
+            let blob = Vec.with_capacity<u8>(blen)
+            for k in 0u64..blen { blob.push(bytes[off + k]) }
+            for p in (off + blen)..(off + padded) {
+                if bytes[p] != 0u8 { fail cin_err("OSC blob non-zero padding byte") }
+            }
+            off += padded
+            args.push(.Blob { data: move blob })
+        } else if tag == 84u8 { // 'T'
+            args.push(.Bool { value: true })
+        } else if tag == 70u8 { // 'F'
+            args.push(.Bool { value: false })
+        } else if tag == 78u8 { // 'N'
+            args.push(.Nil)
+        } else if tag == 104u8 { // 'h'
+            let v = vp_get_u64_be(bytes, mut off)?.to_i64()
+            args.push(.Int64 { value: v })
+        } else if tag == 100u8 { // 'd'
+            let bits = vp_get_u64_be(bytes, mut off)?
+            args.push(.Float64 { value: std.f64.from_bits(bits) })
+        } else if tag == 116u8 { // 't'
+            let secs = vp_get_u32_be(bytes, mut off)?
+            let frac = vp_get_u32_be(bytes, mut off)?
+            args.push(.Timetag { value: OscTimetag { seconds: secs, fraction: frac } })
+        } else {
+            fail cin_err("unsupported OSC type tag")
+        }
+    }
+
+    if off != bytes.len() {
+        fail cin_err("OSC message trailing unparsed bytes")
+    }
+    OscMessage { address: move address, args: move args }
+}
+
+@deterministic
+priv fn encode_osc_packet_depth(pkt: OscPacket, depth: u32) -> Vec<u8> fails { CinemaError } {
+    if depth > OSC_MAX_BUNDLE_DEPTH {
+        fail cin_err("OSC bundle nesting depth exceeded")
+    }
+    match pkt {
+        .Message { msg } => encode_osc_message(msg)?
+        .Bundle { bundle } => {
+            let out = Vec.with_capacity<u8>(64u64)
+            for i in 0u64..8u64 { out.push(OSC_BUNDLE_HEADER[i]) }
+            vp_put_u32_be(mut out, bundle.timetag.seconds)
+            vp_put_u32_be(mut out, bundle.timetag.fraction)
+            for i in 0u64..bundle.elements.len() {
+                let elem_bytes = encode_osc_packet_depth(bundle.elements[i], depth + 1u32)?
+                if elem_bytes.len() > OSC_MAX_PACKET_BYTES {
+                    fail cin_err("OSC bundle element exceeds size cap")
+                }
+                vp_put_u32_be(mut out, elem_bytes.len().to_u32())
+                for k in 0u64..elem_bytes.len() { out.push(elem_bytes[k]) }
+            }
+            out
+        }
+    }
+}
+
+/// Encodes an `OscPacket` (`Message` or nested `Bundle`) to canonical OSC 1.0 bytes.
+@deterministic
+pub fn encode_osc_packet(pkt: OscPacket) -> Vec<u8> fails { CinemaError } {
+    encode_osc_packet_depth(pkt, 0u32)?
+}
+
+@deterministic
+priv fn osc_is_bundle_bytes(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    for i in 0u64..8u64 {
+        if bytes[i] != OSC_BUNDLE_HEADER[i] { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn decode_osc_packet_depth(bytes: [u8], depth: u32) -> OscPacket fails { CinemaError } {
+    if depth > OSC_MAX_BUNDLE_DEPTH {
+        fail cin_err("OSC bundle max recursion depth exceeded")
+    }
+    if bytes.len() < 8u64 || (bytes.len() % 4u64) != 0u64 || bytes.len() > OSC_MAX_PACKET_BYTES {
+        fail cin_err("OSC packet invalid size or alignment")
+    }
+    if !osc_is_bundle_bytes(bytes) {
+        let msg = decode_osc_message(bytes)?
+        return .Message { msg: move msg }
+    }
+    if bytes.len() < 16u64 {
+        fail cin_err("OSC bundle shorter than 16-byte header")
+    }
+    let off: u64 = 8u64
+    let seconds = vp_get_u32_be(bytes, mut off)?
+    let fraction = vp_get_u32_be(bytes, mut off)?
+    let elements = Vec.new<OscPacket>()
+    while off < bytes.len() {
+        let elem_i = vp_get_u32_be(bytes, mut off)?.to_i32()
+        if elem_i <= 0i32 { fail cin_err("OSC bundle element size must be positive") }
+        let elem_len = elem_i.to_u64()
+        let rem = bytes.len() - off
+        if (elem_len % 4u64) != 0u64 || elem_len > rem {
+            fail cin_err("OSC bundle element size misaligned or exceeds remaining bytes")
+        }
+        let sub = decode_osc_packet_depth(bytes[off..(off + elem_len)], depth + 1u32)?
+        elements.push(move sub)
+        off += elem_len
+    }
+    .Bundle { bundle: OscBundle { timetag: OscTimetag { seconds, fraction }, elements: move elements } }
+}
+
+/// Bounds-checked OSC 1.0 packet decoder (`Message` or recursively nested `Bundle`).
+@deterministic
+pub fn decode_osc_packet(bytes: [u8]) -> OscPacket fails { CinemaError } {
+    decode_osc_packet_depth(bytes, 0u32)?
+}
+
+// --- OSC 1.0 Address Pattern Matcher (`*`, `?`, `[a-z]`, `[!a-z]`, `{foo,bar}`) ---
+
+@deterministic
+priv fn osc_match_part(
+    pat: [u8],
+    pi: u64,
+    addr: [u8],
+    ai: u64,
+    mut steps: u32,
+) -> bool {
+    if steps >= OSC_MAX_MATCH_STEPS { return false }
+    steps += 1u32
+
+    if pi == pat.len() && ai == addr.len() { return true }
+    if pi == pat.len() { return false }
+
+    let pc = pat[pi]
+    if pc == 42u8 { // '*' matches 0+ non-'/' characters
+        // Collapse consecutive '*' for ReDoS immunity
+        let next_pi = pi + 1u64
+        while next_pi < pat.len() && pat[next_pi] == 42u8 { next_pi += 1u64 }
+        // Try matching 0 chars first, then 1, 2, ...
+        let k = ai
+        while k <= addr.len() {
+            if osc_match_part(pat, next_pi, addr, k, mut steps) { return true }
+            if k == addr.len() || addr[k] == 47u8 { break }
+            k += 1u64
+        }
+        return false
+    }
+
+    if pc == 123u8 { // '{foo,bar,...}' brace alternation
+        let close_pos: i64 = -1i64
+        for j in (pi + 1u64)..pat.len() {
+            if pat[j] == 125u8 { close_pos = j.to_i64(); break }
+            if pat[j] == 47u8 || pat[j] == 123u8 { return false }
+        }
+        if close_pos < 0i64 { return false }
+        let close_u = close_pos.to_u64()
+        let alt_start = pi + 1u64
+        let j = alt_start
+        while j <= close_u {
+            if j == close_u || pat[j] == 44u8 { // ',' or '}'
+                let alt_len = j - alt_start
+                if ai + alt_len <= addr.len() {
+                    let ok = for m in 0u64..alt_len {
+                        if addr[ai + m] != pat[alt_start + m] || addr[ai + m] == 47u8 {
+                            break false
+                        }
+                    } else { true }
+                    if ok && osc_match_part(pat, close_u + 1u64, addr, ai + alt_len, mut steps) {
+                        return true
+                    }
+                }
+                alt_start = j + 1u64
+            }
+            j += 1u64
+        }
+        return false
+    }
+
+    if ai == addr.len() { return false }
+    let ac = addr[ai]
+
+    if pc == 63u8 { // '?' matches any single char except '/'
+        if ac == 47u8 { return false }
+        return osc_match_part(pat, pi + 1u64, addr, ai + 1u64, mut steps)
+    }
+
+    if pc == 91u8 { // '[...]' character class / range / negated '[!...]'
+        if ac == 47u8 { return false }
+        let close_pos: i64 = -1i64
+        for j in (pi + 1u64)..pat.len() {
+            if pat[j] == 93u8 { close_pos = j.to_i64(); break }
+            if pat[j] == 47u8 { return false }
+        }
+        if close_pos < 0i64 { return false }
+        let close_u = close_pos.to_u64()
+        let idx = pi + 1u64
+        let negate = false
+        if idx < close_u && pat[idx] == 33u8 { // '!'
+            negate = true
+            idx += 1u64
+        }
+        let matched = false
+        while idx < close_u {
+            if idx + 2u64 < close_u && pat[idx + 1u64] == 45u8 { // '-' range
+                let lo = pat[idx]
+                let hi = pat[idx + 2u64]
+                if lo <= hi && ac >= lo && ac <= hi { matched = true }
+                idx += 3u64
+            } else {
+                if ac == pat[idx] { matched = true }
+                idx += 1u64
+            }
+        }
+        let pass = if negate { !matched } else { matched }
+        if !pass { return false }
+        return osc_match_part(pat, close_u + 1u64, addr, ai + 1u64, mut steps)
+    }
+
+    if pc != ac { return false }
+    osc_match_part(pat, pi + 1u64, addr, ai + 1u64, mut steps)
+}
+
+/// Exact OSC 1.0 address pattern matcher supporting `*`, `?`, `[a-z]`, `[!a-z]`, and `{foo,bar}`.
+/// Step-bounded to prevent exponential backtracking DoS.
+@deterministic
+pub fn osc_match_pattern(pattern: str, address: str) -> bool {
+    let pb: [u8] = pattern
+    let ab: [u8] = address
+    if pb.is_empty() || ab.is_empty() || pb[0u64] != 47u8 || ab[0u64] != 47u8 {
+        return false
+    }
+    if pb.len() > 1024u64 || ab.len() > 1024u64 { return false }
+    let steps: u32 = 0u32
+    osc_match_part(pb, 0u64, ab, 0u64, mut steps)
+}
+
+// ============================================================================
+// 2. DMX512 Universe, Fixture Patching & Art-Net 4 (`ArtDmx` OpCode `0x5000`)
+// ============================================================================
+
+/// 512-channel DMX512 universe buffer (1-indexed channel API `1..=512`; move-only, 0 large-copy).
+pub struct DmxUniverse {
+    pub net: u8
+    pub subnet: u8
+    pub universe: u8
+    pub channels: Vec<u8>
+}
+
+@deterministic
+pub fn DmxUniverse.new(net: u8, subnet: u8, universe: u8) -> DmxUniverse {
+    let ch = Vec.with_capacity<u8>(DMX_CHANNEL_COUNT)
+    for _ in 0u64..DMX_CHANNEL_COUNT { ch.push(0u8) }
+    DmxUniverse {
+        net: net & 0x7fu8
+        subnet: subnet & 0x0fu8
+        universe: universe & 0x0fu8
+        channels: move ch
+    }
+}
+
+@deterministic
+pub fn DmxUniverse.clone_universe(u: DmxUniverse) -> DmxUniverse {
+    let ch = Vec.with_capacity<u8>(u.channels.len())
+    for i in 0u64..u.channels.len() { ch.push(u.channels[i]) }
+    DmxUniverse { net: u.net, subnet: u.subnet, universe: u.universe, channels: move ch }
+}
+
+@deterministic
+pub fn DmxUniverse.sub_uni_byte(u: DmxUniverse) -> u8 {
+    ((u.subnet & 0x0fu8) << 4u8) | (u.universe & 0x0fu8)
+}
+
+@deterministic
+pub fn DmxUniverse.blackout(mut u: DmxUniverse) {
+    for i in 0u64..u.channels.len() { u.channels[i] = 0u8 }
+}
+
+/// Sets 1-based DMX channel (`1..=512`) to `val`. Returns `false` if out-of-range.
+@deterministic
+pub fn DmxUniverse.set_channel(mut u: DmxUniverse, ch_1based: u16, val: u8) -> bool {
+    if ch_1based == 0u16 || ch_1based.to_u64() > u.channels.len() { return false }
+    u.channels[ch_1based.to_u64() - 1u64] = val
+    true
+}
+
+/// Reads 1-based DMX channel (`1..=512`); returns `0` if out-of-range.
+@deterministic
+pub fn DmxUniverse.get_channel(u: DmxUniverse, ch_1based: u16) -> u8 {
+    if ch_1based == 0u16 || ch_1based.to_u64() > u.channels.len() { return 0u8 }
+    u.channels[ch_1based.to_u64() - 1u64]
+}
+
+/// Writes a 16-bit big-endian (coarse MSB at `ch`, fine LSB at `ch + 1`) DMX parameter.
+@deterministic
+pub fn DmxUniverse.set_u16_be(mut u: DmxUniverse, ch_1based: u16, val: u16) -> bool {
+    if ch_1based == 0u16 || (ch_1based.to_u64() + 1u64) > u.channels.len() { return false }
+    let idx = ch_1based.to_u64() - 1u64
+    u.channels[idx] = ((val >> 8u16) & 0xffu16).to_u8()
+    u.channels[idx + 1u64] = (val & 0xffu16).to_u8()
+    true
+}
+
+/// Reads a 16-bit big-endian (coarse MSB at `ch`, fine LSB at `ch + 1`) DMX parameter.
+@deterministic
+pub fn DmxUniverse.get_u16_be(u: DmxUniverse, ch_1based: u16) -> u16 {
+    if ch_1based == 0u16 || (ch_1based.to_u64() + 1u64) > u.channels.len() { return 0u16 }
+    let idx = ch_1based.to_u64() - 1u64
+    (u.channels[idx].to_u16() << 8u16) | u.channels[idx + 1u64].to_u16()
+}
+
+/// Smooth deterministic in-place crossfade `dst = lerp(a, b, alpha)` across all 512 channels (0 allocs).
+@deterministic
+pub fn DmxUniverse.crossfade_into(mut dst: DmxUniverse, a: DmxUniverse, b: DmxUniverse, alpha_in: f64) {
+    let t = if std.f64.is_finite(alpha_in) { pe_math.f64_clamp(alpha_in, 0.0, 1.0) } else { 0.0 }
+    let inv = 1.0 - t
+    let n = std.num.min(dst.channels.len(), std.num.min(a.channels.len(), b.channels.len()))
+    for i in 0u64..n {
+        let v = std.f64.round(a.channels[i].to_f64() * inv + b.channels[i].to_f64() * t)
+        dst.channels[i] = pe_math.f64_clamp(v, 0.0, 255.0).to_u8()
+    }
+}
+
+/// Smooth deterministic universe crossfade returning a newly blended `DmxUniverse`.
+@deterministic
+pub fn DmxUniverse.crossfade(a: DmxUniverse, b: DmxUniverse, alpha: f64) -> DmxUniverse {
+    let out = DmxUniverse.new(a.net, a.subnet, a.universe)
+    out.crossfade_into(a, b, alpha)
+    out
+}
+
+/// Deterministic BLAKE3 digest of a `DmxUniverse`.
+@deterministic
+pub fn DmxUniverse.digest(u: DmxUniverse) -> str {
+    let buf = Vec.with_capacity<u8>(516u64)
+    buf.push(u.net)
+    buf.push(u.subnet)
+    buf.push(u.universe)
+    for i in 0u64..u.channels.len() { buf.push(u.channels[i]) }
+    pe_codec.digest(buf.view_of())
+}
+
+// --- DMX512 Fixture Patching (`RgbFixture`, `RgbwFixture`, `MovingHeadFixture`) ---
+
+@deterministic
+priv fn dmx_norm_to_u8(v: f64) -> u8 {
+    let c = if std.f64.is_finite(v) { pe_math.f64_clamp(v, 0.0, 1.0) } else { 0.0 }
+    pe_math.f64_clamp(std.f64.round(c * 255.0), 0.0, 255.0).to_u8()
+}
+
+@deterministic
+priv fn dmx_norm_to_u16(v: f64) -> u16 {
+    let c = if std.f64.is_finite(v) { pe_math.f64_clamp(v, 0.0, 1.0) } else { 0.0 }
+    pe_math.f64_clamp(std.f64.round(c * 65535.0), 0.0, 65535.0).to_u16()
+}
+
+/// 3-channel RGB DMX fixture (`start_channel .. start_channel + 2`, 8 B).
+@derive(Copy, Eq, Show)
+pub struct RgbFixture {
+    pub start_channel: u16
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+@deterministic
+pub fn RgbFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64) -> RgbFixture {
+    RgbFixture {
+        start_channel
+        r: dmx_norm_to_u8(r)
+        g: dmx_norm_to_u8(g)
+        b: dmx_norm_to_u8(b)
+    }
+}
+
+@deterministic
+pub fn RgbFixture.patch_into(f: RgbFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 2u64) > u.channels.len() { return false }
+    let _ = u.set_channel(f.start_channel, f.r)
+    let _ = u.set_channel(f.start_channel + 1u16, f.g)
+    let _ = u.set_channel(f.start_channel + 2u16, f.b)
+    true
+}
+
+@deterministic
+pub fn RgbFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbFixture {
+    RgbFixture {
+        start_channel
+        r: u.get_channel(start_channel)
+        g: u.get_channel(start_channel + 1u16)
+        b: u.get_channel(start_channel + 2u16)
+    }
+}
+
+/// 4-channel RGBW DMX fixture (`start_channel .. start_channel + 3`, 8 B).
+@derive(Copy, Eq, Show)
+pub struct RgbwFixture {
+    pub start_channel: u16
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub w: u8
+}
+
+@deterministic
+pub fn RgbwFixture.from_normalized(start_channel: u16, r: f64, g: f64, b: f64, w: f64) -> RgbwFixture {
+    RgbwFixture {
+        start_channel
+        r: dmx_norm_to_u8(r)
+        g: dmx_norm_to_u8(g)
+        b: dmx_norm_to_u8(b)
+        w: dmx_norm_to_u8(w)
+    }
+}
+
+@deterministic
+pub fn RgbwFixture.patch_into(f: RgbwFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 3u64) > u.channels.len() { return false }
+    let _ = u.set_channel(f.start_channel, f.r)
+    let _ = u.set_channel(f.start_channel + 1u16, f.g)
+    let _ = u.set_channel(f.start_channel + 2u16, f.b)
+    let _ = u.set_channel(f.start_channel + 3u16, f.w)
+    true
+}
+
+@deterministic
+pub fn RgbwFixture.read_from(start_channel: u16, u: DmxUniverse) -> RgbwFixture {
+    RgbwFixture {
+        start_channel
+        r: u.get_channel(start_channel)
+        g: u.get_channel(start_channel + 1u16)
+        b: u.get_channel(start_channel + 2u16)
+        w: u.get_channel(start_channel + 3u16)
+    }
+}
+
+/// 11-channel 16-bit Studio Moving-Head Fixture profile (72 B < 104 B, move-only for safety):
+/// - `+0,+1`: 16-bit Pan (MSB, LSB) over `[0 .. pan_range_deg]` (default 540 deg)
+/// - `+2,+3`: 16-bit Tilt (MSB, LSB) over `[0 .. tilt_range_deg]` (default 270 deg)
+/// - `+4`: Master Dimmer (`0..255` mapped from `0.0..1.0`)
+/// - `+5,+6,+7,+8`: RGBW (`0..255`)
+/// - `+9`: Color Temperature Kelvin (`min_kelvin .. max_kelvin`, default `2700 K .. 6500 K`)
+/// - `+10`: Strobe / Shutter (`0..255`)
+@derive(Eq, Show)
+pub struct MovingHeadFixture {
+    pub start_channel: u16
+    pub pan_deg: f64
+    pub tilt_deg: f64
+    pub dimmer: f64
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub w: u8
+    pub color_temp_kelvin: f64
+    pub strobe: u8
+    pub pan_range_deg: f64
+    pub tilt_range_deg: f64
+    pub min_kelvin: f64
+    pub max_kelvin: f64
+}
+
+@deterministic
+pub fn MovingHeadFixture.new(start_channel: u16) -> MovingHeadFixture {
+    MovingHeadFixture {
+        start_channel
+        pan_deg: 270.0
+        tilt_deg: 135.0
+        dimmer: 1.0
+        r: 255u8
+        g: 255u8
+        b: 255u8
+        w: 255u8
+        color_temp_kelvin: 5600.0
+        strobe: 0u8
+        pan_range_deg: 540.0
+        tilt_range_deg: 270.0
+        min_kelvin: 2700.0
+        max_kelvin: 6500.0
+    }
+}
+
+@deterministic
+pub fn MovingHeadFixture.clone_fixture(f: MovingHeadFixture) -> MovingHeadFixture {
+    MovingHeadFixture {
+        start_channel: f.start_channel
+        pan_deg: f.pan_deg
+        tilt_deg: f.tilt_deg
+        dimmer: f.dimmer
+        r: f.r
+        g: f.g
+        b: f.b
+        w: f.w
+        color_temp_kelvin: f.color_temp_kelvin
+        strobe: f.strobe
+        pan_range_deg: f.pan_range_deg
+        tilt_range_deg: f.tilt_range_deg
+        min_kelvin: f.min_kelvin
+        max_kelvin: f.max_kelvin
+    }
+}
+
+/// Patches all 11 channels (including 16-bit Pan/Tilt, Dimmer, RGBW, CTO Kelvin, Strobe)
+/// into `u`. Returns `false` if `start_channel + 10 > 512`.
+@deterministic
+pub fn MovingHeadFixture.patch_into(f: MovingHeadFixture, mut u: DmxUniverse) -> bool {
+    if f.start_channel == 0u16 || (f.start_channel.to_u64() + 10u64) > u.channels.len() {
+        return false
+    }
+    let pan_max = pe_math.f64_max(f.pan_range_deg, 1.0)
+    let tilt_max = pe_math.f64_max(f.tilt_range_deg, 1.0)
+    let pan_u16 = dmx_norm_to_u16(f.pan_deg / pan_max)
+    let tilt_u16 = dmx_norm_to_u16(f.tilt_deg / tilt_max)
+    let dim_u8 = dmx_norm_to_u8(f.dimmer)
+    let k_span = pe_math.f64_max(f.max_kelvin - f.min_kelvin, 1.0)
+    let k_norm = (f.color_temp_kelvin - f.min_kelvin) / k_span
+    let k_u8 = dmx_norm_to_u8(k_norm)
+
+    let ch = f.start_channel
+    let _ = u.set_u16_be(ch, pan_u16)
+    let _ = u.set_u16_be(ch + 2u16, tilt_u16)
+    let _ = u.set_channel(ch + 4u16, dim_u8)
+    let _ = u.set_channel(ch + 5u16, f.r)
+    let _ = u.set_channel(ch + 6u16, f.g)
+    let _ = u.set_channel(ch + 7u16, f.b)
+    let _ = u.set_channel(ch + 8u16, f.w)
+    let _ = u.set_channel(ch + 9u16, k_u8)
+    let _ = u.set_channel(ch + 10u16, f.strobe)
+    true
+}
+
+/// Decodes a `MovingHeadFixture` back from 11 channels in `u`.
+@deterministic
+pub fn MovingHeadFixture.read_from(
+    start_channel: u16,
+    u: DmxUniverse,
+    pan_range_deg: f64,
+    tilt_range_deg: f64,
+    min_kelvin: f64,
+    max_kelvin: f64,
+) -> MovingHeadFixture {
+    let pan_max = pe_math.f64_max(pan_range_deg, 1.0)
+    let tilt_max = pe_math.f64_max(tilt_range_deg, 1.0)
+    let k_lo = min_kelvin
+    let k_hi = pe_math.f64_max(max_kelvin, k_lo + 1.0)
+
+    let pan_u16 = u.get_u16_be(start_channel)
+    let tilt_u16 = u.get_u16_be(start_channel + 2u16)
+    let dim_u8 = u.get_channel(start_channel + 4u16)
+    let r = u.get_channel(start_channel + 5u16)
+    let g = u.get_channel(start_channel + 6u16)
+    let b = u.get_channel(start_channel + 7u16)
+    let w = u.get_channel(start_channel + 8u16)
+    let k_u8 = u.get_channel(start_channel + 9u16)
+    let strobe = u.get_channel(start_channel + 10u16)
+
+    MovingHeadFixture {
+        start_channel
+        pan_deg: (pan_u16.to_f64() / 65535.0) * pan_max
+        tilt_deg: (tilt_u16.to_f64() / 65535.0) * tilt_max
+        dimmer: dim_u8.to_f64() / 255.0
+        r
+        g
+        b
+        w
+        color_temp_kelvin: k_lo + (k_u8.to_f64() / 255.0) * (k_hi - k_lo)
+        strobe
+        pan_range_deg: pan_max
+        tilt_range_deg: tilt_max
+        min_kelvin: k_lo
+        max_kelvin: k_hi
+    }
+}
+
+// --- Art-Net 4 `ArtDmx` (OpCode `0x5000`, 18-Byte Header + DMX Payload) ---
+
+/// Decoded/authored Art-Net 4 `ArtDmx` UDP packet.
+pub struct ArtDmxPacket {
+    pub protocol_version: u16
+    pub sequence: u8
+    pub physical: u8
+    pub net: u8
+    pub subnet: u8
+    pub universe: u8
+    pub data: Vec<u8>
+}
+
+@deterministic
+pub fn ArtDmxPacket.from_universe(u: DmxUniverse, sequence: u8, physical: u8) -> ArtDmxPacket {
+    let data = Vec.with_capacity<u8>(u.channels.len())
+    for i in 0u64..u.channels.len() { data.push(u.channels[i]) }
+    ArtDmxPacket {
+        protocol_version: ARTNET_PROT_VER
+        sequence
+        physical
+        net: u.net & 0x7fu8
+        subnet: u.subnet & 0x0fu8
+        universe: u.universe & 0x0fu8
+        data: move data
+    }
+}
+
+@deterministic
+pub fn ArtDmxPacket.to_universe(p: ArtDmxPacket) -> DmxUniverse {
+    let u = DmxUniverse.new(p.net, p.subnet, p.universe)
+    let n = std.num.min(p.data.len(), DMX_CHANNEL_COUNT)
+    for i in 0u64..n { u.channels[i] = p.data[i] }
+    u
+}
+
+/// Encodes an exact Art-Net 4 `ArtDmx` datagram:
+/// - Bytes `0..8`: `"Art-Net\0"`
+/// - Bytes `8..10`: OpCode `0x5000` (little-endian: `0x00, 0x50`)
+/// - Bytes `10..12`: ProtVer `14` (big-endian: `0x00, 0x0E`)
+/// - Byte `12`: `Sequence`
+/// - Byte `13`: `Physical`
+/// - Byte `14`: `SubUni` (`(subnet << 4) | universe`)
+/// - Byte `15`: `Net` (`0..=127`)
+/// - Bytes `16..18`: `Length` (big-endian, even in `2..=512`)
+/// - Bytes `18..(18 + Length)`: DMX512 channel payload
+@deterministic
+pub fn encode_artnet_dmx(pkt: ArtDmxPacket) -> Vec<u8> fails { CinemaError } {
+    if pkt.net > 127u8 || pkt.subnet > 15u8 || pkt.universe > 15u8 {
+        fail cin_err("ArtDmx port-address out of range (net<=127, subnet<=15, universe<=15)")
+    }
+    let dlen = pkt.data.len()
+    if dlen < 2u64 || dlen > DMX_CHANNEL_COUNT || (dlen % 2u64) != 0u64 {
+        fail cin_err("ArtDmx data length must be even and in 2..=512")
+    }
+    let ver = if pkt.protocol_version < ARTNET_PROT_VER { ARTNET_PROT_VER } else { pkt.protocol_version }
+    let out = Vec.with_capacity<u8>(18u64 + dlen)
+    for i in 0u64..8u64 { out.push(ARTNET_ID[i]) }
+    // OpCode 0x5000 little-endian: Lo = 0x00, Hi = 0x50
+    out.push((ARTNET_OPCODE_DMX & 0xffu16).to_u8())
+    out.push(((ARTNET_OPCODE_DMX >> 8u16) & 0xffu16).to_u8())
+    // ProtVer big-endian (14 = 0x00, 0x0E)
+    vp_put_u16_be(mut out, ver)
+    out.push(pkt.sequence)
+    out.push(pkt.physical)
+    out.push(((pkt.subnet & 0x0fu8) << 4u8) | (pkt.universe & 0x0fu8))
+    out.push(pkt.net & 0x7fu8)
+    // Length big-endian
+    vp_put_u16_be(mut out, dlen.to_u16())
+    for i in 0u64..dlen { out.push(pkt.data[i]) }
+    out
+}
+
+/// Bounds-checked Art-Net 4 `ArtDmx` decoder validating ID, OpCode `0x5000`,
+/// ProtVer `>= 14`, Net bit 7 = 0, and exact even payload length `2..=512` BEFORE allocation.
+@deterministic
+pub fn decode_artnet_dmx(bytes: [u8]) -> ArtDmxPacket fails { CinemaError } {
+    if bytes.len() < 20u64 {
+        fail cin_err("ArtDmx packet shorter than 18-byte header + 2-byte minimum payload")
+    }
+    for i in 0u64..8u64 {
+        if bytes[i] != ARTNET_ID[i] { fail cin_err("invalid Art-Net magic header") }
+    }
+    // Little-endian OpCode check (`0x5000` -> bytes[8]=0x00, bytes[9]=0x50)
+    let opcode = bytes[8u64].to_u16() | (bytes[9u64].to_u16() << 8u16)
+    if opcode != ARTNET_OPCODE_DMX {
+        fail cin_err("Art-Net OpCode is not ArtDmx (0x5000)")
+    }
+    let off: u64 = 10u64
+    let prot_ver = vp_get_u16_be(bytes, mut off)?
+    if prot_ver < ARTNET_PROT_VER {
+        fail cin_err("ArtDmx protocol version below 14")
+    }
+    let sequence = bytes[12u64]
+    let physical = bytes[13u64]
+    let sub_uni = bytes[14u64]
+    let net_byte = bytes[15u64]
+    if (net_byte & 0x80u8) != 0u8 {
+        fail cin_err("ArtDmx Net byte bit 7 must be 0")
+    }
+    let len_off: u64 = 16u64
+    let dlen = vp_get_u16_be(bytes, mut len_off)?.to_u64()
+    if dlen < 2u64 || dlen > DMX_CHANNEL_COUNT || (dlen % 2u64) != 0u64 {
+        fail cin_err("ArtDmx declared length must be even and in 2..=512")
+    }
+    if 18u64 + dlen > bytes.len() {
+        fail cin_err("ArtDmx declared length exceeds received packet bytes")
+    }
+    let data = Vec.with_capacity<u8>(dlen)
+    for i in 0u64..dlen { data.push(bytes[18u64 + i]) }
+    ArtDmxPacket {
+        protocol_version: prot_ver
+        sequence
+        physical
+        net: net_byte & 0x7fu8
+        subnet: (sub_uni >> 4u8) & 0x0fu8
+        universe: sub_uni & 0x0fu8
+        data: move data
+    }
+}
+
+// ============================================================================
+// 3. MIDI 1.0, MIDI 2.0 UMP, MTC Quarter-Frame Reassembly & `MidiRouter`
+// ============================================================================
+
+/// Unified MIDI 1.0 / MIDI 2.0 UMP message representation (small `Copy` enum <= 24 B).
+/// Stores full high-resolution MIDI 2.0 values (`velocity16`, `value32`) alongside MIDI 1.0 7/14-bit forms.
+@derive(Copy, Eq, Show)
+pub enum MidiMessage {
+    /// MIDI 1.0 NoteOff (`velocity: 0..127`) or MIDI 2.0 (`velocity16: 0..65535`, `is_midi2: true`).
+    NoteOff { group: u8, channel: u8, note: u8, velocity: u8, velocity16: u16, is_midi2: bool }
+    /// MIDI 1.0 NoteOn (`velocity: 0..127`) or MIDI 2.0 (`velocity16: 0..65535`, `is_midi2: true`).
+    NoteOn { group: u8, channel: u8, note: u8, velocity: u8, velocity16: u16, is_midi2: bool }
+    /// Polyphonic Key Pressure (7-bit `pressure` or MIDI 2.0 32-bit `value32`).
+    PolyAftertouch { group: u8, channel: u8, note: u8, pressure: u8, value32: u32, is_midi2: bool }
+    /// Control Change (7-bit `value` or MIDI 2.0 32-bit `value32`).
+    ControlChange { group: u8, channel: u8, controller: u8, value: u8, value32: u32, is_midi2: bool }
+    /// Program Change (`program: 0..127`, optional MIDI 2.0 bank select).
+    ProgramChange { group: u8, channel: u8, program: u8, bank_valid: bool, bank_msb: u8, bank_lsb: u8 }
+    /// Channel Pressure (7-bit `pressure` or MIDI 2.0 32-bit `value32`).
+    ChannelAftertouch { group: u8, channel: u8, pressure: u8, value32: u32, is_midi2: bool }
+    /// Pitch Bend (MIDI 1.0 14-bit `value14: 0..16383` center `8192`, or MIDI 2.0 32-bit `value32` center `0x80000000`).
+    PitchBend { group: u8, channel: u8, value14: u16, value32: u32, is_midi2: bool }
+    /// MIDI Time Code (MTC) Quarter-Frame message (`0xF1 <data>`).
+    MtcQuarterFrame { group: u8, data: u8 }
+    /// MIDI 1.0 System Real-Time 1-byte status (`0xF8..0xFF`).
+    SystemRealtime { group: u8, status: u8 }
+}
+
+/// Scales 7-bit MIDI 1.0 (`0..=127`) up to 16-bit (`0..=65535`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_7_to_16(v7: u8) -> u16 {
+    let v = (v7 & 0x7fu8).to_u16()
+    let hi = v << 9u16
+    if v <= 64u16 {
+        hi
+    } else {
+        let rep = v & 0x3fu16
+        hi | (rep << 3u16) | (rep >> 3u16)
+    }
+}
+
+/// Scales 7-bit MIDI 1.0 (`0..=127`) up to 32-bit (`0..=0xFFFF_FFFF`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_7_to_32(v7: u8) -> u32 {
+    let v = (v7 & 0x7fu8).to_u32()
+    let hi = v << 25u32
+    if v <= 64u32 {
+        hi
+    } else {
+        let rep = v & 0x3fu32
+        hi | (rep << 19u32) | (rep << 13u32) | (rep << 7u32) | (rep << 1u32) | (rep >> 5u32)
+    }
+}
+
+/// Scales 14-bit MIDI 1.0 (`0..=16383`) up to 32-bit (`0..=0xFFFF_FFFF`) via MIDI 2.0 bit-replication.
+@deterministic
+pub fn midi_scale_14_to_32(v14: u16) -> u32 {
+    let v = (v14 & 0x3fffu16).to_u32()
+    let hi = v << 18u32
+    if v <= 8192u32 {
+        hi
+    } else {
+        let rep = v & 0x1fffu32
+        hi | (rep << 5u32) | (rep >> 8u32)
+    }
+}
+
+// --- MIDI 1.0 Byte Stream Encoder & Running-Status Decoder ---
+
+/// Encodes a single `MidiMessage` into canonical MIDI 1.0 wire bytes.
+@deterministic
+pub fn encode_midi1_message(msg: MidiMessage, mut out: Vec<u8>) {
+    match msg {
+        .NoteOff { group: _, channel, note, velocity, velocity16, is_midi2 } => {
+            let v7 = if is_midi2 { ((velocity16 >> 9u16) & 0x7fu16).to_u8() } else { velocity & 0x7fu8 }
+            out.push(0x80u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(v7)
+        }
+        .NoteOn { group: _, channel, note, velocity, velocity16, is_midi2 } => {
+            let v7 = if is_midi2 {
+                let s = ((velocity16 >> 9u16) & 0x7fu16).to_u8()
+                if velocity16 > 0u16 && s == 0u8 { 1u8 } else { s }
+            } else {
+                velocity & 0x7fu8
+            }
+            out.push(0x90u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(v7)
+        }
+        .PolyAftertouch { group: _, channel, note, pressure, value32, is_midi2 } => {
+            let p7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { pressure & 0x7fu8 }
+            out.push(0xa0u8 | (channel & 0x0fu8))
+            out.push(note & 0x7fu8)
+            out.push(p7)
+        }
+        .ControlChange { group: _, channel, controller, value, value32, is_midi2 } => {
+            let v7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { value & 0x7fu8 }
+            out.push(0xb0u8 | (channel & 0x0fu8))
+            out.push(controller & 0x7fu8)
+            out.push(v7)
+        }
+        .ProgramChange { group: _, channel, program, bank_valid: _, bank_msb: _, bank_lsb: _ } => {
+            out.push(0xc0u8 | (channel & 0x0fu8))
+            out.push(program & 0x7fu8)
+        }
+        .ChannelAftertouch { group: _, channel, pressure, value32, is_midi2 } => {
+            let p7 = if is_midi2 { ((value32 >> 25u32) & 0x7fu32).to_u8() } else { pressure & 0x7fu8 }
+            out.push(0xd0u8 | (channel & 0x0fu8))
+            out.push(p7)
+        }
+        .PitchBend { group: _, channel, value14, value32, is_midi2 } => {
+            let v14 = if is_midi2 { ((value32 >> 18u32) & 0x3fffu32).to_u16() } else { value14 & 0x3fffu16 }
+            out.push(0xe0u8 | (channel & 0x0fu8))
+            out.push((v14 & 0x7fu16).to_u8())
+            out.push(((v14 >> 7u16) & 0x7fu16).to_u8())
+        }
+        .MtcQuarterFrame { group: _, data } => {
+            out.push(0xf1u8)
+            out.push(data & 0x7fu8)
+        }
+        .SystemRealtime { group: _, status } => {
+            if status >= 0xf8u8 { out.push(status) }
+        }
+    }
+}
+
+/// Encodes a 14-bit high-resolution MIDI 1.0 CC pair (MSB on `cc_msb in 0..31`, LSB on `cc_msb + 32`).
+@deterministic
+pub fn encode_midi1_cc14(channel: u8, cc_msb: u8, value14: u16, mut out: Vec<u8>) fails { CinemaError } {
+    if cc_msb > 31u8 { fail cin_err("MIDI 14-bit CC MSB controller must be in 0..=31") }
+    let v = value14 & 0x3fffu16
+    let msb = ((v >> 7u16) & 0x7fu16).to_u8()
+    let lsb = (v & 0x7fu16).to_u8()
+    let st = 0xb0u8 | (channel & 0x0fu8)
+    out.push(st); out.push(cc_msb); out.push(msb)
+    out.push(st); out.push(cc_msb + 32u8); out.push(lsb)
+}
+
+@deterministic
+priv fn midi1_next_data_byte(
+    bytes: [u8],
+    mut off: u64,
+    mut out_msgs: Vec<MidiMessage>,
+) -> u8 fails { CinemaError } {
+    while off < bytes.len() {
+        let b = bytes[off]
+        off += 1u64
+        if b >= 0xf8u8 {
+            // System Real-Time can legally interleave inside multi-byte messages without breaking running status.
+            out_msgs.push(.SystemRealtime { group: 0u8, status: b })
+            continue
+        }
+        if b >= 0x80u8 {
+            fail cin_err("MIDI 1.0 unexpected status byte while reading data byte")
+        }
+        return b
+    }
+    fail cin_err("MIDI 1.0 truncated data byte")
+}
+
+/// Bounds-checked MIDI 1.0 stream decoder supporting full Running Status, interleaved
+/// System Real-Time, Channel Voice messages, SysEx skipping, and MTC Quarter-Frames.
+@deterministic
+pub fn decode_midi1_stream(bytes: [u8]) -> Vec<MidiMessage> fails { CinemaError } {
+    let msgs = Vec.new<MidiMessage>()
+    let running_status: u8 = 0u8
+    let off: u64 = 0u64
+
+    while off < bytes.len() {
+        let b = bytes[off]
+        if b >= 0xf8u8 {
+            msgs.push(.SystemRealtime { group: 0u8, status: b })
+            off += 1u64
+            continue
+        }
+        let status: u8 = if b >= 0x80u8 {
+            off += 1u64
+            if b < 0xf0u8 {
+                running_status = b
+            } else {
+                // System Common clears running status per MIDI 1.0 spec.
+                running_status = 0u8
+            }
+            b
+        } else {
+            if running_status == 0u8 {
+                fail cin_err("MIDI 1.0 data byte encountered with no active running status")
+            }
+            running_status
+        }
+
+        if status < 0xf0u8 {
+            let kind = status & 0xf0u8
+            let ch = status & 0x0fu8
+            if kind == 0x80u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let vel = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.NoteOff { group: 0u8, channel: ch, note, velocity: vel, velocity16: midi_scale_7_to_16(vel), is_midi2: false })
+            } else if kind == 0x90u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let vel = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.NoteOn { group: 0u8, channel: ch, note, velocity: vel, velocity16: midi_scale_7_to_16(vel), is_midi2: false })
+            } else if kind == 0xa0u8 {
+                let note = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let press = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.PolyAftertouch { group: 0u8, channel: ch, note, pressure: press, value32: midi_scale_7_to_32(press), is_midi2: false })
+            } else if kind == 0xb0u8 {
+                let cc = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let val = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ControlChange { group: 0u8, channel: ch, controller: cc, value: val, value32: midi_scale_7_to_32(val), is_midi2: false })
+            } else if kind == 0xc0u8 {
+                let prog = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ProgramChange { group: 0u8, channel: ch, program: prog, bank_valid: false, bank_msb: 0u8, bank_lsb: 0u8 })
+            } else if kind == 0xd0u8 {
+                let press = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                msgs.push(.ChannelAftertouch { group: 0u8, channel: ch, pressure: press, value32: midi_scale_7_to_32(press), is_midi2: false })
+            } else if kind == 0xe0u8 {
+                let lsb = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let msb = midi1_next_data_byte(bytes, mut off, mut msgs)?
+                let v14 = (msb.to_u16() << 7u16) | lsb.to_u16()
+                msgs.push(.PitchBend { group: 0u8, channel: ch, value14: v14, value32: midi_scale_14_to_32(v14), is_midi2: false })
+            }
+        } else if status == 0xf1u8 {
+            let d = midi1_next_data_byte(bytes, mut off, mut msgs)?
+            msgs.push(.MtcQuarterFrame { group: 0u8, data: d })
+        } else if status == 0xf0u8 {
+            // Skip SysEx payload until 0xF7 EOX (bounds-checked!)
+            let terminated = false
+            while off < bytes.len() {
+                let sb = bytes[off]
+                off += 1u64
+                if sb == 0xf7u8 { terminated = true; break }
+                if sb >= 0xf8u8 {
+                    msgs.push(.SystemRealtime { group: 0u8, status: sb })
+                } else if sb >= 0x80u8 {
+                    fail cin_err("MIDI 1.0 unterminated SysEx interrupted by status byte")
+                }
+            }
+            if !terminated { fail cin_err("MIDI 1.0 unterminated SysEx") }
+        } else if status == 0xf2u8 {
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+        } else if status == 0xf3u8 {
+            let _ = midi1_next_data_byte(bytes, mut off, mut msgs)?
+        } else if status == 0xf6u8 {
+            // Tune Request (0 data bytes)
+        } else {
+            fail cin_err("MIDI 1.0 unsupported or stray system status byte")
+        }
+    }
+    msgs
+}
+
+// --- MIDI 2.0 UMP (Universal MIDI Packet, M2-104-UM) Binary Codec ---
+
+/// Returns the fixed 32-bit word count (`1..=4`) for a UMP Message Type (`0x0..0xF`).
+@deterministic
+pub fn ump_word_count_for_mt(mt: u8) -> u64 {
+    match mt & 0x0fu8 {
+        0x0u8 => 1u64
+        0x1u8 => 1u64
+        0x2u8 => 1u64
+        0x3u8 => 2u64
+        0x4u8 => 2u64
+        0x5u8 => 4u64
+        0x6u8 => 1u64
+        0x7u8 => 1u64
+        0x8u8 => 2u64
+        0x9u8 => 2u64
+        0xau8 => 2u64
+        0xbu8 => 3u64
+        0xcu8 => 3u64
+        0xdu8 => 4u64
+        0xeu8 => 4u64
+        _ => 4u64
+    }
+}
+
+/// Encodes a `MidiMessage` as a MIDI 2.0 UMP (`MT=0x4` 64-bit Channel Voice or `MT=0x1` 32-bit System).
+@deterministic
+pub fn encode_ump_midi2(msg: MidiMessage, mut out: Vec<u8>) {
+    match msg {
+        .NoteOff { group, channel, note, velocity, velocity16, is_midi2 } => {
+            let v16 = if is_midi2 { velocity16 } else { midi_scale_7_to_16(velocity) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0x8u32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            let w1 = v16.to_u32() << 16u32
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .NoteOn { group, channel, note, velocity, velocity16, is_midi2 } => {
+            let v16 = if is_midi2 { velocity16 } else { midi_scale_7_to_16(velocity) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0x9u32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            let w1 = v16.to_u32() << 16u32
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .PolyAftertouch { group, channel, note, pressure, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(pressure) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xau32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((note & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .ControlChange { group, channel, controller, value, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(value) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xbu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | ((controller & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .ProgramChange { group, channel, program, bank_valid, bank_msb, bank_lsb } => {
+            let flags = if bank_valid { 1u32 } else { 0u32 }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xcu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+                | flags
+            let w1 = ((program & 0x7fu8).to_u32() << 24u32)
+                | ((bank_msb & 0x7fu8).to_u32() << 8u32)
+                | (bank_lsb & 0x7fu8).to_u32()
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, w1)
+        }
+        .ChannelAftertouch { group, channel, pressure, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_7_to_32(pressure) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xdu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .PitchBend { group, channel, value14, value32, is_midi2 } => {
+            let v32 = if is_midi2 { value32 } else { midi_scale_14_to_32(value14) }
+            let w0 = (0x4u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xeu32 << 20u32)
+                | ((channel & 0x0fu8).to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+            vp_put_u32_be(mut out, v32)
+        }
+        .MtcQuarterFrame { group, data } => {
+            let w0 = (0x1u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (0xf1u32 << 16u32)
+                | ((data & 0x7fu8).to_u32() << 8u32)
+            vp_put_u32_be(mut out, w0)
+        }
+        .SystemRealtime { group, status } => {
+            let w0 = (0x1u32 << 28u32)
+                | ((group & 0x0fu8).to_u32() << 24u32)
+                | (status.to_u32() << 16u32)
+            vp_put_u32_be(mut out, w0)
+        }
+    }
+}
+
+/// Bounds-checked Universal MIDI Packet (UMP) decoder supporting `MT=0x1` (System/MTC),
+/// `MT=0x2` (MIDI 1.0 Channel Voice in UMP), and `MT=0x4` (64-bit MIDI 2.0 Channel Voice).
+@deterministic
+pub fn decode_ump_packets(bytes: [u8]) -> Vec<MidiMessage> fails { CinemaError } {
+    if (bytes.len() % 4u64) != 0u64 {
+        fail cin_err("UMP stream byte length must be a multiple of 4")
+    }
+    let msgs = Vec.new<MidiMessage>()
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let w0 = vp_get_u32_be(bytes, mut off)?
+        let mt = ((w0 >> 28u32) & 0x0fu32).to_u8()
+        let group = ((w0 >> 24u32) & 0x0fu32).to_u8()
+        let words = ump_word_count_for_mt(mt)
+        let extra_bytes = (words - 1u64) * 4u64
+        if off + extra_bytes > bytes.len() {
+            fail cin_err("UMP packet truncated for message type")
+        }
+
+        if mt == 0x1u8 {
+            // 32-bit System Common & System Real-Time
+            let status = ((w0 >> 16u32) & 0xffu32).to_u8()
+            let d1 = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            if status == 0xf1u8 {
+                msgs.push(.MtcQuarterFrame { group, data: d1 })
+            } else if status >= 0xf8u8 {
+                msgs.push(.SystemRealtime { group, status })
+            }
+        } else if mt == 0x2u8 {
+            // 32-bit MIDI 1.0 Channel Voice inside UMP
+            let status = ((w0 >> 16u32) & 0xffu32).to_u8()
+            let kind = status & 0xf0u8
+            let ch = status & 0x0fu8
+            let d1 = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            let d2 = (w0 & 0x7fu32).to_u8()
+            if kind == 0x80u8 {
+                msgs.push(.NoteOff { group, channel: ch, note: d1, velocity: d2, velocity16: midi_scale_7_to_16(d2), is_midi2: false })
+            } else if kind == 0x90u8 {
+                msgs.push(.NoteOn { group, channel: ch, note: d1, velocity: d2, velocity16: midi_scale_7_to_16(d2), is_midi2: false })
+            } else if kind == 0xa0u8 {
+                msgs.push(.PolyAftertouch { group, channel: ch, note: d1, pressure: d2, value32: midi_scale_7_to_32(d2), is_midi2: false })
+            } else if kind == 0xb0u8 {
+                msgs.push(.ControlChange { group, channel: ch, controller: d1, value: d2, value32: midi_scale_7_to_32(d2), is_midi2: false })
+            } else if kind == 0xc0u8 {
+                msgs.push(.ProgramChange { group, channel: ch, program: d1, bank_valid: false, bank_msb: 0u8, bank_lsb: 0u8 })
+            } else if kind == 0xd0u8 {
+                msgs.push(.ChannelAftertouch { group, channel: ch, pressure: d1, value32: midi_scale_7_to_32(d1), is_midi2: false })
+            } else if kind == 0xe0u8 {
+                let v14 = (d2.to_u16() << 7u16) | d1.to_u16()
+                msgs.push(.PitchBend { group, channel: ch, value14: v14, value32: midi_scale_14_to_32(v14), is_midi2: false })
+            } else {
+                fail cin_err("UMP MT=0x2 invalid channel voice status")
+            }
+        } else if mt == 0x4u8 {
+            // 64-bit MIDI 2.0 Channel Voice
+            let w1 = vp_get_u32_be(bytes, mut off)?
+            let op = ((w0 >> 20u32) & 0x0fu32).to_u8()
+            let ch = ((w0 >> 16u32) & 0x0fu32).to_u8()
+            let idx = ((w0 >> 8u32) & 0x7fu32).to_u8()
+            if op == 0x8u8 {
+                let v16 = ((w1 >> 16u32) & 0xffffu32).to_u16()
+                msgs.push(.NoteOff { group, channel: ch, note: idx, velocity: ((v16 >> 9u16) & 0x7fu16).to_u8(), velocity16: v16, is_midi2: true })
+            } else if op == 0x9u8 {
+                let v16 = ((w1 >> 16u32) & 0xffffu32).to_u16()
+                let v7_raw = ((v16 >> 9u16) & 0x7fu16).to_u8()
+                let v7 = if v16 > 0u16 && v7_raw == 0u8 { 1u8 } else { v7_raw }
+                msgs.push(.NoteOn { group, channel: ch, note: idx, velocity: v7, velocity16: v16, is_midi2: true })
+            } else if op == 0xau8 {
+                msgs.push(.PolyAftertouch { group, channel: ch, note: idx, pressure: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xbu8 {
+                msgs.push(.ControlChange { group, channel: ch, controller: idx, value: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xcu8 {
+                let bank_valid = (w0 & 1u32) != 0u32
+                let prog = ((w1 >> 24u32) & 0x7fu32).to_u8()
+                let bmsb = ((w1 >> 8u32) & 0x7fu32).to_u8()
+                let blsb = (w1 & 0x7fu32).to_u8()
+                msgs.push(.ProgramChange { group, channel: ch, program: prog, bank_valid, bank_msb: bmsb, bank_lsb: blsb })
+            } else if op == 0xdu8 {
+                msgs.push(.ChannelAftertouch { group, channel: ch, pressure: ((w1 >> 25u32) & 0x7fu32).to_u8(), value32: w1, is_midi2: true })
+            } else if op == 0xeu8 {
+                let v14 = ((w1 >> 18u32) & 0x3fffu32).to_u16()
+                msgs.push(.PitchBend { group, channel: ch, value14: v14, value32: w1, is_midi2: true })
+            } else {
+                // Other MIDI 2.0 per-note / RPN / NRPN opcodes skipped cleanly
+            }
+        } else {
+            // Skip remaining words of other valid UMP message types (Utility, Data, Flex, Stream)
+            off += extra_bytes
+        }
+    }
+    msgs
+}
+
+// --- MIDI Time Code (MTC) Quarter-Frame Reassembler -> `SmpteTimecode` ---
+
+/// Stateful 8-piece MIDI Time Code (MTC) Quarter-Frame reassembler (`0xF1 <piece<<4 | nibble>`).
+@derive(Copy, Eq, Show)
+pub struct MtcQuarterFrameDecoder {
+    pub frames_lo: u8
+    pub frames_hi: u8
+    pub seconds_lo: u8
+    pub seconds_hi: u8
+    pub minutes_lo: u8
+    pub minutes_hi: u8
+    pub hours_lo: u8
+    pub hours_hi: u8
+    pub rate_code: u8
+    pub received_mask: u8
+    pub last_piece: u8
+    pub has_last_piece: bool
+    /// When `true` (MTC spec default), forward assembly adds `+2` frames to compensate for the
+    /// 8 quarter-frame transmission duration (2 full frames elapsed between piece 0 and piece 7).
+    pub compensate_two_frame_delay: bool
+}
+
+@deterministic
+pub fn MtcQuarterFrameDecoder.new(compensate_two_frame_delay: bool) -> MtcQuarterFrameDecoder {
+    MtcQuarterFrameDecoder {
+        frames_lo: 0u8
+        frames_hi: 0u8
+        seconds_lo: 0u8
+        seconds_hi: 0u8
+        minutes_lo: 0u8
+        minutes_hi: 0u8
+        hours_lo: 0u8
+        hours_hi: 0u8
+        rate_code: 0u8
+        received_mask: 0u8
+        last_piece: 0u8
+        has_last_piece: false
+        compensate_two_frame_delay
+    }
+}
+
+@deterministic
+pub fn MtcQuarterFrameDecoder.reset(mut d: MtcQuarterFrameDecoder) {
+    d.received_mask = 0u8
+    d.has_last_piece = false
+}
+
+@deterministic
+priv fn mtc_rate_from_code(code: u8) -> SmpteFrameRate {
+    match code & 0x03u8 {
+        0u8 => .Fps24
+        1u8 => .Fps25
+        2u8 => .Fps2997Df
+        _ => .Fps30
+    }
+}
+
+@deterministic
+priv fn mtc_code_from_rate(rate: SmpteFrameRate) -> u8 fails { CinemaError } {
+    match rate {
+        .Fps24 => 0u8
+        .Fps25 => 1u8
+        .Fps2997Df => 2u8
+        .Fps30 => 3u8
+        _ => fail cin_err("MTC Quarter-Frame supports 24, 25, 29.97 DF, and 30 fps only")
+    }
+}
+
+/// Encodes a `SmpteTimecode` into the 8 canonical MIDI 1.0 MTC Quarter-Frame messages (16 bytes).
+@deterministic
+pub fn encode_mtc_quarter_frames(tc: SmpteTimecode) -> Vec<u8> fails { CinemaError } {
+    if !tc.is_valid() { fail cin_err("cannot encode invalid SMPTE timecode to MTC") }
+    let rc = mtc_code_from_rate(tc.rate)?
+    let out = Vec.with_capacity<u8>(16u64)
+    let pieces: [u8; 8] = [
+        (0u8 << 4u8) | (tc.frames & 0x0fu8),
+        (1u8 << 4u8) | ((tc.frames >> 4u8) & 0x01u8),
+        (2u8 << 4u8) | (tc.seconds & 0x0fu8),
+        (3u8 << 4u8) | ((tc.seconds >> 4u8) & 0x03u8),
+        (4u8 << 4u8) | (tc.minutes & 0x0fu8),
+        (5u8 << 4u8) | ((tc.minutes >> 4u8) & 0x03u8),
+        (6u8 << 4u8) | (tc.hours & 0x0fu8),
+        (7u8 << 4u8) | ((rc & 0x03u8) << 1u8) | ((tc.hours >> 4u8) & 0x01u8),
+    ]
+    for i in 0u64..8u64 {
+        out.push(0xf1u8)
+        out.push(pieces[i])
+    }
+    out
+}
+
+/// Feeds one MTC Quarter-Frame data byte (`0..=127`). When all 8 nibbles (`0..7`) have been
+/// assembled, validates and emits `.Some(SmpteTimecode)` (clearing the mask for the next cycle).
+@deterministic
+pub fn MtcQuarterFrameDecoder.feed_byte(
+    mut d: MtcQuarterFrameDecoder,
+    data_byte: u8,
+) -> Option<SmpteTimecode> fails { CinemaError } {
+    if data_byte >= 0x80u8 { fail cin_err("MTC quarter-frame data byte must be < 0x80") }
+    let piece = (data_byte >> 4u8) & 0x07u8
+    let nibble = data_byte & 0x0fu8
+    let forward = !d.has_last_piece || piece >= d.last_piece
+
+    match piece {
+        0u8 => { d.frames_lo = nibble }
+        1u8 => { d.frames_hi = nibble & 0x01u8 }
+        2u8 => { d.seconds_lo = nibble }
+        3u8 => { d.seconds_hi = nibble & 0x03u8 }
+        4u8 => { d.minutes_lo = nibble }
+        5u8 => { d.minutes_hi = nibble & 0x03u8 }
+        6u8 => { d.hours_lo = nibble }
+        _ => {
+            d.hours_hi = nibble & 0x01u8
+            d.rate_code = (nibble >> 1u8) & 0x03u8
+        }
+    }
+
+    d.received_mask = d.received_mask | (1u8 << piece)
+    d.last_piece = piece
+    d.has_last_piece = true
+
+    if d.received_mask == 0xffu8 {
+        d.received_mask = 0u8
+        let ff = (d.frames_hi << 4u8) | d.frames_lo
+        let ss = (d.seconds_hi << 4u8) | d.seconds_lo
+        let mm = (d.minutes_hi << 4u8) | d.minutes_lo
+        let hh = (d.hours_hi << 4u8) | d.hours_lo
+        let rate = mtc_rate_from_code(d.rate_code)
+        let raw_tc = SmpteTimecode.new(hh, mm, ss, ff, rate)?
+        let out_tc = if d.compensate_two_frame_delay && forward {
+            raw_tc.add_frames(2i64)
+        } else {
+            raw_tc
+        }
+        return .Some(out_tc)
+    }
+    .None
+}
+
+// --- Deterministic `MidiRouter` (Normalized `0..1` Mapping + Exponential Smoothing) ---
+
+@derive(Copy, Eq, Show)
+pub enum MidiBindingKind {
+    ControlChange7 { channel: u8, controller: u8 }
+    ControlChange14 { channel: u8, cc_msb: u8 }
+    NoteVelocity { channel: u8, note: u8 }
+    NoteToggle { channel: u8, note: u8 }
+    PitchBend { channel: u8 }
+    PolyAftertouch { channel: u8, note: u8 }
+    ChannelAftertouch { channel: u8 }
+}
+
+/// One deterministic MIDI-to-parameter route (move-only).
+pub struct MidiRouteBinding {
+    pub target_id: str
+    pub kind: MidiBindingKind
+    pub smoothing_tau_sec: f64
+    pub target_norm: f64
+    pub smoothed_norm: f64
+    pub out_min: f64
+    pub out_max: f64
+    pub raw_msb: u8
+    pub toggle_state: bool
+}
+
+@deterministic
+pub fn MidiRouteBinding.clone_binding(b: MidiRouteBinding) -> MidiRouteBinding {
+    MidiRouteBinding {
+        target_id: b.target_id.clone()
+        kind: b.kind
+        smoothing_tau_sec: b.smoothing_tau_sec
+        target_norm: b.target_norm
+        smoothed_norm: b.smoothed_norm
+        out_min: b.out_min
+        out_max: b.out_max
+        raw_msb: b.raw_msb
+        toggle_state: b.toggle_state
+    }
+}
+
+/// Deterministic MIDI 1.0 + MIDI 2.0 UMP control router mapping triggers into normalized
+/// `[0.0, 1.0]` (and scaled `[out_min, out_max]`) parameter values with exponential smoothing.
+/// Strictly O(1) zero-alloc dormant when `bindings.is_empty()`.
+pub struct MidiRouter {
+    pub bindings: Vec<MidiRouteBinding>
+    pub mtc_decoder: MtcQuarterFrameDecoder
+    pub last_mtc: Option<SmpteTimecode>
+    pub messages_processed: u64
+}
+
+@deterministic
+pub fn MidiRouter.new(compensate_mtc_delay: bool) -> MidiRouter {
+    MidiRouter {
+        bindings: Vec.new<MidiRouteBinding>()
+        mtc_decoder: MtcQuarterFrameDecoder.new(compensate_mtc_delay)
+        last_mtc: .None
+        messages_processed: 0u64
+    }
+}
+
+@deterministic
+pub fn MidiRouter.clone_router(r: MidiRouter) -> MidiRouter {
+    let bs = Vec.with_capacity<MidiRouteBinding>(r.bindings.len())
+    for i in 0u64..r.bindings.len() { bs.push(r.bindings[i].clone_binding()) }
+    MidiRouter {
+        bindings: move bs
+        mtc_decoder: r.mtc_decoder
+        last_mtc: r.last_mtc
+        messages_processed: r.messages_processed
+    }
+}
+
+@deterministic
+@inline
+pub fn MidiRouter.is_dormant(r: MidiRouter) -> bool {
+    r.bindings.is_empty()
+}
+
+/// Adds a normalized `[0.0, 1.0]` route with optional output scaling `[out_min, out_max]`
+/// and exponential smoothing time constant `smoothing_tau_sec` (`0.0` = immediate).
+@deterministic
+pub fn MidiRouter.bind(
+    mut r: MidiRouter,
+    target_id: str,
+    kind: MidiBindingKind,
+    smoothing_tau_sec: f64,
+    out_min: f64,
+    out_max: f64,
+    initial_norm: f64,
+) {
+    let init = pe_math.f64_clamp(if std.f64.is_finite(initial_norm) { initial_norm } else { 0.0 }, 0.0, 1.0)
+    let tau = pe_math.f64_max(if std.f64.is_finite(smoothing_tau_sec) { smoothing_tau_sec } else { 0.0 }, 0.0)
+    r.bindings.push(MidiRouteBinding {
+        target_id: target_id.clone()
+        kind
+        smoothing_tau_sec: tau
+        target_norm: init
+        smoothed_norm: init
+        out_min: if std.f64.is_finite(out_min) { out_min } else { 0.0 }
+        out_max: if std.f64.is_finite(out_max) { out_max } else { 1.0 }
+        raw_msb: 0u8
+        toggle_state: init >= 0.5
+    })
+}
+
+/// Routes a single decoded `MidiMessage` (MIDI 1.0 or MIDI 2.0 UMP) through all bindings
+/// and the embedded MTC Quarter-Frame decoder.
+@deterministic
+pub fn MidiRouter.ingest_message(mut r: MidiRouter, msg: MidiMessage) fails { CinemaError } {
+    if msg is .MtcQuarterFrame { group: _, data } {
+        r.messages_processed += 1u64
+        if r.mtc_decoder.feed_byte(data)? is .Some(tc) {
+            r.last_mtc = .Some(tc)
+        }
+        return
+    }
+    if r.bindings.is_empty() { return }
+    r.messages_processed += 1u64
+
+    for i in 0u64..r.bindings.len() {
+        let updated = false
+        let new_val = r.bindings[i].target_norm
+
+        match r.bindings[i].kind {
+            .ControlChange7 { channel, controller } => {
+                if msg is .ControlChange { group: _, channel: mch, controller: mcc, value, value32, is_midi2 } {
+                    if mch == channel && mcc == controller {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (value & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .ControlChange14 { channel, cc_msb } => {
+                if msg is .ControlChange { group: _, channel: mch, controller: mcc, value, value32, is_midi2 } {
+                    if mch == channel {
+                        if is_midi2 && mcc == cc_msb {
+                            new_val = value32.to_f64() / 4294967295.0
+                            updated = true
+                        } else if !is_midi2 && mcc == cc_msb {
+                            r.bindings[i].raw_msb = value & 0x7fu8
+                            // Immediately update coarse estimate until LSB arrives
+                            let v14 = r.bindings[i].raw_msb.to_u16() << 7u16
+                            new_val = v14.to_f64() / 16383.0
+                            updated = true
+                        } else if !is_midi2 && cc_msb <= 31u8 && mcc == (cc_msb + 32u8) {
+                            let v14 = (r.bindings[i].raw_msb.to_u16() << 7u16) | (value & 0x7fu8).to_u16()
+                            new_val = v14.to_f64() / 16383.0
+                            updated = true
+                        }
+                    }
+                }
+            }
+            .NoteVelocity { channel, note } => {
+                if msg is .NoteOn { group: _, channel: mch, note: mn, velocity, velocity16, is_midi2 } {
+                    if mch == channel && mn == note {
+                        new_val = if is_midi2 {
+                            velocity16.to_f64() / 65535.0
+                        } else {
+                            (velocity & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                } else if msg is .NoteOff { group: _, channel: mch, note: mn, velocity: _, velocity16: _, is_midi2: _ } {
+                    if mch == channel && mn == note {
+                        new_val = 0.0
+                        updated = true
+                    }
+                }
+            }
+            .NoteToggle { channel, note } => {
+                if msg is .NoteOn { group: _, channel: mch, note: mn, velocity, velocity16, is_midi2 } {
+                    let active_hit = if is_midi2 { velocity16 > 0u16 } else { velocity > 0u8 }
+                    if mch == channel && mn == note && active_hit {
+                        r.bindings[i].toggle_state = !r.bindings[i].toggle_state
+                        new_val = if r.bindings[i].toggle_state { 1.0 } else { 0.0 }
+                        updated = true
+                    }
+                }
+            }
+            .PitchBend { channel } => {
+                if msg is .PitchBend { group: _, channel: mch, value14, value32, is_midi2 } {
+                    if mch == channel {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (value14 & 0x3fffu16).to_f64() / 16383.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .PolyAftertouch { channel, note } => {
+                if msg is .PolyAftertouch { group: _, channel: mch, note: mn, pressure, value32, is_midi2 } {
+                    if mch == channel && mn == note {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (pressure & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+            .ChannelAftertouch { channel } => {
+                if msg is .ChannelAftertouch { group: _, channel: mch, pressure, value32, is_midi2 } {
+                    if mch == channel {
+                        new_val = if is_midi2 {
+                            value32.to_f64() / 4294967295.0
+                        } else {
+                            (pressure & 0x7fu8).to_f64() / 127.0
+                        }
+                        updated = true
+                    }
+                }
+            }
+        }
+
+        if updated {
+            let clamped = pe_math.f64_clamp(new_val, 0.0, 1.0)
+            r.bindings[i].target_norm = clamped
+            if r.bindings[i].smoothing_tau_sec <= 1e-12 {
+                r.bindings[i].smoothed_norm = clamped
+            }
+        }
+    }
+}
+
+/// Advances deterministic exponential smoothing across all bindings by `dt_sec`.
+/// Strictly O(1) zero-alloc when dormant (`bindings.is_empty()`).
+@deterministic
+pub fn MidiRouter.step_smoothing(mut r: MidiRouter, dt_sec: f64) {
+    if r.bindings.is_empty() { return }
+    if !std.f64.is_finite(dt_sec) || dt_sec <= 0.0 { return }
+    for i in 0u64..r.bindings.len() {
+        let tau = r.bindings[i].smoothing_tau_sec
+        if tau <= 1e-12 {
+            r.bindings[i].smoothed_norm = r.bindings[i].target_norm
+        } else {
+            let alpha = 1.0 - std.f64.exp(-dt_sec / tau)
+            let cur = r.bindings[i].smoothed_norm
+            let dst = r.bindings[i].target_norm
+            r.bindings[i].smoothed_norm = pe_math.f64_clamp(cur + (dst - cur) * alpha, 0.0, 1.0)
+        }
+    }
+}
+
+/// Reads the current smoothed normalized value `[0.0, 1.0]` for `target_id`.
+@deterministic
+pub fn MidiRouter.get_normalized(r: MidiRouter, target_id: str) -> Option<f64> {
+    if r.bindings.is_empty() { return .None }
+    for i in 0u64..r.bindings.len() {
+        if r.bindings[i].target_id == target_id {
+            return .Some(r.bindings[i].smoothed_norm)
+        }
+    }
+    .None
+}
+
+/// Reads the current smoothed value scaled into `[out_min, out_max]` for `target_id`.
+@deterministic
+pub fn MidiRouter.get_scaled(r: MidiRouter, target_id: str) -> Option<f64> {
+    if r.bindings.is_empty() { return .None }
+    for i in 0u64..r.bindings.len() {
+        if r.bindings[i].target_id == target_id {
+            let n = r.bindings[i].smoothed_norm
+            return .Some(r.bindings[i].out_min + (r.bindings[i].out_max - r.bindings[i].out_min) * n)
+        }
+    }
+    .None
+}
+
+/// Deterministic BLAKE3 digest of `MidiRouter` state (for `std.Cow` rollback proofs).
+@deterministic
+pub fn MidiRouter.digest(r: MidiRouter) -> str {
+    let buf = Vec.with_capacity<u8>(64u64)
+    vp_put_u64_be(mut buf, r.messages_processed)
+    vp_put_u32_be(mut buf, r.bindings.len().to_u32())
+    for i in 0u64..r.bindings.len() {
+        let b = r.bindings[i]
+        let tb: [u8] = b.target_id
+        vp_put_u32_be(mut buf, tb.len().to_u32())
+        for k in 0u64..tb.len() { buf.push(tb[k]) }
+        vp_put_u64_be(mut buf, std.f64.to_bits(b.target_norm))
+        vp_put_u64_be(mut buf, std.f64.to_bits(b.smoothed_norm))
+        buf.push(b.raw_msb)
+        buf.push(if b.toggle_state { 1u8 } else { 0u8 })
+    }
+    pe_codec.digest(buf.view_of())
+}
+
+// ============================================================================
+// 4. Opt-In Independent-CoW Virtual Production Session (`VirtualProductionSession`)
+// ============================================================================
+
+/// Composable Virtual Production session mounting independent `std.Cow` subsystems
+/// (Genlock, LiveLink, DMX512 Universe, MIDI Router) with strictly O(1) zero-alloc
+/// dormancy when unused and independent Copy-on-Write rollback safety.
+pub struct VirtualProductionSession {
+    pub genlock: Option<std.Cow<GenlockCluster>>
+    pub livelink: Option<std.Cow<LiveLinkHub>>
+    pub dmx: Option<std.Cow<DmxUniverse>>
+    pub midi: Option<std.Cow<MidiRouter>>
+}
+
+@deterministic
+pub fn VirtualProductionSession.dormant() -> VirtualProductionSession {
+    VirtualProductionSession {
+        genlock: .None
+        livelink: .None
+        dmx: .None
+        midi: .None
+    }
+}
+
+@deterministic
+@inline
+pub fn VirtualProductionSession.is_dormant(s: VirtualProductionSession) -> bool {
+    if s.genlock is .Some(g) {
+        let gv = g.view()
+        if !gv.is_dormant() { return false }
+    }
+    if s.livelink is .Some(l) {
+        let lv = l.view()
+        if !lv.is_dormant() { return false }
+    }
+    if s.dmx is .Some(_) { return false }
+    if s.midi is .Some(m) {
+        let mv = m.view()
+        if !mv.is_dormant() { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn VirtualProductionSession.mount_genlock(mut s: VirtualProductionSession, move c: GenlockCluster) {
+    s.genlock = .Some(std.Cow.new(move c))
+}
+
+@deterministic
+pub fn VirtualProductionSession.mount_livelink(mut s: VirtualProductionSession, move h: LiveLinkHub) {
+    s.livelink = .Some(std.Cow.new(move h))
+}
+
+@deterministic
+pub fn VirtualProductionSession.mount_dmx(mut s: VirtualProductionSession, move u: DmxUniverse) {
+    s.dmx = .Some(std.Cow.new(move u))
+}
+
+@deterministic
+pub fn VirtualProductionSession.mount_midi(mut s: VirtualProductionSession, move r: MidiRouter) {
+    s.midi = .Some(std.Cow.new(move r))
+}
+
+/// O(1) Copy-on-Write checkpoint clone for deterministic rollback without duplicating
+/// untouched subsystems.
+@deterministic
+pub fn VirtualProductionSession.cow_clone(s: VirtualProductionSession) -> VirtualProductionSession {
+    let g: Option<std.Cow<GenlockCluster>> = match s.genlock {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    let l: Option<std.Cow<LiveLinkHub>> = match s.livelink {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    let d: Option<std.Cow<DmxUniverse>> = match s.dmx {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    let m: Option<std.Cow<MidiRouter>> = match s.midi {
+        .Some(c) => .Some(c.clone())
+        .None => .None
+    }
+    VirtualProductionSession { genlock: move g, livelink: move l, dmx: move d, midi: move m }
+}
+
+/// Floating-origin shift across mounted VP subsystems (strictly O(1) when dormant).
+@deterministic
+pub fn VirtualProductionSession.shift_frame(mut s: VirtualProductionSession, delta: pe_math.Vec3) {
+    if s.is_dormant() { return }
+    if s.livelink is .Some(_) {
+        let needs_shift = match s.livelink {
+            .Some(lv) => !lv.view().is_dormant()
+            .None => false
+        }
+        if needs_shift {
+            if std.mem.replace(mut s.livelink, Option<std.Cow<LiveLinkHub>>.None) is .Some(ll_in) {
+                let ll = move ll_in
+                let own = ll.edit()
+                own[0u64].shift_frame(delta)
+                s.livelink = .Some(move ll)
+            }
+        }
+    }
+}
+
+/// Deterministic combined BLAKE3 digest across all mounted VP subsystems.
+@deterministic
+pub fn VirtualProductionSession.digest(s: VirtualProductionSession) -> str {
+    let buf = Vec.with_capacity<u8>(128u64)
+    if s.genlock is .Some(g) {
+        buf.push(1u8)
+        let gv = g.view()
+        let dg = gv.digest()
+        let bs: [u8] = dg
+        for i in 0u64..bs.len() { buf.push(bs[i]) }
+    } else { buf.push(0u8) }
+    if s.livelink is .Some(l) {
+        buf.push(1u8)
+        let lv = l.view()
+        let dg = lv.digest()
+        let bs: [u8] = dg
+        for i in 0u64..bs.len() { buf.push(bs[i]) }
+    } else { buf.push(0u8) }
+    if s.dmx is .Some(d) {
+        buf.push(1u8)
+        let dv = d.view()
+        let dg = dv.digest()
+        let bs: [u8] = dg
+        for i in 0u64..bs.len() { buf.push(bs[i]) }
+    } else { buf.push(0u8) }
+    if s.midi is .Some(m) {
+        buf.push(1u8)
+        let mv = m.view()
+        let dg = mv.digest()
+        let bs: [u8] = dg
+        for i in 0u64..bs.len() { buf.push(bs[i]) }
+    } else { buf.push(0u8) }
+    pe_codec.digest(buf.view_of())
+}

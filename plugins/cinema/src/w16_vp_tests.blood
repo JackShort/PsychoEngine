@@ -1,0 +1,919 @@
+/// Wave W16-3 Comprehensive Verification & Adversarial Security Suite for `pe-cinema`:
+/// 1. SMPTE ST 12-1 Timecode (all 10 frame rates, exact 29.97 DF 24h `2,589,408`-frame bijection,
+///    `00:00:59;29 -> 00:01:00;02` skip & `00:09:59;29 -> 00:10:00;00` non-skip, 59.94 DF)
+/// 2. nDisplay / Multi-Node Genlock Sync Clock (`GenlockCluster`, PI drift PLL, resync policies,
+///    floating-origin invariance, `GLK1` snapshot & OOM DoS rejection)
+/// 3. LiveLink Ingestion Engine (all 4 roles, 52-FACS ARKit/MetaHuman, timecode SLERP evaluation,
+///    jitter buffer, out-of-order ring buffer, stale detection, `CameraRigSample` & `TakeRecorder`
+///    bridges, `LLK1` binary codec & crafted OOM DoS / NaN / cycle rejection)
+/// 4. OSC 1.0 Binary Codec (4-byte alignment, all type tags, nested `#bundle`, wildcard matcher,
+///    ReDoS & malformed packet rejection)
+/// 5. DMX512 & Art-Net 4 (`ArtDmx` exact 18-byte header wire bytes, OpCode `0x5000`, 16-bit
+///    `MovingHeadFixture` + `RgbFixture` + `RgbwFixture`, smooth crossfade, malformed rejection)
+/// 6. MIDI 1.0 + MIDI 2.0 UMP + MTC Quarter-Frame -> `SmpteTimecode` + deterministic `MidiRouter`
+/// 7. Independent `std.Cow` Rollback Safety, O(1) 0-Alloc Dormancy & `WorldPlugin`/`PECN`/`PECS` Lock
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cinema
+
+priv fn w16_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. SMPTE ST 12-1 Timecode: All 10 Rates & Full 24h 29.97 DF `2,589,408` Proof
+// ============================================================================
+
+test "w16_smpte_timecode_all_rates_exact_2997df_full_24h_2589408_bijection_and_validation" {
+    // Verify exact 24-hour frame counts across all 10 supported SMPTE frame rates.
+    std.test.assert_eq("23.976 24h frames", SmpteFrameRate.Fps23976.frames_per_24h(), 2_073_600u64)
+    std.test.assert_eq("24 24h frames", SmpteFrameRate.Fps24.frames_per_24h(), 2_073_600u64)
+    std.test.assert_eq("25 24h frames", SmpteFrameRate.Fps25.frames_per_24h(), 2_160_000u64)
+    std.test.assert_eq("29.97 NDF 24h frames", SmpteFrameRate.Fps2997Ndf.frames_per_24h(), 2_592_000u64)
+    std.test.assert_eq("29.97 DF 24h frames", SmpteFrameRate.Fps2997Df.frames_per_24h(), 2_589_408u64)
+    std.test.assert_eq("30 24h frames", SmpteFrameRate.Fps30.frames_per_24h(), 2_592_000u64)
+    std.test.assert_eq("50 24h frames", SmpteFrameRate.Fps50.frames_per_24h(), 4_320_000u64)
+    std.test.assert_eq("59.94 NDF 24h frames", SmpteFrameRate.Fps5994Ndf.frames_per_24h(), 5_184_000u64)
+    std.test.assert_eq("59.94 DF 24h frames", SmpteFrameRate.Fps5994Df.frames_per_24h(), 5_178_816u64)
+    std.test.assert_eq("60 24h frames", SmpteFrameRate.Fps60.frames_per_24h(), 5_184_000u64)
+
+    // Exact 29.97 DF minute-1 frame skip: `00:00:59;29 -> 00:01:00;02`
+    let pre_drop = SmpteTimecode.parse("00:00:59;29", .Fps2997Df)?
+    std.test.assert_eq("00:00:59;29 frame index", pre_drop.to_frame_number(), 1799u64)
+    let post_drop = pre_drop.add_frames(1i64)
+    std.test.assert_eq("29.97 DF minute 1 skips 00 and 01", post_drop.format(), "00:01:00;02")
+    std.test.assert_eq("00:01:00;02 frame index", post_drop.to_frame_number(), 1800u64)
+    std.test.assert_eq("reverse step across drop boundary", post_drop.add_frames(-1i64).format(), "00:00:59;29")
+    std.test.assert_eq("diff across drop boundary is 1", SmpteTimecode.diff_frames(post_drop, pre_drop)?, 1i64)
+
+    // Exact 29.97 DF 10th-minute NON-skip: `00:09:59;29 -> 00:10:00;00`
+    let pre_10m = SmpteTimecode.parse("00:09:59;29", .Fps2997Df)?
+    std.test.assert_eq("00:09:59;29 frame index", pre_10m.to_frame_number(), 17_981u64)
+    let post_10m = pre_10m.add_frames(1i64)
+    std.test.assert_eq("29.97 DF minute 10 does NOT drop", post_10m.format(), "00:10:00;00")
+    std.test.assert_eq("00:10:00;00 frame index", post_10m.to_frame_number(), 17_982u64)
+    std.test.assert_eq("reverse step across 10m boundary", post_10m.add_frames(-1i64).format(), "00:09:59;29")
+
+    // Exact 59.94 DF minute-1 skip (`;00..;03` dropped -> `;04`) & 10th-minute non-skip (`;00`)
+    let pre_5994 = SmpteTimecode.parse("00:00:59;59", .Fps5994Df)?
+    std.test.assert_eq("59.94 DF skip to ;04", pre_5994.add_frames(1i64).format(), "00:01:00;04")
+    let pre_5994_10m = SmpteTimecode.parse("00:09:59;59", .Fps5994Df)?
+    std.test.assert_eq("59.94 DF 10m non-skip ;00", pre_5994_10m.add_frames(1i64).format(), "00:10:00;00")
+    std.test.assert_eq("59.94 DF last frame of 24h", SmpteTimecode.from_frame_number(5_178_815u64, .Fps5994Df).format(), "23:59:59;59")
+
+    // EXHAUSTIVE FULL 24-HOUR BIJECTION PROOF across ALL `2,589,408` frames of 29.97 DF!
+    let total_df = SmpteFrameRate.Fps2997Df.frames_per_24h()
+    let non10_zero_sec_seen: u64 = 0u64
+    let tenth_min_zero_frame_seen: u64 = 0u64
+    for f in 0u64..total_df {
+        let tc = SmpteTimecode.from_frame_number(f, .Fps2997Df)
+        assert tc.is_valid()
+        assert tc.to_frame_number() == f
+        if tc.seconds == 0u8 && (tc.minutes % 10u8) != 0u8 {
+            // Dropped frame numbers 00 and 01 must NEVER occur!
+            assert tc.frames >= 2u8
+            if tc.frames == 2u8 { non10_zero_sec_seen += 1u64 }
+        }
+        if tc.seconds == 0u8 && (tc.minutes % 10u8) == 0u8 && tc.frames == 0u8 {
+            tenth_min_zero_frame_seen += 1u64
+        }
+    }
+    // In 24 hours (1440 minutes): 144 10th-minutes keep ;00, 1296 non-10th minutes jump to ;02!
+    std.test.assert_eq("exact 1296 dropped minute transitions in 24h", non10_zero_sec_seen, 1296u64)
+    std.test.assert_eq("exact 144 non-dropped 10th minutes in 24h", tenth_min_zero_frame_seen, 144u64)
+    std.test.assert_eq("last 29.97 DF frame is 23:59:59;29", SmpteTimecode.from_frame_number(2_589_407u64, .Fps2997Df).format(), "23:59:59;29")
+    std.test.assert_eq("24h wrap returns 00:00:00;00", SmpteTimecode.from_frame_number(2_589_408u64, .Fps2997Df).format(), "00:00:00;00")
+    std.test.assert_eq("negative wrap from 00:00:00;00", SmpteTimecode.zero(.Fps2997Df).add_frames(-1i64).format(), "23:59:59;29")
+
+    // Exact format/parse/seconds round-trip across ALL 10 rates
+    let rates: [SmpteFrameRate; 10] = [
+        .Fps23976, .Fps24, .Fps25, .Fps2997Ndf, .Fps2997Df,
+        .Fps30, .Fps50, .Fps5994Ndf, .Fps5994Df, .Fps60,
+    ]
+    for ri in 0u64..10u64 {
+        let r = rates[ri]
+        let tc = SmpteTimecode.from_frame_number(12_345u64, r)
+        let txt = tc.format()
+        let reparsed = SmpteTimecode.parse(txt, r)?
+        assert reparsed == tc
+        let sec = tc.to_seconds()
+        let from_sec = SmpteTimecode.from_seconds(sec, r)
+        assert from_sec == tc
+    }
+
+    // Strict validation rejections: dropped DF slots, wrong separator, OOB fields, mismatched diff
+    let bad_df0 = try { let _ = SmpteTimecode.parse("00:01:00;00", .Fps2997Df)?; false } catch { _ => true }
+    let bad_df1 = try { let _ = SmpteTimecode.parse("00:01:00;01", .Fps2997Df)?; false } catch { _ => true }
+    let bad_df59 = try { let _ = SmpteTimecode.parse("00:02:00;03", .Fps5994Df)?; false } catch { _ => true }
+    let bad_sep_df = try { let _ = SmpteTimecode.parse("00:00:05:10", .Fps2997Df)?; false } catch { _ => true }
+    let bad_sep_ndf = try { let _ = SmpteTimecode.parse("00:00:05;10", .Fps2997Ndf)?; false } catch { _ => true }
+    let bad_hour = try { let _ = SmpteTimecode.parse("24:00:00:00", .Fps24)?; false } catch { _ => true }
+    let bad_frame = try { let _ = SmpteTimecode.parse("01:02:03:24", .Fps24)?; false } catch { _ => true }
+    let bad_diff = try { let _ = SmpteTimecode.diff_frames(SmpteTimecode.zero(.Fps24), SmpteTimecode.zero(.Fps30))?; false } catch { _ => true }
+    assert bad_df0 && bad_df1 && bad_df59 && bad_sep_df && bad_sep_ndf && bad_hour && bad_frame && bad_diff
+}
+
+// ============================================================================
+// 2. nDisplay / Multi-Node Genlock Sync Clock (`GenlockCluster`)
+// ============================================================================
+
+test "w16_genlock_cluster_barrier_pll_drift_resync_policies_floating_origin_and_glk1_security" {
+    // 1. O(1) 0-alloc dormancy proof
+    let dormant = GenlockCluster.dormant(.Fps2997Df)
+    assert dormant.is_dormant()
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u32..30u32 {
+        let res = dormant.try_advance_barrier()
+        assert !res.locked
+    }
+    let a1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs across 30 dormant GenlockCluster steps", a1 - a0, 0u64)
+
+    // 2. Multi-node Leader + 2 Followers PLL drift tracking (+150 ppm and -80 ppm)
+    let start_tc = SmpteTimecode.parse("01:00:00;00", .Fps2997Df)?
+    let pll = GenlockPllConfig.default()
+    pll.policy = .SlewPll
+    let cluster = GenlockCluster.new(.Fps2997Df, start_tc, pll)
+    assert cluster.register_node("leader_0", .Leader)
+    assert cluster.register_node("wall_left", .Follower)
+    assert cluster.register_node("wall_right", .Follower)
+    assert !cluster.is_dormant()
+
+    let dt = SmpteFrameRate.Fps2997Df.frame_duration_sec()
+    for step in 0u64..35u64 {
+        let t_ideal = step.to_f64() * dt
+        assert cluster.report_node_ready("leader_0", step, t_ideal)
+        // Barrier must NOT lock while followers are still pending
+        let partial = cluster.try_advance_barrier()
+        assert !partial.locked
+        std.test.assert_eq("2 pending followers before lock", partial.pending_nodes, 2u32)
+
+        let t_left = t_ideal * (1.0 + 150.0 * 1e-6)
+        let t_right = t_ideal * (1.0 - 80.0 * 1e-6)
+        assert cluster.report_node_ready("wall_left", step, t_left)
+        assert cluster.report_node_ready("wall_right", step, t_right)
+
+        let locked = cluster.try_advance_barrier()
+        assert locked.locked
+        std.test.assert_eq("monotonic master frame advanced", locked.master_frame, step + 1u64)
+        std.test.assert_eq("zero pending on lock", locked.pending_nodes, 0u32)
+    }
+
+    // Verify PLL converged accurately to +150 ppm and -80 ppm!
+    assert w16_approx(cluster.nodes[1u64].freq_drift_ppm, 150.0, 0.5)
+    assert w16_approx(cluster.nodes[2u64].freq_drift_ppm, -80.0, 0.5)
+    assert cluster.nodes[1u64].compensated_frame_duration_sec(.Fps2997Df) < dt
+    assert cluster.nodes[2u64].compensated_frame_duration_sec(.Fps2997Df) > dt
+    std.test.assert_eq("timecode advanced 35 frames from 01:00:00;00", cluster.current_timecode().format(), "01:00:01;05")
+
+    // 3. Floating-origin shift invariance
+    let pre_frame = cluster.master_frame
+    let pre_tc = cluster.current_timecode()
+    cluster.shift_frame(pe_math.Vec3.new(25000.0f32, -4000.0f32, 99000.0f32))
+    std.test.assert_eq("master_frame invariant under floating-origin shift", cluster.master_frame, pre_frame)
+    assert cluster.current_timecode() == pre_tc
+
+    // 4. Dropped-frame resync policy tests (`HoldBarrier` recovery + `SnapImmediate`)
+    let hold_pll = GenlockPllConfig.default()
+    hold_pll.policy = .HoldBarrier
+    hold_pll.max_barrier_wait_steps = 2u32
+    let hold_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), hold_pll)
+    assert hold_c.register_node("leader", .Leader)
+    assert hold_c.register_node("stalled_node", .Follower)
+    assert hold_c.report_node_ready("leader", 0u64, 0.0)
+    // Wait steps 0 and 1 hold the barrier
+    assert !hold_c.try_advance_barrier().locked
+    assert !hold_c.try_advance_barrier().locked
+    // Step 2 reaches `max_barrier_wait_steps` -> breaks deadlock with deterministic resync!
+    let recovered = hold_c.try_advance_barrier()
+    assert recovered.locked
+    std.test.assert_eq("recovered 1 stalled node", recovered.resynced_nodes, 1u32)
+    std.test.assert_eq("recorded 1 dropped frame", hold_c.nodes[1u64].dropped_frames, 1u64)
+
+    // SnapImmediate resolves large frame slip immediately
+    let snap_pll = GenlockPllConfig.default()
+    snap_pll.policy = .SnapImmediate
+    snap_pll.resync_threshold_frames = 2u64
+    let snap_c = GenlockCluster.new(.Fps30, SmpteTimecode.zero(.Fps30), snap_pll)
+    assert snap_c.register_node("leader", .Leader)
+    assert snap_c.register_node("lagging", .Follower)
+    snap_c.master_frame = 10u64
+    assert snap_c.report_node_ready("leader", 10u64, 10.0 / 30.0)
+    assert snap_c.report_node_ready("lagging", 6u64, 6.0 / 30.0) // slipped by 4 frames!
+    let snap_res = snap_c.try_advance_barrier()
+    assert snap_res.locked
+    std.test.assert_eq("SnapImmediate resynced lagging follower", snap_res.resynced_nodes, 1u32)
+    std.test.assert_eq("lagging follower snapped to master frame 10", snap_c.nodes[1u64].reported_frame, 10u64)
+    std.test.assert_eq("4 dropped frames counted", snap_c.nodes[1u64].dropped_frames, 4u64)
+
+    // 5. `GLK1` binary snapshot roundtrip & crafted OOM DoS rejection
+    let snap_bytes = Vec.new<u8>()
+    cluster.encode_snapshot(mut snap_bytes)
+    let off: u64 = 0u64
+    let restored = GenlockCluster.decode_snapshot(snap_bytes.view_of(), mut off)?
+    std.test.assert_eq("GLK1 snapshot roundtrip digest exact", restored.digest(), cluster.digest())
+
+    // Craft malicious OOM GLK1 header claiming 0x7FFF_FFFF nodes inside a tiny snapshot!
+    let oom_glk = Vec.new<u8>()
+    let empty_c = GenlockCluster.dormant(.Fps30)
+    empty_c.encode_snapshot(mut oom_glk)
+    let n_len = oom_glk.len()
+    oom_glk[n_len - 4u64] = 0xffu8
+    oom_glk[n_len - 3u64] = 0xffu8
+    oom_glk[n_len - 2u64] = 0xffu8
+    oom_glk[n_len - 1u64] = 0x7fu8
+    let oom_off: u64 = 0u64
+    let rejected_oom = try { let _ = GenlockCluster.decode_snapshot(oom_glk.view_of(), mut oom_off)?; false } catch { _ => true }
+    assert rejected_oom
+}
+
+// ============================================================================
+// 3. LiveLink Ingestion: All 4 Roles, Shortest-Arc SLERP, Jitter Buffer, Bridges
+// ============================================================================
+
+test "w16_livelink_all_4_roles_timecode_interpolation_slerp_jitter_stale_and_cinema_bridges" {
+    let hub = LiveLinkHub.new()
+    assert hub.is_dormant()
+
+    // 1. CameraRole with 1-frame jitter buffer (eval_offset = 1/30s @ 30fps) & out-of-order packets
+    let dt30 = SmpteFrameRate.Fps30.frame_duration_sec()
+    assert hub.register_subject("cam_a", .CameraRole, .Fps30, 4u64, dt30, 0.5)
+
+    // Opposite-hemisphere rotations (+170 deg -> -170 deg, dot < 0 -> shortest arc is 20 deg through 180 deg!)
+    let q0 = dquat_from_rotation_y(f64_to_radians(170.0))
+    let q2 = dquat_from_rotation_y(f64_to_radians(-170.0))
+    assert q0.dot(q2) < 0.0
+
+    let cam0 = LiveLinkCameraData {
+        transform: LiveLinkTransformData {
+            translation: pe_math.DVec3 { x: 0.0, y: 2.0, z: 5.0 }
+            rotation: q0
+            scale: pe_math.DVec3.one()
+        }
+        fov_deg: 40.0
+        focal_length_mm: 50.0
+        aperture: 2.0
+        focus_distance_m: 4.0
+        filmback_width_mm: 36.0
+        filmback_height_mm: 20.25
+    }
+    let cam2 = LiveLinkCameraData {
+        transform: LiveLinkTransformData {
+            translation: pe_math.DVec3 { x: 4.0, y: 2.0, z: 5.0 }
+            rotation: q2
+            scale: pe_math.DVec3.one()
+        }
+        fov_deg: 60.0
+        focal_length_mm: 30.0
+        aperture: 4.0
+        focus_distance_m: 8.0
+        filmback_width_mm: 36.0
+        filmback_height_mm: 20.25
+    }
+
+    // Push frame 2 BEFORE frame 0 (out-of-order arrival!)
+    let f2 = LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(2u64, .Fps30), 0.0, 1.0, .Camera { data: cam2.clone_cam() })
+    let f0 = LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(0u64, .Fps30), 0.0, 1.02, .Camera { data: cam0.clone_cam() })
+    assert hub.subjects[0u64].push_frame(move f2)
+    assert hub.subjects[0u64].push_frame(move f0)
+
+    // Evaluate at frame 2 with 1-frame latency offset -> queries exact midpoint frame 1 (alpha = 0.5)!
+    let eval_tc = SmpteTimecode.from_frame_number(2u64, .Fps30)
+    let .Some(ev) = hub.evaluate_subject("cam_a", eval_tc, 0.0, 1.2) else { assert false; return }
+    assert ev.interpolated
+    assert !ev.stale
+    assert w16_approx(ev.alpha, 0.5, 1e-6)
+    if ev.payload is .Camera { data } {
+        assert w16_approx(data.transform.translation.x, 2.0, 1e-6)
+        assert w16_approx(data.fov_deg, 50.0, 1e-6)
+        assert w16_approx(data.focal_length_mm, 40.0, 1e-6)
+        assert w16_approx(data.aperture, 3.0, 1e-6)
+        assert w16_approx(data.focus_distance_m, 6.0, 1e-6)
+        // Shortest-arc midpoint between +170 deg and -170 deg is +-180 deg (forward along +Z, NOT -Z!)
+        let mid_fwd = data.transform.rotation.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })
+        assert w16_approx(mid_fwd.z, 1.0, 1e-5)
+
+        // Direct conversion into `pe_cinema.CameraRigSample`!
+        let rig_sample = data.to_camera_rig_sample(6.0)
+        assert w16_approx(rig_sample.eye.x, 2.0, 1e-6)
+        assert w16_approx(rig_sample.forward.z, 1.0, 1e-5)
+        assert w16_approx(rig_sample.optics.effective_fov_y_deg, 50.0, 1e-6)
+        assert rig_sample.optics.hyperfocal_m > 10.0
+    } else {
+        assert false
+    }
+
+    // Stale-subject timeout detection (last arrival = 1.02, timeout = 0.5 -> stale at t = 1.8!)
+    let .Some(ev_stale) = hub.evaluate_subject("cam_a", eval_tc, 0.0, 1.8) else { assert false; return }
+    assert ev_stale.stale
+
+    // NaN evaluation safety (must NEVER panic or OOB index!)
+    let .Some(ev_nan) = hub.subjects[0u64].evaluate_at_seconds(std.f64.NAN, std.f64.NAN) else { assert false; return }
+    assert ev_nan.stale
+
+    // 2. AnimationRole (skeleton bones) + BasicBlendShapeRole (all 52 ARKit/MetaHuman curves!)
+    assert hub.register_subject("hero_skel", .AnimationRole, .Fps30, 8u64, 0.0, 1.0)
+    assert hub.register_subject("hero_face", .BasicBlendShapeRole, .Fps30, 8u64, 0.0, 1.0)
+    let arkit52 = livelink_arkit52_names()
+    std.test.assert_eq("ARKit/MetaHuman FACS table has 52 curves", arkit52.len(), 52u64)
+    hub.subjects[2u64].set_blendshape_names(arkit52.view_of())
+
+    let b0 = Vec.with_capacity<AnimBoneTransform>(2u64)
+    b0.push(AnimBoneTransform.identity())
+    b0.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one()))
+    let b1 = Vec.with_capacity<AnimBoneTransform>(2u64)
+    b1.push(AnimBoneTransform.identity())
+    b1.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 2.0, z: 0.0 }, dquat_from_rotation_y(f64_to_radians(90.0)), pe_math.DVec3.one()))
+    assert hub.subjects[1u64].push_frame(LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(0u64, .Fps30), 0.0, 1.0, .Animation { data: LiveLinkAnimationData { bones: move b0 } }))
+    assert hub.subjects[1u64].push_frame(LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(2u64, .Fps30), 0.0, 1.1, .Animation { data: LiveLinkAnimationData { bones: move b1 } }))
+
+    let w0 = Vec.with_capacity<f64>(52u64)
+    let w1 = Vec.with_capacity<f64>(52u64)
+    for k in 0u64..52u64 {
+        w0.push(0.0)
+        w1.push(if k == 17u64 { 0.8 } else { 0.2 }) // jawOpen = index 17
+    }
+    assert hub.subjects[2u64].push_frame(LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(0u64, .Fps30), 0.0, 1.0, .BlendShape { data: LiveLinkBlendShapeData { weights: move w0 } }))
+    assert hub.subjects[2u64].push_frame(LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(2u64, .Fps30), 0.0, 1.1, .BlendShape { data: LiveLinkBlendShapeData { weights: move w1 } }))
+
+    let mid_tc = SmpteTimecode.from_frame_number(1u64, .Fps30)
+    let .Some(sk_ev) = hub.evaluate_subject("hero_skel", mid_tc, 0.0, 1.15) else { assert false; return }
+    if sk_ev.payload is .Animation { data } {
+        assert w16_approx(data.bones[1u64].translation.y, 1.5, 1e-6)
+        assert gcam_quat_angle_rad(data.bones[1u64].rotation, dquat_from_rotation_y(f64_to_radians(45.0))) < 1e-5
+    } else { assert false }
+
+    let .Some(fc_ev) = hub.evaluate_subject("hero_face", mid_tc, 0.0, 1.15) else { assert false; return }
+    if fc_ev.payload is .BlendShape { data } {
+        std.test.assert_eq("52 interpolated FACS weights", data.weights.len(), 52u64)
+        assert w16_approx(data.weights[17u64], 0.4, 1e-6) // jawOpen midpoint
+        assert w16_approx(data.weights[0u64], 0.1, 1e-6)
+    } else { assert false }
+
+    // 3. Direct bridge into `TakeRecorder` -> `RecordedTake` -> `export_cinema_sequence`!
+    let rec = TakeRecorder.dormant(101u32)
+    rec.start("livelink_vp_take", 0u32, [30u32, 1u32], TakeCompressionConfig.default())
+    for tick in 0u32..3u32 {
+        let tc_t = SmpteTimecode.from_frame_number(tick.to_u64(), .Fps30)
+        hub.feed_take_recorder(mut rec, tick, tc_t, 0.0, 1.15)
+    }
+    let take = rec.stop()
+    std.test.assert_eq("LiveLink fed 1 camera track into TakeRecorder", take.camera_tracks.len(), 1u64)
+    std.test.assert_eq("LiveLink fed 2 skeleton/face tracks into TakeRecorder", take.skeleton_tracks.len(), 2u64)
+    let seq = export_cinema_sequence(take)
+    std.test.assert_eq("exported VP sequence title", seq.title, "livelink_vp_take")
+    assert seq.shots[0u64].tracks.contains("eye")
+
+    // 4. Fixed-capacity ring buffer overflow + late packet rejection (capacity = 4, zero remove(0))
+    for k in 3u64..10u64 {
+        let fk = LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(k, .Fps30), 0.0, 2.0, .Camera { data: cam0.clone_cam() })
+        assert hub.subjects[0u64].push_frame(move fk)
+    }
+    std.test.assert_eq("ring buffer never exceeds capacity 4", hub.subjects[0u64].buffered_len(), 4u64)
+    let stale_old = LiveLinkFrame.from_timecode(SmpteTimecode.from_frame_number(1u64, .Fps30), 0.0, 2.1, .Camera { data: cam0.clone_cam() })
+    assert !hub.subjects[0u64].push_frame(move stale_old)
+    std.test.assert_eq("late packet dropped cleanly", hub.subjects[0u64].dropped_late_packets, 1u64)
+}
+
+// ============================================================================
+// 4. LiveLink `LLK1` Binary Codec Round-Trip & Adversarial OOM DoS Rejection
+// ============================================================================
+
+test "w16_livelink_llk1_binary_codec_roundtrip_and_adversarial_oom_dos_rejection" {
+    let tc = SmpteTimecode.parse("01:02:03;15", .Fps2997Df)?
+
+    // 1. Round-trip AnimationRole with static skeleton metadata
+    let names = Vec.with_capacity<str>(3u64)
+    names.push("root"); names.push("spine"); names.push("head")
+    let parents = Vec.with_capacity<i32>(3u64)
+    parents.push(-1i32); parents.push(0i32); parents.push(1i32)
+    let bones = Vec.with_capacity<AnimBoneTransform>(3u64)
+    bones.push(AnimBoneTransform.identity())
+    bones.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }, pe_math.DQuat.identity(), pe_math.DVec3.one()))
+    bones.push(AnimBoneTransform.from_trs(pe_math.DVec3 { x: 0.0, y: 0.6, z: 0.1 }, dquat_from_rotation_y(0.5), pe_math.DVec3.one()))
+
+    let anim_pkt = LiveLinkPacket {
+        subject_name: "mocap_actor_01"
+        frame: LiveLinkFrame.from_timecode(tc, 0.25, 10.0, .Animation { data: LiveLinkAnimationData { bones: move bones } })
+        skeleton_meta: .Some(LiveLinkSkeletonMeta { bone_names: move names, bone_parents: move parents })
+        blendshape_names: .None
+    }
+    let anim_bytes = encode_livelink_packet(anim_pkt)?
+    let hub = LiveLinkHub.new()
+    assert hub.ingest_packet_bytes(anim_bytes.view_of(), 10.5)?
+    std.test.assert_eq("hub auto-created animation subject", hub.subject_count(), 1u64)
+    std.test.assert_eq("skeleton meta preserved", hub.subjects[0u64].skeleton_meta.bone_names.len(), 3u64)
+    std.test.assert_eq("bone 2 name", hub.subjects[0u64].skeleton_meta.bone_names[2u64], "head")
+
+    // 2. Round-trip BasicBlendShapeRole with all 52 ARKit curve names
+    let bs_names = livelink_arkit52_names()
+    let bs_weights = Vec.with_capacity<f64>(52u64)
+    for k in 0u64..52u64 { bs_weights.push(k.to_f64() / 51.0) }
+    let bs_pkt = LiveLinkPacket {
+        subject_name: "iphone_face"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 10.0, .BlendShape { data: LiveLinkBlendShapeData { weights: move bs_weights } })
+        skeleton_meta: .None
+        blendshape_names: .Some(move bs_names)
+    }
+    let bs_bytes = encode_livelink_packet(bs_pkt)?
+    let decoded_bs = decode_livelink_packet(bs_bytes.view_of(), 10.0)?
+    assert decoded_bs.subject_name == "iphone_face"
+    assert decoded_bs.frame.timecode == tc
+    if decoded_bs.frame.payload is .BlendShape { data } {
+        std.test.assert_eq("decoded 52 weights", data.weights.len(), 52u64)
+        assert w16_approx(data.weights[51u64], 1.0, 1e-12)
+    } else { assert false }
+
+    // 3. Adversarial OOM DoS & Malformed `LLK1` Packet Rejections!
+    // 3a. Crafted AnimationRole claiming 0x7FFF_FFFF bones inside a 48-byte buffer -> MUST reject before alloc!
+    let oom_anim = Vec.new<u8>()
+    for i in 0u64..4u64 { oom_anim.push(LLK1_MAGIC[i]) }
+    oom_anim.push(LLK1_VERSION)
+    oom_anim.push(LiveLinkRoleKind.AnimationRole.to_u8())
+    oom_anim.push(0u8); oom_anim.push(0u8) // flags = 0
+    oom_anim.push(1u8); oom_anim.push(0u8); oom_anim.push(0u8); oom_anim.push(0u8); oom_anim.push(65u8) // "A"
+    oom_anim.push(0u8); oom_anim.push(0u8); oom_anim.push(0u8); oom_anim.push(0u8); oom_anim.push(SmpteFrameRate.Fps30.to_u8())
+    for _ in 0u64..16u64 { oom_anim.push(0u8) } // subframe=0.0, timestamp=0.0
+    // bone_count = 0x7FFF_FFFF (little-endian)
+    oom_anim.push(0xffu8); oom_anim.push(0xffu8); oom_anim.push(0xffu8); oom_anim.push(0x7fu8)
+    let rej_oom_bones = try { let _ = decode_livelink_packet(oom_anim.view_of(), 0.0)?; false } catch { _ => true }
+    assert rej_oom_bones
+
+    // 3b. Crafted BasicBlendShapeRole claiming 1000 weights with only 8 bytes remaining -> rejected!
+    let oom_bs = Vec.new<u8>()
+    for i in 0u64..oom_anim.len() { oom_bs.push(oom_anim[i]) }
+    oom_bs[5u64] = LiveLinkRoleKind.BasicBlendShapeRole.to_u8()
+    oom_bs[oom_bs.len() - 4u64] = 0xe8u8 // 1000 = 0x03e8
+    oom_bs[oom_bs.len() - 3u64] = 0x03u8
+    oom_bs[oom_bs.len() - 2u64] = 0u8
+    oom_bs[oom_bs.len() - 1u64] = 0u8
+    for _ in 0u64..8u64 { oom_bs.push(0u8) }
+    let rej_oom_bs = try { let _ = decode_livelink_packet(oom_bs.view_of(), 0.0)?; false } catch { _ => true }
+    assert rej_oom_bs
+
+    // 3c. Crafted subject_name length = 0xFFFF_FFFF -> rejected!
+    let oom_str = Vec.new<u8>()
+    for i in 0u64..oom_anim.len() { oom_str.push(oom_anim[i]) }
+    oom_str[8u64] = 0xffu8; oom_str[9u64] = 0xffu8; oom_str[10u64] = 0xffu8; oom_str[11u64] = 0xffu8
+    let rej_oom_str = try { let _ = decode_livelink_packet(oom_str.view_of(), 0.0)?; false } catch { _ => true }
+    assert rej_oom_str
+
+    // 3d. Cyclic skeleton parent hierarchy (0 -> 1 -> 0) -> rejected!
+    let cyc_names = Vec.with_capacity<str>(2u64)
+    cyc_names.push("b0"); cyc_names.push("b1")
+    let cyc_parents = Vec.with_capacity<i32>(2u64)
+    cyc_parents.push(1i32); cyc_parents.push(0i32)
+    let cyc_bones = Vec.with_capacity<AnimBoneTransform>(2u64)
+    cyc_bones.push(AnimBoneTransform.identity()); cyc_bones.push(AnimBoneTransform.identity())
+    let cyc_pkt = LiveLinkPacket {
+        subject_name: "cyclic"
+        frame: LiveLinkFrame.from_timecode(tc, 0.0, 1.0, .Animation { data: LiveLinkAnimationData { bones: move cyc_bones } })
+        skeleton_meta: .Some(LiveLinkSkeletonMeta { bone_names: move cyc_names, bone_parents: move cyc_parents })
+        blendshape_names: .None
+    }
+    let cyc_bytes = encode_livelink_packet(cyc_pkt)?
+    let rej_cycle = try { let _ = decode_livelink_packet(cyc_bytes.view_of(), 1.0)?; false } catch { _ => true }
+    assert rej_cycle
+
+    // 3e. Trailing garbage byte -> rejected!
+    let trailing = Vec.with_capacity<u8>(bs_bytes.len() + 1u64)
+    for i in 0u64..bs_bytes.len() { trailing.push(bs_bytes[i]) }
+    trailing.push(0x42u8)
+    let rej_trailing = try { let _ = decode_livelink_packet(trailing.view_of(), 1.0)?; false } catch { _ => true }
+    assert rej_trailing
+}
+
+// ============================================================================
+// 5. OSC 1.0 Binary Codec, Alignment, Bundles, Wildcard Matcher & Malformed Rejection
+// ============================================================================
+
+test "w16_osc10_binary_codec_alignment_bundles_wildcard_matcher_and_malformed_rejection" {
+    // 1. Exact 4-byte alignment verification on `/abc` (4 bytes -> MUST emit 4 NUL bytes -> 8 bytes total!)
+    let pad_msg = OscMessage.new("/abc")
+    let pad_bytes = encode_osc_message(pad_msg)?
+    // "/abc\0\0\0\0" (8 B) + ",\0\0\0" (4 B) = 12 bytes
+    std.test.assert_eq("4-char OSC address + empty tag string is 12 bytes", pad_bytes.len(), 12u64)
+    std.test.assert_eq("byte 4 is NUL", pad_bytes[4u64], 0u8)
+    std.test.assert_eq("byte 7 is NUL", pad_bytes[7u64], 0u8)
+    std.test.assert_eq("byte 8 is ','", pad_bytes[8u64], 44u8)
+
+    // 2. Full OSC 1.0 argument round-trip covering `,ifsbTFNhd` + `,t`
+    let msg = OscMessage.new("/vp/cam/1/lens")
+    msg.push_arg(.Int32 { value: -42i32 })
+    msg.push_arg(.Float32 { value: 3.5f32 })
+    msg.push_arg(.Str { value: "anamorphic" })
+    let blob = Vec.with_capacity<u8>(5u64)
+    blob.push(0xdeu8); blob.push(0xadu8); blob.push(0xbeu8); blob.push(0xefu8); blob.push(0x42u8)
+    msg.push_arg(.Blob { data: move blob })
+    msg.push_arg(.Bool { value: true })
+    msg.push_arg(.Bool { value: false })
+    msg.push_arg(.Nil)
+    msg.push_arg(.Int64 { value: -9_000_000_000i64 })
+    msg.push_arg(.Float64 { value: 2.718281828459045 })
+    msg.push_arg(.Timetag { value: OscTimetag { seconds: 3_900_000_000u32, fraction: 0x8000_0000u32 } })
+
+    let wire = encode_osc_message(msg)?
+    std.test.assert_eq("OSC wire length is 4-byte aligned", wire.len() % 4u64, 0u64)
+    let dec = decode_osc_message(wire.view_of())?
+    std.test.assert_eq("decoded OSC address", dec.address, "/vp/cam/1/lens")
+    std.test.assert_eq("decoded 10 OSC args", dec.args.len(), 10u64)
+    assert dec.args[0u64] == .Int32 { value: -42i32 }
+    assert dec.args[1u64] == .Float32 { value: 3.5f32 }
+    assert dec.args[2u64] == .Str { value: "anamorphic" }
+    if dec.args[3u64] is .Blob { data } {
+        std.test.assert_eq("5-byte blob preserved exactly despite 3-byte padding", data.len(), 5u64)
+        std.test.assert_eq("blob byte 4", data[4u64], 0x42u8)
+    } else { assert false }
+    assert dec.args[4u64] == .Bool { value: true }
+    assert dec.args[5u64] == .Bool { value: false }
+    assert dec.args[6u64] == .Nil
+    assert dec.args[7u64] == .Int64 { value: -9_000_000_000i64 }
+    assert dec.args[8u64] == .Float64 { value: 2.718281828459045 }
+    assert dec.args[9u64] == .Timetag { value: OscTimetag { seconds: 3_900_000_000u32, fraction: 0x8000_0000u32 } }
+
+    // 3. Nested OSC `#bundle` with 64-bit NTP timetag
+    let inner_b = OscBundle.new(OscTimetag.from_seconds(123.5))
+    let m1 = OscMessage.new("/stage/light/1")
+    m1.push_arg(.Float32 { value: 0.75f32 })
+    inner_b.push_element(.Message { msg: move m1 })
+
+    let outer_b = OscBundle.new(OscTimetag.immediate())
+    outer_b.push_element(.Message { msg: dec.clone_msg() })
+    outer_b.push_element(.Bundle { bundle: move inner_b })
+
+    let bundle_wire = encode_osc_packet(.Bundle { bundle: move outer_b })?
+    // Verify `#bundle\0` 8-byte header
+    std.test.assert_eq("bundle header byte 0 '#'", bundle_wire[0u64], 35u8)
+    std.test.assert_eq("bundle header byte 7 NUL", bundle_wire[7u64], 0u8)
+    let dec_pkt = decode_osc_packet(bundle_wire.view_of())?
+    if dec_pkt is .Bundle { bundle } {
+        assert bundle.timetag == OscTimetag.immediate()
+        std.test.assert_eq("outer bundle has 2 elements", bundle.elements.len(), 2u64)
+        if bundle.elements[1u64] is .Bundle { bundle: sub } {
+            assert w16_approx(sub.timetag.to_seconds(), 123.5, 1e-6)
+            std.test.assert_eq("inner bundle has 1 message", sub.elements.len(), 1u64)
+        } else { assert false }
+    } else { assert false }
+
+    // 4. OSC 1.0 Address Pattern Matcher (`*`, `?`, `[a-z]`, `[!0-9]`, `{foo,bar}`) + ReDoS immunity
+    assert osc_match_pattern("/stage/*/light[1-4]/{dimmer,kelvin}", "/stage/main/light3/kelvin")
+    assert osc_match_pattern("/stage/*/light[1-4]/{dimmer,kelvin}", "/stage/studio_a/light1/dimmer")
+    assert !osc_match_pattern("/stage/*/light[1-4]/{dimmer,kelvin}", "/stage/a/b/light1/dimmer") // '*' must NOT cross '/'
+    assert !osc_match_pattern("/stage/*/light[1-4]/{dimmer,kelvin}", "/stage/main/light5/dimmer")
+    assert osc_match_pattern("/cam/?/[!0-9]*/focus", "/cam/A/prime/focus")
+    assert !osc_match_pattern("/cam/?/[!0-9]*/focus", "/cam/A/50mm/focus")
+    assert !osc_match_pattern("/cam/?/focus", "/cam/AB/focus")
+    // Pathological backtracking pattern finishes cleanly in bounded steps
+    assert !osc_match_pattern("/*a*a*a*a*a*a*a*a*a*a*b", "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+
+    // 5. Malformed / Adversarial OSC rejections
+    let unaligned: [u8; 5] = [47u8, 97u8, 0u8, 0u8, 0u8]
+    let rej_unaligned = try { let _ = decode_osc_message(unaligned)?; false } catch { _ => true }
+    assert rej_unaligned
+
+    // Crafted huge blob length = 0x7FFF_FFFF in 20-byte packet -> rejected BEFORE allocation!
+    let huge_blob: [u8; 20] = [
+        47u8, 97u8, 0u8, 0u8,             // "/a\0\0"
+        44u8, 98u8, 0u8, 0u8,             // ",b\0\0"
+        0x7fu8, 0xffu8, 0xffu8, 0xffu8,   // blob len = 2,147,483,647!
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    ]
+    let rej_blob = try { let _ = decode_osc_message(huge_blob)?; false } catch { _ => true }
+    assert rej_blob
+
+    // Crafted tag string claiming 4 int32s with 0 payload bytes -> rejected BEFORE allocation!
+    let short_tags: [u8; 12] = [
+        47u8, 97u8, 0u8, 0u8,
+        44u8, 105u8, 105u8, 105u8, 105u8, 0u8, 0u8, 0u8,
+    ]
+    let rej_short_tags = try { let _ = decode_osc_message(short_tags)?; false } catch { _ => true }
+    assert rej_short_tags
+}
+
+// ============================================================================
+// 6. DMX512, 16-bit Moving-Head Patching, Crossfade & Exact Art-Net 4 `ArtDmx`
+// ============================================================================
+
+test "w16_dmx512_artnet4_wire_format_16bit_moving_head_patching_and_crossfade" {
+    let uni = DmxUniverse.new(3u8, 5u8, 9u8)
+    // Patch RgbFixture (ch 1..3), RgbwFixture (ch 10..13), and 16-bit MovingHeadFixture (ch 20..30)
+    let rgb = RgbFixture { start_channel: 1u16, r: 255u8, g: 128u8, b: 64u8 }
+    assert rgb.patch_into(mut uni)
+    let rgbw = RgbwFixture { start_channel: 10u16, r: 10u8, g: 20u8, b: 30u8, w: 200u8 }
+    assert rgbw.patch_into(mut uni)
+
+    let mh = MovingHeadFixture.new(20u16)
+    mh.pan_deg = 135.0      // exact 1/4 of 540 deg -> 16384 = 0x4000 (MSB=0x40, LSB=0x00)
+    mh.tilt_deg = 123.45    // arbitrary 16-bit fine precision test (< 0.01 deg round-trip error!)
+    mh.dimmer = 0.8
+    mh.r = 250u8; mh.g = 210u8; mh.b = 180u8; mh.w = 120u8
+    mh.color_temp_kelvin = 3200.0
+    mh.strobe = 15u8
+    assert mh.patch_into(mut uni)
+
+    // Verify 16-bit coarse/fine pan bytes directly in DMX universe
+    std.test.assert_eq("16-bit pan MSB", uni.get_channel(20u16), 0x40u8)
+    std.test.assert_eq("16-bit pan LSB", uni.get_channel(21u16), 0x00u8)
+    // Out-of-bounds fixture patch (ch 505 + 10 = 515 > 512) MUST be rejected cleanly!
+    let oob_mh = MovingHeadFixture.new(505u16)
+    assert !oob_mh.patch_into(mut uni)
+
+    // Encode exact Art-Net 4 `ArtDmx` datagram & verify EVERY SINGLE HEADER BYTE!
+    let pkt = ArtDmxPacket.from_universe(uni, 42u8, 2u8)
+    let wire = encode_artnet_dmx(pkt)?
+    std.test.assert_eq("ArtDmx total length = 18 header + 512 payload", wire.len(), 530u64)
+    // Bytes 0..8: "Art-Net\0"
+    for i in 0u64..8u64 { std.test.assert_eq("Art-Net ID byte", wire[i], ARTNET_ID[i]) }
+    // Bytes 8..10: OpCode 0x5000 LITTLE-ENDIAN (0x00, 0x50)!
+    std.test.assert_eq("OpCode Lo = 0x00", wire[8u64], 0x00u8)
+    std.test.assert_eq("OpCode Hi = 0x50", wire[9u64], 0x50u8)
+    // Bytes 10..12: ProtVer 14 BIG-ENDIAN (0x00, 0x0E)!
+    std.test.assert_eq("ProtVer Hi = 0x00", wire[10u64], 0x00u8)
+    std.test.assert_eq("ProtVer Lo = 14", wire[11u64], 14u8)
+    // Bytes 12..16: Seq, Physical, SubUni, Net
+    std.test.assert_eq("Sequence = 42", wire[12u64], 42u8)
+    std.test.assert_eq("Physical = 2", wire[13u64], 2u8)
+    std.test.assert_eq("SubUni = (5<<4)|9 = 0x59", wire[14u64], 0x59u8)
+    std.test.assert_eq("Net = 3", wire[15u64], 3u8)
+    // Bytes 16..18: Length 512 BIG-ENDIAN (0x02, 0x00)
+    std.test.assert_eq("Length Hi = 0x02", wire[16u64], 0x02u8)
+    std.test.assert_eq("Length Lo = 0x00", wire[17u64], 0x00u8)
+
+    // Decode ArtDmx back and read out all 3 fixtures losslessly!
+    let dec = decode_artnet_dmx(wire.view_of())?
+    std.test.assert_eq("decoded Net", dec.net, 3u8)
+    std.test.assert_eq("decoded SubNet", dec.subnet, 5u8)
+    std.test.assert_eq("decoded Universe", dec.universe, 9u8)
+    let dec_uni = dec.to_universe()
+    assert RgbFixture.read_from(1u16, dec_uni) == rgb
+    assert RgbwFixture.read_from(10u16, dec_uni) == rgbw
+    let dec_mh = MovingHeadFixture.read_from(20u16, dec_uni, 540.0, 270.0, 2700.0, 6500.0)
+    assert w16_approx(dec_mh.pan_deg, 135.0, 0.01)
+    assert w16_approx(dec_mh.tilt_deg, 123.45, 0.01)
+    assert w16_approx(dec_mh.dimmer, 0.8, 0.005)
+    assert w16_approx(dec_mh.color_temp_kelvin, 3200.0, 20.0)
+    std.test.assert_eq("decoded strobe", dec_mh.strobe, 15u8)
+
+    // Smooth universe crossfade + 0-alloc `crossfade_into` proof!
+    let uni_b = DmxUniverse.new(3u8, 5u8, 9u8)
+    let _ = uni_b.set_channel(1u16, 55u8) // a=255, b=55 -> midpoint = 155
+    let _ = uni_b.set_channel(2u16, 228u8) // a=128, b=228 -> midpoint = 178
+    let dst = DmxUniverse.new(3u8, 5u8, 9u8)
+    let xa0 = std.perf.heap_allocs()
+    dst.crossfade_into(uni, uni_b, 0.5)
+    let xa1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs during in-place 512-ch DMX crossfade", xa1 - xa0, 0u64)
+    std.test.assert_eq("crossfade ch1", dst.get_channel(1u16), 155u8)
+    std.test.assert_eq("crossfade ch2", dst.get_channel(2u16), 178u8)
+
+    // Adversarial Art-Net rejections: swapped OpCode endianness, ProtVer < 14, odd length, truncated payload
+    let bad_op = Vec.with_capacity<u8>(wire.len())
+    for i in 0u64..wire.len() { bad_op.push(wire[i]) }
+    bad_op[8u64] = 0x50u8; bad_op[9u64] = 0x00u8 // wrong big-endian OpCode!
+    assert try { let _ = decode_artnet_dmx(bad_op.view_of())?; false } catch { _ => true }
+
+    let bad_ver = Vec.with_capacity<u8>(wire.len())
+    for i in 0u64..wire.len() { bad_ver.push(wire[i]) }
+    bad_ver[11u64] = 13u8
+    assert try { let _ = decode_artnet_dmx(bad_ver.view_of())?; false } catch { _ => true }
+
+    let bad_odd = Vec.with_capacity<u8>(wire.len())
+    for i in 0u64..wire.len() { bad_odd.push(wire[i]) }
+    bad_odd[16u64] = 0x01u8; bad_odd[17u64] = 0xffu8 // 511 (odd!)
+    assert try { let _ = decode_artnet_dmx(bad_odd.view_of())?; false } catch { _ => true }
+
+    let trunc_dmx = Vec.with_capacity<u8>(24u64)
+    for i in 0u64..24u64 { trunc_dmx.push(wire[i]) } // claims len=512, only 6 bytes present!
+    assert try { let _ = decode_artnet_dmx(trunc_dmx.view_of())?; false } catch { _ => true }
+}
+
+// ============================================================================
+// 7. MIDI 1.0 + MIDI 2.0 UMP + MTC Quarter-Frame -> SMPTE + `MidiRouter`
+// ============================================================================
+
+test "w16_midi1_running_status_cc14_midi2_ump_mtc_reassembly_and_midi_router" {
+    // 1. MIDI 1.0 Running Status + interleaved System Real-Time `0xF8` + PitchBend + SysEx skip
+    let m1_stream: [u8; 16] = [
+        0x92u8, 60u8, 100u8,         // NoteOn ch 2, note 60, vel 100 (sets running status 0x92)
+        64u8, 0xf8u8, 90u8,          // Running status NoteOn ch 2, note 64, interleaved clock 0xF8, vel 90
+        67u8, 0u8,                   // Running status NoteOn ch 2, note 67, vel 0
+        0xf0u8, 0x7eu8, 0x7fu8, 0xf7u8, // SysEx (clears running status cleanly)
+        0xe2u8, 0x00u8, 0x40u8,      // PitchBend ch 2 center (8192 = 0x2000 -> lsb=0x00, msb=0x40)
+        0xf8u8,                      // Trailing clock
+    ]
+    let m1_msgs = decode_midi1_stream(m1_stream)?
+    std.test.assert_eq("decoded 6 MIDI 1.0 messages (3 notes, 2 clocks, 1 bend)", m1_msgs.len(), 6u64)
+    assert m1_msgs[0u64] == .NoteOn { group: 0u8, channel: 2u8, note: 60u8, velocity: 100u8, velocity16: midi_scale_7_to_16(100u8), is_midi2: false }
+    assert m1_msgs[1u64] == .SystemRealtime { group: 0u8, status: 0xf8u8 }
+    assert m1_msgs[2u64] == .NoteOn { group: 0u8, channel: 2u8, note: 64u8, velocity: 90u8, velocity16: midi_scale_7_to_16(90u8), is_midi2: false }
+    assert m1_msgs[4u64] == .PitchBend { group: 0u8, channel: 2u8, value14: 8192u16, value32: midi_scale_14_to_32(8192u16), is_midi2: false }
+
+    // Malformed MIDI 1.0 rejections: data byte without running status, truncated note, unterminated SysEx
+    let no_rs: [u8; 2] = [60u8, 100u8]
+    assert try { let _ = decode_midi1_stream(no_rs)?; false } catch { _ => true }
+    let trunc_m1: [u8; 2] = [0x90u8, 60u8]
+    assert try { let _ = decode_midi1_stream(trunc_m1)?; false } catch { _ => true }
+    let bad_sysex: [u8; 3] = [0xf0u8, 0x01u8, 0x02u8]
+    assert try { let _ = decode_midi1_stream(bad_sysex)?; false } catch { _ => true }
+
+    // 2. MIDI 2.0 UMP 64-bit High-Resolution Codec (16-bit velocity, 32-bit CC, 32-bit PitchBend)
+    let ump_wire = Vec.new<u8>()
+    let u_note = MidiMessage.NoteOn { group: 1u8, channel: 3u8, note: 72u8, velocity: 80u8, velocity16: 0xa123u16, is_midi2: true }
+    let u_cc32 = MidiMessage.ControlChange { group: 1u8, channel: 3u8, controller: 7u8, value: 0u8, value32: 0xb123_4567u32, is_midi2: true }
+    let u_pb32 = MidiMessage.PitchBend { group: 1u8, channel: 3u8, value14: 0u16, value32: 0xc000_0000u32, is_midi2: true }
+    encode_ump_midi2(u_note, mut ump_wire)
+    encode_ump_midi2(u_cc32, mut ump_wire)
+    encode_ump_midi2(u_pb32, mut ump_wire)
+    std.test.assert_eq("3 MIDI 2.0 64-bit UMP packets = 24 bytes", ump_wire.len(), 24u64)
+
+    let dec_ump = decode_ump_packets(ump_wire.view_of())?
+    std.test.assert_eq("decoded 3 UMP messages", dec_ump.len(), 3u64)
+    if dec_ump[0u64] is .NoteOn { group, channel, note, velocity: _, velocity16, is_midi2 } {
+        assert is_midi2 && group == 1u8 && channel == 3u8 && note == 72u8 && velocity16 == 0xa123u16
+    } else { assert false }
+    if dec_ump[1u64] is .ControlChange { group: _, channel, controller, value: _, value32, is_midi2 } {
+        assert is_midi2 && channel == 3u8 && controller == 7u8 && value32 == 0xb123_4567u32
+    } else { assert false }
+    if dec_ump[2u64] is .PitchBend { group: _, channel, value14: _, value32, is_midi2 } {
+        assert is_midi2 && channel == 3u8 && value32 == 0xc000_0000u32
+    } else { assert false }
+
+    // Truncated 64-bit UMP packet (only 4 bytes present for MT=0x4) -> rejected!
+    assert try { let _ = decode_ump_packets(ump_wire.view_of()[0u64..4u64])?; false } catch { _ => true }
+
+    // 3. Exact MTC Quarter-Frame Reassembly -> `SmpteTimecode` (including 29.97 DF minute-1 drop jump!)
+    // Encode `00:00:59;28` (29.97 DF) -> 8 quarter-frames -> with +2 frame compensation MUST yield `00:01:00;02`!
+    let mtc_start = SmpteTimecode.parse("00:00:59;28", .Fps2997Df)?
+    let mtc_bytes = encode_mtc_quarter_frames(mtc_start)?
+    std.test.assert_eq("8 MTC quarter-frames = 16 MIDI bytes", mtc_bytes.len(), 16u64)
+    let mtc_msgs = decode_midi1_stream(mtc_bytes.view_of())?
+    std.test.assert_eq("decoded 8 MTC quarter-frame messages", mtc_msgs.len(), 8u64)
+
+    let router = MidiRouter.new(true) // compensate_mtc_delay = true (+2 frames)
+    for i in 0u64..mtc_msgs.len() {
+        router.ingest_message(mtc_msgs[i])?
+    }
+    let .Some(reassembled_tc) = router.last_mtc else { assert false; return }
+    std.test.assert_eq("MTC reassembled +2f across 29.97 DF drop boundary", reassembled_tc.format(), "00:01:00;02")
+
+    // Also test raw (uncompensated) MTC across 24fps, 25fps, 30fps via MIDI 2.0 UMP MT=0x1!
+    let raw_dec = MtcQuarterFrameDecoder.new(false)
+    let tc_24 = SmpteTimecode.parse("13:45:56:23", .Fps24)?
+    let tc_24_bytes = encode_mtc_quarter_frames(tc_24)?
+    let tc_24_msgs = decode_midi1_stream(tc_24_bytes.view_of())?
+    let ump_mtc = Vec.new<u8>()
+    for i in 0u64..tc_24_msgs.len() { encode_ump_midi2(tc_24_msgs[i], mut ump_mtc) }
+    let dec_ump_mtc = decode_ump_packets(ump_mtc.view_of())?
+    let got_tc24: Option<SmpteTimecode> = .None
+    for i in 0u64..dec_ump_mtc.len() {
+        if dec_ump_mtc[i] is .MtcQuarterFrame { group: _, data } {
+            if raw_dec.feed_byte(data)? is .Some(tc_out) { got_tc24 = .Some(tc_out) }
+        }
+    }
+    assert got_tc24 == .Some(tc_24)
+
+    // 4. Deterministic `MidiRouter`: 14-bit CC, MIDI 2.0 32-bit CC, NoteToggle, smoothing & O(1) dormancy!
+    let dorm_r = MidiRouter.new(false)
+    assert dorm_r.is_dormant()
+    let ma0 = std.perf.heap_allocs()
+    for _ in 0u32..30u32 { dorm_r.step_smoothing(1.0 / 60.0) }
+    let ma1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs during 30 dormant MidiRouter ticks", ma1 - ma0, 0u64)
+
+    router.bind("lens.focus_m", .ControlChange14 { channel: 0u8, cc_msb: 1u8 }, 0.0, 0.5, 20.5, 0.0)
+    router.bind("light.dimmer", .ControlChange7 { channel: 3u8, controller: 7u8 }, 0.05, 0.0, 1.0, 0.0)
+    router.bind("take.arm", .NoteToggle { channel: 3u8, note: 72u8 }, 0.0, 0.0, 1.0, 0.0)
+
+    // Feed exact 14-bit CC value 12345 (12345 / 16383)
+    let cc14_bytes = Vec.new<u8>()
+    encode_midi1_cc14(0u8, 1u8, 12345u16, mut cc14_bytes)?
+    let cc14_msgs = decode_midi1_stream(cc14_bytes.view_of())?
+    for i in 0u64..cc14_msgs.len() { router.ingest_message(cc14_msgs[i])? }
+    let .Some(focus_norm) = router.get_normalized("lens.focus_m") else { assert false; return }
+    assert w16_approx(focus_norm, 12345.0 / 16383.0, 1e-9)
+
+    // Feed MIDI 2.0 32-bit CC `0xb123_4567` into smoothed `light.dimmer` and step smoothing
+    router.ingest_message(dec_ump[1u64])?
+    let expected_dim = (0xb123_4567u32).to_f64() / 4294967295.0
+    let .Some(dim_t0) = router.get_normalized("light.dimmer") else { assert false; return }
+    assert w16_approx(dim_t0, 0.0, 1e-12) // tau=0.05s -> hasn't stepped yet
+    for _ in 0u32..30u32 { router.step_smoothing(1.0 / 60.0) }
+    let .Some(dim_t1) = router.get_normalized("light.dimmer") else { assert false; return }
+    assert w16_approx(dim_t1, expected_dim, 1e-4)
+
+    // Feed MIDI 2.0 NoteOn into NoteToggle twice -> toggles 0 -> 1 -> 0
+    router.ingest_message(dec_ump[0u64])?
+    assert router.get_normalized("take.arm") == .Some(1.0)
+    router.ingest_message(dec_ump[0u64])?
+    assert router.get_normalized("take.arm") == .Some(0.0)
+}
+
+// ============================================================================
+// 8. Independent `std.Cow` Rollback Safety, O(1) Dormancy & `PECN`/`PECS` Lock
+// ============================================================================
+
+test "w16_vp_session_independent_cow_rollback_dormancy_and_zero_regression_invariants" {
+    // 1. Confirm `WorldPlugin.methods().len() == 7` and byte-identical dormant `PECN`/`PECS`
+    let plugin = CinemaSimPlugin {}
+    let m_info = world.methods_of<SimState, world.NoPlugins, CinemaSimPlugin>(plugin)
+    std.test.assert_eq("WorldPlugin.methods().len() strictly preserved at 7", m_info.methods.len(), 7u64)
+    let d_sim = CinemaSimState.dormant(13u32)
+    let d_world = SimState.dormant(13u32)
+    let pecn_bytes = pe_plugin.PluginState.snapshot(d_sim)
+    let pecs_bytes = pe_plugin.PluginState.snapshot(d_world)
+    assert pecn_bytes.len() > 4u64 && pecs_bytes.len() > 4u64
+
+    // 2. `VirtualProductionSession` O(1) 0-alloc dormancy proof
+    let vp_dorm = VirtualProductionSession.dormant()
+    assert vp_dorm.is_dormant()
+    let va0 = std.perf.heap_allocs()
+    for _ in 0u32..30u32 {
+        assert vp_dorm.is_dormant()
+        vp_dorm.shift_frame(pe_math.Vec3.new(100.0f32, 0.0f32, 0.0f32))
+    }
+    let va1 = std.perf.heap_allocs()
+    std.test.assert_eq("0 heap allocs on 30 dormant VirtualProductionSession ops", va1 - va0, 0u64)
+
+    // 3. Independent `std.Cow` rollback safety across all 4 mounted VP subsystems!
+    let vp = VirtualProductionSession.dormant()
+    let glk = GenlockCluster.new(.Fps2997Df, SmpteTimecode.zero(.Fps2997Df), GenlockPllConfig.default())
+    assert glk.register_node("n0", .Leader)
+    vp.mount_genlock(move glk)
+
+    let ll = LiveLinkHub.new()
+    assert ll.register_subject("cam", .TransformRole, .Fps2997Df, 8u64, 0.0, 0.5)
+    vp.mount_livelink(move ll)
+
+    let dmx = DmxUniverse.new(0u8, 0u8, 0u8)
+    let _ = dmx.set_channel(1u16, 42u8)
+    vp.mount_dmx(move dmx)
+
+    let mr = MidiRouter.new(false)
+    mr.bind("gain", .ControlChange7 { channel: 0u8, controller: 1u8 }, 0.0, 0.0, 1.0, 0.25)
+    vp.mount_midi(move mr)
+    assert !vp.is_dormant()
+
+    // Take O(1) Copy-on-Write rollback checkpoint!
+    let ckpt_digest = vp.digest()
+    let ckpt = vp.cow_clone()
+
+    // Mutate ALL 4 subsystems in `vp` (each CoW independently detaches on `.edit()`)
+    if std.mem.replace(mut vp.genlock, Option<std.Cow<GenlockCluster>>.None) is .Some(g_in) {
+        let g = move g_in
+        let own = g.edit()
+        assert own[0u64].report_node_ready("n0", 0u64, 0.0)
+        assert own[0u64].try_advance_barrier().locked
+        vp.genlock = .Some(move g)
+    }
+    if std.mem.replace(mut vp.dmx, Option<std.Cow<DmxUniverse>>.None) is .Some(d_in) {
+        let d = move d_in
+        let own = d.edit()
+        let _ = own[0u64].set_channel(1u16, 200u8)
+        vp.dmx = .Some(move d)
+    }
+    if std.mem.replace(mut vp.midi, Option<std.Cow<MidiRouter>>.None) is .Some(m_in) {
+        let m = move m_in
+        let own = m.edit()
+        own[0u64].ingest_message(.ControlChange { group: 0u8, channel: 0u8, controller: 1u8, value: 127u8, value32: 0u32, is_midi2: false })?
+        vp.midi = .Some(move m)
+    }
+    let mutated_digest = vp.digest()
+    assert mutated_digest != ckpt_digest
+
+    // Verify rollback checkpoint is 100% uncorrupted and matches original digest bit-for-bit!
+    std.test.assert_eq("Cow checkpoint digest untouched after mutating live session", ckpt.digest(), ckpt_digest)
+    if ckpt.genlock is .Some(g) {
+        let gv = g.view()
+        std.test.assert_eq("checkpoint genlock still at master_frame 0", gv.master_frame, 0u64)
+    } else { assert false }
+    if ckpt.dmx is .Some(d) {
+        let dv = d.view()
+        std.test.assert_eq("checkpoint DMX ch1 still 42", dv.get_channel(1u16), 42u8)
+    } else { assert false }
+    if ckpt.midi is .Some(m) {
+        let mv = m.view()
+        assert mv.get_normalized("gain") == .Some(0.25)
+    } else { assert false }
+
+    // Replaying exact same mutations from checkpoint produces bit-identical BLAKE3 digest!
+    if std.mem.replace(mut ckpt.genlock, Option<std.Cow<GenlockCluster>>.None) is .Some(g_in) {
+        let g = move g_in
+        let own = g.edit()
+        assert own[0u64].report_node_ready("n0", 0u64, 0.0)
+        assert own[0u64].try_advance_barrier().locked
+        ckpt.genlock = .Some(move g)
+    }
+    if std.mem.replace(mut ckpt.dmx, Option<std.Cow<DmxUniverse>>.None) is .Some(d_in) {
+        let d = move d_in
+        let own = d.edit()
+        let _ = own[0u64].set_channel(1u16, 200u8)
+        ckpt.dmx = .Some(move d)
+    }
+    if std.mem.replace(mut ckpt.midi, Option<std.Cow<MidiRouter>>.None) is .Some(m_in) {
+        let m = move m_in
+        let own = m.edit()
+        own[0u64].ingest_message(.ControlChange { group: 0u8, channel: 0u8, controller: 1u8, value: 127u8, value32: 0u32, is_midi2: false })?
+        ckpt.midi = .Some(move m)
+    }
+    std.test.assert_eq("deterministic replay from Cow checkpoint matches live digest bit-for-bit", ckpt.digest(), mutated_digest)
+}

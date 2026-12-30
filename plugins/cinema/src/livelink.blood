@@ -1,0 +1,1544 @@
+/// Wave W16-3: LiveLink Real-Time Mocap / Camera / Facial Ingestion Engine
+/// inside `pe-cinema` — pure `@deterministic` `f64`, `caps: []`, zero `std.Unsafe`, zero FFI.
+///
+/// Features:
+/// - All 4 UE LiveLink subject roles:
+///   1. `TransformRole`: 3D transform (`translation`, `rotation`, `scale`)
+///   2. `CameraRole`: transform + physical cinema optics (`fov_deg`, `focal_length_mm`,
+///      `aperture`, `focus_distance_m`, `filmback_width_mm`, `filmback_height_mm`)
+///   3. `AnimationRole`: static skeleton metadata (`bone_names`, `bone_parents`) +
+///      per-frame local `AnimBoneTransform` array
+///   4. `BasicBlendShapeRole`: 52-FACS ARKit / MetaHuman facial curve weights (with canonical
+///      52-name table `livelink_arkit52_names()` + custom curve support)
+/// - Fixed-capacity time-indexed ring buffer (`LiveLinkSubjectBuffer`, zero `remove(0)`!)
+///   supporting out-of-order jitter absorption, timecode-aligned evaluation, shortest-arc
+///   normalized quaternion SLERP + linear interpolation, configurable evaluation latency
+///   compensation / jitter buffer, and stale-subject timeout detection.
+/// - Direct conversion helpers into `pe_cinema`'s `CameraRigSample`, `AnimBoneTransform`,
+///   `TakeCameraSample`, `TakeActorSample`, `TakeSkeletonSample`, and `TakeRecorder`!
+/// - Adversarial-hardened bounds-checked binary packet codec (`LLK1`): validates EVERY
+///   count & string length against remaining bytes BEFORE `Vec.with_capacity`, rejects
+///   `NaN`/`Inf` floats, invalid timecodes, cyclic/OOB parent indices, and OOM DoS!
+namespace pe_cinema
+
+pub const LLK1_MAGIC: [u8; 4] = [76u8, 76u8, 75u8, 49u8] // "LLK1"
+pub const LLK1_VERSION: u8 = 1u8
+priv const LLK1_FLAG_HAS_STATIC_META: u16 = 0x0001u16
+priv const LLK1_MAX_SUBJECT_NAME: u64 = 1024u64
+priv const LLK1_MAX_ITEM_NAME: u64 = 256u64
+priv const LLK1_MAX_BONES: u64 = 4096u64
+priv const LLK1_MAX_BLENDSHAPES: u64 = 1024u64
+priv const LLK1_MAX_RING_CAPACITY: u64 = 4096u64
+priv const LLK1_MAX_SUBJECTS: u64 = 512u64
+
+// ============================================================================
+// 1. LiveLink Role Kinds, Payloads & Canonical 52-FACS ARKit / MetaHuman Table
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LiveLinkRoleKind {
+    TransformRole
+    CameraRole
+    AnimationRole
+    BasicBlendShapeRole
+}
+
+@deterministic
+pub fn LiveLinkRoleKind.to_u8(r: LiveLinkRoleKind) -> u8 {
+    match r {
+        .TransformRole => 0u8
+        .CameraRole => 1u8
+        .AnimationRole => 2u8
+        .BasicBlendShapeRole => 3u8
+    }
+}
+
+@deterministic
+pub fn LiveLinkRoleKind.from_u8(v: u8) -> LiveLinkRoleKind fails { CinemaError } {
+    match v {
+        0u8 => .TransformRole
+        1u8 => .CameraRole
+        2u8 => .AnimationRole
+        3u8 => .BasicBlendShapeRole
+        _ => fail cin_err("invalid LiveLinkRoleKind discriminant")
+    }
+}
+
+/// Canonical 52 ARKit / MetaHuman FACS blendshape curve names.
+@deterministic
+pub fn livelink_arkit52_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(52u64)
+    out.push("eyeBlinkLeft"); out.push("eyeLookDownLeft"); out.push("eyeLookInLeft"); out.push("eyeLookOutLeft")
+    out.push("eyeLookUpLeft"); out.push("eyeSquintLeft"); out.push("eyeWideLeft"); out.push("eyeBlinkRight")
+    out.push("eyeLookDownRight"); out.push("eyeLookInRight"); out.push("eyeLookOutRight"); out.push("eyeLookUpRight")
+    out.push("eyeSquintRight"); out.push("eyeWideRight"); out.push("jawForward"); out.push("jawLeft")
+    out.push("jawRight"); out.push("jawOpen"); out.push("mouthClose"); out.push("mouthFunnel")
+    out.push("mouthPucker"); out.push("mouthLeft"); out.push("mouthRight"); out.push("mouthSmileLeft")
+    out.push("mouthSmileRight"); out.push("mouthFrownLeft"); out.push("mouthFrownRight"); out.push("mouthDimpleLeft")
+    out.push("mouthDimpleRight"); out.push("mouthStretchLeft"); out.push("mouthStretchRight"); out.push("mouthRollLower")
+    out.push("mouthRollUpper"); out.push("mouthShrugLower"); out.push("mouthShrugUpper"); out.push("mouthPressLeft")
+    out.push("mouthPressRight"); out.push("mouthLowerDownLeft"); out.push("mouthLowerDownRight"); out.push("mouthUpperUpLeft")
+    out.push("mouthUpperUpRight"); out.push("browDownLeft"); out.push("browDownRight"); out.push("browInnerUp")
+    out.push("browOuterUpLeft"); out.push("browOuterUpRight"); out.push("cheekPuff"); out.push("cheekSquintLeft")
+    out.push("cheekSquintRight"); out.push("noseSneerLeft"); out.push("noseSneerRight"); out.push("tongueOut")
+    out
+}
+
+@deterministic
+priv fn ll_finite_or(v: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
+@deterministic
+priv fn ll_dvec3_finite(v: pe_math.DVec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+@deterministic
+priv fn ll_quat_norm_safe(q: pe_math.DQuat) -> pe_math.DQuat {
+    if !dquat_is_finite(q) { return pe_math.DQuat.identity() }
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { return pe_math.DQuat.identity() }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Exact shortest-arc normalized quaternion SLERP (zero 360-degree flips, zero NaNs).
+@deterministic
+pub fn ll_slerp_shortest(a_in: pe_math.DQuat, b_in: pe_math.DQuat, t_in: f64) -> pe_math.DQuat {
+    let t = pe_math.f64_clamp(ll_finite_or(t_in, 0.0), 0.0, 1.0)
+    let a = ll_quat_norm_safe(a_in)
+    let b0 = ll_quat_norm_safe(b_in)
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b0 }
+    let dot_raw = a.dot(b0)
+    let b = if dot_raw < 0.0 { dquat_neg(b0) } else { b0 }
+    let dot = pe_math.f64_clamp(std.f64.abs(dot_raw), 0.0, 1.0)
+    if dot > 0.99995 {
+        return ll_quat_norm_safe(pe_math.DQuat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        })
+    }
+    let theta = std.f64.acos(dot)
+    let sin_t = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    ll_quat_norm_safe(pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    })
+}
+
+/// LiveLink `TransformRole` payload (80 B — move-only).
+@derive(Eq, Show)
+pub struct LiveLinkTransformData {
+    pub translation: pe_math.DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+pub fn LiveLinkTransformData.identity() -> LiveLinkTransformData {
+    LiveLinkTransformData {
+        translation: pe_math.DVec3.zero()
+        rotation: pe_math.DQuat.identity()
+        scale: pe_math.DVec3.one()
+    }
+}
+
+@deterministic
+pub fn LiveLinkTransformData.clone_tr(t: LiveLinkTransformData) -> LiveLinkTransformData {
+    LiveLinkTransformData { translation: t.translation, rotation: t.rotation, scale: t.scale }
+}
+
+@deterministic
+pub fn LiveLinkTransformData.lerp(a: LiveLinkTransformData, b: LiveLinkTransformData, alpha_in: f64) -> LiveLinkTransformData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    LiveLinkTransformData {
+        translation: a.translation.lerp(b.translation, alpha)
+        rotation: ll_slerp_shortest(a.rotation, b.rotation, alpha)
+        scale: a.scale.lerp(b.scale, alpha)
+    }
+}
+
+/// LiveLink `CameraRole` payload: transform + cinema lens optics (128 B — move-only).
+@derive(Eq, Show)
+pub struct LiveLinkCameraData {
+    pub transform: LiveLinkTransformData
+    pub fov_deg: f64
+    pub focal_length_mm: f64
+    pub aperture: f64
+    pub focus_distance_m: f64
+    pub filmback_width_mm: f64
+    pub filmback_height_mm: f64
+}
+
+@deterministic
+pub fn LiveLinkCameraData.default() -> LiveLinkCameraData {
+    LiveLinkCameraData {
+        transform: LiveLinkTransformData.identity()
+        fov_deg: 39.6
+        focal_length_mm: 50.0
+        aperture: 2.8
+        focus_distance_m: 5.0
+        filmback_width_mm: 36.0
+        filmback_height_mm: 20.25
+    }
+}
+
+@deterministic
+pub fn LiveLinkCameraData.clone_cam(c: LiveLinkCameraData) -> LiveLinkCameraData {
+    LiveLinkCameraData {
+        transform: c.transform.clone_tr()
+        fov_deg: c.fov_deg
+        focal_length_mm: c.focal_length_mm
+        aperture: c.aperture
+        focus_distance_m: c.focus_distance_m
+        filmback_width_mm: c.filmback_width_mm
+        filmback_height_mm: c.filmback_height_mm
+    }
+}
+
+@deterministic
+pub fn LiveLinkCameraData.lerp(a: LiveLinkCameraData, b: LiveLinkCameraData, alpha_in: f64) -> LiveLinkCameraData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let inv = 1.0 - alpha
+    LiveLinkCameraData {
+        transform: a.transform.lerp(b.transform, alpha)
+        fov_deg: a.fov_deg * inv + b.fov_deg * alpha
+        focal_length_mm: a.focal_length_mm * inv + b.focal_length_mm * alpha
+        aperture: a.aperture * inv + b.aperture * alpha
+        focus_distance_m: a.focus_distance_m * inv + b.focus_distance_m * alpha
+        filmback_width_mm: a.filmback_width_mm * inv + b.filmback_width_mm * alpha
+        filmback_height_mm: a.filmback_height_mm * inv + b.filmback_height_mm * alpha
+    }
+}
+
+/// Static skeletal hierarchy metadata for an `AnimationRole` subject.
+pub struct LiveLinkSkeletonMeta {
+    pub bone_names: Vec<str>
+    pub bone_parents: Vec<i32>
+}
+
+@deterministic
+pub fn LiveLinkSkeletonMeta.empty() -> LiveLinkSkeletonMeta {
+    LiveLinkSkeletonMeta {
+        bone_names: Vec.new<str>()
+        bone_parents: Vec.new<i32>()
+    }
+}
+
+@deterministic
+pub fn LiveLinkSkeletonMeta.clone_meta(m: LiveLinkSkeletonMeta) -> LiveLinkSkeletonMeta {
+    let names = Vec.with_capacity<str>(m.bone_names.len())
+    for i in 0u64..m.bone_names.len() { names.push(m.bone_names[i].clone()) }
+    let parents = Vec.with_capacity<i32>(m.bone_parents.len())
+    for i in 0u64..m.bone_parents.len() { parents.push(m.bone_parents[i]) }
+    LiveLinkSkeletonMeta { bone_names: move names, bone_parents: move parents }
+}
+
+/// Per-frame `AnimationRole` payload containing local skeletal bone transforms.
+pub struct LiveLinkAnimationData {
+    pub bones: Vec<AnimBoneTransform>
+}
+
+@deterministic
+pub fn LiveLinkAnimationData.clone_anim(a: LiveLinkAnimationData) -> LiveLinkAnimationData {
+    let bs = Vec.with_capacity<AnimBoneTransform>(a.bones.len())
+    for i in 0u64..a.bones.len() { bs.push(a.bones[i].clone_tr()) }
+    LiveLinkAnimationData { bones: move bs }
+}
+
+@deterministic
+pub fn LiveLinkAnimationData.lerp(a: LiveLinkAnimationData, b: LiveLinkAnimationData, alpha_in: f64) -> LiveLinkAnimationData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let n = std.num.min(a.bones.len(), b.bones.len())
+    let bs = Vec.with_capacity<AnimBoneTransform>(n)
+    for i in 0u64..n {
+        bs.push(a.bones[i].lerp(b.bones[i], alpha))
+    }
+    LiveLinkAnimationData { bones: move bs }
+}
+
+/// Per-frame `BasicBlendShapeRole` payload (e.g., 52-FACS ARKit / MetaHuman weights).
+pub struct LiveLinkBlendShapeData {
+    pub weights: Vec<f64>
+}
+
+@deterministic
+pub fn LiveLinkBlendShapeData.clone_bs(b: LiveLinkBlendShapeData) -> LiveLinkBlendShapeData {
+    let ws = Vec.with_capacity<f64>(b.weights.len())
+    for i in 0u64..b.weights.len() { ws.push(b.weights[i]) }
+    LiveLinkBlendShapeData { weights: move ws }
+}
+
+@deterministic
+pub fn LiveLinkBlendShapeData.lerp(a: LiveLinkBlendShapeData, b: LiveLinkBlendShapeData, alpha_in: f64) -> LiveLinkBlendShapeData {
+    let alpha = pe_math.f64_clamp(ll_finite_or(alpha_in, 0.0), 0.0, 1.0)
+    let inv = 1.0 - alpha
+    let n = std.num.min(a.weights.len(), b.weights.len())
+    let ws = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        ws.push(a.weights[i] * inv + b.weights[i] * alpha)
+    }
+    LiveLinkBlendShapeData { weights: move ws }
+}
+
+/// Tagged role payload carried inside a `LiveLinkFrame` or `LLK1` packet.
+pub enum LiveLinkFramePayload {
+    Transform { data: LiveLinkTransformData }
+    Camera { data: LiveLinkCameraData }
+    Animation { data: LiveLinkAnimationData }
+    BlendShape { data: LiveLinkBlendShapeData }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.role_kind(p: LiveLinkFramePayload) -> LiveLinkRoleKind {
+    match p {
+        .Transform { data: _ } => .TransformRole
+        .Camera { data: _ } => .CameraRole
+        .Animation { data: _ } => .AnimationRole
+        .BlendShape { data: _ } => .BasicBlendShapeRole
+    }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.clone_payload(p: LiveLinkFramePayload) -> LiveLinkFramePayload {
+    match p {
+        .Transform { data } => .Transform { data: data.clone_tr() }
+        .Camera { data } => .Camera { data: data.clone_cam() }
+        .Animation { data } => .Animation { data: data.clone_anim() }
+        .BlendShape { data } => .BlendShape { data: data.clone_bs() }
+    }
+}
+
+@deterministic
+pub fn LiveLinkFramePayload.lerp(a: LiveLinkFramePayload, b: LiveLinkFramePayload, alpha: f64) -> LiveLinkFramePayload {
+    match a {
+        .Transform { data: da } => {
+            if b is .Transform { data: db } {
+                .Transform { data: da.lerp(db, alpha) }
+            } else {
+                .Transform { data: da.clone_tr() }
+            }
+        }
+        .Camera { data: da } => {
+            if b is .Camera { data: db } {
+                .Camera { data: da.lerp(db, alpha) }
+            } else {
+                .Camera { data: da.clone_cam() }
+            }
+        }
+        .Animation { data: da } => {
+            if b is .Animation { data: db } {
+                .Animation { data: da.lerp(db, alpha) }
+            } else {
+                .Animation { data: da.clone_anim() }
+            }
+        }
+        .BlendShape { data: da } => {
+            if b is .BlendShape { data: db } {
+                .BlendShape { data: da.lerp(db, alpha) }
+            } else {
+                .BlendShape { data: da.clone_bs() }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Direct Conversions to `pe_cinema` Types (`CameraRigSample`, `AnimBoneTransform`, `TakeRecorder`)
+// ============================================================================
+
+/// Converts a LiveLink `TransformRole` payload into an `AnimBoneTransform`.
+@deterministic
+pub fn LiveLinkTransformData.to_anim_bone_transform(t: LiveLinkTransformData) -> AnimBoneTransform {
+    AnimBoneTransform.from_trs(t.translation, t.rotation, t.scale)
+}
+
+/// Converts a LiveLink `TransformRole` payload into a `TakeActorSample`.
+@deterministic
+pub fn LiveLinkTransformData.to_take_actor_sample(t: LiveLinkTransformData, actor_id: str) -> TakeActorSample {
+    TakeActorSample {
+        actor_id: actor_id.clone()
+        position: t.translation
+        rotation: ll_quat_norm_safe(t.rotation)
+        scale: t.scale
+    }
+}
+
+/// Converts a LiveLink `CameraRole` payload directly into `pe_cinema.CameraRigSample`
+/// with physically evaluated `FocusOpticsResult` from focal length, filmback, aperture & focus distance.
+@deterministic
+pub fn LiveLinkCameraData.to_camera_rig_sample(c: LiveLinkCameraData, look_distance_m: f64) -> CameraRigSample {
+    let q = ll_quat_norm_safe(c.transform.rotation)
+    let eye = c.transform.translation
+    let fwd = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })) {
+        .Some(v) => v
+        .None => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+    let right = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3.unit_x())) {
+        .Some(v) => v
+        .None => pe_math.DVec3.unit_x()
+    }
+    let up = match dvec3_try_normalize(q.mul_vec3(pe_math.DVec3.unit_y())) {
+        .Some(v) => v
+        .None => pe_math.DVec3.unit_y()
+    }
+    let dist = pe_math.f64_max(ll_finite_or(look_distance_m, c.focus_distance_m), 0.1)
+    let target = eye.add(fwd.scale(dist))
+
+    // Extract camera roll/bank relative to world-up.
+    let world_up = pe_math.DVec3.unit_y()
+    let bank_rad = if std.f64.abs(fwd.dot(world_up)) < 0.999 {
+        let level_right = match dvec3_try_normalize(fwd.cross(world_up)) {
+            .Some(v) => v
+            .None => right
+        }
+        let level_up = level_right.cross(fwd)
+        std.f64.atan2(right.dot(level_up), right.dot(level_right))
+    } else {
+        0.0
+    }
+
+    let sw = pe_math.f64_max(ll_finite_or(c.filmback_width_mm, 36.0), 4.0)
+    let sh = pe_math.f64_max(ll_finite_or(c.filmback_height_mm, 20.25), 2.25)
+    let focal = pe_math.f64_max(ll_finite_or(c.focal_length_mm, 50.0), 4.0)
+    let fstop = pe_math.f64_clamp(ll_finite_or(c.aperture, 2.8), 0.7, 64.0)
+    let focus_m = pe_math.f64_max(ll_finite_or(c.focus_distance_m, 5.0), 0.1)
+    let lens = LensProfile {
+        focal_length_mm: focal
+        f_stop: fstop
+        sensor_width_mm: sw
+        sensor_height_mm: sh
+        coc_limit_mm: f64_hypot(sw, sh) / 1500.0
+        breathing_strength: 0.0
+    }
+    let optics = lens.evaluate_optics(focus_m, dist)
+    if std.f64.is_finite(c.fov_deg) && c.fov_deg > 1.0 && c.fov_deg < 175.0 {
+        optics.effective_fov_y_deg = c.fov_deg
+    }
+
+    CameraRigSample {
+        eye
+        target
+        forward: fwd
+        right
+        up
+        rotation: q
+        bank_rad
+        optics
+        shake: ShakeOffset.zero()
+        rail_distance_m: 0.0
+        rail_normalized_s: 0.0
+    }
+}
+
+/// Converts a LiveLink `CameraRole` payload into a `TakeCameraSample` for `TakeRecorder`.
+@deterministic
+pub fn LiveLinkCameraData.to_take_camera_sample(c: LiveLinkCameraData, camera_id: str) -> TakeCameraSample {
+    let fov = if std.f64.is_finite(c.fov_deg) && c.fov_deg > 1.0 && c.fov_deg < 175.0 {
+        c.fov_deg
+    } else {
+        let sh = pe_math.f64_max(ll_finite_or(c.filmback_height_mm, 20.25), 2.25)
+        let f = pe_math.f64_max(ll_finite_or(c.focal_length_mm, 50.0), 4.0)
+        2.0 * f64_to_degrees(std.f64.atan(sh / (2.0 * f)))
+    }
+    TakeCameraSample {
+        camera_id: camera_id.clone()
+        position: c.transform.translation
+        rotation: ll_quat_norm_safe(c.transform.rotation)
+        fov_deg: fov
+        focus_distance_m: pe_math.f64_max(ll_finite_or(c.focus_distance_m, 5.0), 0.1)
+        aperture: pe_math.f64_clamp(ll_finite_or(c.aperture, 2.8), 0.7, 64.0)
+    }
+}
+
+/// Converts a LiveLink `AnimationRole` payload into a `TakeSkeletonSample` (with optional blendshapes).
+@deterministic
+pub fn LiveLinkAnimationData.to_take_skeleton_sample(
+    a: LiveLinkAnimationData,
+    actor_id: str,
+    blendshape_names: [str],
+    blendshapes: [f64],
+) -> TakeSkeletonSample {
+    let bs = Vec.with_capacity<AnimBoneTransform>(a.bones.len())
+    for i in 0u64..a.bones.len() { bs.push(a.bones[i].clone_tr()) }
+    let names = Vec.with_capacity<str>(blendshape_names.len())
+    for i in 0u64..blendshape_names.len() { names.push(blendshape_names[i].clone()) }
+    let ws = Vec.with_capacity<f64>(blendshapes.len())
+    for i in 0u64..blendshapes.len() { ws.push(blendshapes[i]) }
+    TakeSkeletonSample {
+        actor_id: actor_id.clone()
+        bones: move bs
+        blendshape_names: move names
+        blendshapes: move ws
+    }
+}
+
+/// Converts a LiveLink `BasicBlendShapeRole` payload into a `TakeSkeletonSample`.
+@deterministic
+pub fn LiveLinkBlendShapeData.to_take_skeleton_sample(
+    b: LiveLinkBlendShapeData,
+    actor_id: str,
+    curve_names: [str],
+) -> TakeSkeletonSample {
+    let names = Vec.with_capacity<str>(curve_names.len())
+    for i in 0u64..curve_names.len() { names.push(curve_names[i].clone()) }
+    let ws = Vec.with_capacity<f64>(b.weights.len())
+    for i in 0u64..b.weights.len() { ws.push(b.weights[i]) }
+    TakeSkeletonSample {
+        actor_id: actor_id.clone()
+        bones: Vec.new<AnimBoneTransform>()
+        blendshape_names: move names
+        blendshapes: move ws
+    }
+}
+
+// ============================================================================
+// 3. Time-Indexed Fixed-Capacity Ring Buffer (`LiveLinkSubjectBuffer`)
+// ============================================================================
+
+/// A single timecode-stamped frame stored inside `LiveLinkSubjectBuffer`.
+pub struct LiveLinkFrame {
+    pub timecode: SmpteTimecode
+    pub subframe: f64
+    pub timestamp_sec: f64
+    pub arrival_sec: f64
+    pub payload: LiveLinkFramePayload
+}
+
+@deterministic
+pub fn LiveLinkFrame.from_timecode(
+    timecode: SmpteTimecode,
+    subframe_in: f64,
+    arrival_sec_in: f64,
+    move payload: LiveLinkFramePayload,
+) -> LiveLinkFrame {
+    let subframe = pe_math.f64_clamp(ll_finite_or(subframe_in, 0.0), 0.0, 0.999999)
+    let ts = timecode.to_seconds() + subframe * timecode.rate.frame_duration_sec()
+    let arrival = ll_finite_or(arrival_sec_in, ts)
+    LiveLinkFrame {
+        timecode
+        subframe
+        timestamp_sec: ts
+        arrival_sec: arrival
+        payload: move payload
+    }
+}
+
+@deterministic
+pub fn LiveLinkFrame.clone_frame(f: LiveLinkFrame) -> LiveLinkFrame {
+    LiveLinkFrame {
+        timecode: f.timecode
+        subframe: f.subframe
+        timestamp_sec: f.timestamp_sec
+        arrival_sec: f.arrival_sec
+        payload: f.payload.clone_payload()
+    }
+}
+
+/// Evaluation result returned by `LiveLinkSubjectBuffer.evaluate_*`.
+pub struct LiveLinkEvaluatedFrame {
+    pub subject_name: str
+    pub role: LiveLinkRoleKind
+    pub evaluated_timecode: SmpteTimecode
+    pub evaluated_sec: f64
+    pub alpha: f64
+    pub interpolated: bool
+    pub stale: bool
+    pub payload: LiveLinkFramePayload
+}
+
+/// Fixed-capacity circular ring buffer for a single LiveLink subject.
+/// Never calls `Vec.remove(0)`; supports jitter buffering, latency compensation,
+/// out-of-order insertion, shortest-arc SLERP interpolation, and stale timeout detection.
+pub struct LiveLinkSubjectBuffer {
+    pub subject_name: str
+    pub role: LiveLinkRoleKind
+    pub rate: SmpteFrameRate
+    pub capacity: u64
+    /// Evaluation latency offset / jitter buffer (seconds subtracted from target eval time).
+    pub eval_offset_sec: f64
+    /// Timeout threshold (seconds since `last_arrival_sec`) after which subject is flagged stale.
+    pub stale_timeout_sec: f64
+    pub last_arrival_sec: f64
+    pub has_arrival: bool
+    pub dropped_late_packets: u64
+    pub skeleton_meta: LiveLinkSkeletonMeta
+    pub blendshape_names: Vec<str>
+    /// Fixed-capacity circular storage (logical index `i` -> physical `(head + i) % capacity`).
+    slots: Vec<LiveLinkFrame>
+    head: u64
+    len: u64
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.new(
+    subject_name: str,
+    role: LiveLinkRoleKind,
+    rate: SmpteFrameRate,
+    capacity_in: u64,
+    eval_offset_sec: f64,
+    stale_timeout_sec: f64,
+) -> LiveLinkSubjectBuffer {
+    let cap = if capacity_in == 0u64 {
+        16u64
+    } else if capacity_in > LLK1_MAX_RING_CAPACITY {
+        LLK1_MAX_RING_CAPACITY
+    } else {
+        capacity_in
+    }
+    LiveLinkSubjectBuffer {
+        subject_name: subject_name.clone()
+        role
+        rate
+        capacity: cap
+        eval_offset_sec: pe_math.f64_max(ll_finite_or(eval_offset_sec, 0.0), 0.0)
+        stale_timeout_sec: pe_math.f64_max(ll_finite_or(stale_timeout_sec, 0.5), 0.001)
+        last_arrival_sec: 0.0
+        has_arrival: false
+        dropped_late_packets: 0u64
+        skeleton_meta: LiveLinkSkeletonMeta.empty()
+        blendshape_names: Vec.new<str>()
+        slots: Vec.with_capacity<LiveLinkFrame>(cap)
+        head: 0u64
+        len: 0u64
+    }
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.clone_buffer(b: LiveLinkSubjectBuffer) -> LiveLinkSubjectBuffer {
+    let bnames = Vec.with_capacity<str>(b.blendshape_names.len())
+    for i in 0u64..b.blendshape_names.len() { bnames.push(b.blendshape_names[i].clone()) }
+    let sl = Vec.with_capacity<LiveLinkFrame>(b.slots.len())
+    for i in 0u64..b.slots.len() { sl.push(b.slots[i].clone_frame()) }
+    LiveLinkSubjectBuffer {
+        subject_name: b.subject_name.clone()
+        role: b.role
+        rate: b.rate
+        capacity: b.capacity
+        eval_offset_sec: b.eval_offset_sec
+        stale_timeout_sec: b.stale_timeout_sec
+        last_arrival_sec: b.last_arrival_sec
+        has_arrival: b.has_arrival
+        dropped_late_packets: b.dropped_late_packets
+        skeleton_meta: b.skeleton_meta.clone_meta()
+        blendshape_names: move bnames
+        slots: move sl
+        head: b.head
+        len: b.len
+    }
+}
+
+@deterministic
+@inline
+pub fn LiveLinkSubjectBuffer.buffered_len(b: LiveLinkSubjectBuffer) -> u64 { b.len }
+
+@deterministic
+@inline
+pub fn LiveLinkSubjectBuffer.is_empty(b: LiveLinkSubjectBuffer) -> bool { b.len == 0u64 }
+
+@deterministic
+@inline
+priv fn LiveLinkSubjectBuffer.phys_idx(b: LiveLinkSubjectBuffer, logical: u64) -> u64 {
+    (b.head + logical) % b.capacity
+}
+
+/// Returns `true` if no frames have arrived or `(current_clock_sec - last_arrival_sec) > stale_timeout_sec`.
+@deterministic
+pub fn LiveLinkSubjectBuffer.is_stale(b: LiveLinkSubjectBuffer, current_clock_sec: f64) -> bool {
+    if !b.has_arrival || b.len == 0u64 { return true }
+    if !std.f64.is_finite(current_clock_sec) { return true }
+    let age = current_clock_sec - b.last_arrival_sec
+    age > b.stale_timeout_sec
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.set_skeleton_meta(mut b: LiveLinkSubjectBuffer, move meta: LiveLinkSkeletonMeta) {
+    b.skeleton_meta = move meta
+}
+
+@deterministic
+pub fn LiveLinkSubjectBuffer.set_blendshape_names(mut b: LiveLinkSubjectBuffer, names: [str]) {
+    b.blendshape_names.clear()
+    for i in 0u64..names.len() { b.blendshape_names.push(names[i].clone()) }
+}
+
+/// Floating-origin rebasing of buffered world-space Transform/Camera translations.
+@deterministic
+pub fn LiveLinkSubjectBuffer.shift_frame(mut b: LiveLinkSubjectBuffer, delta: pe_math.Vec3) {
+    if b.len == 0u64 { return }
+    let d = pe_math.DVec3 { x: delta.x.to_f64(), y: delta.y.to_f64(), z: delta.z.to_f64() }
+    for i in 0u64..b.len {
+        let p = b.phys_idx(i)
+        if b.slots[p].payload is .Transform { data } {
+            let tr = LiveLinkTransformData {
+                translation: data.translation.add(d)
+                rotation: data.rotation
+                scale: data.scale
+            }
+            b.slots[p].payload = .Transform { data: move tr }
+        } else if b.slots[p].payload is .Camera { data } {
+            let cam = LiveLinkCameraData {
+                transform: LiveLinkTransformData {
+                    translation: data.transform.translation.add(d)
+                    rotation: data.transform.rotation
+                    scale: data.transform.scale
+                }
+                fov_deg: data.fov_deg
+                focal_length_mm: data.focal_length_mm
+                aperture: data.aperture
+                focus_distance_m: data.focus_distance_m
+                filmback_width_mm: data.filmback_width_mm
+                filmback_height_mm: data.filmback_height_mm
+            }
+            b.slots[p].payload = .Camera { data: move cam }
+        }
+    }
+}
+
+/// Inserts a `LiveLinkFrame` in time-sorted order into the fixed-capacity ring buffer.
+/// O(1) fast path for in-order packets; O(K) swap-insertion for out-of-order jitter packets.
+/// Rejects role mismatch or non-finite timestamps cleanly without panicking.
+@deterministic
+pub fn LiveLinkSubjectBuffer.push_frame(mut b: LiveLinkSubjectBuffer, move frame: LiveLinkFrame) -> bool {
+    if frame.payload.role_kind() != b.role { return false }
+    if !std.f64.is_finite(frame.timestamp_sec) || !std.f64.is_finite(frame.arrival_sec) { return false }
+
+    if !b.has_arrival || frame.arrival_sec > b.last_arrival_sec {
+        b.last_arrival_sec = frame.arrival_sec
+        b.has_arrival = true
+    }
+
+    // Empty ring buffer
+    if b.len == 0u64 {
+        if b.slots.is_empty() {
+            b.slots.push(move frame)
+        } else {
+            b.slots[0u64] = move frame
+        }
+        b.head = 0u64
+        b.len = 1u64
+        return true
+    }
+
+    // Check duplicate timestamp overwrite first (fast scan from newest)
+    let tail_phys = b.phys_idx(b.len - 1u64)
+    let tail_ts = b.slots[tail_phys].timestamp_sec
+    if std.f64.abs(frame.timestamp_sec - tail_ts) <= 1e-12 {
+        b.slots[tail_phys] = move frame
+        return true
+    }
+
+    // If buffer is full and incoming packet is strictly older than oldest buffered frame, drop it.
+    let head_ts = b.slots[b.head].timestamp_sec
+    if b.len == b.capacity && frame.timestamp_sec < head_ts {
+        b.dropped_late_packets += 1u64
+        return false
+    }
+
+    // Check if an existing interior slot matches exact timestamp -> overwrite in-place
+    if frame.timestamp_sec < tail_ts {
+        for i in 0u64..b.len {
+            let p = b.phys_idx(i)
+            if std.f64.abs(b.slots[p].timestamp_sec - frame.timestamp_sec) <= 1e-12 {
+                b.slots[p] = move frame
+                return true
+            }
+        }
+    }
+
+    // Append at ring tail (evicting oldest slot at `head` in O(1) when at capacity)
+    if b.len < b.capacity {
+        let write_phys = b.phys_idx(b.len)
+        if write_phys == b.slots.len() {
+            b.slots.push(move frame)
+        } else {
+            b.slots[write_phys] = move frame
+        }
+        b.len += 1u64
+    } else {
+        b.slots[b.head] = move frame
+        b.head = (b.head + 1u64) % b.capacity
+    }
+
+    // If packet arrived out-of-order, bubble backward inside ring to preserve monotonic timestamps.
+    let cur = b.len - 1u64
+    while cur > 0u64 {
+        let p_cur = b.phys_idx(cur)
+        let p_prev = b.phys_idx(cur - 1u64)
+        if b.slots[p_cur].timestamp_sec < b.slots[p_prev].timestamp_sec {
+            let dummy = LiveLinkFrame {
+                timecode: SmpteTimecode.zero(b.rate)
+                subframe: 0.0
+                timestamp_sec: 0.0
+                arrival_sec: 0.0
+                payload: .Transform { data: LiveLinkTransformData.identity() }
+            }
+            let prev_val = std.mem.replace(mut b.slots[p_prev], move dummy)
+            let cur_val = std.mem.replace(mut b.slots[p_cur], move prev_val)
+            b.slots[p_prev] = move cur_val
+            cur -= 1u64
+        } else {
+            break
+        }
+    }
+    true
+}
+
+/// Evaluates the subject at `target_sec` (applying `eval_offset_sec` jitter-buffer latency
+/// compensation), interpolating smoothly between bracketing frames (shortest-arc SLERP + LERP).
+/// Safe against `NaN`/`Inf` inputs (never panics or indexes out-of-bounds).
+@deterministic
+pub fn LiveLinkSubjectBuffer.evaluate_at_seconds(
+    b: LiveLinkSubjectBuffer,
+    target_sec: f64,
+    current_clock_sec: f64,
+) -> Option<LiveLinkEvaluatedFrame> {
+    if b.len == 0u64 { return .None }
+    let stale = b.is_stale(current_clock_sec)
+    let safe_target = if std.f64.is_finite(target_sec) {
+        target_sec
+    } else {
+        let newest_p = b.phys_idx(b.len - 1u64)
+        b.slots[newest_p].timestamp_sec + b.eval_offset_sec
+    }
+    let query_sec = safe_target - b.eval_offset_sec
+    let eval_tc = SmpteTimecode.from_seconds(query_sec, b.rate)
+
+    let first_p = b.phys_idx(0u64)
+    if b.len == 1u64 || query_sec <= b.slots[first_p].timestamp_sec {
+        return .Some(LiveLinkEvaluatedFrame {
+            subject_name: b.subject_name.clone()
+            role: b.role
+            evaluated_timecode: eval_tc
+            evaluated_sec: query_sec
+            alpha: 0.0
+            interpolated: false
+            stale
+            payload: b.slots[first_p].payload.clone_payload()
+        })
+    }
+
+    let last_p = b.phys_idx(b.len - 1u64)
+    if query_sec >= b.slots[last_p].timestamp_sec {
+        return .Some(LiveLinkEvaluatedFrame {
+            subject_name: b.subject_name.clone()
+            role: b.role
+            evaluated_timecode: eval_tc
+            evaluated_sec: query_sec
+            alpha: 1.0
+            interpolated: false
+            stale
+            payload: b.slots[last_p].payload.clone_payload()
+        })
+    }
+
+    // Binary search for bracketing pair `slots[lo].timestamp_sec <= query_sec <= slots[lo+1].timestamp_sec`
+    let lo: u64 = 0u64
+    let hi: u64 = b.len - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mp = b.phys_idx(mid)
+        if b.slots[mp].timestamp_sec <= query_sec {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+
+    let p0 = b.phys_idx(lo)
+    let p1 = b.phys_idx(hi)
+    let t0 = b.slots[p0].timestamp_sec
+    let t1 = b.slots[p1].timestamp_sec
+    let span = t1 - t0
+    let alpha = if span > 1e-12 { pe_math.f64_clamp((query_sec - t0) / span, 0.0, 1.0) } else { 0.0 }
+    let blended = b.slots[p0].payload.lerp(b.slots[p1].payload, alpha)
+
+    .Some(LiveLinkEvaluatedFrame {
+        subject_name: b.subject_name.clone()
+        role: b.role
+        evaluated_timecode: eval_tc
+        evaluated_sec: query_sec
+        alpha
+        interpolated: true
+        stale
+        payload: move blended
+    })
+}
+
+/// Timecode-aligned subject evaluation (`target_tc` + fractional `subframe in [0, 1)`).
+@deterministic
+pub fn LiveLinkSubjectBuffer.evaluate_at_timecode(
+    b: LiveLinkSubjectBuffer,
+    target_tc: SmpteTimecode,
+    subframe_in: f64,
+    current_clock_sec: f64,
+) -> Option<LiveLinkEvaluatedFrame> {
+    if b.len == 0u64 { return .None }
+    let sf = pe_math.f64_clamp(ll_finite_or(subframe_in, 0.0), 0.0, 0.999999)
+    let target_sec = target_tc.to_seconds() + sf * target_tc.rate.frame_duration_sec()
+    b.evaluate_at_seconds(target_sec, current_clock_sec)
+}
+
+// ============================================================================
+// 4. Bounds-Checked Lossless Binary Packet Codec (`LLK1`)
+// ============================================================================
+
+/// Wire-level decoded LiveLink packet (`LLK1`) with optional static metadata.
+pub struct LiveLinkPacket {
+    pub subject_name: str
+    pub frame: LiveLinkFrame
+    pub skeleton_meta: Option<LiveLinkSkeletonMeta>
+    pub blendshape_names: Option<Vec<str>>
+}
+
+@deterministic
+priv fn ll_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@deterministic
+priv fn ll_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn ll_put_i32(mut out: Vec<u8>, v: i32) {
+    ll_put_u32(mut out, v.to_u32())
+}
+
+@deterministic
+priv fn ll_put_u64(mut out: Vec<u8>, v: u64) {
+    for k in 0u64..8u64 { out.push(((v >> (k * 8u64)) & 0xffu64).to_u8()) }
+}
+
+@deterministic
+priv fn ll_put_f64(mut out: Vec<u8>, v: f64) {
+    ll_put_u64(mut out, std.f64.to_bits(v))
+}
+
+@deterministic
+priv fn ll_put_dvec3(mut out: Vec<u8>, v: pe_math.DVec3) {
+    ll_put_f64(mut out, v.x); ll_put_f64(mut out, v.y); ll_put_f64(mut out, v.z)
+}
+
+@deterministic
+priv fn ll_put_dquat(mut out: Vec<u8>, q: pe_math.DQuat) {
+    ll_put_f64(mut out, q.x); ll_put_f64(mut out, q.y); ll_put_f64(mut out, q.z); ll_put_f64(mut out, q.w)
+}
+
+@deterministic
+priv fn ll_put_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    ll_put_u32(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+@deterministic
+priv fn ll_get_u8(bs: [u8], mut off: u64) -> u8 fails { CinemaError } {
+    if off >= bs.len() { fail cin_err("LLK1 truncated u8") }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+@deterministic
+priv fn ll_get_u16(bs: [u8], mut off: u64) -> u16 fails { CinemaError } {
+    if off + 2u64 > bs.len() { fail cin_err("LLK1 truncated u16") }
+    let v = bs[off].to_u16() | (bs[off + 1u64].to_u16() << 8u16)
+    off += 2u64
+    v
+}
+
+@deterministic
+priv fn ll_get_u32(bs: [u8], mut off: u64) -> u32 fails { CinemaError } {
+    if off + 4u64 > bs.len() { fail cin_err("LLK1 truncated u32") }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+@deterministic
+priv fn ll_get_i32(bs: [u8], mut off: u64) -> i32 fails { CinemaError } {
+    ll_get_u32(bs, mut off)?.to_i32()
+}
+
+@deterministic
+priv fn ll_get_u64(bs: [u8], mut off: u64) -> u64 fails { CinemaError } {
+    let lo = ll_get_u32(bs, mut off)?.to_u64()
+    let hi = ll_get_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+@deterministic
+priv fn ll_get_finite_f64(bs: [u8], mut off: u64) -> f64 fails { CinemaError } {
+    let v = std.f64.from_bits(ll_get_u64(bs, mut off)?)
+    if !std.f64.is_finite(v) { fail cin_err("LLK1 non-finite f64 rejected") }
+    v
+}
+
+@deterministic
+priv fn ll_get_dvec3(bs: [u8], mut off: u64) -> pe_math.DVec3 fails { CinemaError } {
+    let x = ll_get_finite_f64(bs, mut off)?
+    let y = ll_get_finite_f64(bs, mut off)?
+    let z = ll_get_finite_f64(bs, mut off)?
+    pe_math.DVec3 { x, y, z }
+}
+
+@deterministic
+priv fn ll_get_dquat(bs: [u8], mut off: u64) -> pe_math.DQuat fails { CinemaError } {
+    let x = ll_get_finite_f64(bs, mut off)?
+    let y = ll_get_finite_f64(bs, mut off)?
+    let z = ll_get_finite_f64(bs, mut off)?
+    let w = ll_get_finite_f64(bs, mut off)?
+    let q = pe_math.DQuat { x, y, z, w }
+    let l2 = q.dot(q)
+    if !std.f64.is_finite(l2) || l2 < 1e-24 { fail cin_err("LLK1 degenerate zero quaternion") }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    pe_math.DQuat { x: x * inv, y: y * inv, z: z * inv, w: w * inv }
+}
+
+@deterministic
+priv fn ll_get_str(bs: [u8], mut off: u64, max_len: u64) -> str fails { CinemaError } {
+    let len = ll_get_u32(bs, mut off)?.to_u64()
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    if len > max_len || len > rem {
+        fail cin_err("LLK1 string length exceeds cap or remaining bytes")
+    }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+/// Validates a decoded `u32` count against BOTH a hard cap and `remaining / min_item_bytes`
+/// BEFORE `Vec.with_capacity(...)`, eliminating OOM DoS on crafted `LLK1` payloads.
+@deterministic
+priv fn ll_checked_count(
+    bs: [u8],
+    mut off: u64,
+    min_item_bytes: u64,
+    max_count: u64,
+    label: str,
+) -> u64 fails { CinemaError } {
+    let count = ll_get_u32(bs, mut off)?.to_u64()
+    if count > max_count {
+        fail cin_err("LLK1 count exceeds cap: ${label}")
+    }
+    let rem = if off <= bs.len() { bs.len() - off } else { 0u64 }
+    let min_b = if min_item_bytes > 0u64 { min_item_bytes } else { 1u64 }
+    if count > rem / min_b {
+        fail cin_err("LLK1 count exceeds remaining payload bytes: ${label}")
+    }
+    count
+}
+
+/// Encodes a `LiveLinkPacket` into the canonical lossless `LLK1` binary wire format.
+@deterministic
+pub fn encode_livelink_packet(pkt: LiveLinkPacket) -> Vec<u8> fails { CinemaError } {
+    if pkt.subject_name.is_empty() { fail cin_err("LLK1 subject_name cannot be empty") }
+    let sb: [u8] = pkt.subject_name
+    if sb.len() > LLK1_MAX_SUBJECT_NAME { fail cin_err("LLK1 subject_name exceeds 1024 bytes") }
+    if !pkt.frame.timecode.is_valid() { fail cin_err("LLK1 invalid SMPTE timecode") }
+    if !std.f64.is_finite(pkt.frame.subframe) || pkt.frame.subframe < 0.0 || pkt.frame.subframe >= 1.0 {
+        fail cin_err("LLK1 subframe must be finite in [0, 1)")
+    }
+    if !std.f64.is_finite(pkt.frame.timestamp_sec) { fail cin_err("LLK1 non-finite timestamp_sec") }
+
+    let out = Vec.with_capacity<u8>(160u64)
+    for i in 0u64..4u64 { out.push(LLK1_MAGIC[i]) }
+    out.push(LLK1_VERSION)
+    out.push(pkt.frame.payload.role_kind().to_u8())
+
+    let has_meta = match pkt.frame.payload {
+        .Animation { data: _ } => pkt.skeleton_meta is .Some(_)
+        .BlendShape { data: _ } => pkt.blendshape_names is .Some(_)
+        _ => false
+    }
+    ll_put_u16(mut out, if has_meta { LLK1_FLAG_HAS_STATIC_META } else { 0u16 })
+    ll_put_str(mut out, pkt.subject_name)
+    out.push(pkt.frame.timecode.hours)
+    out.push(pkt.frame.timecode.minutes)
+    out.push(pkt.frame.timecode.seconds)
+    out.push(pkt.frame.timecode.frames)
+    out.push(pkt.frame.timecode.rate.to_u8())
+    ll_put_f64(mut out, pkt.frame.subframe)
+    ll_put_f64(mut out, pkt.frame.timestamp_sec)
+
+    match pkt.frame.payload {
+        .Transform { data } => {
+            if !ll_dvec3_finite(data.translation) || !dquat_is_finite(data.rotation) || !ll_dvec3_finite(data.scale) {
+                fail cin_err("LLK1 non-finite Transform payload")
+            }
+            ll_put_dvec3(mut out, data.translation)
+            ll_put_dquat(mut out, ll_quat_norm_safe(data.rotation))
+            ll_put_dvec3(mut out, data.scale)
+        }
+        .Camera { data } => {
+            if !ll_dvec3_finite(data.transform.translation) || !dquat_is_finite(data.transform.rotation) || !ll_dvec3_finite(data.transform.scale) {
+                fail cin_err("LLK1 non-finite Camera transform")
+            }
+            ll_put_dvec3(mut out, data.transform.translation)
+            ll_put_dquat(mut out, ll_quat_norm_safe(data.transform.rotation))
+            ll_put_dvec3(mut out, data.transform.scale)
+            ll_put_f64(mut out, data.fov_deg)
+            ll_put_f64(mut out, data.focal_length_mm)
+            ll_put_f64(mut out, data.aperture)
+            ll_put_f64(mut out, data.focus_distance_m)
+            ll_put_f64(mut out, data.filmback_width_mm)
+            ll_put_f64(mut out, data.filmback_height_mm)
+        }
+        .Animation { data } => {
+            if data.bones.len() > LLK1_MAX_BONES { fail cin_err("LLK1 bone count exceeds cap") }
+            ll_put_u32(mut out, data.bones.len().to_u32())
+            if pkt.skeleton_meta is .Some(meta) {
+                if meta.bone_names.len() != data.bones.len() || meta.bone_parents.len() != data.bones.len() {
+                    fail cin_err("LLK1 skeleton metadata length mismatches bone count")
+                }
+                ll_put_u32(mut out, meta.bone_names.len().to_u32())
+                for i in 0u64..meta.bone_names.len() {
+                    ll_put_str(mut out, meta.bone_names[i])
+                    ll_put_i32(mut out, meta.bone_parents[i])
+                }
+            }
+            for i in 0u64..data.bones.len() {
+                let b = data.bones[i]
+                ll_put_dvec3(mut out, b.translation)
+                ll_put_dquat(mut out, ll_quat_norm_safe(b.rotation))
+                ll_put_dvec3(mut out, b.scale)
+            }
+        }
+        .BlendShape { data } => {
+            if data.weights.len() > LLK1_MAX_BLENDSHAPES { fail cin_err("LLK1 blendshape count exceeds cap") }
+            ll_put_u32(mut out, data.weights.len().to_u32())
+            if pkt.blendshape_names is .Some(names) {
+                if names.len() != data.weights.len() {
+                    fail cin_err("LLK1 blendshape names length mismatches weight count")
+                }
+                ll_put_u32(mut out, names.len().to_u32())
+                for i in 0u64..names.len() { ll_put_str(mut out, names[i]) }
+            }
+            for i in 0u64..data.weights.len() {
+                if !std.f64.is_finite(data.weights[i]) { fail cin_err("LLK1 non-finite blendshape weight") }
+                ll_put_f64(mut out, data.weights[i])
+            }
+        }
+    }
+    out
+}
+
+/// Bounds-checked `LLK1` binary packet decoder.
+/// Validates EVERY count & string length against remaining bytes BEFORE allocating `Vec`,
+/// rejecting OOM DoS payloads, non-finite floats, invalid timecodes, and trailing garbage.
+@deterministic
+pub fn decode_livelink_packet(bytes: [u8], arrival_sec: f64) -> LiveLinkPacket fails { CinemaError } {
+    if bytes.len() < 33u64 {
+        fail cin_err("LLK1 packet shorter than minimum header")
+    }
+    for i in 0u64..4u64 {
+        if bytes[i] != LLK1_MAGIC[i] { fail cin_err("invalid LLK1 magic") }
+    }
+    let off: u64 = 4u64
+    let ver = ll_get_u8(bytes, mut off)?
+    if ver != LLK1_VERSION { fail cin_err("unsupported LLK1 version") }
+    let role = LiveLinkRoleKind.from_u8(ll_get_u8(bytes, mut off)?)?
+    let flags = ll_get_u16(bytes, mut off)?
+    if (flags & (~LLK1_FLAG_HAS_STATIC_META)) != 0u16 {
+        fail cin_err("unsupported LLK1 flag bits")
+    }
+    let has_meta = (flags & LLK1_FLAG_HAS_STATIC_META) != 0u16
+    let subject_name = ll_get_str(bytes, mut off, LLK1_MAX_SUBJECT_NAME)?
+    if subject_name.is_empty() { fail cin_err("LLK1 empty subject_name") }
+
+    let tc_h = ll_get_u8(bytes, mut off)?
+    let tc_m = ll_get_u8(bytes, mut off)?
+    let tc_s = ll_get_u8(bytes, mut off)?
+    let tc_f = ll_get_u8(bytes, mut off)?
+    let rate = SmpteFrameRate.from_u8(ll_get_u8(bytes, mut off)?)?
+    let timecode = SmpteTimecode.new(tc_h, tc_m, tc_s, tc_f, rate)?
+    let subframe = ll_get_finite_f64(bytes, mut off)?
+    if subframe < 0.0 || subframe >= 1.0 { fail cin_err("LLK1 subframe out of [0, 1)") }
+    let timestamp_sec = ll_get_finite_f64(bytes, mut off)?
+    let clean_arrival = if std.f64.is_finite(arrival_sec) { arrival_sec } else { timestamp_sec }
+
+    let skel_meta: Option<LiveLinkSkeletonMeta> = .None
+    let bs_names: Option<Vec<str>> = .None
+
+    let payload = match role {
+        .TransformRole => {
+            if has_meta { fail cin_err("LLK1 TransformRole cannot carry static metadata") }
+            let translation = ll_get_dvec3(bytes, mut off)?
+            let rotation = ll_get_dquat(bytes, mut off)?
+            let scale = ll_get_dvec3(bytes, mut off)?
+            LiveLinkFramePayload.Transform { data: LiveLinkTransformData { translation, rotation, scale } }
+        }
+        .CameraRole => {
+            if has_meta { fail cin_err("LLK1 CameraRole cannot carry static metadata") }
+            let translation = ll_get_dvec3(bytes, mut off)?
+            let rotation = ll_get_dquat(bytes, mut off)?
+            let scale = ll_get_dvec3(bytes, mut off)?
+            let fov_deg = ll_get_finite_f64(bytes, mut off)?
+            let focal_length_mm = ll_get_finite_f64(bytes, mut off)?
+            let aperture = ll_get_finite_f64(bytes, mut off)?
+            let focus_distance_m = ll_get_finite_f64(bytes, mut off)?
+            let filmback_width_mm = ll_get_finite_f64(bytes, mut off)?
+            let filmback_height_mm = ll_get_finite_f64(bytes, mut off)?
+            if fov_deg <= 0.0 || fov_deg >= 180.0 || focal_length_mm <= 0.0 || aperture <= 0.0 || focus_distance_m <= 0.0 || filmback_width_mm <= 0.0 || filmback_height_mm <= 0.0 {
+                fail cin_err("LLK1 CameraRole optics out of physical positive bounds")
+            }
+            LiveLinkFramePayload.Camera {
+                data: LiveLinkCameraData {
+                    transform: LiveLinkTransformData { translation, rotation, scale }
+                    fov_deg
+                    focal_length_mm
+                    aperture
+                    focus_distance_m
+                    filmback_width_mm
+                    filmback_height_mm
+                }
+            }
+        }
+        .AnimationRole => {
+            // Each bone transform requires 80 B (3+4+3 f64); if has_meta add 8 B/bone min.
+            let min_per_bone = if has_meta { 88u64 } else { 80u64 }
+            let bone_count = ll_checked_count(bytes, mut off, min_per_bone, LLK1_MAX_BONES, "bone_count")?
+            if has_meta {
+                let meta_count = ll_checked_count(bytes, mut off, 8u64, LLK1_MAX_BONES, "meta_count")?
+                if meta_count != bone_count {
+                    fail cin_err("LLK1 skeleton meta_count mismatches bone_count")
+                }
+                let names = Vec.with_capacity<str>(meta_count)
+                let parents = Vec.with_capacity<i32>(meta_count)
+                for bi in 0u64..meta_count {
+                    let bn = ll_get_str(bytes, mut off, LLK1_MAX_ITEM_NAME)?
+                    let parent = ll_get_i32(bytes, mut off)?
+                    if parent < -1i32 || parent.to_i64() >= bone_count.to_i64() || parent.to_i64() == bi.to_i64() {
+                        fail cin_err("LLK1 invalid bone parent index")
+                    }
+                    names.push(move bn)
+                    parents.push(parent)
+                }
+                // Verify parent hierarchy is strictly acyclic (O(N) 3-color visit).
+                let visit = Vec.with_capacity<u8>(meta_count)
+                for _ in 0u64..meta_count { visit.push(0u8) }
+                for start_i in 0u64..meta_count {
+                    if visit[start_i] != 0u8 { continue }
+                    let cur: i64 = start_i.to_i64()
+                    while cur >= 0i64 {
+                        let cu = cur.to_u64()
+                        if visit[cu] == 1u8 {
+                            fail cin_err("LLK1 cyclic bone parent hierarchy")
+                        }
+                        if visit[cu] == 2u8 { break }
+                        visit[cu] = 1u8
+                        cur = parents[cu].to_i64()
+                    }
+                    let mark: i64 = start_i.to_i64()
+                    while mark >= 0i64 {
+                        let mu = mark.to_u64()
+                        if visit[mu] == 2u8 { break }
+                        visit[mu] = 2u8
+                        mark = parents[mu].to_i64()
+                    }
+                }
+                skel_meta = .Some(LiveLinkSkeletonMeta { bone_names: move names, bone_parents: move parents })
+            }
+            // Re-verify remaining bytes cover all bone transforms before allocating!
+            let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+            if bone_count > rem / 80u64 {
+                fail cin_err("LLK1 truncated AnimationRole bone transforms")
+            }
+            let bones = Vec.with_capacity<AnimBoneTransform>(bone_count)
+            for _ in 0u64..bone_count {
+                let translation = ll_get_dvec3(bytes, mut off)?
+                let rotation = ll_get_dquat(bytes, mut off)?
+                let scale = ll_get_dvec3(bytes, mut off)?
+                bones.push(AnimBoneTransform { translation, rotation, scale })
+            }
+            LiveLinkFramePayload.Animation { data: LiveLinkAnimationData { bones: move bones } }
+        }
+        .BasicBlendShapeRole => {
+            let min_per_curve = if has_meta { 12u64 } else { 8u64 }
+            let weight_count = ll_checked_count(bytes, mut off, min_per_curve, LLK1_MAX_BLENDSHAPES, "weight_count")?
+            if has_meta {
+                let name_count = ll_checked_count(bytes, mut off, 4u64, LLK1_MAX_BLENDSHAPES, "name_count")?
+                if name_count != weight_count {
+                    fail cin_err("LLK1 blendshape name_count mismatches weight_count")
+                }
+                let names = Vec.with_capacity<str>(name_count)
+                for _ in 0u64..name_count {
+                    names.push(ll_get_str(bytes, mut off, LLK1_MAX_ITEM_NAME)?)
+                }
+                bs_names = .Some(move names)
+            }
+            let rem = if off <= bytes.len() { bytes.len() - off } else { 0u64 }
+            if weight_count > rem / 8u64 {
+                fail cin_err("LLK1 truncated BasicBlendShapeRole weights")
+            }
+            let weights = Vec.with_capacity<f64>(weight_count)
+            for _ in 0u64..weight_count {
+                weights.push(ll_get_finite_f64(bytes, mut off)?)
+            }
+            LiveLinkFramePayload.BlendShape { data: LiveLinkBlendShapeData { weights: move weights } }
+        }
+    }
+
+    if off != bytes.len() {
+        fail cin_err("LLK1 unexpected trailing bytes")
+    }
+
+    LiveLinkPacket {
+        subject_name: move subject_name
+        frame: LiveLinkFrame {
+            timecode
+            subframe
+            timestamp_sec
+            arrival_sec: clean_arrival
+            payload: move payload
+        }
+        skeleton_meta: move skel_meta
+        blendshape_names: move bs_names
+    }
+}
+
+// ============================================================================
+// 5. Multi-Subject `LiveLinkHub` (O(1) Dormant, CoW Rollback-Safe, TakeRecorder Bridge)
+// ============================================================================
+
+/// Multi-subject LiveLink ingestion hub with strictly O(1) dormancy when empty,
+/// floating-origin rebasing, `LLK1` binary packet ingestion, and direct `TakeRecorder` feeding.
+pub struct LiveLinkHub {
+    pub default_capacity: u64
+    pub default_eval_offset_sec: f64
+    pub default_stale_timeout_sec: f64
+    pub subjects: Vec<LiveLinkSubjectBuffer>
+}
+
+@deterministic
+pub fn LiveLinkHub.new() -> LiveLinkHub {
+    LiveLinkHub {
+        default_capacity: 64u64
+        default_eval_offset_sec: 1.0 / 30.0
+        default_stale_timeout_sec: 0.5
+        subjects: Vec.new<LiveLinkSubjectBuffer>()
+    }
+}
+
+@deterministic
+pub fn LiveLinkHub.clone_hub(h: LiveLinkHub) -> LiveLinkHub {
+    let subs = Vec.with_capacity<LiveLinkSubjectBuffer>(h.subjects.len())
+    for i in 0u64..h.subjects.len() { subs.push(h.subjects[i].clone_buffer()) }
+    LiveLinkHub {
+        default_capacity: h.default_capacity
+        default_eval_offset_sec: h.default_eval_offset_sec
+        default_stale_timeout_sec: h.default_stale_timeout_sec
+        subjects: move subs
+    }
+}
+
+@deterministic
+@inline
+pub fn LiveLinkHub.is_dormant(h: LiveLinkHub) -> bool {
+    h.subjects.is_empty()
+}
+
+@deterministic
+pub fn LiveLinkHub.subject_count(h: LiveLinkHub) -> u64 {
+    h.subjects.len()
+}
+
+/// Registers (or reconfigures) a named subject buffer.
+@deterministic
+pub fn LiveLinkHub.register_subject(
+    mut h: LiveLinkHub,
+    subject_name: str,
+    role: LiveLinkRoleKind,
+    rate: SmpteFrameRate,
+    capacity: u64,
+    eval_offset_sec: f64,
+    stale_timeout_sec: f64,
+) -> bool {
+    if subject_name.is_empty() { return false }
+    for i in 0u64..h.subjects.len() {
+        if h.subjects[i].subject_name == subject_name {
+            h.subjects[i].eval_offset_sec = pe_math.f64_max(ll_finite_or(eval_offset_sec, 0.0), 0.0)
+            h.subjects[i].stale_timeout_sec = pe_math.f64_max(ll_finite_or(stale_timeout_sec, 0.5), 0.001)
+            return true
+        }
+    }
+    if h.subjects.len() >= LLK1_MAX_SUBJECTS { return false }
+    h.subjects.push(LiveLinkSubjectBuffer.new(
+        subject_name, role, rate, capacity, eval_offset_sec, stale_timeout_sec,
+    ))
+    true
+}
+
+/// Decodes an `LLK1` binary packet and ingests it into the matching subject buffer
+/// (auto-creating the subject buffer on first sight).
+@deterministic
+pub fn LiveLinkHub.ingest_packet_bytes(
+    mut h: LiveLinkHub,
+    bytes: [u8],
+    arrival_sec: f64,
+) -> bool fails { CinemaError } {
+    let pkt = decode_livelink_packet(bytes, arrival_sec)?
+    let role = pkt.frame.payload.role_kind()
+    let rate = pkt.frame.timecode.rate
+    let idx: i64 = -1i64
+    for i in 0u64..h.subjects.len() {
+        if h.subjects[i].subject_name == pkt.subject_name {
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx < 0i64 {
+        if h.subjects.len() >= LLK1_MAX_SUBJECTS {
+            fail cin_err("LiveLinkHub max subjects exceeded")
+        }
+        h.subjects.push(LiveLinkSubjectBuffer.new(
+            pkt.subject_name,
+            role,
+            rate,
+            h.default_capacity,
+            h.default_eval_offset_sec,
+            h.default_stale_timeout_sec,
+        ))
+        idx = (h.subjects.len() - 1u64).to_i64()
+    }
+    let ui = idx.to_u64()
+    if pkt.skeleton_meta is .Some(meta) {
+        h.subjects[ui].set_skeleton_meta(move meta)
+    }
+    if pkt.blendshape_names is .Some(names) {
+        h.subjects[ui].set_blendshape_names(names.view_of())
+    }
+    h.subjects[ui].push_frame(move pkt.frame)
+}
+
+/// Evaluates a single named subject at `(target_tc, subframe)` with latency compensation.
+@deterministic
+pub fn LiveLinkHub.evaluate_subject(
+    h: LiveLinkHub,
+    subject_name: str,
+    target_tc: SmpteTimecode,
+    subframe: f64,
+    current_clock_sec: f64,
+) -> Option<LiveLinkEvaluatedFrame> {
+    if h.is_dormant() { return .None }
+    for i in 0u64..h.subjects.len() {
+        if h.subjects[i].subject_name == subject_name {
+            return h.subjects[i].evaluate_at_timecode(target_tc, subframe, current_clock_sec)
+        }
+    }
+    .None
+}
+
+/// Floating-origin rebasing across all buffered LiveLink subjects (O(1) when dormant).
+@deterministic
+pub fn LiveLinkHub.shift_frame(mut h: LiveLinkHub, delta: pe_math.Vec3) {
+    if h.is_dormant() { return }
+    for i in 0u64..h.subjects.len() {
+        h.subjects[i].shift_frame(delta)
+    }
+}
+
+/// Feeds all active non-stale LiveLink subjects directly into a recording `TakeRecorder`.
+/// Strictly O(1) zero-alloc when dormant or when `!recorder.is_recording()`.
+@deterministic
+pub fn LiveLinkHub.feed_take_recorder(
+    h: LiveLinkHub,
+    mut recorder: TakeRecorder,
+    tick: u32,
+    eval_tc: SmpteTimecode,
+    eval_subframe: f64,
+    current_clock_sec: f64,
+) {
+    if h.is_dormant() || !recorder.is_recording() { return }
+    recorder.begin_live_tick(tick)
+    for i in 0u64..h.subjects.len() {
+        let eval_opt = h.subjects[i].evaluate_at_timecode(eval_tc, eval_subframe, current_clock_sec)
+        let .Some(ev) = eval_opt else { continue }
+        if ev.stale { continue }
+        match ev.payload {
+            .Transform { data } => {
+                recorder.record_actor(tick, ev.subject_name, data.translation, data.rotation, data.scale)
+            }
+            .Camera { data } => {
+                let sample = data.to_take_camera_sample(ev.subject_name)
+                recorder.record_camera(
+                    tick, sample.camera_id, sample.position, sample.rotation,
+                    sample.fov_deg, sample.focus_distance_m, sample.aperture,
+                )
+            }
+            .Animation { data } => {
+                recorder.record_skeleton(tick, ev.subject_name, data.bones.view_of(), [], [])
+            }
+            .BlendShape { data } => {
+                let names_ref = h.subjects[i].blendshape_names.view_of()
+                recorder.record_skeleton(tick, ev.subject_name, [], names_ref, data.weights.view_of())
+            }
+        }
+    }
+}
+
+/// Deterministic BLAKE3 digest summarizing all buffered LiveLink subjects & frames.
+@deterministic
+pub fn LiveLinkHub.digest(h: LiveLinkHub) -> str {
+    let buf = Vec.with_capacity<u8>(128u64)
+    ll_put_u64(mut buf, h.default_capacity)
+    ll_put_f64(mut buf, h.default_eval_offset_sec)
+    ll_put_f64(mut buf, h.default_stale_timeout_sec)
+    ll_put_u32(mut buf, h.subjects.len().to_u32())
+    for i in 0u64..h.subjects.len() {
+        let s = h.subjects[i]
+        ll_put_str(mut buf, s.subject_name)
+        buf.push(s.role.to_u8())
+        buf.push(s.rate.to_u8())
+        ll_put_u64(mut buf, s.len)
+        ll_put_f64(mut buf, s.last_arrival_sec)
+        for j in 0u64..s.len {
+            let p = s.phys_idx(j)
+            ll_put_f64(mut buf, s.slots[p].timestamp_sec)
+            match s.slots[p].payload {
+                .Transform { data } => {
+                    ll_put_dvec3(mut buf, data.translation)
+                    ll_put_dquat(mut buf, data.rotation)
+                    ll_put_dvec3(mut buf, data.scale)
+                }
+                .Camera { data } => {
+                    ll_put_dvec3(mut buf, data.transform.translation)
+                    ll_put_dquat(mut buf, data.transform.rotation)
+                    ll_put_f64(mut buf, data.fov_deg)
+                    ll_put_f64(mut buf, data.focal_length_mm)
+                    ll_put_f64(mut buf, data.aperture)
+                    ll_put_f64(mut buf, data.focus_distance_m)
+                }
+                .Animation { data } => {
+                    ll_put_u32(mut buf, data.bones.len().to_u32())
+                    for bi in 0u64..data.bones.len() {
+                        ll_put_dvec3(mut buf, data.bones[bi].translation)
+                        ll_put_dquat(mut buf, data.bones[bi].rotation)
+                    }
+                }
+                .BlendShape { data } => {
+                    ll_put_u32(mut buf, data.weights.len().to_u32())
+                    for wi in 0u64..data.weights.len() { ll_put_f64(mut buf, data.weights[wi]) }
+                }
+            }
+        }
+    }
+    pe_codec.digest(buf.view_of())
+}
