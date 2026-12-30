@@ -309,6 +309,8 @@ Differences from the page:
 
 `--audio null` runs without a device. `--audio-dump FILE` writes the whole mix as a 48 kHz stereo WAV when the player exits, which is how the tests check that a game makes sound.
 
+For synchronized captures, begin the script with `{"fixedStep":true}`. Each presented picture then contributes exactly 800 stereo frames to the WAV, including menus and frames between screenshots. Writing extra diagnostic passes adds no audio time. When editing a clip, trim the corresponding lead-in from the WAV and play one screenshot per tick at 60 fps, or every second screenshot at 30 fps. An explicit `{"fixedStep":false}` returns recording to wall time. Device playback always follows its own clock.
+
 ## PlayStation and Switch controllers on Windows
 
 Xbox controllers and those that pass for one come through XInput. The player reads and drives these others by their own reports, over a cable and over Bluetooth:

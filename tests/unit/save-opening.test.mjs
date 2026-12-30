@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {Loading} from '../../web/storage.mjs'
+import {VideoSurfaceManager} from '../../web/video.mjs'
 
 const source=name=>readFileSync(new URL('../../web/'+name,import.meta.url),'utf8')
 const runtime=source('runtime.mjs')
@@ -70,6 +71,7 @@ test('a new game that comes while a save opens stays',async()=>{
   const w=worker(),sent=[]
   let stops=0
   const take=vm.runInNewContext(`(async(data,id)=>{switch('reset'){${runtime.slice(from,to)}}})`,{
+    videoSurfaces:new VideoSurfaceManager(),
     saveOpening:w.opening,message:String,send:type=>sent.push(type),navigate:async go=>go({reset:seed=>w.log.push(['new game',seed])}),
     g:{},ticks:{has_live:()=>false,stop(){stops++}},
   })

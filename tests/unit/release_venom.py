@@ -433,6 +433,7 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
         (player_dir / "player_bg.wasm").write_bytes(make_wasm_module(import_count=0))
         (player_dir / "transfer.wasm").write_bytes(b"\0asm\1\0\0\0")
         (player_dir / "player.js").write_text("export function boot() { return 0; }\n", encoding="utf-8")
+        (player_dir / "video.mjs").write_text("export default class VideoSurfaceManager {}\n", encoding="utf-8")
 
         native_cli = make_fake_pe_script(work / "host/pe", version, support_guard=support_guard)
         # Note: release_licenses.py --binary checks binary header when --worklist runs,
@@ -520,6 +521,7 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
                     "psychoengine/target/native/NATIVE-THIRD-PARTY-NOTICES.txt",
                     "psychoengine/target/client/player_bg.wasm",
                     "psychoengine/target/client/player.js",
+                    "psychoengine/target/client/video.mjs",
                     "psychoengine/target/client/transfer.wasm",
                     "psychoengine/THIRD-PARTY-NOTICES.txt",
                     "psychoengine/web/THIRD-PARTY-NOTICES.txt",
