@@ -310,3 +310,187 @@ test "w14_dormant_o1_zero_alloc_proof_across_60_ticks_and_cow_sharing" {
     active.unmount_common_ui()
     assert !active.has_common_ui()
 }
+
+// ============================================================================
+// 6. Wave W14B-WIRING-2: Live CommonUI Input Routing & Localization Hooks
+// ============================================================================
+
+test "w14b_live_common_ui_feed_input_event_device_switch_prompts_focus_and_back_routing" {
+    let sim_state = UiPluginState.default()
+
+    // 1. Strictly O(1) 0-allocation dormancy when `common_ui is .None`!
+    let empty_args = interface.MessageArgs.new()
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=20u32 {
+        let r = sim_state.feed_input_event(CommonUiInputEvent.keyboard("Escape", t))
+        assert !r.active && !r.device_switched && !r.consumed_by_ui && r.back_handled is .None
+        assert sim_state.resolve_common_ui_prompt("interact") is .None
+        assert sim_state.common_ui_active_device() is .None
+        assert sim_state.common_ui_routing() == .GameOnly
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // 2. Mount CommonUI with standard prompts and priority layer stack (HUD -> Inventory -> Settings -> Modal)
+    let rt = CommonUiRuntime.with_standard_prompts()
+    let _ = rt.layers.push(ActivatableWidget.new("hud", .Game, .GameOnly, ""))
+    let _ = rt.layers.push(ActivatableWidget.new("inventory", .GameMenu, .GameAndUi, "slot_0"))
+    let _ = rt.layers.push(ActivatableWidget.new("settings", .Menu, .UiOnly, "tab_audio"))
+    let _ = rt.layers.push(ActivatableWidget.new("confirm_exit", .Modal, .UiOnly, "btn_no"))
+    sim_state.mount_common_ui(move rt)
+
+    // Initial state: KeyboardMouse active, focus = "btn_no", routing = UiOnly
+    std.test.assert_eq("initial kbm", sim_state.common_ui_active_device(), .Some(InputDeviceKind.KeyboardMouse))
+    std.test.assert_eq("initial focus", sim_state.common_ui_active_focus(), "btn_no")
+    std.test.assert_eq("initial routing", sim_state.common_ui_routing(), InputRoutingMode.UiOnly)
+    let .Some(p_kbm) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("kbm prompt E", p_kbm.glyph, "E")
+
+    // Analog stick drift below deadzone (0.25) -> ignored, NO switch!
+    let r_drift = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.12f32, 1u32))
+    assert r_drift.active && !r_drift.device_switched && r_drift.active_device == .KeyboardMouse
+
+    // Move focus inside modal via live mouse/keyboard event
+    let r_focus = sim_state.feed_input_event(CommonUiInputEvent.mouse("hover", 2u32).with_focus("btn_yes"))
+    assert r_focus.consumed_by_ui
+    std.test.assert_eq("modal focus moved", r_focus.active_focus_id, "btn_yes")
+
+    // 3 distinct ticks of XboxGamepad input -> debounced auto-switch on tick 5!
+    let r_x1 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.82f32, 3u32))
+    let r_x2 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_analog(.XboxGamepad, 0.86f32, 4u32))
+    let r_x3 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_button(.XboxGamepad, "interact", 5u32))
+    assert !r_x1.device_switched && !r_x2.device_switched && r_x3.device_switched
+    std.test.assert_eq("active xbox", r_x3.active_device, InputDeviceKind.XboxGamepad)
+    let .Some(p_x) = r_x3.resolved_prompt else { assert false; return }
+    std.test.assert_eq("xbox interact glyph X", p_x.glyph, "X")
+
+    // Gamepad "B" back action -> intercepts Modal ("confirm_exit"), pops it, restores focus to "tab_audio"!
+    let r_back1 = sim_state.feed_input_event(CommonUiInputEvent.gamepad_button(.XboxGamepad, "B", 6u32))
+    assert r_back1.consumed_by_ui
+    let .Some(bh1) = r_back1.back_handled else { assert false; return }
+    assert bh1.handled && bh1.popped && bh1.widget_id == "confirm_exit" && bh1.action == "close_modal"
+    std.test.assert_eq("focus restored to settings tab", bh1.restored_focus_id, "tab_audio")
+    let .Some(p_cancel_x) = r_back1.resolved_prompt else { assert false; return }
+    std.test.assert_eq("xbox cancel glyph B", p_cancel_x.glyph, "B")
+
+    // Live JSON DualSense event stream -> debounced switch to DualSenseGamepad + Circle back closes Settings -> Inventory!
+    let ev_ps1 = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"interact\"}") catch { _ => { assert false; return } }
+    let ev_ps2 = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"interact\"}") catch { _ => { assert false; return } }
+    let ev_ps_back = std.json.Value.parse("{\"type\":\"gamepad\",\"gamepadKind\":\"dualsense\",\"key\":\"Circle\"}") catch { _ => { assert false; return } }
+    let _ = sim_state.feed_input_json(ev_ps1, 7u32)
+    let _ = sim_state.feed_input_json(ev_ps2, 8u32)
+    let r_ps3 = sim_state.feed_input_json(ev_ps_back, 9u32)
+    assert r_ps3.device_switched && r_ps3.active_device == .DualSenseGamepad
+    let .Some(bh2) = r_ps3.back_handled else { assert false; return }
+    assert bh2.handled && bh2.popped && bh2.widget_id == "settings"
+    std.test.assert_eq("restored to inventory slot_0", bh2.restored_focus_id, "slot_0")
+    std.test.assert_eq("routing back to GameAndUi", r_ps3.routing, InputRoutingMode.GameAndUi)
+    let .Some(p_ps_int) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("dualsense interact glyph Square", p_ps_int.glyph, "Square")
+
+    // Touch events -> debounced switch to Touch + Back closes Inventory -> HUD (GameOnly)!
+    let _ = sim_state.feed_input_event(CommonUiInputEvent.touch("interact", 10u32))
+    let _ = sim_state.feed_input_event(CommonUiInputEvent.touch("interact", 11u32))
+    let r_t3 = sim_state.feed_input_event(CommonUiInputEvent.touch("Back", 12u32))
+    assert r_t3.device_switched && r_t3.active_device == .Touch
+    let .Some(bh3) = r_t3.back_handled else { assert false; return }
+    assert bh3.handled && bh3.popped && bh3.widget_id == "inventory"
+    std.test.assert_eq("back to GameOnly", r_t3.routing, InputRoutingMode.GameOnly)
+    let .Some(p_touch) = sim_state.resolve_common_ui_prompt("interact") else { assert false; return }
+    std.test.assert_eq("touch interact Tap", p_touch.glyph, "Tap")
+
+    // Unused variable guard
+    let _ = empty_args
+}
+
+test "w14b_localization_catalog_icu_fallback_dormancy_and_rollback_peui_byte_identity" {
+    let sim = UiSimPlugin {}
+
+    // 1. Baseline dormant `UiPluginState` (`common_ui == .None`, `localization == .None`, `active_locale == ""`)
+    //    emits 100% byte-identical baseline `PEUI` v1 bytes (NO `CU01` or `LC01` trailer!)
+    let baseline = UiPluginState.default()
+    baseline.tick = 10u32
+    baseline.seed = 77u32
+    baseline.revision = 2u64
+    baseline.has_ui = true
+    baseline.active_screen = "title"
+    baseline.update_count = 10u64
+    let base_bytes = pe_plugin.PluginState.snapshot(baseline)
+
+    // Dormant `resolve_localized_text` returns key in O(1) with ZERO catalog/ICU overhead!
+    assert !baseline.has_localization()
+    let empty_args = interface.MessageArgs.new()
+    std.test.assert_eq("dormant key passthrough", baseline.resolve_localized_text("menu.play", empty_args), "menu.play")
+
+    // 2. Mount multi-locale `LocalizationCatalog` with BCP-47 fallback (`fr-CA` -> `fr` -> `en`),
+    //    ICU MessageFormat plurals, and gettext context disambiguation (`msgctxt`)!
+    let cat = interface.LocalizationCatalog.new("en")
+    cat.insert_string("en", "menu.play", "Play Game")
+    cat.insert_string("en", "hud.items", "{count, plural, =0 {No items} one {# item} other {# items}}")
+    cat.insert_context_string("en", .Some("combat"), "action.open", "Draw")
+    cat.insert_context_string("en", .Some("door"), "action.open", "Open")
+    cat.insert_string("fr", "menu.play", "Jouer")
+    cat.insert_string("fr", "hud.items", "{count, plural, =0 {Aucun objet} one {# objet} other {# objets}}")
+    cat.insert_string("fr-CA", "menu.greeting", "Bonjour {name}!")
+
+    let active = baseline.clone()
+    active.mount_localization(move cat)
+    assert active.has_localization()
+    std.test.assert_eq("en play", active.resolve_localized_text("menu.play", empty_args), "Play Game")
+    std.test.assert_eq("ctx combat", active.resolve_localized_text_ctx("combat", "action.open", empty_args), "Draw")
+    std.test.assert_eq("ctx door", active.resolve_localized_text_ctx("door", "action.open", empty_args), "Open")
+
+    // Switch to `fr-CA`: exact hit for `menu.greeting`, fallback to `fr` for `menu.play` & `hud.items`,
+    // fallback to `en` for `door/action.open`!
+    active.set_active_locale("fr_ca")
+    std.test.assert_eq("normalized locale", active.active_locale, "fr-CA")
+    let greet_args = interface.MessageArgs.new()
+    greet_args.set_str("name", "Alex")
+    std.test.assert_eq("fr-CA greeting", active.resolve_localized_text("menu.greeting", greet_args), "Bonjour Alex!")
+    std.test.assert_eq("fr fallback play", active.resolve_localized_text("menu.play", empty_args), "Jouer")
+    let c0 = interface.MessageArgs.new(); c0.set_int("count", 0i64)
+    let c1 = interface.MessageArgs.new(); c1.set_int("count", 1i64)
+    let c5 = interface.MessageArgs.new(); c5.set_int("count", 5i64)
+    std.test.assert_eq("fr plural 0", active.resolve_localized_text("hud.items", c0), "Aucun objet")
+    std.test.assert_eq("fr plural 1", active.resolve_localized_text("hud.items", c1), "1 objet")
+    std.test.assert_eq("fr plural 5", active.resolve_localized_text("hud.items", c5), "5 objets")
+    std.test.assert_eq("en fallback ctx", active.resolve_localized_text_ctx("door", "action.open", empty_args), "Open")
+
+    // Mount CommonUI alongside Localization -> BOTH `CU01` and `LC01` trailers round-trip bit-identically!
+    active.mount_common_ui(CommonUiRuntime.with_standard_prompts())
+    let both_bytes = pe_plugin.PluginState.snapshot(active)
+    assert both_bytes.len() > base_bytes.len()
+
+    let restored = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut restored, both_bytes.view_of())?
+    assert restored == active
+    assert pe_plugin.PluginState.snapshot(restored) == both_bytes
+    std.test.assert_eq("restored fr-CA greeting", restored.resolve_localized_text("menu.greeting", greet_args), "Bonjour Alex!")
+    std.test.assert_eq("restored fr plural 5", restored.resolve_localized_text("hud.items", c5), "5 objets")
+
+    // CoW `carry` shares BOTH `common_ui` and `localization` with zero deep copy!
+    let carried = UiPluginState.default()
+    let info = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>() }
+    pe_plugin.SimPlugin.carry(sim, active, mut carried, info)?
+    assert carried.has_localization() && carried.active_locale == "fr-CA"
+    match (active.localization, carried.localization) {
+        (.Some(ac), .Some(cc)) => assert ac.shares(cc)
+        _ => assert false
+    }
+
+    // Restoring baseline snapshot resets BOTH `common_ui` and `localization` cleanly back to `.None` / `""`!
+    pe_plugin.PluginState.restore(mut restored, base_bytes.view_of())?
+    assert !restored.has_common_ui() && !restored.has_localization() && restored.active_locale.len() == 0u64
+    assert pe_plugin.PluginState.snapshot(restored) == base_bytes
+
+    // Unmounting restores byte-identical baseline `PEUI` v1 bytes!
+    active.unmount_common_ui()
+    active.unmount_localization()
+    active.revision = baseline.revision
+    assert pe_plugin.PluginState.snapshot(active) == base_bytes
+
+    // Corrupt trailer fails atomically without mutating live state!
+    let bad = both_bytes.clone()
+    bad.push(99u8)
+    assert (try pe_plugin.PluginState.restore(mut restored, bad.view_of())).is_err()
+    assert !restored.has_localization()
+}

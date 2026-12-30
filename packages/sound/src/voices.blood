@@ -388,3 +388,74 @@ fn Voice.play_ambisonics(
         ambi.encode_sample_at_world(i, mono, dir, 1.0f32)
     }
 }
+
+/// Renders one placed voice into filtered dry mono samples in `mono_out` with ZERO heap
+/// allocations, returning AES69 SOFA listener-relative `(azimuth_deg, elevation_deg, distance_m)`
+/// (`+90°` = left, `-90°` = right, `0°` = front, `+90°` elev = above) and mid-block pan fallback.
+fn Voice.play_mono_for_hrtf(
+    mut v: Voice,
+    clips: [Clip],
+    adpcm: [StreamInfo],
+    noise: [f32],
+    rate: f64,
+    start: u64,
+    listener_forward: [f32; 3],
+    listener_right: [f32; 3],
+    listener_up: [f32; 3],
+    mut own_left: [f32],
+    mut own_right: [f32],
+    mut mono_out: [f32],
+) -> (f32, f32, f32, f32) {
+    let count = mono_out.len()
+    for i in 0u64..count {
+        own_left[i] = 0.0f32
+        own_right[i] = 0.0f32
+    }
+    for k in 0u64..v.sources.len() {
+        v.sources[k].play(clips, adpcm, noise, rate, start, mut own_left, mut own_right)
+    }
+    let kept = 0u64
+    for k in 0u64..v.sources.len() {
+        if !v.sources[k].done {
+            if kept != k { v.sources.swap(kept, k) }
+            kept += 1u64
+        }
+    }
+    v.sources.truncate(kept)
+    let hz = rate.to_f32()
+    let last_pan = 0.0f32
+    for i in 0u64..count {
+        let frame = start + i
+        let gain = v.gain.tick(frame, hz)
+        let l = own_left[i] * gain
+        let r = own_right[i] * gain
+        let cutoff = v.cutoff.tick(frame, hz)
+        if i % 16u64 == 0u64 { tune_low(mut v.filter, cutoff, hz) }
+        let dull = v.filter.tick([l.to_f64(), r.to_f64()])
+        mono_out[i] = (dull[0u64].to_f32() + dull[1u64].to_f32()) * 0.5f32
+        last_pan = v.pan.tick(frame, hz)
+    }
+    match v.world_dir {
+        .Some(d) => {
+            let len_sq = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+            let dist = if len_sq > 1.0e-10f32 { std.f32.sqrt(len_sq) } else { 1.0f32 }
+            let inv = if len_sq > 1.0e-10f32 { 1.0f32 / dist } else { 0.0f32 }
+            let ux = d[0u64] * inv
+            let uy = d[1u64] * inv
+            let uz = d[2u64] * inv
+            // Project onto listener orthonormal basis: front = forward, left = -right, up = up.
+            let lx = (ux * listener_forward[0u64] + uy * listener_forward[1u64] + uz * listener_forward[2u64]).to_f64()
+            let ly = -(ux * listener_right[0u64] + uy * listener_right[1u64] + uz * listener_right[2u64]).to_f64()
+            let lz = (ux * listener_up[0u64] + uy * listener_up[1u64] + uz * listener_up[2u64]).to_f64()
+            let rad_to_deg = 180.0 / pe_math.PI_F64
+            let az = (pe_math.libm_atan2(ly, lx) * rad_to_deg).to_f32()
+            let el = (pe_math.libm_asin(pe_math.f64_clamp(lz, -1.0, 1.0)) * rad_to_deg).to_f32()
+            (az, el, dist, last_pan)
+        }
+        .None => {
+            let p = pe_math.f32_clamp(last_pan, -1.0f32, 1.0f32)
+            // Pan -1 = left (+90 deg SOFA), +1 = right (-90 deg SOFA).
+            (-p * 90.0f32, 0.0f32, 1.0f32, last_pan)
+        }
+    }
+}

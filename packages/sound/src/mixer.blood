@@ -464,17 +464,53 @@ pub fn Mixer.take_ended(mut m: Mixer) -> Vec<u64> {
     out
 }
 
-priv fn Mixer.play_voices(mut m: Mixer) {
+priv fn Mixer.play_voices_with_spatial<S: pe_plugin.HrtfSpatializer>(mut m: Mixer, mut spatial: S) {
     m.ensure_room()
     m.lanes.clear()
     m.placed.clear()
-    let use_ambi = m.spatial_mode.is_ambisonics() && m.ambi_buses.len() == BUSES
+    let use_hrtf = pe_plugin.HrtfSpatializer.is_active(spatial)
+    let use_ambi = !use_hrtf && m.spatial_mode.is_ambisonics() && m.ambi_buses.len() == BUSES
     if use_ambi {
         for b in 0u64..BUSES { m.ambi_buses[b].clear() }
     }
     for v in 0u64..m.voices.len() {
         let b_idx = m.voices[v].bus.index()
-        if use_ambi && m.voices[v].placed {
+        if use_hrtf && m.voices[v].placed {
+            let (azim, elev, dist, fallback_pan) = m.voices[v].play_mono_for_hrtf(
+                m.clips.view_of(), m.adpcm_streams.view_of(), m.noise.view_of(), m.rate, m.frame,
+                m.listener_forward, m.listener_right, m.listener_up,
+                mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
+                mut m.to_room.left.items.slice_mut(0u64, PART),
+            )
+            // Reuse pre-allocated `m.to_zone` scratch buffers (cleared before room/zone sends below) -> 0 allocs!
+            for i in 0u64..PART {
+                m.to_zone.left[i] = 0.0f32
+                m.to_zone.right[i] = 0.0f32
+            }
+            let handled = pe_plugin.HrtfSpatializer.render_spatial_voice(
+                mut spatial,
+                azim,
+                elev,
+                dist,
+                m.to_room.left.view_of()[0u64..PART],
+                mut m.to_zone.left.items.slice_mut(0u64, PART),
+                mut m.to_zone.right.items.slice_mut(0u64, PART),
+            )
+            let at = PART * b_idx
+            if handled {
+                for i in 0u64..PART {
+                    m.placed.left[at + i] = m.placed.left[at + i] + m.to_zone.left[i]
+                    m.placed.right[at + i] = m.placed.right[at + i] + m.to_zone.right[i]
+                }
+            } else {
+                for i in 0u64..PART {
+                    let s = m.to_room.left[i]
+                    let (pl, pr) = panned(s, s, fallback_pan)
+                    m.lanes.left[at + i] = m.lanes.left[at + i] + pl
+                    m.lanes.right[at + i] = m.lanes.right[at + i] + pr
+                }
+            }
+        } else if use_ambi && m.voices[v].placed {
             m.voices[v].play_ambisonics(
                 m.clips.view_of(), m.adpcm_streams.view_of(), m.noise.view_of(), m.rate, m.frame,
                 mut m.own.left.items.slice_mut(0u64, PART), mut m.own.right.items.slice_mut(0u64, PART),
@@ -523,12 +559,22 @@ priv fn Mixer.play_voices(mut m: Mixer) {
     }
 }
 
-priv fn Mixer.next_part_with_voice<V: pe_plugin.ExternalVoiceBus>(mut m: Mixer, mut guest: [Mixer], mut voice: V) {
-    m.play_voices()
+priv fn Mixer.next_part_with_extensions<
+    V: pe_plugin.ExternalVoiceBus,
+    T: pe_plugin.AudioPcmTap,
+    S: pe_plugin.HrtfSpatializer,
+>(
+    mut m: Mixer,
+    mut guest: [Mixer],
+    mut voice: V,
+    mut tap: T,
+    mut spatial: S,
+) {
+    m.play_voices_with_spatial(mut spatial)
     // Preview voices join the game at the five dry buses. The listener,
     // ducking, room, zone and limiter still belong to a single output.
     if guest.len() > 0u64 {
-        guest[0u64].play_voices()
+        guest[0u64].play_voices_with_spatial(mut spatial)
         for i in 0u64..(BUSES * PART) {
             m.lanes.left[i] = m.lanes.left[i] + guest[0u64].lanes.left[i]
             m.lanes.right[i] = m.lanes.right[i] + guest[0u64].lanes.right[i]
@@ -655,6 +701,19 @@ priv fn Mixer.next_part_with_voice<V: pe_plugin.ExternalVoiceBus>(mut m: Mixer, 
         m.ready[2u64 * i] = l
         m.ready[2u64 * i + 1u64] = r
     }
+    // Generic post-master stereo PCM tap seam (O(1) & 0 allocs when dormant; reuses `m.mix` scratch!).
+    if pe_plugin.AudioPcmTap.is_active(tap) {
+        for i in 0u64..PART {
+            m.mix.left[i] = m.ready[2u64 * i]
+            m.mix.right[i] = m.ready[2u64 * i + 1u64]
+        }
+        pe_plugin.AudioPcmTap.on_mixed_stereo(
+            mut tap,
+            m.mix.left.view_of()[0u64..PART],
+            m.mix.right.view_of()[0u64..PART],
+            std.f64.round(m.rate).to_u32(),
+        )
+    }
     if m.peak > 1.0f32 {
         for i in 0u64..(PART * 2u64) {
             if std.f32.abs(m.ready[i]) > 1.0f32 { m.clipped += 1u64 }
@@ -674,7 +733,9 @@ pub fn Mixer.delivered(m: Mixer) -> u64 { m.frame - (PART - m.taken) }
 /// and a single one carries the middle of both.
 pub fn Mixer.render(mut m: Mixer, mut out: [f32], channels: u64) {
     let no_voice = pe_plugin.NoExternalVoiceBus {}
-    m.render_with_voice(mut out, channels, mut no_voice)
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_spatial = pe_plugin.NoHrtfSpatializer {}
+    m.render_with_voice_and_extensions(mut out, channels, mut no_voice, mut no_tap, mut no_spatial)
 }
 
 /// Fills a list with the next frames, mixing any active `pe_plugin.ExternalVoiceBus` directly
@@ -685,13 +746,48 @@ pub fn Mixer.render_with_voice<V: pe_plugin.ExternalVoiceBus>(
     channels: u64,
     mut voice: V,
 ) {
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_spatial = pe_plugin.NoHrtfSpatializer {}
+    m.render_with_voice_and_extensions(mut out, channels, mut voice, mut no_tap, mut no_spatial)
+}
+
+/// O(1)-dormant mixer entrypoint wiring an optional post-master `pe_plugin.AudioPcmTap`
+/// (e.g. `pe_audio.SynesthesiaAnalyzer`) and per-voice `pe_plugin.HrtfSpatializer`
+/// (e.g. `pe_audio.SofaHrtfConvolver`) with ZERO heap allocations and bit-exact parity when dormant.
+pub fn Mixer.mix_with_extensions<T: pe_plugin.AudioPcmTap, S: pe_plugin.HrtfSpatializer>(
+    mut m: Mixer,
+    mut out: [f32],
+    channels: u64,
+    mut tap: T,
+    mut spatial: S,
+) {
+    let no_voice = pe_plugin.NoExternalVoiceBus {}
+    m.render_with_voice_and_extensions(mut out, channels, mut no_voice, mut tap, mut spatial)
+}
+
+/// Full extension-aware mixer entrypoint combining `ExternalVoiceBus`, `AudioPcmTap`, and
+/// `HrtfSpatializer` with ZERO heap allocations in steady state.
+pub fn Mixer.render_with_voice_and_extensions<
+    V: pe_plugin.ExternalVoiceBus,
+    T: pe_plugin.AudioPcmTap,
+    S: pe_plugin.HrtfSpatializer,
+>(
+    mut m: Mixer,
+    mut out: [f32],
+    channels: u64,
+    mut voice: V,
+    mut tap: T,
+    mut spatial: S,
+) {
     let empty = Vec.new<Mixer>()
-    m.packet_with_voice(mut out, channels, false, mut empty.view_of_mut(), mut voice)
+    m.packet_with_extensions(mut out, channels, false, mut empty.view_of_mut(), mut voice, mut tap, mut spatial)
 }
 
 fn Mixer.packet(mut m: Mixer, mut out: [f32], channels: u64, taps: bool, mut guest: [Mixer]) {
     let no_voice = pe_plugin.NoExternalVoiceBus {}
-    m.packet_with_voice(mut out, channels, taps, mut guest, mut no_voice)
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_spatial = pe_plugin.NoHrtfSpatializer {}
+    m.packet_with_extensions(mut out, channels, taps, mut guest, mut no_voice, mut no_tap, mut no_spatial)
 }
 
 fn Mixer.packet_with_voice<V: pe_plugin.ExternalVoiceBus>(
@@ -702,9 +798,30 @@ fn Mixer.packet_with_voice<V: pe_plugin.ExternalVoiceBus>(
     mut guest: [Mixer],
     mut voice: V,
 ) {
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_spatial = pe_plugin.NoHrtfSpatializer {}
+    m.packet_with_extensions(mut out, channels, taps, mut guest, mut voice, mut no_tap, mut no_spatial)
+}
+
+fn Mixer.packet_with_extensions<
+    V: pe_plugin.ExternalVoiceBus,
+    T: pe_plugin.AudioPcmTap,
+    S: pe_plugin.HrtfSpatializer,
+>(
+    mut m: Mixer,
+    mut out: [f32],
+    channels: u64,
+    taps: bool,
+    mut guest: [Mixer],
+    mut voice: V,
+    mut tap: T,
+    mut spatial: S,
+) {
     let frames = out.len() / channels
     for f in 0u64..frames {
-        if m.taken == PART { m.next_part_with_voice(mut guest, mut voice) }
+        if m.taken == PART {
+            m.next_part_with_extensions(mut guest, mut voice, mut tap, mut spatial)
+        }
         let l = m.ready[2u64 * m.taken]
         let r = m.ready[2u64 * m.taken + 1u64]
         if taps {

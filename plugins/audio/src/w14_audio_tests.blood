@@ -1116,3 +1116,203 @@ test "w14_synesthesia_extended_bpm_range_48bpm_and_230bpm" {
     assert std.f32.abs(f_fast.beat.bpm - 230.0f32) <= 2.5f32
     assert f_fast.beat.confidence > 0.5f32
 }
+
+// ============================================================================
+// 8. Wave W14B-WIRING-2 End-to-End Integration:
+//    Live 48 kHz `sound.Mixer` -> `SynesthesiaAnalyzer` + `SofaHrtfConvolver`
+// ============================================================================
+
+/// Synthesizes one realistic 0.500 s (120 BPM) looping mono kick-drum clip at 48 kHz.
+@deterministic @overflow(wrap)
+priv fn synth_120bpm_kick_loop_clip() -> sound.Clip {
+    let frames = 24000u64 // 0.500 s @ 48 kHz -> exact 120.0 BPM when looped!
+    let data = Vec.filled<f32>(frames, 0.0f32)
+    let kick_len = 7680u64 // 0.16 s kick body
+    let phase: f64 = 0.0
+    let st: u32 = 0x9e37_79b9u32
+    for k in 0u64..kick_len {
+        let t = k.to_f64() / RATE_F64
+        let freq = 48.0 + 117.0 * pe_math.libm_exp(-t * 36.0)
+        phase = phase + pe_math.TAU_F64 * freq / RATE_F64
+        let (sv, _) = pe_math.libm_sin_cos(phase)
+        let attack = pe_math.f64_min(t / 0.002, 1.0)
+        let env = attack * pe_math.libm_exp(-t * 22.0)
+        let click_env = pe_math.libm_exp(-t * 420.0)
+        let click_n = voice_noise_tick(mut st).to_f64() * 0.45 * click_env
+        data[k] = pe_math.f32_clamp((sv * 0.85 * env + click_n).to_f32(), -1.0f32, 1.0f32)
+    }
+    sound.Clip { channels: 1u64, rate: RATE_F64, frames, data: move data }
+}
+
+priv fn make_live_kick_and_spatial_tone_mixer(tone_dir: [f32; 3], tone_gain: f32) -> sound.Mixer {
+    let m = sound.Mixer.new(RATE_F64, 0.0f32)
+    m.exact = true
+    m.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+    m.set_listener_pose(
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    m.clips.push(synth_120bpm_kick_loop_clip())
+
+    // Voice 1 (unplaced): looping 120 BPM kick pulse starting after 0.12 s silence
+    let v_kick = sound.Voice.new(1u64, .Music)
+    v_kick.gain = sound.Param.new(0.85f32)
+    let s_kick = sound.Source.new(sound.Origin.Recorded { clip: 0u64 }, 5760u64)
+    s_kick.looping = true
+    s_kick.level = 1.0f32
+    v_kick.sources.push(move s_kick)
+    m.start(move v_kick)
+
+    // Voice 2 (3D placed): spatialized 440 Hz sine tone routed through `HrtfSpatializer`
+    let v_tone = sound.Voice.at_direction(2u64, .Effects, tone_dir, 18000.0f32)
+    v_tone.gain = sound.Param.new(tone_gain)
+    let s_tone = sound.Source.new(sound.Origin.Tone { wave: .Sine }, 0u64)
+    s_tone.hz = [440.0f32, 440.0f32]
+    s_tone.level = 1.0f32
+    v_tone.sources.push(move s_tone)
+    m.start(move v_tone)
+
+    m
+}
+
+test "w14b_live_sound_mixer_streams_to_synesthesia_120bpm_and_sofa_hrtf_with_dormant_parity" {
+    assert audio_world_methods().len() == 18u64
+
+    // 1. Live 48 kHz `sound.Mixer` playing 120 BPM kick + left-placed (+90 deg) 440 Hz tone
+    //    feeds `SynesthesiaAnalyzer` (AudioPcmTap) AND `SofaHrtfConvolver` (HrtfSpatializer)
+    //    simultaneously for 9 seconds with ZERO steady-state heap allocations!
+    let m_live = make_live_kick_and_spatial_tone_mixer([-1.0f32, 0.0f32, 0.0f32], 0.22f32)
+    let cfg = SynesthesiaConfig.default_48k()
+    cfg.fft_size = 1024u64
+    cfg.window = .Hann
+    cfg.overlap = .Overlap50
+    let syn = SynesthesiaAnalyzer.new(cfg) catch { _ => { assert false; return } }
+    let kemar = SofaHrtfDataset.kemar_reference()
+    let hrtf = SofaHrtfConvolver.with_dataset(kemar.clone_dataset())
+    assert pe_plugin.AudioPcmTap.is_active(syn)
+    assert pe_plugin.HrtfSpatializer.is_active(hrtf)
+
+    let part_buf = Vec.filled<f32>(sound.PART * 2u64, 0.0f32)
+    // Prime 2 blocks (initializes room & convolver direction), then assert 0 allocs over 9 s!
+    m_live.mix_with_extensions(mut part_buf.view_of_mut(), 2u64, mut syn, mut hrtf)
+    m_live.mix_with_extensions(mut part_buf.view_of_mut(), 2u64, mut syn, mut hrtf)
+
+    let alloc0 = std.perf.heap_allocs()
+    let total_blocks = (9u64 * 48000u64) / sound.PART
+    let energy_l = 0.0
+    let energy_r = 0.0
+    for _ in 0u64..total_blocks {
+        m_live.mix_with_extensions(mut part_buf.view_of_mut(), 2u64, mut syn, mut hrtf)
+        for f in 0u64..sound.PART {
+            let l = part_buf[2u64 * f]
+            let r = part_buf[2u64 * f + 1u64]
+            assert std.f32.is_finite(l) && std.f32.is_finite(r)
+            energy_l += (l * l).to_f64()
+            energy_r += (r * r).to_f64()
+        }
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+
+    // Synesthesia MUST lock 120.0 BPM ± 1.5 BPM straight from live `sound.Mixer` output!
+    let fr = syn.latest_frame()
+    assert fr.frame_index > 700u64
+    assert std.f32.abs(fr.beat.bpm - 120.0f32) <= 1.5f32
+    assert fr.beat.confidence > 0.5f32
+    assert fr.beat.onset_count >= 14u64
+    // And because the 440 Hz tone is placed LEFT (+90 deg), total left ear energy exceeds right!
+    assert energy_l > energy_r * 1.03
+
+    // 2. Verify pure SOFA HRTF binaural ILD AND ITD separation directly through `sound.Mixer`:
+    //    (a) 440 Hz spatialized tone LEFT (-X -> +90 deg) vs RIGHT (+X -> -90 deg) shows clear ILD!
+    let run_spatial_tone_energy = |dir: [f32; 3]| -> (f64, f64) {
+        let m = sound.Mixer.new(RATE_F64, 0.0f32)
+        m.exact = true
+        m.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+        let v = sound.Voice.at_direction(1u64, .Effects, dir, 18000.0f32)
+        v.gain = sound.Param.new(0.8f32)
+        let s = sound.Source.new(sound.Origin.Tone { wave: .Sine }, 0u64)
+        s.hz = [440.0f32, 440.0f32]
+        s.level = 1.0f32
+        v.sources.push(move s)
+        m.start(move v)
+        let conv = SofaHrtfConvolver.with_dataset(kemar.clone_dataset())
+        let no_tap = pe_plugin.NoAudioTap {}
+        let out = Vec.filled<f32>(2048u64 * 2u64, 0.0f32)
+        m.mix_with_extensions(mut out.view_of_mut(), 2u64, mut no_tap, mut conv)
+        let el = 0.0
+        let er = 0.0
+        for i in 256u64..2048u64 {
+            let l = out[2u64 * i]
+            let r = out[2u64 * i + 1u64]
+            el += (l * l).to_f64()
+            er += (r * r).to_f64()
+        }
+        (el, er)
+    }
+    let (left_src_l, left_src_r) = run_spatial_tone_energy([-1.0f32, 0.0f32, 0.0f32])
+    let (right_src_l, right_src_r) = run_spatial_tone_energy([1.0f32, 0.0f32, 0.0f32])
+    assert left_src_l > left_src_r * 1.5
+    assert right_src_r > right_src_l * 1.5
+    // Symmetric KEMAR HRTF: left-source L energy matches right-source R energy closely!
+    assert std.f64.abs(left_src_l - right_src_r) / left_src_l < 0.02
+
+    //    (b) Crisp impulse clip through `sound.Mixer` + `SofaHrtfConvolver` proves real binaural ITD!
+    let run_spatial_impulse_peaks = |dir: [f32; 3]| -> (u64, u64) {
+        let m = sound.Mixer.new(RATE_F64, 0.0f32)
+        m.exact = true
+        m.turn(.Master, 0u64, sound.Turn.Set { level: 1.0f32 })
+        let imp = Vec.filled<f32>(256u64, 0.0f32)
+        imp[16u64] = 1.0f32
+        m.clips.push(sound.Clip { channels: 1u64, rate: RATE_F64, frames: 256u64, data: move imp })
+        let v = sound.Voice.at_direction(1u64, .Effects, dir, 20000.0f32)
+        v.gain = sound.Param.new(1.0f32)
+        let s = sound.Source.new(sound.Origin.Recorded { clip: 0u64 }, 0u64)
+        s.level = 1.0f32
+        v.sources.push(move s)
+        m.start(move v)
+        let conv = SofaHrtfConvolver.with_dataset(kemar.clone_dataset())
+        let no_tap = pe_plugin.NoAudioTap {}
+        let out = Vec.filled<f32>(512u64 * 2u64, 0.0f32)
+        m.mix_with_extensions(mut out.view_of_mut(), 2u64, mut no_tap, mut conv)
+        let pk_l: u64 = 0u64
+        let pk_r: u64 = 0u64
+        let mv_l: f32 = 0.0f32
+        let mv_r: f32 = 0.0f32
+        for i in 0u64..512u64 {
+            let al = std.f32.abs(out[2u64 * i])
+            let ar = std.f32.abs(out[2u64 * i + 1u64])
+            if al > mv_l { mv_l = al; pk_l = i }
+            if ar > mv_r { mv_r = ar; pk_r = i }
+        }
+        (pk_l, pk_r)
+    }
+    let (imp_l_left, imp_r_left) = run_spatial_impulse_peaks([-1.0f32, 0.0f32, 0.0f32])
+    let (imp_l_right, imp_r_right) = run_spatial_impulse_peaks([1.0f32, 0.0f32, 0.0f32])
+    // Left source (+90 deg): left ear arrives 20..40 samples earlier (~0.65 ms ITD at 48 kHz)!
+    assert imp_r_left > imp_l_left + 18u64 && imp_r_left < imp_l_left + 45u64
+    // Right source (-90 deg): right ear arrives 20..40 samples earlier (exact mirror)!
+    assert imp_l_right > imp_r_right + 18u64 && imp_l_right < imp_r_right + 45u64
+
+    // 3. Bit-exact parity between `NoAudioTap`/`NoHrtfSpatializer` and default `sound.Mixer.render`!
+    let m_def = make_live_kick_and_spatial_tone_mixer([-1.0f32, 0.0f32, 0.0f32], 0.25f32)
+    let m_dorm = make_live_kick_and_spatial_tone_mixer([-1.0f32, 0.0f32, 0.0f32], 0.25f32)
+    let out_def = Vec.filled<f32>(2048u64 * 2u64, 0.0f32)
+    let out_dorm = Vec.filled<f32>(2048u64 * 2u64, 0.0f32)
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_hrtf = pe_plugin.NoHrtfSpatializer {}
+    m_def.render(mut out_def.view_of_mut(), 2u64)
+    m_dorm.mix_with_extensions(mut out_dorm.view_of_mut(), 2u64, mut no_tap, mut no_hrtf)
+    for i in 0u64..(2048u64 * 2u64) {
+        assert std.f32.to_bits(out_def[i]) == std.f32.to_bits(out_dorm[i])
+    }
+
+    // 4. Dormant `AudioState` (`synesthesia == .None`) and detached `SofaHrtfConvolver` are O(1) inactive!
+    let dormant_audio = AudioState.default()
+    assert !pe_plugin.AudioPcmTap.is_active(dormant_audio)
+    assert dormant_audio.create_sofa_convolver() is .None
+    let detached = SofaHrtfConvolver.new(128u64)
+    assert !pe_plugin.HrtfSpatializer.is_active(detached)
+}

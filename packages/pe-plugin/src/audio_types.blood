@@ -233,3 +233,95 @@ pub fn RayAcousticsResult.clone_result(res: RayAcousticsResult) -> RayAcousticsR
 pub struct DspLibraryProvider {
     pub lookup: fn(str) -> Option<std.json.Value>
 }
+
+/// Narrow, domain-agnostic post-mix stereo PCM tap seam (e.g. `pe_audio.SynesthesiaAnalyzer`).
+///
+/// Core `packages/sound` depends ONLY on this narrow trait (never on `plugins/audio`).
+/// Implementations MUST return `false` in O(1) from `is_active` when dormant and perform
+/// ZERO heap allocations inside `on_mixed_stereo`.
+pub trait AudioPcmTap {
+    /// Returns true only when this tap wants mixed stereo PCM blocks (O(1) when dormant).
+    fn is_active(t: Self) -> bool
+
+    /// Receives one mixed post-master stereo block (`left.len() == right.len()`) at `sample_rate_hz`.
+    /// Must perform ZERO heap allocations in steady state.
+    fn on_mixed_stereo(mut t: Self, left: [f32], right: [f32], sample_rate_hz: u32)
+}
+
+/// Zero-sized dormant `AudioPcmTap` (`0 B`, 0 heap allocations, O(1) compile-time no-op).
+@derive(Copy, Eq, Show)
+pub struct NoAudioTap {}
+
+impl AudioPcmTap for NoAudioTap {
+    fn is_active(_t: NoAudioTap) -> bool { false }
+
+    fn on_mixed_stereo(mut _t: NoAudioTap, _left: [f32], _right: [f32], _sample_rate_hz: u32) {}
+}
+
+/// Narrow, domain-agnostic per-voice binaural HRTF spatializer seam (e.g. `pe_audio.SofaHrtfConvolver`).
+///
+/// Uses AES69 SOFA listener-relative spherical coordinates:
+/// - `azimuth_deg`: `0°` = front, `+90°` = left, `-90°` = right, `±180°` = rear
+/// - `elevation_deg`: `0°` = horizon, `+90°` = directly above, `-90°` = directly below
+/// - `distance_m`: positive source distance in metres
+///
+/// Implementations MUST return `false` in O(1) from `is_active` when dormant and perform
+/// ZERO heap allocations inside `render_spatial_voice`. Returns `true` when `left_out`/`right_out`
+/// were rendered by the spatializer, or `false` to fall back to the mixer's built-in panner.
+pub trait HrtfSpatializer {
+    /// Returns true only when this spatializer is enabled and ready to render voices (O(1)).
+    fn is_active(s: Self) -> bool
+
+    /// Spatializes `mono_in` into stereo binaural output slices `left_out` and `right_out`
+    /// with ZERO heap allocations. Returns `true` if handled.
+    fn render_spatial_voice(
+        mut s: Self,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        mono_in: [f32],
+        mut left_out: [f32],
+        mut right_out: [f32],
+    ) -> bool
+}
+
+/// Zero-sized dormant `HrtfSpatializer` (`0 B`, 0 heap allocations, O(1) compile-time no-op).
+@derive(Copy, Eq, Show)
+pub struct NoHrtfSpatializer {}
+
+impl HrtfSpatializer for NoHrtfSpatializer {
+    fn is_active(_s: NoHrtfSpatializer) -> bool { false }
+
+    fn render_spatial_voice(
+        mut _s: NoHrtfSpatializer,
+        _azimuth_deg: f32,
+        _elevation_deg: f32,
+        _distance_m: f32,
+        _mono_in: [f32],
+        mut _left_out: [f32],
+        mut _right_out: [f32],
+    ) -> bool {
+        false
+    }
+}
+
+test "audio_types_dormant_tap_and_hrtf_spatializer_are_o1_zero_alloc" {
+    let tap = NoAudioTap {}
+    let spatial = NoHrtfSpatializer {}
+    let mono: [f32; 4] = [0.5f32, -0.25f32, 0.125f32, 0.0f32]
+    let left: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    let alloc0 = std.perf.heap_allocs()
+    assert !AudioPcmTap.is_active(tap)
+    AudioPcmTap.on_mixed_stereo(mut tap, left, right, 48000u32)
+    assert !HrtfSpatializer.is_active(spatial)
+    let handled = HrtfSpatializer.render_spatial_voice(
+        mut spatial, 90.0f32, 0.0f32, 1.5f32, mono, mut left, mut right,
+    )
+    let alloc1 = std.perf.heap_allocs()
+
+    assert !handled
+    assert alloc1 == alloc0
+    assert left[0u64] == 0.0f32 && right[0u64] == 0.0f32
+}

@@ -644,6 +644,9 @@ pub fn AnimationState.animation_world(
     mut poses: pe_codec.SortedMap<AnimPresentation>,
 ) fails { AnimError } {
     s.animation_api<AnimTerrain, AnimPhysics, pe_codec.SortedMap<AnimPresentation>>(tick, dt, seed, physics, terrain, poses)?
+    if s.w14 is .Some(_) {
+        w14_sync_motion_warp_presentation(s.w14, mut poses)
+    }
     s.step_ue6_runtime(tick)
     if s.config.write_presentation {
         bindings_sync_presentation(s.rigs, s.postures, s.dialogues, mut poses)
@@ -1271,7 +1274,7 @@ pub fn AnimationState.step_w14_runtime_api<T, P: AnimPhysicsApi<T>, S: AnimPoses
         let wc = move wc_in
         if wc.view().has_enabled_work() {
             let own = wc.edit()
-            own[0u64].step_api<T, P, S>(tick, dt, physics, terrain, poses, mut s.pose_cache)
+            own[0u64].step_chained_api<T, P, S>(tick, dt, s.postures, physics, terrain, poses, mut s.pose_cache)
         }
         s.w14 = .Some(move wc)
     }
@@ -2670,6 +2673,82 @@ pub fn AnimationState.script_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesAp
             }
             if !c.bone_rotations.is_empty() {
                 s.set_ml_deformer_bone_rotations(entity, move c.bone_rotations)
+            }
+            return "{\"accepted\":true}"
+        }
+        if short_c == "MotionWarp" || short_c == "motionWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "MotionWarp.detach")? {
+                let _ = s.detach_motion_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<MotionWarpTrack> = match s.w14 {
+                .Some(wc) => match wc.view().motion_warps.get_view(entity) {
+                    .Some(tr) => .Some(tr.clone_track())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let tr = match move existing {
+                .Some(t) => move t
+                .None => {
+                    let ap = match actor_pose_api<T, P, S>(entity, physics, poses) {
+                        .Some(p) => p
+                        .None => ActorPose.identity()
+                    }
+                    MotionWarpTrack.new(ap.translation.to_array(), ap.rotation.to_array(), 1.0f32)
+                }
+            }
+            tr.apply_json_patch(patch)?
+            s.attach_motion_warp(entity, move tr)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "PoseWarp" || short_c == "poseWarp" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "PoseWarp.detach")? {
+                let _ = s.detach_pose_warp(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<PoseWarpActorState> = match s.w14 {
+                .Some(wc) => match wc.view().pose_warps.get_view(entity) {
+                    .Some(pw) => .Some(pw.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let pw = match move existing {
+                .Some(p) => move p
+                .None => {
+                    let p = PoseWarpActorState.humanoid_22()
+                    p.apply_to_pose_cache = true
+                    move p
+                }
+            }
+            pw.apply_json_patch(patch)?
+            s.attach_pose_warp(entity, move pw)
+            return "{\"accepted\":true}"
+        }
+        if short_c == "ControlRig" || short_c == "controlRig" {
+            if json_get_some(patch, "detach") is .Some(dv) && json_parse_bool(dv, "ControlRig.detach")? {
+                let _ = s.detach_control_rig(entity)
+                return "{\"accepted\":true}"
+            }
+            let existing: Option<ActorControlRigState> = match s.w14 {
+                .Some(wc) => match wc.view().control_rigs.get_view(entity) {
+                    .Some(cr) => .Some(cr.clone_actor())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let cr = match move existing {
+                .Some(c) => move c
+                .None => ActorControlRigState.new(ControlRigGraph.new("control_rig", RigHierarchy.humanoid_22()), true)
+            }
+            cr.apply_json_patch(patch)?
+            s.ensure_w14_runtime()
+            if std.mem.replace(mut s.w14, Option<std.Cow<W14AnimationRuntime>>.None) is .Some(wc_in) {
+                let wc = move wc_in
+                let own = wc.edit()
+                let _ = own[0u64].control_rigs.insert(entity.clone(), move cr)
+                s.w14 = .Some(move wc)
             }
             return "{\"accepted\":true}"
         }

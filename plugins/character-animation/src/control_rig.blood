@@ -1476,7 +1476,234 @@ pub fn ActorControlRigState.clone_actor(a: ActorControlRigState) -> ActorControl
 
 pub fn ActorControlRigState.to_json_str(a: ActorControlRigState) -> str {
     let gv: view ControlRigGraph = a.graph.view()
-    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"graph\":${json_esc(gv.name)},\"nodes\":${gv.nodes.len()},\"bones\":${gv.hierarchy.parents.len()},\"lastPbikMaxError\":${json_fmt_f32(a.state.last_pbik_max_error)},\"lastPbikPinError\":${json_fmt_f32(a.state.last_pbik_pin_error)},\"lastTick\":${a.state.last_tick}}"
+    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"applyToPoseCache\":${if a.apply_to_pose_cache { "true" } else { "false" }},\"graph\":${json_esc(gv.name)},\"nodes\":${gv.nodes.len()},\"bones\":${gv.hierarchy.parents.len()},\"lastPbikMaxError\":${json_fmt_f32(a.state.last_pbik_max_error)},\"lastPbikPinError\":${json_fmt_f32(a.state.last_pbik_pin_error)},\"lastTick\":${a.state.last_tick}}"
+}
+
+priv fn parse_pbik_effector_json(v: std.json.Value) -> PbikEffector fails { AnimError } {
+    let bone = match json_get_some(v, "bone") {
+        .Some(bv) => json_parse_u32(bv, "ControlRig.pbik.effector.bone")?
+        .None => fail anim_err("ControlRig PBIK effector requires bone index")
+    }
+    let pos = match json_get_some(v, "targetPos") {
+        .Some(pv) => json_parse_v3(pv, "ControlRig.pbik.effector.targetPos")?
+        .None => match json_get_some(v, "pos") {
+            .Some(pv) => json_parse_v3(pv, "ControlRig.pbik.effector.pos")?
+            .None => ZERO_V3
+        }
+    }
+    let is_root_pin = match json_get_some(v, "isRootPin") {
+        .Some(rv) => json_parse_bool(rv, "ControlRig.pbik.effector.isRootPin")?
+        .None => false
+    }
+    let ef = if is_root_pin {
+        PbikEffector.pin(bone, pos)
+    } else {
+        PbikEffector.reach(bone, pos, 1.0f32, false)
+    }
+    if json_get_some(v, "targetRot") is .Some(rv) {
+        ef.target_rot = qnorm(json_parse_v4(rv, "ControlRig.pbik.effector.targetRot")?)
+    }
+    if json_get_some(v, "positionAlpha") is .Some(pv) {
+        ef.position_alpha = saturate(json_parse_f32(pv, "ControlRig.pbik.effector.positionAlpha")?)
+    }
+    if json_get_some(v, "rotationAlpha") is .Some(rv) {
+        ef.rotation_alpha = saturate(json_parse_f32(rv, "ControlRig.pbik.effector.rotationAlpha")?)
+    }
+    if json_get_some(v, "strengthAlpha") is .Some(sv) {
+        ef.strength_alpha = saturate(json_parse_f32(sv, "ControlRig.pbik.effector.strengthAlpha")?)
+    }
+    if json_get_some(v, "pullChainAlpha") is .Some(pv) {
+        ef.pull_chain_alpha = saturate(json_parse_f32(pv, "ControlRig.pbik.effector.pullChainAlpha")?)
+    }
+    if json_get_some(v, "pinRotation") is .Some(pv) {
+        ef.pin_rotation = json_parse_bool(pv, "ControlRig.pbik.effector.pinRotation")?
+    }
+    ef
+}
+
+priv fn parse_control_rig_node_json(v: std.json.Value) -> ControlRigNode fails { AnimError } {
+    let kind = match json_get_some(v, "type") {
+        .Some(kv) => json_parse_str(kv, "ControlRig.node.type")?
+        .None => fail anim_err("ControlRig node requires 'type'")
+    }
+    if kind == "twoBoneIk" || kind == "TwoBoneIk" {
+        let root_bone = json_parse_u32(json_get_some(v, "rootBone") ?? fail anim_err("twoBoneIk requires rootBone"), "twoBoneIk.rootBone")?
+        let mid_bone = json_parse_u32(json_get_some(v, "midBone") ?? fail anim_err("twoBoneIk requires midBone"), "twoBoneIk.midBone")?
+        let end_bone = json_parse_u32(json_get_some(v, "endBone") ?? fail anim_err("twoBoneIk requires endBone"), "twoBoneIk.endBone")?
+        let target_pos = match json_get_some(v, "targetPos") {
+            .Some(pv) => json_parse_v3(pv, "twoBoneIk.targetPos")?
+            .None => ZERO_V3
+        }
+        let target_rot = match json_get_some(v, "targetRot") {
+            .Some(rv) => qnorm(json_parse_v4(rv, "twoBoneIk.targetRot")?)
+            .None => IDENTITY
+        }
+        let pole_vector = match json_get_some(v, "poleVector") {
+            .Some(pv) => json_parse_v3(pv, "twoBoneIk.poleVector")?
+            .None => FORWARD
+        }
+        let use_pole_world_pos = match json_get_some(v, "usePoleWorldPos") {
+            .Some(bv) => json_parse_bool(bv, "twoBoneIk.usePoleWorldPos")?
+            .None => false
+        }
+        let weight = match json_get_some(v, "weight") {
+            .Some(wv) => saturate(json_parse_f32(wv, "twoBoneIk.weight")?)
+            .None => 1.0f32
+        }
+        let rot_weight = match json_get_some(v, "rotWeight") {
+            .Some(wv) => saturate(json_parse_f32(wv, "twoBoneIk.rotWeight")?)
+            .None => 0.0f32
+        }
+        let allow_stretch = match json_get_some(v, "allowStretch") {
+            .Some(bv) => json_parse_bool(bv, "twoBoneIk.allowStretch")?
+            .None => false
+        }
+        let max_stretch = match json_get_some(v, "maxStretch") {
+            .Some(sv) => pe_math.f32_max(json_parse_f32(sv, "twoBoneIk.maxStretch")?, 1.0f32)
+            .None => 1.0f32
+        }
+        return .TwoBoneIk {
+            node: TwoBoneIkNode {
+                root_bone, mid_bone, end_bone, target_pos, target_rot, pole_vector,
+                use_pole_world_pos, weight, rot_weight, allow_stretch, max_stretch,
+            }
+        }
+    }
+    if kind == "aimConstraint" || kind == "AimConstraint" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("aimConstraint requires bone"), "aimConstraint.bone")?
+        let aim_axis = match json_get_some(v, "aimAxis") { .Some(av) => json_parse_v3(av, "aimConstraint.aimAxis")?, .None => FORWARD }
+        let up_axis = match json_get_some(v, "upAxis") { .Some(uv) => json_parse_v3(uv, "aimConstraint.upAxis")?, .None => UP }
+        let target_pos = match json_get_some(v, "targetPos") { .Some(pv) => json_parse_v3(pv, "aimConstraint.targetPos")?, .None => FORWARD }
+        let world_up = match json_get_some(v, "worldUp") { .Some(uv) => json_parse_v3(uv, "aimConstraint.worldUp")?, .None => UP }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "aimConstraint.weight")?), .None => 1.0f32 }
+        let max_angle_rad = match json_get_some(v, "maxAngleRad") { .Some(mv) => json_parse_f32(mv, "aimConstraint.maxAngleRad")?, .None => PI_F32 }
+        return .AimConstraint {
+            node: AimConstraintNode { bone, aim_axis, up_axis, target_pos, world_up, weight, max_angle_rad }
+        }
+    }
+    if kind == "lookAt" || kind == "LookAt" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("lookAt requires bone"), "lookAt.bone")?
+        let forward_axis = match json_get_some(v, "forwardAxis") { .Some(av) => json_parse_v3(av, "lookAt.forwardAxis")?, .None => FORWARD }
+        let up_axis = match json_get_some(v, "upAxis") { .Some(uv) => json_parse_v3(uv, "lookAt.upAxis")?, .None => UP }
+        let target_pos = match json_get_some(v, "targetPos") { .Some(pv) => json_parse_v3(pv, "lookAt.targetPos")?, .None => FORWARD }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "lookAt.weight")?), .None => 1.0f32 }
+        let max_yaw_rad = match json_get_some(v, "maxYawRad") { .Some(mv) => json_parse_f32(mv, "lookAt.maxYawRad")?, .None => 1.2f32 }
+        let max_pitch_rad = match json_get_some(v, "maxPitchRad") { .Some(mv) => json_parse_f32(mv, "lookAt.maxPitchRad")?, .None => 0.75f32 }
+        let clamp_cone_rad = match json_get_some(v, "clampConeRad") { .Some(mv) => json_parse_f32(mv, "lookAt.clampConeRad")?, .None => 0.0f32 }
+        return .LookAt {
+            node: LookAtNode { bone, forward_axis, up_axis, target_pos, weight, max_yaw_rad, max_pitch_rad, clamp_cone_rad }
+        }
+    }
+    if kind == "springBone" || kind == "SpringBone" {
+        let bone = json_parse_u32(json_get_some(v, "bone") ?? fail anim_err("springBone requires bone"), "springBone.bone")?
+        let stiffness = match json_get_some(v, "stiffness") { .Some(sv) => json_parse_f32(sv, "springBone.stiffness")?, .None => 120.0f32 }
+        let damping = match json_get_some(v, "damping") { .Some(dv) => json_parse_f32(dv, "springBone.damping")?, .None => 8.0f32 }
+        let gravity = match json_get_some(v, "gravity") { .Some(gv) => json_parse_v3(gv, "springBone.gravity")?, .None => [0.0f32, -9.81f32, 0.0f32] }
+        let wind = match json_get_some(v, "wind") { .Some(wv) => json_parse_v3(wv, "springBone.wind")?, .None => ZERO_V3 }
+        let max_displacement = match json_get_some(v, "maxDisplacement") { .Some(mv) => json_parse_f32(mv, "springBone.maxDisplacement")?, .None => 0.25f32 }
+        let limit_cone_rad = match json_get_some(v, "limitConeRad") { .Some(lv) => json_parse_f32(lv, "springBone.limitConeRad")?, .None => 0.7f32 }
+        let weight = match json_get_some(v, "weight") { .Some(wv) => saturate(json_parse_f32(wv, "springBone.weight")?), .None => 1.0f32 }
+        let state_slot = match json_get_some(v, "stateSlot") { .Some(sv) => json_parse_u32(sv, "springBone.stateSlot")?, .None => 0u32 }
+        return .SpringBone {
+            node: SpringBoneNode { bone, stiffness, damping, gravity, wind, max_displacement, limit_cone_rad, weight, state_slot }
+        }
+    }
+    if kind == "fullBodyPbik" || kind == "FullBodyPbik" || kind == "pbik" {
+        let root_bone = match json_get_some(v, "rootBone") { .Some(rv) => json_parse_u32(rv, "pbik.rootBone")?, .None => 0u32 }
+        let iterations = match json_get_some(v, "iterations") { .Some(iv) => json_parse_u32(iv, "pbik.iterations")?, .None => 24u32 }
+        let pb = FullBodyPbikNode.new(root_bone, iterations)
+        if json_get_some(v, "allowRootTranslation") is .Some(av) { pb.allow_root_translation = json_parse_bool(av, "pbik.allowRootTranslation")? }
+        if json_get_some(v, "allowRootRotation") is .Some(av) { pb.allow_root_rotation = json_parse_bool(av, "pbik.allowRootRotation")? }
+        if json_get_some(v, "rootPullStiffness") is .Some(sv) { pb.root_pull_stiffness = saturate(json_parse_f32(sv, "pbik.rootPullStiffness")?) }
+        if json_get_some(v, "weight") is .Some(wv) { pb.weight = saturate(json_parse_f32(wv, "pbik.weight")?) }
+        if json_get_some(v, "effectors") is .Some(ev) {
+            let .List { items } = ev else { fail anim_err("pbik.effectors must be a list") }
+            for i in 0u64..items.len() {
+                pb.effectors.push(parse_pbik_effector_json(items[i])?)
+            }
+        }
+        return .FullBodyPbik { node: move pb }
+    }
+    fail anim_err("unknown ControlRig node type '${kind}'")
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into an `ActorControlRigState`.
+pub fn ActorControlRigState.apply_json_patch(mut cr: ActorControlRigState, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("ControlRig patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        cr.enabled = json_parse_bool(v, "ControlRig.enabled")?
+    }
+    if json_get_some(patch, "applyToPoseCache") is .Some(v) {
+        cr.apply_to_pose_cache = json_parse_bool(v, "ControlRig.applyToPoseCache")?
+    }
+    let has_graph_edits = json_get_some(patch, "name").is_some()
+        || json_get_some(patch, "graph").is_some()
+        || json_get_some(patch, "clearNodes").is_some()
+        || json_get_some(patch, "nodes").is_some()
+        || json_get_some(patch, "pbikEffectors").is_some()
+    if has_graph_edits {
+        let g_ed = cr.graph.edit()
+        if json_get_some(patch, "name") is .Some(nv) {
+            g_ed[0u64].name = json_parse_str(nv, "ControlRig.name")?
+        } else if json_get_some(patch, "graph") is .Some(nv) {
+            g_ed[0u64].name = json_parse_str(nv, "ControlRig.graph")?
+        }
+        if json_get_some(patch, "clearNodes") is .Some(cv) {
+            if json_parse_bool(cv, "ControlRig.clearNodes")? {
+                g_ed[0u64].nodes.clear()
+            }
+        }
+        if json_get_some(patch, "nodes") is .Some(nsv) {
+            let .List { items } = nsv else { fail anim_err("ControlRig.nodes must be a list") }
+            g_ed[0u64].nodes.clear()
+            for i in 0u64..items.len() {
+                g_ed[0u64].add_node(parse_control_rig_node_json(items[i])?)
+            }
+        }
+        if json_get_some(patch, "pbikEffectors") is .Some(ev) {
+            let .List { items } = ev else { fail anim_err("ControlRig.pbikEffectors must be a list") }
+            let effs = Vec.with_capacity<PbikEffector>(items.len())
+            for i in 0u64..items.len() {
+                effs.push(parse_pbik_effector_json(items[i])?)
+            }
+            let pbik_idx: Option<u64> = .None
+            for ni in 0u64..g_ed[0u64].nodes.len() {
+                if g_ed[0u64].nodes[ni] is .FullBodyPbik { .. } {
+                    pbik_idx = .Some(ni)
+                    break
+                }
+            }
+            match pbik_idx {
+                .Some(ni) => {
+                    if g_ed[0u64].nodes[ni] is .FullBodyPbik { node } {
+                        let nb = node.clone_node()
+                        nb.effectors = move effs
+                        g_ed[0u64].nodes[ni] = .FullBodyPbik { node: move nb }
+                    }
+                }
+                .None => {
+                    let pb = FullBodyPbikNode.new(0u32, 24u32)
+                    pb.effectors = move effs
+                    g_ed[0u64].add_node(.FullBodyPbik { node: move pb })
+                }
+            }
+        }
+        // Resize spring state slots if needed without resetting existing pose
+        let slots = 0u64
+        for ni in 0u64..g_ed[0u64].nodes.len() {
+            if g_ed[0u64].nodes[ni] is .SpringBone { node } {
+                let s = node.state_slot.to_u64() + 1u64
+                if s > slots { slots = s }
+            }
+        }
+        while cr.state.spring_pos.len() < slots {
+            cr.state.spring_pos.push(ZERO_V3)
+            cr.state.spring_vel.push(ZERO_V3)
+            cr.state.spring_initialized.push(false)
+        }
+    }
 }
 
 // ============================================================================
@@ -1538,12 +1765,110 @@ pub fn W14AnimationRuntime.shift_frame(mut rt: W14AnimationRuntime, delta: [f32;
     }
 }
 
-/// Deterministic per-tick step for opted-in W14 actors ONLY (O(N_opted), never touches unopted actors!).
+/// Extracts a live animated component-space `RigPose` for `aid` when the actor has an active
+/// `PostureComponent` in `postures` or a freshly published tick pose in `pose_cache`.
+/// Returns `.None` when no live animated pose exists so callers cleanly fall back to `base_pose`.
 @deterministic
-pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+priv fn extract_live_rig_pose(
+    aid: str,
+    h: view RigHierarchy,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    extract_root: ActorPose,
+    tick: u32,
+    fallback_rot_source: view RigPose,
+) -> Option<RigPose> {
+    let n = h.parents.len()
+    if n == 0u64 { return .None }
+
+    // Priority 1: Live `PostureComponent` (directly in component space -> zero matrix conversion loss)
+    if postures.get_view(aid) is .Some(posture) {
+        if posture.achieved.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.achieved[j]))
+                let r = if j < posture.orientation.len() {
+                    qnorm(posture.orientation[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+        if posture.base.len() >= n {
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                gpos.push(xyz(posture.base[j]))
+                let r = if j < posture.basis.len() {
+                    qnorm(posture.basis[j])
+                } else if j < fallback_rot_source.global_rot.len() {
+                    qnorm(fallback_rot_source.global_rot[j])
+                } else {
+                    IDENTITY
+                }
+                grot.push(r)
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    // Priority 2: Upstream live animated `pose_cache` published on THIS `tick` (e.g. retargeter or clip evaluator)
+    if pose_cache.get_view(aid) is .Some(cache) {
+        if cache.tick == tick && cache.current.len() >= n {
+            let inv_root_q = qinv(extract_root.rotation.to_array())
+            let gpos = Vec.with_capacity<[f32; 3]>(n)
+            let grot = Vec.with_capacity<[f32; 4]>(n)
+            for j in 0u64..n {
+                let m = cache.current[j]
+                let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+                let wr = quat_from_mat4(m)
+                gpos.push(extract_root.local_point(wp))
+                grot.push(qnorm(qmul(inv_root_q, wr)))
+            }
+            return .Some(RigPose.from_global_transforms(h.parents.view_of(), gpos.view_of(), grot.view_of()))
+        }
+    }
+
+    .None
+}
+
+/// Re-roots world-space joint matrices from `old_root` onto `new_root` (MotionWarp root writeback).
+@deterministic
+priv fn reroot_joint_matrices(
+    old_mats: [pe_math.Mat4],
+    old_root: ActorPose,
+    new_root: ActorPose,
+) -> Vec<pe_math.Mat4> {
+    let inv_old_q = qinv(old_root.rotation.to_array())
+    let out = Vec.with_capacity<pe_math.Mat4>(old_mats.len())
+    for j in 0u64..old_mats.len() {
+        let m = old_mats[j]
+        let wp: [f32; 3] = [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+        let wr = quat_from_mat4(m)
+        let cp = old_root.local_point(wp)
+        let cr = qnorm(qmul(inv_old_q, wr))
+        out.push(new_root.joint_world_matrix(cp, cr))
+    }
+    out
+}
+
+/// Deterministic per-tick chained step for opted-in W14 actors ONLY (O(N_opted), never touches unopted actors!):
+/// 1. `MotionWarpTrack`: computes warped root delta & writes back root transform into `warped_roots` & `pose_cache`.
+/// 2. `PoseWarp`: extracts live animated pose (`postures` / fresh `pose_cache`, fallback `base_pose`),
+///    warps using `warped_root`, and publishes `pose_cache` if no downstream `ControlRig` overrides it.
+/// 3. `ControlRig` / PBIK: chains directly from `PoseWarp.solved_pose` (or live animated pose, fallback `base_pose`),
+///    evaluates graph + PBIK + SpringBone, and writes final world joint matrices at `warped_root` into `pose_cache`.
+@deterministic
+pub fn W14AnimationRuntime.step_chained_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     mut rt: W14AnimationRuntime,
     tick: u32,
     dt: f32,
+    postures: pe_codec.SortedMap<PostureComponent>,
     physics: P,
     terrain: T,
     poses: S,
@@ -1551,33 +1876,109 @@ pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
 ) {
     rt.tick = tick
 
-    // 1. Motion Warping tracks (supports curve-less `FixedWindow` tracks as well as curve-driven tracks)
+    let pre_warp_roots = pe_codec.SortedMap.new<ActorPose>()
+    let warped_roots = pe_codec.SortedMap.new<ActorPose>()
+
+    // 1. Motion Warping tracks -> root-motion writeback into `warped_roots` & `pose_cache`
     let nmw = rt.motion_warps.len()
     for i in 0u64..nmw {
-        rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| {
+        let .Some(aid_v) = rt.motion_warps.key_at(i) else { continue }
+        let aid = aid_v.to_owned()
+        let stepped = rt.motion_warps.with_val_mut(i, |mut tr: MotionWarpTrack| -> bool {
             if tr.enabled && (tr.curve.is_some() || tr.has_fixed_window_target()) {
                 let _ = tr.step_curve_api<T, P, S>(tick, dt, physics, poses)
+                return true
             }
+            false
         })
+        if stepped {
+            if rt.motion_warps.val_at_view(i) is .Some(tr_v) {
+                let old_root = match actor_pose_api<T, P, S>(aid, physics, poses) {
+                    .Some(ap) => ap
+                    .None => ActorPose.from_arrays(tr_v.current_pos, tr_v.current_rot, [1.0f32, 1.0f32, 1.0f32])
+                }
+                let new_root = ActorPose.from_arrays(
+                    tr_v.current_pos,
+                    tr_v.current_rot,
+                    old_root.scale.to_array(),
+                )
+                let _ = pre_warp_roots.insert(aid.clone(), old_root)
+                let _ = warped_roots.insert(aid.clone(), new_root)
+
+                // If neither PoseWarp nor ControlRig will overwrite `pose_cache` for `aid`,
+                // apply root-motion writeback directly onto `pose_cache` now!
+                let downstream_writes_cache = (match rt.pose_warps.get_view(aid) {
+                    .Some(pw) => pw.enabled && pw.apply_to_pose_cache
+                    .None => false
+                }) || (match rt.control_rigs.get_view(aid) {
+                    .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+                    .None => false
+                })
+                if !downstream_writes_cache {
+                    if pose_cache.index_of(aid) is .Some(cidx) {
+                        let rerooted = match pose_cache.val_at_view(cidx) {
+                            .Some(c) => if !c.current.is_empty() {
+                                reroot_joint_matrices(c.current.view_of(), old_root, new_root)
+                            } else {
+                                let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                                single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                                move single
+                            }
+                            .None => Vec.new<pe_math.Mat4>()
+                        }
+                        if !rerooted.is_empty() {
+                            pose_cache.with_val_mut_arg(cidx, move rerooted, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
+                                cache.publish(tick, move m)
+                            })
+                        }
+                    } else {
+                        let single = Vec.with_capacity<pe_math.Mat4>(1u64)
+                        single.push(new_root.joint_world_matrix(ZERO_V3, IDENTITY))
+                        let cache = ActorJointCache.default()
+                        cache.publish(tick, move single)
+                        let _ = pose_cache.insert(move aid, move cache)
+                    }
+                }
+            }
+        }
     }
 
-    // 2. Pose Warping actors (Orientation + Stride + Slope)
+    // 2. Pose Warping actors: `live animated pose -> PoseWarp` (fallback `base_pose`)
     let npw = rt.pose_warps.len()
     for i in 0u64..npw {
         let .Some(aid_v) = rt.pose_warps.key_at(i) else { continue }
         let aid = aid_v.to_owned()
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
         let write_cache = rt.pose_warps.with_val_mut(i, |mut pw: PoseWarpActorState| -> bool {
             if !pw.enabled { return false }
-            pw.step_api<T, P, S>(aid, tick, dt, physics, terrain, poses)
+            let live_in = match extract_live_rig_pose(
+                aid, pw.hierarchy.view(), postures, pose_cache, extract_root, tick, pw.base_pose,
+            ) {
+                .Some(lp) => move lp
+                .None => pw.base_pose.clone_pose()
+            }
+            pw.step_with_pose_and_root_api<T, P, S>(
+                aid, tick, dt, move live_in, effective_root, physics, terrain, poses,
+            )
             pw.apply_to_pose_cache
         })
-        if write_cache {
+        let cr_will_write = match rt.control_rigs.get_view(aid) {
+            .Some(cr) => cr.enabled && cr.apply_to_pose_cache
+            .None => false
+        }
+        if write_cache && !cr_will_write {
             if rt.pose_warps.val_at_view(i) is .Some(pw_v) {
-                let root = match actor_pose_api<T, P, S>(aid, physics, poses) {
-                    .Some(ap) => ap
-                    .None => ActorPose.identity()
-                }
-                let mats = pw_v.solved_pose.to_world_matrices(root)
+                let mats = pw_v.solved_pose.to_world_matrices(effective_root)
                 if pose_cache.index_of(aid) is .Some(cidx) {
                     pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
                         cache.publish(tick, move m)
@@ -1591,15 +1992,50 @@ pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
         }
     }
 
-    // 3. Control Rig / Multi-Effector Full-Body PBIK actors
+    // 3. Control Rig / Multi-Effector Full-Body PBIK actors:
+    //    `PoseWarp.solved_pose -> ControlRig PBIK -> pose_cache` (or `live animated pose`, fallback `base_pose`)
     let ncr = rt.control_rigs.len()
     for i in 0u64..ncr {
         let .Some(aid_v) = rt.control_rigs.key_at(i) else { continue }
         let aid = aid_v.to_owned()
-        let write_cache = rt.control_rigs.with_val_mut(i, |mut cr: ActorControlRigState| -> bool {
+        let effective_root: ActorPose = match warped_roots.get_view(aid) {
+            .Some(wr) => ActorPose { translation: wr.translation, rotation: wr.rotation, scale: wr.scale }
+            .None => match actor_pose_api<T, P, S>(aid, physics, poses) {
+                .Some(ap) => ap
+                .None => ActorPose.identity()
+            }
+        }
+        let extract_root: ActorPose = match pre_warp_roots.get_view(aid) {
+            .Some(pr) => ActorPose { translation: pr.translation, rotation: pr.rotation, scale: pr.scale }
+            .None => effective_root
+        }
+        // Priority 0: direct live handoff from `PoseWarp` solved on this tick!
+        let pw_chained: Option<RigPose> = match rt.pose_warps.get_view(aid) {
+            .Some(pw) => if pw.enabled && pw.last_tick == tick {
+                .Some(pw.solved_pose.clone_pose())
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        let write_cache = rt.control_rigs.with_val_mut_arg(i, move pw_chained, |mut cr: ActorControlRigState, move pw_opt: Option<RigPose>| -> bool {
             if !cr.enabled { return false }
             let g: view ControlRigGraph = cr.graph.view()
-            let work = cr.state.base_pose.clone_pose()
+            let n_bones = g.hierarchy.parents.len()
+            let work = match move pw_opt {
+                .Some(pwp) => if pwp.global_pos.len() == n_bones {
+                    move pwp
+                } else {
+                    match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                        .Some(lp) => move lp
+                        .None => cr.state.base_pose.clone_pose()
+                    }
+                }
+                .None => match extract_live_rig_pose(aid, g.hierarchy, postures, pose_cache, extract_root, tick, cr.state.base_pose) {
+                    .Some(lp) => move lp
+                    .None => cr.state.base_pose.clone_pose()
+                }
+            }
             g.evaluate(mut cr.state, mut work, dt)
             cr.state.solved_pose = move work
             cr.state.last_tick = tick
@@ -1607,11 +2043,7 @@ pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
         })
         if write_cache {
             if rt.control_rigs.val_at_view(i) is .Some(cr_v) {
-                let root = match actor_pose_api<T, P, S>(aid, physics, poses) {
-                    .Some(ap) => ap
-                    .None => ActorPose.identity()
-                }
-                let mats = cr_v.state.solved_pose.to_world_matrices(root)
+                let mats = cr_v.state.solved_pose.to_world_matrices(effective_root)
                 if pose_cache.index_of(aid) is .Some(cidx) {
                     pose_cache.with_val_mut_arg(cidx, move mats, |mut cache: ActorJointCache, move m: Vec<pe_math.Mat4>| {
                         cache.publish(tick, move m)
@@ -1622,6 +2054,68 @@ pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
                     let _ = pose_cache.insert(move aid, move cache)
                 }
             }
+        }
+    }
+}
+
+/// Deterministic per-tick step for opted-in W14 actors without external `postures` map.
+@deterministic
+pub fn W14AnimationRuntime.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut rt: W14AnimationRuntime,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+) {
+    let empty_postures = pe_codec.SortedMap.new<PostureComponent>()
+    rt.step_chained_api<T, P, S>(tick, dt, empty_postures, physics, terrain, poses, mut pose_cache)
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `world.Poses` (`O(1)` & 0 allocs when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_world(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: world.Poses,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        if poses.ref_of(aid) is .Some(who) {
+            let _ = poses.place(who, tr.current_pos, tr.current_rot)
+        }
+    }
+}
+
+/// Writes active `MotionWarpTrack` root transforms back onto `SortedMap<AnimPresentation>` (`O(1)` when dormant!).
+@deterministic
+pub fn w14_sync_motion_warp_presentation(
+    w14: Option<std.Cow<W14AnimationRuntime>>,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) {
+    let .Some(wc) = w14 else { return }
+    let rt: view W14AnimationRuntime = wc.view()
+    let nmw = rt.motion_warps.len()
+    if nmw == 0u64 { return }
+    for i in 0u64..nmw {
+        let .Some(aid) = rt.motion_warps.key_at(i) else { continue }
+        let .Some(tr) = rt.motion_warps.val_at_view(i) else { continue }
+        if !tr.enabled || tr.last_tick == 0u32 { continue }
+        if !(tr.curve.is_some() || tr.has_fixed_window_target()) { continue }
+        let next_pos = tr.current_pos
+        let next_rot = tr.current_rot
+        if poses.index_of(aid) is .Some(pidx) {
+            poses.with_val_mut(pidx, |mut pres: AnimPresentation| {
+                pres.translation = next_pos
+                pres.rotation = next_rot
+            })
         }
     }
 }

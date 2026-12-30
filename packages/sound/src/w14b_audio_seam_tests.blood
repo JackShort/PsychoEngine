@@ -1,0 +1,205 @@
+/// Wave W14B-WIRING-2 core audio seam tests for `packages/sound` (ZERO plugin dependencies!):
+/// - Proves `Mixer.mix_with_extensions` & `Booth.mix_with_extensions` with dormant
+///   `pe_plugin.NoAudioTap` / `pe_plugin.NoHrtfSpatializer` are strictly bit-exact with
+///   default `Mixer.render` / `Booth.mix` and allocate 0 bytes in steady state.
+/// - Proves active `pe_plugin.AudioPcmTap` receives exact post-master/post-limiter 48 kHz
+///   stereo blocks with 0 heap allocations.
+/// - Proves active `pe_plugin.HrtfSpatializer` receives exact AES69 SOFA listener-relative
+///   `(azimuth_deg, elevation_deg, distance_m)` across front/left/right/above & rotated head
+///   bases, routes binaural output cleanly into the bus mix, falls back cleanly when returning
+///   `false`, and allocates 0 bytes in steady state.
+namespace sound
+
+@derive(Copy)
+priv struct RecordingAudioTap {
+    active: bool
+    blocks: u64
+    frames: u64
+    last_rate_hz: u32
+    energy_l: f64
+    energy_r: f64
+    last_l0: f32
+    last_r0: f32
+}
+
+priv fn RecordingAudioTap.new(active: bool) -> RecordingAudioTap {
+    RecordingAudioTap {
+        active, blocks: 0u64, frames: 0u64, last_rate_hz: 0u32,
+        energy_l: 0.0, energy_r: 0.0, last_l0: 0.0f32, last_r0: 0.0f32,
+    }
+}
+
+impl pe_plugin.AudioPcmTap for RecordingAudioTap {
+    fn is_active(t: RecordingAudioTap) -> bool { t.active }
+
+    fn on_mixed_stereo(mut t: RecordingAudioTap, left: [f32], right: [f32], sample_rate_hz: u32) {
+        let n = if left.len() < right.len() { left.len() } else { right.len() }
+        t.blocks += 1u64
+        t.frames += n
+        t.last_rate_hz = sample_rate_hz
+        if n > 0u64 {
+            t.last_l0 = left[0u64]
+            t.last_r0 = right[0u64]
+        }
+        for i in 0u64..n {
+            t.energy_l += (left[i] * left[i]).to_f64()
+            t.energy_r += (right[i] * right[i]).to_f64()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct MockHrtfSpatializer {
+    active: bool
+    handle: bool
+    calls: u64
+    last_azim_deg: f32
+    last_elev_deg: f32
+    last_dist_m: f32
+}
+
+priv fn MockHrtfSpatializer.new(active: bool, handle: bool) -> MockHrtfSpatializer {
+    MockHrtfSpatializer {
+        active, handle, calls: 0u64,
+        last_azim_deg: 0.0f32, last_elev_deg: 0.0f32, last_dist_m: 0.0f32,
+    }
+}
+
+impl pe_plugin.HrtfSpatializer for MockHrtfSpatializer {
+    fn is_active(s: MockHrtfSpatializer) -> bool { s.active }
+
+    fn render_spatial_voice(
+        mut s: MockHrtfSpatializer,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        mono_in: [f32],
+        mut left_out: [f32],
+        mut right_out: [f32],
+    ) -> bool {
+        s.calls += 1u64
+        s.last_azim_deg = azimuth_deg
+        s.last_elev_deg = elevation_deg
+        s.last_dist_m = distance_m
+        if !s.handle { return false }
+        // Simple deterministic ILD encoding: +90 deg (left) -> L=1.0, R=0.2; -90 deg (right) -> L=0.2, R=1.0.
+        let sin_az = pe_math.libm_sin_f32(azimuth_deg * pe_math.PI_F32 / 180.0f32)
+        let gl = 0.6f32 + 0.4f32 * sin_az
+        let gr = 0.6f32 - 0.4f32 * sin_az
+        let n = mono_in.len()
+        if left_out.len() < n { n = left_out.len() }
+        if right_out.len() < n { n = right_out.len() }
+        for i in 0u64..n {
+            left_out[i] = mono_in[i] * gl
+            right_out[i] = mono_in[i] * gr
+        }
+        true
+    }
+}
+
+priv fn make_w14b_test_mixer(world_dir: [f32; 3], hz: f32) -> Mixer {
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    m.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+    m.set_listener_pose(
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    let v = Voice.at_direction(1u64, .Effects, world_dir, 18000.0f32)
+    v.gain = Param.new(0.75f32)
+    let s = Source.new(Origin.Tone { wave: .Sine }, 0u64)
+    s.hz = [hz, hz]
+    s.level = 0.8f32
+    v.sources.push(move s)
+    m.start(move v)
+    m
+}
+
+test "w14b_sound_mixer_dormant_extensions_bit_exact_parity_and_zero_allocs" {
+    let m_default = make_w14b_test_mixer([-1.0f32, 0.0f32, 0.0f32], 440.0f32)
+    let m_ext = make_w14b_test_mixer([-1.0f32, 0.0f32, 0.0f32], 440.0f32)
+
+    let out_def = Vec.filled<f32>(1024u64 * 2u64, 0.0f32)
+    let out_ext = Vec.filled<f32>(1024u64 * 2u64, 0.0f32)
+    let no_tap = pe_plugin.NoAudioTap {}
+    let no_hrtf = pe_plugin.NoHrtfSpatializer {}
+
+    // Prime one part, then verify bit-exact parity and strictly 0 heap allocations.
+    let prime_a = Vec.filled<f32>(PART * 2u64, 0.0f32)
+    let prime_b = Vec.filled<f32>(PART * 2u64, 0.0f32)
+    m_default.render(mut prime_a.view_of_mut(), 2u64)
+    m_ext.mix_with_extensions(mut prime_b.view_of_mut(), 2u64, mut no_tap, mut no_hrtf)
+    for i in 0u64..(PART * 2u64) {
+        assert std.f32.to_bits(prime_a[i]) == std.f32.to_bits(prime_b[i])
+    }
+
+    let alloc0 = std.perf.heap_allocs()
+    m_default.render(mut out_def.view_of_mut(), 2u64)
+    m_ext.mix_with_extensions(mut out_ext.view_of_mut(), 2u64, mut no_tap, mut no_hrtf)
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+
+    let energy = 0.0
+    for i in 0u64..(1024u64 * 2u64) {
+        assert std.f32.to_bits(out_def[i]) == std.f32.to_bits(out_ext[i])
+        energy += (out_def[i] * out_def[i]).to_f64()
+    }
+    assert energy > 1.0
+}
+
+test "w14b_sound_mixer_active_tap_and_hrtf_spatializer_angles_fallback_and_zero_allocs" {
+    // 1. Source directly LEFT (`[-2.0, 0.0, 0.0]`): SOFA azimuth = +90 deg, elev = 0 deg, dist = 2.0 m
+    let m_left = make_w14b_test_mixer([-2.0f32, 0.0f32, 0.0f32], 440.0f32)
+    let tap = RecordingAudioTap.new(true)
+    let hrtf = MockHrtfSpatializer.new(true, true)
+    let buf = Vec.filled<f32>(PART * 2u64, 0.0f32)
+
+    // Warm 1 part, then verify 0 heap allocs across 8 parts (1024 frames)
+    m_left.mix_with_extensions(mut buf.view_of_mut(), 2u64, mut tap, mut hrtf)
+    let alloc0 = std.perf.heap_allocs()
+    let pcm_e_l = 0.0
+    let pcm_e_r = 0.0
+    for _ in 0u64..8u64 {
+        m_left.mix_with_extensions(mut buf.view_of_mut(), 2u64, mut tap, mut hrtf)
+        for f in 0u64..PART {
+            let l = buf[2u64 * f]
+            let r = buf[2u64 * f + 1u64]
+            pcm_e_l += (l * l).to_f64()
+            pcm_e_r += (r * r).to_f64()
+        }
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert tap.blocks == 9u64 && tap.frames == 9u64 * PART && tap.last_rate_hz == 48000u32
+    assert hrtf.calls == 9u64
+    assert std.f32.abs(hrtf.last_azim_deg - 90.0f32) < 0.05f32
+    assert std.f32.abs(hrtf.last_elev_deg) < 0.05f32
+    assert std.f32.abs(hrtf.last_dist_m - 2.0f32) < 0.01f32
+    // Left channel must be vastly louder than right (~25x power ratio for 1.0 vs 0.2 amplitude)
+    assert pcm_e_l > 5.0 && pcm_e_l > pcm_e_r * 15.0
+    assert tap.energy_l > tap.energy_r * 15.0
+
+    // 2. Listener yawed 90 deg right (facing +X, right = +Z, up = +Y):
+    //    source at `[0, 0, -1]` (world -Z) is now directly LEFT (+90 deg)!
+    //    source at `[0, 1, 0]` (world +Y) is directly ABOVE (+90 deg elev)!
+    let m_up = make_w14b_test_mixer([0.0f32, 3.0f32, 0.0f32], 440.0f32)
+    m_up.set_listener_frame([1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 1.0f32, 0.0f32])
+    let hrtf_up = MockHrtfSpatializer.new(true, true)
+    let no_tap = pe_plugin.NoAudioTap {}
+    m_up.mix_with_extensions(mut buf.view_of_mut(), 2u64, mut no_tap, mut hrtf_up)
+    assert std.f32.abs(hrtf_up.last_elev_deg - 90.0f32) < 0.05f32
+    assert std.f32.abs(hrtf_up.last_dist_m - 3.0f32) < 0.01f32
+
+    // 3. Spatializer returning `false` falls back cleanly to built-in stereo panner (never drops audio!)
+    let m_fb = make_w14b_test_mixer([-1.0f32, 0.0f32, 0.0f32], 440.0f32)
+    let booth = Booth.new(move m_fb)
+    let tap_fb = RecordingAudioTap.new(true)
+    let hrtf_decline = MockHrtfSpatializer.new(true, false)
+    booth.mix_with_extensions(mut tap_fb, mut hrtf_decline)
+    booth.mix_with_extensions(mut tap_fb, mut hrtf_decline)
+    assert hrtf_decline.calls == 2u64
+    assert tap_fb.blocks == 2u64
+    assert tap_fb.energy_l + tap_fb.energy_r > 0.5
+}

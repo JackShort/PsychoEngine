@@ -1157,3 +1157,177 @@ pub fn MotionWarpTrack.decode(mut r: BinReader, data: [u8]) -> MotionWarpTrack f
 pub fn MotionWarpTrack.to_json_str(tr: MotionWarpTrack) -> str {
     "{\"enabled\":${if tr.enabled { "true" } else { "false" }},\"targets\":${tr.targets.len()},\"clipTime\":${json_fmt_f32(tr.clip_time)},\"clipDuration\":${json_fmt_f32(tr.clip_duration)},\"currentPos\":${json_fmt_v3(tr.current_pos)},\"currentRot\":${json_fmt_v4(tr.current_rot)},\"active\":${if tr.last_output.active { "true" } else { "false" }},\"activeTarget\":${json_esc(tr.last_output.active_target)},\"remainingDistance\":${json_fmt_f32(tr.last_output.remaining_distance)},\"lastTick\":${tr.last_tick}}"
 }
+
+priv fn parse_warp_mode_str(s: str) -> WarpMode fails { AnimError } {
+    if s == "skewTranslation" || s == "SkewTranslation" { return .SkewTranslation }
+    if s == "skewTranslationAndRotation" || s == "SkewTranslationAndRotation" { return .SkewTranslationAndRotation }
+    if s == "scaleRootMotion" || s == "ScaleRootMotion" { return .ScaleRootMotion }
+    if s == "fixedWindow" || s == "FixedWindow" { return .FixedWindow }
+    fail anim_err("unknown MotionWarp mode '${s}'")
+}
+
+priv fn parse_warp_target_json(v: std.json.Value) -> WarpTarget fails { AnimError } {
+    let name = match json_get_some(v, "name") {
+        .Some(nv) => json_parse_str(nv, "MotionWarp.target.name")?
+        .None => "Target"
+    }
+    let pos = match json_get_some(v, "translation") {
+        .Some(pv) => json_parse_v3(pv, "MotionWarp.target.translation")?
+        .None => match json_get_some(v, "pos") {
+            .Some(pv) => json_parse_v3(pv, "MotionWarp.target.pos")?
+            .None => ZERO_V3
+        }
+    }
+    let rot = match json_get_some(v, "rotation") {
+        .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.target.rotation")?)
+        .None => match json_get_some(v, "rot") {
+            .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.target.rot")?)
+            .None => IDENTITY
+        }
+    }
+    let mode: WarpMode = match json_get_some(v, "mode") {
+        .Some(mv) => parse_warp_mode_str(json_parse_str(mv, "MotionWarp.target.mode")?)?
+        .None => WarpMode.FixedWindow
+    }
+    let start_norm = match json_get_some(v, "startNorm") {
+        .Some(sv) => json_parse_f32(sv, "MotionWarp.target.startNorm")?
+        .None => 0.0f32
+    }
+    let end_norm = match json_get_some(v, "endNorm") {
+        .Some(ev) => json_parse_f32(ev, "MotionWarp.target.endNorm")?
+        .None => 1.0f32
+    }
+    let t = WarpTarget.new(name, pos, rot, start_norm, end_norm, mode)
+    if json_get_some(v, "startTick") is .Some(stv) && json_get_some(v, "endTick") is .Some(etv) {
+        t.window_kind = .TickRange
+        t.start_tick = json_parse_u32(stv, "MotionWarp.target.startTick")?
+        t.end_tick = json_parse_u32(etv, "MotionWarp.target.endTick")?
+    }
+    if json_get_some(v, "followEntity") is .Some(fv) {
+        t.follow_entity = json_parse_opt_str(fv, "MotionWarp.target.followEntity")?
+    }
+    if json_get_some(v, "socketOffset") is .Some(sov) {
+        t.socket_offset = json_parse_v3(sov, "MotionWarp.target.socketOffset")?
+    }
+    if json_get_some(v, "socketRotation") is .Some(srv) {
+        t.socket_rotation = qnorm(json_parse_v4(srv, "MotionWarp.target.socketRotation")?)
+    }
+    if json_get_some(v, "rotationType") is .Some(rtv) {
+        let rts = json_parse_str(rtv, "MotionWarp.target.rotationType")?
+        if rts == "facing" || rts == "Facing" { t.rotation_type = .Facing }
+        else if rts == "default" || rts == "Default" { t.rotation_type = .Default }
+        else { fail anim_err("unknown MotionWarp rotationType '${rts}'") }
+    }
+    if json_get_some(v, "warpTranslation") is .Some(wtv) {
+        t.warp_translation = json_parse_bool(wtv, "MotionWarp.target.warpTranslation")?
+    }
+    if json_get_some(v, "warpRotation") is .Some(wrv) {
+        t.warp_rotation = json_parse_bool(wrv, "MotionWarp.target.warpRotation")?
+    }
+    if json_get_some(v, "ignoreYAxis") is .Some(iyv) {
+        t.ignore_y_axis = json_parse_bool(iyv, "MotionWarp.target.ignoreYAxis")?
+    }
+    if json_get_some(v, "minStretch") is .Some(msv) {
+        t.min_stretch = json_parse_f32(msv, "MotionWarp.target.minStretch")?
+    }
+    if json_get_some(v, "maxStretch") is .Some(msv) {
+        t.max_stretch = json_parse_f32(msv, "MotionWarp.target.maxStretch")?
+    }
+    if json_get_some(v, "maxSpeed") is .Some(msv) {
+        t.max_speed = json_parse_f32(msv, "MotionWarp.target.maxSpeed")?
+    }
+    if json_get_some(v, "maxAngularSpeed") is .Some(mav) {
+        t.max_angular_speed = json_parse_f32(mav, "MotionWarp.target.maxAngularSpeed")?
+    }
+    if json_get_some(v, "priority") is .Some(pv) {
+        t.priority = json_parse_u32(pv, "MotionWarp.target.priority")?
+    }
+    t
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into a `MotionWarpTrack`.
+pub fn MotionWarpTrack.apply_json_patch(mut tr: MotionWarpTrack, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("MotionWarp patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        tr.enabled = json_parse_bool(v, "MotionWarp.enabled")?
+    }
+    if json_get_some(patch, "clipDuration") is .Some(v) {
+        let d = json_parse_f32(v, "MotionWarp.clipDuration")?
+        if d <= 0.0f32 { fail anim_err("MotionWarp.clipDuration must be > 0") }
+        tr.clip_duration = d
+    }
+    if json_get_some(patch, "clipTime") is .Some(v) {
+        tr.clip_time = pe_math.f32_clamp(json_parse_f32(v, "MotionWarp.clipTime")?, 0.0f32, tr.clip_duration)
+    }
+    if json_get_some(patch, "startPos") is .Some(v) {
+        let p = json_parse_v3(v, "MotionWarp.startPos")?
+        tr.current_pos = p
+        tr.last_output.next_pos = p
+    }
+    if json_get_some(patch, "currentPos") is .Some(v) {
+        let p = json_parse_v3(v, "MotionWarp.currentPos")?
+        tr.current_pos = p
+        tr.last_output.next_pos = p
+    }
+    if json_get_some(patch, "startRot") is .Some(v) {
+        let r = qnorm(json_parse_v4(v, "MotionWarp.startRot")?)
+        tr.clip_start_rot = r
+        tr.current_rot = r
+        tr.last_output.next_rot = r
+    }
+    if json_get_some(patch, "currentRot") is .Some(v) {
+        let r = qnorm(json_parse_v4(v, "MotionWarp.currentRot")?)
+        tr.current_rot = r
+        tr.last_output.next_rot = r
+    }
+    if json_get_some(patch, "clearTargets") is .Some(v) {
+        if json_parse_bool(v, "MotionWarp.clearTargets")? {
+            tr.targets.clear()
+        }
+    }
+    if json_get_some(patch, "target") is .Some(tv) {
+        let tgt = parse_warp_target_json(tv)?
+        tr.add_or_update_target(move tgt)
+    }
+    if json_get_some(patch, "targets") is .Some(tv) {
+        let .List { items } = tv else { fail anim_err("MotionWarp.targets must be a list") }
+        for i in 0u64..items.len() {
+            let tgt = parse_warp_target_json(items[i])?
+            tr.add_or_update_target(move tgt)
+        }
+    }
+    if json_get_some(patch, "curve") is .Some(cv) {
+        if cv is .Null {
+            tr.curve = .None
+        } else {
+            let samples_v = match json_get_some(cv, "samples") {
+                .Some(sv) => sv
+                .None => cv
+            }
+            let .List { items } = samples_v else { fail anim_err("MotionWarp.curve.samples must be a list") }
+            let samples = Vec.with_capacity<RootMotionSample>(items.len())
+            for i in 0u64..items.len() {
+                let sv = items[i]
+                let u = match json_get_some(sv, "timeNorm") {
+                    .Some(uv) => json_parse_f32(uv, "MotionWarp.curve.timeNorm")?
+                    .None => match json_get_some(sv, "u") {
+                        .Some(uv) => json_parse_f32(uv, "MotionWarp.curve.u")?
+                        .None => 0.0f32
+                    }
+                }
+                let pos = match json_get_some(sv, "pos") {
+                    .Some(pv) => json_parse_v3(pv, "MotionWarp.curve.pos")?
+                    .None => ZERO_V3
+                }
+                let rot = match json_get_some(sv, "rot") {
+                    .Some(rv) => qnorm(json_parse_v4(rv, "MotionWarp.curve.rot")?)
+                    .None => IDENTITY
+                }
+                samples.push(RootMotionSample { time_norm: saturate(u), pos, rot })
+            }
+            tr.curve = .Some(RootMotionCurve.new(move samples))
+        }
+    }
+}

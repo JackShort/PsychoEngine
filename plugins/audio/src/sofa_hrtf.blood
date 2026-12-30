@@ -3282,6 +3282,9 @@ pub struct SofaHrtfConvolver {
     pub last_azim_deg: f32
     pub last_elev_deg: f32
     pub last_dist_m: f32
+    /// Optional CoW-bound SOFA HRTF dataset enabling direct `pe_plugin.HrtfSpatializer` dispatch
+    /// from `sound.Mixer.mix_with_extensions` (default `.None` -> strictly O(1) dormant!).
+    pub dataset: Option<std.Cow<SofaHrtfDataset>> = .None
 }
 
 @deterministic
@@ -3310,7 +3313,39 @@ pub fn SofaHrtfConvolver.new(ir_len: u64) -> SofaHrtfConvolver {
         last_azim_deg: 0.0f32,
         last_elev_deg: 0.0f32,
         last_dist_m: 1.0f32,
+        dataset: .None,
     }
+}
+
+/// Creates a `SofaHrtfConvolver` pre-bound to `ds` for direct `pe_plugin.HrtfSpatializer` use.
+@deterministic
+pub fn SofaHrtfConvolver.with_dataset(move ds: SofaHrtfDataset) -> SofaHrtfConvolver {
+    let conv = SofaHrtfConvolver.new(ds.ir_length)
+    conv.dataset = .Some(std.Cow.new(move ds))
+    conv
+}
+
+/// Creates a `SofaHrtfConvolver` sharing an existing CoW `SofaHrtfDataset` (zero deep copy!).
+@deterministic
+pub fn SofaHrtfConvolver.with_shared_dataset(ds: std.Cow<SofaHrtfDataset>) -> SofaHrtfConvolver {
+    let ir_len = ds.view().ir_length
+    let conv = SofaHrtfConvolver.new(ir_len)
+    conv.dataset = .Some(ds.clone())
+    conv
+}
+
+/// Binds a `SofaHrtfDataset` onto this convolver, activating `pe_plugin.HrtfSpatializer`.
+@deterministic
+pub fn SofaHrtfConvolver.attach_dataset(mut c: SofaHrtfConvolver, move ds: SofaHrtfDataset) {
+    c.dataset = .Some(std.Cow.new(move ds))
+    c.initialized = false
+}
+
+/// Unbinds any attached `SofaHrtfDataset`, returning `HrtfSpatializer.is_active` to `false` (O(1)).
+@deterministic
+pub fn SofaHrtfConvolver.detach_dataset(mut c: SofaHrtfConvolver) {
+    c.dataset = .None
+    c.initialized = false
 }
 
 @deterministic
@@ -3480,6 +3515,58 @@ pub fn SofaHrtfConvolver.process_block(
     for i in 0u64..frames {
         stereo_out[i] = c.process_sample(mono_in[i])
     }
+}
+
+/// Wires `SofaHrtfConvolver` directly onto core `pe_plugin.HrtfSpatializer` so `sound.Mixer`
+/// spatializes placed 3D voices through loaded SOFA HRIR datasets with ZERO heap allocations!
+impl pe_plugin.HrtfSpatializer for SofaHrtfConvolver {
+    fn is_active(s: SofaHrtfConvolver) -> bool {
+        s.dataset is .Some(_)
+    }
+
+    fn render_spatial_voice(
+        mut s: SofaHrtfConvolver,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        mono_in: [f32],
+        mut left_out: [f32],
+        mut right_out: [f32],
+    ) -> bool {
+        if s.dataset is .None { return false }
+        let frames = mono_in.len()
+        if left_out.len() < frames { frames = left_out.len() }
+        if right_out.len() < frames { frames = right_out.len() }
+        if frames == 0u64 { return true }
+        let need_update = !s.initialized
+            || std.f32.abs(azimuth_deg - s.last_azim_deg) > 1.0e-4f32
+            || std.f32.abs(elevation_deg - s.last_elev_deg) > 1.0e-4f32
+            || std.f32.abs(distance_m - s.last_dist_m) > 1.0e-4f32
+        if need_update {
+            if std.mem.replace(mut s.dataset, Option<std.Cow<SofaHrtfDataset>>.None) is .Some(ds_in) {
+                let ds_cow = move ds_in
+                let dsv: view SofaHrtfDataset = ds_cow.view()
+                s.set_direction(dsv, azimuth_deg, elevation_deg, distance_m)
+                s.dataset = .Some(move ds_cow)
+            }
+        }
+        for i in 0u64..frames {
+            let lr = s.process_sample(mono_in[i])
+            left_out[i] = lr[0u64]
+            right_out[i] = lr[1u64]
+        }
+        true
+    }
+}
+
+/// Builds a `SofaHrtfConvolver` bound to the active SOFA dataset on `AudioState`, or `.None` in O(1) when dormant.
+@deterministic
+pub fn AudioState.create_sofa_convolver(s: AudioState) -> Option<SofaHrtfConvolver> {
+    let .Some(cow) = s.sofa_hrtf else { return .None }
+    let cat: view SofaHrtfCatalog = cow.view()
+    let .Some(active_id) = cat.active_id else { return .None }
+    let .Some(ds) = cat.datasets.get_view(active_id) else { return .None }
+    .Some(SofaHrtfConvolver.with_dataset(ds.clone_dataset()))
 }
 
 // ============================================================================

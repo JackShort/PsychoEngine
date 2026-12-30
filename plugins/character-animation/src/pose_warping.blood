@@ -273,6 +273,45 @@ pub fn RigPose.to_world_matrices(p: RigPose, root: ActorPose) -> Vec<pe_math.Mat
     out
 }
 
+/// Reconstructs an exact hierarchical `RigPose` (local + global transforms) from component-space
+/// global joint positions and rotations (e.g., live `PostureComponent` or `pose_cache` animation).
+@deterministic
+pub fn RigPose.from_global_transforms(
+    parents: [i32],
+    gpos: [[f32; 3]],
+    grot: [[f32; 4]],
+) -> RigPose {
+    let n = parents.len()
+    let local_pos = Vec.with_capacity<[f32; 3]>(n)
+    let local_rot = Vec.with_capacity<[f32; 4]>(n)
+    let global_pos = Vec.with_capacity<[f32; 3]>(n)
+    let global_rot = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let gp = if i < gpos.len() { gpos[i] } else { ZERO_V3 }
+        let gr = if i < grot.len() { qnorm(grot[i]) } else { IDENTITY }
+        global_pos.push(gp)
+        global_rot.push(gr)
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= i {
+            local_pos.push(gp)
+            local_rot.push(gr)
+        } else {
+            let pu = par.to_u64()
+            let inv_p = qinv(global_rot[pu])
+            local_pos.push(rot3(inv_p, sub3(gp, global_pos[pu])))
+            local_rot.push(qnorm(qmul(inv_p, gr)))
+        }
+    }
+    let pose = RigPose {
+        local_pos: move local_pos
+        local_rot: move local_rot
+        global_pos: move global_pos
+        global_rot: move global_rot
+    }
+    pose.recompute_fk(parents)
+    pose
+}
+
 pub fn RigPose.encode(p: RigPose, mut w: BinWriter) {
     w.vec_v3(p.local_pos.view_of())
     w.vec_v4(p.local_rot.view_of())
@@ -1451,22 +1490,25 @@ pub fn PoseWarpActorState.clone_actor(a: PoseWarpActorState) -> PoseWarpActorSta
     }
 }
 
-/// Evaluates the full `OrientationWarping -> StrideWarping -> SlopeWarping` stack for an actor
-/// using live terrain/physics raycasts through `AnimPhysicsApi` (or flat fallback if no hit).
+/// Evaluates the full `OrientationWarping -> StrideWarping -> SlopeWarping` stack on an explicit
+/// `input_pose` (e.g., live animated posture) and authoritative `root` (e.g., MotionWarp-updated root)
+/// using live terrain/physics raycasts through `AnimPhysicsApi`.
 @deterministic
-pub fn PoseWarpActorState.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+pub fn PoseWarpActorState.step_with_pose_and_root_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     mut a: PoseWarpActorState,
     actor_id: str,
     tick: u32,
     dt: f32,
+    move input_pose: RigPose,
+    root: ActorPose,
     physics: P,
     terrain: T,
-    poses: S,
+    _poses: S,
 ) {
     if !a.enabled { return }
     let h: view RigHierarchy = a.hierarchy.view()
     let parents = h.parents.view_of()
-    let work = a.base_pose.clone_pose()
+    let work = move input_pose
     work.recompute_fk(parents)
 
     let eff_dir = a.stride_dir
@@ -1486,10 +1528,6 @@ pub fn PoseWarpActorState.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     }
 
     if a.enable_slope {
-        let root = match actor_pose_api<T, P, S>(actor_id, physics, poses) {
-            .Some(ap) => ap
-            .None => ActorPose.identity()
-        }
         let base_y = root.translation.y
         let floor_n = UP
         let inv_root_q = qinv(root.rotation.to_array())
@@ -1539,6 +1577,27 @@ pub fn PoseWarpActorState.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
 
     a.solved_pose = move work
     a.last_tick = tick
+}
+
+/// Evaluates the full `OrientationWarping -> StrideWarping -> SlopeWarping` stack for an actor
+/// using `a.base_pose` and live terrain/physics raycasts through `AnimPhysicsApi`.
+@deterministic
+pub fn PoseWarpActorState.step_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
+    mut a: PoseWarpActorState,
+    actor_id: str,
+    tick: u32,
+    dt: f32,
+    physics: P,
+    terrain: T,
+    poses: S,
+) {
+    if !a.enabled { return }
+    let root = match actor_pose_api<T, P, S>(actor_id, physics, poses) {
+        .Some(ap) => ap
+        .None => ActorPose.identity()
+    }
+    let work = a.base_pose.clone_pose()
+    a.step_with_pose_and_root_api<T, P, S>(actor_id, tick, dt, move work, root, physics, terrain, poses)
 }
 
 pub fn PoseWarpActorState.encode(a: PoseWarpActorState, mut w: BinWriter) {
@@ -1602,5 +1661,53 @@ pub fn PoseWarpActorState.decode(mut r: BinReader, data: [u8]) -> PoseWarpActorS
 }
 
 pub fn PoseWarpActorState.to_json_str(a: PoseWarpActorState) -> str {
-    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"orientation\":${if a.enable_orientation { "true" } else { "false" }},\"stride\":${if a.enable_stride { "true" } else { "false" }},\"slope\":${if a.enable_slope { "true" } else { "false" }},\"appliedYawRad\":${json_fmt_f32(a.orientation_state.current_yaw_rad)},\"appliedStrideScale\":${json_fmt_f32(a.stride_state.scale_spring.value)},\"pelvisDrop\":${json_fmt_f32(a.stride_state.pelvis_drop_spring.value)},\"slopePelvisOffset\":${json_fmt_f32(a.slope_state.pelvis_offset_spring.value)},\"lastTick\":${a.last_tick}}"
+    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"orientation\":${if a.enable_orientation { "true" } else { "false" }},\"stride\":${if a.enable_stride { "true" } else { "false" }},\"slope\":${if a.enable_slope { "true" } else { "false" }},\"applyToPoseCache\":${if a.apply_to_pose_cache { "true" } else { "false" }},\"locomotionAngleRad\":${json_fmt_f32(a.locomotion_angle_rad)},\"actualSpeed\":${json_fmt_f32(a.actual_speed)},\"authoredClipSpeed\":${json_fmt_f32(a.authored_clip_speed)},\"appliedYawRad\":${json_fmt_f32(a.orientation_state.current_yaw_rad)},\"appliedStrideScale\":${json_fmt_f32(a.stride_state.scale_spring.value)},\"pelvisDrop\":${json_fmt_f32(a.stride_state.pelvis_drop_spring.value)},\"slopePelvisOffset\":${json_fmt_f32(a.slope_state.pelvis_offset_spring.value)},\"lastTick\":${a.last_tick}}"
+}
+
+/// Merges a JSON component patch (`writeComponent` / scene authoring) into a `PoseWarpActorState`.
+pub fn PoseWarpActorState.apply_json_patch(mut a: PoseWarpActorState, patch: std.json.Value) fails { AnimError } {
+    if !(patch is .Object { .. }) {
+        fail anim_err("PoseWarp patch must be a JSON object")
+    }
+    if json_get_some(patch, "enabled") is .Some(v) {
+        a.enabled = json_parse_bool(v, "PoseWarp.enabled")?
+    }
+    if json_get_some(patch, "applyToPoseCache") is .Some(v) {
+        a.apply_to_pose_cache = json_parse_bool(v, "PoseWarp.applyToPoseCache")?
+    }
+    if json_get_some(patch, "enableOrientation") is .Some(v) {
+        a.enable_orientation = json_parse_bool(v, "PoseWarp.enableOrientation")?
+    } else if json_get_some(patch, "orientation") is .Some(v) {
+        a.enable_orientation = json_parse_bool(v, "PoseWarp.orientation")?
+    }
+    if json_get_some(patch, "enableStride") is .Some(v) {
+        a.enable_stride = json_parse_bool(v, "PoseWarp.enableStride")?
+    } else if json_get_some(patch, "stride") is .Some(v) {
+        a.enable_stride = json_parse_bool(v, "PoseWarp.stride")?
+    }
+    if json_get_some(patch, "enableSlope") is .Some(v) {
+        a.enable_slope = json_parse_bool(v, "PoseWarp.enableSlope")?
+    } else if json_get_some(patch, "slope") is .Some(v) {
+        a.enable_slope = json_parse_bool(v, "PoseWarp.slope")?
+    }
+    if json_get_some(patch, "locomotionAngleRad") is .Some(v) {
+        a.locomotion_angle_rad = json_parse_f32(v, "PoseWarp.locomotionAngleRad")?
+    } else if json_get_some(patch, "locomotionAngleDeg") is .Some(v) {
+        a.locomotion_angle_rad = json_parse_f32(v, "PoseWarp.locomotionAngleDeg")? * PI_F32 / 180.0f32
+    }
+    if json_get_some(patch, "useCardinalDecomp") is .Some(v) {
+        a.use_cardinal_decomp = json_parse_bool(v, "PoseWarp.useCardinalDecomp")?
+    }
+    if json_get_some(patch, "actualSpeed") is .Some(v) {
+        a.actual_speed = pe_math.f32_max(json_parse_f32(v, "PoseWarp.actualSpeed")?, 0.0f32)
+    }
+    if json_get_some(patch, "authoredClipSpeed") is .Some(v) {
+        a.authored_clip_speed = pe_math.f32_max(json_parse_f32(v, "PoseWarp.authoredClipSpeed")?, 1.0e-4f32)
+    }
+    if json_get_some(patch, "strideDir") is .Some(v) {
+        a.stride_dir = normalized3(json_parse_v3(v, "PoseWarp.strideDir")?, FORWARD)
+    }
+    if json_get_some(patch, "groundMask") is .Some(v) {
+        a.ground_mask = json_parse_u32(v, "PoseWarp.groundMask")?
+    }
 }

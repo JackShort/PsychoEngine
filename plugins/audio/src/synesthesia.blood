@@ -1323,6 +1323,29 @@ pub fn SynesthesiaAnalyzer.push_stereo_block(mut a: SynesthesiaAnalyzer, frames:
     analyzed
 }
 
+/// Pushes deinterleaved stereo PCM slices (`(left[i] + right[i]) * 0.5`) with **0 heap allocations**.
+@deterministic
+pub fn SynesthesiaAnalyzer.push_stereo_planes(mut a: SynesthesiaAnalyzer, left: [f32], right: [f32]) -> u64 {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let analyzed: u64 = 0u64
+    for i in 0u64..n {
+        if a.push_sample((left[i] + right[i]) * 0.5f32) {
+            analyzed += 1u64
+        }
+    }
+    analyzed
+}
+
+/// Wires `SynesthesiaAnalyzer` directly onto core `pe_plugin.AudioPcmTap` so `sound.Mixer`
+/// streams real post-master 48 kHz stereo PCM into live FFT/onset/BPM tracking with ZERO allocs!
+impl pe_plugin.AudioPcmTap for SynesthesiaAnalyzer {
+    fn is_active(_t: SynesthesiaAnalyzer) -> bool { true }
+
+    fn on_mixed_stereo(mut t: SynesthesiaAnalyzer, left: [f32], right: [f32], _sample_rate_hz: u32) {
+        let _ = t.push_stereo_planes(left, right)
+    }
+}
+
 @deterministic @inline
 pub fn SynesthesiaAnalyzer.latest_frame(a: SynesthesiaAnalyzer) -> SynesthesiaFrame {
     a.latest.clone_frame()
@@ -1447,6 +1470,31 @@ pub fn AudioState.feed_synesthesia_mono(mut s: AudioState, samples: [f32]) -> u6
         s.synesthesia = .Some(move cow)
     }
     analyzed
+}
+
+/// Feed deinterleaved stereo PCM planes to `AudioState.synesthesia`. Strictly O(1) and 0 allocs when
+/// dormant (`.None`), and 0 allocs in steady state when uniquely owned!
+@deterministic
+pub fn AudioState.feed_synesthesia_stereo(mut s: AudioState, left: [f32], right: [f32]) -> u64 {
+    if s.synesthesia is .None { return 0u64 }
+    let analyzed: u64 = 0u64
+    if std.mem.replace(mut s.synesthesia, Option<std.Cow<SynesthesiaState>>.None) is .Some(sc_in) {
+        let cow = move sc_in
+        let own = cow.edit()
+        analyzed = own[0u64].analyzer.push_stereo_planes(left, right)
+        s.synesthesia = .Some(move cow)
+    }
+    analyzed
+}
+
+/// Allows passing `AudioState` directly to `sound.Mixer.mix_with_extensions` as an O(1)-dormant
+/// `pe_plugin.AudioPcmTap` (0 cost when `s.synesthesia is .None`).
+impl pe_plugin.AudioPcmTap for AudioState {
+    fn is_active(t: AudioState) -> bool { t.synesthesia is .Some(_) }
+
+    fn on_mixed_stereo(mut t: AudioState, left: [f32], right: [f32], _sample_rate_hz: u32) {
+        let _ = t.feed_synesthesia_stereo(left, right)
+    }
 }
 
 /// Read the latest Synesthesia analysis frame without copying state (`None` when dormant).

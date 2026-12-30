@@ -585,13 +585,25 @@ test "W14-1: PluginState snapshot/rollback bit-exactness, CoW sharing & 0 dorman
     st.attach_control_rig("hero", move cr_graph, true)
     assert st.has_live_w14_runtime()
 
-    // Step 15 ticks -> verify live Motion Warp, Control Rig PoseProvider publish, and readComponent inspection
+    // Step 15 ticks -> verify live Motion Warp root writeback (world.Poses!), Control Rig PBIK
+    // PoseProvider publish at the warped root, and readComponent inspection!
     for t in 62u32..=76u32 {
         let tk = world.PluginTick.at(t, 42u32, 0.0f32)
         assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
     }
+    let .Some(mw_out76) = st.actor_motion_warp_output("hero") else { assert false; return }
+    assert mw_out76.active && length3(mw_out76.next_pos) > 0.1f32
+    // Verify MotionWarp actually moved `world.Poses` root onto `mw_out76.next_pos`!
+    let .Some(hero_ap76) = poses.get_view("hero") else { assert false; return }
+    assert length3(sub3(hero_ap76.at.translation, mw_out76.next_pos)) < 1.0e-5f32
+    // Verify Control Rig hand in component space hits `[0.24, 1.92, 0.28]` AND in world space
+    // (`PoseProvider.joint`) equals `warped_root.world_point([0.24, 1.92, 0.28])`!
+    let .Some(cr_pose76) = st.actor_control_rig_pose("hero") else { assert false; return }
+    assert length3(sub3(cr_pose76.global_pos[14u64], [0.24f32, 1.92f32, 0.28f32])) < 0.002f32
+    let warped_root76 = ActorPose.from_arrays(mw_out76.next_pos, mw_out76.next_rot, [1.0f32, 1.0f32, 1.0f32])
+    let expected_hand_world = warped_root76.world_point([0.24f32, 1.92f32, 0.28f32])
     let .Some(hero_hand_mat) = world.PluginServices.joint(st, "hero", 14u32) else { assert false; return }
-    assert length3(sub3([hero_hand_mat.w_axis.x, hero_hand_mat.w_axis.y, hero_hand_mat.w_axis.z], [0.24f32, 1.92f32, 0.28f32])) < 0.002f32
+    assert length3(sub3([hero_hand_mat.w_axis.x, hero_hand_mat.w_axis.y, hero_hand_mat.w_axis.z], expected_hand_world)) < 0.002f32
 
     let tk76 = world.PluginTick.at(76u32, 42u32, 0.0f32)
     let .Ok(q_mw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\"}", tk76, terrain, others, physics, poses)) else {
@@ -603,22 +615,24 @@ test "W14-1: PluginState snapshot/rollback bit-exactness, CoW sharing & 0 dorman
     }
     assert q_mem == "[\"hero\"]"
 
-    // CoW isolation check: clone `st`, step copy, verify original stays untouched!
+    // CoW isolation check: clone `st` & `poses`, step copy, verify original stays untouched!
     let snap76 = pe_plugin.PluginState.snapshot(st)
     assert peek_u32_le(snap76.view_of(), snap76.len() - 4u64) == W14_FOOTER_MAGIC
     let st_branch = st.clone()
+    let poses_branch = poses.clone()
     let tk77 = world.PluginTick.at(77u32, 42u32, 0.0f32)
-    assert (try world.WorldPlugin.animation(sim, mut st_branch, tk77, terrain, others, mut physics, mut poses)) is .Ok(())
+    assert (try world.WorldPlugin.animation(sim, mut st_branch, tk77, terrain, others, mut physics, mut poses_branch)) is .Ok(())
     assert pe_plugin.PluginState.snapshot(st) == snap76
 
     // Bit-exact snapshot/rollback roundtrip across 20 further ticks!
     let restored = SimState { anim: AnimationState.default() }
+    let poses_restored = poses.clone()
     assert (try pe_plugin.PluginState.restore(mut restored, snap76.view_of())) is .Ok(())
     assert pe_plugin.PluginState.snapshot(restored) == snap76
     for t in 77u32..=96u32 {
         let tk = world.PluginTick.at(t, 42u32, 0.0f32)
         assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
-        assert (try world.WorldPlugin.animation(sim, mut restored, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+        assert (try world.WorldPlugin.animation(sim, mut restored, tk, terrain, others, mut physics, mut poses_restored)) is .Ok(())
     }
     assert pe_plugin.PluginState.snapshot(st) == pe_plugin.PluginState.snapshot(restored)
     assert st.actor_motion_warp_output("hero") == restored.actor_motion_warp_output("hero")
@@ -626,6 +640,10 @@ test "W14-1: PluginState snapshot/rollback bit-exactness, CoW sharing & 0 dorman
     let .Some(p_rest) = restored.actor_control_rig_pose("hero") else { assert false; return }
     assert p_orig.global_pos == p_rest.global_pos
     assert p_orig.global_rot == p_rest.global_rot
+    let .Some(hp_orig) = poses.get_view("hero") else { assert false; return }
+    let .Some(hp_rest) = poses_restored.get_view("hero") else { assert false; return }
+    assert hp_orig.at.translation == hp_rest.at.translation
+    assert hp_orig.at.rotation == hp_rest.at.rotation
 
     // Restoring earlier dormant snapshot cleanly resets `w14` back to `.None`!
     assert (try pe_plugin.PluginState.restore(mut restored, snap_dormant.view_of())) is .Ok(())
@@ -773,4 +791,155 @@ test "W14-1: Curve-less FixedWindow step_api, smooth LookAt >90deg, PBIK parent-
         (.Some(a_cow), .Some(b_cow)) => assert a_cow.shares(b_cow)
         _ => assert false
     }
+}
+
+// ============================================================================
+// TEST 6: Wave W14B-WIRING-2 Live Pose Chaining, MotionWarp Root Writeback & writeComponent
+// ============================================================================
+
+test "W14B-WIRING-2: Live animated pose -> MotionWarp root writeback -> PoseWarp -> ControlRig PBIK -> pose_cache and writeComponent" {
+    let sim = Sim<W14NoServices> {}
+    assert world.WorldPlugin.methods(sim).len() == 52u64
+
+    let scene = world.SceneData.new("main")
+    let game = world.Game.default("w14b_chain", "W14B Live Chaining")
+    let _ = game.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}")
+    let project = world.Project.new(move game, move scene)
+
+    let terrain = world.Terrain.flat(0.0f32)
+    let .Ok(physics) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    poses.set("hero", world.ActorPose.new(world.Presentation.default()))
+    poses.set("runner", world.ActorPose.new(world.Presentation.default()))
+    poses.set("fallback_bot", world.ActorPose.new(world.Presentation.default()))
+    let others = W14NoServices {}
+
+    let .Ok(st) = (try world.WorldPlugin.start(sim, project, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":false}", 99u32, terrain)) else {
+        assert false; return
+    }
+
+    // 1. Seed a distinctive LIVE animated posture on "hero" (22-bone humanoid with left arm raised +45 deg
+    //    AND mid-stride legs!) so we can prove PoseWarp & ControlRig genuinely chain from the live posture
+    //    rather than resetting to the static T-pose `base_pose`!
+    let h = RigHierarchy.humanoid_22()
+    let live_anim_pose = w14_make_stride_pose(h, 0.28f32)
+    live_anim_pose.local_rot[7u64] = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], -0.785398f32) // raise left arm!
+    live_anim_pose.recompute_fk(h.parents.view_of())
+    let live_l_hand_y = live_anim_pose.global_pos[9u64][1u64]
+    let rest_l_hand_y = h.rest_global_pos[9u64][1u64]
+    assert live_l_hand_y > rest_l_hand_y + 0.25f32 // clearly distinct from rest T-pose!
+
+    let hero_rig = RigComponent.default()
+    hero_rig.joints = 22u32
+    for j in 0u64..22u64 {
+        let rp = h.rest_global_pos[j]
+        hero_rig.bind.push([rp[0u64], rp[1u64], rp[2u64], (h.parents[j] + 1i32).to_f32()])
+        hero_rig.frame.push(h.rest_global_rot[j])
+    }
+    let _ = st.anim.rigs.insert("hero_rig", move hero_rig)
+
+    let hero_posture = PostureComponent.default()
+    hero_posture.rig = .Some("hero_rig")
+    hero_posture.manual_base = true
+    for j in 0u64..22u64 {
+        let gp = live_anim_pose.global_pos[j]
+        hero_posture.base.push([gp[0u64], gp[1u64], gp[2u64], 1.0f32])
+        hero_posture.basis.push(live_anim_pose.global_rot[j])
+        hero_posture.achieved.push([gp[0u64], gp[1u64], gp[2u64], 1.0f32])
+        hero_posture.orientation.push(live_anim_pose.global_rot[j])
+    }
+    let _ = st.anim.postures.insert("hero", move hero_posture)
+
+    // 2. Configure ALL THREE W14 components (`MotionWarp`, `PoseWarp`, `ControlRig`) on "hero"
+    //    strictly via `WorldPlugin.command("writeComponent", ...)`!
+    let tk0 = world.PluginTick.at(0u32, 99u32, 0.0f32)
+    let mw_goal: [f32; 3] = [2.0f32, 0.0f32, 3.0f32]
+    let mw_rot = axis_angle_quat(UP, 0.6f32)
+    let mw_patch = "{\"entity\":\"hero\",\"component\":\"MotionWarp\",\"patch\":{\"enabled\":true,\"clipDuration\":0.5,\"target\":{\"name\":\"DashEnd\",\"translation\":${json_fmt_v3(mw_goal)},\"rotation\":${json_fmt_v4(mw_rot)},\"startNorm\":0.0,\"endNorm\":1.0,\"mode\":\"fixedWindow\"}}}"
+    let .Ok(r_mw) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", mw_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_mw.contains("\"accepted\":true")
+
+    let pw_patch = r##"{"entity":"hero","component":"character-animation.PoseWarp","patch":{"enabled":true,"applyToPoseCache":true,"enableOrientation":true,"enableStride":true,"enableSlope":true,"locomotionAngleDeg":35.0,"actualSpeed":2.4,"authoredClipSpeed":1.5}}"##
+    let .Ok(r_pw) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", pw_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_pw.contains("\"accepted\":true")
+
+    let cr_target: [f32; 3] = [0.26f32, 1.88f32, 0.30f32]
+    let cr_patch = "{\"entity\":\"hero\",\"component\":\"ControlRig\",\"patch\":{\"enabled\":true,\"applyToPoseCache\":true,\"name\":\"hero_chained_pbik\",\"nodes\":[{\"type\":\"fullBodyPbik\",\"rootBone\":0,\"iterations\":24,\"effectors\":[{\"bone\":18,\"targetPos\":[-0.10,0.05,0.0],\"isRootPin\":true},{\"bone\":21,\"targetPos\":[0.10,0.05,0.0],\"isRootPin\":true},{\"bone\":14,\"targetPos\":${json_fmt_v3(cr_target)},\"isRootPin\":false}]}]}}"
+    let .Ok(r_cr) = (try world.WorldPlugin.command(sim, mut st, "writeComponent", cr_patch, tk0, terrain, others, mut physics, mut poses)) else {
+        assert false; return
+    }
+    assert r_cr.contains("\"accepted\":true")
+
+    // Verify `readComponent` reflects all three newly written configs!
+    let .Ok(rc_mw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    let .Ok(rc_pw) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"PoseWarp\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    let .Ok(rc_cr) = (try world.WorldPlugin.query(sim, st, "readComponent", "{\"entity\":\"hero\",\"component\":\"ControlRig\"}", tk0, terrain, others, physics, poses)) else { assert false; return }
+    assert rc_mw.contains("\"targets\":1") && rc_mw.contains("\"clipDuration\":0.5")
+    assert rc_pw.contains("\"actualSpeed\":2.4") && rc_pw.contains("\"applyToPoseCache\":true")
+    assert rc_cr.contains("\"hero_chained_pbik\"") && rc_cr.contains("\"nodes\":1")
+
+    // Also attach a MotionWarp-only actor ("runner") via `writeComponent` to prove root writeback
+    // updates BOTH `world.Poses` AND `pose_cache` joint 0 even without PoseWarp/ControlRig!
+    let run_goal: [f32; 3] = [-1.5f32, 0.25f32, 2.5f32]
+    let run_patch = "{\"entity\":\"runner\",\"component\":\"MotionWarp\",\"patch\":{\"enabled\":true,\"clipDuration\":0.5,\"target\":{\"name\":\"Sprint\",\"translation\":${json_fmt_v3(run_goal)},\"rotation\":${json_fmt_v4(IDENTITY)},\"startNorm\":0.0,\"endNorm\":1.0,\"mode\":\"fixedWindow\"}}}"
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", run_patch, tk0, terrain, others, mut physics, mut poses)) is .Ok(_)
+
+    // Also attach a ControlRig-only actor ("fallback_bot") with NO posture/cache to verify clean fallback to `base_pose`!
+    let fb_graph = ControlRigGraph.new("fb_rig", h.clone_hierarchy())
+    let fb_pbik = FullBodyPbikNode.new(0u32, 20u32)
+    fb_pbik.effectors.push(PbikEffector.pin(18u32, [-0.10f32, 0.05f32, 0.0f32]))
+    fb_pbik.effectors.push(PbikEffector.pin(21u32, [0.10f32, 0.05f32, 0.0f32]))
+    fb_pbik.effectors.push(PbikEffector.reach(14u32, [0.22f32, 1.85f32, 0.25f32], 1.0f32, false))
+    fb_graph.add_node(.FullBodyPbik { node: move fb_pbik })
+    st.attach_control_rig("fallback_bot", move fb_graph, true)
+
+    // 3. Step 30 ticks (0.5 s @ 60 Hz) through live `WorldPlugin.animation`!
+    for t in 1u32..=30u32 {
+        let tk = world.PluginTick.at(t, 99u32, 0.0f32)
+        assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut physics, mut poses)) is .Ok(())
+    }
+
+    // (a) Verify MotionWarp moved BOTH "hero" and "runner" in `world.Poses` right onto their warp targets!
+    let .Some(hero_pose_w) = poses.get_view("hero") else { assert false; return }
+    assert length3(sub3(hero_pose_w.at.translation, mw_goal)) < 0.002f32
+    assert quat_angle(qmul(mw_rot, qinv(hero_pose_w.at.rotation))) < 0.005f32
+
+    let .Some(runner_pose_w) = poses.get_view("runner") else { assert false; return }
+    assert length3(sub3(runner_pose_w.at.translation, run_goal)) < 0.002f32
+    let .Some(runner_root_mat) = world.PluginServices.joint(st, "runner", 0u32) else { assert false; return }
+    assert length3(sub3([runner_root_mat.w_axis.x, runner_root_mat.w_axis.y, runner_root_mat.w_axis.z], run_goal)) < 0.002f32
+
+    // (b) Verify LIVE POSE CHAINING on "hero":
+    //     1) Left hand (`joint 9`, un-constrained by PBIK!) STILL carries the live animated raised-arm height
+    //        from `hero_posture` (>> rest T-pose height!), proving live posture flowed through PoseWarp -> ControlRig!
+    //     2) Pelvis (`joint 0`) yaw was rotated by PoseWarp orientation warping (non-zero yaw != 0)!
+    //     3) Right hand (`joint 14`) hit the ControlRig PBIK target `< 2 mm` AND in `pose_cache` (`PoseProvider.joint`)
+    //        is placed in world space at `mw_goal + rot(mw_rot, cr_target)`!
+    let .Some(hero_cr_solved) = st.actor_control_rig_pose("hero") else { assert false; return }
+    assert hero_cr_solved.global_pos[9u64][1u64] > rest_l_hand_y + 0.15f32
+    assert std.f32.abs(yaw_from_quat(hero_cr_solved.global_rot[0u64])) > 0.05f32
+    assert length3(sub3(hero_cr_solved.global_pos[14u64], cr_target)) < 0.002f32
+
+    let hero_final_root = ActorPose.from_arrays(hero_pose_w.at.translation, hero_pose_w.at.rotation, [1.0f32, 1.0f32, 1.0f32])
+    let want_hero_hand_w = hero_final_root.world_point(cr_target)
+    let .Some(hero_hand_wmat) = world.PluginServices.joint(st, "hero", 14u32) else { assert false; return }
+    assert length3(sub3([hero_hand_wmat.w_axis.x, hero_hand_wmat.w_axis.y, hero_hand_wmat.w_axis.z], want_hero_hand_w)) < 0.002f32
+
+    // (c) Verify fallback actor ("fallback_bot") cleanly solved from explicit `base_pose`!
+    let .Some(fb_hand_mat) = world.PluginServices.joint(st, "fallback_bot", 14u32) else { assert false; return }
+    assert length3(sub3([fb_hand_mat.w_axis.x, fb_hand_mat.w_axis.y, fb_hand_mat.w_axis.z], [0.22f32, 1.85f32, 0.25f32])) < 0.002f32
+
+    // (d) Verify `writeComponent` detach cleanly removes all W14 components and restores dormancy (`.None`)!
+    let tk30 = world.PluginTick.at(30u32, 99u32, 0.0f32)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"MotionWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"PoseWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"hero\",\"component\":\"ControlRig\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"runner\",\"component\":\"MotionWarp\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert (try world.WorldPlugin.command(sim, mut st, "writeComponent", "{\"entity\":\"fallback_bot\",\"component\":\"ControlRig\",\"patch\":{\"detach\":true}}", tk30, terrain, others, mut physics, mut poses)) is .Ok(_)
+    assert st.anim.w14 is .None
+    assert !st.has_live_w14_runtime()
 }
