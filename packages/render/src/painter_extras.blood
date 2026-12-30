@@ -3333,14 +3333,20 @@ pub fn Painter.skin_mode(t: Painter) -> SkinMode {
 
 /// Synchronizes `SceneModels.geometry.joints` and `ROW_SKIN_DQ` / `ROW_SKIN_DQ_COMPACT` instance bits
 /// with `LivingModels.skin_mode` right before `SceneModels.send(...)`.
+/// Strictly O(1) with 0 instance scans when `skin_mode == .Lbs` and no DQ bits were ever applied.
 fn Painter.sync_living_skin_mode(mut t: Painter, mut k: Keeper) {
     if t.scene.is_empty() || t.scene[0u64].living.is_empty() { return }
     let mode = t.scene[0u64].living[0u64].skin_mode
+    let prev_flag = t.scene[0u64].living[0u64].last_applied_skin_flag
     let desired = t.scene[0u64].living[0u64].geometry_for_mode(
         t.scene[0u64].geometry.vertices,
         t.scene[0u64].geometry.indices,
     )
-    if desired.joints.id != t.scene[0u64].geometry.joints.id {
+    let geom_changed = desired.joints.id != t.scene[0u64].geometry.joints.id
+    if mode == .Lbs && prev_flag == 0u32 && !geom_changed {
+        return
+    }
+    if geom_changed {
         t.scene[0u64].geometry = desired
         t.scene[0u64].unbind(mut k)
     }
@@ -3353,14 +3359,16 @@ fn Painter.sync_living_skin_mode(mut t: Painter, mut k: Keeper) {
     let skin_mask = ROW_SKIN_DQ | ROW_SKIN_DQ_COMPACT
     let changed = false
     for i in 0u64..t.scene[0u64].lists.instances.len() {
-        let row = t.scene[0u64].lists.instances[i]
+        let row: view ObjectRow = t.scene[0u64].lists.instances[i]
         if (row.refs[1u64] & ROW_JOINT_MASK) == 0u32 { continue }
-        let next_z = (row.custom[2u64] & ~skin_mask) | want_flag
-        if next_z != row.custom[2u64] {
+        let cur_z = row.custom[2u64]
+        let next_z = (cur_z & ~skin_mask) | want_flag
+        if next_z != cur_z {
             t.scene[0u64].lists.instances[i].custom[2u64] = next_z
             changed = true
         }
     }
+    t.scene[0u64].living[0u64].last_applied_skin_flag = want_flag
     if changed {
         t.scene[0u64].lists.pool_full_dirty = true
     }
