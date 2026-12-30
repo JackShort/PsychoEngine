@@ -116,6 +116,39 @@ test "the clouds draw with the shader of the plugin" {
     }
 }
 
+test "cloud resolve gathers fresh Bayer neighbors and holds skipped stationary history" {
+    let shader = linked_text(WGSL_CLOUDS, TextOptions {})?
+    assert shader.contains("is_reset || cloud_on_phase(gid.xy)")
+    assert shader.contains("tap_stride = select(1, 2, cloud_on_phase(gid.xy))")
+    assert shader.contains("vec2i(ox, oy) * tap_stride")
+    assert shader.contains("clip_weight = select(smoothstep(0.75, 2.0, motion_px), 1.0, is_fresh)")
+    assert shader.contains("mix(hist_col, clamp(hist_col, box_lo, box_hi), clip_weight)")
+
+    // Interior sky, without forced silhouette or disocclusion rays. The old
+    // contiguous stencil sees one ray on each fresh site. The centered
+    // Bayer stencil must see nine there and the nearest two/four elsewhere.
+    let order = [0u64, 2u64, 3u64, 1u64]
+    for frame in 0u64..4u64 {
+        for site in 0u64..4u64 {
+            let count = 0u64
+            let x = 4u64 + site % 2u64
+            let y = 4u64 + site / 2u64
+            let phase = 2u64 * ((x ^ y) & 1u64) + (y & 1u64)
+            assert phase == order[site]
+            let step = if phase == frame { 2u64 } else { 1u64 }
+            for iy in 0u64..3u64 {
+                for ix in 0u64..3u64 {
+                    let nx = x + ix * step - step
+                    let ny = y + iy * step - step
+                    if order[nx % 2u64 + 2u64 * (ny % 2u64)] == frame { count += 1u64 }
+                }
+            }
+            if phase == frame { assert count == 9u64 }
+            else { assert count == 2u64 || count == 4u64 }
+        }
+    }
+}
+
 test "transparent, gas and particle shaders wire camera-to-effect cloud extinction" {
     let screen = linked_text(screen_text(), TextOptions {})?
     assert screen.contains("fn cloud_layer_to(")
