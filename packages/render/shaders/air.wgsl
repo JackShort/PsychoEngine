@@ -160,6 +160,21 @@ fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     }
     return radiance+throughput*base;
 }
+// The logarithmic slices can be wider than a distant volume. Clip the
+// segment (t in [-1,1]) to the ellipsoid in its own unit sphere. Returning
+// the midpoint and half length in t also gives the fraction of this slice
+// that contains mist. Use the closest point to avoid subtracting two large
+// squared distances in a grazing intersection.
+fn air_chord(origin:vec3f,delta:vec3f,delta_sq:f32)->vec2f{
+    let t=-dot(origin,delta)/delta_sq;
+    let closest=origin+delta*t;
+    let discriminant=1.-dot(closest,closest);
+    if discriminant<=0.{return vec2f(0.);}
+    let extent=sqrt(discriminant/delta_sq);
+    let a=max(-1.,t-extent);
+    let b=min(1.,t+extent);
+    return vec2f(a+b,max(0.,b-a))*.5;
+}
 // Temporal view-aligned 3D froxel pipeline:
 // Stage 1 (inject_medium): evaluates authored volumes, ambient height-fog
 // shadowed sun shafts and local-light scattering with temporal reprojection.
@@ -233,18 +248,49 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         let illumination=sunlight()*(vol_phase+.068);
         let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))+vec3f(.66,.81,1.29)*f.storm.y;
         let advect=vec3f(f.weather.x*.23,.02,f.weather.x*.054)*f.eye.w;
+        let half_ray=ray*((hi-lo)*.5);
+        let padding=abs(half_ray);
         for(var k=0u;k<f.air_counts.x;k++){
             let volume=f.air[k];
-            let sigma=air_density_adv(volume,p,advect);
+            let offset=p_center-volume.center.xyz;
+            if any(abs(offset)>volume.radius.xyz+padding){continue;}
+            let axis=half_ray/volume.radius.xyz;
+            let axis_sq=dot(axis,axis);
+            let thin=axis_sq>.25;
+            var location=p;
+            var fraction=1.;
+            var sigma=0.;
+            if thin{
+                let chord=air_chord(offset/volume.radius.xyz,axis,axis_sq);
+                if chord.y<=0.{continue;}
+                fraction=chord.y;
+                location=p_center+half_ray*chord.x;
+                // Three-point Gauss quadrature over the occupied interval.
+                // A single jittered tap can miss it or fill the entire slice.
+                let dx=half_ray*(fraction*.7745966692);
+                let edges=air_density_adv(volume,location-dx,advect)+air_density_adv(volume,location+dx,advect);
+                sigma=(8.*air_density_adv(volume,location,advect)+5.*edges)/18.;
+            }else{
+                sigma=air_density_adv(volume,p,advect);
+            }
             if sigma<=.00001{continue;}
-            if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
+            var visibility=sun_vis;
+            if thin{
+                visibility=air_sun_shadow(location)*cloud_shadow(location);
+            }else if sun_vis<0.{
+                sun_vis=air_sun_shadow(p)*cloud_shadow(p);
+                visibility=sun_vis;
+            }
+            // Self-shadow uses local density. Only the integrated terms are
+            // averaged over the full step that integrate_medium will take.
             let reach=volume.center.w*.57;
-            let shade=exp(-reach*(.54*air_density_adv(volume,p+f.sun.xyz*reach,advect)+sigma*.25));
+            let shade=exp(-reach*(.54*air_density_adv(volume,location+f.sun.xyz*reach,advect)+sigma*.25));
             let powder=1.-exp(-sigma*reach*2.);
-            let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
-            scatter+=sigma*lighting*volume.albedo.xyz;
-            weight+=sigma*volume.albedo.xyz;
-            extinction+=sigma;
+            let lighting=ambient+illumination*visibility*(.1+.9*shade)*(.84+powder*.45);
+            let mean=sigma*fraction;
+            scatter+=mean*lighting*volume.albedo.xyz;
+            weight+=mean*volume.albedo.xyz;
+            extinction+=mean;
         }
         if extinction>0.&&f.air_counts.y>0u{
             scatter+=weight*air_lamps(p,ray,extinction);
@@ -269,12 +315,16 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     var cur=vec4f(min(scatter,vec3f(64.)),extinction);
     // Temporal reprojection into previous frame's froxel scatter grid.
     if (f.settings.y&1u)==0u&&f.prev_eye.w>3.5{
-        let prev_clip=f.previous*vec4f(p_center,1.);
+        // Scatter texel i represents interval [i-1,i] in logarithmic depth.
+        // Reproject its log midpoint to the corresponding texel centre. The
+        // integrated grid in resolve_medium still stores the far boundaries.
+        let history_p=f.eye.xyz+ray*(base_scale*sqrt(r_step)-1.);
+        let prev_clip=f.previous*vec4f(history_p,1.);
         let prev_uv=uv_for(prev_clip);
-        let prev_d=length(p_center-f.prev_eye.xyz);
+        let prev_d=length(history_p-f.prev_eye.xyz);
         if prev_clip.w>.05&&all(prev_uv>vec2f(.005))&&all(prev_uv<vec2f(.995))&&prev_d<f.prev_eye.w*.99{
             let prev_slice=air_depth(prev_d,f.air_reach.y,f.prev_eye.w);
-            let prev_z=(prev_slice*(f32(size.z)-1.)+.5)/f32(size.z);
+            let prev_z=(prev_slice*(f32(size.z)-1.)+1.)/f32(size.z);
             let hist=textureSampleLevel(medium_prev,interpolate_color,vec3f(prev_uv,prev_z),0.);
             let blend=select(.82,.87,jittered);
             // What was behind something then has no history.
