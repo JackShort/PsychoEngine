@@ -4,7 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,displayPreferences,ANTI_ALIASING_MODES} from './resolution.mjs'
+import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,displayPreferences,startupPreferences,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -38,8 +38,8 @@ const cadence=new Cadence()
 const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey))
 let qualityChoice,profile,outputResolution,antiAliasing,shadowLimit
 let renderFeatures={},reportDisplay=false
-function restoreDisplay(){
-  const saved=displayPreferences(displayInputs.preferences)
+function restoreDisplay(config){
+  const saved=startupPreferences(displayInputs,config)
   qualityChoice=saved.quality
   outputResolution=saved.outputResolution
   antiAliasing=saved.antiAliasing
@@ -988,6 +988,9 @@ function feedbackReceived(packet,list){
 function receive({data:d}){
  switch(d.type){
    case 'world':{
+      restoreDisplay(d.presentation?.startup)
+      view=size()
+      actions()
       openDevices()
       game=d.game;hud=d.initial
       presentation=d.presentation||{}
@@ -1431,12 +1434,7 @@ try{
  if(unsupported)throw unsupported
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
- worker.addEventListener('message',afterRules(receive,fatal,bindings=>{
-   connectDisplay(bindings)
-   restoreDisplay()
-   view=size()
-   actions()
- }))
+ worker.addEventListener('message',afterRules(receive,fatal,bindings=>connectDisplay(bindings)))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
  send('init',{canvas,renews:true,build,displayInputs,renderer:outputOptions()},[canvas])

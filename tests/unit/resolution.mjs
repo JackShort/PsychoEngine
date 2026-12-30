@@ -463,6 +463,27 @@ test('asymmetric hysteresis dampens sawtooth scale chatter under oscillating bor
   assert.ok(r.scale>=0.50&&r.scale<=0.85,`expected TSR to ride cleanly in 0.50..0.85 (got ${r.scale})`)
 })
 
+test('a desktop project preference agrees across worker and page and respects saved choices',async()=>{
+  const settings=await import('../../web/resolution.mjs')
+  const defaults={desktopWebQuality:'high'}
+  for(const [choice,expected,extra] of [
+    [null,'high',{}],['auto','standard',{}],['compact','compact',{}],['ultra','ultra',{}],
+    [null,'mobile',{mobile:true}],[null,'compact',{cores:4}],[null,'compact',{w:700}]
+  ]){
+    const preferences=Object.freeze({quality:choice,resolution:1})
+    const raw={w:2048,h:1152,dpr:1.25,cores:12,mobile:false,preferences,...extra}
+    const worker=bootDisplay(bindings,raw,undefined,defaults)
+    const page=settings.startupPreferences(raw,defaults)
+    assert.equal(worker.profile,expected)
+    assert.equal(deviceProfile(page.quality,raw.mobile,raw.w,raw.cores),expected)
+    assert.equal(worker.scale,1)
+    if(expected==='high'){
+      assert.deepEqual([worker.resolveWidth,worker.resolveHeight],[2560,1440])
+      assert.equal(bootDisplay(bindings,raw).profile,'standard')
+    }
+  }
+})
+
 test('worker boot and live surface use the compiled grid before any resize',()=>{
   const screen={w:1920,h:1080,dpr:3,choice:'auto',mobile:false,cores:0,mode:'auto',fixed:NaN}
   for(const [extra,profile,scale,rw,rh] of [

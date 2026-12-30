@@ -1295,7 +1295,7 @@ async function start(data) {
   streamPolicy=new bindings.StreamPolicy()
   if(data.displayInputs){
     const {bootDisplay}=await import('./resolution.mjs')
-    const grid=bootDisplay(bindings,data.displayInputs,streamPolicy.display)
+    const grid=bootDisplay(bindings,data.displayInputs,streamPolicy.display,manifest.presentation?.startup)
     ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=grid)
     antiAliasing=grid.antiAliasing??antiAliasing
   }

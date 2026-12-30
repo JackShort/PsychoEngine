@@ -68,7 +68,10 @@ A browser does not say how much memory a card has. There the pools keep the tier
 
 ## The tier
 
-A browser page chooses between Mobile, Compact and Standard [as before](mobile.md#choosing-a-tier). The desktop player chooses from the graphics card:
+A browser page normally chooses between [Mobile, Compact and Standard](mobile.md#choosing-a-tier).
+Set `presentation.startup.desktopWebQuality` in `ui/config.json` to choose the initial tier on browsers that would start at Standard. Valid values are `mobile`, `compact`, `standard`, `high` and `ultra`. This leaves Mobile and Compact detection intact. The worker and the page apply the choice before the first picture, without saving it. A player's own saved choice, including Auto, always takes priority. Render scale and output resolution are independent.
+
+The desktop player chooses from the graphics card:
 
 | Graphics card | Tier |
 | --- | --- |
