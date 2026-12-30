@@ -142,6 +142,18 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.write("packages/render/shaders/a.wgsl", "changed")
         self.assertNotEqual(player.source_digest(self.root), initial)
 
+    def test_a_linked_game_gets_every_package_that_its_copy_links(self):
+        self.sources()
+        self.write("plugins/snow/package.blood", 'Package { name: "pe-snow", deps: [Dep { name: "art-cook" }] }\n')
+        self.write("packages/art-cook/package.blood", 'Package { name: "art-cook", deps: [Dep { name: "art" }] }\n')
+        self.write("packages/art/package.blood", 'Package { name: "art", deps: [] }\n')
+        self.write("packages/art/checks/package.blood", 'Package { name: "art-checks", deps: [] }\n')
+        self.write("plugins/snow/checks/package.blood", 'Package { name: "snow-checks", deps: [] }\n')
+        self.assertEqual(player.sources(self.root), [
+            "workspace.blood", "packages/art", "packages/art-cook", "packages/render",
+            "plugins/cloth", "plugins/snow", "targets/player-desktop",
+        ])
+
     def test_both_players_are_marked_with_their_sources(self):
         self.sources()
         sources = player.player_sources.digest(self.root)
@@ -290,7 +302,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         self.assertEqual(Path(out["player"]), self.root / "target/client/player_bg.wasm")
 
     def test_a_player_with_the_path_tracer_does_not_ship(self):
-        shader = (ROOT / "packages/render/shaders/path_trace.wgsl").read_bytes()
+        shader = (ROOT / "plugins/path-tracer/shaders/path_trace.wgsl").read_bytes()
         self.assertIn(player.release_env.TRACER, shader)
         with self.assertRaisesRegex(ValueError, "holds the path tracer"):
             self.build("macos-arm64", "macos-arm64", payload=b"player" + shader)

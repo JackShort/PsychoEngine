@@ -55,37 +55,13 @@ def target_triple(target, here=None):
     return TARGETS[target]
 
 
-# Venom source roots a linked game is staged from.
-SOURCES = (
-    "workspace.blood",
-    "pkg",
-    "packages/art",
-    "packages/boolean",
-    "packages/interface",
-    "packages/kernel",
-    "packages/overlay",
-    "packages/pe-codec",
-    "packages/pe-gpu-abi",
-    "packages/pe-math",
-    "packages/pe-play",
-    "packages/pe-linked",
-    "packages/pe-menu",
-    "packages/pe-plugin",
-    "packages/pe-project",
-    "packages/pe-script",
-    "packages/pe-stage",
-    "packages/pe-stock",
-    "packages/pe-walk",
-    "packages/recipe",
-    "packages/render",
-    "packages/sound",
-    "packages/test-plugin",
-    "packages/unwrap",
-    "packages/world",
-    "plugins",
-    "ffi",
-    "targets/player-desktop",
-)
+def sources(root=ROOT):
+    """What the copy of the workspace holds that a linked game is built in: the player, every plugin and
+    native library that the game may name, and all that these link by their own manifests."""
+    folders = player_sources.linked(root, player_sources.PLAYER, ("pkg", "plugins", "ffi"))
+    # A package inside the folder of another comes with that one.
+    tops = [folder for folder in folders if not any(other in folder.parents for other in folders)]
+    return ["workspace.blood", *(folder.relative_to(root).as_posix() for folder in tops)]
 
 
 def require(condition, reason):
@@ -230,9 +206,9 @@ def native(binary, jobs=None, entry=ENTRY):
         # a running player read them from the copy kept below, and the player itself is stripped.
         cmd.append("--symbols")
     # A linked game is built from a staged copy. The mark names the checkout it was copied from.
-    sources = player_sources.digests(ROOT, [player_sources.PLAYER])
+    digests = player_sources.digests(ROOT, [player_sources.PLAYER])
     print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
-    with link_game.native_workspace(ROOT, SOURCES) as workspace:
+    with link_game.native_workspace(ROOT, sources()) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
         db_dir.mkdir(parents=True, exist_ok=True)
@@ -240,7 +216,7 @@ def native(binary, jobs=None, entry=ENTRY):
     require(built.is_file(), f"Venom build did not produce {built}")
     if link and entry == ENTRY:
         link.verify_player(built)
-    player_sources.mark(built, sources, ROOT)
+    player_sources.mark(built, digests, ROOT)
 
     if built.suffix == ".exe":
         release_env.windows_stack(built)
