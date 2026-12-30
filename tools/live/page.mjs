@@ -100,6 +100,12 @@ export function instrument() {
   }
   globalThis.__surfaceSession={
     status(){return {frame:latest?.frame,tick:latest?.tick,phase:document.body.dataset.phase,observed:count,lastInput:seq}},
+    // Whether the game takes what a player does. Behind its loading screen it already draws, but it
+    // drops every key, so that a game which was started there would wait in its menu for ever.
+    opened(){
+      const phase=document.body?.dataset.phase
+      return phase==='failure'?'failed':count>=2&&phase!=='loading'&&'open'
+    },
     engage(){active=true},
     async snapshot(frame){
       const limit=now()+2200
