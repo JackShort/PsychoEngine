@@ -150,6 +150,16 @@ pub fn JointAxis.new(a: SolverBody, b: SolverBody, n: pe_math.DVec3, ra: pe_math
     JointAxis { n, ra, rb, ia, ib, inv_mass, eff_mass }
 }
 
+/// A rotor turning about a principal axis has no gyroscopic coupling to
+/// the two locked directions. Ignore roundoff in the normalized axis.
+@deterministic
+@inline
+priv fn skew_hinge_axis(body: SolverBody, axis: pe_math.DVec3) -> bool {
+    if !body.dynamic { return false }
+    let response = body.inv_inertia.mul_vec3(axis)
+    response.cross(axis).length_squared() > 1.0e-14 * response.length_squared()
+}
+
 @deterministic
 @inline
 pub fn JointAxis.linear(a: SolverBody, b: SolverBody, u: pe_math.DVec3, v: pe_math.DVec3, n: pe_math.DVec3) -> JointAxis {
@@ -201,6 +211,7 @@ pub struct JointRow {
     pub pair: LocalPair
     pub joint_index: u32
     pub kind: RowKind
+    pub skew_hinge: bool = false
     pub axis: JointAxis
     pub softness: Softness
     pub bias: f64
@@ -211,6 +222,17 @@ pub struct JointRow {
     pub max_j: f64
     pub impulse: f64
     pub rest_error: f64
+}
+
+/// On a skew hinge the rotor's free spin changes its inertia relative
+/// to the locked directions. Using the pre-drift response can do work
+/// on a passive rotor. Retain the row directions and impulse for this
+/// substep, but project with both bodies' current inverse inertia.
+@deterministic
+@inline
+pub fn JointRow.refresh_hinge(mut row: JointRow, a: SolverBody, b: SolverBody) {
+    if !row.skew_hinge { return }
+    row.axis = JointAxis.new(a, b, row.axis.n, row.axis.ra, row.axis.rb)
 }
 
 priv const F64_INF: f64 = 1.0e308
@@ -480,6 +502,9 @@ pub fn build_substep_rows(
                 let n1 = aa.cross(t)
                 rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n0), target.dot(n0), softness))
                 rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n1), target.dot(n1), softness))
+                if skew_hinge_axis(a, aa) || skew_hinge_axis(b, ab) {
+                    for ri in first..rows.len() { rows[ri].skew_hinge = true }
+                }
             }
         }
         .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
@@ -2376,6 +2401,10 @@ pub fn JointWorkspace.relax(mut ws: JointWorkspace, mut bodies: [SolverBody], in
     ws.gradient.interrupt()
     let guided = ws.is_tangled(bodies)
     let nr = ws.rows.len()
+    for i in 0u64..nr {
+        let pair = ws.rows[i].pair
+        ws.rows[i].refresh_hinge(bodies[pair.a.to_u64()], bodies[pair.b.to_u64()])
+    }
     for pass in 0u64..passes.relax {
         let done = if guided {
             ws.gradient.before(ws.rows.view_of(), bodies, inv_h, false)
