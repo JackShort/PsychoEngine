@@ -9,7 +9,18 @@ import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,st
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),shown=new ShownCanvas(surface),startup=byId('startup'),mirror=byId('semantics')
-const loadingText=startup.textContent
+const sign=startup.firstElementChild,loadingText=sign.textContent
+// The line of the opening screen goes on slowly towards the next stage, for
+// no stage tells how far it is.
+const stages=[.12,.48,.66,.9,1]
+let loaded=0
+function arrived(amount){
+  if(amount<=loaded)return
+  loaded=amount
+  const next=stages.find(s=>s>amount)??1
+  startup.style.setProperty('--pace',amount<1?'7s':'.3s')
+  startup.style.setProperty('--done',amount+(next-amount)*.8)
+}
 lookUnderMouse(globalThis,mirror.parentElement)
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
 const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
@@ -1043,7 +1054,7 @@ function receive({data:d}){
       startupGate=materialGate(presentation.startup,d.earlyMaterials)
       if(startupGate?.waiting)phase='loading'
       firstView=viewGate(presentation.startup)
-      ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed})
+      ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});arrived(.9)
       if(document.hidden)loadUnseen();break
    case 'recovered':
       shown.show()
@@ -1068,7 +1079,10 @@ function receive({data:d}){
       break
    }
    // The first screen has no progress, so it only says why it takes long.
-   case 'load':if(d.slow!==undefined)startup.textContent=d.slow?d.caption:loadingText;break
+   case 'load':
+      arrived(d.amount)
+      if(d.slow!==undefined)sign.textContent=d.slow?d.caption:loadingText
+      break
    case 'notice':sample(errors,d.reason||d.text);break
    case 'state':
       hud=d.hud
@@ -1174,7 +1188,7 @@ function receive({data:d}){
         // Keep the initial loading indicator until animated autofocus can
         // receive the first key. An invisible button cannot strand a player.
         if(paint.playable&&!firstView?.waiting){
-          playable=startup.hidden=true;surface.focus({preventScroll:true})
+          playable=startup.hidden=true;arrived(1);surface.focus({preventScroll:true})
           mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending,...(firstView&&{view:firstView.status})})
           audio?.preload().catch(e=>sample(errors,e.message))
         }
