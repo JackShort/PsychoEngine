@@ -8767,7 +8767,11 @@ export class FrameClock {
       : decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, len))
     return JSON.parse(raw)
   }
-  overlap(game) {
+  overlap(game, held) {
+    if (held !== undefined && typeof this._exports.pe_frame_level_edge === 'function') {
+      const e = this._exports
+      return withU8(e, held, (p, n) => e.pe_frame_level_edge(this._handle, game._handle, p, n))
+    }
     return this._exports.pe_frame_overlap(this._handle, game._handle)
   }
   displayInterval(game, data) {

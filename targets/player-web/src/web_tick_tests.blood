@@ -177,6 +177,36 @@ test "Worker snapshots have one owner and a bounded fallback" {
     assert pe_game_close(gh)
 }
 
+test "web level edge applies the pulse once and restores the same controls as owner stepping" {
+    let source = r#"{
+      "game":{"schema":1,"id":"edges","name":"Control edges","scene":"main","seed":7,
+        "tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{
+        "levels":{"version":1,"initial":"a","shared":["common"],
+          "scenes":{"a":{},"b":{"tags":["other"],"camera":"b_cam"}}}}},
+      "scene":{"schema":1,"scene":"main","entities":[
+        {"id":"a_cam","name":"A","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"common","name":"Common","components":{}},
+        {"id":"b_cam","name":"B","tags":["other"],"components":{"Transform":{"translation":[0,2,9]},"Camera":{"target":[0,0,0],"fov":60}}}
+      ]},"scripts":{"game":""},"assets":{}
+    }"#
+    let .Ok(serial) = WebGameSession.open(source, []) else { assert false; return }
+    let .Ok(batched) = serial.clone_copy() else { assert false; return }
+    let pulse = r#"{"moveY":1,"subtick":{"moveY":0.24}}"#
+    let held = r#"{"moveY":1}"#
+    for n in [1u32, 2u32, 6u32] {
+        assert serial.controls(pulse) is .Ok(_)
+        assert batched.controls(pulse) is .Ok(_)
+        assert serial.advance_levels_profiled(1u32) == .Ok(1u32)
+        if n > 1u32 {
+            assert serial.controls(held) is .Ok(_)
+            assert serial.advance_levels_profiled(n - 1u32) == .Ok(n - 1u32)
+        }
+        assert batched.advance_level_edge(n, held) == .Ok(n)
+        assert serial.digest() == batched.digest()
+        assert serial.run.saved_recording().text() == batched.run.saved_recording().text()
+    }
+}
+
 test "An authoritative batch transfers one owner through completion or cancellation" {
     let text: [u8] = WORKER_WORLD
     let owner = pe_game_open(text, [])

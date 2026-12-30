@@ -139,6 +139,10 @@ priv struct WebFrameClock {
     // Only already-due ticks may overlap drawing. Their exact fractional
     // time belongs to the following submitted picture.
     available: bool = false
+    // Only an explicit one-tick control edge on a resident level can
+    // restore its held controls on the game worker during this draw.
+    level_edge: bool = false
+    restore_controls: str = ""
     overlap: bool = false
     sent: bool = false
     fraction: f64 = 0.0
@@ -253,9 +257,12 @@ priv fn WebFrameClock.begin(mut c: WebFrameClock, request: WebFrameInput) {
     let replay = request.levels && request.stopping && !request.input && request.stop_tick > request.tick &&
         request.stop_tick - request.tick > c.plan.steps
     let regular = !request.stopping && (!request.levels || request.input)
-    c.available = (regular || replay) && !request.menu && !request.timeline &&
-        !request.worker && request.asynchronous && !request.stereo && !request.hold && !request.pulse &&
+    let eligible = (regular || replay) && !request.menu && !request.timeline &&
+        !request.worker && request.asynchronous && !request.stereo && !request.hold &&
         !request.ended && request.play && request.speed == 1.0
+    c.available = eligible && !request.pulse
+    c.level_edge = eligible && regular && request.levels && request.input && request.pulse
+    c.restore_controls = ""
     c.levels = request.levels
     c.timeline = request.timeline
     c.menu = request.menu
@@ -608,14 +615,33 @@ pub fn pe_frame_views(handle: u64, targets: bool, mut rows: [f64]) -> bool {
 /// mailbox to service. Never send an unsampled guest or cross a stop tick.
 @export("pe_frame_overlap")
 pub fn pe_frame_overlap(clock: u64, game: u64) -> u32 {
+    reserve_draw_ticks(clock, game, [])
+}
+
+/// A discrete keyboard edge is consumed on the first due tick only. A
+/// supplied held state lets the worker release it before any later ticks.
+/// Pointer deltas and ordinary non-level prediction retain their own path.
+@export("pe_frame_level_edge")
+pub fn pe_frame_level_edge(clock: u64, game: u64, held: [u8]) -> u32 {
+    if held.is_empty() { return 0u32 }
+    reserve_draw_ticks(clock, game, held)
+}
+
+priv fn reserve_draw_ticks(clock: u64, game: u64, held: [u8]) -> u32 {
     let .Some(cb) = std.hot.try_box_take<std.Box<WebFrameClock>>(clock) else { return 0 }
     defer { std.hot.box_put<std.Box<WebFrameClock>>(clock, move cb) }
     let c = cb.view_of_mut()
-    if !c[0].available { return 0 }
+    if held.is_empty() {
+        if !c[0].available { return 0 }
+    } else if !c[0].level_edge { return 0 }
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return 0 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(game, move gb) }
-    if !gb.view_of()[0].batchable() { return 0 }
-    c[0].reserve_batch()
+    let session = gb.view_of()
+    if !session[0].batchable() { return 0 }
+    if !held.is_empty() && session[0].run.state.play.runtime.levels is .None { return 0 }
+    let count = c[0].reserve_batch()
+    if count > 1u32 && !held.is_empty() { c[0].restore_controls = std.text.from_utf8_lossy(held) }
+    count
 }
 
 /// Overlap at most a tenth of a second. For a longer stall, advance the
@@ -643,7 +669,8 @@ pub fn pe_batch_open(owner: u64, clock: u64) -> u64 {
         std.hot.box_put<std.Box<WebGameSession>>(owner, move gb)
         return 0
     }
-    let pending = WebTickBatch { owner, first, count: c[0].plan.steps, game: [] }
+    let pending = WebTickBatch { owner, first, count: c[0].plan.steps, game: [],
+        restore_controls: c[0].restore_controls.clone() }
     let .Ok(mail) = std.hot.try_box_new_shared<WebTickBatch>(move pending) else {
         std.hot.box_put<std.Box<WebGameSession>>(owner, move gb)
         return 0
@@ -825,6 +852,40 @@ test "A level handoff charges only its accepted prefix and never predicts throug
     r.pulse = true
     c.begin(r)
     assert !c.available
+}
+
+test "web level edge requires a discrete live game and explicit control restoration" {
+    let c = WebFrameClock.new()
+    let r = WebFrameInput {
+        tick: 7u32, elapsed: 2.0 / 60.0, speed: 1.0, stopping: false, stop_tick: 0u32
+        hold: false, levels: true, timeline: false, menu: false, stereo: false
+        ended: false, worker: false, publish: false, asynchronous: true
+        play: true, input: true, pulse: true, live: false
+    }
+    c.begin(r)
+    assert c.level_edge && !c.available && !c.overlap
+    assert c.plan.pulse && c.plan.steps == 2u32
+    c.restore_controls = "{}"
+    r.hold = true
+    c.begin(r)
+    assert !c.level_edge && c.restore_controls.is_empty()
+    r.hold = false
+    r.levels = false
+    c.begin(r)
+    assert !c.level_edge && !c.available
+    r.levels = true
+    r.stopping = true
+    r.stop_tick = 12u32
+    c.begin(r)
+    assert !c.level_edge
+    r.stopping = false
+    r.asynchronous = false
+    c.begin(r)
+    assert !c.level_edge
+    r.asynchronous = true
+    r.pulse = false
+    c.begin(r)
+    assert !c.level_edge && c.available
 }
 
 test "A fresh look pulse follows completed worker ticks without losing its preview" {

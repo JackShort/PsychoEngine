@@ -1757,8 +1757,13 @@ async function render(data) {
   if(steps)ticksRetired=false
   // A display interval shorter than one tick still needs the same
   // interpolation phase as its neighbors. A zero count starts no work.
+  // A subtick key press is a one-tick pulse, followed by the held keys.
+  // Sending both together keeps a press on the same interpolation phase
+  // as the surrounding ride. Look deltas still use the owner preview.
+  const edge=levels&&plan.pulse&&data.pulse?.subtick&&Object.keys(data.pulse).length===1
+    ?JSON.stringify(data.input):undefined
   const batch=ticks&&renderer._scenePainter&&(!levels||
-    (!resume&&!levelHeld&&!enhancedInputHandle&&levels.canOverlap(g)))?frameClock.overlap(g):0
+    (!resume&&!levelHeld&&!enhancedInputHandle&&levels.canOverlap(g)))?frameClock.overlap(g,edge):0
   let inputTick=0
   let sampled=false
   if(plan.cancelHold)hold=null
@@ -1792,12 +1797,13 @@ async function render(data) {
       if(!batch)advance(steps)
     }else {
       if(plan.pulse){
-        g.controls(JSON.stringify({...data.input,...data.pulse}))
+        const recorded=g.controls(JSON.stringify({...data.input,...data.pulse}))
         controlKey=null
-        advance(1)
+        if(batch)inputTick=recorded
+        else advance(1)
       }
       const remaining=steps-plan.pulse
-      if(remaining&&!g.ended()){
+      if(remaining&&!g.ended()&&!(batch&&plan.pulse)){
         if(plan.controls){
           const key=JSON.stringify(data.input)
           if(key!==controlKey){
@@ -1882,6 +1888,9 @@ async function render(data) {
   }
   syncArcadeVideosBeforeDraw(pictureTick,data)
   const submittedFrame=renderer.draw(g,JSON.stringify(opts),batch?ticks:null,frameClock)
+  // Only a second accepted tick restores the held state. A skipped
+  // surface or a one-tick transition leaves it for the next sample.
+  if(batch&&plan.pulse&&g.tick()>tickBeforeStep+1)controlKey=edge
   if(batch&&levels&&g.levelFlags()!==0)levels.observe(g,JSON.parse(g.levelStatus()))
   // The game has returned to the owner. A drawn picture can predate the
   // completed batch, and a skipped surface can follow synchronous steps.

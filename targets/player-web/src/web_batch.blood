@@ -8,6 +8,7 @@ struct WebTickBatch {
     first: u32
     count: u32
     game: Vec<std.Box<WebGameSession>>
+    restore_controls: str = ""
     started: bool = false
     finished: bool = false
     accepted: bool = false
@@ -28,13 +29,26 @@ pub fn pe_batch_run(mail: u64) -> u32 {
     // A control can request a level change inside this batch. Stop on the
     // request and let the owner load and activate the next level. The clock
     // only debits the steps that actually advanced this session.
-    batch.accepted = if gl[0].run.state.play.runtime.levels is .Some(_) {
+    batch.accepted = if !batch.restore_controls.is_empty() {
+        gl[0].advance_level_edge(batch.count, batch.restore_controls) is .Ok(_)
+    } else if gl[0].run.state.play.runtime.levels is .Some(_) {
         gl[0].advance_levels_profiled(batch.count) is .Ok(_)
     } else {
         gl[0].advance(batch.count) is .Ok(_)
     }
     batch.finished = true
     gl[0].run.state.tick - batch.first
+}
+
+/// Mirror the owner's level step. If an edge requests another level,
+/// leave its activation and any unconsumed time to the original owner.
+fn WebGameSession.advance_level_edge(mut g: WebGameSession, count: u32, held: str) -> Result<u32, str> {
+    if count < 2u32 { return g.advance_levels_profiled(count) }
+    let paid = g.advance_levels_profiled(1u32)?
+    if paid == 0u32 || g.level_flags() != 0u32 { return .Ok(paid) }
+    let _ = g.controls(held)?
+    let rest = g.advance_levels_profiled(count - 1u32)?
+    .Ok(paid + rest)
 }
 
 /// Return even a failed batch. The caller can inspect last_err and inspect
