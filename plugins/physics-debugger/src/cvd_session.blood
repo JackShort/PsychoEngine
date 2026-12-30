@@ -1,0 +1,824 @@
+/// Chaos Visual Debugger (CVD) recorder, scrubbable playback session inspector,
+/// trajectory/contact/tunneling/divergence queries, and `PhysicsDebuggerPlugin` (`AuthorPlugin`).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, 0 bytes in shipped players).
+namespace pe_physics_debugger
+
+pub const PHYSICS_DEBUGGER_PLUGIN_ID: str = "physics-debugger"
+
+// ============================================================================
+// CvdRecorder — Incremental Keyframe + Delta Telemetry Recorder
+// ============================================================================
+
+/// Records live `world.Physics` ticks into a compact keyframe+delta `CvdArchive`
+/// and encodes lossless `CVD1` binary streams.
+pub struct CvdRecorder {
+    pub keyframe_interval: u32
+    priv archive: CvdArchive
+    priv last_frame: Option<world.PhysicsDebugFrame>
+}
+
+pub fn CvdRecorder.new(keyframe_interval: u32 = 30u32) -> CvdRecorder {
+    let kfi = if keyframe_interval == 0u32 { CVD_DEFAULT_KEYFRAME_INTERVAL } else { keyframe_interval }
+    CvdRecorder {
+        keyframe_interval: kfi
+        archive: CvdArchive.empty(kfi)
+        last_frame: .None
+    }
+}
+
+@inline
+pub fn CvdRecorder.frame_count(r: CvdRecorder) -> u64 {
+    r.archive.frames.len()
+}
+
+pub fn CvdRecorder.clear(mut r: CvdRecorder) {
+    r.archive = CvdArchive.empty(r.keyframe_interval)
+    r.last_frame = .None
+}
+
+/// Appends an already-captured `PhysicsDebugFrame` directly into the compressed keyframe+delta archive.
+pub fn CvdRecorder.record_debug_frame(mut r: CvdRecorder, move frame: world.PhysicsDebugFrame) {
+    let idx = r.archive.frames.len()
+    let is_kf = idx == 0u64 || (idx % r.keyframe_interval.to_u64()) == 0u64
+    let kf_idx: u32 = if is_kf {
+        idx.to_u32()
+    } else {
+        r.archive.frames[idx - 1u64].keyframe_index
+    }
+    let digest = cvd_frame_digest(frame)
+    if is_kf {
+        let bodies = Vec.with_capacity<world.PhysicsDebugBody>(frame.bodies.len())
+        for i in 0u64..frame.bodies.len() { bodies.push(frame.bodies[i].clone_body()) }
+        let contacts = Vec.with_capacity<world.PhysicsDebugContact>(frame.contacts.len())
+        for i in 0u64..frame.contacts.len() { contacts.push(frame.contacts[i].clone_contact()) }
+        let joints = Vec.with_capacity<world.PhysicsDebugJoint>(frame.joints.len())
+        for i in 0u64..frame.joints.len() { joints.push(frame.joints[i].clone_joint()) }
+        let fields = Vec.with_capacity<world.PhysicsField>(frame.fields.len())
+        for i in 0u64..frame.fields.len() { fields.push(frame.fields[i].clone_field()) }
+        let queries = Vec.with_capacity<world.PhysicsQueryTrace>(frame.queries.len())
+        for i in 0u64..frame.queries.len() { queries.push(frame.queries[i].clone_trace()) }
+        r.archive.frames.push(CvdStoredFrame {
+            is_keyframe: true
+            keyframe_index: kf_idx
+            tick: frame.tick
+            gravity_override: .Some(frame.gravity)
+            keyframe_bodies: move bodies
+            body_deltas: Vec.new<CvdBodyDelta>()
+            contacts: move contacts
+            joints: move joints
+            fields_override: .Some(move fields)
+            queries: move queries
+            digest: digest
+        })
+    } else {
+        let prev = match r.last_frame {
+            .Some(pf) => pf.clone_frame()
+            .None => world.PhysicsDebugFrame {
+                tick: 0u64
+                gravity: [0.0f32, -9.81f32, 0.0f32]
+                bodies: Vec.new<world.PhysicsDebugBody>()
+                contacts: Vec.new<world.PhysicsDebugContact>()
+                joints: Vec.new<world.PhysicsDebugJoint>()
+                fields: Vec.new<world.PhysicsField>()
+                queries: Vec.new<world.PhysicsQueryTrace>()
+            }
+        }
+        let grav_same = std.f32.to_bits(prev.gravity[0u64]) == std.f32.to_bits(frame.gravity[0u64])
+            && std.f32.to_bits(prev.gravity[1u64]) == std.f32.to_bits(frame.gravity[1u64])
+            && std.f32.to_bits(prev.gravity[2u64]) == std.f32.to_bits(frame.gravity[2u64])
+        let grav_opt: Option<[f32; 3]> = if grav_same { .None } else { .Some(frame.gravity) }
+
+        let fields_same = prev.fields.len() == frame.fields.len()
+        if fields_same {
+            for fi in 0u64..frame.fields.len() {
+                if prev.fields[fi] != frame.fields[fi] {
+                    fields_same = false
+                    break
+                }
+            }
+        }
+        let fields_opt: Option<Vec<world.PhysicsField>> = if fields_same {
+            .None
+        } else {
+            let fs = Vec.with_capacity<world.PhysicsField>(frame.fields.len())
+            for fi in 0u64..frame.fields.len() { fs.push(frame.fields[fi].clone_field()) }
+            .Some(move fs)
+        }
+
+        let deltas = compute_body_deltas(prev.bodies.view_of(), frame.bodies.view_of())
+        let contacts = Vec.with_capacity<world.PhysicsDebugContact>(frame.contacts.len())
+        for i in 0u64..frame.contacts.len() { contacts.push(frame.contacts[i].clone_contact()) }
+        let joints = Vec.with_capacity<world.PhysicsDebugJoint>(frame.joints.len())
+        for i in 0u64..frame.joints.len() { joints.push(frame.joints[i].clone_joint()) }
+        let queries = Vec.with_capacity<world.PhysicsQueryTrace>(frame.queries.len())
+        for i in 0u64..frame.queries.len() { queries.push(frame.queries[i].clone_trace()) }
+
+        r.archive.frames.push(CvdStoredFrame {
+            is_keyframe: false
+            keyframe_index: kf_idx
+            tick: frame.tick
+            gravity_override: grav_opt
+            keyframe_bodies: Vec.new<world.PhysicsDebugBody>()
+            body_deltas: move deltas
+            contacts: move contacts
+            joints: move joints
+            fields_override: move fields_opt
+            queries: move queries
+            digest: digest
+        })
+    }
+    r.last_frame = .Some(move frame)
+}
+
+/// Captures a read-only telemetry frame from `physics` at `tick` (alongside caller query traces)
+/// and records it into this `CvdRecorder`.
+pub fn CvdRecorder.record_frame(
+    mut r: CvdRecorder,
+    physics: world.Physics,
+    tick: u64,
+    queries: [world.PhysicsQueryTrace],
+) {
+    let frame = physics.capture_debug_frame(tick, queries)
+    r.record_debug_frame(move frame)
+}
+
+/// Encodes all recorded frames to lossless `CVD1` binary bytes.
+pub fn CvdRecorder.encode(r: CvdRecorder) -> Vec<u8> {
+    encode_archive(r.archive)
+}
+
+/// Finalizes the recording into a scrubbable `CvdSession` (verified via binary roundtrip).
+pub fn CvdRecorder.into_session(r: CvdRecorder) -> Result<CvdSession, str> {
+    let bytes = r.encode()
+    CvdSession.from_bytes(bytes.view_of())
+}
+
+// ============================================================================
+// Diagnostic Query Result Types
+// ============================================================================
+
+/// Single body telemetry sample along a tick trajectory (`< 104 B` Copy POD).
+@derive(Copy, Eq, Show)
+pub struct CvdTrajectorySample {
+    pub tick: u64
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub sleeping: bool
+    pub enabled: bool
+}
+
+/// High-impulse contact hit discovered across a recorded session.
+@derive(Eq, Show)
+pub struct CvdHighImpulseContact {
+    pub tick: u64
+    pub a: str
+    pub b: str
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub closing_speed: f32
+}
+
+/// Body step exceeding `max_step_disp` between consecutive ticks (tunneling candidate).
+@derive(Eq, Show)
+pub struct CvdTunnelingCandidate {
+    pub prev_tick: u64
+    pub tick: u64
+    pub body_id: str
+    pub prev_pos: [f32; 3]
+    pub cur_pos: [f32; 3]
+    pub step_displacement: f32
+    pub speed: f32
+}
+
+/// First frame/tick and body where two recorded `CvdSession` runs diverge.
+@derive(Eq, Show)
+pub struct CvdSessionDivergence {
+    pub frame_index: u64
+    pub tick: u64
+    pub body_id: Option<str>
+    pub reason: str
+    pub digest_a: u64
+    pub digest_b: u64
+    pub pos_diff: f32
+    pub vel_diff: f32
+}
+
+// ============================================================================
+// CvdSession — Scrubbable Inspector & Deterministic Diff Engine
+// ============================================================================
+
+/// Scrubbable Chaos Visual Debugger session backed by a compressed `CvdArchive`.
+/// `seek(tick)` reconstructs the exact frame from the nearest prior keyframe + deltas
+/// and verifies the per-frame FNV-1a integrity digest.
+pub struct CvdSession {
+    pub archive: CvdArchive
+    priv cursor: u64
+    priv cached_frame: Option<world.PhysicsDebugFrame>
+}
+
+/// Loads a `CvdSession` from a binary `CVD1` stream, verifying every frame's integrity digest.
+pub fn CvdSession.from_bytes(bytes: [u8]) -> Result<CvdSession, str> {
+    let arch = decode_archive(bytes)?
+    let first: Option<world.PhysicsDebugFrame> = if !arch.frames.is_empty() {
+        .Some(arch.reconstruct_at(0u64)?)
+    } else {
+        .None
+    }
+    .Ok(CvdSession {
+        archive: move arch
+        cursor: 0u64
+        cached_frame: move first
+    })
+}
+
+/// Builds a `CvdSession` directly from a slice of frames via `CVD1` archive encoding.
+pub fn CvdSession.from_frames(
+    frames: [world.PhysicsDebugFrame],
+    keyframe_interval: u32 = 30u32,
+) -> Result<CvdSession, str> {
+    let bytes = encode_stream(frames, keyframe_interval)
+    CvdSession.from_bytes(bytes.view_of())
+}
+
+/// Re-encodes this session to `CVD1` binary bytes.
+pub fn CvdSession.to_bytes(s: CvdSession) -> Vec<u8> {
+    encode_archive(s.archive)
+}
+
+@inline
+pub fn CvdSession.frame_count(s: CvdSession) -> u64 { s.archive.frames.len() }
+
+@inline
+pub fn CvdSession.keyframe_interval(s: CvdSession) -> u32 { s.archive.keyframe_interval }
+
+@inline
+pub fn CvdSession.current_index(s: CvdSession) -> u64 { s.cursor }
+
+pub fn CvdSession.current_tick(s: CvdSession) -> Option<u64> {
+    if s.archive.frames.is_empty() || s.cursor >= s.archive.frames.len() { return .None }
+    .Some(s.archive.frames[s.cursor].tick)
+}
+
+pub fn CvdSession.current_frame(s: CvdSession) -> Option<world.PhysicsDebugFrame> {
+    match s.cached_frame {
+        .Some(fr) => .Some(fr.clone_frame())
+        .None => .None
+    }
+}
+
+priv fn CvdSession.find_tick_index(s: CvdSession, tick: u64) -> Option<u64> {
+    let n = s.archive.frames.len()
+    if n == 0u64 { return .None }
+    // Binary search assuming monotonic ticks, with linear fallback if out-of-order
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let t = s.archive.frames[mid].tick
+        if t < tick { lo = mid + 1u64 }
+        else if t > tick { hi = mid }
+        else { return .Some(mid) }
+    }
+    for i in 0u64..n {
+        if s.archive.frames[i].tick == tick { return .Some(i) }
+    }
+    .None
+}
+
+/// Seeks to `tick`, reconstructing the exact body/world state from the nearest prior keyframe + deltas.
+pub fn CvdSession.seek(mut s: CvdSession, tick: u64) -> Result<world.PhysicsDebugFrame, str> {
+    let .Some(idx) = s.find_tick_index(tick) else {
+        return .Err("CVD1 session does not contain tick ${tick}")
+    }
+    let fr = s.archive.reconstruct_at(idx)?
+    s.cursor = idx
+    s.cached_frame = .Some(fr.clone_frame())
+    .Ok(move fr)
+}
+
+/// Steps forward by one recorded frame (incrementally applying a single delta when possible).
+pub fn CvdSession.step_forward(mut s: CvdSession) -> Option<world.PhysicsDebugFrame> {
+    let n = s.archive.frames.len()
+    if n == 0u64 || s.cursor + 1u64 >= n { return .None }
+    let next_idx = s.cursor + 1u64
+    let next_frame: Option<world.PhysicsDebugFrame> = if s.archive.frames[next_idx].is_keyframe {
+        match reconstruct_step(.None, s.archive.frames[next_idx]) {
+            .Ok(fr) => .Some(move fr)
+            .Err(_) => .None
+        }
+    } else {
+        match s.cached_frame {
+            .Some(prev) => match reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[next_idx]) {
+                .Ok(fr) => .Some(move fr)
+                .Err(_) => .None
+            }
+            .None => match s.archive.reconstruct_at(next_idx) {
+                .Ok(fr) => .Some(move fr)
+                .Err(_) => .None
+            }
+        }
+    }
+    match move next_frame {
+        .Some(fr) => {
+            s.cursor = next_idx
+            s.cached_frame = .Some(fr.clone_frame())
+            .Some(move fr)
+        }
+        .None => .None
+    }
+}
+
+/// Steps backward by one recorded frame (reconstructing from nearest prior keyframe + deltas).
+pub fn CvdSession.step_backward(mut s: CvdSession) -> Option<world.PhysicsDebugFrame> {
+    if s.archive.frames.is_empty() || s.cursor == 0u64 { return .None }
+    let prev_idx = s.cursor - 1u64
+    match s.archive.reconstruct_at(prev_idx) {
+        .Ok(fr) => {
+            s.cursor = prev_idx
+            s.cached_frame = .Some(fr.clone_frame())
+            .Some(move fr)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn find_debug_body(bodies: [world.PhysicsDebugBody], id: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = bodies.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(bodies[mid].id, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    for i in 0u64..bodies.len() {
+        if bodies[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extract_trajectory_sample(fr: world.PhysicsDebugFrame, body_id: str) -> Option<CvdTrajectorySample> {
+    let .Some(bi) = find_debug_body(fr.bodies.view_of(), body_id) else { return .None }
+    let b: view world.PhysicsDebugBody = fr.bodies[bi]
+    .Some(CvdTrajectorySample {
+        tick: fr.tick
+        translation: b.translation
+        rotation: b.rotation
+        velocity: b.velocity
+        angular_velocity: b.angular_velocity
+        sleeping: b.sleeping
+        enabled: b.enabled
+    })
+}
+
+/// Extracts the full trajectory of `body_id` across all recorded frames with `start_tick <= tick <= end_tick`.
+pub fn CvdSession.query_body_trajectory(
+    s: CvdSession,
+    body_id: str,
+    start_tick: u64,
+    end_tick: u64,
+) -> Vec<CvdTrajectorySample> {
+    let out = Vec.new<CvdTrajectorySample>()
+    let n = s.archive.frames.len()
+    if n == 0u64 || start_tick > end_tick { return out }
+
+    let running: Option<world.PhysicsDebugFrame> = .None
+    for i in 0u64..n {
+        let tick = s.archive.frames[i].tick
+        if tick > end_tick { break }
+        if running is .None && tick < start_tick {
+            // Skip keyframes completely before `start_tick` when next keyframe is still <= start_tick
+            if i + 1u64 < n && s.archive.frames[i + 1u64].is_keyframe && s.archive.frames[i + 1u64].tick <= start_tick {
+                continue
+            }
+            // Start reconstructing from the keyframe governing `start_tick`
+            if !s.archive.frames[i].is_keyframe { continue }
+        }
+        let step_res = reconstruct_step(running, s.archive.frames[i])
+        let .Ok(fr) = move step_res else { break }
+        if tick >= start_tick && tick <= end_tick {
+            if extract_trajectory_sample(fr, body_id) is .Some(samp) {
+                out.push(samp)
+            }
+        }
+        running = .Some(move fr)
+    }
+    out
+}
+
+/// Finds all contacts across the entire session whose `normal_impulse >= min_impulse`.
+pub fn CvdSession.find_high_impulse_contacts(
+    s: CvdSession,
+    min_impulse: f32,
+) -> Vec<CvdHighImpulseContact> {
+    let out = Vec.new<CvdHighImpulseContact>()
+    for fi in 0u64..s.archive.frames.len() {
+        let sf: view CvdStoredFrame = s.archive.frames[fi]
+        for ci in 0u64..sf.contacts.len() {
+            let c: view world.PhysicsDebugContact = sf.contacts[ci]
+            if c.normal_impulse >= min_impulse {
+                out.push(CvdHighImpulseContact {
+                    tick: sf.tick
+                    a: c.a.clone()
+                    b: c.b.clone()
+                    point: c.point
+                    normal: c.normal
+                    penetration: c.penetration
+                    normal_impulse: c.normal_impulse
+                    tangent_impulse: c.tangent_impulse
+                    closing_speed: c.closing_speed
+                })
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn vec3_dist_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = (b[0u64] - a[0u64]).to_f64()
+    let dy = (b[1u64] - a[1u64]).to_f64()
+    let dz = (b[2u64] - a[2u64]).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_f32()
+}
+
+@deterministic
+priv fn vec3_len_f32(a: [f32; 3]) -> f32 {
+    let x = a[0u64].to_f64()
+    let y = a[1u64].to_f64()
+    let z = a[2u64].to_f64()
+    std.f64.sqrt(x * x + y * y + z * z).to_f32()
+}
+
+/// Scans consecutive frames and flags any body whose single-step displacement exceeds `max_step_disp`.
+pub fn CvdSession.find_tunneling_candidates(
+    s: CvdSession,
+    max_step_disp: f32,
+) -> Vec<CvdTunnelingCandidate> {
+    let out = Vec.new<CvdTunnelingCandidate>()
+    let n = s.archive.frames.len()
+    if n < 2u64 { return out }
+
+    let prev_res = reconstruct_step(.None, s.archive.frames[0u64])
+    let .Ok(prev) = move prev_res else { return out }
+
+    for i in 1u64..n {
+        let cur_res = reconstruct_step(.Some(prev.clone_frame()), s.archive.frames[i])
+        let .Ok(cur) = move cur_res else { break }
+
+        for bi in 0u64..cur.bodies.len() {
+            let cb: view world.PhysicsDebugBody = cur.bodies[bi]
+            if !cb.enabled { continue }
+            if find_debug_body(prev.bodies.view_of(), cb.id) is .Some(pi) {
+                let pb: view world.PhysicsDebugBody = prev.bodies[pi]
+                if !pb.enabled { continue }
+                let disp = vec3_dist_f32(pb.translation, cb.translation)
+                if disp > max_step_disp {
+                    out.push(CvdTunnelingCandidate {
+                        prev_tick: prev.tick
+                        tick: cur.tick
+                        body_id: cb.id.clone()
+                        prev_pos: pb.translation
+                        cur_pos: cb.translation
+                        step_displacement: disp
+                        speed: vec3_len_f32(cb.velocity)
+                    })
+                }
+            }
+        }
+        prev = move cur
+    }
+    out
+}
+
+/// Compares two `CvdSession` runs and returns the first tick & body where they diverge, or `.None` if identical.
+pub fn diff_sessions(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergence> {
+    let na = a.archive.frames.len()
+    let nb = b.archive.frames.len()
+    let common = if na < nb { na } else { nb }
+
+    for i in 0u64..common {
+        let sa: view CvdStoredFrame = a.archive.frames[i]
+        let sb: view CvdStoredFrame = b.archive.frames[i]
+        if sa.tick != sb.tick {
+            return .Some(CvdSessionDivergence {
+                frame_index: i
+                tick: sa.tick
+                body_id: .None
+                reason: "tick mismatch: session A at tick ${sa.tick}, session B at tick ${sb.tick}"
+                digest_a: sa.digest
+                digest_b: sb.digest
+                pos_diff: 0.0f32
+                vel_diff: 0.0f32
+            })
+        }
+        if sa.digest == sb.digest { continue }
+
+        // Digests differ: reconstruct both frames from nearest prior keyframe + deltas to pinpoint exact body
+        let fa_res = a.archive.reconstruct_at(i)
+        let fb_res = b.archive.reconstruct_at(i)
+        let (.Ok(fa), .Ok(fb)) = (move fa_res, move fb_res) else {
+            return .Some(CvdSessionDivergence {
+                frame_index: i
+                tick: sa.tick
+                body_id: .None
+                reason: "frame reconstruction failed during diff"
+                digest_a: sa.digest
+                digest_b: sb.digest
+                pos_diff: 0.0f32
+                vel_diff: 0.0f32
+            })
+        }
+
+        // Compare bodies first
+        let min_b = if fa.bodies.len() < fb.bodies.len() { fa.bodies.len() } else { fb.bodies.len() }
+        for bi in 0u64..min_b {
+            let ba: view world.PhysicsDebugBody = fa.bodies[bi]
+            let bb: view world.PhysicsDebugBody = fb.bodies[bi]
+            if ba.id != bb.id {
+                return .Some(CvdSessionDivergence {
+                    frame_index: i
+                    tick: sa.tick
+                    body_id: .Some(ba.id.clone())
+                    reason: "body set order mismatch: '${ba.id}' vs '${bb.id}'"
+                    digest_a: sa.digest
+                    digest_b: sb.digest
+                    pos_diff: 0.0f32
+                    vel_diff: 0.0f32
+                })
+            }
+            if ba != bb {
+                let p_diff = vec3_dist_f32(ba.translation, bb.translation)
+                let v_diff = vec3_dist_f32(ba.velocity, bb.velocity)
+                return .Some(CvdSessionDivergence {
+                    frame_index: i
+                    tick: sa.tick
+                    body_id: .Some(ba.id.clone())
+                    reason: "body '${ba.id}' state diverged"
+                    digest_a: sa.digest
+                    digest_b: sb.digest
+                    pos_diff: p_diff
+                    vel_diff: v_diff
+                })
+            }
+        }
+        if fa.bodies.len() != fb.bodies.len() {
+            let extra_id = if fa.bodies.len() > fb.bodies.len() {
+                fa.bodies[min_b].id.clone()
+            } else {
+                fb.bodies[min_b].id.clone()
+            }
+            return .Some(CvdSessionDivergence {
+                frame_index: i
+                tick: sa.tick
+                body_id: .Some(move extra_id)
+                reason: "body count mismatch: ${fa.bodies.len()} vs ${fb.bodies.len()}"
+                digest_a: sa.digest
+                digest_b: sb.digest
+                pos_diff: 0.0f32
+                vel_diff: 0.0f32
+            })
+        }
+
+        let why = if fa.contacts != fb.contacts {
+            "contact manifolds diverged"
+        } else if fa.joints != fb.joints {
+            "joint telemetry diverged"
+        } else if fa.fields != fb.fields {
+            "active physics fields diverged"
+        } else if fa.queries != fb.queries {
+            "scene query traces diverged"
+        } else {
+            "gravity or metadata diverged"
+        }
+        return .Some(CvdSessionDivergence {
+            frame_index: i
+            tick: sa.tick
+            body_id: .None
+            reason: why
+            digest_a: sa.digest
+            digest_b: sb.digest
+            pos_diff: 0.0f32
+            vel_diff: 0.0f32
+        })
+    }
+
+    if na != nb {
+        let extra_tick = if na > nb { a.archive.frames[common].tick } else { b.archive.frames[common].tick }
+        return .Some(CvdSessionDivergence {
+            frame_index: common
+            tick: extra_tick
+            body_id: .None
+            reason: "session frame count mismatch: ${na} vs ${nb}"
+            digest_a: if na > common { a.archive.frames[common].digest } else { 0u64 }
+            digest_b: if nb > common { b.archive.frames[common].digest } else { 0u64 }
+            pos_diff: 0.0f32
+            vel_diff: 0.0f32
+        })
+    }
+    .None
+}
+
+/// Method alias for `diff_sessions(a, b)`.
+pub fn CvdSession.diff(a: CvdSession, b: CvdSession) -> Option<CvdSessionDivergence> {
+    diff_sessions(a, b)
+}
+
+/// Produces a compact canonical JSON summary of this `CvdSession`.
+pub fn CvdSession.summary_json(s: CvdSession) -> str {
+    let n = s.archive.frames.len()
+    let keyframes: u64 = 0u64
+    let delta_frames: u64 = 0u64
+    let total_delta_records: u64 = 0u64
+    let max_bodies: u64 = 0u64
+    let total_contacts: u64 = 0u64
+    let peak_impulse: f32 = 0.0f32
+    let max_joints: u64 = 0u64
+    let max_fields: u64 = 0u64
+    let total_queries: u64 = 0u64
+    let first_tick: u64 = if n > 0u64 { s.archive.frames[0u64].tick } else { 0u64 }
+    let last_tick: u64 = if n > 0u64 { s.archive.frames[n - 1u64].tick } else { 0u64 }
+    let cur_fields: u64 = 0u64
+
+    let h = pe_codec.Blake3Hasher.new()
+    for i in 0u64..n {
+        let sf: view CvdStoredFrame = s.archive.frames[i]
+        h.update_u64_le(sf.tick)
+        h.update_u64_le(sf.digest)
+        if sf.is_keyframe {
+            keyframes += 1u64
+            if sf.keyframe_bodies.len() > max_bodies { max_bodies = sf.keyframe_bodies.len() }
+        } else {
+            delta_frames += 1u64
+            total_delta_records += sf.body_deltas.len()
+        }
+        total_contacts += sf.contacts.len()
+        for ci in 0u64..sf.contacts.len() {
+            if sf.contacts[ci].normal_impulse > peak_impulse {
+                peak_impulse = sf.contacts[ci].normal_impulse
+            }
+        }
+        if sf.joints.len() > max_joints { max_joints = sf.joints.len() }
+        if sf.fields_override is .Some(fs) { cur_fields = fs.len() }
+        if cur_fields > max_fields { max_fields = cur_fields }
+        total_queries += sf.queries.len()
+    }
+    let stream_digest = h.finish_hex()
+
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"format\":\"CVD1\",\"version\":")
+    out.push_u64(s.archive.version.to_u64())
+    out.push_str(",\"frameCount\":")
+    out.push_u64(n)
+    out.push_str(",\"keyframeCount\":")
+    out.push_u64(keyframes)
+    out.push_str(",\"deltaFrameCount\":")
+    out.push_u64(delta_frames)
+    out.push_str(",\"keyframeInterval\":")
+    out.push_u64(s.archive.keyframe_interval.to_u64())
+    out.push_str(",\"totalBodyDeltaRecords\":")
+    out.push_u64(total_delta_records)
+    out.push_str(",\"firstTick\":")
+    out.push_u64(first_tick)
+    out.push_str(",\"lastTick\":")
+    out.push_u64(last_tick)
+    out.push_str(",\"maxBodies\":")
+    out.push_u64(max_bodies)
+    out.push_str(",\"totalContacts\":")
+    out.push_u64(total_contacts)
+    out.push_str(",\"peakContactImpulse\":")
+    out.push_str(pe_codec.fmt_f32_shortest(peak_impulse))
+    out.push_str(",\"maxJoints\":")
+    out.push_u64(max_joints)
+    out.push_str(",\"maxActiveFields\":")
+    out.push_u64(max_fields)
+    out.push_str(",\"totalQueries\":")
+    out.push_u64(total_queries)
+    out.push_str(",\"encodedBytes\":")
+    out.push_u64(s.archive.encoded_byte_len)
+    out.push_str(",\"streamDigest\":\"")
+    out.push_str(stream_digest)
+    out.push_str("\"}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Authoring Plugin Contract (`AuthorPlugin` — Author-Only, 0 B in Shipped Players)
+// ============================================================================
+
+/// Authoring/diagnostic plugin descriptor for the Chaos Visual Debugger (`pe-physics-debugger`).
+@derive(Copy, Eq, Show)
+pub struct PhysicsDebuggerPlugin {}
+
+impl pe_plugin.AuthorPlugin for PhysicsDebuggerPlugin {
+    fn id(_p: PhysicsDebuggerPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PHYSICS_DEBUGGER_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: PhysicsDebuggerPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "physics.cvd.summary"
+            domain: "physics"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "(stream_base64: str) -> json"
+            result: "json"
+            summary: "Decode a CVD1 physics debugger stream and return frame/contact/field telemetry summary."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "physics.cvd.diff"
+            domain: "physics"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "(a_base64: str, b_base64: str) -> json"
+            result: "json"
+            summary: "Locate the first tick and body where two CVD1 physics debugger recordings diverge."
+        })?
+    }
+
+    fn execute_command(
+        _p: PhysicsDebuggerPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        ctx.require_grant(.Read, cmd)?
+        let parsed = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "expected JSON object args" }
+        }
+        if cmd == "physics.cvd.summary" {
+            let b64 = match parsed {
+                .Object { keys, values } => {
+                    let found = ""
+                    for i in 0u64..keys.len() {
+                        if keys[i] == "stream_base64" {
+                            if values[i] is .Str { value } { found = value.clone() }
+                        }
+                    }
+                    found
+                }
+                _ => ""
+            }
+            if b64.is_empty() {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "missing stream_base64" }
+            }
+            let raw = pe_codec.base64_decode(b64) catch {
+                _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid base64 stream" }
+            }
+            let sess = match CvdSession.from_bytes(raw.view_of()) {
+                .Ok(s) => move s
+                .Err(msg) => fail pe_plugin.PluginError.InvalidCommand { reason: move msg }
+            }
+            return sess.summary_json()
+        }
+        if cmd == "physics.cvd.diff" {
+            let b64_a = ""
+            let b64_b = ""
+            if parsed is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "a_base64" {
+                        if values[i] is .Str { value } { b64_a = value.clone() }
+                    } else if keys[i] == "b_base64" {
+                        if values[i] is .Str { value } { b64_b = value.clone() }
+                    }
+                }
+            }
+            if b64_a.is_empty() || b64_b.is_empty() {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "missing a_base64 or b_base64" }
+            }
+            let raw_a = pe_codec.base64_decode(b64_a) catch {
+                _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid a_base64" }
+            }
+            let raw_b = pe_codec.base64_decode(b64_b) catch {
+                _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid b_base64" }
+            }
+            let sa = match CvdSession.from_bytes(raw_a.view_of()) {
+                .Ok(s) => move s
+                .Err(msg) => fail pe_plugin.PluginError.InvalidCommand { reason: move msg }
+            }
+            let sb = match CvdSession.from_bytes(raw_b.view_of()) {
+                .Ok(s) => move s
+                .Err(msg) => fail pe_plugin.PluginError.InvalidCommand { reason: move msg }
+            }
+            return match diff_sessions(sa, sb) {
+                .None => "{\"diverged\":false}"
+                .Some(d) => {
+                    let body_json = match d.body_id {
+                        .Some(bid) => "\"${bid}\""
+                        .None => "null"
+                    }
+                    "{\"diverged\":true,\"tick\":${d.tick},\"frameIndex\":${d.frame_index},\"bodyId\":${body_json}}"
+                }
+            }
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PHYSICS_DEBUGGER_PLUGIN_ID, method: cmd.clone() }
+    }
+}

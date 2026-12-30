@@ -1,0 +1,468 @@
+/// Wave W14-3: Unified Physics Fields comprehensive verification tests.
+/// Covers:
+/// - Radial explosion impulse + transient 1-tick lifetime auto-expiry + layer masking
+/// - Vortex swirl (tangential + centripetal acceleration)
+/// - All 6 `FieldShape`s (`Sphere`, `OrientedBox`, `Cylinder`, `Cone`, `HalfSpace`, `Global`)
+///   and all 4 `FieldFalloff`s (`Constant`, `Linear`, `Quadratic`, `InverseSquare`)
+/// - `Anchor`, `Sleep`, `Wake`, `Disable`, `Enable`, `LinearDrag`, `GravityOverride`
+/// - Cross-domain `pe_plugin.PhysicsFieldSampler` / `eval_at` strain & force sampling
+/// - 1,000-body dormant O(1) proof (0 allocs, bit-identical `snapshot_json` / `fingerprint` / `digest_u64`)
+/// - Checkpoint/rollback determinism (`snapshot_json` -> `from_snapshot_json` + CoW `clone_physics`)
+namespace world
+
+priv fn w14_dyn_sphere(radius: f32, mass: f32) -> Body {
+    let b = Body.default()
+    b.kind = .Dynamic
+    b.shape = .Sphere { radius }
+    b.mass = mass
+    b.can_sleep = true
+    b
+}
+
+priv fn w14_dyn_box(half: [f32; 3], mass: f32) -> Body {
+    let b = Body.default()
+    b.kind = .Dynamic
+    b.shape = .Box { half_extents: half }
+    b.mass = mass
+    b.can_sleep = true
+    b
+}
+
+priv fn w14_void_terrain() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Void
+    t
+}
+
+priv fn w14_unit_id(i: u64) -> str {
+    let d3 = (i / 1000u64) % 10u64
+    let d2 = (i / 100u64) % 10u64
+    let d1 = (i / 10u64) % 10u64
+    let d0 = i % 10u64
+    "w14_u${d3}${d2}${d1}${d0}"
+}
+
+priv fn w14_sample_generic<S: pe_plugin.PhysicsFieldSampler>(
+    sampler: S,
+    pos: [f32; 3],
+    vel: [f32; 3],
+    layer: u32,
+) -> pe_plugin.FieldEvalSample {
+    if !pe_plugin.PhysicsFieldSampler.has_active_fields(sampler) {
+        return pe_plugin.FieldEvalSample.zero()
+    }
+    pe_plugin.PhysicsFieldSampler.eval_field(sampler, pos, vel, layer)
+}
+
+test "w14_fields_shapes_and_falloffs_exact_math" {
+    let store = PhysicsFieldStore.empty()
+
+    // 1. Sphere + Linear falloff
+    assert store.add(PhysicsField {
+        id: 1u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 1u32
+        shape: .Sphere { center: [0.0f32, 0.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Linear
+        op: .Strain { amount: 100.0f32 }
+    }) is .Ok(_)
+    let s_mid = store.eval_at([5.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    assert std.f32.abs(s_mid.strain - 50.0f32) < 1.0e-4f32
+    let s_out = store.eval_at([10.5f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    assert s_out.is_empty()
+    let s_wrong_layer = store.eval_at([5.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    assert s_wrong_layer.is_empty()
+
+    // 2. OrientedBox rotated 45 deg around Y + Quadratic falloff
+    let q45 = pe_math.Quat.from_rotation_y(0.785398163f32).to_array()
+    assert store.add(PhysicsField {
+        id: 2u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 2u32
+        shape: .OrientedBox { center: [0.0f32, 0.0f32, 0.0f32], half_extents: [4.0f32, 2.0f32, 1.0f32], rotation: q45 }
+        falloff: .Quadratic
+        op: .Strain { amount: 100.0f32 }
+    }) is .Ok(_)
+    // Point along rotated local +X axis at distance 2.0 (half of half_extent 4.0 -> norm_dist = 0.5 -> weight = 0.25)
+    let diag = 2.0f32 * 0.70710678f32
+    let s_box = store.eval_at([diag, 0.0f32, -diag], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    assert std.f32.abs(s_box.strain - 25.0f32) < 1.0e-2f32
+    // Point along rotated local +Z at distance 1.5 (outside half_extent 1.0)
+    let diag_out = 1.5f32 * 0.70710678f32
+    let s_box_out = store.eval_at([diag_out, 0.0f32, diag_out], [0.0f32, 0.0f32, 0.0f32], 2u32)
+    assert s_box_out.is_empty()
+
+    // 3. Cylinder + Constant falloff
+    assert store.add(PhysicsField {
+        id: 3u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 4u32
+        shape: .Cylinder { center: [0.0f32, 5.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32], radius: 3.0f32, half_height: 2.0f32 }
+        falloff: .Constant
+        op: .DirectionalForce { force: [0.0f32, 20.0f32, 0.0f32] }
+    }) is .Ok(_)
+    let s_cyl_in = store.eval_at([2.0f32, 6.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 4u32)
+    assert std.f32.abs(s_cyl_in.force[1u64] - 20.0f32) < 1.0e-4f32
+    let s_cyl_out = store.eval_at([2.0f32, 7.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 4u32)
+    assert s_cyl_out.is_empty()
+
+    // 4. Cone + InverseSquare falloff
+    assert store.add(PhysicsField {
+        id: 4u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 8u32
+        shape: .Cone { apex: [0.0f32, 0.0f32, 0.0f32], axis: [1.0f32, 0.0f32, 0.0f32], length: 10.0f32, cos_half_angle: 0.8660254f32 }
+        falloff: .InverseSquare { min_dist: 2.0f32 }
+        op: .RadialForce { magnitude: 100.0f32 }
+    }) is .Ok(_)
+    // At x=4 along axis -> dist=4 = 2*min_dist -> weight = 0.25 -> radial force = +25 along X
+    let s_cone_in = store.eval_at([4.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 8u32)
+    assert std.f32.abs(s_cone_in.force[0u64] - 25.0f32) < 1.0e-3f32
+    // Outside 30 deg half angle (45 deg off axis)
+    let s_cone_out = store.eval_at([4.0f32, 4.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 8u32)
+    assert s_cone_out.is_empty()
+
+    // 5. HalfSpace (`y <= 2.0`)
+    assert store.add(PhysicsField {
+        id: 5u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 16u32
+        shape: .HalfSpace { point: [0.0f32, 2.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32] }
+        falloff: .Constant
+        op: .LinearDrag { coefficient: 3.5f32 }
+    }) is .Ok(_)
+    let s_hs_in = store.eval_at([100.0f32, 1.0f32, -50.0f32], [0.0f32, 0.0f32, 0.0f32], 16u32)
+    assert std.f32.abs(s_hs_in.drag - 3.5f32) < 1.0e-4f32
+    let s_hs_out = store.eval_at([0.0f32, 2.5f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 16u32)
+    assert s_hs_out.is_empty()
+
+    // 6. Global + Cross-domain `PhysicsFieldSampler` trait
+    assert store.add(PhysicsField {
+        id: 6u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 32u32
+        shape: .Global
+        falloff: .Constant
+        op: .DirectionalForce { force: [1.0f32, 2.0f32, 3.0f32] }
+    }) is .Ok(_)
+    let s_glob = w14_sample_generic(store, [999.0f32, -500.0f32, 250.0f32], [0.0f32, 0.0f32, 0.0f32], 32u32)
+    assert std.f32.abs(s_glob.force[0u64] - 1.0f32) < 1.0e-4f32
+    assert std.f32.abs(s_glob.force[1u64] - 2.0f32) < 1.0e-4f32
+    assert std.f32.abs(s_glob.force[2u64] - 3.0f32) < 1.0e-4f32
+
+    // Dormant `NoPhysicsFields`
+    let s_none = w14_sample_generic(pe_plugin.NoPhysicsFields {}, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0xffffffffu32)
+    assert s_none.is_empty()
+}
+
+test "w14_fields_radial_explosion_and_transient_expiry" {
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+    let terrain = w14_void_terrain()
+
+    assert w.insert("near", w14_dyn_sphere(0.4f32, 2.0f32), [2.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("far", w14_dyn_sphere(0.4f32, 2.0f32), [6.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("outside", w14_dyn_sphere(0.4f32, 2.0f32), [15.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // 1-tick transient radial explosion (radius 10, linear falloff, magnitude 40 N*s)
+    assert w.add_field(PhysicsField {
+        id: 10u32
+        enabled: true
+        lifetime_ticks: .Some(1u32)
+        layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [0.0f32, 0.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Linear
+        op: .RadialImpulse { magnitude: 40.0f32 }
+    }) is .Ok(_)
+    assert w.field_count() == 1u64
+
+    // Cross-domain query on `Physics` itself via `PhysicsFieldSampler`
+    let probe = w14_sample_generic(w, [2.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 1u32)
+    assert std.f32.abs(probe.impulse[0u64] - 32.0f32) < 1.0e-3f32
+
+    // Tick 1: explosion fires & auto-expires
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    assert w.fields is .None
+    assert w.field_count() == 0u64
+
+    let .Some(p_near) = w.pose("near") else { assert false; return }
+    let .Some(p_far) = w.pose("far") else { assert false; return }
+    let .Some(p_out) = w.pose("outside") else { assert false; return }
+
+    // near (d=2, w=0.8, J=32, m=2 -> vx=16.0), far (d=6, w=0.4, J=16, m=2 -> vx=8.0), outside (vx=0)
+    assert std.f32.abs(p_near.velocity[0u64] - 16.0f32) < 1.0e-2f32
+    assert std.f32.abs(p_far.velocity[0u64] - 8.0f32) < 1.0e-2f32
+    assert std.f32.abs(p_out.velocity[0u64]) < 1.0e-5f32
+    assert p_near.translation[0u64] > 2.2f32
+    assert p_far.translation[0u64] > 6.1f32
+
+    // Tick 2: field already expired -> velocity remains constant (no second impulse!)
+    assert w.step(terrain, -100.0f32) is .Ok(_)
+    let .Some(p_near2) = w.pose("near") else { assert false; return }
+    assert std.f32.abs(p_near2.velocity[0u64] - p_near.velocity[0u64]) < 1.0e-3f32
+}
+
+test "w14_fields_vortex_swirl_and_linear_drag" {
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+    let terrain = w14_void_terrain()
+
+    assert w.insert("orbiter", w14_dyn_sphere(0.3f32, 3.0f32), [4.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Vortex around +Y axis through origin: at +X=(4,1,0), u=(0,1,0), r_hat=(1,0,0), t_hat=u x r_hat=(0,0,-1)
+    assert w.add_field(PhysicsField {
+        id: 20u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 0xffffffffu32
+        shape: .Cylinder { center: [0.0f32, 1.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32], radius: 10.0f32, half_height: 5.0f32 }
+        falloff: .Constant
+        op: .Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 30.0f32, centripetal_accel: 12.0f32 }
+    }) is .Ok(_)
+
+    for _ in 0u64..5u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    let .Some(p_swirl) = w.pose("orbiter") else { assert false; return }
+    // Centripetal pull brings x inward (< 4.0) and tangential accel accelerates along -Z (< 0.0)
+    assert p_swirl.velocity[0u64] < -0.5f32
+    assert p_swirl.velocity[2u64] < -1.5f32
+    assert p_swirl.translation[0u64] < 4.0f32
+    assert p_swirl.translation[2u64] < 0.0f32
+
+    // Replace vortex with strong LinearDrag and verify speed decays monotonically without reversing
+    let speed_before = std.f32.sqrt(
+        p_swirl.velocity[0u64] * p_swirl.velocity[0u64]
+            + p_swirl.velocity[1u64] * p_swirl.velocity[1u64]
+            + p_swirl.velocity[2u64] * p_swirl.velocity[2u64]
+    )
+    assert w.remove_field(20u32)
+    assert w.add_field(PhysicsField {
+        id: 21u32
+        enabled: true
+        lifetime_ticks: .None
+        layer_mask: 0xffffffffu32
+        shape: .Global
+        falloff: .Constant
+        op: .LinearDrag { coefficient: 20.0f32 }
+    }) is .Ok(_)
+    for _ in 0u64..10u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    let .Some(p_drag) = w.pose("orbiter") else { assert false; return }
+    let speed_after = std.f32.sqrt(
+        p_drag.velocity[0u64] * p_drag.velocity[0u64]
+            + p_drag.velocity[1u64] * p_drag.velocity[1u64]
+            + p_drag.velocity[2u64] * p_drag.velocity[2u64]
+    )
+    assert speed_after < speed_before * 0.25f32
+    assert p_drag.velocity[2u64] <= 0.0f32 // Never reversed direction!
+}
+
+test "w14_fields_anchor_sleep_wake_disable_enable_and_gravity_override" {
+    let w = Physics.default()
+    let terrain = Terrain.flat(0.0f32)
+
+    assert w.insert("anchored", w14_dyn_box([0.5f32, 0.5f32, 0.5f32], 2.0f32), [0.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("sleeper", w14_dyn_box([0.5f32, 0.5f32, 0.5f32], 2.0f32), [10.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("toggler", w14_dyn_box([0.5f32, 0.5f32, 0.5f32], 2.0f32), [20.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("zerog", w14_dyn_box([0.5f32, 0.5f32, 0.5f32], 2.0f32), [30.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Give sleeper initial velocity so we prove Sleep halts and sleeps it
+    assert w.apply("sleeper", .Velocity { v: [3.0f32, 1.0f32, 0.0f32] }) is .Ok(_)
+
+    // 1. Anchor field around `anchored`
+    assert w.add_field(PhysicsField {
+        id: 100u32, enabled: true, lifetime_ticks: .None, layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [0.0f32, 5.0f32, 0.0f32], radius: 2.0f32 }
+        falloff: .Constant, op: .Anchor
+    }) is .Ok(_)
+    // 2. Sleep field around `sleeper`
+    assert w.add_field(PhysicsField {
+        id: 101u32, enabled: true, lifetime_ticks: .None, layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [10.0f32, 5.0f32, 0.0f32], radius: 2.0f32 }
+        falloff: .Constant, op: .Sleep
+    }) is .Ok(_)
+    // 3. Disable field around `toggler`
+    assert w.add_field(PhysicsField {
+        id: 102u32, enabled: true, lifetime_ticks: .None, layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [20.0f32, 5.0f32, 0.0f32], radius: 2.0f32 }
+        falloff: .Constant, op: .Disable
+    }) is .Ok(_)
+    // 4. Anti-gravity field around `zerog` (+9.81 m/s^2 upward!)
+    assert w.add_field(PhysicsField {
+        id: 103u32, enabled: true, lifetime_ticks: .None, layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [30.0f32, 5.0f32, 0.0f32], radius: 3.0f32 }
+        falloff: .Constant, op: .GravityOverride { gravity: [0.0f32, 9.81f32, 0.0f32] }
+    }) is .Ok(_)
+
+    for _ in 0u64..5u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    assert w.validate() is .Ok(_)
+
+    let .Some(pa) = w.pose("anchored") else { assert false; return }
+    let .Some(ba) = w.body("anchored") else { assert false; return }
+    assert ba.kind is .Dynamic
+    assert std.f32.abs(pa.translation[1u64] - 5.0f32) < 1.0e-5f32
+    assert std.f32.abs(pa.velocity[1u64]) < 1.0e-5f32
+
+    let .Some(ps) = w.pose("sleeper") else { assert false; return }
+    assert ps.sleeping
+    assert ps.velocity == [0.0f32, 0.0f32, 0.0f32]
+
+    let .Some(pt) = w.pose("toggler") else { assert false; return }
+    assert !pt.enabled
+
+    let .Some(pz) = w.pose("zerog") else { assert false; return }
+    assert pz.translation[1u64] > 5.02f32
+    assert pz.velocity[1u64] > 0.5f32
+
+    // Release anchor -> `anchored` falls under gravity; swap Sleep -> Wake; swap Disable -> Enable
+    assert w.remove_field(100u32)
+    assert w.upsert_field(PhysicsField {
+        id: 101u32, enabled: true, lifetime_ticks: .Some(1u32), layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [10.0f32, 5.0f32, 0.0f32], radius: 2.0f32 }
+        falloff: .Constant, op: .Wake
+    }) is .Ok(_)
+    assert w.upsert_field(PhysicsField {
+        id: 102u32, enabled: true, lifetime_ticks: .Some(1u32), layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [20.0f32, 5.0f32, 0.0f32], radius: 2.0f32 }
+        falloff: .Constant, op: .Enable
+    }) is .Ok(_)
+
+    for _ in 0u64..4u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    assert w.validate() is .Ok(_)
+
+    let .Some(pa2) = w.pose("anchored") else { assert false; return }
+    assert pa2.translation[1u64] < 4.99f32
+    assert pa2.velocity[1u64] < -0.3f32
+
+    let .Some(ps2) = w.pose("sleeper") else { assert false; return }
+    assert !ps2.sleeping
+    assert ps2.velocity[1u64] < -0.2f32
+
+    let .Some(pt2) = w.pose("toggler") else { assert false; return }
+    assert pt2.enabled
+    assert pt2.velocity[1u64] < -0.2f32
+}
+
+test "w14_fields_1000_body_dormant_o1_zero_alloc_and_bit_identical_digest" {
+    let w_a = Physics.default()
+    let w_b = Physics.default()
+    let items_a = Vec.with_capacity<BodyInsert>(1000u64)
+    let items_b = Vec.with_capacity<BodyInsert>(1000u64)
+    for i in 0u64..1000u64 {
+        let col = (i % 50u64).to_f32() * 3.0f32
+        let row = (i / 50u64).to_f32() * 3.0f32
+        let b1 = Body.default()
+        b1.kind = if i < 20u64 { .Dynamic } else { .Static }
+        b1.shape = .Box { half_extents: [0.4f32, 0.4f32, 0.4f32] }
+        let b2 = b1.clone_body()
+        let pos: [f32; 3] = [col, if i < 20u64 { 2.0f32 } else { 0.4f32 }, row]
+        items_a.push(BodyInsert { id: w14_unit_id(i), body: move b1, translation: pos, rotation: IDENTITY_QUAT })
+        items_b.push(BodyInsert { id: w14_unit_id(i), body: move b2, translation: pos, rotation: IDENTITY_QUAT })
+    }
+    assert w_a.insert_batch(items_a.view_of()) is .Ok(_)
+    assert w_b.insert_batch(items_b.view_of()) is .Ok(_)
+    assert w_a.fields is .None
+    assert w_b.fields is .None
+
+    // Dormant field evaluation on 1,000-body world costs 0 heap allocations
+    let alloc0 = std.perf.heap_allocs()
+    for i in 0u64..1000u64 {
+        let s = w_a.eval_fields_at([i.to_f32(), 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0xffffffffu32)
+        assert s.is_empty()
+        assert !w_a.has_active_fields()
+    }
+    assert std.perf.heap_allocs() - alloc0 == 0u64
+
+    // Canonical snapshot JSON must NOT contain `"fields"` when dormant
+    let snap_a0 = w_a.snapshot_json()
+    let snap_b0 = w_b.snapshot_json()
+    assert !snap_a0.contains("\"fields\"")
+    assert snap_a0 == snap_b0
+    assert w_a.fingerprint() == w_b.fingerprint()
+    assert w_a.digest_u64() == w_b.digest_u64()
+
+    // Adding then removing a field restores `.None` and exact bit-identical snapshot/fingerprint/digest
+    assert w_a.add_field(PhysicsField {
+        id: 1u32, enabled: true, lifetime_ticks: .None, layer_mask: 1u32
+        shape: .Global, falloff: .Constant, op: .Strain { amount: 5.0f32 }
+    }) is .Ok(_)
+    assert w_a.fields is .Some(_)
+    assert w_a.remove_field(1u32)
+    assert w_a.fields is .None
+    assert w_a.snapshot_json() == snap_b0
+    assert w_a.fingerprint() == w_b.fingerprint()
+    assert w_a.digest_u64() == w_b.digest_u64()
+
+    // Stepping via `step_locked` produces bit-exact identical digests across both dormant 1,000-body worlds
+    let terrain = Terrain.flat(0.0f32)
+    for tick in 1u32..6u32 {
+        assert w_a.step_locked(NoPlugins {}, terrain, -100.0f32, tick, .None) is .Ok(_)
+        assert w_b.step_locked(NoPlugins {}, terrain, -100.0f32, tick, .None) is .Ok(_)
+    }
+    assert w_a.fields is .None
+    assert w_a.snapshot_json() == w_b.snapshot_json()
+    assert w_a.fingerprint() == w_b.fingerprint()
+    assert w_a.digest_u64() == w_b.digest_u64()
+}
+
+test "w14_fields_checkpoint_and_cow_rollback_determinism" {
+    let w = Physics.default()
+    let terrain = Terrain.flat(0.0f32)
+    assert w.insert("a", w14_dyn_sphere(0.4f32, 1.5f32), [2.0f32, 3.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("b", w14_dyn_sphere(0.4f32, 2.5f32), [-2.0f32, 4.0f32, 1.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Permanent vortex + 8-tick transient radial push
+    assert w.add_field(PhysicsField {
+        id: 1u32, enabled: true, lifetime_ticks: .None, layer_mask: 0xffffffffu32
+        shape: .Cylinder { center: [0.0f32, 2.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32], radius: 12.0f32, half_height: 8.0f32 }
+        falloff: .Linear, op: .Vortex { axis: [0.0f32, 1.0f32, 0.0f32], tangential_accel: 18.0f32, centripetal_accel: 4.0f32 }
+    }) is .Ok(_)
+    assert w.add_field(PhysicsField {
+        id: 2u32, enabled: true, lifetime_ticks: .Some(8u32), layer_mask: 0xffffffffu32
+        shape: .Sphere { center: [0.0f32, 2.0f32, 0.0f32], radius: 10.0f32 }
+        falloff: .Quadratic, op: .RadialForce { magnitude: 25.0f32 }
+    }) is .Ok(_)
+
+    for _ in 0u64..4u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+    }
+    assert w.field_count() == 2u64
+
+    // Take both a canonical JSON checkpoint and a CoW clone at tick 4
+    let snap_tick4 = w.snapshot_json()
+    assert snap_tick4.contains("\"fields\":")
+    let .Ok(w_restored) = Physics.from_snapshot_json(snap_tick4) else { assert false; return }
+    let w_cow = w.clone_physics()
+
+    assert w_restored.fingerprint() == w.fingerprint()
+    assert w_cow.fingerprint() == w.fingerprint()
+
+    // Step all three through tick 14 (past tick 8 when field #2 expires!)
+    for _ in 0u64..10u64 {
+        assert w.step(terrain, -100.0f32) is .Ok(_)
+        assert w_restored.step(terrain, -100.0f32) is .Ok(_)
+        assert w_cow.step(terrain, -100.0f32) is .Ok(_)
+    }
+
+    assert w.field_count() == 1u64
+    assert w_restored.field_count() == 1u64
+    assert w_cow.field_count() == 1u64
+    assert w.fingerprint() == w_restored.fingerprint()
+    assert w.digest_u64() == w_restored.digest_u64()
+    assert w.fingerprint() == w_cow.fingerprint()
+    assert w.digest_u64() == w_cow.digest_u64()
+}

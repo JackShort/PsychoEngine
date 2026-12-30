@@ -1,0 +1,166 @@
+/// Cross-domain Unified Physics Field evaluation seam (`FieldEvalSample`,
+/// `PhysicsFieldSampler`, `PhysicsFieldService`).
+///
+/// Pure PODs + narrow deterministic query trait so plugins (`pe-destruction`,
+/// `pe-cloth`, `pe-fluids`, `pe-vfx`) can sample active physics fields hosted
+/// by `world.Physics` without core importing any plugin (`AGENTS.md` Hard Invariant 1).
+namespace pe_plugin
+
+pub const FIELD_SLEEP_PUT: i8 = -1i8
+pub const FIELD_SLEEP_NONE: i8 = 0i8
+pub const FIELD_SLEEP_WAKE: i8 = 1i8
+
+pub const FIELD_MASK_NONE: u32 = 0u32
+pub const FIELD_MASK_FORCE: u32 = 1u32
+pub const FIELD_MASK_IMPULSE: u32 = 2u32
+pub const FIELD_MASK_VELOCITY_OVERRIDE: u32 = 4u32
+pub const FIELD_MASK_STRAIN: u32 = 8u32
+pub const FIELD_MASK_DRAG: u32 = 16u32
+pub const FIELD_MASK_SLEEP: u32 = 32u32
+pub const FIELD_MASK_WAKE: u32 = 64u32
+pub const FIELD_MASK_ANCHOR: u32 = 128u32
+pub const FIELD_MASK_DISABLE: u32 = 256u32
+pub const FIELD_MASK_ENABLE: u32 = 512u32
+pub const FIELD_MASK_GRAVITY_OVERRIDE: u32 = 1024u32
+
+/// Aggregated deterministic physics field evaluation at a world-space point & velocity.
+/// Compact 64-byte single-cache-line `@derive(Copy)` POD suitable for zero-allocation hot-path
+/// sampling across rigid bodies, destruction, cloth, fluids, and VFX particles.
+@derive(Copy, Eq, Show)
+pub struct FieldEvalSample {
+    /// Net continuous force vector (Newtons; unit-mass acceleration for cross-domain queries).
+    pub force: [f32; 3]
+    /// Net instantaneous impulse vector (N*s).
+    pub impulse: [f32; 3]
+    /// Explicit linear velocity override (m/s) when `FIELD_MASK_VELOCITY_OVERRIDE` is set in `active_mask`.
+    pub velocity_override: [f32; 3]
+    /// Local gravity override vector (m/s^2) when `FIELD_MASK_GRAVITY_OVERRIDE` is set in `active_mask`.
+    pub gravity_override: [f32; 3]
+    /// Accumulated structural strain (consumed by fracture/destruction plugins).
+    pub strain: f32
+    /// Accumulated linear drag coefficient (1/s).
+    pub drag: f32
+    /// Bitmask of `FIELD_MASK_*` flags indicating which channels were populated.
+    pub active_mask: u32
+    /// Sleep control command: `-1` sleep, `0` none, `+1` wake.
+    pub sleep_cmd: i8
+    /// Immobilize / pin affected body or particle while inside field.
+    pub anchor: bool
+    /// Disable affected body simulation.
+    pub disable: bool
+    /// Re-enable a disabled body.
+    pub enable: bool
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.zero() -> FieldEvalSample {
+    FieldEvalSample {
+        force: [0.0f32, 0.0f32, 0.0f32]
+        impulse: [0.0f32, 0.0f32, 0.0f32]
+        velocity_override: [0.0f32, 0.0f32, 0.0f32]
+        gravity_override: [0.0f32, 0.0f32, 0.0f32]
+        strain: 0.0f32
+        drag: 0.0f32
+        active_mask: FIELD_MASK_NONE
+        sleep_cmd: FIELD_SLEEP_NONE
+        anchor: false
+        disable: false
+        enable: false
+    }
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.default() -> FieldEvalSample {
+    FieldEvalSample.zero()
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.is_empty(s: FieldEvalSample) -> bool {
+    s.active_mask == FIELD_MASK_NONE
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.has_mask(s: FieldEvalSample, mask: u32) -> bool {
+    (s.active_mask & mask) != 0u32
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.velocity_override_opt(s: FieldEvalSample) -> Option<[f32; 3]> {
+    if (s.active_mask & FIELD_MASK_VELOCITY_OVERRIDE) != 0u32 { .Some(s.velocity_override) } else { .None }
+}
+
+@deterministic
+@inline
+pub fn FieldEvalSample.gravity_override_opt(s: FieldEvalSample) -> Option<[f32; 3]> {
+    if (s.active_mask & FIELD_MASK_GRAVITY_OVERRIDE) != 0u32 { .Some(s.gravity_override) } else { .None }
+}
+
+/// Deterministically merges `b` onto `a`: additive channels (`force`, `impulse`, `strain`, `drag`)
+/// sum; state-command channels (`velocity_override`, `gravity_override`, `sleep_cmd`,
+/// `disable`/`enable`) use deterministic order-defined precedence (`b` overrides `a` when active).
+@deterministic
+pub fn FieldEvalSample.merge(a: FieldEvalSample, b: FieldEvalSample) -> FieldEvalSample {
+    if b.active_mask == FIELD_MASK_NONE { return a }
+    if a.active_mask == FIELD_MASK_NONE { return b }
+    let sleep_cmd = if b.sleep_cmd != FIELD_SLEEP_NONE { b.sleep_cmd } else { a.sleep_cmd }
+    let disable = if b.enable { false } else if b.disable { true } else { a.disable }
+    let enable = if b.disable { false } else if b.enable { true } else { a.enable }
+    let vel_ovr = if (b.active_mask & FIELD_MASK_VELOCITY_OVERRIDE) != 0u32 { b.velocity_override } else { a.velocity_override }
+    let grav_ovr = if (b.active_mask & FIELD_MASK_GRAVITY_OVERRIDE) != 0u32 { b.gravity_override } else { a.gravity_override }
+    FieldEvalSample {
+        force: [
+            a.force[0u64] + b.force[0u64],
+            a.force[1u64] + b.force[1u64],
+            a.force[2u64] + b.force[2u64],
+        ]
+        impulse: [
+            a.impulse[0u64] + b.impulse[0u64],
+            a.impulse[1u64] + b.impulse[1u64],
+            a.impulse[2u64] + b.impulse[2u64],
+        ]
+        velocity_override: vel_ovr
+        gravity_override: grav_ovr
+        strain: a.strain + b.strain
+        drag: a.drag + b.drag
+        active_mask: a.active_mask | b.active_mask
+        sleep_cmd: sleep_cmd
+        anchor: a.anchor || b.anchor
+        disable: disable
+        enable: enable
+    }
+}
+
+/// Generic read-only cross-domain physics field sampler trait.
+/// Implemented by `world.PhysicsFieldStore` and `world.Physics` so destruction, cloth,
+/// fluids, and VFX plugins query active fields without introducing package cycles.
+pub trait PhysicsFieldSampler {
+    /// Evaluates all enabled fields matching `layer_mask` at world-space `pos` and `vel`.
+    fn eval_field(s: Self, pos: [f32; 3], vel: [f32; 3], layer_mask: u32) -> FieldEvalSample
+
+    /// O(1) dormancy check returning `false` when no fields are active.
+    fn has_active_fields(_s: Self) -> bool { true }
+}
+
+/// Effect-level physics field query service (`needs { PhysicsFieldService }`).
+pub service PhysicsFieldService {
+    fn eval_physics_field(pos: [f32; 3], vel: [f32; 3], layer_mask: u32) -> FieldEvalSample
+}
+
+/// Zero-cost dormant sampler returning empty samples in O(1) when no fields exist.
+@derive(Copy, Eq, Show)
+pub struct NoPhysicsFields {}
+
+impl PhysicsFieldSampler for NoPhysicsFields {
+    @deterministic
+    fn eval_field(_s: NoPhysicsFields, _pos: [f32; 3], _vel: [f32; 3], _layer_mask: u32) -> FieldEvalSample {
+        FieldEvalSample.zero()
+    }
+
+    @deterministic
+    fn has_active_fields(_s: NoPhysicsFields) -> bool { false }
+}
