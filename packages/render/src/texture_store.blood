@@ -146,8 +146,12 @@ pub struct TextureStore {
     /// Whether the shaders in use know finer maps
     known: bool = true
     rebind: bool = false
-    changed: bool = false
-    coverage_changed: bool = false
+    /// How often the maps of each slot with an alpha of its own changed, and those of all slots together.
+    /// The shadow of what has holes counts them, see `ListFrame.with_holes`.
+    pub turns: Vec<u32>
+    pub turn: u32 = 0u32
+    /// The same for the slots that have holes for all that wears them, such as leaves of the landscape
+    pub holes: u32 = 0u32
     /// Slots whose finer maps cannot be had
     gone: Vec<bool>
     most: u32
@@ -194,7 +198,7 @@ pub fn TextureStore.new(mut k: Keeper, layers: [art.MaterialLayer], format: art.
         rows: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), base: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), links: move links
         owners: [empty_places(plan.room[0u64]), empty_places(plan.room[1u64])], pairs: Vec.filled<u32>(art.MAX_LAYERS, 0u32), gone: Vec.filled<bool>(art.MAX_LAYERS, false)
         ranked: !plan.whole, layout: move layout, plan: move plan, most: room.layers / 2u32, limits
-        tiles: move tiles, base_bytes
+        tiles: move tiles, base_bytes, turns: Vec.filled<u32>(art.MAX_LAYERS, 0u32)
     }
 }
 
@@ -243,6 +247,10 @@ priv fn TextureStore.set_base_row(mut s: TextureStore, slot: u32, row: [f32; 4])
     let i = slot.to_u64()
     if s.rows[i][0u64] > 512.0f32 { s.base[i] = row } else { s.rows[i] = row }
 }
+
+/// Flags of a texture that may have holes on the landscape. On models only the first of them counts, see
+/// `model_alpha` in main.wgsl.
+priv const HOLED: u32 = art.MAT_FLAG_ALPHA | art.MAT_FLAG_LEAVES | art.MAT_FLAG_CUTOUT
 
 /// The number of a pair goes above the eight flags that a shader reads.
 priv fn pair_row(pair: u32, edge: u32, flags: u32) -> [f32; 4] { [edge.to_f32(), 0.0f32, (flags & 255u32 | pair << 8u32).to_f32(), edge.to_f32()] }
@@ -300,8 +308,8 @@ pub fn TextureStore.install(mut s: TextureStore, mut k: Keeper, slot: u32, packe
             side = side / 2u32
         }
     }
-    s.coverage_changed = true
     s.set_base_row(slot, [edge.to_f32(), first.to_f32(), (head.flags & 255u32).to_f32(), s.edge.to_f32()])
+    s.touch(slot)
     s.publish(mut k)?
 }
 
@@ -390,8 +398,14 @@ pub fn TextureStore.update_tiles(mut s: TextureStore, mut k: Keeper) -> bool fai
     rebind
 }
 
-/// Whether some surface lost finer maps since the last call
-pub fn TextureStore.take_changed(mut s: TextureStore) -> bool { std.mem.replace(mut s.changed, false) }
+/// The maps of a slot are others from now on.
+priv fn TextureStore.touch(mut s: TextureStore, slot: u32) {
+    let i = slot.to_u64()
+    let flags = s.rows[i][2u64].to_u32()
+    s.turn = s.turn.wrapping_add(1u32)
+    if flags & art.MAT_FLAG_ALPHA != 0u32 { s.turns[i] = s.turns[i].wrapping_add(1u32) }
+    if flags & HOLED != 0u32 { s.holes = s.holes.wrapping_add(1u32) }
+}
 
 /// Whether an array of finer maps is a new one since the last call, so that groups have to be made
 /// again
@@ -474,7 +488,7 @@ priv fn TextureStore.demote(mut s: TextureStore, mut k: Keeper, slot: u32) fails
     }
     s.owners[bank][old.to_u64()] = .None
     s.evictions += 1u64
-    s.changed = true
+    s.touch(slot)
     s.publish(mut k)?
 }
 
@@ -577,7 +591,6 @@ priv fn TextureStore.begin_pair(mut s: TextureStore, mut k: Keeper, slot: u32, t
         // The card holds less than the pool allows. What fits beside the rest is the pool from now on.
         let free = std.num.min(over(k.limits.card, k.total()), over(k.limits.sum, k.total()))
         let _ = s.resize_finer(mut k, s.finer_bytes() + free)?
-        s.changed = true
         return false
     }
     let .Some(pair) = s.claim(mut k, bank, slot)? else { return false }
@@ -657,9 +670,9 @@ priv fn TextureStore.transfer(mut s: TextureStore, mut k: Keeper, budget: u64, w
         .Some(old) => { s.owners[old][s.pairs[i].to_u64()] = .None }
         .None => { s.base[i] = s.rows[i] }
     }
-    s.coverage_changed = true
     s.pairs[i] = p.pair
     s.rows[i] = pair_row(p.pair, p.cursor.edge, p.cursor.flags)
+    s.touch(p.slot)
     s.publish(mut k)?
     false
 }
@@ -747,8 +760,12 @@ pub fn TextureStore.inherit(mut s: TextureStore, mut k: Keeper, from: TextureSto
 /// Makes the groups again that name arrays of textures, if one of these is another.
 fn Painter.follow_textures(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let _ = t.wear.update_tiles(mut k)?
-    let changed = t.wear.take_changed()
-    if std.mem.replace(mut t.wear.coverage_changed, false) || changed { t.invalidate_shadow_maps() }
+    // The sun's maps find out by the fingerprints of their casters. Those of the lamps know the models only.
+    if !t.scene.is_empty() { t.scene[0u64].lists.frame.hear_textures(t.wear) }
+    if t.holes != t.wear.holes {
+        t.holes = t.wear.holes
+        if !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() { t.light.lamps.shadows.plan.clear() }
+    }
     if t.wear.take_rebind() { t.wear_again(mut k)? }
 }
 

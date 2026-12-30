@@ -63,6 +63,9 @@ pub struct ListFrame {
     pub strands: bool = true
     /// Moves on with what the cut of clustered casters depends on, see `LampDetail`.
     pub turn: u64 = 0u64
+    /// How often each texture changed, and all of them together. See `with_holes`.
+    texture_turns: Vec<u32> = []
+    texture_turn: u32 = 0u32
     /// Where the origin of this picture lies in a streamed world.
     pub origin: Option<[f64; 3]> = .None
     /// Live whole-model detail multiplier on compact views (`Env.model_bias`, 49d97974a).
@@ -545,6 +548,9 @@ priv fn CompactProps.try_store(mut p: CompactProps, index: u64, a: view SceneAct
         has_asks: !(made.texture is .None && made.emissive is .None && made.relief is .None && made.second is .None)
         sun_mixed
         sun_place
+        holes: hole_slot(made, model.checked_alpha)
+        stamp: made.stamp
+        own: own_tag
         drawn: part.drawn
         refracts: part.refracts
         step: part.step
@@ -612,6 +618,10 @@ struct CompactProp {
     has_asks: bool
     sun_mixed: u64
     sun_place: u64
+    /// Its `hole_slot`, and what `sun_mixed` is made of, for one that has any
+    holes: u32
+    stamp: u64
+    own: u64
     drawn: bool
     refracts: bool
     step: u8
@@ -2006,8 +2016,7 @@ priv fn make_piece_into(info: MakePartInfo, baked_at: [pe_math.Mat4], paint: vie
             if paint.bulges || paint.custom_masked { h.word(paint.params) }
         }
         kept_place = h.value
-        h.half_word(start)
-        h.half_word(count)
+        h.triangles(start, count, model.came[if level.0 { 1u64 } else { 0u64 }])
         stamp = h.value
     }
     // Baked light holds where the part stands as it stood then, and as solid.
@@ -2515,6 +2524,38 @@ priv fn caster_coverage(made: view MadePiece, checked_alpha: bool) -> bool {
         made.row.tint[3u64] < 1.0f32
 }
 
+/// A caster without holes, and one whose material is its own and may read any texture.
+priv const NO_HOLES: u32 = std.u32.MAX
+priv const ANY_HOLES: u32 = std.u32.MAX - 1u32
+
+/// The slot of the texture that decides where a caster lets light through.
+@inline
+priv fn hole_slot(made: view MadePiece, checked_alpha: bool) -> u32 {
+    if made.shadow_master != 0u32 || made.bulges || made.custom_masked || made.row.custom[0u64] != 0u32 { return ANY_HOLES }
+    if checked_alpha && !caster_coverage(made, checked_alpha) { return NO_HOLES }
+    made.row.refs[2u64] & 0xffu32 | ((made.row.custom[2u64] >> PRIMARY_SLOT_HIGH) & 0xfu32) << 8u32
+}
+
+/// The fingerprint of a caster after the texture with its holes. A map that shows none of the casters of a
+/// texture stays as it is when that texture gets finer.
+@inline
+priv fn ListFrame.with_holes(f: ListFrame, stamp: u64, slot: u32) -> u64 {
+    if slot == NO_HOLES { return stamp }
+    let turn = if slot == ANY_HOLES { f.texture_turn } else if slot.to_u64() < f.texture_turns.len() { f.texture_turns[slot.to_u64()] } else { 0u32 }
+    if turn == 0u32 { return stamp }
+    let h = ShadowFold { value: stamp }
+    h.half_word(turn)
+    h.value
+}
+
+/// Takes over how often each texture changed.
+fn ListFrame.hear_textures(mut f: ListFrame, wear: TextureStore) {
+    if f.texture_turn == wear.turn && f.texture_turns.len() == wear.turns.len() { return }
+    f.texture_turn = wear.turn
+    f.texture_turns.clear()
+    f.texture_turns.append_copy(wear.turns)
+}
+
 /// CompactProp.of has excluded wind, displacement, rigging, custom masks
 /// and separate sections. A base mesh in a full-depth pass can share its
 /// submission and both shadow stamps across all the selected cascades.
@@ -2526,7 +2567,7 @@ priv fn ActorLists.cast_settled(mut l: ActorLists, f: ListFrame, prop: view Comp
         masked: prop.shadow_masked, master: prop.shadow_master
         reach: center.extend(prop.radius), half
     }
-    let mixed = prop.sun_mixed
+    let mixed = if prop.holes == NO_HOLES { prop.sun_mixed } else { spread_word(std.num.max(f.with_holes(prop.stamp, prop.holes) ^ prop.own, 1u64)) }
     let place = prop.sun_place
     let remaining = mask
     while remaining != 0u32 {
@@ -2551,12 +2592,13 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
         start: made.start, count: made.count, distance: away, object, masked: caster_coverage(made, model.checked_alpha), master: made.shadow_master
         reach: center.extend(radius), half
     }
+    let shape = f.with_holes(made.stamp, hole_slot(made, model.checked_alpha))
     // Of its shadow in the wind of this picture, and without that. Zero until asked for.
     let (blown, still) = (0u64, 0u64)
     if sent.hits.near {
         if f.keyed {
             // Lamps keep depth that only the wind has outdated.
-            still = f.bent_stamp(made.stamp, reach, bent, false, made.bulges)
+            still = f.bent_stamp(shape, reach, bent, false, made.bulges)
             if !wind_moving { blown = still }
             let turns = now.rigged || now.broken || sent.morph != 0u32 || sent.simulated || made.bulges
             let caster = LampCaster {
@@ -2609,9 +2651,9 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                 let dynamic = moves || sways || map.misses(now.moved) || (tracked && map.gather == .Movers)
                 if map.gather == .Movers && !dynamic { continue }
                 if wind_moving && !sways {
-                    if still == 0u64 { still = f.bent_stamp(made.stamp, reach, bent, false, made.bulges) }
+                    if still == 0u64 { still = f.bent_stamp(shape, reach, bent, false, made.bulges) }
                 } else if blown == 0u64 {
-                    blown = f.bent_stamp(made.stamp, reach, bent, sways, made.bulges)
+                    blown = f.bent_stamp(shape, reach, bent, sways, made.bulges)
                 }
                 let stamp = std.num.max((if wind_moving && !sways { still } else { blown }) ^ own ^ turn, 1u64)
                 let cascade_item = item
@@ -2625,8 +2667,7 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                         // Continue the same depth hash as the camera with the
                         // submitted range. The placement key is unchanged.
                         let h = ShadowFold { value: made.place }
-                        h.half_word(r_start)
-                        h.half_word(r_count)
+                        h.triangles(r_start, r_count, model.came[if reduced { 0u64 } else { 1u64 }])
                         stamp = std.num.max(f.bent_stamp(h.value, reach, bent, false, false) ^ own, 1u64)
                     }
                 }

@@ -40,6 +40,8 @@ pub struct InstanceLists {
     /// What the maps of the sun compare, and what the two wide ones have to draw.
     pub sums: SunState
     pub casters: [SunCasters; 2]
+    /// Streamed models that arrived so far
+    arrivals: u32 = 0u32
     /// The same for the lamps: what holds still and what moves.
     pub keys: Vec<LampCaster>
     pub movers: Vec<LampCaster>
@@ -247,6 +249,14 @@ pub fn InstanceLists.forget_model(mut l: InstanceLists, slot: u64) {
             l.groups[g].actors[a].forget()
         }
     }
+}
+
+/// New triangles of a model lie on the card. What is drawn with them casts another shadow than before, even
+/// from a place in the buffer where something else was.
+fn InstanceLists.model_came(mut l: InstanceLists, slot: u64, part: ModelPart) {
+    l.arrivals = l.arrivals.wrapping_add(1u32)
+    l.models[slot].came[match part { .Own => 0u64, .Detail => 1u64 }] = l.arrivals
+    l.forget_model(slot)
 }
 
 /// Live whole-model detail multiplier on compact views (`Visuals::set_model_bias`, 49d97974a).
@@ -513,6 +523,8 @@ pub struct OtherCasters {
     pub any: bool = false
     pub counts: [u32; 5] = [0u32; 5]
     pub sums: [u64; 5] = [0u64; 5]
+    /// Moves on when a texture with holes changed, which anything here may wear.
+    pub holes: u32 = 0u32
 }
 
 /// All that tells the maps of the sun whether the depth that they keep still holds.
@@ -537,8 +549,9 @@ fn OtherCasters.sun_state(others: view OtherCasters, initial: SunState, maps: vi
             (others.meshes, 1u32, others.meshes.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)),
             (others.counts[k], others.counts[k], others.sums[k]),
         ]
-        for (count, casters, sum) in own {
+        for (count, casters, plain) in own {
             if count == 0u32 { continue }
+            let sum = plain ^ others.holes.to_u64().wrapping_mul(0xd6e8_feb8_6659_fd93u64)
             if s.wind[k] {
                 s.dynamic_hashes[k] = mix(s.dynamic_hashes[k], sum ^ gust)
                 s.wind_hashes[k] = mix(s.wind_hashes[k], sum ^ gust)

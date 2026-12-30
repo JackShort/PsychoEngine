@@ -2071,3 +2071,78 @@ test "parallel Standard/High/Ultra frames retain CompactProps cache across group
         }
     }
 }
+
+/// Hashes of the still casters of one block with this paint, before and after `change`, along both ways into
+/// the lists.
+priv fn block_hashes(paint: PiecePaint, slow: bool, change: |mut InstanceLists| -> ()) -> [[u64; 5]; 2] {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-1.0f32), hi: pe_math.Vec3.splat(1.0f32) }
+    let block = || -> DrawModel { DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }]) }
+    let l = InstanceLists.new([block(), block()], [SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [paint])] }])
+    l.models[0u64].checked_alpha = true
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 10.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let out = [[0u64; 5]; 2]
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for t in 0u32..6u32 {
+            if t == 3u32 { change(mut l) }
+            l.frame.sight.look([ListView { eye, clip, px: 500.0f32, compact: false }])
+            l.frame.sun = .Some([OrthoFrustum.from_clip(clip); 5])
+            l.frame.seconds = t.to_f32() / 60.0f32
+            l.frame.reset = t == 0u32
+            l.frame.picture = t + 1u32
+            l.frame.audit = slow
+            l.prepare([], [])
+            l.commit([.Full, .Full, .Full, .Full, .Full], [], [], [.None, .None])
+            assert l.sums.static_counts == [1u32; 5]
+            if t == 2u32 { out[0u64] = l.sums.static_hashes }
+        }
+        out[1u64] = l.sums.static_hashes
+    })
+    out
+}
+
+test "a texture that arrives changes only the shadows of what has holes in it" {
+    let textures = |slot: u64| -> ListFrame {
+        let f = ListFrame.new()
+        f.texture_turns = Vec.filled<u32>(100u64, 0u32)
+        f.texture_turns[slot] = 1u32
+        f.texture_turn = 1u32
+        f
+    }
+    let solid = PiecePaint { texture: .Some(7u32) }
+    let holed = PiecePaint { texture: .Some(7u32), cutoff: 0.5f32 }
+    let own = PiecePaint { texture: .Some(7u32), custom: [3u32, 0u32, 0u32, 0u32], custom_masked: true }
+    for slow in [false, true] {
+        for (paint, slot, other) in [(solid, 7u64, false), (holed, 7u64, true), (holed, 8u64, false), (own, 8u64, true)] {
+            let news = textures(slot)
+            let h = block_hashes(paint, slow, |mut l: InstanceLists| {
+                l.frame.texture_turns = news.texture_turns.clone()
+                l.frame.texture_turn = news.texture_turn
+            })
+            for k in 0u64..5u64 { std.test.assert_eq("map ${k}, slot ${slot}, slow ${slow}", h[0u64][k] != h[1u64][k], other) }
+        }
+    }
+    // Both ways give the same number, or a block that comes to rest would be drawn once more.
+    let news = textures(7u64)
+    let hear = |mut l: InstanceLists| {
+        l.frame.texture_turns = news.texture_turns.clone()
+        l.frame.texture_turn = news.texture_turn
+    }
+    assert block_hashes(holed, false, hear) == block_hashes(holed, true, hear)
+}
+
+test "a model that arrives changes only its own shadows, even where another one lay" {
+    let paint = PiecePaint {}
+    for slow in [false, true] {
+        let own = block_hashes(paint, slow, |mut l: InstanceLists| { l.model_came(0u64, .Own) })
+        let other = block_hashes(paint, slow, |mut l: InstanceLists| { l.model_came(1u64, .Own) })
+        let finer = block_hashes(paint, slow, |mut l: InstanceLists| { l.model_came(0u64, .Detail) })
+        for k in 0u64..5u64 {
+            assert own[0u64][k] != own[1u64][k]
+            assert other[0u64][k] == other[1u64][k]
+            // It is still drawn with its coarse form.
+            assert finer[0u64][k] == finer[1u64][k]
+        }
+    }
+}
