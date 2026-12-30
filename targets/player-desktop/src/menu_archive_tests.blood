@@ -1,0 +1,237 @@
+namespace pe_player_desktop
+
+/// Tests can join after handing work off. A playing window only polls.
+priv fn wait_menu_archive(mut a: MenuArchive) needs { std.test.Asserts } {
+    let .Some(job)=move a.writer.take() else { assert false; return }
+    let MenuArchiveWriter { thread, exchange, done, cancel }=move job
+    std.sync.Shared.release(move cancel)
+    std.sys.Thread.join(move thread)
+    let reply=done.try_recv()
+    std.sync.Channel.release(move done)
+    let result=Vec.new<MenuArchiveIndex>()
+    let released=false
+    std.sync.Shared.with_mutex(exchange,{ mut box =>
+        released=box.held.is_empty()
+        std.mem.swap(mut result,mut box.ready)
+    })
+    std.sync.Shared.release_mutex(move exchange)
+    assert released && reply is .Ok(true)
+    if !a.level.is_empty() { a.ready=move result }
+}
+
+priv fn wait_menu_request(mut p: MenuPreload) needs { std.test.Asserts } {
+    let .Some(job)=move p.work.take() else { assert false; return }
+    let MenuCook { thread, done, cancel }=move job
+    std.sync.Shared.release(move cancel)
+    std.sys.Thread.join(move thread)
+    let reply=done.try_recv()
+    std.sync.Channel.release(move done)
+    let .Ok(result)=move reply else { assert false; return }
+    p.accept(move result)
+}
+
+priv fn archive_fixture_files(dir: str, level: str) -> Option<pe_codec.SortedMap<Vec<u8>>> needs { std.sys.Fs } {
+    let .Ok(cold)=cook_menu_level(dir,level,.Rgba8) else { return .None }
+    let files=art.PackFiles.new(move cold.manifest)
+    defer { art.PackFiles.close(move files) }
+    files.share_cooked()
+}
+
+test "menu archive checks COW, disk, UI-only upgrade and a requested launch on the third course" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.Threads.Live } {
+        let dir=fresh_saves("archive-trio-${std.sys.Process.pid()}")
+        defer { let _=try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_trio(dir)
+        let s=PlaySession.open(dir,read_folder(dir),"${dir}/data","current",1000u64)
+        assert s.has_started() && s.can_archive_menu()
+        let p=MenuPreload {}
+        defer { MenuPreload.close(move p) }
+        p.archive.owns_slot=true
+        let .Some(files)=archive_fixture_files(dir,"b") else { assert false; return }
+        let n=files.len()
+        let expected=files.get_cloned("scenery.json")
+        assert n>0u64 && expected is .Some(_)
+        p.archive.store(s.data_dir,s.live_current,"b",files.clone_map())
+        assert p.archive.writer is .Some(_)
+        assert p.archive.request(s.live_current,"a") is .None
+        // Either publication order must yield the complete, exact data.
+        let .Some(borrowed)=p.archive.request(s.live_current,"b") else { assert false; return }
+        let .Ok(fast)=cook_menu_level(dir,"b",.Rgba8,.None,.Some(borrowed)) else { assert false; return }
+        assert fast.manifest.len()==n && fast.pack.project.scene.scene=="b"
+        wait_menu_archive(mut p.archive)
+        if p.archive.ready.is_empty() {
+            p.archive.store(s.data_dir,s.live_current,"b",move files)
+            wait_menu_archive(mut p.archive)
+        }
+        assert p.archive.ready.len()==1u64
+        let ui=s.live_current.clone_snap()
+        ui.build="interface-only"
+        ui.ui_sha="updated"
+        p.poll(ui)
+        assert p.archive.ready.len()==1u64
+        let project=read_folder(dir).project
+        s.mode="menu"
+        s.keep_opening=true
+        p.start(dir,ui,"b",.Rgba8,.Some(project))
+        assert p.archive.ready.is_empty()
+        s.queue_launch("start",script_step_options(r#"{"level":"b"}"#))
+        p.route(mut s,true)
+        assert s.loading_level=="b" && s.ops.is_empty()
+        wait_menu_request(mut p)
+        assert p.ready.error.is_empty() && p.ready.packed.len()==1u64 && p.ready.opening.len()==1u64
+        let .Ok(cold)=s.prepare_launch(project,1u32,0u32,"b") else { assert false; return }
+        assert p.ready.opening[0].digest()==cold.digest()
+        p.route(mut s,true)
+        p.offer_opening(mut s)
+        assert s.parked_opening.len()==1u64 && s.loading_level.is_empty()
+        assert s.ops.len()==1u64 && s.ops[0] is .Reset { level,.. } && level=="b"
+        let .Some(preview)=p.take_level("b") else { assert false; return }
+        assert preview.level=="b" && preview.manifest.len()==n
+        let data=preview.manifest.load("scenery.json") catch { _ => { assert false; return } }
+        assert expected==.Some(data) && s.tick()==0u32
+    }
+}
+
+test "menu archive rejects stale data, skips pairs and releases the single scratch file" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.Threads.Live } {
+        let dir=fresh_saves("archive-stale-${std.sys.Process.pid()}")
+        defer { let _=try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_pair(dir)
+        let pair=PlaySession.open(dir,read_folder(dir),"${dir}/data","two",1000u64)
+        assert pair.has_started() && !pair.can_archive_menu()
+        assert write_menu_trio(dir)
+        let three=PlaySession.open(dir,read_folder(dir),"${dir}/data","three",1000u64)
+        assert three.can_archive_menu()
+        let snap=three.live_current.clone_snap()
+        let files=pe_codec.SortedMap.new<Vec<u8>>()
+        let _=files.insert("one",[1u8,2u8,3u8])
+        let _=files.insert("two",[4u8,5u8])
+        let archive=MenuArchive {}
+        let stale=menu_archive_path(three.data_dir)
+        assert (try std.sys.Fs.make_dir_all(three.data_dir)).is_ok()
+        assert (try std.sys.Fs.write(stale,[5u8])).is_ok()
+        archive.clear_stale(three.data_dir)
+        assert (std.sys.Fs.exists(stale) catch { _ => false })
+        archive.store(three.data_dir,snap,"a",files.clone_map())
+        assert archive.path.is_empty() && archive.writer is .None
+        archive.owns_slot=true
+        archive.clear_stale(three.data_dir)
+        assert !(std.sys.Fs.exists(stale) catch { _ => true })
+        archive.store(three.data_dir,snap,"a",files.clone_map())
+        wait_menu_archive(mut archive)
+        let path=archive.path.clone()
+        assert !path.is_empty() && archive.ready.len()==1u64
+        assert (try std.sys.Fs.write(path,[0u8,2u8,3u8,4u8,5u8])).is_ok()
+        if archive.request(snap,"a") is .Some(bad) {
+            assert bad.matches(dir,read_folder(dir))
+            assert bad.reuse(dir,read_folder(dir).project,.None) is .None
+            assert (try std.sys.Fs.write(path,[1u8,2u8])).is_ok()
+            assert bad.reuse(dir,read_folder(dir).project,.None) is .None
+            // A miss follows the normal cook path.
+            assert cook_menu_level(dir,"a",.Rgba8,.None,.Some(bad)) is .Ok(_)
+            let raw=text_or("${dir}/game.json","")
+            assert (try std.sys.Fs.write("${dir}/game.json",std.bytes.of_str("${raw} "))).is_ok()
+            assert !bad.matches(dir,read_folder(dir))
+        } else { assert false }
+        archive.store(three.data_dir,snap,"c",move files)
+        wait_menu_archive(mut archive)
+        assert archive.path==path && archive.ready.len()==1u64 && archive.level=="c"
+        let next=snap.clone_snap()
+        next.build="three-new"
+        next.models_sha="replacement"
+        archive.poll(next)
+        assert archive.ready.is_empty() && archive.request(next,"c") is .None
+        MenuArchive.close(move archive)
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+    }
+}
+
+test "menu archive rejects raw source edits even when the asset record is unchanged" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir=fresh_saves("archive-pins-${std.sys.Process.pid()}")
+        defer { let _=try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_trio(dir)
+        assert menu_write_model(dir,"old")
+        let scoped=read_folder(dir).project
+        let .Some(entry)=scoped.assets.get_view("arch") else { assert false; return }
+        // A surface pin is part of every scenery cook, regardless of which
+        // meshes are referenced by this empty camera-only fixture.
+        let pin=entry.clone_asset()
+        pin.format="surface"
+        let _=scoped.assets.insert("arch",move pin)
+        let files=pe_codec.SortedMap.new<Vec<u8>>()
+        let _=files.insert("scenery.json",[123u8,125u8])
+        let saved=MenuArchiveRequest { world:"", models:"", materials:"", source:.Held { files:move files } }
+        assert saved.reuse(dir,scoped,.None) is .Some(_)
+        assert (try std.sys.Fs.write("${dir}/assets/arch.model",std.bytes.of_str("new"))).is_ok()
+        assert saved.reuse(dir,scoped,.None) is .None
+    }
+}
+
+test "menu archive is bounded, cancellable and excludes incomplete or sealed bytes" {
+    provide { std.sys.SystemFs } {
+        let files=pe_codec.SortedMap.new<Vec<u8>>()
+        let _=files.insert("one",[9u8])
+        let stopped=std.sync.Shared.new(std.sync.Atomic.new<bool>(true))
+        defer { std.sync.Shared.release(move stopped) }
+        assert menu_archive_store("unused-menu-archive",files.vals_view(),.Some(stopped)) is .None
+        assert menu_archive_size([])==0u64
+        let too_many=Vec.filled<Vec<u8>>(32769u64,[])
+        assert menu_archive_size(too_many.view_of())==0u64
+        let ordinary=art.PackFiles.new(art.PackManifest.of_files(move files))
+        assert ordinary.share_cooked() is .None
+        art.PackFiles.close(move ordinary)
+    }
+}
+
+priv fn write_archive_export(dir: str, files: pe_codec.SortedMap<Vec<u8>>) -> bool needs { std.sys.Fs } {
+    let game=text_or("${dir}/game.json","")
+    let scene=text_or("${dir}/scenes/main.scene.json","")
+    let world_text="{\"game\":${game},\"scene\":${scene}}"
+    let index=r#"{"version":1,"initial":"a","scenes":{"a":"","b":"levels/abcdef0123456789abcd/","c":"levels/11111111111111111111/"}}"#
+    if !(try std.sys.Fs.write("${dir}/world.json",std.bytes.of_str(world_text))).is_ok() ||
+       !(try std.sys.Fs.write("${dir}/levels.json",std.bytes.of_str(index))).is_ok() { return false }
+    let manifest="{\"schema\":1,\"build\":\"archive-export\",\"files\":{"
+    manifest.push("\"world.json\":{\"bytes\":${world_text.len()},\"sha256\":\"${pe_codec.sha256_str(world_text)}\"},")
+    manifest.push("\"levels.json\":{\"bytes\":${index.len()},\"sha256\":\"${pe_codec.sha256_str(index)}\"}")
+    for i in 0u64..files.len() {
+        let bytes=files.val(i)
+        let name=files.keys_view()[i]
+        if !(try std.sys.Fs.write("${dir}/part-${i}",bytes.clone())).is_ok() { return false }
+        manifest.push(",\"levels/abcdef0123456789abcd/${name}\":{\"path\":\"part-${i}\",\"bytes\":${bytes.len()},\"sha256\":\"${pe_codec.sha256(bytes.view_of())}\"}")
+    }
+    manifest.push("}}")
+    (try std.sys.Fs.write("${dir}/manifest.json",std.bytes.of_str(manifest))).is_ok()
+}
+
+test "menu archive uses sealed payloads directly with checked nondefault prefixes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live } {
+        let dir=fresh_saves("archive-sealed-${std.sys.Process.pid()}")
+        defer { let _=try std.sys.Fs.remove_tree(dir) }
+        assert write_menu_trio(dir)
+        let .Some(files)=archive_fixture_files(dir,"b") else { assert false; return }
+        assert write_archive_export(dir,files)
+        let snap=snapshot_for_opened_root(dir,"build",read_folder(dir).project,"arcade")
+        assert snap.sealed
+        let p=MenuPreload {}
+        defer { MenuPreload.close(move p) }
+        p.archive.owns_slot=true
+        p.archive.store(dir,snap,"b",move files)
+        assert p.archive.path.is_empty() && p.archive.writer is .None
+        p.start(dir,snap,"b",.Rgba8)
+        wait_menu_request(mut p)
+        assert p.ready.error.is_empty() && p.ready.packed.len()==1u64
+        let .Some(scene)=p.take_level("b") else { assert false; return }
+        assert scene.pack.prefix=="levels/abcdef0123456789abcd/" && scene.pack.project.scene.scene=="b"
+        let verified=art.PackFiles.new(move scene.manifest)
+        assert verified.share_cooked() is .None
+        art.PackFiles.close(move verified)
+        let stale=snap.clone_snap()
+        stale.materials_sha="other"
+        assert prepare_live_sealed_level(dir,"b",.None,.Rgba8,.Some(stale)) is .Err(_)
+        assert (try std.sys.Fs.write("${dir}/levels.json",std.bytes.of_str("{}"))).is_ok()
+        assert prepare_live_sealed_level(dir,"b",.None,.Rgba8,.Some(snap)) is .Err(_)
+    }
+}

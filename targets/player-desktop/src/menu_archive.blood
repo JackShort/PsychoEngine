@@ -1,0 +1,204 @@
+/// On the third discrete course only, keep the most recently evicted
+/// source cook in a single session-local scratch slot. An export already
+/// supplies checked cooked bytes and never needs a scratch file.
+namespace pe_player_desktop
+
+struct MenuArchiveIndex {
+    names: Vec<str>
+    file: MenuArchiveFile
+}
+
+/// While files are being written, a rapid return can borrow the immutable
+/// table. Publish the checked index and release the bytes on the worker
+/// even if the window is still submitting the previous frame.
+struct MenuArchiveExchange {
+    held: Vec<pe_codec.SortedMap<Vec<u8>>> = []
+    ready: Vec<MenuArchiveIndex> = []
+}
+
+linear struct MenuArchiveWrite {
+    folder: str
+    path: str
+    exchange: std.sync.Shared<std.sync.Mutex<MenuArchiveExchange>>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    done: std.sync.Sink<bool>
+}
+
+linear struct MenuArchiveWriter {
+    thread: std.sys.Thread<()>
+    exchange: std.sync.Shared<std.sync.Mutex<MenuArchiveExchange>>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    done: std.sync.Channel<bool>
+}
+
+linear struct MenuArchive {
+    owns_slot: bool = false
+    path: str = ""
+    level: str = ""
+    key: str = ""
+    build: str = ""
+    writer: Option<MenuArchiveWriter> = .None
+    ready: Vec<MenuArchiveIndex> = []
+}
+
+priv fn run_menu_archive(move job: MenuArchiveWrite) needs { std.sys.Fs } {
+    let MenuArchiveWrite { folder, path, exchange, cancel, done } = move job
+    defer { std.sync.Shared.release_mutex(move exchange) }
+    defer { std.sync.Shared.release(move cancel) }
+    defer { std.sync.Sink.release(move done) }
+    let files=Vec.new<pe_codec.SortedMap<Vec<u8>>>()
+    std.sync.Shared.with_mutex(exchange,{ mut box => files.push(box.held[0u64].clone_map()) })
+    let ready=Vec.new<MenuArchiveIndex>()
+    if !menu_cook_canceled(.Some(cancel)) && (try std.sys.Fs.make_dir_all(folder)).is_ok() {
+        if menu_archive_store(path,files[0u64].vals_view(),.Some(cancel)) is .Some(file) {
+            ready.push(MenuArchiveIndex { names:files[0u64].keys_cloned(), file:move file })
+        }
+    }
+    // Neither file I/O, hashing nor a large final release holds the lock.
+    std.sync.Shared.with_mutex(exchange,{ mut box =>
+        std.mem.swap(mut ready,mut box.ready)
+        box.held.clear()
+    })
+    files.clear()
+    let _=done.try_send(true)
+}
+
+priv fn MenuArchiveWriter.close(move w: MenuArchiveWriter) {
+    let MenuArchiveWriter { thread, exchange, cancel, done } = move w
+    std.sync.Shared.release_mutex(move exchange)
+    std.sync.Shared.with(cancel, { v => v.store(true,.Release) })
+    std.sync.Shared.release(move cancel)
+    std.sync.Channel.close(done)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move done)
+}
+
+fn MenuArchive.poll(mut a: MenuArchive, snap: LiveBuildSnapshot) {
+    if !a.level.is_empty() && a.build!=snap.build {
+        if a.key!=snap.picture_key() {
+            if a.writer is .Some(w) { std.sync.Shared.with(w.cancel, { v => v.store(true,.Release) }) }
+            a.level=""
+            a.ready.clear()
+        }
+        a.build=snap.build.clone()
+    }
+    let .Some(writer)=a.writer else { return }
+    let .Ok(_)=writer.done.try_recv() else { return }
+    let result=Vec.new<MenuArchiveIndex>()
+    std.sync.Shared.with_mutex(writer.exchange,{ mut box => std.mem.swap(mut result,mut box.ready) })
+    if move a.writer.take() is .Some(finished) { MenuArchiveWriter.close(move finished) }
+    if !a.level.is_empty() { a.ready=move result }
+    if a.ready.is_empty() { a.level="" }
+}
+
+priv fn menu_archive_path(folder: str) -> str { "${folder}/.pe-menu-source-v1.tmp" }
+
+/// A previous crash may have left the slot behind. Discard it once the
+/// game owns the data folder, even if no level is evicted this session.
+fn MenuArchive.clear_stale(a: MenuArchive, folder: str) needs { std.sys.Fs } {
+    if a.owns_slot && !folder.is_empty() && a.path.is_empty() && a.writer is .None {
+        let _=try std.sys.Fs.remove(menu_archive_path(folder))
+    }
+}
+
+/// A slow disk may miss an eviction. Never wait, stack another writer or
+/// queue a growing list of cold scenes.
+fn MenuArchive.store(mut a: MenuArchive, folder: str, snap: LiveBuildSnapshot, level: str,
+    move files: pe_codec.SortedMap<Vec<u8>>,
+) needs { std.sys.Fs, std.sys.Threads } {
+    if !a.owns_slot || folder.is_empty() || snap.sealed || level.is_empty() || a.writer is .Some(_) ||
+        menu_archive_size(files.vals_view())==0u64 { return }
+    if a.path.is_empty() { a.path=menu_archive_path(folder) }
+    a.ready.clear()
+    a.level=""
+    let done=std.sync.Channel.new<bool>(1u64)
+    let cancel=std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+    let exchange=std.sync.Shared.new_mutex(MenuArchiveExchange { held:[move files] })
+    let job=MenuArchiveWrite { folder:folder.clone(), path:a.path.clone(),
+        exchange:std.sync.Shared.share(exchange), cancel:std.sync.Shared.share(cancel), done:done.sink() }
+    match move std.sys.Thread.spawn(move job,std.sys.Thread.Options {name:.Some("menu archive")},run_menu_archive) {
+        .Ok(thread) => {
+            a.level=level.clone()
+            a.key=snap.picture_key()
+            a.build=snap.build.clone()
+            let old=std.mem.replace(mut a.writer,.Some(MenuArchiveWriter {
+                thread:move thread, exchange:move exchange, cancel:move cancel, done:move done }))
+            if move old is .Some(unused) { MenuArchiveWriter.close(move unused) }
+        }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. }=move failed
+            let MenuArchiveWrite { done:tx, exchange:other, cancel:flag, .. }=move arg
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move exchange)
+            std.sync.Sink.release(move tx)
+            std.sync.Shared.release(move flag)
+            std.sync.Shared.release(move cancel)
+            std.sync.Channel.release(move done)
+        }
+    }
+}
+
+fn MenuArchive.close(move a: MenuArchive) needs { std.sys.Fs } {
+    let MenuArchive { path, writer, .. }=move a
+    if move writer is .Some(w) { MenuArchiveWriter.close(move w) }
+    if !path.is_empty() { let _=try std.sys.Fs.remove(path) }
+}
+
+enum MenuArchiveSource {
+    Held { files: pe_codec.SortedMap<Vec<u8>> }
+    Disk { path: str, index: MenuArchiveIndex }
+}
+
+struct MenuArchiveRequest {
+    world: str
+    models: str
+    materials: str
+    source: MenuArchiveSource
+}
+
+fn MenuArchive.request(mut a: MenuArchive, snap: LiveBuildSnapshot, level: str) -> Option<MenuArchiveRequest> {
+    if a.level.is_empty() || a.level!=level || a.key!=snap.picture_key() || snap.sealed { return .None }
+    let pending=Vec.new<pe_codec.SortedMap<Vec<u8>>>()
+    if a.writer is .Some(w) {
+        let published=Vec.new<MenuArchiveIndex>()
+        std.sync.Shared.with_mutex(w.exchange,{ mut box =>
+            if !box.held.is_empty() { pending.push(box.held[0u64].clone_map()) }
+            else { std.mem.swap(mut published,mut box.ready) }
+        })
+        a.ready=move published
+    }
+    let source: MenuArchiveSource = if (try pending.pop()) is .Ok(files) {
+        .Held { files:move files }
+    } else if (try a.ready.pop()) is .Ok(index) {
+        a.level=""
+        .Disk { path:a.path.clone(), index:move index }
+    } else { return .None }
+    .Some(MenuArchiveRequest { world:snap.world_sha.clone(), models:snap.models_sha.clone(),
+        materials:snap.materials_sha.clone(), source:move source })
+}
+
+/// Recheck the authoritative files, including unannounced edits between
+/// opening the folder and requesting a level. Never trust a disk header.
+fn MenuArchiveRequest.matches(q: MenuArchiveRequest, root: str, read: world.Reading) -> bool needs { std.sys.Fs } {
+    if !read.issues.is_empty() || q.world!=project_scene_fingerprint(root,read.project) { return false }
+    let seals=desktop_source_asset_seals(root, read.project)
+    seals.models==q.models && seals.materials==q.materials
+}
+
+fn MenuArchiveRequest.reuse(q: MenuArchiveRequest, root: str, scoped: world.Project,
+    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> Option<art.PackManifest> needs { std.sys.Fs } {
+    for name in art_cook.scene_assets(scoped) {
+        if menu_cook_canceled(cancel) { return .None }
+        let .Some(a)=scoped.assets.get_view(name) else { return .None }
+        if pe_plugin.model_exchange_format(a.format) || asset_bytes(root,a) is .Err(_) { return .None }
+    }
+    match q.source {
+        .Held { files } => .Some(art.PackManifest.of_files(files.clone_map(),true))
+        .Disk { path, index } => {
+            if index.names.len()!=index.file.parts.len() { return .None }
+            let .Some(parts)=menu_archive_load(path,index.file,cancel) else { return .None }
+            .Some(art.PackManifest.of_files(pe_codec.SortedMap.from_sorted(index.names.clone(),move parts),true))
+        }
+    }
+}

@@ -1,0 +1,88 @@
+/// The third level can evict a source cook. Only a single bounded scratch
+/// file is retained, and its names, sizes and checksums never come from disk.
+namespace pe_player_desktop
+
+struct MenuArchiveFile {
+    bytes: u64 = 0u64
+    parts: Vec<(u64,[u8;32])> = []
+}
+
+priv fn menu_archive_size(parts: [Vec<u8>]) -> u64 {
+    if parts.is_empty() || parts.len()>32768u64 { return 0u64 }
+    let total=0u64
+    for i in 0u64..parts.len() {
+        if parts[i].len()>536870912u64-total { return 0u64 }
+        total+=parts[i].len()
+    }
+    total
+}
+
+fn menu_archive_store(path: str, parts: [Vec<u8>],
+    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> Option<MenuArchiveFile> needs { std.sys.Fs } {
+    let size = menu_archive_size(parts)
+    if size==0u64 || path.is_empty() || menu_cook_canceled(cancel) { return .None }
+    // The game's instance lock grants this window one scratch name.
+    // No other reader is handed a name until the entire file is closed.
+    // Replace a stale file left by an interrupted process, never append.
+    let _=try std.sys.Fs.remove(path)
+    let fd=std.sys.Fs.open(path,std.sys.OpenHow.ReadWriteCreateNoFollow) catch { _ => return .None }
+    let stat=std.sys.Fs.stat_fd(fd) catch { _ => { std.sys.Fs.close_quiet(move fd); return .None } }
+    if !(stat.kind is .File) || stat.len!=0u64 || stat.nlink!=1u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let check=MenuArchiveFile { bytes:size }
+    for i in 0u64..parts.len() {
+        if menu_cook_canceled(cancel) { break }
+        let b=parts[i].view_of()
+        let hash=std.hash.Blake3.new()
+        let start=0u64
+        while start<b.len() && !menu_cook_canceled(cancel) {
+            let end=if b.len()-start>1048576u64 { start+1048576u64 } else { b.len() }
+            if !(try std.sys.Fs.write_all(fd,b[start..end])).is_ok() { break }
+            hash.update(b[start..end])
+            start=end
+        }
+        if start!=b.len() { break }
+        check.parts.push((b.len(),hash.finish()))
+    }
+    let closed=(try std.sys.Fs.close(move fd)).is_ok()
+    if !closed || check.parts.len()!=parts.len() || menu_cook_canceled(cancel) {
+        let _=try std.sys.Fs.remove(path)
+        return .None
+    }
+    .Some(move check)
+}
+
+fn menu_archive_load(path: str, check: MenuArchiveFile,
+    cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> Option<Vec<Vec<u8>>> needs { std.sys.Fs } {
+    if path.is_empty() || check.bytes==0u64 || check.bytes>536870912u64 ||
+        check.parts.is_empty() || check.parts.len()>32768u64 || menu_cook_canceled(cancel) { return .None }
+    let fd=std.sys.Fs.open(path,std.sys.OpenHow.ReadNonBlockNoFollow) catch { _ => return .None }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let stat=std.sys.Fs.stat_fd(fd) catch { _ => return .None }
+    if !(stat.kind is .File) || stat.nlink!=1u64 || stat.len!=check.bytes { return .None }
+    let at=0u64
+    let parts=Vec.with_capacity<Vec<u8>>(check.parts.len())
+    for i in 0u64..check.parts.len() {
+        let (size,digest)=check.parts[i]
+        if menu_cook_canceled(cancel) || size>check.bytes-at { return .None }
+        let bytes=std.bytes.Bytes.with_capacity(size)
+        let hash=std.hash.Blake3.new()
+        while bytes.len()<size {
+            if menu_cook_canceled(cancel) { return .None }
+            let start=bytes.len()
+            let chunk=if size-start>1048576u64 { 1048576u64 } else { size-start }
+            let n=std.sys.Fs.read_at(fd,at,chunk,mut bytes) catch { _ => return .None }
+            if n==0u64 || n>chunk || bytes.len()!=start+n { return .None }
+            hash.update(bytes.view_of()[start..start+n])
+            at+=n
+        }
+        if hash.finish()!=digest { return .None }
+        parts.push(std.bytes.Bytes.into_vec(move bytes))
+    }
+    if at!=check.bytes { return .None }
+    .Some(move parts)
+}

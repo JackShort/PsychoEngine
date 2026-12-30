@@ -20,16 +20,22 @@ fn cooked_manifest(root: str, move read: world.Reading, format: art.BlockFormat,
     cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
 ) -> Result<(pe_stage.ScenePack, art.PackManifest, Vec<str>), str> needs { std.sys.Fs } {
     let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let reusable=read.issues.is_empty()
     for name in art_cook.scene_assets(read.project) {
         if menu_cook_canceled(cancel) { return .Err("Selection changed") }
-        if read.project.assets.get_view(name) is .Some(a) { let _ = sources.insert(name.clone(), asset_bytes(root, a)) }
+        if read.project.assets.get_view(name) is .Some(a) {
+            let loaded=asset_bytes(root,a)
+            // A derived model depends on a second artifact outside the raw pin.
+            if loaded is .Err(_) || pe_plugin.model_exchange_format(a.format) { reusable=false }
+            let _ = sources.insert(name.clone(), move loaded)
+        } else { reusable=false }
     }
     let art_cook.CookedScene { files, faults, lacks } = art_cook.cook_player_scene(read.project, sources, pe_stock.DesktopPluginSet.static_water(read.project), art.scene_cell_patch(read.project), .None, read.library) catch { why => return .Err("the scene cannot be made: ${why}") }
     sources.clear()
     if menu_cook_canceled(cancel) { return .Err("Selection changed") }
     let lines = issue_lines(faults)
     lines.append_move(issue_lines(lacks))
-    let manifest = art.PackManifest.of_files(move files)
+    let manifest = art.PackManifest.of_files(move files, reusable && lines.is_empty())
     let pack = pe_stage.ScenePack.of(move read, manifest, "", format)?
     lines.append_move(issue_lines(pack.issues))
     .Ok((move pack, move manifest, move lines))

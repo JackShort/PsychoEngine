@@ -4033,7 +4033,10 @@ pub fn desktop_active_level_id(project: world.Project, a_opt: Option<view world.
 
 /// Resolves the cooked folder prefix (`""` or `"levels/<20hex>/"`) for `level_id` from `levels.json`.
 pub fn desktop_level_prefix(root: str, level_id: str) -> str needs { std.sys.Fs } {
-    let raw = desktop_manifest_text(root, "levels.json")
+    desktop_level_prefix_from_text(desktop_manifest_text(root,"levels.json"),level_id)
+}
+
+fn desktop_level_prefix_from_text(raw: str, level_id: str) -> str {
     if raw.is_empty() { return "" }
     let v = std.json.Value.parse(raw) catch { _ => return "" }
     if v.get_view("stream") is .Some(sv) && !sv.is_null() { return "" }
@@ -4265,6 +4268,16 @@ priv fn LiveWindowPicture.inactive_group(g: LiveWindowPicture) -> u32 {
     if g.keeper.dev.current_group()==1u32 { 2u32 } else { 1u32 }
 }
 
+/// A single or paired course already fits the resident menu slots.
+fn PlaySession.can_archive_menu(s: PlaySession) -> bool {
+    if s.live_current.sealed || s.data_dir.is_empty() || s.scene_reload_needed { return false }
+    let .Some(run)=s.run else { return false }
+    let .Some(project)=run.template else { return false }
+    let .Some(play)=project.game.play else { return false }
+    let .Some(plan)=play.levels else { return false }
+    !plan.streamed && plan.scenes.len()>2u64
+}
+
 /// The displayed stage remains interactive up to the handoff. Retire only
 /// the least recently displayed stage through the next normal submission.
 priv fn LiveWindowPicture.evict_parked(mut g: LiveWindowPicture) -> bool needs { pe.ffi.wgpu.WgpuRaw } {
@@ -4282,16 +4295,20 @@ priv fn LiveWindowPicture.prepare_menu(
     s.keep_opening = false
     if g.parked is .None && !s.parked_opening.is_empty() { s.parked_opening.clear() }
     if s.mode != "menu" && !s.paused && warm.pending.is_empty() {
-        if warm.work is .Some(_) { warm.poll(s.live_current) }
+        if warm.work is .Some(_) || warm.archive.writer is .Some(_) { warm.poll(s.live_current) }
         return
     }
-    if scripted && warm.pending.is_empty() && warm.work is .None && s.ops.is_empty() { return }
+    if scripted && warm.pending.is_empty() && warm.work is .None && s.ops.is_empty() {
+        if warm.archive.writer is .Some(_) { warm.archive.poll(s.live_current) }
+        return
+    }
     warm.poll(s.live_current)
     let requested = warm.requested(s)
     let next = ""
     let demand = false
-    if !s.live_current.sealed && g.can_keep_pair(b, s, size) && s.run is .Some(r) &&
-        r.template is .Some(project) && project.game.play is .Some(play) && play.levels is .Some(plan) {
+    if g.can_keep_pair(b, s, size) && s.run is .Some(r) &&
+        r.template is .Some(project) && project.game.play is .Some(play) && play.levels is .Some(plan) &&
+        (!s.live_current.sealed || plan.scenes.len()>2u64) {
         s.keep_opening = !requested.is_empty() && requested!=g.shown_level
         let back = !requested.is_empty() && g.parked is .Some(held) && held.current(requested,s.live_current.picture_key(),size,g.pools.live,false) &&
             room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, false)
@@ -4319,7 +4336,13 @@ priv fn LiveWindowPicture.prepare_menu(
         } else { .None }
         warm.start(s.root, s.live_current, next, b.texture_format(), opening, b.largest_binding())
     }
-    let retiring = demand && warm.level==requested && !warm.ready.packed.is_empty() && g.evict_parked()
+    let ready = demand && warm.level==requested && !warm.ready.packed.is_empty()
+    if ready && warm.archive.owns_slot && g.parked is .Some(held) && s.can_archive_menu() &&
+        held.build==s.live_current.picture_key() &&
+        held.files is .Some(sf) && sf.files.share_cooked() is .Some(files) {
+        warm.archive.store(s.data_dir,s.live_current,held.id,move files)
+    }
+    let retiring = ready && g.evict_parked()
     if retiring {
         // The back button remained usable throughout the asset cook. Only
         // now is the second simulation slot free for the requested level.
@@ -4350,7 +4373,7 @@ priv fn LiveWindowPicture.select_resident(
         return false
     }
     if !room_for_resident(g.keeper, g.pools.live.gpu_budget_mib, true) { return false }
-    let incoming = if !s.live_current.sealed && warm.key == s.live_current.picture_key() &&
+    let incoming = if warm.key == s.live_current.picture_key() &&
         warm.take_level(level) is .Some(prepared) {
         let LiveSealedScene { manifest, pack, .. } = move prepared
         (move pack, art.PackFiles.new(move manifest))
@@ -5572,6 +5595,9 @@ needs {
     let sleep_watch = SleepWatch.new()
     let scripted = script_opt is .Some(_)
     let warm = MenuPreload {}
+    // Anonymous scripts or another window must never share a scratch file.
+    warm.archive.owns_slot=instance_hold.is_held()
+    if warm.archive.owns_slot && session.can_archive_menu() { warm.archive.clear_stale(session.data_dir) }
     defer { MenuPreload.close(move warm) }
     hold.simulated = scripted
     let drawn = true
@@ -5791,11 +5817,12 @@ needs {
                 let plugins_op: Option<view pe_stock.DesktopPluginSet> = match session.run { .Some(r) => .Some(r.plugins), .None => .None }
                 // A healthy CPU pack remains usable if the two stages
                 // cannot coexist. Keep the normal one-stage GPU budget.
-                let rebuilt_op = if !session.live_current.sealed && session.ui.surface.package.config.plane is .None &&
+                let rebuilt_op = if session.ui.surface.package.config.plane is .None &&
                     warm.key == session.live_current.picture_key() && a_view_op is .Some(a) &&
                     warm.take_level(cur_level_op) is .Some(prepared) {
+                    let source=if session.live_current.sealed { "" } else { session.root.clone() }
                     LiveWindowPicture.open_sealed(move prepared, mut backend, a, sz_op, session.settings.profile(), saved_pretend, scripted,
-                        plugins_op, session.root, pe_stage.shared_level_forward(active_proj_op))
+                        plugins_op, source, pe_stage.shared_level_forward(active_proj_op))
                 } else {
                     LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_), plugins_op)
                 }

@@ -200,13 +200,15 @@ priv fn desktop_asset_seals(
     if manifest.get_view("files") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
             let name = keys[i]
-            if name=="world.sky" || name.starts_with("materials/") || name.contains("/materials/")
-                || (name.starts_with("scenery/") && name.ends_with(".mesh")) {
+            if name=="levels.json" || name=="world.sky" || name.ends_with("/world.sky") || name.ends_with("/scenery.json")
+                || name=="background.sky" || name.ends_with("/background.sky")
+                || name.starts_with("materials/") || name.contains("/materials/")
+                || ((name.starts_with("scenery/") || name.contains("/scenery/")) && name.ends_with(".mesh")) {
                 let _ = pins.insert(name.clone(),opt_str_field(values[i],"sha256") ?? "")
             }
         }
     }
-    for name in ["scenery/foundation.mesh","materials/coarse.mat","world.sky"] {
+    for name in ["scenery/foundation.mesh","materials/coarse.mat","world.sky","background.sky"] {
         if !pins.contains(name) {
             let seal = file_sha_if_exists("${root}/${name}")
             if !seal.is_empty() { let _ = pins.insert(name.clone(),seal) }
@@ -221,11 +223,60 @@ priv fn desktop_asset_seals(
     for i in 0u64..pins.len() {
         let name = pins.keys_view()[i]
         let row = "${name.len()}:${name}:${pins.val(i)}"
-        if name.starts_with("scenery/") { models.update_str(row) }
-        else { materials.update_str(row) }
+        if name=="levels.json" || name.starts_with("scenery/") || name.contains("/scenery/") || name.ends_with("/scenery.json") {
+            models.update_str(row)
+        } else { materials.update_str(row) }
         if desktop_virtual_page(name) { tiles.update_str(row); count+=1u64 }
     }
     DesktopAssetSeals { models:models.finish_hex(), materials:materials.finish_hex(), virtuals:tiles.finish_hex(),pages:count }
+}
+
+/// Source previews have no export manifest. Include visual pins for every
+/// course in the unscoped template, plus named material graphs. An interface
+/// or audio-only swap must not invalidate a parked renderer.
+priv fn desktop_source_asset_seals(root: str, p: world.Project) -> DesktopAssetSeals needs { std.sys.Fs } {
+    let seals=desktop_asset_seals(root,interface.j_empty_obj())
+    let models=pe_codec.Sha256Hasher.new()
+    let materials=pe_codec.Sha256Hasher.new()
+    let has_models=false
+    let has_materials=false
+    models.update_str(seals.models)
+    materials.update_str(seals.materials)
+    let used=pe_codec.SortedMap.new<bool>()
+    for name in art_cook.scene_assets(p) { let _=used.insert(name.clone(),true) }
+    // scene_assets resolves the base environment. Other discrete levels
+    // can bind their own authored panorama under a different asset name.
+    if p.game.play is .Some(play) && play.levels is .Some(plan) && !plan.streamed {
+        for scene in plan.scenes {
+            if scene.environment_json is .Some(_) && plan.scene_environment(scene.id) is .Ok(local)
+                && local is .Some(env) && env.sky is .Some(sky) && sky.asset is .Some(id) {
+                let _=used.insert(id.clone(),true)
+            }
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        let name=p.assets.keys_view()[i]
+        let a=p.assets.val(i)
+        let model=a.format=="model" || a.format=="prototype" || pe_plugin.model_exchange_format(a.format)
+        if !model && !used.contains(name) && a.format!="sky" && a.format!="hdr" { continue }
+        let row="${name.len()}:${name}${a.format.len()}:${a.format}${a.digest.len()}:${a.digest}${a.source.len()}:${a.source}${a.bytes}:${a.settings.len()}:${a.settings}"
+        if a.surface is .Some(slot) { row.push(":${slot.slot}:${slot.flags}") }
+        if model { models.update_str("${row.len()}:${row}"); has_models=true }
+        else { materials.update_str("${row.len()}:${row}"); has_materials=true }
+    }
+    for group in ["material-functions","materials","material-instances"] {
+        let entries=texts_in("${root}/${group}",".json")
+        for i in 0u64..entries.len() {
+            let name=entries.keys_view()[i]
+            let text=entries.val(i)
+            materials.update_str("${group.len()}:${group}${name.len()}:${name}${text.len()}:")
+            materials.update_str(text)
+            has_materials=true
+        }
+    }
+    if has_models { seals.models=models.finish_hex() }
+    if has_materials { seals.materials=materials.finish_hex() }
+    move seals
 }
 
 /// An unsealed editor target uses the same validated package, asset bytes
@@ -387,16 +438,45 @@ pub struct LiveSealedScene {
 pub fn prepare_live_sealed_scene(
     root: str, project: world.Project, play: Option<view world.Arcade>, format: art.BlockFormat,
 ) -> Result<LiveSealedScene,str> needs { std.sys.Fs } {
-    let level = desktop_active_level_id(project,play)
-    let prefix = desktop_level_prefix(root,level)
+    prepare_live_sealed_level(root,desktop_active_level_id(project,play),play,format)
+}
+
+fn prepare_live_sealed_level(
+    root: str, level: str, play: Option<view world.Arcade>, format: art.BlockFormat,
+    expected: Option<view LiveBuildSnapshot> = .None,
+) -> Result<LiveSealedScene,str> needs { std.sys.Fs } {
     let text = text_or("${root}/manifest.json","")
+    if expected is .Some(snap) {
+        let header=std.json.Value.parse(text) catch { _ => return .Err("Invalid menu manifest") }
+        let seals=desktop_asset_seals(root,header)
+        if !snap.sealed || (manifest_file_sha(header,"world.json") ?? "")!=snap.world_sha ||
+            (manifest_file_sha(header,"scenery.json") ?? "")!=snap.scenery_sha ||
+            seals.models!=snap.models_sha || seals.materials!=snap.materials_sha || seals.virtuals!=snap.virtual_sha {
+            return .Err("The selected build changed while preparing the level")
+        }
+    }
     let manifest = art.PackManifest.read(root, std.bytes.of_str(text)) catch {
         e => return .Err("Invalid scene manifest: ${e}")
     }
+    let prefix = if expected is .None { desktop_level_prefix(root,level) }
+    else if manifest.has("levels.json") {
+        let index=manifest.load("levels.json") catch { e => return .Err("Cannot load level index: ${e}") }
+        desktop_level_prefix_from_text(std.text.from_utf8_lossy(index),level)
+    } else { "" }
     let bytes = manifest.load("world.json") catch { e => return .Err("Cannot load scene: ${e}") }
     let words = std.text.from_utf8_lossy(bytes)
     let reading = world.read_world(words)
+    if expected is .Some(_) {
+        let .Some(playable)=reading.project.game.play else { return .Err("Missing menu game") }
+        let .Some(plan)=playable.levels else { return .Err("Missing menu levels") }
+        if plan.streamed { return .Err("Streamed levels load their own cells") }
+        if (level==plan.initial)!=prefix.is_empty() || (!prefix.is_empty() &&
+            (!prefix.starts_with("levels/") || !prefix.ends_with("/") || !art.is_plain_name("${prefix}scenery.json"))) {
+            return .Err("Invalid or missing menu level prefix")
+        }
+        let _=reading.project.level_entities(plan,level)?
+    }
     desktop_scope_project_for_level(mut reading.project,play,words,level,false)
     let pack = pe_stage.ScenePack.of(move reading,manifest,prefix,format)?
-    .Ok(LiveSealedScene { manifest: move manifest, pack: move pack, level: move level })
+    .Ok(LiveSealedScene { manifest: move manifest, pack: move pack, level: level.clone() })
 }

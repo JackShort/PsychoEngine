@@ -24,6 +24,8 @@ linear struct MenuCookJob {
     launch: Vec<world.Project>
     binding: u64
     opening_only: bool
+    sealed: Vec<LiveBuildSnapshot>
+    archive: Vec<MenuArchiveRequest>
     done: std.sync.Sink<MenuCookResult>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
 }
@@ -41,6 +43,7 @@ linear struct MenuPreload {
     work: Option<MenuCook> = .None
     ready: MenuCookResult = MenuCookResult {}
     pending: Vec<PlatformOp> = []
+    archive: MenuArchive = MenuArchive {}
 }
 
 fn menu_cook_canceled(flag: Option<view std.sync.Shared<std.sync.Atomic<bool>>>) -> bool {
@@ -49,6 +52,7 @@ fn menu_cook_canceled(flag: Option<view std.sync.Shared<std.sync.Atomic<bool>>>)
 
 fn cook_menu_level(root: str, level: str, format: art.BlockFormat,
     cancel: Option<view std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+    archive: Option<view MenuArchiveRequest> = .None,
 ) -> Result<LiveSealedScene, str> needs { std.sys.Fs } {
     if menu_cook_canceled(cancel) { return .Err("Selection changed") }
     let read = read_folder(root)
@@ -58,17 +62,27 @@ fn cook_menu_level(root: str, level: str, format: art.BlockFormat,
     if plan.streamed { return .Err("Streamed levels load their own cells") }
     let _ = read.project.level_entities(plan, level)?
     let raw = text_or("${root}/game.json", "")
+    let fresh=archive is .Some(request) && request.matches(root,read)
     desktop_scope_project_for_level(mut read.project, .None, raw, level, true)
+    if fresh && archive is .Some(saved) && saved.reuse(root,read.project,cancel) is .Some(manifest) {
+        let pack=pe_stage.ScenePack.of(move read,manifest,"",format)?
+        return .Ok(LiveSealedScene { pack:move pack, manifest:move manifest, level:level.clone() })
+    }
     let (pack, manifest, _) = cooked_manifest(root, move read, format, cancel)?
     .Ok(LiveSealedScene { pack: move pack, manifest: move manifest, level: level.clone() })
 }
 
 priv fn run_menu_cook(move job: MenuCookJob) needs { std.sys.Fs } {
-    let MenuCookJob { root, level, format, build, launch, binding, opening_only, done, cancel } = move job
+    let MenuCookJob { root, level, format, build, launch, binding, opening_only, sealed, archive, done, cancel } = move job
     defer { std.sync.Shared.release(move cancel) }
     let result = MenuCookResult {}
     if !opening_only {
-        match move cook_menu_level(root, level, format, .Some(cancel)) {
+        let prepared=if !sealed.is_empty() {
+            prepare_live_sealed_level(root,level,.None,format,.Some(sealed[0u64]))
+        } else {
+            cook_menu_level(root,level,format,.Some(cancel),archive.get_view(0u64))
+        }
+        match move prepared {
             .Ok(scene) => {
                 if binding!=0u64 && !menu_cook_canceled(.Some(cancel)) {
                     let water = pe_stock.DesktopPluginSet.static_water(scene.pack.project)
@@ -110,8 +124,15 @@ fn MenuPreload.start(
     let cancel = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
     let launch = Vec.new<world.Project>()
     if opening is .Some(project) { launch.push(project.clone_project()) }
+    let archive=Vec.new<MenuArchiveRequest>()
+    let sealed=Vec.new<LiveBuildSnapshot>()
+    if !opening_only {
+        if snap.sealed { sealed.push(snap.clone_snap()) }
+        else if p.archive.request(snap,level) is .Some(request) { archive.push(move request) }
+    }
     let job = MenuCookJob { root:root.clone(), level:level.clone(), format, build:snap.build.clone(),
-        launch:move launch, binding, opening_only, done:done.sink(), cancel:std.sync.Shared.share(cancel) }
+        launch:move launch, binding, opening_only, archive:move archive, sealed:move sealed,
+        done:done.sink(), cancel:std.sync.Shared.share(cancel) }
     match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {name:.Some("menu scene")}, run_menu_cook) {
         .Ok(thread) => {
             let old = std.mem.replace(mut p.work,.Some(MenuCook { thread: move thread, done: move done, cancel: move cancel }))
@@ -147,6 +168,7 @@ fn MenuPreload.discard(mut p: MenuPreload) {
 /// A resize or a live edit can replace the whole picture. The worker is
 /// window-owned so replacing the old picture never waits on a source read.
 fn MenuPreload.poll(mut p: MenuPreload, current: LiveBuildSnapshot) {
+    p.archive.poll(current)
     if !p.level.is_empty() && p.build != current.build {
         if p.key != current.picture_key() {
             p.discard()
@@ -237,7 +259,8 @@ fn MenuPreload.take_level(mut p: MenuPreload, level: str) -> Option<LiveSealedSc
     .Some(move scene)
 }
 
-fn MenuPreload.close(move p: MenuPreload) {
-    let MenuPreload { work, .. } = move p
+fn MenuPreload.close(move p: MenuPreload) needs { std.sys.Fs } {
+    let MenuPreload { work, archive, .. } = move p
     if move work is .Some(job) { MenuCook.close(move job) }
+    MenuArchive.close(move archive)
 }
