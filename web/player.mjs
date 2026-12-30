@@ -2061,24 +2061,26 @@ function createGpuExecutor(device, options = {}) {
   }
 
   function replayStream(cmds, f32, uploadU8, buf, payBase, started, cmdBase = 0, cmdEnd = cmds.length, uploadPayBase = 0,
-    uploadBytes = uploadU8.length - uploadPayBase) {
+    uploadBytes = uploadU8.length - uploadPayBase, continuing = false) {
     uploads.begin(uploadU8, uploadPayBase, uploadBytes)
     try {
-      return replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase)
+      return replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase, continuing)
     } finally {
       uploads.end()
     }
   }
 
-  function replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase) {
+  function replayCommands(cmds, f32, uploadU8, buf, payBase, started, cmdBase, cmdEnd, uploadPayBase, continuing) {
     const tReplay0 = started ? 0 : (typeof performance !== 'undefined' ? performance.now() : 0)
     let submitMs = 0
     batchStart = null
     const isShared = typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer
-    const objects = started ? new Map() : resources
-    const modules = started ? new Map() : shaderKeyById
-    const groups = started ? new Map() : bglKeyById
-    const layouts = started ? new Map() : plKeyById
+    // A replacement packet may reference shader and layout IDs from the
+    // current session. Apply retirements to copies until the real replay.
+    const objects = started ? new Map(continuing ? resources : undefined) : resources
+    const modules = started ? new Map(continuing ? shaderKeyById : undefined) : shaderKeyById
+    const groups = started ? new Map(continuing ? bglKeyById : undefined) : bglKeyById
+    const layouts = started ? new Map(continuing ? plKeyById : undefined) : plKeyById
     const onStep = options.onStep
     let encoderObj = null
     let computePass = null
@@ -3283,7 +3285,7 @@ export function createGpuDriver(device, options = {}) {
       uploadPayBase = 0
     }
     if (started) {
-      executor.replayStream(cmds, f32, uploadU8, buf, payPtr, started, cmdBase, cmdEnd, uploadPayBase, header.payloadBytes)
+      executor.replayStream(cmds, f32, uploadU8, buf, payPtr, started, cmdBase, cmdEnd, uploadPayBase, header.payloadBytes, frameOpts?.continuing)
       // Opening a scene uploads all of it. No picture needs that much room again.
       if (payScratch.cap > PAYLOAD_KEPT) {
         freeBytes(e, payScratch.ptr, payScratch.cap)
@@ -3802,7 +3804,7 @@ export function createGpuSubmitWorkerHost(port, options = {}) {
           const f32 = cmdWords > 0 ? new Float32Array(cmdsBuf, 0, cmdWords) : EMPTY_F32
           const uploadU8 = payloadBytes > 0 ? new Uint8Array(payBuf, 0, payloadBytes) : EMPTY_U8
           const started = []
-          session.executor.replayStream(cmds, f32, uploadU8, payBuf, 0, started)
+          session.executor.replayStream(cmds, f32, uploadU8, payBuf, 0, started, 0, cmdWords, 0, payloadBytes, msg.continuing)
           Promise.allSettled(started).then(() => {
             if (session.closed) replyErr(rpcId, new Error('GPU submit session closed'), transfer, { cmdsBuf, payBuf })
             else replyOk(rpcId, { count: started.length, stats: session.executor.getStats(), cmdsBuf, payBuf }, transfer)
@@ -4534,6 +4536,7 @@ function createGpuWorkerDriver(host, sessionId, openInfo) {
       const slot = packStreamBuffers(cmdPtr, words, payPtr, header.payloadBytes)
       const p = host.rpc({
         type: 'prewarm',
+        continuing: frameOpts?.continuing,
         sessionId,
         cmdsBuf: slot.cmdsBuf,
         cmdWords: words,
@@ -7228,7 +7231,7 @@ export class Renderer {
     return true
   }
 
-  async prepareLevel(game, id, manifestText, base, coarse, sky) {
+  async prepareLevel(game, id, manifestText, base, coarse, sky, opening = false) {
     const {exports:e} = requireWasm()
     const same = !!(this._live && this._streamKey && game._streamKey === this._streamKey)
     const ticket = withU8(e, id, (ptr, len) =>
@@ -7236,6 +7239,10 @@ export class Renderer {
     if (!ticket) throw new Error(readSessionError(e, 'pe_game_last_error', game._handle, 'level preparation failed'))
     try {
       if (e.pe_level_streamed(ticket)) return new PreparedLevel({e, ticket, streamKey: this._streamKey})
+      if (opening && this._live === false && game !== this._game && this._scenePainter &&
+          this._driver?.supportsAsyncPipelines?.() && e.pe_level_matches(game._handle, ticket, false, ...this._dimensions())) {
+        return new PreparedLevel({e, ticket, manifestText, base, coarse, sky, opening})
+      }
       const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
       if (promises.length) await Promise.allSettled(promises)
       return new PreparedLevel({e, ticket, manifestText, base, coarse, sky})
@@ -7244,32 +7251,54 @@ export class Renderer {
       throw error
     }
   }
+  // The worker's serialized navigation holds the painter across this
+  // await. Scan a scratch copy; replay the unmodified replacement stream
+  // once, using the same exact device-cache keys as a normal admission.
+  async _admitOpening() {
+    const handle = this._handle, driver = this._driver
+    try {
+      const jobs = driver.replaySessionHeader(handle, driver.headerPtr(), [], {continuing:true})
+      if (jobs.length) await Promise.allSettled(jobs)
+    } catch {
+      // The complete replay still validates every packet and can compile
+      // a program synchronously if speculative preparation was unavailable.
+    }
+    if (this._handle !== handle || this._driver !== driver) throw Error('renderer changed during level admission')
+    driver.replaySessionHeader(handle)
+    return false
+  }
+
   commitLevel(game, prepared) {
     if (!prepared?._meta) return false
-    const { ticket, streamKey, manifestText, base, coarse, sky } = prepared._meta
+    const { ticket, streamKey, manifestText, base, coarse, sky, opening } = prepared._meta
     const same = !!(streamKey && streamKey === this._streamKey && streamKey === game._streamKey)
     const api = requireWasm().exports
     const valid = prepared._meta.e === api &&
       api.pe_level_matches(game._handle, ticket, same, ...this._dimensions())
     prepared.free()
     if (!valid) throw new Error('staged level no longer matches the current frame')
-    if (game && typeof game === 'object') {
-      this._game = game
-      if (game._handle) this._gameHandle = game._handle
+    // Navigation releases a rejected private game. Keep both references
+    // on the current owner until the engine accepts its replacement.
+    const gh = game?._handle || this._gameHandle
+    const accept = () => {
+      if (game && typeof game === 'object') {
+        this._game = game
+        this._gameHandle = gh
+      }
     }
     const e = activeWasm?.exports
-    if (this._scenePainter && e && typeof e.pe_gpu_replace_scene === 'function' && this._handle && this._gameHandle) {
-      const gh = this._gameHandle
+    if (this._scenePainter && e && typeof e.pe_gpu_replace_scene === 'function' && this._handle && gh) {
       if (streamKey) {
         if (!guardWasmCall(() => e.pe_gpu_relocate(this._handle, gh))) {
           throw new Error('failed to relocate streamed level')
         }
+        accept()
         this._driver.resetGpuTimings()
         // A streamed relocation retains the same painter.
         return true
       }
       const mText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText ?? {})
-      const ok = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
+      const replace = (h, ptr, words) =>
         withU8(e, mText, (mp, ml) =>
           withU8(e, toU8(base), (bp, bl) =>
             withU8(e, toU8(coarse), (cp, cl) =>
@@ -7279,10 +7308,13 @@ export class Renderer {
             )
           )
         )
-      )
+      const ok = opening
+        ? guardWasmCall(() => replace(this._handle, this._driver.headerPtr(), HEADER_WORDS))
+        : this._driver.executeSessionFrame(this._handle, replace)
       if (!ok) {
         throw new Error(readSessionError(e, 'pe_gpu_last_error', this._handle, 'commitLevel replace_scene failed'))
       }
+      accept()
       this._backgroundPacket = undefined
       this._detailPacket = undefined
       this._driver.resetGpuTimings()
@@ -7290,8 +7322,9 @@ export class Renderer {
       this._streamKey = game._streamKey
       this._replaceSurfaceOwner()
       this.cellGeneration++
-      return false
+      return opening ? this._admitOpening() : false
     }
+    accept()
     return false
   }
 
@@ -8169,9 +8202,18 @@ export class Game {
     guardWasmCall(() => e.pe_game_prepare_level(this._handle))
   }
 
-  navigationCopy() {
+  navigationCopy(opening = null) {
     const e = this._wasm()
-    const cloned = guardWasmCall(() => e.pe_game_clone(this._handle))
+    // Only explicit resets may substitute a new private run. The caller
+    // still invokes reset to validate its seat and apply its requested seed.
+    let cloned = 0n
+    if (typeof opening === 'string' && opening && !this._streamKey &&
+        !this._gameWasm && !this._navTiles?.byteLength && !this._programs.length &&
+        !this._edition && !this._instrumented && typeof e.pe_game_opening_copy === 'function') {
+      cloned = withU8(e, opening, (ptr, len) =>
+        guardWasmCall(() => e.pe_game_opening_copy(this._handle, ptr, len)))
+    }
+    if (!cloned) cloned = guardWasmCall(() => e.pe_game_clone(this._handle))
     if (cloned) {
       const copy = new Game(this._worldText, this._code, this._navTiles, cloned)
       copy._worldCache = this._worldCache

@@ -1033,7 +1033,11 @@ function publishLevel(bundle,game,kept=false){
 }
 async function navigate(mutate,beforeCommit,restart){
   if(levels){
-    if(!restart||!levels.resetResident(g,restart))g=await levels.navigate(g,renderer,mutate,beforeCommit)
+    // Only sealed explicit resets hold the renderer through admission.
+    // A replay, live edit or scripted transition retains its separate probe.
+    if(!restart||!levels.resetResident(g,restart)){
+      g=await levels.navigate(g,renderer,mutate,beforeCommit,fixedProducts?restart?.level:null)
+    }
   }else if(beforeCommit){
      const next=g.navigationCopy()
      try{mutate(next);beforeCommit()}catch(e){next.free();throw e}

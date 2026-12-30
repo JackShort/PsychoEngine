@@ -2106,7 +2106,6 @@ pub fn pe_gpu_replace_scene(
     let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
-    sl[0u64].attached_game = gh
     if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
         let res = {
             let spl = spb.view_of_mut()
@@ -2117,6 +2116,8 @@ pub fn pe_gpu_replace_scene(
         sl[0u64].scene_painter = .Some(move spb)
         return match res {
             .Ok((receipt, fh)) => {
+                // The caller frees its private game if replacement fails.
+                sl[0u64].attached_game = gh
                 sl[0u64].last_scene_out = receipt
                 if fh.write_words(mut header) { 1u32 } else { 0u32 }
             }
@@ -3416,6 +3417,19 @@ pub fn pe_game_replay_finish(game_handle: u64, replay_handle: u64) -> i64 {
 @export("pe_game_replay_close")
 pub fn pe_game_replay_close(replay_handle: u64) -> bool {
     std.hot.try_box_drop<std.Box<WebReplaySession>>(replay_handle)
+}
+
+/// Optional fast path for an explicit reset in a sealed build. A zero
+/// result asks the caller to use its existing clone and reset transaction.
+@export("pe_game_opening_copy")
+pub fn pe_game_opening_copy(handle: u64, level: [u8]) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let result = gb.view_of()[0u64].opening_copy(std.text.from_utf8_lossy(level))
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move result {
+        .Ok(next) => std.hot.box_new<std.Box<WebGameSession>>(move next)
+        .Err(_) => 0u64
+    }
 }
 
 @export("pe_game_clone")

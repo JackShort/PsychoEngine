@@ -197,8 +197,8 @@ export class LevelStream {
     game.prepareLevel()
     job.cpuMs=this.now()-start
   }
-  prepare(renderer,game,bundle){
-    return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty)
+  prepare(renderer,game,bundle,opening=false){
+    return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty,opening)
   }
   // Only overlap an idle, discrete level. Streaming and activation must
   // go through step() on the owner, including held and warming frames.
@@ -320,8 +320,8 @@ export class LevelStream {
   }
   // Other resets, restore and seek are two-phase. Decode and replay on a private
   // cursor, then replace the old recorder only after required data is valid.
-  async navigate(game,renderer,mutate,beforeCommit){
-    const next=game.navigationCopy()
+  async navigate(game,renderer,mutate,beforeCommit,opening=null){
+    const next=game.navigationCopy(this.index.stream?null:opening)
     const from=JSON.parse(game.levelStatus()).id
     let staged=null,job
     try{
@@ -334,7 +334,8 @@ export class LevelStream {
         this.report(job,'restoring')
         bundle=await this.fetch(status.id,new AbortController(),job)
         const prepare=this.now()
-        staged=await this.prepare(renderer,next,bundle)
+        const direct=!this.index.stream&&next!==game&&opening===status.id&&!status.pending&&job.at===0
+        staged=await this.prepare(renderer,next,bundle,direct)
         job.prepareMs=this.now()-prepare
       }
       beforeCommit?.()
@@ -343,7 +344,8 @@ export class LevelStream {
       if(staged){
         const resource=staged
         staged=null
-        kept=!!renderer.commitLevel(next,resource)
+        const admitted=renderer.commitLevel(next,resource)
+        kept=!!(admitted?.then?await admitted:admitted)
       }
       this.discard()
       this.publish(bundle,next,kept)

@@ -1,18 +1,19 @@
 namespace pe_player_web
 
-test "web level launch preserves the previous run on invalid selection and accepts a later retry" {
-    let source = r#"{
+priv const LEVEL_OPENING_WORLD: str = r#"{
       "game":{"schema":1,"id":"launch","name":"Launch","scene":"main","seed":7,
         "tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{
         "levels":{"version":1,"initial":"a","shared":["common"],
-          "scenes":{"a":{},"b":{"tags":["other"],"camera":"b_cam"}}}}},
+          "scenes":{"a":{},"b":{"tags":["other"],"camera":"b_cam","sharedTranslation":[0,0,600]}}}}},
       "scene":{"schema":1,"scene":"main","entities":[
         {"id":"a_cam","name":"A","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
-        {"id":"common","name":"Common","components":{}},
+        {"id":"common","name":"Common","components":{"Transform":{"translation":[1,0,2]}}},
         {"id":"b_cam","name":"B","tags":["other"],"components":{"Transform":{"translation":[0,2,9]},"Camera":{"target":[0,0,0],"fov":60}}}
       ]},"scripts":{"game":""},"assets":{}
     }"#
-    let .Ok(g) = WebGameSession.open(source, []) else { assert false; return }
+
+test "web level launch preserves the previous run on invalid selection and accepts a later retry" {
+    let .Ok(g) = WebGameSession.open(LEVEL_OPENING_WORLD, []) else { assert false; return }
     let before = g.level_status_json()
     assert before.contains(r#""id":"a""#)
     assert g.reset(.Some(11u32), .Some(1u32), .Some("b")) == .Err("invalid seat")
@@ -34,6 +35,89 @@ test "web level launch preserves the previous run on invalid selection and accep
     assert g.scene_epoch == epoch
     assert g.reset(.Some(12u32), .None, .Some("a")) is .Ok(_)
     assert g.scene_epoch != epoch && g.run.state.seed == 12u32
+}
+
+test "web private opening agrees with clone and reset and preserves the source journal on rejection" {
+    let source: [u8] = LEVEL_OPENING_WORLD
+    let owner = pe_game_open(source, [])
+    assert owner != 0u64
+    defer { let _ = pe_game_close(owner) }
+    let command: [u8] = r#"{"id":"recorded","tick":1,"seat":0,"input":{}}"#
+    assert pe_game_command(owner, command) >= 0i64
+    assert pe_game_advance(owner, 2u32) == 2i64
+    let before = [0u8; 4096]
+    let n = pe_game_save(owner, mut before)
+    assert n > 0u32 && n < 4096u32
+    assert pe_game_opening_copy(owner, b"missing") == 0u64
+    assert pe_game_opening_copy(owner, b"a") == 0u64
+    let actual = pe_game_opening_copy(owner, b"b")
+    assert actual != 0u64 && actual != owner
+    defer { let _ = pe_game_close(actual) }
+    // JS still performs the reset, including seat validation.
+    assert pe_game_reset_level(actual, 0u32, 0u32, 1u32, 1u32, b"b") == -1i64
+    assert pe_game_tick(owner) == 2u32 && pe_game_tick(actual) == 0u32
+    let after = [0u8; 4096]
+    assert pe_game_save(owner, mut after) == n && after == before
+
+    let reference = pe_game_clone(owner)
+    assert reference != 0u64 && reference != owner && reference != actual
+    defer { let _ = pe_game_close(reference) }
+    assert pe_game_reset_level(reference, 0u32, 0u32, 1u32, 0u32, b"b") == 1i64
+    assert pe_game_reset_level(actual, 0u32, 0u32, 1u32, 0u32, b"b") == 1i64
+    for tick in 0u32..3u32 {
+        let expected_digest = [0u8; 128]
+        let actual_digest = [0u8; 128]
+        assert pe_game_digest(reference, mut expected_digest) == 64u32
+        assert pe_game_digest(actual, mut actual_digest) == 64u32 && actual_digest == expected_digest
+        assert pe_game_advance(reference, 1u32) == (tick + 1u32).to_i64()
+        assert pe_game_advance(actual, 1u32) == (tick + 1u32).to_i64()
+    }
+    let expected_tape = [0u8; 4096]
+    let actual_tape = [0u8; 4096]
+    let tn = pe_game_save(reference, mut expected_tape)
+    assert tn > 0u32 && tn < 4096u32
+    assert pe_game_save(actual, mut actual_tape) == tn && actual_tape == expected_tape
+    // A return visit with a new seed must also use the original root assignment.
+    let home = pe_game_opening_copy(actual, b"a")
+    let expected_home = pe_game_clone(reference)
+    assert home != 0u64 && expected_home != 0u64 && home != expected_home
+    defer { let _ = pe_game_close(home) }
+    defer { let _ = pe_game_close(expected_home) }
+    assert pe_game_reset_level(home, 1u32, 37u32, 0u32, 0u32, b"a") == 1i64
+    assert pe_game_reset_level(expected_home, 1u32, 37u32, 0u32, 0u32, b"a") == 1i64
+    // Camera and shared actors must follow the level's own origin both
+    // after three ticks at the destination and at tick zero on return.
+    let ids: [u8] = r#"["common"]"#
+    for (left, right) in [(reference, actual), (expected_home, home)] {
+        let expected_header = [0u8; 2048]
+        let actual_header = [0u8; 2048]
+        let hn = pe_game_level_header(left, mut expected_header)
+        assert hn > 0u32 && hn < 2048u32
+        assert pe_game_level_header(right, mut actual_header) == hn && actual_header == expected_header
+        let expected_view = [0u8; 2048]
+        let actual_view = [0u8; 2048]
+        let mn = pe_game_motion_sample(left, ids, 1.0f32, mut expected_view)
+        assert mn > 0i64 && mn < 2048i64
+        assert pe_game_motion_sample(right, ids, 1.0f32, mut actual_view) == mn && actual_view == expected_view
+    }
+    assert pe_game_save(owner, mut after) == n && after == before
+    assert pe_game_advance(owner, 1u32) == 3i64
+}
+
+test "web private opening leaves live editions, guest modules and material programs to normal navigation" {
+    let .Ok(g) = WebGameSession.open(LEVEL_OPENING_WORLD, []) else { assert false; return }
+    g.edition = "edited"
+    assert g.opening_copy("b") is .Err(_)
+    g.edition = ""
+    g.wasm_bridge.attached = true
+    assert g.opening_copy("b") is .Err(_)
+    g.wasm_bridge.attached = false
+    g.instrumented = true
+    assert g.opening_copy("b") is .Err(_)
+    g.instrumented = false
+    let _ = g.material_library.masters.insert("m", world.MasterMaterial {})
+    assert g.opening_copy("b") is .Err(_)
+    assert g.level_status_json().contains(r#""id":"a""#)
 }
 
 priv const LEVEL_STAGE_WORLD: str = """

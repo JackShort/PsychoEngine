@@ -421,6 +421,12 @@ pub fn WebGameSession.open_owned(
     move world_text: str, code_bytes: [u8], level: Option<str> = .None,
 ) -> Result<WebGameSession, str> {
     let reading = read_web_project(world_text)
+    open_reading(move world_text, code_bytes, level, move reading, .None)
+}
+
+priv fn open_reading(
+    move world_text: str, code_bytes: [u8], level: Option<str>, move reading: world.Reading, requested_seed: Option<u32>,
+) -> Result<WebGameSession, str> {
     check_web_rules(reading)?
     let project = move reading.project
     let issues = move reading.issues
@@ -432,7 +438,7 @@ pub fn WebGameSession.open_owned(
         project.scripts.get_cloned(project.game.rules) ?? ""
     }
 
-    let seed = project.game.seed
+    let seed = requested_seed ?? project.game.seed
     let audio_json = match project.game.play {
         .Some(pl) => pl.audio_json.clone()
         .None => "{}"
@@ -1769,6 +1775,47 @@ pub fn WebGameSession.render_audio(mut g: WebGameSession, frames: u64) -> u64 {
     let len = pcm.len()
     g.last_pcm = move pcm
     len
+}
+
+/// A menu reset needs a fresh run at the destination. The current tape,
+/// plugins and pending progress stay on the original handle until admission.
+/// A replay, edit, guest, streamed world or authored material program uses
+/// the full navigation copy instead.
+@inline(never)
+fn WebGameSession.opening_copy(g: WebGameSession, level: str) -> Result<std.Box<WebGameSession>, str> {
+    let seed = g.run.state.seed
+    let (installed, _) = g.run.navigation_counts()
+    if level.is_empty() || !g.opened_as_game(seed) || !g.in_first_level() || g.run.state.player != 0u32
+        || !g.edition.is_empty() || !g.param_previews.is_empty() || !g.program_changes.is_empty()
+        || !g.pending_reload.is_empty() || g.instrumented || !g.given_base.is_empty()
+        || !g.material_library.functions.is_empty() || !g.material_library.masters.is_empty()
+        || !g.material_library.instances.is_empty() || installed != 0u64 {
+        return .Err("full navigation copy required")
+    }
+    // #if pe-cinema
+    if g.sequence is .Some(_) { return .Err("sequence active") }
+    // #endif pe-cinema
+    let .Some(authored) = g.run.template else { return .Err("no project") }
+    let .Some(play) = authored.game.play else { return .Err("no play") }
+    let .Some(plan) = play.levels else { return .Err("no level catalog") }
+    if plan.streamed || plan.initial == level { return .Err("not a discrete level change") }
+
+    let issues = Vec.with_capacity<world.Issue>(g.read_issues.len())
+    for issue in g.read_issues {
+        issues.push(world.Issue { path: issue.path.clone(), message: issue.message.clone() })
+    }
+    let reading = world.Reading {
+        project: authored.clone_project(), issues: move issues, library: world.MaterialLibrary {}
+    }
+    let source: [u8] = g.script_source
+    let result = std.Box.new(open_reading(g.world_text.clone(), source, .Some(level.clone()), move reading, .Some(seed)))
+    let fresh = unwrap_game_box(move result)?
+    {
+        let next = fresh.view_of_mut()
+        next[0].level_serial = g.level_serial
+        next[0].scene_epoch = g.scene_epoch.wrapping_add(1u32)
+    }
+    .Ok(move fresh)
 }
 
 pub fn WebGameSession.clone_copy(g: WebGameSession) -> Result<WebGameSession, str> {

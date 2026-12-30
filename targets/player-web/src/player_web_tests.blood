@@ -3033,6 +3033,36 @@ test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
     assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
 }
 
+test "web rejected scene replacement keeps the previous game attached and playable" {
+    let source: [u8] = FIRST_GAME_WORLD_JSON
+    let owner = pe_game_open(source, [])
+    assert owner != 0u64
+    let header = [0u32; 12]
+    let gpu = pe_gpu_open_scene(owner, [], [], [], [], 160u32, 90u32, 160u32, 90u32,
+        1u32, 0u32, 134_217_728u64, 0u32, b"{}", mut header)
+    assert gpu != 0u64
+    defer { let _ = pe_gpu_close(gpu) }
+    assert pe_game_advance(owner, 1u32) == 1i64
+    let rejected = pe_game_clone(owner)
+    assert rejected != 0u64 && rejected != owner
+    // Reject both an outdated opening and a damaged asset on the private game.
+    assert pe_gpu_replace_scene(gpu, rejected, 99i64, [], [], [], [], mut header) == 0u32
+    assert pe_gpu_replace_scene(gpu, rejected, -1i64, b"?", b"?", [], [], mut header) == 0u32
+    assert pe_game_close(rejected)
+    assert pe_game_advance(owner, 1u32) == 2i64
+    // Zero explicitly selects the attached game. Passing owner here would
+    // silently repair a stale reference and let the regression go unnoticed.
+    assert pe_gpu_draw_scene(gpu, 0u64, 1.0f32, [], mut header) == 1u32
+    assert header[1u64] > 0u32 && pe_game_tick(owner) == 2u32
+    let retry = pe_game_clone(owner)
+    assert retry != 0u64 && retry != owner
+    defer { let _ = pe_game_close(retry) }
+    assert pe_gpu_replace_scene(gpu, retry, -1i64, [], [], [], [], mut header) == 1u32
+    assert pe_game_close(owner)
+    assert pe_game_advance(retry, 1u32) == 3i64
+    assert pe_gpu_draw_scene(gpu, 0u64, 1.0f32, [], mut header) == 1u32
+}
+
 test "a foundation that is given in parts opens the scene that a lent one opens" {
     let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
