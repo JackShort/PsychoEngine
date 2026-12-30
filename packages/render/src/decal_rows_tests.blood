@@ -342,6 +342,19 @@ test "one-sided decals reject the reverse wall and bind face without stealing ta
     assert g.rows[0u64].shape == std.f32.to_bits(1.0f32)
     assert g.rows[1u64].shape == (0x8000_0003u32 | (2042u32 << 2u32))
     for r in g.rows { assert decal_receives(r, up) && decal_receives(r, down) }
+    // An untagged legacy 1.0 disc also has bit 27. Both shader paths must
+    // check the packed bit before interpreting the pooling flag.
+    wall.paint.pooled = true
+    stain.paint.pooled = true
+    stain.paint.one_sided = true
+    assert g.update(true, true, [0.0f32; 2], [wall], [stain], [actor], 1.0f32)
+    assert g.rows[0].shape == 0x8800_0001u32
+    assert g.rows[1].shape == (0x8c00_0003u32 | (2042u32 << 2u32))
+    assert pack_decal_shape_word(true,true,0x00ff_ffffu32,true,true) == 0x8fff_ffffu32
+    for shader in [WGSL_MAIN, WGSL_CUSTOM_GBUF] {
+        assert shader.contains("let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;")
+        assert shader.contains("open_area*=1.-a;") && shader.contains("let coverage=1.-open_area;")
+    }
 }
 
 test "the shaders read rows and links where they are written" {

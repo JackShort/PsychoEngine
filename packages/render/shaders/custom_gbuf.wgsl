@@ -677,6 +677,15 @@ fn relief_link(slot:u32)->vec2u{
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
 fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,ldx:vec3f,ldy:vec3f,frag_tag:u32)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
+    // Accumulate the optional fluid layer in one order-independent pass.
+    // Fill gaps between thin edges, without painting the rim of each drop
+    // into the interior of an already wet surface.
+    var mass=0.;
+    var open_area=1.;
+    var fluid_tint=vec3f(0.);
+    var fluid_glow=vec3f(0.);
+    var fluid_normal=vec3f(0.);
+    var fluid_response=vec3f(0.);
     var level=0u;
     for(;level+1u<f.decal.x;level++){
         let g=f.decal_grid[level];
@@ -713,6 +722,8 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
         var paint_rough=form.z;
         var paint_metal=more.w;
         var light=color;
+        let is_fluid=tagged&&(raw_shape&0x08000000u)!=0u;
+        var wet_normal=mapped;
         if form.w>0.{
             let slot=u32(form.w)-1u;
             let uv=q.xz*.5+.5;
@@ -738,15 +749,49 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f,lo
                 let b=normalize(b_dir-n*dot(b_dir,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
                 let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
-                out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
+                if is_fluid{wet_normal=bent;}
+                else{out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));}
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
+        }
+        if is_fluid{
+            // Contribution to coverage follows footprint, but the thin lip
+            // contributes less pigment and curvature than the thicker body.
+            let volume=a*(.27+.73*a);
+            open_area*=1.-a;
+            mass+=volume;
+            fluid_tint+=volume*color;
+            fluid_glow+=volume*light*more.y;
+            fluid_normal+=volume*wet_normal;
+            fluid_response+=volume*vec3f(max(0.,paint_rough),select(0.,1.,paint_rough>=0.),max(0.,paint_metal));
+            continue;
         }
         out.base=mix(out.base,color,a);
         if paint_rough>=0.{out.rough=mix(out.rough,paint_rough,a);}
         out.metal=select(out.metal*(1.-a),mix(out.metal,paint_metal,a),paint_metal>=0.);
         out.glow=mix(out.glow,light*more.y,a);
         out.cover=max(out.cover,a);
+    }
+    if mass>1e-6{
+        let inv=1./mass;
+        let depth=mass/(mass+1.);
+        let coverage=1.-open_area;
+        let fill=smoothstep(.15,1.3,mass);
+        // A thin film follows the substrate. The upper surface becomes
+        // smoother as the level rises, with less of the dry grain visible.
+        let normal_sum=fluid_normal*inv;
+        let grain=clamp(dot(out.base,vec3f(.2126,.7152,.0722))*3.7,.42,1.26);
+        let transmission=mix(grain,1.,.23+.58*depth);
+        let c=fluid_tint*inv*transmission*(1.-.32*depth);
+        let response=fluid_response*inv;
+        let r=response.x+out.rough*max(0.,1.-response.y);
+        let detail=mix(.29,.59,depth);
+        out.normal=normalize(mix(out.normal,normal_sum,coverage*detail)+vec3f(1e-12,0.,0.));
+        out.base=mix(out.base,c,coverage);
+        out.rough=mix(out.rough,r,coverage*(.71+.29*fill));
+        out.metal=mix(out.metal,response.z,coverage);
+        out.glow=mix(out.glow,fluid_glow*inv,coverage);
+        out.cover=max(out.cover,coverage);
     }
     return out;
 }
