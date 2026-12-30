@@ -297,7 +297,8 @@ void Job::mapTimes(const Buffer &data) {
                                   ++validIntervals;
                               }
                           }
-                          const bool valid = (boundaryValid || validIntervals > 0) &&
+                          // A sparse sample of a few passes never stands for the whole frame.
+                          const bool valid = whole && (boundaryValid || validIntervals > 0) &&
                                              frameStart != UINT64_MAX && frameEnd >= frameStart;
                           append(out, frameNo);
                           append(out, U(valid));
