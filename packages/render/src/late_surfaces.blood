@@ -37,6 +37,37 @@ pub fn Painter.next_surface_program(t: Painter, switching: bool, coats: bool) ->
     .None
 }
 
+/// WebGPU can compile a pipeline asynchronously, but creating the shader
+/// module still parses and validates its source on the GPU service thread.
+/// Send the missing entries with the opening stream. The pipelines retain
+/// their usual background order and can still be specialized after an edit.
+pub fn Painter.prepare_surface_modules(
+    t: Painter, mut k: Keeper, switching: bool, coats: bool,
+) fails { pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || k.dev.whole_programs { return }
+    let held = t.scene[0u64].active_surface_programs()
+    let left = possible_surface_kinds_for(held, switching, coats, false).without(held)
+    let constants = [pe_gpu_abi.Constant { name: "oe_forward_absent", value: t.surfaces.absent.to_f64() }]
+    let visual = false
+    let lit = false
+    for idx in LATE_SURFACE_ORDER {
+        if !left.has(SURFACE_KIND_ALL[idx]) { continue }
+        if idx >= 5u64 {
+            if !visual {
+                k.dev.prepare_auto_entry(t.module, "visual", [])?
+                visual = true
+            }
+            k.dev.prepare_auto_entry(t.module, CLEAR_ENTRIES[idx - 5u64], constants)?
+        } else {
+            if !lit {
+                k.dev.prepare_auto_entry(t.module, t.signals.lit_vertex(), [])?
+                lit = true
+            }
+            k.dev.prepare_auto_entry(t.module, SURFACE_KIND_OPAQUE[idx].0.entry_point(), constants)?
+        }
+    }
+}
+
 /// No material group can refer to a pending program until the host admits it.
 pub fn Painter.prepare_surface_program(t: Painter, mut k: Keeper, kind: u32) -> Option<PreparedSurface> fails { pe_gpu_abi.AbiError } {
     if kind >= 7u32 || t.scene.is_empty() { return .None }
@@ -205,6 +236,12 @@ test "er238: next_surface_program prioritizes Sheer and Blend ahead of unused op
     let t = Painter.new(mut k, p, PainterOptions {})?
     t.let_models_move(mut k, p.models)?
     t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Solid))?
+    let start = k.dev.stream.cmds.len()
+    t.prepare_surface_modules(mut k, true, true)?
+    let prepared = k.dev.stream.cmds.len()
+    assert prepared > start
+    t.prepare_surface_modules(mut k, true, true)?
+    assert k.dev.stream.cmds.len() == prepared
     // First background pick must be Sheer (5), then Blend (6), BEFORE Deep/Living/Hair/Coat!
     assert t.next_surface_program(true, true) == .Some(5u32)
     t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Sheer))?
@@ -213,6 +250,14 @@ test "er238: next_surface_program prioritizes Sheer and Blend ahead of unused op
     t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Blend))?
     assert t.scene[0u64].clear[1u64] is .Some(c1) && c1.group is .Some(_) && c1.behind is .Some(_)
     assert t.next_surface_program(true, true) == .Some(1u32)
+    // Both later pipelines must now refer to the prevalidated entries.
+    let words = k.dev.stream.cmds.view_of()
+    let i = start
+    while i < words.len() {
+        let shader = (words[i] & 65535u32) == pe_gpu_abi.OP_CREATE_SHADER_MODULE
+        assert shader == (i < prepared)
+        i += (words[i] >> 16u32).to_u64()
+    }
 }
 
 test "er238: authored_surface_kinds discovers off-camera opaque and clear materials and prevents mid-flight compiles" {
