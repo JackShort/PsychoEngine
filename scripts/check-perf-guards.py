@@ -262,6 +262,7 @@ LEGACY_PLAYER_AUTHOR_DEPS: frozenset[tuple[str, str]] = frozenset({
     ("player-desktop", "pe-pcg"),
     ("player-desktop", "pe-fluid-studio"),
     ("player-desktop", "pe-light-baker"),
+    ("player-desktop", "pe-path-tracer"),
     ("player-web", "test-plugin"),
     ("player-web", "pe-cinema"),
     ("player-web", "pe-terrain"),
@@ -1850,6 +1851,19 @@ def guard_player_manifest_purity(root: Path) -> dict[str, Any]:
                     "message": (
                         f"author-only `{FORBIDDEN_PLAYER_CODECS}` must NEVER enter shipped player "
                         f"`{target_id}` (see AGENTS.md Hard Invariant 3)"
+                    ),
+                })
+                continue
+            if dep_name == "pe.ffi.net-tls" and target_id in ("PLAYER_NEEDS", "WEB_PLAYER_NEEDS"):
+                violations.append({
+                    "rule": "unconditional_player_net_tls",
+                    "file": rel,
+                    "line": line_no,
+                    "target": target_id,
+                    "dep": dep_name,
+                    "message": (
+                        f"`pe.ffi.net-tls` must NEVER appear in unconditional `{target_id}` "
+                        f"(gate it strictly on `pe-network` per AGENTS.md Hard Invariant 3)"
                     ),
                 })
                 continue
