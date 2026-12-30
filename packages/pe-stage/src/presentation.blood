@@ -459,6 +459,21 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
 
     if cat.models.is_empty() || cast.actors.is_empty() { return }
     let used_bytes = pe_render.motion_bytes(m.bindings.view_of())
+    let ml_assets = std.Map.new<str, bool>()
+    for ai in 0u64..p.assets.len() {
+        let .Some(aid) = p.assets.key_at(ai) else { continue }
+        if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
+            if asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer") {
+                if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                    let asset_ml = false
+                    for key in ["mlDeformer", "ml_deformer"] {
+                        if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { asset_ml = true }
+                    }
+                    if asset_ml { let _ = ml_assets.insert(aid.to_owned(), true) }
+                }
+            }
+        }
+    }
     let sb_ids = std.Map.new<str, bool>()
     let ml_ids = std.Map.new<str, bool>()
     for ei in 0u64..p.scene.entities.len() {
@@ -475,27 +490,24 @@ fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.Sc
                 if stage_ml_raw_enabled(raw) { has_ml = true }
             }
         }
-        if !has_ml && e.visual is .Some(vis) {
+        if !has_ml && !ml_assets.is_empty() && e.visual is .Some(vis) {
             if visual_first_asset(vis) is .Some(aid) {
-                if p.assets.get_view(aid) is .Some(asset) && !asset.settings.is_empty() {
-                    if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
-                        for key in ["mlDeformer", "ml_deformer"] {
-                            if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { has_ml = true }
-                        }
-                    }
-                }
+                if (ml_assets.lookup(aid) ?? false) { has_ml = true }
             }
         }
         if has_ml {
             let _ = ml_ids.insert(e.id.clone(), true)
         }
     }
+    let need_deform_maps = !sb_ids.is_empty() || !ml_ids.is_empty()
     let clusters = std.Map.new<(u64, u64), bool>()
-    for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
     let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
-    for bi in 0u64..m.bindings.len() {
-        let k = m.bindings[bi]
-        let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
+    if need_deform_maps {
+        for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
+        for bi in 0u64..m.bindings.len() {
+            let k = m.bindings[bi]
+            let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
+        }
     }
 
     for actor in 0u64..cast.actors.len() {
@@ -868,20 +880,32 @@ fn StageMotion.sync_painter_dq_mode(mut m: StageMotion, mut painter: pe_render.P
     m.dq_mode_sync_needed = false
 }
 
-/// Caches exact 0-based joint palette start offsets per skinned actor from live `InstanceLists`.
+/// Caches exact 0-based joint palette start offsets per active DQ actor from live `InstanceLists`.
+/// Strictly O(1) when no DQ palettes are active; single pass with zero `ObjectRow` copies otherwise.
 fn StageMotion.refresh_dq_joint_hints(mut m: StageMotion, painter: pe_render.Painter) {
-    if m.dq_actors.is_empty() || painter.scene.is_empty() { return }
-    let insts: view Vec<pe_render.ObjectRow> = painter.scene[0u64].lists.instances
+    if m.dq_palettes.is_empty() || m.dq_actors.is_empty() || painter.scene.is_empty() { return }
+    let tag_to_actor = std.Map.new<u32, u64>()
     for ai in 0u64..m.dq_actors.len() {
-        let want_tag = m.dq_actors[ai].actor_tag
-        for ri in 0u64..insts.len() {
-            let row = insts[ri]
-            let tag = row.refs[0u64] & pe_render.ROW_TAG_MASK
-            let jbase = row.refs[1u64] & pe_render.ROW_JOINT_MASK
-            if tag == want_tag && jbase > 0u32 {
+        if m.find_dq_palette(m.dq_actors[ai].entity_id) is .Some(_) {
+            let _ = tag_to_actor.insert(m.dq_actors[ai].actor_tag, ai)
+        }
+    }
+    if tag_to_actor.is_empty() { return }
+    let remaining = tag_to_actor.len()
+    let found = std.Map.new<u32, bool>()
+    let insts: view Vec<pe_render.ObjectRow> = painter.scene[0u64].lists.instances
+    for ri in 0u64..insts.len() {
+        let row: view pe_render.ObjectRow = insts[ri]
+        let jbase = row.refs[1u64] & pe_render.ROW_JOINT_MASK
+        if jbase == 0u32 { continue }
+        let tag = row.refs[0u64] & pe_render.ROW_TAG_MASK
+        if tag_to_actor.lookup(tag) is .Some(ai) {
+            if !(found.lookup(tag) ?? false) {
                 m.dq_actors[ai].joint_base_hint = jbase - 1u32
                 m.dq_actors[ai].has_joint_base_hint = true
-                break
+                let _ = found.insert(tag, true)
+                remaining -= 1u64
+                if remaining == 0u64 { break }
             }
         }
     }
