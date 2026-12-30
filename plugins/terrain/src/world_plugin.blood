@@ -10,25 +10,15 @@ namespace pe_terrain
 
 pub struct SimState {
     pub terrain: TerrainSimState
-    pub base_ground: world.Terrain
-    pub authored_ids: Vec<str>
+    pub base_ground: std.Cow<world.Terrain>
+    pub authored_ids: std.Cow<Vec<str>>
 }
 
 pub fn SimState.dormant() -> SimState {
     SimState {
         terrain: TerrainSimState.dormant()
-        base_ground: world.Terrain.default()
-        authored_ids: Vec.new<str>()
-    }
-}
-
-pub fn SimState.clone_sim(s: SimState) -> SimState {
-    let ids = Vec.with_capacity<str>(s.authored_ids.len())
-    for i in 0u64..s.authored_ids.len() { ids.push(s.authored_ids[i].clone()) }
-    SimState {
-        terrain: s.terrain.clone_state()
-        base_ground: s.base_ground.clone_terrain()
-        authored_ids: move ids
+        base_ground: std.Cow.new(world.Terrain.default())
+        authored_ids: std.Cow.new(Vec.new<str>())
     }
 }
 
@@ -44,19 +34,19 @@ impl pe_plugin.PluginState for SimState {
 
 impl world.PluginServices for SimState {
     fn floor(s: Self, from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> {
-        if s.terrain.field is .Some(fl) {
+        if s.terrain.field.view() is .Some(fl) {
             if fl.bounds.contains_xz([from.x, from.z]) {
                 return .Some(fl.sample_height(from.x, from.z))
             }
         }
-        s.base_ground.ground(from.x, from.z)
+        s.base_ground.view().ground(from.x, from.z)
     }
 
     fn walkable(s: Self, point: pe_math.Vec3) -> Option<bool> {
-        if s.terrain.field is .Some(fl) {
+        if s.terrain.field.view() is .Some(fl) {
             if fl.bounds.contains_xz([point.x, point.z]) {
                 let slope = fl.sample_slope_deg(point.x, point.z)
-                let max_deg = pe_math.f32_clamp(std.f32.atan(s.base_ground.max_grade) * (180.0f32 / pe_math.PI_F32), 0.0f32, 89.0f32)
+                let max_deg = pe_math.f32_clamp(std.f32.atan(s.base_ground.view().max_grade) * (180.0f32 / pe_math.PI_F32), 0.0f32, 89.0f32)
                 return .Some(slope <= max_deg)
             }
         }
@@ -134,8 +124,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         let inner = pe_plugin.SimPlugin.init(TerrainSimPlugin {}, seed, config_json)?
         SimState {
             terrain: move inner
-            base_ground: terrain.clone_terrain()
-            authored_ids: move authored_ids
+            base_ground: std.Cow.new(terrain.clone_terrain())
+            authored_ids: std.Cow.new(move authored_ids)
         }
     }
 
@@ -178,7 +168,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let x = (jget(args, "x") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
             let z = (jget(args, "z") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
-            let h = match state.terrain.field {
+            let h = match state.terrain.field.view() {
                 .Some(fl) => if fl.bounds.contains_xz([x, z]) { fl.sample_height(x, z) } else { terrain.height(x, z) }
                 .None => terrain.height(x, z)
             }
@@ -188,13 +178,50 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         }
         if method == "deformStats" {
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
-            let (stamps, carves) = match state.terrain.deform {
+            let (stamps, carves) = match state.terrain.deform.view() {
                 .Some(df) => (df.journal.len(), df.sdf_carves.len())
                 .None => (0u64, 0u64)
             }
             jpush_kv(mut ks, mut vs, "stamps", ju64(stamps))
             jpush_kv(mut ks, mut vs, "sdfCarves", ju64(carves))
-            jpush_kv(mut ks, mut vs, "fieldDigest", jstr(state.terrain.last_field_digest))
+            jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
+            jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
+            jpush_kv(mut ks, mut vs, "fieldDigest", jstr(state.terrain.field_digest()))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "dirtyChunkCount" {
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
+            jpush_kv(mut ks, mut vs, "totalChunks", ju64(state.terrain.chunks.view().len()))
+            jpush_kv(mut ks, mut vs, "patchRevision", ju64(state.terrain.patch_revision))
+            return jencode(jobj(move ks, move vs))
+        }
+        if method == "heightfieldPatch" {
+            let args = std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+            }
+            let min_x = (jget(args, "minX") ?? jf32(-8.0f32)).as_f64().unwrap_or(-8.0).to_f32()
+            let min_z = (jget(args, "minZ") ?? jf32(-8.0f32)).as_f64().unwrap_or(-8.0).to_f32()
+            let max_x = (jget(args, "maxX") ?? jf32(8.0f32)).as_f64().unwrap_or(8.0).to_f32()
+            let max_z = (jget(args, "maxZ") ?? jf32(8.0f32)).as_f64().unwrap_or(8.0).to_f32()
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            match state.terrain.sample_live_heightfield_patch([min_x, min_z], [max_x, max_z]) {
+                .Some(patch) => {
+                    jpush_kv(mut ks, mut vs, "found", jbool(true))
+                    jpush_kv(mut ks, mut vs, "ix0", ju32(patch.ix0))
+                    jpush_kv(mut ks, mut vs, "iz0", ju32(patch.iz0))
+                    jpush_kv(mut ks, mut vs, "width", ju32(patch.width))
+                    jpush_kv(mut ks, mut vs, "depth", ju32(patch.depth))
+                    jpush_kv(mut ks, mut vs, "minY", jf32(patch.min_y))
+                    jpush_kv(mut ks, mut vs, "maxY", jf32(patch.max_y))
+                    jpush_kv(mut ks, mut vs, "samples", ju64(patch.heights.len()))
+                    jpush_kv(mut ks, mut vs, "revision", ju64(patch.revision))
+                    jpush_kv(mut ks, mut vs, "digest", jstr(patch.digest()))
+                }
+                .None => {
+                    jpush_kv(mut ks, mut vs, "found", jbool(false))
+                }
+            }
             return jencode(jobj(move ks, move vs))
         }
         if method == "dataLayerState" {
@@ -202,7 +229,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
                 std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
             }
             let name = match jget(args, "name") { .Some(.Str { value }) => value.clone(), _ => "" }
-            let st_name = match state.terrain.data_layers {
+            let st_name = match state.terrain.data_layers.view() {
                 .Some(dl) => match dl.layer_state(name) {
                     .Some(ls) => ls.to_name()
                     .None => "missing"
@@ -220,7 +247,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let x = (jget(args, "x") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
             let z = (jget(args, "z") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
-            let val: f32 = match (state.terrain.data_layers, state.terrain.field) {
+            let val: f32 = match (state.terrain.data_layers.view(), state.terrain.field.view()) {
                 (.Some(dl), .Some(fl)) => if method == "foliageMask" {
                     dl.sample_foliage_mask(fl, x, z)
                 } else {
@@ -264,6 +291,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "id", ju64(id))
+            jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
             return jencode(jobj(move ks, move vs))
         }
         if method == "deformUndo" {
@@ -271,6 +299,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             let undone = state.terrain.undo_deform(count)
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "undone", ju64(undone))
+            jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
             return jencode(jobj(move ks, move vs))
         }
         if method == "dataLayerSet" {
@@ -284,6 +313,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             }
             let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
             jpush_kv(mut ks, mut vs, "rebuiltTiles", ju32(rebuilt))
+            jpush_kv(mut ks, mut vs, "dirtyChunks", ju64(state.terrain.dirty_chunk_count()))
             return jencode(jobj(move ks, move vs))
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }

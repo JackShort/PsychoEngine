@@ -488,3 +488,97 @@ test "ContinuousStream syncs cursor after silence and honors spatial distance + 
     assert e_open > 10.0f64 * e_box
     assert r_box < 0.5f64 * r_open
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn render_graph_voice_zero_alloc(
+    mut dsp: VoiceDsp,
+    plan: GraphPlan,
+    start: u32,
+    count: u32,
+    params: [f32],
+    clips: [Clip],
+    mut out: [f32],
+) -> bool {
+    for k in 0u32..count {
+        let (lr, ok) = dsp.frame(plan, start + k, params, 1.0f32, 1.0f32, clips)
+        if !ok { return false }
+        let idx = k.to_u64() * 2u64
+        out[idx] = lr[0u64]
+        out[idx + 1u64] = lr[1u64]
+    }
+    true
+}
+
+priv fn graph_slice_rms(pcm: [f32], start_frame: u64, end_frame: u64) -> f32 {
+    if end_frame <= start_frame { return 0.0f32 }
+    let sum = 0.0f64
+    let n = end_frame - start_frame
+    for f in start_frame..end_frame {
+        let l = pcm[f * 2u64].to_f64()
+        let r = pcm[f * 2u64 + 1u64].to_f64()
+        sum += 0.5 * (l * l + r * r)
+    }
+    std.f64.sqrt(sum / n.to_f64()).to_f32()
+}
+
+test "graph_dsp quartz and granular nodes render beat-quantized zero-alloc deterministic audio" {
+    // 1. Two-node wired graph: `quartz` clock (120 BPM = 24,000 samples/beat) -> `granular` synth
+    let g_wired = "{\"duration\":0.75,\"gain\":1.0,\"fade\":0.0,\"nodes\":[{\"id\":\"clk\",\"type\":\"quartz\",\"bpm\":120,\"beatsPerBar\":4,\"subdivisionsPerBeat\":4,\"triggerOnBeats\":true},{\"id\":\"gr\",\"type\":\"granular\",\"trigger\":\"clk\",\"autoSpawn\":false,\"hz\":330,\"grainDuration\":0.04,\"gain\":0.9,\"voices\":16,\"seed\":7}],\"output\":\"gr\"}"
+    let v_wired = std.json.Value.parse(g_wired) catch { _ => { assert false; return } }
+    let empty_params: [AudioParameter; 0] = []
+    let .Ok(plan_wired) = GraphPlan.compile("quartz_cloud", v_wired, empty_params) else { assert false; return }
+
+    let empty_names: [str; 0] = []
+    let empty_clips: [Clip; 0] = []
+    let .Ok(baked_a) = bake_graph(plan_wired, empty_names, empty_clips) else { assert false; return }
+    let .Ok(baked_b) = bake_graph(plan_wired, empty_names, empty_clips) else { assert false; return }
+    std.test.assert_eq("deterministic quartz->granular digest", baked_a.digest, baked_b.digest)
+
+    // Beat 0 triggers at sample 0 (40ms = 1920 samples); silent gap 4000..23500; beat 1 triggers at sample 24000!
+    let rms_beat0 = graph_slice_rms(baked_a.clip.data.view_of(), 100u64, 1800u64)
+    let rms_gap = graph_slice_rms(baked_a.clip.data.view_of(), 4000u64, 23500u64)
+    let rms_beat1 = graph_slice_rms(baked_a.clip.data.view_of(), 24100u64, 25800u64)
+    assert rms_beat0 > 0.15f32
+    assert rms_gap < 1.0e-6f32
+    assert rms_beat1 > 0.15f32
+
+    // Verify ZERO heap allocations in live `VoiceDsp.frame`!
+    let .Ok(dsp_rt) = VoiceDsp.new(plan_wired, empty_names, empty_clips) else { assert false; return }
+    let rt_buf = Vec.filled<f32>(2u64 * 2048u64, 0.0f32)
+    let empty_pvals: [f32; 0] = []
+    assert render_graph_voice_zero_alloc(mut dsp_rt, plan_wired, 0u32, 2048u32, empty_pvals, empty_clips, mut rt_buf.items.slice_mut(0u64, 4096u64))
+    for i in 0u64..4096u64 {
+        assert rt_buf[i] == baked_a.clip.data[i]
+    }
+
+    // 2. Unified `quartzGranular` node with scheduled beat triggers & pitch shift through SoundBank.clip
+    let sb_cfg = "{\"parameters\":{\"pitch\":{\"default\":1.0,\"min\":0.5,\"max\":2.0,\"smoothMs\":5}},\"graphs\":{\"qgran\":{\"duration\":0.6,\"gain\":1.0,\"fade\":0.0,\"nodes\":[{\"id\":\"qg\",\"type\":\"quartzGranular\",\"bpm\":120,\"triggerOnBeats\":false,\"triggers\":[{\"beat\":0.25,\"gain\":1.0,\"pitch\":1.0},{\"beat\":0.75,\"gain\":0.9,\"pitch\":2.0}],\"hz\":220,\"grainDuration\":0.04,\"voices\":16,\"seed\":11}],\"output\":\"qg\"},\"pad_gran\":{\"continuous\":true,\"gain\":0.9,\"fade\":0.002,\"nodes\":[{\"id\":\"g\",\"type\":\"granular\",\"file\":\"pad\",\"grainDuration\":0.05,\"density\":40,\"pitchRatio\":{\"parameter\":\"pitch\"},\"timeStretch\":1.0,\"panSpread\":0.4,\"voices\":16,\"seed\":19}],\"output\":\"g\"}}}"
+    let .Ok(bank) = SoundBank.new(sb_cfg) else { assert false; return }
+    let .Ok(qg_clip) = bank.clip("qgran") else { assert false; return }
+    // 0.25 beat @ 120 BPM = 6,000 samples; 0.75 beat = 18,000 samples
+    assert graph_slice_rms(qg_clip.clip.data.view_of(), 0u64, 5900u64) < 1.0e-6f32
+    assert graph_slice_rms(qg_clip.clip.data.view_of(), 6100u64, 7800u64) > 0.15f32
+    assert graph_slice_rms(qg_clip.clip.data.view_of(), 9000u64, 17900u64) < 1.0e-6f32
+    assert graph_slice_rms(qg_clip.clip.data.view_of(), 18100u64, 19800u64) > 0.12f32
+    let zc_lo = count_rising_crossings(qg_clip.clip.data.view_of()[(6200u64 * 2u64)..(7700u64 * 2u64)], 2u64, 0u64)
+    let zc_hi = count_rising_crossings(qg_clip.clip.data.view_of()[(18200u64 * 2u64)..(19700u64 * 2u64)], 2u64, 0u64)
+    assert zc_hi > zc_lo + 4u64
+
+    // 3. Continuous sample-backed granular cloud with live parameter modulation via SoundBank.stream_buses
+    let pad_wav = make_test_wav_pcm16(48000u32, 1u64, 12000u64, 220.0f64)
+    assert bank.bind_sample("pad", pad_wav.view_of()) is .Ok(_)
+    let stream_evs = "[{\"sample\":0,\"cue\":\"pad_gran\",\"instance\":\"p0\"},{\"sample\":2400,\"parameter\":\"pitch\",\"value\":2.0}]"
+    let .Ok(buses_a) = bank.stream_buses(stream_evs, 4800u64) else { assert false; return }
+    let .Ok(bank2) = SoundBank.new(sb_cfg) else { assert false; return }
+    assert bank2.bind_sample("pad", pad_wav.view_of()) is .Ok(_)
+    let .Ok(buses_b) = bank2.stream_buses(stream_evs, 4800u64) else { assert false; return }
+    std.test.assert_eq("deterministic streaming granular digest", pcm_digest(buses_a.view_of()), pcm_digest(buses_b.view_of()))
+    // Verify non-zero energy on Effects bus (lane indices 4, 5 out of width 10)
+    let eff_sum = 0.0f64
+    for f in 0u64..4800u64 {
+        let l = buses_a[f * 10u64 + 4u64].to_f64()
+        let r = buses_a[f * 10u64 + 5u64].to_f64()
+        eff_sum += l * l + r * r
+    }
+    assert eff_sum > 5.0f64
+}

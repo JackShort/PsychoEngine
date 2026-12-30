@@ -640,7 +640,53 @@ priv fn gi_validate_grade(g: world.Grade) -> Result<(), EngineFault> {
         gi_check_range("motionBlur.shutterAngle", mb.shutter_angle, 0.0f32, 360.0f32)?
         gi_check_range("motionBlur.maxRadiusPx", mb.max_radius_px, 0.0f32, 64.0f32)?
     }
+    if g.lens_optics is .Some(lo) {
+        gi_check_range("lensOptics.chromaticAberration", lo.chromatic_aberration, 0.0f32, 0.04f32)?
+        gi_check_range("lensOptics.lensDistortion", lo.lens_distortion, -0.4f32, 0.4f32)?
+        gi_check_range("lensOptics.bloomStreak", lo.bloom_streak, 0.0f32, 1.0f32)?
+        gi_check_range("lensOptics.lutStrength", lo.lut_strength, 0.0f32, 1.0f32)?
+    }
+    if g.color_lut is .Some(cl) {
+        gi_check_range("colorLut.contrast", cl.contrast, 0.0f32, 3.0f32)?
+        gi_check_range("colorLut.warmth", cl.warmth, -2.0f32, 2.0f32)?
+        gi_check_range("colorLut.tealShadows", cl.teal_shadows, -2.0f32, 2.0f32)?
+        gi_check_range("colorLut.saturation", cl.saturation, 0.0f32, 3.0f32)?
+    }
     .Ok(())
+}
+
+priv fn gi_parse_lens_optics(v: std.json.Value) -> Result<world.LensOptics, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "lensOptics must be an object"))
+    }
+    let lo = world.LensOptics.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "chromaticAberration" { lo.chromatic_aberration = gi_req_f32(val, "lensOptics.chromaticAberration")? }
+        else if k == "lensDistortion" { lo.lens_distortion = gi_req_f32(val, "lensOptics.lensDistortion")? }
+        else if k == "bloomStreak" { lo.bloom_streak = gi_req_f32(val, "lensOptics.bloomStreak")? }
+        else if k == "lutStrength" { lo.lut_strength = gi_req_f32(val, "lensOptics.lutStrength")? }
+        else { return .Err(EngineFault.new("invalid_request", "unknown field '${k}' in lensOptics")) }
+    }
+    .Ok(lo)
+}
+
+priv fn gi_parse_color_lut(v: std.json.Value) -> Result<world.ColorLutConfig, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "colorLut must be an object"))
+    }
+    let cl = world.ColorLutConfig.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "contrast" { cl.contrast = gi_req_f32(val, "colorLut.contrast")? }
+        else if k == "warmth" { cl.warmth = gi_req_f32(val, "colorLut.warmth")? }
+        else if k == "tealShadows" { cl.teal_shadows = gi_req_f32(val, "colorLut.tealShadows")? }
+        else if k == "saturation" { cl.saturation = gi_req_f32(val, "colorLut.saturation")? }
+        else { return .Err(EngineFault.new("invalid_request", "unknown field '${k}' in colorLut")) }
+    }
+    .Ok(cl)
 }
 
 priv fn gi_parse_grade(v: std.json.Value) -> Result<world.Grade, EngineFault> {
@@ -653,12 +699,15 @@ priv fn gi_parse_grade(v: std.json.Value) -> Result<world.Grade, EngineFault> {
         let val = values[i]
         if k == "curve" {
             let .Str { value: cname } = val else {
-                return .Err(EngineFault.new("invalid_request", "grade.curve must be one of film, neutral, linear"))
+                return .Err(EngineFault.new("invalid_request", "grade.curve must be one of film, neutral, linear, aces2, agx, agxPunchy"))
             }
             if cname == "film" { g.curve = .Film }
             else if cname == "neutral" { g.curve = .Neutral }
             else if cname == "linear" { g.curve = .Linear }
-            else { return .Err(EngineFault.new("invalid_request", "unknown grade.curve '${cname}'; expected film, neutral, or linear")) }
+            else if cname == "aces2" { g.curve = .Aces2 }
+            else if cname == "agx" { g.curve = .Agx }
+            else if cname == "agxPunchy" { g.curve = .AgxPunchy }
+            else { return .Err(EngineFault.new("invalid_request", "unknown grade.curve '${cname}'; expected film, neutral, linear, aces2, agx, or agxPunchy")) }
         } else if k == "stops" {
             g.stops = gi_req_f32(val, "grade.stops")?
         } else if k == "whiteBalance" {
@@ -689,6 +738,12 @@ priv fn gi_parse_grade(v: std.json.Value) -> Result<world.Grade, EngineFault> {
         } else if k == "motionBlur" {
             if val is .Null { g.motion_blur = .None }
             else { g.motion_blur = .Some(gi_parse_motion_blur(val)?) }
+        } else if k == "lensOptics" {
+            if val is .Null { g.lens_optics = .None }
+            else { g.lens_optics = .Some(gi_parse_lens_optics(val)?) }
+        } else if k == "colorLut" {
+            if val is .Null { g.color_lut = .None }
+            else { g.color_lut = .Some(gi_parse_color_lut(val)?) }
         } else {
             return .Err(EngineFault.new("invalid_request", "unknown field '${k}' in grade"))
         }
@@ -746,7 +801,7 @@ priv fn gi_parse_optics(v: std.json.Value) -> Result<world.CameraOptics, EngineF
 
 priv fn gi_grade_to_value(g: world.Grade) -> std.json.Value {
     let out = empty_object()
-    let curve_str = match g.curve { .Film => "film", .Neutral => "neutral", .Linear => "linear" }
+    let curve_str = g.curve.name()
     set_member(mut out, "curve", text_value(curve_str))
     set_member(mut out, "stops", gi_f32_val(g.stops))
     set_member(mut out, "whiteBalance", gi_f32_vec3(g.white_balance))
@@ -773,6 +828,22 @@ priv fn gi_grade_to_value(g: world.Grade) -> std.json.Value {
         set_member(mut m, "shutterAngle", gi_f32_val(mb.shutter_angle))
         set_member(mut m, "maxRadiusPx", gi_f32_val(mb.max_radius_px))
         set_member(mut out, "motionBlur", move m)
+    }
+    if g.lens_optics is .Some(lo) {
+        let o = empty_object()
+        set_member(mut o, "chromaticAberration", gi_f32_val(lo.chromatic_aberration))
+        set_member(mut o, "lensDistortion", gi_f32_val(lo.lens_distortion))
+        set_member(mut o, "bloomStreak", gi_f32_val(lo.bloom_streak))
+        set_member(mut o, "lutStrength", gi_f32_val(lo.lut_strength))
+        set_member(mut out, "lensOptics", move o)
+    }
+    if g.color_lut is .Some(cl) {
+        let c = empty_object()
+        set_member(mut c, "contrast", gi_f32_val(cl.contrast))
+        set_member(mut c, "warmth", gi_f32_val(cl.warmth))
+        set_member(mut c, "tealShadows", gi_f32_val(cl.teal_shadows))
+        set_member(mut c, "saturation", gi_f32_val(cl.saturation))
+        set_member(mut out, "colorLut", move c)
     }
     move out
 }

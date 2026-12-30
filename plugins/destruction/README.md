@@ -33,3 +33,13 @@ Run `use.psy` with `script.run` in a blank project. The others are whole scenes.
 ```
 
 [RUNTIME.md](RUNTIME.md) describes loads, events, refusals and the handoff in the game script.
+
+## 32,768 GPU Colliding Debris & Runtime Impact-Plane Slicer (`UE6-T3-A`)
+
+Both features are opt-in in `DestructionConfig` (`destruction.configure`) so default scenes and existing parity digests stay 100% unchanged:
+
+- **32k GPU colliding debris (`"gpuDebris32k": true`, optional `"maxDebris": 1..=32768`, default `false` / `2048`):** Upgrades `DestructionPresentation` (`prepare_state` / `prepare`) and `DestructionRenderPlugin` to `GpuDebrisSim32k` (`shaders/debris_sim_32k.wgsl` + `WGSL_DEBRIS_DRAW_32K`), spawning colliding rigid debris chunks directly from fracture breaks, impacts, and runtime slices, uploading newly spawned chunk ranges incrementally without clobbering GPU-simulated chunks, and exposing `instance_buffer()`, `indirect_buffer()`, and `chunks_buffer()` for instanced `DrawIndexedIndirect` rendering.
+- **Runtime impact-plane fracture slicer (`"runtimeSlice": true`, optional `"runtimeSliceMaxDepth": 1..=8`, `"runtimeSliceMaxPieces": 2..=8`, plus per-breakable `"runtimeSlice": true`):**
+  - Gameplay script commands: `slice` / `runtimeSlice` (single-plane or multi-plane impact cuts on watertight meshes or existing child chunks in `< 1 ms`, stored in CoW `SimState` and serialized in snapshots/rollback + floating-origin `shift_frame`) and `clearSlices`.
+  - Gameplay script queries: `slices` / `runtimeSlices` and `gpuDebris`.
+  - Authoring command: `destruction.slice` (stateless watertight plane/impact preview returning child chunk volumes, mass properties, impulses, and `openEdges`).

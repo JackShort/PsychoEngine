@@ -486,7 +486,16 @@ pub fn GraphAdsr.gain(e: GraphAdsr, t: u32) -> f32 {
     e.sustain * (1.0f32 - (t - e.tail).to_f32() / d.to_f32())
 }
 
-/// Compiled DSP node op (all 11 node types of `origin/main`).
+/// Scheduled trigger entry inside a compiled `quartz` or `quartzGranular` DSP graph node (24 bytes, `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct QuartzTriggerSpec {
+    pub beat: f64
+    pub gain: f32
+    pub pitch: f32
+    pub payload: u32
+}
+
+/// Compiled DSP node op (11 core nodes + opt-in `quartz`, `granular`, and `quartzGranular`).
 pub enum GraphOp {
     Sample { file: str, start: u32, end: Option<u32>, looping: bool, rate: Control }
     Oscillator { wave: Wave, hz: Control, phase: f32, modulator: str, depth: Control }
@@ -499,6 +508,24 @@ pub enum GraphOp {
     Delay { input: str, seconds: f32, feedback: f32, mix: Control, ping_pong: bool }
     Reverb { input: str, room: f32, damping: f32, mix: Control, ir_preset: str, ir_file: str }
     Drive { input: str, amount: Control, mix: Control }
+    Quartz { bpm: f64, beats_per_bar: u32, subdivisions_per_beat: u32, trigger_on_beats: bool, trigger_on_subdivisions: bool, triggers: Vec<QuartzTriggerSpec> }
+    Granular {
+        file: str, trigger: str, hz: f32, grain_duration: Control, density: Control, pitch_ratio: Control
+        time_stretch: Control, pos_jitter: f32, pitch_jitter: f32, duration_jitter: f32, timing_jitter: f32
+        pan_spread: f32, gain: Control, looping: bool, auto_spawn: bool, voices: u32, seed: Option<u32>
+    }
+    QuartzGranular {
+        file: str, hz: f32, bpm: f64, beats_per_bar: u32, subdivisions_per_beat: u32, trigger_on_beats: bool
+        triggers: Vec<QuartzTriggerSpec>, grain_duration: Control, density: Control, pitch_ratio: Control
+        time_stretch: Control, pos_jitter: f32, pitch_jitter: f32, duration_jitter: f32, timing_jitter: f32
+        pan_spread: f32, gain: Control, looping: bool, voices: u32, seed: Option<u32>
+    }
+}
+
+priv fn clone_quartz_triggers(ts: [QuartzTriggerSpec]) -> Vec<QuartzTriggerSpec> {
+    let out = Vec.with_capacity<QuartzTriggerSpec>(ts.len())
+    for i in 0u64..ts.len() { out.push(ts[i]) }
+    out
 }
 
 pub fn GraphOp.clone_op(op: GraphOp) -> GraphOp {
@@ -518,6 +545,21 @@ pub fn GraphOp.clone_op(op: GraphOp) -> GraphOp {
         .Delay { input, seconds, feedback, mix, ping_pong } => GraphOp.Delay { input: input.clone(), seconds, feedback, mix: mix.clone_control(), ping_pong }
         .Reverb { input, room, damping, mix, ir_preset, ir_file } => GraphOp.Reverb { input: input.clone(), room, damping, mix: mix.clone_control(), ir_preset: ir_preset.clone(), ir_file: ir_file.clone() }
         .Drive { input, amount, mix } => GraphOp.Drive { input: input.clone(), amount: amount.clone_control(), mix: mix.clone_control() }
+        .Quartz { bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, trigger_on_subdivisions, triggers } => GraphOp.Quartz {
+            bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, trigger_on_subdivisions
+            triggers: clone_quartz_triggers(triggers.view_of())
+        }
+        .Granular { file, trigger, hz, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, auto_spawn, voices, seed } => GraphOp.Granular {
+            file: file.clone(), trigger: trigger.clone(), hz, grain_duration: grain_duration.clone_control(), density: density.clone_control()
+            pitch_ratio: pitch_ratio.clone_control(), time_stretch: time_stretch.clone_control(), pos_jitter, pitch_jitter
+            duration_jitter, timing_jitter, pan_spread, gain: gain.clone_control(), looping, auto_spawn, voices, seed
+        }
+        .QuartzGranular { file, hz, bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, triggers, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, voices, seed } => GraphOp.QuartzGranular {
+            file: file.clone(), hz, bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats
+            triggers: clone_quartz_triggers(triggers.view_of()), grain_duration: grain_duration.clone_control(), density: density.clone_control()
+            pitch_ratio: pitch_ratio.clone_control(), time_stretch: time_stretch.clone_control(), pos_jitter, pitch_jitter
+            duration_jitter, timing_jitter, pan_spread, gain: gain.clone_control(), looping, voices, seed
+        }
     }
 }
 
@@ -525,7 +567,8 @@ pub fn GraphOp.edges(op: GraphOp) -> Vec<str> {
     let out = Vec.new<str>()
     match op {
         .Oscillator { modulator, .. } => { if !modulator.is_empty() { out.push(modulator.clone()) } }
-        .Noise { .. } | .Sample { .. } => {}
+        .Granular { trigger, .. } => { if !trigger.is_empty() { out.push(trigger.clone()) } }
+        .Noise { .. } | .Sample { .. } | .Quartz { .. } | .QuartzGranular { .. } => {}
         .Gain { input, .. } | .Envelope { input, .. } | .Filter { input, .. } | .Delay { input, .. } | .Reverb { input, .. } | .Drive { input, .. } => {
             out.push(input.clone())
         }
@@ -538,9 +581,10 @@ pub fn GraphOp.edges(op: GraphOp) -> Vec<str> {
 pub fn GraphOp.cost(op: GraphOp) -> u64 {
     match op {
         .Reverb { ir_preset, ir_file, .. } => if !ir_preset.is_empty() || !ir_file.is_empty() { 12u64 } else { 8u64 }
+        .Granular { .. } | .QuartzGranular { .. } => 8u64
         .Sample { .. } => 6u64
         .Delay { .. } | .Filter { .. } => 3u64
-        .Oscillator { .. } | .Noise { .. } => 2u64
+        .Oscillator { .. } | .Noise { .. } | .Quartz { .. } => 2u64
         .Mix { inputs } => (inputs.len() + 2u64) / 3u64
         _ => 1u64
     }
@@ -602,6 +646,8 @@ pub fn GraphPlan.sample_ids(p: GraphPlan) -> Vec<str> {
         let name = match p.nodes[i].op {
             .Sample { file, .. } => file.clone()
             .Reverb { ir_file, .. } => ir_file.clone()
+            .Granular { file, .. } => file.clone()
+            .QuartzGranular { file, .. } => file.clone()
             _ => ""
         }
         if name.is_empty() { continue }
@@ -743,7 +789,123 @@ priv fn parse_graph_node(v: std.json.Value, continuous: bool, params: [AudioPara
         let mix = parse_control(sound_part(v, "mix"), 1.0f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
         return .Ok(GraphNode { id, op: GraphOp.Drive { input, amount: move amount, mix: move mix } })
     }
+    if kind == "quartz" || kind == "quartzClock" {
+        let bpm = sound_number(v, "bpm") ?? 120.0f64
+        if !std.f64.is_finite(bpm) || bpm < 20.0f64 || bpm > 600.0f64 {
+            return .Err("${id}: quartz bpm must be 20..600")
+        }
+        let bpb = (sound_number(v, "beatsPerBar") ?? 4.0f64).to_u32()
+        let sub = (sound_number(v, "subdivisionsPerBeat") ?? 4.0f64).to_u32()
+        if bpb < 1u32 || bpb > 16u32 || sub < 1u32 || sub > 16u32 {
+            return .Err("${id}: quartz beatsPerBar and subdivisionsPerBeat must be 1..16")
+        }
+        let triggers = parse_quartz_triggers(sound_part(v, "triggers"), id)?
+        let default_beats = triggers.is_empty()
+        let trigger_on_beats = match sound_part(v, "triggerOnBeats") { .Bool { value } => value, _ => default_beats }
+        let trigger_on_subdivisions = match sound_part(v, "triggerOnSubdivisions") { .Bool { value } => value, _ => false }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.Quartz { bpm, beats_per_bar: bpb, subdivisions_per_beat: sub, trigger_on_beats, trigger_on_subdivisions, triggers: move triggers }
+        })
+    }
+    if kind == "granular" || kind == "granularSynth" {
+        let file = sound_text(v, "file") ?? ""
+        if !file.is_empty() && !is_sound_name(file) { return .Err("${id}: invalid granular sample file ${file}") }
+        let trigger = sound_text(v, "trigger") ?? ""
+        let hz = (sound_number(v, "hz") ?? 220.0f64).to_f32()
+        if !std.f32.is_finite(hz) || hz < 20.0f32 || hz > 8000.0f32 { return .Err("${id}: granular hz must be 20..8000") }
+        let grain_duration = parse_control(sound_part(v, "grainDuration"), 0.060f32, continuous, params, "${id}.grainDuration", 0.002f32, 2.0f32, extent)?
+        let density = parse_control(sound_part(v, "density"), 33.333333f32, continuous, params, "${id}.density", 0.0f32, 200.0f32, extent)?
+        let pitch_ratio = parse_control(sound_part(v, "pitchRatio"), 1.0f32, continuous, params, "${id}.pitchRatio", 0.0625f32, 16.0f32, extent)?
+        let time_stretch = parse_control(sound_part(v, "timeStretch"), 1.0f32, continuous, params, "${id}.timeStretch", -4.0f32, 8.0f32, extent)?
+        let pos_jitter = (sound_number(v, "posJitter") ?? 0.0f64).to_f32()
+        let pitch_jitter = (sound_number(v, "pitchJitter") ?? 0.0f64).to_f32()
+        let duration_jitter = (sound_number(v, "durationJitter") ?? 0.0f64).to_f32()
+        let timing_jitter = (sound_number(v, "timingJitter") ?? 0.0f64).to_f32()
+        let pan_spread = (sound_number(v, "panSpread") ?? 0.0f64).to_f32()
+        if !std.f32.is_finite(pos_jitter) || pos_jitter < 0.0f32 || pos_jitter > 5.0f32
+            || !std.f32.is_finite(pitch_jitter) || pitch_jitter < 0.0f32 || pitch_jitter > 24.0f32
+            || !std.f32.is_finite(duration_jitter) || duration_jitter < 0.0f32 || duration_jitter > 1.0f32
+            || !std.f32.is_finite(timing_jitter) || timing_jitter < 0.0f32 || timing_jitter > 1.0f32
+            || !std.f32.is_finite(pan_spread) || pan_spread < 0.0f32 || pan_spread > 1.0f32
+        {
+            return .Err("${id}: granular jitter or panSpread out of bounds")
+        }
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", 0.0f32, 8.0f32, extent)?
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => true }
+        let auto_spawn = match sound_part(v, "autoSpawn") { .Bool { value } => value, _ => trigger.is_empty() }
+        let voices = (sound_number(v, "voices") ?? 32.0f64).to_u32()
+        if voices < 1u32 || voices > 64u32 { return .Err("${id}: granular voices must be 1..64") }
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.Granular {
+                file, trigger, hz, grain_duration: move grain_duration, density: move density
+                pitch_ratio: move pitch_ratio, time_stretch: move time_stretch
+                pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread
+                gain: move gain, looping, auto_spawn, voices, seed
+            }
+        })
+    }
+    if kind == "quartzGranular" {
+        let file = sound_text(v, "file") ?? ""
+        if !file.is_empty() && !is_sound_name(file) { return .Err("${id}: invalid quartzGranular sample file ${file}") }
+        let hz = (sound_number(v, "hz") ?? 220.0f64).to_f32()
+        if !std.f32.is_finite(hz) || hz < 20.0f32 || hz > 8000.0f32 { return .Err("${id}: quartzGranular hz must be 20..8000") }
+        let bpm = sound_number(v, "bpm") ?? 120.0f64
+        if !std.f64.is_finite(bpm) || bpm < 20.0f64 || bpm > 600.0f64 { return .Err("${id}: quartzGranular bpm must be 20..600") }
+        let bpb = (sound_number(v, "beatsPerBar") ?? 4.0f64).to_u32()
+        let sub = (sound_number(v, "subdivisionsPerBeat") ?? 4.0f64).to_u32()
+        if bpb < 1u32 || bpb > 16u32 || sub < 1u32 || sub > 16u32 { return .Err("${id}: quartzGranular beatsPerBar/subdivisionsPerBeat must be 1..16") }
+        let triggers = parse_quartz_triggers(sound_part(v, "triggers"), id)?
+        let default_beats = triggers.is_empty()
+        let trigger_on_beats = match sound_part(v, "triggerOnBeats") { .Bool { value } => value, _ => default_beats }
+        let grain_duration = parse_control(sound_part(v, "grainDuration"), 0.060f32, continuous, params, "${id}.grainDuration", 0.002f32, 2.0f32, extent)?
+        let density = parse_control(sound_part(v, "density"), 33.333333f32, continuous, params, "${id}.density", 0.0f32, 200.0f32, extent)?
+        let pitch_ratio = parse_control(sound_part(v, "pitchRatio"), 1.0f32, continuous, params, "${id}.pitchRatio", 0.0625f32, 16.0f32, extent)?
+        let time_stretch = parse_control(sound_part(v, "timeStretch"), 1.0f32, continuous, params, "${id}.timeStretch", -4.0f32, 8.0f32, extent)?
+        let pos_jitter = (sound_number(v, "posJitter") ?? 0.0f64).to_f32()
+        let pitch_jitter = (sound_number(v, "pitchJitter") ?? 0.0f64).to_f32()
+        let duration_jitter = (sound_number(v, "durationJitter") ?? 0.0f64).to_f32()
+        let timing_jitter = (sound_number(v, "timingJitter") ?? 0.0f64).to_f32()
+        let pan_spread = (sound_number(v, "panSpread") ?? 0.0f64).to_f32()
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", 0.0f32, 8.0f32, extent)?
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => true }
+        let voices = (sound_number(v, "voices") ?? 32.0f64).to_u32()
+        if voices < 1u32 || voices > 64u32 { return .Err("${id}: quartzGranular voices must be 1..64") }
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode {
+            id,
+            op: GraphOp.QuartzGranular {
+                file, hz, bpm, beats_per_bar: bpb, subdivisions_per_beat: sub, trigger_on_beats
+                triggers: move triggers, grain_duration: move grain_duration, density: move density
+                pitch_ratio: move pitch_ratio, time_stretch: move time_stretch
+                pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread
+                gain: move gain, looping, voices, seed
+            }
+        })
+    }
     .Err("${id}: unknown graph node type '${kind}'")
+}
+
+priv fn parse_quartz_triggers(v: std.json.Value, id: str) -> Result<Vec<QuartzTriggerSpec>, str> {
+    let out = Vec.new<QuartzTriggerSpec>()
+    if v is .Null { return .Ok(move out) }
+    let .List { items } = v else { return .Err("${id}: triggers must be an array") }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let beat = sound_number(it, "beat") ?? 0.0f64
+        let gain = (sound_number(it, "gain") ?? 1.0f64).to_f32()
+        let pitch = (sound_number(it, "pitch") ?? 1.0f64).to_f32()
+        let payload = (sound_number(it, "payload") ?? 0.0f64).to_u32()
+        if !std.f64.is_finite(beat) || beat < 0.0f64 || !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 8.0f32
+            || !std.f32.is_finite(pitch) || pitch < 0.0625f32 || pitch > 16.0f32
+        {
+            return .Err("${id}: invalid quartz trigger at index ${i}")
+        }
+        out.push(QuartzTriggerSpec { beat, gain, pitch, payload })
+    }
+    .Ok(move out)
 }
 
 /// Compiles and validates a `play.audio.graphs.<id>` JSON definition into a topologically sorted `GraphPlan`.
@@ -1134,6 +1296,15 @@ priv enum DspNode {
     Delay { buf_l: Vec<f32>, buf_r: Vec<f32>, cursor: u64, feedback: f32, ping_pong: bool, mix: DspLane }
     Reverb { fdn: FdnRoom, conv: Option<Room>, scratch_l: Vec<f32>, scratch_r: Vec<f32>, mix: DspLane }
     Drive { amount: DspLane, mix: DspLane }
+    Quartz { clock: QuartzClock, trigger_on_beats: bool, trigger_on_subdivisions: bool, events: Vec<QuartzEvent> }
+    Granular {
+        synth: GranularSynth, source: GranularSource, has_trigger: bool, prev_trig: f32
+        grain_duration: DspLane, density: DspLane, pitch_ratio: DspLane, time_stretch: DspLane, gain: DspLane
+    }
+    QuartzGranular {
+        node: QuartzGranularNode, source: GranularSource
+        grain_duration: DspLane, density: DspLane, pitch_ratio: DspLane, time_stretch: DspLane, gain: DspLane
+    }
 }
 
 /// Complete per-voice DSP execution graph. All memory is allocated once in `VoiceDsp.new`;
@@ -1234,6 +1405,68 @@ pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Resu
                 }
             }
             .Drive { amount, mix, .. } => DspNode.Drive { amount: DspLane.from_control(amount), mix: DspLane.from_control(mix) }
+            .Quartz { bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, trigger_on_subdivisions, triggers } => {
+                let clock = QuartzClock.new(bpm, beats_per_bar, subdivisions_per_beat, GRAPH_HZ.to_f64())
+                for ti in 0u64..triggers.len() {
+                    let t = triggers[ti]
+                    clock.schedule_at_beat((ti + 1u64).to_u32(), t.beat, t.payload, t.gain, t.pitch)
+                }
+                DspNode.Quartz {
+                    clock: move clock, trigger_on_beats, trigger_on_subdivisions
+                    events: Vec.with_capacity<QuartzEvent>(32u64)
+                }
+            }
+            .Granular { file, trigger, hz, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, auto_spawn, voices, seed } => {
+                let source = if !file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, file) else {
+                        return .Err("graph ${plan.id}: granular sample '${file}' is not bound")
+                    }
+                    if idx < clips.len() { GranularSource.from_clip(clips[idx]) } else { GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64()) }
+                } else {
+                    GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64())
+                }
+                let g_seed = match seed { .Some(sv) => sv, .None => hash_node_id(plan.seed, gnode.id) }
+                let gp = GranularParams {
+                    grain_duration_s: 0.060f32, density_hz: 33.333333f32, pitch_ratio: 1.0f32, time_stretch: 1.0f32
+                    pos_jitter_s: pos_jitter, pitch_jitter_semitones: pitch_jitter, duration_jitter, timing_jitter
+                    pan_spread, gain: 1.0f32, loop_source: looping
+                }
+                let synth = GranularSynth.new(voices.to_u64(), GRAPH_HZ.to_f64(), g_seed, gp)
+                synth.auto_spawn = auto_spawn
+                DspNode.Granular {
+                    synth: move synth, source: move source, has_trigger: !trigger.is_empty(), prev_trig: 0.0f32
+                    grain_duration: DspLane.from_control(grain_duration), density: DspLane.from_control(density)
+                    pitch_ratio: DspLane.from_control(pitch_ratio), time_stretch: DspLane.from_control(time_stretch)
+                    gain: DspLane.from_control(gain)
+                }
+            }
+            .QuartzGranular { file, hz, bpm, beats_per_bar, subdivisions_per_beat, trigger_on_beats, triggers, grain_duration, density, pitch_ratio, time_stretch, pos_jitter, pitch_jitter, duration_jitter, timing_jitter, pan_spread, gain, looping, voices, seed } => {
+                let source = if !file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, file) else {
+                        return .Err("graph ${plan.id}: quartzGranular sample '${file}' is not bound")
+                    }
+                    if idx < clips.len() { GranularSource.from_clip(clips[idx]) } else { GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64()) }
+                } else {
+                    GranularSource.default_tone(hz, 1.0f32, GRAPH_HZ.to_f64())
+                }
+                let g_seed = match seed { .Some(sv) => sv, .None => hash_node_id(plan.seed, gnode.id) }
+                let gp = GranularParams {
+                    grain_duration_s: 0.060f32, density_hz: 33.333333f32, pitch_ratio: 1.0f32, time_stretch: 1.0f32
+                    pos_jitter_s: pos_jitter, pitch_jitter_semitones: pitch_jitter, duration_jitter, timing_jitter
+                    pan_spread, gain: 1.0f32, loop_source: looping
+                }
+                let qn = QuartzGranularNode.new(bpm, beats_per_bar, subdivisions_per_beat, voices.to_u64(), GRAPH_HZ.to_f64(), g_seed, gp, trigger_on_beats)
+                for ti in 0u64..triggers.len() {
+                    let t = triggers[ti]
+                    qn.clock.schedule_at_beat((ti + 1u64).to_u32(), t.beat, t.payload, t.gain, t.pitch)
+                }
+                DspNode.QuartzGranular {
+                    node: move qn, source: move source
+                    grain_duration: DspLane.from_control(grain_duration), density: DspLane.from_control(density)
+                    pitch_ratio: DspLane.from_control(pitch_ratio), time_stretch: DspLane.from_control(time_stretch)
+                    gain: DspLane.from_control(gain)
+                }
+            }
         }
         nodes.push(move proc)
     }
@@ -1418,6 +1651,75 @@ pub fn VoiceDsp.frame(
                 let sr = inp[1u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(inp[1u64]) * k)
                 v = [inp[0u64] + (sl - inp[0u64]) * m, inp[1u64] + (sr - inp[1u64]) * m]
                 DspNode.Drive { amount: move a_l, mix: move m_l }
+            }
+            .Quartz { clock, trigger_on_beats, trigger_on_subdivisions, events } => {
+                let clk = move clock
+                let evs = move events
+                let n_evs = clk.advance_sample(mut evs)
+                let trig_gain = 0.0f32
+                let trig_pitch = 0.0f32
+                let fired = false
+                for ei in 0u64..n_evs {
+                    let ev = evs[ei]
+                    let is_hit = ev.kind == .Trigger
+                        || (trigger_on_beats && (ev.kind == .BarDownbeat || ev.kind == .Beat))
+                        || (trigger_on_subdivisions && ev.kind == .Subdivision)
+                    if is_hit && (!fired || ev.kind == .Trigger) {
+                        trig_gain = ev.gain
+                        trig_pitch = ev.pitch
+                        fired = true
+                    }
+                }
+                v = if fired { [trig_gain, trig_pitch] } else { [0.0f32, 0.0f32] }
+                DspNode.Quartz { clock: move clk, trigger_on_beats, trigger_on_subdivisions, events: move evs }
+            }
+            .Granular { synth, source, has_trigger, prev_trig, grain_duration, density, pitch_ratio, time_stretch, gain } => {
+                let sy = move synth
+                let src = move source
+                let gd_l = move grain_duration
+                let dn_l = move density
+                let pr_l = move pitch_ratio
+                let ts_l = move time_stretch
+                let gn_l = move gain
+                sy.params.grain_duration_s = gd_l.at(i, params)
+                sy.params.density_hz = dn_l.at(i, params)
+                sy.params.pitch_ratio = pr_l.at(i, params) * pitch
+                sy.params.time_stretch = ts_l.at(i, params)
+                sy.params.gain = gn_l.at(i, params)
+                let next_prev = prev_trig
+                if has_trigger && !refs.is_empty() {
+                    let tr = dsp.slots[refs[0u64]]
+                    let tg = tr[0u64]
+                    if tg > 0.0f32 && prev_trig <= 0.0f32 {
+                        let tp = if tr[1u64] > 0.05f32 { tr[1u64] } else { 1.0f32 }
+                        sy.spawn_grain(src, 0.0f32, tg, tp)
+                    }
+                    next_prev = tg
+                }
+                v = sy.render_sample(src)
+                DspNode.Granular {
+                    synth: move sy, source: move src, has_trigger, prev_trig: next_prev
+                    grain_duration: move gd_l, density: move dn_l, pitch_ratio: move pr_l, time_stretch: move ts_l, gain: move gn_l
+                }
+            }
+            .QuartzGranular { node, source, grain_duration, density, pitch_ratio, time_stretch, gain } => {
+                let qn = move node
+                let src = move source
+                let gd_l = move grain_duration
+                let dn_l = move density
+                let pr_l = move pitch_ratio
+                let ts_l = move time_stretch
+                let gn_l = move gain
+                qn.synth.params.grain_duration_s = gd_l.at(i, params)
+                qn.synth.params.density_hz = dn_l.at(i, params)
+                qn.synth.params.pitch_ratio = pr_l.at(i, params) * pitch
+                qn.synth.params.time_stretch = ts_l.at(i, params)
+                qn.synth.params.gain = gn_l.at(i, params)
+                v = qn.render_sample(src)
+                DspNode.QuartzGranular {
+                    node: move qn, source: move src
+                    grain_duration: move gd_l, density: move dn_l, pitch_ratio: move pr_l, time_stretch: move ts_l, gain: move gn_l
+                }
             }
         }
         dsp.nodes[s] = move next_node

@@ -10,6 +10,9 @@ namespace pe_animation
 pub const PLUGIN_ID: str = "character-animation"
 pub const SNAPSHOT_MAGIC: u32 = 0x4e414550u32 // "PEAN" LE
 pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const UE6_TRAILER_MAGIC: u32 = 0x36455541u32 // "AUE6" LE
+pub const UE6_TRAILER_VERSION: u32 = 1u32
+pub const POSE_SEARCH_LINEAR_THRESHOLD: u64 = 2048u64
 
 pub const MAX_RIG_JOINTS: u64 = 4096u64
 pub const MAX_RIG_CHAINS: u64 = 128u64
@@ -247,6 +250,255 @@ pub fn opt_str_is_nonempty(v: Option<str>) -> bool {
 }
 
 // ============================================================================
+// UE6-T3-E Configuration Modes & Runtime Schemas
+// ============================================================================
+
+/// Motion-matching search backend mode.
+/// - `Auto` (default): linear page/bank search for <= `POSE_SEARCH_LINEAR_THRESHOLD` (2,048) frames
+///   (preserving 100% bit-exact parity with Rust), switching automatically to the PCA + Balanced
+///   KD-Tree fast path above 2,048 frames.
+/// - `Linear`: always use legacy linear search.
+/// - `KdTree`: always use PCA + Balanced KD-Tree fast path (even on small libraries/banks).
+@derive(Copy, Eq, Show)
+pub enum PoseSearchMode {
+    Auto
+    Linear
+    KdTree
+}
+
+pub fn PoseSearchMode.as_str(m: PoseSearchMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Linear => "linear"
+        .KdTree => "kdtree"
+    }
+}
+
+pub fn PoseSearchMode.from_str(s: str) -> PoseSearchMode fails { AnimError } {
+    if s == "auto" { return .Auto }
+    if s == "linear" { return .Linear }
+    if s == "kdtree" { return .KdTree }
+    fail anim_err("character-animation.poseSearchMode must be 'auto', 'linear', or 'kdtree'")
+}
+
+/// Skeletal vertex skinning mode (`"lbs"` default or `"dualQuat"` Kavan et al. 2007 DQB).
+@derive(Copy, Eq, Show)
+pub enum SkinningMode {
+    Lbs
+    DualQuat
+}
+
+pub fn SkinningMode.as_str(m: SkinningMode) -> str {
+    match m {
+        .Lbs => "lbs"
+        .DualQuat => "dualQuat"
+    }
+}
+
+pub fn SkinningMode.from_str(s: str) -> SkinningMode fails { AnimError } {
+    if s == "lbs" { return .Lbs }
+    if s == "dualQuat" { return .DualQuat }
+    fail anim_err("character-animation.skinningMode must be 'lbs' or 'dualQuat'")
+}
+
+/// Compact 8-byte global 52-channel ARKit/MetaHuman FACS defaults in `AnimationConfig`.
+@derive(Copy, Eq, Show)
+pub struct FacsGlobalConfig {
+    pub enabled: bool
+    pub blink_merge: bool
+    pub lip_sync_merge: bool
+    pub smoothing: f32
+}
+
+pub fn FacsGlobalConfig.default() -> FacsGlobalConfig {
+    FacsGlobalConfig {
+        enabled: false
+        blink_merge: true
+        lip_sync_merge: true
+        smoothing: 1.0f32
+    }
+}
+
+@deterministic
+pub fn FacsGlobalConfig.is_default(c: FacsGlobalConfig) -> bool {
+    !c.enabled && c.blink_merge && c.lip_sync_merge && c.smoothing == 1.0f32
+}
+
+@deterministic
+pub fn FacsGlobalConfig.validate(c: FacsGlobalConfig) fails { AnimError } {
+    check_f32_range(c.smoothing, 0.1f32, 4.0f32, "character-animation.facs.smoothing")?
+}
+
+pub fn FacsGlobalConfig.to_json_str(c: FacsGlobalConfig) -> str {
+    "{\"enabled\":${if c.enabled { "true" } else { "false" }},\"smoothing\":${json_fmt_f32(c.smoothing)},\"blinkMerge\":${if c.blink_merge { "true" } else { "false" }},\"lipSyncMerge\":${if c.lip_sync_merge { "true" } else { "false" }}}"
+}
+
+pub fn FacsGlobalConfig.from_json_value(v: std.json.Value) -> FacsGlobalConfig fails { AnimError } {
+    match v {
+        .Bool { value } => {
+            let cfg = FacsGlobalConfig.default()
+            cfg.enabled = value
+            cfg
+        }
+        .Null => FacsGlobalConfig.default()
+        .Object { keys, values } => {
+            let cfg = FacsGlobalConfig.default()
+            cfg.enabled = true
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" { cfg.enabled = json_parse_bool(val, "facs.enabled")? }
+                else if k == "smoothing" { cfg.smoothing = json_parse_f32(val, "facs.smoothing")? }
+                else if k == "blinkMerge" { cfg.blink_merge = json_parse_bool(val, "facs.blinkMerge")? }
+                else if k == "lipSyncMerge" { cfg.lip_sync_merge = json_parse_bool(val, "facs.lipSyncMerge")? }
+                else { fail anim_err("character-animation.facs: unknown field '${k}'") }
+            }
+            cfg.validate()?
+            cfg
+        }
+        _ => fail anim_err("character-animation.facs must be boolean, object, or null")
+    }
+}
+
+/// 8-byte sparse manual Action Unit weight override for `FacsActorConfig`.
+@derive(Copy, Eq, Show)
+pub struct FacsChannelOverride {
+    pub channel: u16
+    pub pad: u16
+    pub weight: f32
+}
+
+/// Per-actor 52-channel ARKit/MetaHuman FACS facial rig configuration.
+pub struct FacsActorConfig {
+    pub enabled: bool
+    pub smoothing: f32
+    pub blink_merge: bool
+    pub lip_sync_merge: bool
+    pub emotion: FacsEmotion
+    pub overrides: Vec<FacsChannelOverride>
+}
+
+pub fn FacsActorConfig.default() -> FacsActorConfig {
+    FacsActorConfig {
+        enabled: true
+        smoothing: 1.0f32
+        blink_merge: true
+        lip_sync_merge: true
+        emotion: FacsEmotion.neutral()
+        overrides: Vec.new<FacsChannelOverride>()
+    }
+}
+
+pub fn FacsActorConfig.from_global(g: FacsGlobalConfig) -> FacsActorConfig {
+    FacsActorConfig {
+        enabled: g.enabled
+        smoothing: g.smoothing
+        blink_merge: g.blink_merge
+        lip_sync_merge: g.lip_sync_merge
+        emotion: FacsEmotion.neutral()
+        overrides: Vec.new<FacsChannelOverride>()
+    }
+}
+
+@deterministic
+pub fn FacsActorConfig.validate(c: FacsActorConfig) fails { AnimError } {
+    check_f32_range(c.smoothing, 0.1f32, 4.0f32, "Facs.smoothing")?
+    check_f32_range(c.emotion.joy, 0.0f32, 1.0f32, "Facs.emotion.joy")?
+    check_f32_range(c.emotion.sadness, 0.0f32, 1.0f32, "Facs.emotion.sadness")?
+    check_f32_range(c.emotion.anger, 0.0f32, 1.0f32, "Facs.emotion.anger")?
+    check_f32_range(c.emotion.surprise, 0.0f32, 1.0f32, "Facs.emotion.surprise")?
+    check_f32_range(c.emotion.fear, 0.0f32, 1.0f32, "Facs.emotion.fear")?
+    check_f32_range(c.emotion.disgust, 0.0f32, 1.0f32, "Facs.emotion.disgust")?
+    check_f32_range(c.emotion.gaze_x, -1.0f32, 1.0f32, "Facs.emotion.gazeX")?
+    check_f32_range(c.emotion.gaze_y, -1.0f32, 1.0f32, "Facs.emotion.gazeY")?
+    check_f32_range(c.emotion.blink_left, 0.0f32, 1.0f32, "Facs.emotion.blinkLeft")?
+    check_f32_range(c.emotion.blink_right, 0.0f32, 1.0f32, "Facs.emotion.blinkRight")?
+    if c.overrides.len() > FACS_CHANNEL_COUNT {
+        fail anim_err("Facs.overrides exceeds 52 channels")
+    }
+    for i in 0u64..c.overrides.len() {
+        if c.overrides[i].channel.to_u64() >= FACS_CHANNEL_COUNT {
+            fail anim_err("Facs.overrides channel out of 0..51 range")
+        }
+        check_f32_range(c.overrides[i].weight, 0.0f32, 1.0f32, "Facs.overrides.weight")?
+    }
+}
+
+/// 8-byte per-actor skinning mode override (`lbs` vs `dualQuat` + hybrid `dq_blend`).
+@derive(Copy, Eq, Show)
+pub struct ActorSkinningConfig {
+    pub mode: SkinningMode
+    pub dq_blend: f32
+}
+
+pub fn ActorSkinningConfig.for_mode(mode: SkinningMode) -> ActorSkinningConfig {
+    ActorSkinningConfig {
+        mode
+        dq_blend: match mode { .Lbs => 0.0f32, .DualQuat => 1.0f32 }
+    }
+}
+
+/// Live per-actor Kavan et al. (2007) Dual-Quaternion skinning palette (`32 B` per joint).
+pub struct ActorDqPalette {
+    pub tick: u32
+    pub previous_tick: u32
+    pub mode: SkinningMode
+    pub dq_blend: f32
+    pub current: Vec<DualQuat>
+    pub previous: Vec<DualQuat>
+}
+
+pub fn ActorDqPalette.default() -> ActorDqPalette {
+    ActorDqPalette {
+        tick: 0u32
+        previous_tick: 0u32
+        mode: .DualQuat
+        dq_blend: 1.0f32
+        current: Vec.new<DualQuat>()
+        previous: Vec.new<DualQuat>()
+    }
+}
+
+/// Per-actor live ChooserTable evaluation binding & cached result.
+pub struct ActorChooserState {
+    pub table: str
+    pub ctx: ChooserContext
+    pub auto_apply_mover: bool
+    pub last_result: ChooserResult
+    pub last_tick: u32
+}
+
+/// Per-actor live Universal IK Retargeter binding.
+pub struct RetargetActorBinding {
+    pub retargeter: str
+    pub source_actor: Option<str>
+    pub apply_to_pose_cache: bool
+    pub pins: Vec<RetargetPinOverride>
+}
+
+/// 32-byte mapping from a `PoseKdTree` `orig_index` back to a `Library`/`MotionPage` or `MotionBank` frame.
+@derive(Copy, Eq, Show)
+pub struct KdFrameRef {
+    pub page_idx: u32
+    pub local_idx: u32
+    pub global_idx: u32
+    pub clip_id: u32
+    pub style_id: u32
+    pub action_id: u32
+    pub mask: u32
+    pub segment: u32
+}
+
+/// CoW-cached PCA + Balanced KD-Tree index backing a `Library`, `MotionBank`, or standalone 100k database.
+pub struct LibraryKdIndex {
+    pub is_derived: bool
+    pub source_fingerprint: u64
+    pub total_frames: u64
+    pub tree: PoseKdTree
+    pub frame_refs: Vec<KdFrameRef>
+}
+
+// ============================================================================
 // AnimationConfig (`game.pluginConfigs["character-animation"]`)
 // ============================================================================
 
@@ -257,6 +509,9 @@ pub struct AnimationConfig {
     pub max_actors: u32
     pub sample_rate_hz: u32
     pub profiles: pe_codec.SortedMap<str>
+    pub pose_search_mode: PoseSearchMode
+    pub skinning_mode: SkinningMode
+    pub facs: FacsGlobalConfig
 }
 
 pub fn AnimationConfig.default() -> AnimationConfig {
@@ -267,23 +522,23 @@ pub fn AnimationConfig.default() -> AnimationConfig {
         max_actors: 0u32
         sample_rate_hz: HZ
         profiles: pe_codec.SortedMap.new<str>()
+        pose_search_mode: .Auto
+        skinning_mode: .Lbs
+        facs: FacsGlobalConfig.default()
     }
 }
 
 pub fn AnimationConfig.clone_cfg(c: AnimationConfig) -> AnimationConfig {
-    let profs = pe_codec.SortedMap.with_capacity<str>(c.profiles.len())
-    for i in 0u64..c.profiles.len() {
-        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
-            let _ = profs.insert(k.to_owned(), v.to_owned())
-        }
-    }
     AnimationConfig {
         enabled: c.enabled
         publish_poses: c.publish_poses
         write_presentation: c.write_presentation
         max_actors: c.max_actors
         sample_rate_hz: c.sample_rate_hz
-        profiles: move profs
+        profiles: c.profiles.clone()
+        pose_search_mode: c.pose_search_mode
+        skinning_mode: c.skinning_mode
+        facs: c.facs
     }
 }
 
@@ -302,6 +557,7 @@ pub fn AnimationConfig.validate(c: AnimationConfig) fails { AnimError } {
             }
         }
     }
+    c.facs.validate()?
 }
 
 pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fails { AnimError } {
@@ -322,6 +578,15 @@ pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fai
                 else if k == "writePresentation" { cfg.write_presentation = json_parse_bool(val, "writePresentation")? }
                 else if k == "maxActors" { cfg.max_actors = json_parse_u32(val, "maxActors")? }
                 else if k == "sampleRateHz" { cfg.sample_rate_hz = json_parse_u32(val, "sampleRateHz")? }
+                else if k == "poseSearchMode" {
+                    cfg.pose_search_mode = PoseSearchMode.from_str(json_parse_str(val, "poseSearchMode")?)?
+                }
+                else if k == "skinningMode" {
+                    cfg.skinning_mode = SkinningMode.from_str(json_parse_str(val, "skinningMode")?)?
+                }
+                else if k == "facs" {
+                    cfg.facs = FacsGlobalConfig.from_json_value(val)?
+                }
                 else if k == "profiles" {
                     let .Object { keys: pk, values: pv } = val else {
                         fail anim_err("character-animation.profiles must be an object")
@@ -352,6 +617,8 @@ pub fn AnimationConfig.from_json_str(s: str) -> AnimationConfig fails { AnimErro
 }
 
 /// Canonical JSON matching Rust `serde_json::to_vec` field order for `PEAN` v1 snapshots.
+/// Optional UE6 fields (`poseSearchMode`, `skinningMode`, `facs`) are omitted when at legacy
+/// defaults so existing Rust `PEAN` v1 snapshots and digests match byte-for-byte!
 pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
     let b = std.bytes.Bytes.with_capacity(128u64)
     b.push_str("{\"enabled\":")
@@ -375,6 +642,29 @@ pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
             }
         }
         b.push_byte(125u8)
+    }
+    if !(c.pose_search_mode is .Auto) {
+        b.push_str(",\"poseSearchMode\":")
+        b.push_str(json_esc(c.pose_search_mode.as_str()))
+    }
+    if !(c.skinning_mode is .Lbs) {
+        b.push_str(",\"skinningMode\":")
+        b.push_str(json_esc(c.skinning_mode.as_str()))
+    }
+    if !c.facs.is_default() {
+        if c.facs.enabled && c.facs.blink_merge && c.facs.lip_sync_merge && c.facs.smoothing == 1.0f32 {
+            b.push_str(",\"facs\":true")
+        } else {
+            b.push_str(",\"facs\":{\"enabled\":")
+            b.push_str(if c.facs.enabled { "true" } else { "false" })
+            b.push_str(",\"smoothing\":")
+            b.push_str(json_fmt_f32(c.facs.smoothing))
+            b.push_str(",\"blinkMerge\":")
+            b.push_str(if c.facs.blink_merge { "true" } else { "false" })
+            b.push_str(",\"lipSyncMerge\":")
+            b.push_str(if c.facs.lip_sync_merge { "true" } else { "false" })
+            b.push_byte(125u8)
+        }
     }
     b.push_byte(125u8)
     std.text.from_utf8_lossy(b.view_of())

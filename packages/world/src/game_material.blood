@@ -89,6 +89,7 @@ pub struct MasterMaterial {
     /// full light. Without this it is drawn like glass for as long as it fades.
     pub solid_fade: bool = false
     pub shading: Option<Shading> = .None
+    pub iridescence: Option<IridescenceSlab> = .None
     pub base_surface: Option<str> = .None
     pub color: Option<str> = .None
     pub roughness: Option<f32> = .None
@@ -120,6 +121,7 @@ pub struct MaterialInstance {
     pub two_sided: Option<bool> = .None
     pub unlit: Option<bool> = .None
     pub shading: Option<Shading> = .None
+    pub iridescence: Option<IridescenceSlab> = .None
     pub base_surface: Option<str> = .None
     pub color: Option<str> = .None
     pub roughness: Option<f32> = .None
@@ -286,9 +288,10 @@ pub fn MaterialLibrary.resolve(l: MaterialLibrary, id: str) -> Option<ResolvedMa
         let .Some(m) = l.masters.val_at_view(at) else { return .None }
         let params = Vec.with_capacity<MaterialValue>(m.params.len())
         for i in 0u64..m.params.len() { if m.params.val_at_view(i) is .Some(p) { params.push(p.initial.clone()) } }
+        let sh = merge_material_iridescence(m.shading, m.iridescence)
         return .Some(ResolvedMaterial {
             master: at, instance: .None, blend: m.blend, cutoff: m.cutoff ?? usual_cutoff(m.blend)
-            two_sided: m.two_sided, unlit: m.unlit, shading: m.shading, base_surface: m.base_surface.clone(), color: m.color.clone()
+            two_sided: m.two_sided, unlit: m.unlit, shading: sh, base_surface: m.base_surface.clone(), color: m.color.clone()
             roughness: m.roughness, metallic: m.metallic, opacity: m.opacity, emission: m.emission, wetness: m.wetness
             repeat: m.repeat, max_displacement: m.max_displacement, params: move params
         })
@@ -304,15 +307,23 @@ pub fn MaterialLibrary.resolve(l: MaterialLibrary, id: str) -> Option<ResolvedMa
         }
     }
     let blend = i.blend ?? m.blend
+    let sh = merge_material_iridescence(first_of(i.shading, m.shading), first_of(i.iridescence, m.iridescence))
     .Some(ResolvedMaterial {
         master: at, instance: .Some(own), blend, cutoff: i.cutoff ?? (m.cutoff ?? usual_cutoff(blend))
-        two_sided: i.two_sided ?? m.two_sided, unlit: i.unlit ?? m.unlit, shading: first_of(i.shading, m.shading)
+        two_sided: i.two_sided ?? m.two_sided, unlit: i.unlit ?? m.unlit, shading: sh
         base_surface: if i.base_surface is .Some(s) { .Some(s.clone()) } else { m.base_surface.clone() }
         color: if i.color is .Some(c) { .Some(c.clone()) } else { m.color.clone() }
         roughness: first_of(i.roughness, m.roughness), metallic: first_of(i.metallic, m.metallic), opacity: first_of(i.opacity, m.opacity)
         emission: first_of(i.emission, m.emission), wetness: first_of(i.wetness, m.wetness), repeat: first_of(i.repeat, m.repeat)
         max_displacement: first_of(i.max_displacement, m.max_displacement), params: move params
     })
+}
+
+priv fn merge_material_iridescence(base: Option<Shading>, irid: Option<IridescenceSlab>) -> Option<Shading> {
+    let .Some(ir) = irid else { return base }
+    let sh = base ?? Shading.default()
+    sh.iridescence = .Some(ir)
+    .Some(sh)
 }
 
 priv fn usual_cutoff(blend: MaterialBlend) -> f32 { if blend == .Masked { 0.5f32 } else { 0.0f32 } }
@@ -444,6 +455,9 @@ pub fn read_master_material(move f: Fields, mut issues: Vec<Issue>) -> MasterMat
     own.no_fog = f.flag("noFog", false)
     own.solid_fade = f.flag("solidFade", false)
     own.shading = read_shading(mut f)
+    if f.object("iridescence") is .Some(ir_f) {
+        own.iridescence = .Some(IridescenceSlab.read(move ir_f, mut f.found))
+    }
     own.base_surface = f.maybe_text("baseSurface")
     own.color = f.maybe_text("color")
     own.roughness = f.maybe_number("roughness")
@@ -497,6 +511,9 @@ pub fn read_material_instance(move f: Fields, mut issues: Vec<Issue>) -> Materia
     own.two_sided = f.maybe_flag("twoSided")
     own.unlit = f.maybe_flag("unlit")
     own.shading = read_shading(mut f)
+    if f.object("iridescence") is .Some(ir_f) {
+        own.iridescence = .Some(IridescenceSlab.read(move ir_f, mut f.found))
+    }
     own.base_surface = f.maybe_text("baseSurface")
     own.color = f.maybe_text("color")
     own.roughness = f.maybe_number("roughness")

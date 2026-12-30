@@ -960,6 +960,7 @@ pub struct CameraSample {
     pub framing_json: str
     pub params_json: str
     pub actors_json: str
+    pub rig_json: str = ""
 }
 
 @deterministic
@@ -1079,6 +1080,11 @@ pub fn CameraSample.info_json(c: CameraSample) -> std.json.Value {
     if !c.params_json.is_empty() && c.params_json != "null" {
         if (try parse_json_str(c.params_json)) is .Ok(pv) {
             o.put("params", move pv)
+        }
+    }
+    if !c.rig_json.is_empty() && c.rig_json != "null" {
+        if (try parse_json_str(c.rig_json)) is .Ok(rv) {
+            o.put("rig", move rv)
         }
     }
     let out = o.build()
@@ -1258,6 +1264,49 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64, live:
     }
     eye = d.resolve_position(shot, frame, raw, tick, shot.follow, "eye", eye, live)?
     target = d.resolve_position(shot, frame, raw, tick, shot.look_at, "target", target, live)?
+    let rig_json: str = ""
+    let rig_aperture_opt: Option<f64> = .None
+    let rig_focus_opt: Option<f64> = .None
+    if shot.rig is .Some(rig_spec) {
+        let base_origin: Option<pe_math.DVec3> = if shot.follow is .Some(_) || shot.tracks.contains("eye") || shot.camera is .Some(_) {
+            .Some(eye)
+        } else { .None }
+        let target_override: Option<pe_math.DVec3> = if shot.look_at is .Some(_) || shot.tracks.contains("target") {
+            .Some(target)
+        } else { .None }
+        let focus_point_override: Option<pe_math.DVec3> = if shot.focus_on is .Some(fid) {
+            let fp_at = d.take.anchor(fid, raw, shot, frame, live)?.at
+                .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
+            .Some(fp_at)
+        } else { .None }
+        let rig_ap_base = match optics { .Some(o) => o.aperture.to_f64(), .None => seq.aperture }
+        let rs = rig_spec.evaluate_at_frame(
+            shot.id, shot.range, seq.fps, frame, focal, rig_ap_base,
+            seq.sensor_mm, sensor_height, d.moved(shot, tick),
+            base_origin, target_override, .None, focus_point_override,
+        )
+        eye = rs.eye
+        target = rs.target
+        roll = rs.bank_rad
+        if rig_spec.focal_mm is .Some(rf) { focal = rf }
+        if rig_spec.aperture is .Some(ra) { rig_aperture_opt = .Some(ra) }
+        if rig_spec.focus_puller is .Some(fp) && fp.enabled {
+            if fp.f_stop is .Some(fs) { rig_aperture_opt = .Some(fs) }
+            if fp.apply_breathing_to_fov {
+                focal = rs.optics.effective_focal_mm
+            } else if fp.focal_mm is .Some(fl) {
+                focal = fl
+            }
+            rig_focus_opt = .Some(rs.optics.focus_distance_m)
+        } else {
+            rig_focus_opt = .Some(rs.optics.focus_distance_m)
+        }
+        if live && !shot.tracks.contains("fov") && !shot.tracks.contains("focalMm") {
+            let used = pe_math.f64_max(seq.crop[3u64] - seq.crop[1u64], 0.01)
+            opening_fov = 2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / (used * focal)))
+        }
+        rig_json = jencode_canonical(rs.telemetry_json(rig_spec.kind))
+    }
     let env = match d.take.rows[tick.to_u64()].weather {
         .Some(w) => w
         .None => d.scene.weather
@@ -1304,7 +1353,10 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64, live:
         focal = bounded_f64("focalMm", shot.number("focalMm", frame, focal), 1.0, 1000.0)?
         bounded_f64("vertical field of view", 2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / focal)), 4.9999, 155.0001)?
     }
-    let ap_def = match optics { .Some(o) => o.aperture.to_f64(), .None => seq.aperture }
+    let ap_def = match rig_aperture_opt {
+        .Some(ra) => ra
+        .None => match optics { .Some(o) => o.aperture.to_f64(), .None => seq.aperture }
+    }
     let aperture = bounded_f64("aperture", shot.number("aperture", frame, ap_def), 0.5, 128.0)?
     let shutter = bounded_f64("shutter", shot.number("shutter", frame, seq.shutter), 0.0, 360.0)?
     if shot.grade is .Some(sg) { grade = sg.clone_grade() }
@@ -1433,14 +1485,17 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64, live:
         jencode_canonical(po.build())
     } else { "null" }
     let planes = shot.sample_clip_planes(frame)?
-    let init_focus = match optics { .Some(o) => o.focus_meters.to_f64(), .None => 0.0 }
+    let init_focus = match rig_focus_opt {
+        .Some(rf) => rf
+        .None => match optics { .Some(o) => o.focus_meters.to_f64(), .None => 0.0 }
+    }
     CameraSample {
         tick, entry:d.take.level_at(tick), raw, alpha, eye, target, roll: roll_val, steady, planes, fov, focal, aperture,
         focus: init_focus, shutter, width: d.width, height: d.height, crop: seq.crop,
         exposure, grade: move grade, correction,
         sun: sun.to_array(), sun_strength, rain, wind, fog,
         film_lights: Vec.new<LightCue>(), gains: move gains,
-        framing_json: "null", params_json, actors_json
+        framing_json: "null", params_json, actors_json, rig_json
     }
 }
 
@@ -1807,7 +1862,16 @@ priv fn Director.resolve_authored(mut d: Director, shot: Shot, frame: f64, move 
     }
     let dir = camera.target.sub(camera.eye).normalize()
     let min_focus = camera.planes.minimum_focus()
-    camera.focus = if shot.focus_on is .Some(fid) {
+    let has_rig_puller = match shot.rig {
+        .Some(rg) => match rg.focus_puller {
+            .Some(fp) => fp.enabled
+            .None => false
+        }
+        .None => false
+    }
+    camera.focus = if has_rig_puller && !shot.tracks.contains("focusMeters") && shot.focus_from is .None {
+        bounded_f64("focusMeters", old_distance, min_focus, F64_MAX_VAL)?
+    } else if shot.focus_on is .Some(fid) {
         let at = d.take.anchor(fid, camera.raw, shot, frame)?.at
             .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
         let focus = bounded_f64("tracked focus", at.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
@@ -1839,7 +1903,16 @@ priv fn Director.resolve_authored_ro(d: Director, cache: StabilizeCache, shot: S
     }
     let dir = camera.target.sub(camera.eye).normalize()
     let min_focus = camera.planes.minimum_focus()
-    camera.focus = if shot.focus_on is .Some(fid) {
+    let has_rig_puller = match shot.rig {
+        .Some(rg) => match rg.focus_puller {
+            .Some(fp) => fp.enabled
+            .None => false
+        }
+        .None => false
+    }
+    camera.focus = if has_rig_puller && !shot.tracks.contains("focusMeters") && shot.focus_from is .None {
+        bounded_f64("focusMeters", old_distance, min_focus, F64_MAX_VAL)?
+    } else if shot.focus_on is .Some(fid) {
         let at = d.take.anchor(fid, camera.raw, shot, frame)?.at
             .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
         let focus = bounded_f64("tracked focus", at.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
@@ -2026,6 +2099,7 @@ pub fn Director.plane(mut d: Director, frame: u32, name: str, settings: PlanSett
     let debug = if has_pt && (traced_buffer(name) is .Some(_)) { 0u32 } else { debug_in }
     let samples = Vec.new<std.json.Value>()
     let previous = jnull()
+    let mrg_sched_digest: Option<str> = .None
     if !integrate {
         let s = d.seq.shots[views[dom_idx].shot_index]
         let camera = d.camera(s, frame.to_f64())?
@@ -2057,6 +2131,55 @@ pub fn Director.plane(mut d: Director, frame: u32, name: str, settings: PlanSett
             jset(mut central, "shot", jstr(s.id))
         }
         samples.push(move central)
+    } else if settings.render_graph_json is .Some(rgj) {
+        let mrg_v = parse_json_str(rgj)?
+        let mrg = MovieRenderGraph.from_json(mrg_v)?
+        let mrg_sched = mrg.compile_schedule()?
+        mrg_sched_digest = .Some(mrg_sched.schedule_digest.clone())
+        for vi in 0u64..views.len() {
+            let shot = d.seq.shots[views[vi].shot_index]
+            let weight = views[vi].weight
+            let spatial = if has_pt { 1u32 } else { settings.spatial }
+            let seed = sampling_frame_seed(settings.sampling_seed, d.take.integrity, shot.id, frame)?
+            let subs = mrg_generate_frame_subframes(
+                frame,
+                settings.temporal,
+                spatial,
+                mrg_sched.shutter_angle_deg,
+                mrg_sched.shutter_mode,
+                mrg_sched.shutter_profile,
+                seed,
+            )
+            let total = subs.len()
+            for n in 0u64..total {
+                let sub = subs[n]
+                let camera = d.shutter_camera(shot, frame, sub.subframe_time)?
+                let shift: [f64; 2] = if total > 1u64 && !has_pt { [sub.jitter_x, sub.jitter_y] } else { [0.0, 0.0] }
+                let lens: [f64; 2] = if total > 1u64 && !has_pt {
+                    let r = std.f64.sqrt(sub.pupil_u)
+                    let phi = pe_math.TAU_F64 * sub.pupil_v
+                    [r * std.f64.cos(phi), r * std.f64.sin(phi)]
+                } else { [0.0, 0.0] }
+                let so = JObj.new()
+                camera.stamp(mut so)
+                so.put("tick", ju32(camera.tick))
+                so.put("camera", camera.optics_json(shift, lens))
+                so.put("reset", jbool(n == 0u64))
+                so.put("weight", jf64(weight * sub.weight))
+                so.put("shot", jstr(shot.id))
+                so.put("sample", ju64(n))
+                so.put("seed", ju32(seed))
+                so.put("takeTick", jf64(camera.raw))
+                so.put("temporalIndex", ju32(sub.temporal_index))
+                so.put("spatialIndex", ju32(sub.spatial_index))
+                so.put("subframeTime", jf64(sub.subframe_time))
+                if has_pt {
+                    let (pr, _) = camera.pupil()
+                    so.put("lens", jvec2_f64([pr, camera.focus]))
+                }
+                samples.push(so.build())
+            }
+        }
     } else {
         for vi in 0u64..views.len() {
             let shot = d.seq.shots[views[vi].shot_index]
@@ -2104,6 +2227,9 @@ pub fn Director.plane(mut d: Director, frame: u32, name: str, settings: PlanSett
     cmd.put("previous", move previous)
     cmd.put("warmup", ju32(if integrate { settings.warmup } else { 0u32 }))
     cmd.put("measure", jbool(name == "beauty"))
+    if mrg_sched_digest is .Some(md) {
+        cmd.put("mrgScheduleDigest", jstr(md))
+    }
     if settings.path_trace_json is .Some(pt_str) {
         let kept_lit = pe_codec.SortedMap.new<u8>()
         let kept_aux = pe_codec.SortedMap.new<u8>()

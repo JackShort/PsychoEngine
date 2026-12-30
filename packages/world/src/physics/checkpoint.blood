@@ -433,6 +433,29 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
             .None => { f.issue("pairLimit", "needs an unsigned integer"); .None }
         }
     }
+    let softbodies: Option<std.Cow<SoftBodyWorld>> = match f.maybe_text("softBodies") {
+        .None => .None
+        .Some(b64) => {
+            if b64.is_empty() {
+                .None
+            } else {
+                let raw = pe_codec.base64_decode(b64) catch {
+                    _ => {
+                        f.issue("softBodies", "invalid base64 softbody snapshot")
+                        Vec.new<u8>()
+                    }
+                }
+                if raw.is_empty() {
+                    .None
+                } else {
+                    match SoftBodyWorld.restore_bytes(raw.view_of()) {
+                        .Ok(sbw) => if sbw.is_empty() { .None } else { .Some(std.Cow.new(move sbw)) }
+                        .Err(msg) => { f.issue("softBodies", msg); .None }
+                    }
+                }
+            }
+        }
+    }
     f.end([], mut issues)
     if !issues.is_empty() {
         return .Err("${issues[0u64].path}: ${issues[0u64].message}")
@@ -508,6 +531,7 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
         has_sleep_groups: false
         sleep_groups: std.Cow.new(SleepGroups.empty())
         sleep_watch: SleepWatch.default()
+        softbodies: move softbodies
     }
     for i in 0u64..cell_owners.len() {
         if cell_owners.key_at(i) is .Some(id) && cell_owners.val_at_view(i) is .Some(owner) {
@@ -686,13 +710,15 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
         }
         let (fa, ia) = w.find_body(ev.a)
         if !fa { return .Err("Missing first contact body") }
-        let a_body = w.entries[ia].view().body.view()
+        let ea: view BodyEntry = w.entries[ia].view()
+        let a_body: view Body = ea.body.view()
         let sensor = if ev.b == GROUND_ID {
             a_body.sensor
         } else {
             let (fb, ib) = w.find_body(ev.b)
             if !fb { return .Err("Missing second contact body") }
-            a_body.sensor || w.entries[ib].view().body.view().sensor
+            let eb: view BodyEntry = w.entries[ib].view()
+            a_body.sensor || eb.body.view().sensor
         }
         let prev_bad = if i > 0u64 {
             !(cmp_pair_str(w.events[i - 1u64].a, w.events[i - 1u64].b, ev.a, ev.b) is .Less)
@@ -740,13 +766,15 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
         }
         let (fa, ia) = w.find_body(m.a)
         if !fa { return .Err("Missing first contact impulse body") }
-        let a_body = w.entries[ia].view().body.view()
+        let ea: view BodyEntry = w.entries[ia].view()
+        let a_body: view Body = ea.body.view()
         let (sensor, has_dynamic) = if m.b == GROUND_ID {
             (a_body.sensor, a_body.kind is .Dynamic)
         } else {
             let (fb, ib) = w.find_body(m.b)
             if !fb { return .Err("Missing second contact impulse body") }
-            let b_body = w.entries[ib].view().body.view()
+            let eb: view BodyEntry = w.entries[ib].view()
+            let b_body: view Body = eb.body.view()
             (a_body.sensor || b_body.sensor, (a_body.kind is .Dynamic) || (b_body.kind is .Dynamic))
         }
         let prev_bad = if i > 0u64 {

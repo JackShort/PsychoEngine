@@ -67,3 +67,69 @@ pub fn FluidsPresentation.advance(mut p: FluidsPresentation, mut k: pe_render.Ke
     let _ = k.submit(e) catch { why => return .Err("submit fluids: ${why}") }
     .Ok(())
 }
+
+/// Decodes and attaches a NanoVDB-class `SVT1` sparse volume into `FluidsPresentation`
+/// using an explicit core `@group(0)` plugin frame layout.
+pub fn FluidsPresentation.attach_svt1_with_layout(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    frame_bgl: pe_gpu_abi.BindGroupLayout,
+    svt_bytes: [u8],
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    if p.active.is_empty() {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, frame_bgl) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    p.active[0u64].attach_svt1(mut k.dev, svt_bytes, img_width, img_height, cfg)
+}
+
+/// Decodes and attaches a NanoVDB-class `SVT1` sparse volume into `FluidsPresentation`
+/// for real-time heterogeneous GPU multi-scatter volume shadows, Deep Opacity Maps,
+/// and Planck blackbody fire emission.
+pub fn FluidsPresentation.attach_svt1(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    svt_bytes: [u8],
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    p.attach_svt1_with_layout(mut k, painter.plugin_frame_layout(), svt_bytes, img_width, img_height, cfg)
+}
+
+/// Attaches a decoded `RuntimeSvtVolume` (from `SVT1` or `RuntimeSvtVolume.from_gas_region`).
+pub fn FluidsPresentation.attach_svt1_volume(
+    mut p: FluidsPresentation,
+    mut k: pe_render.Keeper,
+    painter: pe_render.Painter,
+    svt: RuntimeSvtVolume,
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    if p.active.is_empty() {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout()) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    p.active[0u64].attach_svt1_volume(mut k.dev, svt, img_width, img_height, cfg)
+}
+
+/// Retires any active heterogeneous `SVT1` sparse volume resources on `FluidsPresentation`.
+pub fn FluidsPresentation.clear_svt1(mut p: FluidsPresentation, mut k: pe_render.Keeper) {
+    if !p.active.is_empty() {
+        p.active[0u64].clear_svt1(mut k.dev)
+    }
+}
+
+/// Whether `FluidsPresentation` currently has an active heterogeneous `SVT1` volume bound.
+pub fn FluidsPresentation.has_heterogeneous(p: FluidsPresentation) -> bool {
+    !p.active.is_empty() && p.active[0u64].has_hetero_active && p.active[0u64].has_heterogeneous_gpu()
+}

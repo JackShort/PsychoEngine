@@ -247,3 +247,34 @@ test "a copy of a sorted map shares what neither side wrote" {
     assert first.len() == 2u64 && first.contains("a") && !first.contains("c")
     assert third.keys_view()[0u64] == "b" && third.keys_view()[1u64] == "c"
 }
+
+test "unique SortedMap inserts keep O(log N) allocations and never clone backing Vecs per insert" {
+    // Pre-build descending keys so popping yields ascending order with zero string clones in the measured loop.
+    let keys = Vec.with_capacity<str>(1024u64)
+    for k in 0u64..1024u64 {
+        let i = 1023u64 - k
+        let tag = if i < 10u64 { "k000${i}" } else if i < 100u64 { "k00${i}" } else if i < 1000u64 { "k0${i}" } else { "k${i}" }
+        keys.push(move tag)
+    }
+
+    let m = SortedMap.new<u64>()
+    let allocs0 = std.perf.heap_allocs()
+    let copies0 = std.perf.buffer_copies()
+    for i in 0u64..1024u64 {
+        let key = keys.pop() catch { _ => "" }
+        let _ = m.insert(move key, i)
+    }
+    let allocs = std.perf.heap_allocs() - allocs0
+    let copies = std.perf.buffer_copies() - copies0
+    assert m.len() == 1024u64
+    // Unique Cow<Vec<_>> grows geometrically (~11 Vec reallocs each for keys + vals); if Cow.is_unique()
+    // ever regressed to false, 1024 inserts would perform >= 2048 Vec clones and O(N^2) buffer copies.
+    assert allocs < 128u64
+    assert copies < 128u64
+
+    // Cloning a SortedMap must share both Cow buffers with zero buffer copies.
+    let c_before = std.perf.buffer_copies()
+    let shared = m.clone()
+    assert std.perf.buffer_copies() == c_before
+    assert m.shares(shared)
+}

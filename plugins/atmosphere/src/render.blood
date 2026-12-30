@@ -345,6 +345,8 @@ pub struct AtmosphereRenderInst {
 
     // Hillaire 2020 4-LUT GPU multi-scattering sky atmosphere
     pub hillaire_gpu: HillaireSkyGpu
+    pub use_hillaire_sky: bool
+    pub last_hillaire_frustum: HillaireFrustum
 
     // Cached physical sky solver (avoids rebuilding LUT/SH caches every frame)
     pub sky_solver: SkySolver
@@ -477,6 +479,7 @@ priv fn AtmosphereRenderInst.rebuild_storm_bind_groups(
     ])?
     inst.storm_compute_bg = inst.shape_bg
     inst.storm_render_bg = inst.resolve_bg
+    inst.hillaire_gpu.bind_outputs(mut device, inst.dome_view, inst.scene_copy_view, inst.depth_standin_view)?
 }
 
 pub fn AtmosphereRenderInst.ensure_dynamic_resources(
@@ -581,6 +584,9 @@ pub fn AtmosphereRenderInst.report_json(inst: AtmosphereRenderInst) -> std.json.
     m.put("skyUpdates", ju32(inst.last_sky_updates))
     m.put("hillaireMediumUpdates", ju32(inst.hillaire_gpu.medium_updates))
     m.put("hillaireViewUpdates", ju32(inst.hillaire_gpu.view_updates))
+    m.put("hillaireDomeUpdates", ju32(inst.hillaire_gpu.dome_updates))
+    m.put("hillaireResolvePasses", ju32(inst.hillaire_gpu.resolve_passes))
+    m.put("useHillaireSky", jbool(inst.use_hillaire_sky))
     m.build()
 }
 
@@ -807,6 +813,9 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
         ])?
         let clouds = CloudRenderState.create(mut device, false)?
         let hillaire_gpu = HillaireSkyGpu.create(mut device)?
+        hillaire_gpu.bind_outputs(mut device, dome_view, scene_copy_view, depth_standin_view)?
+        let sky_solver = SkySolver.new(.Standard)
+        sky_solver.use_hillaire = true
 
         AtmosphereRenderInst {
             scene_copy_extent: [w, h], scene_copy, scene_copy_view,
@@ -829,7 +838,8 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             noise_bg, shape_bg, light_bg, sky_bg, census_bg,
             survey_bg, integrate_bg, motion_bg, resolve_bg, draw_bg,
             storm_compute_bg: shape_bg, storm_render_bg: resolve_bg, clouds, hillaire_gpu,
-            sky_solver: SkySolver.new(.Standard), sky_lut_updates: 0u32,
+            use_hillaire_sky: true, last_hillaire_frustum: HillaireFrustum.default(),
+            sky_solver, sky_lut_updates: 0u32,
             active: false, noise_ready: false, needs_reset: true, last_tick: .None,
             passes_encoded: 0u64, last_sky_updates: 0u32,
         }
@@ -882,7 +892,14 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             inst.sky_solver = SkySolver.new(want_quality)
             inst.sky_lut_updates = 0u32
         }
-        let ill = inst.sky_solver.illuminate(env, sim.baseline_weather, frame.eye, frame.time_seconds, frame.offline)
+        inst.sky_solver.use_hillaire = inst.use_hillaire_sky
+        let hillaire_frustum = HillaireFrustum.from_frame_view(frame)
+        inst.last_hillaire_frustum = hillaire_frustum
+        let ill = if inst.use_hillaire_sky {
+            inst.sky_solver.illuminate_hillaire(env, sim.baseline_weather, frame.eye, frame.time_seconds, hillaire_frustum)
+        } else {
+            inst.sky_solver.illuminate(env, sim.baseline_weather, frame.eye, frame.time_seconds, frame.offline)
+        }
         let sh_ubo = pack_sky_diffuse_gpu(ill.sky_diffuse)
         let sh_bytes = std.pod.to_bytes<SkyDiffuseShGpu>(sh_ubo)
         device.queue_write_buffer(inst.sky_sh_buf, 0u32, sh_bytes.view_of()) catch {
@@ -894,9 +911,8 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         if inst.sky_solver.updates != inst.sky_lut_updates {
-            if inst.sky_solver.lookup is .Some(lk) {
-                let lut_bytes = lk.encode_rgba16f_bytes()
-                device.queue_write_texture(inst.sky_lut_tex, 0u32, 0u32, 0u32, lk.size[0u64], lk.size[1u64], lut_bytes.view_of()) catch {
+            if inst.sky_solver.encode_active_sky_lut_rgba16f() is .Some((lut_size, lut_bytes)) {
+                device.queue_write_texture(inst.sky_lut_tex, 0u32, 0u32, 0u32, lut_size[0u64], lut_size[1u64], lut_bytes.view_of()) catch {
                     e => fail pe_plugin.PluginError.GpuFailed { inner: e }
                 }
                 inst.sky_lut_updates = inst.sky_solver.updates
@@ -904,7 +920,8 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             }
         }
         let hillaire_atmo = PlanetAtmosphere.from_optics(env.optics ?? world.AtmosphereOptics.default())
-        inst.hillaire_gpu.prepare(mut device, hillaire_atmo, ill.source.sun, ill.source.altitude, HillaireFrustum.default(), frame.reset)?
+        inst.hillaire_gpu.prepare(mut device, hillaire_atmo, ill.source.sun, ill.source.altitude, hillaire_frustum, frame.reset)?
+        inst.hillaire_gpu.prepare_resolve(mut device, frame, inst.use_hillaire_sky, inst.use_hillaire_sky)?
         inst.clouds.prepare(mut device, env, sim.baseline_weather, frame)?
     }
 
@@ -947,11 +964,13 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 enc.dispatch_workgroups(64u32, 40u32, inst.cloud_atlas_slots)
                 enc.end_compute_pass()
 
-                enc.begin_compute_pass("pe-atmosphere.stormSky")
-                enc.set_compute_pipeline(inst.sky_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.sky_bg, no_dyn)
-                enc.dispatch_workgroups(16u32, 8u32, 1u32)
-                enc.end_compute_pass()
+                if !inst.use_hillaire_sky {
+                    enc.begin_compute_pass("pe-atmosphere.stormSky")
+                    enc.set_compute_pipeline(inst.sky_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.sky_bg, no_dyn)
+                    enc.dispatch_workgroups(16u32, 8u32, 1u32)
+                    enc.end_compute_pass()
+                }
 
                 let max_slots = if inst.cache_slots > inst.receiver_slots { inst.cache_slots } else { inst.receiver_slots }
                 let clamped_slots = if max_slots > 32u32 { max_slots } else { 32u32 }
@@ -963,6 +982,9 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 enc.end_compute_pass()
 
                 inst.passes_encoded += inst.hillaire_gpu.encode_pre_compute(mut enc)
+                if inst.use_hillaire_sky {
+                    inst.passes_encoded += inst.hillaire_gpu.encode_dome_bridge(mut enc)
+                }
                 inst.clouds.encode_pre_compute(mut enc)
                 inst.passes_encoded += 4u64
             }
@@ -981,6 +1003,10 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 enc.end_compute_pass()
 
                 inst.clouds.encode_raymarch(mut enc)
+
+                if inst.use_hillaire_sky {
+                    inst.passes_encoded += inst.hillaire_gpu.encode_sky_and_aerial(mut enc, ctx.color_view_id)
+                }
 
                 enc.begin_render_pass("pe-atmosphere.stormResolve", pe_gpu_abi.RenderPassDesc {
                     color_view: ctx.color_view_id

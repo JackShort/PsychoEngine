@@ -1,0 +1,321 @@
+/// Pure-Venom verification suite for W10-G6 End-to-End HDR10 / Rec.2020 Display Pipeline:
+/// 1. Exact white-point-preserving D65 gamut conversions (`Rec.709 <-> Display-P3 <-> Rec.2020 <-> ACEScg`)
+/// 2. SMPTE ST.2084 PQ OETF/EOTF round-trip accuracy (`max_abs_err < 1e-4` across `0.001..10,000 nits`)
+///    and ITU-R BT.2100 HLG OETF/EOTF round-trip accuracy
+/// 3. Wide-gamut Rec.2020 HDR display mapping (`Aces2Hdr`, `AgxHdr`, `KhronosPbrNeutralHdr`, `PassThroughScrgb`):
+///    - D65 white neutrality (`|R-G| < 1e-4`, `|G-B| < 1e-4`)
+///    - Exact `paper_white_nits` (`203 nits`) -> ST.2084 PQ code value (`~0.5807`)
+///    - Smooth `50.0` HDR sun roll-off to `<= peak_nits` without exceeding `1.0` PQ or producing NaN/Inf
+///    - Chromatic gamut compression preventing hue-twist & clipping on saturated neon/fire highlights
+/// 4. SDR-in-HDR UI overlay compositing: pure white UI at `alpha = 1` maps to exact `ui_paper_white_nits`
+///    PQ code value (`~0.5807` for 203 nits) while scene sun highlights reach `1000 nits` (`~0.7518` PQ)
+/// 5. HDR10 Mastering Display Metadata (`SEI MDCV 24B`, `SEI CLLI 4B`, `DXGI_HDR_METADATA_HDR10 28B`),
+///    GPU `std430` struct layout checks, WGSL shader integrity, and `Hdr10DisplayStage` render/compute
+///    lifecycle with retargeting & 0 leaked GPU leases.
+namespace pe_render
+
+priv fn hdr10_assert_finite3(v: pe_math.Vec3) needs { std.test.Asserts } {
+    assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+test "W10-G6: exact D65 gamut matrices round-trip and preserve white neutrality across Rec.709, P3, Rec.2020, ACEScg" {
+    let spaces: [HdrColorSpace; 4] = [.Rec709, .DisplayP3, .Rec2020, .AcesCg]
+    let d65_white = pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    let sample = pe_math.Vec3.new(0.42f32, 0.73f32, 0.19f32)
+
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            let a = spaces[i]
+            let b = spaces[j]
+            // 1. D65 white (1,1,1) maps to (1,1,1) to < 1e-5 with neutrality |R-G| < 1e-5, |G-B| < 1e-5
+            let w = hdr_convert_color_space(d65_white, a, b)
+            assert std.f32.abs(w.x - 1.0f32) < 1.0e-5f32
+            assert std.f32.abs(w.y - 1.0f32) < 1.0e-5f32
+            assert std.f32.abs(w.z - 1.0f32) < 1.0e-5f32
+            assert std.f32.abs(w.x - w.y) < 1.0e-5f32
+            assert std.f32.abs(w.y - w.z) < 1.0e-5f32
+
+            // 2. Round-trip A -> B -> A recovers sample to < 1e-5
+            let fwd = hdr_convert_color_space(sample, a, b)
+            let back = hdr_convert_color_space(fwd, b, a)
+            assert std.f32.abs(back.x - sample.x) < 1.0e-5f32
+            assert std.f32.abs(back.y - sample.y) < 1.0e-5f32
+            assert std.f32.abs(back.z - sample.z) < 1.0e-5f32
+        }
+    }
+
+    // Rec.709 primaries lie strictly inside Display-P3 and Rec.2020 (all positive components)
+    let r709 = pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let g709 = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let b709 = pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    for p in [r709, g709, b709] {
+        let p2020 = hdr_rec709_to_rec2020(p)
+        assert p2020.x >= 0.0f32 && p2020.y >= 0.0f32 && p2020.z >= 0.0f32
+        // Luminance Y is strictly preserved across gamut conversions
+        assert std.f32.abs(hdr_luma_rec2020(p2020) - hdr_luma_rec709(p)) < 1.0e-5f32
+    }
+}
+
+test "W10-G6: SMPTE ST.2084 PQ and ITU-R BT.2100 HLG OETF/EOTF round-trip accuracy across 0.001..10,000 nits" {
+    // Key SMPTE ST.2084 reference points
+    let pq_203 = pq_st2084_oetf(203.0f32)
+    let pq_1000 = pq_st2084_oetf(1000.0f32)
+    let pq_1600 = pq_st2084_oetf(1600.0f32)
+    let pq_4000 = pq_st2084_oetf(4000.0f32)
+    assert std.f32.abs(pq_203 - 0.580690f32) < 1.0e-4f32
+    assert std.f32.abs(pq_1000 - 0.751829f32) < 1.0e-4f32
+    assert std.f32.abs(pq_1600 - 0.803096f32) < 1.0e-4f32
+    assert std.f32.abs(pq_4000 - 0.902573f32) < 1.0e-4f32
+    assert pq_st2084_oetf(0.0f32) == 0.0f32
+    assert pq_st2084_oetf(10000.0f32) == 1.0f32
+    assert pq_st2084_eotf(0.0f32) == 0.0f32
+    assert std.f32.abs(pq_st2084_eotf(1.0f32) - 10000.0f32) < 1.0e-2f32
+
+    // Sweep 256 log-spaced luminances across 0.001..10,000 nits (7 orders of magnitude)
+    let max_pq_err = 0.0f32
+    let max_rel_nits_err = 0.0f32
+    let prev_pq = -1.0f32
+    for i in 0u32..256u32 {
+        let t = i.to_f32() / 255.0f32
+        let nits = 0.001f32 * std.f32.pow(1.0e7f32, t)
+        let pq = pq_st2084_oetf(nits)
+        assert pq > prev_pq && pq >= 0.0f32 && pq <= 1.0f32
+        prev_pq = pq
+        let rt_nits = pq_st2084_eotf(pq)
+        let pq2 = pq_st2084_oetf(rt_nits)
+        let pq_err = std.f32.abs(pq2 - pq)
+        let rel_err = std.f32.abs(rt_nits - nits) / nits
+        if pq_err > max_pq_err { max_pq_err = pq_err }
+        if rel_err > max_rel_nits_err { max_rel_nits_err = rel_err }
+    }
+    assert max_pq_err < 1.0e-4f32
+    assert max_rel_nits_err < 1.0e-4f32
+
+    // ITU-R BT.2100 HLG OETF <-> Inverse OETF and full display OOTF round-trip
+    let max_hlg_err = 0.0f32
+    for i in 0u32..201u32 {
+        let e = i.to_f32() / 200.0f32
+        let rt = hlg_bt2100_inv_oetf(hlg_bt2100_oetf(e))
+        let err = std.f32.abs(rt - e)
+        if err > max_hlg_err { max_hlg_err = err }
+    }
+    assert max_hlg_err < 1.0e-5f32
+
+    let sample_nits = pe_math.Vec3.new(203.0f32, 410.0f32, 95.0f32)
+    let hlg_sig = hlg_bt2100_encode_nits_rgb(sample_nits, 1000.0f32, 1.2f32)
+    let dec_nits = hlg_bt2100_eotf_nits_rgb(hlg_sig, 1000.0f32, 1.2f32)
+    assert std.f32.abs(dec_nits.x - sample_nits.x) < 0.05f32
+    assert std.f32.abs(dec_nits.y - sample_nits.y) < 0.05f32
+    assert std.f32.abs(dec_nits.z - sample_nits.z) < 0.05f32
+
+    // RGB10A2Unorm bit packing round-trip (< 0.5 / 1023 quantization step)
+    let packed = pack_rgb10a2_unorm(pe_math.Vec4.new(pq_203, pq_1000, pq_4000, 1.0f32))
+    let unpacked = unpack_rgb10a2_unorm(packed)
+    assert std.f32.abs(unpacked.x - pq_203) < 0.001f32
+    assert std.f32.abs(unpacked.y - pq_1000) < 0.001f32
+    assert std.f32.abs(unpacked.z - pq_4000) < 0.001f32
+    assert unpacked.w == 1.0f32
+}
+
+test "W10-G6: Rec.709 -> Rec.2020 -> PQ preserves D65 white neutrality, maps 203-nit paper white, and rolls off 50.0 HDR sun cleanly" {
+    let modes: [HdrTonemapMode; 4] = [.Aces2Hdr, .AgxHdr, .KhronosPbrNeutralHdr, .PassThroughScrgb]
+    let peaks: [f32; 3] = [1000.0f32, 1600.0f32, 4000.0f32]
+    let no_ui = pe_math.Vec4.zero()
+
+    for pi in 0u64..3u64 {
+        let peak_nits = peaks[pi]
+        let peak_pq = pq_st2084_oetf(peak_nits)
+        for mi in 0u64..4u64 {
+            let mode = modes[mi]
+            let cfg = Hdr10DisplayConfig {
+                input_space: .Rec709
+                tonemap_mode: mode
+                output_encoding: .Hdr10PqRec2020
+                peak_nits
+                paper_white_nits: 203.0f32
+                min_nits: 0.001f32
+                ui_paper_white_nits: 203.0f32
+            }
+
+            // 1. D65 white neutrality across mid-gray, paper white, and 50.0 HDR sun
+            for y in [0.18f32, 1.0f32, 8.0f32, 50.0f32] {
+                let pq = hdr_display_map_pixel(pe_math.Vec3.new(y, y, y), no_ui, cfg)
+                hdr10_assert_finite3(pe_math.Vec3.new(pq.x, pq.y, pq.z))
+                assert std.f32.abs(pq.x - pq.y) < 1.0e-4f32
+                assert std.f32.abs(pq.y - pq.z) < 1.0e-4f32
+                assert pq.x >= 0.0f32 && pq.x <= 1.0f32
+                assert pq.x <= peak_pq + 1.0e-4f32
+            }
+
+            // 2. Smooth 50.0 HDR sun roll-off <= peak_nits without exceeding 1.0 PQ or NaN/Inf
+            let sun_pq = hdr_display_map_pixel(pe_math.Vec3.new(50.0f32, 50.0f32, 50.0f32), no_ui, cfg)
+            let sun_nits = pq_st2084_eotf(sun_pq.x)
+            assert sun_nits <= peak_nits + 0.5f32
+            assert sun_nits > 203.0f32 * 2.0f32 // uses real HDR headroom well above SDR paper white!
+            assert sun_pq.x < 1.0f32
+
+            // 3. Saturated neon/fire highlights stay finite, non-negative, <= peak_nits, and desaturate smoothly
+            let neon_red = hdr_display_map_pixel(pe_math.Vec3.new(25.0f32, 0.2f32, 0.1f32), no_ui, cfg)
+            let neon_blue = hdr_display_map_pixel(pe_math.Vec3.new(0.1f32, 0.3f32, 25.0f32), no_ui, cfg)
+            let fire = hdr_display_map_pixel(pe_math.Vec3.new(35.0f32, 7.0f32, 0.2f32), no_ui, cfg)
+            for c in [neon_red, neon_blue, fire] {
+                hdr10_assert_finite3(pe_math.Vec3.new(c.x, c.y, c.z))
+                assert c.x >= 0.0f32 && c.y >= 0.0f32 && c.z >= 0.0f32
+                assert c.x <= peak_pq + 1.0e-4f32 && c.y <= peak_pq + 1.0e-4f32 && c.z <= peak_pq + 1.0e-4f32
+            }
+            // Hue ordering strictly preserved: red stays red-dominant, blue stays blue-dominant, fire R > G > B
+            assert neon_red.x > neon_red.y && neon_red.x > neon_red.z
+            assert neon_blue.z > neon_blue.x && neon_blue.z > neon_blue.y
+            assert fire.x >= fire.y && fire.y >= fire.z
+        }
+    }
+
+    // Exact 203-nit paper white -> ST.2084 code value ~0.5807 in Khronos PBR Neutral HDR and PassThroughScrgb
+    let expected_203_pq = pq_st2084_oetf(203.0f32)
+    for exact_mode in [HdrTonemapMode.KhronosPbrNeutralHdr, HdrTonemapMode.PassThroughScrgb] {
+        let cfg = Hdr10DisplayConfig {
+            input_space: .Rec709
+            tonemap_mode: exact_mode
+            output_encoding: .Hdr10PqRec2020
+            peak_nits: 1000.0f32
+            paper_white_nits: 203.0f32
+            min_nits: 0.001f32
+        }
+        let pw = hdr_display_map_pixel(pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32), no_ui, cfg)
+        assert std.f32.abs(pw.x - expected_203_pq) < 1.0e-4f32
+        assert std.f32.abs(pw.x - 0.5807f32) < 1.0e-3f32
+        assert std.f32.abs(pw.x - pw.y) < 1.0e-4f32
+        assert std.f32.abs(pw.y - pw.z) < 1.0e-4f32
+    }
+}
+
+test "W10-G6: SDR-in-HDR UI compositing maps pure white UI to ui_paper_white_nits (~0.5807 PQ) while sun hits 1000 nits (~0.7518 PQ)" {
+    let cfg = Hdr10DisplayConfig {
+        input_space: .Rec709
+        tonemap_mode: .PassThroughScrgb
+        output_encoding: .Hdr10PqRec2020
+        peak_nits: 1000.0f32
+        paper_white_nits: 203.0f32
+        min_nits: 0.001f32
+        ui_paper_white_nits: 203.0f32
+        has_ui_overlay: true
+        ui_is_srgb: true
+        ui_premultiplied: false
+    }
+    let sun_scene = pe_math.Vec3.new(50.0f32, 50.0f32, 50.0f32)
+    let expected_ui_pq = pq_st2084_oetf(203.0f32)
+    let expected_sun_pq = pq_st2084_oetf(1000.0f32)
+
+    // 1. Alpha = 0: pure scene sun highlight reaches full 1000 nits (~0.7518 PQ)
+    let px_scene = hdr_display_map_pixel(sun_scene, pe_math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 0.0f32), cfg)
+    assert std.f32.abs(px_scene.x - expected_sun_pq) < 1.0e-4f32
+    assert std.f32.abs(px_scene.x - 0.7518f32) < 1.0e-3f32
+
+    // 2. Alpha = 1: pure white SDR UI maps strictly to 203 nits (~0.5807 PQ) — NEVER blows out to 1000 nits!
+    let px_ui = hdr_display_map_pixel(sun_scene, pe_math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), cfg)
+    assert std.f32.abs(px_ui.x - expected_ui_pq) < 1.0e-4f32
+    assert std.f32.abs(px_ui.x - 0.5807f32) < 1.0e-3f32
+    assert std.f32.abs(px_ui.x - px_ui.y) < 1.0e-4f32 && std.f32.abs(px_ui.y - px_ui.z) < 1.0e-4f32
+    assert pq_st2084_eotf(px_ui.x) < 204.0f32 && pq_st2084_eotf(px_ui.x) > 202.0f32
+
+    // 3. Alpha = 0.5: linear optical blend in Rec.2020 nits = 0.5 * 1000 + 0.5 * 203 = 601.5 nits!
+    let px_mid = hdr_display_map_pixel(sun_scene, pe_math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 0.5f32), cfg)
+    let mid_nits = pq_st2084_eotf(px_mid.x)
+    assert std.f32.abs(mid_nits - 601.5f32) < 0.2f32
+
+    // 4. Custom HUD brightness (e.g. 120 nits dim HUD) scales cleanly without touching scene highlights
+    let cfg_dim = Hdr10DisplayConfig { ui_paper_white_nits: 120.0f32, ..cfg }
+    let px_dim_ui = hdr_display_map_pixel(sun_scene, pe_math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), cfg_dim)
+    assert std.f32.abs(pq_st2084_eotf(px_dim_ui.x) - 120.0f32) < 0.2f32
+}
+
+test "W10-G6: HDR10 metadata packets, std430 struct sizes, and Hdr10DisplayStage GPU lifecycle with 0 leaked leases" {
+    // Performance guardrail: all Copy structs strictly < 104 bytes; GPU std430 sizes exact
+    assert std.mem.size_of<Hdr10DisplayConfig>() < 104u64
+    assert std.mem.size_of<Hdr10DisplayStats>() < 104u64
+    assert std.GpuLayout.gpu_size<Hdr10Metadata>() == 48u64
+    assert std.GpuLayout.gpu_size<Hdr10DisplayParamsGpu>() == 64u64
+
+    // SEI MDCV (24B big-endian), SEI CLLI (4B big-endian), and DXGI HDR10 (28B little-endian) verification
+    let m1000 = Hdr10Metadata.rec2020_1000_nit()
+    let mdcv = m1000.pack_sei_mdcv_24b()
+    let clli = m1000.pack_sei_clli_4b()
+    let dxgi = m1000.pack_dxgi_hdr10_28b()
+    assert mdcv.len() == 24u64 && clli.len() == 4u64 && dxgi.len() == 28u64
+    // HEVC MDCV starts with Rec.2020 Green x = 8500 (0x2134 BE)
+    assert mdcv[0u64] == 0x21u8 && mdcv[1u64] == 0x34u8
+    // CLLI MaxCLL = 1000 (0x03E8 BE), MaxFALL = 400 (0x0190 BE)
+    assert clli[0u64] == 0x03u8 && clli[1u64] == 0xe8u8
+    assert clli[2u64] == 0x01u8 && clli[3u64] == 0x90u8
+    // DXGI starts with Rec.2020 Red x = 35400 (0x8A48 LE -> 0x48, 0x8A)
+    assert dxgi[0u64] == 0x48u8 && dxgi[1u64] == 0x8au8
+
+    // WGSL shader generation sanity
+    let r_wgsl = hdr10_display_render_wgsl()
+    let c_wgsl = hdr10_display_compute_wgsl()
+    let p_wgsl = hdr10_display_pack_compute_wgsl()
+    assert r_wgsl.contains("fn fs_hdr10_present(") && r_wgsl.contains("fn pq_st2084_oetf_1(")
+    assert c_wgsl.contains("fn cs_hdr10_encode(") && c_wgsl.contains("texture_storage_2d<rgba16float, write>")
+    assert p_wgsl.contains("fn cs_hdr10_encode_buffer(")
+
+    // Full Hdr10DisplayStage GPU command stream lifecycle: HDR10 PQ RGB10A2 + scRGB RGBA16F + compute + UI + retarget + 0 leaks!
+    let k = Keeper.new(128u32, 72u32, 128u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+
+    let (scene_img, scene_view) = k.seen(.Rest, "scene_hdr", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_2D)?
+    let (ui_img, ui_view) = k.seen(.Rest, "ui_sdr", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA8UNORM
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_2D)?
+    let (pq_img, pq_view) = k.seen(.Rest, "out_pq_10bit", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGB10A2UNORM
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC
+    }, pe_gpu_abi.VIEW_2D)?
+    let (edr_img, edr_view) = k.seen(.Rest, "out_edr_fp16", pe_gpu_abi.ImageDesc {
+        width: 128u32, height: 72u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC
+    }, pe_gpu_abi.VIEW_2D)?
+
+    let stage = Hdr10DisplayStage.create(mut k, Hdr10DisplayConfig.hdr10_1000_nit(), pe_gpu_abi.FMT_RGB10A2UNORM)?
+    assert stage.stats().output_format == pe_gpu_abi.FMT_RGB10A2UNORM
+    assert stage.stats().surface_space == SURFACE_SPACE_HDR10_PQ_REC2020
+
+    // Pass 1: HDR10 PQ Rec.2020 render pass -> RGB10A2Unorm (no UI overlay)
+    let e1 = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_render(mut k, mut e1, scene_view, .None, pq_view, 128u32, 72u32)?
+    let f1 = k.submit(e1)?
+    assert k.dev.complete_fence(f1)
+    assert stage.stats().frames_encoded == 1u64 && !stage.stats().uses_ui_overlay
+
+    // Pass 2: HDR10 PQ Rec.2020 render pass WITH SDR UI overlay composited at 203 nits
+    let e2 = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_render(mut k, mut e2, scene_view, .Some(ui_view), pq_view, 128u32, 72u32)?
+    let f2 = k.submit(e2)?
+    assert k.dev.complete_fence(f2)
+    assert stage.stats().frames_encoded == 2u64 && stage.stats().uses_ui_overlay
+
+    // Pass 3: Retarget to macOS XDR 1600-nit EDR (`RGBA16Float`) + compute pass!
+    stage.update_config(Hdr10DisplayConfig.macos_xdr_1600_nit(), .Some(Hdr10Metadata.rec2020_xdr_1600_nit()))
+    stage.retarget(mut k, pe_gpu_abi.FMT_RGBA16FLOAT)?
+    let e3 = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_render(mut k, mut e3, scene_view, .Some(ui_view), edr_view, 128u32, 72u32)?
+    stage.encode_compute(mut k, mut e3, scene_view, .Some(ui_view), edr_view, 128u32, 72u32)?
+    let f3 = k.submit(e3)?
+    assert k.dev.complete_fence(f3)
+    assert stage.stats().frames_encoded == 4u64
+    assert stage.stats().surface_space == SURFACE_SPACE_EDR_EXTENDED_LINEAR
+    assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) is .Some(_)
+
+    // Full teardown -> 0 leaked GPU leases (and idempotent give_back)!
+    stage.give_back(mut k)
+    stage.give_back(mut k)
+    k.release(.Rest, scene_img); k.release(.Rest, ui_img); k.release(.Rest, pq_img); k.release(.Rest, edr_img)
+    k.let_go([scene_view.lease, ui_view.lease, pq_view.lease, edr_view.lease])
+    let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_done)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}

@@ -38,6 +38,11 @@ priv fn LiveSurfaces.rebase(mut m: LiveSurfaces, origin: pe_math.Vec3) {
     for i in 0u64..m.fabric.len() {
         if !m.fabric[i].active { continue }
         m.fabric[i].surface.sim.shift(by)
+        if m.fabric[i].anchored {
+            m.fabric[i].pivot = m.fabric[i].pivot.add(by)
+            m.fabric[i].reach.pins = m.fabric[i].reach.pins.add(by)
+            m.fabric[i].pose_revision += 1u64
+        }
         m.fabric[i].stand_in.shift(by)
         m.fabric[i].prior = shift.mul_mat4(m.fabric[i].prior)
     }
@@ -80,23 +85,39 @@ fn wrapped_surface(sim: XpbdClothSim, wrap: ClothWrap, root: pe_math.Mat4, mut o
 priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.Nearby, living: pe_render.LivingModels,
     root: pe_math.Mat4, clock: PresentationTime, dt: f32, gust: pe_math.Vec3, reset: bool) {
     e.surface.sim.params.wind = e.wind.add(gust)
-    let local = [c.transform(root) for c in e.local]
+    // Recycle the older collider bank. set_colliders rotates the current
+    // bank into its place after all shapes have been posed.
+    let local = std.mem.replace(mut e.surface.sim.colliders_before,Vec.new<ClothCollider>())
+    local.clear()
+    // Keep invalid placeholders fixed in world space. A rotation could
+    // otherwise sweep a distant slot straight through the garment.
+    let placed = if e.proxy_failure { e.local.len()-e.replacements } else { e.local.len() }
+    for i in 0u64..placed { local.push(e.local[i].transform(root)) }
+    for i in placed..e.local.len() { local.push(collider_nowhere()) }
     for limb in e.limbs {
         let s = limb.shape
         let bone = living.motion_attachment(limb.root,limb.part,s.skin,s.joint)
         let col = if bone is .Some(transform) {
             s.at(transform)
-        } else if e.active && local.len() < e.surface.sim.colliders.len() {
+        } else if !e.anchored && e.active && local.len() < e.surface.sim.colliders.len() {
             e.surface.sim.colliders[local.len()]
         } else { collider_nowhere() }
         local.push(col)
     }
-    e.surface.sim.set_colliders(move local, reset)
-    let near = gather_around_view(a.physics, index, .Some(a.terrain), clock.tick, e.owners, root, e.reach, e.surface.sim.around)
-    e.surface.sim.around.follow(move near, reset)
+    let changed = reset || e.reset_contacts
+    e.reset_contacts = false
+    e.surface.sim.set_colliders(move local, changed)
+    // Anchored reach already follows the posed waist in world space.
+    let placement = if e.anchored { pe_math.Mat4.identity() } else { root }
+    let keep = if e.proxy_failure { e.owners.len()-e.replacements } else { e.owners.len() }
+    let near = gather_around_view(a.physics,index,.Some(a.terrain),clock.tick,e.owners.view_of()[0u64..keep],placement,e.reach,e.surface.sim.around)
+    e.surface.sim.around.follow(move near, changed)
     if e.computed {
         e.gpu_time = e.surface.sim.time
-        if reset {
+        if e.anchored {
+            e.stand_in.follow_cage(root,e.surface.sim.pin_targets)
+            e.surface.sim.time = if reset { 0.0f32 } else { e.surface.sim.time+dt }
+        } else if reset {
             e.stand_in.reset(root)
             e.surface.sim.time = 0.0f32
         } else {
@@ -105,13 +126,16 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.N
         }
     } else if reset {
         if clock.film { e.surface.sim.mend([]) }
-        e.surface.sim.reset(root)
+        if e.anchored { e.surface.sim.reset_anchors() } else { e.surface.sim.reset(root) }
         if clock.film { e.surface.sim.time = clock.seconds_in_level }
     } else {
-        e.surface.sim.set_root_transform(root)
+        if !e.anchored { e.surface.sim.set_root_transform(root) }
         e.surface.sim.step(dt)
     }
-    if !clock.film && !e.computed { e.stand_in.follow(root, e.surface.sim.positions) }
+    if !clock.film && !e.computed {
+        if e.anchored { e.stand_in.follow_cage(root,e.surface.sim.positions) }
+        else { e.stand_in.follow(root,e.surface.sim.positions) }
+    }
     e.prior = root
     e.active = true
 }
@@ -119,7 +143,7 @@ priv fn FabricMotion.update(mut e: FabricMotion, a: world.Arcade, index: world.N
 /// One solver owns its cloth, contact history and displacement bank.
 /// Poses and surroundings remain immutable until the scoped work joins.
 /// A single garment still solves in its original order on a single thread.
-priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [ClothWrap], a: world.Arcade, nearby: world.Nearby,
+priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [ClothWrap], anchors: [AnchorPattern], a: world.Arcade, nearby: world.Nearby,
     living: pe_render.LivingModels, clock: PresentationTime, dt: f32, gust: pe_math.Vec3, reset: bool) {
     pe_codec.PreparePool.par_chunks_mut<FabricMotion>(mut rows, 1u64, |_: u64, mut set: [FabricMotion]| {
         for i in 0u64..set.len() {
@@ -132,8 +156,27 @@ priv fn prepare_fabric(mut rows: [FabricMotion], wraps: [ClothWrap], a: world.Ar
             let first = reset || device != set[i].computed || !set[i].active || (clock.step is .None && clock.cut && jump > 1.5f32)
             set[i].computed = device
             set[i].restart = first
-            set[i].update(a, nearby, living, root, clock, dt, gust, first)
+            if set[i].anchored_wrap is .Some(slot) {
+                let .Some(pose) = living.motion_pose(set[i].index) else {
+                    set[i].active = false
+                    continue
+                }
+                if !set[i].dress(anchors[slot],pose,root,dt <= 0.0f32 && !clock.film) {
+                    set[i].invalid_anchor = true
+                    set[i].active = false
+                    continue
+                }
+                set[i].invalid_anchor = false
+                set[i].pose_colliders(anchors[slot],pose,a.physics)
+            }
+            let restart = set[i].restart
+            set[i].update(a, nearby, living, root, clock, dt, gust, restart)
+            if clock.advance && restart && set[i].anchored { set[i].pending_cut = true }
             if clock.advance || device { continue }
+            if set[i].anchored_wrap is .Some(slot) {
+                set[i].wrap_anchors(wraps[slot])
+                continue
+            }
             let samples = std.mem.replace(mut set[i].samples, Vec.new<[f32;4]>())
             let fine = std.mem.replace(mut set[i].fine_samples, Vec.new<[f32;4]>())
             wrapped_surface(set[i].surface.sim, set[i].surface.wrap, root, mut samples, wraps, set[i].detail_slot, mut fine)
@@ -169,7 +212,7 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
         if m.frame == 0xffffffffu32 { m.frame = 1u32 } else { m.frame += 1u32 }
     }
     let nearby = fabric_candidates(a.physics, !m.fabric.is_empty())
-    prepare_fabric(mut m.fabric.slice_mut(0u64, m.fabric.len()), m.wraps, a, nearby, living, clock, dt, gust, reset)
+    prepare_fabric(mut m.fabric.slice_mut(0u64,m.fabric.len()),m.wraps,m.anchors,a,nearby,living,clock,dt,gust,reset)
     // Vertex banks and commands belong to the render owner. Publish the
     // completed displacements in discovery order, including retirements.
     for i in 0u64..m.fabric.len() {
@@ -187,10 +230,12 @@ pub fn LiveSurfaces.present(mut m: LiveSurfaces, mut living: pe_render.LivingMod
         }
         m.active_cloth += 1u64
         if clock.advance { continue }
-        let cut = m.fabric[i].restart || clock.cut
+        let cut = m.fabric[i].restart || clock.cut || m.fabric[i].pending_cut
+        m.fabric[i].pending_cut = false
         if m.fabric[i].computed {
+            let span = if m.fabric[i].anchored_wrap is .Some(slot) { m.wraps[slot].len() } else { m.fabric[i].surface.wrap.len() }
             m.fabric[i].coarse_word = living.gpu_motion(mut k,index,m.frame,m.bindings[index].first,
-                m.fabric[i].surface.wrap.len().to_u32(),cut)?
+                span.to_u32(),cut)?
             if m.fabric[i].fine is .Some(fine) && m.fabric[i].detail_slot is .Some(slot) {
                 m.fabric[i].detail_word = living.gpu_motion(mut k,fine,m.frame,m.fabric[i].detail_base,
                     m.wraps[slot].len().to_u32(),cut)?
@@ -241,15 +286,40 @@ pub fn LiveSurfaces.write_report(m: LiveSurfaces, mut w: std.json.Writer) {
     let limbs = 0u64
     let vertices = 0u64
     let fine = 0u64
+    let active_anchored = 0u64
+    let replacements = 0u64
+    let controls = 0u64
     for c in m.fabric {
         limbs += c.limbs.len()
         tears += c.surface.sim.torn_edge_count()
         vertices += c.surface.unique.len()
+        if c.anchored_wrap is .Some(slot) {
+            vertices += m.wraps[slot].len()
+            if c.active {
+                active_anchored += 1u64
+                if !c.proxy_failure { replacements += c.replacements }
+                controls += c.controls.len()
+            }
+        }
         if c.detail_slot is .Some(slot) { fine += m.wraps[slot].len() }
     }
     for g in m.grooms { if g.active { vertices += m.ties[g.ties].bindings.len() } }
     w.begin_object()
     w.field_u64("activeCloth", m.active_cloth)
+    if !m.anchors.is_empty() || !m.anchor_issues.is_empty() {
+        w.field_u64("anchoredPatterns",m.anchors.len())
+        w.field_u64("activeAnchored",active_anchored)
+        w.field_u64("activeControls",controls)
+        w.field_u64("activeBodyReplacements",replacements)
+        w.key("anchorIssues")
+        w.begin_array()
+        for issue in m.anchor_issues { w.str(issue) }
+        for c in m.fabric {
+            if c.invalid_anchor { w.str("${c.owner}: invalid skin, body fit or non-unit anchored cloth placement") }
+            if c.active && c.proxy_failure { w.str("${c.owner}: unavailable fitted collider, retained world contacts") }
+        }
+        w.end_array()
+    }
     w.field_u64("gpuCloth", m.device.active)
     w.field_u64("gpuAttachments", m.device.attachments)
     w.field_u64("gpuDispatches", m.device.dispatches)

@@ -1,0 +1,682 @@
+/// Real Apple Silicon Metal 2560x1440 GPU Timestamp Profiler & Visual Parity Suite
+/// for Forward Rendering (`"sky and forward"`), Volumetric Clouds, Fog Grid, and Storm.
+namespace pe.ffi.wgpu
+
+priv struct GpuPassTiming {
+    label: str
+    part: u32
+    ms: f64
+}
+
+priv struct GpuFrameTimings {
+    whole_ms: f64
+    passes: Vec<GpuPassTiming>
+}
+
+priv fn fwd_read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn fwd_drain_timings(ctx: u64) -> Vec<GpuFrameTimings> needs { WgpuRaw } {
+    let out = Vec.new<GpuFrameTimings>()
+    let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 30000u32)
+    let scratch = Vec.filled<u8>(65536u64, 0u8)
+    let got = WgpuRaw.take_readback(ctx, 0xffff_ff01u32, mut scratch.items.slice_mut(0u64, 65536u64))
+    if got <= 0i64 { return out }
+    let total = got.to_u64()
+    let off = 0u64
+    while off + 16u64 <= total {
+        let valid = read_u32_le(scratch.view_of(), off + 4u64)
+        let count = read_u32_le(scratch.view_of(), off + 8u64)
+        let extra = read_u32_le(scratch.view_of(), off + 12u64)
+        off += 16u64
+        let whole_ms = 0.0f64
+        if valid != 0u32 && extra == 16u32 && off + 16u64 <= total {
+            let s = fwd_read_u64_le(scratch.view_of(), off)
+            let e = fwd_read_u64_le(scratch.view_of(), off + 8u64)
+            if e >= s { whole_ms = (e - s).to_f64() * 1.0e-6f64 }
+        }
+        off += extra.to_u64()
+        let passes = Vec.new<GpuPassTiming>()
+        for _ in 0u32..count {
+            if off + 28u64 > total { break }
+            let part = read_u32_le(scratch.view_of(), off)
+            let start = fwd_read_u64_le(scratch.view_of(), off + 8u64)
+            let end = fwd_read_u64_le(scratch.view_of(), off + 16u64)
+            let sz = read_u32_le(scratch.view_of(), off + 24u64).to_u64()
+            off += 28u64
+            if off + sz > total { break }
+            let label = std.text.from_utf8_lossy(scratch.view_of()[off..off + sz])
+            off += sz
+            let ms = if end >= start { (end - start).to_f64() * 1.0e-6f64 } else { 0.0f64 }
+            passes.push(GpuPassTiming { label, part, ms })
+        }
+        out.push(GpuFrameTimings { whole_ms, passes: move passes })
+    }
+    out
+}
+
+priv fn fwd_pass_ms(frame: GpuFrameTimings, wanted: str) -> f64 {
+    let sum = 0.0f64
+    for i in 0u64..frame.passes.len() {
+        if frame.passes[i].label == wanted { sum += frame.passes[i].ms }
+    }
+    sum
+}
+
+priv fn fwd_prefix_ms(frame: GpuFrameTimings, prefix: str) -> f64 {
+    let sum = 0.0f64
+    for i in 0u64..frame.passes.len() {
+        if frame.passes[i].label.starts_with(prefix) { sum += frame.passes[i].ms }
+    }
+    sum
+}
+
+priv fn fwd_fmt_ms(v: f64) -> str {
+    let hundredths = (v * 100.0f64 + 0.5f64).to_u64()
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fwd_make_checkered_tex(slot: u32, r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8, rough_u8: u8, metal_u8: u8) -> pe_render.Texture {
+    let edge = 256u32
+    let color = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    let response = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let hi = (((x / 16u32) + (y / 16u32)) & 1u32) == 0u32
+            if hi {
+                color.push(r0); color.push(g0); color.push(b0); color.push(255u8)
+            } else {
+                color.push(r1); color.push(g1); color.push(b1); color.push(255u8)
+            }
+            // Normal perturbation + roughness + metallic
+            let nx = (128i32 + (((x % 16u32).to_i32() - 8i32) * 3i32)).to_u8()
+            let ny = (128i32 + (((y % 16u32).to_i32() - 8i32) * 3i32)).to_u8()
+            response.push(nx); response.push(ny); response.push(rough_u8); response.push(metal_u8)
+        }
+    }
+    let tile = art.MaterialTile { slot, edge, flags: 0u32, color: move color, response: move response }
+    let packet = art.prepare_material_from_tile(tile, .Rgba8, edge)
+    let layer = art.MaterialLayer.default_slot(slot, "fwd_tex_${slot}", 0u32)
+    pe_render.Texture { layer, shared: false, packet: move packet, pending: false, finer: .None, mean: pe_math.vec3(0.5f32, 0.5f32, 0.5f32) }
+}
+
+priv fn fwd_build_scene(
+    width: u32,
+    height: u32,
+    sun_dir: pe_math.Vec3,
+    sun_power: f32,
+    num_lamps: u32,
+    with_coats: bool,
+    with_clouds: bool,
+    with_fog: bool,
+    traces: bool,
+    bounce: u32,
+    soft_shadows: bool,
+    overdraw_layers: u32,
+) -> pe_render.Picture fails { art.ArtError } {
+    let ground_mesh = art.Mesh.new()
+    // Built-in ground kind 1 (`MAT_GROUND`) + rock outcrops covering large area
+    ground_mesh.cuboid(pe_math.Vec3.new(0.0f32, -0.5f32, 0.0f32), pe_math.Vec3.new(240.0f32, 1.0f32, 240.0f32), art.surface_mat(0x6c8054u32, art.MAT_GROUND))
+    let scenery = art.Geometry.new()
+    scenery.add(ground_mesh, 1000u32, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    // Add stone walls & pillars as scenery too
+    for k in 0u32..8u32 {
+        let wall = art.Mesh.new()
+        let x = -28.0f32 + k.to_f32() * 8.0f32
+        wall.cuboid(pe_math.Vec3.new(x, 3.0f32, -18.0f32), pe_math.Vec3.new(3.2f32, 6.0f32, 1.5f32), art.surface_mat(0x88847cu32, art.MAT_ROCK))
+        scenery.add(wall, 1010u32 + k, 0u32, art.SCENE_FIXED | art.SCENE_CAST, 0u32)
+    }
+
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let sphere_mesh = art.build_primitive(art.VisualSpec.new("sphere", [1.0f32, 1.0f32, 1.0f32]))?
+    let cyl_mesh = art.build_primitive(art.VisualSpec.new("cylinder", [1.0f32, 1.0f32, 1.0f32]))?
+    let models = pe_render.Models.none()
+    models.meshes.push(move box_mesh)
+    models.meshes.push(move sphere_mesh)
+    models.meshes.push(move cyl_mesh)
+
+    let coat_sh = world.Shading.default()
+    coat_sh.coat = .Some(world.CoatSlab { weight: 0.85f32, roughness: 0.08f32, ior: 1.5f32, normal_scale: .Some(1.0f32), tint: .Some([1.0f32, 0.96f32, 0.92f32]) })
+
+    let still = Vec.new<art.BoxProxy>()
+    let tag = 2000u32
+    // Place `overdraw_layers` depth rows of dense overlapping opaque geometry filling the viewport!
+    for layer in 0u32..overdraw_layers {
+        let z = 6.0f32 - layer.to_f32() * 5.0f32
+        for col in 0u32..9u32 {
+            let x = -16.0f32 + col.to_f32() * 4.0f32 + (if (layer & 1u32) == 1u32 { 1.2f32 } else { 0.0f32 })
+            let h = 2.6f32 + ((col + layer) % 3u32).to_f32() * 1.1f32
+            let w = 2.6f32 + (col % 2u32).to_f32() * 0.8f32
+            let mesh_idx = (col + layer) % 3u32
+            let is_coat = with_coats && ((col + layer) % 3u32 == 0u32)
+            let is_metal = (col % 4u32) == 1u32
+            let rough = if is_metal { 0.14f32 } else if (col % 3u32) == 0u32 { 0.22f32 } else { 0.62f32 }
+            let look = pe_render.Look {
+                color: pe_math.vec3(
+                    0.35f32 + ((col * 37u32 + layer * 19u32) % 60u32).to_f32() * 0.01f32,
+                    0.32f32 + ((col * 23u32 + layer * 41u32) % 60u32).to_f32() * 0.01f32,
+                    0.30f32 + ((col * 53u32 + layer * 13u32) % 60u32).to_f32() * 0.01f32,
+                )
+                roughness: rough
+                metallic: if is_metal { 0.9f32 } else { 0.0f32 }
+                texture: 2u32 + (col % 3u32)
+                shading: if is_coat { coat_sh.packed() << 8u32 } else { 0u32 }
+                slab: if is_coat { .Some(coat_sh.pack_slab()) } else { .None }
+            }
+            let scale = pe_math.vec3(w, h, 2.2f32)
+            let pos = pe_math.vec3(x, h * 0.5f32, z)
+            models.placed.push(pe_render.Placed {
+                mesh: mesh_idx, tag, look
+                place: pe_math.Mat4.from_scale_rotation_translation(scale, pe_math.Quat.identity(), pos)
+            })
+            still.push(art.BoxProxy {
+                min: [pos.x - w * 0.5f32, 0.0f32, pos.z - 1.1f32, 0.0f32]
+                max: [pos.x + w * 0.5f32, h, pos.z + 1.1f32, 0.0f32]
+                albedo: [0.5f32, 0.5f32, 0.5f32, 1.0f32]
+            })
+            tag += 1u32
+        }
+    }
+
+    let textures = pe_render.Textures {
+        format: .Rgba8
+        all: [
+            fwd_make_checkered_tex(0u32, 96u8, 128u8, 72u8, 74u8, 102u8, 56u8, 210u8, 0u8)
+            fwd_make_checkered_tex(1u32, 128u8, 104u8, 76u8, 100u8, 80u8, 58u8, 220u8, 0u8)
+            fwd_make_checkered_tex(2u32, 200u8, 185u8, 165u8, 155u8, 140u8, 125u8, 110u8, 10u8)
+            fwd_make_checkered_tex(3u32, 170u8, 185u8, 210u8, 125u8, 145u8, 175u8, 60u8, 220u8)
+            fwd_make_checkered_tex(4u32, 190u8, 115u8, 90u8, 145u8, 85u8, 68u8, 165u8, 0u8)
+        ]
+    }
+
+    let lamps = Vec.new<pe_render.Lamp>()
+    for i in 0u32..num_lamps {
+        let row = i / 4u32
+        let col = i % 4u32
+        let lx = -12.0f32 + col.to_f32() * 8.0f32
+        let lz = 8.0f32 - row.to_f32() * 7.5f32
+        let ly = 4.2f32 + (i % 2u32).to_f32() * 1.4f32
+        let col_rgb = if (i % 3u32) == 0u32 {
+            pe_math.vec3(1.0f32, 0.78f32, 0.52f32)
+        } else if (i % 3u32) == 1u32 {
+            pe_math.vec3(0.55f32, 0.80f32, 1.0f32)
+        } else {
+            pe_math.vec3(0.95f32, 0.92f32, 0.82f32)
+        }
+        let base_l = art.RadianceLight.point(pe_math.vec3(lx, ly, lz), 28.0f32, col_rgb, 650.0f32, 0.25f32)
+        let light = if (i % 4u32) == 1u32 {
+            base_l.with_spot(pe_math.Mat4.identity(), pe_math.vec3(0.0f32, -0.92f32, -0.39f32), 28.0f32, 52.0f32)
+        } else if (i % 4u32) == 2u32 {
+            base_l.with_rect_emitter(pe_math.Mat4.identity(), 1.2f32, 0.5f32)
+        } else if (i % 4u32) == 3u32 {
+            base_l.with_sphere_emitter(0.28f32)
+        } else {
+            base_l
+        }
+        lamps.push(pe_render.Lamp { id: "lamp_${i}", light, shadow: if i < 4u32 { .Map } else { .Proxy } })
+    }
+
+    let air = pe_render.PictureAir {}
+    if with_clouds {
+        air.prewarm_clouds = true
+        air.clouds = .Some(pe_render.PlanetClouds {
+            active: true, shadow_active: true, cirrus_active: true, sky_coupled: true
+            sea_level: 0.0f32, planet_radius: 6371000.0f32
+            base_altitude: 900.0f32, thickness: 1400.0f32, coverage: 0.72f32, cloud_type: 0.75f32
+            density: 1.15f32, detail: 0.65f32, erosion: 0.45f32, curl: 0.4f32, anvil: 0.3f32
+            cirrus: 0.45f32, cirrus_altitude: 9500.0f32, multi_scatter: 1.0f32, silver_lining: 0.85f32
+            wind: [14.0f32, -6.0f32], evolution: 0.25f32, seed: 42u32, shadow_strength: 0.72f32, shadow_reach: 2400.0f32
+        })
+    }
+    if with_fog {
+        air.volumes.push(pe_render.FogVolume {
+            center: [0.0f32, 5.0f32, -2.0f32], radii: [22.0f32, 8.0f32, 18.0f32], density: 0.06f32
+            scale: 7.0f32, erosion: 0.35f32, seed: 7u32, velocity: [0.5f32, 0.0f32, 0.2f32], albedo: [0.95f32, 0.96f32, 1.0f32], mist: true
+        })
+    }
+
+    let sky = plain_sky(sun_dir.normalize())
+    sky.sun = sun_dir.normalize().extend(sun_power)
+    sky.direct = pe_math.vec4(1.0f32 * sun_power / 3.0f32, 0.94f32 * sun_power / 3.0f32, 0.86f32 * sun_power / 3.0f32, 1.0f32)
+    if with_fog { sky.aerial = pe_math.vec4(0.0025f32, 55.0f32, 0.0f32, 0.0005f32) }
+
+    let gray = pe_math.vec4(0.32f32, 0.34f32, 0.30f32, 0.0f32)
+    let sh_ov = pe_render.ShadingOverrides {}
+    sh_ov.soft_shadows = .Some(soft_shadows)
+
+    pe_render.Picture {
+        lens: pe_render.Lens {
+            eye: pe_math.vec3(0.0f32, 6.2f32, 22.0f32)
+            target: pe_math.vec3(0.0f32, 2.8f32, -4.0f32)
+            near: 0.1f32, far: 1200.0f32, width, height, seconds: 1.0f32
+        }
+        scenery: move scenery
+        models: move models
+        textures: move textures
+        lamps: move lamps
+        still: move still
+        absent: pe_render.FWD_ABSENT_ALL
+        sky: move sky
+        air: move air
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: pe_math.vec4(1.2f32, 0.5f32, 0.0f32, -9.0f32)
+            fog: if with_fog { 0.4f32 } else { 0.0f32 }
+            land: gray, trail: gray, lake: gray
+        }
+        bounce
+        traces
+        tier: .Standard
+        shading: sh_ov
+    }
+}
+
+priv fn fwd_median(mut vals: Vec<f64>) -> f64 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0f64 }
+    for i in 1u64..n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    vals[n / 2u64]
+}
+
+priv fn fwd_measure_scenario(
+    ctx: u64,
+    name: str,
+    mut p: pe_render.Picture,
+    frames: u32,
+    save_path: Option<str>,
+    compare_path: Option<str>,
+    mut report: std.bytes.Bytes,
+) needs { WgpuRaw, std.sys.Fs, std.test.Asserts } {
+    WgpuRaw.clear_resources(ctx)
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 2u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) {
+        .Ok(one) => one
+        .Err(why) => { std.test.assert_eq("painter open ${name}: ${why}", why, ""); return }
+    }
+    // Drain any stale timing records
+    let _ = fwd_drain_timings(ctx)
+
+    let fwd_vals = Vec.new<f64>()
+    let depth_vals = Vec.new<f64>()
+    let cloud_ray_vals = Vec.new<f64>()
+    let cloud_ray_cut = 0.0f64
+    let cloud_res_vals = Vec.new<f64>()
+    let cloud_sky_vals = Vec.new<f64>()
+    let fog_vals = Vec.new<f64>()
+    let compose_vals = Vec.new<f64>()
+    let glossy_vals = Vec.new<f64>()
+    let ddgi_vals = Vec.new<f64>()
+    let sun_vals = Vec.new<f64>()
+    let lamp_sh_vals = Vec.new<f64>()
+    let whole_vals = Vec.new<f64>()
+    let measured = 0u32
+
+    let base_eye = p.lens.eye
+    let base_target = p.lens.target
+    let read_frame = if save_path is .Some(_) || compare_path is .Some(_) { frames - 1u32 } else { 999999u32 }
+
+    for i in 0u32..frames {
+        // Gentle camera motion on non-read frames to test steady-state temporal clouds & motion
+        let step = if i == read_frame { 0.0f32 } else { i.to_f32() * 0.12f32 }
+        p.lens = pe_render.Lens {
+            eye: base_eye.add(pe_math.vec3(step, 0.0f32, 0.0f32))
+            target: base_target.add(pe_math.vec3(step * 0.5f32, 0.0f32, 0.0f32))
+            seconds: 1.0f32 + i.to_f32() * 0.016667f32
+            ..p.lens
+        }
+        let cut = i == 0u32 || i == read_frame
+        let want_read = i == read_frame
+        let sent = match painter.next(mut k, p, pe_render.Onset { cut, jitter: false, read: want_read }) {
+            .Ok(one) => one
+            .Err(why) => { std.test.assert_eq("painter draw ${name}", why, ""); return }
+        }
+        send(ctx, mut k.dev)
+        assert k.dev.complete_fence(sent)
+        let timings = fwd_drain_timings(ctx)
+        if !timings.is_empty() {
+            let t = timings[timings.len() - 1u64]
+            if i == 0u32 {
+                cloud_ray_cut = fwd_pass_ms(t, "volumetric clouds raymarch")
+            } else if i >= 2u32 && !want_read {
+                whole_vals.push(t.whole_ms)
+                fwd_vals.push(fwd_pass_ms(t, "sky and forward"))
+                depth_vals.push(fwd_pass_ms(t, "depth prepass") + fwd_pass_ms(t, "depth of late pieces"))
+                cloud_ray_vals.push(fwd_pass_ms(t, "volumetric clouds raymarch"))
+                cloud_res_vals.push(fwd_pass_ms(t, "volumetric clouds resolve"))
+                cloud_sky_vals.push(fwd_pass_ms(t, "volumetric cloud shadows and sky dome"))
+                fog_vals.push(fwd_pass_ms(t, "volumetric inject") + fwd_pass_ms(t, "volumetric integrate"))
+                compose_vals.push(fwd_pass_ms(t, "contact, atmosphere, water and particles"))
+                glossy_vals.push(fwd_prefix_ms(t, "glossy reflections") + fwd_pass_ms(t, "screen-space near-field GI"))
+                ddgi_vals.push(fwd_pass_ms(t, "multi-bounce DDGI"))
+                sun_vals.push(fwd_pass_ms(t, "sun cascade") + fwd_pass_ms(t, "outer sun cascade") + fwd_prefix_ms(t, "distant sun cascade") + fwd_pass_ms(t, "detail sun cascade"))
+                lamp_sh_vals.push(fwd_prefix_ms(t, "local shadow"))
+                measured += 1u32
+            }
+        }
+        if want_read {
+            let px_count = (p.lens.width * p.lens.height).to_u64()
+            let words = answer(ctx, pe_render.PICTURE_READBACK, px_count)
+            let raw = Vec.with_capacity<u8>(px_count * 4u64)
+            for w in words { raw.push_u32_le(w) }
+            if save_path is .Some(sp) {
+                std.sys.Fs.write(sp, raw) catch { _ => assert false }
+            }
+            if compare_path is .Some(cp) {
+                let ref_bytes = std.sys.Fs.read(cp) catch { _ => { assert false; return } }
+                assert ref_bytes.len() == raw.len()
+                let sq_err = 0.0f64
+                let max_diff = 0u32
+                let diff_px = 0u64
+                for idx in 0u64..px_count {
+                    let b = idx * 4u64
+                    let px_d = 0u32
+                    for c in 0u64..3u64 {
+                        let a_v = raw[b + c].to_u32()
+                        let r_v = ref_bytes[b + c].to_u32()
+                        let d = if a_v > r_v { a_v - r_v } else { r_v - a_v }
+                        if d > px_d { px_d = d }
+                        sq_err += (d * d).to_f64()
+                    }
+                    if px_d > max_diff { max_diff = px_d }
+                    if px_d > 0u32 { diff_px += 1u64 }
+                }
+                let mse = sq_err / (px_count * 3u64).to_f64()
+                let psnr = if mse <= 1.0e-12f64 { 999.0f64 } else { 10.0f64 * std.f64.log10((255.0f64 * 255.0f64) / mse) }
+                report.push_str("  PARITY [${name}]: PSNR=${fwd_fmt_ms(psnr)} dB, max_diff=${max_diff}/255, diff_px=${diff_px}/${px_count}\n")
+                assert psnr >= 45.0f64
+            }
+        }
+    }
+    report.push_str("[${name}] (${p.lens.width}x${p.lens.height}, med n=${measured}): ")
+    report.push_str("whole=${fwd_fmt_ms(fwd_median(mut whole_vals))}ms | ")
+    report.push_str("FORWARD=${fwd_fmt_ms(fwd_median(mut fwd_vals))}ms | ")
+    report.push_str("depth=${fwd_fmt_ms(fwd_median(mut depth_vals))}ms | ")
+    report.push_str("cloud_ray=${fwd_fmt_ms(fwd_median(mut cloud_ray_vals))}ms (cut=${fwd_fmt_ms(cloud_ray_cut)}ms) | ")
+    report.push_str("cloud_res=${fwd_fmt_ms(fwd_median(mut cloud_res_vals))}ms | ")
+    report.push_str("cloud_sky=${fwd_fmt_ms(fwd_median(mut cloud_sky_vals))}ms | ")
+    report.push_str("fog=${fwd_fmt_ms(fwd_median(mut fog_vals))}ms | ")
+    report.push_str("compose=${fwd_fmt_ms(fwd_median(mut compose_vals))}ms | ")
+    report.push_str("ddgi=${fwd_fmt_ms(fwd_median(mut ddgi_vals))}ms | ")
+    report.push_str("glossy=${fwd_fmt_ms(fwd_median(mut glossy_vals))}ms | ")
+    report.push_str("sun_sh=${fwd_fmt_ms(fwd_median(mut sun_vals))}ms | ")
+    report.push_str("lamp_sh=${fwd_fmt_ms(fwd_median(mut lamp_sh_vals))}ms\n")
+    painter.give_back(mut k)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => { return } }
+    send(ctx, mut k.dev)
+    WgpuRaw.clear_resources(ctx)
+}
+
+priv fn fwd_measure_storm_1440p(ctx: u64, mut report: std.bytes.Bytes) needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
+    WgpuRaw.clear_resources(ctx)
+    let (width, height) = (2560u32, 1440u32)
+    let k = pe_render.Keeper.new(width, height, 1u64 << 30u64)
+    let drawn = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    let target = pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: drawn | gpu.TEX_COPY_SRC }
+    let color = k.seen(.Rest, "storm color", target, pe_gpu_abi.VIEW_2D)?
+    let (_, motion) = k.seen(.Rest, "storm motion", target, pe_gpu_abi.VIEW_2D)?
+    let (_, depth) = k.seen(.Rest, "storm depth", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: drawn }, pe_gpu_abi.VIEW_2D)?
+    let maps = k.image(.Rest, "sun", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: drawn })?
+    let sun = k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let (gray, plain) = k.seen(.Rest, "plain", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+    k.dev.write_image(gray, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, [90u8, 120u8, 180u8, 255u8])?
+    let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    let around = [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+
+    let eye = pe_math.vec3(0.0f32, 5.0f32, 30.0f32)
+    let light = pe_math.vec3(0.6f32, 0.48f32, -0.64f32)
+    let rows: Vec<art.RadianceLight> = [art.RadianceLight.point(pe_math.vec3(-6.0f32, 3.0f32, 14.0f32), 18.0f32, pe_math.vec3(1.0f32, 0.6f32, 0.3f32), 4000.0f32, 0.8f32)]
+    let posts: Vec<pe_render.Lamp> = [pe_render.Lamp { id: "post", light: rows[0u64] }]
+    let lamps = pe_render.LampLight.new(mut k, posts.view_of(), [], .Standard, false)?
+    lamps.assign(mut k, rows.view_of(), pe_math.Vec3.zero())?
+    let lens = pe_render.Lens { eye, target: pe_math.vec3(0.0f32, 4.0f32, 0.0f32), near: 0.1f32, far: 900.0f32, width, height, seconds: 1.5f32 }
+    let sky = plain_sky(light)
+    sky.aerial = pe_math.vec4(0.002f32, 60.0f32, 0.0f32, 0.0004f32)
+    let earth = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    let f = pe_render.still_frame(lens, sky, pe_render.Conditions {
+        exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(3.0f32, 0.2f32, 0.4f32, -9.0f32), fog: 0.0f32, land: earth, trail: earth, lake: earth,
+    })
+    f.matrix(pe_render.OFF_FRAME_SUN_NEAR, pe_render.cascade_matrix(lens.target, light, 40.0f32, 64u32, 74.0f32))
+    f.matrix(pe_render.OFF_FRAME_SUN_FAR, pe_render.cascade_matrix(lens.target, light, 148.0f32, 64u32, 74.0f32))
+    lamps.enter(mut f)
+    k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+
+    let layout = pe_render.plugin_frame_layout(mut k.dev)?
+    let of = pe_render.PluginFrame {
+        frame, probes: k.buffer(.Rest, "no probes", 4096u64, gpu.BUF_STORAGE)?, nodes: k.buffer(.Rest, "no boxes", 48u64, gpu.BUF_STORAGE)?, sky: plain
+        lamps: lamps.rows, cells: lamps.cells, atlas: lamps.shadows.atlas, wide: sun, sun, book: lamps.shadows.book, profiles: lamps.shadows.profiles
+        tables: lamps.shadows.tables, clouds: plain
+        nearer: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL })?
+        tile: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { wrap: around, mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR })?
+    }
+    let group = of.bind(mut k.dev, layout)?
+    let programs = pe_render.StormPrograms.new(mut k.dev, layout)?
+    let storm = pe_render.Storm.new(mut k, 8192u32)?
+    let module = k.dev.create_shader_module("ground", pe_render.linked_text(STORM_GROUND, pe_render.TextOptions {})?)?
+    let ground = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "ground", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "ground"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+        depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS })
+    })?
+    let seen_ground = k.dev.create_bind_group(ground.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame)])?
+    let noop_mod = k.dev.create_shader_module("noop_present", "@compute @workgroup_size(1) fn main() {}")?
+    let noop_pipe = k.dev.create_compute_pipeline(0u32, noop_mod, "main", false)?
+
+    let _ = fwd_drain_timings(ctx)
+    let (sh_v, li_v, sv_v, ig_v, rs_v, mo_v, dr_v) = (Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>(), Vec.new<f64>())
+    for i in 0u32..7u32 {
+        let tick = 90u32 + i * 2u32
+        let (here, there) = (storm_rows(tick), storm_travel(tick))
+        storm.prepare(mut k, programs, pe_render.StormView { width, height, depth }, here.view_of(), there.view_of(), pe_render.StormCounts { clouds: 3u32, grounds: 2u32, sprites: 17408u32, tick }, i == 0u32)?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        storm.record_clouds(mut e, programs, group)
+        e.begin_wide_pass("ground", [pe_gpu_abi.PassColor { view: color.1.id }, pe_gpu_abi.PassColor { view: motion.id }], .Some(pe_gpu_abi.PassDepth { view: depth.id }), pe_gpu_abi.PassExtra {})
+        e.set_render_pipeline(ground)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, seen_ground, [])
+        e.draw(3u32, 1u32, 0u32, 0u32)
+        e.end_render_pass()
+        storm.record_sky(mut e, programs, group, color)
+        storm.record_drops(mut e, programs, group, color, motion)
+        e.begin_compute_pass("present")
+        e.set_compute_pipeline(noop_pipe)
+        e.dispatch_workgroups(1u32, 1u32, 1u32)
+        e.end_compute_pass()
+        let _ = k.submit(e)?
+        send(ctx, mut k.dev)
+        let timings = fwd_drain_timings(ctx)
+        if !timings.is_empty() && i >= 2u32 {
+            let t = timings[timings.len() - 1u64]
+            sh_v.push(fwd_pass_ms(t, "storm shape"))
+            li_v.push(fwd_pass_ms(t, "storm light"))
+            sv_v.push(fwd_pass_ms(t, "storm survey"))
+            ig_v.push(fwd_pass_ms(t, "storm integrate"))
+            rs_v.push(fwd_pass_ms(t, "storm resolve"))
+            mo_v.push(fwd_pass_ms(t, "storm motion"))
+            dr_v.push(fwd_pass_ms(t, "storm sprites"))
+        }
+    }
+    let (sh_m, li_m, sv_m, ig_m, rs_m, mo_m, dr_m) = (fwd_median(mut sh_v), fwd_median(mut li_v), fwd_median(mut sv_v), fwd_median(mut ig_v), fwd_median(mut rs_v), fwd_median(mut mo_v), fwd_median(mut dr_v))
+    let tot = sh_m + li_m + sv_m + ig_m + rs_m + mo_m + dr_m
+    report.push_str("[STORM 2560x1440] total=${fwd_fmt_ms(tot)}ms | shape=${fwd_fmt_ms(sh_m)} | light=${fwd_fmt_ms(li_m)} | ")
+    report.push_str("survey=${fwd_fmt_ms(sv_m)} | integrate=${fwd_fmt_ms(ig_m)} | resolve=${fwd_fmt_ms(rs_m)} | ")
+    report.push_str("motion=${fwd_fmt_ms(mo_m)} | sprites=${fwd_fmt_ms(dr_m)}\n")
+    WgpuRaw.clear_resources(ctx)
+}
+
+test "W10-FWD-PERF 2560x1440 Metal GPU timestamp profile and visual parity" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let .Some(c) = Card.open(FEAT_TIMESTAMP_QUERY) else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        assert WgpuRaw.context_measure_gpu(c.ctx, 1u32) == 1u32
+
+        let scratch = std.sys.Env.var("PE_FWD_PERF_DIR") ?? ""
+        let mode = std.sys.Env.var("PE_FWD_PERF_MODE") ?? "smoke"
+        let full_suite = mode == "baseline" || mode == "compare" || mode == "full"
+        let save_for = |name: str| -> Option<str> {
+            if !scratch.is_empty() && mode == "baseline" { .Some("${scratch}/${name}.rgba") } else { .None }
+        }
+        let cmp_for = |name: str| -> Option<str> {
+            if !scratch.is_empty() && mode == "compare" { .Some("${scratch}/${name}.rgba") } else { .None }
+        }
+
+        let report = std.bytes.Bytes.new()
+        report.push_str("=== W10-FWD-PERF 2560x1440 Metal GPU Timestamp Report (mode=${mode}) ===\n")
+
+        // 1. Full production workload: 2560x1440, 4 depth layers (36 models) + terrain + 12 lamps + coats + clouds + fog + DDGI + traced reflections
+        let full_frames = if full_suite { 8u32 } else { 4u32 }
+        let p_full = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, true, true, true, 0u32, true, 4u32)?
+        fwd_measure_scenario(c.ctx, "1_FULL_1440P_STD", mut p_full, full_frames, save_for("full"), cmp_for("full"), mut report)
+
+        if full_suite {
+            // 2. Backfacing-heavy sun scene (sun behind models -> ~50%+ pixels NdotL <= 0)
+            let p_back = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(-0.35f32, 0.28f32, -0.89f32), 3.2f32, 12u32, true, false, false, true, 0u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "2_BACKFACING_SUN", mut p_back, 7u32, save_for("back"), cmp_for("back"), mut report)
+
+            // 3. Heavy multi-lamp indoor/night scene (16 clustered lamps, dim/off sun)
+            let p_night = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.0f32, -0.5f32, 0.86f32), 0.0f32, 16u32, true, false, false, true, 0u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "3_NIGHT_16_LAMPS", mut p_night, 7u32, save_for("night"), cmp_for("night"), mut report)
+
+            // 4. Ablations on 1_FULL_1440P_STD (measuring individual cost inside "sky and forward"):
+            let p_notrace = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, false, false, false, 0u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "4a_NO_TRACES", mut p_notrace, 7u32, .None, .None, mut report)
+
+            let p_nosoft = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, false, false, true, 0u32, false, 4u32)?
+            fwd_measure_scenario(c.ctx, "4b_NO_SOFT_SHADOWS", mut p_nosoft, 7u32, .None, .None, mut report)
+
+            let p_nolamp = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 0u32, true, false, false, true, 0u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "4c_NO_LAMPS", mut p_nolamp, 7u32, .None, .None, mut report)
+
+            let p_noddgi = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, true, false, false, true, 3u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "4d_NO_DDGI", mut p_noddgi, 7u32, .None, .None, mut report)
+
+            let p_nocoat = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, false, false, false, true, 0u32, true, 4u32)?
+            fwd_measure_scenario(c.ctx, "4e_NO_COATS", mut p_nocoat, 7u32, .None, .None, mut report)
+        }
+
+        // 5. Storm 2560x1440 standalone
+        fwd_measure_storm_1440p(c.ctx, mut report)?
+
+        if !scratch.is_empty() {
+            std.sys.Fs.write("${scratch}/report_${mode}.txt", std.bytes.of_str(report.into_str_lossy())) catch { _ => assert false }
+        }
+    }
+}
+
+priv fn fwd_build_lamp_diag(
+    kind_mode: u32, // 0=none, 1=1_far_point(unlit), 2=12_point_unshadowed, 3=4_mapped_point(hard_pcf), 4=4_mapped_sphere(lamp_soft), 5=4_mapped_rect(area+lamp_soft), 6=8_proxy_only(traces_off), 7=8_proxy_only(traces_on), 8=12_point_shadowed_no_soft_local
+    traces: bool,
+) -> pe_render.Picture fails { art.ArtError } {
+    let p = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 0u32, false, false, false, traces, 0u32, true, 4u32)?
+    let white = pe_math.vec3(1.0f32, 0.85f32, 0.68f32)
+    if kind_mode == 1u32 {
+        // 1 far-away lamp (200m away, radius 1m -> list.count == 0 everywhere, tests pure shader VGPR/occupancy!)
+        let l = art.RadianceLight.point(pe_math.vec3(200.0f32, 5.0f32, 200.0f32), 1.0f32, white, 100.0f32, 0.0f32)
+        p.lamps.push(pe_render.Lamp { id: "far", light: l, shadow: .None })
+    } else if kind_mode == 2u32 {
+        // 12 overlapping point lamps, UNSHADOWED (.None)
+        for i in 0u32..12u32 {
+            let l = art.RadianceLight.point(pe_math.vec3(-12.0f32 + (i % 4u32).to_f32() * 8.0f32, 4.5f32, 8.0f32 - (i / 4u32).to_f32() * 7.5f32), 28.0f32, white, 650.0f32, 0.0f32)
+            p.lamps.push(pe_render.Lamp { id: "pt_${i}", light: l, shadow: .None })
+        }
+    } else if kind_mode == 3u32 {
+        // 4 mapped point lamps (radius=0 -> lamp_pcf, NO lamp_soft!)
+        for i in 0u32..4u32 {
+            let l = art.RadianceLight.point(pe_math.vec3(-12.0f32 + i.to_f32() * 8.0f32, 4.5f32, 4.0f32), 28.0f32, white, 650.0f32, 0.0f32)
+            p.lamps.push(pe_render.Lamp { id: "mp_${i}", light: l, shadow: .Map })
+        }
+    } else if kind_mode == 4u32 {
+        // 4 mapped sphere lamps (radius=0.28 -> lamp_soft!)
+        for i in 0u32..4u32 {
+            let b = art.RadianceLight.point(pe_math.vec3(-12.0f32 + i.to_f32() * 8.0f32, 4.5f32, 4.0f32), 28.0f32, white, 650.0f32, 0.0f32)
+            let l = b.with_sphere_emitter(0.28f32)
+            p.lamps.push(pe_render.Lamp { id: "ms_${i}", light: l, shadow: .Map })
+        }
+    } else if kind_mode == 5u32 {
+        // 4 mapped rect area lamps (area_light + area_gloss + lamp_soft!)
+        for i in 0u32..4u32 {
+            let b = art.RadianceLight.point(pe_math.vec3(-12.0f32 + i.to_f32() * 8.0f32, 4.5f32, 4.0f32), 28.0f32, white, 650.0f32, 0.0f32)
+            let l = b.with_rect_emitter(pe_math.Mat4.identity(), 1.2f32, 0.5f32)
+            p.lamps.push(pe_render.Lamp { id: "mr_${i}", light: l, shadow: .Map })
+        }
+    } else if kind_mode == 6u32 || kind_mode == 7u32 {
+        // 8 proxy-shadowed point lamps (RIS + traced_proxy_visibility + mesh_trace)
+        for i in 0u32..8u32 {
+            let l = art.RadianceLight.point(pe_math.vec3(-12.0f32 + (i % 4u32).to_f32() * 8.0f32, 4.5f32, 8.0f32 - (i / 4u32).to_f32() * 7.5f32), 28.0f32, white, 650.0f32, 0.0f32)
+            p.lamps.push(pe_render.Lamp { id: "px_${i}", light: l, shadow: .Proxy })
+        }
+    } else if kind_mode == 8u32 {
+        // 12 mixed lamps (same as FULL) but local_soft_shadows = false
+        let full = fwd_build_scene(2560u32, 1440u32, pe_math.vec3(0.42f32, 0.68f32, 0.60f32), 3.2f32, 12u32, false, false, false, traces, 0u32, true, 4u32)?
+        full.shading.local_soft_shadows = .Some(false)
+        return full
+    } else if kind_mode == 9u32 {
+        // 4 unshadowed rect area lamps (pure area_light + area_gloss cost without lamp_soft)
+        for i in 0u32..4u32 {
+            let b = art.RadianceLight.point(pe_math.vec3(-12.0f32 + i.to_f32() * 8.0f32, 4.5f32, 4.0f32), 28.0f32, white, 650.0f32, 0.0f32)
+            let l = b.with_rect_emitter(pe_math.Mat4.identity(), 1.2f32, 0.5f32)
+            p.lamps.push(pe_render.Lamp { id: "ur_${i}", light: l, shadow: .None })
+        }
+    } else if kind_mode == 10u32 {
+        // 1 far-away mapped rect lamp (ALL shader flags ON, list.count == 0 everywhere -> pure VGPR/occupancy!)
+        let b = art.RadianceLight.point(pe_math.vec3(200.0f32, 5.0f32, 200.0f32), 1.0f32, white, 100.0f32, 0.0f32)
+        let l = b.with_rect_emitter(pe_math.Mat4.identity(), 1.2f32, 0.5f32)
+        p.lamps.push(pe_render.Lamp { id: "far_rect", light: l, shadow: .Map })
+    }
+    p
+}
+
+test "W10-FWD-PERF lamp and occupancy dissection" {
+    provide { WgpuRaw, std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let .Some(c) = Card.open(FEAT_TIMESTAMP_QUERY) else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        assert WgpuRaw.context_measure_gpu(c.ctx, 1u32) == 1u32
+
+        let scratch = std.sys.Env.var("PE_FWD_PERF_DIR") ?? ""
+        let mode = std.sys.Env.var("PE_FWD_PERF_MODE") ?? "smoke"
+        let full_suite = mode == "baseline" || mode == "compare" || mode == "full"
+
+        let report = std.bytes.Bytes.new()
+        report.push_str("=== W10-FWD-PERF Lamp & Occupancy Dissection (2560x1440 Metal) ===\n")
+        if full_suite {
+            let cases: [(str, u32, bool); 11] = [
+                ("D0_ZERO_LAMPS_TRACES_ON", 0u32, true)
+                ("D0b_ZERO_LAMPS_TRACES_OFF", 0u32, false)
+                ("D1_FAR_POINT_OCCUPANCY", 1u32, true)
+                ("D10_FAR_MAPPED_RECT_OCCUPANCY", 10u32, true)
+                ("D2_12_POINT_UNSHADOWED", 2u32, false)
+                ("D9_4_RECT_UNSHADOWED", 9u32, false)
+                ("D3_4_MAPPED_POINT_PCF", 3u32, false)
+                ("D4_4_MAPPED_SPHERE_SOFT", 4u32, false)
+                ("D5_4_MAPPED_RECT_SOFT", 5u32, false)
+                ("D6_8_PROXY_TRACES_OFF", 6u32, false)
+                ("D7_8_PROXY_TRACES_ON", 7u32, true)
+            ]
+            for (name, cmode, tr) in cases {
+                let p = fwd_build_lamp_diag(cmode, tr)?
+                fwd_measure_scenario(c.ctx, name, mut p, 6u32, .None, .None, mut report)
+            }
+            let p8 = fwd_build_lamp_diag(8u32, true)?
+            fwd_measure_scenario(c.ctx, "D8_FULL_NO_LOCAL_SOFT", mut p8, 6u32, .None, .None, mut report)
+        } else {
+            let p0 = fwd_build_lamp_diag(0u32, true)?
+            fwd_measure_scenario(c.ctx, "D0_ZERO_LAMPS_TRACES_ON", mut p0, 4u32, .None, .None, mut report)
+            let p7 = fwd_build_lamp_diag(7u32, true)?
+            fwd_measure_scenario(c.ctx, "D7_8_PROXY_TRACES_ON", mut p7, 4u32, .None, .None, mut report)
+        }
+
+        if !scratch.is_empty() {
+            std.sys.Fs.write("${scratch}/dissection.txt", std.bytes.of_str(report.into_str_lossy())) catch { _ => assert false }
+        }
+    }
+}

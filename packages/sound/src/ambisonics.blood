@@ -68,6 +68,50 @@ pub enum AmbisonicDecodeMode {
     DualBand
 }
 
+/// Opt-in spatialization mode across `Mixer` and `BankStream` / `bank_mix_render`.
+/// Defaults to `.Legacy` so existing stereo/binaural parity digests stay 100% bit-exact.
+@derive(Copy, Eq, Show)
+pub enum SpatialMode {
+    Legacy
+    Stereo
+    Binaural
+    AmbisonicsFoa
+    AmbisonicsSoa
+}
+
+@inline
+pub fn SpatialMode.is_ambisonics(m: SpatialMode) -> bool {
+    m == .AmbisonicsFoa || m == .AmbisonicsSoa
+}
+
+@inline
+pub fn SpatialMode.ambisonic_order(m: SpatialMode) -> Option<AmbisonicOrder> {
+    match m {
+        .AmbisonicsFoa => .Some(.First)
+        .AmbisonicsSoa => .Some(.Second)
+        _ => .None
+    }
+}
+
+pub fn SpatialMode.as_str(m: SpatialMode) -> str {
+    match m {
+        .Legacy => "legacy"
+        .Stereo => "stereo"
+        .Binaural => "binaural"
+        .AmbisonicsFoa => "ambisonicsFoa"
+        .AmbisonicsSoa => "ambisonicsSoa"
+    }
+}
+
+pub fn SpatialMode.parse(s: str) -> Result<SpatialMode, str> {
+    if s == "legacy" { return .Ok(.Legacy) }
+    if s == "stereo" || s == "pan" { return .Ok(.Stereo) }
+    if s == "binaural" { return .Ok(.Binaural) }
+    if s == "ambisonicsFoa" || s == "ambisonics_foa" || s == "foa" { return .Ok(.AmbisonicsFoa) }
+    if s == "ambisonicsSoa" || s == "ambisonics_soa" || s == "soa" { return .Ok(.AmbisonicsSoa) }
+    .Err("unknown spatial mode ${s}")
+}
+
 /// First-order ACN/SN3D spherical harmonic weights (16 bytes, `< 104 B`).
 @derive(Copy, Eq)
 pub struct AmbisonicWeightsFoa {
@@ -103,6 +147,62 @@ pub fn world_dir_to_ambix(
     let raw = pe_math.Vec3.new(d.dot(f), -d.dot(r), d.dot(u))
     let n = raw.normalize_or_zero()
     if n.length_squared() < 1.0e-8f32 { [1.0f32, 0.0f32, 0.0f32] } else { n.to_array() }
+}
+
+/// Maps an engine world-space direction (`-Z` front, `+X` right, `+Y` up) into the fixed
+/// world-space AmbiX frame (`+X = -Z_world`, `+Y = -X_world`, `+Z = +Y_world`, right-handed).
+@deterministic
+pub fn world_dir_to_ambix_world(world_dir: [f32; 3]) -> [f32; 3] {
+    norm_ambix([-world_dir[2u64], -world_dir[0u64], world_dir[1u64]])
+}
+
+/// Builds an exact SO(3) Wigner-D `AmbisonicRotator` that rotates a world-space AmbiX
+/// soundfield (encoded with `world_dir_to_ambix_world`) into the listener's local head frame
+/// defined by `(forward, right, up)`!
+@deterministic
+pub fn AmbisonicRotator.from_listener_basis(
+    order: AmbisonicOrder,
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) -> AmbisonicRotator {
+    let fv = pe_math.Vec3.from_array(forward).normalize_or_zero()
+    let rv = pe_math.Vec3.from_array(right).normalize_or_zero()
+    let uv = pe_math.Vec3.from_array(up).normalize_or_zero()
+    let f = if fv.length_squared() < 1.0e-8f32 { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { fv }
+    let r = if rv.length_squared() < 1.0e-8f32 { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { rv }
+    let u = if uv.length_squared() < 1.0e-8f32 { r.cross(f).normalize_or_zero() } else { uv }
+    // u_local = M * u_world_ambix, where w = [-u_y, u_z, -u_x]
+    let m: [f32; 9] = [
+        -f.z, -f.x, f.y,
+        r.z, r.x, -r.y,
+        -u.z, -u.x, u.y,
+    ]
+    AmbisonicRotator.from_matrix(order, m)
+}
+
+/// Applies exact O(1) Wigner-D rotation to a single 9-channel ACN/SN3D sample (zero allocations).
+@inline(always)
+@deterministic
+pub fn rotate_sh_sample(sh: [f32; 9], rot: AmbisonicRotator) -> [f32; 9] {
+    let d1 = rot.d1
+    let y = sh[1u64]; let z = sh[2u64]; let x = sh[3u64]
+    let out: [f32; 9] = [
+        sh[0u64],
+        d1[0u64] * y + d1[1u64] * z + d1[2u64] * x,
+        d1[3u64] * y + d1[4u64] * z + d1[5u64] * x,
+        d1[6u64] * y + d1[7u64] * z + d1[8u64] * x,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    if rot.order == .Second {
+        let d2 = rot.d2
+        let s0 = sh[4u64]; let s1 = sh[5u64]; let s2 = sh[6u64]; let s3 = sh[7u64]; let s4 = sh[8u64]
+        for r in 0u64..5u64 {
+            let b = r * 5u64
+            out[4u64 + r] = d2[b] * s0 + d2[b + 1u64] * s1 + d2[b + 2u64] * s2 + d2[b + 3u64] * s3 + d2[b + 4u64] * s4
+        }
+    }
+    out
 }
 
 /// Normalizes an AmbiX direction vector safely (defaults to +X front if zero).
@@ -1139,6 +1239,257 @@ pub fn AmbisonicBinauralDecoder.decode_block(
             out_left[i] = out_left[i] + y
             out_right[i] = out_right[i] + y * sign
         }
+    }
+}
+
+/// Decodes a single ACN/SN3D sample `[W, Y, Z, X, ...]` into binaural stereo `[L, R]`
+/// using the exact same 4-wide SIMD 96-tap SH-domain HRIR convolution as `decode_block`
+/// (zero heap allocations and bit-exact identical to `decode_block` across arbitrary block sizes!).
+@deterministic
+pub fn AmbisonicBinauralDecoder.decode_sample(mut dec: AmbisonicBinauralDecoder, sh: [f32; 9]) -> [f32; 2] {
+    let num_sh = dec.order.channels()
+    let hlen = AMBI_HRIR_LEN
+    let hist_len = hlen - 1u64
+    let out_l = 0.0f32
+    let out_r = 0.0f32
+
+    for c in 0u64..num_sh {
+        let h_base = c * hlen
+        let sign = dec.right_sign[c]
+        for k in 0u64..hist_len { dec.work[k] = dec.history[h_base + k] }
+        dec.work[hist_len] = sh[c]
+        for k in 0u64..hist_len { dec.history[h_base + k] = dec.work[k + 1u64] }
+
+        let acc = std.simd.f32x4.splat(0.0f32)
+        let k = 0u64
+        while k < hlen {
+            let wv = std.simd.f32x4.from_array([
+                dec.work[k], dec.work[k + 1u64], dec.work[k + 2u64], dec.work[k + 3u64],
+            ])
+            let hv = std.simd.f32x4.from_array([
+                dec.hrir_rev[h_base + k], dec.hrir_rev[h_base + k + 1u64],
+                dec.hrir_rev[h_base + k + 2u64], dec.hrir_rev[h_base + k + 3u64],
+            ])
+            acc = acc + wv * hv
+            k += 4u64
+        }
+        let lanes = std.simd.f32x4.to_array(acc)
+        let y = (lanes[0u64] + lanes[1u64]) + (lanes[2u64] + lanes[3u64])
+        out_l += y
+        out_r += y * sign
+    }
+    [out_l, out_r]
+}
+
+// ============================================================================
+// Unified Zero-Allocation AmbisonicsBus (FOA/SOA Encode + Wigner-D + HRTF)
+// ============================================================================
+
+/// Complete FOA/SOA Ambisonics spatial mixing bus combining world-space spherical-harmonic
+/// encoding, exact O(1) Wigner-D 3D listener rotation, and symmetric binaural HRTF decode
+/// for both block-based (`Mixer`) and sample-accurate (`BankStream` / `bank_mix_render`) paths.
+/// Zero heap allocations during audio rendering (non-Copy).
+pub struct AmbisonicsBus {
+    pub order: AmbisonicOrder
+    pub mode: AmbisonicDecodeMode
+    pub frames: u64
+    pub buffer: AmbisonicBuffer
+    pub decoder: AmbisonicBinauralDecoder
+    rotator: AmbisonicRotator
+    cached_forward: [f32; 3]
+    cached_right: [f32; 3]
+    cached_up: [f32; 3]
+    sample_accum: [f32; 9]
+    pub active: bool
+    pub block_has_energy: bool
+    scratch_l: Vec<f32>
+    scratch_r: Vec<f32>
+}
+
+@deterministic
+pub fn AmbisonicsBus.with_mode(order: AmbisonicOrder, mode: AmbisonicDecodeMode, frames: u64) -> AmbisonicsBus {
+    let f = if frames == 0u64 { 128u64 } else { frames }
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    let rgt: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    AmbisonicsBus {
+        order,
+        mode,
+        frames: f,
+        buffer: AmbisonicBuffer.new(order, f),
+        decoder: AmbisonicBinauralDecoder.new(order, mode),
+        rotator: AmbisonicRotator.from_listener_basis(order, fwd, rgt, up),
+        cached_forward: fwd,
+        cached_right: rgt,
+        cached_up: up,
+        sample_accum: [0.0f32; 9],
+        active: false,
+        block_has_energy: false,
+        scratch_l: Vec.filled<f32>(f, 0.0f32),
+        scratch_r: Vec.filled<f32>(f, 0.0f32),
+    }
+}
+
+@deterministic
+pub fn AmbisonicsBus.new(order: AmbisonicOrder, frames: u64) -> AmbisonicsBus {
+    AmbisonicsBus.with_mode(order, .DualBand, frames)
+}
+
+pub fn AmbisonicsBus.clear(mut bus: AmbisonicsBus) {
+    bus.buffer.clear()
+    bus.sample_accum = [0.0f32; 9]
+    bus.block_has_energy = false
+}
+
+pub fn AmbisonicsBus.reset(mut bus: AmbisonicsBus) {
+    bus.clear()
+    bus.decoder.reset()
+    bus.active = false
+}
+
+/// Updates the cached Wigner-D listener rotation matrix when the listener head frame changes.
+@deterministic
+pub fn AmbisonicsBus.set_listener_basis(
+    mut bus: AmbisonicsBus,
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) {
+    if bus.cached_forward[0u64] == forward[0u64] && bus.cached_forward[1u64] == forward[1u64] && bus.cached_forward[2u64] == forward[2u64]
+        && bus.cached_right[0u64] == right[0u64] && bus.cached_right[1u64] == right[1u64] && bus.cached_right[2u64] == right[2u64]
+        && bus.cached_up[0u64] == up[0u64] && bus.cached_up[1u64] == up[1u64] && bus.cached_up[2u64] == up[2u64]
+    {
+        return
+    }
+    bus.cached_forward = forward
+    bus.cached_right = right
+    bus.cached_up = up
+    bus.rotator = AmbisonicRotator.from_listener_basis(bus.order, forward, right, up)
+}
+
+/// Encodes a mono block from a world-space direction (`-Z` front, `+X` right, `+Y` up) into the bus.
+@deterministic
+pub fn AmbisonicsBus.encode_block_world(
+    mut bus: AmbisonicsBus,
+    mono: [f32],
+    world_dir: [f32; 3],
+    gain: f32,
+) {
+    let dir_ambix = world_dir_to_ambix_world(world_dir)
+    if bus.order == .Second {
+        encode_source_soa(mut bus.buffer, mono, dir_ambix, gain)
+    } else {
+        encode_source_foa(mut bus.buffer, mono, dir_ambix, gain)
+    }
+    bus.active = true
+    bus.block_has_energy = true
+}
+
+/// Encodes a single mono sample at `frame_idx` inside the bus's planar block buffer from a world direction.
+@inline(always)
+@deterministic
+pub fn AmbisonicsBus.encode_sample_at_world(
+    mut bus: AmbisonicsBus,
+    frame_idx: u64,
+    mono: f32,
+    world_dir: [f32; 3],
+    gain: f32,
+) {
+    if frame_idx >= bus.frames { return }
+    let dir_ambix = world_dir_to_ambix_world(world_dir)
+    let x = mono * gain
+    let f = bus.frames
+    if bus.order == .Second {
+        let sh = sh_weights_soa(dir_ambix)
+        for c in 0u64..9u64 {
+            bus.buffer.data[c * f + frame_idx] += x * sh.w[c]
+        }
+    } else {
+        let sh = sh_weights_foa(dir_ambix)
+        for c in 0u64..4u64 {
+            bus.buffer.data[c * f + frame_idx] += x * sh.w[c]
+        }
+    }
+    bus.active = true
+    bus.block_has_energy = true
+}
+
+/// Accumulates one sample into the per-sample world-space SH accumulator (used by `BankStream` / `bank_mix_render`).
+@inline(always)
+@deterministic
+pub fn AmbisonicsBus.accum_sample_world(
+    mut bus: AmbisonicsBus,
+    mono: f32,
+    world_dir: [f32; 3],
+    gain: f32,
+    src_order: AmbisonicOrder,
+) {
+    let dir_ambix = world_dir_to_ambix_world(world_dir)
+    let x = mono * gain
+    let use_soa = bus.order == .Second && src_order == .Second
+    if use_soa {
+        let sh = sh_weights_soa(dir_ambix)
+        for c in 0u64..9u64 { bus.sample_accum[c] += x * sh.w[c] }
+    } else {
+        let sh = sh_weights_foa(dir_ambix)
+        for c in 0u64..4u64 { bus.sample_accum[c] += x * sh.w[c] }
+    }
+    bus.active = true
+}
+
+/// Rotates the accumulated single-sample world soundfield via Wigner-D and decodes binaurally
+/// into stereo `[L, R]` (zero heap allocations, exact sample-accurate causality!).
+@inline(always)
+@deterministic
+pub fn AmbisonicsBus.rotate_and_decode_sample(mut bus: AmbisonicsBus) -> [f32; 2] {
+    let rot_sh = rotate_sh_sample(bus.sample_accum, bus.rotator)
+    bus.sample_accum = [0.0f32; 9]
+    bus.decoder.decode_sample(rot_sh)
+}
+
+/// Rotates the planar soundfield buffer via Wigner-D for the active listener orientation and
+/// decodes binaurally into `out_left`, `out_right` (overwriting outputs, zero heap allocations).
+@deterministic
+pub fn AmbisonicsBus.rotate_and_decode_binaural(
+    mut bus: AmbisonicsBus,
+    n_frames: u64,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let n = if n_frames < bus.frames { n_frames } else { bus.frames }
+    let n2 = if n < out_left.len() { n } else { out_left.len() }
+    let count = if n2 < out_right.len() { n2 } else { out_right.len() }
+    if count == 0u64 { return }
+    if bus.block_has_energy {
+        rotate_soundfield(mut bus.buffer, bus.rotator)
+    }
+    bus.decoder.decode_block(bus.buffer, mut out_left[0u64..count], mut out_right[0u64..count])
+}
+
+/// Rotates the planar soundfield buffer via Wigner-D and ADDS binaural HRTF stereo output into
+/// `out_left`, `out_right` using pre-allocated scratch buffers (zero heap allocations).
+@deterministic
+pub fn AmbisonicsBus.rotate_and_decode_binaural_add(
+    mut bus: AmbisonicsBus,
+    n_frames: u64,
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let n = if n_frames < bus.frames { n_frames } else { bus.frames }
+    let n2 = if n < out_left.len() { n } else { out_left.len() }
+    let count = if n2 < out_right.len() { n2 } else { out_right.len() }
+    if count == 0u64 { return }
+    if bus.block_has_energy {
+        rotate_soundfield(mut bus.buffer, bus.rotator)
+    }
+    bus.decoder.decode_block(
+        bus.buffer,
+        mut bus.scratch_l.items.slice_mut(0u64, count),
+        mut bus.scratch_r.items.slice_mut(0u64, count),
+    )
+    for i in 0u64..count {
+        out_left[i] = out_left[i] + bus.scratch_l[i]
+        out_right[i] = out_right[i] + bus.scratch_r[i]
     }
 }
 

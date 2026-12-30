@@ -16,17 +16,19 @@ fn air_noise(p:vec3f,seed:u32)->f32{
     let t=smoothstep(vec3f(0.),vec3f(1.),fract(p));
     return mix(air_slice(m,t.xy),air_slice(m+39119u,t.xy),t.z);
 }
-fn air_density(a:AirCell,p:vec3f)->f32{
+fn air_density_adv(a:AirCell,p:vec3f,advect:vec3f)->f32{
     let delta=p-a.center.xyz;
     let r=delta/a.radius.xyz;
     let env=1.-smoothstep(.12,1.,dot(r,r));
     if env<=0. {return 0.;}
-    let advect=vec3f(f.weather.x*.23,.02,f.weather.x*.054)*f.eye.w;
     let u=(delta-advect)/a.center.w;
     let n=air_noise(u,a.style.x)*.74+air_noise(u*2.37+7.13,a.style.x)*.26;
     let cover=select(smoothstep(a.albedo.w-.14,a.albedo.w+.18,n+.22*(env-.5)),
                      mix(1.,.24+.76*n,a.albedo.w),a.style.y!=0u);
     return env*cover*a.radius.w;
+}
+fn air_density(a:AirCell,p:vec3f)->f32{
+    return air_density_adv(a,p,vec3f(f.weather.x*.23,.02,f.weather.x*.054)*f.eye.w);
 }
 fn medium_phase(cosine:f32,g:f32)->f32{
     let d=1.+g*g-2.*g*cosine;
@@ -59,12 +61,18 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
         let d=lamp.pos_radius.xyz-p;
         let dd=dot(d,d);
         if dd>=sq(lamp.pos_radius.w)||dd<.000001{continue;}
-        let wi=d*inverseSqrt(dd);
-        let power=source_power(lamp,wi,dd)*lamp.cone.y;
+        let inv_d=inverseSqrt(dd);
+        let wi=d*inv_d;
+        var power=oe_source_power(lamp,wi,dd);
+        if all(power<=vec3f(0.)){continue;}
+        if lamp.cone.x>0.&&lamp.cone.z>=64.&&(f.shading.x&LIGHT_PROFILE_BIT)!=0u{
+            power*=lamp_profile(lamp,wi);
+        }
+        power*=lamp.cone.y;
         if all(power<vec3f(.002)){continue;}
         let phase=medium_phase(dot(ray,wi),.28);
         let visibility=local_visibility(index,lamp,p,vec3f(0.));
-        light+=min(power,vec3f(50.))*visibility*phase*exp(-sigma*sqrt(dd));
+        light+=min(power,vec3f(50.))*visibility*phase*exp(-sigma*(dd*inv_d));
     }
     return light;
 }
@@ -193,17 +201,20 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     let ray=normalize(camera_ray(uv));
     let start=1.+f.air_reach.x;
     let step=log2((1.+air_extent())/start)/f32(size.z-1u);
+    let r_step=exp2(step);
+    let base_scale=start*exp2(f32(id.z-1u)*step);
     // Nobody looks up the air behind what the picture shows. Two cells more
     // stay, for lookups between cells and for the next frame.
     if id.z>2u{
-        let front=f.clip*vec4f(f.eye.xyz+ray*(start*exp2(f32(id.z-3u)*step)-1.),1.);
+        let inv_r2=1./(r_step*r_step);
+        let front=f.clip*vec4f(f.eye.xyz+ray*(base_scale*inv_r2-1.),1.);
         if front.w>0.&&front.z<air_farthest(id.xy,size.xy)*front.w{
             textureStore(medium_grid,id,vec4f(0.,0.,0.,AIR_UNSEEN));
             return;
         }
     }
-    let lo=start*exp2(f32(id.z-1u)*step)-1.;
-    let hi=start*exp2(f32(id.z)*step)-1.;
+    let lo=base_scale-1.;
+    let hi=base_scale*r_step-1.;
     let jittered=f.settings.y==0u&&any(f.lens.yz!=vec2f(0.));
     let jz=select(.5,fract(hash2(vec2f(id.xy)+f32(id.z)*17.31)+f32(f.counts.w&31u)*.61803399),jittered);
     let dist=mix(lo,hi,jz);
@@ -211,30 +222,33 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
     let p_center=f.eye.xyz+ray*((lo+hi)*.5);
 
     let mu=dot(ray,f.sun.xyz);
-    let vol_phase=mix(medium_phase(mu,.52),medium_phase(mu,-.18),.29);
-    let illumination=sunlight()*(vol_phase+.068);
-    let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))+vec3f(.66,.81,1.29)*f.storm.y;
     // The sun's share, once something here takes light.
     var sun_vis=-1.;
 
     var extinction=0.;
     var scatter=vec3f(0.);
     var weight=vec3f(0.);
-    for(var k=0u;k<f.air_counts.x;k++){
-        let volume=f.air[k];
-        let sigma=air_density(volume,p);
-        if sigma<=.00001{continue;}
-        if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
-        let reach=volume.center.w*.57;
-        let shade=exp(-reach*(.54*air_density(volume,p+f.sun.xyz*reach)+sigma*.25));
-        let powder=1.-exp(-sigma*reach*2.);
-        let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
-        scatter+=sigma*lighting*volume.albedo.xyz;
-        weight+=sigma*volume.albedo.xyz;
-        extinction+=sigma;
-    }
-    if extinction>0.&&f.air_counts.y>0u{
-        scatter+=weight*air_lamps(p,ray,extinction);
+    if f.air_counts.x>0u{
+        let vol_phase=mix(medium_phase(mu,.52),medium_phase(mu,-.18),.29);
+        let illumination=sunlight()*(vol_phase+.068);
+        let ambient=sky_ambient()*(.68+.48*sat(ray.y+.35))+vec3f(.66,.81,1.29)*f.storm.y;
+        let advect=vec3f(f.weather.x*.23,.02,f.weather.x*.054)*f.eye.w;
+        for(var k=0u;k<f.air_counts.x;k++){
+            let volume=f.air[k];
+            let sigma=air_density_adv(volume,p,advect);
+            if sigma<=.00001{continue;}
+            if sun_vis<0.{sun_vis=air_sun_shadow(p)*cloud_shadow(p);}
+            let reach=volume.center.w*.57;
+            let shade=exp(-reach*(.54*air_density_adv(volume,p+f.sun.xyz*reach,advect)+sigma*.25));
+            let powder=1.-exp(-sigma*reach*2.);
+            let lighting=ambient+illumination*sun_vis*(.1+.9*shade)*(.84+powder*.45);
+            scatter+=sigma*lighting*volume.albedo.xyz;
+            weight+=sigma*volume.albedo.xyz;
+            extinction+=sigma;
+        }
+        if extinction>0.&&f.air_counts.y>0u{
+            scatter+=weight*air_lamps(p,ray,extinction);
+        }
     }
     // Global height-exponential volumetric fog: injects true 3D CSM-shadowed
     // sun shafts and local-lamp haze cones without double-counting analytical fog.

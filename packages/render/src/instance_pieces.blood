@@ -864,11 +864,21 @@ fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
     for i in 0u64..g.lists.pose_asks.len() {
         let ask: view PoseAsk = g.lists.pose_asks[i]
         let (joints, morph) = to.send(poses, ask)
+        let direct = ask.shaped
+        if !to.anchors.is_empty() && ask.objects[1u64] != 0u32 {
+            let refs = g.lists.objects[ask.objects[0u64].to_u64()].refs[3u64]
+            if refs & MOTION_STREAM != 0u32 {
+                // All copies already carry the stream and their material
+                // byte. Only the inner row depends on this view's poses.
+                to.resolve_anchor(refs, if morph != 0u32 { morph } else { ask.slab }, ask.fresh)
+                direct = false
+            }
+        }
         for n in ask.objects[0u64].to_u64()..(ask.objects[0u64] + ask.objects[1u64]).to_u64() {
             // A row can also belong to a glass part, which has the words of its piece.
             let refs = g.lists.objects[n].refs
             if ask.skinned { refs[1u64] = (refs[1u64] & (std.u32.MAX - ROW_JOINT_MASK)) | (((refs[1u64] & ROW_JOINT_MASK) + joints) & ROW_JOINT_MASK) }
-            if ask.shaped { refs[3u64] = (refs[3u64] & 0xffu32) | morph }
+            if direct { refs[3u64] = (refs[3u64] & 0xffu32) | morph }
             g.lists.objects[n].refs = refs
         }
         if ask.skinned { for n in ask.placed[0u64].to_u64()..(ask.placed[0u64] + ask.placed[1u64]).to_u64() { g.lists.placed[n].joints += joints } }
@@ -1654,14 +1664,14 @@ priv fn ActorLists.place_moving(
 /// Measure the widest simulated surface, excluding its wearer. Both
 /// the radius and the projected part already include displacement bounds.
 priv fn ActorPart.drape(mut part: ActorPart, model: DrawModel, posed: [PosedPiece], first: Option<u32>,
-    px: f32, bounds: PieceBounds, filming: bool) -> Option<f32> {
+    px: f32, bounds: PieceBounds, filming: bool, sections: u32) -> Option<f32> {
     let .Some(at) = first else { return .None }
     let wide = 0.0f32
     for i in 0u64..model.pieces.len() {
         let row: view PosedPiece = posed[at.to_u64()+i]
-        if !row.simulated { continue }
+        if !row.simulated || (i < 32u64 && sections & (1u32 << i.to_u32()) == 0u32) { continue }
         let descriptor = if part.high { row.detail_morph } else { row.morph }
-        if descriptor != 0u32 { wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius()) }
+        if descriptor & MOTION_STREAM != 0u32 { wide = pe_math.f32_max(wide,part.pieces[i].bounds.radius()) }
     }
     let across = px * wide / pe_math.f32_max(bounds.radius(), 1.0e-6f32)
     part.draped = filming || drapes(across,part.draped)
@@ -1705,7 +1715,7 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
         }
     }
     let now = l.choose(f, who, mut part, model, state, world, rests, driven, projection)
-    let motion: Option<f32> = if f.motion_gate { part.drape(model, posed, first, now.px, bounds, f.filming) } else { .None }
+    let motion: Option<f32> = if f.motion_gate { part.drape(model, posed, first, now.px, bounds, f.filming, now.sections) } else { .None }
     let rigid = movable && part.movable(model)
     if model.rigged && !model.pieces.is_empty() { if first is .Some(at) { if posed[at.to_u64()].part != 0u32 { l.sizes.push((posed[at.to_u64()].part, .Some(now.px))) } } }
     if part.kept {
@@ -1784,27 +1794,34 @@ priv fn ActorLists.show_part(mut l: ActorLists, f: ListFrame, given: PieceOwner,
                         sent.joints = own.joints
                         if own.part == 0u32 {
                             sent.morph = if part.high && own.detail_morph != 0u32 { own.detail_morph } else { own.morph }
-                        } else if own.simulated {
-                            // Streamed positions are relative to the posed vertex. Keep its
-                            // joint request even though the descriptor replaces shape rows.
-                            if !f.motion_gate || motion is .Some(_) {
-                                sent.morph = if part.high { own.detail_morph } else { own.morph }
-                            }
-                            sent.simulated = sent.morph != 0u32
-                            if own.joints != 0u32 {
-                                ask = .Some(PoseAsk {
-                                    part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab: paint.slab
-                                    objects: [l.objects.len().to_u32(), 0u32], placed: [l.placed.len().to_u32(), 0u32]
-                                })
-                            }
                         } else {
+                            // Simulation and shape levels are independent. In particular the
+                            // detailed mesh may have no stream, or use the base shape span.
+                            let anchored = false
+                            let reset = fresh
+                            if own.simulated {
+                                let level = if part.high { own.detail_morph } else { own.morph }
+                                sent.simulated = level & MOTION_STREAM != 0u32 && (!f.motion_gate || motion is .Some(_))
+                                if sent.simulated {
+                                    sent.morph = level & MOTION_DESCRIPTOR
+                                    anchored = level & MOTION_ANCHORED != 0u32
+                                    let generation = 0x8000000000000000u64 | own.motion_epoch.to_u64()
+                                    if anchored {
+                                        let stamp = ShadowFold { value: pose }
+                                        stamp.word(generation)
+                                        pose = stamp.value
+                                        reset = fresh || level & MOTION_FRESH != 0u32
+                                        if reset { sent.old = sent.place }
+                                    } else { pose = generation }
+                                }
+                            }
                             let detail = part.high && own.detail_morph & SHAPES_OF_DETAIL != 0u32
                             let shapes = if detail { own.detail_morph } else { own.morph }
-                            let shaped = shapes & (if fresh { SHAPES_NOW } else { SHAPES_NOW | SHAPES_BEFORE }) != 0u32
-                            if shaped { sent.morph = SHAPES_PENDING }
-                            if shaped || own.joints != 0u32 {
+                            let shaped = (!sent.simulated || anchored) && shapes & (if reset { SHAPES_NOW } else { SHAPES_NOW | SHAPES_BEFORE }) != 0u32
+                            if shaped && !sent.simulated { sent.morph = SHAPES_PENDING }
+                            if anchored || shaped || own.joints != 0u32 {
                                 ask = .Some(PoseAsk {
-                                    part: own.part, piece: i.to_u32(), skinned: own.joints != 0u32, shaped, detail, fresh, slab: paint.slab
+                                    part: own.part, piece: i.to_u32(), skinned: own.joints != 0u32, shaped, detail, fresh: reset, slab: paint.slab
                                     objects: [l.objects.len().to_u32(), 0u32], placed: [l.placed.len().to_u32(), 0u32]
                                 })
                             }

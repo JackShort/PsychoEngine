@@ -10,6 +10,9 @@ struct Rips {
 }
 
 struct FabricFrame {
+    proxy_failure: bool = false
+    anchors: Vec<pe_math.Vec3> = []
+    fit_weights: Vec<f32> = []
     points: Vec<pe_math.Vec3>
     old: Vec<pe_math.Vec3>
     velocities: Vec<pe_math.Vec3>
@@ -48,8 +51,10 @@ pub fn LiveSurfaces.hold(m: LiveSurfaces) -> SurfaceFrame {
                 triangles: s.triangle_active.clone(), tears: s.tears.clone()
             })
         }
-        held.bytes += 36u64*s.positions.len()
+        let targets = if c.anchored { s.pin_targets.clone() } else { Vec.new<pe_math.Vec3>() }
+        held.bytes += 36u64*s.positions.len() + 12u64*targets.len() + 4u64*c.fit_weights.len()
         held.cloth.push(.Some(FabricFrame {
+            anchors:move targets, fit_weights:c.fit_weights.clone(), proxy_failure:c.proxy_failure
             points: s.positions.clone(), old: s.prev_positions.clone(), velocities: s.velocities.clone()
             colliders: s.colliders.clone(), around: s.around.clone_around(), time: s.time
             prior: c.prior, rips: move rips
@@ -99,6 +104,27 @@ priv fn HairStrandGroomSim.recover(mut s: HairStrandGroomSim, h: HairFrame) {
     s.time = h.time
 }
 
+/// Recreate the measured constraints only if this exposure has a different
+/// fit. GPU cache revision counters never wind back with the film clock.
+priv fn FabricMotion.recover_anchors(mut e: FabricMotion, pat: AnchorPattern, h: FabricFrame) -> bool {
+    if h.anchors.len() != pat.points.len() || h.points.len() != pat.points.len() { return false }
+    let revision = e.fit_revision
+    if !e.fit_pattern(pat,h.fit_weights) { return false }
+    if revision != e.fit_revision || !e.active || e.computed { e.pending_cut = true }
+    for i in 0u64..h.anchors.len() {
+        e.surface.sim.pin_targets[i] = h.anchors[i]
+        e.controls[i] = ClothVec4fGpu { v:cloth_four(h.anchors[i],pat.limits[i]) }
+    }
+    e.reach = Reach.new(h.anchors,e.surface.sim.inv_masses)
+    e.pivot = h.prior.w_axis.truncate()
+    e.pose_revision += 1u64
+    e.computed = false
+    e.invalid_anchor = false
+    e.proxy_failure = h.proxy_failure
+    e.reset_contacts = false
+    true
+}
+
 pub fn LiveSurfaces.resume(mut m: LiveSurfaces, h: SurfaceFrame) -> Result<(),str> {
     if m.fabric.len() != h.cloth.len() || m.grooms.len() != h.hair.len() {
         return .Err("different models in the film history")
@@ -107,6 +133,9 @@ pub fn LiveSurfaces.resume(mut m: LiveSurfaces, h: SurfaceFrame) -> Result<(),st
     m.at = h.at
     for i in 0u64..m.fabric.len() {
         if h.cloth[i] is .Some(c) {
+            if m.fabric[i].anchored_wrap is .Some(slot) {
+                if !m.fabric[i].recover_anchors(m.anchors[slot],c) { return .Err("different cloth fit in the film history") }
+            } else if !c.anchors.is_empty() { return .Err("different cloth surface in the film history") }
             m.fabric[i].surface.sim.recover(c)
             m.fabric[i].prior = c.prior
             m.fabric[i].active = true

@@ -75,6 +75,9 @@ pub fn apply_destruction_edit(
         o.put("enabled", jbool(cfg.enabled))
         o.put("maxDebrisPackets", ju32(cfg.max_debris_packets))
         o.put("maxDebrisFragments", ju32(cfg.max_debris_fragments))
+        o.put("gpuDebris32k", jbool(cfg.gpu_debris_32k))
+        o.put("maxDebris", ju32(cfg.max_debris))
+        o.put("runtimeSlice", jbool(cfg.runtime_slice))
         o.put("assemblies", ju64(cfg.assemblies.view().len()))
         o.put("materials", ju64(cfg.materials.len()))
         return o.build()
@@ -178,6 +181,9 @@ pub fn inspect_authored_ctx(mut ctx: pe_plugin.AuthorCtx) -> std.json.Value fail
     lim.put("maxDebrisPalette", ju64(MAX_DEBRIS_PALETTE))
     lim.put("maxDebrisPackets", ju64(MAX_DEBRIS_PACKETS))
     lim.put("maxDebrisChips", ju64(MAX_DEBRIS_CHIPS))
+    lim.put("maxGpuDebrisChunks", ju32(GPU_DEBRIS_MAX_CHUNKS))
+    lim.put("runtimeSliceMaxPieces", ju32(RUNTIME_SLICE_MAX_PIECES))
+    lim.put("runtimeSliceMaxDepth", ju32(RUNTIME_SLICE_DEFAULT_DEPTH.to_u32()))
 
     let o = JObj.new()
     o.put("revision", jstr(ctx.revision))
@@ -239,6 +245,14 @@ pub fn query_live_state_at(state: DestructionState, tick: u32, target_opt: Optio
     o.put("collections", cols.build())
     o.put("nodes", ju64(state.nodes.len()))
     o.put("debrisPackets", ju64(state.debris_packets.view().len()))
+    if state.config.gpu_debris_32k {
+        o.put("gpuDebris32k", jbool(true))
+        o.put("maxDebris", ju32(state.config.max_debris))
+    }
+    if state.runtime_slice_seq > 0u32 || !state.runtime_slices.is_empty() {
+        o.put("runtimeSliceEntities", ju64(state.runtime_slices.len()))
+        o.put("runtimeSliceSequence", ju32(state.runtime_slice_seq))
+    }
     o.build()
 }
 
@@ -360,6 +374,12 @@ pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
         if cmd == "destruction.status" {
             ctx.require_grant(.Read, cmd)?
             return jencode_canonical(inspect_authored_ctx(mut ctx)?)
+        }
+        if cmd == "destruction.slice" {
+            let res = author_runtime_slice(args) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
         }
         if cmd == "destruction.query" {
             ctx.require_grant(.Execute, cmd)?

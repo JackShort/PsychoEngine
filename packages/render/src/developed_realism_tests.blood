@@ -1,0 +1,226 @@
+/// Unit & GPU command-stream tests for W9-R1 render stage wiring:
+/// 1. `frame_block.blood`: `LensOpticsParams` packed into `f.air_reach.z` (exact `0.0f32` when
+///    disabled) and all 6 `world.GradeCurve` codes `0..5` into `OFF_FRAME_DISPLAY + 12`.
+/// 2. `developed.blood`: lazy `present_lut` + `pe_color_lut_32` compilation/upload ONLY when
+///    `lut_strength > 0.0` (leaving `"present"` 100% untouched when `lut_strength == 0.0`),
+///    `Finish.is_done` returning `false` when lens optics are active, `set_color_lut` caching,
+///    and `retarget_present` / `resize` keeping `present_lut` valid.
+/// 3. `piece_paint.blood`: `SlabRows.row` applying `SLAB_IRID_FLAG` when `iridescence.factor > 0`
+///    and `needs_solid_pass` forcing forward shading for active iridescence.
+namespace pe_render
+
+priv fn test_sky_light() -> SkyLight {
+    SkyLight {
+        sun: pe_math.Vec4.new(0.0f32, 0.8f32, 0.6f32, 1.0f32)
+        direct: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        solar: pe_math.Vec4.new(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+        lunar: pe_math.Vec4.zero()
+        aerial: pe_math.Vec4.zero()
+        ambient_gain: 1.0f32
+        exposure_gain: 1.0f32
+        ambient: pe_math.Vec3.new(0.2f32, 0.25f32, 0.3f32)
+        diffuse: [pe_math.Vec4.zero(); 9]
+        table: Vec.new<u8>()
+        table_size: [1u32, 1u32]
+    }
+}
+
+priv fn test_conditions(g: world.Grade) -> Conditions {
+    Conditions {
+        exposure: 1.0f32
+        graded: true
+        display: g.compile().params
+        weather: pe_math.Vec4.zero()
+        fog: 0.0f32
+        land: pe_math.Vec4.new(0.2f32, 0.3f32, 0.1f32, 0.0f32)
+        trail: pe_math.Vec4.new(0.4f32, 0.3f32, 0.2f32, 0.0f32)
+        lake: pe_math.Vec4.new(0.1f32, 0.2f32, 0.3f32, 0.0f32)
+        lens_optics: lens_optics_from_world(g.lens_optics)
+        color_lut: g.color_lut
+    }
+}
+
+priv fn test_lens(w: u32, h: u32) -> Lens {
+    Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 5.0f32)
+        target: pe_math.Vec3.zero()
+        near: 0.1f32
+        far: 500.0f32
+        width: w
+        height: h
+    }
+}
+
+test "W9-R1: FrameBlock packs GradeCurve 0..5 and LensOptics into f.air_reach.z with zero default delta" {
+    let sky = test_sky_light()
+    let lens = test_lens(320u32, 180u32)
+
+    // 1. Disabled lens optics writes exact 0u32 (`0.0f32`) to `OFF_FRAME_AIR_REACH + 8`
+    let g_off = world.Grade.default()
+    let f_still = still_frame(lens, sky, test_conditions(g_off))
+    assert frame_word_at(f_still, OFF_FRAME_AIR_REACH + 8u64) == 0u32
+    assert std.f32.from_bits(frame_word_at(f_still, OFF_FRAME_DISPLAY + 12u64)) == 0.0f32
+
+    let f_next_off = next_frame(lens, sky, test_conditions(g_off), Onward { shown: [320u32, 180u32] }, f_still)
+    assert frame_word_at(f_next_off, OFF_FRAME_AIR_REACH + 8u64) == 0u32
+
+    // 2. All 6 curves map cleanly via grade_curve_to_render and compile into `OFF_FRAME_DISPLAY + 12`
+    let cases: [(world.GradeCurve, GradingCurve, f32); 6] = [
+        (.Film, .Aces, 0.0f32),
+        (.Neutral, .Neutral, 1.0f32),
+        (.Linear, .Linear, 2.0f32),
+        (.Aces2, .Aces2, 3.0f32),
+        (.Agx, .Agx, 4.0f32),
+        (.AgxPunchy, .AgxPunchy, 5.0f32),
+    ]
+    for (wc, rc, code) in cases {
+        assert grade_curve_to_render(wc) == rc
+        let g = world.Grade.default()
+        g.curve = wc
+        let fb = still_frame(lens, sky, test_conditions(g))
+        assert std.f32.from_bits(frame_word_at(fb, OFF_FRAME_DISPLAY + 12u64)) == code
+    }
+
+    // 3. Active LensOptics packs into `OFF_FRAME_AIR_REACH + 8` and round-trips in both still & next frames
+    let g_opt = world.Grade.default()
+    g_opt.curve = .AgxPunchy
+    g_opt.lens_optics = .Some(world.LensOptics {
+        chromatic_aberration: 0.02f32
+        lens_distortion: -0.15f32
+        bloom_streak: 0.5f32
+        lut_strength: 0.8f32
+    })
+    let f_opt = still_frame(lens, sky, test_conditions(g_opt))
+    let packed_z = std.f32.from_bits(frame_word_at(f_opt, OFF_FRAME_AIR_REACH + 8u64))
+    assert (std.f32.to_bits(packed_z) & LENS_OPTICS_TAG) == LENS_OPTICS_TAG
+    let rt = unpack_lens_optics(packed_z)
+    assert std.f32.abs(rt.chromatic_aberration - 0.02f32) < 0.001f32
+    assert std.f32.abs(rt.lens_distortion - (-0.15f32)) < 0.005f32
+    assert std.f32.abs(rt.bloom_streak - 0.5f32) < 0.01f32
+    assert std.f32.abs(rt.lut_strength - 0.8f32) < 0.01f32
+
+    let f_next_opt = next_frame(lens, sky, test_conditions(g_opt), Onward { shown: [320u32, 180u32] }, f_opt)
+    assert frame_word_at(f_next_opt, OFF_FRAME_AIR_REACH + 8u64) == frame_word_at(f_opt, OFF_FRAME_AIR_REACH + 8u64)
+}
+
+test "W9-R1: Finish lazily compiles present_lut + 32^3 LUT only when lut_strength > 0 and leaves present untouched otherwise" {
+    let w = 64u32
+    let h = 64u32
+    let k = Keeper.new(w, h, 32u64 << 20u64)
+    let screen = k.dev.create_shader_module("screen", linked_text(screen_text(), TextOptions {})?)?
+    let frame_buf = k.buffer(.Rest, "frame", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let exposure_buf = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)?
+    let (_, motion_v) = k.seen(.Rest, "motion", pe_gpu_abi.ImageDesc { width: w, height: h, format: pe_gpu_abi.FMT_RG16FLOAT, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (_, pic0_v) = k.seen(.Rest, "pic0", pe_gpu_abi.ImageDesc { width: w, height: h, format: HDR, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (_, pic1_v) = k.seen(.Rest, "pic1", pe_gpu_abi.ImageDesc { width: w, height: h, format: HDR, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (_, blank_v) = k.seen(.Rest, "blank", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: HDR, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let (_, shown_v) = k.seen(.Rest, "shown", pe_gpu_abi.ImageDesc { width: w, height: h, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: DRAWN }, pe_gpu_abi.VIEW_2D)?
+    let smooth = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR,
+    })?
+
+    let inputs = FinishInputs {
+        frame: frame_buf, exposure: exposure_buf, motion: motion_v,
+        pictures: [pic0_v, pic1_v], blank: blank_v, between: smooth, size: [w, h],
+    }
+    let finish = Finish.new(mut k, screen, inputs)?
+    assert !finish.has_lut_pipeline()
+    assert !finish.uses_lut()
+
+    let sky = test_sky_light()
+    let lens = test_lens(w, h)
+
+    // 1. Legacy default frame (`lut_strength == 0.0`): stays on `"present"`, zero LUT allocation!
+    let g_legacy = world.Grade.default()
+    g_legacy.bloom = 0.0f32
+    let f_legacy = still_frame(lens, sky, test_conditions(g_legacy))
+    assert finish.is_done(f_legacy)
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    finish.record(mut k, mut enc0, f_legacy, 0u64, shown_v)?
+    assert !finish.has_lut_pipeline()
+    assert !finish.uses_lut()
+
+    // 2. Chromatic aberration WITHOUT LUT (`lut_strength == 0.0`): `is_done` is false (cannot bypass), still no LUT!
+    let g_ca = world.Grade.default()
+    g_ca.bloom = 0.0f32
+    g_ca.lens_optics = .Some(world.LensOptics { chromatic_aberration: 0.015f32 })
+    let f_ca = still_frame(lens, sky, test_conditions(g_ca))
+    assert !finish.is_done(f_ca)
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    finish.record(mut k, mut enc1, f_ca, 0u64, shown_v)?
+    assert !finish.has_lut_pipeline()
+    assert !finish.uses_lut()
+
+    // 3. Active 3D LUT (`lut_strength = 0.9`): lazily compiles `"present_lut"` + uploads `pe_color_lut_32`!
+    let lut_cfg = world.ColorLutConfig { contrast: 1.15f32, warmth: 0.3f32, teal_shadows: 0.45f32, saturation: 1.1f32 }
+    finish.set_color_lut(mut k, .Some(lut_cfg))?
+    let g_lut = world.Grade.default()
+    g_lut.curve = .Aces2
+    g_lut.bloom = 0.0f32
+    g_lut.lens_optics = .Some(world.LensOptics { lut_strength: 0.9f32 })
+    g_lut.color_lut = .Some(lut_cfg)
+    let f_lut = still_frame(lens, sky, test_conditions(g_lut))
+    assert !finish.is_done(f_lut)
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    finish.record(mut k, mut enc2, f_lut, 0u64, shown_v)?
+    assert finish.has_lut_pipeline()
+    assert finish.uses_lut()
+
+    // Repeated set_color_lut with identical config is a zero-command no-op
+    let cmds_before = k.dev.stream.cmd_count
+    finish.set_color_lut(mut k, .Some(lut_cfg))?
+    assert k.dev.stream.cmd_count == cmds_before
+
+    // Changing LUT config uploads new 32^3 data immediately
+    let lut_cfg2 = world.ColorLutConfig { contrast: 1.0f32, warmth: -0.2f32, teal_shadows: 0.0f32, saturation: 0.9f32 }
+    finish.set_color_lut(mut k, .Some(lut_cfg2))?
+    assert k.dev.stream.cmd_count > cmds_before
+
+    // Retargeting format & resizing keep `present_lut` alive and valid
+    finish.retarget_present(mut k, pe_gpu_abi.FMT_BGRA8UNORM)?
+    assert finish.has_lut_pipeline()
+    finish.resize(mut k, inputs)?
+    assert finish.has_lut_pipeline()
+
+    // Disabling LUT falls back cleanly to `"present"`
+    let enc3 = pe_gpu_abi.CommandEncoder.new()
+    finish.record(mut k, mut enc3, f_legacy, 0u64, shown_v)?
+    assert !finish.uses_lut()
+
+    let _ = k.dev.queue_submit(enc0)?
+    let _ = k.dev.queue_submit(enc1)?
+    let _ = k.dev.queue_submit(enc2)?
+    let _ = k.dev.queue_submit(enc3)?
+    assert pe_gpu_abi.validate_command_words(k.dev.stream.cmds.view_of()) == .Some(k.dev.stream.cmd_count)
+}
+
+test "W9-R1: SlabRows packs SLAB_IRID_FLAG for iridescent materials and sets needs_solid_pass" {
+    let slabs = SlabRows.new()
+
+    // 1. Default shading without iridescence allocates no slab and does not force solid pass
+    let plain = world.Shading.default()
+    assert slabs.row(plain) == 0u32
+    assert !needs_solid_pass(plain)
+
+    // 2. Iridescence with factor == 0 stays inactive (0 delta)
+    let zero_ir = world.Shading { iridescence: .Some(world.IridescenceSlab { factor: 0.0f32, ior: 1.4f32, thickness_nm: 400.0f32 }) }
+    assert slabs.row(zero_ir) == 0u32
+    assert !needs_solid_pass(zero_ir)
+
+    // 3. Active iridescence allocates slab row with SLAB_IRID_FLAG on slab[1] and forces solid pass
+    let soap = world.Shading {
+        coat: .Some(world.CoatSlab { weight: 0.5f32, roughness: 0.1f32, ior: 1.5f32 })
+        iridescence: .Some(world.IridescenceSlab { factor: 0.9f32, ior: 1.35f32, thickness_nm: 420.0f32 })
+    }
+    assert needs_solid_pass(soap)
+    let ref1 = slabs.row(soap)
+    assert ref1 != 0u32
+    let pair = (((ref1 >> 8u32) - 1u32) / 2u32).to_u64()
+    let words = slabs.rows[pair * 2u64 + 1u64]
+    assert (words[1u64] & SLAB_IRID_FLAG) == SLAB_IRID_FLAG
+    assert (words[2u64] & 0x80000000u32) == 0u32
+    assert words[2u64] != 0u32
+    // Identical shading deduplicates to the exact same row reference
+    let ref2 = slabs.row(soap)
+    assert ref2 == ref1
+}

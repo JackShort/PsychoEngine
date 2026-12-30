@@ -8,6 +8,8 @@ namespace pe_fluids
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 70u8, 76u8] // "PEFL"
 pub const SNAPSHOT_VERSION: u32 = 2u32
+pub const SNAPSHOT_COUPLING_TAG: [u8; 4] = [84u8, 87u8, 50u8, 67u8] // "TW2C"
+priv const SNAPSHOT_COUPLING_VERSION: u32 = 1u32
 pub const SIM_HZ: f32 = 60.0f32
 
 /// Complete deterministic runtime state for `pe-fluids`.
@@ -166,6 +168,7 @@ pub fn FluidsState.from_project(
     let state = FluidsState.default()
     state.world_seed = seed
     state.config = std.Cow.new(config.clone_val())
+    state.two_way_cfg = config.coupling ?? CouplingConfig.default()
     state.active = true
 
     // 1. Declarative regions from `game.pluginConfigs["fluids"].regions`.
@@ -1365,6 +1368,25 @@ impl pe_plugin.PluginState for FluidsState {
             put_bool(mut out, terms.spill_allowed)
         }
 
+        // Optional two-way coupling trailer: omitted at default config to preserve 100%
+        // byte-for-byte Rust `PEFL` v2 snapshot parity, emitted whenever non-default knobs are active.
+        if s.two_way_cfg != CouplingConfig.default() {
+            let cp = s.two_way_cfg
+            put_raw_bytes(mut out, SNAPSHOT_COUPLING_TAG)
+            out.push_u32_le(SNAPSHOT_COUPLING_VERSION)
+            put_bool(mut out, cp.enabled)
+            put_bool(mut out, cp.couple_all_dynamic)
+            put_f32(mut out, cp.drag_scale)
+            put_f32(mut out, cp.buoyancy_scale)
+            put_f32(mut out, cp.added_mass_coeff)
+            put_f32(mut out, cp.vortex_torque_gain)
+            put_f32(mut out, cp.wake_injection_gain)
+            put_f32(mut out, cp.splash_displacement_gain)
+            put_f32(mut out, cp.max_impulse_per_tick)
+            put_f32(mut out, cp.min_submersion)
+            put_f32(mut out, cp.swirl_wake_gain)
+        }
+
         std.bytes.Bytes.into_vec(move out)
     }
 
@@ -1676,6 +1698,41 @@ impl pe_plugin.PluginState for FluidsState {
             transfers.push(TransferRecord { transfer: tr, terms })
         }
 
+        let restored_coupling: Option<CouplingConfig> = .None
+        if r.pos < bytes.len() {
+            let has_tag = r.pos + 8u64 <= bytes.len()
+                && bytes[r.pos] == SNAPSHOT_COUPLING_TAG[0u64]
+                && bytes[r.pos + 1u64] == SNAPSHOT_COUPLING_TAG[1u64]
+                && bytes[r.pos + 2u64] == SNAPSHOT_COUPLING_TAG[2u64]
+                && bytes[r.pos + 3u64] == SNAPSHOT_COUPLING_TAG[3u64]
+            if !has_tag {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in pe-fluids snapshot" }
+            }
+            r.pos += 4u64
+            let cp_ver = r.u32(bytes)?
+            if cp_ver != SNAPSHOT_COUPLING_VERSION {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported pe-fluids coupling trailer version" }
+            }
+            let cp = CouplingConfig {
+                enabled: r.bool(bytes)?
+                couple_all_dynamic: r.bool(bytes)?
+                pad0: 0u16
+                drag_scale: r.f32(bytes)?
+                buoyancy_scale: r.f32(bytes)?
+                added_mass_coeff: r.f32(bytes)?
+                vortex_torque_gain: r.f32(bytes)?
+                wake_injection_gain: r.f32(bytes)?
+                splash_displacement_gain: r.f32(bytes)?
+                max_impulse_per_tick: r.f32(bytes)?
+                min_submersion: r.f32(bytes)?
+                swirl_wake_gain: r.f32(bytes)?
+            }
+            cp.validate() catch {
+                FluidsError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            restored_coupling = .Some(cp)
+        }
+
         if r.pos != bytes.len() {
             fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in pe-fluids snapshot" }
         }
@@ -1685,9 +1742,12 @@ impl pe_plugin.PluginState for FluidsState {
         s.world_seed = world_seed
         s.detailed = detailed
         s.active = !regions.is_empty() || !transfers.is_empty() || tick > 0u32 || seq > 0u32
+        s.two_way_cfg = restored_coupling ?? CouplingConfig.default()
+        s.two_way_ledger = TwoWayCouplingLedger.zero()
         let config = s.config.edit()
         config[0u64].detail_bricks = cfg_detail_bricks
         config[0u64].detail_particles = cfg_detail_particles
+        config[0u64].coupling = restored_coupling
         s.regions = move regions
         s.transfers = move transfers
         s.refresh_gpu_caches(.None)

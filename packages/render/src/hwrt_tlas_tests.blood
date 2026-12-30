@@ -1,0 +1,217 @@
+/// Pure-Venom verification tests for `hwrt_tlas.blood` (`W10-G1`):
+///   1. `@pod @gpu_layout(std430)` struct size & WGSL field offset lock against `SKIN_TO_BLAS_VERTS_WGSL`
+///      and `HWRT_PATH_TRACE_WGSL`.
+///   2. Dual-Quaternion skinning math parity (rotation + translation + multi-bone blend + antipodal
+///      shortest-path sign flip).
+///   3. `HwrtTlasManager` full lifecycle: static scene BLASes + dynamic `HwrtSkinnedCharacter` BLASes,
+///      frame 0 `OP_BUILD_BLAS` + `OP_BUILD_TLAS`, animated frame `skin_to_blas_verts` + `OP_REFIT_BLAS`
+///      + `OP_REFIT_TLAS`, custom_id & mask packing, and 0 leaked GPU leases on release.
+///   4. `hwrt_build_bvh2` + `HwrtPathTracer` command encoding & zero-leak teardown.
+namespace pe_render
+
+priv fn hwrt_test_count_op(cmds: [u32], wanted: u32) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < cmds.len() {
+        let hdr = cmds[at]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == wanted { n += 1u32 }
+        at += words
+    }
+    n
+}
+
+priv fn hwrt_test_f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "W10-G1: HWRT GPU POD structs match WGSL std430 layouts bit-exact" {
+    assert std.Pod.pod_size<HwrtRestVertexGpu>() == 64u64
+    assert std.Pod.pod_size<HwrtDeformedVertexGpu>() == 32u64
+    assert std.Pod.pod_size<HwrtDualQuatGpu>() == 32u64
+    assert std.Pod.pod_size<HwrtSkinParamsGpu>() == 32u64
+    assert std.Pod.pod_size<HwrtPathCameraGpu>() == 128u64
+    assert std.Pod.pod_size<HwrtMaterialGpu>() == 64u64
+    assert std.Pod.pod_size<HwrtBvhNodeGpu>() == 32u64
+    assert std.Pod.pod_size<HwrtTraceTriGpu>() == 112u64
+
+    let .Some(s_params) = wgsl_struct_layout(SKIN_TO_BLAS_VERTS_WGSL, "HwrtSkinParamsGpu") else { assert false; return }
+    assert s_params.size == 32u64
+    assert s_params.offset("scale_time") == .Some(16u64)
+
+    let .Some(s_rest) = wgsl_struct_layout(SKIN_TO_BLAS_VERTS_WGSL, "HwrtRestVertexGpu") else { assert false; return }
+    assert s_rest.size == 64u64
+    assert s_rest.offset("joints") == .Some(32u64)
+    assert s_rest.offset("weights") == .Some(48u64)
+
+    let .Some(s_def) = wgsl_struct_layout(SKIN_TO_BLAS_VERTS_WGSL, "HwrtDeformedVertexGpu") else { assert false; return }
+    assert s_def.size == 32u64
+    assert s_def.offset("nrm_v") == .Some(16u64)
+
+    let .Some(s_cam) = wgsl_struct_layout(HWRT_PATH_TRACE_WGSL, "HwrtPathCameraGpu") else { assert false; return }
+    assert s_cam.size == 128u64
+    assert s_cam.offset("dims_frame_bounces") == .Some(96u64)
+    assert s_cam.offset("flags_inst_tri_reset") == .Some(112u64)
+
+    let .Some(s_mat) = wgsl_struct_layout(HWRT_PATH_TRACE_WGSL, "HwrtMaterialGpu") else { assert false; return }
+    assert s_mat.size == 64u64
+    assert s_mat.offset("specular_ior_sss_flags") == .Some(32u64)
+
+    let .Some(s_node) = wgsl_struct_layout(HWRT_PATH_TRACE_WGSL, "HwrtBvhNodeGpu") else { assert false; return }
+    assert s_node.size == 32u64
+
+    let .Some(s_tri) = wgsl_struct_layout(HWRT_PATH_TRACE_WGSL, "HwrtTraceTriGpu") else { assert false; return }
+    assert s_tri.size == 112u64
+    assert s_tri.offset("tri_meta") == .Some(96u64)
+}
+
+test "W10-G1: Dual-Quaternion skinning matches rigid Mat4 and handles antipodal shortest-path blend" {
+    let rot = pe_math.Quat.from_rotation_z(1.5707963f32) // +90 deg around Z
+    let trans = pe_math.vec3(6.0f32, 2.0f32, -3.0f32)
+    let dq = HwrtDualQuatGpu.from_rot_trans(rot, trans)
+    let m = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), rot, trans)
+
+    let p = pe_math.vec3(2.0f32, 0.0f32, 1.0f32)
+    let pdq = dq.transform_point(p)
+    let pmat = m.transform_point3(p)
+    assert hwrt_test_f32_near(pdq.x, pmat.x, 1e-4f32)
+    assert hwrt_test_f32_near(pdq.y, pmat.y, 1e-4f32)
+    assert hwrt_test_f32_near(pdq.z, pmat.z, 1e-4f32)
+    // Expected: (2, 0, 1) rotZ(+90) = (0, 2, 1) + (6, 2, -3) = (6, 4, -2)
+    assert hwrt_test_f32_near(pdq.x, 6.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(pdq.y, 4.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(pdq.z, -2.0f32, 1e-4f32)
+
+    let n = pe_math.vec3(1.0f32, 0.0f32, 0.0f32)
+    let ndq = dq.transform_normal(n)
+    assert hwrt_test_f32_near(ndq.x, 0.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(ndq.y, 1.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(ndq.z, 0.0f32, 1e-4f32)
+
+    // Antipodal sign flip test: blending dq with -dq (same rotation in opposite hemisphere) must NOT cancel!
+    let neg_dq = HwrtDualQuatGpu {
+        real: f32x4(-dq.real.to_array()[0u64], -dq.real.to_array()[1u64], -dq.real.to_array()[2u64], -dq.real.to_array()[3u64])
+        dual: f32x4(-dq.dual.to_array()[0u64], -dq.dual.to_array()[1u64], -dq.dual.to_array()[2u64], -dq.dual.to_array()[3u64])
+    }
+    let blended = hwrt_blend_dual_quats([dq, neg_dq], [0u32, 1u32, 0u32, 0u32], [0.5f32, 0.5f32, 0.0f32, 0.0f32])
+    let pblend = blended.transform_point(p)
+    assert hwrt_test_f32_near(pblend.x, 6.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(pblend.y, 4.0f32, 1e-4f32)
+    assert hwrt_test_f32_near(pblend.z, -2.0f32, 1e-4f32)
+}
+
+test "W10-G1: HwrtTlasManager combines static and skinned BLASes, emits OP_REFIT_BLAS + OP_REFIT_TLAS, and leaks 0 leases" {
+    let k = Keeper.new(64u32, 64u32, 64u64 << 20u64)
+    assert k.dev.leases.live_count() == 0u64
+
+    let mgr = HwrtTlasManager.create(mut k, 32u32)?
+
+    // Add 1 static floor mesh + 2 static instances
+    let floor_verts: [[f32; 3]; 4] = [
+        [-10.0f32, 0.0f32, -10.0f32],
+        [ 10.0f32, 0.0f32, -10.0f32],
+        [ 10.0f32, 0.0f32,  10.0f32],
+        [-10.0f32, 0.0f32,  10.0f32],
+    ]
+    let floor_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let floor_mesh = mgr.add_static_mesh(mut k, "floor", floor_verts, floor_idx, true)?
+    let _ = mgr.add_static_instance(HwrtStaticInstance {
+        mesh_idx: floor_mesh, custom_id: 100u32, mask: HWRT_MASK_STATIC, world: pe_math.Mat4.identity()
+    })
+    let _ = mgr.add_static_instance(HwrtStaticInstance {
+        mesh_idx: floor_mesh, custom_id: 101u32, mask: HWRT_MASK_STATIC
+        world: pe_math.Mat4.from_translation(pe_math.vec3(0.0f32, -2.0f32, 0.0f32))
+    })
+
+    // Add 1 skinned character with 2 bones
+    let char_verts: [HwrtRestVertexGpu; 3] = [
+        HwrtRestVertexGpu.new(pe_math.vec3(0.0f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), [0.0f32, 0.0f32], [0u32, 1u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        HwrtRestVertexGpu.new(pe_math.vec3(2.0f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), [1.0f32, 0.0f32], [0u32, 1u32, 0u32, 0u32], [0.5f32, 0.5f32, 0.0f32, 0.0f32]),
+        HwrtRestVertexGpu.new(pe_math.vec3(0.0f32, 2.0f32, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), [0.0f32, 1.0f32], [1u32, 0u32, 0u32, 0u32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    ]
+    let no_idx: [u32; 0] = []
+    let hero_idx = mgr.add_skinned_character(mut k, HwrtSkinnedDesc {
+        label: "hero", custom_id: 777u32, mask: HWRT_MASK_SKINNED, joint_count: 2u32, skin_mode: .DualQuaternion
+    }, char_verts, no_idx)?
+    assert hero_idx == 0u32
+
+    // Frame 0: initial build -> 2 OP_BUILD_BLAS (static + skinned) + 0 OP_REFIT_BLAS + 1 OP_BUILD_TLAS
+    let e0 = pe_gpu_abi.CommandEncoder.new()
+    mgr.encode_frame_update(mut e0)
+    assert hwrt_test_count_op(e0.stream.cmds.view_of(), pe_gpu_abi.OP_DISPATCH_WORKGROUPS) == 1u32
+    assert hwrt_test_count_op(e0.stream.cmds.view_of(), pe_gpu_abi.OP_BUILD_BLAS) == 2u32
+    assert hwrt_test_count_op(e0.stream.cmds.view_of(), pe_gpu_abi.OP_REFIT_BLAS) == 0u32
+    assert hwrt_test_count_op(e0.stream.cmds.view_of(), pe_gpu_abi.OP_BUILD_TLAS) == 1u32
+    assert hwrt_test_count_op(e0.stream.cmds.view_of(), pe_gpu_abi.OP_REFIT_TLAS) == 0u32
+    assert mgr.active_instances == 3u32 && mgr.tlas_builds == 1u64 && mgr.tlas_refits == 0u64
+    let f0 = k.submit(e0)?
+    assert k.dev.complete_fence(f0)
+
+    // Frame 1: animated Dual-Quaternion pose -> 0 OP_BUILD_BLAS + 1 OP_REFIT_BLAS + 1 OP_REFIT_TLAS!
+    let dq0 = HwrtDualQuatGpu.from_rot_trans(pe_math.Quat.identity(), pe_math.vec3(5.0f32, 0.0f32, 0.0f32))
+    let dq1 = HwrtDualQuatGpu.from_rot_trans(pe_math.Quat.from_rotation_y(0.5f32), pe_math.vec3(5.0f32, 1.0f32, 0.0f32))
+    mgr.skinned_characters[0u64].upload_pose_dual_quats(mut k.dev, [dq0, dq1])?
+    mgr.set_character_transform(0u32, pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 0.0f32, 0.0f32)))
+
+    let e1 = pe_gpu_abi.CommandEncoder.new()
+    mgr.encode_frame_update(mut e1)
+    assert hwrt_test_count_op(e1.stream.cmds.view_of(), pe_gpu_abi.OP_DISPATCH_WORKGROUPS) == 1u32
+    assert hwrt_test_count_op(e1.stream.cmds.view_of(), pe_gpu_abi.OP_BUILD_BLAS) == 0u32
+    assert hwrt_test_count_op(e1.stream.cmds.view_of(), pe_gpu_abi.OP_REFIT_BLAS) == 1u32
+    assert hwrt_test_count_op(e1.stream.cmds.view_of(), pe_gpu_abi.OP_BUILD_TLAS) == 0u32
+    assert hwrt_test_count_op(e1.stream.cmds.view_of(), pe_gpu_abi.OP_REFIT_TLAS) == 1u32
+    assert mgr.tlas_builds == 1u64 && mgr.tlas_refits == 1u64
+    assert mgr.skinned_characters[0u64].blas_builds == 1u64 && mgr.skinned_characters[0u64].blas_refits == 1u64
+    let f1 = k.submit(e1)?
+    assert k.dev.complete_fence(f1)
+
+    // Wire HwrtPathTracer against mgr.tlas, upload BVH2 + materials, encode 2 progressive frames, release both cleanly!
+    let pt = HwrtPathTracer.create(mut k, mgr.tlas, 16u32, 16u32, 64u32, 8u32)?
+    let tris: Vec<HwrtTraceTriGpu> = []
+    for t in 0u32..12u32 {
+        let x = t.to_f32() * 1.5f32
+        tris.push(HwrtTraceTriGpu.new(
+            pe_math.vec3(x, 0.0f32, 0.0f32),
+            pe_math.vec3(x + 1.0f32, 0.0f32, 0.0f32),
+            pe_math.vec3(x, 1.0f32, 0.0f32),
+            pe_math.vec3(0.0f32, 0.0f32, 1.0f32),
+            pe_math.vec3(0.0f32, 0.0f32, 1.0f32),
+            pe_math.vec3(0.0f32, 0.0f32, 1.0f32),
+            t % 2u32, 777u32, t, HWRT_MAT_FLAG_SKINNED,
+        ))
+    }
+    let mats: [HwrtMaterialGpu; 2] = [
+        HwrtMaterialGpu.matte(pe_math.vec3(0.75f32, 0.72f32, 0.68f32), 0.6f32),
+        HwrtMaterialGpu.skinned(pe_math.vec3(0.85f32, 0.58f32, 0.48f32), 0.45f32, 0.7f32),
+    ]
+    pt.upload_scene(mut k.dev, tris.view_of(), mats)?
+    assert pt.active_tris == 12u32
+
+    let cam = HwrtPathCameraGpu {
+        eye_fov: f32x4(0.0f32, 1.5f32, 5.0f32, 1.0472f32)
+        forward_near: f32x4(0.0f32, 0.0f32, -1.0f32, 0.001f32)
+        right_aspect: f32x4(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        up_far: f32x4(0.0f32, 1.0f32, 0.0f32, 100.0f32)
+        sun_dir_intensity: f32x4(0.4f32, 0.85f32, 0.35f32, 3.0f32)
+        sun_color_sky: f32x4(1.0f32, 0.95f32, 0.88f32, 1.0f32)
+        dims_frame_bounces: u32x4(16u32, 16u32, 0u32, 3u32)
+        flags_inst_tri_reset: u32x4(HWRT_PATH_FLAG_NEE | HWRT_PATH_FLAG_GI | HWRT_PATH_FLAG_SVGF_AOV, 3u32, 12u32, 1u32)
+    }
+    let e_pt = pe_gpu_abi.CommandEncoder.new()
+    pt.encode_trace(mut k.dev, mut e_pt, cam)?
+    assert pt.frame_index == 1u32
+    assert hwrt_test_count_op(e_pt.stream.cmds.view_of(), pe_gpu_abi.OP_DISPATCH_WORKGROUPS) == 1u32
+    let f_pt = k.submit(e_pt)?
+    assert k.dev.complete_fence(f_pt)
+
+    // Full zero-leak teardown!
+    let e_rel = pe_gpu_abi.CommandEncoder.new()
+    pt.release(mut k, mut e_rel)
+    mgr.release(mut k, mut e_rel)
+    let f_rel = k.submit(e_rel)?
+    assert k.dev.complete_fence(f_rel)
+    assert k.dev.leases.live_count() == 0u64
+    assert k.dev.leases.retired_count() == 0u64
+}

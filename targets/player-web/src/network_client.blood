@@ -1,37 +1,394 @@
 /// Network client ABI. The model, packet validation and replay all live in
 /// pe_network. The browser bridges Uint8Array, the module and transport IO.
+///
+/// Supports opt-in full deterministic `world.RunSnapshot` rollback/resimulation prediction
+/// (`pe_network.WorldRollbackPredictor<WebPluginSet>`) via `{"fullRollback": true}` on
+/// predictor (`kind == 0`) or session (`kind == 2`) config, defaulting to `ReplicaPredictor`
+/// so all existing tests and Rust parity remain 100% intact.
 namespace pe_player_web
+
+priv fn net_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) { .Some(.Bool { value }) => value, _ => fallback }
+}
+
+priv fn net_json_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) { .Some(.Str { value }) => value.clone(), _ => fallback.clone() }
+}
+
+priv fn net_parse_u64_digits(s: str) -> u64 {
+    let b: [u8] = s
+    if b.is_empty() { return 0u64 }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return 0u64 }
+        let d = (ch - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return 0u64 }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+priv fn net_json_u64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(n) {
+        if n.as_u64() is .Some(u) { return u }
+        match n {
+            .Number { value } => {
+                let parsed = net_parse_u64_digits(value.text)
+                if parsed > 0u64 { return parsed }
+            }
+            .Str { value } => {
+                let parsed = net_parse_u64_digits(value)
+                if parsed > 0u64 { return parsed }
+            }
+            _ => {}
+        }
+        let f = n.as_f64() ?? 0.0
+        if f > 0.0 && f <= 9007199254740991.0 && std.f64.floor(f) == f {
+            return f.to_u64()
+        }
+    }
+    0u64
+}
+
+priv fn net_json_f32(v: std.json.Value, key: str, fallback: f32) -> f32 {
+    if v.get_view(key) is .Some(n) {
+        if n.as_f64() is .Some(f) { return f.to_f32() }
+    }
+    fallback
+}
+
+priv fn net_quote_str(s: str) -> str {
+    std.json.Value.Str { value: s.clone() }.encode()
+}
+
+priv fn strip_rollback_prefix(op: str) -> str {
+    if op == "rollback_attach" { return "attach" }
+    if op == "rollback_bind_game" { return "bind_game" }
+    if op == "rollback_predict" { return "predict" }
+    if op == "rollback_reconcile" { return "reconcile" }
+    if op == "rollback_smooth" { return "smooth" }
+    if op == "rollback_visual" { return "visual" }
+    if op == "rollback_pose" { return "pose" }
+    if op == "rollback_digest" { return "digest" }
+    if op == "rollback_telemetry" { return "telemetry" }
+    if op == "rollback_reset" { return "reset" }
+    if op == "rollback_ready" { return "ready" }
+    if op == "rollback_entity" { return "entity" }
+    if op == "rollback_assign" { return "assign" }
+    op.clone()
+}
+
+priv fn format_rollback_visual(
+    rb: pe_network.WorldRollbackPredictor<WebPluginSet>,
+    run: world.Run<WebGameplayModule, WebPluginSet>,
+    entity_id: str,
+) -> str {
+    if !entity_id.is_empty() {
+        if rb.visual_pose(run, entity_id) is .Some(vp) {
+            return vp.to_json()
+        }
+    }
+    if run.state.play.poses.len() > 0u64 {
+        if run.state.play.poses.key_at(0u64) is .Some(first_id) {
+            if rb.visual_pose(run, first_id) is .Some(vp) {
+                return vp.to_json()
+            }
+        }
+    }
+    "{\"at\":[0,0,0],\"rotation\":[0,0,0,1]}"
+}
+
+priv fn format_raw_sim_pose(
+    run: world.Run<WebGameplayModule, WebPluginSet>,
+    entity_id: str,
+) -> str {
+    if !entity_id.is_empty() {
+        if run.state.play.poses.get_view(entity_id) is .Some(ap) {
+            return pe_network.ActorPose { at: ap.at.translation, rotation: ap.at.rotation }.to_json()
+        }
+    }
+    if run.state.play.poses.len() > 0u64 {
+        if run.state.play.poses.val_at_view(0u64) is .Some(ap) {
+            return pe_network.ActorPose { at: ap.at.translation, rotation: ap.at.rotation }.to_json()
+        }
+    }
+    "{\"at\":[0,0,0],\"rotation\":[0,0,0,1]}"
+}
 
 struct NetClient {
     predictor: pe_network.ReplicaPredictor
     replica: pe_network.Replica
     session: pe_network.NetSession
     has_session: bool
+    full_rollback: bool = false
+    rollback: Option<pe_network.WorldRollbackPredictor<WebPluginSet>> = .None
+    game_handle: u64 = 0u64
+    entity_id: str = ""
     text: str = ""
 }
+
+priv fn NetClient.seed_rollback_from_handle(mut c: NetClient, handle: u64) -> Result<(u32, str), str> {
+    if handle == 0u64 { return .Err("No WebGameSession handle attached") }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else {
+        return .Err("Invalid WebGameSession handle")
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let g = gb.view_of()
+    let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
+    let .Some(rb) = move taken_rb else { return .Err("Full rollback predictor not initialized") }
+    rb.reset_from_run(g[0].run)
+    c.rollback = .Some(move rb)
+    c.game_handle = handle
+    .Ok((g[0].run.state.tick, g[0].run.digest()))
+}
+
+priv fn NetClient.sync_rollback_from_session(mut c: NetClient, options: std.json.Value) {
+    let want = c.session.full_rollback
+    let eid = net_json_str(options, "entityId", "")
+    if !eid.is_empty() { c.entity_id = move eid }
+    let gh = net_json_u64(options, "gameHandle")
+    if gh > 0u64 { c.game_handle = gh }
+    if want {
+        let should_new = !c.full_rollback || (c.rollback is .None)
+        c.full_rollback = true
+        if should_new {
+            c.rollback = .Some(pe_network.WorldRollbackPredictor.new<WebPluginSet>(c.session.rollback_config))
+        } else {
+            let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
+            if taken_rb is .Some(rb) {
+                rb.config = c.session.rollback_config
+                c.rollback = .Some(move rb)
+            }
+        }
+        if c.game_handle > 0u64 {
+            let _ = c.seed_rollback_from_handle(c.game_handle)
+        }
+    } else {
+        c.full_rollback = false
+        c.rollback = .None
+    }
+}
+
+priv fn NetClient.receive_rollback(mut c: NetClient, raw_op: str, v: std.json.Value) -> Result<str, str> {
+    let op = strip_rollback_prefix(raw_op)
+    if op == "entity" {
+        return .Ok(if c.entity_id.is_empty() { "null" } else { net_quote_str(c.entity_id) })
+    }
+    if op == "assign" {
+        if v is .Str { value } {
+            c.entity_id = value.clone()
+        } else if v.is_object() {
+            c.entity_id = net_json_str(v, "entityId", "")
+        } else if v is .Null {
+            c.entity_id = ""
+        }
+        return .Ok("null")
+    }
+    if op == "ready" {
+        let ready = match c.rollback {
+            .Some(rb) => rb.snapshot_count() > 0u64
+            .None => false
+        }
+        return .Ok("${ready}")
+    }
+    if op == "telemetry" {
+        let .Some(rb) = c.rollback else { return .Err("Full rollback predictor not initialized") }
+        return .Ok(rb.telemetry_json())
+    }
+    if op == "attach" || op == "bind_game" {
+        let gh = net_json_u64(v, "gameHandle")
+        let handle = if gh > 0u64 { gh } else { c.game_handle }
+        let eid = net_json_str(v, "entityId", "")
+        if !eid.is_empty() { c.entity_id = move eid }
+        let (tick, dig) = c.seed_rollback_from_handle(handle)?
+        let eid_json = if c.entity_id.is_empty() { "null" } else { net_quote_str(c.entity_id) }
+        return .Ok("{\"attached\":true,\"tick\":${tick},\"digest\":${net_quote_str(dig)},\"entityId\":${eid_json}}")
+    }
+    if op == "reset" {
+        let gh = net_json_u64(v, "gameHandle")
+        let handle = if gh > 0u64 { gh } else { c.game_handle }
+        let _ = c.seed_rollback_from_handle(handle)?
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else {
+            return .Err("Invalid WebGameSession handle")
+        }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+        let g = gb.view_of()
+        let .Some(rb) = c.rollback else { return .Err("Full rollback predictor not initialized") }
+        return .Ok(format_rollback_visual(rb, g[0].run, c.entity_id))
+    }
+    if op == "smooth" {
+        let dt = net_json_f32(v, "dt", 1.0f32 / 60.0f32)
+        let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
+        let .Some(rb) = move taken_rb else { return .Err("Full rollback predictor not initialized") }
+        rb.smooth(dt)
+        let off_m = rb.max_visual_offset_m()
+        let vis_json = if c.game_handle > 0u64 {
+            match std.hot.try_box_take<std.Box<WebGameSession>>(c.game_handle) {
+                .Some(gb) => {
+                    defer { std.hot.box_put<std.Box<WebGameSession>>(c.game_handle, move gb) }
+                    format_rollback_visual(rb, gb.view_of()[0].run, c.entity_id)
+                }
+                .None => "{\"at\":[0,0,0],\"rotation\":[0,0,0,1]}"
+            }
+        } else {
+            "{\"at\":[0,0,0],\"rotation\":[0,0,0,1]}"
+        }
+        c.rollback = .Some(move rb)
+        return .Ok("{\"smoothingOffsetM\":${pe_codec.fmt_f64_shortest(off_m.to_f64())},\"visual\":${vis_json}}")
+    }
+
+    let req_handle = net_json_u64(v, "gameHandle")
+    let game_h = if req_handle > 0u64 { req_handle } else { c.game_handle }
+    if game_h == 0u64 { return .Err("Attach a WebGameSession handle before running full rollback commands") }
+
+    if op == "visual" || op == "pose" || op == "digest" {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_h) else {
+            return .Err("Invalid WebGameSession handle")
+        }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(game_h, move gb) }
+        let g = gb.view_of()
+        let eid = net_json_str(v, "entityId", c.entity_id)
+        if op == "digest" {
+            return .Ok("{\"tick\":${g[0].run.state.tick},\"digest\":${net_quote_str(g[0].run.digest())}}")
+        }
+        if op == "pose" {
+            return .Ok(format_raw_sim_pose(g[0].run, eid))
+        }
+        let .Some(rb) = c.rollback else { return .Err("Full rollback predictor not initialized") }
+        return .Ok(format_rollback_visual(rb, g[0].run, eid))
+    }
+
+    if op == "predict" {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_h) else {
+            return .Err("Invalid WebGameSession handle")
+        }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(game_h, move gb) }
+        let g = gb.view_of_mut()
+        let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
+        let .Some(rb) = move taken_rb else { return .Err("Full rollback predictor not initialized") }
+        let seq_in = net_json_u64(v, "seq")
+        let seq = if seq_in > 0u64 { seq_in } else { rb.stats.predicted_ticks + 1u64 }
+        let next_tick = g[0].run.state.tick + 1u32
+        let seat_u = net_json_u64(v, "seat")
+        let seat: u8 = if seat_u <= 255u64 { seat_u.to_u8() } else { 0u8 }
+        let cmds = pe_network.parse_world_commands_json(v, next_tick, seat, "pred_${seq}")
+        let res = rb.predict_tick(mut g[0].run, seq, move cmds)
+        let vis_json = format_rollback_visual(rb, g[0].run, c.entity_id)
+        let dig = g[0].run.digest()
+        c.rollback = .Some(move rb)
+        let tick_out = res?
+        return .Ok("{\"tick\":${tick_out},\"seq\":${seq},\"digest\":${net_quote_str(dig)},\"visual\":${vis_json}}")
+    }
+
+    if op == "reconcile" {
+        let ack_seq = {
+            let a = net_json_u64(v, "ackSeq")
+            if a > 0u64 { a } else { net_json_u64(v, "ack") }
+        }
+        let ack_tick_u = {
+            let t = net_json_u64(v, "ackTick")
+            if t > 0u64 { t } else { net_json_u64(v, "tick") }
+        }
+        let remote_cmds = match v.get_view("remoteCommands") {
+            .Some(rc_v) => pe_network.parse_world_commands_json(rc_v, ack_tick_u.to_u32() + 1u32, 0u8, "remote_${ack_seq}")
+            .None => Vec.new<world.Command>()
+        }
+
+        // Capture authoritative `world.RunSnapshot<WebPluginSet>` BEFORE taking `game_h` so two
+        // `WebGameSession` boxes are never held simultaneously (zero self-take deadlock risk).
+        let server_h = net_json_u64(v, "serverHandle")
+        let auth_frame: pe_network.ServerAuthorityFrame<WebPluginSet> = if server_h > 0u64 {
+            if server_h == game_h { return .Err("serverHandle cannot alias client gameHandle") }
+            let .Some(sb) = std.hot.try_box_take<std.Box<WebGameSession>>(server_h) else {
+                return .Err("Invalid server WebGameSession handle")
+            }
+            defer { std.hot.box_put<std.Box<WebGameSession>>(server_h, move sb) }
+            let server_snap = sb.view_of()[0].run.save_snapshot()
+            pe_network.ServerAuthorityFrame.from_snapshot(ack_seq, move server_snap, move remote_cmds)
+        } else {
+            let srv_dig = {
+                let d1 = net_json_str(v, "serverDigest", "")
+                if !d1.is_empty() { move d1 } else { net_json_str(v, "digest", "") }
+            }
+            let auth_poses = pe_network.parse_authoritative_poses_json(v, c.entity_id)
+            pe_network.ServerAuthorityFrame.from_digest_and_poses<WebPluginSet>(
+                ack_tick_u.to_u32(), ack_seq, srv_dig, move auth_poses, move remote_cmds,
+            )
+        }
+
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_h) else {
+            return .Err("Invalid WebGameSession handle")
+        }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(game_h, move gb) }
+        let g = gb.view_of_mut()
+        let taken_rb = std.mem.replace(mut c.rollback, Option<pe_network.WorldRollbackPredictor<WebPluginSet>>.None)
+        let .Some(rb) = move taken_rb else { return .Err("Full rollback predictor not initialized") }
+        let res = rb.reconcile(mut g[0].run, move auth_frame)
+        let vis_json = format_rollback_visual(rb, g[0].run, c.entity_id)
+        let dig = g[0].run.digest()
+        c.rollback = .Some(move rb)
+        let outcome = res?
+        return .Ok(outcome.to_json(dig, vis_json))
+    }
+
+    .Err("Unknown full-rollback predictor command")
+}
+
 @export("pe_net_new")
 pub fn pe_net_new(kind: u32, first: [u8], second: [u8]) -> u64 {
     let options = if kind == 0u32 {
         std.json.Value.parse(std.text.from_utf8_lossy(first)) catch { _ => return 0u64 }
-    } else { std.json.Value.Null }
+    } else if kind == 2u32 && !first.is_empty() {
+        std.json.Value.parse(std.text.from_utf8_lossy(first)) catch { _ => return 0u64 }
+    } else {
+        std.json.Value.Null
+    }
     let replica = if kind == 1u32 {
         pe_network.Replica.seeded(std.text.from_utf8_lossy(first), std.text.from_utf8_lossy(second)) catch { _ => return 0u64 }
     } else { pe_network.Replica.new() }
+    let session = if kind == 2u32 && options.is_object() {
+        pe_network.NetSession.with_config(options)
+    } else {
+        pe_network.NetSession.new()
+    }
+    let full_rb = if kind == 0u32 {
+        net_json_bool(options, "fullRollback", false)
+    } else if kind == 2u32 {
+        session.full_rollback
+    } else {
+        false
+    }
+    let rollback_opt: Option<pe_network.WorldRollbackPredictor<WebPluginSet>> = if full_rb {
+        let rb_cfg = if kind == 2u32 { session.rollback_config } else { pe_network.WorldRollbackConfig.from_json(options) }
+        .Some(pe_network.WorldRollbackPredictor.new<WebPluginSet>(rb_cfg))
+    } else {
+        .None
+    }
+    let eid = if full_rb { net_json_str(options, "entityId", "") } else { "" }
+    let gh = if full_rb { net_json_u64(options, "gameHandle") } else { 0u64 }
     let client = NetClient {
-        session: pe_network.NetSession.new(), has_session: kind == 2u32
+        session: move session, has_session: kind == 2u32
         predictor: pe_network.ReplicaPredictor.new(options), replica: move replica
+        full_rollback: full_rb, rollback: move rollback_opt
+        game_handle: gh, entity_id: move eid
+    }
+    if client.full_rollback && client.game_handle > 0u64 {
+        let _ = client.seed_rollback_from_handle(client.game_handle)
     }
     std.hot.box_new<std.Box<NetClient>>(std.Box.new(move client))
 }
 @export("pe_net_free")
 pub fn pe_net_free(handle: u64) -> bool { std.hot.try_box_drop<std.Box<NetClient>>(handle) }
 
-@export("pe_net_text")
-pub fn pe_net_text(handle: u64, mut out: [u8]) -> u32 {
+priv fn net_text_read(handle: u64, mut out: [u8]) -> u32 {
     let .Some(b) = std.hot.try_box_take<std.Box<NetClient>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<NetClient>>(handle, move b) }
     write_str_out(b.view_of()[0].text, mut out)
 }
+
+@export("pe_net_text")
+pub fn pe_net_text(handle: u64, mut out: [u8]) -> u32 { net_text_read(handle, mut out) }
 
 priv fn NetClient.receive(mut c: NetClient, op: str, data: [u8]) -> Result<str, str> {
     if op == "decode" {
@@ -39,11 +396,24 @@ priv fn NetClient.receive(mut c: NetClient, op: str, data: [u8]) -> Result<str, 
         return .Ok(move frame)
     }
     let v = std.json.Value.parse(std.text.from_utf8_lossy(data)) catch { _ => return .Err("Invalid predictor payload") }
-    if c.has_session { return c.session.command(op, v) }
+    if c.has_session {
+        if op == "configure" {
+            let res = c.session.command(op, v)?
+            c.sync_rollback_from_session(v)
+            return .Ok(move res)
+        }
+        if op.starts_with("rollback_") && op != "rollback_config" {
+            if !c.full_rollback { return .Err("Full rollback prediction is not enabled on this session") }
+            return c.receive_rollback(op, v)
+        }
+        return c.session.command(op, v)
+    }
+    if c.full_rollback {
+        return c.receive_rollback(op, v)
+    }
     c.predictor.command(op, v)
 }
-@export("pe_net_command")
-pub fn pe_net_command(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
+priv fn net_command_exec(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
     let .Some(b) = std.hot.try_box_take<std.Box<NetClient>>(handle) else { return -1i64 }
     defer { std.hot.box_put<std.Box<NetClient>>(handle, move b) }
     let c = b.view_of_mut()
@@ -54,6 +424,10 @@ pub fn pe_net_command(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
             write_str_out(c[0].text, mut out).to_i64()
         }
     }
+}
+@export("pe_net_command")
+pub fn pe_net_command(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
+    net_command_exec(handle, op, data, mut out)
 }
 
 @export("pe_net_query")
@@ -164,4 +538,206 @@ pub fn pe_net_events(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
             write_str_out(t[0].text, mut out).to_i64()
         }
     }
+}
+
+priv fn test_net_cmd(handle: u64, op: str, payload: str) -> Result<str, str> {
+    let op_b: [u8] = op
+    let pl_b: [u8] = payload
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = net_command_exec(handle, op_b, pl_b, mut buf)
+    if n < 0i64 {
+        let eb: [u8; 512] = [0u8; 512]
+        let en = net_text_read(handle, mut eb)
+        return .Err(std.text.from_utf8_lossy(eb[0u64..en.to_u64()]))
+    }
+    let len = n.to_u64()
+    if len <= 4096u64 {
+        return .Ok(std.text.from_utf8_lossy(buf[0u64..len]))
+    }
+    let big = Vec.filled<u8>(len, 0u8)
+    let _ = net_text_read(handle, mut big.view_of_mut())
+    .Ok(std.text.from_utf8_lossy(big.view_of()))
+}
+
+priv fn test_rollback_arena_world_and_script() -> (str, str) {
+    let world_json = """
+    {
+      "game": {
+        "schema": 1, "id": "web-rb-arena", "name": "Web Rollback Arena", "scene": "main",
+        "seed": 42, "tickLimit": 300, "rules": "game",
+        "terrain": { "form": "flat", "water": "dry" },
+        "play": {
+          "state": { "impulses": 0 },
+          "controls": { "move": false, "look": false },
+          "physics": { "gravity": [0, -9.81, 0] }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [0, 4, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 0.5, 0], "fov": 50 }
+          }},
+          { "id": "rover", "name": "Rover", "tags": [], "components": {
+            "Transform": { "translation": [0, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Driver": {},
+            "Body": { "kind": "dynamic", "mass": 1.0, "linearDamping": 0.2, "shape": { "type": "sphere", "radius": 0.5 } }
+          }}
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let script = r#"
+    @deterministic
+    pub fn step(state: str, input: str) -> Result<str, str> {
+        let cs = std.json.Cursor.new(state)
+        let ci = std.json.Cursor.new(input)
+        let impulses = cs.u64_or("impulses", 0u64) catch { _ => 0u64 }
+        let mx = ci.f64_or("move_x", 0.0) catch { _ => 0.0 }
+        let shove = ci.f64_or("shove", 0.0) catch { _ => 0.0 }
+        let ix = mx * 1.2 + shove * 4.5
+        if ix > 0.0001 || ix < -0.0001 {
+            impulses += 1u64
+            return .Ok("{\"state\":{\"impulses\":${impulses}},\"actors\":{\"rover\":{\"actions\":[{\"type\":\"impulse\",\"v\":[${ix},0,0]}]}}}")
+        }
+        .Ok("{\"state\":{\"impulses\":${impulses}}}")
+    }
+    "#
+    (world_json, script)
+}
+
+test "ue6_t1_d_web_network_client_full_rollback_misprediction_and_default_parity" {
+    // 1. Default predictor (kind=0, no fullRollback) & default session (kind=2, empty config)
+    //    preserve 100% existing ReplicaPredictor / NetSession Rust parity!
+    let empty_obj: [u8] = "{}"
+    let empty_b: [u8] = ""
+    let def_pred = pe_net_new(0u32, empty_obj, empty_b)
+    assert def_pred != 0u64
+    defer { let _ = pe_net_free(def_pred) }
+    let .Ok(def_tel) = test_net_cmd(def_pred, "telemetry", "{}") else { assert false; return }
+    assert def_tel.contains("\"collisionEnabled\":false") && !def_tel.contains("\"fullRollback\":true")
+
+    let def_sess = pe_net_new(2u32, empty_b, empty_b)
+    assert def_sess != 0u64
+    defer { let _ = pe_net_free(def_sess) }
+    let .Ok(sess_cfg) = test_net_cmd(def_sess, "rollback_config", "null") else { assert false; return }
+    assert sess_cfg.contains("\"fullRollback\":false")
+    assert test_net_cmd(def_sess, "rollback_telemetry", "{}") is .Err(_)
+
+    // 2. Opt-in full deterministic `WorldRollbackPredictor` (`fullRollback: true`) on real
+    //    `WebGameSession` (dynamic rigid-body physics + deterministic Venom gameplay script)!
+    let (world_json, script) = test_rollback_arena_world_and_script()
+    let wb: [u8] = world_json
+    let sb: [u8] = script
+    let srv_h = pe_game_open(wb, sb)
+    let cli_h = pe_game_open(wb, sb)
+    assert srv_h != 0u64 && cli_h != 0u64
+    defer { let _ = std.hot.try_box_drop<std.Box<WebGameSession>>(srv_h) }
+    defer { let _ = std.hot.try_box_drop<std.Box<WebGameSession>>(cli_h) }
+
+    let rb_cfg_s = "{\"fullRollback\":true,\"entityId\":\"rover\",\"gameHandle\":${cli_h},\"maxRollbackTicks\":64,\"smoothingHalfLifeMs\":60}"
+    let rb_cfg_b: [u8] = rb_cfg_s
+    let rb_h = pe_net_new(0u32, rb_cfg_b, empty_b)
+    assert rb_h != 0u64
+    defer { let _ = pe_net_free(rb_h) }
+
+    let .Ok(ready_s) = test_net_cmd(rb_h, "ready", "{}") else { assert false; return }
+    assert ready_s == "true"
+
+    // Phase 1 (ticks 1..=8): identical inputs on client & server -> ZERO rollback!
+    for t in 1u32..=8u32 {
+        let .Some(sbox) = std.hot.try_box_take<std.Box<WebGameSession>>(srv_h) else { assert false; return }
+        {
+            defer { std.hot.box_put<std.Box<WebGameSession>>(srv_h, move sbox) }
+            let sg = sbox.view_of_mut()
+            let _ = sg[0].run.enqueue(world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}"))
+            assert sg[0].run.step() is .Ok(_)
+        }
+        let p_in = "{\"seq\":${t},\"tick\":${t},\"seat\":0,\"input\":{\"moveX\":1.0}}"
+        let .Ok(p_out) = test_net_cmd(rb_h, "predict", p_in) else { assert false; return }
+        assert p_out.contains("\"tick\":${t}")
+    }
+    let .Ok(rec_clean) = test_net_cmd(rb_h, "reconcile", "{\"ack\":8,\"serverHandle\":${srv_h}}") else { assert false; return }
+    assert rec_clean.contains("\"diverged\":false") && rec_clean.contains("\"replayedTicks\":0")
+
+    // Phase 2 (ticks 9..=16): client predicts ahead with moveX=1.0 while server injects an
+    // unpredicted authoritative shove impulse at tick 10!
+    for t in 9u32..=16u32 {
+        let p_in = "{\"seq\":${t},\"tick\":${t},\"seat\":0,\"input\":{\"moveX\":1.0}}"
+        let .Ok(p_out) = test_net_cmd(rb_h, "predict", p_in) else { assert false; return }
+        assert p_out.contains("\"tick\":${t}")
+    }
+    for t in 9u32..=10u32 {
+        let .Some(sbox) = std.hot.try_box_take<std.Box<WebGameSession>>(srv_h) else { assert false; return }
+        {
+            defer { std.hot.box_put<std.Box<WebGameSession>>(srv_h, move sbox) }
+            let sg = sbox.view_of_mut()
+            let inp_s = if t == 10u32 { "{\"moveX\":1.0,\"shove\":-1.0}" } else { "{\"moveX\":1.0}" }
+            let _ = sg[0].run.enqueue(world.Command.input("in_${t}", t, 0u8, inp_s))
+            assert sg[0].run.step() is .Ok(_)
+        }
+    }
+
+    // Reconcile client against authoritative server snapshot at tick 10 -> rolls back & replays ticks 11..=16!
+    let .Ok(rec_div) = test_net_cmd(rb_h, "reconcile", "{\"ack\":10,\"serverHandle\":${srv_h}}") else { assert false; return }
+    assert rec_div.contains("\"diverged\":true")
+    assert rec_div.contains("\"replayedTicks\":6")
+    assert rec_div.contains("\"hardSnapped\":false")
+
+    // Advance server ticks 11..=16 with the same local client inputs and verify BIT-EXACT convergence!
+    for t in 11u32..=16u32 {
+        let .Some(sbox) = std.hot.try_box_take<std.Box<WebGameSession>>(srv_h) else { assert false; return }
+        {
+            defer { std.hot.box_put<std.Box<WebGameSession>>(srv_h, move sbox) }
+            let sg = sbox.view_of_mut()
+            let _ = sg[0].run.enqueue(world.Command.input("in_${t}", t, 0u8, "{\"moveX\":1.0}"))
+            assert sg[0].run.step() is .Ok(_)
+        }
+    }
+    let srv_dig = {
+        let .Some(sbox) = std.hot.try_box_take<std.Box<WebGameSession>>(srv_h) else { assert false; return }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(srv_h, move sbox) }
+        sbox.view_of()[0].run.digest()
+    }
+    let (cli_dig, cli_script_state) = {
+        let .Some(cbox) = std.hot.try_box_take<std.Box<WebGameSession>>(cli_h) else { assert false; return }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(cli_h, move cbox) }
+        (cbox.view_of()[0].run.digest(), cbox.view_of()[0].run.module.inner.state_json.clone())
+    }
+    std.test.assert_eq("WebGameSession client == server digest after full rollback replay", cli_dig, srv_dig)
+    assert cli_script_state.contains("\"impulses\":16")
+
+    // Telemetry reports 1 rollback, 6 replayed ticks, and non-zero visual smoothing residual.
+    let .Ok(tel_after) = test_net_cmd(rb_h, "telemetry", "{}") else { assert false; return }
+    assert tel_after.contains("\"mode\":\"full_rollback\"")
+    assert tel_after.contains("\"rollbacks\":1")
+    assert tel_after.contains("\"replayedTicks\":6")
+
+    // Smooth visual error over 45 frames -> decays cleanly to ~0!
+    let prev_off: f64 = 100.0
+    for _ in 0u32..45u32 {
+        let .Ok(sm_s) = test_net_cmd(rb_h, "smooth", "{\"dt\":0.016666667}") else { assert false; return }
+        let sm_v = std.json.Value.parse(sm_s) catch { _ => { assert false; return } }
+        let cur_off = match sm_v.get_view("smoothingOffsetM") { .Some(n) => n.as_f64() ?? 99.0, .None => 99.0 }
+        assert cur_off <= prev_off + 1.0e-5
+        prev_off = cur_off
+    }
+    assert prev_off < 0.002
+
+    // 3. Opt-in `fullRollback: true` on `NetSession` (`kind == 2`) coexists cleanly with `patches`!
+    let sess_cfg_s = "{\"fullRollback\":true,\"entityId\":\"rover\"}"
+    let sess_cfg_b: [u8] = sess_cfg_s
+    let opt_sess = pe_net_new(2u32, sess_cfg_b, empty_b)
+    assert opt_sess != 0u64
+    defer { let _ = pe_net_free(opt_sess) }
+    let .Ok(att) = test_net_cmd(opt_sess, "rollback_attach", "{\"gameHandle\":${cli_h}}") else { assert false; return }
+    assert att.contains("\"attached\":true") && att.contains("\"tick\":16")
+    let .Ok(s_pred) = test_net_cmd(opt_sess, "rollback_predict", "{\"seq\":17,\"tick\":17,\"input\":{\"moveX\":1.0}}") else { assert false; return }
+    assert s_pred.contains("\"tick\":17")
+    let .Ok(s_tel) = test_net_cmd(opt_sess, "rollback_telemetry", "{}") else { assert false; return }
+    assert s_tel.contains("\"predictedTicks\":1")
+    let .Ok(s_patches) = test_net_cmd(opt_sess, "patches", "null") else { assert false; return }
+    assert s_patches.contains("\"applied\":[]")
 }

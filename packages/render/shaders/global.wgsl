@@ -640,7 +640,7 @@ fn environment_brdf(nv:f32,r:f32,f0:vec3f)->vec3f{
 // A least-squares polynomial in the view cosine and roughness, with the
 // Fresnel term b fitted in log space: within 7 percent for f0 .04 and 0.06
 // for metals, from cosines .02 and roughness .03.
-fn lobe_share(nv:f32,r:f32)->vec2f{
+fn lobe_albedo(nv:f32,r:f32,f0:vec3f)->vec3f{
     let x=clamp(nv,.02,1.);
     let y=clamp(r,.03,1.);
     let k0=vec2f(-0.1138431,0.2054407)+y*(vec2f(1.689592,-2.7721)+y*(vec2f(3.716014,-4.060428)+y*(vec2f(-9.214408,5.16019)+y*(vec2f(4.874023,-1.5951)))));
@@ -650,11 +650,7 @@ fn lobe_share(nv:f32,r:f32)->vec2f{
     let k4=vec2f(-27.93251,35.33278)+y*(vec2f(508.2303,-302.7799)+y*(vec2f(-1672.301,438.2005)+y*(vec2f(1999.433,-110.3802)+y*(vec2f(-800.6428,-40.03159)))));
     let k5=vec2f(8.925376,-3.123343)+y*(vec2f(-178.866,111.9088)+y*(vec2f(608.5026,-167.5598)+y*(vec2f(-744.4217,13.10166)+y*(vec2f(303.8376,39.33918)))));
     let p=k0+x*(k1+x*(k2+x*(k3+x*(k4+x*(k5)))));
-    return vec2f(sat(p.x),max(0.,exp(p.y)-.001));
-}
-fn lobe_albedo(nv:f32,r:f32,f0:vec3f)->vec3f{
-    let ab=lobe_share(nv,r);
-    return f0*ab.x+ab.y;
+    return f0*sat(p.x)+vec3f(max(0.,exp(p.y)-.001));
 }
 fn integrated_sky(v:vec3f)->vec3f{
     let size=vec2f(textureDimensions(sky_image,0));

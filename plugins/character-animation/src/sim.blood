@@ -80,6 +80,21 @@ pub struct AnimationState {
     pub attention_roster: GazeRoster
     pub pose_cache: pe_codec.SortedMap<ActorJointCache>
 
+    // UE6-T3-E CoW-clean runtime tables (zero deep copies on untouched tables!)
+    pub kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>
+    pub kd_configs: pe_codec.SortedMap<PoseSearchConfig>
+    pub kd_inertializers: pe_codec.SortedMap<std.Cow<PoseInertializer>>
+    pub kd_last_results: pe_codec.SortedMap<PoseSearchResult>
+    pub choosers: pe_codec.SortedMap<std.Cow<ChooserTable>>
+    pub chooser_states: pe_codec.SortedMap<ActorChooserState>
+    pub retargeters: pe_codec.SortedMap<std.Cow<IkRetargeter>>
+    pub retarget_bindings: pe_codec.SortedMap<RetargetActorBinding>
+    pub retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>
+    pub facs_configs: pe_codec.SortedMap<FacsActorConfig>
+    pub facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>
+    pub skinning_configs: pe_codec.SortedMap<ActorSkinningConfig>
+    pub dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>
+
     // Compiler-checked `@world_coord` floating-origin anchor
     pub anchor: AnimWorldAnchor
 }
@@ -119,6 +134,19 @@ pub fn AnimationState.default() -> AnimationState {
         attention_history: HeadingHistory.default(),
         attention_roster: GazeRoster.default(),
         pose_cache: pe_codec.SortedMap.new<ActorJointCache>(),
+        kd_trees: pe_codec.SortedMap.new<std.Cow<LibraryKdIndex>>(),
+        kd_configs: pe_codec.SortedMap.new<PoseSearchConfig>(),
+        kd_inertializers: pe_codec.SortedMap.new<std.Cow<PoseInertializer>>(),
+        kd_last_results: pe_codec.SortedMap.new<PoseSearchResult>(),
+        choosers: pe_codec.SortedMap.new<std.Cow<ChooserTable>>(),
+        chooser_states: pe_codec.SortedMap.new<ActorChooserState>(),
+        retargeters: pe_codec.SortedMap.new<std.Cow<IkRetargeter>>(),
+        retarget_bindings: pe_codec.SortedMap.new<RetargetActorBinding>(),
+        retarget_outputs: pe_codec.SortedMap.new<std.Cow<RetargetPose>>(),
+        facs_configs: pe_codec.SortedMap.new<FacsActorConfig>(),
+        facs_rigs: pe_codec.SortedMap.new<std.Cow<FacsRig>>(),
+        skinning_configs: pe_codec.SortedMap.new<ActorSkinningConfig>(),
+        dq_palettes: pe_codec.SortedMap.new<std.Cow<ActorDqPalette>>(),
         anchor: AnimWorldAnchor.zero(),
     }
 }
@@ -212,6 +240,7 @@ pub fn AnimationState.seed_bind_poses(
             let _ = s.pose_cache.insert(actor_id.to_owned(), move cache)
         }
     }
+    dq_publish_all(0u32, s.config.skinning_mode, s.skinning_configs, s.pose_cache, mut s.dq_palettes)
     s.sync_anchor()
 }
 
@@ -258,6 +287,7 @@ pub fn AnimationState.seed_bind_poses_api<T, P: AnimPhysicsApi<T>, S: AnimPosesA
             let _ = s.pose_cache.insert(actor_id.to_owned(), move cache)
         }
     }
+    dq_publish_all(0u32, s.config.skinning_mode, s.skinning_configs, s.pose_cache, mut s.dq_palettes)
     s.sync_anchor()
 }
 
@@ -441,6 +471,8 @@ pub fn AnimationState.shift(mut s: AnimationState, delta: [f32; 3]) {
             }
         })
     }
+    // UE6 world-space DQ palettes, retarget pins & outputs (zero-cost no-op when empty)
+    ue6_shift_frame(mut s.dq_palettes, mut s.retarget_bindings, mut s.retarget_outputs, delta)
 }
 
 // ============================================================================
@@ -469,14 +501,26 @@ pub fn AnimationState.pre_physics_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     poses: S,
 ) fails { AnimError } {
     s.tick = tick
+    chooser_update_all(tick, s.choosers, mut s.chooser_states, mut s.movers)
     dialogue_update(tick, seed, s.utterances, s.speech_pages, mut s.dialogues)?
     physical_update_pre_physics_api<T, P, S>(tick, dt, s.puppets, mut s.drives, s.rigs, s.postures, s.pose_cache, mut physics, poses)?
-    matcher_update(
-        tick, s.libraries, s.contact_indices, s.motion_pages,
+    sync_library_kd_trees(s.config.pose_search_mode, s.libraries, s.motion_pages, mut s.kd_trees)
+    matcher_update_ex(
+        tick, s.config.pose_search_mode, s.libraries, s.contact_indices, s.motion_pages,
+        s.kd_trees, s.kd_configs, mut s.kd_inertializers, mut s.kd_last_results,
         mut s.movers, mut s.motion_details, mut s.followers,
         s.adaptations, s.postures, s.rigs,
     )?
-    motion_update_performers(tick, dt, seed, s.motion_banks, mut s.performers, mut s.legacy_tracks)
+    sync_bank_kd_trees(s.config.pose_search_mode, s.motion_banks, mut s.kd_trees)
+    motion_update_performers_ex(
+        tick, dt, seed, s.config.pose_search_mode, s.motion_banks,
+        s.kd_trees, s.kd_configs, mut s.kd_last_results,
+        mut s.performers, mut s.legacy_tracks,
+    )
+    facs_update_all(
+        tick, dt, s.config.facs, s.facs_configs,
+        s.performers, s.legacy_tracks, s.dialogues, mut s.facs_rigs,
+    )
 }
 
 @deterministic
@@ -512,11 +556,16 @@ pub fn AnimationState.animation_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
     )?
     let driven_counts = physical_project_all_api<T, P, S>(s.puppets, mut s.drives, s.rigs, mut s.postures, physics, poses)?
     publish_posture_poses_api<T, P, S>(tick, s.rigs, s.postures, physics, poses, mut s.pose_cache)
+    retarget_update_all_api<T, P, S>(
+        tick, s.retargeters, s.retarget_bindings, s.postures, physics, poses,
+        mut s.pose_cache, mut s.retarget_outputs,
+    )
     attention_update_api<T, P, S>(
         tick, seed, false, mut s.attention_plans, mut s.attentions,
         s.attention_styles, s.attention_members, mut s.attention_history,
         mut s.attention_roster, physics, poses, mut s.pose_cache,
     )?
+    dq_publish_all(tick, s.config.skinning_mode, s.skinning_configs, s.pose_cache, mut s.dq_palettes)
     bindings_apply_outputs(s.rigs, s.postures, mut s.pose_inputs, driven_counts)?
     s.sync_anchor()
 }
@@ -589,7 +638,102 @@ pub fn AnimationState.step_tick_world(
 }
 
 // ============================================================================
-// Psychoscript Query & Command Dispatchers (All 32 Methods from `sim.rs`)
+// Direct Venom APIs for UE6-T3-E (100k KD-Tree, 0-Alloc Choosers, IK Retargeter, FACS, DQ)
+// ============================================================================
+
+/// Registers a standalone `PoseKdTree` (e.g., 100k-frame locomotion DB) wrapped in `std.Cow`.
+pub fn AnimationState.register_pose_kdtree(mut s: AnimationState, id: str, move tree: PoseKdTree) {
+    let _ = s.kd_trees.insert(id.clone(), std.Cow.new(make_standalone_kd_index(move tree)))
+}
+
+/// Evaluates a registered `PoseKdTree` (standalone or derived library tree) in O(log N).
+@deterministic
+pub fn AnimationState.query_pose_kdtree(s: AnimationState, db_id: str, q: PosePerformerQuery) -> PoseSearchResult {
+    let .Some(cow) = s.kd_trees.get_view(db_id) else { return PoseSearchResult.empty() }
+    let cfg = resolve_kd_search_config(s.kd_configs, db_id)
+    cow.view().tree.query(q, cfg)
+}
+
+/// Registers a declarative `ChooserTable` wrapped in `std.Cow`.
+pub fn AnimationState.register_chooser(mut s: AnimationState, id: str, move table: ChooserTable) {
+    let _ = s.choosers.insert(id.clone(), std.Cow.new(move table))
+}
+
+/// Strictly 0-heap-allocation evaluation of a registered `ChooserTable`.
+@deterministic
+pub fn AnimationState.evaluate_chooser(s: AnimationState, table_id: str, ctx: ChooserContext) -> ChooserResult {
+    let .Some(cow) = s.choosers.get_view(table_id) else { return ChooserResult.none(0u32) }
+    cow.view().evaluate(ctx)
+}
+
+/// Registers a universal cross-proportion `IkRetargeter` wrapped in `std.Cow`.
+pub fn AnimationState.register_retargeter(mut s: AnimationState, id: str, move ret: IkRetargeter) {
+    let _ = s.retargeters.insert(id.clone(), std.Cow.new(move ret))
+}
+
+/// Retargets a source pose through a registered `IkRetargeter` with optional pin overrides.
+@deterministic
+pub fn AnimationState.retarget_pose(
+    s: AnimationState,
+    ret_id: str,
+    src_pose: RetargetPose,
+    pins: [RetargetPinOverride],
+) -> Option<RetargetPose> {
+    let .Some(cow) = s.retargeters.get_view(ret_id) else { return .None }
+    .Some(cow.view().retarget(src_pose, pins))
+}
+
+/// Sets per-actor 52-channel FACS configuration.
+pub fn AnimationState.set_facs_config(mut s: AnimationState, actor: str, move cfg: FacsActorConfig) {
+    let _ = s.facs_configs.insert(actor.clone(), move cfg)
+}
+
+/// Reads the live evaluated 52-channel ARKit/MetaHuman FACS weights for `actor`.
+@deterministic
+pub fn AnimationState.actor_facs_weights(s: AnimationState, actor: str) -> Option<[f32; 52]> {
+    let .Some(cow) = s.facs_rigs.get_view(actor) else { return .None }
+    .Some(cow.view().final_weights)
+}
+
+/// Sets per-actor skinning mode (`Lbs` | `DualQuat`) and blend factor `[0, 1]`.
+pub fn AnimationState.set_skinning_mode(mut s: AnimationState, actor: str, mode: SkinningMode, dq_blend: f32) {
+    let _ = s.skinning_configs.insert(actor.clone(), ActorSkinningConfig { mode, dq_blend: saturate(dq_blend) })
+    if mode is .Lbs && dq_blend <= 0.0f32 {
+        let _ = s.dq_palettes.remove(actor)
+    } else {
+        dq_publish_all(s.tick, s.config.skinning_mode, s.skinning_configs, s.pose_cache, mut s.dq_palettes)
+    }
+}
+
+/// Reads a single joint's live `DualQuat` from `actor`'s published skinning palette.
+@deterministic
+pub fn AnimationState.actor_dq_joint(s: AnimationState, actor: str, joint: u32) -> Option<DualQuat> {
+    let .Some(cow) = s.dq_palettes.get_view(actor) else { return .None }
+    let j = joint.to_u64()
+    let cur = cow.view().current.view_of()
+    if j < cur.len() { .Some(cur[j]) } else { .None }
+}
+
+/// Skins mesh vertices using `actor`'s live `DualQuat` and/or LBS joint matrices (`SimPool`-parallel).
+@deterministic
+pub fn AnimationState.skin_actor_vertices(s: AnimationState, actor: str, verts: [SkinVertexIn]) -> Vec<SkinVertexOut> {
+    let cfg = effective_skinning_config(s.config.skinning_mode, actor, s.skinning_configs)
+    let lbs_mats: Vec<pe_math.Mat4> = match s.pose_cache.get_view(actor) {
+        .Some(c) => c.current.clone()
+        .None => Vec.new<pe_math.Mat4>()
+    }
+    let dq_mats: Vec<DualQuat> = match s.dq_palettes.get_view(actor) {
+        .Some(pc) => pc.view().current.clone()
+        .None => {
+            let empty_inv = Vec.new<pe_math.Mat4>()
+            build_dq_skinning_palette(lbs_mats.view_of(), empty_inv.view_of())
+        }
+    }
+    skin_vertices_dq(verts, dq_mats.view_of(), lbs_mats.view_of(), cfg.dq_blend)
+}
+
+// ============================================================================
+// Psychoscript Query & Command Dispatchers (32 Legacy + UE6-T3-E Runtime Methods)
 // ============================================================================
 
 pub fn anim_is_query_method(method: str) -> bool {
@@ -597,6 +741,9 @@ pub fn anim_is_query_method(method: str) -> bool {
         || method == "match" || method == "clocks" || method == "gazeState" || method == "phase"
         || method == "physicalState" || method == "face" || method == "sampleBone"
         || method == "presentation" || method == "members" || method == "readComponent"
+        || method == "poseSearch" || method == "poseSearchState"
+        || method == "evaluateChooser" || method == "retarget"
+        || method == "facsState" || method == "skinning" || method == "skinVertices"
 }
 
 pub fn anim_is_command_method(method: str) -> bool {
@@ -606,6 +753,10 @@ pub fn anim_is_command_method(method: str) -> bool {
         || method == "physical" || method == "recover"
         || method == "line" || method == "transport" || method == "gaze"
         || method == "expression" || method == "direct" || method == "writeComponent"
+        || method == "poseSearchConfig" || method == "registerPoseDb"
+        || method == "registerChooser" || method == "bindChooser"
+        || method == "registerRetargeter" || method == "bindRetarget"
+        || method == "facs" || method == "skinningMode"
 }
 
 pub fn AnimationState.script_query_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
@@ -636,9 +787,9 @@ pub fn AnimationState.script_query_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>
     if method == "constraint" { return s.body_room.query_constraint(args) }
     if method == "joint" { return body_query_joint(args, s.rigs, s.postures) }
     if method == "match" {
-        return matcher_query_match(
-            args, tick, s.libraries, s.contact_indices, s.motion_pages,
-            s.movers, s.motion_details, s.adaptations, s.postures, s.rigs,
+        return matcher_query_match_ex(
+            args, tick, s.config.pose_search_mode, s.libraries, s.contact_indices, s.motion_pages,
+            s.kd_trees, s.kd_configs, s.movers, s.motion_details, s.adaptations, s.postures, s.rigs,
         )
     }
     if method == "clocks" { return matcher_query_clocks(args, s.movers, s.followers) }
@@ -669,6 +820,24 @@ pub fn AnimationState.script_query_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>
             .Some(j) => move j
             .None => "null"
         }
+    }
+    if method == "poseSearch" || method == "poseSearchState" {
+        return kdtree_query(method, args, s.config.pose_search_mode, s.kd_trees, s.kd_configs, s.kd_last_results)?
+    }
+    if method == "evaluateChooser" {
+        return chooser_query(args, s.choosers, s.chooser_states)?
+    }
+    if method == "retarget" {
+        return retarget_query(args, s.retargeters, s.retarget_bindings, s.retarget_outputs)?
+    }
+    if method == "facsState" {
+        return facs_query(args, s.facs_rigs)?
+    }
+    if method == "skinning" {
+        return dq_query_skinning(args, s.config.skinning_mode, s.skinning_configs, s.pose_cache, s.dq_palettes)?
+    }
+    if method == "skinVertices" {
+        return dq_query_skin_vertices(args, s.config.skinning_mode, s.skinning_configs, s.pose_cache, s.dq_palettes)?
     }
     fail anim_err("unknown animation query ${PLUGIN_ID}.${method}")
 }
@@ -770,6 +939,8 @@ pub fn AnimationState.script_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesAp
             })
             if d_ok { exists = true }
         }
+        if s.facs_rigs.remove(actor).is_some() { exists = true }
+        if s.kd_inertializers.remove(actor).is_some() { exists = true }
         return "{\"accepted\":${if exists { "true" } else { "false" }}}"
     }
     if method == "reach" || method == "release" || method == "grip" {
@@ -793,6 +964,35 @@ pub fn AnimationState.script_command_api<T, P: AnimPhysicsApi<T>, S: AnimPosesAp
         let .Some(patch) = json_get(args, "patch") else { fail anim_err("writeComponent requires patch") }
         s.patch_component_json(entity, comp, patch)?
         return "{\"accepted\":true}"
+    }
+    if method == "poseSearchConfig" || method == "registerPoseDb" {
+        let (next_mode, resp) = kdtree_handle_command(
+            method, args, s.config.pose_search_mode, mut s.kd_trees, mut s.kd_configs,
+        )?
+        s.config.pose_search_mode = next_mode
+        if method == "poseSearchConfig" {
+            sync_library_kd_trees(s.config.pose_search_mode, s.libraries, s.motion_pages, mut s.kd_trees)
+            sync_bank_kd_trees(s.config.pose_search_mode, s.motion_banks, mut s.kd_trees)
+        }
+        return move resp
+    }
+    if method == "registerChooser" || method == "bindChooser" {
+        return chooser_handle_command(method, args, tick, mut s.choosers, mut s.chooser_states)?
+    }
+    if method == "registerRetargeter" || method == "bindRetarget" {
+        return retarget_handle_command(method, args, mut s.retargeters, mut s.retarget_bindings)?
+    }
+    if method == "facs" {
+        let (next_g, resp) = facs_handle_command(args, s.config.facs, mut s.facs_configs, mut s.facs_rigs)?
+        s.config.facs = next_g
+        return move resp
+    }
+    if method == "skinningMode" {
+        let (next_m, resp) = dq_handle_command(
+            args, tick, s.config.skinning_mode, mut s.skinning_configs, s.pose_cache, mut s.dq_palettes,
+        )?
+        s.config.skinning_mode = next_m
+        return move resp
     }
     fail anim_err("unknown animation command ${PLUGIN_ID}.${method}")
 }
@@ -886,6 +1086,9 @@ impl pe_plugin.PluginState for AnimationState {
         s.attention_roster.encode(mut w)
         w.u32(s.pose_cache.len().to_u32())
         for i in 0u64..s.pose_cache.len() { if s.pose_cache.key_at(i) is .Some(k) && s.pose_cache.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        if has_ue6_state(s) {
+            encode_ue6_trailer(s, mut w)
+        }
         w.into_vec()
     }
 
@@ -1029,8 +1232,25 @@ priv fn AnimationState.restore_inner(mut s: AnimationState, bytes: [u8]) fails {
     let pose_cache = pe_codec.SortedMap.with_capacity<ActorJointCache>(n)
     for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = ActorJointCache.decode(mut r, bytes)?; let _ = pose_cache.insert(move k, move v) }
 
-    if r.remaining(bytes) != 0u64 {
-        fail anim_err("trailing bytes in pe-animation snapshot")
+    let has_trailer = r.remaining(bytes) != 0u64
+    if has_trailer {
+        // Parse & validate the tagged `AUE6` v1 trailer before committing legacy fields;
+        // any non-`AUE6` trailing byte fails with `"trailing bytes in pe-animation snapshot"`.
+        decode_ue6_trailer(mut s, mut r, bytes)?
+    } else {
+        s.kd_trees = pe_codec.SortedMap.new<std.Cow<LibraryKdIndex>>()
+        s.kd_configs = pe_codec.SortedMap.new<PoseSearchConfig>()
+        s.kd_inertializers = pe_codec.SortedMap.new<std.Cow<PoseInertializer>>()
+        s.kd_last_results = pe_codec.SortedMap.new<PoseSearchResult>()
+        s.choosers = pe_codec.SortedMap.new<std.Cow<ChooserTable>>()
+        s.chooser_states = pe_codec.SortedMap.new<ActorChooserState>()
+        s.retargeters = pe_codec.SortedMap.new<std.Cow<IkRetargeter>>()
+        s.retarget_bindings = pe_codec.SortedMap.new<RetargetActorBinding>()
+        s.retarget_outputs = pe_codec.SortedMap.new<std.Cow<RetargetPose>>()
+        s.facs_configs = pe_codec.SortedMap.new<FacsActorConfig>()
+        s.facs_rigs = pe_codec.SortedMap.new<std.Cow<FacsRig>>()
+        s.skinning_configs = pe_codec.SortedMap.new<ActorSkinningConfig>()
+        s.dq_palettes = pe_codec.SortedMap.new<std.Cow<ActorDqPalette>>()
     }
 
     s.tick = tick
@@ -1066,6 +1286,8 @@ priv fn AnimationState.restore_inner(mut s: AnimationState, bytes: [u8]) fails {
     s.attention_history = move attention_history
     s.attention_roster = move attention_roster
     s.pose_cache = move pose_cache
+    sync_library_kd_trees(s.config.pose_search_mode, s.libraries, s.motion_pages, mut s.kd_trees)
+    sync_bank_kd_trees(s.config.pose_search_mode, s.motion_banks, mut s.kd_trees)
     s.sync_anchor()
 }
 
@@ -1157,6 +1379,54 @@ impl pe_plugin.SimPlugin<AnimationState> for AnimationSimPlugin {
                     history: v.history, incoming: v.incoming, prior: v.prior, solved: v.solved,
                 })
             }
+            // Carry UE6 actor & registry entries via CoW handles (zero deep copies!)
+            if prev.kd_trees.get_view(id) is .Some(v) { let _ = next.kd_trees.insert(id.clone(), v.to_owned()) }
+            if prev.kd_configs.get_view(id) is .Some(v) {
+                let _ = next.kd_configs.insert(id.clone(), PoseSearchConfig {
+                    same_clip_bonus: v.same_clip_bonus, exact_full_dim: v.exact_full_dim,
+                    min_blend_jump_frames: v.min_blend_jump_frames, blend_duration: v.blend_duration, max_leaves: v.max_leaves,
+                })
+            }
+            if prev.kd_inertializers.get_view(id) is .Some(v) { let _ = next.kd_inertializers.insert(id.clone(), v.to_owned()) }
+            if prev.kd_last_results.get_view(id) is .Some(v) {
+                let _ = next.kd_last_results.insert(id.clone(), PoseSearchResult {
+                    frame_index: v.frame_index, clip_id: v.clip_id, frame_in_clip: v.frame_in_clip,
+                    cost: v.cost, pca_dist_sq: v.pca_dist_sq, nodes_visited: v.nodes_visited,
+                    leaves_visited: v.leaves_visited, trigger_inertialize: v.trigger_inertialize, blend_duration: v.blend_duration,
+                })
+            }
+            if prev.choosers.get_view(id) is .Some(v) { let _ = next.choosers.insert(id.clone(), v.to_owned()) }
+            if prev.chooser_states.get_view(id) is .Some(v) {
+                let ctx_copy = ChooserContext {
+                    enum_vals: v.ctx.enum_vals,
+                    bool_vals: v.ctx.bool_vals,
+                    num_vals: v.ctx.num_vals,
+                    tag_vals: v.ctx.tag_vals,
+                }
+                let _ = next.chooser_states.insert(id.clone(), ActorChooserState {
+                    table: v.table.clone(), ctx: move ctx_copy, auto_apply_mover: v.auto_apply_mover,
+                    last_result: v.last_result, last_tick: v.last_tick,
+                })
+            }
+            if prev.retargeters.get_view(id) is .Some(v) { let _ = next.retargeters.insert(id.clone(), v.to_owned()) }
+            if prev.retarget_bindings.get_view(id) is .Some(v) {
+                let _ = next.retarget_bindings.insert(id.clone(), RetargetActorBinding {
+                    retargeter: v.retargeter.clone(), source_actor: clone_opt_str(v.source_actor),
+                    apply_to_pose_cache: v.apply_to_pose_cache, pins: v.pins.clone(),
+                })
+            }
+            if prev.retarget_outputs.get_view(id) is .Some(v) { let _ = next.retarget_outputs.insert(id.clone(), v.to_owned()) }
+            if prev.facs_configs.get_view(id) is .Some(v) {
+                let _ = next.facs_configs.insert(id.clone(), FacsActorConfig {
+                    enabled: v.enabled, smoothing: v.smoothing, blink_merge: v.blink_merge,
+                    lip_sync_merge: v.lip_sync_merge, emotion: v.emotion, overrides: v.overrides.clone(),
+                })
+            }
+            if prev.facs_rigs.get_view(id) is .Some(v) { let _ = next.facs_rigs.insert(id.clone(), v.to_owned()) }
+            if prev.skinning_configs.get_view(id) is .Some(v) {
+                let _ = next.skinning_configs.insert(id.clone(), ActorSkinningConfig { mode: v.mode, dq_blend: v.dq_blend })
+            }
+            if prev.dq_palettes.get_view(id) is .Some(v) { let _ = next.dq_palettes.insert(id.clone(), v.to_owned()) }
         }
         next.sync_anchor()
     }

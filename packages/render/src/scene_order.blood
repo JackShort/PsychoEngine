@@ -68,6 +68,7 @@ struct SceneryOrder {
     latest: [u32; 12] = [0u32; 12]
     feedback: bool = false
     hidden_tags: bool = false
+    has_mdi: bool = false
 }
 
 fn order_visibility_group(
@@ -149,6 +150,7 @@ fn Scenery.order_scene(
             k.buffer(.Geometry, "scenery feedback", 48u64, gpu.BUF_MAP_READ)?,
             k.buffer(.Geometry, "scenery feedback", 48u64, gpu.BUF_MAP_READ)?,
         ]
+        has_mdi: k.dev.has_multi_draw_indirect()
     })
 }
 
@@ -194,13 +196,31 @@ fn SceneryOrder.answer(mut o: SceneryOrder, i: u64, bytes: [u8]) {
     o.feedback = true
 }
 
+/// Records one or more compacted indexed indirect draws, emitting native `OP_MULTI_DRAW_INDIRECT`
+/// when the active GPU device granted `FEAT_MULTI_DRAW_INDIRECT` (or when batching `draw_count > 1`),
+/// with a portable `draw_indexed_indirect` fallback otherwise.
+pub fn encode_scene_order_draw_indirect(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    args: pe_gpu_abi.Buffer,
+    offset_bytes: u32,
+    draw_count: u32,
+    has_mdi: bool,
+) {
+    if draw_count == 0u32 { return }
+    if has_mdi || draw_count > 1u32 {
+        enc.multi_draw_indexed_indirect(args, offset_bytes, draw_count)
+    } else {
+        enc.draw_indexed_indirect(args, offset_bytes)
+    }
+}
+
 /// Draw regular scenery while the painter has the scenery pipeline bound.
 fn Scenery.draw_ranges(s: Scenery, mut e: pe_gpu_abi.CommandEncoder, source: pe_gpu_abi.Buffer, runs: [[u32; 2]], shadow: bool, factor: u32) {
     let compact = !shadow && factor == 1u32 && !s.order.is_empty() && !s.order[0u64].hidden_tags
     if compact {
         let stages = s.order[0u64].stages
         e.set_index_buffer(stages.sorted, .U32, 0u32, 0u32)
-        e.draw_indexed_indirect(stages.args, 0u32)
+        encode_scene_order_draw_indirect(mut e, stages.args, 0u32, 1u32, s.order[0u64].has_mdi)
     }
     if compact && s.props.is_empty() { return }
     e.set_index_buffer(source, .U32, 0u32, 0u32)

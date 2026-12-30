@@ -1,0 +1,1335 @@
+/// Runtime NanoVDB-Class `SVT1` Sparse Volume Decoder & GPU Multi-Scattering Heterogeneous
+/// Volume Shadow + Planck Blackbody Fire Renderer for `pe-fluids` (`FluidsRenderInst` &
+/// `FluidsPresentation`).
+///
+/// Decodes `SVT1` sparse volumes authored by `pe-fluid-studio` (`fluid.bake` with `format: "svt1"`)
+/// or packs live 3D gas/fire `FluidRegion`s into sparse `8x8x8` GPU bricks, then executes the
+/// portable 3-pass compute pipeline (`cs_volume_shadow` -> `cs_world_shadow_map` -> `cs_volume_march`)
+/// using 2 compact uniform buffers + strictly 5 storage buffers (`<= 5`).
+///
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Every `@derive(Copy)` struct is strictly `< 104 B`.
+namespace pe_fluids
+
+pub const SVT1_MAGIC: [u8; 4] = [83u8, 86u8, 84u8, 49u8] // "SVT1"
+pub const SVT1_VERSION: u32 = 1u32
+pub const SVT1_BRICK_EDGE: u32 = 8u32
+pub const SVT1_BRICK_VOXELS: u64 = 512u64
+pub const SVT1_QUANT_FP16: u32 = 0u32
+pub const SVT1_QUANT_UNORM16: u32 = 1u32
+pub const FLUIDS_HETERO_STORAGE_BUFFERS: u32 = 5u32
+
+priv const SVT1_COMP_ALL_ZERO: u8 = 0u8
+priv const SVT1_COMP_CONSTANT: u8 = 1u8
+priv const SVT1_COMP_RLE16: u8 = 2u8
+priv const SVT1_COMP_RAW16: u8 = 3u8
+priv const SVT1_MAX_AXIS_BRICKS: u32 = 1024u32
+priv const SVT1_MAX_GRID_BRICKS: u64 = 4_194_304u64
+priv const SVT1_MAX_ACTIVE_BRICKS: u64 = 262_144u64
+
+/// Embedded 1:1 portable WebGPU compute shader matching `plugins/fluid-studio/shaders/heterogeneous_volume.wgsl`.
+pub const WGSL_FLUIDS_HETEROGENEOUS_VOLUME: str = r#"struct HeteroGridParams {
+    origin_cell: vec4f,
+    brick_dims_count: vec4u,
+    sun_dir_ext: vec4f,
+    sun_rgb_albedo: vec4f,
+    phase_scatter: vec4f,
+}
+
+struct HeteroRenderParams {
+    cam_pos_fov: vec4f,
+    cam_right_w: vec4f,
+    cam_up_h: vec4f,
+    cam_fwd_step: vec4f,
+    ambient_emit: vec4f,
+    shadow_march_cfg: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> grid: HeteroGridParams;
+@group(0) @binding(1) var<uniform> render: HeteroRenderParams;
+@group(0) @binding(2) var<storage, read> brick_indirection: array<u32>;
+@group(0) @binding(3) var<storage, read> brick_voxels: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> shadow_lut: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> world_shadow_map: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> output_image: array<vec4f>;
+
+const PI: f32 = 3.141592653589793;
+const INV_4PI: f32 = 0.07957747154594767;
+const BRICK_EDGE_F: f32 = 8.0;
+const BRICK_VOXELS: u32 = 512u;
+
+fn svt_grid_total() -> u32 {
+    return grid.brick_dims_count.x * grid.brick_dims_count.y * grid.brick_dims_count.z;
+}
+
+fn svt_lookup_brick(bc: vec3i) -> u32 {
+    let dims = vec3i(
+        i32(grid.brick_dims_count.x),
+        i32(grid.brick_dims_count.y),
+        i32(grid.brick_dims_count.z),
+    );
+    if bc.x < 0 || bc.y < 0 || bc.z < 0 || bc.x >= dims.x || bc.y >= dims.y || bc.z >= dims.z {
+        return 0u;
+    }
+    let flat = u32(bc.x) + grid.brick_dims_count.x * (u32(bc.y) + grid.brick_dims_count.y * u32(bc.z));
+    return brick_indirection[flat];
+}
+
+fn svt_unpack_brick_coord(active_idx: u32) -> vec3u {
+    let packed = brick_indirection[svt_grid_total() + active_idx];
+    return vec3u(packed & 0x3ffu, (packed >> 10u) & 0x3ffu, (packed >> 20u) & 0x3ffu);
+}
+
+fn svt_local_index(lc: vec3u) -> u32 {
+    return lc.x + 8u * (lc.y + 8u * lc.z);
+}
+
+fn svt_read_voxel_raw(vc: vec3i) -> vec4f {
+    let bc = vec3i(
+        vc.x >> 3u,
+        vc.y >> 3u,
+        vc.z >> 3u,
+    );
+    if vc.x < 0 || vc.y < 0 || vc.z < 0 {
+        return vec4f(0.0);
+    }
+    let slot_p1 = svt_lookup_brick(bc);
+    if slot_p1 == 0u {
+        return vec4f(0.0);
+    }
+    let lc = vec3u(u32(vc.x & 7), u32(vc.y & 7), u32(vc.z & 7));
+    let idx = (slot_p1 - 1u) * BRICK_VOXELS + svt_local_index(lc);
+    let raw = brick_voxels[idx];
+    let dt = unpack2x16float(raw.x);
+    let fs = unpack2x16float(raw.y);
+    return vec4f(dt.x, dt.y, fs.x, fs.y);
+}
+
+fn svt_read_shadow_raw(vc: vec3i) -> vec4f {
+    if vc.x < 0 || vc.y < 0 || vc.z < 0 {
+        return vec4f(0.0, 1.0, 1.0, 1.0);
+    }
+    let bc = vec3i(vc.x >> 3u, vc.y >> 3u, vc.z >> 3u);
+    let slot_p1 = svt_lookup_brick(bc);
+    if slot_p1 == 0u {
+        return vec4f(0.0, 1.0, 1.0, 1.0);
+    }
+    let lc = vec3u(u32(vc.x & 7), u32(vc.y & 7), u32(vc.z & 7));
+    return shadow_lut[(slot_p1 - 1u) * BRICK_VOXELS + svt_local_index(lc)];
+}
+
+fn svt_sample_trilinear(p_cells: vec3f) -> vec4f {
+    let q = p_cells - vec3f(0.5);
+    let base_f = floor(q);
+    let frac = q - base_f;
+    let base_i = vec3i(base_f);
+    var acc = vec4f(0.0);
+    for (var kz: i32 = 0; kz < 2; kz = kz + 1) {
+        let wz = select(1.0 - frac.z, frac.z, kz == 1);
+        for (var ky: i32 = 0; ky < 2; ky = ky + 1) {
+            let wyz = wz * select(1.0 - frac.y, frac.y, ky == 1);
+            for (var kx: i32 = 0; kx < 2; kx = kx + 1) {
+                let w = wyz * select(1.0 - frac.x, frac.x, kx == 1);
+                acc = acc + w * svt_read_voxel_raw(base_i + vec3i(kx, ky, kz));
+            }
+        }
+    }
+    return acc;
+}
+
+fn svt_sample_shadow_trilinear(p_cells: vec3f) -> vec4f {
+    let q = p_cells - vec3f(0.5);
+    let base_f = floor(q);
+    let frac = q - base_f;
+    let base_i = vec3i(base_f);
+    var acc = vec4f(0.0);
+    for (var kz: i32 = 0; kz < 2; kz = kz + 1) {
+        let wz = select(1.0 - frac.z, frac.z, kz == 1);
+        for (var ky: i32 = 0; ky < 2; ky = ky + 1) {
+            let wyz = wz * select(1.0 - frac.y, frac.y, ky == 1);
+            for (var kx: i32 = 0; kx < 2; kx = kx + 1) {
+                let w = wyz * select(1.0 - frac.x, frac.x, kx == 1);
+                acc = acc + w * svt_read_shadow_raw(base_i + vec3i(kx, ky, kz));
+            }
+        }
+    }
+    return acc;
+}
+
+fn ray_box_cells(ro: vec3f, rd: vec3f) -> vec2f {
+    let box_max = vec3f(
+        f32(grid.brick_dims_count.x) * BRICK_EDGE_F,
+        f32(grid.brick_dims_count.y) * BRICK_EDGE_F,
+        f32(grid.brick_dims_count.z) * BRICK_EDGE_F,
+    );
+    var t_near: f32 = 0.0;
+    var t_far: f32 = 1e30;
+    for (var ax: u32 = 0u; ax < 3u; ax = ax + 1u) {
+        let d = rd[ax];
+        let o = ro[ax];
+        let hi = box_max[ax];
+        if abs(d) < 1e-7 {
+            if o < 0.0 || o > hi {
+                return vec2f(1.0, 0.0);
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            var t0 = (0.0 - o) * inv_d;
+            var t1 = (hi - o) * inv_d;
+            if t0 > t1 {
+                let tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+            t_near = max(t_near, t0);
+            t_far = min(t_far, t1);
+        }
+    }
+    return vec2f(t_near, t_far);
+}
+
+fn svt_brick_exit_dist(p: vec3f, rd: vec3f) -> f32 {
+    let b_lo = floor(p / BRICK_EDGE_F) * BRICK_EDGE_F;
+    let b_hi = b_lo + vec3f(BRICK_EDGE_F);
+    var best: f32 = 1e30;
+    for (var ax: u32 = 0u; ax < 3u; ax = ax + 1u) {
+        let d = rd[ax];
+        if abs(d) > 1e-6 {
+            let face_pos = select(b_lo[ax], b_hi[ax], d > 0.0);
+            let dist_ax = (face_pos - p[ax]) / d;
+            if dist_ax > 1e-4 && dist_ax < best {
+                best = dist_ax;
+            }
+        }
+    }
+    return min(best, 16.0) + 1e-3;
+}
+
+fn cie_gauss(lam: f32, mu: f32, s1: f32, s2: f32) -> f32 {
+    let t = (lam - mu) * select(s2, s1, lam < mu);
+    return exp(-0.5 * t * t);
+}
+
+fn planck_xyz_raw(kelvin: f32) -> vec3f {
+    let tk = clamp(kelvin, 800.0, 12000.0);
+    var sx: f32 = 0.0;
+    var sy: f32 = 0.0;
+    var sz: f32 = 0.0;
+    for (var n: u32 = 0u; n < 16u; n = n + 1u) {
+        let lam = 385.0 + 22.0 * f32(n);
+        let lm = lam * 1e-3;
+        let lm5 = lm * lm * lm * lm * lm;
+        let exponent = min(14387.77 / (lm * tk), 80.0);
+        let rad = 1.0 / (lm5 * max(exp(exponent) - 1.0, 1e-12));
+        let wx = 0.362 * cie_gauss(lam, 442.0, 0.0624, 0.0374)
+            + 1.056 * cie_gauss(lam, 599.8, 0.0264, 0.0323)
+            - 0.065 * cie_gauss(lam, 501.1, 0.0490, 0.0382);
+        let wy = 0.821 * cie_gauss(lam, 568.8, 0.0213, 0.0247)
+            + 0.286 * cie_gauss(lam, 530.9, 0.0613, 0.0322);
+        let wz = 1.217 * cie_gauss(lam, 437.0, 0.0845, 0.0278)
+            + 0.681 * cie_gauss(lam, 459.0, 0.0385, 0.0725);
+        sx = sx + rad * wx;
+        sy = sy + rad * wy;
+        sz = sz + rad * wz;
+    }
+    return vec3f(sx, sy, sz);
+}
+
+fn planck_blackbody_rgb(kelvin: f32) -> vec3f {
+    if kelvin < 950.0 {
+        return vec3f(0.0);
+    }
+    let norm_y = max(planck_xyz_raw(1900.0).y, 1e-12);
+    let xyz = planck_xyz_raw(kelvin) / norm_y;
+    let r = max(3.2406 * xyz.x - 1.5372 * xyz.y - 0.4986 * xyz.z, 0.0);
+    let g = max(-0.9689 * xyz.x + 1.8758 * xyz.y + 0.0415 * xyz.z, 0.0);
+    let b = max(0.0557 * xyz.x - 0.2040 * xyz.y + 1.0570 * xyz.z, 0.0);
+    let onset = clamp((kelvin - 950.0) / 100.0, 0.0, 1.0);
+    return vec3f(r, g, b) * (onset * onset);
+}
+
+fn hg_phase(cos_theta: f32, g_aniso: f32) -> f32 {
+    let g2 = g_aniso * g_aniso;
+    let denom = max(1.0 + g2 - 2.0 * g_aniso * cos_theta, 1e-4);
+    return (1.0 - g2) * INV_4PI / (denom * sqrt(denom));
+}
+
+fn dual_lobe_phase(cos_theta: f32, g_fwd: f32, g_back: f32, mix_w: f32) -> f32 {
+    return (1.0 - mix_w) * hg_phase(cos_theta, g_fwd) + mix_w * hg_phase(cos_theta, g_back);
+}
+
+fn beer_powder_term(tau: f32, strength: f32) -> f32 {
+    return 1.0 - strength * exp(-2.0 * max(tau, 0.0));
+}
+
+fn wrenninge_multi_scatter(
+    tau: f32,
+    cos_theta: f32,
+    g_fwd: f32,
+    g_back: f32,
+    mix_w: f32,
+    powder_str: f32,
+    octaves: u32,
+) -> f32 {
+    let n_oct = clamp(octaves, 1u, 6u);
+    var a_pow: f32 = 1.0;
+    var b_pow: f32 = 1.0;
+    var c_pow: f32 = 1.0;
+    var total: f32 = 0.0;
+    let powder = beer_powder_term(tau, powder_str);
+    let silver_blend = clamp(0.5 + 0.5 * cos_theta, 0.0, 1.0);
+    let powder_mod = mix(powder, 1.0, silver_blend * 0.65);
+    for (var n: u32 = 0u; n < n_oct; n = n + 1u) {
+        let trans_n = exp(-b_pow * tau);
+        let phase_n = dual_lobe_phase(cos_theta, c_pow * g_fwd, c_pow * g_back, mix_w);
+        let term = a_pow * trans_n * phase_n;
+        total = total + select(term, term * powder_mod, n == 0u);
+        a_pow = a_pow * 0.52;
+        b_pow = b_pow * 0.48;
+        c_pow = c_pow * 0.50;
+    }
+    return total;
+}
+
+fn march_optical_depth(p_cells: vec3f, dir: vec3f, max_march_steps: u32) -> f32 {
+    let span = ray_box_cells(p_cells, dir);
+    if span.y <= span.x {
+        return 0.0;
+    }
+    let cell_size = grid.origin_cell.w;
+    let ext_scale = grid.sun_dir_ext.w;
+    var t_cur: f32 = max(span.x, 0.25);
+    var tau: f32 = 0.0;
+    var dt_cells: f32 = 0.75;
+    for (var i: u32 = 0u; i < max_march_steps; i = i + 1u) {
+        if t_cur >= span.y || tau > 24.0 {
+            break;
+        }
+        let pos = p_cells + dir * t_cur;
+        let bc = vec3i(floor(pos / BRICK_EDGE_F));
+        let exit_d = svt_brick_exit_dist(pos, dir);
+        if svt_lookup_brick(bc) == 0u {
+            t_cur = t_cur + exit_d;
+            continue;
+        }
+        let seg = min(dt_cells, min(exit_d, span.y - t_cur));
+        let mid_pos = pos + dir * (0.5 * seg);
+        let vox = svt_sample_trilinear(mid_pos);
+        let sigma_t = max(vox.x + 0.35 * vox.z, 0.0) * ext_scale;
+        tau = tau + sigma_t * seg * cell_size;
+        t_cur = t_cur + seg;
+        dt_cells = min(dt_cells * 1.03, 2.5);
+    }
+    return tau;
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_volume_shadow(
+    @builtin(workgroup_id) wg: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+) {
+    let b_idx = wg.x;
+    if b_idx >= grid.brick_dims_count.w {
+        return;
+    }
+    let lc = vec3u(lid.x, lid.y, wg.z * 4u + lid.z);
+    if lc.x >= 8u || lc.y >= 8u || lc.z >= 8u {
+        return;
+    }
+    let bc = svt_unpack_brick_coord(b_idx);
+    let p_cells = vec3f(
+        f32(bc.x * 8u + lc.x) + 0.5,
+        f32(bc.y * 8u + lc.y) + 0.5,
+        f32(bc.z * 8u + lc.z) + 0.5,
+    );
+    let sun_dir = normalize(grid.sun_dir_ext.xyz);
+    let max_steps = u32(max(render.shadow_march_cfg.z, 32.0));
+    let tau = march_optical_depth(p_cells, sun_dir, max_steps);
+    let t_direct = exp(-tau);
+    let octaves = u32(max(render.shadow_march_cfg.w, 1.0));
+    var ms_trans: f32 = 0.0;
+    var a_pow: f32 = 1.0;
+    var b_pow: f32 = 1.0;
+    var weight_sum: f32 = 0.0;
+    for (var n: u32 = 0u; n < clamp(octaves, 1u, 6u); n = n + 1u) {
+        ms_trans = ms_trans + a_pow * exp(-b_pow * tau);
+        weight_sum = weight_sum + a_pow;
+        a_pow = a_pow * 0.52;
+        b_pow = b_pow * 0.48;
+    }
+    let ms_norm = ms_trans / max(weight_sum, 1e-6);
+    let powder = beer_powder_term(tau, grid.phase_scatter.w);
+    let out_idx = b_idx * BRICK_VOXELS + svt_local_index(lc);
+    shadow_lut[out_idx] = vec4f(tau, t_direct, ms_norm, powder);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_world_shadow_map(@builtin(global_invocation_id) gid: vec3u) {
+    let sm_w = u32(max(render.shadow_march_cfg.x, 1.0));
+    let sm_h = u32(max(render.shadow_march_cfg.y, 1.0));
+    if gid.x >= sm_w || gid.y >= sm_h {
+        return;
+    }
+    let sun_dir = normalize(grid.sun_dir_ext.xyz);
+    let ref_up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun_dir.y) > 0.95);
+    let light_u = normalize(cross(ref_up, sun_dir));
+    let light_v = cross(sun_dir, light_u);
+
+    let box_cells = vec3f(
+        f32(grid.brick_dims_count.x) * BRICK_EDGE_F,
+        f32(grid.brick_dims_count.y) * BRICK_EDGE_F,
+        f32(grid.brick_dims_count.z) * BRICK_EDGE_F,
+    );
+    let center = 0.5 * box_cells;
+    let radius = 0.5 * length(box_cells);
+
+    let u_ndc = ((f32(gid.x) + 0.5) / f32(sm_w)) * 2.0 - 1.0;
+    let v_ndc = ((f32(gid.y) + 0.5) / f32(sm_h)) * 2.0 - 1.0;
+    let ray_dir = -sun_dir;
+    let ray_org = center + sun_dir * (radius + 1.0) + light_u * (u_ndc * radius) + light_v * (v_ndc * radius);
+
+    let span = ray_box_cells(ray_org, ray_dir);
+    let out_idx = gid.x + sm_w * gid.y;
+    if span.y <= span.x {
+        world_shadow_map[out_idx] = vec4f(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    let cell_size = grid.origin_cell.w;
+    let ext_scale = grid.sun_dir_ext.w;
+    let seg_len = span.y - span.x;
+    let t_split1 = span.x + seg_len * 0.33333334;
+    let t_split2 = span.x + seg_len * 0.66666669;
+    let max_steps = u32(max(render.shadow_march_cfg.z, 32.0));
+
+    var t_cur: f32 = span.x + 1e-3;
+    var tau0: f32 = 0.0;
+    var tau1: f32 = 0.0;
+    var tau2: f32 = 0.0;
+    let step_c = max(render.cam_fwd_step.w, 0.5);
+    for (var i: u32 = 0u; i < max_steps; i = i + 1u) {
+        if t_cur >= span.y || (tau0 + tau1 + tau2) > 24.0 {
+            break;
+        }
+        let pos = ray_org + ray_dir * t_cur;
+        let bc = vec3i(floor(pos / BRICK_EDGE_F));
+        let exit_d = svt_brick_exit_dist(pos, ray_dir);
+        if svt_lookup_brick(bc) == 0u {
+            t_cur = t_cur + exit_d;
+            continue;
+        }
+        let seg = min(step_c, min(exit_d, span.y - t_cur));
+        let mid_pos = pos + ray_dir * (0.5 * seg);
+        let vox = svt_sample_trilinear(mid_pos);
+        let d_tau = max(vox.x + 0.35 * vox.z, 0.0) * ext_scale * seg * cell_size;
+        let t_mid = t_cur + 0.5 * seg;
+        if t_mid < t_split1 {
+            tau0 = tau0 + d_tau;
+        } else if t_mid < t_split2 {
+            tau1 = tau1 + d_tau;
+        } else {
+            tau2 = tau2 + d_tau;
+        }
+        t_cur = t_cur + seg;
+    }
+    let total_tau = tau0 + tau1 + tau2;
+    world_shadow_map[out_idx] = vec4f(tau0, tau1, tau2, exp(-total_tau));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_volume_march(@builtin(global_invocation_id) gid: vec3u) {
+    let img_w = u32(max(render.cam_right_w.w, 1.0));
+    let img_h = u32(max(render.cam_up_h.w, 1.0));
+    if gid.x >= img_w || gid.y >= img_h {
+        return;
+    }
+    let out_idx = gid.x + img_w * gid.y;
+    let aspect = f32(img_w) / f32(img_h);
+    let tan_half = render.cam_pos_fov.w;
+    let ndc_x = ((f32(gid.x) + 0.5) / f32(img_w)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(img_h)) * 2.0;
+
+    let ray_dir = normalize(
+        render.cam_fwd_step.xyz
+            + render.cam_right_w.xyz * (ndc_x * aspect * tan_half)
+            + render.cam_up_h.xyz * (ndc_y * tan_half)
+    );
+    let cell_size = grid.origin_cell.w;
+    let ro_cells = (render.cam_pos_fov.xyz - grid.origin_cell.xyz) / cell_size;
+
+    let span = ray_box_cells(ro_cells, ray_dir);
+    if span.y <= span.x {
+        output_image[out_idx] = vec4f(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    let sun_dir = normalize(grid.sun_dir_ext.xyz);
+    let ext_scale = grid.sun_dir_ext.w;
+    let sun_rgb = grid.sun_rgb_albedo.xyz;
+    let albedo = clamp(grid.sun_rgb_albedo.w, 0.0, 0.999);
+    let g_fwd = grid.phase_scatter.x;
+    let g_back = grid.phase_scatter.y;
+    let mix_w = grid.phase_scatter.z;
+    let powder_str = grid.phase_scatter.w;
+    let amb_rgb = render.ambient_emit.xyz;
+    let emit_scale = render.ambient_emit.w;
+    let step_cells = max(render.cam_fwd_step.w, 0.25);
+    let max_steps = u32(max(render.shadow_march_cfg.z, 32.0));
+    let octaves = u32(max(render.shadow_march_cfg.w, 1.0));
+    let cos_theta = dot(ray_dir, sun_dir);
+
+    var t_cur: f32 = span.x + 1e-3;
+    var radiance = vec3f(0.0);
+    var transmittance: f32 = 1.0;
+
+    for (var i: u32 = 0u; i < max_steps; i = i + 1u) {
+        if t_cur >= span.y || transmittance < 1e-3 {
+            break;
+        }
+        let pos = ro_cells + ray_dir * t_cur;
+        let bc = vec3i(floor(pos / BRICK_EDGE_F));
+        let exit_d = svt_brick_exit_dist(pos, ray_dir);
+        if svt_lookup_brick(bc) == 0u {
+            t_cur = t_cur + exit_d;
+            continue;
+        }
+        let seg = min(step_cells, min(exit_d, span.y - t_cur));
+        let mid_pos = pos + ray_dir * (0.5 * seg);
+        let vox = svt_sample_trilinear(mid_pos);
+        let density = max(vox.x, 0.0);
+        let temp_k = max(vox.y, 0.0);
+        let fuel = max(vox.z, 0.0);
+
+        let sigma_t = (density + 0.35 * fuel) * ext_scale;
+        let sigma_s = density * ext_scale * albedo;
+        let ds_world = seg * cell_size;
+
+        var in_scatter = vec3f(0.0);
+        if sigma_s > 1e-6 {
+            let sh = svt_sample_shadow_trilinear(mid_pos);
+            let sun_ms = wrenninge_multi_scatter(sh.x, cos_theta, g_fwd, g_back, mix_w, powder_str, octaves);
+            let amb_ms = amb_rgb * (0.35 + 0.65 * sh.z) * INV_4PI;
+            in_scatter = sigma_s * (sun_rgb * sun_ms + amb_ms);
+        }
+
+        var emission = vec3f(0.0);
+        if temp_k >= 950.0 {
+            let bb = planck_blackbody_rgb(temp_k);
+            let flame_weight = clamp(density + 1.5 * fuel, 0.0, 2.0);
+            emission = bb * (emit_scale * flame_weight);
+        }
+
+        let source_l = in_scatter + emission;
+        if sigma_t > 1e-6 {
+            let step_trans = exp(-sigma_t * ds_world);
+            let int_l = source_l * ((1.0 - step_trans) / sigma_t);
+            radiance = radiance + transmittance * int_l;
+            transmittance = transmittance * step_trans;
+        } else {
+            radiance = radiance + transmittance * source_l * ds_world;
+        }
+        t_cur = t_cur + seg;
+    }
+
+    output_image[out_idx] = vec4f(radiance, transmittance);
+}
+"#
+
+// ============================================================================
+// Compile-Time Verified GPU Uniform & Storage ABI Structs (All < 104 B)
+// ============================================================================
+
+/// 80-byte uniform (`std140`, align 16) matching `HeteroGridParams` in WGSL.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct FluidsHeteroGridParams {
+    pub origin_cell: simd<f32, 4>
+    pub brick_dims_count: simd<u32, 4>
+    pub sun_dir_ext: simd<f32, 4>
+    pub sun_rgb_albedo: simd<f32, 4>
+    pub phase_scatter: simd<f32, 4>
+}
+
+pub fn FluidsHeteroGridParams.default() -> FluidsHeteroGridParams {
+    FluidsHeteroGridParams {
+        origin_cell: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.25f32])
+        brick_dims_count: std.simd.u32x4.from_array([1u32, 1u32, 1u32, 0u32])
+        sun_dir_ext: std.simd.f32x4.from_array([0.6f32, 0.7f32, 0.38729833f32, 2.2f32])
+        sun_rgb_albedo: std.simd.f32x4.from_array([3.2f32, 3.0f32, 2.6f32, 0.85f32])
+        phase_scatter: std.simd.f32x4.from_array([0.72f32, -0.25f32, 0.25f32, 0.85f32])
+    }
+}
+
+/// 96-byte uniform (`std140`, align 16) matching `HeteroRenderParams` in WGSL.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct FluidsHeteroRenderParams {
+    pub cam_pos_fov: simd<f32, 4>
+    pub cam_right_w: simd<f32, 4>
+    pub cam_up_h: simd<f32, 4>
+    pub cam_fwd_step: simd<f32, 4>
+    pub ambient_emit: simd<f32, 4>
+    pub shadow_march_cfg: simd<f32, 4>
+}
+
+pub fn FluidsHeteroRenderParams.default(img_w: u32, img_h: u32, sm_w: u32, sm_h: u32) -> FluidsHeteroRenderParams {
+    FluidsHeteroRenderParams {
+        cam_pos_fov: std.simd.f32x4.from_array([2.0f32, 2.0f32, 6.5f32, 0.46630766f32])
+        cam_right_w: std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, img_w.to_f32()])
+        cam_up_h: std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, img_h.to_f32()])
+        cam_fwd_step: std.simd.f32x4.from_array([0.0f32, 0.0f32, -1.0f32, 0.5f32])
+        ambient_emit: std.simd.f32x4.from_array([0.28f32, 0.36f32, 0.52f32, 2.4f32])
+        shadow_march_cfg: std.simd.f32x4.from_array([sm_w.to_f32(), sm_h.to_f32(), 160.0f32, 4.0f32])
+    }
+}
+
+/// 8-byte packed FP16 4-channel voxel (`std430`) matching `array<vec2u>` in WGSL.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct FluidsHeteroVoxelPacked {
+    pub density_temp: u32
+    pub fuel_speed: u32
+}
+
+/// Tuning knobs for runtime heterogeneous multi-scatter volume shadows & emission (60 B `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct FluidsHeteroConfig {
+    pub extinction: f32
+    pub albedo: f32
+    pub g_forward: f32
+    pub g_back: f32
+    pub dual_lobe_mix: f32
+    pub powder_strength: f32
+    pub emission_scale: f32
+    pub march_step_cells: f32
+    pub shadow_width: u32
+    pub shadow_height: u32
+    pub max_steps: u32
+    pub multi_scatter_octaves: u32
+    pub sun_rgb: [f32; 3]
+    pub follow_frame_camera: bool
+}
+
+pub fn FluidsHeteroConfig.default() -> FluidsHeteroConfig {
+    FluidsHeteroConfig {
+        extinction: 2.2f32
+        albedo: 0.85f32
+        g_forward: 0.72f32
+        g_back: -0.25f32
+        dual_lobe_mix: 0.25f32
+        powder_strength: 0.85f32
+        emission_scale: 2.4f32
+        march_step_cells: 0.5f32
+        shadow_width: 64u32
+        shadow_height: 64u32
+        max_steps: 160u32
+        multi_scatter_octaves: 4u32
+        sun_rgb: [3.2f32, 3.0f32, 2.6f32]
+        follow_frame_camera: true
+    }
+}
+
+/// Decoded `SVT1` header metadata (56 B `< 104 B`).
+@derive(Copy, Eq, Show)
+pub struct RuntimeSvtHeader {
+    pub channel_mask: u32
+    pub quant_mode: u32
+    pub cell: f32
+    pub origin: [f32; 3]
+    pub time: f32
+    pub min_brick: [i32; 3]
+    pub brick_dims: [u32; 3]
+    pub brick_count: u32
+    pub culled_bricks: u32
+}
+
+/// GPU-ready decoded sparse volume (`SVT1` indirection grid + packed FP16 bricks).
+pub struct RuntimeSvtVolume {
+    pub header: RuntimeSvtHeader
+    /// Binding 2 layout: `[0..grid_total)` 3D indirection (`0 = empty`, `slot + 1 = active`),
+    /// followed by `[grid_total..grid_total + active_cnt)` packed brick coords.
+    pub indirection: Vec<u32>
+    /// Binding 3 layout: `active_bricks * 512` packed FP16 `[density, temp_k]` + `[fuel, speed]`.
+    pub brick_voxels: Vec<FluidsHeteroVoxelPacked>
+}
+
+// ============================================================================
+// Pure-Venom `SVT1` Binary Decoder (Byte-for-Byte Compatible with `pe-fluid-studio`)
+// ============================================================================
+
+@deterministic @inline
+priv fn svt1_read_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@deterministic @inline
+priv fn svt1_read_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@deterministic @inline
+priv fn svt1_pack_f16x2(a: f32, b: f32) -> u32 {
+    let ha = pe_math.Half.from_f32(a).to_bits().to_u32()
+    let hb = pe_math.Half.from_f32(b).to_bits().to_u32()
+    ha | (hb << 16u32)
+}
+
+@deterministic @inline
+priv fn svt1_pack_brick_coord(rx: u32, ry: u32, rz: u32) -> u32 {
+    (rx & 0x3ffu32) | ((ry & 0x3ffu32) << 10u32) | ((rz & 0x3ffu32) << 20u32)
+}
+
+@deterministic @inline
+priv fn svt1_dequant_u16(bits: u16, lo: f32, hi: f32, mode: u32) -> f32 {
+    if mode == SVT1_QUANT_FP16 {
+        return pe_math.Half.from_bits(bits).to_f32()
+    }
+    lo + (bits.to_f32() / 65535.0f32) * (hi - lo)
+}
+
+@deterministic @inline
+priv fn svt1_plane_val(plane: [u16], idx: u64, lo: f32, hi: f32, mode: u32) -> f32 {
+    let n = plane.len()
+    if n == 0u64 { return 0.0f32 }
+    if n == 1u64 { return svt1_dequant_u16(plane[0u64], lo, hi, mode) }
+    svt1_dequant_u16(plane[idx], lo, hi, mode)
+}
+
+@deterministic
+priv fn svt1_decode_plane(data: [u8], mut off: u64) -> Option<Vec<u16>> {
+    if off >= data.len() { return .None }
+    let tag = data[off]
+    off += 1u64
+    if tag == SVT1_COMP_ALL_ZERO {
+        return .Some(Vec.new<u16>())
+    }
+    if tag == SVT1_COMP_CONSTANT {
+        if off + 2u64 > data.len() { return .None }
+        let v = svt1_read_u16(data, off)
+        off += 2u64
+        let out = Vec.with_capacity<u16>(1u64)
+        out.push(v)
+        return .Some(move out)
+    }
+    if tag == SVT1_COMP_RAW16 {
+        if off + SVT1_BRICK_VOXELS * 2u64 > data.len() { return .None }
+        let out = Vec.with_capacity<u16>(SVT1_BRICK_VOXELS)
+        for _ in 0u64..SVT1_BRICK_VOXELS {
+            out.push(svt1_read_u16(data, off))
+            off += 2u64
+        }
+        return .Some(move out)
+    }
+    if tag == SVT1_COMP_RLE16 {
+        if off + 2u64 > data.len() { return .None }
+        let rle_len = svt1_read_u16(data, off).to_u64()
+        off += 2u64
+        if off + rle_len > data.len() { return .None }
+        let end = off + rle_len
+        let out = Vec.with_capacity<u16>(SVT1_BRICK_VOXELS)
+        while off < end && out.len() < SVT1_BRICK_VOXELS {
+            let hdr = data[off]
+            off += 1u64
+            let cnt = (hdr & 0x7fu8).to_u64() + 1u64
+            if (hdr & 0x80u8) != 0u8 {
+                if off + 2u64 > end { return .None }
+                let val = svt1_read_u16(data, off)
+                off += 2u64
+                for _ in 0u64..cnt {
+                    if out.len() < SVT1_BRICK_VOXELS { out.push(val) }
+                }
+            } else {
+                if off + cnt * 2u64 > end { return .None }
+                for _ in 0u64..cnt {
+                    let val = svt1_read_u16(data, off)
+                    off += 2u64
+                    if out.len() < SVT1_BRICK_VOXELS { out.push(val) }
+                }
+            }
+        }
+        if out.len() != SVT1_BRICK_VOXELS || off != end { return .None }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Decodes an `SVT1` compact binary sparse volume stream into GPU-ready indirection + FP16 voxels.
+@deterministic
+pub fn RuntimeSvtVolume.decode_svt1(data: [u8]) -> Result<RuntimeSvtVolume, str> {
+    if data.len() < 68u64 { return .Err("truncated SVT1 header") }
+    for k in 0u64..4u64 {
+        if data[k] != SVT1_MAGIC[k] { return .Err("invalid SVT1 magic") }
+    }
+    let version = svt1_read_u32(data, 4u64)
+    if version != SVT1_VERSION { return .Err("unsupported SVT1 version ${version}") }
+    let channel_mask = svt1_read_u32(data, 8u64)
+    let quant_mode = svt1_read_u32(data, 12u64)
+    if quant_mode != SVT1_QUANT_FP16 && quant_mode != SVT1_QUANT_UNORM16 {
+        return .Err("unsupported SVT1 quantization mode ${quant_mode}")
+    }
+    let cell = std.f32.from_bits(svt1_read_u32(data, 16u64))
+    if !std.f32.is_finite(cell) || cell <= 0.0f32 { return .Err("invalid SVT1 cell size") }
+    let origin: [f32; 3] = [
+        std.f32.from_bits(svt1_read_u32(data, 20u64)),
+        std.f32.from_bits(svt1_read_u32(data, 24u64)),
+        std.f32.from_bits(svt1_read_u32(data, 28u64)),
+    ]
+    let time = std.f32.from_bits(svt1_read_u32(data, 32u64))
+    let min_brick: [i32; 3] = [
+        svt1_read_u32(data, 36u64).to_i32(),
+        svt1_read_u32(data, 40u64).to_i32(),
+        svt1_read_u32(data, 44u64).to_i32(),
+    ]
+    let brick_dims: [u32; 3] = [
+        svt1_read_u32(data, 48u64),
+        svt1_read_u32(data, 52u64),
+        svt1_read_u32(data, 56u64),
+    ]
+    let nb = svt1_read_u32(data, 60u64).to_u64()
+    let culled_bricks = svt1_read_u32(data, 64u64)
+
+    if brick_dims[0u64] > SVT1_MAX_AXIS_BRICKS
+        || brick_dims[1u64] > SVT1_MAX_AXIS_BRICKS
+        || brick_dims[2u64] > SVT1_MAX_AXIS_BRICKS
+    {
+        return .Err("SVT1 brick_dims exceed maximum 1024 per axis")
+    }
+    if nb > SVT1_MAX_ACTIVE_BRICKS {
+        return .Err("SVT1 brick count exceeds maximum bound")
+    }
+    let gx = brick_dims[0u64].to_u64()
+    let gy = brick_dims[1u64].to_u64()
+    let gz = brick_dims[2u64].to_u64()
+    let grid_total = gx * gy * gz
+    if grid_total > SVT1_MAX_GRID_BRICKS {
+        return .Err("SVT1 indirection grid exceeds maximum size")
+    }
+    let payload_base = 68u64 + nb * 8u64
+    if data.len() < payload_base { return .Err("truncated SVT1 brick directory") }
+
+    let indirection = Vec.filled<u32>(grid_total + nb, 0u32)
+    let brick_voxels = Vec.with_capacity<FluidsHeteroVoxelPacked>(nb * SVT1_BRICK_VOXELS)
+
+    for bi in 0u64..nb {
+        let doff = 68u64 + bi * 8u64
+        let rel = svt1_read_u32(data, doff).to_u64()
+        let blen = svt1_read_u32(data, doff + 4u64).to_u64()
+        let start = payload_base + rel
+        if start + blen > data.len() || blen < 76u64 {
+            return .Err("corrupt SVT1 brick span at index ${bi}")
+        }
+        let bdata = data[start..(start + blen)]
+        let place: [i32; 3] = [
+            svt1_read_u32(bdata, 0u64).to_i32(),
+            svt1_read_u32(bdata, 4u64).to_i32(),
+            svt1_read_u32(bdata, 8u64).to_i32(),
+        ]
+        let b_quant = svt1_read_u32(bdata, 16u64)
+        let off = 28u64
+        let ch_min = [0.0f32; 6]
+        let ch_max = [0.0f32; 6]
+        for c in 0u64..6u64 {
+            ch_min[c] = std.f32.from_bits(svt1_read_u32(bdata, off))
+            ch_max[c] = std.f32.from_bits(svt1_read_u32(bdata, off + 4u64))
+            off += 8u64
+        }
+        let .Some(p_dens) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 density plane") }
+        let .Some(p_temp) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 temperature plane") }
+        let .Some(p_fuel) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 fuel plane") }
+        let .Some(p_vx) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 vx plane") }
+        let .Some(p_vy) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 vy plane") }
+        let .Some(p_vz) = svt1_decode_plane(bdata, mut off) else { return .Err("invalid SVT1 vz plane") }
+        if off != bdata.len() { return .Err("trailing bytes inside SVT1 brick ${bi}") }
+
+        let rx_i = place[0u64] - min_brick[0u64]
+        let ry_i = place[1u64] - min_brick[1u64]
+        let rz_i = place[2u64] - min_brick[2u64]
+        if rx_i < 0i32 || ry_i < 0i32 || rz_i < 0i32
+            || rx_i.to_u32() >= brick_dims[0u64]
+            || ry_i.to_u32() >= brick_dims[1u64]
+            || rz_i.to_u32() >= brick_dims[2u64]
+        {
+            return .Err("SVT1 brick coordinate out of declared brick_dims")
+        }
+        let rx = rx_i.to_u32()
+        let ry = ry_i.to_u32()
+        let rz = rz_i.to_u32()
+        let flat = rx.to_u64() + gx * (ry.to_u64() + gy * rz.to_u64())
+        indirection[flat] = (bi + 1u64).to_u32()
+        indirection[grid_total + bi] = svt1_pack_brick_coord(rx, ry, rz)
+
+        for ci in 0u64..SVT1_BRICK_VOXELS {
+            let dens = svt1_plane_val(p_dens.view_of(), ci, ch_min[0u64], ch_max[0u64], b_quant)
+            let temp = svt1_plane_val(p_temp.view_of(), ci, ch_min[1u64], ch_max[1u64], b_quant)
+            let fuel = svt1_plane_val(p_fuel.view_of(), ci, ch_min[2u64], ch_max[2u64], b_quant)
+            let vx = svt1_plane_val(p_vx.view_of(), ci, ch_min[3u64], ch_max[3u64], b_quant)
+            let vy = svt1_plane_val(p_vy.view_of(), ci, ch_min[4u64], ch_max[4u64], b_quant)
+            let vz = svt1_plane_val(p_vz.view_of(), ci, ch_min[5u64], ch_max[5u64], b_quant)
+            let speed = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            brick_voxels.push(FluidsHeteroVoxelPacked {
+                density_temp: svt1_pack_f16x2(dens, temp)
+                fuel_speed: svt1_pack_f16x2(fuel, speed)
+            })
+        }
+    }
+
+    .Ok(RuntimeSvtVolume {
+        header: RuntimeSvtHeader {
+            channel_mask, quant_mode, cell, origin, time, min_brick, brick_dims,
+            brick_count: nb.to_u32(), culled_bricks,
+        }
+        indirection: move indirection
+        brick_voxels: move brick_voxels
+    })
+}
+
+/// Packs a live 3D gas/fire `FluidRegion` directly into a sparse `8x8x8` `RuntimeSvtVolume`.
+@deterministic
+pub fn RuntimeSvtVolume.from_gas_region(reg: FluidRegion, min_density: f32 = 1.0e-4f32) -> RuntimeSvtVolume {
+    let a = reg.domain
+    let nx = a.shape[0u64].to_u32()
+    let ny = a.shape[1u64].to_u32()
+    let nz = a.shape[2u64].to_u32()
+    let bx = div_ceil_u32(nx, SVT1_BRICK_EDGE)
+    let by = div_ceil_u32(ny, SVT1_BRICK_EDGE)
+    let bz = div_ceil_u32(nz, SVT1_BRICK_EDGE)
+    let grid_total = bx.to_u64() * by.to_u64() * bz.to_u64()
+    let cell = (a.dx[0u64] + a.dx[1u64] + a.dx[2u64]) / 3.0f32
+    let origin: [f32; 3] = [
+        a.center[0u64] - 0.5f32 * a.size[0u64],
+        a.center[1u64] - 0.5f32 * a.size[1u64],
+        a.center[2u64] - 0.5f32 * a.size[2u64],
+    ]
+    let ambient_k = if reg.thermal.ambient > 100.0f32 { reg.thermal.ambient } else { 293.0f32 }
+    let peak_k = if reg.thermal.peak > ambient_k { reg.thermal.peak } else { 2200.0f32 }
+
+    let table = Vec.filled<u32>(grid_total, 0u32)
+    let coords = Vec.new<u32>()
+    let brick_voxels = Vec.new<FluidsHeteroVoxelPacked>()
+    let culled: u32 = 0u32
+
+    for rbz in 0u32..bz {
+        for rby in 0u32..by {
+            for rbx in 0u32..bx {
+                let any_active = false
+                let tmp = Vec.with_capacity<FluidsHeteroVoxelPacked>(SVT1_BRICK_VOXELS)
+                for lz in 0u32..SVT1_BRICK_EDGE {
+                    let gz = (rbz * SVT1_BRICK_EDGE + lz).to_u64()
+                    for ly in 0u32..SVT1_BRICK_EDGE {
+                        let gy = (rby * SVT1_BRICK_EDGE + ly).to_u64()
+                        for lx in 0u32..SVT1_BRICK_EDGE {
+                            let gx = (rbx * SVT1_BRICK_EDGE + lx).to_u64()
+                            if gx < a.shape[0u64] && gy < a.shape[1u64] && gz < a.shape[2u64] {
+                                let ci = gx * a.stride[0u64] + gy * a.stride[1u64] + gz * a.stride[2u64]
+                                let c = reg.cells[ci]
+                                let dens = if c.solid == 0.0f32 && c.d > 0.0f32 { c.d } else { 0.0f32 }
+                                let heat = if c.solid == 0.0f32 && c.h > 0.0f32 { c.h } else { 0.0f32 }
+                                let temp_k = if heat > 1.0e-4f32 {
+                                    ambient_k + clamp_f32(heat, 0.0f32, 1.5f32) * (peak_k - ambient_k)
+                                } else {
+                                    0.0f32
+                                }
+                                let fuel = if heat > 0.25f32 { clamp_f32((heat - 0.25f32) * 0.8f32, 0.0f32, 1.0f32) } else { 0.0f32 }
+                                let speed = if c.solid == 0.0f32 { v_len(c.v) } else { 0.0f32 }
+                                if dens > min_density || temp_k >= 950.0f32 { any_active = true }
+                                tmp.push(FluidsHeteroVoxelPacked {
+                                    density_temp: svt1_pack_f16x2(dens, temp_k)
+                                    fuel_speed: svt1_pack_f16x2(fuel, speed)
+                                })
+                            } else {
+                                tmp.push(FluidsHeteroVoxelPacked { density_temp: 0u32, fuel_speed: 0u32 })
+                            }
+                        }
+                    }
+                }
+                if any_active {
+                    let slot = coords.len().to_u32()
+                    let flat = rbx.to_u64() + bx.to_u64() * (rby.to_u64() + by.to_u64() * rbz.to_u64())
+                    table[flat] = slot + 1u32
+                    coords.push(svt1_pack_brick_coord(rbx, rby, rbz))
+                    for k in 0u64..SVT1_BRICK_VOXELS { brick_voxels.push(tmp[k]) }
+                } else {
+                    culled += 1u32
+                }
+            }
+        }
+    }
+
+    let nb = coords.len()
+    let indirection = Vec.with_capacity<u32>(grid_total + nb)
+    for i in 0u64..grid_total { indirection.push(table[i]) }
+    for i in 0u64..nb { indirection.push(coords[i]) }
+
+    RuntimeSvtVolume {
+        header: RuntimeSvtHeader {
+            channel_mask: 15u32
+            quant_mode: SVT1_QUANT_FP16
+            cell: max_f32(cell, 1.0e-4f32)
+            origin
+            time: a.time.to_f32() / SIM_HZ
+            min_brick: [0i32; 3]
+            brick_dims: [bx, by, bz]
+            brick_count: nb.to_u32()
+            culled_bricks: culled
+        }
+        indirection: move indirection
+        brick_voxels: move brick_voxels
+    }
+}
+
+/// Returns world-space minimum origin of the active brick grid (`origin + min_brick * 8 * cell`).
+@deterministic
+pub fn RuntimeSvtVolume.world_min(svt: RuntimeSvtVolume) -> [f32; 3] {
+    let h = svt.header
+    [
+        h.origin[0u64] + (h.min_brick[0u64] * 8i32).to_f32() * h.cell,
+        h.origin[1u64] + (h.min_brick[1u64] * 8i32).to_f32() * h.cell,
+        h.origin[2u64] + (h.min_brick[2u64] * 8i32).to_f32() * h.cell,
+    ]
+}
+
+// ============================================================================
+// Lazily-Allocated Heterogeneous Multi-Scatter Volume GPU Resources
+// ============================================================================
+
+@deterministic @inline
+priv fn hetero_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+priv fn hetero_pack_u32_bytes(xs: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    for i in 0u64..xs.len() {
+        let v = xs[i]
+        out.push((v & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+@deterministic
+priv fn hetero_pack_voxels_bytes(xs: [FluidsHeteroVoxelPacked]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 8u64)
+    for i in 0u64..xs.len() {
+        let v0 = xs[i].density_temp
+        let v1 = xs[i].fuel_speed
+        out.push((v0 & 0xffu32).to_u8())
+        out.push(((v0 >> 8u32) & 0xffu32).to_u8())
+        out.push(((v0 >> 16u32) & 0xffu32).to_u8())
+        out.push(((v0 >> 24u32) & 0xffu32).to_u8())
+        out.push((v1 & 0xffu32).to_u8())
+        out.push(((v1 >> 8u32) & 0xffu32).to_u8())
+        out.push(((v1 >> 16u32) & 0xffu32).to_u8())
+        out.push(((v1 >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+/// Live GPU resource set for 3-pass heterogeneous multi-scatter volume shadows & emission
+/// (`<= 5` storage buffers, lazily allocated inside `FluidsRenderInst`).
+pub struct HeterogeneousGpu {
+    pub storage_buffer_count: u32
+    pub img_width: u32
+    pub img_height: u32
+    pub shadow_width: u32
+    pub shadow_height: u32
+    pub active_bricks: u32
+    pub brick_dims: [u32; 3]
+    pub follow_frame_camera: bool
+    pub grid: FluidsHeteroGridParams
+    pub render: FluidsHeteroRenderParams
+
+    pub grid_buf: pe_gpu_abi.Buffer
+    pub render_buf: pe_gpu_abi.Buffer
+    pub indirection_buf: pe_gpu_abi.Buffer
+    pub voxels_buf: pe_gpu_abi.Buffer
+    pub shadow_lut_buf: pe_gpu_abi.Buffer
+    pub world_shadow_buf: pe_gpu_abi.Buffer
+    pub image_buf: pe_gpu_abi.Buffer
+
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub shader_module: pe_gpu_abi.ShaderModule
+    pub shadow_pipe: pe_gpu_abi.ComputePipeline
+    pub world_shadow_pipe: pe_gpu_abi.ComputePipeline
+    pub march_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn HeterogeneousGpu.new(
+    mut d: pe_gpu_abi.GpuDevice,
+    svt: RuntimeSvtVolume,
+    img_width: u32,
+    img_height: u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> HeterogeneousGpu fails { pe_plugin.PluginError } {
+    let iw = if img_width > 0u32 { img_width } else { 1u32 }
+    let ih = if img_height > 0u32 { img_height } else { 1u32 }
+    let sw = if cfg.shadow_width > 0u32 { cfg.shadow_width } else { 1u32 }
+    let sh = if cfg.shadow_height > 0u32 { cfg.shadow_height } else { 1u32 }
+
+    let h = svt.header
+    let min_origin = svt.world_min()
+    let active_bricks = h.brick_count
+    let total_vox = hetero_max_u64(active_bricks.to_u64() * SVT1_BRICK_VOXELS, 1u64)
+
+    let g = FluidsHeteroGridParams.default()
+    g.origin_cell = std.simd.f32x4.from_array([min_origin[0u64], min_origin[1u64], min_origin[2u64], h.cell])
+    g.brick_dims_count = std.simd.u32x4.from_array([h.brick_dims[0u64], h.brick_dims[1u64], h.brick_dims[2u64], active_bricks])
+    g.sun_dir_ext = std.simd.f32x4.from_array([0.6f32, 0.7f32, 0.38729833f32, max_f32(cfg.extinction, 0.01f32)])
+    g.sun_rgb_albedo = std.simd.f32x4.from_array([
+        cfg.sun_rgb[0u64], cfg.sun_rgb[1u64], cfg.sun_rgb[2u64], clamp_f32(cfg.albedo, 0.0f32, 0.999f32),
+    ])
+    g.phase_scatter = std.simd.f32x4.from_array([
+        clamp_f32(cfg.g_forward, -0.95f32, 0.95f32),
+        clamp_f32(cfg.g_back, -0.95f32, 0.95f32),
+        clamp_f32(cfg.dual_lobe_mix, 0.0f32, 1.0f32),
+        clamp_f32(cfg.powder_strength, 0.0f32, 1.0f32),
+    ])
+
+    let r = FluidsHeteroRenderParams.default(iw, ih, sw, sh)
+    let cx = min_origin[0u64] + 0.5f32 * (h.brick_dims[0u64] * SVT1_BRICK_EDGE).to_f32() * h.cell
+    let cy = min_origin[1u64] + 0.5f32 * (h.brick_dims[1u64] * SVT1_BRICK_EDGE).to_f32() * h.cell
+    let cz = min_origin[2u64] + 0.5f32 * (h.brick_dims[2u64] * SVT1_BRICK_EDGE).to_f32() * h.cell
+    let ext_max = max_f32(
+        (h.brick_dims[0u64] * SVT1_BRICK_EDGE).to_f32() * h.cell,
+        max_f32((h.brick_dims[1u64] * SVT1_BRICK_EDGE).to_f32() * h.cell, (h.brick_dims[2u64] * SVT1_BRICK_EDGE).to_f32() * h.cell),
+    )
+    r.cam_pos_fov = std.simd.f32x4.from_array([cx, cy, cz + max_f32(ext_max, 1.0f32) * 1.45f32, 0.46630766f32])
+    r.cam_fwd_step = std.simd.f32x4.from_array([0.0f32, 0.0f32, -1.0f32, max_f32(cfg.march_step_cells, 0.25f32)])
+    r.ambient_emit = std.simd.f32x4.from_array([0.28f32, 0.36f32, 0.52f32, max_f32(cfg.emission_scale, 0.0f32)])
+    r.shadow_march_cfg = std.simd.f32x4.from_array([
+        sw.to_f32(), sh.to_f32(),
+        max_u32(cfg.max_steps, 32u32).to_f32(),
+        clamp_f32(cfg.multi_scatter_octaves.to_f32(), 1.0f32, 6.0f32),
+    ])
+
+    let u_use = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    let s_ro = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    let s_rw = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+
+    let ind_sz = hetero_max_u64(svt.indirection.len() * 4u64, 16u64)
+    let vox_sz = hetero_max_u64(svt.brick_voxels.len() * 8u64, 16u64)
+    let lut_sz = hetero_max_u64(total_vox * 16u64, 16u64)
+    let sm_sz = hetero_max_u64((sw.to_u64() * sh.to_u64()) * 16u64, 16u64)
+    let img_sz = hetero_max_u64((iw.to_u64() * ih.to_u64()) * 16u64, 16u64)
+
+    let grid_buf = d.create_buffer("pe-fluids.hetero.grid", gpu.BufferDesc { size: 80u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let render_buf = d.create_buffer("pe-fluids.hetero.render", gpu.BufferDesc { size: 96u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let indirection_buf = d.create_buffer("pe-fluids.hetero.indirection", gpu.BufferDesc { size: ind_sz, usage: s_ro }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let voxels_buf = d.create_buffer("pe-fluids.hetero.voxels", gpu.BufferDesc { size: vox_sz, usage: s_ro }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shadow_lut_buf = d.create_buffer("pe-fluids.hetero.shadowLut", gpu.BufferDesc { size: lut_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let world_shadow_buf = d.create_buffer("pe-fluids.hetero.worldShadow", gpu.BufferDesc { size: sm_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let image_buf = d.create_buffer("pe-fluids.hetero.image", gpu.BufferDesc { size: img_sz, usage: s_rw }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(6u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pipe_layout = d.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let bind_group = d.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: grid_buf.id, offset: 0u32, size: 80u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: render_buf.id, offset: 0u32, size: 96u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirection_buf.id, offset: 0u32, size: ind_sz.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: voxels_buf.id, offset: 0u32, size: vox_sz.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: shadow_lut_buf.id, offset: 0u32, size: lut_sz.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: world_shadow_buf.id, offset: 0u32, size: sm_sz.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: image_buf.id, offset: 0u32, size: img_sz.to_u32() },
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let shader_module = d.create_shader_module("pe-fluids.heterogeneous_volume", WGSL_FLUIDS_HETEROGENEOUS_VOLUME) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_shadow", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let world_shadow_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_world_shadow_map", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let march_pipe = d.create_compute_pipeline(pipe_layout.id, shader_module, "cs_volume_march", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Upload initial uniforms + sparse brick indirection table + packed FP16 voxel bricks
+    let g_bytes = std.pod.to_bytes<FluidsHeteroGridParams>(g)
+    let r_bytes = std.pod.to_bytes<FluidsHeteroRenderParams>(r)
+    d.queue_write_buffer(grid_buf, 0u32, g_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    d.queue_write_buffer(render_buf, 0u32, r_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let ind_bytes = hetero_pack_u32_bytes(svt.indirection.view_of())
+    if !ind_bytes.is_empty() {
+        d.queue_write_buffer(indirection_buf, 0u32, ind_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    }
+    let vox_bytes = hetero_pack_voxels_bytes(svt.brick_voxels.view_of())
+    if !vox_bytes.is_empty() {
+        d.queue_write_buffer(voxels_buf, 0u32, vox_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    }
+
+    HeterogeneousGpu {
+        storage_buffer_count: FLUIDS_HETERO_STORAGE_BUFFERS
+        img_width: iw, img_height: ih, shadow_width: sw, shadow_height: sh
+        active_bricks, brick_dims: h.brick_dims
+        follow_frame_camera: cfg.follow_frame_camera
+        grid: g, render: r
+        grid_buf, render_buf, indirection_buf, voxels_buf, shadow_lut_buf, world_shadow_buf, image_buf
+        bgl, pipe_layout, bind_group, shader_module
+        shadow_pipe, world_shadow_pipe, march_pipe
+    }
+}
+
+@deterministic
+pub fn HeterogeneousGpu.set_camera(
+    mut h: HeterogeneousGpu,
+    eye: [f32; 3],
+    target: [f32; 3],
+    up_hint: [f32; 3],
+    fov_rad: f32,
+) {
+    let fwd = pe_math.Vec3.new(target[0u64] - eye[0u64], target[1u64] - eye[1u64], target[2u64] - eye[2u64]).normalize_or_zero()
+    let up0 = pe_math.Vec3.from_array(up_hint).normalize_or_zero()
+    let right = fwd.cross(up0).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+    let tan_half = std.f32.tan(0.5f32 * clamp_f32(fov_rad, 0.1f32, 2.8f32))
+    let step_c = h.render.cam_fwd_step.to_array()[3u64]
+    h.render.cam_pos_fov = std.simd.f32x4.from_array([eye[0u64], eye[1u64], eye[2u64], tan_half])
+    h.render.cam_right_w = std.simd.f32x4.from_array([right.x, right.y, right.z, h.img_width.to_f32()])
+    h.render.cam_up_h = std.simd.f32x4.from_array([up.x, up.y, up.z, h.img_height.to_f32()])
+    h.render.cam_fwd_step = std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, step_c])
+    h.follow_frame_camera = false
+}
+
+@deterministic
+pub fn HeterogeneousGpu.set_sun(
+    mut h: HeterogeneousGpu,
+    sun_dir: [f32; 3],
+    sun_rgb: [f32; 3],
+    extinction: f32,
+    albedo: f32,
+) {
+    let sd = pe_math.Vec3.from_array(sun_dir).normalize_or_zero()
+    h.grid.sun_dir_ext = std.simd.f32x4.from_array([sd.x, sd.y, sd.z, max_f32(extinction, 0.01f32)])
+    h.grid.sun_rgb_albedo = std.simd.f32x4.from_array([sun_rgb[0u64], sun_rgb[1u64], sun_rgb[2u64], clamp_f32(albedo, 0.0f32, 0.999f32)])
+}
+
+@deterministic
+pub fn HeterogeneousGpu.set_phase(
+    mut h: HeterogeneousGpu,
+    g_fwd: f32,
+    g_back: f32,
+    dual_mix: f32,
+    powder_strength: f32,
+) {
+    h.grid.phase_scatter = std.simd.f32x4.from_array([
+        clamp_f32(g_fwd, -0.95f32, 0.95f32),
+        clamp_f32(g_back, -0.95f32, 0.95f32),
+        clamp_f32(dual_mix, 0.0f32, 1.0f32),
+        clamp_f32(powder_strength, 0.0f32, 1.0f32),
+    ])
+}
+
+pub fn HeterogeneousGpu.upload_uniforms(
+    h: HeterogeneousGpu,
+    mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_plugin.PluginError } {
+    let g_bytes = std.pod.to_bytes<FluidsHeteroGridParams>(h.grid)
+    let r_bytes = std.pod.to_bytes<FluidsHeteroRenderParams>(h.render)
+    d.queue_write_buffer(h.grid_buf, 0u32, g_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    d.queue_write_buffer(h.render_buf, 0u32, r_bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn unproject_clip_dir(inv_clip: pe_math.Mat4, eye: pe_math.Vec3, ndc_x: f32, ndc_y: f32) -> Option<pe_math.Vec3> {
+    let v = inv_clip.mul_vec4(pe_math.Vec4.new(ndc_x, ndc_y, 0.5f32, 1.0f32))
+    if std.f32.abs(v.w) < 1.0e-6f32 { return .None }
+    let inv_w = 1.0f32 / v.w
+    let pt = pe_math.Vec3.new(v.x * inv_w, v.y * inv_w, v.z * inv_w)
+    let dir = pt.sub(eye)
+    let len = dir.length()
+    if len < 1.0e-5f32 { return .None }
+    .Some(dir.scale(1.0f32 / len))
+}
+
+/// Synchronizes sun direction and (when `follow_frame_camera` is true) camera basis from `FrameView`.
+pub fn HeterogeneousGpu.sync_from_frame(
+    mut h: HeterogeneousGpu,
+    mut d: pe_gpu_abi.GpuDevice,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let sd = frame.sun_dir.normalize_or_zero()
+    if sd.length_squared() > 1.0e-6f32 {
+        let cur_ext = h.grid.sun_dir_ext.to_array()[3u64]
+        h.grid.sun_dir_ext = std.simd.f32x4.from_array([sd.x, sd.y, sd.z, cur_ext])
+    }
+    if h.follow_frame_camera {
+        if unproject_clip_dir(frame.inverse_clip, frame.eye, 0.0f32, 0.0f32) is .Some(fwd)
+            && unproject_clip_dir(frame.inverse_clip, frame.eye, 0.0f32, 1.0f32) is .Some(top_d)
+            && unproject_clip_dir(frame.inverse_clip, frame.eye, 1.0f32, 0.0f32) is .Some(right_d)
+        {
+            let up_raw = top_d.sub(fwd.scale(top_d.dot(fwd)))
+            let right_raw = right_d.sub(fwd.scale(right_d.dot(fwd)))
+            if up_raw.length_squared() > 1.0e-6f32 && right_raw.length_squared() > 1.0e-6f32 {
+                let right = right_raw.normalize_or_zero()
+                let up = right.cross(fwd).normalize_or_zero()
+                let cos_half = clamp_f32(fwd.dot(top_d), 0.1f32, 0.9999f32)
+                let tan_half = clamp_f32(std.f32.sqrt(max_f32(1.0f32 - cos_half * cos_half, 0.0f32)) / cos_half, 0.05f32, 4.0f32)
+                let step_c = h.render.cam_fwd_step.to_array()[3u64]
+                h.render.cam_pos_fov = std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, tan_half])
+                h.render.cam_right_w = std.simd.f32x4.from_array([right.x, right.y, right.z, h.img_width.to_f32()])
+                h.render.cam_up_h = std.simd.f32x4.from_array([up.x, up.y, up.z, h.img_height.to_f32()])
+                h.render.cam_fwd_step = std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, step_c])
+            }
+        }
+    }
+    h.upload_uniforms(mut d)?
+}
+
+/// Number of compute dispatches emitted by `encode_precompute`.
+pub fn HeterogeneousGpu.pass_count(h: HeterogeneousGpu) -> u64 {
+    if h.active_bricks > 0u32 { 3u64 } else { 2u64 }
+}
+
+/// Encodes `cs_volume_shadow` -> `cs_world_shadow_map` -> `cs_volume_march` in one compute pass.
+pub fn HeterogeneousGpu.encode_precompute(
+    h: HeterogeneousGpu,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    let empty_dyn: [u32; 0] = []
+    enc.begin_compute_pass("pe-fluids.heterogeneous.volume")
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, h.bind_group, empty_dyn)
+    if h.active_bricks > 0u32 {
+        enc.set_compute_pipeline(h.shadow_pipe)
+        enc.dispatch_workgroups(h.active_bricks, 1u32, 2u32)
+    }
+    enc.set_compute_pipeline(h.world_shadow_pipe)
+    enc.dispatch_workgroups(div_ceil_u32(h.shadow_width, 8u32), div_ceil_u32(h.shadow_height, 8u32), 1u32)
+    enc.set_compute_pipeline(h.march_pipe)
+    enc.dispatch_workgroups(div_ceil_u32(h.img_width, 8u32), div_ceil_u32(h.img_height, 8u32), 1u32)
+    enc.end_compute_pass()
+}
+
+/// Retires every GPU buffer, layout, bind group, shader module, and pipeline cleanly.
+pub fn HeterogeneousGpu.retire_all(h: HeterogeneousGpu, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(h.grid_buf.lease)
+    let _ = d.retire_resource(h.render_buf.lease)
+    let _ = d.retire_resource(h.indirection_buf.lease)
+    let _ = d.retire_resource(h.voxels_buf.lease)
+    let _ = d.retire_resource(h.shadow_lut_buf.lease)
+    let _ = d.retire_resource(h.world_shadow_buf.lease)
+    let _ = d.retire_resource(h.image_buf.lease)
+    let _ = d.retire_resource(h.bind_group.lease)
+    let _ = d.retire_resource(h.shadow_pipe.lease)
+    let _ = d.retire_resource(h.world_shadow_pipe.lease)
+    let _ = d.retire_resource(h.march_pipe.lease)
+    let _ = d.retire_resource(h.shader_module.lease)
+    let _ = d.retire_resource(h.pipe_layout.lease)
+    let _ = d.retire_resource(h.bgl.lease)
+}

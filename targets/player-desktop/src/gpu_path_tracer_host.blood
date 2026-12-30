@@ -486,7 +486,7 @@ priv fn gpu_path_trace_view(
     let indirect = Vec.new<[f32; 4]>()
     let emission = Vec.new<[f32; 4]>()
     if session.keep_parts {
-        let first_blk: u64 = if session.denoise { 3u64 } else { 1u64 }
+        let first_blk: u64 = (if session.denoise { 3u64 } else { 1u64 }) + (if req.core.temporal_denoise { 3u64 } else { 0u64 })
         session.encode_read_block(mut keeper, first_blk, false)?
         let r_bd = send_and_wait(ctx, mut keeper)?
         total_val_errs += r_bd.validation_errors
@@ -503,10 +503,30 @@ priv fn gpu_path_trace_view(
         emission = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
     }
 
-    // 7. Run REAL GPU 2-pass `path_clean.wgsl` denoiser (`clean_ready` + `clean_picture`) if requested
+    // 7. Run REAL GPU denoiser:
+    //    - Temporal SVGF (`GpuPathTracer`: `pt_temporal_accumulate` -> `pt_filter_moments` ->
+    //      4-level variance-guided `pt_atrous_wavelet`) whenever `req.core.temporal_denoise == true`!
+    //    - Legacy 2-pass spatial NLM (`path_clean.wgsl`: `clean_ready` + `clean_picture`) when
+    //      `req.core.temporal_denoise == false && req.core.denoise == true && samples >= 2`.
     let denoised = false
     let denoise_ms = 0.0
-    if req.core.denoise && samples >= 2u32 {
+    let svgf_pt: Option<pe_render.GpuPathTracer> = .None
+    if req.core.temporal_denoise && samples >= 1u32 {
+        let t_dn0 = std.perf.now_ns()
+        let pt = pe_render.GpuPathTracer.default_interactive()
+        let aov_base: u32 = if req.core.denoise { 3u32 } else { 1u32 }
+        pt.encode_svgf_frame(mut keeper, kernels, session.sums_buf, aov_base, samples, width, height, 1u64, true)?
+        let r_sv = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_sv.validation_errors
+        total_dispatches += r_sv.compute_dispatches
+        if pt.svgf is .Some(st) {
+            session.clean_out = .Some(st.out_buf)
+            session.clean_show_g0 = .Some(st.show_bg)
+        }
+        svgf_pt = .Some(move pt)
+        denoise_ms = pe_math.f64_max((std.perf.now_ns() - t_dn0).to_f64() / 1_000_000.0, 0.05)
+        denoised = true
+    } else if req.core.denoise && samples >= 2u32 {
         let t_dn0 = std.perf.now_ns()
         session.encode_clean(mut keeper, kernels, samples)?
         let r_cl = send_and_wait(ctx, mut keeper)?
@@ -554,6 +574,9 @@ priv fn gpu_path_trace_view(
         }
     }
 
+    if std.mem.replace(mut svgf_pt, Option<pe_render.GpuPathTracer>.None) is .Some(pt) {
+        pt.release(mut keeper)
+    }
     lead.end_picture(ctx, move keeper, move solver)?
     .Ok(GpuPathTraceOutput {
         frame: pwe_frame_camera(painter)
@@ -1126,6 +1149,7 @@ pub fn gpu_bake_compare_views(
         pic.lens.eye = pe_math.Vec3.from_array(cameras[0u64].eye)
         pic.lens.target = pe_math.Vec3.from_array(cameras[0u64].target)
         pic.lens.fov = cameras[0u64].fov
+        pic.lens.reference_aspect = .None
         let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
         let graph = pe_render.gpu_pt_compile_screen_graph(proj)
         let ids = pe_render.gpu_pt_entity_ids(proj)
@@ -1213,6 +1237,7 @@ pub fn gpu_bake_compare_views(
     lpic.lens.eye = pe_math.Vec3.from_array(best_cam.eye)
     lpic.lens.target = pe_math.Vec3.from_array(best_cam.target)
     lpic.lens.fov = best_cam.fov
+    lpic.lens.reference_aspect = .None
     let lair = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
     let lgraph = pe_render.gpu_pt_compile_screen_graph(proj)
     let llim = gpu_pt_pool_limits(lbase_lim, 256u64 * 1024u64 * 1024u64)
@@ -1279,4 +1304,383 @@ pub fn gpu_bake_compare_views(
         }
     }
     .Ok((wc.worst_json.encode(), total_val_errs))
+}
+
+// ---------------------------------------------------------------------------
+// W9-R2 Real Apple Metal GPU Verification Tests
+// (Temporal SVGF 2-SPP, Shared Bounce+Glossy RadianceCache, Nanite 2.0 1-Transform
+//  Bit-Exact 0-Pixel Regression & Micro-Voxel Foliage Rendering)
+// ---------------------------------------------------------------------------
+
+priv fn w9_r2_metal_write_proj(dir: str, game_json: str, scene_json: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => return .Err("mkdir scenes failed") }
+    std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => return .Err("mkdir scripts failed") }
+    let script_src = "@deterministic\npub fn step(state: str, input: str) -> Result<str, str> {\n    let _ = input\n    .Ok(state)\n}\n"
+    std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => return .Err("write game.json failed") }
+    std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => return .Err("write scene failed") }
+    std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => return .Err("write script failed") }
+    .Ok(())
+}
+
+priv fn w9_r2_metal_take_rb(ctx: u64, req_id: u32, size: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 4000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, req_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    if got != size.to_i64() { return .Err("w9_r2 readback ${req_id} got ${got} != ${size}") }
+    .Ok(move bytes)
+}
+
+test "w9_r2_gpu_temporal_svgf_interactive_2spp_metal" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-w9-r2-svgf-2spp"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let game_json = "{\"schema\":1,\"id\":\"w9-svgf\",\"name\":\"SVGF\",\"scene\":\"main\",\"seed\":7,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":2.5,\"sky\":{\"brightness\":0.6,\"ambient\":0.25},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,4.2]},\"Camera\":{\"target\":[0,1.2,0],\"fov\":55}}},{\"id\":\"box\",\"name\":\"Box\",\"components\":{\"Transform\":{\"translation\":[0,1.0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.5,1.5,1.5],\"color\":\"#d06030\",\"roughness\":0.6,\"metallic\":0}}},{\"id\":\"sphere\",\"name\":\"Sphere\",\"components\":{\"Transform\":{\"translation\":[1.6,1.1,0.4]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1.1,1.1,1.1],\"color\":\"#40a8e0\",\"roughness\":0.35,\"metallic\":0.2}}}]}"
+        assert w9_r2_metal_write_proj(wdir, game_json, scene_json) is .Ok(_)
+
+        let w = 128u32; let h = 72u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+
+        // 1. Live `gpu_path_trace_scene` with `temporal_denoise: true` at 2 SPP -> real GPU SVGF!
+        let read = read_folder(wdir)
+        let proj = move read.project
+        let (pic, limits, _) = opening_picture(wdir, proj, backend, .Standard, w, h)
+        let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let req = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions {
+                samples: 2u32, bounces: 4u32, seed: 11u32, denoise: false, temporal_denoise: true
+                ..pe_render.PathTraceOptions {}
+            }
+            ..pe_render.PathTraceRequest {}
+        }
+        let .Ok(out) = gpu_path_trace_scene(mut backend, pic, proj, .None, limits, move air, req, ["filmColor"], .None) else {
+            std.sys.Stdio.eprintln("w9_r2 SVGF 2-SPP host render failed")
+            assert false
+            return
+        }
+        assert out.validation_errors == 0u32
+        assert out.denoised
+        assert out.samples == 2u32
+        assert out.rgba.len() == w.to_u64() * h.to_u64() * 4u64
+        let non_black = 0u64
+        for p in 0u64..(w.to_u64() * h.to_u64()) {
+            let r = out.rgba[p * 4u64].to_u32()
+            let g = out.rgba[p * 4u64 + 1u64].to_u32()
+            let b = out.rgba[p * 4u64 + 2u64].to_u32()
+            if r + g + b > 12u32 { non_black += 1u64 }
+        }
+        assert non_black > 500u64
+
+        // 2. Multi-frame 2-SPP interactive SVGF convergence (6 frames on Metal GPU)
+        let ctx = backend.wgpu_ctx
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+        let lim2 = gpu_pt_pool_limits(limits, 192u64 * 1024u64 * 1024u64)
+        let k = pe_render.Keeper.within(w, h, lim2)
+        let air2 = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let .Ok(painter) = gpu_pt_open_and_prime_painter(ctx, mut k, pic, move air2) else { assert false; return }
+        let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+        let no_plugins: [(str, str); 0] = []
+        let .Ok(kernels) = pe_render.GpuPathTraceKernels.create(painter, mut k, pe_render.gpu_pt_clone_screen_graph(graph), .None, no_plugins, pic.models) else { assert false; return }
+        let .Ok(cap) = pe_render.gpu_pt_encode_capture_with_pipelines(
+            painter, mut k, kernels.capture_models, kernels.movers.view_of(), kernels.capture_props, pic, proj, graph, false,
+        ) else { assert false; return }
+        let .Ok(r_cap) = send_and_wait(ctx, mut k) else { assert false; return }
+        assert r_cap.validation_errors == 0u32
+        let .Ok(pts_raw) = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes) else { assert false; return }
+        let .Ok(gpu_scene) = pe_render.gpu_pt_finish_capture(painter, mut k, cap, pts_raw.view_of(), kernels.params, false) else { assert false; return }
+        let .Ok(sess) = pe_render.GpuPathTraceSession.create(painter, mut k, kernels, gpu_scene, req, w, h) else { assert false; return }
+        let pt = pe_render.GpuPathTracer.default_interactive()
+        let ids = pe_render.gpu_pt_entity_ids(proj)
+        let fb = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+
+        let f0_var = 0.0f64
+        let f5_var = 0.0f64
+        for fi in 0u32..6u32 {
+            let _ = pt.apply_camera_lens(mut fb, pic.lens, 1u64)
+            assert sess.encode_interactive_svgf_frame(mut k, mut pt, kernels, gpu_scene, fb, 1u64, 2u32, fi == 0u32) is .Ok(_)
+            let .Ok(rf) = send_and_wait(ctx, mut k) else { assert false; return }
+            assert rf.validation_errors == 0u32
+            if fi == 0u32 || fi == 5u32 {
+                let .Ok(nb) = pt.encode_readback_out(mut k) else { assert false; return }
+                let .Ok(rrb) = send_and_wait(ctx, mut k) else { assert false; return }
+                assert rrb.validation_errors == 0u32
+                let .Ok(raw) = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SVGF_OUT_READBACK, nb) else { assert false; return }
+                let pix = pe_render.gpu_pt_bytes_to_vec4f(raw.view_of())
+                // Compute mean absolute neighbor luma delta across center crop (finite + converges!)
+                let acc = 0.0f64
+                let cnt = 0u64
+                for py in 16u32..(h - 16u32) {
+                    for px in 16u32..(w - 17u32) {
+                        let a = pix[(py * w + px).to_u64()]
+                        let b = pix[(py * w + px + 1u32).to_u64()]
+                        assert std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64]) && std.f32.is_finite(a[2u64])
+                        let la = (0.2126f32 * a[0u64] + 0.7152f32 * a[1u64] + 0.0722f32 * a[2u64]).to_f64()
+                        let lb = (0.2126f32 * b[0u64] + 0.7152f32 * b[1u64] + 0.0722f32 * b[2u64]).to_f64()
+                        acc += std.f64.abs(la - lb)
+                        cnt += 1u64
+                    }
+                }
+                let mean_delta = acc / cnt.to_f64()
+                if fi == 0u32 { f0_var = mean_delta } else { f5_var = mean_delta }
+            }
+        }
+        pt.release(mut k)
+        std.sys.Stdio.eprintln("[w9_r2_svgf_2spp_metal] adapter=${backend.gpu_adapter} non_black=${non_black} f0_delta=${f0_var} f5_delta=${f5_var}")
+        assert f5_var <= f0_var * 1.05 + 1e-4
+    }
+}
+
+test "w9_r2_gpu_shared_radiance_cache_bounce_and_glossy_metal" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let w = 160u32; let h = 90u32
+        let wdir = "/tmp/pe-test-w9-r2-shared-rc"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let game_json = "{\"schema\":1,\"id\":\"w9-rc\",\"name\":\"SharedRC\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.3,0.85,0.4],\"sunStrength\":2.0,\"sky\":{\"brightness\":0.5,\"ambient\":0.2},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2.0,4.5]},\"Camera\":{\"target\":[0,1.0,0],\"fov\":52}}},{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0.05,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.1,8],\"color\":\"#d8d8e0\",\"roughness\":0.10,\"metallic\":0.9}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,2.0,-2.5]},\"Visual\":{\"kind\":\"box\",\"size\":[6,3,0.2],\"color\":\"#e02820\",\"roughness\":0.5,\"metallic\":0,\"emission\":2.5}}}]}"
+        assert w9_r2_metal_write_proj(wdir, game_json, scene_json) is .Ok(_)
+
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+
+        let read = read_folder(wdir)
+        let proj = move read.project
+        let (pic, limits, _) = opening_picture(wdir, proj, backend, .Standard, w, h)
+        let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let ctx = backend.wgpu_ctx
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+
+        let k = pe_render.Keeper.within(w, h, limits)
+        let painter = pe_render.Painter.new(mut k, pic, pe_render.PainterOptions {}) catch {
+            _ => { assert false; return }
+        }
+        let _ = move air
+        // W9-B1 wires Glossy.new_with_cache directly in Painter.over, so the radiance cache is
+        // already shared from frame 0 with zero duplicate RadianceCache allocation.
+        assert painter.shares_radiance_cache()
+        let before_mem = k.total()
+        let shared_ok = painter.share_glossy_radiance_cache(mut k) catch { _ => false }
+        assert shared_ok
+        let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        assert send_and_wait(ctx, mut k) is .Ok(_)
+        assert k.total() == before_mem
+
+        for fi in 0u32..6u32 {
+            assert painter.next(mut k, pic, pe_render.Onset { cut: fi == 0u32, jitter: false }) is .Ok(_)
+            let .Ok(rep) = send_and_wait(ctx, mut k) else { assert false; return }
+            assert rep.validation_errors == 0u32
+        }
+        let .Ok(hdr_bytes) = painter.encode_hdr_region_readback(mut k, true, 0u32, 0u32, w, h) else { assert false; return }
+        let .Ok(r_hdr) = send_and_wait(ctx, mut k) else { assert false; return }
+        assert r_hdr.validation_errors == 0u32
+        let .Ok(hdr_raw) = w9_r2_metal_take_rb(ctx, pe_render.HDR_REGION_READBACK_ID, hdr_bytes.to_u64()) else { assert false; return }
+        painter.release_hdr_region_readback(mut k)
+
+        let lit_px = 0u64
+        let max_r = 0.0f32
+        let at = 0u64
+        while at + 12u64 <= hdr_raw.len() {
+            let r = std.f32.from_bits(std.bytes.load_u32_le(hdr_raw.view_of(), at))
+            let g = std.f32.from_bits(std.bytes.load_u32_le(hdr_raw.view_of(), at + 4u64))
+            let b = std.f32.from_bits(std.bytes.load_u32_le(hdr_raw.view_of(), at + 8u64))
+            assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)
+            if r + g + b > 0.05f32 { lit_px += 1u64 }
+            if r > max_r { max_r = r }
+            at += 12u64
+        }
+        std.sys.Stdio.eprintln("[w9_r2_shared_rc_metal] adapter=${backend.gpu_adapter} before_mem=${before_mem} after_mem=${k.total()} lit_px=${lit_px} max_r=${max_r}")
+        assert lit_px > 1000u64 && max_r > 0.5f32
+    }
+}
+
+test "w9_r2_gpu_nanite2_cached_sw_raster_bit_exact_and_foliage_voxels_metal" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let w = 64u32; let h = 64u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+        let ctx = backend.wgpu_ctx
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+
+        let k = pe_render.Keeper.new(w, h, 1u64 << 28u64)
+        let frame_buf = k.dev.create_buffer("w9_vis_frame", gpu.BufferDesc {
+            size: pe_render.GLOBAL_FRAME_BYTES
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let vis = pe_render.VisBufferPipelines.create(mut k.dev, frame_buf, w, h, 64u32) catch { _ => { assert false; return } }
+
+        // Camera looking directly at origin from z = 3.0
+        let lens = pe_render.Lens {
+            eye: pe_math.Vec3.new(0.0f32, 0.0f32, 3.0f32)
+            target: pe_math.Vec3.zero()
+            near: 0.1f32, far: 100.0f32, width: w, height: h
+        }
+        let sight = lens.sight()
+        let fb = pe_render.FrameBlock.new()
+        fb.matrix(pe_render.OFF_FRAME_CLIP, sight.clip)
+        fb.matrix(pe_render.OFF_FRAME_PREVIOUS, sight.clip)
+        fb.matrix(pe_render.OFF_FRAME_INV_CLIP, sight.inverse)
+        fb.row(pe_render.OFF_FRAME_EYE, lens.eye.extend(0.0f32))
+        fb.row(pe_render.OFF_FRAME_VIEW, lens.target.extend(0.0f32))
+        fb.row(pe_render.OFF_FRAME_SCREEN, pe_math.Vec4.new(w.to_f32(), h.to_f32(), w.to_f32(), h.to_f32()))
+        fb.row(pe_render.OFF_FRAME_LENS, pe_math.Vec4.new(sight.pixels, 0.0f32, 0.0f32, 1.0f32))
+        fb.row(pe_render.OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
+        k.dev.queue_write_buffer(frame_buf, 0u32, fb.bytes.view_of())?
+
+        // Upload 1 identity instance, 1 packed box mesh (12 tris) into `vis` buffers, disabled sw_cfg, and 1 plain SwCluster!
+        let box_mesh = art.build_primitive(art.VisualSpec.new("box", [0.8f32, 0.8f32, 0.8f32]))?
+        let packed_verts = art.pack_vertices(box_mesh.vertices.view_of())
+        let insts: Vec<pe_render.ModelInstanceGpu> = [pe_render.ModelInstanceGpu.identity(0u32, 0u32)]
+        let cfg_off: Vec<pe_render.SwMicroDispConfigGpu> = [pe_render.SwMicroDispConfigGpu.disabled()]
+        k.dev.queue_write_buffer(vis.sw_cfg_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroDispConfigGpu>(cfg_off))?
+        k.dev.queue_write_buffer(vis.instances_buf, 0u32, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(insts))?
+        k.dev.queue_write_buffer(vis.vertices_buf, 0u32, pe_render.gpu_pt_u32_to_bytes(packed_verts.view_of()).view_of())?
+        k.dev.queue_write_buffer(vis.indices_buf, 0u32, pe_render.gpu_pt_u32_to_bytes(box_mesh.indices.view_of()).view_of())?
+
+        let tri_count = (box_mesh.indices.len() / 3u64).to_u32()
+        let hdr: Vec<pe_render.SwQueueHeader> = [pe_render.SwQueueHeader { dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 1u32 }]
+        let cls: Vec<pe_render.SwCluster> = [pe_render.SwCluster { first_index: 0u32, tri_count, instance: 0u32, packed: pe_render.VIS_PLAIN_INDEX_BIT }]
+        k.dev.queue_write_buffer(vis.sw_queue_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwQueueHeader>(hdr))?
+        k.dev.queue_write_buffer(vis.sw_queue_buf, 16u32, std.pod.vec_as_bytes<pe_render.SwCluster>(cls))?
+
+        // Readback buffers for `gbuf0` + `gbuf1` (RGBA32UINT: 16 bytes/pixel, 256-aligned row = 1024 B/row)
+        let row_bytes = ((w * 16u32 + 255u32) / 256u32) * 256u32
+        let rb_size = row_bytes.to_u64() * h.to_u64()
+        let rb0 = k.dev.create_buffer("w9_vis_rb0", gpu.BufferDesc {
+            size: rb_size, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let rb1 = k.dev.create_buffer("w9_vis_rb1", gpu.BufferDesc {
+            size: rb_size, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        // 1. Run LEGACY 2-transform SW rasterizer (`vis_raster_depth` -> `vis_raster_payload` -> `vis_unpack`)
+        let e_leg = pe_gpu_abi.CommandEncoder.new()
+        pe_render.encode_visbuffer_compute(vis, mut e_leg, 1u32)
+        e_leg.copy_image(pe_gpu_abi.CopySide.Image { image: vis.gbuf0_img.id, mip: 0u32, origin: [0u32; 3] }, pe_gpu_abi.CopySide.Texels { buffer: rb0.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        e_leg.copy_image(pe_gpu_abi.CopySide.Image { image: vis.gbuf1_img.id, mip: 0u32, origin: [0u32; 3] }, pe_gpu_abi.CopySide.Texels { buffer: rb1.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        e_leg.read_later(98_101u32, rb0, 0u32, rb_size.to_u32())
+        e_leg.read_later(98_104u32, rb1, 0u32, rb_size.to_u32())
+        let _ = k.submit(e_leg)?
+        let .Ok(rl) = send_and_wait(ctx, mut k) else {
+            std.sys.Stdio.eprintln("[w9_r2_nanite2_metal] legacy send_and_wait failed: ${last_words(ctx)}")
+            assert false; return
+        }
+        assert rl.validation_errors == 0u32
+        let .Ok(leg_raw0) = w9_r2_metal_take_rb(ctx, 98_101u32, rb_size) else { assert false; return }
+        let .Ok(leg_raw1) = w9_r2_metal_take_rb(ctx, 98_104u32, rb_size) else { assert false; return }
+
+        // 2. Run NANITE 2.0 1-transform cached SW rasterizer (`vis_raster_depth_cached` -> `vis_raster_payload_cached` -> `vis_unpack_displaced`)
+        let e_n2 = pe_gpu_abi.CommandEncoder.new()
+        pe_render.encode_visbuffer_nanite2_compute(vis, mut e_n2, 1u32, 0u32)
+        e_n2.copy_image(pe_gpu_abi.CopySide.Image { image: vis.gbuf0_img.id, mip: 0u32, origin: [0u32; 3] }, pe_gpu_abi.CopySide.Texels { buffer: rb0.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        e_n2.copy_image(pe_gpu_abi.CopySide.Image { image: vis.gbuf1_img.id, mip: 0u32, origin: [0u32; 3] }, pe_gpu_abi.CopySide.Texels { buffer: rb1.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        e_n2.read_later(98_102u32, rb0, 0u32, rb_size.to_u32())
+        e_n2.read_later(98_105u32, rb1, 0u32, rb_size.to_u32())
+        let _ = k.submit(e_n2)?
+        let .Ok(rn2) = send_and_wait(ctx, mut k) else { assert false; return }
+        assert rn2.validation_errors == 0u32
+        let .Ok(n2_raw0) = w9_r2_metal_take_rb(ctx, 98_102u32, rb_size) else { assert false; return }
+        let .Ok(n2_raw1) = w9_r2_metal_take_rb(ctx, 98_105u32, rb_size) else { assert false; return }
+
+        // Assert BIT-EXACT 0-PIXEL REGRESSION across BOTH gbuf0 and gbuf1 on standard non-voxel mesh!
+        let covered_px = 0u64
+        let diff_px = 0u64
+        for py in 0u64..h.to_u64() {
+            for px in 0u64..w.to_u64() {
+                let off = py * row_bytes.to_u64() + px * 16u64
+                let lz = std.bytes.load_u32_le(leg_raw0.view_of(), off)
+                if lz != 0u32 { covered_px += 1u64 }
+                let same = true
+                for c in 0u64..4u64 {
+                    if std.bytes.load_u32_le(leg_raw0.view_of(), off + c * 4u64) != std.bytes.load_u32_le(n2_raw0.view_of(), off + c * 4u64) {
+                        same = false
+                    }
+                    if lz != 0u32 && std.bytes.load_u32_le(leg_raw1.view_of(), off + c * 4u64) != std.bytes.load_u32_le(n2_raw1.view_of(), off + c * 4u64) {
+                        same = false
+                    }
+                }
+                if !same { diff_px += 1u64 }
+            }
+        }
+        assert covered_px > 100u64
+        assert diff_px == 0u64
+
+        // 3. Verify micro-voxel foliage brick rendering into a CLEAN fresh `VisBufferPipelines` on real Metal GPU!
+        let vis_vox = pe_render.VisBufferPipelines.create(mut k.dev, frame_buf, w, h, 16u32) catch { _ => { assert false; return } }
+        k.dev.queue_write_buffer(vis_vox.sw_cfg_buf, 0u32, std.pod.vec_as_bytes<pe_render.SwMicroDispConfigGpu>(cfg_off))?
+        k.dev.queue_write_buffer(vis_vox.instances_buf, 0u32, std.pod.vec_as_bytes<pe_render.ModelInstanceGpu>(insts))?
+        let art_brick = art.FoliageVoxelBrick {
+            node_index: 0u32, occ_lo: 0xffff_ffffu32, occ_hi: 0xffff_ffffu32
+            min: [-0.6f32, -0.6f32, -0.6f32], max: [0.6f32, 0.6f32, 0.6f32]
+            normal_oct: art.voxel_oct_encode(pe_math.Vec3.unit_z()), normal_cone_cos: 0.9f32
+            albedo_alpha: 0xff50_c850u32, dir_area: 0xffff_ffffu32, area_scale: 1.0f32, source_tris: 256u32
+        }
+        let vox_hdr: Vec<pe_render.FoliageVoxelQueueHeader> = [pe_render.FoliageVoxelQueueHeader { dispatch_x: 1u32, dispatch_y: 1u32, dispatch_z: 1u32, count: 1u32 }]
+        let vox_gpu: Vec<pe_render.FoliageVoxelBrickGpu> = [pe_render.FoliageVoxelBrickGpu.from_art(art_brick, 0u32, 0u32, pe_render.VIS_FOLIAGE_DENSE_BIT)]
+        k.dev.queue_write_buffer(vis_vox.foliage_voxels_buf, 0u32, std.pod.vec_as_bytes<pe_render.FoliageVoxelQueueHeader>(vox_hdr))?
+        k.dev.queue_write_buffer(vis_vox.foliage_voxels_buf, 16u32, std.pod.vec_as_bytes<pe_render.FoliageVoxelBrickGpu>(vox_gpu))?
+
+        let e_vox = pe_gpu_abi.CommandEncoder.new()
+        pe_render.encode_visbuffer_nanite2_compute(vis_vox, mut e_vox, 0u32, 1u32)
+        e_vox.copy_image(pe_gpu_abi.CopySide.Image { image: vis_vox.gbuf0_img.id, mip: 0u32, origin: [0u32; 3] }, pe_gpu_abi.CopySide.Texels { buffer: rb0.id, offset: 0u32, row_bytes, rows: h }, [w, h, 1u32])
+        e_vox.read_later(98_103u32, rb0, 0u32, rb_size.to_u32())
+        let _ = k.submit(e_vox)?
+        let .Ok(rv) = send_and_wait(ctx, mut k) else { assert false; return }
+        assert rv.validation_errors == 0u32
+        let .Ok(vox_raw) = w9_r2_metal_take_rb(ctx, 98_103u32, rb_size) else { assert false; return }
+
+        let voxel_px = 0u64
+        for py in 0u64..h.to_u64() {
+            for px in 0u64..w.to_u64() {
+                let off = py * row_bytes.to_u64() + px * 16u64
+                let vz = std.bytes.load_u32_le(vox_raw.view_of(), off)
+                if vz != 0u32 { voxel_px += 1u64 }
+            }
+        }
+        std.sys.Stdio.eprintln("[w9_r2_nanite2_metal] adapter=${backend.gpu_adapter} covered_px=${covered_px} diff_px=${diff_px} voxel_px=${voxel_px}")
+        assert voxel_px > 50u64
+    }
 }

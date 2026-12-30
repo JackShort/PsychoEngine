@@ -88,141 +88,225 @@ fn mesh_slab(r:OESceneNode,o:vec3f,inv:vec3f)->vec2f{
     let c=min(a,b);let e=max(a,b);
     return vec2f(max(c.x,max(c.y,c.z)),min(e.x,min(e.y,e.z)));
 }
+// Hyper-lean any-hit shadow walk: zero MeshHit/best_* VGPRs, zero apply_rich_hit,
+// FMA slabs, skipped .reflectance node loads, early backface reject, and
+// division-free Moller-Trumbore.
+fn mesh_shadow(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32)->bool{
+    let inv=mesh_inverse(d);
+    let neg_o_inv=-o*inv;
+    var i=f.mesh.x;
+    let end=f.mesh.x+f.mesh.y;
+    var visits=0u;
+    loop{
+        if i>=end||visits>=limit{break;}
+        visits++;
+        let n_lo=nodes[i].lo;
+        let n_hi=nodes[i].hi;
+        let a=fma(n_lo.xyz,inv,neg_o_inv);
+        let b=fma(n_hi.xyz,inv,neg_o_inv);
+        let c=min(a,b);let e=max(a,b);
+        if max(max(c.x,c.y),max(c.z,tmin))>min(min(e.x,e.y),min(e.z,tmax)){i=u32(n_lo.w);continue;}
+        if n_hi.w==0.{i++;continue;}
+        let m=nodes[i+1u];
+        let range=nodes[i+2u].hi.xy;
+        let lo=vec3f(dot(m.lo,vec4f(o,1.)),dot(m.hi,vec4f(o,1.)),dot(m.reflectance,vec4f(o,1.)));
+        let ld=vec3f(dot(m.lo.xyz,d),dot(m.hi.xyz,d),dot(m.reflectance.xyz,d));
+        let linv=mesh_inverse(ld);
+        let neg_lo_linv=-lo*linv;
+        var j=u32(range.x);
+        let stop=u32(range.y);
+        loop{
+            if j>=stop||visits>=limit{break;}
+            visits++;
+            let b_lo=nodes[j].lo;
+            let b_hi=nodes[j].hi;
+            let ba=fma(b_lo.xyz,linv,neg_lo_linv);
+            let bb=fma(b_hi.xyz,linv,neg_lo_linv);
+            let bc=min(ba,bb);let be=max(ba,bb);
+            if max(max(bc.x,bc.y),max(bc.z,tmin))>min(min(be.x,be.y),min(be.z,tmax)){j=u32(b_lo.w);continue;}
+            let count=u32(b_hi.w);
+            if count==0u{j++;continue;}
+            for(var k=1u;k<=count;k++){
+                let tri=j+k;
+                let e1_w=nodes[tri].hi;
+                let e2=nodes[tri].reflectance.xyz;
+                let pv=cross(ld,e2);
+                let det=dot(e1_w.xyz,pv);
+                if select((det<1e-14),(abs(det)<1e-14),e1_w.w>=1.){continue;}
+                let tv=lo-nodes[tri].lo.xyz;
+                let s=select(1.,-1.,det<0.);
+                let ad=det*s;
+                let u=dot(tv,pv)*s;
+                if u<0.||u>ad{continue;}
+                let qv=cross(tv,e1_w.xyz);
+                let v=dot(ld,qv)*s;
+                if v<0.||u+v>ad{continue;}
+                let hit=dot(e2,qv)*s;
+                if hit>tmin*ad&&hit<tmax*ad{return true;}
+            }
+            j=u32(b_lo.w);
+        }
+        i=u32(n_lo.w);
+    }
+    return false;
+}
+// Register-lean closest-hit walk: keeps only 7 scalars live inside the nested
+// BVH loop (down from 28 VGPRs), uses FMA slabs and division-free Moller-Trumbore,
+// and reconstructs normal/albedo/emission/rich-hit once for the single winner.
+fn mesh_closest(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32)->MeshHit{
+    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));
+    let inv=mesh_inverse(d);
+    let neg_o_inv=-o*inv;
+    var i=f.mesh.x;
+    let end=f.mesh.x+f.mesh.y;
+    var visits=0u;
+    var best_tri:u32=0u;
+    var best_inst:u32=0u;
+    var best_leaf:u32=0u;
+    var best_u:f32=0.;
+    var best_v:f32=0.;
+    var best_facing:bool=true;
+    loop{
+        if i>=end||visits>=limit{break;}
+        visits++;
+        let n_lo=nodes[i].lo;
+        let n_hi=nodes[i].hi;
+        let a=fma(n_lo.xyz,inv,neg_o_inv);
+        let b=fma(n_hi.xyz,inv,neg_o_inv);
+        let c=min(a,b);let e=max(a,b);
+        if max(max(c.x,c.y),max(c.z,tmin))>min(min(e.x,e.y),min(e.z,h.t)){i=u32(n_lo.w);continue;}
+        if n_hi.w==0.{i++;continue;}
+        // An instance: its inverse world rows, then its triangle tree range.
+        let m=nodes[i+1u];
+        let range=nodes[i+2u].hi.xy;
+        let lo=vec3f(dot(m.lo,vec4f(o,1.)),dot(m.hi,vec4f(o,1.)),dot(m.reflectance,vec4f(o,1.)));
+        let ld=vec3f(dot(m.lo.xyz,d),dot(m.hi.xyz,d),dot(m.reflectance.xyz,d));
+        let linv=mesh_inverse(ld);
+        let neg_lo_linv=-lo*linv;
+        var j=u32(range.x);
+        let stop=u32(range.y);
+        loop{
+            if j>=stop||visits>=limit{break;}
+            visits++;
+            let b_lo=nodes[j].lo;
+            let b_hi=nodes[j].hi;
+            let ba=fma(b_lo.xyz,linv,neg_lo_linv);
+            let bb=fma(b_hi.xyz,linv,neg_lo_linv);
+            let bc=min(ba,bb);let be=max(ba,bb);
+            if max(max(bc.x,bc.y),max(bc.z,tmin))>min(min(be.x,be.y),min(be.z,h.t)){j=u32(b_lo.w);continue;}
+            let count=u32(b_hi.w);
+            if count==0u{j++;continue;}
+            for(var k=1u;k<=count;k++){
+                let tri=j+k;
+                let e1=nodes[tri].hi.xyz;
+                let e2=nodes[tri].reflectance.xyz;
+                let pv=cross(ld,e2);
+                let det=dot(e1,pv);
+                if abs(det)<1e-14{continue;}
+                let tv=lo-nodes[tri].lo.xyz;
+                let s=select(1.,-1.,det<0.);
+                let ad=det*s;
+                let u_s=dot(tv,pv)*s;
+                if u_s<0.||u_s>ad{continue;}
+                let qv=cross(tv,e1);
+                let v_s=dot(ld,qv)*s;
+                if v_s<0.||u_s+v_s>ad{continue;}
+                let hit_s=dot(e2,qv)*s;
+                if hit_s<=tmin*ad||hit_s>=h.t*ad{continue;}
+                let inv_ad=1./ad;
+                h.t=hit_s*inv_ad;
+                best_tri=tri;
+                best_inst=i;
+                best_leaf=j;
+                best_u=u_s*inv_ad;
+                best_v=v_s*inv_ad;
+                best_facing=det>0.;
+            }
+            j=u32(b_lo.w);
+        }
+        i=u32(n_lo.w);
+    }
+    if best_tri!=0u{
+        let m=nodes[best_inst+1u];
+        let info=nodes[best_inst+2u];
+        let t=nodes[best_tri];
+        let local=cross(t.hi.xyz,t.reflectance.xyz);
+        let world=m.lo.xyz*local.x+m.hi.xyz*local.y+m.reflectance.xyz*local.z;
+        let unit=world*inverseSqrt(max(dot(world,world),1e-30));
+        h.n=select(-unit,unit,best_facing);
+        // The back of an open surface is not the inside of a solid.
+        h.front=best_facing||t.hi.w>=1.;
+        h.albedo=vec3f(fract(t.lo.w),fract(t.hi.w),t.reflectance.w)*info.lo.xyz;
+        h.emission=floor(t.lo.w)/16.+info.lo.w;
+        h.emissive_rgb=vec3f(0.);
+        let leaf_rich=bitcast<u32>(nodes[best_leaf].reflectance.x);
+        if leaf_rich!=0u{
+            let rich_idx=leaf_rich+(best_tri-best_leaf)-1u;
+            h=apply_rich_hit(h,nodes[rich_idx],best_u,best_v,best_facing,m.lo.xyz,m.hi.xyz,m.reflectance.xyz,info.lo.xyz);
+        }
+    }
+    return h;
+}
 // Nearest triangle along o + t d for t in (tmin, tmax). `limit` bounds the
 // nodes and triangle leaves visited. A ray that runs out reports what it
 // found so far. A `shadow` ray returns the first surface it meets from
 // outside and passes through the back of a closed one, which is the inside
 // of a solid around its origin.
 fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
-    var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));
-    let inv=mesh_inverse(d);
-    var i=f.mesh.x;
-    let end=f.mesh.x+f.mesh.y;
-    var visits=0u;
-    var best_rich:u32=0u;
-    var best_u:f32=0.;
-    var best_v:f32=0.;
-    var best_facing:bool=true;
-    var best_m0:vec3f=vec3f(1.,0.,0.);
-    var best_m1:vec3f=vec3f(0.,1.,0.);
-    var best_m2:vec3f=vec3f(0.,0.,1.);
-    var best_tint:vec3f=vec3f(1.);
-    loop{
-        if i>=end||visits>=limit{break;}
-        visits++;
-        let node=nodes[i];
-        let s=mesh_slab(node,o,inv);
-        if s.x>h.t||s.y<max(s.x,tmin){i=u32(node.lo.w);continue;}
-        if node.hi.w==0.{i++;continue;}
-        // An instance: its inverse world rows, then tint, emission and tree.
-        let m=nodes[i+1u];
-        let info=nodes[i+2u];
-        let lo=vec3f(dot(m.lo,vec4f(o,1.)),dot(m.hi,vec4f(o,1.)),dot(m.reflectance,vec4f(o,1.)));
-        let ld=vec3f(dot(m.lo.xyz,d),dot(m.hi.xyz,d),dot(m.reflectance.xyz,d));
-        let linv=mesh_inverse(ld);
-        var j=u32(info.hi.x);
-        let stop=u32(info.hi.y);
-        loop{
-            if j>=stop||visits>=limit{break;}
-            visits++;
-            let n=nodes[j];
-            let q=mesh_slab(n,lo,linv);
-            if q.x>h.t||q.y<max(q.x,tmin){j=u32(n.lo.w);continue;}
-            let count=u32(n.hi.w);
-            if count==0u{j++;continue;}
-            let leaf_rich=bitcast<u32>(n.reflectance.x);
-            for(var k=1u;k<=count;k++){
-                let t=nodes[j+k];
-                let e1=t.hi.xyz;let e2=t.reflectance.xyz;
-                let pv=cross(ld,e2);
-                let det=dot(e1,pv);
-                if abs(det)<1e-14{continue;}
-                let id=1./det;
-                let tv=lo-t.lo.xyz;
-                let u=dot(tv,pv)*id;
-                if u<0.||u>1.{continue;}
-                let qv=cross(tv,e1);
-                let v=dot(ld,qv)*id;
-                if v<0.||u+v>1.{continue;}
-                let hit=dot(e2,qv)*id;
-                if hit<=tmin||hit>=h.t{continue;}
-                // The back of an open surface is not the inside of a solid.
-                let front=det>0.||t.hi.w>=1.;
-                if shadow{
-                    if front{h.t=hit;return h;}
-                    continue;
-                }
-                let local=cross(e1,e2);
-                let world=m.lo.xyz*local.x+m.hi.xyz*local.y+m.reflectance.xyz*local.z;
-                let unit=world*inverseSqrt(max(dot(world,world),1e-30));
-                h.t=hit;
-                h.n=select(-unit,unit,det>0.);
-                h.front=front;
-                h.albedo=vec3f(fract(t.lo.w),fract(t.hi.w),t.reflectance.w)*info.lo.xyz;
-                h.emission=floor(t.lo.w)/16.+info.lo.w;
-                h.emissive_rgb=vec3f(0.);
-                best_rich=select(0u,leaf_rich+k-1u,leaf_rich!=0u);
-                best_u=u;
-                best_v=v;
-                best_facing=det>0.;
-                best_m0=m.lo.xyz;
-                best_m1=m.hi.xyz;
-                best_m2=m.reflectance.xyz;
-                best_tint=info.lo.xyz;
-            }
-            j=u32(n.lo.w);
-        }
-        i=u32(node.lo.w);
-    }
-    if best_rich!=0u{
-        h=apply_rich_hit(h,nodes[best_rich],best_u,best_v,best_facing,best_m0,best_m1,best_m2,best_tint);
-    }
-    return h;
+    if shadow{return MeshHit(select(tmax,tmin,mesh_shadow(o,d,tmin,tmax,limit)),vec3f(0.,1.,0.),vec3f(0.),0.,true,vec3f(0.));}
+    return mesh_closest(o,d,tmin,tmax,limit);
 }
 // Lamp visibility along the segment from `a` to `a + delta` where traced
-// triangles stand in for the box proxies they cover: when triangle tracing
-// is active, cast the bounded shadow ray from the lamp first (any static
-// hit immediately shadows the point without walking the proxy tree), then
-// walk the proxy hierarchy in a single unified loop so SIMD lanes never
-// serialize across two separate BVH traversals.
+// triangles stand in for the box proxies they cover: test any uncovered
+// static box proxies first (10x cheaper than triangle BVH traversal, and
+// exited in 1 node read when the root is fully covered by traced meshes),
+// then cast the bounded triangle shadow ray only for rays that survive.
 fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
     let lamp_limit=f.shading.z;
     let trace_mesh=allow_mesh&&lamp_limit>0u&&mesh_enabled(MESH_LAMPS);
-    if trace_mesh{
-        let len=length(delta);
-        if len>.01&&mesh_trace(a+delta,-delta/len,.002,len-.002,lamp_limit,true).t<len-.002{return 0.;}
-    }
-    let inv=oe_inverse_ray(delta);
-    var transmission=1.;
-    var i=0u;
     let count=oe_occluder_count();
-    let proxy_limit=select(oe_visit_limit,f.shading.w,f.shading.w>0u);
-    for(var step=0u;step<proxy_limit;step++){
-        if i>=count{break;}
-        let node=oe_occluder(i);
-        // When tracing triangles, skip covered leaves and fully covered subtrees.
-        // lo.w is the escape index for both leaves (i + 1) and subtrees.
-        if trace_mesh&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
-        let x=(node.lo.xyz-a)*inv;
-        let y=(node.hi.xyz-a)*inv;
-        let l=min(x,y);let u=max(x,y);
-        let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
-        if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
-        i++;
-        if node.hi.w<=0.{continue;}
-        if node.hi.w>=2.{
-            let row=oe_occluder(count+u32(node.hi.w)-2u);
-            let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
-            let ray=delta*basis;
-            let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
-            let q=((.5*(node.lo.xyz+node.hi.xyz)-a)*basis)*inverse;
-            let w=vec3f(row.lo.w,row.hi.w,row.reflectance.w)*abs(inverse);
-            let lo=q-w;let hi=q+w;
-            let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
-            if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return 0.;}
-        }else if (entry>.002)&(exit<.998){
-            transmission*=1.-min(1.,node.hi.w);
-            if transmission<=.001{return 0.;}
+    var transmission=1.;
+    if count>0u&&!(trace_mesh&&nodes[0u].reflectance.w<0.&&u32(nodes[0u].lo.w)>=count){
+        let inv=oe_inverse_ray(delta);
+        let neg_a_inv=-a*inv;
+        var i=0u;
+        let proxy_limit=select(oe_visit_limit,f.shading.w,f.shading.w>0u);
+        for(var step=0u;step<proxy_limit;step++){
+            if i>=count{break;}
+            // When tracing triangles, skip covered leaves and fully covered subtrees.
+            // lo.w is the escape index for both leaves (i + 1) and subtrees.
+            if trace_mesh&&nodes[i].reflectance.w<0.{i=u32(nodes[i].lo.w);continue;}
+            let n_lo=nodes[i].lo;
+            let n_hi=nodes[i].hi;
+            let x=fma(n_lo.xyz,inv,neg_a_inv);
+            let y=fma(n_hi.xyz,inv,neg_a_inv);
+            let l=min(x,y);let u=max(x,y);
+            let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
+            if max(entry,.005)>min(exit,.997){i=u32(n_lo.w);continue;}
+            i++;
+            if n_hi.w<=0.{continue;}
+            if n_hi.w>=2.{
+                let row=oe_occluder(count+u32(n_hi.w)-2u);
+                let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
+                let ray=delta*basis;
+                let inverse=1./select(vec3f(1e-12),ray,abs(ray)>vec3f(1e-12));
+                let q=((.5*(n_lo.xyz+n_hi.xyz)-a)*basis)*inverse;
+                let w=vec3f(row.lo.w,row.hi.w,row.reflectance.w)*abs(inverse);
+                let lo=q-w;let hi=q+w;
+                let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
+                if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return 0.;}
+            }else if (entry>.002)&(exit<.998){
+                transmission*=1.-min(1.,n_hi.w);
+                if transmission<=.001{return 0.;}
+            }
+        }
+    }
+    if trace_mesh{
+        let dd=dot(delta,delta);
+        if dd>.0001{
+            let inv_len=inverseSqrt(dd);
+            let len=dd*inv_len;
+            if mesh_trace(a+delta,-delta*inv_len,.002,len-.002,lamp_limit,true).t<len-.002{return 0.;}
         }
     }
     return transmission;

@@ -1,0 +1,153 @@
+/// Pure-Venom regression guards for W10-FWD-PERF (2560x1440 Forward Rendering & Clouds GPU Perf).
+/// Verifies Early-Z pipeline configuration, non-discarding opaque forward shaders, register-lean
+/// shader specializations, DDGI/cloud/fog/storm optimizations, and front-to-back draw batching.
+namespace pe_render
+
+/// Finds the `depth_flags` word recorded by `OP_CREATE_RENDER_PIPELINE` for `pipe_id`.
+priv fn find_render_pipe_depth_flags(cmds: [u32], pipe_id: u32) -> Option<u32> {
+    let i = 0u64
+    while i < cmds.len() {
+        let hdr = cmds[i]
+        let op = hdr & 0xffffu32
+        let total = (hdr >> 16u32).to_u64()
+        if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE && total >= 15u64 && cmds[i + 1u64] == pipe_id {
+            return .Some(cmds[i + 12u64])
+        }
+        i += if total > 0u64 { total } else { 1u64 }
+    }
+    .None
+}
+
+/// Checks whether `haystack` contains substring `needle` using byte scanning.
+priv fn text_has(haystack: str, needle: str) -> bool {
+    !(place(haystack, needle) is .None)
+}
+
+test "forward_perf: Early-Z depth compare and non-discarding opaque forward shaders" {
+    // 1. Standalone vertical-slice opaque pipeline uses Reverse-Z prepass (GreaterEqual, write=true)
+    //    followed by hardware Early-Z opaque pass (Equal, write=false).
+    let dev = pe_gpu_abi.GpuDevice.new(2560u32, 1440u32, 1u64)
+    let pipes = OpaquePipelines.create(mut dev)?
+    let cmds = dev.stream.cmds.view_of()
+
+    let .Some(pre_flags) = find_render_pipe_depth_flags(cmds, pipes.prepass_pipe.id) else {
+        assert false
+        return
+    }
+    let expected_pre = 1u32 | (pe_gpu_abi.compare_op_code(.GreaterEqual) << 1u32)
+    assert pre_flags == expected_pre
+
+    let .Some(opq_flags) = find_render_pipe_depth_flags(cmds, pipes.opaque_pipe.id) else {
+        assert false
+        return
+    }
+    let expected_opq = 0u32 | (pe_gpu_abi.compare_op_code(.Equal) << 1u32)
+    assert opq_flags == expected_opq
+
+    // 2. Painter's forward_pipeline uses CMP_EQUAL + write=false for Stage.Surface
+    //    and CMP_GREATER_EQUAL + write=true for Stage.Depth.
+    let mod_handle = dev.create_shader_module("early_z_test", "fn vs(){} fn fs(){}")?
+    let p_depth = forward_pipeline(mut dev, Signals {}, mod_handle, "visual_depth", "solid_depth", .Depth, 0u32, [])?
+    let p_surf = forward_pipeline(mut dev, Signals {}, mod_handle, "visual", "model_surface", .Surface, 0u32, [])?
+    assert p_depth.id != p_surf.id
+
+    // 3. Opaque forward entry points return `Pixel` (which has NO `@builtin(frag_depth)`)
+    //    and delegate directly to `shade_surface` (NO `discard` / `coverage_test`), keeping
+    //    Metal / D3D12 / WebGPU hardware Early-Z active across 100% of opaque forward shaders.
+    assert text_has(WGSL_MAIN, "struct Pixel{\n   @location(0) color:vec4f,\n   @location(1) motion:vec4f,\n   /*OE_SIGNAL_FIELDS*/\n}")
+    assert text_has(WGSL_MAIN, "@fragment fn solid_depth(){}")
+    assert text_has(WGSL_MAIN, "@fragment fn solid_coverage(")
+    assert text_has(WGSL_MAIN, "@fragment fn surface(v:Varying)->Pixel{")
+    assert text_has(WGSL_MAIN, "@fragment fn model_surface(v:Varying)->Pixel{")
+    assert text_has(WGSL_MAIN, "return shade_surface_d(v,false,false,false,false,PLAIN_COAT,")
+    assert text_has(WGSL_MAIN, "return shade_surface_d(v,true,false,false,false,PLAIN_COAT,")
+    assert text_has(WGSL_MAIN, "@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(")
+    assert text_has(WGSL_MAIN, "@fragment fn deep_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(")
+    assert text_has(WGSL_MAIN, "@fragment fn living_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(")
+}
+
+test "forward_perf: register-lean shader specializations and early-outs stay intact" {
+    // 1. trace_walk.wgsl splits boolean shadow BVH walk from register-lean closest-hit walk
+    //    while preserving the exact `fn mesh_trace(o:vec3f` signature for ray_query_text.
+    assert text_has(WGSL_TRACE_WALK, "fn mesh_shadow(")
+    assert text_has(WGSL_TRACE_WALK, "fn mesh_closest(")
+    assert text_has(WGSL_TRACE_WALK, "fn mesh_trace(o:vec3f")
+    // Verify ray_query_text substitution still succeeds cleanly on both main and probes.
+    let rq_main = ray_query_text(WGSL_MAIN, TextOptions {})?
+    assert text_has(rq_main, "fn mesh_trace_walk(o:vec3f")
+    let rq_probes = ray_query_text(WGSL_PROBES, TextOptions {})?
+    assert text_has(rq_probes, "fn mesh_trace_walk(o:vec3f")
+
+    // 2. main.wgsl keeps lean specialized lamp loops, hoisted scalar GGX multiscatter factor,
+    //    exact pow5 helper, and backfacing/zero-sun PCSS skip.
+    assert text_has(WGSL_MAIN, "fn pow5(")
+    assert text_has(WGSL_MAIN, "fn ggx_ms_k(")
+    assert text_has(WGSL_MAIN, "fn lamp_light_plain(")
+    assert text_has(WGSL_MAIN, "fn lamp_light_coated(")
+    assert text_has(WGSL_MAIN, "let sun_needed=")
+    // Link all forward shader signal/feature variants cleanly.
+    let sigs = Signals { normals: true, ids: false, material_ids: false, presentation_sim: false, scatter: true, feedback: false, indirect: true, glossy: true, baked: false }
+    let linked = sigs.link(WGSL_MAIN)?
+    assert linked.len > 100_000u64
+
+    // 3. light.wgsl keeps on-demand DDGI probe loads, dual-direction SH unpack,
+    //    8x4 simdgroup-aligned steady-frame RIS coherence, and closed-form area proposal weight.
+    assert text_has(WGSL_LIGHT, "fn field_tap_weight(")
+    assert text_has(WGSL_LIGHT, "fn field_dir_pair(")
+    assert text_has(WGSL_LIGHT, "fn grid_dir_pair(")
+    assert text_has(WGSL_LIGHT, "fn ris_coord(")
+    assert text_has(WGSL_LIGHT, "fn lamp_unshadowed_weight(")
+
+    // 4. Volumetric fog, clouds, and storm resolve keep their lossless optimizations.
+    assert text_has(WGSL_AIR, "fn air_density_adv(")
+    assert text_has(WGSL_CLOUDS, "fn cloud_sun_energy_col(")
+    assert text_has(WGSL_CLOUDS, "let ph0 = cloud_dual_phase(")
+    assert text_has(WGSL_STORM_RESOLVE, "let need_wet =")
+    assert text_has(WGSL_STORM_RESOLVE, "om2 * om2 * om")
+}
+
+test "forward_perf: opaque draw lists sort front-to-back and batch identical meshes" {
+    // 1. OpaqueDrawList sorts strictly front-to-back, breaking distance ties by material_id then mesh_id.
+    let list = OpaqueDrawList.new()
+    let mk = |mesh: u32, mat: u32, d2: f32| -> OpaqueDrawItem {
+        OpaqueDrawItem {
+            mesh_id: mesh, material_id: mat, vertex_buf_id: 1u32, index_buf_id: 1u32,
+            index_count: 36u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32,
+            distance_sq: d2,
+        }
+    }
+    list.push(mk(2u32, 3u32, 100.0f32))
+    list.push(mk(5u32, 2u32, 9.0f32))
+    list.push(mk(1u32, 1u32, 9.0f32))
+    list.push(mk(0u32, 1u32, 9.0f32))
+    list.push(mk(4u32, 0u32, 4.0f32))
+    list.sort_front_to_back()
+    assert list.items[0u64].distance_sq == 4.0f32
+    assert list.items[1u64].distance_sq == 9.0f32 && list.items[1u64].material_id == 1u32 && list.items[1u64].mesh_id == 0u32
+    assert list.items[2u64].distance_sq == 9.0f32 && list.items[2u64].material_id == 1u32 && list.items[2u64].mesh_id == 1u32
+    assert list.items[3u64].distance_sq == 9.0f32 && list.items[3u64].material_id == 2u32
+    assert list.items[4u64].distance_sq == 100.0f32
+
+    // 2. VisualBatch groups identical opaque meshes into single instanced draws and orders
+    //    distinct mesh groups front-to-back within each SurfaceProgram for Hi-Z efficiency.
+    let batch = VisualBatch.new()
+    let inst = Vec.new<u32>()
+    let mk_v = |start: u32, obj: u32, dist: f32, prog: SurfaceProgram| -> PendingVisualDraw {
+        PendingVisualDraw { start, count: 36u32, object: obj, distance: dist, masked: false, program: prog, custom_master: 0u32, deferred: false }
+    }
+    batch.pending.push(mk_v(200u32, 1u32, 40.0f32, .Plain))
+    batch.pending.push(mk_v(100u32, 2u32, 5.0f32, .Plain))
+    batch.pending.push(mk_v(100u32, 3u32, 12.0f32, .Plain))
+    batch.pending.push(mk_v(300u32, 4u32, 8.0f32, .Coat))
+    batch.compile(mut inst, false)
+
+    let (ps, pe) = batch.program_range(.Plain)
+    assert pe - ps == 2u64
+    // Nearest group (start=100, min dist 5.0) comes before farther group (start=200, dist 40.0),
+    // and both instances of start=100 are merged into one instanced draw.
+    assert batch.draws[ps].first_index == 100u32
+    assert (batch.draws[ps].inst_end - batch.draws[ps].inst_start) == 2u32
+    assert batch.draws[ps + 1u64].first_index == 200u32
+    let (cs, ce) = batch.program_range(.Coat)
+    assert ce - cs == 1u64 && batch.draws[cs].first_index == 300u32
+}

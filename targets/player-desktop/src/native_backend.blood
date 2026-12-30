@@ -109,7 +109,7 @@ pub fn MetalSceneRenderReport.empty(gpu_backend: str, gpu_adapter: str) -> Metal
 }
 
 /// What the renderer makes use of where a card has it.
-priv const WANTED: u32 = pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY | pe.ffi.wgpu.FEAT_SHADER_F16 | pe.ffi.wgpu.FEAT_BC | pe.ffi.wgpu.FEAT_ASTC | pe.ffi.wgpu.FEAT_ETC2 | pe.ffi.wgpu.FEAT_PRIMITIVE_INDEX
+priv const WANTED: u32 = pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY | pe.ffi.wgpu.FEAT_SHADER_F16 | pe.ffi.wgpu.FEAT_BC | pe.ffi.wgpu.FEAT_ASTC | pe.ffi.wgpu.FEAT_ETC2 | pe.ffi.wgpu.FEAT_PRIMITIVE_INDEX | pe.ffi.wgpu.FEAT_SUBGROUPS | pe.ffi.wgpu.FEAT_MULTI_DRAW_INDIRECT | pe.ffi.wgpu.FEAT_BINDLESS_TEXTURES | pe.ffi.wgpu.FEAT_UPSCALE_SPATIAL | pe.ffi.wgpu.FEAT_UPSCALE_TEMPORAL
 
 /// Extra capability/diagnostic bits reported in `PeWgpuAdapterInfo.features` by `pe-wgpu`.
 pub const FEAT_RAY_OFFERED: u32 = 1u32 << 16u32
@@ -223,6 +223,8 @@ pub struct NativeGpuBackend {
     pub gpu_adapter: str
     /// What the card was opened with, as `FEAT_…`
     pub features: u32
+    /// Maximum sampled texture array capacity per shader stage reported by the adapter (`binding_array`).
+    pub max_bindless_textures: u32 = 16u32
     pub ray_switch: pe_render.RaySwitch
     pub ray_choice: pe_render.RayChoice
     pub card_memory: Option<pe.ffi.wgpu.PeWgpuCardMemory>
@@ -270,6 +272,7 @@ pub fn NativeGpuBackend.open_headless(
     let gpu_backend = "software-fallback"
     let gpu_adapter = "none"
     let features: u32 = 0u32
+    let max_bindless_textures: u32 = 16u32
     let is_metal = false
     if has_native && wgpu_ctx != 0u64 {
         let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
@@ -279,6 +282,8 @@ pub fn NativeGpuBackend.open_headless(
         if pe.ffi.wgpu.WgpuRaw.context_adapter_info(wgpu_ctx, mut info) == 0i32 {
             gpu_adapter = adapter_name_str(info)
             features = info.features
+            let bl = pe.ffi.wgpu.WgpuRaw.context_max_bindless_textures(wgpu_ctx)
+            if bl > 0u32 { max_bindless_textures = bl }
             if info.backend == pe.ffi.wgpu.BACKEND_METAL {
                 gpu_backend = "wgpu-metal"
                 is_metal = true
@@ -301,6 +306,7 @@ pub fn NativeGpuBackend.open_headless(
         gpu_backend
         gpu_adapter
         features
+        max_bindless_textures
         ray_switch: .Off
         ray_choice
         card_memory
@@ -360,10 +366,13 @@ fn NativeGpuBackend.open_on(
     let gpu_backend = "wgpu"
     let gpu_adapter = "unknown"
     let features: u32 = 0u32
+    let max_bindless_textures: u32 = 16u32
     let is_metal = false
     if pe.ffi.wgpu.WgpuRaw.context_adapter_info(wgpu_ctx, mut info) == 0i32 {
         gpu_adapter = adapter_name_str(info)
         features = info.features
+        let bl = pe.ffi.wgpu.WgpuRaw.context_max_bindless_textures(wgpu_ctx)
+        if bl > 0u32 { max_bindless_textures = bl }
         if info.backend == pe.ffi.wgpu.BACKEND_METAL {
             gpu_backend = "wgpu-metal"
             is_metal = true
@@ -401,6 +410,7 @@ fn NativeGpuBackend.open_on(
         gpu_backend
         gpu_adapter
         features
+        max_bindless_textures
         selected: attempt, ray_switch: asked
         ray_choice
         card_memory
@@ -591,6 +601,26 @@ fn decode_gpu_timeline(bytes: [u8]) -> Vec<DecodedGpuFrame> {
     out
 }
 
+/// Propagates granted hardware GPU capabilities (`FEAT_SUBGROUPS`, `FEAT_BINDLESS_TEXTURES`,
+/// `FEAT_MULTI_DRAW_INDIRECT`, `FEAT_UPSCALE_*`, and bindless texture cap) onto `dev`.
+pub fn NativeGpuBackend.apply_features(b: NativeGpuBackend, mut dev: pe_gpu_abi.GpuDevice) {
+    dev.set_features(b.features)
+    dev.set_max_bindless_textures(b.max_bindless_textures)
+}
+
+/// Opens a `pe_render.Keeper` pre-populated with this backend's live hardware GPU capabilities
+/// so WGSL Subgroups, Bindless texture arrays, MultiDrawIndirect, and MetalFX are live on Frame 1.
+pub fn NativeGpuBackend.open_keeper(
+    b: NativeGpuBackend,
+    width: u32,
+    height: u32,
+    limits: pe_render.PoolLimits,
+) -> pe_render.Keeper {
+    let k = pe_render.Keeper.within(width, height, limits)
+    b.apply_features(mut k.dev)
+    k
+}
+
 /// How textures have to be packed for this card.
 pub fn NativeGpuBackend.texture_format(b: NativeGpuBackend) -> art.BlockFormat {
     let has = |f: u32| b.features & f != 0u32
@@ -646,6 +676,7 @@ pub fn NativeGpuBackend.render_surface_frame(
 
     pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
     let dev = pe_gpu_abi.GpuDevice.new(b.width, b.height, 1u64)
+    b.apply_features(mut dev)
     dev.begin_frame()
     let enc_res = try {
         let u_buf = dev.create_buffer("win_uniforms", gpu.BufferDesc {
@@ -936,6 +967,7 @@ pub fn NativeGpuBackend.render_camera_scene(
     // 2. Encode REAL compute + 3D ocean/island render + 256B aligned MapRead via `pe_gpu_abi`!
     pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
     let dev = pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+    b.apply_features(mut dev)
     dev.begin_frame()
 
     let .Some(row_layout) = gpu.RowLayout.new(width, height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {

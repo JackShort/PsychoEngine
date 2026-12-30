@@ -420,7 +420,7 @@ priv fn solid_cells(vertices: [ModelVertex], indices: [u32], lo: pe_math.Vec3, h
             feet[at].enter(g, at, foot, normal, points)
         }
     }
-    let (out, layers, places) = (Vec.new<SolidPart>(), Vec.new<u64>(), Vec.new<u64>())
+    let (out, places) = (Vec.new<SolidPart>(), Vec.new<u64>())
     for i in 0u64..cells.len() {
         if !cells[i].active() { continue }
         let b = SolidCell { lo: g.back(cells[i].lo), hi: g.back(cells[i].hi) }
@@ -445,43 +445,72 @@ priv fn solid_cells(vertices: [ModelVertex], indices: [u32], lo: pe_math.Vec3, h
             b.lo.y = pe_math.f32_min(pe_math.f32_max(b.lo.y - SOLID_SKIN, floor), b.lo.y)
         }
         out.push(SolidPart { cell: b, ground: open, slab: .None })
-        layers.push(i / layer)
+        if !ground { cells[i] = b }
         places.push(i)
     }
     if ground { return solid_columns(out.view_of(), places.view_of(), feet.view_of(), g) }
     // The top of a wall lies within the cells of its sides. On its own it would be joined into a
-    // sheet that juts out over the room.
+    // sheet that juts out over the room. Keep the three rasters as an index, in the same
+    // coordinates as the samples. Removing a covered cell immediately matters to later queries.
+    let cuts = [g.back(pe_math.Vec3.splat(i.to_f32())).to_array() for i in 0u64..res + 1u64]
     let k = 0u64
     while k < out.len() {
-        if solid_covered(out.view_of(), layers.view_of(), k) {
+        let place = places[k]
+        if solid_covered(cells.view_of(), cuts.view_of(), dims, layer, place) {
+            cells[place] = no_cell()
             let last = out.len() - 1u64
             out[k] = out[last]
-            layers[k] = layers[last]
+            places[k] = places[last]
             out.truncate(last)
-            layers.truncate(last)
+            places.truncate(last)
         } else { k += 1u64 }
     }
     (out, Vec.new<Vec<pe_math.Vec3>>())
 }
 
 /// Whether three quarters of a cell lie in cells of the other axes.
-priv fn solid_covered(parts: [SolidPart], layers: [u64], k: u64) -> bool {
-    let cell = parts[k].cell
+priv fn solid_covered(cells: [SolidCell], cuts: [[f32; 3]], dims: [u64; 3], layer: u64, place: u64) -> bool {
+    let cell = cells[place]
     let size = cell.hi.sub(cell.lo)
-    let covered = 0u32
-    for at in 0u64..64u64 {
-        let place = pe_math.Vec3.new((at % 4u64).to_f32(), (at / 4u64 % 4u64).to_f32(), (at / 16u64).to_f32()).add(pe_math.Vec3.splat(0.5f32))
-        let p = cell.lo.add(size.mul(place).scale(0.25f32))
-        for i in 0u64..parts.len() {
-            if layers[i] == layers[k] { continue }
-            let c = parts[i].cell
-            if p.x >= c.lo.x && p.y >= c.lo.y && p.z >= c.lo.z && p.x <= c.hi.x && p.y <= c.hi.y && p.z <= c.hi.z {
-                covered += 1u32
-                break
+    // The 4 x 4 x 4 sample lattice is a Cartesian product. Compute each axis once,
+    // with the original order of floating-point operations.
+    let p = [pe_math.Vec3.zero(); 4]
+    for i in 0u64..4u64 {
+        p[i] = cell.lo.add(size.mul(pe_math.Vec3.splat(i.to_f32() + 0.5f32)).scale(0.25f32))
+    }
+    // A raster entry is clamped to its bin before unprojection. Include both
+    // sides of a shared cut and all coincident cuts on thin or flat meshes.
+    let first = p[0u64].to_array()
+    let last = p[3u64].to_array()
+    let lo = [0u64; 3]
+    let hi = dims
+    for axis in 0u64..3u64 {
+        while lo[axis] + 1u64 < dims[axis] && cuts[lo[axis] + 1u64][axis] < first[axis] { lo[axis] += 1u64 }
+        while hi[axis] > 1u64 && cuts[hi[axis] - 1u64][axis] > last[axis] { hi[axis] -= 1u64 }
+    }
+    let covered = 0u64
+    for side in 0u64..3u64 {
+        if side == place / layer { continue }
+        for z in lo[2u64]..hi[2u64] {
+            for y in lo[1u64]..hi[1u64] {
+                let row = side * layer + dims[0u64] * (y + dims[1u64] * z)
+                for x in lo[0u64]..hi[0u64] {
+                    let c = cells[row + x]
+                    if !c.active() { continue }
+                    // Every product term has a distinct bit x + 4y + 16z.
+                    // Union the masks before counting, even for coincident boxes.
+                    let (mx, my, mz) = (0u64, 0u64, 0u64)
+                    for i in 0u64..4u64 {
+                        if p[i].x >= c.lo.x && p[i].x <= c.hi.x { mx |= 1u64 << i }
+                        if p[i].y >= c.lo.y && p[i].y <= c.hi.y { my |= 1u64 << (4u64 * i) }
+                        if p[i].z >= c.lo.z && p[i].z <= c.hi.z { mz |= 1u64 << (16u64 * i) }
+                    }
+                    covered |= mx * my * mz
+                }
             }
         }
     }
-    covered >= 48u32
+    std.u64.popcount(covered) >= 48u64
 }
 
 /// Joins the cells above each other through which one surface of the ground passes, and finds its

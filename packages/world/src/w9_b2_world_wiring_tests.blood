@@ -1,0 +1,538 @@
+/// Wave W9-B2 End-to-End Integration Tests:
+/// - `UE6-T3-D` Neo-Hookean XPBD `SoftBody` wired through `Entity`/`scene.json` -> `Physics.step`
+///   -> `Arcade` -> `world.Run` (with two-way rigid-body anchor coupling, `< 0.1%` volume drift,
+///   lossless `PESB` snapshot/restore, `RunSnapshot` + `Run.seek` rollback, `shift_origin`, and
+///   O(1) `std.Cow` clone isolation).
+/// - `UE6-T3-C` 100k `ArchetypeEcs` wired through `Arcade` -> `world.Run` (12,000+ entities,
+///   `1T == 4T` 0-ULP bit-exact `SimPool` parallel stepping, streaming BLAKE3 digest parity,
+///   `ecs_sync_to_entities`, `shift_origin`, `RunSnapshot` + `Run.seek` rollback, and O(1)
+///   `std.Cow` clone isolation proving `archetype_schedule` remains shared across ticks).
+/// - Zero-cost legacy scene invariance (0 overhead, `.None` extensions, identical digests/snapshots).
+namespace world
+
+priv struct W9Err {
+    pub msg: str
+}
+
+priv fn w9_ok<T>(move r: Result<T, str>) -> T fails { W9Err } {
+    match move r {
+        .Ok(v) => move v
+        .Err(e) => fail W9Err { msg: move e }
+    }
+}
+
+priv fn w9_noop() -> NoopModule {
+    NoopModule { version_tag: 0u32 }
+}
+
+priv fn w9_load_project(scene_json: str) -> Project {
+    let game = r##"{
+        "schema":1,"id":"w9-b2-test","name":"W9-B2 Test","scene":"main","seed":7,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"}
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    assert issues.is_empty()
+    move project
+}
+
+priv fn w9_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn w9_approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// ============================================================================
+// (a) Legacy Scenes: Zero Overhead, `.None` Extensions, Bit-Exact Digests
+// ============================================================================
+
+test "w9_b2_legacy_scene_zero_overhead_and_clean_snapshots" {
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"crate","name":"Crate","components":{"Transform":{"translation":[0,2,0]},"Visual":{"kind":"box"},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"mass":1.0}}}
+        ]
+    }"##
+    let proj = w9_load_project(scene)
+    assert proj.scene.entities[1u64].soft_body is .None
+
+    let run = w9_ok(Run.from_project(proj, "", w9_noop()))?
+    assert run.state.play.physics.softbodies is .None
+    assert run.state.play.archetype_ecs is .None
+    assert run.state.play.archetype_schedule is .None
+    assert run.softbody_count() == 0u64
+    assert run.ecs_count() == 0u64
+    assert run.ecs_digest_u64() == 0u64
+
+    // Snapshot JSON must omit both `"softBodies"` and `"archetypeEcs"` so legacy digests stay 100% bit-exact.
+    let snap0 = run.snapshot_json()
+    assert !snap0.contains("\"softBodies\"")
+    assert !snap0.contains("\"archetypeEcs\"")
+    let phys_snap0 = run.state.play.physics.snapshot_json()
+    assert !phys_snap0.contains("\"softBodies\"")
+
+    // Calling `ecs_step_parallel` on a disabled run does 0 heap allocations.
+    let al0 = std.perf.heap_allocs()
+    w9_ok(run.ecs_step_parallel(1.0f32 / 60.0f32))?
+    let al_ecs_noop = std.perf.heap_allocs() - al0
+    assert al_ecs_noop == 0u64
+
+    // Step 40 ticks, snapshot, step 20 more, restore & seek to prove bit-exact determinism.
+    let _ = w9_ok(run.step_n(40u32))?
+    let snap40 = run.save_snapshot()
+    let _ = w9_ok(run.step_n(20u32))?
+    let d60 = run.digest()
+    assert !run.snapshot_json().contains("\"softBodies\"")
+    assert !run.snapshot_json().contains("\"archetypeEcs\"")
+
+    let _ = w9_ok(run.restore_snapshot(snap40))?
+    let _ = w9_ok(run.step_n(20u32))?
+    assert run.digest() == d60
+
+    let _ = w9_ok(run.seek(0u32))?
+    let d60_seek = w9_ok(run.seek(60u32))?
+    assert d60_seek == d60
+
+    // Adding a `SoftBody` component changes `simulation_identity()` deterministically.
+    let scene_with_sb = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"crate","name":"Crate","components":{"Transform":{"translation":[0,2,0]},"Visual":{"kind":"box"},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"mass":1.0}}},
+            {"id":"blob","name":"Blob","components":{"Transform":{"translation":[2,2,0]},"SoftBody":{"preset":"flesh","grid":[2,2,2]}}}
+        ]
+    }"##
+    let proj_sb = w9_load_project(scene_with_sb)
+    assert proj_sb.simulation_identity() != proj.simulation_identity()
+}
+
+// ============================================================================
+// (b1) `scene.json` SoftBody Parse, XPBD Drop, < 0.1% Volume Drift, Helpers & Snapshot Round-Trip
+// ============================================================================
+
+test "w9_b2_scene_json_softbody_xpbd_drop_volume_conservation_and_snapshot_roundtrip" {
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"gel_cube","name":"Gel Cube","components":{
+                "Transform":{"translation":[0,1.5,0]},
+                "SoftBody":{
+                    "preset":"rubber",
+                    "grid":[3,3,3],
+                    "size":[0.6,0.6,0.6],
+                    "youngsModulus":600000,
+                    "poissonRatio":0.495,
+                    "damping":1.5,
+                    "density":1050,
+                    "substeps":10,
+                    "iterations":4
+                }
+            }}
+        ]
+    }"##
+    let proj = w9_load_project(scene)
+    assert proj.scene.entities[1u64].soft_body is .Some(_)
+
+    let run = w9_ok(Run.from_project(proj, "", w9_noop()))?
+    assert run.softbody_count() == 1u64
+    let ids = run.softbody_ids()
+    assert ids.len() == 1u64 && ids[0u64] == "gel_cube"
+
+    let .Some(verts0) = run.softbody_vertices("gel_cube") else { assert false; return }
+    assert verts0.len() == 64u64
+    let .Some(tets0) = run.softbody_tets("gel_cube") else { assert false; return }
+    assert tets0.len() == 135u64
+    let .Some(c0) = run.softbody_centroid("gel_cube") else { assert false; return }
+    assert w9_approx_f32(c0[0u64], 0.0f32, 1.0e-4f32)
+    assert w9_approx_f32(c0[1u64], 1.5f32, 1.0e-4f32)
+    assert w9_approx_f32(c0[2u64], 0.0f32, 1.0e-4f32)
+    let .Some(vr0) = run.softbody_volume_ratio("gel_cube") else { assert false; return }
+    assert w9_approx_f64(vr0, 1.0, 1.0e-6)
+
+    // Step 60 ticks (1.0 second): falls under gravity, impacts flat ground at y=0, settles with < 0.1% volume drift!
+    let _ = w9_ok(run.step_n(60u32))?
+    let .Some(c60) = run.softbody_centroid("gel_cube") else { assert false; return }
+    assert c60[1u64] < 0.65f32 && c60[1u64] > 0.15f32
+    let .Some(vr60) = run.softbody_volume_ratio("gel_cube") else { assert false; return }
+    assert std.f64.abs(vr60 - 1.0) < 0.001
+    assert run.softbody_inverted_tets("gel_cube") == .Some(0u64)
+
+    // Every vertex must be finite and above the ground floor.
+    let .Some(verts60) = run.softbody_vertices("gel_cube") else { assert false; return }
+    for vi in 0u64..verts60.len() {
+        let v = verts60[vi]
+        assert std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+        assert v[1u64] >= -0.02f32
+    }
+
+    // Pose & SDK actor synced with live softbody centroid!
+    let .Some(pose) = run.state.play.poses.get_view("gel_cube") else { assert false; return }
+    assert w9_approx_f32(pose.at.translation[1u64], c60[1u64], 1.0e-4f32)
+
+    // `Physics.snapshot_json` <-> `Physics.from_snapshot_json` lossless round-trip!
+    let phys_json = run.state.play.physics.snapshot_json()
+    assert phys_json.contains("\"softBodies\"")
+    let restored_phys = w9_ok(Physics.from_snapshot_json(phys_json))?
+    assert restored_phys.softbody_count() == 1u64
+    assert restored_phys.fingerprint() == run.state.play.physics.fingerprint()
+    assert restored_phys.digest_u64() == run.state.play.physics.digest_u64()
+
+    // Drive softbody live with `apply_softbody_impulse` and confirm measurable `+X` travel!
+    let x_before = c60[0u64]
+    w9_ok(run.apply_softbody_impulse("gel_cube", [1200.0f32, 300.0f32, 0.0f32]))?
+    let _ = w9_ok(run.step_n(20u32))?
+    let .Some(c80) = run.softbody_centroid("gel_cube") else { assert false; return }
+    assert c80[0u64] > x_before + 0.35f32
+    let .Some(vr80) = run.softbody_volume_ratio("gel_cube") else { assert false; return }
+    assert std.f64.abs(vr80 - 1.0) < 0.001
+    assert run.softbody_inverted_tets("gel_cube") == .Some(0u64)
+}
+
+// ============================================================================
+// (b2) Two-Way Rigid-Body Anchor Coupling + Rollback/Seek Replay + `shift_origin`
+// ============================================================================
+
+test "w9_b2_softbody_two_way_rigid_anchor_coupling_rollback_and_shift_origin" {
+    let coupled_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,2,0],"fov":50}}},
+            {"id":"anchor_box","name":"Anchor Box","components":{
+                "Transform":{"translation":[0,2.5,0]},
+                "Body":{"kind":"dynamic","mass":15.0,"velocity":[6.0,0.0,0.0],"linearDamping":0.0,"shape":{"type":"box","halfExtents":[0.25,0.25,0.25]}}
+            }},
+            {"id":"flesh_tail","name":"Flesh Tail","components":{
+                "Transform":{"translation":[-0.45,2.5,0]},
+                "SoftBody":{
+                    "preset":"flesh",
+                    "grid":[3,2,2],
+                    "size":[0.5,0.25,0.25],
+                    "youngsModulus":600000,
+                    "poissonRatio":0.495,
+                    "density":400,
+                    "damping":0.5,
+                    "substeps":8,
+                    "iterations":4,
+                    "rigidAnchorEntity":"anchor_box",
+                    "tetherVertices":[3, 11, 27, 35],
+                    "tetherCompliance":0.0
+                }
+            }}
+        ]
+    }"##
+    let free_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,2,0],"fov":50}}},
+            {"id":"anchor_box","name":"Anchor Box","components":{
+                "Transform":{"translation":[0,2.5,0]},
+                "Body":{"kind":"dynamic","mass":15.0,"velocity":[6.0,0.0,0.0],"linearDamping":0.0,"shape":{"type":"box","halfExtents":[0.25,0.25,0.25]}}
+            }}
+        ]
+    }"##
+
+    let proj_coupled = w9_load_project(coupled_scene)
+    let proj_free = w9_load_project(free_scene)
+
+    let run = w9_ok(Run.from_project(proj_coupled, "", w9_noop()))?
+    let free_run = w9_ok(Run.from_project(proj_free, "", w9_noop()))?
+    assert run.softbody_count() == 1u64
+    let .Some(c_start) = run.softbody_centroid("flesh_tail") else { assert false; return }
+
+    // Step 25 ticks on both runs.
+    let _ = w9_ok(run.step_n(25u32))?
+    let _ = w9_ok(free_run.step_n(25u32))?
+
+    let .Some(c25) = run.softbody_centroid("flesh_tail") else { assert false; return }
+    let .Some(vr25) = run.softbody_volume_ratio("flesh_tail") else { assert false; return }
+    assert run.softbody_inverted_tets("flesh_tail") == .Some(0u64)
+    assert std.f64.abs(vr25 - 1.0) < 0.001
+
+    // 1. SoftBody was towed significantly in `+X` by the rigid anchor!
+    assert c25[0u64] > c_start[0u64] + 0.5f32
+
+    // 2. Two-way coupling: reaction impulses from the tethered softbody decelerated `anchor_box`
+    //    compared to the uncoupled rigid body!
+    let .Some(anchor_coupled) = run.state.play.physics.pose("anchor_box") else { assert false; return }
+    let .Some(anchor_free) = free_run.state.play.physics.pose("anchor_box") else { assert false; return }
+    assert anchor_coupled.velocity[0u64] < anchor_free.velocity[0u64] - 0.1f32
+    assert anchor_coupled.translation[0u64] < anchor_free.translation[0u64] - 0.02f32
+
+    // 3. `RunSnapshot` save/restore & `Run.seek` produce 100% bit-exact replay digest and vertices!
+    let snap25 = run.save_snapshot()
+    let _ = w9_ok(run.step_n(25u32))?
+    let d50 = run.digest()
+    let .Some(verts50) = run.softbody_vertices("flesh_tail") else { assert false; return }
+
+    let _ = w9_ok(run.restore_snapshot(snap25))?
+    assert run.state.tick == 25u32
+    let _ = w9_ok(run.step_n(25u32))?
+    assert run.digest() == d50
+    let .Some(verts50_restored) = run.softbody_vertices("flesh_tail") else { assert false; return }
+    assert verts50_restored.len() == verts50.len()
+    for vi in 0u64..verts50.len() {
+        assert verts50_restored[vi] == verts50[vi]
+    }
+
+    let _ = w9_ok(run.seek(0u32))?
+    assert run.state.tick == 0u32
+    let d50_seek = w9_ok(run.seek(50u32))?
+    assert d50_seek == d50
+
+    // 4. Floating-origin `shift_origin` shifts softbody vertices, centroid, pins, AND rigid anchor cleanly!
+    let .Some(c_before_shift) = run.softbody_centroid("flesh_tail") else { assert false; return }
+    let .Some(vr_before_shift) = run.softbody_volume_ratio("flesh_tail") else { assert false; return }
+    let .Some(anchor_before) = run.state.play.physics.pose("anchor_box") else { assert false; return }
+    let shift: [f32; 3] = [100.0f32, -25.0f32, 50.0f32]
+    w9_ok(run.shift_origin(shift))?
+
+    let .Some(c_after_shift) = run.softbody_centroid("flesh_tail") else { assert false; return }
+    let .Some(vr_after_shift) = run.softbody_volume_ratio("flesh_tail") else { assert false; return }
+    let .Some(anchor_after) = run.state.play.physics.pose("anchor_box") else { assert false; return }
+    assert w9_approx_f32(c_after_shift[0u64], c_before_shift[0u64] + 100.0f32, 1.0e-3f32)
+    assert w9_approx_f32(c_after_shift[1u64], c_before_shift[1u64] - 25.0f32, 1.0e-3f32)
+    assert w9_approx_f32(c_after_shift[2u64], c_before_shift[2u64] + 50.0f32, 1.0e-3f32)
+    assert w9_approx_f32(anchor_after.translation[0u64], anchor_before.translation[0u64] + 100.0f32, 1.0e-3f32)
+    assert w9_approx_f64(vr_after_shift, vr_before_shift, 1.0e-6)
+}
+
+// ============================================================================
+// (b3) O(1) `std.Cow` Clone Isolation for `SoftBodyWorld` (Zero Untouched Deep Copies)
+// ============================================================================
+
+test "w9_b2_softbody_cow_clone_o1_sharing_and_per_entry_isolation" {
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"soft_a","name":"Soft A","components":{"Transform":{"translation":[-2,2,0]},"SoftBody":{"preset":"rubber","grid":[4,4,4],"size":[0.8,0.8,0.8]}}},
+            {"id":"soft_b","name":"Soft B","components":{"Transform":{"translation":[2,2,0]},"SoftBody":{"preset":"flesh","grid":[4,4,4],"size":[0.8,0.8,0.8]}}}
+        ]
+    }"##
+    let proj = w9_load_project(scene)
+    let a1 = w9_ok(Arcade.from_project(proj))?
+    assert a1.softbody_count() == 2u64
+    let fp_before = a1.physics.fingerprint()
+
+    // Cloning `Physics` / `Arcade` is O(1) refcount bump: zero softbody vertex/tet deep copies!
+    let al0 = std.perf.heap_allocs()
+    let p_clone = a1.physics.clone_physics()
+    let al_phys_clone = std.perf.heap_allocs() - al0
+    // Only shallow Vec header copies (no deep copy of 64-vertex / 135-tet softbody arrays!)
+    assert al_phys_clone <= 16u64
+
+    let .Some(sbw1) = a1.physics.softbodies else { assert false; return }
+    let .Some(sbw2) = p_clone.softbodies else { assert false; return }
+    assert sbw1.shares(sbw2)
+    assert sbw1.view().entries[0u64].shares(sbw2.view().entries[0u64])
+    assert sbw1.view().entries[1u64].shares(sbw2.view().entries[1u64])
+
+    // Mutate ONLY `soft_a` on `p_clone`: `soft_a` forks CoW, while untouched `soft_b` STAYS SHARED!
+    w9_ok(p_clone.apply_softbody_impulse("soft_a", [500.0f32, 0.0f32, 0.0f32]))?
+    let .Some(sbw1_after) = a1.physics.softbodies else { assert false; return }
+    let .Some(sbw2_after) = p_clone.softbodies else { assert false; return }
+    assert !sbw1_after.shares(sbw2_after)
+    assert !sbw1_after.view().entries[0u64].shares(sbw2_after.view().entries[0u64])
+    assert sbw1_after.view().entries[1u64].shares(sbw2_after.view().entries[1u64])
+    assert sbw1_after.view().entries[1u64].view().body.shares(sbw2_after.view().entries[1u64].view().body)
+
+    // Original `a1` is 100% isolated and unchanged!
+    assert a1.physics.fingerprint() == fp_before
+    assert p_clone.fingerprint() != fp_before
+}
+
+// ============================================================================
+// (c1) `world.Run` + `ArchetypeEcs`: 12,000+ Entities, `1T == 4T` Bit-Exact, Sync & Shift
+// ============================================================================
+
+priv fn w9_build_ecs_run(dynamic_count: u64, static_count: u64) -> Result<(Run<NoopModule, NoPlugins>, Vec<EcsEntity>), str> {
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"hero_0","name":"Hero 0","components":{"Transform":{"translation":[0,0,0]},"Driver":{}}},
+            {"id":"hero_1","name":"Hero 1","components":{"Transform":{"translation":[1,0,0]},"Driver":{}}}
+        ]
+    }"##
+    let proj = w9_load_project(scene)
+    let run = Run.from_project(proj, "", w9_noop())?
+    run.enable_archetype_ecs()?
+
+    let positions = Vec.with_capacity<EcsVec4>(dynamic_count)
+    let velocities = Vec.with_capacity<EcsVec4>(dynamic_count)
+    let accels = Vec.with_capacity<EcsVec4>(dynamic_count)
+    for i in 0u64..dynamic_count {
+        let fi = i.to_f32()
+        let lane = (i % 100u64).to_f32()
+        let row = (i / 100u64).to_f32()
+        positions.push(EcsVec4.new(lane * 0.5f32, 1.0f32 + (i % 5u64).to_f32() * 0.1f32, row * 0.5f32, 0.0f32))
+        velocities.push(EcsVec4.new(1.25f32 + (i % 7u64).to_f32() * 0.1f32, 0.0f32, -0.75f32, 0.0f32))
+        accels.push(EcsVec4.new(0.25f32, 0.0f32, 0.125f32 - fi * 0.0f32, 0.0f32))
+    }
+    let movers = run.ecs_spawn_movers(positions.view_of(), velocities.view_of(), accels.view_of())?
+    if static_count > 0u64 {
+        let static_mask = ComponentMask.empty().with(ECS_COMP_POSITION).with(ECS_COMP_STATIC_TAG)
+        let _ = run.ecs_spawn_batch(static_mask, static_count)?
+    }
+    .Ok((move run, move movers))
+}
+
+test "w9_b2_archetype_ecs_13k_entities_1t_eq_4t_bit_exact_sync_and_shift_origin" {
+    let run_1t_res = std.sync.SimPool.with_threads<Result<(str, u64, str), str>>(1u64, || -> Result<(str, u64, str), str> {
+        let (run, _) = w9_build_ecs_run(12_000u64, 1_000u64)?
+        assert run.ecs_count() == 13_000u64
+        let _ = run.step_n(20u32)?
+        let .Some(ecs_cow) = run.ecs_view() else { return .Err("missing ecs") }
+        // Prove streaming BLAKE3 digest matches full buffer `digest_hex()` bit-for-bit!
+        assert ecs_cow.view().digest_blake3_streaming() == ecs_cow.view().digest_hex()
+        .Ok((run.digest(), run.ecs_digest_u64(), run.snapshot_json()))
+    })
+    let (d_1t, ed_1t, snap_1t) = w9_ok(move run_1t_res)?
+
+    let run_4t_res = std.sync.SimPool.with_threads<Result<(str, u64, Run<NoopModule, NoPlugins>, Vec<EcsEntity>), str>>(4u64, || -> Result<(str, u64, Run<NoopModule, NoPlugins>, Vec<EcsEntity>), str> {
+        let (run, movers) = w9_build_ecs_run(12_000u64, 1_000u64)?
+        assert run.ecs_count() == 13_000u64
+        let _ = run.step_n(20u32)?
+        .Ok((run.digest(), run.ecs_digest_u64(), move run, move movers))
+    })
+    let (d_4t, ed_4t, run, movers) = w9_ok(move run_4t_res)?
+
+    // 1T == 4T 0-ULP bit-exact full `Run.digest()` and `ecs_digest_u64()`!
+    assert d_1t == d_4t
+    assert ed_1t == ed_4t
+    assert ed_1t != 0u64
+    assert snap_1t.contains("\"archetypeEcs\"")
+
+    // Sync ECS mover positions to scene entities `hero_0` and `hero_1`!
+    let bindings = Vec.new<(EcsEntity, str)>()
+    bindings.push((movers[0u64], "hero_0"))
+    bindings.push((movers[1u64], "hero_1"))
+    let synced = w9_ok(run.ecs_sync_to_entities(bindings.view_of()))?
+    assert synced == 2u64
+
+    let .Some(ecs_ref) = run.ecs_view() else { assert false; return }
+    let .Some(p0) = ecs_ref.view().get_vec4(movers[0u64], ECS_COMP_POSITION) else { assert false; return }
+    let .Some(p1) = ecs_ref.view().get_vec4(movers[1u64], ECS_COMP_POSITION) else { assert false; return }
+    // Verify movers actually advanced over 20 ticks!
+    assert p0.x > 0.4f32 && p0.z < -0.2f32
+    let .Some(pose0) = run.state.play.poses.get_view("hero_0") else { assert false; return }
+    let .Some(pose1) = run.state.play.poses.get_view("hero_1") else { assert false; return }
+    assert w9_approx_f32(pose0.at.translation[0u64], p0.x, 1.0e-5f32)
+    assert w9_approx_f32(pose0.at.translation[2u64], p0.z, 1.0e-5f32)
+    assert w9_approx_f32(pose1.at.translation[0u64], p1.x, 1.0e-5f32)
+
+    // Floating-origin `shift_origin` shifts all 13,000 ECS entities AND synced actor poses!
+    w9_ok(run.shift_origin([-50.0f32, 10.0f32, 25.0f32]))?
+    let .Some(ecs_after) = run.ecs_view() else { assert false; return }
+    let .Some(p0_shifted) = ecs_after.view().get_vec4(movers[0u64], ECS_COMP_POSITION) else { assert false; return }
+    let .Some(b0_shifted) = ecs_after.view().get_vec4(movers[0u64], ECS_COMP_BOUNDS) else { assert false; return }
+    assert w9_approx_f32(p0_shifted.x, p0.x - 50.0f32, 1.0e-4f32)
+    assert w9_approx_f32(p0_shifted.y, p0.y + 10.0f32, 1.0e-4f32)
+    assert w9_approx_f32(p0_shifted.z, p0.z + 25.0f32, 1.0e-4f32)
+    assert w9_approx_f32(b0_shifted.x, p0.x - 50.0f32, 1.0e-4f32)
+    let .Some(pose0_shifted) = run.state.play.poses.get_view("hero_0") else { assert false; return }
+    assert w9_approx_f32(pose0_shifted.at.translation[0u64], p0.x - 50.0f32, 1.0e-4f32)
+}
+
+// ============================================================================
+// (c2) `ArchetypeEcs` Snapshot/Seek Rollback & O(1) `std.Cow` Schedule/World Isolation
+// ============================================================================
+
+test "w9_b2_archetype_ecs_12k_snapshot_seek_rollback_and_cow_isolation" {
+    let (run, _) = w9_ok(w9_build_ecs_run(12_000u64, 0u64))?
+    assert run.ecs_count() == 12_000u64
+
+    // Step 15 ticks, save `RunSnapshot` at tick 15.
+    let _ = w9_ok(run.step_n(15u32))?
+    let d15 = run.digest()
+    let ed15 = run.ecs_digest_u64()
+    let al0 = std.perf.heap_allocs()
+    let snap15 = run.save_snapshot()
+    let al_snap = std.perf.heap_allocs() - al0
+    // Snapshot of 12,000-entity ECS shares via O(1) `std.Cow` refcount bump!
+    assert al_snap < 256u64
+
+    let .Some(ecs_snap) = snap15.state.play.archetype_ecs else { assert false; return }
+    let .Some(ecs_live) = run.state.play.archetype_ecs else { assert false; return }
+    let .Some(sched_snap) = snap15.state.play.archetype_schedule else { assert false; return }
+    let .Some(sched_live) = run.state.play.archetype_schedule else { assert false; return }
+    assert ecs_snap.shares(ecs_live)
+    assert sched_snap.shares(sched_live)
+
+    // Advance 15 more ticks to tick 30: data `archetype_ecs` forks cleanly while `archetype_schedule` STAYS SHARED!
+    let _ = w9_ok(run.step_n(15u32))?
+    let d30 = run.digest()
+    let ed30 = run.ecs_digest_u64()
+    assert d30 != d15
+    assert ed30 != ed15
+
+    let .Some(ecs_snap2) = snap15.state.play.archetype_ecs else { assert false; return }
+    let .Some(ecs_live2) = run.state.play.archetype_ecs else { assert false; return }
+    let .Some(sched_snap2) = snap15.state.play.archetype_schedule else { assert false; return }
+    let .Some(sched_live2) = run.state.play.archetype_schedule else { assert false; return }
+    assert !ecs_snap2.shares(ecs_live2)
+    assert sched_snap2.shares(sched_live2)
+
+    // Restore `snap15` and replay 15 ticks -> bit-exact match with `d30` and `ed30`!
+    let d15_restored = w9_ok(run.restore_snapshot(snap15))?
+    assert d15_restored == d15
+    assert run.state.tick == 15u32
+    assert run.ecs_count() == 12_000u64
+    let _ = w9_ok(run.step_n(15u32))?
+    assert run.digest() == d30
+    assert run.ecs_digest_u64() == ed30
+
+    // `Run.seek(0)` restores tick-0 `ArchetypeWorld` via `sync_initial_extensions`, and `Run.seek(30)` reproduces `d30`!
+    let _ = w9_ok(run.seek(0u32))?
+    assert run.state.tick == 0u32
+    assert run.ecs_count() == 12_000u64
+    let d30_seek = w9_ok(run.seek(30u32))?
+    assert d30_seek == d30
+    assert run.ecs_digest_u64() == ed30
+}
+
+// ============================================================================
+// (d) Combined SoftBody + ArchetypeEcs Coexisting in a Single `world.Run`
+// ============================================================================
+
+test "w9_b2_combined_softbody_and_archetype_ecs_in_single_run_with_seek" {
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"gel","name":"Gel","components":{
+                "Transform":{"translation":[0,1.2,0]},
+                "SoftBody":{"preset":"rubber","grid":[3,3,3],"size":[0.5,0.5,0.5],"youngsModulus":600000,"poissonRatio":0.495,"substeps":8,"iterations":4}
+            }}
+        ]
+    }"##
+    let proj = w9_load_project(scene)
+    let run = w9_ok(Run.from_project(proj, "", w9_noop()))?
+    w9_ok(run.enable_archetype_ecs())?
+    let n = 1024u64
+    let pos = Vec.with_capacity<EcsVec4>(n)
+    let vel = Vec.with_capacity<EcsVec4>(n)
+    let acc = Vec.with_capacity<EcsVec4>(n)
+    for i in 0u64..n {
+        pos.push(EcsVec4.new(i.to_f32() * 0.2f32, 0.5f32, 0.0f32, 0.0f32))
+        vel.push(EcsVec4.new(0.5f32, 0.0f32, 0.25f32, 0.0f32))
+        acc.push(EcsVec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    }
+    let _ = w9_ok(run.ecs_spawn_movers(pos.view_of(), vel.view_of(), acc.view_of()))?
+
+    assert run.softbody_count() == 1u64
+    assert run.ecs_count() == 1024u64
+
+    let _ = w9_ok(run.step_n(30u32))?
+    let d30 = run.digest()
+    let snap_txt = run.snapshot_json()
+    assert snap_txt.contains("\"softBodies\"")
+    assert snap_txt.contains("\"archetypeEcs\"")
+    let .Some(vr30) = run.softbody_volume_ratio("gel") else { assert false; return }
+    assert std.f64.abs(vr30 - 1.0) < 0.001
+
+    // Seek back to tick 0 and forward to tick 30: both SoftBody AND ArchetypeEcs replay bit-exact!
+    let _ = w9_ok(run.seek(0u32))?
+    assert run.softbody_count() == 1u64
+    assert run.ecs_count() == 1024u64
+    let d30_replay = w9_ok(run.seek(30u32))?
+    assert d30_replay == d30
+}

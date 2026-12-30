@@ -44,6 +44,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -52,6 +53,7 @@ REPO_ROOT = BENCH_DIR.parent.parent
 sys.path.insert(0, str(BENCH_DIR))
 
 from common import (  # noqa: E402
+    DEFAULT_RUST_HOME,
     BenchContext,
     EngineClient,
     EngineConfig,
@@ -60,6 +62,7 @@ from common import (  # noqa: E402
     build_report,
     discover_node,
     execute_subsystem,
+    program_file,
     render_markdown,
     safe_tempdir,
     sha256_json,
@@ -173,9 +176,9 @@ console.log(JSON.stringify({
 def _resolve_venom_home(venom_home: Optional[Path]) -> Path:
     if venom_home is not None:
         return venom_home.resolve()
-    if (REPO_ROOT / "target/release/engine").exists():
+    if program_file(REPO_ROOT / "target/release/engine").exists():
         return REPO_ROOT.resolve()
-    if (DEFAULT_VENOM_FALLBACK_HOME / "target/release/engine").exists():
+    if program_file(DEFAULT_VENOM_FALLBACK_HOME / "target/release/engine").exists():
         return DEFAULT_VENOM_FALLBACK_HOME.resolve()
     return REPO_ROOT.resolve()
 
@@ -187,7 +190,7 @@ def build_engine_config(
     client_override: Optional[Path] = None,
 ) -> EngineConfig:
     home = home.resolve()
-    engine = engine_override.resolve() if engine_override else (home / "target/release/engine")
+    engine = program_file(engine_override.resolve()) if engine_override else program_file(home / "target/release/engine")
     client = client_override.resolve() if client_override else (home / "target/client")
     return EngineConfig(
         label=label,
@@ -195,7 +198,7 @@ def build_engine_config(
         engine=engine,
         client=client,
         client_threaded=home / "target/client-threaded",
-        native_player=home / "target/release/player",
+        native_player=program_file(home / "target/native/psychoengine-player"),
     )
 
 
@@ -1298,17 +1301,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="W7-D2 differential parity & performance suite for audio, character-animation, and vfx (Rust vs Venom)."
     )
-    ap.add_argument("--rust-home", type=Path, default=Path("/tmp/pe-rust-bench"), help="Rust bench checkout root")
+    ap.add_argument("--rust-home", type=Path, default=DEFAULT_RUST_HOME, help="Rust bench checkout root")
     ap.add_argument("--rust-engine", type=Path, default=None, help="Optional override for Rust engine binary")
     ap.add_argument("--rust-client", type=Path, default=None, help="Optional override for Rust Wasm client dir")
-    ap.add_argument("--venom-home", type=Path, default=None, help="Venom repo root (defaults to workspace if built, else /Users/aster/Documents/PsychoEngine)")
+    ap.add_argument("--venom-home", type=Path, default=None, help="Venom repo root (defaults to workspace if built)")
     ap.add_argument("--venom-engine", type=Path, default=None, help="Optional override for Venom engine binary")
     ap.add_argument("--venom-client", type=Path, default=None, help="Optional override for Venom Wasm client dir")
     ap.add_argument("--only", type=str, default="", help="Comma-separated filter (plugin name or workload key)")
     ap.add_argument("--repeats", type=int, default=2, help="ABBA repeats per engine (default: 2)")
     ap.add_argument("--quick", action="store_true", help="Reduced workload sizes for fast smoke verification")
     ap.add_argument("--dry-run", action="store_true", help="Check prerequisites only")
-    ap.add_argument("--out", type=Path, default=Path("/tmp/bench-plugins-d2"), help="Output directory for report.json & report.md")
+    ap.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "bench-plugins-d2", help="Output directory for report.json & report.md")
     ap.add_argument("--cache-dir", type=Path, default=None, help="Cache directory for blank web export orders")
     return ap.parse_args(argv)
 

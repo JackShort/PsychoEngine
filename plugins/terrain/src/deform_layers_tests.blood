@@ -408,7 +408,7 @@ test "terrain_sim_state_snapshot_restore_with_deform_and_data_layers" {
     let st = TerrainSimState.from_spec(spec, false)?
 
     // Register & activate `"snow_season"`, then blast a live crater on top!
-    if st.field is .Some(fl) {
+    if st.field.view() is .Some(fl) {
         let snow_bounds = TerrainBounds { min: [-32.0f32, -32.0f32], max: [32.0f32, 32.0f32], min_y: -32.0f32, max_y: 128.0f32 }
         let snow = DataLayer.new("snow_season", 10i32, snow_bounds)
         if make_uniform_height_patch(fl, [-32.0f32, -32.0f32], [32.0f32, 32.0f32], .Add, 0.5f32) is .Some(p) {
@@ -424,10 +424,10 @@ test "terrain_sim_state_snapshot_restore_with_deform_and_data_layers" {
     let restored = TerrainSimState.dormant()
     pe_plugin.PluginState.restore(mut restored, snap.view_of())?
     std.test.assert_eq("TerrainSimState PETR+PEDL+PEDF digest", pe_plugin.PluginState.digest(restored), dig1)
-    std.test.assert_eq("TerrainSimState field digest", restored.last_field_digest, st.last_field_digest)
-    assert restored.data_layers is .Some(_)
-    assert restored.deform is .Some(_)
-    let h_res = match restored.field { .Some(fl) => fl.sample_height(0.0f32, 0.0f32), .None => 0.0f32 }
+    std.test.assert_eq("TerrainSimState field digest", restored.field_digest(), st.field_digest())
+    assert restored.data_layers.view() is .Some(_)
+    assert restored.deform.view() is .Some(_)
+    let h_res = match restored.field.view() { .Some(fl) => fl.sample_height(0.0f32, 0.0f32), .None => 0.0f32 }
     // Base 20.0 + snow 0.5 - crater 3.0 = 17.5m!
     assert dl_approx(h_res, 17.5f32, 0.1f32)
 }
@@ -483,4 +483,183 @@ test "bench_runtime_crater_stamp_and_data_layer_toggle_latency" {
     assert ms_per_crater > 0.0 && ms_per_toggle > 0.0
     assert ms_per_crater < 5.0 // ~0.019 ms/crater in --release (< 0.5 ms target)
     assert ms_per_toggle < 10.0 // ~0.084 ms/toggle in --release
+}
+
+// ============================================================================
+// 9. UE6-T3-G: Runtime Deform & DataLayer Dirty-Mesh + Collider Patch Export
+//    + `TerrainRenderPlugin.sync_from_sim` + `std.Cow` O(1) Copy Isolation
+// ============================================================================
+
+test "ue6_t3_g_terrain_sim_dirty_mesh_collider_patches_render_sync_and_undo" {
+    // 128x128m @ author resolution -> 2x2 = 4 spatial partitions of 64m each.
+    let spec = dl_test_spec("live_patch_test", 64.0f32, "author")?
+    let cfg_json = "{\"spec\":${spec.to_json_str()}}"
+    let sim = Sim<world.NoPlugins> {}
+    let proj = world.Project.new(world.Game.default("live_patch_test", "Live Patch"), world.SceneData.new("main"))
+    let terrain = world.Terrain.default()
+    let .Ok(physics) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    let tick0 = world.PluginTick.at(1u32, 42u32, 0.0f32)
+
+    let st = world.WorldPlugin.start(sim, proj, cfg_json, 42u32, terrain) catch { _ => { assert false; return } }
+    assert st.terrain.active
+    assert st.terrain.chunks.view().len() == 4u64
+    assert st.terrain.dirty_chunk_count() == 0u64
+    assert st.terrain.take_dirty_mesh_patches().is_empty()
+    let pristine_digest = st.terrain.field_digest()
+
+    let q_init = world.WorldPlugin.query(sim, st, "dirtyChunkCount", "{}", tick0, terrain, world.NoPlugins {}, physics, poses) catch { _ => "" }
+    assert q_init.contains("\"dirtyChunks\":0")
+    assert q_init.contains("\"totalChunks\":4")
+
+    // Initial GPU sync uploads all 4 partitions; redundant sync uploads 0.
+    let rp = TerrainRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let rinst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    let up0 = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up0 == 4u32
+    assert rinst.chunk_bufs.len() == 4u64
+    assert rinst.incremental_chunk_uploads == 0u32
+    let orig_vb0 = rinst.chunk_bufs[0u64].vb.id
+    let orig_vb3 = rinst.chunk_bufs[3u64].vb.id
+    let up_noop = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up_noop == 0u32
+
+    // Stamp a localized crater cleanly inside chunk (0, 0) (`[-64..0, -64..0]`) via `pe_terrain.Sim`.
+    let crater_args = "{\"x\":-36.0,\"z\":-36.0,\"radius\":5.0,\"depth\":3.0,\"rimHeight\":0.5,\"rimWidth\":1.5,\"material\":1,\"scorch\":0.9}"
+    let crater_res = world.WorldPlugin.command(sim, mut st, "crater", crater_args, tick0, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert crater_res.contains("\"dirtyChunks\":1")
+    assert st.terrain.dirty_chunk_count() == 1u64
+
+    // Live heightfield patch query & read-only sampler reflect crater depth + scorched splat.
+    let q_hf = world.WorldPlugin.query(sim, st, "heightfieldPatch", "{\"minX\":-42,\"minZ\":-42,\"maxX\":-30,\"maxZ\":-30}", tick0, terrain, world.NoPlugins {}, physics, poses) catch { _ => "" }
+    assert q_hf.contains("\"found\":true")
+    let .Some(hf_live) = st.terrain.sample_live_heightfield_patch([-42.0f32, -42.0f32], [-30.0f32, -30.0f32]) else { assert false; return }
+    assert hf_live.heights.len() == (hf_live.width.to_u64() * hf_live.depth.to_u64())
+    assert hf_live.min_y < 17.6f32
+    assert hf_live.max_y > 20.1f32
+
+    // Incremental GPU sync uploads ONLY the 1 dirty chunk (growing VB/IB cleanly if adaptive
+    // crater geometry exceeds flat capacity, while untouched chunks keep original handles & rev 0!).
+    let up1 = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up1 == 1u32
+    assert rinst.incremental_chunk_uploads == 1u32
+    assert rinst.last_synced_patches == 1u32
+    assert orig_vb0 > 0u32
+    assert rinst.chunk_bufs[0u64].vb_bytes <= rinst.chunk_bufs[0u64].vb_capacity
+    assert rinst.chunk_bufs[3u64].vb.id == orig_vb3
+    assert rinst.chunk_bufs[0u64].revision > 0u64
+    assert rinst.chunk_bufs[3u64].revision == 0u64
+    let crater_vb0 = rinst.chunk_bufs[0u64].vb.id
+    assert (TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }) == 0u32
+
+    // Drain dirty mesh + collider patches: exactly 1 patch with packed VIZ3 bytes, collider delta & heightfield!
+    let patches = st.terrain.take_dirty_mesh_patches()
+    assert patches.len() == 1u64
+    let p0 = patches[0u64]
+    assert p0.coord.x == 0u32 && p0.coord.z == 0u32
+    assert p0.vertex_count > 0u32 && p0.index_count > 0u32
+    assert p0.vertex_bytes.len() == p0.vertex_count.to_u64() * VIZ3_VERTEX_BYTES
+    assert p0.index_bytes.len() == p0.index_count.to_u64() * 4u64
+    assert p0.collider.vertices.len() > 0u64 && p0.collider.triangles.len() > 0u64
+    let col_world = p0.collider.world_vertices()
+    assert col_world.len() == p0.collider.vertices.len()
+    let col_min_y: f32 = std.f32.INFINITY
+    for i in 0u64..col_world.len() {
+        if col_world[i][1u64] < col_min_y { col_min_y = col_world[i][1u64] }
+    }
+    assert col_min_y < 17.6f32
+    assert p0.heightfield.min_y < 17.6f32
+    assert !p0.digest().is_empty()
+    assert st.terrain.dirty_chunk_count() == 0u64
+    assert st.terrain.take_dirty_mesh_patches().is_empty()
+
+    // Register a localized DataLayer inside chunk (1, 1) (`[12..52, 12..52]`), activate & deactivate it!
+    if st.terrain.field.view() is .Some(fl) {
+        let dl_bounds = TerrainBounds { min: [12.0f32, 12.0f32], max: [52.0f32, 52.0f32], min_y: -32.0f32, max_y: 128.0f32 }
+        let dl = DataLayer.new("siege_sector", 15i32, dl_bounds)
+        if make_uniform_height_patch(fl, [16.0f32, 16.0f32], [48.0f32, 48.0f32], .Add, -2.5f32) is .Some(hp) {
+            dl.add_height_patch(move hp)
+        }
+        st.terrain.register_data_layer(move dl)?
+    }
+    let act_res = world.WorldPlugin.command(sim, mut st, "dataLayerSet", "{\"name\":\"siege_sector\",\"state\":\"activated\"}", tick0, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert act_res.contains("\"dirtyChunks\":1")
+    let up_dl = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up_dl == 1u32
+    assert rinst.incremental_chunk_uploads == 2u32
+    let dl_patches = st.terrain.take_dirty_mesh_patches()
+    assert dl_patches.len() == 1u64
+    assert dl_patches[0u64].coord.x == 1u32 && dl_patches[0u64].coord.z == 1u32
+    assert dl_patches[0u64].heightfield.min_y < 18.0f32
+
+    // Deactivate DataLayer -> emits 1 dirty chunk reverting chunk (1, 1) cleanly.
+    let deact_res = world.WorldPlugin.command(sim, mut st, "dataLayerSet", "{\"name\":\"siege_sector\",\"state\":\"loaded\"}", tick0, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert deact_res.contains("\"dirtyChunks\":1")
+    let up_deact = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up_deact == 1u32
+    let deact_patches = st.terrain.take_dirty_mesh_patches()
+    assert deact_patches.len() == 1u64
+    assert dl_approx(deact_patches[0u64].heightfield.min_y, 20.0f32, 0.05f32)
+
+    // Undo crater stamp -> emits 1 dirty chunk reverting chunk (0, 0), reuses GPU VB handle in-place,
+    // and restores exact pristine field digest!
+    let undo_res = world.WorldPlugin.command(sim, mut st, "deformUndo", "{\"count\":1}", tick0, terrain, world.NoPlugins {}, mut physics, mut poses) catch { _ => "" }
+    assert undo_res.contains("\"undone\":1")
+    assert undo_res.contains("\"dirtyChunks\":1")
+    let up_undo = TerrainRenderPlugin.sync_from_sim(mut rinst, mut dev, st.terrain) catch { _ => 999u32 }
+    assert up_undo == 1u32
+    assert rinst.chunk_bufs[0u64].vb.id == crater_vb0
+    let undo_patches = st.terrain.take_dirty_mesh_patches()
+    assert undo_patches.len() == 1u64
+    assert undo_patches[0u64].coord.x == 0u32 && undo_patches[0u64].coord.z == 0u32
+    assert dl_approx(undo_patches[0u64].heightfield.min_y, 20.0f32, 0.05f32)
+    std.test.assert_eq("undo restores pristine field digest", st.terrain.field_digest(), pristine_digest)
+}
+
+test "ue6_t3_g_terrain_sim_state_cow_o1_copy_and_isolation_proof" {
+    // `docs/shared-state.md` proof: cloning a small 1-chunk SimState vs a large 16-chunk SimState
+    // performs the exact same O(1) heap allocations, and mutating a clone isolates the original
+    // while keeping untouched `std.Cow<RenderedChunkMesh>` partitions shared!
+    let sim = Sim<world.NoPlugins> {}
+    let proj = world.Project.new(world.Game.default("cow_proof", "CoW Proof"), world.SceneData.new("main"))
+    let terrain = world.Terrain.default()
+
+    let small_spec = dl_test_spec("cow_small", 32.0f32, "draft")?
+    let large_spec = dl_test_spec("cow_large", 128.0f32, "author")?
+    let small = world.WorldPlugin.start(sim, proj, "{\"spec\":${small_spec.to_json_str()}}", 7u32, terrain) catch { _ => { assert false; return } }
+    let large = world.WorldPlugin.start(sim, proj, "{\"spec\":${large_spec.to_json_str()}}", 7u32, terrain) catch { _ => { assert false; return } }
+    assert small.terrain.chunks.view().len() == 1u64
+    assert large.terrain.chunks.view().len() == 16u64
+
+    let a0 = std.perf.heap_allocs()
+    let small_copy = small.clone()
+    let allocs_small = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let large_copy = large.clone()
+    let allocs_large = std.perf.heap_allocs() - a1
+
+    std.test.assert_eq("SimState.clone() is O(1) regardless of chunk/cell count", allocs_large, allocs_small)
+    assert small_copy.terrain.field.shares(small.terrain.field)
+    assert large_copy.terrain.field.shares(large.terrain.field)
+    assert large_copy.terrain.chunks.shares(large.terrain.chunks)
+    assert large_copy.base_ground.shares(large.base_ground)
+
+    // Mutate ONLY `large_copy` with a crater inside chunk (0, 0) (`[-128..-64, -128..-64]`).
+    let orig_dig = large.terrain.field_digest()
+    let _ = large_copy.terrain.apply_deform_stamp(DeformStamp.crater(-96.0f32, -96.0f32, 5.0f32, 3.0f32, 0.5f32, 1.5f32, 1u16, 0.9f32))?
+
+    // Original `large` is 100% isolated and untouched!
+    std.test.assert_eq("original field digest unchanged", large.terrain.field_digest(), orig_dig)
+    assert large.terrain.dirty_chunk_count() == 0u64
+    let h_orig = match large.terrain.field.view() { .Some(fl) => fl.sample_height(-96.0f32, -96.0f32), .None => 0.0f32 }
+    let h_copy = match large_copy.terrain.field.view() { .Some(fl) => fl.sample_height(-96.0f32, -96.0f32), .None => 0.0f32 }
+    assert dl_approx(h_orig, 20.0f32, 0.05f32)
+    assert dl_approx(h_copy, 17.0f32, 0.1f32)
+    assert large_copy.terrain.dirty_chunk_count() == 1u64
+
+    // Dirty chunk (0) was replaced on `large_copy`, while untouched chunk (15) STILL shares storage with `large`!
+    assert !large_copy.terrain.chunks.view()[0u64].shares(large.terrain.chunks.view()[0u64])
+    assert large_copy.terrain.chunks.view()[15u64].shares(large.terrain.chunks.view()[15u64])
 }

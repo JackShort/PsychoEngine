@@ -1,0 +1,276 @@
+/// Comprehensive unit, WGSL lint/layout, 3-pass binning invariant, and `pe-gpu-abi`
+/// indirect-dispatch / zero-lease-leak tests for `MaterialBinnedVisResolve` (`vis_material_bin.blood`).
+namespace pe_render
+
+priv fn vis_bin_count_stream_op(d: pe_gpu_abi.GpuDevice, target_op: u32) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == target_op { n += 1u32 }
+        at += words
+    }
+    n
+}
+
+priv fn vis_bin_collect_indirect_offsets(d: pe_gpu_abi.GpuDevice) -> Vec<u32> {
+    let offs = Vec.new<u32>()
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_DISPATCH_INDIRECT && words >= 3u64 {
+            offs.push(d.stream.cmds[at + 2u64])
+        }
+        at += words
+    }
+    offs
+}
+
+test "vis_material_bin: WGSL struct layouts lockstep with @pod @gpu_layout and pass all browser lints (portable & subgroups)" {
+    assert std.GpuLayout.gpu_size<VisBinWordGpu>() == 4u64
+    assert std.GpuLayout.gpu_size<VisBinWorkItemGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<VisBinIndirectArgsGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<VisBinSurfaceGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<VisBinConfigGpu>() == 64u64
+
+    let cls_port = vis_bin_classify_shader_wgsl(false)
+    let cls_sg = vis_bin_classify_shader_wgsl(true)
+    let ind_wgsl = vis_bin_build_indirect_shader_wgsl()
+    let res_wgsl = vis_resolve_binned_shader_wgsl()
+
+    // Portable fallback has zero WGSL extensions; subgroups activates hardware wave compaction
+    assert !cls_port.contains("enable subgroups;")
+    assert cls_sg.contains("enable subgroups;")
+    assert cls_sg.contains("subgroupAdd(")
+    assert cls_sg.contains("subgroupExclusiveAdd(")
+    assert cls_sg.contains("subgroupElect(")
+    assert cls_sg.contains("subgroupBroadcastFirst(")
+
+    // Verify exact std430/std140 struct sizes across all 3 shader modules
+    assert_wgsl_struct_size(cls_port, "VisBinConfig", 64u64)
+    assert_wgsl_struct_size(cls_port, "SubstrateSlab", 64u64)
+    assert_wgsl_struct_size(cls_port, "SubstrateMaterial", 1040u64)
+    assert_wgsl_struct_size(cls_port, "VisBinWorkItem", 16u64)
+    assert_wgsl_struct_size(ind_wgsl, "VisBinIndirectArgs", 16u64)
+    assert_wgsl_struct_size(res_wgsl, "VisBinConfig", 64u64)
+    assert_wgsl_struct_size(res_wgsl, "VisBinSurface", 48u64)
+    assert_wgsl_struct_size(res_wgsl, "VisBinWorkItem", 16u64)
+    assert_wgsl_struct_size(res_wgsl, "SubstrateMaterial", 1040u64)
+
+    // Verify every compute entry point & strict WGSL browser lints (0 hidden builtins, 0 unclear ops, 0 lost stores)
+    verify_linked_wgsl_module("vis_bin_classify_portable", cls_port, ["vis_bin_classify"])
+    verify_linked_wgsl_module("vis_bin_classify_subgroups", cls_sg, ["vis_bin_classify"])
+    verify_linked_wgsl_module("vis_bin_build_indirect", ind_wgsl, ["vis_bin_build_indirect"])
+    let res_entries: [str; 8] = [
+        "vis_resolve_clear_hdr",
+        "vis_resolve_bin_simple_opaque",
+        "vis_resolve_bin_aniso_coat",
+        "vis_resolve_bin_subsurface",
+        "vis_resolve_bin_thin_film_fuzz",
+        "vis_resolve_bin_multi_layer_complex",
+        "vis_resolve_bin_hair_eye",
+        "vis_resolve_bin_emissive_only",
+    ]
+    verify_linked_wgsl_module("vis_resolve_binned", res_wgsl, res_entries)
+}
+
+test "vis_material_bin: 5-material synthetic visbuffer sums exactly to visible pixels and dispatches 0 workgroups for unused bins" {
+    let scene = VisBinSyntheticScene.five_materials(32u32, 32u32)
+    let res = resolve_vis_material_binned_cpu(
+        scene.cfg,
+        scene.mat_table,
+        scene.vis_payload.view_of(),
+        scene.vis_mat_slot.view_of(),
+        scene.surfaces.view_of(),
+    )
+
+    // 28x28 = 784 visible interior pixels; 240 empty background border pixels
+    assert res.visible_pixels == 28u32 * 28u32
+    let bin_sum = 0u32
+    for b in 0u64..7u64 {
+        bin_sum += res.bin_counts[b]
+        assert res.indirect_args[b].pixel_count == res.bin_counts[b]
+        assert res.indirect_args[b].dispatch_y == 1u32
+        assert res.indirect_args[b].dispatch_z == 1u32
+        let want_x = if res.bin_counts[b] > 0u32 { (res.bin_counts[b] + 63u32) / 64u32 } else { 0u32 }
+        assert res.indirect_args[b].dispatch_x == want_x
+    }
+    assert bin_sum == res.visible_pixels
+
+    // 5 active material bins: SimpleOpaque(0), AnisoCoat(1), Subsurface(2), ThinFilmFuzz(3), EmissiveOnly(6)
+    assert res.bin_counts[0u64] > 0u32 && res.indirect_args[0u64].dispatch_x >= 1u32
+    assert res.bin_counts[1u64] > 0u32 && res.indirect_args[1u64].dispatch_x >= 1u32
+    assert res.bin_counts[2u64] > 0u32 && res.indirect_args[2u64].dispatch_x >= 1u32
+    assert res.bin_counts[3u64] > 0u32 && res.indirect_args[3u64].dispatch_x >= 1u32
+    assert res.bin_counts[6u64] > 0u32 && res.indirect_args[6u64].dispatch_x >= 1u32
+
+    // Unused bins (MultiLayerComplex=4, HairEye=5) MUST have 0 pixels and dispatch_x == 0 (0 wasted GPU workgroups!)
+    assert res.bin_counts[4u64] == 0u32 && res.indirect_args[4u64].dispatch_x == 0u32
+    assert res.bin_counts[5u64] == 0u32 && res.indirect_args[5u64].dispatch_x == 0u32
+
+    // Verify background pixels remain exact (0,0,0,0) and visible pixels have finite positive radiance
+    for py in 0u32..32u32 {
+        for px in 0u32..32u32 {
+            let pix = (py * 32u32 + px).to_u64()
+            let o = pix * 4u64
+            let r = res.hdr_rgba[o + 0u64]
+            let g = res.hdr_rgba[o + 1u64]
+            let bl = res.hdr_rgba[o + 2u64]
+            let a = res.hdr_rgba[o + 3u64]
+            assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(bl)
+            if scene.vis_payload[pix] == 0u32 {
+                assert r == 0.0f32 && g == 0.0f32 && bl == 0.0f32 && a == 0.0f32
+            } else {
+                assert a == 1.0f32
+                assert r > 0.0f32 && g > 0.0f32 && bl > 0.0f32
+                if scene.vis_mat_slot[pix] == 4u32 {
+                    // Emissive HDR nits preserved verbatim
+                    assert std.f32.abs(r - 6.5f32) < 1.0e-5f32
+                    assert std.f32.abs(g - 2.4f32) < 1.0e-5f32
+                    assert std.f32.abs(bl - 0.9f32) < 1.0e-5f32
+                }
+            }
+        }
+    }
+}
+
+test "vis_material_bin: 3-pass pipeline encodes 7 indirect dispatches (portable & subgroups) with 0 leaked GPU leases" {
+    for use_sg in [false, true] {
+        let dev = pe_gpu_abi.GpuDevice.new(32u32, 32u32, if use_sg { 202u64 } else { 201u64 })
+        if use_sg { dev.set_features(pe_gpu_abi.FEAT_SUBGROUPS) }
+
+        let pipe = MaterialBinnedVisResolve.create(mut dev, 32u32, 32u32, 8u32) catch { _ => { assert false; return } }
+        assert pipe.subgroups_enabled == use_sg
+        assert pipe.buffer_bytes > 0u64
+
+        let scene = VisBinSyntheticScene.five_materials(32u32, 32u32)
+        pipe.upload_inputs(
+            mut dev,
+            scene.cfg,
+            scene.mat_table,
+            scene.vis_payload.view_of(),
+            scene.vis_mat_slot.view_of(),
+            scene.surfaces,
+        ) catch { _ => { assert false; return } }
+
+        let row_bytes = vis_bin_hdr_row_bytes(32u32)
+        assert row_bytes == 512u32 // 32 * 16 = 512 (exact multiple of 256!)
+        let counts_rb = dev.create_buffer("counts_rb", gpu.BufferDesc {
+            size: 32u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let indirect_rb = dev.create_buffer("indirect_rb", gpu.BufferDesc {
+            size: 128u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+        let hdr_rb = dev.create_buffer("hdr_rb", gpu.BufferDesc {
+            size: (row_bytes * 32u32).to_u64(), usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        }) catch { _ => { assert false; return } }
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pipe.encode(mut enc)
+        pipe.encode_readbacks(mut enc, counts_rb, indirect_rb, hdr_rb, 701u32, 702u32, 703u32)
+        let fence = dev.submit_hidden(enc) catch { _ => { assert false; return } }
+
+        // 3 direct dispatches (clear, classify, build_indirect) + 7 indirect bin resolves = 10 dispatches
+        assert dev.stream.compute_dispatches == 10u32
+        assert vis_bin_count_stream_op(dev, pe_gpu_abi.OP_DISPATCH_INDIRECT) == 7u32
+        let offs = vis_bin_collect_indirect_offsets(dev)
+        assert offs.len() == 7u64
+        for b in 0u32..7u32 {
+            assert offs[b.to_u64()] == b * 16u32
+        }
+
+        // Complete fence & retire ALL resources -> ZERO leaked GPU leases!
+        assert dev.complete_fence(fence)
+        pipe.retire(mut dev)
+        assert dev.retire_resource(counts_rb.lease)
+        assert dev.retire_resource(indirect_rb.lease)
+        assert dev.retire_resource(hdr_rb.lease)
+        assert dev.leases.live_count() == 0u64 && dev.leases.retired_count() == 0u64
+    }
+}
+
+test "vis_material_bin: all 7 SubstrateBinClass bins active simultaneously with exact pixel conservation" {
+    let table = SubstrateMaterialTable.with_capacity(8u64)
+
+    // 0: SimpleOpaque
+    let g0 = SubstrateGraph.new()
+    let _ = g0.add_leaf(SlabParams.standard([0.65f32, 0.35f32, 0.25f32]))
+    let .Ok(c0) = SubstrateCompiler.compile(g0) else { assert false; return }
+    assert c0.bin == .SimpleOpaque && table.set(0u32, c0)
+
+    // 1: AnisoCoat
+    let g1 = SubstrateGraph.new()
+    let b1 = g1.add_leaf(SlabParams.standard([0.9f32, 0.7f32, 0.3f32], [0.9f32, 0.7f32, 0.3f32], 0.25f32, 0.8f32, 1.0f32))
+    let t1 = g1.add_leaf(SlabParams.clear_coat(1.5f32, 0.08f32))
+    let _ = g1.add_vertical_layer(t1, b1, 0.003f32, [0.02f32, 0.015f32, 0.01f32])
+    let .Ok(c1) = SubstrateCompiler.compile(g1) else { assert false; return }
+    assert c1.bin == .AnisoCoat && table.set(1u32, c1)
+
+    // 2: Subsurface
+    let g2 = SubstrateGraph.new()
+    let _ = g2.add_leaf(SlabParams.subsurface([0.8f32, 0.55f32, 0.42f32], [0.009f32, 0.003f32, 0.001f32]))
+    let .Ok(c2) = SubstrateCompiler.compile(g2) else { assert false; return }
+    assert c2.bin == .Subsurface && table.set(2u32, c2)
+
+    // 3: ThinFilmFuzz
+    let g3 = SubstrateGraph.new()
+    let a3 = g3.add_leaf(SlabParams.thin_film([0.6f32, 0.7f32, 0.8f32], [0.6f32, 0.7f32, 0.8f32], 1.6f32, 460.0f32, 0.2f32, 1.0f32, 0.7f32))
+    let b3 = g3.add_leaf(SlabParams.fuzz([0.8f32, 0.3f32, 0.5f32], 0.45f32))
+    let _ = g3.add_horizontal_mix(a3, b3, 0.4f32)
+    let .Ok(c3) = SubstrateCompiler.compile(g3) else { assert false; return }
+    assert c3.bin == .ThinFilmFuzz && table.set(3u32, c3)
+
+    // 4: MultiLayerComplex (ClearCoat over Translucent glass over Emissive)
+    let g4 = SubstrateGraph.new()
+    let e4 = g4.add_leaf(SlabParams.emissive([1.8f32, 1.2f32, 0.6f32]))
+    let tr4 = g4.add_leaf(SlabParams.translucent([0.85f32, 0.90f32, 0.92f32], 1.52f32, [0.3f32, 0.15f32, 0.08f32]))
+    let m4 = g4.add_vertical_layer(tr4, e4, 0.01f32, [0.06f32, 0.05f32, 0.04f32])
+    let cc4 = g4.add_leaf(SlabParams.clear_coat(1.55f32, 0.05f32))
+    let _ = g4.add_vertical_layer(cc4, m4, 0.002f32, [0.04f32, 0.04f32, 0.04f32])
+    let .Ok(c4) = SubstrateCompiler.compile(g4) else { assert false; return }
+    assert c4.bin == .MultiLayerComplex && table.set(4u32, c4)
+
+    // 5: HairEye (Hair + Eye horizontal mix)
+    let g5 = SubstrateGraph.new()
+    let h5 = g5.add_leaf(SlabParams.hair(0.45f32, 0.25f32, 0.035f32))
+    let y5 = g5.add_leaf(SlabParams.eye([0.15f32, 0.45f32, 0.72f32]))
+    let _ = g5.add_horizontal_mix(h5, y5, 0.5f32)
+    let .Ok(c5) = SubstrateCompiler.compile(g5) else { assert false; return }
+    assert c5.bin == .HairEye && table.set(5u32, c5)
+
+    // 6: EmissiveOnly
+    let g6 = SubstrateGraph.new()
+    let _ = g6.add_leaf(SlabParams.emissive([5.0f32, 3.0f32, 1.0f32]))
+    let .Ok(c6) = SubstrateCompiler.compile(g6) else { assert false; return }
+    assert c6.bin == .EmissiveOnly && table.set(6u32, c6)
+
+    let (w, h) = (16u32, 16u32)
+    let vis_payload = Vec.filled<u32>(256u64, 0u32)
+    let vis_mat_slot = Vec.filled<u32>(256u64, 0u32)
+    let surfaces = Vec.with_capacity<VisBinSurfaceGpu>(256u64)
+    let cfg = VisBinConfigGpu.make(w, h, 7u32, pe_math.Vec3.new(0.4f32, 0.8f32, 0.45f32), pe_math.Vec3.one(), 3.0f32, 0.2f32, pe_math.Vec3.new(0.0f32, 0.5f32, 3.0f32))
+    for i in 0u32..256u32 {
+        let m = i % 7u32
+        vis_payload[i.to_u64()] = vis_pack_payload(m, i & 255u32)
+        vis_mat_slot[i.to_u64()] = m
+        let u = (i % w).to_f32() / w.to_f32()
+        let v = (i / w).to_f32() / h.to_f32()
+        surfaces.push(VisBinSurfaceGpu.make(pe_math.Vec3.new(0.1f32, 0.2f32, 0.97f32), pe_math.Vec3.unit_x(), pe_math.Vec3.new(u - 0.5f32, v - 0.5f32, 0.0f32), pe_math.Vec2.new(u, v), 0.5f32))
+    }
+
+    let res = resolve_vis_material_binned_cpu(cfg, table, vis_payload.view_of(), vis_mat_slot.view_of(), surfaces.view_of())
+    assert res.visible_pixels == 256u32
+    let total = 0u32
+    for b in 0u64..7u64 {
+        assert res.bin_counts[b] >= 36u32
+        assert res.indirect_args[b].dispatch_x == 1u32
+        total += res.bin_counts[b]
+    }
+    assert total == 256u32
+}

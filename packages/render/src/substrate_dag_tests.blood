@@ -1,0 +1,288 @@
+/// Comprehensive unit, compiler, energy-conservation, physics, and WGSL layout/lint
+/// tests for the Arbitrary Substrate Slab DAG (`substrate_dag.blood`).
+namespace pe_render
+
+priv fn sub_test_input(
+    n: pe_math.Vec3,
+    t: pe_math.Vec3,
+    v: pe_math.Vec3,
+    l: pe_math.Vec3,
+    uv: pe_math.Vec2 = pe_math.Vec2.new(0.5f32, 0.5f32),
+) -> SubstrateEvalInput {
+    SubstrateEvalInput {
+        n: n.normalize()
+        t: t.normalize()
+        v: v.normalize()
+        l: l.normalize()
+        light_radiance: pe_math.Vec3.new(3.2f32, 3.0f32, 2.8f32)
+        ambient_radiance: pe_math.Vec3.new(0.20f32, 0.20f32, 0.20f32)
+        uv
+    }
+}
+
+test "substrate_dag: WGSL struct layouts lockstep with @pod @gpu_layout(std430) and pass all browser lints" {
+    assert std.GpuLayout.gpu_size<SubstrateSlabGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<SubstrateMaterialGpu>() == 1040u64
+    assert std.GpuLayout.gpu_size<SubstrateEvalSampleGpu>() == 80u64
+    assert std.Pod.pod_size<SubstrateSlabGpu>() == 64u64
+    assert std.Pod.pod_size<SubstrateMaterialGpu>() == 1040u64
+    assert std.Pod.pod_size<SubstrateEvalSampleGpu>() == 80u64
+
+    let batch_wgsl = substrate_eval_batch_wgsl()
+    assert_wgsl_struct_size(batch_wgsl, "SubstrateSlab", 64u64)
+    assert_wgsl_struct_size(batch_wgsl, "SubstrateMaterial", 1040u64)
+    assert_wgsl_struct_size(batch_wgsl, "SubstrateBatchSample", 80u64)
+    verify_linked_wgsl_module("substrate_eval_batch", batch_wgsl, ["substrate_eval_batch"])
+
+    assert batch_wgsl.contains("fn eval_substrate_bin_simple_opaque(")
+    assert batch_wgsl.contains("fn eval_substrate_bin_aniso_coat(")
+    assert batch_wgsl.contains("fn eval_substrate_bin_subsurface(")
+    assert batch_wgsl.contains("fn eval_substrate_bin_thin_film_fuzz(")
+    assert batch_wgsl.contains("fn eval_substrate_bin_hair_eye(")
+    assert batch_wgsl.contains("fn eval_substrate_bin_emissive_only(")
+    assert batch_wgsl.contains("fn eval_substrate_dag(")
+}
+
+test "substrate_dag: compiler rejects empty graphs, invalid indices, cycles, NaNs, and depth > 16; compiles shared DAGs once" {
+    // 1. Empty graph
+    let empty = SubstrateGraph.new()
+    assert SubstrateCompiler.compile(empty) is .Err(.EmptyGraph)
+
+    // 2. Out-of-bounds root index
+    let bad_root = SubstrateGraph.new()
+    let _ = bad_root.add_leaf(SlabParams.standard([0.5f32, 0.5f32, 0.5f32]))
+    bad_root.set_root(7u32)
+    assert SubstrateCompiler.compile(bad_root) is .Err(.InvalidNodeIndex { .. })
+
+    // 3. Direct cycle (node 0 -> node 0)
+    let self_cyc = SubstrateGraph {
+        nodes: [.Weight { child: 0u32, factor_rgb: [0.5f32, 0.5f32, 0.5f32] }]
+        root: 0u32
+    }
+    assert SubstrateCompiler.compile(self_cyc) is .Err(.CycleDetected { .. })
+
+    // 4. Indirect 3-node cycle (0 -> 1 -> 2 -> 0)
+    let tri_cyc = SubstrateGraph {
+        nodes: [
+            .Weight { child: 1u32, factor_rgb: [0.8f32, 0.8f32, 0.8f32] },
+            .Weight { child: 2u32, factor_rgb: [0.8f32, 0.8f32, 0.8f32] },
+            .Weight { child: 0u32, factor_rgb: [0.8f32, 0.8f32, 0.8f32] },
+        ]
+        root: 0u32
+    }
+    assert SubstrateCompiler.compile(tri_cyc) is .Err(.CycleDetected { .. })
+
+    // 5. Non-finite parameter (NaN) rejected cleanly
+    let nan = 0.0f32 / 0.0f32
+    let bad_nan = SubstrateGraph.new()
+    let _ = bad_nan.add_leaf(SlabParams.standard([nan, 0.5f32, 0.5f32]))
+    assert SubstrateCompiler.compile(bad_nan) is .Err(.InvalidParam { .. })
+
+    // 6. Depth > 16 rejected cleanly
+    let deep = SubstrateGraph.new()
+    let cur = deep.add_leaf(SlabParams.standard([0.5f32, 0.5f32, 0.5f32]))
+    for _ in 0u32..17u32 {
+        cur = deep.add_weight(cur, [0.9f32, 0.9f32, 0.9f32])
+    }
+    assert SubstrateCompiler.compile(deep) is .Err(.MaxDepthExceeded { .. })
+
+    // 7. True diamond DAG (shared child node referenced by two distinct parents) compiles shared node ONCE!
+    let dag = SubstrateGraph.new()
+    let shared_base = dag.add_leaf(SlabParams.standard([0.6f32, 0.3f32, 0.2f32], [0.04f32, 0.04f32, 0.04f32], 0.4f32))
+    let w_left = dag.add_weight(shared_base, [0.8f32, 0.4f32, 0.2f32])
+    let w_right = dag.add_weight(shared_base, [0.2f32, 0.6f32, 0.9f32])
+    let _ = dag.add_horizontal_mix(w_left, w_right, 0.5f32)
+    let .Ok(comp) = SubstrateCompiler.compile(dag) else { assert false; return }
+    assert comp.slab_count == 1u32      // shared leaf stored ONCE
+    assert comp.inst_count == 4u32      // leaf + w_left + w_right + mix (not 5!)
+    assert comp.max_depth == 3u32
+}
+
+test "substrate_dag: dead-branch pruning, zero-weight elision, and strict energy conservation" {
+    // 1. HorizontalMix(a, b, 0.0) prunes dead Hair branch `b` completely -> classifies as SimpleOpaque!
+    let g_prune = SubstrateGraph.new()
+    let a = g_prune.add_leaf(SlabParams.standard([0.5f32, 0.5f32, 0.5f32], [0.04f32, 0.04f32, 0.04f32], 0.5f32))
+    let dead_hair = g_prune.add_leaf(SlabParams.hair(0.7f32, 0.3f32, 0.035f32))
+    let orphan_sss = g_prune.add_leaf(SlabParams.subsurface([0.8f32, 0.5f32, 0.4f32], [0.008f32, 0.003f32, 0.001f32]))
+    let _ = orphan_sss
+    let _ = g_prune.add_horizontal_mix(a, dead_hair, 0.0f32)
+    let .Ok(c_prune) = SubstrateCompiler.compile(g_prune) else { assert false; return }
+    assert c_prune.bin == .SimpleOpaque
+    assert c_prune.inst_count == 1u32
+    assert c_prune.slab_count == 1u32
+    assert c_prune.pruned_nodes == 3u32
+
+    // 2. Weight([0,0,0]) inside Add elides the zero subtree completely
+    let g_zero = SubstrateGraph.new()
+    let keep = g_zero.add_leaf(SlabParams.emissive([4.0f32, 2.0f32, 1.0f32]))
+    let drop_leaf = g_zero.add_leaf(SlabParams.fuzz([0.9f32, 0.2f32, 0.2f32], 0.5f32))
+    let zero_w = g_zero.add_weight(drop_leaf, [0.0f32, 0.0f32, 0.0f32])
+    let _ = g_zero.add_sum(zero_w, keep)
+    let .Ok(c_zero) = SubstrateCompiler.compile(g_zero) else { assert false; return }
+    assert c_zero.bin == .EmissiveOnly
+    assert c_zero.inst_count == 1u32
+    assert c_zero.slab_count == 1u32
+
+    // 3. Strict energy conservation: dielectric `albedo + f0 > 1.0` is clamped (`energy_clamped == true`)
+    let g_over = SubstrateGraph.new()
+    let _ = g_over.add_leaf(SlabParams.standard([0.98f32, 0.95f32, 0.90f32], [0.20f32, 0.20f32, 0.20f32], 0.4f32, 0.0f32, 0.0f32, true))
+    let .Ok(c_over) = SubstrateCompiler.compile(g_over) else { assert false; return }
+    assert c_over.energy_clamped
+    let sa = std.simd.f32x4.to_array(c_over.gpu.slabs[0u64].a)
+    let sb = std.simd.f32x4.to_array(c_over.gpu.slabs[0u64].b)
+    assert sa[0u64] + sb[0u64] <= 1.0001f32
+    assert sa[1u64] + sb[1u64] <= 1.0001f32
+    assert sa[2u64] + sb[2u64] <= 1.0001f32
+
+    // 4. Translucent transmittance + f0 > 1.0 is normalized
+    let g_trn = SubstrateGraph.new()
+    let _ = g_trn.add_leaf(SlabParams.translucent([1.0f32, 1.0f32, 1.0f32], 1.8f32, [0.1f32, 0.1f32, 0.1f32], 0.08f32, 0.02f32))
+    let .Ok(c_trn) = SubstrateCompiler.compile(g_trn) else { assert false; return }
+    assert c_trn.energy_clamped
+    let ta = std.simd.f32x4.to_array(c_trn.gpu.slabs[0u64].a)
+    let tc = std.simd.f32x4.to_array(c_trn.gpu.slabs[0u64].c)
+    assert ta[0u64] + tc[1u64] <= 1.0001f32
+
+    // 5. Add operator clamps combined reflective reflectance to <= 1.0 while preserving HDR emissive sum
+    let g_add = SubstrateGraph.new()
+    let m1 = g_add.add_leaf(SlabParams.standard([0.9f32, 0.9f32, 0.9f32], [0.9f32, 0.9f32, 0.9f32], 0.2f32, 0.0f32, 1.0f32, true))
+    let m2 = g_add.add_leaf(SlabParams.standard([0.9f32, 0.9f32, 0.9f32], [0.9f32, 0.9f32, 0.9f32], 0.2f32, 0.0f32, 1.0f32, true))
+    let sum_m = g_add.add_sum(m1, m2)
+    let em = g_add.add_leaf(SlabParams.emissive([12.5f32, 4.0f32, 1.5f32]))
+    let _ = g_add.add_sum(sum_m, em)
+    let .Ok(c_add) = SubstrateCompiler.compile(g_add) else { assert false; return }
+    let inp = sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.2f32, 0.2f32, 0.95f32))
+    let out = eval_substrate_material_cpu(c_add.gpu, inp)
+    assert out.reflectance.x <= 1.0001f32 && out.reflectance.y <= 1.0001f32 && out.reflectance.z <= 1.0001f32
+    assert std.f32.abs(out.emissive.x - 12.5f32) < 1.0e-4f32
+    assert out.radiance.x > 12.5f32
+}
+
+test "substrate_dag: all 7 SubstrateBinClass classifications and all 9 leaf BSDF slabs + Beer-Lambert vertical layering physics" {
+    let inp_head = sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.25f32, 0.35f32, 0.90f32))
+    let inp_graze = sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.new(0.95f32, 0.0f32, 0.31f32), pe_math.Vec3.new(-0.5f32, 0.2f32, 0.84f32))
+
+    // Bin 0: SimpleOpaque + Turquin multiscatter vs single-scatter energy recovery on rough metal
+    let g_ss = SubstrateGraph.new()
+    let _ = g_ss.add_leaf(SlabParams.standard([0.9f32, 0.9f32, 0.9f32], [0.9f32, 0.9f32, 0.9f32], 0.95f32, 0.0f32, 1.0f32, false))
+    let g_ms = SubstrateGraph.new()
+    let _ = g_ms.add_leaf(SlabParams.standard([0.9f32, 0.9f32, 0.9f32], [0.9f32, 0.9f32, 0.9f32], 0.95f32, 0.0f32, 1.0f32, true))
+    let .Ok(c_ss) = SubstrateCompiler.compile(g_ss) else { assert false; return }
+    let .Ok(c_ms) = SubstrateCompiler.compile(g_ms) else { assert false; return }
+    assert c_ss.bin == .SimpleOpaque && c_ms.bin == .SimpleOpaque
+    let o_ss = eval_substrate_material_cpu(c_ss.gpu, inp_head)
+    let o_ms = eval_substrate_material_cpu(c_ms.gpu, inp_head)
+    assert o_ms.radiance.x > o_ss.radiance.x * 1.4f32
+
+    // Bin 1: AnisoCoat (ClearCoat over anisotropic gold VerticalLayer with Beer-Lambert transmittance)
+    let g_thin = SubstrateGraph.new()
+    let b0 = g_thin.add_leaf(SlabParams.standard([0.92f32, 0.72f32, 0.32f32], [0.92f32, 0.72f32, 0.32f32], 0.28f32, 0.75f32, 1.0f32, true))
+    let t0 = g_thin.add_leaf(SlabParams.clear_coat(1.55f32, 0.06f32, [1.0f32, 1.0f32, 1.0f32], 1.0f32))
+    let _ = g_thin.add_vertical_layer(t0, b0, 0.001f32, [0.02f32, 0.01f32, 0.004f32])
+
+    let g_thick = SubstrateGraph.new()
+    let b1 = g_thick.add_leaf(SlabParams.standard([0.92f32, 0.72f32, 0.32f32], [0.92f32, 0.72f32, 0.32f32], 0.28f32, 0.75f32, 1.0f32, true))
+    let t1 = g_thick.add_leaf(SlabParams.clear_coat(1.55f32, 0.06f32, [1.0f32, 1.0f32, 1.0f32], 1.0f32))
+    let _ = g_thick.add_vertical_layer(t1, b1, 0.020f32, [0.02f32, 0.01f32, 0.004f32])
+
+    let .Ok(c_thin) = SubstrateCompiler.compile(g_thin) else { assert false; return }
+    let .Ok(c_thick) = SubstrateCompiler.compile(g_thick) else { assert false; return }
+    assert c_thin.bin == .AnisoCoat && c_thick.bin == .AnisoCoat
+    let o_thin = eval_substrate_material_cpu(c_thin.gpu, inp_head)
+    let o_thick = eval_substrate_material_cpu(c_thick.gpu, inp_head)
+    // Thicker Beer-Lambert medium attenuates bottom gold more strongly (especially blue with smallest MFP!)
+    assert o_thick.radiance.x < o_thin.radiance.x
+    assert o_thick.radiance.z < o_thin.radiance.z
+    // Analytical transmittance decreases with grazing NdotV
+    let tr_head = eval_vertical_layer_transmittance(0.01f32, pe_math.Vec3.new(0.02f32, 0.01f32, 0.005f32), 1.0f32)
+    let tr_grz = eval_vertical_layer_transmittance(0.01f32, pe_math.Vec3.new(0.02f32, 0.01f32, 0.005f32), 0.25f32)
+    assert tr_grz.x < tr_head.x && tr_head.x > tr_head.y && tr_head.y > tr_head.z
+
+    // Bin 2: Subsurface (Burley normalized diffusion wraps warm red across terminator NdotL = -0.05)
+    let g_sss = SubstrateGraph.new()
+    let _ = g_sss.add_leaf(SlabParams.subsurface([0.82f32, 0.56f32, 0.44f32], [0.012f32, 0.003f32, 0.001f32], 0.35f32, 0.42f32, 0.032f32))
+    let .Ok(c_sss) = SubstrateCompiler.compile(g_sss) else { assert false; return }
+    assert c_sss.bin == .Subsurface
+    let inp_term = sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.998f32, 0.0f32, -0.05f32))
+    let o_sss = eval_substrate_material_cpu(c_sss.gpu, inp_term)
+    assert o_sss.radiance.x > o_sss.radiance.z * 2.0f32
+
+    // Bin 3: ThinFilmFuzz (Belcour-Barla thin-film + Charlie velvet fuzz HorizontalMix)
+    let g_tf = SubstrateGraph.new()
+    let tf_a = g_tf.add_leaf(SlabParams.thin_film([0.7f32, 0.7f32, 0.7f32], [0.7f32, 0.7f32, 0.7f32], 1.75f32, 400.0f32, 0.2f32, 1.0f32, 0.9f32))
+    let tf_b = g_tf.add_leaf(SlabParams.fuzz([0.85f32, 0.35f32, 0.65f32], 0.5f32, 1.0f32))
+    let _ = g_tf.add_horizontal_mix(tf_a, tf_b, 0.4f32)
+    let .Ok(c_tf) = SubstrateCompiler.compile(g_tf) else { assert false; return }
+    assert c_tf.bin == .ThinFilmFuzz
+    let o_tf_h = eval_substrate_material_cpu(c_tf.gpu, inp_head)
+    let o_tf_g = eval_substrate_material_cpu(c_tf.gpu, inp_graze)
+    assert o_tf_h.radiance.distance(o_tf_g.radiance) > 0.05f32
+
+    // Bin 4: MultiLayerComplex (ClearCoat over Translucent glass over Emissive core)
+    let g_cplx = SubstrateGraph.new()
+    let em_core = g_cplx.add_leaf(SlabParams.emissive([2.0f32, 1.5f32, 0.8f32]))
+    let glass = g_cplx.add_leaf(SlabParams.translucent([0.88f32, 0.92f32, 0.95f32], 1.5f32, [0.4f32, 0.2f32, 0.1f32], 0.08f32, 0.05f32))
+    let mid = g_cplx.add_vertical_layer(glass, em_core, 0.01f32, [0.08f32, 0.06f32, 0.04f32])
+    let coat = g_cplx.add_leaf(SlabParams.clear_coat(1.6f32, 0.05f32, [0.96f32, 0.96f32, 1.0f32], 1.0f32))
+    let _ = g_cplx.add_vertical_layer(coat, mid, 0.002f32, [0.05f32, 0.05f32, 0.05f32])
+    let .Ok(c_cplx) = SubstrateCompiler.compile(g_cplx) else { assert false; return }
+    assert c_cplx.bin == .MultiLayerComplex
+    let o_cplx = eval_substrate_material_cpu(c_cplx.gpu, inp_head)
+    assert o_cplx.emissive.x > 0.5f32 && o_cplx.emissive.x < 2.0f32 // Emissive attenuated through layered glass+coat!
+    assert o_cplx.bsdf.x > 0.01f32
+
+    // Bin 5: HairEye (Hair melanin darkens hair; Eye iris vs sclera responds to UV radius)
+    let g_blonde = SubstrateGraph.new()
+    let _ = g_blonde.add_leaf(SlabParams.hair(0.15f32, 0.28f32, 0.035f32))
+    let g_black = SubstrateGraph.new()
+    let _ = g_black.add_leaf(SlabParams.hair(0.95f32, 0.28f32, 0.035f32))
+    let .Ok(c_blonde) = SubstrateCompiler.compile(g_blonde) else { assert false; return }
+    let .Ok(c_black) = SubstrateCompiler.compile(g_black) else { assert false; return }
+    assert c_blonde.bin == .HairEye && c_black.bin == .HairEye
+    let o_bl = eval_substrate_material_cpu(c_blonde.gpu, inp_head)
+    let o_bk = eval_substrate_material_cpu(c_black.gpu, inp_head)
+    // Eumelanin absorbs blue (1.37) > green (0.697) > red (0.419) while colorless R specular remains
+    assert o_bl.radiance.x > o_bk.radiance.x * 1.25f32
+    assert o_bl.radiance.z > o_bk.radiance.z * 1.50f32
+    // Back-lit TT transmission lobe shows even stronger melanin attenuation
+    let inp_back = sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.1f32, 0.2f32, -0.97f32))
+    let o_bl_tt = eval_substrate_material_cpu(c_blonde.gpu, inp_back)
+    let o_bk_tt = eval_substrate_material_cpu(c_black.gpu, inp_back)
+    assert o_bl_tt.radiance.x > o_bk_tt.radiance.x * 1.5f32 && o_bl_tt.radiance.z > o_bk_tt.radiance.z * 2.5f32
+
+    let g_eye = SubstrateGraph.new()
+    let _ = g_eye.add_leaf(SlabParams.eye([0.12f32, 0.42f32, 0.72f32]))
+    let .Ok(c_eye) = SubstrateCompiler.compile(g_eye) else { assert false; return }
+    assert c_eye.bin == .HairEye
+    let o_iris = eval_substrate_material_cpu(c_eye.gpu, sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.2f32, 0.2f32, 0.96f32), pe_math.Vec2.new(0.50f32, 0.50f32)))
+    let o_sclera = eval_substrate_material_cpu(c_eye.gpu, sub_test_input(pe_math.Vec3.unit_z(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.2f32, 0.2f32, 0.96f32), pe_math.Vec2.new(0.85f32, 0.50f32)))
+    assert o_iris.radiance.z > o_iris.radiance.x
+    assert o_sclera.radiance.x > o_iris.radiance.x * 2.0f32
+
+    // Bin 6: EmissiveOnly
+    let g_em = SubstrateGraph.new()
+    let _ = g_em.add_leaf(SlabParams.emissive([8.0f32, 3.0f32, 1.25f32]))
+    let .Ok(c_em) = SubstrateCompiler.compile(g_em) else { assert false; return }
+    assert c_em.bin == .EmissiveOnly
+    let o_em = eval_substrate_material_cpu(c_em.gpu, inp_head)
+    assert std.f32.abs(o_em.radiance.x - 8.0f32) < 1.0e-5f32
+    assert std.f32.abs(o_em.radiance.y - 3.0f32) < 1.0e-5f32
+    assert std.f32.abs(o_em.radiance.z - 1.25f32) < 1.0e-5f32
+}
+
+test "substrate_dag: SubstrateMaterialTable packs steady-state GPU buffer with zero extra allocations" {
+    let tbl = SubstrateMaterialTable.with_capacity(8u64)
+    assert tbl.bytes().len() == 8u64 * 1040u64
+
+    let g = SubstrateGraph.new()
+    let _ = g.add_leaf(SlabParams.standard([0.5f32, 0.4f32, 0.3f32]))
+    let .Ok(c) = SubstrateCompiler.compile(g) else { assert false; return }
+
+    // Steady-state updates overwrite slots in place without growing buffer
+    for slot in 0u32..8u32 {
+        assert tbl.set(slot, c)
+    }
+    assert !tbl.set(8u32, c)
+    assert tbl.active_count == 8u32
+    assert tbl.bytes().len() == 8u64 * 1040u64
+}

@@ -1550,12 +1550,57 @@ pub fn RegionConfig.validate(
     }
 }
 
+pub fn CouplingConfig.validate(c: CouplingConfig) fails { FluidsError } {
+    if !in_range_f32(c.drag_scale, 0.0f32, 100.0f32)
+        || !in_range_f32(c.buoyancy_scale, 0.0f32, 100.0f32)
+        || !in_range_f32(c.added_mass_coeff, 0.0f32, 10.0f32)
+        || !in_range_f32(c.vortex_torque_gain, 0.0f32, 10.0f32)
+        || !in_range_f32(c.wake_injection_gain, 0.0f32, 10.0f32)
+        || !in_range_f32(c.splash_displacement_gain, 0.0f32, 10.0f32)
+        || !in_range_f32(c.max_impulse_per_tick, 0.0f32, 1_000_000.0f32)
+        || !in_range_f32(c.min_submersion, 0.0f32, 1.0f32)
+        || !in_range_f32(c.swirl_wake_gain, 0.0f32, 10.0f32)
+    {
+        fail fluid_err("fluids.coupling parameter out of valid range")
+    }
+}
+
+/// Parses optional `coupling` two-way rigid-fluid coupling configuration from JSON.
+pub fn CouplingConfig.from_json(v: std.json.Value) -> CouplingConfig fails { FluidsError } {
+    let out = CouplingConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = parse_bool_val(val, k)? }
+                else if k == "coupleAllDynamic" { out.couple_all_dynamic = parse_bool_val(val, k)? }
+                else if k == "dragScale" { out.drag_scale = parse_f32_val(val, k)? }
+                else if k == "buoyancyScale" { out.buoyancy_scale = parse_f32_val(val, k)? }
+                else if k == "feedbackScale" { out.wake_injection_gain = parse_f32_val(val, k)? }
+                else if k == "maxImpulse" { out.max_impulse_per_tick = parse_f32_val(val, k)? }
+                else if k == "addedMassCoeff" { out.added_mass_coeff = parse_f32_val(val, k)? }
+                else if k == "vortexTorqueGain" { out.vortex_torque_gain = parse_f32_val(val, k)? }
+                else if k == "splashDisplacementGain" { out.splash_displacement_gain = parse_f32_val(val, k)? }
+                else if k == "minSubmersion" { out.min_submersion = parse_f32_val(val, k)? }
+                else if k == "swirlWakeGain" { out.swirl_wake_gain = parse_f32_val(val, k)? }
+                else { fail fluid_err("invalid fluids coupling config: unknown field $k") }
+            }
+            out
+        }
+        _ => fail fluid_err("coupling expects object")
+    }
+}
+
 pub struct FluidsConfig {
     pub enabled: Option<bool>
     pub schema: Option<u32>
     pub name: Option<str>
     pub detail_bricks: Option<u32>
     pub detail_particles: Option<u32>
+    pub coupling: Option<CouplingConfig>
     pub materials: pe_codec.SortedMap<MaterialOverride>
     pub regions: Vec<RegionConfig>
     pub shared_fields: Vec<FieldConfig>
@@ -1568,6 +1613,7 @@ pub fn FluidsConfig.default() -> FluidsConfig {
         name: .None
         detail_bricks: .None
         detail_particles: .None
+        coupling: .None
         materials: pe_codec.SortedMap.new<MaterialOverride>()
         regions: Vec.new<RegionConfig>()
         shared_fields: Vec.new<FieldConfig>()
@@ -1591,6 +1637,7 @@ pub fn FluidsConfig.clone_val(c: FluidsConfig) -> FluidsConfig {
         name: match c.name { .Some(s) => .Some(s.clone()), .None => .None }
         detail_bricks: c.detail_bricks
         detail_particles: c.detail_particles
+        coupling: c.coupling
         materials: move mats
         regions: move regs
         shared_fields: move sf
@@ -1619,6 +1666,7 @@ pub fn FluidsConfig.from_json(v: std.json.Value) -> FluidsConfig fails { FluidsE
                 }
                 else if k == "detailBricks" { out.detail_bricks = .Some(parse_u32_val(val, k)?) }
                 else if k == "detailParticles" { out.detail_particles = .Some(parse_u32_val(val, k)?) }
+                else if k == "coupling" { out.coupling = .Some(CouplingConfig.from_json(val)?) }
                 else if k == "materials" {
                     match val {
                         .Object { keys: mk, values: mv } => {
@@ -1703,6 +1751,9 @@ pub fn FluidsConfig.validate(c: FluidsConfig) fails { FluidsError } {
         if p < MIN_DETAIL_PARTICLES || p > MAX_DETAIL_PARTICLES {
             fail fluid_err("fluids.detailParticles out of valid range")
         }
+    }
+    if c.coupling is .Some(cp) {
+        cp.validate()?
     }
     if c.materials.len() > MAX_CUSTOM_MATERIALS {
         fail fluid_err("fluids.materials exceeds maximum count")

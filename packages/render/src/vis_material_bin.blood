@@ -1,0 +1,907 @@
+/// 3-Pass GPU Material-Binned Visibility Buffer Resolve (`MaterialBinnedVisResolve`).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, `@pod @gpu_layout(std430)`, Wasm32 clean).
+/// Pairs with `visbuffer.blood` visibility payloads (`vis_pack_payload(cluster, tri)`) and
+/// `substrate_dag.blood` compiled `SubstrateMaterialGpu` DAGs:
+///   - **Pass 1 (`vis_bin_classify`):** Reads visibility buffer + material slots, classifies
+///     each visible pixel into its `SubstrateBinClass` (`0..7`), aggregates counts via workgroup
+///     atomics (and optional `enable subgroups;` wave compaction), and emits compacted per-bin
+///     `VisBinWorkItemGpu` (`pixel_x, pixel_y, material_slot, tri_payload`) worklists.
+///   - **Pass 2 (`vis_bin_build_indirect`):** Builds exact `DispatchIndirectArgs(ceil(count/64), 1, 1)`
+///     for each bin so material bins with 0 visible pixels dispatch 0 workgroups (0 shader divergence,
+///     0 wasted ALU).
+///   - **Pass 3 (`vis_resolve_binned`):** Dispatches each active bin via `dispatch_indirect`
+///     using a specialized per-bin compute entry point (`vis_resolve_bin_*`) that evaluates ONLY
+///     that bin's Substrate DAG shading features and stores HDR RGBA32Float radiance to the output target.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// `@pod @gpu_layout(std430|std140)` Structs (All <= 64 B, Zero `large_copy_struct`)
+// ---------------------------------------------------------------------------
+
+/// Exact 4-byte `std430` u32 word wrapper for zero-allocation `@pod` visibility buffer uploads.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct VisBinWordGpu {
+    pub word: u32
+}
+
+/// Exact 16-byte `std430` compacted worklist item matching `VisBinWorkItem` in WGSL.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct VisBinWorkItemGpu {
+    pub pixel_x: u32
+    pub pixel_y: u32
+    pub material_slot: u32
+    pub tri_payload: u32
+}
+
+/// Exact 16-byte `std430` indirect dispatch command matching WebGPU `DispatchIndirectArgs`
+/// (`x, y, z` in first 12 bytes) plus `pixel_count` for direct GPU readback inspection.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(Copy, Eq, Show, abi.C, abi.Wgsl)
+pub struct VisBinIndirectArgsGpu {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub pixel_count: u32
+}
+
+pub fn VisBinIndirectArgsGpu.zero() -> VisBinIndirectArgsGpu {
+    VisBinIndirectArgsGpu { dispatch_x: 0u32, dispatch_y: 0u32, dispatch_z: 0u32, pixel_count: 0u32 }
+}
+
+/// Exact 48-byte `std430` per-pixel unpacked surface frame matching `VisBinSurface` in WGSL.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VisBinSurfaceGpu {
+    pub normal_u: simd<f32, 4>        // world normal.xyz, uv.x
+    pub tangent_v: simd<f32, 4>       // world tangent.xyz, uv.y
+    pub world_pos_depth: simd<f32, 4> // world position.xyz, reverse-z depth
+}
+
+pub fn VisBinSurfaceGpu.make(
+    n: pe_math.Vec3,
+    t: pe_math.Vec3,
+    pos: pe_math.Vec3,
+    uv: pe_math.Vec2,
+    revz_depth: f32,
+) -> VisBinSurfaceGpu {
+    let nn = n.normalize()
+    let tn = t.normalize()
+    VisBinSurfaceGpu {
+        normal_u: f32x4(nn.x, nn.y, nn.z, uv.x)
+        tangent_v: f32x4(tn.x, tn.y, tn.z, uv.y)
+        world_pos_depth: f32x4(pos.x, pos.y, pos.z, revz_depth)
+    }
+}
+
+/// Exact 64-byte `std140` uniform config matching `VisBinConfig` in WGSL.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VisBinConfigGpu {
+    pub dims: simd<u32, 4>                // x=width, y=height, z=bin_stride_items, w=material_count
+    pub light_dir_intensity: simd<f32, 4> // xyz=unit dir toward light, w=intensity
+    pub light_color_amb: simd<f32, 4>     // xyz=linear light color, w=ambient radiance scalar
+    pub cam_pos_flags: simd<f32, 4>       // xyz=camera eye world pos, w=flags
+}
+
+pub fn VisBinConfigGpu.make(
+    width: u32,
+    height: u32,
+    material_count: u32,
+    light_dir: pe_math.Vec3,
+    light_color: pe_math.Vec3,
+    light_intensity: f32,
+    ambient_scalar: f32,
+    cam_pos: pe_math.Vec3,
+) -> VisBinConfigGpu {
+    let ld = light_dir.normalize()
+    let stride = if width * height > 0u32 { width * height } else { 1u32 }
+    VisBinConfigGpu {
+        dims: u32x4(width, height, stride, if material_count > 0u32 { material_count } else { 1u32 })
+        light_dir_intensity: f32x4(ld.x, ld.y, ld.z, light_intensity)
+        light_color_amb: f32x4(light_color.x, light_color.y, light_color.z, ambient_scalar)
+        cam_pos_flags: f32x4(cam_pos.x, cam_pos.y, cam_pos.z, 0.0f32)
+    }
+}
+
+/// Computes the 256-byte-aligned row stride in bytes for `FMT_RGBA32FLOAT` (`16 B/px`) image copies.
+@deterministic
+pub fn vis_bin_hdr_row_bytes(width: u32) -> u32 {
+    let raw = width * 16u32
+    ((raw + 255u32) / 256u32) * 256u32
+}
+
+// ---------------------------------------------------------------------------
+// 3-Pass Material-Binned Compute Shaders (Portable Atomics & Optional WGSL Subgroups)
+// ---------------------------------------------------------------------------
+
+/// Pass 1 WGSL (`vis_bin_classify`): classifies visible pixels into `SubstrateBinClass` (`0..7`),
+/// counts per-bin pixels with workgroup prefix counters (or `enable subgroups;` wave aggregation),
+/// and compacts `VisBinWorkItem` entries into contiguous per-bin worklists.
+pub fn vis_bin_classify_shader_wgsl(subgroups: bool) -> str {
+    let ext = if subgroups { "enable subgroups;\n" } else { "" }
+    let header = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct SubstrateSlab {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    info: vec4<u32>,
+}
+
+struct SubstrateMaterial {
+    header: vec4<u32>,
+    inst_ops: array<vec4<u32>, 16>,
+    inst_params: array<vec4<f32>, 16>,
+    slabs: array<SubstrateSlab, 8>,
+}
+
+struct VisBinWorkItem {
+    pixel_x: u32,
+    pixel_y: u32,
+    material_slot: u32,
+    tri_payload: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var<storage, read> vis_payload: array<u32>;
+@group(0) @binding(2) var<storage, read> vis_mat_slot: array<u32>;
+@group(0) @binding(3) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(4) var<storage, read_write> bin_counts: array<atomic<u32>, 8>;
+@group(0) @binding(5) var<storage, read_write> worklist: array<VisBinWorkItem>;
+
+var<workgroup> wg_counts: array<atomic<u32>, 8>;
+var<workgroup> wg_bases: array<u32, 8>;
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_bin_classify(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx < 8u) {
+        atomicStore(&wg_counts[lidx], 0u);
+        wg_bases[lidx] = 0u;
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let py = gid.y;
+    let in_bounds = (px < cfg.dims.x) && (py < cfg.dims.y);
+    var payload: u32 = 0u;
+    var mat_slot: u32 = 0u;
+    var bin: u32 = 7u;
+    var is_vis: bool = false;
+
+    if (in_bounds) {
+        let pix = py * cfg.dims.x + px;
+        payload = vis_payload[pix];
+        if (payload != 0u) {
+            let max_mat = max(cfg.dims.w, 1u) - 1u;
+            mat_slot = min(vis_mat_slot[pix], max_mat);
+            bin = min(materials[mat_slot].header.x, 6u);
+            is_vis = true;
+        }
+    }
+
+    var local_slot: u32 = 0u;
+"""
+    let count_body = if subgroups {
+        """
+    for (var b: u32 = 0u; b < 7u; b = b + 1u) {
+        let match_b = select(0u, 1u, is_vis && (bin == b));
+        let sg_total = subgroupAdd(match_b);
+        let sg_off = subgroupExclusiveAdd(match_b);
+        var sg_base: u32 = 0u;
+        if (subgroupElect()) {
+            if (sg_total > 0u) {
+                sg_base = atomicAdd(&wg_counts[b], sg_total);
+            }
+        }
+        let base_b = subgroupBroadcastFirst(sg_base);
+        if (is_vis && (bin == b)) {
+            local_slot = base_b + sg_off;
+        }
+    }
+"""
+    } else {
+        """
+    if (is_vis) {
+        local_slot = atomicAdd(&wg_counts[bin], 1u);
+    }
+"""
+    }
+    let tail = """
+    workgroupBarrier();
+
+    if (lidx < 7u) {
+        let cnt = atomicLoad(&wg_counts[lidx]);
+        if (cnt > 0u) {
+            wg_bases[lidx] = atomicAdd(&bin_counts[lidx], cnt);
+        }
+    }
+    workgroupBarrier();
+
+    if (is_vis) {
+        let gslot = wg_bases[bin] + local_slot;
+        if (gslot < cfg.dims.z) {
+            worklist[bin * cfg.dims.z + gslot] = VisBinWorkItem(px, py, mat_slot, payload);
+        }
+    }
+}
+"""
+    "${ext}${header}${count_body}${tail}"
+}
+
+/// Pass 2 WGSL (`vis_bin_build_indirect`): converts per-bin pixel counts into exact
+/// `DispatchIndirectArgs(ceil(count / 64), 1, 1)` commands (0 workgroups for empty bins!).
+pub fn vis_bin_build_indirect_shader_wgsl() -> str {
+    """
+struct VisBinIndirectArgs {
+    dispatch_x: u32,
+    dispatch_y: u32,
+    dispatch_z: u32,
+    pixel_count: u32,
+}
+
+@group(0) @binding(0) var<storage, read> bin_counts: array<u32, 8>;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<VisBinIndirectArgs, 8>;
+
+@compute @workgroup_size(8, 1, 1)
+fn vis_bin_build_indirect(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let b = gid.x;
+    if (b < 7u) {
+        let cnt = bin_counts[b];
+        let wg_x = select(0u, (cnt + 63u) / 64u, cnt > 0u);
+        indirect_args[b] = VisBinIndirectArgs(wg_x, 1u, 1u, cnt);
+    } else if (b == 7u) {
+        indirect_args[7u] = VisBinIndirectArgs(0u, 1u, 1u, 0u);
+    }
+}
+"""
+}
+
+/// Pass 3 WGSL (`vis_resolve_binned`): 7 specialized compute entry points (one per
+/// `SubstrateBinClass`, each executing only its bin's Substrate shading features via
+/// `dispatch_indirect`) plus `vis_resolve_clear_hdr`.
+pub fn vis_resolve_binned_shader_wgsl() -> str {
+    let tail = """
+struct VisBinConfig {
+    dims: vec4<u32>,
+    light_dir_intensity: vec4<f32>,
+    light_color_amb: vec4<f32>,
+    cam_pos_flags: vec4<f32>,
+}
+
+struct VisBinSurface {
+    normal_u: vec4<f32>,
+    tangent_v: vec4<f32>,
+    world_pos_depth: vec4<f32>,
+}
+
+struct VisBinWorkItem {
+    pixel_x: u32,
+    pixel_y: u32,
+    material_slot: u32,
+    tri_payload: u32,
+}
+
+@group(0) @binding(0) var<uniform> cfg: VisBinConfig;
+@group(0) @binding(1) var<storage, read> materials: array<SubstrateMaterial>;
+@group(0) @binding(2) var<storage, read> surfaces: array<VisBinSurface>;
+@group(0) @binding(3) var<storage, read> worklist: array<VisBinWorkItem>;
+@group(0) @binding(4) var<storage, read> bin_counts: array<u32, 8>;
+@group(0) @binding(5) var hdr_out: texture_storage_2d<rgba32float, write>;
+
+fn vis_bin_build_eval_in(surf: VisBinSurface) -> SubstrateEvalIn {
+    let to_cam = cfg.cam_pos_flags.xyz - surf.world_pos_depth.xyz;
+    let v_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), length(to_cam) > 1.0e-5);
+    let l_dir = normalize(cfg.light_dir_intensity.xyz);
+    let l_rad = cfg.light_color_amb.xyz * cfg.light_dir_intensity.w;
+    let a_rad = vec3<f32>(cfg.light_color_amb.w);
+    return SubstrateEvalIn(
+        surf.normal_u.xyz,
+        surf.tangent_v.xyz,
+        v_dir,
+        l_dir,
+        l_rad,
+        a_rad,
+        vec2<f32>(surf.normal_u.w, surf.tangent_v.w),
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn vis_resolve_clear_hdr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if ((gid.x < cfg.dims.x) && (gid.y < cfg.dims.y)) {
+        textureStore(hdr_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_simple_opaque(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[0u]) { return; }
+    let item = worklist[idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_simple_opaque(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_aniso_coat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[1u]) { return; }
+    let item = worklist[1u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_aniso_coat(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_subsurface(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[2u]) { return; }
+    let item = worklist[2u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_subsurface(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_thin_film_fuzz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[3u]) { return; }
+    let item = worklist[3u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_thin_film_fuzz(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_multi_layer_complex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[4u]) { return; }
+    let item = worklist[4u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let out = eval_substrate_dag(materials[item.material_slot], inp);
+    let rad = out.bsdf + out.emissive;
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_hair_eye(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[5u]) { return; }
+    let item = worklist[5u * cfg.dims.z + idx];
+    let pix = item.pixel_y * cfg.dims.x + item.pixel_x;
+    let inp = vis_bin_build_eval_in(surfaces[pix]);
+    let rad = eval_substrate_bin_hair_eye(materials[item.material_slot], inp);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn vis_resolve_bin_emissive_only(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= bin_counts[6u]) { return; }
+    let item = worklist[6u * cfg.dims.z + idx];
+    let rad = eval_substrate_bin_emissive_only(materials[item.material_slot]);
+    textureStore(hdr_out, vec2<i32>(i32(item.pixel_x), i32(item.pixel_y)), vec4<f32>(rad, 1.0));
+}
+"""
+    "${SUBSTRATE_EVAL_WGSL}\n${tail}"
+}
+
+// ---------------------------------------------------------------------------
+// `MaterialBinnedVisResolve` GPU Pipeline (pe-gpu-abi)
+// ---------------------------------------------------------------------------
+
+pub struct MaterialBinnedVisResolve {
+    pub width: u32
+    pub height: u32
+    pub max_materials: u32
+    pub subgroups_enabled: bool
+    pub cfg_buf: pe_gpu_abi.Buffer
+    pub vis_payload_buf: pe_gpu_abi.Buffer
+    pub vis_mat_slot_buf: pe_gpu_abi.Buffer
+    pub materials_buf: pe_gpu_abi.Buffer
+    pub surfaces_buf: pe_gpu_abi.Buffer
+    pub bin_counts_buf: pe_gpu_abi.Buffer
+    pub indirect_args_buf: pe_gpu_abi.Buffer
+    pub worklist_buf: pe_gpu_abi.Buffer
+    pub hdr_out_img: pe_gpu_abi.Image
+    pub hdr_out_view: pe_gpu_abi.ImageView
+    pub classify_module: pe_gpu_abi.ShaderModule
+    pub indirect_module: pe_gpu_abi.ShaderModule
+    pub resolve_module: pe_gpu_abi.ShaderModule
+    pub resolve_bgl: pe_gpu_abi.BindGroupLayout
+    pub resolve_pl: pe_gpu_abi.PipelineLayout
+    pub classify_bg: pe_gpu_abi.BindGroup
+    pub indirect_bg: pe_gpu_abi.BindGroup
+    pub resolve_bg: pe_gpu_abi.BindGroup
+    pub classify_pipe: pe_gpu_abi.ComputePipeline
+    pub indirect_pipe: pe_gpu_abi.ComputePipeline
+    pub clear_pipe: pe_gpu_abi.ComputePipeline
+    pub resolve_pipes: [pe_gpu_abi.ComputePipeline; 7]
+    pub payload_scratch: Vec<VisBinWordGpu>
+    pub mat_slot_scratch: Vec<VisBinWordGpu>
+    pub cfg_scratch: Vec<VisBinConfigGpu>
+    pub buffer_bytes: u64
+}
+
+pub fn MaterialBinnedVisResolve.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    max_materials: u32,
+) -> MaterialBinnedVisResolve fails { pe_gpu_abi.AbiError } {
+    let sg = device.has_subgroups()
+    MaterialBinnedVisResolve.create_with_subgroups(mut device, width, height, max_materials, sg)?
+}
+
+pub fn MaterialBinnedVisResolve.create_with_subgroups(
+    mut device: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    max_materials: u32,
+    subgroups_enabled: bool,
+) -> MaterialBinnedVisResolve fails { pe_gpu_abi.AbiError } {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    let mats = if max_materials > 0u32 { max_materials } else { 1u32 }
+    let pixels = w.to_u64() * h.to_u64()
+
+    let cfg_bytes = std.Pod.pod_size<VisBinConfigGpu>()
+    let payload_bytes = pixels * 4u64
+    let mat_bytes = mats.to_u64() * std.Pod.pod_size<SubstrateMaterialGpu>()
+    let surf_bytes = pixels * std.Pod.pod_size<VisBinSurfaceGpu>()
+    let counts_bytes = SUBSTRATE_BIN_SLOTS.to_u64() * 4u64
+    let indirect_bytes = SUBSTRATE_BIN_SLOTS.to_u64() * std.Pod.pod_size<VisBinIndirectArgsGpu>()
+    let worklist_bytes = SUBSTRATE_BIN_COUNT.to_u64() * pixels * std.Pod.pod_size<VisBinWorkItemGpu>()
+
+    let cfg_buf = device.create_buffer("vis_bin_cfg", gpu.BufferDesc {
+        size: cfg_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let vis_payload_buf = device.create_buffer("vis_bin_payload", gpu.BufferDesc {
+        size: payload_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let vis_mat_slot_buf = device.create_buffer("vis_bin_mat_slot", gpu.BufferDesc {
+        size: payload_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let materials_buf = device.create_buffer("vis_bin_materials", gpu.BufferDesc {
+        size: mat_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let surfaces_buf = device.create_buffer("vis_bin_surfaces", gpu.BufferDesc {
+        size: surf_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bin_counts_buf = device.create_buffer("vis_bin_counts", gpu.BufferDesc {
+        size: counts_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+    let indirect_args_buf = device.create_buffer("vis_bin_indirect", gpu.BufferDesc {
+        size: indirect_bytes,
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+    let worklist_buf = device.create_buffer("vis_bin_worklist", gpu.BufferDesc {
+        size: worklist_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+
+    let hdr_out_img = device.create_image("vis_bin_hdr_out", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA32FLOAT
+        usage: gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED
+    })?
+    let hdr_out_view = device.create_image_view(hdr_out_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let classify_module = device.create_shader_module("vis_bin_classify", vis_bin_classify_shader_wgsl(subgroups_enabled))?
+    let indirect_module = device.create_shader_module("vis_bin_indirect", vis_bin_build_indirect_shader_wgsl())?
+    let resolve_module = device.create_shader_module("vis_resolve_binned", vis_resolve_binned_shader_wgsl())?
+
+    // Explicit shared layout across clear + all 7 specialized resolve entry points (zero unused-binding mismatch!)
+    let resolve_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM),
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.storage_texture(5u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA32FLOAT),
+    ])?
+    let resolve_pl = device.create_pipeline_layout([resolve_bgl])?
+
+    let classify_pipe = device.create_compute_pipeline(0u32, classify_module, "vis_bin_classify", false)?
+    let indirect_pipe = device.create_compute_pipeline(0u32, indirect_module, "vis_bin_build_indirect", false)?
+    let clear_pipe = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_clear_hdr", false)?
+
+    let p0 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_simple_opaque", false)?
+    let p1 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_aniso_coat", false)?
+    let p2 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_subsurface", false)?
+    let p3 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_thin_film_fuzz", false)?
+    let p4 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_multi_layer_complex", false)?
+    let p5 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_hair_eye", false)?
+    let p6 = device.create_compute_pipeline(resolve_pl.id, resolve_module, "vis_resolve_bin_emissive_only", false)?
+
+    let classify_bg = device.create_bind_group(classify_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, cfg_buf), whole(1u32, vis_payload_buf), whole(2u32, vis_mat_slot_buf),
+        whole(3u32, materials_buf), whole(4u32, bin_counts_buf), whole(5u32, worklist_buf),
+    ])?
+    let indirect_bg = device.create_bind_group(indirect_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, bin_counts_buf), whole(1u32, indirect_args_buf),
+    ])?
+    let resolve_bg = device.create_bind_group(resolve_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, cfg_buf), whole(1u32, materials_buf), whole(2u32, surfaces_buf),
+        whole(3u32, worklist_buf), whole(4u32, bin_counts_buf), view(5u32, hdr_out_view),
+    ])?
+
+    let payload_scratch = Vec.filled<VisBinWordGpu>(pixels, VisBinWordGpu { word: 0u32 })
+    let mat_slot_scratch = Vec.filled<VisBinWordGpu>(pixels, VisBinWordGpu { word: 0u32 })
+    let cfg_scratch: Vec<VisBinConfigGpu> = [VisBinConfigGpu.make(w, h, mats, pe_math.Vec3.unit_y(), pe_math.Vec3.one(), 1.0f32, 0.1f32, pe_math.Vec3.unit_z())]
+    let buffer_bytes = cfg_bytes + payload_bytes * 2u64 + mat_bytes + surf_bytes + counts_bytes + indirect_bytes + worklist_bytes + pixels * 16u64
+    MaterialBinnedVisResolve {
+        width: w, height: h, max_materials: mats, subgroups_enabled
+        cfg_buf, vis_payload_buf, vis_mat_slot_buf, materials_buf, surfaces_buf
+        bin_counts_buf, indirect_args_buf, worklist_buf, hdr_out_img, hdr_out_view
+        classify_module, indirect_module, resolve_module
+        resolve_bgl, resolve_pl
+        classify_bg, indirect_bg, resolve_bg
+        classify_pipe, indirect_pipe, clear_pipe
+        resolve_pipes: [p0, p1, p2, p3, p4, p5, p6]
+        payload_scratch: move payload_scratch
+        mat_slot_scratch: move mat_slot_scratch
+        cfg_scratch: move cfg_scratch
+        buffer_bytes
+    }
+}
+
+/// Uploads scene uniforms, compiled Substrate material table, visibility buffer payloads,
+/// per-pixel material slots, and unpacked surface frames onto `device` with ZERO steady-state heap allocations.
+pub fn MaterialBinnedVisResolve.upload_inputs(
+    mut pipe: MaterialBinnedVisResolve,
+    mut device: pe_gpu_abi.GpuDevice,
+    cfg: VisBinConfigGpu,
+    mat_table: SubstrateMaterialTable,
+    vis_payload: [u32],
+    vis_mat_slot: [u32],
+    surfaces: Vec<VisBinSurfaceGpu>,
+) fails { pe_gpu_abi.AbiError } {
+    pipe.cfg_scratch[0u64] = cfg
+    let n = std.num.min(pipe.payload_scratch.len(), vis_payload.len())
+    for i in 0u64..n {
+        pipe.payload_scratch[i] = VisBinWordGpu { word: vis_payload[i] }
+    }
+    let nm = std.num.min(pipe.mat_slot_scratch.len(), vis_mat_slot.len())
+    for i in 0u64..nm {
+        pipe.mat_slot_scratch[i] = VisBinWordGpu { word: vis_mat_slot[i] }
+    }
+    device.queue_write_buffer(pipe.cfg_buf, 0u32, std.pod.vec_as_bytes<VisBinConfigGpu>(pipe.cfg_scratch))?
+    device.queue_write_buffer(pipe.materials_buf, 0u32, mat_table.bytes())?
+    device.queue_write_buffer(pipe.vis_payload_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(pipe.payload_scratch))?
+    device.queue_write_buffer(pipe.vis_mat_slot_buf, 0u32, std.pod.vec_as_bytes<VisBinWordGpu>(pipe.mat_slot_scratch))?
+    device.queue_write_buffer(pipe.surfaces_buf, 0u32, std.pod.vec_as_bytes<VisBinSurfaceGpu>(surfaces))?
+}
+
+/// Encodes the complete 3-pass Material-Binned `vis_resolve` pipeline:
+///   0. Clear counters + indirect buffer + background HDR target
+///   1. Pass 1 (`vis_bin_classify`): tile-compacted classification + worklist emission
+///   2. Pass 2 (`vis_bin_build_indirect`): exact `(ceil(count/64), 1, 1)` indirect args
+///   3. Pass 3 (`vis_resolve_bin_*`): 7 specialized `dispatch_indirect` passes (0 workgroups for empty bins!)
+pub fn MaterialBinnedVisResolve.encode(pipe: MaterialBinnedVisResolve, mut enc: pe_gpu_abi.CommandEncoder) {
+    let no_dyn: [u32; 0] = []
+    enc.clear_buffer(pipe.bin_counts_buf, 0u32, (SUBSTRATE_BIN_SLOTS * 4u32))
+    enc.clear_buffer(pipe.indirect_args_buf, 0u32, (SUBSTRATE_BIN_SLOTS * 16u32))
+
+    let gx = (pipe.width + 7u32) / 8u32
+    let gy = (pipe.height + 7u32) / 8u32
+
+    // Clear HDR render target background to (0, 0, 0, 0)
+    run_over(mut enc, "vis_resolve_clear_hdr", pipe.clear_pipe, pipe.resolve_bg, gx, gy)
+
+    // Pass 1: Classify pixels into SubstrateBinClass 0..7 & compact worklists
+    run_over(mut enc, "vis_bin_classify", pipe.classify_pipe, pipe.classify_bg, gx, gy)
+
+    // Pass 2: Convert per-bin counts to DispatchIndirectArgs (0 workgroups when count == 0!)
+    run_over(mut enc, "vis_bin_build_indirect", pipe.indirect_pipe, pipe.indirect_bg, 1u32, 1u32)
+
+    // Pass 3: Dispatch each specialized material bin via dispatch_workgroups_indirect
+    let names: [str; 7] = [
+        "vis_resolve_bin_simple_opaque",
+        "vis_resolve_bin_aniso_coat",
+        "vis_resolve_bin_subsurface",
+        "vis_resolve_bin_thin_film_fuzz",
+        "vis_resolve_bin_multi_layer_complex",
+        "vis_resolve_bin_hair_eye",
+        "vis_resolve_bin_emissive_only",
+    ]
+    for b in 0u32..SUBSTRATE_BIN_COUNT {
+        enc.begin_compute_pass(names[b.to_u64()])
+        enc.set_compute_pipeline(pipe.resolve_pipes[b.to_u64()])
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pipe.resolve_bg, no_dyn)
+        enc.dispatch_indirect(pipe.indirect_args_buf, b * 16u32)
+        enc.end_compute_pass()
+    }
+}
+
+/// Encodes readback copies of `bin_counts` (`32 B`), `indirect_args` (`128 B`), and `hdr_out_img`
+/// (`vis_bin_hdr_row_bytes(width) * height` bytes) onto `enc`.
+pub fn MaterialBinnedVisResolve.encode_readbacks(
+    pipe: MaterialBinnedVisResolve,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    counts_rb: pe_gpu_abi.Buffer,
+    indirect_rb: pe_gpu_abi.Buffer,
+    hdr_rb: pe_gpu_abi.Buffer,
+    counts_tag: u32,
+    indirect_tag: u32,
+    hdr_tag: u32,
+) {
+    let counts_bytes = SUBSTRATE_BIN_SLOTS * 4u32
+    let indirect_bytes = SUBSTRATE_BIN_SLOTS * 16u32
+    let row_bytes = vis_bin_hdr_row_bytes(pipe.width)
+    let hdr_bytes = row_bytes * pipe.height
+
+    enc.copy_buffer_to_buffer(pipe.bin_counts_buf, 0u32, counts_rb, 0u32, counts_bytes)
+    enc.read_later(counts_tag, counts_rb, 0u32, counts_bytes)
+
+    enc.copy_buffer_to_buffer(pipe.indirect_args_buf, 0u32, indirect_rb, 0u32, indirect_bytes)
+    enc.read_later(indirect_tag, indirect_rb, 0u32, indirect_bytes)
+
+    enc.copy_image(
+        .Image { image: pipe.hdr_out_img.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: hdr_rb.id, offset: 0u32, row_bytes, rows: pipe.height },
+        [pipe.width, pipe.height, 1u32],
+    )
+    enc.read_later(hdr_tag, hdr_rb, 0u32, hdr_bytes)
+}
+
+/// Retires EVERY GPU lease owned by `MaterialBinnedVisResolve` (`0` leaked leases after fence completion).
+pub fn MaterialBinnedVisResolve.retire(pipe: MaterialBinnedVisResolve, mut device: pe_gpu_abi.GpuDevice) {
+    for i in 0u64..7u64 { let _ = device.retire_resource(pipe.resolve_pipes[i].lease) }
+    let _ = device.retire_resource(pipe.clear_pipe.lease)
+    let _ = device.retire_resource(pipe.indirect_pipe.lease)
+    let _ = device.retire_resource(pipe.classify_pipe.lease)
+    let _ = device.retire_resource(pipe.resolve_bg.lease)
+    let _ = device.retire_resource(pipe.indirect_bg.lease)
+    let _ = device.retire_resource(pipe.classify_bg.lease)
+    let _ = device.retire_resource(pipe.resolve_pl.lease)
+    let _ = device.retire_resource(pipe.resolve_bgl.lease)
+    let _ = device.retire_resource(pipe.resolve_module.lease)
+    let _ = device.retire_resource(pipe.indirect_module.lease)
+    let _ = device.retire_resource(pipe.classify_module.lease)
+    let _ = device.retire_resource(pipe.hdr_out_view.lease)
+    let _ = device.retire_resource(pipe.hdr_out_img.lease)
+    let _ = device.retire_resource(pipe.worklist_buf.lease)
+    let _ = device.retire_resource(pipe.indirect_args_buf.lease)
+    let _ = device.retire_resource(pipe.bin_counts_buf.lease)
+    let _ = device.retire_resource(pipe.surfaces_buf.lease)
+    let _ = device.retire_resource(pipe.materials_buf.lease)
+    let _ = device.retire_resource(pipe.vis_mat_slot_buf.lease)
+    let _ = device.retire_resource(pipe.vis_payload_buf.lease)
+    let _ = device.retire_resource(pipe.cfg_buf.lease)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Reference 3-Pass Resolver & Synthetic 5-Material E2E Fixture
+// ---------------------------------------------------------------------------
+
+pub struct VisBinCpuResult {
+    pub bin_counts: [u32; 7]
+    pub indirect_args: [VisBinIndirectArgsGpu; 7]
+    pub visible_pixels: u32
+    pub hdr_rgba: Vec<f32> // width * height * 4 floats (RGBA32Float)
+}
+
+/// Deterministic CPU mirror of the 3-pass `MaterialBinnedVisResolve` GPU pipeline.
+@deterministic
+pub fn resolve_vis_material_binned_cpu(
+    cfg: VisBinConfigGpu,
+    mat_table: SubstrateMaterialTable,
+    vis_payload: [u32],
+    vis_mat_slot: [u32],
+    surfaces: [VisBinSurfaceGpu],
+) -> VisBinCpuResult {
+    let dims = std.simd.u32x4.to_array(cfg.dims)
+    let ldi = std.simd.f32x4.to_array(cfg.light_dir_intensity)
+    let lca = std.simd.f32x4.to_array(cfg.light_color_amb)
+    let eye_a = std.simd.f32x4.to_array(cfg.cam_pos_flags)
+    let w = dims[0u64]
+    let h = dims[1u64]
+    let max_mat = if dims[3u64] > 0u32 { dims[3u64] - 1u32 } else { 0u32 }
+    let light_dir = pe_math.Vec3.new(ldi[0u64], ldi[1u64], ldi[2u64]).normalize()
+    let light_rad = pe_math.Vec3.new(lca[0u64] * ldi[3u64], lca[1u64] * ldi[3u64], lca[2u64] * ldi[3u64])
+    let amb_rad = pe_math.Vec3.new(lca[3u64], lca[3u64], lca[3u64])
+    let eye = pe_math.Vec3.new(eye_a[0u64], eye_a[1u64], eye_a[2u64])
+
+    // Pass 1: Classify pixels & compact worklists per bin
+    let bin_counts: [u32; 7] = [0u32; 7]
+    let bins_work: [Vec<VisBinWorkItemGpu>; 7] = [
+        Vec.new<VisBinWorkItemGpu>(), Vec.new<VisBinWorkItemGpu>(), Vec.new<VisBinWorkItemGpu>(),
+        Vec.new<VisBinWorkItemGpu>(), Vec.new<VisBinWorkItemGpu>(), Vec.new<VisBinWorkItemGpu>(),
+        Vec.new<VisBinWorkItemGpu>(),
+    ]
+    let visible = 0u32
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let pix = (py * w + px).to_u64()
+            let payload = vis_payload[pix]
+            if payload == 0u32 { continue }
+            let mslot = std.num.min(vis_mat_slot[pix], max_mat)
+            let mhdr = std.simd.u32x4.to_array(mat_table.materials[mslot.to_u64()].header)
+            let b = std.num.min(mhdr[0u64], 6u32)
+            bin_counts[b.to_u64()] = bin_counts[b.to_u64()] + 1u32
+            bins_work[b.to_u64()].push(VisBinWorkItemGpu { pixel_x: px, pixel_y: py, material_slot: mslot, tri_payload: payload })
+            visible += 1u32
+        }
+    }
+
+    // Pass 2: Build exact indirect dispatch commands
+    let indirect_args: [VisBinIndirectArgsGpu; 7] = [
+        VisBinIndirectArgsGpu.zero(), VisBinIndirectArgsGpu.zero(), VisBinIndirectArgsGpu.zero(),
+        VisBinIndirectArgsGpu.zero(), VisBinIndirectArgsGpu.zero(), VisBinIndirectArgsGpu.zero(),
+        VisBinIndirectArgsGpu.zero(),
+    ]
+    for b in 0u64..7u64 {
+        let cnt = bin_counts[b]
+        let wg_x = if cnt > 0u32 { (cnt + 63u32) / 64u32 } else { 0u32 }
+        indirect_args[b] = VisBinIndirectArgsGpu { dispatch_x: wg_x, dispatch_y: 1u32, dispatch_z: 1u32, pixel_count: cnt }
+    }
+
+    // Pass 3: Resolve each active bin into RGBA32Float HDR output
+    let hdr = Vec.filled<f32>((w * h * 4u32).to_u64(), 0.0f32)
+    for b in 0u64..7u64 {
+        if indirect_args[b].dispatch_x == 0u32 { continue }
+        for i in 0u64..bins_work[b].len() {
+            let item = bins_work[b][i]
+            let pix = (item.pixel_y * w + item.pixel_x).to_u64()
+            let s = surfaces[pix]
+            let nu = std.simd.f32x4.to_array(s.normal_u)
+            let tv = std.simd.f32x4.to_array(s.tangent_v)
+            let pd = std.simd.f32x4.to_array(s.world_pos_depth)
+            let pos = pe_math.Vec3.new(pd[0u64], pd[1u64], pd[2u64])
+            let to_cam = eye.sub(pos)
+            let v_dir = if to_cam.length() > 1.0e-5f32 { to_cam.normalize() } else { pe_math.Vec3.unit_z() }
+            let inp = SubstrateEvalInput {
+                n: pe_math.Vec3.new(nu[0u64], nu[1u64], nu[2u64])
+                t: pe_math.Vec3.new(tv[0u64], tv[1u64], tv[2u64])
+                v: v_dir
+                l: light_dir
+                light_radiance: light_rad
+                ambient_radiance: amb_rad
+                uv: pe_math.Vec2.new(nu[3u64], tv[3u64])
+            }
+            let out = eval_substrate_material_cpu(mat_table.materials[item.material_slot.to_u64()], inp)
+            let o = pix * 4u64
+            hdr[o + 0u64] = out.radiance.x
+            hdr[o + 1u64] = out.radiance.y
+            hdr[o + 2u64] = out.radiance.z
+            hdr[o + 3u64] = 1.0f32
+        }
+    }
+
+    VisBinCpuResult { bin_counts, indirect_args, visible_pixels: visible, hdr_rgba: move hdr }
+}
+
+/// Synthetic multi-material visibility buffer scene fixture for CPU & real Metal GPU E2E testing.
+pub struct VisBinSyntheticScene {
+    pub width: u32
+    pub height: u32
+    pub cfg: VisBinConfigGpu
+    pub mat_table: SubstrateMaterialTable
+    pub vis_payload: Vec<u32>
+    pub vis_mat_slot: Vec<u32>
+    pub surfaces: Vec<VisBinSurfaceGpu>
+}
+
+/// Builds the canonical 5-material synthetic visibility buffer fixture:
+///   - Slot 0 (`SimpleOpaque`, bin 0): Simple diffuse matte ceramic
+///   - Slot 1 (`AnisoCoat`, bin 1): Clearcoat-over-anisotropic-gold vertical layer (Beer-Lambert + Fresnel)
+///   - Slot 2 (`ThinFilmFuzz`, bin 3): Belcour-Barla thin-film iridescence + velvet fuzz horizontal mix
+///   - Slot 3 (`Subsurface`, bin 2): Burley normalized diffusion SSS skin
+///   - Slot 4 (`EmissiveOnly`, bin 6): HDR neon emissive (6.5, 2.4, 0.9 nits)
+///   - Bins 4 (`MultiLayerComplex`) & 5 (`HairEye`): 0 visible pixels -> `dispatch_x == 0`!
+pub fn VisBinSyntheticScene.five_materials(width: u32, height: u32) -> VisBinSyntheticScene {
+    let w = if width >= 16u32 { width } else { 16u32 }
+    let h = if height >= 16u32 { height } else { 16u32 }
+    let table = SubstrateMaterialTable.with_capacity(8u64)
+
+    // Material 0: Simple diffuse -> SimpleOpaque (bin 0)
+    let g0 = SubstrateGraph.new()
+    let _ = g0.add_leaf(SlabParams.standard([0.72f32, 0.28f32, 0.18f32], [0.04f32, 0.04f32, 0.04f32], 0.65f32, 0.0f32, 0.0f32, true))
+    if SubstrateCompiler.compile(g0) is .Ok(c0) { let _ = table.set(0u32, c0) }
+
+    // Material 1: ClearCoat over anisotropic brushed gold VerticalLayer -> AnisoCoat (bin 1)
+    let g1 = SubstrateGraph.new()
+    let m1_bot = g1.add_leaf(SlabParams.standard([0.92f32, 0.72f32, 0.32f32], [0.92f32, 0.72f32, 0.32f32], 0.28f32, 0.75f32, 1.0f32, true))
+    let m1_top = g1.add_leaf(SlabParams.clear_coat(1.55f32, 0.06f32, [0.95f32, 0.88f32, 0.80f32], 1.0f32))
+    let _ = g1.add_vertical_layer(m1_top, m1_bot, 0.002f32, [0.015f32, 0.010f32, 0.006f32])
+    if SubstrateCompiler.compile(g1) is .Ok(c1) { let _ = table.set(1u32, c1) }
+
+    // Material 2: ThinFilm iridescence + Fuzz HorizontalMix -> ThinFilmFuzz (bin 3)
+    let g2 = SubstrateGraph.new()
+    let m2_a = g2.add_leaf(SlabParams.thin_film([0.60f32, 0.70f32, 0.85f32], [0.60f32, 0.70f32, 0.85f32], 1.65f32, 420.0f32, 0.18f32, 1.0f32, 0.8f32, 1.0f32))
+    let m2_b = g2.add_leaf(SlabParams.fuzz([0.85f32, 0.32f32, 0.62f32], 0.45f32, 1.0f32))
+    let _ = g2.add_horizontal_mix(m2_a, m2_b, 0.35f32)
+    if SubstrateCompiler.compile(g2) is .Ok(c2) { let _ = table.set(2u32, c2) }
+
+    // Material 3: Burley SSS skin -> Subsurface (bin 2)
+    let g3 = SubstrateGraph.new()
+    let _ = g3.add_leaf(SlabParams.subsurface([0.82f32, 0.56f32, 0.44f32], [0.008f32, 0.0028f32, 0.0012f32], 0.35f32, 0.42f32, 0.032f32))
+    if SubstrateCompiler.compile(g3) is .Ok(c3) { let _ = table.set(3u32, c3) }
+
+    // Material 4: HDR Emissive -> EmissiveOnly (bin 6)
+    let g4 = SubstrateGraph.new()
+    let _ = g4.add_leaf(SlabParams.emissive([6.5f32, 2.4f32, 0.9f32]))
+    if SubstrateCompiler.compile(g4) is .Ok(c4) { let _ = table.set(4u32, c4) }
+
+    let total = (w * h).to_u64()
+    let vis_payload = Vec.filled<u32>(total, 0u32)
+    let vis_mat_slot = Vec.filled<u32>(total, 0u32)
+    let surfaces = Vec.with_capacity<VisBinSurfaceGpu>(total)
+
+    let eye = pe_math.Vec3.new(0.0f32, 1.5f32, 4.0f32)
+    let light_dir = pe_math.Vec3.new(0.45f32, 0.78f32, 0.43f32).normalize()
+    let cfg = VisBinConfigGpu.make(w, h, 5u32, light_dir, pe_math.Vec3.new(1.0f32, 0.96f32, 0.90f32), 3.4f32, 0.22f32, eye)
+
+    for py in 0u32..h {
+        let fy = (py.to_f32() + 0.5f32) / h.to_f32()
+        for px in 0u32..w {
+            let fx = (px.to_f32() + 0.5f32) / w.to_f32()
+            let pix = (py * w + px).to_u64()
+
+            // Leave outer border (y < 2 or y >= h-2 or x < 2 or x >= w-2) as background (`payload == 0`)
+            let is_bg = px < 2u32 || px >= w - 2u32 || py < 2u32 || py >= h - 2u32
+            if !is_bg {
+                // Partition interior into 5 vertical bands with distinct non-multiple-of-64 pixel counts
+                let inner_w = w - 4u32
+                let ix = px - 2u32
+                let slot: u32 = if ix * 5u32 < inner_w {
+                    0u32
+                } else if ix * 5u32 < inner_w * 2u32 {
+                    1u32
+                } else if ix * 5u32 < inner_w * 3u32 {
+                    2u32
+                } else if ix * 5u32 < inner_w * 4u32 {
+                    3u32
+                } else {
+                    4u32
+                }
+                vis_payload[pix] = vis_pack_payload(slot, (px * 7u32 + py * 13u32) & 511u32)
+                vis_mat_slot[pix] = slot
+            }
+
+            // Smoothly varying curved surface normal + tangent + world pos to exercise grazing & head-on angles
+            let nx = (fx - 0.5f32) * 1.1f32
+            let ny = 0.25f32 + (0.5f32 - fy) * 0.7f32
+            let n = pe_math.Vec3.new(nx, ny, 0.85f32).normalize()
+            let t = pe_math.Vec3.new(0.85f32, 0.1f32, -nx).normalize()
+            let pos = pe_math.Vec3.new((fx - 0.5f32) * 2.5f32, (0.5f32 - fy) * 2.0f32, 0.0f32)
+            surfaces.push(VisBinSurfaceGpu.make(n, t, pos, pe_math.Vec2.new(fx, fy), 0.5f32 + 0.2f32 * fx))
+        }
+    }
+
+    VisBinSyntheticScene {
+        width: w, height: h, cfg, mat_table: move table
+        vis_payload: move vis_payload, vis_mat_slot: move vis_mat_slot, surfaces: move surfaces
+    }
+}

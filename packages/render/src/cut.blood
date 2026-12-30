@@ -452,6 +452,16 @@ pub struct Cuts {
     /// Kept for their memory
     some_records: Vec<CutRecord> = []
     some_blocks: Vec<CutBlock> = []
+    /// Per-group Nanite 2.0 area-preserving 4x4x4 micro-voxel foliage bricks (empty when unused).
+    foliage_groups: Vec<Vec<art.FoliageVoxelBrick>> = []
+    /// Live GPU `FoliageVoxelBuffer` (`count: u32, pad[3], items: [FoliageVoxelBrickGpu]`).
+    pub foliage_voxels: Option<pe_gpu_abi.Buffer> = .None
+    pub foliage_voxel_count: u32 = 0u32
+    /// Reused CPU staging bytes for packed foliage voxel uploads.
+    foliage_upload: Vec<u8> = []
+    foliage_mirror: SentMirror = SentMirror.new(1024u64)
+    /// Whether the active GPU device granted native `MultiDrawIndirect`.
+    pub has_mdi: bool = false
 }
 
 @derive(Copy)
@@ -555,6 +565,27 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
         let _ = rest_of.insert(group_key(groups[i].slot.to_u64(), groups[i].piece.to_u64()), rests.len())
         rests.push(CutRest { records: move records, bones: cut_joints(groups[i]) })
     }
+    let any_foliage = false
+    for i in 0u64..groups.len() {
+        if used[i] && !groups[i].foliage_voxels.is_empty() { any_foliage = true; break }
+    }
+    let foliage_groups: Vec<Vec<art.FoliageVoxelBrick>> = []
+    let foliage_voxels: Option<pe_gpu_abi.Buffer> = .None
+    if any_foliage {
+        for i in 0u64..groups.len() {
+            let copy_bricks = Vec.with_capacity<art.FoliageVoxelBrick>(groups[i].foliage_voxels.len())
+            for b in 0u64..groups[i].foliage_voxels.len() { copy_bricks.push(groups[i].foliage_voxels[b]) }
+            foliage_groups.push(move copy_bricks)
+        }
+        let max_bricks = 0u64
+        for j in jobs.rows { max_bricks += groups[j.index].foliage_voxels.len() }
+        let cap_bricks = std.num.max(max_bricks, 1u64)
+        let vox_bytes = 16u64 + cap_bricks * std.Pod.pod_size<FoliageVoxelBrickGpu>()
+        let vbuf = k.buffer(.Geometry, "nanite2 foliage voxels", vox_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+        let zero_hdr: [u8; 16] = [0u8; 16]
+        k.dev.queue_write_buffer(vbuf, 0u32, zero_hdr)?
+        foliage_voxels = .Some(vbuf)
+    }
     let made = Cuts {
         room, bounds: CutBounds { limits, binding: setup.binding, budget: setup.budget }, pages: move pages, draws_from: move draws_from
         nodes_end: nodes_count, committed: offsets.clone(), offsets: move offsets, committed_extent: extent.clone(), extent: move extent
@@ -577,8 +608,9 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
         ]
         sieve: CutSieve.new(mut k, kept.room)?, kept: move kept, clumps: move clumps
         elements: move flat.elements, floor_rows: move flat.floors
+        foliage_groups: move foliage_groups, foliage_voxels, has_mdi: k.dev.has_multi_draw_indirect()
     }
-    made.bytes = made.weigh()
+    made.bytes = made.weigh() + (if made.foliage_voxels is .Some(b) { b.size } else { 0u64 })
     .Some(move made)
 }
 
@@ -866,6 +898,41 @@ pub fn Cuts.prepare(mut c: Cuts, mut k: Keeper, jobs: CutJobs, pixels: f32, prog
     }
     if rows > 0u64 { c.placements_mirror.send(mut k.dev, c.placements, std.pod.vec_as_bytes<CutPlacement>(upload))? }
     c.upload = move upload
+    if c.foliage_voxels is .Some(vbuf) {
+        if !c.foliage_groups.is_empty() && vbuf.size >= 16u64 {
+            let cap_bricks = (vbuf.size - 16u64) / std.Pod.pod_size<FoliageVoxelBrickGpu>()
+            let bricks_gpu = Vec.new<FoliageVoxelBrickGpu>()
+            if programs_draw && !c.prototype {
+                for i in 0u64..rows {
+                    let job = jobs.rows[i]
+                    let .Some(inst) = job.instance else { continue }
+                    if job.index >= c.foliage_groups.len() { continue }
+                    let grp_bricks: view Vec<art.FoliageVoxelBrick> = c.foliage_groups[job.index]
+                    let flags = if job.foliage { VIS_FOLIAGE_DENSE_BIT } else { 0u32 }
+                    for b in 0u64..grp_bricks.len() {
+                        if bricks_gpu.len() >= cap_bricks { break }
+                        bricks_gpu.push(FoliageVoxelBrickGpu.from_art(grp_bricks[b], inst, i.to_u32(), flags))
+                    }
+                    if bricks_gpu.len() >= cap_bricks { break }
+                }
+            }
+            let raw = std.mem.take(mut c.foliage_upload)
+            raw.clear()
+            let cnt = bricks_gpu.len().to_u32()
+            // Exact `FoliageVoxelQueue` header matching `vis_raster.wgsl`: `(dispatch_x, dispatch_y, dispatch_z, count)`.
+            push_word(mut raw, std.num.min(cnt, VIS_RASTER_WORKGROUPS))
+            push_word(mut raw, if cnt > 0u32 { 1u32 } else { 0u32 })
+            push_word(mut raw, if cnt > 0u32 { 1u32 } else { 0u32 })
+            push_word(mut raw, cnt)
+            if cnt > 0u32 {
+                let body = std.pod.vec_as_bytes<FoliageVoxelBrickGpu>(bricks_gpu)
+                for bi in 0u64..body.len() { raw.push(body[bi]) }
+            }
+            c.foliage_mirror.send(mut k.dev, vbuf, raw.view_of())?
+            c.foliage_voxel_count = cnt
+            c.foliage_upload = move raw
+        }
+    }
     c.kept.follow(mut k.dev, c.addresses, c.offsets, c.reading.needed, c.reading.frame)?
     let places = c.places()
     let walk = std.mem.replace(mut c.walk, CutWalk {})
@@ -1119,16 +1186,46 @@ pub fn Cuts.draw(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_ab
     c.draw_with(mut e, instances, stride, style, c.latest())
 }
 
+/// Encodes `count` contiguous `DrawIndexedIndirect` entries starting at `offset_bytes` using
+/// native `OP_MULTI_DRAW_INDIRECT` when supported by the GPU device (or batched `count > 1`),
+/// falling back cleanly to individual `draw_indexed_indirect` calls otherwise.
+pub fn encode_cut_indirect_indexed(
+    mut e: pe_gpu_abi.CommandEncoder,
+    draws: pe_gpu_abi.Buffer,
+    offset_bytes: u32,
+    count: u32,
+    has_mdi: bool,
+) {
+    if count == 0u32 { return }
+    if has_mdi || count > 1u32 {
+        e.multi_draw_indexed_indirect(draws, offset_bytes, count)
+    } else {
+        e.draw_indexed_indirect(draws, offset_bytes)
+    }
+}
+
 /// Replay the instance selection with another topology, for example with
 /// the edge indices computed for the wireframe inspector.
+/// Contiguous draws sharing the same instance binding are coalesced into one `OP_MULTI_DRAW_INDIRECT`
+/// batch; single draws also emit `OP_MULTI_DRAW_INDIRECT` when the GPU device supports native MDI.
 fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) {
     let (indices, draws) = pair
     e.set_index_buffer(indices, .U32, 0u32, 0u32)
-    for i in 0u64..c.elements.len() {
-        let .Some(instance) = c.elements[i].instance else { continue }
-        if style is .Some(only) { if only != c.elements[i].style { continue } }
-        e.set_vertex_buffer(if c.prototype { 1u32 } else { 0u32 }, instances, stride * instance, stride)
-        e.draw_indexed_indirect(draws, (i * CUT_COMMAND).to_u32())
+    let slot = if c.prototype { 1u32 } else { 0u32 }
+    let i = 0u64
+    let n = c.elements.len()
+    while i < n {
+        let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
+        if style is .Some(only) { if only != c.elements[i].style { i += 1u64; continue } }
+        let start = i
+        i += 1u64
+        while i < n {
+            if c.elements[i].instance != .Some(instance) { break }
+            if style is .Some(only) { if only != c.elements[i].style { break } }
+            i += 1u64
+        }
+        e.set_vertex_buffer(slot, instances, stride * instance, stride)
+        encode_cut_indirect_indexed(mut e, draws, (start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
     }
 }
 
@@ -1146,11 +1243,19 @@ pub fn Cuts.draw_late(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_g
     e.set_index_buffer(c.compacted, .U32, 0u32, 0u32)
     // They stand behind the draws of the first run.
     let after = c.commands.size / 2u64
-    for i in 0u64..c.elements.len() {
-        let .Some(instance) = c.elements[i].instance else { continue }
-        if c.elements[i].style != style || c.elements[i].apex.is_empty() { continue }
+    let i = 0u64
+    let n = c.elements.len()
+    while i < n {
+        let .Some(instance) = c.elements[i].instance else { i += 1u64; continue }
+        if c.elements[i].style != style || c.elements[i].apex.is_empty() { i += 1u64; continue }
+        let start = i
+        i += 1u64
+        while i < n {
+            if c.elements[i].instance != .Some(instance) || c.elements[i].style != style || c.elements[i].apex.is_empty() { break }
+            i += 1u64
+        }
         e.set_vertex_buffer(0u32, instances, stride * instance, stride)
-        e.draw_indexed_indirect(c.commands, (after + i * CUT_COMMAND).to_u32())
+        encode_cut_indirect_indexed(mut e, c.commands, (after + start * CUT_COMMAND).to_u32(), (i - start).to_u32(), c.has_mdi)
     }
 }
 
@@ -1282,5 +1387,8 @@ pub fn Cuts.give_back(mut c: Cuts, mut k: Keeper) {
     c.casters = .None
     if c.clumps is .Some(own) { own.give_back(mut k) }
     c.clumps = .None
+    if c.foliage_voxels is .Some(vbuf) { k.release_buffer(.Geometry, vbuf) }
+    c.foliage_voxels = .None
+    c.foliage_voxel_count = 0u32
     c.sieve.give_back(mut k)
 }

@@ -206,6 +206,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             return std.json.Value.encode(state.game.assembly_query(method, args, physics))
         }
         if method == "wreckClock" { return std.json.Value.encode(state.game.wrecks.clock.report(_at.tick)) }
+        if is_runtime_slice_query(method) {
+            return std.json.Value.encode(state.game.runtime_slice_query(method, args))
+        }
         match wreck_query(state.game.wrecks, state.game.models, method, args, poses) {
             .Some(answer) => std.json.Value.encode(answer)
             .None => fail pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: method.clone() }
@@ -217,11 +220,22 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         mut physics: world.Physics, mut poses: world.Poses,
     ) -> str fails { pe_plugin.PluginError } {
         let args = read_args(args_json)?
+        if is_runtime_slice_command(method) {
+            let sliced = state.game.runtime_slice_command(method, args, poses, at.tick) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+            return std.json.Value.encode(sliced)
+        }
         if assembly_command(mut state.game.collections, method, args, at.tick, physics) is .Some(response) {
             return std.json.Value.encode(response)
         }
         let answer = match wreck_command(mut state.game.wrecks, state.game.models, method, args, mut physics, poses, terrain, at.tick) {
-            .Ok(.Some(given)) => std.json.Value.encode(given)
+            .Ok(.Some(given)) => {
+                if method == "strike" && jget_bool(given, "accepted") == .Some(true) {
+                    state.game.maybe_auto_slice_on_strike(args, poses, at.tick)
+                }
+                std.json.Value.encode(given)
+            }
             .Ok(.None) => fail pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: method.clone() }
             .Err(why) => fail pe_plugin.PluginError.InvalidCommand { reason: why }
         }

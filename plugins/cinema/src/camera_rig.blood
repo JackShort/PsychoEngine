@@ -1152,6 +1152,19 @@ pub fn CameraRig.evaluate_step(
     dt_sec: f64,
     override_target: Option<pe_math.DVec3>,
 ) -> CameraRigSample {
+    rig.evaluate_step_with_focus(dt_sec, override_target, .None, .None)
+}
+
+/// Steps the entire procedural cinema camera rig by `dt_sec` with optional explicit
+/// focus distance override or world-space focus target (e.g., `shot.focusOn`).
+@deterministic
+pub fn CameraRig.evaluate_step_with_focus(
+    mut rig: CameraRig,
+    dt_sec: f64,
+    override_target: Option<pe_math.DVec3>,
+    override_focus_distance: Option<f64>,
+    override_focus_point: Option<pe_math.DVec3>,
+) -> CameraRigSample {
     let dt = pe_math.f64_max(dt_sec, 0.0)
     rig.rail_elapsed_sec += dt
 
@@ -1192,7 +1205,7 @@ pub fn CameraRig.evaluate_step(
         .Some(p) => .Some(p)
         .None => rig.look_target
     }
-    let focus_dist = rig.focus_puller.target_distance_m
+    let aim_dist = rig.focus_puller.target_distance_m
     let target_pt = eye.add(fwd.scale(5.0))
     if active_target is .Some(tp) {
         target_pt = tp
@@ -1200,7 +1213,14 @@ pub fn CameraRig.evaluate_step(
         let d = to_t.length()
         if d > 1e-6 {
             fwd = to_t.scale(1.0 / d)
-            focus_dist = d
+            aim_dist = d
+        }
+    }
+    let focus_dist = match override_focus_distance {
+        .Some(fd) => fd
+        .None => match override_focus_point {
+            .Some(fp) => pe_math.f64_max(fp.sub(eye).dot(fwd), rig.focus_puller.min_focus_m)
+            .None => aim_dist
         }
     }
 
@@ -1219,7 +1239,7 @@ pub fn CameraRig.evaluate_step(
         .add(up_final.scale(sh.translation.y))
         .add(fwd_shaken.scale(sh.translation.z))
     let rot_final = dquat_from_dmat3(pe_math.DMat3.from_cols(right_final, up_final, fwd_shaken.neg())).normalize()
-    let target_final = eye_final.add(fwd_shaken.scale(pe_math.f64_max(focus_dist, 1.0)))
+    let target_final = eye_final.add(fwd_shaken.scale(pe_math.f64_max(aim_dist, 1.0)))
 
     CameraRigSample {
         eye: eye_final
@@ -1248,4 +1268,1028 @@ pub fn CameraRigSample.to_dof_lens(s: CameraRigSample, f_stop: f64, height_px: u
         planes,
         coc_limit_px,
     )
+}
+
+// ============================================================================
+// 6. Declarative Shot Camera Rig Schema (`ShotRigSpec`) & Per-Frame Evaluation
+// ============================================================================
+
+pub fn DollyRailMode.name(m: DollyRailMode) -> str {
+    match m {
+        .CatmullRom => "catmullRom"
+        .CubicBezier => "cubicBezier"
+    }
+}
+
+pub fn DollyRailMode.from_str(s: str) -> DollyRailMode fails { CinemaError } {
+    if s == "catmullRom" || s == "catmull_rom" || s == "catmull" { return .CatmullRom }
+    if s == "cubicBezier" || s == "cubic_bezier" || s == "bezier" { return .CubicBezier }
+    fail cin_err("unknown dolly rail mode '${s}'; use catmullRom or cubicBezier")
+}
+
+pub fn RailSpeedCurve.name(c: RailSpeedCurve) -> str {
+    match c {
+        .Linear => "linear"
+        .SmoothStep => "smoothStep"
+        .SmootherStep => "smootherStep"
+        .Keyframed => "keyframed"
+    }
+}
+
+pub fn RailSpeedCurve.from_str(s: str) -> RailSpeedCurve fails { CinemaError } {
+    if s == "linear" { return .Linear }
+    if s == "smoothStep" || s == "smoothstep" || s == "smooth_step" { return .SmoothStep }
+    if s == "smootherStep" || s == "smootherstep" || s == "smoother_step" { return .SmootherStep }
+    if s == "keyframed" { return .Keyframed }
+    fail cin_err("unknown dolly speedCurve '${s}'; use linear, smoothStep, smootherStep or keyframed")
+}
+
+/// Declarative cinema shot camera rig kind (1 B Copy).
+@derive(Copy, Eq, Show)
+pub enum ShotRigKind {
+    Custom
+    Dolly
+    Crane
+    DollyCrane
+    Handheld
+    Static
+}
+
+pub fn ShotRigKind.name(k: ShotRigKind) -> str {
+    match k {
+        .Custom => "custom"
+        .Dolly => "dolly"
+        .Crane => "crane"
+        .DollyCrane => "dollyCrane"
+        .Handheld => "handheld"
+        .Static => "static"
+    }
+}
+
+pub fn ShotRigKind.from_str(s: str) -> ShotRigKind fails { CinemaError } {
+    if s == "custom" || s == "composed" { return .Custom }
+    if s == "dolly" || s == "dollyRail" || s == "dolly_rail" || s == "rail" { return .Dolly }
+    if s == "crane" || s == "jib" || s == "craneRig" || s == "crane_rig" { return .Crane }
+    if s == "dollyCrane" || s == "dolly_crane" || s == "technocrane" { return .DollyCrane }
+    if s == "handheld" || s == "trauma" || s == "shake" { return .Handheld }
+    if s == "static" || s == "tripod" { return .Static }
+    fail cin_err("unknown camera rig kind '${s}'; use custom, dolly, crane, dollyCrane, handheld or static")
+}
+
+/// Declarative dolly rail waypoint (non-Copy).
+@derive(Eq, Show)
+pub struct ShotRailWaypointSpec {
+    pub position: [f64; 3]
+    pub bank_rad: f64
+    pub speed_weight: f64
+    pub in_handle: Option<[f64; 3]>
+    pub out_handle: Option<[f64; 3]>
+}
+
+pub fn ShotRailWaypointSpec.clone_wp(w: ShotRailWaypointSpec) -> ShotRailWaypointSpec {
+    ShotRailWaypointSpec {
+        position: w.position, bank_rad: w.bank_rad, speed_weight: w.speed_weight,
+        in_handle: w.in_handle, out_handle: w.out_handle,
+    }
+}
+
+pub fn ShotRailWaypointSpec.from_json(v: std.json.Value) -> ShotRailWaypointSpec fails { CinemaError } {
+    if v is .List { items } {
+        if items.len() != 3u64 { fail cin_err("rig.rail waypoint shorthand must be [x,y,z]") }
+        let p: [f64; 3] = [
+            items[0u64].as_f64().unwrap_or(std.f64.NAN),
+            items[1u64].as_f64().unwrap_or(std.f64.NAN),
+            items[2u64].as_f64().unwrap_or(std.f64.NAN),
+        ]
+        return ShotRailWaypointSpec { position: p, bank_rad: 0.0, speed_weight: 1.0, in_handle: .None, out_handle: .None }
+    }
+    check_unknown_fields(v, ["position", "bankRad", "bankDeg", "speedWeight", "inHandle", "outHandle"], "rig.rail.waypoint")?
+    if !jhas(v, "position") { fail cin_err("rig.rail waypoint missing position") }
+    let position = jread_vec3_f64(v, "position", [0.0, 0.0, 0.0], "rig.rail.waypoint")?
+    let bank_rad = if jhas(v, "bankRad") {
+        jread_f64(v, "bankRad", 0.0, "rig.rail.waypoint")?
+    } else if jhas(v, "bankDeg") {
+        f64_to_radians(jread_f64(v, "bankDeg", 0.0, "rig.rail.waypoint")?)
+    } else { 0.0 }
+    let speed_weight = jread_f64(v, "speedWeight", 1.0, "rig.rail.waypoint")?
+    let in_handle: Option<[f64; 3]> = if jhas(v, "inHandle") && !(jget(v, "inHandle") is .Some(.Null)) {
+        .Some(jread_vec3_f64(v, "inHandle", position, "rig.rail.waypoint")?)
+    } else { .None }
+    let out_handle: Option<[f64; 3]> = if jhas(v, "outHandle") && !(jget(v, "outHandle") is .Some(.Null)) {
+        .Some(jread_vec3_f64(v, "outHandle", position, "rig.rail.waypoint")?)
+    } else { .None }
+    ShotRailWaypointSpec { position, bank_rad, speed_weight, in_handle, out_handle }
+}
+
+pub fn ShotRailWaypointSpec.to_json(w: ShotRailWaypointSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("position", jvec3_f64(w.position))
+    if w.bank_rad != 0.0 { o.put("bankRad", jf64(w.bank_rad)) }
+    if w.speed_weight != 1.0 { o.put("speedWeight", jf64(w.speed_weight)) }
+    if w.in_handle is .Some(h) { o.put("inHandle", jvec3_f64(h)) }
+    if w.out_handle is .Some(h) { o.put("outHandle", jvec3_f64(h)) }
+    o.build()
+}
+
+/// Declarative Dolly Rail specification inside a shot `"rig"`.
+@derive(Eq, Show)
+pub struct ShotDollyRailSpec {
+    pub mode: DollyRailMode
+    pub closed: bool
+    pub catmull_alpha: f64
+    pub auto_bank_factor: f64
+    pub nominal_speed_mps: f64
+    pub speed_curve: RailSpeedCurve
+    pub duration_sec: Option<f64>
+    pub waypoints: Vec<ShotRailWaypointSpec>
+    pub speed_keys: Vec<RailSpeedKey>
+}
+
+pub fn ShotDollyRailSpec.clone_spec(r: ShotDollyRailSpec) -> ShotDollyRailSpec {
+    let wps = Vec.with_capacity<ShotRailWaypointSpec>(r.waypoints.len())
+    for i in 0u64..r.waypoints.len() { wps.push(r.waypoints[i].clone_wp()) }
+    let sks = Vec.with_capacity<RailSpeedKey>(r.speed_keys.len())
+    for i in 0u64..r.speed_keys.len() { sks.push(r.speed_keys[i]) }
+    ShotDollyRailSpec {
+        mode: r.mode, closed: r.closed, catmull_alpha: r.catmull_alpha,
+        auto_bank_factor: r.auto_bank_factor, nominal_speed_mps: r.nominal_speed_mps,
+        speed_curve: r.speed_curve, duration_sec: r.duration_sec,
+        waypoints: move wps, speed_keys: move sks,
+    }
+}
+
+pub fn ShotDollyRailSpec.from_json(v: std.json.Value) -> ShotDollyRailSpec fails { CinemaError } {
+    check_unknown_fields(v, [
+        "mode", "closed", "catmullAlpha", "autoBankFactor", "nominalSpeedMps",
+        "speedCurve", "durationSec", "waypoints", "speedKeys",
+    ], "rig.rail")?
+    let mode = DollyRailMode.from_str(jread_str(v, "mode", "catmullRom", "rig.rail")?)?
+    let closed = jread_bool(v, "closed", false, "rig.rail")?
+    let catmull_alpha = jread_f64(v, "catmullAlpha", 0.5, "rig.rail")?
+    let auto_bank_factor = jread_f64(v, "autoBankFactor", 0.35, "rig.rail")?
+    let nominal_speed_mps = jread_f64(v, "nominalSpeedMps", 4.0, "rig.rail")?
+    let speed_curve = RailSpeedCurve.from_str(jread_str(v, "speedCurve", "smootherStep", "rig.rail")?)?
+    let duration_sec = jread_opt_f64(v, "durationSec", "rig.rail")?
+    let waypoints = Vec.new<ShotRailWaypointSpec>()
+    let .Some(wpv) = jget(v, "waypoints") else { fail cin_err("rig.rail missing waypoints") }
+    match wpv {
+        .List { items } => {
+            for i in 0u64..items.len() { waypoints.push(ShotRailWaypointSpec.from_json(items[i])?) }
+        }
+        _ => fail cin_err("rig.rail.waypoints must be an array")
+    }
+    let speed_keys = Vec.new<RailSpeedKey>()
+    if jget(v, "speedKeys") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["t", "speed"], "rig.rail.speedKey")?
+            speed_keys.push(RailSpeedKey {
+                t: jread_f64(it, "t", 0.0, "rig.rail.speedKey")?
+                speed: jread_f64(it, "speed", 1.0, "rig.rail.speedKey")?
+            })
+        }
+    }
+    ShotDollyRailSpec {
+        mode, closed, catmull_alpha, auto_bank_factor, nominal_speed_mps,
+        speed_curve, duration_sec, waypoints: move waypoints, speed_keys: move speed_keys,
+    }
+}
+
+pub fn ShotDollyRailSpec.to_json(r: ShotDollyRailSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("mode", jstr(r.mode.name()))
+    o.put("closed", jbool(r.closed))
+    o.put("catmullAlpha", jf64(r.catmull_alpha))
+    o.put("autoBankFactor", jf64(r.auto_bank_factor))
+    o.put("nominalSpeedMps", jf64(r.nominal_speed_mps))
+    o.put("speedCurve", jstr(r.speed_curve.name()))
+    if r.duration_sec is .Some(d) { o.put("durationSec", jf64(d)) }
+    let wps = Vec.with_capacity<std.json.Value>(r.waypoints.len())
+    for i in 0u64..r.waypoints.len() { wps.push(r.waypoints[i].to_json()) }
+    o.put("waypoints", jlist(move wps))
+    if !r.speed_keys.is_empty() {
+        let sks = Vec.with_capacity<std.json.Value>(r.speed_keys.len())
+        for i in 0u64..r.speed_keys.len() {
+            let ko = JObj.new()
+            ko.put("t", jf64(r.speed_keys[i].t))
+            ko.put("speed", jf64(r.speed_keys[i].speed))
+            sks.push(ko.build())
+        }
+        o.put("speedKeys", jlist(move sks))
+    }
+    o.build()
+}
+
+pub fn ShotDollyRailSpec.validate(r: ShotDollyRailSpec) fails { CinemaError } {
+    if r.waypoints.len() < 2u64 { fail cin_err("rig.rail requires at least 2 waypoints") }
+    if !std.f64.is_finite(r.catmull_alpha) || r.catmull_alpha < 0.0 || r.catmull_alpha > 1.0 {
+        fail cin_err("rig.rail.catmullAlpha must be in [0, 1]")
+    }
+    if !std.f64.is_finite(r.auto_bank_factor) || r.auto_bank_factor < 0.0 || r.auto_bank_factor > 4.0 {
+        fail cin_err("rig.rail.autoBankFactor must be in [0, 4]")
+    }
+    if !std.f64.is_finite(r.nominal_speed_mps) || r.nominal_speed_mps <= 0.0 || r.nominal_speed_mps > 1000.0 {
+        fail cin_err("rig.rail.nominalSpeedMps must be in (0, 1000]")
+    }
+    if r.duration_sec is .Some(d) {
+        if !std.f64.is_finite(d) || d <= 0.0 { fail cin_err("rig.rail.durationSec must be positive") }
+    }
+    for i in 0u64..r.waypoints.len() {
+        let w = r.waypoints[i]
+        if !pe_math.DVec3.from_array(w.position).is_finite()
+            || !std.f64.is_finite(w.bank_rad)
+            || !std.f64.is_finite(w.speed_weight) || w.speed_weight <= 0.0 {
+            fail cin_err("rig.rail waypoint ${i} has non-finite position/bank or non-positive speedWeight")
+        }
+        if w.in_handle is .Some(h) {
+            if !pe_math.DVec3.from_array(h).is_finite() { fail cin_err("rig.rail waypoint ${i} has non-finite inHandle") }
+        }
+        if w.out_handle is .Some(h) {
+            if !pe_math.DVec3.from_array(h).is_finite() { fail cin_err("rig.rail waypoint ${i} has non-finite outHandle") }
+        }
+    }
+}
+
+/// Declarative Jib/Crane Arm specification inside a shot `"rig"`.
+@derive(Eq, Show)
+pub struct ShotCraneRigSpec {
+    pub pivot_offset: [f64; 3]
+    pub arm_length_m: f64
+    pub boom_yaw_rad: f64
+    pub boom_pitch_rad: f64
+    pub end_boom_yaw_rad: Option<f64>
+    pub end_boom_pitch_rad: Option<f64>
+    pub end_arm_length_m: Option<f64>
+    pub head_pan_rad: f64
+    pub head_tilt_rad: f64
+    pub head_roll_rad: f64
+    pub stabilize_head: bool
+    pub ik_tip: Option<[f64; 3]>
+    pub limits: CraneLimits
+}
+
+pub fn ShotCraneRigSpec.clone_spec(c: ShotCraneRigSpec) -> ShotCraneRigSpec {
+    ShotCraneRigSpec {
+        pivot_offset: c.pivot_offset, arm_length_m: c.arm_length_m,
+        boom_yaw_rad: c.boom_yaw_rad, boom_pitch_rad: c.boom_pitch_rad,
+        end_boom_yaw_rad: c.end_boom_yaw_rad, end_boom_pitch_rad: c.end_boom_pitch_rad,
+        end_arm_length_m: c.end_arm_length_m,
+        head_pan_rad: c.head_pan_rad, head_tilt_rad: c.head_tilt_rad, head_roll_rad: c.head_roll_rad,
+        stabilize_head: c.stabilize_head, ik_tip: c.ik_tip, limits: c.limits,
+    }
+}
+
+priv fn read_angle_rad(v: std.json.Value, rad_key: str, deg_key: str, def_rad: f64, path: str) -> f64 fails { CinemaError } {
+    if jhas(v, rad_key) { return jread_f64(v, rad_key, def_rad, path)? }
+    if jhas(v, deg_key) { return f64_to_radians(jread_f64(v, deg_key, 0.0, path)?) }
+    def_rad
+}
+
+priv fn read_opt_angle_rad(v: std.json.Value, rad_key: str, deg_key: str, path: str) -> Option<f64> fails { CinemaError } {
+    if jhas(v, rad_key) && !(jget(v, rad_key) is .Some(.Null)) {
+        return .Some(jread_f64(v, rad_key, 0.0, path)?)
+    }
+    if jhas(v, deg_key) && !(jget(v, deg_key) is .Some(.Null)) {
+        return .Some(f64_to_radians(jread_f64(v, deg_key, 0.0, path)?))
+    }
+    .None
+}
+
+pub fn ShotCraneRigSpec.from_json(v: std.json.Value) -> ShotCraneRigSpec fails { CinemaError } {
+    check_unknown_fields(v, [
+        "pivotOffset", "pedestalHeight", "armLengthM", "armLength",
+        "boomYawRad", "boomYawDeg", "boomPitchRad", "boomPitchDeg",
+        "endBoomYawRad", "endBoomYawDeg", "endBoomPitchRad", "endBoomPitchDeg",
+        "endArmLengthM", "endArmLength",
+        "headPanRad", "headPanDeg", "headTiltRad", "headTiltDeg", "headRollRad", "headRollDeg",
+        "stabilizeHead", "ikTip", "limits",
+    ], "rig.crane")?
+    let pivot_offset: [f64; 3] = if jhas(v, "pivotOffset") {
+        jread_vec3_f64(v, "pivotOffset", [0.0, 1.5, 0.0], "rig.crane")?
+    } else {
+        [0.0, jread_f64(v, "pedestalHeight", 1.5, "rig.crane")?, 0.0]
+    }
+    let arm_length_m = if jhas(v, "armLengthM") {
+        jread_f64(v, "armLengthM", 4.0, "rig.crane")?
+    } else {
+        jread_f64(v, "armLength", 4.0, "rig.crane")?
+    }
+    let end_arm_length_m = if jhas(v, "endArmLengthM") {
+        jread_opt_f64(v, "endArmLengthM", "rig.crane")?
+    } else {
+        jread_opt_f64(v, "endArmLength", "rig.crane")?
+    }
+    let lim = CraneLimits.default()
+    if jget(v, "limits") is .Some(lv) && !lv.is_null() {
+        check_unknown_fields(lv, ["minPitchDeg", "maxPitchDeg", "minPitchRad", "maxPitchRad", "minArmLengthM", "maxArmLengthM"], "rig.crane.limits")?
+        lim.min_pitch_rad = read_angle_rad(lv, "minPitchRad", "minPitchDeg", lim.min_pitch_rad, "rig.crane.limits")?
+        lim.max_pitch_rad = read_angle_rad(lv, "maxPitchRad", "maxPitchDeg", lim.max_pitch_rad, "rig.crane.limits")?
+        lim.min_arm_length_m = jread_f64(lv, "minArmLengthM", lim.min_arm_length_m, "rig.crane.limits")?
+        lim.max_arm_length_m = jread_f64(lv, "maxArmLengthM", lim.max_arm_length_m, "rig.crane.limits")?
+    }
+    let ik_tip: Option<[f64; 3]> = if jhas(v, "ikTip") && !(jget(v, "ikTip") is .Some(.Null)) {
+        .Some(jread_vec3_f64(v, "ikTip", [0.0, 2.0, -4.0], "rig.crane")?)
+    } else { .None }
+    ShotCraneRigSpec {
+        pivot_offset
+        arm_length_m
+        boom_yaw_rad: read_angle_rad(v, "boomYawRad", "boomYawDeg", 0.0, "rig.crane")?
+        boom_pitch_rad: read_angle_rad(v, "boomPitchRad", "boomPitchDeg", 0.0, "rig.crane")?
+        end_boom_yaw_rad: read_opt_angle_rad(v, "endBoomYawRad", "endBoomYawDeg", "rig.crane")?
+        end_boom_pitch_rad: read_opt_angle_rad(v, "endBoomPitchRad", "endBoomPitchDeg", "rig.crane")?
+        end_arm_length_m
+        head_pan_rad: read_angle_rad(v, "headPanRad", "headPanDeg", 0.0, "rig.crane")?
+        head_tilt_rad: read_angle_rad(v, "headTiltRad", "headTiltDeg", 0.0, "rig.crane")?
+        head_roll_rad: read_angle_rad(v, "headRollRad", "headRollDeg", 0.0, "rig.crane")?
+        stabilize_head: jread_bool(v, "stabilizeHead", true, "rig.crane")?
+        ik_tip
+        limits: lim
+    }
+}
+
+pub fn ShotCraneRigSpec.to_json(c: ShotCraneRigSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("pivotOffset", jvec3_f64(c.pivot_offset))
+    o.put("armLengthM", jf64(c.arm_length_m))
+    o.put("boomYawRad", jf64(c.boom_yaw_rad))
+    o.put("boomPitchRad", jf64(c.boom_pitch_rad))
+    if c.end_boom_yaw_rad is .Some(x) { o.put("endBoomYawRad", jf64(x)) }
+    if c.end_boom_pitch_rad is .Some(x) { o.put("endBoomPitchRad", jf64(x)) }
+    if c.end_arm_length_m is .Some(x) { o.put("endArmLengthM", jf64(x)) }
+    o.put("headPanRad", jf64(c.head_pan_rad))
+    o.put("headTiltRad", jf64(c.head_tilt_rad))
+    o.put("headRollRad", jf64(c.head_roll_rad))
+    o.put("stabilizeHead", jbool(c.stabilize_head))
+    if c.ik_tip is .Some(p) { o.put("ikTip", jvec3_f64(p)) }
+    let lo = JObj.new()
+    lo.put("minPitchRad", jf64(c.limits.min_pitch_rad))
+    lo.put("maxPitchRad", jf64(c.limits.max_pitch_rad))
+    lo.put("minArmLengthM", jf64(c.limits.min_arm_length_m))
+    lo.put("maxArmLengthM", jf64(c.limits.max_arm_length_m))
+    o.put("limits", lo.build())
+    o.build()
+}
+
+pub fn ShotCraneRigSpec.validate(c: ShotCraneRigSpec) fails { CinemaError } {
+    if !pe_math.DVec3.from_array(c.pivot_offset).is_finite() {
+        fail cin_err("rig.crane.pivotOffset must be finite")
+    }
+    if !std.f64.is_finite(c.arm_length_m) || c.arm_length_m <= 0.0 || c.limits.min_arm_length_m <= 0.0 || c.limits.max_arm_length_m < c.limits.min_arm_length_m {
+        fail cin_err("rig.crane arm length and limits must be positive and ordered")
+    }
+    if !std.f64.is_finite(c.boom_yaw_rad) || !std.f64.is_finite(c.boom_pitch_rad)
+        || !std.f64.is_finite(c.head_pan_rad) || !std.f64.is_finite(c.head_tilt_rad) || !std.f64.is_finite(c.head_roll_rad) {
+        fail cin_err("rig.crane angles must be finite")
+    }
+    if c.ik_tip is .Some(t) {
+        if !pe_math.DVec3.from_array(t).is_finite() { fail cin_err("rig.crane.ikTip must be finite") }
+    }
+}
+
+/// Declarative Spring-Damper FocusPuller specification inside a shot `"rig"`.
+@derive(Eq, Show)
+pub struct ShotFocusPullerSpec {
+    pub enabled: bool
+    pub initial_focus_m: f64
+    pub target_distance_m: Option<f64>
+    pub stiffness_omega: f64
+    pub damping_ratio: f64
+    pub max_pull_speed_mps: f64
+    pub min_focus_m: f64
+    pub max_focus_m: f64
+    pub focal_mm: Option<f64>
+    pub f_stop: Option<f64>
+    pub sensor_preset: Option<str>
+    pub breathing_strength: f64
+    pub apply_breathing_to_fov: bool
+}
+
+pub fn ShotFocusPullerSpec.clone_spec(f: ShotFocusPullerSpec) -> ShotFocusPullerSpec {
+    ShotFocusPullerSpec {
+        enabled: f.enabled, initial_focus_m: f.initial_focus_m, target_distance_m: f.target_distance_m,
+        stiffness_omega: f.stiffness_omega, damping_ratio: f.damping_ratio,
+        max_pull_speed_mps: f.max_pull_speed_mps, min_focus_m: f.min_focus_m, max_focus_m: f.max_focus_m,
+        focal_mm: f.focal_mm, f_stop: f.f_stop,
+        sensor_preset: match f.sensor_preset { .Some(s) => .Some(s.clone()), .None => .None },
+        breathing_strength: f.breathing_strength, apply_breathing_to_fov: f.apply_breathing_to_fov,
+    }
+}
+
+pub fn ShotFocusPullerSpec.from_json(v: std.json.Value) -> ShotFocusPullerSpec fails { CinemaError } {
+    check_unknown_fields(v, [
+        "enabled", "initialFocusM", "initialFocus", "targetDistanceM", "targetDistance",
+        "stiffnessOmega", "stiffness", "dampingRatio", "damping", "maxPullSpeedMps",
+        "minFocusM", "maxFocusM", "focalMm", "fStop", "aperture", "sensorPreset",
+        "breathingStrength", "applyBreathingToFov",
+    ], "rig.focusPuller")?
+    let initial_focus_m = if jhas(v, "initialFocusM") {
+        jread_f64(v, "initialFocusM", 5.0, "rig.focusPuller")?
+    } else {
+        jread_f64(v, "initialFocus", 5.0, "rig.focusPuller")?
+    }
+    let target_distance_m = if jhas(v, "targetDistanceM") {
+        jread_opt_f64(v, "targetDistanceM", "rig.focusPuller")?
+    } else {
+        jread_opt_f64(v, "targetDistance", "rig.focusPuller")?
+    }
+    let stiffness_omega = if jhas(v, "stiffnessOmega") {
+        jread_f64(v, "stiffnessOmega", 10.0, "rig.focusPuller")?
+    } else {
+        jread_f64(v, "stiffness", 10.0, "rig.focusPuller")?
+    }
+    let damping_ratio = if jhas(v, "dampingRatio") {
+        jread_f64(v, "dampingRatio", 1.0, "rig.focusPuller")?
+    } else {
+        jread_f64(v, "damping", 1.0, "rig.focusPuller")?
+    }
+    let f_stop = if jhas(v, "fStop") {
+        jread_opt_f64(v, "fStop", "rig.focusPuller")?
+    } else {
+        jread_opt_f64(v, "aperture", "rig.focusPuller")?
+    }
+    ShotFocusPullerSpec {
+        enabled: jread_bool(v, "enabled", true, "rig.focusPuller")?
+        initial_focus_m
+        target_distance_m
+        stiffness_omega
+        damping_ratio
+        max_pull_speed_mps: jread_f64(v, "maxPullSpeedMps", 25.0, "rig.focusPuller")?
+        min_focus_m: jread_f64(v, "minFocusM", 0.25, "rig.focusPuller")?
+        max_focus_m: jread_f64(v, "maxFocusM", 1000.0, "rig.focusPuller")?
+        focal_mm: jread_opt_f64(v, "focalMm", "rig.focusPuller")?
+        f_stop
+        sensor_preset: jread_opt_str(v, "sensorPreset", "rig.focusPuller")?
+        breathing_strength: jread_f64(v, "breathingStrength", 0.08, "rig.focusPuller")?
+        apply_breathing_to_fov: jread_bool(v, "applyBreathingToFov", true, "rig.focusPuller")?
+    }
+}
+
+pub fn ShotFocusPullerSpec.to_json(f: ShotFocusPullerSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(f.enabled))
+    o.put("initialFocusM", jf64(f.initial_focus_m))
+    if f.target_distance_m is .Some(d) { o.put("targetDistanceM", jf64(d)) }
+    o.put("stiffnessOmega", jf64(f.stiffness_omega))
+    o.put("dampingRatio", jf64(f.damping_ratio))
+    o.put("maxPullSpeedMps", jf64(f.max_pull_speed_mps))
+    o.put("minFocusM", jf64(f.min_focus_m))
+    o.put("maxFocusM", jf64(f.max_focus_m))
+    if f.focal_mm is .Some(fl) { o.put("focalMm", jf64(fl)) }
+    if f.f_stop is .Some(fs) { o.put("fStop", jf64(fs)) }
+    if f.sensor_preset is .Some(sp) { o.put("sensorPreset", jstr(sp)) }
+    o.put("breathingStrength", jf64(f.breathing_strength))
+    o.put("applyBreathingToFov", jbool(f.apply_breathing_to_fov))
+    o.build()
+}
+
+pub fn ShotFocusPullerSpec.validate(f: ShotFocusPullerSpec) fails { CinemaError } {
+    if !std.f64.is_finite(f.initial_focus_m) || f.initial_focus_m < 0.05 || f.initial_focus_m > 10000.0 {
+        fail cin_err("rig.focusPuller.initialFocusM must be in [0.05, 10000]")
+    }
+    if !std.f64.is_finite(f.min_focus_m) || !std.f64.is_finite(f.max_focus_m) || f.min_focus_m < 0.05 || f.max_focus_m <= f.min_focus_m {
+        fail cin_err("rig.focusPuller requires 0.05 <= minFocusM < maxFocusM")
+    }
+    if !std.f64.is_finite(f.stiffness_omega) || f.stiffness_omega < 0.1 || !std.f64.is_finite(f.damping_ratio) || f.damping_ratio < 0.1 {
+        fail cin_err("rig.focusPuller stiffnessOmega and dampingRatio must be >= 0.1")
+    }
+    if !std.f64.is_finite(f.breathing_strength) || f.breathing_strength < 0.0 || f.breathing_strength > 0.5 {
+        fail cin_err("rig.focusPuller.breathingStrength must be in [0, 0.5]")
+    }
+    if f.sensor_preset is .Some(sp) {
+        if sp != "fullFrame" && sp != "super35" {
+            fail cin_err("rig.focusPuller.sensorPreset must be fullFrame or super35")
+        }
+    }
+}
+
+/// Deterministic trauma impulse injected at an authored shot frame (16 B Copy).
+@derive(Copy, Eq, Show)
+pub struct ShotTraumaImpulse {
+    pub frame: u32
+    pub amount: f64
+}
+
+/// Declarative Perlin-Trauma camera shake specification inside a shot `"rig"`.
+@derive(Eq, Show)
+pub struct ShotTraumaShakeSpec {
+    pub preset: Option<str>
+    pub seed: Option<u32>
+    pub initial_trauma: f64
+    pub decay_rate_per_sec: Option<f64>
+    pub trauma_power: Option<f64>
+    pub perlin_frequency_hz: Option<f64>
+    pub cadence_hz: Option<f64>
+    pub max_pitch_rad: Option<f64>
+    pub max_yaw_rad: Option<f64>
+    pub max_roll_rad: Option<f64>
+    pub max_translation_m: Option<[f64; 3]>
+    pub impulses: Vec<ShotTraumaImpulse>
+}
+
+pub fn ShotTraumaShakeSpec.clone_spec(t: ShotTraumaShakeSpec) -> ShotTraumaShakeSpec {
+    let imps = Vec.with_capacity<ShotTraumaImpulse>(t.impulses.len())
+    for i in 0u64..t.impulses.len() { imps.push(t.impulses[i]) }
+    ShotTraumaShakeSpec {
+        preset: match t.preset { .Some(s) => .Some(s.clone()), .None => .None },
+        seed: t.seed, initial_trauma: t.initial_trauma,
+        decay_rate_per_sec: t.decay_rate_per_sec, trauma_power: t.trauma_power,
+        perlin_frequency_hz: t.perlin_frequency_hz, cadence_hz: t.cadence_hz,
+        max_pitch_rad: t.max_pitch_rad, max_yaw_rad: t.max_yaw_rad, max_roll_rad: t.max_roll_rad,
+        max_translation_m: t.max_translation_m, impulses: move imps,
+    }
+}
+
+pub fn ShotTraumaShakeSpec.from_json(v: std.json.Value) -> ShotTraumaShakeSpec fails { CinemaError } {
+    check_unknown_fields(v, [
+        "preset", "seed", "trauma", "initialTrauma", "decayRatePerSec", "decayRate",
+        "traumaPower", "perlinFrequencyHz", "cadenceHz", "rpmHz",
+        "maxPitchRad", "maxPitchDeg", "maxYawRad", "maxYawDeg", "maxRollRad", "maxRollDeg",
+        "maxTranslationM", "impulses",
+    ], "rig.trauma")?
+    let initial_trauma = if jhas(v, "initialTrauma") {
+        jread_f64(v, "initialTrauma", 0.0, "rig.trauma")?
+    } else {
+        jread_f64(v, "trauma", 0.0, "rig.trauma")?
+    }
+    let decay_rate_per_sec = if jhas(v, "decayRatePerSec") {
+        jread_opt_f64(v, "decayRatePerSec", "rig.trauma")?
+    } else {
+        jread_opt_f64(v, "decayRate", "rig.trauma")?
+    }
+    let cadence_hz = if jhas(v, "cadenceHz") {
+        jread_opt_f64(v, "cadenceHz", "rig.trauma")?
+    } else {
+        jread_opt_f64(v, "rpmHz", "rig.trauma")?
+    }
+    let max_translation_m: Option<[f64; 3]> = if jhas(v, "maxTranslationM") && !(jget(v, "maxTranslationM") is .Some(.Null)) {
+        .Some(jread_vec3_f64(v, "maxTranslationM", [0.14, 0.14, 0.08], "rig.trauma")?)
+    } else { .None }
+    let impulses = Vec.new<ShotTraumaImpulse>()
+    if jget(v, "impulses") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["frame", "amount"], "rig.trauma.impulse")?
+            impulses.push(ShotTraumaImpulse {
+                frame: jread_u32(it, "frame", 0u32, "rig.trauma.impulse")?
+                amount: jread_f64(it, "amount", 0.5, "rig.trauma.impulse")?
+            })
+        }
+    }
+    ShotTraumaShakeSpec {
+        preset: jread_opt_str(v, "preset", "rig.trauma")?
+        seed: jread_opt_u32(v, "seed", "rig.trauma")?
+        initial_trauma
+        decay_rate_per_sec
+        trauma_power: jread_opt_f64(v, "traumaPower", "rig.trauma")?
+        perlin_frequency_hz: jread_opt_f64(v, "perlinFrequencyHz", "rig.trauma")?
+        cadence_hz
+        max_pitch_rad: read_opt_angle_rad(v, "maxPitchRad", "maxPitchDeg", "rig.trauma")?
+        max_yaw_rad: read_opt_angle_rad(v, "maxYawRad", "maxYawDeg", "rig.trauma")?
+        max_roll_rad: read_opt_angle_rad(v, "maxRollRad", "maxRollDeg", "rig.trauma")?
+        max_translation_m
+        impulses: move impulses
+    }
+}
+
+pub fn ShotTraumaShakeSpec.to_json(t: ShotTraumaShakeSpec) -> std.json.Value {
+    let o = JObj.new()
+    if t.preset is .Some(p) { o.put("preset", jstr(p)) }
+    if t.seed is .Some(s) { o.put("seed", ju32(s)) }
+    o.put("initialTrauma", jf64(t.initial_trauma))
+    if t.decay_rate_per_sec is .Some(x) { o.put("decayRatePerSec", jf64(x)) }
+    if t.trauma_power is .Some(x) { o.put("traumaPower", jf64(x)) }
+    if t.perlin_frequency_hz is .Some(x) { o.put("perlinFrequencyHz", jf64(x)) }
+    if t.cadence_hz is .Some(x) { o.put("cadenceHz", jf64(x)) }
+    if t.max_pitch_rad is .Some(x) { o.put("maxPitchRad", jf64(x)) }
+    if t.max_yaw_rad is .Some(x) { o.put("maxYawRad", jf64(x)) }
+    if t.max_roll_rad is .Some(x) { o.put("maxRollRad", jf64(x)) }
+    if t.max_translation_m is .Some(v) { o.put("maxTranslationM", jvec3_f64(v)) }
+    if !t.impulses.is_empty() {
+        let imps = Vec.with_capacity<std.json.Value>(t.impulses.len())
+        for i in 0u64..t.impulses.len() {
+            let io = JObj.new()
+            io.put("frame", ju32(t.impulses[i].frame))
+            io.put("amount", jf64(t.impulses[i].amount))
+            imps.push(io.build())
+        }
+        o.put("impulses", jlist(move imps))
+    }
+    o.build()
+}
+
+pub fn ShotTraumaShakeSpec.validate(t: ShotTraumaShakeSpec, range: [u32; 2]) fails { CinemaError } {
+    if t.preset is .Some(p) {
+        if p != "explosion" && p != "footsteps" && p != "engine" && p != "engineRumble" && p != "handheld" && p != "custom" {
+            fail cin_err("unknown rig.trauma preset '${p}'; use explosion, footsteps, engineRumble, handheld or custom")
+        }
+    }
+    if !std.f64.is_finite(t.initial_trauma) || t.initial_trauma < 0.0 || t.initial_trauma > 1.0 {
+        fail cin_err("rig.trauma.initialTrauma must be in [0, 1]")
+    }
+    for i in 0u64..t.impulses.len() {
+        let imp = t.impulses[i]
+        if imp.frame < range[0u64] || imp.frame > range[1u64] {
+            fail cin_err("rig.trauma impulse at frame ${imp.frame} lies outside shot")
+        }
+        if !std.f64.is_finite(imp.amount) || imp.amount < 0.0 || imp.amount > 1.0 {
+            fail cin_err("rig.trauma impulse amount must be in [0, 1]")
+        }
+    }
+}
+
+/// Complete declarative shot `"rig": { kind, rail, crane, focusPuller, trauma }` specification.
+@derive(Eq, Show)
+pub struct ShotRigSpec {
+    pub kind: ShotRigKind
+    pub name: str
+    pub seed: u32
+    pub origin: [f64; 3]
+    pub look_target: Option<[f64; 3]>
+    pub focal_mm: Option<f64>
+    pub aperture: Option<f64>
+    pub rail: Option<ShotDollyRailSpec>
+    pub crane: Option<ShotCraneRigSpec>
+    pub focus_puller: Option<ShotFocusPullerSpec>
+    pub trauma: Option<ShotTraumaShakeSpec>
+}
+
+pub fn ShotRigSpec.clone_rig_spec(r: ShotRigSpec) -> ShotRigSpec {
+    ShotRigSpec {
+        kind: r.kind, name: r.name.clone(), seed: r.seed, origin: r.origin,
+        look_target: r.look_target, focal_mm: r.focal_mm, aperture: r.aperture,
+        rail: match r.rail { .Some(s) => .Some(s.clone_spec()), .None => .None },
+        crane: match r.crane { .Some(s) => .Some(s.clone_spec()), .None => .None },
+        focus_puller: match r.focus_puller { .Some(s) => .Some(s.clone_spec()), .None => .None },
+        trauma: match r.trauma { .Some(s) => .Some(s.clone_spec()), .None => .None },
+    }
+}
+
+pub fn ShotRigSpec.from_json(v: std.json.Value) -> ShotRigSpec fails { CinemaError } {
+    check_unknown_fields(v, [
+        "kind", "name", "seed", "origin", "lookTarget", "focalMm", "aperture",
+        "rail", "dollyRail", "crane", "craneRig", "focusPuller", "trauma", "shake",
+    ], "shot.rig")?
+    let kind: ShotRigKind = match jread_opt_str(v, "kind", "shot.rig")? {
+        .Some(s) => ShotRigKind.from_str(s)?
+        .None => ShotRigKind.Custom
+    }
+    let name = jread_str(v, "name", "shot_rig", "shot.rig")?
+    let seed = jread_u32(v, "seed", 0u32, "shot.rig")?
+    let origin = jread_vec3_f64(v, "origin", [0.0, 0.0, 0.0], "shot.rig")?
+    let look_target: Option<[f64; 3]> = if jhas(v, "lookTarget") && !(jget(v, "lookTarget") is .Some(.Null)) {
+        .Some(jread_vec3_f64(v, "lookTarget", [0.0, 0.0, 0.0], "shot.rig")?)
+    } else { .None }
+    let rail_val: Option<std.json.Value> = match jget(v, "rail") { .Some(x) => .Some(x), .None => jget(v, "dollyRail") }
+    let rail: Option<ShotDollyRailSpec> = match rail_val {
+        .None | .Some(.Null) => .None
+        .Some(rv) => .Some(ShotDollyRailSpec.from_json(rv)?)
+    }
+    let crane_val: Option<std.json.Value> = match jget(v, "crane") { .Some(x) => .Some(x), .None => jget(v, "craneRig") }
+    let crane: Option<ShotCraneRigSpec> = match crane_val {
+        .None | .Some(.Null) => .None
+        .Some(cv) => .Some(ShotCraneRigSpec.from_json(cv)?)
+    }
+    let focus_puller: Option<ShotFocusPullerSpec> = match jget(v, "focusPuller") {
+        .None | .Some(.Null) => .None
+        .Some(fv) => .Some(ShotFocusPullerSpec.from_json(fv)?)
+    }
+    let trauma_val: Option<std.json.Value> = match jget(v, "trauma") { .Some(x) => .Some(x), .None => jget(v, "shake") }
+    let trauma: Option<ShotTraumaShakeSpec> = match trauma_val {
+        .None | .Some(.Null) => .None
+        .Some(tv) => .Some(ShotTraumaShakeSpec.from_json(tv)?)
+    }
+    ShotRigSpec {
+        kind, name, seed, origin, look_target,
+        focal_mm: jread_opt_f64(v, "focalMm", "shot.rig")?
+        aperture: jread_opt_f64(v, "aperture", "shot.rig")?
+        rail: move rail, crane: move crane, focus_puller: move focus_puller, trauma: move trauma,
+    }
+}
+
+pub fn ShotRigSpec.to_json(r: ShotRigSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(r.kind.name()))
+    o.put("name", jstr(r.name))
+    if r.seed != 0u32 { o.put("seed", ju32(r.seed)) }
+    o.put("origin", jvec3_f64(r.origin))
+    if r.look_target is .Some(t) { o.put("lookTarget", jvec3_f64(t)) }
+    if r.focal_mm is .Some(fl) { o.put("focalMm", jf64(fl)) }
+    if r.aperture is .Some(ap) { o.put("aperture", jf64(ap)) }
+    if r.rail is .Some(rl) { o.put("rail", rl.to_json()) }
+    if r.crane is .Some(cr) { o.put("crane", cr.to_json()) }
+    if r.focus_puller is .Some(fp) { o.put("focusPuller", fp.to_json()) }
+    if r.trauma is .Some(tr) { o.put("trauma", tr.to_json()) }
+    o.build()
+}
+
+pub fn ShotRigSpec.validate(r: ShotRigSpec, range: [u32; 2]) fails { CinemaError } {
+    if !pe_math.DVec3.from_array(r.origin).is_finite() {
+        fail cin_err("shot.rig.origin must be finite")
+    }
+    if r.look_target is .Some(t) {
+        if !pe_math.DVec3.from_array(t).is_finite() { fail cin_err("shot.rig.lookTarget must be finite") }
+    }
+    if r.focal_mm is .Some(fl) {
+        if !std.f64.is_finite(fl) || fl < 4.0 || fl > 1000.0 { fail cin_err("shot.rig.focalMm must be in [4, 1000]") }
+    }
+    if r.aperture is .Some(ap) {
+        if !std.f64.is_finite(ap) || ap < 0.5 || ap > 128.0 { fail cin_err("shot.rig.aperture must be in [0.5, 128]") }
+    }
+    if r.kind == .Dolly && r.rail is .None {
+        fail cin_err("shot.rig kind 'dolly' requires a rail specification")
+    }
+    if r.kind == .Crane && r.crane is .None {
+        fail cin_err("shot.rig kind 'crane' requires a crane specification")
+    }
+    if r.kind == .DollyCrane && (r.rail is .None || r.crane is .None) {
+        fail cin_err("shot.rig kind 'dollyCrane' requires both rail and crane specifications")
+    }
+    if r.rail is .Some(rl) { rl.validate()? }
+    if r.crane is .Some(cr) { cr.validate()? }
+    if r.focus_puller is .Some(fp) { fp.validate()? }
+    if r.trauma is .Some(tr) { tr.validate(range)? }
+}
+
+/// Shifts all world-space positions inside a declarative `ShotRigSpec` by `+delta` (floating-origin rebase).
+@deterministic
+pub fn ShotRigSpec.shift_world_in_place(mut r: ShotRigSpec, delta: pe_math.DVec3) {
+    r.origin = [r.origin[0u64] + delta.x, r.origin[1u64] + delta.y, r.origin[2u64] + delta.z]
+    if r.look_target is .Some(t) {
+        r.look_target = .Some([t[0u64] + delta.x, t[1u64] + delta.y, t[2u64] + delta.z])
+    }
+    if std.mem.replace(mut r.rail, Option<ShotDollyRailSpec>.None) is .Some(rl) {
+        let own = move rl
+        for i in 0u64..own.waypoints.len() {
+            let p = own.waypoints[i].position
+            own.waypoints[i].position = [p[0u64] + delta.x, p[1u64] + delta.y, p[2u64] + delta.z]
+            if own.waypoints[i].in_handle is .Some(h) {
+                own.waypoints[i].in_handle = .Some([h[0u64] + delta.x, h[1u64] + delta.y, h[2u64] + delta.z])
+            }
+            if own.waypoints[i].out_handle is .Some(h) {
+                own.waypoints[i].out_handle = .Some([h[0u64] + delta.x, h[1u64] + delta.y, h[2u64] + delta.z])
+            }
+        }
+        r.rail = .Some(move own)
+    }
+    if std.mem.replace(mut r.crane, Option<ShotCraneRigSpec>.None) is .Some(cr) {
+        let own = move cr
+        if own.ik_tip is .Some(t) {
+            own.ik_tip = .Some([t[0u64] + delta.x, t[1u64] + delta.y, t[2u64] + delta.z])
+        }
+        r.crane = .Some(move own)
+    }
+}
+
+/// Instantiates a fresh `CameraRig` from a declarative `ShotRigSpec` at shot start.
+@deterministic
+pub fn ShotRigSpec.build_camera_rig(
+    spec: ShotRigSpec,
+    shot_id: str,
+    shot_duration_sec: f64,
+    default_focal_mm: f64,
+    default_aperture: f64,
+    sensor_mm: f64,
+    sensor_height_mm: f64,
+    frame_shift: pe_math.DVec3,
+) -> CameraRig {
+    let eff_focal = match spec.focus_puller {
+        .Some(fp) => match fp.focal_mm { .Some(x) => x, .None => match spec.focal_mm { .Some(y) => y, .None => default_focal_mm } }
+        .None => match spec.focal_mm { .Some(y) => y, .None => default_focal_mm }
+    }
+    let eff_fstop = match spec.focus_puller {
+        .Some(fp) => match fp.f_stop { .Some(x) => x, .None => match spec.aperture { .Some(y) => y, .None => default_aperture } }
+        .None => match spec.aperture { .Some(y) => y, .None => default_aperture }
+    }
+    let lens = match spec.focus_puller {
+        .Some(fp) => {
+            let base_l = if fp.sensor_preset == .Some("super35") {
+                LensProfile.super35(eff_focal, eff_fstop)
+            } else if fp.sensor_preset == .Some("fullFrame") {
+                LensProfile.full_frame(eff_focal, eff_fstop)
+            } else {
+                let diag = f64_hypot(sensor_mm, sensor_height_mm)
+                LensProfile {
+                    focal_length_mm: pe_math.f64_max(eff_focal, 8.0)
+                    f_stop: pe_math.f64_clamp(eff_fstop, 0.7, 64.0)
+                    sensor_width_mm: sensor_mm
+                    sensor_height_mm
+                    coc_limit_mm: diag / 1500.0
+                    breathing_strength: fp.breathing_strength
+                }
+            }
+            base_l.breathing_strength = fp.breathing_strength
+            base_l
+        }
+        .None => {
+            let diag = f64_hypot(sensor_mm, sensor_height_mm)
+            LensProfile {
+                focal_length_mm: pe_math.f64_max(eff_focal, 8.0)
+                f_stop: pe_math.f64_clamp(eff_fstop, 0.7, 64.0)
+                sensor_width_mm: sensor_mm
+                sensor_height_mm
+                coc_limit_mm: diag / 1500.0
+                breathing_strength: 0.0
+            }
+        }
+    }
+    let eff_seed: u32 = if spec.seed != 0u32 {
+        spec.seed
+    } else {
+        let dig = pe_codec.digest_bytes(shot_id)
+        (dig[0u64].to_u32()) | (dig[1u64].to_u32() << 8u32) | (dig[2u64].to_u32() << 16u32) | (dig[3u64].to_u32() << 24u32)
+    }
+    let rig = CameraRig.new(spec.name, lens, eff_seed)
+    rig.world_origin = pe_math.DVec3.from_array(spec.origin).add(frame_shift)
+    if spec.look_target is .Some(lt) {
+        rig.look_target = .Some(pe_math.DVec3.from_array(lt).add(frame_shift))
+    }
+
+    if spec.rail is .Some(rl) {
+        let dr = DollyRail.new(rl.mode)
+        dr.closed = rl.closed
+        dr.catmull_alpha = rl.catmull_alpha
+        dr.auto_bank_factor = rl.auto_bank_factor
+        dr.nominal_speed_mps = rl.nominal_speed_mps
+        dr.speed_curve = rl.speed_curve
+        for i in 0u64..rl.waypoints.len() {
+            let wp = rl.waypoints[i]
+            let pos = pe_math.DVec3.from_array(wp.position).add(frame_shift)
+            if rl.mode == .CubicBezier && (wp.in_handle is .Some(_) || wp.out_handle is .Some(_)) {
+                let inh = match wp.in_handle { .Some(h) => pe_math.DVec3.from_array(h).add(frame_shift), .None => pos }
+                let outh = match wp.out_handle { .Some(h) => pe_math.DVec3.from_array(h).add(frame_shift), .None => pos }
+                dr.add_bezier_waypoint(pos, inh, outh, wp.bank_rad, wp.speed_weight)
+            } else {
+                dr.add_waypoint(pos, wp.bank_rad, wp.speed_weight)
+            }
+        }
+        for i in 0u64..rl.speed_keys.len() {
+            dr.add_speed_key(rl.speed_keys[i].t, rl.speed_keys[i].speed)
+        }
+        dr.rebuild_arc_lut(32u32)
+        let dur = match rl.duration_sec { .Some(d) => d, .None => shot_duration_sec }
+        rig.attach_rail(move dr, dur)
+    }
+
+    if spec.crane is .Some(cr) {
+        let c = CraneRig.new(cr.arm_length_m, cr.pivot_offset[1u64])
+        c.pivot_offset = pe_math.DVec3.from_array(cr.pivot_offset)
+        c.limits = cr.limits
+        c.set_boom(cr.boom_yaw_rad, cr.boom_pitch_rad, cr.arm_length_m)
+        c.head_pan_rad = cr.head_pan_rad
+        c.head_tilt_rad = cr.head_tilt_rad
+        c.head_roll_rad = cr.head_roll_rad
+        c.stabilize_head = cr.stabilize_head
+        if cr.ik_tip is .Some(tip) {
+            c.solve_ik_tip(rig.world_origin, pe_math.DVec3.from_array(tip).add(frame_shift))
+        }
+        rig.attach_crane(move c)
+    }
+
+    if spec.focus_puller is .Some(fp) {
+        let pull = FocusPuller.new(lens, fp.initial_focus_m)
+        pull.stiffness_omega = fp.stiffness_omega
+        pull.damping_ratio = fp.damping_ratio
+        pull.max_pull_speed_mps = fp.max_pull_speed_mps
+        pull.min_focus_m = fp.min_focus_m
+        pull.max_focus_m = fp.max_focus_m
+        if fp.target_distance_m is .Some(td) { pull.target_distance_m = td }
+        rig.focus_puller = move pull
+    }
+
+    if spec.trauma is .Some(tr) {
+        let tseed = match tr.seed { .Some(s) => s, .None => eff_seed }
+        let sh = match tr.preset {
+            .Some("explosion") => TraumaShake.preset_explosion(tseed)
+            .Some("footsteps") => TraumaShake.preset_footsteps(tseed, match tr.cadence_hz { .Some(c) => c, .None => 2.0 })
+            .Some("engine") | .Some("engineRumble") => TraumaShake.preset_engine_rumble(tseed, match tr.cadence_hz { .Some(c) => c, .None => 28.0 })
+            .Some("handheld") => {
+                let hh = TraumaShake.preset_footsteps(tseed, match tr.cadence_hz { .Some(c) => c, .None => 1.1 })
+                hh.decay_rate_per_sec = 0.85
+                hh.perlin_frequency_hz = 2.4
+                hh
+            }
+            _ => TraumaShake.new(tseed)
+        }
+        if tr.decay_rate_per_sec is .Some(d) { sh.decay_rate_per_sec = d }
+        if tr.trauma_power is .Some(p) { sh.trauma_power = p }
+        if tr.perlin_frequency_hz is .Some(f) { sh.perlin_frequency_hz = f }
+        if tr.max_pitch_rad is .Some(x) { sh.max_pitch_rad = x }
+        if tr.max_yaw_rad is .Some(x) { sh.max_yaw_rad = x }
+        if tr.max_roll_rad is .Some(x) { sh.max_roll_rad = x }
+        if tr.max_translation_m is .Some(v) { sh.max_translation_m = pe_math.DVec3.from_array(v) }
+        if tr.initial_trauma > 0.0 { sh.add_trauma(tr.initial_trauma) }
+        rig.shake = move sh
+    }
+    rig
+}
+
+/// Deterministically evaluates a shot's `CameraRig` at exact (possibly fractional) sequence `frame`.
+/// Random-access safe and 100% bit-exact identical across sequential and `SimPool` parallel calls.
+@deterministic
+pub fn ShotRigSpec.evaluate_at_frame(
+    spec: ShotRigSpec,
+    shot_id: str,
+    range: [u32; 2],
+    fps: [u32; 2],
+    frame: f64,
+    default_focal_mm: f64,
+    default_aperture: f64,
+    sensor_mm: f64,
+    sensor_height_mm: f64,
+    frame_shift: pe_math.DVec3,
+    base_origin: Option<pe_math.DVec3>,
+    target_override: Option<pe_math.DVec3>,
+    focus_distance_override: Option<f64>,
+    focus_point_override: Option<pe_math.DVec3> = .None,
+) -> CameraRigSample {
+    let dt_frame = if fps[0u64] > 0u32 { fps[1u64].to_f64() / fps[0u64].to_f64() } else { 1.0 / 24.0 }
+    let total_frames = if range[1u64] > range[0u64] { (range[1u64] - range[0u64]).to_f64() } else { 1.0 }
+    let shot_dur = pe_math.f64_max(total_frames * dt_frame, 0.01)
+
+    let rig = spec.build_camera_rig(
+        shot_id, shot_dur, default_focal_mm, default_aperture, sensor_mm, sensor_height_mm, frame_shift,
+    )
+    if base_origin is .Some(bo) { rig.world_origin = bo }
+
+    let eff_focus_dist: Option<f64> = match focus_distance_override {
+        .Some(fd) => .Some(fd)
+        .None => match focus_point_override {
+            .Some(_) => .None
+            .None => match spec.focus_puller {
+                .Some(fp) => fp.target_distance_m
+                .None => .None
+            }
+        }
+    }
+
+    let local_f = pe_math.f64_clamp(frame - range[0u64].to_f64(), 0.0, total_frames)
+    let whole_steps = std.f64.floor(local_f).to_u32()
+    let frac = local_f - whole_steps.to_f64()
+
+    let out = rig.evaluate_step_with_focus(0.0, target_override, eff_focus_dist, focus_point_override)
+    for step_i in 0u32..=whole_steps {
+        let abs_frame = range[0u64] + step_i
+        if spec.trauma is .Some(tr) {
+            for ii in 0u64..tr.impulses.len() {
+                if tr.impulses[ii].frame == abs_frame {
+                    rig.shake.add_trauma(tr.impulses[ii].amount)
+                }
+            }
+        }
+        if spec.crane is .Some(cr) {
+            if cr.end_boom_yaw_rad is .Some(_) || cr.end_boom_pitch_rad is .Some(_) || cr.end_arm_length_m is .Some(_) {
+                let u = pe_math.f64_clamp(step_i.to_f64() / total_frames, 0.0, 1.0)
+                let sm = u * u * (3.0 - 2.0 * u)
+                let y1 = match cr.end_boom_yaw_rad { .Some(e) => cr.boom_yaw_rad + (e - cr.boom_yaw_rad) * sm, .None => cr.boom_yaw_rad }
+                let p1 = match cr.end_boom_pitch_rad { .Some(e) => cr.boom_pitch_rad + (e - cr.boom_pitch_rad) * sm, .None => cr.boom_pitch_rad }
+                let l1 = match cr.end_arm_length_m { .Some(e) => cr.arm_length_m + (e - cr.arm_length_m) * sm, .None => cr.arm_length_m }
+                if std.mem.replace(mut rig.crane, Option<CraneRig>.None) is .Some(c_cur) {
+                    let own_c = move c_cur
+                    own_c.set_boom(y1, p1, l1)
+                    rig.crane = .Some(move own_c)
+                }
+            }
+        }
+        let step_dt = if step_i == 0u32 { 0.0 } else { dt_frame }
+        out = rig.evaluate_step_with_focus(step_dt, target_override, eff_focus_dist, focus_point_override)
+    }
+    if frac > 1e-9 {
+        if spec.crane is .Some(cr) {
+            if cr.end_boom_yaw_rad is .Some(_) || cr.end_boom_pitch_rad is .Some(_) || cr.end_arm_length_m is .Some(_) {
+                let u = pe_math.f64_clamp(local_f / total_frames, 0.0, 1.0)
+                let sm = u * u * (3.0 - 2.0 * u)
+                let y1 = match cr.end_boom_yaw_rad { .Some(e) => cr.boom_yaw_rad + (e - cr.boom_yaw_rad) * sm, .None => cr.boom_yaw_rad }
+                let p1 = match cr.end_boom_pitch_rad { .Some(e) => cr.boom_pitch_rad + (e - cr.boom_pitch_rad) * sm, .None => cr.boom_pitch_rad }
+                let l1 = match cr.end_arm_length_m { .Some(e) => cr.arm_length_m + (e - cr.arm_length_m) * sm, .None => cr.arm_length_m }
+                if std.mem.replace(mut rig.crane, Option<CraneRig>.None) is .Some(c_cur) {
+                    let own_c = move c_cur
+                    own_c.set_boom(y1, p1, l1)
+                    rig.crane = .Some(move own_c)
+                }
+            }
+        }
+        out = rig.evaluate_step_with_focus(dt_frame * frac, target_override, eff_focus_dist, focus_point_override)
+    }
+    out
+}
+
+/// Serializes evaluated `CameraRigSample` telemetry for `CameraSample.info_json()` inspection.
+pub fn CameraRigSample.telemetry_json(s: CameraRigSample, kind: ShotRigKind) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(kind.name()))
+    o.put("railDistanceM", jf64(s.rail_distance_m))
+    o.put("railNormalizedS", jf64(s.rail_normalized_s))
+    o.put("bankRad", jf64(s.bank_rad))
+    o.put("focusDistanceM", jf64(s.optics.focus_distance_m))
+    o.put("effectiveFocalMm", jf64(s.optics.effective_focal_mm))
+    o.put("effectiveFovYDeg", jf64(s.optics.effective_fov_y_deg))
+    o.put("hyperfocalM", jf64(s.optics.hyperfocal_m))
+    o.put("dofNearM", jf64(s.optics.dof_near_m))
+    o.put("dofFarM", jf64(s.optics.dof_far_m))
+    o.put("targetCocMm", jf64(s.optics.target_coc_mm))
+    o.put("farUnbounded", jbool(s.optics.far_unbounded))
+    o.put("trauma", jf64(s.shake.trauma))
+    o.put("shakeIntensity", jf64(s.shake.intensity))
+    o.put("shakeRollRad", jf64(s.shake.roll_rad))
+    o.build()
 }

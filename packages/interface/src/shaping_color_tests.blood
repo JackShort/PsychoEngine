@@ -1393,3 +1393,41 @@ test "project_images_png_svg_decoders_and_pui_full_roundtrip" {
     assert noon_found
     assert reopened.config.plane is .Some(_)
 }
+
+test "text shaping and atlas reset borrow Cow<Vec<Font>> and Cow<Vec<ImageAsset>> without cloning Font or ImageAsset" {
+    let font_bytes = make_test_ttf()
+    let pkg = Package.empty()
+    pkg.add_font("system", move font_bytes)?
+    let px: [u8; 16] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+    let png = make_test_png(2u32, 2u32, 6u8, 0u8, 0u8, px, 4u64, [], [])
+    pkg.add_png_image("icon", png.view_of())?
+    let atlas = Atlas.from_package(pkg)?
+    // Share pkg so Cow<Vec<Font>> and Cow<Vec<ImageAsset>> have rc >= 2, matching live UI replay sessions.
+    let shared_pkg = pkg.clone()
+    assert shared_pkg.fonts.faces.view().len() == 1u64
+    assert shared_pkg.images.view().len() == 1u64
+
+    let style = TextStyle.default()
+    style.size = 16.0f32
+    style.line = 20.0f32
+
+    // Warm up once, then shape 20 distinct cache-missing strings: each calls font_scale_baseline + shape_piece_plain.
+    // Before fixing temporary `f.faces.view()[fi]` borrows, each shaping call cloned Font 3x + SfntInfo (~60+ copies/call).
+    let _ = pkg.fonts.paragraph("A", style, 200.0f32)
+    let c0 = std.perf.buffer_copies()
+    for i in 0u64..20u64 {
+        style.size = 16.0f32 + i.to_f32() * 0.25f32
+        let para = pkg.fonts.paragraph("A", style, 200.0f32)
+        assert para.lines.len() == 1u64
+    }
+    let shape_copies = std.perf.buffer_copies() - c0
+    assert shape_copies < 160u64
+
+    // Atlas.reset must borrow pkg.images without deep-cloning ImageAsset pixel buffers.
+    let c1 = std.perf.buffer_copies()
+    for _ in 0u64..10u64 {
+        atlas.reset(pkg)?
+    }
+    let reset_copies = std.perf.buffer_copies() - c1
+    assert reset_copies < 60u64
+}

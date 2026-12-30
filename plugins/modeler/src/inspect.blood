@@ -85,6 +85,25 @@ fn cached_inspect_model(
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
     let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.inspect needs `id`.", "{}") }
 
+    if text_arg(args,"what")==.Some("anchoredCloth") {
+        if (text_arg(args,"revision") ?? ctx.revision.clone())!=ctx.revision {
+            fail anchor_bad("revision","Inspect a raw mesh at the checked-out revision.")
+        }
+        let (asset,_,raw)=load_vmd1_asset(mut ctx,id)?
+        let .Some(settings)=asset.get_view("settings") else {fail anchor_bad(id,"This model has no cloth settings.")}
+        let .Some(entry)=settings.get_view("anchoredCloth") else {fail anchor_bad(id,"This model has no anchoredCloth binding.")}
+        let digest=pe_codec.digest(raw.view_of())
+        if text_arg(asset,"digest")!=.Some(digest.clone()) || text_arg(entry,"digest")!=.Some(digest.clone()) || u64_arg(entry,"version",0)!=1 {
+            fail anchor_bad(id,"Stale or unsupported cloth binding. Recook this model.")
+        }
+        let out=Fields.new()
+        out.put("id",id)
+        out.put("revision",ctx.revision)
+        out.put("what","anchoredCloth")
+        out.put("anchoredCloth",entry)
+        return out.text()
+    }
+
     let style = picture_style(args)?
     let loaded = load_modeler_asset(mut ctx, id)?
     let rev = text_arg(args, "revision") ?? ctx.revision.clone()

@@ -82,6 +82,7 @@ function resolveArm(lens,opts,menu){
     armActive=true
     opts.eye=report.resolved.eye
     opts.fov=report.resolved.fov
+    delete opts.referenceAspect // The arm returns a fully resolved lens.
     return {...report,requested,cold,cpuMs:now()-begin}
   }catch(e){
     armActive=false

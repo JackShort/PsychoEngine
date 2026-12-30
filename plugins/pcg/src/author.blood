@@ -193,9 +193,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? items:array slice?:object limit?:integer cursor?"
+        signature: "revision? items:array slice?:object gpuPlan?:boolean|object higen?:boolean|object limit?:integer cursor?"
         result: "revision rows:array total:integer"
-        summary: "Preview seeded scatter in XZ bounds. Constrain spacing, slope, grade, water, terrain paths, polygon regions, body clearance or collision masks. Use slice {offset,limit} to read accepted placements."
+        summary: "Preview seeded scatter in XZ bounds. Constrain spacing, slope, grade, water, terrain paths, polygon regions, body clearance or collision masks. Use slice {offset,limit} to read accepted placements, or optional gpuPlan / higen to cook GPU DrawIndexedIndirect descriptors or 3-tier Hi-Gen cells."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.instance"
@@ -220,9 +220,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Stage)
         effect: .Edit
-        signature: "base id recipe?:object restoreRemoved?:boolean"
+        signature: "base id recipe?:object restoreRemoved?:boolean higen?:boolean|object hlod?:boolean|object gpuPlan?:boolean|object"
         result: "revision details:object"
-        summary: "Run a flat declarative deterministic PCG graph (sample -> filter -> transform / merge -> spawnPrefab) emitting flat or nested Scene Graph prefab instances with 3-way override preservation and tombstones."
+        summary: "Run a flat declarative deterministic PCG graph (sample -> filter -> transform / merge -> spawnPrefab) emitting flat or nested Scene Graph prefab instances with 3-way override preservation and tombstones, plus optional 3-tier Hi-Gen streaming (higen), 3-tier QEM cell HLOD baking (hlod), and GPU DrawIndexedIndirect descriptor cooking (gpuPlan)."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.layer"
@@ -301,9 +301,9 @@ pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
         domain: "geometry"
         grant: .Some(.Read)
         effect: .Read
-        signature: "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?"
+        signature: "revision? items:array buffers?:boolean slice?:object hlod?:boolean|object limit?:integer cursor?"
         result: "revision rows:array total:integer"
-        summary: "Build or transform indexed triangle meshes, generate normals and UVs, bend repeated meshes along curves or connect junction mouths. Per item choose mesh, sweep, repeat, polygon or junction, with optional transform."
+        summary: "Build or transform indexed triangle meshes, generate normals and UVs, bend repeated meshes along curves or connect junction mouths. Per item choose mesh, sweep, repeat, polygon or junction, with optional transform and optional 3-tier QEM hlod baking."
     })
     out.push(pe_plugin.CommandDef {
         name: "geometry.generate"
@@ -444,6 +444,28 @@ priv fn collect_visual_asset_ids(v: std.json.Value, mut out: Vec<str>) {
     if jget(v, "parts") is .Some(.List { items }) {
         for i in 0u64..items.len() { collect_visual_asset_ids(items[i], mut out) }
     }
+}
+
+priv fn collect_pcg_hlod_asset_refs(args: std.json.Value, scene_val: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let wants_hlod = match jget(args, "hlod") {
+        .Some(.Bool { value }) => value
+        .Some(v) => v.is_object() && (jget_bool(v, "enabled") ?? true)
+        _ => match jget(jget(args, "recipe") ?? jnull(), "hlod") {
+            .Some(.Bool { value }) => value
+            .Some(v) => v.is_object() && (jget_bool(v, "enabled") ?? true)
+            _ => false
+        }
+    }
+    if !wants_hlod { return out }
+    if jget(scene_val, "prefabs") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() {
+            let pv = values[i]
+            if jget(pv, "Visual") is .Some(vv) { collect_visual_asset_ids(vv, mut out) }
+            if jget(jget(pv, "components") ?? jnull(), "Visual") is .Some(vv) { collect_visual_asset_ids(vv, mut out) }
+        }
+    }
+    out
 }
 
 priv fn collect_collision_asset_refs(cmd: str, args: std.json.Value, scene_val: std.json.Value) -> Vec<str> {
@@ -1348,15 +1370,20 @@ pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
             fail pe_plugin.refused("missing_record", "${scene_path} not found in project", "{}")
         }
 
-        // For `geometry.collision` and `geometry.fit`, also fetch referenced `assets/<id>.asset.json`
-        // and any stored `VMD1` model blobs via `ctx.stored` before executing!
+        // For `geometry.collision`, `geometry.fit`, and `geometry.pcg` with `hlod`, also fetch
+        // referenced `assets/<id>.asset.json` and stored `VMD1` model blobs via `ctx.stored`.
         let asset_records = pe_codec.SortedMap.new<std.json.Value>()
         let model_blobs = pe_codec.SortedMap.new<Vec<u8>>()
-        if cmd == "geometry.collision" || cmd == "geometry.fit" {
+        let want_pcg_assets = cmd == "geometry.pcg" && args_json.contains("\"hlod\"")
+        if cmd == "geometry.collision" || cmd == "geometry.fit" || want_pcg_assets {
             let scene_val = parse_json_str(scene_txt) catch {
                 PcgError { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${scene_path}" }
             }
-            let ref_assets = collect_collision_asset_refs(cmd, args, scene_val)
+            let ref_assets = if want_pcg_assets {
+                collect_pcg_hlod_asset_refs(args, scene_val)
+            } else {
+                collect_collision_asset_refs(cmd, args, scene_val)
+            }
             for ai in 0u64..ref_assets.len() {
                 let aid = ref_assets[ai]
                 if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {

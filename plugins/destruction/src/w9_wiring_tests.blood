@@ -1,0 +1,523 @@
+/// End-to-end W9-P1 integration tests for `UE6-T3-A`:
+///   1. `DestructionConfig` (`gpuDebris32k`, `maxDebris`, `runtimeSlice`, bounds) + `BreakableComponent`
+///      `runtimeSlice` + `DestructionAuthorPlugin` (`destruction.slice`, 17-cmd / 10-schema parity).
+///   2. `SimState` CoW snapshot/restore/rollback + floating-origin shift + `< 1 ms` runtime impact
+///      slicing determinism + O(1) CoW clone heap-allocation proof (`docs/shared-state.md`).
+///   3. `DestructionPresentation` & `DestructionRenderPlugin` running `GpuDebrisSim32k`
+///      (`debris_sim_32k.wgsl` + `WGSL_DEBRIS_DRAW_32K`) through `pe_render.Painter`, verifying
+///      exposed GPU `instance_buffer` / `indirect_buffer`, incremental chunk upload, 0 WGSL/ABI errors.
+///   4. Full 32,768-chunk `GpuDebrisSim32k` scale, rewind reset, and `1T == 4T` determinism.
+namespace pe_destruction
+
+priv fn w9_approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn w9_test_picture(width: u32, height: u32) -> pe_render.Picture {
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 2.2f32, 5.5f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        near: 0.1f32
+        far: 200.0f32
+        width
+        height
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    pe_render.Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: pe_render.Models.none()
+        absent: 0u32
+        sky: pe_render.SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.9f32, 0.3f32, 3.0f32)
+            direct: gray
+            solar: pe_math.vec4(0.3f32, 0.9f32, 0.3f32, 1.0f32)
+            lunar: none
+            aerial: none
+            ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8)
+            table_size: [8u32, 4u32]
+        }
+        now: pe_render.Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: none
+            fog: 0.0f32
+            land: gray
+            trail: gray
+            lake: gray
+        }
+    }
+}
+
+// ============================================================================
+// 1. Config Schema, Rust-Parity Omission Defaults & `destruction.slice` Authoring
+// ============================================================================
+
+test "w9_config_defaults_bit_exact_and_author_slice" {
+    // Default config MUST omit new optional fields so existing scenes & Rust digests stay 100% bit-exact.
+    let def_cfg = DestructionConfig.from_json(parse_json_str("{}")?)?
+    assert !def_cfg.gpu_debris_32k
+    assert def_cfg.max_debris == 2048u32
+    assert def_cfg.effective_gpu_debris_capacity() == 0u32
+    assert !def_cfg.runtime_slice
+    assert def_cfg.runtime_slice_max_depth == 3u8
+    assert def_cfg.runtime_slice_max_pieces == 8u32
+    let def_json = def_cfg.to_json()
+    assert !jhas(def_json, "gpuDebris32k")
+    assert !jhas(def_json, "maxDebris")
+    assert !jhas(def_json, "runtimeSlice")
+    assert !jhas(def_json, "runtimeSliceMaxDepth")
+    assert !jhas(def_json, "runtimeSliceMaxPieces")
+
+    // Opt-in `gpuDebris32k: true` without explicit `maxDebris` upgrades budget to 32,768.
+    let cfg32 = DestructionConfig.from_json(parse_json_str(r#"{"gpuDebris32k":true}"#)?)?
+    assert cfg32.gpu_debris_32k && cfg32.max_debris == 32768u32
+    assert cfg32.effective_gpu_debris_capacity() == 32768u32
+    let rt32 = DestructionConfig.from_json(cfg32.to_json())?
+    assert rt32.gpu_debris_32k && rt32.max_debris == 32768u32
+
+    // Explicit `maxDebris` + `runtimeSlice` round-trip cleanly.
+    let cfg_custom = DestructionConfig.from_json(parse_json_str(
+        r#"{"gpuDebris32k":true,"maxDebris":8192,"runtimeSlice":true,"runtimeSliceMaxDepth":4,"runtimeSliceMaxPieces":6}"#,
+    )?)?
+    assert cfg_custom.gpu_debris_32k && cfg_custom.max_debris == 8192u32
+    assert cfg_custom.effective_gpu_debris_capacity() == 8192u32
+    assert cfg_custom.runtime_slice && cfg_custom.runtime_slice_max_depth == 4u8 && cfg_custom.runtime_slice_max_pieces == 6u32
+    let rt_custom = DestructionConfig.from_json(cfg_custom.to_json())?
+    assert rt_custom.max_debris == 8192u32 && rt_custom.runtime_slice && rt_custom.runtime_slice_max_depth == 4u8 && rt_custom.runtime_slice_max_pieces == 6u32
+
+    // Invalid bounds must fail cleanly.
+    assert (try DestructionConfig.from_json(parse_json_str(r#"{"maxDebris":40000}"#)?)).is_err()
+    assert (try DestructionConfig.from_json(parse_json_str(r#"{"runtimeSliceMaxDepth":0}"#)?)).is_err()
+    assert (try DestructionConfig.from_json(parse_json_str(r#"{"runtimeSliceMaxPieces":9}"#)?)).is_err()
+
+    // BreakableComponent optional `runtimeSlice` flag & `@component` schema.
+    let brk_def = BreakableComponent.from_json(parse_json_str(r#"{"model":"pillar.broken"}"#)?)?
+    assert !brk_def.runtime_slice
+    let brk_on = BreakableComponent.from_json(parse_json_str(r#"{"model":"pillar.broken","runtimeSlice":true}"#)?)?
+    assert brk_on.runtime_slice
+    assert std.Component.component_schema_json<BreakableComponentMeta>().contains("runtime_slice")
+
+    // DestructionAuthorPlugin keeps exact 17 registered commands & 10 schemas while executing `destruction.slice`.
+    let ap = DestructionAuthorPlugin.new()
+    let cmds = pe_plugin.CommandRegistry.new()
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert cmds.len() == 17u64 && schemas.len() == 10u64
+
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r9")
+    let cfg_resp = parse_json_str(pe_plugin.AuthorPlugin.execute_command(
+        ap, mut ctx, "destruction.configure", r#"{"value":{"gpuDebris32k":true,"runtimeSlice":true}}"#,
+    )?)?
+    assert jget_bool(cfg_resp, "gpuDebris32k") == .Some(true)
+    assert jget_u32(cfg_resp, "maxDebris") == .Some(32768u32)
+    assert jget_bool(cfg_resp, "runtimeSlice") == .Some(true)
+
+    let st_resp = parse_json_str(pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "destruction.status", "{}")?)?
+    let lims = jget(st_resp, "limits") ?? jnull()
+    assert jget_u32(lims, "maxGpuDebrisChunks") == .Some(32768u32)
+    assert jget_u32(lims, "runtimeSliceMaxPieces") == .Some(8u32)
+    assert jget_u32(lims, "runtimeSliceMaxDepth") == .Some(3u32)
+
+    // Stateless `destruction.slice` single-plane & 4-chunk impact cuts both produce watertight chunks!
+    let slice_2 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(
+        ap, mut ctx, "destruction.slice",
+        r#"{"box":[-0.5,0.0,-0.5,0.5,3.0,0.5],"point":[0.0,1.5,0.0],"normal":[0.3,0.9,0.2],"impulse":300.0}"#,
+    )?)?
+    assert jget_bool(slice_2, "ok") == .Some(true)
+    assert jget_u32(slice_2, "chunkCount") == .Some(2u32)
+    let pvol = jget_f32(slice_2, "parentVolume") ?? 0.0f32
+    let cvol = jget_f32(slice_2, "totalChildVolume") ?? 0.0f32
+    assert w9_approx(pvol, 3.0f32, 1.0e-3f32)
+    assert std.f32.abs(cvol - pvol) / pvol < 1.0e-3f32
+
+    let slice_4 = parse_json_str(pe_plugin.AuthorPlugin.execute_command(
+        ap, mut ctx, "destruction.slice",
+        r#"{"min":[-0.6,0.0,-0.6],"max":[0.6,4.0,0.6],"hitPos":[0.15,2.0,0.3],"impactDir":[-0.4,-0.2,-0.89],"impulse":500.0,"pieces":4,"seed":77}"#,
+    )?)?
+    assert jget_bool(slice_4, "ok") == .Some(true)
+    assert jget_u32(slice_4, "chunkCount") == .Some(4u32)
+    let .Some(.List { items: chs }) = jget(slice_4, "chunks") else { assert false; return }
+    assert chs.len() == 4u64
+    for i in 0u64..chs.len() {
+        assert jget_u32(chs[i], "openEdges") == .Some(0u32)
+    }
+}
+
+// ============================================================================
+// 2. `SimState` CoW Sharing, Runtime Slice Snapshot/Rollback & < 1 ms Determinism
+// ============================================================================
+
+test "w9_simstate_cow_runtime_slice_snapshot_rollback_and_determinism" {
+    let brk_json = r#"{"model":"house.broken","collapse":0.35,"runtimeSlice":true}"#
+    let proj = ruin_project(r#"{"looseBodies":0,"gpuDebris32k":true,"maxDebris":4096,"runtimeSlice":true}"#, [
+        ruin_entity("house0", RUIN_PLACE, brk_json),
+    ])
+    let r = Ruin.of(proj, DRY)?
+
+    // Snapshot BEFORE any runtime slicing must be v1/v2/v3 (NOT v4) and rollback cleanly!
+    r.pass(1u32)?
+    let snap_before = pe_plugin.PluginState.snapshot(r.state)
+    let ver_before = snap_before[4u64].to_u32()
+        | (snap_before[5u64].to_u32() << 8u32)
+        | (snap_before[6u64].to_u32() << 16u32)
+        | (snap_before[7u64].to_u32() << 24u32)
+    assert ver_before != SNAPSHOT_VERSION_SLICES
+
+    // Verify `gpuDebris` read-only query reflects config accurately.
+    let gd_q = parse_json_str(r.ask("gpuDebris", "{}")?)?
+    assert jget_bool(gd_q, "enabled") == .Some(true)
+    assert jget_u32(gd_q, "maxDebris") == .Some(4096u32)
+    assert jget_bool(gd_q, "runtimeSlice") == .Some(true)
+    assert jget_u32(gd_q, "runtimeSliceEntities") == .Some(0u32)
+
+    // 1. Explicit single-plane `slice` on arbitrary entity `"pillar_a"` via `WorldPlugin.command`.
+    let ans_a = parse_json_str(r.tell(
+        2u32, "slice",
+        r#"{"target":"pillar_a","box":[-0.5,0.0,-0.5,0.5,3.5,0.5],"point":[0.1,1.8,-0.1],"normal":[0.4,0.8,-0.45],"impulse":400.0}"#,
+    )?)?
+    assert jget_bool(ans_a, "accepted") == .Some(true)
+    assert jget_u32(ans_a, "chunkCount") == .Some(2u32)
+    assert jget_u32(ans_a, "sequence") == .Some(1u32)
+
+    // 2. Multi-chunk 4-way `runtimeSlice` on `"pillar_b"`.
+    let ans_b = parse_json_str(r.tell(
+        3u32, "runtimeSlice",
+        r#"{"target":"pillar_b","min":[-0.6,0.0,-0.6],"max":[0.6,4.0,0.6],"point":[0.2,2.1,0.4],"direction":[-0.3,-0.2,-0.93],"impulse":550.0,"pieces":4,"seed":99}"#,
+    )?)?
+    assert jget_bool(ans_b, "accepted") == .Some(true)
+    assert jget_u32(ans_b, "chunkCount") == .Some(4u32)
+    assert jget_u32(ans_b, "sequence") == .Some(2u32)
+
+    // Secondary fracture on child chunk #1 of `"pillar_b"` (depth 1 -> depth 2), replacing it with 2+ watertight chunks!
+    let ans_b2 = parse_json_str(r.tell(
+        4u32, "runtimeSlice",
+        r#"{"target":"pillar_b","chunkId":1,"direction":[0.9,-0.2,0.35],"impulse":320.0,"pieces":3,"seed":101}"#,
+    )?)?
+    assert jget_bool(ans_b2, "accepted") == .Some(true)
+    let new_b2 = jget_u32(ans_b2, "chunkCount") ?? 0u32
+    assert new_b2 >= 2u32 && new_b2 <= 3u32
+    assert jget_u32(ans_b2, "totalEntityChunks") == .Some(3u32 + new_b2)
+
+    // Verify every stored child chunk is watertight (`openEdges == 0`).
+    let q_all = parse_json_str(r.ask("slices", "{}")?)?
+    assert jget_u32(q_all, "count") == .Some(2u32)
+    assert jget_u32(q_all, "sequence") == .Some(3u32)
+    let q_b = parse_json_str(r.ask("runtimeSlices", r#"{"target":"pillar_b"}"#)?)?
+    assert jget_bool(q_b, "available") == .Some(true)
+    let ent_b = jget(q_b, "entity") ?? jnull()
+    let .Some(.List { items: chs_b }) = jget(ent_b, "chunks") else { assert false; return }
+    assert chs_b.len() == (3u32 + new_b2).to_u64()
+    for i in 0u64..chs_b.len() {
+        assert jget_u32(chs_b[i], "openEdges") == .Some(0u32)
+    }
+
+    // 3. CoW proof (`docs/shared-state.md`): cloning a small vs 32-entity runtime-sliced SimState
+    //    uses the EXACT same number of heap allocations, and mutating one entity on the copy
+    //    leaves the original AND untouched sibling entities shared!
+    let a0 = std.perf.heap_allocs()
+    let small_copy = r.state.clone()
+    let allocs_small = std.perf.heap_allocs() - a0
+    assert small_copy.game.runtime_slices.shares(r.state.game.runtime_slices)
+
+    // Add 30 more sliced entities on `r`.
+    for k in 0u32..30u32 {
+        let cmd = "{\"target\":\"extra_${k}\",\"box\":[-0.4,0.0,-0.4,0.4,2.0,0.4],\"point\":[0.0,1.0,0.0],\"normal\":[1.0,0.2,0.0],\"impulse\":250.0}"
+        let resp = parse_json_str(r.tell(5u32 + k, "slice", cmd)?)?
+        assert jget_bool(resp, "accepted") == .Some(true)
+    }
+    assert r.state.game.runtime_slices.len() == 32u64
+    assert small_copy.game.runtime_slices.len() == 2u64
+
+    let a1 = std.perf.heap_allocs()
+    let large_copy = r.state.clone()
+    let allocs_large = std.perf.heap_allocs() - a1
+    std.test.assert_eq("SimState CoW clone allocs (2 vs 32 sliced entities)", allocs_large, allocs_small)
+    assert large_copy.game.runtime_slices.shares(r.state.game.runtime_slices)
+
+    // Mutate `"pillar_a"` ONLY on `large_copy`: original `r.state` stays untouched, and `"pillar_b"` stays shared!
+    let before_digest = pe_plugin.PluginState.digest(r.state)
+    let plugin: Sim<Flood> = Sim {}
+    let at_mut = world.PluginTick.at(40u32, 7u32, 0.0f32)
+    let _ = world.WorldPlugin.command(
+        plugin, mut large_copy, "slice",
+        r#"{"target":"pillar_a","chunkId":1,"normal":[0.0,1.0,0.0],"impulse":300.0}"#,
+        at_mut, r.ground, r.others, mut r.physics, mut r.poses,
+    )?
+    assert pe_plugin.PluginState.digest(r.state) == before_digest
+    assert !large_copy.game.runtime_slices.shares(r.state.game.runtime_slices)
+    let idx_b_orig = r.state.game.runtime_slices.index_of("pillar_b") ?? 999u64
+    let idx_b_copy = large_copy.game.runtime_slices.index_of("pillar_b") ?? 999u64
+    assert idx_b_orig == idx_b_copy
+    assert r.state.game.runtime_slices.val(idx_b_orig).shares(large_copy.game.runtime_slices.val(idx_b_copy))
+
+    // 4. Snapshot v4 -> Restore -> Bit-exact re-snapshot + rollback to pre-slice v3 snapshot!
+    let snap_v4 = pe_plugin.PluginState.snapshot(r.state)
+    let ver_v4 = snap_v4[4u64].to_u32()
+        | (snap_v4[5u64].to_u32() << 8u32)
+        | (snap_v4[6u64].to_u32() << 16u32)
+        | (snap_v4[7u64].to_u32() << 24u32)
+    assert ver_v4 == SNAPSHOT_VERSION_SLICES
+
+    let restored = Ruin.of(ruin_project(r#"{"looseBodies":0,"gpuDebris32k":true,"maxDebris":4096,"runtimeSlice":true}"#, [
+        ruin_entity("house0", RUIN_PLACE, brk_json),
+    ]), DRY)?
+    pe_plugin.PluginState.restore(mut restored.state, snap_v4.view_of())?
+    assert pe_plugin.PluginState.snapshot(restored.state) == snap_v4
+    assert restored.state.game.runtime_slices.len() == 32u64
+    assert restored.state.game.runtime_slice_seq == r.state.game.runtime_slice_seq
+    assert restored.ask("runtimeSlices", r#"{"target":"pillar_b"}"#)? == r.ask("runtimeSlices", r#"{"target":"pillar_b"}"#)?
+
+    // Rollback to pre-slice snapshot clears runtime slices cleanly!
+    pe_plugin.PluginState.restore(mut restored.state, snap_before.view_of())?
+    assert restored.state.game.runtime_slices.is_empty()
+    assert restored.state.game.runtime_slice_seq == 0u32
+    assert pe_plugin.PluginState.snapshot(restored.state) == snap_before
+
+    // 5. Floating-origin `shift_frame` shifts all sliced chunk coordinates and round-trips accurately!
+    let idx_a = r.state.game.runtime_slices.index_of("pillar_a") ?? 999u64
+    let com0 = r.state.game.runtime_slices.val(idx_a).view().chunks[0u64].props.center_of_mass
+    world.WorldPlugin.shift_frame(plugin, mut r.state, [128.0f32, -16.0f32, 64.0f32])?
+    let com_shifted = r.state.game.runtime_slices.val(idx_a).view().chunks[0u64].props.center_of_mass
+    assert w9_approx(com_shifted[0u64], com0[0u64] + 128.0f32, 1.0e-4f32)
+    assert w9_approx(com_shifted[1u64], com0[1u64] - 16.0f32, 1.0e-4f32)
+    assert w9_approx(com_shifted[2u64], com0[2u64] + 64.0f32, 1.0e-4f32)
+    world.WorldPlugin.shift_frame(plugin, mut r.state, [-128.0f32, 16.0f32, -64.0f32])?
+    let com_back = r.state.game.runtime_slices.val(idx_a).view().chunks[0u64].props.center_of_mass
+    assert w9_approx(com_back[0u64], com0[0u64], 1.0e-4f32)
+    assert w9_approx(com_back[1u64], com0[1u64], 1.0e-4f32)
+    assert w9_approx(com_back[2u64], com0[2u64], 1.0e-4f32)
+
+    // 6. Automatic runtime slicing when `strike` hits a breakable with `"runtimeSlice": true`!
+    let strike_ans = r.tell(
+        50u32, "strike",
+        r#"{"target":"house0","point":[97.5,2.5,52.0],"radius":3.5,"damage":90.0,"impulse":500.0}"#,
+    )?
+    assert strike_ans.contains("\"accepted\":true")
+    let house_slice = parse_json_str(r.ask("slices", r#"{"target":"house0"}"#)?)?
+    assert jget_bool(house_slice, "available") == .Some(true)
+    let house_ent = jget(house_slice, "entity") ?? jnull()
+    assert (jget_u32(house_ent, "chunkCount") ?? 0u32) == 4u32
+
+    // 7. `< 1 ms` live command latency check (20 oblique 4-chunk slices via `WorldPlugin.command`).
+    let t0 = std.perf.now_ns()
+    for it in 0u32..20u32 {
+        let cmd = "{\"target\":\"bench_${it}\",\"box\":[-0.5,0.0,-0.5,0.5,3.5,0.5],\"point\":[0.15,1.8,0.25],\"direction\":[-0.35,-0.2,-0.915],\"impulse\":450.0,\"pieces\":4,\"seed\":${200u32 + it}}"
+        let out = r.tell(60u32 + it, "runtimeSlice", cmd)?
+        assert out.contains("\"accepted\":true")
+    }
+    let avg_ns = (std.perf.now_ns() - t0) / 20u64
+    assert avg_ns < 1_000_000u64
+}
+
+// ============================================================================
+// 3. `DestructionPresentation` & `DestructionRenderPlugin` Wired to `GpuDebrisSim32k`
+// ============================================================================
+
+test "w9_destruction_presentation_and_render_plugin_gpu_debris_32k_end_to_end" {
+    // 1. Linked `WGSL_DEBRIS_DRAW_32K` passes all browser/Vulkan/Metal static WGSL guards!
+    let linked_draw = fragment_source(WGSL_DEBRIS_DRAW_32K, true)?
+    assert !linked_draw.is_empty()
+    assert linked_draw.contains("fn vs_main(") && linked_draw.contains("fn fs_main(")
+    assert pe_render.find_wgsl_hidden_builtins(linked_draw).is_empty()
+    assert pe_render.find_wgsl_unclear_operators(linked_draw).is_empty()
+    assert pe_render.find_wgsl_lost_stores(linked_draw).is_empty()
+
+    // 2. Build live `DestructionState` with `gpuDebris32k: true`, breakable fracture + runtime slice!
+    let state = build_demo_destruction_state()
+    state.config.gpu_debris_32k = true
+    state.config.max_debris = GPU_DEBRIS_MAX_CHUNKS
+    state.config.runtime_slice = true
+    let sim_plugin = DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+
+    let blow = Strike {
+        from: [0.0f32, 0.6f32, 0.0f32]
+        to: [0.0f32, 0.6f32, 0.0f32]
+        radius: 0.9f32
+        damage: 85.0f32
+        impulse: .Some(600.0f32)
+        cause: 1u32
+    }
+    let _ = state.strike(1u32, .Some("pillar"), blow)
+    let _ = state.script_command(
+        "runtimeSlice",
+        parse_json_str(r#"{"target":"column","box":[-0.4,0.0,-0.4,0.4,2.8,0.4],"point":[0.1,1.4,0.2],"direction":[-0.4,-0.2,-0.89],"impulse":420.0,"pieces":4,"seed":17}"#)?,
+        1u32,
+    )?
+    let tctx1 = pe_plugin.SimTickCtx { tick: 1u32, dt, seed: 42u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim_plugin, mut state, tctx1)?
+    state.physics.step(dt)
+    pe_plugin.SimPlugin.post_physics(sim_plugin, mut state, tctx1)?
+    assert !state.debris_packets.view().is_empty()
+    assert state.runtime_slices.len() == 1u64
+
+    // 3. Open a real `pe_render.Keeper` + `pe_render.Painter` and drive `DestructionPresentation`!
+    let pic = w9_test_picture(128u32, 72u32)
+    let k = pe_render.Keeper.new(128u32, 72u32, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+        .Ok(p) => p
+        .Err(why) => { std.test.assert_eq("painter open", why, ""); return }
+    }
+
+    let fx = DestructionPresentation {}
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    assert fx.active && fx.gpu_debris_32k
+    assert fx.check() is .Ok(())
+
+    // Exposed GPU instance, indirect, and chunk buffers MUST be allocated at full 32k capacity!
+    let .Some(ibuf) = fx.instance_buffer() else { assert false; return }
+    let .Some(indbuf) = fx.indirect_buffer() else { assert false; return }
+    let .Some(cbuf) = fx.chunks_buffer() else { assert false; return }
+    assert ibuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 64u64
+    assert indbuf.size == 32u64
+    assert cbuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 96u64
+
+    let active_f1 = match fx.sim32k { .Some(s) => s.field.active_count, .None => 0u32 }
+    assert active_f1 >= 20u32 // fracture packets + 4 sliced chunks + 16 spall chunks!
+
+    // Encode full `.PreCompute` (`debris_sim_32k.wgsl`) + `.Opaque` (`debrisDraw32k` DrawIndexedIndirect)!
+    let res1 = painter.next_with_stages(
+        mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false },
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            fx.encode(stage, ctx, mut e, mut d)
+        },
+    )
+    assert res1 is .Ok(_)
+    assert fx.check() is .Ok(())
+    let (steps1, draws1) = match fx.sim32k { .Some(s) => (s.field.steps_encoded, s.draws_encoded), .None => (0u64, 0u64) }
+    assert steps1 == 1u64 && draws1 == 1u64
+
+    // Frame 2 with same tick / no new breaks: NO duplicate chunk spawns and NO full chunk re-upload!
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    let (active_f2, dirty_f2, full_f2) = match fx.sim32k {
+        .Some(s) => (s.field.active_count, s.dirty_count, s.full_upload_needed)
+        .None => (0u32, 99u32, true)
+    }
+    assert active_f2 == active_f1 && dirty_f2 == 0u32 && !full_f2
+    let res2 = painter.next_with_stages(
+        mut k, pic, pe_render.Onset { cut: false, jitter: false, read: false },
+        { stage: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice =>
+            fx.encode(stage, ctx, mut e, mut d)
+        },
+    )
+    assert res2 is .Ok(_)
+    let (steps2, draws2) = match fx.sim32k { .Some(s) => (s.field.steps_encoded, s.draws_encoded), .None => (0u64, 0u64) }
+    assert steps2 == 2u64 && draws2 == 2u64
+
+    // Frame 3: new runtime slice spawns additional colliding chunks incrementally!
+    let _ = state.script_command(
+        "slice",
+        parse_json_str(r#"{"target":"column2","box":[1.0,0.0,-0.4,1.8,2.4,0.4],"point":[1.4,1.2,0.0],"normal":[0.0,1.0,0.0],"impulse":260.0}"#)?,
+        2u32,
+    )?
+    state.tick = 2u32
+    assert fx.prepare_state(mut k, painter, pic, state, 1.0f32, 134_217_728u64) is .Ok(_)
+    let active_f3 = match fx.sim32k { .Some(s) => s.field.active_count, .None => 0u32 }
+    assert active_f3 > active_f2
+
+    let .Some(rep) = fx.report() else { assert false; return }
+    assert jget_bool(rep, "enabled") == .Some(true)
+    assert jget_u32(rep, "capacity") == .Some(32768u32)
+    assert jget_u32(rep, "storageBuffers") == .Some(5u32)
+    assert jget_bool(rep, "hasInstanceBuffer") == .Some(true)
+    assert jget_bool(rep, "hasIndirectBuffer") == .Some(true)
+
+    // 4. `DestructionRenderPlugin` also upgrades seamlessly when `sim.config.gpu_debris_32k == true`!
+    let rp = DestructionRenderPlugin.new()
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let fv = pe_plugin.FrameView.default()
+    fv.tick = 2u32
+    fv.dt = dt
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, state, fv)?
+    assert inst.gpu_debris_32k
+    assert inst.gpu_debris_instance_buffer() is .Some(rbuf) && rbuf.size == GPU_DEBRIS_MAX_CHUNKS.to_u64() * 64u64
+    assert inst.gpu_debris_indirect_buffer() is .Some(rind) && rind.size == 32u64
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx {
+        color_view_id: 1u32, depth_view_id: 2u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero(),
+    }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pctx)?
+    let fence = dev.queue_submit(enc)?
+    assert dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.compute_dispatches == 1u32 && hdr.draw_calls == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == hdr.cmd_count
+
+    let rrep = inst.report_json()
+    assert jget_bool(rrep, "gpuDebris32k") == .Some(true)
+    assert jhas(rrep, "sim32k")
+}
+
+// ============================================================================
+// 4. Full 32,768-Chunk `GpuDebrisSim32k` Ring-Wrap, Rewind Reset & Presentation Compute
+// ============================================================================
+
+test "w9_gpu_debris_sim32k_full_32768_ring_wrap_and_rewind" {
+    let sim = GpuDebrisSim32k.new(GPU_DEBRIS_MAX_CHUNKS)
+    sim.set_floor(0.0f32, 0.65f32)
+    assert sim.add_collider(GpuDebrisCollider.obb(
+        [0.0f32, 1.0f32, -4.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [6.0f32, 2.5f32, 0.5f32], 0.35f32, 0.55f32, false,
+    ))
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+
+    // Frame 1: spawn 32,700 chunks and sync + dispatch full compute pass.
+    let n1 = sim.spawn_burst(
+        [0.0f32, 4.0f32, 0.0f32], [0.0f32, 1.5f32, -1.0f32], 4.5f32,
+        32700u32, 555u32, [0.07f32, 0.05f32, 0.06f32], 0.9f32, 12.0f32, 0.35f32, 0.6f32, 1u32, 0u32,
+    )
+    assert n1 == 32700u32 && sim.field.active_count == 32700u32
+    dev.begin_frame()
+    sim.sync_gpu(mut dev, .None, 1.0f32 / 60.0f32, [0.0f32, 3.0f32, 10.0f32], 0.0f32)?
+    assert sim.dirty_count == 0u32 && !sim.full_upload_needed
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    sim.encode_compute(mut enc1)
+    let f1 = dev.queue_submit(enc1)?
+    assert dev.complete_fence(f1)
+    let h1 = dev.finish_frame()
+    assert h1.compute_dispatches == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(c1) && c1 == h1.cmd_count
+
+    // Frame 2: spawn 128 more chunks -> wraps ring cursor across 32,768 boundary cleanly!
+    let n2 = sim.spawn_burst(
+        [1.0f32, 3.5f32, 0.5f32], [-1.0f32, 2.0f32, 0.0f32], 3.0f32,
+        128u32, 777u32, [0.08f32, 0.06f32, 0.07f32], 1.1f32, 10.0f32, 0.30f32, 0.65f32, 2u32, 1u32,
+    )
+    assert n2 == 128u32
+    assert sim.field.active_count == 32768u32
+    assert sim.field.spawn_cursor == 60u32
+    assert sim.field.workgroups() == 512u32
+    dev.begin_frame()
+    sim.sync_gpu(mut dev, .None, 1.0f32 / 60.0f32, [0.0f32, 3.0f32, 10.0f32], 0.0f32)?
+    assert sim.dirty_count == 0u32
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    sim.encode_compute(mut enc2)
+    let f2 = dev.queue_submit(enc2)?
+    assert dev.complete_fence(f2)
+    let h2 = dev.finish_frame()
+    assert h2.compute_dispatches == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(c2) && c2 == h2.cmd_count
+
+    // Rewind tick cleanly resets seen packet keys and active count!
+    let pkt = make_debris_packet(
+        "wall", 1u32, 10u32, [0.0f32, 2.0f32, 0.0f32], [0.5f32, 0.4f32, 0.3f32, 0.0f32],
+        [0.8f32, 0.0f32, 0.0f32, 0.2f32], [0.0f32, 2.0f32, 0.0f32, 3.0f32],
+        [0.08f32, 10.0f32, 9.81f32, 0.35f32], [4.0f32, 0.4f32, 5.0f32, 1.0f32],
+        0.0f32, 24u32, 24u32, 2u32, [0.0f32, 0.0f32, 0.0f32], false, 5.0f32,
+    )
+    assert sim.ingest_packets([pkt], 10u32, 0.0f32) == 24u32
+    assert sim.ingest_packets([pkt], 11u32, 0.0f32) == 0u32 // deduplicated on forward tick
+    // Rewinding to tick 5 resets and re-emits packet cleanly!
+    assert sim.ingest_packets([pkt], 5u32, 0.0f32) == 24u32
+    assert sim.field.active_count == 24u32
+}

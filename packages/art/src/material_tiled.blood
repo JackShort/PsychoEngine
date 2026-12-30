@@ -654,6 +654,24 @@ pub fn vt_resize_rgba_triangle(src: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
     out
 }
 
+// Check the reader's contract before computing a pixel count or encoding
+// any JPEG. Large textures use the page stream above their base pyramid.
+priv fn mat1_source_pixels(slot: u32, edge: u32, flags: u32, color: u64, response: u64) -> u64 fails { ArtError } {
+    if !valid_material_layout(slot, edge, flags) {
+        if edge == 4096u32 || edge == 8192u32 {
+            fail .InvalidDimensions("4K and 8K materials require virtual pages. Use vt_encode_surface_stream")
+        }
+        if slot.to_u64() >= MAX_LAYERS { fail .LimitExceeded("material slot out of range") }
+        if !valid_material_flags(flags) { fail .InvalidData("invalid material flags") }
+        fail .InvalidDimensions("unsupported MAT1 material edge")
+    }
+    let pixels = edge.to_u64() * edge.to_u64()
+    if color != 4u64 * pixels || response != 4u64 * pixels {
+        fail .InvalidDimensions("MAT1 source buffer length mismatch")
+    }
+    pixels
+}
+
 /// Encodes one square RGBA8 `(color, response)` pair into a portable `MAT1` packet
 /// (JPEG color q=89, JPEG response q=88, raw deflate alpha+metal level 5), matching `surfaces.rs::encode`.
 /// Serial variant for `pub layer` call paths that disallow `SimPool`.
@@ -665,10 +683,7 @@ pub fn encode_mat1_from_rgba(
     color_rgba: [u8],
     response_rgba: [u8],
 ) -> Vec<u8> fails { ArtError } {
-    let n = (edge * edge).to_u64()
-    if color_rgba.len() != 4u64 * n || response_rgba.len() != 4u64 * n {
-        fail .InvalidDimensions("MAT1 source buffer length mismatch")
-    }
+    let n = mat1_source_pixels(slot, edge, flags, color_rgba.len(), response_rgba.len())?
     let rgb = Vec.filled<u8>(3u64 * n, 0u8)
     let resp = Vec.filled<u8>(3u64 * n, 0u8)
     let extra = Vec.filled<u8>(2u64 * n, 0u8)
@@ -701,10 +716,7 @@ pub fn encode_mat1_from_rgba_parallel(
     color_rgba: [u8],
     response_rgba: [u8],
 ) -> Vec<u8> fails { ArtError } {
-    let n = (edge * edge).to_u64()
-    if color_rgba.len() != 4u64 * n || response_rgba.len() != 4u64 * n {
-        fail .InvalidDimensions("MAT1 source buffer length mismatch")
-    }
+    let n = mat1_source_pixels(slot, edge, flags, color_rgba.len(), response_rgba.len())?
     let rgb = Vec.filled<u8>(3u64 * n, 0u8)
     let resp = Vec.filled<u8>(3u64 * n, 0u8)
     let extra = Vec.filled<u8>(2u64 * n, 0u8)

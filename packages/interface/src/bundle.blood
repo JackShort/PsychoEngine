@@ -98,21 +98,27 @@ pub fn Package.empty() -> Package {
 
 pub fn Package.add_image(mut pkg: Package, move img: ImageAsset) fails { UiError } {
     let existing: Option<u64> = .None
-    for i in 0u64..pkg.images.view().len() {
-        if pkg.images.view()[i].name == img.name {
-            existing = .Some(i)
-            break
+    {
+        let images_v: view Vec<ImageAsset> = pkg.images.view()
+        for i in 0u64..images_v.len() {
+            if images_v[i].name == img.name {
+                existing = .Some(i)
+                break
+            }
         }
     }
     match existing {
         .Some(i) => { let images = pkg.images.edit(); images[0u64][i] = move img }
         .None => {
-            if pkg.images.view().len() >= MAX_IMAGES {
-                fail UiError.LimitExceeded("UI image budget exceeded")
-            }
-            // Insert in sorted name order matching Rust `BTreeMap<String, Image>`
             let ins: u64 = 0u64
-            while ins < pkg.images.view().len() && pkg.images.view()[ins].name < img.name { ins += 1u64 }
+            {
+                let images_v: view Vec<ImageAsset> = pkg.images.view()
+                if images_v.len() >= MAX_IMAGES {
+                    fail UiError.LimitExceeded("UI image budget exceeded")
+                }
+                // Insert in sorted name order matching Rust `BTreeMap<String, Image>`
+                while ins < images_v.len() && images_v[ins].name < img.name { ins += 1u64 }
+            }
             let images = pkg.images.edit()
             images[0u64].push(move img)
             let j = images[0u64].len() - 1u64
@@ -122,8 +128,9 @@ pub fn Package.add_image(mut pkg: Package, move img: ImageAsset) fails { UiError
             }
         }
     }
-    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.view().len())
-    for i in 0u64..pkg.images.view().len() { sizes.push(pkg.images.view()[i].size) }
+    let images_v: view Vec<ImageAsset> = pkg.images.view()
+    let sizes = Vec.with_capacity<[u32; 2]>(images_v.len())
+    for i in 0u64..images_v.len() { sizes.push(images_v[i].size) }
     pkg.atlas_size = image_atlas_size(sizes.view_of(), NATIVE_MAX_EDGE)?
 }
 
@@ -147,22 +154,25 @@ pub fn Package.add_font_face(mut pkg: Package, name: str, move bytes: Vec<u8>, f
 
 pub fn Package.refresh_atlas_size(mut pkg: Package, native: bool) fails { UiError } {
     let max_edge = if native { NATIVE_MAX_EDGE } else { ATLAS_MAX_EDGE }
-    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.view().len())
-    for i in 0u64..pkg.images.view().len() { sizes.push(pkg.images.view()[i].size) }
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    let sizes = Vec.with_capacity<[u32; 2]>(images.len())
+    for i in 0u64..images.len() { sizes.push(images[i].size) }
     pkg.atlas_size = image_atlas_size(sizes.view_of(), max_edge)?
 }
 
 pub fn Package.find_image_size(pkg: Package, name: str) -> Option<[u32; 2]> {
-    for i in 0u64..pkg.images.view().len() {
-        if pkg.images.view()[i].name == name { return .Some(pkg.images.view()[i].size) }
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    for i in 0u64..images.len() {
+        if images[i].name == name { return .Some(images[i].size) }
     }
     .None
 }
 
 pub fn Package.inline_image_dims(pkg: Package) -> Vec<InlineImageDim> {
-    let out = Vec.with_capacity<InlineImageDim>(pkg.images.view().len())
-    for i in 0u64..pkg.images.view().len() {
-        out.push(InlineImageDim { name: pkg.images.view()[i].name.clone(), size: pkg.images.view()[i].size })
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    let out = Vec.with_capacity<InlineImageDim>(images.len())
+    for i in 0u64..images.len() {
+        out.push(InlineImageDim { name: images[i].name.clone(), size: images[i].size })
     }
     out
 }
@@ -173,17 +183,19 @@ pub fn Package.refresh_digest(mut pkg: Package) {
     h.update_str(pkg.config.theme)
     h.update_str(pkg.config.locale)
     h.update(pkg.code.view_of())
-    h.update_u32_le(pkg.fonts.faces.view().len().to_u32())
-    for i in 0u64..pkg.fonts.faces.view().len() {
-        h.update_str(pkg.fonts.faces.view()[i].name)
-        h.update(pkg.fonts.faces.view()[i].bytes.view_of())
+    let faces: view Vec<Font> = pkg.fonts.faces.view()
+    h.update_u32_le(faces.len().to_u32())
+    for i in 0u64..faces.len() {
+        h.update_str(faces[i].name)
+        h.update(faces[i].bytes.view_of())
     }
-    h.update_u32_le(pkg.images.view().len().to_u32())
-    for i in 0u64..pkg.images.view().len() {
-        h.update_str(pkg.images.view()[i].name)
-        h.update_u32_le(pkg.images.view()[i].size[0u64])
-        h.update_u32_le(pkg.images.view()[i].size[1u64])
-        h.update(pkg.images.view()[i].pixels.view_of())
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    h.update_u32_le(images.len().to_u32())
+    for i in 0u64..images.len() {
+        h.update_str(images[i].name)
+        h.update_u32_le(images[i].size[0u64])
+        h.update_u32_le(images[i].size[1u64])
+        h.update(images[i].pixels.view_of())
     }
     pkg.digest = h.finish_hex()
 }
@@ -274,13 +286,15 @@ pub fn Package.encode_pui(pkg: Package, raw_css: str) -> Vec<u8> fails { UiError
 pub fn Package.encode_pui_for(pkg: Package, raw_css: str, native: bool) -> Vec<u8> fails { UiError } {
     let limit = if native { NATIVE_MAX_PACKAGE_BYTES } else { MAX_PACKAGE_BYTES }
     let max_edge = if native { NATIVE_MAX_EDGE } else { ATLAS_MAX_EDGE }
-    if pkg.fonts.faces.view().len() > MAX_FONT_FACES { fail UiError.LimitExceeded("UI font budget exceeded") }
-    if pkg.images.view().len() > MAX_IMAGES { fail UiError.LimitExceeded("UI image budget exceeded") }
+    let faces: view Vec<Font> = pkg.fonts.faces.view()
+    let images: view Vec<ImageAsset> = pkg.images.view()
+    if faces.len() > MAX_FONT_FACES { fail UiError.LimitExceeded("UI font budget exceeded") }
+    if images.len() > MAX_IMAGES { fail UiError.LimitExceeded("UI image budget exceeded") }
     if pkg.config.strings.len() > MAX_LOCALES { fail UiError.LimitExceeded("UI locale budget exceeded") }
     if pkg.config.themes.len() > MAX_THEMES { fail UiError.LimitExceeded("UI theme budget exceeded") }
 
-    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.view().len())
-    for i in 0u64..pkg.images.view().len() { sizes.push(pkg.images.view()[i].size) }
+    let sizes = Vec.with_capacity<[u32; 2]>(images.len())
+    for i in 0u64..images.len() { sizes.push(images[i].size) }
     let _ = image_atlas_size(sizes.view_of(), max_edge)?
 
     let meta = std.json.object()
@@ -298,18 +312,18 @@ pub fn Package.encode_pui_for(pkg: Package, raw_css: str, native: bool) -> Vec<u
     if !(pkg.config.presentation is .Null) { meta.push("presentation", pkg.config.presentation) }
     if pkg.config.plane is .Some(pl) { meta.push("plane", pl.to_json()) }
 
-    let font_names = Vec.with_capacity<std.json.Value>(pkg.fonts.faces.view().len())
-    for i in 0u64..pkg.fonts.faces.view().len() {
-        font_names.push(j_str(pkg.fonts.faces.view()[i].name))
+    let font_names = Vec.with_capacity<std.json.Value>(faces.len())
+    for i in 0u64..faces.len() {
+        font_names.push(j_str(faces[i].name))
     }
     meta.push("fonts", j_list(font_names))
 
-    let img_meta = Vec.with_capacity<std.json.Value>(pkg.images.view().len())
-    for i in 0u64..pkg.images.view().len() {
+    let img_meta = Vec.with_capacity<std.json.Value>(images.len())
+    for i in 0u64..images.len() {
         let im = std.json.object()
-        im.push("name", j_str(pkg.images.view()[i].name))
-        im.push("w", j_u64(pkg.images.view()[i].size[0u64].to_u64()))
-        im.push("h", j_u64(pkg.images.view()[i].size[1u64].to_u64()))
+        im.push("name", j_str(images[i].name))
+        im.push("w", j_u64(images[i].size[0u64].to_u64()))
+        im.push("h", j_u64(images[i].size[1u64].to_u64()))
         img_meta.push(im.finish())
     }
     meta.push("images", j_list(img_meta))
@@ -321,11 +335,11 @@ pub fn Package.encode_pui_for(pkg: Package, raw_css: str, native: bool) -> Vec<u
     push_slice_u8(mut out, PUI_MAGIC)
     push_pui_record(mut out, header_bytes)
     push_pui_record(mut out, pkg.code.view_of())
-    for i in 0u64..pkg.fonts.faces.view().len() {
-        push_pui_record(mut out, pkg.fonts.faces.view()[i].bytes.view_of())
+    for i in 0u64..faces.len() {
+        push_pui_record(mut out, faces[i].bytes.view_of())
     }
-    for i in 0u64..pkg.images.view().len() {
-        push_pui_record(mut out, pkg.images.view()[i].pixels.view_of())
+    for i in 0u64..images.len() {
+        push_pui_record(mut out, images[i].pixels.view_of())
     }
     if out.len() > limit {
         fail UiError.LimitExceeded("UI package exceeds ${fmt_u64(limit >> 20u64)} MiB")
@@ -507,7 +521,8 @@ pub fn Package.from_project_assets(
     pkg.refresh_atlas_size(native)?
     if pkg.config.plane is .Some(pl) {
         let img_set = Fields.new()
-        for i in 0u64..pkg.images.view().len() { let _ = img_set.insert(pkg.images.view()[i].name.clone(), "1") }
+        let images_v: view Vec<ImageAsset> = pkg.images.view()
+        for i in 0u64..images_v.len() { let _ = img_set.insert(images_v[i].name.clone(), "1") }
         pl.check(img_set, MAX_QUADS)?
         pl.check_sizes(pkg.inline_image_dims().view_of())?
     }

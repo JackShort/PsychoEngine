@@ -25,11 +25,21 @@ pub struct Lens {
     pub grade: Option<Grade> = .None
     pub optics: Option<CameraOptics> = .None
     pub arm: Option<LensArm> = .None
+    /// Minimum horizontal framing at this width / height. A narrower picture
+    /// widens its vertical FOV at presentation, up to the 155 degree limit.
+    pub reference_aspect: Option<f32> = .None
 }
 
 /// The camera at the start of a game. That is a jump, there is nothing before it.
 pub fn Lens.opening(eye: [f32; 3], target: [f32; 3], fov: f32) -> Lens {
     Lens { eye: eye, target: target, fov: fov, roll: 0.0f32, cut: true, focus: 0.0f32 }
+}
+
+pub fn Lens.validate_reference_aspect(reference: Option<f32>) -> Result<(), str> {
+    if reference is .Some(r) && !(r > 0.0f32 && std.f32.is_finite(r)) {
+        return .Err("camera.referenceAspect requires a positive finite width / height")
+    }
+    .Ok(())
 }
 
 pub fn Lens.validate_probe_target(point: Option<[f32; 3]>) -> Result<(), str> {
@@ -111,6 +121,7 @@ fn Lens.read(text: str, base: Option<Lens>, request: bool, presentation: bool) -
         }
         l.target = f.triple("target", l.target)
         l.fov = f.number("fov", l.fov)
+        l.reference_aspect = f.maybe_number("referenceAspect")
         l.roll = f.number("roll", 0.0f32)
         l.cut = f.flag("cut", false)
         l.focus = f.number("focus", 0.0f32)
@@ -187,6 +198,7 @@ pub fn push_lens_json(mut jb: JsonBuf, l: Lens) {
     jb.push_f32_3(l.target)
     jb.push_raw(",\"fov\":")
     jb.push_f32(l.fov)
+    if l.reference_aspect is .Some(r) { jb.push_raw(",\"referenceAspect\":"); jb.push_f32(r) }
     jb.push_raw(",\"roll\":")
     jb.push_f32(l.roll)
     if l.up is .Some(axis) { jb.push_raw(",\"up\":"); jb.push_f32_3(axis) }
@@ -216,6 +228,7 @@ pub fn Project.opening_lens(p: Project) -> Option<Lens> {
         let e = p.scene.entities[i]
         if e.camera is .Some(c) {
             let lens = Lens.opening(p.position(e), c.target, c.fov)
+            lens.reference_aspect = c.reference_aspect
             lens.viewmodel_fov = c.viewmodel_fov
             lens.viewmodel_near_meters = c.viewmodel_near_meters
             lens.viewmodel = c.viewmodel
@@ -648,7 +661,7 @@ fn ActorLook.clock_between(p: ActorLook, seconds: f32, old: ActorLook, old_secon
 /// Whether something in the world can move or change this entity while the game runs. Only these
 /// have a pose. The camera, lights and what just stands there have none.
 pub fn Entity.has_pose(e: Entity) -> bool {
-    !(e.body is .None) || !(e.driver is .None) || !e.plugin_data.is_empty()
+    !(e.body is .None) || !(e.soft_body is .None) || !(e.driver is .None) || !e.plugin_data.is_empty()
 }
 
 /// A clock of an animation, `rate` ticks later. A clock that stands on a whole tick is counted in

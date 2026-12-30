@@ -616,3 +616,132 @@ test "ue6_verify_pbt_gpu_pcg_and_higen_invariants" {
         cb[0u64] >= pb[0u64] && cb[2u64] <= pb[2u64] && cb[1u64] >= pb[1u64] && cb[3u64] <= pb[3u64]
     }
 }
+
+// ============================================================================
+// 5. Integration Tests: `geometry.pcg`, `geometry.scatter`, `geometry.mesh`
+//    Authoring Command Wiring for Hi-Gen, 3-Tier QEM HLOD & GPU PCG Plan
+// ============================================================================
+
+test "ue6_t2_c_geometry_pcg_higen_hlod_gpu_plan_and_parity" {
+    // Command count MUST stay strictly 21 (preserving workspace `total_commands == 267u64`)!
+    assert pcg_command_defs().len() == 21u64
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(PcgAuthorPlugin.new(), mut reg)?
+    assert reg.len() == 21u64
+
+    // Build a project with terrain + 2 prefabs (`pine` sphere/cylinder + `cabin` box)
+    let p_base = PcgProject.blank()
+    p_base.terrain = make_test_hilly_terrain_with_water()
+    let pine_c = Components.default()
+    let pine_v = Visual.default()
+    pine_v.kind = "sphere"
+    pine_v.size = [3.0f32, 6.0f32, 3.0f32]
+    pine_v.color = "#286e2e"
+    pine_v.roughness = 0.78f32
+    pine_c.visual = .Some(move pine_v)
+    let _ = p_base.prefabs.insert("pine", move pine_c)
+
+    let cabin_c = Components.default()
+    let cabin_v = Visual.default()
+    cabin_v.kind = "box"
+    cabin_v.size = [6.0f32, 5.0f32, 4.0f32]
+    cabin_v.color = "#8c4a32"
+    cabin_v.roughness = 0.85f32
+    cabin_c.visual = .Some(move cabin_v)
+    let _ = p_base.prefabs.insert("cabin", move cabin_c)
+
+    // 1. Standard `geometry.pcg` WITHOUT higen/hlod/gpuPlan MUST preserve 100% parity (no extra keys!)
+    let p_plain = p_base.clone_project()
+    let plain_args = parse_json_str(
+        "{\"id\":\"grove\",\"recipe\":{\"seed\":77,\"nodes\":[{\"id\":\"pts\",\"type\":\"sample\",\"mode\":\"grid\",\"bounds\":[-40,-40,40,40],\"spacing\":18.0},{\"id\":\"filt\",\"type\":\"filter\",\"input\":\"pts\",\"maxSlopeDegrees\":35.0},{\"id\":\"spawn_pines\",\"type\":\"spawnPrefab\",\"input\":\"filt\",\"prefab\":\"pine\",\"maxInstances\":16}]}}",
+    )?
+    let plain_rep = edit_op(mut p_plain, "geometry.pcg", plain_args)?
+    let plain_info = jget(plain_rep, "info") ?? jnull()
+    assert !jhas(plain_info, "higen")
+    assert !jhas(plain_info, "hlod")
+    assert !jhas(plain_info, "gpuPlan")
+    let plain_spawned = jget_u64(plain_info, "instances") ?? 0u64
+    assert plain_spawned >= 4u64
+
+    // 2. Full `geometry.pcg` WITH `higen: true`, `hlod: { enabled, cellSize, tiers }`, and `gpuPlan: true`!
+    let p_ue6 = p_base.clone_project()
+    let ue6_args = parse_json_str(
+        "{\"id\":\"grove\",\"higen\":true,\"hlod\":{\"enabled\":true,\"cellSize\":64,\"tiers\":[0,1,2],\"targetRatio\":0.25},\"gpuPlan\":true,\"recipe\":{\"seed\":77,\"nodes\":[{\"id\":\"pts\",\"type\":\"sample\",\"mode\":\"grid\",\"bounds\":[-40,-40,40,40],\"spacing\":18.0},{\"id\":\"filt\",\"type\":\"filter\",\"input\":\"pts\",\"maxSlopeDegrees\":35.0},{\"id\":\"spawn_pines\",\"type\":\"spawnPrefab\",\"input\":\"filt\",\"prefab\":\"pine\",\"maxInstances\":16}]}}",
+    )?
+    let ue6_rep = edit_op(mut p_ue6, "geometry.pcg", ue6_args)?
+    let info = jget(ue6_rep, "info") ?? jnull()
+    // Spawned instances remain identical to plain PCG graph!
+    assert (jget_u64(info, "instances") ?? 0u64) == plain_spawned
+
+    // Verify 3-tier Hi-Gen report
+    let higen = jget(info, "higen") ?? jnull()
+    assert jget_bool(higen, "enabled") == .Some(true)
+    assert (jget_u64(higen, "totalResidentCells") ?? 0u64) == 43u64 // 9 + 9 + 25
+    assert (jget_u64(higen, "totalResidentInstances") ?? 0u64) > 0u64
+    assert (jget_str(higen, "windowDigest") ?? "").len() == 64u64
+
+    // Verify GPU PCG DrawIndexedIndirect plan report
+    let gplan = jget(info, "gpuPlan") ?? jnull()
+    assert jget_bool(gplan, "enabled") == .Some(true)
+    assert jget_bool(gplan, "wgslValid") == .Some(true)
+    assert (jget_u64(gplan, "configBytesLen") ?? 0u64) == 96u64
+    assert (jget_u64(gplan, "fieldBytesLen") ?? 0u64) == 64u64
+    let indirect = jget(gplan, "indirect") ?? jnull()
+    assert (jget_u64(indirect, "totalEvaluated") ?? 0u64) > 0u64
+    assert (jget_u64(indirect, "instanceCount") ?? 0u64) > 0u64
+    assert (jget_str(gplan, "digest") ?? "").len() == 64u64
+
+    // Verify 3-tier QEM HLOD report across spatial cells
+    let hlod = jget(info, "hlod") ?? jnull()
+    assert jget_bool(hlod, "enabled") == .Some(true)
+    assert (jget_u64(hlod, "cellCount") ?? 0u64) >= 1u64
+    assert (jget_u64(hlod, "hlod0DrawCalls") ?? 0u64) >= 1u64
+    assert (jget_u64(hlod, "hlod1DrawCalls") ?? 0u64) >= 1u64
+    let src_tris = jget_u64(hlod, "totalSourceTriangles") ?? 0u64
+    let h1_tris = jget_u64(hlod, "totalHlod1Triangles") ?? 0u64
+    assert src_tris > 100u64 && h1_tris > 0u64 && h1_tris < src_tris
+    assert (jget_f32(hlod, "averageReductionRatio") ?? 0.0f32) > 0.5f32
+
+    // 3. `geometry.scatter` with optional `gpuPlan: true` and `higen: true`
+    let scatter_args = parse_json_str(
+        "{\"gpuPlan\":true,\"higen\":{\"enabled\":true,\"focus\":[0,0]},\"items\":[{\"state\":{\"seed\":19,\"stream\":\"rocks\"},\"count\":64,\"bounds\":[-30,-30,30,30],\"spacing\":2.0,\"maxSlopeDegrees\":35.0}]}",
+    )?
+    let sc_res = inspect_at(p_base, "rev-1", "geometry.scatter", scatter_args)?
+    let .Some(.List { items: sc_rows }) = jget(sc_res, "rows") else { assert false; return }
+    assert sc_rows.len() == 1u64
+    let sc_row = sc_rows[0u64]
+    assert jget_bool(jget(sc_row, "gpuPlan") ?? jnull(), "wgslValid") == .Some(true)
+    assert (jget_u64(jget(jget(sc_row, "gpuPlan") ?? jnull(), "indirect") ?? jnull(), "totalEvaluated") ?? 0u64) >= 16u64
+    assert (jget_u64(jget(sc_row, "higen") ?? jnull(), "totalResidentCells") ?? 0u64) == 43u64
+
+    // 4. `geometry.mesh` with optional `hlod` 3-tier QEM baking (stateless read via PcgAuthorPlugin!)
+    let sphere_m = hlod_make_uv_sphere(2.5f32, 2.5f32, 8u32, 12u32)?
+    let pos_j = Vec.with_capacity<std.json.Value>(sphere_m.positions.len())
+    for vi in 0u64..sphere_m.positions.len() { pos_j.push(jvec3(sphere_m.positions[vi])) }
+    let mesh_obj = JObj.new()
+    mesh_obj.put("positions", jlist(move pos_j))
+    mesh_obj.put("indices", ju32_list(sphere_m.indices.view_of()))
+    let item_obj = JObj.new()
+    item_obj.put("mesh", mesh_obj.build())
+    let items_l = Vec.with_capacity<std.json.Value>(1u64)
+    items_l.push(item_obj.build())
+    let mesh_args = JObj.new()
+    mesh_args.put("items", jlist(move items_l))
+    mesh_args.put("hlod", parse_json_str("{\"enabled\":true,\"targetRatio\":0.25,\"tiers\":[0,1,2]}")?)
+
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-mesh")
+    let mesh_out_str = pe_plugin.AuthorPlugin.execute_command(
+        PcgAuthorPlugin.new(), mut ctx, "geometry.mesh", jencode_canonical(mesh_args.build()),
+    )?
+    let mesh_out = parse_json_str(mesh_out_str)?
+    let .Some(.List { items: m_rows }) = jget(mesh_out, "rows") else { assert false; return }
+    assert m_rows.len() == 1u64
+    let m_hlod = jget(m_rows[0u64], "hlod") ?? jnull()
+    assert jget_bool(m_hlod, "enabled") == .Some(true)
+    let mh1 = jget(m_hlod, "hlod1") ?? jnull()
+    let m_src = jget_u64(mh1, "sourceTriangles") ?? 0u64
+    let m_sim = jget_u64(mh1, "simplifiedTriangles") ?? 0u64
+    assert m_src == 168u64 && m_sim > 0u64 && m_sim < m_src
+    let mh2 = jget(m_hlod, "hlod2") ?? jnull()
+    assert (jget_u64(mh2, "impostorCardCount") ?? 0u64) == 3u64
+}

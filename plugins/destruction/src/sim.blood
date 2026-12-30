@@ -9,6 +9,7 @@ namespace pe_destruction
 pub const SNAPSHOT_VERSION_V1: u32     = 1u32
 pub const SNAPSHOT_VERSION_WIDE: u32   = 2u32
 pub const SNAPSHOT_VERSION_WRECKS: u32 = 3u32
+pub const SNAPSHOT_VERSION_SLICES: u32 = 4u32
 pub const MAX_SNAPSHOT_COLLECTIONS: u64 = 4096u64
 pub const MAX_SNAPSHOT_NODES: u64       = 1048576u64
 pub const MAX_SNAPSHOT_CONFIG: u64      = 268435456u64
@@ -30,6 +31,10 @@ pub struct DestructionState {
     pub models: WreckModels
     /// Breakable models runtime (single-entity + Cluster Unions + cache tracks).
     pub wrecks: Wrecks
+    /// Dynamic runtime impact-plane sliced meshes keyed by sorted entity ID (CoW per entity).
+    pub runtime_slices: pe_codec.SortedMap<std.Cow<RuntimeSlicedEntity>>
+    /// Global monotonic runtime-slice sequence counter (`0` when unused, keeping v1/v2/v3 snapshots bit-exact).
+    pub runtime_slice_seq: u32
     /// Derived 128-byte WebGPU debris source packets (rebuilt on `post_physics` and `restore`).
     pub debris_packets: std.Cow<Vec<DebrisPacket>>
     /// Embedded deterministic physics & terrain world for standalone / Wasm32 simulation.
@@ -49,6 +54,8 @@ pub fn DestructionState.default() -> DestructionState {
         nodes: pe_codec.SortedMap.new<NodeComponent>()
         models: WreckModels.new()
         wrecks: Wrecks.new()
+        runtime_slices: pe_codec.SortedMap.new<std.Cow<RuntimeSlicedEntity>>()
+        runtime_slice_seq: 0u32
         debris_packets: std.Cow.new(Vec.new<DebrisPacket>())
         physics: PhysicsWorld.new()
         water_sample: WaterHeightOverride.none()
@@ -63,7 +70,8 @@ pub fn DestructionState.strike(mut s: DestructionState, tick: u32, target: Optio
 }
 
 pub fn DestructionState.is_dormant(s: DestructionState) -> bool {
-    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.models.defs.len() == 0u64 && s.debris_packets.view().len() == 0u64
+    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.models.defs.len() == 0u64
+        && s.debris_packets.view().len() == 0u64 && s.runtime_slices.len() == 0u64
 }
 
 pub fn DestructionState.from_config(cfg: DestructionConfig) -> DestructionState fails { DestructionError } {
@@ -215,6 +223,13 @@ pub fn DestructionState.shift_all(mut s: DestructionState, delta: [f32; 3]) {
         }
     }
     s.wrecks.shift(delta)
+    if !s.runtime_slices.is_empty() {
+        let srows = s.runtime_slices.edit_vals()
+        for i in 0u64..srows.len() {
+            let own = srows[i].edit()
+            own[0u64].shift(delta)
+        }
+    }
     s.physics.shift_frame(delta)
 }
 
@@ -966,7 +981,18 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
 }
 
 pub fn DestructionState.snapshot_bytes(s: DestructionState) -> Vec<u8> {
-    frame_snapshot(s.snapshot_assemblies(), s.wrecks)
+    let inner = frame_snapshot(s.snapshot_assemblies(), s.wrecks)
+    if s.runtime_slices.is_empty() && s.runtime_slice_seq == 0u32 {
+        return move inner
+    }
+    let w = SnapWriter.new(false)
+    w.bytes([80u8, 69u8, 68u8, 69u8]) // "PEDE"
+    w.u32(SNAPSHOT_VERSION_SLICES)
+    w.u32(inner.len().to_u32())
+    w.bytes(inner.view_of())
+    let sb = encode_runtime_slices(s.runtime_slices, s.runtime_slice_seq)
+    w.bytes(sb.view_of())
+    w.out
 }
 
 /// The bytes of the assemblies with those of the breakable models behind them, if there is anything to
@@ -983,7 +1009,7 @@ pub fn frame_snapshot(move own: Vec<u8>, wrecks: Wrecks) -> Vec<u8> {
     w.out
 }
 
-pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fails { DestructionError } {
+priv fn DestructionState.restore_v1_v2_v3(mut s: DestructionState, bytes: [u8]) fails { DestructionError } {
     if bytes.len() < 8u64 { fail destr_err("truncated pe-destruction snapshot") }
     if bytes[0u64] != 80u8 || bytes[1u64] != 69u8 || bytes[2u64] != 68u8 || bytes[3u64] != 69u8 {
         fail destr_err("invalid pe-destruction snapshot magic")
@@ -1014,6 +1040,38 @@ pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fail
     s.restore_assemblies(own.view_of())?
     s.wrecks = move next_wrecks
     s.rebuild_derived()
+}
+
+pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fails { DestructionError } {
+    if bytes.len() < 8u64 { fail destr_err("truncated pe-destruction snapshot") }
+    if bytes[0u64] != 80u8 || bytes[1u64] != 69u8 || bytes[2u64] != 68u8 || bytes[3u64] != 69u8 {
+        fail destr_err("invalid pe-destruction snapshot magic")
+    }
+    let ver = bytes[4u64].to_u32()
+        | (bytes[5u64].to_u32() << 8u32)
+        | (bytes[6u64].to_u32() << 16u32)
+        | (bytes[7u64].to_u32() << 24u32)
+    if ver == SNAPSHOT_VERSION_SLICES {
+        if bytes.len() < 12u64 { fail destr_err("truncated pe-destruction v4 snapshot") }
+        let inner_len = (bytes[8u64].to_u32()
+            | (bytes[9u64].to_u32() << 8u32)
+            | (bytes[10u64].to_u32() << 16u32)
+            | (bytes[11u64].to_u32() << 24u32)).to_u64()
+        if 12u64 + inner_len > bytes.len() { fail destr_err("truncated pe-destruction v4 snapshot") }
+        let inner = Vec.with_capacity<u8>(inner_len)
+        for i in 0u64..inner_len { inner.push(bytes[12u64 + i]) }
+        let slice_len = bytes.len() - (12u64 + inner_len)
+        let slice_tail = Vec.with_capacity<u8>(slice_len)
+        for i in 0u64..slice_len { slice_tail.push(bytes[12u64 + inner_len + i]) }
+        let (next_slices, next_seq) = decode_runtime_slices(slice_tail.view_of())?
+        s.restore_v1_v2_v3(inner.view_of())?
+        s.runtime_slices = move next_slices
+        s.runtime_slice_seq = next_seq
+        return
+    }
+    s.restore_v1_v2_v3(bytes)?
+    s.runtime_slices = pe_codec.SortedMap.new<std.Cow<RuntimeSlicedEntity>>()
+    s.runtime_slice_seq = 0u32
 }
 
 pub impl pe_plugin.PluginState for DestructionState {
@@ -1265,14 +1323,348 @@ priv fn dispatch_structural_command<Bodies: AssemblyBodies>(
 
 /// Dispatch read-only destruction queries (`event`, `events`,
 /// `ownerMotion`, `handoff`, `signal`, `inspect`, `connection`, `select`, `field`, `clearance`,
-/// `support`, `emission`, `bursts`, `landings`, plus breakable model queries).
+/// `support`, `emission`, `bursts`, `landings`, breakable model queries, plus runtime slice &
+/// 32k GPU debris config queries `slices`/`runtimeSlices`/`gpuDebris`).
 pub fn DestructionState.script_query(s: DestructionState, method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
     if is_assembly_query(method) { return s.assembly_query(method, args, s.physics) }
     if method == "wreckClock" { return s.wrecks.clock.report(s.tick) }
+    if is_runtime_slice_query(method) { return s.runtime_slice_query(method, args) }
     match wreck_query(s.wrecks, s.models, method, args, s.physics.scene()) {
         .Some(v) => v
         .None => fail destr_err("unknown destruction query destruction.$method")
     }
+}
+
+fn is_runtime_slice_query(method: str) -> bool {
+    method == "slices" || method == "runtimeSlices" || method == "gpuDebris"
+}
+
+fn is_runtime_slice_command(method: str) -> bool {
+    method == "slice" || method == "runtimeSlice" || method == "clearSlices"
+}
+
+/// Read-only CoW `.view()` query for runtime-sliced meshes (`slices` / `runtimeSlices`)
+/// and 32k GPU debris / runtime slicer configuration (`gpuDebris`).
+pub fn DestructionState.runtime_slice_query(s: DestructionState, method: str, args: std.json.Value) -> std.json.Value {
+    if method == "gpuDebris" {
+        let total_chunks: u64 = 0u64
+        for i in 0u64..s.runtime_slices.len() {
+            let shared: view std.Cow<RuntimeSlicedEntity> = s.runtime_slices.val(i)
+            total_chunks += shared.view().chunks.len()
+        }
+        let o = JObj.new()
+        o.put("enabled", jbool(s.config.gpu_debris_32k))
+        o.put("maxDebris", ju32(s.config.max_debris))
+        o.put("effectiveCapacity", ju32(s.config.effective_gpu_debris_capacity()))
+        o.put("runtimeSlice", jbool(s.config.runtime_slice))
+        o.put("runtimeSliceMaxDepth", ju32(s.config.runtime_slice_max_depth.to_u32()))
+        o.put("runtimeSliceMaxPieces", ju32(s.config.runtime_slice_max_pieces))
+        o.put("runtimeSliceEntities", ju64(s.runtime_slices.len()))
+        o.put("runtimeSliceChunks", ju64(total_chunks))
+        o.put("runtimeSliceSequence", ju32(s.runtime_slice_seq))
+        o.put("debrisPackets", ju64(s.debris_packets.view().len()))
+        return o.build()
+    }
+    let target_opt = jget_str(args, "target")
+    if target_opt is .Some(tgt) && !tgt.is_empty() {
+        let o = JObj.new()
+        if s.runtime_slices.get_view(tgt) is .Some(shared) {
+            o.put("available", jbool(true))
+            o.put("entity", shared.view().to_json())
+        } else {
+            o.put("available", jbool(false))
+            o.put("target", jstr(tgt))
+            o.put("chunkCount", ju64(0u64))
+            o.put("chunks", jlist(Vec.new<std.json.Value>()))
+        }
+        return o.build()
+    }
+    let ents = JObj.new()
+    let total_chunks: u64 = 0u64
+    for i in 0u64..s.runtime_slices.len() {
+        let .Some(id) = s.runtime_slices.key_at(i) else { continue }
+        let shared: view std.Cow<RuntimeSlicedEntity> = s.runtime_slices.val(i)
+        total_chunks += shared.view().chunks.len()
+        ents.put(id.to_owned(), shared.view().to_json())
+    }
+    let o = JObj.new()
+    o.put("sequence", ju32(s.runtime_slice_seq))
+    o.put("count", ju64(s.runtime_slices.len()))
+    o.put("chunkCount", ju64(total_chunks))
+    o.put("entities", ents.build())
+    o.build()
+}
+
+priv fn breakable_world_box_mesh<P: WreckStands>(
+    def: WreckDef, id: str, stands: P,
+) -> Option<RuntimeMesh> {
+    let t = def.table
+    if t.parts.is_empty() { return .None }
+    let base = WreckStands.stand(stands, id) ?? Motion.still()
+    let lo = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+    let hi = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+    for i in 0u64..t.parts.len() {
+        let p = t.parts[i]
+        let sx = [-p.half[0u64], p.half[0u64]]
+        let sy = [-p.half[1u64], p.half[1u64]]
+        let sz = [-p.half[2u64], p.half[2u64]]
+        for ix in 0u64..2u64 {
+            for iy in 0u64..2u64 {
+                for iz in 0u64..2u64 {
+                    let wp = base.at([p.center[0u64] + sx[ix], p.center[1u64] + sy[iy], p.center[2u64] + sz[iz]])
+                    for c in 0u64..3u64 {
+                        if wp[c] < lo[c] { lo[c] = wp[c] }
+                        if wp[c] > hi[c] { hi[c] = wp[c] }
+                    }
+                }
+            }
+        }
+    }
+    if hi[0u64] <= lo[0u64] || hi[1u64] <= lo[1u64] || hi[2u64] <= lo[2u64] { return .None }
+    let density = if t.matter.density > 0.0f32 { t.matter.density } else { 2400.0f32 }
+    .Some(RuntimeMesh.box(lo, hi, density))
+}
+
+priv fn collection_world_box_mesh(rt: CollectionRuntime) -> Option<RuntimeMesh> {
+    let n = rt.collection.count.to_u64()
+    if n == 0u64 || rt.collection.local.len() < n || rt.collection.radius.len() < n { return .None }
+    let rest = rt.collection.rest
+    let lo = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+    let hi = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+    for i in 0u64..n {
+        let l = rt.collection.local[i]
+        let r = rt.collection.radius[i]
+        for c in 0u64..3u64 {
+            let a = rest[c] + l[c] - pe_math.f32_max(r[c], 0.05f32)
+            let b = rest[c] + l[c] + pe_math.f32_max(r[c], 0.05f32)
+            if a < lo[c] { lo[c] = a }
+            if b > hi[c] { hi[c] = b }
+        }
+    }
+    if hi[0u64] <= lo[0u64] || hi[1u64] <= lo[1u64] || hi[2u64] <= lo[2u64] { return .None }
+    .Some(RuntimeMesh.box(lo, hi, 2400.0f32))
+}
+
+priv fn nearest_chunk_index(chunks: [RuntimeSlicedChunkState], pt: [f32; 3]) -> Option<u64> {
+    if chunks.is_empty() { return .None }
+    let best_i = 0u64
+    let best_d2 = 1.0e30f32
+    for i in 0u64..chunks.len() {
+        let com = chunks[i].props.center_of_mass
+        let dx = com[0u64] - pt[0u64]
+        let dy = com[1u64] - pt[1u64]
+        let dz = com[2u64] - pt[2u64]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_i = i
+        }
+    }
+    .Some(best_i)
+}
+
+/// Executes deterministic `< 1 ms` runtime impact-plane slicing (`slice` / `runtimeSlice` / `clearSlices`),
+/// mutating ONLY the target entity's `std.Cow<RuntimeSlicedEntity>` so untouched entities stay shared.
+@overflow(wrap)
+pub fn DestructionState.runtime_slice_command<P: WreckStands>(
+    mut s: DestructionState,
+    method: str,
+    args: std.json.Value,
+    stands: P,
+    tick: u32,
+) -> std.json.Value fails { DestructionError } {
+    if method == "clearSlices" {
+        let target_opt = jget_str(args, "target")
+        if target_opt is .Some(tgt) && !tgt.is_empty() {
+            let removed = s.runtime_slices.remove(tgt) is .Some(_)
+            return Reply.ok(if removed { 1u32 } else { 0u32 }, tick).to_json()
+        }
+        let n = s.runtime_slices.len().to_u32()
+        s.runtime_slices = pe_codec.SortedMap.new<std.Cow<RuntimeSlicedEntity>>()
+        return Reply.ok(n, tick).to_json()
+    }
+
+    let target = jget_str(args, "target") ?? ""
+    if target.is_empty() {
+        return Reply.fail(MALFORMED).to_json()
+    }
+    let chunk_id_req: u32 = match jget(args, "chunkId") {
+        .Some(v) => if v is .Null { 0u32 } else { j_as_u32_exact(v) ?? 0u32 }
+        .None => 0u32
+    }
+
+    // Resolve source closed watertight mesh:
+    // 1. Explicit chunkId inside existing runtime_slices[target]
+    // 2. Explicit mesh geometry in args (`box`, `min`+`max`, `halfExtents`, `positions`+`indices`)
+    // 3. Existing runtime_slices[target] chunk nearest to `point`/`hitPos`
+    // 4. Breakable model bounds in `s.models.defs[target]`
+    // 5. Assembly bounds in `s.collections[target]`
+    let parent_mesh_opt: Option<RuntimeMesh> = .None
+    let replace_chunk_idx: Option<u64> = .None
+    let parent_chunk_id: u32 = 0u32
+
+    if chunk_id_req != 0u32 {
+        let .Some(shared) = s.runtime_slices.get_view(target) else {
+            return Reply.fail(ABSENT).to_json()
+        }
+        let ent = shared.view()
+        let found: Option<u64> = .None
+        for ci in 0u64..ent.chunks.len() {
+            if ent.chunks[ci].chunk_id == chunk_id_req {
+                found = .Some(ci)
+                break
+            }
+        }
+        let .Some(ci) = found else { return Reply.fail(NO_MATCH).to_json() }
+        parent_mesh_opt = .Some(ent.chunks[ci].mesh.duplicate())
+        replace_chunk_idx = .Some(ci)
+        parent_chunk_id = chunk_id_req
+    } else {
+        parent_mesh_opt = parse_runtime_mesh_from_args(args, 2400.0f32)?
+        if parent_mesh_opt is .None {
+            if s.runtime_slices.get_view(target) is .Some(shared) && !shared.view().chunks.is_empty() {
+                let probe = match jget(args, "point") {
+                    .Some(_) => arg_vec3(args, "point")
+                    .None => arg_vec3(args, "hitPos")
+                }
+                if nearest_chunk_index(shared.view().chunks.view_of(), probe) is .Some(ci) {
+                    parent_mesh_opt = .Some(shared.view().chunks[ci].mesh.duplicate())
+                    replace_chunk_idx = .Some(ci)
+                    parent_chunk_id = shared.view().chunks[ci].chunk_id
+                }
+            } else if s.models.defs.get_view(target) is .Some(def) {
+                parent_mesh_opt = breakable_world_box_mesh(def, target, stands)
+            } else if assembly_in(s.collections, target) is .Some(rt) {
+                parent_mesh_opt = collection_world_box_mesh(rt)
+            }
+        }
+    }
+
+    let .Some(parent_mesh) = move parent_mesh_opt else {
+        return Reply.fail(ABSENT).to_json()
+    }
+
+    let next_seq = s.runtime_slice_seq + 1u32
+    let default_seed = entity_key(target) ^ (tick * 2654435761u32) ^ (next_seq * 1447u32)
+    let (res, hit_pos, dir, cut_tris) = runtime_slice_mesh_args(
+        parent_mesh, args, s.config.slice_limits(), default_seed,
+    )?
+
+    if res.chunks.is_empty() {
+        let o = JObj.new()
+        o.put("accepted", jbool(false))
+        o.put("code", ju32(if res.capped_by_depth { RANGE } else { NO_MATCH }))
+        o.put("affected", ju32(0u32))
+        o.put("effective", ju32(tick))
+        o.put("target", jstr(target))
+        o.put("parentVolume", jf32(res.parent_volume))
+        o.put("totalChildVolume", jf32(0.0f32))
+        o.put("cutFaceTris", ju32(0u32))
+        o.put("cappedByDepth", jbool(res.capped_by_depth))
+        o.put("chunkCount", ju64(0u64))
+        o.put("chunks", jlist(Vec.new<std.json.Value>()))
+        return o.build()
+    }
+
+    s.runtime_slice_seq = next_seq
+    if !s.runtime_slices.contains(target) {
+        let _ = s.runtime_slices.insert(target.clone(), std.Cow.new(RuntimeSlicedEntity.new(target)))
+    }
+    let .Some(ent_idx) = s.runtime_slices.index_of(target) else {
+        return Reply.fail(ABSENT).to_json()
+    }
+    let srows = s.runtime_slices.edit_vals()
+    let own = srows[ent_idx].edit()
+    own[0u64].sequence = next_seq
+    own[0u64].last_tick = tick
+    own[0u64].total_slices += 1u32
+    own[0u64].hit_pos = hit_pos
+    own[0u64].impact_dir = dir
+    own[0u64].parent_volume = res.parent_volume
+    own[0u64].total_child_volume = res.total_child_volume
+    own[0u64].capped_by_depth = res.capped_by_depth
+    own[0u64].planes_used = move res.planes_used
+
+    let new_chunks_json = Vec.with_capacity<std.json.Value>(res.chunks.len())
+    let added = Vec.with_capacity<RuntimeSlicedChunkState>(res.chunks.len())
+    for ci in 0u64..res.chunks.len() {
+        let ch = res.chunks[ci]
+        let cid = own[0u64].next_chunk_id
+        own[0u64].next_chunk_id += 1u32
+        let st = RuntimeSlicedChunkState {
+            chunk_id: cid
+            parent_chunk_id
+            mesh: ch.mesh.duplicate()
+            props: ch.props
+            impulse_vel: ch.impulse_vel
+            impulse_ang_vel: ch.impulse_ang_vel
+            created_tick: tick
+        }
+        new_chunks_json.push(st.to_json())
+        added.push(move st)
+    }
+
+    if replace_chunk_idx is .Some(rm_idx) && rm_idx < own[0u64].chunks.len() {
+        let prior = std.mem.replace(mut own[0u64].chunks, Vec.new<RuntimeSlicedChunkState>())
+        let merged = Vec.with_capacity<RuntimeSlicedChunkState>(prior.len() - 1u64 + added.len())
+        let idx_c: u64 = 0u64
+        for old_ch in move prior {
+            if idx_c != rm_idx { merged.push(move old_ch) }
+            idx_c += 1u64
+        }
+        for nch in move added { merged.push(move nch) }
+        own[0u64].chunks = move merged
+    } else {
+        own[0u64].chunks = move added
+    }
+
+    let total_ent_chunks = own[0u64].chunks.len()
+    let o = JObj.new()
+    o.put("accepted", jbool(true))
+    o.put("code", ju32(0u32))
+    o.put("affected", ju32(new_chunks_json.len().to_u32()))
+    o.put("effective", ju32(tick))
+    o.put("target", jstr(target))
+    o.put("sequence", ju32(next_seq))
+    o.put("parentVolume", jf32(res.parent_volume))
+    o.put("totalChildVolume", jf32(res.total_child_volume))
+    o.put("cutFaceTris", ju32(cut_tris))
+    o.put("cappedByDepth", jbool(false))
+    o.put("chunkCount", ju64(new_chunks_json.len()))
+    o.put("totalEntityChunks", ju64(total_ent_chunks))
+    o.put("chunks", jlist(move new_chunks_json))
+    o.build()
+}
+
+/// Automatically triggers a deterministic runtime impact slice after a `strike` when
+/// `config.runtime_slice == true` or the struck breakable has `runtimeSlice: true`.
+pub fn DestructionState.maybe_auto_slice_on_strike<P: WreckStands>(
+    mut s: DestructionState, args: std.json.Value, stands: P, tick: u32,
+) {
+    let tgt = jget_str(args, "target") ?? ""
+    if tgt.is_empty() { return }
+    let .Some(def) = s.models.defs.get_view(tgt) else { return }
+    if !s.config.runtime_slice && !def.traits.runtime_slice { return }
+    let pt = arg_vec3(args, "point")
+    let dir: [f32; 3] = if jget(args, "to") is .Some(tv) && tv is .List { .. } {
+        let to = arg_vec3(args, "to")
+        let d = [to[0u64] - pt[0u64], to[1u64] - pt[1u64], to[2u64] - pt[2u64]]
+        if d[0u64]*d[0u64] + d[1u64]*d[1u64] + d[2u64]*d[2u64] > 1.0e-8f32 { d } else { [0.0f32, -0.25f32, -1.0f32] }
+    } else {
+        [0.0f32, -0.25f32, -1.0f32]
+    }
+    let dmg = arg_f32(args, "damage")
+    let imp = match jget_f32(args, "impulse") {
+        .Some(v) => pe_math.f32_max(v, 50.0f32)
+        .None => pe_math.f32_max(dmg * 4.0f32, 50.0f32)
+    }
+    let so = JObj.new()
+    so.put("target", jstr(tgt))
+    so.put("point", jvec3(pt))
+    so.put("direction", jvec3(dir))
+    so.put("impulse", jf32(imp))
+    so.put("pieces", ju32(4u32))
+    let _ = try s.runtime_slice_command("runtimeSlice", so.build(), stands, tick)
 }
 
 fn is_assembly_query(method: str) -> bool {
@@ -1348,13 +1740,23 @@ fn DestructionState.assembly_query<Bodies: AssemblyBodies>(
     query_landings_json(rt_opt, args)
 }
 
-/// Dispatch any of the 23 mutating Psychoscript destruction commands (11 assembly + 12 wreck).
+/// Dispatch any of the mutating Psychoscript destruction commands (11 assembly + 12 wreck
+/// + runtime impact-plane slicer `slice`/`runtimeSlice`/`clearSlices`).
 pub fn DestructionState.script_command(mut s: DestructionState, method: str, args: std.json.Value, tick_in: u32) -> std.json.Value fails { DestructionError } {
     let tick = if tick_in > s.tick { tick_in } else { s.tick }
+    if is_runtime_slice_command(method) {
+        let scene = s.physics.scene()
+        return s.runtime_slice_command(method, args, scene, tick)?
+    }
     if assembly_command(mut s.collections, method, args, tick, s.physics) is .Some(response) { return move response }
     let scene = s.physics.scene()
     match wreck_command(mut s.wrecks, s.models, method, args, mut s.physics, scene, scene, tick) {
-        .Ok(.Some(answer)) => answer
+        .Ok(.Some(answer)) => {
+            if method == "strike" && jget_bool(answer, "accepted") == .Some(true) {
+                s.maybe_auto_slice_on_strike(args, scene, tick)
+            }
+            answer
+        }
         .Ok(.None) => fail destr_err("unknown destruction command destruction.$method")
         .Err(why) => fail destr_err(why)
     }
@@ -1519,6 +1921,12 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
             }
             if prev.nodes.get_view(id) is .Some(nd) {
                 let _ = next.nodes.insert(id.clone(), nd.to_owned())
+            }
+            if prev.runtime_slices.get_view(id) is .Some(sliced) {
+                let _ = next.runtime_slices.insert(id.clone(), sliced.to_owned())
+                if sliced.view().sequence > next.runtime_slice_seq {
+                    next.runtime_slice_seq = sliced.view().sequence
+                }
             }
         }
         next.wrecks.carry_from(next.models, prev.wrecks, prev.models, info.carried_entities.view_of())

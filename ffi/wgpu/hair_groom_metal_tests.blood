@@ -1,0 +1,463 @@
+/// W10-G3 Real Apple M2 Max Metal GPU Verification Suite:
+///   - Uploads a real **100,000-strand groom** (`100,000` strands × `8` CVs = `800,000` vertices,
+///     `700,000` segments, `1,024` simulated guides) onto real Apple Silicon Metal GPU via Dawn.
+///   - Executes Pass 1 (`hair_guide_xpbd`) + Pass 2 (`hair_strand_interp`) across all 100,000 strands,
+///     measures real hardware Metal GPU timestamps (`QUERY_TIMESTAMP`), and reads back deformed CVs
+///     proving gravity/wind deformation, root pinning, head-capsule collision, and finite unit tangents!
+///   - Executes Pass 3 (`hair_dsm_clear` + `hair_dsm_front_depth` + `hair_dsm_raster`) +
+///     Pass 4 (`hair_dsm_resolve_marschner`) on real Metal GPU for BOTH Blonde and Dark Brown hair:
+///       * Front sunlit strands have high continuous DSM transmittance (`T > 0.85`)
+///       * Deep interior/back strands have smoothly decaying Beer-Lambert transmittance (`0.05 < T < 0.75`)
+///       * Blonde (low melanin) vs Dark Brown (high melanin) produces physically distinct
+///         Zinke Dual-Scattering energy & Marschner TT transmission!
+///   - Verifies `validation_errors == 0` on EVERY submission and `0` leaked GPU leases after `give_back`!
+namespace pe.ffi.wgpu
+
+priv fn hg_read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+priv fn hg_read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn hg_take_bytes(ctx: u64, req_id: u32, byte_len: u64) -> Vec<u8> needs { WgpuRaw, std.test.Asserts } {
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let got = -3i64
+    for _ in 0..10000 {
+        got = WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, byte_len))
+        if got != -3i64 { break }
+        let _ = WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+    }
+    assert got == byte_len.to_i64()
+    out
+}
+
+priv fn hg_exec_and_check(ctx: u64, mut k: pe_render.Keeper) needs { WgpuRaw, std.test.Asserts } {
+    let report = PeWgpuExecReport.zero()
+    let status = execute_stream(ctx, k.dev.stream.cmds.view_of(), k.dev.stream.payload.view_of(), mut report)
+    if status != 0i32 || report.validation_errors != 0u32 {
+        let why = Vec.filled<u8>(2000u64, 0u8)
+        let n = WgpuRaw.context_last_error(ctx, mut why.items.slice_mut(0u64, 2000u64))
+        let msg = why.to_str_range(0u64, std.num.min(n, 2000u64)) ?? "?"
+        std.test.assert_eq("Metal GPU error (status=${status}, errs=${report.validation_errors}): ${msg}", msg, "")
+    }
+    assert status == 0i32 && report.validation_errors == 0u32
+    k.dev.begin_frame()
+}
+
+priv fn hg_capsule_signed_dist(pt: pe_math.Vec3, cap: pe_render.HairColliderCapsuleGpu) -> f32 {
+    let aa = cap.a_radius.to_array()
+    let ba = cap.b_radius.to_array()
+    let pa = pe_math.Vec3.new(aa[0u64], aa[1u64], aa[2u64])
+    let pb = pe_math.Vec3.new(ba[0u64], ba[1u64], ba[2u64])
+    let ab = pb.sub(pa)
+    let ab2 = ab.dot(ab)
+    let t = if ab2 > 1.0e-8f32 { pe_math.f32_clamp(pt.sub(pa).dot(ab) / ab2, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let closest = pa.add(ab.scale(t))
+    let rad = aa[3u64] + (ba[3u64] - aa[3u64]) * t
+    pt.sub(closest).length() - rad
+}
+
+test "W10-G3 Metal GPU: 100,000-strand XPBD + interp + 4-layer DSM + Marschner Dual-Scattering with 0 errors and 0 leaks" {
+    provide { WgpuRaw, std.sys.SystemEnv, std.sys.SystemFs } {
+        let no_path: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_ALL, FLAG_VALIDATION, DX12_DXC, no_path,
+            0u32, 0u64, 0u64, 0u32,
+            FEAT_TIMESTAMP_QUERY,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        if ctx == 0u64 { assert false; return }
+        defer { WgpuRaw.context_destroy(ctx) }
+
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        let has_ts = (info.features & FEAT_TIMESTAMP_QUERY) != 0u32
+
+        // 1. Build real 100,000-strand x 8-CV groom (800,000 vertices, 700,000 segments, 1,024 guides)
+        let cfg = pe_render.HairGroomGenConfig.default_100k()
+        let asset = pe_render.HairGroomBuilder.build_scalp_groom(cfg)
+        assert asset.strand_count == 100_000u32 && asset.total_cvs == 800_000u32 && asset.total_segments == 700_000u32
+
+        // 2. Upload all buffers & compile all 6 compute pipelines on real Apple M2 Max Metal GPU
+        let k = pe_render.Keeper.new(512u32, 512u32, 512u64 << 20u64)
+        k.dev.set_features(info.features)
+        assert k.dev.leases.live_count() == 0u64
+
+        let stage = pe_render.HairGroomGpuStage.create(mut k, asset, 512u32)?
+        // Create 12-slot hardware timestamp query set (6 compute passes x begin/end) + resolve/readback buffers
+        let qset_opt: Option<pe_gpu_abi.QuerySet> = if has_ts {
+            .Some(k.dev.create_query_set(pe_gpu_abi.QUERY_TIMESTAMP, 12u32)?)
+        } else {
+            .None
+        }
+        let qset_id: Option<u32> = match qset_opt {
+            .Some(q) => .Some(q.id)
+            .None => .None
+        }
+        let ts_resolve = k.buffer(.Rest, "hg_ts_resolve", 256u64, gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)?
+        let ts_read = k.buffer(.Rest, "hg_ts_read", 256u64, gpu.BUF_MAP_READ)?
+
+        // Full 800,000-CV readback buffers (25.6 MB each) + 512x512 DSM front-depth map (1 MB)
+        let cvs_bytes = asset.total_cvs.to_u64() * 32u64
+        let dsm_front_bytes = 512u64 * 512u64 * 4u64
+        let live_rb = k.buffer(.Rest, "hg_live_rb", cvs_bytes, gpu.BUF_MAP_READ)?
+        let shaded_blonde_rb = k.buffer(.Rest, "hg_blonde_rb", cvs_bytes, gpu.BUF_MAP_READ)?
+        let shaded_dark_rb = k.buffer(.Rest, "hg_dark_rb", cvs_bytes, gpu.BUF_MAP_READ)?
+        let dsm_front_rb = k.buffer(.Rest, "hg_dsm_front_rb", dsm_front_bytes, gpu.BUF_MAP_READ)?
+
+        // Configure strong gravity + cross-wind + turbulence to verify real XPBD physics deformation
+        let sim_u = pe_render.HairSimParamsGpu.default_for(
+            asset.guide_count,
+            asset.cvs_per_strand,
+            asset.strand_count,
+            asset.colliders.len().to_u32(),
+        )
+        sim_u.wind_turb = std.simd.f32x4.from_array([5.5f32, 0.3f32, 1.8f32, 2.2f32])
+        sim_u.sim_dt = std.simd.f32x4.from_array([1.0f32 / 60.0f32, 0.03f32, 1.0e-5f32, 0.25f32])
+
+        // Overhead-front-backlit light & camera configuration so BOTH front sunlit strands (`T > 0.85`),
+        // interior strands (`0.05 < T < 0.75`), AND Marschner TT transmission are strongly exercised!
+        let light_dir = pe_math.Vec3.new(0.10f32, 0.42f32, -0.902f32).normalize()
+        let cam_pos = pe_math.Vec3.new(0.0f32, 1.55f32, 1.15f32)
+        let (light_vp, depth_range_m, texel_world_m) = pe_render.hair_dsm_ortho_light_matrix(
+            asset.bounds_min, asset.bounds_max, light_dir, 512u32,
+        )
+        let dsm_u = pe_render.HairDsmParamsGpu {
+            light_view_proj: pe_render.Mat4Gpu.from_mat4(light_vp)
+            dsm_dims: std.simd.u32x4.from_array([512u32, 512u32, asset.strand_count, asset.total_cvs])
+            dsm_optics: std.simd.f32x4.from_array([depth_range_m, 0.07f32, 0.42f32, texel_world_m])
+        }
+        stage.update_dsm_params(mut k, dsm_u)?
+
+        let mat_blonde = pe_render.HairMaterialParamsGpu.from_preset(.Blonde, light_dir, cam_pos)
+        let mat_dark = pe_render.HairMaterialParamsGpu.from_preset(.DarkBrown, light_dir, cam_pos)
+        stage.update_material_params(mut k, mat_blonde)?
+
+        // 3. Step 12 frames of XPBD physics + 100k strand interpolation (11 warmup + 1 timed full 4-stage frame!)
+        let fences = Vec.new<gpu.Fence>()
+        for step in 0u32..11u32 {
+            sim_u.gravity_time = std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, step.to_f32() * (1.0f32 / 60.0f32)])
+            stage.update_sim_params(mut k, sim_u)?
+            let enc = pe_gpu_abi.CommandEncoder.new()
+            stage.encode_sim_passes(mut enc)
+            fences.push(k.submit(enc)?)
+        }
+        hg_exec_and_check(ctx, mut k)
+
+        // Timed steady-state full 4-stage frame (Pass 1 XPBD -> Pass 2 100k Interp -> Pass 3 4-Layer DSM -> Pass 4 Blonde Resolve)
+        sim_u.gravity_time = std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, 11.0f32 / 60.0f32])
+        stage.update_sim_params(mut k, sim_u)?
+        let enc_full = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_full_frame_timed(mut enc_full, qset_id)
+        if qset_opt is .Some(qs) {
+            enc_full.resolve_query_set(qs, 0u32, 12u32, ts_resolve, 0u32)
+            enc_full.copy_buffer_to_buffer(ts_resolve, 0u32, ts_read, 0u32, 96u32)
+            enc_full.read_later(1001u32, ts_read, 0u32, 96u32)
+        }
+        enc_full.copy_buffer_to_buffer(stage.live_cvs_buf, 0u32, live_rb, 0u32, cvs_bytes.to_u32())
+        enc_full.read_later(1002u32, live_rb, 0u32, cvs_bytes.to_u32())
+        enc_full.copy_buffer_to_buffer(stage.shaded_out_buf, 0u32, shaded_blonde_rb, 0u32, cvs_bytes.to_u32())
+        enc_full.read_later(1003u32, shaded_blonde_rb, 0u32, cvs_bytes.to_u32())
+        enc_full.copy_buffer_to_buffer(stage.dsm_front_buf, 0u32, dsm_front_rb, 0u32, dsm_front_bytes.to_u32())
+        enc_full.read_later(1005u32, dsm_front_rb, 0u32, dsm_front_bytes.to_u32())
+        fences.push(k.submit(enc_full)?)
+        hg_exec_and_check(ctx, mut k)
+
+        // 4. Re-run Pass 4 (`hair_dsm_resolve_marschner`) with Dark Brown pigment on the EXACT SAME deformed strands + DSM!
+        stage.update_material_params(mut k, mat_dark)?
+        let enc_dark = pe_gpu_abi.CommandEncoder.new()
+        stage.encode_resolve_pass(mut enc_dark)
+        enc_dark.copy_buffer_to_buffer(stage.shaded_out_buf, 0u32, shaded_dark_rb, 0u32, cvs_bytes.to_u32())
+        enc_dark.read_later(1004u32, shaded_dark_rb, 0u32, cvs_bytes.to_u32())
+        fences.push(k.submit(enc_dark)?)
+        hg_exec_and_check(ctx, mut k)
+
+        // 5. Read hardware Metal GPU pass timestamps (nanoseconds -> milliseconds)
+        let pass_ns: [u64; 6] = [0u64; 6]
+        if has_ts {
+            let ts_bytes = hg_take_bytes(ctx, 1001u32, 96u64)
+            for pi in 0u64..6u64 {
+                let t0 = hg_read_u64_le(ts_bytes.view_of(), (pi * 2u64) * 8u64)
+                let t1 = hg_read_u64_le(ts_bytes.view_of(), (pi * 2u64 + 1u64) * 8u64)
+                pass_ns[pi] = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            }
+        }
+
+        // 6. Verify deformed 100k strand CVs read back from real Metal GPU!
+        let live_bytes = hg_take_bytes(ctx, 1002u32, cvs_bytes)
+        let root_max_err = 0.0f32
+        let tip_disp_sum = 0.0f64
+        let tip_dx_sum = 0.0f64
+        let tip_dy_sum = 0.0f64
+        let tip_count = 0u64
+        let max_tan_err = 0.0f32
+        let min_head_clearance = 10.0f32
+        let finite_checked = 0u64
+        let head_cap = asset.colliders[0u64]
+
+        // Audit every 10th strand across all 100,000 strands (= 10,000 strands, 80,000 CVs!)
+        let si = 0u64
+        while si < 100_000u64 {
+            for k_cv in 0u64..8u64 {
+                let cv_idx = si * 8u64 + k_cv
+                let off = cv_idx * 32u64
+                let px = hg_read_f32_le(live_bytes.view_of(), off + 0u64)
+                let py = hg_read_f32_le(live_bytes.view_of(), off + 4u64)
+                let pz = hg_read_f32_le(live_bytes.view_of(), off + 8u64)
+                let tx = hg_read_f32_le(live_bytes.view_of(), off + 16u64)
+                let ty = hg_read_f32_le(live_bytes.view_of(), off + 20u64)
+                let tz = hg_read_f32_le(live_bytes.view_of(), off + 24u64)
+                assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
+                assert std.f32.is_finite(tx) && std.f32.is_finite(ty) && std.f32.is_finite(tz)
+                let tlen = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                let terr = std.f32.abs(tlen - 1.0f32)
+                if terr > max_tan_err { max_tan_err = terr }
+                finite_checked += 1u64
+
+                let live_p = pe_math.Vec3.new(px, py, pz)
+                let rest_a = asset.rest_cvs[cv_idx].pos_width.to_array()
+                let rest_p = pe_math.Vec3.new(rest_a[0u64], rest_a[1u64], rest_a[2u64])
+                let d_vec = live_p.sub(rest_p)
+                if k_cv == 0u64 {
+                    let r_err = d_vec.length()
+                    if r_err > root_max_err { root_max_err = r_err }
+                } else {
+                    let clr = hg_capsule_signed_dist(live_p, head_cap)
+                    if clr < min_head_clearance { min_head_clearance = clr }
+                }
+                if k_cv == 7u64 {
+                    tip_disp_sum += d_vec.length().to_f64()
+                    tip_dx_sum += d_vec.x.to_f64()
+                    tip_dy_sum += d_vec.y.to_f64()
+                    tip_count += 1u64
+                }
+            }
+            si += 10u64
+        }
+
+        let mean_tip_disp = (tip_disp_sum / tip_count.to_f64()).to_f32()
+        let mean_tip_dx = (tip_dx_sum / tip_count.to_f64()).to_f32()
+        let mean_tip_dy = (tip_dy_sum / tip_count.to_f64()).to_f32()
+        assert finite_checked == 80_000u64
+        assert max_tan_err < 1.0e-3f32       // All unit tangents |len(T) - 1| < 1e-3
+        assert root_max_err < 1.0e-4f32      // Scalp roots strictly pinned!
+        assert mean_tip_disp > 0.015f32      // Strands visibly deformed by gravity + wind!
+        assert mean_tip_dx > 0.005f32        // Wind along +X deflected hair tips along +X!
+        assert min_head_clearance > -0.002f32 // Head capsule collision prevented skull penetration!
+
+        // 7. Verify 3-zone geometric DSM transmittance & Blonde vs Dark Brown Marschner + Zinke Dual-Scattering!
+        let blonde_bytes = hg_take_bytes(ctx, 1003u32, cvs_bytes)
+        let dark_bytes = hg_take_bytes(ctx, 1004u32, cvs_bytes)
+        let dsm_front_bytes_out = hg_take_bytes(ctx, 1005u32, dsm_front_bytes)
+
+        let front_t_sum = 0.0f64
+        let front_n = 0u64
+        let mid_t_sum = 0.0f64
+        let mid_n = 0u64
+        let deep_t_sum = 0.0f64
+        let deep_n = 0u64
+        let blonde_tt_sum = 0.0f64
+        let dark_tt_sum = 0.0f64
+        let blonde_ds_sum = 0.0f64
+        let dark_ds_sum = 0.0f64
+        let blonde_rad_r_sum = 0.0f64
+        let blonde_rad_b_sum = 0.0f64
+        let dark_rad_r_sum = 0.0f64
+        let r_lobe_max_diff = 0.0f32
+        let cpu_gpu_tt_max_err = 0.0f32
+        let shaded_n = 0u64
+
+        // Classify each sampled CV by its true geometric depth `dz_m` behind the light-facing
+        // hair silhouette (`dsm_front` read back from GPU):
+        //   - Front sunlit surface: `dz_m < 0.006 m` (< 6 mm behind light-facing hair surface)
+        //   - Mid interior volume:  `0.030 m <= dz_m < 0.100 m`
+        //   - Deep back volume:     `dz_m >= 0.100 m`
+        let sj = 0u64
+        while sj < 100_000u64 {
+            for k_cv in [1u64, 3u64, 5u64] {
+                let cv_idx = sj * 8u64 + k_cv
+                let off = cv_idx * 32u64
+                let px = hg_read_f32_le(live_bytes.view_of(), off + 0u64)
+                let py = hg_read_f32_le(live_bytes.view_of(), off + 4u64)
+                let pz = hg_read_f32_le(live_bytes.view_of(), off + 8u64)
+                let tx = hg_read_f32_le(live_bytes.view_of(), off + 16u64)
+                let ty = hg_read_f32_le(live_bytes.view_of(), off + 20u64)
+                let tz = hg_read_f32_le(live_bytes.view_of(), off + 24u64)
+                let pos = pe_math.Vec3.new(px, py, pz)
+
+                let clip = light_vp.mul_vec4(pe_math.Vec4.new(px, py, pz, 1.0f32))
+                let inv_w = 1.0f32 / pe_math.f32_max(std.f32.abs(clip.w), 1.0e-6f32)
+                let uv_x = (clip.x * inv_w) * 0.5f32 + 0.5f32
+                let uv_y = 0.5f32 - (clip.y * inv_w) * 0.5f32
+                let z_l = pe_math.f32_clamp(clip.z * inv_w, 0.0f32, 1.0f32)
+                let ix = std.num.clamp(std.f32.floor(uv_x * 512.0f32).to_i32(), 0i32, 511i32).to_u64()
+                let iy = std.num.clamp(std.f32.floor(uv_y * 512.0f32).to_i32(), 0i32, 511i32).to_u64()
+                let f_bits = read_u32_le(dsm_front_bytes_out.view_of(), (iy * 512u64 + ix) * 4u64)
+                let z_front = std.f32.from_bits(f_bits)
+                let dz_m = pe_math.f32_max(z_l - z_front, 0.0f32) * depth_range_m
+
+                let br = hg_read_f32_le(blonde_bytes.view_of(), off + 0u64)
+                let bg = hg_read_f32_le(blonde_bytes.view_of(), off + 4u64)
+                let bb = hg_read_f32_le(blonde_bytes.view_of(), off + 8u64)
+                let bt = hg_read_f32_le(blonde_bytes.view_of(), off + 12u64)
+                let b_rl = hg_read_f32_le(blonde_bytes.view_of(), off + 16u64)
+                let b_tt = hg_read_f32_le(blonde_bytes.view_of(), off + 20u64)
+                let b_ds = hg_read_f32_le(blonde_bytes.view_of(), off + 24u64)
+                let b_tau = hg_read_f32_le(blonde_bytes.view_of(), off + 28u64)
+
+                let dr = hg_read_f32_le(dark_bytes.view_of(), off + 0u64)
+                let dg = hg_read_f32_le(dark_bytes.view_of(), off + 4u64)
+                let db = hg_read_f32_le(dark_bytes.view_of(), off + 8u64)
+                let dt = hg_read_f32_le(dark_bytes.view_of(), off + 12u64)
+                let d_rl = hg_read_f32_le(dark_bytes.view_of(), off + 16u64)
+                let d_tt = hg_read_f32_le(dark_bytes.view_of(), off + 20u64)
+                let d_ds = hg_read_f32_le(dark_bytes.view_of(), off + 24u64)
+
+                assert std.f32.is_finite(br) && std.f32.is_finite(bg) && std.f32.is_finite(bb) && std.f32.is_finite(bt)
+                assert std.f32.is_finite(dr) && std.f32.is_finite(dg) && std.f32.is_finite(db) && std.f32.is_finite(dt)
+                assert std.f32.is_finite(b_tau) && bt >= 0.0f32 && bt <= 1.0001f32
+                assert std.f32.abs(bt - dt) < 1.0e-5f32 // Same DSM transmittance for both pigments!
+
+                // Spot-check CPU-vs-Metal-GPU parity on Marschner TT & R lobes!
+                if sj % 1000u64 == 0u64 && k_cv == 3u64 {
+                    let cpu_s = pe_render.hair_eval_marschner_dual_scatter(
+                        pe_math.Vec3.new(tx, ty, tz),
+                        cam_pos.sub(pos),
+                        light_dir,
+                        bt,
+                        b_tau,
+                        b_tau,
+                        mat_blonde,
+                    )
+                    let c_tt = cpu_s.diag_terms.to_array()[1u64]
+                    let tt_err = std.f32.abs(c_tt - b_tt)
+                    if tt_err > cpu_gpu_tt_max_err { cpu_gpu_tt_max_err = tt_err }
+                }
+
+                let r_diff = std.f32.abs(b_rl - d_rl)
+                if r_diff > r_lobe_max_diff { r_lobe_max_diff = r_diff }
+
+                if f_bits < pe_render.HAIR_DSM_DEPTH_CLEAR_BITS {
+                    if dz_m < 0.005f32 {
+                        front_t_sum += bt.to_f64()
+                        front_n += 1u64
+                    } else if dz_m >= 0.030f32 && dz_m < 0.100f32 {
+                        mid_t_sum += bt.to_f64()
+                        mid_n += 1u64
+                    } else if dz_m >= 0.100f32 {
+                        deep_t_sum += bt.to_f64()
+                        deep_n += 1u64
+                    }
+                }
+
+                blonde_tt_sum += b_tt.to_f64()
+                dark_tt_sum += d_tt.to_f64()
+                blonde_ds_sum += b_ds.to_f64()
+                dark_ds_sum += d_ds.to_f64()
+                blonde_rad_r_sum += br.to_f64()
+                blonde_rad_b_sum += bb.to_f64()
+                dark_rad_r_sum += dr.to_f64()
+                shaded_n += 1u64
+            }
+            sj += 5u64
+        }
+
+        let mean_front_t = if front_n > 0u64 { (front_t_sum / front_n.to_f64()).to_f32() } else { 0.0f32 }
+        let mean_mid_t = if mid_n > 0u64 { (mid_t_sum / mid_n.to_f64()).to_f32() } else { 0.0f32 }
+        let mean_deep_t = if deep_n > 0u64 { (deep_t_sum / deep_n.to_f64()).to_f32() } else { 0.0f32 }
+        let mean_blonde_tt = (blonde_tt_sum / shaded_n.to_f64()).to_f32()
+        let mean_dark_tt = (dark_tt_sum / shaded_n.to_f64()).to_f32()
+        let mean_blonde_ds = (blonde_ds_sum / shaded_n.to_f64()).to_f32()
+        let mean_dark_ds = (dark_ds_sum / shaded_n.to_f64()).to_f32()
+        let mean_blonde_r = (blonde_rad_r_sum / shaded_n.to_f64()).to_f32()
+        let mean_blonde_b = (blonde_rad_b_sum / shaded_n.to_f64()).to_f32()
+        let mean_dark_r = (dark_rad_r_sum / shaded_n.to_f64()).to_f32()
+
+        // Optional JSON telemetry dump when PE_HAIR_GROOM_REPORT_PATH is set
+        let report_path_opt: Option<str> = std.sys.Env.var("PE_HAIR_GROOM_REPORT_PATH")
+        if report_path_opt is .Some(rpath) && rpath.len > 0u64 {
+            let gpu_name_len = std.num.min(info.name_len.to_u64(), 96u64)
+            let gpu_name = std.text.from_utf8_lossy(info.name[0u64..gpu_name_len])
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("gpu_name", gpu_name)
+            w.field_u64("backend", info.backend.to_u64())
+            w.field_bool("has_timestamps", has_ts)
+            w.field_u64("guide_count", asset.guide_count.to_u64())
+            w.field_u64("strand_count", asset.strand_count.to_u64())
+            w.field_u64("total_cvs", asset.total_cvs.to_u64())
+            w.field_u64("total_segments", asset.total_segments.to_u64())
+            w.field_u64("total_gpu_bytes", stage.total_gpu_bytes)
+            w.field_f64("xpbd_ms", pass_ns[0u64].to_f64() / 1.0e6)
+            w.field_f64("interp_ms", pass_ns[1u64].to_f64() / 1.0e6)
+            w.field_f64("dsm_clear_ms", pass_ns[2u64].to_f64() / 1.0e6)
+            w.field_f64("dsm_front_ms", pass_ns[3u64].to_f64() / 1.0e6)
+            w.field_f64("dsm_raster_ms", pass_ns[4u64].to_f64() / 1.0e6)
+            w.field_f64("marschner_resolve_ms", pass_ns[5u64].to_f64() / 1.0e6)
+            w.field_f64("total_gpu_ms", (pass_ns[0u64] + pass_ns[1u64] + pass_ns[2u64] + pass_ns[3u64] + pass_ns[4u64] + pass_ns[5u64]).to_f64() / 1.0e6)
+            w.field_f64("root_max_err_m", root_max_err.to_f64())
+            w.field_f64("mean_tip_disp_m", mean_tip_disp.to_f64())
+            w.field_f64("mean_tip_dx_m", mean_tip_dx.to_f64())
+            w.field_f64("mean_tip_dy_m", mean_tip_dy.to_f64())
+            w.field_f64("max_tan_err", max_tan_err.to_f64())
+            w.field_f64("min_head_clearance_m", min_head_clearance.to_f64())
+            w.field_u64("front_samples", front_n)
+            w.field_f64("mean_front_T", mean_front_t.to_f64())
+            w.field_u64("mid_samples", mid_n)
+            w.field_f64("mean_mid_T", mean_mid_t.to_f64())
+            w.field_u64("deep_samples", deep_n)
+            w.field_f64("mean_deep_T", mean_deep_t.to_f64())
+            w.field_f64("mean_blonde_TT", mean_blonde_tt.to_f64())
+            w.field_f64("mean_dark_TT", mean_dark_tt.to_f64())
+            w.field_f64("mean_blonde_dual_scatter", mean_blonde_ds.to_f64())
+            w.field_f64("mean_dark_dual_scatter", mean_dark_ds.to_f64())
+            w.field_f64("mean_blonde_R", mean_blonde_r.to_f64())
+            w.field_f64("mean_blonde_B", mean_blonde_b.to_f64())
+            w.field_f64("mean_dark_R", mean_dark_r.to_f64())
+            w.field_f64("r_lobe_max_diff", r_lobe_max_diff.to_f64())
+            w.field_f64("cpu_gpu_tt_max_err", cpu_gpu_tt_max_err.to_f64())
+            w.end_object()
+            let json_out = w.finish()
+            let _ = std.sys.Fs.write(rpath, std.bytes.of_str(json_out)) catch { _ => () }
+        }
+
+        // Physical invariants verified on real Metal GPU readback!
+        assert front_n > 500u64 && mid_n > 500u64 && deep_n > 500u64
+        assert mean_front_t > 0.85f32
+        assert mean_mid_t > 0.05f32 && mean_mid_t < 0.75f32
+        assert mean_deep_t > 0.05f32 && mean_deep_t < mean_mid_t
+        assert mean_blonde_tt > mean_dark_tt * 3.0f32
+        assert mean_blonde_ds > mean_dark_ds * 2.5f32
+        assert mean_blonde_r > mean_dark_r * 1.5f32
+        assert mean_blonde_r > mean_blonde_b
+        assert r_lobe_max_diff < 1.0e-5f32
+        assert cpu_gpu_tt_max_err < 1.0e-3f32
+
+        // 8. Full teardown: release ALL stage + test resources -> 0 Metal validation errors & 0 leaked GPU leases!
+        stage.give_back(mut k)
+        k.release_buffer(.Rest, ts_resolve)
+        k.release_buffer(.Rest, ts_read)
+        k.release_buffer(.Rest, live_rb)
+        k.release_buffer(.Rest, shaded_blonde_rb)
+        k.release_buffer(.Rest, shaded_dark_rb)
+        k.release_buffer(.Rest, dsm_front_rb)
+        if qset_opt is .Some(qs) { k.let_go([qs.lease]) }
+        let f_done = k.submit(pe_gpu_abi.CommandEncoder.new())?
+        fences.push(f_done)
+        hg_exec_and_check(ctx, mut k)
+        assert WgpuRaw.context_poll_timeout(ctx, 0u64, 10000u32) == 0i32
+        for fi in 0u64..fences.len() {
+            assert k.dev.complete_fence(fences[fi])
+        }
+        if !k.dev.stream.cmds.is_empty() {
+            hg_exec_and_check(ctx, mut k)
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}

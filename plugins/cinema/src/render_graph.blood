@@ -38,13 +38,26 @@ pub fn MrgAovChannel.name(c: MrgAovChannel) -> str {
 pub fn MrgAovChannel.from_str(s: str) -> MrgAovChannel fails { CinemaError } {
     if s == "beauty" || s == "Beauty" { return .Beauty }
     if s == "depth" || s == "Depth" { return .Depth }
-    if s == "normal" || s == "Normal" { return .Normal }
+    if s == "normal" || s == "Normal" || s == "normals" { return .Normal }
     if s == "motion" || s == "Motion" { return .Motion }
     if s == "albedo" || s == "Albedo" { return .Albedo }
-    if s == "cryptomatte_object_id" || s == "CryptoMatteObjectId" || s == "cryptomatte" {
+    if s == "cryptomatte_object_id" || s == "CryptoMatteObjectId" || s == "cryptomatte"
+        || s == "objectId" || s == "objectIds" || s == "ids" {
         return .CryptoMatteObjectId
     }
     fail cin_err("unknown MRG AOV channel: ${s}")
+}
+
+@deterministic
+pub fn MrgAovChannel.cinema_pass_name(c: MrgAovChannel) -> str {
+    match c {
+        .Beauty => "beauty"
+        .Depth => "depth"
+        .Normal => "normal"
+        .Motion => "motion"
+        .Albedo => "albedo"
+        .CryptoMatteObjectId => "objectId"
+    }
 }
 
 @deterministic
@@ -669,6 +682,302 @@ pub fn MovieRenderGraph.from_json(v: std.json.Value) -> MovieRenderGraph fails {
         }
     }
     g
+}
+
+/// Parses an authoring `"renderGraph"` specification from `film.plan` / `film.direct` / `film.render`.
+/// Accepts:
+/// - string preset (`"cinema"`, `"cinema-hq"`, `"preview"`, `"master"`, `"default"`),
+/// - full declarative `MovieRenderGraph` DAG (`{ name?, nodes: [...], edges?: [...] }`), OR
+/// - concise shorthand object (`{ name?, preset?, warmupFrames?, temporalSamples?, spatialSamples?,
+///   shutterAngleDeg?, shutterMode?, shutterProfile?, aovs?, colorGrade?, burnIn?, burnInTemplate?,
+///   outputs?, codec?, bitrateKbps? }`).
+/// Validates the compiled topological schedule (cycles, unknown edges, shutter range) eagerly.
+pub fn MovieRenderGraph.from_spec_json(v: std.json.Value) -> MovieRenderGraph fails { CinemaError } {
+    if v is .Str { value } {
+        let g = if value == "cinema" || value == "default" {
+            MovieRenderGraph.cinema_preset("cinema", 8u32, 4u32, 2u32, 180.0)?
+        } else if value == "cinema-hq" || value == "cinema_hq" || value == "master" {
+            MovieRenderGraph.cinema_preset("cinema_hq", 16u32, 8u32, 4u32, 180.0)?
+        } else if value == "preview" {
+            MovieRenderGraph.cinema_preset("cinema_preview", 2u32, 1u32, 1u32, 180.0)?
+        } else {
+            fail cin_err("unknown renderGraph preset '${value}'; use cinema, cinema-hq, master or preview")
+        }
+        let _ = g.compile_schedule()?
+        return g
+    }
+    if !v.is_object() {
+        fail cin_err("renderGraph must be a preset string or configuration object")
+    }
+    if jhas(v, "nodes") {
+        let g = MovieRenderGraph.from_json(v)?
+        let _ = g.compile_schedule()?
+        return g
+    }
+    check_unknown_fields(v, [
+        "version", "name", "preset", "warmupFrames", "warmup", "temporalSamples", "temporal",
+        "spatialSamples", "spatial", "shutterAngleDeg", "shutterAngle", "shutter",
+        "shutterMode", "shutterProfile", "aovs", "colorGrade", "burnIn", "burnInTemplate",
+        "outputs", "codec", "bitrateKbps",
+    ], "renderGraph")?
+    let preset = jread_str(v, "preset", "cinema", "renderGraph")?
+    let def_warm: u32 = if preset == "preview" { 2u32 } else if preset == "master" || preset == "cinema-hq" || preset == "cinema_hq" { 16u32 } else if preset == "cinema" || preset == "default" { 8u32 } else {
+        fail cin_err("unknown renderGraph preset '${preset}'")
+    }
+    let def_t: u32 = if preset == "preview" { 1u32 } else if preset == "master" || preset == "cinema-hq" || preset == "cinema_hq" { 8u32 } else { 4u32 }
+    let def_s: u32 = if preset == "preview" { 1u32 } else if preset == "master" || preset == "cinema-hq" || preset == "cinema_hq" { 4u32 } else { 2u32 }
+    let name = jread_str(v, "name", preset, "renderGraph")?
+    let warmup = if jhas(v, "warmupFrames") {
+        jread_u32(v, "warmupFrames", def_warm, "renderGraph")?
+    } else {
+        jread_u32(v, "warmup", def_warm, "renderGraph")?
+    }
+    let temporal = if jhas(v, "temporalSamples") {
+        jread_u32(v, "temporalSamples", def_t, "renderGraph")?
+    } else {
+        jread_u32(v, "temporal", def_t, "renderGraph")?
+    }
+    let spatial = if jhas(v, "spatialSamples") {
+        jread_u32(v, "spatialSamples", def_s, "renderGraph")?
+    } else {
+        jread_u32(v, "spatial", def_s, "renderGraph")?
+    }
+    if temporal == 0u32 || spatial == 0u32 {
+        fail cin_err("renderGraph temporalSamples and spatialSamples must each be at least 1")
+    }
+    let shutter = if jhas(v, "shutterAngleDeg") {
+        jread_f64(v, "shutterAngleDeg", 180.0, "renderGraph")?
+    } else if jhas(v, "shutterAngle") {
+        jread_f64(v, "shutterAngle", 180.0, "renderGraph")?
+    } else {
+        jread_f64(v, "shutter", 180.0, "renderGraph")?
+    }
+    if !std.f64.is_finite(shutter) || shutter < 0.0 || shutter > 360.0 {
+        fail cin_err("renderGraph shutterAngleDeg must be finite in [0, 360]")
+    }
+    let shutter_mode = MrgShutterMode.from_str(jread_str(v, "shutterMode", "centered", "renderGraph")?)?
+    let shutter_profile = MrgShutterProfile.from_str(jread_str(v, "shutterProfile", "trapezoid", "renderGraph")?)?
+
+    let g = MovieRenderGraph.cinema_preset(name, warmup, temporal, spatial, shutter)?
+    if g.find_node_index("warmup") is .Some(wi) {
+        g.nodes[wi].enabled = warmup > 0u32
+    }
+    if g.find_node_index("temporal") is .Some(ti) {
+        g.nodes[ti].shutter_mode = shutter_mode
+        g.nodes[ti].shutter_profile = shutter_profile
+    }
+    if jread_str_vec(v, "aovs", "renderGraph")? is .Some(aov_names) {
+        if g.find_node_index("aov_export") is .Some(ai) {
+            g.nodes[ai].aovs.clear()
+            for k in 0u64..aov_names.len() {
+                g.nodes[ai].aovs.push(MrgAovChannel.from_str(aov_names[k])?)
+            }
+            g.nodes[ai].enabled = !g.nodes[ai].aovs.is_empty()
+        }
+    }
+    if jget(v, "colorGrade") is .Some(cgv) {
+        if g.find_node_index("color_grade") is .Some(ci) {
+            match cgv {
+                .Bool { value: b } => { g.nodes[ci].enabled = b }
+                .Null => {}
+                .Object { .. } => {
+                    check_unknown_fields(cgv, ["enabled", "exposureStops", "contrast", "saturation", "lutName"], "renderGraph.colorGrade")?
+                    g.nodes[ci].enabled = jread_bool(cgv, "enabled", true, "renderGraph.colorGrade")?
+                    g.nodes[ci].exposure_stops = jread_f64(cgv, "exposureStops", g.nodes[ci].exposure_stops, "renderGraph.colorGrade")?
+                    g.nodes[ci].contrast = jread_f64(cgv, "contrast", g.nodes[ci].contrast, "renderGraph.colorGrade")?
+                    g.nodes[ci].saturation = jread_f64(cgv, "saturation", g.nodes[ci].saturation, "renderGraph.colorGrade")?
+                    g.nodes[ci].lut_name = jread_str(cgv, "lutName", g.nodes[ci].lut_name, "renderGraph.colorGrade")?
+                }
+                _ => fail cin_err("renderGraph.colorGrade must be a boolean or object")
+            }
+        }
+    }
+    if g.find_node_index("burn_in") is .Some(bi) {
+        if jget(v, "burnIn") is .Some(bv) {
+            match bv {
+                .Bool { value: b } => { g.nodes[bi].enabled = b }
+                .Str { value: tmpl } => {
+                    g.nodes[bi].enabled = !tmpl.is_empty()
+                    if !tmpl.is_empty() { g.nodes[bi].burn_in_template = tmpl.clone() }
+                }
+                .Null => {}
+                .Object { .. } => {
+                    check_unknown_fields(bv, ["enabled", "template"], "renderGraph.burnIn")?
+                    g.nodes[bi].enabled = jread_bool(bv, "enabled", true, "renderGraph.burnIn")?
+                    g.nodes[bi].burn_in_template = jread_str(bv, "template", g.nodes[bi].burn_in_template, "renderGraph.burnIn")?
+                }
+                _ => fail cin_err("renderGraph.burnIn must be a boolean, template string, or object")
+            }
+        }
+        if jhas(v, "burnInTemplate") {
+            let tmpl = jread_str(v, "burnInTemplate", g.nodes[bi].burn_in_template, "renderGraph")?
+            g.nodes[bi].burn_in_template = tmpl
+            g.nodes[bi].enabled = true
+        }
+    }
+    // Reconcile delivery outputs (`exr`, `mp4`, `webm`, `png`, `prores`, `wav`) and VideoEncode codec
+    let want_exr = false
+    let want_mp4 = false
+    let want_webm = false
+    let want_prores = false
+    let has_explicit_outputs = false
+    if jread_str_vec(v, "outputs", "renderGraph")? is .Some(outs) {
+        has_explicit_outputs = true
+        for oi in 0u64..outs.len() {
+            let o = outs[oi]
+            if o == "exr" || o == "openexr" { want_exr = true }
+            else if o == "mp4" || o == "h264" || o == "hevc" { want_mp4 = true }
+            else if o == "webm" || o == "vp9" { want_webm = true }
+            else if o == "prores" || o == "prores4444" || o == "mov" { want_prores = true }
+            else if o == "png" || o == "wav" {}
+            else { fail cin_err("unknown renderGraph output '${o}'; use png, exr, mp4, webm, prores or wav") }
+        }
+    }
+    if g.find_node_index("aov_export") is .Some(ai) {
+        if has_explicit_outputs && !want_exr && !jhas(v, "aovs") {
+            g.nodes[ai].enabled = false
+        }
+    }
+    if g.find_node_index("video_encode") is .Some(vi) {
+        if jhas(v, "codec") {
+            g.nodes[vi].codec = jread_str(v, "codec", g.nodes[vi].codec, "renderGraph")?
+            g.nodes[vi].enabled = true
+        } else if has_explicit_outputs {
+            if want_mp4 { g.nodes[vi].codec = "h264"; g.nodes[vi].enabled = true }
+            else if want_webm { g.nodes[vi].codec = "vp9"; g.nodes[vi].enabled = true }
+            else if want_prores { g.nodes[vi].codec = "prores4444"; g.nodes[vi].enabled = true }
+            else { g.nodes[vi].enabled = false }
+        }
+        if jhas(v, "bitrateKbps") {
+            g.nodes[vi].bitrate_kbps = jread_u32(v, "bitrateKbps", g.nodes[vi].bitrate_kbps, "renderGraph")?
+        }
+    }
+    let _ = g.compile_schedule()?
+    g
+}
+
+@deterministic
+pub fn MovieRenderGraph.has_aov_export(g: MovieRenderGraph) -> bool {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].enabled && g.nodes[i].kind == .AovExport && !g.nodes[i].aovs.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn MovieRenderGraph.burn_in_template(g: MovieRenderGraph) -> Option<str> {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].enabled && g.nodes[i].kind == .BurnInOverlay {
+            return .Some(g.nodes[i].burn_in_template.clone())
+        }
+    }
+    .None
+}
+
+pub fn MovieRenderGraph.delivery_codec(g: MovieRenderGraph) -> Option<(str, u32)> {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].enabled && g.nodes[i].kind == .VideoEncode {
+            return .Some((g.nodes[i].codec.clone(), g.nodes[i].bitrate_kbps))
+        }
+    }
+    .None
+}
+
+pub fn MovieRenderGraph.preferred_format(g: MovieRenderGraph) -> Option<str> {
+    if g.delivery_codec() is .Some((codec, _)) {
+        if codec == "h264" || codec == "hevc" || codec == "h265" || codec == "mp4" || codec == "av1" {
+            return .Some("mp4")
+        }
+        if codec == "vp9" || codec == "webm" {
+            return .Some("webm")
+        }
+        if codec == "prores4444" || codec == "prores" {
+            return .Some("mp4")
+        }
+    }
+    .None
+}
+
+/// Formats a deterministic MRG burn-in overlay string for one frame.
+pub fn mrg_format_burn_in(template: str, shot_id: str, frame: u32, fps: [u32; 2], width: u32, height: u32, focal_mm: f64) -> str {
+    let tc = MrgTimecode.from_frame(frame, fps[0u64], fps[1u64]).format()
+    let f6 = pad_u32(frame, 6u64)
+    let focal_i = std.f64.round(focal_mm).to_u32()
+    template
+        .replace("{shot}", shot_id)
+        .replace("{tc}", tc)
+        .replace("{frame}", f6)
+        .replace("{res}", "${width}x${height}")
+        .replace("{lens}", "${focal_i}mm")
+}
+
+/// Builds a deterministic JSON summary of a compiled `MovieRenderGraph` and its planned shot schedule.
+pub fn MovieRenderGraph.summary_json(
+    g: MovieRenderGraph,
+    shot_id: str,
+    start_frame: u32,
+    end_frame: u32,
+    fps: [u32; 2],
+    seed: u32,
+) -> std.json.Value fails { CinemaError } {
+    let sched = g.compile_schedule()?
+    let plan = g.plan_shot(shot_id, start_frame, end_frame, fps[0u64], fps[1u64], seed)?
+    let aov_arr = Vec.with_capacity<std.json.Value>(sched.active_aovs.len())
+    for i in 0u64..sched.active_aovs.len() {
+        let ch = sched.active_aovs[i]
+        let ao = JObj.new()
+        ao.put("channel", jstr(ch.name()))
+        ao.put("exrLayer", jstr(ch.exr_layer()))
+        ao.put("cinemaPass", jstr(ch.cinema_pass_name()))
+        ao.put("components", ju32(ch.channel_count()))
+        aov_arr.push(ao.build())
+    }
+    let burn_o = JObj.new()
+    match g.burn_in_template() {
+        .Some(tmpl) => {
+            burn_o.put("enabled", jbool(true))
+            burn_o.put("template", jstr(tmpl))
+        }
+        .None => {
+            burn_o.put("enabled", jbool(false))
+        }
+    }
+    let enc_o = JObj.new()
+    let delivery_outs = Vec.new<str>()
+    if g.has_aov_export() { delivery_outs.push("exr") }
+    match g.delivery_codec() {
+        .Some((codec, kbps)) => {
+            enc_o.put("enabled", jbool(true))
+            enc_o.put("codec", jstr(codec))
+            enc_o.put("bitrateKbps", ju32(kbps))
+            let cont = match g.preferred_format() { .Some(c) => c, .None => "mp4" }
+            enc_o.put("container", jstr(cont))
+            delivery_outs.push(cont)
+        }
+        .None => {
+            enc_o.put("enabled", jbool(false))
+        }
+    }
+    let o = JObj.new()
+    o.put("name", jstr(g.name))
+    o.put("scheduleDigest", jstr(sched.schedule_digest))
+    o.put("planDigest", jstr(plan.plan_digest))
+    o.put("passOrder", jstr_list(sched.pass_ids.view_of()))
+    o.put("waveDepths", ju32_list(sched.wave_depths.view_of()))
+    o.put("maxWaveDepth", ju32(sched.max_wave_depth))
+    o.put("warmupFrames", ju32(sched.warmup_frames))
+    o.put("temporalSamples", ju32(sched.temporal_samples))
+    o.put("spatialSamples", ju32(sched.spatial_samples))
+    o.put("totalSubframes", ju64(plan.total_subframes))
+    o.put("shutterAngleDeg", jf64(sched.shutter_angle_deg))
+    o.put("shutterMode", jstr(sched.shutter_mode.name()))
+    o.put("shutterProfile", jstr(sched.shutter_profile.name()))
+    o.put("aovs", jlist(move aov_arr))
+    o.put("burnIn", burn_o.build())
+    o.put("videoEncode", enc_o.build())
+    o.put("deliveryOutputs", jstr_list(delivery_outs.view_of()))
+    o.build()
 }
 
 // ============================================================================

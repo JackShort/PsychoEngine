@@ -646,6 +646,176 @@ pub fn WorldRollbackConfig.with_smoothing(
     }
 }
 
+priv fn rollback_config_from_obj(src: std.json.Value) -> WorldRollbackConfig {
+    let cfg = WorldRollbackConfig.default()
+    if !src.is_object() { return cfg }
+    let mr = pred_id(src, "maxRollbackTicks")
+    let mr2 = if mr > 0u64 { mr } else { pred_id(src, "maxRollback") }
+    if mr2 >= 2u64 {
+        let clamped = if mr2 > 512u64 { 512u64 } else { mr2 }
+        cfg.max_rollback_ticks = clamped.to_u32()
+    }
+    let mp = pred_id(src, "maxPendingInputs")
+    let mp2 = if mp > 0u64 { mp } else { pred_id(src, "maxPending") }
+    if mp2 > 0u64 {
+        cfg.max_pending_inputs = if mp2 < 8u64 { 8u64 } else if mp2 > 1024u64 { 1024u64 } else { mp2 }
+    } else if mr2 >= 2u64 {
+        cfg.max_pending_inputs = u64_max(cfg.max_rollback_ticks.to_u64() * 2u64, 32u64)
+    }
+    if src.get_view("poseEpsilonM") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv >= 0.0 { cfg.pose_epsilon_m = fv.to_f32() }
+    } else if src.get_view("epsilon") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv >= 0.0 { cfg.pose_epsilon_m = fv.to_f32() }
+    }
+    if src.get_view("snapThresholdM") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv >= 0.01 { cfg.snap_threshold_m = fv.to_f32() }
+    } else if src.get_view("snapThreshold") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv >= 0.01 { cfg.snap_threshold_m = fv.to_f32() }
+    }
+    if src.get_view("smoothingHalfLifeMs") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv >= 1.0 {
+            cfg.smoothing_half_life_ms = fv.to_f32()
+            cfg.smoothing_rate = 0.69314718f32 / (cfg.smoothing_half_life_ms / 1000.0f32)
+        }
+    }
+    if src.get_view("smoothingRate") is .Some(n) {
+        if n.as_f64() is .Some(fv) && fv > 0.0 { cfg.smoothing_rate = fv.to_f32() }
+    }
+    cfg
+}
+
+/// Parses optional rollback tuning fields from a JSON config object (`fullRollback` session/predictor config).
+pub fn WorldRollbackConfig.from_json(v: std.json.Value) -> WorldRollbackConfig {
+    if !v.is_object() { return WorldRollbackConfig.default() }
+    if v.get_view("rollback") is .Some(sub) && sub.is_object() {
+        return rollback_config_from_obj(sub)
+    }
+    rollback_config_from_obj(v)
+}
+
+pub fn WorldRollbackConfig.to_json(c: WorldRollbackConfig) -> str {
+    let out = "{\"maxRollbackTicks\":${c.max_rollback_ticks},\"maxPendingInputs\":${c.max_pending_inputs}"
+    out.push(",\"poseEpsilonM\":${pred_json(c.pose_epsilon_m.to_f64())}")
+    out.push(",\"snapThresholdM\":${pred_json(c.snap_threshold_m.to_f64())}")
+    out.push(",\"smoothingHalfLifeMs\":${pred_json(c.smoothing_half_life_ms.to_f64())}")
+    out.push(",\"smoothingRate\":${pred_json(c.smoothing_rate.to_f64())}}")
+    out
+}
+
+pub fn ActorPose.to_json(p: ActorPose) -> str {
+    let out = "{\"at\":"
+    pred_push_xyz(mut out, [p.at[0u64].to_f64(), p.at[1u64].to_f64(), p.at[2u64].to_f64()])
+    out.push(",\"rotation\":")
+    pred_push_quat(mut out, [p.rotation[0u64].to_f64(), p.rotation[1u64].to_f64(), p.rotation[2u64].to_f64(), p.rotation[3u64].to_f64()])
+    out.push("}")
+    out
+}
+
+/// Parses one or more `world.Command` entries from a JSON predict/reconcile payload.
+pub fn parse_world_commands_json(
+    v: std.json.Value,
+    default_tick: u32,
+    default_seat: u8,
+    id_prefix: str,
+) -> Vec<world.Command> {
+    let out = Vec.new<world.Command>()
+    if v is .List { items } {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let cid = match item.get_view("id") {
+                .Some(.Str { value }) => if !value.is_empty() { value.clone() } else { "${id_prefix}_${i}" }
+                _ => "${id_prefix}_${i}"
+            }
+            let tick_u64 = pred_id(item, "tick")
+            let ctick = if tick_u64 > 0u64 { tick_u64.to_u32() } else { default_tick }
+            let seat_v = match item.get_view("seat") {
+                .Some(sv) => (sv.as_f64() ?? default_seat.to_f64()).to_u64()
+                .None => default_seat.to_u64()
+            }
+            let cseat = if seat_v <= 255u64 { seat_v.to_u8() } else { default_seat }
+            let in_json = match item.get_view("input") {
+                .Some(.Str { value }) => value.clone()
+                .Some(iv) => canonical_json_value(iv)
+                .None => canonical_json_value(item)
+            }
+            out.push(world.Command.input(cid, ctick, cseat, in_json))
+        }
+        return out
+    }
+    if v.is_object() {
+        if v.get_view("commands") is .Some(cmds_v) {
+            return parse_world_commands_json(cmds_v, default_tick, default_seat, id_prefix)
+        }
+        if v.get_view("input") is .Some(in_v) {
+            let cid = match v.get_view("id") {
+                .Some(.Str { value }) => if !value.is_empty() { value.clone() } else { id_prefix.clone() }
+                _ => id_prefix.clone()
+            }
+            let tick_u64 = pred_id(v, "tick")
+            let ctick = if tick_u64 > 0u64 { tick_u64.to_u32() } else { default_tick }
+            let seat_v = match v.get_view("seat") {
+                .Some(sv) => (sv.as_f64() ?? default_seat.to_f64()).to_u64()
+                .None => default_seat.to_u64()
+            }
+            let cseat = if seat_v <= 255u64 { seat_v.to_u8() } else { default_seat }
+            let in_json = match in_v {
+                .Str { value } => value.clone()
+                _ => canonical_json_value(in_v)
+            }
+            out.push(world.Command.input(cid, ctick, cseat, in_json))
+        }
+    }
+    out
+}
+
+priv fn parse_poses_object(poses_v: std.json.Value) -> pe_codec.SortedMap<ActorPose> {
+    let out = pe_codec.SortedMap.new<ActorPose>()
+    if poses_v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let pp = PredictedPose.read(values[i])
+            let _ = out.insert(keys[i].clone(), ActorPose {
+                at: [pp.at[0u64].to_f32(), pp.at[1u64].to_f32(), pp.at[2u64].to_f32()]
+                rotation: [pp.rotation[0u64].to_f32(), pp.rotation[1u64].to_f32(), pp.rotation[2u64].to_f32(), pp.rotation[3u64].to_f32()]
+            })
+        }
+    }
+    out
+}
+
+/// Parses an authoritative per-actor pose map from JSON (`{"poses":{"hero":{"at":[x,y,z],"rotation":[x,y,z,w]}}}`
+/// or `{"pose":{"at":...,"rotation":...},"entityId":"hero"}`).
+pub fn parse_authoritative_poses_json(v: std.json.Value, default_entity: str) -> pe_codec.SortedMap<ActorPose> {
+    if v.get_view("authoritativePoses") is .Some(pv) && pv.is_object() {
+        return parse_poses_object(pv)
+    }
+    if v.get_view("poses") is .Some(pv) && pv.is_object() {
+        return parse_poses_object(pv)
+    }
+    let out = pe_codec.SortedMap.new<ActorPose>()
+    if v.get_view("pose") is .Some(pv) && pv.is_object() {
+        let eid = match v.get_view("entityId") {
+            .Some(.Str { value }) => if !value.is_empty() { value.clone() } else { default_entity.clone() }
+            _ => default_entity.clone()
+        }
+        if !eid.is_empty() {
+            let pp = PredictedPose.read(pv)
+            let _ = out.insert(eid, ActorPose {
+                at: [pp.at[0u64].to_f32(), pp.at[1u64].to_f32(), pp.at[2u64].to_f32()]
+                rotation: [pp.rotation[0u64].to_f32(), pp.rotation[1u64].to_f32(), pp.rotation[2u64].to_f32(), pp.rotation[3u64].to_f32()]
+            })
+        }
+    }
+    out
+}
+
+pub fn RollbackReconcileResult.to_json(r: RollbackReconcileResult, digest: str, visual_json: str) -> str {
+    let out = "{\"reconciled\":true,\"diverged\":${r.diverged},\"mispredicted\":${r.diverged}"
+    out.push(",\"ackTick\":${r.ack_tick},\"ackSeq\":${r.ack_seq},\"replayedTicks\":${r.replayed_ticks}")
+    out.push(",\"errorM\":${pred_json(r.error_m.to_f64())},\"hardSnapped\":${r.hard_snapped}")
+    out.push(",\"digest\":${json_str_lit(digest)},\"visual\":${visual_json}}")
+    out
+}
+
 /// Telemetry counters for `WorldRollbackPredictor` (56 bytes, Copy-safe).
 @derive(Copy, Eq, Show)
 pub struct WorldRollbackStats {
@@ -1188,4 +1358,36 @@ pub fn WorldRollbackPredictor.max_visual_offset_m<P>(p: WorldRollbackPredictor<P
         }
     }
     m
+}
+
+/// Resets the rollback snapshot ring, pending unacked tape, and visual offsets from `run`.
+pub fn WorldRollbackPredictor.reset_from_run<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
+    mut p: WorldRollbackPredictor<P>,
+    run: world.Run<M, P>,
+) {
+    p.snapshots.clear()
+    p.snap_head = 0u64
+    p.snap_count = 0u64
+    p.unacked_tape = world.Tape.new()
+    p.pending_refs.clear()
+    p.pending_head = 0u64
+    p.visual_offsets = pe_codec.SortedMap.new<VisualErrorOffset>()
+    p.stats.last_ack_tick = run.state.tick
+    p.push_snapshot(run.save_snapshot())
+}
+
+/// Encodes full rollback predictor telemetry as deterministic JSON for web/desktop inspection.
+pub fn WorldRollbackPredictor.telemetry_json<P>(p: WorldRollbackPredictor<P>) -> str {
+    let out = "{\"mode\":\"full_rollback\",\"fullRollback\":true"
+    out.push(",\"pendingInputs\":${p.pending_input_count()},\"snapshots\":${p.snap_count}")
+    out.push(",\"predictedTicks\":${p.stats.predicted_ticks}")
+    out.push(",\"lastAckTick\":${p.stats.last_ack_tick},\"lastAckSeq\":${p.stats.last_ack_seq}")
+    out.push(",\"reconciliations\":${p.stats.reconciliations},\"rollbacks\":${p.stats.rollbacks}")
+    out.push(",\"mispredictions\":${p.stats.rollbacks},\"replayedTicks\":${p.stats.replayed_ticks}")
+    out.push(",\"hardSnaps\":${p.stats.hard_snaps}")
+    out.push(",\"lastErrorM\":${pred_four(p.stats.last_error_m.to_f64())}")
+    out.push(",\"maxErrorM\":${pred_four(p.stats.max_error_m.to_f64())}")
+    out.push(",\"smoothingOffsetM\":${pred_four(p.max_visual_offset_m().to_f64())}")
+    out.push(",\"lastDigestMismatch\":${p.stats.last_digest_mismatch}}")
+    out
 }

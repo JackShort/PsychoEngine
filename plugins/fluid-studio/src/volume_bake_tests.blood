@@ -135,3 +135,39 @@ test "invalid credits are rejected before the fluid solver runs" {
         }
     }
 }
+
+test "svt1 bake wish validates format, quant, epsilon, frame and keeps vol/film parity" {
+    // 1. Default (omitted format) returns .None without affecting film/vol options
+    assert svt_bake_wish(volume_args("{\"id\":\"smoke\"}")) is .Ok(.None)
+    assert svt_bake_wish(volume_args("{\"id\":\"smoke\",\"volumeEdge\":32}")) is .Ok(.None)
+    assert svt_bake_wish(volume_args("{\"id\":\"smoke\",\"format\":\"vol\",\"volumeEdge\":24}")) is .Ok(.None)
+    assert svt_bake_wish(volume_args("{\"id\":\"smoke\",\"format\":\"film\",\"size\":512}")) is .Ok(.None)
+
+    // 2. format: "svt1" defaults to fp16, epsilon 1e-4, frame None
+    let .Ok(.Some(w0)) = svt_bake_wish(volume_args("{\"id\":\"fire\",\"format\":\"svt1\"}")) else { assert false; return }
+    assert w0.quant == SVT_QUANT_FP16 && w0.epsilon == 1.0e-4f32 && w0.frame is .None
+    assert svt_bake_target("fire") == "fire-svt1"
+
+    // 3. Explicit unorm16, epsilon, and frame
+    let .Ok(.Some(w1)) = svt_bake_wish(volume_args("{\"id\":\"fire\",\"format\":\"svt1\",\"quant\":\"unorm16\",\"epsilon\":0.005,\"frame\":4}")) else { assert false; return }
+    assert w1.quant == SVT_QUANT_UNORM16 && std.f32.abs(w1.epsilon - 0.005f32) < 1.0e-6f32 && w1.frame == .Some(4u32)
+
+    // 4. Reject invalid combinations and bad values cleanly
+    for bad in [
+        "{\"format\":\"vdb\"}",
+        "{\"format\":\"vol\"}",
+        "{\"format\":\"film\",\"volumeEdge\":24}",
+        "{\"quant\":\"fp16\"}",
+        "{\"epsilon\":0.01}",
+        "{\"frame\":2}",
+        "{\"format\":\"svt1\",\"quant\":\"int8\"}",
+        "{\"format\":\"svt1\",\"epsilon\":-0.1}",
+        "{\"format\":\"svt1\",\"epsilon\":2.5}",
+        "{\"format\":\"svt1\",\"frame\":-1}",
+        "{\"format\":\"svt1\",\"size\":512}",
+        "{\"format\":\"svt1\",\"volumeEdge\":32}",
+        "{\"format\":\"svt1\",\"view\":\"front\"}",
+    ] {
+        assert svt_bake_wish(volume_args(bad)) is .Err(_)
+    }
+}

@@ -838,6 +838,7 @@ priv fn diffuse_key(drawn: bool, p: pe_math.Vec3, c: ResolvedClouds) -> [i32; 8]
 /// (`HillaireSkyCache`), SH `sky_diffuse`, and zenith/horizon feeds.
 pub struct SkySolver {
     pub quality: SkyQuality
+    pub use_hillaire: bool = false
     pub air: Option<Air>
     pub lookup: Option<SkyLookup>
     pub cached_optics: Option<world.AtmosphereOptics>
@@ -847,17 +848,22 @@ pub struct SkySolver {
     pub cache_reason: str = "initial"
     pub updates: u32
     pub hillaire: HillaireSkyCache = HillaireSkyCache.new()
+    hillaire_sh_cache: Option<([pe_math.Vec4; 9], pe_math.Vec3)> = .None
+    hillaire_sh_view_gen: u32 = 0u32
 }
 
 pub fn SkySolver.new(quality: SkyQuality) -> SkySolver {
     SkySolver {
         quality
+        use_hillaire: false
         air: .None
         lookup: .None
         cached_optics: .None
         cached_source: .None
         updates: 0u32
         hillaire: HillaireSkyCache.new()
+        hillaire_sh_cache: .None
+        hillaire_sh_view_gen: 0u32
     }
 }
 
@@ -928,6 +934,91 @@ pub fn SkySolver.sample_hillaire_multiscatter(solver: SkySolver, altitude_m: f32
     }
 }
 
+/// Evaluates sky illumination directly from the Hillaire 2020 4-LUT multi-scattering atmosphere,
+/// updating cached zenith/horizon/ambient/9-band SH diffuse only when medium, sun, or altitude changes.
+@deterministic
+pub fn SkySolver.illuminate_hillaire(
+    mut solver: SkySolver,
+    env: SkyEnvironment,
+    w: world.Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    frustum: HillaireFrustum,
+) -> SkyIllumination {
+    let optics = env.optics ?? world.AtmosphereOptics.default()
+    let source = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
+    let atmo = PlanetAtmosphere.from_optics(optics)
+    let prev_views = solver.hillaire.view_updates
+    let _ = solver.hillaire.update(atmo, source.sun, source.altitude, frustum, false)
+    if solver.hillaire.view_updates != prev_views {
+        solver.updates += 1u32
+        solver.cache_reason = "hillaire"
+    } else {
+        solver.cache_reason = "retained"
+    }
+
+    let zero4 = pe_math.Vec4.zero()
+    let sky_diffuse: [pe_math.Vec4; 9] = [zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4]
+    let ambient_color = pe_math.Vec3.zero()
+    let zenith = pe_math.Vec4.zero()
+    let horizon = pe_math.Vec4.zero()
+
+    if solver.hillaire.sky_view is .Some(sv) {
+        zenith = sv.sample(solver.hillaire.atmosphere, pe_math.Vec3.unit_y())
+        let horiz_dir = world.sky_normalize_or(
+            pe_math.Vec3.new(source.primary.x, 0.0f32, source.primary.z),
+            pe_math.Vec3.unit_x(),
+        )
+        horizon = sv.sample(solver.hillaire.atmosphere, horiz_dir)
+        if solver.hillaire_sh_view_gen != solver.hillaire.view_updates || solver.hillaire_sh_cache is .None {
+            let projected = sv.project_sh9(solver.hillaire.atmosphere)
+            solver.hillaire_sh_cache = .Some(projected)
+            solver.hillaire_sh_view_gen = solver.hillaire.view_updates
+        }
+        if solver.hillaire_sh_cache is .Some(cached) {
+            sky_diffuse = cached.0
+            ambient_color = cached.1
+        }
+    }
+
+    let dir_rgb = direct_light(source, w)
+    let amb_gain = ambient_gain(w)
+    let unattenuated = pe_math.f32_clamp(luma(ambient_color) * 4.0f32, 0.0f32, 1.25f32)
+    let sky_power = unattenuated * amb_gain
+    SkyIllumination {
+        sun: source.primary.extend(luma(dir_rgb))
+        direct: dir_rgb.extend(sky_power)
+        solar: source.sun.extend(source.solar_visibility)
+        lunar: source.moon.extend(source.phase)
+        aerial: aerial(optics, w)
+        zenith
+        horizon
+        exposure_gain: if !env.has_authored_sky { dark_exposure(optics, source) } else { 1.0f32 }
+        ambient_gain: amb_gain
+        ambient_color
+        sky_diffuse
+        source
+    }
+}
+
+/// Encodes the active procedural sky LUT (`Rgba16Float`) from either Hillaire 2020 multi-scattering
+/// (`use_hillaire == true`) or legacy `SkyLookup` (`use_hillaire == false`).
+@deterministic
+pub fn SkySolver.encode_active_sky_lut_rgba16f(solver: SkySolver) -> Option<([u32; 2], Vec<u8>)> {
+    if solver.use_hillaire {
+        if solver.hillaire.sky_view is .Some(sv) {
+            let size: [u32; 2] = if solver.quality is .Compact { [64u32, 24u32] } else { [96u32, 36u32] }
+            let bytes = sv.encode_sky_lut_rgba16f_bytes(solver.hillaire.atmosphere, size[0u64], size[1u64])
+            return .Some((size, move bytes))
+        }
+        return .None
+    }
+    if solver.lookup is .Some(lk) {
+        return .Some((lk.size, lk.encode_rgba16f_bytes()))
+    }
+    .None
+}
+
 @deterministic
 pub fn SkySolver.illuminate(
     mut solver: SkySolver,
@@ -937,6 +1028,9 @@ pub fn SkySolver.illuminate(
     seconds: f32,
     offline: bool,
 ) -> SkyIllumination {
+    if solver.use_hillaire {
+        return solver.illuminate_hillaire(env, w, eye, seconds, HillaireFrustum.default())
+    }
     let optics = env.optics ?? world.AtmosphereOptics.default()
     let source = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
     let profile = if offline && (solver.quality is .Standard) { SkyQuality.Offline } else { solver.quality }

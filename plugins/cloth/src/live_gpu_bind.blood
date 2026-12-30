@@ -6,6 +6,8 @@ struct ClothStorage {
     buffers: Vec<pe_gpu_abi.Buffer> = []
     leases: Vec<gpu.ResourceId> = []
     bytes: u64 = 0u64
+    // Immutable per-model wrap rows can serve several placements across crews.
+    patterns: Vec<Option<ClothPatternGpu>> = []
 }
 
 fn ClothStorage.keep(mut r: ClothStorage, b: pe_gpu_abi.Buffer) -> pe_gpu_abi.Buffer {
@@ -87,11 +89,20 @@ struct GpuFitting {
 }
 
 @derive(Copy)
+struct ClothPatternGpu {
+    topology: pe_gpu_abi.Buffer
+    first_triangle: u32
+    seats: pe_gpu_abi.Buffer
+    count: u32
+}
+
+@derive(Copy)
 struct GpuFabric {
     seat: ClothSeat
     sync: pe_gpu_abi.BindGroup
     pose: pe_gpu_abi.BindGroup
     transform: pe_gpu_abi.Buffer
+    rest: pe_gpu_abi.Buffer
     nodes: pe_gpu_abi.BindGroupEntry
     topology: pe_gpu_abi.Buffer
     first_triangle: u32
@@ -109,13 +120,29 @@ struct ClothLayerPass {
     apply_bg: pe_gpu_abi.BindGroup
     node_count: u32
     buckets: u32
-    slots: u32
     garment_table: u32
     min_thickness: f32
     stiffness: f32
 }
 
+@derive(Copy)
+struct ClothBuffers {
+    nodes: pe_gpu_abi.Buffer
+    edges: pe_gpu_abi.Buffer
+    bends: pe_gpu_abi.Buffer
+    fans: pe_gpu_abi.Buffer
+}
+
+@derive(Copy)
+struct ClothRevision {
+    fit: u64 = 0u64
+    pose: u64 = 0u64
+    enabled: bool = true
+}
+
 struct ClothCrew {
+    shared: ClothBuffers
+    revisions: Vec<ClothRevision>
     entries: pe_gpu_abi.Buffer
     contacts: pe_gpu_abi.Buffer
     solve: pe_gpu_abi.BindGroup
@@ -163,28 +190,41 @@ fn ClothStorage.fitting(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clo
     GpuFitting { binding,params,count }
 }
 
+fn ClothStorage.pattern(mut r: ClothStorage, mut k: pe_render.Keeper, wrap: ClothWrap,
+    seat: view ClothSeat) -> ClothPatternGpu fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
+    if wrap.nodes != seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
+    let (indices,first_triangle) = wrap.topology()
+    let topology = r.indices(mut k,"cloth topology",indices)?
+    let seats = r.seats(mut k,wrap)?
+    ClothPatternGpu { topology,first_triangle,seats,count:wrap.len().to_u32() }
+}
+
 fn ClothStorage.garment(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: ClothPrograms,
-    source: ClothSurface, seat: ClothSeat, shared: pe_gpu_abi.Buffer,
+    sim: XpbdClothSim, pattern: view ClothPatternGpu, seat: ClothSeat, shared: pe_gpu_abi.Buffer,
     deltas: pe_gpu_abi.Buffer) -> GpuFabric fails { pe_render.KeepError,pe_gpu_abi.AbiError } {
     let nodes = cloth_binding(1u32,shared,seat.first*64u32,seat.count*64u32)
     let sync = r.group(mut k,pipes.sync,[nodes])?
     let transform = r.allocate(mut k,"cloth pose",128u64,gpu.BUF_UNIFORM)?
-    let points = [ClothVec4fGpu {v:cloth_four(p,0.0f32)} for p in source.sim.rest_positions]
-    let rest = r.upload(mut k,"cloth rest",std.pod.vec_as_bytes<ClothVec4fGpu>(points))?
+    let rest = if seat.anchored {
+        // First displayed pose initializes every row before sync.
+        r.allocate(mut k,"cloth controls",seat.count.to_u64()*16u64)?
+    } else {
+        let points = [ClothVec4fGpu {v:cloth_four(p,0.0f32)} for p in sim.rest_positions]
+        r.upload(mut k,"cloth rest",std.pod.vec_as_bytes<ClothVec4fGpu>(points))?
+    }
     let pose = r.group(mut k,pipes.sync,[cloth_binding(0u32,transform),cloth_binding(1u32,rest)],1u32)?
-    let (indices,first_triangle) = source.wrap.topology()
-    let topology = r.indices(mut k,"cloth topology",indices)?
+    let topology = pattern.topology
+    let first_triangle = pattern.first_triangle
     let normals = r.allocate(mut k,"cloth normals",seat.count.to_u64()*CLOTH_NORMAL_BYTES)?
-    let seats = r.seats(mut k,source.wrap)?
-    let coarse = r.fitting(mut k,pipes,nodes,topology,normals,seats,source.wrap.len().to_u32(),deltas)?
+    let coarse = r.fitting(mut k,pipes,nodes,topology,normals,pattern.seats,pattern.count,deltas)?
     let prepare = r.group(mut k,pipes.normals,[
         cloth_binding(0u32,coarse.params),nodes,cloth_binding(2u32,topology),cloth_binding(3u32,normals)
     ])?
-    GpuFabric { seat,sync,pose,transform,nodes,topology,first_triangle,normals,prepare,coarse }
+    GpuFabric { seat,sync,pose,transform,rest,nodes,topology,first_triangle,normals,prepare,coarse }
 }
 
 fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: ClothPrograms,
-    tables: ClothTables, fabric: [FabricMotion], deltas: pe_gpu_abi.Buffer) -> ClothCrew fails {
+    tables: ClothTables, fabric: [FabricMotion], deltas: pe_gpu_abi.Buffer, wraps: [ClothWrap]) -> ClothCrew fails {
         pe_render.KeepError,pe_gpu_abi.AbiError
     } {
     let nodes = r.upload(mut k,"cloth nodes",std.pod.vec_as_bytes<SimNodeGpu>(tables.nodes))?
@@ -193,18 +233,23 @@ fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clot
     let fans = r.indices(mut k,"cloth fans",tables.fans)?
     let entries = r.allocate(mut k,"cloth solve",tables.seats.len()*592u64)?
     let contacts = r.allocate(mut k,"cloth contacts",tables.colliders.to_u64()*64u64)?
+    // One link per node, reused across consecutive dispatches. Ordinary cloth
+    // keeps its substep links in workgroup memory. Larger cloth uses this table.
+    let node_count = tables.nodes.len().to_u32()
+    let links = if tables.has_multi_layer || node_count > CLOTH_GPU_LOCAL_LINKS {
+        node_count.to_u64()*4u64
+    } else { 16u64 }
+    let sh_entries = r.allocate(mut k,"cloth hash links",links)?
     let solve = r.group(mut k,pipes.solve,[
         cloth_binding(0u32,entries),cloth_binding(1u32,nodes),cloth_binding(2u32,edges),
-        cloth_binding(3u32,contacts),cloth_binding(4u32,fans),cloth_binding(5u32,bends)
+        cloth_binding(3u32,contacts),cloth_binding(4u32,fans),cloth_binding(5u32,bends),
+        cloth_binding(7u32,sh_entries)
     ])?
     let layer_pass: Option<ClothLayerPass> = if tables.has_multi_layer && !tables.nodes.is_empty() {
-        let node_count = tables.nodes.len().to_u32()
         let buckets = 256u32
         while buckets < node_count * 2u32 && buckets < 65_536u32 { buckets *= 2u32 }
-        let slots = CLOTH_GPU_SH_SLOTS
         let params_buf = r.allocate(mut k,"cloth layer params",80u64,gpu.BUF_UNIFORM)?
         let sh_cells = r.allocate(mut k,"cloth sh cells",buckets.to_u64()*4u64)?
-        let sh_entries = r.allocate(mut k,"cloth sh entries",buckets.to_u64()*slots.to_u64()*4u64)?
         let sh_deltas = r.allocate(mut k,"cloth sh deltas",node_count.to_u64()*16u64)?
         let clear_bg = r.group(mut k,pipes.hash_clear,[
             cloth_binding(0u32,params_buf),cloth_binding(6u32,sh_cells)
@@ -222,7 +267,7 @@ fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clot
         ])?
         .Some(ClothLayerPass {
             params_buf,clear_bg,build_bg,collide_bg,apply_bg,
-            node_count,buckets,slots,
+            node_count,buckets,
             garment_table:tables.garment_table_offset,
             min_thickness:tables.layer_min_thickness,
             stiffness:tables.layer_stiffness,
@@ -230,9 +275,25 @@ fn ClothStorage.attach(mut r: ClothStorage, mut k: pe_render.Keeper, pipes: Clot
     } else {
         .None
     }
-    let crew = ClothCrew {entries,contacts,solve,layer_pass}
+    let crew = ClothCrew {
+        entries,contacts,solve,layer_pass,
+        shared:ClothBuffers {nodes,edges,bends,fans},
+        revisions:Vec.filled<ClothRevision>(tables.seats.len(),ClothRevision {}),
+        params:Vec.with_capacity<SmallClothGpu>(tables.seats.len())
+    }
     for seat in tables.seats {
-        crew.garments.push(r.garment(mut k,pipes,fabric[seat.fabric].surface,seat,nodes,deltas)?)
+        let e: view FabricMotion = fabric[seat.fabric]
+        let pattern = if e.anchored_wrap is .Some(slot) {
+            if slot >= wraps.len() || wraps[slot].nodes != seat.count.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
+            if r.patterns[slot] is .Some(cached) { cached } else {
+                let fresh = r.pattern(mut k,wraps[slot],seat)?
+                r.patterns[slot] = .Some(fresh)
+                fresh
+            }
+        } else {
+            r.pattern(mut k,e.surface.wrap,seat)?
+        }
+        crew.garments.push(r.garment(mut k,pipes,e.surface.sim,pattern,seat,nodes,deltas)?)
     }
     move crew
 }

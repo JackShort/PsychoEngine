@@ -65,3 +65,38 @@ test "follow_emitters 1-entry color cache matches emitter_pose across steady, mi
     assert long_c == [1.0f32, 1.0f32, 1.0f32]
     assert cache.hit("#204060") == .Some(c2)
 }
+
+test "SimState.step_staged drops rollback copy before finish_tick so EmitterBook stays unique" {
+    let places = Vec.with_capacity<EmitterPlace>(64u64)
+    for i in 0u64..64u64 {
+        places.push(eb_test_place("e${i}", .None, 12.0f32, .World))
+    }
+    let play = Arcade.bare(Physics.default(), Terrain.flat(0.0f32), -1000.0f32, SdkStore.new("stage"))
+    play.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })
+    let state = SimState.new(move play, 1u32, 100u32, 1u8)
+    let module = NoopModule { version_tag: 1u32 }
+    let plugins = NoPlugins {}
+    let walk = WalkGround.none()
+
+    // Warm up ticks 1..2 so initial empty trail rows are populated.
+    for _ in 0u64..2u64 {
+        assert state.step_staged([], mut module, mut plugins, mut walk, 1000u64, .None) is .Ok(_)
+    }
+
+    // Measure 5 consecutive non-checkpoint ticks: kept must drop BEFORE record_emitters(tick),
+    // so EmitterBook.lines and all 64 TrailSamples.row buffers stay unique and mutate in place.
+    let copies_before = std.perf.buffer_copies()
+    for _ in 0u64..5u64 {
+        assert state.step_staged([], mut module, mut plugins, mut walk, 1000u64, .None) is .Ok(_)
+    }
+    let copies_unique = std.perf.buffer_copies() - copies_before
+
+    // Contrast with holding an external snapshot across one tick (forces CoW clone of lines + 64 rows):
+    let held = state.clone()
+    let copies_shared_before = std.perf.buffer_copies()
+    assert state.step_staged([], mut module, mut plugins, mut walk, 1000u64, .None) is .Ok(_)
+    let copies_shared = std.perf.buffer_copies() - copies_shared_before
+    assert held.tick == 7u32 && state.tick == 8u32
+    // Unique stepping over 5 ticks must copy far fewer buffers than even 1 shared-snapshot tick!
+    assert copies_unique < copies_shared
+}

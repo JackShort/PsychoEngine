@@ -140,6 +140,7 @@ pub struct DestructionRenderInst {
     pose_bgl: pe_gpu_abi.BindGroupLayout
     shade_bgl: pe_gpu_abi.BindGroupLayout
     draw_bgl: pe_gpu_abi.BindGroupLayout
+    frame_bgl: Option<pe_gpu_abi.BindGroupLayout> = .None
     indices: pe_gpu_abi.Buffer
     nothing: pe_gpu_abi.Buffer
     rows: DebrisRows
@@ -149,6 +150,9 @@ pub struct DestructionRenderInst {
     pub active_packets: u32 = 0u32
     pub last_tick: u32 = 0u32
     pub passes_encoded: u64 = 0u64
+    /// Opt-in 32,768-chunk colliding rigid GPU debris simulator (`debris_sim_32k.wgsl`).
+    pub gpu_debris_32k: bool = false
+    pub sim32k: Option<GpuDebrisSim32k> = .None
 }
 
 priv fn debris_buffer(mut d: pe_gpu_abi.GpuDevice, name: str, size: u64, flags: u32) -> pe_gpu_abi.Buffer fails { pe_gpu_abi.AbiError } {
@@ -259,6 +263,7 @@ priv fn fragment_pipelines(
 
 fn DebrisPrograms.allocate(
     move programs: DebrisPrograms, mut d: pe_gpu_abi.GpuDevice, max_packets: u64,
+    frame_bgl: Option<pe_gpu_abi.BindGroupLayout> = .None,
 ) -> DestructionRenderInst fails { pe_gpu_abi.AbiError } {
     let DebrisPrograms { pose_pipe, shade_pipe, draw_pipe, pose_bgl, shade_bgl, draw_bgl } = move programs
     let cap = std.num.min(DEFAULT_DEBRIS_PACKETS, max_packets)
@@ -280,6 +285,7 @@ fn DebrisPrograms.allocate(
     DestructionRenderInst {
         uniform, packet_capacity: cap, max_hardware_packets: max_packets
         pose_pipe, shade_pipe, draw_pipe, pose_bgl, shade_bgl, draw_bgl
+        frame_bgl
         indices, nothing, rows: move storage, extent: [d.width, d.height]
     }
 }
@@ -288,7 +294,7 @@ pub fn DestructionRenderInst.new_with_frame_layout(
     mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, max_packets: u64,
 ) -> DestructionRenderInst fails { pe_plugin.PluginError } {
     let programs = DebrisPrograms.link(mut d, frame)?
-    programs.allocate(mut d, max_packets) catch {
+    programs.allocate(mut d, max_packets, .Some(frame)) catch {
         why => fail pe_plugin.PluginError.GpuFailed { inner: why }
     }
 }
@@ -316,6 +322,10 @@ pub fn DestructionRenderInst.encode_with_frame(
     mut inst: DestructionRenderInst, stage: pe_plugin.RenderStage,
     ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
 ) fails { pe_gpu_abi.AbiError } {
+    if inst.gpu_debris_32k {
+        inst.encode_passes(stage, mut enc, ctx.pass_ctx, .Some(ctx.frame_group), ctx.motion_view.id, .None)
+        return
+    }
     if inst.active_packets == 0u32 { return }
     let shade: Option<pe_gpu_abi.BindGroup> = .None
     if stage == .Opaque {
@@ -334,6 +344,26 @@ priv fn DestructionRenderInst.encode_passes(
     mut inst: DestructionRenderInst, stage: pe_plugin.RenderStage, mut enc: pe_gpu_abi.CommandEncoder,
     ctx: pe_plugin.RenderPassCtx, frame: Option<pe_gpu_abi.BindGroup>, motion: u32, shade: Option<pe_gpu_abi.BindGroup>,
 ) {
+    if inst.gpu_debris_32k {
+        if std.mem.replace(mut inst.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+            let sim = move taken
+            if sim.field.active_count > 0u32 {
+                match stage {
+                    .PreCompute => {
+                        sim.encode_compute(mut enc)
+                        inst.passes_encoded += 1u64
+                    }
+                    .Opaque => {
+                        sim.encode_draw(ctx, frame, motion, mut enc)
+                        inst.passes_encoded += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            inst.sim32k = .Some(move sim)
+        }
+        return
+    }
     if inst.active_packets == 0u32 { return }
     let offsets: [u32; 0] = []
     match stage {
@@ -400,6 +430,69 @@ pub fn DestructionRenderInst.prepare_packets(
     }
 }
 
+/// Enables 32,768-chunk GPU colliding rigid debris simulation on this render instance.
+pub fn DestructionRenderInst.enable_gpu_debris_32k(mut inst: DestructionRenderInst, capacity: u32) {
+    let cap = if capacity == 0u32 { 1u32 } else if capacity > GPU_DEBRIS_MAX_CHUNKS { GPU_DEBRIS_MAX_CHUNKS } else { capacity }
+    let need_new = match inst.sim32k {
+        .Some(sim) => sim.field.capacity != cap
+        .None => true
+    }
+    if need_new {
+        inst.sim32k = .Some(GpuDebrisSim32k.new(cap))
+    }
+    inst.gpu_debris_32k = true
+}
+
+/// Disables 32,768-chunk GPU colliding debris and returns to legacy `fragmentPose` / `fragmentDraw`.
+pub fn DestructionRenderInst.disable_gpu_debris_32k(mut inst: DestructionRenderInst) {
+    inst.gpu_debris_32k = false
+    inst.sim32k = .None
+}
+
+/// Exposes the compacted `GpuDebrisInstance` GPU buffer when `gpuDebris32k` is active.
+pub fn DestructionRenderInst.gpu_debris_instance_buffer(inst: DestructionRenderInst) -> Option<pe_gpu_abi.Buffer> {
+    match inst.sim32k { .Some(sim) => sim.instance_buffer(), .None => .None }
+}
+
+/// Exposes the `GpuDebrisIndirectArgs` GPU buffer when `gpuDebris32k` is active.
+pub fn DestructionRenderInst.gpu_debris_indirect_buffer(inst: DestructionRenderInst) -> Option<pe_gpu_abi.Buffer> {
+    match inst.sim32k { .Some(sim) => sim.indirect_buffer(), .None => .None }
+}
+
+/// Exposes the `GpuDebrisChunk` storage buffer when `gpuDebris32k` is active.
+pub fn DestructionRenderInst.gpu_debris_chunks_buffer(inst: DestructionRenderInst) -> Option<pe_gpu_abi.Buffer> {
+    match inst.sim32k { .Some(sim) => sim.chunks_buffer(), .None => .None }
+}
+
+/// Prepares either legacy `fragmentPose` packets (default) or `GpuDebrisSim32k` when
+/// `sim.config.gpu_debris_32k == true`, spawning colliding chunks directly from fracture
+/// breaks/impacts and runtime-sliced chunks.
+pub fn DestructionRenderInst.prepare_state(
+    mut inst: DestructionRenderInst, mut device: pe_gpu_abi.GpuDevice,
+    sim: DestructionState, frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let cap32 = sim.config.effective_gpu_debris_capacity()
+    if cap32 == 0u32 {
+        inst.gpu_debris_32k = false
+        inst.prepare_packets(mut device, sim.debris_packets.view().view_of(), sim.tick, frame)?
+        return
+    }
+    inst.enable_gpu_debris_32k(cap32)
+    let tick = if sim.tick > frame.tick { sim.tick } else { frame.tick }
+    inst.last_tick = tick
+    inst.active_packets = sim.debris_packets.view().len().to_u32()
+    if std.mem.replace(mut inst.sim32k, Option<GpuDebrisSim32k>.None) is .Some(taken) {
+        let s32 = move taken
+        let _ = s32.ingest_packets(sim.debris_packets.view().view_of(), tick, sim.config.default_floor)
+        let _ = s32.ingest_runtime_slices(sim.runtime_slices, sim.runtime_slice_seq)
+        let sync_res = try s32.sync_gpu(mut device, inst.frame_bgl, frame.dt, frame.eye.to_array(), 0.0f32)
+        inst.sim32k = .Some(move s32)
+        if sync_res is .Err(e) {
+            fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+}
+
 pub fn DestructionRenderInst.report_json(inst: DestructionRenderInst) -> std.json.Value {
     let ext = Vec.with_capacity<std.json.Value>(2u64)
     ext.push(ju32(inst.extent[0u64]))
@@ -413,6 +506,12 @@ pub fn DestructionRenderInst.report_json(inst: DestructionRenderInst) -> std.jso
     o.put("maxChips", ju64(inst.max_hardware_packets * CHIPS_PER_PACKET))
     o.put("lastTick", ju32(inst.last_tick))
     o.put("passesEncoded", ju64(inst.passes_encoded))
+    if inst.gpu_debris_32k {
+        o.put("gpuDebris32k", jbool(true))
+        if inst.sim32k is .Some(sim) {
+            o.put("sim32k", sim.report_json())
+        }
+    }
     o.build()
 }
 
@@ -449,7 +548,7 @@ pub impl pe_plugin.RenderPlugin<DestructionState, DestructionRenderInst> for Des
         sim: DestructionState,
         frame: pe_plugin.FrameView,
     ) fails { pe_plugin.PluginError } {
-        inst.prepare_packets(mut device, sim.debris_packets.view().view_of(), sim.tick, frame)?
+        inst.prepare_state(mut device, sim, frame)?
     }
 
     fn encode(

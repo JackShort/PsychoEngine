@@ -566,6 +566,8 @@ pub struct BankStream {
     pub peak: f32
     pub clipped: u64
     sinc: SincTables
+    pub spatial_mode: SpatialMode = .Legacy
+    ambi_buses: Vec<AmbisonicsBus>
 }
 
 pub fn BankStream.new(b: GraphBank) -> BankStream {
@@ -582,7 +584,14 @@ pub fn BankStream.new(b: GraphBank) -> BankStream {
     let listener = SpatialKey.default_key()
     let scene = Vec.new<BankScene>()
     let rooms = Vec.new<BankRooms>()
+    let spatial_mode = SpatialMode.Legacy
+    let ambi_buses = Vec.new<AmbisonicsBus>()
     if BankScene.new(b.routing) is .Some(sc) {
+        if sc.spatial.panning.is_ambisonics() {
+            spatial_mode = sc.spatial.panning.spatial_mode()
+            let ord = sc.spatial.panning.ambisonic_order() ?? .First
+            for _ in 0u64..5u64 { ambi_buses.push(AmbisonicsBus.new(ord, 128u64)) }
+        }
         if BankRooms.new(sc) is .Some(rm) { rooms.push(move rm) }
         scene.push(move sc)
     }
@@ -603,6 +612,36 @@ pub fn BankStream.new(b: GraphBank) -> BankStream {
         starts: 0u64, stops: 0u64, edits: 0u64, stolen: 0u64, dropped: 0u64, high_water: 0u64
         last_drop: .None, peak: 0.0f32, clipped: 0u64
         sinc: SincTables.new()
+        spatial_mode, ambi_buses: move ambi_buses
+    }
+}
+
+priv fn BankStream.ensure_ambi_buses(mut s: BankStream, order: AmbisonicOrder) {
+    if s.ambi_buses.is_empty() {
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(order, 128u64)) }
+        if !s.spatial_mode.is_ambisonics() {
+            s.spatial_mode = if order == .Second { .AmbisonicsSoa } else { .AmbisonicsFoa }
+        }
+    } else if order == .Second && s.ambi_buses[0u64].order == .First {
+        s.ambi_buses.clear()
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(.Second, 128u64)) }
+        s.spatial_mode = .AmbisonicsSoa
+    }
+}
+
+/// Switches the opt-in spatialization mode on a live `BankStream` (`AmbisonicsFoa` / `AmbisonicsSoa`
+/// or legacy `Stereo` / `Binaural`).
+pub fn BankStream.set_spatial_mode(mut s: BankStream, mode: SpatialMode) {
+    s.spatial_mode = mode
+    if !s.scene.is_empty() && mode != .Legacy {
+        let sc = s.scene.view_of_mut()
+        sc[0u64].spatial.panning = BankPanning.from_spatial_mode(mode)
+    }
+    if mode.ambisonic_order() is .Some(order) {
+        s.ambi_buses.clear()
+        for _ in 0u64..5u64 { s.ambi_buses.push(AmbisonicsBus.new(order, 128u64)) }
+    } else {
+        s.ambi_buses.clear()
     }
 }
 
@@ -926,7 +965,11 @@ priv fn BankStream.admit(mut s: BankStream, b: GraphBank, move start: StreamStar
     let ear_spd = if start.clip_idx is .Some(_) { STREAM_LISTENER_SPEED } else { 1000.0f32 }
     let spatial = Vec.new<BankSpatialRenderer>()
     if !s.scene.is_empty() && start.at is .Some(_) {
-        spatial.push(BankSpatialRenderer.new(s.scene[0u64], start.binding.spatial, start.binding.range, src_spd, ear_spd))
+        let sp = BankSpatialRenderer.new(s.scene[0u64], start.binding.spatial, start.binding.range, src_spd, ear_spd)
+        if sp.source.panning.ambisonic_order() is .Some(ord) {
+            s.ensure_ambi_buses(ord)
+        }
+        spatial.push(move sp)
     }
     let has_shot = false
     let shot = StreamShot.empty()
@@ -1055,6 +1098,7 @@ priv fn BankStream.voice_sound(
     gate: f32,
     values: [f32],
     mut rooms: [BankRooms],
+    mut ambi: [AmbisonicsBus],
     mut frame: [[f32; 2]; 5],
     mut placed: [[f32; 2]; 5],
 ) -> Result<bool, str> {
@@ -1067,6 +1111,10 @@ priv fn BankStream.voice_sound(
         let dry = v.shot.read(sinc, b.cache[v.shot.clip_idx], v.shot.travelled, ratio)
         v.shot.travelled += v.shot.step(ratio)
         let g = v.start.binding.gain * gate
+        if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+            let _ = sp[0u64].frame_ambisonics(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bi])
+            return .Ok(true)
+        }
         let out = sp[0u64].frame(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl)
         placed[bi][0u64] += out[0u64]
         placed[bi][1u64] += out[1u64]
@@ -1081,6 +1129,10 @@ priv fn BankStream.voice_sound(
         let pitch = v.start.binding.pitch * sp[0u64].rate_now()
         let dry = dsp[0u64].frame(plan, pos_idx, values, pitch, gate, b.sample_assets.view_of(), b.irs.view_of(), b.sin_tbl, b.fft_short, b.fft_long)?
         let g = v.start.binding.gain
+        if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+            let _ = sp[0u64].frame_ambisonics(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bi])
+            return .Ok(true)
+        }
         let out = sp[0u64].frame(sc[0u64], [dry[0u64] * g, dry[1u64] * g], v.start.binding.bus, mut rooms, b.irs.view_of(), b.sin_tbl)
         placed[bi][0u64] += out[0u64]
         placed[bi][1u64] += out[1u64]
@@ -1320,6 +1372,7 @@ pub fn BankStream.frame_into(
     let tgts_v = s.targets.view_of()
     let ramps_v = s.ramps.view_of()
     let pvals_mut = s.pass_vals.view_of_mut()
+    let ambi_mut = s.ambi_buses.view_of_mut()
     let voices = s.voices.view_of_mut()
     for i in 0u64..nv {
         let due = voices[i].hush.due(at - voices[i].since)
@@ -1367,7 +1420,7 @@ pub fn BankStream.frame_into(
             BankStream.voice_idle(mut voices[i], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
             continue
         }
-        let alive = BankStream.voice_sound(mut voices[i], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut frame, mut placed)?
+        let alive = BankStream.voice_sound(mut voices[i], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
         if !alive {
             removed_any = true
             if i < 64u64 { rm_mask = rm_mask | (1u64 << i) } else { s.remove_scratch[i] = true }
@@ -1401,9 +1454,24 @@ pub fn BankStream.frame_into(
                 BankStream.voice_rise(mut voices[vi], b, s.sinc, sc_v, at, rest, bef_v)?
             }
             if voices[vi].hush.rest == .Awake {
-                let _ = BankStream.voice_sound(mut voices[vi], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut frame, mut placed)?
+                let _ = BankStream.voice_sound(mut voices[vi], b, s.sinc, sc_v, at, gate, vals_v, mut rooms, mut ambi_mut, mut frame, mut placed)?
             } else {
                 BankStream.voice_idle(mut voices[vi], b, s.sinc, sc_v, at, vals_v, gate, mut rooms)?
+            }
+        }
+    }
+
+    if !ambi_mut.is_empty() {
+        let h_now = head.at(at)
+        let fwd = h_now.forward.to_arr()
+        let rgt = h_now.right.to_arr()
+        let up = h_now.up().to_arr()
+        for bi in 0u64..5u64 {
+            if ambi_mut[bi].active {
+                ambi_mut[bi].set_listener_basis(fwd, rgt, up)
+                let lr = ambi_mut[bi].rotate_and_decode_sample()
+                placed[bi][0u64] += lr[0u64]
+                placed[bi][1u64] += lr[1u64]
             }
         }
     }
@@ -1714,6 +1782,7 @@ priv fn MixPlayback.mix_sample(
     metered: bool,
     keys: [SpatialKey],
     mut rooms: [BankRooms],
+    mut ambi: [AmbisonicsBus],
 ) -> [f32; 2] {
     let now = i.to_u64()
     let power = p.voice.gain * (1.0f32 + tension * p.rise)
@@ -1785,6 +1854,11 @@ priv fn MixPlayback.mix_sample(
         if moving { p.travelled += source.speed * ratio.to_f64() }
         let out: [f32; 2] = [0.0f32, 0.0f32]
         if p.hush.rest == .Awake {
+            if !ambi.is_empty() && sp[0u64].source.panning.is_ambisonics() {
+                let m_sig = sp[0u64].frame_ambisonics(sc_val, dry, bus, mut rooms, b.irs.view_of(), b.sin_tbl, mut ambi[bus.index()])
+                if metered { p.meter.measure(m_sig) }
+                return [0.0f32, 0.0f32]
+            }
             out = sp[0u64].frame(sc_val, dry, bus, mut rooms, b.irs.view_of(), b.sin_tbl)
         } else if p.hush.rest == .Unplaced {
             sp[0u64].feed(sc_val, dry, bus, mut rooms, n, b.irs.view_of())
@@ -2127,6 +2201,23 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
     let scene_v = scene.view_of()
     let rooms_sl = rooms.view_of_mut()
     let room_sl = room.view_of_mut()
+    let ambi_buses = Vec.new<AmbisonicsBus>()
+    let need_ambi = false
+    let ambi_order = AmbisonicOrder.First
+    if !scene.is_empty() && scene[0u64].spatial.panning.is_ambisonics() {
+        need_ambi = true
+        if scene[0u64].spatial.panning == .AmbisonicsSoa { ambi_order = .Second }
+    }
+    for j in 0u64..jobs.len() {
+        if !jobs[j].spatial.is_empty() && jobs[j].spatial[0u64].source.panning.is_ambisonics() {
+            need_ambi = true
+            if jobs[j].spatial[0u64].source.panning == .AmbisonicsSoa { ambi_order = .Second }
+        }
+    }
+    if need_ambi {
+        for _ in 0u64..5u64 { ambi_buses.push(AmbisonicsBus.new(ambi_order, 128u64)) }
+    }
+    let ambi_sl = ambi_buses.view_of_mut()
     let jobs_sl = jobs.view_of_mut()
     let dsp_sl = dsp_stream.view_of_mut()
     let zs_buf: [f32; 128] = [0.0f32; 128]
@@ -2203,12 +2294,26 @@ pub fn bank_mix_render(mut b: GraphBank, request_json: str) -> Result<BankMixOut
             for ai in 0u64..act_v.len() {
                 let j = act_v[ai]
                 let is_pl = !jobs_sl[j].spatial.is_empty()
-                let smp = jobs_sl[j].mix_sample(b, scene_v, i, a, tension, metered, keys_v, mut rooms_sl)
+                let smp = jobs_sl[j].mix_sample(b, scene_v, i, a, tension, metered, keys_v, mut rooms_sl, mut ambi_sl)
                 let bi = jobs_sl[j].voice.bus.index()
                 if is_pl {
                     placed[bi][0u64] += smp[0u64]; placed[bi][1u64] += smp[1u64]
                 } else {
                     buses[bi][0u64] += smp[0u64]; buses[bi][1u64] += smp[1u64]
+                }
+            }
+            if !ambi_sl.is_empty() {
+                let h_now = SpatialKey.at(keys_v, now_i)
+                let fwd = h_now.forward.to_arr()
+                let rgt = h_now.right.to_arr()
+                let up = h_now.up().to_arr()
+                for bi in 0u64..5u64 {
+                    if ambi_sl[bi].active {
+                        ambi_sl[bi].set_listener_basis(fwd, rgt, up)
+                        let lr = ambi_sl[bi].rotate_and_decode_sample()
+                        placed[bi][0u64] += lr[0u64]
+                        placed[bi][1u64] += lr[1u64]
+                    }
                 }
             }
             if has_rooms {

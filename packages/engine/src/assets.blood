@@ -120,6 +120,25 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
 /// Which cue plays a recording, and which more files belong to an asset.
 priv fn check_asset_settings(k: str, a: AssetRecord, mut issues: Vec<str>) {
     let settings = object_value(a.settings_json)
+    // Catch stale settings copied by another tool, including partial
+    // model replacements. The scene cook assigns a different mesh id.
+    if a.format == "model" && settings.get_view("anchoredCloth") is .Some(binding) {
+        if !(j_opt_u64(binding,"version",0u64) is .Ok(1u64)) ||
+            !(binding.get_view("surfaces") is .Some(.List{items}) && items.len() > 0u64) ||
+            j_opt_str(binding,"digest")!=.Some(a.digest.clone()) {
+            issues.push("stale or unsupported anchoredCloth binding on model '$k'. Recook with model.mesh and the original panels.")
+        }
+        for key in ["mergeStatic","clustered"] {
+            if settings.get_view(key) is .Some(flag) && !(flag is .Bool{value:false}) {
+                issues.push("model '$k' needs separate resident pieces for anchoredCloth. Disable $key.")
+            }
+        }
+        for key in ["liveCloth","cloth"] {
+            if settings.get_view(key) is .Some(flag) && !(flag is .Bool{value:false}) {
+                issues.push("model '$k' combines anchoredCloth with $key. Use only one cloth binding.")
+            }
+        }
+    }
     if a.format == "wav" {
         if !world.valid_id(j_opt_str(settings, "cue") ?? "") { issues.push("audio asset '${k}' requires a cue event") }
     } else if settings.get_view("cue") is .Some(_) {

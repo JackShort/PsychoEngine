@@ -431,9 +431,38 @@ priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issue
         e.atmosphere = .Some(move air)
     }
     if f.object("grade") is .Some(g) { e.grade = .Some(read_grade(move g, mut f.found)) }
+    if f.object("lensOptics") is .Some(lo) { e.lens_optics = .Some(read_lens_optics(move lo, mut f.found)) }
+    if f.object("colorLut") is .Some(cl) { e.color_lut = .Some(read_color_lut(move cl, mut f.found)) }
+    let shadow_modes: [ShadowMode; 2] = [.Csm, .Vsm]
+    e.shadow_mode = shadow_modes[f.choice("shadowMode", ["csm", "vsm"], 0u64)]
+    e.mega_lights = f.flag("megaLights", false)
+    let sky_models: [SkyModel; 2] = [.Legacy, .Hillaire]
+    e.sky_model = sky_models[f.choice("skyModel", ["legacy", "hillaire"], 0u64)]
+    let upscalers: [UpscalerMode; 3] = [.Tsr, .Metalfx, .MetalfxTemporal]
+    e.upscaler = upscalers[f.choice("upscaler", ["tsr", "metalfx", "metalfxTemporal"], 0u64)]
     e.reflection_probes = f.reflection_probes()
     f.end([], mut issues)
     e
+}
+
+priv fn read_lens_optics(move f: Fields, mut issues: Vec<Issue>) -> LensOptics {
+    let o = LensOptics.default()
+    o.chromatic_aberration = f.within("chromaticAberration", o.chromatic_aberration, 0.0f32, 0.04f32)
+    o.lens_distortion = f.within("lensDistortion", o.lens_distortion, -0.4f32, 0.4f32)
+    o.bloom_streak = f.within("bloomStreak", o.bloom_streak, 0.0f32, 1.0f32)
+    o.lut_strength = f.within("lutStrength", o.lut_strength, 0.0f32, 1.0f32)
+    f.end([], mut issues)
+    o
+}
+
+priv fn read_color_lut(move f: Fields, mut issues: Vec<Issue>) -> ColorLutConfig {
+    let c = ColorLutConfig.default()
+    c.contrast = f.within("contrast", c.contrast, 0.0f32, 3.0f32)
+    c.warmth = f.within("warmth", c.warmth, -2.0f32, 2.0f32)
+    c.teal_shadows = f.within("tealShadows", c.teal_shadows, -2.0f32, 2.0f32)
+    c.saturation = f.within("saturation", c.saturation, 0.0f32, 3.0f32)
+    f.end([], mut issues)
+    c
 }
 
 /// Three numbers of a grade, each from `lo` to `hi`.
@@ -465,8 +494,8 @@ fn read_lens(move f: Fields, fov: f32, mut issues: Vec<Issue>) -> CameraOptics {
 /// How a picture is developed, with the limits that `crates/world/src/grading.rs` sets.
 fn read_grade(move f: Fields, mut issues: Vec<Issue>) -> Grade {
     let g = Grade.default()
-    let curves: [GradeCurve; 3] = [.Film, .Neutral, .Linear]
-    g.curve = curves[f.choice("curve", ["film", "neutral", "linear"], 0u64)]
+    let curves: [GradeCurve; 6] = [.Film, .Neutral, .Linear, .Aces2, .Agx, .AgxPunchy]
+    g.curve = curves[f.choice("curve", ["film", "neutral", "linear", "aces2", "agx", "agxPunchy"], 0u64)]
     g.stops = f.within("stops", g.stops, -10.0f32, 10.0f32)
     g.white_balance = f.tones("whiteBalance", g.white_balance, 0.05f32, 8.0f32)
     g.contrast = f.within("contrast", g.contrast, 0.0f32, 3.0f32)
@@ -495,6 +524,12 @@ fn read_grade(move f: Fields, mut issues: Vec<Issue>) -> Grade {
         blur.max_radius_px = m.within("maxRadiusPx", blur.max_radius_px, 0.0f32, 64.0f32)
         m.end([], mut f.found)
         g.motion_blur = .Some(blur)
+    }
+    if f.object("lensOptics") is .Some(lo) {
+        g.lens_optics = .Some(read_lens_optics(move lo, mut f.found))
+    }
+    if f.object("colorLut") is .Some(cl) {
+        g.color_lut = .Some(read_color_lut(move cl, mut f.found))
     }
     f.end([], mut issues)
     g
@@ -677,6 +712,9 @@ priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Ent
     if c.maybe("Body") is .Some(v) {
         e.body = Body.from_json(move v, "${c.path}.Body", mut c.found)
     }
+    if c.object("SoftBody") is .Some(sb) {
+        e.soft_body = .Some(read_softbody_spec(move sb, mut c.found))
+    }
     // Preserve top-level `Policy` and `Spot` components for `pe-npc` & `tests/e2e/npc_ai.py`!
     if c.maybe("Policy") is .Some(pv) {
         if pv.is_object() {
@@ -852,6 +890,16 @@ priv fn read_visual(move f: Fields, depth: u64, held: bool, mut count: u64, mut 
     v.roughness = f.within("roughness", v.roughness, 0.0f32, 1.0f32)
     v.metallic = f.within("metallic", v.metallic, 0.0f32, 1.0f32)
     if f.object("shading") is .Some(s) { v.shading = .Some(Shading.read(move s, mut f.found)) }
+    if f.object("iridescence") is .Some(ir_f) {
+        let ir = IridescenceSlab.read(move ir_f, mut f.found)
+        let sh = v.shading ?? Shading.default()
+        if sh.iridescence is .Some(_) {
+            f.issue("iridescence", "specify iridescence either on Visual.iridescence or Visual.shading.iridescence, not both")
+        } else {
+            sh.iridescence = .Some(ir)
+            v.shading = .Some(sh)
+        }
+    }
     v.wetness = f.maybe_within("wetness", 0.0f32, 1.0f32)
     v.emission = f.within("emission", v.emission, 0.0f32, 128.0f32)
     v.opacity = f.within("opacity", v.opacity, 0.0f32, 1.0f32)
@@ -1051,6 +1099,8 @@ priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
     if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { f.issue("farMeters", "needs to be past nearMeters") }
     if f.object("grade") is .Some(g) { c.grade = .Some(read_grade(move g, mut f.found)) }
     if f.object("optics") is .Some(o) { c.optics = .Some(read_lens(move o, c.fov, mut f.found)) }
+    c.reference_aspect = f.maybe_number("referenceAspect")
+    if Lens.validate_reference_aspect(c.reference_aspect) is .Err(why) { f.issue("referenceAspect", why) }
     c.viewmodel_fov = f.maybe_within("viewmodelFov", 10.0f32, 120.0f32)
     c.viewmodel_near_meters = f.maybe_within("viewmodelNearMeters", 0.002f32, 1.0f32)
     c.viewmodel = f.maybe_flag("viewmodel")

@@ -64,7 +64,7 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
         domain: "film"
         grant: .Some(.Execute)
         effect: .Run
-        signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array pathTrace?:any interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer backend? profile?"
+        signature: "requestKey action? camera?:any rig?:object tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array pathTrace?:any interface?:any renderGraph?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer backend? profile?"
         result: "plan build action job? state? videoPath? audioPath? imagePath? previews?:array thumbnails?:array estimate:object"
         summary: "Direct a still, preview, estimate or render. Automatically build, replay, verify and deliver. Pass fromPreview to promote a preview. See guide directing."
     })?
@@ -73,7 +73,7 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
         domain: "film"
         grant: .Some(.Execute)
         effect: .Run
-        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number backend? profile? requestKey"
+        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any renderGraph?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number backend? profile? requestKey"
         result: "plan build fingerprint manifest"
         summary: "Pin a build, deterministic replay, timeline, render graph and output settings for offline rendering."
     })?
@@ -82,7 +82,7 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
         domain: "film"
         grant: .Some(.Execute)
         effect: .Preview
-        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number backend? profile? requestKey"
+        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any renderGraph?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number backend? profile? requestKey"
         result: "plan build fingerprint manifest artifact? errors?:array"
         summary: "Render selected frames or a low-resolution sequence and return a numbered sheet with composition and visibility measurements."
     })?
@@ -100,7 +100,7 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
         domain: "film"
         grant: .Some(.Execute)
         effect: .Run
-        signature: "plan backend? profile? requestKey"
+        signature: "plan renderGraph?:any backend? profile? requestKey"
         result: "id plan state"
         summary: "Queue a fixed-rate offline render. Use job.status or job.wait for live phase, frame, pass and sample progress."
     })?
@@ -109,7 +109,7 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
         domain: "film"
         grant: .Some(.Execute)
         effect: .Run
-        signature: "plan backend? profile? requestKey"
+        signature: "plan renderGraph?:any backend? profile? requestKey"
         result: "id plan state"
         summary: "Resume after rechecking committed frames and interrupted passes against the pinned schedule and file digests."
     })?
@@ -208,13 +208,16 @@ pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_p
 /// Enriches command input schema matching `plugins/cinema/src/author.rs::enrich_input_schema`
 /// + `stabilize.rs::schema` + `clip.rs::schema`.
 pub fn cinema_enrich_input_schema(name: str, mut schema: std.json.Value) {
-    if name == "film.plan" || name == "film.preview" || name == "film.direct" {
+    if name == "film.plan" || name == "film.preview" || name == "film.direct" || name == "film.render" || name == "film.resume" {
         if jget(schema, "properties") is .Some(props) {
             if jget(props, "samplingSeed") is .Some(seed) {
                 jset(mut seed, "maximum", ju32(4_294_967_295u32))
                 jset(mut seed, "description", jstr("Lock camera jitter across takes for the same shot ID and absolute frame. Omit to derive it from recording integrity."))
                 jset(mut props, "samplingSeed", move seed)
             }
+            let rg_s = JObj.new()
+            rg_s.put("description", jstr("Optional Movie Render Graph specification (preset string, declarative config with warmupFrames/temporalSamples/spatialSamples/aovs/burnIn/outputs/codec, or full DAG with nodes/edges)."))
+            jset(mut props, "renderGraph", rg_s.build())
             jset(mut schema, "properties", move props)
         }
     }
@@ -225,8 +228,27 @@ pub fn cinema_enrich_input_schema(name: str, mut schema: std.json.Value) {
         let req_keys: [str; 2] = ["version", "mode"]
         ctl.put("required", jstr_list(req_keys))
         let ctl_val = ctl.build()
+        let rig_props = JObj.new()
+        let rk_s = JObj.new()
+        rk_s.put("type", jstr("string"))
+        let rk_enum: [str; 6] = ["custom", "dolly", "crane", "dollyCrane", "handheld", "static"]
+        rk_s.put("enum", jstr_list(rk_enum))
+        rig_props.put("kind", rk_s.build())
+        let obj_t = JObj.new()
+        obj_t.put("type", jstr("object"))
+        let obj_tv = obj_t.build()
+        rig_props.put("rail", jclone(obj_tv))
+        rig_props.put("crane", jclone(obj_tv))
+        rig_props.put("focusPuller", jclone(obj_tv))
+        rig_props.put("trauma", move obj_tv)
+        let rig_obj = JObj.new()
+        rig_obj.put("type", jstr("object"))
+        rig_obj.put("description", jstr("Declarative Cinema CameraRig (DollyRail, CraneRig, FocusPuller, TraumaShake)."))
+        rig_obj.put("properties", rig_props.build())
+        let rig_val = rig_obj.build()
         let shot_props = JObj.new()
         shot_props.put("stabilization", jclone(ctl_val))
+        shot_props.put("rig", jclone(rig_val))
         let shot_obj = JObj.new()
         shot_obj.put("type", jstr("object"))
         shot_obj.put("properties", shot_props.build())
@@ -260,6 +282,7 @@ pub fn cinema_enrich_input_schema(name: str, mut schema: std.json.Value) {
                 shots_arr2.put("items", move shot_val)
                 jset(mut props, "shots", shots_arr2.build())
                 jset(mut props, "stabilization", move ctl_val)
+                jset(mut props, "rig", move rig_val)
             }
             jset(mut schema, "properties", move props)
         }
@@ -1093,6 +1116,20 @@ priv fn build_cinema_gpu_batch_request(
         fail pe_plugin.PluginError.ValidationFailed { reason: "backend must be auto, native or browser" }
     }
     let req_profile = film_profile(render_args, cfg.profile, "film.render") catch { e => fail to_plugin_err(e) }
+    let mrg_opt: Option<MovieRenderGraph> = match cfg.render_graph_json {
+        .Some(rgj) => match (try parse_json_str(rgj)) {
+            .Ok(rgv) => match (try MovieRenderGraph.from_json(rgv)) {
+                .Ok(g) => .Some(move g)
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    let burn_tmpl_opt: Option<str> = match mrg_opt {
+        .Some(g) => g.burn_in_template()
+        .None => .None
+    }
 
     let frame_items = Vec.with_capacity<std.json.Value>(frames_to_render.len())
     let leads = LeadPaths {}
@@ -1102,6 +1139,8 @@ priv fn build_cinema_gpu_batch_request(
         let views_arr = Vec.with_capacity<std.json.Value>(fviews.len())
         let dom_tick: u32 = 0u32
         let dom_level: str = ""
+        let dom_shot_id: str = "shot1"
+        let dom_focal: f64 = 35.0
         let best_w: f64 = -1.0
         for vi in 0u64..fviews.len() {
             let vshot = d.seq.shots[fviews[vi].shot_index]
@@ -1111,6 +1150,8 @@ priv fn build_cinema_gpu_batch_request(
                 best_w = fviews[vi].weight
                 dom_tick = vcam.tick
                 dom_level = take_level_at(d.take, vcam.tick)
+                dom_shot_id = vshot.id.clone()
+                dom_focal = vcam.focal
             }
             let lights_arr = Vec.with_capacity<std.json.Value>(vcam.film_lights.len())
             for li in 0u64..vcam.film_lights.len() {
@@ -1182,6 +1223,9 @@ priv fn build_cinema_gpu_batch_request(
         let history = leads.frame(mut d,frame,frame_plane_cmds[idx]) catch { e => fail to_plugin_err(e) }
         fi_o.put("leads", move history)
         fi_o.put("sample", jclone(frame_samples[idx]))
+        if burn_tmpl_opt is .Some(bt) {
+            fi_o.put("burnIn", jstr(mrg_format_burn_in(bt, dom_shot_id, frame, plan.sequence.fps, cfg.width, cfg.height, dom_focal)))
+        }
         frame_items.push(fi_o.build())
     }
 
@@ -1230,6 +1274,14 @@ priv fn build_cinema_gpu_batch_request(
         visits.push(visit.build())
     }
     req.put("levels", jlist(move visits))
+    if mrg_opt is .Some(g) {
+        let first_shot = if !plan.sequence.shots.is_empty() { plan.sequence.shots[0u64].id.clone() } else { "shot1" }
+        let mseed = match cfg.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+        if (try g.summary_json(first_shot, cfg.range[0u64], cfg.range[1u64], plan.sequence.fps, mseed)) is .Ok(msum) {
+            req.put("renderGraph", move msum)
+        }
+        req.put("renderGraphSpec", g.to_json())
+    }
     req.put("frames", jlist(move frame_items))
     jencode_canonical(req.build())
 }
@@ -1784,6 +1836,66 @@ priv fn execute_render_in_ctx(
     }
     let inspection = summary_acc.finish(plan.sequence, cfg.review, cfg.range, cfg.frames.len())
     let man = JObj.new()
+    let mrg_report_opt: Option<std.json.Value> = match cfg.render_graph_json {
+        .Some(rgj) => match (try parse_json_str(rgj)) {
+            .Ok(rgv) => match (try MovieRenderGraph.from_json(rgv)) {
+                .Ok(mrg) => {
+                    let first_shot = if !plan.sequence.shots.is_empty() { plan.sequence.shots[0u64].id.clone() } else { "shot1" }
+                    let mseed = match cfg.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+                    let msum_res = try mrg.summary_json(first_shot.clone(), cfg.range[0u64], cfg.range[1u64], plan.sequence.fps, mseed)
+                    match msum_res {
+                        .Ok(msum) => {
+                            let rep = jclone(msum)
+                            let burn_o = JObj.new()
+                            let has_burns = false
+                            if mrg.burn_in_template() is .Some(bt) {
+                                has_burns = true
+                                for bi in 0u64..cfg.frames.len() {
+                                    let bf = cfg.frames[bi]
+                                    let bshot = match plan.sequence.dominant_view(bf) {
+                                        .Some(dv) => plan.sequence.shots[dv.shot_index].id.clone()
+                                        .None => first_shot.clone()
+                                    }
+                                    let bfocal: f64 = match plan.sequence.dominant_view(bf) {
+                                        .Some(dv) => match (try d.camera(plan.sequence.shots[dv.shot_index], bf.to_f64())) {
+                                            .Ok(bc) => bc.focal
+                                            .Err(_) => 35.0
+                                        }
+                                        .None => 35.0
+                                    }
+                                    burn_o.put("${bf}", jstr(mrg_format_burn_in(bt, bshot, bf, plan.sequence.fps, cfg.width, cfg.height, bfocal)))
+                                }
+                            }
+                            if (try MrgJob.new(plan.id.clone(), plan.sequence_id.clone(), first_shot, cfg.range[0u64], cfg.range[1u64], cfg.width, cfg.height, mseed, mrg)) is .Ok(mjob) {
+                                mjob.fps_num = plan.sequence.fps[0u64]
+                                mjob.fps_den = plan.sequence.fps[1u64]
+                                let mq = MrgQueue.new()
+                                if (try mq.enqueue(move mjob)) is .Ok(_) {
+                                    let ntot = cfg.range[1u64] - cfg.range[0u64]
+                                    if (try mq.run_job_frames(plan.id, ntot)) is .Ok(_) {
+                                        if !mq.jobs.is_empty() {
+                                            jset(mut rep, "checkpointDigest", jstr(mq.jobs[0u64].checkpoint.accumulated_digest))
+                                            jset(mut rep, "completedFrames", ju32(mq.jobs[0u64].checkpoint.completed_frames))
+                                            jset(mut rep, "completedSubframes", ju64(mq.jobs[0u64].checkpoint.completed_subframes))
+                                            jset(mut rep, "status", jstr(mq.jobs[0u64].status.name()))
+                                        }
+                                    }
+                                }
+                            }
+                            if has_burns {
+                                jset(mut rep, "burnIns", burn_o.build())
+                            }
+                            .Some(move rep)
+                        }
+                        .Err(_) => .None
+                    }
+                }
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+        .None => .None
+    }
     man.put("plan", jstr(plan.id))
     man.put("build", jstr(plan.build))
     man.put("buildSeal", jstr(plan.seal))
@@ -1822,6 +1934,7 @@ priv fn execute_render_in_ctx(
     prof.put("playerRestarts", ju64(gpu_player_restarts))
     let prof_v = prof.build()
     man.put("profile", jclone(prof_v))
+    if mrg_report_opt is .Some(mr) { man.put("renderGraph", jclone(mr)) }
     let man_v = man.build()
     ctx.write(manifest_doc_path(plan.id), jencode_canonical(man_v))
 
@@ -1864,6 +1977,7 @@ priv fn execute_render_in_ctx(
         res_obj.put("audioPath", jstr("${root_dir}/mix.wav"))
     }
     res_obj.put("inspection", jclone(inspection))
+    if mrg_report_opt is .Some(mr) { res_obj.put("renderGraph", jclone(mr)) }
     res_obj.put("verified", jbool(true))
     res_obj.put("errors", jlist(Vec.new<std.json.Value>()))
     let res_val = res_obj.build()
@@ -1903,6 +2017,7 @@ priv fn execute_render_in_ctx(
         out.put("audioPath", jstr("${root_dir}/mix.wav"))
     }
     out.put("inspection", move inspection)
+    if mrg_report_opt is .Some(mr) { out.put("renderGraph", move mr) }
     out.put("verified", jbool(true))
     out.put("errors", jlist(Vec.new<std.json.Value>()))
     out.put("result", move res_val)
@@ -2425,7 +2540,17 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
                     fail pe_plugin.PluginError.ValidationFailed { reason: "benchmark is only valid with action estimate" }
                 }
             }
-            let fmt = jread_str(args, "format", if action == "render" { "webm" } else { "png" }, cmd) catch { e => fail to_plugin_err(e) }
+            let mrg_direct_opt: Option<MovieRenderGraph> = match jget(args, "renderGraph") {
+                .None | .Some(.Null) => .None
+                .Some(rgv) => .Some(MovieRenderGraph.from_spec_json(rgv) catch { e => fail to_plugin_err(e) })
+            }
+            let def_fmt: str = if action == "render" {
+                match mrg_direct_opt {
+                    .Some(g) => match g.preferred_format() { .Some(pf) => pf, .None => "webm" }
+                    .None => "webm"
+                }
+            } else { "png" }
+            let fmt = jread_str(args, "format", def_fmt, cmd) catch { e => fail to_plugin_err(e) }
             if fmt != "png" && fmt != "mp4" && fmt != "webm" {
                 fail pe_plugin.PluginError.ValidationFailed { reason: "format must be png, mp4 or webm" }
             }
@@ -2455,9 +2580,10 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             jset(mut plan_args, "height", ju32(size[1u64]))
             let is_preview = action == "preview"
             let want_audio = jread_bool(args, "audio", action == "render", cmd) catch { _ => false }
+            let mrg_wants_exr = match mrg_direct_opt { .Some(g) => g.has_aov_export(), .None => false }
             let outs = Vec.new<str>()
             outs.push("png")
-            if quality == "master" && action == "render" { outs.push("exr") }
+            if (quality == "master" && action == "render") || (mrg_wants_exr && !is_preview && action != "still") { outs.push("exr") }
             if want_audio && !is_preview && action != "still" { outs.push("wav") }
             jset(mut plan_args, "outputs", jstr_list(outs.view_of()))
 
@@ -2478,6 +2604,12 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
                 out.put("height", ju32(size[1u64]))
                 out.put("frames", ju32(seq.end()))
                 out.put("estimate", settings.estimate_json(seq))
+                if mrg_direct_opt is .Some(g) {
+                    let first_shot = if !seq.shots.is_empty() { seq.shots[0u64].id.clone() } else { "shot1" }
+                    let mseed = match settings.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+                    let msum = g.summary_json(first_shot, settings.range[0u64], settings.range[1u64], seq.fps, mseed) catch { e => fail to_plugin_err(e) }
+                    out.put("renderGraph", move msum)
+                }
                 out.put("ready", jbool(true))
                 if from_prev_opt is .Some(prev_id) { out.put("fromPreview", jstr(prev_id)) }
                 return jencode_canonical(out.build())
@@ -2508,6 +2640,23 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             let plan = load_plan_record(mut ctx, plan_id)?
             if plan.settings.preview {
                 fail pe_plugin.PluginError.ValidationFailed { reason: "a preview cannot be queued or resumed as a master, make a new film.plan" }
+            }
+            if jget(args, "renderGraph") is .Some(rgv) && !rgv.is_null() {
+                let mrg = MovieRenderGraph.from_spec_json(rgv) catch { e => fail to_plugin_err(e) }
+                let sched = mrg.compile_schedule() catch { e => fail to_plugin_err(e) }
+                plan.settings.render_graph_json = .Some(jencode_canonical(mrg.to_json()))
+                plan.settings.temporal = sched.temporal_samples
+                plan.settings.spatial = sched.spatial_samples
+                plan.settings.warmup = sched.warmup_frames
+                for ai in 0u64..sched.active_aovs.len() {
+                    let pn = sched.active_aovs[ai].cinema_pass_name()
+                    if pn != "beauty" && !str_vec_contains(plan.settings.passes.view_of(), pn) {
+                        plan.settings.passes.push(pn)
+                    }
+                }
+                if mrg.has_aov_export() && !plan.settings.has("exr") {
+                    plan.settings.outputs.push("exr")
+                }
             }
             let (scene, _) = load_project_scene(mut ctx, .None)?
             let res = execute_render_in_ctx(mut ctx, scene, plan, args, cmd == "film.resume")?
@@ -2805,6 +2954,17 @@ impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
             out.put("offset", ju64(offset))
             out.put("next", if end < samples.len() { ju64(end) } else { jnull() })
             out.put("rows", jlist(move rows))
+            if plan.settings.render_graph_json is .Some(rgj) {
+                if (try parse_json_str(rgj)) is .Ok(rgv) {
+                    if (try MovieRenderGraph.from_json(rgv)) is .Ok(mrg) {
+                        let first_shot = if !plan.sequence.shots.is_empty() { plan.sequence.shots[0u64].id.clone() } else { "shot1" }
+                        let mseed = match plan.settings.sampling_seed { .Some(sv) => sv, .None => scene.seed }
+                        if (try mrg.summary_json(first_shot, plan.settings.range[0u64], plan.settings.range[1u64], plan.sequence.fps, mseed)) is .Ok(msum) {
+                            out.put("renderGraph", move msum)
+                        }
+                    }
+                }
+            }
             return jencode_canonical(out.build())
         }
 

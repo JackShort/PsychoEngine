@@ -65,53 +65,67 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
 ) -> Result<(), str> {
     let next = run.state.tick + 1u32
     let commands = run.inputs.at_tick(next)
-    let kept = run.state.play.before_tick()
-    let kept_plugins = PluginSet.duplicate(run.plugins)
-    let old_state = run.module.snapshot_state_json()
-    run.state.play.metrics = run.profile.begin()
-    PluginSet.swap_walk(mut run.plugins, mut run.walk)
-    let finish: Option<MatchEnd> = .None
-    let ran = false
-    let stepped: Result<SimStep, str> = match run.state.begin_linked_guest_tick(mut run.plugins, commands.view_of()) {
-        .Err(why) => .Err(move why)
-        .Ok(frame) => {
-            let result: Result<(), str> = .Ok(())
-            if !run.state.play.runtime.frozen("scripts") {
-                result = module.step_with_plugins<S, P>(
-                    mut run.state.play, mut run.plugins, next, run.state.player, run.state.seed, mut frame.events, mut finish)
-                if result is .Ok(_) {
-                    ran = true
-                    match module.saved_world_state() {
-                        .Err(why) => result = .Err(move why)
-                        .Ok(state) => {
-                            if run.module.restore_state_json(state) is .Err(err) { result = .Err(err.message()) }
+    let staged: Result<(u32, u32, Vec<SimEvent>, Vec<Receipt>, Option<MatchEnd>), str> = {
+        let kept = run.state.play.before_tick()
+        let kept_plugins = PluginSet.duplicate(run.plugins)
+        let old_state = run.module.snapshot_state_json()
+        run.state.play.metrics = run.profile.begin()
+        PluginSet.swap_walk(mut run.plugins, mut run.walk)
+        let finish: Option<MatchEnd> = .None
+        let ran = false
+        let stepped: Result<(u32, u32, Vec<SimEvent>, Vec<Receipt>), str> = match run.state.begin_linked_guest_tick(mut run.plugins, commands.view_of()) {
+            .Err(why) => .Err(move why)
+            .Ok(frame) => {
+                let result: Result<(), str> = .Ok(())
+                if !run.state.play.runtime.frozen("scripts") {
+                    result = module.step_with_plugins<S, P>(
+                        mut run.state.play, mut run.plugins, next, run.state.player, run.state.seed, mut frame.events, mut finish)
+                    if result is .Ok(_) {
+                        ran = true
+                        match module.saved_world_state() {
+                            .Err(why) => result = .Err(move why)
+                            .Ok(state) => {
+                                if run.module.restore_state_json(state) is .Err(err) { result = .Err(err.message()) }
+                            }
+                        }
+                    }
+                }
+                match move result {
+                    .Err(why) => .Err(move why)
+                    .Ok(_) => {
+                        let GuestTick { tick, commands: cmd_count, events, receipts, due } = move frame
+                        run.state.play.metrics.stamp(2u64)
+                        match run.state.play.step_post_scripts(mut run.plugins, tick, run.state.seed, move due, true, mut events) {
+                            .Ok(_) => .Ok((tick, cmd_count, move events, move receipts))
+                            .Err(why) => .Err(move why)
                         }
                     }
                 }
             }
-            match move result {
-                .Err(why) => .Err(move why)
-                .Ok(_) => run.state.finish_guest_tick(mut run.plugins, move frame)
+        }
+        PluginSet.swap_walk(mut run.plugins, mut run.walk)
+        match move stepped {
+            .Err(why) => {
+                if ran { module.rollback_compiled_program() }
+                let _ = run.module.restore_state_json(old_state)
+                run.state.play = move kept
+                run.plugins = move kept_plugins
+                .Err(move why)
+            }
+            .Ok((tick, cmd_count, events, receipts)) => {
+                run.retire_plugins(move kept_plugins)
+                if ran { module.commit_compiled_program() }
+                module.seen_committed = ran
+                .Ok((tick, cmd_count, move events, move receipts, move finish))
             }
         }
     }
-    PluginSet.swap_walk(mut run.plugins, mut run.walk)
-    match move stepped {
-        .Err(why) => {
-            if ran { module.rollback_compiled_program() }
-            let _ = run.module.restore_state_json(old_state)
-            run.state.play = move kept
-            run.plugins = move kept_plugins
-            .Err(move why)
-        }
-        .Ok(step) => {
-            run.retire_plugins(move kept_plugins)
-            if ran { module.commit_compiled_program() }
-            module.seen_committed = ran
-            if finish is .Some(ended) { run.state.result = .Some(move ended) }
-            run.publish_guest_tick(commands.view_of(), move step)
-        }
-    }
+    // `kept` is dropped before `finish_tick` runs infallible `record_emitters(tick)`.
+    let (tick, cmd_count, events, receipts, finish) = (move staged)?
+    let progress = run.state.finish_tick(tick, cmd_count, .None, .None, .None)
+    if finish is .Some(ended) { run.state.result = .Some(move ended) }
+    let step = SimStep { events: move events, receipts: move receipts, progress: move progress }
+    run.publish_guest_tick(commands.view_of(), move step)
 }
 
 /// One linked program and world on a private worker generation. No live

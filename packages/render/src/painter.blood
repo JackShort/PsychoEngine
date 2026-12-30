@@ -26,6 +26,25 @@ pub struct PainterOptions {
     pub adaptive_lamps: bool = false
     /// Live light rows can be shared even before the first cell arrives.
     pub opening_lamp_faces: u64 = 0u64
+    /// Atmospheric sky scattering model (`.Legacy` default, opt-in `.Hillaire` 4-LUT multi-scattering).
+    pub sky_model: world.SkyModel = .Legacy
+    /// Shadow mapping mode (`.Csm` default, opt-in `.Vsm` 16k² virtual shadow maps).
+    pub shadow_mode: world.ShadowMode = .Csm
+    /// Opt-in MegaLights ReSTIR DI/GRIS many-light sampling (`false` default => 0 extra GPU bytes).
+    pub mega_lights: bool = false
+    /// Frame upscaling provider (`.Tsr` native default, opt-in `.Metalfx` / `.MetalfxTemporal`).
+    pub upscaler: world.UpscalerMode = .Tsr
+}
+
+/// Applies opt-in realism modes from `world.Environment` onto `PainterOptions`.
+pub fn PainterOptions.with_environment(o: PainterOptions, env: world.Environment) -> PainterOptions {
+    PainterOptions {
+        sky_model: env.sky_model
+        shadow_mode: env.shadow_mode
+        mega_lights: env.mega_lights
+        upscaler: env.upscaler
+        ..o
+    }
 }
 
 /// How a picture begins.
@@ -157,12 +176,85 @@ pub struct Painter {
     /// Lazy compute pipeline & temporary resource leases for exact `resolvedPixels` / `linearPixels` readback.
     hdr_reader_pipe: Option<pe_gpu_abi.ComputePipeline>
     hdr_read_leases: Vec<gpu.ResourceId>
+    /// Snapshot of pre-existing GPU resources captured before `Painter.over` so `Painter.give_back`
+    /// retires every Painter-owned GPU lease with zero leaks while preserving external resources.
+    opening_resources: pe_gpu_abi.ResourceSet = pe_gpu_abi.ResourceSet {}
+    given_back: bool = false
+    /// W9-B1 opt-in Hillaire 2020 4-LUT multi-scattering sky (`UE6-T2-B`).
+    sky_model: world.SkyModel = .Legacy
+    atmosphere_optics: world.AtmosphereOptics = world.AtmosphereOptics.default()
+    hillaire_sky_force: bool = false
+    /// W9-B1 opt-in 16k² Virtual Shadow Maps (`UE6-T2-F`) — `.None` by default (0 extra GPU bytes).
+    shadow_mode: world.ShadowMode = .Csm
+    vsm_config_override: Option<VsmQualityConfig> = .None
+    vsm: Option<VsmLiveStage> = .None
+    last_vsm_used: bool = false
+    /// W9-B1 opt-in MegaLights ReSTIR DI/GRIS (`UE6-T2-H`) — `.None` by default (0 extra GPU bytes).
+    mega_lights_enabled: bool = false
+    mega_lights: Option<MegaLightsLiveStage> = .None
+    last_mega_lights_used: bool = false
+    prev_lens: Option<Lens> = .None
+    /// W9-B1 opt-in live Apple MetalFX / native upscaler (`UE6-T2-I`) — inactive by default (0 extra GPU bytes).
+    upscaler_mode: world.UpscalerMode = .Tsr
+    upscaler: LiveUpscaler = LiveUpscaler.new(.Tsr)
+    upscaler_motion: Option<UpscalerMotionPass> = .None
+    last_upscaler_used: bool = false
+    /// Last applied 32^3 3D Color Grading LUT config (`UE6-T1-C`).
+    last_color_lut: Option<world.ColorLutConfig> = .None
 }
 
 /// Readback request ID for `Painter.encode_hdr_region_readback` (`resolvedPixels` / `linearPixels`).
 pub const HDR_REGION_READBACK_ID: u32 = 0x4844_5252u32
 
 priv const WGSL_HDR_REGION_READBACK: str = "struct ReadParams { x: u32, y: u32, w: u32, h: u32 }\n@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> dst_rgb: array<f32>;\n@group(0) @binding(2) var<uniform> params: ReadParams;\n@compute @workgroup_size(8, 8)\nfn read_hdr_rgb(@builtin(global_invocation_id) gid: vec3u) {\n    if (gid.x >= params.w || gid.y >= params.h) { return; }\n    let c = textureLoad(src_tex, vec2i(i32(params.x + gid.x), i32(params.y + gid.y)), 0);\n    let base = (gid.y * params.w + gid.x) * 3u;\n    dst_rgb[base] = c.r;\n    dst_rgb[base + 1u] = c.g;\n    dst_rgb[base + 2u] = c.b;\n}\n"
+
+/// Converts `Canvas.motion` (`RGBA16Float`, UV-space `cur - prev`) into `RG16Float` pixel-space
+/// motion vectors (`CopySrc` compatible) for `MTLFXTemporalScaler`. Lazily allocated ONLY when
+/// `.MetalfxTemporal` activates on a temporal-capable device (0 extra bytes in default/spatial/TSR frames).
+priv const WGSL_UPSCALER_MOTION: str = "@group(0) @binding(0) var src_motion: texture_2d<f32>;\n@vertex fn vs_motion(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(uv * 2.0 - vec2f(1.0), 0.0, 1.0);\n}\n@fragment fn fs_motion(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    let dim = textureDimensions(src_motion, 0);\n    let xy = clamp(vec2i(p.xy), vec2i(0), vec2i(dim) - vec2i(1));\n    let mv = textureLoad(src_motion, xy, 0).xy;\n    return vec4f(-mv * vec2f(dim), 0.0, 0.0);\n}\n"
+
+priv struct UpscalerMotionPass {
+    pipeline: pe_gpu_abi.RenderPipeline
+    bg: pe_gpu_abi.BindGroup
+    motion_view_id: u32
+    image: pe_gpu_abi.Image
+    view: pe_gpu_abi.ImageView
+    size: [u32; 2]
+}
+
+priv fn UpscalerMotionPass.new(mut k: Keeper, width: u32, height: u32, motion_view: pe_gpu_abi.ImageView) -> UpscalerMotionPass fails { KeepError, pe_gpu_abi.AbiError } {
+    let sh = k.dev.create_shader_module("metalfx motion convert", WGSL_UPSCALER_MOTION)?
+    let pipeline = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "metalfx_motion_convert"
+        vertex: sh
+        vertex_entry: "vs_motion"
+        fragment: .Some(sh)
+        fragment_entry: "fs_motion"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG16FLOAT }]
+    })?
+    k.let_go([sh.lease])
+    let bg = drawing(mut k.dev, pipeline, 0u32, [view(0u32, motion_view)])?
+    let (image, seen) = k.seen(.Rest, "metalfx motion rg16f", pe_gpu_abi.ImageDesc {
+        width, height, format: pe_gpu_abi.FMT_RG16FLOAT, usage: DRAWN | gpu.TEX_COPY_SRC
+    }, pe_gpu_abi.VIEW_2D)?
+    UpscalerMotionPass { pipeline, bg, motion_view_id: motion_view.id, image, view: seen, size: [width, height] }
+}
+
+priv fn UpscalerMotionPass.sync_motion_view(mut u: UpscalerMotionPass, mut k: Keeper, motion_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    if u.motion_view_id == motion_view.id { return }
+    k.let_go([u.bg.lease])
+    u.bg = drawing(mut k.dev, u.pipeline, 0u32, [view(0u32, motion_view)])?
+    u.motion_view_id = motion_view.id
+}
+
+priv fn UpscalerMotionPass.encode(u: UpscalerMotionPass, mut e: pe_gpu_abi.CommandEncoder) {
+    cover(mut e, "metalfx motion convert", u.pipeline, [u.bg], u.view)
+}
+
+priv fn UpscalerMotionPass.give_back(u: UpscalerMotionPass, mut k: Keeper) {
+    k.release(.Rest, u.image)
+    k.let_go([u.view.lease, u.bg.lease, u.pipeline.lease])
+}
 
 fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     d.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, at, entries)?
@@ -311,6 +403,9 @@ fn opening_forward_absent(p: Picture, options: PainterOptions) -> u32 {
     if p.painted || p.tiles is .Some(_) {
         absent &= ~FWD_ABSENT_GROUND_TILES
     }
+    if options.sky_model == .Hillaire {
+        absent &= ~FWD_ABSENT_SKY_IMAGE
+    }
     absent
 }
 
@@ -382,6 +477,7 @@ pub fn Painter.over(
     mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene, probes: Option<pe_gpu_abi.Buffer> = .None,
     move graph: Option<world.ScreenGraph> = .None, native_timing: bool = false
 ) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+    let opening_resources = k.dev.live_resources()
     let (width, height) = (p.lens.width, p.lens.height)
     let shown = options.shown ?? [width, height]
     let compact = p.tier.is_compact()
@@ -464,9 +560,9 @@ pub fn Painter.over(
     if signals.kept() is .Some(kept) {
         let programs = GlossyPrograms.new(mut k.dev, kept)?
         let glossy_sep = if kept == .LightInSkin { skin_view ?? blank.flat } else { indirect }
-        let made = Glossy.new(mut k, programs, width, height, GlossyInputs {
+        let made = Glossy.new_with_cache(mut k, programs, width, height, GlossyInputs {
             frame, depth: canvas.depth, color: canvas.color, motion: canvas.motion, notes: glossy_notes, separated: glossy_sep, between: samplers.smooth
-        }, glossy_reads.view_of())?
+        }, glossy_reads.view_of(), light.bounced.radiance_cache_buffer(), light.bounced.radiance_cache_cells())?
         glossy = .Some((programs, move made))
     }
 
@@ -520,6 +616,12 @@ pub fn Painter.over(
         finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], feedback_view, particles: [], layers: [layer_programs], scene: []
         extras: move extras, atlas: move atlas
         present_to_swapchain: false, surface_white: 0.0f32, last_shown_turn: 0u64, hdr_reader_pipe: .None, hdr_read_leases: []
+        opening_resources: move opening_resources
+        sky_model: options.sky_model
+        shadow_mode: options.shadow_mode
+        mega_lights_enabled: options.mega_lights
+        upscaler_mode: options.upscaler
+        upscaler: LiveUpscaler.new(options.upscaler)
     }
     // Only lists know the order in which see-through pieces draw, and who wears a material with a program.
     let own = !p.own.is_empty()
@@ -623,6 +725,15 @@ fn Painter.draw_deformed(
     if t.surface_white != 0.0f32 { f.float(OFF_FRAME_GRID_PARAMS + 12u64, t.surface_white) }
     match p.tiles { .Some(g) => g.enter(mut f, p.now.land), .None => p.textures.color_ground(mut f, p.now.land) }
     t.light.update_sky(mut k, p.sky)?
+    if p.now.color_lut != t.last_color_lut {
+        t.finish.set_color_lut(mut k, p.now.color_lut)?
+        t.last_color_lut = p.now.color_lut
+    }
+    if !secondary {
+        t.last_vsm_used = false
+        t.last_mega_lights_used = false
+        t.last_upscaler_used = false
+    }
     t.follow_textures(mut k)?
     let glossy = !secondary && !(t.glossy is .None) && q.occlusion_range[3u64] > 0.0f32 && p.debug == 0u32
     t.enter_quality(mut f, q, glossy)
@@ -709,6 +820,7 @@ fn Painter.draw_deformed(
     let lamp_ask: Option<LampAsk> = .None
     if !secondary {
         t.air.enter(mut k, mut e, mut f, p, q, t.samplers.smooth, cloud_turn, fresh)?
+        t.update_hillaire_sky(mut k, mut f, p, compact)?
         if follower {
             // These eyes use the primary's tiles. A new plan here would
             // change the book without recording any of its shadow draws.
@@ -760,6 +872,7 @@ fn Painter.draw_deformed(
     }
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
     let absent = p.lacking() & ~lamp_feats
+    if t.sky_model == .Hillaire && p.air.own is .None { absent &= ~FWD_ABSENT_SKY_IMAGE }
     if t.surfaces.absent & ~absent != 0u32 {
         let next = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent & absent, t.reads.view_of(), t.crowd)?
         t.surfaces.give_back(mut k)
@@ -883,6 +996,9 @@ fn Painter.draw_deformed(
     on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e, mut k.dev)
     if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e) }
     if !follower { t.journal.shadows(t.light) }
+    if !follower && !secondary && !ids && !how.unseen && t.shadow_mode == .Vsm {
+        t.record_vsm_stage(mut k, mut e, p, lamp_rows.view_of())?
+    }
     if !ids {
         t.air.record_hidden(mut e)
         t.journal.add(.Refine)
@@ -919,6 +1035,9 @@ fn Painter.draw_deformed(
     }
     if ids { t.draw_ids(mut k, mut e)? } else { t.forward_with_stage(mut k.dev, mut e, turn, on_stage) }
     t.journal.add(.Forward)
+    if !secondary && !ids && !how.unseen && t.mega_lights_enabled {
+        t.record_mega_lights_stage(mut k, mut e, p, lamp_rows.view_of(), fresh)?
+    }
     if !q.offline && !secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
@@ -1035,6 +1154,8 @@ fn Painter.draw_deformed(
     if t.record_path_resolve(mut e, t.canvas.history[turn]) {
         t.journal.add(.PathResolve)
         // Traced picture copies directly without real-time temporal smearing.
+    } else if t.try_record_live_upscaler(mut k, mut e, comp_img, turn, fresh, aside, p.debug, q.offline)? {
+        t.journal.add(if t.upscaler.active_kind == .MetalFxTemporal { .Temporal } else { .Spatial })
     } else if apart {
         let (together, history) = t.together
         t.journal.add(.Temporal)
@@ -1092,6 +1213,9 @@ fn Painter.draw_deformed(
     t.extras.last_quality = q
     t.extras.last_glossy_drawn = glossy
     t.extras.last_sun_near = ask.near_width
+    if !secondary {
+        t.prev_lens = .Some(Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens })
+    }
     t.last = move f
     t.settled += 1u32
     t.lit = t.lit.saturating_add(1u32)
@@ -1377,7 +1501,17 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     let drawn = [std.num.max(drawn_in[0u64], 1u32), std.num.max(drawn_in[1u64], 1u32)]
     let shown = [std.num.max(shown_in[0u64], 1u32), std.num.max(shown_in[1u64], 1u32)]
     if t.drawn == drawn && t.shown == shown { return }
-    if t.drawn != drawn { t.release_visibility(mut k) }
+    let drawn_changed = t.drawn != drawn
+    if drawn_changed {
+        t.release_visibility(mut k)
+        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
+            old_ml.give_back(mut k)
+        }
+    }
+    t.upscaler.retire_keeper(mut k)
+    if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+        old_um.give_back(mut k)
+    }
 
     t.release_hdr_region_readback(mut k)
     if t.pixels is .Some(buf) {
@@ -1433,10 +1567,10 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
     if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((programs, old_glossy)) {
         let kept = t.signals.kept() ?? Kept.Apart
         let glossy_sep = if kept == .LightInSkin { sv.skin ?? t.blank.flat } else { sv.indirect }
-        let made = Glossy.new(mut k, programs, width, height, GlossyInputs {
+        let made = Glossy.new_with_cache(mut k, programs, width, height, GlossyInputs {
             frame: t.frame, depth: t.canvas.depth, color: t.canvas.color, motion: t.canvas.motion,
             notes: sv.glossy_notes, separated: glossy_sep, between: t.samplers.smooth,
-        }, t.outlook.seen_in(t.glossy_reads.view_of()).view_of()) catch {
+        }, t.outlook.seen_in(t.glossy_reads.view_of()).view_of(), t.light.bounced.radiance_cache_buffer(), t.light.bounced.radiance_cache_cells()) catch {
             e => { t.glossy = .Some((programs, move old_glossy)); old_canvas.leave(mut k); fail e }
         }
         old_glossy.leave(mut k)
@@ -1666,8 +1800,452 @@ pub fn Painter.reset_capture(mut t: Painter) {
     t.count = 0u32
     t.last = FrameBlock.new()
     t.last_shown_turn = 0u64
+    t.prev_lens = .None
     t.light.bounced.reset_capture()
     t.invalidate_shadow_maps()
+}
+
+// ---------------------------------------------------------------------------
+// W9-B1 Live Realism Stages: Hillaire Sky, 16k^2 VSM, MegaLights ReSTIR DI,
+// Apple MetalFX LiveUpscaler, Telemetry Getters, and Full `Painter.give_back`
+// ---------------------------------------------------------------------------
+
+/// Updates `t.air.own[0]` via Hillaire 2020 4-LUT multi-scattering when `t.sky_model == .Hillaire`
+/// and no authored sky overrides it, populating `sky_image` + 9-band SH with zero extra bindings.
+priv fn Painter.update_hillaire_sky(mut t: Painter, mut k: Keeper, mut f: FrameBlock, p: Picture, compact: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    if !(p.air.own is .None) { return }
+    if t.sky_model != .Hillaire {
+        if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire {
+            while !t.air.own.is_empty() {
+                if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+            }
+        }
+        return
+    }
+    if t.air.own.is_empty() || !t.air.own[0u64].panorama {
+        let sky_pic = SkyPicture.new(mut k, true, compact)?
+        while !t.air.own.is_empty() {
+            if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+        }
+        t.air.own.push(move sky_pic)
+        t.hillaire_sky_force = true
+    }
+    let sun_dir = p.sky.sun.truncate()
+    let eye_alt_m = p.lens.eye.y - t.atmosphere_optics.sea_level_m
+    let _ = t.air.own[0u64].update_hillaire(mut k, t.atmosphere_optics, sun_dir, eye_alt_m, t.hillaire_sky_force)?
+    t.hillaire_sky_force = false
+    f.show_sky(t.air.own[0u64], OwnSky.hillaire_neutral(), p.air.ambient_gain)
+}
+
+/// Collects live static & dynamic shadow-caster AABBs from the active scene for `VsmLiveStage`.
+priv fn Painter.collect_vsm_casters(t: Painter, p: Picture) -> Vec<VsmCasterBox> {
+    if !t.scene.is_empty() && (!t.scene[0u64].lists.keys.is_empty() || !t.scene[0u64].lists.movers.is_empty()) {
+        let out = vsm_casters_from_lamps(t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())
+        if !p.still.is_empty() || !p.extra_boxes.is_empty() {
+            let extra = vsm_casters_from_boxes(p.still.view_of(), p.extra_boxes.view_of())
+            let base = out.len().to_u32()
+            for i in 0u64..extra.len() {
+                let cb = extra[i]
+                out.push(VsmCasterBox { caster_id: base + cb.caster_id, ..cb })
+            }
+        }
+        return move out
+    }
+    let statics = Vec.with_capacity<art.BoxProxy>(p.still.len() + t.light.boxes.boxes.len())
+    for i in 0u64..p.still.len() { statics.push(p.still[i]) }
+    for i in 0u64..t.light.boxes.boxes.len() { statics.push(t.light.boxes.boxes[i]) }
+    vsm_casters_from_boxes(statics.view_of(), p.extra_boxes.view_of())
+}
+
+/// Lazily initializes and encodes the 16k² Virtual Shadow Map live stage (`VsmLiveStage`).
+priv fn Painter.record_vsm_stage(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, lamp_rows: [art.RadianceLight],
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    if t.vsm is .None {
+        let made = match t.vsm_config_override {
+            .Some(cfg) => VsmLiveStage.create_with_config(mut k, cfg, t.canvas.depth)?
+            .None => VsmLiveStage.create(mut k, p.tier, t.canvas.depth)?
+        }
+        t.vsm = .Some(move made)
+    }
+    let taken = std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None)
+    let .Some(stage_in) = taken else { return }
+    let stage = move stage_in
+    let casters = t.collect_vsm_casters(p)
+    let vsm_lens = Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens }
+    let res: Result<(), pe_gpu_abi.AbiError> = try {
+        let _ = stage.prepare_frame(mut k, vsm_lens, p.sky.sun.truncate(), casters.view_of(), lamp_rows)?
+        stage.encode_passes(mut k, mut e, t.canvas.depth, casters.view_of())?
+    }
+    t.vsm = .Some(move stage)
+    if res is .Err(err) { fail err }
+    t.last_vsm_used = true
+    t.extras.last_passes.push("vsm")
+}
+
+/// Collects live AABB shadow occluders from the active scene for `MegaLightsLiveStage`.
+priv fn Painter.collect_megalights_occluders(t: Painter, p: Picture) -> Vec<RestirOccluder> {
+    let out = if !t.scene.is_empty() {
+        restir_occluders_from_lamp_casters(t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())
+    } else {
+        Vec.new<RestirOccluder>()
+    }
+    let push_proxies = |src: [art.BoxProxy], mut dst: Vec<RestirOccluder>| {
+        for i in 0u64..src.len() {
+            if dst.len() >= 256u64 { break }
+            let b = src[i]
+            let lo = pe_math.vec3(b.min[0u64], b.min[1u64], b.min[2u64])
+            let hi = pe_math.vec3(b.max[0u64], b.max[1u64], b.max[2u64])
+            if hi.x > lo.x + 1.0e-4f32 && hi.y > lo.y + 1.0e-4f32 && hi.z > lo.z + 1.0e-4f32 {
+                dst.push(RestirOccluder.aabb(lo, hi))
+            }
+        }
+    }
+    push_proxies(p.still.view_of(), mut out)
+    push_proxies(t.light.boxes.boxes.view_of(), mut out)
+    push_proxies(p.extra_boxes.view_of(), mut out)
+    move out
+}
+
+/// Lazily initializes and encodes the MegaLights ReSTIR DI/GRIS live stage (`MegaLightsLiveStage`).
+priv fn Painter.record_mega_lights_stage(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, p: Picture, lamp_rows: [art.RadianceLight], fresh: bool,
+) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let recreate = match t.mega_lights {
+        .Some(ml) => ml.gpu.width != t.drawn[0u64] || ml.gpu.height != t.drawn[1u64]
+        .None => true
+    }
+    if recreate {
+        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
+            old_ml.give_back(mut k)
+        }
+        t.mega_lights = .Some(MegaLightsLiveStage.create(mut k, t.drawn[0u64], t.drawn[1u64])?)
+    }
+    let taken = std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None)
+    let .Some(stage_in) = taken else { return }
+    let stage = move stage_in
+    let normal_view = if t.signals.normals && !t.canvas.more.is_empty() { t.canvas.more[0u64] } else { t.blank.flat }
+    stage.normal_mode = if t.signals.normals && !t.canvas.more.is_empty() { 2u32 } else { 0u32 }
+    stage.use_albedo = true
+    let cur_lens = Lens { width: t.drawn[0u64], height: t.drawn[1u64], ..p.lens }
+    let prev_cam = t.prev_lens ?? cur_lens
+    let occ = t.collect_megalights_occluders(p)
+    let res: Result<(), pe_gpu_abi.AbiError> = try {
+        let _ = stage.update_lamps(mut k, lamp_rows, t.count)?
+        stage.update_occluders(mut k, occ.view_of())?
+        stage.encode_passes(mut k, mut e, t.canvas.depth, normal_view, t.canvas.color, cur_lens, prev_cam, fresh, true)?
+    }
+    t.mega_lights = .Some(move stage)
+    if res is .Err(err) { fail err }
+    t.last_mega_lights_used = true
+    t.extras.last_passes.push("megalights")
+}
+
+/// Configures and dispatches `LiveUpscaler` (Apple MetalFX Spatial or Temporal) outside active
+/// passes when enabled and supported; returns `false` to seamlessly fall back to native TSR/spatial.
+priv fn Painter.try_record_live_upscaler(
+    mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    comp_img: pe_gpu_abi.Image, turn: u64, fresh: bool, aside: pe_math.Vec2, debug: u32, offline: bool,
+) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.upscaler_mode == .Tsr {
+        if t.upscaler.is_active() { t.upscaler.retire_keeper(mut k) }
+        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+            old_um.give_back(mut k)
+        }
+        return false
+    }
+    if offline || debug != 0u32 || t.extras.screen.programs is .Some(_) {
+        return false
+    }
+    let active = t.upscaler.configure_keeper(
+        mut k, t.upscaler_mode, t.drawn, t.shown,
+        HDR, pe_gpu_abi.FMT_DEPTH32FLOAT, pe_gpu_abi.FMT_RG16FLOAT, pe_gpu_abi.UPSCALE_MODE_HDR,
+    )?
+    if !active {
+        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+            old_um.give_back(mut k)
+        }
+        return false
+    }
+    let temporal = t.upscaler.active_kind == .MetalFxTemporal
+    let motion_tex_id = 0u32
+    if temporal {
+        let need_new = match t.upscaler_motion {
+            .Some(um) => um.size != t.drawn
+            .None => true
+        }
+        if need_new {
+            if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+                old_um.give_back(mut k)
+            }
+            t.upscaler_motion = .Some(UpscalerMotionPass.new(mut k, t.drawn[0u64], t.drawn[1u64], t.canvas.motion)?)
+        }
+        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um_in) {
+            let um = move um_in
+            um.sync_motion_view(mut k, t.canvas.motion)?
+            um.encode(mut e)
+            motion_tex_id = um.image.id
+            t.upscaler_motion = .Some(move um)
+        }
+    } else if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+        old_um.give_back(mut k)
+    }
+    let jitter_px = pe_math.Vec2.new(
+        aside.x * 0.5f32 * t.drawn[0u64].to_f32(),
+        -aside.y * 0.5f32 * t.drawn[1u64].to_f32(),
+    )
+    let dispatched = t.upscaler.dispatch(mut e, LiveUpscalerInputs {
+        color_tex: comp_img.id
+        depth_tex: if temporal { t.canvas.depth_image.id } else { 0u32 }
+        motion_tex: motion_tex_id
+        output_tex: t.canvas.history_images[turn].id
+        jitter: jitter_px
+        reset: fresh
+        sharpness: 0.5f32
+    })
+    if dispatched {
+        t.last_upscaler_used = true
+        t.extras.last_passes.push(if temporal { "metalfx temporal" } else { "metalfx spatial" })
+    }
+    dispatched
+}
+
+/// Switches the atmospheric sky scattering model (`.Legacy` vs `.Hillaire`).
+/// Switching back to `.Legacy` releases any Hillaire-only `SkyPicture` allocation immediately.
+pub fn Painter.set_sky_model(mut t: Painter, mut k: Keeper, model: world.SkyModel) {
+    if t.sky_model == model { return }
+    t.sky_model = model
+    if model == .Hillaire {
+        t.hillaire_sky_force = true
+    } else if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire {
+        while !t.air.own.is_empty() {
+            if (try t.air.own.pop()) is .Ok(old_sky) { old_sky.free(mut k) } else { break }
+        }
+    }
+}
+
+/// Updates `world.AtmosphereOptics` used by Hillaire 2020 multi-scattering sky bakes.
+pub fn Painter.set_atmosphere_optics(mut t: Painter, optics: world.AtmosphereOptics) {
+    if t.atmosphere_optics != optics {
+        t.atmosphere_optics = optics
+        t.hillaire_sky_force = true
+    }
+}
+
+/// Switches shadow mapping between `.Csm` (default) and `.Vsm` (16k² Virtual Shadow Maps).
+/// Switching back to `.Csm` releases all VSM GPU resources immediately (0 retained bytes).
+pub fn Painter.set_shadow_mode(mut t: Painter, mut k: Keeper, mode: world.ShadowMode) {
+    if t.shadow_mode == mode { return }
+    t.shadow_mode = mode
+    if mode != .Vsm {
+        if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(old_vsm) {
+            old_vsm.give_back(mut k)
+        }
+        t.last_vsm_used = false
+    }
+}
+
+/// Overrides the `VsmQualityConfig` used when `shadow_mode == .Vsm` (`.None` uses `VsmQualityConfig.for_tier`).
+pub fn Painter.set_vsm_config(mut t: Painter, mut k: Keeper, cfg: Option<VsmQualityConfig>) {
+    if t.vsm_config_override == cfg { return }
+    t.vsm_config_override = cfg
+    if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(old_vsm) {
+        old_vsm.give_back(mut k)
+    }
+    t.last_vsm_used = false
+}
+
+/// Enables or disables MegaLights ReSTIR DI/GRIS many-light sampling.
+/// Disabling releases all MegaLights GPU buffers/pipelines immediately (0 retained bytes).
+pub fn Painter.set_mega_lights(mut t: Painter, mut k: Keeper, enabled: bool) {
+    if t.mega_lights_enabled == enabled { return }
+    t.mega_lights_enabled = enabled
+    if !enabled {
+        if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(old_ml) {
+            old_ml.give_back(mut k)
+        }
+        t.last_mega_lights_used = false
+    }
+}
+
+/// Switches the live frame upscaler mode (`.Tsr`, `.Metalfx`, `.MetalfxTemporal`).
+/// Switching back to `.Tsr` retires any native MetalFX scaler and motion-convert target immediately.
+pub fn Painter.set_upscaler(mut t: Painter, mut k: Keeper, mode: world.UpscalerMode) {
+    if t.upscaler_mode == mode { return }
+    t.upscaler_mode = mode
+    t.settled = 0u32
+    if mode == .Tsr {
+        t.upscaler.retire_keeper(mut k)
+        if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(old_um) {
+            old_um.give_back(mut k)
+        }
+        t.last_upscaler_used = false
+    }
+}
+
+/// Applies all opt-in realism settings from `world.Environment` onto a live `Painter`.
+pub fn Painter.apply_environment(mut t: Painter, mut k: Keeper, env: world.Environment) {
+    t.set_sky_model(mut k, env.sky_model)
+    if env.atmosphere is .Some(atm) && atm.optics is .Some(opt) {
+        t.set_atmosphere_optics(opt)
+    }
+    t.set_shadow_mode(mut k, env.shadow_mode)
+    t.set_mega_lights(mut k, env.mega_lights)
+    t.set_upscaler(mut k, env.upscaler)
+}
+
+/// Whether `Glossy` and diffuse GI (`BouncedLight`) share one unified GI-1.0 radiance cache buffer.
+pub fn Painter.shares_radiance_cache(t: Painter) -> bool {
+    match t.glossy {
+        .Some((_, g)) => g.shares_radiance_cache()
+        .None => false
+    }
+}
+
+/// GPU buffer IDs `(bounced_rc_id, glossy_rc_id)` verifying shared GI-1.0 radiance cache identity.
+pub fn Painter.radiance_cache_buffer_ids(t: Painter) -> (u32, u32) {
+    let b_id = t.light.bounced.radiance_cache_buffer().id
+    let g_id = match t.glossy { .Some((_, g)) => g.rc_buf.id, .None => 0u32 }
+    (b_id, g_id)
+}
+
+/// Whether the Hillaire 2020 4-LUT multi-scattering sky is currently active and resident in `sky_image`.
+pub fn Painter.uses_hillaire_sky(t: Painter) -> bool {
+    t.sky_model == .Hillaire && !t.air.own.is_empty() && t.air.own[0u64].use_hillaire && t.air.own[0u64].ready
+}
+
+/// Number of Hillaire 2020 sky bakes uploaded to `sky_image` so far (0 when legacy).
+pub fn Painter.hillaire_sky_updates(t: Painter) -> u32 {
+    if !t.air.own.is_empty() && t.air.own[0u64].use_hillaire { t.air.own[0u64].hillaire_updates } else { 0u32 }
+}
+
+/// Whether 16k² Virtual Shadow Maps (`VsmLiveStage`) ran on the last draw.
+pub fn Painter.uses_vsm(t: Painter) -> bool {
+    t.shadow_mode == .Vsm && t.vsm is .Some(_) && t.last_vsm_used
+}
+
+/// Whether MegaLights ReSTIR DI/GRIS (`MegaLightsLiveStage`) ran on the last draw.
+pub fn Painter.uses_mega_lights(t: Painter) -> bool {
+    t.mega_lights_enabled && t.mega_lights is .Some(_) && t.last_mega_lights_used
+}
+
+/// Whether a live hardware/native upscaler (Apple MetalFX Spatial or Temporal) ran on the last draw.
+pub fn Painter.uses_metalfx(t: Painter) -> bool {
+    t.upscaler.is_active() && t.last_upscaler_used
+}
+
+/// Whether the 32^3 3D Color Grading LUT (`present_lut`) ran on the last draw.
+pub fn Painter.uses_color_lut(t: Painter) -> bool {
+    t.finish.uses_lut() && t.finish.has_lut_pipeline()
+}
+
+/// Whether optional GPU resources are currently allocated for each opt-in realism subsystem.
+pub fn Painter.has_vsm_resources(t: Painter) -> bool { t.vsm is .Some(_) }
+pub fn Painter.has_mega_lights_resources(t: Painter) -> bool { t.mega_lights is .Some(_) }
+pub fn Painter.has_color_lut_resources(t: Painter) -> bool { t.finish.has_lut_pipeline() }
+pub fn Painter.has_upscaler_resources(t: Painter) -> bool { t.upscaler.is_active() || t.upscaler_motion is .Some(_) }
+
+/// Latest per-frame 16k² VSM telemetry snapshot when VSM is resident.
+pub fn Painter.vsm_stats(t: Painter) -> Option<VsmLiveStats> {
+    match t.vsm { .Some(v) => .Some(v.stats()), .None => .None }
+}
+
+/// Latest per-frame MegaLights ReSTIR DI/GRIS telemetry snapshot when MegaLights is resident.
+pub fn Painter.mega_lights_stats(t: Painter) -> Option<MegaLightsStats> {
+    match t.mega_lights { .Some(m) => .Some(m.stats()), .None => .None }
+}
+
+/// Active native upscaler wire ID (`0` when TSR fallback), kind, and total dispatch count.
+pub fn Painter.upscaler_handle_id(t: Painter) -> u32 {
+    match t.upscaler.handle { .Some(h) => h.id, .None => 0u32 }
+}
+pub fn Painter.upscaler_kind(t: Painter) -> pe_gpu_abi.UpscalerKind { t.upscaler.active_kind }
+pub fn Painter.upscaler_dispatches(t: Painter) -> u64 { t.upscaler.dispatches }
+
+/// Releases EVERY GPU resource, buffer, texture, view, pipeline, upscaler, and optional realism
+/// stage owned by `Painter` with 0 leaked GPU leases on `k.dev.leases` (idempotent).
+pub fn Painter.give_back(mut t: Painter, mut k: Keeper) {
+    if t.given_back { return }
+    t.given_back = true
+
+    // 1. Optional W9-B1 realism stages (VSM, MegaLights, LiveUpscaler + motion pass)
+    if std.mem.replace(mut t.vsm, Option<VsmLiveStage>.None) is .Some(vsm_stage) {
+        vsm_stage.give_back(mut k)
+    }
+    if std.mem.replace(mut t.mega_lights, Option<MegaLightsLiveStage>.None) is .Some(ml_stage) {
+        ml_stage.give_back(mut k)
+    }
+    t.upscaler.retire_keeper(mut k)
+    if std.mem.replace(mut t.upscaler_motion, Option<UpscalerMotionPass>.None) is .Some(um) {
+        um.give_back(mut k)
+    }
+    t.last_vsm_used = false
+    t.last_mega_lights_used = false
+    t.last_upscaler_used = false
+
+    // 2. Finish 32^3 3D Color LUT & lens/bloom targets
+    if std.mem.replace(mut t.finish.lut_img, Option<pe_gpu_abi.Image>.None) is .Some(img) {
+        k.release(.Rest, img)
+    }
+    if std.mem.replace(mut t.finish.lut_view, Option<pe_gpu_abi.ImageView>.None) is .Some(v) {
+        k.let_go([v.lease])
+    }
+    if std.mem.replace(mut t.finish.present_lut, Option<pe_gpu_abi.RenderPipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    for i in 0u64..t.finish.lut_ends.len() { k.let_go([t.finish.lut_ends[i].lease]) }
+    t.finish.lut_ends.clear()
+    t.finish.use_lut = false
+    t.finish.lut_uploaded = false
+    if std.mem.replace(mut t.finish.lens, Option<LensWork>.None) is .Some(lw) { lw.leave(mut k) }
+    t.finish.idle = .None
+    for i in 0u64..4u64 { k.release(.Rest, t.finish.bloom.images[i]) }
+    k.release_buffer(.Rest, t.finish.of.exposure)
+
+    // 3. Hillaire / authored sky pictures and screen-sized air/canvas/glossy/readback state
+    while !t.air.own.is_empty() {
+        if (try t.air.own.pop()) is .Ok(sk) { sk.free(mut k) } else { break }
+    }
+    t.release_hdr_region_readback(mut k)
+    if std.mem.replace(mut t.hdr_reader_pipe, Option<pe_gpu_abi.ComputePipeline>.None) is .Some(p) {
+        k.let_go([p.lease])
+    }
+    if std.mem.replace(mut t.pixels, Option<pe_gpu_abi.Buffer>.None) is .Some(buf) {
+        k.release_buffer(.Rest, buf)
+    }
+    t.release_visibility(mut k)
+    t.close_views(mut k)
+    t.path_stop(mut k)
+    t.bake_stop(mut k)
+    t.extras.clear.release_targets(mut k)
+    t.glass.release_targets(mut k)
+    if std.mem.replace(mut t.extras.screen.programs, Option<ScreenPrograms>.None) is .Some(sp_in) {
+        let sp = move sp_in
+        sp.give_back(mut k)
+    }
+    if std.mem.replace(mut t.extras.storm.composed_img, Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>.None) is .Some((img, v)) {
+        k.let_go([v.lease])
+        k.release(.Rest, img)
+    }
+    while !t.aloft.is_empty() {
+        if (try t.aloft.pop()) is .Ok(al) { al.leave(mut k) } else { break }
+    }
+    if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((gp, g)) {
+        g.leave(mut k)
+        k.let_go([gp.trace.lease, gp.rc_resolve.lease, gp.share.lease, gp.settle.lease, gp.apply.lease])
+    }
+    t.casters.give_back(mut k)
+    k.let_go([t.surfaces.scenery_group.lease, t.surfaces.scenery.lease])
+    for i in 0u64..t.surfaces.models.len() { k.let_go([t.surfaces.models[i].2.lease, t.surfaces.models[i].1.lease]) }
+    t.surfaces.models.clear()
+    k.release_buffer(.Rest, t.frame)
+    k.release(.Rest, t.canvas.painted)
+    if t.canvas.shown.id != t.canvas.composed_own.id { k.release(.Rest, t.canvas.picture) }
+    for i in 0u64..t.canvas.images.len() { k.release(.Rest, t.canvas.images[i]) }
+
+    // 4. Retire every remaining Painter-owned GPU lease created since `Painter.over` via the
+    // fence-aware retirement queue so `k.dev.leases.live_count()` returns cleanly to baseline (0 leaks).
+    k.dev.retire_except(t.opening_resources)
 }
 
 /// `Painter.new` with its failure in words.

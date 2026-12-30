@@ -239,16 +239,16 @@ struct LensWork {
 
 /// What a finished picture is developed from.
 @derive(Copy)
-struct FinishInputs {
-    frame: pe_gpu_abi.Buffer
-    exposure: pe_gpu_abi.Buffer
-    motion: pe_gpu_abi.ImageView
+pub struct FinishInputs {
+    pub frame: pe_gpu_abi.Buffer
+    pub exposure: pe_gpu_abi.Buffer
+    pub motion: pe_gpu_abi.ImageView
     /// The two that take turns
-    pictures: [pe_gpu_abi.ImageView; 2]
-    blank: pe_gpu_abi.ImageView
-    between: pe_gpu_abi.Sampler
+    pub pictures: [pe_gpu_abi.ImageView; 2]
+    pub blank: pe_gpu_abi.ImageView
+    pub between: pe_gpu_abi.Sampler
     /// Of the pictures
-    size: [u32; 2]
+    pub size: [u32; 2]
 }
 
 /// Keep each render target valid for callers and bind groups even before
@@ -360,7 +360,7 @@ fn LensWork.focus(w: LensWork, mut e: pe_gpu_abi.CommandEncoder, from: u64) {
 }
 
 /// From the finished picture to what is shown.
-struct Finish {
+pub struct Finish {
     of: FinishInputs
     screen: pe_gpu_abi.ShaderModule
     lens: Option<LensWork>
@@ -371,9 +371,17 @@ struct Finish {
     present: pe_gpu_abi.RenderPipeline
     /// For both pictures, and for the one with streaks once there is one
     ends: Vec<pe_gpu_abi.BindGroup>
+    /// Lazily compiled `present_lut` pipeline & 32^3 3D color grading LUT (`pe_color_lut_32`).
+    present_lut: Option<pe_gpu_abi.RenderPipeline> = .None
+    lut_img: Option<pe_gpu_abi.Image> = .None
+    lut_view: Option<pe_gpu_abi.ImageView> = .None
+    lut_ends: Vec<pe_gpu_abi.BindGroup> = Vec.new<pe_gpu_abi.BindGroup>()
+    lut_config: Option<world.ColorLutConfig> = .None
+    lut_uploaded: bool = false
+    use_lut: bool = false
 }
 
-fn Finish.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Finish fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn Finish.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, of: FinishInputs) -> Finish fails { KeepError, pe_gpu_abi.AbiError } {
     let bloom = Bloom.new(mut k, screen, of)?
     let eye = EyeOpening.new(mut k, screen, of.frame, of.exposure, of.pictures, of.size[0u64], of.size[1u64])?
     let present_format = pe_gpu_abi.FMT_RGBA8UNORM
@@ -391,7 +399,7 @@ priv fn Finish.bind_idle(mut t: Finish, mut k: Keeper) fails { pe_gpu_abi.AbiErr
 
 /// Rebuilds the final `present` pipeline and its bind groups for `format` (`0u32` for the host
 /// swapchain format, e.g. `Bgra8Unorm` in SDR or `Rgba16Float` in extended-range HDR).
-fn Finish.retarget_present(mut t: Finish, mut k: Keeper, format: u32) fails { pe_gpu_abi.AbiError } {
+pub fn Finish.retarget_present(mut t: Finish, mut k: Keeper, format: u32) fails { pe_gpu_abi.AbiError } {
     if t.present_format == format { return }
     k.let_go([t.present.lease])
     for i in 0u64..t.ends.len() { k.let_go([t.ends[i].lease]) }
@@ -403,11 +411,16 @@ fn Finish.retarget_present(mut t: Finish, mut k: Keeper, format: u32) fails { pe
     } else {
         t.bind_idle(mut k)?
     }
+    if t.present_lut is .Some(old_lp) {
+        k.let_go([old_lp.lease])
+        t.present_lut = .Some(covering(mut k.dev, t.screen, "present_lut", format)?)
+        t.rebind_lut_ends(mut k)?
+    }
 }
 
 /// Resizes screen-sized bloom/lens/present bind groups while preserving `present_format`, `present`
-/// pipeline, and `exposure` adaptation state.
-fn Finish.resize(mut t: Finish, mut k: Keeper, of: FinishInputs) fails { KeepError, pe_gpu_abi.AbiError } {
+/// pipeline, `pe_color_lut_32`, and `exposure` adaptation state.
+pub fn Finish.resize(mut t: Finish, mut k: Keeper, of: FinishInputs) fails { KeepError, pe_gpu_abi.AbiError } {
     t.of = of
     if std.mem.replace(mut t.lens, Option<LensWork>.None) is .Some(old_lens) {
         old_lens.leave(mut k)
@@ -418,6 +431,7 @@ fn Finish.resize(mut t: Finish, mut k: Keeper, of: FinishInputs) fails { KeepErr
     t.ends.clear()
     if t.idle is .None { t.idle = .Some(LensTargets.new(mut k, [1u32, 1u32])?) }
     t.bind_idle(mut k)?
+    if t.present_lut is .Some(_) { t.rebind_lut_ends(mut k)? }
 }
 
 priv fn Finish.end(mut t: Finish, mut k: Keeper, picture: pe_gpu_abi.ImageView, near: pe_gpu_abi.ImageView, far: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
@@ -427,12 +441,102 @@ priv fn Finish.end(mut t: Finish, mut k: Keeper, picture: pe_gpu_abi.ImageView, 
     ])?)
 }
 
+priv fn Finish.end_lut(
+    mut t: Finish, mut k: Keeper, lut_pipe: pe_gpu_abi.RenderPipeline, lut_view: pe_gpu_abi.ImageView,
+    picture: pe_gpu_abi.ImageView, near: pe_gpu_abi.ImageView, far: pe_gpu_abi.ImageView,
+) fails { pe_gpu_abi.AbiError } {
+    t.lut_ends.push(seeing(mut k.dev, lut_pipe, [
+        whole(0u32, t.of.frame), view(1u32, picture), sampler(4u32, t.of.between), view(6u32, t.bloom.half), view(10u32, t.bloom.quarter),
+        whole(15u32, t.of.exposure), view(16u32, lut_view), view(19u32, near), view(20u32, far),
+    ])?)
+}
+
+priv fn Finish.rebind_lut_ends(mut t: Finish, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    for i in 0u64..t.lut_ends.len() { k.let_go([t.lut_ends[i].lease]) }
+    t.lut_ends.clear()
+    let .Some(lp) = t.present_lut else { return }
+    let .Some(lv) = t.lut_view else { return }
+    if t.lens is .Some(lens) {
+        for picture in [t.of.pictures[0u64], t.of.pictures[1u64], lens.blurred] { t.end_lut(mut k, lp, lv, picture, lens.near, lens.far)? }
+    } else if t.idle is .Some(idle) {
+        for i in 0u64..2u64 { t.end_lut(mut k, lp, lv, t.of.pictures[i], idle.views[5u64], idle.views[6u64])? }
+    }
+}
+
+priv fn Finish.upload_lut_now(mut t: Finish, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let .Some(img) = t.lut_img else { return }
+    let lut_bytes = match t.lut_config {
+        .Some(c) => build_graded_lut_32(c.contrast, c.warmth, c.teal_shadows, c.saturation)
+        .None => build_identity_lut_32()
+    }
+    k.dev.write_image(img, 0u32, [0u32, 0u32, 0u32], [LUT_3D_SIZE, LUT_3D_SIZE, LUT_3D_SIZE], LUT_3D_SIZE * 4u32, LUT_3D_SIZE, lut_bytes.view_of())?
+    t.lut_uploaded = true
+}
+
+priv fn Finish.ensure_lut(mut t: Finish, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.lut_img is .None {
+        let (img, v) = k.seen(.Rest, "pe_color_lut_32", pe_gpu_abi.ImageDesc {
+            width: LUT_3D_SIZE, height: LUT_3D_SIZE, layers: LUT_3D_SIZE
+            format: pe_gpu_abi.FMT_RGBA8UNORM
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+            dimension: pe_gpu_abi.TEX_3D
+        }, pe_gpu_abi.VIEW_3D)?
+        t.lut_img = .Some(img)
+        t.lut_view = .Some(v)
+        t.lut_uploaded = false
+    }
+    if !t.lut_uploaded { t.upload_lut_now(mut k)? }
+    if t.present_lut is .None {
+        t.present_lut = .Some(covering(mut k.dev, t.screen, "present_lut", t.present_format)?)
+        t.rebind_lut_ends(mut k)?
+    }
+}
+
+/// Whether the lazy `present_lut` pipeline & 32^3 3D LUT texture have been created.
+pub fn Finish.has_lut_pipeline(t: Finish) -> bool { t.present_lut is .Some(_) && t.lut_img is .Some(_) }
+
+/// Whether the last `develop` selected the `present_lut` path (`lut_strength > 0.0`).
+pub fn Finish.uses_lut(t: Finish) -> bool { t.use_lut }
+
+/// Updates the 32^3 3D color grading LUT look (`build_graded_lut_32` / `build_identity_lut_32`).
+/// No-op when `cfg` matches the already-uploaded LUT; uploads lazily when `lut_strength > 0.0`
+/// or immediately if `pe_color_lut_32` has already been allocated.
+pub fn Finish.set_color_lut(mut t: Finish, mut k: Keeper, cfg: Option<world.ColorLutConfig>) fails { pe_gpu_abi.AbiError } {
+    if t.lut_config == cfg && t.lut_uploaded { return }
+    t.lut_config = cfg
+    t.lut_uploaded = false
+    if t.lut_img is .Some(_) { t.upload_lut_now(mut k)? }
+}
+
+/// Uploads raw 32^3 RGBA8UNORM 3D LUT bytes (`131,072` B) directly into `pe_color_lut_32`.
+pub fn Finish.upload_lut_bytes(mut t: Finish, mut k: Keeper, bytes: [u8]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let expected = (LUT_3D_SIZE * LUT_3D_SIZE * LUT_3D_SIZE * 4u32).to_u64()
+    if bytes.len() != expected { fail pe_gpu_abi.AbiError.InvalidLayout }
+    if t.lut_img is .None {
+        let (img, v) = k.seen(.Rest, "pe_color_lut_32", pe_gpu_abi.ImageDesc {
+            width: LUT_3D_SIZE, height: LUT_3D_SIZE, layers: LUT_3D_SIZE
+            format: pe_gpu_abi.FMT_RGBA8UNORM
+            usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+            dimension: pe_gpu_abi.TEX_3D
+        }, pe_gpu_abi.VIEW_3D)?
+        t.lut_img = .Some(img)
+        t.lut_view = .Some(v)
+    }
+    if t.lut_img is .Some(img) {
+        k.dev.write_image(img, 0u32, [0u32, 0u32, 0u32], [LUT_3D_SIZE, LUT_3D_SIZE, LUT_3D_SIZE], LUT_3D_SIZE * 4u32, LUT_3D_SIZE, bytes)?
+        t.lut_uploaded = true
+    }
+}
+
 /// Takes the glow from the picture before `turn`, if there is one that this one goes on from. Call it
 /// once the motion of this picture is there, and before anything changes `particles`.
-fn Finish.glow(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, particles: Option<pe_gpu_abi.ImageView>) fails { pe_gpu_abi.AbiError } {
+pub fn Finish.glow(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, particles: Option<pe_gpu_abi.ImageView>) fails { pe_gpu_abi.AbiError } {
     t.bloom.ready = false
     let fresh = frame_word_at(f, OFF_FRAME_SETTINGS + 4u64) != 0u32 || frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) != 0u32 || f.row_at(OFF_FRAME_MOTION_CTRL).w > 0.0f32
-    if fresh || !blooms(f) || moves(f) { return }
+    // Motion on newly exposed sky or masonry can lead back to a bright
+    // foreground object. When the view invalidates depth reuse, take
+    // bloom from this picture in develop, after transparency and resolve.
+    if fresh || !blooms(f) || moves(f) || f.row_at(OFF_FRAME_AUX).y > 0.5f32 { return }
     t.bloom.ahead(mut k, mut e, t.of, turn, particles)?
 }
 
@@ -440,21 +544,23 @@ priv fn blooms(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 
 priv fn adapts(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_DISPLAY + 64u64).z > 0.5f32 }
 priv fn focuses(f: FrameBlock) -> bool { f.row_at(OFF_FRAME_OPTICS).x > 0.0f32 }
 priv fn moves(f: FrameBlock) -> bool { let v = f.row_at(OFF_FRAME_MOTION_CTRL); v.x > 0.001f32 && v.y >= 0.5f32 }
+priv fn has_lens_optics(f: FrameBlock) -> bool { std.f32.to_bits(f.row_at(OFF_FRAME_AIR_REACH).z) != 0u32 }
+priv fn has_lut(f: FrameBlock) -> bool { unpack_lens_optics(f.row_at(OFF_FRAME_AIR_REACH).z).lut_strength > 0.0f32 }
 
 /// Nothing is left to do but to develop the picture. So the particles can go over it in the same pass.
-fn Finish.is_done(t: Finish, f: FrameBlock) -> bool {
-    frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) == 0u32 && !moves(f) && !focuses(f) && f.row_at(OFF_FRAME_AUX).x <= 0.0f32 && !adapts(f) && (!blooms(f) || t.bloom.ready)
+pub fn Finish.is_done(t: Finish, f: FrameBlock) -> bool {
+    frame_word_at(f, OFF_FRAME_SETTINGS + 8u64) == 0u32 && !moves(f) && !focuses(f) && !has_lens_optics(f) && f.row_at(OFF_FRAME_AUX).x <= 0.0f32 && !adapts(f) && (!blooms(f) || t.bloom.ready)
 }
 
 /// Everything after picture `turn` is finished, for the frame `f`.
-fn Finish.record(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, shown: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn Finish.record(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, shown: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
     let from = t.develop(mut k, mut e, f, turn)?
     t.transfer(mut e, shown, from, .None, false)
 }
 
 /// Resolve the lens, bloom and exposure before a plugin writes the final
 /// linear image. Return the selected history or the motion-blurred target.
-fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64)
+pub fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64)
     -> u64 fails { KeepError, pe_gpu_abi.AbiError } {
     if (moves(f) || focuses(f)) && t.lens is .None {
         let made = LensWork.new(mut k, t.screen, t.of)?
@@ -465,7 +571,10 @@ fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder
         for picture in [t.of.pictures[0u64], t.of.pictures[1u64], made.blurred] { t.end(mut k, picture, made.near, made.far)? }
         if std.mem.replace(mut t.idle, Option<LensTargets>.None) is .Some(old) { old.leave(mut k) }
         t.lens = .Some(made)
+        if t.present_lut is .Some(_) { t.rebind_lut_ends(mut k)? }
     }
+    t.use_lut = has_lut(f)
+    if t.use_lut { t.ensure_lut(mut k)? }
     let from = turn
     if t.lens is .Some(lens) {
         if moves(f) { lens.streak(mut e, from); from = 2u64 }
@@ -476,20 +585,25 @@ fn Finish.develop(mut t: Finish, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder
     from
 }
 
-fn Finish.transfer(t: Finish, mut e: pe_gpu_abi.CommandEncoder, shown: pe_gpu_abi.ImageView,
+pub fn Finish.transfer(t: Finish, mut e: pe_gpu_abi.CommandEncoder, shown: pe_gpu_abi.ImageView,
                    from: u64, port: Option<[u32; 4]>, keep: bool) {
+    let use_lut_pass = t.use_lut && t.present_lut is .Some(_) && from < t.lut_ends.len()
+    let (pipe, group, pass_label) = match (use_lut_pass, t.present_lut) {
+        (true, .Some(lp)) => (lp, t.lut_ends[from], "present_lut")
+        _ => (t.present, t.ends[from], "present")
+    }
     if port is .Some(p) {
         let (x, y, w, h) = (p[0u64], p[1u64], p[2u64], p[3u64])
         let load = if keep { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
-        e.begin_wide_pass("present", [pe_gpu_abi.PassColor { view: shown.id, load }], .None, pe_gpu_abi.PassExtra {})
+        e.begin_wide_pass(pass_label, [pe_gpu_abi.PassColor { view: shown.id, load }], .None, pe_gpu_abi.PassExtra {})
         e.set_viewport(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), 0.0f32, 1.0f32)
         if gpu.DeviceBox.new(x, y, x + w, y + h) is .Some(area) { e.set_scissor_rect(area) }
-        e.set_render_pipeline(t.present)
-        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, t.ends[from], [])
+        e.set_render_pipeline(pipe)
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
         e.draw(3u32, 1u32, 0u32, 0u32)
         e.end_render_pass()
     } else {
-        cover(mut e, "present", t.present, [t.ends[from]], shown)
+        cover(mut e, pass_label, pipe, [group], shown)
     }
 }
 

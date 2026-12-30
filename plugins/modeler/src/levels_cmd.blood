@@ -73,7 +73,13 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
         fail pe_plugin.refused("recipe_model","`$id` is built from a recipe, which this would replace.","{\"fix\":\"Choose another id.\"}")
     }
     let notices = Vec.new<str>()
-    let (set, mat_names) = parse_mesh_set_from_args(args, mut notices)?
+    let cloth=Vec.new<AnchorSource>()
+    let (set, mat_names) = parse_mesh_set_from_args(args, mut notices, mut cloth)?
+    if cloth.is_empty() {
+        anchor_no_replace(old,id)?
+    } else {
+        anchor_request(args,old)?
+    }
     let shared = mesh_bindings(mut ctx, set)?
     let wants=if args.get_view("levels") is .Some(request) {parsed_levels(request,set.triangle_count())?} else {ordinary_levels(set)}
     let n_tris = set.triangle_count()
@@ -84,6 +90,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
         fail pe_plugin.refused("mesh_large","A model may have at most ${kernel.MAX_TRIANGLES} triangles.","{}")
     }
     let cooked=cook_layers("mesh:$id",set,wants)?
+    let anchors:Option<AnchorRecord> = if cloth.is_empty() {.None} else {.Some(anchor_record(args,cloth,set,cooked.file,cooked.digest)?)}
     for note in cooked.notices {notices.push(note.clone())}
     let byte_len = cooked.bytes.len()
 
@@ -95,6 +102,15 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
         let distribute = bool_arg(args, "distribute",bool_arg(old,"distribute",true))
         let settings = Fields.new()
         settings.put("mergeStatic",false)
+        if anchors is .Some(entry) {
+            settings.put("clustered",false)
+            settings.put("anchoredCloth",entry)
+            if old.get_view("settings") is .Some(before) {
+                for key in ["liveCloth","cloth"] {
+                    if before.get_view(key) is .Some(.Bool{value:false}) {settings.put(key,false)}
+                }
+            }
+        }
         if !shared.is_empty() { settings.raw("materials", bind_shared(shared)) }
         settings.put("triangles",n_tris)
         settings.put("coarseTriangles",n_tris)
@@ -124,6 +140,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
     out.put("triangles", n_tris)
     out.put("vertices", n_verts)
     out.put("materials", mat_names)
+    if anchors is .Some(entry) {out.raw("anchoredCloth",anchor_summary(entry))}
     if args.get_view("levels") is .Some(_) || !cooked.levels.is_empty() { out.put("levels", cooked.levels) }
     if !notices.is_empty() { out.put("notices", notices) }
     if dry_run { out.put("dryRun", true) }
@@ -139,6 +156,7 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
     let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`.", "{}") }
     let dry_run=bool_arg(args,"dryRun",false)
     let (asset_val,mf,_)=load_vmd1_asset(mut ctx,id)?
+    anchor_no_replace(asset_val,id)?
     if asset_val.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(_) {
         let req_str = match args.get_view("levels") { .Some(lv) => lv.encode(), .None => "[]" }
         let fix_f = Fields.new()
@@ -216,7 +234,9 @@ priv fn comparison_id(v:std.json.Value)->Option<str> {
 priv fn resolve_model_side(mut ctx:pe_plugin.AuthorCtx,v:std.json.Value,other:Option<str> = .None,local:bool=false)->(str,MeshSet,u64) fails {pe_plugin.PluginError} {
     if v.get_view("mesh") is .Some(_) || v.get_view("pieces") is .Some(_) {
         let notices=Vec.new<str>()
-        let (set,_)=parse_mesh_set_from_args(v,mut notices)?
+        let cloth=Vec.new<AnchorSource>()
+        let (set,_)=parse_mesh_set_from_args(v,mut notices,mut cloth)?
+        if !cloth.is_empty() {fail anchor_bad("pieces","Use model.mesh to validate anchoredCloth first, then reference the cooked id.")}
         let _ = shared_mesh(mut ctx, mut set, v, "")?
         return ("inline",move set,0u64)
     }

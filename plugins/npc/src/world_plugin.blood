@@ -29,10 +29,12 @@ pub struct NpcWorldTables {
     pub base_fog: f32
     pub walk_config_json: Option<str>
     pub water_y: f32
-    /// The behaviour trees that commands loaded
+    /// The behaviour trees that commands or authored config loaded
     pub state_trees: pe_codec.SortedMap<StateTree>
     /// The objects an agent can take a place at
     pub smart_catalog: SmartObjectCatalog
+    /// Named EQS 2.0 spatial query templates (`play.npc.eqsTemplates`)
+    pub eqs_templates_json: pe_codec.SortedMap<str>
 }
 
 pub fn NpcWorldTables.empty() -> NpcWorldTables {
@@ -46,6 +48,7 @@ pub fn NpcWorldTables.empty() -> NpcWorldTables {
         water_y: -1000.0f32
         state_trees: pe_codec.SortedMap.new<StateTree>()
         smart_catalog: SmartObjectCatalog.empty()
+        eqs_templates_json: pe_codec.SortedMap.new<str>()
     }
 }
 
@@ -106,6 +109,20 @@ pub fn project_npc_entities(project: world.Project) -> Vec<NpcEntity> {
             .None => match e.custom_json.get_cloned("Spot") {
                 .Some(s) => .Some(s)
                 .None => e.custom_json.get_cloned("npc.Spot")
+            }
+        }
+        ent.state_tree_json = match e.plugin_data.get_cloned("npc.StateTree") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("StateTree") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.StateTree")
+            }
+        }
+        ent.smart_object_json = match e.plugin_data.get_cloned("npc.SmartObject") {
+            .Some(s) => .Some(s)
+            .None => match e.custom_json.get_cloned("SmartObject") {
+                .Some(s) => .Some(s)
+                .None => e.custom_json.get_cloned("npc.SmartObject")
             }
         }
         out.push(move ent)
@@ -372,7 +389,7 @@ pub fn scene_spots<O: world.PluginServices>(
     others: O, tables: NpcWorldTables, storage: Option<NpcStorage>, value: std.json.Value,
     at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor],
 ) -> Result<str, str> {
-    let query = SpotsQuery.from_json(value) catch { e => return .Err(e.message) }
+    let query = resolve_spots_query_with_templates(value, tables.eqs_templates_json) catch { e => return .Err(e.message) }
     let scene = build_live_npc_scene(
         a.sdk.world_id, a.runtime.levels is .Some(_), tables, at, a.terrain, others, a.physics, a.poses, true, true,
     )
@@ -494,7 +511,9 @@ priv fn npc_project_has_entity_components(project: world.Project) -> bool {
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         if e.plugin_data.contains("npc.Policy") || e.plugin_data.contains("npc.Spot")
+            || e.plugin_data.contains("npc.StateTree") || e.plugin_data.contains("npc.SmartObject")
             || e.custom_json.contains("Policy") || e.custom_json.contains("Spot")
+            || e.custom_json.contains("StateTree") || e.custom_json.contains("SmartObject")
         {
             return true
         }
@@ -1532,6 +1551,96 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             wind: project.game.environment.wind
             lightning: project.game.environment.weather().lightning
         }
+        // Hydrate authored StateTrees, SmartObjects, EQS templates, and initial agent bindings
+        let state_trees = pe_codec.SortedMap.new<StateTree>()
+        let state_tree_agents = pe_codec.SortedMap.new<StateTreeInstance>()
+        let smart_catalog = SmartObjectCatalog.empty()
+        let eqs_templates_json = pe_codec.SortedMap.new<str>()
+        if ai_opt is .Some(cfg_ai) {
+            for i in 0u64..cfg_ai.state_trees.len() {
+                if cfg_ai.state_trees.key_at(i) is .Some(k) && cfg_ai.state_trees.val_at_view(i) is .Some(tr) {
+                    let _ = state_trees.insert(k.to_owned(), tr.clone_tree())
+                }
+            }
+            for i in 0u64..cfg_ai.smart_objects.len() {
+                if cfg_ai.smart_objects.val_at_view(i) is .Some(so) {
+                    smart_catalog.register_deferred(so.clone_obj()) catch { e => fail npc_refused(e) }
+                }
+            }
+            for i in 0u64..cfg_ai.eqs_templates_json.len() {
+                if cfg_ai.eqs_templates_json.key_at(i) is .Some(k) && cfg_ai.eqs_templates_json.val_at_view(i) is .Some(raw) {
+                    let _ = eqs_templates_json.insert(k.to_owned(), raw.to_owned())
+                }
+            }
+            for i in 0u64..cfg_ai.agents.len() {
+                if cfg_ai.agents.key_at(i) is .Some(aid) && cfg_ai.agents.val_at_view(i) is .Some(ag) {
+                    if ag.state_tree is .Some(tid) {
+                        if state_trees.contains(tid) {
+                            let _ = state_tree_agents.insert(aid.to_owned(), StateTreeInstance.new(tid))
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..ents.len() {
+            let e = ents[i]
+            if e.policy_json is .Some(raw_b) {
+                if (try parse_json_str(raw_b)) is .Ok(bv) {
+                    if (try PolicyBinding.from_json(bv)) is .Ok(b) {
+                        if b.enabled {
+                            if b.inline_state_tree is .Some(inl_tr) {
+                                let tid = "entity:${e.id}"
+                                let own_tr = inl_tr.clone_tree()
+                                own_tr.id = tid.clone()
+                                let _ = state_trees.insert(tid.clone(), move own_tr)
+                                let _ = state_tree_agents.insert(e.id.clone(), StateTreeInstance.new(tid))
+                            } else if b.state_tree is .Some(tid) && state_trees.contains(tid) {
+                                let _ = state_tree_agents.insert(e.id.clone(), StateTreeInstance.new(tid))
+                            }
+                        }
+                    }
+                }
+            }
+            if e.state_tree_json is .Some(raw_st) {
+                let stv = parse_json_str(raw_st) catch { e => fail npc_refused(e) }
+                let st_enabled = match json_get_field(stv, "enabled") {
+                    .Some(.Bool { value }) => value
+                    _ => true
+                }
+                if st_enabled {
+                    if json_get_field(stv, "root") is .Some(_) {
+                        let tr = StateTree.from_json(stv) catch { e => fail npc_refused(e) }
+                        let tid = if (json_get_field(stv, "id") is .None) && (json_get_field(stv, "name") is .None) {
+                            "entity:${e.id}"
+                        } else { tr.id.clone() }
+                        tr.id = tid.clone()
+                        let _ = state_trees.insert(tid.clone(), move tr)
+                        let _ = state_tree_agents.insert(e.id.clone(), StateTreeInstance.new(tid))
+                    } else if json_get_field(stv, "tree") is .Some(.Str { value: tid }) {
+                        if state_trees.contains(tid) {
+                            let _ = state_tree_agents.insert(e.id.clone(), StateTreeInstance.new(tid))
+                        }
+                    }
+                }
+            }
+            if e.smart_object_json is .Some(raw_so) {
+                let sov = parse_json_str(raw_so) catch { e => fail npc_refused(e) }
+                let so = SmartObjectDef.from_json_with_default_id(sov, .Some(e.id.clone())) catch { e => fail npc_refused(e) }
+                let wp = world.authored_world_pose(project, terrain, i)
+                let ep = vector_d3(wp.translation)
+                let er = dquat_from_f32_norm(wp.rotation)
+                let lr = dquat_from_f32_norm(so.rotation)
+                let world_pos = position_f3(ep.add(er.mul_vec3(vector_d3(so.position))))
+                let world_rot = er.mul_quat(lr)
+                so.position = world_pos
+                so.rotation = [zero_f32(world_rot.x.to_f32()), zero_f32(world_rot.y.to_f32()), zero_f32(world_rot.z.to_f32()), zero_f32(world_rot.w.to_f32())]
+                smart_catalog.register_deferred(move so) catch { e => fail npc_refused(e) }
+            }
+        }
+        if !smart_catalog.objects.is_empty() {
+            smart_catalog.rebuild_grid()
+        }
+
         let plan_opt = NpcPlan.compile(project.game.id, ai_opt, ents.view_of(), .None, weather)
         let storage_opt: Option<NpcStorage> = match plan_opt {
             .Some(plan) => {
@@ -1550,8 +1659,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             base_fog: project.game.environment.fog
             walk_config_json: move nav_json_opt
             water_y: project.game.environment.water_y
-            state_trees: pe_codec.SortedMap.new<StateTree>()
-            smart_catalog: SmartObjectCatalog.empty()
+            state_trees: move state_trees
+            smart_catalog: move smart_catalog
+            eqs_templates_json: move eqs_templates_json
         }
         SimState {
             npc: move npc_state
@@ -1560,7 +1670,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             tables: std.Cow.new(move tables)
             world_id: project.game.id.clone()
             has_levels: false
-            state_tree_agents: std.Cow.new(pe_codec.SortedMap.new<StateTreeInstance>())
+            state_tree_agents: std.Cow.new(move state_tree_agents)
             smart_state: std.Cow.new(SmartObjectState.empty())
         }
     }
@@ -1584,8 +1694,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         // 1. Real NavProvider feet probing (executes deterministically after navigation plugin!)
         state.npc.probe_world_nav(at.tick, physics, poses, others)
 
-        // 1b. Deterministic SmartObject lease expiry sweep (zero cost when empty)
-        if !state.smart_state.view().is_empty() {
+        // 1b. Deterministic SmartObject lease expiry sweep (strict CoW: never calls .edit() unless expiring!)
+        if smart_has_expiring(state.smart_state.view(), at.tick) {
             let held = state.smart_state.edit()
             let _ = smart_expire_leases(state.tables.view().smart_catalog, mut held[0u64], at.tick)
         }
@@ -1747,7 +1857,7 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         if method == "spots" {
             let val = parse_json_str(args_json) catch { e => fail npc_bad_cmd(e) }
             let qv = match json_get_field(val, "query") { .Some(inner) => inner, .None => val }
-            let query = SpotsQuery.from_json(qv) catch { e => fail npc_bad_cmd(e) }
+            let query = resolve_spots_query_with_templates(qv, state.tables.view().eqs_templates_json) catch { e => fail npc_bad_cmd(e) }
             let scene = build_live_npc_scene(
                 state.world_id, state.has_levels, state.tables.view(), at, terrain, others, physics, poses, true, true,
             )

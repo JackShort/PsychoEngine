@@ -66,13 +66,16 @@ test "heterogeneous_volume_abi_layout_storage_budget_and_wgsl_checks" {
     assert WGSL_HETEROGENEOUS_VOLUME.contains("wrenninge_multi_scatter")
     assert !WGSL_HETEROGENEOUS_VOLUME.contains("let target ")
 
-    // 4. WebGPU GpuDevice + CommandEncoder 3-pass compute stream encoding
+    // 4. WebGPU GpuDevice + CommandEncoder 3-pass compute stream encoding + full buffer uploads!
     let sv = build_metal_golden_sphere_svt()
     let ren = HeterogeneousVolumeRenderer.from_sparse_volume(sv, 16u32, 16u32, 16u32, 16u32)
     let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
     dev.begin_frame()
     ren.init_gpu(mut dev)?
     assert ren.gpu is .Some(res) && res.storage_buffer_count == 5u32
+    // Verify uniforms (80 + 96 B) + indirection + brick_voxels were actually uploaded to GPU stream!
+    let min_upload = 80u64 + 96u64 + ren.indirection.len() * 4u64 + ren.brick_voxels.len() * 8u64
+    assert dev.stream.payload.len() >= min_upload
     let enc = pe_gpu_abi.CommandEncoder.new()
     ren.encode_passes(mut enc)
     let fence = dev.queue_submit(enc)?
@@ -80,6 +83,8 @@ test "heterogeneous_volume_abi_layout_storage_budget_and_wgsl_checks" {
     let hdr = dev.finish_frame()
     assert hdr.compute_dispatches == 3u32
     assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == hdr.cmd_count
+    ren.retire_gpu(mut dev)
+    assert ren.gpu is .None
 }
 
 test "planck_blackbody_1000k_to_6500k_and_wrenninge_silver_lining_physics" {

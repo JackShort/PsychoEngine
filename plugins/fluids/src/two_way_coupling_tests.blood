@@ -243,3 +243,151 @@ test "two_way_coupling_tilted_hull_righting_torque_and_all_dynamic_sinking_splas
     pe_plugin.PluginState.restore(mut restored, snap.view_of())?
     assert pe_plugin.PluginState.snapshot(restored) == snap
 }
+
+test "two_way_coupling_schema_knobs_validation_and_author_prepare" {
+    // 1. Omitted coupling keeps exact backward-compatible defaults (`config.coupling == .None`)
+    let def_cfg = FluidsConfig.from_json_str(r#"{"schema":1}"#)?
+    def_cfg.validate()?
+    assert def_cfg.coupling is .None
+    let def_st = FluidsState.from_project(empty_project(), def_cfg, 11u32)?
+    assert def_st.two_way_cfg == CouplingConfig.default()
+    assert def_st.two_way_cfg.enabled
+    assert !def_st.two_way_cfg.couple_all_dynamic
+    assert def_st.two_way_cfg.drag_scale == 1.0f32
+    assert def_st.two_way_cfg.buoyancy_scale == 1.0f32
+    assert def_st.two_way_cfg.wake_injection_gain == 1.0f32
+    assert def_st.two_way_cfg.max_impulse_per_tick == 5000.0f32
+
+    // 2. Explicit coupling knobs parse & map accurately into FluidsConfig + FluidsState
+    let raw = r#"{"schema":1,"coupling":{"enabled":true,"coupleAllDynamic":true,"dragScale":1.75,"buoyancyScale":1.4,"feedbackScale":0.6,"maxImpulse":2400.0}}"#
+    let cfg = FluidsConfig.from_json_str(raw)?
+    cfg.validate()?
+    let .Some(cp) = cfg.coupling else { assert false; return }
+    assert cp.enabled && cp.couple_all_dynamic
+    assert tw_approx(cp.drag_scale, 1.75f32, 1.0e-5f32)
+    assert tw_approx(cp.buoyancy_scale, 1.4f32, 1.0e-5f32)
+    assert tw_approx(cp.wake_injection_gain, 0.6f32, 1.0e-5f32)
+    assert tw_approx(cp.max_impulse_per_tick, 2400.0f32, 1.0e-4f32)
+
+    let st = FluidsState.from_project(empty_project(), cfg, 11u32)?
+    assert st.two_way_cfg == cp
+
+    // 3. Invalid coupling configs (out of range / unknown keys / wrong type) are rejected!
+    for bad in [
+        r#"{"schema":1,"coupling":123}"#,
+        r#"{"schema":1,"coupling":{"unknownKnob":1}}"#,
+        r#"{"schema":1,"coupling":{"dragScale":-0.5}}"#,
+        r#"{"schema":1,"coupling":{"buoyancyScale":-1.0}}"#,
+        r#"{"schema":1,"coupling":{"feedbackScale":25.0}}"#,
+        r#"{"schema":1,"coupling":{"maxImpulse":-10.0}}"#,
+        r#"{"schema":1,"coupling":{"enabled":"yes"}}"#,
+    ] {
+        let parsed = try {
+            let c = FluidsConfig.from_json_str(bad)?
+            c.validate()?
+        }
+        assert parsed.is_err()
+    }
+
+    // 4. Author `prepare` accepts valid `"coupling"` and rejects invalid `"coupling"`
+    let ok_src = std.json.Value.parse(
+        r#"{"schema":1,"name":"pool","coupling":{"enabled":true,"coupleAllDynamic":true,"dragScale":1.2,"buoyancyScale":1.1,"feedbackScale":0.8,"maxImpulse":3000},"regions":[{"id":"basin","solver":"shallow","material":"water","size":[4,2,4],"resolution":[8,1,8],"center":[0,1,0],"initialVolume":8}]}"#
+    ) catch { _ => { assert false; return } }
+    assert (try prepare(ok_src, jobj_empty())).is_ok()
+
+    let bad_src = std.json.Value.parse(
+        r#"{"schema":1,"name":"pool","coupling":{"buoyancyScale":-2.0},"regions":[{"id":"basin","solver":"shallow","material":"water","size":[4,2,4],"resolution":[8,1,8],"center":[0,1,0],"initialVolume":8}]}"#
+    ) catch { _ => { assert false; return } }
+    assert (try prepare(bad_src, jobj_empty())).is_err()
+}
+
+test "two_way_coupling_knobs_physics_momentum_conservation_and_cow_snapshot_parity" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Direct scaling verification: buoyancyScale, dragScale, feedbackScale, maxImpulse, enabled
+    let st_base = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+    let st_scaled = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+    let st_oneway = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+    let st_off = make_shallow_pool(16u32, 16u32, 8.0f32, 8.0f32, 1.2f32)?
+
+    let boat = CoupledBodyDesc.box_body([0.0f32, 0.7f32, 0.0f32], [0.6f32, 0.4f32, 0.5f32], 250.0f32, 1.0f32)
+    boat.velocity = [3.5f32, 0.0f32, 0.0f32]
+
+    let c_base = CouplingConfig.default()
+    let c_scaled = CouplingConfig.default()
+    c_scaled.buoyancy_scale = 1.5f32
+    c_scaled.drag_scale = 2.0f32
+    c_scaled.wake_injection_gain = 0.6f32
+    let c_oneway = CouplingConfig.default()
+    c_oneway.wake_injection_gain = 0.0f32
+    let c_off = CouplingConfig.default()
+    c_off.enabled = false
+
+    let r_base = couple_body_with_region(mut st_base.regions[0u64], boat, c_base, dt)
+    let r_scaled = couple_body_with_region(mut st_scaled.regions[0u64], boat, c_scaled, dt)
+    let r_oneway = couple_body_with_region(mut st_oneway.regions[0u64], boat, c_oneway, dt)
+    let r_off = couple_body_with_region(mut st_off.regions[0u64], boat, c_off, dt)
+
+    assert !r_off.active
+    assert tw_approx(r_scaled.buoyancy_impulse_y, r_base.buoyancy_impulse_y * 1.5f32, 1.0e-2f32)
+    assert r_scaled.drag_impulse_mag > r_base.drag_impulse_mag * 1.5f32
+    // Momentum conservation at feedbackScale = 0.6: |p_fluid_delta + 0.6 * p_body_hydro| < 1e-3!
+    assert r_scaled.momentum_residual < 1.0e-3f32
+    assert tw_approx(r_scaled.fluid_momentum_delta[0u64] + 0.6f32 * r_scaled.hydro_exchange_impulse[0u64], 0.0f32, 1.0e-3f32)
+    // feedbackScale = 0.0 gives strictly zero body->fluid reaction and zero splash displacement!
+    assert r_oneway.active && r_oneway.buoyancy_impulse_y > 0.0f32
+    assert v_len(r_oneway.fluid_momentum_delta) == 0.0f32
+    assert r_oneway.splash_volume_moved == 0.0f32
+
+    // 2. Live world.Run configured purely via `game.pluginConfigs.fluids.coupling`!
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"pool","name":"pool","components":{"Transform":{"translation":[0,1.5,0]},"PluginData":{"fluids.Domain":{"region":1,"solver":3,"size":[8,3,8],"resolution":[16,1,16],"initialVolume":96,"terrain":false}}}},
+        {"id":"ball","name":"ball","components":{"Transform":{"translation":[0,1.5,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.45},"mass":100,"buoyancy":0.0,"velocity":[3.0,-4.0,0],"canSleep":false}}}
+    ]}"#
+    // (a) `enabled: false` disables coupling completely in live world.Run
+    let game_disabled = r#"{"schema":1,"id":"tw_off","name":"TWOff","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":{"coupling":{"enabled":false,"coupleAllDynamic":true}}}}"#
+    let .Ok(run_off) = world.Run.start_with(make_world_project(game_disabled, scene_json), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run_off.step_n(15u32) is .Ok(_)
+    let .Some(st_run_off) = run_off.plugins.fluids else { assert false; return }
+    assert !st_run_off.fluids.two_way_cfg.enabled
+    assert st_run_off.fluids.two_way_ledger.ticks_coupled == 0u32
+
+    // (b) `coupleAllDynamic: true` + custom `dragScale`/`buoyancyScale`/`feedbackScale`/`maxImpulse`
+    let game_custom = r#"{"schema":1,"id":"tw_cfg","name":"TWCfg","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":{"coupling":{"enabled":true,"coupleAllDynamic":true,"dragScale":1.5,"buoyancyScale":1.2,"feedbackScale":0.75,"maxImpulse":1800}}}}"#
+    let .Ok(run_a) = world.Run.start_with(make_world_project(game_custom, scene_json), "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run_a.step_n(10u32) is .Ok(_)
+    let .Some(st_mid) = run_a.plugins.fluids else { assert false; return }
+    assert st_mid.fluids.two_way_cfg.couple_all_dynamic
+    assert tw_approx(st_mid.fluids.two_way_cfg.wake_injection_gain, 0.75f32, 1.0e-5f32)
+    assert st_mid.fluids.two_way_ledger.coupled_bodies == 1u32
+    assert st_mid.fluids.two_way_ledger.max_momentum_residual < 1.0e-3f32
+
+    // 3. `std.Cow` O(1) CoW isolation + snapshot/restore parity with custom TW2C trailer!
+    let cloned = st_mid.clone()
+    let ed = cloned.fluids.config.edit()
+    ed[0u64].coupling = .None
+    assert st_mid.fluids.config.view().coupling is .Some(_) // parent Cow untouched!
+
+    let expected_cfg = st_mid.fluids.two_way_cfg
+    let snap_custom = pe_plugin.PluginState.snapshot(st_mid)
+    let restored = SimState { fluids: FluidsState.default() }
+    pe_plugin.PluginState.restore(mut restored, snap_custom.view_of())?
+    assert restored.fluids.two_way_cfg == expected_cfg
+    assert restored.fluids.config.view().coupling == .Some(expected_cfg)
+    assert pe_plugin.PluginState.snapshot(restored) == snap_custom
+
+    // Continuing run_a for 10 more ticks vs rewinding to tick 10, restoring custom coupling snapshot,
+    // refreshing, and replaying 10 ticks produces BIT-EXACT identical world digest!
+    let d10 = run_a.digest()
+    assert run_a.step_n(10u32) is .Ok(_)
+    let d20 = run_a.digest()
+    assert run_a.seek(10u32) == .Ok(d10)
+    let fresh_sim = SimState { fluids: FluidsState.default() }
+    pe_plugin.PluginState.restore(mut fresh_sim, snap_custom.view_of())?
+    assert fresh_sim.fluids.two_way_cfg == expected_cfg
+    run_a.plugins.fluids = .Some(move fresh_sim)
+    assert world.PluginSet.refresh(mut run_a.plugins, run_a.state.play.terrain, run_a.state.play.physics, run_a.state.play.poses) is .Ok(())
+    assert run_a.step_n(10u32) is .Ok(_)
+    std.test.assert_eq("custom coupling snapshot/restore world digest parity", run_a.digest(), d20)
+}

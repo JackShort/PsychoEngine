@@ -76,13 +76,14 @@ pub fn CoupledBodyDesc.sphere_body(
     }
 }
 
-/// Global two-way coupling tuning knobs (40 B, zero heap allocations).
+/// Global two-way coupling tuning knobs (44 B, zero heap allocations).
 @derive(Copy, Eq, Show)
 pub struct CouplingConfig {
     pub enabled: bool
     pub couple_all_dynamic: bool
     pub pad0: u16
     pub drag_scale: f32
+    pub buoyancy_scale: f32
     pub added_mass_coeff: f32
     pub vortex_torque_gain: f32
     pub wake_injection_gain: f32
@@ -98,6 +99,7 @@ pub fn CouplingConfig.default() -> CouplingConfig {
         couple_all_dynamic: false
         pad0: 0u16
         drag_scale: 1.0f32
+        buoyancy_scale: 1.0f32
         added_mass_coeff: 0.5f32
         vortex_torque_gain: 0.65f32
         wake_injection_gain: 1.0f32
@@ -305,6 +307,7 @@ pub fn couple_body_with_region(
     let is_shallow = a.solver == SOLVER_SHALLOW
     let is_gas = a.solver < SOLVER_SHALLOW
     let cd = max_f32(body.drag_coeff * cfg.drag_scale, 0.0f32)
+    let eff_buoy = max_f32(body.buoyancy_scale * cfg.buoyancy_scale, 0.0f32)
     let grav = a.gravity
     let neg_grav = v_mul(grav, -1.0f32)
 
@@ -390,13 +393,13 @@ pub fn couple_body_with_region(
                 eff_rho_w += wk
 
                 // 1. Archimedes Buoyancy (external hydrostatic pressure force, applied at quadrature point!)
-                if !is_gas && body.buoyancy_scale > 0.0f32 {
-                    let jb = v_mul(neg_grav, dm_fluid * body.buoyancy_scale * dt)
+                if !is_gas && eff_buoy > 0.0f32 {
+                    let jb = v_mul(neg_grav, dm_fluid * eff_buoy * dt)
                     j_buoy = v_add(j_buoy, jb)
                     l_buoy = v_add(l_buoy, v_cross(lever, jb))
-                } else if is_gas && body.buoyancy_scale > 0.0f32 && samp.heat > 1.0e-4f32 {
+                } else if is_gas && eff_buoy > 0.0f32 && samp.heat > 1.0e-4f32 {
                     // Thermal updraft buoyancy lift in hot plumes/fire
-                    let jb = v_mul(neg_grav, dm_fluid * body.buoyancy_scale * (1.0f32 + 2.0f32 * samp.heat) * dt)
+                    let jb = v_mul(neg_grav, dm_fluid * eff_buoy * (1.0f32 + 2.0f32 * samp.heat) * dt)
                     j_buoy = v_add(j_buoy, jb)
                     l_buoy = v_add(l_buoy, v_cross(lever, jb))
                 }
@@ -542,13 +545,14 @@ pub fn couple_body_with_region(
 
         // Apply exact momentum-conserving linear wake impulse + zero-net-momentum spinning wake swirl
         let omega_mag = v_len(body_omega_local)
+        let eff_swirl = cfg.swirl_wake_gain * cfg.wake_injection_gain
         let swirl_raw = Vec.with_capacity<[f32; 3]>(wake_idx.len())
         let swirl_mom_sum = ZERO
         let total_mass = 0.0f32
         for wi in 0u64..wake_idx.len() {
             total_mass += wake_mass[wi]
-            if omega_mag > 1.0e-4f32 && cfg.swirl_wake_gain > 0.0f32 {
-                let sv = v_mul(v_cross(body_omega_local, wake_rel[wi]), cfg.swirl_wake_gain * wake_kern[wi] * dt * 2.0f32)
+            if omega_mag > 1.0e-4f32 && eff_swirl > 0.0f32 {
+                let sv = v_mul(v_cross(body_omega_local, wake_rel[wi]), eff_swirl * wake_kern[wi] * dt * 2.0f32)
                 if is_shallow { sv[1u64] = 0.0f32 }
                 if a.planar() { sv[2u64] = 0.0f32 }
                 swirl_raw.push(sv)
@@ -597,7 +601,8 @@ pub fn couple_body_with_region(
 
     // Volume-conserving splash ring & bow-wave height divergence in Shallow Water!
     let splash_moved = 0.0f32
-    if is_shallow && cfg.splash_displacement_gain > 0.0f32 && wake_idx.len() >= 2u64 {
+    let eff_splash = cfg.splash_displacement_gain * cfg.wake_injection_gain
+    if is_shallow && eff_splash > 0.0f32 && wake_idx.len() >= 2u64 {
         let plunge_speed = max_f32(-body_vel_local[1u64], 0.0f32)
         let horiz_v = [body_vel_local[0u64], 0.0f32, body_vel_local[2u64]]
         let horiz_speed = v_len(horiz_v)
@@ -624,7 +629,7 @@ pub fn couple_body_with_region(
             let is_recv = (plunge_speed > 0.05f32 && dist > inner_r) || (horiz_speed > 0.1f32 && ahead > 0.0f32)
 
             if is_donor && !is_recv {
-                let rate = cfg.splash_displacement_gain * (plunge_speed * 0.35f32 + horiz_speed * 0.20f32) * dt
+                let rate = eff_splash * (plunge_speed * 0.35f32 + horiz_speed * 0.20f32) * dt
                 let max_drop = 0.25f32 * reg.cells[ci].d
                 let drop = min_f32(rate * wake_kern[wi], max_drop)
                 if drop > 1.0e-6f32 {

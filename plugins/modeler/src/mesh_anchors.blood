@@ -1,0 +1,185 @@
+/// Opt-in bindings for fitted cloth. The source mapping is temporary, and
+/// only the final piece-local binding travels beside the checked VMD1.
+namespace pe_modeler
+
+priv struct AnchorSource {
+    node:u64
+    draw:u64
+    points:u64
+    source:Vec<u32>
+}
+
+@derive(std.Json) @std.Json(rename_all:"camelCase")
+priv struct AnchorPanel {
+    id:str
+    visual_ranges:Vec<[u32;2]> = []
+    vertices:Vec<u32> = []
+    triangles:Vec<[u32;3]> = []
+    pins:Vec<u32> = []
+    max_travel:Vec<f32> = []
+}
+
+@derive(std.Json) @std.Json(rename_all:"camelCase")
+priv struct AnchorSurface {
+    node:str
+    material:str
+    vertex_count:u64
+    index_count:u64
+    fit_targets:Vec<str>
+    params:std.json.Value
+    panels:Vec<AnchorPanel>
+}
+
+@derive(std.Json) @std.Json(rename_all:"camelCase")
+priv struct AnchorRecord {
+    version:u64 = 1u64
+    digest:str
+    surfaces:Vec<AnchorSurface>
+}
+
+priv fn anchor_bad(path:str,reason:str)->pe_plugin.PluginError {
+    pe_plugin.refused("anchored_cloth","$path — $reason","{}")
+}
+
+priv fn anchor_fields(v:std.json.Value,path:str,known:[str]) fails {pe_plugin.PluginError} {
+    let .Object{keys,..}=v else {fail anchor_bad(path,"Expected an object.")}
+    for k in 0u64..keys.len() {
+        let key=keys[k]
+        let ok=for name in known {if key==name {break true}} else {false}
+        if !ok {fail anchor_bad("$path.$key","Unknown field.")}
+    }
+}
+
+priv fn anchor_no_replace(asset:std.json.Value,id:str) fails {pe_plugin.PluginError} {
+    if asset.get_view("settings") is .Some(settings) && settings.get_view("anchoredCloth") is .Some(_) {
+        fail anchor_bad(id,"This model has fitted cloth. Recook it with model.mesh including anchoredCloth and levels:[], or choose a new id.")
+    }
+}
+
+priv fn anchor_request(args:std.json.Value,old:std.json.Value) fails {pe_plugin.PluginError} {
+    if !(args.get_view("levels") is .Some(.List{items}) && items.len()==0u64) {
+        fail anchor_bad("levels","Fitted cloth needs a single resident topology. Supply levels:[].")
+    }
+    for key in ["mergeStatic","clustered"] {
+        if args.get_view(key) is .Some(v) && !(v is .Bool{value:false}) {
+            fail anchor_bad(key,"Fitted cloth needs separate resident skinned pieces.")
+        }
+    }
+    for key in ["liveCloth","cloth"] {
+        if args.get_view(key) is .Some(_) {
+            fail anchor_bad(key,"Use anchoredCloth on the selected pieces and omit the model-wide flag.")
+        }
+        if old.get_view("settings") is .Some(s) && s.get_view(key) is .Some(v) && !(v is .Bool{value:false}) {
+            fail anchor_bad(key,"Remove the existing model-wide cloth request before opting into fitted cloth.")
+        }
+    }
+}
+
+priv fn anchor_targets(v:std.json.Value,rig:world.Rig,node:u64,path:str)->Vec<str> fails {pe_plugin.PluginError} {
+    let .Some(list)=v.get_view("fitTargets") else {return []}
+    let .List{items}=list else {fail anchor_bad(path,"Give a list of morph names.")}
+    let names=Vec.new<str>()
+    for i in 0..items.len() {
+        let .Str{value}=items[i] else {fail anchor_bad("$path[$i]","Expected a morph name.")}
+        for name in names {if name==value {fail anchor_bad("$path[$i]","Repeated morph $value.")}}
+        let found=false
+        for row in rig.morphs {
+            if row.node!=node {continue}
+            for target in row.targets {if target.name==value {found=true;break}}
+            break
+        }
+        if !found {fail anchor_bad("$path[$i]","No morph $value on this node.")}
+        names.push(value.clone())
+    }
+    move names
+}
+
+/// The raw single-level cook emits vertices in encounter order. Recheck
+/// that invariant against the actual packed draw before publishing indices.
+priv fn anchor_span(row:AnchorSource,p:MeshPiece,file:art.ModelFile,path:str)->u64 fails {pe_plugin.PluginError} {
+    let piece: view art.Piece=file.model.pieces[row.draw]
+    let n=row.source.len()
+    if n==0 || n>1048576 || n!=p.positions.len() || piece.count.to_u64()!=3*p.triangles.len() {
+        fail anchor_bad(path,"Expected one draw with 1 to 1048576 visual vertices and unchanged triangle count.")
+    }
+    if piece.skin is .None || p.joints.len()!=n || p.weights.len()!=n {
+        fail anchor_bad(path,"Weighted vertices and a skin are required on the selected material.")
+    }
+    if piece.tress is .Some(_) || !p.wind_weights.is_empty() {
+        fail anchor_bad(path,"Cloth cannot share a vertex stream with a tress or material wind.")
+    }
+    if piece.node!=.Some(row.node) || piece.material_name!=.Some(p.material_name.clone()) {
+        fail anchor_bad(path,"The cooked node or material changed.")
+    }
+    let first=piece.first.to_u64()
+    let lo=std.u32.MAX
+    let hi=0u32
+    for i in 0..piece.count.to_u64() {
+        let id=file.stream.indices[first+i]
+        lo=std.num.min(lo,id)
+        hi=std.num.max(hi,id)
+    }
+    let start=lo.to_u64()
+    if hi.to_u64()+1!=start+n || start+n>file.stream.vertices.len() {
+        fail anchor_bad(path,"The cooked vertex span differs from the source mapping.")
+    }
+    if piece.morph is .Some(span) && (span.vertex!=lo || span.vertices.to_u64()!=n || span.scales.len()!=p.morphs.len()) {
+        fail anchor_bad(path,"The packed shape data does not cover the selected draw.")
+    }
+    for i in 0..piece.count.to_u64() {
+        if file.stream.indices[first+i]!=lo+p.triangles[i/3][i%3] {
+            fail anchor_bad(path,"The packed triangle order changed at index $i.")
+        }
+    }
+    start
+}
+
+priv fn anchor_record(args:std.json.Value,rows:[AnchorSource],set:MeshSet,file:art.ModelFile,digest:str)->AnchorRecord fails {pe_plugin.PluginError} {
+    let .Some(.List{items})=args.get_view("pieces") else {fail anchor_bad("pieces","Named pieces required.")}
+    if file.model.detail is .Some(_) || file.model.page is .Some(_) || !file.model.steps.is_empty() {
+        fail anchor_bad("pieces","The fitted garment must be a single resident mesh.")
+    }
+    // The scene cook snaps the whole resident stream to one coordinate
+    // grid. Check the controls on that grid, including far-off small folds.
+    let reach=art.pack_reach(file.stream.vertices.view_of())
+    let surfaces=Vec.with_capacity<AnchorSurface>(rows.len())
+    for row in rows {
+        let path="pieces[${row.node}].anchoredCloth"
+        let .Some(v)=items[row.node].get_view("anchoredCloth") else {fail anchor_bad(path,"Missing source.")}
+        let p: view MeshPiece=set.pieces[row.draw]
+        if file.model.rig.node(p.name)!=.Some(row.node) {
+            fail anchor_bad("pieces[${row.node}].name","${p.name} must resolve uniquely among the rig's piece and joint names.")
+        }
+        let start=anchor_span(row,p,file,path)?
+        let fit=anchor_targets(v,file.model.rig,row.node,"$path.fitTargets")?
+        let params=anchor_params(v,"$path.params",file.model.rig,p.skin ?? file.model.rig.skins.len(),fit.view_of())?
+        let panels=anchor_panels(v,row,p,file,start,reach,"$path.panels")?
+        surfaces.push(AnchorSurface{
+            node:p.name.clone(),material:p.material_name.clone(),
+            vertex_count:row.source.len(),index_count:file.model.pieces[row.draw].count.to_u64(),
+            fit_targets:move fit,params:move params,panels:move panels
+        })
+    }
+    AnchorRecord{digest:digest.clone(),surfaces:move surfaces}
+}
+
+priv fn anchor_summary(record:AnchorRecord)->str {
+    let panels=0u64
+    let controls=0u64
+    let triangles=0u64
+    for surface in record.surfaces {
+        panels+=surface.panels.len()
+        for panel in surface.panels {
+            controls+=panel.vertices.len()
+            triangles+=panel.triangles.len()
+        }
+    }
+    let out=Fields.new()
+    out.put("version",record.version)
+    out.put("digest",record.digest)
+    out.put("surfaces",record.surfaces.len())
+    out.put("panels",panels)
+    out.put("controls",controls)
+    out.put("triangles",triangles)
+    out.text()
+}

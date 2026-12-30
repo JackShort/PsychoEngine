@@ -36,3 +36,30 @@ fn oe_stream_normal(h:u32,index:u32,base:vec3f)->vec3f{
     let old=oe_stream_mix(base,oe_stream_load(i+8u));
     return oe_stream_mix(old,vec4f(current,bitcast<f32>(model_deltas[h+5u])));
 }
+
+// An anchored stream holds a rigid change of frame for each vertex of
+// the original mesh. Its range is in scene vertex numbers, not packed
+// GPU addresses or the indices of the smaller simulation mesh.
+struct OEAnchor { point:vec3f, rotation:vec4f }
+fn oe_turn_delta(q:vec4f,v:vec3f)->vec3f{
+    return 2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);
+}
+fn oe_turn(q:vec4f,v:vec3f)->vec3f{return v+oe_turn_delta(q,v);}
+fn oe_anchor(h:u32,index:u32,base:vec3f,pivot:vec3f,prior:bool)->OEAnchor{
+    let rest=OEAnchor(base,vec4f(0.,0.,0.,1.));
+    let first=model_deltas[h];
+    if index<first || index-first>=model_deltas[h+5u]{return rest;}
+    let i=oe_stream_address(h,index,prior);
+    let t=oe_stream_load(i);
+    if !(t.w>0. && all(abs(t)<=vec4f(200000.))){return rest;}
+    let raw=oe_stream_load(i+4u);
+    let d=dot(raw,raw);
+    if !(d>1.e-12 && d<1.e6){return rest;}
+    let q=raw*inverseSqrt(d);
+    // pivot + rotate(base - pivot) + t, expressed as a displacement
+    // so a stationary seat is exact even far from the world origin.
+    let delta=t.xyz+oe_turn_delta(q,base-pivot);
+    let travel=bitcast<f32>(model_deltas[h+7u]);
+    let moved=base+delta*min(1.,travel/max(length(delta),1.e-12));
+    return OEAnchor(moved,q);
+}

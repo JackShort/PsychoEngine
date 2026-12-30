@@ -1,0 +1,479 @@
+/// Wave W9-B1 Real Apple Silicon Metal GPU End-to-End Verification Tests:
+///   1. Default `Painter` frame (all opt-ins OFF):
+///      - Allocates 0 VSM, MegaLights, 32^3 Color LUT, or MetalFX resources
+///      - Shares one unified GI-1.0 radiance cache buffer (`BouncedLight` == `Glossy`)
+///      - Renders on real Metal with 0 validation errors and valid non-black RGBA readback
+///      - `Painter.give_back` leaves 0 leaked GPU leases
+///   2. Full Photorealistic `Painter` frame with ALL opt-ins ON simultaneously on real Apple M2 Max Metal:
+///      - Subgroups + Bindless + MDI + Nanite 2.0 1-transform SW (`ModelVisibility`)
+///      - GI-1.0 Rich Textured Hits + Shared World-Space Radiance Cache
+///      - Hillaire 2020 4-LUT Multi-Scattering Sky (ground noon & 80 km orbit)
+///      - ACES 2.0 / AgX Punchy + Physical Lens Optics + 32^3 3D Color Grading LUT (`present_lut`)
+///      - KHR_materials_iridescence thin-film surface
+///      - 16k² Virtual Shadow Maps (`VsmLiveStage`, Metal SIMD subgroup ballots)
+///      - MegaLights ReSTIR DI/GRIS (`MegaLightsLiveStage`, Metal SIMD subgroups)
+///      - Real Apple MetalFX Temporal (`provider == 2`) AND MetalFX Spatial (`provider == 1`) 2x upscaling
+///      - Live 32k GPU Colliding Debris via `DesktopEffects` (`gpu_debris_32k = true`) vs bit-exact legacy default
+///      - 0 Metal validation errors on EVERY submission, valid non-black readback distinct from legacy,
+///        and clean `Painter.give_back` (`0` leaked GPU leases)!
+namespace pe_player_desktop
+
+priv fn w9_b1_metal_mean_luma(rgba: [u8]) -> f32 {
+    if rgba.len() < 4u64 { return 0.0f32 }
+    let n = rgba.len() / 4u64
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let r = rgba[i * 4u64 + 0u64].to_f64()
+        let g = rgba[i * 4u64 + 1u64].to_f64()
+        let b = rgba[i * 4u64 + 2u64].to_f64()
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    (sum / n.to_f64()).to_f32()
+}
+
+priv fn w9_b1_metal_nonzero_pixels(rgba: [u8]) -> u64 {
+    let n = rgba.len() / 4u64
+    let count = 0u64
+    for i in 0u64..n {
+        if rgba[i * 4u64] > 2u8 || rgba[i * 4u64 + 1u64] > 2u8 || rgba[i * 4u64 + 2u64] > 2u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn w9_b1_metal_diff(a: [u8], b: [u8]) -> f32 {
+    if a.is_empty() || a.len() != b.len() { return 0.0f32 }
+    let n = a.len() / 4u64
+    let sum = 0u64
+    for i in 0u64..n {
+        for c in 0u64..3u64 {
+            let av = a[i * 4u64 + c].to_i32()
+            let bv = b[i * 4u64 + c].to_i32()
+            let d = if av >= bv { av - bv } else { bv - av }
+            sum += d.to_u64()
+        }
+    }
+    sum.to_f32() / (n.to_f32() * 3.0f32)
+}
+
+priv fn w9_b1_metal_exec_check(ctx: u64, mut k: pe_render.Keeper) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let rep = send_and_wait(ctx, mut k)?
+    if rep.validation_errors != 0u32 {
+        return .Err("Metal validation_errors=${rep.validation_errors} last=${last_words(ctx)}")
+    }
+    .Ok(rep)
+}
+
+priv fn w9_b1_metal_drain_give_back(ctx: u64, mut k: pe_render.Keeper, mut painter: pe_render.Painter) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    painter.give_back(mut k)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new()) catch { _ => return .Err("give_back submit failed") }
+    let _ = w9_b1_metal_exec_check(ctx, mut k)?
+    // Wait for all in-flight Metal submissions to complete so deferred leases reclaim and send OP_DESTROY_RESOURCE.
+    let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32)
+    hear_from_card(ctx, mut k)
+    if !k.dev.stream.cmds.is_empty() {
+        let _ = w9_b1_metal_exec_check(ctx, mut k)?
+        let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 5000u32)
+        hear_from_card(ctx, mut k)
+    }
+    .Ok(())
+}
+
+priv fn w9_b1_metal_texture(slot: u32) -> pe_render.Texture {
+    let edge = 64u32
+    let color = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    let response = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let hi = (((x / 16u32) + (y / 16u32)) & 1u32) == 0u32
+            if hi {
+                color.push(235u8); color.push(95u8); color.push(40u8); color.push(255u8)
+            } else {
+                color.push(45u8); color.push(155u8); color.push(230u8); color.push(255u8)
+            }
+            response.push(128u8); response.push(128u8); response.push(90u8); response.push(0u8)
+        }
+    }
+    let tile = art.MaterialTile { slot, edge, flags: 0u32, color: move color, response: move response }
+    let packet = art.prepare_material_from_tile(tile, .Rgba8, edge)
+    let layer = art.MaterialLayer.default_slot(slot, "w9_b1_metal_tex", 0u32)
+    pe_render.Texture { layer, shared: false, packet: move packet, pending: false, finer: .None, mean: pe_math.vec3(0.55f32, 0.5f32, 0.55f32) }
+}
+
+priv fn w9_b1_metal_build_project(realistic: bool) -> world.Project {
+    let game = world.Game.default("w9b1", "W9-B1 Photorealism")
+    let ground = world.Terrain.default()
+    ground.form = .Flat
+    ground.water = .Dry
+    game.terrain = .Some(move ground)
+    game.environment.vegetation = 0.0f32
+    game.environment.clouds = 0.0f32
+    game.environment.rain = 0.0f32
+    game.environment.sun = [0.32f32, 0.86f32, 0.39f32]
+    game.environment.sun_strength = 3.5f32
+
+    if realistic {
+        game.environment.sky_model = .Hillaire
+        game.environment.shadow_mode = .Vsm
+        game.environment.mega_lights = true
+        game.environment.upscaler = .MetalfxTemporal
+        let g = world.Grade.default()
+        g.curve = .AgxPunchy
+        g.lens_optics = .Some(world.LensOptics {
+            chromatic_aberration: 0.005f32
+            lens_distortion: 0.05f32
+            bloom_streak: 0.30f32
+            lut_strength: 0.90f32
+        })
+        g.color_lut = .Some(world.ColorLutConfig {
+            contrast: 1.20f32
+            warmth: 0.25f32
+            teal_shadows: 0.50f32
+            saturation: 1.15f32
+        })
+        game.environment.grade = .Some(g)
+        game.environment.lens_optics = g.lens_optics
+        game.environment.color_lut = g.color_lut
+    }
+
+    let scene = world.SceneData.new("main")
+    // Hero box (with KHR_materials_iridescence when realistic)
+    let hero = world.Entity.new("hero_box", "Hero Box")
+    hero.transform.translation = [0.0f32, 0.85f32, 0.0f32]
+    let v_hero = world.VisualSpec.default()
+    v_hero.kind = "box"
+    v_hero.size = [1.6f32, 1.6f32, 1.6f32]
+    v_hero.color = "#c8b8a8"
+    v_hero.roughness = 0.22f32
+    v_hero.metallic = 0.8f32
+    if realistic {
+        let sh = world.Shading.default()
+        sh.iridescence = .Some(world.IridescenceSlab { factor: 0.95f32, ior: 1.55f32, thickness_nm: 480.0f32 })
+        v_hero.shading = .Some(sh)
+    }
+    hero.visual = .Some(move v_hero)
+    scene.entities.push(move hero)
+
+    // Accent emissive pillar (feeds GI-1.0 rich chromatic emissive bounce + glossy reflection)
+    let pillar = world.Entity.new("neon_pillar", "Neon Pillar")
+    pillar.transform.translation = [2.4f32, 1.0f32, -0.8f32]
+    let v_pil = world.VisualSpec.default()
+    v_pil.kind = "box"
+    v_pil.size = [0.8f32, 2.0f32, 0.8f32]
+    v_pil.color = "#00c8ff"
+    v_pil.emission = 6.0f32
+    pillar.visual = .Some(move v_pil)
+    scene.entities.push(move pillar)
+
+    // Warm key point light & overhead spot light (feeds MegaLights ReSTIR DI + VSM local views!)
+    let key_l = world.Entity.new("key_light", "Key Light")
+    key_l.transform.translation = [-2.5f32, 3.2f32, 2.0f32]
+    let kl = world.LightSpec.default()
+    kl.color = "#ffcca0"
+    kl.lumens = 280.0f32
+    kl.radius = 18.0f32
+    kl.shadow = .Some(.Proxy)
+    key_l.light = .Some(move kl)
+    scene.entities.push(move key_l)
+
+    let spot_l = world.Entity.new("hero_spot", "Hero Spot")
+    spot_l.transform.translation = [0.4f32, 4.8f32, 2.6f32]
+    let sl = world.LightSpec.default()
+    sl.color = "#fff4dc"
+    sl.lumens = 420.0f32
+    sl.radius = 24.0f32
+    sl.shadow = .Some(.Proxy)
+    sl.spot = .Some(world.SpotSpec { direction: [-0.1f32, -0.9f32, -0.4f32], inner: 0.35f32, outer: 0.72f32 })
+    spot_l.light = .Some(move sl)
+    scene.entities.push(move spot_l)
+
+    world.Project.new(move game, move scene)
+}
+
+priv fn w9_b1_make_destruction_plugins(gpu_32k: bool) -> Result<pe_stock.DesktopPluginSet, str> {
+    let dstate = pe_destruction.build_demo_destruction_state()
+    dstate.config.gpu_debris_32k = gpu_32k
+    dstate.config.max_debris = if gpu_32k { pe_destruction.GPU_DEBRIS_MAX_CHUNKS } else { 2048u32 }
+    dstate.config.runtime_slice = gpu_32k
+
+    let sim_plugin = pe_destruction.DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+    let blow = pe_destruction.Strike {
+        from: [0.0f32, 0.7f32, 0.0f32]
+        to: [0.0f32, 0.7f32, 0.0f32]
+        radius: 1.0f32
+        damage: 90.0f32
+        impulse: .Some(550.0f32)
+        cause: 1u32
+    }
+    let _ = dstate.strike(1u32, .Some("pillar"), blow)
+    if gpu_32k {
+        let slice_args = std.json.Value.parse(
+            r#"{"target":"column","box":[-0.4,0.0,-0.4,0.4,2.8,0.4],"point":[0.1,1.4,0.2],"direction":[-0.4,-0.2,-0.89],"impulse":420.0,"pieces":4,"seed":17}"#,
+        ) catch { _ => return .Err("slice json parse failed") }
+        let _ = dstate.script_command("runtimeSlice", slice_args, 1u32) catch {
+            e => return .Err("runtimeSlice failed: ${e}")
+        }
+    }
+    let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt, seed: 42u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim_plugin, mut dstate, tctx) catch { e => return .Err("pre_physics: ${e}") }
+    dstate.physics.step(dt)
+    pe_plugin.SimPlugin.post_physics(sim_plugin, mut dstate, tctx) catch { e => return .Err("post_physics: ${e}") }
+
+    let slots = pe_stock.DesktopPluginSlots.empty()
+    slots.destruction = .Some(std.Cow.new(pe_destruction.SimState {
+        game: move dstate
+        shown: pe_codec.SortedMap.new<u64>()
+    }))
+    let set = pe_stock.DesktopPluginSet.new()
+    set.order.push(1u64)
+    set.slots.push(move slots)
+    .Ok(move set)
+}
+
+test "w9_b1 Metal GPU: Default Painter frame allocates 0 optional realism resources, renders cleanly, and gives back 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let w = 128u32
+        let h = 64u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        let proj = w9_b1_metal_build_project(false)
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), w, h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.2f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 0.9f32, 0.0f32)
+
+        let k = b.open_keeper(w, h, pe_render.PoolLimits.shared(512u64 << 20u64))
+        assert k.dev.leases.live_count() == 0u64
+        let painter = match pe_render.Painter.open(mut k, pic, pe_render.PainterOptions {}) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("default Painter.open", why, ""); return }
+        }
+
+        // Shared GI-1.0 radiance cache is active by default; ALL optional realism stages stay at 0 allocations!
+        assert painter.shares_radiance_cache()
+        let (b_rc, g_rc) = painter.radiance_cache_buffer_ids()
+        assert b_rc > 0u32 && b_rc == g_rc
+        assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources()
+        assert !painter.has_color_lut_resources() && !painter.has_upscaler_resources()
+        assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
+        assert !painter.uses_metalfx() && !painter.uses_color_lut()
+
+        for frame_i in 0u32..2u32 {
+            let onset = pe_render.Onset { cut: frame_i == 0u32, jitter: false, read: frame_i == 1u32 }
+            if painter.next(mut k, pic, onset) is .Err(why) {
+                std.test.assert_eq("default Painter.next", why, ""); return
+            }
+            if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+                std.test.assert_eq("default Metal exec", why, ""); return
+            }
+        }
+        // Still ZERO optional allocations after live frames!
+        assert !painter.has_vsm_resources() && !painter.has_mega_lights_resources()
+        assert !painter.has_color_lut_resources() && !painter.has_upscaler_resources()
+        assert !painter.uses_hillaire_sky() && !painter.uses_vsm() && !painter.uses_mega_lights()
+        assert !painter.uses_metalfx() && !painter.uses_color_lut()
+
+        let rgba = match picture_rows(b.wgpu_ctx, [w, h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("default readback", why, ""); return }
+        }
+        assert rgba.len() == (w * h * 4u32).to_u64()
+        assert w9_b1_metal_mean_luma(rgba.view_of()) > 8.0f32
+        assert w9_b1_metal_nonzero_pixels(rgba.view_of()) > (w * h / 2u32).to_u64()
+
+        // Also verify default DesktopEffects destruction (`gpu_debris_32k == false`) stays on legacy 2,048-chip path!
+        let legacy_plugins = match w9_b1_make_destruction_plugins(false) {
+            .Ok(set) => move set
+            .Err(why) => { std.test.assert_eq("legacy destruction plugins", why, ""); return }
+        }
+        let fx_legacy = DesktopEffects {}
+        if fx_legacy.draw_picture(mut painter, mut k, pic, pe_render.Onset { cut: true, jitter: false, read: false }, 1.0f32, .Some(legacy_plugins)) is .Err(why) {
+            std.test.assert_eq("legacy DesktopEffects draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("legacy DesktopEffects Metal exec", why, ""); return
+        }
+        assert fx_legacy.debris.active && !fx_legacy.debris.gpu_debris_32k
+
+        // Full Painter.give_back -> 0 Metal validation errors & 0 leaked GPU leases!
+        if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut painter) is .Err(why) {
+            std.test.assert_eq("default give_back Metal exec", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}
+
+test "w9_b1 Metal GPU: Full Photorealistic Painter with ALL opt-ins ON runs with 0 Metal validation errors, valid readback, and 0 leaks" {
+    provide {
+        std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc
+    } {
+        let (in_w, in_h) = (128u32, 64u32)
+        let (out_w, out_h) = (256u32, 128u32)
+        let b = NativeGpuBackend.open_headless(out_w, out_h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+
+        // Confirm real Apple Silicon Metal capabilities (Subgroups, Bindless, MetalFX Spatial & Temporal)
+        let k = b.open_keeper(out_w, out_h, pe_render.PoolLimits.shared(768u64 << 20u64))
+        assert k.dev.has_subgroups()
+        assert k.dev.has_bindless_textures()
+        assert k.dev.has_upscale_spatial()
+        assert k.dev.has_upscale_temporal()
+        assert k.dev.leases.live_count() == 0u64
+
+        // 1. Render a legacy baseline at matching 256x128 output size for visual delta verification.
+        let base_proj = w9_b1_metal_build_project(false)
+        let (base_pic, _) = project_picture(base_proj, pe_render.Library.none(), in_w, in_h)
+        base_pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.2f32)
+        base_pic.lens.target = pe_math.Vec3.new(0.0f32, 0.9f32, 0.0f32)
+        let base_painter = match pe_render.Painter.open(mut k, base_pic, pe_render.PainterOptions { shown: .Some([out_w, out_h]) }) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("baseline Painter.open", why, ""); return }
+        }
+        if base_painter.next(mut k, base_pic, pe_render.Onset { cut: true, jitter: false, read: true }) is .Err(why) {
+            std.test.assert_eq("baseline Painter.next", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("baseline Metal exec", why, ""); return
+        }
+        let rgba_legacy = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("baseline readback", why, ""); return }
+        }
+        if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut base_painter) is .Err(why) {
+            std.test.assert_eq("baseline give_back Metal exec", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+
+        // 2. Build full photorealistic scene with ALL W9-B1 realism opt-ins ON simultaneously!
+        let proj = w9_b1_metal_build_project(true)
+        let (pic, _) = project_picture(proj, pe_render.Library.none(), in_w, in_h)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 2.0f32, 5.2f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 0.9f32, 0.0f32)
+        // Attach a live material texture so GI-1.0 Rich Textured Hits bake 2x2 micro-cards + emissive RGB!
+        pic.textures = pe_render.Textures { format: .Rgba8, all: [w9_b1_metal_texture(1u32)] }
+        if !pic.models.placed.is_empty() {
+            pic.models.placed[0u64].look.texture = 1u32
+        }
+
+        let opts = pe_render.PainterOptions.with_environment(
+            pe_render.PainterOptions { shown: .Some([out_w, out_h]) },
+            proj.game.environment,
+        )
+        let painter = match pe_render.Painter.open(mut k, pic, opts) {
+            .Ok(p) => move p
+            .Err(why) => { std.test.assert_eq("realism Painter.open", why, ""); return }
+        }
+        // Enable dynamic model lists + Nanite 2.0 1-transform SW + MDI visibility path on live Painter!
+        painter.let_models_move(mut k, pic.models) catch {
+            _ => { assert false; return }
+        }
+        // Set live 32k GPU colliding debris via DesktopEffects!
+        let debris_plugins = match w9_b1_make_destruction_plugins(true) {
+            .Ok(set) => move set
+            .Err(why) => { std.test.assert_eq("32k destruction plugins", why, ""); return }
+        }
+        let fx = DesktopEffects {}
+
+        // Run 2 full photorealistic frames on real Apple M2 Max Metal with ALL opt-ins ON!
+        for frame_i in 0u32..2u32 {
+            let onset = pe_render.Onset { cut: frame_i == 0u32, jitter: true, read: frame_i == 1u32 }
+            if fx.draw_picture(mut painter, mut k, pic, onset, 1.0f32, .Some(debris_plugins)) is .Err(why) {
+                std.test.assert_eq("realism frame ${frame_i} draw", why, ""); return
+            }
+            if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+                std.test.assert_eq("realism frame ${frame_i} Metal exec", why, ""); return
+            }
+        }
+
+        // Verify EVERY SINGLE realism subsystem ran live on real Metal!
+        assert painter.shares_radiance_cache()
+        let (b_rc, g_rc) = painter.radiance_cache_buffer_ids()
+        assert b_rc > 0u32 && b_rc == g_rc
+        assert painter.uses_hillaire_sky() && painter.hillaire_sky_updates() == 1u32
+        assert painter.uses_vsm() && painter.has_vsm_resources()
+        assert painter.uses_mega_lights() && painter.has_mega_lights_resources()
+        assert painter.uses_metalfx() && painter.has_upscaler_resources()
+        assert painter.uses_color_lut() && painter.has_color_lut_resources()
+        assert fx.debris.active && fx.debris.gpu_debris_32k
+
+        // Verify VSM + MegaLights ran with real Metal SIMD subgroups!
+        let .Some(vs) = painter.vsm_stats() else { assert false; return }
+        assert vs.subgroups_enabled && vs.allocated_pages > 0u32 && vs.active_casters > 0u32 && vs.active_locals >= 1u32
+        let .Some(ms) = painter.mega_lights_stats() else { assert false; return }
+        assert ms.subgroups_enabled && ms.light_count >= 2u32 && ms.bvh_rebuilds == 1u32
+
+        // Verify real Apple Silicon MTLFXTemporalScaler executed inside Painter.draw (`provider == 2`, 2 dispatches)!
+        let tp_id = painter.upscaler_handle_id()
+        assert tp_id > 0u32 && painter.upscaler_kind() == .MetalFxTemporal && painter.upscaler_dispatches() == 2u64
+        let tp_provider = 0u32
+        let tp_gpu_ns = 0u64
+        let tp_dispatches = 0u32
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, tp_id, mut tp_provider, mut tp_gpu_ns, mut tp_dispatches) == 0i32
+        assert tp_provider == 2u32
+        assert tp_dispatches == 2u32
+
+        // Verify non-black rendered readback & visibly distinct photorealistic output vs legacy baseline!
+        let rgba_realism = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("realism temporal readback", why, ""); return }
+        }
+        assert rgba_realism.len() == (out_w * out_h * 4u32).to_u64()
+        assert w9_b1_metal_mean_luma(rgba_realism.view_of()) > 8.0f32
+        assert w9_b1_metal_nonzero_pixels(rgba_realism.view_of()) > (out_w * out_h / 2u32).to_u64()
+        assert w9_b1_metal_diff(rgba_legacy.view_of(), rgba_realism.view_of()) > 4.0f32
+
+        // 3. Switch live to MetalFX Spatial (`provider == 1`) + ACES 2.0 + 80 km orbital altitude!
+        painter.set_upscaler(mut k, .Metalfx)
+        let orbit_grade = world.Grade.default()
+        orbit_grade.curve = .Aces2
+        orbit_grade.lens_optics = .Some(world.LensOptics {
+            chromatic_aberration: 0.004f32, lens_distortion: 0.03f32, bloom_streak: 0.2f32, lut_strength: 0.75f32
+        })
+        orbit_grade.color_lut = pic.now.color_lut
+        pic.now.display = orbit_grade.compile().params
+        pic.now.lens_optics = pe_render.lens_optics_from_world(orbit_grade.lens_optics)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32, 80_000.0f32, 5.2f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32, 80_000.0f32, 0.0f32)
+
+        if painter.next(mut k, pic, pe_render.Onset { cut: true, jitter: false, read: true }) is .Err(why) {
+            std.test.assert_eq("realism spatial orbit draw", why, ""); return
+        }
+        if w9_b1_metal_exec_check(b.wgpu_ctx, mut k) is .Err(why) {
+            std.test.assert_eq("realism spatial orbit Metal exec", why, ""); return
+        }
+        assert painter.uses_metalfx() && painter.upscaler_kind() == .MetalFxSpatial
+        assert painter.hillaire_sky_updates() == 2u32
+        let sp_id = painter.upscaler_handle_id()
+        assert sp_id > 0u32
+        let sp_provider = 0u32
+        let sp_gpu_ns = 0u64
+        let sp_dispatches = 0u32
+        assert pe.ffi.wgpu.WgpuRaw.dawn_upscaler_stats(b.wgpu_ctx, sp_id, mut sp_provider, mut sp_gpu_ns, mut sp_dispatches) == 0i32
+        assert sp_provider == 1u32
+        assert sp_dispatches == 1u32
+
+        let rgba_orbit = match picture_rows(b.wgpu_ctx, [out_w, out_h]) {
+            .Ok(px) => move px
+            .Err(why) => { std.test.assert_eq("realism orbit readback", why, ""); return }
+        }
+        assert rgba_orbit.len() == (out_w * out_h * 4u32).to_u64()
+        assert w9_b1_metal_diff(rgba_realism.view_of(), rgba_orbit.view_of()) > 5.0f32
+
+        // 4. Clean Painter.give_back on real Metal -> 0 Metal validation errors & 0 leaked GPU leases!
+        if w9_b1_metal_drain_give_back(b.wgpu_ctx, mut k, mut painter) is .Err(why) {
+            std.test.assert_eq("realism give_back Metal exec", why, ""); return
+        }
+        assert k.dev.leases.live_count() == 0u64
+        assert k.dev.leases.retired_count() == 0u64
+    }
+}

@@ -251,10 +251,70 @@ pub fn lay_out_rays(mesh: TraceMesh, slots: u32) -> RayLayout {
     RayLayout { rows, corners, firsts }
 }
 
+@inline priv fn ray_row_to_rich_row(r: art.RayRow) -> art.RichHitRow {
+    art.RichHitRow {
+        words: [
+            std.f32.to_bits(r.lo[0u64]), std.f32.to_bits(r.lo[1u64]), std.f32.to_bits(r.lo[2u64]), std.f32.to_bits(r.lo[3u64]),
+            std.f32.to_bits(r.hi[0u64]), std.f32.to_bits(r.hi[1u64]), std.f32.to_bits(r.hi[2u64]), std.f32.to_bits(r.hi[3u64]),
+            std.f32.to_bits(r.last[0u64]), std.f32.to_bits(r.last[1u64]), std.f32.to_bits(r.last[2u64]), std.f32.to_bits(r.last[3u64]),
+        ]
+    }
+}
+
+/// Extracts per-shape `RichHitRow` shading rows already embedded on `mesh.model_rows` leaves via
+/// `attach_rich_hit_rows_to_mesh` (`leaf.last[0] != 0`), returning `(per_shape_rows, total_rich)`.
+/// Plain meshes without attached rich rows return `([], 0)` in O(leaves) with zero extra memory.
+pub fn extract_mesh_rich_rows(mesh: TraceMesh) -> (Vec<Vec<art.RichHitRow>>, u64) {
+    let base = mesh.tree_capacity.to_u64()
+    let box_base = BOX_ROWS + base
+    let total = 0u64
+    let per_shape = Vec.with_capacity<Vec<art.RichHitRow>>(mesh.shapes.len())
+    for s in 0u64..mesh.shapes.len() {
+        let at = mesh.shapes[s].first.to_u64() - base
+        let stop = mesh.shapes[s].end.to_u64() - base
+        let has_any = false
+        let scan = at
+        while scan < stop {
+            let count = mesh.model_rows[scan].hi[3u64].to_u64()
+            if count > 0u64 && std.f32.to_bits(mesh.model_rows[scan].last[0u64]) != 0u32 {
+                has_any = true
+                break
+            }
+            scan += 1u64 + count
+        }
+        if !has_any {
+            per_shape.push([])
+            continue
+        }
+        let rows = Vec.new<art.RichHitRow>()
+        let cur = at
+        while cur < stop {
+            let count = mesh.model_rows[cur].hi[3u64].to_u64()
+            let rich_idx = std.f32.to_bits(mesh.model_rows[cur].last[0u64]).to_u64()
+            if count > 0u64 {
+                if rich_idx >= box_base && rich_idx - box_base + count <= mesh.model_rows.len() {
+                    let rel = rich_idx - box_base
+                    for k in 0u64..count { rows.push(ray_row_to_rich_row(mesh.model_rows[rel + k])) }
+                } else if rich_idx >= base && rich_idx - base + count <= mesh.model_rows.len() {
+                    let rel = rich_idx - base
+                    for k in 0u64..count { rows.push(ray_row_to_rich_row(mesh.model_rows[rel + k])) }
+                } else {
+                    for _ in 0u64..count { rows.push(art.RichHitRow.zero()) }
+                }
+            }
+            cur += 1u64 + count
+        }
+        total += rows.len()
+        per_shape.push(move rows)
+    }
+    if total == 0u64 { return ([], 0u64) }
+    (move per_shape, total)
+}
+
 /// Same as `lay_out_rays` with optional per-model `RichHitRow` shading rows packed behind the
 /// triangle rows and referenced via `traced_rows[instance_index].hi.x` (`trace_native.wgsl`).
 /// Keeps `lay_out_rays` 100% bit-exact when no rich hit shading table is attached.
-pub fn lay_out_rays_rich(mesh: TraceMesh, slots: u32, model_rich: [Vec<art.RichHitRow>]) -> RayLayout {
+priv fn lay_out_rays_rich_with_firsts(mesh: TraceMesh, slots: u32, model_rich: [Vec<art.RichHitRow>]) -> (RayLayout, Vec<u32>) {
     let base_layout = lay_out_rays(mesh, slots)
     let rich_firsts = Vec.filled<u32>(mesh.shapes.len(), 0u32)
     for s in 0u64..mesh.shapes.len() {
@@ -277,7 +337,15 @@ pub fn lay_out_rays_rich(mesh: TraceMesh, slots: u32, model_rich: [Vec<art.RichH
         }
         inst_idx += 1u64
     }
-    base_layout
+    (move base_layout, move rich_firsts)
+}
+
+/// Same as `lay_out_rays` with optional per-model `RichHitRow` shading rows packed behind the
+/// triangle rows and referenced via `traced_rows[instance_index].hi.x` (`trace_native.wgsl`).
+/// Keeps `lay_out_rays` 100% bit-exact when no rich hit shading table is attached.
+pub fn lay_out_rays_rich(mesh: TraceMesh, slots: u32, model_rich: [Vec<art.RichHitRow>]) -> RayLayout {
+    let (layout, _) = lay_out_rays_rich_with_firsts(mesh, slots, model_rich)
+    layout
 }
 
 /// What a build reads and the structures do not keep.
@@ -293,6 +361,8 @@ pub struct RayScene {
     pub rows: pe_gpu_abi.Buffer
     priv blas: Vec<pe_gpu_abi.Blas>
     priv firsts: Vec<u32>
+    /// Per-shape base index of packed `RichHitRow` shading rows in `s.rows` (0 = legacy flat hit).
+    priv rich_firsts: Vec<u32> = []
     /// Models that others have replaced. An earlier frame may still trace them.
     priv replaced: Vec<gpu.ResourceId>
     priv fits: bool
@@ -321,7 +391,14 @@ pub struct RayScene {
 
 /// Room for every triangle and placement that a mesh of `rows` rows can hold, so that a later
 /// `install` keeps the same bindings. The card takes `most` placements.
+/// When `mesh` already carries embedded GI-1.0 `RichHitRow` payloads on its leaves, automatically
+/// delegates to `RayScene.new_rich` so hardware ray queries shade smooth normals, 2x2 micro-cards,
+/// and HDR emissive surfaces identically to software BVH traversal.
 pub fn RayScene.new(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh) -> RayScene fails { KeepError, pe_gpu_abi.AbiError } {
+    let (embedded_rich, rich_total) = extract_mesh_rich_rows(mesh)
+    if rich_total > 0u64 {
+        return RayScene.new_rich(mut k, rows, most, mesh, embedded_rich.view_of())?
+    }
     let slots = ray_slots(rows, most)
     let size = (slots.to_u64() + std.num.max(rows, 1u64)) * art.RAY_ROW_BYTES
     let buffer = k.buffer(.Geometry, "traced triangles", size, gpu.BUF_STORAGE)?
@@ -349,7 +426,7 @@ pub fn RayScene.new_rich(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh, m
         places: [], passing: [], model_builds: 0u64, tree_builds: 0u64, models: 0u64, instances: 0u64, triangles: 0u64
         bytes: buffer.size, reason: .None, failed: .None, fail_on_purpose: false
     }
-    let of = lay_out_rays_rich(mesh, s.slots, model_rich)
+    let (of, rich_firsts) = lay_out_rays_rich_with_firsts(mesh, s.slots, model_rich)
     let triangles = of.corners.len()
     let n = of.rows.len()
     s.fits = mesh.placed.len() <= s.slots.to_u64() && n * art.RAY_ROW_BYTES <= s.rows.size && n < 1u64 << 24u64
@@ -367,17 +444,22 @@ pub fn RayScene.new_rich(mut k: Keeper, rows: u64, most: u32, mesh: TraceMesh, m
         }
     }
     s.firsts = of.firsts
+    s.rich_firsts = move rich_firsts
     s.pack(mesh)
-    // Preserve stamped rich-row base indices in `s.passing`
-    for i in 0u64..s.passing.len() {
-        if i < of.rows.len() { s.passing[i].hi[0u64] = of.rows[i].hi[0u64] }
-    }
     s.models = s.blas.len()
     s.triangles = if s.fits { triangles } else { 0u64 }
     s.waits = true
     s.moved = false
     s.passing_mirror.invalidate()
     s
+}
+
+/// Whether this `RayScene` carries packed per-triangle GI-1.0 rich hit shading rows.
+pub fn RayScene.has_rich_rows(s: RayScene) -> bool {
+    for i in 0u64..s.rich_firsts.len() {
+        if s.rich_firsts[i] != 0u32 { return true }
+    }
+    false
 }
 
 /// Gives up on the structures. Whoever sends the list of a build off calls this if the card refuses it.
@@ -402,7 +484,12 @@ priv fn RayScene.pack(mut s: RayScene, mesh: TraceMesh) {
                     m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z,
                 ]
             })
-            s.passing.push(p.look())
+            let look = p.look()
+            let m_idx = p.model.to_u64()
+            if m_idx < s.rich_firsts.len() && s.rich_firsts[m_idx] != 0u32 {
+                look.hi[0u64] = std.f32.from_bits(s.rich_firsts[m_idx])
+            }
+            s.passing.push(look)
         }
     }
     s.instances = s.places.len()
@@ -421,7 +508,12 @@ priv fn RayScene.stage(mut s: RayScene, mut k: Keeper, mesh: TraceMesh) fails { 
     s.drop_staged(mut k)
     for b in s.blas { s.replaced.push(b.lease) }
     s.blas.clear()
-    let of = lay_out_rays(mesh, s.slots)
+    let (embedded_rich, rich_total) = extract_mesh_rich_rows(mesh)
+    let (of, rich_firsts) = if rich_total > 0u64 && (s.slots.to_u64() + mesh.triangles + rich_total) * art.RAY_ROW_BYTES <= s.rows.size {
+        lay_out_rays_rich_with_firsts(mesh, s.slots, embedded_rich.view_of())
+    } else {
+        (lay_out_rays(mesh, s.slots), Vec.new<u32>())
+    }
     let triangles = of.corners.len()
     let n = of.rows.len()
     s.fits = mesh.placed.len() <= s.slots.to_u64() && n * art.RAY_ROW_BYTES <= s.rows.size && n < 1u64 << 24u64
@@ -443,6 +535,7 @@ priv fn RayScene.stage(mut s: RayScene, mut k: Keeper, mesh: TraceMesh) fails { 
         }
     }
     s.firsts = of.firsts
+    s.rich_firsts = move rich_firsts
     s.pack(mesh)
     s.models = s.blas.len()
     s.triangles = if s.fits { triangles } else { 0u64 }

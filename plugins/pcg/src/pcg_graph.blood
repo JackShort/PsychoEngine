@@ -238,21 +238,286 @@ pub fn PcgNode.from_json(v: std.json.Value) -> PcgNode fails { PcgError } {
     fail pcg_err("Unknown PCG node type $ty")
 }
 
+pub struct PcgHiGenOptions {
+    pub enabled: bool
+    pub focus: Option<[f32; 2]>
+    pub cell_size: Option<f32>
+    pub load_radius: Option<i32>
+    pub evict_radius: Option<i32>
+    pub grid_dim: Option<u32>
+    pub density: Option<f32>
+    pub max_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub align_normal: Option<bool>
+    pub exclusion_radius: Option<f32>
+    pub tiers: Vec<HiGenTierSpec>
+}
+
+pub fn PcgHiGenOptions.from_json(v: std.json.Value) -> PcgHiGenOptions fails { PcgError } {
+    if v is .Null {
+        return PcgHiGenOptions {
+            enabled: false, focus: .None, cell_size: .None, load_radius: .None,
+            evict_radius: .None, grid_dim: .None, density: .None, max_slope_degrees: .None,
+            max_water_depth: .None, align_normal: .None, exclusion_radius: .None,
+            tiers: Vec.new<HiGenTierSpec>(),
+        }
+    }
+    if v is .Bool { value } {
+        return PcgHiGenOptions {
+            enabled: value, focus: .None, cell_size: .None, load_radius: .None,
+            evict_radius: .None, grid_dim: .None, density: .None, max_slope_degrees: .None,
+            max_water_depth: .None, align_normal: .None, exclusion_radius: .None,
+            tiers: Vec.new<HiGenTierSpec>(),
+        }
+    }
+    if !v.is_object() { fail pcg_err("higen option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "focus", "cellSize", "loadRadius", "evictRadius", "gridDim",
+        "density", "maxSlopeDegrees", "maxWaterDepth", "alignNormal", "exclusionRadius", "tiers",
+    ], "PcgHiGenOptions")?
+    let enabled = jget_bool(v, "enabled") ?? true
+    let focus: Option<[f32; 2]> = match jget(v, "focus") {
+        .Some(fv) => if fv is .Null { .None } else { j_as_vec2_f32(fv) }
+        .None => .None
+    }
+    let cell_size = jget_f32(v, "cellSize")
+    let load_radius: Option<i32> = match jget_i64(v, "loadRadius") { .Some(n) => .Some(n.to_i32()), .None => .None }
+    let evict_radius: Option<i32> = match jget_i64(v, "evictRadius") { .Some(n) => .Some(n.to_i32()), .None => .None }
+    let grid_dim: Option<u32> = match jget_u64(v, "gridDim") { .Some(n) => .Some(n.to_u32()), .None => .None }
+    let tiers = Vec.new<HiGenTierSpec>()
+    if jget(v, "tiers") is .Some(.List { items }) {
+        let base_cfg = HiGenConfig.default_open_world(1u32)
+        for i in 0u64..items.len() {
+            let tv = items[i]
+            if !tv.is_object() { fail pcg_err("higen.tiers[$i] must be an object") }
+            let tmpl_i = min_u64(i, base_cfg.tiers.len() - 1u64)
+            let sp = base_cfg.tiers[tmpl_i].clone_spec()
+            if jget_str(tv, "name") is .Some(nm) { sp.name = move nm }
+            if jget_f32(tv, "cellSize") is .Some(cs) { sp.cell_size_m = cs }
+            if jget_i64(tv, "loadRadius") is .Some(lr) { sp.load_radius_cells = lr.to_i32() }
+            if jget_i64(tv, "evictRadius") is .Some(er) { sp.evict_radius_cells = er.to_i32() }
+            if jget_u64(tv, "cacheCapacity") is .Some(cc) { sp.cache_capacity = cc.to_u32() }
+            if jget_u64(tv, "gridDim") is .Some(gd) { sp.grid_dim = gd.to_u32() }
+            if jget_f32(tv, "density") is .Some(dn) { sp.density = dn }
+            if jget_f32(tv, "maxSlopeDegrees") is .Some(ms) { sp.max_slope_degrees = .Some(ms) }
+            if jget_f32(tv, "maxWaterDepth") is .Some(mw) { sp.max_water_depth = .Some(mw) }
+            if jget_bool(tv, "alignNormal") is .Some(an) { sp.align_normal = an }
+            if jget_f32(tv, "exclusionRadius") is .Some(exr) { sp.exclusion_radius_m = exr }
+            if jget_u64(tv, "meshId") is .Some(mid) { sp.mesh_id = mid.to_u32() }
+            if jget_u64(tv, "materialId") is .Some(mtid) { sp.material_id = mtid.to_u32() }
+            if sp.evict_radius_cells < sp.load_radius_cells { sp.evict_radius_cells = sp.load_radius_cells + 1i32 }
+            let side = (sp.load_radius_cells * 2i32 + 1i32).to_u32()
+            let need = side * side
+            if sp.cache_capacity < need { sp.cache_capacity = need * 2u32 }
+            tiers.push(move sp)
+        }
+    }
+    PcgHiGenOptions {
+        enabled, focus, cell_size, load_radius, evict_radius, grid_dim,
+        density: jget_f32(v, "density"),
+        max_slope_degrees: jget_f32(v, "maxSlopeDegrees"),
+        max_water_depth: jget_f32(v, "maxWaterDepth"),
+        align_normal: jget_bool(v, "alignNormal"),
+        exclusion_radius: jget_f32(v, "exclusionRadius"),
+        tiers: move tiers,
+    }
+}
+
+pub struct PcgHlodOptions {
+    pub enabled: bool
+    pub cell_size: f32
+    pub tiers: Vec<u32>
+    pub config: HlodBakeConfig
+    pub include_buffers: bool
+}
+
+pub fn PcgHlodOptions.from_json(v: std.json.Value) -> PcgHlodOptions fails { PcgError } {
+    let all_tiers = Vec.with_capacity<u32>(3u64)
+    all_tiers.push(0u32); all_tiers.push(1u32); all_tiers.push(2u32)
+    if v is .Null {
+        return PcgHlodOptions {
+            enabled: false, cell_size: 64.0f32, tiers: move all_tiers,
+            config: HlodBakeConfig.default(), include_buffers: false,
+        }
+    }
+    if v is .Bool { value } {
+        return PcgHlodOptions {
+            enabled: value, cell_size: 64.0f32, tiers: move all_tiers,
+            config: HlodBakeConfig.default(), include_buffers: false,
+        }
+    }
+    if !v.is_object() { fail pcg_err("hlod option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "cellSize", "tiers", "targetRatio", "minTriangles", "maxTriangles",
+        "weldEpsilon", "boundaryWeight", "maxQemError", "hlod0Distance", "hlod1Distance",
+        "octaGrid", "includeBuffers", "instances",
+    ], "PcgHlodOptions")?
+    let enabled = jget_bool(v, "enabled") ?? true
+    let cell_size = jget_f32(v, "cellSize") ?? 64.0f32
+    if !std.f32.is_finite(cell_size) || cell_size < 4.0f32 || cell_size > 2048.0f32 {
+        fail pcg_err("hlod.cellSize must be 4–2048 m")
+    }
+    let cfg = HlodBakeConfig.default()
+    if jget_f32(v, "targetRatio") is .Some(tr) {
+        if !std.f32.is_finite(tr) || tr < 0.02f32 || tr > 1.0f32 {
+            fail pcg_err("hlod.targetRatio must be in [0.02, 1.0]")
+        }
+        cfg.hlod1_target_ratio = tr
+    }
+    if jget_u64(v, "minTriangles") is .Some(mn) { cfg.hlod1_min_triangles = max_u64(mn, 4u64).to_u32() }
+    if jget_u64(v, "maxTriangles") is .Some(mx) { cfg.hlod1_max_triangles = max_u64(mx, 4u64).to_u32() }
+    if jget_f32(v, "weldEpsilon") is .Some(we) { cfg.weld_epsilon = pe_math.f32_max(we, 1.0e-5f32) }
+    if jget_f64(v, "boundaryWeight") is .Some(bw) { cfg.boundary_weight = pe_math.f64_max(bw, 0.0) }
+    if jget_f64(v, "maxQemError") is .Some(me) { cfg.max_qem_error = pe_math.f64_max(me, 0.0) }
+    if jget_f32(v, "hlod0Distance") is .Some(d0) { cfg.hlod0_distance_m = pe_math.f32_max(d0, 1.0f32) }
+    if jget_f32(v, "hlod1Distance") is .Some(d1) { cfg.hlod1_distance_m = pe_math.f32_max(d1, cfg.hlod0_distance_m) }
+    if jget_u64(v, "octaGrid") is .Some(og) { cfg.hlod2_octa_grid = max_u64(og, 2u64).to_u32() }
+
+    let tiers = Vec.new<u32>()
+    match jget(v, "tiers") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if j_as_u64(items[i]) is .Some(t) && t <= 2u64 {
+                    let dup = for k in 0u64..tiers.len() { if tiers[k] == t.to_u32() { break true } } else { false }
+                    if !dup { tiers.push(t.to_u32()) }
+                } else {
+                    fail pcg_err("hlod.tiers entries must be integers in 0..=2")
+                }
+            }
+            if tiers.is_empty() { tiers.push(0u32); tiers.push(1u32); tiers.push(2u32) }
+        }
+        .Some(tv) => {
+            if tv is .Null {
+                tiers.push(0u32); tiers.push(1u32); tiers.push(2u32)
+            } else if j_as_u64(tv) is .Some(cnt) && cnt >= 1u64 && cnt <= 3u64 {
+                for t in 0u64..cnt { tiers.push(t.to_u32()) }
+            } else {
+                fail pcg_err("hlod.tiers must be 1..=3 or an array of tier indices [0,1,2]")
+            }
+        }
+        .None => { tiers.push(0u32); tiers.push(1u32); tiers.push(2u32) }
+    }
+    PcgHlodOptions {
+        enabled, cell_size, tiers: move tiers, config: cfg,
+        include_buffers: jget_flag(v, "includeBuffers"),
+    }
+}
+
+pub struct PcgGpuPlanOptions {
+    pub enabled: bool
+    pub grid_nx: Option<u32>
+    pub grid_nz: Option<u32>
+    pub bounds: Option<[f32; 4]>
+    pub heightfield_res: u32
+    pub jitter: Option<f32>
+    pub align_normal: Option<bool>
+    pub density: Option<f32>
+    pub max_slope_degrees: Option<f32>
+    pub min_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub height_range: Option<[f32; 2]>
+    pub yaw_degrees: Option<[f32; 2]>
+    pub max_tilt_degrees: Option<f32>
+    pub scale_range: Option<[f32; 2]>
+    pub y_offset: Option<f32>
+    pub max_instances: Option<u32>
+    pub mesh_id: u32
+    pub material_id: u32
+    pub mesh_index_count: u32
+    pub first_index: u32
+    pub evaluate_cpu: bool
+    pub include_instances: bool
+}
+
+pub fn PcgGpuPlanOptions.from_json(v: std.json.Value) -> PcgGpuPlanOptions fails { PcgError } {
+    let base = PcgGpuPlanOptions {
+        enabled: false, grid_nx: .None, grid_nz: .None, bounds: .None,
+        heightfield_res: 33u32, jitter: .None, align_normal: .None, density: .None,
+        max_slope_degrees: .None, min_slope_degrees: .None, max_water_depth: .None,
+        height_range: .None, yaw_degrees: .None, max_tilt_degrees: .None,
+        scale_range: .None, y_offset: .None, max_instances: .None,
+        mesh_id: 0u32, material_id: 0u32, mesh_index_count: 36u32, first_index: 0u32,
+        evaluate_cpu: true, include_instances: false,
+    }
+    if v is .Null { return base }
+    if v is .Bool { value } { base.enabled = value; return base }
+    if !v.is_object() { fail pcg_err("gpuPlan option must be a boolean or object") }
+    jcheck_fields(v, [
+        "enabled", "gridNx", "gridNz", "bounds", "heightfieldResolution", "jitter",
+        "alignNormal", "density", "maxSlopeDegrees", "minSlopeDegrees", "maxWaterDepth",
+        "heightRange", "yawDegrees", "maxTiltDegrees", "scaleRange", "yOffset",
+        "maxInstances", "meshId", "materialId", "meshIndexCount", "firstIndex",
+        "evaluateCpu", "includeInstances",
+    ], "PcgGpuPlanOptions")?
+    base.enabled = jget_bool(v, "enabled") ?? true
+    if jget_u64(v, "gridNx") is .Some(n) { base.grid_nx = .Some(n.to_u32()) }
+    if jget_u64(v, "gridNz") is .Some(n) { base.grid_nz = .Some(n.to_u32()) }
+    if jget(v, "bounds") is .Some(bv) && !(bv is .Null) { base.bounds = j_as_vec4_f32(bv) }
+    if jget_u64(v, "heightfieldResolution") is .Some(hr) { base.heightfield_res = max_u64(min_u64(hr, 257u64), 2u64).to_u32() }
+    base.jitter = jget_f32(v, "jitter")
+    base.align_normal = jget_bool(v, "alignNormal")
+    base.density = jget_f32(v, "density")
+    base.max_slope_degrees = jget_f32(v, "maxSlopeDegrees")
+    base.min_slope_degrees = jget_f32(v, "minSlopeDegrees")
+    base.max_water_depth = jget_f32(v, "maxWaterDepth")
+    if jget(v, "heightRange") is .Some(hr) && !(hr is .Null) { base.height_range = j_as_vec2_f32(hr) }
+    if jget(v, "yawDegrees") is .Some(yr) && !(yr is .Null) { base.yaw_degrees = j_as_vec2_f32(yr) }
+    base.max_tilt_degrees = jget_f32(v, "maxTiltDegrees")
+    if jget(v, "scaleRange") is .Some(sr) && !(sr is .Null) { base.scale_range = j_as_vec2_f32(sr) }
+    base.y_offset = jget_f32(v, "yOffset")
+    if jget_u64(v, "maxInstances") is .Some(mi) { base.max_instances = .Some(mi.to_u32()) }
+    if jget_u64(v, "meshId") is .Some(mid) { base.mesh_id = mid.to_u32() }
+    if jget_u64(v, "materialId") is .Some(mtid) { base.material_id = mtid.to_u32() }
+    if jget_u64(v, "meshIndexCount") is .Some(ic) { base.mesh_index_count = ic.to_u32() }
+    if jget_u64(v, "firstIndex") is .Some(fi) { base.first_index = fi.to_u32() }
+    base.evaluate_cpu = jget_bool(v, "evaluateCpu") ?? true
+    base.include_instances = jget_flag(v, "includeInstances")
+    base
+}
+
 pub struct PcgGraph {
     pub seed: u32
     pub nodes: Vec<PcgNode>
+    pub higen: Option<PcgHiGenOptions> = .None
+    pub hlod: Option<PcgHlodOptions> = .None
+    pub gpu_plan: Option<PcgGpuPlanOptions> = .None
 }
 
 pub fn PcgGraph.from_json(v: std.json.Value) -> PcgGraph fails { PcgError } {
-    jcheck_fields(v, ["seed", "nodes"], "PcgGraph")?
+    jcheck_fields(v, ["seed", "nodes", "higen", "hlod", "gpuPlan"], "PcgGraph")?
     let seed = (jget_u64(v, "seed") ?? 42u64).to_u32()
-    let .Some(nv) = jget(v, "nodes") else { fail pcg_err("PcgGraph requires nodes") }
+    let higen_opt: Option<PcgHiGenOptions> = match jget(v, "higen") {
+        .Some(hv) => {
+            let ho = PcgHiGenOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => .None
+    }
+    let hlod_opt: Option<PcgHlodOptions> = match jget(v, "hlod") {
+        .Some(hv) => {
+            let ho = PcgHlodOptions.from_json(hv)?
+            if ho.enabled { .Some(move ho) } else { .None }
+        }
+        .None => .None
+    }
+    let gpu_opt: Option<PcgGpuPlanOptions> = match jget(v, "gpuPlan") {
+        .Some(gv) => {
+            let go = PcgGpuPlanOptions.from_json(gv)?
+            if go.enabled { .Some(move go) } else { .None }
+        }
+        .None => .None
+    }
     let nodes = Vec.new<PcgNode>()
-    match nv {
-        .List { items } => { for i in 0u64..items.len() { nodes.push(PcgNode.from_json(items[i])?) } }
+    match jget(v, "nodes") {
+        .Some(.List { items }) => { for i in 0u64..items.len() { nodes.push(PcgNode.from_json(items[i])?) } }
+        .Some(.Null) | .None => {
+            if higen_opt is .None && gpu_opt is .None {
+                fail pcg_err("PcgGraph requires nodes")
+            }
+        }
         _ => fail pcg_err("PcgGraph.nodes must be an array")
     }
-    PcgGraph { seed, nodes: move nodes }
+    PcgGraph { seed, nodes: move nodes, higen: move higen_opt, hlod: move hlod_opt, gpu_plan: move gpu_opt }
 }
 
 pub struct PcgSpawn {
@@ -1183,5 +1448,692 @@ pub fn evaluate_pcg_tiles_parallel(graphs: [PcgGraph], project: PcgProject) -> V
             dst[0u64] = .Some(move res)
         }
     })
+    out
+}
+
+// ============================================================================
+// UE6-T2-C Authoring Wiring: Hi-Gen, GPU Compute PCG Plan & 3-Tier QEM HLOD
+// ============================================================================
+
+priv fn pcg_hex_nibble(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_u32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_u32() }
+    0u32
+}
+
+@deterministic
+priv fn pcg_parse_hex_rgb(hex: str) -> [f32; 3] {
+    let bs: [u8] = hex
+    let off: u64 = if !bs.is_empty() && bs[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if bs.len() >= off + 6u64 {
+        let r = (pcg_hex_nibble(bs[off]) << 4u32) | pcg_hex_nibble(bs[off + 1u64])
+        let g = (pcg_hex_nibble(bs[off + 2u64]) << 4u32) | pcg_hex_nibble(bs[off + 3u64])
+        let b = (pcg_hex_nibble(bs[off + 4u64]) << 4u32) | pcg_hex_nibble(bs[off + 5u64])
+        return [r.to_f32() / 255.0f32, g.to_f32() / 255.0f32, b.to_f32() / 255.0f32]
+    }
+    [0.65f32, 0.65f32, 0.65f32]
+}
+
+priv fn pcg_indirect_to_json(ind: DrawIndexedIndirectArgsGpu) -> std.json.Value {
+    let o = JObj.with_capacity(8u64)
+    o.push_unique("baseVertex", ji32(ind.base_vertex))
+    o.push_unique("firstIndex", ju32(ind.first_index))
+    o.push_unique("firstInstance", ju32(ind.first_instance))
+    o.push_unique("indexCount", ju32(ind.index_count))
+    o.push_unique("instanceCount", ju32(ind.instance_count))
+    o.push_unique("totalAccepted", ju32(ind.total_accepted))
+    o.push_unique("totalEvaluated", ju32(ind.total_evaluated))
+    o.push_unique("totalRejected", ju32(ind.total_rejected))
+    o.build()
+}
+
+priv fn pcg_gpu_plan_to_json(
+    plan: GpuPcgPlan,
+    eval_opt: Option<GpuPcgEvalResult>,
+    include_instances: bool,
+) -> std.json.Value {
+    let disp = JObj.with_capacity(7u64)
+    disp.push_unique("compactWorkgroups", ju32(plan.dispatch.compact_workgroups))
+    disp.push_unique("estimatedVramBytes", ju64(plan.dispatch.estimated_vram_bytes))
+    disp.push_unique("prefixMetaWords", ju32(plan.dispatch.prefix_meta_words))
+    disp.push_unique("prefixWorkgroups", ju32(plan.dispatch.prefix_workgroups))
+    disp.push_unique("scatterWorkgroups", ju32(plan.dispatch.scatter_workgroups))
+    disp.push_unique("totalCandidates", ju32(plan.dispatch.total_candidates))
+    disp.push_unique("workgroupSize", ju32(GPU_PCG_WG_SIZE))
+
+    let entries: [str; 3] = ["cs_scatter_eval", "cs_prefix_blocks", "cs_compact_emit"]
+    let o = JObj.new()
+    o.put("enabled", jbool(true))
+    o.put("wgslValid", jbool(validate_pcg_wgsl_contract(WGSL_PCG_SCATTER)))
+    o.put("wgslEntryPoints", jstr_list(entries))
+    o.put("configBytesLen", ju64(plan.pack_config_bytes().len()))
+    o.put("fieldBytesLen", ju64(plan.pack_field_bytes().len()))
+    o.put("heightfieldSamples", ju64(plan.heightfield.len()))
+    o.put("exclusionCount", ju32(std.simd.u32x4.to_array(plan.field.draw_limits)[3u64]))
+    o.put("dispatch", disp.build())
+
+    if eval_opt is .Some(res) {
+        let rej = JObj.with_capacity(7u64)
+        rej.push_unique("capped", ju32(res.rejected.capped))
+        rej.push_unique("density", ju32(res.rejected.density))
+        rej.push_unique("exclusion", ju32(res.rejected.exclusion))
+        rej.push_unique("height", ju32(res.rejected.height))
+        rej.push_unique("mask", ju32(res.rejected.mask))
+        rej.push_unique("slope", ju32(res.rejected.slope))
+        rej.push_unique("water", ju32(res.rejected.water))
+
+        o.put("indirect", pcg_indirect_to_json(res.indirect))
+        o.put("indirectBytesLen", ju64(res.pack_indirect_bytes().len()))
+        o.put("instanceBytesLen", ju64(res.pack_instances_bytes().len()))
+        o.put("rejected", rej.build())
+        o.put("digest", jstr(res.digest()))
+        if include_instances {
+            let cap = min_u64(res.instances.len(), 256u64)
+            let list = Vec.with_capacity<std.json.Value>(cap)
+            for i in 0u64..cap {
+                let inst = res.instances[i]
+                let ids = std.simd.u32x4.to_array(inst.ids)
+                let io = JObj.with_capacity(5u64)
+                io.push_unique("materialId", ju32(ids[3u64]))
+                io.push_unique("meshId", ju32(ids[2u64]))
+                io.push_unique("slot", ju32(ids[0u64]))
+                io.push_unique("transform", inst.to_transform().to_json())
+                io.push_unique("variation", ju32(ids[1u64]))
+                list.push(io.build())
+            }
+            o.put("instances", jlist(move list))
+        }
+    }
+    o.build()
+}
+
+priv fn pcg_hlod_cell_to_json(
+    cell: HlodCellResult,
+    tiers: [u32],
+    include_buffers: bool,
+) -> std.json.Value {
+    let want0 = for i in 0u64..tiers.len() { if tiers[i] == 0u32 { break true } } else { false }
+    let want1 = for i in 0u64..tiers.len() { if tiers[i] == 1u32 { break true } } else { false }
+    let want2 = for i in 0u64..tiers.len() { if tiers[i] == 2u32 { break true } } else { false }
+
+    let co = JObj.new()
+    let cpair = Vec.with_capacity<std.json.Value>(2u64)
+    cpair.push(ji32(cell.cell_x)); cpair.push(ji32(cell.cell_z))
+    co.put("cell", jlist(move cpair))
+    co.put("digest", jstr(cell.digest_hex))
+
+    if want0 {
+        let batches = Vec.with_capacity<std.json.Value>(cell.hlod0.batches.len())
+        for bi in 0u64..cell.hlod0.batches.len() {
+            let b = cell.hlod0.batches[bi]
+            let bo = JObj.with_capacity(6u64)
+            bo.push_unique("drawIndirect", pcg_indirect_to_json(b.draw_args))
+            bo.push_unique("instanceCount", ju32(b.instance_count))
+            bo.push_unique("materialId", ju32(b.material_id))
+            bo.push_unique("meshId", ju32(b.mesh_id))
+            bo.push_unique("totalTriangles", ju64(b.total_triangles))
+            bo.push_unique("trianglesPerInstance", ju32(b.triangles_per_instance))
+            batches.push(bo.build())
+        }
+        let h0 = JObj.with_capacity(5u64)
+        h0.push_unique("batches", jlist(move batches))
+        h0.push_unique("drawCalls", ju32(cell.hlod0.draw_calls))
+        h0.push_unique("maxDistanceM", jf32(cell.hlod0.max_distance_m))
+        h0.push_unique("totalInstances", ju32(cell.hlod0.total_instances))
+        h0.push_unique("totalSourceTriangles", ju64(cell.hlod0.total_source_triangles))
+        co.put("hlod0", h0.build())
+    }
+    if want1 {
+        let h1 = JObj.new()
+        h1.put("bounds", cell.hlod1.bounds.to_json())
+        h1.put("boundsErrorM", jf32(cell.hlod1.bounds_error_m))
+        h1.put("drawCalls", ju32(cell.hlod1.draw_calls))
+        h1.put("maxCollapseError", jf64(cell.hlod1.max_collapse_error))
+        h1.put("maxDistanceM", jf32(cell.hlod1.max_distance_m))
+        h1.put("meshDigest", jstr(cell.hlod1.mesh.digest()))
+        h1.put("minDistanceM", jf32(cell.hlod1.min_distance_m))
+        h1.put("paletteSize", ju64(cell.hlod1.palette.len()))
+        h1.put("reductionRatio", jf32(cell.hlod1.reduction_ratio))
+        h1.put("simplifiedTriangles", ju64(cell.hlod1.simplified_triangles))
+        h1.put("sourceTriangles", ju64(cell.hlod1.source_triangles))
+        h1.put("vertexCount", ju64(cell.hlod1.mesh.positions.len()))
+        if include_buffers {
+            let pos_l = Vec.with_capacity<std.json.Value>(cell.hlod1.mesh.positions.len())
+            for vi in 0u64..cell.hlod1.mesh.positions.len() { pos_l.push(jvec3(cell.hlod1.mesh.positions[vi])) }
+            h1.put("positions", jlist(move pos_l))
+            h1.put("indices", ju32_list(cell.hlod1.mesh.indices.view_of()))
+            let vc_l = Vec.with_capacity<std.json.Value>(cell.hlod1.vertex_colors.len())
+            for vi in 0u64..cell.hlod1.vertex_colors.len() { vc_l.push(jvec4(cell.hlod1.vertex_colors[vi])) }
+            h1.put("vertexColors", jlist(move vc_l))
+        }
+        co.put("hlod1", h1.build())
+    }
+    if want2 {
+        let h2 = JObj.with_capacity(11u64)
+        h2.push_unique("boundingSphere", jvec4(cell.hlod2.bounding_sphere))
+        h2.push_unique("bounds", cell.hlod2.bounds.to_json())
+        h2.push_unique("coverageRatio", jf32(cell.hlod2.coverage_ratio))
+        h2.push_unique("dominantAlbedo", jvec3(cell.hlod2.dominant_albedo))
+        h2.push_unique("dominantMetallic", jf32(cell.hlod2.dominant_metallic))
+        h2.push_unique("dominantRoughness", jf32(cell.hlod2.dominant_roughness))
+        h2.push_unique("impostorCardCount", ju64(cell.hlod2.impostor_cards.len()))
+        h2.push_unique("minDistanceM", jf32(cell.hlod2.min_distance_m))
+        h2.push_unique("octahedralGridSize", ju32(cell.hlod2.octahedral_grid_size))
+        h2.push_unique("octahedralViewCount", ju32(cell.hlod2.octahedral_view_count))
+        h2.push_unique("proxyDigest", jstr(cell.hlod2.proxy_mesh.digest()))
+        co.put("hlod2", h2.build())
+    }
+    co.build()
+}
+
+/// Builds a closed outward-wound `Mesh` and PBR `HlodMaterialSpec` from an authored `Visual`.
+@deterministic
+priv fn pcg_mesh_from_visual(v: Visual, p: PcgProject, mesh_id: u32, mat_id: u32) -> (HlodMeshAsset, HlodMaterialSpec) fails { PcgError } {
+    let rgb = pcg_parse_hex_rgb(v.color)
+    let em = pe_math.f32_max(v.emission, 0.0f32)
+    let mat = HlodMaterialSpec {
+        material_id: mat_id
+        base_color: rgb
+        roughness: pe_math.f32_clamp(v.roughness, 0.04f32, 1.0f32)
+        metallic: pe_math.f32_clamp(v.metallic, 0.0f32, 1.0f32)
+        emissive: [rgb[0u64] * em, rgb[1u64] * em, rgb[2u64] * em]
+        opacity: pe_math.f32_clamp(v.opacity, 0.0f32, 1.0f32)
+    }
+    if !v.positions.is_empty() && v.indices.len() >= 3u64 {
+        let pos = clone_vec3_list(v.positions.view_of())
+        let idxs = Vec.with_capacity<u32>(v.indices.len())
+        for i in 0u64..v.indices.len() { idxs.push(v.indices[i]) }
+        let m = Mesh { positions: move pos, indices: move idxs, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+        if (try m.build()) is .Ok(built) {
+            return (HlodMeshAsset { mesh_id, mesh: move built }, mat)
+        }
+    }
+    if v.asset is .Some(aid) {
+        if p.model_meshes.get_view(aid) is .Some(mm) && !mm.positions.is_empty() && mm.indices.len() >= 3u64 {
+            let pos = clone_vec3_list(mm.positions.view_of())
+            let idxs = Vec.with_capacity<u32>(mm.indices.len())
+            for i in 0u64..mm.indices.len() { idxs.push(mm.indices[i]) }
+            let m = Mesh { positions: move pos, indices: move idxs, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+            if (try m.build()) is .Ok(built) {
+                return (HlodMeshAsset { mesh_id, mesh: move built }, mat)
+            }
+        }
+    }
+    let sx = pe_math.f32_max(std.f32.abs(v.size[0u64] * v.scale[0u64]), 0.25f32)
+    let sy = pe_math.f32_max(std.f32.abs(v.size[1u64] * v.scale[1u64]), 0.25f32)
+    let sz = pe_math.f32_max(std.f32.abs(v.size[2u64] * v.scale[2u64]), 0.25f32)
+    if v.kind == "sphere" {
+        let r = pe_math.f32_max(pe_math.f32_max(sx, sy), sz) * 0.5f32
+        return (HlodMeshAsset { mesh_id, mesh: hlod_make_uv_sphere(r, r, 8u32, 12u32)? }, mat)
+    }
+    if v.kind == "cylinder" || v.kind == "capsule" {
+        let r = pe_math.f32_max(sx, sz) * 0.5f32
+        return (HlodMeshAsset { mesh_id, mesh: hlod_make_cylinder(r, r, sy, 12u32, 4u32)? }, mat)
+    }
+    if v.kind == "cone" {
+        let r = pe_math.f32_max(sx, sz) * 0.5f32
+        return (HlodMeshAsset { mesh_id, mesh: hlod_make_cylinder(r, r * 0.1f32, sy, 12u32, 4u32)? }, mat)
+    }
+    if v.kind == "group" && !v.parts.is_empty() {
+        return pcg_mesh_from_visual(v.parts[0u64], p, mesh_id, mat_id)?
+    }
+    (HlodMeshAsset { mesh_id, mesh: hlod_make_subdivided_box(sx, sy, sz, 3u32, 3u32, 3u32)? }, mat)
+}
+
+/// Executes 3-tier Hi-Gen partitioned generation over `project.terrain` and returns both a
+/// canonical JSON report and HLOD-ready cell inputs/assets for optional downstream HLOD baking.
+@deterministic
+pub fn pcg_run_higen_report(
+    seed: u32,
+    project: PcgProject,
+    opts: PcgHiGenOptions,
+    bounds_hint: [f32; 4],
+) -> (std.json.Value, Vec<HlodCellInput>, Vec<HlodMeshAsset>, Vec<HlodMaterialSpec>) fails { PcgError } {
+    let cfg = if !opts.tiers.is_empty() {
+        let ts = Vec.with_capacity<HiGenTierSpec>(opts.tiers.len())
+        for i in 0u64..opts.tiers.len() { ts.push(opts.tiers[i].clone_spec()) }
+        HiGenConfig { world_seed: seed, tiers: move ts }
+    } else {
+        HiGenConfig.default_open_world(seed)
+    }
+    if opts.cell_size is .Some(cs) && opts.tiers.is_empty() {
+        if !std.f32.is_finite(cs) || cs < 4.0f32 || cs > 1024.0f32 {
+            fail pcg_err("higen.cellSize must be 4–1024 m")
+        }
+        if cfg.tiers.len() >= 3u64 {
+            cfg.tiers[0u64].cell_size_m = cs * 4.0f32
+            cfg.tiers[1u64].cell_size_m = cs
+            cfg.tiers[2u64].cell_size_m = pe_math.f32_max(cs * 0.25f32, 1.0f32)
+        }
+    }
+    for i in 0u64..cfg.tiers.len() {
+        if opts.load_radius is .Some(lr) {
+            cfg.tiers[i].load_radius_cells = lr
+            if cfg.tiers[i].evict_radius_cells < lr { cfg.tiers[i].evict_radius_cells = lr + 1i32 }
+        }
+        if opts.evict_radius is .Some(er) {
+            cfg.tiers[i].evict_radius_cells = max_i32(er, cfg.tiers[i].load_radius_cells)
+        }
+        let side = (cfg.tiers[i].load_radius_cells * 2i32 + 1i32).to_u32()
+        let need = side * side
+        if cfg.tiers[i].cache_capacity < need { cfg.tiers[i].cache_capacity = need * 2u32 }
+        if opts.grid_dim is .Some(gd) { cfg.tiers[i].grid_dim = max_u64(gd.to_u64(), 1u64).to_u32() }
+        if opts.density is .Some(dn) { cfg.tiers[i].density = pe_math.f32_clamp(dn, 0.0f32, 1.0f32) }
+        if opts.max_slope_degrees is .Some(ms) { cfg.tiers[i].max_slope_degrees = .Some(ms) }
+        if opts.max_water_depth is .Some(mw) { cfg.tiers[i].max_water_depth = .Some(mw) }
+        if opts.align_normal is .Some(an) { cfg.tiers[i].align_normal = an }
+        if opts.exclusion_radius is .Some(exr) && i + 1u64 < cfg.tiers.len() {
+            cfg.tiers[i].exclusion_radius_m = pe_math.f32_max(exr, 0.0f32)
+        }
+        cfg.tiers[i].water_y = project.water_y
+    }
+
+    let fx = match opts.focus {
+        .Some(f) => f[0u64]
+        .None => 0.5f32 * (bounds_hint[0u64] + bounds_hint[2u64])
+    }
+    let fz = match opts.focus {
+        .Some(f) => f[1u64]
+        .None => 0.5f32 * (bounds_hint[1u64] + bounds_hint[3u64])
+    }
+
+    let streamer = HiGenStreamer.new(move cfg)?
+    let step = streamer.update_focus(fx, fz, project.terrain)?
+    let digest = streamer.focus_window_digest(fx, fz)
+
+    let tiers_j = Vec.with_capacity<std.json.Value>(step.tiers.len())
+    let hlod_cells = Vec.new<HlodCellInput>()
+    let hlod_assets = Vec.new<HlodMeshAsset>()
+    let hlod_mats = Vec.new<HlodMaterialSpec>()
+
+    for ti in 0u64..step.tiers.len() {
+        let tm = step.tiers[ti]
+        let spec = streamer.config.tiers[ti]
+        let to = JObj.with_capacity(11u64)
+        to.push_unique("cellSize", jf32(spec.cell_size_m))
+        to.push_unique("evicted", ju32(tm.evicted))
+        let fc = Vec.with_capacity<std.json.Value>(2u64)
+        fc.push(ji32(tm.focus_cx)); fc.push(ji32(tm.focus_cz))
+        to.push_unique("focusCell", jlist(move fc))
+        to.push_unique("loaded", ju32(tm.loaded))
+        to.push_unique("materialId", ju32(spec.material_id))
+        to.push_unique("meshId", ju32(spec.mesh_id))
+        to.push_unique("name", jstr(spec.name))
+        to.push_unique("residentCells", ju32(tm.resident_cells))
+        to.push_unique("residentInstances", ju64(tm.resident_instances))
+        to.push_unique("reused", ju32(tm.reused))
+        to.push_unique("tier", ju32(tm.tier))
+        tiers_j.push(to.build())
+
+        // Register default procedural proxy asset/material for each Hi-Gen tier
+        let rad = if ti == 0u64 { 3.5f32 } else if ti == 1u64 { 1.6f32 } else { 0.6f32 }
+        hlod_assets.push(HlodMeshAsset { mesh_id: spec.mesh_id, mesh: hlod_make_uv_sphere(rad, rad, 6u32, 10u32)? })
+        let col: [f32; 3] = if ti == 0u64 { [0.46f32, 0.42f32, 0.36f32] }
+            else if ti == 1u64 { [0.22f32, 0.48f32, 0.24f32] }
+            else { [0.34f32, 0.56f32, 0.26f32] }
+        hlod_mats.push(HlodMaterialSpec {
+            material_id: spec.material_id, base_color: col, roughness: 0.78f32,
+            metallic: 0.0f32, emissive: [0.0f32; 3], opacity: 1.0f32,
+        })
+
+        // Collect focus cell from mid/macro tier for optional downstream HLOD baking
+        if ti == min_u64(1u64, step.tiers.len() - 1u64) {
+            if streamer.caches[ti].get_cloned(tm.focus_cx, tm.focus_cz) is .Some(c) && !c.eval.instances.is_empty() {
+                hlod_cells.push(hlod_input_from_higen_cell(c, -64.0f32, 128.0f32))
+            }
+        }
+    }
+
+    let rep = JObj.with_capacity(9u64)
+    rep.push_unique("enabled", jbool(true))
+    rep.push_unique("focus", jvec2([fx, fz]))
+    rep.push_unique("tiers", jlist(move tiers_j))
+    rep.push_unique("totalEvicted", ju32(step.total_evicted))
+    rep.push_unique("totalLoaded", ju32(step.total_loaded))
+    rep.push_unique("totalResidentCells", ju32(step.total_resident_cells))
+    rep.push_unique("totalResidentInstances", ju64(step.total_resident_instances))
+    rep.push_unique("totalReused", ju32(step.total_reused))
+    rep.push_unique("windowDigest", jstr(digest))
+    (rep.build(), move hlod_cells, move hlod_assets, move hlod_mats)
+}
+
+/// Compiles & optionally CPU-evaluates a `GpuPcgPlan` (`DrawIndexedIndirect` + WGSL bindings)
+/// derived from a `PcgGraph`'s sample/filter/transform settings + `PcgGpuPlanOptions`.
+@deterministic
+pub fn pcg_run_gpu_plan_report(
+    graph: PcgGraph,
+    project: PcgProject,
+    opts: PcgGpuPlanOptions,
+    bounds_hint: [f32; 4],
+) -> std.json.Value fails { PcgError } {
+    let bounds = opts.bounds ?? bounds_hint
+    if !(bounds[0u64] < bounds[2u64] && bounds[1u64] < bounds[3u64]) {
+        bounds = [-32.0f32, -32.0f32, 32.0f32, 32.0f32]
+    }
+    let align_normal = false
+    let max_slope: Option<f32> = .None
+    let min_slope: Option<f32> = .None
+    let height_range: Option<[f32; 2]> = .None
+    let max_water: Option<f32> = .None
+    let density: f32 = 1.0f32
+    let yaw: [f32; 2] = [0.0f32, 360.0f32]
+    let scale_range: [f32; 2] = [1.0f32, 1.0f32]
+    let count_hint: u64 = 256u64
+    let max_inst_hint: Option<u32> = .None
+
+    for ni in 0u64..graph.nodes.len() {
+        match graph.nodes[ni] {
+            .Sample { bounds: sb, count, spacing, align_normal: an, .. } => {
+                if opts.bounds is .None {
+                    if sb is .Some(b) { bounds = b }
+                }
+                if count is .Some(c) { count_hint = max_u64(c, 1u64) }
+                else if spacing is .Some(sp) && sp > 0.1f32 {
+                    let nx_e = ((bounds[2u64] - bounds[0u64]) / sp).to_u64() + 1u64
+                    let nz_e = ((bounds[3u64] - bounds[1u64]) / sp).to_u64() + 1u64
+                    count_hint = min_u64(max_u64(nx_e * nz_e, 1u64), 65_536u64)
+                }
+                if an { align_normal = true }
+            }
+            .Filter { max_slope_degrees, min_slope_degrees, height_range: hr, max_water_depth, density: dn, .. } => {
+                if max_slope_degrees is .Some(v) { max_slope = .Some(v) }
+                if min_slope_degrees is .Some(v) { min_slope = .Some(v) }
+                if hr is .Some(v) { height_range = .Some(v) }
+                if max_water_depth is .Some(v) { max_water = .Some(v) }
+                if dn is .Some(v) { density = v }
+            }
+            .Transform { yaw_degrees, scale, align_normal: an, .. } => {
+                if yaw_degrees is .Some(y) { yaw = y }
+                if scale is .Some(s) { scale_range = s }
+                if an { align_normal = true }
+            }
+            .SpawnPrefab { max_instances, .. } => {
+                if max_instances is .Some(mi) { max_inst_hint = .Some(mi.to_u32()) }
+            }
+            _ => {}
+        }
+    }
+
+    let side_est = max_u64(min_u64(std.f64.ceil(std.f64.sqrt(count_hint.to_f64())).to_u64(), 512u64), 4u64).to_u32()
+    let gx = opts.grid_nx ?? side_est
+    let gz = opts.grid_nz ?? side_est
+
+    let g = GpuPcgGraph.default(graph.seed, bounds, gx, gz)
+    if opts.jitter is .Some(j) { g.jitter_fraction = j }
+    g.align_normal = opts.align_normal ?? align_normal
+    g.height_range = if opts.height_range is .Some(v) { .Some(v) } else { height_range }
+    g.min_slope_degrees = if opts.min_slope_degrees is .Some(v) { .Some(v) } else { min_slope }
+    g.max_slope_degrees = if opts.max_slope_degrees is .Some(v) { .Some(v) } else { max_slope }
+    g.water_y = project.water_y
+    g.max_water_depth = if opts.max_water_depth is .Some(v) { .Some(v) } else { max_water }
+    g.density = opts.density ?? density
+    g.yaw_degrees = opts.yaw_degrees ?? yaw
+    if opts.max_tilt_degrees is .Some(mt) { g.max_tilt_degrees = mt }
+    g.scale_range = opts.scale_range ?? scale_range
+    if opts.y_offset is .Some(yo) { g.y_offset = yo }
+    if opts.max_instances is .Some(mi) { g.max_instances = mi }
+    else if max_inst_hint is .Some(mi) { g.max_instances = mi }
+    g.mesh_id = opts.mesh_id
+    g.material_id = opts.material_id
+    g.mesh_index_count = opts.mesh_index_count
+    g.first_index = opts.first_index
+
+    let hf = bake_terrain_heightfield(project.terrain, bounds, opts.heightfield_res, opts.heightfield_res)?
+    let plan = g.compile(.Some(hf), .None, [])?
+    let eval_opt: Option<GpuPcgEvalResult> = if opts.evaluate_cpu {
+        .Some(evaluate_gpu_pcg_cpu_parallel(plan))
+    } else {
+        .None
+    }
+    pcg_gpu_plan_to_json(plan, eval_opt, opts.include_instances)
+}
+
+/// Partitions PCG spawns (or Hi-Gen cells) into `opts.cell_size` XZ cells and bakes 3-tier
+/// QEM HLODs (`HLOD0` instanced + `HLOD1` QEM proxy + `HLOD2` far impostor) in parallel via `SimPool`.
+@deterministic
+pub fn pcg_run_hlod_report(
+    project: PcgProject,
+    spawns: [PcgSpawn],
+    higen_cells: [HlodCellInput],
+    higen_assets: [HlodMeshAsset],
+    higen_mats: [HlodMaterialSpec],
+    opts: PcgHlodOptions,
+) -> std.json.Value fails { PcgError } {
+    let assets = Vec.new<HlodMeshAsset>()
+    let mats = Vec.new<HlodMaterialSpec>()
+    let cells = Vec.new<HlodCellInput>()
+
+    if !spawns.is_empty() {
+        let prefab_mesh_id = pe_codec.SortedMap.new<u32>()
+        let next_id: u32 = 1u32
+        // Deterministic spatial bucketing by (cz, cx)
+        let cell_keys = Vec.new<str>()
+        let cell_coords = Vec.new<[i32; 2]>()
+        let cell_insts = Vec.new<Vec<HlodSourceInstance>>()
+        let cell_map = pe_codec.SortedMap.new<u64>()
+
+        for si in 0u64..spawns.len() {
+            let sp = spawns[si]
+            let mid: u32 = match prefab_mesh_id.get_cloned(sp.prefab) {
+                .Some(existing) => existing
+                .None => {
+                    let assigned = next_id
+                    next_id += 1u32
+                    let vis = match project.prefabs.get_view(sp.prefab) {
+                        .Some(comps) => match comps.visual {
+                            .Some(v) => v.clone_visual()
+                            .None => Visual.default()
+                        }
+                        .None => Visual.default()
+                    }
+                    let (asset, mat) = pcg_mesh_from_visual(vis, project, assigned, assigned)?
+                    assets.push(move asset)
+                    mats.push(mat)
+                    let _ = prefab_mesh_id.insert(sp.prefab.clone(), assigned)
+                    assigned
+                }
+            }
+            let pos = sp.transform.translation
+            let cc = higen_world_to_cell(pos[0u64], pos[2u64], opts.cell_size)
+            let cx = cc[0u64]; let cz = cc[1u64]
+            let ckey = "${cz}:${cx}"
+            let cidx: u64 = match cell_map.get_cloned(ckey) {
+                .Some(idx) => idx
+                .None => {
+                    let ni = cell_insts.len()
+                    let _ = cell_map.insert(ckey.clone(), ni)
+                    cell_keys.push(move ckey)
+                    cell_coords.push([cx, cz])
+                    cell_insts.push(Vec.new<HlodSourceInstance>())
+                    ni
+                }
+            }
+            cell_insts[cidx].push(HlodSourceInstance {
+                mesh_id: mid, material_id: mid, transform: sp.transform,
+            })
+        }
+
+        // Emit cells in deterministic ascending (cz, cx) order
+        let n_cells = cell_coords.len()
+        let order = Vec.with_capacity<u64>(n_cells)
+        for i in 0u64..n_cells { order.push(i) }
+        for a in 1u64..n_cells {
+            let cur = order[a]
+            let cur_c = cell_coords[cur]
+            let j = a
+            while j > 0u64 {
+                let prev = order[j - 1u64]
+                let prev_c = cell_coords[prev]
+                if prev_c[1u64] > cur_c[1u64] || (prev_c[1u64] == cur_c[1u64] && prev_c[0u64] > cur_c[0u64]) {
+                    order[j] = prev
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            order[j] = cur
+        }
+        let inst_slots = Vec.with_capacity<Option<Vec<HlodSourceInstance>>>(n_cells)
+        for v in move cell_insts { inst_slots.push(.Some(move v)) }
+        for oi in 0u64..n_cells {
+            let idx = order[oi]
+            let cx = cell_coords[idx][0u64]
+            let cz = cell_coords[idx][1u64]
+            let cb = higen_cell_bounds(cx, cz, opts.cell_size)
+            if inst_slots[idx].take() is .Some(list) {
+                cells.push(HlodCellInput {
+                    cell_x: cx, cell_z: cz,
+                    cell_bounds: Bounds { min: [cb[0u64], -64.0f32, cb[1u64]], max: [cb[2u64], 128.0f32, cb[3u64]] },
+                    instances: move list,
+                })
+            }
+        }
+    } else if !higen_cells.is_empty() {
+        for i in 0u64..higen_assets.len() { assets.push(higen_assets[i].clone_asset()) }
+        for i in 0u64..higen_mats.len() { mats.push(higen_mats[i]) }
+        for i in 0u64..higen_cells.len() {
+            let hc = higen_cells[i]
+            let list = Vec.with_capacity<HlodSourceInstance>(hc.instances.len())
+            for k in 0u64..hc.instances.len() { list.push(hc.instances[k]) }
+            cells.push(HlodCellInput {
+                cell_x: hc.cell_x, cell_z: hc.cell_z, cell_bounds: hc.cell_bounds, instances: move list,
+            })
+        }
+    }
+
+    let baked = bake_world_hlod_parallel(cells.view_of(), assets.view_of(), mats.view_of(), opts.config)
+    let cells_j = Vec.new<std.json.Value>()
+    let tot_src_tris: u64 = 0u64
+    let tot_h1_tris: u64 = 0u64
+    let tot_h0_draws: u32 = 0u32
+    let tot_h1_draws: u32 = 0u32
+
+    for i in 0u64..baked.len() {
+        if baked[i] is .Some(res) {
+            tot_src_tris += res.hlod1.source_triangles
+            tot_h1_tris += res.hlod1.simplified_triangles
+            tot_h0_draws += res.hlod0.draw_calls
+            tot_h1_draws += res.hlod1.draw_calls
+            cells_j.push(pcg_hlod_cell_to_json(res, opts.tiers.view_of(), opts.include_buffers))
+        }
+    }
+    let avg_red = if tot_src_tris > 0u64 {
+        1.0f32 - (tot_h1_tris.to_f64() / tot_src_tris.to_f64()).to_f32()
+    } else {
+        0.0f32
+    }
+
+    let out = JObj.with_capacity(10u64)
+    out.push_unique("averageReductionRatio", jf32(avg_red))
+    out.push_unique("cellCount", ju64(cells_j.len()))
+    out.push_unique("cellSize", jf32(opts.cell_size))
+    out.push_unique("cells", jlist(move cells_j))
+    out.push_unique("enabled", jbool(true))
+    out.push_unique("hlod0DrawCalls", ju32(tot_h0_draws))
+    out.push_unique("hlod1DrawCalls", ju32(tot_h1_draws))
+    out.push_unique("tiers", ju32_list(opts.tiers.view_of()))
+    out.push_unique("totalHlod1Triangles", ju64(tot_h1_tris))
+    out.push_unique("totalSourceTriangles", ju64(tot_src_tris))
+    out.build()
+}
+
+/// Compiles & CPU-evaluates a `GpuPcgPlan` directly from a `geometry.scatter` request.
+@deterministic
+pub fn pcg_scatter_gpu_plan_report(
+    project: PcgProject,
+    sc: Scatter,
+    opts: PcgGpuPlanOptions,
+) -> std.json.Value fails { PcgError } {
+    let bounds: [f32; 4] = match opts.bounds {
+        .Some(b) => b
+        .None => if sc.bounds[0u64] < sc.bounds[2u64] && sc.bounds[1u64] < sc.bounds[3u64] {
+            sc.bounds
+        } else if !sc.regions.is_empty() {
+            bounds_of_regions(sc.regions.view_of())?
+        } else {
+            [-32.0f32, -32.0f32, 32.0f32, 32.0f32]
+        }
+    }
+    let side_est = max_u64(min_u64(std.f64.ceil(std.f64.sqrt(max_u64(sc.count, 1u64).to_f64())).to_u64(), 512u64), 4u64).to_u32()
+    let gx = opts.grid_nx ?? side_est
+    let gz = opts.grid_nz ?? side_est
+    let g = GpuPcgGraph.default(sc.state.seed, bounds, gx, gz)
+    if opts.jitter is .Some(j) { g.jitter_fraction = j }
+    g.align_normal = opts.align_normal ?? sc.align_normal
+    g.height_range = if opts.height_range is .Some(v) { .Some(v) } else { sc.height_range }
+    g.min_slope_degrees = opts.min_slope_degrees
+    g.max_slope_degrees = if opts.max_slope_degrees is .Some(v) { .Some(v) } else { sc.max_slope_degrees }
+    g.water_y = project.water_y
+    g.max_water_depth = if opts.max_water_depth is .Some(v) { .Some(v) } else { sc.max_water_depth }
+    if opts.density is .Some(dn) { g.density = dn }
+    g.yaw_degrees = opts.yaw_degrees ?? sc.yaw_degrees
+    if opts.max_tilt_degrees is .Some(mt) { g.max_tilt_degrees = mt }
+    g.scale_range = opts.scale_range ?? sc.scale
+    g.y_offset = opts.y_offset ?? sc.offset
+    if opts.max_instances is .Some(mi) { g.max_instances = mi }
+    g.mesh_id = opts.mesh_id
+    g.material_id = opts.material_id
+    g.mesh_index_count = opts.mesh_index_count
+    g.first_index = opts.first_index
+
+    let hf = bake_terrain_heightfield(project.terrain, bounds, opts.heightfield_res, opts.heightfield_res)?
+    let plan = g.compile(.Some(hf), .None, [])?
+    let eval_opt: Option<GpuPcgEvalResult> = if opts.evaluate_cpu {
+        .Some(evaluate_gpu_pcg_cpu_parallel(plan))
+    } else {
+        .None
+    }
+    pcg_gpu_plan_to_json(plan, eval_opt, opts.include_instances)
+}
+
+/// Runs 3-tier Hi-Gen focus generation from a `geometry.scatter` item's seed and bounds.
+@deterministic
+pub fn pcg_scatter_higen_report(
+    project: PcgProject,
+    sc: Scatter,
+    opts: PcgHiGenOptions,
+) -> std.json.Value fails { PcgError } {
+    let bounds: [f32; 4] = if sc.bounds[0u64] < sc.bounds[2u64] && sc.bounds[1u64] < sc.bounds[3u64] {
+        sc.bounds
+    } else if !sc.regions.is_empty() {
+        bounds_of_regions(sc.regions.view_of())?
+    } else {
+        [-32.0f32, -32.0f32, 32.0f32, 32.0f32]
+    }
+    let (rep, _, _, _) = pcg_run_higen_report(sc.state.seed, project, opts, bounds)?
+    rep
+}
+
+/// Runs 3-tier QEM HLOD baking directly on a `geometry.mesh` `Mesh` product.
+@deterministic
+pub fn pcg_mesh_hlod_report(
+    mesh: Mesh,
+    opts: PcgHlodOptions,
+    raw_hlod_val: std.json.Value,
+) -> std.json.Value fails { PcgError } {
+    let assets = Vec.with_capacity<HlodMeshAsset>(1u64)
+    assets.push(HlodMeshAsset { mesh_id: 1u32, mesh: mesh.clone_mesh() })
+    let mats = Vec.with_capacity<HlodMaterialSpec>(1u64)
+    mats.push(HlodMaterialSpec.default(1u32))
+
+    let insts = Vec.new<HlodSourceInstance>()
+    if jget(raw_hlod_val, "instances") is .Some(.List { items }) && items.len() > 0u64 {
+        for i in 0u64..items.len() {
+            let tr = Transform.from_json(items[i])?
+            insts.push(HlodSourceInstance { mesh_id: 1u32, material_id: 1u32, transform: tr })
+        }
+    } else {
+        insts.push(HlodSourceInstance { mesh_id: 1u32, material_id: 1u32, transform: Transform.default() })
+    }
+    let info = mesh.info()?
+    let cell_in = HlodCellInput {
+        cell_x: 0i32, cell_z: 0i32, cell_bounds: info.bounds, instances: move insts,
+    }
+    let res = bake_cell_hlod(cell_in, assets.view_of(), mats.view_of(), opts.config)?
+    let out = pcg_hlod_cell_to_json(res, opts.tiers.view_of(), opts.include_buffers)
+    out = jset(out, "enabled", jbool(true))
+    out = jset(out, "cellSize", jf32(opts.cell_size))
+    out = jset(out, "tiers", ju32_list(opts.tiers.view_of()))
     out
 }

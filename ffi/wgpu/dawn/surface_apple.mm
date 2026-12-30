@@ -1,9 +1,13 @@
 #include "device.hpp"
 #include <dawn/native/MetalBackend.h>
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
-#include <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAEDRMetadata.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -27,20 +31,392 @@ std::vector<BackendType> preferredBackends(U mask, U software, std::string &erro
     return {BackendType::Metal};
 }
 
+namespace {
+
+struct AppleSurfaceState {
+    void *layerPtr = nullptr; // non-owning CAMetalLayer* owned by the host window
+    U space = 0;              // 0 = sRGB SDR, 1 = Extended Linear Display-P3 / scRGB EDR, 2 = HDR10 Rec.2020 PQ ST.2084
+    float minNits = 0.001f;
+    float maxNits = 1000.0f;
+    float maxCll = 1000.0f;
+    float maxFall = 400.0f;
+    float paperWhiteNits = 203.0f;
+};
+
+std::mutex &appleSurfaceRegistryLock() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<WGPUSurface, AppleSurfaceState> &appleSurfaceRegistry() {
+    static std::unordered_map<WGPUSurface, AppleSurfaceState> map;
+    return map;
+}
+
+void writeBE16(uint8_t *dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    dst[1] = static_cast<uint8_t>(v & 0xffu);
+}
+
+void writeBE32(uint8_t *dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 24u) & 0xffu);
+    dst[1] = static_cast<uint8_t>((v >> 16u) & 0xffu);
+    dst[2] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    dst[3] = static_cast<uint8_t>(v & 0xffu);
+}
+
+// ISO/IEC 23008-2 D.2.28 Mastering Display Colour Volume SEI message (24 bytes big-endian).
+// Primaries are ordered G, B, R in 0.00002 chromaticity units (xy * 50000);
+// mastering luminances are in 0.0001 cd/m^2 units (nits * 10000).
+NSData *buildAppleHdr10DisplayInfo(U space, float minNits, float maxNits) {
+    uint8_t mdcv[24]{};
+    if (space == 1u) {
+        // Display-P3 D65 primaries (G, B, R)
+        writeBE16(mdcv + 0, 13250u);  // Gx = 0.265
+        writeBE16(mdcv + 2, 34500u);  // Gy = 0.690
+        writeBE16(mdcv + 4, 7500u);   // Bx = 0.150
+        writeBE16(mdcv + 6, 3000u);   // By = 0.060
+        writeBE16(mdcv + 8, 34000u);  // Rx = 0.680
+        writeBE16(mdcv + 10, 16000u); // Ry = 0.320
+    } else {
+        // ITU-R BT.2020 D65 primaries (G, B, R)
+        writeBE16(mdcv + 0, 8500u);   // Gx = 0.170
+        writeBE16(mdcv + 2, 39850u);  // Gy = 0.797
+        writeBE16(mdcv + 4, 6550u);   // Bx = 0.131
+        writeBE16(mdcv + 6, 2300u);   // By = 0.046
+        writeBE16(mdcv + 8, 35400u);  // Rx = 0.708
+        writeBE16(mdcv + 10, 14600u); // Ry = 0.292
+    }
+    // CIE D65 white point (0.3127, 0.3290)
+    writeBE16(mdcv + 12, 15635u);
+    writeBE16(mdcv + 14, 16450u);
+    const float clampedMax = std::clamp(std::isfinite(maxNits) ? maxNits : 1000.0f, 100.0f, 10000.0f);
+    const float clampedMin = std::clamp(std::isfinite(minNits) ? minNits : 0.001f, 0.0001f, 5.0f);
+    writeBE32(mdcv + 16, static_cast<uint32_t>(std::lround(double(clampedMax) * 10000.0)));
+    writeBE32(mdcv + 20, static_cast<uint32_t>(std::lround(double(clampedMin) * 10000.0)));
+    return [NSData dataWithBytes:mdcv length:sizeof(mdcv)];
+}
+
+// ISO/IEC 23008-2 D.2.35 Content Light Level Information SEI message (4 bytes big-endian).
+NSData *buildAppleHdr10ContentInfo(float maxCll, float maxFall) {
+    uint8_t clli[4]{};
+    const float clampedCll = std::clamp(std::isfinite(maxCll) ? maxCll : 1000.0f, 100.0f, 10000.0f);
+    const float clampedFall = std::clamp(std::isfinite(maxFall) ? maxFall : 400.0f, 50.0f, clampedCll);
+    writeBE16(clli + 0, static_cast<uint16_t>(std::lround(clampedCll)));
+    writeBE16(clli + 2, static_cast<uint16_t>(std::lround(clampedFall)));
+    return [NSData dataWithBytes:clli length:sizeof(clli)];
+}
+
+NSScreen *resolveScreenForLayer(CAMetalLayer *layer) {
+    if (layer && [NSThread isMainThread]) {
+        id delegate = layer.delegate;
+        if (delegate && [delegate isKindOfClass:[NSView class]]) {
+            NSView *view = static_cast<NSView *>(delegate);
+            if (view.window && view.window.screen)
+                return view.window.screen;
+        }
+    }
+    NSScreen *mainScreen = [NSScreen mainScreen];
+    if (mainScreen)
+        return mainScreen;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    return screens.count > 0 ? screens.firstObject : nil;
+}
+
+void applyAppleLayerHdrState(CAMetalLayer *layer, const AppleSurfaceState &st, U requestedFmt) {
+    if (!layer)
+        return;
+    if (st.space == 0u) {
+        // Space 0: SDR sRGB
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs) {
+            layer.colorspace = cs;
+            CGColorSpaceRelease(cs);
+        }
+        layer.wantsExtendedDynamicRangeContent = NO;
+        layer.EDRMetadata = nil;
+        return;
+    }
+
+    if (st.space == 1u) {
+        // Space 1: Extended Linear Display-P3 / scRGB EDR
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        if (cs) {
+            layer.colorspace = cs;
+            CGColorSpaceRelease(cs);
+        }
+        layer.wantsExtendedDynamicRangeContent = YES;
+        // Honour 10-bit XR if explicitly requested without a Dawn RGBA16Float override,
+        // otherwise keep MTLPixelFormatRGBA16Float for linear extended-range FP16 output.
+        if (requestedFmt == 26u && layer.pixelFormat != MTLPixelFormatRGBA16Float) {
+            layer.pixelFormat = MTLPixelFormatBGRA10_XR;
+        } else if (layer.pixelFormat != MTLPixelFormatRGBA16Float &&
+                   layer.pixelFormat != MTLPixelFormatBGRA10_XR) {
+            layer.pixelFormat = MTLPixelFormatRGBA16Float;
+        }
+        if ([CAEDRMetadata isAvailable]) {
+            NSData *mdcv = buildAppleHdr10DisplayInfo(1u, st.minNits, st.maxNits);
+            NSData *clli = buildAppleHdr10ContentInfo(st.maxCll, st.maxFall);
+            const float scale =
+                (std::isfinite(st.paperWhiteNits) && st.paperWhiteNits >= 80.0f) ? st.paperWhiteNits : 100.0f;
+            layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:mdcv
+                                                                contentInfo:clli
+                                                         opticalOutputScale:scale];
+        } else {
+            layer.EDRMetadata = nil;
+        }
+        return;
+    }
+
+    // Space 2: HDR10 Rec.2020 PQ ST.2084
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+    if (cs) {
+        layer.colorspace = cs;
+        CGColorSpaceRelease(cs);
+    }
+    layer.wantsExtendedDynamicRangeContent = YES;
+    if (requestedFmt == 8u) {
+        layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    } else if (layer.pixelFormat != MTLPixelFormatRGB10A2Unorm &&
+               layer.pixelFormat != MTLPixelFormatRGBA16Float) {
+        layer.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+    }
+    if ([CAEDRMetadata isAvailable]) {
+        NSData *mdcv = buildAppleHdr10DisplayInfo(2u, st.minNits, st.maxNits);
+        NSData *clli = buildAppleHdr10ContentInfo(st.maxCll, st.maxFall);
+        // ST.2084 PQ normalized [0..1] encodes 0..10,000 cd/m^2 optical output.
+        layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:mdcv
+                                                            contentInfo:clli
+                                                     opticalOutputScale:10000.0f];
+    } else {
+        layer.EDRMetadata = nil;
+    }
+}
+
+} // namespace
+
 Surface createSurface(const Instance &instance, U kind, Q handleA, Q, std::string &error) {
     @autoreleasepool {
         if (kind != 1 || !handleA) {
             error = "Expected a CAMetalLayer";
             return nullptr;
         }
+        void *layerPtr = reinterpret_cast<void *>(uintptr_t(handleA));
         SurfaceSourceMetalLayer source{};
-        source.layer = reinterpret_cast<void *>(uintptr_t(handleA));
+        source.layer = layerPtr;
         SurfaceDescriptor d{};
         d.nextInChain = &source;
         auto surface = instance.CreateSurface(&d);
-        if (!surface)
+        if (!surface) {
             error = "Metal surface creation failed";
+            return nullptr;
+        }
+        Lock g(appleSurfaceRegistryLock());
+        AppleSurfaceState st{};
+        st.layerPtr = layerPtr;
+        appleSurfaceRegistry()[surface.Get()] = st;
         return surface;
+    }
+}
+
+int querySurfaceHdr(const Context &c, SurfaceHdr *out) {
+    @autoreleasepool {
+        if (!out)
+            return -1;
+        *out = {};
+        bool supportsRgba16f = false;
+        bool supportsRgb10a2 = false;
+        CAMetalLayer *layer = nil;
+        if (c.surface) {
+            SurfaceCapabilities caps{};
+            if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success)
+                return -2;
+            for (size_t i = 0; i < caps.presentModeCount; ++i) {
+                auto m = caps.presentModes[i];
+                out->present |= m == PresentMode::Fifo        ? 1u
+                                : m == PresentMode::Immediate ? 2u
+                                : m == PresentMode::Mailbox   ? 4u
+                                                              : 8u;
+            }
+            for (size_t i = 0; i < caps.formatCount; ++i) {
+                if (caps.formats[i] == TextureFormat::RGBA16Float)
+                    supportsRgba16f = true;
+                if (caps.formats[i] == TextureFormat::RGB10A2Unorm)
+                    supportsRgb10a2 = true;
+            }
+            Lock g(appleSurfaceRegistryLock());
+            auto it = appleSurfaceRegistry().find(c.surface.Get());
+            if (it != appleSurfaceRegistry().end() && it->second.layerPtr)
+                layer = (__bridge CAMetalLayer *)it->second.layerPtr;
+        } else {
+            out->present = 1u;
+            supportsRgba16f = true;
+            supportsRgb10a2 = true;
+        }
+
+        // Bit 0: Extended sRGB / Display-P3 EDR; Bit 1: Extended Linear Display-P3 / scRGB;
+        // Bit 2: HDR10 Rec.2020 PQ ST.2084 (kCGColorSpaceITUR_2100_PQ + CAEDRMetadata).
+        if (supportsRgba16f)
+            out->extended |= 1u | 2u;
+        if ((supportsRgb10a2 || supportsRgba16f) && [CAEDRMetadata isAvailable])
+            out->extended |= 4u;
+
+        NSScreen *screen = resolveScreenForLayer(layer);
+        if (!screen) {
+            out->coarse = 0u;
+            return 0;
+        }
+
+        const double curEdr = std::max(1.0, double(screen.maximumExtendedDynamicRangeColorComponentValue));
+        const double potEdr = std::max(1.0, double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue));
+        const double refEdr = std::max(0.0, double(screen.maximumReferenceExtendedDynamicRangeColorComponentValue));
+        const bool isHdr = (potEdr > 1.001) || (curEdr > 1.001) || (refEdr > 1.001);
+
+        out->coarse = isHdr ? 2u : 1u;
+        out->potential = static_cast<float>(potEdr);
+        out->current = static_cast<float>(curEdr);
+
+        // On Apple XDR Reference Modes (refEdr > 0), EDR 1.0 maps to 100 cd/m^2 diffuse white
+        // (e.g., 10.0 = 1000 nits sustained, 16.0 = 1600 nits peak). On standard EDR displays,
+        // ITU-R BT.2408 paper white is 203 cd/m^2 unless potential headroom already implies 100-nit reference.
+        const float paperWhite = (!isHdr) ? 100.0f : (refEdr > 0.0 || potEdr >= 10.0) ? 100.0f : 203.0f;
+        const double effectiveHeadroom =
+            (curEdr > 1.001) ? curEdr : (refEdr > 1.001 ? refEdr : std::max(potEdr, 1.0));
+        const double peakFactor = std::max({potEdr, curEdr, refEdr, 1.0});
+
+        out->white = paperWhite;
+        out->headroom = static_cast<float>(std::clamp(effectiveHeadroom, 1.0, 64.0));
+        out->peak = static_cast<float>(std::clamp(double(paperWhite) * peakFactor, double(paperWhite), 10000.0));
+        return 0;
+    }
+}
+
+int configureSurface(Context &c, const SurfaceCfg &cfg, std::string &error) {
+    @autoreleasepool {
+        std::lock_guard guard(c.lock);
+        if (!cfg.width || !cfg.height || cfg.width > c.limits.maxTextureDimension2D ||
+            cfg.height > c.limits.maxTextureDimension2D) {
+            error = "surface dimensions exceed GPU capabilities";
+            return c.fail(error);
+        }
+
+        TextureFormat requested = pe::format(cfg.format, c.format);
+        if (cfg.space == 1u && requested != TextureFormat::RGBA16Float)
+            requested = TextureFormat::RGBA16Float;
+        else if (cfg.space == 2u && requested != TextureFormat::RGB10A2Unorm &&
+                 requested != TextureFormat::RGBA16Float)
+            requested = TextureFormat::RGB10A2Unorm;
+        if (requested == TextureFormat::Undefined) {
+            error = "unsupported surface format";
+            return c.fail(error);
+        }
+
+        c.width = cfg.width;
+        c.height = cfg.height;
+        c.image = nullptr;
+        c.window = nullptr;
+        auto usage = TextureUsage(cfg.usage) | TextureUsage::RenderAttachment;
+        TextureFormat selected = requested;
+
+        if (!c.surface) {
+            TextureDescriptor d{};
+            d.label = "Headless screen";
+            d.format = selected;
+            d.size = {c.width, c.height, 1};
+            d.usage = usage | TextureUsage::CopySrc | TextureUsage::TextureBinding;
+            c.image = c.device.CreateTexture(&d);
+            if (c.image)
+                c.window = c.image.CreateView();
+            c.configured = bool(c.window);
+        } else {
+            SurfaceCapabilities caps{};
+            if (c.surface.GetCapabilities(c.adapter, &caps) != Status::Success || !caps.formatCount) {
+                error = "surface capabilities unavailable";
+                return c.fail(error);
+            }
+            auto hasFmt = [&](TextureFormat fmt) {
+                return std::find(caps.formats, caps.formats + caps.formatCount, fmt) !=
+                       caps.formats + caps.formatCount;
+            };
+            if (!hasFmt(selected)) {
+                if (cfg.space == 2u && hasFmt(TextureFormat::RGBA16Float))
+                    selected = TextureFormat::RGBA16Float;
+                else if (cfg.space == 1u && hasFmt(TextureFormat::RGBA16Float))
+                    selected = TextureFormat::RGBA16Float;
+                else
+                    selected = caps.formats[0];
+            }
+
+            SurfaceConfiguration sc{};
+            sc.width = c.width;
+            sc.height = c.height;
+            sc.device = c.device;
+            sc.format = selected;
+            sc.usage = usage | (caps.usages & TextureUsage::CopySrc);
+            auto mode = cfg.present == 1u   ? PresentMode::Immediate
+                        : cfg.present == 2u ? PresentMode::Mailbox
+                        : cfg.present == 3u ? PresentMode::FifoRelaxed
+                                            : PresentMode::Fifo;
+            if (std::find(caps.presentModes, caps.presentModes + caps.presentModeCount, mode) !=
+                caps.presentModes + caps.presentModeCount)
+                sc.presentMode = mode;
+            auto alpha = cfg.alpha == 1u   ? CompositeAlphaMode::Opaque
+                         : cfg.alpha == 2u ? CompositeAlphaMode::Premultiplied
+                                           : CompositeAlphaMode::Auto;
+            if (alpha != CompositeAlphaMode::Auto &&
+                std::find(caps.alphaModes, caps.alphaModes + caps.alphaModeCount, alpha) !=
+                    caps.alphaModes + caps.alphaModeCount)
+                sc.alphaMode = alpha;
+            else
+                sc.alphaMode = CompositeAlphaMode::Auto;
+            c.surface.Configure(&sc);
+            c.configured = true;
+
+            // Apply native CAMetalLayer CGColorSpace, EDR toggle, and CAEDRMetadata AFTER
+            // Dawn's surface.Configure() so Metal honors HDR10 PQ / Extended Linear Display-P3.
+            AppleSurfaceState st{};
+            CAMetalLayer *layer = nil;
+            {
+                Lock g(appleSurfaceRegistryLock());
+                auto &entry = appleSurfaceRegistry()[c.surface.Get()];
+                entry.space = cfg.space;
+                st = entry;
+                if (entry.layerPtr)
+                    layer = (__bridge CAMetalLayer *)entry.layerPtr;
+            }
+            if (layer)
+                applyAppleLayerHdrState(layer, st, cfg.format);
+        }
+
+        c.format = selected;
+        return c.configured ? 0 : c.fail("unable to configure screen");
+    }
+}
+
+int applyHdr10Metadata(const Context &c, float minNits, float maxNits, float maxCll, float maxFall,
+                       float paperWhiteNits) {
+    @autoreleasepool {
+        if (!c.surface)
+            return -2;
+        AppleSurfaceState st{};
+        CAMetalLayer *layer = nil;
+        {
+            Lock g(appleSurfaceRegistryLock());
+            auto it = appleSurfaceRegistry().find(c.surface.Get());
+            if (it == appleSurfaceRegistry().end() || !it->second.layerPtr)
+                return -2;
+            it->second.minNits = std::clamp(std::isfinite(minNits) ? minNits : 0.001f, 0.0001f, 5.0f);
+            it->second.maxNits = std::clamp(std::isfinite(maxNits) ? maxNits : 1000.0f, 100.0f, 10000.0f);
+            it->second.maxCll = std::clamp(std::isfinite(maxCll) ? maxCll : it->second.maxNits, 100.0f, 10000.0f);
+            it->second.maxFall =
+                std::clamp(std::isfinite(maxFall) ? maxFall : 400.0f, 50.0f, it->second.maxCll);
+            it->second.paperWhiteNits =
+                std::clamp(std::isfinite(paperWhiteNits) ? paperWhiteNits : 203.0f, 80.0f, 400.0f);
+            st = it->second;
+            layer = (__bridge CAMetalLayer *)it->second.layerPtr;
+        }
+        applyAppleLayerHdrState(layer, st, c.format == TextureFormat::RGBA16Float ? 8u : 26u);
+        return 0;
     }
 }
 
@@ -736,3 +1112,30 @@ int dispatchNativeUpscaler(Job &j, UpscalerResource &u, const Texture &colorTex,
 }
 
 } // namespace pe::platform
+
+extern "C" {
+
+PE_WGPU_EXPORT int pe_wgpu_surface_configure_hdr(pe::Q id, const pe::SurfaceCfg *cfg) {
+    auto c = pe::find(id);
+    if (!c || !cfg)
+        return -1;
+    std::string err;
+    return pe::platform::configureSurface(*c, *cfg, err) ? -2 : 0;
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_query_hdr(pe::Q id, pe::SurfaceHdr *out) {
+    auto c = pe::find(id);
+    if (!c || !out)
+        return -1;
+    return pe::platform::querySurfaceHdr(*c, out);
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_set_hdr10_metadata(pe::Q id, float minNits, float maxNits, float maxCll,
+                                                      float maxFall, float paperWhiteNits) {
+    auto c = pe::find(id);
+    if (!c)
+        return -1;
+    return pe::platform::applyHdr10Metadata(*c, minNits, maxNits, maxCll, maxFall, paperWhiteNits);
+}
+
+} // extern "C"

@@ -573,6 +573,42 @@ pub fn BankPath.frame(mut p: BankPath, x: [f32; 2], panning: BankPanning, k: Ban
     if pan < 0.0f32 { [vx + vy * ry, vy * rx] } else { [vx * rx, vy + vx * ry] }
 }
 
+/// Evaluates one sample of `BankPath` into a shared FOA/SOA `AmbisonicsBus` using the
+/// smoothly interpolated world direction stored in `now1[0..3]` (zero heap allocations).
+/// Returns the attenuated mono sample `[m, m]` for voice level metering.
+@inline(always)
+@overflow(wrap)
+pub fn BankPath.frame_ambisonics(
+    mut p: BankPath,
+    x: [f32; 2],
+    sin_tbl: BankSinTable,
+    src_order: AmbisonicOrder,
+    mut ambi: AmbisonicsBus,
+) -> [f32; 2] {
+    let c0 = p.now0
+    let c1 = p.now1
+    let c2 = p.now2
+    if p.left > 0u32 {
+        p.left -= 1u32
+        if p.left == 0u32 {
+            p.now0 = p.to0
+            p.now1 = p.to1
+            p.now2 = p.to2
+        } else {
+            p.now0 = c0 + p.step0
+            p.now1 = c1 + p.step1
+            p.now2 = c2 + p.step2
+        }
+    }
+    let ca0 = std.simd.f32x4.to_array(c0)
+    let ca1 = std.simd.f32x4.to_array(c1)
+    let gain = ca0[0u64]
+    let v = p.filter.process_lowpass(x, ca0[1u64], sin_tbl)
+    let mono = (v[0u64] + v[1u64]) * 0.5f32 * gain
+    ambi.accum_sample_world(mono, [ca1[0u64], ca1[1u64], ca1[2u64]], 1.0f32, src_order)
+    [mono, mono]
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic Rooms (`follow.rs::Places`)
 // ---------------------------------------------------------------------------
@@ -946,6 +982,13 @@ pub fn BankScene.spill(sc: BankScene, zone: u64, listener: Bv3) -> Option<BankRo
 }
 
 pub fn BankScene.aim(sc: BankScene, panning: BankPanning, head: BankHead, dir: Bv3, gain: f32, hz: f32) -> BankAim {
+    if panning.is_ambisonics() {
+        let aim = BankAim.new(gain, hz, 0.0f32, .None)
+        aim.v[3u64] = dir.x
+        aim.v[4u64] = dir.y
+        aim.v[5u64] = dir.z
+        return aim
+    }
     let x = dir.dot(head.right)
     let y = dir.dot(head.up())
     let z = dir.dot(head.forward)
@@ -1434,7 +1477,7 @@ pub fn BankSpatialRenderer.retarget(mut r: BankSpatialRenderer, sc: BankScene, h
 }
 
 pub fn BankSpatialRenderer.loudness(r: BankSpatialRenderer, level: f32) -> BankLoudness {
-    let ears = if r.source.panning == .Binaural { VOICE_EARS_GAIN } else { VOICE_FOLD_GAIN }
+    let ears = if r.source.panning == .Binaural || r.source.panning.is_ambisonics() { VOICE_EARS_GAIN } else { VOICE_FOLD_GAIN }
     let bent_l = if !r.bent.is_empty() { r.bent[0u64].loudest() } else { 0.0f32 }
     let paths = r.direct.loudest() + bent_l
     let sends = 0.0f32
@@ -1497,6 +1540,51 @@ pub fn BankSpatialRenderer.frame(
     if !r.bent.is_empty() {
         let bp = r.bent.items.slice_mut(0u64, 1u64)
         let bo = bp[0u64].frame(x, r.source.panning, sc.shadow, sin_tbl)
+        out[0u64] += bo[0u64]
+        out[1u64] += bo[1u64]
+    }
+    if !rooms.is_empty() && !r.sends.is_empty() {
+        let mono = (x[0u64] + x[1u64]) * 0.5f32
+        let sends = r.sends.view_of()
+        for z in 0u64..sends.len() {
+            let sw = sends[z].now
+            if sw > 0.0f32 { rooms[0u64].feed(sc, z, bus, mono * sw, irs) }
+        }
+    }
+    if r.left > 0u32 {
+        r.left -= 1u32
+        if r.left == 0u32 {
+            r.rate.now = r.rate.to
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now = sends[z].to }
+        } else {
+            r.rate.now += r.rate.step
+            let sends = r.sends.view_of_mut()
+            for z in 0u64..sends.len() { sends[z].now += sends[z].step }
+        }
+    }
+    out
+}
+
+/// Evaluates one spatial sample into a shared FOA/SOA `AmbisonicsBus` (direct + bent/routed
+/// paths + zone reverb feeds + Doppler/send ramping, zero heap allocations).
+@inline(always)
+@overflow(wrap)
+pub fn BankSpatialRenderer.frame_ambisonics(
+    mut r: BankSpatialRenderer,
+    sc: BankScene,
+    x: [f32; 2],
+    bus: Bus,
+    mut rooms: [BankRooms],
+    irs: [PartitionedIr],
+    sin_tbl: BankSinTable,
+    mut ambi: AmbisonicsBus,
+) -> [f32; 2] {
+    let src_order = r.source.panning.ambisonic_order() ?? .First
+    let out = r.direct.frame_ambisonics(x, sin_tbl, src_order, mut ambi)
+    if !r.bent.is_empty() {
+        let bp = r.bent.items.slice_mut(0u64, 1u64)
+        let bo = bp[0u64].frame_ambisonics(x, sin_tbl, src_order, mut ambi)
         out[0u64] += bo[0u64]
         out[1u64] += bo[1u64]
     }

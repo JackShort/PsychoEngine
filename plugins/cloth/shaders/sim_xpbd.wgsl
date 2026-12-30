@@ -1,28 +1,30 @@
 // Interactive presentation-only XPBD cloth & Verlet/FTL hair-strand compute kernels.
-// Standalone WGSL module (no forward bindings; <= 5 storage buffers, 1 uniform).
+// Standalone WGSL module (no forward bindings; <= 7 storage buffers, 1 uniform).
 // Completely decoupled from deterministic 60 Hz gameplay simulation.
 
 struct XpbdParams {
     gravity_dt: vec4f,    // xyz = gravity (m/s^2), w = substep dt (s)
     wind_drag: vec4f,     // xyz = wind velocity (m/s, for cloth in this substep), or small-cloth (self_thickness, self_stiffness, tether_stiffness), w = aerodynamic drag coeff
     damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off) or share of a setting's substep (hair), w = time (s, hair) or LRA tether_scale (cloth)
-    counts: vec4u,        // x = node_count, y = batch_start / table_offset / garment_table, z = batch_end / substeps / sh_buckets, w = collider_count / sh_slots
-    strand_cfg: vec4u,    // x = strand_count (small cloth: iterations), y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags (bit0=fresh, bit1=self_col, bit2=lra, bit3=multi_layer, bits8..15=layer)
+    counts: vec4u,        // x = node_count, y = batch_start / table_offset / garment_table, z = batch_end / substeps / sh_buckets, w = collider_count
+    strand_cfg: vec4u,    // x = strand_count (small cloth: iterations), y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags (bit0=fresh, bit1=self_col, bit2=lra, bit3=multi_layer, bit4=anchored, bits8..15=layer)
 }
 
 const CLOTH_FLAG_FRESH: u32          = 1u;
 const CLOTH_FLAG_SELF_COLLISION: u32 = 2u;
 const CLOTH_FLAG_LRA_TETHERS: u32    = 4u;
 const CLOTH_FLAG_MULTI_LAYER: u32    = 8u;
+const CLOTH_FLAG_ANCHORED: u32       = 16u;
 const CLOTH_TETHER_NONE: u32         = 0xffffffffu;
 
-// Workgroup-local spatial hash table for per-substep intra-garment self-collision in `xpbd_small_cloths`.
-// 512 * (1 + 6) * 4 B = 14,336 B <= 16,384 B WebGPU minimum workgroup storage size.
+// One head per bucket, one next link per node. Zero ends a chain and
+// node indices are encoded as i+1. Workgroup storage stays at 14,336 B.
+// Larger meshes put their links in disjoint subranges of sh_entries.
 const WG_SH_BUCKETS: u32 = 512u;
 const WG_SH_MASK: u32    = 511u;
-const WG_SH_SLOTS: u32   = 6u;
-var<workgroup> wg_sh_count: array<atomic<u32>, 512>;
-var<workgroup> wg_sh_entries: array<u32, 3072>;
+const WG_SH_LOCAL_LINKS: u32 = 3072u;
+var<workgroup> wg_sh_head: array<atomic<u32>, 512>;
+var<workgroup> wg_sh_next: array<u32, 3072>;
 
 // A frame of a small cloth: its settings, and the wind in every substep.
 struct SmallCloth {
@@ -32,9 +34,9 @@ struct SmallCloth {
 
 struct SimNode {
     pos_inv_mass: vec4f, // xyz = world position, w = inv_mass (0 = pinned/root)
-    prev_pos_t: vec4f,   // xyz = previous substep position (air on cloth before predict), w = strand param t or wind phase
+    prev_pos_t: vec4f,   // xyz = previous substep position (air on cloth before predict), w = strand param t, wind phase or anchored travel radius
     vel_contact: vec4f,  // xyz = velocity (m/s), or for a hair root the way back to where the frame began, w = contact penetration depth
-    pin_rest: vec4f,     // xyz = pinned target or posed rest position, w = segment rest length (hair) / recovery
+    pin_rest: vec4f,     // xyz = pinned target or posed rest position, w = segment rest length (hair) or garment and layer metadata
 }
 
 struct DistanceConstraintGpu {
@@ -94,7 +96,7 @@ var<private> params: XpbdParams;
 @group(0) @binding(2) var<storage, read_write> sh_deltas: array<vec4f>;
 @group(0) @binding(3) var<storage, read> colliders: array<ColliderGpu>;
 @group(0) @binding(4) var<storage, read> strands: array<StrandDescGpu>;
-// The same slot for cloth: where the fan of each node begins, then the fans as node pairs, then
+// Cloth: optional fitted coordinates (three words per control) before the fan starts, fan pairs, then
 // for a small cloth its table: how many batches of distance and of bend constraints there are, its
 // first node, fan and collider, then the first and end of each batch, optional LRA tether pairs
 // (anchor_node, bitcast<u32>(max_dist)), and optional crew garment table at the tail.
@@ -370,7 +372,9 @@ fn predict_cloth(i: u32, left: u32) {
         // Held points cross the frame's distance evenly.
         let step = (n.pin_rest.xyz - n.pos_inv_mass.xyz) / f32(left);
         n.prev_pos_t = vec4f(n.pos_inv_mass.xyz, n.prev_pos_t.w);
-        n.pos_inv_mass = vec4f(n.pos_inv_mass.xyz + step, 0.0);
+        // Snap the final pin exactly. Adding the last difference can lose one ulp.
+        let finish = left == 1u && (params.strand_cfg.w & CLOTH_FLAG_ANCHORED) != 0u;
+        n.pos_inv_mass = vec4f(select(n.pos_inv_mass.xyz + step, n.pin_rest.xyz, finish), 0.0);
         n.vel_contact = vec4f(clamp_vec_len(step / dt, 40.0), 0.0);
         nodes[i] = n;
         return;
@@ -418,6 +422,13 @@ fn sh_hash_cell(cell: vec3i, mask: u32) -> u32 {
           ^ (bitcast<u32>(cell.y) * 19349663u)
           ^ (bitcast<u32>(cell.z) * 83492791u);
     return h & mask;
+}
+
+// Anchored self-collision excludes near neighbors using the fitted pattern,
+// independent of the body's current fold. Three words per point precede its fan.
+fn cloth_material_rest(fan: u32, count: u32, local_index: u32) -> vec3f {
+    let at = fan - 3u * count + 3u * local_index;
+    return bitcast<vec3f>(vec3u(fans[at], fans[at + 1u], fans[at + 2u]));
 }
 
 fn is_fan_neighbor(fan_idx: u32, other: u32) -> bool {
@@ -498,6 +509,16 @@ fn xpbd_solve_lra(@builtin(global_invocation_id) gid: vec3u) {
     solve_lra_node(i, tether_base + 2u * i, tether_scale, tether_stiff);
 }
 
+// A control's travel sphere is absolute. Resolve only its excess radial motion.
+fn cloth_limited_pose(p: vec3f, center: vec3f, radius: f32) -> vec3f {
+    let d = p - center;
+    let d2 = dot(d, d);
+    if (radius > 0.0 && d2 > radius * radius && d2 > 1e-20) {
+        return center + d * (radius / sqrt(d2));
+    }
+    return p;
+}
+
 // A whole frame of every small cloth, each in its own workgroup and in the order of the separate
 // dispatches. The gap between two dispatches takes longer than a small batch. A barrier reaches no
 // further than its workgroup, and the loops around barriers count by read-only values.
@@ -517,6 +538,7 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
     let flags = own.strand_cfg.w;
     let use_lra = (flags & CLOTH_FLAG_LRA_TETHERS) != 0u;
     let use_self_col = (flags & CLOTH_FLAG_SELF_COLLISION) != 0u;
+    let anchored = (flags & CLOTH_FLAG_ANCHORED) != 0u;
     let raw_thick = bitcast<f32>(own.strand_cfg.y);
     let self_thick = select(raw_thick * 2.0, own.wind_drag.x, own.wind_drag.x > 0.0);
     let self_stiff = select(0.75, clamp(own.wind_drag.y, 0.0, 1.0), own.wind_drag.y > 0.0);
@@ -524,6 +546,7 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
     let tether_stiff = select(1.0, clamp(own.wind_drag.z, 0.0, 1.0), own.wind_drag.z > 0.0);
     let tether_base = ranges + 2u * batches;
     let do_self = use_self_col && self_thick > 1e-6;
+    let spill = own.counts.x > WG_SH_LOCAL_LINKS;
     for (var s = 0u; s < substeps; s++) {
         let wind = crew[group.x].winds[s].xyz;
         for (var i = lane; i < own.counts.x; i += LANES) {
@@ -552,6 +575,23 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
                 }
                 storageBarrier();
             }
+            if (anchored) {
+                // Project loose controls around the current skinned pose once per iteration.
+                // Hard pins follow predict_cloth's substep path. After contacts we
+                // enforce the same limit before deriving the final velocity.
+                for (var i = lane; i < own.counts.x; i += LANES) {
+                    let idx = first + i;
+                    let n = nodes[idx];
+                    let radius = n.prev_pos_t.w;
+                    if (n.pos_inv_mass.w > 0.0 && radius > 0.0) {
+                        let limited = cloth_limited_pose(n.pos_inv_mass.xyz, n.pin_rest.xyz, radius);
+                        if (any(limited != n.pos_inv_mass.xyz)) {
+                            nodes[idx].pos_inv_mass = vec4f(limited, n.pos_inv_mass.w);
+                        }
+                    }
+                }
+                storageBarrier();
+            }
         }
         if (use_lra) {
             for (var i = lane; i < own.counts.x; i += LANES) {
@@ -565,20 +605,26 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
             let rest_excl = self_thick * 1.5;
             let rest_excl_sq = rest_excl * rest_excl;
             let thick_sq = self_thick * self_thick;
-            // Pass 1a: reset workgroup spatial-hash bucket counts
+            // Pass 1a: clear the heads. Unreachable links need no clearing.
             for (var b = lane; b < WG_SH_BUCKETS; b += LANES) {
-                atomicStore(&wg_sh_count[b], 0u);
+                atomicStore(&wg_sh_head[b], 0u);
             }
             workgroupBarrier();
-            // Pass 1b: insert garment nodes into fixed-slot spatial-hash buckets
+            // Pass 1b: each invocation writes a unique link. Readers wait for
+            // every predecessor to be stored, including links in device memory.
             for (var i = lane; i < own.counts.x; i += LANES) {
                 let ni = first + i;
                 let cell = sh_cell_of(nodes[ni].pos_inv_mass.xyz, inv_cell);
                 let b = sh_hash_cell(cell, WG_SH_MASK);
-                let slot = atomicAdd(&wg_sh_count[b], 1u);
-                if (slot < WG_SH_SLOTS) {
-                    wg_sh_entries[b * WG_SH_SLOTS + slot] = ni;
+                let before = atomicExchange(&wg_sh_head[b], i + 1u);
+                if (spill) {
+                    sh_entries[ni] = before;
+                } else {
+                    wg_sh_next[i] = before;
                 }
+            }
+            if (spill) {
+                storageBarrier();
             }
             workgroupBarrier();
             // Pass 2a: 3x3x3 cell query + symmetric XPBD repulsion (scratch in dead vel_contact.xyz)
@@ -591,7 +637,10 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
                 let wi = n.pos_inv_mass.w;
                 if (wi > 0.0) {
                     let pi = n.pos_inv_mass.xyz;
-                    let ri = n.pin_rest.xyz;
+                    var ri = n.pin_rest.xyz;
+                    if (anchored) {
+                        ri = cloth_material_rest(fan, own.counts.x, i);
+                    }
                     let base_cell = sh_cell_of(pi, inv_cell);
                     let fan_i = fan + i;
                     for (var dz = -1; dz <= 1; dz++) {
@@ -599,15 +648,20 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
                             for (var dx = -1; dx <= 1; dx++) {
                                 let ncell = base_cell + vec3i(dx, dy, dz);
                                 let b = sh_hash_cell(ncell, WG_SH_MASK);
-                                let cnt = min(atomicLoad(&wg_sh_count[b]), WG_SH_SLOTS);
-                                let bbase = b * WG_SH_SLOTS;
-                                for (var k = 0u; k < cnt; k++) {
-                                    let nj = wg_sh_entries[bbase + k];
+                                var link = atomicLoad(&wg_sh_head[b]);
+                                while (link != 0u) {
+                                    let j = link - 1u;
+                                    let nj = first + j;
+                                    if (spill) {
+                                        link = sh_entries[nj];
+                                    } else {
+                                        link = wg_sh_next[j];
+                                    }
                                     if (nj == ni) {
                                         continue;
                                     }
-                                    let m = nodes[nj];
-                                    let pj = m.pos_inv_mass.xyz;
+                                    let m = nodes[nj].pos_inv_mass;
+                                    let pj = m.xyz;
                                     if (any(sh_cell_of(pj, inv_cell) != ncell)) {
                                         continue;
                                     }
@@ -616,14 +670,18 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
                                     if (d2 >= thick_sq) {
                                         continue;
                                     }
-                                    let rdiff = ri - m.pin_rest.xyz;
+                                    var rj = nodes[nj].pin_rest.xyz;
+                                    if (anchored) {
+                                        rj = cloth_material_rest(fan, own.counts.x, nj - first);
+                                    }
+                                    let rdiff = ri - rj;
                                     if (dot(rdiff, rdiff) <= rest_excl_sq) {
                                         continue;
                                     }
                                     if (is_fan_neighbor(fan_i, nj)) {
                                         continue;
                                     }
-                                    let wj = m.pos_inv_mass.w;
+                                    let wj = m.w;
                                     let w_sum = wi + wj;
                                     if (w_sum <= 1e-12) {
                                         continue;
@@ -649,9 +707,13 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
                         }
                     }
                 }
-                let avg_corr = select(vec3f(0.0), corr / hit_cnt, hit_cnt > 0.0);
-                nodes[ni].vel_contact = vec4f(avg_corr, max_pen);
+                let avg_corr = corr / max(1.0, hit_cnt);
+                if (wi > 0.0) {
+                    nodes[ni].vel_contact = vec4f(avg_corr, max_pen);
+                }
             }
+            // Finish all chain reads before any lane clears the next substep's heads.
+            workgroupBarrier();
             storageBarrier();
             // Pass 2b: apply race-free Jacobi corrections with inelastic contact velocity arrest
             // so self-collision depenetration never injects explosive rebound energy via (pos - prev_pos)/dt.
@@ -684,7 +746,7 @@ fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocat
 }
 
 // Crew-wide 2-pass spatial-hash self-collision & multi-layer garment ordering kernels.
-// Pass 0: clear spatial-hash bucket counts.
+// Pass 0: clear spatial-hash bucket heads.
 @compute @workgroup_size(64)
 fn xpbd_hash_clear(@builtin(global_invocation_id) gid: vec3u) {
     params = params_now;
@@ -695,7 +757,7 @@ fn xpbd_hash_clear(@builtin(global_invocation_id) gid: vec3u) {
     atomicStore(&sh_cells[b], 0u);
 }
 
-// Pass 1: insert active cloth vertices into fixed-slot spatial-hash buckets (cell size >= 2 * min_thickness).
+// Pass 1: insert active cloth vertices. The next dispatch consumes complete chains.
 @compute @workgroup_size(64)
 fn xpbd_hash_build(@builtin(global_invocation_id) gid: vec3u) {
     params = params_now;
@@ -706,7 +768,7 @@ fn xpbd_hash_build(@builtin(global_invocation_id) gid: vec3u) {
     let min_thick = max(params.wind_drag.x, bitcast<f32>(params.strand_cfg.y) * 2.0);
     let layer_gap = select(min_thick, params.wind_drag.z, params.wind_drag.z > 0.0);
     let base_thick = max(min_thick, layer_gap);
-    if (base_thick <= 1e-6 || params.counts.z == 0u || params.counts.w == 0u) {
+    if (base_thick <= 1e-6 || params.counts.z == 0u) {
         return;
     }
     let n = nodes[i];
@@ -729,13 +791,9 @@ fn xpbd_hash_build(@builtin(global_invocation_id) gid: vec3u) {
     let cell_size = max(base_thick * 2.0, 1e-4);
     let inv_cell = 1.0 / cell_size;
     let mask = params.counts.z - 1u;
-    let slots = params.counts.w;
     let cell = sh_cell_of(n.pos_inv_mass.xyz, inv_cell);
     let b = sh_hash_cell(cell, mask);
-    let slot = atomicAdd(&sh_cells[b], 1u);
-    if (slot < slots) {
-        sh_entries[b * slots + slot] = i;
-    }
+    sh_entries[i] = atomicExchange(&sh_cells[b], i + 1u);
 }
 
 // Pass 2: 3x3x3 cell query applying symmetric XPBD self-collision & multi-layer normal priority repulsion.
@@ -752,7 +810,7 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
     let min_thick = max(params.wind_drag.x, bitcast<f32>(params.strand_cfg.y) * 2.0);
     let layer_gap = select(min_thick, params.wind_drag.z, params.wind_drag.z > 0.0);
     let base_thick = max(min_thick, layer_gap);
-    if ((!do_self && !do_layers) || base_thick <= 1e-6 || params.counts.z == 0u || params.counts.w == 0u) {
+    if ((!do_self && !do_layers) || base_thick <= 1e-6 || params.counts.z == 0u) {
         sh_deltas[i] = vec4f(0.0);
         return;
     }
@@ -768,6 +826,10 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
     let gtable = params.counts.y;
     var fan_i = 0xffffffffu;
     var self_i = do_self;
+    var anchored = false;
+    var pattern = 0xffffffffu;
+    var pattern_first = 0u;
+    var pattern_count = 0u;
     if (gtable != 0xffffffffu) {
         let gcount = fans[gtable];
         if (gid_i >= gcount) {
@@ -787,13 +849,18 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
             fan_i = fan_base + (i - first_g);
         }
         self_i = do_self && ((gflags & CLOTH_FLAG_SELF_COLLISION) != 0u);
+        anchored = (gflags & CLOTH_FLAG_ANCHORED) != 0u;
+        if (self_i && anchored) {
+            pattern = fan_base;
+            pattern_first = first_g;
+            pattern_count = count_g;
+        }
     }
 
     let stiff = select(0.75, clamp(params.wind_drag.y, 0.0, 1.0), params.wind_drag.y > 0.0);
     let cell_size = max(base_thick * 2.0, 1e-4);
     let inv_cell = 1.0 / cell_size;
     let mask = params.counts.z - 1u;
-    let slots = params.counts.w;
     let rest_excl_sq = (min_thick * 1.5) * (min_thick * 1.5);
     let thick_sq = min_thick * min_thick;
     let search_r = base_thick * 1.9;
@@ -814,10 +881,10 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
             for (var dx = -1; dx <= 1; dx++) {
                 let ncell = base_cell + vec3i(dx, dy, dz);
                 let b = sh_hash_cell(ncell, mask);
-                let cnt = min(atomicLoad(&sh_cells[b]), slots);
-                let bbase = b * slots;
-                for (var k = 0u; k < cnt; k++) {
-                    let j = sh_entries[bbase + k];
+                var link = atomicLoad(&sh_cells[b]);
+                while (link != 0u) {
+                    let j = link - 1u;
+                    link = sh_entries[j];
                     if (j == i) {
                         continue;
                     }
@@ -844,7 +911,11 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
                         if (!self_i || d2 >= thick_sq) {
                             continue;
                         }
-                        let rdiff = ri - m.pin_rest.xyz;
+                        var rdiff = ri - m.pin_rest.xyz;
+                        if (pattern != 0xffffffffu) {
+                            rdiff = cloth_material_rest(pattern, pattern_count, i - pattern_first)
+                                - cloth_material_rest(pattern, pattern_count, j - pattern_first);
+                        }
                         if (dot(rdiff, rdiff) <= rest_excl_sq) {
                             continue;
                         }
@@ -962,7 +1033,16 @@ fn xpbd_self_collide(@builtin(global_invocation_id) gid: vec3u) {
             }
         }
     }
-    let avg_corr = select(vec3f(0.0), corr / corr_w, corr_w > 0.0);
+    var avg_corr = corr / max(1.0, corr_w);
+    if (anchored && n.prev_pos_t.w > 0.0) {
+        // The crew pass runs after the substeps. Apply only the feasible part of
+        // its Jacobi displacement, equally to current and previous positions.
+        let trial = pi + avg_corr;
+        let limited = cloth_limited_pose(trial, ri, n.prev_pos_t.w);
+        if (any(limited != trial)) {
+            avg_corr = limited - pi;
+        }
+    }
     sh_deltas[i] = vec4f(avg_corr, max_pen);
 }
 
@@ -1217,7 +1297,17 @@ fn collide_and_finalize(i: u32, back: f32, step: f32, first_collider: u32) {
             prev_pos = pos - (disp_n + along + disp_t * damp_t);
         }
     }
-    let vel = clamp_vec_len((pos - prev_pos) / dt, 40.0);
+    var speed_limit = 40.0;
+    if ((params.strand_cfg.w & CLOTH_FLAG_ANCHORED) != 0u && n.prev_pos_t.w > 0.0) {
+        // A broad body proxy can extend outside the fitted garment. Keep the
+        // authored travel bound without adding speed to the damped contact.
+        let limited = cloth_limited_pose(pos, n.pin_rest.xyz, n.prev_pos_t.w);
+        if (any(limited != pos)) {
+            speed_limit = min(speed_limit, length(pos - prev_pos) / dt);
+            pos = limited;
+        }
+    }
+    let vel = clamp_vec_len((pos - prev_pos) / dt, speed_limit);
     n.pos_inv_mass = vec4f(pos, n.pos_inv_mass.w);
     n.prev_pos_t = vec4f(prev_pos, n.prev_pos_t.w);
     n.vel_contact = vec4f(vel, contact_depth);
@@ -1237,7 +1327,7 @@ struct PoseSyncParams {
     carry_z: vec4f,
     // xyz = how far the origin of the world moved since the last frame
     shift: vec4f,
-    // x = node_count, y = flags (bit 0 = reset_to_rest), z = bitcast<u32>(carry), w = hair (0/1)
+    // x = node_count, y = flags (bit 0 = reset_to_rest, bit 1 = anchored cloth), z = bitcast<u32>(carry), w = hair (0/1)
     cfg: vec4u,
 }
 
@@ -1282,6 +1372,10 @@ fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
         rest_local[i].xyz,
     );
     n.pin_rest = vec4f(rest_w, n.pin_rest.w);
+    if ((pose_sync.cfg.y & 2u) != 0u) {
+        // The batched cloth kernels retain prev_pos_t.w. Keep pin_rest.w for layer routing.
+        n.prev_pos_t.w = rest_local[i].w;
+    }
     if ((pose_sync.cfg.y & 1u) != 0u) {
         n.pos_inv_mass = vec4f(rest_w, n.pos_inv_mass.w);
         n.prev_pos_t = vec4f(rest_w, n.prev_pos_t.w);

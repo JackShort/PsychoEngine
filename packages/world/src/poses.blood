@@ -526,6 +526,22 @@ pub fn Poses.place(mut p: Poses, who: ActorId, translation: [f32; 3], rotation: 
     true
 }
 
+/// Moves an actor and leaves it turned the way it is. The answer is whether it is there at all.
+pub fn Poses.move_to(mut p: Poses, who: ActorId, translation: [f32; 3]) -> bool {
+    let .Some(place) = p.place_of(who) else { return false }
+    p.put_at(place, Presentation { translation, ..p.ats.view()[place] })
+    true
+}
+
+/// Every place of the world lies this much further on.
+fn Poses.shift_all(mut p: Poses, by: [f32; 3]) {
+    for place in 0u64..p.len() {
+        let at = p.ats.view()[place]
+        for k in 0u64..3u64 { at.translation[k] += by[k] }
+        p.put_at(place, at)
+    }
+}
+
 /// The same with its size
 pub fn Poses.put(mut p: Poses, who: ActorId, at: Presentation) -> bool {
     let .Some(place) = p.place_of(who) else { return false }
@@ -682,8 +698,9 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
     p.moved_on = true
     if animation_locked { return }
     let picks = locks is .Some(l) && !l.actors.is_empty()
-    let clocks = Vec.with_capacity<f32>(p.len())
-    for place in 0u64..p.len() {
+    let n = p.len()
+    let clocks = Vec.with_capacity<f32>(n)
+    for place in 0u64..n {
         let was = p.clocks.view()[place]
         let pace = p.pace.view()[place]
         if picks && locks is .Some(l) && p.key_at(place) is .Some(id) && l.actor(id) {
@@ -734,12 +751,14 @@ priv fn Poses.differs(p: Poses, place: u64) -> bool {
 /// copy.
 fn Poses.follow(mut p: Poses, physics: Physics) {
     if !p.knows_bodies(physics) { p.find_bodies(physics) }
-    for i in 0u64..physics.entries.len() {
+    let n = physics.entries.len()
+    for i in 0u64..n {
         let row = p.body_places.view()[i]
         if row == NOWHERE { continue }
         let place = row.to_u64()
-        p.switch_off(place, !physics.entries[i].view().pose.enabled)
-        p.place_at(place, physics.entries[i].view().pose.translation, physics.entries[i].view().pose.rotation)
+        let entry: view BodyEntry = physics.entries[i].view()
+        p.switch_off(place, !entry.pose.enabled)
+        p.place_at(place, entry.pose.translation, entry.pose.rotation)
     }
 }
 
@@ -776,7 +795,8 @@ priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
     let place = 0u64
     let has_body = Vec.filled<bool>(p.len(), false)
     for i in 0u64..physics.entries.len() {
-        let id = physics.entries[i].view().id
+        let entry: view BodyEntry = physics.entries[i].view()
+        let id: view str = entry.id
         let found = NOWHERE
         while p.key_at(place) is .Some(name) {
             let order = pe_codec.cmp_str_bytes(name, id)
@@ -788,7 +808,7 @@ priv fn Poses.find_bodies(mut p: Poses, physics: Physics) {
             }
             place += 1u64
         }
-        if physics.ref_at(physics.entries[i].view().index.to_u64()) is .Some(body) { bodies.push(body) }
+        if physics.ref_at(entry.index.to_u64()) is .Some(body) { bodies.push(body) }
         places.push(found)
     }
     p.bodies = std.Cow.new(move bodies)

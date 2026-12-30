@@ -638,3 +638,78 @@ test "clustered hints wrap then use the ordered keys" {
     let .Some(rp) = wreck.pose("x0") else { assert false; return }
     std.test.assert_eq("replaced x0", rp.translation[0u64], 5.0f32)
 }
+
+test "physics broadphase examine_pairs and mesh floor queries borrow Shape.Mesh without cloning vertices" {
+    let verts = Vec.with_capacity<[f32; 3]>(128u64)
+    let tris = Vec.with_capacity<[u16; 3]>(128u64)
+    for r in 0u64..16u64 {
+        for c in 0u64..8u64 {
+            verts.push([c.to_f32() * 2.0f32 - 8.0f32, 0.0f32, r.to_f32() * 2.0f32 - 16.0f32])
+        }
+    }
+    for r in 0u64..15u64 {
+        for c in 0u64..7u64 {
+            let a = (r * 8u64 + c).to_u16()
+            let b = a + 1u16
+            let d = ((r + 1u64) * 8u64 + c).to_u16()
+            tris.push([a, d, b])
+            tris.push([b, d, d + 1u16])
+        }
+    }
+    let w = Physics.default()
+    let floor = Body.default()
+    floor.kind = .Static
+    floor.shape = .Mesh { vertices: move verts, triangles: move tris }
+    assert w.insert("mesh_floor", floor, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let ball = Body.default()
+    ball.kind = .Dynamic
+    ball.mass = 1.0f32
+    ball.shape = .Sphere { radius: 0.5f32 }
+    assert w.insert("ball", ball, [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Keep a shared snapshot so both BodyEntry and Body have rc >= 2.
+    let (found_mesh, mesh_idx) = w.find_body("mesh_floor")
+    assert found_mesh
+    let saved = w.clone_physics()
+    assert saved.entries[mesh_idx].shares(w.entries[mesh_idx])
+
+    // Repeated vertical mesh floor probes (`QueryIndex.vertical_faces` -> `faces_on`) must borrow Shape.Mesh + Built BVH without cloning.
+    let flat = Terrain.flat(-50.0f32)
+    let qx = w.query_index()
+    assert qx.vertical_faces(w, 0.0f32, 0.0f32, bodies_only()) is .Ok(_)
+    let c0 = std.perf.buffer_copies()
+    for _ in 0u64..20u64 {
+        let .Ok(hits) = qx.vertical_faces(w, 0.0f32, 0.0f32, bodies_only()) else { assert false; return }
+        assert !hits.is_empty()
+    }
+    // Before binding `body: view Body` in faces_on, each call cloned the entire Shape.Mesh + Built BVH!
+    assert std.perf.buffer_copies() - c0 < 40u64
+
+    // Stepping 5 ticks with candidate sphere-mesh pairs must not clone the mesh Shape per pair.
+    let c1 = std.perf.buffer_copies()
+    for _ in 0u64..5u64 {
+        assert w.step(flat, -1000.0f32) is .Ok(_)
+    }
+    let step_copies = std.perf.buffer_copies() - c1
+    assert saved.entries[mesh_idx].shares(w.entries[mesh_idx])
+    // Compare against an identical scene where the static floor is a simple Box:
+    // if examine_pairs cloned Shape.Mesh (2 Vecs) per pair, the Mesh scene would copy strictly more buffers.
+    let wb = Physics.default()
+    let bfloor = Body.default()
+    bfloor.kind = .Static
+    bfloor.shape = .Box { half_extents: [8.0f32, 0.5f32, 16.0f32] }
+    assert wb.insert("box_floor", bfloor, [0.0f32, -0.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let bball = Body.default()
+    bball.kind = .Dynamic
+    bball.mass = 1.0f32
+    bball.shape = .Sphere { radius: 0.5f32 }
+    assert wb.insert("ball", bball, [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let _saved_b = wb.clone_physics()
+    let cb = std.perf.buffer_copies()
+    for _ in 0u64..5u64 {
+        assert wb.step(flat, -1000.0f32) is .Ok(_)
+    }
+    let box_copies = std.perf.buffer_copies() - cb
+    assert step_copies == box_copies
+}

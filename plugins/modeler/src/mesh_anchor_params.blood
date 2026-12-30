@@ -1,0 +1,118 @@
+/// Validate the cloth reader's parameters at authoring time. Preserve the
+/// supplied keys so defaults continue to come from the runtime.
+namespace pe_modeler
+
+priv fn anchor_vector(v:std.json.Value,path:str) fails {pe_plugin.PluginError} {
+    let .List{items}=v else {fail anchor_bad(path,"Expected [x,y,z].")}
+    if items.len()!=3 {fail anchor_bad(path,"Expected three coordinates.")}
+    for i in 0..3 {
+        if !std.f32.is_finite((items[i].as_f64() ?? std.f64.INFINITY).to_f32()) {
+            fail anchor_bad("$path[$i]","Expected a finite coordinate.")
+        }
+    }
+}
+
+/// A contact fitted to a rig belongs to one wearer. A numeric node index
+/// would silently select a different body when another draw is inserted.
+priv fn anchor_proxy(obj:std.json.Value,path:str,rig:view world.Rig,skin:u64,fit:[str]) fails {pe_plugin.PluginError} {
+    let .Some(body)=obj.get_view("replaceBody") else {
+        if obj.get_view("radiusDeltas") is .Some(_) {
+            fail anchor_bad("$path.radiusDeltas","Name a joint in replaceBody to drive the radius from the fit.")
+        }
+        return
+    }
+    let .Str{value}=body else {fail anchor_bad("$path.replaceBody","Give the exact name of the wearer's rig joint.")}
+    if value.trim().is_empty() || value.starts_with("#") {
+        fail anchor_bad("$path.replaceBody","Use a joint name rather than a numeric alias.")
+    }
+    let .Some(node)=rig.node(value) else {fail anchor_bad("$path.replaceBody","The name $value must resolve to one rig joint.")}
+    if skin>=rig.skins.len() {fail anchor_bad(path,"A fitted collision shape needs a skinned piece.")}
+    let found=for j in rig.skins[skin].joints {if node==j {break true}} else {false}
+    if !found {fail anchor_bad("$path.replaceBody","$value does not belong to this skin.")}
+    let .Some(deltas)=obj.get_view("radiusDeltas") else {return}
+    let .Object{keys,values}=deltas else {
+        fail anchor_bad("$path.radiusDeltas","Supply an object mapping fit target names to radius changes in metres.")
+    }
+    for k in 0u64..keys.len(){
+        let label=keys[k]
+        let ok=for name in fit {if name==label {break true}} else {false}
+        if !ok {fail anchor_bad("$path.radiusDeltas.$label","Add $label to fitTargets or remove it from the collider.")}
+        let change=values[k].as_f64() ?? std.f64.INFINITY
+        if !std.f32.is_finite(change.to_f32()) {
+            fail anchor_bad("$path.radiusDeltas.$label","Give a finite signed radius change in metres.")
+        }
+    }
+}
+
+priv fn anchor_colliders(v:std.json.Value,path:str,rig:view world.Rig,skin:u64,fit:[str]) fails {pe_plugin.PluginError} {
+    let .List{items}=v else {fail anchor_bad(path,"Expected a list of spheres or capsules.")}
+    if items.len()>64 {fail anchor_bad(path,"At most 64 colliders are supported.")}
+    for i in 0..items.len() {
+        let obj: view std.json.Value=items[i]
+        anchor_fields(obj,"$path[$i]",["radius","center","a","b","replaceBody","radiusDeltas"])?
+        anchor_proxy(obj,"$path[$i]",rig,skin,fit)?
+        let radius=f64_arg(obj,"radius",0.0).to_f32()
+        if !std.f32.is_finite(radius) || radius<=0.0001f32 {fail anchor_bad("$path[$i].radius","Use a finite radius above 0.0001 m.")}
+        if obj.get_view("center") is .Some(point) {
+            if obj.get_view("a") is .Some(_) || obj.get_view("b") is .Some(_) {
+                fail anchor_bad("$path[$i]","Choose a sphere center or capsule ends a and b.")
+            }
+            anchor_vector(point,"$path[$i].center")?
+        } else {
+            for key in ["a","b"] {
+                let .Some(point)=obj.get_view(key) else {fail anchor_bad("$path[$i].$key","Missing capsule endpoint.")}
+                anchor_vector(point,"$path[$i].$key")?
+            }
+        }
+    }
+}
+
+priv fn anchor_params(info:std.json.Value,path:str,rig:view world.Rig,skin:u64,fit:[str])->std.json.Value fails {pe_plugin.PluginError} {
+    let .Some(v)=info.get_view("params") else {return std.json.object().finish()}
+    let .Object{keys,values}=v else {fail anchor_bad(path,"Expected a cloth parameter object.")}
+    for i in 0..keys.len() {
+        let key=keys[i]
+        let val: view std.json.Value=values[i]
+        let alias=match key {
+            "dragCoeff"=>"drag"
+            "liftCoeff"=>"lift"
+            "tethers"=>"lraTethers"
+            _=>""
+        }
+        if !alias.is_empty() && v.get_view(alias) is .Some(_) {
+            fail anchor_bad("$path.$key","Supply only one of $alias and $key.")
+        }
+        match key {
+            "gravity" | "wind"=>{anchor_vector(val,"$path.$key")?;continue}
+            "colliders"=>{anchor_colliders(val,"$path.colliders",rig,skin,fit)?;continue}
+            "limbs" | "selfCollision" | "lraTethers" | "tethers"=>{
+                if !(val is .Bool{..}) {fail anchor_bad("$path.$key","Expected true or false.")}
+                continue
+            }
+            "layer" | "substeps" | "iterations"=>{
+                let (lo,hi)=if key=="layer" {(0u64,255u64)} else {(1u64,16u64)}
+                let n=level_integer(val) ?? std.u64.MAX
+                if n<lo || n>hi {fail anchor_bad("$path.$key","Use a whole number from $lo to $hi.")}
+                continue
+            }
+            "maxStretchRatio"=>fail anchor_bad("$path.$key","Fitted cloth has fixed connectivity and cannot tear.")
+            _=>{}
+        }
+        let (lo,hi)=match key {
+            "drag" | "dragCoeff"=>(0.0f64,8.0f64)
+            "lift" | "liftCoeff"=>(0.0f64,4.0f64)
+            "damping"=>(0.0f64,20.0f64)
+            "stretchCompliance" | "shearCompliance" | "bendCompliance"=>(0.0f64,std.f64.INFINITY)
+            "friction" | "selfCollisionStiffness" | "tetherStiffness"=>(0.0f64,1.0f64)
+            "thickness"=>(0.0f64,0.25f64)
+            "tetherScale"=>(0.5f64,2.0f64)
+            _=>fail anchor_bad("$path.$key","Unknown cloth parameter.")
+        }
+        let x=val.as_f64() ?? std.f64.INFINITY
+        if !std.f32.is_finite(x.to_f32()) || x<lo || x>hi {
+            if !std.f64.is_finite(hi) {fail anchor_bad("$path.$key","Expected a finite nonnegative number.")}
+            fail anchor_bad("$path.$key","Expected a finite number from $lo to $hi.")
+        }
+    }
+    v.to_owned()
+}

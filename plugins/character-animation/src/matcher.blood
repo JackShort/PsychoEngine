@@ -475,6 +475,236 @@ priv fn search_library(
 }
 
 @deterministic
+priv fn kd_find_orig_index(refs: [KdFrameRef], page: u64, local: u64) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = refs.len()
+    let target_p = page.to_u32()
+    let target_l = local.to_u32()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = refs[mid]
+        if r.page_idx == target_p && r.local_idx == target_l {
+            return mid.to_u32()
+        }
+        if r.page_idx < target_p || (r.page_idx == target_p && r.local_idx < target_l) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    POSE_INVALID_FRAME
+}
+
+/// O(log N) PCA + Balanced KD-Tree motion-matching fast path for large (`> 2,048` frame)
+/// libraries or explicit `poseSearchMode: "kdtree"`, with automatic filtered fallback if
+/// hard style/action/tag/segment constraints reject the unconstrained PCA leaf neighborhood.
+@deterministic
+priv fn search_library_kdtree(
+    actor_id: str,
+    mover: MoverComponent,
+    lib: LibraryComponent,
+    ci_opt: Option<view ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    kd_idx: LibraryKdIndex,
+    kd_cfg: PoseSearchConfig,
+    req: [[f32; 4]; 6],
+    prev: [[f32; 4]; 6],
+    details: Option<view MotionDetailsComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    mut out: MatchChoice,
+) -> (bool, PoseSearchResult) {
+    if kd_idx.frame_refs.is_empty() || kd_idx.tree.frame_count == 0u64 {
+        let ok = search_library(actor_id, mover, lib, ci_opt, pages, req, prev, details, adaptations, postures, rigs, mut out)
+        return (ok, PoseSearchResult.empty())
+    }
+    let points = lib.points.to_u64()
+    let weights = mover.weight
+    if v4_eq(weights[0u64], ZERO_V4) && v4_eq(weights[1u64], ZERO_V4) {
+        weights = [[1.0f32, 0.9f32, 1.0f32, 0.7f32], [1.2f32, 0.27f32, 0.45f32, 2.0f32]]
+    }
+    let pose_w = weights[0u64][0u64]; let velocity_w = weights[0u64][1u64]
+    let path_w = weights[0u64][2u64]; let heading_w = weights[0u64][3u64]
+    let contact_w = weights[1u64][0u64]; let switch_w = weights[1u64][1u64]
+    let derivative_w = weights[1u64][2u64]; let distance_w = weights[1u64][3u64]
+
+    let vx = req[0u64][0u64]; let vz = req[0u64][1u64]
+    let dir = normalized2([req[0u64][2u64], req[0u64][3u64]], [0.0f32, 1.0f32])
+    let style = req[3u64][0u64]; let action = req[3u64][1u64]
+    let must = req[3u64][2u64].to_u32(); let dist = req[3u64][3u64]
+    let full = details.is_some()
+    let vel_base = vel_block_offset(points)
+    let hist_len = matcher_history_len(points)
+    let history = Vec.filled<[f32; 4]>(hist_len, ZERO_V4)
+    if details is .Some(d) {
+        let copy_n = if d.history.len() < hist_len { d.history.len() } else { hist_len }
+        for i in 0u64..copy_n { history[i] = d.history[i] }
+        if prev[0u64][0u64] > 0.0f32 && (!v4_eq(req[0u64], prev[4u64]) || !v4_eq(req[3u64], prev[5u64])) {
+            support_pose(actor_id, points, mover.source_tick, mut history.items.slice_mut(0u64, hist_len), adaptations, postures, rigs)
+        }
+    }
+
+    let incumbent = matcher_ongoing(lib, prev)
+    let playback = req[5u64][3u64].to_u32()
+    let free_phase = req[2u64][3u64] > 0.0f32 || req[5u64][2u64] > 0.0f32 || must != 0u32
+    let continue_clip = incumbent.is_some() && !free_phase && playback != 2u32
+    let first_frame = playback == 1u32 && !free_phase
+    let norm: [f32; 4] = [
+        1.0f32 / (lib.normalization[0u64] * lib.normalization[0u64]),
+        1.0f32 / (lib.normalization[1u64] * lib.normalization[1u64]),
+        1.0f32 / (lib.normalization[2u64] * lib.normalization[2u64]),
+        1.0f32 / (lib.normalization[3u64] * lib.normalization[3u64]),
+    ]
+
+    let q_feat = pack_mover_query_24d(req, points, full && prev[0u64][0u64] > 0.0f32, history.view_of())
+    let cur_clip = prev[0u64][0u64].to_u32()
+    let cur_fic = prev[0u64][1u64].to_u32()
+    let cur_orig_idx = match incumbent {
+        .Some((ip, il)) => kd_find_orig_index(kd_idx.frame_refs.view_of(), ip, il)
+        .None => POSE_INVALID_FRAME
+    }
+    let kd_res = kd_idx.tree.query(PosePerformerQuery.new(q_feat, cur_clip, cur_fic, cur_orig_idx), kd_cfg)
+
+    // Gather a compact O(1) shortlist: KD-Tree winner + immediate PCA leaf neighbors + incumbent.
+    let cand_orig: [u32; 20] = [POSE_INVALID_FRAME; 20]
+    let cand_n: u64 = 0u64
+    let n_refs = kd_idx.frame_refs.len()
+    if kd_res.frame_index != POSE_INVALID_FRAME && kd_res.frame_index.to_u64() < n_refs {
+        cand_orig[cand_n] = kd_res.frame_index
+        cand_n += 1u64
+        let oi = kd_res.frame_index.to_u64()
+        if oi < kd_idx.tree.orig_to_sorted.len() {
+            let spos = kd_idx.tree.orig_to_sorted[oi].to_u64()
+            let total_sorted = kd_idx.tree.sorted_meta.len()
+            let lo = if spos > 8u64 { spos - 8u64 } else { 0u64 }
+            let hi = if spos + 9u64 < total_sorted { spos + 9u64 } else { total_sorted }
+            for si in lo..hi {
+                if cand_n >= 19u64 { break }
+                let orig_u = kd_idx.tree.sorted_meta[si].orig_index
+                if orig_u.to_u64() >= n_refs { continue }
+                let dup = for ci in 0u64..cand_n {
+                    if cand_orig[ci] == orig_u { break true }
+                } else { false }
+                if !dup {
+                    cand_orig[cand_n] = orig_u
+                    cand_n += 1u64
+                }
+            }
+        }
+    }
+    if cur_orig_idx != POSE_INVALID_FRAME && cur_orig_idx.to_u64() < n_refs && cand_n < 20u64 {
+        let dup = for ci in 0u64..cand_n {
+            if cand_orig[ci] == cur_orig_idx { break true }
+        } else { false }
+        if !dup {
+            cand_orig[cand_n] = cur_orig_idx
+            cand_n += 1u64
+        }
+    }
+
+    let stride = sample_stride(points)
+    let n_pages = lib.count.to_u64()
+    for ci in 0u64..cand_n {
+        let fr = kd_idx.frame_refs[cand_orig[ci].to_u64()]
+        let j = fr.page_idx.to_u64()
+        let local = fr.local_idx.to_u64()
+        if j >= n_pages || j >= lib.tags.len() || j >= lib.format.len() || j >= lib.pages.len() { continue }
+        let clip_f = lib.tags[j][0u64]
+        let clip = clip_f.to_u32()
+        let style_id = lib.tags[j][1u64]
+        let action_id = lib.tags[j][2u64]
+        let tags = lib.tags[j][3u64]
+        if style > 0.0f32 && style != style_id {
+            out.rejected[0u64][0u64] = out.rejected[0u64][0u64] + 1.0f32
+            continue
+        }
+        if action > 0.0f32 && action != action_id {
+            out.rejected[0u64][1u64] = out.rejected[0u64][1u64] + 1.0f32
+            continue
+        }
+        if (tags.to_u32() & must) != must {
+            out.rejected[0u64][2u64] = out.rejected[0u64][2u64] + 1.0f32
+            continue
+        }
+        let fmt = lib.format[j]
+        let continuing = continue_clip && clip_f == prev[0u64][0u64]
+        let from_start = first_frame && !continuing && (tags.to_u32() & 4096u32) == 0u32
+        let is_inc = match incumbent { .Some((ip, il)) => ip == j && il == local, .None => false }
+        if (continuing && !is_inc) || (from_start && (local != 0u64 || fmt[1u64] != 0.0f32)) {
+            out.rejected[1u64][2u64] = out.rejected[1u64][2u64] + 1.0f32
+            continue
+        }
+        let .Some(pid) = lib.pages[j] else { continue }
+        if pid.is_empty() { continue }
+        let .Some(page) = pages.get_view(pid) else { continue }
+        let start = local * stride
+        if start + stride > page.samples.len() { continue }
+        let s = page.samples.view_of()[start..start + stride]
+        let index = local + fmt[1u64].to_u64()
+        let seconds = s[0u64][0u64]; let period = s[0u64][1u64]
+        let mask = s[0u64][2u64]; let distance = s[0u64][3u64]
+        if seconds < 0.0f32 || period < 0.04f32 || seconds > period + 0.001f32
+            || mask < 0.0f32 || mask > 16777215.0f32
+        {
+            return (false, kd_res)
+        }
+        if (mask.to_u32() & must) != must {
+            out.rejected[0u64][2u64] = out.rejected[0u64][2u64] + 1.0f32
+            continue
+        }
+        if req[5u64][2u64] > 0.0f32 && req[5u64][2u64] != s[3u64][2u64] {
+            out.rejected[0u64][3u64] = out.rejected[0u64][3u64] + 1.0f32
+            continue
+        }
+        let speed_c = (sq(vx - s[1u64][0u64]) + sq(vz - s[1u64][1u64])) * norm[1u64] * velocity_w
+        let heading_c = (sq(dir[0u64] - s[1u64][2u64]) + sq(dir[1u64] - s[1u64][3u64])) * norm[3u64] * heading_w
+        let path_c = (len_sq4(sub4(req[1u64], s[2u64]))
+            + sq(req[2u64][0u64] - s[3u64][0u64])
+            + sq(req[2u64][1u64] - s[3u64][1u64]))
+            * norm[2u64] * (path_w / 3.0f32)
+        let metric_c = if req[2u64][3u64] > 0.0f32 { distance_w * norm[2u64] * sq(distance - dist) } else { 0.0f32 }
+        let continuity_c: f32 = 0.0f32
+        let switching_c: f32 = 0.0f32
+        let landmark_c: f32 = 0.0f32
+        let velocity_c: f32 = 0.0f32
+        if prev[0u64][0u64] > 0.0f32 {
+            if !is_inc {
+                continuity_c = contact_w * popcount_u32(mask.to_u32() ^ prev[1u64][0u64].to_u32()).to_f32()
+                switching_c = switch_w * (if clip_f == prev[0u64][0u64] { 0.42f32 } else { 1.0f32 })
+            }
+            if full && (pose_w > 0.0f32 || derivative_w > 0.0f32) {
+                let s_tail = s[4u64..s.len()]
+                for i in 0u64..points {
+                    landmark_c = landmark_c + len_sq3(sub3(xyz(s[i + 4u64]), xyz(history[i])))
+                    velocity_c = velocity_c + len_sq3(sub3(matcher_vel(s_tail, i, vel_base), matcher_vel(history.view_of(), i, vel_base)))
+                }
+                landmark_c = landmark_c * (norm[0u64] * pose_w / points.to_f32())
+                velocity_c = velocity_c * (norm[1u64] * derivative_w / points.to_f32())
+            }
+        }
+        let costs: [[f32; 4]; 2] = [
+            [landmark_c, speed_c, path_c, heading_c],
+            [continuity_c, switching_c, velocity_c, metric_c],
+        ]
+        let raw_sum = ((((((costs[0u64][0u64] + costs[0u64][1u64]) + costs[0u64][2u64]) + costs[0u64][3u64])
+            + costs[1u64][0u64]) + costs[1u64][1u64]) + costs[1u64][2u64]) + costs[1u64][3u64]
+        let score = pe_math.f32_min(raw_sum, 1.0e11f32)
+        out.insert(MatchCandidate { clip, page: j, index, local, score, costs }, s)
+    }
+
+    if out.top[0u64].clip != 0u32 {
+        out.rejected[1u64][0u64] = kd_res.leaves_visited.to_f32()
+        out.rejected[1u64][1u64] = kd_idx.total_frames.to_f32()
+        return (true, kd_res)
+    }
+    // Filtered fallback when strict style/action/tag/segment constraints excluded all PCA leaf neighbors.
+    out = MatchChoice.default()
+    let ok = search_library(actor_id, mover, lib, ci_opt, pages, req, prev, details, adaptations, postures, rigs, mut out)
+    (ok, kd_res)
+}
+
+@deterministic
 priv fn matcher_inertialize(
     actor_id: str,
     points: u64,
@@ -537,25 +767,31 @@ priv struct EvalMoverResult {
     changed: bool
     points: u64
     req: [[f32; 4]; 6]
+    used_kdtree: bool
+    kd_result: PoseSearchResult
 }
 
 priv fn EvalMoverResult.failed() -> EvalMoverResult {
     EvalMoverResult {
         ok: false, state: [ZERO_V4; 6], choice: MatchChoice.default(),
         due: false, changed: false, points: 0u64, req: [ZERO_V4; 6],
+        used_kdtree: false, kd_result: PoseSearchResult.empty(),
     }
 }
 
 @deterministic
 @overflow(wrap)
-priv fn evaluate_mover(
+priv fn evaluate_mover_ex(
     actor_id: str,
     mover: MoverComponent,
     tick: u32,
     query: bool,
+    pose_search_mode: PoseSearchMode,
     libraries: pe_codec.SortedMap<LibraryComponent>,
     contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
     pages: pe_codec.SortedMap<MotionPageComponent>,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
     details: Option<view MotionDetailsComponent>,
     adaptations: pe_codec.SortedMap<AdaptationComponent>,
     postures: pe_codec.SortedMap<PostureComponent>,
@@ -608,9 +844,34 @@ priv fn evaluate_mover(
     let out = MatchChoice.default()
     let state = old
     let changed = false
+    let used_kdtree = false
+    let kd_result = PoseSearchResult.empty()
+    let want_kd = should_use_kdtree(pose_search_mode, library_total_frames(lib))
     if due {
-        if !search_library(actor_id, mover, lib, ci, pages, req, old, details, adaptations, postures, rigs, mut out) {
-            return EvalMoverResult.failed()
+        if want_kd {
+            used_kdtree = true
+            let kd_cfg = resolve_kd_search_config(kd_configs, lib_id)
+            let ok = if kd_trees.get_view(lib_id) is .Some(kd_cow) {
+                let (k_ok, k_res) = search_library_kdtree(
+                    actor_id, mover, lib, ci, pages, kd_cow.view(), kd_cfg,
+                    req, old, details, adaptations, postures, rigs, mut out,
+                )
+                kd_result = k_res
+                k_ok
+            } else {
+                let tmp_kd = build_library_kd_index(lib, pages)
+                let (k_ok, k_res) = search_library_kdtree(
+                    actor_id, mover, lib, ci, pages, tmp_kd, kd_cfg,
+                    req, old, details, adaptations, postures, rigs, mut out,
+                )
+                kd_result = k_res
+                k_ok
+            }
+            if !ok { return EvalMoverResult.failed() }
+        } else {
+            if !search_library(actor_id, mover, lib, ci, pages, req, old, details, adaptations, postures, rigs, mut out) {
+                return EvalMoverResult.failed()
+            }
         }
         let c = out.top[0u64]
         let same_inc = match incumbent { .Some((ip, il)) => ip == c.page && il == c.local, .None => false }
@@ -659,17 +920,23 @@ priv fn evaluate_mover(
         [pe_math.f32_clamp(ratio / rate, 0.8f32, 1.19f32), pe_math.f32_clamp(yaw, -0.52f32, 0.52f32), pe_math.f32_min(slope, 0.48f32), rate],
     ]
     state[2u64][3u64] = rate
-    EvalMoverResult { ok: true, state, choice: move out, due, changed, points: lib.points.to_u64(), req }
+    EvalMoverResult { ok: true, state, choice: move out, due, changed, points: lib.points.to_u64(), req, used_kdtree, kd_result }
 }
 
 /// Update all `Mover`, `MotionDetails`, and `Follower` entities during `PrePhysics`.
-/// Uses `std.sync.SimPool.par_chunks_mut` automatically when 4+ movers exist (1T == 4T bit-exact).
+/// Uses PCA + Balanced KD-Tree fast path automatically when a library exceeds 2,048 frames
+/// or `pose_search_mode == .KdTree`, and `SimPool.par_chunks_mut` when 4+ movers exist (`1T == 4T` bit-exact).
 @deterministic
-pub fn matcher_update(
+pub fn matcher_update_ex(
     tick: u32,
+    pose_search_mode: PoseSearchMode,
     libraries: pe_codec.SortedMap<LibraryComponent>,
     contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
     pages: pe_codec.SortedMap<MotionPageComponent>,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    mut kd_inertializers: pe_codec.SortedMap<std.Cow<PoseInertializer>>,
+    mut kd_last_results: pe_codec.SortedMap<PoseSearchResult>,
     mut movers: pe_codec.SortedMap<MoverComponent>,
     mut details: pe_codec.SortedMap<MotionDetailsComponent>,
     mut followers: pe_codec.SortedMap<FollowerComponent>,
@@ -686,14 +953,22 @@ pub fn matcher_update(
             std.sync.SimPool.par_chunks_mut<EvalMoverResult>(mut results.items.slice_mut(0u64, n_movers), 1u64, |idx, mut slice| {
                 if movers.key_at(idx) is .Some(id) {
                     let m = movers.val(idx)
-                    slice[0u64] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+                    slice[0u64] = evaluate_mover_ex(
+                        id, m, tick, false, pose_search_mode,
+                        libraries, contact_indices, pages, kd_trees, kd_configs,
+                        details.get_view(id), adaptations, postures, rigs,
+                    )
                 }
             })
         } else {
             for idx in 0u64..n_movers {
                 if movers.key_at(idx) is .Some(id) {
                     let m = movers.val(idx)
-                    results[idx] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+                    results[idx] = evaluate_mover_ex(
+                        id, m, tick, false, pose_search_mode,
+                        libraries, contact_indices, pages, kd_trees, kd_configs,
+                        details.get_view(id), adaptations, postures, rigs,
+                    )
                 }
             }
         }
@@ -710,6 +985,65 @@ pub fn matcher_update(
                 m.state = next_state
                 m.source_tick = tick
             })
+            let used_kd = results[idx].used_kdtree
+            let kd_res = results[idx].kd_result
+            if used_kd {
+                if results[idx].due && kd_res.frame_index != POSE_INVALID_FRAME {
+                    let _ = kd_last_results.insert(id.clone(), kd_res)
+                }
+                let pts = results[idx].points
+                if kd_res.trigger_inertialize && results[idx].changed && !initial && pts > 0u64 {
+                    let vel_base = vel_block_offset(pts)
+                    let data_v = results[idx].choice.data.view_of()
+                    let s_tail = if data_v.len() > 4u64 { data_v[4u64..data_v.len()] } else { data_v }
+                    let prev_p = Vec.with_capacity<[f32; 3]>(pts)
+                    let prev_v = Vec.with_capacity<[f32; 3]>(pts)
+                    let next_p = Vec.with_capacity<[f32; 3]>(pts)
+                    let next_v = Vec.with_capacity<[f32; 3]>(pts)
+                    let det_v = details.get_view(id)
+                    for bi in 0u64..pts {
+                        let gp = if bi + 4u64 < data_v.len() { xyz(data_v[bi + 4u64]) } else { ZERO_V3 }
+                        let gv = matcher_vel(s_tail, bi, vel_base)
+                        let (pp, pv) = match det_v {
+                            .Some(d) => (
+                                if bi < d.history.len() { xyz(d.history[bi]) } else { gp },
+                                if d.history.len() > vel_base { matcher_vel(d.history.view_of(), bi, vel_base) } else { gv },
+                            )
+                            .None => (gp, gv)
+                        }
+                        prev_p.push(pp); prev_v.push(pv)
+                        next_p.push(gp); next_v.push(gv)
+                    }
+                    let dur = pe_math.f32_clamp(kd_res.blend_duration, 0.016f32, 2.0f32)
+                    if kd_inertializers.index_of(id) is .Some(iidx) {
+                        kd_inertializers.with_val_mut(iidx, |mut cow: std.Cow<PoseInertializer>| {
+                            let own = cow.edit()
+                            if own[0u64].bones.len() != pts { own[0u64] = PoseInertializer.new(pts) }
+                            own[0u64].trigger(prev_p.view_of(), prev_v.view_of(), next_p.view_of(), next_v.view_of(), dur)
+                        })
+                    } else {
+                        let inh = PoseInertializer.new(pts)
+                        inh.trigger(prev_p.view_of(), prev_v.view_of(), next_p.view_of(), next_v.view_of(), dur)
+                        let _ = kd_inertializers.insert(id.clone(), std.Cow.new(move inh))
+                    }
+                } else if kd_inertializers.index_of(id) is .Some(iidx) {
+                    kd_inertializers.with_val_mut(iidx, |mut cow: std.Cow<PoseInertializer>| {
+                        let own = cow.edit()
+                        for bi in 0u64..own[0u64].bones.len() {
+                            let b = own[0u64].bones[bi]
+                            if b.duration > 0.0f32 && b.elapsed < b.duration {
+                                b.elapsed = b.elapsed + DT_60HZ
+                                if b.elapsed >= b.duration {
+                                    b.pos_offset = ZERO_V3
+                                    b.vel_offset = ZERO_V3
+                                    b.duration = 0.0f32
+                                }
+                                own[0u64].bones[bi] = b
+                            }
+                        }
+                    })
+                }
+            }
             if details.index_of(id) is .Some(didx) {
                 let due = results[idx].due
                 let pts = results[idx].points
@@ -784,6 +1118,31 @@ pub fn matcher_update(
             flw.source_tick = tick
         })
     }
+}
+
+/// Legacy linear-only wrapper for `matcher_update_ex` (backwards-compatible signature).
+@deterministic
+pub fn matcher_update(
+    tick: u32,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    mut movers: pe_codec.SortedMap<MoverComponent>,
+    mut details: pe_codec.SortedMap<MotionDetailsComponent>,
+    mut followers: pe_codec.SortedMap<FollowerComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) fails { AnimError } {
+    let empty_kd = pe_codec.SortedMap.new<std.Cow<LibraryKdIndex>>()
+    let empty_cfg = pe_codec.SortedMap.new<PoseSearchConfig>()
+    let empty_inh = pe_codec.SortedMap.new<std.Cow<PoseInertializer>>()
+    let empty_res = pe_codec.SortedMap.new<PoseSearchResult>()
+    matcher_update_ex(
+        tick, .Linear, libraries, contact_indices, pages,
+        empty_kd, empty_cfg, mut empty_inh, mut empty_res,
+        mut movers, mut details, mut followers, adaptations, postures, rigs,
+    )?
 }
 
 /// Evaluate bounded motion `Warp` targets during `PostPhysics`.
@@ -891,7 +1250,43 @@ pub fn matcher_handle_intent(args: std.json.Value, mut movers: pe_codec.SortedMa
     "{\"accepted\":false,\"code\":1}"
 }
 
-/// Handle `match` Psychoscript query.
+/// Handle `match` Psychoscript query (with KD-Tree fast path when active).
+pub fn matcher_query_match_ex(
+    args: std.json.Value,
+    tick: u32,
+    pose_search_mode: PoseSearchMode,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    kd_trees: pe_codec.SortedMap<std.Cow<LibraryKdIndex>>,
+    kd_configs: pe_codec.SortedMap<PoseSearchConfig>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    details: pe_codec.SortedMap<MotionDetailsComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) -> str {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if movers.get_view(actor) is .Some(mover) {
+        let ev = evaluate_mover_ex(
+            actor, mover, tick, true, pose_search_mode,
+            libraries, contact_indices, pages, kd_trees, kd_configs,
+            details.get_view(actor), adaptations, postures, rigs,
+        )
+        if ev.ok {
+            if ev.used_kdtree {
+                return "{\"found\":true,\"state\":${json_fmt_v4_slice(ev.state)},\"costs\":${json_fmt_v4_slice(ev.choice.top[0u64].costs)},\"alternatives\":${json_fmt_v4_slice(ev.choice.alternatives())},\"rejected\":${json_fmt_v4_slice(ev.choice.rejected)},\"correction\":${json_fmt_v4_slice(ev.choice.correction)},\"sourceTick\":${tick},\"searchBackend\":\"kdtree\",\"kdNodesVisited\":${ev.kd_result.nodes_visited},\"kdLeavesVisited\":${ev.kd_result.leaves_visited},\"kdFrameIndex\":${ev.kd_result.frame_index}}"
+            }
+            return "{\"found\":true,\"state\":${json_fmt_v4_slice(ev.state)},\"costs\":${json_fmt_v4_slice(ev.choice.top[0u64].costs)},\"alternatives\":${json_fmt_v4_slice(ev.choice.alternatives())},\"rejected\":${json_fmt_v4_slice(ev.choice.rejected)},\"correction\":${json_fmt_v4_slice(ev.choice.correction)},\"sourceTick\":${tick}}"
+        }
+    }
+    let z6 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
+    let z2 = "[[0,0,0,0],[0,0,0,0]]"
+    let z3 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
+    "{\"found\":false,\"state\":${z6},\"costs\":${z2},\"alternatives\":${z3},\"rejected\":${z2},\"correction\":${z2},\"sourceTick\":0}"
+}
+
+/// Legacy linear-only wrapper for `matcher_query_match_ex`.
 pub fn matcher_query_match(
     args: std.json.Value,
     tick: u32,
@@ -904,17 +1299,12 @@ pub fn matcher_query_match(
     postures: pe_codec.SortedMap<PostureComponent>,
     rigs: pe_codec.SortedMap<RigComponent>,
 ) -> str {
-    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
-    if movers.get_view(actor) is .Some(mover) {
-        let ev = evaluate_mover(actor, mover, tick, true, libraries, contact_indices, pages, details.get_view(actor), adaptations, postures, rigs)
-        if ev.ok {
-            return "{\"found\":true,\"state\":${json_fmt_v4_slice(ev.state)},\"costs\":${json_fmt_v4_slice(ev.choice.top[0u64].costs)},\"alternatives\":${json_fmt_v4_slice(ev.choice.alternatives())},\"rejected\":${json_fmt_v4_slice(ev.choice.rejected)},\"correction\":${json_fmt_v4_slice(ev.choice.correction)},\"sourceTick\":${tick}}"
-        }
-    }
-    let z6 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
-    let z2 = "[[0,0,0,0],[0,0,0,0]]"
-    let z3 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
-    "{\"found\":false,\"state\":${z6},\"costs\":${z2},\"alternatives\":${z3},\"rejected\":${z2},\"correction\":${z2},\"sourceTick\":0}"
+    let empty_kd = pe_codec.SortedMap.new<std.Cow<LibraryKdIndex>>()
+    let empty_cfg = pe_codec.SortedMap.new<PoseSearchConfig>()
+    matcher_query_match_ex(
+        args, tick, .Linear, libraries, contact_indices, pages,
+        empty_kd, empty_cfg, movers, details, adaptations, postures, rigs,
+    )
 }
 
 /// Handle batch `clocks` Psychoscript query for an unbounded number of actors.

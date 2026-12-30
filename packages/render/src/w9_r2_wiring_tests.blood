@@ -1,0 +1,398 @@
+/// W9-R2 Live Wiring Verification Tests:
+/// 1. Lumen GI-1.0 Rich Textured Hits (`TracedScene.new_with_textures`, `Picture.traced`, `RayScene.new`)
+///    + Shared World-Space Radiance Cache (`Glossy.new_with_cache`, `rebind_radiance_cache`, `Painter.share_glossy_radiance_cache`)
+/// 2. Live Temporal SVGF / A-SVGF Path-Tracer Denoiser in `Painter.path_start` / `path_step` / `path_pixels` / `path_stop`
+///    vs legacy 2-pass spatial NLM when `temporal_denoise == false`
+/// 3. Nanite 2.0 1-Transform Cached SW Rasterizer + Micro-Voxel Foliage (`Cuts.foliage_voxels`)
+///    + Native `OP_MULTI_DRAW_INDIRECT` in `ModelVisibility`, `Cuts`, `SceneryOrder`, and `VisBufferPipelines`
+namespace pe_render
+
+priv fn w9_r2_stream_ops(d: pe_gpu_abi.GpuDevice) -> (Vec<str>, u32, u32, u32) {
+    let passes = Vec.new<str>()
+    let draw_ind = 0u32
+    let mdi = 0u32
+    let dispatches = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS || op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS {
+            let first = d.stream.cmds[at + 1u64].to_u64()
+            let len = d.stream.cmds[at + 2u64].to_u64()
+            if first + len <= d.stream.payload.len() {
+                passes.push(std.text.from_utf8_lossy(d.stream.payload.items.slice(first, first + len)))
+            }
+        } else if op == pe_gpu_abi.OP_DRAW_INDIRECT {
+            draw_ind += 1u32
+        } else if op == pe_gpu_abi.OP_MULTI_DRAW_INDIRECT {
+            mdi += 1u32
+        } else if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS || op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
+            dispatches += 1u32
+        }
+        at += words
+    }
+    (move passes, draw_ind, mdi, dispatches)
+}
+
+priv fn w9_r2_has_pass(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() { if list[i] == needle { return true } }
+    false
+}
+
+priv fn w9_r2_red_cyan_texture(slot: u32) -> Texture {
+    // Valid 64x64 material tile: left half bright red (255,0,0,255), right half bright cyan (0,255,255,255)
+    let edge = 64u32
+    let color = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    let response = Vec.with_capacity<u8>((edge * edge * 4u32).to_u64())
+    for _y in 0u32..edge {
+        for x in 0u32..edge {
+            if x < edge / 2u32 {
+                color.push(255u8); color.push(0u8); color.push(0u8); color.push(255u8)
+            } else {
+                color.push(0u8); color.push(255u8); color.push(255u8); color.push(255u8)
+            }
+            response.push(128u8); response.push(128u8); response.push(128u8); response.push(0u8)
+        }
+    }
+    let tile = art.MaterialTile { slot, edge, flags: 0u32, color: move color, response: move response }
+    let packet = art.prepare_material_from_tile(tile, .Rgba8, edge)
+    let layer = art.MaterialLayer.default_slot(slot, "w9_r2_red_cyan", 0u32)
+    Texture { layer, shared: false, packet: move packet, pending: false, finer: .None, mean: pe_math.vec3(0.5f32, 0.5f32, 0.5f32) }
+}
+
+priv fn w9_r2_smooth_quad_mesh() -> art.PrimitiveMesh {
+    // Smoothly tilted normals left (-X,+Z) to right (+X,+Z) with UVs centered inside left/right texels
+    let n_l = pe_math.vec3(-0.6f32, 0.0f32, 0.8f32).normalize()
+    let n_r = pe_math.vec3(0.6f32, 0.0f32, 0.8f32).normalize()
+    let verts: Vec<art.ModelVertex> = [
+        art.ModelVertex.new(pe_math.vec3(-1.0f32, -1.0f32, 0.0f32), n_l, pe_math.Vec2.new(0.1f32, 0.1f32)),
+        art.ModelVertex.new(pe_math.vec3( 1.0f32, -1.0f32, 0.0f32), n_r, pe_math.Vec2.new(0.9f32, 0.1f32)),
+        art.ModelVertex.new(pe_math.vec3( 1.0f32,  1.0f32, 0.0f32), n_r, pe_math.Vec2.new(0.9f32, 0.9f32)),
+        art.ModelVertex.new(pe_math.vec3(-1.0f32,  1.0f32, 0.0f32), n_l, pe_math.Vec2.new(0.1f32, 0.9f32)),
+    ]
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    art.PrimitiveMesh { source: "w9_r2_smooth_quad", vertices: move verts, indices: move idxs }
+}
+
+priv fn w9_r2_basic_picture(w: u32, h: u32, move models: Models, move textures: Textures) -> Picture {
+    let lens = Lens {
+        eye: pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        near: 0.1f32, far: 200.0f32, width: w, height: h
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: move models
+        textures: move textures
+        absent: 0u32
+        sky: SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 3.0f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+            solar: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 1.0f32)
+            lunar: none, aerial: none
+            ambient_gain: 1.0f32, ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32, display: world.Grade.default().compile().params
+            weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray
+        }
+        tier: .Standard, traces: true
+    }
+}
+
+test "w9_r2 GI-1.0 rich textured hits: live Picture.traced, TracedScene, and RayScene auto-rich & flat zero-overhead" {
+    // 1. Flat untextured box stays at ZERO rich rows (zero perf/memory regression)
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let plain_models = Models.none()
+    plain_models.meshes.push(box_mesh.clone())
+    plain_models.placed.push(Placed { mesh: 0u32, tag: 2001u32, look: Look {}, place: pe_math.Mat4.identity() })
+    let plain_pic = w9_r2_basic_picture(64u32, 64u32, move plain_models, Textures.none())
+    let plain_ts = plain_pic.traced()
+    assert plain_ts.rich_triangles == 0u64
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let plain_rs = RayScene.new(mut k, plain_ts.rows, 64u32, plain_ts.mesh)?
+    assert !plain_rs.has_rich_rows()
+    let e0 = pe_gpu_abi.CommandEncoder.new()
+    plain_rs.release(mut k, mut e0)
+    let f0 = k.submit(e0)?
+    assert k.dev.complete_fence(f0) && k.total() == 0u64
+
+    // 2. Live Picture.traced with smooth normals + 2x2 textured micro-card + chromatic HDR emissive RGB!
+    let rich_models = Models.none()
+    rich_models.meshes.push(w9_r2_smooth_quad_mesh())
+    rich_models.meshes.push(move box_mesh)
+    // Textured smooth quad (slot 7) + dark-albedo cyan neon sign (chromatic glow!)
+    rich_models.placed.push(Placed {
+        mesh: 0u32, tag: 2010u32
+        look: Look { texture: 7u32, color: pe_math.Vec3.one() }
+        place: pe_math.Mat4.identity()
+    })
+    rich_models.placed.push(Placed {
+        mesh: 1u32, tag: 2011u32
+        look: Look { color: pe_math.vec3(0.2f32, 0.2f32, 0.2f32), glow: pe_math.vec3(0.0f32, 4.0f32, 12.0f32) }
+        place: pe_math.Mat4.from_translation(pe_math.vec3(4.0f32, 0.0f32, 0.0f32))
+    })
+    let texs = Textures { format: .Rgba8, all: [w9_r2_red_cyan_texture(7u32)] }
+    let rich_pic = w9_r2_basic_picture(64u32, 64u32, move rich_models, move texs)
+    let rich_ts = rich_pic.traced()
+    // 2 triangles on smooth textured quad + 12 triangles on chromatic cyan emissive box = 14 rich triangles!
+    assert rich_ts.rich_triangles == 14u64
+    // Chromatic emissive box uses RICH_HIT_FLAG_EMISSIVE_RGB with scalar emission == 0 (no double counting!)
+    for p in rich_ts.mesh.placed {
+        if p.tag == 2011u32 { assert p.emission == 0.0f32 }
+    }
+
+    // Verify extracted rich rows decode exact smooth normal tilt, red/cyan micro-card, and HDR cyan emissive
+    let (per_shape, total_rich) = extract_mesh_rich_rows(rich_ts.mesh)
+    assert total_rich == 14u64
+    let saw_textured_split = false
+    let saw_cyan_emit = false
+    for s in 0u64..per_shape.len() {
+        for r in per_shape[s] {
+            let flags = r.words[3u64] & 0xffffu32
+            if (flags & art.RICH_HIT_FLAG_MICRO_CARD) != 0u32 {
+                let h_l = art.eval_rich_hit_cpu(r, 0.02f32, 0.02f32, pe_math.Vec3.unit_z(), pe_math.Vec3.one(), 0.0f32, pe_math.Vec3.one())
+                let h_r = art.eval_rich_hit_cpu(r, 0.95f32, 0.02f32, pe_math.Vec3.unit_z(), pe_math.Vec3.one(), 0.0f32, pe_math.Vec3.one())
+                if h_l.albedo.x > 0.7f32 && h_r.albedo.z > 0.7f32 && h_l.normal.x < -0.3f32 && h_r.normal.x > 0.3f32 {
+                    saw_textured_split = true
+                }
+            }
+            if (flags & art.RICH_HIT_FLAG_EMISSIVE_RGB) != 0u32 {
+                let h_e = art.eval_rich_hit_cpu(r, 0.25f32, 0.25f32, pe_math.Vec3.unit_y(), pe_math.vec3(0.2f32, 0.2f32, 0.2f32), 0.0f32, pe_math.Vec3.one())
+                if h_e.emissive_rgb.z > 10.0f32 && h_e.emissive_rgb.y > 3.5f32 && h_e.emissive_rgb.x < 0.2f32 {
+                    saw_cyan_emit = true
+                }
+            }
+        }
+    }
+    assert saw_textured_split && saw_cyan_emit
+
+    // 3. RayScene.new automatically packs rich rows AND preserves hi[0] across update_instances!
+    let rich_rs = RayScene.new(mut k, rich_ts.rows, 64u32, rich_ts.mesh)?
+    assert rich_rs.has_rich_rows()
+    let e_bld = pe_gpu_abi.CommandEncoder.new()
+    assert rich_rs.build(mut k, mut e_bld)
+    let f_bld = k.submit(e_bld)?
+    assert k.dev.complete_fence(f_bld)
+    rich_rs.update_instances(mut k, rich_ts.mesh)?
+    assert rich_rs.instances == 2u64
+    let e_rel = pe_gpu_abi.CommandEncoder.new()
+    rich_rs.release(mut k, mut e_rel)
+    let f_rel = k.submit(e_rel)?
+    assert k.dev.complete_fence(f_rel)
+    assert k.total() == 0u64 && k.dev.leases.live_count() == 0u64
+}
+
+test "w9_r2 GI-1.0 shared radiance cache: Glossy.new_with_cache & Painter.share_glossy_radiance_cache zero extra alloc" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let pic = w9_r2_basic_picture(64u32, 64u32, Models.none(), Textures.none())
+    let painter = Painter.new(mut k, pic, PainterOptions {})?
+
+    // W9-B1 wires Glossy.new_with_cache directly in Painter.over, so diffuse GI and glossy
+    // reflections already share a single RadianceCache buffer from frame 0 (0 duplicate VRAM).
+    assert painter.shares_radiance_cache()
+    let before_bytes = k.total()
+    assert painter.share_glossy_radiance_cache(mut k)?
+    let f_rc = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_rc)
+    let after_bytes = k.total()
+    assert after_bytes == before_bytes
+    // Calling a second time remains an idempotent zero-alloc no-op.
+    assert painter.share_glossy_radiance_cache(mut k)?
+    assert k.total() == after_bytes
+
+    // Direct Glossy.new_with_cache allocates ZERO radiance cache bytes up front and skips redundant glossy_rc_resolve!
+    let k2 = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let rc = RadianceCache.new(mut k2, RadianceCacheConfig.compact())?
+    let frame = k2.buffer(.Rest, "frame", GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+    let blank = Blank.new(mut k2)?
+    let samplers = Samplers.new(mut k2.dev)?
+    let gp = GlossyPrograms.new(mut k2.dev, .Apart)?
+    let of = GlossyInputs {
+        frame, depth: blank.flat, color: blank.flat, motion: blank.flat
+        notes: blank.numbers, separated: blank.numbers, between: samplers.smooth
+    }
+    let before_g = k2.total()
+    let g = Glossy.new_with_cache(mut k2, gp, 64u32, 64u32, of, [whole(0u32, frame)], rc.buffer, rc.config.cell_count())?
+    assert g.shares_radiance_cache()
+    assert g.rc_buf.id == rc.buffer.id
+    // Exact allocation delta is ONLY the 5 half-res glossy textures — ZERO radiance-cache bytes!
+    assert k2.total() - before_g == g.bytes()
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    g.record(mut enc, gp, 0u64, blank.flat)
+    // Only glossy_trace + glossy_filter + glossy_settle (3 dispatches); NO duplicate glossy_rc_resolve!
+    assert enc.stream.compute_dispatches == 3u32
+    let fg = k2.submit(enc)?
+    assert k2.dev.complete_fence(fg)
+    g.leave(mut k2)
+    let fg2 = k2.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k2.dev.complete_fence(fg2)
+    // Shared RadianceCache buffer is still alive (not double-freed by Glossy.leave!)
+    assert k2.total() == before_g
+    rc.leave(mut k2)
+}
+
+test "w9_r2 temporal SVGF live wiring in Painter.path_start / path_step / path_pixels vs legacy spatial NLM" {
+    let box_mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let models = Models.none()
+    models.meshes.push(move box_mesh)
+    models.placed.push(Placed { mesh: 0u32, tag: 2001u32, look: Look {}, place: pe_math.Mat4.identity() })
+    let pic = w9_r2_basic_picture(32u32, 32u32, move models, Textures.none())
+
+    let k = Keeper.new(32u32, 32u32, 1u64 << 28u64)
+    let painter = Painter.new(mut k, pic, PainterOptions {})?
+    painter.path_arm()
+    assert painter.next(mut k, pic, Onset { cut: true, jitter: false }) is .Ok(_)
+    let _ = k.dev.stream.clear()
+
+    // 1. Temporal SVGF enabled at interactive 2 SPP -> dispatches all 6 SVGF passes, ZERO legacy path_clean_band!
+    let r_start1 = painter.path_start_simple(mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}")
+    assert r_start1 is .Ok(_)
+    let r_step1 = painter.path_step(mut k, 500.0)
+    let .Ok(st1) = r_step1 else { assert false; return }
+    assert st1.contains("\"denoised\":true") && st1.contains("\"done\":\"samples\"")
+    let (passes1, _, _, dispatches1) = w9_r2_stream_ops(k.dev)
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_temporal_accumulate")
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_filter_moments")
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_1")
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_2")
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_4")
+    assert w9_r2_has_pass(passes1.view_of(), "svgf_atrous_8")
+    assert !w9_r2_has_pass(passes1.view_of(), "path tracer noise filter")
+    assert dispatches1 >= 8u32
+    assert painter.path_pixels(mut k, .None) is .Ok(_)
+
+    // 2. Second interactive frame reuses persistent SVGF ping-pong history buffers cleanly!
+    let f_f1 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_f1)
+    let mem_after_f1 = k.total()
+    k.dev.stream.clear()
+    assert painter.path_start_simple(mut k, "{\"samples\":2,\"bounces\":4,\"temporalDenoise\":true}") is .Ok(_)
+    assert painter.path_step(mut k, 500.0) is .Ok(_)
+    let f_f2 = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_f2)
+    // Zero history buffer growth on steady resolution!
+    assert k.total() <= mem_after_f1
+    painter.path_reset_temporal()
+
+    // 3. Legacy spatial NLM (`temporalDenoise: false, denoise: true`) stays 100% untouched!
+    k.dev.stream.clear()
+    assert painter.path_start_simple(mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"temporalDenoise\":false}") is .Ok(_)
+    let r_step_nlm = painter.path_step(mut k, 5000.0)
+    let .Ok(st_nlm) = r_step_nlm else { assert false; return }
+    assert st_nlm.contains("\"denoised\":true")
+    let (passes_nlm, _, _, _) = w9_r2_stream_ops(k.dev)
+    assert w9_r2_has_pass(passes_nlm.view_of(), "path tracer noise filter")
+    assert !w9_r2_has_pass(passes_nlm.view_of(), "svgf_temporal_accumulate")
+
+    // 4. Clean teardown releases all path + SVGF resources
+    painter.path_stop(mut k)
+    let f_end = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.dev.complete_fence(f_end)
+}
+
+test "w9_r2 Nanite 2.0 1-transform cached SW raster, micro-voxel foliage upload, and native MDI" {
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let base_nodes: Vec<art.ClusterNode> = [
+        cut_node(lo, hi, 0.12f32, [0u32, 9u32, 3u32], [1u32, 2u32]),
+        cut_node(lo, hi, 0.0f32, [32u32, 0u32, 6u32], [0u32, 0u32]),
+        cut_node(lo, hi, 0.0f32, [32u32, 6u32, 6u32], [0u32, 0u32]),
+    ]
+    let brick = art.FoliageVoxelBrick {
+        node_index: 0u32, occ_lo: 0xffff_ffffu32, occ_hi: 0x00ff_ffffu32
+        min: [-0.5f32, -0.5f32, -0.5f32], max: [0.5f32, 0.5f32, 0.5f32]
+        normal_oct: art.voxel_oct_encode(pe_math.Vec3.unit_y()), normal_cone_cos: 0.7f32
+        albedo_alpha: 0xff60_b040u32, dir_area: 0x80cc_ff99u32, area_scale: 0.72f32, source_tris: 256u32
+    }
+
+    // A. Standard non-voxel clustered mesh on portable device (no MDI, no voxels -> zero voxel memory)
+    let k_port = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let grp_plain = art.ClusterGroup { slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32, nodes: base_nodes.clone() }
+    let jobs_p = CutJobs {}
+    let _ = jobs_p.add(0u64, 1u32)
+    let .Some(cut_p) = Cuts.new(mut k_port, [grp_plain], jobs_p, [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })? else { assert false; return }
+    assert cut_p.foliage_voxels is .None && cut_p.foliage_voxel_count == 0u32 && !cut_p.has_mdi
+    jobs_p.reset()
+    jobs_p.submit(0u64, 0u32, pe_math.Mat4.identity(), CutLooks {})
+    cut_p.prepare(mut k_port, jobs_p, 1.0f32, true, 1.0f32)?
+    let inst_buf = k_port.buffer(.Geometry, "inst", 256u64, gpu.BUF_VERTEX)?
+    let e_p = pe_gpu_abi.CommandEncoder.new()
+    cut_p.draw(mut e_p, inst_buf, 64u32, .None)
+    let _ = k_port.submit(e_p)?
+    let (_, di_p, mdi_p, _) = w9_r2_stream_ops(k_port.dev)
+    assert di_p == 1u32 && mdi_p == 0u32
+    cut_p.give_back(mut k_port)
+    k_port.release_buffer(.Geometry, inst_buf)
+    let fp = k_port.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k_port.dev.complete_fence(fp) && k_port.total() == 0u64
+
+    // B. Micro-voxel foliage clustered mesh on MDI + Subgroups device!
+    let k_mdi = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    k_mdi.dev.set_features(pe_gpu_abi.FEAT_SUBGROUPS | pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT)
+    let grp_vox = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 1u32, pixels: 1.25f32
+        nodes: move base_nodes, foliage_voxels: [brick]
+    }
+    let jobs_v = CutJobs {}
+    let _ = jobs_v.add(0u64, 1u32)
+    let _ = jobs_v.add(0u64, 2u32)
+    let .Some(cut_v) = Cuts.new(mut k_mdi, [grp_vox], jobs_v, [], CutSetup { budget: 1u64 << 20u64, native: true, binding: 1u64 << 28u64 })? else { assert false; return }
+    assert cut_v.foliage_voxels is .Some(_) && cut_v.has_mdi
+    jobs_v.reset()
+    // Submit both elements with the same instance to also exercise contiguous MDI batch coalescing!
+    jobs_v.submit(0u64, 0u32, pe_math.Mat4.identity(), CutLooks { foliage: true })
+    jobs_v.submit(1u64, 0u32, pe_math.Mat4.identity(), CutLooks { foliage: true })
+    cut_v.prepare(mut k_mdi, jobs_v, 1.0f32, true, 1.0f32)?
+    assert cut_v.foliage_voxel_count == 2u32
+    // Second unchanged prepare uploads 0 bytes via `foliage_mirror`
+    let before_cmds = k_mdi.dev.stream.cmds.len()
+    cut_v.prepare(mut k_mdi, jobs_v, 1.0f32, true, 1.0f32)?
+    assert k_mdi.dev.stream.cmds.len() == before_cmds
+
+    let inst_v = k_mdi.buffer(.Geometry, "inst_v", 256u64, gpu.BUF_VERTEX)?
+    k_mdi.dev.stream.clear()
+    let e_v = pe_gpu_abi.CommandEncoder.new()
+    cut_v.draw(mut e_v, inst_v, 64u32, .None)
+    let _ = k_mdi.submit(e_v)?
+    let (_, di_v, mdi_v, _) = w9_r2_stream_ops(k_mdi.dev)
+    // Two contiguous same-instance draws coalesced into ONE native OP_MULTI_DRAW_INDIRECT!
+    assert di_v == 0u32 && mdi_v == 1u32
+
+    // C. Verify scene_order & visbuffer MDI resolve helpers emit OP_MULTI_DRAW_INDIRECT on MDI device!
+    k_mdi.dev.stream.clear()
+    let dummy_args = k_mdi.buffer(.Rest, "args", 64u64, gpu.BUF_INDIRECT)?
+    let e_so = pe_gpu_abi.CommandEncoder.new()
+    encode_scene_order_draw_indirect(mut e_so, dummy_args, 0u32, 3u32, k_mdi.dev.has_multi_draw_indirect())
+    let _ = k_mdi.submit(e_so)?
+    let (_, di_so, mdi_so, _) = w9_r2_stream_ops(k_mdi.dev)
+    assert di_so == 0u32 && mdi_so == 1u32
+
+    // Clean teardown (zero leak!)
+    cut_v.give_back(mut k_mdi)
+    k_mdi.release_buffer(.Geometry, inst_v)
+    k_mdi.release_buffer(.Rest, dummy_args)
+    let fm = k_mdi.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k_mdi.dev.complete_fence(fm) && k_mdi.total() == 0u64
+
+    // D. Verify ModelVisibility compiles 1-transform cached + foliage voxel pipelines & releases with zero leaks
+    let k_mv = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    k_mv.dev.set_features(pe_gpu_abi.FEAT_SUBGROUPS | pe_gpu_abi.FEAT_MULTI_DRAW_INDIRECT)
+    let pic_mv = w9_r2_basic_picture(64u32, 64u32, Models.none(), Textures.none())
+    let painter_mv = Painter.new(mut k_mv, pic_mv, PainterOptions {})?
+    let base_mv_bytes = k_mv.total()
+    let mv = ModelVisibility.new(mut k_mv, [64u32, 64u32], painter_mv.signals, painter_mv.module, painter_mv.surfaces.absent)?
+    assert mv.has_mdi && mv.subgroups
+    painter_mv.visibility.push(move mv)
+    painter_mv.release_visibility(mut k_mv)
+    let fmv = k_mv.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k_mv.dev.complete_fence(fmv) && k_mv.total() == base_mv_bytes
+}

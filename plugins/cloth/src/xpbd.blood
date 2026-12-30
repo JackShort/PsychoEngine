@@ -621,14 +621,11 @@ pub fn ClothTopology.from_pattern(
     topo
 }
 
-pub fn ClothTopology.from_mesh(
-    move positions: Vec<pe_math.Vec3>,
-    move triangles: Vec<[u32; 3]>,
-    pinned: [bool],
-    params: ClothParams,
-) -> ClothTopology {
+/// A material refit changes areas without changing connectivity or colors.
+/// Share the exact same area density and small-triangle floor with initial sewing.
+@budget(max_heap_allocs: 0)
+priv fn accumulate_cloth_masses(positions: [pe_math.Vec3], triangles: [[u32;3]], mut masses: [f32]) {
     let n = positions.len()
-    let masses = Vec.filled<f32>(n, 0.0f32)
     for ti in 0u64..triangles.len() {
         let tri = triangles[ti]
         let i0 = tri[0u64]
@@ -641,6 +638,17 @@ pub fn ClothTopology.from_mesh(
         masses[i1.to_u64()] = masses[i1.to_u64()] + tri_mass / 3.0f32
         masses[i2.to_u64()] = masses[i2.to_u64()] + tri_mass / 3.0f32
     }
+}
+
+pub fn ClothTopology.from_mesh(
+    move positions: Vec<pe_math.Vec3>,
+    move triangles: Vec<[u32; 3]>,
+    pinned: [bool],
+    params: ClothParams,
+) -> ClothTopology {
+    let n = positions.len()
+    let masses = Vec.filled<f32>(n, 0.0f32)
+    accumulate_cloth_masses(positions,triangles,mut masses.slice_mut(0u64,n))
     let inv_masses = Vec.with_capacity<f32>(n)
     for i in 0u64..n {
         let is_pin = i < pinned.len() && pinned[i]
@@ -740,6 +748,9 @@ pub struct TearEvent {
 // ============================================================================
 
 pub struct XpbdClothSim {
+    /// Optional maximum distances from the fully posed pin_targets, in metres.
+    /// A negative value leaves the control free. Zero is a hard pin.
+    pub max_travel: Vec<f32> = []
     pub positions: Vec<pe_math.Vec3>
     pub prev_positions: Vec<pe_math.Vec3>
     pub velocities: Vec<pe_math.Vec3>
@@ -862,6 +873,7 @@ pub fn XpbdClothSim.clone_sim(s: XpbdClothSim) -> XpbdClothSim {
     for i in 0u64..s.tethers.len() { tethers.push(s.tethers[i]) }
     XpbdClothSim {
         positions: move pos, prev_positions: move prev, velocities: move vel,
+        max_travel: s.max_travel.clone(),
         rest_positions: move rest, pin_targets: move pins, inv_masses: move inv,
         normals: move norm, triangles: move tris, triangle_active: move tri_a,
         distance_constraints: move dc, distance_batches: move db,
@@ -1656,6 +1668,61 @@ priv fn cpu_is_fan_neighbor(fans: [u32], node_i: u64, node_j: u32) -> bool {
     false
 }
 
+/// Fitted cloth can move a known distance from the skinned surface.
+/// Negative limits are loose. Pins interpolate in predict.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn outside_travel(p: pe_math.Vec3, center: pe_math.Vec3, limit: f32) -> Option<pe_math.Vec3> {
+    if limit <= 0.0f32 { return .None }
+    let d = p.sub(center)
+    let length2 = d.length_squared()
+    if length2 <= limit*limit || length2 <= 1.0e-20f32 { return .None }
+    .Some(center.add(d.scale(limit/sqrt_f32(length2))))
+}
+
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn limit_pose_travel(limits: [f32], target: [pe_math.Vec3],
+    mut x: [f32], mut y: [f32], mut z: [f32]) {
+    for i in 0u64..limits.len() {
+        if outside_travel(pe_math.Vec3.new(x[i],y[i],z[i]),target[i],limits[i]) is .Some(q) {
+            x[i] = q.x
+            y[i] = q.y
+            z[i] = q.z
+        }
+    }
+}
+
+/// A collider proxy may be larger than the fitted body. Keep contact
+/// friction and bound the accepted speed by the post-friction speed so
+/// even a contradictory projection cannot add kinetic energy.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn finish_pose_travel(limits: [f32], target: [pe_math.Vec3], last: bool, inv_dt: f32,
+    mut x: [f32], mut y: [f32], mut z: [f32], old_x: [f32], old_y: [f32], old_z: [f32],
+    mut vx: [f32], mut vy: [f32], mut vz: [f32]) {
+    for i in 0u64..limits.len() {
+        let p = target[i]
+        if last && limits[i] == 0.0f32 {
+            x[i] = p.x
+            y[i] = p.y
+            z[i] = p.z
+            continue
+        }
+        let current = pe_math.Vec3.new(x[i],y[i],z[i])
+        let .Some(q) = outside_travel(current,p,limits[i]) else { continue }
+        let prev = pe_math.Vec3.new(old_x[i],old_y[i],old_z[i])
+        let speed = pe_math.f32_min(40.0f32,vec_len(current.sub(prev))*inv_dt)
+        let v = vec_limit(q.sub(prev).scale(inv_dt),speed)
+        x[i] = q.x
+        y[i] = q.y
+        z[i] = q.z
+        vx[i] = v.x
+        vy[i] = v.y
+        vz[i] = v.z
+    }
+}
+
 /// Apply unilateral Long-Range Attachment (LRA) tether projection to SoA positions (mirror of `sim_xpbd.wgsl::solve_lra_node`).
 @deterministic
 priv fn apply_lra_tethers_soa(
@@ -2029,7 +2096,12 @@ pub fn resolve_multi_layer_cloths(mut sims: [XpbdClothSim], dt: f32, passes: u32
                 }
             }
             if corr_w > 0.0f32 {
-                deltas[idx] = corr.scale(1.0f32 / corr_w)
+                let d = corr.scale(1.0f32 / corr_w)
+                if li < sims[gi].max_travel.len() &&
+                    outside_travel(pi.add(d),sims[gi].pin_targets[li],sims[gi].max_travel[li]) is .Some(q) {
+                    d = q.sub(pi)
+                }
+                deltas[idx] = d
             }
         }
 
@@ -2042,6 +2114,9 @@ pub fn resolve_multi_layer_cloths(mut sims: [XpbdClothSim], dt: f32, passes: u32
             if sims[gi].inv_masses[li] <= 0.0f32 { continue }
             let u = d.scale(1.0f32 / sqrt_f32(d2))
             sims[gi].positions[li] = sims[gi].positions[li].add(d)
+            if li < sims[gi].max_travel.len() {
+                sims[gi].prev_positions[li] = sims[gi].prev_positions[li].add(d)
+            }
             if dt > 1.0e-5f32 {
                 let v = sims[gi].velocities[li]
                 let vn = v.dot(u)
@@ -2589,6 +2664,9 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                     if w3 > 0.0f32 { let np = p3.add(q3.scale(w3 * factor)); px_m[i3] = np.x; py_m[i3] = np.y; pz_m[i3] = np.z }
                 }
             }
+            if sim.max_travel.len() == n_verts {
+                limit_pose_travel(sim.max_travel.view_of(), sim.pin_targets.view_of(), mut px_m, mut py_m, mut pz_m)
+            }
         }
 
         if use_lra {
@@ -2823,6 +2901,11 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                 let nv = vec_limit(pos.sub(prev).scale(inv_sub_dt), 40.0f32)
                 vx_m[i_c] = nv.x; vy_m[i_c] = nv.y; vz_m[i_c] = nv.z
             }
+        }
+
+        if sim.max_travel.len() == n_verts {
+            finish_pose_travel(sim.max_travel,sim.pin_targets,left == 1u32,inv_sub_dt,
+                mut px_m,mut py_m,mut pz_m,ppx_m,ppy_m,ppz_m,mut vx_m,mut vy_m,mut vz_m)
         }
 
         // 5. Opt-in strain-based tearing

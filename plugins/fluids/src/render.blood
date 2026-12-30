@@ -1300,11 +1300,13 @@ pub struct FluidsRenderInst {
     pub scene_copy_view: pe_gpu_abi.TextureView
     pub coarse: CoarseGpu
     pub detail: Option<DetailGpu>
+    pub hetero: Option<HeterogeneousGpu>
 
     pub last_tick: Option<u32>
     pub last_ground_gen: u32
     pub has_coarse_visible: bool
     pub has_detail_active: bool
+    pub has_hetero_active: bool
     pub should_step_sim: bool
     pub compact_profile: bool
     pub passes_encoded: u64
@@ -1323,10 +1325,12 @@ pub fn FluidsRenderInst.new_with_frame_layout(
         extent: [w, h], frame_bgl, scene_copy, scene_copy_view,
         coarse: move coarse,
         detail: .None,
+        hetero: .None,
         last_tick: .None,
         last_ground_gen: 0u32,
         has_coarse_visible: false,
         has_detail_active: false,
+        has_hetero_active: false,
         should_step_sim: false,
         compact_profile: false,
         passes_encoded: 0u64,
@@ -1336,6 +1340,53 @@ pub fn FluidsRenderInst.new_with_frame_layout(
 
 pub fn FluidsRenderInst.has_detail_gpu(inst: FluidsRenderInst) -> bool {
     inst.detail is .Some(_)
+}
+
+pub fn FluidsRenderInst.has_heterogeneous_gpu(inst: FluidsRenderInst) -> bool {
+    inst.hetero is .Some(_)
+}
+
+/// Lazily decodes and attaches an `SVT1` sparse volume to `FluidsRenderInst` for GPU
+/// multi-scatter volume shadows, Deep Opacity Maps, and Planck blackbody fire raymarching.
+pub fn FluidsRenderInst.attach_svt1(
+    mut inst: FluidsRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    svt_bytes: [u8],
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    let svt = RuntimeSvtVolume.decode_svt1(svt_bytes)?
+    inst.attach_svt1_volume(mut device, svt, img_width, img_height, cfg)
+}
+
+/// Attaches a decoded `RuntimeSvtVolume` (from `SVT1` or `RuntimeSvtVolume.from_gas_region`)
+/// into `FluidsRenderInst`, retiring any previous heterogeneous volume GPU resources cleanly.
+pub fn FluidsRenderInst.attach_svt1_volume(
+    mut inst: FluidsRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    svt: RuntimeSvtVolume,
+    img_width: u32 = 0u32,
+    img_height: u32 = 0u32,
+    cfg: FluidsHeteroConfig = FluidsHeteroConfig.default(),
+) -> Result<(), str> {
+    let w = if img_width > 0u32 { img_width } else { inst.extent[0u64] }
+    let h = if img_height > 0u32 { img_height } else { inst.extent[1u64] }
+    let prev = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+    if prev is .Some(old_h) { old_h.retire_all(mut device) }
+    let next = HeterogeneousGpu.new(mut device, svt, w, h, cfg) catch {
+        e => return .Err("attach heterogeneous volume: ${e}")
+    }
+    inst.hetero = .Some(move next)
+    inst.has_hetero_active = true
+    .Ok(())
+}
+
+/// Detaches and retires any active heterogeneous `SVT1` volume GPU resources.
+pub fn FluidsRenderInst.clear_svt1(mut inst: FluidsRenderInst, mut device: pe_gpu_abi.GpuDevice) {
+    let prev = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+    if prev is .Some(old_h) { old_h.retire_all(mut device) }
+    inst.has_hetero_active = false
 }
 
 pub fn FluidsRenderInst.keeps_history(_inst: FluidsRenderInst, sim: FluidsState) -> bool {
@@ -1407,6 +1458,8 @@ pub fn FluidsRenderInst.report_json(inst: FluidsRenderInst) -> std.json.Value {
     m.put("coarseFlowStride", ju32(inst.coarse.flow_stride))
     m.put("detailActive", jbool(inst.has_detail_active))
     m.put("detailAllocated", jbool(inst.detail is .Some(_)))
+    m.put("heteroActive", jbool(inst.has_hetero_active))
+    m.put("heteroAllocated", jbool(inst.hetero is .Some(_)))
     match inst.detail {
         .Some(d) => {
             m.put("detailSlots", ju32(d.slots))
@@ -1489,7 +1542,7 @@ pub fn FluidsRenderInst.encode_with_frame(
     color_image: Option<u32> = .None,
     motion_view: u32 = 0u32,
 ) fails { pe_plugin.PluginError } {
-    if !inst.has_coarse_visible && !inst.has_detail_active {
+    if !inst.has_coarse_visible && !inst.has_detail_active && !inst.has_hetero_active {
         return
     }
 
@@ -1637,6 +1690,14 @@ pub fn FluidsRenderInst.encode_with_frame(
 
                     enc.end_compute_pass()
                     inst.passes_encoded += 39u64
+                }
+            }
+
+            // 3. Heterogeneous multi-scatter SVT1 volume shadows + blackbody march (3 compute dispatches)
+            if inst.has_hetero_active {
+                if inst.hetero is .Some(h) {
+                    h.encode_precompute(mut enc)
+                    inst.passes_encoded += h.pass_count()
                 }
             }
         }
@@ -1972,6 +2033,14 @@ pub impl pe_plugin.RenderPlugin<FluidsState, FluidsRenderInst> for FluidsRenderP
         }
         let extra: [u32; 4] = [inst.coarse.flow_stride, det_slots, sun_cols, 0u32]
         upload_uniforms(mut device, inst.coarse.uniform, ids, sun, extra)?
+
+        if inst.has_hetero_active {
+            let taken_h = std.mem.replace(mut inst.hetero, Option<HeterogeneousGpu>.None)
+            if taken_h is .Some(hg) {
+                hg.sync_from_frame(mut device, frame)?
+                inst.hetero = .Some(move hg)
+            }
+        }
     }
 
     fn encode(

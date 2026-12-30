@@ -99,6 +99,17 @@ int dx12RemoveDevice(const Context &) {
     return -2;
 }
 
+int querySurfaceHdr(const Context &, SurfaceHdr *out) {
+    if (!out)
+        return -1;
+    *out = {};
+    return -2;
+}
+
+int configureSurface(Context &, const SurfaceCfg &, std::string &) {
+    return 0;
+}
+
 std::filesystem::path cacheDirectory() {
     if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
         return std::filesystem::path(xdg) / "PsychoEngine" / "dawn-cache";
@@ -127,3 +138,27 @@ int dispatchNativeUpscaler(Job &, UpscalerResource &, const Texture &, const Tex
 }
 
 } // namespace pe::platform
+
+extern "C" {
+
+PE_WGPU_EXPORT int pe_wgpu_surface_configure_hdr(pe::Q id, const pe::SurfaceCfg *cfg) {
+    auto c = pe::find(id);
+    if (!c || !cfg)
+        return -1;
+    std::string err;
+    return pe::platform::configureSurface(*c, *cfg, err) ? -2 : 0;
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_query_hdr(pe::Q id, pe::SurfaceHdr *out) {
+    auto c = pe::find(id);
+    if (!c || !out)
+        return -1;
+    return pe::platform::querySurfaceHdr(*c, out);
+}
+
+PE_WGPU_EXPORT int pe_wgpu_surface_set_hdr10_metadata(pe::Q id, float, float, float, float, float) {
+    auto c = pe::find(id);
+    return c ? 0 : -1;
+}
+
+} // extern "C"
