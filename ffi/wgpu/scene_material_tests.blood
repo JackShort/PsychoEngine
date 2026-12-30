@@ -2,14 +2,14 @@
 namespace pe.ffi.wgpu
 
 /// Puts the materials on the models that a painter draws.
-fn wear(mut k: pe_render.Keeper, mut painter: pe_render.Painter, l: world.MaterialLibrary, worn: [str], notes: bool) needs { std.test.Asserts } {
+fn wear(mut k: pe_render.Keeper, mut painter: pe_render.Painter, l: world.MaterialLibrary, worn: [str], notes: bool, texture: Option<pe_render.SurfaceLook> = .None) needs { std.test.Asserts } {
     if painter.dress_in(mut k, l, "", pe_render.MaterialSetup { notes }) is .Err(why) { std.test.assert_eq("materials", why, "") }
     let (book, slabs) = (pe_render.MaterialBook.of([]), pe_render.SlabRows.new())
     painter.scene[0u64].wear[0u64].table.teach(l, mut book, |_: str| world.NO_SURFACE_LAYER)
     let actors = painter.scene[0u64].lists.take_actors()
     for i in 0u64..actors.len() {
         let .Some(known) = book.material(worn[i]) else { continue }
-        let ask = pe_render.PaintAsk { part: pe_render.PartFinish { roughness: 0.8f32 }, material: .Some(known.material), program: known.program }
+        let ask = pe_render.PaintAsk { part: pe_render.PartFinish { roughness: 0.8f32, surface: texture }, material: .Some(known.material), program: known.program }
         let (paint, _) = pe_render.paint_piece(ask, art.Finish {}, art.Finish {}, book.tables, mut slabs)
         actors[i].parts[0u64].paints[0u64] = paint
     }
@@ -26,6 +26,20 @@ priv fn dressed(mut k: pe_render.Keeper, p: pe_render.Picture, l: world.Material
     }
     wear(mut k, mut painter, l, worn, once)
     .Some(move painter)
+}
+
+/// The same picture of models that wear a texture so large that it comes in tiles, and the tiles that its
+/// surfaces ask for.
+priv fn worn_in_tiles(ctx: u64, p: pe_render.Picture, l: world.MaterialLibrary, worn: [str], once: bool) -> (Vec<u32>, Vec<u32>) needs { WgpuRaw, std.test.Asserts } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return ([], []) } }
+    painter.let_models_move(mut k, p.models) catch { _ => { assert false; return ([], []) } }
+    wear(mut k, mut painter, l, worn, once, .Some(pe_render.SurfaceLook { slot: 0u32 }))
+    let seen = drawn_heard(ctx, mut k, mut painter, p, 40u32)
+    assert painter.wear.has_tiles() && (painter.scene[0u64].wear[0u64].drawn_once() > 0u32) == once
+    let asked = painter.wear.tiles.requests()
+    WgpuRaw.clear_resources(ctx)
+    (seen, asked)
 }
 
 /// A picture of `p` whose models wear these. Beside it how many runs of pieces drew their geometry once.
@@ -77,6 +91,25 @@ test "models of a running scene wear a game's materials" {
         // A strip with holes throws a shadow with holes: beside it, dark lines and lit ones take turns.
         let dark = |x: u32| -> bool { let c = at(x, 45u32); c.0 + c.1 + c.2 < 60i32 }
         assert dark(63u32) && !dark(66u32) && dark(70u32)
+    }
+}
+
+test "models that draw their geometry once ask for the tiles of their textures" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let l = some_materials()
+        let (p, worn) = worn_scene()
+        for i in 0u64..worn.len() { if worn[i] == "light" || worn[i] == "holes" || worn[i] == "" { worn[i] = "plain" } }
+        let wall = checkered_texture(0u32, [96u8, 128u8, 72u8], [74u8, 102u8, 56u8], 210u8, 0u8)
+        wall.layer.virtual_edge = .Some(4096u32)
+        p.textures = pe_render.Textures { format: .Rgba8, all: [move wall] }
+        let (twice, wanted) = worn_in_tiles(ctx, p, l, worn.view_of(), false)
+        let (once, asked) = worn_in_tiles(ctx, p, l, worn.view_of(), true)
+        // A pass with other images than its program writes leaves the whole picture black.
+        std.test.assert_eq("drawn once and twice", unlike(once, twice, 24u32), 0u64)
+        assert twice.len() > 0u64 && !wanted.is_empty()
+        std.test.assert_eq("tiles asked for", asked.len(), wanted.len())
     }
 }
 
