@@ -234,8 +234,10 @@ def become(program, *args):
 def adapter(folder, name, clang):
     """Make `folder/name.exe`, which runs `folder/name.py`, and return it."""
     program = folder / (name + ".exe")
+    # Venom fingerprints its compiler executable. A new COFF timestamp on
+    # this otherwise identical launcher used to invalidate every shard.
     subprocess.run([clang, "-O1", "-Wall", "-Werror", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld",
-                    str(Path(__file__).parent / "windows/launch.c"), "-o", str(program)],
+                    "-Wl,/timestamp:0", str(Path(__file__).parent / "windows/launch.c"), "-o", str(program)],
                    check=True, stdin=subprocess.DEVNULL)
     os.environ["PE_LAUNCH_PYTHON"] = sys.executable
     return program
