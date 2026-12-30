@@ -11,6 +11,38 @@ PsychoEngine has two tiers of extensions, both 100% pure Venom (`caps: []`, zero
 
 ---
 
+## Deciding What Goes in Engine Core vs. a Plugin
+
+PsychoEngine follows the **Unreal Engine 5/6 extension-seam model**: keep the engine core lean, fast for 1,000-unit baseline games, and free of optional feature bloat; put optional/specialized systems in **opt-in plugins (`plugins/*`)** behind narrow, generic engine-owned swap points. (See also [`AGENTS.md`](AGENTS.md) for contributor & zero-cost dormancy rules.)
+
+### Decision matrix
+
+| Question | Keep in **Core (`packages/*`)** | Put in a **Plugin (`plugins/*`)** |
+| :--- | :--- | :--- |
+| **Who needs it?** | Almost every shipping 3D game (default LBS skinning, base forward/depth/shadow/motion pass, built-in TSR, rigid-body physics, `Arcade` tick & `std.Cow` rollback). | Only some games, or only opted-in hero actors inside a game (DQ skinning, corrective shapes, ML Deformer, hair groom, cloth, ocean, fluids, destruction, VFX Niagara, crowds, vehicles, VOIP, cutscene video). |
+| **Is it an alternative or upgrade?** | No — it is the default baseline. | Yes — it swaps out or layers onto a working baseline (custom deformers over LBS; DLSS/FSR/XeSS/MetalFX over TSR; VSM over CSM; FFT bloom over pyramid bloom; RVT, Burley SSS profiles, Eye, ReSTIR/MegaLights/NRC/HWRT). |
+| **Is it authoring / offline only?** | Never — shipped players must carry `0 B` of offline cookers, bakers, importers, or diagnostic tools. | Yes — author-only plugins (`pe-terrain`, `pe-pcg`, `pe-importers`, `pe-cinema`, `pe-modeler`, `pe-fluid-studio`, `pe-light-baker`, offline path tracer) stay out of `player-desktop` and `player-web`. |
+| **Does it add WGSL or native FFI weight?** | Minimal, shared across all games. | Large shaders, vendor SDKs, or OS frameworks (`MetalFX`, MediaFoundation/AVFoundation, OpenSSL/TLS, `ufbx`). |
+| **Coupling vs. seam cost** | Tightly coupled to core bind groups, cluster residency, or physics contact/rollback loops — keep in core **only if strictly O(1) dormant** (`0` GPU leases, `0` heap allocs, `0` per-actor scans when off). | Cleanly expressible through one of the 5 engine-owned seams below. |
+
+### Engine-owned swap & extension seams
+
+When adding an optional capability, **do not** add new fields/passes directly to `PainterExtras`, `StageMotion`, `LivingModels`, or core `.wgsl` shaders. Hook into (or minimally extend) one generic engine seam:
+
+1. **Mesh Deformation / Skinning Swap Point** *(UE `UMeshDeformer`)*: `LivingModels.vertex_jobs` + `VertexMotion` + `SKIN_REPLACED` bypass + shared HWRT BLAS view. Core owns zero-overhead default GPU LBS; plugins (`plugins/deformer`, `plugins/cloth`) compute deformed `(pos, normal, tangent)` **once per picture** only for opted-in figures, feeding main pass, depth, shadows, motion vectors, VisBuffer, and HWRT without double-skinning or allocating buffers for unopted crowd units.
+2. **Render & Post-Process Extensions** *(UE `ISceneViewExtension`)*: `RenderPlugin<S, R>` stages (`PreCompute`..`Overlay`) plus narrow swap traits (`ShadowProvider`, `LightingExtension`, `SubsurfaceExtension`, `BloomExtension`).
+3. **Temporal Upscaler Swap** *(UE `ITemporalUpscaler`)*: Built-in TSR stays in core; vendor upscalers plug in behind `UpscalerProvider`.
+4. **Simulation & Cross-Domain Services**: `SimPlugin<S>` / `world.WorldPlugin` + `pe-plugin` service traits (`WaterField`, `AtmosphereField`, `LightFeed`, `NavProvider`, `PoseProvider`, `SkyProvider`).
+5. **Authoring & Offline Tools**: `AuthorPlugin` + `CommandRegistry` + `SchemaRegistry` + typed `Grant` capabilities.
+
+### Mandatory zero-cost dormancy rules (1,000-unit protection)
+
+- **O(1) when dormant:** Disabled plugins and unused optional features must return in O(1) on load, tick, and draw — never scan all actors/instances/bodies, never re-parse `asset.settings` JSON inside entity loops, and never allocate diagnostic strings per frame for skipped stages.
+- **Per-actor opt-in only:** Never flip a global scene mode or allocate per-actor GPU buffers for all 1,000 units when only a few hero characters opt into a feature.
+- **Compile-time stripping (`// #if pe-*`):** Wrap optional host wiring in balanced `// #if pe-<name>` / `// #endif pe-<name>` blocks handled by `custom_player.blood` / `custom_runtime.blood` so games that do not link a plugin carry zero code, zero shaders, and zero per-picture work.
+
+---
+
 ## Tier 1: Compiled Venom Plugin Packages
 
 ### Package manifest and hard invariants
