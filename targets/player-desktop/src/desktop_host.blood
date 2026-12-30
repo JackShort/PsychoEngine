@@ -48,6 +48,19 @@ pub fn PlatformOp.is_stored(op: PlatformOp) -> bool {
     }
 }
 
+fn desktop_window_fields(mut display: std.json.ObjectBuilder, modes: ModeSwitch, save_error: str) {
+    let available = Vec.new<std.json.Value>()
+    available.push(interface.j_str("windowed"))
+    available.push(interface.j_str("borderless"))
+    if modes.has_fullscreen { available.push(interface.j_str("fullscreen")) }
+    display.push("desktopWindow", interface.j_bool(true))
+    display.push("windowMode", interface.j_str(modes.mode.name()))
+    display.push("windowModes", interface.j_list(available))
+    display.push("windowPending", interface.j_bool(modes.pending() is .Some(_)))
+    let error = if !save_error.is_empty() { save_error } else { modes.error }
+    display.push("windowError", if error.is_empty() { std.json.Value.Null } else { interface.j_str(error) })
+}
+
 /// Builds the `u.game` model object passed to `view(u)` and `handle(e, s, u)` in `interface.pui`.
 pub fn build_ui_game_model(
     mut session: PlaySession,
@@ -144,15 +157,7 @@ pub fn build_ui_game_model(
     if session.settings.video.describe(window.seen, session.settings.profile() ?? "auto") is .Object { keys, values } {
         for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
     }
-    disp.push("windowMode", interface.j_str(window.modes.mode.name()))
-    disp.push("windowPending", interface.j_bool(window.modes.pending() is .Some(_)))
-    if !mode_keeper.error.is_empty() {
-        disp.push("windowError", interface.j_str(mode_keeper.error))
-    } else if !window.modes.error.is_empty() {
-        disp.push("windowError", interface.j_str(window.modes.error))
-    } else {
-        disp.push("windowError", .Null)
-    }
+    desktop_window_fields(mut disp, window.modes, mode_keeper.error)
     g.push("display", disp.finish())
 
     g.push("cursor",hold.ui_value(hold.simulated || window.id==0u64))
@@ -841,19 +846,11 @@ pub fn build_inspect_json(
     kept_on.push("now", interface.j_bool(watched_now))
     kept_on.push("times", interface.j_u64(screen.count.to_u64()))
 
-    let modes_list = Vec.new<std.json.Value>()
-    modes_list.push(interface.j_str("windowed"))
-    modes_list.push(interface.j_str("borderless"))
-    if window.modes.has_fullscreen { modes_list.push(interface.j_str("fullscreen")) }
-
     let disp = std.json.object()
     if session.settings.video.describe(window.seen, session.settings.profile() ?? "auto") is .Object { keys, values } {
         for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
     }
-    disp.push("windowMode", interface.j_str(window.modes.mode.name()))
-    disp.push("windowModes", interface.j_list(modes_list))
-    disp.push("windowPending", interface.j_bool(window.modes.pending() is .Some(_)))
-    disp.push("windowError", if !mode_keeper.error.is_empty() { interface.j_str(mode_keeper.error) } else if !window.modes.error.is_empty() { interface.j_str(window.modes.error) } else { std.json.Value.Null })
+    desktop_window_fields(mut disp, window.modes, mode_keeper.error)
     disp.push("window", win_obj.finish())
     disp.push("keptOn", kept_on.finish())
 

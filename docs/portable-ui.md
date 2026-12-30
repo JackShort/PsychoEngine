@@ -256,7 +256,7 @@ if(e.action==="cancelLoad")command("cancelLoad")
 
 ### Window modes
 
-Read `u.game.display` on each frame. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.
+Read `u.game.display` on each frame. Use `desktopWindow === true` to limit a settings page to native desktop windows. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.
 
 ```js
 const d = u.game.display
