@@ -415,6 +415,16 @@ def inspect_binary(name, path):
 
 
 
+class WasmDependencies(unittest.TestCase):
+    def test_stage_includes_all_web_player_packages(self):
+        root = wasm_stage.ROOT
+        linked = {p.relative_to(root).as_posix()
+                  for p in player_sources.linked(root, player_sources.WEB_PLAYER)}
+        staged = {"targets/player-web", *("packages/" + p for p in wasm_stage.PACKAGES),
+                  *("plugins/" + p for p in wasm_stage.PLUGINS)}
+        self.assertEqual({p for p in linked if not p.startswith("pkg/")} - staged, set())
+
+
 class WasmCheckout(unittest.TestCase):
     """A shared compiler database uses the earliest checkout that still exists."""
 
