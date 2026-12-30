@@ -121,12 +121,12 @@ A mapped light with a source casts shadows that are sharp where the caster meets
 
 The pattern rotates per pixel, and live frames turn it with the temporal jitter.
 
-Hair takes the width of the disk from here, and measures how deep it lies behind the first surface instead of comparing: see [hair](materials.md#hair). It takes 4 blocker taps and 8 to measure, or 12 and more like other surfaces where the soft edge is wider than two centimetres. The compact and mobile profiles compare once, as for other surfaces.
+Hair takes the width of the disk from here, and measures how deep it lies behind the first surface instead of comparing: see [hair](materials.md#hair). It takes 4 blocker taps and 8 to measure, or 12 and more like other surfaces where the soft edge is wider than two centimetres. The compact and mobile profiles compare four times, as for other surfaces.
 
 | | Compact and mobile | Standard | Film |
 | --- | --- | --- | --- |
-| With a source | single comparison | 8 blocker taps, 12 comparison taps | 16 blocker taps, 24 comparison taps |
-| Without a source, or `localSoftShadows: false` | single comparison | rotated four-tap comparison | rotated four-tap comparison |
+| With a source | rotated four-tap comparison; 6 blocker taps, 8 comparison taps with `localSoftShadows: true` | 8 blocker taps, 12 comparison taps | 16 blocker taps, 24 comparison taps |
+| Without a source, or `localSoftShadows: false` | rotated four-tap comparison | rotated four-tap comparison | rotated four-tap comparison |
 
 The penumbra fixture places a spot with a 12 cm sphere source 4 m up, beside a fin 2.5 m tall. Across the fin's shadow edge the light rises from 10 to 90 percent over these widths in the standard profile. The reference casts rays from each floor point to the source past the fin.
 
@@ -212,7 +212,7 @@ Measured on an Apple M3 Max in Chromium 151 (Metal) at 960 × 540. Forward times
 
 | | Standard | Compact |
 | --- | --- | --- |
-| Soft shadows, penumbra view, against the fixed comparison | +0.14 ms on a 2.7 ms forward pass | none: the profile keeps the single comparison |
+| Soft shadows, penumbra view, against the fixed comparison | +0.14 ms on a 2.7 ms forward pass | not measured: off unless asked for |
 | Area lights, three in view, against points | +0.17 to +0.45 ms on 2.6 to 2.8 ms over two runs | +0.30 to +0.69 ms on 1.0 to 2.6 ms |
 | 24 mapped lights, against proxy visibility | not resolved: 2.10 against 1.83 ms, paired +0.27 ms | not resolved: 1.44 against 1.46 ms |
 | One batch of static depth, while the atlas fills | 0.10 to 0.35 ms for four 64-texel faces | 0.15 ms for two |

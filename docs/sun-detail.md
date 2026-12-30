@@ -16,7 +16,7 @@ The detail depth is the third layer of the distant cascades' depth array, at bin
 
 A sunlit surface inside the square reads the detail cascade first. It blends into the near cascade and the ones beyond across the square's outer 12 percent. Probe updates, traced hits and the far side of skin skip it.
 
-With soft shadows, the blocker search and the largest disk keep the near cascade's limits in metres: a 0.5 m search, or 24 near texels where that is less. A wide penumbra therefore keeps its width across the square's border, and only the smallest disk, 1.15 texels, shrinks with the texel. The compact profile keeps its single comparison.
+With soft shadows, the blocker search and the largest disk keep the near cascade's limits in metres: a 0.5 m search, or 24 near texels where that is less. A wide penumbra therefore keeps its width across the square's border, and only the smallest disk, 1.15 texels, shrinks with the texel. The compact profile takes four fixed taps unless `softShadows` is asked for.
 
 ## Measured at close range
 
@@ -30,7 +30,7 @@ The [fixture](../tests/fixtures/sun-detail.psy) stands a thin wall 0.5 m tall on
 | Edge at the wall's foot, soft shadows | 16 mm, 13.9 px | 10 mm, 8.7 px | 14 mm, 12.2 px | 6 mm, 5.2 px |
 | Penumbra half a metre below the caster, soft shadows | 38 mm | 38 mm | | |
 
-The compact profile has no soft filter, so its rows are both fixed comparisons. In each profile the open floor and the inside of the shadow stay within 2 percent of the near cascade's.
+The compact rows were measured without the soft filter, when that profile still compared once per pixel. In each profile the open floor and the inside of the shadow stay within 2 percent of the near cascade's.
 
 ## Costs
 

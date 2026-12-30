@@ -324,12 +324,12 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
     let e=sun_compare(i,uv-d1,coord.z);
     return (a+b+c+e)*.25;
 }
-// `wide` asks for the profile's filtered lookup. Probe updates pass false.
+// `wide` asks for the filtered lookup: a disk of taps, or four. One alone shows
+// the texels of the map as steps along an edge. Probe updates pass false.
 fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
-   let filtered=wide&&!oe_compact();
-   let soft=filtered&&f.cascade.z>0u;
+   let soft=wide&&f.cascade.z>0u;
    if i<2u&&!soft{
-      return sun_pair_sample(i,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
+      return sun_pair_sample(i,p,n,f.sun.xyz,wide,sun_clip(i),f.cascade_pitch[i]);
    }
    let spacing=sun_pitch(i);
    let ndl=sat(dot(n,f.sun.xyz));
@@ -338,7 +338,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
    let uv=coord.xy/max(coord.w,.000001)*vec2f(.5,-.5)+.5;
    if any(uv<vec2f(.002))||any(uv>vec2f(.998))||coord.z<0.||coord.z>1.{return 1.;}
    if soft{return sun_soft(i,p,uv,coord.z,plane,px);}
-   if !filtered{return sun_compare(i,uv,coord.z);}
+   if !wide{return sun_compare(i,uv,coord.z);}
    return sun_four(i,uv,coord.z);
 }
 // How far `p` is toward the border of cascade `i`, where one is the border.

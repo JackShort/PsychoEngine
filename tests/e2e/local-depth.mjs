@@ -327,7 +327,7 @@ for(const compact of [false,true]){
     console.log(profile,'penumbra',tidy(row.penumbra))
     check.equal(soft.report.soft.localSoftShadows.enabled,!compact)
     check.equal(soft.report.hard.localSoftShadows.blockerTaps,0)
-    check.equal(soft.report.hard.localSoftShadows.comparisonTaps,compact?1:4)
+    check.equal(soft.report.hard.localSoftShadows.comparisonTaps,4)
     for(const x of distances)check(edges[x].hard<(compact?.1:.07),'The fixed comparison must keep a narrow edge at '+x+' m')
     const [near,mid,far]=distances.map(x=>edges[x])
     if(!compact){

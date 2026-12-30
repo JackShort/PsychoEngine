@@ -163,9 +163,9 @@ The fixed comparison filter gave every shadow edge the same width, about one map
 
 | | Compact | Standard | Film |
 | --- | --- | --- | --- |
-| Filter | single comparison | blocker search and variable disk | blocker search and variable disk |
-| Blocker taps | 0 | 8 | 16 |
-| Comparison taps | 1 | 12 | 24 |
+| Filter | rotated four-tap comparison, or the soft filter with `softShadows: true` | blocker search and variable disk | blocker search and variable disk |
+| Blocker taps | 0, or 6 | 8 | 16 |
+| Comparison taps | 4, or 8 | 12 | 24 |
 
 Each tap follows the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The tap pattern rotates per pixel. Live frames also turn it with the temporal jitter so that the temporal resolve averages more taps. With `jitter: false` it is fixed. A search that finds no blocker, or only blockers, skips the comparison taps. The search reaches 0.5 m, or 24 texels of a map of 2048 where that is less, so a cascade with coarse texels cannot produce a penumbra wider than its search.
 
@@ -179,7 +179,7 @@ The penumbra follows the mean blocker distance, so where a near and a distant ca
 
 A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow. The shadow is grey, also behind coloured glass, and has the same depth from every direction.
 
-A shadow map holds one depth per texel, so tinted glass is drawn into a share of the texels. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The single comparison of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
+A shadow map holds one depth per texel, so tinted glass is drawn into a share of the texels. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The four fixed taps of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
 
 Shadows used to follow the angle between a pane and the sun, for lamps too, and random texels made them. A closed car with a seat behind clear panes showed the difference. The first two rows give the light on the seat, compared with panes that cast no shadow. The last two give how far a pixel of the panes stands out from its neighbours on average, for panes with a layer weight of 0.65:
 
