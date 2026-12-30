@@ -3,9 +3,9 @@ import {FrameClock,GpuPolicy} from '../runtime/display-player.mjs'
 // measures geometry using actual game data and WebGPU instead of these stubs.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {readFile} from 'node:fs/promises'
+import {workerSource} from './inline-worker.mjs'
 
-const code=await readFile(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
+const code=await workerSource()
 const request={eye:[0,2,9],target:[0,2,0],fov:48,roll:0.1}
 const armed={...request,arm:{radius:0.35}}
 const module=[

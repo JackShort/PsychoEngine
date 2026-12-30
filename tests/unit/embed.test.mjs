@@ -1,17 +1,11 @@
 import {FrameClock,GpuPolicy} from '../runtime/display-player.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readFile} from 'node:fs/promises'
+import {workerSource} from './inline-worker.mjs'
 import {gameControls, mount} from '../../web/embed.mjs'
 
 const build = '0123456789abcdef0123'
 const manifest = {build, schema: 1, kind: 'local-webgpu', files: {'runtime.mjs': {path: 'app-' + build + '/runtime.mjs'}}}
-// The inline worker runs from a data URL. Use the real module as the base
-// for relative imports and the geometry reader's worker URL.
-async function workerSource(){
-  const url=new URL('../../web/runtime.mjs',import.meta.url)
-  return (await readFile(url,'utf8')).replaceAll('import.meta.url',JSON.stringify(url.href))
-}
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test('direct and worker Game controls share the ABI and preserve rejected input', async () => {

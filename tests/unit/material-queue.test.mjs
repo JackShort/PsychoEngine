@@ -6,6 +6,7 @@ import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {pipelineBatch} from '../../web/pipelines.mjs'
 import {explainFailure} from '../../web/support.mjs'
+import {VideoSurfaceManager} from '../../web/video.mjs'
 
 // Exercise the worker's real queue in isolation without requiring a GPU.
 const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
@@ -313,6 +314,7 @@ test('two failed starts blame the graphics settings only where no adapter was of
   const report=async({errors,seen=false,offered,opened=false})=>{
     let reason
     const context={
+      videoSurfaces:new VideoSurfaceManager(),
       streamPolicy,
       self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
       GpuPolicy,performance,g:{tick:()=>0},opened,renderer:null,graphics:null,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',pause:async()=>{},
