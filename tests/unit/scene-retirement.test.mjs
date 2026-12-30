@@ -2,6 +2,9 @@
 // The test device tracks allocations and closes, without requiring a GPU.
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {readFileSync} from 'node:fs'
+import {runInNewContext} from 'node:vm'
+import {LevelStream} from '../../web/levels.mjs'
 import {setImmediate as settle} from 'node:timers/promises'
 import {bindings} from '../runtime/display-player.mjs'
 
@@ -136,4 +139,99 @@ test('web scene retirement survives rejected replacements, round trips and final
   assert.equal(duplicate,0)
   assert(visits[1].allocations <= visits[0].allocations+4, 'GPU allocations retained across a round trip')
   assert(visits[1].objects <= visits[0].objects+8, 'driver handles retained across a round trip')
+})
+
+test('web scene retirement handles rejected prewarm and a partial real replay without stale owners', async () => {
+  const source=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
+  const at=source.indexOf('async function navigate(')
+  assert(at>=0)
+  const navigate=source.slice(at,source.indexOf('\n}',at)+2)
+  const index={version:1,initial:'a',scenes:{a:'',b:'levels/'+'b'.repeat(20)+'/'}}
+  for(const fault of ['prewarm','replay','sync']){
+    const owner=new bindings.Game({
+      game:{schema:1,id:'lease',name:'Lease',rules:'game',scene:'main',seed:7,tickLimit:600,
+        environment:{},terrain:{},play:{levels:{version:1,initial:'a',
+          scenes:{a:{camera:'a_cam'},b:{camera:'b_cam',tags:['b']}}}}},
+      scene:{schema:1,scene:'main',entities:['a','b'].map((id,i)=>({
+        id:id+'_cam',name:id,tags:i?[id]:[],
+        components:{Transform:{translation:[i,3,8]},Camera:{target:[0,0,0],fov:50}},
+      }))},scripts:{game:''},assets:{},
+    })
+    const e=owner._wasm(), n=bindings.HEADER_WORDS
+    const memory=ptr=>new Uint32Array(e.memory.buffer,ptr,n)
+    const old=trackingDevice()
+    const open=({device})=>{
+      const driver=bindings.createGpuDriver(device)
+      const handle=e.pe_gpu_open_scene(owner._handle,0,0,0,0,0,0,0,0,160,90,160,90,
+        1,0,134217728n,0,0,0,driver.headerPtr(),n)
+      assert.notEqual(handle,0n)
+      driver.replaySessionHeader(handle)
+      const r=new bindings.Renderer(handle,driver,device,{scenePainter:true,width:160,height:90})
+      r._game=owner
+      r._gameHandle=owner._handle
+      r._live=false
+      r._lastHeader={drawCalls:88}
+      return r
+    }
+    const first=open(old), driver=first._driver, handle=first._handle
+    const replay=driver.replaySessionHeader
+    driver.supportsAsyncPipelines=()=>fault!=='sync'
+    let real=0,scan=0,published,staged,reconnected
+    driver.replaySessionHeader=(h,ptr,started,options)=>{
+      if(!started){real++;return replay(h,ptr)}
+      scan++
+      const jobs=replay(h,ptr,started,options)
+      memory(driver.headerPtr()).fill(0) // The shared slot is no longer usable.
+      if(fault==='prewarm')throw Error('no speculative scan')
+      return jobs
+    }
+    if(fault!=='prewarm')old.device.createTexture=()=>{throw Error('texture creation rejected')}
+    const levels=new LevelStream(index,{},{
+      policy:bindings.levelPolicy(),now:()=>0,send(){},publish:(_bundle,game)=>{published=game},
+    })
+    levels.fetch=async id=>({id,raw:'',base:new Uint8Array()})
+    const worker={levels,g:owner,renderer:first,fixedProducts:true,timeline:null,changed(){},
+      recover(error){throw error},
+      connect(){worker.renderer=reconnected=open(trackingDevice())},
+    }
+    runInNewContext(navigate,worker)
+    const attempt=()=>worker.navigate(next=>{staged=next;next.reset(7,0,'b')},null,{level:'b'})
+    try {
+      owner.command({id:'recorded',tick:1,seat:0,input:{}})
+      owner.advance(2)
+      const journal=owner.save(),digest=owner.digest()
+      if(fault==='prewarm'){
+        await attempt()
+        assert.equal(scan,1)
+        assert.equal(real,1)
+        assert.equal(first._lastHeader,null)
+        assert.equal(first._game,staged)
+        assert.equal(published,staged)
+        assert.equal(worker.g,staged)
+        assert.equal(reconnected,undefined)
+      }else{
+        await assert.rejects(attempt(),/texture creation rejected/)
+        assert.equal(scan,fault==='sync'?0:1)
+        assert.equal(first._sessionHandle,0n)
+        assert.equal(first._gameHandle,0n)
+        assert.equal(first._game,owner)
+        assert.equal(e.pe_gpu_close(handle),0)
+        assert.equal(worker.g,owner)
+        assert.equal(published,undefined)
+        assert.throws(()=>staged.tick(),/freed/)
+        assert.equal(owner.save(),journal)
+        assert.equal(owner.digest(),digest)
+        assert.equal(owner.advance(1),3)
+        assert.equal(worker.renderer,reconnected)
+      }
+      const r=worker.renderer
+      assert.equal(e.pe_gpu_draw_scene(r._handle,0n,1,0,0,r._driver.headerPtr(),n),1)
+      assert.equal(r._driver.replaySessionHeader(r._handle).ok,true)
+    }finally{
+      worker.renderer.free()
+      worker.g.free()
+      await settle()
+    }
+    assert.equal(old.live.size,0)
+  }
 })

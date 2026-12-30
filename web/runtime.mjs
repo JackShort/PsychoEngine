@@ -1036,7 +1036,17 @@ async function navigate(mutate,beforeCommit,restart){
     // Only sealed explicit resets hold the renderer through admission.
     // A replay, live edit or scripted transition retains its separate probe.
     if(!restart||!levels.resetResident(g,restart)){
-      g=await levels.navigate(g,renderer,mutate,beforeCommit,fixedProducts?restart?.level:null)
+      const active=renderer
+      try { g=await levels.navigate(g,active,mutate,beforeCommit,fixedProducts?restart?.level:null) }
+      catch(error){
+        // No bundle was published. Reconnect the original owner before
+        // the next queued frame can observe a partially executed stream.
+        if(error?.levelRendererRetired && active===renderer){
+          try { await connect() }
+          catch(failure){ await recover(failure,{op:'frame'}) }
+        }
+        throw error
+      }
     }
   }else if(beforeCommit){
      const next=g.navigationCopy()

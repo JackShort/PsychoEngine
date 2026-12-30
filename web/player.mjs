@@ -5289,6 +5289,7 @@ function currentRenderer(owner) {
 
 export class Renderer {
   get _handle() {
+    if (this._admittingLevel) throw Error('level admission is in progress')
     if (this._sessionHandle) currentRenderer(this._exports)
     return this._sessionHandle
   }
@@ -7174,7 +7175,7 @@ export class Renderer {
   }
 
   laterPipeline() {
-    if (!this._scenePainter || !this._driver) return undefined
+    if (this._admittingLevel || !this._scenePainter || !this._driver) return undefined
     const { exports: e } = requireWasm()
     if (typeof e.pe_gpu_later_pipeline !== 'function') return undefined
     const kind = guardWasmCall(() => e.pe_gpu_later_pipeline(this._handle)) >>> 0
@@ -7254,17 +7255,18 @@ export class Renderer {
   // The worker's serialized navigation holds the painter across this
   // await. Scan a scratch copy; replay the unmodified replacement stream
   // once, using the same exact device-cache keys as a normal admission.
-  async _admitOpening() {
-    const handle = this._handle, driver = this._driver
+  async _admitOpening(header = this._driver.headerPtr()) {
+    const handle = this._sessionHandle, driver = this._driver
     try {
-      const jobs = driver.replaySessionHeader(handle, driver.headerPtr(), [], {continuing:true})
+      const jobs = driver.replaySessionHeader(handle, header, [], {continuing:true})
       if (jobs.length) await Promise.allSettled(jobs)
     } catch {
       // The complete replay still validates every packet and can compile
       // a program synchronously if speculative preparation was unavailable.
     }
-    if (this._handle !== handle || this._driver !== driver) throw Error('renderer changed during level admission')
-    driver.replaySessionHeader(handle)
+    if (this._sessionHandle !== handle || this._driver !== driver) throw Error('renderer changed during level admission')
+    currentRenderer(this._exports)
+    if (driver.replaySessionHeader(handle, header)?.ok === false) throw Error('level replay failed')
     return false
   }
 
@@ -7308,21 +7310,65 @@ export class Renderer {
             )
           )
         )
-      const ok = opening
-        ? guardWasmCall(() => replace(this._handle, this._driver.headerPtr(), HEADER_WORDS))
-        : this._driver.executeSessionFrame(this._handle, replace)
-      if (!ok) {
-        throw new Error(readSessionError(e, 'pe_gpu_last_error', this._handle, 'commitLevel replace_scene failed'))
+      const handle=this._handle, driver=this._driver
+      let installed=false
+      const install=(h,ptr,words)=>{
+        const ok=replace(h,ptr,words)
+        installed=!!ok
+        return ok
       }
-      accept()
-      this._backgroundPacket = undefined
-      this._detailPacket = undefined
-      this._driver.resetGpuTimings()
-      this._scenery = safeJsonParse(mText, this._scenery)
-      this._streamKey = game._streamKey
-      this._replaceSurfaceOwner()
-      this.cellGeneration++
-      return opening ? this._admitOpening() : false
+      const finish=()=>{
+        this._backgroundPacket=undefined
+        this._detailPacket=undefined
+        driver.resetGpuTimings()
+        this._scenery=safeJsonParse(mText,this._scenery)
+        this._streamKey=game._streamKey
+        this.cellGeneration++
+        accept()
+        return false
+      }
+      const failed=reason=>{
+        // Once native code accepts a replacement its outgoing leases can
+        // already be retired. Never point a partially replayed painter at
+        // either game. The worker reconnects with the last published scene.
+        if (!installed || handle!==this._sessionHandle || driver!==this._driver) throw reason
+        this._lastHeader=null
+        this._uiPendingFrame=null
+        const fault=new Error(reason?.message || String(reason),{cause:reason})
+        fault.levelRendererRetired=true
+        try { this.free() } catch (closeError) { fault.closeError=closeError }
+        throw fault
+      }
+      if (opening) {
+        const admit=async()=>{
+          // Scratch compilation can throw or yield. Its frame must never
+          // fall back to the driver's shared header from the last picture.
+          const slot=allocBytes(e,HEADER_WORDS*4)
+          this._admittingLevel=true
+          try {
+            if (!guardWasmCall(()=>install(handle,slot.ptr,HEADER_WORDS))) {
+              throw new Error(readSessionError(e,'pe_gpu_last_error',handle,'commitLevel replace_scene failed'))
+            }
+            this._replaceSurfaceOwner()
+            this._lastHeader=null
+            await this._admitOpening(slot.ptr)
+            return finish()
+          } catch (error) { return failed(error) }
+          finally {
+            this._admittingLevel=false
+            freeBytes(e,slot.ptr,slot.cap)
+          }
+        }
+        return admit()
+      }
+      try {
+        if (!driver.executeSessionFrame(handle,install)) {
+          throw new Error(readSessionError(e,'pe_gpu_last_error',handle,'commitLevel replace_scene failed'))
+        }
+        this._replaceSurfaceOwner()
+        this._lastHeader=null
+        return finish()
+      } catch (error) { return failed(error) }
     }
     accept()
     return false
