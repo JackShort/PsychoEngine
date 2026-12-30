@@ -1,0 +1,875 @@
+/// W13-8: Real Alembic `.abc` & OpenUSD `UsdGeomBasisCurves` Hair Groom Importer & Cooker.
+///
+/// Unified production hair groom import & cooking pipeline:
+///   1. Ingests real binary Ogawa Alembic `.abc` `ICurves` (`parse_alembic_ogawa`) AND
+///      real OpenUSD `UsdGeomBasisCurves` `.usda`/`.usdc`/`.usdz` (`parse_usd_basis_curves`)
+///      with automatic format detection (`import_hair_curves_auto`).
+///   2. Evaluates true mathematical curve bases (`Linear`, `CatmullRom`, `BSpline`, `Bezier`)
+///      resampling variable-CV guide curves into uniform `cvs_per_strand` (`2..16`) with
+///      zero NaNs and smooth C1 tangents.
+///   3. Computes anatomical scalp root anchors (auto-fitted dome center/radius + spherical
+///      scalp UVs when source UVs are absent) and root-to-tip thickness profiles preserving
+///      authored per-vertex/per-strand widths or natural root-to-tip taper.
+///   4. Optional deterministic **child-strand clump interpolation** (`child_strands_per_guide`)
+///      spawning dense render strands around imported guides with golden-angle root disk
+///      distribution, root-to-tip clumping pull, and deterministic curl/frizz variation.
+///   5. Emits `CookedHairGroom` + canonical `HGRM` v1 binary (`encode_hgrm` / `decode_hgrm`)
+///      consumed directly by `pe_render.HairGroomAsset.from_hgrm_bytes` for `HairGroomGpuStage`!
+///
+/// 100% pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_importers
+
+pub const HGRM_MAGIC: u32 = 0x4d524748u32 // "HGRM" LE
+pub const HGRM_VERSION: u32 = 1u32
+pub const HGRM_MAX_CVS: u32 = 16u32
+pub const HGRM_MAX_STRANDS: u64 = 1_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum HairBasisMode {
+    Linear
+    CatmullRom
+    BSpline
+    Bezier
+}
+
+/// Compact groom cooker configuration (`76 B < 104 B`, `@derive(Copy)` safe).
+@derive(Copy, Eq, Show)
+pub struct HairGroomCookConfig {
+    pub cvs_per_strand: u32 = 8u32
+    pub guide_stride: u32 = 1u32
+    pub child_strands_per_guide: u32 = 0u32
+    pub force_basis: bool = false
+    pub basis_override: HairBasisMode = .CatmullRom
+    pub default_root_width_m: f32 = 0.000080f32
+    pub default_tip_width_m: f32 = 0.000025f32
+    pub clump_strength: f32 = 0.35f32
+    pub clump_radius_m: f32 = 0.006f32
+    pub frizz_amp_m: f32 = 0.003f32
+    pub curl_freq: f32 = 1.5f32
+    pub use_explicit_scalp: bool = false
+    pub scalp_center_x: f32 = 0.0f32
+    pub scalp_center_y: f32 = 1.65f32
+    pub scalp_center_z: f32 = 0.0f32
+    pub scalp_radius_m: f32 = 0.095f32
+    pub seed: u32 = 0x517c_c1b7u32
+}
+
+pub fn HairGroomCookConfig.default() -> HairGroomCookConfig {
+    HairGroomCookConfig {}
+}
+
+/// Format-neutral imported curve set extracted from Alembic `.abc` or USD `BasisCurves`.
+pub struct ImportedHairCurves {
+    pub name: str
+    pub source_format: str
+    pub basis: HairBasisMode
+    pub curve_vertex_counts: Vec<u32>
+    pub points: Vec<[f32; 3]>
+    pub widths: Vec<f32>
+    pub widths_per_vertex: bool
+    pub uvs: Vec<[f32; 2]>
+    pub uvs_per_vertex: bool
+    pub display_colors: Vec<[f32; 3]>
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+}
+
+/// Per-strand cooked groom attributes (`16 B`, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct CookedStrandAttr {
+    pub clump: f32
+    pub frizz_amp_m: f32
+    pub curl_freq: f32
+    pub seed: u32
+}
+
+/// 32-byte cooked head/neck/shoulder collider capsule matching `pe_render.HairColliderCapsuleGpu`.
+@derive(Copy, Eq, Show)
+pub struct CookedHairCollider {
+    pub ax: f32, pub ay: f32, pub az: f32, pub ra: f32
+    pub bx: f32, pub by: f32, pub bz: f32, pub rb: f32
+}
+
+/// Cooked, uniform-CV hair groom ready for `HGRM` v1 binary export into `pe_render.HairGroomAsset`!
+pub struct CookedHairGroom {
+    pub guide_count: u32
+    pub strand_count: u32
+    pub cvs_per_strand: u32
+    pub total_cvs: u32
+    pub total_segments: u32
+    pub scalp_center: [f32; 3]
+    pub scalp_radius_m: f32
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub guide_points: Vec<[f32; 3]>
+    pub strand_points: Vec<[f32; 3]>
+    pub strand_widths: Vec<f32>
+    pub strand_uvs: Vec<[f32; 2]>
+    pub strand_attrs: Vec<CookedStrandAttr>
+    pub colliders: Vec<CookedHairCollider>
+}
+
+// ============================================================================
+// Deterministic Math, Hash & Curve Basis Evaluators (Linear / Catmull-Rom / BSpline / Bezier)
+// ============================================================================
+
+@inline @deterministic
+priv fn hi_hash_u32(x: u32) -> u32 {
+    let v = x ^ 0x9e37_79b9u32
+    v = (v ^ (v >> 16u32)).wrapping_mul(0x7feb_352du32)
+    v = (v ^ (v >> 15u32)).wrapping_mul(0x846c_a68bu32)
+    v ^ (v >> 16u32)
+}
+
+@inline @deterministic
+priv fn hi_hash_f32(x: u32) -> f32 {
+    (hi_hash_u32(x) & 0x00ff_ffffu32).to_f32() / 16777216.0f32
+}
+
+@inline @deterministic
+priv fn hi_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+@inline @deterministic
+priv fn hi_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+@inline @deterministic
+priv fn hi_v3_scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0u64] * k, a[1u64] * k, a[2u64] * k]
+}
+
+@inline @deterministic
+priv fn hi_v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+    ]
+}
+
+@inline @deterministic
+priv fn hi_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+@inline @deterministic
+priv fn hi_v3_norm_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let d2 = (v[0u64] * v[0u64] + v[1u64] * v[1u64]) + v[2u64] * v[2u64]
+    if d2 > 1.0e-12f32 { hi_v3_scale(v, 1.0f32 / std.f32.sqrt(d2)) } else { fallback }
+}
+
+@inline @deterministic
+priv fn hi_catmull_rom_eval(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    let t2 = t * t
+    let t3 = t2 * t
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for c in 0u64..3u64 {
+        let a = 2.0f32 * p1[c]
+        let b = -p0[c] + p2[c]
+        let d = 2.0f32 * p0[c] - 5.0f32 * p1[c] + 4.0f32 * p2[c] - p3[c]
+        let e = -p0[c] + 3.0f32 * p1[c] - 3.0f32 * p2[c] + p3[c]
+        out[c] = 0.5f32 * (a + b * t + d * t2 + e * t3)
+    }
+    out
+}
+
+@inline @deterministic
+priv fn hi_bspline_eval(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    let om = 1.0f32 - t
+    let w0 = (om * om * om) / 6.0f32
+    let w1 = (3.0f32 * t * t * t - 6.0f32 * t * t + 4.0f32) / 6.0f32
+    let w2 = (-3.0f32 * t * t * t + 3.0f32 * t * t + 3.0f32 * t + 1.0f32) / 6.0f32
+    let w3 = (t * t * t) / 6.0f32
+    [
+        p0[0u64] * w0 + p1[0u64] * w1 + p2[0u64] * w2 + p3[0u64] * w3,
+        p0[1u64] * w0 + p1[1u64] * w1 + p2[1u64] * w2 + p3[1u64] * w3,
+        p0[2u64] * w0 + p1[2u64] * w1 + p2[2u64] * w2 + p3[2u64] * w3,
+    ]
+}
+
+@inline @deterministic
+priv fn hi_bezier_eval(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    let om = 1.0f32 - t
+    let w0 = om * om * om
+    let w1 = 3.0f32 * om * om * t
+    let w2 = 3.0f32 * om * t * t
+    let w3 = t * t * t
+    [
+        p0[0u64] * w0 + p1[0u64] * w1 + p2[0u64] * w2 + p3[0u64] * w3,
+        p0[1u64] * w0 + p1[1u64] * w1 + p2[1u64] * w2 + p3[1u64] * w3,
+        p0[2u64] * w0 + p1[2u64] * w1 + p2[2u64] * w2 + p3[2u64] * w3,
+    ]
+}
+
+/// Resamples an arbitrary control-point curve `src` into exact uniform `n_cvs` points using `mode`.
+@deterministic
+pub fn resample_hair_curve(
+    src: [[f32; 3]],
+    n_cvs: u32,
+    mode: HairBasisMode,
+    mut dst: Vec<[f32; 3]>,
+) {
+    let m = src.len()
+    if m == 0u64 {
+        for _ in 0u32..n_cvs { dst.push([0.0f32, 0.0f32, 0.0f32]) }
+        return
+    }
+    if m == 1u64 {
+        for _ in 0u32..n_cvs { dst.push(src[0u64]) }
+        return
+    }
+    let denom = pe_math.f32_max((n_cvs - 1u32).to_f32(), 1.0f32)
+    for k in 0u32..n_cvs {
+        let s = k.to_f32() / denom
+        let pt = if m == 2u64 || mode == .Linear {
+            let u = s * (m - 1u64).to_f32()
+            let i0 = std.num.min(std.f32.floor(u).to_u64(), m - 2u64)
+            let frac = pe_math.f32_clamp(u - i0.to_f32(), 0.0f32, 1.0f32)
+            hi_v3_lerp(src[i0], src[i0 + 1u64], frac)
+        } else if mode == .Bezier && m >= 4u64 && ((m - 1u64) % 3u64) == 0u64 {
+            let segs = (m - 1u64) / 3u64
+            let u = s * segs.to_f32()
+            let si = std.num.min(std.f32.floor(u).to_u64(), segs - 1u64)
+            let frac = pe_math.f32_clamp(u - si.to_f32(), 0.0f32, 1.0f32)
+            let base = si * 3u64
+            hi_bezier_eval(src[base], src[base + 1u64], src[base + 2u64], src[base + 3u64], frac)
+        } else if mode == .BSpline {
+            // Clamped endpoint B-spline (endpoints stay pinned at src[0] and src[m-1])
+            if k == 0u32 {
+                src[0u64]
+            } else if k + 1u32 == n_cvs {
+                src[m - 1u64]
+            } else {
+                let u = s * (m - 1u64).to_f32()
+                let i = std.num.min(std.f32.floor(u).to_u64(), m - 2u64)
+                let frac = pe_math.f32_clamp(u - i.to_f32(), 0.0f32, 1.0f32)
+                let p0 = if i == 0u64 { src[0u64] } else { src[i - 1u64] }
+                let p1 = src[i]
+                let p2 = src[i + 1u64]
+                let p3 = if i + 2u64 < m { src[i + 2u64] } else { src[m - 1u64] }
+                hi_bspline_eval(p0, p1, p2, p3, frac)
+            }
+        } else {
+            // Smooth C1 Catmull-Rom with phantom endpoint reflection
+            let u = s * (m - 1u64).to_f32()
+            let i = std.num.min(std.f32.floor(u).to_u64(), m - 2u64)
+            let frac = pe_math.f32_clamp(u - i.to_f32(), 0.0f32, 1.0f32)
+            let p1 = src[i]
+            let p2 = src[i + 1u64]
+            let p0 = if i > 0u64 { src[i - 1u64] } else { hi_v3_sub(hi_v3_scale(src[0u64], 2.0f32), src[1u64]) }
+            let p3 = if i + 2u64 < m { src[i + 2u64] } else { hi_v3_sub(hi_v3_scale(src[m - 1u64], 2.0f32), src[m - 2u64]) }
+            hi_catmull_rom_eval(p0, p1, p2, p3, frac)
+        }
+        dst.push(pt)
+    }
+}
+
+/// Resamples a per-CV width slice into exact `n_cvs` uniform widths (with finite positive clamp).
+@deterministic
+priv fn resample_hair_widths(
+    src_opt: [f32],
+    n_cvs: u32,
+    default_root: f32,
+    default_tip: f32,
+    mut dst: Vec<f32>,
+) {
+    let denom = pe_math.f32_max((n_cvs - 1u32).to_f32(), 1.0f32)
+    let m = src_opt.len()
+    if m == 0u64 {
+        for k in 0u32..n_cvs {
+            let s = k.to_f32() / denom
+            dst.push(pe_math.f32_max(default_root + (default_tip - default_root) * s, 1.0e-6f32))
+        }
+        return
+    }
+    if m == 1u64 {
+        let w0 = pe_math.f32_max(src_opt[0u64], 1.0e-6f32)
+        for k in 0u32..n_cvs {
+            let s = k.to_f32() / denom
+            // Gentle natural root-to-tip taper from authored per-strand width
+            dst.push(pe_math.f32_max(w0 * (1.0f32 - 0.55f32 * s), 1.0e-6f32))
+        }
+        return
+    }
+    let max_i = (m - 1u64).to_f32()
+    for k in 0u32..n_cvs {
+        let u = (k.to_f32() / denom) * max_i
+        let i0 = std.num.min(std.f32.floor(u).to_u64(), m - 2u64)
+        let frac = pe_math.f32_clamp(u - i0.to_f32(), 0.0f32, 1.0f32)
+        let w = src_opt[i0] + (src_opt[i0 + 1u64] - src_opt[i0]) * frac
+        dst.push(pe_math.f32_max(if std.f32.is_finite(w) { w } else { default_root }, 1.0e-6f32))
+    }
+}
+
+// ============================================================================
+// Importers: Alembic `.abc` & USD `UsdGeomBasisCurves` -> `ImportedHairCurves`
+// ============================================================================
+
+/// Imports hair curves from a real binary Ogawa Alembic (`.abc`) archive.
+pub fn import_alembic_hair_curves(bytes: [u8], limits: ImportLimits) -> ImportedHairCurves fails { ImportError } {
+    let arch = parse_alembic_ogawa(bytes, limits)?
+    if arch.curves.is_empty() {
+        fail .ValidationFailed { reason: "Alembic archive contains no ICurves objects" }
+    }
+    let c = arch.curves[0u64]
+    let basis = if c.curve_type == .Linear {
+        HairBasisMode.Linear
+    } else {
+        match c.basis {
+            .BSpline => HairBasisMode.BSpline
+            .Bezier => HairBasisMode.Bezier
+            _ => HairBasisMode.CatmullRom
+        }
+    }
+    let widths_pv = c.widths.len() == c.points.len() && !c.widths.is_empty()
+    let uvs_pv = c.uvs.len() == c.points.len() && !c.uvs.is_empty()
+    ImportedHairCurves {
+        name: c.name.clone()
+        source_format: "alembic"
+        basis
+        curve_vertex_counts: c.n_vertices.clone()
+        points: c.points.clone()
+        widths: c.widths.clone()
+        widths_per_vertex: widths_pv
+        uvs: c.uvs.clone()
+        uvs_per_vertex: uvs_pv
+        display_colors: Vec.new<[f32; 3]>()
+        bounds_min: c.bounds_min
+        bounds_max: c.bounds_max
+    }
+}
+
+/// Imports hair curves from an OpenUSD `.usda`/`.usdc`/`.usdz` `UsdGeomBasisCurves` layer.
+pub fn import_usd_hair_curves(file: str, bytes: [u8], limits: ImportLimits) -> ImportedHairCurves fails { ImportError } {
+    let sets = parse_usd_basis_curves(file, bytes, limits)?
+    if sets.is_empty() {
+        fail .ValidationFailed { reason: "USD stage contains no BasisCurves prims" }
+    }
+    let c = sets[0u64]
+    let basis = if c.curve_type == "linear" || c.basis == "linear" {
+        HairBasisMode.Linear
+    } else if c.basis == "bspline" {
+        HairBasisMode.BSpline
+    } else if c.basis == "bezier" {
+        HairBasisMode.Bezier
+    } else {
+        HairBasisMode.CatmullRom
+    }
+    let widths_pv = c.widths.len() == c.points.len() && !c.widths.is_empty()
+    let uvs_pv = c.uvs.len() == c.points.len() && !c.uvs.is_empty()
+    ImportedHairCurves {
+        name: c.name.clone()
+        source_format: "usd"
+        basis
+        curve_vertex_counts: c.curve_vertex_counts.clone()
+        points: c.points.clone()
+        widths: c.widths.clone()
+        widths_per_vertex: widths_pv
+        uvs: c.uvs.clone()
+        uvs_per_vertex: uvs_pv
+        display_colors: c.display_colors.clone()
+        bounds_min: c.bounds_min
+        bounds_max: c.bounds_max
+    }
+}
+
+/// Auto-detects Alembic Ogawa `.abc` vs OpenUSD `.usda`/`.usdc`/`.usdz` and extracts `ImportedHairCurves`.
+pub fn import_hair_curves_auto(file: str, bytes: [u8], limits: ImportLimits) -> ImportedHairCurves fails { ImportError } {
+    if is_alembic_ogawa(bytes) || ascii_lower(file).ends_with(".abc") {
+        return import_alembic_hair_curves(bytes, limits)?
+    }
+    import_usd_hair_curves(file, bytes, limits)?
+}
+
+// ============================================================================
+// Groom Cooker: Resampling, Scalp Root Anchors, UVs, Child Clumping & `HGRM` v1
+// ============================================================================
+
+@deterministic
+priv fn estimate_scalp_sphere(roots: [[f32; 3]]) -> ([f32; 3], f32) {
+    if roots.is_empty() { return ([0.0f32, 1.65f32, 0.0f32], 0.095f32) }
+    let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let min_y = roots[0u64][1u64]
+    let max_y = roots[0u64][1u64]
+    for i in 0u64..roots.len() {
+        sum = hi_v3_add(sum, roots[i])
+        if roots[i][1u64] < min_y { min_y = roots[i][1u64] }
+        if roots[i][1u64] > max_y { max_y = roots[i][1u64] }
+    }
+    let inv = 1.0f32 / roots.len().to_f32()
+    // Scalp dome sits on upper hemisphere of cranium -> center sits slightly below mean root Y
+    let cx = sum[0u64] * inv
+    let cy = sum[1u64] * inv - pe_math.f32_max((max_y - min_y) * 0.45f32, 0.04f32)
+    let cz = sum[2u64] * inv
+    let center: [f32; 3] = [cx, cy, cz]
+    let r_sum = 0.0f32
+    for i in 0u64..roots.len() {
+        let d = hi_v3_sub(roots[i], center)
+        r_sum += std.f32.sqrt((d[0u64] * d[0u64] + d[1u64] * d[1u64]) + d[2u64] * d[2u64])
+    }
+    let rad = pe_math.f32_clamp(r_sum * inv, 0.05f32, 0.35f32)
+    (center, rad)
+}
+
+@inline @deterministic
+priv fn compute_scalp_uv(root: [f32; 3], center: [f32; 3]) -> [f32; 2] {
+    let n = hi_v3_norm_or(hi_v3_sub(root, center), [0.0f32, 1.0f32, 0.0f32])
+    let phi = pe_math.libm_atan2_f32(n[0u64], n[2u64])
+    let u = (phi / pe_math.TAU_F32) + 0.5f32
+    let theta = pe_math.libm_acos_f32(pe_math.f32_clamp(n[1u64], -1.0f32, 1.0f32))
+    let v = pe_math.f32_clamp(theta / pe_math.PI_F32, 0.0f32, 1.0f32)
+    [pe_math.f32_clamp(u, 0.0f32, 1.0f32), v]
+}
+
+@deterministic
+priv fn default_cooked_head_colliders(center: [f32; 3], scalp_r: f32) -> Vec<CookedHairCollider> {
+    let r = pe_math.f32_max(scalp_r, 0.05f32)
+    let cx = center[0u64]; let cy = center[1u64]; let cz = center[2u64]
+    [
+        CookedHairCollider {
+            ax: cx, ay: cy + r * 0.08f32, az: cz, ra: r * 0.96f32,
+            bx: cx, by: cy - r * 0.45f32, bz: cz + r * 0.14f32, rb: r * 0.78f32,
+        },
+        CookedHairCollider {
+            ax: cx, ay: cy - r * 0.65f32, az: cz - r * 0.05f32, ra: r * 0.56f32,
+            bx: cx, by: cy - r * 1.95f32, bz: cz - r * 0.05f32, rb: r * 0.64f32,
+        },
+        CookedHairCollider {
+            ax: cx - r * 0.45f32, ay: cy - r * 2.15f32, az: cz - r * 0.05f32, ra: r * 0.85f32,
+            bx: cx - r * 2.25f32, by: cy - r * 2.35f32, bz: cz - r * 0.12f32, rb: r * 0.62f32,
+        },
+        CookedHairCollider {
+            ax: cx + r * 0.45f32, ay: cy - r * 2.15f32, az: cz - r * 0.05f32, ra: r * 0.85f32,
+            bx: cx + r * 2.25f32, by: cy - r * 2.35f32, bz: cz - r * 0.12f32, rb: r * 0.62f32,
+        },
+    ]
+}
+
+/// Cooks imported Alembic / USD curves into a uniform-CV `CookedHairGroom` with smooth spline resampling,
+/// scalp root anchors, root-to-tip UV/thickness profiles, and optional child-strand clump interpolation!
+@deterministic
+pub fn cook_hair_groom(src: view ImportedHairCurves, cfg: HairGroomCookConfig) -> CookedHairGroom fails { ImportError } {
+    let n_curves = src.curve_vertex_counts.len()
+    if n_curves == 0u64 || src.points.is_empty() {
+        fail .ValidationFailed { reason: "cannot cook empty hair curve set" }
+    }
+    let n_cvs = std.num.clamp(cfg.cvs_per_strand, 2u32, HGRM_MAX_CVS)
+    let n_cvs_u64 = n_cvs.to_u64()
+    let basis = if cfg.force_basis { cfg.basis_override } else { src.basis }
+    let g_stride = std.num.max(cfg.guide_stride, 1u32)
+
+    // Pass 1: Collect root positions to fit anatomical scalp dome anchor
+    let roots = Vec.with_capacity<[f32; 3]>(n_curves)
+    let off: u64 = 0u64
+    for ci in 0u64..n_curves {
+        let cnt = src.curve_vertex_counts[ci].to_u64()
+        if cnt < 2u64 || off + cnt > src.points.len() {
+            fail .ValidationFailed { reason: "imported hair curve ${ci} has invalid CV span" }
+        }
+        roots.push(src.points[off])
+        off += cnt
+    }
+    let (scalp_center, scalp_radius_m) = if cfg.use_explicit_scalp {
+        ([cfg.scalp_center_x, cfg.scalp_center_y, cfg.scalp_center_z], pe_math.f32_max(cfg.scalp_radius_m, 0.05f32))
+    } else {
+        estimate_scalp_sphere(roots.view_of())
+    }
+
+    // Pass 2: Resample imported curves into guides & base render strands
+    let guide_points = Vec.new<[f32; 3]>()
+    let guide_widths = Vec.new<f32>()
+    let strand_points = Vec.new<[f32; 3]>()
+    let strand_widths = Vec.new<f32>()
+    let strand_uvs = Vec.new<[f32; 2]>()
+    let strand_attrs = Vec.new<CookedStrandAttr>()
+
+    let empty_f32: [f32; 0] = []
+    let one_w: [f32; 1] = [0.0f32]
+    off = 0u64
+    for ci in 0u64..n_curves {
+        let cnt = src.curve_vertex_counts[ci].to_u64()
+        let pts_slice = src.points.view_of()[off..(off + cnt)]
+        let is_guide = (ci.to_u32() % g_stride) == 0u32
+        let w_start = strand_widths.len()
+
+        if src.widths_per_vertex && off + cnt <= src.widths.len() {
+            resample_hair_widths(src.widths.view_of()[off..(off + cnt)], n_cvs, cfg.default_root_width_m, cfg.default_tip_width_m, mut strand_widths)
+        } else if !src.widths.is_empty() && ci < src.widths.len() {
+            one_w[0u64] = src.widths[ci]
+            resample_hair_widths(one_w, n_cvs, cfg.default_root_width_m, cfg.default_tip_width_m, mut strand_widths)
+        } else if src.widths.len() == 1u64 {
+            one_w[0u64] = src.widths[0u64]
+            resample_hair_widths(one_w, n_cvs, cfg.default_root_width_m, cfg.default_tip_width_m, mut strand_widths)
+        } else {
+            resample_hair_widths(empty_f32, n_cvs, cfg.default_root_width_m, cfg.default_tip_width_m, mut strand_widths)
+        }
+
+        let p_start = strand_points.len()
+        resample_hair_curve(pts_slice, n_cvs, basis, mut strand_points)
+
+        if is_guide {
+            for k in 0u64..n_cvs_u64 {
+                guide_points.push(strand_points[p_start + k])
+                guide_widths.push(strand_widths[w_start + k])
+            }
+        }
+
+        let uv = if src.uvs_per_vertex && off < src.uvs.len() {
+            src.uvs[off]
+        } else if !src.uvs.is_empty() && ci < src.uvs.len() {
+            src.uvs[ci]
+        } else {
+            compute_scalp_uv(strand_points[p_start], scalp_center)
+        }
+        strand_uvs.push([pe_math.f32_clamp(uv[0u64], 0.0f32, 1.0f32), pe_math.f32_clamp(uv[1u64], 0.0f32, 1.0f32)])
+        strand_attrs.push(CookedStrandAttr {
+            clump: pe_math.f32_clamp(cfg.clump_strength, 0.0f32, 0.95f32)
+            frizz_amp_m: pe_math.f32_max(cfg.frizz_amp_m, 0.0f32)
+            curl_freq: pe_math.f32_max(cfg.curl_freq, 0.0f32)
+            seed: hi_hash_u32(cfg.seed ^ ci.to_u32().wrapping_mul(0x9e37_79b9u32))
+        })
+        off += cnt
+    }
+
+    // Pass 3: Optional deterministic child-strand clump interpolation around each guide curve!
+    let guide_count = (guide_points.len() / n_cvs_u64).to_u32()
+    let children_per_guide = cfg.child_strands_per_guide
+    if children_per_guide > 0u32 && guide_count > 0u32 {
+        let total_after = strand_uvs.len() + guide_count.to_u64() * children_per_guide.to_u64()
+        if total_after > HGRM_MAX_STRANDS {
+            fail .LimitExceeded { reason: "cooked hair groom child strands exceed HGRM_MAX_STRANDS" }
+        }
+        let denom = pe_math.f32_max((n_cvs - 1u32).to_f32(), 1.0f32)
+        let golden_angle = 2.39996323f32
+        for gi in 0u64..guide_count.to_u64() {
+            let g_base = gi * n_cvs_u64
+            let root = guide_points[g_base]
+            let seg0 = hi_v3_sub(guide_points[g_base + 1u64], root)
+            let tan0 = hi_v3_norm_or(seg0, [0.0f32, -1.0f32, 0.0f32])
+            let ref_up: [f32; 3] = if std.f32.abs(tan0[1u64]) < 0.9f32 { [0.0f32, 1.0f32, 0.0f32] } else { [1.0f32, 0.0f32, 0.0f32] }
+            let ortho_u = hi_v3_norm_or(hi_v3_cross(tan0, ref_up), [1.0f32, 0.0f32, 0.0f32])
+            let ortho_v = hi_v3_norm_or(hi_v3_cross(tan0, ortho_u), [0.0f32, 0.0f32, 1.0f32])
+
+            for ch in 0u32..children_per_guide {
+                let c_seed = hi_hash_u32(cfg.seed ^ gi.to_u32().wrapping_mul(0x85eb_ca6bu32) ^ ch.wrapping_mul(0x27d4_eb2du32) ^ 0x9e37_79b9u32)
+                let r_norm = std.f32.sqrt((ch.to_f32() + 0.5f32) / children_per_guide.to_f32())
+                let rad = cfg.clump_radius_m * r_norm
+                let phi = ch.to_f32() * golden_angle + hi_hash_f32(c_seed ^ 0x1111u32) * 0.5f32
+                let (sp, cp) = pe_math.libm_sin_cos_f32(phi)
+                let root_off = hi_v3_add(hi_v3_scale(ortho_u, rad * cp), hi_v3_scale(ortho_v, rad * sp))
+
+                for k in 0u64..n_cvs_u64 {
+                    let s = k.to_f32() / denom
+                    // Clump converges gently toward guide core near tip according to clump_strength
+                    let env = 1.0f32 - pe_math.f32_clamp(cfg.clump_strength, 0.0f32, 0.95f32) * s * s
+                    let off_k = hi_v3_scale(root_off, env)
+                    let gp = guide_points[g_base + k]
+                    strand_points.push(hi_v3_add(gp, off_k))
+                    strand_widths.push(guide_widths[g_base + k])
+                }
+                let c_root = hi_v3_add(root, root_off)
+                strand_uvs.push(compute_scalp_uv(c_root, scalp_center))
+                strand_attrs.push(CookedStrandAttr {
+                    clump: pe_math.f32_clamp(cfg.clump_strength * (0.8f32 + 0.4f32 * hi_hash_f32(c_seed ^ 0x2222u32)), 0.0f32, 0.95f32)
+                    frizz_amp_m: pe_math.f32_max(cfg.frizz_amp_m * (0.7f32 + 0.6f32 * hi_hash_f32(c_seed ^ 0x3333u32)), 0.0f32)
+                    curl_freq: pe_math.f32_max(cfg.curl_freq * (0.75f32 + 0.5f32 * hi_hash_f32(c_seed ^ 0x4444u32)), 0.0f32)
+                    seed: c_seed
+                })
+            }
+        }
+    }
+
+    // Pass 4: Compute tight finite bounds + default anatomical colliders
+    let bmin = strand_points[0u64]
+    let bmax = strand_points[0u64]
+    for i in 0u64..strand_points.len() {
+        let p = strand_points[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail .InvalidData { reason: "NaN/Inf detected during hair groom cooking" }
+        }
+        for c in 0u64..3u64 {
+            if p[c] < bmin[c] { bmin[c] = p[c] }
+            if p[c] > bmax[c] { bmax[c] = p[c] }
+        }
+    }
+    let margin = 0.06f32
+    bmin = [bmin[0u64] - margin, bmin[1u64] - margin, bmin[2u64] - margin]
+    bmax = [bmax[0u64] + margin, bmax[1u64] + margin, bmax[2u64] + margin]
+
+    let strand_count = strand_uvs.len().to_u32()
+    let groom = CookedHairGroom {
+        guide_count
+        strand_count
+        cvs_per_strand: n_cvs
+        total_cvs: strand_count * n_cvs
+        total_segments: strand_count * (n_cvs - 1u32)
+        scalp_center
+        scalp_radius_m
+        bounds_min: bmin
+        bounds_max: bmax
+        guide_points: move guide_points
+        strand_points: move strand_points
+        strand_widths: move strand_widths
+        strand_uvs: move strand_uvs
+        strand_attrs: move strand_attrs
+        colliders: default_cooked_head_colliders(scalp_center, scalp_radius_m)
+    }
+    groom.validate()?
+    move groom
+}
+
+@deterministic
+pub fn CookedHairGroom.validate(g: view CookedHairGroom) fails { ImportError } {
+    if g.guide_count == 0u32 || g.strand_count == 0u32 || g.cvs_per_strand < 2u32 || g.cvs_per_strand > HGRM_MAX_CVS {
+        fail .ValidationFailed { reason: "CookedHairGroom invalid counts" }
+    }
+    let g_cvs = g.guide_count.to_u64() * g.cvs_per_strand.to_u64()
+    let s_cvs = g.strand_count.to_u64() * g.cvs_per_strand.to_u64()
+    if g.guide_points.len() != g_cvs || g.strand_points.len() != s_cvs
+        || g.strand_widths.len() != s_cvs
+        || g.strand_uvs.len() != g.strand_count.to_u64()
+        || g.strand_attrs.len() != g.strand_count.to_u64()
+    {
+        fail .ValidationFailed { reason: "CookedHairGroom array length mismatch" }
+    }
+    for i in 0u64..g.strand_widths.len() {
+        if !std.f32.is_finite(g.strand_widths[i]) || g.strand_widths[i] <= 0.0f32 {
+            fail .ValidationFailed { reason: "CookedHairGroom non-positive or non-finite width" }
+        }
+    }
+}
+
+/// Encodes `CookedHairGroom` into canonical `HGRM` v1 binary bytes for direct ingestion by `pe_render.HairGroomAsset.from_hgrm_bytes`!
+@deterministic
+pub fn CookedHairGroom.encode_hgrm(g: view CookedHairGroom) -> Vec<u8> {
+    let est = 64u64
+        + g.guide_points.len() * 12u64
+        + g.strand_points.len() * 12u64
+        + g.strand_widths.len() * 4u64
+        + g.strand_uvs.len() * 8u64
+        + g.strand_attrs.len() * 16u64
+        + g.colliders.len() * 32u64
+    let out = Vec.with_capacity<u8>(est)
+    push_u32_le(mut out, HGRM_MAGIC)
+    push_u32_le(mut out, HGRM_VERSION)
+    push_u32_le(mut out, g.guide_count)
+    push_u32_le(mut out, g.strand_count)
+    push_u32_le(mut out, g.cvs_per_strand)
+    push_u32_le(mut out, g.colliders.len().to_u32())
+    push_f32_le(mut out, g.scalp_center[0u64]); push_f32_le(mut out, g.scalp_center[1u64]); push_f32_le(mut out, g.scalp_center[2u64])
+    push_f32_le(mut out, g.scalp_radius_m)
+    push_f32_le(mut out, g.bounds_min[0u64]); push_f32_le(mut out, g.bounds_min[1u64]); push_f32_le(mut out, g.bounds_min[2u64])
+    push_f32_le(mut out, g.bounds_max[0u64]); push_f32_le(mut out, g.bounds_max[1u64]); push_f32_le(mut out, g.bounds_max[2u64])
+
+    for i in 0u64..g.guide_points.len() {
+        let p = g.guide_points[i]
+        push_f32_le(mut out, p[0u64]); push_f32_le(mut out, p[1u64]); push_f32_le(mut out, p[2u64])
+    }
+    for i in 0u64..g.strand_points.len() {
+        let p = g.strand_points[i]
+        push_f32_le(mut out, p[0u64]); push_f32_le(mut out, p[1u64]); push_f32_le(mut out, p[2u64])
+    }
+    for i in 0u64..g.strand_widths.len() {
+        push_f32_le(mut out, g.strand_widths[i])
+    }
+    for i in 0u64..g.strand_uvs.len() {
+        let uv = g.strand_uvs[i]
+        push_f32_le(mut out, uv[0u64]); push_f32_le(mut out, uv[1u64])
+    }
+    for i in 0u64..g.strand_attrs.len() {
+        let a = g.strand_attrs[i]
+        push_f32_le(mut out, a.clump); push_f32_le(mut out, a.frizz_amp_m)
+        push_f32_le(mut out, a.curl_freq); push_u32_le(mut out, a.seed)
+    }
+    for i in 0u64..g.colliders.len() {
+        let c = g.colliders[i]
+        push_f32_le(mut out, c.ax); push_f32_le(mut out, c.ay); push_f32_le(mut out, c.az); push_f32_le(mut out, c.ra)
+        push_f32_le(mut out, c.bx); push_f32_le(mut out, c.by); push_f32_le(mut out, c.bz); push_f32_le(mut out, c.rb)
+    }
+    out
+}
+
+/// One-shot convenience importer: Alembic `.abc` or USD `.usda`/`.usdc`/`.usdz` -> `CookedHairGroom`!
+pub fn import_and_cook_hair_groom(
+    file: str,
+    bytes: [u8],
+    cfg: HairGroomCookConfig,
+    limits: ImportLimits,
+) -> CookedHairGroom fails { ImportError } {
+    let curves = import_hair_curves_auto(file, bytes, limits)?
+    cook_hair_groom(curves, cfg)?
+}
+
+// ============================================================================
+// Verification Tests (`W13-8` Alembic `.abc` & USD `UsdGeomBasisCurves` Hair Groom)
+// ============================================================================
+
+test "W13-8: USD UsdGeomBasisCurves .usda parsing + Catmull-Rom smooth resampling + child clump cooking + HGRM" {
+    let usda = """
+#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1.0
+)
+
+def Xform "HeadRoot"
+{
+    double3 xformOp:translate = (0, 1.65, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def BasisCurves "HeroGroom"
+    {
+        uniform token type = "cubic"
+        uniform token basis = "catmullRom"
+        uniform token wrap = "nonperiodic"
+        int[] curveVertexCounts = [4, 4, 4, 4]
+        point3f[] points = [
+            (0.08, 0.06, 0.00), (0.12, 0.03, 0.00), (0.14, -0.09, 0.00), (0.13, -0.24, 0.00),
+            (-0.08, 0.06, 0.00), (-0.12, 0.03, 0.00), (-0.14, -0.09, 0.00), (-0.13, -0.24, 0.00),
+            (0.00, 0.06, -0.08), (0.00, 0.03, -0.12), (0.00, -0.09, -0.14), (0.00, -0.24, -0.13),
+            (0.05, 0.08, -0.05), (0.08, 0.04, -0.08), (0.09, -0.08, -0.10), (0.08, -0.22, -0.09)
+        ]
+        float[] widths = [
+            0.00010, 0.00008, 0.00005, 0.00003,
+            0.00010, 0.00008, 0.00005, 0.00003,
+            0.00010, 0.00008, 0.00005, 0.00003,
+            0.00010, 0.00008, 0.00005, 0.00003
+        ] (interpolation = "vertex")
+        vec3f[] primvars:displayColor = [(0.75, 0.58, 0.32)] (interpolation = "constant")
+    }
+}
+"""
+    let raw: [u8] = usda
+    let parsed = parse_usd_basis_curves("hero_groom.usda", raw, ImportLimits.default())?
+    assert parsed.len() == 1u64
+    let bc = parsed[0u64]
+    assert bc.name == "HeroGroom"
+    assert bc.curve_type == "cubic" && bc.basis == "catmullRom" && bc.wrap == "nonperiodic"
+    assert bc.curve_vertex_counts.len() == 4u64
+    assert bc.points.len() == 16u64
+    assert bc.widths.len() == 16u64
+    assert bc.display_colors.len() == 1u64
+    // Ancestor Xform translate (0, 1.65, 0) applied cleanly!
+    assert std.f32.abs(bc.points[0u64][1u64] - 1.71f32) < 1.0e-5f32
+
+    // Verify Catmull-Rom curvature differs smoothly from Linear on an arch curve!
+    let arch_pts: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [2.0f32, 1.0f32, 0.0f32],
+        [3.0f32, 0.0f32, 0.0f32],
+    ]
+    let out_lin = Vec.new<[f32; 3]>()
+    let out_cr = Vec.new<[f32; 3]>()
+    resample_hair_curve(arch_pts, 7u32, .Linear, mut out_lin)
+    resample_hair_curve(arch_pts, 7u32, .CatmullRom, mut out_cr)
+    assert std.f32.abs(out_lin[3u64][1u64] - 1.0f32) < 1.0e-5f32
+    assert out_cr[3u64][1u64] > 1.12f32 // Smooth cubic arch peaks at 1.125 above flat linear chord!
+
+    // Cook USD BasisCurves into uniform 8-CV groom + 8 child clumped strands per guide -> 4 + 32 = 36 strands!
+    let cfg = HairGroomCookConfig.default()
+    cfg.cvs_per_strand = 8u32
+    cfg.child_strands_per_guide = 8u32
+    let cooked = import_and_cook_hair_groom("hero_groom.usda", raw, cfg, ImportLimits.default())?
+    assert cooked.guide_count == 4u32
+    assert cooked.strand_count == 36u32
+    assert cooked.cvs_per_strand == 8u32
+    assert cooked.total_cvs == 288u32
+    assert cooked.total_segments == 252u32
+    assert cooked.colliders.len() == 4u64
+    // Root width > tip width and zero NaNs everywhere
+    assert cooked.strand_widths[0u64] > cooked.strand_widths[7u64]
+    assert std.f32.abs(cooked.strand_widths[0u64] - 0.00010f32) < 1.0e-6f32
+    assert std.f32.abs(cooked.strand_widths[7u64] - 0.00003f32) < 1.0e-6f32
+
+    // Verify canonical HGRM v1 binary container header & exact byte size
+    let hgrm = cooked.encode_hgrm()
+    assert hgrm[0u64] == 72u8 && hgrm[1u64] == 71u8 && hgrm[2u64] == 82u8 && hgrm[3u64] == 77u8 // "HGRM"
+    let expected_bytes = 64u64
+        + cooked.guide_points.len() * 12u64
+        + cooked.strand_points.len() * 12u64
+        + cooked.strand_widths.len() * 4u64
+        + cooked.strand_uvs.len() * 8u64
+        + cooked.strand_attrs.len() * 16u64
+        + cooked.colliders.len() * 32u64
+    assert hgrm.len() == expected_bytes
+}
+
+test "W13-8: Alembic Ogawa .abc -> HairGroomCooker -> HGRM v1 end-to-end" {
+    let arch = AlembicArchive.new()
+    let c = AlembicCurves.new("ScalpGuides", "/ScalpGuides")
+    c.curve_type = .Cubic
+    c.basis = .CatmullRom
+    for gi in 0u32..16u32 {
+        c.n_vertices.push(5u32)
+        let ang = gi.to_f32() * (pe_math.TAU_F32 / 16.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        for k in 0u32..5u32 {
+            let s = k.to_f32() / 4.0f32
+            let r = 0.095f32 + 0.045f32 * s
+            c.points.push([ca * r, 1.72f32 - 0.30f32 * s * s, sa * r])
+            c.widths.push(0.00009f32 * (1.0f32 - 0.60f32 * s))
+        }
+    }
+    arch.curves.push(move c)
+    let abc_bytes = write_alembic_ogawa(arch)
+
+    let cfg = HairGroomCookConfig.default()
+    cfg.cvs_per_strand = 12u32
+    cfg.child_strands_per_guide = 4u32
+    let cooked = import_and_cook_hair_groom("groom.abc", abc_bytes.view_of(), cfg, ImportLimits.default())?
+    assert cooked.guide_count == 16u32
+    assert cooked.strand_count == 80u32 // 16 guides + 64 clumped children
+    assert cooked.cvs_per_strand == 12u32
+    assert cooked.total_cvs == 960u32
+    assert cooked.total_segments == 880u32
+    for i in 0u64..cooked.strand_points.len() {
+        let p = cooked.strand_points[i]
+        assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+    }
+    let hgrm = cooked.encode_hgrm()
+    assert read_u32_le(hgrm.view_of(), 0u64)? == HGRM_MAGIC
+    assert read_u32_le(hgrm.view_of(), 8u64)? == 16u32
+    assert read_u32_le(hgrm.view_of(), 12u64)? == 80u32
+    assert read_u32_le(hgrm.view_of(), 16u64)? == 12u32
+
+    // Also test Z-up centimetres `.usda` with linear, bspline, and bezier BasisCurves!
+    let usda_z_cm = """
+#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 0.01
+)
+
+def BasisCurves "BezierBangs"
+{
+    uniform token type = "cubic"
+    uniform token basis = "bezier"
+    int[] curveVertexCounts = [4, 4]
+    point3f[] points = [
+        (0, 0, 170), (2, -5, 168), (3, -8, 155), (2, -9, 140),
+        (-2, 0, 170), (-4, -5, 168), (-5, -8, 155), (-4, -9, 140)
+    ]
+    float[] widths = [0.008] (interpolation = "constant")
+}
+"""
+    let raw_z: [u8] = usda_z_cm
+    let bc_z = parse_usd_basis_curves("bangs.usda", raw_z, ImportLimits.default())?
+    assert bc_z.len() == 1u64
+    assert bc_z[0u64].basis == "bezier"
+    // Z-up 170 cm -> Y-up 1.70 m!
+    assert std.f32.abs(bc_z[0u64].points[0u64][1u64] - 1.70f32) < 1.0e-4f32
+    let cfg_b = HairGroomCookConfig.default()
+    cfg_b.cvs_per_strand = 8u32
+    let cooked_z = import_and_cook_hair_groom("bangs.usda", raw_z, cfg_b, ImportLimits.default())?
+    assert cooked_z.guide_count == 2u32 && cooked_z.strand_count == 2u32 && cooked_z.cvs_per_strand == 8u32
+    assert std.f32.abs(cooked_z.strand_points[0u64][1u64] - 1.70f32) < 1.0e-4f32
+    assert cooked_z.strand_widths[0u64] > cooked_z.strand_widths[7u64]
+}

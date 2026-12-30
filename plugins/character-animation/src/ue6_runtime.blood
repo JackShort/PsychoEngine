@@ -2464,3 +2464,563 @@ pub fn decode_ue6_trailer(mut s: AnimationState, mut r: BinReader, bytes: [u8]) 
     s.skinning_configs = move skinning_configs
     s.dq_palettes = move dq_palettes
 }
+
+// ============================================================================
+// 8. W13-8: `Ue6CharacterRuntime` — Live RigLogic Facial Rig + Neural ML Deformer
+//    Deterministic Tick Integration (0 Overhead When Unattached!)
+// ============================================================================
+
+pub const UE6_CHAR_RUNTIME_MAGIC: u32 = 0x43364555u32 // "UE6C" LE
+pub const UE6_CHAR_RUNTIME_VERSION: u32 = 1u32
+
+/// Per-actor live MetaHuman RigLogic facial rig attachment.
+pub struct ActorRigLogicState {
+    pub asset: std.Cow<RigLogicAsset>
+    pub evaluator: RigLogicEvaluator
+    pub head_joint_index: u32
+    pub lod: u8
+    pub enabled: bool
+    pub sync_from_facs: bool
+    pub apply_to_bones: bool
+    pub last_tick: u32
+}
+
+/// Per-actor live Neural ML Deformer attachment.
+pub struct ActorMlDeformerState {
+    pub asset: std.Cow<MlDeformerAsset>
+    pub runtime: MlDeformerRuntime
+    pub enabled: bool
+    pub evaluate_cpu_deltas: bool
+    pub last_tick: u32
+}
+
+/// Unified deterministic UE6 character digital-human runtime (`RigLogic` + `MlDeformer`).
+/// - **Zero overhead** when no RigLogic rig or ML Deformer is attached (O(1) empty-map fast return).
+/// - Every deterministic tick:
+///   1. Evaluates attached `RigLogicEvaluator`s (optionally pulling live 52-channel `FacsRig`
+///      weights from `AnimationState`), updating facial bone poses in `pose_cache` (LBS `Mat4`)
+///      and `dq_palettes` (`DualQuat`), blendshape `morph_weights`, and 4-region `wrinkle_weights[4]`.
+///   2. Evaluates attached `MlDeformerRuntime`s from live skeleton bone local rotations, updating
+///      `pca_coeffs`, CPU `vertex_deltas`, and compact per-frame GPU coefficient payloads.
+pub struct Ue6CharacterRuntime {
+    pub tick: u32
+    pub rig_logic: pe_codec.SortedMap<ActorRigLogicState>
+    pub ml_deformers: pe_codec.SortedMap<ActorMlDeformerState>
+}
+
+pub fn Ue6CharacterRuntime.new() -> Ue6CharacterRuntime {
+    Ue6CharacterRuntime {
+        tick: 0u32
+        rig_logic: pe_codec.SortedMap.new<ActorRigLogicState>()
+        ml_deformers: pe_codec.SortedMap.new<ActorMlDeformerState>()
+    }
+}
+
+/// Attaches a `RigLogicAsset` to `actor`, pre-allocating its zero-alloc `RigLogicEvaluator`.
+pub fn Ue6CharacterRuntime.attach_rig_logic(
+    mut rt: Ue6CharacterRuntime,
+    actor: str,
+    move asset: RigLogicAsset,
+    head_joint_index: u32,
+    lod: u8,
+    sync_from_facs: bool,
+) fails { AnimError } {
+    asset.validate()?
+    let ev = RigLogicEvaluator.new_for_asset(asset)
+    let st = ActorRigLogicState {
+        asset: std.Cow.new(move asset)
+        evaluator: move ev
+        head_joint_index
+        lod
+        enabled: true
+        sync_from_facs
+        apply_to_bones: true
+        last_tick: 0u32
+    }
+    let _ = rt.rig_logic.insert(actor.clone(), move st)
+}
+
+pub fn Ue6CharacterRuntime.detach_rig_logic(mut rt: Ue6CharacterRuntime, actor: str) -> bool {
+    rt.rig_logic.remove(actor).is_some()
+}
+
+/// Sets a named GUI facial control curve (e.g. `"jawOpen"`, `"mouthSmileLeft"`, `"jawSlideLR"`) for `actor`.
+@deterministic
+pub fn Ue6CharacterRuntime.set_facial_control(
+    mut rt: Ue6CharacterRuntime,
+    actor: str,
+    control_name: str,
+    value: f32,
+) -> bool {
+    let .Some(idx) = rt.rig_logic.index_of(actor) else { return false }
+    rt.rig_logic.with_val_mut(idx, |mut st: ActorRigLogicState| -> bool {
+        let a = st.asset.view()
+        st.evaluator.set_control_by_name(a, control_name, value)
+    })
+}
+
+/// Sets a GUI facial control by index for `actor`.
+@deterministic
+pub fn Ue6CharacterRuntime.set_facial_control_idx(
+    mut rt: Ue6CharacterRuntime,
+    actor: str,
+    control_idx: u64,
+    value: f32,
+) -> bool {
+    let .Some(idx) = rt.rig_logic.index_of(actor) else { return false }
+    rt.rig_logic.with_val_mut(idx, |mut st: ActorRigLogicState| -> bool {
+        let a = st.asset.view()
+        st.evaluator.set_control(a, control_idx, value)
+        true
+    })
+}
+
+/// Reads an actor's evaluated 4-region dynamic wrinkle-map weights `[Forehead, Nasolabial, Crow's-Feet, Chin]`.
+@deterministic
+pub fn Ue6CharacterRuntime.actor_wrinkle_weights(rt: view Ue6CharacterRuntime, actor: str) -> Option<[f32; 4]> {
+    let .Some(st) = rt.rig_logic.get_view(actor) else { return .None }
+    .Some(st.evaluator.wrinkle_weights)
+}
+
+/// Reads an actor's evaluated morph-target weight by index.
+@deterministic
+pub fn Ue6CharacterRuntime.actor_morph_weight(rt: view Ue6CharacterRuntime, actor: str, morph_idx: u64) -> Option<f32> {
+    let .Some(st) = rt.rig_logic.get_view(actor) else { return .None }
+    if morph_idx < st.evaluator.morph_weights.len() {
+        .Some(st.evaluator.morph_weights[morph_idx])
+    } else {
+        .None
+    }
+}
+
+/// Attaches a Neural `MlDeformerAsset` to `actor`, pre-allocating its zero-alloc `MlDeformerRuntime`.
+pub fn Ue6CharacterRuntime.attach_ml_deformer(
+    mut rt: Ue6CharacterRuntime,
+    actor: str,
+    move asset: MlDeformerAsset,
+    strength: f32,
+    evaluate_cpu_deltas: bool,
+) fails { AnimError } {
+    asset.validate()?
+    let mdr = MlDeformerRuntime.new_for_asset(asset)
+    mdr.strength = pe_math.f32_clamp(strength, 0.0f32, 2.0f32)
+    let st = ActorMlDeformerState {
+        asset: std.Cow.new(move asset)
+        runtime: move mdr
+        enabled: true
+        evaluate_cpu_deltas
+        last_tick: 0u32
+    }
+    let _ = rt.ml_deformers.insert(actor.clone(), move st)
+}
+
+pub fn Ue6CharacterRuntime.detach_ml_deformer(mut rt: Ue6CharacterRuntime, actor: str) -> bool {
+    rt.ml_deformers.remove(actor).is_some()
+}
+
+/// Extracts a GPU compute-ready `MlDeformerGpuPayload` for `actor` (weights + PCA basis + per-frame PCA coeffs).
+@deterministic
+pub fn Ue6CharacterRuntime.actor_ml_gpu_payload(
+    rt: view Ue6CharacterRuntime,
+    actor: str,
+) -> Option<MlDeformerGpuPayload> {
+    let .Some(st) = rt.ml_deformers.get_view(actor) else { return .None }
+    let a = st.asset.view()
+    .Some(st.runtime.build_gpu_payload(a))
+}
+
+/// Deterministic tick for all attached RigLogic facial rigs!
+/// **Strict 0 overhead when `rt.rig_logic.is_empty()`** (immediate return, 0 work, 0 allocs).
+@deterministic
+pub fn Ue6CharacterRuntime.tick_rig_logic(
+    mut rt: Ue6CharacterRuntime,
+    tick: u32,
+    facs_rigs: pe_codec.SortedMap<std.Cow<FacsRig>>,
+    mut pose_cache: pe_codec.SortedMap<ActorJointCache>,
+    mut dq_palettes: pe_codec.SortedMap<std.Cow<ActorDqPalette>>,
+) {
+    rt.tick = tick
+    let n = rt.rig_logic.len()
+    if n == 0u64 { return }
+
+    for i in 0u64..n {
+        let facs_opt: Option<[f32; 52]> = match rt.rig_logic.key_at(i) {
+            .Some(aid) => match facs_rigs.get_view(aid) {
+                .Some(fc) => .Some(fc.view().final_weights)
+                .None => .None
+            }
+            .None => continue
+        }
+        let apply_bones = rt.rig_logic.with_val_mut(i, |mut st: ActorRigLogicState| -> bool {
+            if !st.enabled { return false }
+            let a = st.asset.view()
+            if st.sync_from_facs {
+                if facs_opt is .Some(fw) {
+                    st.evaluator.set_from_facs52(a, fw)
+                }
+            }
+            st.evaluator.evaluate(a, st.lod)
+            st.last_tick = tick
+            st.apply_to_bones
+        })
+        if !apply_bones { continue }
+
+        // Drive evaluated facial bone deltas directly into live LBS `pose_cache` and `dq_palettes`!
+        let .Some(actor_id) = rt.rig_logic.key_at(i) else { continue }
+        let .Some(st_v) = rt.rig_logic.val_at_view(i) else { continue }
+        let a_v = st_v.asset.view()
+        let head_j = st_v.head_joint_index.to_u64()
+        let head_mat = pe_math.Mat4.identity()
+        if pose_cache.index_of(actor_id) is .Some(cidx) {
+            pose_cache.with_val_mut(cidx, |mut cache: ActorJointCache| {
+                let nc = cache.current.len()
+                if nc > 0u64 {
+                    if head_j < nc { head_mat = cache.current[head_j] }
+                    let cur_sl = cache.current.items.slice_mut(0u64, nc)
+                    st_v.evaluator.apply_to_skeleton_matrices(a_v, head_mat, mut cur_sl)
+                }
+            })
+        }
+        if dq_palettes.index_of(actor_id) is .Some(pidx) {
+            let head_dq = DualQuat.from_mat4(head_mat)
+            dq_palettes.with_val_mut(pidx, |mut cow: std.Cow<ActorDqPalette>| {
+                let own = cow.edit()
+                let nq = own[0u64].current.len()
+                if nq > 0u64 {
+                    let dq_sl = own[0u64].current.items.slice_mut(0u64, nq)
+                    st_v.evaluator.apply_to_dual_quats(a_v, head_dq, mut dq_sl)
+                }
+            })
+        }
+    }
+}
+
+/// Deterministic tick for all attached Neural ML Deformers!
+/// Reads active bone local rotations from `explicit_local_rots` (falling back to `retarget_outputs`
+/// or `postures` orientation quaternions), runs the residual MLP -> `pca_coeffs`, and optionally
+/// reconstructs CPU corrective vertex deltas!
+/// **Strict 0 overhead when `rt.ml_deformers.is_empty()`**.
+@deterministic
+pub fn Ue6CharacterRuntime.tick_ml_deformers(
+    mut rt: Ue6CharacterRuntime,
+    tick: u32,
+    explicit_local_rots: pe_codec.SortedMap<Vec<[f32; 4]>>,
+    retarget_outputs: pe_codec.SortedMap<std.Cow<RetargetPose>>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+) {
+    rt.tick = tick
+    let n = rt.ml_deformers.len()
+    if n == 0u64 { return }
+    let empty_rots = Vec.new<[f32; 4]>()
+
+    for i in 0u64..n {
+        let (exp_idx, ret_idx, post_idx): (Option<u64>, Option<u64>, Option<u64>) = match rt.ml_deformers.key_at(i) {
+            .Some(aid) => (
+                explicit_local_rots.index_of(aid),
+                retarget_outputs.index_of(aid),
+                postures.index_of(aid),
+            )
+            .None => continue
+        }
+        rt.ml_deformers.with_val_mut(i, |mut st: ActorMlDeformerState| {
+            if !st.enabled { return }
+            let a = st.asset.view()
+            if exp_idx is .Some(ei) {
+                if explicit_local_rots.val_at_view(ei) is .Some(rots_vec) {
+                    if st.evaluate_cpu_deltas {
+                        st.runtime.evaluate_cpu(a, rots_vec.view_of())
+                    } else {
+                        st.runtime.infer_pca_coeffs(a, rots_vec.view_of())
+                    }
+                }
+            } else if ret_idx is .Some(ri) {
+                if retarget_outputs.val_at_view(ri) is .Some(rp_cow) {
+                    let rp = rp_cow.view()
+                    if st.evaluate_cpu_deltas {
+                        st.runtime.evaluate_cpu(a, rp.local_rot.view_of())
+                    } else {
+                        st.runtime.infer_pca_coeffs(a, rp.local_rot.view_of())
+                    }
+                }
+            } else if post_idx is .Some(pi) {
+                if postures.val_at_view(pi) is .Some(post) {
+                    if st.evaluate_cpu_deltas {
+                        st.runtime.evaluate_cpu(a, post.orientation.view_of())
+                    } else {
+                        st.runtime.infer_pca_coeffs(a, post.orientation.view_of())
+                    }
+                }
+            } else {
+                if st.evaluate_cpu_deltas {
+                    st.runtime.evaluate_cpu(a, empty_rots.view_of())
+                } else {
+                    st.runtime.infer_pca_coeffs(a, empty_rots.view_of())
+                }
+            }
+            st.last_tick = tick
+        })
+    }
+}
+
+/// Unified deterministic tick wiring BOTH RigLogic facial solving and Neural ML Deformation
+/// directly against a live `AnimationState` (`FacsRig`, `pose_cache`, `dq_palettes`, `retarget_outputs`, `postures`).
+@deterministic
+pub fn Ue6CharacterRuntime.step_with_animation_state(
+    mut rt: Ue6CharacterRuntime,
+    tick: u32,
+    mut anim: AnimationState,
+    explicit_local_rots: pe_codec.SortedMap<Vec<[f32; 4]>>,
+) {
+    rt.tick = tick
+    if !rt.rig_logic.is_empty() {
+        rt.tick_rig_logic(tick, anim.facs_rigs, mut anim.pose_cache, mut anim.dq_palettes)
+    }
+    if !rt.ml_deformers.is_empty() {
+        rt.tick_ml_deformers(tick, explicit_local_rots, anim.retarget_outputs, anim.postures)
+    }
+}
+
+/// Writes live RigLogic morph weights AND 4 dynamic wrinkle-map weights (`wrinkle_forehead`,
+/// `wrinkle_nasolabial`, `wrinkle_crowsFeet`, `wrinkle_chin`) into `world.Poses`!
+/// Zero-cost no-op when `rt.rig_logic.is_empty()`.
+@deterministic
+pub fn rig_logic_sync_presentation_world(
+    rt: view Ue6CharacterRuntime,
+    mut poses: world.Poses,
+) {
+    if rt.rig_logic.is_empty() { return }
+    let wrinkle_names: [str; 4] = [
+        "wrinkle_forehead",
+        "wrinkle_nasolabial",
+        "wrinkle_crowsFeet",
+        "wrinkle_chin",
+    ]
+    for ki in 0u64..rt.rig_logic.len() {
+        let .Some(actor_id) = rt.rig_logic.key_at(ki) else { continue }
+        let .Some(st) = rt.rig_logic.val_at_view(ki) else { continue }
+        if !st.enabled { continue }
+        let .Some(who) = poses.ref_of(actor_id) else { continue }
+        let asset = st.asset.view()
+        let ev = st.evaluator
+        let _ = poses.edit(who, { mut pose: world.ActorPose =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.get()
+                .None => world.Animation {}
+            }
+            anim.expressions.clear()
+            anim.morphs.clear()
+            for mi in 0u64..ev.morph_weights.len() {
+                let w = ev.morph_weights[mi]
+                if w > 1.0e-4f32 && mi < asset.morph_names.len() {
+                    let mname = asset.morph_names[mi]
+                    anim.expressions.push(world.NamedWeight { name: mname.clone(), value: w })
+                    anim.morphs.push(world.MorphControl { node: "head", target: mname.clone(), weight: w, mix: 1.0f32 })
+                }
+            }
+            for reg in 0u64..4u64 {
+                let rw = ev.wrinkle_weights[reg]
+                if rw > 1.0e-4f32 {
+                    anim.expressions.push(world.NamedWeight { name: wrinkle_names[reg].clone(), value: rw })
+                }
+            }
+            anim.expressions.sort_by(|a: world.NamedWeight, b: world.NamedWeight| -> Ordering {
+                pe_codec.cmp_str_bytes(a.name, b.name)
+            })
+            pose.set_animation(.Some(move anim))
+        })
+    }
+}
+
+/// Canonical binary snapshot encoder for `Ue6CharacterRuntime` (rollback-safe).
+pub fn Ue6CharacterRuntime.encode_snapshot(rt: view Ue6CharacterRuntime) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.u32(UE6_CHAR_RUNTIME_MAGIC)
+    w.u32(UE6_CHAR_RUNTIME_VERSION)
+    w.u32(rt.tick)
+
+    w.u32(rt.rig_logic.len().to_u32())
+    for i in 0u64..rt.rig_logic.len() {
+        if rt.rig_logic.key_at(i) is .Some(k) && rt.rig_logic.val_at_view(i) is .Some(st) {
+            w.str(k)
+            let ab = st.asset.view().encode_rlg1()
+            w.u32(ab.len().to_u32())
+            w.bytes(ab.view_of())
+            w.vec_f32(st.evaluator.gui_controls.view_of())
+            w.u32(st.head_joint_index)
+            w.u8(st.lod)
+            w.bool(st.enabled)
+            w.bool(st.sync_from_facs)
+            w.bool(st.apply_to_bones)
+            w.u32(st.last_tick)
+        }
+    }
+
+    w.u32(rt.ml_deformers.len().to_u32())
+    for i in 0u64..rt.ml_deformers.len() {
+        if rt.ml_deformers.key_at(i) is .Some(k) && rt.ml_deformers.val_at_view(i) is .Some(st) {
+            w.str(k)
+            let mb = st.asset.view().encode_mld1()
+            w.u32(mb.len().to_u32())
+            w.bytes(mb.view_of())
+            w.f32(st.runtime.strength)
+            w.bool(st.enabled)
+            w.bool(st.evaluate_cpu_deltas)
+            w.u32(st.last_tick)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn Ue6CharacterRuntime.decode_snapshot(bytes: [u8]) -> Ue6CharacterRuntime fails { AnimError } {
+    let r = BinReader.new()
+    if r.u32(bytes)? != UE6_CHAR_RUNTIME_MAGIC { fail anim_err("invalid UE6C snapshot magic") }
+    if r.u32(bytes)? != UE6_CHAR_RUNTIME_VERSION { fail anim_err("unsupported UE6C snapshot version") }
+    let tick = r.u32(bytes)?
+    let rt = Ue6CharacterRuntime.new()
+    rt.tick = tick
+
+    let nr = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..nr {
+        let actor = r.string(bytes, MAX_STRING_LEN)?
+        let alen = r.u32(bytes)?.to_u64()
+        r.check_take(bytes, alen)?
+        let asset = RigLogicAsset.decode_rlg1(bytes[r.pos..(r.pos + alen)])?
+        r.pos += alen
+        let gui = r.vec_f32(bytes)?
+        let head_joint_index = r.u32(bytes)?
+        let lod = r.u8(bytes)?
+        let enabled = r.bool(bytes)?
+        let sync_from_facs = r.bool(bytes)?
+        let apply_to_bones = r.bool(bytes)?
+        let last_tick = r.u32(bytes)?
+        let ev = RigLogicEvaluator.new_for_asset(asset)
+        for ci in 0u64..ev.gui_controls.len() {
+            if ci < gui.len() { ev.set_control(asset, ci, gui[ci]) }
+        }
+        ev.evaluate(asset, lod)
+        let _ = rt.rig_logic.insert(move actor, ActorRigLogicState {
+            asset: std.Cow.new(move asset)
+            evaluator: move ev
+            head_joint_index, lod, enabled, sync_from_facs, apply_to_bones, last_tick,
+        })
+    }
+
+    let nm = r.seq_len(bytes, 16u64)?
+    for _ in 0u64..nm {
+        let actor = r.string(bytes, MAX_STRING_LEN)?
+        let mlen = r.u32(bytes)?.to_u64()
+        r.check_take(bytes, mlen)?
+        let asset = MlDeformerAsset.decode_mld1(bytes[r.pos..(r.pos + mlen)])?
+        r.pos += mlen
+        let strength = r.f32(bytes)?
+        let enabled = r.bool(bytes)?
+        let evaluate_cpu_deltas = r.bool(bytes)?
+        let last_tick = r.u32(bytes)?
+        let mdr = MlDeformerRuntime.new_for_asset(asset)
+        mdr.strength = strength
+        let _ = rt.ml_deformers.insert(move actor, ActorMlDeformerState {
+            asset: std.Cow.new(move asset)
+            runtime: move mdr
+            enabled, evaluate_cpu_deltas, last_tick,
+        })
+    }
+    if r.remaining(bytes) != 0u64 { fail anim_err("trailing bytes in UE6C snapshot") }
+    rt
+}
+
+// ============================================================================
+// Verification Test (`W13-8` `Ue6CharacterRuntime` Live Integration & Zero-Overhead)
+// ============================================================================
+
+test "W13-8: Ue6CharacterRuntime live RigLogic + ML Deformer deterministic tick, 0-overhead dormancy & rollback" {
+    let anim = AnimationState.default()
+    let empty_rots = pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+
+    // 1. Strictly ZERO overhead & ZERO heap allocations when no RigLogic / ML Deformer is attached!
+    let rt_empty = Ue6CharacterRuntime.new()
+    let alloc0 = std.perf.heap_allocs()
+    for t in 1u32..=10u32 {
+        rt_empty.step_with_animation_state(t, mut anim, empty_rots)
+    }
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+    assert rt_empty.tick == 10u32
+
+    // 2. Seed a live character skeleton (24 facial bones + DQ palette) in `AnimationState`
+    let mats = Vec.filled<pe_math.Mat4>(24u64, pe_math.Mat4.identity())
+    mats[0u64] = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.68f32, 0.0f32))
+    let cache = ActorJointCache.default()
+    cache.publish(0u32, move mats)
+    let _ = anim.pose_cache.insert("hero", move cache)
+    anim.set_skinning_mode("hero", .DualQuat, 1.0f32)
+
+    // 3. Attach MetaHuman RigLogic facial rig + Neural ML Deformer to "hero"
+    let rt = Ue6CharacterRuntime.new()
+    rt.attach_rig_logic("hero", RigLogicAsset.default_metahuman_arkit52(), 0u32, 0u8, false)?
+    rt.attach_ml_deformer("hero", MlDeformerAsset.demo_muscle_cloth(256u32), 1.0f32, true)?
+
+    // Drive facial controls (jawOpen + mouthSmileLeft + browInnerUp + eyeSquintLeft)
+    assert rt.set_facial_control("hero", "jawOpen", 0.75f32)
+    assert rt.set_facial_control("hero", "mouthSmileLeft", 0.90f32)
+    assert rt.set_facial_control("hero", "browInnerUp", 0.85f32)
+    assert rt.set_facial_control("hero", "eyeSquintLeft", 0.70f32)
+
+    // Drive active shoulder + elbow flexion rotations for ML Deformer
+    let rots = pe_codec.SortedMap.new<Vec<[f32; 4]>>()
+    let hero_rots: Vec<[f32; 4]> = [
+        axis_angle_quat([0.0f32, 0.0f32, 1.0f32], 0.70f32),
+        axis_angle_quat([1.0f32, 0.0f32, 0.0f32], 1.45f32),
+    ]
+    let _ = rots.insert("hero", move hero_rots)
+
+    // Deterministic tick updates facial bones (LBS & DQ), morph weights, wrinkle weights, and ML vertex deltas!
+    rt.step_with_animation_state(1u32, mut anim, rots)
+
+    // Check wrinkle weights updated
+    let .Some(wr) = rt.actor_wrinkle_weights("hero") else { assert false; return }
+    assert wr[WRINKLE_FOREHEAD] > 0.5f32
+    assert wr[WRINKLE_NASOLABIAL] > 0.3f32
+    assert wr[WRINKLE_CROWS_FEET] > 0.4f32
+
+    // Check Jaw bone (joint 1) in BOTH `anim.pose_cache` (LBS) AND `anim.dq_palettes` (DQ) moved from rest!
+    let .Some(hero_cache) = anim.pose_cache.get_view("hero") else { assert false; return }
+    let jaw_m = hero_cache.current[1u64]
+    // Jaw world Y = head_Y (1.68) + rest_jaw_Y (-0.025) + delta_jaw_Y (-0.008 * 0.75 = -0.006) = 1.649
+    assert std.f32.abs(jaw_m.w_axis.y - 1.649f32) < 1.0e-4f32
+    let .Some(jaw_dq) = anim.actor_dq_joint("hero", 1u32) else { assert false; return }
+    assert std.f32.abs(jaw_dq.translation()[1u64] - 1.649f32) < 1.0e-4f32
+
+    // Check ML Deformer CPU deltas & GPU compute payload populated!
+    let .Some(md_st) = rt.ml_deformers.get_view("hero") else { assert false; return }
+    assert md_st.runtime.pca_coeffs[0u64] > 0.4f32
+    assert md_st.runtime.vertex_deltas[128u64][1u64] > 0.01f32
+    let .Some(gpu_p) = rt.actor_ml_gpu_payload("hero") else { assert false; return }
+    assert gpu_p.frame_pca_coeffs.len() == 16u64
+    assert gpu_p.packed_pca_basis.len() == 256u64 * 5u64 * 16u64
+
+    // 4. Bit-exact determinism + snapshot/restore round-trip!
+    let snap = rt.encode_snapshot()
+    let restored = Ue6CharacterRuntime.decode_snapshot(snap.view_of()) catch { AnimError { .. } => { assert false; return } }
+    let anim2 = anim.clone()
+    rt.step_with_animation_state(2u32, mut anim, rots)
+    restored.step_with_animation_state(2u32, mut anim2, rots)
+    assert rt.actor_wrinkle_weights("hero") == restored.actor_wrinkle_weights("hero")
+    let .Some(m1) = rt.ml_deformers.get_view("hero") else { assert false; return }
+    let .Some(m2) = restored.ml_deformers.get_view("hero") else { assert false; return }
+    assert m1.runtime.pca_coeffs == m2.runtime.pca_coeffs
+    assert m1.runtime.vertex_deltas == m2.runtime.vertex_deltas
+
+    // 5. Verify live FacsRig -> Ue6CharacterRuntime `sync_from_facs` bridge!
+    let facs = FacsRig.default_metahuman()
+    facs.set_target(FACS_JAW_OPEN, 0.90f32)
+    facs.set_target(FACS_BROW_INNER_UP, 0.80f32)
+    facs.snap_to_targets()
+    let _ = anim.facs_rigs.insert("speaker", std.Cow.new(move facs))
+    let rt_sync = Ue6CharacterRuntime.new()
+    rt_sync.attach_rig_logic("speaker", RigLogicAsset.default_metahuman_arkit52(), 0u32, 0u8, true)?
+    rt_sync.step_with_animation_state(3u32, mut anim, empty_rots)
+    let .Some(sw) = rt_sync.actor_wrinkle_weights("speaker") else { assert false; return }
+    assert sw[WRINKLE_FOREHEAD] > 0.50f32
+    let .Some(m_jaw) = rt_sync.actor_morph_weight("speaker", FACS_JAW_OPEN) else { assert false; return }
+    assert std.f32.abs(m_jaw - 0.90f32) < 1.0e-4f32
+}
