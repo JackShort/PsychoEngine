@@ -120,17 +120,22 @@ priv fn wgsl_function(text: str, name: str) -> str {
 /// The gain is a long polynomial that is compiled in again at each place that asks for it, and it
 /// depends on the surface and the eye alone.
 test "a surface works out the energy of its highlights once, and no light asks for it again" {
-    for name in ["specular", "gloss_lobe", "gloss_pair", "lamp_gloss", "lamp_light", "area_gloss"] {
+    for name in ["specular_mk", "gloss_lobe_mk", "lamp_gloss_mk", "area_gloss"] {
         let body = "${wgsl_function(WGSL_MAIN, name)}${wgsl_function(WGSL_AREA, name)}"
         assert !body.is_empty()
-        for costly in ["lobe_gain(", "ggx_ess(", "lobe_share(", "lobe_albedo(", "multiscatter_gain("] {
+        for costly in ["ggx_ms_k(", "ggx_ess(", "multiscatter_gain("] {
             assert !body.contains(costly)
         }
     }
-    // The sun and the lamps of a surface take the same gain.
-    let lit = wgsl_function(WGSL_MAIN, "shade_lit_surface")
-    assert lit.contains("gloss_lobe(n,V,f.sun.xyz,f0,spec_rough,gain.lobe)") && lit.contains("Gains(select(gain.lobe,coat_gain,top),gain.broad)")
-    assert lit.contains("vec3f(coat_f0),coat_r,coat_gain)")
+    // Every lamp of a surface takes the gain that was worked out before the first one.
+    for name in ["lamp_light_plain", "lamp_light_coated", "lamp_light"] {
+        let body = wgsl_function(WGSL_MAIN, name)
+        let first = body.find("lamp_gloss_mk(") catch { std.NotFound { .. } => { assert false; return } }
+        assert body[0u64..first].contains("ggx_ms_k(")
+        for costly in ["ggx_ms_k(", "ggx_ess(", "multiscatter_gain(", "lamp_gloss("] {
+            assert !body[first..body.len()].contains(costly)
+        }
+    }
 }
 
 test "belcour_barla_2017_thin_film_iridescence_spectral_physics_and_zero_disabled_delta" {
