@@ -437,7 +437,7 @@ test "W12C-4: authored hair groom, micro-displacement, and upscaler adapter brid
 }
 
 // ---------------------------------------------------------------------------
-// W13-WIRE-2 E2E Tests: Live HGRM Hair Asset Loading + RigLogic Facial + ML Deformer
+// W13-WIRE-2 E2E Tests: Live HGRM Hair Asset Loading & Generic Morph/Material Seam
 // ---------------------------------------------------------------------------
 
 priv fn w13w2_push_u32_le(mut dst: Vec<u8>, v: u32) {
@@ -529,23 +529,23 @@ priv fn w13w2_make_morph_skinned_model() -> Vec<u8> {
     let stream = art.VisualStream.new()
     stream.vertices = move verts
     stream.indices = [0u32, 1u32, 2u32]
-    // One morph target ("jawOpen") with 3 vertex deltas
+    // One morph target ("blend_a") with 3 vertex deltas
     let d0 = art.MorphDelta { position: [0i16, -16384i16, 0i16], normal: [0i16, 0i16, 0i16] }
     stream.deltas = [d0, d0, d0]
 
     let rig = world.Rig.none()
     rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
-    rig.nodes.push(world.RigNode { name: "head", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    rig.nodes.push(world.RigNode { name: "part_a", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
     rig.skins.push(world.RigSkin {
         joints: [0u64, 1u64]
         inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()]
     })
     rig.morphs.push(world.MorphRow {
         node: 1u64
-        targets: [world.MorphTarget { name: "jawOpen", weight: 0.0f32, wrinkle: [0.0f32, 0.5f32, 0.0f32, 0.8f32] }]
+        targets: [world.MorphTarget { name: "blend_a", weight: 0.0f32, wrinkle: [0.0f32; 4] }]
     })
     let model = art.Model.none()
-    model.source = "hero_face.model"
+    model.source = "hero_morph.model"
     model.rig = move rig
     model.pieces.push(art.Piece {
         first: 0u32, count: 3u32
@@ -664,7 +664,7 @@ test "W13-WIRE-2: HGRM binary hair asset loads directly into HairGroomGpuStage w
     }
 }
 
-test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer VertexMotion GPU upload (0 overhead when dormant)" {
+test "pe-stage generic morph overlay & material parameter override seam (0 overhead when dormant)" {
     let scene = world.SceneData.new("main")
     let e = world.Entity.new("hero", "Hero")
     let v = world.VisualSpec.default()
@@ -673,12 +673,11 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
     e.visual = .Some(move v)
     e.driver = .Some(world.Driver {})
     e.transform.translation = [0.0f32, 1.0f32, -4.0f32]
-    let _ = e.custom_json.insert("mlDeformer", "true")
     scene.entities.push(move e)
 
-    let game = world.Game.default("riglogic_ml", "RigLogic ML")
+    let game = world.Game.default("generic_seam", "Generic Seam")
     let mat_g = world.GraphMaterial {
-        id: "hero_skin"
+        id: "hero_surface"
         entities: ["hero"]
         params: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
         source: "return SurfaceOutput(p.base, p.roughness, p.metallic, p.params.rgb * 0.01);"
@@ -692,7 +691,7 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
 
     let p = world.Project.new(move game, move scene)
     let raw = w13w2_make_morph_skinned_model()
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_face.model", raw.view_of(), ""))
+    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_morph.model", raw.view_of(), ""))
     let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let _ = inputs.insert("hero", .Ok(move raw))
     let cooked = art_cook.cook_scene(p, inputs)?
@@ -708,215 +707,78 @@ test "W13-WIRE-2: RigLogic facial DQ + morph + wrinkle params and ML Deformer Ve
         let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
         let stage = boxed.view_of_mut()
 
-        // 1. Dormant zero-overhead check: 0 heap allocations in apply_facial_to_poses, 0 updates before activation!
+        // 1. Dormant zero-overhead check: 0 heap allocations in apply_morph_overlays_to_poses, 0 updates!
         let probe_poses = a.poses.clone()
         let alloc0 = std.perf.heap_allocs()
-        assert stage[0u64].apply_facial_to_poses(mut probe_poses) == 0u64
+        assert stage[0u64].apply_morph_overlays_to_poses(mut probe_poses) == 0u64
         let alloc1 = std.perf.heap_allocs()
         assert alloc1 == alloc0
-        assert stage[0u64].facial_rig_updates() == 0u64
-        assert stage[0u64].ml_deformer_updates() == 0u64
-        assert stage[0u64].ml_deformer_count() == 1u64
+        assert !stage[0u64].has_morph_overlays()
+        assert !stage[0u64].has_material_param_overrides()
+        assert stage[0u64].morph_overlay_updates() == 0u64
+        assert stage[0u64].material_param_updates() == 0u64
+        assert stage[0u64].vertex_motion_count() == 0u64
 
-        // 2. Forward live RigLogic facial DQ + morph weights + 4-region wrinkle weights!
-        let q_jaw = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), 0.25f32)
-        let t_jaw = pe_math.Vec3.new(0.0f32, -0.02f32, 0.01f32)
-        let facial_pal = StageDqPalette {
+        // 2. Stage generic morph weights, named expressions, material overrides, and a DQ palette!
+        let q_part = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), 0.25f32)
+        let t_part = pe_math.Vec3.new(0.0f32, -0.02f32, 0.01f32)
+        stage[0u64].upsert_dq_palette(StageDqPalette {
             entity_id: "hero"
-            dual_quats: [w12c4_pack_dq(pe_math.Quat.identity(), pe_math.Vec3.zero()), w12c4_pack_dq(q_jaw, t_jaw)]
+            dual_quats: [w12c4_pack_dq(pe_math.Quat.identity(), pe_math.Vec3.zero()), w12c4_pack_dq(q_part, t_part)]
             blend: 1.0f32
-        }
-        stage[0u64].set_facial_rig_state(StageFacialRigState {
-            entity_id: "hero"
-            morph_weights: [StageMorphWeight { node: "head", target: "jawOpen", weight: 0.75f32, mix: 1.0f32 }]
-            wrinkle_weights: [0.82f32, 0.55f32, 0.64f32, 0.20f32]
-            wrinkle_material_id: "hero_skin"
-            dq_palette: .Some(move facial_pal)
         })
+        stage[0u64].set_entity_morph_weights(
+            "hero",
+            [StageMorphWeight { node: "part_a", target: "blend_a", weight: 0.75f32, mix: 1.0f32 }],
+            [
+                StageNamedWeight { name: "blend_a", value: 0.75f32 },
+                StageNamedWeight { name: "channel_0", value: 0.82f32 },
+                StageNamedWeight { name: "channel_1", value: 0.55f32 },
+            ],
+        )
+        stage[0u64].set_material_scalar_overrides(
+            "hero",
+            "hero_surface",
+            [("param_0", 0.82f32), ("param_1", 0.55f32)],
+            [("paramVec4", [0.82f32, 0.55f32, 0.64f32, 0.20f32])],
+            .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32]),
+        )
         assert stage[0u64].staged_dq_palettes().len() == 1u64
-        assert stage[0u64].facial_morph_count("hero") == 1u64
-        assert stage[0u64].facial_wrinkle_weights("hero") == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
+        assert stage[0u64].entity_morph_count("hero") == 1u64
+        assert stage[0u64].material_screen_vec4("hero") == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
 
-        // 3. Verify `apply_facial_to_poses` updates `world.Poses` with morph + 4 wrinkle expressions
-        assert stage[0u64].apply_facial_to_poses(mut probe_poses) == 1u64
+        // 3. Verify `apply_morph_overlays_to_poses` writes sorted expressions & morphs into `world.Poses`
+        assert stage[0u64].apply_morph_overlays_to_poses(mut probe_poses) == 1u64
         if probe_poses.get_view("hero") is .Some(hp) && hp.animation is .Some(anim_cow) {
             let av = anim_cow.view()
             assert av.morphs.len() == 1u64
-            assert av.morphs[0u64].target == "jawOpen" && std.f32.abs(av.morphs[0u64].weight - 0.75f32) < 1.0e-5f32
-            assert av.expression_weight("wrinkle_forehead") == .Some(0.82f32)
-            assert av.expression_weight("wrinkle_nasolabial") == .Some(0.55f32)
-            assert av.expression_weight("wrinkle_crowsFeet") == .Some(0.64f32)
-            assert av.expression_weight("wrinkle_chin") == .Some(0.20f32)
+            assert av.morphs[0u64].target == "blend_a" && std.f32.abs(av.morphs[0u64].weight - 0.75f32) < 1.0e-5f32
+            assert av.expression_weight("channel_0") == .Some(0.82f32)
+            assert av.expression_weight("channel_1") == .Some(0.55f32)
         } else {
             assert false
         }
 
-        // 4. Forward live Neural ML Deformer per-vertex corrective deltas!
-        stage[0u64].set_ml_deformer_deltas([StageMlDeformerDeltas {
-            entity_id: "hero"
-            deltas: [
-                [0.05f32, 0.12f32, -0.03f32],
-                [-0.02f32, 0.08f32, 0.04f32],
-                [0.01f32, -0.04f32, 0.09f32],
-            ]
-            strength: 1.0f32
-            piece: 0u64
-        }])
-
-        // 5. Draw and verify ALL live GPU updates landed cleanly!
+        // 4. Draw and verify generic overrides landed in GPU shapes & ScreenGraph material params!
         let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert stage[0u64].facial_rig_updates() >= 1u64
-        assert stage[0u64].ml_deformer_updates() >= 1u64
-
-        // 5a. Wrinkle weights reached `Painter.extras.screen.moves.materials["hero_skin"]`!
-        assert stage[0u64].painter.extras.screen.moves.materials.get_cloned("hero_skin")
+        assert stage[0u64].morph_overlay_updates() >= 1u64
+        assert stage[0u64].material_param_updates() >= 1u64
+        assert stage[0u64].painter.extras.screen.moves.materials.get_cloned("hero_surface")
             == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
 
-        // 5b. Morph target row was emitted into `LivingModels.posed.shapes` with weight 0.75!
         let shapes = stage[0u64].painter.scene[0u64].living[0u64].posed.shapes.view_of()
         assert shapes.len() >= 2u64
         let morph_w_uploaded = std.f32.from_bits(shapes[1u64][2u64])
         assert std.f32.abs(morph_w_uploaded - 0.75f32) < 1.0e-5f32
 
-        // 5c. ML Deformer corrective deltas landed in GPU `LivingModels.motion_buffer()` via OP_WRITE_BUFFER!
-        let mot_buf = stage[0u64].painter.scene[0u64].living[0u64].motion_buffer()
-        let (mot_mem, mot_writes) = w12c4_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
-        assert mot_writes >= 1u32
-        let found_delta = false
-        let scan_words = if mot_mem.len() >= 16u64 { (mot_mem.len() - 12u64) / 4u64 } else { 0u64 }
-        for wi in 0u64..scan_words {
-            let off = wi * 4u64
-            let x = w12c4_read_f32_le(mot_mem.view_of(), off)
-            let y = w12c4_read_f32_le(mot_mem.view_of(), off + 4u64)
-            let z = w12c4_read_f32_le(mot_mem.view_of(), off + 8u64)
-            let w = w12c4_read_f32_le(mot_mem.view_of(), off + 12u64)
-            if std.f32.abs(x - 0.05f32) < 1.0e-5f32 && std.f32.abs(y - 0.12f32) < 1.0e-5f32
-                && std.f32.abs(z + 0.03f32) < 1.0e-5f32 && std.f32.abs(w - 1.0f32) < 1.0e-5f32
-            {
-                found_delta = true
-                break
-            }
-        }
-        assert found_delta
-
-        // 6. Clearing facial rig state + ML deltas returns cleanly to 0-overhead dormant state!
-        stage[0u64].clear_facial_rig_state()
-        stage[0u64].set_ml_deformer_deltas([])
+        // 5. Clearing overlays restores 0-overhead dormant state cleanly!
+        stage[0u64].clear_entity_morph_weights()
+        stage[0u64].clear_material_scalar_overrides()
         stage[0u64].set_dq_palettes([])
-        assert stage[0u64].facial_wrinkle_weights("hero") is .None
+        assert !stage[0u64].has_morph_overlays()
+        assert !stage[0u64].has_material_param_overrides()
+        assert stage[0u64].material_screen_vec4("hero") is .None
         assert stage[0u64].staged_dq_palettes().is_empty()
-    }
-}
-
-test "W13B-7: ML Deformer local-to-world space rotation & scale transforms (+1,0,0) local to (0,0,-1) world at 90 deg Y" {
-    let half_pi = 1.5707963267948966f32
-    let q_90y = pe_math.Quat.from_rotation_y(half_pi)
-    let scene = world.SceneData.new("main")
-    let e = world.Entity.new("hero", "Hero")
-    let v = world.VisualSpec.default()
-    v.kind = "model"
-    v.asset = .Some("hero")
-    e.visual = .Some(move v)
-    e.driver = .Some(world.Driver {})
-    e.transform.translation = [0.0f32, 1.0f32, -4.0f32]
-    e.transform.rotation = [q_90y.x, q_90y.y, q_90y.z, q_90y.w]
-    let _ = e.plugin_data.insert("character-animation.MlDeformer", r##"{"preset":"demo_muscle_cloth","vertexCount":3,"strength":1.0}"##)
-    scene.entities.push(move e)
-
-    let p = world.Project.new(world.Game.default("ml_world_rot", "ML World Rot"), move scene)
-    let raw = w13w2_make_morph_skinned_model()
-    let _ = p.assets.insert("hero", w12c4_asset("model", "hero_face.model", raw.view_of(), ""))
-    let inputs = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
-    let _ = inputs.insert("hero", .Ok(move raw))
-    let cooked = art_cook.cook_scene(p, inputs)?
-    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
-    let manifest = art.PackManifest.of_files(move cooked.files)
-    let reading = world.Reading { project: p.clone_project(), issues: [], library: world.MaterialLibrary {} }
-    let .Ok(a) = world.Arcade.at_rest(p) else { assert false; return }
-    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
-
-    provide { std.sys.MemFs } {
-        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
-        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
-        let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
-        let stage = boxed.view_of_mut()
-        assert stage[0u64].ml_deformer_count() == 1u64
-
-        // Local-space delta (+1, 0, 0) & normal (+1, 0, 0) on an actor rotated +90 deg around Y -> world (0, 0, -1)!
-        stage[0u64].set_ml_deformer_deltas([StageMlDeformerDeltas {
-            entity_id: "hero"
-            deltas: [
-                [1.0f32, 0.0f32, 0.0f32],
-                [0.0f32, 1.0f32, 0.0f32],
-                [0.0f32, 0.0f32, 1.0f32],
-            ]
-            normals: [
-                [1.0f32, 0.0f32, 0.0f32],
-                [0.0f32, 1.0f32, 0.0f32],
-                [0.0f32, 0.0f32, 1.0f32],
-            ]
-            strength: 1.0f32
-            piece: 0u64
-        }])
-
-        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert stage[0u64].ml_deformer_updates() == 1u64
-        let mot_buf = stage[0u64].painter.scene[0u64].living[0u64].motion_buffer()
-        let (mot_mem, mot_writes) = w12c4_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
-        assert mot_writes >= 1u32
-
-        // Scan GPU VertexMotion buffer for the exact world-rotated (+1,0,0) -> (0,0,-1) pair (pos + normal)!
-        let found_90y = false
-        let scan_words = if mot_mem.len() >= 32u64 { (mot_mem.len() - 28u64) / 4u64 } else { 0u64 }
-        for wi in 0u64..scan_words {
-            let off = wi * 4u64
-            let px = w12c4_read_f32_le(mot_mem.view_of(), off)
-            let py = w12c4_read_f32_le(mot_mem.view_of(), off + 4u64)
-            let pz = w12c4_read_f32_le(mot_mem.view_of(), off + 8u64)
-            let pw = w12c4_read_f32_le(mot_mem.view_of(), off + 12u64)
-            let nx = w12c4_read_f32_le(mot_mem.view_of(), off + 16u64)
-            let ny = w12c4_read_f32_le(mot_mem.view_of(), off + 20u64)
-            let nz = w12c4_read_f32_le(mot_mem.view_of(), off + 24u64)
-            let nw = w12c4_read_f32_le(mot_mem.view_of(), off + 28u64)
-            if std.f32.abs(px) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
-                && std.f32.abs(pz + 1.0f32) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
-                && std.f32.abs(nx) < 1.0e-5f32 && std.f32.abs(ny) < 1.0e-5f32
-                && std.f32.abs(nz + 1.0f32) < 1.0e-5f32 && std.f32.abs(nw - 1.0f32) < 1.0e-5f32
-            {
-                found_90y = true
-                break
-            }
-        }
-        assert found_90y
-
-        // Now rotate live actor to 180 deg around Y with scale [2, 1, 2] -> local (+1,0,0) becomes world (-2, 0, 0)!
-        let q_180y = pe_math.Quat.from_rotation_y(3.141592653589793f32)
-        if a.poses.ref_of("hero") is .Some(who) {
-            let _ = a.poses.edit(who, { mut pose: world.ActorPose =>
-                pose.at.rotation = [q_180y.x, q_180y.y, q_180y.z, q_180y.w]
-                pose.at.scale = [2.0f32, 1.0f32, 2.0f32]
-            })
-        }
-        stage[0u64].sync_tick(a, 1u32, true)
-        let .Ok(_) = stage[0u64].draw(mut k, a, 1.0f32) else { assert false; return }
-        assert stage[0u64].ml_deformer_updates() == 2u64
-        let (mot_mem2, _) = w12c4_replay_buffer_writes(k.dev, mot_buf.id, mot_buf.size)
-        let found_180y_scaled = false
-        let scan_words2 = if mot_mem2.len() >= 16u64 { (mot_mem2.len() - 12u64) / 4u64 } else { 0u64 }
-        for wi in 0u64..scan_words2 {
-            let off = wi * 4u64
-            let px = w12c4_read_f32_le(mot_mem2.view_of(), off)
-            let py = w12c4_read_f32_le(mot_mem2.view_of(), off + 4u64)
-            let pz = w12c4_read_f32_le(mot_mem2.view_of(), off + 8u64)
-            let pw = w12c4_read_f32_le(mot_mem2.view_of(), off + 12u64)
-            if std.f32.abs(px + 2.0f32) < 1.0e-5f32 && std.f32.abs(py) < 1.0e-5f32
-                && std.f32.abs(pz) < 1.0e-5f32 && std.f32.abs(pw - 1.0f32) < 1.0e-5f32
-            {
-                found_180y_scaled = true
-                break
-            }
-        }
-        assert found_180y_scaled
     }
 }
 

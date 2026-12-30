@@ -1,10 +1,15 @@
 namespace pe_player_web
 
-/// Host-mounted surface deformation & film history adapter for `pe_stage.RunningScene` (cloth & hair strands).
+/// Host-mounted surface deformation & film history adapter for `pe_stage.RunningScene`
+/// (cloth, hair strands, softbodies, ML deformer).
 struct WebStageSurface {
     // #if pe-cloth
     cloth: pe_cloth.LiveClothHost = pe_cloth.LiveClothHost.new()
     // #endif pe-cloth
+    // #if pe-deformer
+    softbodies: pe_deformer.SoftBodyBridge = pe_deformer.SoftBodyBridge.new()
+    ml_deformer: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
 }
 
 impl pe_stage.StageSurfaceHost for WebStageSurface {
@@ -14,9 +19,15 @@ impl pe_stage.StageSurfaceHost for WebStageSurface {
     ) -> Result<(), str> {
         // #if pe-cloth
         if !s.cloth.is_empty() {
-            return s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)
+            s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)?
         }
         // #endif pe-cloth
+        // #if pe-deformer
+        if !ctx.advance {
+            if !s.softbodies.is_empty() { s.softbodies.sample_stage(painter, a, ctx.cut) }
+            if !s.ml_deformer.is_empty() { s.ml_deformer.sample_stage(painter, a, ctx.cut) }
+        }
+        // #endif pe-deformer
         let _ = s; let _ = painter; let _ = k; let _ = a; let _ = picture; let _ = ctx
         .Ok(())
     }
@@ -32,11 +43,16 @@ impl pe_stage.StageSurfaceHost for WebStageSurface {
     fn encode_surface_deform(
         mut s: WebStageSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
     ) -> bool {
+        let ok = true
         // #if pe-cloth
-        if !s.cloth.is_empty() { return s.cloth.encode_gpu(mut living, mut k, projected) }
+        if !s.cloth.is_empty() && !s.cloth.encode_gpu(mut living, mut k, projected) { ok = false }
         // #endif pe-cloth
+        // #if pe-deformer
+        if !s.softbodies.is_empty() && !s.softbodies.flush_gpu(mut living, mut k) { ok = false }
+        if !s.ml_deformer.is_empty() && !s.ml_deformer.flush_gpu(mut living, mut k) { ok = false }
+        // #endif pe-deformer
         let _ = s; let _ = living; let _ = k; let _ = projected
-        true
+        ok
     }
 
     fn hold_surface_film(mut s: WebStageSurface) -> u64 {
@@ -97,6 +113,9 @@ struct WebEffects {
     // #if pe-deformer
     deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
     // #endif pe-deformer
+    // #if pe-animation
+    facial: pe_animation.FacialRigBridge = pe_animation.FacialRigBridge.new()
+    // #endif pe-animation
     surface: WebStageSurface = WebStageSurface {}
     ready: bool = false
 }
@@ -197,7 +216,12 @@ fn WebEffects.retire_all(mut fx: WebEffects, mut d: pe_gpu_abi.GpuDevice) {
     // #endif pe-vfx
     // #if pe-deformer
     fx.deformer.retire_all(mut d)
+    fx.surface.softbodies.clear()
+    fx.surface.ml_deformer.clear()
     // #endif pe-deformer
+    // #if pe-animation
+    fx.facial.clear()
+    // #endif pe-animation
     // #if pe-cloth
     fx.surface.cloth.clear()
     // #endif pe-cloth
@@ -207,6 +231,13 @@ fn WebEffects.reset_scene_surfaces(mut fx: WebEffects) {
     // #if pe-cloth
     fx.surface.cloth.clear()
     // #endif pe-cloth
+    // #if pe-deformer
+    fx.surface.softbodies.clear()
+    fx.surface.ml_deformer.clear()
+    // #endif pe-deformer
+    // #if pe-animation
+    fx.facial.clear()
+    // #endif pe-animation
     // #if pe-atmosphere
     fx.sky_provider = .None
     // #endif pe-atmosphere
@@ -438,6 +469,9 @@ fn WebEffects.prepare_deformers(
             }
         }
     }
+    if !fx.deformer.is_dormant() && fx.surface.ml_deformer.has_staged_deltas() {
+        let _ = fx.surface.ml_deformer.forward_to_gpu_deformer(mut fx.deformer, mut k.dev)?
+    }
     let cut = rs.dq_cut_pending()
     let active = fx.deformer.prepare_frame(mut k, mut rs.painter.scene[0u64].living[0u64], cut)?
     if active > 0u64 { rs.note_dq_deform_updates(active) }
@@ -535,7 +569,11 @@ fn WebEffects.sample_camera(
     // #endif pe-atmosphere
     let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
     defer { fx.surface = move surf }
-    rs.sample_camera_presented(mut k, a, alpha, camera_seconds, mut surf)
+    let sub = rs.sample_camera_presented(mut k, a, alpha, camera_seconds, mut surf)?
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
+    .Ok(move sub)
 }
 
 fn WebEffects.sample_resolved(
@@ -544,7 +582,11 @@ fn WebEffects.sample_resolved(
 ) -> Result<pe_stage.StageSubmission, str> {
     let surf = std.mem.replace(mut fx.surface, WebStageSurface {})
     defer { fx.surface = move surf }
-    rs.sample_resolved_presented(mut k, a, t, cut, how, has_views, display, mut surf)
+    let sub = rs.sample_resolved_presented(mut k, a, t, cut, how, has_views, display, mut surf)?
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
+    .Ok(move sub)
 }
 
 fn WebEffects.camera(
@@ -582,6 +624,9 @@ fn WebEffects.camera(
     // #if pe-cloth
     web_sync_cloth_report(surf.cloth, mut rs)
     // #endif pe-cloth
+    // #if pe-animation
+    fx.facial.note_presented()
+    // #endif pe-animation
     fx.check()
 }
 

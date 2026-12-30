@@ -198,28 +198,31 @@ priv fn desktop_extract_dq_palettes(plugins: view pe_stock.DesktopPluginSet) -> 
     out
 }
 
-/// Forwards live `pe_animation` MetaHuman RigLogic facial states (`morph_weights`, `wrinkle_weights`,
-/// facial DQ deltas) and Neural ML Deformer per-vertex deltas from `DesktopPluginSet` into `RunningScene`.
+/// Forwards live `pe_animation` MetaHuman RigLogic facial states (`effects.facial` -> generic
+/// `RunningScene` morph & material-param seam) and Neural ML Deformer per-vertex deltas
+/// (`effects.surface.ml_deformer`) from `DesktopPluginSet`.
 /// Strictly **0 heap allocations & 0 calls** when `animation.ue6` has no active RigLogic or ML Deformer rigs!
 fn desktop_forward_ue6_character_state(
     plugins: view pe_stock.DesktopPluginSet,
+    mut effects: DesktopEffects,
     mut stage: pe_stage.RunningScene,
 ) {
     let _ = plugins
+    let _ = effects
+    let _ = stage
     // #if pe-animation
     if plugins.slots.is_empty() { return }
     let .Some(anim_cow) = plugins.slots[0u64].animation else { return }
     let sim: view pe_animation.SimState = anim_cow.view()
-    if sim.has_live_facial_rigs() {
-        let rigs = sim.live_facial_rig_outputs()
-        if stage.facial_rig_count() > rigs.len() {
-            stage.clear_facial_rig_state()
-        }
-        for i in 0u64..rigs.len() {
-            let r: view pe_animation.LiveFacialRigOutput = rigs[i]
-            let morphs = Vec.with_capacity<pe_stage.StageMorphWeight>(r.morph_weights.len())
-            for mi in 0u64..r.morph_weights.len() {
-                let m: view pe_animation.LiveFacialMorphOutput = r.morph_weights[mi]
+    if effects.facial.sync_from_sim(sim) {
+        let frames = effects.facial.map_to_generic_frames()
+        stage.clear_entity_morph_weights()
+        stage.clear_material_scalar_overrides()
+        for i in 0u64..frames.len() {
+            let f: view pe_animation.FacialMappedFrame = frames[i]
+            let morphs = Vec.with_capacity<pe_stage.StageMorphWeight>(f.morph_weights.len())
+            for mi in 0u64..f.morph_weights.len() {
+                let m: view pe_animation.LiveFacialMorphOutput = f.morph_weights[mi]
                 morphs.push(pe_stage.StageMorphWeight {
                     node: m.node.clone()
                     target: m.target.clone()
@@ -227,47 +230,57 @@ fn desktop_forward_ue6_character_state(
                     mix: m.mix
                 })
             }
-            let dq_opt: Option<pe_stage.StageDqPalette> = if r.dq_blend > 0.0f32 && !r.dq_palette.is_empty() {
-                let dqs = Vec.with_capacity<[f32; 8]>(r.dq_palette.len())
-                for ji in 0u64..r.dq_palette.len() { dqs.push(r.dq_palette[ji]) }
-                .Some(pe_stage.StageDqPalette {
-                    entity_id: r.entity_id.clone()
-                    dual_quats: move dqs
-                    blend: r.dq_blend
+            let exprs = Vec.with_capacity<pe_stage.StageNamedWeight>(f.expressions.len())
+            for ei in 0u64..f.expressions.len() {
+                exprs.push(pe_stage.StageNamedWeight {
+                    name: f.expressions[ei].0.clone()
+                    value: f.expressions[ei].1
                 })
-            } else {
-                .None
             }
-            stage.set_facial_rig_state(pe_stage.StageFacialRigState {
-                entity_id: r.entity_id.clone()
-                morph_weights: move morphs
-                wrinkle_weights: r.wrinkle_weights
-                wrinkle_material_id: r.wrinkle_material_id.clone()
-                dq_palette: move dq_opt
-            })
+            stage.set_entity_morph_weights(f.entity_id, move morphs, move exprs)
+            if !f.material_scalars.is_empty() || !f.material_vec4s.is_empty() || f.screen_vec4 is .Some(_) {
+                let sc = Vec.with_capacity<(str, f32)>(f.material_scalars.len())
+                for si in 0u64..f.material_scalars.len() {
+                    sc.push((f.material_scalars[si].0.clone(), f.material_scalars[si].1))
+                }
+                let v4 = Vec.with_capacity<(str, [f32; 4])>(f.material_vec4s.len())
+                for vi in 0u64..f.material_vec4s.len() {
+                    v4.push((f.material_vec4s[vi].0.clone(), f.material_vec4s[vi].1))
+                }
+                stage.set_material_scalar_overrides(f.entity_id, f.material_id, move sc, move v4, f.screen_vec4)
+            }
+            if f.dq_palette is .Some(dp) {
+                let dqs = Vec.with_capacity<[f32; 8]>(dp.dual_quats.len())
+                for ji in 0u64..dp.dual_quats.len() { dqs.push(dp.dual_quats[ji]) }
+                stage.upsert_dq_palette(pe_stage.StageDqPalette {
+                    entity_id: dp.entity_id.clone()
+                    dual_quats: move dqs
+                    blend: dp.blend
+                })
+            }
         }
-    } else if stage.has_staged_facial_rigs() {
-        stage.clear_facial_rig_state()
     }
 
+    // #if pe-deformer
     if sim.has_live_ml_deformers() {
         let mls = sim.live_ml_deformer_outputs()
-        let staged = Vec.with_capacity<pe_stage.StageMlDeformerDeltas>(mls.len())
+        let staged = Vec.with_capacity<pe_deformer.MlDeformerDeltaInput>(mls.len())
         for i in 0u64..mls.len() {
             let md: view pe_animation.LiveMlDeformerOutput = mls[i]
             let ds = Vec.with_capacity<[f32; 3]>(md.deltas.len())
             for vi in 0u64..md.deltas.len() { ds.push(md.deltas[vi]) }
-            staged.push(pe_stage.StageMlDeformerDeltas {
+            staged.push(pe_deformer.MlDeformerDeltaInput {
                 entity_id: md.entity_id.clone()
                 deltas: move ds
                 strength: md.strength
                 piece: md.piece
             })
         }
-        stage.set_ml_deformer_deltas(move staged)
-    } else if stage.has_staged_ml_deformers() {
-        stage.set_ml_deformer_deltas([])
+        effects.surface.ml_deformer.set_deltas(move staged)
+    } else if effects.surface.ml_deformer.has_staged_deltas() {
+        effects.surface.ml_deformer.set_deltas([])
     }
+    // #endif pe-deformer
     // #endif pe-animation
 }
 
@@ -442,12 +455,20 @@ pub fn ShownScene.open_stage(
     // #if pe-cloth
     let cloth_host = pe_cloth.LiveClothHost.new()
     // #endif pe-cloth
+    // #if pe-deformer
+    let sb_bridge = pe_deformer.SoftBodyBridge.new()
+    let ml_bridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
     let running = pe_stage.RunningScene.open_surfaces(mut k, move pack, a, move options,
         { proj: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue, stream: art.VisualStream, budget: u64 =>
             let out = Vec.new<pe_render.VertexMotion>()
             // #if pe-cloth
             out = cloth_host.discover_into(proj, cast, cat, stream, budget)
             // #endif pe-cloth
+            // #if pe-deformer
+            let _ = sb_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
+            let _ = ml_bridge.discover_into(proj, cast, cat, stream, budget, mut out)
+            // #endif pe-deformer
             let _ = proj; let _ = cast; let _ = cat; let _ = stream; let _ = budget
             move out
         })?
@@ -458,6 +479,10 @@ pub fn ShownScene.open_stage(
     desktop_sync_cloth_report(cloth_host, mut running)
     effects.surface.cloth = move cloth_host
     // #endif pe-cloth
+    // #if pe-deformer
+    effects.surface.softbodies = move sb_bridge
+    effects.surface.ml_deformer = move ml_bridge
+    // #endif pe-deformer
     let _ = gpu_cloth
     // #if pe-atmosphere
     effects.init_sky(open_env, compact)
@@ -755,7 +780,7 @@ fn ShownScene.draw(
             s.stage[0u64].painter.sample_pieces(active, t, s.fresh || a.poses.reordered())
             let dqs = desktop_extract_dq_palettes(active)
             if !dqs.is_empty() { s.stage[0u64].set_dq_palettes(move dqs) }
-            desktop_forward_ue6_character_state(active, mut s.stage[0u64])
+            desktop_forward_ue6_character_state(active, mut s.effects, mut s.stage[0u64])
         }
         s.stage[0u64].picture.lens.look_preview=preview
         // A menu repeatedly presents one simulation pose. Cycling the

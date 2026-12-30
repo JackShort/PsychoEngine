@@ -2504,16 +2504,19 @@ test "W13B-7: Desktop ShownScene forwards live RigLogic facial states & ML Defor
         let .Ok(shown) = ShownScene.open_stage(mut k, move pack, run.state.play, move opts, .Some(run.plugins)) else {
             assert false; return
         }
-        assert shown.stage[0u64].ml_deformer_count() == 1u64
+        assert shown.effects.surface.ml_deformer.stream_count() == 1u64
+        assert shown.stage[0u64].vertex_motion_count() == 1u64
 
         // 1. Dormant phase (`animation.ue6 is .None`): strictly 0 heap allocations & 0 calls!
         let alloc0 = std.perf.heap_allocs()
-        desktop_forward_ue6_character_state(run.plugins, mut shown.stage[0u64])
+        desktop_forward_ue6_character_state(run.plugins, mut shown.effects, mut shown.stage[0u64])
         let alloc1 = std.perf.heap_allocs()
         assert alloc1 == alloc0
         assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
-        assert shown.stage[0u64].facial_rig_updates() == 0u64
-        assert shown.stage[0u64].ml_deformer_updates() == 0u64
+        assert shown.effects.facial.updates == 0u64
+        assert shown.effects.surface.ml_deformer.updates == 0u64
+        assert shown.stage[0u64].morph_overlay_updates() == 0u64
+        assert shown.stage[0u64].material_param_updates() == 0u64
 
         // 2. Activate live RigLogic & ML Deformer on `run.plugins.slots[0u64].animation` via real PluginSet commands!
         let at = world.PluginTick.at(run.state.tick, 7u32, 0.0f32)
@@ -2530,11 +2533,13 @@ test "W13B-7: Desktop ShownScene forwards live RigLogic facial states & ML Defor
         ) is .Ok(_)
         assert run.step() is .Ok(_)
 
-        // 3. Draw live Desktop frame -> forwards RigLogic facial state + ML Deformer deltas into RunningScene!
+        // 3. Draw live Desktop frame -> forwards RigLogic facial state + ML Deformer deltas via plugin bridges!
         k.dev.begin_frame()
         assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
-        assert shown.stage[0u64].facial_rig_updates() >= 1u64
-        assert shown.stage[0u64].ml_deformer_updates() >= 1u64
+        assert shown.effects.facial.updates >= 1u64
+        assert shown.effects.surface.ml_deformer.updates >= 1u64
+        assert shown.stage[0u64].morph_overlay_updates() >= 1u64
+        assert shown.stage[0u64].material_param_updates() >= 1u64
 
         // 3a. Non-zero wrinkle weights landed in ScreenGraph material params!
         let .Some(wr) = shown.stage[0u64].painter.extras.screen.moves.materials.get_cloned("hero_skin") else {
@@ -2593,16 +2598,20 @@ test "W13B-7: Desktop ShownScene forwards live RigLogic facial states & ML Defor
             r##"{"actor":"hero","detach":true}"##,
             at2, terrain, mut run.state.play.physics, mut run.state.play.poses,
         ) is .Ok(_)
-        let f_before_detach = shown.stage[0u64].facial_rig_updates()
-        let m_before_detach = shown.stage[0u64].ml_deformer_updates()
+        let f_before_detach = shown.effects.facial.updates
+        let m_before_detach = shown.effects.surface.ml_deformer.updates
+        let ov_before_detach = shown.stage[0u64].morph_overlay_updates()
         assert shown.draw(mut k, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
         let _ = k.dev.finish_frame()
         k.sent(5u64)
         k.finished(5u64)
-        assert !shown.stage[0u64].has_staged_facial_rigs()
-        assert !shown.stage[0u64].has_staged_ml_deformers()
-        assert shown.stage[0u64].facial_rig_updates() == f_before_detach
-        assert shown.stage[0u64].ml_deformer_updates() == m_before_detach
+        assert shown.effects.facial.is_empty()
+        assert !shown.effects.surface.ml_deformer.has_staged_deltas()
+        assert !shown.stage[0u64].has_morph_overlays()
+        assert !shown.stage[0u64].has_material_param_overrides()
+        assert shown.effects.facial.updates == f_before_detach
+        assert shown.effects.surface.ml_deformer.updates == m_before_detach
+        assert shown.stage[0u64].morph_overlay_updates() == ov_before_detach
 
         // 5. Clean teardown -> retires painter & effects leases with 0 dangling retired leases!
         let before_ret = k.dev.leases.live_count()

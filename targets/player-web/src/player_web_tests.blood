@@ -3978,20 +3978,27 @@ test "W13B-7: Web WebScenePainter forwards live RigLogic facial states & ML Defo
     {
         let spl = spb.view_of_mut()
         let gv = game.view_of()
-        let rsl = spl[0u64].running.view_of_mut()
-        assert rsl[0u64].ml_deformer_count() == 1u64
-        let alloc0 = std.perf.heap_allocs()
-        web_forward_ue6_character_state(gv[0u64].run.plugins, mut rsl[0u64])
-        let alloc1 = std.perf.heap_allocs()
-        assert alloc1 == alloc0
+        assert spl[0u64].effects.surface.ml_deformer.stream_count() == 1u64
+        let fx = std.mem.replace(mut spl[0u64].effects, WebEffects {})
+        {
+            let rsl = spl[0u64].running.view_of_mut()
+            assert rsl[0u64].vertex_motion_count() == 1u64
+            let alloc0 = std.perf.heap_allocs()
+            web_forward_ue6_character_state(gv[0u64].run.plugins, mut fx, mut rsl[0u64])
+            let alloc1 = std.perf.heap_allocs()
+            assert alloc1 == alloc0
+        }
+        spl[0u64].effects = move fx
     }
     {
         let spl = spb.view_of_mut()
         let gv = game.view_of()
         assert spl[0u64].draw_frame(gv[0u64], mut ui, 1.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.facial.updates == 0u64
+        assert spl[0u64].effects.surface.ml_deformer.updates == 0u64
         let rsv = spl[0u64].running.view_of()
-        assert rsv[0u64].facial_rig_updates() == 0u64
-        assert rsv[0u64].ml_deformer_updates() == 0u64
+        assert rsv[0u64].morph_overlay_updates() == 0u64
+        assert rsv[0u64].material_param_updates() == 0u64
     }
 
     // 2. Activate live RigLogic & ML Deformer on `game.run.plugins.slots[0u64].animation` via real PluginSet commands!
@@ -4014,14 +4021,16 @@ test "W13B-7: Web WebScenePainter forwards live RigLogic facial states & ML Defo
         assert gl[0u64].run.step() is .Ok(_)
     }
 
-    // 3. Draw live Web frame -> forwards RigLogic facial state + ML Deformer deltas into RunningScene!
+    // 3. Draw live Web frame -> forwards RigLogic facial state + ML Deformer deltas via plugin bridges!
     {
         let spl = spb.view_of_mut()
         let gv = game.view_of()
         assert spl[0u64].draw_frame(gv[0u64], mut ui, 1.0f32, "{}") is .Ok(_)
+        assert spl[0u64].effects.facial.updates >= 1u64
+        assert spl[0u64].effects.surface.ml_deformer.updates >= 1u64
         let rsv = spl[0u64].running.view_of()
-        assert rsv[0u64].facial_rig_updates() >= 1u64
-        assert rsv[0u64].ml_deformer_updates() >= 1u64
+        assert rsv[0u64].morph_overlay_updates() >= 1u64
+        assert rsv[0u64].material_param_updates() >= 1u64
 
         // 3a. Non-zero wrinkle weights landed in ScreenGraph material params!
         let .Some(wr) = rsv[0u64].painter.extras.screen.moves.materials.get_cloned("hero_skin") else {

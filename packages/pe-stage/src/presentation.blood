@@ -1,13 +1,12 @@
 /// Deformation effects are optional in linked players. Bindings, draw
 /// counts and frame history belong to the mounted scene.
 ///
-/// Unites host-mounted surface deformation plugins (cloth/hair), live tetrahedral FEM `world.Arcade`
-/// softbodies (`softbody_vertices` + `softbody_tets` with recalculated smooth outward normals), and
-/// opt-in mesh deformer discovery/palette staging for external deformer plugins
-/// (using `SKIN_REPLACED` single-pass compute).
+/// Unites host-mounted surface/vertex deformation plugins (cloth, softbodies, ML deformers,
+/// DQ compute deformers) over the engine-owned `VertexMotion` + `StageSurfaceHost` +
+/// `SKIN_REPLACED` seams, alongside generic morph-target & material-parameter override hooks.
 namespace pe_stage
 
-/// Packed dual-quaternion joint palette supplied by `pe_animation` (`dq_palettes`) for one actor.
+/// Packed dual-quaternion joint palette supplied by a pose/animation provider for one actor.
 /// Consumed by opt-in deformer plugins (e.g. `plugins/deformer`) behind `// #if pe-deformer`.
 /// Each joint entry holds `[real.x, real.y, real.z, real.w, dual.x, dual.y, dual.z, dual.w]`.
 pub struct StageDqPalette {
@@ -16,78 +15,35 @@ pub struct StageDqPalette {
     pub blend: f32 = 1.0f32
 }
 
-/// Named facial blendshape/morph-target weight forwarded from `Ue6CharacterRuntime` / `RigLogicEvaluator`.
+/// Generic named blendshape/morph-target weight forwarded into core GPU morph targets (`world.Poses`).
 pub struct StageMorphWeight {
-    pub node: str = "head"
+    pub node: str = ""
     pub target: str
     pub weight: f32
     pub mix: f32 = 1.0f32
 }
 
-/// Live per-actor RigLogic facial rig presentation state forwarded into `RunningScene`.
-/// Unites facial blendshape morph weights, 4-region dynamic wrinkle-map weights
-/// (`[Forehead, Nasolabial, Crow's-Feet, Chin]`), and optional facial DQ joint palette.
-/// Strictly zero heap allocations and zero GPU overhead when unused.
-pub struct StageFacialRigState {
+/// Generic named scalar expression entry forwarded into `world.Animation.expressions`.
+pub struct StageNamedWeight {
+    pub name: str
+    pub value: f32
+}
+
+/// Generic per-entity morph & expression overlay staged on `StageMotion` (0 cost when unused).
+pub struct StageMorphOverlay {
     pub entity_id: str
     pub morph_weights: Vec<StageMorphWeight> = []
-    pub wrinkle_weights: [f32; 4] = [0.0f32; 4]
-    pub wrinkle_material_id: str = ""
-    pub dq_palette: Option<StageDqPalette> = .None
+    pub expressions: Vec<StageNamedWeight> = []
 }
 
-/// Live per-actor Neural ML Deformer corrective per-vertex deltas (`[dx, dy, dz]`)
-/// forwarded into `RunningScene` -> `pe_render.LivingModels.send_motion` (`VertexMotion` GPU upload).
-pub struct StageMlDeformerDeltas {
+/// Generic per-entity material parameter overrides (`Scalar` / `Vec4` in `ArcadeRuntime.actor_materials`
+/// and optional `ScreenGraph` `f.material_params` vec4). Strictly 0 cost when unused.
+pub struct StageMaterialParamOverride {
     pub entity_id: str
-    pub deltas: Vec<[f32; 3]>
-    pub normals: Vec<[f32; 3]> = []
-    pub strength: f32 = 1.0f32
-    pub piece: u64 = 0u64
-}
-
-/// Discovered `VertexMotion` stream bound to an actor opting into Neural ML Deformer corrective deltas.
-priv struct MlDeformerMotion {
-    entity_id: str
-    piece: u64
-    motion_index: u64
-    first_vertex: u32
-    vertex_count: u32
-    rest_world: pe_math.Mat4
-    local_normals: Vec<pe_math.Vec3>
-    samples: Vec<[f32; 4]> = []
-    pending_upload: bool = false
-    pending_cut: bool = true
-    active: bool = false
-}
-
-/// Per-visual-vertex tetrahedral barycentric binding to a live `world.SoftBody` cage (`< 64 B`).
-@derive(Copy)
-priv struct SoftBodyVertBind {
-    tet: u32
-    bary: [f32; 4]
-}
-
-/// Live tetrahedral softbody deformation feed bridging `Arcade.softbody_vertices`/`softbody_tets`
-/// onto `pe_render.LivingModels.send_motion` with smooth recalculated surface normals.
-priv struct SoftBodyMotion {
-    entity_id: str
-    motion_index: u64
-    first_vertex: u32
-    vertex_count: u32
-    rest_world: pe_math.Mat4
-    local_positions: Vec<pe_math.Vec3>
-    local_normals: Vec<pe_math.Vec3>
-    cage_bound: bool = false
-    cage_verts: u64 = 0u64
-    cage_tets: u64 = 0u64
-    boundary_tris: Vec<[u32; 3]> = []
-    binds: Vec<SoftBodyVertBind> = []
-    rest_tet_inv: Vec<[pe_math.Vec3; 3]> = []
-    samples: Vec<[f32; 4]> = []
-    pending_upload: bool = false
-    pending_cut: bool = true
-    active: bool = false
+    pub material_id: str = ""
+    pub scalars: Vec<(str, f32)> = []
+    pub vec4_params: Vec<(str, [f32; 4])> = []
+    pub screen_vec4: Option<[f32; 4]> = .None
 }
 
 /// Opt-in skinned piece discovered at scene load for an external mesh deformer plugin
@@ -201,255 +157,15 @@ pub struct StageExternalSurfaceReport {
 pub struct StageMotion {
     external_surface: StageExternalSurfaceReport = StageExternalSurfaceReport {}
     bindings: Vec<pe_render.VertexMotion> = []
-    softbodies: Vec<SoftBodyMotion> = []
     deformer_opt_ins: Vec<StageDeformerOptIn> = []
     dq_palettes: Vec<StageDqPalette> = []
     dq_cut_pending: bool = true
-    facial_rigs: Vec<StageFacialRigState> = []
-    ml_deformers: Vec<MlDeformerMotion> = []
-    ml_deltas: Vec<StageMlDeformerDeltas> = []
-    deform_epoch: u32 = 0u32
-    softbody_updates: u64 = 0u64
+    morph_overlays: Vec<StageMorphOverlay> = []
+    material_overrides: Vec<StageMaterialParamOverride> = []
     dq_updates: u64 = 0u64
-    facial_updates: u64 = 0u64
-    ml_deformer_updates: u64 = 0u64
+    morph_overlay_updates: u64 = 0u64
+    material_override_updates: u64 = 0u64
     begin: Option<bool> = .None
-}
-
-priv fn stage_decode_normal(n: [i8; 4]) -> pe_math.Vec3 {
-    let v = pe_math.Vec3.new(n[0u64].to_f32() / 127.0f32, n[1u64].to_f32() / 127.0f32, n[2u64].to_f32() / 127.0f32)
-    let l2 = v.length_squared()
-    if l2 > 1.0e-8f32 { v.scale(1.0f32 / std.f32.sqrt(l2)) } else { pe_math.Vec3.unit_y() }
-}
-
-priv fn stage_mat3_inv(c0: pe_math.Vec3, c1: pe_math.Vec3, c2: pe_math.Vec3) -> Option<[pe_math.Vec3; 3]> {
-    let r0 = c1.cross(c2)
-    let r1 = c2.cross(c0)
-    let r2 = c0.cross(c1)
-    let det = c0.dot(r0)
-    if std.f32.abs(det) < 1.0e-10f32 { return .None }
-    let inv_det = 1.0f32 / det
-    // Columns of inverse = rows of adjugate * inv_det
-    .Some([
-        pe_math.Vec3.new(r0.x * inv_det, r1.x * inv_det, r2.x * inv_det),
-        pe_math.Vec3.new(r0.y * inv_det, r1.y * inv_det, r2.y * inv_det),
-        pe_math.Vec3.new(r0.z * inv_det, r1.z * inv_det, r2.z * inv_det),
-    ])
-}
-
-priv fn stage_mat3_mul_vec(cols: [pe_math.Vec3; 3], v: pe_math.Vec3) -> pe_math.Vec3 {
-    cols[0u64].scale(v.x).add(cols[1u64].scale(v.y)).add(cols[2u64].scale(v.z))
-}
-
-/// Extracts outward-oriented exterior boundary faces of a tetrahedral mesh (faces shared by
-/// exactly 1 tetrahedron, oriented so `(b-a) x (c-a)` points away from the opposite 4th vertex `d`).
-priv fn extract_tet_boundary_tris(verts: [[f32; 3]], tets: [[u32; 4]]) -> Vec<[u32; 3]> {
-    let face_map = std.Map.new<str, u32>()
-    let face_list = Vec.with_capacity<([u32; 3], u32, str)>(tets.len() * 4u64)
-    let combos: [[u64; 4]; 4] = [
-        [0u64, 1u64, 2u64, 3u64],
-        [0u64, 1u64, 3u64, 2u64],
-        [0u64, 2u64, 3u64, 1u64],
-        [1u64, 2u64, 3u64, 0u64],
-    ]
-    for ti in 0u64..tets.len() {
-        let tet = tets[ti]
-        for ci in 0u64..4u64 {
-            let a = tet[combos[ci][0u64]]
-            let b = tet[combos[ci][1u64]]
-            let c = tet[combos[ci][2u64]]
-            let d = tet[combos[ci][3u64]]
-            let s0 = a; let s1 = b; let s2 = c
-            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
-            if s1 > s2 { let t = s1; s1 = s2; s2 = t }
-            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
-            let key = "${s0}:${s1}:${s2}"
-            let prev = face_map.lookup(key) ?? 0u32
-            let _ = face_map.insert(key.clone(), prev + 1u32)
-            face_list.push(([a, b, c], d, move key))
-        }
-    }
-    let out = Vec.new<[u32; 3]>()
-    for fi in 0u64..face_list.len() {
-        let cnt = face_map.lookup(face_list[fi].2) ?? 0u32
-        if cnt != 1u32 { continue }
-        let tri = face_list[fi].0
-        let opp = face_list[fi].1
-        let ia = tri[0u64].to_u64(); let ib = tri[1u64].to_u64(); let ic = tri[2u64].to_u64(); let id = opp.to_u64()
-        if ia >= verts.len() || ib >= verts.len() || ic >= verts.len() || id >= verts.len() { continue }
-        let pa = pe_math.Vec3.from_array(verts[ia])
-        let pb = pe_math.Vec3.from_array(verts[ib])
-        let pc = pe_math.Vec3.from_array(verts[ic])
-        let pd = pe_math.Vec3.from_array(verts[id])
-        let n = pb.sub(pa).cross(pc.sub(pa))
-        if n.dot(pd.sub(pa)) > 0.0f32 {
-            out.push([tri[0u64], tri[2u64], tri[1u64]])
-        } else {
-            out.push(tri)
-        }
-    }
-    out
-}
-
-priv fn SoftBodyMotion.bind_cage(
-    mut sb: SoftBodyMotion,
-    verts: [[f32; 3]],
-    tets: [[u32; 4]],
-    rest_root: pe_math.Mat4,
-) {
-    sb.boundary_tris = extract_tet_boundary_tris(verts, tets)
-    sb.rest_tet_inv.clear()
-    let valid_inv = Vec.with_capacity<bool>(tets.len())
-    let centers = Vec.with_capacity<pe_math.Vec3>(tets.len())
-    for ti in 0u64..tets.len() {
-        let t = tets[ti]
-        let i0 = t[0u64].to_u64(); let i1 = t[1u64].to_u64(); let i2 = t[2u64].to_u64(); let i3 = t[3u64].to_u64()
-        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() || i3 >= verts.len() {
-            sb.rest_tet_inv.push([pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()])
-            valid_inv.push(false)
-            centers.push(pe_math.Vec3.zero())
-            continue
-        }
-        let p0 = pe_math.Vec3.from_array(verts[i0])
-        let p1 = pe_math.Vec3.from_array(verts[i1])
-        let p2 = pe_math.Vec3.from_array(verts[i2])
-        let p3 = pe_math.Vec3.from_array(verts[i3])
-        centers.push(p0.add(p1).add(p2).add(p3).scale(0.25f32))
-        match stage_mat3_inv(p1.sub(p0), p2.sub(p0), p3.sub(p0)) {
-            .Some(inv) => { sb.rest_tet_inv.push(inv); valid_inv.push(true) }
-            .None => {
-                sb.rest_tet_inv.push([pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()])
-                valid_inv.push(false)
-            }
-        }
-    }
-    sb.binds.clear()
-    for vi in 0u64..sb.local_positions.len() {
-        let wp = rest_root.transform_point3(sb.local_positions[vi])
-        let best_tet = 0u32
-        let best_bary: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
-        let best_score = 1.0e30f32
-        for ti in 0u64..tets.len() {
-            if !valid_inv[ti] { continue }
-            let i0 = tets[ti][0u64].to_u64()
-            let p0 = pe_math.Vec3.from_array(verts[i0])
-            let uvw = stage_mat3_mul_vec(sb.rest_tet_inv[ti], wp.sub(p0))
-            let w0 = 1.0f32 - uvw.x - uvw.y - uvw.z
-            let min_w = pe_math.f32_min(pe_math.f32_min(w0, uvw.x), pe_math.f32_min(uvw.y, uvw.z))
-            let outside = pe_math.f32_max(-min_w, 0.0f32)
-            let dist = wp.distance_squared(centers[ti])
-            let score = outside * 100.0f32 + dist * 1.0e-3f32
-            if score < best_score {
-                best_score = score
-                best_tet = ti.to_u32()
-                best_bary = [w0, uvw.x, uvw.y, uvw.z]
-                if outside == 0.0f32 { break }
-            }
-        }
-        // Clamp extreme extrapolation for vertices slightly outside the tet cage so deformation stays stable.
-        let sum = 0.0f32
-        for k in 0u64..4u64 {
-            best_bary[k] = pe_math.f32_clamp(best_bary[k], -0.25f32, 1.25f32)
-            sum += best_bary[k]
-        }
-        if std.f32.abs(sum) > 1.0e-5f32 {
-            let inv_s = 1.0f32 / sum
-            for k in 0u64..4u64 { best_bary[k] *= inv_s }
-        } else {
-            best_bary = [0.25f32, 0.25f32, 0.25f32, 0.25f32]
-        }
-        sb.binds.push(SoftBodyVertBind { tet: best_tet, bary: best_bary })
-    }
-    sb.cage_verts = verts.len()
-    sb.cage_tets = tets.len()
-    sb.cage_bound = true
-}
-
-priv fn SoftBodyMotion.evaluate(
-    mut sb: SoftBodyMotion,
-    verts: [[f32; 3]],
-    tets: [[u32; 4]],
-    cur_root: pe_math.Mat4,
-    cut: bool,
-) {
-    if verts.is_empty() || tets.is_empty() || sb.local_positions.is_empty() {
-        sb.active = false
-        return
-    }
-    if !sb.cage_bound || sb.cage_verts != verts.len() || sb.cage_tets != tets.len() {
-        sb.bind_cage(verts, tets, cur_root)
-    }
-    // 1. Recompute smooth area-weighted vertex normals across the deformed tetrahedral exterior surface.
-    let node_normals = Vec.filled<pe_math.Vec3>(verts.len(), pe_math.Vec3.zero())
-    for ti in 0u64..sb.boundary_tris.len() {
-        let tri = sb.boundary_tris[ti]
-        let i0 = tri[0u64].to_u64(); let i1 = tri[1u64].to_u64(); let i2 = tri[2u64].to_u64()
-        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() { continue }
-        let p0 = pe_math.Vec3.from_array(verts[i0])
-        let p1 = pe_math.Vec3.from_array(verts[i1])
-        let p2 = pe_math.Vec3.from_array(verts[i2])
-        let fn_area = p1.sub(p0).cross(p2.sub(p0))
-        node_normals[i0] = node_normals[i0].add(fn_area)
-        node_normals[i1] = node_normals[i1].add(fn_area)
-        node_normals[i2] = node_normals[i2].add(fn_area)
-    }
-    for ni in 0u64..node_normals.len() {
-        let l2 = node_normals[ni].length_squared()
-        if l2 > 1.0e-10f32 {
-            node_normals[ni] = node_normals[ni].scale(1.0f32 / std.f32.sqrt(l2))
-        }
-    }
-
-    // 2. Pack per-vertex world displacement `[dx, dy, dz, 1.0]` + smooth world normal `[nx, ny, nz, nw]`.
-    sb.samples.clear()
-    for vi in 0u64..sb.binds.len() {
-        let b = sb.binds[vi]
-        let ti = b.tet.to_u64()
-        if ti >= tets.len() {
-            sb.samples.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
-            sb.samples.push([0.0f32, 1.0f32, 0.0f32, 1.0f32])
-            continue
-        }
-        let tet = tets[ti]
-        let i0 = tet[0u64].to_u64(); let i1 = tet[1u64].to_u64(); let i2 = tet[2u64].to_u64(); let i3 = tet[3u64].to_u64()
-        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() || i3 >= verts.len() {
-            sb.samples.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
-            sb.samples.push([0.0f32, 1.0f32, 0.0f32, 1.0f32])
-            continue
-        }
-        let p0 = pe_math.Vec3.from_array(verts[i0])
-        let p1 = pe_math.Vec3.from_array(verts[i1])
-        let p2 = pe_math.Vec3.from_array(verts[i2])
-        let p3 = pe_math.Vec3.from_array(verts[i3])
-        let p_now = p0.scale(b.bary[0u64])
-            .add(p1.scale(b.bary[1u64]))
-            .add(p2.scale(b.bary[2u64]))
-            .add(p3.scale(b.bary[3u64]))
-        let p_rest = cur_root.transform_point3(sb.local_positions[vi])
-        let offset = p_now.sub(p_rest)
-
-        let smooth_n = node_normals[i0].scale(b.bary[0u64])
-            .add(node_normals[i1].scale(b.bary[1u64]))
-            .add(node_normals[i2].scale(b.bary[2u64]))
-            .add(node_normals[i3].scale(b.bary[3u64]))
-        let n_out = if smooth_n.length_squared() > 1.0e-8f32 {
-            smooth_n.normalize_or_zero()
-        } else {
-            // Fallback for interior vertices: deform local normal by tet deformation gradient.
-            let e0 = p1.sub(p0); let e1 = p2.sub(p0); let e2 = p3.sub(p0)
-            let inv = sb.rest_tet_inv[ti]
-            let n_loc = sb.local_normals[vi]
-            let u = stage_mat3_mul_vec(inv, n_loc)
-            let deformed_n = e0.scale(u.x).add(e1.scale(u.y)).add(e2.scale(u.z))
-            if deformed_n.length_squared() > 1.0e-8f32 { deformed_n.normalize_or_zero() } else { pe_math.Vec3.unit_y() }
-        }
-        let nw = if n_out.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
-        sb.samples.push([offset.x, offset.y, offset.z, 1.0f32])
-        sb.samples.push([n_out.x, n_out.y, n_out.z, nw])
-    }
-    sb.active = true
-    sb.pending_upload = true
-    sb.pending_cut = cut
 }
 
 priv fn stage_deformer_kind_str(s: str) -> Option<str> {
@@ -482,38 +198,6 @@ priv fn stage_deformer_raw_kind(raw: str) -> Option<str> {
     }
 }
 
-priv fn stage_ml_value_enabled(v: view std.json.Value) -> bool {
-    if v.as_bool() is .Some(b) { return b }
-    if v.is_object() {
-        if v.get_view("enabled") is .Some(ev) && ev.as_bool() == .Some(false) { return false }
-        return true
-    }
-    false
-}
-
-priv fn stage_ml_raw_enabled(raw: str) -> bool {
-    match try std.json.Value.parse(raw) {
-        .Ok(v) => stage_ml_value_enabled(v)
-        .Err(_) => false
-    }
-}
-
-priv fn stage_ml_transform_normal(world_mat: pe_math.Mat4, local_n: pe_math.Vec3) -> pe_math.Vec3 {
-    let c0 = world_mat.x_axis.truncate()
-    let c1 = world_mat.y_axis.truncate()
-    let c2 = world_mat.z_axis.truncate()
-    let n0 = c1.cross(c2)
-    let n1 = c2.cross(c0)
-    let n2 = c0.cross(c1)
-    let det = c0.dot(n0)
-    if std.f32.abs(det) < 1.0e-10f32 {
-        return world_mat.transform_vector3(local_n).normalize_or_zero()
-    }
-    let sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
-    let wn = n0.scale(local_n.x * sign).add(n1.scale(local_n.y * sign)).add(n2.scale(local_n.z * sign))
-    wn.normalize_or_zero()
-}
-
 @inline(never)
 fn StageMotion.discover(mut m: StageMotion, p: world.Project, cast: pe_render.SceneCast, cat: art.Catalogue,
     stream: art.VisualStream, poses: [pe_render.PoseModel], deltas: u64, binding: u64) {
@@ -528,7 +212,7 @@ fn StageMotion.discover_with(
     cast: pe_render.SceneCast,
     cat: art.Catalogue,
     stream: art.VisualStream,
-    budget: u64,
+    _budget: u64,
     move external_bindings: Vec<pe_render.VertexMotion>,
 ) {
     if !external_bindings.is_empty() {
@@ -536,69 +220,41 @@ fn StageMotion.discover_with(
     }
 
     if cat.models.is_empty() || cast.actors.is_empty() { return }
-    let used_bytes = pe_render.motion_bytes(m.bindings.view_of())
-    // Pre-index opt-in assets once in O(M_assets) — NEVER parse JSON inside the entity/actor loop!
-    let ml_assets = std.Map.new<str, bool>()
+    // Pre-index opt-in deformer assets once in O(M_assets) — NEVER parse JSON inside the entity/actor loop!
     let deformer_assets = std.Map.new<str, str>()
     for ai in 0u64..p.assets.len() {
         let .Some(aid) = p.assets.key_at(ai) else { continue }
         if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
-            let has_ml_hint = asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer")
             let has_def_hint = asset.settings.contains("deformer") || asset.settings.contains("skinning")
                 || asset.settings.contains("skinDeformer") || asset.settings.contains("dqSkinning")
-            if has_ml_hint || has_def_hint {
+            if has_def_hint {
                 if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
-                    if has_ml_hint {
-                        let asset_ml = false
-                        for key in ["mlDeformer", "ml_deformer"] {
-                            if v.get_view(key) is .Some(sub) && stage_ml_value_enabled(sub) { asset_ml = true }
-                        }
-                        if asset_ml { let _ = ml_assets.insert(aid.to_owned(), true) }
-                    }
-                    if has_def_hint {
-                        for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
-                            if v.get_view(key) is .Some(sub) && stage_deformer_value_kind(sub) is .Some(dk) {
-                                let _ = deformer_assets.insert(aid.to_owned(), dk)
-                                break
-                            }
+                    for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+                        if v.get_view(key) is .Some(sub) && stage_deformer_value_kind(sub) is .Some(dk) {
+                            let _ = deformer_assets.insert(aid.to_owned(), dk)
+                            break
                         }
                     }
                 }
             }
         }
     }
-    let sb_ids = std.Map.new<str, bool>()
-    let ml_ids = std.Map.new<str, bool>()
     let deformer_ids = std.Map.new<str, str>()
     for ei in 0u64..p.scene.entities.len() {
         let e: view world.Entity = p.scene.entities[ei]
-        if !(e.soft_body is .None) {
-            let _ = sb_ids.insert(e.id.clone(), true)
-        }
-        let has_ml = false
-        for key in ["mlDeformer", "ml_deformer", "character-animation.MlDeformer", "character-animation.mlDeformer", "MlDeformer"] {
-            if e.custom_json.get_view(key) is .Some(raw) {
-                if stage_ml_raw_enabled(raw) { has_ml = true }
-            }
-            if e.plugin_data.get_view(key) is .Some(raw) {
-                if stage_ml_raw_enabled(raw) { has_ml = true }
-            }
-        }
-        if !has_ml && !ml_assets.is_empty() && e.visual is .Some(vis) {
-            if visual_first_asset(vis) is .Some(aid) {
-                if (ml_assets.lookup(aid) ?? false) { has_ml = true }
-            }
-        }
-        if has_ml {
-            let _ = ml_ids.insert(e.id.clone(), true)
-        }
         let def_kind: Option<str> = .None
-        for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
-            if e.custom_json.get_view(key) is .Some(raw) {
-                if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+        if !e.custom_json.is_empty() {
+            for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+                }
             }
-            if e.plugin_data.get_view(key) is .Some(raw) {
-                if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+        }
+        if def_kind is .None && !e.plugin_data.is_empty() {
+            for key in ["deformer", "skinning", "skinDeformer", "dqSkinning"] {
+                if e.plugin_data.get_view(key) is .Some(raw) {
+                    if stage_deformer_raw_kind(raw) is .Some(dk) { def_kind = .Some(dk); break }
+                }
             }
         }
         if def_kind is .None && !deformer_assets.is_empty() && e.visual is .Some(vis) {
@@ -610,8 +266,8 @@ fn StageMotion.discover_with(
             let _ = deformer_ids.insert(e.id.clone(), dk)
         }
     }
-    // Zero-cost dormancy for unopted LBS crowds: exit O(1) when no entity opts into softbody, ML, or deformer!
-    if sb_ids.is_empty() && ml_ids.is_empty() && deformer_ids.is_empty() { return }
+    // Zero-cost dormancy for unopted LBS crowds: exit O(1) when no entity opts into a custom deformer!
+    if deformer_ids.is_empty() { return }
     let clusters = std.Map.new<(u64, u64), bool>()
     let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
     for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
@@ -622,10 +278,7 @@ fn StageMotion.discover_with(
 
     for actor in 0u64..cast.actors.len() {
         let entity_id = cast.shown[actor].id
-        let is_sb = sb_ids.lookup(entity_id) ?? false
-        let is_ml = ml_ids.lookup(entity_id) ?? false
-        let def_kind = deformer_ids.lookup(entity_id)
-        if !is_sb && !is_ml && def_kind is .None { continue }
+        let .Some(dk) = deformer_ids.lookup(entity_id) else { continue }
         let root: view pe_render.SceneActor = cast.actors[actor]
         for part in 0u64..root.parts.len() {
             let shown: view pe_render.ActorPart = root.parts[part]
@@ -633,11 +286,11 @@ fn StageMotion.discover_with(
             let slot = shown.model.to_u64()
             if slot >= cat.models.len() { continue }
             let model: view art.Model = cat.models[slot]
-            let rest_world = root.fallback.mul_mat4(shown.local)
             for piece in 0u64..model.pieces.len() {
                 let pc: view art.Piece = model.pieces[piece]
                 if clusters.lookup((slot, piece)) is .Some(_) { continue }
                 if bound_pieces.lookup((actor, part, piece)) is .Some(_) { continue }
+                let .Some(skin_idx) = pc.skin else { continue }
                 let at = pc.first.to_u64()
                 let end = at + pc.count.to_u64()
                 if pc.count == 0u32 || end > stream.indices.len() { continue }
@@ -650,181 +303,132 @@ fn StageMotion.discover_with(
                 }
                 if min_v > max_v || max_v.to_u64() >= stream.vertices.len() { continue }
                 let vcount = max_v - min_v + 1u32
-                let need = 32u64 + vcount.to_u64() * 64u64
-
-                if is_sb {
-                    if used_bytes + need > budget { continue }
-                    let lpos = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
-                    let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
-                    let max_r = 1.0f32
-                    for vi in min_v..=max_v {
-                        let mv = stream.vertices[vi.to_u64()]
-                        let vp = pe_math.Vec3.from_array(mv.pos)
-                        let r = vp.length()
-                        if r > max_r { max_r = r }
-                        lpos.push(vp)
-                        lnrm.push(stage_decode_normal(mv.normal))
-                    }
-                    let m_idx = m.bindings.len()
-                    m.bindings.push(pe_render.VertexMotion {
-                        actor, part, piece, first: min_v, count: vcount, travel: max_r * 4.0f32
-                    })
-                    used_bytes += need
-                    let _ = bound_pieces.insert((actor, part, piece), true)
-                    m.softbodies.push(SoftBodyMotion {
-                        entity_id: entity_id.clone()
-                        motion_index: m_idx
-                        first_vertex: min_v
-                        vertex_count: vcount
-                        rest_world
-                        local_positions: move lpos
-                        local_normals: move lnrm
-                    })
-                } else if is_ml {
-                    if used_bytes + need > budget { continue }
-                    let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
-                    for vi in min_v..=max_v {
-                        let mv = stream.vertices[vi.to_u64()]
-                        lnrm.push(stage_decode_normal(mv.normal))
-                    }
-                    let m_idx = m.bindings.len()
-                    m.bindings.push(pe_render.VertexMotion {
-                        actor, part, piece, first: min_v, count: vcount, travel: 2.0f32
-                    })
-                    used_bytes += need
-                    let _ = bound_pieces.insert((actor, part, piece), true)
-                    m.ml_deformers.push(MlDeformerMotion {
-                        entity_id: entity_id.clone()
-                        piece
-                        motion_index: m_idx
-                        first_vertex: min_v
-                        vertex_count: vcount
-                        rest_world
-                        local_normals: move lnrm
-                    })
-                } else if def_kind is .Some(dk) && pc.skin is .Some(skin_idx) {
-                    let jcount = if skin_idx < model.rig.skins.len() { model.rig.skins[skin_idx].joints.len().to_u32() } else { 0u32 }
-                    let rest = Vec.with_capacity<art.ModelVertex>(vcount.to_u64())
-                    for vi in min_v..=max_v {
-                        rest.push(stream.vertices[vi.to_u64()])
-                    }
-                    m.deformer_opt_ins.push(StageDeformerOptIn {
-                        entity_id: entity_id.clone()
-                        actor, part, piece
-                        first_vertex: min_v
-                        vertex_count: vcount
-                        actor_tag: root.tag
-                        joint_count: jcount
-                        kind: dk.clone()
-                        rest_vertices: move rest
-                    })
+                let jcount = if skin_idx < model.rig.skins.len() { model.rig.skins[skin_idx].joints.len().to_u32() } else { 0u32 }
+                let rest = Vec.with_capacity<art.ModelVertex>(vcount.to_u64())
+                for vi in min_v..=max_v {
+                    rest.push(stream.vertices[vi.to_u64()])
                 }
+                m.deformer_opt_ins.push(StageDeformerOptIn {
+                    entity_id: entity_id.clone()
+                    actor, part, piece
+                    first_vertex: min_v
+                    vertex_count: vcount
+                    actor_tag: root.tag
+                    joint_count: jcount
+                    kind: dk.clone()
+                    rest_vertices: move rest
+                })
             }
         }
     }
 }
 
-/// Inserts or updates a live RigLogic `StageFacialRigState` on `StageMotion`.
-pub fn StageMotion.upsert_facial_rig_state(mut m: StageMotion, move state: StageFacialRigState) {
-    for i in 0u64..m.facial_rigs.len() {
-        if m.facial_rigs[i].entity_id == state.entity_id {
-            m.facial_rigs[i] = move state
-            return
-        }
-    }
-    m.facial_rigs.push(move state)
-}
-
-/// Updates facial morph-target weights for `entity_id` (zero overhead when no facial rigs are installed).
-pub fn StageMotion.set_facial_morph_weights(
+/// Sets or updates generic morph-target weights and named expressions for `entity_id`.
+/// Strictly zero cost when `m.morph_overlays` is empty.
+pub fn StageMotion.set_entity_morph_weights(
     mut m: StageMotion,
     entity_id: str,
     move weights: Vec<StageMorphWeight>,
+    move expressions: Vec<StageNamedWeight> = [],
 ) {
-    for i in 0u64..m.facial_rigs.len() {
-        if m.facial_rigs[i].entity_id == entity_id {
-            m.facial_rigs[i].morph_weights = move weights
+    for i in 0u64..m.morph_overlays.len() {
+        if m.morph_overlays[i].entity_id == entity_id {
+            m.morph_overlays[i].morph_weights = move weights
+            m.morph_overlays[i].expressions = move expressions
             return
         }
     }
-    m.facial_rigs.push(StageFacialRigState {
+    m.morph_overlays.push(StageMorphOverlay {
         entity_id: entity_id.clone()
         morph_weights: move weights
+        expressions: move expressions
     })
 }
 
-/// Updates 4-region dynamic wrinkle-map weights `[Forehead, Nasolabial, Crow's-Feet, Chin]` for `entity_id`.
-pub fn StageMotion.set_facial_wrinkle_weights(
-    mut m: StageMotion,
-    entity_id: str,
-    weights: [f32; 4],
-    material_id: str = "",
-) {
-    let clamped: [f32; 4] = [
-        pe_math.f32_clamp(weights[0u64], -1.0f32, 1.0f32),
-        pe_math.f32_clamp(weights[1u64], -1.0f32, 1.0f32),
-        pe_math.f32_clamp(weights[2u64], -1.0f32, 1.0f32),
-        pe_math.f32_clamp(weights[3u64], -1.0f32, 1.0f32),
-    ]
-    for i in 0u64..m.facial_rigs.len() {
-        if m.facial_rigs[i].entity_id == entity_id {
-            m.facial_rigs[i].wrinkle_weights = clamped
-            if !material_id.is_empty() { m.facial_rigs[i].wrinkle_material_id = material_id.clone() }
-            return
-        }
-    }
-    m.facial_rigs.push(StageFacialRigState {
-        entity_id: entity_id.clone()
-        wrinkle_weights: clamped
-        wrinkle_material_id: material_id.clone()
-    })
-}
-
-pub fn StageMotion.clear_facial_rig_state(mut m: StageMotion, entity_id: str = "") {
+/// Clears staged morph overlays for `entity_id` (or all entities when `entity_id` is empty).
+pub fn StageMotion.clear_entity_morph_weights(mut m: StageMotion, entity_id: str = "") {
     if entity_id.is_empty() {
-        m.facial_rigs.clear()
+        m.morph_overlays.clear()
         return
     }
-    let kept = Vec.with_capacity<StageFacialRigState>(m.facial_rigs.len())
-    let old = std.mem.take(mut m.facial_rigs)
-    for st in move old {
-        if st.entity_id != entity_id { kept.push(move st) }
+    let kept = Vec.with_capacity<StageMorphOverlay>(m.morph_overlays.len())
+    let old = std.mem.take(mut m.morph_overlays)
+    for ov in move old {
+        if ov.entity_id != entity_id { kept.push(move ov) }
     }
-    m.facial_rigs = move kept
+    m.morph_overlays = move kept
 }
 
-pub fn StageMotion.facial_wrinkle_weights(m: StageMotion, entity_id: str) -> Option<[f32; 4]> {
-    for i in 0u64..m.facial_rigs.len() {
-        if m.facial_rigs[i].entity_id == entity_id { return .Some(m.facial_rigs[i].wrinkle_weights) }
-    }
-    .None
-}
-
-pub fn StageMotion.facial_morph_count(m: StageMotion, entity_id: str) -> u64 {
-    for i in 0u64..m.facial_rigs.len() {
-        if m.facial_rigs[i].entity_id == entity_id { return m.facial_rigs[i].morph_weights.len() }
+pub fn StageMotion.entity_morph_count(m: view StageMotion, entity_id: str) -> u64 {
+    for i in 0u64..m.morph_overlays.len() {
+        if m.morph_overlays[i].entity_id == entity_id {
+            return m.morph_overlays[i].morph_weights.len()
+        }
     }
     0u64
 }
 
-priv fn stage_build_facial_animation(
+/// Sets or updates generic material scalar/vec4 parameter overrides for `entity_id`.
+/// Strictly zero cost when `m.material_overrides` is empty.
+pub fn StageMotion.set_material_scalar_overrides(
+    mut m: StageMotion,
+    entity_id: str,
+    material_id: str,
+    move scalars: Vec<(str, f32)>,
+    move vec4_params: Vec<(str, [f32; 4])> = [],
+    screen_vec4: Option<[f32; 4]> = .None,
+) {
+    let entry = StageMaterialParamOverride {
+        entity_id: entity_id.clone()
+        material_id: material_id.clone()
+        scalars: move scalars
+        vec4_params: move vec4_params
+        screen_vec4
+    }
+    for i in 0u64..m.material_overrides.len() {
+        if m.material_overrides[i].entity_id == entity_id && m.material_overrides[i].material_id == material_id {
+            m.material_overrides[i] = move entry
+            return
+        }
+    }
+    m.material_overrides.push(move entry)
+}
+
+/// Clears staged material parameter overrides for `entity_id` (or all entities when `entity_id` is empty).
+pub fn StageMotion.clear_material_scalar_overrides(mut m: StageMotion, entity_id: str = "") {
+    if entity_id.is_empty() {
+        m.material_overrides.clear()
+        return
+    }
+    let kept = Vec.with_capacity<StageMaterialParamOverride>(m.material_overrides.len())
+    let old = std.mem.take(mut m.material_overrides)
+    for ov in move old {
+        if ov.entity_id != entity_id { kept.push(move ov) }
+    }
+    m.material_overrides = move kept
+}
+
+pub fn StageMotion.material_screen_vec4(m: view StageMotion, entity_id: str) -> Option<[f32; 4]> {
+    for i in 0u64..m.material_overrides.len() {
+        if m.material_overrides[i].entity_id == entity_id {
+            return m.material_overrides[i].screen_vec4
+        }
+    }
+    .None
+}
+
+priv fn stage_build_morph_animation(
     existing: Option<std.Cow<world.Animation>>,
-    st: view StageFacialRigState,
+    ov: view StageMorphOverlay,
 ) -> world.Animation {
-    let wrinkle_names: [str; 4] = [
-        "wrinkle_forehead",
-        "wrinkle_nasolabial",
-        "wrinkle_crowsFeet",
-        "wrinkle_chin",
-    ]
     let anim = match existing {
         .Some(prev) => prev.get()
         .None => world.Animation {}
     }
     anim.morphs.clear()
     anim.expressions.clear()
-    for mi in 0u64..st.morph_weights.len() {
-        let mw: view StageMorphWeight = st.morph_weights[mi]
+    for mi in 0u64..ov.morph_weights.len() {
+        let mw: view StageMorphWeight = ov.morph_weights[mi]
         if std.f32.abs(mw.weight) > 1.0e-5f32 {
             anim.morphs.push(world.MorphControl {
                 node: mw.node.clone()
@@ -832,18 +436,14 @@ priv fn stage_build_facial_animation(
                 weight: mw.weight
                 mix: mw.mix
             })
-            anim.expressions.push(world.NamedWeight {
-                name: mw.target.clone()
-                value: mw.weight
-            })
         }
     }
-    for reg in 0u64..4u64 {
-        let rw = st.wrinkle_weights[reg]
-        if std.f32.abs(rw) > 1.0e-5f32 {
+    for ei in 0u64..ov.expressions.len() {
+        let ex: view StageNamedWeight = ov.expressions[ei]
+        if std.f32.abs(ex.value) > 1.0e-5f32 {
             anim.expressions.push(world.NamedWeight {
-                name: wrinkle_names[reg].clone()
-                value: rw
+                name: ex.name.clone()
+                value: ex.value
             })
         }
     }
@@ -853,31 +453,26 @@ priv fn stage_build_facial_animation(
     move anim
 }
 
-/// Applies all staged RigLogic facial morph & 4-region wrinkle weights into `world.Poses`.
-/// Works both for actors with active keyframe clips and at-rest RigLogic-only actors.
-/// **Strictly 0 heap allocations and 0 work when `m.facial_rigs.is_empty()`.**
-pub fn StageMotion.apply_facial_to_poses(m: StageMotion, mut poses: world.Poses) -> u64 {
-    if m.facial_rigs.is_empty() { return 0u64 }
+/// Applies all staged generic morph & expression overlays into `world.Poses`.
+/// **Strictly 0 heap allocations and O(1) instant return when `m.morph_overlays.is_empty()`.**
+pub fn StageMotion.apply_morph_overlays_to_poses(m: view StageMotion, mut poses: world.Poses) -> u64 {
+    if m.morph_overlays.is_empty() { return 0u64 }
     let touched = 0u64
-    for i in 0u64..m.facial_rigs.len() {
-        let st: view StageFacialRigState = m.facial_rigs[i]
-        let any_wrinkle = st.wrinkle_weights[0u64] != 0.0f32
-            || st.wrinkle_weights[1u64] != 0.0f32
-            || st.wrinkle_weights[2u64] != 0.0f32
-            || st.wrinkle_weights[3u64] != 0.0f32
-        if st.morph_weights.is_empty() && !any_wrinkle { continue }
+    for i in 0u64..m.morph_overlays.len() {
+        let ov: view StageMorphOverlay = m.morph_overlays[i]
+        if ov.morph_weights.is_empty() && ov.expressions.is_empty() { continue }
         let updated = false
-        if poses.ref_of(st.entity_id) is .Some(who) {
+        if poses.ref_of(ov.entity_id) is .Some(who) {
             updated = poses.edit(who, { mut pose: world.ActorPose =>
-                let anim = stage_build_facial_animation(pose.animation, st)
+                let anim = stage_build_morph_animation(pose.animation, ov)
                 pose.set_animation(.Some(move anim))
             })
         }
         if !updated {
             let pose = world.ActorPose.new(world.Presentation.default())
-            let anim = stage_build_facial_animation(.None, st)
+            let anim = stage_build_morph_animation(.None, ov)
             pose.set_animation(.Some(move anim))
-            poses.set(st.entity_id, move pose)
+            poses.set(ov.entity_id, move pose)
             updated = true
         }
         if updated { touched += 1u64 }
@@ -885,19 +480,16 @@ pub fn StageMotion.apply_facial_to_poses(m: StageMotion, mut poses: world.Poses)
     touched
 }
 
-/// Forwards active 4-region RigLogic wrinkle weights into `world.ArcadeRuntime.actor_materials`
-/// custom material parameters (`"wrinkleWeights"` Vec4 + per-region scalars).
-/// **Zero work when `m.facial_rigs.is_empty()`.**
-fn StageMotion.apply_facial_wrinkles_to_runtime(m: StageMotion, mut rt: world.ArcadeRuntime) -> bool {
-    if m.facial_rigs.is_empty() { return false }
+/// Forwards staged generic material scalar/vec4 overrides into `world.ArcadeRuntime.actor_materials`.
+/// **Zero work when `m.material_overrides.is_empty()`.**
+fn StageMotion.apply_material_overrides_to_runtime(m: view StageMotion, mut rt: world.ArcadeRuntime) -> bool {
+    if m.material_overrides.is_empty() { return false }
     let changed = false
-    for i in 0u64..m.facial_rigs.len() {
-        let st: view StageFacialRigState = m.facial_rigs[i]
-        let wr = st.wrinkle_weights
-        let active = wr[0u64] != 0.0f32 || wr[1u64] != 0.0f32 || wr[2u64] != 0.0f32 || wr[3u64] != 0.0f32
-        if !active { continue }
-        let slot_key = if st.wrinkle_material_id.is_empty() { "*" } else { st.wrinkle_material_id.clone() }
-        let before = match rt.actor_materials.index_of(st.entity_id) {
+    for i in 0u64..m.material_overrides.len() {
+        let ov: view StageMaterialParamOverride = m.material_overrides[i]
+        if ov.scalars.is_empty() && ov.vec4_params.is_empty() { continue }
+        let slot_key = if ov.material_id.is_empty() { "*" } else { ov.material_id.clone() }
+        let before = match rt.actor_materials.index_of(ov.entity_id) {
             .Some(at) => rt.actor_materials.val(at).to_owned()
             .None => world.ActorMaterialSlots.none()
         }
@@ -908,34 +500,36 @@ fn StageMotion.apply_facial_wrinkles_to_runtime(m: StageMotion, mut rt: world.Ar
         }
         if own[0u64].index_of(slot_key) is .Some(row) {
             let vals = own[0u64].edit_vals()
-            let _ = vals[row].params.insert("wrinkleWeights", .Vec4(wr))
-            let _ = vals[row].params.insert("wrinkle_forehead", .Scalar(wr[0u64]))
-            let _ = vals[row].params.insert("wrinkle_nasolabial", .Scalar(wr[1u64]))
-            let _ = vals[row].params.insert("wrinkle_crowsFeet", .Scalar(wr[2u64]))
-            let _ = vals[row].params.insert("wrinkle_chin", .Scalar(wr[3u64]))
+            for vi in 0u64..ov.vec4_params.len() {
+                let _ = vals[row].params.insert(ov.vec4_params[vi].0.clone(), .Vec4(ov.vec4_params[vi].1))
+            }
+            for si in 0u64..ov.scalars.len() {
+                let _ = vals[row].params.insert(ov.scalars[si].0.clone(), .Scalar(ov.scalars[si].1))
+            }
         }
-        let _ = rt.actor_materials.insert(st.entity_id.clone(), move next)
-        if !rt.previous_actor_materials.contains(st.entity_id) {
-            let _ = rt.previous_actor_materials.insert(st.entity_id.clone(), move before)
+        let _ = rt.actor_materials.insert(ov.entity_id.clone(), move next)
+        if !rt.previous_actor_materials.contains(ov.entity_id) {
+            let _ = rt.previous_actor_materials.insert(ov.entity_id.clone(), move before)
         }
         changed = true
     }
     changed
 }
 
-/// Forwards active 4-region RigLogic wrinkle weights directly into `Painter.extras.screen.moves.materials`
+/// Forwards staged generic `screen_vec4` overrides into `Painter.extras.screen.moves.materials`
 /// when a `ScreenGraph` custom surface material is attached (`OFF_FRAME_MATERIAL_PARAMS`).
-fn StageMotion.apply_facial_wrinkles_to_screen_graph(m: StageMotion, mut painter: pe_render.Painter, cut: bool) {
-    if m.facial_rigs.is_empty() { return }
+fn StageMotion.apply_material_overrides_to_screen_graph(m: view StageMotion, mut painter: pe_render.Painter, cut: bool) {
+    if m.material_overrides.is_empty() { return }
     let .Some(sp) = painter.extras.screen.programs else { return }
-    for i in 0u64..m.facial_rigs.len() {
-        let st: view StageFacialRigState = m.facial_rigs[i]
-        let mat_id = st.wrinkle_material_id.clone()
+    for i in 0u64..m.material_overrides.len() {
+        let ov: view StageMaterialParamOverride = m.material_overrides[i]
+        let .Some(v4) = ov.screen_vec4 else { continue }
+        let mat_id = ov.material_id.clone()
         if mat_id.is_empty() {
             for mi in 0u64..sp.graph.materials.len() {
                 let gm: view world.GraphMaterial = sp.graph.materials[mi]
                 for ei in 0u64..gm.entities.len() {
-                    if gm.entities[ei] == st.entity_id {
+                    if gm.entities[ei] == ov.entity_id {
                         mat_id = gm.id.clone()
                         break
                     }
@@ -944,165 +538,38 @@ fn StageMotion.apply_facial_wrinkles_to_screen_graph(m: StageMotion, mut painter
             }
         }
         if mat_id.is_empty() { continue }
-        let _ = painter.extras.screen.moves.materials.insert(mat_id.clone(), st.wrinkle_weights)
+        let _ = painter.extras.screen.moves.materials.insert(mat_id.clone(), v4)
         if cut || !painter.extras.screen.moves.materials_before.contains(mat_id) {
-            let _ = painter.extras.screen.moves.materials_before.insert(move mat_id, st.wrinkle_weights)
+            let _ = painter.extras.screen.moves.materials_before.insert(move mat_id, v4)
         }
     }
 }
 
-/// Supplies live Neural ML Deformer per-vertex corrective deltas to `StageMotion` for GPU `VertexMotion` upload.
-pub fn StageMotion.set_ml_deformer_deltas(mut m: StageMotion, move deltas: Vec<StageMlDeformerDeltas>) {
-    m.ml_deltas = move deltas
-    if m.ml_deltas.is_empty() {
-        for i in 0u64..m.ml_deformers.len() {
-            m.ml_deformers[i].active = false
-            m.ml_deformers[i].pending_upload = false
-        }
-    }
-}
-
-pub fn StageMotion.ml_deformer_count(m: StageMotion) -> u64 { m.ml_deformers.len() }
-
-/// Stages live `pe_animation` dual-quaternion joint palettes on `StageMotion` for consumption
+/// Stages live dual-quaternion joint palettes on `StageMotion` for consumption
 /// by opt-in deformer plugins (e.g. `plugins/deformer` behind `// #if pe-deformer`).
 pub fn StageMotion.set_dq_palettes(mut m: StageMotion, move palettes: Vec<StageDqPalette>) {
     m.dq_palettes = move palettes
 }
 
-/// Evaluates live `Arcade.softbody_vertices`/`softbody_tets` into softbody deformation banks
-/// and records cut state for opt-in deformer plugins.
-pub fn StageMotion.sample_deformations(
-    mut m: StageMotion,
-    living: pe_render.LivingModels,
-    a: world.Arcade,
-    cut: bool,
-) {
-    if m.deform_epoch == 0xffff_ffffu32 { m.deform_epoch = 1u32 } else { m.deform_epoch += 1u32 }
-    m.dq_cut_pending = cut
-    // Live tetrahedral FEM softbodies from `Arcade.softbody_vertices` & `Arcade.softbody_tets`
-    for i in 0u64..m.softbodies.len() {
-        let eid = m.softbodies[i].entity_id
-        if a.softbody_vertices(eid) is .Some(verts) && a.softbody_tets(eid) is .Some(tets) {
-            let root = living.motion_root(m.softbodies[i].motion_index) ?? m.softbodies[i].rest_world
-            m.softbodies[i].evaluate(verts.view_of(), tets.view_of(), root, cut)
-        } else {
-            m.softbodies[i].active = false
-            m.softbodies[i].pending_upload = false
+/// Inserts or updates a single actor's dual-quaternion joint palette without clobbering others.
+pub fn StageMotion.upsert_dq_palette(mut m: StageMotion, move pal: StageDqPalette) {
+    for i in 0u64..m.dq_palettes.len() {
+        if m.dq_palettes[i].entity_id == pal.entity_id {
+            m.dq_palettes[i] = move pal
+            return
         }
     }
-    // Live Neural ML Deformer corrective vertex deltas -> GPU `VertexMotion` bank
-    for i in 0u64..m.ml_deformers.len() {
-        let eid = m.ml_deformers[i].entity_id
-        let want_piece = m.ml_deformers[i].piece
-        let matched: Option<u64> = .None
-        for di in 0u64..m.ml_deltas.len() {
-            if m.ml_deltas[di].entity_id == eid && m.ml_deltas[di].piece == want_piece && !m.ml_deltas[di].deltas.is_empty() {
-                matched = .Some(di)
-                break
-            }
-        }
-        if matched is .Some(di) {
-            let src: view StageMlDeformerDeltas = m.ml_deltas[di]
-            let vcount = m.ml_deformers[i].vertex_count.to_u64()
-            let strength = pe_math.f32_clamp(src.strength, 0.0f32, 4.0f32)
-            // Transform local-space ML Deformer deltas & normals into world space using the actor's
-            // live world rotation & scale (`VertexMotion` offsets are applied in world space by the shader!).
-            let world_mat: pe_math.Mat4 = match living.motion_root(m.ml_deformers[i].motion_index) {
-                .Some(wm) => wm
-                .None => match a.poses.get_view(eid) {
-                    .Some(pose) => {
-                        let rot = pose.at.rotation
-                        let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
-                        pe_math.Mat4.from_scale_rotation_translation(
-                            pe_math.Vec3.from_array(pose.at.scale),
-                            q,
-                            pe_math.Vec3.from_array(pose.at.translation),
-                        )
-                    }
-                    .None => m.ml_deformers[i].rest_world
-                }
-            }
-            m.ml_deformers[i].samples.clear()
-            for vi in 0u64..vcount {
-                let d = if vi < src.deltas.len() { src.deltas[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
-                let lx = if std.f32.is_finite(d[0u64]) { d[0u64] * strength } else { 0.0f32 }
-                let ly = if std.f32.is_finite(d[1u64]) { d[1u64] * strength } else { 0.0f32 }
-                let lz = if std.f32.is_finite(d[2u64]) { d[2u64] * strength } else { 0.0f32 }
-                let wd = world_mat.transform_vector3(pe_math.Vec3.new(lx, ly, lz))
-                let ln = if vi < src.normals.len() {
-                    pe_math.Vec3.from_array(src.normals[vi]).normalize_or_zero()
-                } else if vi < m.ml_deformers[i].local_normals.len() {
-                    m.ml_deformers[i].local_normals[vi]
-                } else {
-                    pe_math.Vec3.unit_y()
-                }
-                let wn = stage_ml_transform_normal(world_mat, ln)
-                let nw = if vi < src.normals.len() && wn.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
-                m.ml_deformers[i].samples.push([wd.x, wd.y, wd.z, 1.0f32])
-                m.ml_deformers[i].samples.push([wn.x, wn.y, wn.z, nw])
-            }
-            m.ml_deformers[i].active = true
-            m.ml_deformers[i].pending_upload = true
-            m.ml_deformers[i].pending_cut = cut
-        } else {
-            m.ml_deformers[i].active = false
-            m.ml_deformers[i].pending_upload = false
-        }
-    }
+    m.dq_palettes.push(move pal)
 }
 
-fn StageMotion.deform(mut m: StageMotion, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, _projected: bool) -> bool {
-    let ok = true
-    // Flush staged softbody deformed surface positions + recalculated smooth normals onto GPU
-    for i in 0u64..m.softbodies.len() {
-        if m.softbodies[i].pending_upload && !m.softbodies[i].samples.is_empty() {
-            let res = living.send_motion(
-                mut k,
-                m.softbodies[i].motion_index,
-                m.deform_epoch,
-                m.softbodies[i].first_vertex,
-                m.softbodies[i].samples.view_of(),
-                m.softbodies[i].pending_cut,
-            )
-            m.softbodies[i].pending_upload = false
-            if res is .Ok(_) {
-                m.softbody_updates += 1u64
-            } else {
-                ok = false
-            }
-        } else if !m.softbodies[i].active {
-            living.retire_motion(m.softbodies[i].motion_index)
-        }
-    }
-    // Flush staged Neural ML Deformer corrective deltas onto GPU `VertexMotion` storage buffer
-    for i in 0u64..m.ml_deformers.len() {
-        if m.ml_deformers[i].pending_upload && !m.ml_deformers[i].samples.is_empty() {
-            let res = living.send_motion(
-                mut k,
-                m.ml_deformers[i].motion_index,
-                m.deform_epoch,
-                m.ml_deformers[i].first_vertex,
-                m.ml_deformers[i].samples.view_of(),
-                m.ml_deformers[i].pending_cut,
-            )
-            m.ml_deformers[i].pending_upload = false
-            if res is .Ok(_) {
-                m.ml_deformer_updates += 1u64
-            } else {
-                ok = false
-            }
-        } else if !m.ml_deformers[i].active {
-            living.retire_motion(m.ml_deformers[i].motion_index)
-        }
-    }
+fn StageMotion.deform(mut m: StageMotion, mut _living: pe_render.LivingModels, mut _k: pe_render.Keeper, _projected: bool) -> bool {
     m.dq_cut_pending = false
-    ok
+    true
 }
 
 pub fn StageMotion.active(m: StageMotion) -> bool { !m.bindings.is_empty() }
 
-pub fn StageMotion.softbody_count(m: StageMotion) -> u64 { m.softbodies.len() }
+pub fn StageMotion.vertex_motion_count(m: view StageMotion) -> u64 { m.bindings.len() }
 
 pub fn StageMotion.dq_skin_count(m: StageMotion) -> u64 { m.deformer_opt_ins.len() }
 
@@ -1111,8 +578,8 @@ pub fn StageMotion.set_external_surface(mut m: StageMotion, move rep: StageExter
 }
 
 pub fn StageMotion.has_non_cloth_presentation(m: view StageMotion) -> bool {
-    !m.softbodies.is_empty() || !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty()
-        || !m.ml_deformers.is_empty() || !m.facial_rigs.is_empty()
+    !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty()
+        || !m.morph_overlays.is_empty() || !m.material_overrides.is_empty()
 }
 
 pub fn StageMotion.counts(m: StageMotion) -> (u64,u64) {
@@ -1157,26 +624,19 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
         return
     }
     let (active_cloth, active_grooms) = m.counts()
-    let active_sb = 0u64
-    for i in 0u64..m.softbodies.len() { if m.softbodies[i].active { active_sb += 1u64 } }
     let active_dq = m.dq_palettes.len()
-    let active_ml = 0u64
-    for i in 0u64..m.ml_deformers.len() { if m.ml_deformers[i].active { active_ml += 1u64 } }
     w.begin_object()
     w.field_u64("activeCloth", active_cloth)
     w.field_u64("activeGrooms", active_grooms)
-    w.field_u64("activeSoftbodies", active_sb)
-    w.field_u64("softbodyCount", m.softbodies.len())
-    w.field_u64("softbodyUpdates", m.softbody_updates)
     w.field_u64("activeDqSkins", active_dq)
     w.field_u64("dqSkinCount", m.deformer_opt_ins.len())
     w.field_u64("dqUpdates", m.dq_updates)
     w.field_bool("dqGpuMode", !m.deformer_opt_ins.is_empty() || !m.dq_palettes.is_empty())
-    w.field_u64("activeFacialRigs", m.facial_rigs.len())
-    w.field_u64("facialRigUpdates", m.facial_updates)
-    w.field_u64("activeMlDeformers", active_ml)
-    w.field_u64("mlDeformerCount", m.ml_deformers.len())
-    w.field_u64("mlDeformerUpdates", m.ml_deformer_updates)
+    w.field_u64("activeMorphOverlays", m.morph_overlays.len())
+    w.field_u64("morphOverlayUpdates", m.morph_overlay_updates)
+    w.field_u64("activeMaterialOverrides", m.material_overrides.len())
+    w.field_u64("materialOverrideUpdates", m.material_override_updates)
+    w.field_u64("vertexMotionCount", m.bindings.len())
     w.field_u64("clothCount", active_cloth)
     w.field_u64("groomCount", active_grooms)
     w.field_u64("vertices", 0u64)
@@ -1187,7 +647,7 @@ pub fn StageMotion.write_report(m: StageMotion, mut w: std.json.Writer) {
     w.field_u64("bytes", 0u64)
     w.field_u64("bankBytes", 0u64)
     w.field_u64("gpuBytes", 0u64)
-    w.field_u64("gpuDispatches", m.softbody_updates + m.dq_updates + m.ml_deformer_updates)
+    w.field_u64("gpuDispatches", m.dq_updates)
     w.field_u64("skipped", 0u64)
     w.end_object()
 }
@@ -1206,12 +666,10 @@ pub fn presentation_report(stage: [RunningScene]) -> std.json.Value {
 }
 
 @inline(never)
-pub fn StageMotion.present(mut m: StageMotion, mut painter: pe_render.Painter, mut _k: pe_render.Keeper, a: world.Arcade,
+pub fn StageMotion.present(mut m: StageMotion, mut _painter: pe_render.Painter, mut _k: pe_render.Keeper, _a: world.Arcade,
     _picture: pe_render.Picture, _tick: u32, cut: bool, _alpha: f32, advance: bool = false) -> Result<(),str> {
-    if !painter.scene.is_empty() && !painter.scene[0u64].living.is_empty() {
-        if !advance && (!m.softbodies.is_empty() || !m.dq_palettes.is_empty() || !m.ml_deformers.is_empty()) {
-            m.sample_deformations(painter.scene[0u64].living[0u64], a, cut)
-        }
+    if !advance && !m.dq_palettes.is_empty() {
+        m.dq_cut_pending = cut
     }
     .Ok(())
 }

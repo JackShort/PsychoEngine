@@ -1,0 +1,386 @@
+/// RigLogic facial presentation bridge for `pe-animation` (`caps: []`, zero `std.Unsafe`, zero FFI).
+///
+/// Owns all MetaHuman / RigLogic facial presentation mapping outside core `packages/pe-stage`:
+///   - Live facial blendshape / morph-target weights
+///   - 4-region dynamic wrinkle-map weight clamping (`[Forehead, Nasolabial, Crow's-Feet, Chin]`)
+///     and material parameter mapping (`"wrinkleWeights"` Vec4 + per-region scalar names)
+///   - Optional facial dual-quaternion joint palette handoff
+///   - Direct `world.Poses` and `world.ArcadeRuntime` application, plus domain-agnostic
+///     `FacialMappedFrame` emission for `pe_stage.RunningScene`'s generic morph & material-param seam.
+///
+/// Strictly **O(1) dormant** (0 heap allocations, 0 scans, 0 work) when no facial rigs are active.
+namespace pe_animation
+
+/// Material Vec4 parameter name carrying 4-region dynamic wrinkle weights.
+pub const WRINKLE_PARAM_VEC4: str = "wrinkleWeights"
+
+/// Canonical 4-region RigLogic wrinkle-map scalar / expression parameter names:
+/// `[Forehead, Nasolabial, Crow's-Feet, Chin]`.
+pub const WRINKLE_REGION_NAMES: [str; 4] = [
+    "wrinkle_forehead",
+    "wrinkle_nasolabial",
+    "wrinkle_crowsFeet",
+    "wrinkle_chin",
+]
+
+/// Packed dual-quaternion joint palette attached to a live RigLogic facial rig.
+pub struct FacialDqPalette {
+    pub entity_id: str
+    pub dual_quats: Vec<[f32; 8]>
+    pub blend: f32 = 1.0f32
+}
+
+/// Live per-actor RigLogic facial rig presentation state owned by `pe-animation`.
+/// Strictly zero heap allocations and zero GPU overhead when unused.
+pub struct FacialRigState {
+    pub entity_id: str
+    pub morph_weights: Vec<LiveFacialMorphOutput> = []
+    pub wrinkle_weights: [f32; 4] = [0.0f32; 4]
+    pub wrinkle_material_id: str = ""
+    pub dq_palette: Option<FacialDqPalette> = .None
+}
+
+/// Domain-agnostic mapped presentation payload emitted by `FacialRigBridge` for one entity,
+/// ready to forward directly into `pe_stage.RunningScene`'s generic morph & material-param seam.
+pub struct FacialMappedFrame {
+    pub entity_id: str
+    pub morph_weights: Vec<LiveFacialMorphOutput> = []
+    pub expressions: Vec<(str, f32)> = []
+    pub material_id: str = ""
+    pub material_scalars: Vec<(str, f32)> = []
+    pub material_vec4s: Vec<(str, [f32; 4])> = []
+    pub screen_vec4: Option<[f32; 4]> = .None
+    pub dq_palette: Option<FacialDqPalette> = .None
+}
+
+/// Host-mounted RigLogic facial presentation bridge owned by linked players behind `// #if pe-animation`.
+/// Strictly O(1) dormant (0 heap allocations, 0 scans) when `rigs.is_empty()`.
+pub struct FacialRigBridge {
+    rigs: Vec<FacialRigState> = []
+    pub updates: u64 = 0u64
+}
+
+@deterministic
+pub fn clamp_wrinkle_weights(weights: [f32; 4]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let w = weights[i]
+        out[i] = if std.f32.is_finite(w) { pe_math.f32_clamp(w, -1.0f32, 1.0f32) } else { 0.0f32 }
+    }
+    out
+}
+
+pub fn FacialRigBridge.new() -> FacialRigBridge {
+    FacialRigBridge {}
+}
+
+pub fn FacialRigBridge.is_empty(b: view FacialRigBridge) -> bool {
+    b.rigs.is_empty()
+}
+
+pub fn FacialRigBridge.rig_count(b: view FacialRigBridge) -> u64 {
+    b.rigs.len()
+}
+
+/// Inserts or updates a live RigLogic `FacialRigState` on `FacialRigBridge`, clamping wrinkle weights.
+pub fn FacialRigBridge.upsert(mut b: FacialRigBridge, move state: FacialRigState) {
+    state.wrinkle_weights = clamp_wrinkle_weights(state.wrinkle_weights)
+    for i in 0u64..b.rigs.len() {
+        if b.rigs[i].entity_id == state.entity_id {
+            b.rigs[i] = move state
+            return
+        }
+    }
+    b.rigs.push(move state)
+}
+
+/// Updates facial morph-target weights for `entity_id`.
+pub fn FacialRigBridge.set_morph_weights(
+    mut b: FacialRigBridge,
+    entity_id: str,
+    move weights: Vec<LiveFacialMorphOutput>,
+) {
+    for i in 0u64..b.rigs.len() {
+        if b.rigs[i].entity_id == entity_id {
+            b.rigs[i].morph_weights = move weights
+            return
+        }
+    }
+    b.rigs.push(FacialRigState {
+        entity_id: entity_id.clone()
+        morph_weights: move weights
+    })
+}
+
+/// Updates 4-region dynamic wrinkle-map weights `[Forehead, Nasolabial, Crow's-Feet, Chin]` for `entity_id`.
+pub fn FacialRigBridge.set_wrinkle_weights(
+    mut b: FacialRigBridge,
+    entity_id: str,
+    weights: [f32; 4],
+    material_id: str = "",
+) {
+    let clamped = clamp_wrinkle_weights(weights)
+    for i in 0u64..b.rigs.len() {
+        if b.rigs[i].entity_id == entity_id {
+            b.rigs[i].wrinkle_weights = clamped
+            if !material_id.is_empty() { b.rigs[i].wrinkle_material_id = material_id.clone() }
+            return
+        }
+    }
+    b.rigs.push(FacialRigState {
+        entity_id: entity_id.clone()
+        wrinkle_weights: clamped
+        wrinkle_material_id: material_id.clone()
+    })
+}
+
+/// Clears live facial rig state for `entity_id` (or all actors when `entity_id` is empty).
+pub fn FacialRigBridge.clear(mut b: FacialRigBridge, entity_id: str = "") {
+    if entity_id.is_empty() {
+        b.rigs.clear()
+        return
+    }
+    let kept = Vec.with_capacity<FacialRigState>(b.rigs.len())
+    let old = std.mem.take(mut b.rigs)
+    for st in move old {
+        if st.entity_id != entity_id { kept.push(move st) }
+    }
+    b.rigs = move kept
+}
+
+pub fn FacialRigBridge.wrinkle_weights(b: view FacialRigBridge, entity_id: str) -> Option<[f32; 4]> {
+    for i in 0u64..b.rigs.len() {
+        if b.rigs[i].entity_id == entity_id { return .Some(b.rigs[i].wrinkle_weights) }
+    }
+    .None
+}
+
+pub fn FacialRigBridge.morph_count(b: view FacialRigBridge, entity_id: str) -> u64 {
+    for i in 0u64..b.rigs.len() {
+        if b.rigs[i].entity_id == entity_id { return b.rigs[i].morph_weights.len() }
+    }
+    0u64
+}
+
+/// Records one completed presentation frame when facial rigs are active (0 work when empty).
+pub fn FacialRigBridge.note_presented(mut b: FacialRigBridge) {
+    if !b.rigs.is_empty() {
+        b.updates += 1u64
+    }
+}
+
+/// Synchronizes live RigLogic outputs from `pe_animation.SimState` into this bridge.
+/// Returns `true` when the bridge is active or transitioned from active to empty (caller should push
+/// generic morph/material updates to the stage), and `false` with **0 heap allocations** when dormant!
+pub fn FacialRigBridge.sync_from_sim(mut b: FacialRigBridge, sim: view SimState) -> bool {
+    if !sim.has_live_facial_rigs() {
+        if b.rigs.is_empty() { return false }
+        b.rigs.clear()
+        return true
+    }
+    let outs = sim.live_facial_rig_outputs()
+    b.rigs.clear()
+    for i in 0u64..outs.len() {
+        let r: view LiveFacialRigOutput = outs[i]
+        let morphs = Vec.with_capacity<LiveFacialMorphOutput>(r.morph_weights.len())
+        for mi in 0u64..r.morph_weights.len() {
+            let m: view LiveFacialMorphOutput = r.morph_weights[mi]
+            morphs.push(LiveFacialMorphOutput {
+                node: m.node.clone()
+                target: m.target.clone()
+                weight: m.weight
+                mix: m.mix
+            })
+        }
+        let dq_opt: Option<FacialDqPalette> = if r.dq_blend > 0.0f32 && !r.dq_palette.is_empty() {
+            let dqs = Vec.with_capacity<[f32; 8]>(r.dq_palette.len())
+            for ji in 0u64..r.dq_palette.len() { dqs.push(r.dq_palette[ji]) }
+            .Some(FacialDqPalette {
+                entity_id: r.entity_id.clone()
+                dual_quats: move dqs
+                blend: r.dq_blend
+            })
+        } else {
+            .None
+        }
+        b.rigs.push(FacialRigState {
+            entity_id: r.entity_id.clone()
+            morph_weights: move morphs
+            wrinkle_weights: clamp_wrinkle_weights(r.wrinkle_weights)
+            wrinkle_material_id: r.wrinkle_material_id.clone()
+            dq_palette: move dq_opt
+        })
+    }
+    true
+}
+
+priv fn build_facial_animation(
+    existing: Option<std.Cow<world.Animation>>,
+    st: view FacialRigState,
+) -> world.Animation {
+    let anim = match existing {
+        .Some(prev) => prev.get()
+        .None => world.Animation {}
+    }
+    anim.morphs.clear()
+    anim.expressions.clear()
+    for mi in 0u64..st.morph_weights.len() {
+        let mw: view LiveFacialMorphOutput = st.morph_weights[mi]
+        if std.f32.abs(mw.weight) > 1.0e-5f32 {
+            anim.morphs.push(world.MorphControl {
+                node: mw.node.clone()
+                target: mw.target.clone()
+                weight: mw.weight
+                mix: mw.mix
+            })
+            anim.expressions.push(world.NamedWeight {
+                name: mw.target.clone()
+                value: mw.weight
+            })
+        }
+    }
+    for reg in 0u64..4u64 {
+        let rw = st.wrinkle_weights[reg]
+        if std.f32.abs(rw) > 1.0e-5f32 {
+            anim.expressions.push(world.NamedWeight {
+                name: WRINKLE_REGION_NAMES[reg].clone()
+                value: rw
+            })
+        }
+    }
+    anim.expressions.sort_by(|a: world.NamedWeight, b: world.NamedWeight| -> Ordering {
+        pe_codec.cmp_str_bytes(a.name, b.name)
+    })
+    move anim
+}
+
+/// Applies all staged RigLogic facial morph & 4-region wrinkle weights directly into `world.Poses`.
+/// **Strictly 0 heap allocations and O(1) instant return when `b.rigs.is_empty()`.**
+pub fn FacialRigBridge.apply_to_poses(b: view FacialRigBridge, mut poses: world.Poses) -> u64 {
+    if b.rigs.is_empty() { return 0u64 }
+    let touched = 0u64
+    for i in 0u64..b.rigs.len() {
+        let st: view FacialRigState = b.rigs[i]
+        let any_wrinkle = st.wrinkle_weights[0u64] != 0.0f32
+            || st.wrinkle_weights[1u64] != 0.0f32
+            || st.wrinkle_weights[2u64] != 0.0f32
+            || st.wrinkle_weights[3u64] != 0.0f32
+        if st.morph_weights.is_empty() && !any_wrinkle { continue }
+        let updated = false
+        if poses.ref_of(st.entity_id) is .Some(who) {
+            updated = poses.edit(who, { mut pose: world.ActorPose =>
+                let anim = build_facial_animation(pose.animation, st)
+                pose.set_animation(.Some(move anim))
+            })
+        }
+        if !updated {
+            let pose = world.ActorPose.new(world.Presentation.default())
+            let anim = build_facial_animation(.None, st)
+            pose.set_animation(.Some(move anim))
+            poses.set(st.entity_id, move pose)
+            updated = true
+        }
+        if updated { touched += 1u64 }
+    }
+    touched
+}
+
+/// Forwards active 4-region RigLogic wrinkle weights into `world.ArcadeRuntime.actor_materials`
+/// custom material parameters (`"wrinkleWeights"` Vec4 + per-region scalars).
+/// **Zero work when `b.rigs.is_empty()`.**
+pub fn FacialRigBridge.apply_wrinkles_to_runtime(b: view FacialRigBridge, mut rt: world.ArcadeRuntime) -> bool {
+    if b.rigs.is_empty() { return false }
+    let changed = false
+    for i in 0u64..b.rigs.len() {
+        let st: view FacialRigState = b.rigs[i]
+        let wr = st.wrinkle_weights
+        let active = wr[0u64] != 0.0f32 || wr[1u64] != 0.0f32 || wr[2u64] != 0.0f32 || wr[3u64] != 0.0f32
+        if !active { continue }
+        let slot_key = if st.wrinkle_material_id.is_empty() { "*" } else { st.wrinkle_material_id.clone() }
+        let before = match rt.actor_materials.index_of(st.entity_id) {
+            .Some(at) => rt.actor_materials.val(at).to_owned()
+            .None => world.ActorMaterialSlots.none()
+        }
+        let next = before.clone()
+        let own = next.slots.edit()
+        if !own[0u64].contains(slot_key) {
+            let _ = own[0u64].insert(slot_key.clone(), world.MaterialOverride.default())
+        }
+        if own[0u64].index_of(slot_key) is .Some(row) {
+            let vals = own[0u64].edit_vals()
+            let _ = vals[row].params.insert(WRINKLE_PARAM_VEC4.clone(), .Vec4(wr))
+            for reg in 0u64..4u64 {
+                let _ = vals[row].params.insert(WRINKLE_REGION_NAMES[reg].clone(), .Scalar(wr[reg]))
+            }
+        }
+        let _ = rt.actor_materials.insert(st.entity_id.clone(), move next)
+        if !rt.previous_actor_materials.contains(st.entity_id) {
+            let _ = rt.previous_actor_materials.insert(st.entity_id.clone(), move before)
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Maps all staged RigLogic facial states into domain-agnostic `FacialMappedFrame` payloads for
+/// forwarding into `pe_stage.RunningScene`'s generic morph & material-parameter seam.
+/// Strictly 0 heap allocations and O(1) instant return when `b.rigs.is_empty()`!
+pub fn FacialRigBridge.map_to_generic_frames(b: view FacialRigBridge) -> Vec<FacialMappedFrame> {
+    let out = Vec.new<FacialMappedFrame>()
+    if b.rigs.is_empty() { return out }
+    out.reserve(b.rigs.len())
+    for i in 0u64..b.rigs.len() {
+        let st: view FacialRigState = b.rigs[i]
+        let wr = st.wrinkle_weights
+        let morphs = Vec.with_capacity<LiveFacialMorphOutput>(st.morph_weights.len())
+        let exprs = Vec.with_capacity<(str, f32)>(st.morph_weights.len() + 4u64)
+        for mi in 0u64..st.morph_weights.len() {
+            let mw: view LiveFacialMorphOutput = st.morph_weights[mi]
+            if std.f32.abs(mw.weight) > 1.0e-5f32 {
+                morphs.push(LiveFacialMorphOutput {
+                    node: mw.node.clone()
+                    target: mw.target.clone()
+                    weight: mw.weight
+                    mix: mw.mix
+                })
+                exprs.push((mw.target.clone(), mw.weight))
+            }
+        }
+        let any_wrinkle = wr[0u64] != 0.0f32 || wr[1u64] != 0.0f32 || wr[2u64] != 0.0f32 || wr[3u64] != 0.0f32
+        let scalars = Vec.new<(str, f32)>()
+        let vec4s = Vec.new<(str, [f32; 4])>()
+        if any_wrinkle {
+            vec4s.push((WRINKLE_PARAM_VEC4.clone(), wr))
+            scalars.reserve(4u64)
+            for reg in 0u64..4u64 {
+                scalars.push((WRINKLE_REGION_NAMES[reg].clone(), wr[reg]))
+                if std.f32.abs(wr[reg]) > 1.0e-5f32 {
+                    exprs.push((WRINKLE_REGION_NAMES[reg].clone(), wr[reg]))
+                }
+            }
+        }
+        let dq_copy: Option<FacialDqPalette> = match st.dq_palette {
+            .Some(dp) => {
+                let dqs = Vec.with_capacity<[f32; 8]>(dp.dual_quats.len())
+                for ji in 0u64..dp.dual_quats.len() { dqs.push(dp.dual_quats[ji]) }
+                .Some(FacialDqPalette {
+                    entity_id: dp.entity_id.clone()
+                    dual_quats: move dqs
+                    blend: dp.blend
+                })
+            }
+            .None => .None
+        }
+        out.push(FacialMappedFrame {
+            entity_id: st.entity_id.clone()
+            morph_weights: move morphs
+            expressions: move exprs
+            material_id: st.wrinkle_material_id.clone()
+            material_scalars: move scalars
+            material_vec4s: move vec4s
+            screen_vec4: .Some(wr)
+            dq_palette: move dq_copy
+        })
+    }
+    out
+}

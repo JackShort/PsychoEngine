@@ -1,0 +1,171 @@
+/// Pure-Venom verification tests for `pe-animation`'s `FacialRigBridge` (migrated out of
+/// `packages/pe-stage`, proving O(1) zero-allocation dormancy, 4-region wrinkle weight clamping
+/// & NaN safety, `world.Poses` + `world.ArcadeRuntime` parameter mapping, domain-agnostic
+/// `FacialMappedFrame` emission, and live `SimState` RigLogic sync + detach lifecycle).
+namespace pe_animation
+
+test "FacialRigBridge: strictly O(1) dormant with 0 heap allocations when empty" {
+    let bridge = FacialRigBridge.new()
+    assert bridge.is_empty()
+    assert bridge.rig_count() == 0u64
+    assert bridge.updates == 0u64
+    assert bridge.wrinkle_weights("hero") is .None
+    assert bridge.morph_count("hero") == 0u64
+
+    let poses = world.Poses.new()
+    let rt = world.ArcadeRuntime.empty()
+    let sim_state = SimState { anim: AnimationState.default() }
+
+    let alloc0 = std.perf.heap_allocs()
+    assert bridge.apply_to_poses(mut poses) == 0u64
+    assert !bridge.apply_wrinkles_to_runtime(mut rt)
+    assert !bridge.sync_from_sim(sim_state)
+    let mapped = bridge.map_to_generic_frames()
+    bridge.note_presented()
+    let alloc1 = std.perf.heap_allocs()
+
+    assert alloc1 == alloc0
+    assert mapped.is_empty()
+    assert bridge.updates == 0u64
+}
+
+test "FacialRigBridge: 4-region wrinkle clamping, poses, runtime material params, and generic frame mapping" {
+    let nan = 0.0f32 / 0.0f32
+    let cl = clamp_wrinkle_weights([1.5f32, -2.5f32, nan, 0.42f32])
+    assert cl == [1.0f32, -1.0f32, 0.0f32, 0.42f32]
+
+    let bridge = FacialRigBridge.new()
+    bridge.upsert(FacialRigState {
+        entity_id: "hero"
+        morph_weights: [
+            LiveFacialMorphOutput { node: "head", target: "jawOpen", weight: 0.75f32, mix: 1.0f32 },
+            LiveFacialMorphOutput { node: "head", target: "nearZero", weight: 0.0f32, mix: 1.0f32 },
+        ]
+        wrinkle_weights: [0.82f32, 0.55f32, 0.64f32, 0.20f32]
+        wrinkle_material_id: "hero_skin"
+        dq_palette: .Some(FacialDqPalette {
+            entity_id: "hero"
+            dual_quats: [[0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]]
+            blend: 1.0f32
+        })
+    })
+    assert !bridge.is_empty()
+    assert bridge.rig_count() == 1u64
+    assert bridge.morph_count("hero") == 2u64
+    assert bridge.wrinkle_weights("hero") == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
+
+    // 1. Direct `world.Poses` application populates active morphs + 4 canonical wrinkle region expressions!
+    let poses = world.Poses.new()
+    assert bridge.apply_to_poses(mut poses) == 1u64
+    if poses.get_view("hero") is .Some(hp) && hp.animation is .Some(anim_cow) {
+        let av = anim_cow.view()
+        assert av.morphs.len() == 1u64
+        assert av.morphs[0u64].target == "jawOpen" && std.f32.abs(av.morphs[0u64].weight - 0.75f32) < 1.0e-5f32
+        assert av.expression_weight("wrinkle_forehead") == .Some(0.82f32)
+        assert av.expression_weight("wrinkle_nasolabial") == .Some(0.55f32)
+        assert av.expression_weight("wrinkle_crowsFeet") == .Some(0.64f32)
+        assert av.expression_weight("wrinkle_chin") == .Some(0.20f32)
+    } else {
+        assert false
+    }
+
+    // 2. Direct `world.ArcadeRuntime` application writes `wrinkleWeights` Vec4 + 4 region scalars!
+    let rt = world.ArcadeRuntime.empty()
+    assert bridge.apply_wrinkles_to_runtime(mut rt)
+    if rt.actor_materials.index_of("hero") is .Some(ai) {
+        let slots_v = rt.actor_materials.val(ai).slots.view()
+        if slots_v.index_of("hero_skin") is .Some(si) {
+            let ov = slots_v.val(si)
+            assert ov.params.get_cloned("wrinkleWeights") == .Some(.Vec4([0.82f32, 0.55f32, 0.64f32, 0.20f32]))
+            assert ov.params.get_cloned("wrinkle_forehead") == .Some(.Scalar(0.82f32))
+            assert ov.params.get_cloned("wrinkle_nasolabial") == .Some(.Scalar(0.55f32))
+            assert ov.params.get_cloned("wrinkle_crowsFeet") == .Some(.Scalar(0.64f32))
+            assert ov.params.get_cloned("wrinkle_chin") == .Some(.Scalar(0.20f32))
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // 3. Domain-agnostic `map_to_generic_frames` emits morphs, expressions, material scalars/vec4, screen_vec4 & DQ!
+    let frames = bridge.map_to_generic_frames()
+    assert frames.len() == 1u64
+    assert frames[0u64].entity_id == "hero"
+    assert frames[0u64].material_id == "hero_skin"
+    assert frames[0u64].morph_weights.len() == 1u64
+    assert frames[0u64].expressions.len() == 5u64
+    assert frames[0u64].material_scalars.len() == 4u64
+    assert frames[0u64].material_vec4s.len() == 1u64
+    assert frames[0u64].screen_vec4 == .Some([0.82f32, 0.55f32, 0.64f32, 0.20f32])
+    assert frames[0u64].dq_palette is .Some(_)
+
+    bridge.note_presented()
+    assert bridge.updates == 1u64
+
+    // 4. Clearing restores zero-overhead dormancy!
+    bridge.clear("hero")
+    assert bridge.is_empty()
+    assert bridge.wrinkle_weights("hero") is .None
+}
+
+@derive(Copy)
+priv struct FacialTestNoServices {}
+impl world.PluginServices for FacialTestNoServices {}
+
+test "FacialRigBridge: live SimState RigLogic sync, evaluate, and detach return to 0-alloc dormancy" {
+    let sim = Sim<FacialTestNoServices> {}
+    let scene = world.SceneData.new("face_sync")
+    let e = world.Entity.new("hero", "Hero")
+    e.driver = .Some(world.Driver {})
+    scene.entities.push(move e)
+    let game = world.Game.default("face_sync", "Face Sync")
+    let _ = game.plugin_configs.insert(PLUGIN_ID.clone(), "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}")
+    let p = world.Project.new(move game, move scene)
+    let terrain = world.Terrain.default()
+    let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let poses = world.Poses.new()
+    poses.set("hero", world.ActorPose.new(world.Presentation.default()))
+    let others = FacialTestNoServices {}
+    let .Ok(st) = (try world.WorldPlugin.start(sim, p, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}", 7u32, terrain)) else {
+        assert false; return
+    }
+
+    let bridge = FacialRigBridge.new()
+    // Dormant before attach
+    assert !bridge.sync_from_sim(st)
+    assert bridge.is_empty()
+
+    // Attach RigLogic + set facial controls via WorldPlugin command
+    let tk = world.PluginTick.at(1u32, 7u32, 0.0f32)
+    let .Ok(_) = (try world.WorldPlugin.command(
+        sim, mut st, "attachRigLogic",
+        r##"{"actor":"hero","preset":"metahuman_arkit52","headJoint":0,"lod":0,"wrinkleMaterialId":"hero_skin","controls":{"jawOpen":0.75,"mouthSmileLeft":0.9,"browInnerUp":0.85,"eyeSquintLeft":0.7}}"##,
+        tk, terrain, others, mut phys, mut poses,
+    )) else { assert false; return }
+    assert (try world.WorldPlugin.animation(sim, mut st, tk, terrain, others, mut phys, mut poses)) is .Ok(())
+
+    assert bridge.sync_from_sim(st)
+    assert bridge.rig_count() == 1u64
+    let .Some(wr) = bridge.wrinkle_weights("hero") else { assert false; return }
+    assert wr[0u64] > 0.5f32 && wr[1u64] > 0.3f32
+    let frames = bridge.map_to_generic_frames()
+    assert frames.len() == 1u64 && frames[0u64].material_id == "hero_skin"
+    assert !frames[0u64].morph_weights.is_empty()
+    bridge.note_presented()
+    assert bridge.updates == 1u64
+
+    // Detach RigLogic -> first sync reports transition (`true`) with empty bridge, subsequent syncs are 0-alloc `false`!
+    let tk2 = world.PluginTick.at(2u32, 7u32, 0.0f32)
+    let .Ok(_) = (try world.WorldPlugin.command(
+        sim, mut st, "attachRigLogic",
+        r##"{"actor":"hero","detach":true}"##,
+        tk2, terrain, others, mut phys, mut poses,
+    )) else { assert false; return }
+    assert bridge.sync_from_sim(st)
+    assert bridge.is_empty()
+    let alloc0 = std.perf.heap_allocs()
+    assert !bridge.sync_from_sim(st)
+    let alloc1 = std.perf.heap_allocs()
+    assert alloc1 == alloc0
+}

@@ -1,0 +1,520 @@
+/// Softbody FEM presentation bridge for `pe-deformer` (`caps: []`, zero `std.Unsafe`, zero FFI).
+///
+/// Discovers entities opting into tetrahedral FEM softbody physics (`e.soft_body is .Some(_)`),
+/// binds each visual mesh vertex to its containing rest tetrahedron via barycentric coordinates,
+/// recalculates smooth area-weighted outward exterior normals from live `world.Arcade` deformed
+/// tetrahedral nodes (`softbody_vertices` / `softbody_tets`), and uploads deformed vertex streams
+/// through the engine-owned generic `pe_render.VertexMotion` / `LivingModels.send_motion` seam.
+///
+/// Strictly **O(1) dormant** (zero heap allocations, zero scans, zero GPU uploads) when no
+/// softbody entities exist in the scene.
+namespace pe_deformer
+
+/// Per-visual-vertex tetrahedral barycentric binding to a live `world.SoftBody` cage (`20 B`).
+@derive(Copy)
+priv struct SoftBodyVertBind {
+    tet: u32
+    bary: [f32; 4]
+}
+
+/// Live tetrahedral softbody deformation stream bridging `Arcade.softbody_vertices`/`softbody_tets`
+/// onto `pe_render.LivingModels.send_motion` with smooth recalculated surface normals.
+priv struct SoftBodyStream {
+    entity_id: str
+    motion_index: u64
+    first_vertex: u32
+    vertex_count: u32
+    rest_world: pe_math.Mat4
+    local_positions: Vec<pe_math.Vec3>
+    local_normals: Vec<pe_math.Vec3>
+    cage_bound: bool = false
+    cage_verts: u64 = 0u64
+    cage_tets: u64 = 0u64
+    boundary_tris: Vec<[u32; 3]> = []
+    binds: Vec<SoftBodyVertBind> = []
+    rest_tet_inv: Vec<[pe_math.Vec3; 3]> = []
+    samples: Vec<[f32; 4]> = []
+    pending_upload: bool = false
+    pending_cut: bool = true
+    active: bool = false
+}
+
+/// Host-mounted Softbody FEM presentation bridge owned by linked players behind `// #if pe-deformer`.
+/// Strictly O(1) dormant (0 heap allocations, 0 GPU uploads) when `streams.is_empty()`.
+pub struct SoftBodyBridge {
+    streams: Vec<SoftBodyStream> = []
+    epoch: u32 = 0u32
+    pub updates: u64 = 0u64
+}
+
+pub fn SoftBodyBridge.new() -> SoftBodyBridge {
+    SoftBodyBridge {}
+}
+
+pub fn SoftBodyBridge.is_empty(b: view SoftBodyBridge) -> bool {
+    b.streams.is_empty()
+}
+
+pub fn SoftBodyBridge.stream_count(b: view SoftBodyBridge) -> u64 {
+    b.streams.len()
+}
+
+pub fn SoftBodyBridge.active_count(b: view SoftBodyBridge) -> u64 {
+    let n = 0u64
+    for i in 0u64..b.streams.len() {
+        if b.streams[i].active { n += 1u64 }
+    }
+    n
+}
+
+pub fn SoftBodyBridge.clear(mut b: SoftBodyBridge) {
+    b.streams.clear()
+    b.epoch = 0u32
+}
+
+pub fn SoftBodyBridge.stream_samples(b: view SoftBodyBridge, index: u64) -> Option<[[f32; 4]]> from { b } {
+    if index >= b.streams.len() { return .None }
+    .Some(b.streams[index].samples.view_of())
+}
+
+pub fn SoftBodyBridge.stream_boundary_tri_count(b: view SoftBodyBridge, index: u64) -> u64 {
+    if index >= b.streams.len() { return 0u64 }
+    b.streams[index].boundary_tris.len()
+}
+
+priv fn sb_decode_normal(n: [i8; 4]) -> pe_math.Vec3 {
+    let v = pe_math.Vec3.new(
+        n[0u64].to_f32() / 127.0f32,
+        n[1u64].to_f32() / 127.0f32,
+        n[2u64].to_f32() / 127.0f32,
+    )
+    let l2 = v.length_squared()
+    if l2 > 1.0e-8f32 { v.scale(1.0f32 / std.f32.sqrt(l2)) } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn sb_mat3_inv(c0: pe_math.Vec3, c1: pe_math.Vec3, c2: pe_math.Vec3) -> Option<[pe_math.Vec3; 3]> {
+    let r0 = c1.cross(c2)
+    let r1 = c2.cross(c0)
+    let r2 = c0.cross(c1)
+    let det = c0.dot(r0)
+    if std.f32.abs(det) < 1.0e-10f32 { return .None }
+    let inv_det = 1.0f32 / det
+    // Columns of inverse = rows of adjugate * inv_det
+    .Some([
+        pe_math.Vec3.new(r0.x * inv_det, r1.x * inv_det, r2.x * inv_det),
+        pe_math.Vec3.new(r0.y * inv_det, r1.y * inv_det, r2.y * inv_det),
+        pe_math.Vec3.new(r0.z * inv_det, r1.z * inv_det, r2.z * inv_det),
+    ])
+}
+
+priv fn sb_mat3_mul_vec(cols: [pe_math.Vec3; 3], v: pe_math.Vec3) -> pe_math.Vec3 {
+    cols[0u64].scale(v.x).add(cols[1u64].scale(v.y)).add(cols[2u64].scale(v.z))
+}
+
+/// Extracts outward-oriented exterior boundary faces of a tetrahedral mesh (faces shared by
+/// exactly 1 tetrahedron, oriented so `(b - a) x (c - a)` points away from the opposite 4th vertex `d`).
+pub fn extract_tet_boundary_tris(verts: [[f32; 3]], tets: [[u32; 4]]) -> Vec<[u32; 3]> {
+    let face_map = std.Map.new<str, u32>()
+    let face_list = Vec.with_capacity<([u32; 3], u32, str)>(tets.len() * 4u64)
+    let combos: [[u64; 4]; 4] = [
+        [0u64, 1u64, 2u64, 3u64],
+        [0u64, 1u64, 3u64, 2u64],
+        [0u64, 2u64, 3u64, 1u64],
+        [1u64, 2u64, 3u64, 0u64],
+    ]
+    for ti in 0u64..tets.len() {
+        let tet = tets[ti]
+        for ci in 0u64..4u64 {
+            let a = tet[combos[ci][0u64]]
+            let b = tet[combos[ci][1u64]]
+            let c = tet[combos[ci][2u64]]
+            let d = tet[combos[ci][3u64]]
+            let s0 = a; let s1 = b; let s2 = c
+            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
+            if s1 > s2 { let t = s1; s1 = s2; s2 = t }
+            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
+            let key = "${s0}:${s1}:${s2}"
+            let prev = face_map.lookup(key) ?? 0u32
+            let _ = face_map.insert(key.clone(), prev + 1u32)
+            face_list.push(([a, b, c], d, move key))
+        }
+    }
+    let out = Vec.new<[u32; 3]>()
+    for fi in 0u64..face_list.len() {
+        let cnt = face_map.lookup(face_list[fi].2) ?? 0u32
+        if cnt != 1u32 { continue }
+        let tri = face_list[fi].0
+        let opp = face_list[fi].1
+        let ia = tri[0u64].to_u64()
+        let ib = tri[1u64].to_u64()
+        let ic = tri[2u64].to_u64()
+        let id = opp.to_u64()
+        if ia >= verts.len() || ib >= verts.len() || ic >= verts.len() || id >= verts.len() { continue }
+        let pa = pe_math.Vec3.from_array(verts[ia])
+        let pb = pe_math.Vec3.from_array(verts[ib])
+        let pc = pe_math.Vec3.from_array(verts[ic])
+        let pd = pe_math.Vec3.from_array(verts[id])
+        let n = pb.sub(pa).cross(pc.sub(pa))
+        if n.dot(pd.sub(pa)) > 0.0f32 {
+            out.push([tri[0u64], tri[2u64], tri[1u64]])
+        } else {
+            out.push(tri)
+        }
+    }
+    out
+}
+
+priv fn SoftBodyStream.bind_cage(
+    mut sb: SoftBodyStream,
+    verts: [[f32; 3]],
+    tets: [[u32; 4]],
+    rest_root: pe_math.Mat4,
+) {
+    sb.boundary_tris = extract_tet_boundary_tris(verts, tets)
+    sb.rest_tet_inv.clear()
+    let valid_inv = Vec.with_capacity<bool>(tets.len())
+    let centers = Vec.with_capacity<pe_math.Vec3>(tets.len())
+    for ti in 0u64..tets.len() {
+        let t = tets[ti]
+        let i0 = t[0u64].to_u64()
+        let i1 = t[1u64].to_u64()
+        let i2 = t[2u64].to_u64()
+        let i3 = t[3u64].to_u64()
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() || i3 >= verts.len() {
+            sb.rest_tet_inv.push([pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()])
+            valid_inv.push(false)
+            centers.push(pe_math.Vec3.zero())
+            continue
+        }
+        let p0 = pe_math.Vec3.from_array(verts[i0])
+        let p1 = pe_math.Vec3.from_array(verts[i1])
+        let p2 = pe_math.Vec3.from_array(verts[i2])
+        let p3 = pe_math.Vec3.from_array(verts[i3])
+        centers.push(p0.add(p1).add(p2).add(p3).scale(0.25f32))
+        match sb_mat3_inv(p1.sub(p0), p2.sub(p0), p3.sub(p0)) {
+            .Some(inv) => { sb.rest_tet_inv.push(inv); valid_inv.push(true) }
+            .None => {
+                sb.rest_tet_inv.push([pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()])
+                valid_inv.push(false)
+            }
+        }
+    }
+    sb.binds.clear()
+    for vi in 0u64..sb.local_positions.len() {
+        let wp = rest_root.transform_point3(sb.local_positions[vi])
+        let best_tet = 0u32
+        let best_bary: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let best_score = 1.0e30f32
+        for ti in 0u64..tets.len() {
+            if !valid_inv[ti] { continue }
+            let i0 = tets[ti][0u64].to_u64()
+            let p0 = pe_math.Vec3.from_array(verts[i0])
+            let uvw = sb_mat3_mul_vec(sb.rest_tet_inv[ti], wp.sub(p0))
+            let w0 = 1.0f32 - uvw.x - uvw.y - uvw.z
+            let min_w = pe_math.f32_min(pe_math.f32_min(w0, uvw.x), pe_math.f32_min(uvw.y, uvw.z))
+            let outside = pe_math.f32_max(-min_w, 0.0f32)
+            let dist = wp.distance_squared(centers[ti])
+            let score = outside * 100.0f32 + dist * 1.0e-3f32
+            if score < best_score {
+                best_score = score
+                best_tet = ti.to_u32()
+                best_bary = [w0, uvw.x, uvw.y, uvw.z]
+                if outside == 0.0f32 { break }
+            }
+        }
+        // Clamp extreme extrapolation for vertices slightly outside the tet cage so deformation stays stable.
+        let sum = 0.0f32
+        for k in 0u64..4u64 {
+            best_bary[k] = pe_math.f32_clamp(best_bary[k], -0.25f32, 1.25f32)
+            sum += best_bary[k]
+        }
+        if std.f32.abs(sum) > 1.0e-5f32 {
+            let inv_s = 1.0f32 / sum
+            for k in 0u64..4u64 { best_bary[k] *= inv_s }
+        } else {
+            best_bary = [0.25f32, 0.25f32, 0.25f32, 0.25f32]
+        }
+        sb.binds.push(SoftBodyVertBind { tet: best_tet, bary: best_bary })
+    }
+    sb.cage_verts = verts.len()
+    sb.cage_tets = tets.len()
+    sb.cage_bound = true
+}
+
+priv fn SoftBodyStream.evaluate(
+    mut sb: SoftBodyStream,
+    verts: [[f32; 3]],
+    tets: [[u32; 4]],
+    cur_root: pe_math.Mat4,
+    cut: bool,
+) {
+    if verts.is_empty() || tets.is_empty() || sb.local_positions.is_empty() {
+        sb.active = false
+        return
+    }
+    if !sb.cage_bound || sb.cage_verts != verts.len() || sb.cage_tets != tets.len() {
+        sb.bind_cage(verts, tets, cur_root)
+    }
+    // 1. Recompute smooth area-weighted vertex normals across the deformed tetrahedral exterior surface.
+    let node_normals = Vec.filled<pe_math.Vec3>(verts.len(), pe_math.Vec3.zero())
+    for ti in 0u64..sb.boundary_tris.len() {
+        let tri = sb.boundary_tris[ti]
+        let i0 = tri[0u64].to_u64()
+        let i1 = tri[1u64].to_u64()
+        let i2 = tri[2u64].to_u64()
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() { continue }
+        let p0 = pe_math.Vec3.from_array(verts[i0])
+        let p1 = pe_math.Vec3.from_array(verts[i1])
+        let p2 = pe_math.Vec3.from_array(verts[i2])
+        let fn_area = p1.sub(p0).cross(p2.sub(p0))
+        node_normals[i0] = node_normals[i0].add(fn_area)
+        node_normals[i1] = node_normals[i1].add(fn_area)
+        node_normals[i2] = node_normals[i2].add(fn_area)
+    }
+    for ni in 0u64..node_normals.len() {
+        let l2 = node_normals[ni].length_squared()
+        if l2 > 1.0e-10f32 {
+            node_normals[ni] = node_normals[ni].scale(1.0f32 / std.f32.sqrt(l2))
+        }
+    }
+
+    // 2. Pack per-vertex world displacement `[dx, dy, dz, 1.0]` + smooth world normal `[nx, ny, nz, nw]`.
+    sb.samples.clear()
+    for vi in 0u64..sb.binds.len() {
+        let b = sb.binds[vi]
+        let ti = b.tet.to_u64()
+        if ti >= tets.len() {
+            sb.samples.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            sb.samples.push([0.0f32, 1.0f32, 0.0f32, 1.0f32])
+            continue
+        }
+        let tet = tets[ti]
+        let i0 = tet[0u64].to_u64()
+        let i1 = tet[1u64].to_u64()
+        let i2 = tet[2u64].to_u64()
+        let i3 = tet[3u64].to_u64()
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() || i3 >= verts.len() {
+            sb.samples.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            sb.samples.push([0.0f32, 1.0f32, 0.0f32, 1.0f32])
+            continue
+        }
+        let p0 = pe_math.Vec3.from_array(verts[i0])
+        let p1 = pe_math.Vec3.from_array(verts[i1])
+        let p2 = pe_math.Vec3.from_array(verts[i2])
+        let p3 = pe_math.Vec3.from_array(verts[i3])
+        let p_now = p0.scale(b.bary[0u64])
+            .add(p1.scale(b.bary[1u64]))
+            .add(p2.scale(b.bary[2u64]))
+            .add(p3.scale(b.bary[3u64]))
+        let p_rest = cur_root.transform_point3(sb.local_positions[vi])
+        let offset = p_now.sub(p_rest)
+
+        let smooth_n = node_normals[i0].scale(b.bary[0u64])
+            .add(node_normals[i1].scale(b.bary[1u64]))
+            .add(node_normals[i2].scale(b.bary[2u64]))
+            .add(node_normals[i3].scale(b.bary[3u64]))
+        let n_out = if smooth_n.length_squared() > 1.0e-8f32 {
+            smooth_n.normalize_or_zero()
+        } else {
+            // Fallback for interior vertices: deform local normal by tet deformation gradient.
+            let e0 = p1.sub(p0); let e1 = p2.sub(p0); let e2 = p3.sub(p0)
+            let inv = sb.rest_tet_inv[ti]
+            let n_loc = sb.local_normals[vi]
+            let u = sb_mat3_mul_vec(inv, n_loc)
+            let deformed_n = e0.scale(u.x).add(e1.scale(u.y)).add(e2.scale(u.z))
+            if deformed_n.length_squared() > 1.0e-8f32 { deformed_n.normalize_or_zero() } else { pe_math.Vec3.unit_y() }
+        }
+        let nw = if n_out.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
+        sb.samples.push([offset.x, offset.y, offset.z, 1.0f32])
+        sb.samples.push([n_out.x, n_out.y, n_out.z, nw])
+    }
+    sb.active = true
+    sb.pending_upload = true
+    sb.pending_cut = cut
+}
+
+/// Discovers softbody entities (`e.soft_body is .Some(_)`) against the unpacked `VisualStream`
+/// before GPU packing, appending generic `pe_render.VertexMotion` bindings into `bindings`.
+/// Strictly **0 heap allocations** when no entity in `p.scene.entities` has a softbody!
+pub fn SoftBodyBridge.discover_into(
+    mut b: SoftBodyBridge,
+    p: world.Project,
+    cast: pe_render.SceneCast,
+    cat: art.Catalogue,
+    stream: art.VisualStream,
+    budget: u64,
+    mut bindings: Vec<pe_render.VertexMotion>,
+) -> u64 {
+    b.streams.clear()
+    if cat.models.is_empty() || cast.actors.is_empty() { return 0u64 }
+
+    // Zero-allocation dormancy pre-check: avoid allocating any map when 0 softbodies exist!
+    let has_any = for ei in 0u64..p.scene.entities.len() {
+        let e: view world.Entity = p.scene.entities[ei]
+        if !(e.soft_body is .None) { break true }
+    } else {
+        false
+    }
+    if !has_any { return 0u64 }
+
+    let sb_ids = std.Map.new<str, bool>()
+    for ei in 0u64..p.scene.entities.len() {
+        let e: view world.Entity = p.scene.entities[ei]
+        if !(e.soft_body is .None) {
+            let _ = sb_ids.insert(e.id.clone(), true)
+        }
+    }
+
+    let used_bytes = pe_render.motion_bytes(bindings.view_of())
+    let clusters = std.Map.new<(u64, u64), bool>()
+    let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
+    for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
+    for bi in 0u64..bindings.len() {
+        let k = bindings[bi]
+        let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
+    }
+
+    let added = 0u64
+    for actor in 0u64..cast.actors.len() {
+        let entity_id = cast.shown[actor].id
+        if !(sb_ids.lookup(entity_id) ?? false) { continue }
+        let root: view pe_render.SceneActor = cast.actors[actor]
+        for part in 0u64..root.parts.len() {
+            let shown: view pe_render.ActorPart = root.parts[part]
+            if shown.held { continue }
+            let slot = shown.model.to_u64()
+            if slot >= cat.models.len() { continue }
+            let model: view art.Model = cat.models[slot]
+            let rest_world = root.fallback.mul_mat4(shown.local)
+            for piece in 0u64..model.pieces.len() {
+                let pc: view art.Piece = model.pieces[piece]
+                if clusters.lookup((slot, piece)) is .Some(_) { continue }
+                if bound_pieces.lookup((actor, part, piece)) is .Some(_) { continue }
+                let at = pc.first.to_u64()
+                let end = at + pc.count.to_u64()
+                if pc.count == 0u32 || end > stream.indices.len() { continue }
+                let min_v = 0xffff_ffffu32
+                let max_v = 0u32
+                for ii in at..end {
+                    let v = stream.indices[ii]
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                if min_v > max_v || max_v.to_u64() >= stream.vertices.len() { continue }
+                let vcount = max_v - min_v + 1u32
+                let need = 32u64 + vcount.to_u64() * 64u64
+                if used_bytes + need > budget { continue }
+
+                let lpos = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
+                let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
+                let max_r = 1.0f32
+                for vi in min_v..=max_v {
+                    let mv = stream.vertices[vi.to_u64()]
+                    let vp = pe_math.Vec3.from_array(mv.pos)
+                    let r = vp.length()
+                    if r > max_r { max_r = r }
+                    lpos.push(vp)
+                    lnrm.push(sb_decode_normal(mv.normal))
+                }
+                let m_idx = bindings.len()
+                bindings.push(pe_render.VertexMotion {
+                    actor, part, piece, first: min_v, count: vcount, travel: max_r * 4.0f32
+                })
+                used_bytes += need
+                let _ = bound_pieces.insert((actor, part, piece), true)
+                b.streams.push(SoftBodyStream {
+                    entity_id: entity_id.clone()
+                    motion_index: m_idx
+                    first_vertex: min_v
+                    vertex_count: vcount
+                    rest_world
+                    local_positions: move lpos
+                    local_normals: move lnrm
+                })
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Evaluates live `Arcade.softbody_vertices`/`softbody_tets` into per-stream CPU displacement + smooth
+/// normal banks ready for `flush_gpu`. Strictly O(1) instant return when dormant!
+pub fn SoftBodyBridge.sample_living(
+    mut b: SoftBodyBridge,
+    living: view pe_render.LivingModels,
+    a: world.Arcade,
+    cut: bool,
+) {
+    if b.streams.is_empty() { return }
+    if b.epoch == 0xffff_ffffu32 { b.epoch = 1u32 } else { b.epoch += 1u32 }
+    for i in 0u64..b.streams.len() {
+        let eid = b.streams[i].entity_id
+        if a.softbody_vertices(eid) is .Some(verts) && a.softbody_tets(eid) is .Some(tets) {
+            let root = living.motion_root(b.streams[i].motion_index) ?? b.streams[i].rest_world
+            b.streams[i].evaluate(verts.view_of(), tets.view_of(), root, cut)
+        } else {
+            b.streams[i].active = false
+            b.streams[i].pending_upload = false
+        }
+    }
+}
+
+/// Evaluates live softbody streams against `painter`'s active `LivingModels`. O(1) no-op when dormant!
+pub fn SoftBodyBridge.sample_stage(
+    mut b: SoftBodyBridge,
+    painter: view pe_render.Painter,
+    a: world.Arcade,
+    cut: bool,
+) {
+    if b.streams.is_empty() { return }
+    if painter.scene.is_empty() || painter.scene[0u64].living.is_empty() { return }
+    b.sample_living(painter.scene[0u64].living[0u64], a, cut)
+}
+
+/// Directly evaluates stream `index` against explicit `(verts, tets, cur_root)` tetrahedral nodes.
+pub fn SoftBodyBridge.evaluate_stream_direct(
+    mut b: SoftBodyBridge,
+    index: u64,
+    verts: [[f32; 3]],
+    tets: [[u32; 4]],
+    cur_root: pe_math.Mat4,
+    cut: bool,
+) -> bool {
+    if index >= b.streams.len() { return false }
+    if b.epoch == 0xffff_ffffu32 { b.epoch = 1u32 } else { b.epoch += 1u32 }
+    b.streams[index].evaluate(verts, tets, cur_root, cut)
+    b.streams[index].active
+}
+
+/// Flushes staged softbody deformed vertex streams into `LivingModels.send_motion` (`VertexMotion` GPU buffer).
+/// Strictly O(1) instant return `true` when dormant!
+pub fn SoftBodyBridge.flush_gpu(
+    mut b: SoftBodyBridge,
+    mut living: pe_render.LivingModels,
+    mut k: pe_render.Keeper,
+) -> bool {
+    if b.streams.is_empty() { return true }
+    let ok = true
+    for i in 0u64..b.streams.len() {
+        if b.streams[i].pending_upload && !b.streams[i].samples.is_empty() {
+            let res = living.send_motion(
+                mut k,
+                b.streams[i].motion_index,
+                b.epoch,
+                b.streams[i].first_vertex,
+                b.streams[i].samples.view_of(),
+                b.streams[i].pending_cut,
+            )
+            b.streams[i].pending_upload = false
+            if res is .Ok(_) {
+                b.updates += 1u64
+            } else {
+                ok = false
+            }
+        } else if !b.streams[i].active {
+            living.retire_motion(b.streams[i].motion_index)
+        }
+    }
+    ok
+}

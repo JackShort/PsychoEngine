@@ -1,10 +1,14 @@
 namespace pe_player_desktop
 
-/// Host-mounted surface deformation adapter for `pe_stage.RunningScene` (cloth & hair strands).
+/// Host-mounted surface deformation adapter for `pe_stage.RunningScene` (cloth, softbodies, ML deformer).
 struct DesktopStageSurface {
     // #if pe-cloth
     cloth: pe_cloth.LiveClothHost = pe_cloth.LiveClothHost.new()
     // #endif pe-cloth
+    // #if pe-deformer
+    softbodies: pe_deformer.SoftBodyBridge = pe_deformer.SoftBodyBridge.new()
+    ml_deformer: pe_deformer.MlDeformerBridge = pe_deformer.MlDeformerBridge.new()
+    // #endif pe-deformer
 }
 
 impl pe_stage.StageSurfaceHost for DesktopStageSurface {
@@ -14,9 +18,15 @@ impl pe_stage.StageSurfaceHost for DesktopStageSurface {
     ) -> Result<(), str> {
         // #if pe-cloth
         if !s.cloth.is_empty() {
-            return s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)
+            s.cloth.present_stage(mut painter, mut k, a, picture, ctx.tick, ctx.cut, ctx.alpha, ctx.advance, ctx.begin)?
         }
         // #endif pe-cloth
+        // #if pe-deformer
+        if !ctx.advance {
+            if !s.softbodies.is_empty() { s.softbodies.sample_stage(painter, a, ctx.cut) }
+            if !s.ml_deformer.is_empty() { s.ml_deformer.sample_stage(painter, a, ctx.cut) }
+        }
+        // #endif pe-deformer
         let _ = s; let _ = painter; let _ = k; let _ = a; let _ = picture; let _ = ctx
         .Ok(())
     }
@@ -32,11 +42,16 @@ impl pe_stage.StageSurfaceHost for DesktopStageSurface {
     fn encode_surface_deform(
         mut s: DesktopStageSurface, mut living: pe_render.LivingModels, mut k: pe_render.Keeper, projected: bool,
     ) -> bool {
+        let ok = true
         // #if pe-cloth
-        if !s.cloth.is_empty() { return s.cloth.encode_gpu(mut living, mut k, projected) }
+        if !s.cloth.is_empty() && !s.cloth.encode_gpu(mut living, mut k, projected) { ok = false }
         // #endif pe-cloth
+        // #if pe-deformer
+        if !s.softbodies.is_empty() && !s.softbodies.flush_gpu(mut living, mut k) { ok = false }
+        if !s.ml_deformer.is_empty() && !s.ml_deformer.flush_gpu(mut living, mut k) { ok = false }
+        // #endif pe-deformer
         let _ = s; let _ = living; let _ = k; let _ = projected
-        true
+        ok
     }
 }
 
@@ -74,6 +89,9 @@ struct DesktopEffects {
     // #if pe-deformer
     deformer: pe_deformer.DeformerHost = pe_deformer.DeformerHost.new()
     // #endif pe-deformer
+    // #if pe-animation
+    facial: pe_animation.FacialRigBridge = pe_animation.FacialRigBridge.new()
+    // #endif pe-animation
     surface: DesktopStageSurface = DesktopStageSurface {}
 }
 
@@ -176,7 +194,12 @@ fn DesktopEffects.retire_all(mut e: DesktopEffects, mut d: pe_gpu_abi.GpuDevice)
     // #endif pe-vfx
     // #if pe-deformer
     e.deformer.retire_all(mut d)
+    e.surface.softbodies.clear()
+    e.surface.ml_deformer.clear()
     // #endif pe-deformer
+    // #if pe-animation
+    e.facial.clear()
+    // #endif pe-animation
     // #if pe-cloth
     e.surface.cloth.clear()
     // #endif pe-cloth
@@ -458,6 +481,9 @@ fn DesktopEffects.prepare_deformers(
             }
         }
     }
+    if !e.deformer.is_dormant() && e.surface.ml_deformer.has_staged_deltas() {
+        let _ = e.surface.ml_deformer.forward_to_gpu_deformer(mut e.deformer, mut k.dev)?
+    }
     let cut = stage.dq_cut_pending()
     let active = e.deformer.prepare_frame(mut k, mut stage.painter.scene[0u64].living[0u64], cut)?
     if active > 0u64 {
@@ -525,11 +551,18 @@ fn DesktopEffects.draw_stage(
     // #endif pe-atmosphere
     // #if pe-deformer
     e.prepare_deformers(mut k, mut stage)?
+    if !e.surface.softbodies.is_empty() || !e.surface.ml_deformer.is_empty() { e.active = true }
     // #endif pe-deformer
     // #if pe-cloth
     if !e.surface.cloth.is_empty() { e.active = true }
     // #endif pe-cloth
-    if !e.active { return stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced) }
+    if !e.active {
+        let sent_fast = stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced)?
+        // #if pe-animation
+        e.facial.note_presented()
+        // #endif pe-animation
+        return .Ok(sent_fast)
+    }
     // #if pe-deformer
     let def_host = std.mem.replace(mut e.deformer, pe_deformer.DeformerHost.new())
     defer { e.deformer = move def_host }
@@ -552,6 +585,9 @@ fn DesktopEffects.draw_stage(
     // #if pe-cloth
     desktop_sync_cloth_report(surf.cloth, mut stage)
     // #endif pe-cloth
+    // #if pe-animation
+    e.facial.note_presented()
+    // #endif pe-animation
     e.check()?
     .Ok(sent)
 }

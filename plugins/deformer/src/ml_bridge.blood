@@ -1,0 +1,458 @@
+/// Neural ML Deformer presentation bridge for `pe-deformer` (`caps: []`, zero `std.Unsafe`, zero FFI).
+///
+/// Discovers entities/assets opting into ML Deformer corrective deltas (pre-indexing `project.assets`
+/// ONCE in `O(M_assets)` — never parsing `asset.settings` JSON inside an entity loop!), transforms
+/// local-space deltas & normals into live actor world space (exact cofactor normal transform), and
+/// uploads into the engine-owned `pe_render.VertexMotion` / `LivingModels.send_motion` seam OR
+/// forwards directly into `DeformerHost`'s Phase A/B3 Stage-2B `SKIN_REPLACED` GPU bank for actors
+/// opted into GPU Dual-Quaternion skinning (zero double-skinning!).
+///
+/// Strictly **O(1) dormant** (zero heap allocations, zero scans, zero GPU uploads) when unused.
+namespace pe_deformer
+
+/// Live per-actor Neural ML Deformer corrective per-vertex deltas (`[dx, dy, dz]`)
+/// forwarded into `MlDeformerBridge` from simulation (e.g. `pe_animation`).
+pub struct MlDeformerDeltaInput {
+    pub entity_id: str
+    pub deltas: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]> = []
+    pub strength: f32 = 1.0f32
+    pub piece: u64 = 0u64
+}
+
+/// Discovered `VertexMotion` stream bound to an actor opting into Neural ML Deformer corrective deltas.
+priv struct MlDeformerStream {
+    entity_id: str
+    piece: u64
+    motion_index: u64
+    first_vertex: u32
+    vertex_count: u32
+    rest_world: pe_math.Mat4
+    local_normals: Vec<pe_math.Vec3>
+    samples: Vec<[f32; 4]> = []
+    pending_upload: bool = false
+    pending_cut: bool = true
+    active: bool = false
+    gpu_deformer_handled: bool = false
+}
+
+/// Host-mounted Neural ML Deformer presentation bridge owned by linked players behind `// #if pe-deformer`.
+/// Strictly O(1) dormant (0 heap allocations, 0 GPU uploads) when empty.
+pub struct MlDeformerBridge {
+    streams: Vec<MlDeformerStream> = []
+    staged_deltas: Vec<MlDeformerDeltaInput> = []
+    epoch: u32 = 0u32
+    pub updates: u64 = 0u64
+}
+
+pub fn MlDeformerBridge.new() -> MlDeformerBridge {
+    MlDeformerBridge {}
+}
+
+pub fn MlDeformerBridge.is_empty(b: view MlDeformerBridge) -> bool {
+    b.streams.is_empty()
+}
+
+pub fn MlDeformerBridge.stream_count(b: view MlDeformerBridge) -> u64 {
+    b.streams.len()
+}
+
+pub fn MlDeformerBridge.has_staged_deltas(b: view MlDeformerBridge) -> bool {
+    !b.staged_deltas.is_empty()
+}
+
+pub fn MlDeformerBridge.active_count(b: view MlDeformerBridge) -> u64 {
+    let n = 0u64
+    for i in 0u64..b.streams.len() {
+        if b.streams[i].active { n += 1u64 }
+    }
+    n
+}
+
+pub fn MlDeformerBridge.clear(mut b: MlDeformerBridge) {
+    b.streams.clear()
+    b.staged_deltas.clear()
+    b.epoch = 0u32
+}
+
+pub fn MlDeformerBridge.stream_samples(b: view MlDeformerBridge, index: u64) -> Option<[[f32; 4]]> from { b } {
+    if index >= b.streams.len() { return .None }
+    .Some(b.streams[index].samples.view_of())
+}
+
+priv fn ml_visual_first_asset(v: world.VisualSpec) -> Option<str> {
+    if v.asset is .Some(id) { return .Some(id.clone()) }
+    for child in v.parts {
+        if ml_visual_first_asset(child) is .Some(id) { return .Some(move id) }
+    }
+    .None
+}
+
+priv fn ml_decode_normal(n: [i8; 4]) -> pe_math.Vec3 {
+    let v = pe_math.Vec3.new(
+        n[0u64].to_f32() / 127.0f32,
+        n[1u64].to_f32() / 127.0f32,
+        n[2u64].to_f32() / 127.0f32,
+    )
+    let l2 = v.length_squared()
+    if l2 > 1.0e-8f32 { v.scale(1.0f32 / std.f32.sqrt(l2)) } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn ml_value_enabled(v: view std.json.Value) -> bool {
+    if v.as_bool() is .Some(flag) { return flag }
+    if v.is_object() {
+        if v.get_view("enabled") is .Some(ev) && ev.as_bool() == .Some(false) { return false }
+        return true
+    }
+    false
+}
+
+priv fn ml_raw_enabled(raw: str) -> bool {
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => ml_value_enabled(v)
+        .Err(_) => false
+    }
+}
+
+/// Transforms a local-space normal into world space using the signed cofactor matrix of `world_mat`,
+/// handling non-uniform scale and mirrored transforms accurately.
+pub fn ml_bridge_transform_normal(world_mat: pe_math.Mat4, local_n: pe_math.Vec3) -> pe_math.Vec3 {
+    let c0 = world_mat.x_axis.truncate()
+    let c1 = world_mat.y_axis.truncate()
+    let c2 = world_mat.z_axis.truncate()
+    let n0 = c1.cross(c2)
+    let n1 = c2.cross(c0)
+    let n2 = c0.cross(c1)
+    let det = c0.dot(n0)
+    if std.f32.abs(det) < 1.0e-10f32 {
+        return world_mat.transform_vector3(local_n).normalize_or_zero()
+    }
+    let sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let wn = n0.scale(local_n.x * sign).add(n1.scale(local_n.y * sign)).add(n2.scale(local_n.z * sign))
+    wn.normalize_or_zero()
+}
+
+/// Discovers ML Deformer opt-in entities against the unpacked `VisualStream` before GPU packing,
+/// appending generic `pe_render.VertexMotion` bindings into `bindings`.
+///
+/// Pre-indexes `p.assets` ONCE in `O(M_assets)` — NEVER parses `asset.settings` JSON inside the
+/// entity loop — and performs **0 heap allocations** on dormant crowds with no ML Deformer opt-ins!
+pub fn MlDeformerBridge.discover_into(
+    mut b: MlDeformerBridge,
+    p: world.Project,
+    cast: pe_render.SceneCast,
+    cat: art.Catalogue,
+    stream: art.VisualStream,
+    budget: u64,
+    mut bindings: Vec<pe_render.VertexMotion>,
+) -> u64 {
+    b.streams.clear()
+    if cat.models.is_empty() || cast.actors.is_empty() { return 0u64 }
+
+    // 1. Pre-index opt-in assets once in O(M_assets); only allocate the map when a hint hits!
+    let has_asset_hint = for ai in 0u64..p.assets.len() {
+        if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
+            if asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer") {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let ml_assets = std.Map.new<str, bool>()
+    if has_asset_hint {
+        for ai in 0u64..p.assets.len() {
+            let .Some(aid) = p.assets.key_at(ai) else { continue }
+            if p.assets.val_at_view(ai) is .Some(asset) && !asset.settings.is_empty() {
+                if asset.settings.contains("mlDeformer") || asset.settings.contains("ml_deformer") {
+                    if (try std.json.Value.parse(asset.settings)) is .Ok(v) {
+                        let enabled = false
+                        for key in ["mlDeformer", "ml_deformer"] {
+                            if v.get_view(key) is .Some(sub) && ml_value_enabled(sub) { enabled = true }
+                        }
+                        if enabled { let _ = ml_assets.insert(aid.to_owned(), true) }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collect opted-in entity IDs in O(N_entities) without ever touching asset.settings JSON.
+    let ml_ids = std.Map.new<str, bool>()
+    for ei in 0u64..p.scene.entities.len() {
+        let e: view world.Entity = p.scene.entities[ei]
+        let has_ml = false
+        if !e.custom_json.is_empty() {
+            for key in ["mlDeformer", "ml_deformer", "character-animation.MlDeformer", "character-animation.mlDeformer", "MlDeformer"] {
+                if e.custom_json.get_view(key) is .Some(raw) {
+                    if ml_raw_enabled(raw) { has_ml = true; break }
+                }
+            }
+        }
+        if !has_ml && !e.plugin_data.is_empty() {
+            for key in ["mlDeformer", "ml_deformer", "character-animation.MlDeformer", "character-animation.mlDeformer", "MlDeformer"] {
+                if e.plugin_data.get_view(key) is .Some(raw) {
+                    if ml_raw_enabled(raw) { has_ml = true; break }
+                }
+            }
+        }
+        if !has_ml && !ml_assets.is_empty() && e.visual is .Some(vis) {
+            if ml_visual_first_asset(vis) is .Some(aid) {
+                if (ml_assets.lookup(aid) ?? false) { has_ml = true }
+            }
+        }
+        if has_ml {
+            let _ = ml_ids.insert(e.id.clone(), true)
+        }
+    }
+    if ml_ids.is_empty() { return 0u64 }
+
+    let used_bytes = pe_render.motion_bytes(bindings.view_of())
+    let clusters = std.Map.new<(u64, u64), bool>()
+    let bound_pieces = std.Map.new<(u64, u64, u64), bool>()
+    for group in cat.groups { let _ = clusters.insert((group.slot.to_u64(), group.piece.to_u64()), true) }
+    for bi in 0u64..bindings.len() {
+        let k = bindings[bi]
+        let _ = bound_pieces.insert((k.actor, k.part, k.piece), true)
+    }
+
+    let added = 0u64
+    for actor in 0u64..cast.actors.len() {
+        let entity_id = cast.shown[actor].id
+        if !(ml_ids.lookup(entity_id) ?? false) { continue }
+        let root: view pe_render.SceneActor = cast.actors[actor]
+        for part in 0u64..root.parts.len() {
+            let shown: view pe_render.ActorPart = root.parts[part]
+            if shown.held { continue }
+            let slot = shown.model.to_u64()
+            if slot >= cat.models.len() { continue }
+            let model: view art.Model = cat.models[slot]
+            let rest_world = root.fallback.mul_mat4(shown.local)
+            for piece in 0u64..model.pieces.len() {
+                let pc: view art.Piece = model.pieces[piece]
+                if clusters.lookup((slot, piece)) is .Some(_) { continue }
+                if bound_pieces.lookup((actor, part, piece)) is .Some(_) { continue }
+                let at = pc.first.to_u64()
+                let end = at + pc.count.to_u64()
+                if pc.count == 0u32 || end > stream.indices.len() { continue }
+                let min_v = 0xffff_ffffu32
+                let max_v = 0u32
+                for ii in at..end {
+                    let v = stream.indices[ii]
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                if min_v > max_v || max_v.to_u64() >= stream.vertices.len() { continue }
+                let vcount = max_v - min_v + 1u32
+                let need = 32u64 + vcount.to_u64() * 64u64
+                if used_bytes + need > budget { continue }
+
+                let lnrm = Vec.with_capacity<pe_math.Vec3>(vcount.to_u64())
+                for vi in min_v..=max_v {
+                    let mv = stream.vertices[vi.to_u64()]
+                    lnrm.push(ml_decode_normal(mv.normal))
+                }
+                let m_idx = bindings.len()
+                bindings.push(pe_render.VertexMotion {
+                    actor, part, piece, first: min_v, count: vcount, travel: 2.0f32
+                })
+                used_bytes += need
+                let _ = bound_pieces.insert((actor, part, piece), true)
+                b.streams.push(MlDeformerStream {
+                    entity_id: entity_id.clone()
+                    piece
+                    motion_index: m_idx
+                    first_vertex: min_v
+                    vertex_count: vcount
+                    rest_world
+                    local_normals: move lnrm
+                })
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Supplies live Neural ML Deformer corrective deltas for GPU `VertexMotion` or `DeformerHost` upload.
+/// Passing an empty list cleanly retires all active ML streams on the next `flush_gpu`.
+pub fn MlDeformerBridge.set_deltas(mut b: MlDeformerBridge, move deltas: Vec<MlDeformerDeltaInput>) {
+    b.staged_deltas = move deltas
+    for i in 0u64..b.streams.len() {
+        b.streams[i].gpu_deformer_handled = false
+        if b.staged_deltas.is_empty() {
+            b.streams[i].active = false
+            b.streams[i].pending_upload = false
+        }
+    }
+}
+
+/// Forwards staged ML Deformer deltas directly into `DeformerHost`'s Phase A/B3 Stage-2B GPU bank
+/// (`SKIN_REPLACED`) for any actor that is opted into `DeformerHost`, avoiding double-application
+/// on the additive CPU `VertexMotion` path. Strictly O(1) no-op when dormant!
+pub fn MlDeformerBridge.forward_to_gpu_deformer(
+    mut b: MlDeformerBridge,
+    mut host: DeformerHost,
+    mut dev: pe_gpu_abi.GpuDevice,
+) -> Result<u64, str> {
+    if b.staged_deltas.is_empty() || host.is_dormant() { return .Ok(0u64) }
+    let forwarded = 0u64
+    for di in 0u64..b.staged_deltas.len() {
+        let src: view MlDeformerDeltaInput = b.staged_deltas[di]
+        if src.deltas.is_empty() { continue }
+        let matched_slot: Option<u64> = .None
+        for si in 0u64..host.actors.len() {
+            if host.actors[si].entity_id == src.entity_id && host.actors[si].piece == src.piece {
+                matched_slot = .Some(si)
+                break
+            }
+        }
+        let .Some(slot) = matched_slot else { continue }
+        let vcount = host.actors[slot].vertex_count.to_u64()
+        let packed = Vec.with_capacity<MlVertexDeltaGpu>(vcount)
+        for vi in 0u64..vcount {
+            let dp = if vi < src.deltas.len() { src.deltas[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
+            let dn = if vi < src.normals.len() { src.normals[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
+            packed.push(MlVertexDeltaGpu.from_arrays(dp, dn))
+        }
+        host.set_actor_ml_deltas(mut dev, slot, packed.view_of(), src.strength)?
+        for si in 0u64..b.streams.len() {
+            if b.streams[si].entity_id == src.entity_id && b.streams[si].piece == src.piece {
+                b.streams[si].gpu_deformer_handled = true
+                b.streams[si].active = false
+                b.streams[si].pending_upload = false
+            }
+        }
+        forwarded += 1u64
+    }
+    .Ok(forwarded)
+}
+
+/// Evaluates staged ML Deformer deltas into world-space `[dx, dy, dz, 1.0]` + `[nx, ny, nz, nw]`
+/// pairs ready for `flush_gpu`. Strictly O(1) instant return when dormant!
+pub fn MlDeformerBridge.sample_living(
+    mut b: MlDeformerBridge,
+    living: view pe_render.LivingModels,
+    a: world.Arcade,
+    cut: bool,
+) {
+    if b.streams.is_empty() { return }
+    if b.staged_deltas.is_empty() {
+        for i in 0u64..b.streams.len() {
+            b.streams[i].active = false
+            b.streams[i].pending_upload = false
+        }
+        return
+    }
+    if b.epoch == 0xffff_ffffu32 { b.epoch = 1u32 } else { b.epoch += 1u32 }
+    for i in 0u64..b.streams.len() {
+        if b.streams[i].gpu_deformer_handled {
+            b.streams[i].active = false
+            b.streams[i].pending_upload = false
+            continue
+        }
+        let eid = b.streams[i].entity_id
+        let want_piece = b.streams[i].piece
+        let matched: Option<u64> = .None
+        for di in 0u64..b.staged_deltas.len() {
+            if b.staged_deltas[di].entity_id == eid
+                && b.staged_deltas[di].piece == want_piece
+                && !b.staged_deltas[di].deltas.is_empty()
+            {
+                matched = .Some(di)
+                break
+            }
+        }
+        if matched is .Some(di) {
+            let src: view MlDeformerDeltaInput = b.staged_deltas[di]
+            let vcount = b.streams[i].vertex_count.to_u64()
+            let strength = sanitize_ml_strength(src.strength)
+            // Transform local-space ML Deformer deltas & normals into world space using the actor's
+            // live world rotation & scale (`VertexMotion` offsets are applied in world space by the shader!).
+            let world_mat: pe_math.Mat4 = match living.motion_root(b.streams[i].motion_index) {
+                .Some(wm) => wm
+                .None => match a.poses.get_view(eid) {
+                    .Some(pose) => {
+                        let rot = pose.at.rotation
+                        let q = pe_math.Quat.from_xyzw(rot[0u64], rot[1u64], rot[2u64], rot[3u64]).normalize_or_identity()
+                        pe_math.Mat4.from_scale_rotation_translation(
+                            pe_math.Vec3.from_array(pose.at.scale),
+                            q,
+                            pe_math.Vec3.from_array(pose.at.translation),
+                        )
+                    }
+                    .None => b.streams[i].rest_world
+                }
+            }
+            b.streams[i].samples.clear()
+            for vi in 0u64..vcount {
+                let d = if vi < src.deltas.len() { src.deltas[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
+                let lx = if std.f32.is_finite(d[0u64]) { d[0u64] * strength } else { 0.0f32 }
+                let ly = if std.f32.is_finite(d[1u64]) { d[1u64] * strength } else { 0.0f32 }
+                let lz = if std.f32.is_finite(d[2u64]) { d[2u64] * strength } else { 0.0f32 }
+                let wd = world_mat.transform_vector3(pe_math.Vec3.new(lx, ly, lz))
+                let ln = if vi < src.normals.len() {
+                    pe_math.Vec3.from_array(src.normals[vi]).normalize_or_zero()
+                } else if vi < b.streams[i].local_normals.len() {
+                    b.streams[i].local_normals[vi]
+                } else {
+                    pe_math.Vec3.unit_y()
+                }
+                let wn = ml_bridge_transform_normal(world_mat, ln)
+                let nw = if vi < src.normals.len() && wn.length_squared() > 1.0e-8f32 { 1.0f32 } else { 0.0f32 }
+                b.streams[i].samples.push([wd.x, wd.y, wd.z, 1.0f32])
+                b.streams[i].samples.push([wn.x, wn.y, wn.z, nw])
+            }
+            b.streams[i].active = true
+            b.streams[i].pending_upload = true
+            b.streams[i].pending_cut = cut
+        } else {
+            b.streams[i].active = false
+            b.streams[i].pending_upload = false
+        }
+    }
+}
+
+/// Evaluates staged ML Deformer streams against `painter`'s active `LivingModels`. O(1) no-op when dormant!
+pub fn MlDeformerBridge.sample_stage(
+    mut b: MlDeformerBridge,
+    painter: view pe_render.Painter,
+    a: world.Arcade,
+    cut: bool,
+) {
+    if b.streams.is_empty() { return }
+    if painter.scene.is_empty() || painter.scene[0u64].living.is_empty() { return }
+    b.sample_living(painter.scene[0u64].living[0u64], a, cut)
+}
+
+/// Flushes staged ML Deformer vertex delta streams into `LivingModels.send_motion` (`VertexMotion` GPU buffer).
+/// Strictly O(1) instant return `true` when dormant!
+pub fn MlDeformerBridge.flush_gpu(
+    mut b: MlDeformerBridge,
+    mut living: pe_render.LivingModels,
+    mut k: pe_render.Keeper,
+) -> bool {
+    if b.streams.is_empty() { return true }
+    let ok = true
+    for i in 0u64..b.streams.len() {
+        if b.streams[i].pending_upload && !b.streams[i].samples.is_empty() {
+            let res = living.send_motion(
+                mut k,
+                b.streams[i].motion_index,
+                b.epoch,
+                b.streams[i].first_vertex,
+                b.streams[i].samples.view_of(),
+                b.streams[i].pending_cut,
+            )
+            b.streams[i].pending_upload = false
+            if res is .Ok(_) {
+                b.updates += 1u64
+            } else {
+                ok = false
+            }
+        } else if !b.streams[i].active {
+            living.retire_motion(b.streams[i].motion_index)
+        }
+    }
+    ok
+}
