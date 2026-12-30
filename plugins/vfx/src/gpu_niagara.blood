@@ -1,0 +1,2442 @@
+/// 1,000,000+ Persistent GPU Niagara-Class Particle, Connected Ribbon Trail &
+/// Instanced 3D Mesh VFX Engine (`GpuNiagaraStage`).
+///
+/// Architecture (Zero CPU Per-Particle Loops, Zero CPU Readback for Draw Counts):
+///   1. Persistent GPU Free-List (`dead_list`) + Double-Buffered Alive-List Ping-Pong
+///      (`alive_a` <-> `alive_b`) with 256-thread workgroup-batched atomic compaction.
+///   2. Pass 1 — `cs_prepare_spawn` + `cs_spawn`: pops indices atomically via `atomicSub`
+///      from `dead_list`, initializes particles from 5 emitter shapes (point / sphere /
+///      cone / box / mesh-surface) using deterministic PCG hashing, velocity cones,
+///      color gradients, size curves, lifetimes, and connected ribbon ring links.
+///   3. Pass 2 — `cs_prepare_sim` + `cs_simulate` (via `dispatch_indirect`) + `cs_finalize`:
+///      integrates gravity, aerodynamic drag, analytic divergence-free 3D curl-noise
+///      turbulence, point vortex & point attractor fields, analytical plane + optional
+///      Reverse-Z scene depth-buffer screen-space collision bounce (restitution + friction),
+///      recycles expired slots back to `dead_list`, compacts survivors into `alive_out`,
+///      and writes WebGPU `DrawIndirectArgs` / `DrawIndexedIndirectArgs` directly on GPU.
+///   4. Pass 3 — Optional GPU Local + Global Bitonic Depth Sort (`cs_sort_prepare`,
+///      `cs_bitonic_local`, `cs_bitonic_global`, `cs_bitonic_local_merge`, `cs_sort_writeback`):
+///      sorts translucent particles monotonically back-to-front by camera distance.
+///   5. Pass 4 — Three Real Indirect Render Modes targeting `FMT_RGBA16FLOAT` + Reverse-Z
+///      `FMT_DEPTH32FLOAT` bound against `plugin_frame_layout()` `@group(0)`:
+///        - Camera-facing Sprites (`draw_indirect`, alpha + additive glow, velocity stretch)
+///        - Connected GPU Ribbons / Trails (`draw_indirect`, camera-aligned quads with UV & taper)
+///        - Instanced 3D Mesh Particles (`draw_indexed_indirect`, lit velocity+spin-oriented shards)
+///
+/// 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vfx
+
+pub const NIAGARA_WG_SIZE: u32                 = 256u32
+pub const NIAGARA_SORT_BLOCK: u32              = 512u32
+pub const NIAGARA_MAX_CAPACITY: u32            = 2_097_152u32 // 128 MiB / 64 B WebGPU guaranteed storage limit
+pub const NIAGARA_DEFAULT_CAPACITY: u32        = 65_536u32
+pub const NIAGARA_1M_CAPACITY: u32             = 1_048_576u32
+pub const NIAGARA_AUTO_CAPACITY_THRESHOLD: u32 = 4096u32
+pub const NIAGARA_MAX_RIBBON_GROUPS: u32       = 256u32
+pub const NIAGARA_RIBBON_RING_STRIDE: u32      = 256u32
+pub const NIAGARA_RIBBON_RING_WORDS: u64       = 65_536u64 // 256 groups * 256 ring slots
+pub const NIAGARA_SORT_STEP_STRIDE: u32        = 256u32    // WebGPU minUniformBufferOffsetAlignment
+pub const NIAGARA_MESH_VERTEX_COUNT: u32       = 24u32     // 8-face faceted crystal shard
+pub const NIAGARA_MESH_INDEX_COUNT: u32        = 24u32
+
+// Indirect buffer byte offsets inside `indirect_buf` (64 B)
+pub const NIAGARA_OFF_SPRITE_INDIRECT: u32     = 0u32
+pub const NIAGARA_OFF_RIBBON_INDIRECT: u32     = 16u32
+pub const NIAGARA_OFF_MESH_INDIRECT: u32       = 32u32
+pub const NIAGARA_OFF_SIM_DISPATCH: u32        = 52u32
+
+// Emitter shapes (`NiagaraSimParamsGpu.emitter_cfg.x`)
+pub const NIAGARA_SHAPE_POINT: u32             = 0u32
+pub const NIAGARA_SHAPE_SPHERE: u32            = 1u32
+pub const NIAGARA_SHAPE_CONE: u32              = 2u32
+pub const NIAGARA_SHAPE_BOX: u32               = 3u32
+pub const NIAGARA_SHAPE_MESH_SURFACE: u32      = 4u32
+
+// Render modes (`NiagaraSimParamsGpu.emitter_cfg.y`)
+pub const NIAGARA_MODE_SPRITE: u32             = 0u32
+pub const NIAGARA_MODE_RIBBON: u32             = 1u32
+pub const NIAGARA_MODE_MESH: u32               = 2u32
+pub const NIAGARA_MODE_MIXED: u32              = 3u32
+
+// Simulation & shading feature flags (`NiagaraSimParamsGpu.counts.w`)
+pub const NIAGARA_FLAG_CURL_NOISE: u32         = 1u32
+pub const NIAGARA_FLAG_VORTEX: u32             = 2u32
+pub const NIAGARA_FLAG_ATTRACTOR: u32          = 4u32
+pub const NIAGARA_FLAG_PLANE_COLLIDE: u32      = 8u32
+pub const NIAGARA_FLAG_DEPTH_COLLIDE: u32      = 16u32
+pub const NIAGARA_FLAG_VELOCITY_STRETCH: u32   = 32u32
+pub const NIAGARA_FLAG_DEPTH_SORT: u32         = 64u32
+pub const NIAGARA_FLAG_ADDITIVE: u32           = 128u32
+
+// ============================================================================
+// Compile-Time Verified GPU Structs (100% WGSL std140 / std430 Lockstep)
+// ============================================================================
+
+/// Persistent GPU particle state (`std430`, 64 B aligned).
+/// `size_rot_flags.w` packs `(mode, additive, alive, trail_group, trail_seq, emitter_id)`
+/// with IEEE-754 bit 29 = 1 and bit 30 = 0 so it is always a normal finite non-NaN f32.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraParticleGpu {
+    pub pos_age: simd<f32, 4>        // (x, y, z, age_s)           @ 0
+    pub vel_life: simd<f32, 4>       // (vx, vy, vz, max_life_s)   @ 16
+    pub color: simd<f32, 4>          // (r, g, b, a)               @ 32
+    pub size_rot_flags: simd<f32, 4> // (size, rot, ang_vel, bits) @ 48
+}
+
+/// Persistent GPU atomic counters & telemetry (`std430`, 64 B = 16 x u32).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraCountersGpu {
+    pub alive_count: u32          // @ 0
+    pub next_alive_count: u32     // @ 4
+    pub dead_count: u32           // @ 8
+    pub draw_instance_count: u32  // @ 12
+    pub spawn_budget: u32         // @ 16
+    pub total_spawned: u32        // @ 20
+    pub total_died: u32           // @ 24
+    pub collision_hits: u32       // @ 28
+    pub sprite_count: u32         // @ 32
+    pub ribbon_count: u32         // @ 36
+    pub mesh_count: u32           // @ 40
+    pub sim_input_count: u32      // @ 44
+    pub sort_count: u32           // @ 48
+    pub nan_fixes: u32            // @ 52
+    pub pad0: u32                 // @ 56
+    pub pad1: u32                 // @ 60
+}
+
+/// GPU-authored WebGPU indirect draw & compute dispatch records (`std430`, 64 B).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct NiagaraIndirectArgsGpu {
+    pub sprite_draw: simd<u32, 4>         // DrawIndirectArgs @ 0
+    pub ribbon_draw: simd<u32, 4>         // DrawIndirectArgs @ 16
+    pub mesh_draw_a: simd<u32, 4>         // DrawIndexedIndirectArgs[0..3] @ 32
+    pub mesh_first_and_sim: simd<u32, 4>  // (mesh_first_inst, sim_wg_x, sim_wg_y, sim_wg_z) @ 48
+}
+
+/// Per-frame GPU simulation & emitter parameters (`std140`, 256 B = 16 x vec4).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraSimParamsGpu {
+    pub counts: simd<u32, 4>            // (capacity, spawn_req, frame_seed, flags)            @ 0
+    pub emitter_cfg: simd<u32, 4>       // (shape, render_mode, mesh_indices, ribbon_groups)   @ 16
+    pub ribbon_cfg: simd<u32, 4>        // (ribbon_seq_base, ribbon_stride, sort_padded_n, id) @ 32
+    pub clock: simd<f32, 4>             // (time_s, dt_s, life_min, life_max)                  @ 48
+    pub emitter_origin: simd<f32, 4>    // (origin.xyz, shape_radius)                          @ 64
+    pub emitter_extents: simd<f32, 4>   // (extents.xyz, cone_half_angle_rad)                  @ 80
+    pub init_vel_spread: simd<f32, 4>   // (vel.xyz, speed_spread)                             @ 96
+    pub gravity_drag: simd<f32, 4>      // (gravity.xyz, linear_drag)                          @ 112
+    pub curl_params: simd<f32, 4>       // (strength, frequency, scroll_speed, octaves)        @ 128
+    pub vortex_pos_str: simd<f32, 4>    // (vortex_center.xyz, vortex_strength)                @ 144
+    pub attractor_pos_str: simd<f32, 4> // (attractor_pos.xyz, attractor_strength)             @ 160
+    pub collide_plane: simd<f32, 4>     // (plane_y, restitution, friction, depth_thickness)   @ 176
+    pub color_start: simd<f32, 4>       // (r0, g0, b0, a0)                                    @ 192
+    pub color_end: simd<f32, 4>         // (r1, g1, b1, a1)                                    @ 208
+    pub size_stretch_spin: simd<f32, 4> // (size_start, size_end, vel_stretch, angular_vel)    @ 224
+    pub camera_eye_near: simd<f32, 4>   // (eye.xyz, near_plane)                               @ 240
+}
+
+/// Camera projection & basis uniform for screen-space depth collision (`std140`, 128 B).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraCamProjGpu {
+    pub clip_c0: simd<f32, 4>     // @ 0
+    pub clip_c1: simd<f32, 4>     // @ 16
+    pub clip_c2: simd<f32, 4>     // @ 32
+    pub clip_c3: simd<f32, 4>     // @ 48
+    pub screen_dims: simd<f32, 4> // (w, h, 1/w, 1/h) @ 64
+    pub cam_fwd: simd<f32, 4>     // @ 80
+    pub cam_right: simd<f32, 4>   // @ 96
+    pub cam_up: simd<f32, 4>      // @ 112
+}
+
+/// Dynamic-offset uniform for GPU bitonic sort passes (`std140`, 16 B, 256 B aligned in table).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct NiagaraSortStepGpu {
+    pub params: simd<u32, 4> // (k, j, padded_n, reserved) @ 0
+}
+
+pub fn NiagaraSimParamsGpu.default_for(capacity: u32) -> NiagaraSimParamsGpu {
+    NiagaraSimParamsGpu {
+        counts: std.simd.u32x4.from_array([
+            capacity, 0u32, 1u32,
+            NIAGARA_FLAG_CURL_NOISE | NIAGARA_FLAG_PLANE_COLLIDE | NIAGARA_FLAG_VELOCITY_STRETCH,
+        ])
+        emitter_cfg: std.simd.u32x4.from_array([
+            NIAGARA_SHAPE_SPHERE, NIAGARA_MODE_SPRITE, NIAGARA_MESH_INDEX_COUNT, 16u32,
+        ])
+        ribbon_cfg: std.simd.u32x4.from_array([0u32, 1u32, 0u32, 0u32])
+        clock: std.simd.f32x4.from_array([0.0f32, VFX_DT, 1.0f32, 2.5f32])
+        emitter_origin: std.simd.f32x4.from_array([0.0f32, 2.5f32, 0.0f32, 1.5f32])
+        emitter_extents: std.simd.f32x4.from_array([1.5f32, 1.5f32, 1.5f32, 0.45f32])
+        init_vel_spread: std.simd.f32x4.from_array([0.0f32, 3.5f32, 0.0f32, 2.2f32])
+        gravity_drag: std.simd.f32x4.from_array([0.0f32, -9.81f32, 0.0f32, 0.18f32])
+        curl_params: std.simd.f32x4.from_array([3.2f32, 0.55f32, 0.75f32, 1.0f32])
+        vortex_pos_str: std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+        attractor_pos_str: std.simd.f32x4.from_array([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+        collide_plane: std.simd.f32x4.from_array([0.0f32, 0.55f32, 0.15f32, 0.35f32])
+        color_start: std.simd.f32x4.from_array([1.8f32, 0.95f32, 0.35f32, 0.95f32])
+        color_end: std.simd.f32x4.from_array([0.9f32, 0.18f32, 0.05f32, 0.0f32])
+        size_stretch_spin: std.simd.f32x4.from_array([0.08f32, 0.02f32, 0.12f32, 3.0f32])
+        camera_eye_near: std.simd.f32x4.from_array([0.0f32, 2.0f32, 8.0f32, 0.08f32])
+    }
+}
+
+pub fn NiagaraCamProjGpu.from_clip_and_basis(
+    clip: pe_math.Mat4,
+    width: u32,
+    height: u32,
+    fwd: pe_math.Vec3,
+    right: pe_math.Vec3,
+    up: pe_math.Vec3,
+) -> NiagaraCamProjGpu {
+    let w = pe_math.f32_max(width.to_f32(), 1.0f32)
+    let h = pe_math.f32_max(height.to_f32(), 1.0f32)
+    NiagaraCamProjGpu {
+        clip_c0: std.simd.f32x4.from_array(clip.x_axis.to_array())
+        clip_c1: std.simd.f32x4.from_array(clip.y_axis.to_array())
+        clip_c2: std.simd.f32x4.from_array(clip.z_axis.to_array())
+        clip_c3: std.simd.f32x4.from_array(clip.w_axis.to_array())
+        screen_dims: std.simd.f32x4.from_array([w, h, 1.0f32 / w, 1.0f32 / h])
+        cam_fwd: std.simd.f32x4.from_array([fwd.x, fwd.y, fwd.z, 0.0f32])
+        cam_right: std.simd.f32x4.from_array([right.x, right.y, right.z, 0.0f32])
+        cam_up: std.simd.f32x4.from_array([up.x, up.y, up.z, 0.0f32])
+    }
+}
+
+pub fn NiagaraCamProjGpu.default_for(width: u32, height: u32) -> NiagaraCamProjGpu {
+    NiagaraCamProjGpu.from_clip_and_basis(
+        pe_math.Mat4.identity(),
+        width,
+        height,
+        pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    )
+}
+
+// ============================================================================
+// Inline WGSL Shaders (100% Portable WebGPU / Dawn / Tint / Metal Validated)
+// ============================================================================
+
+/// Indirect dispatch & draw argument preparation/finalization compute shader.
+/// Bound separately from `sim_bgl` so `indirect_buf` is never bound as read_write
+/// storage during `dispatch_indirect(indirect_buf, 52)` or `draw_indirect`.
+pub const WGSL_NIAGARA_INDIRECT: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+struct NiagaraIndirectArgs {
+    sprite_draw: vec4u,
+    ribbon_draw: vec4u,
+    mesh_draw_a: vec4u,
+    mesh_first_and_sim: vec4u,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(2) var<storage, read_write> indirect: NiagaraIndirectArgs;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_spawn() {
+    let avail = atomicLoad(&counters.dead_count);
+    let req = u.counts.y;
+    let budget = min(req, avail);
+    atomicStore(&counters.spawn_budget, budget);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_prepare_sim() {
+    let n = atomicLoad(&counters.alive_count);
+    let cap = u.counts.x;
+    let clamped = min(n, cap);
+    atomicStore(&counters.sim_input_count, clamped);
+    atomicStore(&counters.next_alive_count, 0u);
+    atomicStore(&counters.sprite_count, 0u);
+    atomicStore(&counters.ribbon_count, 0u);
+    atomicStore(&counters.mesh_count, 0u);
+    let groups = (clamped + 255u) / 256u;
+    indirect.mesh_first_and_sim = vec4u(0u, groups, 1u, 1u);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_finalize() {
+    let next_n = min(atomicLoad(&counters.next_alive_count), u.counts.x);
+    let sp_n = atomicLoad(&counters.sprite_count);
+    let rb_n = atomicLoad(&counters.ribbon_count);
+    let ms_n = atomicLoad(&counters.mesh_count);
+    atomicStore(&counters.alive_count, next_n);
+    atomicStore(&counters.draw_instance_count, next_n);
+    atomicStore(&counters.sort_count, next_n);
+
+    let sp_inst = select(0u, next_n, sp_n > 0u);
+    let rb_inst = select(0u, next_n, rb_n > 0u);
+    let ms_inst = select(0u, next_n, ms_n > 0u);
+    let mesh_indices = max(u.emitter_cfg.z, 3u);
+
+    indirect.sprite_draw = vec4u(6u, sp_inst, 0u, 0u);
+    indirect.ribbon_draw = vec4u(6u, rb_inst, 0u, 0u);
+    indirect.mesh_draw_a = vec4u(mesh_indices, ms_inst, 0u, 0u);
+    indirect.mesh_first_and_sim.x = 0u;
+}
+"#
+
+/// Core persistent GPU free-list init, spawn, and 3D curl-noise + collision simulate/compact
+/// compute shader (`@workgroup_size(256, 1, 1)`).
+pub const WGSL_NIAGARA_SIM: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraCamProj {
+    clip_c0: vec4f,
+    clip_c1: vec4f,
+    clip_c2: vec4f,
+    clip_c3: vec4f,
+    screen_dims: vec4f,
+    cam_fwd: vec4f,
+    cam_right: vec4f,
+    cam_up: vec4f,
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<storage, read_write> particles: array<NiagaraParticle>;
+@group(0) @binding(2) var<storage, read_write> dead_list: array<u32>;
+@group(0) @binding(3) var<storage, read_write> alive_in: array<u32>;
+@group(0) @binding(4) var<storage, read_write> alive_out: array<u32>;
+@group(0) @binding(5) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(6) var<storage, read_write> ribbon_ring: array<u32>;
+@group(0) @binding(7) var scene_depth: texture_depth_2d;
+@group(0) @binding(8) var<uniform> cam: NiagaraCamProj;
+
+const FLAG_CURL_NOISE: u32    = 1u;
+const FLAG_VORTEX: u32        = 2u;
+const FLAG_ATTRACTOR: u32     = 4u;
+const FLAG_PLANE_COLLIDE: u32 = 8u;
+const FLAG_DEPTH_COLLIDE: u32 = 16u;
+const FLAG_ADDITIVE: u32      = 128u;
+
+const SHAPE_POINT: u32        = 0u;
+const SHAPE_SPHERE: u32       = 1u;
+const SHAPE_CONE: u32         = 2u;
+const SHAPE_BOX: u32          = 3u;
+const SHAPE_MESH_SURFACE: u32 = 4u;
+
+const MODE_SPRITE: u32        = 0u;
+const MODE_RIBBON: u32        = 1u;
+const MODE_MESH: u32          = 2u;
+const MODE_MIXED: u32         = 3u;
+
+const TAU: f32                = 6.28318530718;
+const NORMAL_BIT_BASE: u32    = 0x20000000u; // bit 29 = 1, bit 30 = 0 -> guaranteed normal finite f32
+
+var<workgroup> wg_sp_cnt: atomic<u32>;
+var<workgroup> wg_sp_dead_top: u32;
+var<workgroup> wg_sp_alive_base: u32;
+
+var<workgroup> wg_alive_cnt: atomic<u32>;
+var<workgroup> wg_alive_base: u32;
+var<workgroup> wg_dead_cnt: atomic<u32>;
+var<workgroup> wg_dead_base: u32;
+var<workgroup> wg_sprite_cnt: atomic<u32>;
+var<workgroup> wg_ribbon_cnt: atomic<u32>;
+var<workgroup> wg_mesh_cnt: atomic<u32>;
+
+fn pcg_hash(v_in: u32) -> u32 {
+    let state = v_in * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn rand01(seed: ptr<function, u32>) -> f32 {
+    *seed = pcg_hash(*seed);
+    return f32(*seed >> 8u) * (1.0 / 16777216.0);
+}
+
+fn pack_flags_f32(mode: u32, additive: u32, alive: u32, group: u32, seq: u32, em_id: u32) -> f32 {
+    let bits = NORMAL_BIT_BASE
+        | (mode & 3u)
+        | ((additive & 1u) << 2u)
+        | ((alive & 1u) << 3u)
+        | ((group & 1023u) << 4u)
+        | ((seq & 1023u) << 14u)
+        | ((em_id & 31u) << 24u);
+    return bitcast<f32>(bits);
+}
+
+fn hash3_grad(ix: i32, iy: i32, iz: i32, ch: u32) -> vec3f {
+    var h = pcg_hash((u32(ix) * 374761393u) ^ (u32(iy) * 668265263u) ^ (u32(iz) * 2147483647u) ^ (ch * 0x9e3779b9u));
+    let gx = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    h = pcg_hash(h);
+    let gy = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    h = pcg_hash(h);
+    let gz = f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+    let g = vec3f(gx, gy, gz);
+    let l2 = dot(g, g);
+    return select(vec3f(0.57735, 0.57735, 0.57735), g * inverseSqrt(l2), l2 > 1.0e-5);
+}
+
+/// Analytic value + gradient of 3D quintic gradient noise (1/3 the cost of finite differences).
+fn noise3_grad(p: vec3f, ch: u32) -> vec3f {
+    let i = vec3i(floor(p));
+    let f = fract(p);
+    let uq = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    let g000 = hash3_grad(i.x,     i.y,     i.z,     ch);
+    let g100 = hash3_grad(i.x + 1, i.y,     i.z,     ch);
+    let g010 = hash3_grad(i.x,     i.y + 1, i.z,     ch);
+    let g110 = hash3_grad(i.x + 1, i.y + 1, i.z,     ch);
+    let g001 = hash3_grad(i.x,     i.y,     i.z + 1, ch);
+    let g101 = hash3_grad(i.x + 1, i.y,     i.z + 1, ch);
+    let g011 = hash3_grad(i.x,     i.y + 1, i.z + 1, ch);
+    let g111 = hash3_grad(i.x + 1, i.y + 1, i.z + 1, ch);
+
+    let n000 = dot(g000, f - vec3f(0.0, 0.0, 0.0));
+    let n100 = dot(g100, f - vec3f(1.0, 0.0, 0.0));
+    let n010 = dot(g010, f - vec3f(0.0, 1.0, 0.0));
+    let n110 = dot(g110, f - vec3f(1.0, 1.0, 0.0));
+    let n001 = dot(g001, f - vec3f(0.0, 0.0, 1.0));
+    let n101 = dot(g101, f - vec3f(1.0, 0.0, 1.0));
+    let n011 = dot(g011, f - vec3f(0.0, 1.0, 1.0));
+    let n111 = dot(g111, f - vec3f(1.0, 1.0, 1.0));
+
+    let k0 = n000;
+    let k1 = n100 - n000;
+    let k2 = n010 - n000;
+    let k3 = n001 - n000;
+    let k4 = n000 - n100 - n010 + n110;
+    let k5 = n000 - n010 - n001 + n011;
+    let k6 = n000 - n100 - n001 + n101;
+    let k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+
+    let gx = mix(mix(g000, g100, uq.x), mix(g010, g110, uq.x), uq.y);
+    let gz = mix(mix(g001, g101, uq.x), mix(g011, g111, uq.x), uq.y);
+    let g_interp = mix(gx, gz, uq.z);
+
+    let d_fade = du * vec3f(
+        k1 + k4 * uq.y + k6 * uq.z + k7 * uq.y * uq.z,
+        k2 + k5 * uq.z + k4 * uq.x + k7 * uq.z * uq.x,
+        k3 + k6 * uq.x + k5 * uq.y + k7 * uq.x * uq.y,
+    );
+    return g_interp + d_fade;
+}
+
+/// Divergence-free 3D curl-noise field: curl(Psi) = (dPsi_z/dy - dPsi_y/dz, ...).
+fn curl_noise_3d(p: vec3f) -> vec3f {
+    let gx = noise3_grad(p, 1u);
+    let gy = noise3_grad(p + vec3f(31.416, 17.321, 53.719), 2u);
+    let gz = noise3_grad(p + vec3f(73.123, 41.618, 19.271), 3u);
+    return vec3f(gz.y - gy.z, gx.z - gz.x, gy.x - gx.y);
+}
+
+fn is_finite_f32(v: f32) -> bool {
+    return (v == v) && (abs(v) < 1.0e7);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_init_dead_list(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let cap = u.counts.x;
+    if (gid < cap) {
+        dead_list[gid] = cap - 1u - gid;
+        particles[gid] = NiagaraParticle(
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+            vec4f(0.0, 0.0, 0.0, 0.0),
+        );
+    }
+    if (gid < 65536u) {
+        ribbon_ring[gid] = 0xffffffffu;
+    }
+    if (gid == 0u) {
+        atomicStore(&counters.alive_count, 0u);
+        atomicStore(&counters.next_alive_count, 0u);
+        atomicStore(&counters.dead_count, cap);
+        atomicStore(&counters.draw_instance_count, 0u);
+        atomicStore(&counters.spawn_budget, 0u);
+        atomicStore(&counters.total_spawned, 0u);
+        atomicStore(&counters.total_died, 0u);
+        atomicStore(&counters.collision_hits, 0u);
+        atomicStore(&counters.sprite_count, 0u);
+        atomicStore(&counters.ribbon_count, 0u);
+        atomicStore(&counters.mesh_count, 0u);
+        atomicStore(&counters.sim_input_count, 0u);
+        atomicStore(&counters.sort_count, 0u);
+        atomicStore(&counters.nan_fixes, 0u);
+        atomicStore(&counters.pad0, 0u);
+        atomicStore(&counters.pad1, 0u);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_spawn(
+    @builtin(global_invocation_id) gid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let lid = lid3.x;
+    let gid = gid3.x;
+    if (lid == 0u) {
+        atomicStore(&wg_sp_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    let cap = u.counts.x;
+    let budget = atomicLoad(&counters.spawn_budget);
+    let is_active = gid < budget;
+    var local_i: u32 = 0u;
+    if (is_active) {
+        local_i = atomicAdd(&wg_sp_cnt, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let cnt = atomicLoad(&wg_sp_cnt);
+        if (cnt > 0u) {
+            wg_sp_dead_top = atomicSub(&counters.dead_count, cnt);
+            wg_sp_alive_base = atomicAdd(&counters.alive_count, cnt);
+            atomicAdd(&counters.total_spawned, cnt);
+        }
+    }
+    workgroupBarrier();
+
+    if (!is_active) {
+        return;
+    }
+    if (wg_sp_dead_top == 0u || local_i >= wg_sp_dead_top) {
+        return;
+    }
+    let dead_idx = wg_sp_dead_top - 1u - local_i;
+    if (dead_idx >= cap) {
+        return;
+    }
+    let slot = dead_list[dead_idx];
+    if (slot >= cap) {
+        return;
+    }
+
+    var seed = u.counts.z ^ (gid * 0x9e3779b9u) ^ (slot * 0x85ebca6bu) ^ 0x27d4eb2du;
+    let r0 = rand01(&seed);
+    let r1 = rand01(&seed);
+    let r2 = rand01(&seed);
+    let r3 = rand01(&seed);
+    let r4 = rand01(&seed);
+    let r5 = rand01(&seed);
+    let r6 = rand01(&seed);
+
+    let shape = u.emitter_cfg.x;
+    let origin = u.emitter_origin.xyz;
+    let radius = max(u.emitter_origin.w, 0.01);
+    let extents = u.emitter_extents.xyz;
+    let cone_ang = clamp(u.emitter_extents.w, 0.02, 1.55);
+
+    var pos = origin;
+    var dir_bias = vec3f(0.0, 1.0, 0.0);
+
+    if (shape == SHAPE_SPHERE) {
+        let z = r0 * 2.0 - 1.0;
+        let phi = r1 * TAU;
+        let sxy = sqrt(max(1.0 - z * z, 0.0));
+        let unit_dir = vec3f(sxy * cos(phi), z, sxy * sin(phi));
+        let rad = radius * pow(max(r2, 0.001), 0.3333333);
+        pos = origin + unit_dir * rad;
+        dir_bias = unit_dir;
+    } else if (shape == SHAPE_CONE) {
+        let phi = r0 * TAU;
+        let cos_a = mix(cos(cone_ang), 1.0, r1);
+        let sin_a = sqrt(max(1.0 - cos_a * cos_a, 0.0));
+        let cone_dir = vec3f(sin_a * cos(phi), cos_a, sin_a * sin(phi));
+        let base_r = sqrt(r2) * radius * 0.25;
+        pos = origin + vec3f(base_r * cos(phi), 0.0, base_r * sin(phi));
+        dir_bias = cone_dir;
+    } else if (shape == SHAPE_BOX) {
+        let bx = (r0 * 2.0 - 1.0) * extents.x;
+        let by = (r1 * 2.0 - 1.0) * extents.y;
+        let bz = (r2 * 2.0 - 1.0) * extents.z;
+        pos = origin + vec3f(bx, by, bz);
+        dir_bias = normalize(vec3f(bx, max(abs(by), 0.25), bz));
+    } else if (shape == SHAPE_MESH_SURFACE) {
+        // Parametric torus-mesh surface sampling (exact normal & surface position)
+        let u_ang = r0 * TAU;
+        let v_ang = r1 * TAU;
+        let major_r = radius;
+        let minor_r = max(radius * 0.38, 0.08);
+        let cn = vec3f(cos(u_ang) * cos(v_ang), sin(v_ang), sin(u_ang) * cos(v_ang));
+        let ring_c = vec3f(cos(u_ang) * major_r, 0.0, sin(u_ang) * major_r);
+        pos = origin + ring_c + cn * minor_r;
+        dir_bias = cn;
+    }
+
+    let sp = u.init_vel_spread.w;
+    let spread_v = vec3f(
+        (r3 * 2.0 - 1.0) * sp,
+        (r4 * 2.0 - 1.0) * sp,
+        (r5 * 2.0 - 1.0) * sp,
+    );
+    var vel = u.init_vel_spread.xyz + dir_bias * (sp * 0.5) + spread_v;
+
+    let life_min = max(u.clock.z, 0.02);
+    let life_max = max(u.clock.w, life_min);
+    let max_life = mix(life_min, life_max, r6);
+
+    let cfg_mode = u.emitter_cfg.y;
+    let mode = select(cfg_mode, gid % 3u, cfg_mode == MODE_MIXED);
+    let additive = select(0u, 1u, (u.counts.w & FLAG_ADDITIVE) != 0u);
+
+    var group: u32 = 0u;
+    var seq: u32 = 0u;
+    if (mode == MODE_RIBBON) {
+        let num_groups = clamp(u.emitter_cfg.w, 1u, 256u);
+        let stride = max(u.ribbon_cfg.y, 1u);
+        if (stride > 1u) {
+            group = (gid / stride) % num_groups;
+            seq = (u.ribbon_cfg.x + (gid % stride)) & 1023u;
+            let frac = f32(gid % stride) / f32(stride);
+            let g_ang = (f32(group) / f32(num_groups)) * TAU;
+            let swirl_ang = g_ang + frac * TAU * 1.5 + u.clock.x * 1.2;
+            let r_curve = radius * (0.45 + 0.65 * frac);
+            pos = origin + vec3f(
+                cos(swirl_ang) * r_curve,
+                (frac - 0.5) * max(extents.y * 2.0, 2.2),
+                sin(swirl_ang) * r_curve,
+            );
+            vel = vec3f(-sin(swirl_ang) * 1.4, 0.8 + frac * 0.8, cos(swirl_ang) * 1.4);
+        } else {
+            group = gid % num_groups;
+            seq = (u.ribbon_cfg.x + (gid / num_groups)) & 1023u;
+        }
+        let ring_idx = (group & 255u) * 256u + (seq & 255u);
+        ribbon_ring[ring_idx] = slot;
+    }
+
+    let size0 = max(u.size_stretch_spin.x, 0.002);
+    let rot0 = r5 * TAU;
+    let ang_vel = (r6 * 2.0 - 1.0) * u.size_stretch_spin.w;
+    let flags_f = pack_flags_f32(mode, additive, 1u, group, seq, u.ribbon_cfg.w);
+
+    particles[slot] = NiagaraParticle(
+        vec4f(pos, 0.0),
+        vec4f(vel, max_life),
+        u.color_start,
+        vec4f(size0, rot0, ang_vel, flags_f),
+    );
+
+    let dst_alive = wg_sp_alive_base + local_i;
+    if (dst_alive < cap) {
+        alive_in[dst_alive] = slot;
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_simulate(
+    @builtin(global_invocation_id) gid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let lid = lid3.x;
+    let gid = gid3.x;
+    if (lid == 0u) {
+        atomicStore(&wg_alive_cnt, 0u);
+        atomicStore(&wg_dead_cnt, 0u);
+        atomicStore(&wg_sprite_cnt, 0u);
+        atomicStore(&wg_ribbon_cnt, 0u);
+        atomicStore(&wg_mesh_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    let cap = u.counts.x;
+    let sim_n = atomicLoad(&counters.sim_input_count);
+    let flags = u.counts.w;
+    let dt = clamp(u.clock.y, 0.0, 0.1);
+    let time_s = u.clock.x;
+
+    var survived = false;
+    var died = false;
+    var slot: u32 = 0u;
+    var local_alive_idx: u32 = 0u;
+    var local_dead_idx: u32 = 0u;
+
+    if (gid < sim_n) {
+        slot = alive_in[gid];
+        if (slot < cap) {
+            var p = particles[slot];
+            let p_bits = bitcast<u32>(p.size_rot_flags.w);
+            let p_mode = p_bits & 3u;
+            let p_group = (p_bits >> 4u) & 1023u;
+            let p_seq = (p_bits >> 14u) & 1023u;
+
+            let age = p.pos_age.w + dt;
+            let life = max(p.vel_life.w, 1.0e-4);
+
+            if (age >= life) {
+                p.pos_age.w = age;
+                p.size_rot_flags.w = 0.0;
+                particles[slot] = p;
+                if (p_mode == MODE_RIBBON) {
+                    let ring_idx = (p_group & 255u) * 256u + (p_seq & 255u);
+                    if (ribbon_ring[ring_idx] == slot) {
+                        ribbon_ring[ring_idx] = 0xffffffffu;
+                    }
+                }
+                died = true;
+                local_dead_idx = atomicAdd(&wg_dead_cnt, 1u);
+            } else {
+                var pos = p.pos_age.xyz;
+                var vel = p.vel_life.xyz;
+
+                // Forces: gravity + 3D analytic curl noise + point vortex + point attractor
+                var acc = u.gravity_drag.xyz;
+                if ((flags & FLAG_CURL_NOISE) != 0u && abs(u.curl_params.x) > 1.0e-5) {
+                    let np = pos * u.curl_params.y + vec3f(0.0, time_s * u.curl_params.z, 0.0);
+                    acc += curl_noise_3d(np) * u.curl_params.x;
+                }
+                if ((flags & FLAG_VORTEX) != 0u && abs(u.vortex_pos_str.w) > 1.0e-5) {
+                    let rel = pos - u.vortex_pos_str.xyz;
+                    let tang = cross(vec3f(0.0, 1.0, 0.0), rel);
+                    acc += tang * (u.vortex_pos_str.w / (dot(rel, rel) + 0.5));
+                }
+                if ((flags & FLAG_ATTRACTOR) != 0u && abs(u.attractor_pos_str.w) > 1.0e-5) {
+                    let to_a = u.attractor_pos_str.xyz - pos;
+                    acc += to_a * (u.attractor_pos_str.w / (dot(to_a, to_a) + 0.25));
+                }
+
+                let drag_factor = exp(-max(u.gravity_drag.w, 0.0) * dt);
+                vel = (vel + acc * dt) * drag_factor;
+                var next_pos = pos + vel * dt;
+
+                // Analytical ground plane collision bounce (restitution + tangential friction)
+                if ((flags & FLAG_PLANE_COLLIDE) != 0u) {
+                    let plane_y = u.collide_plane.x;
+                    if (next_pos.y < plane_y) {
+                        next_pos.y = plane_y;
+                        if (vel.y < 0.0) {
+                            let rest = clamp(u.collide_plane.y, 0.0, 1.0);
+                            let fric = clamp(1.0 - u.collide_plane.z, 0.0, 1.0);
+                            vel.y = -vel.y * rest;
+                            vel.x *= fric;
+                            vel.z *= fric;
+                            atomicAdd(&counters.collision_hits, 1u);
+                        }
+                    }
+                }
+
+                // Optional screen-space Reverse-Z scene depth-buffer collision bounce
+                if ((flags & FLAG_DEPTH_COLLIDE) != 0u) {
+                    let clip_mat = mat4x4<f32>(cam.clip_c0, cam.clip_c1, cam.clip_c2, cam.clip_c3);
+                    let cp = clip_mat * vec4f(next_pos, 1.0);
+                    if (cp.w > 0.001) {
+                        let ndc = cp.xyz / cp.w;
+                        let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                        if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0 && ndc.z > 0.0) {
+                            let d_dims = textureDimensions(scene_depth);
+                            if (d_dims.x > 1u && d_dims.y > 1u) {
+                                let px = clamp(vec2i(uv * vec2f(d_dims)), vec2i(0), vec2i(d_dims) - vec2i(1));
+                                let sz = textureLoad(scene_depth, px, 0);
+                                if (sz > 1.0e-5) {
+                                    let near_p = max(u.camera_eye_near.w, 0.01);
+                                    let part_lin = near_p / max(ndc.z, 1.0e-6);
+                                    let surf_lin = near_p / max(sz, 1.0e-6);
+                                    let thick = max(u.collide_plane.w, 0.15);
+                                    if (part_lin >= surf_lin && (part_lin - surf_lin) < thick) {
+                                        let px_r = min(px + vec2i(1, 0), vec2i(d_dims) - vec2i(1));
+                                        let px_d = min(px + vec2i(0, 1), vec2i(d_dims) - vec2i(1));
+                                        let dz_x = textureLoad(scene_depth, px_r, 0) - sz;
+                                        let dz_y = textureLoad(scene_depth, px_d, 0) - sz;
+                                        let raw_n = -cam.cam_fwd.xyz + cam.cam_right.xyz * (dz_x * 64.0) - cam.cam_up.xyz * (dz_y * 64.0);
+                                        let n_l2 = dot(raw_n, raw_n);
+                                        let surf_n = select(vec3f(0.0, 1.0, 0.0), raw_n * inverseSqrt(n_l2), n_l2 > 1.0e-6);
+                                        let vn = dot(vel, surf_n);
+                                        if (vn < 0.0) {
+                                            let rest = clamp(u.collide_plane.y, 0.0, 1.0);
+                                            let fric = clamp(1.0 - u.collide_plane.z, 0.0, 1.0);
+                                            let v_norm = surf_n * vn;
+                                            let v_tang = vel - v_norm;
+                                            vel = v_tang * fric - v_norm * rest;
+                                            next_pos = pos + surf_n * 0.02;
+                                            atomicAdd(&counters.collision_hits, 1u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Finite / NaN guard
+                let ok_p = is_finite_f32(next_pos.x) && is_finite_f32(next_pos.y) && is_finite_f32(next_pos.z);
+                let ok_v = is_finite_f32(vel.x) && is_finite_f32(vel.y) && is_finite_f32(vel.z);
+                if (!ok_p || !ok_v) {
+                    next_pos = u.emitter_origin.xyz;
+                    vel = vec3f(0.0, 0.0, 0.0);
+                    atomicAdd(&counters.nan_fixes, 1u);
+                }
+
+                // Color gradient + size curve + spin over normalized lifetime
+                let t = clamp(age / life, 0.0, 1.0);
+                var col = mix(u.color_start, u.color_end, t);
+                let fade_in = smoothstep(0.0, 0.06, t);
+                let fade_out = 1.0 - smoothstep(0.84, 1.0, t);
+                col.w = col.w * fade_in * fade_out;
+                let sz = max(mix(u.size_stretch_spin.x, u.size_stretch_spin.y, t), 0.002);
+                let rot = p.size_rot_flags.y + p.size_rot_flags.z * dt;
+
+                particles[slot] = NiagaraParticle(
+                    vec4f(next_pos, age),
+                    vec4f(vel, life),
+                    col,
+                    vec4f(sz, rot, p.size_rot_flags.z, p.size_rot_flags.w),
+                );
+
+                survived = true;
+                local_alive_idx = atomicAdd(&wg_alive_cnt, 1u);
+                if (p_mode == MODE_SPRITE) {
+                    atomicAdd(&wg_sprite_cnt, 1u);
+                } else if (p_mode == MODE_RIBBON) {
+                    atomicAdd(&wg_ribbon_cnt, 1u);
+                } else {
+                    atomicAdd(&wg_mesh_cnt, 1u);
+                }
+            }
+        }
+    }
+
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let ac = atomicLoad(&wg_alive_cnt);
+        if (ac > 0u) {
+            wg_alive_base = atomicAdd(&counters.next_alive_count, ac);
+        }
+        let dc = atomicLoad(&wg_dead_cnt);
+        if (dc > 0u) {
+            wg_dead_base = atomicAdd(&counters.dead_count, dc);
+            atomicAdd(&counters.total_died, dc);
+        }
+        let sc = atomicLoad(&wg_sprite_cnt);
+        if (sc > 0u) { atomicAdd(&counters.sprite_count, sc); }
+        let rc = atomicLoad(&wg_ribbon_cnt);
+        if (rc > 0u) { atomicAdd(&counters.ribbon_count, rc); }
+        let mc = atomicLoad(&wg_mesh_cnt);
+        if (mc > 0u) { atomicAdd(&counters.mesh_count, mc); }
+    }
+
+    workgroupBarrier();
+
+    if (survived) {
+        let dst = wg_alive_base + local_alive_idx;
+        if (dst < cap) {
+            alive_out[dst] = slot;
+        }
+    }
+    if (died) {
+        let d_dst = wg_dead_base + local_dead_idx;
+        if (d_dst < cap) {
+            dead_list[d_dst] = slot;
+        }
+    }
+}
+"#
+
+/// Optional GPU Local + Global Bitonic Depth Sort (`WGSL_NIAGARA_SORT`).
+/// Sorts `alive_out` monotonically back-to-front (descending camera squared distance)
+/// with 512-element shared-memory local sort & merge blocks and 256-byte dynamic-offset
+/// global passes.
+pub const WGSL_NIAGARA_SORT: str = r#"struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraSortStep {
+    params: vec4u, // (k, j, padded_n, reserved)
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+struct NiagaraCounters {
+    alive_count: atomic<u32>,
+    next_alive_count: atomic<u32>,
+    dead_count: atomic<u32>,
+    draw_instance_count: atomic<u32>,
+    spawn_budget: atomic<u32>,
+    total_spawned: atomic<u32>,
+    total_died: atomic<u32>,
+    collision_hits: atomic<u32>,
+    sprite_count: atomic<u32>,
+    ribbon_count: atomic<u32>,
+    mesh_count: atomic<u32>,
+    sim_input_count: atomic<u32>,
+    sort_count: atomic<u32>,
+    nan_fixes: atomic<u32>,
+    pad0: atomic<u32>,
+    pad1: atomic<u32>,
+}
+
+@group(0) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(0) @binding(1) var<uniform> step_u: NiagaraSortStep;
+@group(0) @binding(2) var<storage, read> particles: array<NiagaraParticle>;
+@group(0) @binding(3) var<storage, read_write> alive_out: array<u32>;
+@group(0) @binding(4) var<storage, read_write> counters: NiagaraCounters;
+@group(0) @binding(5) var<storage, read_write> sort_keys: array<vec2u>;
+
+var<workgroup> sm: array<vec2u, 512>;
+
+fn key_greater(a: vec2u, b: vec2u) -> bool {
+    if (a.x != b.x) {
+        return a.x > b.x;
+    }
+    return a.y < b.y;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sort_prepare(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let padded_n = step_u.params.z;
+    if (gid >= padded_n) {
+        return;
+    }
+    let n = min(atomicLoad(&counters.alive_count), padded_n);
+    if (gid < n) {
+        let slot = alive_out[gid];
+        let d = particles[slot].pos_age.xyz - u.camera_eye_near.xyz;
+        let dist2 = clamp(dot(d, d), 1.0e-6, 1.0e20);
+        sort_keys[gid] = vec2u(bitcast<u32>(dist2), slot);
+    } else {
+        sort_keys[gid] = vec2u(0u, 0xffffffffu);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_local(
+    @builtin(workgroup_id) wid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let base = wid3.x * 512u;
+    let lid = lid3.x;
+    let padded_n = step_u.params.z;
+
+    let g0 = base + lid;
+    let g1 = base + lid + 256u;
+    sm[lid] = select(vec2u(0u, 0xffffffffu), sort_keys[g0], g0 < padded_n);
+    sm[lid + 256u] = select(vec2u(0u, 0xffffffffu), sort_keys[g1], g1 < padded_n);
+    workgroupBarrier();
+
+    for (var k: u32 = 2u; k <= 512u; k = k << 1u) {
+        for (var j: u32 = k >> 1u; j >= 1u; j = j >> 1u) {
+            let pair_in_half = lid & (j - 1u);
+            let pair_block = lid >> countTrailingZeros(j);
+            let lo = pair_block * (j << 1u) + pair_in_half;
+            let hi = lo + j;
+            let global_lo = base + lo;
+            let want_desc = (global_lo & k) == 0u;
+            let a = sm[lo];
+            let b = sm[hi];
+            let a_gt_b = key_greater(a, b);
+            let swap = select(a_gt_b, !a_gt_b, want_desc);
+            if (swap) {
+                sm[lo] = b;
+                sm[hi] = a;
+            }
+            workgroupBarrier();
+        }
+    }
+
+    if (g0 < padded_n) { sort_keys[g0] = sm[lid]; }
+    if (g1 < padded_n) { sort_keys[g1] = sm[lid + 256u]; }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_global(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let k = step_u.params.x;
+    let j = step_u.params.y;
+    let padded_n = step_u.params.z;
+
+    let pair_in_half = gid & (j - 1u);
+    let pair_block = gid / j;
+    let lo = pair_block * (j << 1u) + pair_in_half;
+    let hi = lo + j;
+    if (hi >= padded_n) {
+        return;
+    }
+    let want_desc = (lo & k) == 0u;
+    let a = sort_keys[lo];
+    let b = sort_keys[hi];
+    let a_gt_b = key_greater(a, b);
+    let swap = select(a_gt_b, !a_gt_b, want_desc);
+    if (swap) {
+        sort_keys[lo] = b;
+        sort_keys[hi] = a;
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_bitonic_local_merge(
+    @builtin(workgroup_id) wid3: vec3u,
+    @builtin(local_invocation_id) lid3: vec3u,
+) {
+    let base = wid3.x * 512u;
+    let lid = lid3.x;
+    let k = step_u.params.x;
+    let padded_n = step_u.params.z;
+    let want_desc = (base & k) == 0u;
+
+    let g0 = base + lid;
+    let g1 = base + lid + 256u;
+    sm[lid] = select(vec2u(0u, 0xffffffffu), sort_keys[g0], g0 < padded_n);
+    sm[lid + 256u] = select(vec2u(0u, 0xffffffffu), sort_keys[g1], g1 < padded_n);
+    workgroupBarrier();
+
+    for (var j: u32 = 256u; j >= 1u; j = j >> 1u) {
+        let pair_in_half = lid & (j - 1u);
+        let pair_block = lid >> countTrailingZeros(j);
+        let lo = pair_block * (j << 1u) + pair_in_half;
+        let hi = lo + j;
+        let a = sm[lo];
+        let b = sm[hi];
+        let a_gt_b = key_greater(a, b);
+        let swap = select(a_gt_b, !a_gt_b, want_desc);
+        if (swap) {
+            sm[lo] = b;
+            sm[hi] = a;
+        }
+        workgroupBarrier();
+    }
+
+    if (g0 < padded_n) { sort_keys[g0] = sm[lid]; }
+    if (g1 < padded_n) { sort_keys[g1] = sm[lid + 256u]; }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sort_writeback(@builtin(global_invocation_id) gid3: vec3u) {
+    let gid = gid3.x;
+    let n = min(atomicLoad(&counters.alive_count), u.counts.x);
+    if (gid < n) {
+        let slot = sort_keys[gid].y;
+        if (slot < u.counts.x) {
+            alive_out[gid] = slot;
+        }
+    }
+}
+"#
+
+/// Three Real Indirect Render Modes targeting `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT`:
+///   1. Camera-facing Sprites (`vs_niagara_sprite` / `fs_niagara_sprite`, velocity stretch)
+///   2. Connected GPU Ribbons / Trails (`vs_niagara_ribbon` / `fs_niagara_ribbon`, UV + taper)
+///   3. Instanced 3D Mesh Particles (`vs_niagara_mesh` / `fs_niagara_mesh`, PBR sun + rim lit)
+pub const WGSL_NIAGARA_RENDER: str = r#"struct NiagaraFrameUniform {
+    clip: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    inv_clip: mat4x4<f32>,
+    sun_near: mat4x4<f32>,
+    sun_far: mat4x4<f32>,
+    eye: vec4f,
+    view_dir: vec4f,
+    sun: vec4f,
+}
+
+struct NiagaraSimParams {
+    counts: vec4u,
+    emitter_cfg: vec4u,
+    ribbon_cfg: vec4u,
+    clock: vec4f,
+    emitter_origin: vec4f,
+    emitter_extents: vec4f,
+    init_vel_spread: vec4f,
+    gravity_drag: vec4f,
+    curl_params: vec4f,
+    vortex_pos_str: vec4f,
+    attractor_pos_str: vec4f,
+    collide_plane: vec4f,
+    color_start: vec4f,
+    color_end: vec4f,
+    size_stretch_spin: vec4f,
+    camera_eye_near: vec4f,
+}
+
+struct NiagaraParticle {
+    pos_age: vec4f,
+    vel_life: vec4f,
+    color: vec4f,
+    size_rot_flags: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> cam_u: NiagaraFrameUniform;
+@group(1) @binding(0) var<uniform> u: NiagaraSimParams;
+@group(1) @binding(1) var<storage, read> particles: array<NiagaraParticle>;
+@group(1) @binding(2) var<storage, read> alive_list: array<u32>;
+@group(1) @binding(3) var<storage, read> ribbon_ring: array<u32>;
+
+const FLAG_VELOCITY_STRETCH: u32 = 32u;
+const MODE_SPRITE: u32           = 0u;
+const MODE_RIBBON: u32           = 1u;
+const MODE_MESH: u32             = 2u;
+
+fn cam_basis() -> mat2x3<f32> {
+    let raw_r = vec3f(cam_u.clip[0][0], cam_u.clip[1][0], cam_u.clip[2][0]);
+    let raw_u = vec3f(cam_u.clip[0][1], cam_u.clip[1][1], cam_u.clip[2][1]);
+    let r_l2 = dot(raw_r, raw_r);
+    let u_l2 = dot(raw_u, raw_u);
+    let r = select(vec3f(1.0, 0.0, 0.0), raw_r * inverseSqrt(r_l2), r_l2 > 1.0e-8);
+    let up = select(vec3f(0.0, 1.0, 0.0), raw_u * inverseSqrt(u_l2), u_l2 > 1.0e-8);
+    return mat2x3<f32>(r, up);
+}
+
+fn quat_mul(a: vec4f, b: vec4f) -> vec4f {
+    return vec4f(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    );
+}
+
+fn quat_rot(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn quat_align_y(dir_in: vec3f) -> vec4f {
+    let l2 = dot(dir_in, dir_in);
+    if (l2 <= 1.0e-6) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let d = dir_in * inverseSqrt(l2);
+    let c = clamp(d.y, -1.0, 1.0);
+    if (c > 0.9999) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    if (c < -0.9999) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    let q = vec4f(d.z, 0.0, -d.x, 1.0 + c);
+    return q * inverseSqrt(max(dot(q, q), 1.0e-8));
+}
+
+fn quat_axis_angle(axis: vec3f, angle: f32) -> vec4f {
+    let h = angle * 0.5;
+    return vec4f(axis * sin(h), cos(h));
+}
+
+// ----------------------------------------------------------------------------
+// Mode 0: Camera-Facing Sprites (soft radial + emissive glow + velocity stretch)
+// ----------------------------------------------------------------------------
+
+struct SpriteOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_sprite(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SpriteOut {
+    var out: SpriteOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.uv = vec2f(0.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot = alive_list[iid];
+    if (slot >= cap) { return out; }
+    let p = particles[slot];
+    let bits = bitcast<u32>(p.size_rot_flags.w);
+    if ((bits & 3u) != MODE_SPRITE || (bits & 8u) == 0u || p.color.w <= 0.001) {
+        return out;
+    }
+
+    var corners = array<vec2f, 6>(
+        vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+        vec2f(-1.0, -1.0), vec2f(1.0,  1.0), vec2f(-1.0, 1.0),
+    );
+    let c = corners[vid % 6u];
+    let basis = cam_basis();
+    let cam_r = basis[0];
+    let cam_u_v = basis[1];
+    let radius = max(p.size_rot_flags.x, 0.002);
+
+    var ax_x = cam_r;
+    var ax_y = cam_u_v;
+    var sx = radius;
+    var sy = radius;
+
+    let vel = p.vel_life.xyz;
+    let speed = length(vel);
+    if ((u.counts.w & FLAG_VELOCITY_STRETCH) != 0u && u.size_stretch_spin.z > 0.001 && speed > 0.15) {
+        let vx = dot(vel, cam_r);
+        let vy = dot(vel, cam_u_v);
+        let v2_len = sqrt(vx * vx + vy * vy);
+        if (v2_len > 0.05) {
+            let dir_x = vx / v2_len;
+            let dir_y = vy / v2_len;
+            ax_y = cam_r * dir_x + cam_u_v * dir_y;
+            ax_x = cam_r * dir_y - cam_u_v * dir_x;
+            sy = radius * clamp(1.0 + speed * u.size_stretch_spin.z, 1.0, 6.0);
+        }
+    } else {
+        let ang = p.size_rot_flags.y;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        ax_x = cam_r * ca + cam_u_v * sa;
+        ax_y = -cam_r * sa + cam_u_v * ca;
+    }
+
+    let world_pos = p.pos_age.xyz + ax_x * (c.x * sx) + ax_y * (c.y * sy);
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.uv = c;
+    out.color = p.color;
+    return out;
+}
+
+@fragment
+fn fs_niagara_sprite(in: SpriteOut) -> @location(0) vec4f {
+    let r2 = dot(in.uv, in.uv);
+    if (r2 > 1.0) {
+        discard;
+    }
+    let soft = (1.0 - r2) * (1.0 - r2);
+    let core = exp(-r2 * 4.5);
+    let alpha = clamp(in.color.w * (soft * 0.85 + core * 0.35), 0.0, 1.0);
+    let rgb = in.color.rgb * (0.75 + core * 0.85);
+    return vec4f(rgb, alpha);
+}
+
+// ----------------------------------------------------------------------------
+// Mode 1: Connected GPU Ribbons / Trails (camera-aligned quads + UV + taper)
+// ----------------------------------------------------------------------------
+
+struct RibbonOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_ribbon(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> RibbonOut {
+    var out: RibbonOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.uv = vec2f(0.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot_a = alive_list[iid];
+    if (slot_a >= cap) { return out; }
+    let pa = particles[slot_a];
+    let bits_a = bitcast<u32>(pa.size_rot_flags.w);
+    if ((bits_a & 3u) != MODE_RIBBON || (bits_a & 8u) == 0u) { return out; }
+
+    let group_a = (bits_a >> 4u) & 1023u;
+    let seq_a = (bits_a >> 14u) & 1023u;
+    if (seq_a == 0u) { return out; }
+
+    let prev_ring = (group_a & 255u) * 256u + ((seq_a - 1u) & 255u);
+    let slot_b = ribbon_ring[prev_ring];
+    if (slot_b >= cap || slot_b == slot_a) { return out; }
+    let pb = particles[slot_b];
+    let bits_b = bitcast<u32>(pb.size_rot_flags.w);
+    if ((bits_b & 3u) != MODE_RIBBON || (bits_b & 8u) == 0u) { return out; }
+    let group_b = (bits_b >> 4u) & 1023u;
+    let seq_b = (bits_b >> 14u) & 1023u;
+    if (group_b != group_a || seq_b + 1u != seq_a) { return out; }
+
+    let pos_a = pa.pos_age.xyz;
+    let pos_b = pb.pos_age.xyz;
+    let seg = pos_a - pos_b;
+    let seg_l2 = dot(seg, seg);
+    if (seg_l2 <= 1.0e-7 || seg_l2 > 64.0) { return out; }
+
+    let tang = seg * inverseSqrt(seg_l2);
+    let mid = (pos_a + pos_b) * 0.5;
+    let to_eye = cam_u.eye.xyz - mid;
+    let eye_l2 = dot(to_eye, to_eye);
+    let view_v = select(vec3f(0.0, 0.0, 1.0), to_eye * inverseSqrt(eye_l2), eye_l2 > 1.0e-6);
+    let raw_side = cross(tang, view_v);
+    let side_l2 = dot(raw_side, raw_side);
+    let side = select(vec3f(1.0, 0.0, 0.0), raw_side * inverseSqrt(side_l2), side_l2 > 1.0e-6);
+
+    let t_a = clamp(pa.pos_age.w / max(pa.vel_life.w, 1.0e-4), 0.0, 1.0);
+    let t_b = clamp(pb.pos_age.w / max(pb.vel_life.w, 1.0e-4), 0.0, 1.0);
+    let w_a = max(pa.size_rot_flags.x * (1.0 - 0.72 * t_a), 0.004);
+    let w_b = max(pb.size_rot_flags.x * (1.0 - 0.72 * t_b), 0.004);
+
+    // 6-vertex quad connecting B (end=0) to A (end=1)
+    var end_sel = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+    var side_sel = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
+    let idx = vid % 6u;
+    let is_a = end_sel[idx] > 0.5;
+    let s_sgn = side_sel[idx];
+
+    let base_pos = select(pos_b, pos_a, is_a);
+    let half_w = select(w_b, w_a, is_a);
+    let world_pos = base_pos + side * (s_sgn * half_w);
+
+    let u_coord = select(f32(seq_b), f32(seq_a), is_a) * 0.125;
+    let v_coord = s_sgn * 0.5 + 0.5;
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.uv = vec2f(u_coord, v_coord);
+    out.color = select(pb.color, pa.color, is_a);
+    return out;
+}
+
+@fragment
+fn fs_niagara_ribbon(in: RibbonOut) -> @location(0) vec4f {
+    let across = sin(clamp(in.uv.y, 0.0, 1.0) * 3.14159265);
+    let core = pow(across, 2.2);
+    let pulse = 0.85 + 0.25 * sin(in.uv.x * 6.2831853 - u.clock.x * 6.0);
+    let alpha = clamp(in.color.w * pow(across, 0.8), 0.0, 1.0);
+    let rgb = in.color.rgb * (0.65 + core * 0.85) * pulse;
+    return vec4f(rgb, alpha);
+}
+
+// ----------------------------------------------------------------------------
+// Mode 2: Instanced 3D Mesh Particles (lit velocity+spin oriented 3D shards)
+// ----------------------------------------------------------------------------
+
+struct MeshVertIn {
+    @location(0) pos: vec3f,
+    @location(1) norm: vec3f,
+}
+
+struct MeshOut {
+    @builtin(position) clip_pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) world_norm: vec3f,
+    @location(2) color: vec4f,
+}
+
+@vertex
+fn vs_niagara_mesh(
+    v: MeshVertIn,
+    @builtin(instance_index) iid: u32,
+) -> MeshOut {
+    var out: MeshOut;
+    out.clip_pos = vec4f(2.0, 2.0, 2.0, 1.0);
+    out.world_pos = vec3f(0.0, 0.0, 0.0);
+    out.world_norm = vec3f(0.0, 1.0, 0.0);
+    out.color = vec4f(0.0, 0.0, 0.0, 0.0);
+
+    let cap = u.counts.x;
+    if (iid >= cap) { return out; }
+    let slot = alive_list[iid];
+    if (slot >= cap) { return out; }
+    let p = particles[slot];
+    let bits = bitcast<u32>(p.size_rot_flags.w);
+    if ((bits & 3u) != MODE_MESH || (bits & 8u) == 0u) { return out; }
+
+    let q_vel = quat_align_y(p.vel_life.xyz);
+    let ax_seed = f32((slot * 2654435761u) & 1023u) * (6.2831853 / 1024.0);
+    let spin_axis = normalize(vec3f(cos(ax_seed), 0.7, sin(ax_seed)));
+    let q_spin = quat_axis_angle(spin_axis, p.size_rot_flags.y);
+    let q = quat_mul(q_vel, q_spin);
+
+    let scale = max(p.size_rot_flags.x, 0.01);
+    let world_pos = p.pos_age.xyz + quat_rot(q, v.pos * scale);
+    let rn = quat_rot(q, v.norm);
+    let rn_l2 = dot(rn, rn);
+    let world_norm = select(vec3f(0.0, 1.0, 0.0), rn * inverseSqrt(rn_l2), rn_l2 > 1.0e-8);
+
+    out.clip_pos = cam_u.clip * vec4f(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_norm = world_norm;
+    out.color = p.color;
+    return out;
+}
+
+@fragment
+fn fs_niagara_mesh(in: MeshOut) -> @location(0) vec4f {
+    let n_l2 = dot(in.world_norm, in.world_norm);
+    let n = select(vec3f(0.0, 1.0, 0.0), in.world_norm * inverseSqrt(n_l2), n_l2 > 1.0e-8);
+    let sun_raw = cam_u.sun.xyz;
+    let sun_l2 = dot(sun_raw, sun_raw);
+    let sun_dir = select(vec3f(0.38, 0.82, 0.43), sun_raw * inverseSqrt(sun_l2), sun_l2 > 1.0e-5);
+    let sun_str = select(2.4, clamp(cam_u.sun.w, 0.6, 8.0), cam_u.sun.w > 0.05);
+
+    let ndotl = max(dot(n, sun_dir), 0.0);
+    let to_eye = cam_u.eye.xyz - in.world_pos;
+    let eye_l2 = dot(to_eye, to_eye);
+    let view_v = select(vec3f(0.0, 0.0, 1.0), to_eye * inverseSqrt(eye_l2), eye_l2 > 1.0e-6);
+    let half_raw = sun_dir + view_v;
+    let h_l2 = dot(half_raw, half_raw);
+    let half_v = select(n, half_raw * inverseSqrt(h_l2), h_l2 > 1.0e-6);
+    let spec = pow(max(dot(n, half_v), 0.0), 32.0) * 0.45 * ndotl * sun_str;
+    let fresnel = pow(1.0 - max(dot(n, view_v), 0.0), 3.0) * 0.35;
+
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let amb = mix(vec3f(0.16, 0.14, 0.13), vec3f(0.36, 0.42, 0.52), hemi);
+    let lit = in.color.rgb * (amb + vec3f(ndotl * sun_str * 0.9 + fresnel)) + vec3f(spec);
+    return vec4f(lit, 1.0);
+}
+"#
+
+// ============================================================================
+// Configuration, Sort Schedule & Faceted 3D Shard Mesh Helpers
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GpuNiagaraConfig {
+    pub capacity: u32
+    pub enable_sort: bool
+    pub sort_capacity: u32
+}
+
+pub fn GpuNiagaraConfig.default_for(capacity: u32, enable_sort: bool) -> GpuNiagaraConfig {
+    let clamped = if capacity < NIAGARA_WG_SIZE { NIAGARA_WG_SIZE }
+        else if capacity > NIAGARA_MAX_CAPACITY { NIAGARA_MAX_CAPACITY }
+        else { capacity }
+    let sc = if enable_sort { niagara_next_pow2(if clamped < NIAGARA_SORT_BLOCK { NIAGARA_SORT_BLOCK } else { clamped }) } else { 0u32 }
+    GpuNiagaraConfig { capacity: clamped, enable_sort, sort_capacity: sc }
+}
+
+@deterministic
+pub fn niagara_next_pow2(v: u32) -> u32 {
+    let p: u32 = 1u32
+    while p < v && p < 0x8000_0000u32 { p = p * 2u32 }
+    p
+}
+
+/// Computes the ordered list of `(k, j)` bitonic merge steps above `NIAGARA_SORT_BLOCK = 512`.
+/// Entries with `j == 0` invoke `cs_bitonic_local_merge` (shared-memory `j = 256..1` merge).
+@deterministic
+pub fn niagara_bitonic_schedule(padded_n: u32) -> Vec<[u32; 2]> {
+    let steps = Vec.new<[u32; 2]>()
+    let n = niagara_next_pow2(if padded_n < NIAGARA_SORT_BLOCK { NIAGARA_SORT_BLOCK } else { padded_n })
+    let k = NIAGARA_SORT_BLOCK * 2u32
+    while k <= n {
+        let j = k / 2u32
+        while j >= NIAGARA_SORT_BLOCK {
+            steps.push([k, j])
+            j = j / 2u32
+        }
+        steps.push([k, 0u32]) // local shared-memory merge for j = 256..1
+        k = k * 2u32
+    }
+    steps
+}
+
+priv fn niagara_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn niagara_push_vert(mut out: Vec<u8>, p: [f32; 3], n: [f32; 3]) {
+    push_f32_raw_le(mut out, p[0u64]); push_f32_raw_le(mut out, p[1u64]); push_f32_raw_le(mut out, p[2u64])
+    push_f32_raw_le(mut out, n[0u64]); push_f32_raw_le(mut out, n[1u64]); push_f32_raw_le(mut out, n[2u64])
+}
+
+/// Builds a 24-vertex (576 B) / 24-index (48 B) faceted crystal/debris 3D shard mesh
+/// elongated along `+Y` so velocity orientation and tumbling spin read crisply.
+priv fn niagara_build_shard_mesh() -> (Vec<u8>, Vec<u8>) {
+    let verts: [[f32; 3]; 6] = [
+        [ 0.0f32,  0.85f32,  0.0f32], // 0: +Y tip
+        [ 0.42f32, 0.0f32,   0.0f32], // 1: +X
+        [ 0.0f32,  0.0f32,   0.42f32], // 2: +Z
+        [-0.42f32, 0.0f32,   0.0f32], // 3: -X
+        [ 0.0f32,  0.0f32,  -0.42f32], // 4: -Z
+        [ 0.0f32, -0.55f32,  0.0f32], // 5: -Y tail
+    ]
+    let tris: [[u64; 3]; 8] = [
+        [0u64, 2u64, 1u64], [0u64, 3u64, 2u64], [0u64, 4u64, 3u64], [0u64, 1u64, 4u64],
+        [5u64, 1u64, 2u64], [5u64, 2u64, 3u64], [5u64, 3u64, 4u64], [5u64, 4u64, 1u64],
+    ]
+    let vb = Vec.with_capacity<u8>(24u64 * 24u64)
+    let ib = Vec.with_capacity<u8>(24u64 * 2u64)
+    let vi_out: u16 = 0u16
+    for ti in 0u64..8u64 {
+        let p0 = verts[tris[ti][0u64]]
+        let p1 = verts[tris[ti][1u64]]
+        let p2 = verts[tris[ti][2u64]]
+        let e1 = [p1[0u64] - p0[0u64], p1[1u64] - p0[1u64], p1[2u64] - p0[2u64]]
+        let e2 = [p2[0u64] - p0[0u64], p2[1u64] - p0[1u64], p2[2u64] - p0[2u64]]
+        let nx = e1[1u64] * e2[2u64] - e1[2u64] * e2[1u64]
+        let ny = e1[2u64] * e2[0u64] - e1[0u64] * e2[2u64]
+        let nz = e1[0u64] * e2[1u64] - e1[1u64] * e2[0u64]
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        let inv = if len > 1.0e-6f32 { 1.0f32 / len } else { 1.0f32 }
+        let n = [nx * inv, ny * inv, nz * inv]
+        niagara_push_vert(mut vb, p0, n)
+        niagara_push_vert(mut vb, p1, n)
+        niagara_push_vert(mut vb, p2, n)
+        niagara_push_u16_le(mut ib, vi_out)
+        niagara_push_u16_le(mut ib, vi_out + 1u16)
+        niagara_push_u16_le(mut ib, vi_out + 2u16)
+        vi_out += 3u16
+    }
+    (move vb, move ib)
+}
+
+priv fn pack_niagara_sim_bytes(u: NiagaraSimParamsGpu) -> Vec<u8> {
+    let raw = std.pod.to_bytes<NiagaraSimParamsGpu>(u)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out
+}
+
+priv fn pack_niagara_cam_bytes(c: NiagaraCamProjGpu) -> Vec<u8> {
+    let raw = std.pod.to_bytes<NiagaraCamProjGpu>(c)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out
+}
+
+priv fn niagara_entry_buf(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size: buf.size.to_u32()
+    }
+}
+
+priv fn niagara_entry_dyn(binding: u32, buf: pe_gpu_abi.Buffer, size: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size
+    }
+}
+
+priv fn niagara_entry_tex(binding: u32, view_id: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+        res_id: view_id
+        offset: 0u32
+        size: 0u32
+    }
+}
+
+priv fn niagara_mk_buf(
+    mut dev: pe_gpu_abi.GpuDevice,
+    label: str,
+    size: u64,
+    usage_bits: u32,
+) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    let sz = if size < 16u64 { 16u64 } else { size }
+    dev.create_buffer(label, gpu.BufferDesc {
+        size: sz
+        usage: gpu.BufferUsage.from_bits(usage_bits)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+/// Static WGSL contract verification helper for unit tests.
+pub fn validate_niagara_wgsl_contracts() -> bool {
+    WGSL_NIAGARA_INDIRECT.contains("fn cs_prepare_spawn()")
+        && WGSL_NIAGARA_INDIRECT.contains("fn cs_prepare_sim()")
+        && WGSL_NIAGARA_INDIRECT.contains("fn cs_finalize()")
+        && WGSL_NIAGARA_SIM.contains("fn cs_init_dead_list(")
+        && WGSL_NIAGARA_SIM.contains("fn cs_spawn(")
+        && WGSL_NIAGARA_SIM.contains("fn cs_simulate(")
+        && WGSL_NIAGARA_SIM.contains("fn curl_noise_3d(")
+        && WGSL_NIAGARA_SIM.contains("atomicSub(&counters.dead_count")
+        && WGSL_NIAGARA_SORT.contains("fn cs_sort_prepare(")
+        && WGSL_NIAGARA_SORT.contains("fn cs_bitonic_local(")
+        && WGSL_NIAGARA_SORT.contains("fn cs_bitonic_global(")
+        && WGSL_NIAGARA_SORT.contains("fn cs_bitonic_local_merge(")
+        && WGSL_NIAGARA_SORT.contains("fn cs_sort_writeback(")
+        && WGSL_NIAGARA_RENDER.contains("fn vs_niagara_sprite(")
+        && WGSL_NIAGARA_RENDER.contains("fn fs_niagara_sprite(")
+        && WGSL_NIAGARA_RENDER.contains("fn vs_niagara_ribbon(")
+        && WGSL_NIAGARA_RENDER.contains("fn fs_niagara_ribbon(")
+        && WGSL_NIAGARA_RENDER.contains("fn vs_niagara_mesh(")
+        && WGSL_NIAGARA_RENDER.contains("fn fs_niagara_mesh(")
+}
+
+// ============================================================================
+// `GpuNiagaraStage`: 1M+ Persistent GPU Particle, Ribbon & Mesh VFX Stage
+// ============================================================================
+
+pub struct GpuNiagaraStage {
+    pub capacity: u32
+    pub enable_sort: bool
+    pub sort_capacity: u32
+    pub initialized: bool
+    pub ping: bool              // false: alive_in=a -> alive_out=b; true: alive_in=b -> alive_out=a
+    pub frame_count: u64
+    pub last_spawn_req: u32
+    pub last_flags: u32
+    pub last_render_mode: u32
+    pub ribbon_seq_cursor: u32
+    pub mesh_index_count: u32
+    pub frame_layout_id: u32
+    pub frame_layout_lease: gpu.ResourceId
+    pub device_gen: u64
+    pub active_depth_view_id: u32
+
+    // Persistent GPU storage, indirect, uniform & mesh buffers
+    pub particles_buf: pe_gpu_abi.Buffer
+    pub dead_list_buf: pe_gpu_abi.Buffer
+    pub alive_a_buf: pe_gpu_abi.Buffer
+    pub alive_b_buf: pe_gpu_abi.Buffer
+    pub counters_buf: pe_gpu_abi.Buffer
+    pub indirect_buf: pe_gpu_abi.Buffer
+    pub ribbon_ring_buf: pe_gpu_abi.Buffer
+    pub sim_uniform_buf: pe_gpu_abi.Buffer
+    pub cam_proj_buf: pe_gpu_abi.Buffer
+    pub sort_keys_buf: pe_gpu_abi.Buffer
+    pub sort_params_buf: pe_gpu_abi.Buffer
+    pub mesh_vb: pe_gpu_abi.Buffer
+    pub mesh_ib: pe_gpu_abi.Buffer
+
+    // 1x1 fallback Reverse-Z depth texture when scene depth collision is disabled
+    pub dummy_depth_img: pe_gpu_abi.Image
+    pub dummy_depth_view: pe_gpu_abi.ImageView
+
+    // Layouts & Shader Modules
+    pub sim_bgl: pe_gpu_abi.BindGroupLayout
+    pub indirect_bgl: pe_gpu_abi.BindGroupLayout
+    pub sort_bgl: pe_gpu_abi.BindGroupLayout
+    pub draw_bgl: pe_gpu_abi.BindGroupLayout
+    pub sim_pl: pe_gpu_abi.PipelineLayout
+    pub indirect_pl: pe_gpu_abi.PipelineLayout
+    pub sort_pl: pe_gpu_abi.PipelineLayout
+    pub draw_pl: pe_gpu_abi.PipelineLayout
+    pub sim_shader: pe_gpu_abi.ShaderModule
+    pub indirect_shader: pe_gpu_abi.ShaderModule
+    pub sort_shader: pe_gpu_abi.ShaderModule
+    pub draw_shader: pe_gpu_abi.ShaderModule
+
+    // Compute Pipelines (11 entry points)
+    pub init_dead_pipe: pe_gpu_abi.ComputePipeline
+    pub prepare_spawn_pipe: pe_gpu_abi.ComputePipeline
+    pub spawn_pipe: pe_gpu_abi.ComputePipeline
+    pub prepare_sim_pipe: pe_gpu_abi.ComputePipeline
+    pub simulate_pipe: pe_gpu_abi.ComputePipeline
+    pub finalize_pipe: pe_gpu_abi.ComputePipeline
+    pub sort_prepare_pipe: pe_gpu_abi.ComputePipeline
+    pub sort_local_pipe: pe_gpu_abi.ComputePipeline
+    pub sort_global_pipe: pe_gpu_abi.ComputePipeline
+    pub sort_local_merge_pipe: pe_gpu_abi.ComputePipeline
+    pub sort_writeback_pipe: pe_gpu_abi.ComputePipeline
+
+    // Render Pipelines (5 pipelines across 3 indirect draw modes)
+    pub sprite_alpha_pipe: pe_gpu_abi.RenderPipeline
+    pub sprite_add_pipe: pe_gpu_abi.RenderPipeline
+    pub ribbon_alpha_pipe: pe_gpu_abi.RenderPipeline
+    pub ribbon_add_pipe: pe_gpu_abi.RenderPipeline
+    pub mesh_pipe: pe_gpu_abi.RenderPipeline
+
+    // Ping-Pong BindGroups
+    pub sim_bg_ab: pe_gpu_abi.BindGroup
+    pub sim_bg_ba: pe_gpu_abi.BindGroup
+    pub indirect_bg: pe_gpu_abi.BindGroup
+    pub sort_bg_a: pe_gpu_abi.BindGroup // sorts alive_b (output of phase 0)
+    pub sort_bg_b: pe_gpu_abi.BindGroup // sorts alive_a (output of phase 1)
+    pub draw_bg_a: pe_gpu_abi.BindGroup // draws alive_b (output of phase 0)
+    pub draw_bg_b: pe_gpu_abi.BindGroup // draws alive_a (output of phase 1)
+
+    // Precomputed bitonic merge schedule (each entry maps 1:1 to a 256 B slot in `sort_params_buf`)
+    pub sort_steps: Vec<[u32; 2]>
+}
+
+/// Allocates all persistent GPU Niagara buffers, shaders, compute & indirect render pipelines.
+pub fn GpuNiagaraStage.create(
+    mut dev: pe_gpu_abi.GpuDevice,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
+    cfg: GpuNiagaraConfig,
+) -> GpuNiagaraStage fails { pe_plugin.PluginError } {
+    let cap = if cfg.capacity < NIAGARA_WG_SIZE { NIAGARA_WG_SIZE }
+        else if cfg.capacity > NIAGARA_MAX_CAPACITY { NIAGARA_MAX_CAPACITY }
+        else { cfg.capacity }
+    let cap64 = cap.to_u64()
+    let sort_cap = if cfg.enable_sort {
+        let sc = if cfg.sort_capacity >= NIAGARA_SORT_BLOCK { cfg.sort_capacity } else { cap }
+        niagara_next_pow2(if sc < NIAGARA_SORT_BLOCK { NIAGARA_SORT_BLOCK } else { sc })
+    } else {
+        0u32
+    }
+
+    let rw_copy = gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST
+    let particles_buf = niagara_mk_buf(mut dev, "niagara_particles", cap64 * 64u64, rw_copy)?
+    let dead_list_buf = niagara_mk_buf(mut dev, "niagara_dead_list", cap64 * 4u64, rw_copy)?
+    let alive_a_buf = niagara_mk_buf(mut dev, "niagara_alive_a", cap64 * 4u64, rw_copy)?
+    let alive_b_buf = niagara_mk_buf(mut dev, "niagara_alive_b", cap64 * 4u64, rw_copy)?
+    let counters_buf = niagara_mk_buf(mut dev, "niagara_counters", 64u64, rw_copy)?
+    let indirect_buf = niagara_mk_buf(mut dev, "niagara_indirect", 64u64, rw_copy | gpu.BUF_INDIRECT)?
+    let ribbon_ring_buf = niagara_mk_buf(mut dev, "niagara_ribbon_ring", NIAGARA_RIBBON_RING_WORDS * 4u64, rw_copy)?
+    let sim_uniform_buf = niagara_mk_buf(mut dev, "niagara_sim_uniform", 256u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let cam_proj_buf = niagara_mk_buf(mut dev, "niagara_cam_proj", 128u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+
+    let sort_steps = if sort_cap > 0u32 { niagara_bitonic_schedule(sort_cap) } else { Vec.new<[u32; 2]>() }
+    let sort_keys_bytes = if sort_cap > 0u32 { sort_cap.to_u64() * 8u64 } else { 16u64 }
+    let sort_keys_buf = niagara_mk_buf(mut dev, "niagara_sort_keys", sort_keys_bytes, rw_copy)?
+
+    // Slot 0 of `sort_params_buf` holds `(0, 0, sort_cap, 0)` for `cs_sort_prepare` / `cs_bitonic_local`;
+    // slots `1 .. sort_steps.len()` hold each `(k, j, sort_cap, 0)` step at 256-byte stride!
+    let sort_slots = 1u64 + sort_steps.len()
+    let sort_params_bytes = sort_slots * NIAGARA_SORT_STEP_STRIDE.to_u64()
+    let sort_params_buf = niagara_mk_buf(mut dev, "niagara_sort_params", sort_params_bytes, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    let sp_data = Vec.filled<u8>(sort_params_bytes, 0u8)
+    let write_u32_at = |mut dst: Vec<u8>, off: u64, val: u32| {
+        dst[off] = (val & 0xffu32).to_u8()
+        dst[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+        dst[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+        dst[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+    }
+    write_u32_at(mut sp_data, 8u64, sort_cap)
+    for si in 0u64..sort_steps.len() {
+        let base = (si + 1u64) * NIAGARA_SORT_STEP_STRIDE.to_u64()
+        write_u32_at(mut sp_data, base, sort_steps[si][0u64])
+        write_u32_at(mut sp_data, base + 4u64, sort_steps[si][1u64])
+        write_u32_at(mut sp_data, base + 8u64, sort_cap)
+    }
+    dev.queue_write_buffer(sort_params_buf, 0u32, sp_data.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Upload default 3D faceted crystal/debris shard mesh VB + IB
+    let (vb_bytes, ib_bytes) = niagara_build_shard_mesh()
+    let mesh_vb = niagara_mk_buf(mut dev, "niagara_mesh_vb", vb_bytes.len(), gpu.BUF_VERTEX | gpu.BUF_COPY_DST)?
+    let mesh_ib = niagara_mk_buf(mut dev, "niagara_mesh_ib", ib_bytes.len(), gpu.BUF_INDEX | gpu.BUF_COPY_DST)?
+    dev.queue_write_buffer(mesh_vb, 0u32, vb_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    dev.queue_write_buffer(mesh_ib, 0u32, ib_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Seed default uniforms so first bind is always valid
+    let def_sim = pack_niagara_sim_bytes(NiagaraSimParamsGpu.default_for(cap))
+    let def_cam = pack_niagara_cam_bytes(NiagaraCamProjGpu.default_for(1280u32, 720u32))
+    dev.queue_write_buffer(sim_uniform_buf, 0u32, def_sim.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    dev.queue_write_buffer(cam_proj_buf, 0u32, def_cam.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // 1x1 fallback Reverse-Z depth texture
+    let dummy_depth_img = dev.create_image("niagara_dummy_depth", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, mips: 1u32, samples: 1u32
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+        dimension: pe_gpu_abi.TEX_2D
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let dummy_depth_view = dev.create_image_view(dummy_depth_img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        dimension: pe_gpu_abi.VIEW_2D
+        aspect: pe_gpu_abi.ASPECT_DEPTH
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Explicit BindGroupLayouts
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+    let v_only = pe_gpu_abi.STAGE_VERTEX
+    let uni = pe_gpu_abi.BIND_UNIFORM
+    let ro = pe_gpu_abi.BIND_READ_STORAGE
+    let rw = pe_gpu_abi.BIND_STORAGE
+
+    let sim_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, uni),
+        pe_gpu_abi.Slot.buffer(1u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(2u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(4u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(5u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(6u32, cs, rw),
+        pe_gpu_abi.Slot.texture(7u32, cs, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.buffer(8u32, cs, uni),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let indirect_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, uni),
+        pe_gpu_abi.Slot.buffer(1u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(2u32, cs, rw),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sort_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, uni),
+        pe_gpu_abi.Slot.moving_buffer(1u32, cs, uni, 16u32),
+        pe_gpu_abi.Slot.buffer(2u32, cs, ro),
+        pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(4u32, cs, rw),
+        pe_gpu_abi.Slot.buffer(5u32, cs, rw),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let draw_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, vf, uni),
+        pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+        pe_gpu_abi.Slot.buffer(2u32, v_only, ro),
+        pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // PipelineLayouts & ShaderModules
+    let sim_pl = dev.create_pipeline_layout([sim_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let indirect_pl = dev.create_pipeline_layout([indirect_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_pl = dev.create_pipeline_layout([sort_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let draw_pl = dev.create_pipeline_layout([frame_layout, draw_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sim_shader = dev.create_shader_module("niagara_sim", WGSL_NIAGARA_SIM) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let indirect_shader = dev.create_shader_module("niagara_indirect", WGSL_NIAGARA_INDIRECT) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_shader = dev.create_shader_module("niagara_sort", WGSL_NIAGARA_SORT) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let draw_shader = dev.create_shader_module("niagara_render", WGSL_NIAGARA_RENDER) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Compute Pipelines
+    let empty_c: [pe_gpu_abi.Constant; 0] = []
+    let init_dead_pipe = dev.create_wide_compute("niagara_init_dead", sim_pl.id, sim_shader, "cs_init_dead_list", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let prepare_spawn_pipe = dev.create_wide_compute("niagara_prepare_spawn", indirect_pl.id, indirect_shader, "cs_prepare_spawn", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let spawn_pipe = dev.create_wide_compute("niagara_spawn", sim_pl.id, sim_shader, "cs_spawn", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let prepare_sim_pipe = dev.create_wide_compute("niagara_prepare_sim", indirect_pl.id, indirect_shader, "cs_prepare_sim", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let simulate_pipe = dev.create_wide_compute("niagara_simulate", sim_pl.id, sim_shader, "cs_simulate", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let finalize_pipe = dev.create_wide_compute("niagara_finalize", indirect_pl.id, indirect_shader, "cs_finalize", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_prepare_pipe = dev.create_wide_compute("niagara_sort_prepare", sort_pl.id, sort_shader, "cs_sort_prepare", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_local_pipe = dev.create_wide_compute("niagara_sort_local", sort_pl.id, sort_shader, "cs_bitonic_local", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_global_pipe = dev.create_wide_compute("niagara_sort_global", sort_pl.id, sort_shader, "cs_bitonic_global", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_local_merge_pipe = dev.create_wide_compute("niagara_sort_local_merge", sort_pl.id, sort_shader, "cs_bitonic_local_merge", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sort_writeback_pipe = dev.create_wide_compute("niagara_sort_writeback", sort_pl.id, sort_shader, "cs_sort_writeback", empty_c) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Render Pipelines (single HDR FMT_RGBA16FLOAT + Reverse-Z FMT_DEPTH32FLOAT)
+    let blend_alpha = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+    }
+    let blend_add = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+    }
+    let depth_ro = pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: false, compare: pe_gpu_abi.CMP_GREATER_EQUAL }
+    let depth_rw = pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_GREATER_EQUAL }
+
+    let sprite_alpha_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "niagara_sprite_alpha"
+        layout: draw_pl.id
+        vertex: draw_shader, vertex_entry: "vs_niagara_sprite"
+        fragment: .Some(draw_shader), fragment_entry: "fs_niagara_sprite"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_ALL, blend: .Some(blend_alpha) }]
+        depth: .Some(depth_ro), topology: pe_gpu_abi.TRIANGLES, cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sprite_add_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "niagara_sprite_add"
+        layout: draw_pl.id
+        vertex: draw_shader, vertex_entry: "vs_niagara_sprite"
+        fragment: .Some(draw_shader), fragment_entry: "fs_niagara_sprite"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_ALL, blend: .Some(blend_add) }]
+        depth: .Some(depth_ro), topology: pe_gpu_abi.TRIANGLES, cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let ribbon_alpha_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "niagara_ribbon_alpha"
+        layout: draw_pl.id
+        vertex: draw_shader, vertex_entry: "vs_niagara_ribbon"
+        fragment: .Some(draw_shader), fragment_entry: "fs_niagara_ribbon"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_ALL, blend: .Some(blend_alpha) }]
+        depth: .Some(depth_ro), topology: pe_gpu_abi.TRIANGLES, cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let ribbon_add_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "niagara_ribbon_add"
+        layout: draw_pl.id
+        vertex: draw_shader, vertex_entry: "vs_niagara_ribbon"
+        fragment: .Some(draw_shader), fragment_entry: "fs_niagara_ribbon"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_ALL, blend: .Some(blend_add) }]
+        depth: .Some(depth_ro), topology: pe_gpu_abi.TRIANGLES, cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let mesh_pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "niagara_mesh_3d"
+        layout: draw_pl.id
+        vertex: draw_shader, vertex_entry: "vs_niagara_mesh"
+        buffers: [pe_gpu_abi.VertexLayout {
+            stride: 24u32
+            step: pe_gpu_abi.STEP_VERTEX
+            attributes: [
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 0u32, location: 0u32 }
+                pe_gpu_abi.Attribute { format: pe_gpu_abi.ATTR_FLOAT32X3, offset: 12u32, location: 1u32 }
+            ]
+        }]
+        fragment: .Some(draw_shader), fragment_entry: "fs_niagara_mesh"
+        targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, write: pe_gpu_abi.WRITE_ALL, blend: .None }]
+        depth: .Some(depth_rw), topology: pe_gpu_abi.TRIANGLES, cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // Ping-Pong BindGroups
+    let sim_bg_ab = dev.create_bind_group(sim_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_buf(1u32, particles_buf),
+        niagara_entry_buf(2u32, dead_list_buf),
+        niagara_entry_buf(3u32, alive_a_buf),
+        niagara_entry_buf(4u32, alive_b_buf),
+        niagara_entry_buf(5u32, counters_buf),
+        niagara_entry_buf(6u32, ribbon_ring_buf),
+        niagara_entry_tex(7u32, dummy_depth_view.id),
+        niagara_entry_buf(8u32, cam_proj_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sim_bg_ba = dev.create_bind_group(sim_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_buf(1u32, particles_buf),
+        niagara_entry_buf(2u32, dead_list_buf),
+        niagara_entry_buf(3u32, alive_b_buf),
+        niagara_entry_buf(4u32, alive_a_buf),
+        niagara_entry_buf(5u32, counters_buf),
+        niagara_entry_buf(6u32, ribbon_ring_buf),
+        niagara_entry_tex(7u32, dummy_depth_view.id),
+        niagara_entry_buf(8u32, cam_proj_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let indirect_bg = dev.create_bind_group(indirect_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_buf(1u32, counters_buf),
+        niagara_entry_buf(2u32, indirect_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sort_bg_a = dev.create_bind_group(sort_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_dyn(1u32, sort_params_buf, 16u32),
+        niagara_entry_buf(2u32, particles_buf),
+        niagara_entry_buf(3u32, alive_b_buf),
+        niagara_entry_buf(4u32, counters_buf),
+        niagara_entry_buf(5u32, sort_keys_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sort_bg_b = dev.create_bind_group(sort_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_dyn(1u32, sort_params_buf, 16u32),
+        niagara_entry_buf(2u32, particles_buf),
+        niagara_entry_buf(3u32, alive_a_buf),
+        niagara_entry_buf(4u32, counters_buf),
+        niagara_entry_buf(5u32, sort_keys_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let draw_bg_a = dev.create_bind_group(draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_buf(1u32, particles_buf),
+        niagara_entry_buf(2u32, alive_b_buf),
+        niagara_entry_buf(3u32, ribbon_ring_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let draw_bg_b = dev.create_bind_group(draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, sim_uniform_buf),
+        niagara_entry_buf(1u32, particles_buf),
+        niagara_entry_buf(2u32, alive_a_buf),
+        niagara_entry_buf(3u32, ribbon_ring_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    GpuNiagaraStage {
+        capacity: cap
+        enable_sort: cfg.enable_sort && sort_cap > 0u32
+        sort_capacity: sort_cap
+        initialized: false
+        ping: false
+        frame_count: 0u64
+        last_spawn_req: 0u32
+        last_flags: 0u32
+        last_render_mode: NIAGARA_MODE_SPRITE
+        ribbon_seq_cursor: 0u32
+        mesh_index_count: NIAGARA_MESH_INDEX_COUNT
+        frame_layout_id: frame_layout.id
+        frame_layout_lease: frame_layout.lease
+        device_gen: dev.device_gen
+        active_depth_view_id: dummy_depth_view.id
+        particles_buf, dead_list_buf, alive_a_buf, alive_b_buf
+        counters_buf, indirect_buf, ribbon_ring_buf
+        sim_uniform_buf, cam_proj_buf, sort_keys_buf, sort_params_buf
+        mesh_vb, mesh_ib
+        dummy_depth_img, dummy_depth_view
+        sim_bgl, indirect_bgl, sort_bgl, draw_bgl
+        sim_pl, indirect_pl, sort_pl, draw_pl
+        sim_shader, indirect_shader, sort_shader, draw_shader
+        init_dead_pipe, prepare_spawn_pipe, spawn_pipe, prepare_sim_pipe, simulate_pipe, finalize_pipe
+        sort_prepare_pipe, sort_local_pipe, sort_global_pipe, sort_local_merge_pipe, sort_writeback_pipe
+        sprite_alpha_pipe, sprite_add_pipe, ribbon_alpha_pipe, ribbon_add_pipe, mesh_pipe
+        sim_bg_ab, sim_bg_ba, indirect_bg, sort_bg_a, sort_bg_b, draw_bg_a, draw_bg_b
+        sort_steps: move sort_steps
+    }
+}
+
+/// Rebinds `sim_bg_ab` and `sim_bg_ba` to a live Reverse-Z scene `FMT_DEPTH32FLOAT` texture
+/// view for screen-space depth collision bounce (retiring old bind groups cleanly -> 0 leaks).
+pub fn GpuNiagaraStage.attach_scene_depth(
+    mut s: GpuNiagaraStage,
+    mut dev: pe_gpu_abi.GpuDevice,
+    depth_view_id: u32,
+) fails { pe_plugin.PluginError } {
+    let target_id = if depth_view_id != 0u32 { depth_view_id } else { s.dummy_depth_view.id }
+    if target_id == s.active_depth_view_id { return }
+    let _ = dev.retire_resource(s.sim_bg_ab.lease)
+    let _ = dev.retire_resource(s.sim_bg_ba.lease)
+    s.sim_bg_ab = dev.create_bind_group(s.sim_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, s.sim_uniform_buf),
+        niagara_entry_buf(1u32, s.particles_buf),
+        niagara_entry_buf(2u32, s.dead_list_buf),
+        niagara_entry_buf(3u32, s.alive_a_buf),
+        niagara_entry_buf(4u32, s.alive_b_buf),
+        niagara_entry_buf(5u32, s.counters_buf),
+        niagara_entry_buf(6u32, s.ribbon_ring_buf),
+        niagara_entry_tex(7u32, target_id),
+        niagara_entry_buf(8u32, s.cam_proj_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    s.sim_bg_ba = dev.create_bind_group(s.sim_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, s.sim_uniform_buf),
+        niagara_entry_buf(1u32, s.particles_buf),
+        niagara_entry_buf(2u32, s.dead_list_buf),
+        niagara_entry_buf(3u32, s.alive_b_buf),
+        niagara_entry_buf(4u32, s.alive_a_buf),
+        niagara_entry_buf(5u32, s.counters_buf),
+        niagara_entry_buf(6u32, s.ribbon_ring_buf),
+        niagara_entry_tex(7u32, target_id),
+        niagara_entry_buf(8u32, s.cam_proj_buf),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    s.active_depth_view_id = target_id
+}
+
+/// Uploads per-frame simulation and camera projection uniforms (zero CPU particle loops!).
+pub fn GpuNiagaraStage.prepare(
+    mut s: GpuNiagaraStage,
+    mut dev: pe_gpu_abi.GpuDevice,
+    params: NiagaraSimParamsGpu,
+    cam: NiagaraCamProjGpu,
+) fails { pe_plugin.PluginError } {
+    let c_arr = params.counts.to_array()
+    let e_arr = params.emitter_cfg.to_array()
+    let r_arr = params.ribbon_cfg.to_array()
+    let fixed = params
+    fixed.counts = std.simd.u32x4.from_array([s.capacity, c_arr[1u64], c_arr[2u64], c_arr[3u64]])
+    fixed.emitter_cfg = std.simd.u32x4.from_array([
+        e_arr[0u64], e_arr[1u64],
+        if e_arr[2u64] > 0u32 { e_arr[2u64] } else { s.mesh_index_count },
+        if e_arr[3u64] > 0u32 { e_arr[3u64] } else { 16u32 },
+    ])
+    fixed.ribbon_cfg = std.simd.u32x4.from_array([r_arr[0u64], r_arr[1u64], s.sort_capacity, r_arr[3u64]])
+
+    let sim_b = pack_niagara_sim_bytes(fixed)
+    let cam_b = pack_niagara_cam_bytes(cam)
+    dev.queue_write_buffer(s.sim_uniform_buf, 0u32, sim_b.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    dev.queue_write_buffer(s.cam_proj_buf, 0u32, cam_b.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    s.last_spawn_req = c_arr[1u64]
+    s.last_flags = c_arr[3u64]
+    s.last_render_mode = e_arr[1u64]
+}
+
+/// Encodes Pass 1 (Init/Spawn), Pass 2 (Indirect Simulate & Compact + Finalize), and
+/// optional Pass 3 (GPU Local + Global Bitonic Depth Sort) with optional hardware timestamps.
+pub fn GpuNiagaraStage.encode_compute(
+    mut s: GpuNiagaraStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    sim_clock: Option<pe_gpu_abi.PassClock> = .None,
+    sort_clock: Option<pe_gpu_abi.PassClock> = .None,
+) {
+    let empty_dyn: [u32; 0] = []
+    let sim_bg = if !s.ping { s.sim_bg_ab } else { s.sim_bg_ba }
+    let sort_bg = if !s.ping { s.sort_bg_a } else { s.sort_bg_b }
+
+    // Passes 1 & 2: Free-list init (frame 0) + spawn + indirect simulate/compact + finalize
+    enc.begin_wide_compute("niagara_sim_compact", sim_clock)
+    if !s.initialized {
+        let init_n = if s.capacity > NIAGARA_RIBBON_RING_WORDS.to_u32() { s.capacity } else { NIAGARA_RIBBON_RING_WORDS.to_u32() }
+        let init_groups = (init_n + NIAGARA_WG_SIZE - 1u32) / NIAGARA_WG_SIZE
+        enc.set_compute_pipeline(s.init_dead_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sim_bg, empty_dyn)
+        enc.dispatch_workgroups(init_groups, 1u32, 1u32)
+        s.initialized = true
+    }
+
+    if s.last_spawn_req > 0u32 {
+        enc.set_compute_pipeline(s.prepare_spawn_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.indirect_bg, empty_dyn)
+        enc.dispatch_workgroups(1u32, 1u32, 1u32)
+
+        let sp_cap = if s.last_spawn_req < s.capacity { s.last_spawn_req } else { s.capacity }
+        let sp_groups = (sp_cap + NIAGARA_WG_SIZE - 1u32) / NIAGARA_WG_SIZE
+        enc.set_compute_pipeline(s.spawn_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sim_bg, empty_dyn)
+        enc.dispatch_workgroups(sp_groups, 1u32, 1u32)
+    }
+
+    // Prepare indirect sim dispatch args from live `alive_count` (0 CPU readback!)
+    enc.set_compute_pipeline(s.prepare_sim_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.indirect_bg, empty_dyn)
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+
+    // Simulate & compact surviving indices via `dispatch_indirect` (zero buffer hazard!)
+    enc.set_compute_pipeline(s.simulate_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sim_bg, empty_dyn)
+    enc.dispatch_indirect(s.indirect_buf, NIAGARA_OFF_SIM_DISPATCH)
+
+    // Finalize counters and author `DrawIndirectArgs` + `DrawIndexedIndirectArgs` on GPU
+    enc.set_compute_pipeline(s.finalize_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, s.indirect_bg, empty_dyn)
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    // Pass 3: Optional GPU Local + Global Bitonic Back-to-Front Depth Sort
+    if s.enable_sort && (s.last_flags & NIAGARA_FLAG_DEPTH_SORT) != 0u32 && s.sort_capacity >= NIAGARA_SORT_BLOCK {
+        enc.begin_wide_compute("niagara_bitonic_sort", sort_clock)
+        let n = s.sort_capacity
+        let prep_groups = (n + NIAGARA_WG_SIZE - 1u32) / NIAGARA_WG_SIZE
+        let block_groups = n / NIAGARA_SORT_BLOCK
+        let pair_groups = ((n / 2u32) + NIAGARA_WG_SIZE - 1u32) / NIAGARA_WG_SIZE
+        let slot0: [u32; 1] = [0u32]
+
+        enc.set_compute_pipeline(s.sort_prepare_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sort_bg, slot0)
+        enc.dispatch_workgroups(prep_groups, 1u32, 1u32)
+
+        enc.set_compute_pipeline(s.sort_local_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sort_bg, slot0)
+        enc.dispatch_workgroups(block_groups, 1u32, 1u32)
+
+        for si in 0u64..s.sort_steps.len() {
+            let dyn_off: [u32; 1] = [((si + 1u64) * NIAGARA_SORT_STEP_STRIDE.to_u64()).to_u32()]
+            if s.sort_steps[si][1u64] == 0u32 {
+                enc.set_compute_pipeline(s.sort_local_merge_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sort_bg, dyn_off)
+                enc.dispatch_workgroups(block_groups, 1u32, 1u32)
+            } else {
+                enc.set_compute_pipeline(s.sort_global_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sort_bg, dyn_off)
+                enc.dispatch_workgroups(pair_groups, 1u32, 1u32)
+            }
+        }
+
+        enc.set_compute_pipeline(s.sort_writeback_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sort_bg, slot0)
+        enc.dispatch_workgroups(prep_groups, 1u32, 1u32)
+        enc.end_compute_pass()
+    }
+
+    // Flip ping-pong phase so the next frame reads this frame's `alive_out` as `alive_in`
+    // while the current frame's render pass reads this frame's `alive_out` via `active_draw_bg()`.
+    s.ping = !s.ping
+    s.frame_count += 1u64
+}
+
+/// Returns the `BindGroup` binding the most recently simulated & compacted `alive_out` list.
+pub fn GpuNiagaraStage.active_draw_bg(s: GpuNiagaraStage) -> pe_gpu_abi.BindGroup {
+    // After `encode_compute`, `s.ping` has flipped:
+    //   - if `s.ping == true`, phase 0 just wrote `alive_b` -> `draw_bg_a`
+    //   - if `s.ping == false`, phase 1 just wrote `alive_a` -> `draw_bg_b`
+    if s.ping { s.draw_bg_a } else { s.draw_bg_b }
+}
+
+/// Returns the buffer containing the most recently simulated & compacted `alive_out` indices.
+pub fn GpuNiagaraStage.active_alive_buf(s: GpuNiagaraStage) -> pe_gpu_abi.Buffer {
+    if s.ping { s.alive_b_buf } else { s.alive_a_buf }
+}
+
+/// Encodes all 3 indirect render draws (3D meshes, connected ribbons, camera-facing sprites)
+/// inside an already-open `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` render pass.
+pub fn GpuNiagaraStage.encode_draws_in_pass(
+    s: GpuNiagaraStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+) {
+    let empty_dyn: [u32; 0] = []
+    let draw_bg = s.active_draw_bg()
+    let is_add = (s.last_flags & NIAGARA_FLAG_ADDITIVE) != 0u32
+
+    // 1. Opaque lit instanced 3D mesh particles (`draw_indexed_indirect`, writes Reverse-Z depth)
+    enc.set_render_pipeline(s.mesh_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.set_vertex_buffer(0u32, s.mesh_vb, 0u32, s.mesh_vb.size.to_u32())
+    enc.set_index_buffer(s.mesh_ib, .U16, 0u32, s.mesh_ib.size.to_u32())
+    enc.draw_indexed_indirect(s.indirect_buf, NIAGARA_OFF_MESH_INDIRECT)
+
+    // 2. Connected GPU ribbons / trails (`draw_indirect`)
+    enc.set_render_pipeline(if is_add { s.ribbon_add_pipe } else { s.ribbon_alpha_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.draw_indirect(s.indirect_buf, NIAGARA_OFF_RIBBON_INDIRECT)
+
+    // 3. Camera-facing sprites with radial glow & velocity stretch (`draw_indirect`)
+    enc.set_render_pipeline(if is_add { s.sprite_add_pipe } else { s.sprite_alpha_pipe })
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame_bg, empty_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, draw_bg, empty_dyn)
+    enc.draw_indirect(s.indirect_buf, NIAGARA_OFF_SPRITE_INDIRECT)
+}
+
+/// Opens a clean single-target `FMT_RGBA16FLOAT` + Reverse-Z `FMT_DEPTH32FLOAT` render pass
+/// and issues all 3 GPU indirect draws with optional hardware timestamp queries.
+pub fn GpuNiagaraStage.encode_render_pass(
+    s: GpuNiagaraStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    frame_bg: pe_gpu_abi.BindGroup,
+    color_view_id: u32,
+    depth_view_id: u32,
+    clear_targets: bool = false,
+    clock: Option<pe_gpu_abi.PassClock> = .None,
+) {
+    let load_op = if clear_targets { pe_gpu_abi.LOAD_CLEAR } else { pe_gpu_abi.LOAD_KEEP }
+    let color = pe_gpu_abi.PassColor {
+        view: color_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let depth = pe_gpu_abi.PassDepth {
+        view: depth_view_id
+        load: load_op
+        store: pe_gpu_abi.STORE_KEEP
+        clear: 0.0f32
+        read_only: false
+    }
+    enc.begin_wide_pass("niagara_indirect_render", [color], .Some(depth), pe_gpu_abi.PassExtra { clock })
+    s.encode_draws_in_pass(mut enc, frame_bg)
+    enc.end_render_pass()
+}
+
+/// Retires EVERY GPU buffer, texture, view, bind group, layout, shader module, and pipeline
+/// owned by `GpuNiagaraStage` -> guaranteed `0` leaked GPU leases!
+pub fn GpuNiagaraStage.retire_all(s: GpuNiagaraStage, mut dev: pe_gpu_abi.GpuDevice) {
+    let _ = dev.retire_resource(s.sim_bg_ab.lease)
+    let _ = dev.retire_resource(s.sim_bg_ba.lease)
+    let _ = dev.retire_resource(s.indirect_bg.lease)
+    let _ = dev.retire_resource(s.sort_bg_a.lease)
+    let _ = dev.retire_resource(s.sort_bg_b.lease)
+    let _ = dev.retire_resource(s.draw_bg_a.lease)
+    let _ = dev.retire_resource(s.draw_bg_b.lease)
+
+    let _ = dev.retire_resource(s.init_dead_pipe.lease)
+    let _ = dev.retire_resource(s.prepare_spawn_pipe.lease)
+    let _ = dev.retire_resource(s.spawn_pipe.lease)
+    let _ = dev.retire_resource(s.prepare_sim_pipe.lease)
+    let _ = dev.retire_resource(s.simulate_pipe.lease)
+    let _ = dev.retire_resource(s.finalize_pipe.lease)
+    let _ = dev.retire_resource(s.sort_prepare_pipe.lease)
+    let _ = dev.retire_resource(s.sort_local_pipe.lease)
+    let _ = dev.retire_resource(s.sort_global_pipe.lease)
+    let _ = dev.retire_resource(s.sort_local_merge_pipe.lease)
+    let _ = dev.retire_resource(s.sort_writeback_pipe.lease)
+
+    let _ = dev.retire_resource(s.sprite_alpha_pipe.lease)
+    let _ = dev.retire_resource(s.sprite_add_pipe.lease)
+    let _ = dev.retire_resource(s.ribbon_alpha_pipe.lease)
+    let _ = dev.retire_resource(s.ribbon_add_pipe.lease)
+    let _ = dev.retire_resource(s.mesh_pipe.lease)
+
+    let _ = dev.retire_resource(s.sim_shader.lease)
+    let _ = dev.retire_resource(s.indirect_shader.lease)
+    let _ = dev.retire_resource(s.sort_shader.lease)
+    let _ = dev.retire_resource(s.draw_shader.lease)
+
+    let _ = dev.retire_resource(s.sim_pl.lease)
+    let _ = dev.retire_resource(s.indirect_pl.lease)
+    let _ = dev.retire_resource(s.sort_pl.lease)
+    let _ = dev.retire_resource(s.draw_pl.lease)
+
+    let _ = dev.retire_resource(s.sim_bgl.lease)
+    let _ = dev.retire_resource(s.indirect_bgl.lease)
+    let _ = dev.retire_resource(s.sort_bgl.lease)
+    let _ = dev.retire_resource(s.draw_bgl.lease)
+
+    let _ = dev.retire_resource(s.dummy_depth_view.lease)
+    let _ = dev.retire_resource(s.dummy_depth_img.lease)
+
+    let _ = dev.retire_resource(s.particles_buf.lease)
+    let _ = dev.retire_resource(s.dead_list_buf.lease)
+    let _ = dev.retire_resource(s.alive_a_buf.lease)
+    let _ = dev.retire_resource(s.alive_b_buf.lease)
+    let _ = dev.retire_resource(s.counters_buf.lease)
+    let _ = dev.retire_resource(s.indirect_buf.lease)
+    let _ = dev.retire_resource(s.ribbon_ring_buf.lease)
+    let _ = dev.retire_resource(s.sim_uniform_buf.lease)
+    let _ = dev.retire_resource(s.cam_proj_buf.lease)
+    let _ = dev.retire_resource(s.sort_keys_buf.lease)
+    let _ = dev.retire_resource(s.sort_params_buf.lease)
+    let _ = dev.retire_resource(s.mesh_vb.lease)
+    let _ = dev.retire_resource(s.mesh_ib.lease)
+}
+
+// ============================================================================
+// Pure-Venom Unit Tests (Struct ABI Lockstep, Sort Schedule & Zero-Leak Lifecycle)
+// ============================================================================
+
+test "gpu_niagara_pod_struct_layouts_and_wgsl_contracts" {
+    assert std.mem.size_of<NiagaraParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraParticleGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraCountersGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraCountersGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraCountersGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraIndirectArgsGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<NiagaraIndirectArgsGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<NiagaraIndirectArgsGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraSimParamsGpu>() == 256u64
+    assert std.GpuLayout.gpu_size<NiagaraSimParamsGpu>() == 256u64
+    assert std.GpuLayout.gpu_align<NiagaraSimParamsGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraCamProjGpu>() == 128u64
+    assert std.GpuLayout.gpu_size<NiagaraCamProjGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<NiagaraCamProjGpu>() == 16u64
+
+    assert std.mem.size_of<NiagaraSortStepGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<NiagaraSortStepGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<NiagaraSortStepGpu>() == 16u64
+
+    assert validate_niagara_wgsl_contracts()
+
+    // Verify bitonic sort schedule for 512, 1024, 4096
+    assert niagara_bitonic_schedule(512u32).is_empty()
+    let s1024 = niagara_bitonic_schedule(1024u32)
+    assert s1024.len() == 2u64
+    assert s1024[0u64] == [1024u32, 512u32]
+    assert s1024[1u64] == [1024u32, 0u32]
+    let s4096 = niagara_bitonic_schedule(4096u32)
+    assert s4096.len() == 9u64
+    assert s4096[8u64] == [4096u32, 0u32]
+}
+
+test "gpu_niagara_stage_encode_and_zero_leaked_gpu_leases" {
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 42u64)
+    dev.begin_frame()
+    let frame_bgl = dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.BIND_UNIFORM),
+    ]) catch { _ => { assert false; return } }
+    let frame_buf = dev.create_buffer("test_frame", gpu.BufferDesc {
+        size: 512u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { _ => { assert false; return } }
+    let frame_bg = dev.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        niagara_entry_buf(0u32, frame_buf),
+    ]) catch { _ => { assert false; return } }
+
+    let baseline_leases = dev.leases.live_count()
+    let stage = GpuNiagaraStage.create(mut dev, frame_bgl, GpuNiagaraConfig.default_for(4096u32, true))?
+    assert dev.leases.live_count() > baseline_leases
+
+    let params = NiagaraSimParamsGpu.default_for(4096u32)
+    params.counts = std.simd.u32x4.from_array([
+        4096u32, 1024u32, 7u32,
+        NIAGARA_FLAG_CURL_NOISE | NIAGARA_FLAG_PLANE_COLLIDE | NIAGARA_FLAG_DEPTH_SORT,
+    ])
+    let cam = NiagaraCamProjGpu.default_for(320u32, 240u32)
+    stage.prepare(mut dev, params, cam)?
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    stage.encode_compute(mut enc)
+    stage.encode_render_pass(mut enc, frame_bg, 0u32, 0u32, true)
+    let fence = dev.queue_submit(enc) catch { _ => { assert false; return } }
+    let _ = dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.compute_dispatches >= 15u32
+    assert hdr.draw_calls == 3u32
+
+    // Retire every Niagara resource -> exact return to baseline lease count (0 leaks!)
+    dev.begin_frame()
+    stage.retire_all(mut dev)
+    let _ = dev.finish_frame()
+    let _ = dev.retire_resource(frame_bg.lease)
+    let _ = dev.retire_resource(frame_buf.lease)
+    let _ = dev.retire_resource(frame_bgl.lease)
+    std.test.assert_eq("niagara zero leaked leases", dev.leases.live_count(), 0u64)
+}
