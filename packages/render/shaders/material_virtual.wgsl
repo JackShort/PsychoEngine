@@ -150,9 +150,9 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f,local_p:vec3f,local_n:vec3f,l
         let along=decal_row(row+4u);
         let ahead=decal_row(row+8u);
         let sp=select(p,local_p,is_local);
-        let sn=select(n,normalize(local_n+vec3f(1e-12,0.,0.)),is_local);
+        let sn=select(n,normalize(local_n),is_local);
         let q=vec3f(dot(across,vec4f(sp,1.)),dot(along,vec4f(sp,1.)),dot(ahead,vec4f(sp,1.)));
-        if any(abs(q)>vec3f(1.))||abs(dot(sn,normalize(along.xyz)))<.15{continue;}
+        if any(abs(q)>vec3f(1.))||decal_facing(raw_shape,sn,along.xyz)<.15{continue;}
         let sdx=select(dx,ldx,is_local);
         let sdy=select(dy,ldy,is_local);
         let span=.5*max(length(vec2f(dot(across.xyz,sdx),dot(ahead.xyz,sdx))),length(vec2f(dot(across.xyz,sdy),dot(ahead.xyz,sdy))));
@@ -215,8 +215,15 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
 // terrain asks for its layers, and a fixed surface for its own tile.
 fn virtual_request_grad_local(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,ldx:vec3f,ldy:vec3f)->u32{
     let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
-    if role==2u{
-        let decal=virtual_decal(v.p,normalize(v.n+vec3f(1e-15)),dx,dy,v.local_p,v.local_n,ldx,ldy,u32(round(v.data.x)));
+    if role==2u&&f.decal.w!=0u{
+        // Match the lit receiver, including the reverse side of thin fabric.
+        let family=select(0u,coating(v.props.w).family,v.props.z>=64u);
+        let sheet=family==5u||family==6u||(family==4u&&v.dye.w>=0.)||v.props.z==20u
+            ||(v.custom_mat.x!=0u&&(v.custom_mat.z&1u)!=0u);
+        let gn=normalize(v.n+vec3f(1e-15));
+        let side=select(1.,-1.,sheet&&dot(gn,f.eye.xyz-v.p)<0.);
+        let bind_n=(v.local_n+vec3f(1e-12,0.,0.))*side;
+        let decal=virtual_decal(v.p,gn*side,dx,dy,v.local_p,bind_n,ldx,ldy,u32(round(v.data.x)));
         if decal!=0u{ return decal; }
     }
     let kind=v.props.z;
