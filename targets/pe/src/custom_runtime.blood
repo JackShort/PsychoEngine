@@ -17,6 +17,13 @@ priv fn runtime_span(text: str, from: str, until: str) -> Result<str, engine.Eng
     .Ok(text[a..b].clone())
 }
 
+/// All optional runtime/visual/network plugins guarded by `// #if pe-*` blocks in player sources.
+priv const OPTIONAL_RUNTIME_EFFECTS: [str; 20] = [
+    "fluids", "destruction", "ocean", "pcg", "terrain", "atmosphere", "vfx",
+    "cloth", "animation", "cinema", "audio", "network", "crowds", "vehicles",
+    "navigation", "npc", "vegetation", "ui", "deformer", "hair",
+]
+
 fn runtime_without_effect(source: str, package_name: str) -> Result<str, engine.EngineFault> {
     let marker = "// #if ${package_name}"
     let end_marker = "// #endif ${package_name}"
@@ -24,6 +31,41 @@ fn runtime_without_effect(source: str, package_name: str) -> Result<str, engine.
     while body.contains(marker) {
         let section = runtime_span(body, marker, end_marker)?
         body = body.replace("${section}${end_marker}", "")
+    }
+    .Ok(move body)
+}
+
+priv fn runtime_slice_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+/// Strips `// #if pe-*` blocks for every unlinked optional plugin and (when `remap_slots` is true)
+/// rewrites `plugins.slots[0u64].<effect>` to the packed `Linked` field `plugins.slots[0u64].p<j>`.
+priv fn strip_optional_runtime_effects(
+    source: str,
+    in_world: [str],
+    live_cinema: bool,
+    remap_slots: bool,
+) -> Result<str, engine.EngineFault> {
+    let body = source.clone()
+    for effect in OPTIONAL_RUNTIME_EFFECTS {
+        let package_name = "pe-${effect}"
+        let enabled = runtime_slice_contains(in_world, package_name) || (effect == "cinema" && live_cinema)
+        if enabled {
+            if remap_slots {
+                for j in 0u64..in_world.len() {
+                    if in_world[j] == package_name {
+                        body = body.replace("plugins.slots[0u64].${effect}", "plugins.slots[0u64].p${j}")
+                        break
+                    }
+                }
+            }
+        } else if body.contains("// #if ${package_name}") {
+            body = runtime_without_effect(body, package_name)?
+        }
     }
     .Ok(move body)
 }
@@ -85,8 +127,20 @@ fn PlayerFiles.add_runtime_sources(
         let .Some(bytes) = src.get_view(file) else { continue }
         let body = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
         let dest = file.clone()
-        if web && (file=="lib.blood" || file=="game_session.blood") && !live_cinema {
-            body = runtime_without_effect(body, "pe-cinema")?
+        let is_effects = (!web && file=="desktop_effects.blood") || (web && file=="web_effects.blood")
+        if is_effects {
+            // The stock browser keeps plugin states boxed. Linked owns each
+            // selected state directly in its heap-allocated slots vector.
+            if web {
+                // Keep the pattern binding borrowed. Aliasing an indexed
+                // SimState to a local would duplicate all the live bodies.
+                body = body.replace("        let state = slot.view_of()\n", "")
+                    .replace("state[0u64].", "slot.")
+            }
+            // Linked's slots and in_world both follow package name order.
+            body = strip_optional_runtime_effects(body, p.in_world.view_of(), web && live_cinema, true)?
+        } else if body.contains("// #if pe-") {
+            body = strip_optional_runtime_effects(body, p.in_world.view_of(), web && live_cinema, false)?
         }
         if web && file=="lib.blood" {
             body = runtime_web_exports(body,p.in_world.contains("pe-ocean"))?
@@ -101,29 +155,8 @@ fn PlayerFiles.add_runtime_sources(
             body = "namespace ${stock}\n\n${event}\n"
             dest = "events.blood"
             found_entry = true
-        } else if (!web && file=="desktop_effects.blood") || (web && file=="web_effects.blood") {
-            // The stock browser keeps plugin states boxed. Linked owns each
-            // selected state directly in its heap-allocated slots vector.
-            if web {
-                // Keep the pattern binding borrowed. Aliasing an indexed
-                // SimState to a local would duplicate all the live bodies.
-                body = body.replace("        let state = slot.view_of()\n", "")
-                    .replace("state[0u64].", "slot.")
-            }
-            // Linked's slots and in_world both follow package name order.
-            for effect in ["fluids", "destruction", "ocean"] {
-                let package_name = "pe-${effect}"
-                if p.in_world.contains(package_name) {
-                    for j in 0u64..p.in_world.len() {
-                        if p.in_world[j] == package_name {
-                            body = body.replace("plugins.slots[0u64].${effect}", "plugins.slots[0u64].p${j}")
-                            break
-                        }
-                    }
-                } else {
-                    body = runtime_without_effect(body, package_name)?
-                }
-            }
+        } else if is_effects {
+            // Already pruned and slot-remapped above.
         } else if !web && file=="preview_worker.blood" {
             body = runtime_span(body, "namespace pe_player_desktop","pub struct ArtSliceReport")?
             body = body.replace("pub struct DesktopCli {", "pub struct DesktopCli {\n    pub custom_seed: Option<u32> = .None")
@@ -163,4 +196,72 @@ fn PlayerFiles.add_runtime_sources(
         p.put("program/src/checks.blood",support)
     }
     .Ok(())
+}
+
+test "B0-2 P0-BUILD: custom_runtime strips all optional // #if pe-* plugin blocks and PLAYER_NEEDS excludes pe.ffi.codecs" {
+    // 1. PLAYER_NEEDS must NEVER include author-only `pe.ffi.codecs`.
+    for i in 0u64..PLAYER_NEEDS.len() {
+        assert PLAYER_NEEDS[i] != "pe.ffi.codecs"
+    }
+
+    // 2. `strip_optional_runtime_effects` strips `pe-pcg`, `pe-terrain`, `pe-atmosphere`, `pe-vfx`,
+    //    `pe-deformer`, `pe-hair`, `pe-cloth`, `pe-fluids`, `pe-ocean`, `pe-destruction` cleanly
+    //    when absent, and preserves + remaps slots for linked plugins.
+    let sample = r#"struct Effects {
+    // #if pe-pcg
+    pcg: pe_pcg.PcgScatterPresentation = pe_pcg.PcgScatterPresentation {}
+    // #endif pe-pcg
+    // #if pe-terrain
+    terrain: pe_terrain.TerrainPresentation = pe_terrain.TerrainPresentation {}
+    // #endif pe-terrain
+    // #if pe-atmosphere
+    atmosphere: pe_atmosphere.AtmospherePresentation = pe_atmosphere.AtmospherePresentation {}
+    // #endif pe-atmosphere
+    // #if pe-vfx
+    vfx: pe_vfx.VfxPresentation = pe_vfx.VfxPresentation {}
+    // #endif pe-vfx
+    // #if pe-deformer
+    deformer: pe_deformer.DeformerPresentation = pe_deformer.DeformerPresentation {}
+    // #endif pe-deformer
+    // #if pe-hair
+    hair: pe_hair.HairPresentation = pe_hair.HairPresentation {}
+    // #endif pe-hair
+    active: bool = false
+}
+fn check(plugins: Linked) {
+    // #if pe-atmosphere
+    let _ = plugins.slots[0u64].atmosphere
+    // #endif pe-atmosphere
+    // #if pe-terrain
+    let _ = plugins.slots[0u64].terrain
+    // #endif pe-terrain
+    // #if pe-vfx
+    let _ = plugins.slots[0u64].vfx
+    // #endif pe-vfx
+}
+"#
+    let empty_world: [str; 0] = []
+    let .Ok(stripped_all) = strip_optional_runtime_effects(sample, empty_world, false, true) else {
+        assert false; return
+    }
+    assert stripped_all.contains("struct Effects") && stripped_all.contains("active: bool = false")
+    assert !stripped_all.contains("pe_pcg.") && !stripped_all.contains("pe-pcg")
+    assert !stripped_all.contains("pe_terrain.") && !stripped_all.contains("pe-terrain")
+    assert !stripped_all.contains("pe_atmosphere.") && !stripped_all.contains("pe-atmosphere")
+    assert !stripped_all.contains("pe_vfx.") && !stripped_all.contains("pe-vfx")
+    assert !stripped_all.contains("pe_deformer.") && !stripped_all.contains("pe-deformer")
+    assert !stripped_all.contains("pe_hair.") && !stripped_all.contains("pe-hair")
+
+    // When `pe-atmosphere` (p0) and `pe-vfx` (p1) are linked, only those remain and slots remap!
+    let chosen: [str; 2] = ["pe-atmosphere", "pe-vfx"]
+    let .Ok(kept_some) = strip_optional_runtime_effects(sample, chosen, false, true) else {
+        assert false; return
+    }
+    assert kept_some.contains("pe_atmosphere.AtmospherePresentation")
+    assert kept_some.contains("plugins.slots[0u64].p0")
+    assert !kept_some.contains("plugins.slots[0u64].atmosphere")
+    assert kept_some.contains("pe_vfx.VfxPresentation")
+    assert kept_some.contains("plugins.slots[0u64].p1")
+    assert !kept_some.contains("plugins.slots[0u64].vfx")
+    assert !kept_some.contains("pe_pcg.") && !kept_some.contains("pe_terrain.") && !kept_some.contains("pe_deformer.")
 }

@@ -942,6 +942,8 @@ pub struct LiveFrameSpine {
     pub slot_executed: [bool; 10] = [false; 10]
     pub total_lease_delta: i64 = 0i64
     pub serialized_barriers: u32 = 0u32
+    priv record_pool: Vec<SpineStageRecord> = []
+    priv pool_primed: bool = false
 }
 
 pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFrameSpine {
@@ -974,10 +976,25 @@ pub fn LiveFrameSpine.new(toggles: RenderToggles = RenderToggles {}) -> LiveFram
         frame_index: 0u32
         toggles
         stages: move stages
-        records: Vec.with_capacity<SpineStageRecord>(28u64)
+        records: Vec.with_capacity<SpineStageRecord>(32u64)
         slot_executed: [false; 10]
         total_lease_delta: 0i64
         serialized_barriers: 0u32
+        record_pool: Vec.with_capacity<SpineStageRecord>(32u64)
+        pool_primed: true
+    }
+}
+
+priv fn spine_assign_str(mut dst: str, src: str) {
+    if dst == src { return }
+    dst.clear()
+    dst.push(src)
+}
+
+priv fn LiveFrameSpine.take_pooled_record(mut s: LiveFrameSpine) -> Option<SpineStageRecord> {
+    match try s.record_pool.pop() {
+        .Ok(rec) => .Some(move rec)
+        .Err(_) => .None
     }
 }
 
@@ -994,7 +1011,21 @@ pub fn LiveFrameSpine.register_stage(mut s: LiveFrameSpine, move stage: RenderSt
 pub fn LiveFrameSpine.begin_frame(mut s: LiveFrameSpine, frame_index: u32, toggles: RenderToggles) {
     s.frame_index = frame_index
     s.toggles = toggles
-    s.records.clear()
+    if !s.pool_primed && s.records.is_empty() && s.record_pool.is_empty() {
+        s.records = Vec.with_capacity<SpineStageRecord>(32u64)
+        s.record_pool = Vec.with_capacity<SpineStageRecord>(32u64)
+        s.pool_primed = true
+    } else {
+        // Recycle previous frame's records in reverse order so the next frame pops them in
+        // identical forward order and reuses their existing `str` buffers with 0 heap allocs.
+        while !s.records.is_empty() {
+            if (try s.records.pop()) is .Ok(rec) {
+                s.record_pool.push(move rec)
+            } else {
+                break
+            }
+        }
+    }
     s.slot_executed = [false; 10]
     s.total_lease_delta = 0i64
     s.serialized_barriers = 0u32
@@ -1015,19 +1046,38 @@ pub fn LiveFrameSpine.record_executed(
     if idx < 10u64 { s.slot_executed[idx] = true }
     s.total_lease_delta += lease_delta
     if s.toggles.serialize_passes { s.serialized_barriers += 1u32 }
-    s.records.push(SpineStageRecord {
-        slot
-        stage_name: stage_name.clone()
-        enabled: true
-        executed: true
-        skip_reason: ""
-        activation_source: activation_source.clone()
-        toggle_name: toggle_name.clone()
-        toggle_state
-        lease_delta
-        dispatches
-        draw_calls
-    })
+    match s.take_pooled_record() {
+        .Some(rec_in) => {
+            let rec = move rec_in
+            rec.slot = slot
+            spine_assign_str(mut rec.stage_name, stage_name)
+            rec.enabled = true
+            rec.executed = true
+            rec.skip_reason.clear()
+            spine_assign_str(mut rec.activation_source, activation_source)
+            spine_assign_str(mut rec.toggle_name, toggle_name)
+            rec.toggle_state = toggle_state
+            rec.lease_delta = lease_delta
+            rec.dispatches = dispatches
+            rec.draw_calls = draw_calls
+            s.records.push(move rec)
+        }
+        .None => {
+            s.records.push(SpineStageRecord {
+                slot
+                stage_name: stage_name.clone()
+                enabled: true
+                executed: true
+                skip_reason: ""
+                activation_source: activation_source.clone()
+                toggle_name: toggle_name.clone()
+                toggle_state
+                lease_delta
+                dispatches
+                draw_calls
+            })
+        }
+    }
 }
 
 pub fn LiveFrameSpine.record_skipped(
@@ -1039,19 +1089,38 @@ pub fn LiveFrameSpine.record_skipped(
     toggle_name: str,
     toggle_state: bool,
 ) {
-    s.records.push(SpineStageRecord {
-        slot
-        stage_name: stage_name.clone()
-        enabled: toggle_state
-        executed: false
-        skip_reason: skip_reason.clone()
-        activation_source: activation_source.clone()
-        toggle_name: toggle_name.clone()
-        toggle_state
-        lease_delta: 0i64
-        dispatches: 0u32
-        draw_calls: 0u32
-    })
+    match s.take_pooled_record() {
+        .Some(rec_in) => {
+            let rec = move rec_in
+            rec.slot = slot
+            spine_assign_str(mut rec.stage_name, stage_name)
+            rec.enabled = toggle_state
+            rec.executed = false
+            spine_assign_str(mut rec.skip_reason, skip_reason)
+            spine_assign_str(mut rec.activation_source, activation_source)
+            spine_assign_str(mut rec.toggle_name, toggle_name)
+            rec.toggle_state = toggle_state
+            rec.lease_delta = 0i64
+            rec.dispatches = 0u32
+            rec.draw_calls = 0u32
+            s.records.push(move rec)
+        }
+        .None => {
+            s.records.push(SpineStageRecord {
+                slot
+                stage_name: stage_name.clone()
+                enabled: toggle_state
+                executed: false
+                skip_reason: skip_reason.clone()
+                activation_source: activation_source.clone()
+                toggle_name: toggle_name.clone()
+                toggle_state
+                lease_delta: 0i64
+                dispatches: 0u32
+                draw_calls: 0u32
+            })
+        }
+    }
 }
 
 pub fn LiveFrameSpine.executed_count(s: LiveFrameSpine) -> u32 {
@@ -1215,4 +1284,81 @@ pub fn format_gpu_dissect_json(
     w.end_array()
     w.end_object()
     w.finish()
+}
+
+test "B0-2 P1-4a: LiveFrameSpine steady-state begin_frame + 20 record_skipped performs 0 heap allocations" {
+    let toggles = RenderToggles.default()
+    let sp = LiveFrameSpine.new(toggles)
+    let stages: [(SpineSlot, str, str, str, str)] = [
+        (.PreCompute, "hwrt_tlas", "toggle_off", "toggle", "hwrt_tlas"),
+        (.PreCompute, "hair_groom_sim_dsm", "toggle_off", "toggle", "hair_groom"),
+        (.PreCompute, "rvt_virtual_texture", "toggle_off", "toggle", "rvt"),
+        (.PreCompute, "weather_surface_sim", "toggle_off", "toggle", "weather_surface"),
+        (.PreCompute, "nanite_tessellation", "toggle_off", "toggle", "nanite_tessellation"),
+        (.VisResolve, "vis_material_bin", "toggle_off", "toggle", "vis_binned"),
+        (.DirectLight, "vsm_shadows", "csm_default", "game.json", "shadow_mode"),
+        (.DirectLight, "megalights_restir_di", "toggle_off", "game.json", "mega_lights"),
+        (.IndirectGI, "gi10_ddgi", "toggle_off", "default", "ddgi"),
+        (.IndirectGI, "restir_gi_pt", "toggle_off", "toggle", "restir_gi_pt"),
+        (.IndirectGI, "neural_radiance_cache", "toggle_off", "toggle", "neural_radiance_cache"),
+        (.Reflections, "glossy_reflections", "inactive", "default", "traces"),
+        (.Reflections, "rt_translucency_refl", "toggle_off", "toggle", "rt_translucency"),
+        (.Hair, "hair_groom_resolve", "toggle_off", "toggle", "hair_groom"),
+        (.Translucency, "sss_burley_profiles", "toggle_off", "toggle", "sss_profiles"),
+        (.Translucency, "eye_photoreal", "toggle_off", "toggle", "eye_photoreal"),
+        (.Translucency, "rt_translucency", "toggle_off", "toggle", "rt_translucency"),
+        (.Translucency, "atmosphere_fog_clouds", "toggle_off", "default", "clouds"),
+        (.PostToneMap, "fft_convolution_bloom", "toggle_off", "toggle", "fft_bloom"),
+        (.DisplayEncode, "hdr10_display", "toggle_off", "toggle", "hdr10_display"),
+    ]
+    assert stages.len() == 20u64
+
+    // Frame 1: warm record pool and string capacities.
+    sp.begin_frame(1u32, toggles)
+    for i in 0u64..stages.len() {
+        let (sl, nm, why, src, tog) = stages[i]
+        sp.record_skipped(sl, nm, why, src, tog, false)
+    }
+    sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 4u32)
+    assert sp.skipped_count() == 20u32
+    assert sp.executed_count() == 1u32
+    assert sp.records.len() == 21u64
+
+    // Steady-state Frames 2..5: MUST perform 0 heap allocations!
+    let alloc0 = std.perf.heap_allocs()
+    for frame in 2u32..6u32 {
+        sp.begin_frame(frame, toggles)
+        for i in 0u64..stages.len() {
+            let (sl, nm, why, src, tog) = stages[i]
+            sp.record_skipped(sl, nm, why, src, tog, false)
+        }
+        sp.record_executed(.DirectLight, "forward_direct", "default", "lamps", true, 0i64, 0u32, 4u32)
+    }
+    let alloc_delta = std.perf.heap_allocs() - alloc0
+    std.test.assert_eq("LiveFrameSpine steady-state heap allocs", alloc_delta, 0u64)
+
+    // Verify all inspection APIs remain 100% accurate after reuse.
+    assert sp.frame_index == 5u32
+    assert sp.skipped_count() == 20u32
+    assert sp.executed_count() == 1u32
+    assert sp.slot_was_executed(.DirectLight)
+    assert !sp.slot_was_executed(.PreCompute)
+    assert sp.stage_executed("forward_direct")
+    assert !sp.stage_executed("vsm_shadows")
+    let .Some(rec) = sp.find_record("vsm_shadows") else { assert false; return }
+    assert !rec.executed && rec.skip_reason == "csm_default" && rec.activation_source == "game.json"
+    let json = sp.to_json()
+    assert json.contains("\"skippedStages\":20") && json.contains("\"executedStages\":1")
+    assert json.contains("\"vsm_shadows\"") && json.contains("\"forward_direct\"")
+
+    // Changing skip_reason to a shorter string reuses buffer with 0 heap allocs.
+    let alloc_shorter0 = std.perf.heap_allocs()
+    sp.begin_frame(6u32, toggles)
+    for i in 0u64..stages.len() {
+        let (sl, nm, _, src, tog) = stages[i]
+        sp.record_skipped(sl, nm, "gated", src, tog, false)
+    }
+    std.test.assert_eq("shorter skip_reason reuse allocs", std.perf.heap_allocs() - alloc_shorter0, 0u64)
+    let .Some(rec2) = sp.find_record("hwrt_tlas") else { assert false; return }
+    assert rec2.skip_reason == "gated" && sp.records.len() == 20u64
 }
