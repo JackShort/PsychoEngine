@@ -113,7 +113,7 @@ def is_windows_builtin(dll_name):
     low = dll_name.lower()
     if low in WINDOWS_BUILTIN_DLLS:
         return True
-    return low.startswith(("api-ms-win-crt-", "api-ms-win-core-", "ext-ms-win-"))
+    return low.startswith(("api-ms-win-", "ext-ms-win-"))
 
 
 def is_vc_family(dll_name):

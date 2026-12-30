@@ -256,6 +256,21 @@ class CrossBuild(unittest.TestCase):
         write_pe(self.root / "vcruntime140d.dll", dll=True)
         with self.assertRaisesRegex(ValueError, "Unsatisfied compiler runtime DLL: vcruntime140d.dll"):
             inspect_binary(WIN, path)
+        # Windows 10/11 OneCore API sets (e.g. from onecore_apiset.lib) satisfy system imports without umbrella kernel32.dll.
+        onecore_body = bytearray(path.read_bytes()) + bytearray(128)
+        struct.pack_into("<H", onecore_body, 88 + 70, 0x160)
+        struct.pack_into("<II", onecore_body, 88 + 120, 0x1000, 60)
+        struct.pack_into("<I", onecore_body, 384 + 12, 0x1080)
+        struct.pack_into("<I", onecore_body, 384 + 20 + 12, 0x10c0)
+        core_dll = b"api-ms-win-core-processthreads-l1-1-0.dll\0"
+        sec_dll = b"api-ms-win-security-base-l1-1-0.dll\0"
+        onecore_body[512:512 + len(core_dll)] = core_dll
+        onecore_body[576:576 + len(sec_dll)] = sec_dll
+        path.write_bytes(onecore_body)
+        self.assertEqual(
+            inspect_binary(WIN, path)["libraries"],
+            ["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-security-base-l1-1-0.dll"],
+        )
 
     @unittest.skipIf(os.name == "nt", "fcntl flock lock test requires POSIX")
     def test_lock_excludes_the_second_writer(self):
@@ -383,7 +398,10 @@ def windows_linkage(binary):
                 "Missing bundled runtime DLL beside executable: " + lib,
             )
 
-    cross.require("kernel32.dll" in dlls, "Missing system imports")
+    cross.require(
+        "kernel32.dll" in dlls or any(d.startswith("api-ms-win-core-") for d in dlls),
+        "Missing system imports",
+    )
     flags = struct.unpack_from("<H", data, header + 70)[0]
     cross.require(flags & 0x160 == 0x160, "Expected high-entropy ASLR, dynamic base and NX")
     result = dict(libraries=sorted(dlls), highEntropy=True, dynamicBase=True, nx=True)
