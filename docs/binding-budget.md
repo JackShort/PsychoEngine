@@ -21,7 +21,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
-| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
+| Custom G-buffer `custom_gbuf_surface` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
 | Streamed ground `shade`, own bindings in group 1 | 4 (6 under lamps) | 3 (4) | 1 (4) | 0 | 2 (4) | 11,632 B (44,032 B) |
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
@@ -88,7 +88,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 13 | `nodes` | storage | Proxy hierarchy for traced shadows, rays and stateful particle BVH collision | 48 B a node | probes, compose, medium, live, `emission/simulate_*`, `particles/particle` with `sceneLight` |
 | 14 | `model_joints` | storage | Current and previous model skinning matrices | 128 B a joint | model vertex stages, visbuffer raster/unpack, GPU skinned bounds |
 | 15 | `model_instances` | storage | Per-instance model transforms (current + previous), tint, glow, response, Substrate coat/sheen/blendMask and material refs | 176 B an instance | model vertex stages (`visual`, `visual_depth`, `visual_near`, `visual_far`), `vis_resolve`, live |
-| 16 | `oe_mat_params` | storage | Packed custom Master Material named parameter table. Grows with what a frame shows | 16 B a row, from 32 KiB | programmable custom Masters only (`custom_gbuf_model`, custom vertex/mask/forward); 0 in base `main.wgsl` |
+| 16 | `oe_mat_params` | storage | Packed custom Master Material named parameter table. Grows with what a frame shows | 16 B a row, from 32 KiB | programmable custom Masters only (`custom_gbuf_surface`, custom vertex/mask/forward); 0 in base `main.wgsl` |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS), followed by decals, shadow views and the heights of the ground | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
@@ -165,10 +165,11 @@ Small and sub-pixel clustered opaque model patches route through a portable lock
 
 ## Decoupled custom-material thin G-buffer budget
 
-Opaque and masked programmable custom Master Materials (`BlendMode::Opaque | Masked`, `Program::Plain`) split material evaluation from lighting via a core-WebGPU thin G-buffer (`custom_gbuf.wgsl::custom_gbuf_model`) and a single shared lighting resolve (`main.wgsl::custom_resolve`):
+Opaque and masked programmable custom Master Materials (`BlendMode::Opaque | Masked`, `Program::Plain`) split material evaluation from lighting via a core-WebGPU thin G-buffer (`custom_gbuf.wgsl::custom_gbuf_surface`, and `custom_gbuf_holes` for masked ones) and a single shared lighting resolve (`main.wgsl::custom_resolve`):
 
-- **Material pass (`custom_gbuf_model`, lighting-free):** Compiles only `custom_gbuf.wgsl` (~758 lines, invariant to lighting/ray-query/RTT/signal toggles) and writes **2 × `Rgba32Uint` = 32 B/sample** MRT (within WebGPU's baseline `max_color_attachment_bytes_per_sample = 32`, lazily allocated at 0 B VRAM when unused). Binds **1 storage buffer** (`clusters` @29; **2** with `vt_pages` @40), **3 sampled textures** (`material_map` @8, `materials_rgb` @10, `materials_orm` @11; **6** with `tile_1024`/`tile_2048`/`vt_cache`), **1 sampler** (`tile_sampler` @9; **2** with `vt_filter` @43), **2–4 uniforms** (`f` @0, `surfaces` @12, optional `oe_mat_params` @16, optional `vt_table` @42), and **0 storage textures**.
+- **Material pass (`custom_gbuf_surface`, lighting-free):** Compiles only `custom_gbuf.wgsl` (~758 lines, invariant to lighting/ray-query/RTT/signal toggles) and writes **2 × `Rgba32Uint` = 32 B/sample** MRT (within WebGPU's baseline `max_color_attachment_bytes_per_sample = 32`, lazily allocated at 0 B VRAM when unused). Binds **1 storage buffer** (`clusters` @29; **2** with `vt_pages` @40), **3 sampled textures** (`material_map` @8, `materials_rgb` @10, `materials_orm` @11; **6** with `tile_1024`/`tile_2048`/`vt_cache`), **1 sampler** (`tile_sampler` @9; **2** with `vt_filter` @43), **2–4 uniforms** (`f` @0, `surfaces` @12, optional `oe_mat_params` @16, optional `vt_table` @42), and **0 storage textures**.
 - **Unified lighting resolve (`custom_resolve`):** Compiled once per lighting environment and run inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)`/`@binding(51)` (`0` new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers). Binds **4 storage buffers** (**5** with `+rays`), **9 sampled textures**, **3 samplers**, **3 uniforms** (`44,032 B` max), and **0 storage textures**, shading all opaque/masked custom Masters through `shade_lit_surface(...)` with zero material-texture or RTT bindings. See [Custom programmable materials](custom-materials.md).
+- **Masked materials test their mask in this pass too (`custom_gbuf_holes`).** The pass draws where the depth equals that of the depth pass. A hole that lies exactly on another surface passes that comparison, so without the test the material would show in its own holes there.
 
 ## Results
 

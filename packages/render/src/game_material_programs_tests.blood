@@ -32,7 +32,7 @@ test "every master gets the programs that its looks and its places need" {
     assert needs == [
         // A layer, and the player holds one
         ("dust", 1u32, NEED_LAYER | NEED_HELD)
-        ("fence", 2u32, NEED_MODEL | NEED_HOLES | NEED_TAGS | NEED_SHADOW_HOLES)
+        ("fence", 2u32, NEED_MODEL_HOLES | NEED_HOLES | NEED_TAGS | NEED_SHADOW_HOLES)
         ("flag", 3u32, NEED_MODEL | NEED_NOTES | NEED_SOLID | NEED_TAGS | NEED_SHADOW)
         // See-through and unlit, with an instance that is skin with holes, and one that only casts a shadow
         ("glow", 4u32, NEED_HAZE | NEED_HOLES | NEED_TAGS | NEED_SHADOW_HOLES | NEED_LIT_LIVING | NEED_BLEND_UNLIT)
@@ -135,7 +135,15 @@ test "a solid master that takes notes has no other program until something asks 
     let (fence, tile) = (2u32, 5u32)
     assert p.cannot_note(tile) is .None
     for pass in [MaterialPass.Note, .NoteLate, .Fill, .FillPlain] { assert p.program(tile, pass) is .Some(_) && p.program(fence, pass) is .None }
-    assert p.program(tile, .Model) is .None && p.program(fence, .Model) is .Some(_)
+    assert p.program(tile, .Model) is .None && p.program(fence, .Model) is .None && p.program(fence, .ModelHoles) is .Some(_)
+    // A piece with holes tests them in the thin G-buffer as well, in the hand of the player too.
+    let pierced = MaterialRange { master: fence, masked: true }
+    assert pierced.thin_pass() == .ModelHoles && MaterialRange { master: tile }.thin_pass() == .Model
+    for held in [false, true] {
+        let wants = Vec.filled<u32>(5u64, 0u32)
+        p.want_range(mut wants, pierced, MaterialWish { noting: true, held })
+        assert wants[1u64] & (NEED_NOTES | NEED_MODEL | NEED_MODEL_HOLES) == NEED_MODEL_HOLES
+    }
     let needs = Vec.filled<u32>(5u64, 0u32)
     let range = MaterialRange { master: tile }
     p.want_range(mut needs, range, MaterialWish { noting: true })
@@ -268,7 +276,7 @@ test "a master that fades as a solid has its programs with holes from the start,
     let _ = masters.insert("sail", "{\"vertex\": \"return vec3f(0.0);\", \"maxDisplacementMeters\": 0.1, \"solidFade\": true}")
     let l = materials_of(none, masters, pe_codec.SortedMap.new<str>())
     let plans = planned(l)?
-    assert plans[0u64].need == (NEED_MODEL | NEED_NOTES | NEED_HOLES)
+    assert plans[0u64].need == (NEED_MODEL | NEED_MODEL_HOLES | NEED_NOTES | NEED_HOLES)
     assert plans[1u64].need & (NEED_HOLES | NEED_SHADOW_HOLES) == (NEED_HOLES | NEED_SHADOW_HOLES)
     let before: Vec<u32> = [p.need for p in plans]
     let actor = world.Entity.new("truck", "Truck")

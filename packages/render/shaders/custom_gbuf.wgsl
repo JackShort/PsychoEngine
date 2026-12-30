@@ -6,7 +6,7 @@
 // Entry points:
 //   - Vertex:   `visual`, `visual_depth`, `visual_near`, `visual_far`
 //   - Fragment: `coverage`, `id_coverage`, `solid_coverage`, `solid_depth`,
-//               `visual_cutout`, `custom_gbuf_model`
+//               `visual_cutout`, `custom_gbuf_surface`, `custom_gbuf_holes`
 
 @group(0) @binding(8) var material_map:texture_2d<f32>;
 @group(0) @binding(9) var tile_sampler:sampler;
@@ -904,7 +904,10 @@ struct SurfacePoint{
     v.old=at.old;v.tangent=at.tangent;v.local_p=at.local_p;v.local_n=at.local_n;
     return material_words(v);
 }
-@fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+// A piece with holes tests them here too. The depth alone does not tell: where
+// a hole lies exactly on another surface, its depth is that of the picture.
+@fragment fn custom_gbuf_holes(v:Varying)->CustomGbufOut{
+    coverage_test(v);
     return material_words(v);
 }
 fn material_words(v:Varying)->CustomGbufOut{

@@ -77,8 +77,7 @@ fn worn_scene() -> (pe_render.Picture, Vec<str>) {
 }
 
 /// The same scene before play, as a project has it whose shapes name these materials.
-priv fn staged_scene(l: world.MaterialLibrary) -> pe_render.Picture needs { std.test.Asserts } {
-    let (p, worn) = worn_scene()
+priv fn staged_scene(l: world.MaterialLibrary, move p: pe_render.Picture, worn: [str]) -> pe_render.Picture needs { std.test.Asserts } {
     let scene = world.SceneData.new("main")
     for i in 0u64..worn.len() {
         let mesh: view art.PrimitiveMesh = p.models.meshes[i]
@@ -112,7 +111,12 @@ priv fn staged_scene(l: world.MaterialLibrary) -> pe_render.Picture needs { std.
 
 /// The pixels of the scene, each as four bytes in a word, and how many pieces drew their geometry once.
 priv fn worn_picture(ctx: u64, l: world.MaterialLibrary, once: bool, fog: f32 = 0.0f32) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
-    let p = staged_scene(l)
+    let (scene, worn) = worn_scene()
+    picture_of(ctx, l, move scene, worn.view_of(), once, fog)
+}
+
+priv fn picture_of(ctx: u64, l: world.MaterialLibrary, move scene: pe_render.Picture, worn: [str], once: bool, fog: f32 = 0.0f32) -> (Vec<u32>, u32) needs { WgpuRaw, std.test.Asserts } {
+    let p = staged_scene(l, move scene, worn)
     // As much of the air's light and shade for every metre, at any height
     p.sky.aerial = pe_math.vec4(0.0f32, 1.0f32, 0.0f32, fog)
     let k = pe_render.Keeper.new(WORN_EDGE, WORN_EDGE, 1u64 << 30u64)
@@ -152,6 +156,45 @@ test "a mesh with a game's material looks the same whether its geometry draws on
         // Where two triangles meet, one square of four pixels holds both, and what a material works
         // out from its slopes there differs a little.
         assert unlike(once, twice, 1u32) < 300u64 && unlike(once, twice, 24u32) == 0u64
+    }
+}
+
+/// A red surface, and one with holes for half of its width that lies exactly on it. The pass that
+/// writes the surfaces draws them in the order of their IDs.
+priv fn laid_on() -> (world.MaterialLibrary, pe_render.Picture, Vec<str>) needs { std.test.Asserts } {
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("a_floor", "{\"surface\": \"var o = oe_surface(p); o.base = vec3f(0.6, 0.05, 0.05); return o;\"}")
+    let _ = masters.insert("b_fence", "{\"blend\": \"masked\", \"mask\": \"return select(0.0, 1.0, p.uv.x < 0.5);\", \"surface\": \"var o = oe_surface(p); o.base = vec3f(0.05, 0.6, 0.05); return o;\"}")
+    let issues: Vec<world.Issue> = []
+    let l = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>(), mut issues)
+    assert issues.is_empty()
+    let (p, _) = worn_scene()
+    let models = pe_render.Models.none()
+    for i in 0u32..2u32 {
+        models.placed.push(pe_render.Placed { mesh: i, place: pe_math.Mat4.identity(), tag: 100u32 + i, look: pe_render.Look {}, casts: false })
+        models.meshes.push(wave(-1.5f32, -1.5f32, 3.0f32, 12u32, 0.0f32))
+    }
+    p.models = move models
+    (move l, move p, ["a_floor", "b_fence"])
+}
+
+test "a surface shows through the holes of one that lies exactly on it" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(64u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        for once in [false, true] {
+            let (l, p, worn) = laid_on()
+            let (pixels, noted) = picture_of(ctx, l, move p, worn.view_of(), once)
+            assert noted == (if once { 1u32 } else { 0u32 })
+            let (red, green) = (0u32, 0u32)
+            for i in 0u64..pixels.len() {
+                let (r, g) = ((pixels[i] & 255u32).to_i32(), (pixels[i] >> 8u32 & 255u32).to_i32())
+                if r > g + 50i32 { red += 1u32 }
+                if g > r + 50i32 { green += 1u32 }
+            }
+            let _ = dbg("once ${once}: ${red} red, ${green} green")
+            assert red > 3000u32 && green > 3000u32
+        }
     }
 }
 
